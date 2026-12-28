@@ -12,15 +12,23 @@
 // effort but not translated. Bound to 127.0.0.1 only — no auth, never exposed.
 
 import http from 'node:http';
-import { isCountTokensRequest, estimateInputTokens, recordCountTokensOutcome } from '../utils/context-tokens.js';
+import { isCountTokensRequest, estimateInputTokens, recordCountTokensOutcome, resolveModelWindow } from '../utils/context-tokens.js';
 import { lookupModelCapabilities, EFFORT_IDS } from '../utils/model-capabilities.js';
 import { lookupVisionCapability } from '../utils/vision-capability.js';
 import { collectRealToolResultIds } from '../utils/tool-result-reconcile.js';
 import { normalizeOpenAIUsage } from '../utils/openai-usage.js';
 import { resolveUpstreamModel, noteModelFallback } from '../utils/model-fallback.js';
 import {
-  SUMMARY_NO_DATA_LINES, isPlainObject, pickUpstreamMsg, reasonFromBodyText, classifyUpstreamError, sendUpstreamError,
-  sendNotReplyError, sendOkBodyError, fetchFailureKind, fetchFailureNoRetry, readCapped, UNREC_MAX_UNITS, PARSE_FAIL_MAX, MESSAGE_UNPROCESSABLE,
+  sanitizeToolSchema, repairToolArgumentsJson, createThinkTagParser, splitThinkTags,
+  isOllamaUpstream, normalizeOllamaChatUrl, resolveOllamaNumCtx,
+  isOllamaModelNotFound404, shouldStripOllamaNumCtx,
+} from '../utils/openai-compat.js';
+import { ApiKeyPool } from '../utils/api-key-pool.js';
+import {
+  SUMMARY_NO_DATA_LINES, isPlainObject, pickUpstreamMsg, reasonFromBodyText, classifyUpstreamError,
+  diagnoseUpstreamError, buildDiagHeaders, sendUpstreamError,
+  sendNotReplyError, sendOkBodyError, fetchFailureKind, fetchFailureNoRetry, readCapped,
+  UNREC_MAX_UNITS, PARSE_FAIL_MAX, MESSAGE_UNPROCESSABLE,
   DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs, formatUpstreamHeadersTimeoutMessage, isUpstreamHeadersTimeoutError,
 } from '../utils/upstream-errors.js';
 export { DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs };
@@ -57,7 +65,10 @@ function noteUsageIssues(messageId, model, usage) {
 // stays valid across server restarts (watchdog). Falls back to an ephemeral
 // port only if this one is already taken.
 export const PROXY_PORT = 8788;
-const RESERVED_OPENAI_PROXY_PORTS = new Set([6677, 8789, 8798, 8799]);
+const RESERVED_OPENAI_PROXY_PORTS = new Set([6677, 6689, 6710, 8789, 8798, 8799]);
+const MAX_TOTAL_UPSTREAM_ATTEMPTS = 6;
+const MAX_DISTINCT_KEYS_PER_REQ = 5;
+const FAILOVER_BUDGET_MS = 30_000;
 
 function parseValidPort(raw) {
   if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) return null;
@@ -66,7 +77,7 @@ function parseValidPort(raw) {
 }
 
 export function resolveConfiguredOpenAIProxyPort() {
-  const n = parseValidPort(process.env.CGUI_OPENAI_PROXY_PORT);
+  const n = parseValidPort(process.env.CGUI_OPENAI_PROXY_PORT || process.env.OPENAI_PROXY_PORT);
   if (n === null || RESERVED_OPENAI_PROXY_PORTS.has(n)) return null;
   const ownPort = parseValidPort(process.env.PORT);
   if (ownPort !== null && n === ownPort) return null;
@@ -111,9 +122,27 @@ export function setOpenAIUpstream(next) {
   const defaultModel = next.defaultModel
     ? String(next.defaultModel)
     : model;
+  const apiKey = next.apiKey ? String(next.apiKey) : '';
+  const apiKeys = Array.isArray(next.apiKeys) ? next.apiKeys : [];
+  const keyPoolStrategy = next.keyPoolStrategy === 'round_robin' ? 'round_robin' : 'failover';
+  const pool = next.pool instanceof ApiKeyPool
+    ? next.pool
+    : new ApiKeyPool({ primaryKey: apiKey, apiKeys, strategy: keyPoolStrategy });
+  const modelWindows = (next.modelWindows && typeof next.modelWindows === 'object' && !Array.isArray(next.modelWindows))
+    ? { ...next.modelWindows }
+    : null;
+  const contextWindow = (next.contextWindow !== undefined && next.contextWindow !== null && Number.isFinite(Number(next.contextWindow)) && Number(next.contextWindow) > 0)
+    ? Math.floor(Number(next.contextWindow))
+    : null;
   upstream = {
     baseURL: String(next.baseURL).replace(/\/+$/, ''),
-    apiKey: next.apiKey ? String(next.apiKey) : '',
+    apiKey,
+    apiKeys,
+    keyPoolStrategy,
+    providerKind: next.providerKind === 'ollama' ? 'ollama' : undefined,
+    contextWindow,
+    modelWindows,
+    pool,
     model,
     defaultModel,
     models: Array.isArray(next.models)
@@ -123,9 +152,13 @@ export function setOpenAIUpstream(next) {
   return upstream;
 }
 
+export function getOpenAIKeyPool() {
+  return upstream?.pool || null;
+}
+
 // 只读快照,仅供单测断言 setter 的 model/defaultModel 分离;产品路径不调用。
 export function getOpenAIUpstreamForTest() {
-  return upstream ? { ...upstream, models: [...upstream.models] } : null;
+  return upstream ? { ...upstream, models: [...upstream.models], apiKeys: [...upstream.apiKeys] } : null;
 }
 
 export function getProxyPort() {
@@ -410,9 +443,139 @@ function anthropicToolsToOpenAI(tools) {
     function: {
       name: t.name,
       description: t.description || '',
-      parameters: t.input_schema || { type: 'object', properties: {} },
+      parameters: sanitizeToolSchema(t.input_schema),
     },
   }));
+}
+
+function formatInvalidToolArgsMessage(toolName, reasonCode) {
+  const safeName = typeof toolName === 'string' && toolName.trim() ? toolName.trim().slice(0, 64) : '未知工具';
+  const reasonMap = {
+    tool_args_truncated: '上游截断或流异常中断导致工具参数不完整',
+    tool_args_too_large: '工具参数超过 256 KiB 安全上限',
+    tool_args_empty_after_unwrap: '工具参数解包后为空',
+    tool_args_unwrap_limit: '工具参数嵌套编码超过解包上限',
+    tool_args_not_object: '工具参数不是合法对象',
+    tool_args_invalid_json: '工具参数 JSON 格式损坏且无法安全修复',
+  };
+  const desc = reasonMap[reasonCode] || '工具参数格式异常且无法安全修复';
+  return `${desc}（工具：${safeName}，原因：${reasonCode || 'invalid_tool_args'}）`;
+}
+
+function sendInvalidToolArgsError(res, toolName, reasonCode, ctx) {
+  const headers = buildDiagHeaders({ category: 'invalid_tool_args' }, ctx?.failoverTried || 0);
+  sendUpstreamError(res, {
+    status: 502,
+    type: 'api_error',
+    message: formatInvalidToolArgsMessage(toolName, reasonCode),
+    noRetry: true,
+    secrets: ctx?.secrets || [],
+    headers,
+  });
+}
+
+function buildOllamaChatRequest(body, up) {
+  const toolIdToName = new Map();
+  const messages = [];
+  const sysText = systemToText(body.system);
+  if (sysText) messages.push({ role: 'system', content: sysText });
+
+  for (const m of body.messages || []) {
+    if (!m || !m.role) continue;
+    if (typeof m.content === 'string') {
+      messages.push({ role: m.role, content: m.content });
+      continue;
+    }
+    if (!Array.isArray(m.content)) {
+      messages.push({ role: m.role, content: '' });
+      continue;
+    }
+    if (m.role === 'assistant') {
+      const textParts = [];
+      const thinkingParts = [];
+      const toolCalls = [];
+      for (const b of m.content) {
+        if (!b || typeof b !== 'object') continue;
+        if (b.type === 'text' && typeof b.text === 'string') textParts.push(b.text);
+        else if (b.type === 'thinking' && typeof b.thinking === 'string') thinkingParts.push(b.thinking);
+        else if (b.type === 'tool_use') {
+          if (b.id && b.name) toolIdToName.set(b.id, b.name);
+          toolCalls.push({
+            ...(b.id ? { id: b.id } : {}),
+            function: {
+              name: b.name || '',
+              arguments: isPlainObject(b.input) ? b.input : {},
+            },
+          });
+        }
+      }
+      const msg = { role: 'assistant', content: textParts.join('') };
+      if (thinkingParts.length > 0) msg.thinking = thinkingParts.join('');
+      if (toolCalls.length > 0) msg.tool_calls = toolCalls;
+      messages.push(msg);
+      continue;
+    }
+    // user（可能含 tool_result / image / text）
+    const toolMsgs = [];
+    const textParts = [];
+    const images = [];
+    for (const b of m.content) {
+      if (!b || typeof b !== 'object') continue;
+      if (b.type === 'tool_result') {
+        let content = '';
+        if (typeof b.content === 'string') content = b.content;
+        else if (Array.isArray(b.content)) {
+          content = b.content.map((x) => (typeof x === 'string' ? x : (x?.text || ''))).join('\n');
+        }
+        const toolName = toolIdToName.get(b.tool_use_id) || b.name || '';
+        toolMsgs.push({ role: 'tool', ...(toolName ? { tool_name: toolName } : {}), content });
+      } else if (b.type === 'image' && b.source?.type === 'base64' && typeof b.source.data === 'string' && b.source.data) {
+        images.push(b.source.data);
+      } else if (b.type === 'text' && typeof b.text === 'string') {
+        textParts.push(b.text);
+      }
+    }
+    for (const tm of toolMsgs) messages.push(tm);
+    if (textParts.length > 0 || images.length > 0 || toolMsgs.length === 0) {
+      const um = { role: m.role, content: textParts.join('') };
+      if (images.length > 0) um.images = images;
+      messages.push(um);
+    }
+  }
+
+  const explicitOptions = isPlainObject(body.options) ? { ...body.options } : {};
+  const hasExplicitNumCtx = Number.isInteger(explicitOptions.num_ctx) && explicitOptions.num_ctx > 0;
+  const bareModel = String(body.model || '').replace(/\[1m\]/i, '');
+  const numCtx = resolveOllamaNumCtx(bareModel, up, explicitOptions, resolveModelWindow);
+  explicitOptions.num_ctx = numCtx;
+
+  const req = {
+    model: bareModel,
+    messages,
+    stream: body.stream === true,
+    options: explicitOptions,
+  };
+  if (typeof body.temperature === 'number' && req.options.temperature === undefined) req.options.temperature = body.temperature;
+  if (typeof body.top_p === 'number' && req.options.top_p === undefined) req.options.top_p = body.top_p;
+  if (body.max_tokens && req.options.num_predict === undefined) req.options.num_predict = body.max_tokens;
+  if (!req.stream && Array.isArray(body.stop_sequences)) {
+    const stop = body.stop_sequences.filter((s) => typeof s === 'string' && s.length > 0).slice(0, 4);
+    if (stop.length) req.options.stop = stop;
+  }
+  const tools = anthropicToolsToOpenAI(body.tools);
+  if (tools && tools.length) req.tools = tools;
+  if (body.thinking?.type === 'enabled') req.think = true;
+  else if (body.thinking?.type === 'disabled') req.think = false;
+  return { req, numCtxAutoInjected: !hasExplicitNumCtx };
+}
+
+function normalizeOllamaUsage(json) {
+  const inputTokens = Number.isFinite(json?.prompt_eval_count) ? Math.max(0, Math.floor(json.prompt_eval_count)) : 0;
+  const outputTokens = Number.isFinite(json?.eval_count) ? Math.max(0, Math.floor(json.eval_count)) : 0;
+  const cached = Number.isFinite(json?.prompt_eval_cached_count) ? Math.max(0, Math.floor(json.prompt_eval_cached_count)) : 0;
+  const out = { input_tokens: inputTokens, output_tokens: outputTokens };
+  if (cached > 0) out.cache_read_input_tokens = cached;
+  return out;
 }
 
 // r96 反向约束(别"顺手补齐"):本函数**故意不发** user / user_id,也不读请求体里的
@@ -562,7 +725,15 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
   //   sawNonBlank:见过任何非空行;unrecParts:累积的不认识的内容(总量最多 65536 个码元)。
   // 只更新标记,不改变任何行原有的处理。
   let sawData = false;
+  let sawDone = false;
   let sawNonBlank = false;
+  let streamAborted = false;
+  let successNotified = false;
+  const notifySuccessOnce = () => {
+    if (successNotified || aborted) return;
+    successNotified = true;
+    ctx?.onSuccess?.();
+  };
   // 不认识的内容全部累积(多行 JSON / 纯文本 / 网页只记第一行会丢掉上游原话):数组加计数,
   // 流结束时 join 一次;总量(含换行分隔)到 65536 个码元后不再累积。不做逐行拼接再截断(平方级)。
   const unrecParts = [];
@@ -586,7 +757,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
     if (line.startsWith('data:')) {
       const payload = line.slice(5).trim();
       if (!payload) return undefined; // R240-11 第 5 条:空负载 data: 行当心跳,不计失败、不记不认识内容
-      if (payload === '[DONE]') { sawData = true; return undefined; }
+      if (payload === '[DONE]') { sawData = true; sawDone = true; return undefined; }
       const j = parseCounted(payload);
       if (j === PARSE_FAILED) noteUnrec(payload); else noteShape(j, payload);
       return j;
@@ -612,6 +783,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
   const ensureStarted = () => {
     if (started) return;
     started = true;
+    ctx?.onStreamStarted?.();
     timingEntry = recordProxyTimingStart(msgId, {
       requestStartMs: ctx?.attemptStartedAt ?? ctx?.startedAt ?? Date.now(),
       firstContentMs: replayRaw ? null : firstContentMs,
@@ -622,6 +794,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
+      ...(ctx?.failoverTried > 0 ? { 'x-cgui-key-failover-tried': String(ctx.failoverTried) } : {}),
     });
     sse(clientRes, 'message_start', {
       type: 'message_start',
@@ -651,6 +824,10 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
     aborted = true;
     abortProxyTiming(timingEntry);
     upstreamRes.stop?.();
+    if (!started && typeof ctx?.onPreStreamError === 'function') {
+      ctx.onPreStreamError(chunk);
+      return;
+    }
     withFallbackEnd(() => {
       sendOkBodyError(clientRes, chunk, ctx, normalizeContextOverflow);
     });
@@ -662,15 +839,31 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
   let thinkingOpen = false; // r26-G11:thinking 块(上游 reasoning_content 翻译而来)
   // r151r:纯空白思考不开块。官方接口以 "each thinking block must contain non-whitespace
   // thinking" 拒收纯空白 thinking 块,而命令行会把这里发出的块原样写进会话记录。
-  // 没有打开的 thinking 块时,思考片段先进这个缓冲;出现第一个非空白字符才开块,缓冲
-  // (含前导空白)一并发出。开块前遇到正文、新的工具调用或流结束(即会关闭该 thinking
-  // 块的时机)时缓冲仍全是空白 → 丢弃。块序号只在真正开块时分配,所以仍从 0 连续。
-  // 不变式:缓冲非空时一定没有打开的 thinking 块,且缓冲内容全是空白。
   let pendingThinking = '';
+  const thinkParser = createThinkTagParser();
   let nextIndex = 0;
   const toolBlocks = new Map(); // openaiToolIndex → { anthropicIndex, id, name, jsonBuf }
   let finishReason = null;
   let usage = null;
+
+  const emitParsedThinkEvents = (evs) => {
+    if (!evs || evs.length === 0) return;
+    for (const ev of evs) {
+      if (!ev || !ev.text) continue;
+      if (ev.type === 'thinking') {
+        const idx = ensureThinkingBlock();
+        sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: idx,
+          delta: { type: 'thinking_delta', thinking: ev.text } });
+        if (toolBlocks.size === 0) notifySuccessOnce();
+      } else {
+        pendingThinking = '';
+        const idx = ensureTextBlock();
+        sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: idx,
+          delta: { type: 'text_delta', text: ev.text } });
+        if (toolBlocks.size === 0) notifySuccessOnce();
+      }
+    }
+  };
 
   const closeThinkingBlock = () => {
     if (thinkingOpen !== false) {
@@ -736,7 +929,8 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
     // 没有分支被静默丢弃 → 翻成 anthropic thinking 流(thinking_delta,与 anthropic
     // 路 thinking 块输出形态对齐)。放在 content 分支前:reasoning 正常先于正文到达。
     if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length) {
-      ensureStarted(); // 与改前同一时机发 message_start(纯空白片段也算上游已开始输出)
+      // 双通道共存：切入 reasoning_content 前，按到达顺序先冲刷未决行首围栏探测缓冲（≤32）与标签前缀缓冲（≤16）
+      emitParsedThinkEvents(thinkParser.flushPendingAsLiteral());
       pendingThinking += delta.reasoning_content;
       // 按不变式,缓冲里此前全是空白:只需看新片段有没有非空白字符(/\S/ 与 trim() 同一空白集)
       if (thinkingOpen !== false || /\S/.test(delta.reasoning_content)) {
@@ -744,36 +938,29 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
         sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: idx,
           delta: { type: 'thinking_delta', thinking: pendingThinking } });
         pendingThinking = '';
+        if (toolBlocks.size === 0) notifySuccessOnce();
       }
     }
 
     if (typeof delta.content === 'string' && delta.content.length) {
-      pendingThinking = ''; // 正文开始:还没开块的纯空白思考丢弃
-      const idx = ensureTextBlock();
-      sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: idx,
-        delta: { type: 'text_delta', text: delta.content } });
+      emitParsedThinkEvents(thinkParser.push(delta.content));
     }
 
     if (Array.isArray(delta.tool_calls)) {
-      // text must close before tool blocks open (Anthropic orders blocks)
+      // 延迟至 finish() 校验全部工具参数通过后再开 tool_use 块（纯工具流异常断流/损坏时可返回 HTTP 502 + invalid_tool_args）
       for (const tc of delta.tool_calls) {
         const oaIdx = tc.index ?? 0;
         let entry = toolBlocks.get(oaIdx);
         if (!entry) {
-          ensureStarted();
-          closeTextBlock();
-          closeThinkingBlock(); // G11:工具块前思考块也要闭合(块序合法)
+          emitParsedThinkEvents(thinkParser.flush());
           pendingThinking = ''; // r151r:工具调用开始,还没开块的纯空白思考丢弃
-          const aIdx = nextIndex++;
           entry = {
-            anthropicIndex: aIdx,
+            anthropicIndex: null,
             id: tc.id || ('toolu_' + oaIdx + '_' + msgId),
             name: tc.function?.name || '',
             jsonBuf: '',
           };
           toolBlocks.set(oaIdx, entry);
-          sse(clientRes, 'content_block_start', { type: 'content_block_start', index: aIdx,
-            content_block: { type: 'tool_use', id: entry.id, name: entry.name, input: {} } });
         }
         if (tc.id && !entry.id) entry.id = tc.id;
         if (tc.function?.name && !entry.name) entry.name = tc.function.name;
@@ -842,7 +1029,8 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
       if (pre !== undefined && pre !== PARSE_FAILED && pre?.error) { emitUpstreamError(pre); return; }
     } else {
       const payload = line.slice(5).trim();
-      if (payload && payload !== '[DONE]') { // R240-11 第 5 条:空负载 data: 行当心跳,不解析、不进 handleChunk
+      if (payload === '[DONE]') { sawData = true; sawDone = true; }
+      else if (payload) { // R240-11 第 5 条:空负载 data: 行当心跳,不解析、不进 handleChunk
         const j = pre !== undefined ? pre : parseCounted(payload);
         if (j !== undefined && j !== PARSE_FAILED) { try { handleChunk(j); } catch {} }
         if (aborted) return;
@@ -921,6 +1109,10 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
         aborted = true;
         abortProxyTiming(timingEntry);
         upstreamRes.stop?.();
+        if (typeof ctx?.onPreStreamNotReply === 'function') {
+          ctx.onPreStreamNotReply(pickUnrecognizedSource(unrecParts.join('\n'), replayRaw));
+          return;
+        }
         withFallbackEnd(() => {
           sendNotReplyError(clientRes, pickUnrecognizedSource(unrecParts.join('\n'), replayRaw), ctx);
         });
@@ -930,6 +1122,10 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
         aborted = true;
         abortProxyTiming(timingEntry);
         upstreamRes.stop?.();
+        if (typeof ctx?.onPreStreamNotReply === 'function') {
+          ctx.onPreStreamNotReply('', sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined);
+          return;
+        }
         withFallbackEnd(() => {
           sendNotReplyError(clientRes, '', ctx, sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined);
         });
@@ -937,19 +1133,39 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
       }
     }
     try {
+      emitParsedThinkEvents(thinkParser.flush());
+      // 严守失败闭合：先全量校验所有 tool_call 参数；若尚未写头且任一失败，直接返 HTTP 502 + invalid_tool_args
+      let validated = [];
+      if (toolBlocks.size > 0) {
+        const effectiveAborted = streamAborted || (!sawDone && !finishReason);
+        for (const entry of toolBlocks.values()) {
+          const rep = repairToolArgumentsJson(entry.jsonBuf, { finishReason, streamAborted: effectiveAborted });
+          if (!rep.ok) {
+            aborted = true;
+            abortProxyTiming(timingEntry);
+            upstreamRes.stop?.();
+            ctx?.onStreamFailed?.();
+            withFallbackEnd(() => {
+              sendInvalidToolArgsError(clientRes, entry.name, rep.error, ctx);
+            });
+            return;
+          }
+          validated.push({ entry, input: rep.value });
+        }
+      }
       ensureStarted(); // 空但成功的流:仍补出合法(空)的 anthropic 收尾
       closeTextBlock();
       closeThinkingBlock();
       pendingThinking = ''; // r151r:流结束时仍未开块的纯空白思考不发出
-      for (const entry of toolBlocks.values()) {
-        let input = {};
-        try { input = JSON.parse(entry.jsonBuf || '{}'); } catch {}
+      for (const { entry, input } of validated) {
+        const aIdx = entry.anthropicIndex !== null ? entry.anthropicIndex : nextIndex++;
+        entry.anthropicIndex = aIdx;
+        sse(clientRes, 'content_block_start', { type: 'content_block_start', index: aIdx,
+          content_block: { type: 'tool_use', id: entry.id, name: entry.name, input: {} } });
         const clean = JSON.stringify(sanitizeToolInput(entry.name, input));
-        if (clean !== '{}') {
-          sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: entry.anthropicIndex,
-            delta: { type: 'input_json_delta', partial_json: clean } });
-        }
-        sse(clientRes, 'content_block_stop', { type: 'content_block_stop', index: entry.anthropicIndex });
+        sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: aIdx,
+          delta: { type: 'input_json_delta', partial_json: clean } });
+        sse(clientRes, 'content_block_stop', { type: 'content_block_stop', index: aIdx });
       }
       noteUsageIssues(msgId, model, usage);
       finishProxyTiming(timingEntry, { finishedMs: Date.now() });
@@ -958,6 +1174,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
         usage: usage || { output_tokens: 0 } });
       sse(clientRes, 'message_stop', { type: 'message_stop' });
       sentStop = true;
+      notifySuccessOnce();
       ctx?.setOnClientClose?.(null);
       clientRes.end();
     } catch {
@@ -970,10 +1187,27 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
 
   upstreamRes.on('error', (err) => {
     if (aborted) return;
+    streamAborted = true;
+    // 若已开出工具调用块且流中途断开，一律走失败闭合（SSE event: error，不发 message_stop，不调 onSuccess）
+    if (toolBlocks.size > 0) {
+      aborted = true;
+      abortProxyTiming(timingEntry);
+      upstreamRes.stop?.();
+      ctx?.onStreamFailed?.();
+      const firstTool = toolBlocks.values().next().value;
+      withFallbackEnd(() => {
+        sendInvalidToolArgsError(clientRes, firstTool?.name, 'tool_args_truncated', ctx);
+      });
+      return;
+    }
     aborted = true;
     abortProxyTiming(timingEntry);
     upstreamRes.stop?.();
     if (!started) {
+      if (typeof ctx?.onPreStreamError === 'function') {
+        ctx.onPreStreamError({ __streamError: err });
+        return;
+      }
       // 服务商已回 200 后读正文断开:请求已发出、服务商可能已开始处理,重试可能重复扣费 → 别重试
       withFallbackEnd(() => {
         sendUpstreamError(clientRes, { status: 502, message: 'upstream stream error: ' + (err?.message || ''), noRetry: true, secrets: ctx.secrets });
@@ -984,8 +1218,17 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
   });
 }
 
+class InvalidToolArgsError extends Error {
+  constructor(toolName, reasonCode) {
+    super(formatInvalidToolArgsMessage(toolName, reasonCode));
+    this.code = 'INVALID_TOOL_ARGS';
+    this.toolName = toolName;
+    this.reasonCode = reasonCode;
+  }
+}
+
 // non-streaming fallback
-function openAIToAnthropicMessage(json, model) {
+function openAIToAnthropicMessage(json, model, { streamAborted = false } = {}) {
   const choice = (json.choices || [])[0] || {};
   const m = choice.message || {};
   const content = [];
@@ -994,12 +1237,23 @@ function openAIToAnthropicMessage(json, model) {
   if (typeof m.reasoning_content === 'string' && m.reasoning_content.trim() !== '') {
     content.push({ type: 'thinking', thinking: m.reasoning_content });
   }
-  if (m.content) content.push({ type: 'text', text: m.content });
+  if (typeof m.content === 'string' && m.content.length > 0) {
+    for (const seg of splitThinkTags(m.content)) {
+      if (!seg.text) continue;
+      if (seg.type === 'thinking') content.push({ type: 'thinking', thinking: seg.text });
+      else content.push({ type: 'text', text: seg.text });
+    }
+  }
   for (const tc of m.tool_calls || []) {
-    let input = {};
-    try { input = JSON.parse(tc.function?.arguments || '{}'); } catch {}
     const name = tc.function?.name;
-    content.push({ type: 'tool_use', id: tc.id, name, input: sanitizeToolInput(name, input) });
+    const rep = repairToolArgumentsJson(tc.function?.arguments, {
+      finishReason: choice.finish_reason,
+      streamAborted,
+    });
+    if (!rep.ok) {
+      throw new InvalidToolArgsError(name, rep.error);
+    }
+    content.push({ type: 'tool_use', id: tc.id, name, input: sanitizeToolInput(name, rep.value) });
   }
   const usage = normalizeOpenAIUsage(json.usage);
   const id = json.id || ('msg_' + Math.random().toString(36).slice(2));
@@ -1008,9 +1262,340 @@ function openAIToAnthropicMessage(json, model) {
     id,
     type: 'message', role: 'assistant', model, content,
     stop_reason: STOP_MAP[choice.finish_reason] || 'end_turn', stop_sequence: null,
-    // W8/BB4/r96:与流式同一份候选表与换算(utils/openai-usage.js),两条路不得再各写一遍。
     usage,
   };
+}
+
+function ollamaToAnthropicMessage(json, model) {
+  const msg = isPlainObject(json?.message) ? json.message : {};
+  const content = [];
+  const id = json?.id || ('msg_' + Math.random().toString(36).slice(2, 14));
+  if (typeof msg.thinking === 'string' && /\S/.test(msg.thinking)) {
+    content.push({ type: 'thinking', thinking: msg.thinking });
+  }
+  if (typeof msg.content === 'string' && msg.content.length > 0) {
+    for (const seg of splitThinkTags(msg.content)) {
+      if (!seg.text) continue;
+      if (seg.type === 'thinking') content.push({ type: 'thinking', thinking: seg.text });
+      else content.push({ type: 'text', text: seg.text });
+    }
+  }
+  const doneReason = json?.done_reason || null;
+  const tcs = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+  for (let i = 0; i < tcs.length; i += 1) {
+    const tc = tcs[i];
+    const name = tc?.function?.name || '';
+    const tcId = tc?.id || `toolu_ollama_${i}_${id}`;
+    const rep = repairToolArgumentsJson(tc?.function?.arguments, {
+      finishReason: doneReason,
+      streamAborted: false,
+    });
+    if (!rep.ok) throw new InvalidToolArgsError(name, rep.error);
+    content.push({ type: 'tool_use', id: tcId, name, input: sanitizeToolInput(name, rep.value) });
+  }
+  const usage = normalizeOllamaUsage(json);
+  noteUsageIssues(id, model, usage);
+  const stopReason = STOP_MAP[doneReason] || (tcs.length > 0 ? 'tool_use' : 'end_turn');
+  return {
+    id,
+    type: 'message', role: 'assistant', model, content,
+    stop_reason: stopReason, stop_sequence: null,
+    usage,
+  };
+}
+
+export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
+  const msgId = 'msg_' + Math.random().toString(36).slice(2, 14);
+  let started = false;
+  let aborted = false;
+  let sentStop = false;
+  let sawDone = false;
+  let sawData = false;
+  let streamAborted = false;
+  let successNotified = false;
+  let firstContentMs = null;
+  let timingEntry = null;
+  let textOpen = false;
+  let thinkingOpen = false;
+  let pendingThinking = '';
+  const thinkParser = createThinkTagParser();
+  let nextIndex = 0;
+  const toolBlocks = new Map();
+  let finishReason = null;
+  let usage = null;
+  const unrecParts = [];
+  let unrecUnits = 0;
+  let parseFailures = 0;
+
+  const notifySuccessOnce = () => {
+    if (successNotified || aborted) return;
+    successNotified = true;
+    ctx?.onSuccess?.();
+  };
+
+  ctx?.setOnClientClose?.(() => {
+    if (clientRes.writableEnded) return;
+    aborted = true;
+    if (!sentStop) abortProxyTiming(timingEntry);
+    upstreamRes.stop?.();
+  });
+
+  const ensureStarted = () => {
+    if (started) return;
+    started = true;
+    ctx?.onStreamStarted?.();
+    timingEntry = recordProxyTimingStart(msgId, {
+      requestStartMs: ctx?.attemptStartedAt ?? ctx?.startedAt ?? Date.now(),
+      firstContentMs,
+      source: 'openai-proxy-ollama',
+    });
+    clientRes.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      ...(ctx?.failoverTried > 0 ? { 'x-cgui-key-failover-tried': String(ctx.failoverTried) } : {}),
+    });
+    sse(clientRes, 'message_start', {
+      type: 'message_start',
+      message: { id: msgId, type: 'message', role: 'assistant', model, content: [],
+        stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } },
+    });
+  };
+  const closeThinkingBlock = () => {
+    if (thinkingOpen !== false) {
+      sse(clientRes, 'content_block_stop', { type: 'content_block_stop', index: thinkingOpen });
+      thinkingOpen = false;
+    }
+  };
+  const closeTextBlock = () => {
+    if (textOpen !== false) {
+      sse(clientRes, 'content_block_stop', { type: 'content_block_stop', index: textOpen });
+      textOpen = false;
+    }
+  };
+  const ensureThinkingBlock = () => {
+    ensureStarted();
+    if (thinkingOpen === false) {
+      closeTextBlock();
+      const idx = nextIndex++;
+      sse(clientRes, 'content_block_start', { type: 'content_block_start', index: idx,
+        content_block: { type: 'thinking', thinking: '' } });
+      thinkingOpen = idx;
+    }
+    return thinkingOpen;
+  };
+  const ensureTextBlock = () => {
+    ensureStarted();
+    if (textOpen === false) {
+      closeThinkingBlock();
+      const idx = nextIndex++;
+      sse(clientRes, 'content_block_start', { type: 'content_block_start', index: idx,
+        content_block: { type: 'text', text: '' } });
+      textOpen = idx;
+    }
+    return textOpen;
+  };
+  const emitParsed = (evs) => {
+    for (const ev of evs) {
+      if (!ev || !ev.text) continue;
+      if (ev.type === 'thinking') {
+        const idx = ensureThinkingBlock();
+        sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: idx,
+          delta: { type: 'thinking_delta', thinking: ev.text } });
+        if (toolBlocks.size === 0) notifySuccessOnce();
+      } else {
+        pendingThinking = '';
+        const idx = ensureTextBlock();
+        sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: idx,
+          delta: { type: 'text_delta', text: ev.text } });
+        if (toolBlocks.size === 0) notifySuccessOnce();
+      }
+    }
+  };
+
+  const handleLine = (raw) => {
+    if (aborted) return;
+    const line = raw.trim();
+    if (!line) return;
+    let j;
+    try { j = JSON.parse(line); } catch {
+      parseFailures++;
+      const room = UNREC_MAX_UNITS - unrecUnits;
+      if (room > 0) { const p = line.slice(0, room); unrecParts.push(p); unrecUnits += p.length + 1; }
+      return;
+    }
+    if (!isPlainObject(j)) {
+      const room = UNREC_MAX_UNITS - unrecUnits;
+      if (room > 0) { const p = line.slice(0, room); unrecParts.push(p); unrecUnits += p.length + 1; }
+      return;
+    }
+    if (j.error) {
+      aborted = true;
+      abortProxyTiming(timingEntry);
+      upstreamRes.stop?.();
+      if (!started && typeof ctx?.onPreStreamError === 'function') {
+        ctx.onPreStreamError(j);
+        return;
+      }
+      sendOkBodyError(clientRes, j, ctx, normalizeContextOverflow);
+      return;
+    }
+    sawData = true;
+    const m = isPlainObject(j.message) ? j.message : {};
+    if (firstContentMs === null && ((typeof m.thinking === 'string' && m.thinking) || (typeof m.content === 'string' && m.content) || (Array.isArray(m.tool_calls) && m.tool_calls.length))) {
+      firstContentMs = Date.now();
+      if (timingEntry) updateProxyTimingFirstContent(timingEntry, firstContentMs);
+    }
+    if (typeof m.thinking === 'string' && m.thinking.length) {
+      emitParsed(thinkParser.flushPendingAsLiteral());
+      pendingThinking += m.thinking;
+      if (thinkingOpen !== false || /\S/.test(m.thinking)) {
+        const idx = ensureThinkingBlock();
+        sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: idx,
+          delta: { type: 'thinking_delta', thinking: pendingThinking } });
+        pendingThinking = '';
+        if (toolBlocks.size === 0) notifySuccessOnce();
+      }
+    }
+    if (typeof m.content === 'string' && m.content.length) {
+      emitParsed(thinkParser.push(m.content));
+    }
+    if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      for (let i = 0; i < m.tool_calls.length; i += 1) {
+        const tc = m.tool_calls[i];
+        emitParsed(thinkParser.flush());
+        pendingThinking = '';
+        const idxKey = toolBlocks.size;
+        const id = tc?.id || `toolu_ollama_${idxKey}_${msgId}`;
+        const name = tc?.function?.name || '';
+        const args = tc?.function?.arguments;
+        const jsonBuf = typeof args === 'string' ? args : (args !== undefined ? JSON.stringify(args) : '');
+        const entry = { anthropicIndex: null, id, name, jsonBuf };
+        toolBlocks.set(idxKey, entry);
+      }
+    }
+    if (j.done === true) {
+      sawDone = true;
+      finishReason = j.done_reason || (toolBlocks.size > 0 ? 'tool_calls' : 'stop');
+      usage = normalizeOllamaUsage(j);
+    }
+  };
+
+  const finish = () => {
+    if (aborted) return;
+    if (!started && !sawData) {
+      aborted = true;
+      abortProxyTiming(timingEntry);
+      upstreamRes.stop?.();
+      if (typeof ctx?.onPreStreamNotReply === 'function') {
+        ctx.onPreStreamNotReply(unrecParts.join('\n'));
+        return;
+      }
+      sendNotReplyError(clientRes, unrecParts.join('\n'), ctx);
+      return;
+    }
+    try {
+      emitParsed(thinkParser.flush());
+      let validated = [];
+      if (toolBlocks.size > 0) {
+        const effectiveAborted = streamAborted || !sawDone;
+        for (const entry of toolBlocks.values()) {
+          const rep = repairToolArgumentsJson(entry.jsonBuf, { finishReason, streamAborted: effectiveAborted });
+          if (!rep.ok) {
+            aborted = true;
+            abortProxyTiming(timingEntry);
+            upstreamRes.stop?.();
+            ctx?.onStreamFailed?.();
+            sendInvalidToolArgsError(clientRes, entry.name, rep.error, ctx);
+            return;
+          }
+          validated.push({ entry, input: rep.value });
+        }
+      }
+      ensureStarted();
+      closeTextBlock();
+      closeThinkingBlock();
+      pendingThinking = '';
+      for (const { entry, input } of validated) {
+        const aIdx = entry.anthropicIndex !== null ? entry.anthropicIndex : nextIndex++;
+        entry.anthropicIndex = aIdx;
+        sse(clientRes, 'content_block_start', { type: 'content_block_start', index: aIdx,
+          content_block: { type: 'tool_use', id: entry.id, name: entry.name, input: {} } });
+        const clean = JSON.stringify(sanitizeToolInput(entry.name, input));
+        sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: aIdx,
+          delta: { type: 'input_json_delta', partial_json: clean } });
+        sse(clientRes, 'content_block_stop', { type: 'content_block_stop', index: aIdx });
+      }
+      noteUsageIssues(msgId, model, usage);
+      finishProxyTiming(timingEntry, { finishedMs: Date.now() });
+      sse(clientRes, 'message_delta', { type: 'message_delta',
+        delta: { stop_reason: STOP_MAP[finishReason] || (toolBlocks.size > 0 ? 'tool_use' : 'end_turn'), stop_sequence: null },
+        usage: usage || { output_tokens: 0 } });
+      sse(clientRes, 'message_stop', { type: 'message_stop' });
+      sentStop = true;
+      notifySuccessOnce();
+      ctx?.setOnClientClose?.(null);
+      clientRes.end();
+    } catch {
+      if (!sentStop) abortProxyTiming(timingEntry);
+      if (!clientRes.writableEnded) { try { clientRes.end(); } catch {} }
+    }
+  };
+
+  const decoder = new TextDecoder('utf-8');
+  let rem = '';
+  upstreamRes.on('data', (chunk) => {
+    if (aborted) return;
+    rem += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
+    let nl;
+    while ((nl = rem.indexOf('\n')) !== -1) {
+      const line = rem.slice(0, nl);
+      rem = rem.slice(nl + 1);
+      handleLine(line);
+      if (aborted || parseFailures >= PARSE_FAIL_MAX) {
+        if (!aborted && parseFailures >= PARSE_FAIL_MAX) {
+          aborted = true;
+          abortProxyTiming(timingEntry);
+          upstreamRes.stop?.();
+          sendUpstreamError(clientRes, { status: 502, message: '上游流解析失败次数过多,回复不完整,已中止', noRetry: true, secrets: ctx.secrets });
+        }
+        return;
+      }
+    }
+    if (rem.length > STREAM_LINE_MAX_UNITS) {
+      parseFailures++;
+      rem = '';
+    }
+  });
+  upstreamRes.on('end', () => {
+    if (aborted) return;
+    rem += decoder.decode();
+    if (rem.trim()) handleLine(rem);
+    rem = '';
+    finish();
+  });
+  upstreamRes.on('error', (err) => {
+    if (aborted) return;
+    streamAborted = true;
+    aborted = true;
+    abortProxyTiming(timingEntry);
+    upstreamRes.stop?.();
+    if (toolBlocks.size > 0) {
+      ctx?.onStreamFailed?.();
+      const firstTool = toolBlocks.values().next().value;
+      sendInvalidToolArgsError(clientRes, firstTool?.name, 'tool_args_truncated', ctx);
+      return;
+    }
+    if (!started && typeof ctx?.onPreStreamError === 'function') {
+      ctx.onPreStreamError({ __streamError: err });
+      return;
+    }
+    if (!started) {
+      sendUpstreamError(clientRes, { status: 502, message: 'upstream stream error: ' + (err?.message || ''), noRetry: true, secrets: ctx.secrets });
+    } else {
+      try { clientRes.end(); } catch {}
+    }
+  });
 }
 
 // 上游 HTTP 200 的两种出错(r240,写出口在 utils/upstream-errors.js):
@@ -1034,6 +1619,7 @@ function isReplyShape(j) {
 // R240-11 第 5 条:空负载 data: 行(心跳)跳过,不计入解析失败、不记不认识的内容(与流式转换同口径)。
 function respondAggregatedStream(clientRes, txt, model, ctx) {
   let sawData = false;
+  let sawDone = false;
   let sawNonBlank = false;
   let errorChunk = null;
   const unrec = [];
@@ -1086,7 +1672,7 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
     if (line.startsWith('data:')) {
       payload = line.slice(5).trim();
       if (!payload) continue; // R240-11 第 5 条:空负载 data: 行当心跳,不算解析失败、不记不认识内容
-      if (payload === '[DONE]') { sawData = true; continue; }
+      if (payload === '[DONE]') { sawData = true; sawDone = true; continue; }
     } else if (line[0] === ':' || /^(event|id|retry):/.test(line)) {
       continue; // SSE 字段行与注释(心跳)
     }
@@ -1095,7 +1681,11 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
     take(j, payload);
     if (failures >= PARSE_FAIL_MAX || (!sawData && unrecUnits >= UNREC_MAX_UNITS)) break;
   }
-  if (errorChunk) { sendOkBodyError(clientRes, errorChunk, ctx, normalizeContextOverflow); return; }
+  if (errorChunk) {
+    if (typeof ctx?.onPreStreamError === 'function') { ctx.onPreStreamError(errorChunk); return; }
+    sendOkBodyError(clientRes, errorChunk, ctx, normalizeContextOverflow);
+    return;
+  }
   if (!sawData) {
     if (unrec.length > 0) sendNotReplyError(clientRes, pickUnrecognizedSource(unrec.join('\n'), txt), ctx);
     else sendNotReplyError(clientRes, '', ctx, sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined);
@@ -1107,8 +1697,19 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
     message.tool_calls = [...tools.entries()].sort((a, b) => a[0] - b[0])
       .map(([idx, t]) => ({ ...t, id: t.id || ('toolu_' + idx + '_' + Math.random().toString(36).slice(2, 10)) }));
   }
-  const msg = openAIToAnthropicMessage({ id, choices: [{ index: 0, message, finish_reason: finishReason }], usage }, model);
+  let msg;
+  try {
+    const streamAborted = tools.size > 0 && !sawDone && !finishReason;
+    msg = openAIToAnthropicMessage({ id, choices: [{ index: 0, message, finish_reason: finishReason }], usage }, model, { streamAborted });
+  } catch (err) {
+    if (err?.code === 'INVALID_TOOL_ARGS') {
+      sendInvalidToolArgsError(clientRes, err.toolName, err.reasonCode, ctx);
+      return;
+    }
+    throw err;
+  }
   if (clientRes.writableEnded || clientRes.destroyed) return;
+  ctx?.onSuccess?.();
   const timingEntry = recordProxyTimingStart(msg.id, {
     requestStartMs: ctx?.attemptStartedAt ?? ctx?.startedAt ?? Date.now(),
     finishedMs: Date.now(),
@@ -1116,7 +1717,10 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
     source: 'openai-proxy',
   });
   try {
-    clientRes.writeHead(200, { 'Content-Type': 'application/json' });
+    clientRes.writeHead(200, {
+      'Content-Type': 'application/json',
+      ...(ctx?.failoverTried > 0 ? { 'x-cgui-key-failover-tried': String(ctx.failoverTried) } : {}),
+    });
     clientRes.end(JSON.stringify(msg));
   } catch (err) {
     abortProxyTiming(timingEntry);
@@ -1124,42 +1728,121 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
   }
 }
 
+async function respondOllamaOk(upstreamResp, wantStream, clientRes, model, ctx) {
+  if (wantStream) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (val) => { if (!settled) { settled = true; resolve(val); } };
+      const innerCtx = {
+        ...ctx,
+        onStreamStarted: () => { ctx?.onStreamStarted?.(); done({ retry: false }); },
+        onStreamFailed: () => { ctx?.onStreamFailed?.(); done({ retry: false }); },
+        onPreStreamError: (chunk) => done({ retry: true, errorChunk: chunk }),
+        onPreStreamNotReply: (raw) => done({ retry: false, notReplyRaw: raw }),
+      };
+      const s = streamFromWeb(upstreamResp.body);
+      ctx.registerStream?.(s);
+      streamOllamaToAnthropic(s, clientRes, model, innerCtx);
+    });
+  }
+  const { buf, overflow, failed: readFailed } = await readCapped(upstreamResp.body, OK_BODY_MAX_BYTES);
+  if (readFailed) {
+    clientRes.writeHead(200, { 'Content-Type': 'application/json' });
+    clientRes.end(JSON.stringify(openAIToAnthropicMessage({}, model)));
+    return { retry: false };
+  }
+  if (overflow) { sendNotReplyError(clientRes, new TextDecoder().decode(buf.subarray(0, 64 * 1024)), ctx); return { retry: false }; }
+  const txt = new TextDecoder().decode(buf);
+  if (!txt.trim()) { sendNotReplyError(clientRes, '', ctx); return { retry: false }; }
+  let j = null;
+  try { j = JSON.parse(txt); } catch {}
+  if (j && j.error) return { retry: true, errorChunk: j };
+  if (isPlainObject(j) && isPlainObject(j.message)) {
+    let msg;
+    try { msg = ollamaToAnthropicMessage(j, model); } catch (err) {
+      if (err?.code === 'INVALID_TOOL_ARGS') {
+        sendInvalidToolArgsError(clientRes, err.toolName, err.reasonCode, ctx);
+        return { retry: false };
+      }
+      throw err;
+    }
+    if (clientRes.writableEnded || clientRes.destroyed) return { retry: false };
+    ctx?.onSuccess?.();
+    const timingEntry = recordProxyTimingStart(msg.id, {
+      requestStartMs: ctx?.attemptStartedAt ?? ctx?.startedAt ?? Date.now(),
+      finishedMs: Date.now(),
+      nonStreaming: true,
+      source: 'openai-proxy-ollama',
+    });
+    try {
+      clientRes.writeHead(200, {
+        'Content-Type': 'application/json',
+        ...(ctx?.failoverTried > 0 ? { 'x-cgui-key-failover-tried': String(ctx.failoverTried) } : {}),
+      });
+      clientRes.end(JSON.stringify(msg));
+    } catch (err) {
+      abortProxyTiming(timingEntry);
+      throw err;
+    }
+    return { retry: false };
+  }
+  sendNotReplyError(clientRes, isPlainObject(j) ? j : txt, ctx);
+  return { retry: false };
+}
+
 async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
   if (wantStream) {
     const ct = upstreamResp.headers.get('content-type') || '';
     if (/event-stream/i.test(ct)) {
+      if (ctx?.allowPreStreamRetry) {
+        return new Promise((resolve) => {
+          let settled = false;
+          const done = (val) => { if (!settled) { settled = true; resolve(val); } };
+          const innerCtx = {
+            ...ctx,
+            onStreamStarted: () => { ctx?.onStreamStarted?.(); done({ retry: false }); },
+            onStreamFailed: () => { ctx?.onStreamFailed?.(); done({ retry: false }); },
+            onPreStreamError: (chunk) => done({ retry: true, errorChunk: chunk }),
+            onPreStreamNotReply: (raw, sumOverride) => done({ retry: false, notReplyRaw: raw, summaryOverride: sumOverride }),
+          };
+          const s = streamFromWeb(upstreamResp.body);
+          ctx.registerStream?.(s);
+          streamOpenAIToAnthropic(s, clientRes, model, innerCtx);
+        });
+      }
       const s = streamFromWeb(upstreamResp.body);
       ctx.registerStream?.(s);
       streamOpenAIToAnthropic(s, clientRes, model, ctx);
-      return;
+      return { retry: false };
     }
   }
-  // 判官项3:劣质中转常把真 SSE body 错标成 text/plain/缺失 CT——直接 .json() 必失败。先试 JSON(保住 A 的
-  // 200+error 归类,即使 error 文案里恰好含 "data:" 也不会误判),解析失败且 body 有行首 data: 时按流处理。
-  // ponytail: 回放是整体缓冲,错标 CT 的上游丢增量流式;要保首字延迟再做首块嗅探。
-  // r178b:非流式也先读成文本再解析(要拿得到原文做摘要);解析成功时结果与原来的 .json() 相同。
-  // 最多读 16MB;解码与 .text() 相同(UTF-8,去掉开头的 BOM)。
   const { buf, overflow, failed: readFailed } = await readCapped(upstreamResp.body, OK_BODY_MAX_BYTES);
-  // 读响应体中途失败(连接中途断开)不属于三类中的任何一类:保持改之前的行为,回 200 空消息,
-  // 命令行会自动重试一次(中途断线是瞬时故障,也不能说成「响应体为空」)。
   if (readFailed) {
     clientRes.writeHead(200, { 'Content-Type': 'application/json' });
     clientRes.end(JSON.stringify(openAIToAnthropicMessage({}, model)));
-    return;
+    return { retry: false };
   }
-  // 超过 16MB:不是正常回复,已停读;按第 3 类回 502 + 别重试,摘要只取开头 64KB
-  if (overflow) { sendNotReplyError(clientRes, new TextDecoder().decode(buf.subarray(0, 64 * 1024)), ctx); return; }
+  if (overflow) { sendNotReplyError(clientRes, new TextDecoder().decode(buf.subarray(0, 64 * 1024)), ctx); return { retry: false }; }
   const txt = new TextDecoder().decode(buf);
-  // 规则 1:空响应体 → 第 3 类
-  if (!txt.trim()) { sendNotReplyError(clientRes, '', ctx); return; }
+  if (!txt.trim()) { sendNotReplyError(clientRes, '', ctx); return { retry: false }; }
   let j = null;
   try { j = JSON.parse(txt); } catch {}
-  // 规则 2:带真值 error → 200 但内容是错误,按归类表(r240)
-  if (j && j.error) { sendOkBodyError(clientRes, j, ctx, normalizeContextOverflow); return; }
-  // 规则 3:回复的形状 → 第 1 / 2 类,照旧转换
+  if (j && j.error) {
+    if (ctx?.allowPreStreamRetry) return { retry: true, errorChunk: j };
+    sendOkBodyError(clientRes, j, ctx, normalizeContextOverflow);
+    return { retry: false };
+  }
   if (isReplyShape(j)) {
-    const msg = openAIToAnthropicMessage(j, model);
-    if (clientRes.writableEnded || clientRes.destroyed) return;
+    let msg;
+    try { msg = openAIToAnthropicMessage(j, model); } catch (err) {
+      if (err?.code === 'INVALID_TOOL_ARGS') {
+        sendInvalidToolArgsError(clientRes, err.toolName, err.reasonCode, ctx);
+        return { retry: false };
+      }
+      throw err;
+    }
+    if (clientRes.writableEnded || clientRes.destroyed) return { retry: false };
+    ctx?.onSuccess?.();
     const timingEntry = recordProxyTimingStart(msg.id, {
       requestStartMs: ctx?.attemptStartedAt ?? ctx?.startedAt ?? Date.now(),
       finishedMs: Date.now(),
@@ -1167,29 +1850,32 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
       source: 'openai-proxy',
     });
     try {
-      clientRes.writeHead(200, { 'Content-Type': 'application/json' });
+      clientRes.writeHead(200, {
+        'Content-Type': 'application/json',
+        ...(ctx?.failoverTried > 0 ? { 'x-cgui-key-failover-tried': String(ctx.failoverTried) } : {}),
+      });
       clientRes.end(JSON.stringify(msg));
     } catch (err) {
       abortProxyTiming(timingEntry);
       throw err;
     }
-    return;
+    return { retry: false };
   }
-  // 行首(可带空白)的 data: 行。与 /(^|\n)\s*data:/ 等价;\s* 会跨行回溯,正文是大量换行时耗时按平方增长,这里只在一行内回溯。
   if (!j && /(?:^|\n)[^\S\n]*data:/.test(txt)) {
-    // 规则 4:流式请求 → 回放给流转换,整段原文作摘要来源
     if (wantStream) {
       const s = streamFromWeb(new Response(txt).body);
       ctx.registerStream?.(s);
       streamOpenAIToAnthropic(s, clientRes, model, ctx, txt);
-      return;
+      return { retry: false };
     }
-    // 规则 5(r240 A16):非流式请求收到流式文本 → 合成完整回复,或按流里的错误报错
-    respondAggregatedStream(clientRes, txt, model, ctx);
-    return;
+    let aggErr = null;
+    const innerCtx = ctx?.allowPreStreamRetry ? { ...ctx, onPreStreamError: (c) => { aggErr = c; } } : ctx;
+    respondAggregatedStream(clientRes, txt, model, innerCtx);
+    if (aggErr) return { retry: true, errorChunk: aggErr };
+    return { retry: false };
   }
-  // 规则 6:其余全部 → 第 3 类;已解析出的 JSON 对象直接交给摘要
   sendNotReplyError(clientRes, isPlainObject(j) ? j : txt, ctx);
+  return { retry: false };
 }
 
 // ── proxy server ──────────────────────────────────────────────────────────
@@ -1248,20 +1934,32 @@ async function handle(req, clientRes) {
 
   const oaReq = buildOpenAIRequest(upstreamBody);
   const wantStream = oaReq.stream;
-  const url = up.baseURL + '/chat/completions';
+  const openAIUrl = up.baseURL + '/chat/completions';
+  const useOllamaInit = isOllamaUpstream(up);
+  const ollamaInfo = useOllamaInit ? buildOllamaChatRequest(upstreamBody, up) : null;
+  const ollamaUrl = useOllamaInit ? normalizeOllamaChatUrl(up.baseURL) : '';
   const incomingAe = typeof req.headers['accept-encoding'] === 'string'
     ? req.headers['accept-encoding'].trim().toLowerCase()
     : '';
   const shouldDisableCompression = () => readDisableResponseCompressionSync() || incomingAe === 'identity';
 
-  // r240/r255:打码用的凭证 = 本次实际发往上游的 Authorization(去掉 Bearer)与配置里的 Key,这里是同一个值。
+  // r328: 多 Key 轮换池与整池全量打码（含停用备用 Key）
+  const pool = up.pool instanceof ApiKeyPool
+    ? up.pool
+    : new ApiKeyPool({ primaryKey: up.apiKey, apiKeys: up.apiKeys, strategy: up.keyPoolStrategy });
+  const allSecrets = pool.getAllSecrets();
+  const singleKeyMode = pool.isSingleKeyMode();
+  const maxDistinctKeys = singleKeyMode ? 1 : Math.min(pool.getEnabledCount(), MAX_DISTINCT_KEYS_PER_REQ);
+
   let inflight = null;
   let activeStream = null;
   let onClientClose = null;
   let clientGone = Boolean(clientRes.destroyed && !clientRes.writableEnded);
   const ctx = {
-    secrets: [up.apiKey],
+    secrets: allSecrets.length ? allSecrets : [up.apiKey],
     startedAt,
+    failoverTried: 0,
+    allowPreStreamRetry: true,
     registerStream: (s) => {
       activeStream = s;
       if (clientGone) s?.stop?.();
@@ -1271,7 +1969,6 @@ async function handle(req, clientRes) {
       if (clientGone && fn) { try { fn(); } catch {} }
     },
   };
-  // r240/r255:调用方断开(用户点停止、命令行退出)而响应还没结束时,中止对上游的请求与流读取,不再占着上游连接。
   clientRes.on('close', () => {
     if (clientRes.writableEnded) return;
     clientGone = true;
@@ -1280,15 +1977,47 @@ async function handle(req, clientRes) {
     if (onClientClose) { try { onClientClose(); } catch {} }
   });
 
-  // 连接超时:上游 TCP 连上却迟迟不吐响应头(错 baseURL/geo 卡/上游挂)时,无超时的
-  // fetch 会无限挂 → CLI 永久 "connecting" 无反馈(用户实报)。超时到点 abort → 转 502 报错。
-  // 收到响应头(fetch settle)即 clearTimeout,故正文流式不受影响(长回复不会被切断)。
-  const postUpstream = (payload) => {
+  if (clientGone) return;
+
+  // 若为多 Key 池且无可用槽位，直接按混合态规则返回 429/401
+  let slot = null;
+  if (!singleKeyMode) {
+    slot = pool.pick();
+    if (!slot) {
+      const exh = pool.getExhaustedResponse();
+      if (exh) {
+        const headers = { 'x-cgui-error-category': exh.category };
+        if (exh.retryAfterSec) headers['Retry-After'] = String(exh.retryAfterSec);
+        sendUpstreamError(clientRes, {
+          status: exh.status,
+          message: exh.message,
+          noRetry: exh.noRetry,
+          secrets: ctx.secrets,
+          headers,
+        });
+        return;
+      }
+      slot = { id: 'primary', key: up.apiKey, epoch: 0, index: 0 };
+    }
+  } else {
+    slot = pool.pick() || { id: 'primary', key: up.apiKey, epoch: 0, index: 0 };
+  }
+
+  const breakerWasOpen = !singleKeyMode && pool.isForbiddenBreakerOpen();
+  const triedKeyIds = new Set();
+  let totalAttempts = 0;
+  let failoverTried = 0;
+  let ollamaFallbackToV1 = false;
+  let ollamaNumCtxStripped = false;
+  let reasoningEffortStripped = false;
+  let currentOllamaReq = ollamaInfo ? ollamaInfo.req : null;
+  let currentOpenAIReq = oaReq;
+
+  const postUpstream = (targetUrl, payload, apiKey, timeoutMs) => {
     ctx.attemptStartedAt = Date.now();
     const serialized = JSON.stringify(payload);
     const ac = new AbortController();
     inflight = ac;
-    const timeoutMs = resolveUpstreamHeadersTimeoutMs();
     let timedOut = false;
     let t = null;
     if (clientGone) {
@@ -1301,17 +2030,14 @@ async function handle(req, clientRes) {
       }, timeoutMs);
     }
     try {
-      const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` };
-      if (shouldDisableCompression()) {
-        headers['accept-encoding'] = 'identity';
-      }
-      return fetch(url, {
+      const headers = { 'Content-Type': 'application/json' };
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      if (shouldDisableCompression()) headers['accept-encoding'] = 'identity';
+      return fetch(targetUrl, {
         method: 'POST',
         headers,
         body: serialized,
         signal: ac.signal,
-        // 不跟随重定向:上游 3xx 会把带 apiKey 的请求引到任意主机(密钥外泄/SSRF)。
-        // 3xx 落到下方 !ok 分支按原逻辑解析错误体上报。
         redirect: 'manual',
       })
         .finally(() => { if (t !== null) clearTimeout(t); })
@@ -1330,71 +2056,234 @@ async function handle(req, clientRes) {
     }
   };
 
-  if (clientGone) return;
-  let upstreamResp;
-  try {
-    upstreamResp = await postUpstream(oaReq);
-  } catch (err) {
+  const canTryNextKey = (diag, isFailoverErr = true) => {
+    if (clientGone || singleKeyMode || !isFailoverErr || !diag.failoverable) return false;
+    if (totalAttempts >= MAX_TOTAL_UPSTREAM_ATTEMPTS) return false;
+    if (triedKeyIds.size >= maxDistinctKeys) return false;
+    // 403 熔断期内新请求仅试探 1 枚可用 Key，再撞通用 403 即停切
+    if (breakerWasOpen && diag.category === 'auth_forbidden' && !diag.isAccountSuspended) return false;
+    if (pool.isForbiddenBreakerOpen() && diag.category === 'auth_forbidden' && !diag.isAccountSuspended) return false;
+    const remBudget = FAILOVER_BUDGET_MS - (Date.now() - startedAt);
+    if (remBudget <= 1000) return false;
+    return true;
+  };
+
+  const tryPickNextSlot = () => {
+    const next = pool.pick({ excludeIds: triedKeyIds });
+    if (!next) return null;
+    slot = next;
+    failoverTried += 1;
+    return next;
+  };
+
+  for (;;) {
     if (clientGone) return;
-    if (typeof err?.upstreamHeadersTimeoutMs === 'number') {
+    if (totalAttempts >= MAX_TOTAL_UPSTREAM_ATTEMPTS) return;
+
+    const baseHeadersTimeout = resolveUpstreamHeadersTimeoutMs();
+    const timeoutMs = failoverTried > 0
+      ? Math.min(baseHeadersTimeout, Math.max(0, FAILOVER_BUDGET_MS - (Date.now() - startedAt)))
+      : baseHeadersTimeout;
+    if (failoverTried > 0 && timeoutMs <= 1000) return;
+
+    triedKeyIds.add(slot.id);
+    totalAttempts += 1;
+    ctx.failoverTried = failoverTried;
+    const pickedSlot = slot;
+    ctx.onSuccess = () => { pool.markSuccess(pickedSlot.id, pickedSlot.epoch); };
+
+    const usingOllama = useOllamaInit && !ollamaFallbackToV1;
+    const targetUrl = usingOllama ? ollamaUrl : openAIUrl;
+    const payload = usingOllama ? currentOllamaReq : currentOpenAIReq;
+
+    let upstreamResp;
+    try {
+      upstreamResp = await postUpstream(targetUrl, payload, pickedSlot.key, timeoutMs);
+    } catch (err) {
+      if (clientGone) return;
+      if (typeof err?.upstreamHeadersTimeoutMs === 'number') {
+        // r309: 上游响应头超时绝不触发 probeUpstreamAuth，绝不切 Key
+        const headers = buildDiagHeaders({ category: 'headers_timeout' }, failoverTried);
+        sendUpstreamError(clientRes, {
+          status: 502,
+          message: formatUpstreamHeadersTimeoutMessage(err.upstreamHeadersTimeoutMs),
+          noRetry: true,
+          secrets: ctx.secrets,
+          headers,
+        });
+        return;
+      }
+      const kind = fetchFailureKind(err);
+      if (kind === 'reset' && !clientGone) {
+        const probeHeaders = { 'Content-Type': 'application/json' };
+        if (pickedSlot.key) probeHeaders.Authorization = `Bearer ${pickedSlot.key}`;
+        if (shouldDisableCompression()) probeHeaders['accept-encoding'] = 'identity';
+        const probe = await probeUpstreamAuth(targetUrl, probeHeaders, payload.model);
+        if (probe) {
+          const raw = probe.body.toString('utf8');
+          const reason = raw.trim() ? reasonFromBodyText(raw, ctx.secrets) : { message: `upstream authentication failed (HTTP ${probe.status})`, codes: [] };
+          const diag = diagnoseUpstreamError({ status: probe.status, message: reason.message, codes: reason.codes, contentType: probe.contentType, startedAt });
+          pool.markFailure(pickedSlot.id, { category: diag.category, keyStateHint: diag.keyStateHint, retryAfterMs: diag.retryAfterMs, isAccountSuspended: diag.isAccountSuspended });
+          sendUpstreamError(clientRes, {
+            status: diag.status,
+            message: reason.message,
+            noRetry: diag.noRetry,
+            secrets: ctx.secrets,
+            headers: buildDiagHeaders(diag, failoverTried),
+          });
+          return;
+        }
+      }
+      const diag = diagnoseUpstreamError({ status: 502, fetchKind: kind, startedAt });
       sendUpstreamError(clientRes, {
         status: 502,
-        message: formatUpstreamHeadersTimeoutMessage(err.upstreamHeadersTimeoutMs),
-        noRetry: true,
+        message: 'upstream fetch failed: ' + (err?.message || ''),
+        noRetry: fetchFailureNoRetry(kind) || diag.noRetry,
         secrets: ctx.secrets,
+        headers: buildDiagHeaders(diag, failoverTried),
       });
       return;
     }
-    const kind = fetchFailureKind(err);
-    // auth-probe:收发途中连接被重置(如 DeepSeek 对错 Key 的大请求直接重置连接)才用同一把 Key 发一次最小探测,
-    // 探测得 401/403 才改回鉴权错误。连接没建立(域名、证书、连接被拒或超时)、自身响应头超时或调用方断开、
-    // 服务商读完请求后关连接(other side closed)都不探测。
-    if (kind === 'reset' && !clientGone) {
-      const probeHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${up.apiKey}` };
-      if (shouldDisableCompression()) {
-        probeHeaders['accept-encoding'] = 'identity';
-      }
-      const probe = await probeUpstreamAuth(url, probeHeaders, oaReq.model);
-      if (probe) {
-        const raw = probe.body.toString('utf8');
-        const reason = raw.trim() ? reasonFromBodyText(raw, ctx.secrets) : { message: `upstream authentication failed (HTTP ${probe.status})`, codes: [] };
-        const cls = classifyUpstreamError({ status: probe.status, message: reason.message, codes: reason.codes, startedAt });
-        sendUpstreamError(clientRes, { status: cls.status, message: reason.message, noRetry: cls.noRetry, secrets: ctx.secrets });
+
+    if (upstreamResp.ok) {
+      const outcome = usingOllama
+        ? await respondOllamaOk(upstreamResp, wantStream, clientRes, body.model, ctx)
+        : await respondOk(upstreamResp, wantStream, clientRes, body.model, ctx);
+      if (outcome && outcome.notReplyRaw !== undefined) {
+        sendNotReplyError(clientRes, outcome.notReplyRaw, ctx, outcome.summaryOverride);
         return;
       }
+      if (outcome && outcome.retry && outcome.errorChunk) {
+        const ec = outcome.errorChunk;
+        if (ec.__streamError) {
+          sendUpstreamError(clientRes, {
+            status: 502,
+            message: 'upstream stream error: ' + (ec.__streamError?.message || ''),
+            noRetry: true,
+            secrets: ctx.secrets,
+            headers: buildDiagHeaders({ category: 'network_non_retryable' }, failoverTried),
+          });
+          return;
+        }
+        const hit = extractUpstreamErrorSafe(ec, ctx.secrets);
+        const diag = diagnoseUpstreamError({
+          status: 200,
+          codeStatus: hit.codeStatus,
+          message: hit.message,
+          codes: hit.codes,
+          notReply: false,
+          startedAt,
+        });
+        pool.markFailure(pickedSlot.id, { category: diag.category, keyStateHint: diag.keyStateHint, retryAfterMs: diag.retryAfterMs, isAccountSuspended: diag.isAccountSuspended });
+        if (canTryNextKey(diag) && tryPickNextSlot()) {
+          continue;
+        }
+        if (!clientRes.headersSent) {
+          sendOkBodyError(clientRes, ec, ctx, normalizeContextOverflow, buildDiagHeaders(diag, failoverTried));
+        } else {
+          sendOkBodyError(clientRes, ec, ctx, normalizeContextOverflow);
+        }
+      }
+      return;
     }
-    // 域名解析失败、证书错误、请求发出后断开:重试无用 → 别重试;连接被拒、连接超时交给命令行重试(超过 10 秒的除外)。
-    const noRetry = fetchFailureNoRetry(kind) || classifyUpstreamError({ status: 502, startedAt }).noRetry;
-    sendUpstreamError(clientRes, { status: 502, message: 'upstream fetch failed: ' + (err?.message || ''), noRetry, secrets: ctx.secrets });
-    return;
-  }
 
-  if (!upstreamResp.ok) {
-    // 错误体最多读 256KB(超出的部分不读、不转发)。
+    // 非 2xx
+    const ct = upstreamResp.headers.get('content-type') || '';
     let txt = (await readCapped(upstreamResp.body)).buf.toString('utf8');
     if (clientGone) return;
-    if (oaReq.reasoning_effort && /reasoning_effort|unsupported parameter|unknown parameter/i.test(txt)) {
-      const retryReq = { ...oaReq };
+
+    // Ollama 两种 404 精确区分：非 JSON 端点不存在回退 /v1/chat/completions（绝不注 options.num_ctx）；JSON 模型不存在直归 model_not_found_or_denied
+    if (usingOllama && upstreamResp.status === 404) {
+      if (!isOllamaModelNotFound404(txt, ct) && totalAttempts < MAX_TOTAL_UPSTREAM_ATTEMPTS) {
+        ollamaFallbackToV1 = true;
+        continue;
+      }
+    }
+
+    // Ollama 自动注入 options.num_ctx 被 400/422 明确拒收时同 Key 剥离重试一次
+    if (usingOllama && ollamaInfo?.numCtxAutoInjected && !ollamaNumCtxStripped && shouldStripOllamaNumCtx(upstreamResp.status, txt) && totalAttempts < MAX_TOTAL_UPSTREAM_ATTEMPTS) {
+      ollamaNumCtxStripped = true;
+      const nextOpts = { ...(currentOllamaReq.options || {}) };
+      delete nextOpts.num_ctx;
+      const nextReq = { ...currentOllamaReq };
+      if (Object.keys(nextOpts).length > 0) nextReq.options = nextOpts;
+      else delete nextReq.options;
+      currentOllamaReq = nextReq;
+      continue;
+    }
+
+    // OpenAI reasoning_effort 被拒时同 Key 原地剥离重试一次（计入总往返上限 6；二次重试失败或超时落回原 400）
+    let finalRespStatus = upstreamResp.status;
+    let finalCt = ct;
+    let finalRespHeaders = upstreamResp.headers;
+    if (!usingOllama && !reasoningEffortStripped && currentOpenAIReq.reasoning_effort && /reasoning_effort|unsupported parameter|unknown parameter/i.test(txt) && totalAttempts < MAX_TOTAL_UPSTREAM_ATTEMPTS) {
+      reasoningEffortStripped = true;
+      totalAttempts += 1;
+      const retryReq = { ...currentOpenAIReq };
       delete retryReq.reasoning_effort;
+      currentOpenAIReq = retryReq;
       try {
-        upstreamResp = await postUpstream(retryReq);
-        if (upstreamResp.ok) {
-          return respondOk(upstreamResp, wantStream, clientRes, body.model, ctx);
+        const retryResp = await postUpstream(targetUrl, retryReq, pickedSlot.key, baseHeadersTimeout);
+        if (clientGone) return;
+        if (retryResp.ok) {
+          const outcome = await respondOk(retryResp, wantStream, clientRes, body.model, ctx);
+          if (outcome && outcome.notReplyRaw !== undefined) {
+            sendNotReplyError(clientRes, outcome.notReplyRaw, ctx, outcome.summaryOverride);
+          } else if (outcome && outcome.retry && outcome.errorChunk) {
+            sendOkBodyError(clientRes, outcome.errorChunk, ctx, normalizeContextOverflow);
+          }
+          return;
         }
-        txt = (await readCapped(upstreamResp.body)).buf.toString('utf8');
-      } catch {}
+        finalRespStatus = retryResp.status;
+        finalCt = retryResp.headers.get('content-type') || '';
+        finalRespHeaders = retryResp.headers;
+        txt = (await readCapped(retryResp.body)).buf.toString('utf8');
+      } catch {
+        // r309: 二次剥离重试自身超时或网络异常时，落回原 400 响应，不串扰误报 502
+      }
       if (clientGone) return;
     }
-    // r240:原因按格式表取(JSON 取字段,网页与纯文本取摘要),状态与别重试按归类表;
-    // 400/413 的上下文超限改写保留(只收这两个状态:某些中转 429 限流文案含 "too many tokens")。
+
     const reason = reasonFromBodyText(txt, ctx.secrets);
-    const cls = classifyUpstreamError({ status: upstreamResp.status, message: reason.message, codes: reason.codes, startedAt });
-    const rewrite = cls.status === 400 || cls.status === 413 ? normalizeContextOverflow : undefined;
-    sendUpstreamError(clientRes, { status: cls.status, message: reason.message, noRetry: cls.noRetry, secrets: ctx.secrets, rewrite });
+    const diag = diagnoseUpstreamError({
+      status: finalRespStatus,
+      message: reason.message,
+      codes: reason.codes,
+      contentType: finalCt,
+      headers: finalRespHeaders,
+      startedAt,
+    });
+    pool.markFailure(pickedSlot.id, {
+      category: diag.category,
+      keyStateHint: diag.keyStateHint,
+      retryAfterMs: diag.retryAfterMs,
+      isAccountSuspended: diag.isAccountSuspended,
+    });
+
+    if (canTryNextKey(diag) && tryPickNextSlot()) {
+      continue;
+    }
+
+    const outHeaders = buildDiagHeaders(diag, failoverTried);
+    if (diag.category === 'rate_limited' && diag.retryAfterMs) {
+      outHeaders['Retry-After'] = String(Math.max(1, Math.ceil(diag.retryAfterMs / 1000)));
+    }
+    const rewrite = diag.status === 400 || diag.status === 413 ? normalizeContextOverflow : undefined;
+    sendUpstreamError(clientRes, {
+      status: diag.status,
+      message: reason.message,
+      noRetry: diag.noRetry,
+      secrets: ctx.secrets,
+      rewrite,
+      headers: outHeaders,
+    });
     return;
   }
+}
 
-  return respondOk(upstreamResp, wantStream, clientRes, body.model, ctx);
+function extractUpstreamErrorSafe(obj, secrets) {
+  const r = reasonFromBodyText(JSON.stringify(obj), secrets);
+  return { codeStatus: r.codeStatus ?? null, message: r.message || '', codes: r.codes || [] };
 }
 
 // Wrap a WHATWG ReadableStream in a minimal EventEmitter-like object exposing
