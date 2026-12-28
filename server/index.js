@@ -48,6 +48,14 @@ import cliCheckRoutes from './routes/cli-check.js';
 import diagnosticsRoutes from './routes/diagnostics.js';
 import permissionCheckRoutes from './routes/permission-check.js';
 import versionCheckRoutes from './routes/version-check.js';
+import cliInstallerRoutes, {
+  cliInstallerBodyErrorHandler,
+  isCliInstallerOrOnboardingPath,
+  isPhysicalLocalRequest,
+  isProtectedLocalOnlyRoute,
+  setInheritedProcessEnvProvider,
+} from './routes/cli-installer.js';
+import { shutdownCliInstaller, sweepManagedCliOnBoot } from './services/cli-installer.js';
 import downloadUpdateRoutes from './routes/download-update.js';
 import openUrlRoutes from './routes/open-url.js';
 import skillsRoutes from './routes/skills.js';
@@ -89,6 +97,15 @@ import { SERVER_EPOCH } from './utils/server-epoch.js';
 // alias 行随之消失、"自动"权限档被降级、费用按第三方单价)。server 自身没有任何合法
 // 消费这些键的点(子 CLI 的 env 由 cleanChildEnv 单独构造),boot 时删干净即一处堵死。
 // 上面所有 import 只在函数体内读这些键,故此处清理先于任何读点生效。
+// r327: 在剥离宿主 provider 环境变量前仅记录布尔状态（绝不保留或回显任何密钥值），
+// 供 GET /api/onboarding/status 执行老用户零打扰判定（契约 §4.1 进程环境判据）。
+setInheritedProcessEnvProvider(Boolean(
+  (typeof process.env.ANTHROPIC_API_KEY === 'string' && process.env.ANTHROPIC_API_KEY.trim())
+  || (typeof process.env.ANTHROPIC_AUTH_TOKEN === 'string' && process.env.ANTHROPIC_AUTH_TOKEN.trim())
+  || /^(?:1|true)$/i.test(String(process.env.CLAUDE_CODE_USE_BEDROCK || '').trim())
+  || /^(?:1|true)$/i.test(String(process.env.CLAUDE_CODE_USE_VERTEX || '').trim())
+  || /^(?:1|true)$/i.test(String(process.env.CLAUDE_CODE_USE_FOUNDRY || '').trim()),
+));
 stripInheritedProviderEnv();
 
 // r322:stdio 断流防护 + 全局崩溃守卫(须早于启动期任何 console/路由日志)。
@@ -302,6 +319,11 @@ app.use('/api/automations', (_req, res, next) => {
   res.setHeader('Pragma', 'no-cache');
   next();
 });
+// r327: 确保 /api/cli-installer* 与 /api/onboarding* 的全部响应（含 Host/CORS/K3 403、鉴权 401 及 JSON 解析错 400）均携带 no-store 头。
+app.use(['/api/cli-installer', '/api/onboarding'], (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
 // ── DNS-rebinding 防护:Host 头白名单(必须在所有中间件/路由最前)──────────────
 // 根因:isLocalReq 只看 socket 是不是回环、CORS 用"Origin==自身 Host"自指判定,
 // 都不校验 Host 头本身。攻击者把 evil.com 短 TTL 重绑到 127.0.0.1,受害者浏览器
@@ -344,6 +366,12 @@ function checkOriginSafe(origin, req) {
 }
 app.use((req, res, next) => {
   if (isAllowedHost(req)) return next();
+  if (isCliInstallerOrOnboardingPath(req.originalUrl || req.path)) {
+    if (isProtectedLocalOnlyRoute(req.method, req.originalUrl || req.path) && !isPhysicalLocalRequest(req)) {
+      return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该操作仅限本机执行' });
+    }
+    return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
+  }
   res.status(403).json({ error: 'Host not allowed (DNS-rebinding protection)' });
 });
 // ── 隧道 http→https 301(修"http 下 Secure cookie 拒存 → 登录死循环")─────────
@@ -441,6 +469,14 @@ app.get('/api/health', (req, res) => {
   // serverEpoch:本次服务实例的标识(进程启动时生成一次,重启必变)。R13 的 turn 幂等域
   // 以它为服务身份 —— 客户端拿旧实例的 epoch 重发会得到 409 TURN_SERVER_CHANGED。
   res.json({ ok: true, app: 'claude-gui', port: PORT, version: APP_VERSION, localBuild: IS_LOCAL_BUILD, serverEpoch: SERVER_EPOCH });
+});
+// r327: 受保护的 9 个本机专属端点对非本机来源优先返回 403 LOCAL_ONLY（早于密码鉴权，只读查询接口仍走 authMiddleware 返 401）。
+app.use('/api', (req, res, next) => {
+  if (isProtectedLocalOnlyRoute(req.method, req.originalUrl || req.path) && !isPhysicalLocalRequest(req)) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该操作仅限本机执行' });
+  }
+  return next();
 });
 app.use('/api', authMiddleware);
 
@@ -597,6 +633,8 @@ app.use('/api', cliCheckRoutes);
 app.use('/api', diagnosticsRoutes);
 app.use('/api', permissionCheckRoutes);
 app.use('/api', versionCheckRoutes);
+app.use('/api', cliInstallerRoutes);
+app.use('/api', cliInstallerBodyErrorHandler);
 app.use('/api', downloadUpdateRoutes);
 app.use('/api', openUrlRoutes);
 app.use('/api', skillsRoutes);
@@ -903,6 +941,10 @@ app.use('/api', (err, req, res, next) => {
     if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err?.status === 400)) {
       return res.status(400).json({ ok: false, code: 'CHAT_INVALID_INPUT', error: '请求 JSON 格式错误' });
     }
+  }
+  if (err?.cguiOriginBlocked && isCliInstallerOrOnboardingPath(req.originalUrl || req.path)) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
   }
   const status = err?.status || 500;
   res.status(status).json({ error: err?.message || 'internal error' });
@@ -1252,6 +1294,7 @@ process.on('unhandledRejection', (reason) => {
 // 命令行随后端一起结束(第二批第 23 条)。撤回的等待比总时限少 100 毫秒,到点没有结论的也能在总时限内写出计数日志。
 registerShutdownTask('queued-release', () => releaseQueuedForShutdown(queueShutdownDeps, { deadlineMs: RELEASE_DEADLINE_MS - 100 }), { phase: 'release' });
 registerShutdownTask('automations-scheduler', stopAutomationsScheduler, { phase: 'kill' });
+registerShutdownTask('cli-installer', shutdownCliInstaller, { phase: 'kill' });
 installShutdownSignals();
 
 // 运行时切换监听地址(局域网开关),不重启进程。Tauri 双击启动没有 watchdog,靠它
@@ -1387,6 +1430,8 @@ server.listen(PORT, HOST, () => {
   // 而 Tauri 退出是 kill -9(缓存随进程死)+ 预热 8 个项目 1323 个 jsonl 远超旧缓存
   // cap 800,把最常点开的项目 FIFO 顶掉 —— 实测负收益。会话画像改为**按项目落盘**
   // (~/.claude-gui/session-index/),重启后不再从零扫,预热彻底没有存在理由,整块删除。
+  // r327: 启动异步安全巡检，清理上次遗留的非活跃 .staging-* 与超过 2 版的陈旧托管目录
+  sweepManagedCliOnBoot().catch((e) => console.warn('[cli-installer] boot sweep failed:', e?.message || e));
   // r26-H3:旧版落盘的 custom-providers.json 可能是 0644,启动时 best-effort 收 0600。
   ensureCustomProvidersMode().catch(() => {});
   // Re-arm the OpenAI translation proxy if a codex/opencode provider was active

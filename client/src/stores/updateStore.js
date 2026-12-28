@@ -7,6 +7,7 @@ export const UPDATE_STREAM_MAX_RECONNECT = 3;
 
 // 安装方式中文标签(检测结果 method → 展示名)。brew 版本滞后,不作为切换目标。
 export const METHOD_LABEL = {
+  managed: '应用托管',
   npm: 'npm',
   native: '官方安装器',
   brew: 'Homebrew(版本滞后)',
@@ -603,6 +604,57 @@ export const useUpdateStore = create((set, get) => {
         set({ ccResult: { ok: false, error: e.message || '切换失败' } });
       }
       if (!get().ccRunning) set({ ccBusy: false });
+    },
+
+    activateManagedCli: async (preferOverSystem = true) => {
+      set({ ccBusy: true });
+      try {
+        const r = await _adapters.fetch('/api/cli-installer/activate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ preferOverSystem: Boolean(preferOverSystem) }),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status);
+        await get().loadCcInstalls();
+        await get().checkCcUpdate();
+        dispatchRecheckUpdates();
+      } catch (e) {
+        set({ ccResult: { ok: false, error: e.message || '切换托管版失败' } });
+      }
+      if (!get().ccRunning) set({ ccBusy: false });
+    },
+
+    uninstallManagedCli: async () => {
+      const ok = await _adapters.confirmDialog(
+        '确定卸载应用托管安装的 Claude Code CLI？\n\n仅移除 ~/.claude-gui/cli 下的托管版本，不会触碰你系统原有的 CLI 安装。',
+        { danger: true, confirmText: '卸载托管版', cancelText: '取消', testId: 'uninstall-managed-cli-confirm' },
+      );
+      if (!ok) return false;
+      set({ ccBusy: true, ccResult: null });
+      try {
+        const r = await _adapters.fetch('/api/cli-installer/managed', {
+          method: 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status);
+        await get().loadCcInstalls();
+        await get().checkCcUpdate();
+        dispatchRecheckUpdates();
+        try {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('cgui:cli-status-changed'));
+          }
+        } catch {}
+        return true;
+      } catch (e) {
+        set({ ccResult: { ok: false, error: e.message || '卸载托管版失败' } });
+        return false;
+      } finally {
+        if (!get().ccRunning) set({ ccBusy: false });
+      }
     },
 
     pauseCcOverride: async () => {

@@ -1332,6 +1332,8 @@ function CcUpdater() {
   const loadCcChannel = useUpdateStore((s) => s.loadCcChannel);
   const pickChannel = useUpdateStore((s) => s.pickCcChannel);
   const switchActive = useUpdateStore((s) => s.switchCcActive);
+  const activateManagedCli = useUpdateStore((s) => s.activateManagedCli);
+  const uninstallManagedCli = useUpdateStore((s) => s.uninstallManagedCli);
   const pauseOverride = useUpdateStore((s) => s.pauseCcOverride);
   const doUpdate = useUpdateStore((s) => s.startCcUpdate);
   const doUpdateCancel = useUpdateStore((s) => s.cancelCcUpdate);
@@ -1581,7 +1583,51 @@ function CcUpdater() {
             );
           })}
         </div>
-        {/* 明细列表只在方式卡覆盖不了时显示:brew/未知方式、同一方式有多处安装(需精确
+        {/* r327: 应用托管版 CLI 管理卡片（已安装托管版时展示切换与安全卸载入口） */}
+        {Array.isArray(installs) && installs.some((i) => i.managed || i.method === 'managed') && (() => {
+          const managedItem = installs.find((i) => i.managed || i.method === 'managed');
+          return (
+            <div
+              data-testid="settings-managed-cli-card"
+              className="rounded-md border border-canvas-deep bg-canvas p-2.5 flex items-center justify-between gap-2 flex-wrap"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="text-[11.5px] font-body text-ink flex items-center gap-1.5 flex-wrap">
+                  <span>应用托管版</span>
+                  <span className="text-[9.5px] px-1 rounded border border-accent/40 text-accent">托管</span>
+                  {managedItem.version && <span className="font-mono text-[10.5px] text-ink-muted">v{managedItem.version}</span>}
+                  {managedItem.active && <span className="text-[9.5px] px-1 rounded cg-tone-ok border">当前使用</span>}
+                </div>
+                <div className="text-[10px] font-mono text-ink-faint truncate mt-0.5" title={managedItem.path}>
+                  {managedItem.path}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {!managedItem.active && (
+                  <button
+                    type="button"
+                    data-testid="settings-activate-managed-btn"
+                    disabled={updating}
+                    onClick={() => activateManagedCli(true)}
+                    className="px-2 py-1 rounded-md border border-accent/40 text-[11px] text-accent hover:bg-accent/10 disabled:opacity-50"
+                  >
+                    启用托管版
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="settings-uninstall-managed-btn"
+                  disabled={updating}
+                  onClick={() => uninstallManagedCli()}
+                  className="px-2 py-1 rounded-md border border-canvas-deep text-[11px] text-error hover:border-error/40 disabled:opacity-50"
+                >
+                  卸载托管版
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+        {/* 明细列表只在方式卡覆盖不了时显示:managed/brew/未知方式、同一方式有多处安装(需精确
             钉选)、或存在坏壳包(R8-1:方式卡已把 broken 项当"未安装"藏起,坏项的警示与
             原因必须在这里可见)。常规"1 原生 + 1 npm"场景方式卡已够,再列一遍=重复按钮。 */}
         {Array.isArray(installs) && (
@@ -1593,9 +1639,10 @@ function CcUpdater() {
           <div className="space-y-1">
             {installs.map((it) => {
               const label = METHOD_LABEL[it.method] || it.method || '未知';
+              const isManaged = Boolean(it.managed || it.method === 'managed');
               return (
                 <button key={it.path} disabled={updating || it.active || it.broken}
-                  onClick={() => switchActive(it.path)}
+                  onClick={() => (isManaged ? activateManagedCli(true) : switchActive(it.path))}
                   title={it.broken ? (it.reason || '壳包未完成安装') : undefined}
                   className={`w-full flex items-center gap-2 px-2.5 py-1.5 text-left rounded-md border transition-colors ${it.active ? 'bg-accent/10 border-accent/40 cursor-default' : it.broken ? 'bg-canvas-warm border-warning/40 cursor-not-allowed opacity-80' : 'bg-canvas-warm border-canvas-deep hover:border-accent/40 disabled:opacity-50'}`}>
                   <span className={`shrink-0 w-3.5 h-3.5 rounded-full border grid place-items-center ${it.active ? 'border-accent' : 'border-ink-faint'}`}>
@@ -1604,6 +1651,7 @@ function CcUpdater() {
                   <span className="min-w-0 flex-1">
                     <span className="text-[11.5px] font-body text-ink">
                       {label}{it.version ? ` · v${it.version}` : ''}{it.active ? ' · 当前' : ''}
+                      {isManaged && <span className="ml-1.5 text-[9px] text-accent border border-accent/40 rounded px-1">应用托管</span>}
                       {/* R8-1 补齐:壳包/坏安装徽标。shim=中性标注(npm 引导壳,修好的属正常
                           安装);broken=警示,不可切换,reason 悬浮与小字说明。 */}
                       {it.shim && !it.broken && <span className="ml-1.5 text-[9px] text-ink-faint border border-canvas-deep rounded px-1">npm 壳包</span>}

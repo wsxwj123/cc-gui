@@ -223,6 +223,8 @@ import { afterBoot, bootSettled } from './utils/bootDefer.js';
 import { slimInputHistoryOnce } from './utils/inputHistory.js';
 import { queueSaveFailedNotice } from './utils/storageNotice.js';
 import EnvCheckPanel from './components/EnvCheckPanel.jsx';
+import OnboardingWizard from './components/OnboardingWizard.jsx';
+import { useOnboardingStore } from './stores/onboardingStore.js';
 import { ArtifactDock } from './components/ArtifactPreview.jsx';
 import { FullDiskAccessModal } from './components/FullDiskAccessModal.jsx';
 import { SkinSection } from './components/SkinPanel.jsx';
@@ -16293,6 +16295,20 @@ export default function App() {
     setCliCheckDismissed(true);
   }, []);
 
+  // r327: 首启两步开箱向导与免 VPN 一键安装 CLI（接管首启模态，单层互斥不叠压）
+  const onboardingOpen = useOnboardingStore((s) => s.wizardOpen);
+  const onboardingStatusLoaded = useOnboardingStore((s) => s.statusLoaded);
+  const onboardingStatus = useOnboardingStore((s) => s.onboardingStatus);
+  const onboardingBgNotice = useOnboardingStore((s) => s.bgNotice);
+  const openOnboardingManual = useOnboardingStore((s) => s.openWizardManual);
+  const onboardingHandledEnv = !onboardingStatusLoaded || onboardingStatus !== null || onboardingOpen;
+  useEffect(() => {
+    void useOnboardingStore.getState().loadOnboardingStatus({ autoOpen: true });
+    const onCliChanged = () => { checkCli(); };
+    window.addEventListener('cgui:cli-status-changed', onCliChanged);
+    return () => window.removeEventListener('cgui:cli-status-changed', onCliChanged);
+  }, [checkCli]);
+
   // L2: macOS 首次启动权限引导。本机 dismissed flag 落盘到 ~/.claude-gui/(避免 localStorage 跨壳不一致)。
   const [needsFDA, setNeedsFDA] = useState(false);
   const [fdaDismissed, setFdaDismissed] = useState(false);
@@ -16794,13 +16810,13 @@ export default function App() {
   useEffect(() => {
     if (isMobile || tourOpen) return;
     try { if (localStorage.getItem('cgui-tour-seen')) return; } catch { return; }
-    const envBlocking = !cliInstalled && !cliCheckDismissed;      // 环境检查大弹窗在显示
+    const envBlocking = (!cliInstalled && !cliCheckDismissed && !onboardingHandledEnv) || onboardingOpen;
     const updateBlocking = !!updateNotice && !updateModalDismissed; // 更新大弹窗在显示
     if (envBlocking || updateBlocking || releaseNotesOpen) return; // 让路,等其关闭后重跑
     const t = setTimeout(() => { setTourModal(false); setTourOpen(true); }, 600);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isMobile, tourOpen, cliInstalled, cliCheckDismissed, updateNotice, updateModalDismissed, releaseNotesOpen]);
+  }, [isMobile, tourOpen, cliInstalled, cliCheckDismissed, onboardingHandledEnv, onboardingOpen, updateNotice, updateModalDismissed, releaseNotesOpen]);
   const closeTour = useCallback(() => {
     setTourOpen(false);
     setTourModal(true);
@@ -17295,7 +17311,18 @@ export default function App() {
         {oauthMissingBanner}
         <CompletionToasts />
         <AttachmentRecoveryNotice />
-        {!cliInstalled && !cliCheckDismissed && (
+        <OnboardingWizard />
+        {onboardingBgNotice && !onboardingOpen && (
+          <button
+            type="button"
+            data-testid="onboarding-bg-resume-pill"
+            onClick={() => openOnboardingManual(1)}
+            className="fixed bottom-4 right-4 z-[110] px-3 py-1.5 rounded-full bg-accent text-on-accent text-[11.5px] font-body shadow-popover"
+          >
+            CLI 正在后台下载 · 点击查看进度
+          </button>
+        )}
+        {!cliInstalled && !cliCheckDismissed && !onboardingHandledEnv && (
           <EnvCheckPanel onRecheck={checkCli} onDismiss={dismissCliCheck} />
         )}
       </div>
@@ -17432,10 +17459,21 @@ export default function App() {
           </div>
         </div>
       )}
-      {!cliInstalled && !cliCheckDismissed && (
+      <OnboardingWizard />
+      {onboardingBgNotice && !onboardingOpen && (
+        <button
+          type="button"
+          data-testid="onboarding-bg-resume-pill"
+          onClick={() => openOnboardingManual(1)}
+          className="fixed bottom-4 right-4 z-[110] px-3 py-1.5 rounded-full bg-accent text-on-accent text-[11.5px] font-body shadow-popover"
+        >
+          CLI 正在后台下载 · 点击查看进度
+        </button>
+      )}
+      {!cliInstalled && !cliCheckDismissed && !onboardingHandledEnv && (
         <EnvCheckPanel onRecheck={checkCli} onDismiss={dismissCliCheck} />
       )}
-      {needsFDA && !fdaDismissed && (
+      {needsFDA && !fdaDismissed && !onboardingOpen && (
         <FullDiskAccessModal onOpenSettings={openFDASettings} onDismiss={dismissFDA} />
       )}
       {/* r17-2 层级门控:GUI 更新说明弹窗开着时,压住下层的 Claude/GUI 更新提示;叉掉或
@@ -17447,13 +17485,13 @@ export default function App() {
       <ErrorBoundary label="更新说明">
         <HistoryBackupNotice />
         <ReleaseNotesModal
-          open={releaseNotesOpen}
+          open={releaseNotesOpen && !onboardingOpen}
           initialVersion={typeof __BUILD_VERSION__ === 'string' ? __BUILD_VERSION__ : undefined}
           initialNotes={releaseNotes}
           onClose={() => setReleaseNotesOpen(false)}
         />
       </ErrorBoundary>
-      {updateNotice && !updateModalDismissed && !releaseNotesOpen && (
+      {updateNotice && !updateModalDismissed && !releaseNotesOpen && !onboardingOpen && (
         // 更新提示是低优先级通知,不做全屏模态(遮罩会锁死顶栏/会话交互,与导览
         // 看门狗同款教训):浮层无遮罩,页面保持可点,顶栏「更新」按钮持续提醒。
         // r144:定位用 absolute(相对根容器)而不是 fixed —— 用户在大字号档下实测到"偏左上、也不在顶层";
