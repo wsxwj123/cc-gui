@@ -174,8 +174,8 @@
   --font-reading: 'DM Sans', 'PingFang SC', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
 
-  /* ── Canvas — 默认主题:对齐版式 C 原型(纯净白主舞台 + 冷灰侧栏 + 清晰克制边界) ─── */
-  --color-canvas: #FFFFFF;
+  /* ── Canvas — 默认主题:三层明度台阶(侧栏 #F6F6F8 < 画布 #FAFAFB < 抬升面 #FFFFFF) ─── */
+  --color-canvas: #FAFAFB;
   --color-canvas-warm: #F6F6F8;
   --color-canvas-deep: #E4E4E8;
   --color-canvas-sunken: #D1D1D7;
@@ -255,6 +255,8 @@
    扁平阴影用 0 0 #0000(等效无影)而非 none:值要能安全出现在 box-shadow
    逗号列表(--tw-shadow 组合链)里,none 在列表中非法。 */
 :root {
+  --glass-border-w: 1px;
+  --cg-ambient-glow: none;
   --shadow-panel: 0 0 #0000;          /* 面板浮雕(玻璃:thick 三层阴影) */
   --shadow-bevel: 0 0 #0000;          /* 内高光斜面(玻璃:specular/shade 内阴影) */
   --shadow-bar: 0 0 #0000;            /* 顶栏内高光 */
@@ -391,6 +393,7 @@
   --backdrop-glass: blur(18px);
   --backdrop-soft: blur(4px);
   --glass-underlay: transparent;
+  --glass-border-w: 0.5px;
 }
 
 /* ════════════════════════════════════════════════════════════════
@@ -425,6 +428,10 @@
   --glass-shadow: 0 1px 1px rgba(60, 40, 20, 0.04), 0 14px 40px -16px rgba(120, 80, 50, 0.18);
   --scrollbar-thumb: rgba(120, 80, 50, 0.22);
   --scrollbar-thumb-hover: rgba(120, 80, 50, 0.36);
+  --cg-ambient-glow:
+    radial-gradient(ellipse 45% 35% at 10% 6%,  rgba(217, 119, 87, 0.06), transparent 70%),
+    radial-gradient(ellipse 40% 32% at 92% 10%, rgba(201, 123, 39, 0.05), transparent 70%),
+    radial-gradient(ellipse 50% 40% at 78% 96%, rgba(120, 140, 93, 0.05), transparent 70%);
 }
 
 /* WeChat Light — 微信绿 on 浅灰聊天背景;配合「聊天模式」最像微信对话。 */
@@ -1042,6 +1049,10 @@
   --glass-shadow: 0 1px 1px rgba(0, 0, 0, 0.46), 0 14px 40px -16px rgba(0, 0, 0, 0.6);
   --scrollbar-thumb: rgba(245, 240, 232, 0.14);
   --scrollbar-thumb-hover: rgba(245, 240, 232, 0.26);
+  --cg-ambient-glow:
+    radial-gradient(ellipse 45% 35% at 10% 6%,  rgba(224, 138, 107, 0.10), transparent 70%),
+    radial-gradient(ellipse 40% 32% at 92% 10%, rgba(201, 123, 39, 0.08), transparent 70%),
+    radial-gradient(ellipse 50% 40% at 78% 96%, rgba(120, 140, 93, 0.07), transparent 70%);
 }
 
 /* OpenCode Light — 蜜桃赤土 on 近白（opencode-dark 的浅色对应）。 */
@@ -1243,6 +1254,9 @@
   --glass-shadow: 0 1px 1px rgba(31, 46, 58, 0.04), 0 14px 40px -16px rgba(31, 46, 58, 0.18);
   --scrollbar-thumb: rgba(31, 46, 58, 0.20);
   --scrollbar-thumb-hover: rgba(31, 46, 58, 0.34);
+  --cg-ambient-glow:
+    linear-gradient(to bottom, rgba(160, 205, 232, 0.55), rgba(222, 238, 248, 0.10) 42%, transparent 66%),
+    radial-gradient(ellipse 46% 34% at 88% 8%, rgba(232, 178, 62, 0.10), transparent 70%);
 }
 
 /* 晴空 Skyline Dark — 深蓝夜空 + 提亮缆车黄(暗底更亮),保持对比度可读。 */
@@ -1272,6 +1286,9 @@
   --glass-shadow: 0 1px 1px rgba(0, 0, 0, 0.46), 0 14px 40px -16px rgba(0, 0, 0, 0.6);
   --scrollbar-thumb: rgba(230, 238, 244, 0.14);
   --scrollbar-thumb-hover: rgba(230, 238, 244, 0.26);
+  --cg-ambient-glow:
+    linear-gradient(to bottom, rgba(38, 66, 96, 0.55), rgba(24, 38, 52, 0.20) 46%, transparent 72%),
+    radial-gradient(ellipse 46% 34% at 88% 8%, rgba(240, 194, 78, 0.09), transparent 70%);
 }
 
 /* ═══ r277 精选 9 套高质感浅/深双态配色 ═══════════════════════════════════ */
@@ -1725,34 +1742,8 @@ body {
   height: var(--app-h, 100vh);
   /* Light: warm ivory canvas with faint clay/amber corner tints (Claude). */
   background-color: var(--color-canvas);
-  background-image:
-    radial-gradient(ellipse 45% 35% at 10% 6%,  rgba(217, 119, 87, 0.06), transparent 70%),
-    radial-gradient(ellipse 40% 32% at 92% 10%, rgba(201, 123, 39, 0.05), transparent 70%),
-    radial-gradient(ellipse 50% 40% at 78% 96%, rgba(120, 140, 93, 0.05), transparent 70%);
+  background-image: var(--cg-ambient-glow, none);
   background-attachment: fixed;
-}
-
-:root[data-theme="dark"] body,
-:root[data-theme="auto"]:where([data-theme-system="dark"]) body {
-  background-image:
-    radial-gradient(ellipse 45% 35% at 10% 6%,  rgba(224, 138, 107, 0.10), transparent 70%),
-    radial-gradient(ellipse 40% 32% at 92% 10%, rgba(201, 123, 39, 0.08), transparent 70%),
-    radial-gradient(ellipse 50% 40% at 78% 96%, rgba(120, 140, 93, 0.07), transparent 70%);
-}
-
-/* 晴空 sky wash — 页面底衬一层竖向天空渐变 + 缆车暖黄的极淡角落点缀(纯 CSS,
-   零 JS)。放在深色 body 覆盖之后,同权重靠源码顺序压过它。不动 --color-canvas
-   本体(它被 color-mix/遮罩等当纯色用),只覆盖 body 的背景图层;卡片/弹层不透底,
-   用户自定义「对话区背景」仍叠在各 pane 之上不受影响。 */
-:root[data-cgui-theme="skyline-light"] body {
-  background-image:
-    linear-gradient(to bottom, rgba(160, 205, 232, 0.55), rgba(222, 238, 248, 0.10) 42%, transparent 66%),
-    radial-gradient(ellipse 46% 34% at 88% 8%, rgba(232, 178, 62, 0.10), transparent 70%);
-}
-:root[data-cgui-theme="skyline-dark"] body {
-  background-image:
-    linear-gradient(to bottom, rgba(38, 66, 96, 0.55), rgba(24, 38, 52, 0.20) 46%, transparent 72%),
-    radial-gradient(ellipse 46% 34% at 88% 8%, rgba(240, 194, 78, 0.09), transparent 70%);
 }
 
 #root { height: var(--app-h, 100vh); }
@@ -1831,13 +1822,13 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 
 .glass-thick {
   background: color-mix(in srgb, var(--glass-thick-bg) var(--surface-alpha), var(--glass-underlay));
-  border: 0.5px solid var(--glass-edge);
+  border: var(--glass-border-w, 1px) solid var(--glass-edge);
   box-shadow: var(--shadow-panel);
 }
 
 .glass-thin {
   background: color-mix(in srgb, var(--glass-thin-bg) var(--surface-alpha), var(--glass-underlay));
-  border: 0.5px solid var(--glass-edge);
+  border: var(--glass-border-w, 1px) solid var(--glass-edge);
   box-shadow: var(--shadow-bevel);
 }
 
@@ -1846,7 +1837,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   background: color-mix(in srgb, var(--glass-bar-bg) var(--surface-alpha), var(--glass-underlay));
   -webkit-backdrop-filter: var(--backdrop-glass);
   backdrop-filter: var(--backdrop-glass);
-  border-bottom: 0.5px solid var(--glass-edge-outer);
+  border-bottom: var(--glass-border-w, 1px) solid var(--glass-edge-outer);
   box-shadow: var(--shadow-bar);
   transform: translateZ(0);
 }
@@ -1855,19 +1846,17 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   background: color-mix(in srgb, var(--glass-thick-bg) var(--surface-alpha), var(--glass-underlay));
   -webkit-backdrop-filter: var(--backdrop-glass);
   backdrop-filter: var(--backdrop-glass);
-  border: 0.5px solid var(--glass-edge);
+  border: var(--glass-border-w, 1px) solid var(--glass-edge);
   border-radius: 9999px;
   box-shadow: var(--shadow-capsule);
   transform: translateZ(0);
 }
 
 .glass-popover {
-  /* 100% opaque — dropdowns must be readable. Use solid canvas color in
-     both light & dark mode (CSS variable adapts). Previous translucent
-     fill made options hard to read against busy chat backgrounds.
-     r11-⑧ 红线:不透底语义在扁平与玻璃两态都成立(background 恒 canvas 纯色)。 */
-  background: var(--color-canvas);
-  border: 0.5px solid var(--glass-edge);
+  /* 100% opaque — dropdowns must be readable. Use elevated surface color in
+     default light mode (#FFFFFF) and solid theme canvas/elevated surface elsewhere. */
+  background: var(--cgui-surface-elevated, var(--color-canvas));
+  border: var(--glass-border-w, 1px) solid var(--glass-edge);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-popover);
   transform: translateZ(0);
@@ -1875,8 +1864,8 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 
 /* r11-p4-1:桌面侧栏通栏形态(dsh 式)。布局归布局(App.jsx 去 m-3/圆角/入场卡动画),
    观感归 token(本类只引用既有 token):扁平默认 = 纯色面(underlay 混画布)+右缘
-   0.5px 低对比发丝分隔(--glass-edge,各主题已配好的低对比边),零阴影零磨砂;
-   「玻璃拟态(经典)」家族经同一批 token 自动恢复透底/磨砂/内高光——同样通栏。
+   1px(--glass-border-w)低对比分隔(--glass-edge,各主题已配好的低对比边),零阴影零磨砂;
+   「玻璃拟态(经典)」家族经同一批 token 自动恢复透底/磨砂/内高光/0.5px——同样通栏。
    刻意不含 border-radius/margin/box-shadow 投影:通栏卡不是浮起卡。 */
 .sidebar-flank {
   background: color-mix(in srgb, var(--glass-thick-bg) var(--surface-alpha), var(--glass-underlay));
@@ -2390,7 +2379,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   /* No backdrop-filter — assistant bubbles can repeat 100x in a long chat.
      A solid translucent fill gives the same visual rhythm at 1/100 the cost. */
   background: var(--glass-base-bg);
-  border: 0.5px solid var(--glass-edge);
+  border: var(--glass-border-w, 1px) solid var(--glass-edge);
   border-radius: var(--radius-2xl); /* 圆角收窄批:原硬编码 22px,跟 2xl(17)对齐卡片体系 */
   box-shadow:
     inset 0 1px 0 var(--glass-specular),
@@ -2582,7 +2571,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 /* r11-⑧:按钮形状走 token(--radius-control / --shadow-*),扁平默认无浮雕。 */
 .btn-glass {
   background: color-mix(in srgb, var(--glass-thin-bg) var(--surface-alpha), var(--glass-underlay));
-  border: 0.5px solid var(--glass-edge);
+  border: var(--glass-border-w, 1px) solid var(--glass-edge);
   border-radius: var(--radius-control);
   box-shadow: var(--shadow-bar);
   transition: background 0.18s ease, transform 0.12s ease;
