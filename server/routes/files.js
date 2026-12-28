@@ -500,9 +500,16 @@ router.get('/files/search', async (req, res) => {
     if (!isLocal && typeof req.query.cwd === 'string' && await isRemoteSensitiveHomePath(req.query.cwd, null, { home: HOME })) {
       return sendSensitiveLocalOnly(req, res, 'GET /api/files/search (sensitive dir)');
     }
+    const lexBlocked = precheckProtectedLexical(req.query.cwd);
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
+    }
     const cwd = await safePath(req.query.cwd);
     if (!isLocal && await isRemoteSensitiveHomePath(req.query.cwd, cwd, { home: HOME })) {
       return sendSensitiveLocalOnly(req, res, 'GET /api/files/search (sensitive dir)');
+    }
+    if (isManagedBrowserProtectedPath(cwd)) {
+      return res.status(403).json({ error: '访问拒绝：受管浏览器隔离目录禁止经通用文件接口读写' });
     }
     const q = String(req.query.q || '').toLowerCase();
     const all = await listProjectFiles(cwd, { isLocal });
@@ -1262,8 +1269,8 @@ router.post('/files/reveal', async (req, res) => {
   }
   // 冷启预热 $HOME / RUNTIME_DIR 真实路径缓存（异步限时），避免自定义软链 $HOME 首调漏预检
   await ensureHomeRealCached();
-  // 先于磁盘存在性探测拦截受保护凭据路径，消除 403/404 存在性侧信道
-  if (isProtectedArtifactPath(stripped.path, null)) {
+  // 先于磁盘存在性探测拦截受保护凭据与受管浏览器目录路径，消除 403/404 存在性侧信道
+  if (isProtectedArtifactPath(stripped.path, null) || precheckProtectedLexical(stripped.path) || isManagedBrowserProtectedPath(stripped.path)) {
     return res.status(403).json({ ok: false, code: 'FILE_REVEAL_FORBIDDEN', error: '该路径受安全策略保护，禁止定位' });
   }
 
@@ -1286,7 +1293,7 @@ router.post('/files/reveal', async (req, res) => {
       return res.status(400).json({ ok: false, code: 'FILE_REVEAL_INVALID_PATH', error: gate.message });
     }
 
-    if (isProtectedArtifactPath(stripped.path, gate.real)) {
+    if (isProtectedArtifactPath(stripped.path, gate.real) || isManagedBrowserProtectedPath(gate.real)) {
       return res.status(403).json({ ok: false, code: 'FILE_REVEAL_FORBIDDEN', error: '该路径受安全策略保护，禁止定位' });
     }
 
@@ -1473,9 +1480,16 @@ router.post('/files/watch', async (req, res) => {
     if (!isLocal && typeof req.body?.path === 'string' && await isRemoteSensitiveHomePath(req.body.path, null, { home: HOME })) {
       return sendSensitiveLocalOnly(req, res, 'POST /api/files/watch (sensitive dir)');
     }
+    const lexBlocked = precheckProtectedLexical(req.body?.path);
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
+    }
     const real = await safePath(req.body?.path);
     if (!isLocal && await isRemoteSensitiveHomePath(req.body?.path, real, { home: HOME })) {
       return sendSensitiveLocalOnly(req, res, 'POST /api/files/watch (sensitive dir)');
+    }
+    if (isManagedBrowserProtectedPath(real)) {
+      return res.status(403).json({ error: '访问拒绝：受管浏览器隔离目录禁止经通用文件接口读写' });
     }
     const st = await stat(real);
     if (!st.isDirectory()) return res.status(400).json({ error: 'not a directory' });

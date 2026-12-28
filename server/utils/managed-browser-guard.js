@@ -135,22 +135,41 @@ export function rejectCustomBinaryFields(body) {
 // ── 受保护目录双保险判定（未建前前缀 + 存在后 dev:ino + 软链回溯，绝不误杀同前缀兄弟目录）──
 
 function stripWinLongPrefix(p) {
-  if (typeof p !== 'string') return '';
-  let s = p.trim();
-  if (/^\\\\\?\\UNC\\/i.test(s)) return `\\\\${s.slice(8)}`;
-  if (/^\\\\\?\\[A-Za-z]:/i.test(s)) return s.slice(4);
-  if (/^\/\/\?\/[A-Za-z]:/i.test(s)) return s.slice(4);
-  return s;
+  if (typeof p !== 'string') return { path: '', unsafeDeviceOrUnc: false };
+  const s = p.trim();
+  if (/^\\\\\.\\/i.test(s) || /^\/\/\.\//i.test(s)) {
+    return { path: s, unsafeDeviceOrUnc: true };
+  }
+  if (/^\\\\\?\\UNC\\/i.test(s) || /^\/\/\?\/UNC\//i.test(s)) {
+    return { path: `\\\\${s.slice(8)}`, unsafeDeviceOrUnc: true };
+  }
+  if (/^\\\\\?\\[A-Za-z]:/i.test(s) || /^\/\/\?\/[A-Za-z]:/i.test(s)) {
+    return { path: s.slice(4), unsafeDeviceOrUnc: false };
+  }
+  if (/^\\\\\?\\/i.test(s) || /^\/\/\?\//i.test(s)) {
+    return { path: s, unsafeDeviceOrUnc: true };
+  }
+  if (/^\\\\[^\\]/.test(s) || /^\/\/[^/]/.test(s)) {
+    return { path: s, unsafeDeviceOrUnc: true };
+  }
+  return { path: s, unsafeDeviceOrUnc: false };
 }
 
 function normalizePathForPrefix(rawPath, plat = process.platform) {
   if (typeof rawPath !== 'string' || !rawPath) return '';
   const isWin = plat === 'win32';
-  const stripped = isWin ? stripWinLongPrefix(rawPath) : rawPath.trim();
+  const stripped = isWin ? stripWinLongPrefix(rawPath).path : rawPath.trim();
   const pMod = isWin ? path.win32 : path.posix;
   let resolved = pMod.resolve(stripped).replace(/\\/g, '/');
-  resolved = resolved.replace(/\/{2,}/g, '/');
-  if (resolved.length > 1) resolved = resolved.replace(/\/+$/, '');
+  // 合并重复斜杠时保留 UNC 前导双斜杠
+  if (isWin && resolved.startsWith('//')) {
+    resolved = `//${resolved.slice(2).replace(/\/{2,}/g, '/')}`;
+  } else {
+    resolved = resolved.replace(/\/{2,}/g, '/');
+  }
+  if (resolved.length > 1 && !(isWin && resolved === '//')) {
+    resolved = resolved.replace(/\/+$/, '');
+  }
   if (isWin) {
     resolved = resolved
       .split('/')
@@ -180,19 +199,30 @@ function expandPlatformAliases(normPath, plat = process.platform) {
 function resolveBestEffortRealSync(rawPath, plat = process.platform) {
   const isWin = plat === 'win32';
   const pMod = isWin ? path.win32 : path.posix;
-  const cleaned = isWin ? stripWinLongPrefix(rawPath) : String(rawPath || '').trim();
+  const cleaned = isWin ? stripWinLongPrefix(rawPath).path : String(rawPath || '').trim();
   let cur = pMod.resolve(cleaned);
   const tail = [];
+  const seenSymlinks = new Set();
   for (let i = 0; i < 64; i += 1) {
     try {
       const real = fs.realpathSync(cur);
-      return tail.length ? pMod.join(real, ...tail.reverse()) : real;
+      return {
+        path: tail.length ? pMod.join(real, ...tail.reverse()) : real,
+        loopDetected: false,
+      };
     } catch (e) {
+      if (e && e.code === 'ELOOP') {
+        return { path: cleaned, loopDetected: true };
+      }
       if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) {
         // 如果 cur 本身是指向尚不存在目标的悬空软链，必须解析该软链目标，不能忽略！
         try {
           const lst = fs.lstatSync(cur);
           if (lst.isSymbolicLink()) {
+            if (seenSymlinks.has(cur)) {
+              return { path: cleaned, loopDetected: true };
+            }
+            seenSymlinks.add(cur);
             const linkTarget = fs.readlinkSync(cur);
             const resolvedLink = pMod.resolve(pMod.dirname(cur), linkTarget);
             cur = resolvedLink;
@@ -201,15 +231,20 @@ function resolveBestEffortRealSync(rawPath, plat = process.platform) {
         } catch { /* cur 确实不存在 */ }
       }
       const parent = pMod.dirname(cur);
-      if (parent === cur) break;
+      if (parent === cur) {
+        return { path: tail.length ? pMod.join(cur, ...tail.reverse()) : cur, loopDetected: false };
+      }
       tail.push(cur.slice(parent.length).replace(/^[/\\]+/, ''));
       cur = parent;
     }
   }
-  return cleaned;
+  // 超过 64 跳仍未收敛（深层或循环软链）：Fail-Closed
+  return { path: cleaned, loopDetected: true };
 }
 
 export function managedBrowserProtectedCandidates({ home = null, platform = process.platform } = {}) {
+  const isWin = platform === 'win32';
+  const pMod = isWin ? path.win32 : path.posix;
   const homes = new Set();
   if (typeof home === 'string' && home) homes.add(home);
   const uHome = resolveUserHome();
@@ -220,7 +255,7 @@ export function managedBrowserProtectedCandidates({ home = null, platform = proc
   const dirs = new Set();
   for (const h of homes) {
     for (const rel of MANAGED_BROWSER_REL_DIRS) {
-      const p = path.join(h, ...rel.split('/'));
+      const p = pMod.join(h, ...rel.split('/'));
       dirs.add(p);
       try {
         const real = fs.realpathSync(p);
@@ -228,15 +263,29 @@ export function managedBrowserProtectedCandidates({ home = null, platform = proc
       } catch {
         // 尚不存在时解析已存在父目录的 realpath
         const best = resolveBestEffortRealSync(p, platform);
-        if (best) dirs.add(best);
+        if (best?.path) dirs.add(best.path);
       }
     }
   }
   return [...dirs];
 }
 
+const FAIL_CLOSED_STAT_CODES = new Set(['EACCES', 'EPERM', 'ELOOP', 'ENAMETOOLONG']);
+
 export function isManagedBrowserProtectedPath(targetPath, { includeAncestors = false, home = null, platform = process.platform } = {}) {
   if (typeof targetPath !== 'string' || !targetPath) return false;
+  const isWin = platform === 'win32';
+  const pMod = isWin ? path.win32 : path.posix;
+
+  // Windows 设备路径 (\\.\...) 与 UNC 网络共享路径一律 Fail-Closed 拒绝
+  if (isWin && stripWinLongPrefix(targetPath).unsafeDeviceOrUnc) {
+    return true;
+  }
+
+  const resolvedInfo = resolveBestEffortRealSync(targetPath, platform);
+  if (resolvedInfo.loopDetected) return true;
+  const resolvedTarget = resolvedInfo.path;
+
   const candidates = managedBrowserProtectedCandidates({ home, platform });
 
   // 1) dev:ino 身份比对（目录存在时生效，免疫挂载别名与大小写差异）
@@ -247,7 +296,6 @@ export function isManagedBrowserProtectedPath(targetPath, { includeAncestors = f
       if (st && st.isDirectory()) devInos.add(`${st.dev}:${st.ino}`);
     } catch { /* 未建 */ }
   }
-  const resolvedTarget = resolveBestEffortRealSync(targetPath, platform);
   if (devInos.size > 0) {
     let cur = resolvedTarget;
     for (let i = 0; i < 64; i += 1) {
@@ -255,9 +303,9 @@ export function isManagedBrowserProtectedPath(targetPath, { includeAncestors = f
         const st = fs.statSync(cur);
         if (st && devInos.has(`${st.dev}:${st.ino}`)) return true;
       } catch (e) {
-        if (e && e.code !== 'ENOENT' && e.code !== 'ENOTDIR') return true;
+        if (e && FAIL_CLOSED_STAT_CODES.has(e.code)) return true;
       }
-      const parent = path.dirname(cur);
+      const parent = pMod.dirname(cur);
       if (parent === cur) break;
       cur = parent;
     }
@@ -420,6 +468,10 @@ export function classifyIpAddress(rawIp) {
   if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
     return classifyIpv4Bytes([g[6] >>> 8, g[6] & 0xff, g[7] >>> 8, g[7] & 0xff]);
   }
+  // RFC 2765 SIIT IPv4-translated ::ffff:0:0:0/96
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+    return classifyIpv4Bytes([g[6] >>> 8, g[6] & 0xff, g[7] >>> 8, g[7] & 0xff]);
+  }
   // IPv4-compatible ::/96 (excluding :: and ::1)
   if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
     return classifyIpv4Bytes([g[6] >>> 8, g[6] & 0xff, g[7] >>> 8, g[7] & 0xff]);
@@ -428,9 +480,16 @@ export function classifyIpAddress(rawIp) {
   if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
     return classifyIpv4Bytes([g[6] >>> 8, g[6] & 0xff, g[7] >>> 8, g[7] & 0xff]);
   }
-  // NAT64 local-use 64:ff9b:1::/48
+  // RFC 8215 NAT64 local-use 64:ff9b:1::/48：整段局部使用地址一律禁行
   if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) {
-    return classifyIpv4Bytes([g[6] >>> 8, g[6] & 0xff, g[7] >>> 8, g[7] & 0xff]);
+    return 'metadata';
+  }
+  // Teredo 2001::/32（反码嵌入客户端 IPv4 位于末 32 位，整段隧道地址禁止绕过公网/本地策略）
+  if (g[0] === 0x2001 && g[1] === 0x0000) {
+    const inv6 = (~g[6]) & 0xffff;
+    const inv7 = (~g[7]) & 0xffff;
+    const embedded = classifyIpv4Bytes([inv6 >>> 8, inv6 & 0xff, inv7 >>> 8, inv7 & 0xff]);
+    return embedded === 'loopback' || embedded === 'unspecified' ? embedded : 'metadata';
   }
   // 6to4 2002::/16 (embedded IPv4 in groups 1 and 2)
   if (g[0] === 0x2002) {
@@ -444,7 +503,7 @@ export function classifyIpAddress(rawIp) {
   return 'public';
 }
 
-export function validateUrlSyntax(rawUrl, { allowAboutBlank = true } = {}) {
+export function validateUrlSyntax(rawUrl, { allowAboutBlank = true, allowWs = false } = {}) {
   if (typeof rawUrl !== 'string') {
     return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: '目标 URL 必须为字符串' };
   }
@@ -468,7 +527,8 @@ export function validateUrlSyntax(rawUrl, { allowAboutBlank = true } = {}) {
     return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: '仅允许 http://、https:// 或 about:blank 地址' };
   }
   const rawScheme = schemeMatch[1].toLowerCase();
-  if (rawScheme !== 'http' && rawScheme !== 'https') {
+  const allowedSchemes = allowWs ? ['http', 'https', 'ws', 'wss'] : ['http', 'https'];
+  if (!allowedSchemes.includes(rawScheme)) {
     return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: `不允许的 URL 协议: ${rawScheme}:` };
   }
   const rawAuthority = schemeMatch[2];
@@ -493,7 +553,8 @@ export function validateUrlSyntax(rawUrl, { allowAboutBlank = true } = {}) {
   } catch {
     return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: '目标 URL 语法无效' };
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+  const allowedProto = allowWs ? ['http:', 'https:', 'ws:', 'wss:'] : ['http:', 'https:'];
+  if (!allowedProto.includes(parsed.protocol)) {
     return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: '仅允许 http 或 https 协议' };
   }
   if (parsed.username || parsed.password) {
@@ -501,7 +562,7 @@ export function validateUrlSyntax(rawUrl, { allowAboutBlank = true } = {}) {
   }
   const effectivePort = parsed.port
     ? Number(parsed.port)
-    : (parsed.protocol === 'https:' ? 443 : 80);
+    : (parsed.protocol === 'https:' || parsed.protocol === 'wss:' ? 443 : 80);
   if (!Number.isInteger(effectivePort) || effectivePort <= 0 || effectivePort > 65535) {
     return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: '目标端口不合法' };
   }
@@ -586,9 +647,10 @@ export async function checkTargetUrl(rawUrl, {
   appPort = null,
   extraProtectedPorts = [],
   allowAboutBlank = true,
+  allowWs = false,
   dnsTimeoutMs = DNS_TIMEOUT_MS,
 } = {}) {
-  const syntax = validateUrlSyntax(rawUrl, { allowAboutBlank });
+  const syntax = validateUrlSyntax(rawUrl, { allowAboutBlank, allowWs });
   if (!syntax.ok) return syntax;
   if (syntax.isAboutBlank) return syntax;
 
@@ -690,12 +752,13 @@ export function makeSafeFence(text) {
   return '`'.repeat(Math.max(3, maxLen + 1));
 }
 
-const SENSITIVE_ATTR_RE = /(?:password|passwd|pwd|secret|token|apikey|api_key|api-key|otp|cvv|pin|auth|credential|cookie|session|密码|验证码|密钥)/i;
+const SENSITIVE_ATTR_RE = /(?:password|passwd|pwd|secret|token|apikey|api_key|api-key|otp|cvv|cvc|pin|auth|credential|cookie|session|密码|口令|验证码|密钥|令牌)/i;
 const SENSITIVE_AUTOCOMPLETE_RE = /(?:current-password|new-password|one-time-code|cc-[a-z-]+)/i;
 const SENSITIVE_SELECTOR_RE = /(?:input\[[^\]]*type\s*=\s*["']?(?:password|hidden)["']?|\bselect\b|type=["']?(?:password|hidden))/i;
 
 export function isSensitiveControlDescriptor(meta = {}) {
   if (!meta || typeof meta !== 'object') return false;
+  if (meta.sensitive === true) return true;
   const tag = String(meta.tagName || '').toLowerCase();
   const type = String(meta.inputType || meta.type || '').toLowerCase();
   if (tag === 'select') return true;
@@ -741,7 +804,18 @@ export function sanitizeAnnotationFields(input, { requireComment = true } = {}) 
   const title = sanitizeSingleLine(typeof input.title === 'string' ? input.title : '', 200);
   const selector = typeof input.selector === 'string' ? sanitizeSingleLine(input.selector, 300) : '';
   const elementLabel = typeof input.elementLabel === 'string' ? sanitizeSingleLine(input.elementLabel, 100) : '';
-  const sensitive = isSensitiveControlDescriptor({ selector, elementLabel });
+  const sensitive = isSensitiveControlDescriptor({
+    sensitive: input.sensitive === true,
+    tagName: input.tagName,
+    inputType: input.inputType,
+    autocomplete: input.autocomplete,
+    name: input.controlName,
+    id: input.controlId,
+    ariaLabel: input.ariaLabel,
+    placeholder: input.placeholder,
+    selector,
+    elementLabel,
+  });
   const rawSnippet = typeof input.snippet === 'string' ? input.snippet : '';
   const snippet = sensitive ? MASKED_SENSITIVE_TEXT : sanitizeMultiline(rawSnippet, 1000);
   const comment = requireComment ? sanitizeMultiline(input.comment, 1000) : '';

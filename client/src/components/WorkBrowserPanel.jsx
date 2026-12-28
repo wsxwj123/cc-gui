@@ -73,10 +73,10 @@ function formatBytes(n) {
   return `${(v / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-/** 回填至主区对话输入框（绝不自动发送）；确认存在目标输入框才返回 true。 */
+/** 回填至主区对话输入框（绝不自动发送）；仅匹配正式主区聊天框，绝不误匹配其他面板的 textarea。 */
 function dispatchComposerFillVerified(text) {
   if (!text || typeof window === 'undefined' || typeof document === 'undefined') return false;
-  const chatInputEl = document.querySelector('[data-cgui="composer-input"], [data-cgui="home-input"], textarea');
+  const chatInputEl = document.querySelector('[data-cgui="composer-input"], [data-cgui="home-input"]');
   if (!chatInputEl) return false;
   const targetKey = focusedComposerKey(useStore.getState());
   window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
@@ -116,6 +116,7 @@ export function WorkBrowserPanel() {
   // 侧栏安全评论输入与行内编辑（严禁在常规视图渲染 <textarea>）
   const [sidebarCommentOpen, setSidebarCommentOpen] = useState(false);
   const [sidebarCommentText, setSidebarCommentText] = useState('');
+  const [pendingCapture, setPendingCapture] = useState(null);
   const [editingAnnId, setEditingAnnId] = useState(null);
   const [editingAnnText, setEditingAnnText] = useState('');
 
@@ -251,6 +252,11 @@ export function WorkBrowserPanel() {
           if (txt && dispatchComposerFillVerified(txt)) {
             flashInfo('已将该条页面评论填入对话输入框（不会自动发送）');
           }
+        } else if (evt.event === 'annotation_open_sidebar') {
+          const cap = evt.json.capture;
+          if (cap) setPendingCapture(cap);
+          setSidebarCommentOpen(true);
+          flashInfo('已转入安全侧栏输入评论（内容不经网页隔离世界）');
         }
       },
     });
@@ -477,9 +483,17 @@ export function WorkBrowserPanel() {
       const res = await mbCaptureAnnotation('selection', activeTabId, PROFILE_ID);
       const cap = res?.capture;
       if (cap) {
+        setPendingCapture({
+          kind: cap.kind || 'selection',
+          title: cap.title || '',
+          url: cap.url || '',
+          snippet: cap.snippet || '',
+          selector: cap.selector || '',
+          elementLabel: cap.elementLabel || '',
+        });
         setSidebarCommentOpen(true);
         setSidebarCommentText('');
-        flashInfo(`已采集划选片段：「${cap.snippet.slice(0, 40)}」，请补充评论`);
+        flashInfo(`已采集划选片段：「${String(cap.snippet || '').slice(0, 40)}」，请补充评论`);
       }
     } catch (err) {
       setErrorMsg(err?.message || '采集划选文本失败');
@@ -495,19 +509,22 @@ export function WorkBrowserPanel() {
       await mbAddAnnotation({
         profileId: PROFILE_ID,
         tabId: activeTabId || undefined,
-        kind: 'selection',
-        title: curTab?.title || '当前页面',
-        url: curTab?.url || 'about:blank',
-        snippet: curTab?.title || curTab?.url || '当前页面',
+        kind: pendingCapture?.kind || 'selection',
+        title: pendingCapture?.title || curTab?.title || '当前页面',
+        url: pendingCapture?.url || curTab?.url || 'about:blank',
+        snippet: pendingCapture?.snippet || curTab?.title || curTab?.url || '当前页面',
+        ...(pendingCapture?.selector ? { selector: pendingCapture.selector } : {}),
+        ...(pendingCapture?.elementLabel ? { elementLabel: pendingCapture.elementLabel } : {}),
         comment: trimmed,
       });
       setSidebarCommentText('');
+      setPendingCapture(null);
       setSidebarCommentOpen(false);
       await refreshAnnotations(activeTabId);
     } catch (err) {
       setErrorMsg(err?.message || '新增评论失败');
     }
-  }, [sidebarCommentText, tabs, activeTabId, refreshAnnotations]);
+  }, [sidebarCommentText, pendingCapture, tabs, activeTabId, refreshAnnotations]);
 
   const submitEditAnnotation = useCallback(async () => {
     if (!editingAnnId || !editingAnnText.trim()) return;
@@ -1109,31 +1126,46 @@ export function WorkBrowserPanel() {
                   </div>
 
                   {sidebarCommentOpen && (
-                    <div className="flex items-center gap-1.5">
-                      <input
-                        type="text"
-                        value={sidebarCommentText}
-                        onChange={(e) => setSidebarCommentText(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (isImeReactKeydown(e)) return;
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            void submitSidebarComment();
-                          } else if (e.key === 'Escape') {
-                            setSidebarCommentOpen(false);
-                          }
-                        }}
-                        data-testid="mb-sidebar-comment-input"
-                        placeholder="在安全侧栏输入评论意见（Enter 加入评论单）"
-                        className="flex-1 min-w-0 px-2 py-1 rounded border border-canvas-deep bg-canvas text-ink text-xs focus:outline-none focus:border-accent"
-                      />
-                      <button
-                        type="button"
-                        onClick={submitSidebarComment}
-                        className="px-2.5 py-1 rounded bg-accent text-on-accent text-[0.6875rem] shrink-0"
-                      >
-                        加入
-                      </button>
+                    <div className="space-y-1">
+                      {pendingCapture?.snippet && (
+                        <div className="flex items-center justify-between gap-1.5 rounded border border-canvas-deep bg-canvas-warm/70 px-2 py-1 text-[0.6875rem] text-ink-soft">
+                          <span className="truncate">已采集摘录：{pendingCapture.snippet}</span>
+                          <button
+                            type="button"
+                            onClick={() => setPendingCapture(null)}
+                            aria-label="清除采集摘录"
+                            className="shrink-0 text-ink-muted hover:text-ink"
+                          >
+                            <X size={11} />
+                          </button>
+                        </div>
+                      )}
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={sidebarCommentText}
+                          onChange={(e) => setSidebarCommentText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (isImeReactKeydown(e)) return;
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void submitSidebarComment();
+                            } else if (e.key === 'Escape') {
+                              setSidebarCommentOpen(false);
+                            }
+                          }}
+                          data-testid="mb-sidebar-comment-input"
+                          placeholder="在安全侧栏输入评论意见（Enter 加入评论单）"
+                          className="flex-1 min-w-0 px-2 py-1 rounded border border-canvas-deep bg-canvas text-ink text-xs focus:outline-none focus:border-accent"
+                        />
+                        <button
+                          type="button"
+                          onClick={submitSidebarComment}
+                          className="px-2.5 py-1 rounded bg-accent text-on-accent text-[0.6875rem] shrink-0"
+                        >
+                          加入
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -1236,7 +1268,13 @@ export function WorkBrowserPanel() {
                         <button
                           key={site.url}
                           type="button"
-                          onClick={() => (isRunning ? mbNavigate(site.url, activeTabId, PROFILE_ID).then(() => refreshAll({ withScreenshot: true })) : handleLaunch(site.url))}
+                          onClick={() => {
+                            if (isRunning) {
+                              void handleTabNavAction(() => mbNavigate(site.url, activeTabId, PROFILE_ID));
+                            } else {
+                              void handleLaunch(site.url);
+                            }
+                          }}
                           className="max-w-full px-2 py-0.5 rounded border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[0.6875rem] text-ink-soft truncate"
                           title={site.url}
                         >
@@ -1261,7 +1299,16 @@ export function WorkBrowserPanel() {
                           <span className="truncate text-ink">{ext.name} <span className="text-ink-muted">v{ext.version}</span></span>
                           <button
                             type="button"
-                            onClick={() => (isRunning ? mbNewTab(ext.storeUrl, PROFILE_ID).then(() => refreshAll()) : handleLaunch(ext.storeUrl))}
+                            onClick={() => {
+                              if (isRunning) {
+                                setErrorMsg('');
+                                void mbNewTab(ext.storeUrl, PROFILE_ID)
+                                  .then(() => refreshAll({ withScreenshot: true }))
+                                  .catch((err) => setErrorMsg(err?.message || '打开扩展商店页失败'));
+                              } else {
+                                void handleLaunch(ext.storeUrl);
+                              }
+                            }}
                             className="text-accent hover:underline shrink-0"
                           >
                             商店页

@@ -135,16 +135,73 @@ export function verifyMacCodesignOutput(stderrText, kind) {
   return true;
 }
 
+const MAC_FRAMEWORK_TARGETS = {
+  'system-chrome': {
+    frameworkRel: 'Contents/Frameworks/Google Chrome Framework.framework/Versions/Current/Google Chrome Framework',
+    helperRel: 'Contents/Frameworks/Google Chrome Framework.framework/Versions/Current/Helpers/Google Chrome Helper.app',
+  },
+  'system-edge': {
+    frameworkRel: 'Contents/Frameworks/Microsoft Edge Framework.framework/Versions/Current/Microsoft Edge Framework',
+    helperRel: 'Contents/Frameworks/Microsoft Edge Framework.framework/Versions/Current/Helpers/Microsoft Edge Helper.app',
+  },
+};
+
 async function verifyMacAppSignature({ kind, appBundlePath, binaryPath, plistPath }) {
-  let binSt;
+  let appLst;
+  let binLst;
   let plistSt;
+  let codeResSt;
+  const codeResourcesPath = path.join(appBundlePath, 'Contents', '_CodeSignature', 'CodeResources');
   try {
-    binSt = fs.statSync(binaryPath);
-    plistSt = fs.statSync(plistPath);
+    appLst = fs.lstatSync(appBundlePath);
+    binLst = fs.lstatSync(binaryPath);
+    plistSt = fs.lstatSync(plistPath);
+    codeResSt = fs.lstatSync(codeResourcesPath);
   } catch {
-    return { verified: false, verifyReason: 'check_failed' };
+    return { verified: false, verifyReason: 'untrusted_signature' };
   }
-  const cacheKey = `${kind}|${binaryPath}|${binSt.size}|${binSt.mtimeMs}|${plistSt.size}|${plistSt.mtimeMs}`;
+  if (
+    appLst.isSymbolicLink() || !appLst.isDirectory()
+    || binLst.isSymbolicLink() || !binLst.isFile()
+    || plistSt.isSymbolicLink() || !plistSt.isFile()
+    || codeResSt.isSymbolicLink() || !codeResSt.isFile()
+  ) {
+    return { verified: false, verifyReason: 'untrusted_signature' };
+  }
+
+  const appReal = fs.realpathSync(appBundlePath);
+  const appPrefix = appReal.endsWith(path.sep) ? appReal : `${appReal}${path.sep}`;
+  const fwSpec = MAC_FRAMEWORK_TARGETS[kind];
+  let fwRealPath = null;
+  let fwSigMeta = '';
+  let helperRealPath = null;
+  if (fwSpec) {
+    const fwCandidate = path.join(appReal, fwSpec.frameworkRel);
+    const helperCandidate = path.join(appReal, fwSpec.helperRel);
+    try {
+      if (fs.existsSync(fwCandidate)) {
+        const real = fs.realpathSync(fwCandidate);
+        if (!real.startsWith(appPrefix)) {
+          return { verified: false, verifyReason: 'untrusted_signature' };
+        }
+        const st = fs.statSync(real);
+        if (!st.isFile()) return { verified: false, verifyReason: 'untrusted_signature' };
+        fwRealPath = real;
+        fwSigMeta = `|fw:${st.size}:${st.mtimeMs}`;
+      }
+      if (fs.existsSync(helperCandidate)) {
+        const real = fs.realpathSync(helperCandidate);
+        if (!real.startsWith(appPrefix)) {
+          return { verified: false, verifyReason: 'untrusted_signature' };
+        }
+        helperRealPath = real;
+      }
+    } catch {
+      return { verified: false, verifyReason: 'untrusted_signature' };
+    }
+  }
+
+  const cacheKey = `${kind}|${binaryPath}|${binLst.size}|${binLst.mtimeMs}|${plistSt.size}|${plistSt.mtimeMs}|${codeResSt.size}|${codeResSt.mtimeMs}${fwSigMeta}`;
   if (verifiedSigCache.has(cacheKey)) {
     return verifiedSigCache.get(cacheKey);
   }
@@ -154,11 +211,24 @@ async function verifyMacAppSignature({ kind, appBundlePath, binaryPath, plistPat
 
   const run = (async () => {
     try {
-      // 步骤 1：权威完整性验签（不用 --strict 避免真机 Chrome 因 Finder 扩展属性 detritus 误拒，且校验 _CodeSignature 与密封资源仅 ~40ms）
+      // 步骤 1：主 Bundle 权威完整性验签（规避 --strict 因 Finder detritus 误拒与整包 --deep 超时）
       await execFileP('/usr/bin/codesign', ['--verify', '--verbose=2', appBundlePath], {
         timeout: VERIFY_TIMEOUT_MS,
         maxBuffer: 1024 * 1024,
       });
+      // 步骤 2：定向校验核心嵌套 Framework 主库与 Helper App 签名完整性（堵住内部框架篡改缺口）
+      if (fwRealPath) {
+        await execFileP('/usr/bin/codesign', ['--verify', '--verbose=2', fwRealPath], {
+          timeout: VERIFY_TIMEOUT_MS,
+          maxBuffer: 1024 * 1024,
+        });
+      }
+      if (helperRealPath) {
+        await execFileP('/usr/bin/codesign', ['--verify', '--verbose=2', helperRealPath], {
+          timeout: VERIFY_TIMEOUT_MS,
+          maxBuffer: 1024 * 1024,
+        });
+      }
     } catch (err) {
       if (err?.killed || err?.signal === 'SIGTERM' || err?.code === 'ETIMEDOUT') {
         return { verified: false, verifyReason: 'timeout' };
@@ -167,7 +237,7 @@ async function verifyMacAppSignature({ kind, appBundlePath, binaryPath, plistPat
     }
 
     try {
-      // 步骤 2：锚定叶证书、Team ID、Bundle Identifier 与 Format=app bundle
+      // 步骤 3：锚定叶证书、Team ID、Bundle Identifier 与 Format=app bundle
       const { stderr } = await execFileP('/usr/bin/codesign', ['-dv', '--verbose=2', appBundlePath], {
         timeout: VERIFY_TIMEOUT_MS,
         maxBuffer: 1024 * 1024,
@@ -234,8 +304,7 @@ async function verifyWindowsExeSignature({ kind, binaryPath }) {
       }
       const rdn = parseRfc4514Subject(data.Subject || '');
       const cn = rdn.CN || '';
-      const org = rdn.O || '';
-      if (cn !== expectedSigner && org !== expectedSigner) {
+      if (cn !== expectedSigner) {
         return { verified: false, verifyReason: 'untrusted_signature', version: data?.Version || null };
       }
       const ok = { verified: true, verifyReason: null, version: data?.Version || null };

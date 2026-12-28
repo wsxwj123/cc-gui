@@ -247,14 +247,33 @@ function parseZipCentralDirectory(fd, fileSize) {
       while (ePos + 4 <= extra.length) {
         const hdrId = extra.readUInt16LE(ePos);
         const dataLen = extra.readUInt16LE(ePos + 2);
+        const fieldEnd = ePos + 4 + dataLen;
+        if (fieldEnd > extra.length) {
+          throw archiveError('ZIP Extra Field 长度越界');
+        }
         if (hdrId === 0x0001) {
           let zPos = ePos + 4;
-          if (uncompSize === 0xffffffff) { uncompSize = readUInt64LEChecked(extra, zPos); zPos += 8; }
-          if (compSize === 0xffffffff) { compSize = readUInt64LEChecked(extra, zPos); zPos += 8; }
-          if (lfhOffset === 0xffffffff) { lfhOffset = readUInt64LEChecked(extra, zPos); zPos += 8; }
+          if (uncompSize === 0xffffffff) {
+            if (zPos + 8 > fieldEnd) throw archiveError('Zip64 uncompSize 字段越界');
+            uncompSize = readUInt64LEChecked(extra, zPos);
+            zPos += 8;
+          }
+          if (compSize === 0xffffffff) {
+            if (zPos + 8 > fieldEnd) throw archiveError('Zip64 compSize 字段越界');
+            compSize = readUInt64LEChecked(extra, zPos);
+            zPos += 8;
+          }
+          if (lfhOffset === 0xffffffff) {
+            if (zPos + 8 > fieldEnd) throw archiveError('Zip64 lfhOffset 字段越界');
+            lfhOffset = readUInt64LEChecked(extra, zPos);
+            zPos += 8;
+          }
           break;
         }
-        ePos += 4 + dataLen;
+        ePos = fieldEnd;
+      }
+      if (compSize === 0xffffffff || uncompSize === 0xffffffff || lfhOffset === 0xffffffff) {
+        throw archiveError('ZIP 缺少有效的 Zip64 扩展字段');
       }
     }
 
@@ -290,8 +309,21 @@ function readLocalHeader(fd, fileSize, entry) {
   const extraLen = lfh.readUInt16LE(28);
   const dataOffset = entry.lfhOffset + 30 + nameLen + extraLen;
 
+  if ((lfhFlags & 0x0001) !== 0 || (lfhFlags & 0x0040) !== 0) {
+    throw archiveError('ZIP LFH 标记加密条目');
+  }
   if (lfhMethod !== entry.method) throw archiveError('ZIP LFH 与 CD 压缩方法不一致');
-  if (dataOffset + entry.compSize > fileSize) throw archiveError('ZIP 条目数据范围越界');
+  if (entry.lfhOffset + 30 + nameLen > fileSize || dataOffset + entry.compSize > fileSize) {
+    throw archiveError('ZIP 条目数据范围越界');
+  }
+  const lfhNameBuf = Buffer.allocUnsafe(nameLen);
+  if (nameLen > 0) {
+    fs.readSync(fd, lfhNameBuf, 0, nameLen, entry.lfhOffset + 30);
+  }
+  const lfhName = lfhNameBuf.toString('utf8');
+  if (lfhName !== entry.rawName) {
+    throw archiveError('ZIP LFH 与 CD 文件名不一致');
+  }
 
   const hasBit3 = (lfhFlags & 0x0008) !== 0 || (entry.gpFlags & 0x0008) !== 0;
   if (hasBit3) {
@@ -469,6 +501,9 @@ async function streamExtractFile({
     if (written !== expectedUncompSize) {
       throw archiveError(`ZIP 条目解压长度与中央目录不符 (${written} !== ${expectedUncompSize})`);
     }
+    if (written > 64 * 1024 && (written / Math.max(1, compSize)) > maxCompressionRatio) {
+      throw archiveError(`ZIP 条目最终压缩比超过上限 (>${maxCompressionRatio}:1)`);
+    }
     if ((crc >>> 0) !== (expectedCrc >>> 0)) {
       throw archiveError('ZIP 条目 CRC-32 校验和不匹配');
     }
@@ -490,7 +525,12 @@ async function readSmallEntryBuffer({ fd, dataOffset, compSize, expectedUncompSi
     const n = fs.readSync(fd, raw, 0, compSize, dataOffset);
     if (n !== compSize) throw archiveError('ZIP 软链条目数据截断');
   }
-  const out = method === 0 ? raw : zlib.inflateRawSync(raw, { maxOutputLength: maxBytes });
+  let out;
+  try {
+    out = method === 0 ? raw : zlib.inflateRawSync(raw, { maxOutputLength: maxBytes });
+  } catch (err) {
+    throw archiveError(`ZIP 软链条目解压失败: ${err?.message || err}`);
+  }
   if (out.length !== expectedUncompSize) throw archiveError('ZIP 软链长度与目录头不符');
   if ((updateCrc32(out, 0) >>> 0) !== (expectedCrc >>> 0)) throw archiveError('ZIP 软链 CRC-32 不匹配');
   return out;
@@ -532,6 +572,28 @@ function verifySymlinkBounded(extractRootReal, linkFullPath, targetStr) {
   throw archiveError('ZIP 符号链接跳转超过最大深度（疑似循环软链）');
 }
 
+function ensureSafeParentDirs(rootReal, relPath, includeLeafDir = false) {
+  const segs = relPath.split('/');
+  const limit = includeLeafDir ? segs.length : segs.length - 1;
+  let cur = rootReal;
+  for (let i = 0; i < limit; i += 1) {
+    cur = path.join(cur, segs[i]);
+    let lst = null;
+    try {
+      lst = fs.lstatSync(cur);
+    } catch (e) {
+      if (e?.code !== 'ENOENT') throw archiveError(`无法检查目录分量: ${relPath}`);
+    }
+    if (lst) {
+      if (lst.isSymbolicLink() || !lst.isDirectory()) {
+        throw archiveError(`ZIP 父路径分量冲突或为符号链接: ${relPath}`);
+      }
+    } else {
+      fs.mkdirSync(cur, { mode: 0o755 });
+    }
+  }
+}
+
 function verifyWholeTreeRealpath(rootReal) {
   const prefix = rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`;
   const stack = [rootReal];
@@ -541,7 +603,12 @@ function verifyWholeTreeRealpath(rootReal) {
     for (const ent of ents) {
       const full = path.join(dir, ent.name);
       if (ent.isSymbolicLink()) {
-        const realTarget = fs.realpathSync(full);
+        let realTarget;
+        try {
+          realTarget = fs.realpathSync(full);
+        } catch {
+          throw archiveError(`解包后复核发现悬空或循环软链: ${ent.name}`);
+        }
         if (realTarget !== rootReal && !realTarget.startsWith(prefix)) {
           throw archiveError(`解包后复核发现越界软链: ${ent.name}`);
         }
@@ -568,8 +635,8 @@ export async function extractSafeZip(zipPath, destDir, {
     const st = fs.fstatSync(fd);
     const entries = parseZipCentralDirectory(fd, st.size);
 
-    // 预检所有条目（加密、压缩方法、非法名、大小写与 NFC/NFD 双重归一碰撞）
-    const seenNormalized = new Set();
+    // 预检所有条目（加密、压缩方法、非法名、大小写与 NFC/NFD 双重归一碰撞，含目录与文件同名冲突）
+    const seenKindByKey = new Map(); // normalizedKey -> 'dir' | 'entry'
     const planned = [];
     for (const entry of entries) {
       if ((entry.gpFlags & 0x0001) !== 0 || (entry.gpFlags & 0x0040) !== 0) {
@@ -582,14 +649,24 @@ export async function extractSafeZip(zipPath, destDir, {
       const nfcKey = relPath.normalize('NFC').toLowerCase();
       const nfdKey = relPath.normalize('NFD').toLowerCase();
       const classified = classifyUnixEntry(entry, isDir, platform);
+      const kindTag = classified.kind === 'dir' ? 'dir' : 'entry';
 
-      if (classified.kind !== 'dir') {
-        if (seenNormalized.has(nfcKey) || seenNormalized.has(nfdKey)) {
-          throw archiveError(`ZIP 检测到重名或大小写/Unicode 归一碰撞: ${relPath}`);
+      const prevNfc = seenKindByKey.get(nfcKey);
+      const prevNfd = seenKindByKey.get(nfdKey);
+      if (kindTag === 'entry') {
+        if (prevNfc !== undefined || prevNfd !== undefined) {
+          throw archiveError(`ZIP 检测到重名、目录冲突或大小写/Unicode 归一碰撞: ${relPath}`);
         }
-        seenNormalized.add(nfcKey);
-        seenNormalized.add(nfdKey);
+        seenKindByKey.set(nfcKey, 'entry');
+        seenKindByKey.set(nfdKey, 'entry');
+      } else {
+        if (prevNfc === 'entry' || prevNfd === 'entry') {
+          throw archiveError(`ZIP 检测到目录与文件重名碰撞: ${relPath}`);
+        }
+        seenKindByKey.set(nfcKey, 'dir');
+        seenKindByKey.set(nfdKey, 'dir');
       }
+
       if (entry.uncompSize > maxEntryBytes) {
         throw archiveError(`ZIP 条目声明体积超限: ${relPath}`);
       }
@@ -600,11 +677,11 @@ export async function extractSafeZip(zipPath, destDir, {
     const totalTracker = { bytes: 0 };
     const symlinks = [];
 
-    // 第一趟：创建目录与流式解压全部普通文件
+    // 第一趟：逐级校验非软链父目录并流式解压全部普通文件
     for (const item of planned) {
       const targetFull = path.join(rootReal, ...item.relPath.split('/'));
       if (item.classified.kind === 'dir') {
-        fs.mkdirSync(targetFull, { recursive: true, mode: 0o755 });
+        ensureSafeParentDirs(rootReal, item.relPath, true);
       } else if (item.classified.kind === 'symlink') {
         const targetBuf = await readSmallEntryBuffer({
           fd,
@@ -620,7 +697,7 @@ export async function extractSafeZip(zipPath, destDir, {
           target: targetBuf.toString('utf8'),
         });
       } else {
-        fs.mkdirSync(path.dirname(targetFull), { recursive: true, mode: 0o755 });
+        ensureSafeParentDirs(rootReal, item.relPath, false);
         await streamExtractFile({
           fd,
           dataOffset: item.dataOffset,
@@ -638,16 +715,23 @@ export async function extractSafeZip(zipPath, destDir, {
       }
     }
 
-    // 第二趟：创建 POSIX 相对软链并核验父路径非软链、路径未占用、无越界与循环软链
+    // 第二趟：创建 POSIX 相对软链并逐级核验父路径非软链、lstat 未占用（捕获悬空软链）、无越界与循环软链
     for (const sym of symlinks) {
+      ensureSafeParentDirs(rootReal, sym.relPath, false);
       const parentDir = path.dirname(sym.fullPath);
-      fs.mkdirSync(parentDir, { recursive: true, mode: 0o755 });
       const parentReal = fs.realpathSync(parentDir);
       const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`;
       if (parentReal !== rootReal && !parentReal.startsWith(rootPrefix)) {
         throw archiveError(`ZIP 软链父目录越界: ${sym.relPath}`);
       }
-      if (fs.existsSync(sym.fullPath)) {
+      let occupied = false;
+      try {
+        fs.lstatSync(sym.fullPath);
+        occupied = true;
+      } catch (e) {
+        if (e?.code !== 'ENOENT') throw archiveError(`ZIP 软链目标检查失败: ${sym.relPath}`);
+      }
+      if (occupied) {
         throw archiveError(`ZIP 软链路径已被占用: ${sym.relPath}`);
       }
       verifySymlinkBounded(rootReal, sym.fullPath, sym.target);
@@ -660,6 +744,9 @@ export async function extractSafeZip(zipPath, destDir, {
     }
     verifyWholeTreeRealpath(rootReal);
     return { entriesCount: planned.length, totalBytes: totalTracker.bytes };
+  } catch (err) {
+    if (err instanceof ManagedBrowserError) throw err;
+    throw archiveError(`ZIP 解压异常: ${err?.message || err}`);
   } finally {
     try { fs.closeSync(fd); } catch { /* ignore */ }
   }
@@ -682,7 +769,7 @@ function getConfiguredProxyUrl() {
   }
 }
 
-async function validateDownloadHop(rawUrl, allowedHosts) {
+async function validateDownloadHop(rawUrl, allowedHosts, { skipDns = false } = {}) {
   let u;
   try {
     u = new URL(rawUrl);
@@ -699,14 +786,17 @@ async function validateDownloadHop(rawUrl, allowedHosts) {
   if (!allowedHosts.has(host)) {
     throw new ManagedBrowserError(403, 'MB_REDIRECT_BLOCKED', `下载重定向至非白名单域名: ${host}`);
   }
+  if (skipDns) {
+    return { url: u, pinnedRecords: [] };
+  }
   let records;
   try {
     records = await lookupWithTimeout(host, 4000);
   } catch {
-    throw new ManagedBrowserError(502, 'MB_DOWNLOAD_FAILED', `下载源域名解析失败: ${host}`);
+    throw new ManagedBrowserError(502, 'MB_DOWNLOAD_FAILED', `下载源域名解析失败: ${host}`, { networkFailure: true });
   }
   if (!Array.isArray(records) || records.length === 0) {
-    throw new ManagedBrowserError(502, 'MB_DOWNLOAD_FAILED', `下载源未返回有效 IP: ${host}`);
+    throw new ManagedBrowserError(502, 'MB_DOWNLOAD_FAILED', `下载源未返回有效 IP: ${host}`, { networkFailure: true });
   }
   for (const rec of records) {
     // 仅在非纯 IP + 精确白名单 + TLS rejectUnauthorized: true 三条件成立时放行 198.18.0.0/15
@@ -714,18 +804,43 @@ async function validateDownloadHop(rawUrl, allowedHosts) {
       throw new ManagedBrowserError(403, 'MB_REDIRECT_BLOCKED', `下载源解析至非公网地址: ${host}`);
     }
   }
-  return u;
+  return { url: u, pinnedRecords: records };
+}
+
+function makePinnedLookup(pinnedRecords) {
+  return (_hostname, opts, cb) => {
+    const callback = typeof opts === 'function' ? opts : cb;
+    const options = typeof opts === 'function' ? {} : (opts || {});
+    if (!Array.isArray(pinnedRecords) || pinnedRecords.length === 0) {
+      callback(new Error('No pinned DNS records available'));
+      return;
+    }
+    const filtered = options.family === 4 || options.family === 6
+      ? pinnedRecords.filter((r) => r.family === options.family)
+      : pinnedRecords;
+    const list = filtered.length > 0 ? filtered : pinnedRecords;
+    if (options.all) {
+      callback(null, list.map((r) => ({ address: r.address, family: r.family })));
+    } else {
+      callback(null, list[0].address, list[0].family);
+    }
+  };
 }
 
 function openConnectTunnel(proxyCfg, targetHost, targetPort, signal) {
   return new Promise((resolve, reject) => {
-    const req = http.request({
+    const transport = proxyCfg.protocol === 'https:' ? https : http;
+    const req = transport.request({
       host: proxyCfg.hostname,
       port: proxyCfg.port,
       method: 'CONNECT',
       path: `${targetHost}:${targetPort}`,
+      headers: {
+        Host: `${targetHost}:${targetPort}`,
+      },
       agent: false,
       timeout: HEADERS_TIMEOUT_MS,
+      ...(proxyCfg.protocol === 'https:' ? { rejectUnauthorized: true } : {}),
     });
     const onAbort = () => {
       req.destroy(new Error('ABORTED'));
@@ -767,7 +882,7 @@ async function fetchDownloadOnce({ url, allowedHosts, destPath, signal, onChunk,
   let currentUrl = url;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     if (signal?.aborted) throw new Error('ABORTED');
-    const u = await validateDownloadHop(currentUrl, allowedHosts);
+    const { url: u, pinnedRecords } = await validateDownloadHop(currentUrl, allowedHosts, { skipDns: useProxy });
     const port = u.port ? Number(u.port) : 443;
 
     let tunnelSocket = null;
@@ -796,19 +911,28 @@ async function fetchDownloadOnce({ url, allowedHosts, destPath, signal, onChunk,
         method: 'GET',
         agent: false,
         rejectUnauthorized: true,
+        servername: u.hostname,
         timeout: HEADERS_TIMEOUT_MS,
         headers: {
           'User-Agent': 'CC-GUI-ManagedBrowser/1.0',
           Connection: 'close',
         },
-        ...(tunnelSocket ? { createConnection: () => tunnelSocket } : {}),
+        ...(tunnelSocket
+          ? { createConnection: () => tunnelSocket }
+          : { lookup: makePinnedLookup(pinnedRecords) }),
       };
 
       const req = https.request(reqOpts, (res) => {
         const status = res.statusCode || 0;
         if (status >= 300 && status < 400 && res.headers.location) {
           res.resume();
-          const nextUrl = new URL(res.headers.location, u.href).href;
+          let nextUrl;
+          try {
+            nextUrl = new URL(res.headers.location, u.href).href;
+          } catch {
+            done(reject, new ManagedBrowserError(403, 'MB_REDIRECT_BLOCKED', '下载重定向 Location 地址格式无效'));
+            return;
+          }
           done(resolve, { redirect: nextUrl });
           return;
         }
@@ -941,9 +1065,10 @@ const dlState = {
 };
 
 const ACTIVE_STATES = new Set(['resolving', 'downloading', 'verifying', 'extracting', 'activating', 'cancelling']);
+let downloadStartingLock = false;
 
 export function isDownloadActive() {
-  return ACTIVE_STATES.has(dlState.state);
+  return downloadStartingLock || ACTIVE_STATES.has(dlState.state);
 }
 
 export function getRuntimeProgressSnapshot() {
@@ -1036,6 +1161,47 @@ async function checkDiskFreeBytes(targetDir) {
   return Number(st.bavail) * Number(st.bsize);
 }
 
+export function verifyExtractedExecutable(extractDir, executableRelPath) {
+  if (typeof executableRelPath !== 'string' || !executableRelPath.trim()) {
+    throw archiveError('锁文件缺少有效的可执行文件相对路径');
+  }
+  const { relPath, isDir } = validateZipEntryName(executableRelPath);
+  if (isDir) {
+    throw archiveError('锁文件可执行路径不得为目录');
+  }
+  const rootReal = fs.realpathSync(extractDir);
+  const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`;
+  const execFull = path.join(rootReal, ...relPath.split('/'));
+
+  // 逐级检查所有祖先分量（允许 macOS .app 内标准相对软链不越界，但最终可执行文件自身绝不可为软链）
+  let lst;
+  try {
+    lst = fs.lstatSync(execFull);
+  } catch {
+    throw archiveError(`受管浏览器归档缺少锁定可执行文件: ${relPath}`);
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw archiveError(`受管浏览器可执行文件非法（必须为普通文件且非软链）: ${relPath}`);
+  }
+  let execReal;
+  try {
+    execReal = fs.realpathSync(execFull);
+  } catch {
+    throw archiveError(`无法解析受管浏览器可执行文件真实路径: ${relPath}`);
+  }
+  if (!execReal.startsWith(rootPrefix)) {
+    throw archiveError(`受管浏览器可执行文件真实路径越界解包目录: ${relPath}`);
+  }
+  if (process.platform !== 'win32' && (lst.mode & 0o111) === 0) {
+    try {
+      fs.chmodSync(execReal, (lst.mode & 0o0777) | 0o755);
+    } catch {
+      throw archiveError(`无法为受管浏览器可执行文件补齐执行权限: ${relPath}`);
+    }
+  }
+  return execReal;
+}
+
 async function renameWithRetry(fromPath, toPath) {
   let delay = 80;
   for (let i = 0; i < 5; i += 1) {
@@ -1062,66 +1228,72 @@ export async function startRuntimeDownload({ source = 'auto', body = null, homeO
   if (source !== 'auto' && source !== 'npmmirror' && source !== 'official') {
     throw new ManagedBrowserError(400, 'MB_INVALID_SOURCE', '下载源须为 auto、npmmirror 或 official');
   }
+  // 在进入任何 await 之前同步抢占启动锁，彻底消除并发穿透 TOCTOU
   if (isDownloadActive()) {
     throw new ManagedBrowserError(409, 'MB_DOWNLOAD_IN_PROGRESS', '已有进行中的受管浏览器下载任务');
   }
+  downloadStartingLock = true;
 
-  const detected = await detectBrowsers({ homeOverride });
-  if (detected.hasVerifiedSystem) {
-    throw new ManagedBrowserError(409, 'MB_SYSTEM_BROWSER_EXISTS', '本机已安装通过权威验证的 Chrome 或 Edge，无需重复下载');
-  }
-
-  const lockEntry = getLockedPlatformEntry();
-  if (!lockEntry) {
-    throw new ManagedBrowserError(409, 'MB_CHECKSUM_UNAVAILABLE', '当前平台缺失有效的锁定校验哈希，无法自动下载');
-  }
-
-  const runtimeRoot = managedRuntimeRoot(homeOverride);
   try {
-    const freeBytes = await checkDiskFreeBytes(runtimeRoot);
-    if (Number.isFinite(freeBytes) && freeBytes < MIN_DISK_FREE_BYTES) {
-      throw new ManagedBrowserError(507, 'MB_DISK_FULL', '目标磁盘剩余空间不足 1024 MiB');
+    const detected = await detectBrowsers({ homeOverride });
+    if (detected.hasVerifiedSystem) {
+      throw new ManagedBrowserError(409, 'MB_SYSTEM_BROWSER_EXISTS', '本机已安装通过权威验证的 Chrome 或 Edge，无需重复下载');
     }
-  } catch (err) {
-    if (err instanceof ManagedBrowserError) throw err;
+
+    const lockEntry = getLockedPlatformEntry();
+    if (!lockEntry) {
+      throw new ManagedBrowserError(409, 'MB_CHECKSUM_UNAVAILABLE', '当前平台缺失有效的锁定校验哈希，无法自动下载');
+    }
+
+    const runtimeRoot = managedRuntimeRoot(homeOverride);
+    try {
+      const freeBytes = await checkDiskFreeBytes(runtimeRoot);
+      if (Number.isFinite(freeBytes) && freeBytes < MIN_DISK_FREE_BYTES) {
+        throw new ManagedBrowserError(507, 'MB_DISK_FULL', '目标磁盘剩余空间不足 1024 MiB');
+      }
+    } catch (err) {
+      if (err instanceof ManagedBrowserError) throw err;
+    }
+
+    const jobId = `mbdl-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+    const initialSource = source === 'auto' ? 'npmmirror' : source;
+    const ac = new AbortController();
+
+    Object.assign(dlState, {
+      jobId,
+      state: 'resolving',
+      phase: 'resolving',
+      source: initialSource,
+      downloadedBytes: 0,
+      totalBytes: 0,
+      speedBytesPerSec: 0,
+      etaSeconds: null,
+      error: null,
+      abortController: ac,
+      activeStageDir: null,
+      startedAtMs: Date.now(),
+    });
+    broadcastProgress(false);
+
+    // 后台异步推进状态机
+    void runDownloadPipeline({
+      jobId,
+      requestedSource: source,
+      lockEntry,
+      runtimeRoot,
+      signal: ac.signal,
+    });
+
+    return {
+      ok: true,
+      jobId,
+      source: initialSource,
+      state: 'resolving',
+      phase: 'resolving',
+    };
+  } finally {
+    downloadStartingLock = false;
   }
-
-  const jobId = `mbdl-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
-  const initialSource = source === 'auto' ? 'npmmirror' : source;
-  const ac = new AbortController();
-
-  Object.assign(dlState, {
-    jobId,
-    state: 'resolving',
-    phase: 'resolving',
-    source: initialSource,
-    downloadedBytes: 0,
-    totalBytes: 0,
-    speedBytesPerSec: 0,
-    etaSeconds: null,
-    error: null,
-    abortController: ac,
-    activeStageDir: null,
-    startedAtMs: Date.now(),
-  });
-  broadcastProgress(false);
-
-  // 后台异步推进状态机
-  void runDownloadPipeline({
-    jobId,
-    requestedSource: source,
-    lockEntry,
-    runtimeRoot,
-    signal: ac.signal,
-  });
-
-  return {
-    ok: true,
-    jobId,
-    source: initialSource,
-    state: 'resolving',
-    phase: 'resolving',
-  };
 }
 
 async function runDownloadPipeline({ jobId, requestedSource, lockEntry, runtimeRoot, signal }) {
@@ -1234,8 +1406,9 @@ async function runDownloadPipeline({ jobId, requestedSource, lockEntry, runtimeR
     });
     if (signal.aborted) throw new Error('ABORTED');
 
-    // activating：原子替换 current 目录并落盘 current.json
+    // activating：激活前强校验锁定的可执行文件存在、非软链、为普通文件且位于解包根内
     setPhase('activating', 'activating');
+    verifyExtractedExecutable(extractDir, lockEntry.executableRelPath);
     const currentDir = path.join(runtimeRoot, 'current');
     const backupDir = path.join(runtimeRoot, `.old-${crypto.randomBytes(3).toString('hex')}`);
     const hadOld = fs.existsSync(currentDir);

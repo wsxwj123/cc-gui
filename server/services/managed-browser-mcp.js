@@ -1,11 +1,25 @@
 #!/usr/bin/env node
 // r331b (选项 A): 独立受控工作浏览器 stdio MCP 服务（封闭 9 工具、回环直连绕代理、X-CGUI-MB-Token、绝不记录 mb_type 输入）。
+import fs from 'node:fs';
 import http from 'node:http';
 import readline from 'node:readline';
 
 const PORT = Number(process.env.CCGUI_MB_PORT || '6677');
 const TEXT_ONLY = process.argv.includes('--text-only');
-let MB_TOKEN = String(process.env.CCGUI_MB_TOKEN || '');
+
+function loadTokenFromEphemeralFile() {
+  const filePath = process.env.CCGUI_MB_TOKEN_FILE;
+  if (!filePath || typeof filePath !== 'string') return '';
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+    return raw;
+  } catch {
+    return '';
+  }
+}
+
+let MB_TOKEN = loadTokenFromEphemeralFile() || String(process.env.CCGUI_MB_TOKEN || '');
 
 export const MB_MCP_TOOL_NAMES = Object.freeze([
   'mb_status',

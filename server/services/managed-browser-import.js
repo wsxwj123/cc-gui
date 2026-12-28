@@ -13,6 +13,7 @@ import {
   managedProfilesRoot,
   parseSafeJson,
   sanitizeSingleLine,
+  validateUrlSyntax,
 } from '../utils/managed-browser-guard.js';
 import { resolveImportSource } from './managed-browser-detect.js';
 
@@ -63,8 +64,37 @@ function ensurePrivateDir(dirPath) {
   }
 }
 
+function assertPathNotSymlink(filePath) {
+  try {
+    const lst = fs.lstatSync(filePath);
+    if (lst.isSymbolicLink()) {
+      throw new ManagedBrowserError(403, 'MB_IMPORT_WRITE_FAILED', `拒绝读写符号链接目标: ${path.basename(filePath)}`);
+    }
+  } catch (err) {
+    if (err instanceof ManagedBrowserError) throw err;
+    if (err?.code !== 'ENOENT') throw err;
+  }
+}
+
+function renameSyncWithWinRetry(fromPath, toPath) {
+  const retryCodes = new Set(['EPERM', 'EACCES', 'EBUSY']);
+  let delayMs = 30;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      fs.renameSync(fromPath, toPath);
+      return;
+    } catch (err) {
+      if (attempt === 4 || !retryCodes.has(err?.code)) throw err;
+      const end = Date.now() + delayMs;
+      while (Date.now() < end) { /* short backoff for Windows AV/indexer lock */ }
+      delayMs *= 2;
+    }
+  }
+}
+
 function atomicWriteJsonFile(targetPath, obj) {
   ensurePrivateDir(path.dirname(targetPath));
+  assertPathNotSymlink(targetPath);
   const tmp = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   const data = `${JSON.stringify(obj, null, 2)}\n`;
   try {
@@ -74,7 +104,7 @@ function atomicWriteJsonFile(targetPath, obj) {
     }
     const fd = fs.openSync(tmp, 'r+');
     try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    fs.renameSync(tmp, targetPath);
+    renameSyncWithWinRetry(tmp, targetPath);
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch { /* ignore */ }
     throw err;
@@ -159,16 +189,9 @@ function copyRegularFileNoFollow(srcPath, destPath, budget) {
 }
 
 function isSafeHttpUrl(raw) {
-  if (typeof raw !== 'string') return null;
-  const s = raw.trim();
-  if (!s || Buffer.byteLength(s, 'utf8') > 2048 || /[\x00-\x1f\x7f]/.test(s)) return null;
-  try {
-    const u = new URL(s);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-    return u;
-  } catch {
-    return null;
-  }
+  const checked = validateUrlSyntax(raw, { allowAboutBlank: false });
+  if (!checked.ok || !checked.url) return null;
+  return checked.url;
 }
 
 // ── 1. 书签白名单解析 ───────────────────────────────────────────────────────
@@ -372,10 +395,21 @@ function extractPreferencesFromSource(profileDir) {
 // ── 3. 常用站点 Top 20（SQLite WAL/SHM 临时隔离副本只读查询）─────────────────
 
 function sanitizeTopSiteUrl(raw) {
-  const u = isSafeHttpUrl(raw);
-  if (!u) return null;
-  // 剥离内嵌凭据、query 与 hash，仅留 origin + pathname
-  return `${u.origin}${u.pathname || '/'}`;
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s || Buffer.byteLength(s, 'utf8') > 2048 || /[\x00-\x1f\x7f\\]/.test(s)) return null;
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (u.port === '0') return null;
+  // 剥离内嵌凭据、query 与 hash，仅留 origin + pathname，并复核清洗结果符合严格 URL 语法
+  const cleaned = `${u.origin}${u.pathname || '/'}`;
+  const check = validateUrlSyntax(cleaned, { allowAboutBlank: false });
+  return check.ok ? cleaned : null;
 }
 
 async function querySqliteCopy(DatabaseSync, srcDbPath, tableName, sql, tmpBaseDir) {
@@ -404,8 +438,9 @@ async function querySqliteCopy(DatabaseSync, srcDbPath, tableName, sql, tmpBaseD
     let lastErr = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        // 以只读或普通模式打开独立副本（WAL 模式副本在只读前可能需要读 -wal）
+        // 以独立副本打开后立即启用只读与禁不可信 Schema 防护，杜绝恶意触发器/视图执行
         db = new DatabaseSync(copiedDb, { readOnly: false });
+        db.exec('PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;');
         const tbl = db
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
           .get(tableName);
@@ -737,20 +772,27 @@ export async function applyImport({
 
   let hadBmBefore = false;
   let hadPrefBefore = false;
+  let createdBm = false;
+  let createdPref = false;
 
   try {
     ensurePrivateDir(targetProfileRoot);
     if (needsBrowserStopped) ensurePrivateDir(targetDefaultDir);
 
-    // 写入 Bookmarks（目标已存在时增量归入独立文件夹，不覆盖已有书签）
+    // 写入 Bookmarks（目标已存在时增量归入独立文件夹，不覆盖已有书签；目标读写/备份前强拒软链）
     if (wantBookmarks && bm && bm.nodes.length > 0) {
+      assertPathNotSymlink(bmTarget);
+      assertPathNotSymlink(bmBak);
       let targetDoc = null;
       if (fs.existsSync(bmTarget)) {
         hadBmBefore = true;
-        fs.copyFileSync(bmTarget, bmBak);
+        const bmRes = readRegularFileNoFollow(bmTarget, MAX_BOOKMARKS_BYTES);
+        if (!bmRes.ok) {
+          throw new Error(`目标书签文件不可安全读取: ${bmRes.reason}`);
+        }
+        fs.writeFileSync(bmBak, bmRes.text, { mode: 0o600 });
         try {
-          const raw = fs.readFileSync(bmTarget, 'utf8');
-          const parsed = parseSafeJson(raw);
+          const parsed = parseSafeJson(bmRes.text);
           if (parsed?.roots?.bookmark_bar && Array.isArray(parsed.roots.bookmark_bar.children)) {
             targetDoc = parsed;
           }
@@ -792,16 +834,23 @@ export async function applyImport({
         targetDoc.roots.bookmark_bar.children.push(...newChildren);
       }
       atomicWriteJsonFile(bmTarget, targetDoc);
+      if (!hadBmBefore) createdBm = true;
     }
 
     // 写入 Preferences（仅 7 叶键增量合并；目标损坏时备份为 Preferences.corrupt.<ts>.bak 并重建）
     if (wantPrefs && pr && pr.entries.length > 0) {
+      assertPathNotSymlink(prefTarget);
+      assertPathNotSymlink(prefBak);
       let targetPrefs = Object.create(null);
       if (fs.existsSync(prefTarget)) {
         hadPrefBefore = true;
-        fs.copyFileSync(prefTarget, prefBak);
+        const prefRes = readRegularFileNoFollow(prefTarget, MAX_PREFS_BYTES);
+        if (!prefRes.ok) {
+          throw new Error(`目标偏好文件不可安全读取: ${prefRes.reason}`);
+        }
+        fs.writeFileSync(prefBak, prefRes.text, { mode: 0o600 });
         try {
-          const parsed = parseSafeJson(fs.readFileSync(prefTarget, 'utf8'));
+          const parsed = parseSafeJson(prefRes.text);
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
             targetPrefs = parsed;
           } else {
@@ -809,7 +858,7 @@ export async function applyImport({
           }
         } catch {
           const corruptBak = path.join(targetDefaultDir, `Preferences.corrupt.${Date.now()}.bak`);
-          try { fs.copyFileSync(prefTarget, corruptBak); } catch { /* ignore */ }
+          try { fs.writeFileSync(corruptBak, prefRes.text, { mode: 0o600 }); } catch { /* ignore */ }
           targetPrefs = Object.create(null);
         }
       }
@@ -817,6 +866,7 @@ export async function applyImport({
         setNestedValue(targetPrefs, entry.path, entry.value);
       }
       atomicWriteJsonFile(prefTarget, targetPrefs);
+      if (!hadPrefBefore) createdPref = true;
     }
 
     // 写入已导入 topSites / extensions 元数据（运行中也允许直接落盘）
@@ -829,11 +879,23 @@ export async function applyImport({
       };
       atomicWriteJsonFile(importedDataPath(pid, homeOverride), nextImported);
     }
+
+    // 全部落盘成功后清理临时备份文件
+    try { if (fs.existsSync(bmBak)) fs.unlinkSync(bmBak); } catch { /* ignore */ }
+    try { if (fs.existsSync(prefBak)) fs.unlinkSync(prefBak); } catch { /* ignore */ }
   } catch (err) {
     let rolledBack = true;
     try {
-      if (hadBmBefore && fs.existsSync(bmBak)) fs.renameSync(bmBak, bmTarget);
-      if (hadPrefBefore && fs.existsSync(prefBak)) fs.renameSync(prefBak, prefTarget);
+      if (hadBmBefore && fs.existsSync(bmBak)) {
+        renameSyncWithWinRetry(bmBak, bmTarget);
+      } else if (createdBm && fs.existsSync(bmTarget)) {
+        fs.unlinkSync(bmTarget);
+      }
+      if (hadPrefBefore && fs.existsSync(prefBak)) {
+        renameSyncWithWinRetry(prefBak, prefTarget);
+      } else if (createdPref && fs.existsSync(prefTarget)) {
+        fs.unlinkSync(prefTarget);
+      }
     } catch {
       rolledBack = false;
     }

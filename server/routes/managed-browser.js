@@ -160,7 +160,7 @@ function strictJsonBody(limitBytes) {
           code: 'MB_PAYLOAD_TOO_LARGE',
           error: `请求体超过大小上限 (${limitBytes} 字节)`,
         });
-        req.resume();
+        req.destroy();
         return;
       }
       chunks.push(chunk);
@@ -320,7 +320,7 @@ router.post('/managed-browser/import/preview', json8k, wrap(async (req, res) => 
 router.post('/managed-browser/import/apply', json8k, wrap(async (req, res) => {
   const result = await applyImport({
     sourceId: req.body.sourceId,
-    profileId: req.body.profileId || 'default',
+    profileId: req.body.profileId,
     items: req.body.items,
     restartIfRunning: req.body.restartIfRunning === true,
     isProfileRunning: (pid) => isProfileRunning(pid),
@@ -347,11 +347,11 @@ router.post('/managed-browser/launch', json8k, wrap(async (req, res) => {
 }));
 
 router.post('/managed-browser/focus', json8k, wrap(async (req, res) => {
-  res.json(await focusManagedBrowser(req.body.profileId || 'default'));
+  res.json(await focusManagedBrowser(req.body.profileId));
 }));
 
 router.post('/managed-browser/close', json8k, wrap(async (req, res) => {
-  res.json(await closeManagedBrowser(req.body.profileId || 'default'));
+  res.json(await closeManagedBrowser(req.body.profileId));
 }));
 
 router.get('/managed-browser/tabs', wrap(async (req, res) => {

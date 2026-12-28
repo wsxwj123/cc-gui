@@ -24,14 +24,19 @@ import {
 } from '../../server/services/managed-browser-detect.js';
 import {
   extractSafeZip,
+  loadRuntimeLock,
+  startRuntimeDownload,
   validateZipEntryName,
+  verifyExtractedExecutable,
   updateCrc32,
 } from '../../server/services/managed-browser-downloader.js';
 import {
+  buildMacFocusJxaScript,
   issueManagedBrowserMcpToken,
   revokeManagedBrowserMcpToken,
   verifyManagedBrowserMcpToken,
 } from '../../server/services/managed-browser-controller.js';
+import { isProtectedArtifactPath } from '../../server/services/session-artifacts.js';
 import { MB_MCP_TOOL_NAMES } from '../../server/services/managed-browser-mcp.js';
 import { buildR331bZipVectors } from '../acceptance/r331b-managed-chrome-browser/helpers/zip-fixtures.mjs';
 import { normalizeAddressBarUrl } from '../../client/src/utils/managedBrowserApi.js';
@@ -209,6 +214,107 @@ await check('5. 1A 评论敏感脱敏、动态反引号围栏、文本清洗、M
   assert.equal(normalizeAddressBarUrl('example.com'), 'https://example.com');
   assert.equal(normalizeAddressBarUrl('http://localhost:3000'), 'http://localhost:3000');
   assert.equal(normalizeAddressBarUrl('about:blank'), 'about:blank');
+});
+
+await check('6. 锁文件 4 平台真实 SHA-256 与 size 验证 + 激活前可执行文件强校验', () => {
+  const lock = loadRuntimeLock();
+  assert.ok(lock && lock.platforms, '锁文件须可解析');
+  const expected = {
+    'mac-arm64': { size: 158718948, sha256: 'e6f79adde7a246c4569d5008c551e1ff36a756f4eb13bd9d6987a29512c49dcc' },
+    'mac-x64': { size: 166681113, sha256: '949f46e9fd58b96a3c5fc436dde9b4aa04e683258a83867d6f0ec8abb58537ec' },
+    win64: { size: 166384933, sha256: '0bcaca111582ad41040010690e45bf31b784f521dc7c82ef022081cab6aa8110' },
+    linux64: { size: 169538784, sha256: 'bf406b6de491825f7db9d4b635b9ba56a8e8b6e60fac130382f561bb62f12d7e' },
+  };
+  for (const [k, exp] of Object.entries(expected)) {
+    const ent = lock.platforms[k];
+    assert.ok(ent, `缺少平台 ${k}`);
+    assert.equal(ent.size, exp.size, `${k} size 须精确一致`);
+    assert.equal(ent.sha256, exp.sha256, `${k} sha256 须为实测真实哈希`);
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r331b-exec-unit-'));
+  try {
+    const binRel = 'chrome-bin/chrome';
+    const binFull = path.join(tmpDir, 'chrome-bin', 'chrome');
+    fs.mkdirSync(path.dirname(binFull), { recursive: true });
+    fs.writeFileSync(binFull, '#!/bin/sh\nexit 0\n', { mode: 0o644 });
+    const resolved = verifyExtractedExecutable(tmpDir, binRel);
+    assert.ok(resolved.endsWith(path.join('chrome-bin', 'chrome')));
+    if (process.platform !== 'win32') {
+      assert.ok((fs.statSync(resolved).mode & 0o111) !== 0, 'POSIX 缺失执行位应自动补齐');
+    }
+
+    // 缺失可执行文件或为软链均须抛 MB_ARCHIVE_INVALID
+    assert.throws(() => verifyExtractedExecutable(tmpDir, 'chrome-bin/missing'), (e) => e?.code === 'MB_ARCHIVE_INVALID');
+    const symExec = path.join(tmpDir, 'chrome-bin', 'sym-chrome');
+    fs.symlinkSync('chrome', symExec);
+    assert.throws(() => verifyExtractedExecutable(tmpDir, 'chrome-bin/sym-chrome'), (e) => e?.code === 'MB_ARCHIVE_INVALID');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await check('7. SSRF 扩展（NAT64 /48、SIIT ::ffff:0:0:0/96、Teredo 2001::/32、fe80..febf、ws/wss）与 Windows 设备/UNC/循环软链隔离', async () => {
+  assert.equal(classifyIpAddress('64:ff9b:1::1:2'), 'metadata');
+  assert.equal(classifyIpAddress('64:ff9b:1:abcd::1'), 'metadata');
+  assert.equal(classifyIpAddress('::ffff:0:127.0.0.1'), 'loopback');
+  assert.equal(classifyIpAddress('::ffff:0:169.254.169.254'), 'metadata');
+  assert.equal(classifyIpAddress('2001:0000:4136:e378:8000:63bf:3fff:fdd2'), 'metadata');
+  assert.equal(classifyIpAddress('febf::1'), 'metadata');
+
+  // allowWs 子资源模式允许 wss:// 但拦截 ws:// 指向受保护端口
+  const wsBlocked = await checkTargetUrl('ws://127.0.0.1:8788/v1', { appPort: 6720, allowWs: true });
+  assert.equal(wsBlocked.ok, false);
+  assert.equal(wsBlocked.code, 'MB_TARGET_FORBIDDEN');
+  const wsDisallowedNav = validateUrlSyntax('ws://127.0.0.1:3000/', { allowWs: false });
+  assert.equal(wsDisallowedNav.ok, false);
+
+  // Windows 设备前缀与 UNC 拒绝 + session-artifacts 受管目录保护
+  assert.equal(isManagedBrowserProtectedPath('\\\\.\\PhysicalDrive0', { home: 'C:\\Users\\demo', platform: 'win32' }), true);
+  assert.equal(isManagedBrowserProtectedPath('\\\\server\\share\\file.txt', { home: 'C:\\Users\\demo', platform: 'win32' }), true);
+
+  const tmpHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r331b-loop-home-')));
+  try {
+    assert.equal(isProtectedArtifactPath(path.join(tmpHome, '.claude-gui', 'browser-profiles', 'default', 'Preferences'), null, { home: tmpHome }), true);
+    assert.equal(isProtectedArtifactPath(path.join(tmpHome, '.claude-gui', 'managed-browser', 'current'), null, { home: tmpHome }), true);
+    // 循环软链 Fail-Closed
+    const loopA = path.join(tmpHome, 'loopA');
+    const loopB = path.join(tmpHome, 'loopB');
+    fs.symlinkSync(loopB, loopA);
+    fs.symlinkSync(loopA, loopB);
+    assert.equal(isManagedBrowserProtectedPath(path.join(loopA, 'x'), { home: tmpHome }), true);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await check('8. 下载器并发抢占 TOCTOU 锁、macOS JXA stdout 聚焦格式、SQLite PRAGMA 与前端 1A 划选/脱敏/回填源码守卫', async () => {
+  // 并发调用 startRuntimeDownload 必有一个在同步锁阶段被拒 409 MB_DOWNLOAD_IN_PROGRESS
+  const tmpHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r331b-dlrace-')));
+  try {
+    const [r1, r2] = await Promise.allSettled([
+      startRuntimeDownload({ source: 'auto', homeOverride: tmpHome }),
+      startRuntimeDownload({ source: 'auto', homeOverride: tmpHome }),
+    ]);
+    const codes = [r1, r2].map((r) => (r.status === 'rejected' ? r.reason?.code : 'OK'));
+    assert.ok(codes.includes('MB_DOWNLOAD_IN_PROGRESS'), `并发 startRuntimeDownload 必须同步拦截其中一个为 MB_DOWNLOAD_IN_PROGRESS，实际: ${JSON.stringify(codes)}`);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+
+  // macOS JXA 绝不使用写 stderr 的 console.log，改由末行表达式返回 stdout
+  const jxa = buildMacFocusJxaScript();
+  assert.equal(jxa.includes('console.log'), false, 'JXA 脚本不得使用 console.log');
+  assert.ok(jxa.includes('OTHER_SPACE') && jxa.includes('return "OK"'));
+
+  // 源码守卫：SQLite 只读 PRAGMA + 前端移除裸 textarea 兜底 + 保留 pendingCapture 划选正文 + 隔离世界无固定 DOM ID
+  const importSrc = fs.readFileSync(path.resolve('server/services/managed-browser-import.js'), 'utf8');
+  assert.ok(importSrc.includes('PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;'));
+  const ctrlSrc = fs.readFileSync(path.resolve('server/services/managed-browser-controller.js'), 'utf8');
+  assert.equal(ctrlSrc.includes('__cgui_mb_annot_host'), false, '隔离世界不得使用固定 DOM ID');
+  const panelSrc = fs.readFileSync(path.resolve('client/src/components/WorkBrowserPanel.jsx'), 'utf8');
+  assert.equal(panelSrc.includes('[data-cgui="home-input"], textarea'), false, 'dispatchComposerFillVerified 不得包含裸 textarea 兜底');
+  assert.ok(panelSrc.includes('pendingCapture?.snippet'), 'submitSidebarComment 必须保留采集到的真实划选正文');
 });
 
 console.log(`\ncheck-r331b-managed-browser: ${pass} passed, ${fail} failed`);
