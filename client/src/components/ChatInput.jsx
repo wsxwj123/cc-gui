@@ -868,14 +868,14 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     let cancelled = false;
     let seq = 0; // 只认最后一次发出的请求:先发的晚到时不覆盖后发的
     let retryTimer = null;
-    const load = (allowRetry = true) => {
+    const load = (allowRetry = true, { refresh = false } = {}) => {
       // 项目级命令按当前窗格会话的项目 cwd 扫描(同 @ 引用面板的快照口径:
       // 优先本窗格会话,回落全局选中项目,per-pane 不串扰)
       const st = useStore.getState();
       const pane = (st.paneSessions || []).find((x) => x?.sessionId && x.sessionId === sessionId);
       const cwd = (pane || st.selectedSession)?.projectPath || st.selectedProject?.path || '';
       const mine = ++seq;
-      fetchSlashCommands(cwd, { sessionId: sessionId || undefined })
+      fetchSlashCommands(cwd, { sessionId: sessionId || undefined, ...(refresh ? { refresh: true } : {}) })
         .then((d) => {
           if (cancelled || mine !== seq) return;
           setCommands(d.commands);
@@ -889,12 +889,15 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     loadCommandsRef.current = load;
     load();
     const onFocus = () => load();
+    const onPluginsChanged = () => load(true, { refresh: true });
     window.addEventListener('focus', onFocus);
+    window.addEventListener('cgui:plugins-changed', onPluginsChanged);
     return () => {
       cancelled = true;
       clearTimeout(retryTimer);
       loadCommandsRef.current = null;
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('cgui:plugins-changed', onPluginsChanged);
     };
   }, [sessionId]); // 会话切换 → cwd 可能变 → 重取项目级命令
   const slashTyped = text.startsWith('/');

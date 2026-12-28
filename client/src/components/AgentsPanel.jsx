@@ -171,7 +171,14 @@ export function AgentsPanel() {
     setLoading(false);
     setEverLoaded(true);
   };
+  const fetchAgentsRef = useRef(null);
+  fetchAgentsRef.current = fetchAgents;
   useEffect(() => { setViewing(null); fetchAgents(); }, [cwd]);
+  useEffect(() => {
+    const onPluginsChanged = () => { void fetchAgentsRef.current?.(true); };
+    window.addEventListener('cgui:plugins-changed', onPluginsChanged);
+    return () => window.removeEventListener('cgui:plugins-changed', onPluginsChanged);
+  }, []);
 
   // 取当前 provider 的默认模型与可用模型(同 /api/model,ModelSelector 用的同一源)。
   useEffect(() => {

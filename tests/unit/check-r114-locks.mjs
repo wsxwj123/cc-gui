@@ -416,24 +416,29 @@ red('E2-7e WorkflowCard.jsx 禁止 dangerouslySetInnerHTML(助手输出会进这
     'label / lastToolSummary / result 全是模型与外部工具产出的文本,交给 innerHTML = 注入');
 });
 
-red('E2-8a WorkflowCard.jsx 内层助手区必须有固定说明文案', () => {
+red('E2-8a WorkflowCard.jsx 工作流内单停须走 stopWorkflowAgent 并经 confirmDialog 确认(r317 演进)', () => {
   assert.ok(CARD.length > 0, 'WorkflowCard.jsx 还不存在');
-  assert.match(CARD, /工作流内的单个助手无法单独停止/, '不写清楚,用户只会以为按钮丢了');
+  assert.match(CARD, /stopWorkflowAgent/, 'r317:工作流内单停必须走专用 stopWorkflowAgent 端点，不再沿用旧禁停占位');
+  assert.match(CARD, /runStatus === 'running' && rowState === 'running' && !!a\?\.agentId/,
+    'r317:仅对运行中且已分配 agentId 的工作流内助手开放单停按钮，排队与历史快照不得显示');
 });
 
-red('E2-8b 内层助手行分支里不得调用 stopSingleTask', () => {
+red('E2-8b WorkflowCard.jsx 内层助手单停不得混用 stopSingleTask(stopSingleTask 仅用于停止整个工作流)', () => {
   assert.ok(CARD.length > 0, 'WorkflowCard.jsx 还不存在');
-  const i = CARD.indexOf('工作流内的单个助手无法单独停止');
-  assert.ok(i > 0, '找不到内层助手说明文案,无法定位该区段');
-  // 邻近启发:内层助手行那段(固定文案前后 400 字符)里不许出现停止调用。
-  // 「停止整个工作流」按钮属于卡片头部,与这段文案隔着助手列表,正常写法碰不到。
-  assert.equal(/stopSingleTask/.test(CARD.slice(Math.max(0, i - 400), i + 400)), false,
-    '内层 agentId 不在 taskRegistry,拿它调只会静默落空并显示误导性的"任务表中已不存在"');
+  assert.equal(count(CARD, 'stopSingleTask('), 1,
+    'stopSingleTask 仅允许出现在「停止整个工作流」一处，内层单停必须走 stopWorkflowAgent');
+  const idx = CARD.indexOf('stopWorkflowAgent(');
+  assert.ok(idx > 0, '找不到 stopWorkflowAgent 调用');
+  assert.equal(/stopSingleTask/.test(CARD.slice(Math.max(0, idx - 300), idx + 300)), false,
+    '内层助手单停分支不得混调 stopSingleTask');
 });
 
-red('E2-9 SubagentView.jsx 停止按钮条件必须带 !agent?.wfInner', () => {
+red('E2-9 SubagentView.jsx 须按 wfInner 分流：普通子代理走 stopSingleTask，工作流内有 wfAgentId 走 stopWorkflowAgent(r317 演进)', () => {
   assert.ok(SUBV.length > 0, 'SubagentView.jsx 读不到');
-  assert.match(SUBV, /!agent\?\.wfInner/, '点开内层助手对话时,那里也不能出现停不掉的停止按钮');
+  assert.match(SUBV, /canStop && !agent\?\.wfInner/, '普通子代理单停分支必须保留 !agent?.wfInner 隔离');
+  assert.match(SUBV, /agent\?\.wfInner && agent\?\.wfParentToolUseId && agent\?\.wfAgentId/,
+    'r317:工作流内子代理仅在同时具备 wfParentToolUseId 与 wfAgentId 且运行中时开放 stopWorkflowAgent');
+  assert.match(SUBV, /stopWorkflowAgent/, 'r317:工作流内子代理详情视图单停必须走 stopWorkflowAgent');
 });
 
 red('E2-10a AgentMonitorPanel.jsx 的 AgentBucket 必须按 a.workflow 分流到 WorkflowCard', () => {

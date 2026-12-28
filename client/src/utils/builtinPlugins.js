@@ -35,3 +35,49 @@ export function pluginInstallErrorMessage(error, fallback = '安装失败') {
   }
   return String(error || '').trim() || fallback;
 }
+
+/**
+ * 将服务端返回的 reload 汇总对象格式化为面向用户的中文状态说明（纯函数，可供单测直接断言）。
+ */
+export function formatPluginReloadNotice(reload) {
+  if (!reload || typeof reload !== 'object') return '新会话生效';
+  if (reload.skippedUnchanged === true) return '版本无变化，已跳过热重载';
+  const total = Number(reload.total) || 0;
+  const reloaded = Number(reload.reloaded) || 0;
+  const busy = Number(reload.busy) || 0;
+  const unsupported = Number(reload.unsupported) || 0;
+  const failed = Number(reload.failed) || 0;
+  const sessions = Array.isArray(reload.sessions) ? reload.sessions : [];
+
+  if (total === 0) {
+    return '当前无活跃常驻会话，已刷新缓存，新会话自动生效';
+  }
+
+  const withErrors = sessions.filter((s) => s?.status === 'reloaded' && (Number(s.errorCount) || 0) > 0).length;
+  const initializing = sessions.filter((s) => s?.status === 'busy' && s.code === 'reload_plugins_initializing').length;
+
+  if (reloaded === total && busy === 0 && unsupported === 0 && failed === 0) {
+    if (withErrors > 0) {
+      return `已热重载 ${reloaded} 个空闲会话（其中 ${withErrors} 个存在加载错误，下一条消息将自动重启）`;
+    }
+    return `已为 ${reloaded} 个空闲会话热重载，立即生效`;
+  }
+
+  const parts = [];
+  if (reloaded > 0) {
+    parts.push(withErrors > 0
+      ? `已热重载 ${reloaded} 个空闲会话（其中 ${withErrors} 个存在加载错误）`
+      : `已热重载 ${reloaded} 个空闲会话`);
+  }
+  if (busy > 0) {
+    const initPart = initializing > 0 ? `（含 ${initializing} 个初始化中）` : '';
+    parts.push(`${busy} 个忙碌会话已跳过${initPart}，未打断运行，空闲后可重试或下一条消息自动生效`);
+  }
+  if (unsupported > 0) {
+    parts.push(`${unsupported} 个旧版 CLI 会话不支持安全热重载，下一条消息自动生效`);
+  }
+  if (failed > 0) {
+    parts.push(`${failed} 个会话热重载失败，下一条消息自动重启生效`);
+  }
+  return parts.join('；') || '已刷新缓存，新会话生效';
+}

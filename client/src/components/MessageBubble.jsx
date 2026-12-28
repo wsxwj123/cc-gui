@@ -10,6 +10,7 @@ import { formatTokenRate, resolveTurnRateInfo, formatRateTooltip, formatUsageLin
 import { copyText } from '../utils/clipboard.js';
 import { useStore } from '../stores/sessionStore.js';
 import { isActionMessage, parseActionMessage } from '../genui/host/action-fold.js';
+import { parseControlledPrompt } from '../../../server/utils/controlled-prompts.js';
 
 // User messages can be huge (pasted logs, long prompts). Collapse to ~10 lines
 // by default with a fade + "展开全部" toggle so the chat stays scannable.
@@ -96,6 +97,42 @@ function GenuiActionFold({ text, messageId = null }) {
           </button>
           {open && (
             <div data-testid="genui-action-message-body"
+              className="mt-1 p-3 rounded-lg bg-canvas-warm border border-canvas-deep text-[11px] text-ink-muted whitespace-pre-wrap break-all max-h-64 overflow-y-auto font-mono leading-relaxed text-left">
+              <Linkify text={text} />
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// r317:系统代发受控动作消息（工作流断点续跑 / 历史子代理复开追问）单行紧凑折叠条，点击可展开原始受控指令。
+// 直接复用服务端零 fs / 零 Node 依赖的 parseControlledPrompt，杜绝双份协议解析漂移与人工消息误折叠。
+function SyntheticActionFold({ action, text, messageId = null }) {
+  const [open, setOpen] = useState(false);
+  const isWf = action?.kind === 'workflow-resume';
+  const badge = isWf ? '工作流断点续跑' : '子代理追问';
+  const summary = isWf
+    ? (action.workflowName || action.runId || 'workflow')
+    : ((action?.displayText || '').replace(/\s+/g, ' ').trim().slice(0, 80) || action?.agentId || '');
+  return (
+    <div data-cgui="message-user" data-testid="message-card" data-message-id={messageId || undefined} className="group px-6 py-1">
+      <div className="max-w-[var(--content-max)] mx-auto flex flex-col items-end">
+        <div data-testid="synthetic-action-message" data-synthetic-kind={action?.kind || undefined} className="max-w-[85%] flex flex-col items-end">
+          <button
+            type="button"
+            data-testid="synthetic-action-message-toggle"
+            aria-expanded={open ? 'true' : 'false'}
+            onClick={() => setOpen((v) => !v)}
+            title="由系统代发的受控指令，点击查看完整原文"
+            className="flex items-center gap-1.5 px-2 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-ink-muted text-[10.5px] font-body hover:text-ink hover:border-accent/40 transition-colors cursor-pointer max-w-full"
+          >
+            <span className="shrink-0 text-accent font-medium">{badge}</span>
+            {summary && <span className="truncate font-mono text-[10px] text-ink-faint">{summary}</span>}
+          </button>
+          {open && (
+            <div data-testid="synthetic-action-message-body"
               className="mt-1 p-3 rounded-lg bg-canvas-warm border border-canvas-deep text-[11px] text-ink-muted whitespace-pre-wrap break-all max-h-64 overflow-y-auto font-mono leading-relaxed text-left">
               <Linkify text={text} />
             </div>
@@ -586,6 +623,11 @@ export function MessageBubble({ message, onRollback, onFork }) {
     };
 
   if (isUser) {
+    // r317:系统代发受控动作消息（工作流续跑 / 子代理追问）默认折叠为单行紧凑条，点击展开原文。
+    const syntheticAction = message.syntheticAction || parseControlledPrompt(message.text);
+    if (syntheticAction) {
+      return <SyntheticActionFold action={syntheticAction} text={message.text} messageId={message.uuid} />;
+    }
     // genui action 消息折叠(M7)。用户消息只有 MessageBubble 一个渲染点(历史卡、
     // 实时气泡、引导气泡都走它),折在这里就全覆盖。
     // 两个判据同一条前缀规则:`genuiAction` 是 session-reader 读 jsonl 时打的标记

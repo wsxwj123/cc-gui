@@ -102,7 +102,12 @@ function queueOwnerSnapshot(cwd, projectHash, messages) {
   const m = lastRealModelMsg(messages);
   return { cwd: cwd || null, projectHash: projectHash || null, histMsg: m ? { model: m.model, timestamp: m.timestamp || null } : null };
 }
-import { useStore, THEME_FAMILIES, FONT_OPTIONS, systemPrefersDark, flushAgentDeltas, RUN_ID, PERMISSION_MODES, hasInflightPermissionModeSwitch } from './stores/sessionStore.js';
+import {
+  useStore, THEME_FAMILIES, FONT_OPTIONS, systemPrefersDark, flushAgentDeltas, RUN_ID, PERMISSION_MODES,
+  hasInflightPermissionModeSwitch, registerSendAlias, resolveSendAlias, clearSendAliasesForOrig,
+  markTurnStreamAttached, markTurnStreamDetached,
+} from './stores/sessionStore.js';
+import { resolveReopenedAgentOrigKey } from './utils/agentView.js';
 import { useWebSocket } from './hooks/useWebSocket.js';
 import { MessageBubble } from './components/MessageBubble.jsx';
 import { MarkdownRenderer } from './components/MarkdownRenderer.jsx';
@@ -992,7 +997,9 @@ function reviveAgentIfTerminal(store, agentId) {
 // 时把 taskId 钉在条目上后,这条线性扫描就是跨回合可用的第二把钥匙(条目数 <100,O(n) 够用)。
 function findAgentIdByTaskId(st, taskId) {
   if (!taskId) return null;
-  for (const [id, a] of Object.entries(st.activeAgents || {})) if (a?.taskId === taskId) return id;
+  for (const [id, a] of Object.entries(st.activeAgents || {})) {
+    if (a?.taskId === taskId || a?.agentTaskId === taskId) return id;
+  }
   return null;
 }
 
@@ -1063,6 +1070,13 @@ function finalizeAgent(st, agentId, tnStatus, visited, authoritative) {
     const patch = {
       status, finishedAt: Date.now(),
       ...(authoritative ? { terminalAuthoritative: true } : {}),
+      pendingFollowup: null,
+      activeRunToolUseId: null,
+      followupPid: null,
+      followupTurnEpoch: null,
+      prevStatusBeforeFollowup: null,
+      followupPending: false,
+      followupStarted: null,
     };
     if (ag.settledBy) patch.settledBy = null;
     if (ag.hydratedInFlight) patch.hydratedInFlight = false;
@@ -1070,6 +1084,7 @@ function finalizeAgent(st, agentId, tnStatus, visited, authoritative) {
       patch.toolCalls = ag.toolCalls.map((t) => t.result ? t : { ...t, result: { content: '', isError: false, synthetic: true } });
     }
     st.upsertAgent(agentId, patch);
+    clearSendAliasesForOrig(agentId);
   } else if (canOverride) {
     // 覆盖路径直接按通知 status 映射,不掺 resultIsError——interrupt 回执会把
     // resultIsError 置真,若沿用上面的 completed→(resultIsError?error:done) 逻辑,
@@ -1077,11 +1092,21 @@ function finalizeAgent(st, agentId, tnStatus, visited, authoritative) {
     const status = tnStatus === 'failed' ? 'error' : tnStatus === 'completed' ? 'done' : 'stopped';
     // settledBy 必须清 —— 哪怕 status 恰好同值(猜的 done 撞上真 completed),留着标记
     // 卡片就会一直显示中性的"已结束"而不是绿勾"完成"。权威覆盖总是写 terminalAuthoritative 标记。
-    const patch = { terminalAuthoritative: true };
+    const patch = {
+      terminalAuthoritative: true,
+      pendingFollowup: null,
+      activeRunToolUseId: null,
+      followupPid: null,
+      followupTurnEpoch: null,
+      prevStatusBeforeFollowup: null,
+      followupPending: false,
+      followupStarted: null,
+    };
     if (ag.settledBy) patch.settledBy = null;
     if (ag.hydratedInFlight) patch.hydratedInFlight = false;
     if (status !== ag.status) { patch.status = status; patch.finishedAt = Date.now(); }
     st.upsertAgent(agentId, patch);
+    clearSendAliasesForOrig(agentId);
   }
   // 级联:本 agent 的 toolCalls 里 id 也是 activeAgents 条目的 = 它起的嵌套子代理,一并收尾。
   // 只收【还没有终态】的后代:2026-07-27 实测(P4 probe)推翻了原来"嵌套子代理永远等不到
@@ -2777,8 +2802,8 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
     let cancelled = false;
     let retryTimer = null;
     // 首页没有会话,不带会话编号;后端返回旧值(native.stale)时 3 秒后再取一次,重取的那次不再接着重取
-    const load = (allowRetry = true) => {
-      fetchSlashCommands(project?.path || '')
+    const load = (allowRetry = true, { refresh = false } = {}) => {
+      fetchSlashCommands(project?.path || '', refresh ? { refresh: true } : undefined)
         .then((d) => {
           if (cancelled) return;
           setSlash(d);
@@ -2788,8 +2813,15 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
     };
     load();
     const onFocus = () => load();
+    const onPluginsChanged = () => load(true, { refresh: true });
     window.addEventListener('focus', onFocus);
-    return () => { cancelled = true; clearTimeout(retryTimer); window.removeEventListener('focus', onFocus); };
+    window.addEventListener('cgui:plugins-changed', onPluginsChanged);
+    return () => {
+      cancelled = true;
+      clearTimeout(retryTimer);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('cgui:plugins-changed', onPluginsChanged);
+    };
   }, [project?.path]);
   const filteredCmds = filterSlashCommands(slash.commands, text, slash.isAnthropic);
   useEffect(() => {
@@ -6287,7 +6319,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // onQueued 是 onEnqueueFailure 的对称件(PLAN §1.2.4):发送方回报三态,调用方不用
     // 靠 isStreaming 猜忙不忙 —— isStreaming 说的是"本条 turn 还在产出",而入队判据是
     // "会话忙不忙"(下面那道门读 streamingRef/backgroundPidRef),两者并不等价。
-    const { reattachPid, appendSystemPrompt, hiddenUserMessage = false, meta, onEnqueueFailure, onQueued, autoContinueDenialId = null, displayText: optDisplayText = null, noAttachments = false } = opts;
+    const { reattachPid, expectedTurnEpoch = null, appendSystemPrompt, hiddenUserMessage = false, meta, onEnqueueFailure, onQueued, autoContinueDenialId = null, displayText: optDisplayText = null, noAttachments = false } = opts;
     const isAutoContinue = typeof autoContinueDenialId === 'string' && autoContinueDenialId.trim().length > 0;
     // r208:发起这条消息的会话此刻显示的消息(数组引用),函数一进来、任何等待之前同步取。下面「这一轮开始前已有几轮回复」
     // (turnsBefore)、历史模型(_hist)、入队快照(_queueOwner)都从它取:它们在剥思考块 / 拍文件快照的等待之后,那时用户可能
@@ -6886,6 +6918,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       }
     };
     window.addEventListener('cgui:queue-lifecycle', onStreamSteerAbsorbed);
+    let streamActivePid = null;
+    let streamAttachToken = null;
+    let streamSawDone = false;
+    let streamProcExited = false;
+    let streamLastTurnEpoch = Number.isFinite(expectedTurnEpoch) && expectedTurnEpoch > 0 ? expectedTurnEpoch : null;
+    let streamSawFatalErr = false;
     try {
       let pid;
       if (reattachPid) {
@@ -6894,6 +6932,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // and connect straight to the existing stream so the user sees the
         // live tokens flow as if they never left.
         pid = reattachPid;
+        streamActivePid = String(pid);
+        streamAttachToken = markTurnStreamAttached(pid);
         activeProcRef.current = pid;
         // R13:reattach 的 owner = 本 pane 当前会话(sid 优先;draft 期给原始 draftId)。
         activeProcOwnerRef.current = { pid: String(pid), owner: selectedSession?.sessionId || selectedSession?.draftId || null };
@@ -7252,6 +7292,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         }, 1500);
       };
       // r191:没有快照的重接带 openBlock=1 —— 服务端从正在写的那一段的开头起回放(有快照的重接已种回前半截,不带)。
+      if (pid) { streamActivePid = String(pid); streamAttachToken = markTurnStreamAttached(pid); }
       const streamRes = await fetch(`/api/chat/${pid}/stream${reattachPid && !seeded ? '?openBlock=1' : ''}`, { signal: controller.signal });
       if (!streamRes.ok) {
         // 非 2xx(409「已被占用」已由服务端改成新连接接管,这里是防御):响应体是 JSON 不是
@@ -7259,6 +7300,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // 从此没有任何追加通道,只剩一条承诺"自动追加"的后台横幅(用户实报"重开会话历史空")。
         // 追加通道断了,至少把已落盘的历史补回来,别让窗格空着(本分支从没起过流,没有别处补)。
         if (streamSid && streamOwnerPh) { try { await fetchMessagesForTab(streamSid, streamOwnerPh, { silent: true }); } catch {} }
+        if (streamRes.status === 404) {
+          streamProcExited = true;
+          return;
+        }
         recoverAttach();
         return; // 本 return 照样走 finally,finalizeInFlightRef 的 ±1 配对不破
       }
@@ -7797,32 +7842,47 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // 据此精确标 done,不再靠 tool_result(124ms 提前回执,竞态)也不靠 5s 猜时长。
           // task_started 建立 task_id↔tool_use_id 映射,供只带 task_id 的 task_updated 兜底。
           if (event.type === 'system' && event.subtype === 'task_started' && event.task_id && event.tool_use_id) {
-            taskIdToToolUse[event.task_id] = event.tool_use_id;
-            // r198:主线程里登记为前台的任务(命令开始约 3 秒后命令行才登记)→ 卡片出现「移到后台」按钮。
-            if (event.is_backgrounded === false && !event.parent_task_id) {
-              useStore.getState().markFgTask(event.tool_use_id, { sessionId: streamOwnerSid(), taskId: event.task_id });
-            }
-            // taskManaged:该 agent 有 task_notification 权威终态事件收尾,持久钉在条目上(跨回合/
-            // reattach 存活,不像 per-stream Set 重连即丢)。顶层 result 兜底一律不碰它;finally 仅在
-            // 【用户主动停止】时才收(进程被杀)。根治"后台化子代理(run_in_background,如深度调研)派发后
-            // 顶层 result / 回合 done 的 finally 把它误标 done,而它其实还在后台跑"(用户实报)。
-            // D4b:条目不存在时最小化建一条(仅 local_agent —— local_bash 建条目会在监控里
-            // 冒出假子代理卡,local_workflow 由下面自己的分支建)。嵌套子代理的条目原本要等它
-            // 自己的 message_start 才由 upsertAgent 顺带建出来,task_started 这刻还没有 →
-            // 存在性守卫落空 → 拿不到 taskManaged(被顶层 result 提前标 done)、也没有
-            // sessionId(停止时 finalizeSessionAgents 扫不到)。
-            {
-              const _s0 = useStore.getState();
-              // taskId 钉在条目上(批A A4):task_updated 没有 tool_use_id,原来只能靠本流的
-              // taskIdToToolUse 反查,跨回合/reattach/刷新即失效 → 客户端永不收尾。
-              // sessionId 补齐(批A A5):先 message_start 后 task_started 的顺序下,这条存在性
-              // 分支原来只补 taskManaged —— 条目没有 sessionId 就不计入「停止后台 N」,也逃过
-              // finalizeSessionAgents(App.jsx:747 continue)。【已有值不覆盖】:归属敏感。
+            const _s0 = useStore.getState();
+            const _ownerSid = streamOwnerSid();
+            // r317:历史普通子代理经 SendMessage 复开时，event.task_id 为原 agentId、event.tool_use_id 为新 SendMessage id；
+            // 先按 (sessionId, task_id) 归位回原条目 origKey 并记录别名，绝不新建无名假卡片。
+            const _reopenedOrig = event.task_type === 'local_agent'
+              ? resolveReopenedAgentOrigKey({
+                activeAgents: _s0.activeAgents,
+                sessions: _s0.sessions,
+                sessionId: _ownerSid,
+                taskId: event.task_id,
+              })
+              : null;
+            if (_reopenedOrig && _reopenedOrig !== event.tool_use_id) {
+              registerSendAlias(event.tool_use_id, _reopenedOrig);
+              taskIdToToolUse[event.task_id] = _reopenedOrig;
+              const _prevOrig = _s0.activeAgents[_reopenedOrig];
+              _s0.upsertAgent(_reopenedOrig, {
+                status: 'working',
+                taskManaged: true,
+                taskId: event.task_id,
+                agentTaskId: event.task_id,
+                activeRunToolUseId: event.tool_use_id,
+                followupStarted: true,
+                followupError: null,
+                optimisticStop: false,
+                terminalAuthoritative: false,
+                historyFinal: true,
+                sessionId: _prevOrig?.sessionId || _ownerSid,
+              });
+            } else {
+              taskIdToToolUse[event.task_id] = event.tool_use_id;
+              // r198:主线程里登记为前台的任务(命令开始约 3 秒后命令行才登记)→ 卡片出现「移到后台」按钮。
+              if (event.is_backgrounded === false && !event.parent_task_id) {
+                _s0.markFgTask(event.tool_use_id, { sessionId: _ownerSid, taskId: event.task_id });
+              }
               if (_s0.activeAgents[event.tool_use_id]) {
                 _s0.upsertAgent(event.tool_use_id, {
                   taskManaged: true,
                   taskId: event.task_id,
-                  sessionId: _s0.activeAgents[event.tool_use_id].sessionId || streamOwnerSid(),
+                  ...(event.task_type === 'local_agent' ? { agentTaskId: event.task_id } : {}),
+                  sessionId: _s0.activeAgents[event.tool_use_id].sessionId || _ownerSid,
                 });
               } else if (event.task_type === 'local_agent') {
                 _s0.upsertAgent(event.tool_use_id, {
@@ -7832,7 +7892,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                   startedAt: Date.now(),
                   taskManaged: true,
                   taskId: event.task_id,
-                  sessionId: streamOwnerSid(),
+                  agentTaskId: event.task_id,
+                  sessionId: _ownerSid,
                 });
               }
             }
@@ -7866,24 +7927,25 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // (条目不存在时不建,避免凭空冒出卡片)。
           if (event.type === 'system' && event.subtype === 'task_progress' && event.tool_use_id) {
             const _st = useStore.getState();
+            const _tpId = resolveSendAlias(event.tool_use_id) || event.tool_use_id;
             const desc = event.summary || event.description;
-            if (desc && _st.activeAgents[event.tool_use_id]) {
-              _st.upsertAgent(event.tool_use_id, { description: desc });
+            if (desc && _st.activeAgents[_tpId]) {
+              _st.upsertAgent(_tpId, { description: desc });
             }
             // 工作流阶段/助手表:有表才整表替换(缺表保留上一份),权威终态之后到达的
             // 整条丢弃,乐观 stopped 只冻 status 不冻表。判据与 applyWorkflowProgress
             // (WS 兜底那条路)逐字一致,改一处必须改两处。
-            const _wfa = _st.activeAgents[event.tool_use_id];
+            const _wfa = _st.activeAgents[_tpId];
             if (Array.isArray(event.workflow_progress) && _wfa
                 && (!['done', 'error', 'stopped'].includes(_wfa.status) || _wfa.optimisticStop)) {
-              _st.upsertAgent(event.tool_use_id, { wfProgress: event.workflow_progress, wfProgressAt: Date.now() });
+              _st.upsertAgent(_tpId, { wfProgress: event.workflow_progress, wfProgressAt: Date.now() });
             } else if (Array.isArray(event.workflow_progress) && !_wfa) {
               // 刷新/重开后正在跑的工作流:条目随内存没了(它只由 live 的 task_started 建),
               // 这段空窗里的进度事件原来整批丢掉 → 卡片停在"状态未知"。带表的事件就是
               // "工作流在跑"的证据(缺表的心跳分不清工作流/普通子代理,一律不建),
               // 缺条目时补一条最小的(判据与 WS 那条路共用 utils/workflowEntry.js)。
-              const _fresh = rebuildWorkflowEntry({ toolUseId: event.tool_use_id, taskId: event.task_id || null, sessionId: streamOwnerSid() });
-              if (_fresh) _st.upsertAgent(event.tool_use_id, { ..._fresh, wfProgress: event.workflow_progress, wfProgressAt: Date.now() });
+              const _fresh = rebuildWorkflowEntry({ toolUseId: _tpId, taskId: event.task_id || null, sessionId: streamOwnerSid() });
+              if (_fresh) _st.upsertAgent(_tpId, { ..._fresh, wfProgress: event.workflow_progress, wfProgressAt: Date.now() });
             }
           }
           // r198:任务被转到后台(task_updated 的 is_backgrounded)或结束了 → 不再是前台任务,按钮收起。task_updated 不带
@@ -7896,18 +7958,21 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             if (_fgId) useStore.getState().clearFgTask(_fgId);
           }
           if (event.type === 'system' && event.subtype === 'task_notification') {
-            const tuid = event.tool_use_id || (event.task_id ? taskIdToToolUse[event.task_id] : null);
+            const _st = useStore.getState();
+            const rawTuid = event.tool_use_id || (event.task_id ? taskIdToToolUse[event.task_id] : null);
+            const tuid = resolveSendAlias(rawTuid) || (rawTuid && _st.activeAgents[rawTuid] ? rawTuid : findAgentIdByTaskId(_st, event.task_id)) || rawTuid;
             // authoritative=true:权威终态,允许覆盖 taskManaged 的猜测性 stopped(停止链路 #1 UI 侧)。
-            if (tuid) { const _st = useStore.getState(); if (_st.activeAgents[tuid]) finalizeAgent(_st, tuid, event.status, undefined, true); }
+            if (tuid && _st.activeAgents[tuid]) finalizeAgent(_st, tuid, event.status, undefined, true);
           }
           // 直播补齐(2026-09-13):子代理完成通知之后紧跟的一条伴随事件(见 chat.js 的
           // queueLiveSubagentUsage)—— 服务端在完成那一刻定向读了它那一条转写,把金额
           // 条目带过来。存进 store 后,还在进行中的直播回合的卡片立刻有金额,不必等回合
           // 结束的历史刷新(用户需求原话:子代理的花费在其完成后自动显示)。
           if (event.type === 'subagent_usage' && event.subagentUsage) {
+            const rawUsageTu = event.subagentUsage.toolUseId || event.tool_use_id || null;
             useStore.getState().pushLiveSubUsage({
               ...event.subagentUsage,
-              toolUseId: event.subagentUsage.toolUseId || event.tool_use_id || null,
+              toolUseId: resolveSendAlias(rawUsageTu) || rawUsageTu,
             });
           }
           // r253: 服务端伴随事件 turn_metrics —— 主回合权威纯解码测速结果
@@ -7930,7 +7995,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             const _st = useStore.getState();
             // 第三条路(批A A4):taskIdToToolUse 是本流的局部 map,跨回合/reattach/刷新后为空。
             // task_started 已把 taskId 钉在条目上,扫 activeAgents 反查即可。
-            const tuid = event.tool_use_id || (event.task_id ? taskIdToToolUse[event.task_id] : null)
+            const rawUpdTu = event.tool_use_id || (event.task_id ? taskIdToToolUse[event.task_id] : null);
+            const tuid = resolveSendAlias(rawUpdTu) || (rawUpdTu && _st.activeAgents[rawUpdTu] ? rawUpdTu : null)
               || findAgentIdByTaskId(_st, event.task_id);
             if (tuid && _st.activeAgents[tuid]) finalizeAgent(_st, tuid, event.patch.status === 'killed' ? 'stopped' : event.patch.status, undefined, true);
           }
@@ -8002,7 +8068,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             // spawned via the Task tool — not the main turn. Route it to the
             // store's activeAgents map instead of the main streaming buffers,
             // and TaskCard / AgentMonitorPanel will render it.
-            const parentToolUseId = event.parent_tool_use_id || null;
+            const rawParentToolUseId = event.parent_tool_use_id || null;
+            const parentToolUseId = rawParentToolUseId ? (resolveSendAlias(rawParentToolUseId) || rawParentToolUseId) : null;
             const store = useStore.getState();
             if (parentToolUseId) {
               // 子代理被 SendMessage 唤醒后新流式活动到达,若已是终态则复活为 working(监控重显运行中)。
@@ -8252,7 +8319,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             // 路径完全没分流,model 徽章在"整条消息到达"的 provider 下永远不显示。
             if (event.parent_tool_use_id) {
               const aStore = useStore.getState();
-              const aid = event.parent_tool_use_id;
+              const aid = resolveSendAlias(event.parent_tool_use_id) || event.parent_tool_use_id;
               reviveAgentIfTerminal(aStore, aid); // 唤醒后整条 assistant 消息到达,终态则复活为运行中
               // r183b:合成报错消息的 `<synthetic>` 等伪模型名不记成子代理的模型;它的文字是上游报错原文,单独成块打标。
               const isAgentApiError = event.is_api_error_message === true;
@@ -8381,6 +8448,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             // 里的子工具永远转圈(即使监控显示子代理已完成)。路由到 agent store 配对。
             if (event.parent_tool_use_id) {
               const aStore = useStore.getState();
+              const targetAgentId = resolveSendAlias(event.parent_tool_use_id) || event.parent_tool_use_id;
               // r244:被转到后台的命令与主对话同一认法(tool_use_result 是整条消息的,只有一个工具结果时才读),
               // 子代理页面的命令卡同样显示「已移到后台」(读历史时服务端已带这两个字段,实时与历史一致)。
               const _aContent = Array.isArray(event.message.content) ? event.message.content : [];
@@ -8391,7 +8459,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               for (const block of _aContent) {
                 if (block.type === 'tool_result') {
                   // r226:与主对话同一个出口(带 images),子代理视图里的工具卡才能出图;以前这里只取了文字。
-                  aStore.updateAgentTool(event.parent_tool_use_id, block.tool_use_id, {
+                  aStore.updateAgentTool(targetAgentId, block.tool_use_id, {
                     result: { ...toolResultFromBlock(block), ..._aMoved },
                   });
                   // D7:子代理内部后台任务的 shellId / .output 路径也在这条回执里(与顶层同格式)。
@@ -8836,6 +8904,15 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // 子代理仍在后台跑,它真正的 task_notification 要几分钟后(甚至跨回合)才到——若在这里被顶层
           // result 兜底标 done 就是【正在工作却显示已完成】。凡 taskManaged 交给 task_notification 权威
           // 收尾(哪怕迟来),兜底只兜"根本不发 task 事件的第三方 provider"(其 agent 无 taskManaged)。
+          // r317:顶层主回合 result 到达时按精确 turnEpoch 结算，若该回合未触发子代理唤醒则自动回滚防死锁。
+          if (event.type === 'result' && !event.parent_tool_use_id && pid) {
+            const _stRes = useStore.getState();
+            const _ep = (Number.isFinite(event.turnEpoch) && event.turnEpoch > 0)
+              ? event.turnEpoch
+              : (streamLastTurnEpoch ?? _stRes.getPendingTurnEpochForPid(pid));
+            if (Number.isFinite(_ep) && _ep > 0) streamLastTurnEpoch = _ep;
+            _stRes.settleTurnEpoch(pid, _ep, { streamClosed: false, procExited: false });
+          }
           if (event.type === 'result' && !event.is_error && !isCompact && !event.parent_tool_use_id) {
             const _st = useStore.getState();
             for (const tc of currentToolCalls) {
@@ -8877,7 +8954,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             setReattachTail((t) => (t && t.tok === tailToken ? null : t));
             continue;
           }
-          if (event.type === 'done') { sawDoneEvent = true; setStreamConnNotice(null); break; }
+          if (event.type === 'done') {
+            sawDoneEvent = true;
+            streamSawDone = true;
+            if (Number.isFinite(event.turnEpoch) && event.turnEpoch > 0) streamLastTurnEpoch = event.turnEpoch;
+            if (event.procExited === true) streamProcExited = true;
+            setStreamConnNotice(null);
+            break;
+          }
         }
         // reattach:每读到一批 SSE 行就考虑刷一次历史(内部节流,非 reattach 直接返回)。
         refreshHistIfDue(false);
@@ -9065,6 +9149,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // reattach takes over); only render a hard error for genuine failures.
       const isNetworkDrop = err instanceof TypeError
         && /load failed|failed to fetch|network|connection/i.test(err.message || '');
+      if (err?.name !== 'AbortError' && !isNetworkDrop) streamSawFatalErr = true;
       // 迟到的 catch 照常保留半截回复/错误气泡,但打 ownerKey(归属发起时的会话),渲染层
       // visibleChat 按 ownerKey 门控——孤儿只在它归属的会话显示。此前 v0.2.190 用 stillHere
       // 抑制 push 修 fable ② 是方向错了:切走场景不 push=半截回复(思考/工具调用,未落盘)
@@ -9158,6 +9243,15 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 排空就永久哑掉。下面的收尾体【沿用原缩进不动】:重排 280 行只为对齐空白,既会淹没
       // 审查视线,也会碰到明令不许动的 F1 drain 本体(:5946-5956)。
       try {
+      if (streamActivePid) {
+        const procExited = streamProcExited === true;
+        const _stFin = useStore.getState();
+        const _ep = streamLastTurnEpoch ?? _stFin.getPendingTurnEpochForPid(streamActivePid);
+        markTurnStreamDetached(streamActivePid, { procExited, settledTurnEpoch: _ep, token: streamAttachToken });
+        if (streamSawDone || procExited || turnAborted || streamSawFatalErr) {
+          _stFin.settleTurnEpoch(streamActivePid, _ep, { streamClosed: true, procExited });
+        }
+      }
       window.removeEventListener('cgui:queue-lifecycle', onStreamSteerAbsorbed);
       // r213:这次发送的停止记号到此作废 —— 认领进程号时已消费的,这里是空操作;发送失败 / 没起进程的(没有可停的东西)在这里清掉。
       // 让位给重接的那次(上面 shouldYieldOrphanSend 提前返回,本窗格没认领进程号、不走 stopCurrentTurn)若已被要求停止,
@@ -9776,6 +9870,21 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // setBackgroundPid 被 Object.is 短路,只依赖 backgroundPid 的话 effect 永不重跑。
     // backgroundTurn(r151c):同一进程开了新回合,pid 不变而回合身份变了 → effect 重跑、按回合判要不要接。
   }, [backgroundPid, backgroundTurn, attachRetryNonce]);
+
+  // r317:响应 store.ensureTurnStreamAttached 的即时挂流通知（由打开对应会话的单个窗格 claim 接管，免去 1.5s 轮询空窗）。
+  useEffect(() => {
+    const onAttachTurnStream = (e) => {
+      const detail = e?.detail;
+      if (!detail || detail.claimed || !detail.pid || !detail.sessionId) return;
+      const curSid = getLocalSession()?.sessionId || null;
+      if (curSid !== detail.sessionId || streamingRef.current || !handleSendRef.current) return;
+      detail.claimed = true;
+      reattachedPidRef.current = null;
+      handleSendRef.current?.(null, { reattachPid: String(detail.pid), expectedTurnEpoch: detail.turnEpoch ?? null });
+    };
+    window.addEventListener('cgui:attach-turn-stream', onAttachTurnStream);
+    return () => window.removeEventListener('cgui:attach-turn-stream', onAttachTurnStream);
+  }, [getLocalSession]);
 
   // H 转后台(用户主动):复用切走会话的 detach 路径 —— 只 abort 本端 SSE,进程照常
   // 在服务端跑、jsonl 继续落盘。与切走的区别:留在本会话,所以要 ① 预置 reattachedPidRef
@@ -15996,9 +16105,10 @@ export default function App() {
     const onBgTaskNotification = (e) => {
       const { tool_use_id, task_id, status, sessionId: notifySid } = e.detail || {};
       const st = useStore.getState();
-      // 双键(批A A4):服务端带了 task_id 却只用 tool_use_id,而 task_updated 转来的通知在
-      // 第三方 provider / 早期条目上可能没有 tool_use_id → 广播白发。
-      const id = (tool_use_id && st.activeAgents[tool_use_id]) ? tool_use_id : findAgentIdByTaskId(st, task_id);
+      // 双键(批A A4) + r317 复开别名表归位
+      const aliased = resolveSendAlias(tool_use_id);
+      const id = (aliased && st.activeAgents[aliased]) ? aliased
+        : ((tool_use_id && st.activeAgents[tool_use_id]) ? tool_use_id : findAgentIdByTaskId(st, task_id));
       const ag = id ? st.activeAgents[id] : null;
       // authoritative=true:真 task_notification 允许覆盖 taskManaged 的猜测性 stopped(#1 UI 侧)。
       // 归属校验:迟到/跨会话广播不得改写 fork 副本或其他会话的同 id 条目(条目未记 sessionId 时才放行)。
@@ -16011,9 +16121,10 @@ export default function App() {
     const onSubagentUsage = (e) => {
       const { subagentUsage, tool_use_id } = e.detail || {};
       if (!subagentUsage) return;
+      const rawTu = subagentUsage.toolUseId || tool_use_id || null;
       useStore.getState().pushLiveSubUsage({
         ...subagentUsage,
-        toolUseId: subagentUsage.toolUseId || tool_use_id || null,
+        toolUseId: resolveSendAlias(rawTu) || rawTu,
       });
     };
     // 批A A4:服务端按 CLI 的 background_tasks_changed 对完账后广播的【存活集】。
@@ -16022,17 +16133,57 @@ export default function App() {
     // 表示"成败未知,只知道它结束了";随后到达的权威终态可以覆盖它(finalizeAgent canOverride)。
     const settleByLevel = (id) => {
       const st = useStore.getState();
-      const a = st.activeAgents[id];
+      const targetId = resolveSendAlias(id) || id;
+      const a = st.activeAgents[targetId];
       // 已是终态就不碰:那可能是刚到的【权威】终态,盖上 settledBy 会把绿勾降级成中性"已结束"。
       if (!a || ['done', 'error', 'stopped'].includes(a.status)) return;
       // 先钉 settledBy(成败未知)再走既有收尾 —— finalizeAgent 还会级联收未终态的嵌套
       // 子代理、给悬空的内部 toolCall 补合成结果,直接 upsert 拿不到这两件事。
       // 非 authoritative:这只是对账推断,不解除 optimisticStop 的待回滚保护。
-      st.upsertAgent(id, { settledBy: 'level' });
-      finalizeAgent(st, id, 'completed');
+      st.upsertAgent(targetId, { settledBy: 'level' });
+      finalizeAgent(st, targetId, 'completed');
+    };
+    const reconcileReopenedSubagents = (sessionId, tasks) => {
+      if (!Array.isArray(tasks) || !tasks.length) return;
+      const st = useStore.getState();
+      for (const item of tasks) {
+        if (!item || item.kind !== 'subagent') continue;
+        const tid = item.taskId || item.task_id || null;
+        if (!tid) continue;
+        const origKey = resolveReopenedAgentOrigKey({
+          activeAgents: st.activeAgents,
+          sessions: st.sessions,
+          sessionId: sessionId || null,
+          taskId: tid,
+        });
+        if (!origKey) continue;
+        const runToolUseId = item.toolUseId || item.tool_use_id || null;
+        if (runToolUseId && runToolUseId !== origKey) {
+          registerSendAlias(runToolUseId, origKey);
+        }
+        const cur = st.activeAgents[origKey];
+        if (!cur || ['done', 'error', 'stopped'].includes(cur.status) || cur.followupStarted === false || (runToolUseId && cur.activeRunToolUseId !== runToolUseId)) {
+          st.upsertAgent(origKey, {
+            status: 'working',
+            taskId: tid,
+            agentTaskId: tid,
+            taskManaged: true,
+            ...(runToolUseId ? { activeRunToolUseId: runToolUseId } : {}),
+            followupStarted: true,
+            followupError: null,
+            optimisticStop: false,
+            terminalAuthoritative: false,
+            sessionId: cur?.sessionId || sessionId || null,
+          });
+        }
+      }
     };
     const onBackgroundTasks = (e) => {
       const d = e.detail || {};
+      // r317:页面刷新/重连活跃任务同步归位 —— 消费服务端真实 d.tasks，仅对 kind === 'subagent' 归位（绝不误归位 shell/workflow）。
+      if (Array.isArray(d.tasks) && d.tasks.length) {
+        reconcileReopenedSubagents(d.sessionId || null, d.tasks);
+      }
       for (const tuid of (d.settled || [])) settleByLevel(tuid);
       for (const id of pruneByLiveSet(useStore.getState().activeAgents, d)) settleByLevel(id);
     };
@@ -16139,6 +16290,37 @@ export default function App() {
         setWaitingKeys(waitingSessionKeys(d.agents));
         // r198:前台任务表与被转走命令的进程面板条目按轮询对账(切回 / 刷新 / 事件丢了之后以它为准;没变化不 set)
         useStore.getState().reconcileLiveTurns(d.agents);
+        // r317:页面刷新后初始加载 /api/agents/active 时，对活跃 chat-process 的 liveSubagents 同步执行一次复开归位。
+        const stActive = useStore.getState();
+        for (const proc of (d.agents || [])) {
+          if (proc?.kind !== 'chat-process' || proc.stoppable !== true || !Array.isArray(proc.liveSubagents) || !proc.liveSubagents.length) continue;
+          for (const sub of proc.liveSubagents) {
+            if (!sub?.taskId) continue;
+            const origKey = resolveReopenedAgentOrigKey({
+              activeAgents: stActive.activeAgents,
+              sessions: stActive.sessions,
+              sessionId: proc.sessionId || null,
+              taskId: sub.taskId,
+            });
+            if (!origKey) continue;
+            if (sub.toolUseId && sub.toolUseId !== origKey) registerSendAlias(sub.toolUseId, origKey);
+            const cur = stActive.activeAgents[origKey];
+            if (!cur || ['done', 'error', 'stopped'].includes(cur.status) || cur.followupStarted === false || (sub.toolUseId && cur.activeRunToolUseId !== sub.toolUseId)) {
+              stActive.upsertAgent(origKey, {
+                status: 'working',
+                taskId: sub.taskId,
+                agentTaskId: sub.taskId,
+                taskManaged: true,
+                ...(sub.toolUseId ? { activeRunToolUseId: sub.toolUseId } : {}),
+                followupStarted: true,
+                followupError: null,
+                optimisticStop: false,
+                terminalAuthoritative: false,
+                sessionId: cur?.sessionId || proc.sessionId || null,
+              });
+            }
+          }
+        }
       } catch {}
     };
     const unsubscribe = subscribeAgentsActive(poll);

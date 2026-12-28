@@ -15,7 +15,8 @@ import { Search, RefreshCw, Download, Check, Plus, Package, Server, Sparkles, Ex
 import { SkillsPanel } from './SkillsPanel.jsx';
 import { McpForm } from './McpForm.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
-import { pluginInstallErrorMessage } from '../utils/builtinPlugins.js';
+import { pluginInstallErrorMessage, formatPluginReloadNotice } from '../utils/builtinPlugins.js';
+import { GitPluginInstallSection } from './GitPluginInstallSection.jsx';
 import { ALL_KINDS, KIND_LABELS, countByKind, filterByKind, appendPage } from '../utils/mcpBrowse.js';
 import { openExternalUrl } from '../utils/openExternal.js';
 
@@ -45,22 +46,66 @@ export function MarketPanel() {
   const [plFresh, setPlFresh] = useState(0);       // 刷新按钮:递增即重拉(fresh=1 绕后端缓存)
   const [installing, setInstalling] = useState('');
   const [justInstalled, setJustInstalled] = useState(() => new Set()); // 本次会话内装成功的(后端列表有缓存,不会立刻翻态)
+  const plReqSeqRef = useRef(0);
+  const plInFlightRef = useRef(false);
+  const plPendingRefreshRef = useRef(false);
+  const plChangedTimerRef = useRef(null);
   useEffect(() => {
     if (tab !== 'plugins') return;
     let alive = true;
     const t = setTimeout(async () => {
+      const seq = ++plReqSeqRef.current;
+      plInFlightRef.current = true;
       setPlLoading(true); setPlErr('');
       try {
         const r = await fetch(`/api/plugins/available?q=${encodeURIComponent(q.trim())}${plFresh ? '&fresh=1' : ''}`);
         const d = await r.json();
-        if (!alive) return;
+        if (!alive || seq !== plReqSeqRef.current) return;
         if (!r.ok) throw new Error(d.error || '获取插件列表失败');
         setPl(d);
-      } catch (e) { if (alive) setPlErr(e.message); }
-      if (alive) setPlLoading(false);
+      } catch (e) {
+        if (alive && seq === plReqSeqRef.current) setPlErr(e.message);
+      } finally {
+        if (seq === plReqSeqRef.current) {
+          plInFlightRef.current = false;
+          if (alive) {
+            setPlLoading(false);
+            if (plPendingRefreshRef.current) {
+              plPendingRefreshRef.current = false;
+              setJustInstalled(new Set());
+              setPlFresh((v) => v + 1);
+            }
+          }
+        }
+      }
     }, 350);
     return () => { alive = false; clearTimeout(t); };
   }, [tab, q, plFresh]);
+
+  // r318: 收到 plugins-changed 时对插件页做 250ms 尾沿防抖 + in-flight 合并刷新，避免单次变更重复拉取；
+  // 请求在途期间收到新变更时置位 plPendingRefreshRef，在当前请求 finally 自动补拉一次。
+  const schedulePlRefresh = () => {
+    if (plChangedTimerRef.current) clearTimeout(plChangedTimerRef.current);
+    plChangedTimerRef.current = setTimeout(() => {
+      plChangedTimerRef.current = null;
+      if (plInFlightRef.current) {
+        plPendingRefreshRef.current = true;
+        return;
+      }
+      setJustInstalled(new Set());
+      setPlFresh((v) => v + 1);
+    }, 250);
+  };
+  useEffect(() => {
+    if (tab !== 'plugins') return;
+    const onPluginsChanged = () => schedulePlRefresh();
+    window.addEventListener('cgui:plugins-changed', onPluginsChanged);
+    return () => {
+      window.removeEventListener('cgui:plugins-changed', onPluginsChanged);
+      plPendingRefreshRef.current = false;
+      if (plChangedTimerRef.current) { clearTimeout(plChangedTimerRef.current); plChangedTimerRef.current = null; }
+    };
+  }, [tab]);
 
   const installPlugin = async (row) => {
     setInstalling(row.name); setPlErr('');
@@ -73,7 +118,8 @@ export function MarketPanel() {
       if (!r.ok) throw new Error(pluginInstallErrorMessage(d.error));
       setJustInstalled((p) => new Set(p).add(row.name));
       setInstalling(''); // 先停 spinner 再弹窗
-      await confirmDialog(`插件「${row.name}」已安装(新会话生效)`, { confirmText: '知道了' });
+      const reloadLine = d.reload ? `\n${formatPluginReloadNotice(d.reload)}` : '(新会话生效)';
+      await confirmDialog(`插件「${row.name}」已安装${reloadLine}`, { confirmText: '知道了' });
     } catch (e) { setPlErr(`${row.name}: ${e.message}`); }
     setInstalling('');
   };
@@ -167,8 +213,13 @@ export function MarketPanel() {
         {tab === 'skills' && <SkillsPanel marketOnly marketQuery={q} />}
 
         {tab === 'plugins' && (<>
+          <GitPluginInstallSection
+            compact
+            onInstalled={() => schedulePlRefresh()}
+            onReconcile={() => schedulePlRefresh()}
+          />
           <div className="text-[10px] text-ink-faint font-body">
-            来源为已配置的插件市场(claude plugin marketplace),不是全网清单;按安装量降序。安装执行 claude plugin install,新会话生效。
+            来源为已配置的插件市场(claude plugin marketplace),不是全网清单;按安装量降序。安装执行 claude plugin install,空闲会话支持自动热重载。
           </div>
           {plErr && <div className="text-[11px] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all" data-testid="plugin-market-error">{plErr}</div>}
           {pl && (
