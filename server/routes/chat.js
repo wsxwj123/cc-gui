@@ -37,7 +37,7 @@ import { stripInheritedProviderEnv } from '../utils/provider-env.js';
 import { resolveClaude, resolveSdkClaude, logSdkClaudeOnce, getSdkCliVersion, resolveDeliveryModes, parseCliVersion, versionAtLeast } from '../utils/claude-resolver.js';
 import { winCmdSpawnSpec, spawnViaCmdExe } from '../utils/win-cmd.js';
 import { repairOfficialCompat } from '../utils/session-repair.js';
-import { contextTimeoutBudget, latestCountTokensOutcome } from '../utils/context-tokens.js';
+import { contextTimeoutBudget, latestCountTokensOutcome, resolveModelWindowInfo, resolveModelWindow } from '../utils/context-tokens.js';
 import { canonicalCwd, canonicalCwdWithin, statWithin, resolveProjectDirName, sameProjectDirName, isWindowsNetworkPath, PATH_GATE_MESSAGES, checkWorkspacePath } from '../utils/safe-path.js';
 import { GENUI_SECTION_TEXT } from '../utils/genui-section.js';
 import {
@@ -351,69 +351,7 @@ export function safeModelArg(m) {
 // autoCompactWindow 的 CLI schema 是 int [100000, 1000000],且越界值被 zod .catch(void 0)
 // 静默丢弃(不报错),所以钳位是必须的不是可选的。
 //
-// 模型窗口规则表:按【模型名】匹配,先具体后泛化,首中即返。比 per-provider 单值精确
-// 且不易过时 —— 新模型出来加一行即可(数据 2026-08 逐家官方文档核实)。claude-* 不列:
-// 200K=CLI 默认口径,无需干预。
-const MODEL_WINDOW_RULES = [
-  [/deepseek-?v4|deepseek.*-(flash|pro)\b/i, 1_048_576], // DeepSeek V4 flash/pro 均 1M
-  [/deepseek-(chat|reasoner|coder)/i, 131_072],          // DeepSeek 旧系 128K。⚠️ deepseek-chat 是"跟随最新 V 系"
-  //                                                        的别名,官方把它切到 V4 这行就会把 1M 砍成 10%,发现
-  //                                                        deepseek-chat 实际窗口变大时要跟进改
-  [/glm-?5\.[2-9]|glm-?[6-9]/i, 1_048_576],              // GLM 5.2+ 1M
-  [/glm-?(4\.[5-9]|5(\.[01])?)\b/i, 204_800],            // GLM 4.5~5.1 200K
-  [/qwen-?3\.7.*max|qwen.*-1m\b/i, 1_048_576],           // Qwen3.7-Max 1M
-  [/^k3-?256k/i, 262_144],                               // Kimi Code 的 k3-256k 是固定 256K 档(官方文档明列)
-  [/kimi-?k3|^k3([.-]|$)/i, 1_048_576],                  // Kimi K3 全系 1M。裸 k3/k3-0905/k3.5 是 Kimi Code
-  //                                                        套餐别名,官方 platform.kimi.ai 报 1,048,576;
-  //                                                        旧值 262,144 被实测证伪(历史最大 prompt 319,687)。
-  //                                                        ^k3 前缀判据与客户端一致:minimax-k3、k30 不误伤。
-  [/kimi-(k2\.[6-9]|for-coding)/i, 262_144],             // Kimi k2.6+/coding 256K
-  [/mimo-?v?2\.5|mimo-?v?([3-9]|[1-9]\d(?!\d))/i, 1_000_000], // 小米 MiMo v2.5+ 1M(mimo.xiaomi.com 模型规格页)。
-  //                                                        两位分支让 mimo-v10 也中,别静默回落旧档;
-  //                                                        (?!\d) 挡住裸日期后缀 —— mimo-20260115 的 "20"
-  //                                                        后面还有数字,不该被当成版本号 10+
-  [/minimax|abab/i, 204_800],                            // MiniMax M2 系 ~200K
-  [/grok-?[4-9]/i, 262_144],
-  [/grok-?3/i, 131_072],
-  [/gemini/i, 1_048_576],
-  [/gpt-?5\.([4-9]|[1-9]\d(?!\d))/i, 1_050_000],         // GPT-5.4 起全系 1.05M(sol/terra/luna 同窗口)。
-  //                                                        两位分支覆盖 gpt-5.10;首位排除 0,免得 gpt-5.05
-  //                                                        (语义上小于 5.4)被误判进 1.05M 档
-  [/gpt-?5/i, 400_000],                                  // GPT-5 / mini / nano 400K
-  [/sonar/i, 131_072],                                   // Perplexity Sonar 128K
-];
-
-// 解析模型真实窗口。优先级:[1m] 后缀(用户显式意图)> provider 实抓 modelWindows
-// (fetch-models 顺带持久化,端点自己报的最权威)> provider 表单手填 contextWindow
-// (用户明示)> 模型名规则表(我们按名字猜)> null(CLI 默认)。
-// 手填必须排在规则表【之前】:中转站常以 kimi-k3 之名只提供 256K,用户按提示手填 262144
-// 却被规则表的 1,048,576 压掉 → 下发 1M 窗口、压缩线 971K,会话跑到 256K 直接撞上游
-// context overflow,全程不主动压缩(CLI 的被动压缩靠匹配 Anthropic 格式的错误文案,
-// 第三方中转的文案不一定匹配,兜不住)。内置 provider 模板一个都没预填 contextWindow,
-// 所以"没填就走规则表"天然做到了"手填只对不在内置列表里的中转站生效"。
-// r103:同一优先级同时给出【命中的是哪一级】(origin),供 /api/model-window 与徽章弹层
-// 写清"这个分母怎么来的"。origin:'1m'=模型名 [1m] 后缀;'fetched'=获取模型时实抓;
-// 'manual'=Provider 表单手填;'rules'=内置模型规则表;null=无解析(官方/规则表未命中)。
-function resolveModelWindowInfo(model, providerEntry) {
-  const m = String(model || '');
-  // [1m] = 1,000,000 整,与 CLI 口径一致(2.1.226 二进制:带 [1m] 直接 return 1e6),也与
-  // 客户端 contextWindow.js 一致。旧值 1,048,576(2^20)是自造的,让 /api/model-window 下发的
-  // 徽章分母比 CLI 自己认的窗口大 4.8 万 —— 下方 autoCompactWindow 有 1e6 钳位看不出来,
-  // env.CLAUDE_CODE_MAX_CONTEXT_TOKENS 却是原样下发。规则表里 kimi-k3/gemini/deepseek-v4
-  // 等厂商【原生】1,048,576 是各家真实规格,与本行无关,不动。
-  if (/\[1m\]/i.test(m)) return { window: 1_000_000, origin: '1m' };
-  const base = m.replace(/\[1m\]/i, '');
-  const mw = providerEntry?.modelWindows;
-  if (mw && Object.hasOwn(mw, base) && Number.isFinite(Number(mw[base]))) return { window: Number(mw[base]), origin: 'fetched' };
-  if (providerEntry && Number.isFinite(Number(providerEntry.contextWindow))) {
-    return { window: Number(providerEntry.contextWindow), origin: 'manual' };
-  }
-  for (const [re, win] of MODEL_WINDOW_RULES) if (re.test(m)) return { window: win, origin: 'rules' };
-  return { window: null, origin: null };
-}
-function resolveModelWindow(model, providerEntry) {
-  return resolveModelWindowInfo(model, providerEntry).window;
-}
+// 模型窗口规则表与 resolveModelWindowInfo / resolveModelWindow 已下沉至 utils/context-tokens.js（r328 共用）。
 
 // 当前激活 provider 条目(active-provider.json → custom-providers.json)。读不到返 null
 // (→ 窗口解析只剩 [1m]/规则表两档)。
