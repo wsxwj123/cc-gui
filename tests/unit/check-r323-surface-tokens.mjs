@@ -106,7 +106,7 @@ const html = htmlRaw.replace(/<!--[\s\S]*?-->/g, '');
   const reMediaDark = /@media[^{]*prefers-color-scheme\s*:\s*dark/i;
   const reBorderHalf = /border(?:-(?:top|right|bottom|left|inline|block|start|end|width))*\s*:[^;{}]*(?<!\d)(?:0?\.50*px)\b/i;
   const reJsxBorderHalf = /border(?:-[tblrxyse])?-\[(?:length:)?(?:0?\.50*px)\]/i;
-  const reBlackLow = /(?:^|[\s:"'`{])(?:[a-z0-9-]+:)*!?bg-black\/(?:(?:5|10)|\[(?:0?\.050*|0?\.10?|5%|10%)\])!?(?=$|[\s"'`}/])/;
+  const reBlackLow = /(?:^|[\s:"'`{])(?:[a-z0-9-]+:)*!?bg-black\/(?:(?:5|10)|\[(?:0?\.050*|0?\.10*|5%|10%)\])!?(?=$|[\s"'`}/])/;
   const reTint = /(?:^|[\s:"'`{])(?:[a-z0-9-]+:)*!?bg-(?:red|rose|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink)-(?:50|100|200)(?:\/\d+)?!?(?=$|[\s"'`}/])/;
   const reBorderAsBgJsx = /(?:(?:[a-z0-9-]+:)*!?)bg-(?:\[var\(--cg-[a-z]+-border(?:,[^\]]*)?\)\]|\(--cg-[a-z]+-border(?:,[^)]*)?\))/;
   const reBorderAsBgCss = /background(?:-color)?\s*:\s*var\(--cg-[a-z]+-border\b/i;
@@ -190,7 +190,10 @@ const html = htmlRaw.replace(/<!--[\s\S]*?-->/g, '');
   const resetRule = rules.find((r) => r.sel === resetSel);
   assert.ok(resetRule, '找不到非玻璃主题默认重置块');
   assert.equal(resetRule.vars['cgui-surface-elevated'], 'var(--color-canvas)', '非玻璃主题默认重置块应设 --cgui-surface-elevated: var(--color-canvas)');
-  assert.match(css, /:root\[data-cgui-skin\]\s*\{[^}]*--cgui-surface-elevated\s*:\s*var\(--color-canvas\)/s, '缺少 :root[data-cgui-skin] 默认抬升底色随皮肤画布规则');
+  const skinResetRule = rules.find((r) => r.sel === ':root[data-cgui-skin]' && r.vars['cgui-surface-elevated'] === 'var(--color-canvas)');
+  assert.ok(skinResetRule, '缺少 :root[data-cgui-skin] 默认抬升底色随皮肤画布规则');
+  const skinResetIdx = skinResetRule.index;
+  assert.ok(skinResetIdx < css.indexOf('.glass-popover'), ':root[data-cgui-skin] 规则须位于 .glass-popover 之前');
   assert.match(css, /:where\(:root\[data-theme="dark"\],\s*:root\[data-theme="auto"\]\[data-theme-system="dark"\]\)\s*::selection\s*\{/, '深色 ::selection 须用 :where(...) 降权以避免压制 .cgui-dark-select::selection');
 
   // ── glass-classic / glass-classic-dark 必须保留 0.5px，其余非玻璃主题不得覆写 --glass-border-w: 0.5px ──
@@ -234,6 +237,7 @@ const html = htmlRaw.replace(/<!--[\s\S]*?-->/g, '');
   for (const [name] of themes) {
     if (name === 'default-light' || name === 'default-dark') continue;
     assert.ok(themeFirstIdx.get(name) > resetIdx, `命名主题 ${name} 必须位于非玻璃默认重置块之后`);
+    assert.ok(themeFirstIdx.get(name) < skinResetIdx, `命名主题 ${name} 必须位于 :root[data-cgui-skin] 重置块之前`);
   }
 
   // ── 光斑范围断言：仅 4 个主题声明非 none 的 --cg-ambient-glow，其余 46 个主题均不声明 ──

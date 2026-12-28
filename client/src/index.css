@@ -404,11 +404,6 @@
   --cgui-surface-elevated: var(--color-canvas);
 }
 
-/* 默认主题叠加 T1 自定义皮肤时，弹层背景跟随皮肤 --color-canvas（T2 皮肤样式表位于后续仍可覆写）。 */
-:root[data-cgui-skin] {
-  --cgui-surface-elevated: var(--color-canvas);
-}
-
 /* ── r11-⑧ 玻璃拟态(经典)— shape 恢复块 ─────────────────────────
    THEME_FAMILIES 的「玻璃拟态(经典)」家族:色值即默认主题(light=@theme 原值,
    dark=上方 data-theme 深色 mixin 原值,本块不重复声明色值),只恢复扁平化前的
@@ -1781,6 +1776,11 @@
   --glass-thin-bg: rgba(47, 41, 36, 0.60);
   --glass-bar-bg: rgba(23, 20, 18, 0.86);
   --glass-edge: rgba(224, 145, 94, 0.14);
+}
+
+/* 叠加 T1 自定义皮肤时，弹层背景跟随皮肤 --color-canvas（位于全部 48 个命名主题之后、T2 皮肤样式表之前）。 */
+:root[data-cgui-skin] {
+  --cgui-surface-elevated: var(--color-canvas);
 }
 
 /* ════════════════════════════════════════════════════════════════
