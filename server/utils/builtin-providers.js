@@ -597,13 +597,14 @@ function normalizePathname(pathname) {
   return trimmed || '/';
 }
 
-// baseURL → { host, port, pathname }。URL 自己会折叠大小写、丢掉默认端口,末尾点它不管
-// (`open.bigmodel.cn.` 的 hostname 就带点)→ 归一后不比出两个身份。无 host(非法 URL /
-// file: / 空串)返回 null,调用方据此判"未命中"。
+// baseURL → { host, port, pathname }。只认 http:/https: 协议;URL 自己会折叠大小写、
+// 丢掉默认端口,末尾点它不管(`open.bigmodel.cn.` 的 hostname 就带点)→ 归一后不比出两个身份。
+// 非 http(s) 协议或无 host(非法 URL / ws: / ftp: / file: / 空串)返回 null,调用方据此判"未命中"。
 function parseURLParts(url) {
   if (typeof url !== 'string' || !url.trim()) return null;
   try {
     const u = new URL(url.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
     const host = u.hostname.toLowerCase().replace(/\.$/, '');
     if (!host) return null;
     return { host, port: u.port, pathname: normalizePathname(u.pathname) };
