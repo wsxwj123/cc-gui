@@ -11,6 +11,13 @@ import { copyButtonKind, pickCopySource, canCopyImageBitmap, copyImageBitmap, CO
 import { officeMediaKind } from '../utils/officeMedia.js';
 import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
+import { normalizeDisplayPath } from '../utils/inlineComments.js';
+import {
+  useInlineComments,
+  InlineCommentSummaryBar,
+  CommentableCodeLines,
+  SelectionCommentZone,
+} from './InlineCommentLayer.jsx';
 
 const OfficeMediaPreview = lazy(() => import('./OfficeMediaPreview.jsx'));
 
@@ -173,6 +180,13 @@ export function FileExplorerPanel() {
   const rootPath = isLocked
     ? (effectiveProject?.path || '')
     : (activeSession?.projectPath || selectedProject?.path || '');
+
+  const inlineComments = useInlineComments({
+    scope: 'file',
+    sessionId: previewSessionId,
+    activeSession: previewSession,
+    isLocked,
+  });
 
   // Map<absPath, { entries, loading, error }> — cached so re-expand is instant.
   const [dirs, setDirs] = useState({});
@@ -691,8 +705,10 @@ export function FileExplorerPanel() {
           <div className="flex-1 min-h-[80px] min-w-0 max-w-full flex flex-col bg-canvas-sunken/40 overflow-hidden">
             <PreviewBody
               preview={preview}
+              rootPath={rootPath}
               sessionId={previewSessionId}
               projectHash={previewProjectHash}
+              inlineComments={inlineComments}
               onAddToContext={addPathToContext}
               onDelete={deletePath}
               onClose={() => setPreview(null)}
@@ -791,7 +807,7 @@ function TreeNode({ path, name, depth, isDir, isRoot, parentPath, expanded, dirs
   );
 }
 
-function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToContext, onDelete, onClose }) {
+function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = null, inlineComments = null, onAddToContext, onDelete, onClose }) {
   const e = ext(preview.name || '');
   const kind = preview.officeMediaKind || officeMediaKind(preview.name || preview.path);
   const isImage = IMAGE_EXT.has(e);
@@ -1037,6 +1053,16 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
           {copyNotice.kind === 'ok' ? <Check size={10} /> : <AlertCircle size={10} />}{copyNotice.text}
         </div>
       )}
+      {!editing && inlineComments && (
+        <InlineCommentSummaryBar
+          comments={inlineComments.comments}
+          onFillAll={inlineComments.fillAllComments}
+          onClearAll={inlineComments.clearComments}
+          onDeleteComment={inlineComments.deleteComment}
+          filledFlash={inlineComments.filledFlash}
+          fillWarning={inlineComments.fillWarning}
+        />
+      )}
       <div className={isOfficeMedia ? 'flex-1 min-h-0 min-w-0 max-w-full flex flex-col overflow-hidden' : 'flex-1 min-w-0 overflow-auto'}>
         {editing ? (
           <textarea
@@ -1088,10 +1114,22 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
           </div>
         ) : isMarkdown ? (
           <div className="px-3 py-2">
-            {/* B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):文件预览是只读面。 */}
-            <GenuiActionProvider value={null}>
-              <MarkdownRenderer content={preview.content || ''} basePath={preview.path} />
-            </GenuiActionProvider>
+            <SelectionCommentZone
+              filePath={normalizeDisplayPath(preview.path, rootPath)}
+              displayName={preview.name}
+              sourceType="file"
+              targetId={preview.path}
+              comments={inlineComments?.comments}
+              onAddComment={inlineComments?.addComment}
+              onDirectFill={inlineComments?.directFillComment}
+              onDeleteComment={inlineComments?.deleteComment}
+              fillWarning={inlineComments?.fillWarning}
+            >
+              {/* B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):文件预览是只读面。 */}
+              <GenuiActionProvider value={null}>
+                <MarkdownRenderer content={preview.content || ''} basePath={preview.path} />
+              </GenuiActionProvider>
+            </SelectionCommentZone>
           </div>
         ) : artifactLang ? (
           <div className="px-3 py-2">
@@ -1105,27 +1143,19 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
             />
           </div>
         ) : (
-          (() => {
-            // Both columns MUST derive from the SAME normalized line array.
-            // A CRLF file leaves a stray `\r` at each line end; the content
-            // <pre> renders those `\r` as extra visual breaks while the gutter
-            // (plain numbers) does not, so the columns drift and numbers land
-            // on the wrong rows. Splitting on /\r?\n/ and re-joining with \n
-            // keeps the two columns line-for-line identical.
-            const lines = (preview.content || '').split(/\r?\n/);
-            return (
-              <div className="flex text-[0.75rem] font-mono leading-5 min-w-0">
-                {/* Line-number gutter — fixed on the left while the code column
-                    scrolls horizontally (VS Code behaviour). */}
-                <pre className="px-2 py-2 text-right text-ink-ghost select-none border-r border-canvas-deep bg-canvas-warm/40 shrink-0">
-                  {lines.map((_, i) => i + 1).join('\n')}
-                </pre>
-                <pre className="px-3 py-2 text-ink whitespace-pre overflow-x-auto flex-1">
-                  {lines.join('\n')}
-                </pre>
-              </div>
-            );
-          })()
+          <CommentableCodeLines
+            code={preview.content || ''}
+            filePath={normalizeDisplayPath(preview.path, rootPath)}
+            displayName={preview.name}
+            sourceType="file"
+            targetId={preview.path}
+            comments={inlineComments?.comments}
+            onAddComment={inlineComments?.addComment}
+            onDirectFill={inlineComments?.directFillComment}
+            onDeleteComment={inlineComments?.deleteComment}
+            fillWarning={inlineComments?.fillWarning}
+            variant="explorer"
+          />
         )}
       </div>
     </div>

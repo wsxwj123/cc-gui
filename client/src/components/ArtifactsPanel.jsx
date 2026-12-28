@@ -28,6 +28,13 @@ import { usePanelScope } from './PanelScopeContext.jsx';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { DiffViewer } from './DiffViewer.jsx';
 import { PreviewBody } from './ArtifactPreview.jsx';
+import { normalizeDisplayPath } from '../utils/inlineComments.js';
+import {
+  useInlineComments,
+  InlineCommentSummaryBar,
+  CommentableCodeLines,
+  SelectionCommentZone,
+} from './InlineCommentLayer.jsx';
 import { Splitter, useResizable } from '../hooks/useResizable.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
@@ -382,34 +389,9 @@ function extractDraftArtifactsFromStream(livePayload, paneMsgs) {
   return drafts;
 }
 
-// 行号对齐只读代码区（大文件下双列单 <pre> 零 DOM 节点爆炸）
-function CodeLinesView({ code }) {
-  const { lineNumbersText, lineCount } = useMemo(() => {
-    const raw = String(code ?? '');
-    const lines = raw.split('\n');
-    const nums = new Array(lines.length);
-    for (let i = 0; i < lines.length; i += 1) {
-      nums[i] = String(i + 1);
-    }
-    return { lineNumbersText: nums.join('\n'), lineCount: lines.length };
-  }, [code]);
-
-  const gutterChars = Math.max(2, String(lineCount).length);
-
-  return (
-    <div className="flex min-w-0 rounded-md border border-canvas-deep bg-canvas-warm/50 font-mono text-[0.8125rem] leading-[1.6] overflow-x-auto">
-      <pre
-        aria-hidden="true"
-        style={{ minWidth: `${gutterChars + 1.5}ch` }}
-        className="shrink-0 select-none text-right px-2.5 py-3 text-ink-faint border-r border-canvas-deep/70 bg-canvas-warm/70 m-0"
-      >
-        {lineNumbersText}
-      </pre>
-      <pre className="flex-1 min-w-0 px-3 py-3 text-ink m-0 whitespace-pre overflow-x-auto">
-        <code>{code}</code>
-      </pre>
-    </div>
-  );
+// 行号对齐只读代码区（r329b 统一复用 CommentableCodeLines；>4000 行自动降级纯 <pre>）
+function CodeLinesView({ code, ...commentProps }) {
+  return <CommentableCodeLines code={code} variant="artifact" {...commentProps} />;
 }
 
 export function ArtifactsPanel() {
@@ -461,6 +443,13 @@ export function ArtifactsPanel() {
   const effectiveProjectHash = activeSession?.projectHash || null;
   const effectiveProjectPath = activeSession?.projectPath || '';
   const sessionKey = effectiveSid && effectiveProjectHash ? `${effectiveProjectHash}::${effectiveSid}` : '';
+
+  const inlineComments = useInlineComments({
+    scope: 'artifact',
+    sessionId: effectiveSid,
+    activeSession,
+    isLocked,
+  });
 
   // 找到当前生效会话对应的窗格消息（严格校验归属 paneMessagesSid）
   const activePaneMessages = useMemo(() => {
@@ -1721,6 +1710,10 @@ export function ArtifactsPanel() {
     && (activeVersions.length >= 2 || versionDetail?.diffFromPrev || isPatchOnly),
   );
   const fileDir = activeArtifact?.filePath ? parentDirOfPath(activeArtifact.filePath) : effectiveProjectPath;
+  const artifactDisplayPath = activeArtifact?.filePath
+    ? normalizeDisplayPath(activeArtifact.filePath, effectiveProjectPath)
+    : (activeArtifact?.title || '');
+  const artifactCommentTargetId = activeArtifact?.id || artifactDisplayPath;
 
   return (
     <div
@@ -2250,6 +2243,16 @@ export function ArtifactsPanel() {
                 </div>
               )}
 
+              {/* r329b 攒批评论顶部汇总栏 */}
+              <InlineCommentSummaryBar
+                comments={inlineComments.comments}
+                onFillAll={inlineComments.fillAllComments}
+                onClearAll={inlineComments.clearComments}
+                onDeleteComment={inlineComments.deleteComment}
+                filledFlash={inlineComments.filledFlash}
+                fillWarning={inlineComments.fillWarning}
+              />
+
               {/* 主阅读/预览区域（承载侧栏或顶部 TOC + artifact-body-scroll） */}
               <div ref={readingAreaRef} className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
                 {/* Markdown 窄屏顶部受控大纲条（纯 useState 受控折叠） */}
@@ -2392,19 +2395,54 @@ export function ArtifactsPanel() {
                         )}
                       </div>
                     ) : viewMode === 'code' ? (
-                      <CodeLinesView code={displayContent} />
+                      <CodeLinesView
+                        code={displayContent}
+                        filePath={artifactDisplayPath}
+                        displayName={activeArtifact.title}
+                        sourceType="artifact"
+                        targetId={artifactCommentTargetId}
+                        comments={inlineComments.comments}
+                        onAddComment={inlineComments.addComment}
+                        onDirectFill={inlineComments.directFillComment}
+                        onDeleteComment={inlineComments.deleteComment}
+                        fillWarning={inlineComments.fillWarning}
+                      />
                     ) : activeArtifact.renderKind === 'markdown' ? (
                       <div ref={markdownWrapRef} className="min-w-0 pb-6">
-                        <MarkdownRenderer
-                          content={displayContent}
-                          basePath={fileDir}
-                          headingIdPrefix={headingIdPrefix}
-                        />
+                        <SelectionCommentZone
+                          filePath={artifactDisplayPath}
+                          displayName={activeArtifact.title}
+                          sourceType="artifact"
+                          targetId={artifactCommentTargetId}
+                          comments={inlineComments.comments}
+                          onAddComment={inlineComments.addComment}
+                          onDirectFill={inlineComments.directFillComment}
+                          onDeleteComment={inlineComments.deleteComment}
+                          fillWarning={inlineComments.fillWarning}
+                        >
+                          <MarkdownRenderer
+                            content={displayContent}
+                            basePath={fileDir}
+                            headingIdPrefix={headingIdPrefix}
+                          />
+                        </SelectionCommentZone>
                       </div>
                     ) : activeArtifact.renderKind === 'text' ? (
-                      <pre className="whitespace-pre-wrap break-words font-body text-[0.8125rem] leading-relaxed text-ink m-0">
-                        {displayContent}
-                      </pre>
+                      <SelectionCommentZone
+                        filePath={artifactDisplayPath}
+                        displayName={activeArtifact.title}
+                        sourceType="artifact"
+                        targetId={artifactCommentTargetId}
+                        comments={inlineComments.comments}
+                        onAddComment={inlineComments.addComment}
+                        onDirectFill={inlineComments.directFillComment}
+                        onDeleteComment={inlineComments.deleteComment}
+                        fillWarning={inlineComments.fillWarning}
+                      >
+                        <pre className="whitespace-pre-wrap break-words font-body text-[0.8125rem] leading-relaxed text-ink m-0">
+                          {displayContent}
+                        </pre>
+                      </SelectionCommentZone>
                     ) : activeArtifact.renderKind === 'svg' ? (
                       <div className="flex-1 min-h-0 w-full flex flex-col">
                         <StaticSvgPreview code={displayContent} title={activeArtifact.title} />
@@ -2425,7 +2463,18 @@ export function ArtifactsPanel() {
                         />
                       </div>
                     ) : (
-                      <CodeLinesView code={displayContent} />
+                      <CodeLinesView
+                        code={displayContent}
+                        filePath={artifactDisplayPath}
+                        displayName={activeArtifact.title}
+                        sourceType="artifact"
+                        targetId={artifactCommentTargetId}
+                        comments={inlineComments.comments}
+                        onAddComment={inlineComments.addComment}
+                        onDirectFill={inlineComments.directFillComment}
+                        onDeleteComment={inlineComments.deleteComment}
+                        fillWarning={inlineComments.fillWarning}
+                      />
                     )}
                   </div>
                 </div>
