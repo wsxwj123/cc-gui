@@ -2403,25 +2403,49 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState('');
   const [menuOpen, setMenuOpen] = useState(false); // r11-p3-3:⋯ 菜单(开着时操作钮保持可见)
-  useEffect(() => { if (selMode) setRenaming(false); }, [selMode]);
+  const menuBtnRef = useRef(null);
+  const rowRef = useRef(null); // r13-p2-2:⋯ 菜单顶对齐用(菜单顶缘与本行顶缘齐平)
+  // r328d:守卫 Enter 保存 / Escape 取消后卸载前补发的 onBlur，避免 Esc 误保存或 Enter 重复保存
+  const renameSettledRef = useRef(false);
+  useEffect(() => {
+    if (selMode) {
+      renameSettledRef.current = true;
+      setRenaming(false);
+    }
+  }, [selMode]);
   useEffect(() => {
     if (session.sessionId && session.projectHash) {
       completionTracker.rememberProject?.(session.sessionId, session.projectHash);
     }
   }, [session.sessionId, session.projectHash]);
-  const menuBtnRef = useRef(null);
-  const rowRef = useRef(null); // r13-p2-2:⋯ 菜单顶对齐用(菜单顶缘与本行顶缘齐平)
   const hasSubagents = session.subagents?.length > 0;
   const isArchived = !!session.archived;
   const isDraft = !!session.draft || !session.sessionId;
 
   const startRename = (e) => {
     e?.stopPropagation();
-    if (isDraft) return;
+    if (selMode || isDraft) return;
+    renameSettledRef.current = false;
+    setMenuOpen(false);
     setDraft(resolveSessionTitle(session, customTitle, autoTitle).slice(0, 200));
     setRenaming(true);
   };
-  const saveRename = () => { setCustomTitle(session.sessionId, draft); setRenaming(false); };
+  const saveRename = () => {
+    if (renameSettledRef.current) return;
+    renameSettledRef.current = true;
+    setCustomTitle(session.sessionId, draft);
+    setRenaming(false);
+  };
+  const cancelRename = () => {
+    if (renameSettledRef.current) return;
+    renameSettledRef.current = true;
+    setRenaming(false);
+  };
+  const handleRowDoubleClick = (e) => {
+    if (selMode || isDraft) return;
+    if (e.target?.closest?.('button')) return;
+    startRename(e);
+  };
 
   return (
     <div className="relative group">
@@ -2429,13 +2453,15 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
         <div className="px-3 py-3 mb-0.5">
           <input
             autoFocus
+            maxLength={200}
             value={draft}
+            onFocus={(e) => e.currentTarget.select()}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
               if (isImeReactKeydown(e)) return; // 输入法上屏 / 取消候选那一下不是保存或取消(r147 K2)
               if (e.key === 'Enter') { e.preventDefault(); saveRename(); }
               // 取消重命名的 Esc 已被消费,挡住 window 上的会话级监听(生成中单击即停)。
-              else if (e.key === 'Escape') { e.preventDefault(); e.nativeEvent?.stopImmediatePropagation?.(); setRenaming(false); }
+              else if (e.key === 'Escape') { e.preventDefault(); e.nativeEvent?.stopImmediatePropagation?.(); cancelRename(); }
             }}
             onBlur={saveRename}
             placeholder="自定义标题（清空恢复默认）"
@@ -2451,6 +2477,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
           aria-pressed={selMode ? checked : undefined}
           aria-checked={selMode ? checked : undefined}
           onClick={() => (selMode ? onToggleSelect?.(session) : onSelect(session))}
+          onDoubleClick={handleRowDoubleClick}
           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (selMode) onToggleSelect?.(session); else onSelect(session); } }}
           title={sessionRowTooltip({
             projectName: projectLabel,
