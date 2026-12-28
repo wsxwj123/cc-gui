@@ -165,9 +165,12 @@ export function groupFonts(entries, favorites, query) {
 // (dedup), so nothing is listed twice.
 export function buildFontEntries(systemFamilies) {
   const builtinFamilies = new Set(FONT_OPTIONS.map((f) => f.family));
+  const builtinIds = new Set(FONT_OPTIONS.map((f) => f.id.toLowerCase()));
   const builtins = FONT_OPTIONS.map((f) => ({ key: f.id, name: f.name, css: f.css, group: 'builtin' }));
-  const systems = [...new Set(systemFamilies)]
-    .filter((fam) => fam && isSafeFontFamily(fam) && !builtinFamilies.has(fam))
+  const systems = [...new Set(
+    systemFamilies.map((fam) => (typeof fam === 'string' && isSafeFontFamily(fam) ? fam.trim() : '')),
+  )]
+    .filter((fam) => fam && !builtinFamilies.has(fam) && !builtinIds.has(fam.toLowerCase()))
     .sort((a, b) => a.localeCompare(b))
     .map((fam) => ({ key: fam, name: fam, css: readingFontCss(fam), group: 'system' }));
   return [...builtins, ...systems];

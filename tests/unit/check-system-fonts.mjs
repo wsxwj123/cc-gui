@@ -63,12 +63,15 @@ assert.equal(sanitizeReadingFontId('PingFang SC'), 'PingFang SC', '保留合法�
 assert.equal(sanitizeReadingFontId('  Menlo  '), 'Menlo', '合法系统字体去首尾空白');
 
 // ── buildFontEntries:内置全保留 + 系统追加 + 去重 + 排序 ──
-const entries = buildFontEntries(['PingFang SC', 'Menlo', 'Georgia', 'Georgia', 'Times New Roman', 'Songti SC']);
+const entries = buildFontEntries([
+  '  PingFang SC  ', 'Menlo', 'Georgia', 'Georgia', 'Times New Roman', 'Songti SC',
+  'sans', 'newsreader', 'Arial"; color: red', 'Bad\uFEFFFont',
+]);
 const builtins = entries.filter((e) => e.group === 'builtin');
 const systems = entries.filter((e) => e.group === 'system');
 assert.equal(builtins.length, FONT_OPTIONS.length, '内置 5 种全保留');
-// Georgia / Times New Roman 与内置同名 → 系统组去重掉;重复的 Georgia 也去重
-assert.deepEqual(systems.map((e) => e.name), ['Menlo', 'PingFang SC', 'Songti SC'], '系统组去内置重名+去重复+按名排序');
+// Georgia / Times New Roman 与内置同名、sans / newsreader 与预设 id 冲突、注入串与非法空白均过滤;PingFang SC 去首尾空格
+assert.deepEqual(systems.map((e) => e.name), ['Menlo', 'PingFang SC', 'Songti SC'], '系统组去重+过滤预设id/非法值+去首尾空白+排序');
 assert.equal(systems[0].css, '"Menlo", system-ui, sans-serif', '系统条目 css 用族名');
 assert.equal(systems[0].key, 'Menlo', '系统条目 key = 族名');
 

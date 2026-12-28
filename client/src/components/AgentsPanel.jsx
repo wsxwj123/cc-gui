@@ -321,7 +321,7 @@ export function AgentsPanel() {
           列出命令行在当前工作区加载的子代理及来源。个人子代理保存在 <code className="text-ink-muted">~/.claude/agents</code>,可在此编辑、删除;其他来源只能查看。对话过程中 Claude 会按需调用这些 agent 执行子任务。
         </p>
         {agentsNotice && (
-          <div role="status" className="mt-1.5 px-2 py-1 rounded bg-amber-500/10 text-[10px] text-amber-700 font-body leading-snug break-words">
+          <div role="status" className="mt-1.5 px-2 py-1 rounded bg-amber-500/10 text-[10px] text-[var(--cg-warn-ink)] font-body leading-snug break-words">
             {agentsNotice}
           </div>
         )}
@@ -411,8 +411,8 @@ export function AgentsPanel() {
                 </div>
                 <div className="mt-0.5 flex flex-wrap gap-1 text-[9.5px] leading-tight">
                   <span className="px-1 py-px rounded bg-canvas-deep text-ink-faint">{agentSourceLabel(a)}</span>
-                  {a.loaded === false && <span className="px-1 py-px rounded bg-amber-500/15 text-amber-700">命令行未加载</span>}
-                  {a.shadowedBy === 'project' && <span className="px-1 py-px rounded bg-amber-500/15 text-amber-700">已被工作区同名子代理覆盖</span>}
+                  {a.loaded === false && <span className="px-1 py-px rounded bg-amber-500/15 text-[var(--cg-warn-ink)]">命令行未加载</span>}
+                  {a.shadowedBy === 'project' && <span className="px-1 py-px rounded bg-amber-500/15 text-[var(--cg-warn-ink)]">已被工作区同名子代理覆盖</span>}
                 </div>
               </button>
               {!ms.selMode && a.editable && (
@@ -475,7 +475,7 @@ export function AgentsPanel() {
                 </div>
               )}
               {unknownTools.length > 0 && (
-                <div className="px-3 py-1.5 border-b border-canvas-deep bg-amber-500/10 text-[10px] text-amber-700 font-body leading-snug shrink-0">
+                <div className="px-3 py-1.5 border-b border-canvas-deep bg-amber-500/10 text-[10px] text-[var(--cg-warn-ink)] font-body leading-snug shrink-0">
                   以下工具名不在当前 CLI 内置工具集,保存后会被 CLI 静默忽略:<code className="font-mono">{unknownTools.join('、')}</code>。
                   {unknownTools.filter((t) => STALE_TOOL_HINTS[t]).map((t) => `${t} ${STALE_TOOL_HINTS[t]};`).join('')}
                   若为 MCP 工具需写完整前缀 <code className="font-mono">mcp__服务器名__工具名</code>。

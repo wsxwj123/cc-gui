@@ -585,7 +585,7 @@ export function SidebarUpdateControl({
                     )}
 
                     {!canAutoUpdate && !asset && guiHasUpdate && (
-                      <div className="text-[11px] text-amber-700">
+                      <div className="text-[11px] text-[var(--cg-warn-ink)]">
                         没找到当前平台的安装包，请点上方链接手动下载。
                       </div>
                     )}
@@ -643,7 +643,7 @@ export function SidebarUpdateControl({
                   type="button"
                   onClick={startCcUpdateTerminal}
                   disabled={ccBusy || ccRunning}
-                  className="text-[11px] text-amber-800/80 hover:text-amber-900 underline disabled:opacity-50"
+                  className="text-[11px] text-[var(--cg-warn-ink)] opacity-85 hover:opacity-100 underline disabled:opacity-50"
                 >
                   改用终端
                 </button>
