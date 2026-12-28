@@ -47,7 +47,8 @@
       "../node_modules",
       "../package.json",
       "../vendor/cua-driver",
-      "../vendor/bundled-runtime"
+      "../vendor/bundled-runtime",
+      "../vendor/managed-browser.lock.json"
     ],
     "macOS": {
       "files": {

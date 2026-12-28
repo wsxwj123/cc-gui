@@ -446,6 +446,13 @@ await check('9. R3 安全收口：全链路敏感子树脱敏（>64元素/select
   assert.ok(!winFocusPs.includes('\\"'), 'PowerShell 脚本禁止在双引号内使用 \\" 转义');
   assert.ok(winFocusPs.includes("'[DllImport(\"user32.dll\")]"), 'PowerShell MemberDefinition 必须用单引号包裹');
   assert.ok(winFocusPs.includes('[CguiMb.WinFocus]::SetForegroundWindow'), '须使用独立命名空间类调用 SetForegroundWindow');
+
+  // 9h) 装机包体守卫：tauri.conf.json bundle.resources 必须包含 ../vendor/managed-browser.lock.json
+  const tauriConf = JSON.parse(fs.readFileSync(path.resolve('src-tauri', 'tauri.conf.json'), 'utf8'));
+  assert.ok(
+    Array.isArray(tauriConf?.bundle?.resources) && tauriConf.bundle.resources.includes('../vendor/managed-browser.lock.json'),
+    'src-tauri/tauri.conf.json bundle.resources 必须包含 ../vendor/managed-browser.lock.json 防止装机版 ENOENT',
+  );
 });
 
 console.log(`\ncheck-r331b-managed-browser: ${pass} passed, ${fail} failed`);
