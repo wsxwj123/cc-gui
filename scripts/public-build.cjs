@@ -95,6 +95,7 @@ function run(command, args, extraEnv = {}) {
 }
 
 function verifyNestedCuaDriver(appPath) {
+  const codesignBin = existsSync('/usr/bin/codesign') ? '/usr/bin/codesign' : 'codesign';
   const vendorDriver = path.join(root, 'vendor', 'cua-driver', 'CuaDriver.app');
   const nestDriver = path.join(appPath, 'Contents', 'Resources', '_up_', 'vendor', 'cua-driver', 'CuaDriver.app');
   if (!existsSync(vendorDriver) && !existsSync(nestDriver)) return 0;
@@ -102,20 +103,24 @@ function verifyNestedCuaDriver(appPath) {
     console.error('[public-build] 缺少嵌套 CuaDriver.app');
     return 1;
   }
-  const verifyNest = spawnSync('codesign', ['--verify', '--deep', '--strict', nestDriver], { encoding: 'utf8' });
+  const verifyNest = spawnSync(codesignBin, ['--verify', '--deep', '--strict', nestDriver], { encoding: 'utf8' });
   if (verifyNest.error || verifyNest.status !== 0) {
     console.error('[public-build] 嵌套 CuaDriver.app 签名校验失败:', verifyNest.stderr || verifyNest.error?.message);
     return 1;
   }
-  const infoRes = spawnSync('codesign', ['-dv', '--verbose=4', nestDriver], { encoding: 'utf8' });
+  const infoRes = spawnSync(codesignBin, ['-dv', '--verbose=4', nestDriver], { encoding: 'utf8' });
+  if (infoRes.error || infoRes.status !== 0) {
+    console.error('[public-build] 读取嵌套 CuaDriver.app 签名信息失败:', infoRes.stderr || infoRes.error?.message);
+    return 1;
+  }
   const signText = `${infoRes.stdout || ''}\n${infoRes.stderr || ''}`;
   if (!signText.includes('TeamIdentifier=YCK386LBJ7') || !/Authority=Developer ID Application: .*Cua AI, Inc\. \(YCK386LBJ7\)/.test(signText)) {
     console.error('[public-build] 嵌套 CuaDriver.app 签名身份不匹配（须保留 Cua AI, Inc. / YCK386LBJ7）');
     return 1;
   }
   if (existsSync(vendorDriver)) {
-    const vEnt = spawnSync('codesign', ['-d', '--entitlements', ':-', vendorDriver], { encoding: 'utf8' });
-    const nEnt = spawnSync('codesign', ['-d', '--entitlements', ':-', nestDriver], { encoding: 'utf8' });
+    const vEnt = spawnSync(codesignBin, ['-d', '--entitlements', ':-', vendorDriver], { encoding: 'utf8' });
+    const nEnt = spawnSync(codesignBin, ['-d', '--entitlements', ':-', nestDriver], { encoding: 'utf8' });
     if (vEnt.error || vEnt.status !== 0 || nEnt.error || nEnt.status !== 0) {
       console.error('[public-build] 读取 CuaDriver.app entitlements 失败');
       return 1;
@@ -130,9 +135,10 @@ function verifyNestedCuaDriver(appPath) {
 
 function verifyMacBundleAfterBuild() {
   if (process.platform !== 'darwin') return 0;
+  const codesignBin = existsSync('/usr/bin/codesign') ? '/usr/bin/codesign' : 'codesign';
   const appPath = path.join(root, 'src-tauri', 'target', 'release', 'bundle', 'macos', 'CC-GUI.app');
   if (!existsSync(appPath)) return 0;
-  const codesignCheck = run('codesign', ['--verify', '--deep', '--strict', appPath]);
+  const codesignCheck = run(codesignBin, ['--verify', '--deep', '--strict', appPath]);
   if (codesignCheck !== 0) return codesignCheck;
   const driverCheck = verifyNestedCuaDriver(appPath);
   if (driverCheck !== 0) return driverCheck;

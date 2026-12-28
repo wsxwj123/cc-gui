@@ -652,7 +652,10 @@ fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
 }
 
 fn strip_verbatim_str(s: &str) -> String {
-    if s.len() >= 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+    if s.as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
         return format!(r"\\{}", &s[8..]);
     }
     if let Some(rest) = s.strip_prefix(r"\\?\") {
@@ -1069,7 +1072,10 @@ fn verify_bundled_path_chain(
     let raw_anchor_str = anchor.to_string_lossy();
     if is_windows
         && (raw_anchor_str.starts_with(r"\\.\")
-            || (raw_anchor_str.len() >= 8 && raw_anchor_str[..8].eq_ignore_ascii_case(r"\\?\UNC\")))
+            || raw_anchor_str
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|b| b.eq_ignore_ascii_case(br"\\?\UNC\")))
     {
         return Err("unsafe verbatim device/UNC anchor path".to_string());
     }
@@ -2596,5 +2602,56 @@ mod bundled_runtime_tests {
         assert!(!is_node_missing_for_dialog(true, false, true));
         // 两者均在但服务未监听 -> 非缺 Node
         assert!(!is_node_missing_for_dialog(true, false, false));
+    }
+
+    #[test]
+    fn utf8_paths_and_lowercase_unc_do_not_panic() {
+        assert_eq!(super::strip_verbatim_str("/Users/张伟/app"), "/Users/张伟/app");
+        assert_eq!(super::strip_verbatim_str(r"D:\软件\CC-GUI"), r"D:\软件\CC-GUI");
+        assert_eq!(
+            super::strip_verbatim_str(r"\\?\unc\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        // 不存在的中文路径锚点应返回 Err 而非 UTF-8 切片 panic
+        let err = verify_bundled_path_chain(
+            std::path::Path::new("/Users/张伟/不存在的目录"),
+            &["bin", "node"],
+            false,
+            true,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn rejects_partial_marker_missing_and_oversized_manifest() {
+        let root = make_tmp("manifest-guard");
+        let rt_dir = root.join("_up_").join("vendor").join("bundled-runtime");
+        let bin_dir = rt_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let node_name = if cfg!(target_os = "windows") { "node.exe" } else { "node" };
+        let fake_node = bin_dir.join(node_name);
+        fs::write(&fake_node, "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // a) 缺失 manifest.json
+        let res_missing = resolve_bundled_runtime_in(&root, &[&["_up_", "vendor", "bundled-runtime"]]);
+        assert!(matches!(res_missing, Err(Some(f)) if f.reason == "validation_failed"));
+
+        // b) manifest.json 超过 1 MiB
+        fs::write(rt_dir.join("manifest.json"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        let res_huge = resolve_bundled_runtime_in(&root, &[&["_up_", "vendor", "bundled-runtime"]]);
+        assert!(matches!(res_huge, Err(Some(f)) if f.reason == "validation_failed" && f.detail.contains("1 MiB")));
+
+        // c) 合法 manifest.json 但存在 .partial 标记
+        fs::write(rt_dir.join("manifest.json"), "{}").unwrap();
+        fs::write(rt_dir.join(".partial"), "{}").unwrap();
+        let res_partial = resolve_bundled_runtime_in(&root, &[&["_up_", "vendor", "bundled-runtime"]]);
+        assert!(matches!(res_partial, Err(Some(f)) if f.reason == "validation_failed" && f.detail.contains(".partial")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

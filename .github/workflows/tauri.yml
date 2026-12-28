@@ -111,7 +111,12 @@ jobs:
             echo "$NEST_SIGN" | grep -q 'TeamIdentifier=YCK386LBJ7'
             echo "$NEST_SIGN" | grep -Eq 'Authority=Developer ID Application: .*Cua AI, Inc\. \(YCK386LBJ7\)'
             if [ -d "$VENDOR_DRIVER" ]; then
-              diff -u <(codesign -d --entitlements :- "$VENDOR_DRIVER" 2>/dev/null || true) <(codesign -d --entitlements :- "$NEST_DRIVER" 2>/dev/null || true)
+              ENT_V=$(mktemp)
+              ENT_N=$(mktemp)
+              codesign -d --entitlements :- "$VENDOR_DRIVER" > "$ENT_V"
+              codesign -d --entitlements :- "$NEST_DRIVER" > "$ENT_N"
+              diff -u "$ENT_V" "$ENT_N"
+              rm -f "$ENT_V" "$ENT_N"
             fi
           fi
           BUNDLED_RT="$APP/Contents/Resources/_up_/vendor/bundled-runtime"

@@ -51,7 +51,7 @@ export async function runRewindProbe({ sessionId, cwd, env, claudePath, forkAtUu
     resumeSessionAt: forkAtUuid,
     ...(dropsTurnUuid ? { resumeDropsTurn: dropsTurnUuid } : {}),
     ...(cwd ? { cwd } : {}),
-    env: { ...(env || cleanChildEnv()), ...PROBE_QUIET_ENV }, // 复制一份再加,不改调用方传入的对象
+    env: { ...(env || cleanChildEnv({ workspaceCwd: cwd })), ...PROBE_QUIET_ENV }, // 复制一份再加,不改调用方传入的对象
     ...(claudePath ? { pathToClaudeCodeExecutable: claudePath } : {}),
     // 有意不加载任何设置文件:不触发用户的钩子、插件与 MCP(校验进程只为让命令行载入并校验会话);代价是设置里的
     // 联网开关不生效,由上面的 PROBE_QUIET_ENV 补上。

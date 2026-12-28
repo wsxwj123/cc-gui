@@ -519,14 +519,15 @@ export function resolveBundledTool(name, opts = {}) {
 
   if (name === 'node' || name === 'npm' || name === 'npx') {
     const nodeCheck = validateSingleBundledTool(info, 'node', { ...opts, platform });
+    if (!nodeCheck?.ok) return null;
     const fb = isBundledNodeFallbackActive({
       env,
       execPath,
-      bundledNodePath: nodeCheck?.ok ? nodeCheck.path : null,
+      bundledNodePath: nodeCheck.path,
       platform,
     });
     if (fb.active) return null;
-    if (name === 'node') return nodeCheck?.ok ? nodeCheck : null;
+    if (name === 'node') return nodeCheck;
   }
 
   const res = validateSingleBundledTool(info, name, { ...opts, platform });
@@ -750,12 +751,14 @@ export function applyBundledToolchainEnv(env, {
   });
 
   const bundledNodeCheck = validateSingleBundledTool(info, 'node', { platform, lstatFn, realpathFn, readlinkFn });
-  const fb = isBundledNodeFallbackActive({
-    env: runtimeEnv,
-    execPath,
-    bundledNodePath: bundledNodeCheck?.ok ? bundledNodeCheck.path : null,
-    platform,
-  });
+  const fb = bundledNodeCheck?.ok
+    ? isBundledNodeFallbackActive({
+      env: runtimeEnv,
+      execPath,
+      bundledNodePath: bundledNodeCheck.path,
+      platform,
+    })
+    : { active: info.available, reason: info.reason || 'validation_failed' };
 
   const orderedRaw = [];
   if (fb.active && typeof execPath === 'string' && execPath) {

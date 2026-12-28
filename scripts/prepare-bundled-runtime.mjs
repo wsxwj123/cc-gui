@@ -1409,21 +1409,27 @@ export function extract7zSfxSafely(archivePath, destDir, tool, {
       encoding: 'utf8',
       timeout: EXTRACT_TIMEOUT_MS,
       windowsHide: true,
+      maxBuffer: 64 * 1024 * 1024,
     },
   );
   if (extRes.error || extRes.status !== 0) {
     throw new FatalContractError(`7z 解压失败: ${extRes.error?.message || extRes.stderr}`);
   }
-  // 解压后硬链接白名单转实体拷贝并复核无越界符号链
+  // 先复核无越界符号链，再做硬链接白名单普通文件实体拷贝
+  checkNoEscapingSymlinks(destDir, fs.realpathSync(destDir));
   for (const h of validator.hardlinks) {
     const dst = path.join(destDir, ...h.normPath.split('/'));
     const src = path.join(destDir, ...h.linkname.split('/'));
-    if (fs.existsSync(src)) {
-      fs.rmSync(dst, { force: true });
-      fs.copyFileSync(src, dst);
+    let srcSt;
+    try { srcSt = fs.lstatSync(src); } catch {
+      throw new FatalContractError(`7z 硬链接源不存在: ${h.linkname}`);
     }
+    if (srcSt.isSymbolicLink() || !srcSt.isFile()) {
+      throw new FatalContractError(`7z 硬链接源必须是普通文件且非符号链: ${h.linkname}`);
+    }
+    fs.rmSync(dst, { force: true });
+    fs.copyFileSync(src, dst);
   }
-  checkNoEscapingSymlinks(destDir, fs.realpathSync(destDir));
   const actualTotal = sumDirBytes(destDir);
   if (actualTotal > tool.maxExtractedBytes) {
     throw new FatalContractError(`7z 解压实际总字节超出 maxExtractedBytes 上限 (${actualTotal} > ${tool.maxExtractedBytes})`);
@@ -1488,16 +1494,17 @@ function detectBinaryArch(filePath) {
       // 区分 Java .class 与 Mach-O FAT：nfat_arch 须在 1..32 范围内并校验各 slice cputype
       const nfat = buf.readUInt32BE(4);
       if (nfat > 0 && nfat <= 32) {
-        const arches = [];
+        const archSet = new Set();
         for (let i = 0; i < nfat; i += 1) {
           const sliceOff = 8 + i * 20;
           const fatArch = Buffer.alloc(4);
           const got = fs.readSync(fd, fatArch, 0, 4, sliceOff);
           if (got !== 4) return { kind: 'other' };
           const cpu = fatArch.readUInt32BE(0);
-          if (cpu === 0x0100000c) arches.push('arm64');
-          else if (cpu === 0x01000007) arches.push('x64');
+          if (cpu === 0x0100000c) archSet.add('arm64');
+          else if (cpu === 0x01000007) archSet.add('x64');
         }
+        const arches = [...archSet];
         if (arches.length > 0) return { kind: 'macho', arch: arches.length > 1 ? 'universal' : arches[0], arches };
       }
       return { kind: 'other' };
