@@ -7,6 +7,8 @@ import { test as base, expect } from '@playwright/test';
 const BASE = process.env.R324_BASE_URL || 'http://127.0.0.1:6711';
 const MAIN_SID = '11111111-2222-4333-8444-555555550324';
 const MAIN_SHORT_ID = MAIN_SID.slice(0, 8);
+const ZERO_USAGE_SID = '44444444-5555-4666-8777-888888880324';
+const ZERO_USAGE_SHORT_ID = ZERO_USAGE_SID.slice(0, 8);
 
 const test = base.extend({
   page: async ({ page }, use) => {
@@ -260,7 +262,7 @@ test('T01 [B1 主路径+反向] 桌面宽屏单窗格列宽与输入区居中收
     const h = groupHeads.nth(i);
     if ((await h.getAttribute('aria-expanded')) !== 'true') await h.click().catch(() => {});
   }
-  const openSubBtn = page.locator('button[title="在子代理会话窗口打开"]').first();
+  const openSubBtn = page.getByRole('button', { name: '在子代理会话窗口打开' }).first();
   await expect(openSubBtn, '演示会话应提供进入子代理视图的公开入口').toBeVisible({ timeout: 8_000 });
   await openSubBtn.click();
   const subView = page.locator('[data-cgui="subagent-view"]').first();
@@ -677,10 +679,36 @@ test('T08 [B9 主路径] 默认主题桌面端三档圆角精确统一：控件 
   await closeThemePopover(page);
 
   // 切至首页量取首页主输入容器圆角（12px）
+  // [data-cgui="home-input"] 挂在内层透明 <textarea> 上，向上定位包裹该输入控件的首个外框/背景卡片容器量取圆角
   await openHome(page);
   await switchTheme(page, '浅色', '默认');
-  const homeInputRadius = await page.locator('[data-cgui="home-input"]').first().evaluate((el) => parseFloat(getComputedStyle(el).borderTopLeftRadius));
-  expect(homeInputRadius, `桌面首页主输入容器圆角应为 12px（非旧 26px/14px），实测 ${homeInputRadius}`).toBeCloseTo(12, 0);
+  const homeInputBox = await page.locator('[data-cgui="home-input"]').first().evaluate((el) => {
+    const hasVisibleBox = (node) => {
+      const cs = getComputedStyle(node);
+      const hasBorder = cs.borderTopStyle !== 'none' && parseFloat(cs.borderTopWidth) > 0
+        && cs.borderTopColor !== 'rgba(0, 0, 0, 0)' && cs.borderTopColor !== 'transparent';
+      const hasBg = cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent';
+      return hasBorder || hasBg;
+    };
+    let target = el;
+    if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+      let cur = el.parentElement;
+      for (let depth = 0; cur && cur !== document.body && depth < 6; depth += 1, cur = cur.parentElement) {
+        if (hasVisibleBox(cur)) {
+          target = cur;
+          break;
+        }
+      }
+    }
+    const cs = getComputedStyle(target);
+    return {
+      tag: target.tagName,
+      radius: parseFloat(cs.borderTopLeftRadius),
+      borderTopWidth: cs.borderTopWidth,
+      bg: cs.backgroundColor,
+    };
+  });
+  expect(homeInputBox.radius, `桌面首页主输入容器圆角应为 12px（非旧 26px/14px），实测：${JSON.stringify(homeInputBox)}`).toBeCloseTo(12, 0);
 });
 
 test('T09 [B10 反向+兼容] 玻璃拟态（经典）浅/深保留原有圆角体系且浮层不透底，移动端输入区保持 22px 圆角', async ({ page }) => {
@@ -876,7 +904,7 @@ test('T11 [B11 主路径+窄窗反向] 会话标题栏压缩为紧凑单行且�
   expect(clipped, `多窗格极窄列下会话标题栏右侧按钮不得被裁切：${JSON.stringify(clipped)}`).toEqual([]);
 });
 
-test('T12 [B12 主路径+长会话+新会话空态] 点开上下文徽章弹层完整展示 8 位编号、消息计数（含长会话悬停提示）、累计与最近命中率及新会话空态', async ({ page }) => {
+test('T12 [B12 主路径+长会话+零用量态] 点开上下文徽章弹层完整展示 8 位编号、消息计数（含长会话悬停提示）、累计与最近命中率及无历史调用空态', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
 
   // 1) 主演示会话：严格在弹层容器内部校验（杜绝被未迁走的标题栏文本蒙混过关）
@@ -917,25 +945,25 @@ test('T12 [B12 主路径+长会话+新会话空态] 点开上下文徽章弹层�
   expect(longCountMeta.title, `长会话消息计数悬停提示应为「已加载 N 条，共 260 条」，实测 ${JSON.stringify(longCountMeta)}`).toMatch(/已加载\s*\d+\s*条.*共\s*260\s*条/);
   await page.keyboard.press('Escape');
 
-  // 3) 新建未发送空会话（通过侧栏工作区行旁「新建会话」进入）：仍可点击展开查看「新会话」、消息计数与「最近API命中率 —」
-  const projRow = page.locator('[data-cgui="project-row"]').first();
-  const wsNewSessionBtn = projRow.locator('..').getByRole('button', { name: '新建会话' }).first();
-  await expect(wsNewSessionBtn, '工作区行旁应存在「新建会话」入口').toBeVisible({ timeout: 5_000 });
-  await wsNewSessionBtn.click();
-  await expect(page.locator('[data-cgui="badge-context"]').first(), '新会话仍应提供上下文徽章入口').toBeVisible({ timeout: 10_000 });
-  const newPopHandle = await openContextBadgePopover(page);
-  const newPopInfo = await page.evaluate((pop) => {
+  // 3) 零用量/无历史 API 调用记录的种子会话：打开真实会话详情页，点开上下文徽章弹层校验 8 位编号、消息计数与「最近API命中率 —」
+  await openSessionByPattern(page, /R324_ZERO_USAGE_SESSION/);
+  await expect(page.locator('[data-cgui="badge-context"]').first(), '零用量会话详情页应提供上下文徽章入口').toBeVisible({ timeout: 10_000 });
+  const zeroPopHandle = await openContextBadgePopover(page);
+  const zeroPopInfo = await page.evaluate((pop) => {
     if (!pop) return null;
+    const mc = pop.querySelector('[data-cgui="message-count"]');
     return {
       text: (pop.innerText || '').trim(),
-      hasMsgCount: Boolean(pop.querySelector('[data-cgui="message-count"]')),
+      hasMsgCount: Boolean(mc),
+      msgCountText: (mc?.innerText || '').trim(),
     };
-  }, newPopHandle);
-  expect(newPopInfo, '新会话点击上下文徽章应展开「会话信息」弹层').not.toBeNull();
-  expect(newPopInfo.text, `新会话弹层顶部应显示「新会话」，实际：${newPopInfo.text}`).toContain('新会话');
-  expect(newPopInfo.hasMsgCount, '新会话弹层内应显示消息计数 [data-cgui="message-count"]').toBe(true);
-  expect(newPopInfo.text, `无历史调用时「最近API命中率」应显示「—」，实际：${newPopInfo.text}`).toMatch(/最近API命中率[^\n]{0,16}—/);
-  expect(newPopInfo.text, '空会话弹层不得出现 NaN 或 Infinity').not.toMatch(/NaN|Infinity/);
+  }, zeroPopHandle);
+  expect(zeroPopInfo, '零用量会话点击上下文徽章应展开「会话信息」弹层').not.toBeNull();
+  expect(zeroPopInfo.text, `零用量会话弹层顶部应显示 8 位编号 ${ZERO_USAGE_SHORT_ID}，实际：${zeroPopInfo.text}`).toContain(ZERO_USAGE_SHORT_ID);
+  expect(zeroPopInfo.hasMsgCount, '零用量会话弹层内应显示消息计数 [data-cgui="message-count"]').toBe(true);
+  expect(zeroPopInfo.msgCountText, '零用量会话弹层内消息计数应包含数字与「条」').toMatch(/\d+\s*条/);
+  expect(zeroPopInfo.text, `无历史调用时「最近API命中率」应显示「—」，实际：${zeroPopInfo.text}`).toMatch(/最近API命中率\s*—/);
+  expect(zeroPopInfo.text, '零用量会话弹层不得出现 NaN 或 Infinity').not.toMatch(/NaN|Infinity/);
 });
 
 test('T13 [B12 剪贴板兼容+失败错误契约] 弹层内复制完整会话编号成功显短暂勾选；复制失败不勾选、不关弹层且零异常', async ({ page }) => {

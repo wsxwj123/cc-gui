@@ -78,7 +78,7 @@ export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 mkdir -p "$HOME_DIR/.claude/projects" "$HOME_DIR/.claude/agents" "$HOME_DIR/.claude-gui" "$WS_DIR" "$RUN_DIR" "$OUT_BASE"
 : > "$PIDFILE"
 
-# 写入隔离夹具：主演示会话（含回合工具卡/子代理/单条纯文本回复/代码块/用量）、长会话（260 条）、异常用量会话
+# 写入隔离夹具：主演示会话（含回合工具卡/子代理/单条纯文本回复/代码块/用量）、长会话（260 条）、异常用量会话、零用量会话
 node - "$WORKTREE" "$HOME_DIR" "$WS_DIR" <<'JS'
 const fs = require('node:fs');
 const path = require('node:path');
@@ -364,6 +364,41 @@ const mkBase = (sid) => ({
         stop_reason: 'end_turn',
         content: [{ type: 'text', text: 'R324_BAD_USAGE_REPLY 这条回复带有非法负用量字段。' }],
         usage: { input_tokens: -500, output_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+      },
+    },
+  ];
+  fs.writeFileSync(path.join(pDir, `${sid}.jsonl`), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+}
+
+// 4) 零用量/无历史 API 调用记录会话（3 行，assistant 无 usage）：用于验证真实会话详情页上下文徽章弹层中最近API命中率为 —
+{
+  const sid = '44444444-5555-4666-8777-888888880324';
+  const base = mkBase(sid);
+  const t0 = now - 1_200_000;
+  const lines = [
+    { type: 'summary', summary: 'R324_ZERO_USAGE_SESSION 零用量会话信息弹层验收', leafUuid: 'zero-a-1' },
+    {
+      ...base,
+      parentUuid: null,
+      type: 'user',
+      isMeta: false,
+      uuid: 'zero-u-1',
+      timestamp: new Date(t0 + 1000).toISOString(),
+      message: { role: 'user', content: 'R324_ZERO_USAGE_SESSION 无历史 API 用量调用验收' },
+    },
+    {
+      ...base,
+      parentUuid: 'zero-u-1',
+      type: 'assistant',
+      uuid: 'zero-a-1',
+      timestamp: new Date(t0 + 2000).toISOString(),
+      message: {
+        id: 'msg_zero_1',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-opus-4-6',
+        stop_reason: 'end_turn',
+        content: [{ type: 'text', text: 'R324_ZERO_USAGE_REPLY 这条回复不含 usage 字段，用于验证无历史调用时最近API命中率显示破折号。' }],
       },
     },
   ];
