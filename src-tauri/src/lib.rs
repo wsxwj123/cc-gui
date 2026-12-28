@@ -543,6 +543,124 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
+// r324/P2-1: 冷启动初始窗口背景色常量，与默认主题画布（#FAFAFB / #161619）一致。
+const INITIAL_BG_LIGHT: tauri::window::Color = tauri::window::Color(250, 250, 251, 255);
+const INITIAL_BG_DARK: tauri::window::Color = tauri::window::Color(22, 22, 25, 255);
+
+/// 根据系统暗色状态返回建窗初始背景色，确保冷启动与 macOS WKWebView `underPageBackgroundColor` 一次到位。
+pub fn initial_window_background_color(is_dark: bool) -> tauri::window::Color {
+    if is_dark {
+        INITIAL_BG_DARK
+    } else {
+        INITIAL_BG_LIGHT
+    }
+}
+
+/// 建窗前非阻塞探测系统当前是否处于深色外观（零子进程、零第三方依赖；探测失败安全回落浅色 false）。
+#[cfg(target_os = "macos")]
+pub fn detect_initial_system_dark() -> bool {
+    use std::ffi::c_void;
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFPreferencesAnyApplication: CFStringRef;
+        fn CFStringCreateWithBytes(
+            alloc: CFTypeRef,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> CFStringRef;
+        fn CFPreferencesCopyAppValue(
+            key: CFStringRef,
+            application_id: CFStringRef,
+        ) -> CFTypeRef;
+        fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> u8;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    unsafe {
+        let key_bytes = b"AppleInterfaceStyle";
+        let key = CFStringCreateWithBytes(
+            std::ptr::null(),
+            key_bytes.as_ptr(),
+            key_bytes.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        );
+        if key.is_null() {
+            return false;
+        }
+        let val = CFPreferencesCopyAppValue(key, kCFPreferencesAnyApplication);
+        CFRelease(key);
+        if val.is_null() {
+            return false;
+        }
+        let dark_bytes = b"Dark";
+        let dark_str = CFStringCreateWithBytes(
+            std::ptr::null(),
+            dark_bytes.as_ptr(),
+            dark_bytes.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+            0,
+        );
+        let is_dark = !dark_str.is_null() && CFEqual(val, dark_str) != 0;
+        if !dark_str.is_null() {
+            CFRelease(dark_str);
+        }
+        CFRelease(val);
+        is_dark
+    }
+}
+
+/// 建窗前非阻塞探测 Windows 系统应用深色外观（读 `HKCU\...\Personalize\AppsUseLightTheme == 0`）。
+#[cfg(target_os = "windows")]
+pub fn detect_initial_system_dark() -> bool {
+    use std::ffi::c_void;
+    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001_usize as *mut c_void;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: *mut c_void,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let value_name: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    let mut data: u32 = 1;
+    let mut data_size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast::<c_void>(),
+            &mut data_size,
+        )
+    };
+    status == 0 && data == 0
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn detect_initial_system_dark() -> bool {
+    false
+}
+
 // 内置极简启动页:打包进二进制的 data: URL,不依赖后端与磁盘文件。窗口创建即有
 // 内容可见;后端就绪后 navigate 到真实 UI 时整页替换。
 fn splash_url() -> String {
@@ -663,7 +781,7 @@ fn strip_verbatim_str(s: &str) -> String {
 
 #[cfg(test)]
 mod splash_tests {
-    use super::splash_url;
+    use super::{detect_initial_system_dark, initial_window_background_color, splash_url};
     // setup 里对 splash_url().parse() 用了 unwrap:若编码不合法是"启动即崩",
     // 这里锁死 data: URL 必须可被 Url 解析(含中文文案的 percent-encode)。
     #[test]
@@ -672,6 +790,30 @@ mod splash_tests {
         assert!(u.starts_with("data:text/html;charset=utf-8,"));
         let parsed: tauri::Url = u.parse().expect("splash data url must parse");
         assert_eq!(parsed.scheme(), "data");
+        let lower = u.to_ascii_lowercase();
+        assert!(!lower.contains("faf9f5"), "splash_url 不得残留旧暖米底 #faf9f5");
+        assert!(lower.contains("fafafb"), "splash_url 浅色底须为 #FAFAFB");
+        assert!(lower.contains("161619"), "splash_url 深色底须为 #161619");
+    }
+
+    #[test]
+    fn initial_bg_color_matches_system_theme() {
+        assert_eq!(
+            initial_window_background_color(false),
+            tauri::window::Color(250, 250, 251, 255)
+        );
+        assert_eq!(
+            initial_window_background_color(true),
+            tauri::window::Color(22, 22, 25, 255)
+        );
+        // 探测函数在当前宿主机必须无 panic 返回 bool
+        let detected = detect_initial_system_dark();
+        let chosen = initial_window_background_color(detected);
+        assert_eq!(chosen, if detected {
+            tauri::window::Color(22, 22, 25, 255)
+        } else {
+            tauri::window::Color(250, 250, 251, 255)
+        });
     }
 }
 
@@ -1415,6 +1557,10 @@ pub fn run() {
             // 诊断③:窗口创建失败不再经 `?` 静默上抛(最终 expect panic,双击的用户什么都
             // 看不到)。先落日志、再弹原生框说清最可能的原因(Windows 上多为 WebView2
             // Runtime 缺失/损坏),setup 在主线程跑,rfd 同步对话框可直接弹。
+            // r324/P2-1: 建窗前非阻塞探测系统深浅并直接以匹配色建窗（+ visible(false)），
+            // 确保双平台冷启动零闪白、macOS WKWebView underPageBackgroundColor 一次准确到位。
+            let initial_dark = detect_initial_system_dark();
+            let initial_bg = initial_window_background_color(initial_dark);
             let window_builder = WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -1423,11 +1569,12 @@ pub fn run() {
             .title("cc-gui")
             .inner_size(win_w, win_h)
             .min_inner_size(900.0, 600.0)
+            .visible(false)
             // 关闭 Tauri 原生文件拖放:默认启用会在 OS 层吃掉拖放事件,webview 的
             // HTML5 ondrop 永远收不到文件(用户报"输入框拖不进 PDF/图片")。关掉后
             // 交给前端 ChatInput 的 handleDrop(HTML5 drag-drop)处理。
             .disable_drag_drop_handler()
-            .background_color(tauri::window::Color(250, 250, 251, 255))
+            .background_color(initial_bg)
             .center();
             // r274/r275:macOS 原生窗口采用 Overlay 一体化顶栏 + 隐藏标题文字,
             // 消除独立系统标题栏与居中「cc-gui」字样,仅保留左上红黄绿灯悬浮于应用顶栏。
@@ -1468,16 +1615,20 @@ pub fn run() {
                 }
             };
             // W: 恢复上次退出时的窗口大小 / 位置 / 最大化 / 全屏,再做几何兜底
-            // (跨 DPI、屏外、小于最小值都在这时校正)。窗口创建时本身已可见(没有用
-            // .visible(false)),这里只是让恢复 / 兜底赶在 show() 之前,缩短默认几何的可见时间。
+            // (跨 DPI、屏外、小于最小值都在这时校正)。窗口以 visible(false) 创建,
+            // 全部恢复与兜底就绪后再 show(),冷启动零闪白与几何跳变。
             RESTORING_WINDOW_STATE.store(true, std::sync::atomic::Ordering::Relaxed);
             let _ = window.restore_state(window_state_flags());
             sanitize_restored_window(&window);
             RESTORING_WINDOW_STATE.store(false, std::sync::atomic::Ordering::Relaxed);
-            // r324/P2-1: show() 前按当前系统外观对齐深色初始窗口底色（#161619），避免冷启动浅色闪屏
-            if let Ok(tauri::Theme::Dark) = window.theme() {
-                if let Err(e) = window.set_background_color(Some(tauri::window::Color(22, 22, 25, 255))) {
-                    log_startup(&format!("[tauri] set_background_color failed: {e}"));
+            // 若启动极短窗口内系统外观变化导致 window.theme() 与初值不同，show() 前再同步一次
+            if let Ok(actual_theme) = window.theme() {
+                let actual_dark = matches!(actual_theme, tauri::Theme::Dark);
+                if actual_dark != initial_dark {
+                    let synced_bg = initial_window_background_color(actual_dark);
+                    if let Err(e) = window.set_background_color(Some(synced_bg)) {
+                        log_startup(&format!("[tauri] set_background_color failed: {e}"));
+                    }
                 }
             }
             let _ = window.show();

@@ -268,6 +268,7 @@ import {
 } from './components/Icon.jsx';
 import { buildFontEntries, groupFonts, detectFonts, platformCandidates, queryLocalFontFamilies } from './utils/systemFonts.js';
 import { copyText } from './utils/clipboard.js';
+import { resolveNativeWindowTheme, createNativeThemeSyncer } from './utils/nativeTheme.js';
 import { OFFICIAL_LOGIN_HINT, notifyOauthMissing } from './utils/officialAuth.js';
 import { lastUserIndex, locateRiskAnchor, RISK_CONTINUE_PROMPT } from './utils/contentRisk.js';
 import { effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback } from './utils/effortCaps.js';
@@ -732,23 +733,6 @@ function ThemeAppearanceBody() {
   );
 }
 
-// r324/P2-1: 将前端深浅与命名主题映射为 Tauri 原生窗口 Theme（'light' | 'dark' | null），
-// 覆盖全部内置及扩展 THEME_FAMILIES；非法值记告警并回落 null（交还系统跟随）。
-function resolveNativeWindowTheme(themeTone, cguiTheme, families) {
-  if (typeof cguiTheme === 'string' && cguiTheme) {
-    const list = Array.isArray(families) ? families : [];
-    for (const fam of list) {
-      if (fam?.dark?.id && fam.dark.id === cguiTheme) return 'dark';
-      if (fam?.light?.id && fam.light.id === cguiTheme) return 'light';
-    }
-  }
-  if (themeTone === 'light') return 'light';
-  if (themeTone === 'dark') return 'dark';
-  if (themeTone === 'auto') return null;
-  console.warn('[native-theme] unexpected themeTone:', themeTone);
-  return null;
-}
-
 function ThemeToggle() {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
@@ -762,7 +746,7 @@ function ThemeToggle() {
         data-tour="theme-toggle"
         aria-haspopup="dialog"
         aria-expanded={open}
-        className="min-w-7 md:h-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[11px] font-body"
+        className="min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[11px] font-body"
         title="主题与外观">
         <ToneIcon size={13} className="shrink-0" />
         <span className="ctrl-label whitespace-nowrap">主题</span>
@@ -4053,7 +4037,7 @@ function SessionHeaderMore({ children, forceOpenSignal = 0 }) {
       <button
         onClick={() => setOpen((v) => !v)}
         title="更多会话操作（导出 Markdown / Checkpoint 时间线）"
-        className={`w-7 h-7 md:h-7 rounded-control inline-flex items-center justify-center shrink-0 transition-colors ${open ? 'bg-accent-subtle text-accent' : 'text-ink-muted hover:text-ink cg-hover'}`}
+        className={`w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 transition-colors ${open ? 'bg-accent-subtle text-accent' : 'text-ink-muted hover:text-ink cg-hover'}`}
       >
         <MoreHorizontal size={14} />
       </button>
@@ -4156,7 +4140,7 @@ const SessionArtifactsButton = React.memo(function SessionArtifactsButton({
       aria-label={coreCount > 0 ? `会话制品，共 ${coreCount} 项核心制品` : '会话制品'}
       className={compact
         ? 'ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'
-        : 'inline-flex items-center gap-1 md:h-7 h-7 px-2 rounded-control text-[11px] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'}
+        : 'inline-flex items-center gap-1 h-7 px-2 rounded-control text-[11px] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'}
     >
       <Layers size={compact ? 11 : 13} className="shrink-0" />
       <span>制品</span>
@@ -12576,7 +12560,7 @@ ${statsScopeLabel}`;
                 data-testid="pane-close"
                 onClick={() => { closePaneGuarded(tabIndex); }}
                 title="关闭此窗格（不结束会话 / 不杀进程）"
-                className="w-7 h-7 md:h-7 rounded-control inline-flex items-center justify-center shrink-0 transition-colors text-ink-muted hover:text-ink cg-hover"
+                className="w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 transition-colors text-ink-muted hover:text-ink cg-hover"
               >
                 <X size={14} />
               </button>
@@ -13590,10 +13574,18 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canonicalKey, contextCacheRevision]);
 
-  useEffect(() => () => {
-    cancelRequest();
-    clearTimeout(justDoneTimer.current);
-    clearTimeout(hashCopyTimerRef.current);
+  const mountedRef = useRef(true);
+  const activeSidRef = useRef(info?.sessionId || sessionId || null);
+  activeSidRef.current = info?.sessionId || sessionId || null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelRequest();
+      clearTimeout(justDoneTimer.current);
+      clearTimeout(hashCopyTimerRef.current);
+    };
   }, [cancelRequest]);
 
   useEffect(() => {
@@ -13607,10 +13599,12 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
     if (!targetSid) return;
     try {
       const ok = await copyText(targetSid);
-      if (!ok) return;
+      if (!ok || !mountedRef.current || activeSidRef.current !== targetSid) return;
       clearTimeout(hashCopyTimerRef.current);
       setCopiedHash(true);
-      hashCopyTimerRef.current = setTimeout(() => setCopiedHash(false), 1500);
+      hashCopyTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) setCopiedHash(false);
+      }, 1500);
     } catch {
       // 复制失败不置勾选、不关弹层、不抛未捕获异常
     }
@@ -13971,7 +13965,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
     <span ref={wrapRef} className="inline-flex shrink-0">
       <button
         onClick={toggle}
-        className={`md:h-7 h-7 text-[10px] font-mono whitespace-nowrap px-2 rounded-control transition-colors cursor-pointer inline-flex items-center gap-1 ${tone}`}
+        className={`md:h-7 max-md:py-0.5 text-[10px] font-mono whitespace-nowrap px-2 rounded-control transition-colors cursor-pointer inline-flex items-center gap-1 ${tone}`}
         title={(contextPct > 100
           ? `当前模型上下文窗口为 ${winLabel}，该会话已使用约 ${fmtTok(contextTokens)} —— 下一条消息发送将超出窗口，可能触发压缩或被上游拒绝。可切换更大窗口的模型，或手动 /compact 压缩。\n`
           : '') + (info?.bareAliasWindowUnknown
@@ -16946,8 +16940,7 @@ export default function App() {
   const cguiTheme = useStore((s) => s.cguiTheme);
   const themeTone = useStore((s) => s.themeTone);
   const extraThemeFamilies = useStore((s) => s.extraThemeFamilies);
-  const nativeThemeSyncSeqRef = useRef(0);
-  const lastSyncedNativeThemeRef = useRef(undefined);
+  const nativeThemeSyncerRef = useRef(null);
   useEffect(() => {
     try {
       if (cguiTheme) document.documentElement.setAttribute('data-cgui-theme', cguiTheme);
@@ -16956,24 +16949,21 @@ export default function App() {
   }, [cguiTheme]);
 
   // r324/P2-1: 前端深浅与命名主题切换同步原生 Tauri 窗口外观（Windows 标题栏 / macOS 外观），
-  // 带显式白名单映射、去重与单调递增序号防乱序覆盖；纯浏览器环境静默跳过零报错。
+  // 走串行合并同步器防止快切并发乱序覆盖；双态家族 auto 严格返回 null 交还系统跟随；纯浏览器静默跳过。
   useEffect(() => {
     if (!isTauri()) return;
+    if (!nativeThemeSyncerRef.current) {
+      nativeThemeSyncerRef.current = createNativeThemeSyncer({
+        applyTheme: async (theme) => {
+          const { getCurrentWindow } = await import('@tauri-apps/api/window');
+          await getCurrentWindow().setTheme(theme);
+        },
+        onError: (err) => console.warn('[native-theme] setTheme failed', err),
+      });
+    }
     const allFams = [...THEME_FAMILIES, ...(Array.isArray(extraThemeFamilies) ? extraThemeFamilies : [])];
     const next = resolveNativeWindowTheme(themeTone, cguiTheme, allFams);
-    if (next === lastSyncedNativeThemeRef.current) return;
-    const seq = ++nativeThemeSyncSeqRef.current;
-    import('@tauri-apps/api/window')
-      .then(async ({ getCurrentWindow }) => {
-        if (seq !== nativeThemeSyncSeqRef.current) return;
-        await getCurrentWindow().setTheme(next);
-        if (seq !== nativeThemeSyncSeqRef.current) return;
-        lastSyncedNativeThemeRef.current = next;
-      })
-      .catch((err) => {
-        if (seq !== nativeThemeSyncSeqRef.current) return;
-        console.warn('[native-theme] setTheme failed', err);
-      });
+    void nativeThemeSyncerRef.current.sync(next);
   }, [themeTone, cguiTheme, extraThemeFamilies]);
 
   // Resync remote-control locks on mount. The `remoteControlled` map lives in
@@ -17211,7 +17201,9 @@ export default function App() {
 
     const syncDisplaced = () => {
       const bar = document.querySelector('[data-cgui="topbar"]');
-      if (html.getAttribute('data-cgui-mac-overlay') !== '1') {
+      const macChromeActive = html.getAttribute('data-cgui-mac-overlay') === '1'
+        || html.getAttribute('data-cgui-mac-shell') === '1';
+      if (!macChromeActive) {
         teardownOverlayObservers();
         if (bar) bar.removeAttribute('data-cgui-topbar-displaced');
         return;

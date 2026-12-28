@@ -201,7 +201,7 @@ function SidebarViewMenu() {
         onClick={() => setOpen((v) => !v)}
         aria-label="排序与分组及筛选"
         title="排序、分组与筛选"
-        className={`cgui-atomic-btn md:h-7 h-7 px-1.5 rounded-control border border-transparent text-[10px] font-body flex items-center gap-1 transition-colors shrink-0 ${
+        className={`cgui-atomic-btn h-7 px-1.5 rounded-control border border-transparent text-[10px] font-body flex items-center gap-1 transition-colors shrink-0 ${
           activeCount > 0
             ? 'bg-accent-subtle text-accent'
             : (open ? 'bg-[var(--cg-hover)] text-ink' : 'bg-transparent text-ink-muted hover:text-ink cg-hover')
@@ -2090,7 +2090,7 @@ export function UnifiedSidebar() {
               aria-pressed={ms.selMode}
               aria-label={ms.selMode ? '退出批量删除' : '批量删除会话'}
               title={ms.selMode ? '退出批量删除' : '批量删除会话'}
-              className={`cgui-atomic-btn md:h-7 h-7 px-1.5 rounded-control border border-transparent text-[10px] font-body flex items-center gap-1 transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+              className={`cgui-atomic-btn h-7 px-1.5 rounded-control border border-transparent text-[10px] font-body flex items-center gap-1 transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
                 ms.selMode
                   ? 'bg-accent-subtle text-accent'
                   : 'bg-transparent text-ink-muted hover:text-ink cg-hover'
@@ -2106,7 +2106,7 @@ export function UnifiedSidebar() {
               aria-pressed={showWorktreeProjects}
               aria-label={showWorktreeProjects ? '隐藏 Worktree 项目' : '显示 Worktree 项目'}
               title={showWorktreeProjects ? '隐藏 Worktree 工作区' : '显示 Worktree 工作区'}
-              className={`cgui-atomic-btn md:h-7 h-7 px-1.5 rounded-control border border-transparent text-[10px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+              className={`cgui-atomic-btn h-7 px-1.5 rounded-control border border-transparent text-[10px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
                 showWorktreeProjects
                   ? 'bg-accent-subtle text-accent'
                   : 'bg-transparent text-ink-muted hover:text-ink cg-hover'
@@ -2120,7 +2120,7 @@ export function UnifiedSidebar() {
               data-cgui="add-project-btn"
               data-tour="add-project"
               aria-label="添加工作区"
-              className="cgui-atomic-btn md:h-7 h-7 px-1.5 rounded-control border border-transparent bg-transparent text-[10px] font-body text-ink-muted hover:text-ink cg-hover flex items-center gap-1 transition-colors shrink-0"
+              className="cgui-atomic-btn h-7 px-1.5 rounded-control border border-transparent bg-transparent text-[10px] font-body text-ink-muted hover:text-ink cg-hover flex items-center gap-1 transition-colors shrink-0"
               title="添加工作区（系统文件选择器）"
             >
               <Plus size={11} className="shrink-0" />
