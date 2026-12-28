@@ -1281,14 +1281,14 @@ defCase('A16', '反向与安全', '压缩包安全攻击防护（400 OFFICE_UNSA
     400, 'OFFICE_UNSAFE_ARCHIVE', '多分卷',
   );
 
-  // 3) 路径穿越、反斜杠、绝对路径、符号链属性、重复条目名（含大小写碰撞）、屏蔽本地头 bit3、本地头与中央目录不一致
+  // 3) 路径穿越、反斜杠、绝对路径、符号链属性、重复条目名（含大小写碰撞）、屏蔽本地头 bit13、本地头与中央目录不一致
   const unsafeCases = [
     ['路径穿越', [...baseMin, { name: '../evil.xml', data: 'x' }]],
     ['反斜杠路径', [...baseMin, { name: 'word\\evil.xml', data: 'x' }]],
     ['绝对路径', [...baseMin, { name: '/etc/passwd', data: 'x' }]],
     ['Unix符号链条目', [...baseMin, { name: 'word/link.xml', data: '/etc/hosts', externalAttr: (0o120777 << 16) }]],
     ['大小写重复碰撞', [...baseMin, { name: 'word/Document.xml', data: '<w:document/>' }]],
-    ['bit3屏蔽本地头', [{ ...baseMin[0], flags: 0x0808 }, baseMin[1], baseMin[2]]],
+    ['bit13屏蔽本地头', [{ ...baseMin[0], flags: 0x2800 }, baseMin[1], baseMin[2]]],
     ['本地头与中央目录不一致', [{ ...baseMin[0], localNameOverride: 'word/other.xml' }, baseMin[1], baseMin[2]]],
   ];
   for (const [label, entries] of unsafeCases) {
