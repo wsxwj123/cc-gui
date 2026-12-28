@@ -14,9 +14,11 @@ import { inferResourcesRoot } from '../../server/utils/resources-root.js';
 import {
   atomicSwapDir,
   collectManagedFiles,
+  extract7zSfxSafely,
   extractTarBufferSafely,
   extractZipSafely,
   parsePaxRecords,
+  runPostSignSmokeTests,
   verifyBinaryArch,
 } from '../../scripts/prepare-bundled-runtime.mjs';
 import {
@@ -100,6 +102,15 @@ function withTmp(tag, fn) {
   const ymlFull = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'tauri.yml'), 'utf8');
   assert.ok(ymlFull.includes('Verify macOS bundle and runtime'), 'M8: tauri.yml 须含 macOS 打包后只读验核步骤');
   assert.ok(ymlFull.includes('set -euo pipefail'), 'M8: DMG/验核步骤须设 set -euo pipefail');
+
+  // R2 静态守卫
+  const chatSrc = fs.readFileSync(path.join(ROOT, 'server', 'routes', 'chat.js'), 'utf8');
+  assert.ok(chatSrc.includes('cleanChildEnv({ workspaceCwd: workingDir })'), 'R2: chat.js 主聊天入口须传 workspaceCwd');
+  assert.ok(chatSrc.includes('cleanChildEnv({ workspaceCwd: slot?.cwd || null })'), 'R2: chat.js 2179 须透传 slot.cwd');
+  const childEnvSrc = fs.readFileSync(path.join(ROOT, 'server', 'utils', 'child-env.js'), 'utf8');
+  assert.ok(/CLAUDE_CODE_\/i/.test(childEnvSrc) && /CLAUDE_AGENT_\/i/.test(childEnvSrc), 'R2: child-env.js 须大小写不敏感剥离宿主键');
+  assert.ok(prepSrc.includes('/usr/bin/codesign'), 'R2: signMacBinaries 须使用 /usr/bin/codesign');
+  assert.ok(pubSrc.includes('vEnt.status !== 0') && pubSrc.includes('nEnt.status !== 0'), 'R2: public-build 须检查 codesign entitlements 退出码');
 
   const plist = fs.readFileSync(path.join(ROOT, 'src-tauri', 'entitlements-node.plist'), 'utf8');
   const keys = [...plist.matchAll(/<key>([^<]+)<\/key>/g)].map((m) => m[1]).sort();
@@ -568,8 +579,12 @@ withTmp('m4-alias-and-diag', (tmp) => {
   assert.equal(diagInvalidFb.tools.node.status, 'fallback_system', 'M4: 清单无效但已回退系统 Node 时须报 fallback_system');
   assert.equal(diagInvalidFb.tools.node.reason, 'spawn_error');
 
-  // Windows CLAUDE_CODE_GIT_BASH_PATH 大小写变体清理
-  const winEnv = { PATH: 'C:\\Windows\\System32', claude_code_git_bash_path: 'C:\\Old\\bash.exe' };
+  // Windows CLAUDE_CODE_GIT_BASH_PATH 与 NoDefaultCurrentDirectoryInExePath 大小写变体无条件清理
+  const winEnv = {
+    PATH: 'C:\\Windows\\System32',
+    claude_code_git_bash_path: 'C:\\Old\\bash.exe',
+    nodefaultcurrentdirectoryinexepath: '0',
+  };
   applyBundledToolchainEnv(winEnv, {
     platform: 'win32',
     resourcesDir: 'C:\\NoSuchResources',
@@ -578,6 +593,150 @@ withTmp('m4-alias-and-diag', (tmp) => {
   });
   assert.deepEqual(Object.keys(winEnv).filter((k) => k.toLowerCase() === 'claude_code_git_bash_path'), ['CLAUDE_CODE_GIT_BASH_PATH']);
   assert.equal(winEnv.CLAUDE_CODE_GIT_BASH_PATH, 'D:\\User\\bash.exe');
+  assert.deepEqual(Object.keys(winEnv).filter((k) => k.toLowerCase() === 'nodefaultcurrentdirectoryinexepath'), ['NoDefaultCurrentDirectoryInExePath']);
+  assert.equal(winEnv.NoDefaultCurrentDirectoryInExePath, '1');
+
+  // settingsEnv 为空且无内置 bash 时也须无条件清掉宿主残留小写 claude_code_git_bash_path
+  const winEnvClear = { PATH: 'C:\\Windows\\System32', claude_code_git_bash_path: 'C:\\Stale\\bash.exe' };
+  applyBundledToolchainEnv(winEnvClear, {
+    platform: 'win32',
+    resourcesDir: 'C:\\NoSuchResources',
+    settingsEnv: {},
+    lstatFn: () => null,
+  });
+  assert.equal(Object.keys(winEnvClear).some((k) => k.toLowerCase() === 'claude_code_git_bash_path'), false);
+});
+
+// ── 6. R2 回归单测 ───────────────────────────────────────────────────────────
+// [R2-1] extract7zSfxSafely 缺少独立分隔行 / 0 条目时立即 fail-closed，严禁执行 7z x
+withTmp('r2-7z-sep', (tmp) => {
+  const calls = [];
+  const fakeSpawn = (_bin, args) => {
+    calls.push(args[0]);
+    return { status: 0, stdout: 'Path = some----------file.txt\n', stderr: '' };
+  };
+  assert.throws(
+    () => extract7zSfxSafely(path.join(tmp, 'a.7z.exe'), tmp, { maxEntries: 10, maxExtractedBytes: 1024 }, { sevenZipPath: 'C:\\7z.exe', spawnSyncFn: fakeSpawn }),
+    /分隔线/,
+    'R2: 缺独立分隔行必须拒收',
+  );
+  assert.deepEqual(calls, ['l'], 'R2: 缺分隔线绝不得执行 7z x');
+
+  calls.length = 0;
+  const fakeEmpty = (_bin, args) => {
+    calls.push(args[0]);
+    return { status: 0, stdout: '----------\n\n', stderr: '' };
+  };
+  assert.throws(
+    () => extract7zSfxSafely(path.join(tmp, 'a.7z.exe'), tmp, { maxEntries: 10, maxExtractedBytes: 1024 }, { sevenZipPath: 'C:\\7z.exe', spawnSyncFn: fakeEmpty }),
+    /任何有效条目/,
+    'R2: 0 条目必须拒收',
+  );
+  assert.deepEqual(calls, ['l'], 'R2: 0 条目绝不得执行 7z x');
+});
+
+// [R2-2] runPostSignSmokeTests 必须将 stageDir/bin 前置到 PATH 首位（bin/npm 命中 stageDir/bin/node）
+if (process.platform !== 'win32') {
+  withTmp('r2-smoke-path', (tmp) => {
+    const stage = path.join(tmp, 'stage');
+    fs.mkdirSync(path.join(stage, 'bin'), { recursive: true });
+    const marker = path.join(tmp, 'hit-node.txt');
+    fs.writeFileSync(path.join(stage, 'bin', 'node'), `#!/bin/sh\necho STAGE_NODE > "${marker}"\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(stage, 'bin', 'npm'), '#!/usr/bin/env node\n', { mode: 0o755 });
+    runPostSignSmokeTests(
+      stage,
+      { node: { name: 'node', requiredFiles: ['bin/node', 'bin/npm'] } },
+      `${process.platform}-${process.arch}`,
+    );
+    assert.equal(fs.readFileSync(marker, 'utf8').trim(), 'STAGE_NODE', 'R2: 签后烟测须优先命中 stageDir/bin/node');
+  });
+}
+
+// [R2-6a] .tar.xz 正向流式解压成功用例
+if (process.platform === 'darwin') {
+  await withTmpAsync('r2-tarxz-ok', async (tmp) => {
+    const src = path.join(tmp, 'src');
+    fs.mkdirSync(path.join(src, 'bin'), { recursive: true });
+    fs.mkdirSync(path.join(src, 'licenses'), { recursive: true });
+    const payload = Buffer.from('#!/bin/sh\necho rg-ok\n', 'utf8');
+    fs.writeFileSync(path.join(src, 'bin', 'rg'), payload, { mode: 0o755 });
+    fs.writeFileSync(path.join(src, 'licenses', 'rg-LICENSE'), 'MIT\n');
+    const arch = path.join(tmp, 'rg.tar.xz');
+    execFileSync('/usr/bin/tar', ['-cJf', arch, '-C', src, 'bin/rg', 'licenses/rg-LICENSE']);
+    const lf = path.join(tmp, 'lock.json');
+    fs.writeFileSync(lf, JSON.stringify({
+      version: 1,
+      targets: {
+        [`${process.platform}-${process.arch}`]: {
+          rg: {
+            version: '1.0.0', license: 'MIT', url: 'https://127.0.0.1:1/rg.tar.xz',
+            mirrors: [], sha256: sha256(fs.readFileSync(arch)), archiveType: 'tar.xz',
+            maxBytes: 1024 * 1024, maxExtractedBytes: 1024 * 1024, maxEntries: 20,
+            requiredFiles: ['bin/rg', 'licenses/rg-LICENSE'], emulated: false,
+          },
+        },
+      },
+    }));
+    const outDir = path.join(tmp, 'out');
+    const res = spawnSync(process.execPath, [
+      path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'),
+      '--offline', '--lock-file', lf, '--cache-dir', tmp, '--out-dir', outDir,
+    ], { encoding: 'utf8' });
+    assert.equal(res.status, 0, `R2: .tar.xz 正向解压应成功: ${res.stdout}\n${res.stderr}`);
+    assert.deepEqual(fs.readFileSync(path.join(outDir, 'bin', 'rg')), payload);
+    assert.equal(fs.existsSync(path.join(outDir, 'licenses', 'THIRD_PARTY_RUNTIME_NOTICES.md')), true);
+  });
+}
+
+// [R2-6b] TAR 恰停在 512B 边界缺 EOF 块与空流均须拒收
+await withTmpAsync('r2-tar-no-eof', async (tmp) => {
+  await assert.rejects(
+    () => extractTarBufferSafely(Readable.from([]), tmp, { maxExtractedBytes: 1024, maxEntries: 10 }),
+    /EOF|截断/,
+    'R2: 空 TAR 流必须拒收',
+  );
+  const hdr = Buffer.alloc(512, 0);
+  hdr.write('bin/a', 0, 'utf8');
+  hdr.write('0000755\0', 100, 'ascii');
+  hdr.write('00000000000\0', 124, 'ascii');
+  hdr.write('0', 156, 'ascii');
+  hdr.write('ustar\0', 257, 'ascii');
+  await assert.rejects(
+    () => extractTarBufferSafely(Readable.from([hdr]), tmp, { maxExtractedBytes: 1024, maxEntries: 10 }),
+    /EOF|截断/,
+    'R2: 恰停在 512B 边界缺 EOF 块必须拒收',
+  );
+});
+
+// [R2-6c] ZIP 末条越界与 compSize=0 && method=8 拒收
+await withTmpAsync('r2-zip-bounds', async (tmp) => {
+  // 中央目录声明 extraLen 越出 cd.length
+  const cdh = Buffer.alloc(46);
+  cdh.writeUInt32LE(0x02014b50, 0);
+  cdh.writeUInt16LE(1, 28); // nameLen=1
+  cdh.writeUInt16LE(100, 30); // extraLen 越界
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8); eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cdh.length, 12); eocd.writeUInt32LE(0, 16);
+  const badCd = path.join(tmp, 'bad-cd.zip');
+  fs.writeFileSync(badCd, Buffer.concat([cdh, eocd]));
+  await assert.rejects(() => extractZipSafely(badCd, tmp, { maxExtractedBytes: 1024, maxEntries: 10 }), /越界/);
+
+  // compSize=0 && method=8
+  const nb = Buffer.from('a.txt', 'utf8');
+  const lfh = Buffer.alloc(30);
+  lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(8, 8); lfh.writeUInt16LE(nb.length, 26);
+  const cd2 = Buffer.alloc(46);
+  cd2.writeUInt32LE(0x02014b50, 0); cd2.writeUInt16LE(8, 10); cd2.writeUInt32LE(0, 20);
+  cd2.writeUInt16LE(nb.length, 28); cd2.writeUInt32LE(0, 42);
+  const eocd2 = Buffer.alloc(22);
+  eocd2.writeUInt32LE(0x06054b50, 0);
+  eocd2.writeUInt16LE(1, 8); eocd2.writeUInt16LE(1, 10);
+  eocd2.writeUInt32LE(cd2.length + nb.length, 12); eocd2.writeUInt32LE(lfh.length + nb.length, 16);
+  const badDeflate = path.join(tmp, 'bad-deflate0.zip');
+  fs.writeFileSync(badDeflate, Buffer.concat([lfh, nb, cd2, nb, eocd2]));
+  await assert.rejects(() => extractZipSafely(badDeflate, tmp, { maxExtractedBytes: 1024, maxEntries: 10 }), /压缩长度非法/);
 });
 
 console.log('PASS check-r326-bundled-runtime');
