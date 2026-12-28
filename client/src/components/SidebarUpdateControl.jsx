@@ -1048,11 +1048,11 @@ function UpdatePopoverPanel({
     return { runningCount, pendingCount, total };
   }, [runningSessionIds, runningCwds, pendingPermissions]);
 
-  // r325b E.2: 存量显式更新渠道单飞自动复位（委托 updateStore 单飞，卸载后跳过过期 setState）
+  // r325b E.2: 存量显式更新渠道单飞自动复位（委托 updateStore 单飞，卸载或过期请求跳过 setState）
   const ensureAutoChannelAligned = useCallback(async ({ force = false, afterSwitch = false } = {}) => {
     const seq = ++alignSeqRef.current;
     const res = await useUpdateStore.getState().ensureCcAutoChannelAligned({ force, afterSwitch });
-    if (mountedRef.current && seq === alignSeqRef.current) {
+    if (mountedRef.current && seq === alignSeqRef.current && !res?.stale) {
       setChannelResetError(res?.ok ? '' : (res?.error || '历史更新渠道恢复跟随失败，请先重试'));
     }
     return res;
@@ -1221,8 +1221,23 @@ function UpdatePopoverPanel({
 
   const handleStartCcUpdate = async () => {
     const aligned = await ensureAutoChannelAligned();
-    if (!aligned.ok) return;
+    if (!aligned?.ok) return;
+    if (aligned.reset) {
+      await checkCcUpdate({ withInstalls: false });
+      const latest = useUpdateStore.getState();
+      if (latest.ccCheckStatus === 'err' || latest.ccInfo?.error || !latest.ccInfo?.hasUpdate) {
+        return;
+      }
+    }
     await startCcUpdate();
+  };
+
+  const handlePauseOverride = async () => {
+    await pauseCcOverride();
+    const aligned = await ensureAutoChannelAligned({ afterSwitch: true });
+    if (aligned?.ok && aligned.reset) {
+      await checkCcUpdate();
+    }
   };
 
   const handleStartCcUpdateTerminal = async () => {
@@ -1365,7 +1380,7 @@ function UpdatePopoverPanel({
           doUpdateTerminal={handleStartCcUpdateTerminal}
           doInstall={handleInstall}
           switchActive={handleSwitchActive}
-          pauseOverride={pauseCcOverride}
+          pauseOverride={handlePauseOverride}
           clickMethod={clickMethod}
           onActivateManaged={handleActivateManaged}
           uninstallManagedCli={uninstallManagedCli}

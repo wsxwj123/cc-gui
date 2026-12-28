@@ -157,6 +157,55 @@ check('5. computeAtomicTopbarState 多组宽阶梯退化（sys -> left -> model�
   );
 });
 
+check('5b. computeAtomicTopbarState 无 left 组（单窗格会话态 text.left=0, icon.left=0）阶梯退化与滞回边界', () => {
+  const widths = {
+    text: { left: 0, model: 280, sys: 180 }, // allText = 460
+    icon: { left: 0, model: 110, sys: 80 },  // sysIcon = 360
+  };
+  const h = 12;
+
+  // 460 放得下全图文
+  assert.deepEqual(
+    computeAtomicTopbarState({ availWidth: 460, widths, prevState: { left: false, model: false, sys: false }, hysteresis: h }),
+    { left: false, model: false, sys: false },
+  );
+
+  // 459 -> sys 退化，left 恒为 false
+  const s1 = computeAtomicTopbarState({ availWidth: 459, widths, prevState: { left: false, model: false, sys: false }, hysteresis: h });
+  assert.deepEqual(s1, { left: false, model: false, sys: true });
+
+  // 滞回带内 471 (< 460 + 12) 保持 sys 退化
+  assert.deepEqual(
+    computeAtomicTopbarState({ availWidth: 471, widths, prevState: s1, hysteresis: h }),
+    { left: false, model: false, sys: true },
+  );
+  // 472 (>= 460 + 12) 恢复全图文
+  assert.deepEqual(
+    computeAtomicTopbarState({ availWidth: 472, widths, prevState: s1, hysteresis: h }),
+    { left: false, model: false, sys: false },
+  );
+
+  // 降到 359 (< 360) -> sys + model 退化，left 仍恒为 false
+  const s2 = computeAtomicTopbarState({ availWidth: 359, widths, prevState: s1, hysteresis: h });
+  assert.deepEqual(s2, { left: false, model: true, sys: true });
+
+  // model 滞回带内 371 (< 360 + 12) 保持 model 退化
+  assert.deepEqual(
+    computeAtomicTopbarState({ availWidth: 371, widths, prevState: s2, hysteresis: h }),
+    { left: false, model: true, sys: true },
+  );
+  // 拉宽到 372 (>= 360 + 12) -> model 恢复，sys 保持退化，left 恒为 false
+  assert.deepEqual(
+    computeAtomicTopbarState({ availWidth: 372, widths, prevState: s2, hysteresis: h }),
+    { left: false, model: false, sys: true },
+  );
+  // 从旧残留 left:true 状态恢复大屏 -> 全部归 false，绝不卡死
+  assert.deepEqual(
+    computeAtomicTopbarState({ availWidth: 600, widths, prevState: { left: true, model: true, sys: true }, hysteresis: h }),
+    { left: false, model: false, sys: false },
+  );
+});
+
 check('6. r275 Phase 2: macOS Tauri 原生全屏态动态同步 data-cgui-mac-overlay 与 CSS 78px 安全区避让', () => {
   const app = read('client/src/App.jsx');
   const css = read('client/src/index.css');

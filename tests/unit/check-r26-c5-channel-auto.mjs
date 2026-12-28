@@ -90,6 +90,8 @@ try {
   assert.match(uc, /handleStartCcUpdateTerminal/, 'C5(r325b): 改用终端路径须接入自动复位');
   assert.match(uc, /handleSwitchActive/, 'C5(r325b): 明细列表/手动路径切换须接入自动复位');
   assert.match(uc, /handleInstall/, 'C5(r325b): 未安装态安装按钮须接入自动复位');
+  assert.match(uc, /handlePauseOverride/, 'C5(r325b): pauseOverride 须接入自动复位');
+  assert.match(uc, /checkCcUpdate\(\{ withInstalls: false \}\)/, 'C5(r325b): 复位后启动更新前须先刷新 ccInfo');
   assert.match(uc, /cli-channel-reset-error/, 'C5(r325b): 复位失败须在 CLI 卡片顶部展示错误横幅');
   assert.match(uc, /cli-channel-reset-retry-btn/, 'C5(r325b): 复位失败须提供「重试恢复跟随」按钮');
   assert.match(uc, /重试恢复跟随/, 'C5(r325b): 重试按钮文案在位');
@@ -139,13 +141,16 @@ try {
     assert.match(putFail.error || '', /disk full/, 'C5-dyn: PUT 500 透出服务端失败原因');
     assert.equal(useUpdateStore.getState().ccChannelExplicit, 'npm', 'C5-dyn: PUT 500 后显式渠道保持 npm 以便重试');
 
-    // 5c: force: true 不复用旧非 force 在飞 Promise，且恢复 200 后成功清除并返回 reset: true
+    // 5c: force: true 不复用旧非 force 在飞 Promise；慢旧 GET #1 返回 200 { explicit: 'npm' } 晚于
+    //     force: true 的 GET #2 + PUT null 到达后，必须丢弃旧写入、保持 ccChannelExplicit === null 且总 PUT === 1
     useUpdateStore.getState().resetForTests();
     let releaseSlowGet;
     let getCount = 0;
+    let putCount = 0;
     setUpdateStoreAdapters({
       fetch: async (_url, init) => {
         if (init?.method === 'PUT') {
+          putCount += 1;
           return {
             ok: true,
             status: 200,
@@ -155,7 +160,11 @@ try {
         getCount += 1;
         if (getCount === 1) {
           await new Promise((r) => { releaseSlowGet = r; });
-          return { ok: false, status: 500, json: async () => ({}) };
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ channel: 'npm', explicit: 'npm' }),
+          };
         }
         return {
           ok: true,
@@ -172,7 +181,10 @@ try {
     assert.equal(forcedRes.reset, true, 'C5-dyn: 存在旧显式渠道且成功清零应标记 reset:true');
     assert.equal(useUpdateStore.getState().ccChannelExplicit, null, 'C5-dyn: 复位后 ccChannelExplicit 归 null');
     releaseSlowGet();
-    await slowNonForce;
+    const slowRes = await slowNonForce;
+    assert.equal(slowRes.stale, true, 'C5-dyn: 晚到的慢旧 GET #1 应标记 stale 并早退');
+    assert.equal(useUpdateStore.getState().ccChannelExplicit, null, 'C5-dyn: 慢旧 GET #1 返回 200 不得乱序覆写 ccChannelExplicit');
+    assert.equal(putCount, 1, 'C5-dyn: 慢旧 GET #1 晚到不得误发二次 PUT，总 PUT 次数严格为 1');
   } finally {
     setUpdateStoreAdapters(null);
     useUpdateStore.getState().resetForTests();

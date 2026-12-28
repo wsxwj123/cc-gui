@@ -96,6 +96,8 @@ let _installPollTimer = null;
 let _guiCheckSeq = 0;
 let _ccCheckSeq = 0;
 let _ccInstallsSeq = 0;
+let _ccChannelSeq = 0;
+let _channelAlignSeq = 0;
 
 function dispatchRecheckUpdates() {
   try {
@@ -568,12 +570,15 @@ export const useUpdateStore = create((set, get) => {
     },
 
     loadCcChannel: async () => {
+      const seq = ++_ccChannelSeq;
       try {
         const r = await _adapters.fetch('/api/claude-update-channel');
+        if (seq !== _ccChannelSeq) return { ok: false, stale: true };
         if (!r || ('ok' in r && !r.ok)) {
           return { ok: false, error: `HTTP ${r?.status || 'ERR'}` };
         }
         const d = await r.json();
+        if (seq !== _ccChannelSeq) return { ok: false, stale: true };
         const explicit = d?.explicit ?? null;
         const channel = d?.channel || get().ccChannel;
         set({
@@ -583,11 +588,13 @@ export const useUpdateStore = create((set, get) => {
         });
         return { ok: true, channel, explicit };
       } catch (e) {
+        if (seq !== _ccChannelSeq) return { ok: false, stale: true };
         return { ok: false, error: e?.message || '读取更新渠道失败' };
       }
     },
 
     pickCcChannel: async (ch, opts = {}) => {
+      const seq = ++_ccChannelSeq;
       const prevExplicit = get().ccChannelExplicit;
       set({ ccChannelNote: '' });
       try {
@@ -597,6 +604,7 @@ export const useUpdateStore = create((set, get) => {
           body: JSON.stringify({ channel: ch }),
         });
         const d = await r?.json?.().catch(() => ({})) || {};
+        if (seq !== _ccChannelSeq) return { ok: false, stale: true };
         if (!r || ('ok' in r && !r.ok) || d?.ok === false) {
           set({ ccChannelExplicit: prevExplicit });
           return { ok: false, error: d?.error || `HTTP ${r?.status || 'ERR'}` };
@@ -617,20 +625,26 @@ export const useUpdateStore = create((set, get) => {
         }
         return { ok: true, data: d };
       } catch (e) {
+        if (seq !== _ccChannelSeq) return { ok: false, stale: true };
         set({ ccChannelExplicit: prevExplicit });
         return { ok: false, error: e?.message || '网络错误' };
       }
     },
 
-    // r325b E.2: 存量显式更新渠道单飞自动复位（绝不静默吞 GET/PUT 错；force: true 不复用非 force 旧在飞 Promise）
+    // r325b E.2: 存量显式更新渠道单飞自动复位（绝不静默吞 GET/PUT 错；force: true 不复用非 force 旧在飞 Promise；
+    // 双序列号守卫防止慢旧 GET 200 乱序覆写状态或触发过期二次 PUT）
     ensureCcAutoChannelAligned: async ({ force = false, afterSwitch = false } = {}) => {
       if (_channelAlignFlight.promise && (!force || _channelAlignFlight.force)) {
         return _channelAlignFlight.promise;
       }
+      const alignSeq = ++_channelAlignSeq;
       const run = (async () => {
         let st = get();
         if (!st.ccChannelLoaded || force) {
           const loaded = await get().loadCcChannel();
+          if (loaded?.stale || alignSeq !== _channelAlignSeq) {
+            return { ok: false, reset: false, stale: true };
+          }
           st = get();
           if (!loaded?.ok || !st.ccChannelLoaded) {
             const detail = loaded?.error || '未能读取更新渠道配置';
@@ -640,10 +654,16 @@ export const useUpdateStore = create((set, get) => {
             return { ok: false, reset: false, error: msg };
           }
         }
+        if (alignSeq !== _channelAlignSeq) {
+          return { ok: false, reset: false, stale: true };
+        }
         if (st.ccChannelExplicit === null) {
           return { ok: true, reset: false };
         }
         const res = await get().pickCcChannel(null, { skipRefresh: true });
+        if (res?.stale || alignSeq !== _channelAlignSeq) {
+          return { ok: false, reset: false, stale: true };
+        }
         if (!res?.ok) {
           const detail = res?.error || '未能重置旧更新渠道';
           const msg = afterSwitch
@@ -864,6 +884,8 @@ export const useUpdateStore = create((set, get) => {
       _guiCheckSeq = 0;
       _ccCheckSeq = 0;
       _ccInstallsSeq = 0;
+      _ccChannelSeq = 0;
+      _channelAlignSeq = 0;
       reconnectRef.current = 0;
       if (_installPollTimer) {
         clearInterval(_installPollTimer);

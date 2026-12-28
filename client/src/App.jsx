@@ -12764,7 +12764,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       : <EmptyState tabIndex={tabIndex} />;
   }
   if (loading && tabIndex === 0) {
-    const loadingPortalActive = paneCount === 1 && !mobileChrome && !showAgentView && Boolean(topbarSlotEl);
+    const loadingPortalActive = paneCount === 1 && !mobileChrome && Boolean(topbarSlotEl);
     const loadingParentPath = selectedSession?.projectPath || selectedProject?.path || '';
     const loadingParentName = loadingParentPath ? formatPathShort(loadingParentPath) : '';
     return (
@@ -13194,7 +13194,7 @@ ${statsScopeLabel}`;
               >
                 {subagentParentTitle}
               </button>
-              <span className="text-[0.75rem] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
+              <span className="cgui-breadcrumb-sep text-[0.75rem] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
             </>
           )}
           <div className="min-w-[48px] flex-1">
@@ -18165,6 +18165,8 @@ export default function App() {
 
   // Layout C 顶栏三组协同原子退化（必须在 authLocked / isMobile 早返回之前无条件调用，遵循 React hooks 规则）
   const topbarProviderName = useStore((s) => s.providerName || '');
+  const appLoading = useStore((s) => s.loading);
+  const singlePaneLoading = Boolean(headerPane && appLoading);
   const topbarRef = useRef(null);
   const topLeftRef = useRef(null);
   const topModelRef = useRef(null);
@@ -18179,7 +18181,9 @@ export default function App() {
       headerPaneTitle,
       showTopbarWorkspacePicker,
       Boolean(singleHeaderSlotEl),
+      singlePaneLoading,
       activeViewingAgentId,
+      Boolean(activeViewingAgent),
       topbarProviderName,
       paneCount,
       sidebarCollapsed,
