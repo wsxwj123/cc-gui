@@ -13,7 +13,7 @@ import { isWorkspaceTrusted } from './workspace-trust.js';
 import { resolveClaude, claudeExecSpec } from '../utils/claude-resolver.js';
 import { cleanChildEnv } from '../utils/child-env.js';
 import { ownDir } from '../utils/own-empty-dir.js';
-import { killTreeByPid } from '../utils/process-tree.js';
+import { taskkillExePath } from '../utils/win-cmd.js';
 import { isPlainObject } from '../utils/permission-rule-validate.js';
 
 export const AGENT_SKILL_MAX_BYTES = 256 * 1024; // 256 KB
@@ -1652,10 +1652,17 @@ function resolveDoctorTimeoutMs(env = process.env) {
   return DOCTOR_DEFAULT_TIMEOUT_MS;
 }
 
-function killDoctorTree(pid, platform = process.platform) {
+export function killDoctorTree(pid, platform = process.platform, { spawnFn = spawn, env = process.env } = {}) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return;
   if (platform === 'win32') {
-    killTreeByPid(pid, { platform });
+    try {
+      const killer = spawnFn(taskkillExePath(env), ['/F', '/T', '/PID', String(pid)], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer?.on?.('error', () => {});
+      killer?.unref?.();
+    } catch {}
     return;
   }
   // POSIX: detached:true 启动，向负 pid 进程组发 SIGTERM 并在 150ms 后 SIGKILL 兜底，确保孙进程一并终止
@@ -1849,7 +1856,7 @@ export async function runClaudeDoctor({
 
         const timer = setTimeout(() => {
           timedOut = true;
-          killDoctorTree(child.pid, platform);
+          killDoctorTree(child.pid, platform, { env });
           finish({
             timedOut: true,
             exitCode: null,

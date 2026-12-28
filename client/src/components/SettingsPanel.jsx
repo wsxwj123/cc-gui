@@ -3511,7 +3511,7 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
                 if (isEditingRow) {
                   return (
                     <div key={`${rule}-${idx}`} className="space-y-1 py-1 px-1.5 rounded bg-canvas-warm/60 border border-canvas-deep">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <input
                           data-testid="perm-rule-edit-input"
                           value={editing.value}
@@ -3520,21 +3520,21 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
                             if (e.key === 'Enter' && !isImeReactKeydown(e)) saveEditRule();
                             else if (e.key === 'Escape' && !isImeReactKeydown(e)) cancelEditRule();
                           }}
-                          className="flex-1 bg-canvas border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
+                          className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
                           autoFocus
                         />
                         <button
                           type="button"
                           onClick={saveEditRule}
                           disabled={!editValidation?.valid || busy}
-                          className="px-2 py-1 rounded bg-accent text-on-accent text-[10.5px] disabled:opacity-50"
+                          className="shrink-0 px-2 py-1 rounded bg-accent text-on-accent text-[10.5px] disabled:opacity-50"
                         >
                           保存
                         </button>
                         <button
                           type="button"
                           onClick={cancelEditRule}
-                          className="p-1 rounded hover:bg-canvas-deep text-ink-muted"
+                          className="shrink-0 p-1 rounded hover:bg-canvas-deep text-ink-muted"
                           title="取消"
                           aria-label="取消"
                         >

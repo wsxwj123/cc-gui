@@ -154,7 +154,7 @@ export default function DiagnosticsSection() {
           <Activity size={15} className="text-accent" />
           <div className="text-[13px] font-medium text-ink font-body">配置诊断与连通性</div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {selectedProjectPath && (
             <label className="flex items-center gap-1.5 text-[11px] text-ink-muted font-body select-none cursor-pointer">
               <input
@@ -385,7 +385,7 @@ export default function DiagnosticsSection() {
               </div>
             )}
 
-            <div className="flex items-center gap-2 pt-0.5">
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
               <button
                 type="button"
                 onClick={() => setRawExpanded((v) => !v)}

@@ -21,6 +21,7 @@ import {
   resolveEffectiveConfigDir,
   inspectClaudeConfigDir,
   prepareDoctorChildEnv,
+  killDoctorTree,
   resolveSafeSubdir,
   scanBrokenConfigs,
   validateMarkdownFrontmatter,
@@ -561,6 +562,48 @@ await check('R2 小建议-4：Windows UNC 共享名收口与 maskHomeInMessage w
     maskHomeInMessage('spawn EACCES c:/users/alice/bin/claude', 'C:\\Users\\Alice\\', 'win32'),
     'spawn EACCES ~/bin/claude',
   );
+});
+
+await check('跨平台审查必修-1：win32 下 killDoctorTree 异步调用 taskkillExePath(env) 且 diagnostics.js 不含同步强杀', () => {
+  const calls = [];
+  let unrefCalled = false;
+  let errorEventRegistered = false;
+  const spawnFn = (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    return {
+      on(ev, fn) {
+        if (ev === 'error' && typeof fn === 'function') errorEventRegistered = true;
+      },
+      unref() {
+        unrefCalled = true;
+      },
+    };
+  };
+
+  killDoctorTree(12345, 'win32', { spawnFn, env: { SystemRoot: 'D:\\Win' } });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, 'D:\\Win\\System32\\taskkill.exe');
+  assert.deepEqual(calls[0].args, ['/F', '/T', '/PID', '12345']);
+  assert.equal(calls[0].opts?.stdio, 'ignore');
+  assert.equal(calls[0].opts?.windowsHide, true);
+  assert.equal(unrefCalled, true);
+  assert.equal(errorEventRegistered, true);
+
+  // 非法 pid 不触发调用；spawnFn 同步抛错时安全吞掉
+  killDoctorTree(0, 'win32', { spawnFn, env: { SystemRoot: 'D:\\Win' } });
+  killDoctorTree(-5, 'win32', { spawnFn, env: { SystemRoot: 'D:\\Win' } });
+  assert.equal(calls.length, 1);
+  assert.doesNotThrow(() => {
+    killDoctorTree(12345, 'win32', {
+      spawnFn: () => { throw new Error('boom'); },
+      env: { SystemRoot: 'D:\\Win' },
+    });
+  });
+
+  // 源码静态断言：diagnostics.js 不含 execFileSync 且不导入 killTreeByPid
+  const diagSrc = fs.readFileSync(new URL('../../server/services/diagnostics.js', import.meta.url), 'utf8');
+  assert.equal(diagSrc.includes('execFileSync'), false, 'diagnostics.js 不得包含 execFileSync');
+  assert.equal(diagSrc.includes('killTreeByPid'), false, 'diagnostics.js 不得导入或引用 killTreeByPid');
 });
 
 console.log(failed ? `\ncheck-r321-doctor-and-mcp-arg-rules: ${failed} 项失败` : '\ncheck-r321-doctor-and-mcp-arg-rules: 全部通过');

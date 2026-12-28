@@ -12706,9 +12706,9 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
       {!!selectedSession?.sessionId && !selectedSession?.draft && ((sessionPeerCount >= 2 && !peerConflictDismissed) || externalWriteDetected) && (
         <div
           data-testid="session-conflict-notice"
-          className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md border bg-sky-500/10 border-sky-500/30 text-ink flex items-start gap-2 animate-fade-up"
+          className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md border bg-sky-500/10 border-sky-500/30 text-ink flex flex-wrap items-start gap-2 animate-fade-up"
         >
-          <span className="text-[12px] font-body leading-snug flex-1 text-ink">
+          <span className="text-[12px] font-body leading-snug flex-1 min-w-0 break-words text-ink">
             {sessionPeerCount >= 2 && externalWriteDetected
               ? `当前会话已在 ${sessionPeerCount} 个窗口/设备同时打开，且检测到外部进程更新了会话记录，继续并行发送可能产生冲突。`
               : sessionPeerCount >= 2
@@ -12741,9 +12741,9 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
       {!!selectedSession?.sessionId && !selectedSession?.draft && providerMismatch.mismatch && (
         <div
           data-testid="session-provider-mismatch-notice"
-          className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md border bg-amber-500/10 border-amber-500/30 text-ink flex items-start gap-2 animate-fade-up"
+          className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md border bg-amber-500/10 border-amber-500/30 text-ink flex flex-wrap items-start gap-2 animate-fade-up"
         >
-          <span className="text-[12px] font-body leading-snug flex-1 text-ink">
+          <span className="text-[12px] font-body leading-snug flex-1 min-w-0 break-words text-ink">
             {providerMismatch.reason === 'provider_switched'
               ? `当前 Provider/账号（${providerMismatch.toLabel}）与该会话上次环境（${providerMismatch.fromLabel}）不一致，续接可能导致思维链签名不兼容、模型回退或缓存失效。`
               : `该会话历史模型（${providerMismatch.fromModel}）与当前环境（${providerMismatch.toLabel}）不一致，续接可能导致思维链签名不兼容、模型回退或缓存失效。`}
