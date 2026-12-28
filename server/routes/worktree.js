@@ -60,6 +60,8 @@ export async function allowManagedSiblingOutsideHome(
   const cleanReal = (p) => (platform === 'win32' ? stripWin32LongPrefix(p) : p);
   const strippedInput = platform === 'win32' ? stripWin32LongPrefix(rawPath) : rawPath;
   if (!pathMod.isAbsolute(strippedInput)) return null;
+  // Windows 显式要求盘符绝对路径，拒绝 `\ext\repo-worktrees\wt-1` 驱动器相对根路径
+  if (platform === 'win32' && !/^[A-Za-z]:[\\/]/.test(strippedInput)) return null;
 
   const lexical = platform === 'win32'
     ? pathMod.resolve(strippedInput.replace(/\//g, '\\'))
@@ -155,7 +157,10 @@ export async function allowManagedSiblingOutsideHome(
       return { ok: true, lexical, real: realTarget };
     }
 
-    if (isPathInsideWith(pathMod, canonTarget, normPath(realContainer, platform))) {
+    if (
+      normPath(lexical, platform) === canonTarget
+      && isPathInsideWith(pathMod, canonTarget, normPath(realContainer, platform))
+    ) {
       return { ok: true, lexical, real: canonTarget };
     }
   }

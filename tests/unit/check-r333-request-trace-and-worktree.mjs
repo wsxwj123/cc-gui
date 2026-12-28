@@ -788,3 +788,105 @@ test('r333-R3-3 短 slot.label 备注（main/turn/rate）不误伤标准枚举�
   assert.equal(recErr?.errorSummary.includes('REMARK_BACKUP_ONE'), false, '自由文本 errorSummary 仍须严格脱敏 slot.label');
   assert.equal(recErr?.errorSummary.includes('sk-real-secret-99999999'), false);
 });
+
+test('r333-R4-1 ESC_QUOTED 外层引号截断脱敏 + 60KiB 裸引号 ReDoS 线性压测 (< 20ms)', () => {
+  // 外层 JSON 字符串截断闭合：不泄露 MY_SECRET_123 且保留外层末尾 `"}`
+  const truncatedOuter = '{"error":"{\\"api_key\\":\\"MY_SECRET_123"}';
+  const cleanedOuter = sanitizeSensitiveText(truncatedOuter, []);
+  assert.equal(cleanedOuter.includes('MY_SECRET_123'), false, `外层引号截断态不应泄露明文: ${cleanedOuter}`);
+  assert.ok(cleanedOuter.endsWith('"}'), `不应误吞外层闭合引号和花括号: ${cleanedOuter}`);
+
+  // 60KiB 普通字符 + 裸引号 + 尾部字符 ReDoS 压测（消除 (?:x+)+ 指数回溯）
+  const evilCases = [
+    ['esc-quoted-bare-quote-60k', `{\\"api_key\\":\\"${'a'.repeat(60_000)}"x`],
+    ['scheme-esc-quoted-bare-quote-60k', `Authorization: Bearer \\"${'a'.repeat(60_000)}"x`],
+  ];
+  for (const [name, payload] of evilCases) {
+    const t0 = performance.now();
+    const out = sanitizeSensitiveText(payload, []);
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 20, `R4 ReDoS 压测 [${name}] 耗时应 < 20ms，实际 ${elapsed.toFixed(2)}ms`);
+    assert.equal(out.includes('aaaaaaaaaa'), false, `[${name}] 明文应已脱敏`);
+  }
+});
+
+test('r333-R4-2 URL 编码分隔符紧邻、%22/%27 编码引号、扩展键编码形态、多冒号裸方案与 60KiB 线性压测', () => {
+  const raw = [
+    'foo%0ACookie%3A%20sid%3DMY_COOKIE_999&a=1',
+    'Host%3A%20x%0D%0AAuthorization%3A%20CustomScheme%20MY_SECRET_888&a=1',
+    'msg%20Bearer%20MY_BEARER_SECRET_777&a=1',
+    'https://x.test%3Fapi_key%3D%22ENC_Q_SECRET_666%22&a=1',
+    'https://x.test?api_key=%27ENC_SQ_SECRET_555%27&a=1',
+    'x%0Aclient_secret%3A%20ENC_EXT_CLIENT_SEC_444&b=2',
+    'x%26private_key%3A%20ENC_EXT_PRIV_KEY_333&c=3',
+    'Standalone multi-colon: Bearer a:b:MULTI_COLON_SECRET_222',
+    'Safe word boundary: mycookie%3A%20HARMLESS_WORD_111',
+  ].join('\n');
+
+  const cleaned = sanitizeSensitiveText(raw, []);
+  for (const forbidden of [
+    'MY_COOKIE_999',
+    'MY_SECRET_888',
+    'MY_BEARER_SECRET_777',
+    'ENC_Q_SECRET_666',
+    'ENC_SQ_SECRET_555',
+    'ENC_EXT_CLIENT_SEC_444',
+    'ENC_EXT_PRIV_KEY_333',
+    'MULTI_COLON_SECRET_222',
+  ]) {
+    assert.equal(cleaned.includes(forbidden), false, `R4 URL 编码/多冒号漏脱敏: ${forbidden}\n实际: ${cleaned}`);
+  }
+  assert.ok(cleaned.includes('HARMLESS_WORD_111'), '前缀边界不应误伤单词内部 mycookie');
+
+  // 60KiB 编码分隔符与多冒号线性压测
+  const stressCases = [
+    ['url-enc-20-0a-22-60k', `foo%0AAuthorization%3A${'%20'.repeat(15_000)}%22${'a'.repeat(15_000)}&end=1`],
+    ['url-enc-0a-cookie-60k', `${'foo%0A'.repeat(10_000)}Cookie%3A%20a%3D1`],
+    ['url-enc-query-22-60k', `https://x.test%3Fapi_key%3D%22${'k'.repeat(59_000)}%22&a=1`],
+    ['standalone-multi-colon-60k', `Bearer ${'a:'.repeat(30_000)}end`],
+  ];
+  for (const [name, payload] of stressCases) {
+    const t0 = performance.now();
+    sanitizeSensitiveText(payload, []);
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 20, `R4 压测 [${name}] 耗时应 < 20ms，实际 ${elapsed.toFixed(2)}ms`);
+  }
+});
+
+test('r333-R4-3 allowManagedSiblingOutsideHome 拒 Windows 驱动器相对根路径与缺失叶软链父级重定向', async () => {
+  // Windows 驱动器相对根路径 `\ext\repo-worktrees\wt-1` 须被拒
+  const winDriveRelative = await allowManagedSiblingOutsideHome('\\ext\\repo-worktrees\\wt-1', {
+    mustExist: false,
+    platform: 'win32',
+    home: 'C:\\Users\\demo',
+    checkPathFn: async () => ({ ok: true }),
+    lstatFn: async () => { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; },
+    realpathFn: async (p) => p,
+  });
+  assert.equal(winDriveRelative, null, 'Windows 驱动器相对根路径必须拒绝');
+
+  // 缺失叶路径的父级经外部软链重定向（normPath(lexical) !== canonTarget）须被拒
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'r333-r4-sym-')));
+  try {
+    const fakeHome = path.join(tmp, 'home');
+    const realDisk = path.join(tmp, 'real-disk');
+    const mainRepo = path.join(realDisk, 'myrepo');
+    const wtContainer = path.join(realDisk, 'myrepo-worktrees');
+    const symAliasDisk = path.join(tmp, 'sym-disk');
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(path.join(mainRepo, '.git'), { recursive: true });
+    fs.mkdirSync(wtContainer, { recursive: true });
+    fs.symlinkSync(realDisk, symAliasDisk);
+
+    const viaSymMissing = path.join(symAliasDisk, 'myrepo-worktrees', 'gone-wt');
+    const mockCheckPath = async (p) => ({ ok: path.resolve(p) === path.resolve(mainRepo) });
+    const resSym = await allowManagedSiblingOutsideHome(viaSymMissing, {
+      mustExist: false,
+      home: fakeHome,
+      checkPathFn: mockCheckPath,
+    });
+    assert.equal(resSym, null, '缺失叶路径父级经外部软链重定向时必须拒绝');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

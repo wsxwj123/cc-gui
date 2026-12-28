@@ -81,6 +81,9 @@ export default function WorktreeSessionPopover({
     setNotice('');
     setError('');
     setCommitOpen(false);
+    setSubmittingCommit(false);
+    setMerging(false);
+    setCleaning(false);
     fetchSummary();
     return () => {
       reqSeqRef.current += 1;
@@ -178,7 +181,7 @@ export default function WorktreeSessionPopover({
       if (cwdRef.current !== capturedCwd) return;
       setError(err?.message || '本地提交失败');
     } finally {
-      setSubmittingCommit(false);
+      if (cwdRef.current === capturedCwd) setSubmittingCommit(false);
     }
   };
 
@@ -218,7 +221,7 @@ export default function WorktreeSessionPopover({
       if (cwdRef.current !== capturedCwd) return;
       setError(err?.message || '本地合并失败');
     } finally {
-      setMerging(false);
+      if (cwdRef.current === capturedCwd) setMerging(false);
     }
   };
 
@@ -278,7 +281,7 @@ export default function WorktreeSessionPopover({
       if (cwdRef.current !== capturedCwd) return;
       setError(err?.message || '清理 Worktree 失败');
     } finally {
-      setCleaning(false);
+      if (cwdRef.current === capturedCwd) setCleaning(false);
     }
   };
 

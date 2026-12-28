@@ -49,9 +49,10 @@ const EXT_SECRET_KEY_PATTERN = [
   'signature',
 ].join('|');
 
-// 嵌套转义 JSON 值体（固定 4k 反斜杠 / 3反斜杠+引号 / 1~3反斜杠+非引号非反斜杠，严格线性 O(N) 防 ReDoS，覆盖三反斜杠+非引号形态）
-const ESC_QUOTED_BODY = '(?:[^"\\\\\\r\\n]+|\\\\\\\\\\\\\\\\|\\\\\\\\\\\\"|\\\\{1,3}[^"\\\\\\r\\n])+';
-const ESC_QUOTED_END = '(?:\\\\{1,3}$|\\\\\\\\"|\\\\"|$)';
+// 嵌套转义 JSON 值体（单字符原子无内部量词，固定 4k 反斜杠 / 3反斜杠+引号 / 1~3反斜杠+非引号非反斜杠，严格线性 O(N) 防 ReDoS）
+const ESC_QUOTED_BODY = '(?:[^"\\\\\\r\\n]|\\\\\\\\\\\\\\\\|\\\\\\\\\\\\"|\\\\{1,3}[^"\\\\\\r\\n])+';
+// 尾部允许裸 `"` 零宽止步，既避免外层 JSON 截断态 `{"error":"{\"api_key\":\"MY_SECRET_123"}` 泄露明文，又不吞外层闭合引号
+const ESC_QUOTED_END = '(?:\\\\{1,3}(?="|$)|\\\\\\\\"|\\\\"|(?=")|$)';
 
 // 三形态引号凭据匹配构造器：双引号 / 单引号 / 嵌套转义 JSON 引号（无 4096 长度截断盲区，线性 O(N) 防 ReDoS，尾部兜底截断残片）
 function buildQuotedMatchers(keyPattern) {
@@ -88,10 +89,22 @@ const AUTH_MULTI_PARAM_LINE_RE = /((?:^|[\r\n\s{,;])(?:proxy-)?authorization\s*[
 const URL_EMBEDDED_CREDS_RE = /(https?:\/\/)[^/\s"'@:]+:[^/\s"'@]+@/gi;
 const URL_ENCODED_EMBEDDED_CREDS_RE = /(https?%3A%2F%2F)(?:[^%\s"'@:]|%(?!2[Ff]|3[Aa]|40))+(?:%3A|:)(?:[^%\s"'@]|%(?!2[Ff]|40))+(?:%40|@)/gi;
 const URL_QUERY_SECRET_RE = /([?&](?:key|api[_-]?key|token|access[_-]?token|auth|secret|password|sig|signature)=)[^&\s#"']+/gi;
-const URL_ENCODED_QUERY_SECRET_RE = /((?:%3F|%26|[?&])(?:key|api[_-]?key|token|access[_-]?token|auth|secret|password|sig|signature)%3D)(?:[^%\s&#"']|%(?!(?:26|23|20|0[aAdD]|22|27)))+/gi;
-const URL_ENCODED_COOKIE_RE = /(\b(?:set-)?cookie%3A)(?:[^%\s&#"']|%(?!(?:26|23|0[aAdD])))+/gi;
-const URL_ENCODED_HEADER_SECRET_RE = /(\b(?:(?:proxy-)?authorization|x-api-key|x-goog-api-key|x-auth-token|api[_-]?key|auth[_-]?token|access[_-]?token)%3A(?:%20|\+)*)(?:[A-Za-z][A-Za-z0-9._-]{0,31}(?:%20|\+)+)?(?:[^%\s&#"']|%(?!(?:26|23|0[aAdD]|20[A-Za-z][A-Za-z0-9_.-]{0,31}%3[Aa])))+/gi;
-const URL_ENCODED_SCHEME_RE = /\b(?:Bearer|Basic)(?:%20|\+)+(?:%(?!(?:26|23|20|0[aAdD]))[0-9A-Fa-f]{2}|[A-Za-z0-9._~+/=-]){6,}/gi;
+// 放开编码引号 %22/%27 包裹值，停在真实查询/行分隔符（&/#/%26/%23/%20/%0A/%0D）
+const URL_ENCODED_QUERY_SECRET_RE = /((?:%3F|%26|[?&])(?:key|api[_-]?key|token|access[_-]?token|auth|secret|password|sig|signature)(?:%3D|=))(?:[^%\s&#"']|%(?!(?:26|23|20|0[aAdD])))+/gi;
+// 显式边界前缀（行首、非词字符或百分号编码分隔符 %0A/%0D/%20/%22/%26/%27/%2C/%3A/%3B/%3F），避免紧贴编码分隔符时 \b 失效且不误伤词内子串
+const URL_ENC_PREFIX = '(^|[^A-Za-z0-9_-]|%(?:0[aAdD]|20|22|26|27|2[Cc]|3[AaBbFf]))';
+const URL_ENCODED_COOKIE_RE = new RegExp(
+  `${URL_ENC_PREFIX}((?:set-)?cookie%3A)(?:[^%\\s&#"']|%(?!(?:26|23|0[aAdD])))+`,
+  'gi',
+);
+const URL_ENCODED_HEADER_SECRET_RE = new RegExp(
+  `${URL_ENC_PREFIX}((?:${ALL_SECRET_HEADER_PATTERN})%3A(?:%20|\\+)*)(?:[A-Za-z][A-Za-z0-9._-]{0,31}(?:%20|\\+)+)?(?:[^%\\s&#"']|%(?!(?:26|23|0[aAdD]|20[A-Za-z][A-Za-z0-9_.-]{0,31}%3[Aa])))+`,
+  'gi',
+);
+const URL_ENCODED_SCHEME_RE = new RegExp(
+  `${URL_ENC_PREFIX}(?:Bearer|Basic)(?:%20|\\+)+(?:%(?!(?:26|23|20|0[aAdD]))[0-9A-Fa-f]{2}|[A-Za-z0-9._~+/=-]){6,}`,
+  'gi',
+);
 const COOKIE_FALLBACK_PLAIN_RE = /(\b(?:set-)?cookie\s*[:=]\s*)(?!\[REDACTED\])[^}\]]+/gi;
 const AUTH_MULTI_PARAM_FALLBACK_RE = new RegExp(
   `(\\b(?:proxy-)?authorization\\s*[:=]\\s*)(?!\\[REDACTED\\])(?:AWS4-[A-Za-z0-9_-]+|Digest|OAuth|HOBA|Mutual|SCRAM-[A-Za-z0-9_-]+)\\s+[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL}(?:(?:\\s*[,;]\\s*|\\s+)[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL})*`,
@@ -113,7 +126,7 @@ const EXT_SECRET_PLAIN_RE = new RegExp(
   `(\\b(?:${EXT_SECRET_KEY_PATTERN})\\s*[:=]\\s*)(?!\\[REDACTED\\]|["']|\\\\")(?:[A-Za-z][A-Za-z0-9._-]{0,31}\\s+(?![{"'\\[]|[A-Za-z][A-Za-z0-9_.-]{0,31}:(?:\\s|$)))?[^\\s,;'"}\\]]+`,
   'gi',
 );
-const STANDALONE_SCHEME_RE = /\b(?:Bearer|Basic)\s+(?:"(?:[^"\\\r\n]|\\.)+(?:"|$)|'(?:[^'\\\r\n]|\\.)+(?:'|$)|[A-Za-z0-9_.-]+=[^\s,;'"}\]]+|[A-Za-z0-9._~+/=-]+:[A-Za-z0-9._~+/=-]+|[A-Za-z0-9._~+/=-]{6,})/gi;
+const STANDALONE_SCHEME_RE = /\b(?:Bearer|Basic)\s+(?:"(?:[^"\\\r\n]|\\.)+(?:"|$)|'(?:[^'\\\r\n]|\\.)+(?:'|$)|[A-Za-z0-9_.-]+=[^\s,;'"}\]]+|[A-Za-z0-9._~+/=-]+(?::[A-Za-z0-9._~+/=-]+)+|[A-Za-z0-9._~+/=-]{6,})/gi;
 const KNOWN_KEY_PREFIX_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|tp-[A-Za-z0-9_-]{8,}|pk-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16})\b/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
 
@@ -149,9 +162,9 @@ export function redactGenericCredentials(input) {
   s = s.replace(URL_ENCODED_EMBEDDED_CREDS_RE, '$1[REDACTED]@');
   s = s.replace(URL_QUERY_SECRET_RE, '$1[REDACTED]');
   s = s.replace(URL_ENCODED_QUERY_SECRET_RE, '$1[REDACTED]');
-  s = s.replace(URL_ENCODED_COOKIE_RE, '$1[REDACTED]');
-  s = s.replace(URL_ENCODED_HEADER_SECRET_RE, '$1[REDACTED]');
-  s = s.replace(URL_ENCODED_SCHEME_RE, '[REDACTED]');
+  s = s.replace(URL_ENCODED_COOKIE_RE, '$1$2[REDACTED]');
+  s = s.replace(URL_ENCODED_HEADER_SECRET_RE, '$1$2[REDACTED]');
+  s = s.replace(URL_ENCODED_SCHEME_RE, '$1[REDACTED]');
   s = applyQuotedRedaction(s, COOKIE_QUOTED_KEY);
   s = s.replace(COOKIE_QUOTED_SINGLE_DQ, '$1"[REDACTED]"');
   s = s.replace(COOKIE_QUOTED_SINGLE_SQ, "$1'[REDACTED]'");
