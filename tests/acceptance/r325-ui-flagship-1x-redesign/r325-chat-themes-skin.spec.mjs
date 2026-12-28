@@ -86,8 +86,7 @@ function buildHeavyThirdPartySkinZip(skinName = 'R325重型压力皮肤') {
       light: { vars: { '--color-accent': '#2563EB' } },
       dark: { vars: { '--color-accent': '#60A5FA' } },
     }, null, 2),
-    'style.css': heavyCss,
-    'styles.css': heavyCss,
+    'skin.css': heavyCss,
     'client.js': clientJs,
   });
 }
@@ -165,19 +164,25 @@ test('T15 [B17+B18] 默认无头像左缘对齐与等待行对齐、三端「显
   expect(defaultLayout.uRightDelta, `用户气泡右缘距内容列右缘应 <=2px，实测 ${defaultLayout.uRightDelta}`).toBeLessThanOrEqual(2);
   expect(defaultLayout.aLeftDelta, `AI 正文左缘距内容列左缘应 <=2px（无 50px 空缩进），实测 ${defaultLayout.aLeftDelta}`).toBeLessThanOrEqual(2);
 
-  // 2) 触发流式等待验证等待状态行同样左缘对齐
+  // 2) 触发流式等待验证等待状态行同样左缘对齐（提示词不含状态关键词，且排除用户消息气泡与输入区）
   try {
     setFakeScenario(m.ids.SECONDARY_SID, { delayMs: 2200, reply: 'R325_STREAM_ALIGN_OK' });
     await openSessionByPattern(page, /R325_SECONDARY_SESSION/);
     const input = page.locator('[data-cgui="composer-input"], [data-cgui="composer"] textarea').first();
-    await input.fill('测试流式等待左对齐');
+    await input.fill('请用流式输出演示左缘对齐检查');
     await input.press('Enter');
     await page.waitForTimeout(350);
     const waitAlign = await page.evaluate(() => {
       const aMsg = document.querySelector('[data-cgui="message-assistant"]');
       const baseLeft = aMsg ? (aMsg.querySelector('.markdown-content') || aMsg).getBoundingClientRect().left : null;
       const waitNode = [...document.querySelectorAll('[data-testid="pane"] *')]
-        .find((el) => el.children.length === 0 && /思考中|正在回复|等待|生成中/.test(el.textContent || '') && el.getBoundingClientRect().width > 0);
+        .find((el) => {
+          if (el.children.length !== 0) return false;
+          if (el.closest('[data-cgui="message-user"], [data-cgui="composer"]')) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          return /思考中|正在回复|等待|生成中/.test(el.textContent || '');
+        });
       if (!waitNode || baseLeft === null) return { found: false };
       return { found: true, delta: Math.abs(waitNode.getBoundingClientRect().left - baseLeft) };
     });
@@ -186,10 +191,11 @@ test('T15 [B17+B18] 默认无头像左缘对齐与等待行对齐、三端「显
     }
   } finally {
     killAllFakeClis();
+    await page.waitForTimeout(100);
   }
 
   // 3) 桌面外观开关 <-> 设置页开关双向实时同步与持久化
-  await openMainSession(page, { cleanStorage: true });
+  await openMainSession(page, { cleanStorage: true, initStorage: { 'cgui-restore-last-session': '1' } });
   const pop = await openAppearancePopover(page, '配色');
   const deskToggle = pop.locator('[data-testid="show-chat-avatar-toggle"]');
   await expect(deskToggle, '桌面外观弹层应提供 [data-testid="show-chat-avatar-toggle"]').toBeVisible({ timeout: 8_000 });
@@ -515,6 +521,17 @@ test('T19 [B22] 高特异性皮肤拖拽期特效/伪元素暂停、突破 !impo
   try {
     await importAndApplyHeavySkin(page);
 
+    // 确认 skin.css 高特异性样式已真实生效（防止未注入 CSS 造成拖拽暂停假阳性）
+    await expect.poll(
+      () => page.evaluate(() => {
+        const sb = document.querySelector('[data-cgui="sidebar"]');
+        if (!sb) return '';
+        const cs = getComputedStyle(sb);
+        return cs.backdropFilter || cs.webkitBackdropFilter || '';
+      }),
+      { timeout: 6_000, message: '重型皮肤 skin.css 应在拖拽前生效并给侧栏注入 backdrop-filter: blur' },
+    ).toContain('blur');
+
     // 打开内置终端面板，使终端内渲染 <canvas> 与产物预览可被检验
     await page.locator('[data-testid="quick-panels-more"]').click();
     await page.locator('[data-testid="more-panel-term"]').click();
@@ -714,6 +731,17 @@ test('T21 [B24] 4 处手柄拖拽中按 Escape（还原宽度不覆写存储）�
 
   try {
     await importAndApplyHeavySkin(page);
+
+    // 确认 skin.css 高特异性样式已真实生效（防止未注入 CSS 造成拖拽暂停假阳性）
+    await expect.poll(
+      () => page.evaluate(() => {
+        const sb = document.querySelector('[data-cgui="sidebar"]');
+        if (!sb) return '';
+        const cs = getComputedStyle(sb);
+        return cs.backdropFilter || cs.webkitBackdropFilter || '';
+      }),
+      { timeout: 6_000, message: '重型皮肤 skin.css 应在拖拽前生效并给侧栏注入 backdrop-filter: blur' },
+    ).toContain('blur');
 
     // 准备：记录初始左侧栏宽度与存储值
     const sbLocator = page.locator('[data-cgui="sidebar"]').first();

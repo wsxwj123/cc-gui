@@ -267,7 +267,11 @@ test('T04 [B05] 移动端 390×844 下小/标准档输入框 >=16px 防自动放
   await page.setViewportSize({ width: 390, height: 844 });
   await openSessionByPattern(page, /R325_MAIN_SESSION/, {
     cleanStorage: true,
-    initStorage: { 'cgui-font-scale-schema': 'v2-1x', 'cgui-ui-font-scale': '0.9' },
+    initStorage: {
+      'cgui-font-scale-schema': 'v2-1x',
+      'cgui-ui-font-scale': '0.9',
+      'cgui-restore-last-session': '1',
+    },
   });
 
   const readInputFs = () => page.evaluate(() => {
@@ -792,6 +796,7 @@ test('T11 [B12+B13] 彻底移除右侧选中橙点、运行/未读状态点归�
     expect(leftDotPos[0].cx, `状态指示中心 x(${leftDotPos[0].cx}) 必须严格小于标题左缘 x(${leftDotPos[0].titleLeft})`).toBeLessThan(leftDotPos[0].titleLeft);
   } finally {
     killAllFakeClis();
+    await page.waitForTimeout(100);
   }
 });
 
@@ -918,7 +923,10 @@ test('T13 [B15] 子代理视图同构浅/深面包屑与原生 <button> 一键�
   // 点击返回母会话
   await backParent.click();
   await expect(subView, '点击母会话面包屑按钮应平滑返回母会话').toBeHidden({ timeout: 8_000 });
-  await expect(page.locator('.markdown-content').first()).toContainText('第一轮已完成产物生成');
+  await expect(
+    page.locator('[data-cgui="message-assistant"] .markdown-content').filter({ hasText: '第一轮已完成产物生成' }).first(),
+    '返回母会话后应可见母会话正文内容',
+  ).toBeVisible({ timeout: 8_000 });
 });
 
 test('T14 [B16] 顶栏工作区下拉同步过滤 hiddenProjects（含收起态防闪现、500 错误重试与当前隐藏项豁免）', async ({ page }) => {
@@ -991,7 +999,11 @@ test('T14 [B16] 顶栏工作区下拉同步过滤 hiddenProjects（含收起态�
 
     // 4) 当前正停留在隐藏工作区 B 且同时隐藏 C：下拉仅豁免保留当前项 B，严禁泄露 C
     await apiJson('PUT', '/api/prefs/hidden-projects', { hidden: [] });
-    await openSessionByPattern(page, /R325_BETA_SESSION/, { workspaceName: 'r325-ws-beta', cleanStorage: true });
+    await openSessionByPattern(page, /R325_BETA_SESSION/, {
+      workspaceName: 'r325-ws-beta',
+      cleanStorage: true,
+      initStorage: { 'cgui-restore-last-session': '1' },
+    });
     await apiJson('PUT', '/api/prefs/hidden-projects', { hidden: [hashB, hashC] });
     await page.reload({ waitUntil: 'domcontentloaded' });
     await expect(trigger).toBeVisible({ timeout: 15_000 });
@@ -1000,6 +1012,7 @@ test('T14 [B16] 顶栏工作区下拉同步过滤 hiddenProjects（含收起态�
     expect(exemptText, '当前停留在隐藏工作区 B 时应豁免保留 B 本身').toContain('r325-ws-beta');
     expect(exemptText, '豁免当前项 B 时严禁泄露其他隐藏项 C').not.toContain('r325-ws-gamma');
   } finally {
+    await page.unroute('**/api/prefs/hidden-projects').catch(() => {});
     await apiJson('PUT', '/api/prefs/hidden-projects', { hidden: [] }).catch(() => {});
   }
 });

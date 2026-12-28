@@ -2,7 +2,7 @@
 // 覆盖模块 9–10：输入框上方会话监控双独立折叠分组（B26–B28）、模型选择与思考强度单一复合入口（B29–B31）。
 import {
   test, expect, getManifest, setFakeScenario, injectFakeTasks, completeFakeTasks,
-  readFakeTaskStatus, killAllFakeClis,
+  readFakeTaskStatus, killAllFakeClis, withTemporaryNoThinkProvider,
   openHome, openMainSession, openSessionByPattern, selectSplitCount, focusPane,
 } from './helpers/ui.mjs';
 
@@ -85,6 +85,12 @@ test('T23 [B26] 会话监控展开呈现「子智能体 / 后台任务」双独�
   expect(Number(subCount), `会话 A 子智能体计数应为 1，实测 ${subCount}`).toBe(1);
   expect(Number(bgCount), `会话 A 后台任务计数应为 1（不混入会话 B），实测 ${bgCount}`).toBe(1);
   expect(await drawer.innerText(), '会话 A 监控抽屉不得混入会话 B 任务').not.toContain('T23会话B后台命令');
+
+  // 优雅收口本用例后台任务并收起抽屉，避免卸载页面时残留活跃连接
+  await toggle.click();
+  completeFakeTasks(m.ids.SECONDARY_SID);
+  completeFakeTasks(m.ids.EMPTY_MON_SID);
+  await page.waitForTimeout(150);
 });
 
 test('T24 [B27] 会话监控状态机：双空提示、智能默认、手折互不干扰、重开记忆、1s 刷新不重置、0->1 自展与切会话重置', async ({ page }) => {
@@ -148,6 +154,10 @@ test('T24 [B27] 会话监控状态机：双空提示、智能默认、手折互�
   if (!(await drawer.isVisible().catch(() => false))) await toggle.click();
   await expect(drawer.locator('[data-testid="session-monitor-group-subagents"]'), '切至新会话后应重置默认态展开有任务的分组').toHaveAttribute('aria-expanded', 'true');
   await expect(drawer.locator('[data-testid="session-monitor-group-bgtasks"]'), '切至新会话后应重置默认态收起空分组').toHaveAttribute('aria-expanded', 'false');
+
+  // 优雅收口注入的活跃任务
+  completeFakeTasks(m.ids.SUB_ONLY_SID);
+  await page.waitForTimeout(150);
 });
 
 test('T25 [B28] 会话监控组内操作闭环：子智能体看详情与停止、后台任务看实时日志与终止、收起抽屉不中断执行', async ({ page }) => {
@@ -217,6 +227,7 @@ test('T25 [B28] 会话监控组内操作闭环：子智能体看详情与停止�
   await page.waitForTimeout(300);
   expect(readFakeTaskStatus(m.ids.SECONDARY_SID, 'bgt25b'), '关闭监控抽屉不得中断运行中的后台任务乙').toBe('running');
   completeFakeTasks(m.ids.SECONDARY_SID);
+  await page.waitForTimeout(150);
 });
 
 // ───────────────────────── 模块十：合并模型选择与思考强度单一复合入口（B29–B31） ─────────────────────────
@@ -232,43 +243,48 @@ test('T26 [B29] 单一复合入口去重独立思考强度按钮、短标展示�
   await expect(homeModelBtn).toHaveAttribute('aria-haspopup', 'menu');
   expect(await homeModelBtn.getAttribute('title'), '复合触发钮 title 须以「模型: 」开头').toMatch(/^模型:\s*/);
 
-  // 2) 会话页常态：同样零独立 effort-selector，支持思考的模型（Opus）展示短名与强度短标
-  await openMainSession(page, { cleanStorage: true });
-  expect(await page.locator('[data-cgui="effort-selector"]').count(), '会话页常态下不应存在独立 effort-selector').toBe(0);
-  const modelBtn = page.locator('[data-cgui="model-selector"] > button').first();
-  await expect(modelBtn).toBeVisible();
-  expect(await modelBtn.getAttribute('title')).toMatch(/^模型:\s*/);
-  const btnTextWithThink = (await modelBtn.innerText()).trim();
-  expect(btnTextWithThink, `支持思考模型复合按钮应展示短名与思考强度短标，实测：${btnTextWithThink}`).toMatch(/默认|低|中|高|极高|极限/);
+  // 2) 会话页常态：创建并激活含支持思考模型（claude-opus-4-6）与声明不支持思考模型（gpt-4o, reasoning:false）的临时自定义 Provider
+  const prov = await withTemporaryNoThinkProvider();
+  try {
+    await openMainSession(page, { cleanStorage: true });
+    expect(await page.locator('[data-cgui="effort-selector"]').count(), '会话页常态下不应存在独立 effort-selector').toBe(0);
+    const modelBtn = page.locator('[data-cgui="model-selector"] > button').first();
+    await expect(modelBtn).toBeVisible();
+    expect(await modelBtn.getAttribute('title')).toMatch(/^模型:\s*/);
+    const btnTextWithThink = (await modelBtn.innerText()).trim();
+    expect(btnTextWithThink, `支持思考模型复合按钮应展示短名与思考强度短标，实测：${btnTextWithThink}`).toMatch(/默认|低|中|高|极高|极限/);
 
-  // 3) 切换至声明不支持思考的模型（Haiku）：按钮隐藏强度短标，轻菜单第 2 行仅设 aria-disabled="true"（非原生 disabled）
-  await modelBtn.click();
-  const hub = page.locator('[data-testid="model-hub-popover"]');
-  await expect(hub).toBeVisible({ timeout: 6_000 });
-  await hub.locator('[data-testid="model-picker-row"]').click();
-  const modelSub = page.locator('[data-testid="model-submenu"]');
-  await expect(modelSub).toBeVisible({ timeout: 6_000 });
-  const haikuOpt = modelSub.getByRole('button', { name: /haiku/i }).first();
-  await expect(haikuOpt, '模型子菜单应包含 Haiku 选项').toBeVisible({ timeout: 6_000 });
-  await haikuOpt.click();
-  await expect(hub).toBeHidden({ timeout: 5_000 });
+    // 3) 切换至声明不支持思考的模型（gpt-4o）：按钮隐藏强度短标，轻菜单第 2 行仅设 aria-disabled="true"（非原生 disabled）
+    await modelBtn.click();
+    const hub = page.locator('[data-testid="model-hub-popover"]');
+    await expect(hub).toBeVisible({ timeout: 6_000 });
+    await hub.locator('[data-testid="model-picker-row"]').click();
+    const modelSub = page.locator('[data-testid="model-submenu"]');
+    await expect(modelSub).toBeVisible({ timeout: 6_000 });
+    const noThinkOpt = modelSub.getByRole('button', { name: /gpt-4o/i }).first();
+    await expect(noThinkOpt, '模型子菜单应包含声明不支持思考的 gpt-4o 选项').toBeVisible({ timeout: 6_000 });
+    await noThinkOpt.click();
+    await expect(hub).toBeHidden({ timeout: 5_000 });
 
-  const btnTextNoThink = (await modelBtn.innerText()).trim();
-  expect(btnTextNoThink, `不支持思考的模型不应在复合按钮展示强度短标，实测：${btnTextNoThink}`).not.toMatch(/默认|低|中|高|极高|极限/);
+    const btnTextNoThink = (await modelBtn.innerText()).trim();
+    expect(btnTextNoThink, `不支持思考的模型不应在复合按钮展示强度短标，实测：${btnTextNoThink}`).not.toMatch(/默认|低|中|高|极高|极限/);
 
-  await modelBtn.click();
-  await expect(hub).toBeVisible();
-  const effortRow = hub.locator('[data-testid="model-effort-row"]');
-  await expect(effortRow, '不支持思考时第 2 行须设 aria-disabled="true"').toHaveAttribute('aria-disabled', 'true');
-  expect(await effortRow.isDisabled(), '不支持思考时不得使用原生 disabled（确保可悬停/聚焦阅读提示）').toBe(false);
-  await expect(effortRow).toContainText('不支持');
-  await effortRow.hover();
-  await page.waitForTimeout(250);
-  const lockedSub = page.locator('[data-testid="effort-submenu"]');
-  if (await lockedSub.isVisible().catch(() => false)) {
-    await expect(lockedSub).toHaveAttribute('role', 'region');
+    await modelBtn.click();
+    await expect(hub).toBeVisible();
+    const effortRow = hub.locator('[data-testid="model-effort-row"]');
+    await expect(effortRow, '不支持思考时第 2 行须设 aria-disabled="true"').toHaveAttribute('aria-disabled', 'true');
+    expect(await effortRow.isDisabled(), '不支持思考时不得使用原生 disabled（确保可悬停/聚焦阅读提示）').toBe(false);
+    await expect(effortRow).toContainText('不支持');
+    await effortRow.hover();
+    await page.waitForTimeout(250);
+    const lockedSub = page.locator('[data-testid="effort-submenu"]');
+    if (await lockedSub.isVisible().catch(() => false)) {
+      await expect(lockedSub).toHaveAttribute('role', 'region');
+    }
+    await page.keyboard.press('Escape');
+  } finally {
+    await prov.restore();
   }
-  await page.keyboard.press('Escape');
 
   // 4) 收窄窗格至最小 288px：渐进隐藏文字并保留紧凑图标，工具行零横向溢出
   await selectSplitCount(page, 4);
@@ -414,7 +430,7 @@ test('T27 [B30] 桌面一级 2 行轻菜单、双互斥侧滑子菜单避边与�
 
 test('T28 [B31] 多窗格会话隔离持久化、模型能力自动回落提示、<640px 原地钻取 [4px] 夹紧与移动端固定底栏', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  await openMainSession(page, { cleanStorage: true });
+  await openMainSession(page, { cleanStorage: true, initStorage: { 'cgui-restore-last-session': '1' } });
 
   // 1) 双分屏会话隔离：左格（MAIN_SID）设 Opus + 低，右格（SECONDARY_SID）设 Sonnet + 高，切换聚焦互不串扰
   await selectSplitCount(page, 2);
@@ -448,22 +464,34 @@ test('T28 [B31] 多窗格会话隔离持久化、模型能力自动回落提示�
   await focusPane(page, 0);
   await expect(page.locator('[data-testid="pane"]').nth(0).locator('[data-cgui="model-selector"] > button').first()).toContainText('低');
 
-  // 2) 单模型能力自动回落：先选 max/xhigh 再切至仅支持更低档或不支持思考的模型，自动回落并更新短标
+  // 2) 单模型能力自动回落：激活含不支持思考模型（gpt-4o）的临时 Provider，先选高/极限档再切至 gpt-4o，自动回落并隐藏短标
   await selectSplitCount(page, 1);
-  await focusPane(page, 0);
-  const singleBtn = page.locator('[data-cgui="model-selector"] > button').first();
-  await singleBtn.click();
-  const hub1 = page.locator('[data-testid="model-hub-popover"]');
-  await hub1.locator('[data-testid="model-effort-row"]').click();
-  const maxOpt = page.locator('[data-testid="effort-option-max"], [data-testid="effort-option-high"]').last();
-  if (await maxOpt.isVisible().catch(() => false)) await maxOpt.click();
-  await expect(hub1).toBeHidden();
+  const prov28 = await withTemporaryNoThinkProvider();
+  try {
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.locator('[data-cgui="composer"]').first()).toBeVisible({ timeout: 15_000 });
+    await focusPane(page, 0);
+    const singleBtn = page.locator('[data-cgui="model-selector"] > button').first();
+    await singleBtn.click();
+    const hub1 = page.locator('[data-testid="model-hub-popover"]');
+    await expect(hub1).toBeVisible({ timeout: 6_000 });
+    await hub1.locator('[data-testid="model-effort-row"]').click();
+    const maxOpt = page.locator('[data-testid="effort-option-max"], [data-testid="effort-option-high"]').last();
+    if (await maxOpt.isVisible().catch(() => false)) await maxOpt.click();
+    await expect(hub1).toBeHidden();
 
-  await singleBtn.click();
-  await hub1.locator('[data-testid="model-picker-row"]').click();
-  await page.locator('[data-testid="model-submenu"]').getByRole('button', { name: /Haiku/i }).first().click();
-  await expect(hub1).toBeHidden();
-  expect((await singleBtn.innerText()).trim(), '切至不支持思考的 Haiku 后强度短标应自动回落隐藏').not.toMatch(/极限|极高|高|中|低/);
+    await singleBtn.click();
+    await hub1.locator('[data-testid="model-picker-row"]').click();
+    const noThink28 = page.locator('[data-testid="model-submenu"]').getByRole('button', { name: /gpt-4o/i }).first();
+    await expect(noThink28, '模型子菜单应包含声明不支持思考的 gpt-4o 选项').toBeVisible({ timeout: 6_000 });
+    await noThink28.click();
+    await expect(hub1).toBeHidden();
+    expect((await singleBtn.innerText()).trim(), '切至不支持思考的 gpt-4o 后强度短标应自动回落隐藏').not.toMatch(/极限|极高|高|中|低/);
+  } finally {
+    await prov28.restore();
+  }
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect(page.locator('[data-cgui="composer"]').first()).toBeVisible({ timeout: 15_000 });
 
   // 3) 极窄视口 (<640px，560×800)：原地卡片钻取，两行不带 aria-haspopup="menu"，带返回按钮且 [4px] 视口夹紧零裁切
   await page.setViewportSize({ width: 560, height: 800 });
