@@ -628,7 +628,7 @@ export default function OnboardingWizard() {
                 </button>
               </div>
 
-              {!cliReady && (
+              {!cliReady && providerMode !== 'official' && (
                 <div
                   data-testid="onboarding-official-cli-required"
                   className="rounded-md border cg-tone-warn px-3 py-2 text-[11.5px] font-body flex items-center justify-between gap-2 flex-wrap"

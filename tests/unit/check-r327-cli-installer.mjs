@@ -907,6 +907,92 @@ try {
       useUpdateStore.getState().resetForTests();
     }
   });
+
+  // ── 16. R5: 丢包/超时网络层错误不回退包根元数据，HTTP 404 仍正常回退 ────────
+  await test('R5: /latest 网络超时或断连不发起包根二次请求，HTTP 404 仍正常回退包根元数据', async () => {
+    const { InstallerError } = await import('../../server/services/cli-installer.js');
+    _resetCliInstallerForTest();
+    setLiveProxyDetector(async () => null);
+    try {
+      // 1) /latest 抛出 NETWORK_TIMEOUT (networkLayer: true) → 总请求数 === 1，不回退包根
+      const timeoutUrls = [];
+      const r1 = await startInstall(
+        { source: 'npmmirror', autoFallback: false },
+        {
+          statfsImpl: async () => ({ bavail: 1024n * 1024n, bsize: 4096n }),
+          lookupImpl: async () => [{ address: '1.1.1.1', family: 4 }],
+          fetchImpl: async (url) => {
+            timeoutUrls.push(String(url));
+            throw new InstallerError('NETWORK_TIMEOUT', 'simulated blackhole timeout', { networkLayer: true });
+          },
+        },
+      );
+      assert.equal(r1.ok, true);
+      for (let i = 0; i < 40; i += 1) {
+        if (getCurrentJobSnapshot().status !== 'running') break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(getCurrentJobSnapshot().status, 'error');
+      assert.equal(getCurrentJobSnapshot().errorCode, 'NETWORK_TIMEOUT');
+      assert.equal(timeoutUrls.length, 1, `网络超时不应二次回退包根，实际请求: ${timeoutUrls.join(', ')}`);
+
+      // 2) /latest 与平台 /2.1.358 返回 HTTP 404 → 均正常回退包根元数据继续解析
+      _resetCliInstallerForTest();
+      const fallbackUrls = [];
+      const r2 = await startInstall(
+        { source: 'npmmirror', autoFallback: false },
+        {
+          statfsImpl: async () => ({ bavail: 1024n * 1024n, bsize: 4096n }),
+          lookupImpl: async () => [{ address: '1.1.1.1', family: 4 }],
+          fetchImpl: async (url) => {
+            const u = String(url);
+            fallbackUrls.push(u);
+            if (u.endsWith('/latest')) {
+              return new Response('Not Found', { status: 404 });
+            }
+            if (u.endsWith('/@anthropic-ai%2Fclaude-code')) {
+              return new Response(JSON.stringify({ 'dist-tags': { latest: '2.1.358' } }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              });
+            }
+            if (u.endsWith('/2.1.358')) {
+              return new Response('Not Found', { status: 404 });
+            }
+            if (u.includes('claude-code-') && !u.endsWith('.tgz')) {
+              return new Response(JSON.stringify({
+                versions: {
+                  '2.1.358': {
+                    dist: {
+                      tarball: 'https://cdn.npmmirror.com/fake-2.1.358.tgz',
+                      integrity: 'sha512-AAAA==',
+                    },
+                  },
+                },
+              }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              });
+            }
+            return new Response('Stop at tarball', { status: 500 });
+          },
+        },
+      );
+      assert.equal(r2.ok, true);
+      for (let i = 0; i < 40; i += 1) {
+        if (getCurrentJobSnapshot().status !== 'running') break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(fallbackUrls.length, 5, `HTTP 404 应回退两次包根并走到 tarball，实际: ${fallbackUrls.join(', ')}`);
+      assert.ok(fallbackUrls[0].endsWith('/latest'));
+      assert.ok(fallbackUrls[1].endsWith('/@anthropic-ai%2Fclaude-code'));
+      assert.ok(fallbackUrls[2].endsWith('/2.1.358'));
+      assert.ok(fallbackUrls[4].endsWith('/fake-2.1.358.tgz'));
+    } finally {
+      setLiveProxyDetector(null);
+      _resetCliInstallerForTest();
+    }
+  });
 } finally {
   _resetCliInstallerForTest();
   process.env.HOME = REAL_HOME;

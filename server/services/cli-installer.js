@@ -2002,6 +2002,22 @@ async function fetchTextSafe(url, { source, signal, headers = {}, fetchImpl = un
   }
 }
 
+function shouldFallbackToNpmRootMeta(err) {
+  if (!err) return false;
+  if (err.networkLayer === true) return false;
+  if (
+    err.code === 'NETWORK_TIMEOUT'
+    || err.code === 'CANCELLED'
+    || err.code === 'REDIRECT_BLOCKED'
+    || err.code === 'RESPONSE_TOO_LARGE'
+    || err.code === 'ARCHIVE_TOO_LARGE'
+    || err.code === 'ARCHIVE_UNSAFE'
+  ) {
+    return false;
+  }
+  return true;
+}
+
 async function executeSingleSourceAttempt({
   source,
   requestedVersion,
@@ -2036,8 +2052,8 @@ async function executeSingleSourceAttempt({
           lookupImpl,
         });
       } catch (err) {
-        if (err?.code === 'CANCELLED' || err?.code === 'REDIRECT_BLOCKED') throw err;
-        // 部分镜像不支持 /latest 子路径，回退读包根元数据
+        if (!shouldFallbackToNpmRootMeta(err)) throw err;
+        // 仅在非网络层/非超时错误（如镜像 HTTP 404/405 不支持 /latest 子路径）时回退读包根元数据
         latestMeta = await fetchJsonSafe(`${source.registryBase}/${NPM_MAIN_PKG_ENCODED}`, {
           source,
           signal,
@@ -2064,7 +2080,7 @@ async function executeSingleSourceAttempt({
         lookupImpl,
       });
     } catch (err) {
-      if (err?.code === 'CANCELLED' || err?.code === 'REDIRECT_BLOCKED') throw err;
+      if (!shouldFallbackToNpmRootMeta(err)) throw err;
       const rootMeta = await fetchJsonSafe(`${source.registryBase}/${encodedPlatformPkg}`, {
         source,
         signal,
