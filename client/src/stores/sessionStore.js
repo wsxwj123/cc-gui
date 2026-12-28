@@ -526,36 +526,36 @@ async function postPermissionMode(sessionId, mode, prevMode) {
 // base 字段,改 id 会让用户已选主题与已装皮肤失配。
 export const THEME_FAMILIES = [
   { id: 'default', name: '默认',
-    light: { id: '', bg: '#FAFAFB', bg2: '#F3F3F6', fg: '#18181B', accent: '#C45A36' },
-    dark:  { id: '', bg: '#161619', bg2: '#1D1D21', fg: '#F4F4F6', accent: '#D96E48' } },
-  // r277: 精选 9 套高质感浅/深双态配色（与默认「曜石暖陶」同源三层灰阶与高对比度校对）
+    light: { id: '', bg: '#FAFAFB', bg2: '#F3F3F6', fg: '#18181B', accent: '#18181B' },
+    dark:  { id: '', bg: '#151518', bg2: '#1B1B1F', fg: '#F4F4F6', accent: '#C0522E' } },
+  // r325: 精选 9 套高区分度浅/深双态配色（10 套浅色与 10 套深色画布两两唯一，全量 WCAG 验算通过）
   { id: 'porcelain-teal', name: '青瓷静石',
-    light: { id: 'porcelain-teal-light', bg: '#FCFCFD', bg2: '#F2F5F7', fg: '#142026', accent: '#0F766E' },
-    dark:  { id: 'porcelain-teal-dark',  bg: '#111619', bg2: '#171E22', fg: '#EDF3F6', accent: '#2DD4BF' } },
+    light: { id: 'porcelain-teal-light', bg: '#ECF6F5', bg2: '#DCEEED', fg: '#0F2428', accent: '#0D736B' },
+    dark:  { id: 'porcelain-teal-dark',  bg: '#0C1B1F', bg2: '#12272D', fg: '#E8F6F7', accent: '#2DD4BF' } },
   { id: 'indigo-studio', name: '靛青工坊',
-    light: { id: 'indigo-studio-light', bg: '#FFFFFF', bg2: '#F4F5FA', fg: '#161824', accent: '#4338CA' },
-    dark:  { id: 'indigo-studio-dark',  bg: '#111218', bg2: '#171923', fg: '#F1F2F8', accent: '#818CF8' } },
+    light: { id: 'indigo-studio-light', bg: '#F2F1FC', bg2: '#E4E2F7', fg: '#161630', accent: '#4338CA' },
+    dark:  { id: 'indigo-studio-dark',  bg: '#111126', bg2: '#181836', fg: '#EFEFFF', accent: '#818CF8' } },
   { id: 'moss-pine', name: '松烟苔绿',
-    light: { id: 'moss-pine-light', bg: '#FBFCFA', bg2: '#F2F4F0', fg: '#1A211C', accent: '#2F6F4E' },
-    dark:  { id: 'moss-pine-dark',  bg: '#131715', bg2: '#1A201D', fg: '#EEF3F0', accent: '#52B788' } },
+    light: { id: 'moss-pine-light', bg: '#EFF5EE', bg2: '#E0EBE0', fg: '#152319', accent: '#276749' },
+    dark:  { id: 'moss-pine-dark',  bg: '#0E1A13', bg2: '#15261C', fg: '#EAF5EE', accent: '#52B788' } },
   { id: 'vermilion-ink', name: '绯砂赤墨',
-    light: { id: 'vermilion-ink-light', bg: '#FFFFFF', bg2: '#F7F6F5', fg: '#1A1817', accent: '#B93826' },
-    dark:  { id: 'vermilion-ink-dark',  bg: '#151414', bg2: '#1E1C1C', fg: '#F5F2F0', accent: '#E56B55' } },
+    light: { id: 'vermilion-ink-light', bg: '#FCF2F0', bg2: '#F4E3DF', fg: '#231514', accent: '#B93826' },
+    dark:  { id: 'vermilion-ink-dark',  bg: '#1D1111', bg2: '#291818', fg: '#FAF0EE', accent: '#EC6E57' } },
   { id: 'amber-slate', name: '琥珀黑金',
-    light: { id: 'amber-slate-light', bg: '#FFFFFF', bg2: '#F6F5F3', fg: '#191816', accent: '#B45309' },
-    dark:  { id: 'amber-slate-dark',  bg: '#141416', bg2: '#1C1B1E', fg: '#F5F3EE', accent: '#E5A93C' } },
+    light: { id: 'amber-slate-light', bg: '#FBF6E8', bg2: '#F1E7CE', fg: '#211B11', accent: '#A84E08' },
+    dark:  { id: 'amber-slate-dark',  bg: '#161922', bg2: '#1F2330', fg: '#F7F4EC', accent: '#E8AE3E' } },
   { id: 'mist-plum', name: '雾梅烟紫',
-    light: { id: 'mist-plum-light', bg: '#FFFFFF', bg2: '#F7F5FA', fg: '#1C1824', accent: '#6D28D9' },
-    dark:  { id: 'mist-plum-dark',  bg: '#15131B', bg2: '#1C1924', fg: '#F4F1FA', accent: '#A78BFA' } },
+    light: { id: 'mist-plum-light', bg: '#F8F0FA', bg2: '#ECDEF4', fg: '#21162B', accent: '#6D28D9' },
+    dark:  { id: 'mist-plum-dark',  bg: '#181022', bg2: '#231732', fg: '#F5EEFF', accent: '#B394FC' } },
   { id: 'glacier-cobalt', name: '冰川钴蓝',
-    light: { id: 'glacier-cobalt-light', bg: '#FFFFFF', bg2: '#F4F7FB', fg: '#0F172A', accent: '#1D4ED8' },
-    dark:  { id: 'glacier-cobalt-dark',  bg: '#0E141F', bg2: '#141C2B', fg: '#F1F5F9', accent: '#60A5FA' } },
+    light: { id: 'glacier-cobalt-light', bg: '#EAF3FC', bg2: '#D9E9F8', fg: '#0F1E33', accent: '#1D4ED8' },
+    dark:  { id: 'glacier-cobalt-dark',  bg: '#0A1526', bg2: '#10213A', fg: '#EDF4FF', accent: '#60A5FA' } },
   { id: 'titanium-mono', name: '钛灰无彩',
-    light: { id: 'titanium-mono-light', bg: '#FFFFFF', bg2: '#F5F6F8', fg: '#111317', accent: '#334155' },
-    dark:  { id: 'titanium-mono-dark',  bg: '#121316', bg2: '#191B1F', fg: '#F3F4F6', accent: '#CBD5E1' } },
+    light: { id: 'titanium-mono-light', bg: '#E7E9ED', bg2: '#DADDE3', fg: '#111317', accent: '#1E293B' },
+    dark:  { id: 'titanium-mono-dark',  bg: '#0C0D0F', bg2: '#14161A', fg: '#F5F6F8', accent: '#D0D7E2' } },
   { id: 'espresso-copper', name: '焙铜暖啡',
-    light: { id: 'espresso-copper-light', bg: '#FAF9F7', bg2: '#F3F0EC', fg: '#1F1A17', accent: '#9A4D24' },
-    dark:  { id: 'espresso-copper-dark',  bg: '#171412', bg2: '#1F1B18', fg: '#F5EFE9', accent: '#E0915E' } },
+    light: { id: 'espresso-copper-light', bg: '#F3ECE3', bg2: '#E6D9C9', fg: '#231912', accent: '#9A4A20' },
+    dark:  { id: 'espresso-copper-dark',  bg: '#1C140E', bg2: '#281D15', fg: '#F8EFE6', accent: '#E3925C' } },
   // r11-⑧:全局默认扁平化后,原玻璃观感整体保留为独立主题家族。色值=默认主题
   // (variant 块只恢复形状 token:圆角/阴影/磨砂/透底,见 index.css shape 恢复块)。
   { id: 'glass', name: '玻璃拟态(经典)',
@@ -1826,6 +1826,11 @@ export const useStore = create((set, get) => ({
   // /respond is called OR `permission:resolved` arrives (e.g. CLI exited).
   pendingPermissions: [],
 
+  // r325: 默认无头像极简对话流（cgui-show-chat-avatar === '1' 才开启头像显示，三端双向同步）。
+  showChatAvatar: (() => {
+    try { return localStorage.getItem('cgui-show-chat-avatar') === '1'; } catch { return false; }
+  })(),
+
   // r325: 原生 1×（零 zoom）四档字号缩放，由 html.style.fontSize = 16 * scale 驱动。
   uiFontScale: (() => {
     try { return resolveAndMigrateFontScale(typeof localStorage !== 'undefined' ? localStorage : null); }
@@ -2955,6 +2960,12 @@ export const useStore = create((set, get) => ({
       localStorage.setItem('cgui-surface-alpha', String(n));
       document.documentElement.style.setProperty('--surface-alpha', n + '%');
     } catch {}
+  },
+
+  setShowChatAvatar: (on) => {
+    const v = Boolean(on);
+    set({ showChatAvatar: v });
+    try { localStorage.setItem('cgui-show-chat-avatar', v ? '1' : '0'); } catch {}
   },
 
   setUiFontScale: (v) => {

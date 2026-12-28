@@ -54,6 +54,7 @@ const SETTINGS_INDEX = [
   { id: 'cc-update', tab: 'general', title: 'Claude Code CLI 更新 / 切换', keys: 'cli claude npm 原生 安装 版本 路径' },
   { id: 'set-fda', tab: 'general', title: '完全磁盘访问 (FDA)', keys: 'fda 磁盘 授权 权限 macos' },
   { id: 'set-display-name', tab: 'general', title: '称呼', keys: '称呼 名字 昵称 问候 首页 name greeting' },
+  { id: 'set-chat-avatar', tab: 'general', title: '对话显示 · 显示对话头像', keys: '头像 avatar 对话显示 极简 显示对话头像' },
   { id: 'set-close-behavior', tab: 'general', title: '关闭窗口行为', keys: '关闭 最小化 退出 窗口' },
   { id: 'set-desktop-notify', tab: 'general', title: '桌面通知', keys: '通知 提醒 系统通知 notification 后台 等待' },
   { id: 'set-screenshot-hotkey', tab: 'general', title: '全局截图热键', keys: '截图 热键 快捷键 screenshot hotkey 屏幕录制' },
@@ -2737,6 +2738,39 @@ export function ChatBackgroundCard() {
   );
 }
 
+function ChatAvatarSettingsCard() {
+  const showChatAvatar = useStore((s) => s.showChatAvatar);
+  const setShowChatAvatar = useStore((s) => s.setShowChatAvatar);
+  return (
+    <div id="set-chat-avatar" className="settings-group-card">
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-[0.8125rem] font-medium text-ink font-body">显示对话头像</div>
+          <div className="text-[0.75rem] text-ink-faint font-body mt-0.5 leading-snug">
+            关闭时采用无头像极简对话流，开启后在消息旁显示用户与模型头像
+          </div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={showChatAvatar}
+          data-testid="settings-show-chat-avatar-toggle"
+          onClick={() => setShowChatAvatar(!showChatAvatar)}
+          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+            showChatAvatar ? 'bg-accent border-accent' : 'bg-canvas-deep border-canvas-sunken'
+          }`}
+        >
+          <span
+            className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+              showChatAvatar ? 'translate-x-4' : 'translate-x-0.5'
+            }`}
+          />
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // P1.4:原 OverviewTab(14 组过载)拆散为 通用 / 会话 / 外观 / Provider 四个 tab。
 // 各设置组组件与 id 原样不动,只是换了落点(SETTINGS_INDEX 同步,搜索/跳转照常)。
 function GeneralTab({ settings }) {
@@ -2750,6 +2784,7 @@ function GeneralTab({ settings }) {
       <div id="cc-update"><CcUpdater /></div>
       <div id="set-fda"><FullDiskAccessCard /></div>
       <div id="set-display-name"><DisplayNameInput /></div>
+      <ChatAvatarSettingsCard />
       <div id="set-close-behavior"><CloseBehaviorPicker /></div>
       <div id="set-desktop-notify"><DesktopNotifyToggle /></div>
       <div id="set-screenshot-hotkey"><ScreenshotHotkeyPicker /></div>

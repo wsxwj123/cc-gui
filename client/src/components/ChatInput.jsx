@@ -437,6 +437,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   // · 审批(PermissionPrompt)与跨会话(XsInbox)有待处理时默认展开，点击胶囊可一键收起/再展开；
   //   当新增待处理条目到达时自动恢复展开，防止漏看阻塞性审批。
   const [monitorOpen, setMonitorOpen] = useState(false);
+  const monitorGroupsBySessionRef = useRef(new Map());
   const [permFolded, setPermFolded] = useState(false);
   const [xsFolded, setXsFolded] = useState(false);
   const [goalFolded, setGoalFolded] = useState(false);
@@ -1305,12 +1306,13 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           <GoalBar key={`goal-${permKey || 'global'}`} permKey={permKey || 'global'} goal={goal} onSend={onSend} />
         )}
 
-        {/* Layout C 会话监控抽屉：点击「会话监控」胶囊原地向上展开，严格按当前聚焦会话过滤 */}
+        {/* Layout C 会话监控抽屉：双独立折叠分组（子智能体 / 后台任务），按会话持久化折展偏好 */}
         <SessionMonitorDrawer
           open={monitorOpen}
           onClose={() => setMonitorOpen(false)}
           sessionId={sessionId}
           tabIndex={tabIndex ?? 0}
+          groupStateBySessionRef={monitorGroupsBySessionRef}
         />
 
         {/* Layout C 输入框上方统一状态胶囊组：最左侧固定为「会话监控」，整组接入 useAtomicIconGroup 原子退化 */}
@@ -1325,7 +1327,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             data-tour="session-monitor"
             onClick={() => setMonitorOpen((v) => !v)}
             aria-expanded={monitorOpen}
-            title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子代理 / ${sessionActiveBgCount} 个后台命令）`}
+            title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子智能体 / ${sessionActiveBgCount} 个后台任务）`}
             className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-mono flex items-center gap-1.5 transition-colors shrink-0 ${
               monitorOpen
                 ? 'border-accent bg-accent text-on-accent font-medium'
@@ -1336,7 +1338,9 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           >
             <Activity size={11} className="shrink-0" />
             <span className="ctrl-label whitespace-nowrap">
-              会话监控{(sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0) ? ` ${sessionActiveAgentsCount}/${sessionActiveBgCount}` : ''}
+              {sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0
+                ? `会话监控 · 子智能体 ${sessionActiveAgentsCount} · 后台 ${sessionActiveBgCount}`
+                : '会话监控'}
             </span>
           </button>
           {goal && (

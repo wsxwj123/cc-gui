@@ -145,7 +145,7 @@ export function createArtifactsRouter({
       });
       res.json(data);
     } catch (err) {
-      sendArtifactError(req, res, err, 'ARTIFACT_LOAD_FAILED', '读取会话制品列表失败，请稍后重试', ac.signal);
+      sendArtifactError(req, res, err, 'ARTIFACT_LOAD_FAILED', '读取会话产物列表失败，请稍后重试', ac.signal);
     } finally {
       res.off('close', onClose);
     }
@@ -179,7 +179,7 @@ export function createArtifactsRouter({
       });
       res.json(data);
     } catch (err) {
-      sendArtifactError(req, res, err, 'ARTIFACT_LOAD_FAILED', '读取制品版本详情失败，请稍后重试', ac.signal);
+      sendArtifactError(req, res, err, 'ARTIFACT_LOAD_FAILED', '读取产物版本详情失败，请稍后重试', ac.signal);
     } finally {
       res.off('close', onClose);
     }
@@ -215,7 +215,7 @@ export function createArtifactsRouter({
       });
       res.json(data);
     } catch (err) {
-      sendArtifactError(req, res, err, 'ARTIFACT_LOAD_FAILED', '计算制品版本差异失败，请稍后重试', ac.signal);
+      sendArtifactError(req, res, err, 'ARTIFACT_LOAD_FAILED', '计算产物版本差异失败，请稍后重试', ac.signal);
     } finally {
       res.off('close', onClose);
     }
@@ -451,7 +451,7 @@ export function createArtifactsRouter({
 
       return res.json({ ok: true, path: finalRealTarget });
     } catch (err) {
-      return sendArtifactError(req, res, err, 'ARTIFACT_EXPORT_FAILED', '导出制品失败，请稍后重试');
+      return sendArtifactError(req, res, err, 'ARTIFACT_EXPORT_FAILED', '导出产物失败，请稍后重试');
     }
   });
 

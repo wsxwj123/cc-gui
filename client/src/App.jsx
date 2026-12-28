@@ -728,8 +728,9 @@ function ThemeAppearanceBody() {
           </div>
           )}
 
-      {/* 界面页:聊天模式 / 简洁首页 / 加载动画 / 对话区背景 */}
+      {/* 界面页:聊天模式 / 显示对话头像 / 简洁首页 / 加载动画 / 对话区背景 */}
       {tab === 'ui' && <ChatModeToggle />}
+      {tab === 'ui' && <ShowChatAvatarToggle />}
       {tab === 'ui' && <HomeMinimalToggle />}
       {tab === 'ui' && <LoadingStylePicker />}
       {tab === 'ui' && <ChatBackgroundCard />}
@@ -776,11 +777,42 @@ function ThemeToggle() {
   );
 }
 
+function ShowChatAvatarToggle() {
+  const showChatAvatar = useStore((s) => s.showChatAvatar);
+  const setShowChatAvatar = useStore((s) => s.setShowChatAvatar);
+  return (
+    <div className="w-full flex items-center gap-2 py-1">
+      <div className="flex-1 min-w-0">
+        <div className="text-[0.75rem] text-ink font-body font-medium">显示对话头像</div>
+        <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">默认无头像极简排版，开启后显示消息头像</div>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={showChatAvatar}
+        data-testid="show-chat-avatar-toggle"
+        onClick={() => setShowChatAvatar(!showChatAvatar)}
+        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+          showChatAvatar ? 'bg-accent border-accent' : 'bg-canvas-deep border-canvas-sunken'
+        }`}
+      >
+        <span
+          className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+            showChatAvatar ? 'translate-x-4' : 'translate-x-0.5'
+          }`}
+        />
+      </button>
+    </div>
+  );
+}
+
 // 聊天模式开关:折叠 AI 的思考/工具/子代理/技能调用,消息流只留对话文本,像微信聊天。
 // 全局 store.chatMode,配合「微信」主题最像微信对话。
 function ChatModeToggle() {
   const chatMode = useStore((s) => s.chatMode);
   const setChatMode = useStore((s) => s.setChatMode);
+  const showChatAvatar = useStore((s) => s.showChatAvatar);
+  const setShowChatAvatar = useStore((s) => s.setShowChatAvatar);
   return (
     <button onClick={() => setChatMode(!chatMode)} className="w-full flex items-center gap-2 py-1 text-left">
       <MessageSquare size={12} className="text-ink-muted shrink-0" />
@@ -1228,8 +1260,8 @@ const PANEL_MAP = {
   market: { label: '扩展市场（Skill · 插件 · MCP 浏览与安装）', icon: Package, component: MarketPanel },
   // r300 定时自动化与收件箱：排在 market 后、settings 前，保持 Cmd/Ctrl+1..9/0 键序纹丝不动。
   automations: { label: '定时自动化与收件箱', icon: Clock, component: AutomationsPanel },
-  // r303 会话制品抽屉：排在 automations 后、settings 前，保持 Cmd/Ctrl+1..9/0 键序纹丝不动。
-  artifacts: { label: '会话制品（Artifacts）', icon: Layers, component: ArtifactsPanel },
+  // r303 会话产物抽屉：排在 automations 后、settings 前，保持 Cmd/Ctrl+1..9/0 键序纹丝不动。
+  artifacts: { label: '会话产物（Artifacts）', icon: Layers, component: ArtifactsPanel },
   // 文案改名(用户指定,仅显示名,id/组件/事件不动):坞入口叫「设置」,本面板入口叫「通用」。
   settings: { label: '通用', icon: Settings, component: SettingsPanel },
 };
@@ -3616,12 +3648,13 @@ function streamingLineLabel({ blocks = [], thinking, text, toolCalls = [], sawMo
 }
 
 function StreamingStatusLine({ blocks = [], thinking, text, toolCalls, streamStart, lastUpdateAt = null, sawModelOutput = true, stopping = false, compacting = false, tokenRate = null }) {
+  const showChatAvatar = useStore((s) => s.showChatAvatar);
   const label = streamingLineLabel({ blocks, thinking, text, toolCalls, sawModelOutput, stopping, compacting });
   const rateText = formatTokenRate(tokenRate);
-  // 缩进 50px(34px 头像 + 16px gap)与气泡正文列对齐,渲染在气泡下方。
+  // 有头像态缩进 50px(34px 头像 + 16px gap)对齐正文列；无头像态左缘 0px 对齐。
   return (
     <div className="px-6 -mt-2 pb-3 animate-fade-in">
-      <div className="max-w-[var(--content-max)] mx-auto flex items-center gap-2 pl-[50px] min-w-0">
+      <div className={`max-w-[var(--content-max)] mx-auto flex items-center gap-2 ${showChatAvatar ? 'pl-[50px]' : ''} min-w-0`}>
         <LiveStatusLine label={label} startedAt={streamStart} className="min-w-0" />
         {rateText && (
           <span
@@ -4330,14 +4363,14 @@ const SessionArtifactsButton = React.memo(function SessionArtifactsButton({
       data-testid="session-artifacts-btn"
       data-artifact-count={String(coreCount)}
       onClick={handleClick}
-      title={coreCount > 0 ? `会话制品（${coreCount} 项核心制品）` : '打开会话制品抽屉（Artifacts）'}
-      aria-label={coreCount > 0 ? `会话制品，共 ${coreCount} 项核心制品` : '会话制品'}
+      title={coreCount > 0 ? `会话产物（${coreCount} 项核心产物）` : '打开会话产物抽屉（Artifacts）'}
+      aria-label={coreCount > 0 ? `会话产物，共 ${coreCount} 项核心产物` : '会话产物'}
       className={compact
         ? 'ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'
         : 'inline-flex items-center gap-1 h-7 px-2 rounded-control text-[0.75rem] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'}
     >
       <Layers size={compact ? 11 : 13} className="shrink-0" />
-      <span>制品</span>
+      <span>产物</span>
       {badgeText && (
         <span className="min-w-[16px] h-[15px] px-1 rounded-full bg-accent-subtle text-accent text-[0.6875rem] font-mono font-medium leading-none inline-flex items-center justify-center tabular-nums">
           {badgeText}
@@ -4525,6 +4558,7 @@ const reconcileLoops = new Set();
 const RECONCILE_LOOP_GAP_MS = 5000;
 
 const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileChrome = false, isHidden = false }) {
+  const showChatAvatar = useStore((s) => s.showChatAvatar);
   // Split-mode tab routing: when tabIndex===1 we render the SECOND pane and
   // read from secondary{Session,Messages} + write back via setSecondarySession
   // / setSecondaryMessages. tabIndex===0 keeps the legacy globals untouched
@@ -12339,14 +12373,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         if (!targetUuid) {
           if (cur.canLoadOlder) {
             void confirmDialog(
-              '该制品对应的对话回合位于尚未加载的更早历史分页中，是否立即加载更早消息？',
+              '该产物对应的对话回合位于尚未加载的更早历史分页中，是否立即加载更早消息？',
               { confirmText: '加载更早消息', cancelText: '取消' },
             ).then((ok) => {
               if (ok) void jumpTurnCtxRef.current?.handleLoadOlder?.();
             });
           } else {
             void confirmDialog(
-              '当前已加载的对话历史中未找到该制品对应的回合（可能位于更早未加载分页或已被裁剪）。',
+              '当前已加载的对话历史中未找到该产物对应的回合（可能位于更早未加载分页或已被裁剪）。',
               { confirmText: '知道了', cancelText: '关闭' },
             );
           }
@@ -13253,9 +13287,9 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 // 词只从 liveStatusLabel 取(与流式行同一个选词函数、同一个 stopping 状态),这里不手写词表。
                 <div className="px-6 py-4 animate-fade-in">
                   <div className="max-w-[var(--content-max)] mx-auto flex items-start gap-4">
-                    <ProviderAvatar model={streamingModel} size={34} thinking />
+                    {showChatAvatar && <ProviderAvatar model={streamingModel} size={34} thinking />}
                     <div className="flex-1 min-w-0">
-                      <div className="flex items-center min-h-[34px]">
+                      <div className={`flex items-center ${showChatAvatar ? 'min-h-[34px]' : 'min-h-[24px]'}`}>
                         <LiveStatusLine
                           label={liveStatusLabel({ stopping, compacting, sawModelOutput: false })}
                           startedAt={streamStartRef.current}
@@ -13292,7 +13326,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                   并存不互斥:那行说"正在产出什么",这行说"为什么在等"。缩进对齐正文列。 */}
               {liveVisible && isStreaming && liveStatus && (
                 <div className="px-6 -mt-1 pb-3 animate-fade-in">
-                  <div className="max-w-[var(--content-max)] mx-auto pl-[50px]">
+                  <div className={`max-w-[var(--content-max)] mx-auto ${showChatAvatar ? 'pl-[50px]' : ''}`}>
                     <div className="flex items-center gap-2 text-[0.8125rem] text-ink-faint font-body">
                       <Loader2 size={11} className="animate-spin shrink-0 text-amber-600" />
                       <span>{liveStatus.text}</span>
@@ -13306,7 +13340,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               {/* r151a:自动档审核进行中(CLI 的 permission_check_status)。按 tool_use_id 找不到工具名时说"操作"。 */}
               {liveVisible && isStreaming && auditChecking.length > 0 && (
                 <div className="px-6 -mt-1 pb-3 animate-fade-in">
-                  <div className="max-w-[var(--content-max)] mx-auto pl-[50px]">
+                  <div className={`max-w-[var(--content-max)] mx-auto ${showChatAvatar ? 'pl-[50px]' : ''}`}>
                     <div data-testid="audit-checking" className="flex items-center gap-2 text-[0.8125rem] text-ink-faint font-body">
                       <Loader2 size={11} className="animate-spin shrink-0 text-emerald-600" />
                       <span>{auditChecking[auditChecking.length - 1].toolName ? `正在审核 ${auditChecking[auditChecking.length - 1].toolName}…` : '正在审核操作…'}</span>
@@ -15634,6 +15668,8 @@ function MobileAppearancePage({ push }) {
   const readingFont = useStore((s) => s.readingFont);
   const chatMode = useStore((s) => s.chatMode);
   const setChatMode = useStore((s) => s.setChatMode);
+  const showChatAvatar = useStore((s) => s.showChatAvatar);
+  const setShowChatAvatar = useStore((s) => s.setShowChatAvatar);
   const extraThemeFamilies = useStore((s) => s.extraThemeFamilies);
   const famName = [...THEME_FAMILIES, ...extraThemeFamilies].find((f) => f.id === themeFamily)?.name || '默认';
   const fontName = FONT_OPTIONS.find((f) => f.id === readingFont)?.name || readingFont;
@@ -15652,6 +15688,25 @@ function MobileAppearancePage({ push }) {
       </div>
       <MobileMenuRow icon={Type} label="界面与正文字体" value={fontName} onClick={() => push('readingfont')} />
       <div className="px-4 pt-2 pb-2 text-[0.75rem] text-ink-faint font-body">对话显示</div>
+      <div className="px-4 py-2 flex items-center justify-between gap-3">
+        <span className="text-[0.875rem] text-ink font-body">显示对话头像</span>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={showChatAvatar}
+          data-testid="mobile-show-chat-avatar-toggle"
+          onClick={() => setShowChatAvatar(!showChatAvatar)}
+          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+            showChatAvatar ? 'bg-accent border-accent' : 'bg-canvas-deep border-canvas-sunken'
+          }`}
+        >
+          <span
+            className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+              showChatAvatar ? 'translate-x-4' : 'translate-x-0.5'
+            }`}
+          />
+        </button>
+      </div>
       <MobileMenuRow icon={MessageSquare} label="聊天模式" value={chatMode ? '开' : '关'} chevron={false} onClick={() => setChatMode(!chatMode)} />
       <div className="px-4 pt-1 text-[0.75rem] text-ink-faint font-body leading-snug">开启后折叠思考/工具/子代理/技能,只看对话文本,配「微信」配色最像微信</div>
       {/* P2.3:设置「外观」tab 删除后,加载动画与对话区背景在手机端的入口迁到这里

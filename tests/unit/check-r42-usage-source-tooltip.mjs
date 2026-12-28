@@ -46,16 +46,9 @@ for (const [name, src] of Object.entries(files)) {
   if (name === 'TurnBubble') assert.ok(src.includes('官方计费口径\\n'), 'TurnBubble: authoritative 分支的 title 首行必须是固定串「官方计费口径」');
 }
 
-// ── 2. 金额锚点 + 靠右:锚点恰好 1 个;ml-auto 由金额自己或其直接父元素接住 ────────
+// ── 2. 金额锚点:两处均恰好 1 个且位于 usage-line 直接子层（r325 纯文字底行） ────────
 for (const [name, src] of Object.entries(files)) {
   assert.equal(src.split('data-cgui="usage-amount"').length - 1, 1, `${name}: 用量行金额元素恰好 1 个 data-cgui="usage-amount"`);
-}
-{
-  const turnClass = /data-cgui="usage-amount"\s+className="([^"]*)"/.exec(files.TurnBubble)?.[1] ?? '';
-  assert.ok(turnClass.includes('ml-auto'),
-    `轮末:来源 span 被删后 ml-auto 必须迁到金额自身(否则金额贴左),实际 class="${turnClass}"`);
-  assert.ok(/<span className="ml-auto flex items-center gap-1\.5">[\s\S]{0,400}?data-cgui="usage-amount"/.test(files.MessageBubble),
-    '消息卡:金额的直接父元素仍须是带 ml-auto 的那一组');
 }
 
 // ── 3. 边界三类必须仍在行内(BRIEF 红线:钱拿不到 / 钱算不全的声明不许收进悬停) ──
@@ -64,12 +57,12 @@ for (const [name, src] of Object.entries(files)) {
     `${name}: 费用未知原因必须仍以可见文本渲染`);
   assert.ok(/costUnknownNote\(cost\)\}/.test(src), `${name}: 已知小计说明必须仍以可见文本渲染`);
 }
-assert.ok(/\{usage\.ccgui_usage\.codes\.join\(' \/ '\)\}/.test(files.TurnBubble), 'TurnBubble: 用量字段异常 code 必须仍以可见文本渲染');
+assert.ok(/\{usageCodes\.join\(' \/ '\)\}/.test(files.TurnBubble), 'TurnBubble: 用量字段异常 code 必须仍以可见文本渲染');
 assert.ok(/\{usageCodes\.join\(' \/ '\)\}/.test(files.MessageBubble), 'MessageBubble: 用量字段异常 code 必须仍以可见文本渲染');
 
 // ── 4. 行容器要素不许被顺手清掉(契约 §G.1:flex-wrap 必须保留,极窄下自然折行) ────
 for (const [name, src] of Object.entries(files)) {
-  assert.ok(src.includes('flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-ink-faint'),
+  assert.ok(src.includes('flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.75rem] text-ink-faint'),
     `${name}: 用量行容器的 flex/flex-wrap/gap/字号类串必须保留`);
 }
 

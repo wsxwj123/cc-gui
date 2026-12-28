@@ -1391,11 +1391,11 @@ export function ArtifactDock() {
             type="button"
             data-testid="artifact-dock-open-drawer"
             onClick={openInArtifactsDrawer}
-            title="在制品抽屉中查看"
+            title="在产物抽屉中查看"
             className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-[#cabba0] hover:text-[#e8e2d6] hover:bg-[#3a342b] transition-colors whitespace-nowrap"
           >
             <Layers size={11} className="shrink-0" />
-            <span>在制品抽屉中查看</span>
+            <span>在产物抽屉中查看</span>
           </button>
         )}
         <CopyButton text={code} />

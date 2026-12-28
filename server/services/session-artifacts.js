@@ -2761,7 +2761,7 @@ async function resolveTier2ForArtifact(artifact, { sessionKey, home, projectsDir
 
   const { path: cleanPath, isUnsafeNetworkOrDevice } = stripLocalWinLongPrefix(artifact.filePath);
   if (isUnsafeNetworkOrDevice || isProtectedArtifactPath(artifact.filePath, cleanPath, { home: effHome })) {
-    throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品路径受安全策略保护，禁止访问');
+    throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该产物路径受安全策略保护，禁止访问');
   }
   if (!isNativeOsAbsolute(cleanPath)) return new Map();
 
@@ -2790,7 +2790,7 @@ async function resolveTier2ForArtifact(artifact, { sessionKey, home, projectsDir
     });
     if (!gate.ok) {
       if (gate.status === 403 || gate.status === 504) {
-        throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品路径越界或受安全策略保护，禁止访问');
+        throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该产物路径越界或受安全策略保护，禁止访问');
       }
       return new Map();
     }
@@ -2801,7 +2801,7 @@ async function resolveTier2ForArtifact(artifact, { sessionKey, home, projectsDir
         headCwd,
         headCwdReal,
       })) {
-      throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品路径受安全策略保护，禁止访问');
+      throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该产物路径受安全策略保护，禁止访问');
     }
     targetReal = gate.real;
   }
@@ -2811,7 +2811,7 @@ async function resolveTier2ForArtifact(artifact, { sessionKey, home, projectsDir
     st = await lstat(targetReal);
   } catch (err) {
     if (err?.code === 'ELOOP' || err?.code === 'EACCES' || err?.code === 'EPERM') {
-      throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品路径受安全策略保护，禁止访问');
+      throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该产物路径受安全策略保护，禁止访问');
     }
     return new Map();
   }
@@ -3062,12 +3062,12 @@ export async function getSessionArtifactVersion({
 
   // 优先检查静态受保护哈希集合 → 恒定 403 ARTIFACT_FORBIDDEN
   if (index.forbiddenArtifactIds.has(artifactId)) {
-    throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品属于受保护路径，禁止访问');
+    throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该产物属于受保护路径，禁止访问');
   }
 
   const artifact = index.artifactsById.get(artifactId);
   if (!artifact) {
-    throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到指定的制品');
+    throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到指定的产物');
   }
 
   // 对落盘文件实时 lstat + 动态符号链复核（绝不改写静态缓存）
@@ -3083,14 +3083,14 @@ export async function getSessionArtifactVersion({
       headCwdReal,
     });
     if (probe.forbiddenNow) {
-      throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品当前指向受保护或越界路径，禁止访问');
+      throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该产物当前指向受保护或越界路径，禁止访问');
     }
     existsOnDisk = probe.existsOnDisk;
   }
 
   const targetVer = artifact.versions.find((v) => v.version === version);
   if (!targetVer) {
-    throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到指定的制品版本');
+    throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到指定的产物版本');
   }
 
   let snapshotQuality = targetVer.snapshotQuality;
@@ -3199,12 +3199,12 @@ export async function getSessionArtifactDiff({
 
   // 优先检查静态受保护哈希集合 → 恒定 403 ARTIFACT_FORBIDDEN
   if (index.forbiddenArtifactIds.has(artifactId)) {
-    throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品属于受保护路径，禁止访问');
+    throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该产物属于受保护路径，禁止访问');
   }
 
   const artifact = index.artifactsById.get(artifactId);
   if (!artifact) {
-    throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到指定的制品');
+    throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到指定的产物');
   }
 
   let existsOnDisk = false;
@@ -3219,7 +3219,7 @@ export async function getSessionArtifactDiff({
       headCwdReal,
     });
     if (probe.forbiddenNow) {
-      throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该制品当前指向受保护或越界路径，禁止访问');
+      throw new ArtifactServiceError(403, 'ARTIFACT_FORBIDDEN', '该产物当前指向受保护或越界路径，禁止访问');
     }
     existsOnDisk = probe.existsOnDisk;
   }
@@ -3227,7 +3227,7 @@ export async function getSessionArtifactDiff({
   const verFrom = artifact.versions.find((v) => v.version === fromVersion);
   const verTo = artifact.versions.find((v) => v.version === toVersion);
   if (!verFrom || !verTo) {
-    throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到指定的制品版本');
+    throw new ArtifactServiceError(404, 'ARTIFACT_NOT_FOUND', '未找到指定的产物版本');
   }
 
   if (fromVersion === toVersion) {

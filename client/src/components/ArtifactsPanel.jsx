@@ -757,7 +757,7 @@ export function ArtifactsPanel() {
             setListError(null);
             return;
           }
-          setListError(body?.error || `加载制品列表失败 (${res.status})`);
+          setListError(body?.error || `加载产物列表失败 (${res.status})`);
           return;
         }
         const nextList = Array.isArray(body?.artifacts) ? body.artifacts : [];
@@ -803,7 +803,7 @@ export function ArtifactsPanel() {
       })
       .catch((err) => {
         if (epoch !== sessionEpochRef.current || ctrl.signal.aborted || err?.name === 'AbortError') return;
-        setListError(err?.message || '加载制品列表失败');
+        setListError(err?.message || '加载产物列表失败');
       })
       .finally(() => {
         releaseTrackedController(ctrl);
@@ -1061,7 +1061,7 @@ export function ArtifactsPanel() {
           : null,
       );
       setDiffLoading(false);
-      setDiffError(versionDetail?.diffFromPrev ? null : '当前制品仅有一个版本，无历史对比差异');
+      setDiffError(versionDetail?.diffFromPrev ? null : '当前产物仅有一个版本，无历史对比差异');
       return undefined;
     }
     if (!diffBaseVersion || !effectiveSid || !effectiveProjectHash) return undefined;
@@ -1523,7 +1523,7 @@ export function ArtifactsPanel() {
       let cancelledByUser = false;
       try {
         const chosen = await tauriSaveDialog({
-          title: '导出制品',
+          title: '导出产物',
           defaultPath: suggestedName,
         });
         if (chosen === null) {
@@ -1731,7 +1731,7 @@ export function ArtifactsPanel() {
     >
       {/* 顶栏：3 选 1 互斥筛选标签 + 本地文件预览入口 + 手动刷新 */}
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 border-b border-canvas-deep bg-canvas-warm/40">
-        <div className="flex items-center gap-1 min-w-0 flex-wrap" role="tablist" aria-label="制品类别筛选">
+        <div className="flex items-center gap-1 min-w-0 flex-wrap" role="tablist" aria-label="产物类别筛选">
           {FILTER_TABS.map((tab) => {
             const active = activeFilter === tab.id;
             return (
@@ -1774,8 +1774,8 @@ export function ArtifactsPanel() {
           <button
             type="button"
             onClick={handleManualRefresh}
-            title="刷新会话制品列表"
-            aria-label="刷新会话制品列表"
+            title="刷新会话产物列表"
+            aria-label="刷新会话产物列表"
             className="w-6 h-6 rounded inline-flex items-center justify-center text-ink-muted hover:text-ink hover:bg-canvas-warm shrink-0 transition-colors"
           >
             <RefreshCw size={12} className={listLoading ? 'animate-spin' : ''} />
@@ -1856,7 +1856,7 @@ export function ArtifactsPanel() {
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-ink-soft hover:text-ink hover:bg-canvas border border-canvas-deep shrink-0"
               >
                 <ArrowLeft size={11} />
-                <span>返回制品列表</span>
+                <span>返回产物列表</span>
               </button>
               <span className="text-[0.75rem] font-mono text-ink truncate" title={localPreview.path}>
                 {localPreview.name}
@@ -1893,7 +1893,7 @@ export function ArtifactsPanel() {
       <>
       {listTruncated && (
         <div className="shrink-0 px-3 py-1 text-[0.75rem] font-body text-warning bg-warning/10 border-b border-canvas-deep">
-          当前会话制品数量较多，已按最近更新时间优先展示（最多 200 条）。
+          当前会话产物数量较多，已按最近更新时间优先展示（最多 200 条）。
         </div>
       )}
 
@@ -1917,7 +1917,7 @@ export function ArtifactsPanel() {
           {listLoading ? (
             <div className="inline-flex items-center gap-1.5 text-xs text-ink-faint font-body">
               <Loader2 size={14} className="animate-spin" />
-              <span>正在聚合会话制品…</span>
+              <span>正在聚合会话产物…</span>
             </div>
           ) : (
             <>
@@ -1927,7 +1927,7 @@ export function ArtifactsPanel() {
                   ? '本会话暂无文档或实施计划'
                   : activeFilter === 'preview'
                     ? '本会话暂无 HTML / SVG / Mermaid / React 交互预览'
-                    : '本会话暂无文档、计划或交互预览制品'}
+                    : '本会话暂无文档、计划或交互预览产物'}
               </div>
             </>
           )}
@@ -1989,19 +1989,19 @@ export function ArtifactsPanel() {
             <Splitter
               axis="x"
               testId="artifact-list-resizer"
-              ariaLabel="调节制品列表宽度"
+              ariaLabel="调节产物列表宽度"
               onMouseDown={onListWidthDrag}
               onDoubleClick={resetListWidth}
-              title="拖动调节制品列表宽度（双击恢复默认）"
+              title="拖动调节产物列表宽度（双击恢复默认）"
             />
           ) : (
             <Splitter
               axis="y"
               testId="artifact-list-height-resizer"
-              ariaLabel="调节制品列表高度"
+              ariaLabel="调节产物列表高度"
               onMouseDown={onListHeightDrag}
               onDoubleClick={resetListHeight}
-              title="拖动调节制品列表高度（双击恢复默认）"
+              title="拖动调节产物列表高度（双击恢复默认）"
             />
           )}
 
@@ -2018,7 +2018,7 @@ export function ArtifactsPanel() {
                     {activeVersions.length > 0 && (
                       <select
                         data-testid="artifact-version-select"
-                        aria-label="选择制品版本"
+                        aria-label="选择产物版本"
                         value={effectiveVersionNum || 1}
                         onChange={handleVersionChange}
                         className="h-6 px-1.5 rounded border border-canvas-deep bg-canvas text-[0.75rem] font-mono text-ink-soft focus:outline-none focus:border-accent shrink-0"
@@ -2041,7 +2041,7 @@ export function ArtifactsPanel() {
                     )}
                     {activeArtifact.versionsTruncated && (
                       <span
-                        title="单个制品仅保留最新 100 个版本"
+                        title="单个产物仅保留最新 100 个版本"
                         className="text-[0.75rem] font-body px-1.5 py-0.5 rounded bg-canvas-deep/60 text-ink-muted shrink-0"
                       >
                         仅保留最新 100 版

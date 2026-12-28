@@ -51,6 +51,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   // 复制出的卡片撞源会话的 id —— 不校验就会在分支窗格里渲染【源会话正在流的实时内容】,
   // 停止键也会停到源会话。归属不符时按"数据不可用"处理(走下面的 !agent 早退)。
   const agent = resolveOwnedAgent(useStore((s) => s.activeAgents[agentId]), parentSessionId);
+  const showChatAvatar = useStore((s) => s.showChatAvatar);
   // hooks 必须在下面的早退 return 之前(rules-of-hooks)。
   const scrollRef = useRef(null);
   const followBottomRef = useRef(true);
@@ -442,7 +443,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
               r244:与主会话一样,状态行由最后一个工作组的头行承载时底部不再另起一行。 */}
           {working && !liveLineHosted && (
             <div className="px-6 -mt-2 pb-3 animate-fade-in">
-              <div className="max-w-[var(--content-max)] mx-auto flex items-center gap-2 pl-[50px] min-w-0">
+              <div className={`max-w-[var(--content-max)] mx-auto flex items-center gap-2 ${showChatAvatar ? 'pl-[50px]' : ''} min-w-0`}>
                 <LiveStatusLine label={subagentLiveLabel(agent, blocks)} startedAt={agent.startedAt} className="min-w-0" />
               </div>
             </div>
