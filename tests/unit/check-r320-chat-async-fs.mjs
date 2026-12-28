@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // r320-chat-async-fs 白盒单测（R217-3）：
-// 覆盖 statWithin（正常/ENOENT/非法入参/Windows UNC 零碰盘/超时不阻塞/滞后 reject 吞噬/并发去重/按卷熔断与恢复）、
-// canonicalCwdJs 与 canonicalCwdWithin 同口径对齐、
+// 覆盖 statWithin（正常/ENOENT/非法入参/Windows UNC 零碰盘/超时不阻塞/滞后 reject 吞噬/并发去重/按卷熔断与隔离恢复）、
+// canonicalCwd 与 canonicalCwdWithin 同走 binding.realpath 口径一致、
 // contextHintsMatchAsync（正常/符号链/大小写/projectHash 短路/复用 meta.canonicalCwd/超时）、
 // chatCompatKeyAsync（与同步 chatCompatKey 逐字一致/项目 settings mtime/bumpMcpWorkspaceEpoch/慢盘降级）、
 // slotProjectDirName win32 异步限时与零测试特判，以及 chat.js / safe-path.js 关键源码哨兵。
@@ -29,7 +29,7 @@ for (const k of Object.keys(process.env)) {
 const safePath = await import('../../server/utils/safe-path.js');
 const chatMod = await import('../../server/routes/chat.js');
 
-const { statWithin, canonicalCwdJs, canonicalCwdWithin, isVolumeStuck } = safePath;
+const { statWithin, canonicalCwd, canonicalCwdWithin, isVolumeStuck } = safePath;
 const {
   chatCompatKey,
   chatCompatKeyAsync,
@@ -197,7 +197,7 @@ try {
     assert.ok(Date.now() - t0 < 80, '熔断短路期间不得等待');
     assert.deepEqual(calls, ['/Volumes/r320-nas/proj-a'], '同卷子路径不得再次调用 statOf');
 
-    // 3. probe 标记不误伤 gate，也不影响其他卷
+    // 3. probe 标记不误伤 gate，不影响其他卷，且与另一自定义桩及默认 DEFAULT_VOLUME_FS 桶互不串桶
     const rGate = await statWithin('/Volumes/r320-nas/proj-gate', {
       platform: 'darwin',
       timeoutMs: 200,
@@ -211,6 +211,18 @@ try {
       statOf: controllableStat,
     });
     assert.equal(rOther.stat?.mtimeMs, 2, '其他卷不得受影响');
+    const isolatedStub = async () => ({ isDirectory: () => true, mtimeMs: 7 });
+    const rIsolated = await statWithin('/Volumes/r320-nas/proj-b', {
+      platform: 'darwin',
+      timeoutMs: 200,
+      statOf: isolatedStub,
+    });
+    assert.equal(rIsolated.stat?.mtimeMs, 7, '不同自定义 statOf 桩之间不得串桶');
+    assert.equal(
+      isVolumeStuck('/Volumes/r320-nas/proj-b', { platform: 'darwin' }),
+      false,
+      '自定义 statOf 桩超时不得污染生产默认 DEFAULT_VOLUME_FS 桶',
+    );
 
     // 4. 释放底层挂起 Promise 后，同卷熔断自动清除并恢复正常
     releaseFirst();
@@ -329,8 +341,8 @@ try {
     assert.ok(ticks >= 2, `ticks=${ticks}`);
   });
 
-  console.log('[3. chatCompatKeyAsync & canonicalCwdJs 口径对齐]');
-  await check('与同步 chatCompatKey 逐字一致（含项目 settings.json / settings.local.json、canonicalCwdJs 与 bumpMcpWorkspaceEpoch）', async () => {
+  console.log('[3. chatCompatKeyAsync & canonicalCwd 口径对齐]');
+  await check('与同步 chatCompatKey 逐字一致（含未预解析原始目录 canonicalCwd/canonicalCwdWithin 一致、项目 settings 与 bumpMcpWorkspaceEpoch）', async () => {
     const wsA = path.join(TMP, 'compat-ws-a');
     const wsB = path.join(TMP, 'compat-ws-b');
     fs.mkdirSync(path.join(wsA, '.claude'), { recursive: true });
@@ -338,13 +350,16 @@ try {
     fs.writeFileSync(path.join(wsA, '.claude', 'settings.json'), '{"a":1}');
     fs.writeFileSync(path.join(wsA, '.claude', 'settings.local.json'), '{"b":2}');
 
-    // canonicalCwdJs 与 canonicalCwdWithin 严格同口径
-    assert.equal(canonicalCwdJs(wsA), (await canonicalCwdWithin(wsA)).canonical);
-    assert.equal(
-      canonicalCwdJs('C:/PROGRA~1/App/', 'win32'),
-      (await canonicalCwdWithin('C:/PROGRA~1/App/', { platform: 'win32', realpathOf: async (p) => p })).canonical,
-      'win32 8.3 短名形态下同步与异步键归一口径须逐字节一致',
-    );
+    // 用未经 realpathSync 预解析的 mkdtempSync 原始路径验证 canonicalCwd 与 canonicalCwdWithin 逐字节一致
+    const rawTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'r320-raw-parity-'));
+    try {
+      const syncRaw = canonicalCwd(rawTmp);
+      const asyncRaw = await canonicalCwdWithin(rawTmp);
+      assert.equal(asyncRaw.timedOut, undefined);
+      assert.equal(asyncRaw.canonical, syncRaw, '未预先 realpathSync 的原始目录上 canonicalCwd 与 canonicalCwdWithin 须逐字节一致');
+    } finally {
+      fs.rmSync(rawTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
 
     const baseArgs = (workingDir) => ({
       workingDir,
@@ -423,7 +438,7 @@ try {
     const stripComments = (s) => s.replace(/\/\/.*$/gm, '');
 
     // safe-path: 生产默认 realpathPromise 与 statPromise 共享 DEFAULT_VOLUME_FS
-    assert.match(safeSrc, /fn === realpathPromise \|\| fsFn === statPromise|fsFn === realpathPromise \|\| fsFn === statPromise/);
+    assert.match(safeSrc, /fsFn === realpathPromise \|\| fsFn === statPromise/);
 
     // slotProjectDirName: win32 分支不得存在 resolveOpts.realpathOf 测试特判或同步 canonicalCwd 回退
     const slotStart = chatSrc.indexOf('export async function slotProjectDirName(');
@@ -467,6 +482,8 @@ try {
     const iTrust = ctxCode.indexOf('isWorkspaceTrusted(cwd)');
     const iFastPath = ctxCode.indexOf('getContextUsage');
     assert.ok(iTimeoutGuard > 0 && iTimeoutGuard < iTrust && iTrust < iFastPath, 'statWithin 超时须在信任门禁和快路之前 fail-closed');
+    const timeoutGuardBlock = ctxCode.slice(iTimeoutGuard, iTrust);
+    assert.match(timeoutGuardBlock, /return\s+res\.status\(400\)\.json\([\s\S]*?'context-cwd-invalid'/, 'if (cwdStat.timedOut) 分支体须直接 return res.status(400) 并返回 context-cwd-invalid');
   });
 } finally {
   if (SAVED_HOME === undefined) delete process.env.HOME;

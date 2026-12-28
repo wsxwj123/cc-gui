@@ -31,20 +31,8 @@ export function canonicalCwd(p, platform = process.platform) {
   return finalCwdForm(s, platform);
 }
 
-// r320:与 canonicalCwdWithin 同口径的同步版(使用 JS 实现的 realpathSync,不展开 Windows 8.3 短名),
-// 供同步/异步共用的内存键表(如 chat.js 的 mcpWorkspaceEpochs)保持跨平台(含 Windows 8.3 短名)键名逐字节一致。
-export function canonicalCwdJs(p, platform = process.platform) {
-  const t = trimCwdText(p);
-  if (!t.text) return '';
-  let s = t.text;
-  if (!isWindowsNetworkPath(t.trimmed, platform)) {
-    try { s = realpathSync(s); } catch { /* 不存在/无权限 → 回落归一化后的原串 */ }
-  }
-  return finalCwdForm(s, platform);
-}
-
-// canonicalCwd 的限时异步版(r243 审计后定案第 5 条):口径相同,取真实路径改走 realpathOutcome(限时、同路径在途合并、按卷熔断;
-// 用 fs/promises 的 realpath,不展开 Windows 8.3 短名,比对的两侧须同用本函数)。返回 { canonical } | { timedOut: true }。
+// canonicalCwd 的限时异步版(r243 审计后定案第 5 条):口径与 canonicalCwd 一致,取真实路径改走 realpathOutcome(限时、同路径在途合并、按卷熔断;
+// Node.js 的 fs/promises.realpath 与 realpathSync.native 同走底层 binding.realpath,在 Windows 上均展开 8.3 短名)。返回 { canonical } | { timedOut: true }。
 export async function canonicalCwdWithin(p, { platform = process.platform, timeoutMs = REALPATH_TIMEOUT_MS, realpathOf = realpathPromise } = {}) {
   const t = trimCwdText(p);
   if (!t.text) return { canonical: '' };

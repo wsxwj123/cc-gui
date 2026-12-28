@@ -38,7 +38,7 @@ import { resolveClaude, resolveSdkClaude, logSdkClaudeOnce, getSdkCliVersion, re
 import { winCmdSpawnSpec, spawnViaCmdExe } from '../utils/win-cmd.js';
 import { repairOfficialCompat } from '../utils/session-repair.js';
 import { contextTimeoutBudget, latestCountTokensOutcome } from '../utils/context-tokens.js';
-import { canonicalCwd, canonicalCwdJs, canonicalCwdWithin, statWithin, resolveProjectDirName, sameProjectDirName, isWindowsNetworkPath, PATH_GATE_MESSAGES, checkWorkspacePath } from '../utils/safe-path.js';
+import { canonicalCwd, canonicalCwdWithin, statWithin, resolveProjectDirName, sameProjectDirName, isWindowsNetworkPath, PATH_GATE_MESSAGES, checkWorkspacePath } from '../utils/safe-path.js';
 import { GENUI_SECTION_TEXT } from '../utils/genui-section.js';
 import {
   WF_SAFE_ID, WF_RUN_ID, WF_AGENT_ID, WF_TOOL_USE_ID, WF_MAX_SNAPSHOT_BYTES,
@@ -2997,12 +2997,12 @@ let pendingSelfPermWrite = false;
 // MCP 服务器(命令行原生,写进命令行配置)成功后加一:这个工作区所有现存进程的兼容键随即过期(mcpWs 不在
 // DEFERRABLE_KEY_FIELDS 里),下一条消息关旧开新、从配置读到新状态;已在进程里调用成功的由 withMcpWsEpoch 改成新代数。
 // 不 touch 全局换代戳,别的工作区的键不变。
-// r320:mcpWorkspaceEpochs 读写两侧统一用 JS 版 realpath(canonicalCwdJs / canonicalCwdWithin,均不展开 Windows 8.3 短名),
-// 保证同步 chatCompatKey、异步 chatCompatKeyAsync 与 bumpMcpWorkspaceEpoch 在 Windows 8.3 短名路径下键名逐字节一致。
+// r320:mcpWorkspaceEpochs 读写两侧(canonicalCwd / canonicalCwdWithin)与 liveQueryEntries 统一走底层 binding.realpath
+// (realpathSync.native 与 fs/promises.realpath 在 Windows 上均展开 8.3 短名),三方键名口径一致。
 const mcpWorkspaceEpochs = new Map();
 function mcpWorkspaceEpoch(cwd) {
   if (!mcpWorkspaceEpochs.size) return 0; // 从没停用 / 启用过:不取真实路径
-  const key = canonicalCwdJs(cwd || '');
+  const key = canonicalCwd(cwd || '');
   return (key && mcpWorkspaceEpochs.get(key)) || 0;
 }
 async function mcpWorkspaceEpochAsync(cwd, opts = {}) {
@@ -3012,7 +3012,7 @@ async function mcpWorkspaceEpochAsync(cwd, opts = {}) {
   return mcpWorkspaceEpochs.get(r.canonical) || 0;
 }
 export function bumpMcpWorkspaceEpoch(cwd) { // export 仅为可单测;运行时经注入给取数层的 bumpMcpEpoch 调用
-  const key = canonicalCwdJs(cwd || '');
+  const key = canonicalCwd(cwd || '');
   if (!key) return null;
   const next = (mcpWorkspaceEpochs.get(key) || 0) + 1;
   mcpWorkspaceEpochs.set(key, next);
