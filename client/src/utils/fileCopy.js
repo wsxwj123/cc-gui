@@ -14,10 +14,10 @@ export const COPY_TEXT_MAX_BYTES = 5 * 1024 * 1024;
  *  - 其余二进制(pdf / 音视频 / word / 压缩包等 binary)→ null(不显示);
  *  - 读取中 / 出错 / 编辑态 → null。
  */
-export function copyButtonKind({ isImage, isVideo, isAudio, isPdf, binary, loading, error, editing } = {}) {
+export function copyButtonKind({ isImage, isVideo, isAudio, isPdf, isOffice, binary, loading, error, editing } = {}) {
   if (loading || error || editing) return null;
   if (isImage) return 'image';
-  if (isVideo || isAudio || isPdf) return null;
+  if (isVideo || isAudio || isPdf || isOffice) return null;
   if (binary) return null;
   return 'text';
 }

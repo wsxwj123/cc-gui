@@ -17,12 +17,12 @@ import {
   Circle as L_Circle, CircleSlash as L_CircleSlash, ClipboardCopy as L_ClipboardCopy, ClipboardList as L_ClipboardList, Clock as L_Clock, CloudDownload as L_CloudDownload,
   Code2 as L_Code2, Columns2 as L_Columns2, Copy as L_Copy, CornerLeftUp as L_CornerLeftUp, Cpu as L_Cpu, Download as L_Download,
   Edit3 as L_Edit3, ExternalLink as L_ExternalLink, Eye as L_Eye, EyeOff as L_EyeOff, File as L_File, FileDiff as L_FileDiff,
-  FilePlus2 as L_FilePlus2, FileText as L_FileText, Film as L_Film, Folder as L_Folder, FolderOpen as L_FolderOpen, FolderTree as L_FolderTree,
+  FilePlus2 as L_FilePlus2, FileSpreadsheet as L_FileSpreadsheet, FileText as L_FileText, Film as L_Film, Folder as L_Folder, FolderOpen as L_FolderOpen, FolderTree as L_FolderTree,
   FormInput as L_FormInput, Gauge as L_Gauge, GitBranch as L_GitBranch, GitMerge as L_GitMerge, Globe as L_Globe, Hash as L_Hash,
   HelpCircle as L_HelpCircle, History as L_History, Image as L_Image, Layers as L_Layers, LayoutGrid as L_LayoutGrid, ListChecks as L_ListChecks,
   Loader2 as L_Loader2, Lock as L_Lock, LogIn as L_LogIn, LogOut as L_LogOut, MapPin as L_MapPin, Maximize2 as L_Maximize2,
   Menu as L_Menu, MessageSquare as L_MessageSquare, MessageSquareWarning as L_MessageSquareWarning, MessagesSquare as L_MessagesSquare, Minimize2 as L_Minimize2, Minus as L_Minus, Monitor as L_Monitor,
-  Moon as L_Moon, MoreHorizontal as L_MoreHorizontal, MoreVertical as L_MoreVertical, Package as L_Package, Palette as L_Palette, PanelLeft as L_PanelLeft, PanelRight as L_PanelRight,
+  Moon as L_Moon, MoreHorizontal as L_MoreHorizontal, MoreVertical as L_MoreVertical, Music as L_Music, Package as L_Package, Palette as L_Palette, PanelLeft as L_PanelLeft, PanelRight as L_PanelRight,
   Paperclip as L_Paperclip, Pencil as L_Pencil, Pin as L_Pin, PinOff as L_PinOff, Play as L_Play, PlayCircle as L_PlayCircle, Plug as L_Plug, Plus as L_Plus,
   Puzzle as L_Puzzle, Redo2 as L_Redo2, RefreshCw as L_RefreshCw, RotateCcw as L_RotateCcw, RotateCw as L_RotateCw, Save as L_Save, Scissors as L_Scissors,
   Search as L_Search, Send as L_Send, Server as L_Server, Settings as L_Settings, Shield as L_Shield, ShieldAlert as L_ShieldAlert,
@@ -109,6 +109,7 @@ export const EyeOff = wrap(null, L_EyeOff);
 export const File = wrap(null, L_File);
 export const FileDiff = wrap(null, L_FileDiff);
 export const FilePlus2 = wrap(null, L_FilePlus2);
+export const FileSpreadsheet = wrap(null, L_FileSpreadsheet);
 export const FileText = wrap("file", L_FileText);
 export const Film = wrap(null, L_Film);
 export const Folder = wrap("folder", L_Folder);
@@ -142,6 +143,7 @@ export const Monitor = wrap(null, L_Monitor);
 export const Moon = wrap(null, L_Moon);
 export const MoreHorizontal = wrap(null, L_MoreHorizontal);
 export const MoreVertical = wrap(null, L_MoreVertical);
+export const Music = wrap(null, L_Music);
 export const Package = wrap(null, L_Package);
 export const Palette = wrap(null, L_Palette);
 export const PanelLeft = wrap(null, L_PanelLeft);

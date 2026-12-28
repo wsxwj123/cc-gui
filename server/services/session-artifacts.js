@@ -102,7 +102,7 @@ const SENSITIVE_BASENAMES = new Set([
   'secrets.yaml',
   'secrets.yml',
 ]);
-const SENSITIVE_EXTS = new Set(['.pem', '.key', '.p12', '.pfx']);
+const SENSITIVE_EXTS = new Set(['.pem', '.key', '.p8', '.p12', '.pfx']);
 
 // r306: 本会话首次成功 Write 新建的 8 种交付文件扩展名白名单
 export const DELIVERABLE_FILE_KINDS = new Map([
@@ -434,7 +434,12 @@ function isSensitiveBasename(baseLower) {
   if (!baseLower) return false;
   if (SENSITIVE_BASENAMES.has(baseLower)) return true;
   if (baseLower.startsWith('.env.')) return true;
-  if (baseLower.startsWith('id_rsa') || baseLower.startsWith('id_ed25519')) return true;
+  if (
+    baseLower.startsWith('id_rsa')
+    || baseLower.startsWith('id_ed25519')
+    || baseLower.startsWith('id_dsa')
+    || baseLower.startsWith('id_ecdsa')
+  ) return true;
   for (const ext of SENSITIVE_EXTS) {
     if (baseLower.endsWith(ext)) return true;
   }

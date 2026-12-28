@@ -1,25 +1,29 @@
 import { Router } from 'express';
 import { readdir, stat, lstat, readFile, readlink, writeFile, rm, unlink } from 'fs/promises';
-import { createReadStream, watch as fsWatch } from 'fs';
+import { watch as fsWatch } from 'fs';
+import { Readable } from 'node:stream';
 import { broadcast } from '../broadcast.js';
 import { basename, dirname, join, resolve, relative, extname, isAbsolute, posix, win32 } from 'path';
 import { homedir, platform } from 'os';
 import { execFile } from 'child_process';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import {
+  PATH_GATE_TIMEOUT_MS,
+  REALPATH_TIMED_OUT,
   checkWorkspacePath,
   isWindowsNetworkPath,
-  PATH_GATE_TIMEOUT_MS,
   realpathNative,
+  realpathOutcome,
   realpathWithinLimit,
-  REALPATH_TIMED_OUT,
   shouldFollowListedLink,
+  statWithin,
   stripWin32LongPrefix,
 } from '../utils/safe-path.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
 import {
   hasUnsafeDotSegments,
   hasWindowsReservedOrAds,
+  normalizeArtifactPathKey,
   stripLocalWinLongPrefix,
 } from '../utils/artifact-id.js';
 import {
@@ -31,6 +35,31 @@ import {
 import { gitIn } from '../services/launch-gate.js';
 import { isWorkspaceTrusted } from '../services/workspace-trust.js';
 import { rawResponseSecurityHeaders } from '../utils/raw-response-headers.js';
+import {
+  buildFileValidators,
+  matchesIfRange,
+  openRegularFileHandle,
+  parseByteRange,
+} from '../utils/byte-range.js';
+import {
+  ALLOWED_OFFICE_IMAGE_EXTS,
+  MAX_OFFICE_ASSET_BYTES,
+  OFFICE_PARSE_TIMEOUT_MS,
+  OfficeAbortedError,
+  OfficeError,
+  assertNoMacroEntries,
+  inspectImageHeader,
+  isImageWithinLimits,
+  isSafeZipEntryName,
+  openSafeOoxmlArchive,
+} from '../utils/ooxml-zip.js';
+import { parseContentTypes } from '../utils/ooxml-xml.js';
+import { parseDocxArchive } from '../utils/docx-parse.js';
+import {
+  DEFAULT_XLSX_COL_LIMIT,
+  DEFAULT_XLSX_ROW_LIMIT,
+  parseXlsxArchive,
+} from '../utils/xlsx-parse.js';
 
 const router = Router();
 
@@ -91,6 +120,106 @@ function matchProtectedHomeRel(rel, { includeAncestors = false } = {}) {
     }
     for (const dir of PROTECTED_HOME_DIR_PREFIXES) {
       if (dir.startsWith(prefix)) return true;
+    }
+  }
+  return false;
+}
+
+// 跨平台归一后的受保护相对路径集合（严格限定 PROTECTED_WRITE_RELPATHS 核心凭据，
+// 补齐软链 $HOME、macOS /var↔/private/var & /tmp↔/private/tmp 别名及 Windows 盘符/大小写/8.3 短名解析）
+const PROTECTED_WRITE_RELPATHS_POSIX = new Set(
+  [...PROTECTED_WRITE_RELPATHS].map((p) => p.replace(/\\/g, '/')),
+);
+const PROTECTED_WRITE_RELPATHS_NORM = new Set(
+  [...PROTECTED_WRITE_RELPATHS_POSIX].map((p) => p.toLowerCase()),
+);
+const filesHomeRealCache = new Map();
+const MAX_FILES_HOME_REAL_CACHE = 32;
+
+function isNativeAbsoluteHome(p) {
+  return typeof p === 'string' && (process.platform === 'win32' ? /^[A-Za-z]:[\\/]/.test(p) : p.startsWith('/'));
+}
+
+function expandMacPathAliases(normPath, plat) {
+  if (!normPath) return [];
+  if (plat !== 'darwin') return [normPath];
+  const out = [normPath];
+  const add = (p) => { if (p && !out.includes(p)) out.push(p); };
+  const low = normPath.toLowerCase();
+  if (low.startsWith('/private/var/') || low === '/private/var') {
+    add(normPath.slice('/private'.length));
+  } else if (low.startsWith('/var/') || low === '/var') {
+    add(`/private${normPath}`);
+  } else if (low.startsWith('/private/tmp/') || low === '/private/tmp') {
+    add(normPath.slice('/private'.length));
+  } else if (low.startsWith('/tmp/') || low === '/tmp') {
+    add(`/private${normPath}`);
+  }
+  return out;
+}
+
+/** 异步限时解析并缓存 $HOME 真实路径（供 /api/files/read 在软链 $HOME / Windows 短名下精准识别核心凭据）。 */
+export async function ensureFilesHomeRealCached(homeOverride = HOME) {
+  const h = typeof homeOverride === 'string' && homeOverride ? homeOverride : HOME;
+  if (!h) return { real: null, timedOut: false };
+  if (filesHomeRealCache.has(h)) return { real: filesHomeRealCache.get(h), timedOut: false };
+  if (!isNativeAbsoluteHome(h)) return { real: null, timedOut: false };
+  const r = await realpathOutcome(h, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
+  if (r.timedOut) return { real: null, timedOut: true };
+  if (r.real) {
+    if (filesHomeRealCache.size >= MAX_FILES_HOME_REAL_CACHE && !filesHomeRealCache.has(h)) {
+      filesHomeRealCache.delete(filesHomeRealCache.keys().next().value);
+    }
+    filesHomeRealCache.set(h, r.real);
+    return { real: r.real, timedOut: false };
+  }
+  return { real: null, timedOut: false };
+}
+
+/**
+ * 仅判定 candidatePath 是否命中 PROTECTED_WRITE_RELPATHS 核心凭据配置文件集合（§1.6 边界）：
+ * 同时比对未展开 home 与真实 homeReal（并展开 macOS /var↔/private/var、/tmp↔/private/tmp 别名，
+ * 以及 Windows/macOS 大小写与分隔符归一；非 win32 折叠前导连续 `/` 避免误走 UNC 分支）；
+ * 绝不拦截用户工作区内的 .env / secrets.yaml / *.key 等普通项目文件。
+ */
+export function isProtectedCoreHomeFile(candidatePath, options = {}) {
+  if (typeof candidatePath !== 'string' || !candidatePath) return false;
+  const plat = options.platform || process.platform;
+  const ci = plat !== 'linux';
+  const normOne = (p) => {
+    const prepared = plat !== 'win32' && typeof p === 'string' ? p.trim().replace(/^\/+/, '/') : p;
+    const k = normalizeArtifactPathKey(prepared);
+    if (!k) return null;
+    return ci ? k.toLowerCase() : k;
+  };
+  const targetNorm = normOne(candidatePath);
+  if (!targetNorm) return false;
+
+  const home = typeof options.home === 'string' && options.home ? options.home : HOME;
+  const homeReal = typeof options.homeReal === 'string' && options.homeReal
+    ? options.homeReal
+    : filesHomeRealCache.get(home);
+
+  const rootCandidates = [];
+  const pushRoot = (raw) => {
+    const n = normOne(raw);
+    if (!n) return;
+    for (const alias of expandMacPathAliases(n, plat)) {
+      if (alias && !rootCandidates.includes(alias)) rootCandidates.push(alias);
+    }
+  };
+  pushRoot(home);
+  if (homeReal) pushRoot(homeReal);
+
+  const targetCandidates = expandMacPathAliases(targetNorm, plat);
+  const relSet = ci ? PROTECTED_WRITE_RELPATHS_NORM : PROTECTED_WRITE_RELPATHS_POSIX;
+
+  for (const t of targetCandidates) {
+    for (const root of rootCandidates) {
+      const prefix = root.endsWith('/') ? root : `${root}/`;
+      if (!t.startsWith(prefix)) continue;
+      const rel = t.slice(prefix.length);
+      if (relSet.has(rel)) return true;
     }
   }
   return false;
@@ -199,11 +328,19 @@ export async function isProtectedHomePath(
 }
 const MAX_PREVIEW_BYTES = 256 * 1024; // 256KB cap for the read endpoint
 
-// raw 字节入口的并发/时长边界(合同:最多 4 个并行 raw 读,超出 429 FILE_READ_BUSY;
-// 15 秒无读/写进展中止)。activeRawReads 只记在飞行中的流,响应结束/客户端取消即释放。
+// raw 字节入口的并发/时长边界(合同:普通全量最多 4 个、Range 分片最多 8 个,超出 429 FILE_READ_BUSY;
+// 15 秒无读/写进展中止;HEAD 免占并发槽位)。
 const MAX_PARALLEL_RAW_READS = 4;
+const MAX_PARALLEL_RANGE_READS = 8;
 const RAW_READ_IDLE_MS = 15_000;
 const activeRawReads = new Set();
+const activeRangeReads = new Set();
+
+// 办公文档解析与内嵌位图并发桶（/docx 与 /xlsx 共用 2 槽位；/asset 独立 6 槽位）
+const MAX_PARALLEL_OFFICE_PARSES = 2;
+const MAX_PARALLEL_OFFICE_ASSETS = 6;
+const activeOfficeParses = new Set();
+const activeOfficeAssets = new Set();
 
 // files/read 的 JSON 失败统一 {ok:false,code,error}(stable code,error 不含凭证/路径细节之外的信息)。
 function fileReadErrorCode(status) {
@@ -214,13 +351,17 @@ function fileReadErrorCode(status) {
   return 'FILE_READ_FAILED';
 }
 
-// Extension → MIME for the raw byte endpoint (image/video/audio/pdf preview).
+// Extension → MIME for the raw byte endpoint (image/video/audio/pdf/office preview).
 const MIME = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
   webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/x-icon',
   mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', m4v: 'video/x-m4v',
-  ogg: 'video/ogg', mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4',
+  ogv: 'video/ogg',
+  mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg',
+  flac: 'audio/flac', aac: 'audio/aac',
   pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 };
 
 // Skip patterns — directories/files that explode the tree or just add noise.
@@ -364,79 +505,216 @@ router.get('/files/list', async (req, res) => {
 });
 
 /**
- * GET /api/files/read?path=<absolute-file>
+ * GET / HEAD /api/files/read?path=<absolute-file>[&raw=1]
  * Returns up to 256KB of the file as utf-8, plus stat metadata. Binary
  * detection (NUL byte in first 4KB) → returns { binary: true } without body.
+ * raw=1 supports HTTP Range (206/416), ETag/Last-Modified/If-Range, HEAD short-circuit,
+ * anti-TOCTOU handle open, 4 full / 8 range concurrency limits, and 15s idle timeout.
  */
-router.get('/files/read', async (req, res) => {
+async function handleFilesRead(req, res) {
   try {
     await ensureHomeRealCached();
-    const lexBlocked = precheckProtectedLexical(req.query.path);
+    const rawQueryPath = req.query.path;
+    // 异步预热 $HOME 真实路径缓存（覆盖软链 $HOME、macOS /var↔/private/var、Windows 短名）；
+    // 瞬态超时 fail-closed 返 504，防止软链 $HOME 在超时窗口漏检核心凭据。
+    const homeRealState = await ensureFilesHomeRealCached();
+    if (homeRealState.timedOut) {
+      return res.status(504).json({ ok: false, code: 'FILE_READ_TIMEOUT', error: '解析用户家目录超时，请稍后重试' });
+    }
+    if (typeof rawQueryPath === 'string') {
+      let prePath = rawQueryPath;
+      let canPrecheck = true;
+      if (process.platform === 'win32') {
+        const strippedPre = stripLocalWinLongPrefix(rawQueryPath);
+        if (strippedPre.isUnsafeNetworkOrDevice) canPrecheck = false;
+        else prePath = strippedPre.path;
+      } else {
+        prePath = rawQueryPath.replace(/^\/+/, '/');
+      }
+      if (
+        canPrecheck
+        && isStrictAbsoluteOfficePath(prePath)
+        && isProtectedCoreHomeFile(prePath)
+      ) {
+        return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
+      }
+    }
+    const lexBlocked = precheckProtectedLexical(rawQueryPath);
     if (lexBlocked) {
       return res.status(lexBlocked.status).json({ ok: false, code: lexBlocked.code, error: lexBlocked.error });
     }
-    const real = await safePath(req.query.path);
+    const real = await safePath(rawQueryPath);
     // 凭据/鉴权配置不经通用读端点吐明文:write/delete 早有 PROTECTED_WRITE_RELPATHS 拦,read
     // 之前没有 → authed 客户端/文件树预览能读出 .credentials.json(OAuth token)、network.json
-    // (passwordHash)、custom-providers.json(明文 apiKey)。这些各有专用端点,通用读一律 403。
-    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || await isProtectedHomePath(req.query.path, real)) {
+    // (passwordHash)、custom-providers.json(明文 apiKey)。这些各有专用端点,通用读一律 403；
+    // 按 §1.6 严格仅拦截核心凭据集合 + 受保护家目录（.ssh/.gnupg/.aws/cu-runtime），
+    // 不拦截工作区内的 .env / secrets.yaml / *.key 等普通项目文件。
+    if (
+      PROTECTED_WRITE_RELPATHS.has(relative(HOME, real))
+      || isProtectedCoreHomeFile(real)
+      || await isProtectedHomePath(rawQueryPath, real)
+    ) {
       return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
     }
-    const st = await stat(real);
-    if (st.isDirectory()) return res.status(400).json({ ok: false, code: 'FILE_READ_INVALID_PATH', error: 'not a file' });
 
-    // raw=1 → stream the actual bytes (images/video/audio/pdf preview), not JSON.
-    // 合同(INTERFACE「Markdown、附件和通知」)：流式传输、不整文件读入内存；最多 4 个并行
-    // raw 读，超出 429 FILE_READ_BUSY；15 秒无进展中止(响应头已发则断连)。
+    // raw=1 → stream the actual bytes (images/video/audio/pdf/office preview), not JSON.
     if (req.query.raw === '1') {
-      if (activeRawReads.size >= MAX_PARALLEL_RAW_READS) {
-        return res.status(429).json({ ok: false, code: 'FILE_READ_BUSY', error: '并发图片读取已达上限，请稍后重试' });
+      const opened = await openRegularFileHandle(real);
+      if (!opened.ok) {
+        if (opened.kind === 'forbidden') {
+          return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该路径受安全策略保护，禁止读取' });
+        }
+        if (opened.kind === 'not_found') {
+          return res.status(404).json({ ok: false, code: 'FILE_READ_NOT_FOUND', error: '目标文件不存在' });
+        }
+        if (opened.kind === 'not_regular') {
+          return res.status(400).json({ ok: false, code: 'FILE_READ_INVALID_PATH', error: 'not a file' });
+        }
+        return res.status(500).json({ ok: false, code: 'FILE_READ_FAILED', error: '读取失败' });
       }
+
+      const { fh, stat: stBig } = opened;
+      const totalSize = Number(stBig.size);
+      const validators = buildFileValidators(stBig);
       const e = extname(real).slice(1).toLowerCase();
-      const stream = createReadStream(real);
-      const ticket = Symbol('raw-read');
-      activeRawReads.add(ticket);
+      const contentType = MIME[e] || 'application/octet-stream';
+      const secHeaders = rawResponseSecurityHeaders(contentType);
+
+      const applyCommonHeaders = () => {
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('ETag', validators.etag);
+        res.setHeader('Last-Modified', validators.lastModified);
+        for (const [name, value] of Object.entries(secHeaders)) {
+          res.setHeader(name, value);
+        }
+      };
+
+      // If-Range 条件匹配：不匹配或弱 ETag 时忽略 Range，回退 200 全量并归入普通并发桶
+      const hasRangeHeader = req.headers.range !== undefined;
+      const ifRangeOk = !hasRangeHeader || matchesIfRange(req.headers['if-range'], validators);
+      const rangeRes = hasRangeHeader
+        ? (ifRangeOk ? parseByteRange(req.headers.range, totalSize) : { kind: 'ignore' })
+        : { kind: 'none' };
+
+      if (rangeRes.kind === 'unsatisfiable') {
+        await fh.close().catch(() => {});
+        res.setHeader('Content-Range', `bytes */${totalSize}`);
+        res.setHeader('Accept-Ranges', 'bytes');
+        if (req.method === 'HEAD') {
+          return res.status(416).end();
+        }
+        return res.status(416).json({
+          ok: false,
+          code: 'FILE_RANGE_NOT_SATISFIABLE',
+          error: '请求的字节范围超出文件大小',
+        });
+      }
+
+      const isPartial = rangeRes.kind === 'partial';
+      const expectedBytes = isPartial ? rangeRes.length : totalSize;
+
+      // HEAD 短路：不创建流、不占任何并发桶，返回与 GET 一致的状态码与响应头
+      if (req.method === 'HEAD') {
+        await fh.close().catch(() => {});
+        applyCommonHeaders();
+        res.setHeader('Content-Length', expectedBytes);
+        if (isPartial) {
+          res.setHeader('Content-Range', `bytes ${rangeRes.start}-${rangeRes.end}/${totalSize}`);
+          return res.status(206).end();
+        }
+        return res.status(200).end();
+      }
+
+      // 并发槽位分桶：合法单区间 206 -> 8 槽位分片桶；无 Range / 多区间 / 畸形 / If-Range 不匹配回退 200 -> 4 槽位普通桶
+      const bucket = isPartial ? activeRangeReads : activeRawReads;
+      const maxParallel = isPartial ? MAX_PARALLEL_RANGE_READS : MAX_PARALLEL_RAW_READS;
+      if (bucket.size >= maxParallel) {
+        await fh.close().catch(() => {});
+        return res.status(429).json({
+          ok: false,
+          code: 'FILE_READ_BUSY',
+          error: '并发文件读取已达上限，请稍后重试',
+        });
+      }
+
+      // 0 字节 200 全量快路径：直接收尾释放句柄，不建流
+      if (!isPartial && totalSize === 0) {
+        await fh.close().catch(() => {});
+        applyCommonHeaders();
+        res.setHeader('Content-Length', 0);
+        return res.status(200).end();
+      }
+
+      const ticket = Symbol(isPartial ? 'range-read' : 'raw-read');
+      bucket.add(ticket);
       let idleTimer = null;
       let released = false;
+      let stream = null;
       const release = () => {
         if (released) return;
         released = true;
         clearTimeout(idleTimer);
-        activeRawReads.delete(ticket);
+        bucket.delete(ticket);
       };
+
+      const streamOpts = isPartial
+        ? { start: rangeRes.start, end: rangeRes.end, autoClose: true }
+        : { start: 0, end: totalSize - 1, autoClose: true };
+
+      try {
+        stream = fh.createReadStream(streamOpts);
+      } catch {
+        release();
+        await fh.close().catch(() => {});
+        return res.status(500).json({ ok: false, code: 'FILE_READ_FAILED', error: '读取失败' });
+      }
+
       const onIdle = () => {
-        // 头还没发出去 → 明确的 504；已经发了 → 断连(客户端据截断的响应判加载失败)。
         if (res.headersSent) res.destroy();
         else res.status(504).json({ ok: false, code: 'FILE_READ_TIMEOUT', error: '读取超时' });
         stream.destroy();
         release();
       };
       idleTimer = setTimeout(onIdle, RAW_READ_IDLE_MS);
-      // 客户端取消/断开立即释放流与配额(否则 4 个上限会被僵尸读占满)。
-      res.on('close', () => { stream.destroy(); release(); });
-      stream.on('data', () => { if (idleTimer) idleTimer.refresh(); });
-      // 读打开成功才发响应头：打不开时还能回 500 JSON，而不是 200 空壳。
-      stream.on('open', () => {
-        if (res.headersSent || res.writableEnded) return;
-        const contentType = MIME[e] || 'application/octet-stream';
-        res.setHeader('Content-Type', contentType);
-        res.setHeader('Content-Length', st.size);
-        res.setHeader('Cache-Control', 'no-cache');
-        // r156:nosniff 全部类型;CSP sandbox 除 PDF 外全部类型(判据见 raw-response-headers.js)。
-        for (const [name, value] of Object.entries(rawResponseSecurityHeaders(contentType))) {
-          res.setHeader(name, value);
-        }
+
+      let sentBytes = 0;
+      res.on('close', () => {
+        stream.destroy();
+        release();
       });
-      // Content-Length/200 一旦 flush 就不能改回 500：销毁连接，让客户端看到截断的
-      // body + 中止的连接，而不是"静默不完整的 200"。
+      res.on('finish', release);
+
+      stream.on('data', (chunk) => {
+        sentBytes += chunk.length;
+        if (idleTimer) idleTimer.refresh();
+      });
       stream.on('error', () => {
         if (res.headersSent) res.destroy();
         else res.status(500).json({ ok: false, code: 'FILE_READ_FAILED', error: '读取失败' });
         release();
       });
-      stream.on('end', release);
+      stream.on('end', () => {
+        // 读取过程中文件被缩短导致短读：立即中止连接，不交付残缺 200/206；
+        // 正常结束不提前释放槽位，统一由 res.on('finish') / res.on('close') 回收。
+        if (sentBytes !== expectedBytes) {
+          res.destroy();
+          release();
+        }
+      });
+
+      res.status(isPartial ? 206 : 200);
+      applyCommonHeaders();
+      res.setHeader('Content-Length', expectedBytes);
+      if (isPartial) {
+        res.setHeader('Content-Range', `bytes ${rangeRes.start}-${rangeRes.end}/${totalSize}`);
+      }
       return stream.pipe(res);
     }
+
+    const st = await stat(real);
+    if (st.isDirectory()) return res.status(400).json({ ok: false, code: 'FILE_READ_INVALID_PATH', error: 'not a file' });
 
     if (st.size === 0) {
       return res.json({ path: real, size: 0, content: '', truncated: false, binary: false });
@@ -468,6 +746,353 @@ router.get('/files/read', async (req, res) => {
   } catch (err) {
     const status = err.status || 500;
     res.status(status).json({ ok: false, code: fileReadErrorCode(status), error: err.message });
+  }
+}
+router.get('/files/read', handleFilesRead);
+router.head('/files/read', handleFilesRead);
+
+// ── r330: 纯本地零依赖办公文档离线预览端点（/docx、/xlsx、/asset）─────────────
+const OFFICE_CTRL_RE = /[\x00-\x1f\x7f]/;
+const OFFICE_ASCII_UINT_RE = /^\d+$/;
+
+function setOfficeNoStoreHeaders(res) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+}
+
+function sendOfficeError(res, err) {
+  if (res.headersSent || res.writableEnded) {
+    try { res.destroy(); } catch {}
+    return;
+  }
+  setOfficeNoStoreHeaders(res);
+  if (err instanceof OfficeError) {
+    return res.status(err.status).json({ ok: false, code: err.code, error: err.message });
+  }
+  return res.status(500).json({ ok: false, code: 'OFFICE_CORRUPT_ARCHIVE', error: '办公文档解析失败' });
+}
+
+function parseOptionalOfficeUint(raw, defaultVal, { min = 0 } = {}) {
+  if (raw === undefined) return defaultVal;
+  if (typeof raw !== 'string' || !OFFICE_ASCII_UINT_RE.test(raw)) {
+    throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '分页或工作表索引参数必须为非负整数');
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < min) {
+    throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '分页或工作表索引参数超出有效范围');
+  }
+  return n;
+}
+
+/** 按平台严格校验绝对路径：Windows 拒绝无盘符根相对路径（\foo / /foo），仅接受 X:\ 或 X:/；POSIX 须以 / 开头。 */
+export function isStrictAbsoluteOfficePath(rawPath, plat = process.platform) {
+  if (typeof rawPath !== 'string' || !rawPath) return false;
+  return plat === 'win32' ? /^[A-Za-z]:[\\/]/.test(rawPath) : rawPath.startsWith('/');
+}
+
+/**
+ * 固定 3 阶段校验顺序（契约 §1.5）：
+ * 1. 基础参数校验（单字符串、非空、无控制字符；调用方已先行校验自身可选/必填参数）；
+ * 2. 路径与敏感文件门禁（网络/设备/扩展前缀 -> 保留设备名/ADS -> 相对段 -> 严格绝对路径 ->
+ *    ensureHomeRealCached + 预判敏感文件 -> checkWorkspacePath + CUA + 复判敏感文件 -> 限时 lstat 拒符号链/非普通文件）；
+ * 3. 扩展名白名单校验。
+ */
+async function resolveOfficeRequestPath(rawPath, expectedExt) {
+  if (typeof rawPath !== 'string' || !rawPath || OFFICE_CTRL_RE.test(rawPath)) {
+    throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '文件路径参数无效或包含非法字符');
+  }
+
+  // 阶段 2：网络共享 / 设备 / Windows 扩展长路径前缀一律 403 OFFICE_FORBIDDEN
+  const stripped = stripLocalWinLongPrefix(rawPath);
+  if (stripped.isUnsafeNetworkOrDevice || stripped.stripped || /^[\\/]{2}/.test(rawPath)) {
+    throw new OfficeError(403, 'OFFICE_FORBIDDEN', '不支持访问网络共享、设备或扩展前缀路径');
+  }
+  if (hasWindowsReservedOrAds(rawPath)) {
+    throw new OfficeError(403, 'OFFICE_FORBIDDEN', '路径命中系统保留设备名或非法数据流');
+  }
+  if (hasUnsafeDotSegments(rawPath)) {
+    throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '路径不允许包含相对路径段');
+  }
+  if (!isStrictAbsoluteOfficePath(rawPath)) {
+    throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '必须提供绝对文件路径');
+  }
+
+  await ensureHomeRealCached();
+  if (isProtectedArtifactPath(rawPath, null)) {
+    throw new OfficeError(403, 'OFFICE_FORBIDDEN', '该路径受安全策略保护，禁止访问');
+  }
+
+  const gate = await checkWorkspacePath(rawPath, { mustExist: true, allowUploadDir: true });
+  if (!gate.ok) {
+    if (gate.code === 'NOT_FOUND') {
+      throw new OfficeError(404, 'OFFICE_NOT_FOUND', '目标办公文档不存在');
+    }
+    if (gate.code === 'TIMEOUT') {
+      throw new OfficeError(504, 'OFFICE_TIMEOUT', '解析工作区路径超时，请稍后重试');
+    }
+    if (gate.status === 403) {
+      throw new OfficeError(403, 'OFFICE_FORBIDDEN', '目标路径不在允许访问的工作区范围内');
+    }
+    throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '无法解析目标文件路径');
+  }
+
+  if (isCuaRuntimePath(gate.real) || isProtectedArtifactPath(rawPath, gate.real)) {
+    throw new OfficeError(403, 'OFFICE_FORBIDDEN', '该路径受安全策略保护，禁止访问');
+  }
+
+  // 限时 lstat 校验目标自身非符号链接且为普通文件（慢速卷限时保护，先于扩展名校验保持 403/400/404 固定优先级）
+  const lexRes = await statWithin(gate.lexical, {
+    statOf: lstat,
+    timeoutMs: PATH_GATE_TIMEOUT_MS,
+    stuckKind: 'gate',
+  });
+  if (lexRes.timedOut) {
+    throw new OfficeError(504, 'OFFICE_TIMEOUT', '检查目标文件状态超时，请稍后重试');
+  }
+  if (lexRes.error || !lexRes.stat) {
+    if (lexRes.error?.code === 'ENOENT') {
+      throw new OfficeError(404, 'OFFICE_NOT_FOUND', '目标办公文档不存在');
+    }
+    throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '无法检查目标文件状态');
+  }
+  const lexSt = lexRes.stat;
+  if (lexSt.isSymbolicLink()) {
+    throw new OfficeError(403, 'OFFICE_FORBIDDEN', '禁止直接预览符号链接目标');
+  }
+  if (!lexSt.isFile()) {
+    throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '仅支持预览普通办公文档文件');
+  }
+
+  // 阶段 3：扩展名白名单（大小写不敏感）
+  if (extname(gate.real).toLowerCase() !== expectedExt) {
+    throw new OfficeError(400, 'OFFICE_UNSUPPORTED_FORMAT', `不支持的文件格式，仅支持 ${expectedExt} 文档`);
+  }
+
+  return gate.real;
+}
+
+router.get('/files/office/docx', async (req, res) => {
+  setOfficeNoStoreHeaders(res);
+  const ac = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) ac.abort();
+  };
+  res.on('close', onClose);
+
+  let ticket = null;
+  let archive = null;
+  try {
+    const real = await resolveOfficeRequestPath(req.query.path, '.docx');
+    if (activeOfficeParses.size >= MAX_PARALLEL_OFFICE_PARSES) {
+      throw new OfficeError(429, 'OFFICE_PARSE_BUSY', '文档解析并发已达上限，请稍后重试');
+    }
+    ticket = Symbol('office-docx');
+    activeOfficeParses.add(ticket);
+
+    const deadline = Date.now() + OFFICE_PARSE_TIMEOUT_MS;
+    archive = await openSafeOoxmlArchive(real, { deadline, signal: ac.signal });
+    const result = await parseDocxArchive(archive, { filePath: req.query.path });
+    if (ac.signal.aborted || res.writableEnded) return;
+    setOfficeNoStoreHeaders(res);
+    return res.status(200).json(result);
+  } catch (err) {
+    if (err instanceof OfficeAbortedError || ac.signal.aborted) return;
+    return sendOfficeError(res, err);
+  } finally {
+    res.removeListener('close', onClose);
+    if (archive) await archive.close().catch(() => {});
+    if (ticket) activeOfficeParses.delete(ticket);
+  }
+});
+
+router.get('/files/office/xlsx', async (req, res) => {
+  setOfficeNoStoreHeaders(res);
+  const ac = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) ac.abort();
+  };
+  res.on('close', onClose);
+
+  let ticket = null;
+  let archive = null;
+  try {
+    // 阶段 1：先校验全部查询参数，再进入路径与扩展名门禁
+    const rawPath = req.query.path;
+    if (typeof rawPath !== 'string' || !rawPath || OFFICE_CTRL_RE.test(rawPath)) {
+      throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '文件路径参数无效或包含非法字符');
+    }
+    const sheetIndex = parseOptionalOfficeUint(req.query.sheet, 0, { min: 0 });
+    const rowOffset = parseOptionalOfficeUint(req.query.rowOffset, 0, { min: 0 });
+    const rowLimit = parseOptionalOfficeUint(req.query.rowLimit, DEFAULT_XLSX_ROW_LIMIT, { min: 1 });
+    const colOffset = parseOptionalOfficeUint(req.query.colOffset, 0, { min: 0 });
+    const colLimit = parseOptionalOfficeUint(req.query.colLimit, DEFAULT_XLSX_COL_LIMIT, { min: 1 });
+
+    const real = await resolveOfficeRequestPath(rawPath, '.xlsx');
+    if (activeOfficeParses.size >= MAX_PARALLEL_OFFICE_PARSES) {
+      throw new OfficeError(429, 'OFFICE_PARSE_BUSY', '文档解析并发已达上限，请稍后重试');
+    }
+    ticket = Symbol('office-xlsx');
+    activeOfficeParses.add(ticket);
+
+    const deadline = Date.now() + OFFICE_PARSE_TIMEOUT_MS;
+    archive = await openSafeOoxmlArchive(real, { deadline, signal: ac.signal });
+    const result = await parseXlsxArchive(archive, {
+      sheetIndex,
+      rowOffset,
+      rowLimit,
+      colOffset,
+      colLimit,
+    });
+    if (ac.signal.aborted || res.writableEnded) return;
+    setOfficeNoStoreHeaders(res);
+    return res.status(200).json(result);
+  } catch (err) {
+    if (err instanceof OfficeAbortedError || ac.signal.aborted) return;
+    return sendOfficeError(res, err);
+  } finally {
+    res.removeListener('close', onClose);
+    if (archive) await archive.close().catch(() => {});
+    if (ticket) activeOfficeParses.delete(ticket);
+  }
+});
+
+router.get('/files/office/asset', async (req, res) => {
+  setOfficeNoStoreHeaders(res);
+  const ac = new AbortController();
+  let ticket = null;
+  let released = false;
+  let outStream = null;
+  let writeIdleTimer = null;
+  const releaseTicket = () => {
+    if (released) return;
+    released = true;
+    clearTimeout(writeIdleTimer);
+    writeIdleTimer = null;
+    if (ticket) activeOfficeAssets.delete(ticket);
+  };
+  const onClose = () => {
+    if (!res.writableEnded) ac.abort();
+    if (outStream) outStream.destroy();
+    releaseTicket();
+  };
+  res.on('close', onClose);
+
+  let archive = null;
+  let streamingStarted = false;
+  try {
+    // 阶段 1：基础参数校验（path 与 entry 均为非空单字符串且无控制字符）
+    const rawPath = req.query.path;
+    const rawEntry = req.query.entry;
+    if (
+      typeof rawPath !== 'string' || !rawPath || OFFICE_CTRL_RE.test(rawPath)
+      || typeof rawEntry !== 'string' || !rawEntry || OFFICE_CTRL_RE.test(rawEntry)
+    ) {
+      throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '文档或内嵌图片条目参数无效');
+    }
+
+    // 阶段 2 + 3（文件门禁与 .docx 扩展名）
+    const real = await resolveOfficeRequestPath(rawPath, '.docx');
+
+    // 条目路径与位图扩展名白名单校验（word/media/ 前缀大小写敏感，扩展名大小写不敏感）
+    if (!isSafeZipEntryName(rawEntry) || !rawEntry.startsWith('word/media/') || rawEntry.endsWith('/')) {
+      throw new OfficeError(400, 'OFFICE_UNSAFE_ARCHIVE', '内嵌图片条目路径非法或超出 word/media/ 目录');
+    }
+    const dotIdx = rawEntry.lastIndexOf('.');
+    const ext = dotIdx > -1 ? rawEntry.slice(dotIdx + 1).toLowerCase() : '';
+    if (!Object.hasOwn(ALLOWED_OFFICE_IMAGE_EXTS, ext)) {
+      throw new OfficeError(400, 'OFFICE_UNSUPPORTED_FORMAT', '仅支持读取 PNG/JPG/GIF/WebP/BMP 安全位图');
+    }
+
+    if (activeOfficeAssets.size >= MAX_PARALLEL_OFFICE_ASSETS) {
+      throw new OfficeError(429, 'OFFICE_ASSET_BUSY', '内嵌图片并发读取已达上限，请稍后重试');
+    }
+    ticket = Symbol('office-asset');
+    activeOfficeAssets.add(ticket);
+
+    const deadline = Date.now() + OFFICE_PARSE_TIMEOUT_MS;
+    archive = await openSafeOoxmlArchive(real, { deadline, signal: ac.signal });
+    assertNoMacroEntries(archive);
+    await parseContentTypes(archive);
+
+    const entry = archive.getEntry(rawEntry);
+    if (!entry) {
+      throw new OfficeError(404, 'OFFICE_ASSET_NOT_FOUND', '文档内指定的图片条目不存在');
+    }
+    if (entry.uncompSize > MAX_OFFICE_ASSET_BYTES) {
+      throw new OfficeError(413, 'OFFICE_ASSET_TOO_LARGE', '内嵌图片体积超过 5 MiB 上限');
+    }
+
+    const buf = await archive.readEntryBuffer(entry, {
+      maxEntryBytes: MAX_OFFICE_ASSET_BYTES,
+      tooLargeError: new OfficeError(413, 'OFFICE_ASSET_TOO_LARGE', '内嵌图片体积超过 5 MiB 上限'),
+    });
+
+    const dims = inspectImageHeader(buf, ext);
+    if (!dims) {
+      throw new OfficeError(400, 'OFFICE_UNSUPPORTED_FORMAT', '内嵌图片文件头与声明格式不匹配');
+    }
+    if (!isImageWithinLimits(dims)) {
+      throw new OfficeError(413, 'OFFICE_ASSET_TOO_LARGE', '内嵌图片尺寸超过 4096×4096 或 1600 万像素上限');
+    }
+
+    await archive.close().catch(() => {});
+    archive = null;
+
+    if (ac.signal.aborted || res.writableEnded) {
+      releaseTicket();
+      return;
+    }
+
+    setOfficeNoStoreHeaders(res);
+    res.setHeader('Content-Type', dims.contentType);
+    res.setHeader('Content-Length', buf.length);
+    for (const [name, value] of Object.entries(rawResponseSecurityHeaders(dims.contentType))) {
+      res.setHeader(name, value);
+    }
+    res.status(200);
+
+    // 按 64 KiB 分块流式写出 + 15s 空闲写超时，确保慢速客户端背压期间有效占槽且超时自动销毁释放
+    streamingStarted = true;
+    let offset = 0;
+    const chunkSize = 64 * 1024;
+    outStream = new Readable({
+      read() {
+        if (offset >= buf.length) {
+          this.push(null);
+          return;
+        }
+        const end = Math.min(offset + chunkSize, buf.length);
+        const slice = buf.subarray(offset, end);
+        offset = end;
+        this.push(slice);
+      },
+    });
+    writeIdleTimer = setTimeout(() => {
+      if (outStream) outStream.destroy();
+      if (res.headersSent) res.destroy();
+      releaseTicket();
+    }, RAW_READ_IDLE_MS);
+    outStream.on('data', () => {
+      if (writeIdleTimer) writeIdleTimer.refresh();
+    });
+    res.once('finish', () => {
+      res.removeListener('close', onClose);
+      releaseTicket();
+    });
+    outStream.on('error', () => {
+      if (res.headersSent) res.destroy();
+      releaseTicket();
+    });
+    return outStream.pipe(res);
+  } catch (err) {
+    if (err instanceof OfficeAbortedError || ac.signal.aborted) return;
+    return sendOfficeError(res, err);
+  } finally {
+    if (archive) await archive.close().catch(() => {});
+    if (!streamingStarted) {
+      res.removeListener('close', onClose);
+      releaseTicket();
+    }
   }
 });
 
