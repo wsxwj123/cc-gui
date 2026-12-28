@@ -184,13 +184,11 @@ test('T25 [UI·步骤1 镜像择优/全败提示、进度条 a11y/等宽、无�
 
 test('T26 [UI·步骤1 手动覆盖诚实提示与装完自动刷新解锁官方登录]', async ({ page }) => {
   await withUiEnv('t26', {
-    preSeed: (runDir) => {
+    afterStart: async (srv, runDir) => {
       const sysDir = path.join(runDir, 'sys-cli');
       const sysClaude = installFakeSystemClaude(sysDir, '2.1.300');
-      fs.writeFileSync(
-        path.join(runDir, 'home', '.claude-gui', 'claude-bin.json'),
-        JSON.stringify({ path: sysClaude }),
-      );
+      const r = await srv.api('PUT', '/api/claude-active', { path: sysClaude });
+      expect(r.status).toBe(200);
     },
   }, async ({ stub, srv }) => {
     const tar = buildValidNpmTarball(stub.binDir, { version: '2.1.358' });

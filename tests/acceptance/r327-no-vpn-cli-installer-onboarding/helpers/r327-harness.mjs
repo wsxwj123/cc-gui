@@ -136,13 +136,61 @@ function removePid(pid) {
   activeChildPids.delete(pid);
 }
 
+const OFFICIAL_NATIVE_HOSTS = new Set([
+  'downloads.claude.ai',
+  'storage.googleapis.com',
+  'claude.ai',
+  'releases.claude.ai',
+  'install.claude.ai',
+  'cdn.claude.ai',
+]);
+
+// 与 CLI 安装器无关的既有服务端后台模型定价/目录刷新端点（仅精确 host + GET 路径匹配，不放宽任意未知域名）
+const BACKGROUND_PRICING_ENDPOINTS = [
+  ['platform.claude.com', /^\/docs\//i],
+  ['developers.openai.com', /^\/api\/docs\/pricing/i],
+  ['api-docs.deepseek.com', /^\/zh-cn\/quick_start\/pricing/i],
+  ['ai.google.dev', /^\/gemini-api\/docs\/pricing/i],
+  ['docs.bigmodel.cn', /^\/cn\/guide\/start\/pricing/i],
+  ['docs.x.ai', /^\/developers\/pricing/i],
+  ['platform.minimaxi.com', /^\/docs\/guides\/pricing/i],
+  ['platform.stepfun.com', /^\/docs\/zh\/guides\/pricing/i],
+  ['docs.volcengine.com', /^\/api\/doc\/getDocDetail/i],
+  ['console.groq.com', /^\/docs\/models/i],
+  ['www.together.ai', /^\/pricing/i],
+  ['docs.perplexity.ai', /^\/docs\/getting-started\/pricing/i],
+  ['docs.fireworks.ai', /^\/serverless\/pricing/i],
+  ['docs.z.ai', /^\/guides\/overview\/pricing/i],
+  ['api.cerebras.ai', /^\/public\/v1\/models/i],
+  ['api.302.ai', /^\/dashboard\/prices/i],
+  ['openrouter.ai', /^\/api\/v1\/models/i],
+];
+
+export function isBackgroundPricingRequest(method, rawHost, rawPath) {
+  if (String(method || '').toUpperCase() !== 'GET') return false;
+  const h = String(rawHost || '').toLowerCase().replace(/:\d+$/, '').trim();
+  const p = String(rawPath || '/');
+  for (const [exactHost, pathRe] of BACKGROUND_PRICING_ENDPOINTS) {
+    if (h === exactHost && pathRe.test(p)) return true;
+  }
+  return false;
+}
+
 export function classifyChannel(rawHost) {
   const h = String(rawHost || '').toLowerCase().replace(/:\d+$/, '').trim();
-  if (h.includes('npmmirror') || h.includes('taobao')) return 'npmmirror';
-  if (h.includes('tencent')) return 'tencent';
-  if (h.includes('huawei')) return 'huawei';
-  if (h.includes('npmjs.org')) return 'npmjs';
-  if (h.includes('claude') || h.includes('anthropic') || h.includes('googleapis')) return 'official-native';
+  if (
+    h === 'registry.npmmirror.com' ||
+    h === 'cdn.npmmirror.com' ||
+    h.endsWith('.npmmirror.com') ||
+    h === 'registry.npm.taobao.org' ||
+    h === 'cdn.npm.taobao.org'
+  ) {
+    return 'npmmirror';
+  }
+  if (h === 'mirrors.cloud.tencent.com' || h === 'mirrors.tencent.com') return 'tencent';
+  if (h === 'mirrors.huaweicloud.com' || h === 'repo.huaweicloud.com') return 'huawei';
+  if (h === 'registry.npmjs.org' || h.endsWith('.npmjs.org')) return 'npmjs';
+  if (OFFICIAL_NATIVE_HOSTS.has(h)) return 'official-native';
   return 'other';
 }
 
@@ -174,6 +222,7 @@ export async function createMirrorStub(runDir) {
   const state = {
     channels: defaultChannelConfig(binDir),
     requests: [],
+    backgroundRequests: [],
     httpDowngradeHits: [],
     proxyHits: [],
     dnsHosts: {},
@@ -190,6 +239,7 @@ export async function createMirrorStub(runDir) {
 
   function clearLogs() {
     state.requests.length = 0;
+    state.backgroundRequests.length = 0;
     state.httpDowngradeHits.length = 0;
     state.proxyHits.length = 0;
     try { fs.writeFileSync(netLogFile, ''); } catch { /* ignore */ }
@@ -253,6 +303,12 @@ export async function createMirrorStub(runDir) {
     const host = rawHost.toLowerCase().replace(/:\d+$/, '');
     const channel = classifyChannel(host);
     const reqPath = req.url || '/';
+    if (isBackgroundPricingRequest(req.method, host, reqPath)) {
+      state.backgroundRequests.push({ at: Date.now(), channel, host, method: req.method, path: reqPath });
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'background pricing request ignored by r327 stub' }));
+      return;
+    }
     state.requests.push({ at: Date.now(), channel, host, method: req.method, path: reqPath, headers: { ...req.headers } });
 
     const cfg = state.channels[channel] || { status: 404, latencyMs: 5 };
@@ -510,12 +566,18 @@ export function installFakeSystemClaude(binDir, version = '2.1.300') {
 export function installFakeOpenInterceptor(binDir, captureDir) {
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(captureDir, { recursive: true });
+  const qCaptureDir = `'${String(captureDir).replace(/'/g, "'\\''")}'`;
   const openScript = [
     '#!/bin/sh',
-    `OUT="${captureDir}/args-$$.txt"`,
+    `CAP_DIR=${qCaptureDir}`,
+    'OUT="$CAP_DIR/args-$$.txt"',
+    'idx=0',
     'for a in "$@"; do',
     '  printf "%s\\n" "$a" >> "$OUT"',
-    '  if [ -f "$a" ]; then cp "$a" "${captureDir}/script-$$.txt" 2>/dev/null || true; fi',
+    '  if [ -f "$a" ]; then',
+    '    idx=$((idx + 1))',
+    '    cp "$a" "$CAP_DIR/script-$$-$idx.txt" 2>/dev/null || true',
+    '  fi',
     'done',
     'exit 0',
     '',
@@ -827,6 +889,20 @@ export async function startIsolatedServer({
     throw new Error(`隔离后端启动失败 (:${port}): ${tail}`);
   }
 
+  const isChildExited = () => child.exitCode !== null || child.signalCode !== null;
+  let resourcesReleased = false;
+  function releaseResources(cleanupDir) {
+    if (!resourcesReleased) {
+      resourcesReleased = true;
+      removePid(child.pid);
+      try { fs.closeSync(logFd); } catch { /* ignore */ }
+      releasePort(port);
+      releasePort(oaProxyPort);
+      releasePort(anProxyPort);
+    }
+    if (cleanupDir) rmDirSafe(runDir);
+  }
+
   return {
     runDir,
     home,
@@ -846,21 +922,24 @@ export async function startIsolatedServer({
     readLogs() {
       try { return fs.readFileSync(logPath, 'utf8'); } catch { return ''; }
     },
+    async killNow({ cleanupDir = false } = {}) {
+      if (!isChildExited()) {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+        const end = Date.now() + 3000;
+        while (!isChildExited() && Date.now() < end) await sleep(40);
+      }
+      releaseResources(cleanupDir);
+    },
     async stop({ cleanupDir = ownsDir } = {}) {
-      if (child.exitCode === null) {
+      if (!isChildExited()) {
         try { child.kill('SIGTERM'); } catch { /* ignore */ }
         const end = Date.now() + 3000;
-        while (child.exitCode === null && Date.now() < end) await sleep(60);
-        if (child.exitCode === null) {
+        while (!isChildExited() && Date.now() < end) await sleep(60);
+        if (!isChildExited()) {
           try { child.kill('SIGKILL'); } catch { /* ignore */ }
         }
       }
-      removePid(child.pid);
-      try { fs.closeSync(logFd); } catch { /* ignore */ }
-      releasePort(port);
-      releasePort(oaProxyPort);
-      releasePort(anProxyPort);
-      if (cleanupDir) rmDirSafe(runDir);
+      releaseResources(cleanupDir);
     },
   };
 }

@@ -384,19 +384,129 @@ test('T05 [边界·取消幂等、cancelling 态锁定、未知 jobId 与重启�
       sse.close();
     }
 
-    // 3. 在托管目录内预置遗留暂存目录，重启服务后应被自动清理
-    const managedRoot = path.join(runDir, 'home', '.claude-gui', 'cli-managed');
-    const staleStaging = path.join(managedRoot, 'staging', 'cli-stale-crash-leftover');
-    fs.mkdirSync(staleStaging, { recursive: true });
-    fs.writeFileSync(path.join(staleStaging, 'partial.tgz'), 'dirty');
+    // 3. 真实流式下载进行中异常终止（SIGKILL），黑盒验证磁盘残留暂存文件在重启后自动清理且服务可继续安装
+    const watchRoots = [
+      path.join(runDir, 'home'),
+      path.join(runDir, 'tmp'),
+    ];
+    const snapshotFiles = () => {
+      const map = new Map();
+      for (const root of watchRoots) {
+        for (const full of findFilesRecursive(root, (_p, e) => e.isFile())) {
+          try {
+            map.set(full, fs.statSync(full).size);
+          } catch { /* ignore transient race */ }
+        }
+      }
+      return map;
+    };
+    const snapshotDirs = () => {
+      const set = new Set();
+      for (const root of watchRoots) {
+        for (const full of findFilesRecursive(root, (_p, e) => e.isDirectory())) {
+          set.add(full);
+        }
+      }
+      return set;
+    };
 
-    await srv.stop({ cleanupDir: false });
+    const beforeFiles = snapshotFiles();
+    const beforeDirs = snapshotDirs();
+
+    const crashTar = buildValidNpmTarball(stub.binDir, {
+      version: '2.1.358',
+      extraEntries: [{ name: 'package/crash-pad.bin', typeflag: '0', content: Buffer.alloc(1024 * 1024, 0x66), mode: 0o644 }],
+      gzipLevel: 0,
+    });
+    stub.setChannel('npmmirror', {
+      status: 200, latencyMs: 10, version: '2.1.358', tarball: crashTar,
+      chunkBytes: 32 * 1024, chunkIntervalMs: 180,
+    });
+
+    const crashStart = await srv.api('POST', '/api/cli-installer/install', {
+      source: 'npmmirror', version: '2.1.358', autoFallback: false,
+    });
+    assert.equal(crashStart.status, 202, `断电测试 install 应返 202，实际 ${crashStart.status}: ${crashStart.text}`);
+    const crashJobId = crashStart.json.jobId;
+    const crashSse = srv.sse(`/api/cli-installer/stream?jobId=${encodeURIComponent(crashJobId)}`);
+    try {
+      await crashSse.waitForEvent(
+        (e) => e.event === 'progress' && e.data?.stage === 'downloading' && Number(e.data?.receivedBytes || 0) > 0,
+        10_000,
+      );
+      const diskWaitEnd = Date.now() + 3_000;
+      while (Date.now() < diskWaitEnd) {
+        const cur = snapshotFiles();
+        let sawNonEmptyNewFile = false;
+        for (const [fp, sz] of cur.entries()) {
+          if (!beforeFiles.has(fp) && sz > 0 && !/\.json$/i.test(fp)) {
+            sawNonEmptyNewFile = true;
+            break;
+          }
+        }
+        if (sawNonEmptyNewFile) break;
+        await sleep(60);
+      }
+      // 直接 SIGKILL 模拟断电/异常崩溃，不走优雅退出清理
+      await srv.killNow({ cleanupDir: false });
+    } finally {
+      crashSse.close();
+    }
+
+    const afterKillFiles = snapshotFiles();
+    const newFilesAfterKill = [];
+    for (const [fp, sz] of afterKillFiles.entries()) {
+      if (!beforeFiles.has(fp) && sz > 0) newFilesAfterKill.push({ path: fp, size: sz });
+    }
+    const nonJsonLeftovers = newFilesAfterKill.filter((f) => !/\.json$/i.test(f.path));
+    const trackedLeftoverFiles = nonJsonLeftovers.length > 0 ? nonJsonLeftovers : newFilesAfterKill;
+    assert.ok(
+      trackedLeftoverFiles.length >= 1,
+      `下载中异常终止（SIGKILL）后应在隔离目录遗留未完成暂存文件，实际新增文件: ${JSON.stringify(newFilesAfterKill)}`,
+    );
+    const afterKillDirs = snapshotDirs();
+    const trackedLeftoverJobDirs = [...afterKillDirs].filter((d) => !beforeDirs.has(d) && d.includes(crashJobId));
+
     const srv2 = await startIsolatedServer({
       tag: 't05-restart', existingRunDir: runDir, stub, includeSystemPath: false,
     });
     try {
-      await sleep(300);
-      assert.equal(fs.existsSync(staleStaging), false, '服务重启后应自动清理上次遗留暂存目录');
+      const cleanDeadline = Date.now() + 5_000;
+      while (Date.now() < cleanDeadline) {
+        const filesGone = trackedLeftoverFiles.every((f) => !fs.existsSync(f.path));
+        const dirsGone = trackedLeftoverJobDirs.every((d) => !fs.existsSync(d));
+        if (filesGone && dirsGone) break;
+        await sleep(100);
+      }
+      for (const f of trackedLeftoverFiles) {
+        assert.equal(fs.existsSync(f.path), false, `服务重启后应自动清理上次遗留暂存文件: ${f.path}`);
+      }
+      for (const d of trackedLeftoverJobDirs) {
+        assert.equal(fs.existsSync(d), false, `服务重启后应自动清理上次遗留任务暂存目录: ${d}`);
+      }
+
+      // 重启后服务无卡死、回归 idle，且可正常发起并完成下一次安装
+      const stRestarted = await srv2.api('GET', '/api/cli-installer/status');
+      assert.equal(stRestarted.status, 200);
+      assert.equal(stRestarted.json.job.status, 'idle', '服务重启清理后应处于 idle 状态');
+
+      const fastTar = buildValidNpmTarball(stub.binDir, { version: '2.1.358' });
+      stub.setChannel('npmmirror', {
+        status: 200, latencyMs: 10, version: '2.1.358', tarball: fastTar,
+        chunkBytes: 0, chunkIntervalMs: 0,
+      });
+      const nextStart = await srv2.api('POST', '/api/cli-installer/install', {
+        source: 'npmmirror', version: '2.1.358', autoFallback: false, activate: true,
+      });
+      assert.equal(nextStart.status, 202, `重启后再次安装应返 202，实际 ${nextStart.status}: ${nextStart.text}`);
+      const nextSse = srv2.sse(`/api/cli-installer/stream?jobId=${encodeURIComponent(nextStart.json.jobId)}`);
+      try {
+        const done = await nextSse.waitForEvent('done', 15_000);
+        assert.equal(done.data.status, 'done');
+        assert.equal(done.data.version, '2.1.358');
+      } finally {
+        nextSse.close();
+      }
     } finally {
       await srv2.stop({ cleanupDir: false });
     }
@@ -408,14 +518,14 @@ test('T06 [边界·已有系统 CLI 与手动覆盖诚实反馈] override 不伪
   const stub = await createMirrorStub(runDir);
   const sysBinDir = path.join(runDir, 'sys-claude-bin');
   const sysClaude = installFakeSystemClaude(sysBinDir, '2.1.300');
-  fs.writeFileSync(
-    path.join(runDir, 'home', '.claude-gui', 'claude-bin.json'),
-    JSON.stringify({ path: sysClaude }, null, 2),
-  );
   const srv = await startIsolatedServer({
     tag: 't06', existingRunDir: runDir, stub, fakePathDirs: [sysBinDir], includeSystemPath: false,
   });
   try {
+    // 经公开接口设置手动覆盖路径（不直接写私有配置文件）
+    const setOverride = await srv.api('PUT', '/api/claude-active', { path: sysClaude });
+    assert.equal(setOverride.status, 200, `前置设置手动覆盖应返 200，实际 ${setOverride.status}: ${setOverride.text}`);
+
     const tar = buildValidNpmTarball(stub.binDir, { version: '2.1.358' });
     stub.setChannel('npmmirror', { status: 200, latencyMs: 10, version: '2.1.358', tarball: tar });
 

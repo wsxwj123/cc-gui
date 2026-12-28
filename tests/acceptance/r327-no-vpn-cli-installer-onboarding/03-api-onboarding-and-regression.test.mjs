@@ -291,13 +291,12 @@ test('T22 [回归·PUT /api/claude-active 兼容与失效手动覆盖识别]', a
     tag: 't22', existingRunDir: runDir, fakePathDirs: [sysBin], includeSystemPath: false,
   });
   try {
-    // 1. 预置不存在路径于 claude-bin.json -> overrideDead:true（对齐 r252 契约）
-    const deadPath = path.join(runDir, 'vanished-claude');
-    fs.writeFileSync(
-      path.join(runDir, 'home', '.claude-gui', 'claude-bin.json'),
-      JSON.stringify({ path: deadPath }),
-      'utf8',
-    );
+    // 1. 经公开接口配置手动覆盖路径后移除该二进制 -> overrideDead:true（纯黑盒，不写私有配置文件）
+    const vanishedBinDir = path.join(runDir, 'vanished-cli');
+    const vanishedClaude = installFakeSystemClaude(vanishedBinDir, '2.1.299');
+    const rSetDead = await srv.api('PUT', '/api/claude-active', { path: vanishedClaude });
+    assert.equal(rSetDead.status, 200, `前置配置临时手动覆盖应返 200，实际 ${rSetDead.status}: ${rSetDead.text}`);
+    fs.unlinkSync(vanishedClaude);
     const instDead = await srv.api('GET', '/api/claude-installs');
     assert.equal(instDead.status, 200);
     assert.equal(instDead.json.overrideDead, true);

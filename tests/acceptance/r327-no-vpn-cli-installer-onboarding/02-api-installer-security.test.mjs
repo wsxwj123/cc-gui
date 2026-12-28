@@ -104,7 +104,7 @@ test('T08 [反向·本机回环、Host/Origin/Sec-Fetch-Site、Content-Type 与�
     }
   });
 
-  // 7. 隧道/远程未鉴权访问只读接口 -> 401
+  // 7. 隧道/远程未鉴权访问只读接口 -> 401（先经公开认证接口启用远程访问密码）
   const runDir2 = makeRunDir('t08-auth');
   const stub2 = await createMirrorStub(runDir2);
   fs.writeFileSync(
@@ -113,14 +113,23 @@ test('T08 [反向·本机回环、Host/Origin/Sec-Fetch-Site、Content-Type 与�
   );
   const srv2 = await startIsolatedServer({ tag: 't08-auth', existingRunDir: runDir2, stub: stub2, includeSystemPath: false });
   try {
+    const setPw = await srv2.api('POST', '/api/network/password', { password: 'r327-test-pass-123456' });
+    assert.equal(setPw.status, 200, `启用远程访问密码应返 200，实际 ${setPw.status}: ${setPw.text}`);
+    assert.equal(setPw.json?.ok, true);
+    assert.equal(setPw.json?.hasPassword, true);
+
+    const tunnelHeaders = {
+      Host: 'tunnel.r327.example',
+      'CF-Ray': 'r327-ray',
+      'CF-Connecting-IP': '203.0.113.9',
+    };
+    const authSt = await srv2.api('GET', '/api/auth-status', undefined, { headers: tunnelHeaders });
+    assert.equal(authSt.status, 200, `GET /api/auth-status 应返 200，实际 ${authSt.status}`);
+    assert.equal(authSt.json?.required, true, '启用密码后远程隧道访问必须要求鉴权');
+    assert.equal(authSt.json?.authed, false, '未带认证 Cookie 的隧道访问必须为未认证态');
+
     for (const roPath of ['/api/cli-installer/mirrors', '/api/onboarding/status']) {
-      const rUnauth = await srv2.api('GET', roPath, undefined, {
-        headers: {
-          Host: 'tunnel.r327.example',
-          'CF-Ray': 'r327-ray',
-          'CF-Connecting-IP': '203.0.113.9',
-        },
-      });
+      const rUnauth = await srv2.api('GET', roPath, undefined, { headers: tunnelHeaders });
       assert.equal(rUnauth.status, 401, `未认证远程请求 ${roPath} 应返 401，实际 ${rUnauth.status}`);
     }
   } finally {

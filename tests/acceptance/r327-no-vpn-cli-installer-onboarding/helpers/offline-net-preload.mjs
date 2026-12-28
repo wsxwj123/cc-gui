@@ -21,9 +21,9 @@ const SYNTHETIC_HOST_IPS = [
   ['tencent', '119.29.10.1'],
   ['huawei', '114.114.10.1'],
   ['npmjs.org', '104.16.10.1'],
-  ['claude', '160.79.10.1'],
-  ['anthropic', '160.79.10.1'],
-  ['googleapis', '160.79.10.2'],
+  ['downloads.claude.ai', '160.79.10.1'],
+  ['claude.ai', '160.79.10.1'],
+  ['storage.googleapis.com', '160.79.10.2'],
   ['s3.amazonaws.com', '52.216.10.1'],
 ];
 
