@@ -344,7 +344,7 @@ test('T20 [UI·新建会话隔离 Worktree 与防套娃] 工具栏开关、IME �
 
     // 1) 在主仓新建会话首页：找到「隔离 Worktree」开关
     await openSeedSession(page, 't20-main-repo', 'T20_MAIN_SEED');
-    await page.getByRole('button', { name: '新建会话' }).first().click();
+    await page.locator('[data-testid="sidebar-new-session"]').or(page.getByRole('button', { name: /新建对话|新建会话/ })).first().click();
 
     const wtToggle = page.getByRole('button', { name: /隔离 Worktree/ }).first();
     await expect(wtToggle, '新建会话首页工具栏应提供「隔离 Worktree」开关').toBeVisible({ timeout: 10_000 });
@@ -390,7 +390,7 @@ test('T20 [UI·新建会话隔离 Worktree 与防套娃] 工具栏开关、IME �
     // 4) 防套娃：打开工作区列表显示 Worktree 后切至已有 Worktree 项目新建会话首页 → 「隔离 Worktree」置灰禁用
     await enableShowWorktreeProjects(page);
     await openSeedSession(page, 't20-existing-wt', 'T20_EXISTING_WT_SEED');
-    await page.getByRole('button', { name: '新建会话' }).first().click();
+    await page.locator('[data-testid="sidebar-new-session"]').or(page.getByRole('button', { name: /新建对话|新建会话/ })).first().click();
     const disabledToggle = page.getByRole('button', { name: /隔离 Worktree/ }).first();
     await expect(disabledToggle, '当前工作区已是独立 Worktree 时开关须禁用防套娃').toBeDisabled({ timeout: 10_000 });
   } finally {
