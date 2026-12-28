@@ -56,7 +56,9 @@ import avatarsRoutes from './routes/avatars.js';
 import skinsPacksRoutes from './routes/skins-packs.js';
 import screenshotRoutes from './routes/screenshot.js';
 import imageRoutes from './routes/image.js';
-import clientLogRoutes, { rotateLogIfBig, writeCrashLog } from './routes/client-log.js';
+import clientLogRoutes, {
+  rotateLogIfBig, writeCrashLog, isBrokenPipeError, createCrashGuard,
+} from './routes/client-log.js';
 import xsessionRoutes, { xsessionBodyErrorHandler } from './routes/xsession.js'; // r151b 跨会话消息
 import automationsRoutes, { automationsBodyErrorHandler } from './routes/automations.js'; // r300 定时自动化任务
 import artifactsRoutes, { artifactsBodyErrorHandler } from './routes/artifacts.js'; // r303 会话专属 Artifacts 抽屉与安全导出
@@ -88,6 +90,34 @@ import { SERVER_EPOCH } from './utils/server-epoch.js';
 // 消费这些键的点(子 CLI 的 env 由 cleanChildEnv 单独构造),boot 时删干净即一处堵死。
 // 上面所有 import 只在函数体内读这些键,故此处清理先于任何读点生效。
 stripInheritedProviderEnv();
+
+// r322:stdio 断流防护 + 全局崩溃守卫(须早于启动期任何 console/路由日志)。
+// stdout 断流(如宿主读取 READY 行后关闭读端)仅标状态静默忽略、不退出;
+// stderr 断流(如父进程退出导致 piped stderr 报 EPIPE)立即停写 stderr、最多落 1 条
+// crash.log 并以退出码 1 退出,避免 EPIPE -> uncaughtException -> console.error 死循环
+// 写爆磁盘与孤儿进程滞留。Tauri 打包版 stderr 重定向到文件、终端下是 TTY,均不触发 EPIPE。
+let stdoutBroken = false;
+const crashGuard = createCrashGuard({
+  writeCrash: writeCrashLog,
+  safeStderr: (...args) => console.error(...args),
+  onBrokenStderr: () => process.exit(1),
+});
+const safeStderrError = (...args) => crashGuard.writeStderr(...args);
+
+process.stdout?.on?.('error', (err) => {
+  if (stdoutBroken || isBrokenPipeError(err)) {
+    stdoutBroken = true;
+    return;
+  }
+  writeCrashLog('stdoutError', err);
+});
+process.stderr?.on?.('error', (err) => {
+  if (isBrokenPipeError(err)) {
+    crashGuard.handleBrokenStderr(err);
+    return;
+  }
+  writeCrashLog('stderrError', err);
+});
 
 // r100:对当前已激活的 provider 重新应用一次前缀缓存 env(第三方 + 偏好 auto/on 时才写)。
 // r89 只在 provider 切换时写这三个键 —— 升级前就切好第三方的用户升级后不会再切一次,
@@ -954,7 +984,7 @@ wss.on('error', () => {});
 // 修复前这些错误靠 uncaughtException 处理记录,接住转发后不能变成静默。
 server.on('error', (err) => {
   writeCrashLog('serverError', err);
-  console.error(`[server] error (${err?.code || 'unknown'}): ${err?.message || err}`);
+  safeStderrError(`[server] error (${err?.code || 'unknown'}): ${err?.message || err}`);
 });
 
 // Track connected clients（clients/broadcast 抽到 ./broadcast.js,避免 route 反向 import 本文件成环）
@@ -1071,13 +1101,13 @@ rotateLogIfBig(join(homedir(), '.claude-gui', 'client.log'));
 // but keep serving the GUI — concurrently kills both processes on exit.
 // r29 取证:console.error 之外同步落一行 JSON 到 ~/.claude-gui/crash.log
 // (时间戳/类型/stack 截 2KB) —— 公开版 server 死了原来零记录。
+// r322:经 crashGuard 统一执行重入锁 + 滑窗限流 + EPIPE/stderr 断流止血;
+// 保留字面 writeCrashLog('uncaughtException'/'unhandledRejection', ...) 兼容 r29 哨兵。
 process.on('uncaughtException', (err) => {
-  writeCrashLog('uncaughtException', err);
-  console.error('[uncaughtException]', err);
+  crashGuard.handle('uncaughtException', err, () => writeCrashLog('uncaughtException', err));
 });
 process.on('unhandledRejection', (reason) => {
-  writeCrashLog('unhandledRejection', reason);
-  console.error('[unhandledRejection]', reason);
+  crashGuard.handle('unhandledRejection', reason, () => writeCrashLog('unhandledRejection', reason));
 });
 
 // r223(接口 3.5):结束信号统一处理(utils/shutdown.js)。收到 SIGTERM / SIGINT 先撤回各命令行进程排着、还没开始的 later 消息
@@ -1115,14 +1145,14 @@ async function relisten(newHost) {
   } catch (e) {
     // 监听新地址失败(如端口在 close→listen 间隙被抢):回退旧地址,避免 server 既不听
     // 新也不听旧的死状态(webview 白屏 / 手机端断线无法自恢复)。
-    console.error(`[network] relisten to ${newHost} failed: ${e.message} — reverting to ${oldHost}`);
+    safeStderrError(`[network] relisten to ${newHost} failed: ${e.message} — reverting to ${oldHost}`);
     HOST = oldHost;
     lanMode = (oldHost === '0.0.0.0');
     // 回退也失败时两头都不监听、进程不能服务:与启动监听失败一致,打印提示后以退出码 1 退出,不残留。
     // 错误本身已由 server 上的取证监听记进 crash.log。
     await new Promise((resolve) => {
       const onFallbackErr = (err) => {
-        console.error(`[network] relisten fallback to ${oldHost}:${PORT} failed (${err?.code || 'unknown'}): ${err?.message || err} — exiting`);
+        safeStderrError(`[network] relisten fallback to ${oldHost}:${PORT} failed (${err?.code || 'unknown'}): ${err?.message || err} — exiting`);
         process.exit(1);
       };
       server.once('error', onFallbackErr);
@@ -1159,9 +1189,9 @@ async function relisten(newHost) {
 // 错误本身已由 server 上的取证监听记进 crash.log 与 stderr。
 const onStartupListenError = (err) => {
   if (err?.code === 'EADDRINUSE') {
-    console.error(`\n[!] Port ${PORT} already in use. Run: npm run stop (then npm start)\n`);
+    safeStderrError(`\n[!] Port ${PORT} already in use. Run: npm run stop (then npm start)\n`);
   } else {
-    console.error(`[!] Failed to listen on ${HOST}:${PORT} (${err?.code || 'unknown'}): ${err?.message || err}`);
+    safeStderrError(`[!] Failed to listen on ${HOST}:${PORT} (${err?.code || 'unknown'}): ${err?.message || err}`);
   }
   process.exit(1);
 };
