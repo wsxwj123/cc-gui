@@ -45,8 +45,8 @@ const COMMAND_RULE_TOOLS = new Set(['Bash', 'PowerShell']);
 const CONTENT_REQUIRED_TOOLS = new Set([...FILE_RULE_TOOLS, ...COMMAND_RULE_TOOLS, 'WebFetch']);
 const SAFE_TOOL_NAME_RE = /^[A-Za-z0-9_.:-]+$/;
 const PROTECTED_SETTINGS_BASENAME_RE = /^settings(\..+)?\.json$/i;
-// 文件类规则：除唯一合法的末尾单段 `/*` 或 `/**` 外，禁止一切复杂通配字符。
-const FORBIDDEN_FILE_GLOB_CHARS_RE = /[?[\]{}]/;
+// 文件类规则：除唯一合法的末尾单段 `/*` 或 `/**` 外，禁止一切复杂通配字符与反斜杠 `\`（封堵 gitignore 转义与反斜杠 UNC）。
+const FORBIDDEN_FILE_GLOB_CHARS_RE = /[?[\]{}\\]/;
 // 命令类 `:*` 前缀规则：一刀切禁止复杂 shell 语法（引号、反斜杠、赋值等号、管道/重定向/子 shell、括号/花括号/方括号、前导 `!`）。
 const FORBIDDEN_CMD_PREFIX_CHARS_RE = /['"\\=;|&<>`$(){}[\]]/;
 // Runner / Shell / 解释器 / 文件破坏 / 网络下载 / Windows 管理与任意命令执行器：一律拒绝作为 `:*` 前缀首词（精确命令不受影响）。
@@ -58,21 +58,25 @@ const RUNNER_OR_SHELL_PREFIX_WORDS = new Set([
   'sh', 'bash', 'zsh', 'dash', 'ash', 'ksh', 'fish', 'csh', 'tcsh',
   'cmd', 'powershell', 'pwsh', 'osascript',
   'py', 'pythonw', 'wsl', 'cmdkey', 'reg', 'sc', 'schtasks', 'certutil', 'bitsadmin',
-  'npx', 'uvx', 'bunx', 'pnpx',
+  'wscript', 'cscript', 'mshta', 'rundll32', 'msiexec',
+  'npx', 'uvx', 'bunx', 'pnpx', 'pipx',
   'find', 'xargs', 'awk', 'gawk', 'mawk', 'sed',
   'chmod', 'chown', 'chgrp', 'dd', 'mv', 'cp', 'rm', 'rmdir', 'del', 'erase', 'rd', 'tee', 'ln',
   'curl', 'wget', 'tar', 'rsync', 'ssh', 'scp', 'docker', 'kubectl', 'make',
 ]);
-// 版本化脚本解释器、包管理器与 shell（如 python3.13t / pythonw3.12 / pip3.12 / bash5 / zsh5 / pwsh7）：一律拒绝 `:*` 前缀规则。
-const VERSIONED_INTERPRETER_OR_PKG_RE = /^(?:pythonw?|ruby|perl|php|node|deno|bun|lua|pip)(?:\d+(?:\.\d+)*[a-z]?)?$|^(?:bash|zsh|sh|ksh|fish|dash|ash|pwsh)\d+(?:\.\d+)*[a-z]?$/i;
-// PowerShell `:*` 前缀严格只读安全 cmdlet 白名单（其余一律拒绝；git 同步走聚合只读白名单）。
+// 版本化脚本解释器、包管理器与 shell（含双后缀与预览版，如 python3.13td / pythonw3.12 / pip3.12 / bash5 / zsh5 / pwsh-preview）：一律拒绝 `:*` 前缀规则。
+const VERSIONED_INTERPRETER_OR_PKG_RE = /^(?:pythonw?|ruby|perl|php|node|deno|bun|lua|pip)(?:\d+(?:\.\d+)*[a-z0-9-]*)?$|^(?:bash|zsh|sh|ksh|fish|dash|ash|pwsh)(?:\d+(?:\.\d+)*[a-z0-9-]*|-[a-z0-9-]+)$/i;
+// PowerShell `:*` 前缀严格只读安全 cmdlet 白名单（不剥扩展名；git/git.exe 单独走严格只读子命令白名单）。
 const POWERSHELL_SAFE_PREFIX_CMDS = new Set([
   'get-childitem', 'gci', 'ls', 'dir',
   'get-content', 'gc', 'cat', 'type',
   'get-location', 'gl', 'pwd',
   'select-string', 'sls', 'test-path',
   'write-output', 'echo', 'get-date', 'measure-object',
-  'git',
+]);
+// PowerShell 侧 git `:*` 严格只读子命令白名单（不含 commit 等写操作）。
+const POWERSHELL_SAFE_GIT_SUBCOMMANDS = new Set([
+  'status', 'diff', 'log', 'show', 'rev-parse', 'ls-files', 'blame', 'describe', 'shortlog', 'ls-tree', 'cat-file',
 ]);
 // Shell 保留字/语法引导词：不得作为 `:*` 前缀首词。
 const SHELL_RESERVED_FIRST_WORDS = new Set([
@@ -199,21 +203,21 @@ function ruleTargetsProtectedPath(spec, { cwd, home, pathApi, fsApi, platform })
   if (typeof spec !== 'string') return true;
   const trimmed = spec.trim();
   if (!trimmed || trimmed !== spec) return true;
-  // 1) 一刀切拒绝反斜杠 UNC 路径（\\server\share）
-  if (/^\\\\/.test(spec)) return true;
-
-  const norm = spec.replace(/\\/g, '/');
-  if (FORBIDDEN_FILE_GLOB_CHARS_RE.test(norm)) return true;
-  // 2) 一刀切拒绝单斜杠 `/...`（userSettings 下锚定 ~/.claude/）；合法绝对路径须为 `//...` 或 `C:/...`
-  if (norm.startsWith('/') && !norm.startsWith('//')) return true;
+  // 1) 一刀切禁止复杂通配符与任何反斜杠 `\`（封堵 gitignore 反斜杠转义与 \\server\share UNC）
+  if (FORBIDDEN_FILE_GLOB_CHARS_RE.test(spec)) return true;
+  // 2) 一刀切统一前导与中间斜杠口径：拒绝单斜杠 `/...`（userSettings 下锚定 ~/.claude/）、三连及以上前导斜杠 `///...` 及非前导双斜杠外的连续 `//`
+  if (spec.startsWith('/') && !spec.startsWith('//')) return true;
+  if (/^\/\/\//.test(spec)) return true;
+  const restAfterPrefix = spec.startsWith('//') ? spec.slice(2) : spec;
+  if (restAfterPrefix.includes('//')) return true;
   // 3) win32 下拒绝 `//server/share/...` 形态 UNC（放行 `//C:/...` 盘符绝对路径）
-  if ((platform === 'win32' || pathApi.sep === '\\') && norm.startsWith('//') && !/^\/\/[A-Za-z]:\//.test(norm)) {
+  if ((platform === 'win32' || pathApi.sep === '\\') && spec.startsWith('//') && !/^\/\/[A-Za-z]:\//.test(spec)) {
     return true;
   }
 
-  const rawSegs = norm.split('/').filter(Boolean);
+  const rawSegs = spec.split('/').filter(Boolean);
   if (!rawSegs.length) return true;
-  if (/^\/+[A-Za-z]:[^/]|^[A-Za-z]:[^/]/.test(norm)) return true;
+  if (/^\/+[A-Za-z]:[^/]|^[A-Za-z]:[^/]/.test(spec)) return true;
   // 4) 一刀切拒绝 `.` / `..`、NTFS 尾随点/空格及非盘符段 `:`（含 ADS `::$DATA`）
   for (let i = 0; i < rawSegs.length; i += 1) {
     const seg = rawSegs[i];
@@ -224,9 +228,9 @@ function ruleTargetsProtectedPath(spec, { cwd, home, pathApi, fsApi, platform })
 
   // 白名单两形态切分：无 `*`（形态 A）或仅末尾单段 `/*` / `/**`（形态 B）
   let isDirGlob = false;
-  let staticRaw = norm;
-  if (norm.includes('*')) {
-    const tailMatch = norm.match(/^(.*?)\/+(?:\*|\*\*)$/);
+  let staticRaw = spec;
+  if (spec.includes('*')) {
+    const tailMatch = spec.match(/^(.*?)\/(?:\*|\*\*)$/);
     if (!tailMatch || !tailMatch[1] || tailMatch[1].includes('*')) return true;
     isDirGlob = true;
     staticRaw = tailMatch[1];
@@ -304,6 +308,8 @@ export function isSafeAlwaysAllowRule(rule, { cwd = null, home = homedir(), path
   if (!spec) return !CONTENT_REQUIRED_TOOLS.has(toolName);
 
   if (COMMAND_RULE_TOOLS.has(toolName)) {
+    // 对齐文件规则：禁止括号内首尾空白（如 Bash(git status:* )）
+    if (ruleContent !== spec) return false;
     if (/^[*\s:?]+$/.test(spec)) return false;
     if (/^[*?:]/.test(spec)) return false;
     const isPrefixRule = spec.endsWith(':*');
@@ -315,15 +321,28 @@ export function isSafeAlwaysAllowRule(rule, { cwd = null, home = homedir(), path
       if (prefix.startsWith('!')) return false;
       const tokens = prefix.split(/\s+/).filter(Boolean);
       if (!tokens.length) return false;
-      const rawBase = tokens[0].split(/[/\\]/).pop() || '';
-      // 拒绝任何尾随点命令首词（封堵 cmd.exe.、git.exe.、env.、bash. 及裸 `.`）
-      if (!rawBase || /\.$/.test(rawBase)) return false;
-      const word = rawBase.replace(/\.(?:exe|cmd|bat|com|ps1)$/i, '').toLowerCase();
-      if (!word) return false;
+      const rawToken0 = tokens[0];
       if (toolName === 'PowerShell') {
-        if (!POWERSHELL_SAFE_PREFIX_CMDS.has(word)) return false;
-        if (word === 'git' && !isAllowedAggregatePrefix(word, tokens)) return false;
+        // PowerShell 前缀禁止路径/盘符/冒号与尾随点，且不剥离扩展名（封堵 ls.ps1 / dir.bat / git.ps1 / git commit）
+        if (/[\\/:]/.test(rawToken0) || /\.$/.test(rawToken0)) return false;
+        const psWord = rawToken0.toLowerCase();
+        if (psWord === 'git' || psWord === 'git.exe') {
+          if (tokens.length < 2 || tokens[1].startsWith('-') || !POWERSHELL_SAFE_GIT_SUBCOMMANDS.has(tokens[1].toLowerCase())) {
+            return false;
+          }
+        } else if (!POWERSHELL_SAFE_PREFIX_CMDS.has(psWord)) {
+          return false;
+        }
       } else {
+        // Bash 首词若含冒号，仅允许合法绝对盘符前缀 C:/... 且后续不得再含冒号（封堵 C:cmd.exe 与 ADS env:foo）
+        if (rawToken0.includes(':') && (!/^[A-Za-z]:\//.test(rawToken0) || rawToken0.slice(2).includes(':'))) {
+          return false;
+        }
+        const rawBase = rawToken0.split(/[/\\]/).pop() || '';
+        // 拒绝任何含冒号或尾随点命令首词（封堵 cmd.exe.、git.exe.、env.、bash. 及裸 `.`）
+        if (!rawBase || rawBase.includes(':') || /\.$/.test(rawBase)) return false;
+        const word = rawBase.replace(/\.(?:exe|cmd|bat|com|ps1)$/i, '').toLowerCase();
+        if (!word) return false;
         if (SHELL_RESERVED_FIRST_WORDS.has(word)) return false;
         if (RUNNER_OR_SHELL_PREFIX_WORDS.has(word) || VERSIONED_INTERPRETER_OR_PKG_RE.test(word)) return false;
         if (!isAllowedAggregatePrefix(word, tokens)) return false;
@@ -343,9 +362,8 @@ export function isSafeAlwaysAllowRule(rule, { cwd = null, home = homedir(), path
   }
 
   if (FILE_RULE_TOOLS.has(toolName)) {
-    if (ruleContent !== spec || /^\\\\/.test(ruleContent)) return false;
-    const norm = ruleContent.replace(/\\/g, '/');
-    const stripped = norm.replace(/^\/+/, '');
+    if (ruleContent !== spec || FORBIDDEN_FILE_GLOB_CHARS_RE.test(ruleContent)) return false;
+    const stripped = ruleContent.replace(/^\/+/, '');
     if (!stripped) return false;
     if (/^[*/?.~\s]+$/.test(stripped)) return false;
     if (/^(?:\.{1,2}|~)(?:\/+(?:\*+|\?+))*\/?$/.test(stripped)) return false;

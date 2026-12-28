@@ -1234,6 +1234,59 @@ test('R2 安全审计封堵：受保护配置通配绕过、Windows 盘根与无
     assert.equal(isSafeAlwaysAllowRule('PowerShell(git status:*)', { cwd: ws, home }), true, 'PowerShell git 只读子命令应放行');
     assert.equal(isSafeAlwaysAllowRule('Edit(//Users/alice/ws/src/**)', { cwd: ws, home }), true, '合法双斜杠绝对路径目录通配应放行');
     assert.equal(isSafeAlwaysAllowRule('Bash(git status:*)', { cwd: ws, home }), true, '合法 git status 前缀应放行');
+
+    // 7) R6 终审收口回归：反斜杠转义、三连/多余连续斜杠、PowerShell 不剥扩展名与禁 commit、Bash 首词冒号与括号内首尾空白、双后缀/预览版与 Windows 脚本宿主
+    const r6Rejected = [
+      'Edit(/\\hooks/**)',
+      'Edit(\\/hooks/**)',
+      'Edit(//Users/alice/.claud\\e/settings.json)',
+      'Edit(//Users/alic\\e/**)',
+      'Edit(///C:/Users/Alice/ws/src/**)',
+      'Edit(//Users/alice//ws/src/**)',
+      'PowerShell(ls.ps1:*)',
+      'PowerShell(dir.bat:*)',
+      'PowerShell(echo.cmd:*)',
+      'PowerShell(cat.exe:*)',
+      'PowerShell(Get-ChildItem.ps1:*)',
+      'PowerShell(git.ps1 status:*)',
+      'PowerShell(git commit:*)',
+      'PowerShell(git.exe commit:*)',
+      'PowerShell(C:/Git/bin/git.exe status:*)',
+      'Bash(git status:* )',
+      'Bash( git status:*)',
+      'Bash(C:cmd.exe:*)',
+      'Bash(C:powershell.exe:*)',
+      'Bash(C:python3.exe:*)',
+      'Bash(C:git.exe push:*)',
+      'Bash(C:rm.exe:*)',
+      'Bash(env:foo:*)',
+      'Bash(python3.13td:*)',
+      'Bash(pwsh-preview:*)',
+      'Bash(pipx:*)',
+      'Bash(wscript:*)',
+      'Bash(cscript:*)',
+      'Bash(mshta:*)',
+      'Bash(rundll32:*)',
+      'Bash(msiexec:*)',
+    ];
+    for (const r of r6Rejected) {
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), false, `R6 必须拒绝: ${r}`);
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: null, home }), false, `R6 无 cwd 同样必须拒绝: ${r}`);
+    }
+
+    const winOpts = {
+      cwd: 'C:\\Users\\Alice\\ws',
+      home: 'C:\\Users\\Alice',
+      pathApi: path.win32,
+      platform: 'win32',
+    };
+    assert.equal(isSafeAlwaysAllowRule('Edit(//C:/Users/Alice/ws/src/**)', winOpts), true, 'win32 合法双斜杠盘符目录通配应放行');
+    assert.equal(isSafeAlwaysAllowRule('Edit(//c:/Users/Alice/ws/src/**)', winOpts), true, 'win32 小写盘符目录通配应放行');
+    assert.equal(isSafeAlwaysAllowRule('Edit(C:/Users/Alice/ws/src/**)', winOpts), true, 'win32 普通盘符正斜杠目录通配应放行');
+    assert.equal(isSafeAlwaysAllowRule('Edit(//C:/USERS/ALICE/**)', winOpts), false, 'win32 忽略大小写拦截家目录根通配');
+    assert.equal(isSafeAlwaysAllowRule('Edit(///C:/Users/Alice/ws/src/**)', winOpts), false, 'win32 拒绝三连前导斜杠');
+    assert.equal(isSafeAlwaysAllowRule('Bash(C:/Git/bin/git.exe status:*)', { cwd: ws, home }), true, '合法绝对盘符正斜杠 git.exe 只读前缀应放行');
+    assert.equal(isSafeAlwaysAllowRule('PowerShell(git.exe status:*)', { cwd: ws, home }), true, 'PowerShell git.exe 只读子命令应放行');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
