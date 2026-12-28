@@ -144,20 +144,22 @@ export async function saveNamedTunnelConfig({ hostname, token }) {
 }
 
 export async function deleteNamedTunnelConfig() {
-  if ((tunnelState === 'starting' || tunnelState === 'running') && tunnelMode === 'named') {
-    return {
-      ok: false,
-      status: 409,
-      code: 'TUNNEL_ALREADY_RUNNING',
-      error: '命名隧道正在运行或启动中，请先停止隧道再删除配置',
-    };
-  }
-  try {
-    await fsp.unlink(tunnelConfigPath());
-  } catch (err) {
-    if (err?.code !== 'ENOENT') throw err;
-  }
-  return { ok: true };
+  return withNetworkConfigLock(async () => {
+    if (isTunnelActiveOrStarting() && tunnelMode === 'named') {
+      return {
+        ok: false,
+        status: 409,
+        code: 'TUNNEL_ALREADY_RUNNING',
+        error: '命名隧道正在运行或启动中，请先停止隧道再删除配置',
+      };
+    }
+    try {
+      await fsp.unlink(tunnelConfigPath());
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+    return { ok: true };
+  });
 }
 
 // ── cloudflared 二进制探测（绝对零路径泄露） ──────────────────────────────────
@@ -194,8 +196,12 @@ export async function resolveCloudflaredBinary({ withVersion = true } = {}) {
     };
   }
   let version = res.version || null;
-  if (!version && withVersion) {
-    version = await probeSystemCloudflaredVersion(res.path);
+  if (!version) {
+    if (withVersion) {
+      version = await probeSystemCloudflaredVersion(res.path);
+    } else if (cachedSysVersion.path === res.path && Date.now() - cachedSysVersion.checkedAt < 5 * 60 * 1000) {
+      version = cachedSysVersion.version;
+    }
   }
   return {
     internalPath: res.path,
@@ -221,14 +227,12 @@ let durationMinutes = 240;
 let lastError = null;
 
 let generation = 0;
-let startingInProgress = false;
-let spawnConfirmTimer = null;
 let activeChild = null;
 let activeSecrets = [];
 let startTimeoutTimer = null;
 let expiryTimer = null;
 let stoppingPromise = null;
-let pendingStartRejector = null; // emergency-stop 立即唤醒挂起的 start
+let pendingStartRejector = null; // emergency-stop 立即唤醒挂起的 start（含锁内首字节等待与启动等待）
 let tailLog = '';
 let localBroadcaster = null;
 let boundLocalPort = 6677;
@@ -239,7 +243,7 @@ export function configureTunnelRuntime({ port, broadcastLocal } = {}) {
 }
 
 export function isTunnelActiveOrStarting() {
-  return startingInProgress || tunnelState === 'starting' || tunnelState === 'running';
+  return tunnelState === 'starting' || tunnelState === 'running';
 }
 
 function appendTailLog(chunk) {
@@ -252,10 +256,6 @@ function appendTailLog(chunk) {
 }
 
 function clearTimers() {
-  if (spawnConfirmTimer) {
-    clearTimeout(spawnConfirmTimer);
-    spawnConfirmTimer = null;
-  }
   if (startTimeoutTimer) {
     clearTimeout(startTimeoutTimer);
     startTimeoutTimer = null;
@@ -266,21 +266,44 @@ function clearTimers() {
   }
 }
 
-function buildIsolatedCloudflaredEnv(homeDir, { namedToken = null } = {}) {
+const CF_ENV_POSIX_ALLOW = new Set([
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'TMPDIR',
+  'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+  'http_proxy', 'https_proxy', 'no_proxy',
+]);
+
+const CF_ENV_WIN_ALLOW_LOWER = new Set([
+  'systemroot', 'windir', 'comspec', 'pathext', 'temp', 'tmp',
+  'userprofile', 'appdata', 'localappdata', 'path',
+  'http_proxy', 'https_proxy', 'no_proxy',
+]);
+
+/** 严格正向白名单构造 cloudflared 子进程环境，彻底隔绝宿主机 AWS_* / GITHUB_TOKEN / TUNNEL_* 等无关变量。 */
+export function buildIsolatedCloudflaredEnv(homeDir, {
+  namedToken = null,
+  baseEnv = process.env,
+  platform = process.platform,
+} = {}) {
+  const src = baseEnv && typeof baseEnv === 'object' ? baseEnv : {};
   const env = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (typeof v !== 'string') continue;
-    const upper = k.toUpperCase();
-    // 剥离宿主机全部 TUNNEL_* / CLOUDFLARED_* 环境变量
-    if (upper.startsWith('TUNNEL_') || upper.startsWith('CLOUDFLARED_')) continue;
-    if (process.platform === 'win32' && (upper === 'USERPROFILE' || upper === 'HOMEDRIVE' || upper === 'HOMEPATH' || upper === 'HOME')) {
-      continue;
+  if (platform === 'win32') {
+    for (const [k, v] of Object.entries(src)) {
+      if (typeof v !== 'string') continue;
+      if (CF_ENV_WIN_ALLOW_LOWER.has(k.toLowerCase())) {
+        env[k] = v;
+      }
     }
-    env[k] = v;
-  }
-  env.HOME = homeDir;
-  if (process.platform === 'win32') {
+    env.HOME = homeDir;
     env.USERPROFILE = homeDir;
+  } else {
+    for (const [k, v] of Object.entries(src)) {
+      if (typeof v !== 'string') continue;
+      if (CF_ENV_POSIX_ALLOW.has(k) || k.startsWith('LC_')) {
+        env[k] = v;
+      }
+    }
+    env.HOME = homeDir;
   }
   if (namedToken) {
     env.TUNNEL_TOKEN = namedToken;
@@ -449,10 +472,10 @@ async function stopManagedTunnelInternal({
   }
 
   const prevState = tunnelState;
-  const wasRunningOrStarting = startingInProgress || prevState === 'running' || prevState === 'starting';
+  const wasRunningOrStarting = prevState === 'running' || prevState === 'starting' || Boolean(activeChild);
 
-  // 若处于 starting（含刚拉起尚未输出首字节窗口）且为紧急关停：立即唤醒挂起的 start 返 502 TUNNEL_START_FAILED
-  if (emergency && (startingInProgress || prevState === 'starting') && typeof pendingStartRejector === 'function') {
+  // 紧急关停无条件唤醒非空挂起 start（含锁内首字节等待、启动等待与刚切入 running 等待快照的瞬态窗口），立即返 502 TUNNEL_START_FAILED
+  if (emergency && typeof pendingStartRejector === 'function') {
     const rejector = pendingStartRejector;
     pendingStartRejector = null;
     rejector({ status: 502, code: 'TUNNEL_START_FAILED', error: '公网隧道在启动过程中已被紧急关停中止' });
@@ -460,7 +483,6 @@ async function stopManagedTunnelInternal({
 
   const doStop = async () => {
     generation += 1;
-    startingInProgress = false;
     clearTimers();
     clearActiveManagedTunnel();
     const { revokedCount, disconnectedWs } = revokeAllTunnelSessions({
@@ -516,15 +538,15 @@ async function stopManagedTunnelInternal({
   return stoppingPromise;
 }
 
-/** 启动托管公网隧道（遵循契约 §2.3 确定性校验顺序与 withNetworkConfigLock 防降密竞态）。 */
+/** 启动托管公网隧道（遵循契约 §2.3 确定性校验顺序与 withNetworkConfigLock 原子线性化状态迁移）。 */
 export async function startManagedTunnel({
   mode = 'quick',
   durationMinutes: reqDuration = 240,
   accessProfile: reqProfile = 'lan-parity',
 } = {}) {
-  // 在互斥锁内原子完成：状态机检查 → 强口令 Fail-Closed → named 配置检查 → 二进制检查 → 置 starting
+  // 在互斥锁内原子完成：状态机检查 → 强口令 Fail-Closed → named 配置检查 → 二进制检查 → spawn 并等待首字节初始化 → 唯一真相源置 starting
   const prep = await withNetworkConfigLock(async () => {
-    if (startingInProgress || tunnelState === 'starting' || tunnelState === 'stopping') {
+    if (tunnelState === 'starting' || tunnelState === 'stopping') {
       return { ok: false, status: 409, code: 'TUNNEL_BUSY', error: '隧道正在启动或关闭中，请稍候' };
     }
     if (tunnelState === 'running') {
@@ -582,7 +604,6 @@ export async function startManagedTunnel({
 
     generation += 1;
     const gen = generation;
-    startingInProgress = true;
     tunnelMode = mode;
     accessProfile = reqProfile;
     durationMinutes = reqDuration;
@@ -609,7 +630,6 @@ export async function startManagedTunnel({
         detached: process.platform !== 'win32',
       });
     } catch (err) {
-      startingInProgress = false;
       tunnelState = 'error';
       lastError = redactTunnelSecrets(err?.message || '启动 cloudflared 进程失败', activeSecrets);
       notifyLocalStatus();
@@ -617,39 +637,77 @@ export async function startManagedTunnel({
     }
 
     activeChild = child;
-    return { ok: true, gen, child, namedCfg };
+
+    // 在锁释放前短暂等待子进程完成初始化输出首字节（上限 150ms），避免向调用方暴露尚未完成 execve 初始化的空壳进程；
+    // 期间所有早期输出与退出/错误事件完整缓冲并在锁外重放，且 emergency-stop 可即时中断此等待。
+    const earlyChunks = [];
+    let earlyError = null;
+    let earlyExit = null;
+    let earlyAborted = null;
+
+    await new Promise((resolveReady) => {
+      let done = false;
+      const fin = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(readyTimer);
+        child.stdout?.off('data', onEarlyData);
+        child.stderr?.off('data', onEarlyData);
+        child.off('error', onEarlyErr);
+        child.off('exit', onEarlyExit);
+        if (pendingStartRejector === onEarlyEmergency) pendingStartRejector = null;
+        resolveReady();
+      };
+      const onEarlyData = (chunk) => {
+        earlyChunks.push(chunk);
+        fin();
+      };
+      const onEarlyErr = (err) => {
+        earlyError = err;
+        fin();
+      };
+      const onEarlyExit = (code, signal) => {
+        earlyExit = { code, signal };
+        fin();
+      };
+      const onEarlyEmergency = (errPayload) => {
+        earlyAborted = errPayload;
+        fin();
+      };
+      pendingStartRejector = onEarlyEmergency;
+      child.stdout?.on('data', onEarlyData);
+      child.stderr?.on('data', onEarlyData);
+      child.once('error', onEarlyErr);
+      child.once('exit', onEarlyExit);
+      const readyTimer = setTimeout(fin, 150);
+      readyTimer.unref?.();
+    });
+
+    if (earlyAborted || gen !== generation) {
+      return {
+        ok: false,
+        status: earlyAborted?.status || 502,
+        code: earlyAborted?.code || 'TUNNEL_START_FAILED',
+        error: earlyAborted?.error || '公网隧道在启动过程中已被紧急关停中止',
+      };
+    }
+
+    tunnelState = 'starting';
+    notifyLocalStatus();
+    return { ok: true, gen, child, namedCfg, earlyChunks, earlyError, earlyExit };
   });
 
   if (!prep.ok) return prep;
 
-  const { gen, child, namedCfg } = prep;
+  const { gen, child, namedCfg, earlyChunks, earlyError, earlyExit } = prep;
 
   return new Promise((resolve) => {
     let settled = false;
-    const markVisibleStarting = () => {
-      if (gen !== generation || settled || !startingInProgress) return;
-      if (spawnConfirmTimer) {
-        clearTimeout(spawnConfirmTimer);
-        spawnConfirmTimer = null;
-      }
-      if (tunnelState !== 'starting' && tunnelState !== 'running') {
-        tunnelState = 'starting';
-        notifyLocalStatus();
-      }
-    };
-    // 子进程发出首个日志输出时即对外进入 starting（保障底层进程已完成初始化）；若长时间静默则 150ms 后亦进入 starting
-    spawnConfirmTimer = setTimeout(markVisibleStarting, 150);
-    spawnConfirmTimer.unref?.();
 
     const finish = (result) => {
       if (settled) return;
       settled = true;
-      if (gen === generation) startingInProgress = false;
       if (pendingStartRejector === abortFromEmergency) pendingStartRejector = null;
-      if (spawnConfirmTimer) {
-        clearTimeout(spawnConfirmTimer);
-        spawnConfirmTimer = null;
-      }
       if (startTimeoutTimer) {
         clearTimeout(startTimeoutTimer);
         startTimeoutTimer = null;
@@ -667,9 +725,9 @@ export async function startManagedTunnel({
         finish({ ok: false, status, code, error: msg });
         return;
       }
-      startingInProgress = false;
       clearTimers();
       clearActiveManagedTunnel();
+      revokeAllTunnelSessions({ recordAudit: false, detail: '隧道启动失败，清理残留会话' });
       tunnelState = 'stopping';
       notifyLocalStatus();
       const toKill = activeChild;
@@ -686,11 +744,6 @@ export async function startManagedTunnel({
 
     const promoteToRunning = async (resolvedHost) => {
       if (gen !== generation || settled) return;
-      startingInProgress = false;
-      if (spawnConfirmTimer) {
-        clearTimeout(spawnConfirmTimer);
-        spawnConfirmTimer = null;
-      }
       if (startTimeoutTimer) {
         clearTimeout(startTimeoutTimer);
         startTimeoutTimer = null;
@@ -724,7 +777,9 @@ export async function startManagedTunnel({
         detail: `已启动 ${mode} 隧道（策略 ${accessProfile}，${durationMinutes === null ? '不限时长' : `${durationMinutes} 分钟`}）`,
       });
       notifyLocalStatus();
-      const status = await getTunnelStatusSnapshot({ withVersion: true });
+      // 不让外部版本探针阻塞就绪：直接复用已缓存版本号
+      const status = await getTunnelStatusSnapshot({ withVersion: false });
+      if (gen !== generation || settled) return;
       finish({ ok: true, status });
     };
 
@@ -733,7 +788,6 @@ export async function startManagedTunnel({
       const text = chunk.toString('utf8');
       appendTailLog(text);
       if (gen !== generation || settled) return;
-      markVisibleStarting();
       if (tunnelState !== 'starting') return;
       lineBuf += text;
       if (lineBuf.length > 16 * 1024) lineBuf = lineBuf.slice(-8 * 1024);
@@ -749,17 +803,14 @@ export async function startManagedTunnel({
       }
     };
 
-    child.stdout?.on('data', onStreamData);
-    child.stderr?.on('data', onStreamData);
-
-    child.once('error', (err) => {
+    const handleChildError = (err) => {
       if (gen !== generation) return;
       if (!settled) {
         void failStart(502, 'TUNNEL_START_FAILED', `cloudflared 启动错误：${err?.message || 'spawn error'}`);
       }
-    });
+    };
 
-    child.once('exit', (code, signal) => {
+    const handleChildExit = (code, signal) => {
       if (gen !== generation) return;
       if (!settled) {
         const detail = tailLog.trim().split(/\r?\n/).slice(-2).join(' | ');
@@ -794,18 +845,32 @@ export async function startManagedTunnel({
         });
         notifyLocalStatus();
       }
-    });
+    };
+
+    child.stdout?.on('data', onStreamData);
+    child.stderr?.on('data', onStreamData);
+    child.once('error', handleChildError);
+    child.once('exit', handleChildExit);
 
     startTimeoutTimer = setTimeout(() => {
       if (gen !== generation || settled) return;
       void failStart(504, 'TUNNEL_START_TIMEOUT', '等待公网隧道就绪超时（30 秒），已终止底层进程');
     }, START_TIMEOUT_MS);
     startTimeoutTimer.unref?.();
+
+    // 重放锁内初始化窗口期间缓冲的早期输出与退出/错误事件
+    for (const chunk of earlyChunks) onStreamData(chunk);
+    if (earlyError) {
+      handleChildError(earlyError);
+    } else if (earlyExit) {
+      handleChildExit(earlyExit.code, earlyExit.signal);
+    }
   });
 }
 
 export async function stopManagedTunnel() {
-  if (startingInProgress || tunnelState === 'starting') {
+  const isStarting = await withNetworkConfigLock(() => tunnelState === 'starting');
+  if (isStarting) {
     return {
       ok: false,
       status: 409,

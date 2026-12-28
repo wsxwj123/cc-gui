@@ -329,7 +329,7 @@ export function validateSshHost(rawHost) {
   if (!host || host.length > 253) {
     return { ok: false, code: 'SSH_INVALID_INPUT', error: '主机地址长度需为 1–253 字符' };
   }
-  if (host !== rawHost.trim() || /\s/.test(host) || CTRL_CHAR_RE.test(host)) {
+  if (host !== rawHost || /\s/.test(host) || CTRL_CHAR_RE.test(host)) {
     return { ok: false, code: 'SSH_INVALID_INPUT', error: '主机地址不得包含空白或控制字符' };
   }
   if (host.startsWith('-')) {
@@ -709,15 +709,57 @@ export function validateRemoteHostPayload(body, {
 
 // ── 5. SSH 参数数组、正向白名单环境与探测解析 ────────────────────────────────
 
+/** 对 POSIX shell 单个位置参数执行防御性单引号转义。 */
+function posixSingleQuote(str) {
+  return `'${String(str).replace(/'/g, "'\\''")}'`;
+}
+
 /** 将已通过正向白名单的 remoteWorkdir 构造为安全的 POSIX shell 路径表达式。 */
 export function buildPosixWorkdirExpr(workdir) {
   if (!workdir) return null;
-  if (workdir === '~') return '"$HOME"';
-  if (workdir.startsWith('~/')) {
-    const rest = workdir.slice(2);
-    return rest ? `"$HOME/"'${rest}'` : '"$HOME"';
+  const checked = validateRemoteWorkdir(workdir);
+  if (!checked.ok || !checked.workdir) {
+    throw new Error(checked.error || '非法的远端工作目录');
   }
-  return `'${workdir}'`;
+  const norm = checked.workdir;
+  if (norm === '~') return '"$HOME"';
+  if (norm.startsWith('~/')) {
+    const rest = norm.slice(2);
+    return rest ? `"$HOME/"${posixSingleQuote(rest)}` : '"$HOME"';
+  }
+  return posixSingleQuote(norm);
+}
+
+function assertValidSshHostConfigForExec(hostCfg, { resolvedIdentityFile = null } = {}) {
+  if (!hostCfg || typeof hostCfg !== 'object') {
+    throw new Error('无效的 SSH 主机配置');
+  }
+  const hChk = validateSshHost(hostCfg.host);
+  if (!hChk.ok) throw new Error(hChk.error);
+  const uChk = validateSshUsername(hostCfg.username);
+  if (!uChk.ok) throw new Error(uChk.error);
+  const port = hostCfg.port ?? 22;
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('SSH 端口非法');
+  }
+  if (hostCfg.authMode !== 'agent' && hostCfg.authMode !== 'key') {
+    throw new Error('SSH 认证模式非法');
+  }
+  if (hostCfg.authMode === 'key') {
+    if (typeof resolvedIdentityFile !== 'string' || !resolvedIdentityFile || CTRL_CHAR_RE.test(resolvedIdentityFile)) {
+      throw new Error('缺少合法的已解析私钥路径');
+    }
+  }
+  if (hostCfg.remoteWorkdir !== undefined && hostCfg.remoteWorkdir !== null && hostCfg.remoteWorkdir !== '') {
+    const wdChk = validateRemoteWorkdir(hostCfg.remoteWorkdir);
+    if (!wdChk.ok) throw new Error(wdChk.error);
+  }
+  return {
+    host: hChk.host,
+    username: uChk.username,
+    port,
+    remoteWorkdir: hostCfg.remoteWorkdir ? validateRemoteWorkdir(hostCfg.remoteWorkdir).workdir : null,
+  };
 }
 
 /** 构造正向白名单 SSH 子进程环境变量（绝不盲拷 process.env）。 */
@@ -759,32 +801,51 @@ export function buildCleanSshEnv(baseEnv = process.env, {
   return out;
 }
 
-/** 生成固定只读探测远端脚本（双平台锚点 + POSIX PATH 补齐 + 安全目录检查）。 */
+// 固定只读探测脚本常量（绝不将任何路径直接插值进单引号代码块，目录经位置参数 $1 安全传入）
+const SSH_PROBE_SH_BODY = [
+  'echo "__CGUI_OS__$(uname -s 2>/dev/null || echo unknown)";',
+  'if command -v claude >/dev/null 2>&1; then',
+  '  echo __CGUI_CLAUDE_OK__;',
+  '  ver=$(claude --version 2>/dev/null | head -n 1);',
+  '  echo "__CGUI_CLAUDE_VER__${ver}";',
+  'else',
+  '  echo __CGUI_CLAUDE_MISSING__;',
+  'fi;',
+  'wd="$1";',
+  'if [ -z "$wd" ]; then',
+  '  echo __CGUI_DIR_NONE__;',
+  'else',
+  '  case "$wd" in "~") wd="$HOME" ;; "~/"*) wd="$HOME/${wd#"~/"}" ;; esac;',
+  '  if [ -d "$wd" ]; then echo __CGUI_DIR_OK__; else echo __CGUI_DIR_MISSING__; fi;',
+  'fi',
+].join(' ');
+
+const SSH_TERM_ENTER_WORKDIR_SH_BODY = [
+  'wd="$1";',
+  'case "$wd" in "~") wd="$HOME" ;; "~/"*) wd="$HOME/${wd#"~/"}" ;; esac;',
+  'if [ -d "$wd" ]; then cd -- "$wd"; else printf "[CC-GUI] 远端工作目录不存在，已回退默认目录\\n" >&2; fi;',
+  'exec "${SHELL:-/bin/sh}" -l',
+].join(' ');
+
+/** 生成固定只读探测远端脚本（双平台锚点 + POSIX PATH 补齐 + 位置参数零嵌套引号目录检查）。 */
 export function buildSshProbeCommand(remoteWorkdir = null) {
-  const dirExpr = remoteWorkdir ? buildPosixWorkdirExpr(remoteWorkdir) : null;
-  const dirCheck = dirExpr
-    ? `if [ -d ${dirExpr} ]; then echo __CGUI_DIR_OK__; else echo __CGUI_DIR_MISSING__; fi;`
-    : 'echo __CGUI_DIR_NONE__;';
+  let normWorkdir = '';
+  if (remoteWorkdir !== null && remoteWorkdir !== undefined && remoteWorkdir !== '') {
+    const wdChk = validateRemoteWorkdir(remoteWorkdir);
+    if (!wdChk.ok) throw new Error(wdChk.error || '非法的远端工作目录');
+    normWorkdir = wdChk.workdir || '';
+  }
   // 首位输出跨平台锚点；若在 POSIX shell 中继续检查 uname/claude/workdir（Windows cmd 不会执行 POSIX 语义，降级返回 unknown）
   return [
     'echo __CGUI_SSH_OK__',
-    `&& PATH="$HOME/.claude/local/bin:$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"`,
-    'sh -c \'',
-    'echo "__CGUI_OS__$(uname -s 2>/dev/null || echo unknown)";',
-    'if command -v claude >/dev/null 2>&1; then',
-    '  echo __CGUI_CLAUDE_OK__;',
-    '  ver=$(claude --version 2>/dev/null | head -n 1);',
-    '  echo "__CGUI_CLAUDE_VER__${ver}";',
-    'else',
-    '  echo __CGUI_CLAUDE_MISSING__;',
-    'fi;',
-    dirCheck,
-    '\'',
+    '&& PATH="$HOME/.claude/local/bin:$HOME/.local/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"',
+    `sh -c '${SSH_PROBE_SH_BODY}' _ ${posixSingleQuote(normWorkdir)}`,
   ].join(' ');
 }
 
-/** 构造 SSH 探测参数数组（-F none + first-match-wins + -T + -l user -- host）。 */
+/** 构造 SSH 探测参数数组（-F none + first-match-wins + -T + -l user -- host，入口强校验防御二阶注入）。 */
 export function buildSshProbeArgs(hostCfg, { resolvedIdentityFile = null } = {}) {
+  const safe = assertValidSshHostConfigForExec(hostCfg, { resolvedIdentityFile });
   const args = [
     '-F', 'none',
     '-T',
@@ -807,21 +868,22 @@ export function buildSshProbeArgs(hostCfg, { resolvedIdentityFile = null } = {})
     args.push('-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-i', resolvedIdentityFile);
   }
   args.push(
-    '-p', String(hostCfg.port || 22),
-    '-l', hostCfg.username,
+    '-p', String(safe.port),
+    '-l', safe.username,
     '--',
-    hostCfg.host,
-    buildSshProbeCommand(hostCfg.remoteWorkdir || null),
+    safe.host,
+    buildSshProbeCommand(safe.remoteWorkdir),
   );
   return args;
 }
 
-/** 构造托管 SSH 交互终端参数数组（-F none + first-match-wins + 可选 -t 切目录保壳）。 */
+/** 构造托管 SSH 交互终端参数数组（-F none + first-match-wins + 可选 -t 位置参数安全切目录保壳）。 */
 export function buildSshTerminalArgs(hostCfg, {
   resolvedIdentityFile = null,
   enterWorkdir = false,
   remoteIsNonPosix = false,
 } = {}) {
+  const safe = assertValidSshHostConfigForExec(hostCfg, { resolvedIdentityFile });
   const args = [
     '-F', 'none',
     '-o', 'PasswordAuthentication=no',
@@ -843,21 +905,18 @@ export function buildSshTerminalArgs(hostCfg, {
   if (hostCfg.authMode === 'key') {
     args.push('-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-i', resolvedIdentityFile);
   }
-  const wantEnterDir = Boolean(enterWorkdir && hostCfg.remoteWorkdir && !remoteIsNonPosix);
+  const wantEnterDir = Boolean(enterWorkdir && safe.remoteWorkdir && !remoteIsNonPosix);
   if (wantEnterDir) {
     args.push('-t');
   }
   args.push(
-    '-p', String(hostCfg.port || 22),
-    '-l', hostCfg.username,
+    '-p', String(safe.port),
+    '-l', safe.username,
     '--',
-    hostCfg.host,
+    safe.host,
   );
   if (wantEnterDir) {
-    const dirExpr = buildPosixWorkdirExpr(hostCfg.remoteWorkdir);
-    args.push(
-      `if [ -d ${dirExpr} ]; then cd -- ${dirExpr}; else printf '[CC-GUI] 远端工作目录不存在，已回退默认目录\\n' >&2; fi; exec "\${SHELL:-/bin/sh}" -l`,
-    );
+    args.push(`sh -c '${SSH_TERM_ENTER_WORKDIR_SH_BODY}' _ ${posixSingleQuote(safe.remoteWorkdir)}`);
   }
   return args;
 }

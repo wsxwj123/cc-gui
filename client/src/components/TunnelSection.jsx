@@ -122,8 +122,8 @@ export default function TunnelSection() {
       if (sRes.ok) {
         const sData = await sRes.json();
         setStatus(sData);
-        if (sData.namedConfig?.hostname && !namedHost) {
-          setNamedHost(sData.namedConfig.hostname);
+        if (sData.namedConfig?.hostname) {
+          setNamedHost((cur) => cur || sData.namedConfig.hostname);
         }
         if (sData.state === 'running' && sData.accessProfile) {
           setAccessProfile(sData.accessProfile);
@@ -142,7 +142,7 @@ export default function TunnelSection() {
     } finally {
       setLoading(false);
     }
-  }, [namedHost]);
+  }, []);
 
   useEffect(() => {
     loadAll();

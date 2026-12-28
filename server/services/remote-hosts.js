@@ -17,6 +17,9 @@ import {
   resolveSshBinary,
   validateIdentityFile,
   validateRemoteHostPayload,
+  validateRemoteWorkdir,
+  validateSshHost,
+  validateSshUsername,
 } from '../utils/tunnel-ssh-guard.js';
 import { taskkillExePath } from '../utils/win-cmd.js';
 
@@ -42,6 +45,13 @@ const lastProbeMap = new Map();       // hostId -> ProbeResult
 const activeHostProbes = new Set();   // hostId
 const activeProbeProcs = new Set();   // ChildProcess
 
+const STORED_HOST_KEYS = new Set([
+  'id', 'alias', 'host', 'port', 'username', 'authMode',
+  'identityFile', 'remoteWorkdir', 'hostKeyPolicy', 'createdAt', 'updatedAt',
+]);
+const STORED_HOST_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const STORED_CTRL_RE = /[\x00-\x1f\x7f]/;
+
 function readHostsFileSync() {
   const filePath = remoteHostsConfigPath();
   let st;
@@ -66,29 +76,83 @@ function readHostsFileSync() {
   } catch {
     return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件 JSON 已损坏，请手动修复或清理' };
   }
-  if (!Array.isArray(parsed.hosts)) {
-    return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件格式损坏（缺少 hosts 数组）' };
+  if (!Array.isArray(parsed.hosts) || parsed.hosts.length > MAX_REMOTE_HOSTS) {
+    return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件格式损坏（hosts 数组非法或超限）' };
   }
   const hosts = [];
+  const seenIds = new Set();
   for (const item of parsed.hosts) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件条目损坏' };
     }
-    if (typeof item.id !== 'string' || !item.id || typeof item.alias !== 'string' || typeof item.host !== 'string' || typeof item.username !== 'string') {
-      return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件条目缺少关键字段' };
+    for (const k of Object.keys(item)) {
+      if (!STORED_HOST_KEYS.has(k)) {
+        return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件包含非法未知字段' };
+      }
+    }
+    if (typeof item.id !== 'string' || !STORED_HOST_ID_RE.test(item.id) || seenIds.has(item.id)) {
+      return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件条目 id 非法或重复' };
+    }
+    seenIds.add(item.id);
+    if (typeof item.alias !== 'string' || !item.alias.trim() || item.alias.trim().length > 40 || STORED_CTRL_RE.test(item.alias)) {
+      return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件条目别名非法' };
+    }
+    const hostChk = validateSshHost(item.host);
+    if (!hostChk.ok) {
+      return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件条目主机地址非法' };
+    }
+    const userChk = validateSshUsername(item.username);
+    if (!userChk.ok) {
+      return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件条目用户名非法' };
+    }
+    if (typeof item.port !== 'number' || !Number.isInteger(item.port) || item.port < 1 || item.port > 65535) {
+      return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件条目端口非法' };
     }
     if (item.authMode !== 'agent' && item.authMode !== 'key') {
       return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件包含非法认证模式' };
     }
+    if (item.hostKeyPolicy !== undefined && item.hostKeyPolicy !== 'strict' && item.hostKeyPolicy !== 'accept-new') {
+      return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件包含非法主机指纹策略' };
+    }
+    if (item.authMode === 'agent') {
+      if (item.identityFile !== null && item.identityFile !== undefined && item.identityFile !== '') {
+        return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件中 agent 模式不得包含私钥路径' };
+      }
+    } else {
+      if (
+        typeof item.identityFile !== 'string'
+        || !item.identityFile
+        || item.identityFile.length > 512
+        || STORED_CTRL_RE.test(item.identityFile)
+        || /^\s/.test(item.identityFile)
+        || /[ .]$/.test(item.identityFile)
+      ) {
+        return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件条目私钥路径非法' };
+      }
+    }
+    let normWorkdir = null;
+    if (item.remoteWorkdir !== null && item.remoteWorkdir !== undefined && item.remoteWorkdir !== '') {
+      const wdChk = validateRemoteWorkdir(item.remoteWorkdir);
+      if (!wdChk.ok) {
+        return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件条目远端工作目录非法' };
+      }
+      normWorkdir = wdChk.workdir;
+    }
+    if (item.createdAt !== undefined && (typeof item.createdAt !== 'number' || !Number.isFinite(item.createdAt))) {
+      return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件时间戳字段非法' };
+    }
+    if (item.updatedAt !== undefined && (typeof item.updatedAt !== 'number' || !Number.isFinite(item.updatedAt))) {
+      return { ok: false, status: 409, code: 'SSH_CONFIG_CORRUPTED', error: '远程主机配置文件时间戳字段非法' };
+    }
     hosts.push({
       id: item.id,
-      alias: item.alias,
-      host: item.host,
-      port: Number.isInteger(item.port) ? item.port : 22,
-      username: item.username,
+      alias: item.alias.trim(),
+      host: hostChk.host,
+      port: item.port,
+      username: userChk.username,
       authMode: item.authMode,
-      identityFile: item.authMode === 'key' && typeof item.identityFile === 'string' ? item.identityFile : null,
-      remoteWorkdir: typeof item.remoteWorkdir === 'string' && item.remoteWorkdir ? item.remoteWorkdir : null,
+      identityFile: item.authMode === 'key' ? item.identityFile : null,
+      remoteWorkdir: normWorkdir,
       hostKeyPolicy: item.hostKeyPolicy === 'strict' ? 'strict' : 'accept-new',
       createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
       updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : Date.now(),
@@ -292,6 +356,9 @@ function killProbeChildAsync(child) {
       const killer = spawn(taskkillExePath(process.env), ['/F', '/T', '/PID', String(pid)], {
         stdio: 'ignore',
         windowsHide: true,
+      });
+      killer.once('error', () => {
+        try { child.kill(); } catch {}
       });
       killer.unref?.();
     } catch {

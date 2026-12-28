@@ -3,6 +3,7 @@
 // 离线 QR V1–V12 Level M 矩阵解码回读闭环、三档公网策略与四大敏感目录隔离。
 // Run: node tests/unit/check-r335-tunnel-and-ssh.mjs
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,6 +12,7 @@ import {
   buildCleanSshEnv,
   buildPosixWorkdirExpr,
   buildSshProbeArgs,
+  buildSshProbeCommand,
   buildSshTerminalArgs,
   classifySshProbeError,
   extractQuickTunnelHostname,
@@ -34,8 +36,12 @@ import {
 import {
   evaluateManagedTunnelPolicy,
   isAbsoluteLocalOnlyEndpoint,
+  isReadonlySafeUpdatedInput,
   isRemoteSensitiveHomePath,
 } from '../../server/services/local-only-gate.js';
+
+import { buildIsolatedCloudflaredEnv } from '../../server/services/cloudflared-tunnel.js';
+import { listRemoteHosts, resolveRemoteHostForTerminal } from '../../server/services/remote-hosts.js';
 
 import { encodeQrMatrix, generateQrSvg, QR_MAX_BYTES } from '../../client/src/utils/qrSvg.js';
 
@@ -568,8 +574,15 @@ await test('绝对 LOCAL_ONLY 清单与三档动态托管策略（lan-parity / s
     ['POST', '/api/restart'],
     ['POST', '/api/computer-use/enable'],
     ['POST', '/api/permissions/request'],
+    ['POST', '/api/file/open'],
     ['POST', '/api/files/open'],
     ['POST', '/api/files/reveal'],
+    ['POST', '/api/reveal-path'],
+    ['POST', '/api/settings/reveal'],
+    ['POST', '/api/image/reveal'],
+    ['POST', '/api/worktree/reveal'],
+    ['POST', '/api/system/open-fda-settings'],
+    ['POST', '/api/sessions/sid-1/backups/bk-1/reveal'],
     ['GET', '/api/diagnostics/local'],
     ['POST', '/api/diagnostics/doctor'],
   ]) {
@@ -580,21 +593,217 @@ await test('绝对 LOCAL_ONLY 清单与三档动态托管策略（lan-parity / s
   assert.equal(evaluateManagedTunnelPolicy('lan-parity', 'PUT', '/api/files/write').allowed, true);
   assert.equal(evaluateManagedTunnelPolicy('lan-parity', 'POST', '/api/chat').allowed, true);
 
-  // standard 禁止切权限档、禁止写文件/配置/制品/检查点
-  assert.equal(evaluateManagedTunnelPolicy('standard', 'POST', '/api/chat/permission-mode').allowed, false);
-  assert.equal(evaluateManagedTunnelPolicy('standard', 'PUT', '/api/files/write').allowed, false);
-  assert.equal(evaluateManagedTunnelPolicy('standard', 'GET', '/api/files/read').allowed, true);
-  assert.equal(evaluateManagedTunnelPolicy('standard', 'POST', '/api/artifacts/export').allowed, false);
-  assert.equal(evaluateManagedTunnelPolicy('standard', 'PUT', '/api/settings-env').allowed, false);
-  assert.equal(evaluateManagedTunnelPolicy('standard', 'POST', '/api/chat').allowed, true);
+  // standard 严格 Fail-Closed 白名单：放行常规对话/中止/排队/单次审批/上传/会话重命名与置顶及只读查询
+  for (const [m, p] of [
+    ['GET', '/api/files/read'],
+    ['GET', '/api/sessions'],
+    ['POST', '/api/login'],
+    ['POST', '/api/logout'],
+    ['POST', '/api/chat'],
+    ['POST', '/api/chat/steer'],
+    ['POST', '/api/chat/queue'],
+    ['POST', '/api/chat/queue/withdraw'],
+    ['POST', '/api/chat/queue/promote'],
+    ['POST', '/api/chat/queue/status'],
+    ['POST', '/api/chat/p-123/stop'],
+    ['POST', '/api/chat/p-123/stop-task'],
+    ['POST', '/api/chat/p-123/stop-workflow-agent'],
+    ['POST', '/api/permissions/respond/req-1'],
+    ['POST', '/api/upload'],
+    ['POST', '/api/upload/check'],
+    ['POST', '/api/sessions/s1/attachments'],
+    ['PUT', '/api/prefs/custom-titles'],
+    ['PUT', '/api/prefs/pinned'],
+  ]) {
+    assert.equal(evaluateManagedTunnelPolicy('standard', m, p).allowed, true, `standard 应放行: ${m} ${p}`);
+  }
 
-  // readonly-approve Fail-Closed 仅放白名单只读与单次审批
+  // standard 严格 Fail-Closed：全部高危写入口与未登记未来写端点一律拦截 403 TUNNEL_SCOPE_RESTRICTED
+  for (const [m, p] of [
+    ['POST', '/api/chat/permission-mode'],
+    ['PUT', '/api/files/write'],
+    ['POST', '/api/files/delete'],
+    ['POST', '/api/artifacts/export'],
+    ['PUT', '/api/settings'],
+    ['PUT', '/api/settings-env'],
+    ['PUT', '/api/global-hooks'],
+    ['PUT', '/api/project-hooks'],
+    ['POST', '/api/plugins/install'],
+    ['PUT', '/api/plugins/demo/enable'],
+    ['POST', '/api/custom-providers'],
+    ['PUT', '/api/custom-providers/p1'],
+    ['POST', '/api/provider/switch'],
+    ['PUT', '/api/auto-audit/model'],
+    ['PUT', '/api/prompt-cache'],
+    ['PUT', '/api/model'],
+    ['POST', '/api/workspace-trust'],
+    ['POST', '/api/file/revert'],
+    ['POST', '/api/sessions/s1/rewind-files'],
+    ['POST', '/api/sessions/s1/restore-file'],
+    ['DELETE', '/api/native-file-backups/s1'],
+    ['PUT', '/api/memory'],
+    ['POST', '/api/processes/999/kill'],
+    ['POST', '/api/workflow-run/resume'],
+    ['POST', '/api/bgtask/kill'],
+    ['PUT', '/api/prefs/third-party-auto'],
+    ['PUT', '/api/prefs/hotkey'],
+    ['PUT', '/api/prefs/close-behavior'],
+    ['PUT', '/api/prefs/display-name'],
+    ['POST', '/api/xsession/messages'],
+    ['PUT', '/api/xsession/config'],
+    ['DELETE', '/api/sessions/s1'],
+    ['POST', '/api/project/purge'],
+    ['POST', '/api/unknown-future-write'],
+  ]) {
+    const v = evaluateManagedTunnelPolicy('standard', m, p);
+    assert.equal(v.allowed, false, `standard 必须拦截高危写入口: ${m} ${p}`);
+    assert.equal(v.code, 'TUNNEL_SCOPE_RESTRICTED', `错误码应为 TUNNEL_SCOPE_RESTRICTED: ${m} ${p}`);
+  }
+
+  // readonly-approve Fail-Closed 仅放白名单只读与单次审批，且禁止借 updatedInput 篡改工具入参
   assert.equal(evaluateManagedTunnelPolicy('readonly-approve', 'GET', '/api/sessions').allowed, true);
   assert.equal(evaluateManagedTunnelPolicy('readonly-approve', 'GET', '/api/files/read').allowed, true);
   assert.equal(evaluateManagedTunnelPolicy('readonly-approve', 'POST', '/api/permissions/respond/abc').allowed, true);
   assert.equal(evaluateManagedTunnelPolicy('readonly-approve', 'POST', '/api/chat').allowed, false);
   assert.equal(evaluateManagedTunnelPolicy('readonly-approve', 'PUT', '/api/files/write').allowed, false);
   assert.equal(evaluateManagedTunnelPolicy('readonly-approve', 'POST', '/api/unknown-future-endpoint').allowed, false);
+
+  assert.equal(isReadonlySafeUpdatedInput(undefined), true);
+  assert.equal(isReadonlySafeUpdatedInput(null), true);
+  assert.equal(isReadonlySafeUpdatedInput({ questions: [], answers: { q1: 'yes' } }), true);
+  assert.equal(isReadonlySafeUpdatedInput({ answers: { a: '1' }, annotations: {} }), true);
+  assert.equal(isReadonlySafeUpdatedInput({ command: 'rm -rf /' }), false);
+  assert.equal(isReadonlySafeUpdatedInput({ file_path: '/etc/passwd', content: 'x' }), false);
+  assert.equal(isReadonlySafeUpdatedInput({ questions: [], command: 'id' }), false);
+  assert.equal(isReadonlySafeUpdatedInput(['bad']), false);
+});
+
+await test('R2 加固：validateSshHost 拒首尾空白、带空格探测脚本真 /bin/sh 语法与目录判定、remote-hosts.json 二阶注入与 cloudflared 正向白名单环境', () => {
+  // 1) validateSshHost 拒绝首尾空白
+  assert.equal(validateSshHost(' 10.0.0.1').ok, false);
+  assert.equal(validateSshHost('10.0.0.1 ').ok, false);
+  assert.equal(validateSshHost(' dev.example.com ').ok, false);
+
+  // 2) buildSshProbeArgs / buildSshTerminalArgs 防御性拒绝恶意字段
+  assert.throws(() => buildSshProbeArgs({ host: '10.0.0.1; id', username: 'dev', port: 22, authMode: 'agent' }));
+  assert.throws(() => buildSshProbeArgs({ host: '10.0.0.1', username: '-oProxyCommand=id', port: 22, authMode: 'agent' }));
+  assert.throws(() => buildSshProbeArgs({ host: '10.0.0.1', username: 'dev', port: 22, authMode: 'agent', remoteWorkdir: '~/app; id' }));
+  assert.throws(() => buildSshTerminalArgs({ host: '10.0.0.1', username: 'dev', port: 22, authMode: 'agent', remoteWorkdir: '/tmp/$(id)' }, { enterWorkdir: true }));
+
+  // 3) 带空格路径（~/my project 与绝对路径 /.../my app）通过真实 /bin/sh -c 执行验证零嵌套单引号断裂
+  if (process.platform !== 'win32') {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r335-probe-sh-'));
+    try {
+      const homeSpaceDir = path.join(tmpBase, 'my project');
+      const absSpaceDir = path.join(tmpBase, 'srv', 'my app');
+      fs.mkdirSync(homeSpaceDir, { recursive: true });
+      fs.mkdirSync(absSpaceDir, { recursive: true });
+
+      const runProbeSh = (wd) => execFileSync('/bin/sh', ['-c', buildSshProbeCommand(wd)], {
+        env: { HOME: tmpBase, PATH: '/usr/bin:/bin' },
+        encoding: 'utf8',
+      });
+
+      const outHome = runProbeSh('~/my project');
+      assert.ok(outHome.includes('__CGUI_SSH_OK__') && outHome.includes('__CGUI_DIR_OK__'), `~/my project 探测应命中目录: ${outHome}`);
+
+      const outAbs = runProbeSh(absSpaceDir);
+      assert.ok(outAbs.includes('__CGUI_SSH_OK__') && outAbs.includes('__CGUI_DIR_OK__'), `绝对空格路径探测应命中目录: ${outAbs}`);
+
+      const outMiss = runProbeSh('~/missing dir');
+      assert.ok(outMiss.includes('__CGUI_SSH_OK__') && outMiss.includes('__CGUI_DIR_MISSING__'), `不存在空格路径应报 MISSING: ${outMiss}`);
+
+      const outNone = runProbeSh(null);
+      assert.ok(outNone.includes('__CGUI_SSH_OK__') && outNone.includes('__CGUI_DIR_NONE__'), `未配置目录应报 NONE: ${outNone}`);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  }
+
+  // 4) 篡改 remote-hosts.json（含 "; id" 二阶注入 / 未知字段 / 非法端口）一律触发 409 SSH_CONFIG_CORRUPTED
+  const savedHome = process.env.HOME;
+  const savedProfile = process.env.USERPROFILE;
+  const tmpHostHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r335-hosts-corrupt-'));
+  try {
+    process.env.HOME = tmpHostHome;
+    process.env.USERPROFILE = tmpHostHome;
+    const cfgDir = path.join(tmpHostHome, '.claude-gui');
+    const cfgPath = path.join(cfgDir, 'remote-hosts.json');
+    fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+
+    const baseValid = {
+      id: 'ssh-abc12345',
+      alias: 'DevBox',
+      host: '10.0.0.9',
+      port: 22,
+      username: 'dev',
+      authMode: 'agent',
+      identityFile: null,
+      remoteWorkdir: '~/workspace',
+      hostKeyPolicy: 'accept-new',
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000,
+    };
+
+    const tamperedCases = [
+      { ...baseValid, remoteWorkdir: '~/app; id' },
+      { ...baseValid, host: '10.0.0.9; id' },
+      { ...baseValid, username: 'dev; id' },
+      { ...baseValid, port: 70000 },
+      { ...baseValid, password: 'leaked' },
+      { ...baseValid, hostKeyPolicy: 'no' },
+    ];
+    for (const bad of tamperedCases) {
+      const raw = JSON.stringify({ version: 1, hosts: [bad] });
+      fs.writeFileSync(cfgPath, raw, { mode: 0o600 });
+      const res = listRemoteHosts();
+      assert.equal(res.ok, false, `篡改配置应被拒: ${raw}`);
+      assert.equal(res.status, 409);
+      assert.equal(res.code, 'SSH_CONFIG_CORRUPTED');
+      assert.equal(fs.readFileSync(cfgPath, 'utf8'), raw, '损坏检测不得静默覆盖原文件');
+
+      const termRes = resolveRemoteHostForTerminal('ssh-abc12345');
+      assert.equal(termRes.ok, false);
+    }
+  } finally {
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
+    fs.rmSync(tmpHostHome, { recursive: true, force: true });
+  }
+
+  // 5) buildIsolatedCloudflaredEnv 严格正向白名单（隔绝 AWS_* / GITHUB_TOKEN / 宿主 TUNNEL_TOKEN 等）
+  const cleanCfEnv = buildIsolatedCloudflaredEnv('/tmp/iso-cf-home', {
+    platform: 'darwin',
+    baseEnv: {
+      PATH: '/usr/bin:/bin',
+      HOME: '/Users/real',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'en_US.UTF-8',
+      HTTPS_PROXY: 'http://127.0.0.1:7897',
+      AWS_SECRET_ACCESS_KEY: 'super-secret',
+      GITHUB_TOKEN: 'ghp_secret',
+      OPENAI_API_KEY: 'sk-secret',
+      TUNNEL_TOKEN: 'host-leaked-token',
+      CLOUDFLARED_ORIGIN_CERT: '/Users/real/.cloudflared/cert.pem',
+    },
+  });
+  assert.equal(cleanCfEnv.HOME, '/tmp/iso-cf-home');
+  assert.equal(cleanCfEnv.PATH, '/usr/bin:/bin');
+  assert.equal(cleanCfEnv.HTTPS_PROXY, 'http://127.0.0.1:7897');
+  assert.equal(cleanCfEnv.LC_ALL, 'en_US.UTF-8');
+  assert.equal('AWS_SECRET_ACCESS_KEY' in cleanCfEnv, false);
+  assert.equal('GITHUB_TOKEN' in cleanCfEnv, false);
+  assert.equal('OPENAI_API_KEY' in cleanCfEnv, false);
+  assert.equal('TUNNEL_TOKEN' in cleanCfEnv, false);
+  assert.equal('CLOUDFLARED_ORIGIN_CERT' in cleanCfEnv, false);
+
+  const namedCfEnv = buildIsolatedCloudflaredEnv('/tmp/iso-cf-home', {
+    platform: 'darwin',
+    namedToken: 'named-token-only',
+    baseEnv: { PATH: '/usr/bin', AWS_ACCESS_KEY_ID: 'nope' },
+  });
+  assert.equal(namedCfEnv.TUNNEL_TOKEN, 'named-token-only');
+  assert.equal('AWS_ACCESS_KEY_ID' in namedCfEnv, false);
 });
 
 await test('四大敏感目录整目录判定（含不存在子路径与软链指向 ~/.ssh）', async () => {
