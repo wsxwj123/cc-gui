@@ -138,6 +138,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // 覆盖带 bot 本地版丢 bots.local.js/FDA)都以此为准。
 const IS_LOCAL_BUILD = existsSync(join(__dirname, 'routes', 'bots.local.js'));
 
+import { getBundledBinDirs, isBundledNodeFallbackActive, resolveBundledTool } from './utils/bundled-tools.js';
 // Tauri 启动的 server 从 GUI 进程继承 PATH,通常缺少用户 shell 里手工加的目录。
 // curl install.sh 装的 claude 落在 ~/.claude/local/bin(macOS/Linux/Windows 一致),
 // npm i -g 装的在 ~/.local/bin 或 NPM prefix。Tauri spawn 不走 shell,这些路径
@@ -170,8 +171,29 @@ const IS_LOCAL_BUILD = existsSync(join(__dirname, 'routes', 'bots.local.js'));
   const existing = (process.env.PATH || '').split(sep);
   const lower = (s) => process.platform === 'win32' ? s.toLowerCase() : s;
   const existingLower = new Set(existing.map(lower));
-  const toAdd = dirs.filter((d) => d && !existingLower.has(lower(d)));
-  if (toAdd.length) {
+  // r326: 前置经校验的内置工具目录；若当前处于随包 Node 回退态，把实际运行系统 Node 目录置于内置 bin 之前。
+  const bundledNode = resolveBundledTool('node');
+  const fb = isBundledNodeFallbackActive({ bundledNodePath: bundledNode?.path || null });
+  const priorityDirs = [
+    ...(fb.active && process.execPath ? [dirname(process.execPath)] : []),
+    ...getBundledBinDirs(),
+  ];
+  const candidateDirs = [...priorityDirs, ...dirs];
+  const toAdd = [];
+  const seenAdd = new Set();
+  for (const d of candidateDirs) {
+    if (!d) continue;
+    const k = lower(d);
+    if (seenAdd.has(k) || existingLower.has(k)) continue;
+    seenAdd.add(k);
+    toAdd.push(d);
+  }
+  // 即使已有 PATH 含优先级目录，也要保证 priorityDirs 位于最前
+  if (priorityDirs.length) {
+    const priKeys = new Set(priorityDirs.filter(Boolean).map(lower));
+    const rest = [...toAdd.filter((d) => !priKeys.has(lower(d))), ...existing.filter((d) => d && !priKeys.has(lower(d)))];
+    process.env.PATH = [...priorityDirs.filter(Boolean), ...rest].join(sep);
+  } else if (toAdd.length) {
     process.env.PATH = [...toAdd, ...existing].join(sep);
   }
   // Y1:再问 npm 自己的全局 prefix(用户可能 `npm config set prefix` 到任意目录,

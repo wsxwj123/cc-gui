@@ -14,6 +14,7 @@ import { closeAllPersistentProcesses } from './chat.js';
 import { updatePrefs } from './prefs.js'; // r26-C6:prefs 写统一走共享队列(契约 C-C6)
 import { isLocalReq } from '../services/auth.js';
 import { ownEmptyDir } from '../utils/own-empty-dir.js';
+import { getToolchainEnvSnapshot, resolveBundledTool } from '../utils/bundled-tools.js';
 
 const execFileP = promisify(execFile);
 
@@ -1492,6 +1493,17 @@ async function detectPython() {
 // 策略同 detectPython:PATH → login-shell → 全平台已知安装目录(astral/cargo/brew/
 // scoop/winget/pipx/rye 等),避免「PATH 没刷新/版本管理器装的」误报未装。
 export async function detectUv() { // export:mcp.js 把裸 uvx 改写为真实 uv 绝对路径用
+  const bundledUv = resolveBundledTool('uv');
+  if (bundledUv) {
+    return {
+      installed: true,
+      version: bundledUv.version || null,
+      path: bundledUv.path,
+      via: 'bundled',
+      source: 'bundled',
+      bundled: true,
+    };
+  }
   const tryRun = async (bin) => {
     try {
       const { stdout } = await execFileP(bin, ['--version'], { timeout: 5000 });
@@ -1611,8 +1623,18 @@ async function detectGit() {
 router.get('/env-check', async (req, res) => {
   // ?refresh=1(面板"重新检测"):绕过全量扫描的 5 分钟缓存,装完软件立即可见。
   const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  const tcSnap = getToolchainEnvSnapshot();
   const [{ method, path: claudePath, via }, python, uv, git, scan, npmInfo] = await Promise.all([
-    detectInstall(), detectPython(), detectUv(), detectGit(), scanAllTools({ refresh }), probeNpm(),
+    detectInstall(),
+    detectPython(),
+    tcSnap.uvBundled
+      ? Promise.resolve({ installed: true, version: tcSnap.uvBundled.version || null, path: tcSnap.uvBundled.path, via: 'bundled', source: 'bundled', bundled: true })
+      : detectUv(),
+    tcSnap.gitBundled
+      ? Promise.resolve({ installed: true, version: tcSnap.gitBundled.version || null, path: tcSnap.gitBundled.path, via: 'bundled', source: 'bundled', bundled: true })
+      : detectGit(),
+    scanAllTools({ refresh }),
+    probeNpm(),
   ]);
   // R8-2:死 override 判定(手动指定的 claude 路径文件已不存在)
   const claudeOverride = getClaudeOverride();
@@ -1641,7 +1663,10 @@ router.get('/env-check', async (req, res) => {
     node: {
       installed: true, version: process.version, required: true,
       // GUI 后端实际跑在哪个 node 上(Tauri find_node 选定);扫描列表是机器上全部 node。
-      resolvedPath: process.execPath, via: 'runtime',
+      resolvedPath: process.execPath,
+      via: tcSnap.nodeMeta.via,
+      source: tcSnap.nodeMeta.source,
+      bundled: tcSnap.nodeMeta.bundled,
       meets: nodeMeets(process.version), minVersion: String(NODE_MIN_MAJOR),
       installs: scan.node,
     },
@@ -1658,12 +1683,21 @@ router.get('/env-check', async (req, res) => {
       // r12-①a:paused 态(EnvCheckPanel 恢复横幅数据源;只增字段)
       ...(getClaudeOverrideRaw().paused ? { overridePaused: true, overridePausedPath: getClaudeOverrideRaw().path } : {}),
     },
-    git: { ...withScan(git, scan.git), required: false },
+    git: {
+      ...withScan(git, scan.git),
+      ...(git.bundled ? { source: 'bundled', bundled: true } : { source: (git.installed || scan.git.length) ? 'system' : null, bundled: false }),
+      required: false,
+    },
     // r13-p2-22:npm 不扫路径(Node 自带,扫是冗余),只报有效配置 ——
     // 版本(哪个 node 带的)/全局前缀(claude 会装到哪)/registry(决定 npm 渠道快慢)。
     npm: { ...npmInfo, required: false },
     python: { ...withScan(python, scan.python), required: false },
-    uv: { ...withScan(uv, scan.uv), required: false },
+    uv: {
+      ...withScan(uv, scan.uv),
+      ...(uv.bundled ? { source: 'bundled', bundled: true } : { source: (uv.installed || scan.uv.length) ? 'system' : null, bundled: false }),
+      required: false,
+    },
+    toolchain: tcSnap.toolchain,
     platform: process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'windows' : 'linux',
   });
 });

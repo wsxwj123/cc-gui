@@ -7,6 +7,7 @@ import { stripInheritedProviderEnv } from './provider-env.js';
 import { autoModeServerInjection, autoModeModelInjection } from '../services/auto-audit.js';
 import { readThirdPartyAutoSync } from '../routes/prefs.js';
 import { readDisableResponseCompressionSync } from './prefs-json.js';
+import { applyBundledToolchainEnv } from './bundled-tools.js';
 
 // X2(深层):剥离【宿主 Claude Code 会话】的标识变量。当 GUI app 从一个正在运行的
 // claude 会话里被启动(macOS `open -a` 会透传调用方环境)时,server 继承了
@@ -25,7 +26,7 @@ export function stripHostClaudeEnv(env) {
   return env;
 }
 
-export function cleanChildEnv() {
+export function cleanChildEnv(opts = {}) {
   // 键清单已抽到 utils/provider-env.js(与 index.js 的 boot 清理共用同一份),行为不变。
   const env = stripInheritedProviderEnv({ ...process.env });
   const out = stripHostClaudeEnv(env);
@@ -65,5 +66,12 @@ export function cleanChildEnv() {
   if (se.CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION === undefined && readDisableResponseCompressionSync()) {
     out.CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION = '1';
   }
+  // r326: 在 stripHostClaudeEnv 之后、同一唯一收口点合并内置工具链 PATH 与 Windows CLAUDE_CODE_GIT_BASH_PATH，
+  // 严禁调用方在 cleanChildEnv() 返回后再通过对象展开覆盖 PATH 或 CLAUDE_CODE_GIT_BASH_PATH。
+  applyBundledToolchainEnv(out, {
+    settingsEnv: se,
+    workspaceCwd: opts && typeof opts === 'object' ? (opts.workspaceCwd ?? null) : null,
+    runtimeEnv: process.env,
+  });
   return out;
 }

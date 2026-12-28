@@ -15,6 +15,7 @@ import { cleanChildEnv } from '../utils/child-env.js';
 import { ownDir } from '../utils/own-empty-dir.js';
 import { taskkillExePath } from '../utils/win-cmd.js';
 import { isPlainObject } from '../utils/permission-rule-validate.js';
+import { getLocalToolchainDiagnostics } from '../utils/bundled-tools.js';
 
 export const AGENT_SKILL_MAX_BYTES = 256 * 1024; // 256 KB
 export const SETTINGS_SCAN_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -1437,6 +1438,7 @@ export async function runLocalDiagnostics({
 
   const configDirFull = await inspectClaudeConfigDir({ env, home, platform });
   const broken = await scanBrokenConfigs({ env, home, realCwd: cwdCheck.realCwd, platform });
+  const toolchain = getLocalToolchainDiagnostics({ home, platform, env });
 
   return {
     ok: true,
@@ -1451,6 +1453,7 @@ export async function runLocalDiagnostics({
         issues: configDirFull.issues,
       },
       broken,
+      toolchain,
     },
   };
 }
