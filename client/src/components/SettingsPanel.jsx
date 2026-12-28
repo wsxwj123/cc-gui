@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { Settings, Save, RefreshCw, AlertCircle, Check, Plus, Trash2, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, ExternalLink, Eye, EyeOff, Search, FolderOpen } from './Icon.jsx';
+import { Settings, Save, RefreshCw, AlertCircle, AlertTriangle, Check, Plus, Trash2, Pencil, X, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, ExternalLink, Eye, EyeOff, Search, FolderOpen } from './Icon.jsx';
 import { openExternalUrl } from '../utils/openExternal.js';
 import { isTauri } from '../utils/pickDirectory.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
@@ -15,7 +15,9 @@ import {
 import { findLoadedSession, resolveLatestSessionTitle } from '../utils/sessionTitle.js';
 import { useXsEnabled, useXsGuardFailureAt, useXsStoredUnfinished, useXsAutoPaused, useXsAutoUsed, useXsAutoLimit, loadXsConfig, setXsEnabled, clearXsStored, resumeXsAuto } from '../utils/xsession.js';
 import EnvCheckPanel from './EnvCheckPanel.jsx';
+import DiagnosticsSection from './DiagnosticsSection.jsx';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
+import { validatePermissionRule, classifyRuleForBadge } from '../../../server/utils/permission-rule-validate.js';
 import { syncMediaLyricsEnabled, subscribeMediaLyricsEnabled } from '../utils/mediaBridge.js';
 // R44:进程管理入口自坞 rail 收进本面板(高级 tab 内嵌),复用同一组件、不复制。
 import { ProcessPanel } from './ProcessPanel.jsx';
@@ -76,7 +78,8 @@ const SETTINGS_INDEX = [
   // 打开;手机在 Provider/模型合并入口页内),设置里不再留双入口。环境变量编辑器迁 高级。
   { id: 'set-env-editor', tab: 'advanced', title: '环境变量', keys: 'env 变量 environment anthropic provider' },
   { id: 'set-env-check', tab: 'env', title: '环境检查(node / claude / python / git / uv)', keys: '环境 依赖 node python git uv 安装' },
-  { id: 'set-permissions', tab: 'permissions', title: '权限规则(允许 / 询问 / 拒绝)', keys: 'permissions allow ask deny 权限 规则 工具' },
+  { id: 'set-diagnostics', tab: 'env', title: '配置诊断与连通性（claude doctor / CLAUDE_CONFIG_DIR / 损坏配置）', keys: '诊断 doctor 连通性 connectivity CLAUDE_CONFIG_DIR 损坏 broken agent skill hook' },
+  { id: 'set-permissions', tab: 'permissions', title: '权限规则(允许 / 询问 / 拒绝)', keys: 'permissions allow ask deny 权限 规则 工具 mcp 参数' },
   { id: 'set-third-party-auto', tab: 'permissions', title: '第三方 provider 的自动档', keys: 'auto 自动 审核 审核模型 第三方 provider 分类器 classifier sonnet 不可用' },
   { id: 'set-hooks', tab: 'hooks', title: 'Hooks 钩子脚本', keys: 'hooks 钩子 脚本 事件' },
   { id: 'set-json', tab: 'advanced', title: '原始配置 settings.json', keys: 'json 原始 配置 settings' },
@@ -237,6 +240,22 @@ export function SettingsPanel() {
     setSaving(false);
   };
 
+  const handlePermissionsUpdated = (nextPerms) => {
+    setSettings((prev) => {
+      const base = prev && typeof prev === 'object' ? { ...prev } : {};
+      if (nextPerms && typeof nextPerms === 'object' && Object.keys(nextPerms).length > 0) {
+        base.permissions = nextPerms;
+      } else {
+        delete base.permissions;
+      }
+      setRawJson(JSON.stringify(base, null, 2));
+      return base;
+    });
+    setSaved(true);
+    clearTimeout(savedTimerRef.current);
+    savedTimerRef.current = setTimeout(() => setSaved(false), 1800);
+  };
+
   if (loading) {
     return <div className="flex items-center justify-center py-12"><RefreshCw size={16} className="text-ink-faint animate-spin" /></div>;
   }
@@ -295,10 +314,17 @@ export function SettingsPanel() {
 
       {tab === 'general' && <GeneralTab settings={settings} />}
       {tab === 'session' && <SessionTab settings={settings} onSave={save} onEnvPatch={envPatch} saving={saving} />}
-      {tab === 'env' && <div id="set-env-check"><EnvCheckPanel asModal={false} /></div>}
+      {tab === 'env' && (
+        <div className="space-y-5">
+          <div id="set-env-check"><EnvCheckPanel asModal={false} /></div>
+          <div id="set-diagnostics" className="border-t border-canvas-deep pt-4">
+            <DiagnosticsSection />
+          </div>
+        </div>
+      )}
       {tab === 'permissions' && (
         <>
-          <div id="set-permissions"><PermissionsTab settings={settings} onSave={save} saving={saving} saved={saved} /></div>
+          <div id="set-permissions"><PermissionsTab settings={settings} onPermissionsUpdated={handlePermissionsUpdated} saving={saving} saved={saved} /></div>
           <div id="set-third-party-auto" className="mt-4"><ThirdPartyAutoSection /></div>
         </>
       )}
@@ -3215,7 +3241,14 @@ function ThirdPartyAutoSection() {
   );
 }
 
-function PermissionsTab({ settings, onSave, saving, saved }) {
+const MCP_BADGE_META = {
+  mcp_tool_param: ['MCP 参数', 'bg-violet-50 text-violet-700 border-violet-200'],
+  mcp_tool: ['MCP 工具', 'bg-sky-50 text-sky-700 border-sky-200'],
+  mcp_server_wildcard: ['MCP 通配', 'bg-amber-50 text-amber-800 border-amber-200'],
+  mcp_server: ['MCP 整服', 'bg-teal-50 text-teal-700 border-teal-200'],
+};
+
+function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
   const readLists = (s) => {
     const p = (s && typeof s.permissions === 'object' && s.permissions) || {};
     return {
@@ -3226,95 +3259,376 @@ function PermissionsTab({ settings, onSave, saving, saved }) {
   };
   const [lists, setLists] = useState(() => readLists(settings));
   const [drafts, setDrafts] = useState({ allow: '', ask: '', deny: '' });
+  const [busy, setBusy] = useState(false);
+  const [permError, setPermError] = useState(null);
+  const [lastWarnings, setLastWarnings] = useState([]);
+
+  // 行内编辑状态：{ list, idx, prevRule, value } | null
+  const [editing, setEditing] = useState(null);
+
+  // MCP 参数级规则快捷构造器（仅支持 deny / ask，不支持 allow）
+  const [builderList, setBuilderList] = useState('deny');
+  const [builderServer, setBuilderServer] = useState('');
+  const [builderTool, setBuilderTool] = useState('');
+  const [builderParam, setBuilderParam] = useState('');
+  const [builderPattern, setBuilderPattern] = useState('');
+  const [mcpServerHints, setMcpServerHints] = useState([]);
 
   // Re-sync if settings reloaded externally
   useEffect(() => { setLists(readLists(settings)); }, [settings]);
 
-  // 保存=以【磁盘现读】的 permissions 为基底应用本次单条增/删(审计#3):面板开着期间
-  // CLI「始终允许」/越界授权写进的规则、additionalDirectories 等不会被面板旧快照顶掉。
-  // 现读失败回落面板快照(不比旧行为差)。仍只发 permissions 单键(服务端顶层合并)。
-  const persist = async (next, delta) => {
-    setLists(next); // 乐观更新显示;保存成功后 save→setSettings→effect 会以真值重同步
-    if (!settings) return;
-    let base = settings.permissions;
+  // 轻拉已配置 MCP 服务器名称供快捷构造器自动补全提示（失败静默）
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/mcp')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!alive || !d) return;
+        const srvs = Array.isArray(d.servers) ? d.servers : [];
+        const names = [...new Set(srvs.map((s) => s?.name).filter((n) => typeof n === 'string' && n.trim()))];
+        setMcpServerHints(names);
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  const callPermissionsApi = async (payload) => {
+    setBusy(true);
+    setPermError(null);
     try {
-      const r = await fetch('/api/settings');
-      const fresh = await r.json();
-      if (r.ok && fresh && typeof fresh === 'object' && !fresh.error) base = fresh.permissions;
-    } catch {}
-    const prev = (typeof base === 'object' && base) || {};
-    const perms = { ...prev };
-    for (const key of ['allow', 'ask', 'deny']) {
-      let list = Array.isArray(prev[key]) ? prev[key].filter((x) => typeof x === 'string') : [];
-      if (delta?.key === key) {
-        if (delta.add && !list.includes(delta.add)) list = [...list, delta.add];
-        if (delta.remove) list = list.filter((x) => x !== delta.remove);
+      const r = await fetch('/api/settings/permissions', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        throw new Error(data.error || `保存权限规则失败 (HTTP ${r.status})`);
       }
-      // 空列表删除键,保持 settings.json 干净(与 CLI 未配置状态一致)。
-      if (list.length) perms[key] = list; else delete perms[key];
+      const nextPerms = data.permissions && typeof data.permissions === 'object' ? data.permissions : {};
+      setLists(readLists({ permissions: nextPerms }));
+      setLastWarnings(Array.isArray(data.warnings) ? data.warnings : []);
+      onPermissionsUpdated?.(nextPerms);
+      return true;
+    } catch (err) {
+      setPermError(err?.message || '保存权限规则失败');
+      return false;
+    } finally {
+      setBusy(false);
     }
-    onSave({ permissions: Object.keys(perms).length ? perms : null });
   };
 
-  const addRule = (key) => {
-    const rule = drafts[key].trim();
-    if (!rule || lists[key].includes(rule)) return;
-    persist({ ...lists, [key]: [...lists[key], rule] }, { key, add: rule });
-    setDrafts({ ...drafts, [key]: '' });
+  const addRule = async (key) => {
+    const rule = drafts[key];
+    if (!rule) return;
+    const check = validatePermissionRule(rule, key);
+    if (!check.valid) return;
+    if (lists[key].includes(rule)) {
+      setDrafts((prev) => ({ ...prev, [key]: '' }));
+      return;
+    }
+    const ok = await callPermissionsApi({ op: 'add', list: key, rule });
+    if (ok) {
+      setDrafts((prev) => ({ ...prev, [key]: '' }));
+    }
   };
 
   const removeRule = async (key, idx) => {
     const rule = lists[key][idx];
-    if (!(await confirmDialog(`删除规则 ${rule}？`, { danger: true }))) return;
-    persist({ ...lists, [key]: lists[key].filter((_, i) => i !== idx) }, { key, remove: rule });
+    if (!rule) return;
+    if (!(await confirmDialog(`删除规则 ${rule}？`, { danger: true, confirmText: '删除' }))) return;
+    if (editing && editing.list === key && editing.prevRule === rule) setEditing(null);
+    await callPermissionsApi({ op: 'remove', list: key, rule });
   };
+
+  const startEditRule = (key, idx, rule) => {
+    setPermError(null);
+    setEditing({ list: key, idx, prevRule: rule, value: rule });
+  };
+
+  const cancelEditRule = () => {
+    setEditing(null);
+  };
+
+  const saveEditRule = async () => {
+    if (!editing || busy) return;
+    const { list, prevRule, value } = editing;
+    if (value === prevRule) {
+      setEditing(null);
+      return;
+    }
+    const check = validatePermissionRule(value, list);
+    if (!check.valid) return;
+    const ok = await callPermissionsApi({ op: 'update', list, prevRule, rule: value });
+    if (ok) setEditing(null);
+  };
+
+  // 构造器实时拼接与校验
+  const srvTrim = builderServer.trim();
+  const toolTrim = builderTool.trim();
+  const paramTrim = builderParam.trim();
+  const patRaw = builderPattern;
+  const builderPreview = srvTrim && toolTrim && paramTrim && patRaw.trim()
+    ? `mcp__${srvTrim}__${toolTrim}(${paramTrim}:${patRaw})`
+    : '';
+  const builderValidation = builderPreview ? validatePermissionRule(builderPreview, builderList) : null;
+
+  const addBuilderRule = async () => {
+    if (!builderPreview || !builderValidation?.valid || busy) return;
+    const ok = await callPermissionsApi({ op: 'add', list: builderList, rule: builderPreview });
+    if (ok) {
+      setBuilderParam('');
+      setBuilderPattern('');
+    }
+  };
+
+  const editValidation = editing ? validatePermissionRule(editing.value, editing.list) : null;
 
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between text-[10px] text-ink-faint">
-        <span className="font-body">规则写入 ~/.claude/settings.json 的 permissions 字段，终端 CLI 同样生效</span>
-        {saving && <span className="font-mono">保存中…</span>}
-        {saved && <span className="font-mono text-success">已保存</span>}
+        <span className="font-body">规则原子写入生效配置目录的 settings.json permissions 字段，终端 CLI 同样生效</span>
+        {(saving || busy) && <span className="font-mono">保存中…</span>}
+        {saved && !busy && <span className="font-mono text-success">已保存</span>}
       </div>
-      {PERMISSION_GROUPS.map(([key, label, desc]) => (
-        <div key={key} className="border border-canvas-deep rounded-lg overflow-hidden">
-          <div className="px-3 py-2 flex items-center gap-2 bg-canvas-warm/40">
-            <span className={`text-xs font-medium ${key === 'deny' ? 'text-error' : key === 'ask' ? 'text-amber-700' : 'text-ink-soft'}`}>{label}</span>
-            <span className="text-[10px] text-ink-faint font-body flex-1">{desc}</span>
-            <span className="text-[10px] text-ink-faint font-mono">{lists[key].length}</span>
+
+      {permError && (
+        <div className="flex items-center gap-1.5 text-[11px] text-error bg-error-subtle border border-error/25 rounded-lg px-2.5 py-2 font-body">
+          <AlertCircle size={12} className="shrink-0" />
+          <span>{permError}</span>
+        </div>
+      )}
+
+      {lastWarnings.length > 0 && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-2 space-y-1 text-[11px] text-amber-800 font-body">
+          {lastWarnings.map((w, i) => (
+            <div key={`${w.code}-${i}`} className="flex items-start gap-1.5">
+              <AlertTriangle size={12} className="shrink-0 mt-0.5 text-amber-700" />
+              <span>{w.message}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* MCP 参数级规则快捷构造器（仅 deny / ask） */}
+      <div className="border border-canvas-deep rounded-lg p-3 bg-canvas-warm/40 space-y-2.5">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="text-[12px] font-medium text-ink font-body">MCP 参数级规则快捷构造器（拒绝 / 询问）</div>
+          <select
+            aria-label="MCP 参数规则目标列表"
+            value={builderList}
+            onChange={(e) => setBuilderList(e.target.value === 'ask' ? 'ask' : 'deny')}
+            className="text-[11px] bg-canvas border border-canvas-deep rounded px-2 py-1 text-ink font-body"
+          >
+            <option value="deny">拒绝 (deny)</option>
+            <option value="ask">询问 (ask)</option>
+          </select>
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <input
+              list="cgui-mcp-server-hints"
+              value={builderServer}
+              onChange={(e) => setBuilderServer(e.target.value)}
+              placeholder="服务器名（如 demo / github）"
+              className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
+            />
+            {mcpServerHints.length > 0 && (
+              <datalist id="cgui-mcp-server-hints">
+                {mcpServerHints.map((name) => <option key={name} value={name} />)}
+              </datalist>
+            )}
           </div>
-          <div className="border-t border-canvas-deep px-3 py-2 space-y-1.5">
-            {lists[key].map((rule, idx) => (
-              <div key={`${rule}-${idx}`} className="flex items-center gap-2 group">
-                <code className="flex-1 text-[11px] text-ink-muted font-mono break-all leading-snug">{rule}</code>
-                <button onClick={() => removeRule(key, idx)}
-                  className="opacity-0 group-hover:opacity-100 p-1 hover:bg-error/15 rounded shrink-0"
-                  title="删除">
-                  <Trash2 size={11} className="text-error" />
-                </button>
+          <input
+            value={builderTool}
+            onChange={(e) => setBuilderTool(e.target.value)}
+            placeholder="工具名（如 ping / create_pull_request）"
+            className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
+          />
+          <input
+            value={builderParam}
+            onChange={(e) => setBuilderParam(e.target.value)}
+            placeholder="参数名（如 repo / path）"
+            className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
+          />
+          <input
+            data-testid="mcp-param-pattern-input"
+            value={builderPattern}
+            onChange={(e) => setBuilderPattern(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) addBuilderRule(); }}
+            placeholder="匹配模式（如 prod* / acme*）"
+            className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
+          />
+        </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex-1 min-w-0 px-2 py-1 rounded bg-canvas border border-canvas-deep text-[11px] font-mono text-ink-muted break-all">
+            {builderPreview || '预览：mcp__<server>__<tool>(<param>:<pattern>)'}
+          </div>
+          <button
+            type="button"
+            onClick={addBuilderRule}
+            disabled={!builderPreview || !builderValidation?.valid || busy}
+            className="btn-accent text-[11px] px-2.5 py-1 disabled:opacity-50 shrink-0"
+          >
+            添加 MCP 规则
+          </button>
+        </div>
+        {builderValidation && !builderValidation.valid && (
+          <div className="text-[11px] text-error font-body flex items-center gap-1">
+            <AlertCircle size={11} className="shrink-0" />
+            <span>{builderValidation.error}</span>
+          </div>
+        )}
+        {builderValidation?.valid && builderValidation.warnings?.length > 0 && (
+          <div className="space-y-0.5 text-[11px] text-amber-800 bg-amber-50/70 border border-amber-200 rounded px-2 py-1 font-body">
+            {builderValidation.warnings.map((w, i) => (
+              <div key={`${w.code}-${i}`} className="flex items-start gap-1">
+                <AlertTriangle size={11} className="shrink-0 mt-0.5 text-amber-700" />
+                <span>{w.message}</span>
               </div>
             ))}
-            {!lists[key].length && <div className="text-[10.5px] text-ink-faint font-body">（无规则）</div>}
-            <div className="flex gap-1.5 pt-1">
-              <input
-                value={drafts[key]}
-                onChange={(e) => setDrafts({ ...drafts, [key]: e.target.value })}
-                onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) addRule(key); }}
-                placeholder="如 Bash(git *) / Read(//path/**) / WebFetch(domain:example.com)"
-                className="flex-1 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
-              />
-              <button onClick={() => addRule(key)} disabled={!drafts[key].trim() || saving}
-                className="btn-accent text-[11px] px-2.5 py-1 disabled:opacity-50">添加</button>
-            </div>
           </div>
-        </div>
-      ))}
+        )}
+      </div>
+
+      {/* 三栏（allow / ask / deny） */}
+      {PERMISSION_GROUPS.map(([key, label, desc]) => {
+        const draftVal = drafts[key] || '';
+        const draftCheck = draftVal ? validatePermissionRule(draftVal, key) : null;
+        return (
+          <section key={key} className="border border-canvas-deep rounded-lg overflow-hidden">
+            <div className="px-3 py-2 flex items-center gap-2 bg-canvas-warm/40">
+              <span className={`text-xs font-medium ${key === 'deny' ? 'text-error' : key === 'ask' ? 'text-amber-700' : 'text-ink-soft'}`}>{label}</span>
+              <span className="text-[10px] text-ink-faint font-body flex-1">{desc}</span>
+              <span className="text-[10px] text-ink-faint font-mono">{lists[key].length}</span>
+            </div>
+            <div className="border-t border-canvas-deep px-3 py-2 space-y-1.5">
+              {lists[key].map((rule, idx) => {
+                const isEditingRow = editing && editing.list === key && editing.idx === idx;
+                const badgeKind = classifyRuleForBadge(rule, key);
+                const badgeMeta = MCP_BADGE_META[badgeKind] || null;
+
+                if (isEditingRow) {
+                  return (
+                    <div key={`${rule}-${idx}`} className="space-y-1 py-1 px-1.5 rounded bg-canvas-warm/60 border border-canvas-deep">
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          data-testid="perm-rule-edit-input"
+                          value={editing.value}
+                          onChange={(e) => setEditing((prev) => (prev ? { ...prev, value: e.target.value } : null))}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !isImeReactKeydown(e)) saveEditRule();
+                            else if (e.key === 'Escape' && !isImeReactKeydown(e)) cancelEditRule();
+                          }}
+                          className="flex-1 bg-canvas border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
+                          autoFocus
+                        />
+                        <button
+                          type="button"
+                          onClick={saveEditRule}
+                          disabled={!editValidation?.valid || busy}
+                          className="px-2 py-1 rounded bg-accent text-on-accent text-[10.5px] disabled:opacity-50"
+                        >
+                          保存
+                        </button>
+                        <button
+                          type="button"
+                          onClick={cancelEditRule}
+                          className="p-1 rounded hover:bg-canvas-deep text-ink-muted"
+                          title="取消"
+                          aria-label="取消"
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                      {editValidation && !editValidation.valid && (
+                        <div className="text-[10.5px] text-error font-body">{editValidation.error}</div>
+                      )}
+                      {editValidation?.valid && editValidation.warnings?.length > 0 && (
+                        <div className="text-[10.5px] text-amber-800 font-body">
+                          {editValidation.warnings.map((w, i) => <div key={i}>{w.message}</div>)}
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
+                return (
+                  <div key={`${rule}-${idx}`} className="flex items-center gap-1.5 group">
+                    {badgeMeta && (
+                      <span className={`shrink-0 px-1.5 py-0.5 rounded border text-[9.5px] font-body leading-none ${badgeMeta[1]}`}>
+                        {badgeMeta[0]}
+                      </span>
+                    )}
+                    <code className="flex-1 text-[11px] text-ink-muted font-mono break-all leading-snug">{rule}</code>
+                    <button
+                      type="button"
+                      onClick={() => startEditRule(key, idx, rule)}
+                      className="opacity-70 group-hover:opacity-100 p-1 hover:bg-canvas-warm rounded shrink-0"
+                      title="编辑"
+                      aria-label="编辑"
+                    >
+                      <Pencil size={11} className="text-ink-muted" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeRule(key, idx)}
+                      className="opacity-70 group-hover:opacity-100 p-1 hover:bg-error/15 rounded shrink-0"
+                      title="删除"
+                      aria-label="删除"
+                    >
+                      <Trash2 size={11} className="text-error" />
+                    </button>
+                  </div>
+                );
+              })}
+              {!lists[key].length && <div className="text-[10.5px] text-ink-faint font-body">（无规则）</div>}
+              <div className="space-y-1 pt-1">
+                <div className="flex gap-1.5">
+                  <input
+                    value={draftVal}
+                    onChange={(e) => setDrafts((prev) => ({ ...prev, [key]: e.target.value }))}
+                    onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) addRule(key); }}
+                    placeholder="如 Bash(git *) / Read(//path/**) / WebFetch(domain:example.com)"
+                    className="flex-1 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => addRule(key)}
+                    disabled={!draftVal || !draftCheck?.valid || busy}
+                    className="btn-accent text-[11px] px-2.5 py-1 disabled:opacity-50"
+                  >
+                    添加
+                  </button>
+                </div>
+                {draftCheck && !draftCheck.valid && (
+                  <div className="text-[10.5px] text-error font-body flex items-center gap-1">
+                    <AlertCircle size={11} className="shrink-0" />
+                    <span>{draftCheck.error}</span>
+                  </div>
+                )}
+                {draftCheck?.valid && draftCheck.warnings?.length > 0 && (
+                  <div className="text-[10.5px] text-amber-800 bg-amber-50/70 border border-amber-200 rounded px-2 py-1 font-body space-y-0.5">
+                    {draftCheck.warnings.map((w, i) => (
+                      <div key={`${w.code}-${i}`} className="flex items-start gap-1">
+                        <AlertTriangle size={11} className="shrink-0 mt-0.5 text-amber-700" />
+                        <span>{w.message}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+        );
+      })}
       <div className="text-[10.5px] text-ink-faint bg-canvas-warm/60 border border-canvas-deep rounded-lg p-2.5 font-body leading-relaxed space-y-1">
         <div className="text-ink-muted font-medium">规则语法</div>
         <div>格式为 <code className="font-mono">Tool</code> 或 <code className="font-mono">Tool(specifier)</code>。裸工具名匹配该工具的全部调用。</div>
         <div>Bash 支持 <code className="font-mono">*</code> 通配，如 <code className="font-mono">Bash(npm run *)</code>；<code className="font-mono">Bash(ls:*)</code> 等价于 <code className="font-mono">Bash(ls *)</code>。复合命令须每段子命令各自命中规则。</div>
         <div>Read/Edit 用 gitignore 风格路径：<code className="font-mono">//</code> 开头为绝对路径（<code className="font-mono">Read(//Users/x/**)</code>），<code className="font-mono">~/</code> 为家目录，单个 <code className="font-mono">/</code> 开头相对设置文件所在目录。</div>
-        <div>WebFetch 用 <code className="font-mono">domain:</code> 前缀；MCP 工具用 <code className="font-mono">mcp__server</code> 或 <code className="font-mono">mcp__server__tool</code>。</div>
+        <div>WebFetch 用 <code className="font-mono">domain:</code> 前缀；MCP 工具用 <code className="font-mono">mcp__server</code>、<code className="font-mono">mcp__server__tool</code> 或 <code className="font-mono">mcp__server__*</code>。</div>
+        <div>MCP 参数级规则（仅限 <code className="font-mono">deny</code> / <code className="font-mono">ask</code> 单个精确工具）：<code className="font-mono">mcp__github__create_pull_request(repo:acme*)</code>。仅 <code className="font-mono">*</code> 为通配符，严格单参数（逗号与 <code className="font-mono">?</code> / <code className="font-mono">\</code> 按字面量匹配）；<code className="font-mono">allow</code> 不支持参数级规则或对服务器名使用 <code className="font-mono">*</code>。</div>
         <div>权限卡片选「始终允许」生成的规则会出现在此处的允许列表。</div>
       </div>
     </div>
