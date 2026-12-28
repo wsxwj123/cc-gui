@@ -130,7 +130,15 @@ export async function isSameOrSubWorktreePath(
   return normCand.startsWith(prefix);
 }
 
-async function readSmallRegularFile(filePath, maxBytes = DOT_GIT_FILE_MAX_BYTES) {
+async function readSmallRegularFile(filePath, maxBytes = DOT_GIT_FILE_MAX_BYTES, { lstatFn = lstat } = {}) {
+  // 显式 lstat 拒绝符号链接（兼容 Windows 无 O_NOFOLLOW 语义），再以 O_NONBLOCK | O_NOFOLLOW 打开并用 fh.stat() 二次复核
+  let preSt;
+  try {
+    preSt = await lstatFn(filePath);
+  } catch {
+    return null;
+  }
+  if (preSt.isSymbolicLink() || !preSt.isFile() || preSt.size > maxBytes) return null;
   let fh;
   try {
     fh = await open(filePath, SMALL_FILE_OPEN_FLAGS);
@@ -155,6 +163,67 @@ async function readSmallRegularFile(filePath, maxBytes = DOT_GIT_FILE_MAX_BYTES)
     return null;
   } finally {
     await fh.close().catch(() => {});
+  }
+}
+
+/**
+ * r333: 纯 FS 双向互指校验（零 git 子进程）：
+ * 校验 wtEntryDir/.git 为普通文件且 gitdir 指向 expectedMainRoot/.git/worktrees/<id>，
+ * 并且该 worktree 管理目录下的反向 gitdir 文件（经 lstat 拒软链）回指 wtEntryDir/.git。
+ */
+export async function verifyWorktreeBidirectionalPointer(
+  wtEntryDir,
+  expectedMainRoot,
+  { platform = process.platform, realpathFn = null, lstatFn = lstat } = {},
+) {
+  if (typeof wtEntryDir !== 'string' || !wtEntryDir || typeof expectedMainRoot !== 'string' || !expectedMainRoot) {
+    return false;
+  }
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const rp = realpathFn || (platform === 'win32' ? realpathNative : realpath);
+  const safeReal = async (target) => {
+    const res = await rp(target);
+    return platform === 'win32' ? stripWin32LongPrefix(res) : res;
+  };
+  try {
+    const dotGit = pathMod.join(wtEntryDir, '.git');
+    const content = await readSmallRegularFile(dotGit, DOT_GIT_FILE_MAX_BYTES, { lstatFn });
+    if (content === null) return false;
+    const firstLine = content.split(/\r?\n/, 1)[0];
+    const m = /^gitdir:\s*(.+)$/.exec(firstLine);
+    if (!m || !m[1].trim()) return false;
+    const rawTarget = m[1].trim();
+    if (isUnsafeNetworkOrDevicePath(rawTarget, platform) && /^(\\\\|\/\/)/.test(rawTarget)) return false;
+
+    const resolvedGitDir = pathMod.resolve(wtEntryDir, rawTarget);
+    const gitDirStat = await lstatFn(resolvedGitDir);
+    if (gitDirStat.isSymbolicLink() || !gitDirStat.isDirectory()) return false;
+    const realGitDir = await safeReal(resolvedGitDir);
+
+    const parentName = pathMod.basename(pathMod.dirname(realGitDir)).toLowerCase();
+    const grandParentName = pathMod.basename(pathMod.dirname(pathMod.dirname(realGitDir))).toLowerCase();
+    if (parentName !== 'worktrees' || grandParentName !== '.git') return false;
+
+    const mainDotGit = pathMod.dirname(pathMod.dirname(realGitDir));
+    const mainDotGitStat = await lstatFn(mainDotGit);
+    if (mainDotGitStat.isSymbolicLink() || !mainDotGitStat.isDirectory()) return false;
+    const realMainFromPtr = await safeReal(pathMod.dirname(mainDotGit));
+    const realExpectedMain = await safeReal(expectedMainRoot);
+    if (normPath(realMainFromPtr, platform) !== normPath(realExpectedMain, platform)) return false;
+
+    const backPtrFile = pathMod.join(realGitDir, 'gitdir');
+    const backContent = await readSmallRegularFile(backPtrFile, DOT_GIT_FILE_MAX_BYTES, { lstatFn });
+    if (backContent === null) return false;
+    const rawBackPtr = backContent.split(/\r?\n/, 1)[0].trim();
+    if (!rawBackPtr) return false;
+    const resolvedBackPtr = pathMod.resolve(realGitDir, rawBackPtr);
+    const [normBack, normDotGit] = await Promise.all([
+      canonicalizePathWithMissingTail(resolvedBackPtr, { platform, realpathFn: rp }),
+      canonicalizePathWithMissingTail(dotGit, { platform, realpathFn: rp }),
+    ]);
+    return Boolean(normBack && normDotGit && normBack === normDotGit);
+  } catch {
+    return false;
   }
 }
 
@@ -467,10 +536,10 @@ export function buildMergeGuidance({
   if (branch && mainBranch && aheadCount === 0) blockers.push('NO_AHEAD_COMMITS');
 
   const missingRoot = typeof root !== 'string' || !root.trim();
-  if (missingRoot) blockers.push('MISSING_REPO_ROOT');
 
   const hasUnsafeBranchOrPath = (
-    (branch !== null && !isSafeBranchNameForShell(branch))
+    missingRoot
+    || (branch !== null && !isSafeBranchNameForShell(branch))
     || (mainBranch !== null && !isSafeBranchNameForShell(mainBranch))
     || (!missingRoot && !isSafePathForShell(root))
     || (worktreePath !== null && !isSafePathForShell(worktreePath))
@@ -486,10 +555,10 @@ export function buildMergeGuidance({
   const steps = [];
   const commands = [];
 
-  if (hasUnsafeBranchOrPath) {
-    steps.push('检测到分支名或仓库路径包含异常特殊字符、控制符、双向控制符或弯单引号，已拒绝自动合并与命令生成，请在终端中人工核查分支与路径。');
-  } else if (missingRoot) {
+  if (missingRoot) {
     steps.push('未能解析该工作树对应的主仓库根路径，已拒绝自动合并与命令生成，请在终端中人工核查仓库位置。');
+  } else if (hasUnsafeBranchOrPath) {
+    steps.push('检测到分支名或仓库路径包含异常特殊字符、控制符、双向控制符或弯单引号，已拒绝自动合并与命令生成，请在终端中人工核查分支与路径。');
   } else if (!branch || !mainBranch) {
     steps.push(!branch
       ? '当前工作树处于分离头指针（detached HEAD），请先切换到具名本地分支后再合并。'

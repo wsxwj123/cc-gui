@@ -242,11 +242,14 @@ export async function isDirectoryDirectlyTrusted(cwd, { platform = process.platf
           trustedKeys.add(trustKey(k, platform));
         }
       }
-      for (let d = directory; ;) {
-        if (trustedKeys.has(trustKey(d, platform))) return true;
-        const parent = pathMod.dirname(d);
-        if (parent === d) break;
-        d = parent;
+      if (selfKey !== homeKey) {
+        for (let d = directory; ;) {
+          const dk = trustKey(d, platform);
+          if (dk !== homeKey && trustedKeys.has(dk)) return true;
+          const parent = pathMod.dirname(d);
+          if (parent === d) break;
+          d = parent;
+        }
       }
     }
   } catch { /* 读取失败按未直接信任 */ }

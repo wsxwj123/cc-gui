@@ -64,6 +64,7 @@ const PLACEHOLDER_PROXY_TOKENS = new Set([
 const SENSITIVE_ENV_KEY_RE = /(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET|PASSWORD|TOKEN)$/i;
 
 let customProviderSecrets = [];
+let customProviderLabels = [];
 let settingsEnvSecrets = [];
 let ccSwitchSecrets = [];
 
@@ -82,21 +83,23 @@ function extractSecretsFromEnvObj(envObj, out) {
 }
 
 function refreshConfiguredProviderSecrets(list) {
-  const out = new Set();
+  const outSecrets = new Set();
+  const outLabels = new Set();
   for (const p of (Array.isArray(list) ? list : [])) {
     if (!p || typeof p !== 'object') continue;
-    addSecretIfValid(out, p.apiKey);
-    addSecretIfValid(out, p.authToken);
-    addSecretIfValid(out, p.quotaKey);
+    addSecretIfValid(outSecrets, p.apiKey);
+    addSecretIfValid(outSecrets, p.authToken);
+    addSecretIfValid(outSecrets, p.quotaKey);
     if (Array.isArray(p.apiKeys)) {
       for (const slot of p.apiKeys) {
         if (!slot || typeof slot !== 'object') continue;
-        addSecretIfValid(out, slot.key);
-        addSecretIfValid(out, slot.label);
+        addSecretIfValid(outSecrets, slot.key);
+        addSecretIfValid(outLabels, slot.label);
       }
     }
   }
-  customProviderSecrets = Array.from(out);
+  customProviderSecrets = Array.from(outSecrets);
+  customProviderLabels = Array.from(outLabels);
 }
 
 function refreshSettingsEnvSecrets(settingsObj) {
@@ -128,59 +131,75 @@ requestTraceStore.registerSecretProvider('configured-providers', () => [
   ...customProviderSecrets,
   ...settingsEnvSecrets,
   ...ccSwitchSecrets,
-]);
+], { kind: 'secret' });
+requestTraceStore.registerSecretProvider('configured-provider-labels', () => customProviderLabels, { kind: 'label' });
+
+let defaultWarmupPromise = null;
 
 /**
  * r333: 主动只读异步预热全池敏感凭据与密钥备注快照（零写盘、失败静默降级）。
- * 覆盖：custom-providers.json（含停用备用 Key 与备注 label）、settings.json env 凭据、cc-switch.db 服务商密钥。
+ * 覆盖：custom-providers.json（含停用备用 Key 与备注 label）、settings.json（兼容 CLAUDE_CONFIG_DIR）env 凭据、cc-switch.db 服务商密钥。
+ * 默认无参调用复用单飞 Promise，防止模块微任务与 server/index.js 启动链重复起 sqlite3。
  */
-export async function warmupTraceSecrets({
-  customProvidersPath = CUSTOM_PROVIDERS_PATH,
-  settingsPath = SETTINGS_PATH,
-  ccSwitchDbPath = CC_SWITCH_DB,
-} = {}) {
-  await Promise.all([
-    // 1. custom-providers.json（纯只读，不触发写盘或损坏备份）
-    (async () => {
-      try {
-        const raw = await readFile(customProvidersPath, 'utf-8');
-        const parsed = JSON.parse(String(raw || '').replace(/^\uFEFF/, ''));
-        if (Array.isArray(parsed)) refreshConfiguredProviderSecrets(parsed);
-      } catch { /* ENOENT / 解析失败静默跳过 */ }
-    })(),
-    // 2. settings.json env 凭据
-    (async () => {
-      try {
-        const raw = await readFile(settingsPath, 'utf-8');
-        const parsed = JSON.parse(String(raw || '').replace(/^\uFEFF/, ''));
-        refreshSettingsEnvSecrets(parsed);
-      } catch { /* ENOENT / 解析失败静默跳过 */ }
-    })(),
-    // 3. cc-switch.db 服务商密钥（仅数据库文件存在时只读查询）
-    (async () => {
-      try {
-        if (!existsSync(ccSwitchDbPath)) return;
-        const { stdout } = await execFileP(
-          'sqlite3',
-          ['-json', '-readonly', ccSwitchDbPath, 'SELECT settings_config FROM providers'],
-          { timeout: 5000, maxBuffer: 16 * 1024 * 1024 },
-        );
-        const rows = stdout.trim() ? JSON.parse(stdout.trim()) : [];
-        const out = new Set();
-        for (const row of (Array.isArray(rows) ? rows : [])) {
-          if (typeof row?.settings_config === 'string') {
-            extractCcSwitchConfigSecrets(row.settings_config, out);
+export async function warmupTraceSecrets(opts = null) {
+  const isDefaultCall = !opts || (opts.customProvidersPath === undefined && opts.settingsPath === undefined && opts.ccSwitchDbPath === undefined);
+  if (isDefaultCall && defaultWarmupPromise) return defaultWarmupPromise;
+
+  const customProvidersPath = opts?.customProvidersPath ?? CUSTOM_PROVIDERS_PATH;
+  const settingsPath = opts?.settingsPath ?? resolveSettingsPath();
+  const ccSwitchDbPath = opts?.ccSwitchDbPath ?? CC_SWITCH_DB;
+
+  const task = (async () => {
+    await Promise.all([
+      // 1. custom-providers.json（纯只读，不触发写盘或损坏备份）
+      (async () => {
+        try {
+          const raw = await readFile(customProvidersPath, 'utf-8');
+          const parsed = JSON.parse(String(raw || '').replace(/^\uFEFF/, ''));
+          if (Array.isArray(parsed)) refreshConfiguredProviderSecrets(parsed);
+        } catch { /* ENOENT / 解析失败静默跳过 */ }
+      })(),
+      // 2. settings.json env 凭据（按 resolveSettingsPath 兼容 CLAUDE_CONFIG_DIR）
+      (async () => {
+        try {
+          const raw = await readFile(settingsPath, 'utf-8');
+          const parsed = JSON.parse(String(raw || '').replace(/^\uFEFF/, ''));
+          refreshSettingsEnvSecrets(parsed);
+        } catch { /* ENOENT / 解析失败静默跳过 */ }
+      })(),
+      // 3. cc-switch.db 服务商密钥（仅数据库文件存在时只读查询）
+      (async () => {
+        try {
+          if (!existsSync(ccSwitchDbPath)) return;
+          const { stdout } = await execFileP(
+            'sqlite3',
+            ['-json', '-readonly', ccSwitchDbPath, 'SELECT settings_config FROM providers'],
+            { timeout: 5000, maxBuffer: 16 * 1024 * 1024 },
+          );
+          const rows = stdout.trim() ? JSON.parse(stdout.trim()) : [];
+          const out = new Set();
+          for (const row of (Array.isArray(rows) ? rows : [])) {
+            if (typeof row?.settings_config === 'string') {
+              extractCcSwitchConfigSecrets(row.settings_config, out);
+            }
           }
-        }
-        ccSwitchSecrets = Array.from(out);
-      } catch { /* 无 sqlite3 / 锁 / 表不存在时静默跳过 */ }
-    })(),
-  ]);
-  return {
-    customCount: customProviderSecrets.length,
-    settingsCount: settingsEnvSecrets.length,
-    ccSwitchCount: ccSwitchSecrets.length,
-  };
+          ccSwitchSecrets = Array.from(out);
+        } catch { /* 无 sqlite3 / 锁 / 表不存在时静默跳过 */ }
+      })(),
+    ]);
+    return {
+      customCount: customProviderSecrets.length,
+      labelCount: customProviderLabels.length,
+      settingsCount: settingsEnvSecrets.length,
+      ccSwitchCount: ccSwitchSecrets.length,
+    };
+  })();
+
+  if (isDefaultCall) {
+    defaultWarmupPromise = task;
+    task.finally(() => { if (defaultWarmupPromise === task) defaultWarmupPromise = null; });
+  }
+  return task;
 }
 import {
   PERMISSION_RULE_LISTS,
@@ -1260,6 +1279,7 @@ router.put('/settings-env', async (req, res) => {
       }
       if (Object.keys(env).length) data.env = env; else delete data.env;
       await atomicWriteJson(SETTINGS_PATH, data);
+      refreshSettingsEnvSecrets(data);
       return { status: 200, body: data };
     });
     res.status(result.status).json(result.body);
@@ -1661,6 +1681,7 @@ router.put('/settings', async (req, res) => {
         }
       }
       await atomicWriteJson(settingsPath, updated);
+      refreshSettingsEnvSecrets(updated);
       return { status: 200, body: { ...updated, ...(addedHash ? { addedHash, addedPath, noGitHead, ...gitProbe } : {}) } };
     });
     res.status(writeRes.status).json(writeRes.body);
@@ -2591,6 +2612,7 @@ async function switchToCustomProvider(p, requestedModel, res) {
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
     await backupSettings(ts);
     await atomicWriteJson(SETTINGS_PATH, next);
+    refreshSettingsEnvSecrets(next);
   });
   await unlink(OPENAI_ACTIVE_PATH).catch(() => {}); // off the proxy
   await unlink(GEMINI_ACTIVE_PATH).catch(() => {});

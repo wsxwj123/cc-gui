@@ -1928,13 +1928,13 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
       'Content-Type': 'application/json',
       ...(ctx?.failoverTried > 0 ? { 'x-cgui-key-failover-tried': String(ctx.failoverTried) } : {}),
     });
-    clientRes.end(JSON.stringify(msg));
     ctx?.trace?.finish?.({
       status: 'ok',
       httpStatus: 200,
       stopReason: msg.stop_reason,
       usage: extractOpenAITraceUsage(usage, msg.usage),
     });
+    clientRes.end(JSON.stringify(msg));
   } catch (err) {
     abortProxyTiming(timingEntry);
     throw err;
@@ -2025,13 +2025,13 @@ async function respondOllamaOk(upstreamResp, wantStream, clientRes, model, ctx) 
         'Content-Type': 'application/json',
         ...(ctx?.failoverTried > 0 ? { 'x-cgui-key-failover-tried': String(ctx.failoverTried) } : {}),
       });
-      clientRes.end(JSON.stringify(msg));
       ctx?.trace?.finish?.({
         status: 'ok',
         httpStatus: 200,
         stopReason: msg.stop_reason,
         usage: extractOllamaTraceUsage(j, msg.usage),
       });
+      clientRes.end(JSON.stringify(msg));
     } catch (err) {
       abortProxyTiming(timingEntry);
       throw err;
@@ -2112,13 +2112,13 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
         'Content-Type': 'application/json',
         ...(ctx?.failoverTried > 0 ? { 'x-cgui-key-failover-tried': String(ctx.failoverTried) } : {}),
       });
-      clientRes.end(JSON.stringify(msg));
       ctx?.trace?.finish?.({
         status: 'ok',
         httpStatus: 200,
         stopReason: msg.stop_reason,
         usage: extractOpenAITraceUsage(j.usage, msg.usage),
       });
+      clientRes.end(JSON.stringify(msg));
     } catch (err) {
       abortProxyTiming(timingEntry);
       throw err;
@@ -2665,7 +2665,7 @@ async function handle(req, clientRes) {
               status: 'error',
               httpStatus: 502,
               errorCategory: 'unknown',
-              errorSummary: outcome.summaryOverride || String(outcome.notReplyRaw || '').slice(0, 500),
+              errorSummary: outcome.summaryOverride || String(outcome.notReplyRaw || ''),
             });
             sendNotReplyError(clientRes, outcome.notReplyRaw, ctx, outcome.summaryOverride);
             return;

@@ -27,6 +27,7 @@ import {
   canonicalizePathWithMissingTail,
   isSameOrSubWorktreePath,
   resolveWorktreeTrustPrecheck,
+  verifyWorktreeBidirectionalPointer,
   quoteShellArg,
   buildMergeGuidance,
   isPathBusyError,
@@ -470,31 +471,57 @@ test('r333-R2-5 非 $HOME 已登记主仓受管兄弟 Worktree 放行与软链/�
     const symWt = path.join(wtContainer, 'sym-wt');
 
     fs.mkdirSync(fakeHome, { recursive: true });
-    fs.mkdirSync(path.join(mainRepo, '.git', 'worktrees', 'wt-1'), { recursive: true });
+    const wtAdminDir = path.join(mainRepo, '.git', 'worktrees', 'wt-1');
+    fs.mkdirSync(wtAdminDir, { recursive: true });
     fs.mkdirSync(wt1Sub, { recursive: true });
     fs.mkdirSync(wt10, { recursive: true });
     fs.mkdirSync(plainInContainer, { recursive: true });
     fs.mkdirSync(escapeTarget, { recursive: true });
-    fs.writeFileSync(path.join(wt1, '.git'), `gitdir: ${path.join(mainRepo, '.git', 'worktrees', 'wt-1')}\n`);
+    // 合法双向互指
+    fs.writeFileSync(path.join(wt1, '.git'), `gitdir: ${wtAdminDir}\n`);
+    fs.writeFileSync(path.join(wtAdminDir, 'gitdir'), `${path.join(wt1, '.git')}\n`);
     fs.symlinkSync(escapeTarget, symWt);
+    // 伪造单向 .git（无反向 gitdir 回指，或指向他处）
+    const fakeOneWayWt = path.join(wtContainer, 'fake-oneway-wt');
+    fs.mkdirSync(fakeOneWayWt, { recursive: true });
+    fs.writeFileSync(path.join(fakeOneWayWt, '.git'), `gitdir: ${path.join(mainRepo, '.git')}\n`);
+    // 合法受管树内部含名为 sub-worktrees 的子目录（枚举全部 *-worktrees 祖先段不误拒）
+    const nestedSubWtDir = path.join(wt1, 'foo-worktrees', 'inner');
+    fs.mkdirSync(nestedSubWtDir, { recursive: true });
 
     const mockCheckPath = async (p) => ({
       ok: path.resolve(p) === path.resolve(mainRepo),
       code: path.resolve(p) === path.resolve(mainRepo) ? undefined : 'OUTSIDE',
     });
 
-    // 受管兄弟树根、子目录与缺失叶目录（prunable）均放行
+    // 受管兄弟树根、子目录、含 *-worktrees 子目录与缺失叶目录（prunable）均放行
     const okRoot = await allowManagedSiblingOutsideHome(wt1, { mustExist: true, home: fakeHome, checkPathFn: mockCheckPath });
     assert.equal(okRoot?.ok, true);
     const okSub = await allowManagedSiblingOutsideHome(wt1Sub, { mustExist: true, home: fakeHome, checkPathFn: mockCheckPath });
     assert.equal(okSub?.ok, true);
+    const okNested = await allowManagedSiblingOutsideHome(nestedSubWtDir, { mustExist: true, home: fakeHome, checkPathFn: mockCheckPath });
+    assert.equal(okNested?.ok, true, '受管树内含 *-worktrees 子目录时应继续上溯匹配外层合法容器');
     const okPrunable = await allowManagedSiblingOutsideHome(path.join(wtContainer, 'deleted-wt'), { mustExist: false, home: fakeHome, checkPathFn: mockCheckPath });
     assert.equal(okPrunable?.ok, true);
 
-    // 软链逃逸与容器内非 Worktree 普通目录一律拒绝
+    // 伪造单向 .git、相对路径、外部软链与容器内非 Worktree 普通目录一律拒绝
+    assert.equal(await allowManagedSiblingOutsideHome(fakeOneWayWt, { mustExist: true, home: fakeHome, checkPathFn: mockCheckPath }), null, '伪造单向 .git 绝不得放行');
+    assert.equal(await allowManagedSiblingOutsideHome('relative/myrepo-worktrees/wt-1', { mustExist: false, home: fakeHome, checkPathFn: mockCheckPath }), null, '相对路径必须拒绝');
     assert.equal(await allowManagedSiblingOutsideHome(symWt, { mustExist: true, home: fakeHome, checkPathFn: mockCheckPath }), null);
     assert.equal(await allowManagedSiblingOutsideHome(plainInContainer, { mustExist: true, home: fakeHome, checkPathFn: mockCheckPath }), null);
     assert.equal(await allowManagedSiblingOutsideHome(escapeTarget, { mustExist: true, home: fakeHome, checkPathFn: mockCheckPath }), null);
+
+    // 反向 gitdir 指针为符号链接时，双向校验与前置信任预检均拒绝（Windows 无 O_NOFOLLOW 亦由显式 lstat 拦住）
+    const symBackWt = path.join(wtContainer, 'sym-back-wt');
+    const symBackAdmin = path.join(mainRepo, '.git', 'worktrees', 'sym-back-wt');
+    const realTargetFile = path.join(tmp, 'real-gitdir-target');
+    fs.mkdirSync(symBackWt, { recursive: true });
+    fs.mkdirSync(symBackAdmin, { recursive: true });
+    fs.writeFileSync(path.join(symBackWt, '.git'), `gitdir: ${symBackAdmin}\n`);
+    fs.writeFileSync(realTargetFile, `${path.join(symBackWt, '.git')}\n`);
+    fs.symlinkSync(realTargetFile, path.join(symBackAdmin, 'gitdir'));
+    assert.equal(await verifyWorktreeBidirectionalPointer(symBackWt, mainRepo), false, '反向 gitdir 为软链时必须拒绝');
+    assert.equal(await allowManagedSiblingOutsideHome(symBackWt, { mustExist: true, home: fakeHome, checkPathFn: mockCheckPath }), null);
 
     // isTrustedSync 支持受管树根及其严格子目录，且 wt-1 不误中 wt-10（先在进程内登记主仓 trusted + 受管映射）
     const { pretrustInProcess } = await import('./helpers/pretrust.mjs');
@@ -523,6 +550,15 @@ test('r333-R2-6 UNSAFE_PATH_CHARS_RE（\\u2028/\\u2029/零宽）与 buildMergeGu
     assert.deepEqual(mg.commands, []);
   }
 
+  const ALLOWED_BLOCKERS = new Set([
+    'ACTIVE_SESSION_RUNNING',
+    'DETACHED_HEAD',
+    'MAIN_DETACHED_HEAD',
+    'MAIN_DIRTY',
+    'NO_AHEAD_COMMITS',
+    'WORKTREE_PRUNABLE',
+    'UNSAFE_BRANCH_NAME',
+  ]);
   for (const badRoot of [null, undefined, '', '   ']) {
     const mg = buildMergeGuidance({
       root: badRoot,
@@ -533,7 +569,10 @@ test('r333-R2-6 UNSAFE_PATH_CHARS_RE（\\u2028/\\u2029/零宽）与 buildMergeGu
       platform: 'darwin',
     });
     assert.equal(mg.canAutoMerge, false);
-    assert.ok(mg.blockers.includes('MISSING_REPO_ROOT'));
+    assert.ok(mg.blockers.length > 0);
+    for (const b of mg.blockers) {
+      assert.ok(ALLOWED_BLOCKERS.has(b), `blocker 须严格属于契约 7 值封闭枚举，实际: ${b}`);
+    }
     assert.deepEqual(mg.commands, [], 'root 缺失时绝不得拼出 git -C \'\' 命令');
   }
 });
@@ -626,6 +665,24 @@ test('r333-R2-7 三路代理非回复/空响应/500B 边界密钥全部落环且
     assert.equal(String(oaTrace.errorSummary).includes('sk-r2-proxy-boundary'), false, 'OpenAI 500B 边界池密钥残片不得泄露');
     assert.ok(gmTrace && gmTrace.status === 'error', 'Gemini 非 JSON 响应须落环为 error');
     assert.ok(anTrace && anTrace.status === 'error', 'Anthropic 空 200 响应须落环为 error');
+
+    // 4) Gemini 流中途错误（先发正常分片开启 SSE，再吐 error 块）须落环为 error 而非被 finish 兜底误记 ok
+    handler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'hello' }] } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ error: { code: 429, message: 'quota exhausted mid-stream', status: 'RESOURCE_EXHAUSTED' } })}\n\n`);
+      res.end();
+    };
+    const gmStreamRes = await fetch(`http://127.0.0.1:${gmPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-2.5-flash', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    await gmStreamRes.text();
+    const gmMidSnap = requestTraceStore.query({ protocol: 'gemini', limit: 5 });
+    const gmMidErr = gmMidSnap.traces[0];
+    assert.equal(gmMidErr?.status, 'error', 'Gemini 流中途 error 块必须落环为 error，绝不得被 finish 误记为 ok');
+    assert.equal(gmMidErr?.errorCategory, 'rate_limited');
   } finally {
     setOpenAIUpstream(null);
     setAnthropicUpstream(null);
@@ -637,4 +694,97 @@ test('r333-R2-7 三路代理非回复/空响应/500B 边界密钥全部落环且
       new Promise((resolve) => upstream.close(() => resolve())),
     ]);
   }
+});
+
+test('r333-R3-1 冒号凭据、空格/分号多参数、URL 编码变体与三反斜杠+非引号全量脱敏', () => {
+  const raw = [
+    'Authorization: Bearer user:SECRET_PASS_1',
+    'Authorization: Basic admin:SuperSecret123',
+    'Authorization: Token ak_12345:sk_987654321',
+    'x-api-key: Key clientId:clientSecret999',
+    'Authorization: ApiKey id=foo token=SPACE_SEP_SECRET',
+    'Authorization: ApiKey id=foo; secret_val=SEMI_SEP_SECRET',
+    'Set-Cookie%3A%20sid%3Ds1%3B%20sessionid%3DENC_COOKIE_2&keep=1',
+    'Authorization%3A%20Bearer%20%22ENC_QUOTED_SECRET%22&keep=2',
+    'Authorization%3A%20CustomScheme%20ENC_CUSTOM_SECRET&keep=3',
+    'Basic%20dXNlcjpw%2BYXNzU0VDUkVU',
+    '{\\"api_key\\":\\"abc\\\\\\aESC_LEAK_SECRET\\", \\"safe\\":true}',
+  ].join('\n');
+
+  const cleaned = sanitizeSensitiveText(raw, []);
+  for (const forbidden of [
+    'SECRET_PASS_1',
+    'SuperSecret123',
+    'sk_987654321',
+    'clientSecret999',
+    'SPACE_SEP_SECRET',
+    'SEMI_SEP_SECRET',
+    'ENC_COOKIE_2',
+    'ENC_QUOTED_SECRET',
+    'ENC_CUSTOM_SECRET',
+    'YXNzU0VDUkVU',
+    'ESC_LEAK_SECRET',
+  ]) {
+    assert.equal(cleaned.includes(forbidden), false, `R3 漏脱敏: ${forbidden}\n实际: ${cleaned}`);
+  }
+  assert.ok(cleaned.includes('\\"safe\\":true'), '三反斜杠脱敏不应吞掉后续安全 JSON 字段');
+});
+
+test('r333-R3-2 全部 13 类凭据正则 60KiB 恶意构造线性压测 (单项 < 20ms)', () => {
+  const cases = [
+    ['url-embedded-creds', `https://${'a:'.repeat(30_000)}tail`],
+    ['url-encoded-creds', `https%3A%2F%2F${'a%3A'.repeat(15_000)}tail`],
+    ['url-query', `https://x.test/p?api_key=${'k'.repeat(60_000)}`],
+    ['url-encoded-query', `%3Fapi_key%3D${'a%21'.repeat(15_000)}`],
+    ['url-encoded-cookie', `Set-Cookie%3A${'a%3B'.repeat(15_000)}`],
+    ['url-encoded-header', `Authorization%3A%20Bearer%20${'%20a'.repeat(15_000)}`],
+    ['url-encoded-scheme', `Basic%20${'A%2B'.repeat(15_000)}`],
+    ['quoted-dq', `{"api_key":"${'\\a'.repeat(30_000)}`],
+    ['quoted-esc-backslashes', `{\\"api_key\\":\\"${'\\'.repeat(60_000)}"\n`],
+    ['scheme-kv-multi', `Authorization: ApiKey ${'k=v '.repeat(15_000)}`],
+    ['auth-plain', `Authorization: Bearer ${'a:b'.repeat(20_000)}`],
+    ['cookie-line', `Set-Cookie: ${'k=v; '.repeat(12_000)}`],
+    ['standalone-scheme-prefix', `Bearer ${'a'.repeat(60_000)} sk-${'b'.repeat(60_000)}`],
+  ];
+  for (const [name, payload] of cases) {
+    const t0 = performance.now();
+    sanitizeSensitiveText(payload, []);
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 20, `正则压测 [${name}] 耗时应 < 20ms，实际 ${elapsed.toFixed(2)}ms`);
+  }
+});
+
+test('r333-R3-3 短 slot.label 备注（main/turn/rate）不误伤标准枚举字段且自由文本仍全量脱敏', () => {
+  const store = createRequestTraceStore({ capacity: 10 });
+  store.registerSecretProvider('test-keys', () => ['sk-real-secret-99999999'], { kind: 'secret' });
+  store.registerSecretProvider('test-labels', () => ['main', 'turn', 'rate', 'REMARK_BACKUP_ONE'], { kind: 'label' });
+
+  const trOk = store.beginRequestTrace({
+    protocol: 'openai',
+    transport: 'openai_chat',
+    providerName: 'LabelTest',
+    upstreamUrl: 'https://api.example.com/v1/chat/completions',
+  });
+  trOk.finish({ status: 'ok', httpStatus: 200, stopReason: 'end_turn' });
+
+  const trErr = store.beginRequestTrace({
+    protocol: 'openai',
+    transport: 'openai_chat',
+    providerName: 'LabelTest',
+    upstreamUrl: 'https://api.example.com/v1/chat/completions',
+  });
+  trErr.finish({
+    status: 'error',
+    httpStatus: 429,
+    errorCategory: 'rate_limited',
+    errorSummary: 'failed on REMARK_BACKUP_ONE with sk-real-secret-99999999',
+  });
+
+  const q = store.query({ limit: 10 });
+  const recOk = q.traces.find((t) => t.status === 'ok');
+  const recErr = q.traces.find((t) => t.status === 'error');
+  assert.equal(recOk?.stopReason, 'end_turn', '短备注 turn 不得误伤 stopReason end_turn');
+  assert.equal(recErr?.errorCategory, 'rate_limited', '短备注 rate 不得误伤 errorCategory rate_limited');
+  assert.equal(recErr?.errorSummary.includes('REMARK_BACKUP_ONE'), false, '自由文本 errorSummary 仍须严格脱敏 slot.label');
+  assert.equal(recErr?.errorSummary.includes('sk-real-secret-99999999'), false);
 });

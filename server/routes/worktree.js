@@ -22,6 +22,7 @@ import {
   isSameOrSubWorktreePath,
   isUnsafeNetworkOrDevicePath,
   resolveWorktreeTrustPrecheck,
+  verifyWorktreeBidirectionalPointer,
   worktreeContainerFor,
   dirtyFiles,
   isValidBaseRef,
@@ -40,7 +41,7 @@ const router = Router();
 const MAX_DIRTY_FILES_PREVIEW = 50;
 
 // r333: 放行位于 $HOME 外且主仓已在工作区白名单登记的受管兄弟 Worktree（<trustedMain>-worktrees/<name> 或其子目录），
-// 参照 workspace-trust.js:343-355 严防软链逃逸与非受管目录越界，绝不放行 LINK_OUTSIDE / NETWORK / INVALID。
+// 参照 workspace-trust.js:343-355 严防软链逃逸与非受管目录越界，并强制验证 .git 双向互指（绝不放行伪造 .git 借道）。
 export async function allowManagedSiblingOutsideHome(
   rawPath,
   {
@@ -57,9 +58,12 @@ export async function allowManagedSiblingOutsideHome(
   }
   const pathMod = platform === 'win32' ? path.win32 : path.posix;
   const cleanReal = (p) => (platform === 'win32' ? stripWin32LongPrefix(p) : p);
+  const strippedInput = platform === 'win32' ? stripWin32LongPrefix(rawPath) : rawPath;
+  if (!pathMod.isAbsolute(strippedInput)) return null;
+
   const lexical = platform === 'win32'
-    ? pathMod.resolve(stripWin32LongPrefix(rawPath).replace(/\//g, '\\'))
-    : pathMod.resolve(rawPath.replace(/\\/g, '/'));
+    ? pathMod.resolve(strippedInput.replace(/\//g, '\\'))
+    : pathMod.resolve(strippedInput.replace(/\\/g, '/'));
 
   let targetExists = false;
   let realTarget = null;
@@ -67,6 +71,8 @@ export async function allowManagedSiblingOutsideHome(
     const st = await lstatFn(lexical);
     if (st.isSymbolicLink() || !st.isDirectory()) return null;
     realTarget = cleanReal(await realpathFn(lexical));
+    // 非缺失叶目标要求词法路径与真实路径一致（防直接调用传入外部软链逃逸）
+    if (normPath(lexical, platform) !== normPath(realTarget, platform)) return null;
     targetExists = true;
   } catch (err) {
     if (mustExist || err?.code !== 'ENOENT') return null;
@@ -77,83 +83,84 @@ export async function allowManagedSiblingOutsideHome(
     : await canonicalizePathWithMissingTail(lexical, { platform, realpathFn });
   if (!canonTarget) return null;
 
-  // 沿真实/规范化路径向上查找受管容器 <mainName>-worktrees，确认目标严格是容器内工作树（或已有工作树子目录）
+  // 枚举路径上全部匹配的 *-worktrees 祖先段（防受管树内部含 *-worktrees 子目录时只判首个而误拒）
   const basePath = targetExists ? realTarget : lexical;
-  let containerDir = null;
-  let wtEntryDir = null;
+  const candidates = [];
   let cur = basePath;
   for (let depth = 0; depth < 32 && cur; depth += 1) {
     const parent = pathMod.dirname(cur);
     if (parent === cur) break;
     const parentBase = pathMod.basename(parent);
-    if (/^(.+)-worktrees$/i.test(parentBase)) {
-      containerDir = parent;
-      wtEntryDir = cur;
-      break;
+    const m = /^(.+)-worktrees$/i.exec(parentBase);
+    if (m && m[1]) {
+      candidates.push({ containerDir: parent, wtEntryDir: cur, mainName: m[1] });
     }
     cur = parent;
   }
-  if (!containerDir || !wtEntryDir) return null;
-  // 若目录已不存在（prunable），只允许直接位于容器下的单层工作树叶路径
-  if (!targetExists && normPath(wtEntryDir, platform) !== normPath(lexical, platform)) return null;
+  if (candidates.length === 0) return null;
 
-  const containerMatch = /^(.+)-worktrees$/i.exec(pathMod.basename(containerDir));
-  if (!containerMatch || !containerMatch[1]) return null;
-  const candidateMain = pathMod.join(pathMod.dirname(containerDir), containerMatch[1]);
-
-  // 校验容器、主仓与主仓 .git 目录均非符号链接且无软链逃逸
-  let realContainer;
-  let realMain;
-  try {
-    const [contSt, mainSt, dotGitSt] = await Promise.all([
-      lstatFn(containerDir),
-      lstatFn(candidateMain),
-      lstatFn(pathMod.join(candidateMain, '.git')),
-    ]);
-    if (
-      contSt.isSymbolicLink() || !contSt.isDirectory()
-      || mainSt.isSymbolicLink() || !mainSt.isDirectory()
-      || dotGitSt.isSymbolicLink() || !dotGitSt.isDirectory()
-    ) {
-      return null;
-    }
-    [realContainer, realMain] = await Promise.all([
-      realpathFn(containerDir).then(cleanReal),
-      realpathFn(candidateMain).then(cleanReal),
-    ]);
-  } catch {
-    return null;
-  }
-
-  // 主仓必须在 $HOME 之外且本身已通过标准工作区白名单门禁
   let homeReal = cleanReal(home);
   try { homeReal = cleanReal(await realpathFn(home)); } catch {}
-  if (isPathInsideWith(pathMod, realMain, cleanReal(home)) || isPathInsideWith(pathMod, realMain, homeReal)) {
-    return null;
-  }
-  const mainGate = await checkPathFn(realMain, { requireCanonical: true, legacy: false, mustExist: true, platform, home });
-  if (!mainGate?.ok) return null;
 
-  // 若目标存在，校验 wtEntryDir 自身非软链、真实路径严格落在 realContainer 之内，且存在文件型 .git 指向主仓 worktrees
-  if (targetExists) {
+  for (const { containerDir, wtEntryDir, mainName } of candidates) {
+    // 缺失叶目录（prunable）只允许直接位于受管容器下的单层叶路径
+    if (!targetExists && normPath(wtEntryDir, platform) !== normPath(lexical, platform)) continue;
+
+    const candidateMain = pathMod.join(pathMod.dirname(containerDir), mainName);
+    let realContainer;
+    let realMain;
     try {
-      const wtSt = await lstatFn(wtEntryDir);
-      if (wtSt.isSymbolicLink() || !wtSt.isDirectory()) return null;
-      const realWtEntry = cleanReal(await realpathFn(wtEntryDir));
-      if (!isPathInsideWith(pathMod, realWtEntry, realContainer) || normPath(realWtEntry, platform) === normPath(realContainer, platform)) {
-        return null;
+      const [contSt, mainSt, dotGitSt] = await Promise.all([
+        lstatFn(containerDir),
+        lstatFn(candidateMain),
+        lstatFn(pathMod.join(candidateMain, '.git')),
+      ]);
+      if (
+        contSt.isSymbolicLink() || !contSt.isDirectory()
+        || mainSt.isSymbolicLink() || !mainSt.isDirectory()
+        || dotGitSt.isSymbolicLink() || !dotGitSt.isDirectory()
+      ) {
+        continue;
       }
-      if (!isPathInsideWith(pathMod, realTarget, realWtEntry)) return null;
-      const wtDotGitSt = await lstatFn(pathMod.join(realWtEntry, '.git'));
-      if (wtDotGitSt.isSymbolicLink() || !wtDotGitSt.isFile()) return null;
+      [realContainer, realMain] = await Promise.all([
+        realpathFn(containerDir).then(cleanReal),
+        realpathFn(candidateMain).then(cleanReal),
+      ]);
     } catch {
-      return null;
+      continue;
     }
-  } else {
-    if (!isPathInsideWith(pathMod, canonTarget, normPath(realContainer, platform))) return null;
+
+    // 主仓必须在 $HOME 之外且本身已通过标准工作区白名单门禁
+    if (isPathInsideWith(pathMod, realMain, cleanReal(home)) || isPathInsideWith(pathMod, realMain, homeReal)) {
+      continue;
+    }
+    const mainGate = await checkPathFn(realMain, { requireCanonical: true, legacy: false, mustExist: true, platform, home });
+    if (!mainGate?.ok) continue;
+
+    if (targetExists) {
+      try {
+        const wtSt = await lstatFn(wtEntryDir);
+        if (wtSt.isSymbolicLink() || !wtSt.isDirectory()) continue;
+        const realWtEntry = cleanReal(await realpathFn(wtEntryDir));
+        if (!isPathInsideWith(pathMod, realWtEntry, realContainer) || normPath(realWtEntry, platform) === normPath(realContainer, platform)) {
+          continue;
+        }
+        if (!isPathInsideWith(pathMod, realTarget, realWtEntry)) continue;
+        // 必须通过纯 FS 双向互指校验（wtEntryDir/.git -> realMain/.git/worktrees/<id> 且反向 gitdir 回指）
+        const biOk = await verifyWorktreeBidirectionalPointer(realWtEntry, realMain, { platform, realpathFn, lstatFn });
+        if (!biOk) continue;
+      } catch {
+        continue;
+      }
+      return { ok: true, lexical, real: realTarget };
+    }
+
+    if (isPathInsideWith(pathMod, canonTarget, normPath(realContainer, platform))) {
+      return { ok: true, lexical, real: canonTarget };
+    }
   }
 
-  return { ok: true, lexical, real: targetExists ? realTarget : canonTarget };
+  return null;
 }
 
 // r243: 保留既有路由使用的路径门禁（r333 补齐 $HOME 外已登记主仓的受管兄弟 Worktree 放行）

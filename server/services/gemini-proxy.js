@@ -1132,7 +1132,7 @@ async function respondGeminiStream({
   const handleDataPayload = (rawData) => {
     if (aborted) return;
     if (rawData === '[DONE]') return;
-    if (rawSample.length < 1024) rawSample += rawData.slice(0, 1024 - rawSample.length);
+    if (rawSample.length < 65536) rawSample += rawData.slice(0, 65536 - rawSample.length);
     let parsed;
     try {
       parsed = JSON.parse(rawData);
@@ -1162,10 +1162,26 @@ async function respondGeminiStream({
       aborted = true;
       abortProxyTiming(timingEntry);
       const pe = extractGeminiUpstreamError(parsed, null);
+      const errMsg = pe.message || '上游流式返回错误';
+      const diag = diagnoseUpstreamError({
+        status: pe.effectiveStatus || 502,
+        codeStatus: pe.hasStructuredError ? pe.effectiveStatus : null,
+        message: errMsg,
+        codes: pe.codes,
+        contentType: 'application/json',
+        startedAt: ctx?.startedAt,
+      });
+      ctx?.trace?.finish?.({
+        status: 'error',
+        httpStatus: diag.status,
+        errorCategory: diag.category,
+        errorSubKind: diag.subKind,
+        errorSummary: errMsg,
+      });
       sendUpstreamError(clientRes, {
         status: pe.effectiveStatus || 502,
         type: 'api_error',
-        message: pe.message || '上游流式返回错误',
+        message: errMsg,
         noRetry: true,
         secrets: ctx.secrets,
       });
@@ -2113,8 +2129,13 @@ async function handle(req, clientRes) {
       includeGenerationConfig: true,
     });
     if (built.error) {
-      if (built.error === 'INLINE_DATA_TOO_LARGE') sendTooLarge(clientRes, built.message, secrets);
-      else sendBadRequest(clientRes, built.message, secrets);
+      if (built.error === 'INLINE_DATA_TOO_LARGE') {
+        trace.finish({ status: 'error', httpStatus: 413, errorCategory: 'request_too_large', errorSummary: built.message });
+        sendTooLarge(clientRes, built.message, secrets);
+      } else {
+        trace.finish({ status: 'error', httpStatus: 400, errorCategory: 'bad_request', errorSummary: built.message });
+        sendBadRequest(clientRes, built.message, secrets);
+      }
       return;
     }
 

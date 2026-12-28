@@ -49,15 +49,16 @@ const EXT_SECRET_KEY_PATTERN = [
   'signature',
 ].join('|');
 
-// 三形态引号凭据匹配构造器：双引号 / 单引号 / 嵌套转义 JSON 引号（无 4096 长度截断盲区，首/次字符严格互斥，线性 O(N) 防 ReDoS，尾部 (?:"|$) 兜底截断残片）
+// 嵌套转义 JSON 值体（固定 4k 反斜杠 / 3反斜杠+引号 / 1~3反斜杠+非引号非反斜杠，严格线性 O(N) 防 ReDoS，覆盖三反斜杠+非引号形态）
+const ESC_QUOTED_BODY = '(?:[^"\\\\\\r\\n]+|\\\\\\\\\\\\\\\\|\\\\\\\\\\\\"|\\\\{1,3}[^"\\\\\\r\\n])+';
+const ESC_QUOTED_END = '(?:\\\\{1,3}$|\\\\\\\\"|\\\\"|$)';
+
+// 三形态引号凭据匹配构造器：双引号 / 单引号 / 嵌套转义 JSON 引号（无 4096 长度截断盲区，线性 O(N) 防 ReDoS，尾部兜底截断残片）
 function buildQuotedMatchers(keyPattern) {
   return {
     dq: new RegExp(`("?(?:${keyPattern})"?\\s*[:=]\\s*)"(?:[^"\\\\\\r\\n]|\\\\.)+(?:"|$)`, 'gi'),
     sq: new RegExp(`('?(?:${keyPattern})'?\\s*[:=]\\s*)'(?:[^'\\\\\\r\\n]|\\\\.)+(?:'|$)`, 'gi'),
-    esc: new RegExp(
-      `(\\\\"(?:${keyPattern})\\\\"\\s*[:=]\\s*)\\\\"(?:[^"\\\\\\r\\n]|\\\\[^"\\\\\\r\\n]|\\\\\\\\(?:\\\\"|\\\\\\\\|[^"\\\\\\r\\n]))+(?:\\\\"|$)`,
-      'gi',
-    ),
+    esc: new RegExp(`(\\\\"(?:${keyPattern})\\\\"\\s*[:=]\\s*)\\\\"${ESC_QUOTED_BODY}${ESC_QUOTED_END}`, 'gi'),
   };
 }
 
@@ -66,10 +67,7 @@ function buildQuotedKeyMatchers(keyPattern) {
   return {
     dq: new RegExp(`("(?:${keyPattern})"\\s*[:=]\\s*)"(?:[^"\\\\\\r\\n]|\\\\.)+(?:"|$)`, 'gi'),
     sq: new RegExp(`('(?:${keyPattern})'\\s*[:=]\\s*)'(?:[^'\\\\\\r\\n]|\\\\.)+(?:'|$)`, 'gi'),
-    esc: new RegExp(
-      `(\\\\"(?:${keyPattern})\\\\"\\s*[:=]\\s*)\\\\"(?:[^"\\\\\\r\\n]|\\\\[^"\\\\\\r\\n]|\\\\\\\\(?:\\\\"|\\\\\\\\|[^"\\\\\\r\\n]))+(?:\\\\"|$)`,
-      'gi',
-    ),
+    esc: new RegExp(`(\\\\"(?:${keyPattern})\\\\"\\s*[:=]\\s*)\\\\"${ESC_QUOTED_BODY}${ESC_QUOTED_END}`, 'gi'),
   };
 }
 
@@ -91,30 +89,31 @@ const URL_EMBEDDED_CREDS_RE = /(https?:\/\/)[^/\s"'@:]+:[^/\s"'@]+@/gi;
 const URL_ENCODED_EMBEDDED_CREDS_RE = /(https?%3A%2F%2F)(?:[^%\s"'@:]|%(?!2[Ff]|3[Aa]|40))+(?:%3A|:)(?:[^%\s"'@]|%(?!2[Ff]|40))+(?:%40|@)/gi;
 const URL_QUERY_SECRET_RE = /([?&](?:key|api[_-]?key|token|access[_-]?token|auth|secret|password|sig|signature)=)[^&\s#"']+/gi;
 const URL_ENCODED_QUERY_SECRET_RE = /((?:%3F|%26|[?&])(?:key|api[_-]?key|token|access[_-]?token|auth|secret|password|sig|signature)%3D)(?:[^%\s&#"']|%(?!(?:26|23|20|0[aAdD]|22|27)))+/gi;
-const URL_ENCODED_HEADER_SECRET_RE = /(\b(?:(?:proxy-)?authorization|x-api-key|x-goog-api-key|x-auth-token|api[_-]?key|auth[_-]?token|access[_-]?token|(?:set-)?cookie)%3A(?:%20|\+)*)(?:(?:Bearer|Basic|Token|ApiKey|Digest|OAuth|AWS4-[A-Za-z0-9_-]+)(?:%20|\+)+)?(?:[^%\s&#"']|%(?!(?:26|23|20|0[aAdD]|22|27|2[Cc]|3[Bb])))+/gi;
-const URL_ENCODED_SCHEME_RE = /\b(?:Bearer|Basic)(?:%20|\+)+[A-Za-z0-9._~+/=-]{6,}/gi;
+const URL_ENCODED_COOKIE_RE = /(\b(?:set-)?cookie%3A)(?:[^%\s&#"']|%(?!(?:26|23|0[aAdD])))+/gi;
+const URL_ENCODED_HEADER_SECRET_RE = /(\b(?:(?:proxy-)?authorization|x-api-key|x-goog-api-key|x-auth-token|api[_-]?key|auth[_-]?token|access[_-]?token)%3A(?:%20|\+)*)(?:[A-Za-z][A-Za-z0-9._-]{0,31}(?:%20|\+)+)?(?:[^%\s&#"']|%(?!(?:26|23|0[aAdD]|20[A-Za-z][A-Za-z0-9_.-]{0,31}%3[Aa])))+/gi;
+const URL_ENCODED_SCHEME_RE = /\b(?:Bearer|Basic)(?:%20|\+)+(?:%(?!(?:26|23|20|0[aAdD]))[0-9A-Fa-f]{2}|[A-Za-z0-9._~+/=-]){6,}/gi;
 const COOKIE_FALLBACK_PLAIN_RE = /(\b(?:set-)?cookie\s*[:=]\s*)(?!\[REDACTED\])[^}\]]+/gi;
 const AUTH_MULTI_PARAM_FALLBACK_RE = new RegExp(
-  `(\\b(?:proxy-)?authorization\\s*[:=]\\s*)(?!\\[REDACTED\\])(?:AWS4-[A-Za-z0-9_-]+|Digest|OAuth|HOBA|Mutual|SCRAM-[A-Za-z0-9_-]+)\\s+[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL}(?:\\s*,\\s*[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL})*`,
+  `(\\b(?:proxy-)?authorization\\s*[:=]\\s*)(?!\\[REDACTED\\])(?:AWS4-[A-Za-z0-9_-]+|Digest|OAuth|HOBA|Mutual|SCRAM-[A-Za-z0-9_-]+)\\s+[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL}(?:(?:\\s*[,;]\\s*|\\s+)[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL})*`,
   'gi',
 );
 // 方案名后接引号凭据（如 Authorization: Bearer "QUOTED_TOKEN"、x-api-key: Token "QUOTED_KEY"）
 const HEADER_SCHEME_QUOTED_RE = new RegExp(
-  `(\\b(?:${ALL_SECRET_HEADER_PATTERN})\\s*[:=]\\s*)(?!\\[REDACTED\\])[A-Za-z][A-Za-z0-9._-]{0,31}\\s+(?:"(?:[^"\\\\\\r\\n]|\\\\.)*(?:"|$)|'(?:[^'\\\\\\r\\n]|\\\\.)*(?:'|$)|\\\\"(?:[^"\\\\\\r\\n]|\\\\[^"\\\\\\r\\n]|\\\\\\\\(?:\\\\"|\\\\\\\\|[^"\\\\\\r\\n]))*(?:\\\\"|$))`,
+  `(\\b(?:${ALL_SECRET_HEADER_PATTERN})\\s*[:=]\\s*)(?!\\[REDACTED\\])[A-Za-z][A-Za-z0-9._-]{0,31}\\s+(?:"(?:[^"\\\\\\r\\n]|\\\\.)*(?:"|$)|'(?:[^'\\\\\\r\\n]|\\\\.)*(?:'|$)|\\\\"${ESC_QUOTED_BODY}${ESC_QUOTED_END})`,
   'gi',
 );
-// 方案名后接 k=v 参数（如 Authorization: ApiKey key=SECRET、Authorization: Bearer token=SECRET、x-api-key: Token id=SECRET）
+// 方案名后接 k=v 参数（逗号 / 分号 / 空格分隔多参数头全覆盖，严格线性 O(N)）
 const HEADER_SCHEME_KV_RE = new RegExp(
-  `(\\b(?:${ALL_SECRET_HEADER_PATTERN})\\s*[:=]\\s*)(?!\\[REDACTED\\])[A-Za-z][A-Za-z0-9._-]{0,31}\\s+[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL}(?:\\s*,\\s*[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL})*`,
+  `(\\b(?:${ALL_SECRET_HEADER_PATTERN})\\s*[:=]\\s*)(?!\\[REDACTED\\])[A-Za-z][A-Za-z0-9._-]{0,31}\\s+[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL}(?:(?:\\s*[,;]\\s*|\\s+)[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL})*`,
   'gi',
 );
-// 明文 Authorization / 敏感键值：仅排除下一词是独立头名 `NextHeader:` 或容器起始符，不因 `=` 放弃方案名
-const AUTH_PLAIN_RE = /(\b(?:proxy-)?authorization\s*[:=]\s*)(?!\[REDACTED\]|["']|\\")(?:[A-Za-z][A-Za-z0-9._-]{0,31}\s+(?![{"'\[]|[A-Za-z][A-Za-z0-9_.-]{0,31}\s*:))?[^\s,;'"}\]]+/gi;
+// 明文 Authorization / 敏感键值：仅排除下一词是独立头名 `NextHeader: `（冒号后须接空白/行尾）或容器起始符，彻底支持 `user:pass`/`ak:sk` 冒号凭据
+const AUTH_PLAIN_RE = /(\b(?:proxy-)?authorization\s*[:=]\s*)(?!\[REDACTED\]|["']|\\")(?:[A-Za-z][A-Za-z0-9._-]{0,31}\s+(?![{"'\[]|[A-Za-z][A-Za-z0-9_.-]{0,31}:(?:\s|$)))?[^\s,;'"}\]]+/gi;
 const EXT_SECRET_PLAIN_RE = new RegExp(
-  `(\\b(?:${EXT_SECRET_KEY_PATTERN})\\s*[:=]\\s*)(?!\\[REDACTED\\]|["']|\\\\")(?:[A-Za-z][A-Za-z0-9._-]{0,31}\\s+(?![{"'\\[]|[A-Za-z][A-Za-z0-9_.-]{0,31}\\s*:))?[^\\s,;'"}\\]]+`,
+  `(\\b(?:${EXT_SECRET_KEY_PATTERN})\\s*[:=]\\s*)(?!\\[REDACTED\\]|["']|\\\\")(?:[A-Za-z][A-Za-z0-9._-]{0,31}\\s+(?![{"'\\[]|[A-Za-z][A-Za-z0-9_.-]{0,31}:(?:\\s|$)))?[^\\s,;'"}\\]]+`,
   'gi',
 );
-const STANDALONE_SCHEME_RE = /\b(?:Bearer|Basic)\s+(?:"(?:[^"\\\r\n]|\\.)+(?:"|$)|'(?:[^'\\\r\n]|\\.)+(?:'|$)|[A-Za-z0-9_.-]+=[^\s,;'"}\]]+|[A-Za-z0-9._~+/=-]{6,})/gi;
+const STANDALONE_SCHEME_RE = /\b(?:Bearer|Basic)\s+(?:"(?:[^"\\\r\n]|\\.)+(?:"|$)|'(?:[^'\\\r\n]|\\.)+(?:'|$)|[A-Za-z0-9_.-]+=[^\s,;'"}\]]+|[A-Za-z0-9._~+/=-]+:[A-Za-z0-9._~+/=-]+|[A-Za-z0-9._~+/=-]{6,})/gi;
 const KNOWN_KEY_PREFIX_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|tp-[A-Za-z0-9_-]{8,}|pk-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16})\b/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
 
@@ -150,6 +149,7 @@ export function redactGenericCredentials(input) {
   s = s.replace(URL_ENCODED_EMBEDDED_CREDS_RE, '$1[REDACTED]@');
   s = s.replace(URL_QUERY_SECRET_RE, '$1[REDACTED]');
   s = s.replace(URL_ENCODED_QUERY_SECRET_RE, '$1[REDACTED]');
+  s = s.replace(URL_ENCODED_COOKIE_RE, '$1[REDACTED]');
   s = s.replace(URL_ENCODED_HEADER_SECRET_RE, '$1[REDACTED]');
   s = s.replace(URL_ENCODED_SCHEME_RE, '[REDACTED]');
   s = applyQuotedRedaction(s, COOKIE_QUOTED_KEY);
@@ -553,17 +553,24 @@ export function enforceEntryByteLimit(record, maxBytes = MAX_TRACE_ENTRY_BYTES) 
 /**
  * 双出口复检：仅对 8 个自由/外部文本字段做全池密钥 + 通用凭据复检（绝不误伤固定白名单枚举），
  * 并在替换后再次过 enforceEntryByteLimit 确保绝不突破 maxEntryBytes。
+ * enumSecrets 可选：当提供时，对 stopReason / errorCategory / errorSubKind 仅用真实密钥（排除短 slot.label 备注），
+ * 防止如 `turn`/`rate`/`main` 等用户备注误伤标准枚举值 `end_turn` / `rate_limited`，同时自由文本仍全量脱敏备注。
  */
-export function sanitizeRecordForOutput(record, activeSecrets = [], maxEntryBytes = MAX_TRACE_ENTRY_BYTES) {
+export function sanitizeRecordForOutput(
+  record,
+  activeSecrets = [],
+  maxEntryBytes = MAX_TRACE_ENTRY_BYTES,
+  { enumSecrets = activeSecrets } = {},
+) {
   const out = structuredClone(record);
   for (const field of FREE_TEXT_FIELDS) {
     const val = out[field];
     if (typeof val !== 'string' || val.length === 0) continue;
     if (field === 'stopReason') {
-      const checked = sanitizeSensitiveText(val, activeSecrets);
+      const checked = sanitizeSensitiveText(val, enumSecrets);
       out.stopReason = checked !== val ? null : sanitizeStopReason(checked);
     } else if (field === 'errorCategory' || field === 'errorSubKind') {
-      const checked = sanitizeSensitiveText(val, activeSecrets);
+      const checked = sanitizeSensitiveText(val, enumSecrets);
       out[field] = checked !== val ? null : sanitizeErrorCode(checked);
     } else if (field === 'errorSummary') {
       out.errorSummary = sanitizeErrorSummary(val, activeSecrets);
@@ -589,16 +596,16 @@ export function createRequestTraceStore({
   let seqCounter = 0;
   const secretProviders = new Map();
 
-  function registerSecretProvider(scope, getterFn) {
+  function registerSecretProvider(scope, getterFn, { kind = 'secret' } = {}) {
     if (typeof scope !== 'string' || !scope) return;
     if (typeof getterFn !== 'function') {
       secretProviders.delete(scope);
       return;
     }
-    secretProviders.set(scope, getterFn);
+    secretProviders.set(scope, { getter: getterFn, kind: kind === 'label' ? 'label' : 'secret' });
   }
 
-  function getActiveSecrets(extraSecrets = []) {
+  function getActiveSecrets(extraSecrets = [], { includeLabels = true } = {}) {
     const set = new Set();
     const add = (val) => {
       if (typeof val === 'string' && val.length >= 4) set.add(val);
@@ -608,9 +615,10 @@ export function createRequestTraceStore({
     } else {
       add(extraSecrets);
     }
-    for (const getter of secretProviders.values()) {
+    for (const provider of secretProviders.values()) {
+      if (!includeLabels && provider.kind === 'label') continue;
       try {
-        const list = getter();
+        const list = provider.getter();
         if (Array.isArray(list)) {
           for (const s of list) add(s);
         }
@@ -782,6 +790,7 @@ export function createRequestTraceStore({
 
   function query({ protocol = null, status = null, limit = cap } = {}) {
     const activeSecrets = getActiveSecrets();
+    const enumSecrets = getActiveSecrets([], { includeLabels: false });
     const totalStored = entries.length;
     const filtered = [];
     // 按 seq 降序（最新在前）
@@ -793,7 +802,7 @@ export function createRequestTraceStore({
     }
     const filteredCount = filtered.length;
     const lim = Number.isInteger(limit) && limit >= 1 ? Math.min(limit, cap) : cap;
-    const sliced = filtered.slice(0, lim).map((rec) => sanitizeRecordForOutput(rec, activeSecrets, maxBytes));
+    const sliced = filtered.slice(0, lim).map((rec) => sanitizeRecordForOutput(rec, activeSecrets, maxBytes, { enumSecrets }));
     return {
       capacity: cap,
       totalStored,

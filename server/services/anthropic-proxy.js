@@ -1968,13 +1968,13 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       return;
     }
     try {
-      clientRes.end();
       ctx.trace?.finish({
         status: 'ok',
         httpStatus: status,
         stopReason: traceMeta.stopReason,
         usage: traceMeta.usage,
       });
+      clientRes.end();
     } catch { abortProxyTiming(timingEntry); }
   };
 
