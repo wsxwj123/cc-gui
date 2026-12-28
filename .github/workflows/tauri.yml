@@ -66,6 +66,18 @@ jobs:
       - name: Fetch cua-driver
         run: node scripts/fetch-cua-driver.mjs
 
+      # r326:缓存并准备内置核心运行环境（Node.js 22 LTS / uv / uvx / rg / cloudflared / Windows PortableGit）。
+      - name: Cache bundled runtime
+        uses: actions/cache@v4
+        with:
+          path: vendor/.runtime-cache
+          key: bundled-runtime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vendor/bundled-runtime.lock.json') }}
+          restore-keys: |
+            bundled-runtime-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Prepare bundled runtime
+        run: node scripts/prepare-bundled-runtime.mjs
+
       # Build ONLY — no release inputs, so tauri-action just bundles per-OS
       # installers (dmg on macOS, nsis/msi on Windows; bundle.targets="all").
       # CGUI_PUBLIC_BUILD=1 satisfies require-public-build.cjs; a CI checkout has
@@ -83,6 +95,39 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
+      # r326: macOS 构建后只读验核外层签名、CuaDriver.app 原身份与 entitlements、包内 --verify-only 与 node-pty 烟测。
+      - name: Verify macOS bundle and runtime
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          APP="src-tauri/target/release/bundle/macos/CC-GUI.app"
+          /usr/bin/codesign --verify --deep --strict "$APP"
+          VENDOR_DRIVER="vendor/cua-driver/CuaDriver.app"
+          NEST_DRIVER="$APP/Contents/Resources/_up_/vendor/cua-driver/CuaDriver.app"
+          if [ -d "$VENDOR_DRIVER" ] || [ -d "$NEST_DRIVER" ]; then
+            test -d "$NEST_DRIVER"
+            /usr/bin/codesign --verify --deep --strict "$NEST_DRIVER"
+            NEST_SIGN=$(/usr/bin/codesign -dv --verbose=4 "$NEST_DRIVER" 2>&1)
+            echo "$NEST_SIGN" | grep -q 'TeamIdentifier=YCK386LBJ7'
+            echo "$NEST_SIGN" | grep -Eq 'Authority=Developer ID Application: .*Cua AI, Inc\. \(YCK386LBJ7\)'
+            if [ -d "$VENDOR_DRIVER" ]; then
+              ENT_V=$(mktemp)
+              ENT_N=$(mktemp)
+              /usr/bin/codesign -d --entitlements :- "$VENDOR_DRIVER" > "$ENT_V"
+              /usr/bin/codesign -d --entitlements :- "$NEST_DRIVER" > "$ENT_N"
+              diff -u "$ENT_V" "$ENT_N"
+              rm -f "$ENT_V" "$ENT_N"
+            fi
+          fi
+          BUNDLED_RT="$APP/Contents/Resources/_up_/vendor/bundled-runtime"
+          test -d "$BUNDLED_RT"
+          node scripts/prepare-bundled-runtime.mjs --verify-only --out-dir "$BUNDLED_RT"
+          BUNDLED_NODE="$BUNDLED_RT/bin/node"
+          PTY_MOD="$APP/Contents/Resources/_up_/node_modules/node-pty"
+          if [ -x "$BUNDLED_NODE" ] && [ -d "$PTY_MOD" ]; then
+            "$BUNDLED_NODE" -e "const pty=require(process.argv[1]);const p=pty.spawn('/bin/sh',['-c','echo PTY_OK_R326'],{cols:80,rows:24});let out='',s=false;const done=(c)=>{if(s)return;s=true;try{p.kill()}catch{}process.exit(c)};p.onData((d)=>{out+=d;if(out.includes('PTY_OK_R326'))setTimeout(()=>done(0),100)});p.onExit(({exitCode})=>done(exitCode===0&&out.includes('PTY_OK_R326')?0:1));setTimeout(()=>done(1),10000);" "$PTY_MOD"
+          fi
+
       # macOS dmg 里塞一个「使用说明.txt」,与 app 并列。此前塞的是 .command 脚本,
       # 但未公证脚本在 macOS 15(Sequoia)连右键打开都不放行(用户实测报
       # "Apple 无法验证…是否包含恶意软件"),双击必被 Gatekeeper 拦。文本文件
@@ -90,6 +135,7 @@ jobs:
       - name: Inject quarantine instructions into dmg
         if: runner.os == 'macOS'
         run: |
+          set -euo pipefail
           export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
           DMG=$(find src-tauri/target/release/bundle/dmg -name '*.dmg' | head -1)
           if [ -z "$DMG" ]; then echo "no dmg found, skipping"; exit 0; fi
@@ -111,7 +157,10 @@ jobs:
           未公证 app 加隔离标记并阻止打开。上述命令仅移除该标记,不修改 app 本身。
           TXT
           hdiutil convert "$DMG" -format UDRW -o /tmp/rw.dmg
-          hdiutil resize -size 300m /tmp/rw.dmg || true
+          RW_MB=$(du -sm /tmp/rw.dmg | awk '{print $1}')
+          NEED_MB=$(( RW_MB + 64 ))
+          if [ "$NEED_MB" -lt 256 ]; then NEED_MB=256; fi
+          hdiutil resize -size "${NEED_MB}m" /tmp/rw.dmg
           DEV=$(hdiutil attach /tmp/rw.dmg -nobrowse -noverify | grep '/Volumes/')
           MOUNT=$(echo "$DEV" | sed -E 's|.*(/Volumes/.*)$|\1|')
           DISK=$(echo "$DEV" | awk '{print $1}')
@@ -166,7 +215,7 @@ jobs:
           node scripts/gen-changelog-md.mjs --release "$TAG" > changes.md || : > changes.md
           [ -s changes.md ] || echo "release notes: no CHANGELOG entry for $TAG"
           cat > notes.md <<'EOF'
-          未签名安装包,首次打开需手动放行。当前安装包会调用本机 Node.js 启动内置后端,运行机器需已安装 Node.js 20+ 和 Claude Code CLI。
+          未签名安装包,首次打开需手动放行。安装包已内置核心运行环境（Node.js 22 LTS、uv/uvx、ripgrep、cloudflared；Windows 另含 PortableGit / Git Bash），无需预装 Node.js；使用前仍需安装 Claude Code CLI（内置 Node.js 若受损会自动回退系统 Node.js）。
 
           - **macOS**:仅支持 Apple Silicon(M 系列芯片)。打开 `.dmg`,把 **CC-GUI** 拖进「应用程序」,然后在「终端」执行下面这行命令,之后即可正常双击打开 app:
 

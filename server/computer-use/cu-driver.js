@@ -14,6 +14,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { LOCKED_DRIVER_VERSION } from './cu-tool-policy.js';
+import { inferResourcesRoot as inferSharedResourcesRoot } from '../utils/resources-root.js';
 
 export const DRIVER_ENV_OVERRIDE = 'CCGUI_CUA_DRIVER';
 export const HOST_BUNDLE_ID_DEFAULT = 'com.claudegui.desktop';
@@ -100,10 +101,7 @@ export function defaultExecVersion(command, args, { timeoutMs = VERSION_TIMEOUT_
 
 /** 从给定模块目录推断包内 Resources 根(位于 .../_up_/server/computer-use 时取其前缀)。 */
 export function inferResourcesRoot(moduleDir) {
-  if (typeof moduleDir !== 'string') return null;
-  const m = /^(.*?)[\\/]_up_[\\/]server[\\/]computer-use[\\/]?$/.exec(moduleDir);
-  if (!m) return null;
-  return m[1] || (moduleDir.startsWith('/') ? '/' : '');
+  return inferSharedResourcesRoot(moduleDir, ['server', 'computer-use']);
 }
 
 async function validateCandidate(path, source, { expectedVersion, exec, timeoutMs, platform }) {

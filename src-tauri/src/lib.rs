@@ -652,8 +652,11 @@ fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
 }
 
 fn strip_verbatim_str(s: &str) -> String {
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{rest}");
+    if s.as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(br"\\?\UNC\"))
+    {
+        return format!(r"\\{}", &s[8..]);
     }
     if let Some(rest) = s.strip_prefix(r"\\?\") {
         return rest.to_string();
@@ -882,12 +885,11 @@ fn windows_node_candidates() -> Vec<(PathBuf, &'static str)> {
     out
 }
 
-fn find_node() -> Option<PathBuf> {
-    // 1) 走继承的 PATH 找(开发模式 / 命令行启动时管用)
+fn find_system_node() -> Option<PathBuf> {
+    // 1) 走过滤后的继承 PATH 找（拦截 . / .. / 相对路径 / 非法段，防工作目录劫持）
     if let Ok(path_var) = std::env::var("PATH") {
         let sep = if cfg!(windows) { ';' } else { ':' };
-        for dir in path_var.split(sep) {
-            if dir.is_empty() { continue; }
+        for dir in filter_path_entries(&path_var, sep, cfg!(windows)) {
             let exe = if cfg!(windows) { "node.exe" } else { "node" };
             let candidate = PathBuf::from(dir).join(exe);
             if candidate.exists() { return Some(candidate); }
@@ -945,11 +947,9 @@ fn find_node() -> Option<PathBuf> {
             .output()
         {
             let path_now = String::from_utf8_lossy(&out.stdout);
-            for dir in path_now.split(';') {
-                let dir = dir.trim();
-                if dir.is_empty() { continue; }
+            for dir in filter_path_entries(&path_now, ';', true) {
                 let candidate = PathBuf::from(dir).join("node.exe");
-                if candidate.exists() {
+                if candidate.is_file() {
                     log_startup(&format!("[tauri] find_node: hit via registry live PATH {}", candidate.display()));
                     return Some(candidate);
                 }
@@ -959,7 +959,7 @@ fn find_node() -> Option<PathBuf> {
             let where_out = String::from_utf8_lossy(&out.stdout);
             if let Some(line) = where_out.lines().next() {
                 let pb = PathBuf::from(line.trim());
-                if pb.exists() {
+                if pb.is_file() {
                     log_startup(&format!("[tauri] find_node: hit via `where node` {}", pb.display()));
                     return Some(pb);
                 }
@@ -980,21 +980,423 @@ fn find_node() -> Option<PathBuf> {
     None
 }
 
-fn spawn_backend(app: &tauri::AppHandle, port: u16) -> Option<Child> {
-    let entry = resolve_server_entry(app).or_else(|| {
-        log_startup("[tauri] server/index.js not found in bundled resources or repo layout");
-        None
+// ── r326: 内置核心运行环境安全锚定、路径过滤与回退状态机 ────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeSource {
+    Bundled,
+    System,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BundledFailure {
+    reason: &'static str, // validation_failed | spawn_error | early_exit | timeout
+    detail: String,
+}
+
+#[derive(Clone, Debug)]
+struct BundledRuntime {
+    canonical_anchor: PathBuf,
+    rel_prefix: Vec<&'static str>,
+    node_path: PathBuf,
+}
+
+fn is_unsafe_raw_path(s: &str, is_windows: bool) -> bool {
+    if s.is_empty() || s.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    if is_windows {
+        let b = s.as_bytes();
+        if b.len() >= 2 && (b[0] == b'\\' || b[0] == b'/') && (b[1] == b'\\' || b[1] == b'/') {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_unsafe_canonical_path(s: &str, is_windows: bool) -> bool {
+    if s.is_empty() || s.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    if is_windows {
+        if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\.\") || s.starts_with(r"\\") {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_for_prefix_cmp(p: &std::path::Path, is_windows: bool) -> String {
+    let raw = strip_verbatim_str(&p.to_string_lossy());
+    if is_windows {
+        raw.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+    } else {
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() { "/".to_string() } else { trimmed.to_string() }
+    }
+}
+
+fn is_strictly_inside(child: &std::path::Path, anchor: &std::path::Path, is_windows: bool) -> bool {
+    let c = normalize_for_prefix_cmp(child, is_windows);
+    let a = normalize_for_prefix_cmp(anchor, is_windows);
+    if c == a {
+        return false;
+    }
+    let sep = if is_windows { '\\' } else { '/' };
+    let prefix = if a.ends_with(sep) { a } else { format!("{a}{sep}") };
+    c.starts_with(&prefix)
+}
+
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_bundled_path_chain(
+    anchor: &std::path::Path,
+    rel_segs: &[&str],
+    expect_dir: bool,
+    expect_exec: bool,
+) -> Result<PathBuf, String> {
+    let is_windows = cfg!(target_os = "windows");
+    let raw_anchor_str = anchor.to_string_lossy();
+    if is_windows
+        && (raw_anchor_str.starts_with(r"\\.\")
+            || raw_anchor_str
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|b| b.eq_ignore_ascii_case(br"\\?\UNC\")))
+    {
+        return Err("unsafe verbatim device/UNC anchor path".to_string());
+    }
+    let anchor_clean = strip_verbatim_prefix(anchor.to_path_buf());
+    let anchor_str = anchor_clean.to_string_lossy();
+    if is_unsafe_raw_path(&anchor_str, is_windows) {
+        return Err("unsafe anchor path".to_string());
+    }
+    let canon_anchor_raw = std::fs::canonicalize(&anchor_clean)
+        .map_err(|e| format!("anchor canonicalize failed: {e}"))?;
+    let canon_anchor = strip_verbatim_prefix(canon_anchor_raw);
+    if is_unsafe_canonical_path(&canon_anchor.to_string_lossy(), is_windows) {
+        return Err("unsafe canonical anchor path".to_string());
+    }
+
+    let mut cur = anchor_clean;
+    for (idx, seg) in rel_segs.iter().enumerate() {
+        if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
+            || seg.contains('/')
+            || seg.contains('\\')
+            || seg.chars().any(|c| c.is_control())
+        {
+            return Err(format!("invalid path segment: {seg}"));
+        }
+        let is_last = idx + 1 == rel_segs.len();
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur)
+            .map_err(|e| format!("missing segment {}: {e}", cur.display()))?;
+        if is_reparse_or_symlink(&meta) {
+            return Err(format!("symlink or reparse point rejected: {}", cur.display()));
+        }
+        if is_last {
+            if expect_dir {
+                if !meta.is_dir() {
+                    return Err(format!("expected directory: {}", cur.display()));
+                }
+            } else {
+                if !meta.is_file() || meta.len() == 0 {
+                    return Err(format!("expected non-empty regular file: {}", cur.display()));
+                }
+                #[cfg(unix)]
+                if expect_exec {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o111 == 0 {
+                        return Err(format!("file not executable: {}", cur.display()));
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = expect_exec;
+            }
+        } else if !meta.is_dir() {
+            return Err(format!("parent segment is not a directory: {}", cur.display()));
+        }
+    }
+
+    let canon_target_raw = std::fs::canonicalize(&cur)
+        .map_err(|e| format!("target canonicalize failed: {e}"))?;
+    let canon_target = strip_verbatim_prefix(canon_target_raw);
+    if is_unsafe_canonical_path(&canon_target.to_string_lossy(), is_windows) {
+        return Err("unsafe canonical target path".to_string());
+    }
+    if !is_strictly_inside(&canon_target, &canon_anchor, is_windows) {
+        return Err(format!(
+            "resolved path escapes resource root: {}",
+            canon_target.display()
+        ));
+    }
+    Ok(canon_target)
+}
+
+fn resolve_bundled_runtime_in(
+    anchor: &std::path::Path,
+    candidates: &[&'static [&'static str]],
+) -> Result<BundledRuntime, Option<BundledFailure>> {
+    let node_name = if cfg!(target_os = "windows") { "node.exe" } else { "node" };
+    let anchor_clean = strip_verbatim_prefix(anchor.to_path_buf());
+    for rel_prefix in candidates {
+        let mut dir_path = anchor_clean.clone();
+        for s in *rel_prefix {
+            dir_path.push(s);
+        }
+        if std::fs::symlink_metadata(&dir_path).is_err() {
+            continue;
+        }
+        if let Err(detail) = verify_bundled_path_chain(&anchor_clean, rel_prefix, true, false) {
+            return Err(Some(BundledFailure {
+                reason: "validation_failed",
+                detail,
+            }));
+        }
+        let canonical_anchor = match std::fs::canonicalize(&anchor_clean) {
+            Ok(p) => strip_verbatim_prefix(p),
+            Err(e) => {
+                return Err(Some(BundledFailure {
+                    reason: "validation_failed",
+                    detail: format!("anchor canonicalize failed: {e}"),
+                }));
+            }
+        };
+        let mut partial_path = canonical_anchor.clone();
+        for s in *rel_prefix {
+            partial_path.push(s);
+        }
+        partial_path.push(".partial");
+        if std::fs::symlink_metadata(&partial_path).is_ok() {
+            return Err(Some(BundledFailure {
+                reason: "validation_failed",
+                detail: "bundled runtime contains .partial marker".to_string(),
+            }));
+        }
+        let mut manifest_segs: Vec<&str> = rel_prefix.to_vec();
+        manifest_segs.push("manifest.json");
+        let manifest_path = match verify_bundled_path_chain(&canonical_anchor, &manifest_segs, false, false) {
+            Ok(p) => p,
+            Err(detail) => {
+                return Err(Some(BundledFailure {
+                    reason: "validation_failed",
+                    detail: format!("manifest invalid: {detail}"),
+                }));
+            }
+        };
+        match std::fs::symlink_metadata(&manifest_path) {
+            Ok(meta) if !is_reparse_or_symlink(&meta) && meta.is_file() && meta.len() <= 1024 * 1024 => {}
+            Ok(meta) if meta.len() > 1024 * 1024 => {
+                return Err(Some(BundledFailure {
+                    reason: "validation_failed",
+                    detail: "manifest.json exceeds 1 MiB limit".to_string(),
+                }));
+            }
+            _ => {
+                return Err(Some(BundledFailure {
+                    reason: "validation_failed",
+                    detail: "manifest.json metadata invalid or symlink".to_string(),
+                }));
+            }
+        }
+        let mut node_segs: Vec<&str> = rel_prefix.to_vec();
+        node_segs.push("bin");
+        node_segs.push(node_name);
+        match verify_bundled_path_chain(&canonical_anchor, &node_segs, false, true) {
+            Ok(node_path) => {
+                return Ok(BundledRuntime {
+                    canonical_anchor,
+                    rel_prefix: rel_prefix.to_vec(),
+                    node_path,
+                });
+            }
+            Err(detail) => {
+                return Err(Some(BundledFailure {
+                    reason: "validation_failed",
+                    detail,
+                }));
+            }
+        }
+    }
+    Err(None)
+}
+
+fn resolve_bundled_runtime(app: &tauri::AppHandle) -> Result<BundledRuntime, Option<BundledFailure>> {
+    // 严禁读取外部环境变量覆写内置目录；唯一锚点为 resource_dir（开发态未打包时回落 CARGO_MANIFEST_DIR/..）。
+    if let Ok(res_dir) = app.path().resource_dir() {
+        let anchor = strip_verbatim_prefix(res_dir);
+        let candidates: &[&'static [&'static str]] = &[
+            &["_up_", "vendor", "bundled-runtime"],
+            &["vendor", "bundled-runtime"],
+        ];
+        match resolve_bundled_runtime_in(&anchor, candidates) {
+            Ok(rt) => return Ok(rt),
+            Err(Some(fail)) => return Err(Some(fail)),
+            Err(None) => {}
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let candidates: &[&'static [&'static str]] = &[&["vendor", "bundled-runtime"]];
+        return resolve_bundled_runtime_in(&repo_root, candidates);
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        Err(None)
+    }
+}
+
+fn bundled_extra_bin_dirs(rt: &BundledRuntime) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut bin_segs = rt.rel_prefix.clone();
+    bin_segs.push("bin");
+    if let Ok(p) = verify_bundled_path_chain(&rt.canonical_anchor, &bin_segs, true, false) {
+        dirs.push(p);
+    }
+    if cfg!(target_os = "windows") {
+        let mut git_cmd_segs = rt.rel_prefix.clone();
+        git_cmd_segs.push("git");
+        git_cmd_segs.push("cmd");
+        if let Ok(p) = verify_bundled_path_chain(&rt.canonical_anchor, &git_cmd_segs, true, false) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+fn resolve_bundled_git_bash(rt: &BundledRuntime) -> Option<PathBuf> {
+    if !cfg!(target_os = "windows") {
+        return None;
+    }
+    let mut segs = rt.rel_prefix.clone();
+    segs.extend(["git", "bin", "bash.exe"]);
+    verify_bundled_path_chain(&rt.canonical_anchor, &segs, false, true).ok()
+}
+
+fn is_node_missing_for_dialog(
+    system_node_present: bool,
+    bundled_node_missing: bool,
+    bundled_failed: bool,
+) -> bool {
+    !system_node_present && (bundled_node_missing || bundled_failed)
+}
+
+fn filter_path_entries(raw: &str, sep: char, is_windows: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in raw.split(sep) {
+        let mut s = entry.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if is_windows {
+            if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+                s = s[1..s.len() - 1].trim();
+            }
+            if s.contains('"') {
+                continue;
+            }
+        }
+        if is_unsafe_raw_path(s, is_windows) {
+            continue;
+        }
+        let is_abs = if is_windows {
+            let b = s.as_bytes();
+            b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+                && !s[2..].contains(':')
+        } else {
+            s.starts_with('/')
+        };
+        if !is_abs {
+            continue;
+        }
+        let has_dot_seg = s.split(|c| c == '/' || c == '\\').any(|seg| seg == "." || seg == "..");
+        if has_dot_seg {
+            continue;
+        }
+        let key = s.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+fn build_backend_path(
+    node: &std::path::Path,
+    source: NodeSource,
+    bundled_bin_dirs: &[PathBuf],
+    raw_path: &str,
+    is_windows: bool,
+) -> String {
+    let sep = if is_windows { ';' } else { ':' };
+    let mut ordered = Vec::new();
+    if source == NodeSource::System {
+        if let Some(parent) = node.parent() {
+            ordered.push(parent.to_string_lossy().to_string());
+        }
+    }
+    for d in bundled_bin_dirs {
+        ordered.push(d.to_string_lossy().to_string());
+    }
+    if source == NodeSource::Bundled {
+        if let Some(parent) = node.parent() {
+            ordered.push(parent.to_string_lossy().to_string());
+        }
+    }
+    if !is_windows {
+        ordered.push("/opt/homebrew/bin".to_string());
+        ordered.push("/usr/local/bin".to_string());
+    }
+    let joined_prefix = ordered.join(&sep.to_string());
+    let combined = if raw_path.is_empty() {
+        joined_prefix
+    } else {
+        format!("{joined_prefix}{sep}{raw_path}")
+    };
+    filter_path_entries(&combined, sep, is_windows).join(&sep.to_string())
+}
+
+fn spawn_backend_with_node(
+    app: &tauri::AppHandle,
+    port: u16,
+    node: &std::path::Path,
+    source: NodeSource,
+    bundled_rt: Option<&BundledRuntime>,
+    fallback_reason: Option<&str>,
+) -> Result<Child, BundledFailure> {
+    let entry = resolve_server_entry(app).ok_or_else(|| {
+        let msg = "server/index.js not found in bundled resources or repo layout".to_string();
+        log_startup(&format!("[tauri] {msg}"));
+        BundledFailure { reason: "spawn_error", detail: msg }
     })?;
     // 去掉 Windows verbatim 前缀(\\?\),否则 node 解析入口脚本即崩(见 strip_verbatim_prefix)。
     let entry = strip_verbatim_prefix(entry);
-    let node = find_node().or_else(|| {
-        log_startup("[tauri] cannot find node executable in PATH or known locations; install Node.js 20+");
-        None
-    })?;
-    log_startup(&format!("[tauri] spawn_backend node={} entry={}", node.display(), entry.display()));
+    let node_clean = strip_verbatim_prefix(node.to_path_buf());
+    log_startup(&format!(
+        "[tauri] spawn_backend source={source:?} node={} entry={}",
+        node_clean.display(),
+        entry.display()
+    ));
     // cwd = the directory containing `server/` (so relative paths in the server resolve).
     let cwd = entry.parent().and_then(|p| p.parent()).map(PathBuf::from);
-    let mut cmd = Command::new(&node);
+    let mut cmd = Command::new(&node_clean);
     cmd.arg(&entry)
         .env("PORT", port.to_string())
         // 不强制 HOST:让 server 读 ~/.claude-gui/network.json 决定绑定(支持默认局域网
@@ -1002,15 +1404,24 @@ fn spawn_backend(app: &tauri::AppHandle, port: u16) -> Option<Child> {
         .env("CGUI_TAURI", "1")
         .env("CGUI_ENABLE_LOCAL_ROUTES", "1")
         .env("CGUI_DISABLE_FILE_WATCHER", "1");
-    // 把 node 所在目录 + Homebrew/Cellar 常见目录前置到子进程 PATH,
-    // 这样 server 之后 spawn `claude` / `git` / `cargo` 等也能找到。
-    let extra_dirs: Vec<String> = node.parent().map(|d| d.to_string_lossy().to_string()).into_iter()
-        .chain(["/opt/homebrew/bin", "/usr/local/bin"].iter().map(|s| s.to_string()))
-        .collect();
-    let sep = if cfg!(windows) { ';' } else { ':' };
+    if source == NodeSource::System {
+        if let Some(reason) = fallback_reason {
+            // 只传递只读故障状态枚举，不含任何目录覆写能力
+            cmd.env("CGUI_BUNDLED_NODE_FALLBACK", "1")
+                .env("CGUI_BUNDLED_NODE_FALLBACK_REASON", reason);
+        }
+    }
+    let bundled_dirs = bundled_rt.map(bundled_extra_bin_dirs).unwrap_or_default();
     let current_path = std::env::var("PATH").unwrap_or_default();
-    let merged_path = format!("{}{}{}", extra_dirs.join(&sep.to_string()), sep, current_path);
+    let merged_path = build_backend_path(&node_clean, source, &bundled_dirs, &current_path, cfg!(target_os = "windows"));
     cmd.env("PATH", merged_path);
+    if cfg!(target_os = "windows") {
+        if let Some(rt) = bundled_rt {
+            if let Some(bash_path) = resolve_bundled_git_bash(rt) {
+                cmd.env("CLAUDE_CODE_GIT_BASH_PATH", bash_path);
+            }
+        }
+    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -1022,19 +1433,13 @@ fn spawn_backend(app: &tauri::AppHandle, port: u16) -> Option<Child> {
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     // 关键(Windows 根因):Tauri 是 GUI 子系统进程、无 console,加上 CREATE_NO_WINDOW,
-    // 默认继承给 node 的 stdout/stderr 是无效句柄。node 启动写 banner(console.log)时对无效
-    // 句柄 WriteFile 会失败/阻塞 → server 起不来("did not accept connections",但单独用
-    // node 跑完全正常)。把子进程 stdout 丢 null、stderr 重定向到 ~/.claude-gui/server.log:
-    // 句柄有效、写文件不会像管道那样填满阻塞,server 正常启动;且 server 的崩溃/报错留档可查。
-    // macOS GUI app 的 stdio 本就连到有效目标,这里改动等价无害,顺带也给 Mac 留 server 日志。
+    // 默认继承给 node 的 stdout/stderr 是无效句柄。把子进程 stdout 丢 null、stderr 重定向到
+    // ~/.claude-gui/server.log(超 5MB 滚动)。
     {
         cmd.stdout(std::process::Stdio::null());
         let home = user_home_dir().unwrap_or_else(|| ".".to_string());
         let log_dir = PathBuf::from(home).join(".claude-gui");
         let _ = std::fs::create_dir_all(&log_dir);
-        // r29 取证:server.log append-only 无滚动会无限涨 —— spawn 前超 5MB 改名
-        // server.log.old 再开新(与 server 侧 crash.log/client.log 同口径)。必须在
-        // 打开句柄之前做:Windows 上打开中的文件改名会失败。
         let server_log = log_dir.join("server.log");
         if let Ok(meta) = std::fs::metadata(&server_log) {
             if meta.len() > 5 * 1024 * 1024 {
@@ -1046,21 +1451,72 @@ fn spawn_backend(app: &tauri::AppHandle, port: u16) -> Option<Child> {
             Err(_) => { cmd.stderr(std::process::Stdio::null()); }
         }
     }
-    match cmd.spawn() {
-        Ok(child) => Some(child),
-        Err(e) => {
-            log_startup(&format!("[tauri] failed to spawn node backend: {e}"));
-            None
+    cmd.spawn().map_err(|e| {
+        let msg = format!("failed to spawn node backend: {e}");
+        log_startup(&format!("[tauri] {msg}"));
+        BundledFailure { reason: "spawn_error", detail: msg }
+    })
+}
+
+fn wait_child_until_accepting(
+    child: &mut Child,
+    port: u16,
+    timeout: Duration,
+) -> Result<(), BundledFailure> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // 即使退出码为 0，在端口就绪前退出也属于早退故障，必须立刻触发回退
+                return Err(BundledFailure {
+                    reason: "early_exit",
+                    detail: format!("backend exited before listening ({status})"),
+                });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(BundledFailure {
+                    reason: "early_exit",
+                    detail: format!("try_wait failed: {e}"),
+                });
+            }
         }
+        if port_accepts_tcp(port) {
+            // 二次确认进程仍然存活，避免端口被第三方抢占造成假就绪
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return Err(BundledFailure {
+                        reason: "early_exit",
+                        detail: format!("backend exited while binding port {port} ({status})"),
+                    });
+                }
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    return Err(BundledFailure {
+                        reason: "early_exit",
+                        detail: format!("try_wait failed: {e}"),
+                    });
+                }
+            }
+        }
+        if start.elapsed() >= timeout {
+            return Err(BundledFailure {
+                reason: "timeout",
+                detail: format!("did not accept connections on port {port} within {}s", timeout.as_secs()),
+            });
+        }
+        std::thread::sleep(Duration::from_millis(150));
     }
 }
 
-fn wait_until_accepting(port: u16, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while !port_accepts_tcp(port) && start.elapsed() < timeout {
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    port_accepts_tcp(port)
+fn read_server_log_tail() -> String {
+    let home = user_home_dir().unwrap_or_else(|| ".".to_string());
+    let server_log = PathBuf::from(home).join(".claude-gui").join("server.log");
+    let Ok(text) = std::fs::read_to_string(server_log) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = text.lines().rev().take(6).collect();
+    lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
 }
 
 // 校验 6677 上跑的 server 版本是否与本 app 一致。根治"升级 app 却复用了旧 server
@@ -1504,6 +1960,9 @@ pub fn run() {
             let win = window.clone();
             std::thread::spawn(move || {
             let mut selected_port = None;
+            let mut bundled_failure: Option<BundledFailure> = None;
+            let mut bundled_node_missing = true;
+            let mut system_node: Option<PathBuf> = None;
             let requires_local_routes = bundled_local_routes_present(&handle);
 
             let healthy = backend_healthy(DEFAULT_BACKEND_PORT);
@@ -1544,91 +2003,149 @@ pub fn run() {
                         wait_until_free(DEFAULT_BACKEND_PORT, Duration::from_secs(3));
                     }
                 }
-                for port in DEFAULT_BACKEND_PORT..=MAX_BACKEND_PORT {
-                    if port_accepts_tcp(port) {
-                        log_startup(&format!("[tauri] port {port} is occupied but not healthy; trying next port"));
-                        continue;
-                    }
-                    if let Some(mut child) = spawn_backend(&handle, port) {
-                        if wait_until_accepting(port, Duration::from_secs(20)) {
-                            *handle.state::<Backend>().0.lock().unwrap() = Some(child);
-                            selected_port = Some(port);
-                            log_startup(&format!("[tauri] spawned backend on port {port}"));
-                            // r29 取证:server 死了 Tauri 壳无感知无记录(Windows 公开版
-                            // "用一段时间整个窗口消失"拿不到证据的根因之一)。起 5s 间隔
-                            // try_wait 监护线程:退出即把 时间戳+exit code/signal 追加进
-                            // tauri-startup.log 并 eprintln。不做自动重启(本期只取证)。
-                            // 正常关停路径 take 走 child 后,监护看到 None 静默退出。
-                            {
-                                let h = handle.clone();
-                                std::thread::spawn(move || loop {
-                                    std::thread::sleep(Duration::from_secs(5));
-                                    let state = h.state::<Backend>();
-                                    let mut guard = state.0.lock().unwrap();
-                                    let Some(child) = guard.as_mut() else { break };
-                                    match child.try_wait() {
-                                        Ok(Some(status)) => {
-                                            let msg = format!(
-                                                "[tauri] backend watchdog: server child pid={} port={port} exited ({status})",
-                                                child.id()
-                                            );
-                                            log_startup(&msg);
-                                            eprintln!("{msg}");
-                                            // 已退出并落盘:take 掉避免关停路径再 kill 一次。
-                                            let _ = guard.take();
-                                            break;
-                                        }
-                                        Ok(None) => {}
-                                        Err(e) => {
-                                            let msg = format!("[tauri] backend watchdog try_wait failed: {e}");
-                                            log_startup(&msg);
-                                            eprintln!("{msg}");
-                                            break;
-                                        }
-                                    }
-                                });
-                            }
-                            break;
+                let bundled_res = resolve_bundled_runtime(&handle);
+                bundled_node_missing = bundled_res.is_err();
+                let bundled_rt_ref = match &bundled_res {
+                    Ok(rt) => Some(rt),
+                    Err(fail_opt) => {
+                        if let Some(f) = fail_opt {
+                            log_startup(&format!(
+                                "[tauri] bundled node validation failed [{}]: {}",
+                                f.reason, f.detail
+                            ));
+                            bundled_failure = Some(f.clone());
                         }
-                        let _ = child.kill();
-                        let _ = child.wait(); // 回收子进程,避免 unix 僵尸(<defunct>);并确保端口释放
-                        wait_until_free(port, Duration::from_secs(3));
-                        log_startup(&format!("[tauri] backend on port {port} did not accept connections"));
+                        None
+                    }
+                };
+                system_node = find_system_node();
+                let mut candidates: Vec<(NodeSource, PathBuf)> = Vec::new();
+                if let Some(rt) = bundled_rt_ref {
+                    candidates.push((NodeSource::Bundled, rt.node_path.clone()));
+                }
+                if let Some(sys) = system_node.clone() {
+                    candidates.push((NodeSource::System, sys));
+                }
+
+                'outer: for (source, node_path) in candidates {
+                    let fb_reason = if source == NodeSource::System {
+                        bundled_failure.as_ref().map(|f| f.reason)
                     } else {
-                        break;
+                        None
+                    };
+                    for port in DEFAULT_BACKEND_PORT..=MAX_BACKEND_PORT {
+                        if port_accepts_tcp(port) {
+                            log_startup(&format!("[tauri] port {port} is occupied but not healthy; trying next port"));
+                            continue;
+                        }
+                        match spawn_backend_with_node(&handle, port, &node_path, source, bundled_rt_ref, fb_reason) {
+                            Ok(mut child) => {
+                                match wait_child_until_accepting(&mut child, port, Duration::from_secs(20)) {
+                                    Ok(()) => {
+                                        *handle.state::<Backend>().0.lock().unwrap() = Some(child);
+                                        selected_port = Some(port);
+                                        log_startup(&format!("[tauri] spawned backend on port {port} (source={source:?})"));
+                                        // r29 取证:5s 间隔 try_wait 监护线程
+                                        {
+                                            let h = handle.clone();
+                                            std::thread::spawn(move || loop {
+                                                std::thread::sleep(Duration::from_secs(5));
+                                                let state = h.state::<Backend>();
+                                                let mut guard = state.0.lock().unwrap();
+                                                let Some(child) = guard.as_mut() else { break };
+                                                match child.try_wait() {
+                                                    Ok(Some(status)) => {
+                                                        let msg = format!(
+                                                            "[tauri] backend watchdog: server child pid={} port={port} exited ({status})",
+                                                            child.id()
+                                                        );
+                                                        log_startup(&msg);
+                                                        eprintln!("{msg}");
+                                                        let _ = guard.take();
+                                                        break;
+                                                    }
+                                                    Ok(None) => {}
+                                                    Err(e) => {
+                                                        let msg = format!("[tauri] backend watchdog try_wait failed: {e}");
+                                                        log_startup(&msg);
+                                                        eprintln!("{msg}");
+                                                        break;
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        break 'outer;
+                                    }
+                                    Err(mut fail) => {
+                                        let _ = child.kill();
+                                        let _ = child.wait();
+                                        wait_until_free(port, Duration::from_secs(3));
+                                        let tail = read_server_log_tail();
+                                        if !tail.is_empty() {
+                                            fail.detail = format!("{} | server.log tail: {tail}", fail.detail);
+                                        }
+                                        log_startup(&format!(
+                                            "[tauri] backend on port {port} failed (source={source:?}, reason={}): {}",
+                                            fail.reason, fail.detail
+                                        ));
+                                        if source == NodeSource::Bundled {
+                                            // 随包内置 Node 故障立即停止在剩余端口重试并回退系统 Node
+                                            bundled_failure = Some(fail);
+                                            continue 'outer;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(fail) => {
+                                if source == NodeSource::Bundled {
+                                    bundled_failure = Some(fail);
+                                    continue 'outer;
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
             }
             // 后端没起来:弹原生报错框,让失败可见、可定位,再退出。
-            // (rfd 同步对话框必须在主线程弹 —— 本段跑在后台线程,经 run_on_main_thread 调度。)
             let port = match selected_port {
                 Some(p) => p,
                 None => {
-                    // 区分两种失败:① 根本没找到 node(给"打开下载页"按钮直达安装)
-                    // ② node 找到了但 server 没起来(引导看日志,别误导用户去装 node)。
-                    let node_missing = find_node().is_none();
+                    let node_missing = is_node_missing_for_dialog(
+                        system_node.is_some(),
+                        bundled_node_missing,
+                        bundled_failure.is_some(),
+                    );
                     log_startup(&format!(
                         "[tauri] backend did not become healthy on any port 6677-6687; node_missing={node_missing}; showing error dialog"
                     ));
+                    let bundled_note = bundled_failure
+                        .as_ref()
+                        .map(|f| format!("随包内置 Node.js 故障 [{}]: {}\n\n", f.reason, f.detail))
+                        .unwrap_or_default();
                     let h2 = handle.clone();
                     let _ = handle.run_on_main_thread(move || {
                         let desc = if node_missing {
                             format!(
-                                "后台服务未能启动:未找到 Node.js。\n\n\
-                                 cc-gui 需要 Node.js 20+ 运行。点「确定」打开官方下载页,\
+                                "后台服务未能启动:未找到可用 Node.js。\n\n\
+                                 {}\
+                                 CC-GUI 需要 Node.js 20+ 运行。点「确定」打开官方下载页,\
                                  安装后重新打开本应用即可。\n\n\
                                  若已安装 node:请重启系统后再试 —— 安装时写入的 PATH \
                                  不会即时刷新到桌面启动的程序里。\n\n\
-                                 已探测过的位置(均未找到 node):\n{}\n\n\
+                                 已探测过的系统 Node.js 位置(均未找到 node):\n{}\n\n\
                                  启动日志(反馈问题请附上此文件):\n{}",
+                                bundled_note,
                                 node_probe_report(),
                                 gui_log_path_display("tauri-startup.log")
                             )
                         } else {
                             format!(
                                 "后台服务(端口 6677)未能启动,窗口无法加载。\n\n\
-                                 Node.js 已找到,但 server 未能启动(非缺 node,无需重装)。\n\n\
+                                 {}Node.js 已找到,但 server 未能启动(非缺 node,无需重装)。\n\n\
                                  请查看以下日志定位(反馈问题请附上两份文件):\n{}\n{}",
+                                bundled_note,
                                 gui_log_path_display("tauri-startup.log"),
                                 gui_log_path_display("server.log")
                             )
@@ -1918,5 +2435,232 @@ mod autosave_debounce_tests {
         d.clear();
         assert!(!d.is_due(10_000, DEBOUNCE_MS));
         assert!(!d.has_pending());
+    }
+}
+
+#[cfg(test)]
+mod bundled_runtime_tests {
+    use super::{
+        build_backend_path, bundled_extra_bin_dirs, filter_path_entries, is_node_missing_for_dialog,
+        is_unsafe_raw_path, resolve_bundled_runtime_in, verify_bundled_path_chain,
+        wait_child_until_accepting, NodeSource,
+    };
+    use std::fs;
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn make_tmp(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("cgui-r326-rs-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::canonicalize(&dir).unwrap()
+    }
+
+    #[test]
+    fn rejects_unsafe_raw_paths() {
+        assert!(is_unsafe_raw_path("", false));
+        assert!(is_unsafe_raw_path("/tmp/a\x01b", false));
+        assert!(is_unsafe_raw_path(r"\\?\UNC\server\share", true));
+        assert!(is_unsafe_raw_path(r"\\.\pipe\foo", true));
+        assert!(is_unsafe_raw_path(r"\\host\share\bin", true));
+        assert!(!is_unsafe_raw_path(r"C:\Program Files\nodejs", true));
+        assert!(!is_unsafe_raw_path("/usr/local/bin", false));
+    }
+
+    #[test]
+    fn rejects_symlink_escape_at_intermediate_segment() {
+        let root = make_tmp("sym");
+        let outside = make_tmp("out");
+        let anchor = root.join("Resources");
+        fs::create_dir_all(&anchor).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_dir = outside.join("bundled-runtime").join("bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let fake_node = bin_dir.join("node");
+            fs::write(&fake_node, "#!/bin/sh\necho ok\n").unwrap();
+            fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let up = anchor.join("_up_");
+            fs::create_dir_all(&up).unwrap();
+            std::os::unix::fs::symlink(&outside, up.join("vendor")).unwrap();
+
+            let err = verify_bundled_path_chain(&anchor, &["_up_", "vendor", "bundled-runtime", "bin", "node"], false, true)
+                .expect_err("中间路径段符号链逃逸必须拒绝");
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+
+            let res = resolve_bundled_runtime_in(&anchor, &[&["_up_", "vendor", "bundled-runtime"]]);
+            assert!(matches!(res, Err(Some(f)) if f.reason == "validation_failed"));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn accepts_valid_bundled_node_inside_anchor() {
+        let root = make_tmp("ok");
+        let anchor = root.join("Resources");
+        let bin_dir = anchor.join("_up_").join("vendor").join("bundled-runtime").join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let node_name = if cfg!(target_os = "windows") { "node.exe" } else { "node" };
+        let fake_node = bin_dir.join(node_name);
+        fs::write(&fake_node, "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(anchor.join("_up_").join("vendor").join("bundled-runtime").join("manifest.json"), "{}").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rt = resolve_bundled_runtime_in(&anchor, &[&["_up_", "vendor", "bundled-runtime"]])
+            .expect("合法锚定目录内的可执行 node 必须通过校验");
+        assert!(rt.node_path.ends_with(node_name));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn path_filter_and_fallback_priority() {
+        let filtered = filter_path_entries(":.:..:rel/dir:/usr/bin:/usr/bin:/opt/homebrew/bin", ':', false);
+        assert_eq!(filtered, vec!["/usr/bin", "/opt/homebrew/bin"]);
+
+        let win_filtered = filter_path_entries(
+            r#";.;..;rel\dir;"C:\Program Files\nodejs";"bad"quote";\\srv\share;C:\Windows\System32"#,
+            ';',
+            true,
+        );
+        assert_eq!(win_filtered, vec![r"C:\Program Files\nodejs", r"C:\Windows\System32"]);
+
+        let bundled_dirs = vec![PathBuf::from("/app/bundled/bin")];
+        let sys_merged = build_backend_path(
+            &PathBuf::from("/opt/sys/bin/node"),
+            NodeSource::System,
+            &bundled_dirs,
+            "/usr/bin",
+            false,
+        );
+        let parts: Vec<&str> = sys_merged.split(':').collect();
+        assert_eq!(parts[0], "/opt/sys/bin", "回退系统 Node 时系统 Node 目录必须排在内置目录之前");
+        assert_eq!(parts[1], "/app/bundled/bin");
+
+        let bund_merged = build_backend_path(
+            &PathBuf::from("/app/bundled/bin/node"),
+            NodeSource::Bundled,
+            &bundled_dirs,
+            "/usr/bin",
+            false,
+        );
+        assert!(bund_merged.starts_with("/app/bundled/bin:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn early_exit_zero_before_listening_triggers_fallback_reason() {
+        // 找一个空闲临时端口
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let err = wait_child_until_accepting(&mut child, port, Duration::from_secs(3))
+            .expect_err("端口就绪前即使 exit 0 也必须判早退");
+        assert_eq!(err.reason, "early_exit");
+    }
+
+    #[test]
+    fn extra_bin_dirs_survive_dotdot_and_symlink_anchor() {
+        let root = make_tmp("dotdot");
+        let real_anchor = root.join("real-resources");
+        let bin_dir = real_anchor.join("_up_").join("vendor").join("bundled-runtime").join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let node_name = if cfg!(target_os = "windows") { "node.exe" } else { "node" };
+        let fake_node = bin_dir.join(node_name);
+        fs::write(&fake_node, "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(real_anchor.join("_up_").join("vendor").join("bundled-runtime").join("manifest.json"), "{}").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+            let sub = root.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            let link_anchor = root.join("link-resources");
+            std::os::unix::fs::symlink(&real_anchor, &link_anchor).unwrap();
+            let dotdot_anchor = sub.join("..").join("link-resources");
+            let rt = resolve_bundled_runtime_in(&dotdot_anchor, &[&["_up_", "vendor", "bundled-runtime"]])
+                .expect("含 .. 与软链父目录的锚点应能规范化并解析内置运行时");
+            let extra = bundled_extra_bin_dirs(&rt);
+            assert_eq!(extra.len(), 1, "bundled_extra_bin_dirs 不得因 anchor 未规范化而丢失");
+            assert!(extra[0].ends_with("bin"));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dialog_node_missing_covers_bundled_early_exit() {
+        // 内置 Node 存在但运行早退失败且无系统 Node -> 走缺 Node 引导弹窗
+        assert!(is_node_missing_for_dialog(false, false, true));
+        // 两者均缺失 -> 走缺 Node 引导弹窗
+        assert!(is_node_missing_for_dialog(false, true, false));
+        // 存在系统 Node -> 不弹缺 Node
+        assert!(!is_node_missing_for_dialog(true, false, true));
+        // 两者均在但服务未监听 -> 非缺 Node
+        assert!(!is_node_missing_for_dialog(true, false, false));
+    }
+
+    #[test]
+    fn utf8_paths_and_lowercase_unc_do_not_panic() {
+        assert_eq!(super::strip_verbatim_str("/Users/张伟/app"), "/Users/张伟/app");
+        assert_eq!(super::strip_verbatim_str(r"D:\软件\CC-GUI"), r"D:\软件\CC-GUI");
+        assert_eq!(
+            super::strip_verbatim_str(r"\\?\unc\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        // 不存在的中文路径锚点应返回 Err 而非 UTF-8 切片 panic
+        let err = verify_bundled_path_chain(
+            std::path::Path::new("/Users/张伟/不存在的目录"),
+            &["bin", "node"],
+            false,
+            true,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn rejects_partial_marker_missing_and_oversized_manifest() {
+        let root = make_tmp("manifest-guard");
+        let rt_dir = root.join("_up_").join("vendor").join("bundled-runtime");
+        let bin_dir = rt_dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let node_name = if cfg!(target_os = "windows") { "node.exe" } else { "node" };
+        let fake_node = bin_dir.join(node_name);
+        fs::write(&fake_node, "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // a) 缺失 manifest.json
+        let res_missing = resolve_bundled_runtime_in(&root, &[&["_up_", "vendor", "bundled-runtime"]]);
+        assert!(matches!(res_missing, Err(Some(f)) if f.reason == "validation_failed"));
+
+        // b) manifest.json 超过 1 MiB
+        fs::write(rt_dir.join("manifest.json"), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        let res_huge = resolve_bundled_runtime_in(&root, &[&["_up_", "vendor", "bundled-runtime"]]);
+        assert!(matches!(res_huge, Err(Some(f)) if f.reason == "validation_failed" && f.detail.contains("1 MiB")));
+
+        // c) 合法 manifest.json 但存在 .partial 标记
+        fs::write(rt_dir.join("manifest.json"), "{}").unwrap();
+        fs::write(rt_dir.join(".partial"), "{}").unwrap();
+        let res_partial = resolve_bundled_runtime_in(&root, &[&["_up_", "vendor", "bundled-runtime"]]);
+        assert!(matches!(res_partial, Err(Some(f)) if f.reason == "validation_failed" && f.detail.contains(".partial")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

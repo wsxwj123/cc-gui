@@ -942,7 +942,7 @@ router.post('/agents/background/dispatch', async (req, res) => {
   args.push(...modelArgs, prompt.trim());
   const dispatchedAt = Date.now();
   try {
-    const proc = claudeSpawn(args, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv() });
+    const proc = claudeSpawn(args, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv({ workspaceCwd: dir }) });
     let out = '';
     let errOut = '';
     proc.stdout.on('data', (d) => { out += d; });

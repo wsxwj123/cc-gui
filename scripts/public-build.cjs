@@ -83,15 +83,94 @@ function localSignEnv() {
   return {};
 }
 
-function run(command, args) {
+function run(command, args, extraEnv = {}) {
   const result = spawnSync(command, args, {
     cwd: root,
     stdio: 'inherit',
-    env: { ...process.env, CGUI_PUBLIC_BUILD: '1', ...(args[1] === 'build' && command === 'cargo' ? localSignEnv() : {}) },
+    env: { ...process.env, CGUI_PUBLIC_BUILD: '1', ...extraEnv },
   });
   if (result.error) throw result.error;
   if (result.signal) return 1;
   return result.status ?? 1;
+}
+
+function verifyNestedCuaDriver(appPath) {
+  const codesignBin = existsSync('/usr/bin/codesign') ? '/usr/bin/codesign' : 'codesign';
+  const vendorDriver = path.join(root, 'vendor', 'cua-driver', 'CuaDriver.app');
+  const nestDriver = path.join(appPath, 'Contents', 'Resources', '_up_', 'vendor', 'cua-driver', 'CuaDriver.app');
+  if (!existsSync(vendorDriver) && !existsSync(nestDriver)) return 0;
+  if (!existsSync(nestDriver)) {
+    console.error('[public-build] 缺少嵌套 CuaDriver.app');
+    return 1;
+  }
+  const verifyNest = spawnSync(codesignBin, ['--verify', '--deep', '--strict', nestDriver], { encoding: 'utf8' });
+  if (verifyNest.error || verifyNest.status !== 0) {
+    console.error('[public-build] 嵌套 CuaDriver.app 签名校验失败:', verifyNest.stderr || verifyNest.error?.message);
+    return 1;
+  }
+  const infoRes = spawnSync(codesignBin, ['-dv', '--verbose=4', nestDriver], { encoding: 'utf8' });
+  if (infoRes.error || infoRes.status !== 0) {
+    console.error('[public-build] 读取嵌套 CuaDriver.app 签名信息失败:', infoRes.stderr || infoRes.error?.message);
+    return 1;
+  }
+  const signText = `${infoRes.stdout || ''}\n${infoRes.stderr || ''}`;
+  if (!signText.includes('TeamIdentifier=YCK386LBJ7') || !/Authority=Developer ID Application: .*Cua AI, Inc\. \(YCK386LBJ7\)/.test(signText)) {
+    console.error('[public-build] 嵌套 CuaDriver.app 签名身份不匹配（须保留 Cua AI, Inc. / YCK386LBJ7）');
+    return 1;
+  }
+  if (existsSync(vendorDriver)) {
+    const vEnt = spawnSync(codesignBin, ['-d', '--entitlements', ':-', vendorDriver], { encoding: 'utf8' });
+    const nEnt = spawnSync(codesignBin, ['-d', '--entitlements', ':-', nestDriver], { encoding: 'utf8' });
+    if (vEnt.error || vEnt.status !== 0 || nEnt.error || nEnt.status !== 0) {
+      console.error('[public-build] 读取 CuaDriver.app entitlements 失败');
+      return 1;
+    }
+    if ((vEnt.stdout || '') !== (nEnt.stdout || '')) {
+      console.error('[public-build] 嵌套 CuaDriver.app entitlements 与 vendor 原件不一致');
+      return 1;
+    }
+  }
+  return 0;
+}
+
+function verifyMacBundleAfterBuild() {
+  if (process.platform !== 'darwin') return 0;
+  const codesignBin = existsSync('/usr/bin/codesign') ? '/usr/bin/codesign' : 'codesign';
+  const appPath = path.join(root, 'src-tauri', 'target', 'release', 'bundle', 'macos', 'CC-GUI.app');
+  if (!existsSync(appPath)) return 0;
+  const codesignCheck = run(codesignBin, ['--verify', '--deep', '--strict', appPath]);
+  if (codesignCheck !== 0) return codesignCheck;
+  const driverCheck = verifyNestedCuaDriver(appPath);
+  if (driverCheck !== 0) return driverCheck;
+  const bundledRuntimeDir = path.join(appPath, 'Contents', 'Resources', '_up_', 'vendor', 'bundled-runtime');
+  if (!existsSync(bundledRuntimeDir)) {
+    console.error(`[public-build] 打包产物缺少随包运行时目录: ${bundledRuntimeDir}`);
+    return 1;
+  }
+  const verifyRes = run('node', ['scripts/prepare-bundled-runtime.mjs', '--verify-only', '--out-dir', bundledRuntimeDir]);
+  if (verifyRes !== 0) return verifyRes;
+  const bundledNode = path.join(bundledRuntimeDir, 'bin', 'node');
+  const serverModules = path.join(appPath, 'Contents', 'Resources', '_up_', 'node_modules');
+  if (existsSync(bundledNode) && existsSync(path.join(serverModules, 'node-pty'))) {
+    const ptyScript = [
+      'const pty = require(process.argv[1]);',
+      "const p = pty.spawn('/bin/sh', ['-c', 'echo PTY_OK_R326'], { cols: 80, rows: 24 });",
+      "let out = ''; let settled = false;",
+      'const done = (code) => { if (settled) return; settled = true; try { p.kill(); } catch {} process.exit(code); };',
+      "p.onData((d) => { out += d; if (out.includes('PTY_OK_R326')) setTimeout(() => done(0), 100); });",
+      "p.onExit(({ exitCode }) => done(exitCode === 0 && out.includes('PTY_OK_R326') ? 0 : 1));",
+      'setTimeout(() => done(1), 10000);',
+    ].join(' ');
+    const ptySmoke = spawnSync(bundledNode, ['-e', ptyScript, path.join(serverModules, 'node-pty')], {
+      stdio: 'inherit',
+      timeout: 15000,
+    });
+    if (ptySmoke.error || ptySmoke.status !== 0) {
+      console.error('[public-build] 包内 node-pty 烟测失败');
+      return 1;
+    }
+  }
+  return 0;
 }
 
 const mode = process.argv[2] || 'build';
@@ -110,7 +189,18 @@ let moved = [];
 let status = 1;
 try {
   moveLocalFilesOut(moved);
-  status = run(command[0], command[1]);
+  const signEnv = (mode === 'tauri' && command[0] === 'cargo') ? localSignEnv() : {};
+  // r326: 正式打包前先确定 APPLE_SIGNING_IDENTITY，再准备并签好随包运行时（严禁打包后再改写已签名字节）。
+  if (mode === 'tauri' && process.env.CGUI_SKIP_PREPARE_RUNTIME !== '1') {
+    const prepStatus = run('node', ['scripts/prepare-bundled-runtime.mjs'], signEnv);
+    if (prepStatus !== 0) {
+      status = prepStatus;
+    } else {
+      status = run(command[0], command[1], signEnv);
+    }
+  } else {
+    status = run(command[0], command[1], signEnv);
+  }
 } finally {
   restoreLocalFiles(moved);
   // restoreLocalFiles only renames files back, leaving empty dir scaffolding in
@@ -120,5 +210,9 @@ try {
 }
 
 if (status !== 0) process.exit(status);
-if (mode === 'tauri') process.env.CGUI_AUDIT_TAURI_BUNDLE = '1';
+if (mode === 'tauri') {
+  const verifyStatus = verifyMacBundleAfterBuild();
+  if (verifyStatus !== 0) process.exit(verifyStatus);
+  process.env.CGUI_AUDIT_TAURI_BUNDLE = '1';
+}
 process.exit(run('node', ['scripts/audit-public.cjs']));

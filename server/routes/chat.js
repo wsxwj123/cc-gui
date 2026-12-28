@@ -1265,8 +1265,8 @@ const LEVEL_GRACE_MS = 1500;
 const resolveUserClaude = resolveSdkClaude;
 
 // r217(接口 3.0.5):回退校验进程用与这个会话发送时相同的环境与命令行路径(发送见 chatRoute 里的 childEnv 与 claudePath)。
-export function rewindProbeLaunch() {
-  return { env: cleanChildEnv(), claudePath: resolveUserClaude() };
+export function rewindProbeLaunch(workspaceCwd = null) {
+  return { env: cleanChildEnv({ workspaceCwd }), claudePath: resolveUserClaude() };
 }
 
 // 可控异步输入流:首条用户消息推进去后保持打开作 control 通道(setPermissionMode /
@@ -2114,7 +2114,7 @@ export function applySessionOptions(slot, options) { // export 仅为可单测
     // options.env 缺失时以 cleanChildEnv() 为底(与正常起进程同一个构造函数):SDK 的 env 是"整体替换",
     // 只写这两个键会让子进程丢掉 PATH / HOME 等;也不能用 process.env,那会带上宿主的 ANTHROPIC_* 等应剥掉的键。
     if (requiresToolSearchDisabled(options.mcpServers)) {
-      options.env = { ...(options.env || cleanChildEnv()), ENABLE_TOOL_SEARCH: 'false', MCP_CONNECTION_NONBLOCKING: 'false' };
+      options.env = { ...(options.env || cleanChildEnv({ workspaceCwd: slot?.cwd || null })), ENABLE_TOOL_SEARCH: 'false', MCP_CONNECTION_NONBLOCKING: 'false' };
     }
   }
   if (mergedAllowed?.length) options.allowedTools = mergeToolLists(options.allowedTools, mergedAllowed);
@@ -4241,7 +4241,7 @@ async function handleChatPostInner(req, res, contCtx) {
 
   // env:剥掉继承的 ANTHROPIC_* 路由/鉴权 + 宿主 CLAUDE_CODE_* 标识,provider 由
   // settings.json(或 OAuth 钥匙串)决定。SDK 的 env 选项是"整体替换",传剥好的全量。
-  const childEnv = cleanChildEnv();
+  const childEnv = cleanChildEnv({ workspaceCwd: workingDir });
 
   // ── #26 会话常驻复用:同会话上一回合的进程还挂着(idle)且配置键完全一致 → 新消息
   // 直接推进它的 input,免掉整套冷启动(bun 二进制 + settings + 全部 MCP server,实测
@@ -9120,7 +9120,7 @@ router.post('/chat/btw', async (req, res) => {
   }
   let proc;
   try {
-    proc = claudeSpawn(args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: cleanChildEnv() });
+    proc = claudeSpawn(args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: cleanChildEnv({ workspaceCwd: cwd }) });
     // r145 F9:CLI 先退出(没装好 / 秒崩 / 被杀)时,剩余 prompt 写进已关闭的管道 → stdin 以 'error' 事件抛 EPIPE
     // (异步,外面的 try 接不住),不监听就是未捕获异常。CLI 退了 close 照常收尾、回错误,这里吞掉即可。
     proc.stdin?.on('error', () => {});
@@ -9532,7 +9532,7 @@ router.get('/context/:sessionId', async (req, res) => {
   if (mcpjsonNoMcp) args.push('--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'); // 名单读不全:不起任何 MCP 服务器
   let proc;
   try {
-    proc = claudeSpawn(args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv(), shell: false });
+    proc = claudeSpawn(args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv({ workspaceCwd: cwd }), shell: false });
   } catch (e) {
     // r249b(接口 3.3):带拦截名单的临时设置文件写不出(Windows 经 cmd.exe 时由 claudeSpawn 落盘)→ 命令行没起,按拿不到回
     if (e?.code === 'CLI_SETTINGS_WRITE_FAILED') return res.json({ available: false, reason: 'SETTINGS_WRITE_FAILED' });

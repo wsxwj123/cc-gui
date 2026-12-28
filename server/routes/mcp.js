@@ -13,6 +13,7 @@ import { claudeCommand, winLivePathDirsAsync, resolveClaude, cliSupportsAddJsonS
 import { winCmdSpawnSpec, taskkillExePath } from '../utils/win-cmd.js';
 import { readRegularFileCapped } from '../utils/read-capped.js';
 import { detectUv, detectLocalProxy, probeTcp, isLoopbackProxyHost } from './version-check.js';
+import { resolveBundledTool } from '../utils/bundled-tools.js';
 import { searchRegistry, browseRegistry } from '../services/mcp-registry.js';
 import { assertWritable, isConfigGuardError, sendConfigGuardError } from '../utils/guarded-json.js';
 import { parsePluginList, isSafePluginName } from '../utils/plugin-list.js';
@@ -114,6 +115,10 @@ const _winCmdCache = makeTtlCache(30_000);
 
 async function resolveMcpCommandWin(command, env = process.env) {
   if (process.platform !== 'win32' || !command || /[\\/]/.test(command)) return null;
+  if (/^(uv|uvx)$/i.test(command)) {
+    const bundled = resolveBundledTool(command.toLowerCase(), { env });
+    if (bundled) return { file: bundled.path, viaCmd: false, viaCandidates: false, source: 'bundled' };
+  }
   const key = `${command}\0${String(env?.PATH ?? env?.Path ?? '')}`;
   const cached = _winCmdCache.get(key);
   if (cached !== undefined) return cached; // null 是合法缓存值("确实找不到"),与未缓存区分
@@ -1643,6 +1648,11 @@ async function rewriteUvCommandLine(commandLine) {
   const m = commandLine.match(/^(\s*)(uvx|uv)(\s|$)/i);
   if (!m) return commandLine;
   try {
+    const toolName = m[2].toLowerCase();
+    const bundled = resolveBundledTool(toolName);
+    if (bundled?.path) {
+      return `${m[1]}"${bundled.path}"${commandLine.slice(m[1].length + m[2].length)}`;
+    }
     const hit = await detectUv();
     if (!hit?.installed || !hit.path) return commandLine;
     let uvPath = hit.path;

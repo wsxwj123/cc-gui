@@ -14,6 +14,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { inferResourcesRoot as inferSharedResourcesRoot } from '../../utils/resources-root.js';
 import {
   APP_LIST,
   MACOS_CONTROL_MENU_SPEC,
@@ -527,12 +528,9 @@ function isAppNotFoundErr(err) {
 }
 
 export function inferResourcesRoot(moduleDir) {
-  if (typeof moduleDir !== 'string' || !moduleDir) return null;
-  const mUp = /^(.*?)[\\/]_up_[\\/]server[\\/]services[\\/]media[\\/]?$/.exec(moduleDir);
-  if (mUp) return mUp[1] || (moduleDir.startsWith('/') ? '/' : '');
-  const mDirect = /^(.*?[\\/]Contents[\\/]Resources)[\\/]server[\\/]services[\\/]media[\\/]?$/.exec(moduleDir);
-  if (mDirect) return mDirect[1];
-  return null;
+  return inferSharedResourcesRoot(moduleDir, ['server', 'services', 'media'], {
+    allowDirectContentsResources: true,
+  });
 }
 
 export function resolveDefaultHelperPath(opts = {}) {

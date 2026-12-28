@@ -135,7 +135,7 @@ async function runSideProcess({ sessionId, cwd, env, claudePath, signal, timeout
     resume: sessionId,
     enableFileCheckpointing: true,
     cwd,
-    env: { ...(env || cleanChildEnv()), ...PROBE_QUIET_ENV }, // 复制一份再加,不改调用方传入的对象
+    env: { ...(env || cleanChildEnv({ workspaceCwd: cwd })), ...PROBE_QUIET_ENV }, // 复制一份再加,不改调用方传入的对象
     ...(claudePath ? { pathToClaudeCodeExecutable: claudePath } : {}),
     // 有意不加载任何设置文件:不触发用户的钩子、插件与 MCP。续接进程只调用 rewindFiles,不发模型请求(E1:环境里没有鉴权变量也成功)。
     settingSources: [],

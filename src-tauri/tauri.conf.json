@@ -46,7 +46,8 @@
       "../client/dist",
       "../node_modules",
       "../package.json",
-      "../vendor/cua-driver"
+      "../vendor/cua-driver",
+      "../vendor/bundled-runtime"
     ],
     "macOS": {
       "files": {
