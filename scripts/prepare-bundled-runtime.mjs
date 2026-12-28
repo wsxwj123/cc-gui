@@ -400,7 +400,15 @@ async function fetchWithManualRedirects(startUrl) {
       continue;
     }
     if (!res.ok || !res.body) {
-      throw new Error(`HTTP ${res.status} (${currentUrl})`);
+      let safeTarget = (() => {
+        try {
+          const u = new URL(currentUrl);
+          return `${u.origin}${u.pathname}`;
+        } catch {
+          return currentUrl;
+        }
+      })();
+      throw new Error(`HTTP ${res.status} (${safeTarget})`);
     }
     return { res, finalUrl: currentUrl };
   }
@@ -444,7 +452,7 @@ async function downloadToFileWithLimit(url, destPath, maxBytes, expectedSha256) 
     return destPath;
   } catch (err) {
     try { fs.rmSync(partPath, { force: true }); } catch {}
-    try { fs.rmSync(destPath, { force: true }); } catch {}
+    // F5: 仅删除本次未落盘替换的临时 partPath，严禁删除可能已存在的完好缓存 destPath。
     if (!hadDestDir) {
       try {
         if (fs.existsSync(destDir) && fs.readdirSync(destDir).length === 0) fs.rmdirSync(destDir);
@@ -743,24 +751,34 @@ function parseTarOctal(buf) {
   return n;
 }
 
-function parsePaxRecords(dataBuf) {
-  const text = dataBuf.toString('utf8');
+// F3: 纯 Buffer UTF-8 字节偏移解析 PAX 扩展头（避免多字节字符按 UTF-16 长度错位）
+export function parsePaxRecords(dataBuf) {
+  const buf = Buffer.isBuffer(dataBuf) ? dataBuf : Buffer.from(dataBuf);
   const out = {};
   let pos = 0;
-  while (pos < text.length) {
-    const sp = text.indexOf(' ', pos);
+  while (pos < buf.length) {
+    const sp = buf.indexOf(0x20, pos); // ' '
     if (sp < 0) break;
-    const len = Number(text.slice(pos, sp));
-    if (!Number.isInteger(len) || len <= 0) break;
-    const rec = text.slice(sp + 1, pos + len).replace(/\n$/, '');
-    const eq = rec.indexOf('=');
-    if (eq > 0) out[rec.slice(0, eq)] = rec.slice(eq + 1);
+    const lenStr = buf.subarray(pos, sp).toString('ascii');
+    const len = Number(lenStr);
+    if (!Number.isInteger(len) || len <= 0 || pos + len > buf.length) {
+      throw new FatalContractError(`PAX 记录长度非法或越界: ${lenStr}`);
+    }
+    let recEnd = pos + len;
+    if (recEnd > sp + 1 && buf[recEnd - 1] === 0x0a) recEnd -= 1; // 去末尾 '\n'
+    const rec = buf.subarray(sp + 1, recEnd);
+    const eq = rec.indexOf(0x3d); // '='
+    if (eq > 0) {
+      const k = rec.subarray(0, eq).toString('utf8');
+      const v = rec.subarray(eq + 1).toString('utf8');
+      if (!FORBIDDEN_JSON_KEYS.has(k)) out[k] = v;
+    }
     pos += len;
   }
   return out;
 }
 
-function extractTarBufferSafely(tarStream, destDir, tool) {
+export function extractTarBufferSafely(tarStream, destDir, tool) {
   return new Promise((resolve, reject) => {
     const validator = createArchiveValidator(tool);
     const pendingEntries = []; // { normPath, mode, kind, linkname, size }
@@ -774,17 +792,21 @@ function extractTarBufferSafely(tarStream, destDir, tool) {
     let nextPax = {};
     let gnuLongName = null;
     let gnuLongLink = null;
-    let currentWriteStream = null;
+    let currentWriteFd = null;
     let totalExtracted = 0;
     let failed = false;
+
+    const closeCurrentFd = () => {
+      if (typeof currentWriteFd === 'number') {
+        try { fs.closeSync(currentWriteFd); } catch {}
+        currentWriteFd = null;
+      }
+    };
 
     const abortWith = (err) => {
       if (failed) return;
       failed = true;
-      if (currentWriteStream) {
-        try { currentWriteStream.destroy(); } catch {}
-        currentWriteStream = null;
-      }
+      closeCurrentFd();
       try { tarStream.destroy(); } catch {}
       reject(err);
     };
@@ -792,6 +814,10 @@ function extractTarBufferSafely(tarStream, destDir, tool) {
     const finishSuccess = () => {
       if (failed) return;
       try {
+        closeCurrentFd();
+        if (state !== 'done' && !(state === 'header' && buf.length === 0)) {
+          throw new FatalContractError(`TAR 归档截断或不完整 (state=${state}, remaining=${remaining}, buf=${buf.length})`);
+        }
         validator.validateSymlinkTargets();
         // 全部路径、碰撞、符号链验证通过后，再创建符号链与硬链接
         for (const s of validator.symlinks) {
@@ -817,7 +843,7 @@ function extractTarBufferSafely(tarStream, destDir, tool) {
           if (buf.length < 512) return;
           const hdr = buf.subarray(0, 512);
           buf = buf.subarray(512);
-          // 两个全零块表示 EOF
+          // 全零块表示 EOF
           if (hdr.every((b) => b === 0)) {
             state = 'done';
             continue;
@@ -828,19 +854,19 @@ function extractTarBufferSafely(tarStream, destDir, tool) {
           const baseName = (magic.startsWith('ustar') && prefixField) ? `${prefixField}/${rawNameField}` : rawNameField;
           const rawLinkField = hdr.subarray(157, 257).toString('utf8').replace(/\0.*$/, '');
           const mode = parseTarOctal(hdr.subarray(100, 108)) & 0o777;
-          const size = parseTarOctal(hdr.subarray(124, 136));
+          const hdrSize = parseTarOctal(hdr.subarray(124, 136));
           const typeflag = String.fromCharCode(hdr[156]);
-          const dataPad = (512 - (size % 512)) % 512;
+          const hdrPad = (512 - (hdrSize % 512)) % 512;
 
           if (typeflag === 'x' || typeflag === 'g' || typeflag === 'L' || typeflag === 'K') {
-            if (size > 1024 * 1024) {
-              abortWith(new FatalContractError(`TAR 扩展元数据块过大: ${size}`));
+            if (hdrSize > 1024 * 1024) {
+              abortWith(new FatalContractError(`TAR 扩展元数据块过大: ${hdrSize}`));
               return;
             }
             metaType = typeflag;
             metaChunks = [];
-            remaining = size;
-            pad = dataPad;
+            remaining = hdrSize;
+            pad = hdrPad;
             state = 'meta';
             continue;
           }
@@ -855,6 +881,18 @@ function extractTarBufferSafely(tarStream, destDir, tool) {
             abortWith(new FatalContractError('归档包含禁止的 Unix socket'));
             return;
           }
+
+          // F3: 解析 pax.size 覆盖 ustar 头 size
+          let size = hdrSize;
+          if (pax.size !== undefined) {
+            const pSize = Number(pax.size);
+            if (!Number.isSafeInteger(pSize) || pSize < 0) {
+              abortWith(new FatalContractError(`PAX size 字段非法: ${pax.size}`));
+              return;
+            }
+            size = pSize;
+          }
+          const dataPad = (512 - (size % 512)) % 512;
 
           const fullName = pax.path ?? gnuLongName ?? baseName;
           const fullLink = pax.linkpath ?? gnuLongLink ?? rawLinkField;
@@ -888,7 +926,7 @@ function extractTarBufferSafely(tarStream, destDir, tool) {
             const normPath = validator.registerEntry(fullName, 'file');
             const fullPath = path.join(destDir, ...normPath.split('/'));
             fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-            currentWriteStream = fs.openSync(fullPath, 'w', mode || 0o644);
+            currentWriteFd = fs.openSync(fullPath, 'w', mode || 0o644);
             pendingEntries.push({ normPath, kind: 'file', mode: mode || 0o644, size });
             remaining = size;
             pad = dataPad;
@@ -934,18 +972,14 @@ function extractTarBufferSafely(tarStream, destDir, tool) {
             remaining -= take;
             totalExtracted += slice.length;
             if (totalExtracted > tool.maxExtractedBytes) {
-              fs.closeSync(currentWriteStream);
-              currentWriteStream = null;
+              closeCurrentFd();
               abortWith(new FatalContractError(`归档解压实际字节超出 maxExtractedBytes 上限 (${totalExtracted} > ${tool.maxExtractedBytes})`));
               return;
             }
-            fs.writeSync(currentWriteStream, slice);
+            fs.writeSync(currentWriteFd, slice);
             continue;
           }
-          if (currentWriteStream !== null) {
-            fs.closeSync(currentWriteStream);
-            currentWriteStream = null;
-          }
+          closeCurrentFd();
           if (pad > 0) {
             const take = Math.min(pad, buf.length);
             if (take === 0) return;
@@ -988,10 +1022,7 @@ function extractTarBufferSafely(tarStream, destDir, tool) {
       if (failed) return;
       try {
         processAvailable();
-        if (currentWriteStream !== null) {
-          fs.closeSync(currentWriteStream);
-          currentWriteStream = null;
-        }
+        closeCurrentFd();
         finishSuccess();
       } catch (err) {
         abortWith(err);
@@ -1008,62 +1039,45 @@ async function extractTarGz(archivePath, destDir, tool) {
   return extractTarBufferSafely(gunzip, destDir, tool);
 }
 
+// F2: 仅信任受控目录下的 xz 实链，或通过 /usr/bin/tar 流式转出无压缩 PAX 流统一走 extractTarBufferSafely
+function findTrustedXz() {
+  const allowedRealPrefixes = ['/usr/bin/', '/opt/homebrew/Cellar/', '/usr/local/Cellar/'];
+  for (const cand of ['/usr/bin/xz', '/opt/homebrew/bin/xz', '/usr/local/bin/xz']) {
+    try {
+      const real = fs.realpathSync(cand);
+      if (!allowedRealPrefixes.some((p) => real.startsWith(p))) continue;
+      assertNoSymlinkChain(real, 'xz 解压工具');
+      const st = fs.lstatSync(real);
+      if (st.isFile() && !st.isSymbolicLink()) return real;
+    } catch {}
+  }
+  return null;
+}
+
 async function extractTarXz(archivePath, destDir, tool) {
-  const tarBin = fs.existsSync('/usr/bin/tar') ? '/usr/bin/tar' : null;
-  if (!tarBin) throw new FatalContractError('缺少系统受信任 /usr/bin/tar，无法解压 .tar.xz');
-  // 用 /usr/bin/tar -xJOf 流式转 raw tar 交由同一安全解析器校验? 改为用 xz -dc 若在受信任路径，否则 -tJvf + 实时监控目录
-  const xzCandidates = ['/usr/bin/xz', '/opt/homebrew/bin/xz', '/usr/local/bin/xz'];
-  const xzBin = xzCandidates.find((p) => {
-    try {
-      const st = fs.lstatSync(p);
-      return st.isFile() && !st.isSymbolicLink();
-    } catch { return false; }
-  });
-  if (xzBin) {
-    const child = spawn(xzBin, ['-dc', archivePath], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let stderr = '';
-    child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
-    try {
-      const res = await extractTarBufferSafely(child.stdout, destDir, tool);
-      const exitCode = await new Promise((r) => child.once('close', r));
-      if (exitCode !== 0) throw new FatalContractError(`xz 解压失败 (exit=${exitCode}): ${stderr.trim()}`);
-      return res;
-    } catch (err) {
-      try { child.kill('SIGKILL'); } catch {}
-      throw err;
+  const xzBin = findTrustedXz();
+  let cmd = xzBin;
+  let args = ['-dc', archivePath];
+  if (!cmd) {
+    const tarBin = fs.existsSync('/usr/bin/tar') ? '/usr/bin/tar' : null;
+    if (!tarBin) throw new FatalContractError('缺少系统受信任 xz 或 /usr/bin/tar，无法流式解压 .tar.xz');
+    // bsdtar 只读流式转出未压缩 PAX 流，统一喂入 extractTarBufferSafely 做全套头校验与实时字节止损
+    cmd = tarBin;
+    args = ['-cf', '-', '--format', 'pax', `@${archivePath}`];
+  }
+  const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+  try {
+    const res = await extractTarBufferSafely(child.stdout, destDir, tool);
+    const exitCode = await new Promise((r) => child.once('close', r));
+    if (exitCode !== 0) {
+      throw new FatalContractError(`.tar.xz 流式解压失败 (exit=${exitCode}): ${stderr.trim()}`);
     }
-  }
-  // 兜底：bsdtar -xJf（先 -tJvf 严格预检）
-  const listRes = spawnSync(tarBin, ['-tJvf', archivePath], { encoding: 'utf8', timeout: EXTRACT_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 });
-  if (listRes.error || listRes.status !== 0) {
-    throw new FatalContractError(`tar.xz 预检失败: ${listRes.error?.message || listRes.stderr}`);
-  }
-  const validator = createArchiveValidator(tool);
-  for (const line of listRes.stdout.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const typeChar = line[0];
-    if (typeChar === 'c' || typeChar === 'b' || typeChar === 'p' || typeChar === 's' || typeChar === 'S') {
-      throw new FatalContractError(`tar.xz 含禁止的特殊文件 (${typeChar}): ${line}`);
-    }
-    if (line.includes(' link to ')) {
-      throw new FatalContractError(`tar.xz 含默认禁止的硬链接: ${line}`);
-    }
-    const parts = line.split(/\s+/);
-    const arrowIdx = parts.indexOf('->');
-    const name = arrowIdx > 0 ? parts.slice(8, arrowIdx).join(' ') : parts.slice(8).join(' ');
-    const linkTarget = arrowIdx > 0 ? parts.slice(arrowIdx + 1).join(' ') : '';
-    if (typeChar === 'l') validator.registerEntry(name, 'symlink', linkTarget);
-    else if (typeChar === 'd') validator.registerEntry(name, 'dir');
-    else validator.registerEntry(name, 'file');
-  }
-  validator.validateSymlinkTargets();
-  const extractRes = spawnSync(tarBin, ['-xJf', archivePath, '-C', destDir], { encoding: 'utf8', timeout: EXTRACT_TIMEOUT_MS });
-  if (extractRes.error || extractRes.status !== 0) {
-    throw new FatalContractError(`tar.xz 解压失败: ${extractRes.error?.message || extractRes.stderr}`);
-  }
-  const totalBytes = sumDirBytes(destDir);
-  if (totalBytes > tool.maxExtractedBytes) {
-    throw new FatalContractError(`tar.xz 解压总字节超出 maxExtractedBytes 上限 (${totalBytes} > ${tool.maxExtractedBytes})`);
+    return res;
+  } catch (err) {
+    try { child.kill('SIGKILL'); } catch {}
+    throw err;
   }
 }
 
@@ -1076,14 +1090,21 @@ function readZipCentralDirectory(fd, fileSize) {
   let eocdOffset = -1;
   for (let i = tailLen - 22; i >= 0; i -= 1) {
     if (tail.readUInt32LE(i) === 0x06054b50) {
-      eocdOffset = i;
-      break;
+      const commentLen = tail.readUInt16LE(i + 20);
+      if (i + 22 + commentLen === tailLen) {
+        eocdOffset = i;
+        break;
+      }
     }
   }
-  if (eocdOffset < 0) throw new FatalContractError('ZIP 归档缺少中央目录结束记录 (EOCD)');
+  if (eocdOffset < 0) throw new FatalContractError('ZIP 归档缺少合法尾对齐的中央目录结束记录 (EOCD)');
   const totalEntries = tail.readUInt16LE(eocdOffset + 10);
   const cdSize = tail.readUInt32LE(eocdOffset + 12);
   const cdOffset = tail.readUInt32LE(eocdOffset + 16);
+  // F3: 拒绝 ZIP64 哨兵值
+  if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new FatalContractError('不支持 ZIP64 哨兵值归档');
+  }
   if (cdOffset + cdSize > fileSize) throw new FatalContractError('ZIP 中央目录边界非法');
 
   const cd = Buffer.alloc(cdSize);
@@ -1097,11 +1118,15 @@ function readZipCentralDirectory(fd, fileSize) {
     const flags = cd.readUInt16LE(pos + 8);
     const method = cd.readUInt16LE(pos + 10);
     const compSize = cd.readUInt32LE(pos + 20);
+    const uncompSize = cd.readUInt32LE(pos + 24);
     const nameLen = cd.readUInt16LE(pos + 28);
     const extraLen = cd.readUInt16LE(pos + 30);
     const commentLen = cd.readUInt16LE(pos + 32);
     const extAttr = cd.readUInt32LE(pos + 38);
     const localOffset = cd.readUInt32LE(pos + 42);
+    if (compSize === 0xffffffff || uncompSize === 0xffffffff || localOffset === 0xffffffff) {
+      throw new FatalContractError('ZIP 条目含不支持的 ZIP64 哨兵值');
+    }
     const rawName = cd.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
     entries.push({ flags, method, compSize, extAttr, localOffset, rawName });
     pos += 46 + nameLen + extraLen + commentLen;
@@ -1109,7 +1134,7 @@ function readZipCentralDirectory(fd, fileSize) {
   return entries;
 }
 
-async function extractZipSafely(archivePath, destDir, tool) {
+export async function extractZipSafely(archivePath, destDir, tool) {
   const st = fs.statSync(archivePath);
   const fd = fs.openSync(archivePath, 'r');
   try {
@@ -1133,14 +1158,21 @@ async function extractZipSafely(archivePath, destDir, tool) {
       if (unixType !== 0 && unixType !== 0o100000 && unixType !== 0o040000) {
         throw new FatalContractError(`ZIP 条目包含非法 Unix 特殊文件位 (0o${unixType.toString(8)}): ${e.rawName}`);
       }
-      const isDir = e.rawName.endsWith('/') || e.rawName.endsWith('\\') || unixType === 0o040000;
+      // F3: 同时识别 Windows 目录属性位 0x0010
+      const isWinDir = (e.extAttr & 0x0010) !== 0;
+      const isDir = e.rawName.endsWith('/') || e.rawName.endsWith('\\') || unixType === 0o040000 || isWinDir;
       const normPath = validator.registerEntry(e.rawName, isDir ? 'dir' : 'file');
       const targetPath = path.join(destDir, ...normPath.split('/'));
+      // 提取前复核目标父目录链无符号链/重解析点
+      assertNoSymlinkChain(path.dirname(targetPath), 'ZIP 解压父目录');
       if (isDir) {
         fs.mkdirSync(targetPath, { recursive: true });
         continue;
       }
 
+      if (e.localOffset + 30 > st.size) {
+        throw new FatalContractError(`ZIP Local File Header 偏移越界: ${e.rawName}`);
+      }
       const lfh = Buffer.alloc(30);
       fs.readSync(fd, lfh, 0, 30, e.localOffset);
       if (lfh.readUInt32LE(0) !== 0x04034b50) {
@@ -1156,6 +1188,11 @@ async function extractZipSafely(archivePath, destDir, tool) {
 
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
       const unixMode = ((e.extAttr >>> 16) & 0o777) || 0o644;
+      // F3: 空文件不提前创建未关闭的 inStream，避免 fd 泄露
+      if (e.compSize === 0 && e.method === 0) {
+        fs.writeFileSync(targetPath, Buffer.alloc(0), { mode: unixMode });
+        continue;
+      }
       const inStream = fs.createReadStream(archivePath, { start: dataStart, end: Math.max(dataStart, dataEnd - 1) });
       const counter = new Transform({
         transform(chunk, _enc, cb) {
@@ -1168,10 +1205,7 @@ async function extractZipSafely(archivePath, destDir, tool) {
         },
       });
       const outStream = fs.createWriteStream(targetPath, { mode: unixMode });
-      if (e.compSize === 0 && e.method === 0) {
-        outStream.end();
-        await new Promise((r) => outStream.once('finish', r));
-      } else if (e.method === 0) {
+      if (e.method === 0) {
         await pipeline(inStream, counter, outStream);
       } else {
         const inflate = zlib.createInflateRaw();
@@ -1194,6 +1228,7 @@ function findTrustedSevenZip() {
     : [];
   for (const p of candidates) {
     try {
+      assertNoSymlinkChain(p, '7z 解压工具');
       const st = fs.lstatSync(p);
       if (st.isFile() && !st.isSymbolicLink()) return p;
     } catch {}
@@ -1221,23 +1256,21 @@ function extract7zSfxSafely(archivePath, destDir, tool) {
     throw new FatalContractError(`7z 预检失败: ${listRes.error?.message || listRes.stderr}`);
   }
   const validator = createArchiveValidator(tool);
-  const blocks = listRes.stdout.split(/\r?\n\r?\n/);
-  let inEntries = false;
+  // M5: 仅解析分隔线 ---------- 之后的条目块
+  const sepIdx = listRes.stdout.indexOf('----------');
+  const bodyAfterSep = sepIdx >= 0 ? listRes.stdout.slice(sepIdx + 10) : '';
+  const blocks = bodyAfterSep.split(/\r?\n\r?\n/);
   let declaredTotal = 0;
   for (const block of blocks) {
-    if (block.includes('----------')) {
-      inEntries = true;
-      const idx = block.indexOf('----------');
-      const tail = block.slice(idx + 10).trim();
-      if (!tail) continue;
-    }
-    if (!inEntries) continue;
     const fields = {};
     for (const line of block.split(/\r?\n/)) {
       const eq = line.indexOf(' = ');
       if (eq > 0) fields[line.slice(0, eq).trim()] = line.slice(eq + 3);
     }
     if (!fields.Path) continue;
+    if (fields.Encrypted === '+') {
+      throw new FatalContractError(`7z 条目禁止加密: ${fields.Path}`);
+    }
     if (fields['Alternate Stream'] && fields['Alternate Stream'] !== '-') {
       throw new FatalContractError(`7z 条目含 NTFS 备用数据流 (ADS): ${fields.Path}`);
     }
@@ -1247,6 +1280,10 @@ function extract7zSfxSafely(archivePath, destDir, tool) {
     }
     if (fields['Hard Link']) {
       validator.registerEntry(fields.Path, 'hardlink', fields['Hard Link']);
+      // 递增 entryCount（hardlink 也计入条目预算）
+      if (validator.hardlinks.length > tool.maxEntries) {
+        throw new FatalContractError(`7z 硬链接条目超出 maxEntries 上限`);
+      }
       continue;
     }
     const isDir = attrs.startsWith('D') || fields.Folder === '+';
@@ -1271,12 +1308,29 @@ function extract7zSfxSafely(archivePath, destDir, tool) {
   if (extRes.error || extRes.status !== 0) {
     throw new FatalContractError(`7z 解压失败: ${extRes.error?.message || extRes.stderr}`);
   }
+  // 解压后硬链接白名单转实体拷贝并复核无越界符号链
+  for (const h of validator.hardlinks) {
+    const dst = path.join(destDir, ...h.normPath.split('/'));
+    const src = path.join(destDir, ...h.linkname.split('/'));
+    if (fs.existsSync(src)) {
+      fs.rmSync(dst, { force: true });
+      fs.copyFileSync(src, dst);
+    }
+  }
+  checkNoEscapingSymlinks(destDir, fs.realpathSync(destDir));
   const actualTotal = sumDirBytes(destDir);
   if (actualTotal > tool.maxExtractedBytes) {
     throw new FatalContractError(`7z 解压实际总字节超出 maxExtractedBytes 上限 (${actualTotal} > ${tool.maxExtractedBytes})`);
   }
-  if (!fs.existsSync(path.join(destDir, 'cmd', 'git.exe')) || !fs.existsSync(path.join(destDir, 'bin', 'bash.exe'))) {
-    throw new FatalContractError('PortableGit 归档缺少必需的 cmd/git.exe 或 bin/bash.exe');
+  for (const reqRel of [['cmd', 'git.exe'], ['bin', 'bash.exe']]) {
+    const p = path.join(destDir, ...reqRel);
+    let lst;
+    try { lst = fs.lstatSync(p); } catch {
+      throw new FatalContractError(`PortableGit 归档缺少必需文件: ${reqRel.join('/')}`);
+    }
+    if (!lst.isFile() || lst.isSymbolicLink()) {
+      throw new FatalContractError(`PortableGit 必需文件必须是普通文件且非符号链: ${reqRel.join('/')}`);
+    }
   }
 }
 
@@ -1335,9 +1389,26 @@ function detectBinaryArch(filePath) {
   }
 }
 
-function verifyBinaryArch(filePath, targetPlatform, targetArch, emulated) {
+export function verifyBinaryArch(filePath, targetPlatform, targetArch, emulated, {
+  archiveType = 'tar.gz',
+  relPath = '',
+} = {}) {
   const info = detectBinaryArch(filePath);
-  if (info.kind === 'script' || info.kind === 'other' || info.kind === 'unknown') return info;
+  // F6: raw 原生二进制严格要求 Mach-O/PE 且架构匹配；other/unknown（ELF/HTML/垃圾文件）一律硬拒
+  if (archiveType === 'raw') {
+    if (info.kind !== 'macho' && info.kind !== 'pe') {
+      throw new FatalContractError(`raw 原生二进制魔数非法 (${info.kind}): ${filePath}`);
+    }
+  } else if (info.kind === 'script') {
+    return info;
+  } else if (info.kind === 'other' || info.kind === 'unknown') {
+    // 仅允许非 raw 归档中的 .cmd / .js 合法无 NUL 文本入口脚本
+    if (/\.(cmd|js)$/i.test(relPath || filePath)) {
+      const sample = fs.readFileSync(filePath).subarray(0, 4096);
+      if (!sample.includes(0x00)) return { kind: 'text-script' };
+    }
+    throw new FatalContractError(`二进制魔数未知或不受支持 (${info.kind}): ${filePath}`);
+  }
   if (targetPlatform === 'darwin') {
     if (info.kind !== 'macho') {
       throw new FatalContractError(`目标为 ${targetPlatform}-${targetArch} 但文件不是 Mach-O: ${filePath}`);
@@ -1349,7 +1420,11 @@ function verifyBinaryArch(filePath, targetPlatform, targetArch, emulated) {
     if (info.kind !== 'pe') {
       throw new FatalContractError(`目标为 ${targetPlatform}-${targetArch} 但文件不是 PE: ${filePath}`);
     }
-    if (!emulated && info.arch !== targetArch) {
+    if (emulated) {
+      if (!(targetArch === 'arm64' && (info.arch === 'x64' || info.arch === 'arm64'))) {
+        throw new FatalContractError(`PE 模拟运行仅允许 win32-arm64 加载 x64/arm64 二进制，实际 ${targetArch}/${info.arch}`);
+      }
+    } else if (info.arch !== targetArch) {
       throw new FatalContractError(`PE 架构不匹配: 期望 ${targetArch}，实际 ${info.arch} (${filePath})`);
     }
   }
@@ -1392,6 +1467,15 @@ function integrateExtractedTool(extractedDir, stageDir, tool, targetPlatform) {
   if (layout && layout.mode === 'git') {
     const dst = path.join(stageDir, 'git');
     copyTree(extractedDir, dst);
+    // M6: 提取 PortableGit 内自带 LICENSE.txt 与 MSYS2 版权/版本声明
+    const licDst = path.join(stageDir, 'licenses');
+    fs.mkdirSync(licDst, { recursive: true });
+    for (const rel of ['LICENSE.txt', 'etc/package-versions.txt', 'ReleaseNotes.html']) {
+      const src = path.join(dst, ...rel.split('/'));
+      if (fs.existsSync(src) && fs.lstatSync(src).isFile()) {
+        fs.copyFileSync(src, path.join(licDst, `git-${path.basename(rel)}`));
+      }
+    }
     return;
   }
 
@@ -1430,6 +1514,18 @@ function integrateExtractedTool(extractedDir, stageDir, tool, targetPlatform) {
       fs.mkdirSync(path.join(stageDir, 'licenses'), { recursive: true });
       fs.copyFileSync(src, path.join(stageDir, 'licenses', `${tool.name}-${path.basename(lfile)}`));
     }
+    if (tool.name === 'cloudflared') {
+      const licDst = path.join(stageDir, 'licenses');
+      fs.mkdirSync(licDst, { recursive: true });
+      const noticePath = path.join(licDst, 'cloudflared-APACHE-2.0-NOTICE.txt');
+      if (!fs.existsSync(noticePath)) {
+        fs.writeFileSync(
+          noticePath,
+          `cloudflared ${tool.version}\nLicensed under the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0).\nCopyright Cloudflare, Inc.\n`,
+          'utf8',
+        );
+      }
+    }
     return;
   }
 
@@ -1452,7 +1548,11 @@ function signMacBinaries(stageDir, targetPlatform, signedMode) {
     if (archInfo.kind !== 'macho') continue;
 
     const args = ['--force', '--options', 'runtime'];
-    if (name === 'node' && fs.existsSync(ENTITLEMENTS_NODE_PLIST)) {
+    if (name === 'node') {
+      // M7: macOS 签 node 时 entitlements-node.plist 缺失直接硬失败，绝不静默跳过
+      if (!fs.existsSync(ENTITLEMENTS_NODE_PLIST)) {
+        throw new FatalContractError(`缺少必需的 Node entitlements 文件: ${ENTITLEMENTS_NODE_PLIST}`);
+      }
       args.push('--entitlements', ENTITLEMENTS_NODE_PLIST);
     }
     if (isDeveloperId) args.push('--timestamp');
@@ -1478,27 +1578,73 @@ function runPostSignSmokeTests(stageDir, tools, target) {
     NO_UPDATE_NOTIFIER: '1',
     DISABLE_AUTOUPDATER: '1',
   };
+  // M7: 遍历每个工具的全部可执行 bin/ 入口（涵盖 uv、uvx、rg、cloudflared、node 等）
   for (const tool of Object.values(tools)) {
-    const entry = tool.requiredFiles.find((f) => f.startsWith('bin/') && !f.endsWith('.cmd') && !f.endsWith('.js'));
-    if (!entry) continue;
-    const full = path.join(stageDir, ...entry.split('/'));
-    if (!fs.existsSync(full)) continue;
-    const res = spawnSync(full, ['--version'], { encoding: 'utf8', timeout: 10_000, env, windowsHide: true });
-    if (res.error || res.status !== 0) {
-      throw new FatalContractError(`签后烟测失败 (${entry} --version, exit=${res.status}): ${res.error?.message || res.stderr}`);
+    const entries = tool.requiredFiles.filter((f) => f.startsWith('bin/') && !f.endsWith('.cmd') && !f.endsWith('.js'));
+    for (const entry of entries) {
+      const full = path.join(stageDir, ...entry.split('/'));
+      if (!fs.existsSync(full)) continue;
+      const res = spawnSync(full, ['--version'], { encoding: 'utf8', timeout: 10_000, env, windowsHide: true });
+      if (res.error || res.status !== 0) {
+        throw new FatalContractError(`签后烟测失败 (${entry} --version, exit=${res.status}): ${res.error?.message || res.stderr}`);
+      }
     }
   }
 }
 
-function collectManagedFiles(stageDir, tools) {
+function isAllowedNpmRelativeSymlink(stageReal, relPath, fullPath, targetPlatform) {
+  if (targetPlatform === 'win32') return null;
+  if (relPath !== 'bin/npm' && relPath !== 'bin/npx') return null;
+  const linkRaw = fs.readlinkSync(fullPath);
+  if (!linkRaw || path.isAbsolute(linkRaw) || CTRL_CHAR_RE.test(linkRaw)) {
+    throw new FatalContractError(`npm/npx 符号链必须为相对路径: ${relPath} -> ${linkRaw}`);
+  }
+  const npmBinReal = fs.realpathSync(path.join(stageReal, 'lib', 'node_modules', 'npm', 'bin'));
+  const targetReal = fs.realpathSync(fullPath);
+  const relToNpmBin = path.relative(npmBinReal, targetReal);
+  const relToStage = path.relative(stageReal, targetReal);
+  if (!relToNpmBin || relToNpmBin.startsWith('..') || path.isAbsolute(relToNpmBin) || relToStage.startsWith('..') || path.isAbsolute(relToStage)) {
+    throw new FatalContractError(`npm/npx 符号链越界逃逸: ${relPath} -> ${targetReal}`);
+  }
+  const targetSt = fs.lstatSync(targetReal);
+  if (!targetSt.isFile() || (targetSt.mode & 0o111) === 0) {
+    throw new FatalContractError(`npm/npx 符号链目标必须为可执行普通文件: ${relPath} -> ${targetReal}`);
+  }
+  return { name: path.basename(targetReal), size: targetSt.size, sha256: sha256File(targetReal) };
+}
+
+function writeThirdPartyNotices(stageDir, tools) {
+  const licDir = path.join(stageDir, 'licenses');
+  fs.mkdirSync(licDir, { recursive: true });
+  const lines = [
+    '# Third-Party Runtime Notices',
+    '',
+    'This bundle includes the following third-party runtime components:',
+    '',
+  ];
+  for (const tool of Object.values(tools)) {
+    lines.push(`## ${tool.name} ${tool.version}`);
+    lines.push(`- License: ${tool.license}`);
+    if (tool.emulated) lines.push('- Architecture: emulated (amd64 on arm64)');
+    if (tool.sourceUrl) lines.push(`- Source URL: ${tool.sourceUrl}`);
+    if (tool.writtenOffer) lines.push(`- Written Source Offer: ${tool.writtenOffer}`);
+    lines.push('');
+  }
+  fs.writeFileSync(path.join(licDir, 'THIRD_PARTY_RUNTIME_NOTICES.md'), lines.join('\n'), 'utf8');
+}
+
+export function collectManagedFiles(stageDir, tools, targetPlatform = process.platform) {
+  const stageReal = fs.realpathSync(stageDir);
   const managedPaths = new Set();
+  const npmEntries = {};
+
   for (const tool of Object.values(tools)) {
     for (const rf of tool.requiredFiles) {
       if (rf.includes('node_modules/npm/')) continue;
       managedPaths.add(rf);
     }
   }
-  const licDir = path.join(stageDir, 'licenses');
+  const licDir = path.join(stageReal, 'licenses');
   if (fs.existsSync(licDir) && !fs.lstatSync(licDir).isSymbolicLink()) {
     for (const n of fs.readdirSync(licDir)) {
       const full = path.join(licDir, n);
@@ -1512,13 +1658,23 @@ function collectManagedFiles(stageDir, tools) {
   const files = [];
   for (const rel of [...managedPaths].sort()) {
     if (!isSafeRelativePath(rel) || rel.includes('node_modules/npm/')) continue;
-    const full = path.join(stageDir, ...rel.split('/'));
+    const full = path.join(stageReal, ...rel.split('/'));
     const lst = fs.lstatSync(full);
-    if (lst.isSymbolicLink() || !lst.isFile()) {
+    if (lst.isSymbolicLink()) {
+      // F1: macOS/Linux 官方 Node 包 bin/npm、bin/npx 为指向 ../lib/node_modules/npm/bin/ 的包内相对软链；
+      // 校验实体目标安全并记录哈希至 manifest.tools.node.npmEntries，不写入 manifest.files（保持不含 node_modules/npm/ 契约）。
+      const npmMeta = isAllowedNpmRelativeSymlink(stageReal, rel, full, targetPlatform);
+      if (npmMeta) {
+        npmEntries[path.basename(rel)] = npmMeta;
+        continue;
+      }
       throw new FatalContractError(`受管文件必须是普通文件且非符号链: ${rel}`);
     }
+    if (!lst.isFile()) {
+      throw new FatalContractError(`受管文件必须是普通文件: ${rel}`);
+    }
     const executable = rel.startsWith('bin/') || rel.endsWith('.exe');
-    if (process.platform !== 'win32' && executable && (lst.mode & 0o111) === 0 && !rel.endsWith('.js')) {
+    if (process.platform !== 'win32' && targetPlatform !== 'win32' && executable && (lst.mode & 0o111) === 0 && !rel.endsWith('.js')) {
       throw new FatalContractError(`可执行入口缺少执行权限位: ${rel}`);
     }
     files.push({
@@ -1528,20 +1684,31 @@ function collectManagedFiles(stageDir, tools) {
       executable: executable && !rel.endsWith('.js'),
     });
   }
-  return files;
+  return { files, npmEntries };
 }
 
-function buildManifest(stageDir, target, tools, signatureMode) {
+function computeLockTargetSha256(tools) {
+  const ordered = {};
+  for (const k of Object.keys(tools).sort()) ordered[k] = tools[k];
+  return sha256Buffer(Buffer.from(JSON.stringify(ordered), 'utf8'));
+}
+
+function buildManifest(stageDir, target, tools, signatureMode, targetPlatform) {
+  const { files, npmEntries } = collectManagedFiles(stageDir, tools, targetPlatform);
   const manifestTools = {};
   let npmVersion = null;
   for (const tool of Object.values(tools)) {
     const entry = tool.requiredFiles.find((f) => f.startsWith('bin/') || f.startsWith('git/cmd/')) || tool.requiredFiles[0] || null;
-    manifestTools[tool.name] = {
+    const tObj = {
       version: tool.version,
       license: tool.license,
       emulated: tool.emulated,
       entry,
     };
+    if (tool.name === 'node' && Object.keys(npmEntries).length > 0) {
+      tObj.npmEntries = npmEntries;
+    }
+    manifestTools[tool.name] = tObj;
     if (tool.npmVersion) npmVersion = tool.npmVersion;
   }
   return {
@@ -1549,9 +1716,10 @@ function buildManifest(stageDir, target, tools, signatureMode) {
     target,
     generatedAt: new Date().toISOString(),
     signatureMode,
+    lockTargetSha256: computeLockTargetSha256(tools),
     ...(npmVersion ? { npmVersion } : {}),
     tools: manifestTools,
-    files: collectManagedFiles(stageDir, tools),
+    files,
   };
 }
 
@@ -1588,7 +1756,7 @@ function verifyOnly(opts) {
   const outReal = fs.realpathSync(opts.outDir);
 
   const entries = fs.readdirSync(opts.outDir);
-  if (entries.some((n) => n === '.partial' || /partial/i.test(n))) {
+  if (entries.includes('.partial')) {
     throw new FatalContractError(`输出目录包含部分产物标记 (.partial)，禁止通过 --verify-only`);
   }
 
@@ -1619,8 +1787,23 @@ function verifyOnly(opts) {
   if (!ALLOWED_SIGNATURE_MODES.has(manifest.signatureMode)) {
     throw new FatalContractError(`清单 signatureMode 非法: ${String(manifest.signatureMode)}`);
   }
-  if (!Array.isArray(manifest.files)) {
-    throw new FatalContractError(`清单缺少 files 数组`);
+  if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
+    throw new FatalContractError(`清单 files 数组缺失或为空`);
+  }
+
+  // F1: 若清单记录了 node.npmEntries（macOS/Linux bin/npm、bin/npx 相对软链），独立验核其指向与实体哈希
+  const nodeMeta = manifest.tools && typeof manifest.tools === 'object' ? manifest.tools.node : null;
+  if (nodeMeta && nodeMeta.npmEntries && typeof nodeMeta.npmEntries === 'object' && !Array.isArray(nodeMeta.npmEntries)) {
+    for (const [entryName, expected] of Object.entries(nodeMeta.npmEntries)) {
+      if (entryName !== 'npm' && entryName !== 'npx') {
+        throw new FatalContractError(`清单 npmEntries 含非法入口名: ${entryName}`);
+      }
+      const linkPath = path.join(outReal, 'bin', entryName);
+      const checked = isAllowedNpmRelativeSymlink(outReal, `bin/${entryName}`, linkPath, manifest.target.startsWith('win32-') ? 'win32' : 'darwin');
+      if (!checked || checked.size !== expected.size || checked.sha256 !== expected.sha256) {
+        throw new FatalContractError(`npm 入口符号链实体校验失败: bin/${entryName}`);
+      }
+    }
   }
 
   for (const f of manifest.files) {
@@ -1662,7 +1845,7 @@ function verifyOnly(opts) {
   process.stdout.write(`✓ verify-only 通过: ${opts.outDir} (${manifest.files.length} 个受管文件, signatureMode=${manifest.signatureMode})\n`);
 }
 
-function readExistingSignatureMode(outDir) {
+function readExistingManifestMeta(outDir) {
   const mPath = path.join(outDir, 'manifest.json');
   try {
     const st = fs.lstatSync(mPath);
@@ -1671,21 +1854,54 @@ function readExistingSignatureMode(outDir) {
     return {
       signatureMode: obj.signatureMode || null,
       target: obj.target || null,
+      lockTargetSha256: obj.lockTargetSha256 || null,
     };
   } catch {
     return null;
   }
 }
 
-function atomicSwapDir(stageDir, outDir, tmpRoot) {
-  const backupDir = path.join(tmpRoot, 'old-backup');
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function renameWithRetry(src, dst, renameFn = fs.renameSync) {
+  const retryable = new Set(['EPERM', 'EACCES', 'EBUSY']);
+  let lastErr;
+  for (let i = 0; i < 5; i += 1) {
+    try {
+      renameFn(src, dst);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!retryable.has(err?.code) || i === 4) throw err;
+      sleepSync(50 + i * 25);
+    }
+  }
+  throw lastErr;
+}
+
+// F5: backupDir 独立于 tmpRoot，换入失败且回滚失败时保留 backupDir 并打印明确恢复路径，严禁被 finally 误删。
+export function atomicSwapDir(stageDir, outDir, renameFn = fs.renameSync) {
+  const backupDir = `${outDir}.bak-${process.pid}-${Date.now()}`;
   const hadOld = fs.existsSync(outDir);
-  if (hadOld) fs.renameSync(outDir, backupDir);
+  if (hadOld) renameWithRetry(outDir, backupDir, renameFn);
   try {
-    fs.renameSync(stageDir, outDir);
+    renameWithRetry(stageDir, outDir, renameFn);
   } catch (err) {
-    if (hadOld && fs.existsSync(backupDir)) fs.renameSync(backupDir, outDir);
+    if (hadOld && fs.existsSync(backupDir)) {
+      try {
+        renameWithRetry(backupDir, outDir, renameFn);
+      } catch (rollbackErr) {
+        throw new FatalContractError(
+          `原子替换失败 (${err.message})，且回滚失败 (${rollbackErr.message})；既有完好目录保留在: ${backupDir}`,
+        );
+      }
+    }
     throw err;
+  }
+  if (hadOld && fs.existsSync(backupDir)) {
+    try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
   }
 }
 
@@ -1713,10 +1929,16 @@ async function main() {
     selectedToolNames = opts.only;
   }
 
-  // 完整模式且非 --force：若现有产物有效且签名模式与目标一致，快速跳过
+  // 完整模式且非 --force：若现有产物有效且签名模式与锁摘要均一致，快速跳过
+  const targetLockSha = computeLockTargetSha256(lock.tools);
   if (!isPartial && !opts.force && fs.existsSync(opts.outDir)) {
-    const existing = readExistingSignatureMode(opts.outDir);
-    if (existing && existing.target === opts.target && existing.signatureMode === targetSigMode) {
+    const existing = readExistingManifestMeta(opts.outDir);
+    if (
+      existing
+      && existing.target === opts.target
+      && existing.signatureMode === targetSigMode
+      && existing.lockTargetSha256 === targetLockSha
+    ) {
       try {
         verifyOnly(opts);
         return;
@@ -1755,6 +1977,15 @@ async function main() {
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         fs.copyFileSync(archivePath, dst);
         if (opts.platform !== 'win32') fs.chmodSync(dst, 0o755);
+        if (tool.name === 'cloudflared') {
+          const licDir = path.join(extractDir, 'licenses');
+          fs.mkdirSync(licDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(licDir, 'cloudflared-APACHE-2.0-NOTICE.txt'),
+            `cloudflared ${tool.version}\nLicensed under the Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0).\nCopyright Cloudflare, Inc.\n`,
+            'utf8',
+          );
+        }
       }
       integrateExtractedTool(extractDir, stageDir, tool, opts.platform);
 
@@ -1766,7 +1997,10 @@ async function main() {
         }
         const lst = fs.lstatSync(full);
         if (lst.isFile() && !lst.isSymbolicLink() && (rf.startsWith('bin/') || rf.endsWith('.exe'))) {
-          verifyBinaryArch(full, opts.platform, opts.arch, tool.emulated);
+          verifyBinaryArch(full, opts.platform, opts.arch, tool.emulated, {
+            archiveType: tool.archiveType,
+            relPath: rf,
+          });
         }
       }
     }
@@ -1786,22 +2020,28 @@ async function main() {
       return;
     }
 
+    // M6: 生成 THIRD_PARTY_RUNTIME_NOTICES.md（含全组件许可与 GPLv2 书面源码要约）
+    writeThirdPartyNotices(stageDir, selectedTools);
+
     // ② macOS 签名与签后验核 + 烟测
     signMacBinaries(stageDir, opts.platform, targetSigMode);
     runPostSignSmokeTests(stageDir, selectedTools, opts.target);
 
     // ③ 暂存目录内生成最终 manifest.json
-    const manifest = buildManifest(stageDir, opts.target, selectedTools, targetSigMode);
+    const manifest = buildManifest(stageDir, opts.target, selectedTools, targetSigMode, opts.platform);
     fs.writeFileSync(path.join(stageDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
 
-    // ④ 同盘原子替换
-    atomicSwapDir(stageDir, opts.outDir, tmpRoot);
+    // ④ 同盘原子替换（backupDir 独立于 tmpRoot）
+    atomicSwapDir(stageDir, opts.outDir);
     process.stdout.write(`✓ 已准备内置运行时 (${opts.target}, signatureMode=${targetSigMode}) -> ${opts.outDir}\n`);
   } finally {
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
   }
 }
 
-main().catch((err) => {
-  fail(err?.message || String(err), 1);
-});
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectRun) {
+  main().catch((err) => {
+    fail(err?.message || String(err), 1);
+  });
+}
