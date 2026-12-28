@@ -3746,7 +3746,7 @@ export function GitInitBanner({ cwd }) {
           {/* 仓库根常常在项目目录的上层(用户实景:项目是空文件夹,仓库根是它的父目录),
               不说清楚的话用户不知道自己在给哪个仓库补提交。 */}
           {repoRoot && repoRoot !== cwd && (
-            <span className="block text-[10.5px] opacity-90 mt-0.5 font-mono truncate" title={repoRoot}>上层仓库根：{repoRoot}</span>
+            <span className="block text-[10.5px] mt-0.5 font-mono truncate" title={repoRoot}>上层仓库根：{repoRoot}</span>
           )}
         </span>
         </div>
@@ -3777,7 +3777,7 @@ export function GitInitBanner({ cwd }) {
         <span className="flex-1 min-w-0 break-words">
           <b>基线提交未完成</b>
           ：暂存或提交这一步失败（目录过大、含嵌入式 git 仓库等）。回滚仍可用（基于发送前的 checkpoint），但全量基线提交没有记录。
-          {warning && <span className="block text-[10.5px] opacity-90 mt-1 font-mono truncate" title={warning}>{warning.slice(0, 200)}</span>}
+          {warning && <span className="block text-[10.5px] mt-1 font-mono truncate" title={warning}>{warning.slice(0, 200)}</span>}
         </span>
         <button onClick={init} className="px-2 py-1 rounded bg-amber-700 text-white text-[11px] font-medium hover:bg-amber-800 shrink-0">重试</button>
         <button onClick={dismiss} className="underline text-[11px] shrink-0">本会话忽略</button>
@@ -12871,7 +12871,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               className="px-2.5 py-1 rounded text-[12px] font-medium border border-[var(--cg-err-border)] hover:bg-[var(--cg-hover)]"
               title="在同一工作区新建一个空会话"
             >新建会话</button>
-            <span className="text-[11px] opacity-80">或：把鼠标悬停到较早的消息上 → 回滚，删除最旧的对话轮次后再继续。</span>
+            <span className="text-[11px]">或：把鼠标悬停到较早的消息上 → 回滚，删除最旧的对话轮次后再继续。</span>
             <button onClick={() => setCtxOverflow(null)} className="ml-auto opacity-75 hover:opacity-100 text-[14px] leading-none px-1" title="关闭">×</button>
           </div>
         </div>

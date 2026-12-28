@@ -997,7 +997,7 @@ function CheckpointsTab() {
 //   形态 1(字段存在):升级命令 + 复制按钮 —— npm 通道确实能装到这个版本;
 //   形态 2(字段缺席,npmLagsBehind/npmChannelUnknown):不渲染命令,给手动下载指引 ——
 //   此刻跑那条命令拿到的还是旧版,给无效指令比什么都不说更糟(F1)。
-function NpmUpgradeHint({ state }) {
+function NpmUpgradeHint({ state, embedded = false }) {
   const [copied, setCopied] = useState(false);
   if (state.viaNpm !== true) return null;
   const copyCmd = async () => {
@@ -1008,11 +1008,14 @@ function NpmUpgradeHint({ state }) {
     }
   };
   if (state.npmUpgradeCommand) {
+    const toneCls = embedded
+      ? 'bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)]'
+      : 'cg-tone-warn border';
     return (
-      <div className="text-[11px] cg-tone-warn border rounded p-2 space-y-1.5">
+      <div className={`text-[11px] ${toneCls} rounded p-2 space-y-1.5`}>
         <div>你是用 npm 安装的，升级请执行：</div>
         <div className="flex items-center gap-2">
-          <code className="font-mono cg-tone-warn border rounded px-1.5 py-1 flex-1 select-all">
+          <code className="font-mono bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded px-1.5 py-1 flex-1 select-all">
             {state.npmUpgradeCommand}
           </code>
           <button
@@ -1026,8 +1029,11 @@ function NpmUpgradeHint({ state }) {
       </div>
     );
   }
+  const hintToneCls = embedded
+    ? 'bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)]'
+    : 'cg-tone-warn border';
   return (
-    <div className="text-[11px] cg-tone-warn border rounded p-2 space-y-1">
+    <div className={`text-[11px] ${hintToneCls} rounded p-2 space-y-1`}>
       <div>
         {state.npmChannelUnknown
           ? '暂时查询不到 npm 通道的最新版本（可能是 registry 不可达）。'
@@ -1063,7 +1069,7 @@ function UpdateAvailable({ state }) {
           <span>公开版新版:</span>
           <b className="font-mono">v{state.latestVersion}</b>
         </div>
-        <div className="opacity-95">
+        <div>
           当前是本机构建(含 bot 与本地签名)。app 内更新会拉公开版覆盖,导致 bot 丢失、FDA 失效——请用本地重建脚本升级,勿在此下载。
         </div>
         <button
@@ -1080,11 +1086,11 @@ function UpdateAvailable({ state }) {
     <div className="text-[12px] cg-tone-warn border rounded p-2.5 space-y-2">
       {/* r63:npm 装法的升级指引,置于卡片最顶部(viaMirror 提示之前)。不隐藏、不禁用
           任何现有按钮 —— 启动器只升不降,两条升级路径不冲突。 */}
-      <NpmUpgradeHint state={state} />
+      <NpmUpgradeHint state={state} embedded />
       {/* r26-C4:版本信息来自 jsDelivr 镜像(viaMirror)= GitHub API/直连全败过,
           下方 assets 直链大概率也下不动 —— 先给手动指引,不让用户点了白等。 */}
       {state.viaMirror && (
-        <div className="text-[11px] cg-tone-warn border rounded p-2">
+        <div className="text-[11px] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded p-2">
           检测到镜像源(jsDelivr):自动下载可能失败,建议
           <button
             onClick={(e) => { e.preventDefault(); openExternalUrl(state.htmlUrl); }}
@@ -1096,7 +1102,7 @@ function UpdateAvailable({ state }) {
         <span>新版本可用:</span>
         <b className="font-mono">v{state.latestVersion}</b>
         {state.publishedAt && (
-          <span className="text-[11px] opacity-90">
+          <span className="text-[11px]">
             ({new Date(state.publishedAt).toLocaleDateString()})
           </span>
         )}
@@ -1174,7 +1180,7 @@ function UpdateAvailable({ state }) {
         </div>
       )}
       {canAutoUpdate && au.status === 'ready' && (
-        <div className="text-[12px] cg-tone-ok border rounded p-2">
+        <div className="text-[12px] bg-[var(--cgui-surface-elevated,var(--color-canvas))] border border-[var(--cg-ok-border)] text-[var(--cg-ok-ink)] rounded p-2">
           ✓ 更新已下载并安装完成,点「立即重启」后即为新版本。
         </div>
       )}
@@ -1184,7 +1190,7 @@ function UpdateAvailable({ state }) {
       {/* 自动更新通道异常不再静默:latest.json 不可达/格式坏/签名校验失败时,用户(和维护者)
           需要知道更新链断了,而不是永远以为"没有新版本"。仍可用下方手动下载流完成更新。 */}
       {au.status === 'fallback' && (
-        <div className="text-[12px] cg-tone-warn border rounded p-2">
+        <div className="text-[12px] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded p-2">
           自动更新通道异常,已回落手动下载{au.message ? `:${au.message}` : ''}
         </div>
       )}
@@ -1202,7 +1208,7 @@ function UpdateAvailable({ state }) {
       )}
 
       {dl.status === 'done' && (
-        <div className="text-[12px] cg-tone-ok border rounded p-2 space-y-1">
+        <div className="text-[12px] bg-[var(--cgui-surface-elevated,var(--color-canvas))] border border-[var(--cg-ok-border)] text-[var(--cg-ok-ink)] rounded p-2 space-y-1">
           <div>✓ 已下载并打开安装包</div>
           <div className="text-[11px] break-all">{dl.path}</div>
           <div className="text-[11px] text-ink-muted">
@@ -1455,7 +1461,7 @@ function CcUpdater() {
                 {updating ? <><RefreshCw size={12} className="animate-spin" />更新中…</> : <>⬇️ 一键更新</>}
               </button>
               <button onClick={doUpdateTerminal} disabled={updating}
-                className="text-[11px] underline opacity-85 hover:opacity-100 disabled:opacity-50"
+                className="text-[11px] underline disabled:opacity-50"
                 title="若应用内更新卡住(如 npm 需 sudo),改用外部终端">改用终端</button>
             </div>
           </div>
@@ -1918,7 +1924,7 @@ function FullDiskAccessCard() {
   return (
     <div className={`border rounded-lg overflow-hidden ${granted ? 'border-canvas-deep' : 'border-[var(--cg-warn-border)]'}`}>
       <div className={`flex items-center gap-2.5 px-3 py-2.5 ${granted ? 'bg-canvas-warm' : 'bg-[var(--cg-warn-bg)]'}`}>
-        <div className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${granted ? 'cg-tone-ok' : 'cg-tone-warn'}`}>
+        <div className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${granted ? 'cg-tone-ok' : 'bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)]'}`}>
           {granted ? <ShieldCheck size={15} /> : <ShieldAlert size={15} />}
         </div>
         <div className="flex-1 min-w-0">

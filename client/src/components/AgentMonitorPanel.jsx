@@ -240,7 +240,7 @@ function BackgroundAgentsSection({ stoppingPid, onStop }) {
                 )}
                 {(a.id || a.sessionId) && (
                   <button onClick={() => stopBg(a)} disabled={stoppingId === (a.id || a.sessionId)}
-                    className="shrink-0 flex items-center gap-1 text-[10px] px-2 py-1 rounded cg-tone-err hover:bg-[var(--cg-hover)] border transition-colors disabled:opacity-50">
+                    className="shrink-0 flex items-center gap-1 text-[10px] px-2 py-1 rounded cg-tone-err cg-tone-hover border transition-colors disabled:opacity-50">
                     {stoppingId === (a.id || a.sessionId) ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}停止
                   </button>
                 )}
@@ -325,7 +325,7 @@ function RemoteAgentCard({ agent, stoppingPid, onStop }) {
           <button
             onClick={() => onStop(agent.pid, agent.sessionId)}
             disabled={stoppingPid === agent.pid}
-            className="flex items-center gap-1 text-[10px] px-2 py-1 rounded cg-tone-err hover:bg-[var(--cg-hover)] border transition-colors disabled:opacity-50"
+            className="flex items-center gap-1 text-[10px] px-2 py-1 rounded cg-tone-err cg-tone-hover border transition-colors disabled:opacity-50"
           >
             {stoppingPid === agent.pid ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}
             停止
@@ -742,7 +742,7 @@ function BgTaskCard({ task }) {
                 role="button"
                 tabIndex={0}
                 onClick={onStop}
-                className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cg-tone-err hover:bg-[var(--cg-hover)] border cursor-pointer disabled:opacity-50"
+                className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cg-tone-err cg-tone-hover border cursor-pointer disabled:opacity-50"
                 title="中断这个后台任务(杀掉其进程)"
               >
                 {stopping ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}停止

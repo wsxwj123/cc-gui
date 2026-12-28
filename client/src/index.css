@@ -1792,7 +1792,7 @@ body {
   /* JS-computed px (--app-h) compensates the <html> zoom correctly in BOTH
      Chromium and WKWebView; CSS calc(100vh/zoom) double-compensates in WKWebView. */
   height: var(--app-h, 100vh);
-  /* Light: warm ivory canvas with faint clay/amber corner tints (Claude). */
+  /* Background defaults to solid --color-canvas; only claude-warm/dark and skyline-light/dark override --cg-ambient-glow. */
   background-color: var(--color-canvas);
   background-image: var(--cg-ambient-glow, none);
   background-attachment: fixed;
@@ -3623,6 +3623,9 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   }
   .cg-hover-strong:hover {
     background-color: var(--cg-hover-strong);
+  }
+  .cg-tone-hover:hover {
+    background-image: linear-gradient(var(--cg-hover), var(--cg-hover));
   }
 }
 

@@ -92,7 +92,7 @@ export function ProcessPanel({ embedded = false }) {
                     <button
                       onClick={() => killProcess(proc.pid)}
                       disabled={killing === proc.pid}
-                      className="ml-auto flex items-center gap-1 text-[10px] px-2 py-0.5 rounded cg-tone-err hover:bg-[var(--cg-hover)] border disabled:opacity-50"
+                      className="ml-auto flex items-center gap-1 text-[10px] px-2 py-0.5 rounded cg-tone-err cg-tone-hover border disabled:opacity-50"
                       title={`SIGTERM PID ${proc.pid}`}
                     >
                       {killing === proc.pid ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}

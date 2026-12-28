@@ -39,7 +39,7 @@ function NpmUpgradeHint({ info }) {
       <div className="text-[11px] cg-tone-warn border rounded p-2 space-y-1.5">
         <div>你是用 npm 安装的，升级请执行：</div>
         <div className="flex items-center gap-1.5">
-          <code className="font-mono text-[10.5px] cg-tone-warn border rounded px-1.5 py-0.5 flex-1 min-w-0 truncate select-all">
+          <code className="font-mono text-[10.5px] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded px-1.5 py-0.5 flex-1 min-w-0 truncate select-all">
             {info.npmUpgradeCommand}
           </code>
           <button
@@ -534,7 +534,7 @@ export function SidebarUpdateControl({
                             type="button"
                             onClick={() => startGuiDownload(asset)}
                             disabled={guiDl.status === 'downloading'}
-                            className="text-[11px] underline opacity-90 hover:opacity-100 disabled:opacity-50"
+                            className="text-[11px] underline disabled:opacity-50"
                           >
                             重试手动下载
                           </button>

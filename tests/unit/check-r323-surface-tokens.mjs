@@ -21,14 +21,50 @@ function walk(dir, out = []) {
   return out;
 }
 
+function checkCssComments(src, rel) {
+  let inComment = false;
+  let quote = null;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (inComment) {
+      if (ch === '/' && next === '*') {
+        return `${rel}: 存在嵌套注释起始 /*（位置 ${i}）`;
+      }
+      if (ch === '*' && next === '/') {
+        inComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '/' && next === '*') { inComment = true; i++; continue; }
+    if (ch === '*' && next === '/') return `${rel}: 存在孤立注释结束 */（位置 ${i}）`;
+  }
+  if (inComment) return `${rel}: 存在未闭合注释 /*`;
+  return null;
+}
+
 function extractBlockByBrace(src, headerRegex) {
   const m = headerRegex.exec(src);
   if (!m) return null;
   const openIdx = src.indexOf('{', m.index);
   if (openIdx === -1) return null;
   let depth = 0;
+  let quote = null;
   for (let i = openIdx; i < src.length; i++) {
     const ch = src[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
     if (ch === '{') depth++;
     else if (ch === '}') {
       depth--;
@@ -38,7 +74,7 @@ function extractBlockByBrace(src, headerRegex) {
   return null;
 }
 
-// ── 1. 源码扫描：零 prefers-color-scheme: dark、零非变量 0.5px 边框、零 bg-black/{5,10}、零 bg-*-50/100、零边框色作底色 ──
+// ── 1. 源码扫描：注释健康、零 prefers-color-scheme: dark、零非变量 0.5px 边框、零 bg-black/{5,10}、零 bg-*-50/100、零边框色作底色 ──
 {
   const files = walk(join(root, 'client/src')).filter((p) => {
     const rel = relative(root, p).replace(/\\/g, '/');
@@ -46,27 +82,35 @@ function extractBlockByBrace(src, headerRegex) {
   });
   assert.ok(files.length >= 24, `扫描文件数异常: ${files.length}`);
 
-  const reMediaDark = /@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)/m;
-  const reBorderHalf = /(?:border-width|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end|width))?)?)\s*:[^;{}]*\b0\.5px\b/m;
-  const reBlackLow = /(?:^|[\s:"'`{])(?:[a-z0-9-]+:)*!?bg-black\/(?:5|10)(?=$|[\s"'`}/])/;
-  const reTint = /(?:^|[\s:"'`{])(?:[a-z0-9-]+:)*!?bg-(?:red|rose|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink)-(?:50|100)(?:\/\d+)?(?=$|[\s"'`}/])/;
-  const reBorderAsBg = /(?:(?:[a-z0-9-]+:)*!?)bg-\[var\(--cg-[a-z]+-border\)\]/;
+  const reMediaDark = /@media[^{]*prefers-color-scheme\s*:\s*dark/i;
+  const reBorderHalf = /border(?:-(?:top|right|bottom|left|inline|block|start|end|width))*\s*:[^;{}]*(?<!\d)(?:0?\.50*px)\b/i;
+  const reJsxBorderHalf = /border(?:-[tblrxyse])?-\[(?:0?\.50*px)\]/i;
+  const reBlackLow = /(?:^|[\s:"'`{])(?:[a-z0-9-]+:)*!?bg-black\/(?:(?:5|10)|\[0?\.0?5\]|\[0?\.10?\])!?(?=$|[\s"'`}/])/;
+  const reTint = /(?:^|[\s:"'`{])(?:[a-z0-9-]+:)*!?bg-(?:red|rose|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink)-(?:50|100)(?:\/\d+)?!?(?=$|[\s"'`}/])/;
+  const reBorderAsBgJsx = /(?:(?:[a-z0-9-]+:)*!?)bg-\[var\(--cg-[a-z]+-border(?:,[^\]]*)?\)\]/;
+  const reBorderAsBgCss = /background(?:-color)?\s*:\s*var\(--cg-[a-z]+-border\b/i;
 
   const offenders = [];
   for (const p of files) {
     const rel = relative(root, p).replace(/\\/g, '/');
     const text = readFileSync(p, 'utf8');
+    if (rel.endsWith('.css')) {
+      const commentErr = checkCssComments(text, rel);
+      if (commentErr) offenders.push(commentErr);
+    }
     const clean = rel.endsWith('.css') ? text.replace(/\/\*[\s\S]*?\*\//g, '') : text;
 
-    if (reMediaDark.test(clean)) offenders.push(`${rel} 残留 @media (prefers-color-scheme: dark)`);
-    if (rel.endsWith('.css') && reBorderHalf.test(clean)) offenders.push(`${rel} 残留非变量 0.5px 边框`);
+    if (reMediaDark.test(clean)) offenders.push(`${rel} 残留 @media ... prefers-color-scheme: dark`);
+    if (rel.endsWith('.css') && reBorderHalf.test(clean)) offenders.push(`${rel} 残留非变量 0.5px/.5px 边框`);
+    if (rel.endsWith('.css') && reBorderAsBgCss.test(clean)) offenders.push(`${rel} CSS 中禁止将 --cg-*-border 用作背景色`);
 
     const lines = clean.split('\n');
     lines.forEach((line, i) => {
       const no = i + 1;
       if (/\.(jsx|tsx)$/.test(rel) && reBlackLow.test(line)) offenders.push(`${rel}:${no} 残留 bg-black/{5,10}`);
       if (/\.(jsx|tsx)$/.test(rel) && reTint.test(line)) offenders.push(`${rel}:${no} 残留 bg-*-50/100`);
-      if (reBorderAsBg.test(line)) offenders.push(`${rel}:${no} 禁止将 --cg-*-border 用作背景或悬停底色`);
+      if (/\.(jsx|tsx)$/.test(rel) && reJsxBorderHalf.test(line)) offenders.push(`${rel}:${no} 残留 border-[0.5px]`);
+      if (reBorderAsBgJsx.test(line)) offenders.push(`${rel}:${no} 禁止将 --cg-*-border 用作背景或悬停底色`);
     });
   }
   assert.deepEqual(offenders, [], `源码令牌守卫失败:\n  ${offenders.join('\n  ')}`);
@@ -110,6 +154,7 @@ function extractBlockByBrace(src, headerRegex) {
   const darkRule = rules.find((r) => /^:root\[data-theme="dark"\]/.test(r.sel) && r.vars['cg-warn-ink']);
   assert.ok(darkRule, '找不到包含 --cg-warn-ink 的深色 mixin');
   assert.match(darkRule.body, /color-scheme\s*:\s*dark\s*;/, '深色 mixin 缺少 color-scheme: dark');
+  assert.equal(darkRule.vars['cg-ambient-glow'], undefined, 'default-dark 应保持纯净无 --cg-ambient-glow');
   const darkBase = hexVars(darkRule.vars);
 
   const NEED = ['color-canvas', 'color-canvas-warm', 'color-ink'];
@@ -141,14 +186,13 @@ function extractBlockByBrace(src, headerRegex) {
     assert.ok(themeAllVars.get(t)?.['cg-ambient-glow'], `${t} 应声明 --cg-ambient-glow`);
   }
   for (const [name] of themes) {
-    if (GLOW_ALLOWED.has(name) || name === 'default-light' || name === 'default-dark') continue;
+    if (GLOW_ALLOWED.has(name) || name === 'default-light') continue;
     assert.equal(themeAllVars.get(name)?.['cg-ambient-glow'], undefined, `${name} 应保持纯净无 --cg-ambient-glow`);
   }
 
   const LOW_CONTRAST = ['solarized-light', 'tokyonight-day', 'solarized-dark'];
   const TONES = ['warn', 'err', 'ok', 'info', 'violet'];
 
-  // 校验 3 个低对比度主题显式覆写 5 组 ink 为 var(--color-ink)
   const lowRule = rules.find((r) =>
     LOW_CONTRAST.every((t) => r.sel.includes(`:root[data-cgui-theme="${t}"]`)),
   );
@@ -212,32 +256,47 @@ function extractBlockByBrace(src, headerRegex) {
   assert.deepEqual(problems, [], `语义色对比度（含悬停态）不达标:\n  ${problems.join('\n  ')}`);
 }
 
-// ── 3. client/index.html 预加载与零外链（先剥离 HTML 注释） ──
+// ── 3. client/index.html 预加载与零外链（先剥离 HTML 注释；属性顺序无关） ──
 {
-  const preloadRe = /<link\b[^>]*rel=["']preload["'][^>]*href=["']\/fonts\/dmsans-normal-latin\.woff2["'][^>]*>/i;
-  const m = html.match(preloadRe);
-  assert.ok(m, 'index.html 缺少本地 dmsans-normal-latin.woff2 preload');
-  assert.match(m[0], /\bcrossorigin\b/i, 'preload 必须带 crossorigin 以与 @font-face 合并请求');
-  assert.match(m[0], /\bas=["']font["']/i, 'preload 必须带 as="font"');
-  assert.match(m[0], /\btype=["']font\/woff2["']/i, 'preload 必须带 type="font/woff2"');
+  const parseAttrs = (tag) => {
+    const attrs = {};
+    for (const m of tag.matchAll(/\b([a-z0-9-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/gi)) {
+      const key = m[1].toLowerCase();
+      if (key === 'link') continue;
+      attrs[key] = m[2] ?? m[3] ?? m[4] ?? '';
+    }
+    return attrs;
+  };
+  const links = [...html.matchAll(/<link\b[^>]*>/gi)].map((m) => parseAttrs(m[0]));
+  const preloads = links.filter((a) => (a.rel || '').toLowerCase().split(/\s+/).includes('preload'));
+  const dmPreload = preloads.find((a) => a.href === '/fonts/dmsans-normal-latin.woff2');
+  assert.ok(dmPreload, 'index.html 缺少本地 dmsans-normal-latin.woff2 preload');
+  assert.equal((dmPreload.as || '').toLowerCase(), 'font', 'preload 必须带 as="font"');
+  assert.equal((dmPreload.type || '').toLowerCase(), 'font/woff2', 'preload 必须带 type="font/woff2"');
+  assert.ok(Object.prototype.hasOwnProperty.call(dmPreload, 'crossorigin'), 'preload 必须带 crossorigin 属性');
+  assert.notEqual((dmPreload.crossorigin || '').toLowerCase(), 'use-credentials', 'preload crossorigin 不得为 use-credentials');
   assert.doesNotMatch(html, /fonts\.googleapis\.com|fonts\.gstatic\.com/i, 'index.html 禁含外网字体主机');
-  assert.doesNotMatch(html, /rel=["']preload["'][^>]*newsreader|newsreader[^>]*rel=["']preload["']/i, 'index.html 不得预加载 newsreader');
+  assert.ok(!preloads.some((a) => /newsreader/i.test(a.href || '')), 'index.html 不得预加载 newsreader');
 }
 
 // ── 4. 抗锯齿条件化、光斑权重、注释安全与 @layer utilities 闭合块校验 ──
 {
   assert.equal(cssRaw.includes('-*' + '/'), false, 'index.css 禁止出现提前闭合注释序列');
-  const smoothMatches = [...css.matchAll(/-webkit-font-smoothing\s*:\s*antialiased/g)];
-  assert.equal(smoothMatches.length, 1, '应仅有一处 -webkit-font-smoothing: antialiased');
-  const dppxBlock = css.match(/@media\s*[^{]*2dppx[^{]*\{[^}]*html\s*\{[^}]*-webkit-font-smoothing\s*:\s*antialiased[^}]*\}\s*\}/s);
-  assert.ok(dppxBlock, 'html -webkit-font-smoothing 必须限定在 2dppx 媒体查询内');
+  const webkitSmooth = [...css.matchAll(/-webkit-font-smoothing\s*:\s*antialiased/g)];
+  const mozSmooth = [...css.matchAll(/-moz-osx-font-smoothing\s*:\s*grayscale/g)];
+  assert.equal(webkitSmooth.length, 1, '应仅有一处 -webkit-font-smoothing: antialiased');
+  assert.equal(mozSmooth.length, 1, '应仅有一处 -moz-osx-font-smoothing: grayscale');
+  const dppxBlock = extractBlockByBrace(css, /@media\s*[^{]*2dppx[^{]*\{/);
+  assert.ok(dppxBlock, '找不到 2dppx 媒体查询块');
+  assert.match(dppxBlock, /html\s*\{[^}]*-webkit-font-smoothing\s*:\s*antialiased[^}]*\}/s, 'html -webkit-font-smoothing 必须在 2dppx 内');
+  assert.match(dppxBlock, /html\s*\{[^}]*-moz-osx-font-smoothing\s*:\s*grayscale[^}]*\}/s, 'html -moz-osx-font-smoothing 必须在 2dppx 内');
   assert.match(css, /body\s*\{[^}]*background-image\s*:\s*var\(--cg-ambient-glow,\s*none\)/s, 'body 必须使用 var(--cg-ambient-glow, none)');
   assert.doesNotMatch(css, /:root\[data-cgui-theme[^\]]*\]\s+body\s*\{/, '禁止 :root[data-cgui-theme] body 高权重覆写');
   assert.doesNotMatch(css, /:root\[data-theme="dark"\]\s+body\s*\{/, '禁止 :root[data-theme="dark"] body 高权重覆写');
 
   const utilBlock = extractBlockByBrace(css, /@layer\s+utilities\s*\{/);
   assert.ok(utilBlock, '找不到闭合的 @layer utilities 块');
-  for (const cls of ['.cg-tone-warn', '.cg-tone-err', '.cg-tone-ok', '.cg-tone-info', '.cg-tone-violet', '.cg-bg-hover', '.cg-hover:hover', '.cg-hover-strong:hover']) {
+  for (const cls of ['.cg-tone-warn', '.cg-tone-err', '.cg-tone-ok', '.cg-tone-info', '.cg-tone-violet', '.cg-bg-hover', '.cg-hover:hover', '.cg-hover-strong:hover', '.cg-tone-hover:hover']) {
     const escaped = cls.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     assert.match(utilBlock, new RegExp(`${escaped}\\s*\\{`), `${cls} 必须位于 @layer utilities 闭合块内`);
   }

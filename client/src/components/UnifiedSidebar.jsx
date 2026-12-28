@@ -1520,7 +1520,7 @@ export function UnifiedSidebar() {
             <button
               type="button"
               onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-              className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-hover)] text-[10px] font-medium align-middle"
+              className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn cg-tone-hover text-[10px] font-medium align-middle"
               title="打开「系统设置 → 隐私与安全性 → 完全磁盘访问」；已勾选的先取消再重新勾选"
             >打开系统设置</button>
           )}
@@ -2649,7 +2649,7 @@ export function UnifiedSidebar() {
                   <button
                     type="button"
                     onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-                    className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-hover)] text-[10px] font-medium align-middle"
+                    className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn cg-tone-hover text-[10px] font-medium align-middle"
                     title="打开「系统设置 → 隐私与安全性 → 完全磁盘访问」；已勾选的先取消再重新勾选"
                   >打开系统设置</button>
                 )}
@@ -2857,7 +2857,7 @@ function WorktreePickerModal({
                         type="button"
                         onClick={(e) => { e.stopPropagation(); toggleWtCommits(t); }}
                         title={`领先${wtBaseLabel(t)} ${t.aheadCount} 个提交,点击查看列表`}
-                        className={`text-[9px] px-1.5 py-0.5 rounded font-mono transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'cg-tone-info hover:bg-[var(--cg-hover)]'}`}
+                        className={`text-[9px] px-1.5 py-0.5 rounded font-mono transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'cg-tone-info cg-tone-hover'}`}
                       >
                         领先 {t.aheadCount} 提交
                       </button>
