@@ -214,12 +214,18 @@ import { filterPathDirs, getBundledBinDirs, getToolchainEnvSnapshot } from './ut
         : await promisify(execFile)('npm', ['config', 'get', 'prefix'], { timeout: 8000 });
       const prefix = stdout.trim();
       if (!prefix) return;
-      const binDir = process.platform === 'win32' ? prefix : join(prefix, 'bin');
-      const cur = (process.env.PATH || '').split(sep);
-      if (!cur.map(lower).includes(lower(binDir))) {
-        process.env.PATH = [binDir, ...cur].join(sep);
-        console.log('[path] appended npm global bin:', binDir);
-      }
+      const rawBinDir = process.platform === 'win32' ? prefix : join(prefix, 'bin');
+      const filteredNew = filterPathDirs(rawBinDir);
+      if (!filteredNew.length) return;
+      const binDir = filteredNew[0];
+      const cur = filterPathDirs(process.env.PATH || '');
+      if (cur.map(lower).includes(lower(binDir))) return;
+      // 保持 priorityDirs（回退系统 Node 目录 / 内置工具目录）始终位于最前
+      const priKeys = new Set(priorityDirs.filter(Boolean).map(lower));
+      const priHead = cur.filter((d) => priKeys.has(lower(d)));
+      const restTail = cur.filter((d) => !priKeys.has(lower(d)));
+      process.env.PATH = [...priHead, binDir, ...restTail].join(sep);
+      console.log('[path] appended npm global bin:', binDir);
     } catch {}
   })();
 })();

@@ -17,7 +17,7 @@ import { applyBundledToolchainEnv } from './bundled-tools.js';
 // 宿主会话,GUI 的任何子 CLI 都不该见到。
 export function stripHostClaudeEnv(env) {
   for (const k of Object.keys(env)) {
-    if (/^CLAUDE_CODE_/.test(k) || /^CLAUDE_AGENT_/.test(k)) delete env[k];
+    if (/^CLAUDE_CODE_/i.test(k) || /^CLAUDE_AGENT_/i.test(k)) delete env[k];
   }
   for (const k of ['CLAUDECODE', 'AI_AGENT', 'CLAUDE_EFFORT', 'API_TIMEOUT_MS',
     'ENABLE_TOOL_SEARCH', 'MCP_CONNECTION_NONBLOCKING', 'DISABLE_MICROCOMPACT', 'DISABLE_AUTOUPDATER']) {

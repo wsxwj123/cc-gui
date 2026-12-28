@@ -772,7 +772,10 @@ export function applyBundledToolchainEnv(env, {
   const mergedDirs = filterPathDirs(orderedRaw, { platform, workspaceCwd, realpathFn });
   if (platform === 'win32') {
     for (const k of Object.keys(env)) {
-      if (k.toLowerCase() === 'path') delete env[k];
+      const kl = k.toLowerCase();
+      if (kl === 'path' || kl === 'claude_code_git_bash_path' || kl === 'nodefaultcurrentdirectoryinexepath') {
+        delete env[k];
+      }
     }
     env.PATH = mergedDirs.join(sep);
     // 禁止 Windows 从当前工作目录解析可执行文件
@@ -781,16 +784,10 @@ export function applyBundledToolchainEnv(env, {
     // CLAUDE_CODE_GIT_BASH_PATH: settings.json 非空（去空白后非空）优先，否则回落已校验内置 bash.exe
     const userBash = readEnvCaseInsensitive(settingsEnv, 'CLAUDE_CODE_GIT_BASH_PATH', platform);
     if (typeof userBash === 'string' && userBash.trim().length > 0) {
-      for (const k of Object.keys(env)) {
-        if (k.toLowerCase() === 'claude_code_git_bash_path') delete env[k];
-      }
       env.CLAUDE_CODE_GIT_BASH_PATH = userBash;
     } else {
       const bundledBash = validateSingleBundledTool(info, 'bash', { platform, lstatFn, realpathFn, readlinkFn });
       if (bundledBash?.ok) {
-        for (const k of Object.keys(env)) {
-          if (k.toLowerCase() === 'claude_code_git_bash_path') delete env[k];
-        }
         env.CLAUDE_CODE_GIT_BASH_PATH = bundledBash.path;
       }
     }

@@ -2176,7 +2176,7 @@ export function applySessionOptions(slot, options) { // export 仅为可单测
     // options.env 缺失时以 cleanChildEnv() 为底(与正常起进程同一个构造函数):SDK 的 env 是"整体替换",
     // 只写这两个键会让子进程丢掉 PATH / HOME 等;也不能用 process.env,那会带上宿主的 ANTHROPIC_* 等应剥掉的键。
     if (requiresToolSearchDisabled(options.mcpServers)) {
-      options.env = { ...(options.env || cleanChildEnv()), ENABLE_TOOL_SEARCH: 'false', MCP_CONNECTION_NONBLOCKING: 'false' };
+      options.env = { ...(options.env || cleanChildEnv({ workspaceCwd: slot?.cwd || null })), ENABLE_TOOL_SEARCH: 'false', MCP_CONNECTION_NONBLOCKING: 'false' };
     }
   }
   if (mergedAllowed?.length) options.allowedTools = mergeToolLists(options.allowedTools, mergedAllowed);
@@ -4303,7 +4303,7 @@ async function handleChatPostInner(req, res, contCtx) {
 
   // env:剥掉继承的 ANTHROPIC_* 路由/鉴权 + 宿主 CLAUDE_CODE_* 标识,provider 由
   // settings.json(或 OAuth 钥匙串)决定。SDK 的 env 选项是"整体替换",传剥好的全量。
-  const childEnv = cleanChildEnv();
+  const childEnv = cleanChildEnv({ workspaceCwd: workingDir });
 
   // ── #26 会话常驻复用:同会话上一回合的进程还挂着(idle)且配置键完全一致 → 新消息
   // 直接推进它的 input,免掉整套冷启动(bun 二进制 + settings + 全部 MCP server,实测
