@@ -731,83 +731,88 @@ try {
     assert.equal(socksErr.includes('a=1'), false);
   });
 
-  // ── 14. R4: 取消窗口内滞后 onStage 绝不覆写 cancelling ─────────────────────
-  await test('R4: 取消瞬间滞后元数据响应触发的 onStage("downloading") 被 updateStage 拦截不倒退', async () => {
+  // ── 14. R4/R6: 取消窗口内滞后 onStage 真实触达并被 updateStage 拦截不倒退 ────
+  await test('R4/R6: 取消瞬间滞后元数据 text() 放行后真实触达 onStage("downloading") 且被 updateStage 拦截不倒退', async () => {
     _resetCliInstallerForTest();
-    let resolveLatestFetch = null;
-    const latestStarted = new Promise((r) => { resolveLatestFetch = r; });
-    let releaseLatestRes = null;
-    const latestGate = new Promise((r) => { releaseLatestRes = r; });
-    let callCount = 0;
+    let markTextBlocked = null;
+    const textBlocked = new Promise((r) => { markTextBlocked = r; });
+    let releaseTextGate = null;
+    const textGate = new Promise((r) => { releaseTextGate = r; });
+    let textReturned = false;
+    let fetchCalls = 0;
 
-    const startRes = await startInstall(
-      { source: 'npmmirror', autoFallback: false },
-      {
-        statfsImpl: async () => ({ bavail: 1024n * 1024n, bsize: 4096n }),
-        lookupImpl: async () => [{ address: '1.1.1.1', family: 4 }],
-        fetchImpl: async (url) => {
-          callCount += 1;
-          if (callCount === 1) {
-            resolveLatestFetch();
-            // 故意忽略 signal.abort，在 cancelInstall 之后才返回响应，触发滞后阶段推进
-            await latestGate;
-            return new Response(JSON.stringify({ version: '2.1.358' }), {
+    try {
+      // 显式传 version 跳过 /latest 首跳；返回不含 body、仅实现 text() 的响应走 readResponseTextBounded 无流路径，
+      // 在 text() 阻塞期间取消后再放行合法分包 JSON，使执行流真实触达 onStage('downloading') 后由 updateStage 拦截。
+      const startRes = await startInstall(
+        { source: 'npmmirror', version: '2.1.358', autoFallback: false },
+        {
+          statfsImpl: async () => ({ bavail: 1024n * 1024n, bsize: 4096n }),
+          lookupImpl: async () => [{ address: '1.1.1.1', family: 4 }],
+          fetchImpl: async () => {
+            fetchCalls += 1;
+            return {
+              ok: true,
               status: 200,
-              headers: { 'Content-Type': 'application/json' },
-            });
-          }
-          if (callCount === 2) {
-            return new Response(JSON.stringify({
-              version: '2.1.358',
-              dist: {
-                tarball: 'https://cdn.npmmirror.com/pkg.tgz',
-                integrity: 'sha512-AAAA==',
+              headers: new Headers(),
+              async text() {
+                markTextBlocked();
+                await textGate;
+                textReturned = true;
+                return JSON.stringify({
+                  version: '2.1.358',
+                  dist: {
+                    tarball: 'https://cdn.npmmirror.com/pkg.tgz',
+                    integrity: 'sha512-AAAA==',
+                  },
+                });
               },
-            }), {
-              status: 200,
-              headers: { 'Content-Type': 'application/json' },
-            });
-          }
-          throw new Error(`unexpected fetch ${url}`);
+            };
+          },
         },
-      },
-    );
-    assert.equal(startRes.ok, true);
-    await latestStarted;
+      );
+      assert.equal(startRes.ok, true);
+      await textBlocked;
 
-    // 挂接 SSE 并立即发起取消
-    const sseFrames = [];
-    const mockReq = { on() {} };
-    const mockRes = {
-      writableEnded: false,
-      destroyed: false,
-      writeHead() {},
-      flushHeaders() {},
-      write(chunk) { sseFrames.push(String(chunk)); return true; },
-      end() { this.writableEnded = true; },
-      destroy() { this.destroyed = true; },
-      on() {},
-    };
-    attachSseStream(mockReq, mockRes, startRes.jobId);
-    const cancelRes = cancelInstall(startRes.jobId);
-    assert.equal(cancelRes.cancelled, true);
-    assert.equal(getCurrentJobSnapshot().stage, 'cancelling');
+      // 挂接 SSE 并在 text() 阻塞窗口中发起取消
+      const sseFrames = [];
+      const mockReq = { on() {} };
+      const mockRes = {
+        writableEnded: false,
+        destroyed: false,
+        writeHead() {},
+        flushHeaders() {},
+        write(chunk) { sseFrames.push(String(chunk)); return true; },
+        end() { this.writableEnded = true; },
+        destroy() { this.destroyed = true; },
+        on() {},
+      };
+      attachSseStream(mockReq, mockRes, startRes.jobId);
+      const cancelRes = cancelInstall(startRes.jobId);
+      assert.equal(cancelRes.cancelled, true);
+      assert.equal(getCurrentJobSnapshot().stage, 'cancelling');
 
-    // 放行滞后响应并等待后台收敛到 cancelled 终态
-    releaseLatestRes();
-    for (let i = 0; i < 40; i += 1) {
-      if (getCurrentJobSnapshot().status !== 'running') break;
-      await new Promise((r) => setTimeout(r, 25));
+      // 放行滞后 text()，让执行流完整通过 parseJsonNoProto -> validateTargetUrl -> parseSriIntegrity -> onStage('downloading') -> streamDownloadAndHash(CANCELLED)
+      releaseTextGate();
+      for (let i = 0; i < 40; i += 1) {
+        if (getCurrentJobSnapshot().status !== 'running') break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      assert.equal(fetchCalls, 1, '仅应发起 1 次平台分包元数据请求，取消后绝不真正发起 tarball 请求');
+      assert.equal(textReturned, true, '滞后 text() 必须真实返回，确保执行流抵达 onStage("downloading")');
+      assert.equal(getCurrentJobSnapshot().status, 'cancelled');
+      const joined = sseFrames.join('');
+      assert.ok(joined.includes('"stage":"cancelling"'), 'SSE 必须包含 cancelling 阶段帧');
+      assert.equal(joined.includes('"stage":"downloading"'), false, 'cancelling 后滞后 onStage("downloading") 必须被 updateStage 拦截');
+    } finally {
+      releaseTextGate?.();
+      _resetCliInstallerForTest();
     }
-
-    assert.equal(getCurrentJobSnapshot().status, 'cancelled');
-    const joined = sseFrames.join('');
-    assert.equal(joined.includes('"stage":"downloading"'), false, 'cancelling 后绝不得发出 downloading 阶段帧');
-    _resetCliInstallerForTest();
   });
 
-  // ── 15. R4: onboardingStore 双向漏广播兜底、fromWs 隔离与 loadCcVersion seq ─
-  await test('R4: onboardingStore 依据 data.managed.installed 双向补刷 + fromWs 隔离 + loadCcVersion seq 守卫', async () => {
+  // ── 15. R4/R6: onboardingStore 双向漏广播兜底、fromWs 隔离与双序号守卫 ───────
+  await test('R4/R6: onboardingStore 依据 data.managed.installed 双向补刷 + 一致态 fromWs 隔离 + 双 seq 守卫', async () => {
     const {
       DEFAULT_JOB,
       handleCliStatusChangedEvent,
@@ -817,17 +822,18 @@ try {
 
     const origGlobalFetch = globalThis.fetch;
     let statusPayload = { ok: true, managed: { installed: true }, job: DEFAULT_JOB };
+    let mockInstalls = [{ managed: true, method: 'managed', active: true }];
     const updateCalls = [];
     const obCalls = [];
 
-    // 拦截 updateStore 的 fetch 与全局 fetch
+    // 拦截 updateStore 的 fetch 与全局 fetch（动态跟随 mockInstalls，防止跨步骤脏状态）
     setUpdateStoreAdapters({
       fetch: async (url) => {
         updateCalls.push(String(url));
         if (String(url).includes('/api/claude-installs')) {
-          return new Response(JSON.stringify({ installs: [{ managed: true, method: 'managed', active: true }] }), { status: 200 });
+          return new Response(JSON.stringify({ installs: mockInstalls }), { status: 200 });
         }
-        return new Response(JSON.stringify({ installed: true, currentVersion: '2.1.358', method: 'managed' }), { status: 200 });
+        return new Response(JSON.stringify({ installed: mockInstalls.length > 0, currentVersion: '2.1.358', method: 'managed' }), { status: 200 });
       },
     });
     globalThis.fetch = async (url) => {
@@ -844,150 +850,191 @@ try {
       useOnboardingStore.setState({ onboardingStatus: { localInstallAllowed: true }, job: DEFAULT_JOB });
       updateCalls.length = 0;
       statusPayload = { ok: true, managed: { installed: true }, job: DEFAULT_JOB };
+      mockInstalls = [{ managed: true, method: 'managed', active: true }];
       await useOnboardingStore.getState().loadInstallerStatus();
+      await new Promise((r) => setTimeout(r, 20));
       assert.equal(updateCalls.length, 0, 'ccInstalls === null 时不应额外触发 updateStore 请求');
 
       // 2) 设置页已加载且为空数组 []，后端 managed.installed === true（安装后漏广播）→ 触发补刷
       useUpdateStore.setState({ ccInstalls: [] });
       updateCalls.length = 0;
       await useOnboardingStore.getState().loadInstallerStatus();
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 25));
       assert.ok(updateCalls.some((u) => u.includes('/api/claude-installs')), '安装后漏广播必须补刷 loadCcInstalls');
       assert.ok(updateCalls.some((u) => u.includes('/api/claude-version-check')), '安装后漏广播必须补刷 loadCcVersion');
 
       // 3) 一致态（ccInstalls 已含 managed 且 managed.installed === true）→ 不重复请求
       updateCalls.length = 0;
       await useOnboardingStore.getState().loadInstallerStatus();
+      await new Promise((r) => setTimeout(r, 20));
       assert.equal(updateCalls.length, 0, 'managed 状态一致时不应重复刷新');
 
-      // 4) 卸载后漏广播（ccInstalls 仍残留 managed，后端 managed.installed === false）→ 对称补刷
+      // 4) 卸载后漏广播（ccInstalls 仍残留 managed，后端 managed.installed === false）→ 对称补刷并收敛为 []
       statusPayload = { ok: true, managed: { installed: false }, job: DEFAULT_JOB };
+      mockInstalls = [];
       updateCalls.length = 0;
       await useOnboardingStore.getState().loadInstallerStatus();
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 25));
       assert.ok(updateCalls.some((u) => u.includes('/api/claude-installs')), '卸载后漏广播必须对称补刷 loadCcInstalls');
       assert.ok(updateCalls.some((u) => u.includes('/api/claude-version-check')), '卸载后漏广播必须对称补刷 loadCcVersion');
+      assert.deepEqual(useUpdateStore.getState().ccInstalls, [], '补刷后 ccInstalls 应与卸载态一致');
 
-      // 5) handleCliStatusChangedEvent：本地自发事件不回调 updateStore，仅重置 job；fromWs:true 同步刷新 updateStore
+      // 5a) 回到完全一致态（ccInstalls === [] 且 statusPayload.managed.installed === false），
+      //     本地自发 uninstalled 事件仅重置 job，等待异步链路落定后仍绝不二次回调 updateStore
       useOnboardingStore.setState({ job: { ...DEFAULT_JOB, jobId: 'j1', status: 'done', stage: 'done' } });
       updateCalls.length = 0;
       handleCliStatusChangedEvent({ action: 'uninstalled' });
+      await new Promise((r) => setTimeout(r, 35));
       assert.equal(useOnboardingStore.getState().job.status, 'idle', '卸载事件应重置陈旧 done job');
-      assert.equal(updateCalls.length, 0, '非 fromWs 本地事件不得二次回调 updateStore');
+      assert.equal(updateCalls.length, 0, '一致态下非 fromWs 本地事件不得二次回调 updateStore');
 
+      // 5b) 一致态下（不会触发漏广播兜底），验证 fromWs:true 独立驱动 updateStore 联动刷新
+      updateCalls.length = 0;
       handleCliStatusChangedEvent({ action: 'installed', fromWs: true });
-      await new Promise((r) => setTimeout(r, 20));
-      assert.ok(updateCalls.some((u) => u.includes('/api/claude-installs')), 'fromWs:true 安装广播必须联动刷新 ccInstalls');
-      assert.ok(updateCalls.some((u) => u.includes('/api/claude-version-check')), 'fromWs:true 安装广播必须联动刷新 ccInfo');
+      await new Promise((r) => setTimeout(r, 35));
+      assert.ok(updateCalls.some((u) => u.includes('/api/claude-installs')), 'fromWs:true 安装广播必须独立刷新 ccInstalls');
+      assert.ok(updateCalls.some((u) => u.includes('/api/claude-version-check')), 'fromWs:true 安装广播必须独立刷新 ccInfo');
 
-      // 6) loadCcVersion 并发序号守卫：后发先至不被先发后至的旧响应覆盖
-      let resolveSlow = null;
-      const slowResp = new Promise((r) => { resolveSlow = r; });
+      // 6) loadCcVersion 与 loadCcInstalls 并发序号守卫：后发先至不被先发后至的旧响应覆盖
+      let resolveSlowVer = null;
+      const slowVerResp = new Promise((r) => { resolveSlowVer = r; });
+      let resolveSlowInst = null;
+      const slowInstResp = new Promise((r) => { resolveSlowInst = r; });
       let verCall = 0;
+      let instCall = 0;
       setUpdateStoreAdapters({
-        fetch: async () => {
+        fetch: async (url) => {
+          if (String(url).includes('/api/claude-installs')) {
+            instCall += 1;
+            if (instCall === 1) {
+              await slowInstResp;
+              return new Response(JSON.stringify({ installs: [] }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ installs: [{ managed: true, method: 'managed', version: '2.1.999' }] }), { status: 200 });
+          }
           verCall += 1;
           if (verCall === 1) {
-            await slowResp;
+            await slowVerResp;
             return new Response(JSON.stringify({ installed: false, currentVersion: null }), { status: 200 });
           }
           return new Response(JSON.stringify({ installed: true, currentVersion: '2.1.999', method: 'managed' }), { status: 200 });
         },
       });
-      const p1 = useUpdateStore.getState().loadCcVersion();
-      const p2 = useUpdateStore.getState().loadCcVersion();
-      await p2;
+      const pv1 = useUpdateStore.getState().loadCcVersion();
+      const pv2 = useUpdateStore.getState().loadCcVersion();
+      await pv2;
       assert.equal(useUpdateStore.getState().ccInfo?.currentVersion, '2.1.999');
-      resolveSlow();
-      await p1;
+      resolveSlowVer();
+      await pv1;
       assert.equal(useUpdateStore.getState().ccInfo?.currentVersion, '2.1.999', '旧 loadCcVersion 响应不得覆盖新结果');
+
+      const pi1 = useUpdateStore.getState().loadCcInstalls();
+      const pi2 = useUpdateStore.getState().loadCcInstalls();
+      await pi2;
+      assert.equal(useUpdateStore.getState().ccInstalls?.length, 1);
+      resolveSlowInst();
+      await pi1;
+      assert.equal(useUpdateStore.getState().ccInstalls?.length, 1, '旧 loadCcInstalls 响应不得覆盖新列表');
     } finally {
       globalThis.fetch = origGlobalFetch;
       setUpdateStoreAdapters();
       useUpdateStore.getState().resetForTests();
+      useOnboardingStore.setState({
+        onboardingStatus: null,
+        installerStatus: null,
+        job: DEFAULT_JOB,
+        fallbackNotice: null,
+      });
     }
   });
 
-  // ── 16. R5: 丢包/超时网络层错误不回退包根元数据，HTTP 404 仍正常回退 ────────
-  await test('R5: /latest 网络超时或断连不发起包根二次请求，HTTP 404 仍正常回退包根元数据', async () => {
+  // ── 16. R5/R6: 仅 HTTP 404/405/501 回退包根；超时/断连/503/504 严禁回退 ──────
+  await test('R5/R6: 超时/断连/HTTP 503/504 不发起包根二次请求，HTTP 404 仍正常回退包根元数据', async () => {
     const { InstallerError } = await import('../../server/services/cli-installer.js');
     _resetCliInstallerForTest();
     setLiveProxyDetector(async () => null);
-    try {
-      // 1) /latest 抛出 NETWORK_TIMEOUT (networkLayer: true) → 总请求数 === 1，不回退包根
-      const timeoutUrls = [];
-      const r1 = await startInstall(
-        { source: 'npmmirror', autoFallback: false },
-        {
-          statfsImpl: async () => ({ bavail: 1024n * 1024n, bsize: 4096n }),
-          lookupImpl: async () => [{ address: '1.1.1.1', family: 4 }],
-          fetchImpl: async (url) => {
-            timeoutUrls.push(String(url));
-            throw new InstallerError('NETWORK_TIMEOUT', 'simulated blackhole timeout', { networkLayer: true });
-          },
-        },
-      );
-      assert.equal(r1.ok, true);
-      for (let i = 0; i < 40; i += 1) {
-        if (getCurrentJobSnapshot().status !== 'running') break;
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      assert.equal(getCurrentJobSnapshot().status, 'error');
-      assert.equal(getCurrentJobSnapshot().errorCode, 'NETWORK_TIMEOUT');
-      assert.equal(timeoutUrls.length, 1, `网络超时不应二次回退包根，实际请求: ${timeoutUrls.join(', ')}`);
-
-      // 2) /latest 与平台 /2.1.358 返回 HTTP 404 → 均正常回退包根元数据继续解析
+    const runOneNoFallback = async (fetchImpl) => {
       _resetCliInstallerForTest();
-      const fallbackUrls = [];
-      const r2 = await startInstall(
+      const urls = [];
+      const res = await startInstall(
         { source: 'npmmirror', autoFallback: false },
         {
           statfsImpl: async () => ({ bavail: 1024n * 1024n, bsize: 4096n }),
           lookupImpl: async () => [{ address: '1.1.1.1', family: 4 }],
-          fetchImpl: async (url) => {
-            const u = String(url);
-            fallbackUrls.push(u);
-            if (u.endsWith('/latest')) {
-              return new Response('Not Found', { status: 404 });
-            }
-            if (u.endsWith('/@anthropic-ai%2Fclaude-code')) {
-              return new Response(JSON.stringify({ 'dist-tags': { latest: '2.1.358' } }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json' },
-              });
-            }
-            if (u.endsWith('/2.1.358')) {
-              return new Response('Not Found', { status: 404 });
-            }
-            if (u.includes('claude-code-') && !u.endsWith('.tgz')) {
-              return new Response(JSON.stringify({
-                versions: {
-                  '2.1.358': {
-                    dist: {
-                      tarball: 'https://cdn.npmmirror.com/fake-2.1.358.tgz',
-                      integrity: 'sha512-AAAA==',
-                    },
-                  },
-                },
-              }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json' },
-              });
-            }
-            return new Response('Stop at tarball', { status: 500 });
+          fetchImpl: async (url, opts) => {
+            urls.push(String(url));
+            return fetchImpl(url, opts);
           },
         },
       );
-      assert.equal(r2.ok, true);
+      assert.equal(res.ok, true);
       for (let i = 0; i < 40; i += 1) {
         if (getCurrentJobSnapshot().status !== 'running') break;
         await new Promise((r) => setTimeout(r, 20));
       }
-      assert.equal(fallbackUrls.length, 5, `HTTP 404 应回退两次包根并走到 tarball，实际: ${fallbackUrls.join(', ')}`);
-      assert.ok(fallbackUrls[0].endsWith('/latest'));
-      assert.ok(fallbackUrls[1].endsWith('/@anthropic-ai%2Fclaude-code'));
-      assert.ok(fallbackUrls[2].endsWith('/2.1.358'));
-      assert.ok(fallbackUrls[4].endsWith('/fake-2.1.358.tgz'));
+      return { urls, snap: getCurrentJobSnapshot() };
+    };
+
+    try {
+      // 1) /latest 抛出 NETWORK_TIMEOUT (networkLayer: true) → 总请求数 === 1
+      const c1 = await runOneNoFallback(async () => {
+        throw new InstallerError('NETWORK_TIMEOUT', 'simulated blackhole timeout', { networkLayer: true });
+      });
+      assert.equal(c1.snap.status, 'error');
+      assert.equal(c1.snap.errorCode, 'NETWORK_TIMEOUT');
+      assert.equal(c1.urls.length, 1, `网络超时不应回退包根，实际: ${c1.urls.join(', ')}`);
+
+      // 2) /latest 抛出普通网络断连（SOURCE_UNREACHABLE + networkLayer: true）→ 总请求数 === 1
+      const c2 = await runOneNoFallback(async () => {
+        throw new InstallerError('SOURCE_UNREACHABLE', 'ECONNRESET', { networkLayer: true });
+      });
+      assert.equal(c2.snap.status, 'error');
+      assert.equal(c2.urls.length, 1, `网络断连不应回退包根，实际: ${c2.urls.join(', ')}`);
+
+      // 3) /latest 返回 HTTP 503 与 504 → 均不回退包根（总请求数 === 1）
+      for (const code of [503, 504]) {
+        const cHttp = await runOneNoFallback(async () => new Response('Unavailable', { status: code }));
+        assert.equal(cHttp.snap.status, 'error');
+        assert.equal(cHttp.urls.length, 1, `HTTP ${code} 不应回退包根，实际: ${cHttp.urls.join(', ')}`);
+      }
+
+      // 4) /latest 与平台 /2.1.358 返回 HTTP 404 → 均正常回退包根元数据继续解析
+      const c404 = await runOneNoFallback(async (url) => {
+        const u = String(url);
+        if (u.endsWith('/latest')) {
+          return new Response('Not Found', { status: 404 });
+        }
+        if (u.endsWith('/@anthropic-ai%2Fclaude-code')) {
+          return new Response(JSON.stringify({ 'dist-tags': { latest: '2.1.358' } }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (u.endsWith('/2.1.358')) {
+          return new Response('Not Found', { status: 404 });
+        }
+        if (u.includes('claude-code-') && !u.endsWith('.tgz')) {
+          return new Response(JSON.stringify({
+            versions: {
+              '2.1.358': {
+                dist: {
+                  tarball: 'https://cdn.npmmirror.com/fake-2.1.358.tgz',
+                  integrity: 'sha512-AAAA==',
+                },
+              },
+            },
+          }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('Stop at tarball', { status: 500 });
+      });
+      assert.equal(c404.urls.length, 5, `HTTP 404 应回退两次包根并走到 tarball，实际: ${c404.urls.join(', ')}`);
+      assert.ok(c404.urls[0].endsWith('/latest'));
+      assert.ok(c404.urls[1].endsWith('/@anthropic-ai%2Fclaude-code'));
+      assert.ok(c404.urls[2].endsWith('/2.1.358'));
+      assert.ok(c404.urls[4].endsWith('/fake-2.1.358.tgz'));
     } finally {
       setLiveProxyDetector(null);
       _resetCliInstallerForTest();

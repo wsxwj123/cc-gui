@@ -94,6 +94,7 @@ const reconnectRef = { current: 0 };
 let _installPollTimer = null;
 let _guiCheckSeq = 0;
 let _ccCheckSeq = 0;
+let _ccInstallsSeq = 0;
 
 function dispatchRecheckUpdates() {
   try {
@@ -548,8 +549,10 @@ export const useUpdateStore = create((set, get) => {
     },
 
     loadCcInstalls: async () => {
+      const seq = ++_ccInstallsSeq;
       try {
         const d = await (await _adapters.fetch('/api/claude-installs')).json();
+        if (seq !== _ccInstallsSeq) return;
         set((s) => ({
           ccInstalls: d.installs || [],
           ccOverrideDead: d.overrideDead ? { override: d.override || '' } : null,
@@ -557,6 +560,7 @@ export const useUpdateStore = create((set, get) => {
           ...(d.overrideRestored ? { ccRestoredNote: d.overrideRestoredPath || '' } : { ccRestoredNote: s.ccRestoredNote }),
         }));
       } catch {
+        if (seq !== _ccInstallsSeq) return;
         set({ ccInstalls: [] });
       }
     },
@@ -788,6 +792,7 @@ export const useUpdateStore = create((set, get) => {
       _reconcilePromise = null;
       _guiCheckSeq = 0;
       _ccCheckSeq = 0;
+      _ccInstallsSeq = 0;
       reconnectRef.current = 0;
       if (_installPollTimer) {
         clearInterval(_installPollTimer);

@@ -152,13 +152,14 @@ const PLATFORM_MAP = Object.freeze({
 });
 
 export class InstallerError extends Error {
-  constructor(code, message, { status = 500, recoveryHint = null, networkLayer = false } = {}) {
+  constructor(code, message, { status = 500, recoveryHint = null, networkLayer = false, httpStatus = null } = {}) {
     super(message);
     this.name = 'InstallerError';
     this.code = code;
     this.status = status;
     this.recoveryHint = recoveryHint;
     this.networkLayer = networkLayer;
+    this.httpStatus = httpStatus;
   }
 }
 
@@ -1952,7 +1953,7 @@ async function fetchJsonSafe(url, { source, signal, headers = {}, fetchImpl = un
   try {
     if (!res.ok) {
       try { await res.body?.cancel(); } catch {}
-      throw new InstallerError('SOURCE_UNREACHABLE', `上游元数据请求失败 (HTTP ${res.status})`);
+      throw new InstallerError('SOURCE_UNREACHABLE', `上游元数据请求失败 (HTTP ${res.status})`, { httpStatus: res.status });
     }
     const text = await readResponseTextBounded(res, {
       maxBytes: METADATA_MAX_BODY_BYTES,
@@ -2003,19 +2004,17 @@ async function fetchTextSafe(url, { source, signal, headers = {}, fetchImpl = un
 }
 
 function shouldFallbackToNpmRootMeta(err) {
-  if (!err) return false;
-  if (err.networkLayer === true) return false;
+  if (!err || err.networkLayer === true) return false;
   if (
     err.code === 'NETWORK_TIMEOUT'
     || err.code === 'CANCELLED'
     || err.code === 'REDIRECT_BLOCKED'
-    || err.code === 'RESPONSE_TOO_LARGE'
     || err.code === 'ARCHIVE_TOO_LARGE'
     || err.code === 'ARCHIVE_UNSAFE'
   ) {
     return false;
   }
-  return true;
+  return err.httpStatus === 404 || err.httpStatus === 405 || err.httpStatus === 501;
 }
 
 async function executeSingleSourceAttempt({

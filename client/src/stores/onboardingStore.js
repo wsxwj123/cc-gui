@@ -158,7 +158,7 @@ export const useOnboardingStore = create((set, get) => {
           try {
             const u = useUpdateStore.getState();
             if (Array.isArray(u.ccInstalls)) {
-              const hasManaged = u.ccInstalls.some((i) => i.managed || i.method === 'managed');
+              const hasManaged = u.ccInstalls.some((i) => i?.managed || i?.method === 'managed');
               if (hasManaged !== data.managed.installed) {
                 void u.loadCcInstalls?.();
                 void u.loadCcVersion?.();
