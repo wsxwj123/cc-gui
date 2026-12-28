@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "channel": "stable",
+  "version": "135.0.7049.95",
+  "allowedHosts": {
+    "npmmirror": [
+      "cdn.npmmirror.com",
+      "registry.npmmirror.com"
+    ],
+    "official": [
+      "storage.googleapis.com",
+      "edgedl.me.gvt1.com",
+      "commondatastorage.googleapis.com"
+    ]
+  },
+  "mirrors": {
+    "npmmirror": "https://cdn.npmmirror.com/binaries/chrome-for-testing",
+    "official": "https://storage.googleapis.com/chrome-for-testing-public"
+  },
+  "platforms": {
+    "mac-arm64": {
+      "version": "135.0.7049.95",
+      "archivePath": "135.0.7049.95/mac-arm64/chrome-mac-arm64.zip",
+      "executableRelPath": "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+      "size": 158718948,
+      "sha256": "e6f79adde7a246c4569d5008c551e1ff36a756f4eb13bd9d6987a29512c49dcc",
+      "maxEntryBytes": 536870912,
+      "maxCompressionRatio": 20
+    },
+    "mac-x64": {
+      "version": "135.0.7049.95",
+      "archivePath": "135.0.7049.95/mac-x64/chrome-mac-x64.zip",
+      "executableRelPath": "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+      "size": 166681113,
+      "sha256": "949f46e9fd58b96a3c5fc436dde9b4aa04e683258a83867d6f0ec8abb58537ec",
+      "maxEntryBytes": 536870912,
+      "maxCompressionRatio": 20
+    },
+    "win64": {
+      "version": "135.0.7049.95",
+      "archivePath": "135.0.7049.95/win64/chrome-win64.zip",
+      "executableRelPath": "chrome-win64/chrome.exe",
+      "size": 166384933,
+      "sha256": "0bcaca111582ad41040010690e45bf31b784f521dc7c82ef022081cab6aa8110",
+      "maxEntryBytes": 536870912,
+      "maxCompressionRatio": 20
+    },
+    "linux64": {
+      "version": "135.0.7049.95",
+      "archivePath": "135.0.7049.95/linux64/chrome-linux64.zip",
+      "executableRelPath": "chrome-linux64/chrome",
+      "size": 169538784,
+      "sha256": "bf406b6de491825f7db9d4b635b9ba56a8e8b6e60fac130382f561bb62f12d7e",
+      "maxEntryBytes": 536870912,
+      "maxCompressionRatio": 20
+    }
+  }
+}

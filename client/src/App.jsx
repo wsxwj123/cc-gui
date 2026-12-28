@@ -209,6 +209,10 @@ import {
   hasActivePreviewSession,
   destroyActivePreviewSession,
 } from './utils/webPreviewSessionState.js';
+// r331b: 懒加载工作浏览器控制台面板，保持首屏主 chunk 轻量。
+const WorkBrowserPanel = React.lazy(() =>
+  import('./components/WorkBrowserPanel.jsx').then((m) => ({ default: m.WorkBrowserPanel })),
+);
 import { GuideTour } from './components/GuideTour.jsx';
 import { useResizable as useResizableHook, Splitter as SplitterCmp } from './hooks/useResizable.jsx';
 import { useAtomicIconGroup, useAtomicTopbarGroups } from './hooks/useAtomicIconGroup.js';
@@ -278,7 +282,7 @@ import {
   Archive, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
   Menu, SquarePen, Cpu, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
   Download, ClipboardCopy, LayoutGrid, MoreHorizontal, MoreVertical, Star, Puzzle, Package, LogOut,
-  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock, AppWindow,
+  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock, AppWindow, Globe,
 } from './components/Icon.jsx';
 import { buildFontEntries, groupFonts, detectFonts, platformCandidates, queryLocalFontFamilies } from './utils/systemFonts.js';
 import { copyText } from './utils/clipboard.js';
@@ -1279,6 +1283,8 @@ const PANEL_MAP = {
   artifacts: { label: '会话产物（Artifacts）', icon: Layers, component: ArtifactsPanel },
   // r331 本地网页预览：排在 artifacts 后、settings 前，保持 Cmd/Ctrl+1..9/0 键序纹丝不动。
   preview: { label: '网页预览（本地开发服务）', icon: AppWindow, component: WebPreviewPanel },
+  // r331b 工作浏览器控制台：排在 preview 后、settings 前，保持 Cmd/Ctrl+1..9/0 与默认 4 格不变。
+  browser: { label: '工作浏览器（受控 Chrome/Edge）', icon: Globe, component: WorkBrowserPanel },
   // 文案改名(用户指定,仅显示名,id/组件/事件不动):坞入口叫「设置」,本面板入口叫「通用」。
   settings: { label: '通用', icon: Settings, component: SettingsPanel },
 };
@@ -1541,7 +1547,7 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
 // 保留 PANEL_SHORT 与 PANEL_MAP 原始键序（Cmd/Ctrl+1..9/0 快捷键与视觉顺序解耦、一字不变）。
 const PANEL_SHORT = {
   files: '文件', term: '终端', monitor: '监控', agents: 'Agent', usage: '用量', processes: '进程',
-  changes: '审查', mcp: '工具', skills: '技能', memory: '指令', image: '生图', market: '市场', automations: '自动化', artifacts: '产物', preview: '预览', settings: '设置',
+  changes: '审查', mcp: '工具', skills: '技能', memory: '指令', image: '生图', market: '市场', automations: '自动化', artifacts: '产物', preview: '预览', browser: '浏览器', settings: '设置',
 };
 
 // Tracks whether the viewport is phone-sized (≤767px). Drives the mobile

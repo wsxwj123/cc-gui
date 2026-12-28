@@ -78,6 +78,16 @@ import tunnelRoutes from './routes/tunnel.js'; // r335 加密公网隧道控制�
 import remoteHostsRoutes from './routes/remote-hosts.js'; // r335 远程主机 SSH 管理
 import webPreviewRoutes from './routes/web-preview.js'; // r331 本地网页预览控制路由
 import { isActivePreviewProxyOrigin, shutdownWebPreviewProxy } from './services/web-preview-proxy.js';
+import managedBrowserRoutes, {
+  managedBrowserInternalMcpRouter,
+  managedBrowserPreGate,
+} from './routes/managed-browser.js'; // r331b 专属隔离工作浏览器
+import {
+  configureManagedBrowserController,
+  installManagedBrowserSession,
+  shutdownManagedBrowser,
+} from './services/managed-browser-controller.js';
+import { sweepImportTempOnBoot } from './services/managed-browser-import.js';
 import { configureTunnelRuntime, isTunnelActiveOrStarting } from './services/cloudflared-tunnel.js';
 import {
   localOnlyAndScopeGateMiddleware,
@@ -345,6 +355,8 @@ let lanMode = HOST === '0.0.0.0';
 const app = express();
 // r335: 应用级统一请求路径规范化（必须最前：原始 target 必以 / 开头且不含 #，解码失败/控制符/\ 返 400 INVALID_REQUEST_PATH）
 app.use(pathNormalizationMiddleware);
+// r331b (选项 A): 独立内部 MCP 通道挂载在全局 25mb jsonParser / window-gate / authMiddleware 之前，自带 5 重独立门禁
+app.use(managedBrowserInternalMcpRouter);
 // r300 (A02): 确保 /api/automations* 的全部响应（含 Host/CORS/K3 403、鉴权 401 及 JSON 解析错 400）均携带 no-store 头。
 app.use('/api/automations', (_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -356,9 +368,14 @@ app.use(['/api/cli-installer', '/api/onboarding', '/api/skills'], (_req, res, ne
   res.setHeader('Cache-Control', 'no-store');
   next();
 });
-// r335/r331: 确保 /api/tunnel*、/api/remote-hosts* 与 /api/web-preview* 的全部响应均携带 no-store 头（双轨 OR 匹配）。
+// r335/r331/r331b: 确保 /api/tunnel*、/api/remote-hosts*、/api/web-preview* 与 /api/managed-browser* 的全部响应均携带 no-store 头（双轨 OR 匹配）。
 app.use((req, res, next) => {
-  if (matchesApiPrefix(req, '/api/tunnel') || matchesApiPrefix(req, '/api/remote-hosts') || matchesApiPrefix(req, '/api/web-preview')) {
+  if (
+    matchesApiPrefix(req, '/api/tunnel')
+    || matchesApiPrefix(req, '/api/remote-hosts')
+    || matchesApiPrefix(req, '/api/web-preview')
+    || matchesApiPrefix(req, '/api/managed-browser')
+  ) {
     res.setHeader('Cache-Control', 'no-store');
   }
   next();
@@ -449,6 +466,8 @@ app.use(cors((req, cb) => cb(null, {
     return originCb(err);
   },
 })));
+// r331b: 受管工作浏览器专属前置门禁（位于 Host/CORS 之后、K3 与 window-gate 之前：强制回环、Sec-Fetch-Site 与桌面宿主 28+7 管理凭证）
+app.use(managedBrowserPreGate);
 // K3(r156,规则见 services/auth.js 的 checkNoOriginFetchSite):双轨 OR 覆盖所有 /api 及路径变体。
 app.use((req, res, next) => {
   if (!matchesApiPrefix(req, '/api')) return next();
@@ -520,8 +539,13 @@ app.use((req, res, next) => {
   const np = req.normalizedPath || req.path || '';
   const rawP = req.path || '';
   const rawNorm = rawP.toLowerCase().replace(/\/+$/, '');
-  // r335/r331: /api/tunnel/*、/api/remote-hosts/*（16 KiB）与 /api/web-preview/*（8 KiB）使用路由级严格 JSON 解析器（双轨 OR 匹配）
-  if (matchesApiPrefix(req, '/api/tunnel') || matchesApiPrefix(req, '/api/remote-hosts') || matchesApiPrefix(req, '/api/web-preview')) {
+  // r335/r331/r331b: /api/tunnel/*、/api/remote-hosts/*、/api/web-preview/* 与 /api/managed-browser/* 使用各自路由级严格 JSON 解析器（跳过 25mb 全局解析器）
+  if (
+    matchesApiPrefix(req, '/api/tunnel')
+    || matchesApiPrefix(req, '/api/remote-hosts')
+    || matchesApiPrefix(req, '/api/web-preview')
+    || matchesApiPrefix(req, '/api/managed-browser')
+  ) {
     return next();
   }
   if (req.method === 'POST' && (isChatBodyPath(np) || isChatBodyPath(rawP) || isQueueBodyPath(np) || isQueueBodyPath(rawP))) {
@@ -807,12 +831,16 @@ app.use('/api', artifactsBodyErrorHandler); // 把 /api/artifacts/export 与 /ap
 app.use('/api', tunnelRoutes); // r335 加密公网隧道控制面（本机专属 + 路由级 16 KiB JSON 解析）
 app.use('/api', remoteHostsRoutes); // r335 远程主机 SSH 管理（本机专属 + 路由级 16 KiB JSON 解析）
 app.use('/api', webPreviewRoutes); // r331 本地网页预览控制路由（本机专属 + 路由级 8 KiB JSON 解析）
+app.use('/api', managedBrowserRoutes); // r331b 专属隔离工作浏览器（本机专属 + 路由级三级严格 JSON 解析）
+configureManagedBrowserController({ port: PORT });
 configureTunnelRuntime({ port: PORT, broadcastLocal: broadcastLocalOnly });
 // r151b:向 chat.js 挂跨会话钩子 —— /chat 入口钩子常驻(请求没带两个新字段时立即放行),回合开始 / 结束钩子只在总开关开着时挂。
 // 在 server.listen 之前做,保证第一个 /chat 请求到来时入口钩子已在位。
 installXsessionRuntime();
 // r250:向 chat.js 挂电脑操控会话注入钩子(冷启前建运行时、按会话注入两个 MCP、工具名单、令牌登记)。
 installComputerUseSession({ port: PORT });
+// r331b (选项 A): 独立注册受管工作浏览器 MCP 会话注入钩子（服从 headless/disableBrowserTools/aiBridgeEnabled）。
+installManagedBrowserSession({ port: PORT });
 // r250 T5:确认卡通道装配(令牌校验、权限档来源、会话结束/停止钩子)。
 installComputerUseAccess();
 // r250 T6:电脑操控启动引导(单实例目录锁、陈旧残留清理、前台到期恢复、权限基线、退出停运行时并释放锁)。
@@ -1533,6 +1561,7 @@ registerShutdownTask('gemini-proxy', () => stopGeminiProxy(), { phase: 'release'
 registerShutdownTask('web-preview-proxy', () => shutdownWebPreviewProxy(), { phase: 'release' });
 registerShutdownTask('cli-installer', shutdownCliInstaller, { phase: 'kill' });
 registerShutdownTask('skills-stage-cleanup', cleanupAllSkillStagesSync, { phase: 'kill' });
+registerShutdownTask('managed-browser', shutdownManagedBrowser, { phase: 'kill' });
 installShutdownSignals();
 
 // 运行时切换监听地址(局域网开关),不重启进程。Tauri 双击启动没有 watchdog,靠它
@@ -1672,6 +1701,8 @@ server.listen(PORT, HOST, () => {
   sweepManagedCliOnBoot().catch((e) => console.warn('[cli-installer] boot sweep failed:', e?.message || e));
   // r332: 启动清理遗留技能暂存目录与孤儿 .cgui-installing-*（仅目标完好时清理 .cgui-backup-*）
   sweepSkillStageOnBoot().catch((e) => console.warn('[skills] boot stage sweep failed:', e?.message || e));
+  // r331b: 启动清扫遗留超过 5 分钟的本机浏览器资料导入临时目录 .tmp-import/
+  sweepImportTempOnBoot().catch((e) => console.warn('[managed-browser] boot tmp-import sweep failed:', e?.message || e));
   // r26-H3:旧版落盘的 custom-providers.json 可能是 0644,启动时 best-effort 收 0600。
   ensureCustomProvidersMode().catch(() => {});
   // r333: 主动异步预热全池密钥与备注快照（custom-providers / settings.json / cc-switch），消除冷启动脱敏盲区。

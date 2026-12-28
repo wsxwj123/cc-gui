@@ -28,6 +28,7 @@ const LOCAL_ONLY_ANY_METHOD_PREFIXES = [
   '/api/web-preview',
   '/api/bots',
   '/api/remote-control',
+  '/api/managed-browser',
 ];
 
 // 本机系统交互（打开外部程序/访达/系统设置/目录选择器/截屏）任意 HTTP 方法一律硬隔离
@@ -558,9 +559,10 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
       detail: `${req.method} ${normPath}`,
     });
     const isWebPreview = matchPrefix(normPath, '/api/web-preview') || matchPrefix(literalPath, '/api/web-preview');
+    const isMb = matchPrefix(normPath, '/api/managed-browser') || matchPrefix(literalPath, '/api/managed-browser');
     return res.status(403).json({
       ok: false,
-      code: isWebPreview ? 'PREVIEW_LOCAL_ONLY' : 'LOCAL_ONLY',
+      code: isWebPreview ? 'PREVIEW_LOCAL_ONLY' : (isMb ? 'MB_LOCAL_ONLY' : 'LOCAL_ONLY'),
       error: isWebPreview
         ? '本地网页预览仅限电脑本机回环访问，远程或隧道访问已拦截'
         : '该功能仅限电脑本机操作，远程访问已拦截',

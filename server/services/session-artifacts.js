@@ -5,6 +5,7 @@ import { lstat, open, readdir, readlink, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { RUNTIME_DIR } from '../computer-use/cu-common.js';
+import { isManagedBrowserProtectedPath } from '../utils/managed-browser-guard.js';
 import {
   artifactBasename,
   contentHashOf,
@@ -77,7 +78,7 @@ export const PROTECTED_HOME_RELPATHS = Object.freeze([
   '.claude.json',
 ]);
 const PROTECTED_HOME_RELPATHS_SET = new Set(PROTECTED_HOME_RELPATHS.map((p) => p.toLowerCase()));
-const PROTECTED_HOME_DIR_PREFIXES = ['.ssh', '.gnupg', '.aws', '.claude-gui/cu-runtime'];
+const PROTECTED_HOME_DIR_PREFIXES = ['.ssh', '.gnupg', '.aws', '.claude-gui/cu-runtime', '.claude-gui/browser-profiles', '.claude-gui/managed-browser'];
 
 // POST /api/artifacts/export 全来源禁用的任意层级高危隐藏目录子树
 export const HIGH_RISK_HIDDEN_DIRS = Object.freeze(new Set([
@@ -475,6 +476,7 @@ export function isProtectedArtifactPath(rawPath, realPath = null, { home } = {})
   const runtimeNorms = resolveRuntimeDirCandidates();
 
   for (const cand of candidates) {
+    if (isManagedBrowserProtectedPath(cand, { home })) return true;
     const { path: stripped, isUnsafeNetworkOrDevice } = stripLocalWinLongPrefix(cand);
     if (isUnsafeNetworkOrDevice) return true;
     if (hasWindowsReservedOrAds(stripped)) return true;

@@ -157,6 +157,9 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/SidebarUpdateControl.jsx', what: '更新浮层未安装态手动指定 claude 路径输入框(r325b)', anchor: 'placeholder="claude 可执行文件的完整路径"', action: 'switchActive(manualPath.trim())' },
   { file: 'client/src/components/WebPreviewPanel.jsx', what: '本地网页预览地址栏输入框(r331)', anchor: 'data-testid="web-preview-url-input"', action: 'submitUrlInput()' },
   { file: 'client/src/components/WebPreviewPanel.jsx', what: '本地网页预览 1A 就地评论输入框(r331)', anchor: 'data-testid="web-preview-comment-input"', action: 'submitPopoverPrimary()' },
+  { file: 'client/src/components/WorkBrowserPanel.jsx', what: '工作浏览器地址栏输入框(r331b)', anchor: 'data-testid="mb-address-input"', action: 'submitAddressNavigation()' },
+  { file: 'client/src/components/WorkBrowserPanel.jsx', what: '工作浏览器侧栏安全评论输入框(r331b)', anchor: 'data-testid="mb-sidebar-comment-input"', action: 'submitSidebarComment()' },
+  { file: 'client/src/components/WorkBrowserPanel.jsx', what: '工作浏览器评论行内编辑输入框(r331b)', anchor: 'data-testid="mb-edit-comment-input"', action: 'submitEditAnnotation()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
@@ -186,6 +189,7 @@ const K5_LISTENERS = [
   { file: 'client/src/components/SidebarUpdateControl.jsx', what: '移动端更新毛玻璃模态 Esc 关闭(r325b)', within: 'export function MobileUpdateModalHost(', anchor: 'const onEsc = (e) =>', action: 'closeModal()' },
   { file: 'client/src/components/WebPreviewPanel.jsx', what: '本地网页预览 1A 就地评论浮层 Esc 取消(r331)', within: 'export function WebPreviewPanel(', anchor: 'const onEsc = (e) =>', action: 'closePopoverRef.current?.()' },
   { file: 'client/src/components/WebPreviewPanel.jsx', what: '本地网页预览地址栏 Esc 还原(r331)', within: 'export function WebPreviewPanel(', anchor: 'const onUrlEsc = (e) =>', action: 'setDraftUrl(' },
+  { file: 'client/src/components/BrowserImportModal.jsx', what: '工作浏览器本机资料导入对话框 Esc 关闭(r331b)', anchor: 'const onEsc = (e) =>', action: 'onCloseRef.current?.()' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
 for (const site of K5_LISTENERS) {

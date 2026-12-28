@@ -356,9 +356,9 @@ check('M6-2 全部 26 套家族精确排序、5 套深色经典亮强调色与 5
 });
 
 // ── 3. 模块 2：直列导航元数据、清洗与老用户兼容 ─────────────────────────
-check('M2-1 默认 4 项与 14 项完整 navLabel 合规', () => {
+check('M2-1 默认 4 项与 16 项完整 navLabel 合规', () => {
   assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'mcp', 'skills', 'market']);
-  assert.equal(TOOL_PANEL_IDS.length, 14);
+  assert.equal(TOOL_PANEL_IDS.length, 16);
   for (const id of TOOL_PANEL_IDS) {
     const meta = PANEL_META[id];
     assert.ok(meta && typeof meta.navLabel === 'string' && meta.navLabel.trim().length >= 2, `${id} 缺少合法 navLabel`);

@@ -13,6 +13,7 @@ import {
   sendSensitiveLocalOnly,
 } from '../services/local-only-gate.js';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
+import { isManagedBrowserProtectedPath } from '../utils/managed-browser-guard.js';
 import {
   PATH_GATE_TIMEOUT_MS,
   REALPATH_TIMED_OUT,
@@ -95,7 +96,14 @@ export const PROTECTED_WRITE_RELPATHS = new Set([
 const PROTECTED_WRITE_RELPATHS_LOWER = new Set(
   [...PROTECTED_WRITE_RELPATHS].map((p) => p.replace(/\\/g, '/').toLowerCase()),
 );
-const PROTECTED_HOME_DIR_PREFIXES = ['.ssh', '.gnupg', '.aws', '.claude-gui/cu-runtime'];
+const PROTECTED_HOME_DIR_PREFIXES = [
+  '.ssh',
+  '.gnupg',
+  '.aws',
+  '.claude-gui/cu-runtime',
+  '.claude-gui/browser-profiles',
+  '.claude-gui/managed-browser',
+];
 const NTFS_ADS_RE = /::\$[A-Za-z0-9_]+|:\$DATA\b/i;
 
 function normalizeProtectedRelForMatch(relPath) {
@@ -245,7 +253,7 @@ export function precheckProtectedLexical(rawPath, { includeAncestors = false, ho
   }
   const pathMod = isWin ? win32 : posix;
   const basePath = isWin ? stripWin32LongPrefix(stripped.path) : stripped.path;
-  if (isRuntimeDirPath(basePath, { includeAncestors, isWin })) {
+  if (isRuntimeDirPath(basePath, { includeAncestors, isWin }) || isManagedBrowserProtectedPath(rawPath, { includeAncestors, home, platform: isWin ? 'win32' : process.platform })) {
     return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '该文件受安全策略保护,不提供通用文件访问' };
   }
   const homeLex = pathMod.resolve(isWin ? stripWin32LongPrefix(home) : home);
@@ -318,10 +326,10 @@ export async function isProtectedHomePath(
     if (stripped.isUnsafeNetworkOrDevice || isWindowsNetworkPath(stripped.path, isWin ? 'win32' : 'posix')) return true;
     const candBase = isWin ? stripWin32LongPrefix(stripped.path) : stripped.path;
     const candLex = pathMod.resolve(candBase);
-    if (isRuntimeDirPath(candLex, { includeAncestors, isWin })) return true;
+    if (isRuntimeDirPath(candLex, { includeAncestors, isWin }) || isManagedBrowserProtectedPath(cand, { includeAncestors, home, platform: isWin ? 'win32' : process.platform })) return true;
     const candReal = await resolveBestEffortRealpath(candBase, { realpathFn, timeoutMs, isWin });
     if (candReal === REALPATH_TIMED_OUT) return true;
-    if (typeof candReal === 'string' && candReal && isRuntimeDirPath(candReal, { includeAncestors, isWin })) return true;
+    if (typeof candReal === 'string' && candReal && (isRuntimeDirPath(candReal, { includeAncestors, isWin }) || isManagedBrowserProtectedPath(candReal, { includeAncestors, home, platform: isWin ? 'win32' : process.platform }))) return true;
     for (const root of homeRoots) {
       for (const p of [candLex, candReal]) {
         if (typeof p !== 'string' || !p) continue;
@@ -406,6 +414,12 @@ export async function safePath(p) {
     err.status = 403;
     throw err;
   }
+  // r331b: 受管工作浏览器档案与独立内核目录整棵子树一律拒绝。
+  if (isManagedBrowserProtectedPath(p) || isManagedBrowserProtectedPath(g.real)) {
+    const err = new Error('该路径属于受管浏览器保护目录,不提供访问');
+    err.status = 403;
+    throw err;
+  }
   return g.real;
 }
 
@@ -486,9 +500,16 @@ router.get('/files/search', async (req, res) => {
     if (!isLocal && typeof req.query.cwd === 'string' && await isRemoteSensitiveHomePath(req.query.cwd, null, { home: HOME })) {
       return sendSensitiveLocalOnly(req, res, 'GET /api/files/search (sensitive dir)');
     }
+    const lexBlocked = precheckProtectedLexical(req.query.cwd);
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
+    }
     const cwd = await safePath(req.query.cwd);
     if (!isLocal && await isRemoteSensitiveHomePath(req.query.cwd, cwd, { home: HOME })) {
       return sendSensitiveLocalOnly(req, res, 'GET /api/files/search (sensitive dir)');
+    }
+    if (isManagedBrowserProtectedPath(cwd)) {
+      return res.status(403).json({ error: '访问拒绝：受管浏览器隔离目录禁止经通用文件接口读写' });
     }
     const q = String(req.query.q || '').toLowerCase();
     const all = await listProjectFiles(cwd, { isLocal });
@@ -509,6 +530,10 @@ router.get('/files/list', async (req, res) => {
     const isLocal = isLocalReq(req);
     if (!isLocal && typeof req.query.path === 'string' && await isRemoteSensitiveHomePath(req.query.path, null, { home: HOME })) {
       return sendSensitiveLocalOnly(req, res, 'GET /api/files/list (sensitive dir)');
+    }
+    const lexBlocked = precheckProtectedLexical(req.query.path);
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
     }
     const real = await safePath(req.query.path);
     if (!isLocal && await isRemoteSensitiveHomePath(req.query.path, real, { home: HOME })) {
@@ -905,7 +930,7 @@ async function resolveOfficeRequestPath(rawPath, expectedExt) {
     throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '无法解析目标文件路径');
   }
 
-  if (isCuaRuntimePath(gate.real) || isProtectedArtifactPath(rawPath, gate.real)) {
+  if (isCuaRuntimePath(gate.real) || isManagedBrowserProtectedPath(rawPath) || isManagedBrowserProtectedPath(gate.real) || isProtectedArtifactPath(rawPath, gate.real)) {
     throw new OfficeError(403, 'OFFICE_FORBIDDEN', '该路径受安全策略保护，禁止访问');
   }
 
@@ -1244,8 +1269,8 @@ router.post('/files/reveal', async (req, res) => {
   }
   // 冷启预热 $HOME / RUNTIME_DIR 真实路径缓存（异步限时），避免自定义软链 $HOME 首调漏预检
   await ensureHomeRealCached();
-  // 先于磁盘存在性探测拦截受保护凭据路径，消除 403/404 存在性侧信道
-  if (isProtectedArtifactPath(stripped.path, null)) {
+  // 先于磁盘存在性探测拦截受保护凭据与受管浏览器目录路径，消除 403/404 存在性侧信道
+  if (isProtectedArtifactPath(stripped.path, null) || precheckProtectedLexical(stripped.path) || isManagedBrowserProtectedPath(stripped.path)) {
     return res.status(403).json({ ok: false, code: 'FILE_REVEAL_FORBIDDEN', error: '该路径受安全策略保护，禁止定位' });
   }
 
@@ -1268,7 +1293,7 @@ router.post('/files/reveal', async (req, res) => {
       return res.status(400).json({ ok: false, code: 'FILE_REVEAL_INVALID_PATH', error: gate.message });
     }
 
-    if (isProtectedArtifactPath(stripped.path, gate.real)) {
+    if (isProtectedArtifactPath(stripped.path, gate.real) || isManagedBrowserProtectedPath(gate.real)) {
       return res.status(403).json({ ok: false, code: 'FILE_REVEAL_FORBIDDEN', error: '该路径受安全策略保护，禁止定位' });
     }
 
@@ -1455,9 +1480,16 @@ router.post('/files/watch', async (req, res) => {
     if (!isLocal && typeof req.body?.path === 'string' && await isRemoteSensitiveHomePath(req.body.path, null, { home: HOME })) {
       return sendSensitiveLocalOnly(req, res, 'POST /api/files/watch (sensitive dir)');
     }
+    const lexBlocked = precheckProtectedLexical(req.body?.path);
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
+    }
     const real = await safePath(req.body?.path);
     if (!isLocal && await isRemoteSensitiveHomePath(req.body?.path, real, { home: HOME })) {
       return sendSensitiveLocalOnly(req, res, 'POST /api/files/watch (sensitive dir)');
+    }
+    if (isManagedBrowserProtectedPath(real)) {
+      return res.status(403).json({ error: '访问拒绝：受管浏览器隔离目录禁止经通用文件接口读写' });
     }
     const st = await stat(real);
     if (!st.isDirectory()) return res.status(400).json({ error: 'not a directory' });

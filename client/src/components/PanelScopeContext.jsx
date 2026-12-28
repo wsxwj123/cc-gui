@@ -47,6 +47,7 @@ const PANEL_ICONS = Object.freeze({
   automations: Clock,
   artifacts: Layers,
   preview: AppWindow,
+  browser: Globe,
   settings: Settings,
 });
 

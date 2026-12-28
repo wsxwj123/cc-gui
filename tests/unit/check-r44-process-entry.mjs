@@ -19,12 +19,13 @@ const procPanel = read('client/src/components/ProcessPanel.jsx');
 //    每项在 App.jsx PANEL_MAP 中均有定义。
 assert.ok(!/const RAIL_PANEL_IDS\b/.test(app), '旧右侧竖轨 RAIL_PANEL_IDS 已删除');
 assert.ok(!/function RightPanelRail\b/.test(app), '旧右侧竖轨 RightPanelRail 已删除');
-assert.equal(TOOL_PANEL_IDS.length, 15, `15 功能面板清单长度须为 15(实际 ${TOOL_PANEL_IDS.length})`);
-assert.ok(TOOL_PANEL_IDS.includes('processes'), '15 功能面板清单须包含 processes');
-assert.ok(TOOL_PANEL_IDS.includes('automations'), '15 功能面板清单须包含 automations');
-assert.ok(TOOL_PANEL_IDS.includes('artifacts'), '15 功能面板清单须包含 artifacts');
-assert.ok(TOOL_PANEL_IDS.includes('preview'), '15 功能面板清单须包含 preview');
-assert.ok(!TOOL_PANEL_IDS.includes('settings'), '15 功能面板清单不得包含底栏独立入口 settings');
+assert.equal(TOOL_PANEL_IDS.length, 16, `16 功能面板清单长度须为 16(实际 ${TOOL_PANEL_IDS.length})`);
+assert.ok(TOOL_PANEL_IDS.includes('processes'), '16 功能面板清单须包含 processes');
+assert.ok(TOOL_PANEL_IDS.includes('automations'), '16 功能面板清单须包含 automations');
+assert.ok(TOOL_PANEL_IDS.includes('artifacts'), '16 功能面板清单须包含 artifacts');
+assert.ok(TOOL_PANEL_IDS.includes('preview'), '16 功能面板清单须包含 preview');
+assert.ok(TOOL_PANEL_IDS.includes('browser'), '16 功能面板清单须包含 browser');
+assert.ok(!TOOL_PANEL_IDS.includes('settings'), '16 功能面板清单不得包含底栏独立入口 settings');
 assert.ok(sidebarPanels.includes('TOOL_PANEL_IDS'), 'SidebarQuickPanels 消费 TOOL_PANEL_IDS');
 assert.ok(sidebarPanels.includes('data-cgui="settings-btn"'), 'SidebarQuickPanels 独立渲染底栏 settings-btn');
 for (const id of PANEL_MAP_ORDER) {
