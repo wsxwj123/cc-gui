@@ -42,7 +42,7 @@ Everything the `claude` CLI can do, made visual — plus shell-only conveniences
 - The session title row, the phone top bar and the end of each reply show this turn's hit rate; the context-badge popover shows the average
 
 **Permissions & planning**
-- Six permission modes (default / acceptEdits / plan / auto / don't-disturb / bypass), switchable mid-run; graphical permission cards; a permission-rules page
+- Six permission modes (default / acceptEdits / plan / auto / don't-disturb / bypass), switchable mid-run; graphical permission cards; a permission-rules page with live validation, inline editing, an MCP parameter-rule builder (`mcp__<server>__<tool>(<param>:<pattern>)` for `deny` / `ask`), Windows drive-letter ambiguity hints, and strict runtime enforcement across all 6 modes and headless automations
 - **Auto mode & interactive denial cards** — a reviewer model checks each tool call: safe ones run, uncovered calls fall back to manual confirmation via `askWhenAutoModeCannotCheck` (honoring `suppressAlwaysAllowRule`), and explicit denials raise interactive cards offering "Allow once & continue / Always allow & continue / Deny" backed by one-time parameter-fingerprint tokens, circuit breakers, and strict allowlist validation for permanent rules. Works directly with the official provider; for third-party providers turn it on in Settings → Permissions (you can pick the reviewer model), and dangerous commands still require confirmation
 - **Don't-disturb mode** — read-only actions and MCP tools you ticked for auto-run go ahead; everything else is refused without a prompt
 - Permission cards show why they were raised; refused actions leave a note in the message stream (tool and reason)
@@ -82,6 +82,7 @@ Everything the `claude` CLI can do, made visual — plus shell-only conveniences
 - **Scheduled automations & inbox** — run unattended tasks on weekly, interval, or one-shot schedules (IANA timezone wall-clock) in a target workspace or isolated worktree (new or reused); paused by default with `permissions.denyInsteadOfPrompting` enabled by default (toggleable per task), one-click run-now, and cancel; includes an Automations Inbox for run summaries and safe worktree cleanup, with computer-use tools forcibly disabled
 - **Workflow resume & subagent controls** — one-click checkpoint resume for failed/interrupted workflows (skipping completed steps), single-subagent stop without interrupting the parent session, and context-preserving follow-up input for finished regular subagents
 - **Memory Git-root alignment & limit alerts** — aligns auto-memory with the CLI Git main-repo / linked-worktree root rule and highlights truncation warnings when `MEMORY.md` exceeds 200 lines or 25,000 bytes; Settings also includes a "Disable response compression" toggle for both CLI and local proxies
+- **Multi-window conflict & cross-provider resume notices** — shows a non-blocking banner with one-click refresh when the same session is open in multiple windows/hosts or updated externally, and warns when resuming an older session after switching Provider / account (with one-click "New session" or persistent dismiss)
 - Custom titles, archiving, auto titles, session fork, targeted compaction & trim, per-turn spend cap; custom titles are written into the session record so the `claude --resume` picker in a terminal shows them too
 - **Goal (`/goal`) status** — the session header shows "goal in progress"; auto-continue and goal completion leave marks in the message stream
 - Scheduled tasks (`/loop`) are in the command list; sessions that created one keep their process alive instead of being reclaimed when idle
@@ -103,7 +104,7 @@ Everything the `claude` CLI can do, made visual — plus shell-only conveniences
 - Reach it from your phone over a private network (Tailscale, etc.) with an access password; take over a session from your phone
 
 **Updates & environment**
-- GUI self-update with live progress; update / install / switch the Claude CLI from the GUI; environment checks (node / claude / python / uv / git)
+- GUI self-update with live progress; update / install / switch the Claude CLI from the GUI; environment checks (node / claude / python / uv / git), read-only local configuration diagnostics (`CLAUDE_CONFIG_DIR` unexpanded `~` warnings and broken Agent / Skill / Hook inspection), and on-demand `claude doctor` API connectivity diagnostics with credential redaction
 - On Windows, an npm-installed `claude` is a batch shim; the app resolves it to the real executable inside the package before running it
 - When an MCP command is not on PATH, common install folders are searched (`%USERPROFILE%\.local\bin`, `%APPDATA%\npm`, Python `Scripts`, …); if it still isn't found, the command name is reported with a hint to enter an absolute path
 
