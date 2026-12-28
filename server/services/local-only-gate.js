@@ -30,12 +30,25 @@ const LOCAL_ONLY_ANY_METHOD_PREFIXES = [
   '/api/remote-control',
 ];
 
+// 本机系统交互（打开外部程序/访达/系统设置/目录选择器/截屏）任意 HTTP 方法一律硬隔离
+const LOCAL_ONLY_ANY_METHOD_EXACT = new Set([
+  '/api/file/open',
+  '/api/files/open',
+  '/api/files/reveal',
+  '/api/reveal-path',
+  '/api/settings/reveal',
+  '/api/image/reveal',
+  '/api/worktree/reveal',
+  '/api/system/open-fda-settings',
+  '/api/open-url',
+  '/api/pick-directory',
+  '/api/screenshot',
+]);
+
+const SESSION_BACKUP_REVEAL_RE = /^\/api\/sessions\/[^/]+\/backups\/[^/]+\/reveal$/;
+
 function matchPrefix(normPath, prefix) {
   return normPath === prefix || normPath.startsWith(`${prefix}/`);
-}
-
-function matchWildcardPrefix(normPath, prefix) {
-  return normPath === prefix || normPath.startsWith(`${prefix}/`) || normPath.startsWith(`${prefix}-`);
 }
 
 /** 判定 (method, normPath) 是否属于对全部非本机来源硬隔离的绝对 LOCAL_ONLY 端点。 */
@@ -46,16 +59,14 @@ export function isAbsoluteLocalOnlyEndpoint(method, normPath) {
   for (const pref of LOCAL_ONLY_ANY_METHOD_PREFIXES) {
     if (matchPrefix(normPath, pref)) return true;
   }
+  if (LOCAL_ONLY_ANY_METHOD_EXACT.has(normPath) || SESSION_BACKUP_REVEAL_RE.test(normPath)) {
+    return true;
+  }
 
   if (m === 'POST') {
     if (
       normPath === '/api/restart'
       || normPath === '/api/permissions/request'
-      || normPath === '/api/screenshot'
-      || normPath === '/api/pick-directory'
-      || normPath === '/api/open-url'
-      || normPath === '/api/files/open'
-      || normPath === '/api/files/reveal'
       || normPath === '/api/claude-install'
       || normPath === '/api/env-check/install'
       || normPath === '/api/download-update'
@@ -78,21 +89,29 @@ export function isAbsoluteLocalOnlyEndpoint(method, normPath) {
 }
 
 // ── 2. 动态托管隧道分级访问策略（lan-parity / standard / readonly-approve） ───
-const STANDARD_READONLY_ONLY_PREFIXES = [
-  '/api/files',
-  '/api/artifacts',
-  '/api/checkpoints',
-  '/api/settings',
-  '/api/mcp',
-  '/api/automations',
-  '/api/skills',
-  '/api/agents',
-  '/api/skins',
-  '/api/image-providers',
-  '/api/prompt-templates',
-  '/api/worktree',
-  '/api/git',
-];
+// standard 档非只读接口采用严格 Fail-Closed 显式白名单：
+// 仅放行契约 §1.3 规定的常规会话交互、排队/中止/转向、单次审批、附件上传与非配置类会话重命名/置顶；
+// 其余一切 POST/PUT/PATCH/DELETE（含钩子、插件、自定义 Provider、模型/缓存/记忆/信任/回滚/进程/偏好配置等）一律 403 TUNNEL_SCOPE_RESTRICTED。
+const STANDARD_ALLOWED_NON_READ_EXACT = new Set([
+  'POST:/api/login',
+  'POST:/api/logout',
+  'POST:/api/chat',
+  'POST:/api/chat/steer',
+  'POST:/api/chat/queue',
+  'POST:/api/chat/queue/withdraw',
+  'POST:/api/chat/queue/promote',
+  'POST:/api/chat/queue/status',
+  'POST:/api/chat/title',
+  'POST:/api/chat/btw',
+  'POST:/api/subagents/followup',
+  'POST:/api/upload',
+  'POST:/api/upload/check',
+  'PUT:/api/prefs/custom-titles',
+  'PUT:/api/prefs/pinned',
+]);
+
+const CHAT_STOP_RE = /^\/api\/chat\/[^/]+\/(?:stop|stop-task|stop-workflow-agent)$/;
+const SESSION_ATTACHMENTS_RE = /^\/api\/sessions\/[^/]+\/attachments$/;
 
 const READONLY_APPROVE_READ_EXACT = new Set([
   '/api/health',
@@ -149,33 +168,23 @@ export function evaluateManagedTunnelPolicy(accessProfile, method, normPath) {
   }
 
   if (profile === 'standard') {
-    if (m === 'POST' && normPath === '/api/chat/permission-mode') {
-      return {
-        allowed: false,
-        code: 'TUNNEL_SCOPE_RESTRICTED',
-        error: '当前公网访问模式（standard）禁止切换会话权限档位',
-      };
+    if (isRead || m === 'OPTIONS') {
+      return { allowed: true };
     }
-    if (!isRead) {
-      for (const pref of STANDARD_READONLY_ONLY_PREFIXES) {
-        if (pref === '/api/files') {
-          if (matchPrefix(normPath, pref)) {
-            return {
-              allowed: false,
-              code: 'TUNNEL_SCOPE_RESTRICTED',
-              error: '当前公网访问模式（standard）仅允许只读浏览文件',
-            };
-          }
-        } else if (matchWildcardPrefix(normPath, pref)) {
-          return {
-            allowed: false,
-            code: 'TUNNEL_SCOPE_RESTRICTED',
-            error: '当前公网访问模式（standard）禁止修改配置、扩展、制品或检查点',
-          };
-        }
-      }
+    if (STANDARD_ALLOWED_NON_READ_EXACT.has(`${m}:${normPath}`)) {
+      return { allowed: true };
     }
-    return { allowed: true };
+    if (
+      m === 'POST'
+      && (PERM_RESPOND_RE.test(normPath) || CHAT_STOP_RE.test(normPath) || SESSION_ATTACHMENTS_RE.test(normPath))
+    ) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      code: 'TUNNEL_SCOPE_RESTRICTED',
+      error: '当前公网访问模式（standard）仅允许对话交互、单次审批与只读浏览，禁止执行此修改操作',
+    };
   }
 
   if (profile === 'readonly-approve') {
@@ -252,7 +261,20 @@ function hasNonEmptyUpdatedPermissions(val) {
   return Boolean(val);
 }
 
-/** 检查 POST /api/permissions/respond/:id 的审批持久化规则写入。 */
+// readonly-approve 模式下 updatedInput 仅允许 AskUserQuestion 问答类安全字段，禁止借此篡改 Bash/Write/Edit 等工具入参
+const READONLY_SAFE_UPDATED_INPUT_KEYS = new Set(['questions', 'answers', 'annotations']);
+
+export function isReadonlySafeUpdatedInput(val) {
+  if (val === undefined || val === null) return true;
+  if (typeof val !== 'object' || Array.isArray(val)) return false;
+  const keys = Object.keys(val);
+  for (const k of keys) {
+    if (!READONLY_SAFE_UPDATED_INPUT_KEYS.has(k)) return false;
+  }
+  return true;
+}
+
+/** 检查 POST /api/permissions/respond/:id 的审批持久化规则写入与只读档入参篡改。 */
 export function checkPermissionRespondScopeBody(req, res) {
   if (!isManagedTunnelReq(req)) return true;
   const mt = getActiveManagedTunnel();
@@ -279,19 +301,27 @@ export function checkPermissionRespondScopeBody(req, res) {
     }
   } else if (mt.accessProfile === 'readonly-approve') {
     const hasAuthDir = body.authorizeDir !== undefined && body.authorizeDir !== null && body.authorizeDir !== '';
-    const blocked = body.always === true || hasAuthDir || hasNonEmptyUpdatedPermissions(body.updatedPermissions);
+    const unsafeUpdatedInput = !isReadonlySafeUpdatedInput(body.updatedInput);
+    const blocked = body.always === true
+      || hasAuthDir
+      || hasNonEmptyUpdatedPermissions(body.updatedPermissions)
+      || unsafeUpdatedInput;
     if (blocked) {
       res.setHeader('Cache-Control', 'no-store');
       recordAuditEvent({
         event: 'scope_restricted',
         source: 'tunnel',
         req,
-        detail: '禁止在 readonly-approve 模式下持久化审批或扩展目录授权',
+        detail: unsafeUpdatedInput
+          ? '禁止在 readonly-approve 模式下经 updatedInput 修改工具入参'
+          : '禁止在 readonly-approve 模式下持久化审批或扩展目录授权',
       });
       res.status(403).json({
         ok: false,
         code: 'TUNNEL_SCOPE_RESTRICTED',
-        error: '当前公网访问模式（只读观摩 + 审批）仅允许单次放行/拒绝，禁止持久化规则或授权目录',
+        error: unsafeUpdatedInput
+          ? '当前公网访问模式（只读观摩 + 审批）禁止篡改工具执行入参，仅允许单次放行/拒绝或问答回复'
+          : '当前公网访问模式（只读观摩 + 审批）仅允许单次放行/拒绝，禁止持久化规则或授权目录',
       });
       return false;
     }

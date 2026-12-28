@@ -452,18 +452,28 @@ async function listProjectFiles(cwd, { isLocal = true } = {}) {
     };
     await walk(cwd, '', 0);
   }
-  // 统一过滤：非本机彻底隐藏四大敏感目录及指向它们的符号链接；本机同步过滤受保护凭据文件
+  // 统一过滤：非本机彻底隐藏四大敏感目录及指向它们的符号链接；本机同步过滤受保护凭据文件（含指向受保护凭据文件的符号链接）
   const filtered = [];
   for (const relPath of list) {
     const full = join(cwd, relPath);
-    if (!isLocal) {
-      if (isRemoteSensitiveHomePathLexical(full, { home: HOME, homeReal })) continue;
-      // 仅对可能为符号链接的路径做定向 lstat 复查，防 git ls-files 暴露指向 ~/.ssh 等的符号链接
-      const lst = await lstat(full).catch(() => null);
-      if (lst?.isSymbolicLink() && await isRemoteSensitiveHomePath(full, null, { home: HOME })) continue;
-    }
+    if (!isLocal && isRemoteSensitiveHomePathLexical(full, { home: HOME, homeReal })) continue;
     if (isProtectedCoreHomeFile(full, { home: HOME, homeReal }) || precheckProtectedLexical(full, { home: HOME })) {
       continue;
+    }
+    // 对符号链接做定向 lstat + realpath 复检，防止经软链绕过敏感目录（非本机）或受保护凭据文件（本机）过滤
+    const lst = await lstat(full).catch(() => null);
+    if (lst?.isSymbolicLink()) {
+      if (!isLocal && await isRemoteSensitiveHomePath(full, null, { home: HOME })) continue;
+      const targetReal = await realpathWithinLimit(realpathNative, full, PATH_GATE_TIMEOUT_MS);
+      if (targetReal === REALPATH_TIMED_OUT) continue;
+      if (typeof targetReal === 'string' && targetReal) {
+        if (
+          isProtectedCoreHomeFile(targetReal, { home: HOME, homeReal })
+          || precheckProtectedLexical(targetReal, { home: HOME })
+        ) {
+          continue;
+        }
+      }
     }
     filtered.push(relPath);
   }

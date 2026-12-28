@@ -72,7 +72,9 @@ function normalizeRoutePath(rawUrl) {
   } catch {
     invalidEncoding = true;
   }
-  const normalized = decoded.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase();
+  const collapsed = decoded.replace(/\/{2,}/g, '/');
+  const resolved = collapsed.startsWith('/') ? path.posix.normalize(collapsed) : collapsed;
+  const normalized = resolved.replace(/\/+$/, '').toLowerCase();
   return { normalized, invalidEncoding };
 }
 
@@ -194,7 +196,7 @@ export function requireLocalSameOrigin(req, res, next) {
 
 /** 捕获 /api/cli-installer/* 与 /api/onboarding/* 的畸形 JSON 解析错，兜底复核本机/Host 后统一映射为 400 INVALID_INPUT。 */
 export function cliInstallerBodyErrorHandler(err, req, res, next) {
-  const url = req.originalUrl || req.path;
+  const url = req.normalizedPath || req.originalUrl || req.path;
   if (!isCliInstallerOrOnboardingPath(url)) return next(err);
   if (res.headersSent) return next(err);
   res.setHeader('Cache-Control', 'no-store');

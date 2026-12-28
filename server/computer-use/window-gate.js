@@ -94,7 +94,9 @@ export function installWindowGate(app) {
   app.use((req, res, next) => {
     try {
       if (!isTauriHost() || !isLocalReq(req)) return next();
-      const pathname = typeof req.path === 'string' ? req.path : '';
+      const pathname = (typeof req.normalizedPath === 'string' && req.normalizedPath)
+        ? req.normalizedPath
+        : (typeof req.path === 'string' ? req.path : '');
       if (!isApiPath(pathname)) return next();
       if (isAuthExemptPath(pathname)) return next();
       if (windowCredentialOk(req)) return next();

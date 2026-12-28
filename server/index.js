@@ -387,8 +387,9 @@ function checkOriginSafe(origin, req) {
 }
 app.use((req, res, next) => {
   if (isAllowedHost(req)) return next();
-  if (isCliInstallerOrOnboardingPath(req.originalUrl || req.path)) {
-    if (isProtectedLocalOnlyRoute(req.method, req.originalUrl || req.path) && !isPhysicalLocalRequest(req)) {
+  const normOrRaw = req.normalizedPath || req.originalUrl || req.path;
+  if (isCliInstallerOrOnboardingPath(normOrRaw)) {
+    if (isProtectedLocalOnlyRoute(req.method, normOrRaw) && !isPhysicalLocalRequest(req)) {
       return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该操作仅限本机执行' });
     }
     return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
@@ -412,7 +413,9 @@ app.use((req, res, next) => {
   let scheme = null;
   try { scheme = JSON.parse(visitor)?.scheme; } catch { return next(); }
   if (scheme !== 'http') return next();
-  res.redirect(301, `https://${req.headers.host}${req.originalUrl}`);
+  const hostOnly = requestHostname(req);
+  if (!hostOnly) return next();
+  res.redirect(301, `https://${hostOnly}${req.originalUrl}`);
 });
 // 浏览器来源校验(r155,规则见 services/auth.js 的 checkBrowserOrigin):带 Origin 的请求,
 // 来源站点(主机名+端口)必须等于本次访问的 Host 站点 —— 本机别的端口上的网页一律拒。
@@ -463,7 +466,7 @@ app.use((req, res, next) => {
 // r327 (F3): 将 9 个受保护本机专属端点的回环/Host/Sec-Fetch-Site/Origin 与严格 JSON MIME 门禁提前至 jsonParser 之前，
 // 确保非本机或非回环 Host 携带畸形 JSON 时恒先返 403 LOCAL_ONLY / FORBIDDEN_ORIGIN，绝不落入解析层返 400。
 app.use((req, res, next) => {
-  const url = req.originalUrl || req.path;
+  const url = req.normalizedPath || req.originalUrl || req.path;
   if (!isProtectedLocalOnlyRoute(req.method, url)) return next();
   res.setHeader('Cache-Control', 'no-store');
   const hdrCheck = checkLocalSameOriginHeaders(req);
@@ -497,13 +500,13 @@ const chatJsonParser = express.json({
 // r223 第二批第 19 条:排队交付、⚡ 并入与 /api/chat/steer 的正文最终同样整段交给命令行,与 POST /api/chat 共用这个上限(见 isQueueBodyPath)。
 // 第三批第 29 条:POST /api/chat 同样按归一后的路径认(/API/chat、/api/chat/ 也进它的处理函数,原先的精确比较让它们走了 25MB 解析器)。
 app.use((req, res, next) => {
-  const np = req.normalizedPath || '';
+  const np = req.normalizedPath || req.path || '';
   // r335: /api/tunnel/* 与 /api/remote-hosts/* 使用路由级 16 KiB 严格 JSON 解析器（含 415/413/400 与空体语义）
   if (np === '/api/tunnel' || np.startsWith('/api/tunnel/') || np === '/api/remote-hosts' || np.startsWith('/api/remote-hosts/')) {
     return next();
   }
-  if (req.method === 'POST' && (isChatBodyPath(req.path) || isQueueBodyPath(req.path))) return chatJsonParser(req, res, next);
-  return req.path === '/api/skins/import-dir' ? next() : jsonParser(req, res, next);
+  if (req.method === 'POST' && (isChatBodyPath(np) || isQueueBodyPath(np))) return chatJsonParser(req, res, next);
+  return np === '/api/skins/import-dir' ? next() : jsonParser(req, res, next);
 });
 
 // Password gate for external clients (no-op for 127.0.0.1 / no-password). Must
@@ -521,9 +524,10 @@ app.get('/api/health', (req, res) => {
   // 以它为服务身份 —— 客户端拿旧实例的 epoch 重发会得到 409 TURN_SERVER_CHANGED。
   res.json({ ok: true, app: 'claude-gui', port: PORT, version: APP_VERSION, localBuild: IS_LOCAL_BUILD, serverEpoch: SERVER_EPOCH });
 });
-// r327: 受保护的 9 个本机专属端点对非本机来源优先返回 403 LOCAL_ONLY（早于密码鉴权，只读查询接口仍走 authMiddleware 返 401）。
-app.use('/api', (req, res, next) => {
-  if (isProtectedLocalOnlyRoute(req.method, req.originalUrl || req.path) && !isPhysicalLocalRequest(req)) {
+// r327: 受保护的 9 个本机专属端点对非本机来源优先返回 403 LOCAL_ONLY（早于密码鉴权，统一复用 req.normalizedPath 防编码/斜杠绕过）。
+app.use((req, res, next) => {
+  const url = req.normalizedPath || req.originalUrl || req.path;
+  if (isProtectedLocalOnlyRoute(req.method, url) && !isPhysicalLocalRequest(req)) {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该操作仅限本机执行' });
   }
@@ -553,8 +557,24 @@ app.use('/api', (req, res, next) => {
 });
 
 // S2:登录失败限速。无此限制时,配合局域网绑定,在线爆破密码可行(scrypt 只防离线)。
-// 按来源 IP 计失败数,≥5 次起指数退避锁定(封顶 5 分钟),成功即清零。纯内存、进程级。
-const _loginFails = new Map(); // ip -> { count, until }
+// 按来源 IP 计失败数,≥5 次起指数退避锁定(封顶 5 分钟),成功即清零。纯内存、进程级，设 1024 上限与过期清理防 OOM。
+const _loginFails = new Map(); // ip -> { count, until, lastFailAt }
+const MAX_LOGIN_FAIL_ENTRIES = 1024;
+const LOGIN_FAIL_IDLE_TTL_MS = 15 * 60_000;
+
+function _pruneLoginFails(now = Date.now()) {
+  for (const [k, r] of _loginFails.entries()) {
+    const expiredLock = r.until > 0 && r.until <= now && (now - (r.lastFailAt || 0) >= LOGIN_FAIL_IDLE_TTL_MS);
+    const staleEntry = r.until === 0 && (now - (r.lastFailAt || 0) >= LOGIN_FAIL_IDLE_TTL_MS);
+    if (expiredLock || staleEntry) _loginFails.delete(k);
+  }
+  while (_loginFails.size >= MAX_LOGIN_FAIL_ENTRIES) {
+    const oldestKey = _loginFails.keys().next().value;
+    if (oldestKey === undefined) break;
+    _loginFails.delete(oldestKey);
+  }
+}
+
 // 分桶 key:隧道流量 socket 全是回环(cloudflared 拨入),按 socket 分桶等于全网共享一桶
 // (一个攻击者锁死所有隧道用户)且攻击者换个出口 IP 也不换桶(限速对隧道爆破失效)。
 // 故仅当三条件同时成立——socket 回环 ∧ Host===配置的 tunnelHostname ∧ cf-ray 存在
@@ -573,12 +593,28 @@ function _loginIp(req) {
 }
 function _loginBlockedMs(ip) {
   const r = _loginFails.get(ip);
-  return r && r.until > Date.now() ? r.until - Date.now() : 0;
+  if (!r) return 0;
+  const now = Date.now();
+  if (r.until > now) return r.until - now;
+  if (now - (r.lastFailAt || 0) >= LOGIN_FAIL_IDLE_TTL_MS) _loginFails.delete(ip);
+  return 0;
 }
 function _loginRecordFail(ip) {
-  const r = _loginFails.get(ip) || { count: 0, until: 0 };
+  const now = Date.now();
+  const existing = _loginFails.get(ip);
+  if (!existing && _loginFails.size >= MAX_LOGIN_FAIL_ENTRIES) {
+    _pruneLoginFails(now);
+  }
+  const r = existing ? { ...existing } : { count: 0, until: 0, lastFailAt: now };
+  if (now - (r.lastFailAt || 0) >= LOGIN_FAIL_IDLE_TTL_MS && r.until <= now) {
+    r.count = 0;
+    r.until = 0;
+  }
   r.count += 1;
-  if (r.count >= 5) r.until = Date.now() + Math.min(5 * 60_000, 1000 * 2 ** (r.count - 5));
+  r.lastFailAt = now;
+  if (r.count >= 5) r.until = now + Math.min(5 * 60_000, 1000 * 2 ** (r.count - 5));
+  // 刷新 LRU 顺序
+  _loginFails.delete(ip);
   _loginFails.set(ip, r);
 }
 
