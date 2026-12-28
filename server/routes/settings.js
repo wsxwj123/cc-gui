@@ -4140,12 +4140,13 @@ export function restoreGeminiProvider() {
           let latestActive;
           try { latestActive = JSON.parse(await readFile(GEMINI_ACTIVE_PATH, 'utf-8')); } catch { return; }
           if (!latestActive?.providerId || latestActive.providerId !== active.providerId) return;
-          stillActive = true;
           const curBase = String(cur?.env?.ANTHROPIC_BASE_URL || '').replace(/\/+$/, '');
           if (curBase.startsWith('http://127.0.0.1:') && curBase !== expectedBase) {
             const next = { ...cur, env: { ...(cur.env || {}), ANTHROPIC_BASE_URL: expectedBase } };
             await atomicWriteJson(SETTINGS_PATH, next);
           }
+          settingsModel = String(cur?.env?.ANTHROPIC_MODEL || '');
+          stillActive = true;
         });
       } catch {}
       if (!stillActive) return;

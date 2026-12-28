@@ -22,7 +22,12 @@ import {
   hasWindowsReservedOrAds,
   stripLocalWinLongPrefix,
 } from '../utils/artifact-id.js';
-import { ensureHomeRealCached, isProtectedArtifactPath, isRuntimeDirPath } from '../services/session-artifacts.js';
+import {
+  ensureHomeRealCached,
+  getCachedHomeReal,
+  isProtectedArtifactPath,
+  isRuntimeDirPath,
+} from '../services/session-artifacts.js';
 import { gitIn } from '../services/launch-gate.js';
 import { isWorkspaceTrusted } from '../services/workspace-trust.js';
 import { rawResponseSecurityHeaders } from '../utils/raw-response-headers.js';
@@ -107,10 +112,19 @@ export function precheckProtectedLexical(rawPath, { includeAncestors = false, ho
     return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '该文件受安全策略保护,不提供通用文件访问' };
   }
   const homeLex = pathMod.resolve(isWin ? stripWin32LongPrefix(home) : home);
+  const homeRoots = [homeLex];
+  const cachedHomeReal = getCachedHomeReal(home);
+  if (cachedHomeReal) {
+    const homeRealNorm = pathMod.resolve(isWin ? stripWin32LongPrefix(cachedHomeReal) : cachedHomeReal);
+    const sameRoot = isWin ? homeRealNorm.toLowerCase() === homeLex.toLowerCase() : homeRealNorm === homeLex;
+    if (!sameRoot) homeRoots.push(homeRealNorm);
+  }
   const candLex = pathMod.resolve(basePath);
-  const lexRel = pathMod.relative(homeLex, candLex);
-  if (!pathMod.isAbsolute(lexRel) && matchProtectedHomeRel(lexRel, { includeAncestors })) {
-    return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '该文件受安全策略保护,不提供通用文件访问' };
+  for (const root of homeRoots) {
+    const lexRel = pathMod.relative(root, candLex);
+    if (!pathMod.isAbsolute(lexRel) && matchProtectedHomeRel(lexRel, { includeAncestors })) {
+      return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '该文件受安全策略保护,不提供通用文件访问' };
+    }
   }
   return null;
 }
@@ -657,14 +671,12 @@ router.post('/files/delete', async (req, res) => {
       }
       // 防双层软链绕过（如 ~/alias -> ~/.claude 后删除 ~/alias/settings.json 软链自身）
       const parentReal = await realpathWithinLimit(realpathNative, dirname(orig), PATH_GATE_TIMEOUT_MS);
-      if (parentReal === REALPATH_TIMED_OUT) {
+      if (parentReal === REALPATH_TIMED_OUT || typeof parentReal !== 'string' || !parentReal) {
         return res.status(403).json({ error: '该文件受保护,不可删除' });
       }
-      if (typeof parentReal === 'string' && parentReal) {
-        const origViaParentReal = join(stripWin32LongPrefix(parentReal), basename(orig));
-        if (await isProtectedHomePath(origViaParentReal, real, { includeAncestors: true })) {
-          return res.status(403).json({ error: '该文件受保护,不可删除' });
-        }
+      const origViaParentReal = join(stripWin32LongPrefix(parentReal), basename(orig));
+      if (await isProtectedHomePath(origViaParentReal, real, { includeAncestors: true })) {
+        return res.status(403).json({ error: '该文件受保护,不可删除' });
       }
       await unlink(orig);
       return res.json({ ok: true, path: orig });

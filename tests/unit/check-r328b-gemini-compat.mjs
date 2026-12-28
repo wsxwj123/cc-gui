@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // r328b 白盒单元测试：覆盖 gemini-compat.js 核心纯逻辑与 anthropic-proxy 思考签名剥离。
 import assert from 'node:assert/strict';
+import { dirname } from 'node:path';
 import {
   applyModelTurnSignatures,
   buildGeminiEndpointURL,
@@ -651,11 +652,37 @@ assert.equal(hOff['Accept-Encoding'], 'identity');
   if (typeof RUNTIME_DIR === 'string' && RUNTIME_DIR) {
     assert.equal(isRuntimeDirPath(RUNTIME_DIR, { includeAncestors: false }), true, '运行目录自身应拦截');
     assert.equal(isRuntimeDirPath(`${RUNTIME_DIR}/sub/file.sock`, { includeAncestors: false }), true, '运行目录子路径应拦截');
-    const rtParent = RUNTIME_DIR.slice(0, RUNTIME_DIR.lastIndexOf('/'));
-    if (rtParent) {
+    const rtParent = dirname(RUNTIME_DIR);
+    if (rtParent && rtParent !== RUNTIME_DIR) {
       assert.equal(isRuntimeDirPath(rtParent, { includeAncestors: true }), true, 'includeAncestors 应拦截运行目录父目录');
     }
   }
+
+  // R4 终审: macOS /var <-> /private/var 与 /tmp <-> /private/tmp 别名展开及祖先目录 + Windows 尾点/尾空格剥除
+  const macVarRt = '/var/folders/xx/cu-runtime';
+  assert.equal(
+    isRuntimeDirPath('/private/var/folders/xx/cu-runtime/panel-token', { platform: 'darwin', runtimeDir: macVarRt }),
+    true,
+    'macOS /var 与 /private/var 别名下的运行目录子文件应被拦截',
+  );
+  assert.equal(
+    isRuntimeDirPath('/private/var/folders/xx', { includeAncestors: true, platform: 'darwin', runtimeDir: macVarRt }),
+    true,
+    'macOS includeAncestors 应拦截 /private/var 别名下的运行目录父目录',
+  );
+  assert.equal(
+    isRuntimeDirPath('/private/tmp/cgui-rt/grants.json', { platform: 'darwin', runtimeDir: '/tmp/cgui-rt' }),
+    true,
+    'macOS /tmp 与 /private/tmp 别名下的运行目录子文件应被拦截',
+  );
+  assert.equal(
+    isRuntimeDirPath('C:\\Users\\Alice\\.claude-gui. \\cu-runtime \\grants.json', {
+      isWin: true,
+      runtimeDir: 'C:\\Users\\Alice\\.claude-gui\\cu-runtime',
+    }),
+    true,
+    'Windows 运行目录判定应剥除分段尾点与尾空格',
+  );
 }
 
 console.log('check-r328b-gemini-compat: all passed');
