@@ -369,9 +369,13 @@ test('T04 新增内置预设 gemini-native 价目接入、type="gemini" 完整 C
   });
   assert.equal(msg.status, 200);
 
-  // 检查 .claude-gui 下全部落盘文件（凭据、激活路由状态、签名索引）均被 /api/files/read 拒绝，含软链与大小写变体
-  const files = fs.readdirSync(srv.cguiDir).filter((f) => f.endsWith('.json'));
-  assert.ok(files.length >= 2, `隔离 .claude-gui 下应落盘配置文件与状态/索引文件，实际 ${JSON.stringify(files)}`);
+  // 检查 .claude-gui 下全部敏感落盘文件（凭据、激活路由状态、签名索引；跳过非敏感界面偏好 prefs.json）均被 /api/files/read 拒绝，含软链与大小写变体
+  const files = fs.readdirSync(srv.cguiDir).filter((f) => f.endsWith('.json') && f.toLowerCase() !== 'prefs.json');
+  const credBase = path.basename(srv.customProvidersPath).toLowerCase();
+  assert.ok(
+    files.length >= 2 && files.some((f) => f.toLowerCase() === credBase),
+    `隔离 .claude-gui 下应至少落盘凭据文件与状态/索引文件（已跳过 prefs.json），实际 ${JSON.stringify(files)}`,
+  );
   for (const fname of files) {
     const full = path.join(srv.cguiDir, fname);
     const rDirect = await srv.api('GET', `/api/files/read?path=${encodeURIComponent(full)}`);

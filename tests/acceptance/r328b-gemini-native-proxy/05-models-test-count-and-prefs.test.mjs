@@ -253,7 +253,7 @@ test('T26 基址版本段规范化（无版本段自动补 /v1beta、保留 /v1 
 test('T27 POST /api/custom-providers/test 原生 :generateContent 最小探测（maxOutputTokens:8）、禁 ?key=、鉴权回退与错误脱敏', async () => {
   const key = 'AIzaSy-T27-test-SECRET998877';
 
-  // 1) 首试 401 -> 回退 Bearer 成功，验证目标端点与 maxOutputTokens === 8
+  // 1) 使用独立路径前缀 /t27-fresh 避开 T25 的 /v1beta 鉴权缓存，验证首试 401 -> 回退 Bearer 成功、端点拼接与 maxOutputTokens === 8
   up.set((_req, res, rec) => {
     const auth = geminiAuthOf(rec);
     assert.equal(auth.hasQueryKey, false, 'test 严禁在 URL 拼 ?key=');
@@ -265,14 +265,14 @@ test('T27 POST /api/custom-providers/test 原生 :generateContent 最小探测�
 
   const rOk = await srv.api('POST', '/api/custom-providers/test', {
     type: 'gemini',
-    baseURL: `${up.baseURL}`,
+    baseURL: `${up.baseURL}/t27-fresh`,
     apiKey: key,
     model: 'gemini-2.5-flash[1m]',
   });
   assert.equal(rOk.status, 200, `test 应返回 HTTP 200，实际 ${rOk.status}: ${rOk.text}`);
   assert.equal(rOk.json?.ok, true, `test 应返回 ok:true，实际 ${rOk.text}`);
   assert.equal(up.requests.length, 2, '首试 x-goog-api-key + 回退 Bearer 共 2 次');
-  assert.equal(up.requests[1].url, '/v1beta/models/gemini-2.5-flash:generateContent');
+  assert.equal(up.requests[1].url, '/t27-fresh/v1beta/models/gemini-2.5-flash:generateContent');
   assert.equal(up.requests[1].json?.generationConfig?.maxOutputTokens, 8, '连接测试须发最小请求 maxOutputTokens=8');
 
   // 2) 上游报错回显密钥 -> ok:false 且错误正文严格脱敏

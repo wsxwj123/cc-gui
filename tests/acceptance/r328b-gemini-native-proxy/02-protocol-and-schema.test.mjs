@@ -523,14 +523,13 @@ test('T11 SSE 鲁棒解析（跨分片 UTF-8、\\r\\n/\\r/多行 data:/心跳/[D
     await writeChunk(res, rawFrame1.subarray(0, splitAt));
     await writeChunk(res, rawFrame1.subarray(splitAt));
 
-    // 帧 2：同事件多行 data: 拼接 + CR 换行 + 省略 promptTokenCount
+    // 帧 2：同事件多行 data: 拼接 + CR 换行 + 省略 promptTokenCount（按缩进换行拆在合法 JSON 结构边界，\n 拼接后仍为合法 JSON）
     const frame2Obj = gemResponse([{ text: '第二段' }], {
       finishReason: undefined,
       usageMetadata: { candidatesTokenCount: 10, thoughtsTokenCount: 5 },
     });
-    const f2Str = JSON.stringify(frame2Obj);
-    const half = Math.floor(f2Str.length / 2);
-    await writeChunk(res, `data: ${f2Str.slice(0, half)}\rdata: ${f2Str.slice(half)}\r\r`);
+    const f2Lines = JSON.stringify(frame2Obj, null, 2).split('\n');
+    await writeChunk(res, `${f2Lines.map((line) => `data: ${line}`).join('\r')}\r\r`);
 
     // 帧 3：末帧 cachedContentTokenCount=null 不破坏已有 30，最终 candidates+thoughts = 25+15 = 40
     await writeChunk(res, gemSse(gemResponse([{ text: '尾段' }], {
