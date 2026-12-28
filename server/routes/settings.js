@@ -7,7 +7,7 @@ import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { join, isAbsolute, dirname } from 'path';
 import { homedir } from 'os';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { checkWorkspacePath, checkFileInsideDir, isPathInside, resolveProjectDirName } from '../utils/safe-path.js';
 import { parseAvatar, sanitizeAvatar, AVATAR_FILE_RE } from '../utils/avatar.js';
 import { createConnection } from 'node:net';
@@ -1169,7 +1169,13 @@ router.get('/provider', async (_req, res) => {
     let protocol = 'anthropic';
     try { await readFile(OPENAI_ACTIVE_PATH, 'utf-8'); protocol = 'openai'; } catch {}
 
-    res.json({ baseUrl, providerHint, model, protocol, hasAuthKey });
+    // r319: 非敏感只读 Provider 指纹（与 server/index.js broadcastProviderChange 同口径），
+    // 绝不返回明文 Token / Key，供前端检测跨账号/跨 Provider 续接旧会话。
+    const fpBase = String(env.ANTHROPIC_BASE_URL || env.ANTHROPIC_API_URL || 'official');
+    const fpCred = String(env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || apiKeyHelper || '');
+    const providerFp = `${fpBase}|${createHash('sha256').update(fpCred).digest('hex').slice(0, 12)}`;
+
+    res.json({ baseUrl, providerHint, model, protocol, hasAuthKey, providerFp });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

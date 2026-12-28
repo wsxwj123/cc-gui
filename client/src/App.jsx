@@ -108,7 +108,15 @@ import {
   markTurnStreamAttached, markTurnStreamDetached,
 } from './stores/sessionStore.js';
 import { resolveReopenedAgentOrigKey } from './utils/agentView.js';
-import { useWebSocket } from './hooks/useWebSocket.js';
+import { useWebSocket, sendSessionFocus, getSessionPeerCount } from './hooks/useWebSocket.js';
+import {
+  detectProviderMismatch,
+  isExternalSessionWrite,
+  readSessionProviderRecord,
+  writeSessionProviderRecord,
+  readDismissedProviderFp,
+  writeDismissedProviderFp,
+} from './utils/sessionNotices.js';
 import { MessageBubble } from './components/MessageBubble.jsx';
 import { MarkdownRenderer } from './components/MarkdownRenderer.jsx';
 import { GenuiActionProvider, useGenuiActionCapability } from './genui/host/action-context.jsx';
@@ -4528,6 +4536,89 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // order stays stable. After a session-load transition we'd otherwise add a
   // hook below the early return → React #310 → blank page.
   const currentProvider = useStore((s) => s.currentProvider);
+  const currentProviderName = useStore((s) => s.providerName);
+  // r319: 多宿主聚焦冲突计数、外部并发写入检测与跨 Provider/账号续接提醒态
+  const [sessionPeerCount, setSessionPeerCount] = useState(1);
+  const [peerConflictDismissed, setPeerConflictDismissed] = useState(false);
+  const [externalWriteDetected, setExternalWriteDetected] = useState(false);
+  const [providerNoticeTick, setProviderNoticeTick] = useState(0);
+  const lastSelfWriteAtRef = useRef(0);
+  const markSelfWrite = useCallback(() => {
+    lastSelfWriteAtRef.current = Date.now();
+  }, []);
+  const recordSessionProviderNow = useCallback((targetSid) => {
+    if (typeof targetSid !== 'string' || !targetSid) return;
+    const st = useStore.getState();
+    const fp = st.currentProvider?.providerFp;
+    if (!fp) return;
+    const label = resolveProviderNoticeLabel(st.currentProvider, st.providerName);
+    writeSessionProviderRecord(targetSid, { fp, label });
+    setProviderNoticeTick((n) => n + 1);
+  }, []);
+  const currentProviderInfo = useMemo(() => {
+    if (!currentProvider || !currentProvider.providerFp) return null;
+    return {
+      providerFp: currentProvider.providerFp,
+      providerHint: currentProvider.providerHint || 'anthropic',
+      baseUrl: currentProvider.baseUrl || '',
+      protocol: currentProvider.protocol || 'anthropic',
+      label: resolveProviderNoticeLabel(currentProvider, currentProviderName),
+    };
+  }, [currentProvider, currentProviderName]);
+  useEffect(() => {
+    if (!currentProvider?.providerFp) {
+      void useStore.getState().fetchProvider();
+    }
+  }, [currentProvider?.providerFp]);
+  const rawSessionModel = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i]?.model;
+      if (typeof m === 'string' && m && !m.startsWith('<')) return m;
+    }
+    const fallback = selectedSession?.model;
+    return (typeof fallback === 'string' && fallback && !fallback.startsWith('<')) ? fallback : null;
+  }, [messages, selectedSession?.model]);
+  const providerMismatch = useMemo(() => {
+    const sid = selectedSession?.sessionId;
+    if (!sid || selectedSession?.draft) return { mismatch: false };
+    const recorded = readSessionProviderRecord(sid);
+    const dismissedFp = readDismissedProviderFp(sid);
+    return detectProviderMismatch({
+      hasHistory: messages.length > 0,
+      currentProvider: currentProviderInfo,
+      recordedSessionProvider: recorded,
+      sessionModel: rawSessionModel,
+      dismissedFp,
+    });
+  }, [selectedSession?.sessionId, selectedSession?.draft, messages.length, currentProviderInfo, rawSessionModel, providerNoticeTick]);
+  // r319: 切换会话时重置冲突态并订阅服务端推送的 session-peers 计数
+  useEffect(() => {
+    const sid = selectedSession?.sessionId;
+    setSessionPeerCount(sid && !selectedSession?.draft ? getSessionPeerCount(sid) : 1);
+    setPeerConflictDismissed(false);
+    setExternalWriteDetected(false);
+    lastSelfWriteAtRef.current = 0;
+    if (!sid || selectedSession?.draft) return undefined;
+    const onPeers = (e) => {
+      const detail = e?.detail;
+      if (!detail || detail.sessionId !== sid) return;
+      const nextPeers = Number(detail.peers) || 1;
+      setSessionPeerCount(nextPeers);
+      if (nextPeers <= 1) setPeerConflictDismissed(false);
+    };
+    window.addEventListener('cgui:session-peers', onPeers);
+    return () => window.removeEventListener('cgui:session-peers', onPeers);
+  }, [selectedSession?.sessionId, selectedSession?.draft]);
+  // r319: 打开与当前 Provider 一致的已有会话时，若本地尚无记录则记录当前指纹
+  useEffect(() => {
+    const sid = selectedSession?.sessionId;
+    if (!sid || selectedSession?.draft || messages.length === 0 || !currentProviderInfo?.providerFp) return;
+    if (providerMismatch.mismatch) return;
+    if (!readSessionProviderRecord(sid)) {
+      writeSessionProviderRecord(sid, { fp: currentProviderInfo.providerFp, label: currentProviderInfo.label });
+      setProviderNoticeTick((n) => n + 1);
+    }
+  }, [selectedSession?.sessionId, selectedSession?.draft, messages.length, currentProviderInfo, providerMismatch.mismatch]);
   // 整会话用量聚合(服务端随 /messages 端点算好,keyed by sessionId)。取到则顶部
   // 用量条不再对全量历史消息逐帧 reduce。map 里的对象引用稳定,null 兜底不造新引用。
   const serverUsageTotals = useStore((s) => (selectedSession?.sessionId && s.usageTotalsBySession[selectedSession.sessionId]) || null);
@@ -5028,11 +5119,32 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // turn. Otherwise the partial jsonl renders alongside the live
       // streaming bubble and the user sees the reply twice.
       if (streamingRef.current) return;
+      const prevList = getLocalMessages();
+      const prevCount = prevList.length;
+      const prevLast = prevCount > 0 ? prevList[prevCount - 1] : null;
+      const prevLastId = prevLast ? (prevLast.uuid || prevLast.id || prevLast.timestamp || null) : null;
       await fetchMessagesForTab(
         selectedSession.sessionId,
         selectedSession.projectHash,
         { silent: true },
       );
+      if (getLocalSession()?.sessionId === selectedSession.sessionId) {
+        const nextList = getLocalMessages();
+        const nextCount = nextList.length;
+        const nextLast = nextCount > 0 ? nextList[nextCount - 1] : null;
+        const nextLastId = nextLast ? (nextLast.uuid || nextLast.id || nextLast.timestamp || null) : null;
+        if (isExternalSessionWrite({
+          isStreaming: streamingRef.current,
+          lastSelfWriteAt: lastSelfWriteAtRef.current,
+          now: Date.now(),
+          prevCount,
+          nextCount,
+          prevLastId,
+          nextLastId,
+        })) {
+          setExternalWriteDetected(true);
+        }
+      }
       // After re-fetch, if any chatMessages entry shares timestamp+text with
       // a freshly-pulled message, the persisted copy now owns it — drop the
       // local one to avoid double rendering.
@@ -6686,7 +6798,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         const currProv = useStore.getState().currentProvider?.providerHint || 'anthropic';
         if (hasAnyThinking && histProv && histProv !== currProv) {
           try {
+            markSelfWrite();
             const res = await runHistoryOp(sid0, 'strip-thinking', { projectHash: selectedSession.projectHash });
+            markSelfWrite();
             if (res.ok) {
               await fetchMessagesForTab(
                 sid0, selectedSession.projectHash, { silent: true },
@@ -7056,6 +7170,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         messageUuid: userMessageUuid,
       });
       sentModel = _chatReq.model; // r146 R6:见声明处
+      markSelfWrite();
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -7589,6 +7704,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               }
             }
             if (selIsOrigin) {
+              if (!reattachPid) {
+                markSelfWrite();
+                recordSessionProviderNow(event.session_id);
+              }
               const _draftOwnerKey = queueKeyFor(sel);
               // 乐观目标与 pane 的 draft→real 换绑同批迁移。若状态不属于该 draft，
               // 纯函数保持原引用，异步 init 不会把别的会话目标抢到本 session。
@@ -8699,7 +8818,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               const _s = paneStillOn(sessionQueueKey, streamSid) ? getLocalSession() : null;
               if (_s?.sessionId && _s?.projectHash) {
                 try {
+                  markSelfWrite();
                   await runHistoryOp(_s.sessionId, 'strip-thinking', { projectHash: _s.projectHash });
+                  markSelfWrite();
                   await fetchMessagesForTab(_s.sessionId, _s.projectHash, { silent: true });
                 } catch {}
                 // 透传原 opts(工具重做带的 appendSystemPrompt/hiddenUserMessage 必须保留),
@@ -9399,6 +9520,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const finalizePh = (ownerSid ? streamOwnerPh : _fallbackSel?.projectHash) || '';
       // r177:让位的发送没读过这条流、回合也没结束 —— 不等落盘、不清本地条目、不对账并入队列(归重接的流收尾)。
       if (!yieldedToReattach && finalizeSid && finalizePh) {
+        if (!reattachPid && !queuedTurnBounced) {
+          markSelfWrite();
+          if (producedReply) recordSessionProviderNow(finalizeSid);
+        }
         // 同会话 stop→resend 守卫:本 finally 属于 turn-1,轮询期间(~2.4s)用户可能已对
         // 同一会话发出 turn-2。只认 handleSend 入口同步抢占的 generation；不能再看 pid，
         // 因为 turn-2 会先起流、写用户消息，再等 checkpoint/provider 和 /api/chat 返回 pid。
@@ -10625,7 +10750,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       setProviderSwitchNotice({ text: '正在生成摘要并压缩会话,请勿在此期间发送消息…' });
       try {
         // R25:摘要由服务端在预览阶段生成并绑定进预览令牌,提交只送令牌 —— 客户端不替换摘要。
+        markSelfWrite();
         const r = await runHistoryOp(sel.sessionId, 'compact-segment', { projectHash, uuid: msg.uuid, direction, model: compactModel });
+        markSelfWrite();
         if (!r.ok) { setProviderSwitchNotice({ text: '压缩失败:' + (r.error || r.status) + '(会话未改动)' }); return; }
         if (direction === 'after') {
           setChatMessages((prev) => prev.filter((m) => m.type === 'btw')); // 尾段已被移除,清掉本地未落盘气泡(旁问除外)
@@ -10799,7 +10926,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       try {
         // r188:遇 SESSION_RUNNING / SESSION_CHANGED 重新预览再提交(最多约 6 秒)—— 刚停下的回合还在收尾窗里、
         // 或进程退出时又追加了一笔收尾记录。不以「本窗格发过停止」为前提。
+        markSelfWrite();
         tr = await runHistoryOpSettled(sel.sessionId, 'trim', body);
+        markSelfWrite();
         if (!tr.ok) { trimFailed = true; trimFailure = tr; }
       } catch { trimFailed = true; if (!trimFailure) trimFailure = { thrown: true }; }
       try {
@@ -11080,7 +11209,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       let cpReset = false; // r246(R245-1):回到的是第一个检查点,会话转成了新草稿
       let trimFailure = null; // r216:失败的结果({code, error};请求抛了异常是 {thrown:true}),弹窗据此写原因
       try {
+        markSelfWrite();
         const tr = await runHistoryOpSettled(sessionId, 'trim', trimParams);
+        markSelfWrite();
         trimOk = tr.ok;
         // r182 / r188:会话回到这条提问之前 → 只删停止时刻不早于提问时间(ts,毫秒;为 null 时截断点为 0,等于整表删)的留存副本并记墓碑(同 truncateUi)。
         if (tr.ok) dropRetainedSince(sessionId, cutTsOf(new Date(ts).getTime()));
@@ -11309,7 +11440,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         }
 
         // ③ 提交。r188:遇 SESSION_RUNNING / SESSION_CHANGED 重新预览再提交(最多约 6 秒)。
+        markSelfWrite();
         const tr = await runHistoryOpSettled(sel.sessionId, 'trim-before-tool', { ...rtParams }, { runOp: runHistoryOp });
+        markSelfWrite();
         if (!tr.ok) throw new Error(tr.error || tr.status);
         // r188:裁剪成功才删留存副本(只删停止时刻不早于截断点的)。磁盘已裁,与窗格是否还在本会话无关,
         // 所以放在切走复查之前。被这次操作中止的那条流的半截在等停止期间已进表,在这里一并删掉。
@@ -12544,6 +12677,79 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
             className={`${streamConnNotice === 'takeover' ? 'text-sky-600 hover:text-sky-800' : 'text-amber-600 hover:text-amber-800'} text-[14px] leading-none px-1`}
             title="关闭"
           >×</button>
+        </div>
+      )}
+
+      {/* r319: 多宿主同开 / 外部并发写入温和提醒条（peerCount <= 1 时多端冲突自动收起） */}
+      {!!selectedSession?.sessionId && !selectedSession?.draft && ((sessionPeerCount >= 2 && !peerConflictDismissed) || externalWriteDetected) && (
+        <div
+          data-testid="session-conflict-notice"
+          className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md border bg-sky-500/10 border-sky-500/30 text-ink flex items-start gap-2 animate-fade-up"
+        >
+          <span className="text-[12px] font-body leading-snug flex-1 text-ink">
+            {sessionPeerCount >= 2 && externalWriteDetected
+              ? `当前会话已在 ${sessionPeerCount} 个窗口/设备同时打开，且检测到外部进程更新了会话记录，继续并行发送可能产生冲突。`
+              : sessionPeerCount >= 2
+                ? `当前会话已在 ${sessionPeerCount} 个窗口/设备同时打开，并行发送可能产生覆盖或上下文交错。`
+                : '检测到外部窗口或终端进程更新了当前会话记录，建议先刷新确认最新内容。'}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setExternalWriteDetected(false);
+              if (selectedSession?.sessionId && selectedSession?.projectHash) {
+                void fetchMessagesForTab(selectedSession.sessionId, selectedSession.projectHash, { silent: true });
+              }
+            }}
+            className="shrink-0 px-2 py-0.5 rounded text-[12px] font-medium text-ink border border-sky-500/40 hover:bg-sky-500/15"
+          >刷新</button>
+          <button
+            type="button"
+            onClick={() => {
+              setExternalWriteDetected(false);
+              if (sessionPeerCount >= 2) setPeerConflictDismissed(true);
+            }}
+            className="text-ink-muted hover:text-ink text-[14px] leading-none px-1"
+            title="关闭"
+          >×</button>
+        </div>
+      )}
+
+      {/* r319: 跨 Provider / 账号续接旧会话温和提醒条 */}
+      {!!selectedSession?.sessionId && !selectedSession?.draft && providerMismatch.mismatch && (
+        <div
+          data-testid="session-provider-mismatch-notice"
+          className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md border bg-amber-500/10 border-amber-500/30 text-ink flex items-start gap-2 animate-fade-up"
+        >
+          <span className="text-[12px] font-body leading-snug flex-1 text-ink">
+            {providerMismatch.reason === 'provider_switched'
+              ? `当前 Provider/账号（${providerMismatch.toLabel}）与该会话上次环境（${providerMismatch.fromLabel}）不一致，续接可能导致思维链签名不兼容、模型回退或缓存失效。`
+              : `该会话历史模型（${providerMismatch.fromModel}）与当前环境（${providerMismatch.toLabel}）不一致，续接可能导致思维链签名不兼容、模型回退或缓存失效。`}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              const _s = getLocalSession();
+              if (_s) {
+                const _nd = newDraftId();
+                useStore.getState().migrateSessionKey?.(_s.sessionId || '', queueKeyFor({ projectHash: _s.projectHash, draftId: _nd }));
+                setSelectedSession({ ..._s, sessionId: null, draft: true, draftId: _nd });
+              }
+              setChatMessages([]);
+              useStore.getState().setPaneMessages(tabIndex, []);
+            }}
+            className="shrink-0 px-2 py-0.5 rounded text-[12px] font-medium text-ink border border-amber-500/40 hover:bg-amber-500/15"
+          >新建会话</button>
+          <button
+            type="button"
+            onClick={() => {
+              if (selectedSession?.sessionId && currentProviderInfo?.providerFp) {
+                writeDismissedProviderFp(selectedSession.sessionId, currentProviderInfo.providerFp);
+                setProviderNoticeTick((n) => n + 1);
+              }
+            }}
+            className="shrink-0 px-2 py-0.5 rounded text-[12px] font-medium text-ink-muted hover:text-ink border border-canvas-deep hover:bg-canvas-warm"
+          >忽略</button>
         </div>
       )}
 
@@ -15418,6 +15624,21 @@ function ShortcutsPanel({ open, onClose }) {
   );
 }
 
+function resolveProviderNoticeLabel(provider, providerName = '') {
+  const explicit = typeof providerName === 'string' ? providerName.trim() : '';
+  if (explicit) return explicit;
+  const hint = provider?.providerHint || 'anthropic';
+  if (hint === 'anthropic') return 'Anthropic';
+  if (hint === 'unknown') {
+    try {
+      return provider?.baseUrl ? new URL(provider.baseUrl).hostname : '自定义 Provider';
+    } catch {
+      return '自定义 Provider';
+    }
+  }
+  return hint.charAt(0).toUpperCase() + hint.slice(1);
+}
+
 // ─── Main App ──────────────────────────────────────────────────
 export default function App() {
   // r196:后台排空(全应用一份,见 utils/backgroundDrain.js)。只管当前没有任何窗格在排空的会话,不读任何窗格状态;
@@ -15451,6 +15672,24 @@ export default function App() {
     return () => drainer.stop();
   }, []);
   useWebSocket();
+  // r319: 汇总所有打开窗格的已落盘 sessionId（非 draft），返回原始字符串避免新引用与无谓重渲染
+  const focusedSessionIdsKey = useStore((s) => {
+    const count = Math.max(1, Number(s.paneCount) || 1);
+    const list = s.paneSessions;
+    if (!Array.isArray(list)) return '';
+    let key = '';
+    for (let i = 0; i < count && i < list.length; i += 1) {
+      const p = list[i];
+      const sid = p && !p.draft && typeof p.sessionId === 'string' ? p.sessionId.trim() : '';
+      if (!sid) continue;
+      if (!key) key = sid;
+      else if (!`,${key},`.includes(`,${sid},`)) key += `,${sid}`;
+    }
+    return key;
+  });
+  useEffect(() => {
+    sendSessionFocus(focusedSessionIdsKey ? focusedSessionIdsKey.split(',') : []);
+  }, [focusedSessionIdsKey]);
   // r250:原生 Tauri 外壳宿主在应用挂载时就取一次面板凭证(免等首屏 WS 建立;非 Tauri 立即返回空串)。
   useEffect(() => { void loadCuGrantTokenFromTauri(); }, []);
   // 应用重启后恢复所有已绑定真实 session 的附件 sidecar。失败项仍在持久 outbox，
