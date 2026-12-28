@@ -10,11 +10,11 @@ import {
 
 // ── 默认预设与 readingFontCss:预设 id 命中 css;安全系统族名回退;非法值拦截 ──
 assert.equal(DEFAULT_READING_FONT, 'sans', '默认阅读字体为 sans');
-const sansCss = "'DM Sans', 'PingFang SC', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif";
+const sansCss = "'DM Sans', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, system-ui, sans-serif";
 assert.equal(readingFontCss('sans'), sansCss, '预设 sans 返回中英无衬线栈');
 assert.equal(
   readingFontCss('newsreader'),
-  "'Newsreader', 'Songti SC', 'Source Han Serif SC', 'STSong', Georgia, serif",
+  "'Newsreader', 'Songti SC', 'Source Han Serif SC', 'STSong', 'SimSun', Georgia, serif",
   '预设 id 返回补齐中文衬线后的 css',
 );
 assert.equal(readingFontCss('mono'), "'JetBrains Mono', ui-monospace, monospace", '预设 mono');
@@ -41,6 +41,12 @@ const badInputs = [
   'Arial\\0022',
   'Arial/*comment*/',
   'Arial\ncolor:red',
+  'Arial\u2028color:red',
+  'Arial\u2029color:red',
+  'Arial\u3000Sans',
+  'Arial\uFEFF',
+  'Arial\u00A0Sans',
+  'A'.repeat(513),
   'Arial\x00',
   '<script>',
   '`Arial`',
@@ -50,6 +56,8 @@ for (const bad of badInputs) {
   assert.equal(sanitizeReadingFontId(bad), DEFAULT_READING_FONT, `sanitize 必须回退默认: ${JSON.stringify(bad)}`);
   assert.equal(readingFontCss(bad), sansCss, `readingFontCss 绝不拼接非法值: ${JSON.stringify(bad)}`);
 }
+assert.equal(readingFontCss('  mono  '), "'JetBrains Mono', ui-monospace, monospace", 'readingFontCss 先 trim 再查预设');
+assert.equal(isSafeFontFamily(' '.repeat(510) + 'Arial'), false, '原始长度超过 512 直接拒绝');
 assert.equal(sanitizeReadingFontId('newsreader'), 'newsreader', '保留用户主动选择的 newsreader');
 assert.equal(sanitizeReadingFontId('PingFang SC'), 'PingFang SC', '保留合法系统字体');
 assert.equal(sanitizeReadingFontId('  Menlo  '), 'Menlo', '合法系统字体去首尾空白');

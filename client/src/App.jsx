@@ -3085,7 +3085,7 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
               <span className="flex-1 min-w-0">上次有 {orphanEntries.length} 条未发出的排队消息</span>
               <button
                 onClick={() => useStore.getState().discardOrphanDraftQueuesFor(project?.hash)}
-                className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
+                className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[10px] shrink-0"
               >全部丢弃</button>
             </div>
             {orphanEntries.map(({ queueKey, item, rowKey }) => {
@@ -3095,11 +3095,11 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
                 <span className="flex-1 min-w-0 truncate" title={item?.text || item?.opts?.displayText || ''}>{label}</span>
                 <button
                   onClick={() => fillOrphan(queueKey, item)}
-                  className="px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium shrink-0"
+                  className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[10px] font-medium shrink-0"
                 >填入输入框</button>
                 <button
                   onClick={() => useStore.getState().takeOrphanDraftMessage(queueKey, item?.queueId)}
-                  className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
+                  className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[10px] shrink-0"
                 >丢弃</button>
               </div>
               );
@@ -3476,17 +3476,17 @@ function PermissionModeHintBanner({ permKey }) {
       </span>
       <button
         onClick={() => setPermissionMode('default', permKey)}
-        className="px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium shrink-0"
+        className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[10px] font-medium shrink-0"
         title="每次工具调用都弹窗征求你同意"
       >切逐步确认</button>
       <button
         onClick={() => setPermissionMode('acceptEdits', permKey)}
-        className="px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium shrink-0"
+        className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[10px] font-medium shrink-0"
         title="只读类自动允许,写入类弹窗"
       >接受编辑</button>
       <button
         onClick={dismiss}
-        className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
+        className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[10px] shrink-0"
         title="永久隐藏此提示(仍可通过权限模式选择器手动切换)"
       >忽略</button>
     </div>
@@ -3580,12 +3580,12 @@ export function GitInitBanner({ cwd }) {
         {access?.canOpenSettings && (
           <button
             onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-            className="px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium shrink-0"
+            className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[10px] font-medium shrink-0"
           >打开系统设置</button>
         )}
         <button
           onClick={() => setKick((k) => k + 1)}
-          className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
+          className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[10px] shrink-0"
         >重新检测</button>
       </div>
     );
@@ -3602,11 +3602,11 @@ export function GitInitBanner({ cwd }) {
         </span>
         <button
           onClick={() => { copyText(devtoolsCmd); }}
-          className="px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium shrink-0"
+          className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[10px] font-medium shrink-0"
         >复制命令</button>
         <button
           onClick={() => setKick((k) => k + 1)}
-          className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
+          className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[10px] shrink-0"
         >重新检测</button>
       </div>
     );
@@ -3622,7 +3622,7 @@ export function GitInitBanner({ cwd }) {
         </span>
         <button
           onClick={() => setKick((k) => k + 1)}
-          className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
+          className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[10px] shrink-0"
         >重新检测</button>
       </div>
     );
@@ -3637,7 +3637,7 @@ export function GitInitBanner({ cwd }) {
         </span>
         <button
           onClick={() => setKick((k) => k + 1)}
-          className="px-2 py-0.5 rounded hover:bg-[var(--cg-warn-border)] text-[10px] shrink-0"
+          className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[10px] shrink-0"
         >重新检测</button>
       </div>
     );
@@ -3753,7 +3753,7 @@ export function GitInitBanner({ cwd }) {
         <div className="flex items-center justify-end gap-1.5 flex-wrap">
           <button
             onClick={dismiss}
-            className="px-2 py-1 rounded text-[11px] hover:bg-[var(--cg-warn-border)] shrink-0"
+            className="px-2 py-1 rounded text-[11px] hover:bg-[var(--cg-hover)] shrink-0"
           >
             本会话忽略
           </button>
@@ -3800,7 +3800,7 @@ export function GitInitBanner({ cwd }) {
         </button>
         <button
           onClick={dismiss}
-          className="min-w-0 max-w-full flex-[1_1_7rem] px-2 py-1 rounded text-[11px] hover:bg-[var(--cg-warn-border)] whitespace-nowrap"
+          className="min-w-0 max-w-full flex-[1_1_7rem] px-2 py-1 rounded text-[11px] hover:bg-[var(--cg-hover)] whitespace-nowrap"
         >
           本会话忽略
         </button>
@@ -3874,7 +3874,7 @@ function AutoCompactBanner({ contextPct, idle, enabled, onCompact }) {
         >立即压缩</button>
         <button
           onClick={() => { setArmed(false); dismissedRef.current = true; }}
-          className="px-2.5 py-1 rounded text-[12px] font-medium border border-[var(--cg-warn-border)] hover:bg-[var(--cg-warn-border)]"
+          className="px-2.5 py-1 rounded text-[12px] font-medium border border-[var(--cg-warn-border)] hover:bg-[var(--cg-hover)]"
           title="本轮不再提示，上下文占比降回阈值下后才会重新提醒"
         >取消</button>
       </div>
@@ -12804,7 +12804,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 // 短路就永不重跑(这条踩过)。
                 setAttachRetryNonce((n) => n + 1);
               }}
-              className="shrink-0 px-2 py-0.5 rounded text-[12px] font-medium border border-[var(--cg-warn-border)] hover:bg-[var(--cg-warn-border)]"
+              className="shrink-0 px-2 py-0.5 rounded text-[12px] font-medium border border-[var(--cg-warn-border)] hover:bg-[var(--cg-hover)]"
             >重试</button>
           )}
           <button
@@ -12868,7 +12868,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 useStore.getState().setPaneMessages(tabIndex, []);
                 setCtxOverflow(null);
               }}
-              className="px-2.5 py-1 rounded text-[12px] font-medium border border-[var(--cg-err-border)] hover:bg-[var(--cg-err-border)]"
+              className="px-2.5 py-1 rounded text-[12px] font-medium border border-[var(--cg-err-border)] hover:bg-[var(--cg-hover)]"
               title="在同一工作区新建一个空会话"
             >新建会话</button>
             <span className="text-[11px] opacity-80">或：把鼠标悬停到较早的消息上 → 回滚，删除最旧的对话轮次后再继续。</span>

@@ -1171,7 +1171,7 @@ export function MCPPanel() {
                         {!disabled && srv.status === 'needs-auth' && (
                           <button onClick={() => handleLogin(srv)} disabled={loggingIn === srv.name}
                             title="该服务器需要 OAuth 授权。点击执行 claude mcp login，会打开系统浏览器完成授权。"
-                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-body cg-tone-warn hover:bg-[var(--cg-warn-border)] transition-colors disabled:opacity-60">
+                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-body cg-tone-warn hover:bg-[var(--cg-hover)] transition-colors disabled:opacity-60">
                             {loggingIn === srv.name ? <RefreshCw size={10} className="animate-spin" /> : <LogIn size={10} />}
                             {loggingIn === srv.name ? '等待授权…' : '登录'}
                           </button>

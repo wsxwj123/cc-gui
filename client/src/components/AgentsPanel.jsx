@@ -443,10 +443,10 @@ export function AgentsPanel() {
                   <p>保存已中止:文件在编辑期间被修改(可能是 MCP 自动同步改写了 tools 字段),请查看差异后重试。</p>
                   <div className="flex gap-2">
                     <button onClick={() => { setContent(conflict.content); setFileMtime(conflict.mtimeMs); setConflict(null); }}
-                      className="px-1.5 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)]"
+                      className="px-1.5 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)]"
                       title="用磁盘上的最新内容替换编辑区(丢弃本次未保存的修改)">加载最新</button>
                     <button onClick={() => save(true)}
-                      className="px-1.5 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)]"
+                      className="px-1.5 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)]"
                       title="用编辑区内容覆盖磁盘文件(丢弃外部改动,含 MCP 同步结果)">强制覆盖</button>
                   </div>
                 </div>

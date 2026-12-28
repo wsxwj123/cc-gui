@@ -170,8 +170,8 @@
   /* ── Fonts — Claude Desktop feel(三种网页字体由本文件开头的 @font-face 从本机加载,文件在 client/public/fonts/) ── */
   /* UI chrome & default reading text = clean grotesk (DM Sans + CJK sans); code = mono.
      --font-reading is overridable at runtime by the font picker (see store). */
-  --font-ui: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, 'PingFang SC', 'Microsoft YaHei UI', sans-serif;
-  --font-reading: 'DM Sans', 'PingFang SC', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-ui: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', system-ui, sans-serif;
+  --font-reading: 'DM Sans', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
 
   /* ── Canvas — 默认主题:三层明度台阶(侧栏 #F6F6F8 < 画布 #FAFAFB < 抬升面 #FFFFFF) ─── */
@@ -310,12 +310,12 @@
 
   --cg-ok-bg:         color-mix(in srgb, var(--color-success) 8%, transparent);
   --cg-ok-border:     color-mix(in srgb, var(--color-success) 28%, transparent);
-  --cg-ok-ink:        color-mix(in srgb, var(--color-success) 60%, var(--color-ink));
+  --cg-ok-ink:        color-mix(in srgb, var(--color-success) 50%, var(--color-ink));
 
   --cg-info-base:     #0369A1;
   --cg-info-bg:       color-mix(in srgb, var(--cg-info-base) 8%, transparent);
   --cg-info-border:   color-mix(in srgb, var(--cg-info-base) 26%, transparent);
-  --cg-info-ink:      color-mix(in srgb, var(--cg-info-base) 72%, var(--color-ink));
+  --cg-info-ink:      color-mix(in srgb, var(--cg-info-base) 70%, var(--color-ink));
 
   --cg-violet-base:   #6D28D9;
   --cg-violet-bg:     color-mix(in srgb, var(--cg-violet-base) 8%, transparent);
@@ -384,21 +384,21 @@
   --cg-hover-strong:  color-mix(in srgb, var(--color-ink) 16%, transparent);
   --cg-warn-bg:       color-mix(in srgb, var(--color-warning) 13%, transparent);
   --cg-warn-border:   color-mix(in srgb, var(--color-warning) 32%, transparent);
-  --cg-warn-ink:      color-mix(in srgb, var(--color-warning) 48%, var(--color-ink));
+  --cg-warn-ink:      color-mix(in srgb, var(--color-warning) 25%, var(--color-ink));
   --cg-err-bg:        color-mix(in srgb, var(--color-error) 13%, transparent);
   --cg-err-border:    color-mix(in srgb, var(--color-error) 34%, transparent);
-  --cg-err-ink:       color-mix(in srgb, var(--color-error) 45%, var(--color-ink));
+  --cg-err-ink:       color-mix(in srgb, var(--color-error) 20%, var(--color-ink));
   --cg-ok-bg:         color-mix(in srgb, var(--color-success) 13%, transparent);
   --cg-ok-border:     color-mix(in srgb, var(--color-success) 32%, transparent);
-  --cg-ok-ink:        color-mix(in srgb, var(--color-success) 45%, var(--color-ink));
+  --cg-ok-ink:        color-mix(in srgb, var(--color-success) 25%, var(--color-ink));
   --cg-info-base:     #38BDF8;
   --cg-info-bg:       color-mix(in srgb, var(--cg-info-base) 13%, transparent);
   --cg-info-border:   color-mix(in srgb, var(--cg-info-base) 32%, transparent);
-  --cg-info-ink:      color-mix(in srgb, var(--cg-info-base) 55%, var(--color-ink));
+  --cg-info-ink:      color-mix(in srgb, var(--cg-info-base) 25%, var(--color-ink));
   --cg-violet-base:   #A78BFA;
   --cg-violet-bg:     color-mix(in srgb, var(--cg-violet-base) 13%, transparent);
   --cg-violet-border: color-mix(in srgb, var(--cg-violet-base) 32%, transparent);
-  --cg-violet-ink:    color-mix(in srgb, var(--cg-violet-base) 55%, var(--color-ink));
+  --cg-violet-ink:    color-mix(in srgb, var(--cg-violet-base) 25%, var(--color-ink));
 }
 
 /* ── r11-⑧ 玻璃拟态(经典)— shape 恢复块 ─────────────────────────

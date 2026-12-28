@@ -930,7 +930,7 @@ function AutoModeCard({ req, onResolve, onResolveAutoDenial, processing, errorMs
         </div>
       )}
       {noAlways && (
-        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[11px] cg-tone-warn border-t border-canvas-deep">
+        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[11px] bg-[var(--cg-warn-bg)] text-[var(--cg-warn-ink)] border-t border-canvas-deep">
           {noAlwaysReason}
         </div>
       )}
@@ -1086,7 +1086,7 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
         </div>
       )}
       {noAlways && req.noAlwaysReason && (
-        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[11px] cg-tone-warn border-t border-canvas-deep">
+        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[11px] bg-[var(--cg-warn-bg)] text-[var(--cg-warn-ink)] border-t border-canvas-deep">
           {req.noAlwaysReason}
         </div>
       )}

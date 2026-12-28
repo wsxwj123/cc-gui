@@ -1520,7 +1520,7 @@ export function UnifiedSidebar() {
             <button
               type="button"
               onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-              className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium align-middle"
+              className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-hover)] text-[10px] font-medium align-middle"
               title="打开「系统设置 → 隐私与安全性 → 完全磁盘访问」；已勾选的先取消再重新勾选"
             >打开系统设置</button>
           )}
@@ -2163,7 +2163,7 @@ export function UnifiedSidebar() {
             type="button"
             onClick={() => setSidebarNotice('')}
             aria-label="关闭提示"
-            className="shrink-0 p-0.5 rounded hover:bg-[var(--cg-warn-border)]"
+            className="shrink-0 p-0.5 rounded hover:bg-[var(--cg-hover)]"
           >
             <X size={11} />
           </button>
@@ -2445,7 +2445,7 @@ export function UnifiedSidebar() {
                               <button
                                 type="button"
                                 onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-                                className="px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium"
+                                className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[10px] font-medium"
                               >
                                 打开系统设置
                               </button>
@@ -2649,7 +2649,7 @@ export function UnifiedSidebar() {
                   <button
                     type="button"
                     onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-                    className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-warn-border)] text-[10px] font-medium align-middle"
+                    className="ml-1.5 px-2 py-0.5 rounded cg-tone-warn hover:bg-[var(--cg-hover)] text-[10px] font-medium align-middle"
                     title="打开「系统设置 → 隐私与安全性 → 完全磁盘访问」；已勾选的先取消再重新勾选"
                   >打开系统设置</button>
                 )}
@@ -2857,7 +2857,7 @@ function WorktreePickerModal({
                         type="button"
                         onClick={(e) => { e.stopPropagation(); toggleWtCommits(t); }}
                         title={`领先${wtBaseLabel(t)} ${t.aheadCount} 个提交,点击查看列表`}
-                        className={`text-[9px] px-1.5 py-0.5 rounded font-mono transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'cg-tone-info hover:bg-[var(--cg-info-border)]'}`}
+                        className={`text-[9px] px-1.5 py-0.5 rounded font-mono transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'cg-tone-info hover:bg-[var(--cg-hover)]'}`}
                       >
                         领先 {t.aheadCount} 提交
                       </button>

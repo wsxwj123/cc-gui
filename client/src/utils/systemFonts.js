@@ -22,41 +22,46 @@ export const DEFAULT_READING_FONT = 'sans';
 // `css` is written to the --font-reading custom property. `family` is the
 // primary face, used to dedup a same-named system font out of the enumerated group.
 export const FONT_OPTIONS = [
-  { id: 'newsreader', name: '衬线 (Newsreader)',       family: 'Newsreader',       css: "'Newsreader', 'Songti SC', 'Source Han Serif SC', 'STSong', Georgia, serif" },
+  { id: 'newsreader', name: '衬线 (Newsreader)',       family: 'Newsreader',       css: "'Newsreader', 'Songti SC', 'Source Han Serif SC', 'STSong', 'SimSun', Georgia, serif" },
   { id: 'times',      name: 'Times New Roman',         family: 'Times New Roman',  css: "'Times New Roman', Times, serif" },
   { id: 'georgia',    name: 'Georgia',                 family: 'Georgia',          css: "Georgia, 'Times New Roman', serif" },
-  { id: 'sans',       name: '默认无衬线 (DM Sans)',    family: 'DM Sans',          css: "'DM Sans', 'PingFang SC', 'Microsoft YaHei UI', -apple-system, BlinkMacSystemFont, system-ui, sans-serif" },
+  { id: 'sans',       name: '默认无衬线 (DM Sans)',    family: 'DM Sans',          css: "'DM Sans', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, system-ui, sans-serif" },
   { id: 'mono',       name: '等宽 (JetBrains Mono)',   family: 'JetBrains Mono',   css: "'JetBrains Mono', ui-monospace, monospace" },
 ];
 
-const SAFE_FONT_FAMILY_RE = /^[\p{L}\p{N}\s._-]+$/u;
+const SAFE_FONT_FAMILY_RE = /^[\p{L}\p{N} ._-]+$/u;
 
 // Validate a custom font family string before interpolating it into CSS font-family.
 export function isSafeFontFamily(name) {
-  if (typeof name !== 'string') return false;
+  if (typeof name !== 'string' || name.length > 512) return false;
+  if (!SAFE_FONT_FAMILY_RE.test(name)) return false;
   const trimmed = name.trim();
   if (!trimmed || trimmed.length > 128) return false;
   if (/[\x00-\x1f\x7f"'`;\\{}()<>]/.test(trimmed)) return false;
   if (trimmed.includes('/*') || trimmed.includes('*/')) return false;
-  return SAFE_FONT_FAMILY_RE.test(trimmed);
+  return true;
 }
 
 // Normalize a stored/input reading-font value: preset id or safe family name, else default.
 export function sanitizeReadingFontId(raw) {
-  if (typeof raw !== 'string') return DEFAULT_READING_FONT;
-  if (FONT_OPTIONS.some((f) => f.id === raw)) return raw;
+  if (typeof raw !== 'string' || raw.length > 512 || !SAFE_FONT_FAMILY_RE.test(raw)) return DEFAULT_READING_FONT;
   const trimmed = raw.trim();
   if (FONT_OPTIONS.some((f) => f.id === trimmed)) return trimmed;
-  return isSafeFontFamily(trimmed) ? trimmed : DEFAULT_READING_FONT;
+  return isSafeFontFamily(raw) ? trimmed : DEFAULT_READING_FONT;
 }
 
 // Resolve a stored reading-font value to a CSS font stack. A preset id wins;
 // a safe custom string is treated as a raw system family name; invalid input
 // falls back to DEFAULT_READING_FONT without interpolating untrusted text.
 export function readingFontCss(id) {
-  const opt = FONT_OPTIONS.find((f) => f.id === id);
+  if (typeof id !== 'string' || id.length > 512 || !SAFE_FONT_FAMILY_RE.test(id)) {
+    const def = FONT_OPTIONS.find((f) => f.id === DEFAULT_READING_FONT) || FONT_OPTIONS[0];
+    return def.css;
+  }
+  const key = id.trim();
+  const opt = key ? FONT_OPTIONS.find((f) => f.id === key) : null;
   if (opt) return opt.css;
-  if (isSafeFontFamily(id)) return `"${id.trim()}", system-ui, sans-serif`;
+  if (isSafeFontFamily(id)) return `"${key}", system-ui, sans-serif`;
   const def = FONT_OPTIONS.find((f) => f.id === DEFAULT_READING_FONT) || FONT_OPTIONS[0];
   return def.css;
 }

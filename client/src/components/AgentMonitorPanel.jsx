@@ -240,7 +240,7 @@ function BackgroundAgentsSection({ stoppingPid, onStop }) {
                 )}
                 {(a.id || a.sessionId) && (
                   <button onClick={() => stopBg(a)} disabled={stoppingId === (a.id || a.sessionId)}
-                    className="shrink-0 flex items-center gap-1 text-[10px] px-2 py-1 rounded cg-tone-err hover:bg-[var(--cg-err-border)] border transition-colors disabled:opacity-50">
+                    className="shrink-0 flex items-center gap-1 text-[10px] px-2 py-1 rounded cg-tone-err hover:bg-[var(--cg-hover)] border transition-colors disabled:opacity-50">
                     {stoppingId === (a.id || a.sessionId) ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}停止
                   </button>
                 )}
@@ -248,7 +248,7 @@ function BackgroundAgentsSection({ stoppingPid, onStop }) {
               {/* needs = CLI 写的人话待办(如 approve Write: /abs/path)。受阻的代理
                   在等什么,直接写出来,不用点进会话翻。 */}
               {a.needs && (
-                <div className="text-[10.5px] text-amber-700 font-body line-clamp-2 mt-1" title={a.needs}>{a.needs}</div>
+                <div className="text-[10.5px] text-[var(--cg-warn-ink)] font-body line-clamp-2 mt-1" title={a.needs}>{a.needs}</div>
               )}
               {a.cwd && <div className="text-[10px] text-ink-faint font-mono truncate mt-1" title={a.cwd}>{a.cwd.split(/[/\\]+/).pop()}</div>}
             </div>
@@ -325,7 +325,7 @@ function RemoteAgentCard({ agent, stoppingPid, onStop }) {
           <button
             onClick={() => onStop(agent.pid, agent.sessionId)}
             disabled={stoppingPid === agent.pid}
-            className="flex items-center gap-1 text-[10px] px-2 py-1 rounded cg-tone-err hover:bg-[var(--cg-err-border)] border transition-colors disabled:opacity-50"
+            className="flex items-center gap-1 text-[10px] px-2 py-1 rounded cg-tone-err hover:bg-[var(--cg-hover)] border transition-colors disabled:opacity-50"
           >
             {stoppingPid === agent.pid ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}
             停止
@@ -449,8 +449,8 @@ function AgentCard({ agent }) {
         disabled={!hasDetail}
       >
         <div className="flex items-center gap-2 mb-1">
-          {hasDetail && (expanded ? <ChevronDown size={11} className="text-violet-600 shrink-0" /> : <ChevronRight size={11} className="text-violet-600 shrink-0" />)}
-          <Bot size={11} className="text-violet-600 shrink-0" />
+          {hasDetail && (expanded ? <ChevronDown size={11} className="text-[var(--cg-violet-ink)] shrink-0" /> : <ChevronRight size={11} className="text-[var(--cg-violet-ink)] shrink-0" />)}
+          <Bot size={11} className="text-[var(--cg-violet-ink)] shrink-0" />
           <span className="text-xs font-semibold text-[var(--cg-violet-ink)] font-mono truncate">{displayName}</span>
           {agent.workflow && (
             <span className="text-[9px] px-1 py-px cg-tone-warn rounded font-body shrink-0" title="Workflow 工具起的工作流(整体作为一个单元显示;内层 agent 详情见会话转写)">工作流</span>
@@ -533,7 +533,7 @@ function AgentCard({ agent }) {
                 }
                 setViewingAgent(tab, agent.id);
               }}
-              className="p-0.5 rounded text-[var(--cg-violet-ink)] hover:bg-[var(--cg-violet-border)] cursor-pointer"
+              className="p-0.5 rounded text-[var(--cg-violet-ink)] hover:bg-[var(--cg-hover)] cursor-pointer"
               title="在子代理会话窗口打开"
             >
               <Maximize2 size={11} />
@@ -730,8 +730,8 @@ function BgTaskCard({ task }) {
     <div className="bg-canvas-warm border border-[var(--cg-warn-border)] rounded-lg overflow-hidden">
       <button onClick={() => setExpanded(!expanded)} className="w-full p-2.5 text-left">
         <div className="flex items-center gap-2 mb-1">
-          {expanded ? <ChevronDown size={11} className="text-amber-600 shrink-0" /> : <ChevronRight size={11} className="text-amber-600 shrink-0" />}
-          <PlayCircle size={11} className="text-amber-600 shrink-0" />
+          {expanded ? <ChevronDown size={11} className="text-[var(--cg-warn-ink)] shrink-0" /> : <ChevronRight size={11} className="text-[var(--cg-warn-ink)] shrink-0" />}
+          <PlayCircle size={11} className="text-[var(--cg-warn-ink)] shrink-0" />
           <span className="text-xs font-medium text-ink font-mono truncate" title={task.command}>
             {task.description || task.command || '后台命令'}
           </span>
@@ -742,7 +742,7 @@ function BgTaskCard({ task }) {
                 role="button"
                 tabIndex={0}
                 onClick={onStop}
-                className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cg-tone-err hover:bg-[var(--cg-err-border)] border cursor-pointer disabled:opacity-50"
+                className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cg-tone-err hover:bg-[var(--cg-hover)] border cursor-pointer disabled:opacity-50"
                 title="中断这个后台任务(杀掉其进程)"
               >
                 {stopping ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}停止
@@ -760,7 +760,7 @@ function BgTaskCard({ task }) {
             <span className="truncate opacity-70 font-body" title={`由子代理 ${ownerAgentName} 启动`}>子代理 {ownerAgentName}</span>
           )}
         </div>
-        {stopNote && <div className="mt-1.5 pl-5 text-[10px] text-amber-700 font-body leading-snug">{stopNote}</div>}
+        {stopNote && <div className="mt-1.5 pl-5 text-[10px] text-[var(--cg-warn-ink)] font-body leading-snug">{stopNote}</div>}
       </button>
       {expanded && (
         <div className="border-t border-[var(--cg-warn-border)] bg-canvas">
