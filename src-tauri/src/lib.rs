@@ -652,8 +652,8 @@ fn strip_verbatim_prefix(p: PathBuf) -> PathBuf {
 }
 
 fn strip_verbatim_str(s: &str) -> String {
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{rest}");
+    if s.len() >= 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        return format!(r"\\{}", &s[8..]);
     }
     if let Some(rest) = s.strip_prefix(r"\\?\") {
         return rest.to_string();
@@ -944,11 +944,9 @@ fn find_system_node() -> Option<PathBuf> {
             .output()
         {
             let path_now = String::from_utf8_lossy(&out.stdout);
-            for dir in path_now.split(';') {
-                let dir = dir.trim();
-                if dir.is_empty() { continue; }
+            for dir in filter_path_entries(&path_now, ';', true) {
                 let candidate = PathBuf::from(dir).join("node.exe");
-                if candidate.exists() {
+                if candidate.is_file() {
                     log_startup(&format!("[tauri] find_node: hit via registry live PATH {}", candidate.display()));
                     return Some(candidate);
                 }
@@ -958,7 +956,7 @@ fn find_system_node() -> Option<PathBuf> {
             let where_out = String::from_utf8_lossy(&out.stdout);
             if let Some(line) = where_out.lines().next() {
                 let pb = PathBuf::from(line.trim());
-                if pb.exists() {
+                if pb.is_file() {
                     log_startup(&format!("[tauri] find_node: hit via `where node` {}", pb.display()));
                     return Some(pb);
                 }
@@ -1068,6 +1066,13 @@ fn verify_bundled_path_chain(
     expect_exec: bool,
 ) -> Result<PathBuf, String> {
     let is_windows = cfg!(target_os = "windows");
+    let raw_anchor_str = anchor.to_string_lossy();
+    if is_windows
+        && (raw_anchor_str.starts_with(r"\\.\")
+            || (raw_anchor_str.len() >= 8 && raw_anchor_str[..8].eq_ignore_ascii_case(r"\\?\UNC\")))
+    {
+        return Err("unsafe verbatim device/UNC anchor path".to_string());
+    }
     let anchor_clean = strip_verbatim_prefix(anchor.to_path_buf());
     let anchor_str = anchor_clean.to_string_lossy();
     if is_unsafe_raw_path(&anchor_str, is_windows) {
@@ -1166,6 +1171,34 @@ fn resolve_bundled_runtime_in(
                 }));
             }
         };
+        let mut partial_path = canonical_anchor.clone();
+        for s in *rel_prefix {
+            partial_path.push(s);
+        }
+        partial_path.push(".partial");
+        if std::fs::symlink_metadata(&partial_path).is_ok() {
+            return Err(Some(BundledFailure {
+                reason: "validation_failed",
+                detail: "bundled runtime contains .partial marker".to_string(),
+            }));
+        }
+        let mut manifest_segs: Vec<&str> = rel_prefix.to_vec();
+        manifest_segs.push("manifest.json");
+        let manifest_path = match verify_bundled_path_chain(&canonical_anchor, &manifest_segs, false, false) {
+            Ok(p) => p,
+            Err(detail) => {
+                return Err(Some(BundledFailure {
+                    reason: "validation_failed",
+                    detail: format!("manifest invalid: {detail}"),
+                }));
+            }
+        };
+        if std::fs::metadata(&manifest_path).map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
+            return Err(Some(BundledFailure {
+                reason: "validation_failed",
+                detail: "manifest.json exceeds 1 MiB limit".to_string(),
+            }));
+        }
         let mut node_segs: Vec<&str> = rel_prefix.to_vec();
         node_segs.push("bin");
         node_segs.push(node_name);
@@ -2462,6 +2495,7 @@ mod bundled_runtime_tests {
         let node_name = if cfg!(target_os = "windows") { "node.exe" } else { "node" };
         let fake_node = bin_dir.join(node_name);
         fs::write(&fake_node, "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(anchor.join("_up_").join("vendor").join("bundled-runtime").join("manifest.json"), "{}").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2533,6 +2567,7 @@ mod bundled_runtime_tests {
         let node_name = if cfg!(target_os = "windows") { "node.exe" } else { "node" };
         let fake_node = bin_dir.join(node_name);
         fs::write(&fake_node, "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(real_anchor.join("_up_").join("vendor").join("bundled-runtime").join("manifest.json"), "{}").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -116,6 +116,10 @@ function verifyNestedCuaDriver(appPath) {
   if (existsSync(vendorDriver)) {
     const vEnt = spawnSync('codesign', ['-d', '--entitlements', ':-', vendorDriver], { encoding: 'utf8' });
     const nEnt = spawnSync('codesign', ['-d', '--entitlements', ':-', nestDriver], { encoding: 'utf8' });
+    if (vEnt.error || vEnt.status !== 0 || nEnt.error || nEnt.status !== 0) {
+      console.error('[public-build] 读取 CuaDriver.app entitlements 失败');
+      return 1;
+    }
     if ((vEnt.stdout || '') !== (nEnt.stdout || '')) {
       console.error('[public-build] 嵌套 CuaDriver.app entitlements 与 vendor 原件不一致');
       return 1;
