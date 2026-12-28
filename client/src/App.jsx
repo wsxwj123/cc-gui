@@ -227,6 +227,7 @@ import { ArtifactDock } from './components/ArtifactPreview.jsx';
 import { FullDiskAccessModal } from './components/FullDiskAccessModal.jsx';
 import { SkinSection } from './components/SkinPanel.jsx';
 import { ProviderPriceEditor } from './components/ProviderPriceEditor.jsx';
+import { ProviderKeyPoolEditor } from './components/ProviderKeyPoolEditor.jsx';
 import { BUILTIN_PROVIDERS, findBuiltin, presetSuggestion } from './utils/builtinProviders.js';
 import { quotaValueText } from './utils/quotaFormat.js';
 import { aggregateHistoryCost, computeCostForMessage, displayUsd, formatCost, setUserPrices, observeOfficialBilling } from './utils/pricing.js';
@@ -14503,6 +14504,12 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
   const [modelPrices, setModelPrices] = useState({});
   // r10-9:每模型思考能力声明({[id]:{reasoning?:false,efforts?:[]}};空对象条目=全默认,后端 sanitize 丢弃)。
   const [modelCaps, setModelCaps] = useState({});
+  // r328: 备用 API Key 池、轮换策略与 Ollama 显式标记（独立组件 ProviderKeyPoolEditor）。
+  const [keyPoolStrategy, setKeyPoolStrategy] = useState('failover');
+  const [providerKind, setProviderKind] = useState('');
+  const [backupKeys, setBackupKeys] = useState([]);
+  const [backupKeysDirty, setBackupKeysDirty] = useState(false);
+  const [primaryKeySnap, setPrimaryKeySnap] = useState(null);
   // r78:该 provider 的头像。一个字符串,三形态(内置图标名 / 上传文件名 / emoji);
   // 空 = 未设置,渲染按名字关键字回落。avatarInput 是「图片 URL 或 emoji」那一格。
   const [avatar, setAvatar] = useState('');
@@ -14566,6 +14573,23 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       setCtxWindow(editing.contextWindow ? String(editing.contextWindow) : '');
       setModelPrices(pricesToForm(editing.modelPrices));
       setModelCaps(editing.modelMeta ? { ...editing.modelMeta } : {});
+      setKeyPoolStrategy(editing.keyPoolStrategy === 'round_robin' ? 'round_robin' : 'failover');
+      setProviderKind(editing.providerKind === 'ollama' ? 'ollama' : '');
+      const poolRows = Array.isArray(editing.keyPool) ? editing.keyPool : [];
+      setPrimaryKeySnap(poolRows.find((k) => k.isPrimary) || (editing.hasKey ? { id: 'primary', hasKey: true, mask: editing.keyMask || '***', status: 'active' } : null));
+      setBackupKeys(poolRows.filter((k) => !k.isPrimary).map((k) => ({
+        id: k.id,
+        label: k.label || '',
+        enabled: k.enabled !== false,
+        key: '',
+        mask: k.mask || '',
+        hasKey: !!k.hasKey,
+        status: k.status || 'active',
+        cooldownUntil: k.cooldownUntil || null,
+        lastErrorCategory: k.lastErrorCategory || null,
+        isExisting: true,
+      })));
+      setBackupKeysDirty(false);
       // r78:头像预填。**下发→预填→保存回传**这条链缺一环就会"改个名字把头像清掉"
       // (服务端 GET /api/providers 与 GET /api/custom-providers 都已下发 avatar)。
       setAvatar(editing.avatar || '');
@@ -14576,7 +14600,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
     })();
     return () => { stale = true; };
   }, [editing?.id]);
-  const reset = () => { initialBaseURLRef.current = ''; templateRef.current = null; setName(''); setType('openai'); setBaseURL(''); setApiKey(''); setQuotaKey(''); setQuotaKeyCleared(false); setQuotaURL(''); setQuotaPath(''); setQuotaAuth('bearer'); setQuotaCurrency(''); setQuotaTestResult(null); setModelsText(''); setDefaultModel(''); setTierModels({ haiku: '', sonnet: '', opus: '', fable: '' }); setCtxWindow(''); setModelPrices({}); setModelCaps({}); setAvatar(''); setAvatarOpen(false); setMarkQ(''); setAvatarInput(''); setAvatarErr(''); setTestResult(null); setOpen(false); };
+  const reset = () => { initialBaseURLRef.current = ''; templateRef.current = null; setName(''); setType('openai'); setBaseURL(''); setApiKey(''); setQuotaKey(''); setQuotaKeyCleared(false); setQuotaURL(''); setQuotaPath(''); setQuotaAuth('bearer'); setQuotaCurrency(''); setQuotaTestResult(null); setModelsText(''); setDefaultModel(''); setTierModels({ haiku: '', sonnet: '', opus: '', fable: '' }); setCtxWindow(''); setModelPrices({}); setModelCaps({}); setKeyPoolStrategy('failover'); setProviderKind(''); setBackupKeys([]); setBackupKeysDirty(false); setPrimaryKeySnap(null); setAvatar(''); setAvatarOpen(false); setMarkQ(''); setAvatarInput(''); setAvatarErr(''); setTestResult(null); setOpen(false); };
   const close = () => { reset(); onCancel?.(); };
   const parseModels = () => modelsText.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
   // BZ-2:有未保存内容时上报 dirty,父级据此阻止外部点击/Esc 关闭下拉(避免丢输入)。
@@ -14588,7 +14612,8 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
     || ctxWindow.trim() || Object.keys(modelPrices).length || Object.keys(modelCaps).length || avatar
     // 自定义额度端点四格:只改了额度接口地址就点关闭会静默丢输入 —— ctxWindow/modelPrices
     // 栽过同一个坑,新字段一律计入(三个下拉判"非缺省"即可,缺省态等价于没改)。
-    || quotaURL.trim() || quotaPath.trim() || quotaCurrency || quotaAuth !== 'bearer');
+    || quotaURL.trim() || quotaPath.trim() || quotaCurrency || quotaAuth !== 'bearer'
+    || backupKeysDirty || providerKind !== '' || keyPoolStrategy !== 'failover');
   useEffect(() => { onDirtyChange?.(dirty); }, [dirty]);
   useEffect(() => () => onDirtyChange?.(false), []); // 卸载时清掉,避免残留 dirty 卡住关闭
   // BZ-1:测试连接 —— 给默认模型/列表第一个发最小请求,验证鉴权 + 模型可达。
@@ -14788,12 +14813,36 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       body.quotaPath = quotaPath.trim();
       body.quotaAuth = quotaAuth;
       body.quotaCurrency = quotaCurrency || null;
-      const r = await fetch(isEdit ? `/api/custom-providers/${editing.id}` : '/api/custom-providers', {
-        method: isEdit ? 'PUT' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      const d = await r.json();
+      // r328: 多 Key 池与 Ollama 显式标记；编辑态未触碰备用池时不传 apiKeys（防止误清空）
+      if (!isEdit ? backupKeys.length > 0 : backupKeysDirty) {
+        body.apiKeys = backupKeys.map((k) => {
+          const item = { id: k.id, enabled: k.enabled !== false };
+          if (k.label && k.label.trim()) item.label = k.label.trim();
+          if (k.key && k.key.trim()) item.key = k.key.trim();
+          return item;
+        });
+      }
+      if (!isEdit ? keyPoolStrategy !== 'failover' : true) body.keyPoolStrategy = keyPoolStrategy;
+      if (eff.type === 'openai') body.providerKind = providerKind || null;
+      else if (isEdit) body.providerKind = null;
+      const sendSave = async (extra = {}) => {
+        const resp = await fetch(isEdit ? `/api/custom-providers/${editing.id}` : '/api/custom-providers', {
+          method: isEdit ? 'PUT' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...body, ...extra }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        return { resp, data };
+      };
+      let { resp: r, data: d } = await sendSave();
+      if (r.status === 409 && d.code === 'ENDPOINT_CHANGE_KEYS_CONFIRM') {
+        const ok = await confirmDialog(d.error || '端点来源已变更且仍保留旧密钥，确认继续保存？', {
+          danger: !!d.protocolDowngrade,
+          confirmText: d.protocolDowngrade ? '仍按 HTTP 保存' : '确认换源并保存',
+        });
+        if (!ok) { setBusy(''); return; }
+        ({ resp: r, data: d } = await sendSave({ confirmEndpointChange: true }));
+      }
       if (!r.ok) throw new Error(d.error || '保存失败');
       if (!isEdit && d.id && customCount === 0) {
         const sr = await fetch('/api/provider/switch', {
@@ -14934,6 +14983,27 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       )}
       <input data-testid="provider-baseurl" className={`${inputCls} font-mono`} placeholder="Base URL (https://...)" value={baseURL} onChange={(e) => setBaseURL(e.target.value)} />
       <input className={`${inputCls} font-mono`} type="password" placeholder={isEdit ? 'API Key(留空 = 不修改)' : 'API Key'} value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
+      {/* r328: 多 Key 轮换池、健康态恢复与 Ollama 原生端点显式标记 */}
+      <ProviderKeyPoolEditor
+        providerId={editing?.id || ''}
+        providerType={type}
+        isEdit={isEdit}
+        strategy={keyPoolStrategy}
+        onStrategyChange={setKeyPoolStrategy}
+        providerKind={providerKind}
+        onProviderKindChange={setProviderKind}
+        backupKeys={backupKeys}
+        onBackupKeysChange={(next) => { setBackupKeys(next); setBackupKeysDirty(true); }}
+        primarySnapshot={primaryKeySnap}
+        onPoolReset={(nextPool) => {
+          setPrimaryKeySnap(nextPool.find((k) => k.isPrimary) || primaryKeySnap);
+          setBackupKeys((prev) => prev.map((row) => {
+            const matched = nextPool.find((k) => !k.isPrimary && k.id === row.id);
+            return matched ? { ...row, status: matched.status, cooldownUntil: matched.cooldownUntil, lastErrorCategory: matched.lastErrorCategory } : row;
+          }));
+        }}
+        inputCls={inputCls}
+      />
       {/* r16-4:额度查询密钥。仅额度查询用,不参与推理请求。已保存时不回显明文(与 API Key
           同口径),留空即保留;要删除已存的密钥须点「清除」发出显式空串。 */}
       <div>
