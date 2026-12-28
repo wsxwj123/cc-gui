@@ -1,18 +1,9 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { Settings, Save, RefreshCw, AlertCircle, AlertTriangle, Check, Plus, Trash2, Pencil, X, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, ExternalLink, Eye, EyeOff, Search, FolderOpen, LogOut, Shield } from './Icon.jsx';
-import { openExternalUrl } from '../utils/openExternal.js';
 import { isTauri } from '../utils/pickDirectory.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { desktopNotifyEnabled, NOTIFY_PREF_KEY } from '../utils/desktopNotify.js';
-import { copyText } from '../utils/clipboard.js';
 import { useStore } from '../stores/sessionStore.js';
-import {
-  useUpdateStore,
-  METHOD_LABEL,
-  pickAssetForPlatform,
-  describeAssetTarget,
-} from '../stores/updateStore.js';
-import { useOnboardingStore } from '../stores/onboardingStore.js';
 import { findLoadedSession, resolveLatestSessionTitle } from '../utils/sessionTitle.js';
 import { useXsEnabled, useXsGuardFailureAt, useXsStoredUnfinished, useXsAutoPaused, useXsAutoUsed, useXsAutoLimit, loadXsConfig, setXsEnabled, clearXsStored, resumeXsAuto } from '../utils/xsession.js';
 import EnvCheckPanel from './EnvCheckPanel.jsx';
@@ -46,75 +37,110 @@ function EffectBadge({ level }) {
   );
 }
 
-// 设置搜索索引:纯前端按标题/关键词匹配,命中后切到对应 tab 并滚动高亮该设置组
-// (与顶栏「更新」按钮跳转同一 id+ring 机制)。新增设置组时在此登记。
-// P1.4 重组:原 overview 拆散到 通用(general)/会话(session)/Provider(provider);
-// json+storage 合并为 高级(advanced)。id 不变,老跳转链(gui-update/cc-update 等)
-// 经 tabOf() 自动落到新 tab。P2.3:外观 tab 已删,外观项统一在顶栏「主题」弹层。
+// r325b: 合法设置选项卡白名单与废弃/未知 key 兜底（含历史 'updates' 自动回退 'general'）。
+export const VALID_SETTINGS_TABS = new Set([
+  'general', 'session', 'permissions', 'hooks', 'network', 'env', 'advanced',
+]);
+export function normalizeSettingsTab(raw) {
+  return typeof raw === 'string' && VALID_SETTINGS_TABS.has(raw) ? raw : 'general';
+}
+
+// 设置搜索索引:纯前端按标题/关键词匹配,命中后切到对应 tab 并滚动高亮该设置组；
+// gui-update / cc-update 标记 action: 'update-popover'，点击直接唤起左下角统一「软件更新」浮层。
 const SETTINGS_INDEX = [
-  { id: 'gui-update', tab: 'general', title: 'GUI 版本与更新', keys: 'update 升级 版本 检查更新 下载' },
-  { id: 'cc-update', tab: 'general', title: 'Claude Code CLI 更新 / 切换', keys: 'cli claude npm 原生 安装 版本 路径' },
-  { id: 'set-fda', tab: 'general', title: '完全磁盘访问 (FDA)', keys: 'fda 磁盘 授权 权限 macos' },
+  { id: 'gui-update', action: 'update-popover', title: 'GUI 版本与更新', keys: 'update 升级 版本 检查更新 下载 软件更新' },
+  { id: 'cc-update', action: 'update-popover', title: 'Claude Code CLI 更新 / 切换', keys: 'cli claude npm 原生 安装 版本 路径 软件更新' },
   { id: 'set-display-name', tab: 'general', title: '称呼', keys: '称呼 名字 昵称 问候 首页 name greeting' },
-  { id: 'set-chat-avatar', tab: 'general', title: '对话显示 · 显示对话头像', keys: '头像 avatar 对话显示 极简 显示对话头像' },
   { id: 'set-close-behavior', tab: 'general', title: '关闭窗口行为', keys: '关闭 最小化 退出 窗口' },
   { id: 'set-desktop-notify', tab: 'general', title: '桌面通知', keys: '通知 提醒 系统通知 notification 后台 等待' },
   { id: 'set-screenshot-hotkey', tab: 'general', title: '全局截图热键', keys: '截图 热键 快捷键 screenshot hotkey 屏幕录制' },
-  // r64 genui:落 general(=面板打开时的默认 tab)。分组归属方案没规定,但 INTERFACE §9.7
-  // 定的定位路径是「Cmd/Ctrl+0 → 搜索框输入 genui → 区块出现」;搜索框今天只列结果、
-  // 要点一下才跳 tab,而"只加锚不改既有控件行为"是硬规矩(§9.3),所以让区块本来就在
-  // 默认 tab 里,这条路径才无条件成立。
-  { id: 'set-genui', tab: 'general', title: '生成式界面（cgui-ui）', keys: 'genui cgui-ui dsh-ui 生成式 界面 组件 渲染 图表 表单 技能 skill' },
+  { id: 'set-fda', tab: 'general', title: '完全磁盘访问 (FDA)', keys: 'fda 磁盘 授权 权限 macos' },
   { id: 'set-media-lyrics', tab: 'general', title: '允许联网获取同步歌词（lrclib.net）', keys: '歌词 lrclib 音乐 媒体 滚动歌词 同步歌词 lyrics media music' },
-  { id: 'set-persistent-chat', tab: 'session', title: '会话常驻进程', keys: '常驻 复用 冷启动 进程 persistent 缓存 空闲 回收 idle keepalive' },
-  { id: 'set-stall-timeout', tab: 'session', title: '静默超时', keys: '静默 超时 看门狗 stall timeout watchdog 上游 无输出 卡住 子代理 结束 回合 提示' },
+  { id: 'set-chat-avatar', tab: 'session', title: '对话显示 · 显示对话头像', keys: '头像 avatar 对话显示 极简 显示对话头像' },
+  { id: 'set-genui', tab: 'session', title: '生成式界面（cgui-ui）', keys: 'genui cgui-ui dsh-ui 生成式 界面 组件 渲染 图表 表单 技能 skill' },
+  { id: 'set-restore-last', tab: 'session', title: '启动时恢复上次会话', keys: '启动 恢复 上次 会话 Home 首页 restore' },
+  { id: 'set-worktree-visibility', tab: 'session', title: '显示 worktree 工作区', keys: 'worktree 工作树 项目 列表 隐藏 显示 分支' },
   { id: 'set-prompt-suggestions', tab: 'session', title: '输入预测', keys: '预测 建议 suggestion 输入 自动 第三方 费用' },
   { id: 'set-image-inline', tab: 'session', title: '发送时直接带上图片', keys: '图片 附件 看不到图 没有图片 截图 上传 发送 256KB image attachment inline' },
-  { id: 'set-worktree-visibility', tab: 'session', title: '显示 worktree 工作区', keys: 'worktree 工作树 项目 列表 隐藏 显示 分支' },
-  { id: 'set-restore-last', tab: 'session', title: '启动时恢复上次会话', keys: '启动 恢复 上次 会话 Home 首页 restore' },
+  { id: 'set-xsession', tab: 'session', title: '跨会话消息', keys: '跨会话 消息 转发 卡片 其它会话 sendmessage 原生 引导 xsession' },
+  { id: 'set-auto-compact', tab: 'session', title: '自动压缩窗口', keys: '压缩 compact token 上下文 窗口' },
   { id: 'set-max-budget', tab: 'session', title: '对话花费上限', keys: '花费 预算 budget 成本 上限 美元' },
+  { id: 'set-small-fast-model', tab: 'session', title: '轻量快速模型', keys: '模型 标题 haiku 快速 small fast' },
+  { id: 'set-persistent-chat', tab: 'session', title: '会话常驻进程', keys: '常驻 复用 冷启动 进程 persistent 缓存 空闲 回收 idle keepalive' },
+  { id: 'set-stall-timeout', tab: 'session', title: '静默超时', keys: '静默 超时 看门狗 stall timeout watchdog 上游 无输出 卡住 子代理 结束 回合 提示' },
   { id: 'set-prompt-snapshot', tab: 'session', title: '缓存优化', keys: '缓存 cache 前缀 动态 快照 snapshot 系统提示 carved slate toolsearch 工具搜索 mcp 阻塞 连接 nonblocking' },
   { id: 'set-disable-response-compression', tab: 'session', title: '禁用模型响应压缩', keys: '压缩 compression gzip 代理 截断 中转 CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION' },
-  { id: 'set-auto-compact', tab: 'session', title: '自动压缩窗口', keys: '压缩 compact token 上下文 窗口' },
-  { id: 'set-small-fast-model', tab: 'session', title: '轻量快速模型', keys: '模型 标题 haiku 快速 small fast' },
-  { id: 'set-xsession', tab: 'session', title: '跨会话消息', keys: '跨会话 消息 转发 卡片 其它会话 sendmessage 原生 引导 xsession' },
-  // 修正批#7:Provider tab 已删——管理迁独立弹窗(顶栏 Provider 切换卡片底部「管理」
-  // 打开;手机在 Provider/模型合并入口页内),设置里不再留双入口。环境变量编辑器迁 高级。
-  { id: 'set-env-editor', tab: 'advanced', title: '环境变量', keys: 'env 变量 environment anthropic provider' },
-  { id: 'set-env-check', tab: 'env', title: '环境检查(node / claude / python / git / uv)', keys: '环境 依赖 node python git uv 安装' },
-  { id: 'set-diagnostics', tab: 'env', title: '配置诊断与连通性（claude doctor / CLAUDE_CONFIG_DIR / 损坏配置）', keys: '诊断 doctor 连通性 connectivity CLAUDE_CONFIG_DIR 损坏 broken agent skill hook' },
-  { id: 'set-request-traces', tab: 'env', title: '模型 API 请求诊断追踪（本地代理 / TTFB / 脱敏导出）', keys: '请求追踪 诊断追踪 trace 代理 proxy ttfb 缓存 failover 导出 api' },
   { id: 'set-permissions', tab: 'permissions', title: '权限规则(允许 / 询问 / 拒绝)', keys: 'permissions allow ask deny 权限 规则 工具 mcp 参数' },
   { id: 'set-third-party-auto', tab: 'permissions', title: '第三方 provider 的自动档', keys: 'auto 自动 审核 审核模型 第三方 provider 分类器 classifier sonnet 不可用' },
   { id: 'set-hooks', tab: 'hooks', title: 'Hooks 钩子脚本', keys: 'hooks 钩子 脚本 事件' },
-  { id: 'set-json', tab: 'advanced', title: '原始配置 settings.json', keys: 'json 原始 配置 settings' },
-  { id: 'set-storage', tab: 'advanced', title: '会话记录备份清理', keys: '存储 备份 bak histbak 会话记录 清理 磁盘 空间' },
-  // R44:进程管理收进设置(坞 rail 里不再有它那枚按钮)。进索引 → 搜索框输入「进程」可直达。
+  { id: 'set-env-check', tab: 'env', title: '环境检查(node / claude / python / git / uv)', keys: '环境 依赖 node python git uv 安装' },
+  { id: 'set-diagnostics', tab: 'env', title: '配置诊断与连通性（claude doctor / CLAUDE_CONFIG_DIR / 损坏配置）', keys: '诊断 doctor 连通性 connectivity CLAUDE_CONFIG_DIR 损坏 broken agent skill hook' },
+  { id: 'set-request-traces', tab: 'env', title: '模型 API 请求诊断追踪（本地代理 / TTFB / 脱敏导出）', keys: '请求追踪 诊断追踪 trace 代理 proxy ttfb 缓存 failover 导出 api' },
+  { id: 'set-env-editor', tab: 'advanced', title: '环境变量', keys: 'env 变量 environment anthropic provider' },
   { id: 'set-processes', tab: 'advanced', title: '进程管理 / 停止', keys: '进程 process 停止 kill pid cpu 内存 命令行 后台 claude' },
+  { id: 'set-storage', tab: 'advanced', title: '会话记录备份清理', keys: '存储 备份 bak histbak 会话记录 清理 磁盘 空间' },
+  { id: 'set-checkpoints', tab: 'advanced', title: '回滚点占用', keys: '回滚点 检查点 checkpoints 快照 备份 清理 磁盘 空间' },
+  { id: 'set-json', tab: 'advanced', title: '原始配置 settings.json', keys: 'json 原始 配置 settings' },
   { id: 'set-tunnel', tab: 'network', title: '加密公网隧道（手机远程访问 / 二维码）', keys: '隧道 tunnel cloudflared 公网 手机 远程 二维码 qrcode 强口令 紧急关停 会话 审计' },
   { id: 'set-remote-hosts', tab: 'network', title: '远程主机 SSH 管理', keys: '远程主机 remote host ssh 私钥 终端 探测 known_hosts agent 开发机' },
   { id: 'set-network', tab: 'network', title: '局域网访问与端口', keys: '网络 局域网 lan 密码 端口 手机 tailscale 远程' },
 ];
-// 文案改名(用户指定):general tab 显示名「通用」→「更新」;id/tabOf 兼容映射不动
-// (顶栏更新按钮 jumpToUpdate 缺省仍落本 tab)。
-// P2.3:「外观」tab 删除 —— 与顶栏「主题」弹层重复(双入口);对话区背景等非重复项
-// 一并迁入主题弹层(App.jsx ThemeAppearanceBody),外观相关设置单一入口 = 顶栏主题按钮。
+// r325b: 精确 7 选项卡重构（移除重复更新页，更新统一由左下角毛玻璃浮层承载）。
 const TAB_LABELS = {
-  general: '更新', session: '会话',
-  env: '环境', permissions: '权限', hooks: 'Hooks', network: '网络', advanced: '高级',
+  general: '常规',
+  session: '会话',
+  permissions: '权限',
+  hooks: 'Hooks',
+  network: '远程',
+  env: '环境',
+  advanced: '高级',
 };
-// 老代码/事件链按 section id 跳转时不带 tab(如顶栏更新按钮传 'gui-update')→ 从索引反查。
-const tabOf = (section) => SETTINGS_INDEX.find((it) => it.id === section)?.tab || 'general';
+const tabOf = (section) => normalizeSettingsTab(SETTINGS_INDEX.find((it) => it.id === section)?.tab);
+
+function openUnifiedUpdatePopover(section) {
+  const focus = section === 'cc-update' ? 'cc-update' : 'gui-update';
+  if (typeof window !== 'undefined') {
+    window.__cguiPendingUpdatePopoverFocus = focus;
+    window.dispatchEvent(new CustomEvent('cgui:open-update-popover', { detail: { focus } }));
+  }
+}
+
+function SettingsGroupHeading({ children }) {
+  return (
+    <div className="text-[0.75rem] font-medium text-ink-muted font-body uppercase tracking-wider px-0.5">
+      {children}
+    </div>
+  );
+}
 
 // 修正批#7:providerSlot 已删——ProviderManager 不再进设置(独立弹窗/手机全屏页承载)。
-export function SettingsPanel() {
+export function SettingsPanel({ initialTab } = {}) {
   const [settings, setSettings] = useState(null);
   const [rawJson, setRawJson] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState(null);
-  const [tab, setTab] = useState('general'); // P1.4:9 tab,见 TAB_LABELS
+  const [tab, setTabState] = useState(() => {
+    if (initialTab !== undefined) return normalizeSettingsTab(initialTab);
+    try {
+      const savedTab = typeof localStorage !== 'undefined' ? localStorage.getItem('cgui-settings-tab') : null;
+      const safe = normalizeSettingsTab(savedTab);
+      if (savedTab && safe !== savedTab && typeof localStorage !== 'undefined') {
+        localStorage.setItem('cgui-settings-tab', safe);
+      }
+      return safe;
+    } catch {
+      return 'general';
+    }
+  });
+  const setTab = (next) => {
+    const safe = normalizeSettingsTab(next);
+    setTabState(safe);
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem('cgui-settings-tab', safe);
+    } catch {}
+  };
   // 「已保存」提示与滚动高亮环的短定时器统一登记,卸载 cleanup 全清——面板在倒计时
   // 期间被关闭时,不再对已卸载组件 setState(React 警告 + 高亮环残留)。
   const timersRef = useRef(new Set());
@@ -154,11 +180,18 @@ export function SettingsPanel() {
     return () => window.removeEventListener('cgui:provider-change', onExternalChange);
   }, []);
 
-  // 切 tab + 滚动高亮指定设置组(id + ring,80ms 等目标 tab 挂载)。
-  // 顶栏「更新」跳转与下方设置搜索共用。tabId 缺省从 SETTINGS_INDEX 反查(老事件链只传 id)。
+  // 切 tab + 滚动高亮指定设置组(id + ring,80ms 等目标 tab 挂载)；
+  // r325b: 命中 gui-update / cc-update 时统一转发至左下角「软件更新」毛玻璃浮层；未知/废弃 tab 回退 'general'。
   const jumpToSection = (section, tabId) => {
-    if (!section) return;
-    setTab(tabId || tabOf(section));
+    if (section === 'gui-update' || section === 'cc-update') {
+      openUnifiedUpdatePopover(section);
+      return;
+    }
+    if (!section) {
+      if (tabId !== undefined) setTab(normalizeSettingsTab(tabId));
+      return;
+    }
+    setTab(normalizeSettingsTab(tabId || tabOf(section)));
     later(() => {
       const el = document.getElementById(section);
       if (!el) return;
@@ -170,11 +203,18 @@ export function SettingsPanel() {
   const jumpRef = useRef(jumpToSection);
   jumpRef.current = jumpToSection;
 
-  // CJ-2:从顶栏「更新」按钮 / 弹窗"前往更新"跳转过来 → 切到 overview 并滚动高亮对应更新区
-  // (gui-update / cc-update)。window.__cguiSettingsJump 兜底:点击早于本面板挂载时从这读。
+  // 接收外部设置定位事件（兼容 section 与 tab；gui-update / cc-update 统一转至软件更新浮层）。
   useEffect(() => {
-    if (window.__cguiSettingsJump) { const s = window.__cguiSettingsJump; window.__cguiSettingsJump = null; jumpRef.current(s); }
-    const onJump = (e) => { window.__cguiSettingsJump = null; jumpRef.current(e?.detail?.section); };
+    if (window.__cguiSettingsJump) {
+      const payload = window.__cguiSettingsJump;
+      window.__cguiSettingsJump = null;
+      if (typeof payload === 'string') jumpRef.current(payload);
+      else if (payload && typeof payload === 'object') jumpRef.current(payload.section, payload.tab);
+    }
+    const onJump = (e) => {
+      window.__cguiSettingsJump = null;
+      jumpRef.current(e?.detail?.section, e?.detail?.tab);
+    };
     window.addEventListener('cgui:settings-jump', onJump);
     return () => window.removeEventListener('cgui:settings-jump', onJump);
   }, []);
@@ -269,21 +309,26 @@ export function SettingsPanel() {
 
   return (
     <div className="px-4 py-4 space-y-4 overflow-y-auto h-full">
-      <div className="flex items-center gap-1 flex-wrap border-b border-canvas-deep -mx-4 px-4 pb-2">
+      <div className="flex items-center gap-1 flex-wrap border-b border-canvas-deep -mx-4 px-4 pb-2" role="tablist" aria-label="设置分组">
         {Object.entries(TAB_LABELS).map(([id, label]) => (
-          // 修正批#7:原 T5#1 Provider 表单脏数据切 tab 守卫已删——表单随 Provider tab
-          // 迁出设置(守卫改由 ProviderManagerModal 的关闭路径承担)。
-          <button key={id} onClick={() => setTab(id)}
-            className={`text-[0.75rem] px-2.5 py-1 rounded font-body transition-colors ${tab === id ? 'bg-accent/15 text-accent' : 'text-ink-muted hover:text-ink'}`}>
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            data-testid={`settings-tab-${id}`}
+            onClick={() => setTab(normalizeSettingsTab(id))}
+            className={`text-[0.75rem] px-2.5 py-1 rounded font-body transition-colors ${tab === id ? 'bg-accent/15 text-accent' : 'text-ink-muted hover:text-ink'}`}
+          >
             {label}
           </button>
         ))}
-        <button onClick={fetchSettings} className="ml-auto p-1 text-ink-faint hover:text-ink" title="重新加载">
+        <button type="button" onClick={fetchSettings} className="ml-auto p-1 text-ink-faint hover:text-ink" title="重新加载">
           <RefreshCw size={12} />
         </button>
       </div>
 
-      {/* 设置搜索:输入关键词 → 列出匹配的设置组,点击切 tab 并滚动高亮 */}
+      {/* 设置搜索:输入关键词 → 列出匹配的设置组,点击切 tab 并滚动高亮；更新类项直接唤起软件更新浮层 */}
       <div>
         {/* icon+input 单独包一层 relative:否则 relative 同时含下方结果列表时,图标 top-1/2 会落到整块中心(输入框下方) */}
         <div className="relative">
@@ -302,11 +347,23 @@ export function SettingsPanel() {
               <div className="px-3 py-2 text-[0.75rem] text-ink-faint font-body">没有匹配的设置项</div>
             )}
             {searchHits.map((it) => (
-              <button key={it.id}
-                onClick={() => { setSearchQ(''); jumpToSection(it.id, it.tab); }}
-                className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-canvas-warm transition-colors">
+              <button
+                key={it.id}
+                type="button"
+                onClick={() => {
+                  setSearchQ('');
+                  if (it.action === 'update-popover') {
+                    openUnifiedUpdatePopover(it.id);
+                    return;
+                  }
+                  jumpToSection(it.id, it.tab);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-canvas-warm transition-colors"
+              >
                 <span className="flex-1 text-[0.8125rem] text-ink font-body">{it.title}</span>
-                <span className="shrink-0 text-[0.75rem] text-ink-faint font-body">{TAB_LABELS[it.tab] || it.tab}</span>
+                <span className="shrink-0 text-[0.75rem] text-ink-faint font-body">
+                  {it.action === 'update-popover' ? '软件更新' : (TAB_LABELS[it.tab] || it.tab)}
+                </span>
               </button>
             ))}
           </div>
@@ -321,14 +378,6 @@ export function SettingsPanel() {
 
       {tab === 'general' && <GeneralTab settings={settings} />}
       {tab === 'session' && <SessionTab settings={settings} onSave={save} onEnvPatch={envPatch} saving={saving} />}
-      {tab === 'env' && (
-        <div className="space-y-3">
-          <div id="set-env-check"><EnvCheckPanel asModal={false} /></div>
-          <div id="set-diagnostics" className="settings-group-card">
-            <DiagnosticsSection />
-          </div>
-        </div>
-      )}
       {tab === 'permissions' && (
         <>
           <div id="set-permissions"><PermissionsTab settings={settings} onPermissionsUpdated={handlePermissionsUpdated} saving={saving} saved={saved} /></div>
@@ -339,31 +388,36 @@ export function SettingsPanel() {
         <div id="set-hooks"><HooksTab settings={settings} onSave={save} saving={saving} saved={saved} /></div>
       )}
       {tab === 'network' && <NetworkSettingsContainer />}
+      {tab === 'env' && (
+        <div className="space-y-3">
+          <div id="set-env-check"><EnvCheckPanel asModal={false} /></div>
+          <div id="set-diagnostics" className="settings-group-card">
+            <DiagnosticsSection />
+          </div>
+        </div>
+      )}
       {tab === 'advanced' && (
         <div className="space-y-3">
-          {/* 修正批#7:环境变量编辑器自原 Provider tab 迁入(该 tab 已删,provider 相关
-              env 键切 provider 时由服务端写,这里是手动兜底编辑口)。
-              用户要求置顶:原来排在 settings.json 全文编辑器和存储清理之后,要翻很久才够得着,
-              而它是本 tab 唯一的高频编辑项。 */}
           <div>
             <EnvVarsSection settings={settings} onEnvPatch={envPatch} saving={saving} />
+          </div>
+          <div id="set-processes" className="settings-group-card">
+            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">进程管理 / 停止</div>
+            <ProcessPanel embedded />
+          </div>
+          <div id="set-storage" className="settings-group-card">
+            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">存储清理</div>
+            <StorageTab />
+          </div>
+          <div id="set-checkpoints" className="settings-group-card">
+            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">回滚点占用</div>
+            <CheckpointsTab />
           </div>
           <div id="set-json" className="settings-group-card">
             <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">原始配置 settings.json</div>
             <JsonTab rawJson={rawJson} setRawJson={setRawJson} onSave={() => save()}
               onReset={() => { setRawJson(JSON.stringify(settings, null, 2)); setError(null); }}
               saving={saving} saved={saved} />
-          </div>
-          <div id="set-storage" className="settings-group-card">
-            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">存储清理</div>
-            <StorageTab />
-          </div>
-          {/* R44:进程管理自坞 rail 迁入(能力原样保留,只挪入口):直接内嵌同一个
-              ProcessPanel 组件(不复制)。embedded 去掉它自带的 padding/滚动容器,
-              由本 tab 的滚动条承担。Cmd/Ctrl+7 仍可单独把面板开到右侧。 */}
-          <div id="set-processes" className="settings-group-card">
-            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">进程管理 / 停止</div>
-            <ProcessPanel embedded />
           </div>
         </div>
       )}
@@ -1081,758 +1135,8 @@ function CheckpointsTab() {
   );
 }
 
-// r252:pickAssetForPlatform / describeAssetTarget 已抽至 ../stores/updateStore.js 与右下角更新浮层共用。
-
-// r63:npm 装法(viaNpm)时置于更新卡片最顶部的升级指引块。两个互斥形态,判据只看
-// npmUpgradeCommand 字段在不在("该不该给命令"由后端一处判完,前端不重算):
-//   形态 1(字段存在):升级命令 + 复制按钮 —— npm 通道确实能装到这个版本;
-//   形态 2(字段缺席,npmLagsBehind/npmChannelUnknown):不渲染命令,给手动下载指引 ——
-//   此刻跑那条命令拿到的还是旧版,给无效指令比什么都不说更糟(F1)。
-function NpmUpgradeHint({ state, embedded = false }) {
-  const [copied, setCopied] = useState(false);
-  if (state.viaNpm !== true) return null;
-  const copyCmd = async () => {
-    // 复制内容 = npmUpgradeCommand 原文,不拼接、不加前后缀
-    if (await copyText(state.npmUpgradeCommand)) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    }
-  };
-  if (state.npmUpgradeCommand) {
-    const toneCls = embedded
-      ? 'bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)]'
-      : 'cg-tone-warn border';
-    return (
-      <div className={`text-[0.75rem] ${toneCls} rounded p-2 space-y-1.5`}>
-        <div>你是用 npm 安装的，升级请执行：</div>
-        <div className="flex items-center gap-2">
-          <code className="font-mono bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded px-1.5 py-1 flex-1 select-all">
-            {state.npmUpgradeCommand}
-          </code>
-          <button
-            onClick={copyCmd}
-            className="px-2 py-1 text-[0.75rem] bg-amber-700 text-white rounded hover:bg-amber-800 shrink-0"
-          >
-            {copied ? '已复制' : '复制命令'}
-          </button>
-        </div>
-        <div>装完后完全退出 CC-GUI（macOS 按 Cmd+Q），再执行 cc-gui 重新打开。</div>
-      </div>
-    );
-  }
-  const hintToneCls = embedded
-    ? 'bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)]'
-    : 'cg-tone-warn border';
-  return (
-    <div className={`text-[0.75rem] ${hintToneCls} rounded p-2 space-y-1`}>
-      <div>
-        {state.npmChannelUnknown
-          ? '暂时查询不到 npm 通道的最新版本（可能是 registry 不可达）。'
-          : `GitHub 已发布${state.githubLatestVersion ? ` v${state.githubLatestVersion}` : ''}，npm 通道还没同步到这个版本。`}
-      </div>
-      <div>可以过一会儿再来看，或直接到 Release 页手动下载安装。</div>
-    </div>
-  );
-}
-
-function UpdateAvailable({ state }) {
-  // r252:托管至全局 updateStore，关闭右侧设置面板不再丢失下载/自动更新进度或触发重下。
-  const dl = useUpdateStore((s) => s.guiDl);
-  const au = useUpdateStore((s) => s.guiAu);
-  const startAutoUpdate = useUpdateStore((s) => s.startGuiAutoUpdate);
-  const restartNow = useUpdateStore((s) => s.restartGuiApp);
-  const startGuiDownload = useUpdateStore((s) => s.startGuiDownload);
-  const asset = pickAssetForPlatform(state.assets, state.serverPlatform);
-  const target = describeAssetTarget(asset, state.serverPlatform);
-  // 自动更新 gate:必须在 Tauri 壳内,且服务端判定非本地 bot 版(localBuild=true 的本机
-  // 构建含 gitignored 的 bots.local.js 与 FDA 存活的本地签名,公开更新包都没有,自动覆盖
-  // = 丢 bot + 丢 FDA,只能走旧的手动下载流)。浏览器访问同样走旧流。
-  const canAutoUpdate = isTauri() && state.localBuild !== true && au.status !== 'fallback';
-  const startDownload = () => startGuiDownload(asset);
-
-  // 本机 bot 版硬 gate:localBuild=true 的构建含 gitignored 的 bots.local.js 与本地签名,
-  // 公开更新包都没有。app 内任何下载/覆盖都会丢 bot + 丢 FDA(用户曾误点公开版覆盖 →
-  // 一直 connecting)。这里不提供任何下载/自动更新按钮,只留说明与查看链接,升级走本地重建。
-  if (state.localBuild === true) {
-    return (
-      <div className="text-[0.8125rem] cg-tone-warn border rounded p-2.5 space-y-1.5">
-        <div className="flex items-center gap-1.5">
-          <span>公开版新版:</span>
-          <b className="font-mono">v{state.latestVersion}</b>
-        </div>
-        <div>
-          当前是本机构建(含 bot 与本地签名)。app 内更新会拉公开版覆盖,导致 bot 丢失、FDA 失效——请用本地重建脚本升级,勿在此下载。
-        </div>
-        <button
-          onClick={(e) => { e.preventDefault(); openExternalUrl(state.htmlUrl); }}
-          className="text-accent underline text-[0.8125rem] bg-transparent border-0 cursor-pointer p-0"
-        >
-          查看 Release
-        </button>
-      </div>
-    );
-  }
-
-  return (
-    <div className="text-[0.8125rem] cg-tone-warn border rounded p-2.5 space-y-2">
-      {/* r63:npm 装法的升级指引,置于卡片最顶部(viaMirror 提示之前)。不隐藏、不禁用
-          任何现有按钮 —— 启动器只升不降,两条升级路径不冲突。 */}
-      <NpmUpgradeHint state={state} embedded />
-      {/* r26-C4:版本信息来自 jsDelivr 镜像(viaMirror)= GitHub API/直连全败过,
-          下方 assets 直链大概率也下不动 —— 先给手动指引,不让用户点了白等。 */}
-      {state.viaMirror && (
-        <div className="text-[0.75rem] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded p-2">
-          检测到镜像源(jsDelivr):自动下载可能失败,建议
-          <button
-            onClick={(e) => { e.preventDefault(); openExternalUrl(state.htmlUrl); }}
-            className="text-accent underline bg-transparent border-0 cursor-pointer p-0 mx-0.5 text-[0.75rem]"
-          >手动到发布页下载</button>。
-        </div>
-      )}
-      <div className="flex items-center gap-1.5">
-        <span>新版本可用:</span>
-        <b className="font-mono">v{state.latestVersion}</b>
-        {state.publishedAt && (
-          <span className="text-[0.75rem]">
-            ({new Date(state.publishedAt).toLocaleDateString()})
-          </span>
-        )}
-      </div>
-
-      <div className="flex items-center gap-2 flex-wrap">
-        {canAutoUpdate && au.status === 'ready' && (
-          <button
-            onClick={restartNow}
-            className="px-3 py-1.5 text-[0.8125rem] bg-emerald-700 text-white rounded-md hover:bg-emerald-800 flex items-center gap-1.5"
-          >
-            立即重启
-          </button>
-        )}
-        {canAutoUpdate && au.status !== 'ready' && au.status !== 'none' && (
-          <button
-            onClick={startAutoUpdate}
-            disabled={au.status === 'checking' || au.status === 'downloading'}
-            className="px-3 py-1.5 text-[0.8125rem] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
-            title="下载更新包并安装,完成后重启即为新版本"
-          >
-            {au.status === 'checking' ? (
-              <>
-                <RefreshCw size={12} className="animate-spin" />
-                检查中…
-              </>
-            ) : au.status === 'downloading' ? (
-              <>
-                <RefreshCw size={12} className="animate-spin" />
-                下载中… {au.percent || 0}%
-              </>
-            ) : (
-              <>⬇️ 自动更新并重启</>
-            )}
-          </button>
-        )}
-        {!canAutoUpdate && asset && dl.status !== 'done' && (
-          <button
-            onClick={startDownload}
-            disabled={dl.status === 'downloading'}
-            className="px-3 py-1.5 text-[0.8125rem] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
-            title={`将下载 ${asset.name} 到${state.serverPlatform === 'win32' ? '下载目录' : ' ~/Downloads '}并自动启动安装`}
-          >
-            {dl.status === 'downloading' ? (
-              <>
-                <RefreshCw size={12} className="animate-spin" />
-                下载中… {dl.percent || 0}%
-              </>
-            ) : (
-              <>
-                ⬇️ 一键下载并安装
-                {target && <span className="font-normal opacity-90 ml-0.5">· {target}</span>}
-                <span className="font-mono text-[0.75rem] opacity-80">({Math.round((asset.size || 0) / 1048576)}MB)</span>
-              </>
-            )}
-          </button>
-        )}
-        <button
-          onClick={(e) => { e.preventDefault(); openExternalUrl(state.htmlUrl); }}
-          className="text-accent underline text-[0.8125rem] bg-transparent border-0 cursor-pointer p-0"
-        >
-          手动查看 Release
-        </button>
-      </div>
-
-      {/* 自动更新进度条(与旧下载流同一套视觉) */}
-      {canAutoUpdate && au.status === 'downloading' && (
-        <div className="space-y-1">
-          <div className="h-2 w-full rounded-full bg-[var(--cg-hover-strong)] overflow-hidden">
-            <div className="h-full bg-[var(--color-warning)] transition-all duration-150" style={{ width: `${au.percent || 0}%` }} />
-          </div>
-          <div className="text-[0.75rem] text-[var(--cg-warn-ink)] font-mono">
-            {au.percent || 0}% · {Math.round((au.received || 0) / 1048576)}/{Math.round((au.total || 0) / 1048576)}MB
-          </div>
-        </div>
-      )}
-      {canAutoUpdate && au.status === 'ready' && (
-        <div className="text-[0.8125rem] bg-[var(--cgui-surface-elevated,var(--color-canvas))] border border-[var(--cg-ok-border)] text-[var(--cg-ok-ink)] rounded p-2">
-          ✓ 更新已下载并安装完成,点「立即重启」后即为新版本。
-        </div>
-      )}
-      {canAutoUpdate && au.status === 'none' && (
-        <div className="text-[0.8125rem] text-success">✓ 已是最新版本</div>
-      )}
-      {/* 自动更新通道异常不再静默:latest.json 不可达/格式坏/签名校验失败时,用户(和维护者)
-          需要知道更新链断了,而不是永远以为"没有新版本"。仍可用下方手动下载流完成更新。 */}
-      {au.status === 'fallback' && (
-        <div className="text-[0.8125rem] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded p-2">
-          自动更新通道异常,已回落手动下载{au.message ? `:${au.message}` : ''}
-        </div>
-      )}
-
-      {/* CJ-1:下载进度条 */}
-      {dl.status === 'downloading' && (
-        <div className="space-y-1">
-          <div className="h-2 w-full rounded-full bg-[var(--cg-hover-strong)] overflow-hidden">
-            <div className="h-full bg-[var(--color-warning)] transition-all duration-150" style={{ width: `${dl.percent || 0}%` }} />
-          </div>
-          <div className="text-[0.75rem] text-[var(--cg-warn-ink)] font-mono">
-            {dl.percent || 0}% · {Math.round((dl.received || 0) / 1048576)}/{Math.round((dl.total || 0) / 1048576)}MB
-          </div>
-        </div>
-      )}
-
-      {dl.status === 'done' && (
-        <div className="text-[0.8125rem] bg-[var(--cgui-surface-elevated,var(--color-canvas))] border border-[var(--cg-ok-border)] text-[var(--cg-ok-ink)] rounded p-2 space-y-1">
-          <div>✓ 已下载并打开安装包</div>
-          <div className="text-[0.75rem] break-all">{dl.path}</div>
-          <div className="text-[0.75rem] text-ink-muted">
-            {dl.platform === 'darwin'
-              ? '把弹出的「cc-gui.app」拖到「应用程序」即可。装完关闭旧版,运行新版。'
-              : dl.platform === 'win32'
-              ? 'SmartScreen 提示时点「更多信息 → 仍要运行」。装完关闭旧版,运行新版。'
-              : '装完关闭旧版,运行新版。'}
-          </div>
-        </div>
-      )}
-
-      {dl.status === 'err' && (
-        <div className="text-[0.8125rem] text-error">下载失败:{dl.message}</div>
-      )}
-
-      {!canAutoUpdate && !asset && (
-        <div className="text-[0.75rem] text-[var(--cg-warn-ink)]">
-          ⚠️ 没找到当前平台的安装包,请点上方链接手动下载。
-        </div>
-      )}
-    </div>
-  );
-}
-
-function UpdateChecker() {
-  // r252:改接共享 updateStore，避免关闭设置面板导致检查结果与下载状态清零。
-  const guiInfo = useUpdateStore((s) => s.guiInfo);
-  const guiCheckStatus = useUpdateStore((s) => s.guiCheckStatus);
-  const guiCheckError = useUpdateStore((s) => s.guiCheckError);
-  const fetchGuiVersionOnly = useUpdateStore((s) => s.fetchGuiVersionOnly);
-  const check = useUpdateStore((s) => s.checkGuiUpdate);
-  const state = { ...(guiInfo || {}), status: guiCheckStatus, message: guiCheckError };
-
-  // 进面板时只读当前版本(避免每次开设置都打 GitHub API);已有检测/下载态时完整保留。
-  useEffect(() => {
-    fetchGuiVersionOnly();
-  }, [fetchGuiVersionOnly]);
-
-  return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 space-y-2">
-      {/* r112:行允许换行、左列给最小宽度。此前左列 min-w-0 + 右侧按钮 shrink-0,面板窄
-          (Windows 上默认宽度更小 / 字体放大)时左列被挤到零宽:「当前版本」逐字竖排、按钮
-          盖在版本号上。现在放不下时按钮组整体换到下一行,左列文字不再逐字折行。 */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-[140px]">
-          <div className="text-[0.75rem] text-ink-faint font-body uppercase tracking-wider whitespace-nowrap">当前版本</div>
-          <div className="text-[0.875rem] font-mono text-ink mt-0.5">
-            {state.currentVersion ? `v${state.currentVersion}` : '加载中…'}
-          </div>
-          {/* Q1: 界面 bundle 版本(构建时烤入)。与服务端不一致 = 当前页面是旧前端,标红示警 */}
-          {typeof __BUILD_VERSION__ !== 'undefined' && (
-            <div className={`text-[0.75rem] font-mono mt-0.5 whitespace-nowrap ${state.currentVersion && state.currentVersion !== __BUILD_VERSION__ ? 'text-error font-bold' : 'text-ink-faint'}`}>
-              界面 v{__BUILD_VERSION__}
-              {state.currentVersion && state.currentVersion !== __BUILD_VERSION__ && ' ⚠️ 与服务端不一致'}
-            </div>
-          )}
-        </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          {/* r17-2:更新说明的手动入口。内容来自 bundle 内的离线切片,随时可翻历史版本。 */}
-          <button
-            onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-release-notes'))}
-            className="px-2.5 py-1.5 text-[0.8125rem] text-ink-muted hover:text-ink border border-canvas-deep rounded-md hover:bg-canvas-warm"
-          >
-            更新说明
-          </button>
-          <button
-            onClick={check}
-            disabled={state.status === 'checking'}
-            className="px-3 py-1.5 text-[0.8125rem] bg-accent text-on-accent rounded-md hover:bg-accent/90 disabled:opacity-50 flex items-center gap-1.5"
-          >
-            <RefreshCw size={12} className={state.status === 'checking' ? 'animate-spin' : ''} />
-            {state.status === 'checking' ? '检查中…' : '检查更新'}
-          </button>
-        </div>
-      </div>
-      {state.status === 'ok' && (
-        state.hasUpdate ? (
-          <UpdateAvailable state={state} />
-        ) : (
-          <div className="text-[0.8125rem] text-success">✓ 已是最新版本</div>
-        )
-      )}
-      {state.status === 'err' && (
-        <div className="text-[0.8125rem] text-error">检查失败:{state.message}</div>
-      )}
-      {/* r22-④:用了旧缓存(本次 GitHub 与备用源都没拉成)时必须明示。本组件的数据源
-          /api/version-check 产出 staleError —— r14-1 当初把这段只接在了 CcUpdater 上,
-          而那时 /api/claude-version-check 还不产出该字段 = 一段恒为假的渲染,本组件这边
-          反而漏了。结果:墙内机器点「检查更新」两条源全断、只有 5 分钟旧缓存,界面照样
-          显示「✓ 已是最新版本」,用户完全不知道这次根本没查成功。
-          r23-④ 起 /api/claude-version-check 也产出 staleError,CcUpdater 那段(见下方
-          同名渲染)已重新有了真实数据源,两处都是活的。 */}
-      {state.status === 'ok' && state.staleError && (
-        <div className="text-[0.75rem] text-warning">结果可能过期:{state.staleError}</div>
-      )}
-    </div>
-  );
-}
-
-function CcUpdater() {
-  // r252:改接应用级共享 updateStore，卸载设置面板不再丢进度/日志或重发流请求。
-  const ccInfo = useUpdateStore((s) => s.ccInfo);
-  const ccCheckStatus = useUpdateStore((s) => s.ccCheckStatus);
-  const ccLoadError = useUpdateStore((s) => s.ccLoadError);
-  const updating = useUpdateStore((s) => s.ccBusy);
-  const updateRunning = useUpdateStore((s) => s.ccRunning);
-  const result = useUpdateStore((s) => s.ccResult);
-  const logLines = useUpdateStore((s) => s.ccLogLines);
-  const installs = useUpdateStore((s) => s.ccInstalls);
-  const overrideDead = useUpdateStore((s) => s.ccOverrideDead);
-  const overridePaused = useUpdateStore((s) => s.ccOverridePaused);
-  const restoredNote = useUpdateStore((s) => s.ccRestoredNote);
-  const channel = useUpdateStore((s) => s.ccChannel);
-  const channelExplicit = useUpdateStore((s) => s.ccChannelExplicit);
-  const channelNote = useUpdateStore((s) => s.ccChannelNote);
-
-  const loadCcVersion = useUpdateStore((s) => s.loadCcVersion);
-  const check = useUpdateStore((s) => s.checkCcUpdate);
-  const loadInstalls = useUpdateStore((s) => s.loadCcInstalls);
-  const loadCcChannel = useUpdateStore((s) => s.loadCcChannel);
-  const pickChannel = useUpdateStore((s) => s.pickCcChannel);
-  const switchActive = useUpdateStore((s) => s.switchCcActive);
-  const activateManagedCli = useUpdateStore((s) => s.activateManagedCli);
-  const uninstallManagedCli = useUpdateStore((s) => s.uninstallManagedCli);
-  const pauseOverride = useUpdateStore((s) => s.pauseCcOverride);
-  const doUpdate = useUpdateStore((s) => s.startCcUpdate);
-  const doUpdateCancel = useUpdateStore((s) => s.cancelCcUpdate);
-  const doUpdateTerminal = useUpdateStore((s) => s.startCcUpdateTerminal);
-  const doInstall = useUpdateStore((s) => s.installCc);
-  const reconcileCcUpdate = useUpdateStore((s) => s.reconcileCcUpdate);
-  const loadOnboardingStatus = useOnboardingStore((s) => s.loadOnboardingStatus);
-
-  const state = { ...(ccInfo || {}), status: ccCheckStatus, loadError: ccLoadError };
-  const installListRef = useRef(null);
-  const [manualPath, setManualPath] = useState('');
-
-  useEffect(() => {
-    loadCcVersion();
-    loadInstalls();
-    loadCcChannel();
-    reconcileCcUpdate();
-    // r327: 进入设置「更新」页时同步拉取最新托管安装态（含后台在途任务自动挂接 SSE 与漏广播兜底）
-    void loadOnboardingStatus({ autoOpen: false });
-  }, [loadCcVersion, loadInstalls, loadCcChannel, reconcileCcUpdate, loadOnboardingStatus]);
-
-  // 常驻的「原生版/npm 版」按钮:点击时先重扫安装列表,该方式已装→直接切换;未装→走安装流程。
-  const clickMethod = async (m) => {
-    useUpdateStore.setState({ ccBusy: true });
-    let fresh = Array.isArray(installs) ? installs : [];
-    try { fresh = (await (await fetch('/api/claude-installs')).json()).installs || []; } catch {}
-    useUpdateStore.setState((s) => ({ ccInstalls: fresh, ccBusy: s.ccRunning }));
-    const list = fresh.filter((i) => i.method === m && !i.broken);
-    if (list.find((i) => i.active)) return;
-    if (list.length > 0) { await switchActive(list[0].path); return; }
-    await doInstall(m, state.installed !== false);
-  };
-
-  return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 space-y-2">
-      <div className="flex items-center justify-between gap-2">
-        <div className="min-w-0">
-          <div className="text-[0.75rem] text-ink-faint font-body uppercase tracking-wider">
-            Claude Code CLI{state.method && state.installed !== false ? ` · ${state.method}` : ''}
-          </div>
-          <div className="text-[0.875rem] font-mono text-ink mt-0.5">
-            {state.installed === false ? '未安装'
-              : state.currentVersion ? `v${state.currentVersion}`
-              : (state.updating || updateRunning) ? '更新中…'
-              : state.loadError
-                ? <button onClick={check} className="text-[0.8125rem] text-error hover:underline font-body">检测超时,点重试</button>
-                : '加载中…'}
-          </div>
-        </div>
-        {state.installed === false ? (
-          <div className="flex gap-1.5 shrink-0">
-            <button
-              onClick={() => doInstall('npm')}
-              disabled={updating}
-              className="px-3 py-1.5 text-[0.8125rem] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
-            >
-              {updating ? <RefreshCw size={12} className="animate-spin" /> : '⬇️'} npm 安装
-            </button>
-            <button
-              onClick={() => doInstall('native')}
-              disabled={updating}
-              className="px-3 py-1.5 text-[0.8125rem] border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded-md hover:bg-[var(--cg-warn-bg)] disabled:opacity-50 flex items-center gap-1.5"
-            >
-              官方安装器
-            </button>
-          </div>
-        ) : (
-          <button
-            onClick={check}
-            disabled={state.status === 'checking' || updating}
-            className="px-3 py-1.5 text-[0.8125rem] bg-accent text-on-accent rounded-md hover:bg-accent/90 disabled:opacity-50 flex items-center gap-1.5 shrink-0"
-          >
-            <RefreshCw size={12} className={state.status === 'checking' ? 'animate-spin' : ''} />
-            {state.status === 'checking' ? '检查中…' : '检查更新'}
-          </button>
-        )}
-      </div>
-      {/* r36-③:检测对象 —— 版本比对与更新提醒都以这个二进制所属渠道为准,显式写出来,
-          免得用户在多份安装之间猜"这个版本号说的是哪一个"。 */}
-      {state.installed !== false && state.path && (
-        <div className="text-[0.75rem] text-ink-faint font-body break-all">
-          检测对象:{METHOD_LABEL[state.method] || state.method || '未知方式'} · <code className="font-mono">{state.path}</code>
-        </div>
-      )}
-      {state.installed === false && (
-        <>
-          <div className="text-[0.75rem] text-ink-faint leading-snug">
-            <b>npm</b>:走 npm 源、终端有下载进度,需 Node ≥ 20(此 GUI 已在用 Node,故必有)。
-            <b>官方安装器</b>:自包含二进制、不依赖 Node。两者都需联网,墙内请先开代理(Clash 等<b>开启系统代理</b>)。
-          </div>
-          {/* 检测够不到的安装位的手动出口:claude 明明装了却显示"未安装"时,在终端跑
-              which claude(mac/linux)/ where claude(win)拿到路径填这里。GUI 绝不删 claude,
-              显示未安装=解析没找到,不是被删。 */}
-          <div className="border-t border-canvas-deep/35 pt-2.5 mt-1 space-y-1.5">
-            <div className="text-[0.75rem] text-ink-muted font-body">
-              已经装了却检测不到?手动指定 claude 路径
-              <span className="block text-[0.75rem] text-ink-faint mt-0.5">
-                终端运行 <code className="font-mono">which claude</code>(mac/linux)或 <code className="font-mono">where claude</code>(Windows)拿到完整路径填入
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <input value={manualPath} onChange={(e) => setManualPath(e.target.value)}
-                placeholder="claude 可执行文件的完整路径"
-                className="flex-1 min-w-0 text-[0.75rem] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1.5 text-ink focus:border-accent outline-none" />
-              <button disabled={updating || !manualPath.trim()} onClick={() => switchActive(manualPath.trim())}
-                className="shrink-0 px-2.5 py-1.5 text-[0.75rem] rounded-md bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-50">
-                使用此路径
-              </button>
-            </div>
-          </div>
-        </>
-      )}
-      {state.status === 'ok' && (
-        (state.updating || updateRunning) ? (
-          <div className="text-[0.8125rem] cg-tone-warn border rounded p-2 flex items-center gap-1.5">
-            <RefreshCw size={12} className="animate-spin shrink-0" />
-            <span>Claude Code 正在后台更新中…</span>
-          </div>
-        ) : state.hasUpdate ? (
-          <div className="text-[0.8125rem] cg-tone-warn border rounded p-2.5 space-y-2">
-            <div className="flex items-center gap-1.5">
-              <span>Claude Code 新版:</span><b className="font-mono">v{state.latestVersion}</b>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                onClick={doUpdate}
-                disabled={updating}
-                className="px-3 py-1.5 text-[0.8125rem] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
-              >
-                {updating ? <><RefreshCw size={12} className="animate-spin" />更新中…</> : <>⬇️ 一键更新</>}
-              </button>
-              <button onClick={doUpdateTerminal} disabled={updating}
-                className="text-[0.75rem] underline disabled:opacity-50"
-                title="若应用内更新卡住(如 npm 需 sudo),改用外部终端">改用终端</button>
-            </div>
-          </div>
-        ) : (
-          <div className="text-[0.8125rem] text-success">✓ 已是最新版本</div>
-        )
-      )}
-      {/* 失败原因要可见(按钮转一下就没反应是最糟的形态)。本组件的数据源是
-          /api/claude-version-check,失败字段就是 error(check() 与 catch 都写它);
-          r14-1 注释里说的"读 error 写 message"是 UpdateChecker 的毛病,不是这里。 */}
-      {state.status === 'err' && (
-        <div className="text-[0.8125rem] text-error">
-          检查更新失败:{state.error || '未知原因'}
-        </div>
-      )}
-      {/* r23-④:CLI 这条链路同样会静默改用 5 分钟旧缓存(version-check.js 的 catch),
-          于是双源全断时界面照显「✓ 已是最新版本」。r22 把这段从这里删了 —— 删对了一半:
-          该删的是"接错数据源"这件事,而不是"明示旧缓存"这个功能。服务端现在为
-          /api/claude-version-check 也产出 staleError,这段渲染重新有了真实数据源。 */}
-      {state.status === 'ok' && state.staleError && (
-        <div className="text-[0.75rem] text-warning">结果可能过期:{state.staleError}</div>
-      )}
-      {/* R8-2:死 override 横幅。手动指定的路径已失效时 resolver 静默回落自动优先级,
-          用户以为还在用指定的那个 —— 显式提示 + 两个出口:清除指定(回自动)/重新选择
-          (滚到下方安装切换区)。旧后端无 overrideDead 字段 → overrideDead 恒 null 不渲染。 */}
-      {overrideDead && (
-        <div className="text-[0.8125rem] bg-warning/10 border border-warning/30 text-warning rounded p-2.5 space-y-1.5">
-          <div className="leading-snug">
-            手动指定的 claude 路径已失效:<code className="font-mono break-all">{overrideDead.override}</code>
-            {(() => {
-              const act = Array.isArray(installs) ? installs.find((i) => i.active) : null;
-              return act
-                ? <>;当前回落:<code className="font-mono break-all">{act.path}</code>{act.version ? `(v${act.version})` : ''}</>
-                : ';且未找到可回落的安装';
-            })()}
-          </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            {/* r12-①b:主出口=暂停(可恢复)。重装后原路径探测健康会自动回钉,不丢用户配置。 */}
-            <button onClick={pauseOverride} disabled={updating}
-              className="px-2.5 py-1 text-[0.75rem] rounded-md border border-warning/40 text-warning hover:bg-warning/15 disabled:opacity-50">
-              暂停指定(可恢复)
-            </button>
-            <button onClick={() => installListRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
-              className="px-2.5 py-1 text-[0.75rem] rounded-md border border-warning/40 text-warning hover:bg-warning/15">
-              重新选择
-            </button>
-            <button onClick={() => switchActive('')} disabled={updating}
-              className="px-2 py-1 text-[0.75rem] text-warning/80 hover:text-warning underline disabled:opacity-50"
-              title="彻底删除手动指定,永久回到自动解析(不再自动回钉)">
-              彻底清除
-            </button>
-          </div>
-          <div className="text-[0.75rem] text-warning/80">暂停后该路径重装恢复时会自动回钉;彻底清除则永久转自动解析。</div>
-        </div>
-      )}
-      {/* r12-①b:暂停中的手动指定(低调提示;等待重装恢复)。 */}
-      {overridePaused && !overrideDead && (
-        <div className="text-[0.8125rem] bg-canvas-warm border border-canvas-deep text-ink-muted rounded p-2.5 space-y-1.5">
-          <div className="leading-snug">
-            已暂停手动指定:<code className="font-mono break-all">{overridePaused.path}</code>(等待重装恢复;重装成功后自动回钉)
-          </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <button onClick={() => switchActive(overridePaused.path)} disabled={updating}
-              className="px-2.5 py-1 text-[0.75rem] rounded-md border border-canvas-deep text-ink-soft hover:bg-canvas-deep/40 disabled:opacity-50"
-              title="立即探测该路径并恢复钉选(路径仍无效会提示失败)">
-              立即恢复
-            </button>
-            {(() => {
-              const act = Array.isArray(installs) ? installs.find((i) => i.active && !i.broken) : null;
-              return (act && act.path !== overridePaused.path)
-                ? <button onClick={() => switchActive(act.path)} disabled={updating}
-                    className="px-2.5 py-1 text-[0.75rem] rounded-md border border-canvas-deep text-ink-soft hover:bg-canvas-deep/40 disabled:opacity-50"
-                    title={act.path}>
-                    改钉当前活跃安装
-                  </button>
-                : null;
-            })()}
-            <button onClick={() => switchActive('')} disabled={updating}
-              className="px-2 py-1 text-[0.75rem] text-ink-faint hover:text-ink-muted underline disabled:opacity-50">
-              彻底清除
-            </button>
-          </div>
-        </div>
-      )}
-      {/* r12-①c:自动恢复回执(更新流/扫描任一触发点回钉成功后提示一次)。 */}
-      {restoredNote != null && (
-        <div className="text-[0.8125rem] cg-tone-ok border rounded p-2 break-words">
-          ✓ 已自动恢复你的手动指定:<code className="font-mono break-all">{restoredNote}</code>
-        </div>
-      )}
-      {/* 使用哪个 Claude:原生版/npm 版两个按钮常驻(不论是否安装)。点击时先重扫一遍
-          安装列表(覆盖"刚在终端装完回来点"的场景):该方式已装→直接切换;未装→确认后打开
-          终端安装。下方仍列出检测到的全部安装(brew/多处并存时可精确钉选某一处)。 */}
-      <div ref={installListRef} className="border-t border-canvas-deep/35 pt-2.5 space-y-1.5">
-        <div className="text-[0.75rem] text-ink-muted font-body">
-          使用哪个 Claude{Array.isArray(installs) && installs.length > 0 && (
-            <span className="text-ink-faint">(检测到 {installs.length} 处安装)</span>
-          )}
-        </div>
-        <div className="grid grid-cols-2 gap-1.5">
-          {[['native', '原生版(官方安装器)'], ['npm', 'npm 版']].map(([m, label]) => {
-            // broken 壳包不当"已装"展示(与 clickMethod 同口径):方式卡显示"未安装 ·
-            // 点击安装"引导重装修复,坏项详情在下方明细列表(有 broken 时强制显示)。
-            const list = Array.isArray(installs) ? installs.filter((i) => i.method === m && !i.broken) : [];
-            const it = list.find((i) => i.active) || list[0] || null;
-            const isActive = !!(it && it.active);
-            return (
-              <button key={m} disabled={updating} onClick={() => clickMethod(m)}
-                className={`px-2.5 py-2 text-left rounded-md border transition-colors disabled:opacity-50 ${isActive ? 'bg-accent/10 border-accent/40 cursor-default' : 'bg-canvas-warm border-canvas-deep hover:border-accent/40'}`}>
-                <span className="block text-[0.75rem] font-body text-ink">{label}</span>
-                <span className={`block text-[0.75rem] font-body mt-0.5 ${isActive ? 'text-accent' : it ? 'text-ink-muted' : 'text-ink-faint'}`}>
-                  {isActive ? `当前使用${it.version ? ` · v${it.version}` : ''}`
-                    : it ? `已安装${it.version ? ` v${it.version}` : ''} · 点击切换`
-                    : '未安装 · 点击安装'}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-        {/* r327: 应用托管版 CLI 管理卡片（已安装托管版时展示切换与安全卸载入口） */}
-        {Array.isArray(installs) && installs.some((i) => i.managed || i.method === 'managed') && (() => {
-          const managedItem = installs.find((i) => i.managed || i.method === 'managed');
-          return (
-            <div
-              data-testid="settings-managed-cli-card"
-              className="rounded-md border border-canvas-deep bg-canvas p-2.5 flex items-center justify-between gap-2 flex-wrap"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="text-[0.75rem] font-body text-ink flex items-center gap-1.5 flex-wrap">
-                  <span>应用托管版</span>
-                  <span className="text-[0.6875rem] px-1 rounded border border-accent/40 text-accent">托管</span>
-                  {managedItem.version && <span className="font-mono text-[0.75rem] text-ink-muted">v{managedItem.version}</span>}
-                  {managedItem.active && <span className="text-[0.6875rem] px-1 rounded cg-tone-ok border">当前使用</span>}
-                </div>
-                <div className="text-[0.75rem] font-mono text-ink-faint truncate mt-0.5" title={managedItem.path}>
-                  {managedItem.path}
-                </div>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                {!managedItem.active && (
-                  <button
-                    type="button"
-                    data-testid="settings-activate-managed-btn"
-                    disabled={updating}
-                    onClick={() => activateManagedCli(true)}
-                    className="px-2 py-1 rounded-md border border-accent/40 text-[0.75rem] text-accent hover:bg-accent/10 disabled:opacity-50"
-                  >
-                    启用托管版
-                  </button>
-                )}
-                <button
-                  type="button"
-                  data-testid="settings-uninstall-managed-btn"
-                  disabled={updating}
-                  onClick={() => uninstallManagedCli()}
-                  className="px-2 py-1 rounded-md border border-canvas-deep text-[0.75rem] text-error hover:border-error/40 disabled:opacity-50"
-                >
-                  卸载托管版
-                </button>
-              </div>
-            </div>
-          );
-        })()}
-        {/* 明细列表只在方式卡覆盖不了时显示:managed/brew/未知方式、同一方式有多处安装(需精确
-            钉选)、或存在坏壳包(R8-1:方式卡已把 broken 项当"未安装"藏起,坏项的警示与
-            原因必须在这里可见)。常规"1 原生 + 1 npm"场景方式卡已够,再列一遍=重复按钮。 */}
-        {Array.isArray(installs) && (
-          installs.some((i) => i.method !== 'native' && i.method !== 'npm')
-          || installs.some((i) => i.broken)
-          || installs.filter((i) => i.method === 'native').length > 1
-          || installs.filter((i) => i.method === 'npm').length > 1
-        ) && (
-          <div className="space-y-1">
-            {installs.map((it) => {
-              const label = METHOD_LABEL[it.method] || it.method || '未知';
-              const isManaged = Boolean(it.managed || it.method === 'managed');
-              return (
-                <button key={it.path} disabled={updating || it.active || it.broken}
-                  onClick={() => (isManaged ? activateManagedCli(true) : switchActive(it.path))}
-                  title={it.broken ? (it.reason || '壳包未完成安装') : undefined}
-                  className={`w-full flex items-center gap-2 px-2.5 py-1.5 text-left rounded-md border transition-colors ${it.active ? 'bg-accent/10 border-accent/40 cursor-default' : it.broken ? 'bg-canvas-warm border-warning/40 cursor-not-allowed opacity-80' : 'bg-canvas-warm border-canvas-deep hover:border-accent/40 disabled:opacity-50'}`}>
-                  <span className={`shrink-0 w-3.5 h-3.5 rounded-full border grid place-items-center ${it.active ? 'border-accent' : 'border-ink-faint'}`}>
-                    {it.active && <span className="w-2 h-2 rounded-full bg-accent" />}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="text-[0.75rem] font-body text-ink">
-                      {label}{it.version ? ` · v${it.version}` : ''}{it.active ? ' · 当前' : ''}
-                      {isManaged && <span className="ml-1.5 text-[0.6875rem] text-accent border border-accent/40 rounded px-1">应用托管</span>}
-                      {/* R8-1 补齐:壳包/坏安装徽标。shim=中性标注(npm 引导壳,修好的属正常
-                          安装);broken=警示,不可切换,reason 悬浮与小字说明。 */}
-                      {it.shim && !it.broken && <span className="ml-1.5 text-[0.6875rem] text-ink-faint border border-canvas-deep rounded px-1">npm 壳包</span>}
-                      {it.broken && <span className="ml-1.5 text-[0.6875rem] text-warning border border-warning/40 rounded px-1">不可用</span>}
-                    </span>
-                    <span className="block text-[0.75rem] font-mono text-ink-faint truncate">{it.path}</span>
-                    {it.broken && (
-                      <span className="block text-[0.75rem] text-warning font-body">
-                        {it.reason || '壳包未完成安装'};不可选择,可用上方按钮重装修复
-                      </span>
-                    )}
-                  </span>
-                  {!it.active && !it.broken && <span className="shrink-0 text-[0.75rem] text-accent font-body">切换</span>}
-                </button>
-              );
-            })}
-          </div>
-        )}
-        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
-          切换只是让 GUI 改用另一处已装的 claude(<b>不重装、不下载</b>),立即对聊天/子代理/MCP 生效。
-          更新提示只针对当前使用的版本;另一版本过时不提示。
-        </div>
-      </div>
-      {/* CN-2 实时进度日志。r34-⑥:取消按钮挂在这里 —— 半装状态下 claude 检测不到会走
-          「未安装」分支,而更新提示条只在「已装且有新版」分支渲染,最需要取消的窗口里
-          按钮反而不在。日志块两个分支都可达,且只有更新真在跑时才出现。 */}
-      {(updateRunning || logLines.length > 0) && (
-        <div className="space-y-1">
-          {updateRunning && (
-            <div className="flex justify-end">
-              <button onClick={doUpdateCancel}
-                className="text-[0.75rem] text-error hover:underline"
-                title="终止本次更新(可能留下半成品安装,重跑一次更新即可补齐)">取消更新</button>
-            </div>
-          )}
-          <pre className="text-[0.75rem] leading-snug font-mono text-ink-soft bg-canvas border border-canvas-deep rounded p-2 max-h-40 overflow-auto whitespace-pre-wrap break-all">
-            {logLines.length ? logLines.join('\n') : '启动中…'}{updateRunning && <span className="animate-pulse"> ▌</span>}
-          </pre>
-        </div>
-      )}
-      {/* r13-p2-20:更新渠道选择;r26-C5:补「跟随安装方式」选项(映射 null,可切回) */}
-      <div className="flex items-center gap-2 flex-wrap">
-        <span className="text-[0.75rem] text-ink-muted font-body shrink-0">更新渠道</span>
-        <div className="flex items-center gap-0.5 rounded-md bg-canvas-warm p-0.5">
-          {[
-            { id: null, label: '跟随安装方式(推荐)' },
-            { id: 'npm', label: 'npm' },
-            { id: 'native', label: '原生' },
-          ].map((c) => (
-            <button key={String(c.id)} onClick={() => pickChannel(c.id)}
-              className={`px-2 py-1 rounded text-[0.75rem] font-body transition-colors ${
-                channelExplicit === c.id ? 'bg-accent text-on-accent' : 'text-ink-muted hover:text-ink'}`}>
-              {c.label}
-            </button>
-          ))}
-        </div>
-        <span className="text-[0.75rem] text-ink-faint font-body">
-          {channelExplicit === null
-            ? `跟随安装方式:当前按${channel === 'npm' ? ' npm(本机 registry,镜像源通常更快)' : '原生(官方安装器自更新)'}渠道更新。`
-            : '显式指定更新来源,并使用该渠道的 claude 安装;选回「跟随安装方式」即恢复按安装方式自动选择。'}
-        </span>
-      </div>
-      {/* r36-②:所选渠道本机没有对应安装时的如实回执(服务端保持现有安装不变)。 */}
-      {channelNote && (
-        <div className="text-[0.75rem] text-warning">{channelNote}</div>
-      )}
-      {result && (
-        result.ok
-          ? <div className="text-[0.8125rem] cg-tone-ok border rounded p-2 break-words">
-              {result.installedMethod
-                ? <>✓ 检测到 {result.installedMethod === 'npm' ? 'npm 版' : '原生版'}安装完成,已自动切换使用。</>
-                : result.done
-                ? <>✓ 更新完成。点上方"检查更新"确认新版本。</>
-                : <>✓ 已在终端启动 <code className="font-mono break-all">{result.command}</code>。安装完成后会自动检测并切换(约 5 秒内)。</>}
-            </div>
-          : <div className="text-[0.8125rem] text-error">
-              更新失败:{result.error}
-              {/* r12-①d:失败态确保「改用终端更新」兜底可见(官方渠道,不碰 npm 配置) */}
-              <button onClick={doUpdateTerminal} disabled={updating}
-                className="ml-2 text-[0.75rem] text-error/80 hover:text-error underline disabled:opacity-50">
-                改用终端更新
-              </button>
-            </div>
-      )}
-    </div>
-  );
-}
+// r325b: GUI/CLI 更新组件（NpmUpgradeHint / UpdateAvailable / UpdateChecker / CcUpdater）
+// 已全部收敛至左下角单入口毛玻璃浮层 SidebarUpdateControl.jsx，此处不再保留重复实现。
 
 // P1: 关闭行为 — 点窗口关闭按钮时 询问/最小化/退出。写 ~/.claude-gui/close-behavior.json,
 // Tauri Rust 在 CloseRequested 时读同一文件,保存即生效(无需重启)。仅桌面壳有意义,
@@ -1937,7 +1241,7 @@ function ScreenshotHotkeyPicker() {
     return () => window.removeEventListener('keydown', onKey, true);
   }, [recording]);
 
-  if (!isTauri()) return null;
+  const inTauri = isTauri();
   if (!cfg) return null;
 
   const invokeTauri = (cmd, args) =>
@@ -1989,8 +1293,10 @@ function ScreenshotHotkeyPicker() {
       <div className="text-[0.8125rem] font-medium text-ink font-body mb-1.5 flex items-center gap-1.5">全局截图热键<EffectBadge level="immediate" /></div>
       <div className="flex items-center gap-2 flex-wrap">
         <button
+          type="button"
+          disabled={!inTauri}
           onClick={() => apply({ ...cfg, enabled: !cfg.enabled })}
-          className={`px-2.5 py-1 text-[0.75rem] rounded-md font-body transition-colors ${cfg.enabled ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}>
+          className={`px-2.5 py-1 text-[0.75rem] rounded-md font-body transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${cfg.enabled ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}>
           {cfg.enabled ? '已启用' : '已禁用'}
         </button>
         {recording ? (
@@ -1999,12 +1305,14 @@ function ScreenshotHotkeyPicker() {
               {captured ? toDisplay(captured) : '按下组合键…'}
             </span>
             <button
+              type="button"
               onClick={confirmCaptured}
               disabled={!captured}
               className="px-2 py-1 text-[0.75rem] rounded-md font-body bg-accent text-on-accent disabled:opacity-40 disabled:cursor-not-allowed">
               确认
             </button>
             <button
+              type="button"
               onClick={() => { setRecording(false); setCaptured(null); }}
               className="px-2 py-1 text-[0.75rem] rounded-md font-body bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep">
               取消
@@ -2016,26 +1324,38 @@ function ScreenshotHotkeyPicker() {
               当前快捷键：<span className="font-mono text-ink">{toDisplay(cfg.accelerator) || '未设置'}</span>
             </span>
             <button
+              type="button"
+              disabled={!inTauri}
               onClick={() => { setErr(null); setCaptured(null); setRecording(true); }}
-              className="px-2 py-1 text-[0.75rem] rounded-md font-body bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep">
+              className="px-2 py-1 text-[0.75rem] rounded-md font-body bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep disabled:opacity-50 disabled:cursor-not-allowed">
               修改
             </button>
             {cfg.accelerator !== DEFAULT_ACCEL && (
               <button
+                type="button"
+                disabled={!inTauri}
                 onClick={() => apply({ enabled: cfg.enabled, accelerator: DEFAULT_ACCEL })}
-                className="px-2 py-1 text-[0.75rem] rounded-md font-body text-ink-faint hover:text-ink">
+                className="px-2 py-1 text-[0.75rem] rounded-md font-body text-ink-faint hover:text-ink disabled:opacity-50 disabled:cursor-not-allowed">
                 恢复默认
               </button>
             )}
           </>
         )}
       </div>
-      {err && <div className="text-[0.75rem] text-red-500 font-body mt-1.5">{err}</div>}
-      <div className="text-[0.75rem] text-ink-faint font-body mt-1.5 leading-snug">
-        按下热键触发截图（macOS 框选区域或点击窗口，Windows 抓取主屏），截图自动加入当前会话输入框，完成后 GUI 回到前台。
-        触发时不会抢占前台，避免盖住要截的目标窗口。修改后立即生效，无需重启。修改快捷键需按含 Cmd/Ctrl/Alt/Shift 的组合键，Esc 取消录制。
-        macOS 首次截图需在 系统设置 → 隐私与安全性 → 屏幕录制 勾选 cc-gui。
-      </div>
+      {!inTauri ? (
+        <div className="text-[0.75rem] text-ink-muted font-body mt-1.5">
+          需在桌面客户端内启用与修改。
+        </div>
+      ) : (
+        <>
+          {err && <div className="text-[0.75rem] text-red-500 font-body mt-1.5">{err}</div>}
+          <div className="text-[0.75rem] text-ink-faint font-body mt-1.5 leading-snug">
+            按下热键触发截图（macOS 框选区域或点击窗口，Windows 抓取主屏），截图自动加入当前会话输入框，完成后 GUI 回到前台。
+            触发时不会抢占前台，避免盖住要截的目标窗口。修改后立即生效，无需重启。修改快捷键需按含 Cmd/Ctrl/Alt/Shift 的组合键，Esc 取消录制。
+            macOS 首次截图需在 系统设置 → 隐私与安全性 → 屏幕录制 勾选 cc-gui。
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -2861,31 +2181,32 @@ function ChatAvatarSettingsCard() {
   );
 }
 
-// P1.4:原 OverviewTab(14 组过载)拆散为 通用 / 会话 / 外观 / Provider 四个 tab。
-// 各设置组组件与 id 原样不动,只是换了落点(SETTINGS_INDEX 同步,搜索/跳转照常)。
+// r325b: 常规页按「个人与窗口 / 系统集成 / 桌面增强」三组呈现，不再重复承载更新与回滚点占用。
 function GeneralTab({ settings }) {
   const rows = [];
   if (settings?.defaultModel || settings?.model) rows.push(['默认模型', settings.defaultModel || settings.model]);
   if (settings?.permissions) rows.push(['权限规则', `${Object.keys(settings.permissions).length} 条`]);
   if (settings?.plugins) rows.push(['插件', `${Object.keys(settings.plugins).length} 个`]);
   return (
-    <div className="space-y-3">
-      <div id="gui-update"><UpdateChecker /></div>
-      <div id="cc-update"><CcUpdater /></div>
-      <div id="set-fda"><FullDiskAccessCard /></div>
-      <div id="set-display-name"><DisplayNameInput /></div>
-      <ChatAvatarSettingsCard />
-      <div id="set-close-behavior"><CloseBehaviorPicker /></div>
-      <div id="set-desktop-notify"><DesktopNotifyToggle /></div>
-      <div id="set-screenshot-hotkey"><ScreenshotHotkeyPicker /></div>
-      <div id="set-genui"><GenuiSection /></div>
-      <div id="set-media-lyrics"><MediaLyricsSection /></div>
-      {/* 回滚点占用落在默认 tab(不是「高级 → 存储清理」):它是会吃几十 G 的空间问题,
-          用户找它时不该先猜在哪个 tab;与 .bak 清理同形(见 StorageTab)。 */}
-      <div id="set-checkpoints" className="settings-group-card">
-        <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">回滚点占用</div>
-        <CheckpointsTab />
-      </div>
+    <div className="space-y-4">
+      <section className="space-y-2.5">
+        <SettingsGroupHeading>个人与窗口</SettingsGroupHeading>
+        <div id="set-display-name"><DisplayNameInput /></div>
+        <div id="set-close-behavior"><CloseBehaviorPicker /></div>
+      </section>
+
+      <section className="space-y-2.5">
+        <SettingsGroupHeading>系统集成</SettingsGroupHeading>
+        <div id="set-desktop-notify"><DesktopNotifyToggle /></div>
+        <div id="set-screenshot-hotkey"><ScreenshotHotkeyPicker /></div>
+        <div id="set-fda"><FullDiskAccessCard /></div>
+      </section>
+
+      <section className="space-y-2.5">
+        <SettingsGroupHeading>桌面增强</SettingsGroupHeading>
+        <div id="set-media-lyrics"><MediaLyricsSection /></div>
+      </section>
+
       {rows.length > 0 && (
         <div className="bg-canvas-warm border border-canvas-deep rounded-lg divide-y divide-canvas-deep">
           {rows.map(([k, v]) => (
@@ -3015,19 +2336,28 @@ function XsessionSettingsSection() {
 function SessionTab({ settings, onSave, onEnvPatch, saving }) {
   const env = settings?.env || {};
   return (
-    <div className="space-y-3">
-      <div id="set-persistent-chat"><PersistentChatToggle /></div>
-      <div id="set-stall-timeout"><StallTimeoutSelect /></div>
-      <div id="set-prompt-suggestions"><PromptSuggestionsToggle /></div>
-      <div id="set-image-inline"><ImageInlineSection /></div>
-      <div id="set-worktree-visibility"><WorktreeVisibilityToggle /></div>
-      <div id="set-restore-last"><RestoreLastSessionToggle /></div>
-      <div id="set-max-budget"><MaxBudgetInput /></div>
-      <div id="set-prompt-snapshot"><PromptCacheSnapshotToggle /></div>
-      <div id="set-disable-response-compression"><DisableResponseCompressionToggle /></div>
-      <div id="set-auto-compact"><AutoCompactWindowSelect settings={settings} onSave={onSave} saving={saving} /></div>
-      <div id="set-small-fast-model"><SmallFastModelInput env={env} onEnvPatch={onEnvPatch} saving={saving} /></div>
-      <div id="set-xsession"><XsessionSettingsSection /></div>
+    <div className="space-y-4">
+      <section className="space-y-2.5">
+        <SettingsGroupHeading>对话显示与交互</SettingsGroupHeading>
+        <ChatAvatarSettingsCard />
+        <div id="set-genui"><GenuiSection /></div>
+        <div id="set-restore-last"><RestoreLastSessionToggle /></div>
+        <div id="set-worktree-visibility"><WorktreeVisibilityToggle /></div>
+        <div id="set-prompt-suggestions"><PromptSuggestionsToggle /></div>
+        <div id="set-image-inline"><ImageInlineSection /></div>
+        <div id="set-xsession"><XsessionSettingsSection /></div>
+      </section>
+
+      <section className="space-y-2.5">
+        <SettingsGroupHeading>上下文与引擎</SettingsGroupHeading>
+        <div id="set-auto-compact"><AutoCompactWindowSelect settings={settings} onSave={onSave} saving={saving} /></div>
+        <div id="set-max-budget"><MaxBudgetInput /></div>
+        <div id="set-small-fast-model"><SmallFastModelInput env={env} onEnvPatch={onEnvPatch} saving={saving} /></div>
+        <div id="set-persistent-chat"><PersistentChatToggle /></div>
+        <div id="set-stall-timeout"><StallTimeoutSelect /></div>
+        <div id="set-prompt-snapshot"><PromptCacheSnapshotToggle /></div>
+        <div id="set-disable-response-compression"><DisableResponseCompressionToggle /></div>
+      </section>
     </div>
   );
 }

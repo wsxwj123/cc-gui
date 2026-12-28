@@ -149,7 +149,7 @@ const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8')
 // ── T11 设置「回滚点占用」(SettingsPanel CheckpointsTab,接口 3.1.7)────────────────────────────────────
 {
   const S = read('client/src/components/SettingsPanel.jsx');
-  const CT = S.slice(S.indexOf('function CheckpointsTab()'), S.indexOf('function pickAssetForPlatform('));
+  const CT = S.slice(S.indexOf('function CheckpointsTab()'), S.indexOf('function CloseBehaviorPicker()'));
   ok(CT.length > 1000, '取到 CheckpointsTab');
   // 说明文字照接口原文;Windows 路径照原来的写法
   ok(CT.includes('<b>这是什么：</b>停用前每次发消息前存下的整目录快照，存在 <code className="font-mono">~/.claude/gui/checkpoints</code>（Windows 在 <code className="font-mono">%USERPROFILE%\\.claude\\gui\\checkpoints</code>）。现在文件还原改用命令行自己的备份，不再新建这类快照，旧快照也不会自动删除。'),

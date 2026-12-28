@@ -11,8 +11,14 @@ import {
   DEFAULT_PANE_PAD_PX,
   CHAT_WIDTH_HANDLE_OUTSET_PX,
   TURN_SCRUBBER_SAFE_PX,
+  TURN_SCRUBBER_RESERVE_PX,
+  ADAPTIVE_BREATHING_MARGIN_PX,
+  ADAPTIVE_MID_FLOOR_PX,
   CHAT_WIDTH_DRAG_THRESHOLD_PX,
   clampChatContentWidth,
+  getEffectivePadPx,
+  getAdaptiveChatWidthCap,
+  getEffectiveMaxChatWidth,
   getMaxAllowedChatWidth,
   readChatContentWidth,
   writeChatContentWidth,
@@ -207,15 +213,32 @@ assert.equal(clampChatContentWidth(true), null);
     computeResizedChatWidth({ side: 'right', startWidth: 600, deltaPx: -200, paneWidth: 1200 }),
     480,
   );
-  // 触及动态上限 paneWidth - 48（无 16px 死区）
+  // 触及自适应呼吸上限（1000 - 88 = 912）
   assert.equal(
     computeResizedChatWidth({ side: 'right', startWidth: 900, deltaPx: 200, paneWidth: 1000 }),
-    952,
+    912,
   );
   // 触及静态上限 1600（即便 paneWidth 极大）
   assert.equal(
     computeResizedChatWidth({ side: 'right', startWidth: 1400, deltaPx: 300, paneWidth: 2400 }),
     1600,
+  );
+  // r325b C7: getEffectivePadPx / getAdaptiveChatWidthCap / getEffectiveMaxChatWidth 与 TurnScrubber 72px 避让
+  assert.equal(TURN_SCRUBBER_RESERVE_PX, 72);
+  assert.equal(ADAPTIVE_BREATHING_MARGIN_PX, 88);
+  assert.equal(ADAPTIVE_MID_FLOOR_PX, 560);
+  assert.equal(getEffectivePadPx(false), 48);
+  assert.equal(getEffectivePadPx(true), 72);
+  assert.equal(getAdaptiveChatWidthCap(800, { hasScrubber: true }), 712);
+  assert.equal(getAdaptiveChatWidthCap(700, { hasScrubber: true }), 612);
+  assert.equal(getAdaptiveChatWidthCap(608, { hasScrubber: true }), 536);
+  assert.equal(getAdaptiveChatWidthCap(552, { hasScrubber: true }), 480);
+  assert.equal(getEffectiveMaxChatWidth(552, { hasScrubber: true }), null, 'cap === 480 时必须返回 null 禁止拖拽');
+  assert.equal(getEffectiveMaxChatWidth(528, { hasScrubber: false }), null, '无 scrubber 528-48=480 时同样返回 null 防 min>=max');
+  assert.equal(
+    computeResizedChatWidth({ side: 'right', startWidth: 480, deltaPx: 20, paneWidth: 552, hasScrubber: true }),
+    null,
+    'cap <= MIN_CHAT_CONTENT_WIDTH 时 computeResizedChatWidth 返回 null',
   );
   // 非法输入
   assert.equal(
@@ -230,8 +253,14 @@ assert.equal(clampChatContentWidth(true), null);
   const app = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
   const handles = readFileSync(join(ROOT, 'client/src/components/ChatWidthResizeHandles.jsx'), 'utf8');
 
-  // 作用域隔离：独立 CSS 变量只在单窗格非移动非子代理聊天容器映射为 --content-max
-  assert.match(css, /\[data-cgui-single-chat="1"\]\s*\{[^}]*--content-max:\s*var\(--cgui-single-pane-content-max,/s);
+  // 作用域隔离：单窗格容器严禁挂 container-type: inline-size，必须消费 --cgui-pane-w 与 --cgui-chat-adaptive-cap
+  const singleChatStart = css.indexOf('[data-cgui-single-chat="1"] {');
+  const singleChatBlock = css.slice(singleChatStart, css.indexOf('}', singleChatStart) + 1);
+  assert.doesNotMatch(singleChatBlock, /container-type\s*:\s*inline-size/, '严禁在 [data-cgui-single-chat="1"] 挂载 container-type: inline-size');
+  assert.match(singleChatBlock, /--cgui-scrubber-reserve:\s*0px;/, '须声明基线 --cgui-scrubber-reserve: 0px 防 IACVT');
+  assert.match(singleChatBlock, /--cgui-pane-w\b/, '须消费单一 CSSOM 通道变量 --cgui-pane-w');
+  assert.match(singleChatBlock, /--cgui-chat-adaptive-cap/, '须通过 --cgui-chat-adaptive-cap 收敛列宽');
+  assert.match(singleChatBlock, /--content-max:\s*min\([^;]*var\(--cgui-single-pane-content-max,[^;]*var\(--cgui-chat-adaptive-cap\)/s);
   assert.match(app, /data-cgui-single-chat=\{paneCount === 1 && !mobileChrome && !showAgentView \? '1' : undefined\}/);
 
   // 外侧定位（0px 内侵）+ 滚动条补偿 + TurnScrubber 避让

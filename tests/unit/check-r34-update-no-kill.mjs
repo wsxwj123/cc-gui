@@ -252,8 +252,8 @@ try {
     assert.ok(/taskPush\(\{ type: 'done', code, error: updateTask\.error \}\)/.test(src),
       'r34-③: done 帧必须带上 error');
 
-    // 前端接线(r252:更新逻辑抽至 updateStore.js 与右下角更新浮层共用,面板与 store 合并核查)
-    const panelUi = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8');
+    // 前端接线(r252/r325b:更新 UI 统一收敛至 SidebarUpdateControl.jsx + updateStore.js)
+    const panelUi = readFileSync(new URL('../../client/src/components/SidebarUpdateControl.jsx', import.meta.url), 'utf8');
     const storeUi = readFileSync(new URL('../../client/src/stores/updateStore.js', import.meta.url), 'utf8');
     const ui = panelUi + '\n' + storeUi;
     assert.ok(/claude-update\/cancel/.test(ui), 'r34-⑧: 前端要有取消入口(端点在此之前零 UI 调用)');

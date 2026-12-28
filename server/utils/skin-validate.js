@@ -25,8 +25,8 @@ export const SKIN_TOKENS = [
   '--glass-shadow',
   // 圆角(5)
   '--radius-sm', '--radius-md', '--radius-lg', '--radius-xl', '--radius-2xl',
-  // ── r11-⑧/r324 形状 token(12) ──
-  '--radius-panel', '--radius-control', '--radius-popover',
+  // ── r11-⑧/r324/r325b 形状 token(13) ──
+  '--radius-panel', '--radius-control', '--radius-popover', '--radius-composer',
   '--shadow-panel', '--shadow-bevel', '--shadow-bar', '--shadow-capsule',
   '--shadow-popover', '--shadow-accent', '--shadow-accent-hover',
   '--backdrop-glass', '--backdrop-soft',
@@ -187,6 +187,8 @@ const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
 const THEME_FAMILY_IDS = new Set([
   'default', 'glass', 'claude', 'opencode', 'tokyonight', 'nord', 'rosepine', 'catppuccin',
   'dracula', 'gruvbox', 'kanagawa', 'everforest', 'solarized', 'github', 'flexoki', 'wechat',
+  'skyline', 'porcelain-teal', 'indigo-studio', 'moss-pine', 'vermilion-ink', 'amber-slate',
+  'mist-plum', 'glacier-cobalt', 'titanium-mono', 'espresso-copper',
 ]);
 const FIT_ENUM = new Set(['cover', 'contain', 'tile']);
 const POS_ENUM = new Set(['center', 'top', 'bottom', 'left', 'right']);

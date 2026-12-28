@@ -99,12 +99,16 @@ export function AnchoredPopover({
   anchorRef, open, onRequestClose, drop = 'down', align = 'left', gap: gapProp = 8,
   clampSelector = null, topAlignRef = null, ignoreOutsideSelector = null,
   disableEscapeClose = false, popoverRef = null, recalcKey = null, onPositionChange = null,
+  onVisible = null,
   onMouseEnter = null, onMouseLeave = null,
+  surfaceClassName = 'glass-popover cgui-pop-surface',
   role = 'dialog', className = '', 'data-testid': testId, children,
 }) {
   const elRef = useRef(null);
   const onPositionChangeRef = useRef(onPositionChange);
   onPositionChangeRef.current = onPositionChange;
+  const onVisibleRef = useRef(onVisible);
+  onVisibleRef.current = onVisible;
   const [pos, setPos] = useState(null);
   const [bump, setBump] = useState(0);
 
@@ -204,6 +208,13 @@ export function AnchoredPopover({
     return () => ro.disconnect();
   }, [open]);
 
+  // 浮层首次从 visibility:hidden 切换为 visible 并提交到 DOM 的同一微任务内通知调用方，
+  // 便于同步把焦点移入弹层（visibility:hidden 时浏览器会忽略 .focus()）。
+  const isVisible = Boolean(open && pos);
+  useLayoutEffect(() => {
+    if (isVisible) onVisibleRef.current?.();
+  }, [isVisible]);
+
   // 审计批挂账:窗口 resize(含旋屏/软键盘改变视口)→ 锚点矩形已变,重量重摆;
   // 原来只在打开瞬间定位,resize 后弹层悬在旧坐标上错位/悬空。
   useEffect(() => {
@@ -226,7 +237,7 @@ export function AnchoredPopover({
     // R1:相位挂 window 捕获(与灯箱/预览/文件树等浮层同款)。原来挂 document 冒泡 → 晚于
     // 右侧面板监听的 document 捕获,面板开着时这一击先关面板、弹层留着(层级颠倒)。
     // r147 K5:组字中的 Esc 是取消候选词(WebKit 上 isComposing 可能已为 false,只剩 keyCode 229),不关弹层。
-    const onEsc = (e) => { if (e.key === 'Escape' && !isImeKeydown(e)) { if (disableEscapeClose || isIgnoredOpen()) return; e.stopPropagation(); onRequestClose?.('escape'); } };
+    const onEsc = (e) => { if (e.key === 'Escape' && !isImeKeydown(e)) { if (disableEscapeClose || document.querySelector('[data-cgui-confirm]') || isIgnoredOpen()) return; e.stopPropagation(); onRequestClose?.('escape'); } };
     document.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onEsc, true);
     return () => {
@@ -258,7 +269,7 @@ export function AnchoredPopover({
         maxHeight: maxHeightStyle,
         overflowY: hasInternalScrollShell ? undefined : 'auto',
       }}
-      className={`glass-popover cgui-pop-surface ${className}`}>
+      className={`${surfaceClassName ? `${surfaceClassName} ` : ''}${className}`}>
       {children}
     </div>,
     document.body,

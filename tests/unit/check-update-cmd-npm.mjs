@@ -186,7 +186,7 @@ try {
   // Linux 终端窗口(写 .sh 的那支)同理:结束语中性,不写「完成」
   assert.ok(src.includes('read -p "已结束,回车关闭…"'), 'Linux 终端结束语应为中性的「已结束」');
   assert.ok(!src.includes('完成,回车关闭'), 'Linux 终端结束语不得再写「完成」(npm 失败时也会显示)');
-  const settings = readFileSync(join(root, 'client', 'src', 'components', 'SettingsPanel.jsx'), 'utf8')
+  const settings = readFileSync(join(root, 'client', 'src', 'components', 'SidebarUpdateControl.jsx'), 'utf8')
     + '\n'
     + readFileSync(join(root, 'client', 'src', 'stores', 'updateStore.js'), 'utf8');
   const envCheck = readFileSync(join(root, 'client', 'src', 'components', 'EnvCheckPanel.jsx'), 'utf8');

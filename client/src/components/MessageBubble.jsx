@@ -555,7 +555,6 @@ function UsageDisplay({ message }) {
   // 用量行在两种卡片上长相不同。悬停挂在行容器上(不是金额上):金额的直接父容器仍是
   // 那一组带 ml-auto 的 span,位置判据不动。数值口径一字未改(整轮命中率仍是
   // formatHitPctOrDash(加权累计, 分母),分母 0 显示 —)。
-  const modelShort = shortUsageModel(model);
   const showRate = output > 0 || (Number.isFinite(message.durationMs) && message.durationMs > 0);
   const showCost = Boolean(cost && !usageCodes.length);
   const showUnavailable = !cost && !usageCodes.length && Boolean(unavailable);
@@ -564,14 +563,8 @@ function UsageDisplay({ message }) {
       data-cgui="usage-line"
       data-usage-scope="message"
       title={`缓存命中 ${cacheRead.toLocaleString()} · 缓存写入 ${cacheWrite.toLocaleString()}\n本轮累计读取 ${(input + cacheRead + cacheWrite).toLocaleString()}（= 输入 ${input.toLocaleString()} + 缓存命中 ${cacheRead.toLocaleString()} + 缓存写入 ${cacheWrite.toLocaleString()}；一轮里模型每次调用 API 都要重读整段上下文，累计读取量会大于单次上下文大小）\n整轮命中率 ${formatHitPctOrDash(turnHitPct, turnDenominator)}（= 整轮 cache_read /（普通 input + cache_read + cache_creation），整轮所有 API 调用累计加权；切模型或进程冷启的那一轮偏低属正常。分母 0 显示 —）${usageRateTitleSuffix}`}
-      className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.75rem] text-ink-faint font-body"
+      className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.75rem] text-ink-muted font-body"
     >
-      {modelShort && (
-        <>
-          <span className="font-mono text-ink-muted">{modelShort}</span>
-          <span className="text-ink-ghost" aria-hidden="true">·</span>
-        </>
-      )}
       <span title={`input_tokens: ${input.toLocaleString()}`}>输入 {formatCompactCount(input)}</span>
       <span className="text-ink-ghost" aria-hidden="true">·</span>
       <span title={`output_tokens: ${output.toLocaleString()}`}>输出 {formatCompactCount(output)}</span>

@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Activity, Bot, ChevronRight, Square, Terminal, X, Loader2, ExternalLink } from './Icon.jsx';
+import { Activity, ChevronRight, Square, Terminal, X, Loader2, ExternalLink } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { computeTokenRate, formatTokenRate } from '../utils/tokenRate.js';
 import {
@@ -393,7 +393,6 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
               size={12}
               className={`text-ink-faint shrink-0 transition-transform ${groupState.subagents.open ? 'rotate-90' : ''}`}
             />
-            <Bot size={12} className="text-ink-muted shrink-0" />
             <span className="font-semibold text-ink">子智能体</span>
             <span
               data-testid="session-monitor-subagents-count"
@@ -482,7 +481,6 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
               size={12}
               className={`text-ink-faint shrink-0 transition-transform ${groupState.bgtasks.open ? 'rotate-90' : ''}`}
             />
-            <Terminal size={12} className="text-ink-muted shrink-0" />
             <span className="font-semibold text-ink">后台任务</span>
             <span
               data-testid="session-monitor-bgtasks-count"

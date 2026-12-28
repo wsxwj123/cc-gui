@@ -908,7 +908,6 @@ function UsageDisplay({ message, hideCost = false }) {
   // 「本轮累计读取」(旧名会让人误以为"我的上下文有 6 万 token")= 输入 + 缓存命中 + 缓存写入,
   // 是这一轮所有底层 API 调用提示侧 token 之和 —— 一轮里模型每调一次 API 都要重读整段上下文,
   // 累加自然大于单次窗口。数值口径与旧名时期一字未改,只是不再占据行内版面。
-  const modelShort = shortUsageModel(model);
   const showRate = output > 0 || (Number.isFinite(message.durationMs) && message.durationMs > 0);
   const usageCodes = Array.isArray(usage.ccgui_usage?.codes) ? usage.ccgui_usage.codes : [];
   const showCost = Boolean(authoritative || cost);
@@ -918,14 +917,8 @@ function UsageDisplay({ message, hideCost = false }) {
       data-cgui="usage-line"
       data-usage-scope="turn"
       title={`缓存命中 ${cacheRead.toLocaleString()} · 缓存写入 ${cacheWrite.toLocaleString()}\n本轮累计读取 ${(input + cacheRead + cacheWrite).toLocaleString()}（= 输入 ${input.toLocaleString()} + 缓存命中 ${cacheRead.toLocaleString()} + 缓存写入 ${cacheWrite.toLocaleString()}；一轮里模型每次调用 API 都要重读整段上下文，累计读取量会大于单次上下文大小）\n整轮命中率 ${cacheRead + cacheWrite + input > 0 ? formatHitPct(cacheHitPct(cacheRead, cacheWrite, input)) : '—'}（= 整轮 cache_read /（普通 input + cache_read + cache_creation），整轮所有 API 调用累计加权；切模型或进程冷启的那一轮偏低属正常。分母 0 显示 —）${usageRateTitleSuffix}`}
-      className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.75rem] text-ink-faint font-body"
+      className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.75rem] text-ink-muted font-body"
     >
-      {modelShort && (
-        <>
-          <span className="font-mono text-ink-muted">{modelShort}</span>
-          <span className="text-ink-ghost" aria-hidden="true">·</span>
-        </>
-      )}
       <span title={`input_tokens: ${input.toLocaleString()} — 仅指未命中缓存的新 token(Anthropic 计费口径),不是全部输入`}>输入 {formatCompactCount(input)}</span>
       <span className="text-ink-ghost" aria-hidden="true">·</span>
       <span title={`output_tokens: ${output.toLocaleString()}`}>输出 {formatCompactCount(output)}</span>

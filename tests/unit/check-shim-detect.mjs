@@ -117,8 +117,8 @@ rmSync(root, { recursive: true, force: true });
   assert.ok(/classifyShim\(real\)/.test(putBlock), 'PUT claude-active 必须按 realpath 判壳包');
   assert.ok(/shimInfo\?\.broken/.test(putBlock) && /status\(400\)/.test(putBlock),
     'broken 项必须 400 拒绝(变异哨兵:删服务端拒绝这里红)');
-  // 前端:安装列表渲染 shim/broken 徽标,broken 禁选,方式卡/装后轮询把 broken 当未装
-  const sp = readFileSync(j(ROOT, 'client', 'src', 'components', 'SettingsPanel.jsx'), 'utf8');
+  // 前端:安装列表渲染 shim/broken 徽标,broken 禁选,方式卡/装后轮询把 broken 当未装(r325b 迁入 SidebarUpdateControl.jsx)
+  const sp = readFileSync(j(ROOT, 'client', 'src', 'components', 'SidebarUpdateControl.jsx'), 'utf8');
   assert.ok(/npm 壳包/.test(sp), '明细列表渲染 shim 中性徽标');
   assert.ok(/it\.broken/.test(sp) && /disabled=\{updating \|\| it\.active \|\| it\.broken\}/.test(sp),
     'broken 项按钮必须禁用');

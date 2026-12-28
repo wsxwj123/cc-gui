@@ -1228,7 +1228,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             onClick={() => setMonitorOpen((v) => !v)}
             aria-expanded={monitorOpen}
             title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子智能体 / ${sessionActiveBgCount} 个后台任务）`}
-            className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-mono flex items-center gap-1.5 transition-colors shrink-0 ${
+            className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-body flex items-center gap-1.5 transition-colors shrink-0 ${
               monitorOpen
                 ? 'border-accent bg-accent text-on-accent font-medium'
                 : (sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0)
@@ -1239,7 +1239,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             <Activity size={11} className="shrink-0" />
             <span className="ctrl-label whitespace-nowrap">
               {sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0
-                ? `会话监控 · 子智能体 ${sessionActiveAgentsCount} · 后台 ${sessionActiveBgCount}`
+                ? <>会话监控 · 子智能体 <span className="font-mono tabular-nums">{sessionActiveAgentsCount}</span> · 后台 <span className="font-mono tabular-nums">{sessionActiveBgCount}</span></>
                 : '会话监控'}
             </span>
           </button>
@@ -1277,12 +1277,12 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               onClick={() => setTodoFolded((v) => !v)}
               aria-pressed={!todoFolded}
               title={`待办任务 ${todoDone}/${todoTotal} — 点击切换展开/收起`}
-              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 ${
                 !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
               }`}
             >
               <ClipboardList size={11} className="shrink-0" />
-              <span className="ctrl-label whitespace-nowrap">待办 {todoDone}/{todoTotal}</span>
+              <span className="ctrl-label whitespace-nowrap">待办 <span className="font-mono tabular-nums">{todoDone}/{todoTotal}</span></span>
             </button>
           )}
           {xsCount > 0 && (
@@ -1291,12 +1291,12 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               onClick={() => setXsFolded((v) => !v)}
               aria-pressed={!xsFolded}
               title={`跨会话待处理消息 (${xsCount}) — 点击一键收起/展开`}
-              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 ${
                 !xsFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'cg-tone-warn'
               }`}
             >
               <CornerLeftUp size={11} className="shrink-0" />
-              <span className="ctrl-label whitespace-nowrap">跨会话 {xsCount}</span>
+              <span className="ctrl-label whitespace-nowrap">跨会话 <span className="font-mono tabular-nums">{xsCount}</span></span>
             </button>
           )}
           {visibleQueueCount > 0 && (
@@ -1305,12 +1305,12 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               onClick={() => setQueueFolded((v) => !v)}
               aria-pressed={!queueFolded}
               title={`排队消息 (${visibleQueueCount}) — 点击切换展开/收起`}
-              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 ${
                 !queueFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
               }`}
             >
               <Clock size={11} className="shrink-0" />
-              <span className="ctrl-label whitespace-nowrap">排队 {visibleQueueCount}</span>
+              <span className="ctrl-label whitespace-nowrap">排队 <span className="font-mono tabular-nums">{visibleQueueCount}</span></span>
             </button>
           )}
           {pendingPermCount > 0 && (
@@ -1319,12 +1319,12 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               onClick={() => setPermFolded((v) => !v)}
               aria-pressed={!permFolded}
               title={`待审批权限请求 (${pendingPermCount}) — 点击一键收起/展开`}
-              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 ${
                 !permFolded ? 'border-amber-500/60 bg-amber-500/15 text-amber-700 font-medium' : 'border-amber-500 bg-amber-500 text-white font-medium animate-pulse'
               }`}
             >
               <Shield size={11} className="shrink-0" />
-              <span className="ctrl-label whitespace-nowrap">审批 {pendingPermCount}</span>
+              <span className="ctrl-label whitespace-nowrap">审批 <span className="font-mono tabular-nums">{pendingPermCount}</span></span>
             </button>
           )}
         </div>

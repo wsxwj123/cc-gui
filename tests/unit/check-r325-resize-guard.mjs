@@ -17,6 +17,7 @@ import {
   ensureResizeStylesOnTop,
   beginResizeSession,
   setLiveRule,
+  setPersistentLiveRule,
   forceResetResizeSessions,
   getActiveResizeSessionCount,
 } from '../../client/src/utils/resizeGuard.js';
@@ -97,9 +98,11 @@ function createMockDoc() {
   };
 }
 
-// 1. 11 条静态空规则骨架 + ID 级守卫豁免终端与预览画布
-assert.equal(LIVE_SLOT_SELECTORS.length, 11);
-assert.equal(buildLiveSkeletonText().split('\n').length, 11);
+// 1. 12 条静态空规则骨架（11 拖拽槽位 + 1 常驻 SINGLE_CHAT_PANE_W 槽位）+ ID 级守卫豁免终端与预览画布
+assert.equal(LIVE_SLOT_SELECTORS.length, 12);
+assert.equal(buildLiveSkeletonText().split('\n').length, 12);
+assert.equal(RESIZE_SLOTS.SINGLE_CHAT_PANE_W, 11);
+assert.doesNotMatch(LIVE_SLOT_SELECTORS[RESIZE_SLOTS.SINGLE_CHAT_PANE_W], /data-cgui-resizing/, '常驻槽位不得带 data-cgui-resizing 前缀');
 const guardCss = buildGuardStyleText('col-resize');
 assert.match(guardCss, /:not\(#__cgui_never__\):not\(#__cgui_never__\):not\(#__cgui_never__\)/);
 assert.match(guardCss, /\*::before/);
@@ -163,9 +166,13 @@ assert.match(guardCss, /artifact-dock.*canvas/);
   assert.equal('add' in ALLOWED_LIVE_PROPS, false, 'ALLOWED_LIVE_PROPS 不得暴露 add');
   assert.equal('delete' in ALLOWED_LIVE_PROPS, false, 'ALLOWED_LIVE_PROPS 不得暴露 delete');
   assert.equal('clear' in ALLOWED_LIVE_PROPS, false, 'ALLOWED_LIVE_PROPS 不得暴露 clear');
-  assert.equal(ALLOWED_LIVE_PROPS.size, 7);
+  assert.equal(ALLOWED_LIVE_PROPS.size, 8);
   assert.equal(ALLOWED_LIVE_PROPS.has('width'), true);
+  assert.equal(ALLOWED_LIVE_PROPS.has('--cgui-pane-w'), true);
   assert.equal(ALLOWED_LIVE_PROPS.has('background'), false);
+  // 常驻槽位 --cgui-pane-w 写入后，拖拽结束 release() 不得清除，皮肤移位后重放保留
+  assert.equal(setPersistentLiveRule(RESIZE_SLOTS.SINGLE_CHAT_PANE_W, '--cgui-pane-w', '800px', doc), true);
+  assert.equal(liveEl.sheet.cssRules[RESIZE_SLOTS.SINGLE_CHAT_PANE_W].style.getPropertyValue('--cgui-pane-w'), '800px !important');
   const s2 = beginResizeSession({ cursor: 'col-resize', doc });
   assert.equal(s2.setLiveRule(RESIZE_SLOTS.SIDEBAR, 'background', 'red'), false, '非白名单属性应被安全拒绝');
   assert.equal(s2.setLiveRule(RESIZE_SLOTS.SIDEBAR, 'width', '300px; background:red'), false, '含分号注入应被拒绝');
@@ -196,6 +203,11 @@ assert.match(guardCss, /artifact-dock.*canvas/);
   assert.equal(liveEl.sheet.cssRules[RESIZE_SLOTS.SIDEBAR].style.getPropertyValue('width'), '280px !important');
   assert.equal(liveEl.sheet.cssRules[RESIZE_SLOTS.SIDEBAR].style.getPropertyValue('background'), '');
   s2.release();
+  assert.equal(
+    liveEl.sheet.cssRules[RESIZE_SLOTS.SINGLE_CHAT_PANE_W].style.getPropertyValue('--cgui-pane-w'),
+    '800px !important',
+    '拖拽结束 release() 不得清除常驻 SINGLE_CHAT_PANE_W 槽位',
+  );
 }
 
 // 3. 源码审计：4 条拖拽链路 + 左键防护(e.button !== 0) + 3 处宿主 RO 封堵 + skins.js + 5 套内置皮肤

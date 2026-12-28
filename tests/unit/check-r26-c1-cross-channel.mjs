@@ -68,8 +68,8 @@ try {
   const checkRoute = src.slice(src.indexOf("router.get('/claude-version-check'"), src.indexOf("router.post('/claude-update'"));
   assert.match(checkRoute, /crossChannel: isCrossChannel\(channel, method\)/, 'C1: /claude-version-check 响应必须带 crossChannel 标记');
 
-  // 前端钉:确认弹窗 + 回执下发(r252:逻辑迁至 updateStore.js,合并 SettingsPanel.jsx 核查)
-  const ui = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8')
+  // 前端钉:确认弹窗 + 回执下发(r252/r325b:逻辑迁至 updateStore.js + SidebarUpdateControl.jsx)
+  const ui = readFileSync(new URL('../../client/src/components/SidebarUpdateControl.jsx', import.meta.url), 'utf8')
     + '\n'
     + readFileSync(new URL('../../client/src/stores/updateStore.js', import.meta.url), 'utf8');
   assert.match(ui, /state\.crossChannel/, 'C1: 前端更新按钮必须按 crossChannel 分流');

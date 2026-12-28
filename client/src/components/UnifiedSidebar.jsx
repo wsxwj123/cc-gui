@@ -53,12 +53,18 @@ const SidebarSearchBox = React.memo(function SidebarSearchBox({ value, onChange 
     <div className="relative">
       <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-ghost" />
       <input
-        type="text"
+        type="search"
         placeholder="搜索工作区 / 会话 / 消息 (≥2 字符)..."
         value={value}
         onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          // 阻止中文 IME 组字态按 Escape 时触发原生 input[type="search"] 清空搜索词
+          if (e.key === 'Escape' && isImeReactKeydown(e)) {
+            e.preventDefault();
+          }
+        }}
         data-cgui="sidebar-search"
-        className={`w-full bg-canvas border border-canvas-sunken rounded-lg pl-8 ${value ? 'pr-7' : 'pr-3'} py-1.5 text-xs text-ink placeholder-ink-ghost focus:outline-none focus:border-accent/40 font-body`}
+        className={`w-full bg-canvas border border-canvas-sunken rounded-lg pl-8 ${value ? 'pr-7' : 'pr-3'} py-1.5 text-xs text-ink placeholder-ink-ghost focus:outline-none focus:border-accent/40 font-body [&::-webkit-search-cancel-button]:hidden`}
       />
       {value && (
         <button
@@ -1014,6 +1020,14 @@ export function UnifiedSidebar() {
         sessionsByProject: { ...cur.sessionsByProject, [hash]: updated },
       }));
       useStore.getState().syncProjectArchivedCount(hash, updated);
+      if (!nextArchived && updated.every((s) => !s?.archived)) {
+        setArchivedOpen((prev) => {
+          if (!prev.has(hash)) return prev;
+          const next = new Set(prev);
+          next.delete(hash);
+          return next;
+        });
+      }
     } else {
       st.adjustProjectArchivedCount(hash, nextArchived ? 1 : -1);
     }
@@ -2480,13 +2494,13 @@ export function UnifiedSidebar() {
                           onClick={() => togglePinnedProject(hash)}
                           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); togglePinnedProject(hash); } }}
                           title={`${formatPath(project.path)}${project.virtual ? '（未落盘）' : ''}`}
-                          className={`w-full text-left pl-2 pr-[76px] py-1.5 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 ${
+                          className={`w-full text-left pl-2 pr-[76px] py-1.5 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[0.875rem] font-normal text-ink font-body ${
                             isSelProj ? 'bg-canvas-warm/50' : 'hover:bg-canvas-warm/35'
                           }`}
                         >
                           <ChevronRight size={12} className={`text-ink-faint shrink-0 transition-transform ${isPinOpen ? 'rotate-90' : ''}`} />
                           <StatusDot running={runningCwds.has(project.path)} lastActivity={project.lastActivity} />
-                          <span className="text-[0.875rem] font-semibold text-ink truncate font-body min-w-0">
+                          <span className="text-[0.875rem] font-normal text-ink truncate font-body min-w-0">
                             {formatPathShort(project.path)}
                           </span>
                           {project.isWorktree && (
@@ -2563,6 +2577,15 @@ export function UnifiedSidebar() {
                               checked={ms.selMode && ms.selected.has(sessKey(session))}
                             />
                           ))}
+                          {!sidebarFilters.archivedOnly && archivedCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => toggleArchivedView(hash)}
+                              className="w-full text-left px-3 py-1 text-[0.75rem] text-ink-muted hover:text-ink font-body transition-colors"
+                            >
+                              {showArchived ? '返回活跃会话' : `已归档 (${archivedCount})`}
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
@@ -2735,13 +2758,13 @@ export function UnifiedSidebar() {
                     }
                   }}
                   title={`${formatPath(project.path)}${project.virtual ? '（未落盘）' : ''}`}
-                  className={`w-full text-left pl-2 pr-[54px] py-2 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 ${
+                  className={`w-full text-left pl-2 pr-[54px] py-2 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[0.875rem] font-normal text-ink font-body ${
                     isSelProj ? 'bg-canvas-warm/50' : 'hover:bg-canvas-warm/35'
                   }`}
                 >
                   <ChevronRight size={12} className={`text-ink-faint shrink-0 transition-transform ${isOpen ? 'rotate-90' : ''}`} />
                   <StatusDot running={runningCwds.has(project.path)} lastActivity={project.lastActivity} />
-                  <span className="text-[0.875rem] font-semibold text-ink truncate font-body min-w-0">
+                  <span className="text-[0.875rem] font-normal text-ink truncate font-body min-w-0">
                     {formatPathShort(project.path)}
                   </span>
                   {project.isWorktree && (
@@ -2822,6 +2845,15 @@ export function UnifiedSidebar() {
                       checked={ms.selMode && ms.selected.has(sessKey(session))}
                     />
                   ))}
+                  {!sidebarFilters.archivedOnly && archivedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => toggleArchivedView(hash)}
+                      className="w-full text-left px-3 py-1 text-[0.75rem] text-ink-muted hover:text-ink font-body transition-colors"
+                    >
+                      {showArchived ? '返回活跃会话' : `已归档 (${archivedCount})`}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -3084,30 +3116,30 @@ function WorktreePickerModal({
                       {t.branch || '(detached)'}
                     </span>
                     {t.isMain && (
-                      <span className="text-[0.6875rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">主</span>
+                      <span className="text-[0.6875rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-body">主</span>
                     )}
                     {selProjPath === t.path && (
-                      <span className="text-[0.6875rem] px-1.5 py-0.5 bg-accent/15 text-accent rounded font-mono">当前</span>
+                      <span className="text-[0.6875rem] px-1.5 py-0.5 bg-accent/15 text-accent rounded font-body">当前</span>
                     )}
                     {t.prunable && (
-                      <span className="text-[0.6875rem] px-1.5 py-0.5 cg-tone-err rounded font-mono">目录已丢失</span>
+                      <span className="text-[0.6875rem] px-1.5 py-0.5 cg-tone-err rounded font-body">目录已丢失</span>
                     )}
                     {t.aheadCount > 0 && (
                       <button
                         type="button"
                         onClick={(e) => { e.stopPropagation(); toggleWtCommits(t); }}
                         title={`领先${wtBaseLabel(t)} ${t.aheadCount} 个提交,点击查看列表`}
-                        className={`text-[0.6875rem] px-1.5 py-0.5 rounded font-mono transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'cg-tone-info cg-tone-hover'}`}
+                        className={`text-[0.6875rem] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'cg-tone-info cg-tone-hover'}`}
                       >
-                        领先 {t.aheadCount} 提交
+                        领先 <span className="font-mono tabular-nums">{t.aheadCount}</span> 提交
                       </button>
                     )}
                     {t.behindCount > 0 && (
                       <span
                         title={`${wtBaseLabel(t)}有 ${t.behindCount} 个此树没有的提交`}
-                        className="text-[0.6875rem] px-1.5 py-0.5 rounded font-mono cg-tone-warn"
+                        className="text-[0.6875rem] px-1.5 py-0.5 rounded font-body cg-tone-warn"
                       >
-                        落后 {t.behindCount}
+                        落后 <span className="font-mono tabular-nums">{t.behindCount}</span>
                       </span>
                     )}
                     {t.dirtyFileCount > 0 && (
@@ -3115,9 +3147,9 @@ function WorktreePickerModal({
                         type="button"
                         onClick={(e) => { e.stopPropagation(); toggleWtDirty(t); }}
                         title="未提交的文件,点击勾选提交"
-                        className={`text-[0.6875rem] px-1.5 py-0.5 rounded font-mono transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'dirty' ? 'bg-accent/20 text-accent' : 'bg-warning/15 text-warning hover:bg-warning/25'}`}
+                        className={`text-[0.6875rem] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'dirty' ? 'bg-accent/20 text-accent' : 'bg-warning/15 text-warning hover:bg-warning/25'}`}
                       >
-                        {t.dirtyFileCount} 未提交文件
+                        <span className="font-mono tabular-nums">{t.dirtyFileCount}</span> 未提交文件
                       </button>
                     )}
                   </div>

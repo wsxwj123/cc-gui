@@ -47,29 +47,25 @@ import { readFileSync } from 'node:fs';
   assert.match(src, /无法连接 GitHub/, 't3: 网络失败给人话原因');
   assert.match(src, /GitHub 接口限流/, 't3: 403 给人话原因');
   assert.match(src, /staleError/, 't3: 用旧缓存时带标记');
-  // r22:原来这三条是对【整个 SettingsPanel.jsx】做正则 —— 字符串在文件里就算过,
-  // 不管它落在哪个组件。必修④正是这么溜过去的:staleError 那段被接在 CcUpdater
-  // (数据源 /api/claude-version-check 永远不含该字段)= 恒为假的死渲染,而测试全绿。
-  // 改成先切到组件片段再断言。
-  const ui = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8');
+  // r325b: 更新 UI 统一收敛至 SidebarUpdateControl.jsx（GuiUpdateCard / CliUpdateCard），
+  // 同样先切到对应卡片组件片段再断言，确保每条错误/旧缓存提示落到真实数据源所在卡片。
+  const ui = readFileSync(new URL('../../client/src/components/SidebarUpdateControl.jsx', import.meta.url), 'utf8');
   const cut = (from, to) => {
     const a = ui.indexOf(from); const b = ui.indexOf(to);
     assert.ok(a > 0 && b > a, `t3: 组件定位锚失效(${from} → ${to})`);
     return ui.slice(a, b);
   };
   // GUI 版本检查(数据源 /api/version-check):失败原因 + staleError 都归它
-  const uc = cut('function UpdateChecker()', 'function CcUpdater()');
-  assert.match(uc, /检查失败:\{state\.message\}/, 't3: UpdateChecker 渲染读 message(check() 写的就是 message)');
-  assert.match(uc, /state\.status === 'ok' && state\.staleError/, 't3: staleError 必须接在 UpdateChecker(它的唯一数据源)');
+  const uc = cut('function GuiUpdateCard(', 'function CliUpdateCard(');
+  assert.match(uc, /检查失败:\{state\.message\}/, 't3: GuiUpdateCard 渲染读 message(check() 写的就是 message)');
+  assert.match(uc, /state\.status === 'ok' && state\.staleError/, 't3: staleError 必须接在 GuiUpdateCard(它的唯一数据源)');
   assert.match(uc, /结果可能过期/, 't3: 旧缓存明示');
   // CLI 更新器(数据源 /api/claude-version-check)
-  const cc = cut('function CcUpdater()', 'function CloseBehaviorPicker()');
-  assert.match(cc, /检查更新失败:\{state\.error/, 't3: CcUpdater 的失败原因读它自己真正写入的字段(error)');
-  // r23-④:r22 把这段从 CcUpdater 删掉时,连"明示旧缓存"这个功能一起删了 —— 而 CLI
-  // 那条链路的 catch 同样会静默改用 5 分钟旧缓存,于是双源全断时照显「✓ 已是最新版本」。
-  // 正确做法是让它自己的数据源也产出 staleError(见下面服务端断言),渲染补回来。
+  const cc = cut('function CliUpdateCard(', 'function UpdatePopoverPanel(');
+  assert.match(cc, /检查更新失败:\{state\.error/, 't3: CliUpdateCard 的失败原因读它自己真正写入的字段(error)');
+  // r23-④:CLI 链路同样会静默改用 5 分钟旧缓存,必须渲染 staleError 明示旧缓存。
   assert.match(cc, /state\.status === 'ok' && state\.staleError/,
-    't3: CcUpdater 也要渲染 staleError —— 它的数据源现在会产出(静默用旧缓存必须明示)');
+    't3: CliUpdateCard 也要渲染 staleError —— 它的数据源现在会产出(静默用旧缓存必须明示)');
   assert.match(cc, /结果可能过期/, 't3: CLI 侧旧缓存明示');
   // 服务端:两条链路的旧缓存分支都必须带 staleError(只在 GUI 那条带 = 只修了一半)
   const cli = src.slice(

@@ -127,14 +127,22 @@ export default function BtwWindow({
         setBottomInset(Math.max(12, parent.clientHeight - ot + 12)); // 展开窗:输入框上方
       } else setBottomInset(12);
     };
-    calc();
-    const ro = new ResizeObserver(calc);
+    const guardedCalc = () => {
+      if (typeof document !== 'undefined' && document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      calc();
+    };
+    guardedCalc();
+    const ro = new ResizeObserver(guardedCalc);
     ro.observe(parent);
     // 输入框多行变高时 pane 尺寸不变、只观测 parent 的 RO 不触发 → bottomInset 过期、间距被
     // 吃掉甚至压框(#5 边角回退)。一并观测输入框外壳(.chat-input-shell 稳定、高度随行数变)。
     const shell = parent.querySelector('.chat-input-shell');
     if (shell) ro.observe(shell);
-    return () => ro.disconnect();
+    window.addEventListener('cgui:resize-end', calc);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', calc);
+    };
   }, [expanded, mobile]);
 
   // 新内容滚到底 —— 但仅当用户已贴底才自动跟随(抄主聊天区门控)。thread 每次渲染新引用会

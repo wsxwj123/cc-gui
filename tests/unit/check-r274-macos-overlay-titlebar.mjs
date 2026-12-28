@@ -157,6 +157,55 @@ check('5. computeAtomicTopbarState 多组宽阶梯退化（sys -> left -> model�
   );
 });
 
+check('5b. computeAtomicTopbarState 无 left 组（单窗格会话态 text.left=0, icon.left=0）阶梯退化与滞回边界', () => {
+  const widths = {
+    text: { left: 0, model: 280, sys: 180 }, // allText = 460
+    icon: { left: 0, model: 110, sys: 80 },  // sysIcon = 360
+  };
+  const h = 12;
+
+  // 460 放得下全图文
+  assert.deepEqual(
+    computeAtomicTopbarState({ availWidth: 460, widths, prevState: { left: false, model: false, sys: false }, hysteresis: h }),
+    { left: false, model: false, sys: false },
+  );
+
+  // 459 -> sys 退化，left 恒为 false
+  const s1 = computeAtomicTopbarState({ availWidth: 459, widths, prevState: { left: false, model: false, sys: false }, hysteresis: h });
+  assert.deepEqual(s1, { left: false, model: false, sys: true });
+
+  // 滞回带内 471 (< 460 + 12) 保持 sys 退化
+  assert.deepEqual(
+    computeAtomicTopbarState({ availWidth: 471, widths, prevState: s1, hysteresis: h }),
+    { left: false, model: false, sys: true },
+  );
+  // 472 (>= 460 + 12) 恢复全图文
+  assert.deepEqual(
+    computeAtomicTopbarState({ availWidth: 472, widths, prevState: s1, hysteresis: h }),
+    { left: false, model: false, sys: false },
+  );
+
+  // 降到 359 (< 360) -> sys + model 退化，left 仍恒为 false
+  const s2 = computeAtomicTopbarState({ availWidth: 359, widths, prevState: s1, hysteresis: h });
+  assert.deepEqual(s2, { left: false, model: true, sys: true });
+
+  // model 滞回带内 371 (< 360 + 12) 保持 model 退化
+  assert.deepEqual(
+    computeAtomicTopbarState({ availWidth: 371, widths, prevState: s2, hysteresis: h }),
+    { left: false, model: true, sys: true },
+  );
+  // 拉宽到 372 (>= 360 + 12) -> model 恢复，sys 保持退化，left 恒为 false
+  assert.deepEqual(
+    computeAtomicTopbarState({ availWidth: 372, widths, prevState: s2, hysteresis: h }),
+    { left: false, model: false, sys: true },
+  );
+  // 从旧残留 left:true 状态恢复大屏 -> 全部归 false，绝不卡死
+  assert.deepEqual(
+    computeAtomicTopbarState({ availWidth: 600, widths, prevState: { left: true, model: true, sys: true }, hysteresis: h }),
+    { left: false, model: false, sys: false },
+  );
+});
+
 check('6. r275 Phase 2: macOS Tauri 原生全屏态动态同步 data-cgui-mac-overlay 与 CSS 78px 安全区避让', () => {
   const app = read('client/src/App.jsx');
   const css = read('client/src/index.css');
@@ -169,8 +218,13 @@ check('6. r275 Phase 2: macOS Tauri 原生全屏态动态同步 data-cgui-mac-ov
   assert.match(app, /<div\s+data-tauri-drag-region=""\s+className="flex-1 min-w-6 self-stretch"\s*\/>/, '贯通顶栏须包含明确可拖动空白区');
   assert.match(
     css,
-    /:root\[data-cgui-mac-overlay="1"\]\s+\[data-cgui="topbar"\](?::not\(\[data-cgui-topbar-displaced="1"\]\))?\s*\{[^}]*padding-left:\s*calc\(78px \/ var\(--ui-zoom,\s*1\)\);/s,
-    'index.css 须声明 :root[data-cgui-mac-overlay="1"] [data-cgui="topbar"]（含 r296 非 displaced 态）左避让 calc(78px / var(--ui-zoom, 1))',
+    /:root\[data-cgui-mac-overlay="1"\]:not\(\[data-cgui-sidebar-collapsed="1"\]\)\s+\[data-cgui="sidebar-header"\]:not\(\[data-cgui-topbar-displaced="1"\]\)\s*\{[^}]*padding-left:\s*calc\(78px \/ var\(--ui-zoom,\s*1\)\);/s,
+    'index.css 须在展开态为 [data-cgui="sidebar-header"] 提供 78px 左安全区',
+  );
+  assert.match(
+    css,
+    /:root\[data-cgui-mac-overlay="1"\]\[data-cgui-sidebar-collapsed="1"\]\s+\[data-cgui="topbar"\]:not\(\[data-cgui-topbar-displaced="1"\]\)\s*\{[^}]*padding-left:\s*calc\(78px \/ var\(--ui-zoom,\s*1\)\);/s,
+    'index.css 须在收起态为 [data-cgui="topbar"] 提供 78px 左安全区',
   );
 });
 

@@ -56,6 +56,7 @@ import {
   normalizeWorkspacePathForCompare,
   normalizeComparePath,
 } from '../../client/src/utils/projectPanel.js';
+import { THEME_FAMILIES } from '../../client/src/stores/sessionStore.js';
 import { makeProviderModelGuard, resolveSendModel } from '../../client/src/utils/routing.js';
 
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
@@ -264,6 +265,94 @@ check('M6-1 默认 + 前 9 套精选家族共 20 变体画布色两两唯一且�
   }
   assert.equal(lightCanvasSet.size, 10, '10 套浅色画布色两两唯一');
   assert.equal(darkCanvasSet.size, 10, '10 套深色画布色两两唯一');
+});
+
+check('M6-2 全部 26 套家族精确排序、5 套深色经典亮强调色与 52 变体更新三态对比度 >= 4.5:1', () => {
+  const EXPECTED_ORDER = [
+    ['default', '默认'],
+    ['opencode', '炭橘'],
+    ['claude', '暖陶'],
+    ['wechat', '青碧'],
+    ['skyline', '晴空'],
+    ['tokyonight', 'Tokyo Night'],
+    ['nord', 'Nord'],
+    ['rosepine', 'Rosé Pine'],
+    ['catppuccin', 'Catppuccin'],
+    ['dracula', 'Dracula'],
+    ['gruvbox', 'Gruvbox'],
+    ['kanagawa', 'Kanagawa'],
+    ['everforest', 'Everforest'],
+    ['solarized', 'Solarized'],
+    ['github', '素笺'],
+    ['flexoki', 'Flexoki'],
+    ['porcelain-teal', '青瓷静石'],
+    ['indigo-studio', '靛青工坊'],
+    ['moss-pine', '松烟苔绿'],
+    ['vermilion-ink', '绯砂赤墨'],
+    ['amber-slate', '琥珀黑金'],
+    ['mist-plum', '雾梅烟紫'],
+    ['glacier-cobalt', '冰川钴蓝'],
+    ['titanium-mono', '钛灰无彩'],
+    ['espresso-copper', '焙铜暖啡'],
+    ['glass', '玻璃拟态(经典)'],
+  ];
+  assert.deepEqual(THEME_FAMILIES.map((f) => [f.id, f.name]), EXPECTED_ORDER, '26 套家族顺序与名称必须与 B18 逐项一致');
+
+  const css = read('client/src/index.css');
+  const themeVars = extractBlockVars(css, '@theme {');
+  const rootExtraVars = extractBlockVars(css, ':root {\n  color-scheme: light;');
+  const lightRoot = { ...themeVars, ...rootExtraVars };
+  const darkVars = extractBlockVars(css, ':root[data-theme="dark"],');
+  const darkRoot = { ...lightRoot, ...darkVars };
+
+  // 5 套恢复的深色经典亮强调色主题主按钮对比度
+  for (const id of ['tokyonight', 'dracula', 'gruvbox-dark', 'kanagawa', 'github-dark']) {
+    const dv = extractBlockVars(css, `:root[data-cgui-theme="${id}"] {`);
+    assert.ok(dv['--color-on-accent'], `${id} 必须显式声明 --color-on-accent`);
+    const r = contrastRatio(dv['--color-on-accent'], dv['--color-accent']);
+    assert.ok(r >= 4.5, `${id} 主按钮对比度 ${r.toFixed(2)} < 4.5`);
+  }
+
+  // 全量 52 变体「有更新」「下载/更新中（var(--color-ink) 前景）」「待重启」三态对比度 >= 4.5:1
+  const resolveHex = (val, env) => {
+    let cur = val;
+    for (let i = 0; i < 4 && cur && cur.startsWith('var('); i++) {
+      const m = cur.match(/^var\((--[a-z0-9-]+)\)$/);
+      if (!m) break;
+      cur = env[m[1]];
+    }
+    return cur;
+  };
+  let checkedVariants = 0;
+  for (const fam of THEME_FAMILIES) {
+    for (const tone of ['light', 'dark']) {
+      const varId = fam[tone].id;
+      const base = tone === 'dark' ? darkRoot : lightRoot;
+      let env = { ...base };
+      if (varId && !varId.startsWith('glass-classic')) {
+        const tv = extractBlockVars(css, `:root[data-cgui-theme="${varId}"] {`);
+        env = { ...base, ...tv };
+        if (!tv['--cgui-brand']) env['--cgui-brand'] = env['--color-accent'];
+      }
+      const updateBg = resolveHex(env['--cgui-update-btn-bg'], env);
+      const updateFg = resolveHex(env['--cgui-update-btn-fg'], env);
+      const restartBg = resolveHex(env['--cgui-restart-btn-bg'], env);
+      const restartFg = resolveHex(env['--cgui-restart-btn-fg'], env);
+      const brandHex = resolveHex(env['--cgui-brand'], env);
+      const warmHex = resolveHex(env['--color-canvas-warm'], env);
+      const dlFgHex = resolveHex(env['--cgui-downloading-btn-fg'], env);
+      const dlBg = mixSrgb(brandHex, 14, warmHex);
+
+      const rUp = contrastRatio(updateFg, updateBg);
+      const rRe = contrastRatio(restartFg, restartBg);
+      const rDl = contrastRatio(dlFgHex, dlBg);
+      assert.ok(rUp >= 4.5, `${fam.id}/${tone} 有更新按钮对比度 ${rUp.toFixed(2)} < 4.5`);
+      assert.ok(rRe >= 4.5, `${fam.id}/${tone} 待重启按钮对比度 ${rRe.toFixed(2)} < 4.5`);
+      assert.ok(rDl >= 4.5, `${fam.id}/${tone} 下载中按钮对比度 ${rDl.toFixed(2)} < 4.5`);
+      checkedVariants += 1;
+    }
+  }
+  assert.equal(checkedVariants, 52, '必须覆盖全部 26 家族 × 2 态 = 52 变体');
 });
 
 // ── 3. 模块 2：直列导航元数据、清洗与老用户兼容 ─────────────────────────

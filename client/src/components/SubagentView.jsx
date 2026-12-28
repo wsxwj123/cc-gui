@@ -1,5 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Bot, ChevronDown, GitBranch, Loader2, Send, Square, X } from './Icon.jsx';
+import { TopbarSessionSlotContext } from '../utils/topbarSlot.js';
 import { useStore } from '../stores/sessionStore.js';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { MessageList } from './MessageList.jsx';
@@ -46,7 +48,8 @@ function subagentLiveLabel(agent, blocks) {
 // r244:消息区与主会话页面是同一个 MessageList(头像、时间、复制、用量行、续派消息、聊天模式折叠都与主会话一致),
 // 不传重做 / 回滚 / 分叉回调,对应按钮不画。数据 = 读过的转写消息(historyMessages)+ 流式块现拼的一个回合
 // (utils/agentView.js 的 agentDisplayMessages);底部另有它自己的待办条。
-export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, parentTitle, parentSessionId = null, onAutoContinue = null, onBack }) {
+export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, parentTitle, parentSessionId = null, useTopbarPortal = false, onAutoContinue = null, onBack }) {
+  const topbarSlotEl = useContext(TopbarSessionSlotContext);
   // 与 TaskCard 同一归属判定:activeAgents 按 tool_use.id 全局唯一,分支(fork)会话
   // 复制出的卡片撞源会话的 id —— 不校验就会在分支窗格里渲染【源会话正在流的实时内容】,
   // 停止键也会停到源会话。归属不符时按"数据不可用"处理(走下面的 !agent 早退)。
@@ -245,11 +248,45 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   }, [active, markReading]);
 
   if (!agent) {
+    const fallbackPortalHeader = Boolean(useTopbarPortal && topbarSlotEl);
+    const fallbackParentLabel = (parentTitle || '母会话').slice(0, 80);
     return (
-      <div className="flex-1 flex flex-col items-center justify-center gap-3 text-ink-faint bg-canvas">
+      <div
+        data-cgui="subagent-view"
+        data-parent-session-id={parentSessionId || undefined}
+        data-tool-use-id={agentId || undefined}
+        className="flex-1 flex flex-col items-center justify-center gap-3 text-ink-faint bg-canvas"
+      >
+        {fallbackPortalHeader && createPortal(
+          <div className="flex items-center justify-between gap-2 min-w-0 flex-1 overflow-hidden">
+            <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+              <button
+                type="button"
+                data-testid="subagent-breadcrumb-parent"
+                onClick={onBack}
+                className="cgui-breadcrumb-parent text-[0.8125rem] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-[180px] shrink min-w-0"
+                title={`返回主会话：${fallbackParentLabel}`}
+              >
+                {fallbackParentLabel}
+              </button>
+              <span className="cgui-breadcrumb-sep text-[0.8125rem] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
+              <span className="text-[0.8125rem] font-body text-ink-faint truncate min-w-0">子代理数据不可用</span>
+            </div>
+            <button
+              type="button"
+              onClick={onBack}
+              className="w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover transition-colors"
+              title="返回母会话"
+              aria-label="返回母会话"
+            >
+              <X size={14} />
+            </button>
+          </div>,
+          topbarSlotEl,
+        )}
         <Bot size={28} className="opacity-40" />
         <div className="text-sm font-body">该子代理数据已不可用</div>
-        <button onClick={onBack} className="text-accent text-xs underline">返回母会话</button>
+        <button type="button" onClick={onBack} className="text-accent text-xs underline">返回母会话</button>
       </div>
     );
   }
@@ -293,6 +330,129 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
     }
   };
 
+  const portalHeader = Boolean(useTopbarPortal && topbarSlotEl);
+  const worktreeBadge = metaAgent?.cwd && /[/\\]\.claude[/\\]worktrees[/\\]|worktree/i.test(metaAgent.cwd);
+  const hasSecondaryMeta = Boolean(
+    agentModel
+    || agent?.modelRefusal
+    || worktreeBadge
+    || agent?.hasTranscript === false
+    || canStopWfInner
+    || (canStop && !agent?.wfInner)
+    || (description && name && description !== name),
+  );
+
+  const primaryBreadcrumbBar = (
+    <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+      <button
+        type="button"
+        data-testid="subagent-breadcrumb-parent"
+        onClick={onBack}
+        className="text-[0.8125rem] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-[38%] shrink-0"
+        title="点击返回母会话"
+      >
+        {parentTitle || '母会话'}
+      </button>
+      <span className="text-[0.8125rem] text-ink-ghost shrink-0 font-normal select-none" aria-hidden="true">/</span>
+      <Bot size={14} className="text-violet-600 shrink-0" />
+      <span className="text-[0.875rem] font-display font-semibold text-ink truncate min-w-0">{description || name}</span>
+      <span className="ml-1 inline-flex items-center gap-1.5 px-2.5 h-6 rounded-full border border-[var(--cg-border-subtle)] bg-canvas-warm/80 text-[0.75rem] font-mono tabular-nums text-ink-soft shrink-0">
+        <span className={`${statusMeta.cls} inline-flex items-center gap-1 font-body`}>
+          {working && <Loader2 size={10} className="animate-spin" />}
+          {statusMeta.label}
+        </span>
+        {fmtTok(metaAgent?.contextTokens) && (
+          <>
+            <span className="text-ink-ghost">·</span>
+            <span>{fmtTok(metaAgent.contextTokens)} tok</span>
+          </>
+        )}
+      </span>
+      <button
+        type="button"
+        data-testid="subagent-close-btn"
+        onClick={onBack}
+        title="返回母会话"
+        aria-label="返回母会话"
+        className="ml-auto w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover transition-colors"
+      >
+        <X size={14} />
+      </button>
+    </div>
+  );
+
+  const secondaryMetaRow = (
+    <div className="flex items-center gap-2 text-[0.75rem] font-mono text-ink-faint flex-wrap">
+      {agentModel && (
+        <span className="px-1.5 py-px cg-tone-violet rounded" title="该子代理实际使用的模型">
+          {agentModel}
+        </span>
+      )}
+      {agent?.modelRefusal && (
+        <span data-cgui="subagent-model-refusal" className="basis-full font-body text-ink-muted">
+          {modelRefusalText(agent.modelRefusal)}
+        </span>
+      )}
+      {!portalHeader && fmtTok(metaAgent?.contextTokens) && (
+        <span className="px-1.5 py-px bg-canvas-deep text-ink-muted rounded" title="子代理当前上下文占用(最后一次调用口径)">
+          {fmtTok(metaAgent.contextTokens)} tokens
+        </span>
+      )}
+      {worktreeBadge && (
+        <span className="px-1.5 py-px cg-tone-warn rounded flex items-center gap-1" title={`该子代理工作在独立 worktree:${metaAgent.cwd}${metaAgent.gitBranch ? `(分支 ${metaAgent.gitBranch})` : ''}`}>
+          <GitBranch size={9} />{metaAgent.gitBranch || metaAgent.cwd.split(/[/\\]/).pop()}
+        </span>
+      )}
+      <span
+        className={`px-1.5 py-px rounded font-body ${running ? 'cg-tone-info' : 'bg-canvas-deep text-ink-muted'}`}
+        title={running ? '源子代理仍在运行' : '本次没有运行实例,内容来自已落盘的历史转写'}
+      >
+        {sourceLabel}
+      </span>
+      {agent?.hasTranscript === false && (
+        <span className="px-1.5 py-px rounded bg-canvas-deep text-ink-muted font-body" title="该母会话是复制出来的,只有复制时的历史,没有自己的子代理转写">
+          复制品
+        </span>
+      )}
+      {canStopWfInner && (
+        <button
+          type="button"
+          disabled={stoppingWf}
+          onClick={async () => {
+            const ok = await confirmDialog(`停止工作流内助手「${name}」？该助手将转为已跳过，其余并行助手与整个工作流继续运行。`, { danger: true });
+            if (!ok) return;
+            const r = await useStore.getState().stopWorkflowAgent(effParentSid, agent.wfParentToolUseId, agent.wfAgentId);
+            if (!r?.ok && !r?.busy && r?.error) confirmDialog(r.error, { confirmText: '知道了' });
+          }}
+          className="px-1.5 py-px rounded bg-canvas-deep text-ink-muted hover:text-error hover:bg-error/10 disabled:opacity-50 flex items-center gap-1 transition-colors font-body"
+          title="停止该工作流内助手"
+        >
+          {stoppingWf ? <Loader2 size={9} className="animate-spin" /> : <Square size={9} className="fill-current" />}停止
+        </button>
+      )}
+      {canStop && !agent?.wfInner && (
+        <button
+          type="button"
+          onClick={async () => {
+            const r = await useStore.getState().stopSingleTask(parentSessionId || agent.sessionId, agentId, {
+              targetToolUseId: agent.activeRunToolUseId || null,
+              agentId: agent.agentTaskId || agent.taskId || null,
+            });
+            if (r?.noOwner) confirmDialog(stopNoOwnerNotice(r.procAlive), { confirmText: '知道了' });
+            else if (r?.error) confirmDialog(r.error, { confirmText: '知道了' });
+          }}
+          className="px-1.5 py-px rounded bg-canvas-deep text-ink-muted hover:text-error hover:bg-error/10 flex items-center gap-1 transition-colors font-body"
+          title="停止该子代理/teammate"
+        >
+          <Square size={9} className="fill-current" />停止
+        </button>
+      )}
+      {description && name && description !== name && (
+        <span className="truncate font-body">{name}</span>
+      )}
+    </div>
+  );
+
   // bg-canvas 不透明 — 杜绝下层母会话内容透视(玻璃效果导致"下方显示母会话信息")
   // 身份只发布在这一个容器上:data-parent-session-id + data-tool-use-id(= 身份本身,
   // 不看窗格位置/模型名)。多一层/少一层都会让"这个视图属于谁"变得可争议。
@@ -303,120 +463,23 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
       data-tool-use-id={agentId || undefined}
       className="flex-1 flex flex-col min-h-0 bg-canvas"
     >
-      {/* 标题栏 — 与正常会话 header 同样式,层级:浅灰母会话 / 深色加粗子代理 + 轻量胶囊 */}
-      <div className="glass-bar shrink-0 px-6 py-2.5 border-b border-canvas-deep">
-        <div className="max-w-[var(--content-max)] mx-auto min-w-0">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <button
-              type="button"
-              data-testid="subagent-breadcrumb-parent"
-              onClick={onBack}
-              className="text-[0.8125rem] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-[38%] shrink-0"
-              title="点击返回母会话"
-            >
-              {parentTitle || '母会话'}
-            </button>
-            <span className="text-[0.8125rem] text-ink-ghost shrink-0 font-normal select-none" aria-hidden="true">/</span>
-            <Bot size={14} className="text-violet-600 shrink-0" />
-            <span className="text-[0.875rem] font-display font-semibold text-ink truncate min-w-0">{description || name}</span>
-            <span className="ml-1 inline-flex items-center gap-1.5 px-2.5 h-6 rounded-full border border-[var(--cg-border-subtle)] bg-canvas-warm/80 text-[0.75rem] font-mono tabular-nums text-ink-soft shrink-0">
-              <span className={`${statusMeta.cls} inline-flex items-center gap-1 font-body`}>
-                {working && <Loader2 size={10} className="animate-spin" />}
-                {statusMeta.label}
-              </span>
-              {fmtTok(metaAgent?.contextTokens) && (
-                <>
-                  <span className="text-ink-ghost">·</span>
-                  <span>{fmtTok(metaAgent.contextTokens)} tok</span>
-                </>
-              )}
-            </span>
+      {portalHeader && createPortal(primaryBreadcrumbBar, topbarSlotEl)}
+      {portalHeader ? (
+        hasSecondaryMeta && (
+          <div className="shrink-0 py-1 px-6 border-b border-canvas-deep/60 bg-canvas-warm/40">
+            <div className="max-w-[var(--content-max)] mx-auto min-w-0">
+              {secondaryMetaRow}
+            </div>
           </div>
-          <div className="flex items-center gap-2 mt-0.5 text-[0.75rem] font-mono text-ink-faint flex-wrap">
-            {agentModel && (
-              <span className="px-1.5 py-px cg-tone-violet rounded" title="该子代理实际使用的模型">
-                {agentModel}
-              </span>
-            )}
-            {/* r200:原模型的回复被安全检查拦下、命令行换了模型 → 单独一行说明(读历史时从转写里认出) */}
-            {agent?.modelRefusal && (
-              <span data-cgui="subagent-model-refusal" className="basis-full font-body text-ink-muted">
-                {modelRefusalText(agent.modelRefusal)}
-              </span>
-            )}
-            {/* #2 上下文占用徽章(与主会话同口径:最后一次调用的 input+cache 之和,服务端
-                从子代理 jsonl 提取);无数据(provider 不落盘 usage)不显示。 */}
-            {fmtTok(metaAgent?.contextTokens) && (
-              <span className="px-1.5 py-px bg-canvas-deep text-ink-muted rounded" title="子代理当前上下文占用(最后一次调用口径)">
-                {fmtTok(metaAgent.contextTokens)} tokens
-              </span>
-            )}
-            {/* #11 worktree 徽标:子代理在 worktree 隔离副本里干活时显示(路径含 .claude/worktrees,
-                或 cwd 本身就是独立 worktree 目录),便于后期合并回主分支。文本优先分支名
-                (jsonl 顶层 gitBranch),比 agent-xxx 目录名有语义。 */}
-            {metaAgent?.cwd && /[/\\]\.claude[/\\]worktrees[/\\]|worktree/i.test(metaAgent.cwd) && (
-              <span className="px-1.5 py-px cg-tone-warn rounded flex items-center gap-1" title={`该子代理工作在独立 worktree:${metaAgent.cwd}${metaAgent.gitBranch ? `(分支 ${metaAgent.gitBranch})` : ''}`}>
-                <GitBranch size={9} />{metaAgent.gitBranch || metaAgent.cwd.split(/[/\\]/).pop()}
-              </span>
-            )}
-            <span className={`${statusMeta.cls} flex items-center gap-1 font-body`}>
-              {working && <Loader2 size={10} className="animate-spin" />}
-              {statusMeta.label}
-            </span>
-            {/* R12 来源:实时 = 源还在跑;历史 = 只剩磁盘上的转写(本次没在跑)。 */}
-            <span
-              className={`px-1.5 py-px rounded font-body ${running ? 'cg-tone-info' : 'bg-canvas-deep text-ink-muted'}`}
-              title={running ? '源子代理仍在运行' : '本次没有运行实例,内容来自已落盘的历史转写'}
-            >
-              {sourceLabel}
-            </span>
-            {agent?.hasTranscript === false && (
-              <span className="px-1.5 py-px rounded bg-canvas-deep text-ink-muted font-body" title="该母会话是复制出来的,只有复制时的历史,没有自己的子代理转写">
-                复制品
-              </span>
-            )}
-            {/* r317:工作流内运行中且有 wfAgentId 的助手支持单停；其余内层助手不显示停止按钮。 */}
-            {canStopWfInner && (
-              <button
-                type="button"
-                disabled={stoppingWf}
-                onClick={async () => {
-                  const ok = await confirmDialog(`停止工作流内助手「${name}」？该助手将转为已跳过，其余并行助手与整个工作流继续运行。`, { danger: true });
-                  if (!ok) return;
-                  const r = await useStore.getState().stopWorkflowAgent(effParentSid, agent.wfParentToolUseId, agent.wfAgentId);
-                  if (!r?.ok && !r?.busy && r?.error) confirmDialog(r.error, { confirmText: '知道了' });
-                }}
-                className="px-1.5 py-px rounded bg-canvas-deep text-ink-muted hover:text-error hover:bg-error/10 disabled:opacity-50 flex items-center gap-1 transition-colors font-body"
-                title="停止该工作流内助手"
-              >
-                {stoppingWf ? <Loader2 size={9} className="animate-spin" /> : <Square size={9} className="fill-current" />}停止
-              </button>
-            )}
-            {canStop && !agent?.wfInner && (
-              <button
-                onClick={async () => {
-                  // D5:同 TaskCard —— 没有 slot 认领(provider 不发 task 事件)时给一次提示,
-                  // 否则卡片闪一下转回运行中、零解释。R12:stop-task 的四档结果(错归属/
-                  // 只有历史/超时未确认)都有各自的人话,不再静默失败。
-                  const r = await useStore.getState().stopSingleTask(parentSessionId || agent.sessionId, agentId, {
-                    targetToolUseId: agent.activeRunToolUseId || null,
-                    agentId: agent.agentTaskId || agent.taskId || null,
-                  });
-                  if (r?.noOwner) confirmDialog(stopNoOwnerNotice(r.procAlive), { confirmText: '知道了' });
-                  else if (r?.error) confirmDialog(r.error, { confirmText: '知道了' });
-                }}
-                className="px-1.5 py-px rounded bg-canvas-deep text-ink-muted hover:text-error hover:bg-error/10 flex items-center gap-1 transition-colors font-body"
-                title="停止该子代理/teammate"
-              >
-                <Square size={9} className="fill-current" />停止
-              </button>
-            )}
-            {description && name && description !== name && (
-              <span className="truncate font-body">{name}</span>
-            )}
+        )
+      ) : (
+        <div className="glass-bar shrink-0 px-4 py-1.5 border-b border-canvas-deep">
+          <div className="max-w-[var(--content-max)] mx-auto min-w-0 space-y-0.5">
+            {primaryBreadcrumbBar}
+            {secondaryMetaRow}
           </div>
         </div>
-      </div>
+      )}
 
       {/* B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):仅包裹消息流与待办/权限只读面，底部独立追问输入栏位于外部。 */}
       <GenuiActionProvider value={null}>

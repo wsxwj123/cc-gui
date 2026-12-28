@@ -14,10 +14,11 @@ const css = readFileSync(new URL('../../client/src/index.css', import.meta.url),
 // t1 扁平默认值(@theme 圆角 + :root 形状块):小圆角/无阴影/不磨砂/面板底色补齐
 {
   const theme = css.slice(css.indexOf('@theme {'), css.indexOf('}\n', css.indexOf('--glass-underlay')));
-  assert.match(theme, /--radius-2xl: 8px/, 't1: 大档圆角收到 8px');
-  assert.match(theme, /--radius-panel: 8px/, 't1: 面板圆角 token(6-8px 档)');
-  assert.match(theme, /--radius-control: 6px/, 't1: 控件圆角 token');
-  assert.match(theme, /--radius-popover: 12px/, 't1: 浮层与桌面主输入区圆角 token');
+  assert.match(theme, /--radius-2xl: 16px/, 't1: 大档圆角 16px');
+  assert.match(theme, /--radius-panel: 12px/, 't1: 面板圆角 token(12px 档)');
+  assert.match(theme, /--radius-control: 8px/, 't1: 控件圆角 token(8px 档)');
+  assert.match(theme, /--radius-popover: 12px/, 't1: 浮层圆角 token');
+  assert.match(theme, /--radius-composer: 16px/, 't1: 桌面主输入区与用户气泡圆角 token');
   // 阴影 token 必须在 @theme 之外(TW v4 会把 @theme 阴影值烘死进工具类,
   // 运行时主题覆写失效——实测);扁平值 = 0 0 #0000(组合链列表安全的"无影")
   const themeOnly = css.slice(css.indexOf('@theme {'), css.indexOf('}', css.indexOf('--radius-control')));
@@ -54,6 +55,11 @@ const css = readFileSync(new URL('../../client/src/index.css', import.meta.url),
   // 收敛 utility 存在
   assert.match(css, /\.backdrop-blur-soft \{[\s\S]*?backdrop-filter: var\(--backdrop-soft\)/, 't2: backdrop-blur-soft utility');
   assert.match(css, /\.backdrop-blur-glass \{[\s\S]*?backdrop-filter: var\(--backdrop-glass\)/, 't2: backdrop-blur-glass utility');
+  // r325b: 唯一新增扁平定向豁免类 .cgui-glass-pop（专供软件更新毛玻璃浮层），其余桌面面板保持 --backdrop-glass: none
+  assert.match(css, /\.cgui-glass-pop \{[^}]*backdrop-filter:\s*blur\(20px\)\s*saturate\(1\.4\)/s, 't2: 定向豁免类 .cgui-glass-pop 声明毛玻璃');
+  const rawBlurMatches = [...css.matchAll(/(?<![a-z-])backdrop-filter\s*:\s*blur\(/gm)];
+  // 仅允许原有 .mobile-topbar 与定向豁免 .cgui-glass-pop 两处直接写 backdrop-filter: blur(...)
+  assert.equal(rawBlurMatches.length, 2, `t2: 全表仅允许 .mobile-topbar 与 .cgui-glass-pop 两处直接写 backdrop-filter: blur(...)，实际: ${rawBlurMatches.length}`);
 }
 
 // t3 玻璃拟态(经典)恢复块:两变体选择器 + 全部形状现值恢复;深浅两态共用一块

@@ -90,11 +90,14 @@ let _ccStreamInFlight = false;
 let _ccStartPending = false;
 let _restartInFlight = false;
 let _reconcilePromise = null;
+let _channelAlignFlight = { promise: null, force: false };
 const reconnectRef = { current: 0 };
 let _installPollTimer = null;
 let _guiCheckSeq = 0;
 let _ccCheckSeq = 0;
 let _ccInstallsSeq = 0;
+let _ccChannelSeq = 0;
+let _channelAlignSeq = 0;
 
 function dispatchRecheckUpdates() {
   try {
@@ -126,6 +129,7 @@ const initialState = {
   ccOverridePaused: null,
   ccChannel: null,
   ccChannelExplicit: null,
+  ccChannelLoaded: false,
   ccChannelNote: '',
 
   // 角标已完成/失败提示手动关闭标记
@@ -566,31 +570,117 @@ export const useUpdateStore = create((set, get) => {
     },
 
     loadCcChannel: async () => {
+      const seq = ++_ccChannelSeq;
       try {
-        const d = await (await _adapters.fetch('/api/claude-update-channel')).json();
-        set((s) => ({
-          ccChannel: d?.channel || s.ccChannel,
-          ccChannelExplicit: d?.explicit ?? null,
-        }));
-      } catch {}
+        const r = await _adapters.fetch('/api/claude-update-channel');
+        if (seq !== _ccChannelSeq) return { ok: false, stale: true };
+        if (!r || ('ok' in r && !r.ok)) {
+          return { ok: false, error: `HTTP ${r?.status || 'ERR'}` };
+        }
+        const d = await r.json();
+        if (seq !== _ccChannelSeq) return { ok: false, stale: true };
+        const explicit = d?.explicit ?? null;
+        const channel = d?.channel || get().ccChannel;
+        set({
+          ccChannel: channel,
+          ccChannelExplicit: explicit,
+          ccChannelLoaded: true,
+        });
+        return { ok: true, channel, explicit };
+      } catch (e) {
+        if (seq !== _ccChannelSeq) return { ok: false, stale: true };
+        return { ok: false, error: e?.message || '读取更新渠道失败' };
+      }
     },
 
-    pickCcChannel: async (ch) => {
-      set({ ccChannelExplicit: ch, ccChannelNote: '' });
+    pickCcChannel: async (ch, opts = {}) => {
+      const seq = ++_ccChannelSeq;
+      const prevExplicit = get().ccChannelExplicit;
+      set({ ccChannelNote: '' });
       try {
-        const d = await (await _adapters.fetch('/api/claude-update-channel', {
+        const r = await _adapters.fetch('/api/claude-update-channel', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ channel: ch }),
-        })).json();
+        });
+        const d = await r?.json?.().catch(() => ({})) || {};
+        if (seq !== _ccChannelSeq) return { ok: false, stale: true };
+        if (!r || ('ok' in r && !r.ok) || d?.ok === false) {
+          set({ ccChannelExplicit: prevExplicit });
+          return { ok: false, error: d?.error || `HTTP ${r?.status || 'ERR'}` };
+        }
+        set({
+          ccChannelExplicit: ch,
+          ccChannelLoaded: true,
+          ...(d?.channel !== undefined ? { ccChannel: d.channel } : {}),
+        });
         if (d?.channelInstallMissing) {
           set({
             ccChannelNote: `本机未检测到${ch === 'npm' ? ' npm ' : '原生'}渠道的 claude 安装,继续使用当前安装。若需切换,请在下方安装列表选择或以该方式安装。`,
           });
         }
-        get().checkCcUpdate();
-        get().loadCcInstalls();
-      } catch {}
+        if (opts?.skipRefresh !== true) {
+          get().checkCcUpdate();
+          get().loadCcInstalls();
+        }
+        return { ok: true, data: d };
+      } catch (e) {
+        if (seq !== _ccChannelSeq) return { ok: false, stale: true };
+        set({ ccChannelExplicit: prevExplicit });
+        return { ok: false, error: e?.message || '网络错误' };
+      }
+    },
+
+    // r325b E.2: 存量显式更新渠道单飞自动复位（绝不静默吞 GET/PUT 错；force: true 不复用非 force 旧在飞 Promise；
+    // 双序列号守卫防止慢旧 GET 200 乱序覆写状态或触发过期二次 PUT）
+    ensureCcAutoChannelAligned: async ({ force = false, afterSwitch = false } = {}) => {
+      if (_channelAlignFlight.promise && (!force || _channelAlignFlight.force)) {
+        return _channelAlignFlight.promise;
+      }
+      const alignSeq = ++_channelAlignSeq;
+      const run = (async () => {
+        let st = get();
+        if (!st.ccChannelLoaded || force) {
+          const loaded = await get().loadCcChannel();
+          if (loaded?.stale || alignSeq !== _channelAlignSeq) {
+            return { ok: false, reset: false, stale: true };
+          }
+          st = get();
+          if (!loaded?.ok || !st.ccChannelLoaded) {
+            const detail = loaded?.error || '未能读取更新渠道配置';
+            const msg = afterSwitch
+              ? `安装方式已切但未能确认旧渠道偏好状态，请点重试后再检查/更新（${detail}）`
+              : `无法读取历史更新渠道配置（${detail}），请先重试后再检查或更新`;
+            return { ok: false, reset: false, error: msg };
+          }
+        }
+        if (alignSeq !== _channelAlignSeq) {
+          return { ok: false, reset: false, stale: true };
+        }
+        if (st.ccChannelExplicit === null) {
+          return { ok: true, reset: false };
+        }
+        const res = await get().pickCcChannel(null, { skipRefresh: true });
+        if (res?.stale || alignSeq !== _channelAlignSeq) {
+          return { ok: false, reset: false, stale: true };
+        }
+        if (!res?.ok) {
+          const detail = res?.error || '未能重置旧更新渠道';
+          const msg = afterSwitch
+            ? `安装方式已切但旧渠道偏好解绑失败，请点重试后再检查/更新（${detail}）`
+            : `历史显式更新渠道自动恢复「跟随安装方式」失败（${detail}），请先重试后再检查或更新`;
+          return { ok: false, reset: false, error: msg };
+        }
+        return { ok: true, reset: true };
+      })();
+      _channelAlignFlight = { promise: run, force: Boolean(force) };
+      try {
+        return await run;
+      } finally {
+        if (_channelAlignFlight.promise === run) {
+          _channelAlignFlight = { promise: null, force: false };
+        }
+      }
     },
 
     switchCcActive: async (path) => {
@@ -790,9 +880,12 @@ export const useUpdateStore = create((set, get) => {
       _ccStartPending = false;
       _restartInFlight = false;
       _reconcilePromise = null;
+      _channelAlignFlight = { promise: null, force: false };
       _guiCheckSeq = 0;
       _ccCheckSeq = 0;
       _ccInstallsSeq = 0;
+      _ccChannelSeq = 0;
+      _channelAlignSeq = 0;
       reconnectRef.current = 0;
       if (_installPollTimer) {
         clearInterval(_installPollTimer);

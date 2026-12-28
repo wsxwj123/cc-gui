@@ -5,9 +5,11 @@
 // 源码内 data-cgui 不越清单」双向闭合。
 export const SKIN_ANCHORS = [
   // ── 布局骨架 ──
-  { id: 'topbar', desc: '桌面顶栏(header)' },
+  { id: 'topbar', desc: '桌面右侧主区融合顶栏(header)' },
   { id: 'topbar-mobile', desc: '手机顶栏(header)' },
   { id: 'sidebar', desc: '左侧工作区/会话面板根' },
+  { id: 'sidebar-header', desc: '桌面展开态左侧栏顶部与主区顶栏等高（--cgui-topbar-h）的贯通顶区（含 macOS 红黄绿灯安全区与收起侧栏按钮）' },
+  { id: 'sidebar-new-chat', desc: '左侧栏顶部通栏「新建对话」按钮（收起态位于主区顶栏左端）' },
   { id: 'sidebar-search', desc: '侧栏搜索输入框' },
   // r143:侧栏搜索的出口与过滤态说明(死状态修复)。四个挂点同族,集中放在 sidebar-search 之后:
   // 清空出口两个(输入框里的 ×、说明行里的「清空」)、过滤态说明一行、全局搜索结果行一个。
@@ -15,7 +17,7 @@ export const SKIN_ANCHORS = [
   { id: 'sidebar-search-filter-hint', desc: '侧栏「已按搜索词过滤 · 匹配 N 条会话」说明行' },
   { id: 'sidebar-search-clear-hint', desc: '过滤态说明行内的「清空」按钮' },
   { id: 'search-hit', desc: '全局搜索结果行(侧栏搜索结果列表里的命中项,原生 button)' },
-  { id: 'panel-dock', desc: '左侧快捷面板与收起态 44px 全工具轨（功能面板入口）' },
+  { id: 'panel-dock', desc: '左侧直列快捷导航与收起态顶栏左端「工具」14 面板下拉按钮' },
   { id: 'artifact-dock', desc: '代码/预览停靠面板根' },
   { id: 'artifacts-drawer', desc: '会话产物（Artifacts）抽屉根' },
   // ── 项目/会话列表 ──
