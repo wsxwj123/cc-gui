@@ -892,7 +892,7 @@ function CheckpointsTab() {
   return (
     <div className="space-y-3">
       <div className="text-[0.75rem] text-ink-faint font-body leading-relaxed bg-canvas-warm border border-canvas-deep rounded-lg p-2.5 break-words">
-        <b>这是什么：</b>停用前每次发消息前存下的整目录快照，存在 <code className="font-mono break-all">~/.claude/gui/checkpoints</code>（Windows 在 <code className="font-mono break-all">%USERPROFILE%\.claude\gui\checkpoints</code>）。现在文件还原改用命令行自己的备份，不再新建这类快照，旧快照也不会自动删除。
+        <b>这是什么：</b>停用前每次发消息前存下的整目录快照，存在 <code className="font-mono">~/.claude/gui/checkpoints</code>（Windows 在 <code className="font-mono">%USERPROFILE%\.claude\gui\checkpoints</code>）。现在文件还原改用命令行自己的备份，不再新建这类快照，旧快照也不会自动删除。
         <br /><b>删了有什么影响：</b>只是没法再用它们恢复，<b>不影响当前对话、已有文件和命令行自己的备份</b>。
       </div>
 

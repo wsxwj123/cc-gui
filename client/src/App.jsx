@@ -2038,7 +2038,6 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     }
     let latestWidths = startPaneWidths;
     const maxOverflowPanePx = Math.max(1200, Math.round(rowEl?.clientWidth || 1200));
-    let rafId = 0;
     let moved = false;
     const leftSlot = RESIZE_SLOTS.PANE_BASE + leftIdx;
     const rightSlot = RESIZE_SLOTS.PANE_BASE + rightIdx;
@@ -2061,11 +2060,6 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
           }
         }
       }
-    };
-
-    const flushFrame = () => {
-      rafId = 0;
-      applyLiveFlexGrow(latestWeights, latestWidths);
     };
 
     const onMove = (ev) => {
@@ -2104,15 +2098,11 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
         next = base;
       }
       latestWeights = next;
-      if (!rafId) rafId = requestAnimationFrame(flushFrame);
+      applyLiveFlexGrow(next, latestWidths);
     };
 
     let finished = false;
     const cleanup = () => {
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       document.removeEventListener('pointerup', onUp);
@@ -16707,7 +16697,13 @@ export default function App() {
     // 仍常亮到重启(用户报告)。改为可重跑 + 无更新即清:启动 / 每 30 分钟 / 窗口重获
     // 焦点(限 5 分钟一次,覆盖"在终端更完 CLI 切回来")/ 设置页更新完成事件,都重查。
     let lastRun = 0;
+    let pendingAfterResize = null;
     const checkUpdates = async (force = false) => {
+      // 面板拖拽期间延后至松手（cgui:resize-end）再触发更新检查，避免底栏更新按钮在 120fps 拖行窗口内重渲染抖动。
+      if (typeof document !== 'undefined' && document.documentElement?.hasAttribute('data-cgui-resizing')) {
+        pendingAfterResize = Boolean(pendingAfterResize || force);
+        return;
+      }
       const now = Date.now();
       if (!force && now - lastRun < 5 * 60_000) return;
       lastRun = now;
@@ -16723,6 +16719,12 @@ export default function App() {
       if (ccInfo?.hasUpdate) n.cc = ccInfo.latestVersion;
       setUpdateNotice((n.gui || n.cc) ? n : null);
     };
+    const onResizeEndFlush = () => {
+      if (pendingAfterResize === null) return;
+      const forceFlag = pendingAfterResize;
+      pendingAfterResize = null;
+      void checkUpdates(forceFlag);
+    };
     // r148 P8:启动时的这一次延后到启动闸之后(两个接口都要问外网,不必和首屏请求挤在第一批)。
     // 闸开之前的窗口聚焦事件不抢跑(闸一开这里就会查)。
     // r252:启动后同步对账后台 CLI 更新任务，页面刷新/重开时右下角自动续看进度。
@@ -16734,12 +16736,14 @@ export default function App() {
     window.addEventListener('focus', onFocus);
     window.addEventListener('cgui:recheck-updates', onRecheck);
     window.addEventListener('cgui:dismiss-update-modal', onDismissModal);
+    window.addEventListener('cgui:resize-end', onResizeEndFlush);
     return () => {
       cancelBootCheck();
       clearInterval(timer);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('cgui:recheck-updates', onRecheck);
       window.removeEventListener('cgui:dismiss-update-modal', onDismissModal);
+      window.removeEventListener('cgui:resize-end', onResizeEndFlush);
     };
   }, []);
 

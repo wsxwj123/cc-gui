@@ -228,13 +228,7 @@ export function useLayoutBudget({
     } catch {}
     let latestW = startW;
     let moved = false;
-    let rafId = 0;
     const resizeSession = beginResizeSession({ cursor: 'col-resize' });
-
-    const flushFrame = () => {
-      rafId = 0;
-      resizeSession.setLiveRule(RESIZE_SLOTS.RIGHT_PANEL, 'width', `${latestW}px`, shellEl);
-    };
 
     const onMove = (ev) => {
       const delta = (ev.clientX - startX) / zoom;
@@ -242,15 +236,11 @@ export function useLayoutBudget({
       if (nextW === latestW) return;
       moved = true;
       latestW = nextW;
-      if (!rafId) rafId = requestAnimationFrame(flushFrame);
+      resizeSession.setLiveRule(RESIZE_SLOTS.RIGHT_PANEL, 'width', `${nextW}px`, shellEl);
     };
 
     let finished = false;
     const cleanupListeners = () => {
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       document.removeEventListener('pointerup', onUp);

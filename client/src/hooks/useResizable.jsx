@@ -117,6 +117,10 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
       if (next === latest) return;
       moved = true;
       latest = next;
+      if (useLiveSlot) {
+        resizeSession.setLiveRule(liveSlot, prop, `${next}px`, el);
+        return;
+      }
       if (!rafId) rafId = requestAnimationFrame(flushFrame);
     };
 

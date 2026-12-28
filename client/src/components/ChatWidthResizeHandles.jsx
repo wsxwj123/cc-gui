@@ -136,7 +136,6 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     const startX = e.clientX;
     let latestW = Math.round(startW);
     let isDragging = false;
-    let rafId = 0;
     let finished = false;
     let resizeSession = null;
 
@@ -146,13 +145,6 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
       handleEl?.classList.add('dragging');
       resizeSession = beginResizeSession({ cursor: 'col-resize' });
       resizeSession.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE, 'opacity', '1');
-    };
-
-    const flushFrame = () => {
-      rafId = 0;
-      if (!resizeSession) return;
-      resizeSession.setLiveRule(RESIZE_SLOTS.SINGLE_CHAT_MAX, '--content-max', `${latestW}px`);
-      resizeSession.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE_AFTER, 'content', `"${latestW}px"`);
     };
 
     const onPointerMove = (ev) => {
@@ -170,14 +162,13 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
       if (nextW === null) return;
       enterDrag();
       latestW = nextW;
-      if (!rafId) rafId = requestAnimationFrame(flushFrame);
+      if (resizeSession) {
+        resizeSession.setLiveRule(RESIZE_SLOTS.SINGLE_CHAT_MAX, '--content-max', `${nextW}px`);
+        resizeSession.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE_AFTER, 'content', `"${nextW}px"`);
+      }
     };
 
     const cleanup = ({ restore = false, commit = false } = {}) => {
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerCancel);
