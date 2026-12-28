@@ -6,6 +6,7 @@ import { confirmDialog } from '../../utils/confirmDialog.jsx';
 import { ElapsedTime } from '../LoadingBits.jsx';
 import { stopNoOwnerNotice } from './TaskCard.jsx';
 import { SubagentCostContext, SubagentCostTag } from './SubagentCost.jsx';
+import { WorkflowSwimlane } from './WorkflowSwimlane.jsx';
 import {
   agentDisplayState, effectiveRunStatus, getWorkflowSnapshot, groupWorkflowPhases,
   phaseRowQuota, resolveRunRef, resumeUnavailableText, runDisplayStatus, selectWorkflowSource,
@@ -142,6 +143,7 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
   const [override, setOverride] = useState(() => new Map());
   const [showAll, setShowAll] = useState(() => new Set());
   const [resultFull, setResultFull] = useState(false);
+  const [viewMode, setViewMode] = useState('list');
 
   const runStatus = runDisplayStatus(agent);
   const { ref, taskId } = resolveRunRef({ toolCall, agent });
@@ -374,6 +376,30 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
             </div>
           )}
         </div>
+        {groups.length > 0 && totals.agents > 0 && (
+          <div role="group" aria-label="工作流视图切换" className="shrink-0 inline-flex items-center rounded border border-canvas-deep bg-canvas p-0.5">
+            <button
+              type="button"
+              aria-pressed={viewMode === 'list'}
+              onClick={() => setViewMode('list')}
+              className={`px-1.5 py-px rounded-xs text-[10px] font-body transition-colors cursor-pointer ${
+                viewMode === 'list' ? 'bg-canvas-warm text-ink font-medium' : 'text-ink-faint hover:text-ink-muted'
+              }`}
+            >
+              列表
+            </button>
+            <button
+              type="button"
+              aria-pressed={viewMode === 'swimlane'}
+              onClick={() => setViewMode('swimlane')}
+              className={`px-1.5 py-px rounded-xs text-[10px] font-body transition-colors cursor-pointer ${
+                viewMode === 'swimlane' ? 'bg-canvas-warm text-ink font-medium' : 'text-ink-faint hover:text-ink-muted'
+              }`}
+            >
+              泳道
+            </button>
+          </div>
+        )}
         {canStop && (
           <button
             onClick={stopWorkflow}
@@ -422,8 +448,16 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
         </div>
       )}
 
-      {/* 体:阶段分组 → 助手行。每阶段行数按配额裁,超出折进「显示全部」。 */}
-      {groups.length > 0 && (
+      {/* 体:阶段分组 → 助手行（默认列表）或并行时间线泳道视图。 */}
+      {groups.length > 0 && viewMode === 'swimlane' && totals.agents > 0 && (
+        <WorkflowSwimlane
+          groups={groups}
+          effStatus={effStatus}
+          compact={compact}
+          onOpenAgent={typeof onOpenAgent === 'function' ? openAgent : null}
+        />
+      )}
+      {groups.length > 0 && (viewMode !== 'swimlane' || totals.agents === 0) && (
         <div className="divide-y divide-canvas-deep">
           {groups.map((g) => {
             const open = isOpen(g);
