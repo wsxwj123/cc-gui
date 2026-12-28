@@ -163,26 +163,29 @@ export function effortSourceNote(modelMeta, modelId) {
 }
 
 // 某档在该模型下是否可用。''(默认档=不传 --effort)在支持思考时恒可用;
-// reasoning:false 时任何非空档都不可用(锁 off)。
+// reasoning:false 时任何非空档都不可用(锁 off);非法档位值一律返回 false。
 export function effortAllowed(caps, effortId) {
+  if (typeof effortId !== 'string' || !VALID_EFFORT_VALUES.has(effortId)) return false;
   if (!effortId) return caps.reasoning !== false;
   if (caps.reasoning === false) return false;
   return !caps.efforts || caps.efforts.includes(effortId);
 }
 
 // 切模型时的档位解算:锁思考 → 清档;该模型的记忆档合法 → 优先;当前档合法 → 保留;
-// 否则回落该模型最高可用档(无 efforts 声明时不会走到 fallback——任何档都合法)。
+// 否则回落该模型最高可用档(无 efforts 声明时仅合法档位保留,非法脏值回落最高可用档)。
 export function resolveEffortOnModelChange(caps, current, remembered) {
+  const cur = typeof current === 'string' ? current : '';
   if (caps.reasoning === false) {
-    return { effort: '', changed: !!current, reason: 'locked' };
+    return { effort: '', changed: !!cur, reason: 'locked' };
   }
-  if (remembered != null && remembered !== current && effortAllowed(caps, remembered)) {
+  if (typeof remembered === 'string' && VALID_EFFORT_VALUES.has(remembered)
+    && remembered !== cur && effortAllowed(caps, remembered)) {
     return { effort: remembered, changed: true, reason: 'remembered' };
   }
-  if (effortAllowed(caps, current || '')) {
-    return { effort: current || '', changed: false, reason: 'kept' };
+  if (effortAllowed(caps, cur)) {
+    return { effort: cur, changed: false, reason: 'kept' };
   }
-  const supported = caps.efforts || EFFORT_ORDER;
+  const supported = (caps.efforts || EFFORT_ORDER).filter((e) => VALID_EFFORT_VALUES.has(e) && e);
   const highest = [...EFFORT_ORDER].reverse().find((e) => supported.includes(e)) || '';
   return { effort: highest, changed: true, reason: 'fallback' };
 }
@@ -209,6 +212,7 @@ export function useEffortFallback({ permKey, bareModelId, meta, effort, memoryKe
     if (!modelChanged && effortAllowed(caps, effort || '')) return;
     let remembered = null;
     if (modelChanged && memoryKey) { try { remembered = localStorage.getItem(memoryKey); } catch {} }
+    if (remembered != null && !VALID_EFFORT_VALUES.has(remembered)) remembered = null;
     const r = resolveEffortOnModelChange(caps, effort, remembered);
     if (!r.changed) return;
     setEffort(r.effort);

@@ -39,6 +39,8 @@ import {
   filterProjectsByCriteria,
   composePinnedEntries,
   collectVisibleSessionKeys,
+  stripWorkspaceTrailingSlash,
+  normalizeWorkspacePathForCompare,
 } from '../utils/projectPanel.js';
 import { pickDirectory, isTauri } from '../utils/pickDirectory.js';
 import { completionTracker, subscribeDots, getDotsVersion } from '../utils/sessionDots.js';
@@ -1643,7 +1645,8 @@ export function UnifiedSidebar() {
       }
       await fetchProjects();
       const fresh = useStore.getState().projects;
-      const clean = data.addedPath || path.replace(/\/+$/, '') || '/';
+      const clean = data.addedPath || stripWorkspaceTrailingSlash(path) || '/';
+      const cleanNorm = normalizeWorkspacePathForCompare(clean);
       if (data.addedHash) {
         setHidden((prev) => {
           if (!prev.has(data.addedHash)) return prev;
@@ -1656,11 +1659,11 @@ export function UnifiedSidebar() {
       // r219:目录名只用服务端给的(addedHash 或列表里的条目),页面取不到真实路径、不再按路径自算。都没有(只在开发环境
       // 前后端版本不一致时出现)就重拉一次列表按 path 找,仍没有就不构造条目、不选中。
       let proj = (data.addedHash && fresh.find((p) => p.hash === data.addedHash))
-        || fresh.find((p) => p.path === clean)
+        || fresh.find((p) => p?.path && normalizeWorkspacePathForCompare(p.path) === cleanNorm)
         || (data.addedHash ? { path: clean, hash: data.addedHash, sessionCount: 0, lastActivity: null } : null);
       if (!proj) {
         await fetchProjects();
-        proj = useStore.getState().projects.find((p) => p.path === clean) || null;
+        proj = useStore.getState().projects.find((p) => p?.path && normalizeWorkspacePathForCompare(p.path) === cleanNorm) || null;
       }
       // 单面板语义:添加成功 = 选中 + 展开该项目(旧版是切进其会话列表)。
       if (proj) {

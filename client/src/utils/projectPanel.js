@@ -410,8 +410,7 @@ export function getActiveFilterTags(filters = DEFAULT_SIDEBAR_FILTERS) {
 }
 
 export function normalizeComparePath(p) {
-  if (typeof p !== 'string' || !p) return '';
-  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return normalizeWorkspacePathForCompare(p);
 }
 
 export function timeRangeCutoffMs(timeRange, nowMs = Date.now()) {

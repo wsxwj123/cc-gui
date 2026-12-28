@@ -5336,7 +5336,7 @@ export const useStore = create((set, get) => ({
       // 用户在 GUI 选过则尊重其选择(localStorage 有值,不覆盖)。
       try {
         const defEffort = sanitizeGlobalEffort(data.defaultEffort);
-        if (!localStorage.getItem('cgui-effort') && defEffort) set({ effort: defEffort });
+        if (!readGlobalEffort() && defEffort) set({ effort: defEffort });
         set({ defaultEffort: defEffort }); // 判官建议:三个 /api/model 消费点同步此字段,防文案短暂陈旧
       } catch {}
     } catch {}

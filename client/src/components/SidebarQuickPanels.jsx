@@ -281,7 +281,7 @@ export function SidebarQuickPanelsExpanded({
   }, [onReset, commitReorder]);
 
   const handlePointerDragStart = useCallback((e, id) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (e.pointerType !== 'touch' && (e.button !== 0 || e.ctrlKey)) return;
     e.preventDefault();
     e.stopPropagation();
     dragCleanupRef.current?.();

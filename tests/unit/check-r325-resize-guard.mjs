@@ -203,6 +203,7 @@ assert.match(guardCss, /artifact-dock.*canvas/);
   const app = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
   const skins = readFileSync(join(ROOT, 'client/src/utils/skins.js'), 'utf8');
   const handles = readFileSync(join(ROOT, 'client/src/components/ChatWidthResizeHandles.jsx'), 'utf8');
+  const quickPanels = readFileSync(join(ROOT, 'client/src/components/SidebarQuickPanels.jsx'), 'utf8');
   const resizable = readFileSync(join(ROOT, 'client/src/hooks/useResizable.jsx'), 'utf8');
   const layoutBudget = readFileSync(join(ROOT, 'client/src/hooks/useLayoutBudget.js'), 'utf8');
 
@@ -212,7 +213,8 @@ assert.match(guardCss, /artifact-dock.*canvas/);
   assert.match(resizable, /const onMouseDown = useCallback\(\(e\) => \{\s*if \(e\.button !== 0 \|\| e\.ctrlKey\) return;/);
   assert.match(resizable, /const handleDown = useCallback\(\(e\) => \{\s*if \(e\.button !== 0 \|\| e\.ctrlKey\) return;/);
   assert.match(layoutBudget, /const onRightPanelDrag = useCallback\(\(e\) => \{\s*if \(e\.button !== 0 \|\| e\.ctrlKey\) return;/);
-  assert.match(handles, /if \(e\.pointerType !== 'touch' && e\.button !== 0\) return;/);
+  assert.match(handles, /if \(e\.pointerType !== 'touch' && \(e\.button !== 0 \|\| e\.ctrlKey\)\) return;/);
+  assert.match(quickPanels, /if \(e\.pointerType !== 'touch' && \(e\.button !== 0 \|\| e\.ctrlKey\)\) return;/);
   assert.match(skins, /ensureResizeStylesOnTop\(\)/);
   assert.match(skins, /'data-cgui-resizing'/);
   assert.match(handles, /hasAttribute\('data-cgui-resizing'\)/);

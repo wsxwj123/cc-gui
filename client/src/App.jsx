@@ -10163,7 +10163,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // r223(接口 3.9.9):页面认为会话有在跑的回合时在顶栏切模型或思考强度 → 记「回合中切过设置」,撤回这个会话排着的 later 消息转回
   // 本地待发(steering 属于当前这一轮,不动)。只认同一会话键上的值变化(切会话、草稿迁移不算)。
   const settingsModelPin = useStore((s) => (sessionQueueKey ? s.modelBySession[sessionQueueKey] : undefined));
-  const settingsEffortPin = useStore((s) => (sessionQueueKey ? readOwnEffort(s.effortBySession, sessionQueueKey, '') : ''));
+  const settingsEffortPin = useStore((s) => (sessionQueueKey ? readOwnEffort(s.effortBySession, sessionQueueKey, s.effort) : ''));
   const settingsSeenRef = useRef(null);
   useEffect(() => {
     const seen = settingsSeenRef.current;

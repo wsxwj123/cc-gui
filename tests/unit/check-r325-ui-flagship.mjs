@@ -54,7 +54,9 @@ import { mergeSyncedMap, pushLocalOnlyKeys } from '../../client/src/utils/sessio
 import {
   stripWorkspaceTrailingSlash,
   normalizeWorkspacePathForCompare,
+  normalizeComparePath,
 } from '../../client/src/utils/projectPanel.js';
+import { makeProviderModelGuard, resolveSendModel } from '../../client/src/utils/routing.js';
 
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
@@ -482,10 +484,70 @@ check('M10-3 远端同步原型污染/数组防御、modelMeta 原型拒绝、�
     normalizeWorkspacePathForCompare('c:/users/demo/repo'),
   );
   assert.equal(normalizeWorkspacePathForCompare('/'), '/');
+  assert.equal(normalizeComparePath('C:\\'), 'c:/');
+  assert.equal(normalizeComparePath('/'), '/');
   assert.equal(
     normalizeWorkspacePathForCompare('/Users/Demo/Repo/'),
     normalizeWorkspacePathForCompare('/users/demo/repo'),
   );
+
+  // 5) r223 撤回保护：settingsEffortPin 继承全局 effort，显式 pin ''（默认）触发变化感知，全局 '' 时不变
+  {
+    const beforePinHigh = readOwnEffort({}, 'sid-r223', 'high');
+    const afterPinDefault = readOwnEffort({ 'sid-r223': '' }, 'sid-r223', 'high');
+    assert.equal(beforePinHigh, 'high', '未 pin 时应继承全局 high');
+    assert.equal(afterPinDefault, '', '显式 pin 默认空串后应切为 ""');
+    assert.notEqual(beforePinHigh, afterPinDefault, '全局 high → 显式默认 "" 必须触发变更感知');
+    assert.equal(readOwnEffort({}, 'sid-r223', ''), '', '全局为 "" 且未 pin 时为 ""');
+    assert.equal(readOwnEffort({ 'sid-r223': '' }, 'sid-r223', ''), '', '全局为 "" 且显式 pin "" 时保持不变');
+  }
+
+  // 6) effortAllowed / resolveEffortOnModelChange 拒绝脏档位与脏 per-model 记忆
+  {
+    const unrestricted = { reasoning: true, efforts: null };
+    assert.equal(effortAllowed(unrestricted, 'high'), true);
+    assert.equal(effortAllowed(unrestricted, ''), true);
+    assert.equal(effortAllowed(unrestricted, 'ultra-dirty'), false, '无 efforts 声明时也必须拦截非法档位');
+    assert.equal(effortAllowed(unrestricted, null), false);
+    assert.deepEqual(
+      resolveEffortOnModelChange(unrestricted, 'low', 'ultra-dirty'),
+      { effort: 'low', changed: false, reason: 'kept' },
+      '非法记忆值必须被过滤，不覆盖合法当前档',
+    );
+    assert.deepEqual(
+      resolveEffortOnModelChange(unrestricted, 'ultra-dirty', null),
+      { effort: 'max', changed: true, reason: 'fallback' },
+      '非法当前档在无 efforts 声明时也应回落合法最高档',
+    );
+  }
+
+  // 7) routing.js customModels 纵深清洗：损坏数组与非字符串元素不误伤合法模型也不抛错
+  {
+    const guardAllDirty = makeProviderModelGuard({
+      availableModels: [],
+      customModels: [123, null, '', { id: 'bad' }],
+      officialAnthropic: false,
+    });
+    assert.equal(guardAllDirty('any-model'), true, '全为脏元素时按空列表放行，不误杀');
+    const guardMixed = makeProviderModelGuard({
+      availableModels: [{ id: 'm-a' }],
+      customModels: [123, null, '  custom-m  '],
+      officialAnthropic: false,
+    });
+    assert.equal(guardMixed('custom-m[1m]'), true);
+    assert.equal(guardMixed('123'), false);
+    assert.equal(
+      resolveSendModel({
+        pin: 'custom-m',
+        hist: null,
+        globalModel: 'm-a',
+        availableModels: [{ id: 'm-a' }],
+        customModels: [123, null, 'custom-m'],
+        officialAnthropic: false,
+      }),
+      'custom-m',
+    );
+  }
 });
 
 console.log(`\ncheck-r325-ui-flagship: ${pass} passed, ${fails.length} failed`);
