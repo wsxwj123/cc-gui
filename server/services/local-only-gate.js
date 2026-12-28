@@ -1,0 +1,522 @@
+// r335: 集中式全站路径规范化、绝对 LOCAL_ONLY 远端隔离、动态托管隧道分级策略与四大敏感目录拦截。
+import os from 'node:os';
+import path from 'node:path';
+import {
+  getActiveManagedTunnel,
+  isAnyTunnelReq,
+  isLocalReq,
+  isManagedTunnelReq,
+  recordAuditEvent,
+} from './auth.js';
+import { normalizeRequestPath } from '../utils/tunnel-ssh-guard.js';
+import {
+  PATH_GATE_TIMEOUT_MS,
+  REALPATH_TIMED_OUT,
+  realpathNative,
+  realpathWithinLimit,
+  stripWin32LongPrefix,
+} from '../utils/safe-path.js';
+import { stripLocalWinLongPrefix } from '../utils/artifact-id.js';
+
+// ── 1. 绝对本机专属清单（!isLocalReq 一律 403 LOCAL_ONLY） ────────────────────
+const LOCAL_ONLY_ANY_METHOD_PREFIXES = [
+  '/api/tunnel',
+  '/api/remote-hosts',
+  '/api/network',
+  '/api/computer-use',
+  '/api/media',
+  '/api/web-preview',
+  '/api/bots',
+  '/api/remote-control',
+];
+
+function matchPrefix(normPath, prefix) {
+  return normPath === prefix || normPath.startsWith(`${prefix}/`);
+}
+
+function matchWildcardPrefix(normPath, prefix) {
+  return normPath === prefix || normPath.startsWith(`${prefix}/`) || normPath.startsWith(`${prefix}-`);
+}
+
+/** 判定 (method, normPath) 是否属于对全部非本机来源硬隔离的绝对 LOCAL_ONLY 端点。 */
+export function isAbsoluteLocalOnlyEndpoint(method, normPath) {
+  const m = String(method || 'GET').toUpperCase();
+  const isRead = m === 'GET' || m === 'HEAD';
+
+  for (const pref of LOCAL_ONLY_ANY_METHOD_PREFIXES) {
+    if (matchPrefix(normPath, pref)) return true;
+  }
+
+  if (m === 'POST') {
+    if (
+      normPath === '/api/restart'
+      || normPath === '/api/permissions/request'
+      || normPath === '/api/screenshot'
+      || normPath === '/api/pick-directory'
+      || normPath === '/api/open-url'
+      || normPath === '/api/files/open'
+      || normPath === '/api/files/reveal'
+      || normPath === '/api/claude-install'
+      || normPath === '/api/env-check/install'
+      || normPath === '/api/download-update'
+      || normPath === '/api/diagnostics/doctor'
+      || matchPrefix(normPath, '/api/claude-update')
+      || matchPrefix(normPath, '/api/update-cleanup')
+    ) {
+      return true;
+    }
+  }
+  if (m === 'PUT') {
+    if (normPath === '/api/claude-update-channel' || normPath === '/api/claude-active') {
+      return true;
+    }
+  }
+  if (isRead && normPath === '/api/diagnostics/local') {
+    return true;
+  }
+  return false;
+}
+
+// ── 2. 动态托管隧道分级访问策略（lan-parity / standard / readonly-approve） ───
+const STANDARD_READONLY_ONLY_PREFIXES = [
+  '/api/files',
+  '/api/artifacts',
+  '/api/checkpoints',
+  '/api/settings',
+  '/api/mcp',
+  '/api/automations',
+  '/api/skills',
+  '/api/agents',
+  '/api/skins',
+  '/api/image-providers',
+  '/api/prompt-templates',
+  '/api/worktree',
+  '/api/git',
+];
+
+const READONLY_APPROVE_READ_EXACT = new Set([
+  '/api/health',
+  '/api/auth-status',
+  '/api/model',
+  '/api/slash-commands',
+  '/api/subscription-usage',
+  '/api/provider-quota',
+  '/api/files/list',
+  '/api/files/read',
+  '/api/files/search',
+  '/api/permissions/pending',
+  '/api/agents/active',
+  '/api/prefs/display-name',
+]);
+
+const READONLY_APPROVE_READ_PREFIXES = [
+  '/api/sessions',
+  '/api/projects',
+  '/api/search',
+  '/api/file-changes',
+  '/api/checkpoints',
+  '/api/usage',
+  '/api/artifacts',
+];
+
+const CHAT_STREAM_RE = /^\/api\/chat\/[^/]+\/stream$/;
+const PERM_RESPOND_RE = /^\/api\/permissions\/respond\/[^/]+$/;
+
+/**
+ * 纯策略判定（供中间件与白盒单测共用）：
+ * 返回 { allowed: true } 或 { allowed: false, code, error }。
+ */
+export function evaluateManagedTunnelPolicy(accessProfile, method, normPath) {
+  const m = String(method || 'GET').toUpperCase();
+  const isRead = m === 'GET' || m === 'HEAD';
+
+  // 基础认证与健康检查永远放行
+  if (
+    (isRead && (normPath === '/api/health' || normPath === '/api/auth-status'))
+    || (m === 'POST' && (normPath === '/api/login' || normPath === '/api/logout'))
+  ) {
+    return { allowed: true };
+  }
+
+  // 非 /api 的静态前端资源由外层处理，这里只约束 /api 与 /api/*
+  if (!matchPrefix(normPath, '/api')) {
+    return { allowed: true };
+  }
+
+  const profile = accessProfile || 'lan-parity';
+  if (profile === 'lan-parity') {
+    return { allowed: true };
+  }
+
+  if (profile === 'standard') {
+    if (m === 'POST' && normPath === '/api/chat/permission-mode') {
+      return {
+        allowed: false,
+        code: 'TUNNEL_SCOPE_RESTRICTED',
+        error: '当前公网访问模式（standard）禁止切换会话权限档位',
+      };
+    }
+    if (!isRead) {
+      for (const pref of STANDARD_READONLY_ONLY_PREFIXES) {
+        if (pref === '/api/files') {
+          if (matchPrefix(normPath, pref)) {
+            return {
+              allowed: false,
+              code: 'TUNNEL_SCOPE_RESTRICTED',
+              error: '当前公网访问模式（standard）仅允许只读浏览文件',
+            };
+          }
+        } else if (matchWildcardPrefix(normPath, pref)) {
+          return {
+            allowed: false,
+            code: 'TUNNEL_SCOPE_RESTRICTED',
+            error: '当前公网访问模式（standard）禁止修改配置、扩展、制品或检查点',
+          };
+        }
+      }
+    }
+    return { allowed: true };
+  }
+
+  if (profile === 'readonly-approve') {
+    if (isRead) {
+      if (READONLY_APPROVE_READ_EXACT.has(normPath)) return { allowed: true };
+      for (const pref of READONLY_APPROVE_READ_PREFIXES) {
+        if (matchPrefix(normPath, pref)) return { allowed: true };
+      }
+      if (CHAT_STREAM_RE.test(normPath)) return { allowed: true };
+    }
+    if (m === 'POST' && PERM_RESPOND_RE.test(normPath)) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      code: 'TUNNEL_SCOPE_RESTRICTED',
+      error: '当前公网访问模式（仅只读观摩 + 审批）不允许执行此操作',
+    };
+  }
+
+  // 未知策略 Fail-Closed
+  return {
+    allowed: false,
+    code: 'TUNNEL_SCOPE_RESTRICTED',
+    error: '当前公网访问模式禁止此操作',
+  };
+}
+
+// ── 3. Body 级细粒度策略守卫（位于 express.json() 之后，路由入口首位） ──────
+
+const STANDARD_SAFE_PERMISSION_MODES = new Set([undefined, null, '', 'default', 'plan']);
+
+/** 检查 POST /api/chat、/chat/queue、/chat/queue/promote、/chat/steer 的 permissionMode 提权。 */
+export function checkChatScopeBody(req, res) {
+  if (!isManagedTunnelReq(req)) return true;
+  const mt = getActiveManagedTunnel();
+  if (!mt) return true;
+  if (mt.accessProfile === 'readonly-approve') {
+    res.setHeader('Cache-Control', 'no-store');
+    recordAuditEvent({ event: 'scope_restricted', source: 'tunnel', req, detail: `${req.method} ${req.normalizedPath || req.originalUrl}` });
+    res.status(403).json({
+      ok: false,
+      code: 'TUNNEL_SCOPE_RESTRICTED',
+      error: '当前公网访问模式（只读观摩 + 审批）不允许发送对话消息',
+    });
+    return false;
+  }
+  if (mt.accessProfile === 'standard') {
+    const pm = req.body?.permissionMode;
+    if (!STANDARD_SAFE_PERMISSION_MODES.has(pm)) {
+      res.setHeader('Cache-Control', 'no-store');
+      recordAuditEvent({
+        event: 'scope_restricted',
+        source: 'tunnel',
+        req,
+        detail: `禁止在 standard 模式下指定放宽权限档位 permissionMode=${String(pm).slice(0, 32)}`,
+      });
+      res.status(403).json({
+        ok: false,
+        code: 'TUNNEL_SCOPE_RESTRICTED',
+        error: '当前公网访问模式（standard）禁止放宽会话权限档位',
+      });
+      return false;
+    }
+  }
+  return true;
+}
+
+function hasNonEmptyUpdatedPermissions(val) {
+  if (val === undefined || val === null) return false;
+  if (Array.isArray(val)) return val.length > 0;
+  if (typeof val === 'object') return Object.keys(val).length > 0;
+  if (typeof val === 'string') return val.trim().length > 0;
+  return Boolean(val);
+}
+
+/** 检查 POST /api/permissions/respond/:id 的审批持久化规则写入。 */
+export function checkPermissionRespondScopeBody(req, res) {
+  if (!isManagedTunnelReq(req)) return true;
+  const mt = getActiveManagedTunnel();
+  if (!mt) return true;
+  const body = req.body || {};
+  if (mt.accessProfile === 'standard') {
+    const blocked = body.always === true
+      || body.authorizeDir === 'permanent'
+      || hasNonEmptyUpdatedPermissions(body.updatedPermissions);
+    if (blocked) {
+      res.setHeader('Cache-Control', 'no-store');
+      recordAuditEvent({
+        event: 'scope_restricted',
+        source: 'tunnel',
+        req,
+        detail: '禁止在 standard 模式下经公网写入永久审批规则',
+      });
+      res.status(403).json({
+        ok: false,
+        code: 'TUNNEL_SCOPE_RESTRICTED',
+        error: '当前公网访问模式（standard）仅允许单次审批，禁止持久化写入权限规则',
+      });
+      return false;
+    }
+  } else if (mt.accessProfile === 'readonly-approve') {
+    const hasAuthDir = body.authorizeDir !== undefined && body.authorizeDir !== null && body.authorizeDir !== '';
+    const blocked = body.always === true || hasAuthDir || hasNonEmptyUpdatedPermissions(body.updatedPermissions);
+    if (blocked) {
+      res.setHeader('Cache-Control', 'no-store');
+      recordAuditEvent({
+        event: 'scope_restricted',
+        source: 'tunnel',
+        req,
+        detail: '禁止在 readonly-approve 模式下持久化审批或扩展目录授权',
+      });
+      res.status(403).json({
+        ok: false,
+        code: 'TUNNEL_SCOPE_RESTRICTED',
+        error: '当前公网访问模式（只读观摩 + 审批）仅允许单次放行/拒绝，禁止持久化规则或授权目录',
+      });
+      return false;
+    }
+  }
+  return true;
+}
+
+// ── 4. 应用级 Express 中间件 ─────────────────────────────────────────────────
+
+/** 挂载在所有门禁最前：强制校验原始 request-target 并写入 req.normalizedPath。 */
+export function pathNormalizationMiddleware(req, res, next) {
+  const rawTarget = typeof req.originalUrl === 'string' ? req.originalUrl : req.url;
+  const parsed = normalizeRequestPath(rawTarget);
+  if (!parsed.ok) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(400).json({ ok: false, code: parsed.code, error: parsed.error });
+  }
+  req.normalizedPath = parsed.normPath;
+  return next();
+}
+
+/** 挂载在 authMiddleware 之后：执行绝对 LOCAL_ONLY、公网终端隔离与动态托管分级策略。 */
+export function localOnlyAndScopeGateMiddleware(req, res, next) {
+  if (isLocalReq(req)) return next();
+
+  const normPath = req.normalizedPath || normalizeRequestPath(req.originalUrl || req.url).normPath || '/';
+  const source = isAnyTunnelReq(req) ? 'tunnel' : 'lan';
+
+  if (isAbsoluteLocalOnlyEndpoint(req.method, normPath)) {
+    res.setHeader('Cache-Control', 'no-store');
+    recordAuditEvent({
+      event: 'local_only_blocked',
+      source,
+      req,
+      detail: `${req.method} ${normPath}`,
+    });
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '该功能仅限电脑本机操作，远程访问已拦截',
+    });
+  }
+
+  if (isAnyTunnelReq(req) && matchPrefix(normPath, '/api/terminal')) {
+    res.setHeader('Cache-Control', 'no-store');
+    recordAuditEvent({
+      event: 'local_only_blocked',
+      source: 'tunnel',
+      req,
+      detail: `${req.method} ${normPath}`,
+    });
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '公网隧道访问不支持内置终端，仅限电脑本机使用',
+    });
+  }
+
+  if (isManagedTunnelReq(req)) {
+    const mt = getActiveManagedTunnel();
+    const verdict = evaluateManagedTunnelPolicy(mt?.accessProfile || 'lan-parity', req.method, normPath);
+    if (!verdict.allowed) {
+      res.setHeader('Cache-Control', 'no-store');
+      recordAuditEvent({
+        event: 'scope_restricted',
+        source: 'tunnel',
+        req,
+        detail: `${req.method} ${normPath} (${mt?.accessProfile || 'unknown'})`,
+      });
+      return res.status(403).json({
+        ok: false,
+        code: verdict.code,
+        error: verdict.error,
+      });
+    }
+  }
+
+  return next();
+}
+
+// ── 5. 四大敏感目录整目录隔离（非本机直访拦截 + 列/搜剪枝） ──────────────────
+
+export const REMOTE_SENSITIVE_HOME_DIRS = Object.freeze(['.claude-gui', '.ssh', '.gnupg', '.aws']);
+const REMOTE_SENSITIVE_HOME_DIR_SET = new Set(REMOTE_SENSITIVE_HOME_DIRS);
+
+function expandMacAliases(p, platform) {
+  if (!p) return [];
+  const out = [p];
+  if (platform !== 'darwin') return out;
+  const low = p.toLowerCase();
+  if (low === '/private/var' || low.startsWith('/private/var/')) out.push(p.slice('/private'.length));
+  else if (low === '/var' || low.startsWith('/var/')) out.push(`/private${p}`);
+  else if (low === '/private/tmp' || low.startsWith('/private/tmp/')) out.push(p.slice('/private'.length));
+  else if (low === '/tmp' || low.startsWith('/tmp/')) out.push(`/private${p}`);
+  return out;
+}
+
+function normalizeForSensitiveMatch(rawPath, platform) {
+  if (typeof rawPath !== 'string' || !rawPath) return '';
+  const stripped = stripLocalWinLongPrefix(rawPath).path;
+  const clean = platform === 'win32' ? stripWin32LongPrefix(stripped) : stripped;
+  const pMod = platform === 'win32' ? path.win32 : path.posix;
+  const resolved = pMod.resolve(clean).replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+  const segs = resolved.split('/').map((seg, i) => {
+    if (seg === '' || seg === '.' || seg === '..' || (i === 0 && /^[A-Za-z]:$/.test(seg))) return seg;
+    return platform === 'win32' ? seg.replace(/[. ]+$/g, '') : seg;
+  });
+  const joined = segs.join('/') || '/';
+  return platform === 'linux' ? joined : joined.toLowerCase();
+}
+
+function matchSensitiveAgainstHomeRoots(candidateNorm, homeRootsNorm, platform) {
+  if (!candidateNorm) return false;
+  const candAliases = expandMacAliases(candidateNorm, platform);
+  for (const cand of candAliases) {
+    for (const root of homeRootsNorm) {
+      const prefix = root.endsWith('/') ? root : `${root}/`;
+      if (!cand.startsWith(prefix)) continue;
+      const rel = cand.slice(prefix.length);
+      if (!rel) continue;
+      const firstSeg = rel.split('/')[0].toLowerCase();
+      if (REMOTE_SENSITIVE_HOME_DIR_SET.has(firstSeg)) return true;
+    }
+  }
+  return false;
+}
+
+async function resolveBestEffortPath(rawPath, {
+  platform = process.platform,
+  realpathFn = realpathNative,
+  timeoutMs = PATH_GATE_TIMEOUT_MS,
+} = {}) {
+  const pMod = platform === 'win32' ? path.win32 : path.posix;
+  const deadline = Date.now() + Math.max(1, timeoutMs);
+  const base = platform === 'win32' ? stripWin32LongPrefix(stripLocalWinLongPrefix(rawPath).path) : rawPath;
+  let cur = pMod.resolve(base);
+  const tail = [];
+  for (;;) {
+    const rem = deadline - Date.now();
+    if (rem <= 0) return REALPATH_TIMED_OUT;
+    const res = await realpathWithinLimit(realpathFn, cur, rem);
+    if (res === REALPATH_TIMED_OUT) return REALPATH_TIMED_OUT;
+    if (typeof res === 'string' && res) {
+      const realBase = platform === 'win32' ? stripWin32LongPrefix(res) : res;
+      return tail.length ? pMod.join(realBase, ...tail.reverse()) : realBase;
+    }
+    const parent = pMod.dirname(cur);
+    if (parent === cur) return base;
+    tail.push(cur.slice(parent.length).replace(/^[/\\]+/, ''));
+    cur = parent;
+  }
+}
+
+/**
+ * 判断目标路径（含不存在路径的最近已存在真实父目录、软链与大小写别名）是否落入
+ * ~/.claude-gui/、~/.ssh/、~/.gnupg/、~/.aws/ 四个敏感目录子树。
+ * 超时按 Fail-Closed 返回 true。
+ */
+export async function isRemoteSensitiveHomePath(rawPath, resolvedPath = null, {
+  home = os.homedir(),
+  platform = process.platform,
+  realpathFn = realpathNative,
+  timeoutMs = PATH_GATE_TIMEOUT_MS,
+} = {}) {
+  const candidates = [];
+  if (typeof rawPath === 'string' && rawPath) candidates.push(rawPath);
+  if (typeof resolvedPath === 'string' && resolvedPath && resolvedPath !== rawPath) candidates.push(resolvedPath);
+  if (candidates.length === 0) return false;
+
+  const homeRoots = [];
+  const pushHomeRoot = (h) => {
+    const n = normalizeForSensitiveMatch(h, platform);
+    if (!n) return;
+    for (const a of expandMacAliases(n, platform)) {
+      if (a && !homeRoots.includes(a)) homeRoots.push(a);
+    }
+  };
+  pushHomeRoot(home);
+  const homeReal = await realpathWithinLimit(realpathFn, home, timeoutMs);
+  if (homeReal === REALPATH_TIMED_OUT) return true;
+  if (typeof homeReal === 'string' && homeReal) pushHomeRoot(homeReal);
+
+  for (const cand of candidates) {
+    const lexNorm = normalizeForSensitiveMatch(cand, platform);
+    if (matchSensitiveAgainstHomeRoots(lexNorm, homeRoots, platform)) return true;
+
+    const bestReal = await resolveBestEffortPath(cand, { platform, realpathFn, timeoutMs });
+    if (bestReal === REALPATH_TIMED_OUT) return true;
+    if (typeof bestReal === 'string' && bestReal) {
+      const realNorm = normalizeForSensitiveMatch(bestReal, platform);
+      if (matchSensitiveAgainstHomeRoots(realNorm, homeRoots, platform)) return true;
+    }
+  }
+  return false;
+}
+
+/** 同步词法快速判定（用于无需 I/O 的热路径或预剪枝，后续对软链再配合 isRemoteSensitiveHomePath）。 */
+export function isRemoteSensitiveHomePathLexical(rawPath, { home = os.homedir(), homeReal = null, platform = process.platform } = {}) {
+  if (typeof rawPath !== 'string' || !rawPath) return false;
+  const homeRoots = [];
+  const pushHomeRoot = (h) => {
+    const n = normalizeForSensitiveMatch(h, platform);
+    if (!n) return;
+    for (const a of expandMacAliases(n, platform)) {
+      if (a && !homeRoots.includes(a)) homeRoots.push(a);
+    }
+  };
+  pushHomeRoot(home);
+  if (homeReal) pushHomeRoot(homeReal);
+  const lexNorm = normalizeForSensitiveMatch(rawPath, platform);
+  return matchSensitiveAgainstHomeRoots(lexNorm, homeRoots, platform);
+}
+
+/** 统一输出非本机访问敏感目录的 403 LOCAL_ONLY 响应并写审计。 */
+export function sendSensitiveLocalOnly(req, res, detail = '敏感目录访问拦截') {
+  res.setHeader('Cache-Control', 'no-store');
+  recordAuditEvent({
+    event: 'local_only_blocked',
+    source: isAnyTunnelReq(req) ? 'tunnel' : 'lan',
+    req,
+    detail,
+  });
+  return res.status(403).json({
+    ok: false,
+    code: 'LOCAL_ONLY',
+    error: '敏感配置与密钥目录仅限电脑本机访问',
+  });
+}

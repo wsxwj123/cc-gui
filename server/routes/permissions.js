@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { randomUUID } from 'node:crypto';
 import { broadcast } from '../broadcast.js';
 import { isLocalReq } from '../services/auth.js';
+import { checkPermissionRespondScopeBody } from '../services/local-only-gate.js';
 import { isNarrowConfirmCommand } from '../utils/perm-shared.js';
 import { getAutoDenialSessionGen, normalizeSessionKey } from '../services/auto-denial.js';
 
@@ -375,6 +376,7 @@ router.post('/permissions/request', (req, res) => {
  * authorizeDir='session'|'permanent':越界卡"授权此目录" → addDirectories。
  */
 router.post('/permissions/respond/:id', async (req, res) => {
+  if (!checkPermissionRespondScopeBody(req, res)) return;
   const id = req.params.id;
   const slot = pending.get(id);
   // Already-resolved (or never-existed) slot: a permission decision is idempotent

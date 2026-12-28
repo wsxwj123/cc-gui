@@ -10,6 +10,7 @@ import { lstat, mkdir, open, realpath as realpathPromise, stat } from 'node:fs/p
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { isAuthorized, isLocalReq } from '../services/auth.js';
+import { isRemoteSensitiveHomePath, sendSensitiveLocalOnly } from '../services/local-only-gate.js';
 import {
   ArtifactServiceError,
   ensureHomeRealCached,
@@ -278,6 +279,9 @@ export function createArtifactsRouter({
         if (!rawTp || ILLEGAL_PATH_CTRL_RE.test(rawTp)) {
           return res.status(400).json({ ok: false, code: 'ARTIFACT_EXPORT_INVALID_PARAM', error: '目标路径包含非法字符' });
         }
+        if (!isLocalReq(req) && await isRemoteSensitiveHomePath(rawTp, null, { home })) {
+          return sendSensitiveLocalOnly(req, res, 'POST /api/artifacts/export (sensitive dir)');
+        }
         const stripped = stripLocalWinLongPrefix(rawTp);
         if (stripped.isUnsafeNetworkOrDevice) {
           return res.status(403).json({ ok: false, code: 'ARTIFACT_EXPORT_FORBIDDEN', error: '禁止导出到网络共享或设备路径' });
@@ -384,8 +388,11 @@ export function createArtifactsRouter({
         finalRealTarget = join(dirOutcome.real, finalBase);
       }
 
-      // 局域网请求统一强制锁定在 $HOME 真实路径内（同时覆盖显式 targetPath 与 ~/Downloads 本身为软链逃逸）
+      // 局域网/公网请求统一强制锁定在 $HOME 真实路径内，并拦截四大敏感目录（403 LOCAL_ONLY）
       if (!isLocalReq(req)) {
+        if (await isRemoteSensitiveHomePath(finalTarget, finalRealTarget, { home })) {
+          return sendSensitiveLocalOnly(req, res, 'POST /api/artifacts/export (sensitive dir)');
+        }
         const homeOutcome = await realpathOutcome(home, {
           timeoutMs: realpathTimeoutMs,
           realpathOf,

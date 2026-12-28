@@ -62,6 +62,8 @@ const BINARY_SNIFF_BYTES = 4096;
 // 与 server/routes/files.js 的 PROTECTED_WRITE_RELPATHS 保持同源（7 份核心凭据配置，POSIX 相对路径小写口径）
 export const PROTECTED_HOME_RELPATHS = Object.freeze([
   '.claude-gui/network.json',
+  '.claude-gui/tunnel-config.json',
+  '.claude-gui/remote-hosts.json',
   '.claude-gui/custom-providers.json',
   '.claude-gui/image-providers.json',
   '.claude-gui/gemini-thought-sigs.json',

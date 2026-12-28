@@ -52,6 +52,7 @@ export { evaluateInternalTurnGuard };
 import { broadcast, clients, broadcastSessionFileChange } from '../broadcast.js';
 import { watchNewSessionFile } from '../utils/new-session-file-watch.js';
 import { isLocalReq } from '../services/auth.js';
+import { checkChatScopeBody } from '../services/local-only-gate.js';
 import { SERVER_EPOCH } from '../utils/server-epoch.js';
 import { recordDraftSessionBinding } from '../services/draft-session-bindings.js';
 import { cliSupportsSnapshotFlag, snapshotFlagOn, primeHelpCache } from '../utils/prompt-cache-env.js';
@@ -3786,6 +3787,7 @@ function releaseSendOpLock(req) {
 
 // POST /api/chat 的路由包装(r151c 起抽成命名函数:HTTP 与 startInternalTurn 共用同一个包装)。
 async function chatRoute(req, res) {
+  if (!req?.[INTERNAL_TURN] && !checkChatScopeBody(req, res)) return;
   // 带 clientTurnId 的请求先过锁再进主流程(见 withTurnLock);不带 clientTurnId 的老请求
   // (GUI 现状 / bot)直接进,不吃任何新语义。
   const turnId = typeof req.body?.clientTurnId === 'string' && CLIENT_TURN_RE.test(req.body.clientTurnId)
@@ -7132,6 +7134,7 @@ function canPrecheckEffortForSteer(procs, request) {
 }
 
 export async function handleSteerPost(req, res, procs = activeProcesses) {
+  if (!checkChatScopeBody(req, res)) return;
   try {
     const request = validateSteerRequest(req.body);
     if (!request) {
@@ -7196,9 +7199,15 @@ const queueHandlers = createQueueHandlers({
   // r237-2:排队交付与并入推入前热切思考强度(与 /api/chat/steer 同口径)。
   applyEffort: (sessionId, effort) => applyEffortForBusySlot(activeProcesses, sessionId, effort),
 });
-router.post('/chat/queue', (req, res) => queueHandlers.queue(req, res));
+router.post('/chat/queue', (req, res) => {
+  if (!checkChatScopeBody(req, res)) return;
+  return queueHandlers.queue(req, res);
+});
 router.post('/chat/queue/withdraw', (req, res) => queueHandlers.withdraw(req, res));
-router.post('/chat/queue/promote', (req, res) => queueHandlers.promote(req, res));
+router.post('/chat/queue/promote', (req, res) => {
+  if (!checkChatScopeBody(req, res)) return;
+  return queueHandlers.promote(req, res);
+});
 router.post('/chat/queue/status', (req, res) => queueHandlers.status(req, res));
 
 // r223(接口 3.5):退出流程第 ① 步的依赖,server/index.js 登记 releaseQueuedForShutdown(chat-queue.js)时传入。
