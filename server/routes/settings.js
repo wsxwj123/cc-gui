@@ -9,7 +9,7 @@ import path, { join, isAbsolute, dirname } from 'path';
 import { homedir } from 'os';
 import { randomUUID } from 'crypto';
 import { computeProviderFingerprint, normalizeProviderBase } from '../utils/provider-env.js';
-import { checkWorkspacePath, checkFileInsideDir, isPathInside, resolveProjectDirName } from '../utils/safe-path.js';
+import { checkWorkspacePath, checkFileInsideDir, isPathInside, resolveProjectDirName, statWithin } from '../utils/safe-path.js';
 import { parseAvatar, sanitizeAvatar, AVATAR_FILE_RE } from '../utils/avatar.js';
 import { createConnection } from 'node:net';
 import { startOpenAIProxy, setOpenAIUpstream, getProxyPort, resolveConfiguredOpenAIProxyPort } from '../services/openai-proxy.js';
@@ -1551,6 +1551,105 @@ export async function probeGitState(dir) {
   return classifyGitProbe({ headErr, insideErr });
 }
 
+function expandProjectInputPath(rawPath) {
+  const trimmed = typeof rawPath === 'string' ? rawPath.trim() : '';
+  if (!trimmed) return { ok: false, error: '工作区路径不能为空' };
+  const absPath = trimmed === '~'
+    ? homedir()
+    : /^~[/\\]/.test(trimmed)
+      ? join(homedir(), trimmed.slice(2))
+      : trimmed;
+  // isAbsolute is platform-aware: accepts /unix and C:\windows paths alike.
+  if (!isAbsolute(absPath)) {
+    return { ok: false, error: '工作区路径必须是绝对路径或 ~/ 开头' };
+  }
+  const root = path.parse(absPath).root;
+  const clean = absPath === root ? absPath : (absPath.replace(/[/\\]+$/, '') || root || absPath);
+  return { ok: true, clean };
+}
+
+async function readdirWithin(dir, timeoutMs = 3000) {
+  let timer;
+  const timedOutToken = Symbol('readdir-timed-out');
+  const pending = Promise.resolve().then(() => readdir(dir));
+  // 吞掉超时后的滞后 reject，防止 unhandledRejection
+  pending.catch(() => {});
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(timedOutToken), timeoutMs);
+  });
+  try {
+    const result = await Promise.race([
+      pending.then((entries) => ({ entries }), (error) => ({ error })),
+      timeoutPromise,
+    ]);
+    if (result === timedOutToken) return { timedOut: true };
+    return result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * r329c: 只读探测目标工作区目录状态（新建/空目录默认勾选初始化 Git；已有非空或已在 Git 仓库内默认不勾选）。
+ * 采用 statWithin 与限时 readdir，防止失效网络挂载盘阻塞事件循环。
+ */
+router.get('/projects/probe-dir', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const rawPath = typeof req.query?.path === 'string' ? req.query.path : '';
+    const expanded = expandProjectInputPath(rawPath);
+    if (!expanded.ok) {
+      return res.status(400).json({ error: expanded.error });
+    }
+    const clean = expanded.clean;
+    const st = await statWithin(clean, { timeoutMs: 3000 });
+    if (st.timedOut) {
+      return res.status(504).json({ error: '探测目录超时，请稍后重试' });
+    }
+    if (st.error) {
+      if (st.error.code === 'ENOENT') {
+        return res.json({
+          exists: false,
+          isEmpty: true,
+          isGitRepo: false,
+          defaultInitGit: true,
+        });
+      }
+      if (st.error.code === 'ENOTDIR') {
+        return res.status(400).json({ error: '路径不是目录' });
+      }
+      const status = st.error.code === 'EACCES' || st.error.code === 'EPERM' ? 403 : 400;
+      return res.status(status).json({ error: st.error.message || '无法访问该路径' });
+    }
+    if (!st.stat?.isDirectory()) {
+      return res.status(400).json({ error: '路径不是目录' });
+    }
+
+    const rd = await readdirWithin(clean, 3000);
+    if (rd.timedOut) {
+      return res.status(504).json({ error: '读取目录内容超时，请稍后重试' });
+    }
+    if (rd.error) {
+      const status = rd.error.code === 'EACCES' || rd.error.code === 'EPERM' ? 403 : 500;
+      return res.status(status).json({ error: rd.error.message || '读取目录内容失败' });
+    }
+
+    const isEmpty = rd.entries.length === 0;
+    const gitProbe = await probeGitState(clean);
+    const isGitRepo = gitProbe.gitState === 'ok' || gitProbe.gitState === 'repoNoCommit';
+    const defaultInitGit = !isGitRepo && isEmpty;
+    return res.json({
+      exists: true,
+      isEmpty,
+      isGitRepo,
+      gitState: gitProbe.gitState,
+      defaultInitGit,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 // PUT /api/settings — update settings.
 // SPECIAL KEY: `_addProject` is NOT a real settings field; it's a request to
 // register a new project root by creating its hashed dir under
@@ -1564,26 +1663,25 @@ router.put('/settings', async (req, res) => {
     const body = { ...(req.body || {}) };
     const addPath = typeof body._addProject === 'string' ? body._addProject.trim() : null;
     const createDir = body._createDir === true;
+    const initGit = body._initGit === true;
     const replace = body._replace === true;
     delete body._addProject;
     delete body._createDir;
+    delete body._initGit;
     delete body._replace;
 
     let addedHash = null;
     let addedPath = null;
     let noGitHead = false;
     let gitProbe = { gitState: 'ok' };
+    let gitInitialized = false;
+    let gitInitError = null;
     if (addPath) {
-      const absPath = addPath === '~'
-        ? homedir()
-        : /^~[/\\]/.test(addPath)
-          ? join(homedir(), addPath.slice(2))
-          : addPath;
-      // isAbsolute is platform-aware: accepts /unix and C:\windows paths alike.
-      if (!isAbsolute(absPath)) {
-        return res.status(400).json({ error: '工作区路径必须是绝对路径或 ~/ 开头' });
+      const expanded = expandProjectInputPath(addPath);
+      if (!expanded.ok) {
+        return res.status(400).json({ error: expanded.error });
       }
-      const clean = absPath.replace(/[/\\]+$/, '') || absPath;
+      const clean = expanded.clean;
       // If the target folder doesn't exist, don't silently register a phantom.
       // First call: tell the client (needsCreate) so it can ask the user. Second
       // call (createDir=true): actually create the real folder, then register.
@@ -1608,7 +1706,22 @@ router.put('/settings', async (req, res) => {
       addedHash = resolvedDir.name;
       // A6:导入时探测 git 状态(三态见 classifyGitProbe),只作标记随响应返回,不阻断
       // 导入(链路里既有的 rev-parse 检测都在使用时:worktree/git/checkpoints)。
-      gitProbe = await probeGitState(clean);
+      gitProbe = await probeGitState(addedPath);
+      // r329c: 仅当显式勾选 _initGit 且确认不在任何 Git 仓库内（notRepo）时执行 `git init`；
+      // 已有仓库（ok / repoNoCommit）或探测异常（gitCheckFailed）绝不触碰。
+      if (initGit && gitProbe.gitState === 'notRepo') {
+        try {
+          await execFileP('git', ['init'], {
+            cwd: addedPath,
+            timeout: 8000,
+            windowsHide: true,
+          });
+          gitInitialized = true;
+          gitProbe = await probeGitState(addedPath);
+        } catch (err) {
+          gitInitError = String(err?.stderr || err?.message || 'git init 失败').trim().slice(0, 200);
+        }
+      }
       // 兼容旧前端 bundle(打包版前端与服务端可能不同版):noGitHead 语义不变。
       noGitHead = gitProbe.gitState !== 'ok';
       const projectDir = join(PROJECTS_DIR, addedHash);
@@ -1682,7 +1795,20 @@ router.put('/settings', async (req, res) => {
       }
       await atomicWriteJson(settingsPath, updated);
       refreshSettingsEnvSecrets(updated);
-      return { status: 200, body: { ...updated, ...(addedHash ? { addedHash, addedPath, noGitHead, ...gitProbe } : {}) } };
+      return {
+        status: 200,
+        body: {
+          ...updated,
+          ...(addedHash ? {
+            addedHash,
+            addedPath,
+            noGitHead,
+            ...gitProbe,
+            ...(gitInitialized ? { gitInitialized: true } : {}),
+            ...(gitInitError ? { gitInitError } : {}),
+          } : {}),
+        },
+      };
     });
     res.status(writeRes.status).json(writeRes.body);
   } catch (err) {

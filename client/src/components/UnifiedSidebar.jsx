@@ -1614,8 +1614,85 @@ export function UnifiedSidebar() {
   // ── 添加项目(系统选择器/路径弹窗/cgui:add-project,原 ProjectList 逻辑原样)────
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [addPathInput, setAddPathInput] = useState('');
+  const [addInitGit, setAddInitGit] = useState(false);
+  const [addDirProbe, setAddDirProbe] = useState(null);
+  const [addDirProbing, setAddDirProbing] = useState(false);
   const [addError, setAddError] = useState('');
   const [addingProject, setAddingProject] = useState(false);
+  const addDialogMountedRef = useRef(true);
+  const probeSeqRef = useRef(0);
+  const probeTimerRef = useRef(null);
+  const userTouchedInitGitRef = useRef(false);
+
+  const fetchProjectDirProbe = useCallback(async (rawPath) => {
+    const trimmed = String(rawPath || '').trim();
+    if (!trimmed) return null;
+    try {
+      const r = await fetch(`/api/projects/probe-dir?path=${encodeURIComponent(trimmed)}`, { cache: 'no-store' });
+      if (!r.ok) return null;
+      const d = await r.json().catch(() => null);
+      return d && typeof d === 'object' ? d : null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    addDialogMountedRef.current = true;
+    return () => {
+      addDialogMountedRef.current = false;
+      if (probeTimerRef.current) {
+        clearTimeout(probeTimerRef.current);
+        probeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // 弹窗关闭时重置目录探测与勾选状态；输入路径变化时防抖探测目录决定是否默认勾选初始化 Git
+  useEffect(() => {
+    if (!addDialogOpen) {
+      if (probeTimerRef.current) {
+        clearTimeout(probeTimerRef.current);
+        probeTimerRef.current = null;
+      }
+      probeSeqRef.current += 1;
+      userTouchedInitGitRef.current = false;
+      setAddInitGit(false);
+      setAddDirProbe(null);
+      setAddDirProbing(false);
+      return;
+    }
+    if (probeTimerRef.current) {
+      clearTimeout(probeTimerRef.current);
+      probeTimerRef.current = null;
+    }
+    const trimmed = addPathInput.trim();
+    const seq = ++probeSeqRef.current;
+    if (!trimmed) {
+      setAddDirProbe(null);
+      setAddDirProbing(false);
+      if (!userTouchedInitGitRef.current) setAddInitGit(false);
+      return;
+    }
+    setAddDirProbing(true);
+    probeTimerRef.current = setTimeout(async () => {
+      probeTimerRef.current = null;
+      const info = await fetchProjectDirProbe(trimmed);
+      if (!addDialogMountedRef.current || seq !== probeSeqRef.current) return;
+      setAddDirProbing(false);
+      setAddDirProbe(info ? { ...info, path: trimmed } : null);
+      if (!userTouchedInitGitRef.current) {
+        setAddInitGit(Boolean(info?.defaultInitGit));
+      }
+    }, 180);
+    return () => {
+      if (probeTimerRef.current) {
+        clearTimeout(probeTimerRef.current);
+        probeTimerRef.current = null;
+      }
+    };
+  }, [addDialogOpen, addPathInput, fetchProjectDirProbe]);
+
   // r147 K4:路径弹窗的 Esc 只关弹窗(同「取消」按钮)。挂 window 捕获、stopPropagation(同 ChatSearch
   // 等浮层):不拦的话焦点在输入框里按 Esc 会冒到 window 上的会话级监听 —— 生成中一击停掉整轮,
   // 弹窗反倒还开着。组字中的 Esc 是取消候选词;确认框开着时这一击归确认框。
@@ -1632,7 +1709,7 @@ export function UnifiedSidebar() {
     return () => window.removeEventListener('keydown', onEsc, true);
   }, [addDialogOpen]);
   const isMobileLayout = typeof window !== 'undefined' && window.innerWidth < 768;
-  const registerProjectPath = async (rawPath) => {
+  const registerProjectPath = async (rawPath, opts = {}) => {
     const path = String(rawPath || '').trim();
     if (!path) return;
     // r249a:未信任的文件夹先确认;取消则不添加
@@ -1640,9 +1717,15 @@ export function UnifiedSidebar() {
     setAddingProject(true);
     setAddError('');
     try {
+      let effectiveInitGit = Boolean(opts.initGit);
+      // 若通过弹窗提交时防抖探测尚未落定且用户未手动改过勾选，即时探测一次以免丢失默认策略
+      if (opts.resolveInitGitIfPending && !opts.userTouchedInitGit && opts.probedPath !== path) {
+        const latestProbe = await fetchProjectDirProbe(path);
+        if (latestProbe) effectiveInitGit = Boolean(latestProbe.defaultInitGit);
+      }
       let r = await fetch('/api/settings', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ _addProject: path }),
+        body: JSON.stringify({ _addProject: path, _initGit: effectiveInitGit }),
       });
       let data = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
@@ -1651,7 +1734,7 @@ export function UnifiedSidebar() {
         if (!ok) { setAddDialogOpen(false); setAddPathInput(''); return; }
         r = await fetch('/api/settings', {
           method: 'PUT', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ _addProject: path, _createDir: true }),
+          body: JSON.stringify({ _addProject: path, _createDir: true, _initGit: effectiveInitGit }),
         });
         data = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
@@ -1693,7 +1776,7 @@ export function UnifiedSidebar() {
         localStorage.setItem('cgui-picker-last-start', parent);
       } catch {}
       const gitState = data.gitState || (data.noGitHead ? 'legacy' : 'ok');
-      if (gitState !== 'ok') {
+      if (data.gitInitError || gitState !== 'ok') {
         if (gitState === 'repoNoCommit') importGitState.set(clean, gitState);
         const reasonText = {
           gitMissing: '未检测到 git',
@@ -1706,13 +1789,15 @@ export function UnifiedSidebar() {
           session: null,
           title: '已添加工作区',
           suffix: '提示',
-          summary: gitState === 'repoNoCommit'
-            ? '该目录所在的 git 仓库还没有任何提交。worktree 与回滚基线需要至少一个提交，侧栏横幅提供「创建基线提交」。'
-            : gitState === 'notRepo'
-              ? '该文件夹不是 git 仓库。worktree 与回滚基线不可用，侧栏横幅提供「立即初始化」。'
-              : gitState === 'legacy'
-                ? '该文件夹不是 git 仓库或没有提交，worktree 与回滚基线不可用，详见侧栏横幅。'
-                : `git 检查未能完成（${reasonText}），未能判断该文件夹是否为 git 仓库。导入不受影响。`,
+          summary: data.gitInitError
+            ? `初始化 Git 仓库失败（${data.gitInitError}），工作区已正常添加。`
+            : gitState === 'repoNoCommit'
+              ? '该目录所在的 git 仓库还没有任何提交。worktree 与回滚基线需要至少一个提交，侧栏横幅提供「创建基线提交」。'
+              : gitState === 'notRepo'
+                ? '该文件夹不是 git 仓库。worktree 与回滚基线不可用，侧栏横幅提供「立即初始化」。'
+                : gitState === 'legacy'
+                  ? '该文件夹不是 git 仓库或没有提交，worktree 与回滚基线不可用，详见侧栏横幅。'
+                  : `git 检查未能完成（${reasonText}），未能判断该文件夹是否为 git 仓库。导入不受影响。`,
           ts: Date.now(),
         });
       }
@@ -1744,7 +1829,8 @@ export function UnifiedSidebar() {
       setAddDialogOpen(true);
       return;
     }
-    await registerProjectPath(path);
+    const probe = await fetchProjectDirProbe(path);
+    await registerProjectPath(path, { initGit: Boolean(probe?.defaultInitGit) });
   };
   const openAddProjectRef = useRef(openAddProject);
   openAddProjectRef.current = openAddProject;
@@ -2791,17 +2877,58 @@ export function UnifiedSidebar() {
               className="p-4"
               onSubmit={(e) => {
                 e.preventDefault();
-                registerProjectPath(addPathInput);
+                registerProjectPath(addPathInput, {
+                  initGit: addInitGit,
+                  userTouchedInitGit: userTouchedInitGitRef.current,
+                  probedPath: addDirProbe?.path || '',
+                  resolveInitGitIfPending: true,
+                });
               }}
             >
               <label className="block text-[0.8125rem] text-ink-muted font-body mb-2">工作区路径</label>
               <input
                 autoFocus
                 value={addPathInput}
-                onChange={(e) => { setAddPathInput(e.target.value); setAddError(''); }}
+                onChange={(e) => {
+                  const nextVal = e.target.value;
+                  if (nextVal.trim() !== addPathInput.trim()) {
+                    userTouchedInitGitRef.current = false;
+                  }
+                  setAddPathInput(nextVal);
+                  setAddError('');
+                }}
                 placeholder="~/Desktop/my-project"
                 className="w-full bg-canvas-warm border border-canvas-deep rounded-panel px-3 py-3 text-[1rem] text-ink font-body focus:outline-none focus:border-accent/50"
               />
+              <div className="mt-3">
+                <label className="inline-flex items-center gap-2 text-[0.8125rem] text-ink font-body cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    data-testid="add-project-init-git-checkbox"
+                    checked={addInitGit}
+                    disabled={addingProject}
+                    onChange={(e) => {
+                      userTouchedInitGitRef.current = true;
+                      setAddInitGit(e.target.checked);
+                    }}
+                    className="w-4 h-4 rounded border border-canvas-deep accent-accent cursor-pointer"
+                  />
+                  <span>同时初始化 Git 仓库</span>
+                </label>
+                <div className="mt-1 pl-6 text-[0.75rem] text-ink-muted font-body">
+                  {addDirProbing
+                    ? '正在检测目录状态…'
+                    : addDirProbe?.isGitRepo
+                      ? '该目录已是 Git 仓库，将保持原样不动'
+                      : addDirProbe && !addDirProbe.exists
+                        ? '目录不存在，新建后将默认勾选初始化 Git 仓库'
+                        : addDirProbe?.isEmpty
+                          ? '检测到空文件夹，默认勾选初始化 Git 仓库'
+                          : addDirProbe && addDirProbe.exists && !addDirProbe.isEmpty
+                            ? '检测到已有非空文件夹，默认不改动（可按需手动勾选）'
+                            : '新建或空文件夹默认勾选；已有非空文件夹默认不改动'}
+                </div>
+              </div>
               {addError && <div className="mt-2 text-[0.8125rem] text-error font-body">{addError}</div>}
               <div className="mt-4 flex justify-end gap-2">
                 <button type="button" onClick={() => setAddDialogOpen(false)} className="px-3 py-2 rounded-lg text-[0.8125rem] text-ink-muted hover:bg-canvas-warm">
