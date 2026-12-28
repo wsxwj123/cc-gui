@@ -300,7 +300,7 @@ function chatInputPropsEqual(prev, next) {
 }
 const NO_ATTACHMENTS = Object.freeze([]);
 
-export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, onAutoContinue = null }) {
+export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, onAutoContinue = null, coveredBySubagent = false }) {
   const [text, setText] = useState('');
   // 编辑重发态(#4):点击「重新编辑并发送」后进入。此时历史消息尚未被破坏,
   // 按 Esc 可整条取消(清空输入+通知上层撤销待回滚),给用户反悔余地。
@@ -617,19 +617,33 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   // value tracker so handleSend's text.trim() sees '' and silently no-ops.
   useEffect(() => {
     const onFill = (e) => {
-      const t = e?.detail?.text || '';
-      const fillAttach = Array.isArray(e?.detail?.attachments) ? e.detail.attachments : null;
+      const detail = e?.detail || {};
+      const t = detail.text || '';
+      const fillAttach = Array.isArray(detail.attachments) ? detail.attachments : null;
       if (!t && !fillAttach) return;
-      const targetKey = e?.detail?.targetKey;
+      const targetKey = detail.targetKey;
       if (targetKey && targetKey !== permKey) return;
+      const hasExpectedSession = Object.hasOwn(detail, 'expectedSessionId') && detail.expectedSessionId !== undefined;
+      const currentSid = sessionId ?? null;
+      if (hasExpectedSession && detail.expectedSessionId !== currentSid) {
+        detail.onHandled?.({ ok: false, reason: 'session-mismatch' });
+        return;
+      }
+      if (detail.requireEditable && (coveredBySubagent || disabled || rcLocked)) {
+        detail.onHandled?.({
+          ok: false,
+          reason: coveredBySubagent ? 'covered-by-subagent' : 'not-editable',
+        });
+        return;
+      }
       // append 模式(文件浏览器右键"添加到上下文"):在现有草稿末尾追加,不覆盖。
       // 纯附件回填(t 为空,如截图热键)不动文本框 —— 否则 setText('') 会清掉用户已写的草稿。
-      if (e?.detail?.append) setText((prev) => (prev && !/\s$/.test(prev) ? prev + ' ' : prev) + t);
+      if (detail.append) setText((prev) => (prev && !/\s$/.test(prev) ? prev + ' ' : prev) + t);
       else if (t) setText(t);
       // 编辑重发:恢复原附件为卡片(缩略图/文件名),可删除、可继续新增,不再是裸 @path 文本。
       // append 模式(如截图热键):在现有附件末尾追加,不覆盖用户已挂的图/文件(按 path 去重)。
       if (fillAttach) {
-        if (e?.detail?.appendAttachments) {
+        if (detail.appendAttachments) {
           setAttachments((prev) => {
             const seen = new Set(prev.map((a) => a.path));
             return [...prev, ...fillAttach.filter((a) => !seen.has(a.path))];
@@ -638,7 +652,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           setAttachments(fillAttach);
         }
       }
-      if (e?.detail?.editMode) setEditingResend(true);
+      if (detail.editMode) setEditingResend(true);
       const ta = textareaRef.current;
       if (ta) {
         // Visual flash so the user can't miss the fill.
@@ -648,10 +662,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         }, 1600);
         later(() => ta.focus(), 0);
       }
+      detail.onHandled?.({ ok: true, targetKey: permKey, sessionId: currentSid });
     };
     window.addEventListener('cgui:composer-fill', onFill);
     return () => window.removeEventListener('cgui:composer-fill', onFill);
-  }, [permKey]);
+  }, [permKey, sessionId, coveredBySubagent, disabled, rcLocked]);
 
   // 空闲态双击 Esc 清空输入框(对齐 CLI 的 "double tap esc to clear input")。判定和
   // 「清掉的文本」都在 SessionDetail 手里(它按 targetKey 定位窗格),这里只负责清;

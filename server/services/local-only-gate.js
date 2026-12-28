@@ -557,10 +557,13 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
       req,
       detail: `${req.method} ${normPath}`,
     });
+    const isWebPreview = matchPrefix(normPath, '/api/web-preview') || matchPrefix(literalPath, '/api/web-preview');
     return res.status(403).json({
       ok: false,
-      code: 'LOCAL_ONLY',
-      error: '该功能仅限电脑本机操作，远程访问已拦截',
+      code: isWebPreview ? 'PREVIEW_LOCAL_ONLY' : 'LOCAL_ONLY',
+      error: isWebPreview
+        ? '本地网页预览仅限电脑本机回环访问，远程或隧道访问已拦截'
+        : '该功能仅限电脑本机操作，远程访问已拦截',
     });
   }
 

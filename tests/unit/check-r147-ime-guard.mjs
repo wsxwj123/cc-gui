@@ -154,6 +154,8 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/SkillsPanel.jsx', what: '公网 Git URL 技能导入输入框(r332)', anchor: 'data-testid="skill-git-url-input"', action: 'handleStageGitUrl()' },
   { file: 'client/src/components/SkillsPanel.jsx', what: '单文件 .md 技能手输 ID 输入框(r332)', anchor: 'data-testid="skill-inline-md-id-input"', action: 'submitInlineMdId()' },
   { file: 'client/src/components/SkillSecurityAuditModal.jsx', what: '安全体检弹窗冲突另存新 ID 输入框(r332)', anchor: 'data-testid="skill-audit-rename-input"', action: 'handleCommit()' },
+  { file: 'client/src/components/WebPreviewPanel.jsx', what: '本地网页预览地址栏输入框(r331)', anchor: 'data-testid="web-preview-url-input"', action: 'submitUrlInput()' },
+  { file: 'client/src/components/WebPreviewPanel.jsx', what: '本地网页预览 1A 就地评论输入框(r331)', anchor: 'data-testid="web-preview-comment-input"', action: 'submitPopoverPrimary()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
@@ -180,6 +182,8 @@ const K5_LISTENERS = [
   { file: 'client/src/components/InlineCommentLayer.jsx', what: '文件与产物行内评论框 Esc 取消(r329b)', within: 'function InlineCommentComposer(', anchor: 'const onEsc = (e) =>', action: 'onCancelRef.current?.()' },
   { file: 'client/src/components/SkillSecurityAuditModal.jsx', what: '技能安全体检报告弹窗 Esc 关闭(r332)', anchor: 'const onEsc = (e) =>', action: 'handleCancelRef.current?.()' },
   { file: 'client/src/components/SkillPreviewModal.jsx', what: '内置精选中文技能预览弹窗 Esc 关闭(r332)', anchor: 'const onEsc = (e) =>', action: 'onCloseRef.current?.()' },
+  { file: 'client/src/components/WebPreviewPanel.jsx', what: '本地网页预览 1A 就地评论浮层 Esc 取消(r331)', within: 'export function WebPreviewPanel(', anchor: 'const onEsc = (e) =>', action: 'closePopoverRef.current?.()' },
+  { file: 'client/src/components/WebPreviewPanel.jsx', what: '本地网页预览地址栏 Esc 还原(r331)', within: 'export function WebPreviewPanel(', anchor: 'const onUrlEsc = (e) =>', action: 'setDraftUrl(' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
 for (const site of K5_LISTENERS) {

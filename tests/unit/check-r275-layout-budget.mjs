@@ -67,12 +67,13 @@ function makeMemoryStorage(initial = {}) {
   };
 }
 
-check('1. 15 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及快捷键完全一致', () => {
-  assert.equal(PANEL_MAP_ORDER.length, 15);
-  assert.equal(TOOL_PANEL_IDS.length, 14);
+check('1. 16 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及快捷键完全一致', () => {
+  assert.equal(PANEL_MAP_ORDER.length, 16);
+  assert.equal(TOOL_PANEL_IDS.length, 15);
   assert.ok(!TOOL_PANEL_IDS.includes('settings'), 'TOOL_PANEL_IDS 不得包含 settings');
   assert.ok(TOOL_PANEL_IDS.includes('automations'), 'TOOL_PANEL_IDS 须包含 automations');
   assert.ok(TOOL_PANEL_IDS.includes('artifacts'), 'TOOL_PANEL_IDS 须包含 artifacts');
+  assert.ok(TOOL_PANEL_IDS.includes('preview'), 'TOOL_PANEL_IDS 须包含 preview');
   assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'mcp', 'skills', 'market']);
 
   const appSrc = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
@@ -84,17 +85,19 @@ check('1. 15 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及
   const projectPanels = PANEL_MAP_ORDER.filter((id) => isProjectScopedPanel(id));
   const globalPanels = PANEL_MAP_ORDER.filter((id) => !isProjectScopedPanel(id));
   assert.deepEqual(projectPanels, ['files', 'term', 'changes', 'monitor', 'mcp', 'memory', 'artifacts']);
-  assert.deepEqual(globalPanels, ['agents', 'usage', 'processes', 'skills', 'image', 'market', 'automations', 'settings']);
+  assert.deepEqual(globalPanels, ['agents', 'usage', 'processes', 'skills', 'image', 'market', 'automations', 'preview', 'settings']);
 
   assert.equal(getDefaultPanelWidth('files'), 300);
   assert.equal(getDefaultPanelWidth('term'), 410);
   assert.equal(getDefaultPanelWidth('changes'), 430);
   assert.equal(getDefaultPanelWidth('automations'), 380);
   assert.equal(getDefaultPanelWidth('artifacts'), 460);
+  assert.equal(getDefaultPanelWidth('preview'), 460);
   assert.equal(getDefaultPanelWidth('settings'), 350);
   assert.equal(canExpandPanelToMain('term'), true);
   assert.equal(canExpandPanelToMain('changes'), true);
   assert.equal(canExpandPanelToMain('artifacts'), true);
+  assert.equal(canExpandPanelToMain('preview'), true);
   assert.equal(canExpandPanelToMain('files'), false);
   assert.equal(canExpandPanelToMain('automations'), false);
 
@@ -104,6 +107,7 @@ check('1. 15 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及
   assert.equal(formatPanelShortcut('memory', true), '');
   assert.equal(formatPanelShortcut('automations', true), '');
   assert.equal(formatPanelShortcut('artifacts', true), '');
+  assert.equal(formatPanelShortcut('preview', true), '');
   assert.equal(PANEL_META.market.shortLabel, '市场');
   assert.equal(PANEL_META.market.navLabel, '扩展市场');
   assert.equal(PANEL_META.automations.shortLabel, '自动化');
@@ -111,6 +115,9 @@ check('1. 15 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及
   assert.equal(PANEL_META.artifacts.shortLabel, '产物');
   assert.equal(PANEL_META.artifacts.navLabel, '会话产物');
   assert.equal(PANEL_META.artifacts.label, '会话产物（Artifacts）');
+  assert.equal(PANEL_META.preview.shortLabel, '预览');
+  assert.equal(PANEL_META.preview.navLabel, '网页预览');
+  assert.equal(PANEL_META.preview.label, '网页预览（本地开发服务）');
   assert.equal(PANEL_META.settings.shortLabel, '设置');
   assert.equal(PANEL_META.term.label, '内置终端');
   assert.equal(PANEL_META.term.shortLabel, '终端');
@@ -119,8 +126,8 @@ check('1. 15 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及
   }
 });
 
-check('2. 扩大主区与窄窗浮动/折叠严格互斥，且仅 term/changes/artifacts 允许扩大', () => {
-  for (const id of ['term', 'changes', 'artifacts']) {
+check('2. 扩大主区与窄窗浮动/折叠严格互斥，且仅 term/changes/artifacts/preview 允许扩大', () => {
+  for (const id of ['term', 'changes', 'artifacts', 'preview']) {
     const res = computeLayoutBudget({
       stageWidth: 720,
       rightOpen: true,
