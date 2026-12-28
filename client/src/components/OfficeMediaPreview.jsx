@@ -100,8 +100,11 @@ function ErrorFallbackCard({ fileName, title, reason, onRetry, onOpenDefaultApp 
 // ── .docx 内嵌安全位图（支持 no-referrer、懒加载与 onError 降级占位）────────────
 function DocxEmbeddedImage({ block }) {
   const [failed, setFailed] = useState(false);
+  const safeAssetUrl = typeof block?.assetUrl === 'string' && block.assetUrl.startsWith('/api/files/office/asset?')
+    ? block.assetUrl
+    : null;
 
-  if (failed || !block.assetUrl) {
+  if (failed || !safeAssetUrl) {
     return (
       <div className="rounded-md border border-canvas-deep bg-canvas-warm px-3 py-2 text-[12px] text-ink font-body flex items-center gap-2 my-1">
         <ImageIcon size={13} className="text-ink-soft shrink-0" />
@@ -113,7 +116,7 @@ function DocxEmbeddedImage({ block }) {
   return (
     <div className="my-2 flex flex-col items-start min-w-0 max-w-full">
       <img
-        src={block.assetUrl}
+        src={safeAssetUrl}
         alt={block.alt || '内嵌图片'}
         referrerPolicy="no-referrer"
         loading="lazy"

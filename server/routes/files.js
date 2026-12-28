@@ -7,7 +7,12 @@ import { dirname, join, resolve, relative, extname, isAbsolute } from 'path';
 import { homedir, platform } from 'os';
 import { execFile } from 'child_process';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
-import { checkWorkspacePath, shouldFollowListedLink } from '../utils/safe-path.js';
+import {
+  PATH_GATE_TIMEOUT_MS,
+  checkWorkspacePath,
+  shouldFollowListedLink,
+  statWithin,
+} from '../utils/safe-path.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
 import {
   hasUnsafeDotSegments,
@@ -36,6 +41,7 @@ import {
   isSafeZipEntryName,
   openSafeOoxmlArchive,
 } from '../utils/ooxml-zip.js';
+import { parseContentTypes } from '../utils/ooxml-xml.js';
 import { parseDocxArchive } from '../utils/docx-parse.js';
 import {
   DEFAULT_XLSX_COL_LIMIT,
@@ -269,11 +275,24 @@ async function handleFilesRead(req, res) {
     if (typeof rawQueryPath === 'string' && hasWindowsReservedOrAds(rawQueryPath)) {
       return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '路径命中系统保留设备名或非法数据流' });
     }
+    // 异步预热 $HOME / RUNTIME_DIR 真实路径缓存（覆盖软链 $HOME、macOS /var↔/private/var、Windows 短名）
+    await ensureHomeRealCached();
+    if (
+      typeof rawQueryPath === 'string'
+      && isStrictAbsoluteOfficePath(rawQueryPath)
+      && isProtectedArtifactPath(rawQueryPath, null)
+    ) {
+      return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
+    }
     const real = await safePath(rawQueryPath);
     // 凭据/鉴权配置不经通用读端点吐明文:write/delete 早有 PROTECTED_WRITE_RELPATHS 拦,read
     // 之前没有 → authed 客户端/文件树预览能读出 .credentials.json(OAuth token)、network.json
     // (passwordHash)、custom-providers.json(明文 apiKey)。这些各有专用端点,通用读一律 403。
-    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || isProtectedWriteRelpathCrossPlatform(real)) {
+    if (
+      PROTECTED_WRITE_RELPATHS.has(relative(HOME, real))
+      || isProtectedWriteRelpathCrossPlatform(real)
+      || isProtectedArtifactPath(rawQueryPath, real)
+    ) {
       return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
     }
 
@@ -416,11 +435,12 @@ async function handleFilesRead(req, res) {
         release();
       });
       stream.on('end', () => {
-        // 读取过程中文件被缩短导致短读：立即中止连接，不交付残缺 200/206
+        // 读取过程中文件被缩短导致短读：立即中止连接，不交付残缺 200/206；
+        // 正常结束不提前释放槽位，统一由 res.on('finish') / res.on('close') 回收。
         if (sentBytes !== expectedBytes) {
           res.destroy();
+          release();
         }
-        release();
       });
 
       res.status(isPartial ? 206 : 200);
@@ -503,11 +523,17 @@ function parseOptionalOfficeUint(raw, defaultVal, { min = 0 } = {}) {
   return n;
 }
 
+/** 按平台严格校验绝对路径：Windows 拒绝无盘符根相对路径（\foo / /foo），仅接受 X:\ 或 X:/；POSIX 须以 / 开头。 */
+export function isStrictAbsoluteOfficePath(rawPath, plat = process.platform) {
+  if (typeof rawPath !== 'string' || !rawPath) return false;
+  return plat === 'win32' ? /^[A-Za-z]:[\\/]/.test(rawPath) : rawPath.startsWith('/');
+}
+
 /**
  * 固定 3 阶段校验顺序（契约 §1.5）：
  * 1. 基础参数校验（单字符串、非空、无控制字符；调用方已先行校验自身可选/必填参数）；
- * 2. 路径与敏感文件门禁（网络/设备/扩展前缀 -> 相对段 -> 保留设备名/ADS -> 绝对路径 ->
- *    ensureHomeRealCached + 预判敏感文件 -> checkWorkspacePath + CUA + 复判敏感文件 -> lstat 拒符号链/非普通文件）；
+ * 2. 路径与敏感文件门禁（网络/设备/扩展前缀 -> 保留设备名/ADS -> 相对段 -> 严格绝对路径 ->
+ *    ensureHomeRealCached + 预判敏感文件 -> checkWorkspacePath + CUA + 复判敏感文件 -> 限时 lstat 拒符号链/非普通文件）；
  * 3. 扩展名白名单校验。
  */
 async function resolveOfficeRequestPath(rawPath, expectedExt) {
@@ -520,13 +546,13 @@ async function resolveOfficeRequestPath(rawPath, expectedExt) {
   if (stripped.isUnsafeNetworkOrDevice || stripped.stripped || /^[\\/]{2}/.test(rawPath)) {
     throw new OfficeError(403, 'OFFICE_FORBIDDEN', '不支持访问网络共享、设备或扩展前缀路径');
   }
-  if (hasUnsafeDotSegments(rawPath)) {
-    throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '路径不允许包含相对路径段');
-  }
   if (hasWindowsReservedOrAds(rawPath)) {
     throw new OfficeError(403, 'OFFICE_FORBIDDEN', '路径命中系统保留设备名或非法数据流');
   }
-  if (!isAbsolute(rawPath)) {
+  if (hasUnsafeDotSegments(rawPath)) {
+    throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '路径不允许包含相对路径段');
+  }
+  if (!isStrictAbsoluteOfficePath(rawPath)) {
     throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '必须提供绝对文件路径');
   }
 
@@ -553,16 +579,22 @@ async function resolveOfficeRequestPath(rawPath, expectedExt) {
     throw new OfficeError(403, 'OFFICE_FORBIDDEN', '该路径受安全策略保护，禁止访问');
   }
 
-  // 校验目标自身非符号链接且为普通文件（先于扩展名校验，保持 403/400/404 固定优先级）
-  let lexSt;
-  try {
-    lexSt = await lstat(gate.lexical);
-  } catch (err) {
-    if (err?.code === 'ENOENT') {
+  // 限时 lstat 校验目标自身非符号链接且为普通文件（慢速卷限时保护，先于扩展名校验保持 403/400/404 固定优先级）
+  const lexRes = await statWithin(gate.lexical, {
+    statOf: lstat,
+    timeoutMs: PATH_GATE_TIMEOUT_MS,
+    stuckKind: 'gate',
+  });
+  if (lexRes.timedOut) {
+    throw new OfficeError(504, 'OFFICE_TIMEOUT', '检查目标文件状态超时，请稍后重试');
+  }
+  if (lexRes.error || !lexRes.stat) {
+    if (lexRes.error?.code === 'ENOENT') {
       throw new OfficeError(404, 'OFFICE_NOT_FOUND', '目标办公文档不存在');
     }
     throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '无法检查目标文件状态');
   }
+  const lexSt = lexRes.stat;
   if (lexSt.isSymbolicLink()) {
     throw new OfficeError(403, 'OFFICE_FORBIDDEN', '禁止直接预览符号链接目标');
   }
@@ -669,9 +701,12 @@ router.get('/files/office/asset', async (req, res) => {
   let ticket = null;
   let released = false;
   let outStream = null;
+  let writeIdleTimer = null;
   const releaseTicket = () => {
     if (released) return;
     released = true;
+    clearTimeout(writeIdleTimer);
+    writeIdleTimer = null;
     if (ticket) activeOfficeAssets.delete(ticket);
   };
   const onClose = () => {
@@ -716,6 +751,7 @@ router.get('/files/office/asset', async (req, res) => {
     const deadline = Date.now() + OFFICE_PARSE_TIMEOUT_MS;
     archive = await openSafeOoxmlArchive(real, { deadline, signal: ac.signal });
     assertNoMacroEntries(archive);
+    await parseContentTypes(archive);
 
     const entry = archive.getEntry(rawEntry);
     if (!entry) {
@@ -754,7 +790,7 @@ router.get('/files/office/asset', async (req, res) => {
     }
     res.status(200);
 
-    // 按 64 KiB 分块流式写出，确保慢速客户端背压期间并发槽位有效占用并在 finish/close 释放
+    // 按 64 KiB 分块流式写出 + 15s 空闲写超时，确保慢速客户端背压期间有效占槽且超时自动销毁释放
     streamingStarted = true;
     let offset = 0;
     const chunkSize = 64 * 1024;
@@ -769,6 +805,14 @@ router.get('/files/office/asset', async (req, res) => {
         offset = end;
         this.push(slice);
       },
+    });
+    writeIdleTimer = setTimeout(() => {
+      if (outStream) outStream.destroy();
+      if (res.headersSent) res.destroy();
+      releaseTicket();
+    }, RAW_READ_IDLE_MS);
+    outStream.on('data', () => {
+      if (writeIdleTimer) writeIdleTimer.refresh();
     });
     res.once('finish', () => {
       res.removeListener('close', onClose);

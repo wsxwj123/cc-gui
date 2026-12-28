@@ -3,6 +3,7 @@
 // 流式 XML SAX/编码/XXE/防原型污染、DOCX/XLSX 核心解析与日期/数字/合并格、敏感路径与前端纯函数。
 // 运行：node tests/unit/check-r330-office-media.mjs
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,8 @@ import {
   parseByteRange,
 } from '../../server/utils/byte-range.js';
 import {
+  MAX_OFFICE_PROBE_TOTAL_BYTES,
+  OfficeAbortedError,
   OfficeError,
   clearOfficeCdCache,
   crc32Buf,
@@ -24,12 +27,15 @@ import {
   openSafeOoxmlArchive,
 } from '../../server/utils/ooxml-zip.js';
 import {
+  MAX_XML_ATTR_LEN,
+  MAX_XML_TEXT_LEN,
   createXmlSaxParser,
   decodeXmlEntities,
+  parseContentTypes,
   resolveOoxmlRelTarget,
   sanitizeHttpHref,
 } from '../../server/utils/ooxml-xml.js';
-import { parseDocxArchive } from '../../server/utils/docx-parse.js';
+import { MAX_DOCX_UNIQUE_IMAGE_PROBES, parseDocxArchive } from '../../server/utils/docx-parse.js';
 import {
   formatExcelDateSerial,
   formatExcelNumber,
@@ -38,7 +44,8 @@ import {
   parseMergeRef,
   parseXlsxArchive,
 } from '../../server/utils/xlsx-parse.js';
-import { isProtectedArtifactPath } from '../../server/services/session-artifacts.js';
+import { ensureHomeRealCached, isProtectedArtifactPath } from '../../server/services/session-artifacts.js';
+import { isStrictAbsoluteOfficePath } from '../../server/routes/files.js';
 import {
   colIndexToLabel,
   extractDocxPlainText,
@@ -415,6 +422,208 @@ try {
       rows: [[{ v: 'a,b' }, { v: 'x"y' }, { v: 'ok' }]],
     });
     assert.equal(csv, '"a,b","x""y",ok');
+  });
+
+  // ── 6. R1 审查返修回归（3 致命 + 4 重要 + 建议项）────────────────────────
+  await check('[R1-致命1] Deflate 熔断与 AbortSignal 中止立即结束、绝不挂起', async () => {
+    clearOfficeCdCache();
+    // 构造多块 Deflate 炸弹（压缩比 > 100:1），确保熔断在 2s 内立刻 reject 而非挂起
+    const multiChunkBomb = path.join(TMP, 'deflate-abort-bomb.zip');
+    fs.writeFileSync(multiChunkBomb, makeRawZip([
+      { name: 'bomb.xml', data: ' '.repeat(3 * 1024 * 1024) },
+    ]));
+    const a1 = await openSafeOoxmlArchive(multiChunkBomb);
+    try {
+      await Promise.race([
+        assert.rejects(
+          () => a1.readEntryBuffer('bomb.xml'),
+          (err) => err instanceof OfficeError && err.code === 'OFFICE_ZIP_BOMB',
+        ),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('Deflate 熔断挂起超时')), 2000)),
+      ]);
+    } finally {
+      await a1.close();
+    }
+
+    // AbortSignal 在流式解压中途触发 abort，必须立即以 OfficeAbortedError 退出
+    const bigValid = path.join(TMP, 'deflate-cancel.zip');
+    const rawRand = crypto.randomBytes(512 * 1024);
+    fs.writeFileSync(bigValid, makeRawZip([{ name: 'data.bin', data: rawRand }]));
+    const ac = new AbortController();
+    const a2 = await openSafeOoxmlArchive(bigValid, { signal: ac.signal });
+    try {
+      await Promise.race([
+        assert.rejects(
+          () => a2.streamEntry('data.bin', () => { ac.abort(); }),
+          (err) => err instanceof OfficeAbortedError,
+        ),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('AbortSignal 中止挂起超时')), 2000)),
+      ]);
+    } finally {
+      await a2.close();
+    }
+  });
+
+  await check('[R1-致命2] probeEntryHeader 立即截断、计入探头预算，DOCX 超过 128 张唯一图片降级占位', async () => {
+    clearOfficeCdCache();
+    // 1 MiB 压缩数据做 128 字节探头：实测预算消耗必须 <= 128 字节（绝不解压完整 1 MiB）
+    const bigImgZip = path.join(TMP, 'probe-stop.zip');
+    const payload = Buffer.alloc(1024 * 1024, 0x41);
+    payload[0] = 0x89; payload[1] = 0x50; payload[2] = 0x4e; payload[3] = 0x47;
+    fs.writeFileSync(bigImgZip, makeRawZip([{ name: 'word/media/p1.png', data: payload, method: 8 }]));
+    const ap = await openSafeOoxmlArchive(bigImgZip);
+    try {
+      const head = await ap.probeEntryHeader('word/media/p1.png', 128);
+      assert.equal(head.length, 128);
+      assert.ok(ap.budget.probeTotalOut <= 128, `探头预算消耗应 <= 128，实际 ${ap.budget.probeTotalOut}`);
+      assert.ok(ap.budget.totalOut <= 128, `总预算消耗应 <= 128，实际 ${ap.budget.totalOut}`);
+      // 模拟单请求探头预算耗尽
+      ap.budget.maxProbeTotalOut = 200;
+      await assert.rejects(
+        () => ap.probeEntryHeader('word/media/p1.png', 128),
+        (err) => err instanceof OfficeError && err.code === 'OFFICE_ASSET_TOO_LARGE',
+      );
+      assert.equal(MAX_OFFICE_PROBE_TOTAL_BYTES, 16 * 1024 * 1024);
+    } finally {
+      await ap.close();
+    }
+
+    // 130 张唯一图片引用：前 128 张正常探测，第 129、130 张降级为 too-large 占位
+    const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+    const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const A = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+    const tinyPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    const totalImgs = MAX_DOCX_UNIQUE_IMAGE_PROBES + 2;
+    const rels = [];
+    const bodyParts = [];
+    const mediaEntries = [];
+    for (let i = 1; i <= totalImgs; i += 1) {
+      rels.push(`<Relationship Id="rImg${i}" Type="${R}/image" Target="media/img${i}.png"/>`);
+      bodyParts.push(`<w:p><w:r><w:drawing><a:blip r:embed="rImg${i}"/></w:drawing></w:r></w:p>`);
+      mediaEntries.push({ name: `word/media/img${i}.png`, data: tinyPng, method: 0 });
+    }
+    const manyImgsDocx = path.join(TMP, 'many-imgs-130.docx');
+    fs.writeFileSync(manyImgsDocx, makeRawZip([
+      { name: '[Content_Types].xml', data: '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>' },
+      { name: '_rels/.rels', data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="${R}/officeDocument" Target="word/document.xml"/></Relationships>` },
+      { name: 'word/_rels/document.xml.rels', data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels.join('')}</Relationships>` },
+      { name: 'word/document.xml', data: `<w:document xmlns:w="${W}" xmlns:r="${R}" xmlns:a="${A}"><w:body>${bodyParts.join('')}</w:body></w:document>` },
+      ...mediaEntries,
+    ]));
+    const am = await openSafeOoxmlArchive(manyImgsDocx);
+    try {
+      const parsed = await parseDocxArchive(am, { filePath: manyImgsDocx });
+      assert.equal(parsed.stats.imageCount, MAX_DOCX_UNIQUE_IMAGE_PROBES);
+      assert.equal(parsed.stats.placeholderCount, 2);
+      assert.ok(parsed.blocks.slice(-2).every((b) => b.type === 'imagePlaceholder' && b.reason === 'too-large'));
+    } finally {
+      await am.close();
+    }
+  });
+
+  await check('[R1-致命3] 软链 $HOME 经 ensureHomeRealCached 预热后严格拦截 7 份核心凭据与 .ssh', async () => {
+    const realHome = path.join(TMP, 'real-home');
+    const symHome = path.join(TMP, 'sym-home');
+    fs.mkdirSync(path.join(realHome, '.claude-gui'), { recursive: true });
+    fs.mkdirSync(path.join(realHome, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(realHome, '.ssh'), { recursive: true });
+    fs.symlinkSync(realHome, symHome);
+    const realNet = path.join(realHome, '.claude-gui', 'network.json');
+    const realCred = path.join(realHome, '.claude', '.credentials.json');
+    const realSsh = path.join(realHome, '.ssh', 'config');
+    fs.writeFileSync(realNet, '{"tokenSecret":"s"}');
+    fs.writeFileSync(realCred, '{}');
+    fs.writeFileSync(realSsh, 'Host *');
+
+    await ensureHomeRealCached(symHome);
+    assert.equal(isProtectedArtifactPath(path.join(symHome, '.claude-gui', 'network.json'), realNet, { home: symHome }), true);
+    assert.equal(isProtectedArtifactPath(realNet, realNet, { home: symHome }), true);
+    assert.equal(isProtectedArtifactPath(realCred, realCred, { home: symHome }), true);
+    assert.equal(isProtectedArtifactPath(realSsh, realSsh, { home: symHome }), true);
+    assert.equal(isProtectedArtifactPath(path.join(realHome, 'notes.txt'), path.join(realHome, 'notes.txt'), { home: symHome }), false);
+  });
+
+  await check('[R1-重要1/2/建议10] Content_Types 宏伪装拦截、Windows 无盘符路径拒绝与跨 OS 重解析点拦截', async () => {
+    // 仅 [Content_Types].xml 声明 macroEnabled（无 vbaProject.bin）也必须被 parseContentTypes 拦截
+    const macroCtZip = path.join(TMP, 'macro-ct-only.docx');
+    fs.writeFileSync(macroCtZip, makeRawZip([
+      { name: '[Content_Types].xml', data: '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.ms-word.document.macroEnabled.main+xml"/></Types>' },
+      { name: 'word/media/a.png', data: Buffer.from([0x89, 0x50, 0x4e, 0x47]) },
+    ]));
+    const amc = await openSafeOoxmlArchive(macroCtZip);
+    try {
+      await assert.rejects(
+        () => parseContentTypes(amc),
+        (err) => err instanceof OfficeError && err.code === 'OFFICE_UNSUPPORTED_FORMAT',
+      );
+    } finally {
+      await amc.close();
+    }
+
+    // Windows 拒绝无盘符根相对路径
+    assert.equal(isStrictAbsoluteOfficePath('\\foo\\a.docx', 'win32'), false);
+    assert.equal(isStrictAbsoluteOfficePath('/foo/a.docx', 'win32'), false);
+    assert.equal(isStrictAbsoluteOfficePath('C:rel.docx', 'win32'), false);
+    assert.equal(isStrictAbsoluteOfficePath('C:\\proj\\a.docx', 'win32'), true);
+    assert.equal(isStrictAbsoluteOfficePath('D:/proj/a.xlsx', 'win32'), true);
+    assert.equal(isStrictAbsoluteOfficePath('/tmp/a.docx', 'darwin'), true);
+    assert.equal(isStrictAbsoluteOfficePath('C:\\proj\\a.docx', 'darwin'), false);
+
+    // Darwin (hostOs=19) symlink 与 Windows NTFS (hostOs=10) reparse point (0x0400) 均拦截
+    const darwinSym = path.join(TMP, 'darwin-sym.zip');
+    fs.writeFileSync(darwinSym, makeRawZip([{ name: 'word/a.xml', data: 'x', versionMadeBy: (19 << 8) | 30, extAttr: (0o120777 << 16) }]));
+    await assert.rejects(
+      () => openSafeOoxmlArchive(darwinSym),
+      (err) => err instanceof OfficeError && err.code === 'OFFICE_UNSAFE_ARCHIVE',
+    );
+    const winReparse = path.join(TMP, 'win-reparse.zip');
+    fs.writeFileSync(winReparse, makeRawZip([{ name: 'word/a.xml', data: 'x', versionMadeBy: (10 << 8) | 20, extAttr: 0x0400 }]));
+    await assert.rejects(
+      () => openSafeOoxmlArchive(winReparse),
+      (err) => err instanceof OfficeError && err.code === 'OFFICE_UNSAFE_ARCHIVE',
+    );
+  });
+
+  await check('[R1-重要4/建议9/11] XML 属性/文本超限、前导空白/注释后 <?xml 拦截与非 ISO modified 回落 null', async () => {
+    // 超 MAX_XML_ATTR_LEN 与超 MAX_XML_TEXT_LEN 拦截
+    const overAttr = `<r a="${'x'.repeat(MAX_XML_ATTR_LEN + 1)}"/>`;
+    assert.throws(
+      () => { const p = createXmlSaxParser({}); p.feed(Buffer.from(overAttr, 'utf8')); p.end(); },
+      (e) => e instanceof OfficeError && e.code === 'OFFICE_UNSAFE_XML',
+    );
+    const overText = `<r>${'y'.repeat(MAX_XML_TEXT_LEN + 1)}</r>`;
+    assert.throws(
+      () => { const p = createXmlSaxParser({}); p.feed(Buffer.from(overText, 'utf8')); p.end(); },
+      (e) => e instanceof OfficeError && e.code === 'OFFICE_UNSAFE_XML',
+    );
+    // 前导空白或注释后出现 <?xml 声明必须拒绝
+    for (const badLead of [' <?xml version="1.0"?><r/>', '<!-- comment --><?xml version="1.0"?><r/>']) {
+      assert.throws(
+        () => { const p = createXmlSaxParser({}); p.feed(Buffer.from(badLead, 'utf8')); p.end(); },
+        (e) => e instanceof OfficeError && e.code === 'OFFICE_UNSAFE_XML',
+      );
+    }
+
+    // core.xml 非 ISO 8601 modified 脏值回落 null
+    const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+    const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const dirtyModDocx = path.join(TMP, 'dirty-mod.docx');
+    fs.writeFileSync(dirtyModDocx, makeRawZip([
+      { name: '[Content_Types].xml', data: '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>' },
+      { name: '_rels/.rels', data: `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r1" Type="${R}/officeDocument" Target="word/document.xml"/><Relationship Id="r2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>` },
+      { name: 'docProps/core.xml', data: '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dcterms="http://purl.org/dc/terms/"><dcterms:modified>yesterday-afternoon</dcterms:modified></cp:coreProperties>' },
+      { name: 'word/document.xml', data: `<w:document xmlns:w="${W}"><w:body><w:p><w:r><w:t>ok</w:t></w:r></w:p></w:body></w:document>` },
+    ]));
+    const adm = await openSafeOoxmlArchive(dirtyModDocx);
+    try {
+      const parsed = await parseDocxArchive(adm, { filePath: dirtyModDocx });
+      assert.equal(parsed.docProps.modified, null);
+    } finally {
+      await adm.close();
+    }
   });
 } finally {
   fs.rmSync(TMP, { recursive: true, force: true });

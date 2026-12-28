@@ -1,6 +1,7 @@
 // r330: 纯本地零依赖 .docx 流式解析器（结构化 JSON 输出，零 HTML 拼接、零外网请求）。
 import {
   ALLOWED_OFFICE_IMAGE_EXTS,
+  MAX_IMAGE_HEADER_PROBE_BYTES,
   MAX_OFFICE_ASSET_BYTES,
   OfficeError,
   assertNoMacroEntries,
@@ -20,9 +21,18 @@ const MAX_TABLE_ROWS = 500;
 const MAX_TABLE_COLS = 50;
 const MAX_NESTED_TABLE_DEPTH = 3;
 const MAX_STYLE_CHAIN_DEPTH = 16;
+export const MAX_DOCX_UNIQUE_IMAGE_PROBES = 128;
 
 const HEX6_RE = /^[0-9A-Fa-f]{6}$/;
+const ISO_8601_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 const MONO_FONT_RE = /(?:consolas|courier|menlo|monaco|fira\s*code|jetbrains\s*mono|source\s*code|sf\s*mono|dejavu\s*sans\s*mono|liberation\s*mono|monospace)/i;
+
+function normalizeIsoModified(raw) {
+  const v = String(raw || '').trim();
+  if (!v || !ISO_8601_RE.test(v)) return null;
+  const ms = Date.parse(v);
+  return Number.isFinite(ms) ? v : null;
+}
 
 function getAttrLocal(attrs, targetLocal) {
   if (!attrs) return undefined;
@@ -111,7 +121,7 @@ async function parseDocProps(archive, rootRels) {
         if (v) {
           if (curField === 'title') props.title = v;
           else if (curField === 'creator') props.author = v;
-          else if (curField === 'modified') props.modified = v;
+          else if (curField === 'modified') props.modified = normalizeIsoModified(v);
         }
         curField = null;
         buf = '';
@@ -1086,14 +1096,49 @@ export async function parseDocxArchive(archive, { filePath }) {
     },
   });
 
-  // ── 异步探测安全内嵌位图文件头（仅读前导字节，避免消耗 64 MiB 文档正文预算）───
+  // ── 异步探测安全内嵌位图文件头（8 KiB 小分块立即早停，受单文档 128 张与单请求 16 MiB 探头预算约束）───
   const headerCache = new Map();
+  let uniqueProbedCount = 0;
+  let probeBudgetExhausted = false;
   for (const item of pendingImages) {
     let inspected = headerCache.get(item.entryName);
     if (inspected === undefined) {
-      const head = await archive.probeEntryHeader(item.entryName);
-      inspected = inspectImageHeader(head, item.ext);
-      headerCache.set(item.entryName, inspected);
+      if (uniqueProbedCount >= MAX_DOCX_UNIQUE_IMAGE_PROBES) {
+        item.holderArr[item.index] = {
+          type: 'imagePlaceholder',
+          reason: 'too-large',
+          label: '文档内嵌图片数量超过 128 张上限，已跳过显示',
+        };
+        continue;
+      }
+      if (probeBudgetExhausted) {
+        item.holderArr[item.index] = {
+          type: 'imagePlaceholder',
+          reason: 'too-large',
+          label: '文档内嵌图片头探测累计体积超过安全上限，已跳过显示',
+        };
+        continue;
+      }
+      uniqueProbedCount += 1;
+      const probeLimit = (item.ext === 'jpg' || item.ext === 'jpeg')
+        ? MAX_IMAGE_HEADER_PROBE_BYTES
+        : 4096;
+      try {
+        const head = await archive.probeEntryHeader(item.entryName, probeLimit);
+        inspected = inspectImageHeader(head, item.ext);
+        headerCache.set(item.entryName, inspected);
+      } catch (err) {
+        if (err instanceof OfficeError && err.code === 'OFFICE_ASSET_TOO_LARGE') {
+          probeBudgetExhausted = true;
+          item.holderArr[item.index] = {
+            type: 'imagePlaceholder',
+            reason: 'too-large',
+            label: '文档内嵌图片体积或探头累计超过安全上限，已跳过显示',
+          };
+          continue;
+        }
+        throw err;
+      }
     }
     if (!inspected) {
       item.holderArr[item.index] = {

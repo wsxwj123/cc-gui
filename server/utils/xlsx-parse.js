@@ -640,14 +640,33 @@ export async function parseXlsxArchive(archive, {
         return undefined;
       }
 
-      // 位于 </sheetData> 之后的合并单元格与超链接
+      // 位于 </sheetData> 之后的合并单元格与超链接：按当前窗口即时过滤，避免百万级窗外条目常驻内存
       if (localName === 'mergeCell') {
         const parsed = parseMergeRef(attrs.ref);
-        if (parsed) rawMerges.push(parsed);
+        if (parsed) {
+          let { r1, c1, r2, c2 } = parsed;
+          if (r1 >= MAX_XLSX_ROWS || c1 >= MAX_XLSX_COLS) {
+            pushWarningOnce(warnings, warningCodes, 'MERGES_CLIPPED', '部分合并单元格超出解析范围，已裁剪');
+          } else {
+            if (r2 >= MAX_XLSX_ROWS || c2 >= MAX_XLSX_COLS) {
+              r2 = Math.min(r2, MAX_XLSX_ROWS - 1);
+              c2 = Math.min(c2, MAX_XLSX_COLS - 1);
+              pushWarningOnce(warnings, warningCodes, 'MERGES_CLIPPED', '部分合并单元格超出解析范围，已裁剪');
+            }
+            if (r2 >= rowOffset && r1 < winRowEnd && c2 >= colOffset && c1 < winColEnd) {
+              rawMerges.push({ r1, c1, r2, c2 });
+            }
+          }
+        }
       } else if (localName === 'hyperlink') {
         const ref = parseCellRef(attrs.ref);
         const rId = getAttrLocal(attrs, 'id');
-        if (ref && rId) {
+        if (
+          ref
+          && rId
+          && ref.row >= rowOffset && ref.row < winRowEnd
+          && ref.col >= colOffset && ref.col < winColEnd
+        ) {
           const hRel = shRels.get(rId);
           if (hRel && hRel.target) {
             const safeHref = sanitizeHttpHref(hRel.target);

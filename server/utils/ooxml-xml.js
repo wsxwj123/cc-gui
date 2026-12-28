@@ -13,8 +13,8 @@ import { OfficeAbortedError, OfficeError, checkDeadlineAndSignal } from './ooxml
 export const MAX_XML_DEPTH = 64;
 export const MAX_XML_ATTRS = 64;
 export const MAX_XML_NAME_LEN = 256;
-export const MAX_XML_ATTR_LEN = 1024 * 1024;
-export const MAX_XML_TEXT_LEN = 1024 * 1024;
+export const MAX_XML_ATTR_LEN = 8 * 1024;
+export const MAX_XML_TEXT_LEN = 256 * 1024;
 export const MAX_XML_MISC_LEN = 256 * 1024;
 const MAX_NCR_LITERAL_LEN = 10;
 const DEADLINE_CHECK_STRIDE = 65536;
@@ -387,6 +387,7 @@ export function createXmlSaxParser({ onOpen, onText, onClose, deadline, signal }
             if (stopped) return;
             state = ST_LT;
           } else {
+            seenAnyContent = true;
             textBuf += ch;
             if (textBuf.length > MAX_XML_TEXT_LEN) {
               throw new OfficeError(400, 'OFFICE_UNSAFE_XML', 'XML 文本节点超过安全长度上限');
@@ -545,9 +546,11 @@ export function createXmlSaxParser({ onOpen, onText, onClose, deadline, signal }
         case ST_BANG:
           miscBuf += ch;
           if (miscBuf === '--') {
+            seenAnyContent = true;
             miscBuf = '';
             state = ST_COMMENT;
           } else if (miscBuf === '[CDATA[') {
+            seenAnyContent = true;
             miscBuf = '';
             state = ST_CDATA;
           } else if ('--'.startsWith(miscBuf) || '[CDATA['.startsWith(miscBuf)) {

@@ -14,12 +14,14 @@ export const OFFICE_PARSE_TIMEOUT_MS = 10_000;                  // 文档解析�
 export const MAX_OFFICE_ASSET_BYTES = 5 * 1024 * 1024;          // 单张内嵌位图上限 5 MiB
 export const MAX_OFFICE_ASSET_DIM = 4096;                       // 单边像素上限
 export const MAX_OFFICE_ASSET_PIXELS = 16_000_000;              // 总像素上限
-export const MAX_IMAGE_HEADER_PROBE_BYTES = 256 * 1024;         // 位图头探测最大前导字节
+export const MAX_IMAGE_HEADER_PROBE_BYTES = 256 * 1024;         // 单图头探测最大前导字节
+export const MAX_OFFICE_PROBE_TOTAL_BYTES = 16 * 1024 * 1024;   // 单请求图片头探测总字节上限
 
 const MAX_OLE2_SCAN_BYTES = 2 * 1024 * 1024;
 const MAX_OLE2_DIR_ENTRIES = 128;
 const MAX_OLE2_DIFAT_HOPS = 64;
 const STREAM_CHUNK_BYTES = 64 * 1024;
+const PROBE_INPUT_CHUNK_BYTES = 8 * 1024;
 const YIELD_INTERVAL_BYTES = 1024 * 1024;
 
 // 鉴权并取得 fstat 后使用的轻量 CD 元数据缓存（不缓存解压正文）
@@ -526,8 +528,9 @@ async function parseCentralDirectory(fh, fileSize, deadline, signal) {
       throw new OfficeError(400, 'OFFICE_CORRUPT_ARCHIVE', '压缩包条目名称编码无效');
     }
 
-    // Unix 特殊文件与符号链接拦截
-    if ((versionMadeBy >>> 8) === 3) {
+    // 跨平台符号链接、重解析点与特殊设备条目拦截（Unix=3 / macOS Darwin=19 / Windows DOS=0, NTFS=10）
+    const hostOs = versionMadeBy >>> 8;
+    if (hostOs === 3 || hostOs === 19) {
       const unixType = (extAttr >>> 16) & 0o170000;
       if (
         unixType === 0o120000 // symlink
@@ -537,6 +540,10 @@ async function parseCentralDirectory(fh, fileSize, deadline, signal) {
         || unixType === 0o140000 // socket
       ) {
         throw new OfficeError(400, 'OFFICE_UNSAFE_ARCHIVE', '压缩包含符号链接或特殊设备条目，已拒绝');
+      }
+    } else if (hostOs === 0 || hostOs === 10) {
+      if ((extAttr & 0x0400) !== 0) {
+        throw new OfficeError(400, 'OFFICE_UNSAFE_ARCHIVE', '压缩包含 Windows 重解析点或符号链接条目，已拒绝');
       }
     }
 
@@ -736,12 +743,14 @@ export class SafeOoxmlArchive {
     this.deadline = deadline;
     this.signal = signal;
     this.closed = false;
-    // 本次 HTTP 请求累计实测解压与已提交密文字节（单请求 64 MiB & 100:1 双闸）
+    // 本次 HTTP 请求累计实测解压与已提交密文字节（单请求 64 MiB / 16 MiB 探头 & 100:1 双闸）
     this.budget = {
       totalOut: 0,
+      probeTotalOut: 0,
       totalCompCommitted: 0,
       committedEntries: new Set(),
       maxTotalOut: MAX_OFFICE_TOTAL_UNCOMPRESSED,
+      maxProbeTotalOut: MAX_OFFICE_PROBE_TOTAL_BYTES,
     };
   }
 
@@ -839,15 +848,19 @@ export class SafeOoxmlArchive {
   }
 
   /**
-   * 按 64 KiB 分块流式解压条目并喂给 onChunk(chunk)。
+   * 按分块流式解压条目并喂给 onChunk(chunk)。
+   * - 支持 stopAfterBytes 硬截断（在 inflater.on('data') 立即截断并销毁解压流，消除早停延迟放大）；
    * - onChunk 可返回 { stop: true } 触发有界主动早停（立即销毁解压流并跳过未读尾部 CRC 核对）；
-   * - 完整消费路径结束时严格核对实际字节数与 CRC32；
-   * - 每累计产出 1 MiB 让出事件循环。
+   * - 熔断与 signal.abort 一律以错误对象 destroy 解压流，并同时监听 close 事件防止 Promise 挂起；
+   * - 完整消费路径结束时严格核对实际字节数与 CRC32；每累计产出 1 MiB 让出事件循环。
    */
   async streamEntry(entryOrName, onChunk, {
     maxEntryBytes = MAX_OFFICE_ENTRY_UNCOMPRESSED,
     tooLargeError = null,
     countInBudget = true,
+    isProbe = false,
+    stopAfterBytes = null,
+    inputChunkBytes = STREAM_CHUNK_BYTES,
   } = {}) {
     const entry = typeof entryOrName === 'string' ? this.getEntry(entryOrName) : entryOrName;
     if (!entry) {
@@ -865,42 +878,65 @@ export class SafeOoxmlArchive {
       this.budget.totalCompCommitted += entry.compSize;
     }
 
+    const effectiveStopAfter = (typeof stopAfterBytes === 'number' && stopAfterBytes > 0) ? stopAfterBytes : null;
+    const chunkSize = Math.max(1024, Math.min(STREAM_CHUNK_BYTES, inputChunkBytes || STREAM_CHUNK_BYTES));
+
     let entryOut = 0;
     let crc = 0xffffffff;
     let sinceYield = 0;
     let stoppedEarly = false;
 
     const entryRatioLimit = MAX_OFFICE_COMPRESSION_RATIO * Math.max(entry.compSize, 1024);
+    const probeBudgetErr = () => new OfficeError(413, 'OFFICE_ASSET_TOO_LARGE', '文档内嵌图片头探测累计体积超过 16 MiB 上限');
 
     const handleOutputChunk = async (chunk) => {
       if (!chunk || chunk.length === 0 || stoppedEarly) return;
       checkDeadlineAndSignal(this.deadline, this.signal);
-      entryOut += chunk.length;
-      if (countInBudget) {
-        this.budget.totalOut += chunk.length;
+      let slice = chunk;
+      let hitLimitHere = false;
+      if (effectiveStopAfter !== null && entryOut + slice.length >= effectiveStopAfter) {
+        const need = Math.max(0, effectiveStopAfter - entryOut);
+        slice = need < slice.length ? slice.subarray(0, need) : slice;
+        hitLimitHere = true;
       }
-      if (entryOut > maxEntryBytes) throw overErr;
-      if (countInBudget && this.budget.totalOut > this.budget.maxTotalOut) {
-        throw new OfficeError(413, 'OFFICE_TOO_LARGE', '文档总解压体积超过 64 MiB 安全上限');
-      }
-      if (entryOut > entryRatioLimit) {
-        throw new OfficeError(400, 'OFFICE_ZIP_BOMB', '检测到异常高压缩比压缩炸弹，已中止解析');
-      }
-      if (countInBudget) {
-        const globalRatioLimit = MAX_OFFICE_COMPRESSION_RATIO * Math.max(this.budget.totalCompCommitted, 1024);
-        if (this.budget.totalOut > globalRatioLimit) {
-          throw new OfficeError(400, 'OFFICE_ZIP_BOMB', '检测到累计高压缩比压缩炸弹，已中止解析');
+      if (slice.length > 0) {
+        entryOut += slice.length;
+        if (countInBudget) {
+          this.budget.totalOut += slice.length;
+        }
+        if (isProbe) {
+          this.budget.probeTotalOut += slice.length;
+          if (this.budget.probeTotalOut > this.budget.maxProbeTotalOut) {
+            throw probeBudgetErr();
+          }
+        }
+        if (entryOut > maxEntryBytes) throw overErr;
+        if (countInBudget && this.budget.totalOut > this.budget.maxTotalOut) {
+          throw new OfficeError(413, 'OFFICE_TOO_LARGE', '文档总解压体积超过 64 MiB 安全上限');
+        }
+        if (entryOut > entryRatioLimit) {
+          throw new OfficeError(400, 'OFFICE_ZIP_BOMB', '检测到异常高压缩比压缩炸弹，已中止解析');
+        }
+        if (countInBudget) {
+          const globalRatioLimit = MAX_OFFICE_COMPRESSION_RATIO * Math.max(this.budget.totalCompCommitted, 1024);
+          if (this.budget.totalOut > globalRatioLimit) {
+            throw new OfficeError(400, 'OFFICE_ZIP_BOMB', '检测到累计高压缩比压缩炸弹，已中止解析');
+          }
+        }
+
+        crc = crc32Update(crc, slice);
+        const res = await onChunk(slice);
+        if (res && res.stop === true) {
+          stoppedEarly = true;
+          return;
         }
       }
-
-      crc = crc32Update(crc, chunk);
-      const res = await onChunk(chunk);
-      if (res && res.stop === true) {
+      if (hitLimitHere) {
         stoppedEarly = true;
         return;
       }
 
-      sinceYield += chunk.length;
+      sinceYield += slice.length;
       if (sinceYield >= YIELD_INTERVAL_BYTES) {
         sinceYield = 0;
         await new Promise((r) => setImmediate(r));
@@ -909,13 +945,21 @@ export class SafeOoxmlArchive {
     };
 
     if (entry.method === 0) {
-      // Stored: 直接按 64 KiB 分块读取
+      // Stored: 直接按分块读取，并在达到 stopAfterBytes 时立即停止
       let remaining = entry.compSize;
       let pos = dataStart;
-      const chunkBuf = Buffer.allocUnsafe(Math.min(STREAM_CHUNK_BYTES, Math.max(remaining, 1)));
+      const chunkBuf = Buffer.allocUnsafe(Math.min(chunkSize, Math.max(remaining, 1)));
       while (remaining > 0 && !stoppedEarly) {
         checkDeadlineAndSignal(this.deadline, this.signal);
-        const toRead = Math.min(STREAM_CHUNK_BYTES, remaining);
+        let toRead = Math.min(chunkSize, remaining);
+        if (effectiveStopAfter !== null) {
+          const leftNeeded = effectiveStopAfter - entryOut;
+          if (leftNeeded <= 0) {
+            stoppedEarly = true;
+            break;
+          }
+          toRead = Math.min(toRead, leftNeeded);
+        }
         const n = await readExact(this.fh, chunkBuf, 0, toRead, pos);
         if (n !== toRead) {
           throw new OfficeError(400, 'OFFICE_CORRUPT_ARCHIVE', '读取压缩包条目时提前遇到文件尾');
@@ -925,92 +969,168 @@ export class SafeOoxmlArchive {
         await handleOutputChunk(Buffer.from(chunkBuf.subarray(0, n)));
       }
     } else {
-      // Deflate (method === 8): 流式 InflateRaw，按输入分块推进，在 data 事件即刻执行双闸熔断防内存峰值
-      const inflater = zlib.createInflateRaw({ chunkSize: STREAM_CHUNK_BYTES });
+      // Deflate (method === 8): 流式 InflateRaw，在 data 事件即刻熔断（带错误对象 destroy）并支持 stopAfterBytes 立即早停
+      const inflater = zlib.createInflateRaw({ chunkSize });
       let inflateErr = null;
       let limitErr = null;
+      let abortErr = null;
+      let hitByteLimit = false;
       let previewEntryOut = 0;
       let previewBudgetOut = this.budget.totalOut;
+      let previewProbeOut = this.budget.probeTotalOut;
       const globalRatioLimit = MAX_OFFICE_COMPRESSION_RATIO * Math.max(this.budget.totalCompCommitted, 1024);
       const pendingChunks = [];
+
+      const onSignalAbort = () => {
+        abortErr = new OfficeAbortedError();
+        if (!inflater.destroyed) {
+          try { inflater.destroy(abortErr); } catch {}
+        }
+      };
+      if (this.signal) {
+        if (this.signal.aborted) {
+          onSignalAbort();
+        } else {
+          this.signal.addEventListener('abort', onSignalAbort, { once: true });
+        }
+      }
+
+      const failInflate = (err) => {
+        limitErr = err;
+        pendingChunks.length = 0;
+        if (!inflater.destroyed) {
+          try { inflater.destroy(err); } catch {}
+        }
+      };
+
       inflater.on('data', (c) => {
-        if (limitErr || stoppedEarly) return;
-        previewEntryOut += c.length;
-        if (countInBudget) previewBudgetOut += c.length;
+        if (limitErr || abortErr || hitByteLimit || stoppedEarly) return;
+        let piece = c;
+        let reachedStop = false;
+        if (effectiveStopAfter !== null && previewEntryOut + piece.length >= effectiveStopAfter) {
+          const need = Math.max(0, effectiveStopAfter - previewEntryOut);
+          piece = need < piece.length ? piece.subarray(0, need) : piece;
+          reachedStop = true;
+        }
+        previewEntryOut += piece.length;
+        if (countInBudget) previewBudgetOut += piece.length;
+        if (isProbe) {
+          previewProbeOut += piece.length;
+          if (previewProbeOut > this.budget.maxProbeTotalOut) {
+            failInflate(probeBudgetErr());
+            return;
+          }
+        }
         if (previewEntryOut > maxEntryBytes) {
-          limitErr = overErr;
-          inflater.destroy();
+          failInflate(overErr);
           return;
         }
         if (countInBudget && previewBudgetOut > this.budget.maxTotalOut) {
-          limitErr = new OfficeError(413, 'OFFICE_TOO_LARGE', '文档总解压体积超过 64 MiB 安全上限');
-          inflater.destroy();
+          failInflate(new OfficeError(413, 'OFFICE_TOO_LARGE', '文档总解压体积超过 64 MiB 安全上限'));
           return;
         }
         if (previewEntryOut > entryRatioLimit) {
-          limitErr = new OfficeError(400, 'OFFICE_ZIP_BOMB', '检测到异常高压缩比压缩炸弹，已中止解析');
-          inflater.destroy();
+          failInflate(new OfficeError(400, 'OFFICE_ZIP_BOMB', '检测到异常高压缩比压缩炸弹，已中止解析'));
           return;
         }
         if (countInBudget && previewBudgetOut > globalRatioLimit) {
-          limitErr = new OfficeError(400, 'OFFICE_ZIP_BOMB', '检测到累计高压缩比压缩炸弹，已中止解析');
-          inflater.destroy();
+          failInflate(new OfficeError(400, 'OFFICE_ZIP_BOMB', '检测到累计高压缩比压缩炸弹，已中止解析'));
           return;
         }
-        pendingChunks.push(c);
+        if (piece.length > 0) pendingChunks.push(piece);
+        if (reachedStop) {
+          hitByteLimit = true;
+          if (!inflater.destroyed) {
+            try { inflater.destroy(); } catch {}
+          }
+        }
       });
       inflater.on('error', (err) => { inflateErr = err; });
 
       const drainPending = async () => {
+        if (abortErr) throw abortErr;
         if (limitErr) throw limitErr;
         while (pendingChunks.length > 0 && !stoppedEarly) {
+          if (abortErr) throw abortErr;
           if (limitErr) throw limitErr;
           const next = pendingChunks.shift();
           await handleOutputChunk(next);
         }
+        if (abortErr) throw abortErr;
         if (limitErr) throw limitErr;
+        if (hitByteLimit) stoppedEarly = true;
       };
 
       const feedSlice = (slice) => new Promise((resolve, reject) => {
+        if (abortErr) return reject(abortErr);
         if (limitErr) return reject(limitErr);
+        if (hitByteLimit || stoppedEarly || inflater.destroyed) return resolve();
         if (inflateErr) return reject(inflateErr);
-        const onErr = (e) => {
-          cleanup();
-          reject(limitErr || e);
-        };
-        const cleanup = () => {
+
+        let settled = false;
+        const finish = (err) => {
+          if (settled) return;
+          settled = true;
           inflater.removeListener('error', onErr);
+          inflater.removeListener('close', onClose);
+          if (err) reject(err);
+          else resolve();
+        };
+        const onErr = (e) => finish(abortErr || limitErr || e);
+        const onClose = () => {
+          if (abortErr) finish(abortErr);
+          else if (limitErr) finish(limitErr);
+          else if (hitByteLimit || stoppedEarly) finish(null);
+          else finish(inflateErr || new Error('inflate stream closed unexpectedly'));
         };
         inflater.once('error', onErr);
+        inflater.once('close', onClose);
         inflater.write(slice, (err) => {
-          cleanup();
-          if (limitErr) reject(limitErr);
-          else if (err) reject(err);
-          else resolve();
+          if (abortErr) finish(abortErr);
+          else if (limitErr) finish(limitErr);
+          else if (hitByteLimit || stoppedEarly) finish(null);
+          else if (err) finish(err);
+          else finish(null);
         });
       });
 
       const finishInflate = () => new Promise((resolve, reject) => {
+        if (abortErr) return reject(abortErr);
         if (limitErr) return reject(limitErr);
+        if (hitByteLimit || stoppedEarly || inflater.destroyed) return resolve();
         if (inflateErr) return reject(inflateErr);
-        const onErr = (e) => { cleanup(); reject(limitErr || e); };
-        const onEnd = () => { cleanup(); if (limitErr) reject(limitErr); else resolve(); };
-        const cleanup = () => {
+
+        let settled = false;
+        const finish = (err) => {
+          if (settled) return;
+          settled = true;
           inflater.removeListener('error', onErr);
           inflater.removeListener('end', onEnd);
+          inflater.removeListener('close', onClose);
+          if (err) reject(err);
+          else resolve();
+        };
+        const onErr = (e) => finish(abortErr || limitErr || e);
+        const onEnd = () => finish(abortErr || limitErr || null);
+        const onClose = () => {
+          if (abortErr) finish(abortErr);
+          else if (limitErr) finish(limitErr);
+          else if (hitByteLimit || stoppedEarly) finish(null);
+          else finish(inflateErr || null);
         };
         inflater.once('error', onErr);
         inflater.once('end', onEnd);
+        inflater.once('close', onClose);
         inflater.end();
       });
 
       try {
         let remaining = entry.compSize;
         let pos = dataStart;
-        const readBuf = Buffer.allocUnsafe(Math.min(STREAM_CHUNK_BYTES, Math.max(remaining, 1)));
-        while (remaining > 0 && !stoppedEarly) {
+        const readBuf = Buffer.allocUnsafe(Math.min(chunkSize, Math.max(remaining, 1)));
+        while (remaining > 0 && !stoppedEarly && !hitByteLimit) {
           checkDeadlineAndSignal(this.deadline, this.signal);
-          const toRead = Math.min(STREAM_CHUNK_BYTES, remaining);
+          const toRead = Math.min(chunkSize, remaining);
           const n = await readExact(this.fh, readBuf, 0, toRead, pos);
           if (n !== toRead) {
             throw new OfficeError(400, 'OFFICE_CORRUPT_ARCHIVE', '读取压缩数据流时提前遇到文件尾');
@@ -1020,32 +1140,39 @@ export class SafeOoxmlArchive {
           try {
             await feedSlice(Buffer.from(readBuf.subarray(0, n)));
           } catch (err) {
+            if (abortErr) throw abortErr;
             if (limitErr) throw limitErr;
             if (err instanceof OfficeError || err instanceof OfficeAbortedError) throw err;
             throw new OfficeError(400, 'OFFICE_CORRUPT_ARCHIVE', '办公文档压缩流损坏，无法解压');
           }
+          if (abortErr) throw abortErr;
           if (limitErr) throw limitErr;
-          if (inflateErr) {
+          if (inflateErr && !hitByteLimit) {
             throw new OfficeError(400, 'OFFICE_CORRUPT_ARCHIVE', '办公文档压缩流损坏，无法解压');
           }
           await drainPending();
         }
-        if (!stoppedEarly) {
+        if (!stoppedEarly && !hitByteLimit) {
           try {
             await finishInflate();
           } catch (err) {
+            if (abortErr) throw abortErr;
             if (limitErr) throw limitErr;
             if (err instanceof OfficeError || err instanceof OfficeAbortedError) throw err;
             throw new OfficeError(400, 'OFFICE_CORRUPT_ARCHIVE', '办公文档压缩流不完整');
           }
+          if (abortErr) throw abortErr;
           if (limitErr) throw limitErr;
-          if (inflateErr) {
+          if (inflateErr && !hitByteLimit) {
             throw new OfficeError(400, 'OFFICE_CORRUPT_ARCHIVE', '办公文档压缩流损坏');
           }
           await drainPending();
         }
       } finally {
-        try { inflater.destroy(); } catch {}
+        if (this.signal) {
+          try { this.signal.removeEventListener('abort', onSignalAbort); } catch {}
+        }
+        try { if (!inflater.destroyed) inflater.destroy(); } catch {}
       }
     }
 
@@ -1068,22 +1195,22 @@ export class SafeOoxmlArchive {
     return Buffer.concat(chunks);
   }
 
-  /** 仅读取条目用于识别位图头的前导字节后立即早停（跳过剩余流 CRC，避免 /docx 预检大图挤爆 64 MiB 预算）。 */
+  /**
+   * 仅读取条目用于识别位图头的前导字节后在 inflater.on('data') 立即早停（8 KiB 小输入分块，
+   * 计入单请求 16 MiB 探头预算与 64 MiB 总解压预算，防止放大 DoS）。
+   */
   async probeEntryHeader(entryOrName, maxProbeBytes = MAX_IMAGE_HEADER_PROBE_BYTES) {
+    const cap = Math.max(64, Math.min(MAX_IMAGE_HEADER_PROBE_BYTES, maxProbeBytes));
     const chunks = [];
-    let collected = 0;
     await this.streamEntry(entryOrName, (chunk) => {
-      const take = Math.min(chunk.length, maxProbeBytes - collected);
-      if (take > 0) {
-        chunks.push(take === chunk.length ? chunk : chunk.subarray(0, take));
-        collected += take;
-      }
-      if (collected >= maxProbeBytes) return { stop: true };
-      return undefined;
+      chunks.push(chunk);
     }, {
       maxEntryBytes: MAX_OFFICE_ASSET_BYTES,
       tooLargeError: new OfficeError(413, 'OFFICE_ASSET_TOO_LARGE', '内嵌图片体积超过 5 MiB 上限'),
-      countInBudget: false,
+      countInBudget: true,
+      isProbe: true,
+      stopAfterBytes: cap,
+      inputChunkBytes: PROBE_INPUT_CHUNK_BYTES,
     });
     return Buffer.concat(chunks);
   }

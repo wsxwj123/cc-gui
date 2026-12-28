@@ -1730,7 +1730,7 @@ export function ArtifactsPanel() {
       className="h-full flex flex-col min-h-0 min-w-0 bg-canvas text-ink overflow-hidden"
     >
       {/* 顶栏：3 选 1 互斥筛选标签 + 本地文件预览入口 + 手动刷新 */}
-      <div className="shrink-0 flex items-center justify-between gap-2 px-2.5 py-1.5 border-b border-canvas-deep bg-canvas-warm/40">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 border-b border-canvas-deep bg-canvas-warm/40">
         <div className="flex items-center gap-1 min-w-0 flex-wrap" role="tablist" aria-label="制品类别筛选">
           {FILTER_TABS.map((tab) => {
             const active = activeFilter === tab.id;
