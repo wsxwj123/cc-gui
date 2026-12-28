@@ -14,7 +14,8 @@ import { readCommands } from './services/native-catalog.js';
 import { releaseQueuedForShutdown, isQueueBodyPath, isChatBodyPath } from './routes/chat-queue.js';
 import { installShutdownSignals, registerShutdownTask, RELEASE_DEADLINE_MS, RESTART_EXIT_CODE } from './utils/shutdown.js';
 import processRoutes from './routes/processes.js';
-import settingsRoutes, { restoreOpenAIProvider, restoreAnthropicProvider, activeProviderModelMeta, ensureCustomProvidersMode, reapplyPromptCacheForActiveProvider, applyProviderModelSelection } from './routes/settings.js';
+import settingsRoutes, { restoreOpenAIProvider, restoreAnthropicProvider, restoreGeminiProvider, activeProviderModelMeta, ensureCustomProvidersMode, reapplyPromptCacheForActiveProvider, applyProviderModelSelection } from './routes/settings.js';
+import { stopGeminiProxy } from './services/gemini-proxy.js';
 import usageRoutes from './routes/usage.js';
 import subscriptionUsageRoutes from './routes/subscription-usage.js';
 import providerQuotaRoutes from './routes/provider-quota.js';
@@ -1252,6 +1253,7 @@ process.on('unhandledRejection', (reason) => {
 // 命令行随后端一起结束(第二批第 23 条)。撤回的等待比总时限少 100 毫秒,到点没有结论的也能在总时限内写出计数日志。
 registerShutdownTask('queued-release', () => releaseQueuedForShutdown(queueShutdownDeps, { deadlineMs: RELEASE_DEADLINE_MS - 100 }), { phase: 'release' });
 registerShutdownTask('automations-scheduler', stopAutomationsScheduler, { phase: 'kill' });
+registerShutdownTask('gemini-proxy', () => stopGeminiProxy(), { phase: 'release' });
 installShutdownSignals();
 
 // 运行时切换监听地址(局域网开关),不重启进程。Tauri 双击启动没有 watchdog,靠它
@@ -1395,6 +1397,8 @@ server.listen(PORT, HOST, () => {
   // Same for the Anthropic passthrough proxy (deepseek/mimo/relay providers that
   // dodge the subscription-OAuth-token poisoning).
   restoreAnthropicProvider().catch(() => {});
+  // Same for the native Gemini translation proxy (port 8790).
+  restoreGeminiProvider().catch(() => {});
   // First-run convenience: pop the default browser to the local URL. The launcher
   // (gui.command / gui.bat) sets CGUI_OPEN_BROWSER=1 for the initial start only —
   // it flips to 0 for watchdog restarts, and Tauri spawns us without it (Tauri has

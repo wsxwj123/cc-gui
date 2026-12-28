@@ -47,6 +47,14 @@ export const BUILTIN_PROVIDERS = [
     docs: 'https://ai.google.dev/gemini-api/docs/pricing',
   },
   {
+    id: 'gemini-native',
+    name: 'Google Gemini（原生协议）',
+    type: 'gemini',
+    baseURL: 'https://generativelanguage.googleapis.com/v1beta',
+    note: 'Google Gemini 原生对话协议（经内置代理 8790 双向翻译），支持思考配置、thoughtSignature 保真、多模态与原生工具 Schema。',
+    docs: 'https://ai.google.dev/gemini-api/docs/pricing',
+  },
+  {
     id: 'moonshot',
     name: 'Moonshot Kimi',
     type: 'openai',
@@ -629,7 +637,7 @@ function pathPrefixScore(inputPath, presetPath) {
  *   (11434 仅命中 ollama-local,1234 仅命中 lmstudio-local;其余端口或无端口一律未命中,绝不误撞自建本地服务)。
  *
  * @param {unknown} baseURL 用户填的 Base URL
- * @param {{type?: 'openai'|'anthropic'|null}} [opts] 表单当前协议(多命中时用于挑建议目标)
+ * @param {{type?: 'openai'|'anthropic'|'gemini'|null}} [opts] 表单当前协议(多命中时用于挑建议目标)
  * @returns {{matched:false} | {matched:true, host:string, preset:object, candidates:object[]}}
  *   非法输入一律 {matched:false},**不抛**;preset = 建议目标(同 type 且最长路径前缀精确命中 >
  *   同 type > 预设表声明顺序第一条);candidates = 全部命中预设(**声明顺序**,含 preset 自己)。

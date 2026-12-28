@@ -272,7 +272,7 @@ export class TurnMetricsTracker {
       durationMs = Math.max(0, finishedMs - requestStartMs);
     } else if (
       proxyEntry &&
-      proxyEntry.source === 'openai-proxy' &&
+      (proxyEntry.source === 'openai-proxy' || proxyEntry.source === 'gemini-proxy') &&
       Number.isFinite(proxyEntry.firstContentMs) &&
       Number.isFinite(proxyEntry.finishedMs) &&
       proxyEntry.finishedMs > proxyEntry.firstContentMs &&

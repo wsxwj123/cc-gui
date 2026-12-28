@@ -15,6 +15,15 @@ import { createConnection } from 'node:net';
 import { startOpenAIProxy, setOpenAIUpstream, getProxyPort, resolveConfiguredOpenAIProxyPort } from '../services/openai-proxy.js';
 import { startAnthropicProxy, setAnthropicUpstream, getAnthropicProxyPort, resolveConfiguredAnthropicProxyPort } from '../services/anthropic-proxy.js';
 import {
+  startGeminiProxy, setGeminiUpstream, getGeminiProxyPort, resolveConfiguredGeminiProxyPort,
+  fetchGeminiWithAuthFallback, invalidateGeminiAuthCache,
+} from '../services/gemini-proxy.js';
+import {
+  hasQueryOrHashInBaseURL, normalizeGeminiBaseURL, validateGeminiBareModel,
+  buildGeminiEndpointURL, buildGeminiRequestHeaders, isOpenAIEndingBaseURL,
+} from '../utils/gemini-compat.js';
+import { readCapped } from '../utils/upstream-errors.js';
+import {
   ApiKeyPool, MAX_BACKUP_KEYS, KEY_POOL_STRATEGIES,
   cleanPoolKey, cleanKeyLabel, isValidKeySlotId, sha256Hex, computePoolCredHash,
   maskApiKey, normalizeEndpointOrigin,
@@ -257,6 +266,20 @@ const OPENAI_ACTIVE_PATH = join(homedir(), '.claude-gui', 'openai-active.json');
 // anthropic passthrough proxy (so the subscription OAuth token can't poison it).
 // Stores only id/name/baseURL/model — never the token (re-read on restart).
 const ANTHROPIC_ACTIVE_PATH = join(homedir(), '.claude-gui', 'anthropic-active.json');
+// r328b: Marks an active native Gemini provider routed through gemini-proxy (8790).
+const GEMINI_ACTIVE_PATH = join(homedir(), '.claude-gui', 'gemini-active.json');
+const isValidProviderType = (t) => t === 'openai' || t === 'anthropic' || t === 'gemini';
+const GEMINI_QUERY_HASH_ERR = 'Gemini 原生协议 baseURL 不得包含查询参数（?）或片段（#），API Key 只能通过请求头发送';
+const GEMINI_OPENAI_SUFFIX_HINT = '注意：Base URL 以 /openai 结尾，Gemini 原生协议通常应去掉 /openai 后缀（例如 https://generativelanguage.googleapis.com/v1beta）。';
+const GEMINI_MODELS_MAX_PAGES = 5;
+const GEMINI_MODELS_PAGE_MAX_BYTES = 2 * 1024 * 1024;
+const GEMINI_MODELS_TOTAL_TIMEOUT_MS = 15_000;
+const activePathForType = (t) => (t === 'openai' ? OPENAI_ACTIVE_PATH : (t === 'gemini' ? GEMINI_ACTIVE_PATH : ANTHROPIC_ACTIVE_PATH));
+const clearUpstreamForType = (t) => {
+  if (t === 'openai') setOpenAIUpstream(null);
+  else if (t === 'gemini') setGeminiUpstream(null);
+  else setAnthropicUpstream(null);
+};
 
 // isOfficialAnthropic(官方端点判据)/ isClaudeModel(claude 家族模型名判据)现由
 // services/model-resolver.js 单一持有 —— 本文件的 provider 切换、model-resolver 的读取
@@ -1534,6 +1557,7 @@ router.put('/settings', async (req, res) => {
  */
 router.get('/provider', async (_req, res) => {
   try {
+    if (geminiRestorePromise) await geminiRestorePromise.catch(() => {});
     let env = {};
     let apiKeyHelper = '';
     let settingsObj = {};
@@ -1582,6 +1606,9 @@ router.get('/provider', async (_req, res) => {
     // the only case where reasoning effort is meaningless.
     let protocol = 'anthropic';
     try { await readFile(OPENAI_ACTIVE_PATH, 'utf-8'); protocol = 'openai'; } catch {}
+    if (protocol === 'anthropic') {
+      try { await readFile(GEMINI_ACTIVE_PATH, 'utf-8'); protocol = 'gemini'; } catch {}
+    }
 
     // r319: 统一调用 provider-env.js 的非敏感只读指纹算法（兼容 BOM、URL 清洗与本地回环代理上游），
     // 与 WS provider-change 严格同口径且绝不返回明文 Token / Key。
@@ -1589,6 +1616,7 @@ router.get('/provider', async (_req, res) => {
       settingsRaw: settingsObj,
       openaiActivePath: OPENAI_ACTIVE_PATH,
       anthropicActivePath: ANTHROPIC_ACTIVE_PATH,
+      geminiActivePath: GEMINI_ACTIVE_PATH,
     });
 
     res.json({ baseUrl, providerHint, model, protocol, hasAuthKey, providerFp });
@@ -1910,6 +1938,8 @@ async function handleProviderSwitch(req, res) {
       await writeActiveProviderId(hit.id);
       await unlink(OPENAI_ACTIVE_PATH).catch(() => {});
       await unlink(ANTHROPIC_ACTIVE_PATH).catch(() => {});
+      await unlink(GEMINI_ACTIVE_PATH).catch(() => {});
+      setGeminiUpstream(null);
       // r10-10:切官方成功后预检订阅登录态(读钥匙串/credentials 的既有函数,只判空)。
       // 空 → 附 warning 不阻断:切换本身已生效,发消息才会撞 Not logged in,提前给指引。
       const oauthTok = await readClaudeOAuthToken().catch(() => '');
@@ -1958,6 +1988,8 @@ async function handleProviderSwitch(req, res) {
     // server boot would clobber this settings.json back to the proxy — the model
     // would silently revert to the old gpt-* after any restart.
     await unlink(OPENAI_ACTIVE_PATH).catch(() => {});
+    await unlink(GEMINI_ACTIVE_PATH).catch(() => {});
+    setGeminiUpstream(null);
     res.json({ ok: true, name: hit.name });
   } catch (err) {
     sendRouteError(res, err);
@@ -2112,12 +2144,15 @@ async function switchToOpenAIUpstream(up, requestedModel, res) {
     await writeFile(OPENAI_ACTIVE_PATH, JSON.stringify(marker));
   } catch {}
   await unlink(ANTHROPIC_ACTIVE_PATH).catch(() => {}); // off the anthropic proxy
+  await unlink(GEMINI_ACTIVE_PATH).catch(() => {}); // off the gemini proxy
+  setGeminiUpstream(null);
   await writeActiveProviderId(up.id);
   try {
     const providerFp = computeProviderFingerprint({
       settingsPath: SETTINGS_PATH,
       openaiActivePath: OPENAI_ACTIVE_PATH,
       anthropicActivePath: ANTHROPIC_ACTIVE_PATH,
+      geminiActivePath: GEMINI_ACTIVE_PATH,
     });
     broadcast({ type: 'provider-change', path: SETTINGS_PATH, providerFp });
   } catch {}
@@ -2232,16 +2267,108 @@ async function switchToAnthropicUpstream(up, requestedModel, res) {
     await writeFile(ANTHROPIC_ACTIVE_PATH, JSON.stringify(marker));
   } catch {}
   await unlink(OPENAI_ACTIVE_PATH).catch(() => {}); // off the openai proxy
+  await unlink(GEMINI_ACTIVE_PATH).catch(() => {}); // off the gemini proxy
+  setGeminiUpstream(null);
   await writeActiveProviderId(up.id);
   try {
     const providerFp = computeProviderFingerprint({
       settingsPath: SETTINGS_PATH,
       openaiActivePath: OPENAI_ACTIVE_PATH,
       anthropicActivePath: ANTHROPIC_ACTIVE_PATH,
+      geminiActivePath: GEMINI_ACTIVE_PATH,
     });
     broadcast({ type: 'provider-change', path: SETTINGS_PATH, providerFp });
   } catch {}
   res.json({ ok: true, name: up.name, model: activeModel, via: 'anthropic-proxy' });
+}
+
+// r328b: Switch to a native Gemini provider routed through the embedded gemini-proxy (8790).
+async function switchToGeminiUpstream(up, requestedModel, res) {
+  if (hasQueryOrHashInBaseURL(up.baseURL)) {
+    return res.status(400).json({ error: GEMINI_QUERY_HASH_ERR });
+  }
+  try { await assertPublicBaseURL(up.baseURL); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
+  const models = up.models || [];
+  const model = (requestedModel && models.includes(requestedModel))
+    ? requestedModel
+    : (models[0] || requestedModel);
+  if (!model) return res.status(400).json({ error: 'provider 未配置任何模型,需手动指定 model' });
+
+  let port = getGeminiProxyPort();
+  if (!port) port = await startGeminiProxy();
+  if (!port || port <= 0) {
+    return res.status(503).json({ error: 'Gemini 原生代理启动失败' });
+  }
+
+  await withSettingsWriteLock(async () => {
+    const current = await readClaudeSettingsForWrite();
+    const env = { ...(current.env || {}) };
+    env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`;
+    env.ANTHROPIC_AUTH_TOKEN = 'sk-gemini-proxy';
+    env.ANTHROPIC_MODEL = model;
+    {
+      const t = resolveTierModels(up.tierModels, model);
+      env.ANTHROPIC_DEFAULT_HAIKU_MODEL = t.haiku;
+      env.ANTHROPIC_DEFAULT_SONNET_MODEL = t.sonnet;
+      env.ANTHROPIC_DEFAULT_OPUS_MODEL = t.opus;
+      env.ANTHROPIC_DEFAULT_FABLE_MODEL = t.fable;
+    }
+    delete env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME;
+    delete env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME;
+    delete env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME;
+    delete env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME;
+    env.CLAUDE_CODE_ATTRIBUTION_HEADER = '0';
+    await applyProviderPromptCache(env, true);
+    const next = { ...current, env };
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    await backupSettings(ts);
+    await atomicWriteJson(SETTINGS_PATH, next);
+  });
+
+  const gmPool = up.pool instanceof ApiKeyPool
+    ? up.pool
+    : new ApiKeyPool({ primaryKey: up.apiKey || '', apiKeys: up.apiKeys || [], strategy: up.keyPoolStrategy || 'failover' });
+  setGeminiUpstream({
+    baseURL: up.baseURL,
+    apiKey: up.apiKey,
+    apiKeys: up.apiKeys || [],
+    keyPoolStrategy: up.keyPoolStrategy || 'failover',
+    contextWindow: up.contextWindow,
+    modelWindows: up.modelWindows,
+    pool: gmPool,
+    model,
+    models: up.models,
+    defaultModel: model,
+  });
+  await ensureOnboardingFlag();
+  try {
+    await mkdir(join(homedir(), '.claude-gui'), { recursive: true });
+    const marker = {
+      providerId: up.id,
+      name: up.name,
+      baseURL: normalizeProviderBase(up.baseURL).base,
+      credHash: computePoolCredHash(gmPool.getEnabledSlots().map((s) => s.key)),
+      model,
+      models,
+    };
+    if (up.defaultModel && models.includes(up.defaultModel)) marker.defaultModel = up.defaultModel;
+    await atomicWriteJson(GEMINI_ACTIVE_PATH, marker, { mode: 0o600 });
+  } catch {}
+  await unlink(OPENAI_ACTIVE_PATH).catch(() => {});
+  setOpenAIUpstream(null);
+  await unlink(ANTHROPIC_ACTIVE_PATH).catch(() => {});
+  setAnthropicUpstream(null);
+  await writeActiveProviderId(up.id);
+  try {
+    const providerFp = computeProviderFingerprint({
+      settingsPath: SETTINGS_PATH,
+      openaiActivePath: OPENAI_ACTIVE_PATH,
+      anthropicActivePath: ANTHROPIC_ACTIVE_PATH,
+      geminiActivePath: GEMINI_ACTIVE_PATH,
+    });
+    broadcast({ type: 'provider-change', path: SETTINGS_PATH, providerFp });
+  } catch {}
+  res.json({ ok: true, name: up.name, model, via: 'gemini-proxy' });
 }
 
 // Switch to a GUI custom provider. openai → proxy (reuse upstream switch);
@@ -2269,6 +2396,17 @@ async function switchToCustomProvider(p, requestedModel, res) {
         id: p.id, name: p.name, baseURL: p.baseURL, apiKey: p.apiKey,
         apiKeys: p.apiKeys || [], keyPoolStrategy: p.keyPoolStrategy || 'failover',
         providerKind: p.providerKind, contextWindow: p.contextWindow, modelWindows: p.modelWindows,
+        pool, models: p.models || [], defaultModel: defModel, tierModels: p.tierModels,
+      },
+      effModel, res,
+    );
+  }
+  if (p.type === 'gemini') {
+    return switchToGeminiUpstream(
+      {
+        id: p.id, name: p.name, baseURL: p.baseURL, apiKey: p.apiKey,
+        apiKeys: p.apiKeys || [], keyPoolStrategy: p.keyPoolStrategy || 'failover',
+        contextWindow: p.contextWindow, modelWindows: p.modelWindows,
         pool, models: p.models || [], defaultModel: defModel, tierModels: p.tierModels,
       },
       effModel, res,
@@ -2316,6 +2454,8 @@ async function switchToCustomProvider(p, requestedModel, res) {
     await atomicWriteJson(SETTINGS_PATH, next);
   });
   await unlink(OPENAI_ACTIVE_PATH).catch(() => {}); // off the proxy
+  await unlink(GEMINI_ACTIVE_PATH).catch(() => {});
+  setGeminiUpstream(null);
   await writeActiveProviderId(p.id);
   res.json({ ok: true, name: p.name, model: model || null });
 }
@@ -2485,7 +2625,8 @@ router.post('/custom-providers', async (req, res) => {
   try {
     const { name, type, baseURL, apiKey, quotaKey, models, defaultModel } = req.body || {};
     if (!name || typeof name !== 'string') return res.status(400).json({ error: 'name 必填' });
-    if (type !== 'openai' && type !== 'anthropic') return res.status(400).json({ error: 'type 必须是 openai 或 anthropic' });
+    if (!isValidProviderType(type)) return res.status(400).json({ error: 'type 必须是 openai、anthropic 或 gemini' });
+    if (type === 'gemini' && hasQueryOrHashInBaseURL(baseURL)) return res.status(400).json({ error: GEMINI_QUERY_HASH_ERR });
     let url; try { url = new URL(baseURL); } catch { return res.status(400).json({ error: 'baseURL 非法' }); }
     if (!/^https?:$/.test(url.protocol)) return res.status(400).json({ error: 'baseURL 必须是 http(s)' });
     // SSRF 守卫与 fetch-models/test 同口径(本机环回中转放行):创建时挡下内网地址,
@@ -2584,11 +2725,15 @@ router.put('/custom-providers/:id', async (req, res) => {
     if (idx === -1) return res.status(404).json({ error: 'not found' });
     const { name, type, baseURL, apiKey, quotaKey, models, defaultModel, tierModels, contextWindow, modelPrices } = req.body || {};
     if (!name || typeof name !== 'string') return res.status(400).json({ error: 'name 必填' });
-    if (type !== 'openai' && type !== 'anthropic') return res.status(400).json({ error: 'type 必须是 openai 或 anthropic' });
+    if (!isValidProviderType(type)) return res.status(400).json({ error: 'type 必须是 openai、anthropic 或 gemini' });
     let url; try { url = new URL(baseURL); } catch { return res.status(400).json({ error: 'baseURL 非法' }); }
     if (!/^https?:$/.test(url.protocol)) return res.status(400).json({ error: 'baseURL 必须是 http(s)' });
     const prev = list[idx];
+    const finalType = type;
     const nextBaseURL = baseURL.trim().replace(/\/+$/, '');
+    if (finalType === 'gemini' && (hasQueryOrHashInBaseURL(baseURL) || hasQueryOrHashInBaseURL(nextBaseURL))) {
+      return res.status(400).json({ error: GEMINI_QUERY_HASH_ERR });
+    }
     const poolCheck = validateProviderKeyPoolInput({
       rawApiKey: apiKey,
       rawApiKeys: req.body?.apiKeys,
@@ -2725,22 +2870,26 @@ router.put('/custom-providers/:id', async (req, res) => {
     }
     await writeCustomProviders(list);
     syncCustomPool(list[idx]);
-    // If the TYPE changed and this provider was active on the OLD type's marker,
-    // that marker is now stale (wrong proxy/format) — clear it so GET /provider,
-    // restore-on-boot, and getAvailableModels don't read an openai snapshot for a
-    // now-anthropic provider (or vice versa). The user must re-switch to apply the
-    // new routing anyway.
+    // r328b + R4 盲审建议：修改涉及 Gemini 时失效旧/新地址认证缓存；若切换协议且为当前活跃 Provider，
+    // 停用旧代理槽位并清理旧 marker，随后的 reapplyIfActive 会重跑切换至新目标代理、更新 settings.json 与 providerFp。
+    if (prev.type === 'gemini' || type === 'gemini') {
+      invalidateGeminiAuthCache(prev.baseURL);
+      invalidateGeminiAuthCache(nextBaseURL);
+    }
     if (prev.type !== type) {
-      const oldPath = prev.type === 'openai' ? OPENAI_ACTIVE_PATH : ANTHROPIC_ACTIVE_PATH;
+      const oldPath = activePathForType(prev.type);
       try {
         const oldActive = JSON.parse(await readFile(oldPath, 'utf-8'));
-        if (oldActive?.providerId === prev.id) await unlink(oldPath).catch(() => {});
+        if (oldActive?.providerId === prev.id) {
+          clearUpstreamForType(prev.type);
+          await unlink(oldPath).catch(() => {});
+        }
       } catch { /* no old marker — nothing to clear */ }
     }
     // If this provider is the active one, refresh its model snapshot so the
     // ModelSelector reflects the edit immediately (no re-switch needed).
     await syncActiveProviderSnapshot(
-      type === 'openai' ? OPENAI_ACTIVE_PATH : ANTHROPIC_ACTIVE_PATH,
+      activePathForType(type),
       prev.id, list[idx].models, list[idx].defaultModel,
     );
     // 快照只管 UI 显示;CLI 认的是 settings.json 的 env,得重跑 switch 才写。
@@ -2777,8 +2926,17 @@ router.delete('/custom-providers/:id', (req, res) => serializeProviderOp(async (
         await unlink(ANTHROPIC_ACTIVE_PATH).catch(() => {});
       }
     } catch {}
+    const deletedRec = list.find((p) => p.id === req.params.id);
+    if (deletedRec?.type === 'gemini') invalidateGeminiAuthCache(deletedRec.baseURL);
+    try {
+      const gmActive = JSON.parse(await readFile(GEMINI_ACTIVE_PATH, 'utf-8'));
+      if (gmActive?.providerId === req.params.id) {
+        setGeminiUpstream(null);
+        await unlink(GEMINI_ACTIVE_PATH).catch(() => {});
+      }
+    } catch {}
     // r78:顺手清掉它的头像文件(上传形态才有文件)。删了 provider 还留着图 = 目录只涨不减。
-    await deleteAvatarFile(list.find((p) => p.id === req.params.id)?.avatar);
+    await deleteAvatarFile(deletedRec?.avatar);
     if ((await readActiveProviderId()) === req.params.id) await unlink(ACTIVE_PROVIDER_PATH).catch(() => {});
     res.json({ ok: true });
   } catch (err) { sendRouteError(res, err); }
@@ -2825,7 +2983,7 @@ async function resolveProviderInfoById(id) {
   const custom = (await readCustomProviders()).find((p) => p.id === id);
   if (custom) {
     const sel = await readProviderModels();
-    const official = custom.type !== 'openai' && isOfficialAnthropic(custom.baseURL);
+    const official = custom.type === 'anthropic' && isOfficialAnthropic(custom.baseURL);
     const tierModels = custom.tierModels && typeof custom.tierModels === 'object' ? custom.tierModels : null;
     if (custom.type === 'openai' && sel[id]?.length) return { models: sel[id], official, tierModels };
     return { models: custom.models || [], official, tierModels };
@@ -3196,7 +3354,90 @@ export async function assertQuotaPublicURL(quotaURL) {
 // 按已保存条目或当前 Provider 拉模型(provider/fetch-models)、生图拉模型(image-providers/fetch-models);
 // 测试连接(testProviderConnection)另有 1 处。改候选地址、请求头轮询、超时、窗口大小解析之前,
 // 要把这几个入口的验收全部回归。
+async function probeGeminiUpstreamModels(baseURL, apiKey, { fetchImpl } = {}) {
+  if (hasQueryOrHashInBaseURL(baseURL)) {
+    const e = new Error(GEMINI_QUERY_HASH_ERR); e.status = 400; throw e;
+  }
+  await assertPublicBaseURL(baseURL);
+  const normBase = normalizeGeminiBaseURL(baseURL);
+  const deadlineAt = Date.now() + GEMINI_MODELS_TOTAL_TIMEOUT_MS;
+  const ids = [];
+  const windows = {};
+  const seenTokens = new Set();
+  let pageToken = '';
+
+  for (let page = 0; page < GEMINI_MODELS_MAX_PAGES; page += 1) {
+    const params = new URLSearchParams({ pageSize: '1000' });
+    if (pageToken) params.set('pageToken', pageToken);
+    const url = `${normBase}/models?${params.toString()}`;
+    const remMs = deadlineAt - Date.now();
+    if (remMs <= 50) throw new Error('拉取模型超时(15s)');
+    const res = await fetchGeminiWithAuthFallback({
+      url,
+      method: 'GET',
+      headers: buildGeminiRequestHeaders({ stream: false, authMode: 'x-goog-api-key', apiKey }),
+      baseURL,
+      apiKey: apiKey || '',
+      timeoutMs: Math.min(10000, remMs),
+      deadlineAt,
+      followSameOrigin: true,
+      ...(fetchImpl ? { fetchImpl } : {}),
+      beforeHop: (u) => assertPublicBaseURL(u),
+    });
+    if (res.networkError) {
+      if (res.networkError?.name === 'AbortError' || res.networkError?.name === 'TimeoutError' || typeof res.networkError?.upstreamHeadersTimeoutMs === 'number') {
+        throw new Error('拉取模型超时(15s)');
+      }
+      if (res.networkError?.status === 400) throw res.networkError;
+      throw new Error(`连不上 ${url}:${res.networkError?.message || ''}`);
+    }
+    if (res.fallbackNetworkError) {
+      if (res.fallbackNetworkError?.name === 'AbortError' || res.fallbackNetworkError?.name === 'TimeoutError' || typeof res.fallbackNetworkError?.upstreamHeadersTimeoutMs === 'number') {
+        throw new Error('拉取模型超时(15s)');
+      }
+      const f = res.primaryFailure;
+      throw new Error(`上游 ${url} 返回 ${f.status}:${f.errText.replace(/\s+/g, ' ').trim().slice(0, 160)}`);
+    }
+    if (res.refused) {
+      throw Object.assign(new Error(redirectRefusedMessage(res.refused)), { type: 'redirect' });
+    }
+    if (!res.response || !res.response.ok) {
+      const f = res.failure || res.primaryFailure;
+      const bodyPreview = String(f?.errText || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+      if (f?.status === 401 || f?.status === 403) {
+        throw new Error(`上游 ${url} 返回 ${f.status}(鉴权失败):请检查 API Key${bodyPreview ? `。${bodyPreview}` : ''}`);
+      }
+      const suffix = f?.status === 404 && isOpenAIEndingBaseURL(baseURL) ? `\n${GEMINI_OPENAI_SUFFIX_HINT}` : '';
+      throw new Error(`拉取 Gemini 原生模型列表失败（${url} 返回 ${f?.status || '错误'}）${bodyPreview ? `：${bodyPreview}` : ''}${suffix}`);
+    }
+    const cap = await readCapped(res.response.body, GEMINI_MODELS_PAGE_MAX_BYTES);
+    if (cap.overflow) throw new Error('Gemini /models 单页响应超过 2 MiB 上限');
+    const data = JSON.parse(cap.buf.toString('utf8'));
+    const arr = Array.isArray(data?.models) ? data.models : [];
+    for (const m of arr) {
+      if (!m || typeof m !== 'object') continue;
+      if (Array.isArray(m.supportedGenerationMethods) && !m.supportedGenerationMethods.includes('generateContent')) {
+        continue;
+      }
+      const rawName = typeof m.name === 'string' ? m.name.trim() : '';
+      const id = rawName.replace(/^models\//, '');
+      if (!id || ids.includes(id)) continue;
+      ids.push(id);
+      const w = Number(m.inputTokenLimit);
+      if (Number.isFinite(w) && w >= 1000) windows[id] = Math.floor(w);
+    }
+    const nextTok = typeof data?.nextPageToken === 'string' ? data.nextPageToken.trim() : '';
+    if (!nextTok || seenTokens.has(nextTok)) break;
+    seenTokens.add(nextTok);
+    pageToken = nextTok;
+  }
+  return { ids, windows: Object.keys(windows).length ? windows : null };
+}
+
 export async function probeUpstreamModels(baseURL, apiKey, { protocol = 'anthropic', fetchImpl } = {}) {
+  if (protocol === 'gemini') {
+    return probeGeminiUpstreamModels(baseURL, apiKey, { fetchImpl });
+  }
   // SSRF 守卫放在这里 = 所有调用点(fetch-models 请求值 / provider/fetch-models 存储
   // baseURL / active provider settings.json baseURL)一次全覆盖,不漏 sibling caller。
   await assertPublicBaseURL(baseURL);
@@ -3313,13 +3554,14 @@ router.post('/custom-providers/fetch-models', async (req, res) => {
     if (t.reject) return res.status(400).json({ error: KEY_URL_MISMATCH_MSG, code: 'STORED_KEY_URL_MISMATCH' });
     const { baseURL, apiKey } = t;
     const type = t.protocol; // 变量名必须叫 type(check-model-capabilities t5 按源码钉 catalogPrefillEntry(mid, type))
-    // r181:校验最终用的协议,不认识的不发请求(以前会被当成 anthropic 发出去)。
-    if (type !== 'openai' && type !== 'anthropic') return res.status(400).json({ error: 'type 必须是 openai 或 anthropic' });
+    // r181/r328b:校验最终用的协议,不认识的不发请求。
+    if (!isValidProviderType(type)) return res.status(400).json({ error: 'type 必须是 openai、anthropic 或 gemini' });
+    if (type === 'gemini' && hasQueryOrHashInBaseURL(baseURL)) return res.status(400).json({ error: GEMINI_QUERY_HASH_ERR });
     keyForRedact = typeof apiKey === 'string' ? apiKey : '';
     let base; try { base = new URL(baseURL); } catch { return res.status(400).json({ error: 'baseURL 非法' }); }
     if (!/^https?:$/.test(base.protocol)) return res.status(400).json({ error: 'baseURL 必须是 http(s)' });
     // SSRF 守卫已在 probeUpstreamModels 内(覆盖全部调用点),此处不再重复。
-    const probed = await probeUpstreamModels(baseURL, apiKey, { protocol: type === 'openai' ? 'openai' : 'anthropic' });
+    const probed = await probeUpstreamModels(baseURL, apiKey, { protocol: type });
     // 实抓到窗口、是已存 provider、且探测的就是已保存地址 → 持久化 modelWindows(自动压缩联动的
     // 最权威数据源)。打的是表单里还没保存的新地址时不写(用户可能取消编辑)。
     if (s && t.sameAsStored && probed.windows) persistModelWindows(s.id, probed.windows);
@@ -3345,6 +3587,46 @@ const PROBE_MAX_TOKENS = 8;
 // /chat/completions、anthropic 兼容打 /v1/messages,max_tokens 取一个很小的值把成本/耗时压到最低;
 // 不用 1:部分中转站(apimart 等)校验 max_tokens 必须 >2,报 invalid_request 会被误判成"连接失败"(用户实报)。
 async function testProviderConnection({ type, baseURL, apiKey, model }) {
+  if (type === 'gemini') {
+    if (hasQueryOrHashInBaseURL(baseURL)) return { ok: false, status: 400, error: GEMINI_QUERY_HASH_ERR };
+    const mv = validateGeminiBareModel(model);
+    if (!mv.ok) return { ok: false, status: 400, error: mv.error };
+    await assertPublicBaseURL(baseURL);
+    const url = buildGeminiEndpointURL(baseURL, mv.bareModel, 'generateContent');
+    const bodyStr = JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text: 'ping' }] }],
+      generationConfig: { maxOutputTokens: PROBE_MAX_TOKENS },
+    });
+    const res = await fetchGeminiWithAuthFallback({
+      url,
+      method: 'POST',
+      headers: buildGeminiRequestHeaders({ stream: false, authMode: 'x-goog-api-key', apiKey: apiKey || '' }),
+      body: bodyStr,
+      baseURL,
+      apiKey: apiKey || '',
+      timeoutMs: 20000,
+      followSameOrigin: true,
+      beforeHop: (u) => assertPublicBaseURL(u),
+    });
+    if (res.refused) return { ok: false, status: res.refused.status, error: redirectRefusedMessage(res.refused) };
+    if (res.networkError) {
+      const e = res.networkError;
+      return { ok: false, error: (e.name === 'AbortError' || e.name === 'TimeoutError' || typeof e.upstreamHeadersTimeoutMs === 'number') ? '请求超时(20s,可能是网络/代理或端点不可达)' : e.message };
+    }
+    if (res.fallbackNetworkError) {
+      const e = res.fallbackNetworkError;
+      if (e.name === 'AbortError' || e.name === 'TimeoutError' || typeof e.upstreamHeadersTimeoutMs === 'number') {
+        return { ok: false, error: '请求超时(20s,可能是网络/代理或端点不可达)' };
+      }
+      const f = res.primaryFailure;
+      return { ok: false, status: f.status, error: f.errText.replace(/\s+/g, ' ').trim().slice(0, 300) || `HTTP ${f.status}` };
+    }
+    if (res.response && res.response.ok) return { ok: true, status: res.response.status };
+    const f = res.failure || res.primaryFailure;
+    let text = String(f?.errText || '').replace(/\s+/g, ' ').trim().slice(0, 300) || `HTTP ${f?.status || '错误'}`;
+    if (f?.status === 404 && isOpenAIEndingBaseURL(baseURL)) text += `。${GEMINI_OPENAI_SUFFIX_HINT}`;
+    return { ok: false, status: f?.status, error: text };
+  }
   // SSRF 守卫根因覆盖:test 端点不经 probeUpstreamModels,单独在此兜一次。
   await assertPublicBaseURL(baseURL);
   const b = String(baseURL).trim().replace(/\/+$/, '');
@@ -3398,10 +3680,20 @@ router.post('/custom-providers/test', async (req, res) => {
     if (t.reject) return res.status(400).json({ ok: false, code: 'STORED_KEY_URL_MISMATCH', error: KEY_URL_MISMATCH_TEST_MSG });
     const { baseURL, apiKey } = t;
     const type = t.protocol;
-    if (type !== 'openai' && type !== 'anthropic') return res.status(400).json({ ok: false, error: 'type 必须是 openai 或 anthropic' });
+    if (!isValidProviderType(type)) return res.status(400).json({ ok: false, error: 'type 必须是 openai、anthropic 或 gemini' });
+    if (type === 'gemini' && hasQueryOrHashInBaseURL(baseURL)) return res.status(400).json({ ok: false, error: GEMINI_QUERY_HASH_ERR });
     keyForRedact = typeof apiKey === 'string' ? apiKey : '';
     if (!baseURL) return res.status(400).json({ ok: false, error: '缺少 Base URL' });
     if (!b.model) return res.status(400).json({ ok: false, error: '请先在「模型」框填一个模型 ID 再测试' });
+    if (type === 'gemini') {
+      const mv = validateGeminiBareModel(b.model);
+      if (!mv.ok) {
+        return res
+          .status(400)
+          .set({ 'x-should-retry': 'false', 'x-cgui-error-category': 'bad_request' })
+          .json({ ok: false, type: 'error', error: { type: 'invalid_request_error', message: mv.error } });
+      }
+    }
     try { const u = new URL(baseURL); if (!/^https?:$/.test(u.protocol)) throw 0; }
     catch { return res.status(400).json({ ok: false, error: 'Base URL 必须是 http(s)' }); }
     // SSRF 守卫在 testProviderConnection 内(根因覆盖),此处不再重复。
@@ -3514,7 +3806,7 @@ async function resolveModelCatalogTarget(id) {
   if (custom) {
     return {
       kind: 'upstream',
-      protocol: custom.type === 'openai' ? 'openai' : 'anthropic',
+      protocol: isValidProviderType(custom.type) ? custom.type : 'anthropic',
       baseURL: custom.baseURL,
       apiKey: custom.apiKey || '',
     };
@@ -3533,7 +3825,7 @@ async function resolveLoopbackActiveTarget() {
   const candidates = [];
   const activeId = await readActiveProviderId();
   if (activeId) candidates.push(activeId);
-  for (const markerPath of [OPENAI_ACTIVE_PATH, ANTHROPIC_ACTIVE_PATH]) {
+  for (const markerPath of [OPENAI_ACTIVE_PATH, ANTHROPIC_ACTIVE_PATH, GEMINI_ACTIVE_PATH]) {
     const pid = await readActiveMarkerProviderId(markerPath);
     if (pid) candidates.push(pid);
   }
@@ -3791,6 +4083,57 @@ export async function restoreAnthropicProvider() {
     model: target,
     defaultModel: target,
   });
+}
+
+// r328b: Boot-time twin of restoreOpenAIProvider for the native Gemini proxy (8790).
+let geminiRestorePromise = null;
+export function restoreGeminiProvider() {
+  if (!geminiRestorePromise) {
+    geminiRestorePromise = (async () => {
+      let active;
+      try { active = JSON.parse(await readFile(GEMINI_ACTIVE_PATH, 'utf-8')); } catch { return; }
+      if (!active?.providerId) return;
+      let settingsModel = '';
+      try {
+        const cur = parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8'));
+        if (!String(cur?.env?.ANTHROPIC_BASE_URL || '').includes('127.0.0.1')) return;
+        settingsModel = String(cur?.env?.ANTHROPIC_MODEL || '');
+      } catch { return; }
+      const customRec = (await readCustomProviders()).find((p) => p.id === active.providerId && p.type === 'gemini') || null;
+      if (!customRec || !customRec.baseURL || hasQueryOrHashInBaseURL(customRec.baseURL)) return;
+      const hasAnyKey = Boolean(customRec.apiKey || customRec.apiKeys?.some((k) => k && k.enabled !== false && k.key));
+      if (!hasAnyKey) return;
+      const boundPort = await startGeminiProxy();
+      if (!boundPort || boundPort <= 0) return;
+      // 若重启后代理端口发生变化（例如首选端口被占用回退临时端口或覆写端口变更），同步更新 settings.json 指向实际监听端口。
+      const expectedBase = `http://127.0.0.1:${boundPort}`;
+      try {
+        await withSettingsWriteLock(async () => {
+          const cur = await readClaudeSettingsForWrite();
+          const curBase = String(cur?.env?.ANTHROPIC_BASE_URL || '').replace(/\/+$/, '');
+          if (curBase.startsWith('http://127.0.0.1:') && curBase !== expectedBase) {
+            const next = { ...cur, env: { ...(cur.env || {}), ANTHROPIC_BASE_URL: expectedBase } };
+            await atomicWriteJson(SETTINGS_PATH, next);
+          }
+        });
+      } catch {}
+      const target = settingsModel || active.model || active.defaultModel || (active.models || [])[0] || '';
+      const gmPool = getOrCreateCustomPool(customRec);
+      setGeminiUpstream({
+        baseURL: customRec.baseURL,
+        apiKey: customRec.apiKey,
+        apiKeys: customRec.apiKeys || [],
+        keyPoolStrategy: customRec.keyPoolStrategy || 'failover',
+        contextWindow: customRec.contextWindow,
+        modelWindows: customRec.modelWindows,
+        pool: gmPool,
+        model: target,
+        defaultModel: target,
+        models: active.models,
+      });
+    })().finally(() => { geminiRestorePromise = null; });
+  }
+  return geminiRestorePromise;
 }
 
 export default router;

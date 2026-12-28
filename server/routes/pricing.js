@@ -22,6 +22,7 @@ const router = Router();
 const REFRESH_KEEP_MS = 24 * 60 * 60 * 1000;
 const SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
 const ANTHROPIC_ACTIVE_PATH = join(homedir(), '.claude-gui', 'anthropic-active.json');
+const GEMINI_ACTIVE_PATH = join(homedir(), '.claude-gui', 'gemini-active.json');
 const LOOPBACK_RE = /^https?:\/\/(127(\.\d+){3}|localhost|\[::1\])(:|\/|$)/i;
 
 async function readJsonFile(path) {
@@ -63,6 +64,10 @@ export async function resolveCurrentPriceScope() {
   if (!baseURL && LOOPBACK_RE.test(envBase)) {
     const marker = await readJsonFile(ANTHROPIC_ACTIVE_PATH);
     if (marker?.baseURL) { baseURL = String(marker.baseURL); label = marker.name || marker.providerId || ''; }
+    else {
+      const gmMarker = await readJsonFile(GEMINI_ACTIVE_PATH);
+      if (gmMarker?.baseURL) { baseURL = String(gmMarker.baseURL); label = gmMarker.name || gmMarker.providerId || ''; }
+    }
   }
   if (!baseURL) baseURL = envBase;
   if (!baseURL) return { presetIds: ['anthropic-official'], label: label || 'Anthropic 官方', resolved: true, reason: null };

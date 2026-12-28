@@ -15,6 +15,8 @@ const OPENAI_ACTIVE = join(homedir(), '.claude-gui', 'openai-active.json');
 // Twin marker for an Anthropic-format provider routed through the passthrough
 // proxy — lets us show the real provider name instead of the loopback host.
 const ANTHROPIC_ACTIVE = join(homedir(), '.claude-gui', 'anthropic-active.json');
+// Twin marker for a native Gemini provider routed through gemini-proxy (8790).
+const GEMINI_ACTIVE = join(homedir(), '.claude-gui', 'gemini-active.json');
 
 async function readOpenAIActive() {
   try { return JSON.parse(stripBom(await readFile(OPENAI_ACTIVE, 'utf-8'))); }
@@ -23,6 +25,11 @@ async function readOpenAIActive() {
 
 async function readAnthropicActive() {
   try { return JSON.parse(stripBom(await readFile(ANTHROPIC_ACTIVE, 'utf-8'))); }
+  catch { return null; }
+}
+
+async function readGeminiActive() {
+  try { return JSON.parse(stripBom(await readFile(GEMINI_ACTIVE, 'utf-8'))); }
   catch { return null; }
 }
 
@@ -150,6 +157,8 @@ export async function getDefaultModel() {
     if (oa?.models?.length) return oa.defaultModel || oa.models[0];
     const an = await readAnthropicActive();
     if (an?.models?.length) return an.defaultModel || an.models[0];
+    const gm = await readGeminiActive();
+    if (gm?.models?.length) return gm.defaultModel || gm.models[0];
     return ''; // model-less relay — show "no model", never fake Claude
   }
 
@@ -240,14 +249,18 @@ export async function getAvailableModels() {
   // and surface its WHOLE model list so the ModelSelector can pick any of them.
   const oaActive = await readOpenAIActive();
   const anthropicActive = await readAnthropicActive();
+  const geminiActive = await readGeminiActive();
   const isLoopback = /^https?:\/\/127\.0\.0\.1[:/]/.test(baseUrl);
   const isProxyActive = isLoopback && oaActive;
   // Anthropic passthrough proxy active → show the real provider name, not 127.0.0.1.
   const isAnthropicProxyActive = isLoopback && !oaActive && anthropicActive;
+  const isGeminiProxyActive = isLoopback && !oaActive && !anthropicActive && geminiActive;
   if (isProxyActive) {
     provider = oaActive.name || 'OpenAI';
   } else if (isAnthropicProxyActive) {
     provider = anthropicActive.name || 'Anthropic';
+  } else if (isGeminiProxyActive) {
+    provider = geminiActive.name || 'Google Gemini';
   } else if (baseUrl) {
     try {
       const host = new URL(baseUrl).hostname;
@@ -265,6 +278,9 @@ export async function getAvailableModels() {
   // ModelSelector; the CLI sends it and the proxy forwards it upstream).
   if (isProxyActive && Array.isArray(oaActive.models)) {
     for (const m of oaActive.models) add(m, m, '', 'openai-provider');
+  }
+  if (isGeminiProxyActive && Array.isArray(geminiActive.models)) {
+    for (const m of geminiActive.models) add(m, m, '', 'gemini-provider');
   }
 
   // Every *_MODEL key — enumerate from settings.json ONLY, never the inherited

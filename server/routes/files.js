@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { readdir, stat, lstat, readFile, readlink, writeFile, rm, unlink } from 'fs/promises';
+import { readdir, stat, lstat, readFile, readlink, realpath, writeFile, rm, unlink } from 'fs/promises';
 import { createReadStream, watch as fsWatch } from 'fs';
 import { broadcast } from '../broadcast.js';
 import { dirname, join, resolve, relative, extname, isAbsolute } from 'path';
@@ -31,11 +31,61 @@ export const PROTECTED_WRITE_RELPATHS = new Set([
   // 任何已认证客户端(公开版默认监听 0.0.0.0,含手机端)GET /files/read 就能拿到明文密钥,
   // 写端点还能把 baseURL 改到攻击者服务器,下次出图带着密钥打过去。
   join('.claude-gui', 'image-providers.json'), // 明文生图 apiKey
+  join('.claude-gui', 'gemini-thought-sigs.json'), // r328b: 原生 Gemini 签名持久化索引
+  join('.claude-gui', 'gemini-active.json'),       // r328b: 原生 Gemini 激活标记
+  join('.claude-gui', 'openai-active.json'),       // r328b: OpenAI 激活路由状态
+  join('.claude-gui', 'anthropic-active.json'),    // r328b: Anthropic 激活路由状态
+  join('.claude-gui', 'active-provider.json'),     // r328b: 当前激活 Provider 状态
   join('.claude', 'settings.json'),           // provider env/token
   join('.claude', 'settings.local.json'),
   join('.claude', '.credentials.json'),       // 官方 OAuth token
   '.claude.json',                             // mcpServers(启动即连,可植恶意 MCP)
 ]);
+const PROTECTED_WRITE_RELPATHS_LOWER = new Set(
+  [...PROTECTED_WRITE_RELPATHS].map((p) => p.replace(/\\/g, '/').toLowerCase()),
+);
+
+async function resolveBestEffortRealpath(targetPath) {
+  let cur = resolve(String(targetPath || ''));
+  const tail = [];
+  for (;;) {
+    try {
+      const base = await realpath(cur);
+      return tail.length ? join(base, ...tail.reverse()) : base;
+    } catch (err) {
+      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') return cur;
+      const parent = dirname(cur);
+      if (parent === cur) return targetPath;
+      tail.push(cur.slice(parent.length).replace(/^[/\\]+/, ''));
+      cur = parent;
+    }
+  }
+}
+
+async function isProtectedHomePath(rawOrRealPath, resolvedPath = null) {
+  const candidates = [];
+  if (typeof rawOrRealPath === 'string' && rawOrRealPath) candidates.push(rawOrRealPath);
+  if (typeof resolvedPath === 'string' && resolvedPath && resolvedPath !== rawOrRealPath) candidates.push(resolvedPath);
+  if (candidates.length === 0) return false;
+  const homeRoots = [HOME];
+  try {
+    const homeReal = await realpath(HOME);
+    if (homeReal && homeReal !== HOME) homeRoots.push(homeReal);
+  } catch {}
+  for (const cand of candidates) {
+    const candLex = resolve(cand);
+    const candReal = await resolveBestEffortRealpath(cand);
+    for (const root of homeRoots) {
+      for (const p of [candLex, candReal]) {
+        const rel = relative(root, p).replace(/\\/g, '/').toLowerCase();
+        if (rel && !rel.startsWith('../') && rel !== '..' && PROTECTED_WRITE_RELPATHS_LOWER.has(rel)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 const MAX_PREVIEW_BYTES = 256 * 1024; // 256KB cap for the read endpoint
 
 // raw 字节入口的并发/时长边界(合同:最多 4 个并行 raw 读,超出 429 FILE_READ_BUSY;
@@ -209,11 +259,14 @@ router.get('/files/list', async (req, res) => {
  */
 router.get('/files/read', async (req, res) => {
   try {
+    if (typeof req.query.path === 'string' && isAbsolute(req.query.path) && await isProtectedHomePath(req.query.path)) {
+      return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
+    }
     const real = await safePath(req.query.path);
     // 凭据/鉴权配置不经通用读端点吐明文:write/delete 早有 PROTECTED_WRITE_RELPATHS 拦,read
     // 之前没有 → authed 客户端/文件树预览能读出 .credentials.json(OAuth token)、network.json
     // (passwordHash)、custom-providers.json(明文 apiKey)。这些各有专用端点,通用读一律 403。
-    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real))) {
+    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || await isProtectedHomePath(req.query.path, real)) {
       return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
     }
     const st = await stat(real);
@@ -446,8 +499,11 @@ router.put('/files/write', async (req, res) => {
     if (Buffer.byteLength(content, 'utf-8') > MAX_WRITE_BYTES) {
       return res.status(413).json({ error: 'file too large to save (>5MB)' });
     }
+    if (typeof p === 'string' && isAbsolute(p) && await isProtectedHomePath(p)) {
+      return res.status(403).json({ error: '该文件受保护,请通过对应的设置界面修改(不可经通用文件写覆盖)' });
+    }
     const real = await safePath(p);
-    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real))) {
+    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || await isProtectedHomePath(p, real)) {
       return res.status(403).json({ error: '该文件受保护,请通过对应的设置界面修改(不可经通用文件写覆盖)' });
     }
     const st = await stat(real);
@@ -475,6 +531,9 @@ router.post('/files/delete', async (req, res) => {
     if (req.body?.confirm !== true) {
       return res.status(400).json({ error: '删除需带 confirm:true 确认' });
     }
+    if (typeof req.body?.path === 'string' && isAbsolute(req.body.path) && await isProtectedHomePath(req.body.path)) {
+      return res.status(403).json({ error: '该文件受保护,不可删除' });
+    }
     const real = await safePath(req.body?.path);
     // 最后一段是符号链接:只删链接本身(unlink),绝不 rm -rf 其指向的目标目录 —— 即便
     // 目标在工作区内,用户点"删除"意图是删这个链接,不是清空它指向的真实目录。safePath 已
@@ -482,13 +541,13 @@ router.post('/files/delete', async (req, res) => {
     const orig = resolve(req.body?.path || '');
     const lst = await lstat(orig).catch(() => null);
     if (lst?.isSymbolicLink()) {
-      if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, orig))) {
+      if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, orig)) || await isProtectedHomePath(orig, real)) {
         return res.status(403).json({ error: '该文件受保护,不可删除' });
       }
       await unlink(orig);
       return res.json({ ok: true, path: orig });
     }
-    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real))) {
+    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || await isProtectedHomePath(req.body?.path, real)) {
       return res.status(403).json({ error: '该文件受保护,不可删除' });
     }
     // 拒绝删除 HOME 本身/已知工作区根:误触根节点的兜底(树 UI 不给根出删除项,双保险)。

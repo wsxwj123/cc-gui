@@ -12,6 +12,7 @@ const PURE_MODULES = [
   'server/utils/api-key-pool.js',
   'server/utils/context-tokens.js',
   'server/utils/upstream-errors.js',
+  'server/utils/gemini-compat.js',
 ];
 
 const STATIC_IMPORT_RE = /\b(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g;

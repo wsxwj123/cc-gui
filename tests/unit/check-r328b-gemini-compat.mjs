@@ -1,0 +1,373 @@
+#!/usr/bin/env node
+// r328b 白盒单元测试：覆盖 gemini-compat.js 核心纯逻辑与 anthropic-proxy 思考签名剥离。
+import assert from 'node:assert/strict';
+import {
+  applyModelTurnSignatures,
+  buildGeminiEndpointURL,
+  buildGeminiRequestHeaders,
+  buildGeminiThinkingConfig,
+  buildGeminiTools,
+  classifyGemini400Degrade,
+  computeOriginHash,
+  computePrevUserDigest,
+  createGeminiUsageAccumulator,
+  extractGeminiUpstreamError,
+  finalizeGeminiAnthropicUsage,
+  generateGeminiToolUseId,
+  hasQueryOrHashInBaseURL,
+  isOfficialGeminiHost,
+  makeFcSigKey,
+  makeTextSigKey,
+  makeThoughtSigKey,
+  makeTurnTailSigKey,
+  MAX_INLINE_DATA_CHARS,
+  normalizeGeminiBaseURL,
+  sanitizeGeminiToolSchema,
+  SKIP_THOUGHT_SIGNATURE_VALIDATOR,
+  ThoughtSignatureStore,
+  anthropicToGeminiRequest,
+  updateGeminiUsageAccumulator,
+  validateGeminiBareModel,
+} from '../../server/utils/gemini-compat.js';
+import {
+  normalizeMessagesForCompat,
+  stripAllThinkingFromAnthropicBody,
+} from '../../server/services/anthropic-proxy.js';
+
+// 1. URL / 官方域 / query/hash / bareModel 校验
+assert.equal(hasQueryOrHashInBaseURL('https://generativelanguage.googleapis.com/v1beta?key=abc'), true);
+assert.equal(hasQueryOrHashInBaseURL('https://example.com/v1beta?'), true);
+assert.equal(hasQueryOrHashInBaseURL('https://example.com/v1beta#frag'), true);
+assert.equal(hasQueryOrHashInBaseURL('https://generativelanguage.googleapis.com/v1beta'), false);
+
+assert.equal(isOfficialGeminiHost('https://generativelanguage.googleapis.com/v1beta'), true);
+assert.equal(isOfficialGeminiHost('https://Generativelanguage.GoogleAPIs.com.:443/v1beta'), true);
+assert.equal(isOfficialGeminiHost('https://generativelanguage.googleapis.com.../v1beta'), true);
+assert.equal(isOfficialGeminiHost('https://googleapis.com./v1beta'), true);
+assert.equal(isOfficialGeminiHost('https://notgoogleapis.com/v1beta'), false);
+assert.equal(isOfficialGeminiHost('https://relay.example.com/googleapis.com'), false);
+
+assert.equal(normalizeGeminiBaseURL('https://relay.example.com/'), 'https://relay.example.com/v1beta');
+assert.equal(normalizeGeminiBaseURL('https://relay.example.com/custom/v1'), 'https://relay.example.com/custom/v1');
+assert.equal(normalizeGeminiBaseURL('https://relay.example.com/v1alpha2/'), 'https://relay.example.com/v1alpha2');
+assert.equal(normalizeGeminiBaseURL('https://relay.example.com/v2beta1'), 'https://relay.example.com/v2beta1');
+
+assert.deepEqual(validateGeminiBareModel('gemini-2.5-flash[1m]'), { ok: true, bareModel: 'gemini-2.5-flash' });
+assert.deepEqual(validateGeminiBareModel('models/gemini-3-pro:exp'), { ok: true, bareModel: 'gemini-3-pro:exp' });
+for (const bad of ['', '../secret', 'a/b', 'a\\b', 'a?x=1', 'a#h', 'a%20b', 'a b', 'a\nb', '-bad', 'a..b', 'x'.repeat(129)]) {
+  assert.equal(validateGeminiBareModel(bad).ok, false, `非法模型名应被拒绝: ${JSON.stringify(bad)}`);
+}
+assert.equal(
+  buildGeminiEndpointURL('https://relay.example.com', 'gemini-2.5:flash', 'streamGenerateContent'),
+  'https://relay.example.com/v1beta/models/gemini-2.5%3Aflash:streamGenerateContent?alt=sse',
+);
+
+const hOff = buildGeminiRequestHeaders({ stream: true, authMode: 'x-goog-api-key', apiKey: 'k1', disableCompression: true });
+assert.equal(hOff['x-goog-api-key'], 'k1');
+assert.equal(hOff.Authorization, undefined);
+assert.equal(hOff.Accept, 'text/event-stream');
+assert.equal(hOff['Accept-Encoding'], 'identity');
+
+// 2. 18 字段白名单 Schema 投影
+{
+  const raw = {
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+    title: 'Root',
+    additionalProperties: false,
+    type: 'object',
+    properties: {
+      __proto__: { type: 'string' },
+      unionField: {
+        type: ['ARRAY', 'string', 'null', 'array'],
+        items: { type: 'integer', format: 'int32', minimum: 0 },
+        minItems: 1,
+        minLength: 2,
+        enum: ['a', 'b'],
+        description: '联合字段',
+      },
+      inferredObj: {
+        properties: { inner: { type: 'string', format: 'uri', maxLength: 10 } },
+        required: ['inner', 'dangling'],
+      },
+      inferredArr: { items: { type: 'number', format: 'double' } },
+      inferredStr: { enum: ['x', 'y'] },
+      numEnum: { type: 'integer', enum: [1, 2, 3], description: '等级' },
+      nullableUnion: {
+        nullable: true,
+        anyOf: [
+          { type: 'null' },
+          { anyOf: [{ type: 'string' }, { type: 'number' }] },
+        ],
+        description: '嵌套可空',
+      },
+      emptyObj: { type: 'object', properties: {} },
+    },
+    required: ['unionField', 'missingProp', 'unionField'],
+  };
+  const proj = sanitizeGeminiToolSchema(raw);
+  const proj2 = sanitizeGeminiToolSchema(proj);
+  assert.deepEqual(proj, proj2, 'Schema 投影必须幂等');
+  assert.equal('$schema' in proj, false);
+  assert.equal('additionalProperties' in proj, false);
+  assert.equal('title' in proj, false);
+  assert.deepEqual(proj.required, ['unionField']);
+
+  const u = proj.properties.unionField;
+  assert.ok(Array.isArray(u.anyOf) && u.anyOf.length === 2);
+  assert.equal('nullable' in u, false, 'anyOf 容器不得保留 nullable');
+  const arrBranch = u.anyOf.find((b) => b.type === 'ARRAY');
+  const strBranch = u.anyOf.find((b) => b.type === 'STRING');
+  assert.equal(arrBranch.nullable, true);
+  assert.equal(arrBranch.minItems, 1);
+  assert.deepEqual(arrBranch.items, { type: 'INTEGER', format: 'int32', minimum: 0 });
+  assert.equal('minLength' in arrBranch, false);
+  assert.equal(strBranch.nullable, true);
+  assert.equal(strBranch.minLength, 2);
+  assert.deepEqual(strBranch.enum, ['a', 'b']);
+  assert.equal('items' in strBranch, false);
+
+  assert.equal(proj.properties.inferredObj.type, 'OBJECT');
+  assert.deepEqual(proj.properties.inferredObj.required, ['inner']);
+  assert.equal('format' in proj.properties.inferredObj.properties.inner, false);
+  assert.equal(proj.properties.inferredArr.type, 'ARRAY');
+  assert.equal(proj.properties.inferredStr.type, 'STRING');
+  assert.equal('enum' in proj.properties.numEnum, false);
+  assert.match(proj.properties.numEnum.description, /1, 2, 3/);
+
+  const nu = proj.properties.nullableUnion;
+  assert.equal('nullable' in nu, false);
+  assert.equal(nu.anyOf[0].nullable, true);
+  assert.equal(nu.anyOf[1].nullable, true);
+  assert.equal('properties' in proj.properties.emptyObj, false);
+
+  // 超深度 12 降级
+  let deep = { type: 'string' };
+  for (let i = 0; i < 16; i += 1) deep = { type: 'object', properties: { n: deep } };
+  const deepProj = sanitizeGeminiToolSchema(deep);
+  let cur = deepProj;
+  let depth = 0;
+  while (cur.properties?.n) { cur = cur.properties.n; depth += 1; }
+  assert.ok(depth <= 13, `超深 Schema 应在 depth=12 处截断降级，实际=${depth}`);
+
+  // 顶层无 properties 或空 properties 省略 parameters
+  const tools = buildGeminiTools([
+    { name: 'noArgs', input_schema: { type: 'object', properties: {} } },
+    { name: 'nonObj', input_schema: { type: 'string' } },
+    { name: 'withArgs', input_schema: { type: 'object', properties: { a: { type: 'string' } } } },
+  ]);
+  assert.equal('parameters' in tools[0].functionDeclarations[0], false);
+  assert.equal('parameters' in tools[0].functionDeclarations[1], false);
+  assert.ok(tools[0].functionDeclarations[2].parameters);
+}
+
+// 3. computePrevUserDigest（含 inlineData 全量 SHA-256 防同文件头碰撞）
+{
+  const head = 'A'.repeat(256);
+  const d1 = computePrevUserDigest({ role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: head + '1' } }] });
+  const d2 = computePrevUserDigest({ role: 'user', parts: [{ inlineData: { mimeType: 'image/png', data: head + '2' } }] });
+  assert.notEqual(d1, d2, 'inlineData 同头不同尾必须产生不同 digest');
+  assert.equal(computePrevUserDigest(null), '');
+}
+
+// 4. ThoughtSignatureStore + 四级尾签名不覆写挂靠 + 哨兵 + LRU 淘汰 + Map 原型安全
+{
+  const store = new ThoughtSignatureStore({ maxEntries: 3, ttlMs: 1000, maxValueBytes: 128 });
+  const originHash = computeOriginHash('https://relay.example.com/v1beta');
+  const id1 = generateGeminiToolUseId();
+  const id2 = generateGeminiToolUseId();
+  assert.match(id1, /^toolu_g_[0-9a-f]{16}$/);
+  assert.notEqual(id1, id2);
+
+  // 原型键安全
+  assert.equal(store.set('__proto__:x', 'sig'), false);
+  const written = applyModelTurnSignatures({
+    prevUserDigest: 'u1',
+    toolCalls: [{ id: id1, sig: 'fc-sig-1' }],
+    textBlocks: [{ text: 'hello', sig: '' }],
+    thinkingBlocks: [{ text: 'think', sig: '' }],
+    trailingSigs: ['tail-to-text', 'tail-to-turn'],
+  }, store, originHash, 100);
+  assert.equal(written, 3);
+  assert.equal(store.get(makeFcSigKey(originHash, id1), 200), 'fc-sig-1');
+  assert.equal(store.get(makeTextSigKey(originHash, 'u1', 'hello'), 200), 'tail-to-text');
+  assert.equal(store.get(makeTurnTailSigKey(originHash, 'u1', [id1]), 200), 'tail-to-turn');
+  assert.equal(store.get(makeThoughtSigKey(originHash, 'u1', 'think'), 200), null);
+
+  // 序列化超上限 LRU 淘汰
+  const s2 = new ThoughtSignatureStore({ maxEntries: 100, ttlMs: 10000, maxValueBytes: 1024 });
+  for (let i = 0; i < 10; i += 1) s2.set(`fc:h:id${i}`, 'S'.repeat(50), 100 + i);
+  const compact = s2.serialize(300, 200);
+  assert.ok(Buffer.byteLength(compact, 'utf8') <= 300);
+  const loaded = new ThoughtSignatureStore({ maxEntries: 100, ttlMs: 10000, maxValueBytes: 1024 });
+  assert.equal(loaded.loadFromObject(JSON.parse(compact), 200), true);
+  assert.equal(loaded.get('fc:h:id0', 200), null, '最旧条目应被淘汰');
+  assert.equal(loaded.get('fc:h:id9', 200), 'S'.repeat(50), '最新条目应保留');
+}
+
+// 5. 错轮 / 重复 / 孤立 tool_result 降级与紧邻 consumedIds 补桩 + 哨兵注入 + 图片白名单
+{
+  const reqRes = anthropicToGeminiRequest({
+    model: 'gemini-2.5-pro',
+    messages: [
+      { role: 'user', content: 'start' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: 'no-sig-thinking' },
+          { type: 'tool_use', id: 'tu_1', name: 'Read', input: { path: 'a' } },
+          { type: 'tool_use', id: 'tu_2', name: 'Grep', input: { q: 'x' } },
+        ],
+      },
+      {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu_2', content: [{ type: 'text', text: 'ok2' }, { type: 'image', source: { type: 'base64', media_type: 'image/svg+xml', data: 'PHN2Zz4=' } }] },
+          { type: 'tool_result', tool_use_id: 'tu_2', content: 'dup2' },
+          { type: 'tool_result', tool_use_id: 'orphan', content: 'bad' },
+          { type: 'image', source: { type: 'url', url: 'https://evil.test/x.png' } },
+        ],
+      },
+      { role: 'assistant', content: 'done' },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'late1' }] },
+    ],
+  }, { bareModel: 'gemini-2.5-pro', originHash: 'origA', sigStore: new ThoughtSignatureStore() });
+
+  const contents = reqRes.request.contents;
+  assert.equal(contents[1].parts.some((p) => p.thought), false, '无签名 thinking 必须省略');
+  assert.equal(contents[1].parts[0].thoughtSignature, SKIP_THOUGHT_SIGNATURE_VALIDATOR, '全无真签名时首个 fc 注入哨兵');
+  assert.equal(contents[2].parts[0].functionResponse.name, 'Read', '缺失 tu_1 必须按顺序补桩置顶');
+  assert.equal(contents[2].parts[0].functionResponse.response.output, '(tool result fed via system context)');
+  assert.equal(contents[2].parts[1].functionResponse.name, 'Grep');
+  assert.equal(contents[2].parts.filter((p) => p.functionResponse).length, 2, '重复/孤立 tool_result 不得生成 functionResponse');
+  assert.ok(contents[2].parts.some((p) => typeof p.text === 'string' && p.text.includes('dup2')));
+  assert.ok(contents[2].parts.some((p) => typeof p.text === 'string' && p.text.includes('orphan')));
+  assert.ok(contents[2].parts.some((p) => typeof p.text === 'string' && p.text.includes('图片链接已忽略')));
+  assert.equal(contents[4].parts.filter((p) => p.functionResponse).length, 0, '迟到错轮 tool_result 必须降级为文本');
+  assert.ok(contents[4].parts.some((p) => typeof p.text === 'string' && p.text.includes('late1')));
+
+  // 内联体积超 16 MiB 拦截
+  const huge = anthropicToGeminiRequest({
+    model: 'gemini-2.5-pro',
+    messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(MAX_INLINE_DATA_CHARS + 1) } }] }],
+  });
+  assert.equal(huge.error, 'INLINE_DATA_TOO_LARGE');
+}
+
+// 6. thinkingConfig 分代映射 & 5 能力位优先级判定
+{
+  assert.deepEqual(buildGeminiThinkingConfig({ thinking: { type: 'enabled' } }, 'gemini-2.5-pro', 4096).config, { includeThoughts: true });
+  assert.deepEqual(buildGeminiThinkingConfig({ thinking: { type: 'enabled' } }, 'gemini-3-pro', 4096).config, { includeThoughts: true });
+  assert.deepEqual(buildGeminiThinkingConfig({ effort: 'high' }, 'gemini-2.5-pro', 1024).config, { thinkingBudget: 1023, includeThoughts: true });
+  assert.deepEqual(buildGeminiThinkingConfig({ effort: 'high' }, 'gemini-2.5-pro', 128).config, { includeThoughts: true });
+  assert.deepEqual(buildGeminiThinkingConfig({ thinking: { type: 'disabled' } }, 'gemini-2.5-pro', 1024).config, { thinkingBudget: 0 });
+  assert.equal(buildGeminiThinkingConfig({ thinking: { type: 'disabled' } }, 'gemini-2.5-pro', 1024, { noZeroThinkingBudget: true }).config, undefined);
+  assert.deepEqual(buildGeminiThinkingConfig({ thinking: { type: 'disabled' } }, 'gemini-3-flash', 1024).config, { thinkingLevel: 'minimal' });
+  assert.equal(buildGeminiThinkingConfig({ thinking: { type: 'disabled' } }, 'gemini-3-flash', 1024, { noMinimalThinkingLevel: true }).config, undefined);
+  assert.equal(buildGeminiThinkingConfig({ effort: 'minimal' }, 'gemini-3-flash', 1024, { noMinimalThinkingLevel: true }).config, undefined);
+  assert.deepEqual(buildGeminiThinkingConfig({ effort: 'xhigh' }, 'gemini-3-flash', 1024).config, { thinkingLevel: 'high', includeThoughts: true });
+
+  assert.equal(classifyGemini400Degrade('Invalid thinking_budget', { sentZeroThinkingBudget: true, sentThinkingConfig: true }, {}), 'noZeroThinkingBudget');
+  assert.equal(classifyGemini400Degrade('minimal not allowed', { sentMinimalThinkingLevel: true, sentThinkingConfig: true }, {}), 'noMinimalThinkingLevel');
+  assert.equal(classifyGemini400Degrade('Unknown name "id" at function_call', { sentFunctionCallId: true }, {}), 'stripFunctionCallId');
+  assert.equal(classifyGemini400Degrade('thoughtSignature unsupported', { sentThoughtSignature: true }, {}), 'stripThoughtSignature');
+  assert.equal(classifyGemini400Degrade('Thinking is not supported', { sentThinkingConfig: true }, {}), 'noThinkingConfig');
+}
+
+// 7. usageMetadata 累计覆盖与错误前置归一
+{
+  const acc = createGeminiUsageAccumulator();
+  updateGeminiUsageAccumulator(acc, { promptTokenCount: 100, cachedContentTokenCount: 40, candidatesTokenCount: 10, thoughtsTokenCount: 5 });
+  updateGeminiUsageAccumulator(acc, { promptTokenCount: null, candidatesTokenCount: -1, thoughtsTokenCount: 12 });
+  const u = finalizeGeminiAnthropicUsage(acc);
+  assert.equal(u.input_tokens, 60);
+  assert.equal(u.cache_read_input_tokens, 40);
+  assert.equal(u.output_tokens, 22);
+  assert.equal(u.cache_creation_input_tokens, 0);
+
+  const e401 = extractGeminiUpstreamError({
+    error: { code: 400, status: 'INVALID_ARGUMENT', message: 'bad', details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'API_KEY_INVALID' }] },
+  }, 400);
+  assert.equal(e401.effectiveStatus, 401);
+  assert.deepEqual(e401.codes, ['invalid_api_key']);
+
+  const e429 = extractGeminiUpstreamError([{
+    error: {
+      code: 429,
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'limit',
+      details: [
+        { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '2.1s' },
+        { '@type': 'type.googleapis.com/google.rpc.QuotaFailure', violations: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel' }] },
+      ],
+    },
+  }], 429);
+  assert.equal(e429.retryAfterSec, 3);
+  assert.equal(e429.isDailyQuota, true);
+  assert.deepEqual(e429.codes, ['quota_exceeded']);
+
+  // 自然语言含 PerDay 但 quotaId 不含时不得误判日配额
+  const e429NotDaily = extractGeminiUpstreamError({
+    error: {
+      code: 429,
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'PerDay mentioned in text',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.QuotaFailure', violations: [{ quotaId: 'RequestsPerMinute', description: 'PerDay hint' }] }],
+    },
+  }, 429);
+  assert.equal(e429NotDaily.isDailyQuota, false);
+
+  // SSE 内嵌错误（httpStatus=null）：采用 error.code 作为 baseStatus
+  const eEmbedded = extractGeminiUpstreamError({
+    error: {
+      code: 429,
+      status: 'RESOURCE_EXHAUSTED',
+      message: 'rate limited',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '4.2s' }],
+    },
+  }, null);
+  assert.equal(eEmbedded.effectiveStatus, 429);
+  assert.equal(eEmbedded.retryAfterSec, 5);
+
+  // systemInstruction 数组保留独立 text parts
+  const sysReq = anthropicToGeminiRequest({
+    model: 'gemini-2.5-flash',
+    system: [{ type: 'text', text: '规则一' }, { type: 'text', text: '   ' }, { type: 'text', text: '规则二' }],
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  assert.deepEqual(sysReq.request.systemInstruction.parts, [{ text: '规则一' }, { text: '规则二' }]);
+}
+
+// 8. anthropic-proxy 空串签名剥离与反应式全量剥离（保留 undefined signature）
+{
+  const norm = JSON.parse(normalizeMessagesForCompat(Buffer.from(JSON.stringify({
+    messages: [
+      { role: 'user', content: 'q' },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 'empty-sig', signature: '' }] },
+      { role: 'user', content: 'follow' },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 'no-sig-field' }, { type: 'text', text: 'ok' }] },
+    ],
+  }))).toString('utf8')).messages;
+  assert.equal(norm[0].role, 'user');
+  assert.equal(norm[0].content.length, 2, '剔除空串签名消息后相邻 user 应合并');
+  assert.equal(norm[1].content.some((b) => b.type === 'thinking' && b.thinking === 'no-sig-field'), true, '无 signature 字段非空 thinking 必须保留');
+
+  const stripped = stripAllThinkingFromAnthropicBody(Buffer.from(JSON.stringify({
+    messages: [
+      { role: 'user', content: 'a' },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 't', signature: 'foreign' }] },
+      { role: 'user', content: 'b' },
+    ],
+  })));
+  assert.equal(stripped.changed, true);
+  assert.equal(stripped.empty, false);
+  const sMsgs = JSON.parse(stripped.body.toString('utf8')).messages;
+  assert.equal(sMsgs.length, 1);
+  assert.equal(sMsgs[0].role, 'user');
+
+  const allEmpty = stripAllThinkingFromAnthropicBody(Buffer.from(JSON.stringify({
+    messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'only' }] }],
+  })));
+  assert.equal(allEmpty.empty, true);
+}
+
+console.log('check-r328b-gemini-compat: all passed');

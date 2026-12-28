@@ -13377,7 +13377,7 @@ function ProviderManager({ initialEditId = null }) {
               借鉴 <a href="https://github.com/farion1231/cc-switch" target="_blank" rel="noreferrer" className="text-accent hover:underline">CC Switch</a>。切换会改写 <code className="font-mono">~/.claude/settings.json</code>（自动备份），<b>对新发的消息生效</b>。
             </p>
             <p className="text-[10px] text-ink-faint font-body mt-1 leading-snug border-t border-canvas-deep/40 pt-1">
-              <b>原理(协议路由)</b>：和 <a href="https://github.com/farion1231/cc-switch" target="_blank" rel="noreferrer" className="text-accent hover:underline">cc-switch</a> 一样把 Claude 模型名映射到第三方。OpenAI 格式经本地代理 <code className="font-mono">8788</code> 做协议翻译、Anthropic 格式经 <code className="font-mono">8789</code> 透传换 token —— 都是<b>本机中转</b>，非直连官方。若本机运行常驻代理服务，切换时改写为其端口 <code className="font-mono">8798</code> / <code className="font-mono">8799</code>，GUI 关闭后转发不中断。
+              <b>原理(协议路由)</b>：和 <a href="https://github.com/farion1231/cc-switch" target="_blank" rel="noreferrer" className="text-accent hover:underline">cc-switch</a> 一样把 Claude 模型名映射到第三方。OpenAI 格式经本地代理 <code className="font-mono">8788</code> 做协议翻译、Anthropic 格式经 <code className="font-mono">8789</code> 透传换 token、Gemini 原生格式经本地代理 <code className="font-mono">8790</code> 做协议翻译 —— 都是<b>本机中转</b>，非直连官方。若本机运行常驻代理服务，切换时改写为其端口 <code className="font-mono">8798</code> / <code className="font-mono">8799</code>，GUI 关闭后转发不中断。
             </p>
           </div>
           {/* 新增/编辑表单挂列表顶部:打开新增无需滚到底,点编辑也统一定位到顶部表单。 */}
@@ -14038,11 +14038,12 @@ function MobileMenuRow({ icon: Icon, label, value, onClick, danger = false, chev
 }
 
 function MobileSegmented({ options, onChange }) {
+  const compact = options.length >= 3;
   return (
-    <div className="flex items-center gap-1 rounded-panel bg-canvas-warm p-0.5">
+    <div className={`flex items-center ${compact ? 'gap-0.5' : 'gap-1'} rounded-panel bg-canvas-warm p-0.5`}>
       {options.map((o) => (
         <button key={String(o.value)} onClick={() => onChange(o.value)}
-          className={`flex-1 flex items-center justify-center gap-1 py-2 rounded-lg text-[12px] font-body transition-colors ${
+          className={`flex-1 min-w-0 flex items-center justify-center ${compact ? 'gap-0.5 px-1 text-[11px] sm:text-[12px] whitespace-nowrap' : 'gap-1 text-[12px]'} py-2 rounded-lg font-body transition-colors ${
             o.active ? 'bg-accent text-on-accent shadow-panel' : 'text-ink-muted hover:text-ink'}`}>
           {o.icon && <o.icon size={13} />}{o.label}
         </button>
@@ -14657,7 +14658,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       const d = await r.json();
       // r181:借已保存 Key 而地址改了 —— 后端没发请求,给的是提示不是连接失败,原样显示。
       if (d.code === 'STORED_KEY_URL_MISMATCH') { setTestResult({ ok: false, notice: true, error: d.error }); setBusy(''); return; }
-      setTestResult(d.ok ? { ok: true, model } : { ok: false, error: d.error || `HTTP ${d.status || '错误'}` });
+      setTestResult(d.ok ? { ok: true, model } : { ok: false, error: (typeof d.error === 'string' ? d.error : d.error?.message) || `HTTP ${d.status || '错误'}` });
     } catch (e) { setTestResult({ ok: false, error: e.message }); }
     setBusy('');
   };
@@ -14729,7 +14730,9 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       // r181:上游跳转被拒(UPSTREAM_REDIRECT)时报错已说清原因,不再附下面这段说明(对它是误导)。
       const tail = e.code === 'UPSTREAM_REDIRECT' ? '' : type === 'openai'
         ? '\n\nOpenAI 兼容端点通常 /v1/models 可用。常见原因:\n• 上面 API Key 没填或填错\n• 端点路径有出入(部分网关需要 /v1 后缀)\n• 网络/防火墙拦截\n也可直接在下方「模型」框手填模型 ID(每行一个)再保存。'
-        : '\n\n很多 Claude 协议中转(如 MiMo 等)不提供 /v1/models 接口,这很正常。直接在下方「模型」框手填模型 ID(每行一个)再保存即可。';
+        : type === 'gemini'
+          ? '\n\nGemini 原生协议使用 /models 接口。常见原因:\n• 上面 API Key 没填或填错\n• Base URL 误带了 /openai 后缀（原生协议通常应去掉）\n• 网络/防火墙拦截\n也可直接在下方「模型」框手填模型 ID(每行一个)再保存。'
+          : '\n\n很多 Claude 协议中转(如 MiMo 等)不提供 /v1/models 接口,这很正常。直接在下方「模型」框手填模型 ID(每行一个)再保存即可。';
       confirmDialog('拉取模型失败：' + e.message + tail);
     }
     setBusy('');
@@ -14794,8 +14797,10 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       }
     }
     const parsedModels = parseModels();
-    if (eff.type === 'openai' && parsedModels.length === 0) {
-      return confirmDialog('OpenAI 兼容 Provider 至少需要一个模型 ID。可以先点「拉取模型」,或在「模型」框每行填一个。');
+    if ((eff.type === 'openai' || eff.type === 'gemini') && parsedModels.length === 0) {
+      return confirmDialog(eff.type === 'gemini'
+        ? 'Gemini 原生 Provider 至少需要一个模型 ID。可以先点「拉取模型」,或在「模型」框每行填一个。'
+        : 'OpenAI 兼容 Provider 至少需要一个模型 ID。可以先点「拉取模型」,或在「模型」框每行填一个。');
     }
     // 提醒设默认模型:不设的话新会话/未指定模型的调用回退到列表第一个。多模型时才提醒。
     const hasDefault = defaultModel && parsedModels.includes(defaultModel);
@@ -14920,6 +14925,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       <MobileSegmented onChange={setType} options={[
         { value: 'openai', label: 'OpenAI 兼容', active: type === 'openai' },
         { value: 'anthropic', label: 'Anthropic 兼容', active: type === 'anthropic' },
+        { value: 'gemini', label: 'Gemini 原生', active: type === 'gemini' },
       ]} />
       {/* 内置 provider 模板(Bug #2):一键填好 name/type/baseURL/models,
           用户只需填 API key 然后保存。编辑模式下不显示(避免误覆盖用户已有配置)。 */}
@@ -14948,7 +14954,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
             <option value="">— 选模板自动填充 —</option>
             {/* 只显示与当前所选协议(type)匹配的模板,避免"选了 Anthropic 兼容却点到
                 OpenAI 型 deepseek"这类协议错配(用户实报)。切 segmented 即换这组。 */}
-            <optgroup label={type === 'anthropic' ? 'Anthropic 兼容' : 'OpenAI 兼容'}>
+            <optgroup label={type === 'gemini' ? 'Gemini 原生' : type === 'anthropic' ? 'Anthropic 兼容' : 'OpenAI 兼容'}>
               {BUILTIN_PROVIDERS.filter((p) => p.type === type).map((p) => (
                 <option key={p.id} value={p.id}>{p.name}</option>
               ))}
@@ -15009,6 +15015,11 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
         </div>
       )}
       <input data-testid="provider-baseurl" className={`${inputCls} font-mono`} placeholder="Base URL (https://...)" value={baseURL} onChange={(e) => setBaseURL(e.target.value)} />
+      {type === 'gemini' && /\/openai\/?(?:[?#].*)?$/i.test(baseURL.trim()) && (
+        <p data-testid="gemini-openai-suffix-hint" className="text-[11px] text-warning font-body leading-relaxed">
+          提示：当前已选「Gemini 原生」协议，但 Base URL 以 <code className="font-mono">/openai</code> 结尾。原生协议通常应去掉 <code className="font-mono">/openai</code> 后缀（例如 <code className="font-mono">https://generativelanguage.googleapis.com/v1beta</code>）。
+        </p>
+      )}
       <input className={`${inputCls} font-mono`} type="password" placeholder={isEdit ? 'API Key(留空 = 不修改)' : 'API Key'} value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
       {/* r328: 多 Key 轮换池、健康态恢复与 Ollama 原生端点显式标记 */}
       <ProviderKeyPoolEditor
