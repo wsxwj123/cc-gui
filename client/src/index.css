@@ -380,8 +380,8 @@
   --scrollbar-thumb: rgba(255, 255, 255, 0.12);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
 
-  --cg-hover:         color-mix(in srgb, var(--color-ink) 9%, transparent);
-  --cg-hover-strong:  color-mix(in srgb, var(--color-ink) 15%, transparent);
+  --cg-hover:         color-mix(in srgb, var(--color-ink) 11%, transparent);
+  --cg-hover-strong:  color-mix(in srgb, var(--color-ink) 16%, transparent);
   --cg-warn-bg:       color-mix(in srgb, var(--color-warning) 13%, transparent);
   --cg-warn-border:   color-mix(in srgb, var(--color-warning) 32%, transparent);
   --cg-warn-ink:      color-mix(in srgb, var(--color-warning) 48%, var(--color-ink));
