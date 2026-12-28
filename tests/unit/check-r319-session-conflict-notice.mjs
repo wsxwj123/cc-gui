@@ -1,10 +1,15 @@
 #!/usr/bin/env node
 // 白盒单测：r319-session-conflict-notice
-// 全面覆盖 client/src/utils/sessionNotices.js 的全部判定边界、有界存储淘汰、防明文密钥存储，
-// 并核验 useWebSocket.js 与 App.jsx 的核心接入锚点。
+// 全面覆盖：
+// 1. client/src/utils/sessionNotices.js 的全部判定边界、无基线/分页前插防误报、有界存储淘汰、防原型污染与防明文密钥；
+// 2. server/utils/provider-env.js 的 computeProviderFingerprint（本地 8788/8789/8798/8799 回环代理切换、
+//    URL userinfo/?key 清洗不泄密、尾斜杠归一、不可解析 URL 摘要、UTF-8 BOM 一致性）；
+// 3. useWebSocket.js 与 App.jsx 的核心接入、禁止忽略触发建档与干净草稿新建锚点。
 // Run: node tests/unit/check-r319-session-conflict-notice.mjs
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   detectProviderMismatch,
@@ -17,6 +22,11 @@ import {
   SESSION_PROVIDER_STORAGE_KEY,
   DISMISSED_PROVIDER_STORAGE_KEY,
 } from '../../client/src/utils/sessionNotices.js';
+import {
+  computeProviderFingerprint,
+  hashProviderSecret,
+  normalizeProviderBase,
+} from '../../server/utils/provider-env.js';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 let passed = 0;
@@ -198,6 +208,17 @@ check('isExternalSessionWrite: 流式中与本端写入宽限期内一律返回 
   }), true);
 });
 
+check('isExternalSessionWrite: 无基线(prevCount<=0)与头部加载更早分页前插(prevLastId===nextLastId)绝不误报', () => {
+  // 首屏首次装载（prevCount === 0）
+  assert.equal(isExternalSessionWrite({
+    isStreaming: false, lastSelfWriteAt: 0, now: 20_000, prevCount: 0, nextCount: 24, prevLastId: null, nextLastId: 'm24',
+  }), false, 'prevCount === 0 无基线时不得误报外部写入');
+  // 顶部「加载更早消息」头部前插：count 增长但尾部最新消息 ID 未变
+  assert.equal(isExternalSessionWrite({
+    isStreaming: false, lastSelfWriteAt: 0, now: 20_000, prevCount: 120, nextCount: 240, prevLastId: 'm240', nextLastId: 'm240',
+  }), false, '分页前插(prevLastId === nextLastId)不得误报外部写入');
+});
+
 check('isExternalSessionWrite: 无新增返回 false，新增或满页尾 ID 变更返回 true', () => {
   assert.equal(isExternalSessionWrite({
     isStreaming: false, prevCount: 10, nextCount: 10, prevLastId: 'm10', nextLastId: 'm10',
@@ -208,7 +229,7 @@ check('isExternalSessionWrite: 无新增返回 false，新增或满页尾 ID 变
   assert.equal(isExternalSessionWrite({
     isStreaming: false, prevCount: 10, nextCount: 0, prevLastId: 'm10', nextLastId: null,
   }), false);
-  // 数量增长
+  // 数量增长且尾部更新
   assert.equal(isExternalSessionWrite({
     isStreaming: false, prevCount: 10, nextCount: 12, prevLastId: 'm10', nextLastId: 'm12',
   }), true);
@@ -222,7 +243,7 @@ check('isExternalSessionWrite: 无新增返回 false，新增或满页尾 ID 变
   }), true);
 });
 
-// ── 3. 有界持久化工具 ─────────────────────────────────────────
+// ── 3. 有界持久化与防原型污染 ─────────────────────────────────
 check('无 localStorage 环境读写不抛错且安全返回 null', () => {
   assert.equal(readSessionProviderRecord('sess-1'), null);
   assert.equal(readDismissedProviderFp('sess-1'), null);
@@ -248,15 +269,29 @@ check('有界存储读写正常、支持损坏数据容错，且绝不持久化�
 
   writeDismissedProviderFp('sess-safe', 'official|abcdef123456', mem);
   assert.equal(readDismissedProviderFp('sess-safe', mem), 'official|abcdef123456');
-  // 传空清除忽略状态
   writeDismissedProviderFp('sess-safe', null, mem);
   assert.equal(readDismissedProviderFp('sess-safe', mem), null);
 
-  // 损坏 JSON 容错
   mem.setItem(SESSION_PROVIDER_STORAGE_KEY, '{corrupted-json');
   assert.equal(readSessionProviderRecord('sess-safe', mem), null);
   mem.setItem(DISMISSED_PROVIDER_STORAGE_KEY, '[]');
   assert.equal(readDismissedProviderFp('sess-safe', mem), null);
+});
+
+check('__proto__ / constructor / prototype 键名被安全拒绝且不污染 Object.prototype', () => {
+  const mem = makeMemoryStorage();
+  for (const badKey of ['__proto__', 'constructor', 'prototype']) {
+    writeSessionProviderRecord(badKey, { fp: 'evil|111', label: 'Evil' }, mem);
+    writeDismissedProviderFp(badKey, 'evil|111', mem);
+    assert.equal(readSessionProviderRecord(badKey, mem), null, `${badKey} 不得被读出`);
+    assert.equal(readDismissedProviderFp(badKey, mem), null, `${badKey} 不得被读出`);
+  }
+  assert.equal(({}).fp, undefined, 'Object.prototype 绝不可被污染');
+
+  // 即使存储中已被外部注入 __proto__ JSON，读取也须剔除且返回 null
+  mem.setItem(SESSION_PROVIDER_STORAGE_KEY, '{"__proto__":{"fp":"polluted|1","label":"x"},"ok":{"fp":"official|2","label":"OK"}}');
+  assert.equal(readSessionProviderRecord('__proto__', mem), null);
+  assert.equal(readSessionProviderRecord('ok', mem)?.fp, 'official|2');
 });
 
 check(`有界存储超 ${STORAGE_MAX_ENTRIES} 条时自动淘汰最旧项，刷新旧条可免于淘汰`, () => {
@@ -269,11 +304,9 @@ check(`有界存储超 ${STORAGE_MAX_ENTRIES} 条时自动淘汰最旧项，刷�
       writeSessionProviderRecord(`s-${i}`, { fp: `fp-${i}`, label: `L-${i}` }, mem);
       writeDismissedProviderFp(`d-${i}`, `fp-${i}`, mem);
     }
-    // 刷新 s-0 与 d-0，使其成为最新项
     writeSessionProviderRecord('s-0', { fp: 'fp-0-refreshed', label: 'L-0' }, mem);
     writeDismissedProviderFp('d-0', 'fp-0-refreshed', mem);
 
-    // 再写入 5 条新记录 -> s-1..s-5 与 d-1..d-5 被淘汰，s-0/d-0 保留
     for (let i = STORAGE_MAX_ENTRIES; i < STORAGE_MAX_ENTRIES + 5; i += 1) {
       writeSessionProviderRecord(`s-${i}`, { fp: `fp-${i}`, label: `L-${i}` }, mem);
       writeDismissedProviderFp(`d-${i}`, `fp-${i}`, mem);
@@ -297,18 +330,150 @@ check(`有界存储超 ${STORAGE_MAX_ENTRIES} 条时自动淘汰最旧项，刷�
   }
 });
 
-// ── 4. 前端接入契约核验 ───────────────────────────────────────
-check('useWebSocket.js 与 App.jsx 具备 r319 完整事件与横幅锚点', () => {
-  const wsSrc = readFileSync(root + 'client/src/hooks/useWebSocket.js', 'utf8');
+// ── 4. 后端 computeProviderFingerprint 统一加固验证 ──────────
+check('computeProviderFingerprint: 本地 openai-active / anthropic-active 环回代理切换指纹必变且不泄密', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'r319-fp-proxy-'));
+  try {
+    const settingsPath = path.join(dir, 'settings.json');
+    const oaPath = path.join(dir, 'openai-active.json');
+    const anPath = path.join(dir, 'anthropic-active.json');
+
+    // OpenAI 环回代理（settings.json 恒为 127.0.0.1:8788 + 占位 token）
+    fs.writeFileSync(settingsPath, JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8788', ANTHROPIC_AUTH_TOKEN: 'sk-openai-proxy' },
+    }));
+    const keyA = 'sk-upstream-openai-secret-A';
+    const keyB = 'sk-upstream-openai-secret-B';
+    fs.writeFileSync(oaPath, JSON.stringify({
+      providerId: 'oa-prov-1',
+      baseURL: 'https://api.vendor-a.example/v1/',
+      credHash: hashProviderSecret(keyA),
+    }));
+    const fpOa1 = computeProviderFingerprint({ settingsPath, openaiActivePath: oaPath, anthropicActivePath: anPath });
+    assert.ok(fpOa1.length >= 8 && !fpOa1.includes(keyA), `OpenAI 代理指纹应有效且不含明文: ${fpOa1}`);
+
+    // 切换到另一 OpenAI 上游（或换账号 key）-> 指纹必变
+    fs.writeFileSync(oaPath, JSON.stringify({
+      providerId: 'oa-prov-2',
+      baseURL: 'https://api.vendor-b.example/v1',
+      credHash: hashProviderSecret(keyB),
+    }));
+    const fpOa2 = computeProviderFingerprint({ settingsPath, openaiActivePath: oaPath, anthropicActivePath: anPath });
+    assert.notEqual(fpOa2, fpOa1, '切换 OpenAI 本地代理上游后 providerFp 必须变化');
+    assert.ok(!fpOa2.includes(keyB), 'OpenAI 代理指纹绝不得泄露明文密钥');
+
+    // 切换到 Anthropic 透传代理（localhost:8789 / 8799）
+    fs.rmSync(oaPath, { force: true });
+    fs.writeFileSync(settingsPath, JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: 'http://localhost:8789', ANTHROPIC_AUTH_TOKEN: 'sk-cgui-anthropic-proxy' },
+    }));
+    const tok1 = 'sk-relay-token-1';
+    const tok2 = 'sk-relay-token-2';
+    fs.writeFileSync(anPath, JSON.stringify({
+      providerId: 'an-relay-1',
+      baseURL: 'https://relay.example/anthropic',
+      credHash: hashProviderSecret(tok1),
+    }));
+    const fpAn1 = computeProviderFingerprint({ settingsPath, openaiActivePath: oaPath, anthropicActivePath: anPath });
+    fs.writeFileSync(anPath, JSON.stringify({
+      providerId: 'an-relay-1',
+      baseURL: 'https://relay.example/anthropic',
+      credHash: hashProviderSecret(tok2),
+    }));
+    const fpAn2 = computeProviderFingerprint({ settingsPath, openaiActivePath: oaPath, anthropicActivePath: anPath });
+    assert.notEqual(fpAn1, fpAn2, 'Anthropic 本地代理更换上游 Token 后 providerFp 必须变化');
+    assert.ok(!fpAn1.includes(tok1) && !fpAn2.includes(tok2), 'Anthropic 代理指纹绝不得泄露明文 Token');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+check('computeProviderFingerprint: URL 含 userinfo/?key 不泄密、尾斜杠归一、非法 URL 走摘要且支持 UTF-8 BOM', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'r319-fp-url-'));
+  try {
+    const noActive = path.join(dir, 'absent.json');
+    const urlSecretUser = 'secret-user-name';
+    const urlSecretPass = 'secret-pass-word';
+    const urlQueryKey1 = 'sk-query-alpha-999';
+    const urlQueryKey2 = 'sk-query-beta-888';
+
+    const fpQ1 = computeProviderFingerprint({
+      settingsRaw: { env: { ANTHROPIC_BASE_URL: `https://${urlSecretUser}:${urlSecretPass}@relay.example/v1/?key=${urlQueryKey1}#frag` } },
+      openaiActivePath: noActive,
+      anthropicActivePath: noActive,
+    });
+    const fpQ2 = computeProviderFingerprint({
+      settingsRaw: { env: { ANTHROPIC_BASE_URL: `https://${urlSecretUser}:${urlSecretPass}@relay.example/v1?key=${urlQueryKey2}` } },
+      openaiActivePath: noActive,
+      anthropicActivePath: noActive,
+    });
+    for (const leaked of [urlSecretUser, urlSecretPass, urlQueryKey1, urlQueryKey2, '?key=', '#frag']) {
+      assert.ok(!fpQ1.includes(leaked) && !fpQ2.includes(leaked), `providerFp 绝不得包含 URL 凭据或查询片段: ${leaked}`);
+    }
+    assert.ok(fpQ1.startsWith('https://relay.example/v1|'), `应规范化为干净 origin+path，实际=${fpQ1}`);
+    assert.notEqual(fpQ1, fpQ2, 'URL 查询参数里的密钥变更必须导致指纹变化');
+
+    // 尾斜杠归一
+    const fpNoSlash = computeProviderFingerprint({
+      settingsRaw: { env: { ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic', ANTHROPIC_AUTH_TOKEN: 'tok-x' } },
+      openaiActivePath: noActive,
+      anthropicActivePath: noActive,
+    });
+    const fpWithSlash = computeProviderFingerprint({
+      settingsRaw: { env: { ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic///', ANTHROPIC_AUTH_TOKEN: 'tok-x' } },
+      openaiActivePath: noActive,
+      anthropicActivePath: noActive,
+    });
+    assert.equal(fpNoSlash, fpWithSlash, '尾斜杠差异不得引起假切换');
+
+    // 非法 URL 绝不回显原串
+    const badRaw = 'not-a-valid-url-with-secret-token-xyz';
+    const normBad = normalizeProviderBase(badRaw);
+    assert.ok(normBad.base.startsWith('opaque:') && !normBad.base.includes('secret-token-xyz'));
+    const fpBad = computeProviderFingerprint({
+      settingsRaw: { env: { ANTHROPIC_BASE_URL: badRaw } },
+      openaiActivePath: noActive,
+      anthropicActivePath: noActive,
+    });
+    assert.ok(!fpBad.includes('secret-token-xyz'), '非法 URL 原串绝不得回显在 providerFp 中');
+
+    // UTF-8 BOM 一致性
+    const payload = JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic', ANTHROPIC_AUTH_TOKEN: 'tok-bom-test' },
+    });
+    const plainFile = path.join(dir, 'plain.json');
+    const bomFile = path.join(dir, 'bom.json');
+    fs.writeFileSync(plainFile, payload, 'utf8');
+    fs.writeFileSync(bomFile, `\uFEFF${payload}`, 'utf8');
+    const fpPlain = computeProviderFingerprint({ settingsPath: plainFile, openaiActivePath: noActive, anthropicActivePath: noActive });
+    const fpBom = computeProviderFingerprint({ settingsPath: bomFile, openaiActivePath: noActive, anthropicActivePath: noActive });
+    assert.equal(fpBom, fpPlain, '带 UTF-8 BOM 与无 BOM 的 settings.json 必须产出完全一致的 providerFp');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── 5. 前端接入与安全修正锚点核验 ─────────────────────────────
+check('useWebSocket.js 与 App.jsx 具备 r319 完整事件、横幅、防篡改建档与干净草稿锚点', () => {
+  const wsSrc = fs.readFileSync(path.join(root, 'client', 'src', 'hooks', 'useWebSocket.js'), 'utf8');
   assert.ok(wsSrc.includes('export function sendSessionFocus('), 'useWebSocket 须导出 sendSessionFocus');
   assert.ok(wsSrc.includes("case 'session-peers':"), 'useWebSocket 须处理 session-peers 帧');
+  assert.ok(wsSrc.includes('latestFocusSessionIds.includes(data.sessionId)'), '迟到 session-peers 帧须按当前聚焦列表过滤');
   assert.ok(wsSrc.includes("'cgui:session-peers'"), 'useWebSocket 须派发 cgui:session-peers');
   assert.ok(wsSrc.includes('providerFp: data.providerFp || null'), 'provider-change 须附带 detail.providerFp');
 
-  const appSrc = readFileSync(root + 'client/src/App.jsx', 'utf8');
+  const appSrc = fs.readFileSync(path.join(root, 'client', 'src', 'App.jsx'), 'utf8');
   assert.ok(appSrc.includes('data-testid="session-conflict-notice"'), 'App.jsx 须渲染 session-conflict-notice');
   assert.ok(appSrc.includes('data-testid="session-provider-mismatch-notice"'), 'App.jsx 须渲染 session-provider-mismatch-notice');
   assert.ok(appSrc.includes('sendSessionFocus('), 'App.jsx 须上报聚焦会话列表');
+  assert.ok(appSrc.includes('readDismissedProviderFp(sid) === currentProviderInfo.providerFp'), '自动建档须跳过已忽略指纹');
+
+  const bannerIdx = appSrc.indexOf('data-testid="session-provider-mismatch-notice"');
+  assert.ok(bannerIdx >= 0);
+  const bannerSlice = appSrc.slice(bannerIdx, bannerIdx + 1600);
+  assert.ok(!bannerSlice.includes('migrateSessionKey'), '提醒条「新建会话」绝不得调用 migrateSessionKey');
+  assert.ok(bannerSlice.includes("firstPrompt: '新会话'"), '提醒条「新建会话」须按标准口径构造干净草稿');
+  assert.ok(bannerSlice.includes('setPaneMessages(i, [], null)'), '提醒条「新建会话」须经 paneIndexNow() 清空窗格消息');
 });
 
 console.log(`\ncheck-r319-session-conflict-notice: 通过 ${passed} 项，失败 ${failed} 项`);

@@ -4,6 +4,11 @@
 const STORAGE_MAX_ENTRIES = 200;
 const SESSION_PROVIDER_STORAGE_KEY = 'cgui-session-provider-records-v1';
 const DISMISSED_PROVIDER_STORAGE_KEY = 'cgui-session-provider-dismissed-v1';
+const FORBIDDEN_STORAGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeStorageKey(key) {
+  return typeof key === 'string' && key.length > 0 && !FORBIDDEN_STORAGE_KEYS.has(key);
+}
 
 // 官方 Anthropic 下明确不属于 Claude 家族的第三方模型标识
 const NON_CLAUDE_MODEL_RE = /(?:^|[/:_.-])(deepseek|glm|gpt-|o1(?:$|[._:-])|o3(?:$|[._:-])|o4(?:$|[._:-])|kimi|moonshot|qwen|gemini|mimo|minimax)/i;
@@ -102,6 +107,10 @@ export function isExternalSessionWrite({
 
   const pCount = Math.max(0, Number(prevCount) || 0);
   const nCount = Math.max(0, Number(nextCount) || 0);
+  // 无历史基线（首屏加载或未完成归属建立）一律不判外部写入
+  if (pCount <= 0) return false;
+  // 尾部最新消息 ID 未变（例如顶部「加载更早消息」分页前插导致 count 增长）一律不判外部写入
+  if (prevLastId && nextLastId && nextLastId === prevLastId) return false;
   if (nCount <= pCount && nextLastId === prevLastId) {
     return false;
   }
@@ -124,15 +133,21 @@ function getStorage(storage) {
 }
 
 function readBoundedMap(key, storage) {
+  const out = Object.create(null);
   const ls = getStorage(storage);
-  if (!ls) return {};
+  if (!ls) return out;
   try {
     const raw = ls.getItem(key);
-    if (!raw) return {};
+    if (!raw) return out;
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out;
+    for (const k of Object.keys(parsed)) {
+      if (!isSafeStorageKey(k) || !Object.hasOwn(parsed, k)) continue;
+      out[k] = parsed[k];
+    }
+    return out;
   } catch {
-    return {};
+    return out;
   }
 }
 
@@ -140,23 +155,26 @@ function writeBoundedMap(key, map, storage, maxEntries = STORAGE_MAX_ENTRIES) {
   const ls = getStorage(storage);
   if (!ls) return;
   try {
-    const entries = Object.entries(map);
+    const entries = Object.entries(map).filter(([k]) => isSafeStorageKey(k) && Object.hasOwn(map, k));
     if (entries.length > maxEntries) {
       // 按 updatedAt 升序（同时间戳按既有插入顺序）淘汰最旧项，保证始终 <= maxEntries
       entries.sort((a, b) => (Number(a[1]?.updatedAt) || 0) - (Number(b[1]?.updatedAt) || 0));
       const trimmed = entries.slice(entries.length - maxEntries);
-      const next = {};
+      const next = Object.create(null);
       for (const [k, v] of trimmed) next[k] = v;
       ls.setItem(key, JSON.stringify(next));
       return;
     }
-    ls.setItem(key, JSON.stringify(map));
+    const clean = Object.create(null);
+    for (const [k, v] of entries) clean[k] = v;
+    ls.setItem(key, JSON.stringify(clean));
   } catch { /* 存储不可写或超额时静默兜底，不影响主流程 */ }
 }
 
 export function readSessionProviderRecord(sessionId, storage) {
-  if (typeof sessionId !== 'string' || !sessionId) return null;
+  if (!isSafeStorageKey(sessionId)) return null;
   const map = readBoundedMap(SESSION_PROVIDER_STORAGE_KEY, storage);
+  if (!Object.hasOwn(map, sessionId)) return null;
   const entry = map[sessionId];
   if (!entry || typeof entry.fp !== 'string' || !entry.fp) return null;
   return {
@@ -167,27 +185,28 @@ export function readSessionProviderRecord(sessionId, storage) {
 }
 
 export function writeSessionProviderRecord(sessionId, record, storage) {
-  if (typeof sessionId !== 'string' || !sessionId) return;
+  if (!isSafeStorageKey(sessionId)) return;
   const fp = typeof record?.fp === 'string' ? record.fp.trim() : '';
   if (!fp) return;
   const label = typeof record?.label === 'string' ? record.label.trim().slice(0, 80) : '';
   const map = readBoundedMap(SESSION_PROVIDER_STORAGE_KEY, storage);
   // 删除后重插，保证最近写入排在末尾，同毫秒批量写入也可稳定淘汰最旧项
-  delete map[sessionId];
+  if (Object.hasOwn(map, sessionId)) delete map[sessionId];
   map[sessionId] = { fp, label, updatedAt: Date.now() };
   writeBoundedMap(SESSION_PROVIDER_STORAGE_KEY, map, storage);
 }
 
 export function readDismissedProviderFp(sessionId, storage) {
-  if (typeof sessionId !== 'string' || !sessionId) return null;
+  if (!isSafeStorageKey(sessionId)) return null;
   const map = readBoundedMap(DISMISSED_PROVIDER_STORAGE_KEY, storage);
+  if (!Object.hasOwn(map, sessionId)) return null;
   const entry = map[sessionId];
   if (!entry || typeof entry.fp !== 'string' || !entry.fp) return null;
   return entry.fp;
 }
 
 export function writeDismissedProviderFp(sessionId, fp, storage) {
-  if (typeof sessionId !== 'string' || !sessionId) return;
+  if (!isSafeStorageKey(sessionId)) return;
   const map = readBoundedMap(DISMISSED_PROVIDER_STORAGE_KEY, storage);
   const cleanFp = typeof fp === 'string' ? fp.trim() : '';
   if (!cleanFp) {
@@ -197,7 +216,7 @@ export function writeDismissedProviderFp(sessionId, fp, storage) {
     }
     return;
   }
-  delete map[sessionId];
+  if (Object.hasOwn(map, sessionId)) delete map[sessionId];
   map[sessionId] = { fp: cleanFp, updatedAt: Date.now() };
   writeBoundedMap(DISMISSED_PROVIDER_STORAGE_KEY, map, storage);
 }

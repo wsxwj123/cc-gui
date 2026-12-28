@@ -7,7 +7,8 @@ import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import { join, isAbsolute, dirname } from 'path';
 import { homedir } from 'os';
-import { createHash, randomUUID } from 'crypto';
+import { randomUUID } from 'crypto';
+import { computeProviderFingerprint, hashProviderSecret, normalizeProviderBase } from '../utils/provider-env.js';
 import { checkWorkspacePath, checkFileInsideDir, isPathInside, resolveProjectDirName } from '../utils/safe-path.js';
 import { parseAvatar, sanitizeAvatar, AVATAR_FILE_RE } from '../utils/avatar.js';
 import { createConnection } from 'node:net';
@@ -1124,8 +1125,10 @@ router.get('/provider', async (_req, res) => {
   try {
     let env = {};
     let apiKeyHelper = '';
+    let settingsObj = {};
     try {
       const settings = parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8'));
+      if (settings && typeof settings === 'object') settingsObj = settings;
       if (settings && settings.env && typeof settings.env === 'object') env = settings.env;
       if (typeof settings?.apiKeyHelper === 'string') apiKeyHelper = settings.apiKeyHelper;
     } catch {}
@@ -1169,11 +1172,13 @@ router.get('/provider', async (_req, res) => {
     let protocol = 'anthropic';
     try { await readFile(OPENAI_ACTIVE_PATH, 'utf-8'); protocol = 'openai'; } catch {}
 
-    // r319: 非敏感只读 Provider 指纹（与 server/index.js broadcastProviderChange 同口径），
-    // 绝不返回明文 Token / Key，供前端检测跨账号/跨 Provider 续接旧会话。
-    const fpBase = String(env.ANTHROPIC_BASE_URL || env.ANTHROPIC_API_URL || 'official');
-    const fpCred = String(env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || apiKeyHelper || '');
-    const providerFp = `${fpBase}|${createHash('sha256').update(fpCred).digest('hex').slice(0, 12)}`;
+    // r319: 统一调用 provider-env.js 的非敏感只读指纹算法（兼容 BOM、URL 清洗与本地回环代理上游），
+    // 与 WS provider-change 严格同口径且绝不返回明文 Token / Key。
+    const providerFp = computeProviderFingerprint({
+      settingsRaw: settingsObj,
+      openaiActivePath: OPENAI_ACTIVE_PATH,
+      anthropicActivePath: ANTHROPIC_ACTIVE_PATH,
+    });
 
     res.json({ baseUrl, providerHint, model, protocol, hasAuthKey, providerFp });
   } catch (err) {
@@ -1674,12 +1679,27 @@ async function switchToOpenAIUpstream(up, requestedModel, res) {
     await mkdir(join(homedir(), '.claude-gui'), { recursive: true });
     // defaultModel(若有)写入 marker,供 model-resolver 在 model-less relay 兜底时
     // 用它而非 models[0]。
-    const marker = { providerId: up.id, name: up.name, model, models };
+    const marker = {
+      providerId: up.id,
+      name: up.name,
+      baseURL: normalizeProviderBase(up.baseURL).base,
+      credHash: hashProviderSecret(up.apiKey),
+      model,
+      models,
+    };
     if (up.defaultModel && models.includes(up.defaultModel)) marker.defaultModel = up.defaultModel;
     await writeFile(OPENAI_ACTIVE_PATH, JSON.stringify(marker));
   } catch {}
   await unlink(ANTHROPIC_ACTIVE_PATH).catch(() => {}); // off the anthropic proxy
   await writeActiveProviderId(up.id);
+  try {
+    const providerFp = computeProviderFingerprint({
+      settingsPath: SETTINGS_PATH,
+      openaiActivePath: OPENAI_ACTIVE_PATH,
+      anthropicActivePath: ANTHROPIC_ACTIVE_PATH,
+    });
+    broadcast({ type: 'provider-change', path: SETTINGS_PATH, providerFp });
+  } catch {}
   res.json({ ok: true, name: up.name, model, via: 'openai-proxy' });
 }
 
@@ -1771,6 +1791,7 @@ async function switchToAnthropicUpstream(up, requestedModel, res) {
     await mkdir(join(homedir(), '.claude-gui'), { recursive: true });
     const marker = {
       providerId: up.id, name: up.name, baseURL: up.baseURL,
+      credHash: hashProviderSecret(up.authToken),
       model: activeModel, models: up.models || [],
     };
     if (up.defaultModel && (up.models || []).includes(up.defaultModel)) marker.defaultModel = up.defaultModel;
@@ -1778,6 +1799,14 @@ async function switchToAnthropicUpstream(up, requestedModel, res) {
   } catch {}
   await unlink(OPENAI_ACTIVE_PATH).catch(() => {}); // off the openai proxy
   await writeActiveProviderId(up.id);
+  try {
+    const providerFp = computeProviderFingerprint({
+      settingsPath: SETTINGS_PATH,
+      openaiActivePath: OPENAI_ACTIVE_PATH,
+      anthropicActivePath: ANTHROPIC_ACTIVE_PATH,
+    });
+    broadcast({ type: 'provider-change', path: SETTINGS_PATH, providerFp });
+  } catch {}
   res.json({ ok: true, name: up.name, model: activeModel, via: 'anthropic-proxy' });
 }
 

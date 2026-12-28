@@ -420,8 +420,12 @@ export function useWebSocket() {
               }));
               break;
             case 'session-peers':
-              // r319: 同一会话被多宿主/多窗口同时打开时的实时连接数通知
-              if (typeof data.sessionId === 'string' && Number.isFinite(Number(data.peers))) {
+              // r319: 同一会话被多宿主/多窗口同时打开时的实时连接数通知（仅接收当前仍在聚焦列表中的会话，忽略迟到帧）
+              if (
+                typeof data.sessionId === 'string'
+                && Number.isFinite(Number(data.peers))
+                && latestFocusSessionIds.includes(data.sessionId)
+              ) {
                 const peers = Math.max(0, Number(data.peers));
                 latestPeersBySession.set(data.sessionId, peers);
                 window.dispatchEvent(new CustomEvent('cgui:session-peers', {
@@ -638,7 +642,14 @@ export function useWebSocket() {
         // 判官建议1:先摘掉老 socket 的 onclose 再重连 —— 否则切前台时老 socket 的
         // onclose 事件可能在 connect() 之后补触发、再排一个 3s 重连定时器;弱网下新
         // 连接握手 >3s 时定时器先响 → 双连接(重复广播/toast)。摘掉后彻底无竞态。
-        if (ws) { ws.onclose = null; try { ws.close(); } catch {} }
+        if (ws) {
+          if (activeWsForFocus === ws) {
+            activeWsForFocus = null;
+            latestPeersBySession.clear();
+          }
+          ws.onclose = null;
+          try { ws.close(); } catch {}
+        }
         if (reconnectRef.current) { clearTimeout(reconnectRef.current); reconnectRef.current = null; }
         connect();
       } else if (ws.readyState === 1) {
@@ -657,7 +668,10 @@ export function useWebSocket() {
         reconnectRef.current = null;
       }
       if (wsRef.current) {
-        if (activeWsForFocus === wsRef.current) activeWsForFocus = null;
+        if (activeWsForFocus === wsRef.current) {
+          activeWsForFocus = null;
+          latestPeersBySession.clear();
+        }
         wsRef.current.onclose = null; // prevent reconnect after unmount
         try { wsRef.current.close(); } catch {}
       }
