@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { writeCrashLog } from '../../../server/routes/client-log.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -72,7 +72,7 @@ function startBackend({ home, port }) {
     CGUI_DISABLE_FILE_WATCHER: '1',
     CGUI_OPEN_BROWSER: '0',
   });
-  const child = spawn(process.execPath, ['--import', PRELOAD, ENTRY], {
+  const child = spawn(process.execPath, ['--import', pathToFileURL(PRELOAD).href, ENTRY], {
     cwd: home,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
