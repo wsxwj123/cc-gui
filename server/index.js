@@ -138,7 +138,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // 覆盖带 bot 本地版丢 bots.local.js/FDA)都以此为准。
 const IS_LOCAL_BUILD = existsSync(join(__dirname, 'routes', 'bots.local.js'));
 
-import { getBundledBinDirs, isBundledNodeFallbackActive, resolveBundledTool } from './utils/bundled-tools.js';
+import { filterPathDirs, getBundledBinDirs, getToolchainEnvSnapshot } from './utils/bundled-tools.js';
 // Tauri 启动的 server 从 GUI 进程继承 PATH,通常缺少用户 shell 里手工加的目录。
 // curl install.sh 装的 claude 落在 ~/.claude/local/bin(macOS/Linux/Windows 一致),
 // npm i -g 装的在 ~/.local/bin 或 NPM prefix。Tauri spawn 不走 shell,这些路径
@@ -168,15 +168,16 @@ import { getBundledBinDirs, isBundledNodeFallbackActive, resolveBundledTool } fr
     );
   }
   const sep = process.platform === 'win32' ? ';' : ':';
-  const existing = (process.env.PATH || '').split(sep);
+  const existing = filterPathDirs(process.env.PATH || '');
   const lower = (s) => process.platform === 'win32' ? s.toLowerCase() : s;
   const existingLower = new Set(existing.map(lower));
-  // r326: 前置经校验的内置工具目录；若当前处于随包 Node 回退态，把实际运行系统 Node 目录置于内置 bin 之前。
-  const bundledNode = resolveBundledTool('node');
-  const fb = isBundledNodeFallbackActive({ bundledNodePath: bundledNode?.path || null });
+  // r326: 通过 getToolchainEnvSnapshot() 显式判定回退态，不经会被回退短路的 resolveBundledTool('node') 反推。
+  const tcSnap = getToolchainEnvSnapshot();
+  const bundledDirs = getBundledBinDirs();
+  const isFallback = !tcSnap.nodeMeta.bundled && (bundledDirs.length > 0 || String(process.env.CGUI_BUNDLED_NODE_FALLBACK || '') === '1');
   const priorityDirs = [
-    ...(fb.active && process.execPath ? [dirname(process.execPath)] : []),
-    ...getBundledBinDirs(),
+    ...(isFallback && process.execPath ? [dirname(process.execPath)] : []),
+    ...bundledDirs,
   ];
   const candidateDirs = [...priorityDirs, ...dirs];
   const toAdd = [];
@@ -188,13 +189,15 @@ import { getBundledBinDirs, isBundledNodeFallbackActive, resolveBundledTool } fr
     seenAdd.add(k);
     toAdd.push(d);
   }
-  // 即使已有 PATH 含优先级目录，也要保证 priorityDirs 位于最前
+  // 即使已有 PATH 含优先级目录，也要保证 priorityDirs 位于最前且整体已过滤非法相对段
   if (priorityDirs.length) {
     const priKeys = new Set(priorityDirs.filter(Boolean).map(lower));
     const rest = [...toAdd.filter((d) => !priKeys.has(lower(d))), ...existing.filter((d) => d && !priKeys.has(lower(d)))];
     process.env.PATH = [...priorityDirs.filter(Boolean), ...rest].join(sep);
   } else if (toAdd.length) {
     process.env.PATH = [...toAdd, ...existing].join(sep);
+  } else {
+    process.env.PATH = existing.join(sep);
   }
   // Y1:再问 npm 自己的全局 prefix(用户可能 `npm config set prefix` 到任意目录,
   // npm 不会替用户写 shell PATH → "装成功但 GUI 检测不到"的根因)。异步补挂,

@@ -335,7 +335,7 @@ function defaultAnchorAndCandidates({ resourcesDir, repoRoot, platform = process
 function hasPartialMarker(runtimeDir, readdirFn = fs.readdirSync) {
   try {
     const names = readdirFn(runtimeDir);
-    return names.some((n) => n === '.partial' || /partial/i.test(n));
+    return names.includes('.partial');
   } catch {
     return false;
   }
@@ -470,7 +470,9 @@ function validateSingleBundledTool(info, toolName, {
   });
   if (!check.ok) return { ok: false, reason: check.reason, path: null };
 
-  const meta = Object.hasOwn(info.manifest.tools, toolName) ? info.manifest.tools[toolName] : null;
+  const TOOL_MANIFEST_ALIAS = Object.freeze({ bash: 'git', uvx: 'uv' });
+  const manifestKey = Object.hasOwn(TOOL_MANIFEST_ALIAS, toolName) ? TOOL_MANIFEST_ALIAS[toolName] : toolName;
+  const meta = Object.hasOwn(info.manifest.tools, manifestKey) ? info.manifest.tools[manifestKey] : null;
   const version = meta?.version ?? (toolName === 'npm' || toolName === 'npx' ? info.manifest.npmVersion : null);
   return {
     ok: true,
@@ -483,15 +485,17 @@ function validateSingleBundledTool(info, toolName, {
   };
 }
 
-/** 判定当前 Node 进程是否处于随包 Node 回退模式。 */
+/** 判定当前 Node 进程是否处于随包 Node 回退模式（环境变量大小写不敏感读取）。 */
 export function isBundledNodeFallbackActive({
   env = process.env,
   execPath = process.execPath,
   bundledNodePath = null,
   platform = process.platform,
 } = {}) {
-  if (env && env.CGUI_BUNDLED_NODE_FALLBACK === '1') {
-    return { active: true, reason: sanitizeFallbackReason(env.CGUI_BUNDLED_NODE_FALLBACK_REASON) };
+  const fbFlag = readEnvCaseInsensitive(env, 'CGUI_BUNDLED_NODE_FALLBACK', 'win32');
+  if (String(fbFlag ?? '') === '1') {
+    const fbReason = readEnvCaseInsensitive(env, 'CGUI_BUNDLED_NODE_FALLBACK_REASON', 'win32');
+    return { active: true, reason: sanitizeFallbackReason(fbReason) };
   }
   if (bundledNodePath) {
     const curReal = realpathSafe(execPath) || execPath;
@@ -777,10 +781,16 @@ export function applyBundledToolchainEnv(env, {
     // CLAUDE_CODE_GIT_BASH_PATH: settings.json 非空（去空白后非空）优先，否则回落已校验内置 bash.exe
     const userBash = readEnvCaseInsensitive(settingsEnv, 'CLAUDE_CODE_GIT_BASH_PATH', platform);
     if (typeof userBash === 'string' && userBash.trim().length > 0) {
+      for (const k of Object.keys(env)) {
+        if (k.toLowerCase() === 'claude_code_git_bash_path') delete env[k];
+      }
       env.CLAUDE_CODE_GIT_BASH_PATH = userBash;
     } else {
       const bundledBash = validateSingleBundledTool(info, 'bash', { platform, lstatFn, realpathFn, readlinkFn });
       if (bundledBash?.ok) {
+        for (const k of Object.keys(env)) {
+          if (k.toLowerCase() === 'claude_code_git_bash_path') delete env[k];
+        }
         env.CLAUDE_CODE_GIT_BASH_PATH = bundledBash.path;
       }
     }
@@ -966,9 +976,14 @@ export function getLocalToolchainDiagnostics({
   if (info.partial || !info.valid) {
     const overallStatus = info.partial ? 'partial' : 'invalid';
     const itemStatus = info.partial ? 'missing' : 'invalid';
+    const fb = isBundledNodeFallbackActive({ env, execPath, platform });
     for (const key of TOOLCHAIN_KEYS) {
-      if (key === 'node' && info.partial) {
-        tools[key] = missingOrInvalidTool(key, 'fallback_system', 'partial_runtime');
+      if (key === 'node' && (info.partial || fb.active)) {
+        tools[key] = missingOrInvalidTool(
+          key,
+          'fallback_system',
+          info.partial ? 'partial_runtime' : (fb.reason || info.reason || 'invalid_runtime'),
+        );
       } else {
         tools[key] = missingOrInvalidTool(key, itemStatus, info.reason || overallStatus);
       }

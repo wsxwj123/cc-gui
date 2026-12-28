@@ -662,7 +662,7 @@ function generateSegmentSummary(segment, model) {
       const args = ['-p', '--permission-mode', 'plan', '--no-session-persistence', '--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'];
       if (model) args.push('--model', model);
       mkdirSync(compactCwd, { recursive: true }); // 必须同步建目录:spawn 的 cwd 不存在 = 首次必失败
-      proc = claudeSpawn(args, { cwd: compactCwd, stdio: ['pipe', 'pipe', 'pipe'], env: cleanChildEnv() });
+      proc = claudeSpawn(args, { cwd: compactCwd, stdio: ['pipe', 'pipe', 'pipe'], env: cleanChildEnv({ workspaceCwd: compactCwd }) });
       // r145 F9:CLI 先退出(没装好 / 秒崩 / 被杀)时,剩余 prompt 写进已关闭的管道 → stdin 以 'error' 事件抛 EPIPE
       // (异步,外面的 try 接不住),不监听就是未捕获异常。摘要拿不到按空处理,吞掉即可。
       proc.stdin?.on('error', () => {});

@@ -9182,7 +9182,7 @@ router.post('/chat/btw', async (req, res) => {
   }
   let proc;
   try {
-    proc = claudeSpawn(args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: cleanChildEnv() });
+    proc = claudeSpawn(args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: cleanChildEnv({ workspaceCwd: cwd }) });
     // r145 F9:CLI 先退出(没装好 / 秒崩 / 被杀)时,剩余 prompt 写进已关闭的管道 → stdin 以 'error' 事件抛 EPIPE
     // (异步,外面的 try 接不住),不监听就是未捕获异常。CLI 退了 close 照常收尾、回错误,这里吞掉即可。
     proc.stdin?.on('error', () => {});
@@ -9594,7 +9594,7 @@ router.get('/context/:sessionId', async (req, res) => {
   if (mcpjsonNoMcp) args.push('--mcp-config', '{"mcpServers":{}}', '--strict-mcp-config'); // 名单读不全:不起任何 MCP 服务器
   let proc;
   try {
-    proc = claudeSpawn(args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv(), shell: false });
+    proc = claudeSpawn(args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], env: cleanChildEnv({ workspaceCwd: cwd }), shell: false });
   } catch (e) {
     // r249b(接口 3.3):带拦截名单的临时设置文件写不出(Windows 经 cmd.exe 时由 claudeSpawn 落盘)→ 命令行没起,按拿不到回
     if (e?.code === 'CLI_SETTINGS_WRITE_FAILED') return res.json({ available: false, reason: 'SETTINGS_WRITE_FAILED' });
