@@ -655,7 +655,7 @@ const SENSITIVE_PAGE_HELPER_JS = `
   const isSensitiveTree = (el) => {
     if (!el) return false;
     let cur = el.nodeType === 1 ? el : el.parentElement;
-    for (let depth = 0; cur && depth < 10; depth += 1) {
+    for (let depth = 0; cur && depth < 32; depth += 1) {
       if (isSensitiveNode(cur)) return true;
       cur = cur.parentElement;
     }
@@ -705,12 +705,18 @@ const SENSITIVE_PAGE_HELPER_JS = `
     const type = String((el.getAttribute && el.getAttribute('type')) || '').toLowerCase().slice(0, 32);
     const ac = String((el.getAttribute && el.getAttribute('autocomplete')) || '').toLowerCase().slice(0, 64);
     const name = String((el.getAttribute && el.getAttribute('name')) || '').slice(0, 64);
+    const id = String(el.id || '').slice(0, 64);
     const aria = String((el.getAttribute && el.getAttribute('aria-label')) || '').slice(0, 100);
+    const ph = String((el.getAttribute && el.getAttribute('placeholder')) || '').slice(0, 100);
+    const tid = String((el.getAttribute && el.getAttribute('data-testid')) || '').slice(0, 100);
     if (tag) out.controlTag = tag;
     if (type) out.controlType = type;
     if (ac) out.controlAutocomplete = ac;
     if (name) out.controlName = name;
+    if (id) out.controlId = id;
     if (aria) out.controlAriaLabel = aria;
+    if (ph) out.controlPlaceholder = ph;
+    if (tid) out.controlTestId = tid;
     return out;
   };
 `;
@@ -841,8 +847,17 @@ export function buildAnnotationOverlaySyncExpression(bindingName, stateKey, mode
     if (state.cleanupClearSel) { state.cleanupClearSel(); state.cleanupClearSel = null; }
     shadow.innerHTML = '';
 
+    const STOP_BUBBLE_EVENTS = [
+      'keydown', 'keyup', 'keypress',
+      'beforeinput', 'input',
+      'compositionstart', 'compositionupdate', 'compositionend',
+      'paste', 'copy', 'cut',
+      'click', 'mousedown', 'mouseup',
+      'pointerdown', 'pointerup',
+      'focusin', 'focusout',
+    ];
     const stopBubbleAll = (el) => {
-      for (const evtName of ['keydown', 'keyup', 'keypress', 'input', 'click', 'mousedown', 'pointerdown']) {
+      for (const evtName of STOP_BUBBLE_EVENTS) {
         el.addEventListener(evtName, (ev) => { ev.stopPropagation(); }, false);
       }
     };
@@ -850,7 +865,7 @@ export function buildAnnotationOverlaySyncExpression(bindingName, stateKey, mode
     const style = document.createElement('style');
     style.textContent = [
       '.badge{position:fixed;pointer-events:auto;width:22px;height:22px;border-radius:999px;background:#2563eb;color:#fff;font:600 11px/22px system-ui;text-align:center;cursor:pointer;border:none;box-shadow:0 2px 6px rgba(0,0,0,.25);}',
-      '.plus{position:fixed;pointer-events:auto;width:24px;height:24px;border-radius:999px;background:#111827;color:#fff;font:700 14px/24px system-ui;text-align:center;cursor:pointer;border:none;display:none;}',
+      '.plus{position:fixed;pointer-events:auto;width:24px;height:24px;border-radius:999px;background:#111827;color:#fff;font:700 14px/24px system-ui;text-align:center;cursor:pointer;border:none;display:none;user-select:none;-webkit-user-select:none;}',
       '.pop{position:fixed;pointer-events:auto;width:300px;background:#fff;color:#111;border:1px solid #cbd5e1;border-radius:8px;padding:10px;box-shadow:0 8px 24px rgba(0,0,0,.18);font:12px/1.4 system-ui;}',
       '.pop textarea{width:100%;min-height:60px;box-sizing:border-box;padding:6px;border:1px solid #cbd5e1;border-radius:4px;margin-bottom:6px;resize:vertical;font:inherit;}',
       '.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;}',
@@ -932,6 +947,7 @@ export function buildAnnotationOverlaySyncExpression(bindingName, stateKey, mode
       b.style.left = left + 'px';
       b.title = it.comment || '';
       b.setAttribute('aria-label', '编辑评论 #' + it.number);
+      stopBubbleAll(b);
       b.onclick = (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
@@ -946,6 +962,12 @@ export function buildAnnotationOverlaySyncExpression(bindingName, stateKey, mode
       plus.type = 'button';
       plus.textContent = '+';
       plus.setAttribute('aria-label', '添加页面评论');
+      const preserveSelectionOnPlus = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      };
+      plus.addEventListener('mousedown', preserveSelectionOnPlus, false);
+      plus.addEventListener('pointerdown', preserveSelectionOnPlus, false);
       stopBubbleAll(plus);
       shadow.appendChild(plus);
       let hoverEl = null;
@@ -1063,7 +1085,8 @@ export function buildAnnotationOverlaySyncExpression(bindingName, stateKey, mode
         pendingKind = 'element';
         positionPlusForRect(el.getBoundingClientRect());
       };
-      const onSelCheck = () => {
+      const onSelCheck = (ev) => {
+        if (ev && ev.target === state.host) return;
         if (shadow.querySelector('.pop')) return;
         const selObj = window.getSelection ? window.getSelection() : null;
         const txt = selObj ? String(selObj.toString() || '').trim() : '';
@@ -1116,6 +1139,18 @@ export function buildAnnotationOverlaySyncExpression(bindingName, stateKey, mode
     }
     return { synced: true };
   })()`;
+}
+
+// 从 CDP Page.getLayoutMetrics 推导并钳制 DPR 到 [1, 4]，严禁读取可能被页面污染的主世界 DPR
+export function deriveScreenshotDprFromMetrics(metrics) {
+  const cssVw = Number(metrics?.cssVisualViewport?.clientWidth || metrics?.cssLayoutViewport?.clientWidth || 0);
+  const rawVw = Number(metrics?.visualViewport?.clientWidth || metrics?.layoutViewport?.clientWidth || 0);
+  let ratio = 1;
+  if (cssVw > 0 && rawVw > 0) {
+    ratio = rawVw / cssVw;
+  }
+  if (!Number.isFinite(ratio) || ratio < 1) return 1;
+  return Math.min(4, ratio);
 }
 
 // ── 受管浏览器实例类（封装 CDP 会话、全 Target 拦截、截图与 1A 评论内存控制器）──
@@ -1820,19 +1855,17 @@ class ManagedBrowserInstance {
     const run = (async () => {
       let res;
       try {
-        // 读取当前视口偏移与 DPR，按 maxWidth 实际缩放，确保滚动页与高分屏输出真实像素宽 <= maxWidth
+        // 读取当前视口偏移并从 Page.getLayoutMetrics 推导 DPR（钳制至 [1, 4]，绝不读取主世界 DPR），
+        // 按 maxWidth 实际缩放，确保滚动页与高分屏输出真实像素宽 <= maxWidth
         let clip = null;
         try {
-          const [metrics, dprEval] = await Promise.all([
-            this.sendCdp('Page.getLayoutMetrics', {}, tab.sessionId, 2000),
-            this.sendCdp('Runtime.evaluate', { expression: 'Number(window.devicePixelRatio) || 1', returnByValue: true }, tab.sessionId, 1500).catch(() => null),
-          ]);
+          const metrics = await this.sendCdp('Page.getLayoutMetrics', {}, tab.sessionId, 2000);
           const rect = metrics?.cssVisualViewport || metrics?.visualViewport || metrics?.cssLayoutViewport || metrics?.layoutViewport;
           const vw = Number(rect?.clientWidth || rect?.width || 0);
           const vh = Number(rect?.clientHeight || rect?.height || 0);
           const vx = Number(rect?.pageX || 0);
           const vy = Number(rect?.pageY || 0);
-          const dpr = Math.max(1, Number(dprEval?.result?.value) || 1);
+          const dpr = deriveScreenshotDprFromMetrics(metrics);
           if (vw > 0 && vh > 0) {
             const scale = Math.min(1, maxWidth / Math.max(1, vw * dpr));
             clip = { x: Math.max(0, vx), y: Math.max(0, vy), width: vw, height: vh, scale };
@@ -2205,6 +2238,7 @@ class ManagedBrowserInstance {
         url: val.url || tab.url || 'about:blank',
         snippet: val.snippet,
         sensitive: val.sensitive === true,
+        controlSensitive: val.controlSensitive === true,
       }, { requireComment: false });
       return {
         ok: true,
@@ -2242,6 +2276,15 @@ class ManagedBrowserInstance {
               elementLabel: picked.elementLabel || '',
               snippet: picked.snippet || '',
               sensitive: picked.sensitive === true,
+              controlSensitive: picked.controlSensitive === true,
+              controlTag: picked.controlTag,
+              controlType: picked.controlType,
+              controlAutocomplete: picked.controlAutocomplete,
+              controlName: picked.controlName,
+              controlId: picked.controlId,
+              controlAriaLabel: picked.controlAriaLabel,
+              controlPlaceholder: picked.controlPlaceholder,
+              controlTestId: picked.controlTestId,
             }, { requireComment: false });
             resolve({
               ok: true,

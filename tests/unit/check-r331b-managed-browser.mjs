@@ -37,6 +37,7 @@ import {
   buildAnnotationOverlaySyncExpression,
   buildMacFocusJxaScript,
   buildSelectionCaptureExpression,
+  deriveScreenshotDprFromMetrics,
   isWinProcessCreatedAfterSpawn,
   issueManagedBrowserMcpToken,
   parseLinuxProcNetTcp,
@@ -353,21 +354,43 @@ await check('9. R3 安全收口：全链路敏感子树脱敏（>64元素/select
   assert.equal(formatted.promptText.includes('SHOULD_NOT_LEAK_AC'), false);
   assert.equal(formatted.promptText.includes('SHOULD_NOT_LEAK_FLAG'), false);
 
-  // 9b) 隔离世界敏感检测无 64 元素截断、支持 TreeWalker 上限 Fail-Closed、划选锁定防 onMove 覆写、弹窗阻断冒泡、focusin 与 CSS.escape
+  // 9b) 隔离世界敏感检测无 64 元素截断、祖先深度 32、支持 TreeWalker 上限 Fail-Closed、划选锁定防 onMove 覆写、
+  //     全 composed 事件阻断冒泡、点击 + 防清选区、onSelCheck 跳过 state.host、focusin 与 CSS.escape
   const overlayExpr = buildAnnotationOverlaySyncExpression('bind_x', 'state_x', true, []);
   assert.equal(overlayExpr.includes('i < 64'), false, 'isSensitiveTree 不得截断于 64 个元素');
+  assert.ok(overlayExpr.includes('depth < 32'), 'isSensitiveTree 祖先遍历深度须放宽至 32');
   assert.ok(overlayExpr.includes('createTreeWalker') && overlayExpr.includes('MAX_SENS_WALK_NODES'));
   assert.ok(overlayExpr.includes('isSelectionSensitive(selObj)'), 'onSelCheck 必须使用完整跨节点区间敏感检测');
   assert.ok(overlayExpr.includes('lockedSelection'), '必须锁定划选态防止 onMove 覆写');
   assert.ok(overlayExpr.includes('stopBubbleAll'), '弹窗必须阻断所有 composed 事件冒泡');
+  for (const evt of ['beforeinput', 'compositionstart', 'compositionupdate', 'compositionend', 'paste', 'copy', 'cut', 'mouseup', 'pointerup', 'focusin', 'focusout']) {
+    assert.ok(overlayExpr.includes(`'${evt}'`), `stopBubbleAll 必须覆盖 ${evt}`);
+  }
+  assert.ok(overlayExpr.includes('stopBubbleAll(b)'), '#N 徽标按钮必须挂载 stopBubbleAll');
+  assert.ok(overlayExpr.includes('user-select:none') && overlayExpr.includes('-webkit-user-select:none'), '.plus 必须禁止文本选中');
+  assert.ok(overlayExpr.includes("plus.addEventListener('mousedown', preserveSelectionOnPlus") && overlayExpr.includes("plus.addEventListener('pointerdown', preserveSelectionOnPlus") && overlayExpr.includes('ev.preventDefault()'), 'plus mousedown/pointerdown 必须 preventDefault 防止清除选区');
+  assert.ok(overlayExpr.includes('if (ev && ev.target === state.host) return;'), 'onSelCheck 必须跳过 state.host');
+  assert.ok(overlayExpr.includes('out.controlId') && overlayExpr.includes('out.controlPlaceholder') && overlayExpr.includes('out.controlTestId'), 'extractSafeControlMeta 须补齐 controlId/controlPlaceholder/controlTestId');
   assert.ok(overlayExpr.includes('focusin'), '标注态必须监听 focusin 浮出 +');
   assert.ok(overlayExpr.includes('escapeCssIdent(el.id)'), '必须统一使用 CSS.escape 转义 id');
   const selExpr = buildSelectionCaptureExpression();
   assert.ok(selExpr.includes('isSelectionSensitive(selObj)'));
   const ctrlSrc = fs.readFileSync(path.resolve('server/services/managed-browser-controller.js'), 'utf8');
   assert.equal(ctrlSrc.includes('document.body.innerText'), false, 'mcpSnapshot 严禁直读 document.body.innerText');
+  assert.equal(ctrlSrc.includes('window.devicePixelRatio'), false, 'captureScreenshot 严禁从主世界直读 window.devicePixelRatio');
+  assert.ok(ctrlSrc.includes('controlTestId: picked.controlTestId'), 'captureAnnotation 元素点选须转发 control* 元数据');
   const ttlMatch = ctrlSrc.match(/SUBRESOURCE_DNS_CACHE_TTL_MS\s*=\s*([0-9_]+)/);
   assert.ok(ttlMatch && Number(ttlMatch[1].replace(/_/g, '')) <= 2000, '子资源缓存 TTL 必须 <= 2000ms');
+
+  // 9b2) 截图 DPR 推导与 [1, 4] 钳制
+  assert.equal(deriveScreenshotDprFromMetrics(null), 1);
+  assert.equal(deriveScreenshotDprFromMetrics({ cssVisualViewport: { clientWidth: 1000 }, visualViewport: { clientWidth: 2000 } }), 2);
+  assert.equal(deriveScreenshotDprFromMetrics({ cssVisualViewport: { clientWidth: 1000 }, visualViewport: { clientWidth: 9999 } }), 4);
+  assert.equal(deriveScreenshotDprFromMetrics({ cssVisualViewport: { clientWidth: 1000 }, visualViewport: { clientWidth: 500 } }), 1);
+
+  // 9b3) macOS detect 缓存键涵盖 Helpers 独立普通二进制
+  const detectSrc = fs.readFileSync(path.resolve('server/services/managed-browser-detect.js'), 'utf8');
+  assert.ok(detectSrc.includes('hfile:${ent.name}:${entLst.size}:${entLst.mtimeMs}'), 'Helpers/ 独立普通二进制文件须纳入验签缓存键');
 
   // 9c) 子资源缓存键先验语法：含 @ 凭据 / 端口 0 / 非法协议直接拒且不产生缓存键
   for (const bad of ['https://u:p@example.com/a.js', 'http://127.0.0.1:0/x', 'file:///etc/passwd']) {

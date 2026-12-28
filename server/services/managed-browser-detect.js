@@ -204,16 +204,26 @@ async function verifyMacAppSignature({ kind, appBundlePath, binaryPath, plistPat
         `fwcr:${fwCodeResLst.size}:${fwCodeResLst.mtimeMs}`,
       );
 
-      // 枚举 Helpers/*.app，将全部内嵌 Helper 二进制与 CodeResources 纳入缓存键，且主 Helper 必存在
+      // 枚举 Helpers/ 下全部 *.app 与独立普通二进制文件（如 chrome_crashpad_handler / app_mode_loader），全部纳入缓存键，且主 Helper 必存在
       const helpersDir = path.join(fwDirReal, 'Helpers');
       const helpersLst = fs.lstatSync(helpersDir);
       if (helpersLst.isSymbolicLink() || !helpersLst.isDirectory()) {
         return { verified: false, verifyReason: 'untrusted_signature' };
       }
-      const helperApps = fs.readdirSync(helpersDir, { withFileTypes: true })
-        .filter((ent) => ent.name.endsWith('.app') && !ent.isSymbolicLink() && ent.isDirectory())
-        .map((ent) => ent.name)
-        .sort();
+      const helperEntries = fs.readdirSync(helpersDir, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name));
+      const helperApps = [];
+      for (const ent of helperEntries) {
+        if (ent.name.endsWith('.app') && !ent.isSymbolicLink() && ent.isDirectory()) {
+          helperApps.push(ent.name);
+        } else if (!ent.name.endsWith('.app')) {
+          const entPath = path.join(helpersDir, ent.name);
+          const entLst = fs.lstatSync(entPath);
+          if (!entLst.isSymbolicLink() && entLst.isFile()) {
+            componentFingerprints.push(`hfile:${ent.name}:${entLst.size}:${entLst.mtimeMs}`);
+          }
+        }
+      }
       if (!helperApps.includes(fwSpec.helperAppName)) {
         return { verified: false, verifyReason: 'untrusted_signature' };
       }
