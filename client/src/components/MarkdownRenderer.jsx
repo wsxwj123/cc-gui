@@ -211,7 +211,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
       // 超限 data 图片只给占位:整个 base64 字符串不进 DOM(几 MB 的 src 属性同样拖垮渲染)。
       if (oversized) {
         return (
-          <div className="my-3 rounded border border-canvas-deep bg-canvas-warm px-3 py-2 text-[13px] text-ink-muted">
+          <div className="my-3 rounded border border-canvas-deep bg-canvas-warm px-3 py-2 text-[0.8125rem] text-ink-muted">
             🖼 {alt || '图片'} — {oversized}
           </div>
         );

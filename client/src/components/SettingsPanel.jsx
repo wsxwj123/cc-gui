@@ -38,7 +38,7 @@ const EFFECT_BADGE = {
 function EffectBadge({ level }) {
   const [label, cls] = EFFECT_BADGE[level] || EFFECT_BADGE.immediate;
   return (
-    <span className={`shrink-0 text-[9px] leading-none px-1 py-0.5 rounded border font-body ${cls}`} title="该设置的生效时机">
+    <span className={`shrink-0 text-[0.6875rem] leading-none px-1 py-0.5 rounded border font-body ${cls}`} title="该设置的生效时机">
       {label}
     </span>
   );
@@ -268,7 +268,7 @@ export function SettingsPanel() {
           // 修正批#7:原 T5#1 Provider 表单脏数据切 tab 守卫已删——表单随 Provider tab
           // 迁出设置(守卫改由 ProviderManagerModal 的关闭路径承担)。
           <button key={id} onClick={() => setTab(id)}
-            className={`text-[11px] px-2.5 py-1 rounded font-body transition-colors ${tab === id ? 'bg-accent/15 text-accent' : 'text-ink-muted hover:text-ink'}`}>
+            className={`text-[0.75rem] px-2.5 py-1 rounded font-body transition-colors ${tab === id ? 'bg-accent/15 text-accent' : 'text-ink-muted hover:text-ink'}`}>
             {label}
           </button>
         ))}
@@ -287,20 +287,20 @@ export function SettingsPanel() {
             value={searchQ}
             onChange={(e) => setSearchQ(e.target.value)}
             placeholder="搜索设置(如:压缩 / 密码 / 更新)…"
-            className="w-full bg-canvas-warm border border-canvas-deep rounded-lg pl-8 pr-3 py-1.5 text-[12px] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent/40"
+            className="w-full bg-canvas-warm border border-canvas-deep rounded-lg pl-8 pr-3 py-1.5 text-[0.8125rem] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent/40"
           />
         </div>
         {q && (
           <div className="mt-1.5 border border-canvas-deep rounded-lg overflow-hidden divide-y divide-canvas-deep/60">
             {searchHits.length === 0 && (
-              <div className="px-3 py-2 text-[11px] text-ink-faint font-body">没有匹配的设置项</div>
+              <div className="px-3 py-2 text-[0.75rem] text-ink-faint font-body">没有匹配的设置项</div>
             )}
             {searchHits.map((it) => (
               <button key={it.id}
                 onClick={() => { setSearchQ(''); jumpToSection(it.id, it.tab); }}
                 className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-canvas-warm transition-colors">
-                <span className="flex-1 text-[12px] text-ink font-body">{it.title}</span>
-                <span className="shrink-0 text-[10px] text-ink-faint font-body">{TAB_LABELS[it.tab] || it.tab}</span>
+                <span className="flex-1 text-[0.8125rem] text-ink font-body">{it.title}</span>
+                <span className="shrink-0 text-[0.75rem] text-ink-faint font-body">{TAB_LABELS[it.tab] || it.tab}</span>
               </button>
             ))}
           </div>
@@ -343,20 +343,20 @@ export function SettingsPanel() {
             <EnvVarsSection settings={settings} onEnvPatch={envPatch} saving={saving} />
           </div>
           <div id="set-json" className="settings-group-card">
-            <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-2">原始配置 settings.json</div>
+            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">原始配置 settings.json</div>
             <JsonTab rawJson={rawJson} setRawJson={setRawJson} onSave={() => save()}
               onReset={() => { setRawJson(JSON.stringify(settings, null, 2)); setError(null); }}
               saving={saving} saved={saved} />
           </div>
           <div id="set-storage" className="settings-group-card">
-            <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-2">存储清理</div>
+            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">存储清理</div>
             <StorageTab />
           </div>
           {/* R44:进程管理自坞 rail 迁入(能力原样保留,只挪入口):直接内嵌同一个
               ProcessPanel 组件(不复制)。embedded 去掉它自带的 padding/滚动容器,
               由本 tab 的滚动条承担。Cmd/Ctrl+7 仍可单独把面板开到右侧。 */}
           <div id="set-processes" className="settings-group-card">
-            <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-2">进程管理 / 停止</div>
+            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">进程管理 / 停止</div>
             <ProcessPanel embedded />
           </div>
         </div>
@@ -453,7 +453,7 @@ function NetworkTab() {
   return (
     <div className="space-y-4">
       {cfg.downgraded && (
-        <div className="flex items-start gap-2 text-[11px] cg-tone-err border rounded-lg p-2.5 font-body leading-relaxed">
+        <div className="flex items-start gap-2 text-[0.75rem] cg-tone-err border rounded-lg p-2.5 font-body leading-relaxed">
           <AlertCircle size={14} className="mt-0.5 shrink-0" />
           <span>
             配置中已开启局域网访问,但<b>未设置访问密码</b>,启动时已安全回落到仅本机(0.0.0.0 无密码不允许绑定)。
@@ -462,7 +462,7 @@ function NetworkTab() {
         </div>
       )}
       {cfg.defaultPassword && (
-        <div className="flex items-start gap-2 text-[11px] cg-tone-warn border rounded-lg p-2.5 font-body leading-relaxed">
+        <div className="flex items-start gap-2 text-[0.75rem] cg-tone-warn border rounded-lg p-2.5 font-body leading-relaxed">
           <AlertCircle size={14} className="mt-0.5 shrink-0" />
           <span>
             局域网访问已默认开启,{cfg.defaultPasswordPlain
@@ -472,7 +472,7 @@ function NetworkTab() {
           </span>
         </div>
       )}
-      <div className="text-[11px] text-ink-muted font-body">
+      <div className="text-[0.75rem] text-ink-muted font-body">
         当前绑定：<span className="font-mono text-ink">{cfg.host}:{cfg.port}</span>
         <span className="ml-2">{cfg.lanMode ? '（局域网可访问）' : '（仅本机）'}</span>
         {cfg.hasPassword && <span className="ml-2 text-success">· 已设访问密码</span>}
@@ -481,20 +481,20 @@ function NetworkTab() {
       <label className="flex items-start gap-3 cursor-pointer">
         <input type="checkbox" checked={lanOn} onChange={(e) => setLanOn(e.target.checked)} className="mt-0.5" />
         <div>
-          <div className="text-[13px] text-ink font-body font-medium flex items-center gap-1.5">{lanOn ? '局域网访问：开启（绑定 0.0.0.0）' : '开启局域网访问（绑定 0.0.0.0）'}<EffectBadge level="restart" /></div>
-          <div className="text-[11px] text-ink-faint font-body">关闭=保存后回到仅本机 127.0.0.1；开启后同局域网 / Tailscale 设备（含手机）凭密码访问下方地址。</div>
+          <div className="text-[0.8125rem] text-ink font-body font-medium flex items-center gap-1.5">{lanOn ? '局域网访问：开启（绑定 0.0.0.0）' : '开启局域网访问（绑定 0.0.0.0）'}<EffectBadge level="restart" /></div>
+          <div className="text-[0.75rem] text-ink-faint font-body">关闭=保存后回到仅本机 127.0.0.1；开启后同局域网 / Tailscale 设备（含手机）凭密码访问下方地址。</div>
         </div>
       </label>
 
       {lanOn && (
         <div className="space-y-1.5">
-          <div className="text-[12px] text-ink-soft font-body">
+          <div className="text-[0.8125rem] text-ink-soft font-body">
             访问密码 {cfg.hasPassword ? <span className="text-ink-faint">（已设置，留空＝不修改）</span> : <span className="text-error">（必填，至少 6 位）</span>}
           </div>
           <div className="relative">
             <input type={showPwd ? 'text' : 'password'} value={password} onChange={(e) => setPassword(e.target.value)}
               placeholder={cfg.hasPassword ? '••••（留空保持原密码）' : '设置访问密码'}
-              className="w-full px-3 py-2 pr-10 text-[13px] font-body border border-canvas-deep rounded-lg bg-canvas text-ink focus:outline-none focus:border-accent" />
+              className="w-full px-3 py-2 pr-10 text-[0.8125rem] font-body border border-canvas-deep rounded-lg bg-canvas text-ink focus:outline-none focus:border-accent" />
             <button type="button" onClick={() => setShowPwd((v) => !v)}
               className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-ink-faint hover:text-ink"
               title={showPwd ? '隐藏密码' : '显示密码'}>
@@ -505,20 +505,20 @@ function NetworkTab() {
       )}
 
       <div className="flex items-center gap-2">
-        <span className="text-[12px] text-ink-soft font-body flex items-center gap-1.5">端口<EffectBadge level="restart" /></span>
+        <span className="text-[0.8125rem] text-ink-soft font-body flex items-center gap-1.5">端口<EffectBadge level="restart" /></span>
         <input type="number" min={1024} max={65535} value={port} onChange={(e) => setPort(e.target.value)}
-          className="w-24 px-2 py-1 text-[12px] font-mono border border-canvas-deep rounded bg-canvas text-ink" />
+          className="w-24 px-2 py-1 text-[0.8125rem] font-mono border border-canvas-deep rounded bg-canvas text-ink" />
       </div>
 
       {lanOn && lanAddr && (
-        <div className="text-[11px] text-ink-muted font-body">
+        <div className="text-[0.75rem] text-ink-muted font-body">
           局域网地址：<span className="font-mono text-accent">{lanAddr}</span>
           {cfg.lanIps.length > 1 && <span className="text-ink-faint"> （共 {cfg.lanIps.length} 个网卡，按需选用）</span>}
         </div>
       )}
 
       {lanOn && (
-        <div className="flex items-start gap-2 text-[11px] text-ink-soft bg-canvas-warm rounded-lg p-2.5 font-body leading-relaxed">
+        <div className="flex items-start gap-2 text-[0.75rem] text-ink-soft bg-canvas-warm rounded-lg p-2.5 font-body leading-relaxed">
           <AlertCircle size={14} className="mt-0.5 shrink-0 text-accent" />
           <span>外部访问需密码登录；本机 127.0.0.1 始终免密。注意裸局域网 HTTP 下密码为明文传输——<b>优先走 Tailscale（已加密），勿暴露到公网或公共 WiFi</b>。</span>
         </div>
@@ -526,17 +526,17 @@ function NetworkTab() {
 
       <div className="flex items-center gap-2 flex-wrap">
         <button onClick={save} disabled={saving || needPassword}
-          className="btn-accent flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-body disabled:opacity-50">
+          className="btn-accent flex items-center gap-1.5 px-3 py-1.5 text-[0.8125rem] font-body disabled:opacity-50">
           <Save size={12} />{saving ? '保存中…' : '保存'}
         </button>
         <button onClick={restart} disabled={restarting || !cfg.canRestart}
-          className="flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-body rounded-lg border border-canvas-deep text-ink-soft hover:bg-canvas-warm disabled:opacity-50">
+          className="flex items-center gap-1.5 px-3 py-1.5 text-[0.8125rem] font-body rounded-lg border border-canvas-deep text-ink-soft hover:bg-canvas-warm disabled:opacity-50">
           <RefreshCw size={12} className={restarting ? 'animate-spin' : ''} />{restarting ? '重启中…' : '重启 / 应用绑定'}
         </button>
-        {msg && <span className="text-[11px] text-success font-body">{msg}</span>}
-        {err && <span className="text-[11px] text-error font-body">{err}</span>}
+        {msg && <span className="text-[0.75rem] text-success font-body">{msg}</span>}
+        {err && <span className="text-[0.75rem] text-error font-body">{err}</span>}
       </div>
-      <p className="text-[10.5px] text-ink-faint font-body">
+      <p className="text-[0.75rem] text-ink-faint font-body">
         配置写入 <span className="font-mono">~/.claude-gui/network.json</span>。
         {cfg.canRestart
           ? '点「重启 / 应用绑定」即可生效：GUI 双击启动走运行时切换（不重启进程，页面会自动刷新重连），命令行守护脚本走整进程重启。注：GUI 双击启动下改「端口」需重装应用才生效（只切换局域网开关可即时生效）。'
@@ -554,7 +554,7 @@ function NetworkTab() {
 const HISTBAK_DELETE_NOTE = '直接删除,不进废纸篓,删了找不回;不影响会话记录本身。';
 // r212:要删的备份里有 `.jsonl.bak`(不参与自动清理,在这里删除时一并删除)时,确认框在原来两行之后多写一行;没有时为空串。
 const histbakPlainBakNote = (n) => (n > 0 ? `\n其中 ${n} 份是 .jsonl.bak(旧版本留下的,也可能是手动做的备份),会一并删除。` : '');
-const HISTBAK_TAG = 'text-[10px] leading-4 px-1.5 rounded border font-body shrink-0';
+const HISTBAK_TAG = 'text-[0.75rem] leading-4 px-1.5 rounded border font-body shrink-0';
 function StorageTab() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -653,7 +653,7 @@ function StorageTab() {
 
   const noticeEl = notice && (
     <div data-testid="histbak-notice" role="status"
-      className={`text-[11px] font-body leading-relaxed rounded-md border px-2.5 py-1.5 ${notice.isError ? 'bg-error/10 border-error/20 text-error' : 'bg-canvas-warm border-canvas-deep text-ink-muted'}`}>
+      className={`text-[0.75rem] font-body leading-relaxed rounded-md border px-2.5 py-1.5 ${notice.isError ? 'bg-error/10 border-error/20 text-error' : 'bg-canvas-warm border-canvas-deep text-ink-muted'}`}>
       {notice.text}
     </div>
   );
@@ -664,11 +664,11 @@ function StorageTab() {
         {noticeEl}
         <div className="flex items-center gap-2 rounded-lg border border-error/20 bg-error/10 px-3 py-2.5">
           <AlertCircle size={13} className="text-error shrink-0" />
-          <div data-testid="histbak-error" className="flex-1 min-w-0 text-[12px] text-error font-body break-all">
+          <div data-testid="histbak-error" className="flex-1 min-w-0 text-[0.8125rem] text-error font-body break-all">
             {loadError || '读取备份列表失败'}
           </div>
           <button onClick={refresh}
-            className="text-[11px] px-2 py-1 rounded text-ink-muted hover:text-ink hover:bg-canvas-warm font-body inline-flex items-center gap-1 shrink-0">
+            className="text-[0.75rem] px-2 py-1 rounded text-ink-muted hover:text-ink hover:bg-canvas-warm font-body inline-flex items-center gap-1 shrink-0">
             <RefreshCw size={11} /> 重试
           </button>
         </div>
@@ -697,7 +697,7 @@ function StorageTab() {
 
   return (
     <div className="space-y-3">
-      <div data-testid="histbak-rules" className="text-[11px] text-ink-faint font-body leading-relaxed bg-canvas-warm border border-canvas-deep rounded-lg p-2.5 space-y-1">
+      <div data-testid="histbak-rules" className="text-[0.75rem] text-ink-faint font-body leading-relaxed bg-canvas-warm border border-canvas-deep rounded-lg p-2.5 space-y-1">
         <p><b>这是什么:</b>回退、压缩片段、体检与清理、去掉思考块等操作改写会话记录之前,会把整份会话记录复制一份,放在会话记录所在的目录里(文件名含 <code className="font-mono">.histbak-</code> 或 <code className="font-mono">.bak</code>)。</p>
         <p><b>自动清理:</b>{`只保留 ${maxAgeDays} 天内的,每个会话最多保留最近 ${maxPerSession} 份;会话记录已不在的,它的备份也会删除;删除会话时,它的备份一并删除。应用启动后清理一次,运行期间定时检查。文件名以 `}<code className="font-mono">.jsonl.bak</code> 结尾的不自动清理,只能在这里手动删除。</p>
         <p><b>这里的删除是直接删除,不进废纸篓,删了找不回;</b>不影响会话记录本身。</p>
@@ -709,18 +709,18 @@ function StorageTab() {
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <button onClick={refresh} disabled={!!deleting || loading}
-            className="text-[11px] px-2 py-1 rounded text-ink-muted hover:text-ink hover:bg-canvas-warm font-body inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed">
+            className="text-[0.75rem] px-2 py-1 rounded text-ink-muted hover:text-ink hover:bg-canvas-warm font-body inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed">
             <RefreshCw size={11} className={loading ? 'animate-spin' : ''} /> 刷新
           </button>
           <button data-testid="histbak-delete-all" onClick={deleteAll} disabled={!!deleting || totalCount === 0}
-            className="text-[11px] px-2.5 py-1 rounded bg-error/10 text-error hover:bg-error/15 font-body inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed">
+            className="text-[0.75rem] px-2.5 py-1 rounded bg-error/10 text-error hover:bg-error/15 font-body inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed">
             {deleting === 'all' ? <RefreshCw size={11} className="animate-spin" /> : <Trash2 size={11} />} 全部清理
           </button>
         </div>
       </div>
 
       {skippedParts.length > 0 && (
-        <div className="flex items-start gap-1.5 text-[11px] text-ink-muted font-body">
+        <div className="flex items-start gap-1.5 text-[0.75rem] text-ink-muted font-body">
           <AlertCircle size={12} className="shrink-0 mt-px text-ink-faint" />
           <span data-testid="histbak-skipped">{`${skippedParts.join(';')},未列出`}</span>
         </div>
@@ -745,7 +745,7 @@ function StorageTab() {
               <div key={key} data-testid="histbak-row" data-session-id={sessionId} data-project-hash={projectHash}
                 className="flex items-center gap-3 px-3 py-2.5">
                 <div className="flex-1 min-w-0">
-                  <div className="text-[12px] text-ink font-body flex items-center gap-1.5 min-w-0">
+                  <div className="text-[0.8125rem] text-ink font-body flex items-center gap-1.5 min-w-0">
                     {s.state === 'gone' && (
                       <span data-testid="histbak-gone" className={`${HISTBAK_TAG} cg-tone-warn`}>会话已删除</span>
                     )}
@@ -757,11 +757,11 @@ function StorageTab() {
                     )}
                     <span data-testid="histbak-title" className="truncate" title={title}>{title}</span>
                   </div>
-                  <div data-testid="histbak-meta" className="text-[10px] text-ink-faint font-mono mt-0.5 truncate">
+                  <div data-testid="histbak-meta" className="text-[0.75rem] text-ink-faint font-mono mt-0.5 truncate">
                     {`${sessionId.slice(0, 8)} · ${when}`}
                   </div>
                 </div>
-                <div data-testid="histbak-size" className="text-[11px] text-ink-muted font-mono shrink-0">{`${count} 份 · ${fmtBytes(bytes)}`}</div>
+                <div data-testid="histbak-size" className="text-[0.75rem] text-ink-muted font-mono shrink-0">{`${count} 份 · ${fmtBytes(bytes)}`}</div>
                 <button data-testid="histbak-delete-one" onClick={() => deleteOne(projectHash, sessionId, count, bytes, plainBaks)} disabled={!!deleting}
                   className="p-1 rounded hover:bg-error/10 text-ink-faint hover:text-error shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
                   title="删除这个会话的全部备份">
@@ -890,7 +890,7 @@ function CheckpointsTab() {
 
   return (
     <div className="space-y-3">
-      <div className="text-[11px] text-ink-faint font-body leading-relaxed bg-canvas-warm border border-canvas-deep rounded-lg p-2.5 break-words">
+      <div className="text-[0.75rem] text-ink-faint font-body leading-relaxed bg-canvas-warm border border-canvas-deep rounded-lg p-2.5 break-words">
         <b>这是什么：</b>停用前每次发消息前存下的整目录快照，存在 <code className="font-mono break-all">~/.claude/gui/checkpoints</code>（Windows 在 <code className="font-mono break-all">%USERPROFILE%\.claude\gui\checkpoints</code>）。现在文件还原改用命令行自己的备份，不再新建这类快照，旧快照也不会自动删除。
         <br /><b>删了有什么影响：</b>只是没法再用它们恢复，<b>不影响当前对话、已有文件和命令行自己的备份</b>。
       </div>
@@ -901,11 +901,11 @@ function CheckpointsTab() {
         </div>
         <div className="flex items-center gap-2">
           <button onClick={() => { setNativeError(''); fetchStats(); }} disabled={busy}
-            className="text-[11px] px-2 py-1 rounded text-ink-muted hover:text-ink hover:bg-canvas-warm font-body inline-flex items-center gap-1">
+            className="text-[0.75rem] px-2 py-1 rounded text-ink-muted hover:text-ink hover:bg-canvas-warm font-body inline-flex items-center gap-1">
             <RefreshCw size={11} /> 刷新
           </button>
           <button onClick={deleteAll} disabled={busy || data.sessions.length === 0}
-            className="text-[11px] px-2.5 py-1 rounded bg-error/10 text-error hover:bg-error/15 font-body inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed">
+            className="text-[0.75rem] px-2.5 py-1 rounded bg-error/10 text-error hover:bg-error/15 font-body inline-flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed">
             <Trash2 size={11} /> 一键清理
           </button>
         </div>
@@ -918,14 +918,14 @@ function CheckpointsTab() {
           {data.sessions.map((s) => (
             <div key={s.sessionId} className="flex items-center gap-3 px-3 py-2.5">
               <div className="flex-1 min-w-0">
-                <div className="text-[12px] text-ink font-body truncate">{s.title || s.sessionId}</div>
+                <div className="text-[0.8125rem] text-ink font-body truncate">{s.title || s.sessionId}</div>
                 {(s.title || checkpointCountKnown(s)) && (
-                  <div className="text-[10px] text-ink-faint font-mono mt-0.5 truncate">
+                  <div className="text-[0.75rem] text-ink-faint font-mono mt-0.5 truncate">
                     {s.title ? s.sessionId : `${s.count} 个快照`}
                   </div>
                 )}
               </div>
-              <div className="text-[11px] text-ink-muted font-mono shrink-0">
+              <div className="text-[0.75rem] text-ink-muted font-mono shrink-0">
                 {s.title && checkpointCountKnown(s) ? `${s.count} 条 · ` : ''}{fmtBytes(s.bytes)}
               </div>
               <button onClick={() => deleteOne(s)} disabled={busy}
@@ -942,26 +942,26 @@ function CheckpointsTab() {
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
             <div className="text-xs font-medium text-ink font-body">已删会话遗留的命令行原生备份</div>
-            <div className="text-[11px] text-ink-faint font-body mt-0.5 break-words">
+            <div className="text-[0.75rem] text-ink-faint font-body mt-0.5 break-words">
               位于 <code className="font-mono break-all">~/.claude/file-history</code>，仅列出对应会话已删除且当前未在使用的遗留目录。
             </div>
           </div>
           {nativeData.sessions.length > 0 && (
             <button onClick={deleteNativeAll} disabled={busy}
-              className="text-[11px] px-2.5 py-1 rounded bg-error/10 text-error hover:bg-error/15 font-body inline-flex items-center gap-1 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed">
+              className="text-[0.75rem] px-2.5 py-1 rounded bg-error/10 text-error hover:bg-error/15 font-body inline-flex items-center gap-1 shrink-0 disabled:opacity-40 disabled:cursor-not-allowed">
               <Trash2 size={11} /> 一键清理
             </button>
           )}
         </div>
 
         {nativeError && (
-          <div className="text-[11px] text-error bg-error/10 border border-error/20 rounded-lg px-2.5 py-1.5 font-body">
+          <div className="text-[0.75rem] text-error bg-error/10 border border-error/20 rounded-lg px-2.5 py-1.5 font-body">
             {nativeError}
           </div>
         )}
 
         {nativeData.sessions.length === 0 ? (
-          <p className="text-[11px] text-ink-faint font-body py-2">没有已删会话遗留的原生备份</p>
+          <p className="text-[0.75rem] text-ink-faint font-body py-2">没有已删会话遗留的原生备份</p>
         ) : (
           <>
             <div className="text-xs text-ink-muted font-body">
@@ -971,10 +971,10 @@ function CheckpointsTab() {
               {nativeData.sessions.map((s) => (
                 <div key={s.sessionId} className="flex items-center gap-3 px-3 py-2.5">
                   <div className="flex-1 min-w-0">
-                    <div className="text-[11px] text-ink font-mono truncate">{s.sessionId}</div>
-                    <div className="text-[10px] text-ink-faint font-body mt-0.5">{s.fileCount} 个备份文件</div>
+                    <div className="text-[0.75rem] text-ink font-mono truncate">{s.sessionId}</div>
+                    <div className="text-[0.75rem] text-ink-faint font-body mt-0.5">{s.fileCount} 个备份文件</div>
                   </div>
-                  <div className="text-[11px] text-ink-muted font-mono shrink-0">{fmtBytes(s.bytes)}</div>
+                  <div className="text-[0.75rem] text-ink-muted font-mono shrink-0">{fmtBytes(s.bytes)}</div>
                   <button onClick={() => deleteNativeOne(s)} disabled={busy}
                     className="p-1 rounded hover:bg-error/10 text-ink-faint hover:text-error shrink-0"
                     title="删除该遗留原生备份目录">
@@ -1012,7 +1012,7 @@ function NpmUpgradeHint({ state, embedded = false }) {
       ? 'bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)]'
       : 'cg-tone-warn border';
     return (
-      <div className={`text-[11px] ${toneCls} rounded p-2 space-y-1.5`}>
+      <div className={`text-[0.75rem] ${toneCls} rounded p-2 space-y-1.5`}>
         <div>你是用 npm 安装的，升级请执行：</div>
         <div className="flex items-center gap-2">
           <code className="font-mono bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded px-1.5 py-1 flex-1 select-all">
@@ -1020,7 +1020,7 @@ function NpmUpgradeHint({ state, embedded = false }) {
           </code>
           <button
             onClick={copyCmd}
-            className="px-2 py-1 text-[11px] bg-amber-700 text-white rounded hover:bg-amber-800 shrink-0"
+            className="px-2 py-1 text-[0.75rem] bg-amber-700 text-white rounded hover:bg-amber-800 shrink-0"
           >
             {copied ? '已复制' : '复制命令'}
           </button>
@@ -1033,7 +1033,7 @@ function NpmUpgradeHint({ state, embedded = false }) {
     ? 'bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)]'
     : 'cg-tone-warn border';
   return (
-    <div className={`text-[11px] ${hintToneCls} rounded p-2 space-y-1`}>
+    <div className={`text-[0.75rem] ${hintToneCls} rounded p-2 space-y-1`}>
       <div>
         {state.npmChannelUnknown
           ? '暂时查询不到 npm 通道的最新版本（可能是 registry 不可达）。'
@@ -1064,7 +1064,7 @@ function UpdateAvailable({ state }) {
   // 一直 connecting)。这里不提供任何下载/自动更新按钮,只留说明与查看链接,升级走本地重建。
   if (state.localBuild === true) {
     return (
-      <div className="text-[12px] cg-tone-warn border rounded p-2.5 space-y-1.5">
+      <div className="text-[0.8125rem] cg-tone-warn border rounded p-2.5 space-y-1.5">
         <div className="flex items-center gap-1.5">
           <span>公开版新版:</span>
           <b className="font-mono">v{state.latestVersion}</b>
@@ -1074,7 +1074,7 @@ function UpdateAvailable({ state }) {
         </div>
         <button
           onClick={(e) => { e.preventDefault(); openExternalUrl(state.htmlUrl); }}
-          className="text-accent underline text-[12px] bg-transparent border-0 cursor-pointer p-0"
+          className="text-accent underline text-[0.8125rem] bg-transparent border-0 cursor-pointer p-0"
         >
           查看 Release
         </button>
@@ -1083,18 +1083,18 @@ function UpdateAvailable({ state }) {
   }
 
   return (
-    <div className="text-[12px] cg-tone-warn border rounded p-2.5 space-y-2">
+    <div className="text-[0.8125rem] cg-tone-warn border rounded p-2.5 space-y-2">
       {/* r63:npm 装法的升级指引,置于卡片最顶部(viaMirror 提示之前)。不隐藏、不禁用
           任何现有按钮 —— 启动器只升不降,两条升级路径不冲突。 */}
       <NpmUpgradeHint state={state} embedded />
       {/* r26-C4:版本信息来自 jsDelivr 镜像(viaMirror)= GitHub API/直连全败过,
           下方 assets 直链大概率也下不动 —— 先给手动指引,不让用户点了白等。 */}
       {state.viaMirror && (
-        <div className="text-[11px] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded p-2">
+        <div className="text-[0.75rem] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded p-2">
           检测到镜像源(jsDelivr):自动下载可能失败,建议
           <button
             onClick={(e) => { e.preventDefault(); openExternalUrl(state.htmlUrl); }}
-            className="text-accent underline bg-transparent border-0 cursor-pointer p-0 mx-0.5 text-[11px]"
+            className="text-accent underline bg-transparent border-0 cursor-pointer p-0 mx-0.5 text-[0.75rem]"
           >手动到发布页下载</button>。
         </div>
       )}
@@ -1102,7 +1102,7 @@ function UpdateAvailable({ state }) {
         <span>新版本可用:</span>
         <b className="font-mono">v{state.latestVersion}</b>
         {state.publishedAt && (
-          <span className="text-[11px]">
+          <span className="text-[0.75rem]">
             ({new Date(state.publishedAt).toLocaleDateString()})
           </span>
         )}
@@ -1112,7 +1112,7 @@ function UpdateAvailable({ state }) {
         {canAutoUpdate && au.status === 'ready' && (
           <button
             onClick={restartNow}
-            className="px-3 py-1.5 text-[12px] bg-emerald-700 text-white rounded-md hover:bg-emerald-800 flex items-center gap-1.5"
+            className="px-3 py-1.5 text-[0.8125rem] bg-emerald-700 text-white rounded-md hover:bg-emerald-800 flex items-center gap-1.5"
           >
             立即重启
           </button>
@@ -1121,7 +1121,7 @@ function UpdateAvailable({ state }) {
           <button
             onClick={startAutoUpdate}
             disabled={au.status === 'checking' || au.status === 'downloading'}
-            className="px-3 py-1.5 text-[12px] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
+            className="px-3 py-1.5 text-[0.8125rem] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
             title="下载更新包并安装,完成后重启即为新版本"
           >
             {au.status === 'checking' ? (
@@ -1143,7 +1143,7 @@ function UpdateAvailable({ state }) {
           <button
             onClick={startDownload}
             disabled={dl.status === 'downloading'}
-            className="px-3 py-1.5 text-[12px] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
+            className="px-3 py-1.5 text-[0.8125rem] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
             title={`将下载 ${asset.name} 到${state.serverPlatform === 'win32' ? '下载目录' : ' ~/Downloads '}并自动启动安装`}
           >
             {dl.status === 'downloading' ? (
@@ -1155,14 +1155,14 @@ function UpdateAvailable({ state }) {
               <>
                 ⬇️ 一键下载并安装
                 {target && <span className="font-normal opacity-90 ml-0.5">· {target}</span>}
-                <span className="font-mono text-[11px] opacity-80">({Math.round((asset.size || 0) / 1048576)}MB)</span>
+                <span className="font-mono text-[0.75rem] opacity-80">({Math.round((asset.size || 0) / 1048576)}MB)</span>
               </>
             )}
           </button>
         )}
         <button
           onClick={(e) => { e.preventDefault(); openExternalUrl(state.htmlUrl); }}
-          className="text-accent underline text-[12px] bg-transparent border-0 cursor-pointer p-0"
+          className="text-accent underline text-[0.8125rem] bg-transparent border-0 cursor-pointer p-0"
         >
           手动查看 Release
         </button>
@@ -1174,23 +1174,23 @@ function UpdateAvailable({ state }) {
           <div className="h-2 w-full rounded-full bg-[var(--cg-hover-strong)] overflow-hidden">
             <div className="h-full bg-[var(--color-warning)] transition-all duration-150" style={{ width: `${au.percent || 0}%` }} />
           </div>
-          <div className="text-[11px] text-[var(--cg-warn-ink)] font-mono">
+          <div className="text-[0.75rem] text-[var(--cg-warn-ink)] font-mono">
             {au.percent || 0}% · {Math.round((au.received || 0) / 1048576)}/{Math.round((au.total || 0) / 1048576)}MB
           </div>
         </div>
       )}
       {canAutoUpdate && au.status === 'ready' && (
-        <div className="text-[12px] bg-[var(--cgui-surface-elevated,var(--color-canvas))] border border-[var(--cg-ok-border)] text-[var(--cg-ok-ink)] rounded p-2">
+        <div className="text-[0.8125rem] bg-[var(--cgui-surface-elevated,var(--color-canvas))] border border-[var(--cg-ok-border)] text-[var(--cg-ok-ink)] rounded p-2">
           ✓ 更新已下载并安装完成,点「立即重启」后即为新版本。
         </div>
       )}
       {canAutoUpdate && au.status === 'none' && (
-        <div className="text-[12px] text-success">✓ 已是最新版本</div>
+        <div className="text-[0.8125rem] text-success">✓ 已是最新版本</div>
       )}
       {/* 自动更新通道异常不再静默:latest.json 不可达/格式坏/签名校验失败时,用户(和维护者)
           需要知道更新链断了,而不是永远以为"没有新版本"。仍可用下方手动下载流完成更新。 */}
       {au.status === 'fallback' && (
-        <div className="text-[12px] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded p-2">
+        <div className="text-[0.8125rem] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded p-2">
           自动更新通道异常,已回落手动下载{au.message ? `:${au.message}` : ''}
         </div>
       )}
@@ -1201,17 +1201,17 @@ function UpdateAvailable({ state }) {
           <div className="h-2 w-full rounded-full bg-[var(--cg-hover-strong)] overflow-hidden">
             <div className="h-full bg-[var(--color-warning)] transition-all duration-150" style={{ width: `${dl.percent || 0}%` }} />
           </div>
-          <div className="text-[11px] text-[var(--cg-warn-ink)] font-mono">
+          <div className="text-[0.75rem] text-[var(--cg-warn-ink)] font-mono">
             {dl.percent || 0}% · {Math.round((dl.received || 0) / 1048576)}/{Math.round((dl.total || 0) / 1048576)}MB
           </div>
         </div>
       )}
 
       {dl.status === 'done' && (
-        <div className="text-[12px] bg-[var(--cgui-surface-elevated,var(--color-canvas))] border border-[var(--cg-ok-border)] text-[var(--cg-ok-ink)] rounded p-2 space-y-1">
+        <div className="text-[0.8125rem] bg-[var(--cgui-surface-elevated,var(--color-canvas))] border border-[var(--cg-ok-border)] text-[var(--cg-ok-ink)] rounded p-2 space-y-1">
           <div>✓ 已下载并打开安装包</div>
-          <div className="text-[11px] break-all">{dl.path}</div>
-          <div className="text-[11px] text-ink-muted">
+          <div className="text-[0.75rem] break-all">{dl.path}</div>
+          <div className="text-[0.75rem] text-ink-muted">
             {dl.platform === 'darwin'
               ? '把弹出的「cc-gui.app」拖到「应用程序」即可。装完关闭旧版,运行新版。'
               : dl.platform === 'win32'
@@ -1222,11 +1222,11 @@ function UpdateAvailable({ state }) {
       )}
 
       {dl.status === 'err' && (
-        <div className="text-[12px] text-error">下载失败:{dl.message}</div>
+        <div className="text-[0.8125rem] text-error">下载失败:{dl.message}</div>
       )}
 
       {!canAutoUpdate && !asset && (
-        <div className="text-[11px] text-[var(--cg-warn-ink)]">
+        <div className="text-[0.75rem] text-[var(--cg-warn-ink)]">
           ⚠️ 没找到当前平台的安装包,请点上方链接手动下载。
         </div>
       )}
@@ -1255,13 +1255,13 @@ function UpdateChecker() {
           盖在版本号上。现在放不下时按钮组整体换到下一行,左列文字不再逐字折行。 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-[140px]">
-          <div className="text-[10px] text-ink-faint font-body uppercase tracking-wider whitespace-nowrap">当前版本</div>
-          <div className="text-[14px] font-mono text-ink mt-0.5">
+          <div className="text-[0.75rem] text-ink-faint font-body uppercase tracking-wider whitespace-nowrap">当前版本</div>
+          <div className="text-[0.875rem] font-mono text-ink mt-0.5">
             {state.currentVersion ? `v${state.currentVersion}` : '加载中…'}
           </div>
           {/* Q1: 界面 bundle 版本(构建时烤入)。与服务端不一致 = 当前页面是旧前端,标红示警 */}
           {typeof __BUILD_VERSION__ !== 'undefined' && (
-            <div className={`text-[11px] font-mono mt-0.5 whitespace-nowrap ${state.currentVersion && state.currentVersion !== __BUILD_VERSION__ ? 'text-error font-bold' : 'text-ink-faint'}`}>
+            <div className={`text-[0.75rem] font-mono mt-0.5 whitespace-nowrap ${state.currentVersion && state.currentVersion !== __BUILD_VERSION__ ? 'text-error font-bold' : 'text-ink-faint'}`}>
               界面 v{__BUILD_VERSION__}
               {state.currentVersion && state.currentVersion !== __BUILD_VERSION__ && ' ⚠️ 与服务端不一致'}
             </div>
@@ -1271,14 +1271,14 @@ function UpdateChecker() {
           {/* r17-2:更新说明的手动入口。内容来自 bundle 内的离线切片,随时可翻历史版本。 */}
           <button
             onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-release-notes'))}
-            className="px-2.5 py-1.5 text-[12px] text-ink-muted hover:text-ink border border-canvas-deep rounded-md hover:bg-canvas-warm"
+            className="px-2.5 py-1.5 text-[0.8125rem] text-ink-muted hover:text-ink border border-canvas-deep rounded-md hover:bg-canvas-warm"
           >
             更新说明
           </button>
           <button
             onClick={check}
             disabled={state.status === 'checking'}
-            className="px-3 py-1.5 text-[12px] bg-accent text-on-accent rounded-md hover:bg-accent/90 disabled:opacity-50 flex items-center gap-1.5"
+            className="px-3 py-1.5 text-[0.8125rem] bg-accent text-on-accent rounded-md hover:bg-accent/90 disabled:opacity-50 flex items-center gap-1.5"
           >
             <RefreshCw size={12} className={state.status === 'checking' ? 'animate-spin' : ''} />
             {state.status === 'checking' ? '检查中…' : '检查更新'}
@@ -1289,11 +1289,11 @@ function UpdateChecker() {
         state.hasUpdate ? (
           <UpdateAvailable state={state} />
         ) : (
-          <div className="text-[12px] text-success">✓ 已是最新版本</div>
+          <div className="text-[0.8125rem] text-success">✓ 已是最新版本</div>
         )
       )}
       {state.status === 'err' && (
-        <div className="text-[12px] text-error">检查失败:{state.message}</div>
+        <div className="text-[0.8125rem] text-error">检查失败:{state.message}</div>
       )}
       {/* r22-④:用了旧缓存(本次 GitHub 与备用源都没拉成)时必须明示。本组件的数据源
           /api/version-check 产出 staleError —— r14-1 当初把这段只接在了 CcUpdater 上,
@@ -1303,7 +1303,7 @@ function UpdateChecker() {
           r23-④ 起 /api/claude-version-check 也产出 staleError,CcUpdater 那段(见下方
           同名渲染)已重新有了真实数据源,两处都是活的。 */}
       {state.status === 'ok' && state.staleError && (
-        <div className="text-[11px] text-warning">结果可能过期:{state.staleError}</div>
+        <div className="text-[0.75rem] text-warning">结果可能过期:{state.staleError}</div>
       )}
     </div>
   );
@@ -1371,15 +1371,15 @@ function CcUpdater() {
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 space-y-2">
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <div className="text-[10px] text-ink-faint font-body uppercase tracking-wider">
+          <div className="text-[0.75rem] text-ink-faint font-body uppercase tracking-wider">
             Claude Code CLI{state.method && state.installed !== false ? ` · ${state.method}` : ''}
           </div>
-          <div className="text-[14px] font-mono text-ink mt-0.5">
+          <div className="text-[0.875rem] font-mono text-ink mt-0.5">
             {state.installed === false ? '未安装'
               : state.currentVersion ? `v${state.currentVersion}`
               : (state.updating || updateRunning) ? '更新中…'
               : state.loadError
-                ? <button onClick={check} className="text-[12px] text-error hover:underline font-body">检测超时,点重试</button>
+                ? <button onClick={check} className="text-[0.8125rem] text-error hover:underline font-body">检测超时,点重试</button>
                 : '加载中…'}
           </div>
         </div>
@@ -1388,14 +1388,14 @@ function CcUpdater() {
             <button
               onClick={() => doInstall('npm')}
               disabled={updating}
-              className="px-3 py-1.5 text-[12px] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
+              className="px-3 py-1.5 text-[0.8125rem] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
             >
               {updating ? <RefreshCw size={12} className="animate-spin" /> : '⬇️'} npm 安装
             </button>
             <button
               onClick={() => doInstall('native')}
               disabled={updating}
-              className="px-3 py-1.5 text-[12px] border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded-md hover:bg-[var(--cg-warn-bg)] disabled:opacity-50 flex items-center gap-1.5"
+              className="px-3 py-1.5 text-[0.8125rem] border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded-md hover:bg-[var(--cg-warn-bg)] disabled:opacity-50 flex items-center gap-1.5"
             >
               官方安装器
             </button>
@@ -1404,7 +1404,7 @@ function CcUpdater() {
           <button
             onClick={check}
             disabled={state.status === 'checking' || updating}
-            className="px-3 py-1.5 text-[12px] bg-accent text-on-accent rounded-md hover:bg-accent/90 disabled:opacity-50 flex items-center gap-1.5 shrink-0"
+            className="px-3 py-1.5 text-[0.8125rem] bg-accent text-on-accent rounded-md hover:bg-accent/90 disabled:opacity-50 flex items-center gap-1.5 shrink-0"
           >
             <RefreshCw size={12} className={state.status === 'checking' ? 'animate-spin' : ''} />
             {state.status === 'checking' ? '检查中…' : '检查更新'}
@@ -1414,13 +1414,13 @@ function CcUpdater() {
       {/* r36-③:检测对象 —— 版本比对与更新提醒都以这个二进制所属渠道为准,显式写出来,
           免得用户在多份安装之间猜"这个版本号说的是哪一个"。 */}
       {state.installed !== false && state.path && (
-        <div className="text-[10.5px] text-ink-faint font-body break-all">
+        <div className="text-[0.75rem] text-ink-faint font-body break-all">
           检测对象:{METHOD_LABEL[state.method] || state.method || '未知方式'} · <code className="font-mono">{state.path}</code>
         </div>
       )}
       {state.installed === false && (
         <>
-          <div className="text-[11px] text-ink-faint leading-snug">
+          <div className="text-[0.75rem] text-ink-faint leading-snug">
             <b>npm</b>:走 npm 源、终端有下载进度,需 Node ≥ 20(此 GUI 已在用 Node,故必有)。
             <b>官方安装器</b>:自包含二进制、不依赖 Node。两者都需联网,墙内请先开代理(Clash 等<b>开启系统代理</b>)。
           </div>
@@ -1428,18 +1428,18 @@ function CcUpdater() {
               which claude(mac/linux)/ where claude(win)拿到路径填这里。GUI 绝不删 claude,
               显示未安装=解析没找到,不是被删。 */}
           <div className="border-t border-canvas-deep/35 pt-2.5 mt-1 space-y-1.5">
-            <div className="text-[11px] text-ink-muted font-body">
+            <div className="text-[0.75rem] text-ink-muted font-body">
               已经装了却检测不到?手动指定 claude 路径
-              <span className="block text-[10px] text-ink-faint mt-0.5">
+              <span className="block text-[0.75rem] text-ink-faint mt-0.5">
                 终端运行 <code className="font-mono">which claude</code>(mac/linux)或 <code className="font-mono">where claude</code>(Windows)拿到完整路径填入
               </span>
             </div>
             <div className="flex items-center gap-1.5">
               <input value={manualPath} onChange={(e) => setManualPath(e.target.value)}
                 placeholder="claude 可执行文件的完整路径"
-                className="flex-1 min-w-0 text-[11px] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1.5 text-ink focus:border-accent outline-none" />
+                className="flex-1 min-w-0 text-[0.75rem] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1.5 text-ink focus:border-accent outline-none" />
               <button disabled={updating || !manualPath.trim()} onClick={() => switchActive(manualPath.trim())}
-                className="shrink-0 px-2.5 py-1.5 text-[11px] rounded-md bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-50">
+                className="shrink-0 px-2.5 py-1.5 text-[0.75rem] rounded-md bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-50">
                 使用此路径
               </button>
             </div>
@@ -1448,12 +1448,12 @@ function CcUpdater() {
       )}
       {state.status === 'ok' && (
         (state.updating || updateRunning) ? (
-          <div className="text-[12px] cg-tone-warn border rounded p-2 flex items-center gap-1.5">
+          <div className="text-[0.8125rem] cg-tone-warn border rounded p-2 flex items-center gap-1.5">
             <RefreshCw size={12} className="animate-spin shrink-0" />
             <span>Claude Code 正在后台更新中…</span>
           </div>
         ) : state.hasUpdate ? (
-          <div className="text-[12px] cg-tone-warn border rounded p-2.5 space-y-2">
+          <div className="text-[0.8125rem] cg-tone-warn border rounded p-2.5 space-y-2">
             <div className="flex items-center gap-1.5">
               <span>Claude Code 新版:</span><b className="font-mono">v{state.latestVersion}</b>
             </div>
@@ -1461,24 +1461,24 @@ function CcUpdater() {
               <button
                 onClick={doUpdate}
                 disabled={updating}
-                className="px-3 py-1.5 text-[12px] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
+                className="px-3 py-1.5 text-[0.8125rem] bg-amber-700 text-white rounded-md hover:bg-amber-800 disabled:opacity-50 flex items-center gap-1.5"
               >
                 {updating ? <><RefreshCw size={12} className="animate-spin" />更新中…</> : <>⬇️ 一键更新</>}
               </button>
               <button onClick={doUpdateTerminal} disabled={updating}
-                className="text-[11px] underline disabled:opacity-50"
+                className="text-[0.75rem] underline disabled:opacity-50"
                 title="若应用内更新卡住(如 npm 需 sudo),改用外部终端">改用终端</button>
             </div>
           </div>
         ) : (
-          <div className="text-[12px] text-success">✓ 已是最新版本</div>
+          <div className="text-[0.8125rem] text-success">✓ 已是最新版本</div>
         )
       )}
       {/* 失败原因要可见(按钮转一下就没反应是最糟的形态)。本组件的数据源是
           /api/claude-version-check,失败字段就是 error(check() 与 catch 都写它);
           r14-1 注释里说的"读 error 写 message"是 UpdateChecker 的毛病,不是这里。 */}
       {state.status === 'err' && (
-        <div className="text-[12px] text-error">
+        <div className="text-[0.8125rem] text-error">
           检查更新失败:{state.error || '未知原因'}
         </div>
       )}
@@ -1487,13 +1487,13 @@ function CcUpdater() {
           该删的是"接错数据源"这件事,而不是"明示旧缓存"这个功能。服务端现在为
           /api/claude-version-check 也产出 staleError,这段渲染重新有了真实数据源。 */}
       {state.status === 'ok' && state.staleError && (
-        <div className="text-[11px] text-warning">结果可能过期:{state.staleError}</div>
+        <div className="text-[0.75rem] text-warning">结果可能过期:{state.staleError}</div>
       )}
       {/* R8-2:死 override 横幅。手动指定的路径已失效时 resolver 静默回落自动优先级,
           用户以为还在用指定的那个 —— 显式提示 + 两个出口:清除指定(回自动)/重新选择
           (滚到下方安装切换区)。旧后端无 overrideDead 字段 → overrideDead 恒 null 不渲染。 */}
       {overrideDead && (
-        <div className="text-[12px] bg-warning/10 border border-warning/30 text-warning rounded p-2.5 space-y-1.5">
+        <div className="text-[0.8125rem] bg-warning/10 border border-warning/30 text-warning rounded p-2.5 space-y-1.5">
           <div className="leading-snug">
             手动指定的 claude 路径已失效:<code className="font-mono break-all">{overrideDead.override}</code>
             {(() => {
@@ -1506,31 +1506,31 @@ function CcUpdater() {
           <div className="flex items-center gap-2 flex-wrap">
             {/* r12-①b:主出口=暂停(可恢复)。重装后原路径探测健康会自动回钉,不丢用户配置。 */}
             <button onClick={pauseOverride} disabled={updating}
-              className="px-2.5 py-1 text-[11.5px] rounded-md border border-warning/40 text-warning hover:bg-warning/15 disabled:opacity-50">
+              className="px-2.5 py-1 text-[0.75rem] rounded-md border border-warning/40 text-warning hover:bg-warning/15 disabled:opacity-50">
               暂停指定(可恢复)
             </button>
             <button onClick={() => installListRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
-              className="px-2.5 py-1 text-[11.5px] rounded-md border border-warning/40 text-warning hover:bg-warning/15">
+              className="px-2.5 py-1 text-[0.75rem] rounded-md border border-warning/40 text-warning hover:bg-warning/15">
               重新选择
             </button>
             <button onClick={() => switchActive('')} disabled={updating}
-              className="px-2 py-1 text-[11px] text-warning/80 hover:text-warning underline disabled:opacity-50"
+              className="px-2 py-1 text-[0.75rem] text-warning/80 hover:text-warning underline disabled:opacity-50"
               title="彻底删除手动指定,永久回到自动解析(不再自动回钉)">
               彻底清除
             </button>
           </div>
-          <div className="text-[10.5px] text-warning/80">暂停后该路径重装恢复时会自动回钉;彻底清除则永久转自动解析。</div>
+          <div className="text-[0.75rem] text-warning/80">暂停后该路径重装恢复时会自动回钉;彻底清除则永久转自动解析。</div>
         </div>
       )}
       {/* r12-①b:暂停中的手动指定(低调提示;等待重装恢复)。 */}
       {overridePaused && !overrideDead && (
-        <div className="text-[12px] bg-canvas-warm border border-canvas-deep text-ink-muted rounded p-2.5 space-y-1.5">
+        <div className="text-[0.8125rem] bg-canvas-warm border border-canvas-deep text-ink-muted rounded p-2.5 space-y-1.5">
           <div className="leading-snug">
             已暂停手动指定:<code className="font-mono break-all">{overridePaused.path}</code>(等待重装恢复;重装成功后自动回钉)
           </div>
           <div className="flex items-center gap-2 flex-wrap">
             <button onClick={() => switchActive(overridePaused.path)} disabled={updating}
-              className="px-2.5 py-1 text-[11.5px] rounded-md border border-canvas-deep text-ink-soft hover:bg-canvas-deep/40 disabled:opacity-50"
+              className="px-2.5 py-1 text-[0.75rem] rounded-md border border-canvas-deep text-ink-soft hover:bg-canvas-deep/40 disabled:opacity-50"
               title="立即探测该路径并恢复钉选(路径仍无效会提示失败)">
               立即恢复
             </button>
@@ -1538,14 +1538,14 @@ function CcUpdater() {
               const act = Array.isArray(installs) ? installs.find((i) => i.active && !i.broken) : null;
               return (act && act.path !== overridePaused.path)
                 ? <button onClick={() => switchActive(act.path)} disabled={updating}
-                    className="px-2.5 py-1 text-[11.5px] rounded-md border border-canvas-deep text-ink-soft hover:bg-canvas-deep/40 disabled:opacity-50"
+                    className="px-2.5 py-1 text-[0.75rem] rounded-md border border-canvas-deep text-ink-soft hover:bg-canvas-deep/40 disabled:opacity-50"
                     title={act.path}>
                     改钉当前活跃安装
                   </button>
                 : null;
             })()}
             <button onClick={() => switchActive('')} disabled={updating}
-              className="px-2 py-1 text-[11px] text-ink-faint hover:text-ink-muted underline disabled:opacity-50">
+              className="px-2 py-1 text-[0.75rem] text-ink-faint hover:text-ink-muted underline disabled:opacity-50">
               彻底清除
             </button>
           </div>
@@ -1553,7 +1553,7 @@ function CcUpdater() {
       )}
       {/* r12-①c:自动恢复回执(更新流/扫描任一触发点回钉成功后提示一次)。 */}
       {restoredNote != null && (
-        <div className="text-[12px] cg-tone-ok border rounded p-2 break-words">
+        <div className="text-[0.8125rem] cg-tone-ok border rounded p-2 break-words">
           ✓ 已自动恢复你的手动指定:<code className="font-mono break-all">{restoredNote}</code>
         </div>
       )}
@@ -1561,7 +1561,7 @@ function CcUpdater() {
           安装列表(覆盖"刚在终端装完回来点"的场景):该方式已装→直接切换;未装→确认后打开
           终端安装。下方仍列出检测到的全部安装(brew/多处并存时可精确钉选某一处)。 */}
       <div ref={installListRef} className="border-t border-canvas-deep/35 pt-2.5 space-y-1.5">
-        <div className="text-[11px] text-ink-muted font-body">
+        <div className="text-[0.75rem] text-ink-muted font-body">
           使用哪个 Claude{Array.isArray(installs) && installs.length > 0 && (
             <span className="text-ink-faint">(检测到 {installs.length} 处安装)</span>
           )}
@@ -1576,8 +1576,8 @@ function CcUpdater() {
             return (
               <button key={m} disabled={updating} onClick={() => clickMethod(m)}
                 className={`px-2.5 py-2 text-left rounded-md border transition-colors disabled:opacity-50 ${isActive ? 'bg-accent/10 border-accent/40 cursor-default' : 'bg-canvas-warm border-canvas-deep hover:border-accent/40'}`}>
-                <span className="block text-[11.5px] font-body text-ink">{label}</span>
-                <span className={`block text-[10px] font-body mt-0.5 ${isActive ? 'text-accent' : it ? 'text-ink-muted' : 'text-ink-faint'}`}>
+                <span className="block text-[0.75rem] font-body text-ink">{label}</span>
+                <span className={`block text-[0.75rem] font-body mt-0.5 ${isActive ? 'text-accent' : it ? 'text-ink-muted' : 'text-ink-faint'}`}>
                   {isActive ? `当前使用${it.version ? ` · v${it.version}` : ''}`
                     : it ? `已安装${it.version ? ` v${it.version}` : ''} · 点击切换`
                     : '未安装 · 点击安装'}
@@ -1595,13 +1595,13 @@ function CcUpdater() {
               className="rounded-md border border-canvas-deep bg-canvas p-2.5 flex items-center justify-between gap-2 flex-wrap"
             >
               <div className="min-w-0 flex-1">
-                <div className="text-[11.5px] font-body text-ink flex items-center gap-1.5 flex-wrap">
+                <div className="text-[0.75rem] font-body text-ink flex items-center gap-1.5 flex-wrap">
                   <span>应用托管版</span>
-                  <span className="text-[9.5px] px-1 rounded border border-accent/40 text-accent">托管</span>
-                  {managedItem.version && <span className="font-mono text-[10.5px] text-ink-muted">v{managedItem.version}</span>}
-                  {managedItem.active && <span className="text-[9.5px] px-1 rounded cg-tone-ok border">当前使用</span>}
+                  <span className="text-[0.6875rem] px-1 rounded border border-accent/40 text-accent">托管</span>
+                  {managedItem.version && <span className="font-mono text-[0.75rem] text-ink-muted">v{managedItem.version}</span>}
+                  {managedItem.active && <span className="text-[0.6875rem] px-1 rounded cg-tone-ok border">当前使用</span>}
                 </div>
-                <div className="text-[10px] font-mono text-ink-faint truncate mt-0.5" title={managedItem.path}>
+                <div className="text-[0.75rem] font-mono text-ink-faint truncate mt-0.5" title={managedItem.path}>
                   {managedItem.path}
                 </div>
               </div>
@@ -1612,7 +1612,7 @@ function CcUpdater() {
                     data-testid="settings-activate-managed-btn"
                     disabled={updating}
                     onClick={() => activateManagedCli(true)}
-                    className="px-2 py-1 rounded-md border border-accent/40 text-[11px] text-accent hover:bg-accent/10 disabled:opacity-50"
+                    className="px-2 py-1 rounded-md border border-accent/40 text-[0.75rem] text-accent hover:bg-accent/10 disabled:opacity-50"
                   >
                     启用托管版
                   </button>
@@ -1622,7 +1622,7 @@ function CcUpdater() {
                   data-testid="settings-uninstall-managed-btn"
                   disabled={updating}
                   onClick={() => uninstallManagedCli()}
-                  className="px-2 py-1 rounded-md border border-canvas-deep text-[11px] text-error hover:border-error/40 disabled:opacity-50"
+                  className="px-2 py-1 rounded-md border border-canvas-deep text-[0.75rem] text-error hover:border-error/40 disabled:opacity-50"
                 >
                   卸载托管版
                 </button>
@@ -1652,28 +1652,28 @@ function CcUpdater() {
                     {it.active && <span className="w-2 h-2 rounded-full bg-accent" />}
                   </span>
                   <span className="min-w-0 flex-1">
-                    <span className="text-[11.5px] font-body text-ink">
+                    <span className="text-[0.75rem] font-body text-ink">
                       {label}{it.version ? ` · v${it.version}` : ''}{it.active ? ' · 当前' : ''}
-                      {isManaged && <span className="ml-1.5 text-[9px] text-accent border border-accent/40 rounded px-1">应用托管</span>}
+                      {isManaged && <span className="ml-1.5 text-[0.6875rem] text-accent border border-accent/40 rounded px-1">应用托管</span>}
                       {/* R8-1 补齐:壳包/坏安装徽标。shim=中性标注(npm 引导壳,修好的属正常
                           安装);broken=警示,不可切换,reason 悬浮与小字说明。 */}
-                      {it.shim && !it.broken && <span className="ml-1.5 text-[9px] text-ink-faint border border-canvas-deep rounded px-1">npm 壳包</span>}
-                      {it.broken && <span className="ml-1.5 text-[9px] text-warning border border-warning/40 rounded px-1">不可用</span>}
+                      {it.shim && !it.broken && <span className="ml-1.5 text-[0.6875rem] text-ink-faint border border-canvas-deep rounded px-1">npm 壳包</span>}
+                      {it.broken && <span className="ml-1.5 text-[0.6875rem] text-warning border border-warning/40 rounded px-1">不可用</span>}
                     </span>
-                    <span className="block text-[10px] font-mono text-ink-faint truncate">{it.path}</span>
+                    <span className="block text-[0.75rem] font-mono text-ink-faint truncate">{it.path}</span>
                     {it.broken && (
-                      <span className="block text-[10px] text-warning font-body">
+                      <span className="block text-[0.75rem] text-warning font-body">
                         {it.reason || '壳包未完成安装'};不可选择,可用上方按钮重装修复
                       </span>
                     )}
                   </span>
-                  {!it.active && !it.broken && <span className="shrink-0 text-[10.5px] text-accent font-body">切换</span>}
+                  {!it.active && !it.broken && <span className="shrink-0 text-[0.75rem] text-accent font-body">切换</span>}
                 </button>
               );
             })}
           </div>
         )}
-        <div className="text-[10.5px] text-ink-faint font-body leading-snug">
+        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
           切换只是让 GUI 改用另一处已装的 claude(<b>不重装、不下载</b>),立即对聊天/子代理/MCP 生效。
           更新提示只针对当前使用的版本;另一版本过时不提示。
         </div>
@@ -1686,18 +1686,18 @@ function CcUpdater() {
           {updateRunning && (
             <div className="flex justify-end">
               <button onClick={doUpdateCancel}
-                className="text-[11px] text-error hover:underline"
+                className="text-[0.75rem] text-error hover:underline"
                 title="终止本次更新(可能留下半成品安装,重跑一次更新即可补齐)">取消更新</button>
             </div>
           )}
-          <pre className="text-[10px] leading-snug font-mono text-ink-soft bg-canvas border border-canvas-deep rounded p-2 max-h-40 overflow-auto whitespace-pre-wrap break-all">
+          <pre className="text-[0.75rem] leading-snug font-mono text-ink-soft bg-canvas border border-canvas-deep rounded p-2 max-h-40 overflow-auto whitespace-pre-wrap break-all">
             {logLines.length ? logLines.join('\n') : '启动中…'}{updateRunning && <span className="animate-pulse"> ▌</span>}
           </pre>
         </div>
       )}
       {/* r13-p2-20:更新渠道选择;r26-C5:补「跟随安装方式」选项(映射 null,可切回) */}
       <div className="flex items-center gap-2 flex-wrap">
-        <span className="text-[11px] text-ink-muted font-body shrink-0">更新渠道</span>
+        <span className="text-[0.75rem] text-ink-muted font-body shrink-0">更新渠道</span>
         <div className="flex items-center gap-0.5 rounded-md bg-canvas-warm p-0.5">
           {[
             { id: null, label: '跟随安装方式(推荐)' },
@@ -1705,13 +1705,13 @@ function CcUpdater() {
             { id: 'native', label: '原生' },
           ].map((c) => (
             <button key={String(c.id)} onClick={() => pickChannel(c.id)}
-              className={`px-2 py-1 rounded text-[11px] font-body transition-colors ${
+              className={`px-2 py-1 rounded text-[0.75rem] font-body transition-colors ${
                 channelExplicit === c.id ? 'bg-accent text-on-accent' : 'text-ink-muted hover:text-ink'}`}>
               {c.label}
             </button>
           ))}
         </div>
-        <span className="text-[10.5px] text-ink-faint font-body">
+        <span className="text-[0.75rem] text-ink-faint font-body">
           {channelExplicit === null
             ? `跟随安装方式:当前按${channel === 'npm' ? ' npm(本机 registry,镜像源通常更快)' : '原生(官方安装器自更新)'}渠道更新。`
             : '显式指定更新来源,并使用该渠道的 claude 安装;选回「跟随安装方式」即恢复按安装方式自动选择。'}
@@ -1719,22 +1719,22 @@ function CcUpdater() {
       </div>
       {/* r36-②:所选渠道本机没有对应安装时的如实回执(服务端保持现有安装不变)。 */}
       {channelNote && (
-        <div className="text-[11px] text-warning">{channelNote}</div>
+        <div className="text-[0.75rem] text-warning">{channelNote}</div>
       )}
       {result && (
         result.ok
-          ? <div className="text-[12px] cg-tone-ok border rounded p-2 break-words">
+          ? <div className="text-[0.8125rem] cg-tone-ok border rounded p-2 break-words">
               {result.installedMethod
                 ? <>✓ 检测到 {result.installedMethod === 'npm' ? 'npm 版' : '原生版'}安装完成,已自动切换使用。</>
                 : result.done
                 ? <>✓ 更新完成。点上方"检查更新"确认新版本。</>
                 : <>✓ 已在终端启动 <code className="font-mono break-all">{result.command}</code>。安装完成后会自动检测并切换(约 5 秒内)。</>}
             </div>
-          : <div className="text-[12px] text-error">
+          : <div className="text-[0.8125rem] text-error">
               更新失败:{result.error}
               {/* r12-①d:失败态确保「改用终端更新」兜底可见(官方渠道,不碰 npm 配置) */}
               <button onClick={doUpdateTerminal} disabled={updating}
-                className="ml-2 text-[11px] text-error/80 hover:text-error underline disabled:opacity-50">
+                className="ml-2 text-[0.75rem] text-error/80 hover:text-error underline disabled:opacity-50">
                 改用终端更新
               </button>
             </div>
@@ -1761,16 +1761,16 @@ function CloseBehaviorPicker() {
   };
   return (
     <div className="rounded-lg border border-canvas-deep bg-canvas-warm/40 p-3">
-      <div className="text-[12px] font-medium text-ink font-body mb-1.5 flex items-center gap-1.5">关闭窗口时(桌面版)<EffectBadge level="immediate" /></div>
+      <div className="text-[0.8125rem] font-medium text-ink font-body mb-1.5 flex items-center gap-1.5">关闭窗口时(桌面版)<EffectBadge level="immediate" /></div>
       <div className="flex items-center gap-2">
         {[['ask', '每次询问'], ['minimize', '最小化'], ['quit', '完全退出']].map(([v, label]) => (
           <button key={v} onClick={() => save(v)}
-            className={`px-2.5 py-1 text-[11px] rounded-md font-body transition-colors ${behavior === v ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}>
+            className={`px-2.5 py-1 text-[0.75rem] rounded-md font-body transition-colors ${behavior === v ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}>
             {label}
           </button>
         ))}
       </div>
-      <div className="text-[10.5px] text-ink-faint font-body mt-1.5">完全退出会结束后台服务(6677)及其全部子进程;最小化保持后台运行</div>
+      <div className="text-[0.75rem] text-ink-faint font-body mt-1.5">完全退出会结束后台服务(6677)及其全部子进程;最小化保持后台运行</div>
     </div>
   );
 }
@@ -1788,7 +1788,7 @@ function DesktopNotifyToggle() {
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
       <div className="min-w-0 flex-1">
         <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">桌面通知<EffectBadge level="immediate" /></div>
-        <div className="text-[10.5px] text-ink-faint font-body">后台代理或权限请求等待处理、且窗口不在前台时,发送系统通知。同一件事 60 秒内只发一次,60 秒内超过 3 条时其余合并为一条。窗口在前台不发。若系统设置里关闭了本应用的通知权限,此开关无效。</div>
+        <div className="text-[0.75rem] text-ink-faint font-body">后台代理或权限请求等待处理、且窗口不在前台时,发送系统通知。同一件事 60 秒内只发一次,60 秒内超过 3 条时其余合并为一条。窗口在前台不发。若系统设置里关闭了本应用的通知权限,此开关无效。</div>
       </div>
       <button onClick={toggle}
         className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${on ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -1895,52 +1895,52 @@ function ScreenshotHotkeyPicker() {
 
   return (
     <div className="rounded-lg border border-canvas-deep bg-canvas-warm/40 p-3">
-      <div className="text-[12px] font-medium text-ink font-body mb-1.5 flex items-center gap-1.5">全局截图热键<EffectBadge level="immediate" /></div>
+      <div className="text-[0.8125rem] font-medium text-ink font-body mb-1.5 flex items-center gap-1.5">全局截图热键<EffectBadge level="immediate" /></div>
       <div className="flex items-center gap-2 flex-wrap">
         <button
           onClick={() => apply({ ...cfg, enabled: !cfg.enabled })}
-          className={`px-2.5 py-1 text-[11px] rounded-md font-body transition-colors ${cfg.enabled ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}>
+          className={`px-2.5 py-1 text-[0.75rem] rounded-md font-body transition-colors ${cfg.enabled ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}>
           {cfg.enabled ? '已启用' : '已禁用'}
         </button>
         {recording ? (
           <>
-            <span className="px-2.5 py-1 text-[11px] rounded-md font-mono border border-accent bg-accent/10 text-ink min-w-[120px] text-center">
+            <span className="px-2.5 py-1 text-[0.75rem] rounded-md font-mono border border-accent bg-accent/10 text-ink min-w-[120px] text-center">
               {captured ? toDisplay(captured) : '按下组合键…'}
             </span>
             <button
               onClick={confirmCaptured}
               disabled={!captured}
-              className="px-2 py-1 text-[11px] rounded-md font-body bg-accent text-on-accent disabled:opacity-40 disabled:cursor-not-allowed">
+              className="px-2 py-1 text-[0.75rem] rounded-md font-body bg-accent text-on-accent disabled:opacity-40 disabled:cursor-not-allowed">
               确认
             </button>
             <button
               onClick={() => { setRecording(false); setCaptured(null); }}
-              className="px-2 py-1 text-[11px] rounded-md font-body bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep">
+              className="px-2 py-1 text-[0.75rem] rounded-md font-body bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep">
               取消
             </button>
           </>
         ) : (
           <>
-            <span className="text-[11px] text-ink-muted font-body">
+            <span className="text-[0.75rem] text-ink-muted font-body">
               当前快捷键：<span className="font-mono text-ink">{toDisplay(cfg.accelerator) || '未设置'}</span>
             </span>
             <button
               onClick={() => { setErr(null); setCaptured(null); setRecording(true); }}
-              className="px-2 py-1 text-[11px] rounded-md font-body bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep">
+              className="px-2 py-1 text-[0.75rem] rounded-md font-body bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep">
               修改
             </button>
             {cfg.accelerator !== DEFAULT_ACCEL && (
               <button
                 onClick={() => apply({ enabled: cfg.enabled, accelerator: DEFAULT_ACCEL })}
-                className="px-2 py-1 text-[11px] rounded-md font-body text-ink-faint hover:text-ink">
+                className="px-2 py-1 text-[0.75rem] rounded-md font-body text-ink-faint hover:text-ink">
                 恢复默认
               </button>
             )}
           </>
         )}
       </div>
-      {err && <div className="text-[10.5px] text-red-500 font-body mt-1.5">{err}</div>}
-      <div className="text-[10.5px] text-ink-faint font-body mt-1.5 leading-snug">
+      {err && <div className="text-[0.75rem] text-red-500 font-body mt-1.5">{err}</div>}
+      <div className="text-[0.75rem] text-ink-faint font-body mt-1.5 leading-snug">
         按下热键触发截图（macOS 框选区域或点击窗口，Windows 抓取主屏），截图自动加入当前会话输入框，完成后 GUI 回到前台。
         触发时不会抢占前台，避免盖住要截的目标窗口。修改后立即生效，无需重启。修改快捷键需按含 Cmd/Ctrl/Alt/Shift 的组合键，Esc 取消录制。
         macOS 首次截图需在 系统设置 → 隐私与安全性 → 屏幕录制 勾选 cc-gui。
@@ -1980,7 +1980,7 @@ function FullDiskAccessCard() {
         </div>
         <div className="flex-1 min-w-0">
           <div className="text-xs font-medium text-ink font-body">完全磁盘访问 (FDA)</div>
-          <div className="text-[11px] text-ink-faint font-body">
+          <div className="text-[0.75rem] text-ink-faint font-body">
             {checking ? '检测中…' : granted ? '已授权,Claude 可读取受保护目录' : '未授权,Claude 读取 Desktop/Documents/Downloads 会失败'}
           </div>
         </div>
@@ -1990,13 +1990,13 @@ function FullDiskAccessCard() {
       </div>
       {!granted && !checking && (
         <div className="border-t border-canvas-deep/35 px-3 py-2.5 space-y-2 bg-[var(--cg-warn-bg)]">
-          <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-ink-muted font-body">
+          <ol className="list-decimal list-inside space-y-0.5 text-[0.75rem] text-ink-muted font-body">
             <li>点下方按钮打开 系统设置 → 完全磁盘访问</li>
-            <li>点 <span className="px-1 rounded bg-canvas-deep font-mono text-[10px]">+</span> 选 <span className="font-mono text-[10px]">/Applications/cc-gui.app</span></li>
+            <li>点 <span className="px-1 rounded bg-canvas-deep font-mono text-[0.75rem]">+</span> 选 <span className="font-mono text-[0.75rem]">/Applications/cc-gui.app</span></li>
             <li>打开开关,完全退出本 app 后重新打开</li>
           </ol>
           <button onClick={openSettings}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-[12px] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors">
+            className="flex items-center gap-1.5 px-3 py-1.5 text-[0.8125rem] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors">
             <ExternalLink size={12} /> 打开系统设置
           </button>
         </div>
@@ -2049,18 +2049,18 @@ function EnvEditor({ env, onEnvPatch, saving }) {
   return (
     <div className="border-t border-canvas-deep/35">
       {Object.keys(draft).length === 0 && (
-        <div className="px-3 py-2.5 text-[11px] text-ink-faint font-body">暂无环境变量,可在下方新增。</div>
+        <div className="px-3 py-2.5 text-[0.75rem] text-ink-faint font-body">暂无环境变量,可在下方新增。</div>
       )}
       <div className="divide-y divide-canvas-deep/60">
         {Object.keys(draft).map((k) => (
           <div key={k} className="px-3 py-2 flex items-center gap-2">
-            <span className="text-[11px] font-mono text-ink-soft shrink-0 max-w-[42%] break-all">{k}</span>
+            <span className="text-[0.75rem] font-mono text-ink-soft shrink-0 max-w-[42%] break-all">{k}</span>
             {ENV_VALUE_OPTIONS[k] ? (
               <select
                 value={draft[k] ?? ''}
                 onChange={(e) => { const v = e.target.value; setDraft((d) => ({ ...d, [k]: v })); setErr(''); onEnvPatch?.({ set: { [k]: v } }); }}
                 disabled={saving}
-                className="flex-1 min-w-0 text-[11px] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none">
+                className="flex-1 min-w-0 text-[0.75rem] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none">
                 {/* 当前值不在预设列表时并入,避免自定义值被吞 */}
                 {(ENV_VALUE_OPTIONS[k].includes(draft[k]) ? ENV_VALUE_OPTIONS[k] : [draft[k], ...ENV_VALUE_OPTIONS[k]]).map((opt) => (
                   <option key={opt} value={opt}>{opt}</option>
@@ -2074,7 +2074,7 @@ function EnvEditor({ env, onEnvPatch, saving }) {
               onBlur={() => saveValue(k)}
               onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) e.currentTarget.blur(); }}
               disabled={saving}
-              className="flex-1 min-w-0 text-[11px] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none" />
+              className="flex-1 min-w-0 text-[0.75rem] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none" />
             )}
             {isSecret(k) && (
               <button onClick={() => setRevealed((r) => ({ ...r, [k]: !r[k] }))}
@@ -2092,17 +2092,17 @@ function EnvEditor({ env, onEnvPatch, saving }) {
       <div className="px-3 py-2 flex items-center gap-2 border-t border-canvas-deep/35">
         <input value={newKey} onChange={(e) => setNewKey(e.target.value.toUpperCase())}
           placeholder="新变量名" disabled={saving}
-          className="w-[42%] text-[11px] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none" />
+          className="w-[42%] text-[0.75rem] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none" />
         <input value={newVal} onChange={(e) => setNewVal(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) addKey(); }}
           placeholder="值" disabled={saving}
-          className="flex-1 min-w-0 text-[11px] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none" />
+          className="flex-1 min-w-0 text-[0.75rem] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none" />
         <button onClick={addKey} disabled={saving || !newKey.trim()}
           className="text-accent hover:text-accent/80 disabled:opacity-40 shrink-0" title="新增">
           <Plus size={14} />
         </button>
       </div>
-      {err && <div className="px-3 pb-2 text-[11px] text-error font-body">{err}</div>}
+      {err && <div className="px-3 pb-2 text-[0.75rem] text-error font-body">{err}</div>}
     </div>
   );
 }
@@ -2151,7 +2151,7 @@ function PersistentChatToggle() {
       <div className="px-3 py-2.5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
           <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">会话常驻进程<EffectBadge level="immediate" /></div>
-          <div className="text-[10.5px] text-ink-faint font-body">回合结束后保留 CLI 进程,同一会话的下一条消息直接复用,省掉每回合的进程冷启动与 MCP 重启(约 5 秒),响应更快、第三方缓存更稳。切换模型/思考强度/provider 时自动重开进程。{shownIdle === 'never' ? '空闲时不自动回收进程。' : `空闲超过 ${keepAliveIdleLabel(shownIdle)} 自动回收。`}</div>
+          <div className="text-[0.75rem] text-ink-faint font-body">回合结束后保留 CLI 进程,同一会话的下一条消息直接复用,省掉每回合的进程冷启动与 MCP 重启(约 5 秒),响应更快、第三方缓存更稳。切换模型/思考强度/provider 时自动重开进程。{shownIdle === 'never' ? '空闲时不自动回收进程。' : `空闲超过 ${keepAliveIdleLabel(shownIdle)} 自动回收。`}</div>
         </div>
         <button onClick={() => setOn(!on)}
           className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${on ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -2160,14 +2160,14 @@ function PersistentChatToggle() {
         </button>
       </div>
       <div className="px-3 pb-2.5 flex items-center gap-2">
-        <span className="text-[11px] text-ink font-body shrink-0">空闲回收</span>
+        <span className="text-[0.75rem] text-ink font-body shrink-0">空闲回收</span>
         <select data-testid="keep-alive-idle-select" value={shownIdle} onChange={changeIdle} disabled={savingIdle}
-          className="px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[11px] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
+          className="px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[0.75rem] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
           {KEEP_ALIVE_IDLE_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
-        <span className="text-[10.5px] text-ink-faint font-body min-w-0">不回收时进程会一直常驻，每个会话约占 100–300MB（含 MCP），内存占用会上升。</span>
+        <span className="text-[0.75rem] text-ink-faint font-body min-w-0">不回收时进程会一直常驻，每个会话约占 100–300MB（含 MCP），内存占用会上升。</span>
       </div>
-      {err && <div className="px-3 pb-2 text-[11px] text-error font-body">{err}</div>}
+      {err && <div className="px-3 pb-2 text-[0.75rem] text-error font-body">{err}</div>}
     </div>
   );
 }
@@ -2209,14 +2209,14 @@ function StallTimeoutSelect() {
       <div className="px-3 py-2.5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
           <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">静默超时<EffectBadge level="immediate" /></div>
-          <div className="text-[10.5px] text-ink-faint font-body">起过子代理或续跑的回合，上游超过设定时长没有任何输出时触发；有后台任务在跑、或有卡片等你回答时不触发。{shown === 'never' ? '到点（5 分钟）只发一条提示、不结束回合，卡住的回合需要手动点停止。' : '到点结束本回合并重置连接，已有内容保留。'}</div>
+          <div className="text-[0.75rem] text-ink-faint font-body">起过子代理或续跑的回合，上游超过设定时长没有任何输出时触发；有后台任务在跑、或有卡片等你回答时不触发。{shown === 'never' ? '到点（5 分钟）只发一条提示、不结束回合，卡住的回合需要手动点停止。' : '到点结束本回合并重置连接，已有内容保留。'}</div>
         </div>
         <select data-testid="stall-timeout-select" value={shown} onChange={change} disabled={saving}
-          className="shrink-0 px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[11px] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
+          className="shrink-0 px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[0.75rem] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
           {STALL_TIMEOUT_OPTIONS.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
         </select>
       </div>
-      {err && <div className="px-3 pb-2 text-[11px] text-error font-body">{err}</div>}
+      {err && <div className="px-3 pb-2 text-[0.75rem] text-error font-body">{err}</div>}
     </div>
   );
 }
@@ -2245,7 +2245,7 @@ function DisplayNameInput() {
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
       <div className="min-w-0 flex-1">
         <div className="text-xs text-ink font-body font-medium">称呼</div>
-        <div className="text-[10.5px] text-ink-faint font-body">首页问候使用的名字（如「下午好，{'{称呼}'}」）。最多 20 字符，置空则显示默认文案；所有设备共享。</div>
+        <div className="text-[0.75rem] text-ink-faint font-body">首页问候使用的名字（如「下午好，{'{称呼}'}」）。最多 20 字符，置空则显示默认文案；所有设备共享。</div>
       </div>
       <input
         type="text" maxLength={20} placeholder="未设置"
@@ -2253,7 +2253,7 @@ function DisplayNameInput() {
         onChange={(e) => setDraft(truncateByCodePoints(e.target.value, 20))}
         onBlur={commit}
         onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) e.currentTarget.blur(); }}
-        className="w-36 shrink-0 text-[12px] font-body bg-canvas-base border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none" />
+        className="w-36 shrink-0 text-[0.8125rem] font-body bg-canvas-base border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none" />
     </div>
   );
 }
@@ -2268,17 +2268,17 @@ function MaxBudgetInput() {
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
       <div className="min-w-0 flex-1">
         <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">对话花费上限<EffectBadge level="immediate" /></div>
-        <div className="text-[10.5px] text-ink-faint font-body">若设置(单位美元),对话进程的累计花费达到该值时立即停止并提示。开启会话常驻时按同一常驻进程的多个回合累计,进程重开后重新计。置空 = 不限制</div>
+        <div className="text-[0.75rem] text-ink-faint font-body">若设置(单位美元),对话进程的累计花费达到该值时立即停止并提示。开启会话常驻时按同一常驻进程的多个回合累计,进程重开后重新计。置空 = 不限制</div>
       </div>
       <div className="shrink-0 flex items-center gap-1">
-        <span className="text-[11px] text-ink-faint font-mono">$</span>
+        <span className="text-[0.75rem] text-ink-faint font-mono">$</span>
         <input
           type="number" min="0" step="0.5" placeholder="不限"
           value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onBlur={commit}
           onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
-          className="w-20 text-[11px] font-mono bg-canvas-base border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none" />
+          className="w-20 text-[0.75rem] font-mono bg-canvas-base border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none" />
       </div>
     </div>
   );
@@ -2297,7 +2297,7 @@ function WorktreeVisibilityToggle() {
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
       <div className="min-w-0 flex-1">
         <div className="text-xs text-ink font-body font-medium">在工作区列表显示 worktree 工作区</div>
-        <div className="text-[10.5px] text-ink-faint font-body">worktree 是隔离工作树。跑过会话的 worktree 默认不进左侧工作区列表,以免与主工作区平级混排造成干扰;需要时打开此项显示。无论开关状态,worktree 都可从顶栏「文件」的 worktree 弹窗进入。</div>
+        <div className="text-[0.75rem] text-ink-faint font-body">worktree 是隔离工作树。跑过会话的 worktree 默认不进左侧工作区列表,以免与主工作区平级混排造成干扰;需要时打开此项显示。无论开关状态,worktree 都可从顶栏「文件」的 worktree 弹窗进入。</div>
       </div>
       <button onClick={toggle}
         className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${on ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -2321,7 +2321,7 @@ function RestoreLastSessionToggle() {
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
       <div className="min-w-0 flex-1">
         <div className="text-xs text-ink font-body font-medium">启动时恢复上次会话</div>
-        <div className="text-[10.5px] text-ink-faint font-body">关闭(默认)时,启动/刷新进入 Home 首页(选择工作区直接开新会话);打开后恢复旧行为,启动时回到上次打开的会话。下次启动生效。</div>
+        <div className="text-[0.75rem] text-ink-faint font-body">关闭(默认)时,启动/刷新进入 Home 首页(选择工作区直接开新会话);打开后恢复旧行为,启动时回到上次打开的会话。下次启动生效。</div>
       </div>
       <button onClick={toggle}
         className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${on ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -2344,12 +2344,12 @@ function PromptSuggestionsToggle() {
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
       <div className="min-w-0 flex-1">
         <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">输入预测<EffectBadge level="immediate" /></div>
-        <div className="text-[10.5px] text-ink-faint font-body">回合结束后由模型预测下一条可能的输入,在输入框上方显示为建议,点击即发送、也可填入编辑。首轮、规划模式、以及本回合出现过 API 错误时不产生建议。代价是每个回合多打一次主模型:整段上下文按缓存命中价重读一遍,加约 450 token 未命中与少量输出。「自动」= 官方渠道开启、第三方 provider 关闭(第三方按 token 计费,长会话下这笔开销可观);手动选过「开」或「关」后一直按所选执行,不再随 provider 变</div>
+        <div className="text-[0.75rem] text-ink-faint font-body">回合结束后由模型预测下一条可能的输入,在输入框上方显示为建议,点击即发送、也可填入编辑。首轮、规划模式、以及本回合出现过 API 错误时不产生建议。代价是每个回合多打一次主模型:整段上下文按缓存命中价重读一遍,加约 450 token 未命中与少量输出。「自动」= 官方渠道开启、第三方 provider 关闭(第三方按 token 计费,长会话下这笔开销可观);手动选过「开」或「关」后一直按所选执行,不再随 provider 变</div>
       </div>
       <div className="shrink-0 flex items-center gap-1">
         {[['auto', '自动'], [true, '开'], [false, '关']].map(([v, label]) => (
           <button key={String(v)} onClick={() => setVal(v)}
-            className={`px-2 py-1 text-[11px] rounded-md font-body transition-colors ${val === v ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}>
+            className={`px-2 py-1 text-[0.75rem] rounded-md font-body transition-colors ${val === v ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}>
             {label}
           </button>
         ))}
@@ -2414,7 +2414,7 @@ function GenuiSection() {
       <div className="px-3 py-2.5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
           <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">生成式界面渲染<EffectBadge level="immediate" /></div>
-          <div className="text-[10.5px] text-ink-faint font-body">
+          <div className="text-[0.75rem] text-ink-faint font-body">
             开启后，回复里的 <span className="font-mono">cgui-ui</span> 围栏渲染成可交互组件（表格、图表、表单、流程图等）。
             关闭后这类围栏按普通代码块显示，JSON 原文可见可复制。此项只改变本设备的显示方式，不改变模型的输出，也不影响 html / svg / mermaid 围栏的预览。
           </div>
@@ -2432,26 +2432,26 @@ function GenuiSection() {
         <div className="flex items-center gap-3">
           <div className="min-w-0 flex-1">
             <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">界面输出技能<EffectBadge level="session" /></div>
-            <div className="text-[10.5px] text-ink-faint font-body">
+            <div className="text-[0.75rem] text-ink-faint font-body">
               应用已内置基础教学（围栏语法与常用字段速查），未安装此技能时模型也会主动输出界面；关闭上方渲染开关则不再注入这段教学，模型不再输出围栏。此技能是可选的完整字段规范：安装后模型可查阅每个组件的全部字段与取值，复杂组件更少出现「字段不合规被整节点忽略」。
             </div>
-            <div data-testid="genui-skill-scope-note" className="mt-1 text-[10.5px] text-ink-muted font-body">
+            <div data-testid="genui-skill-scope-note" className="mt-1 text-[0.75rem] text-ink-muted font-body">
               安装与归档写的是 <span className="font-mono">~/.claude/skills</span> 目录，影响所有 claude CLI 会话（含终端里直接运行的 claude），不限于本应用；改动仅对新会话生效。
             </div>
           </div>
           <div className="shrink-0 flex items-center gap-2">
-            <span data-testid="genui-skill-state" className="text-[11px] text-ink-muted font-body">
+            <span data-testid="genui-skill-state" className="text-[0.75rem] text-ink-muted font-body">
               {skillState ? GENUI_SKILL_STATE_LABEL[skillState] : '读取中…'}
             </span>
             {act && (
               <button data-testid="genui-skill-action" onClick={runAct} disabled={busy}
-                className="px-2 py-1 text-[11px] rounded-md font-body border border-canvas-deep bg-canvas-warm text-ink-muted hover:text-ink disabled:opacity-50 transition-colors">
+                className="px-2 py-1 text-[0.75rem] rounded-md font-body border border-canvas-deep bg-canvas-warm text-ink-muted hover:text-ink disabled:opacity-50 transition-colors">
                 {act.label}
               </button>
             )}
           </div>
         </div>
-        {err && <div className="mt-1.5 text-[10.5px] text-error font-body">{err}</div>}
+        {err && <div className="mt-1.5 text-[0.75rem] text-error font-body">{err}</div>}
       </div>
     </div>
   );
@@ -2498,7 +2498,7 @@ function PromptCacheSnapshotToggle() {
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
       <div className="min-w-0 flex-1">
         <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">缓存优化<EffectBadge level="session" /></div>
-        <div className="text-[10.5px] text-ink-faint font-body">
+        <div className="text-[0.75rem] text-ink-faint font-body">
           让系统提示与工具列表在多轮之间保持稳定,以命中第三方模型的前缀缓存,降低费用与首字延迟。
           「自动」= 第三方 provider 开启、官方渠道关闭。开启后做三件事:
           ① 系统提示在会话首次建立时记录一次并逐字复用,git 状态等变化改以追加块补在请求末尾,进程冷启后前缀不再从头失配
@@ -2519,7 +2519,7 @@ function PromptCacheSnapshotToggle() {
           )}
         </div>
         {state?.actual && (
-          <div data-testid="prompt-cache-actual" className="mt-1.5 text-[10.5px] text-ink-faint font-body">
+          <div data-testid="prompt-cache-actual" className="mt-1.5 text-[0.75rem] text-ink-faint font-body">
             当前 ~/.claude/settings.json 实际状态:
             {PROMPT_CACHE_KEY_ROWS.map(([field, key], i) => (
               <span key={key}>
@@ -2539,7 +2539,7 @@ function PromptCacheSnapshotToggle() {
       <div className="shrink-0 flex items-center gap-1">
         {[['auto', '自动'], ['on', '开'], ['off', '关']].map(([v, label]) => (
           <button key={v} onClick={() => pick(v)} disabled={busy || val === v}
-            className={`px-2 py-1 text-[11px] rounded-md font-body transition-colors disabled:opacity-50 ${val === v ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}>
+            className={`px-2 py-1 text-[0.75rem] rounded-md font-body transition-colors disabled:opacity-50 ${val === v ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}>
             {label}
           </button>
         ))}
@@ -2572,13 +2572,13 @@ function AutoCompactWindowSelect({ settings, onSave, saving }) {
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
       <div className="min-w-0 flex-1">
         <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">自动压缩窗口<EffectBadge level="immediate" /></div>
-        <div className="text-[10.5px] text-ink-faint font-body">此值是上下文窗口大小,不是触发点。CLI 在该窗口基础上扣掉输出与摘要预留(最多 33K)得到触发线,占用达到触发线即压缩会话历史 —— 填 1M 时约在 96.7 万处触发。调大则更晚触发、保留更多上下文,调小则更早压缩。<span className="text-ink-muted">选「默认」时自动联动:官方模型由 CLI 按模型决定;第三方 provider 按模型真实窗口下发,窗口来源依次取模型名 [1m] 后缀、获取模型时实抓的窗口、Provider 表单手填的「上下文窗口」、内置模型规则表。规则表按模型名推断,若中转服务商以某个模型名提供的窗口与该模型的官方窗口不符,须在 Provider 表单手填窗口,手填值优先于规则表。</span>此处显式选择任一数值或设置了环境变量 CLAUDE_CODE_AUTO_COMPACT_WINDOW 时,以该值作为压缩窗口上限(第三方非 claude- 模型仍会自动注入模型真实物理窗口并按两者取小生效);仅显式设置 CLAUDE_CODE_MAX_CONTEXT_TOKENS 时关闭物理窗口注入。</div>
+        <div className="text-[0.75rem] text-ink-faint font-body">此值是上下文窗口大小,不是触发点。CLI 在该窗口基础上扣掉输出与摘要预留(最多 33K)得到触发线,占用达到触发线即压缩会话历史 —— 填 1M 时约在 96.7 万处触发。调大则更晚触发、保留更多上下文,调小则更早压缩。<span className="text-ink-muted">选「默认」时自动联动:官方模型由 CLI 按模型决定;第三方 provider 按模型真实窗口下发,窗口来源依次取模型名 [1m] 后缀、获取模型时实抓的窗口、Provider 表单手填的「上下文窗口」、内置模型规则表。规则表按模型名推断,若中转服务商以某个模型名提供的窗口与该模型的官方窗口不符,须在 Provider 表单手填窗口,手填值优先于规则表。</span>此处显式选择任一数值或设置了环境变量 CLAUDE_CODE_AUTO_COMPACT_WINDOW 时,以该值作为压缩窗口上限(第三方非 claude- 模型仍会自动注入模型真实物理窗口并按两者取小生效);仅显式设置 CLAUDE_CODE_MAX_CONTEXT_TOKENS 时关闭物理窗口注入。</div>
       </div>
       <select
         value={current}
         onChange={(e) => { const v = e.target.value; onSave?.({ autoCompactWindow: v ? Number(v) : null }); }}
         disabled={saving}
-        className="shrink-0 text-[11px] font-mono bg-canvas-base border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none">
+        className="shrink-0 text-[0.75rem] font-mono bg-canvas-base border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none">
         {opts.map((o) => (<option key={o.value} value={o.value}>{o.label}</option>))}
       </select>
     </div>
@@ -2602,7 +2602,7 @@ function SmallFastModelInput({ env, onEnvPatch, saving }) {
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
       <div className="min-w-0 flex-1">
         <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">轻量快速模型<EffectBadge level="immediate" /></div>
-        <div className="text-[10.5px] text-ink-faint font-body">CLI 用它跑非核心小任务(生成会话标题、后台压缩摘要等),不影响正式对话。设成更便宜或更快的模型可省钱提速。置空恢复 CLI 默认。第三方 provider 需填该中转支持的模型 id。</div>
+        <div className="text-[0.75rem] text-ink-faint font-body">CLI 用它跑非核心小任务(生成会话标题、后台压缩摘要等),不影响正式对话。设成更便宜或更快的模型可省钱提速。置空恢复 CLI 默认。第三方 provider 需填该中转支持的模型 id。</div>
       </div>
       <input
         value={draft}
@@ -2611,7 +2611,7 @@ function SmallFastModelInput({ env, onEnvPatch, saving }) {
         onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) e.currentTarget.blur(); }}
         disabled={saving}
         placeholder="默认"
-        className="shrink-0 w-44 text-[11px] font-mono bg-canvas-base border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none" />
+        className="shrink-0 w-44 text-[0.75rem] font-mono bg-canvas-base border border-canvas-deep rounded px-2 py-1 text-ink focus:border-accent outline-none" />
     </div>
   );
 }
@@ -2684,7 +2684,7 @@ export function ChatBackgroundCard() {
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 space-y-2.5">
       <div>
         <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">界面背景与不透明度<EffectBadge level="immediate" /></div>
-        <div className="text-[10.5px] text-ink-faint font-body">
+        <div className="text-[0.75rem] text-ink-faint font-body">
           设置全局背景:纯色、本地图片(png/jpg/gif/webp)或本地视频(mp4/webm),文件不超过 50MB,
           对所有主题生效并透出到侧栏、顶栏、会话区与输入框(下拉弹层保持不透底)。
           遮罩不透明度控制主题底色覆盖在背景上的比例,数值越高文字越易读;界面不透明度控制各面板的透明程度,
@@ -2692,17 +2692,17 @@ export function ChatBackgroundCard() {
         </div>
       </div>
       <div className="flex items-center gap-2">
-        <span className="text-[11px] text-ink-muted font-body shrink-0">界面不透明度</span>
+        <span className="text-[0.75rem] text-ink-muted font-body shrink-0">界面不透明度</span>
         <input
           type="range" min="55" max="100" step="5" value={surfaceAlpha}
           onChange={(e) => setSurfaceAlpha(Number(e.target.value))}
           className="flex-1 accent-[var(--color-accent)]"
         />
-        <span className="text-[11px] text-ink-soft font-mono w-9 text-right">{surfaceAlpha}%</span>
+        <span className="text-[0.75rem] text-ink-soft font-mono w-9 text-right">{surfaceAlpha}%</span>
       </div>
       <div className="flex items-center gap-2 flex-wrap">
-        <span className="text-[11px] text-ink-muted font-body">当前:{bg?.kind ? KIND_LABEL[bg.kind] || bg.kind : '默认'}</span>
-        <label className="inline-flex items-center gap-1.5 text-[11px] text-ink-muted font-body cursor-pointer">
+        <span className="text-[0.75rem] text-ink-muted font-body">当前:{bg?.kind ? KIND_LABEL[bg.kind] || bg.kind : '默认'}</span>
+        <label className="inline-flex items-center gap-1.5 text-[0.75rem] text-ink-muted font-body cursor-pointer">
           纯色
           <input
             type="color"
@@ -2711,28 +2711,28 @@ export function ChatBackgroundCard() {
             className="w-6 h-6 p-0 border border-canvas-deep rounded cursor-pointer bg-transparent"
           />
         </label>
-        <label className={`text-[11px] px-2 py-1 rounded border border-canvas-deep font-body cursor-pointer hover:border-accent ${uploading ? 'opacity-50 pointer-events-none' : 'text-ink-muted'}`}>
+        <label className={`text-[0.75rem] px-2 py-1 rounded border border-canvas-deep font-body cursor-pointer hover:border-accent ${uploading ? 'opacity-50 pointer-events-none' : 'text-ink-muted'}`}>
           {uploading ? '上传中…' : '选择图片/视频'}
           <input type="file" accept=".png,.jpg,.jpeg,.gif,.webp,.mp4,.webm" className="hidden" onChange={pickFile} disabled={uploading} />
         </label>
         {bg?.kind && (
-          <button onClick={reset} className="text-[11px] px-2 py-1 rounded border border-canvas-deep text-ink-muted font-body hover:text-error hover:border-error/50">
+          <button onClick={reset} className="text-[0.75rem] px-2 py-1 rounded border border-canvas-deep text-ink-muted font-body hover:text-error hover:border-error/50">
             恢复默认
           </button>
         )}
       </div>
       {bg?.kind && (
         <div className="flex items-center gap-2">
-          <span className="text-[11px] text-ink-muted font-body shrink-0">遮罩不透明度</span>
+          <span className="text-[0.75rem] text-ink-muted font-body shrink-0">遮罩不透明度</span>
           <input
             type="range" min="0" max="100" step="5" value={mask}
             onChange={(e) => setBg({ ...bg, maskOpacity: Number(e.target.value) })}
             className="flex-1 accent-[var(--color-accent)]"
           />
-          <span className="text-[11px] text-ink-soft font-mono w-9 text-right">{mask}%</span>
+          <span className="text-[0.75rem] text-ink-soft font-mono w-9 text-right">{mask}%</span>
         </div>
       )}
-      {err && <div className="text-[11px] text-error font-body">{err}</div>}
+      {err && <div className="text-[0.75rem] text-error font-body">{err}</div>}
     </div>
   );
 }
@@ -2758,7 +2758,7 @@ function GeneralTab({ settings }) {
       {/* 回滚点占用落在默认 tab(不是「高级 → 存储清理」):它是会吃几十 G 的空间问题,
           用户找它时不该先猜在哪个 tab;与 .bak 清理同形(见 StorageTab)。 */}
       <div id="set-checkpoints" className="settings-group-card">
-        <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-2">回滚点占用</div>
+        <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">回滚点占用</div>
         <CheckpointsTab />
       </div>
       {rows.length > 0 && (
@@ -2839,8 +2839,8 @@ function XsessionSettingsSection() {
       <div className="px-3 py-2.5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
           <div className="text-xs text-ink font-body font-medium">跨会话消息</div>
-          <div data-testid="xsession-notice" className="text-[10.5px] text-ink-faint font-body">{XSESSION_NOTICE}</div>
-          <div data-testid="xsession-toolsearch-note" className="text-[10.5px] text-ink-faint font-body">{XSESSION_TOOLSEARCH_NOTE}</div>
+          <div data-testid="xsession-notice" className="text-[0.75rem] text-ink-faint font-body">{XSESSION_NOTICE}</div>
+          <div data-testid="xsession-toolsearch-note" className="text-[0.75rem] text-ink-faint font-body">{XSESSION_TOOLSEARCH_NOTE}</div>
         </div>
         <button data-testid="xsession-toggle" role="switch" aria-checked={enabled} onClick={toggle} disabled={busy}
           className={`shrink-0 w-9 h-5 rounded-full transition-colors relative disabled:opacity-50 disabled:cursor-not-allowed ${enabled ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -2850,37 +2850,37 @@ function XsessionSettingsSection() {
       </div>
       {enabled && (
         <div className="px-3 pb-2.5 flex items-center gap-2">
-          <div data-testid="xsession-auto-budget" className={`flex-1 min-w-0 text-[10.5px] font-body ${autoPaused ? 'text-amber-700' : 'text-ink-muted'}`}>
+          <div data-testid="xsession-auto-budget" className={`flex-1 min-w-0 text-[0.75rem] font-body ${autoPaused ? 'text-amber-700' : 'text-ink-muted'}`}>
             {autoPaused ? '自动处理已暂停' : `过去 10 分钟自动处理 ${autoUsed} / ${autoLimit}`}
           </div>
           {autoPaused && (
             <button data-testid="xsession-auto-resume" onClick={resume} disabled={busy}
-              className="shrink-0 px-2 py-0.5 rounded-md border border-canvas-deep text-[11px] text-ink-muted font-body hover:border-accent/40 hover:text-ink transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+              className="shrink-0 px-2 py-0.5 rounded-md border border-canvas-deep text-[0.75rem] text-ink-muted font-body hover:border-accent/40 hover:text-ink transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
               恢复自动处理
             </button>
           )}
         </div>
       )}
       {enabled && (
-        <div data-testid="xsession-local-api-note" className="px-3 pb-2.5 text-[10.5px] text-ink-faint font-body">{XSESSION_LOCAL_API_NOTE}</div>
+        <div data-testid="xsession-local-api-note" className="px-3 pb-2.5 text-[0.75rem] text-ink-faint font-body">{XSESSION_LOCAL_API_NOTE}</div>
       )}
       {(guardFailureAt || err || showResidual) && (
         <div className="px-3 pb-2.5 space-y-1">
           {showResidual && (
             <div className="flex items-center gap-2">
-              <div data-testid="xsession-residual" className="flex-1 min-w-0 text-[10.5px] text-ink-muted font-body">{`仍有 ${unfinished} 条跨会话消息未处理。`}</div>
+              <div data-testid="xsession-residual" className="flex-1 min-w-0 text-[0.75rem] text-ink-muted font-body">{`仍有 ${unfinished} 条跨会话消息未处理。`}</div>
               <button data-testid="xsession-clear" onClick={clearResidual} disabled={busy}
-                className="shrink-0 px-2 py-0.5 rounded-md border border-canvas-deep text-[11px] text-ink-muted font-body hover:border-error/40 hover:text-error transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+                className="shrink-0 px-2 py-0.5 rounded-md border border-canvas-deep text-[0.75rem] text-ink-muted font-body hover:border-error/40 hover:text-error transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
                 清空
               </button>
             </div>
           )}
           {guardFailureAt && (
-            <div data-testid="xsession-guard-warning" className="text-[10.5px] text-amber-700 font-body">
+            <div data-testid="xsession-guard-warning" className="text-[0.75rem] text-amber-700 font-body">
               {`最近一次未能检查 CLI 原生消息的目标（${fmtXsGuardTime(guardFailureAt)}），GUI 会话之间的原生消息可能未被引导。`}
             </div>
           )}
-          {err && <div className="text-[11px] text-error font-body">{err}</div>}
+          {err && <div className="text-[0.75rem] text-error font-body">{err}</div>}
         </div>
       )}
     </div>
@@ -2997,7 +2997,7 @@ function MediaLyricsSection() {
             <span>允许联网获取同步歌词（lrclib.net）</span>
             <EffectBadge level="immediate" />
           </div>
-          <div className="text-[10.5px] text-ink-faint font-body">
+          <div className="text-[0.75rem] text-ink-faint font-body">
             仅向开源歌词库 lrclib.net 发送当前曲目的歌名、歌手、专辑名与时长，不上传任何账号、Cookie 或聊天内容，歌词仅内存缓存不落盘。
           </div>
         </div>
@@ -3015,10 +3015,10 @@ function MediaLyricsSection() {
         </button>
       </div>
       <div className="px-3 pb-3 space-y-2">
-        <div data-testid="media-lyrics-notice" className="text-[10.5px] text-ink-muted font-body leading-relaxed space-y-0.5">
+        <div data-testid="media-lyrics-notice" className="text-[0.75rem] text-ink-muted font-body leading-relaxed space-y-0.5">
           <div>关闭后立即生效，不向外部歌词服务发起任何网络请求，同时清空当前页面的歌词内存缓存；本机系统媒体状态与播放控制不受影响。</div>
         </div>
-        {err && <div data-testid="media-lyrics-error" className="text-[11px] text-error font-body">{err}</div>}
+        {err && <div data-testid="media-lyrics-error" className="text-[0.75rem] text-error font-body">{err}</div>}
       </div>
     </div>
   );
@@ -3083,7 +3083,7 @@ function DisableResponseCompressionToggle() {
             <span>禁用模型响应压缩</span>
             <EffectBadge level="immediate" />
           </div>
-          <div className="text-[10.5px] text-ink-faint font-body">
+          <div className="text-[0.75rem] text-ink-faint font-body">
             遇到代理或中转站截断压缩响应流时开启，同时作用于 CLI 环境变量（CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION=1）与本地代理上游请求头（Accept-Encoding: identity）。默认关闭。
           </div>
         </div>
@@ -3102,7 +3102,7 @@ function DisableResponseCompressionToggle() {
       </div>
       {err && (
         <div className="px-3 pb-2.5">
-          <div data-testid="disable-response-compression-error" className="text-[11px] text-error font-body">{err}</div>
+          <div data-testid="disable-response-compression-error" className="text-[0.75rem] text-error font-body">{err}</div>
         </div>
       )}
     </div>
@@ -3157,7 +3157,7 @@ function ImageInlineSection() {
       <div className="px-3 py-2.5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
           <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5"><span>发送时直接带上图片</span><EffectBadge level="immediate" /></div>
-          <div className="text-[10.5px] text-ink-faint font-body">开启时（默认），发送带图片的消息，应用把图片本身直接交给 Claude Code，模型能不能看到图片不再取决于图片大小（单张或一条消息合计上限 20MB）。</div>
+          <div className="text-[0.75rem] text-ink-faint font-body">开启时（默认），发送带图片的消息，应用把图片本身直接交给 Claude Code，模型能不能看到图片不再取决于图片大小（单张或一条消息合计上限 20MB）。</div>
         </div>
         <button data-testid="image-inline-toggle" role="switch" aria-checked={enabled} onClick={toggle} aria-label="发送时直接带上图片"
           className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${enabled ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -3166,11 +3166,11 @@ function ImageInlineSection() {
         </button>
       </div>
       <div className="px-3 pb-3 space-y-2">
-        <div data-testid="image-inline-notice" className="text-[10.5px] text-ink-muted font-body leading-relaxed space-y-0.5">
+        <div data-testid="image-inline-notice" className="text-[0.75rem] text-ink-muted font-body leading-relaxed space-y-0.5">
           <div>关闭后回到原来的做法：只把图片的文件路径交给 Claude Code，超过 256KB 的图片它不会直接交给模型。改动立即生效，不用重启。</div>
           <div>已经发出的图片会留在所在的会话里。会话因为图片太多或某张图片而每次发送都报错时，回退到带图的那条消息之前，或者新开一个会话。</div>
         </div>
-        {err && <div data-testid="image-inline-error" className="text-[11px] text-error font-body">{err}</div>}
+        {err && <div data-testid="image-inline-error" className="text-[0.75rem] text-error font-body">{err}</div>}
       </div>
     </div>
   );
@@ -3243,7 +3243,7 @@ function ThirdPartyAutoSection() {
       <div className="px-3 py-2.5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
           <div className="text-xs text-ink font-body font-medium">第三方 provider 的自动档</div>
-          <div className="text-[10.5px] text-ink-faint font-body">开启后，第三方 provider 下的权限档选择器里出现「自动」档：由你设置的审核模型逐个操作判定是否执行。默认关闭。</div>
+          <div className="text-[0.75rem] text-ink-faint font-body">开启后，第三方 provider 下的权限档选择器里出现「自动」档：由你设置的审核模型逐个操作判定是否执行。默认关闭。</div>
         </div>
         <button data-testid="third-party-auto-toggle" role="switch" aria-checked={enabled} onClick={toggle} disabled={official}
           className={`shrink-0 w-9 h-5 rounded-full transition-colors relative disabled:opacity-50 disabled:cursor-not-allowed ${enabled ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -3253,18 +3253,18 @@ function ThirdPartyAutoSection() {
       </div>
       <div className="px-3 pb-3 space-y-2">
         {official && (
-          <div data-testid="third-party-auto-official" className="text-[11px] text-ink-muted font-body">当前是官方端点：自动档不受此开关影响。</div>
+          <div data-testid="third-party-auto-official" className="text-[0.75rem] text-ink-muted font-body">当前是官方端点：自动档不受此开关影响。</div>
         )}
-        <div data-testid="third-party-auto-notice" className="text-[10.5px] text-ink-muted font-body leading-relaxed space-y-0.5">
+        <div data-testid="third-party-auto-notice" className="text-[0.75rem] text-ink-muted font-body leading-relaxed space-y-0.5">
           <div>审核由你设置的模型完成，判错会放行危险操作；较弱的模型判错更多。</div>
           <div>每个需要审核的操作会向当前 provider 额外发 1–2 次请求，每次约 3 万输入 token（2026-10 实测，随对话变长而增加）。</div>
           <div>审核请求包含待执行的命令、文件路径和部分对话内容，会发给当前 provider。</div>
         </div>
         <div className="flex items-center gap-2">
-          <span className="text-[11px] text-ink font-body shrink-0">审核模型</span>
+          <span className="text-[0.75rem] text-ink font-body shrink-0">审核模型</span>
           <select data-testid="auto-audit-model-select" value={shownModel} disabled={modelDisabled || pendingModel !== null}
             onChange={(e) => pickModel(e.target.value)}
-            className="min-w-0 flex-1 text-[11px] font-body bg-canvas border border-canvas-deep rounded px-2 py-1 disabled:opacity-50">
+            className="min-w-0 flex-1 text-[0.75rem] font-body bg-canvas border border-canvas-deep rounded px-2 py-1 disabled:opacity-50">
             <option value="">跟随默认模型</option>
             {models.map((m) => (
               <option key={m} value={m} disabled={unusable.has(m)}>{unusable.has(m) ? `${m}（不可用作审核模型）` : m}</option>
@@ -3272,26 +3272,26 @@ function ThirdPartyAutoSection() {
           </select>
         </div>
         {status && !official && !providerId && (
-          <div className="text-[10.5px] text-ink-muted font-body">未识别当前 provider，无法设置审核模型。</div>
+          <div className="text-[0.75rem] text-ink-muted font-body">未识别当前 provider，无法设置审核模型。</div>
         )}
         {status && !official && status.enabled === true && status.auditModelSource === 'default' && status.auditModel && (
-          <div data-testid="auto-audit-model-unset" className="text-[10.5px] text-amber-700 font-body">{`尚未选择审核模型，当前使用该 provider 的默认模型 ${status.auditModel}。`}</div>
+          <div data-testid="auto-audit-model-unset" className="text-[0.75rem] text-amber-700 font-body">{`尚未选择审核模型，当前使用该 provider 的默认模型 ${status.auditModel}。`}</div>
         )}
         {/* r151q:当前审核模型在不可用名单里(第三方,服务端判定)。这时服务端不再注入它,命令行改用内置名,
             经本地代理又被映射成主模型 —— 实际是主模型在审核,必须说清楚并引导改选。 */}
         {status && !official && status.auditModelUnusable === true && (
-          <div data-testid="auto-audit-model-unusable" className="text-[10.5px] text-amber-700 font-body"
+          <div data-testid="auto-audit-model-unusable" className="text-[0.75rem] text-amber-700 font-body"
             title={status.auditModel ? `当前审核模型:${status.auditModel}` : undefined}>
             该型号不能作为审核模型：命令行会改用内置的 claude-sonnet-5，经本地代理转成当前主模型来审核。建议改选列表里的其它模型。
           </div>
         )}
-        <div data-testid="auto-audit-alias-note" className="text-[10.5px] text-ink-faint font-body">审核模型存在 sonnet 档，并会作为分类器模型显式传给命令行；旧版命令行不认该变量时按 sonnet 档解析。</div>
-        <div data-testid="auto-audit-model-hint" className="text-[10.5px] text-ink-faint font-body">审核请求限定了很短的输出长度。把推理型模型设为审核模型时，它可能在限定长度内给不出结论，导致重复请求并拒绝操作。</div>
-        {note && <div className="text-[10.5px] text-amber-700 font-body">{note}</div>}
-        {err && <div className="text-[11px] text-error font-body">{err}</div>}
+        <div data-testid="auto-audit-alias-note" className="text-[0.75rem] text-ink-faint font-body">审核模型存在 sonnet 档，并会作为分类器模型显式传给命令行；旧版命令行不认该变量时按 sonnet 档解析。</div>
+        <div data-testid="auto-audit-model-hint" className="text-[0.75rem] text-ink-faint font-body">审核请求限定了很短的输出长度。把推理型模型设为审核模型时，它可能在限定长度内给不出结论，导致重复请求并拒绝操作。</div>
+        {note && <div className="text-[0.75rem] text-amber-700 font-body">{note}</div>}
+        {err && <div className="text-[0.75rem] text-error font-body">{err}</div>}
         <div>
           <button data-testid="auto-unavailable-reset" onClick={clearMarks} disabled={!hasMarks}
-            className="px-2.5 py-1 rounded border border-canvas-deep text-[11px] text-ink-muted font-body hover:border-accent/40 disabled:opacity-50 disabled:cursor-not-allowed">清除不可用标记</button>
+            className="px-2.5 py-1 rounded border border-canvas-deep text-[0.75rem] text-ink-muted font-body hover:border-accent/40 disabled:opacity-50 disabled:cursor-not-allowed">清除不可用标记</button>
         </div>
       </div>
     </div>
@@ -3443,21 +3443,21 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center justify-between text-[10px] text-ink-faint">
+      <div className="flex items-center justify-between text-[0.75rem] text-ink-faint">
         <span className="font-body">规则原子写入生效配置目录的 settings.json permissions 字段，终端 CLI 同样生效</span>
         {(saving || busy) && <span className="font-mono">保存中…</span>}
         {saved && !busy && <span className="font-mono text-success">已保存</span>}
       </div>
 
       {permError && (
-        <div className="flex items-center gap-1.5 text-[11px] text-error bg-error-subtle border border-error/25 rounded-lg px-2.5 py-2 font-body">
+        <div className="flex items-center gap-1.5 text-[0.75rem] text-error bg-error-subtle border border-error/25 rounded-lg px-2.5 py-2 font-body">
           <AlertCircle size={12} className="shrink-0" />
           <span>{permError}</span>
         </div>
       )}
 
       {lastWarnings.length > 0 && (
-        <div className="rounded-lg border cg-tone-warn px-2.5 py-2 space-y-1 text-[11px] font-body">
+        <div className="rounded-lg border cg-tone-warn px-2.5 py-2 space-y-1 text-[0.75rem] font-body">
           {lastWarnings.map((w, i) => (
             <div key={`${w.code}-${i}`} className="flex items-start gap-1.5">
               <AlertTriangle size={12} className="shrink-0 mt-0.5" />
@@ -3470,12 +3470,12 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
       {/* MCP 参数级规则快捷构造器（仅 deny / ask） */}
       <div className="border border-canvas-deep rounded-lg p-3 bg-canvas-warm/40 space-y-2.5">
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="text-[12px] font-medium text-ink font-body">MCP 参数级规则快捷构造器（拒绝 / 询问）</div>
+          <div className="text-[0.8125rem] font-medium text-ink font-body">MCP 参数级规则快捷构造器（拒绝 / 询问）</div>
           <select
             aria-label="MCP 参数规则目标列表"
             value={builderList}
             onChange={(e) => setBuilderList(e.target.value === 'ask' ? 'ask' : 'deny')}
-            className="text-[11px] bg-canvas border border-canvas-deep rounded px-2 py-1 text-ink font-body"
+            className="text-[0.75rem] bg-canvas border border-canvas-deep rounded px-2 py-1 text-ink font-body"
           >
             <option value="deny">拒绝 (deny)</option>
             <option value="ask">询问 (ask)</option>
@@ -3488,7 +3488,7 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
               value={builderServer}
               onChange={(e) => setBuilderServer(e.target.value)}
               placeholder="服务器名（如 demo / github）"
-              className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
+              className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[0.75rem] font-mono"
             />
             {mcpServerHints.length > 0 && (
               <datalist id="cgui-mcp-server-hints">
@@ -3500,13 +3500,13 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
             value={builderTool}
             onChange={(e) => setBuilderTool(e.target.value)}
             placeholder="工具名（如 ping / create_pull_request）"
-            className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
+            className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[0.75rem] font-mono"
           />
           <input
             value={builderParam}
             onChange={(e) => setBuilderParam(e.target.value)}
             placeholder="参数名（如 repo / path）"
-            className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
+            className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[0.75rem] font-mono"
           />
           <input
             data-testid="mcp-param-pattern-input"
@@ -3514,30 +3514,30 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
             onChange={(e) => setBuilderPattern(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) addBuilderRule(); }}
             placeholder="匹配模式（如 prod* / acme*）"
-            className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
+            className="w-full bg-canvas border border-canvas-deep rounded px-2 py-1 text-[0.75rem] font-mono"
           />
         </div>
         <div className="flex items-center gap-2 flex-wrap">
-          <div className="flex-1 min-w-0 px-2 py-1 rounded bg-canvas border border-canvas-deep text-[11px] font-mono text-ink-muted break-all">
+          <div className="flex-1 min-w-0 px-2 py-1 rounded bg-canvas border border-canvas-deep text-[0.75rem] font-mono text-ink-muted break-all">
             {builderPreview || '预览：mcp__<server>__<tool>(<param>:<pattern>)'}
           </div>
           <button
             type="button"
             onClick={addBuilderRule}
             disabled={!builderPreview || !builderValidation?.valid || busy}
-            className="btn-accent text-[11px] px-2.5 py-1 disabled:opacity-50 shrink-0"
+            className="btn-accent text-[0.75rem] px-2.5 py-1 disabled:opacity-50 shrink-0"
           >
             添加 MCP 规则
           </button>
         </div>
         {builderValidation && !builderValidation.valid && (
-          <div className="text-[11px] text-error font-body flex items-center gap-1">
+          <div className="text-[0.75rem] text-error font-body flex items-center gap-1">
             <AlertCircle size={11} className="shrink-0" />
             <span>{builderValidation.error}</span>
           </div>
         )}
         {builderValidation?.valid && builderValidation.warnings?.length > 0 && (
-          <div className="space-y-0.5 text-[11px] cg-tone-warn border rounded px-2 py-1 font-body">
+          <div className="space-y-0.5 text-[0.75rem] cg-tone-warn border rounded px-2 py-1 font-body">
             {builderValidation.warnings.map((w, i) => (
               <div key={`${w.code}-${i}`} className="flex items-start gap-1">
                 <AlertTriangle size={11} className="shrink-0 mt-0.5" />
@@ -3556,8 +3556,8 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
           <section key={key} className="border border-canvas-deep rounded-lg overflow-hidden">
             <div className="px-3 py-2 flex items-center gap-2 bg-canvas-warm/40">
               <span className={`text-xs font-medium ${key === 'deny' ? 'text-error' : key === 'ask' ? 'text-amber-700' : 'text-ink-soft'}`}>{label}</span>
-              <span className="text-[10px] text-ink-faint font-body flex-1">{desc}</span>
-              <span className="text-[10px] text-ink-faint font-mono">{lists[key].length}</span>
+              <span className="text-[0.75rem] text-ink-faint font-body flex-1">{desc}</span>
+              <span className="text-[0.75rem] text-ink-faint font-mono">{lists[key].length}</span>
             </div>
             <div className="border-t border-canvas-deep/35 px-3 py-2 space-y-1.5">
               {lists[key].map((rule, idx) => {
@@ -3577,14 +3577,14 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
                             if (e.key === 'Enter' && !isImeReactKeydown(e)) saveEditRule();
                             else if (e.key === 'Escape' && !isImeReactKeydown(e)) cancelEditRule();
                           }}
-                          className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
+                          className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded px-2 py-1 text-[0.75rem] font-mono"
                           autoFocus
                         />
                         <button
                           type="button"
                           onClick={saveEditRule}
                           disabled={!editValidation?.valid || busy}
-                          className="shrink-0 px-2 py-1 rounded bg-accent text-on-accent text-[10.5px] disabled:opacity-50"
+                          className="shrink-0 px-2 py-1 rounded bg-accent text-on-accent text-[0.75rem] disabled:opacity-50"
                         >
                           保存
                         </button>
@@ -3599,10 +3599,10 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
                         </button>
                       </div>
                       {editValidation && !editValidation.valid && (
-                        <div className="text-[10.5px] text-error font-body">{editValidation.error}</div>
+                        <div className="text-[0.75rem] text-error font-body">{editValidation.error}</div>
                       )}
                       {editValidation?.valid && editValidation.warnings?.length > 0 && (
-                        <div className="text-[10.5px] text-amber-800 font-body">
+                        <div className="text-[0.75rem] text-amber-800 font-body">
                           {editValidation.warnings.map((w, i) => <div key={i}>{w.message}</div>)}
                         </div>
                       )}
@@ -3613,11 +3613,11 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
                 return (
                   <div key={`${rule}-${idx}`} className="flex items-center gap-1.5 group">
                     {badgeMeta && (
-                      <span className={`shrink-0 px-1.5 py-0.5 rounded border text-[9.5px] font-body leading-none ${badgeMeta[1]}`}>
+                      <span className={`shrink-0 px-1.5 py-0.5 rounded border text-[0.6875rem] font-body leading-none ${badgeMeta[1]}`}>
                         {badgeMeta[0]}
                       </span>
                     )}
-                    <code className="flex-1 text-[11px] text-ink-muted font-mono break-all leading-snug">{rule}</code>
+                    <code className="flex-1 text-[0.75rem] text-ink-muted font-mono break-all leading-snug">{rule}</code>
                     <button
                       type="button"
                       onClick={() => startEditRule(key, idx, rule)}
@@ -3639,7 +3639,7 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
                   </div>
                 );
               })}
-              {!lists[key].length && <div className="text-[10.5px] text-ink-faint font-body">（无规则）</div>}
+              {!lists[key].length && <div className="text-[0.75rem] text-ink-faint font-body">（无规则）</div>}
               <div className="space-y-1 pt-1">
                 <div className="flex gap-1.5">
                   <input
@@ -3647,25 +3647,25 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
                     onChange={(e) => setDrafts((prev) => ({ ...prev, [key]: e.target.value }))}
                     onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) addRule(key); }}
                     placeholder="如 Bash(git *) / Read(//path/**) / WebFetch(domain:example.com)"
-                    className="flex-1 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono"
+                    className="flex-1 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[0.75rem] font-mono"
                   />
                   <button
                     type="button"
                     onClick={() => addRule(key)}
                     disabled={!draftVal || !draftCheck?.valid || busy}
-                    className="btn-accent text-[11px] px-2.5 py-1 disabled:opacity-50"
+                    className="btn-accent text-[0.75rem] px-2.5 py-1 disabled:opacity-50"
                   >
                     添加
                   </button>
                 </div>
                 {draftCheck && !draftCheck.valid && (
-                  <div className="text-[10.5px] text-error font-body flex items-center gap-1">
+                  <div className="text-[0.75rem] text-error font-body flex items-center gap-1">
                     <AlertCircle size={11} className="shrink-0" />
                     <span>{draftCheck.error}</span>
                   </div>
                 )}
                 {draftCheck?.valid && draftCheck.warnings?.length > 0 && (
-                  <div className="text-[10.5px] cg-tone-warn border rounded px-2 py-1 font-body space-y-0.5">
+                  <div className="text-[0.75rem] cg-tone-warn border rounded px-2 py-1 font-body space-y-0.5">
                     {draftCheck.warnings.map((w, i) => (
                       <div key={`${w.code}-${i}`} className="flex items-start gap-1">
                         <AlertTriangle size={11} className="shrink-0 mt-0.5" />
@@ -3679,7 +3679,7 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
           </section>
         );
       })}
-      <div className="text-[10.5px] text-ink-faint bg-canvas-warm/60 border border-canvas-deep rounded-lg p-2.5 font-body leading-relaxed space-y-1">
+      <div className="text-[0.75rem] text-ink-faint bg-canvas-warm/60 border border-canvas-deep rounded-lg p-2.5 font-body leading-relaxed space-y-1">
         <div className="text-ink-muted font-medium">规则语法</div>
         <div>格式为 <code className="font-mono">Tool</code> 或 <code className="font-mono">Tool(specifier)</code>。裸工具名匹配该工具的全部调用。</div>
         <div>Bash 支持 <code className="font-mono">*</code> 通配，如 <code className="font-mono">Bash(npm run *)</code>；<code className="font-mono">Bash(ls:*)</code> 等价于 <code className="font-mono">Bash(ls *)</code>。复合命令须每段子命令各自命中规则。</div>
@@ -3778,7 +3778,7 @@ function HooksTab({ settings, onSave, saving, saved }) {
     <div className="space-y-2">
       <div className="flex items-center gap-2">
         <select value={scope} onChange={(e) => setScope(e.target.value)} onFocus={loadProjects}
-          className="flex-1 min-w-0 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono">
+          className="flex-1 min-w-0 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[0.75rem] font-mono">
           <option value="global">全局 — ~/.claude/settings.json（所有项目生效）</option>
           {projects.map((p) => (
             <option key={p.path} value={p.path}>项目 — {p.path}</option>
@@ -3786,11 +3786,11 @@ function HooksTab({ settings, onSave, saving, saved }) {
         </select>
       </div>
       {scope !== 'global' && (
-        <div className="text-[10px] text-ink-faint font-body leading-snug">
+        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
           写入 <code className="font-mono">{scope}/.claude/settings.json</code>，仅在该项目内生效。技能自带的 hook 若只需在此项目使用，在此处添加即可（全局同名 hook 无需重复）。
         </div>
       )}
-      <div className="flex items-center justify-between text-[10px] text-ink-faint">
+      <div className="flex items-center justify-between text-[0.75rem] text-ink-faint">
         <span className="font-body">{Object.keys(hooks).length} 个事件已配置 hook</span>
         {(saving || projBusy) && <span className="font-mono">{scope === 'global' ? '保存中…' : '读写中…'}</span>}
         {(saved || projSaved) && <span className="font-mono text-success">已保存</span>}
@@ -3805,7 +3805,7 @@ function HooksTab({ settings, onSave, saving, saved }) {
               className="w-full flex items-center gap-2 px-3 py-2 hover:bg-canvas-warm/60 text-left">
               {isOpen ? <ChevronDown size={11} className="text-ink-faint" /> : <ChevronRight size={11} className="text-ink-faint" />}
               <span className="text-xs font-mono text-ink-soft flex-1">{event}</span>
-              <span className="text-[10px] text-ink-faint font-mono">{count}</span>
+              <span className="text-[0.75rem] text-ink-faint font-mono">{count}</span>
             </button>
             {isOpen && (
               <div className="border-t border-canvas-deep/35 px-3 py-2 space-y-1.5">
@@ -3815,7 +3815,7 @@ function HooksTab({ settings, onSave, saving, saved }) {
                       {g.matcher && (
                         <span className="chip font-mono shrink-0 mt-0.5" title="matcher">{g.matcher}</span>
                       )}
-                      <code className="flex-1 text-[10.5px] text-ink-muted font-mono break-all leading-snug">{h.command}</code>
+                      <code className="flex-1 text-[0.75rem] text-ink-muted font-mono break-all leading-snug">{h.command}</code>
                       <button onClick={() => removeHook(event, gi, ci)} disabled={projBusy}
                         className="opacity-0 group-hover:opacity-100 p-1 hover:bg-error/15 rounded shrink-0 disabled:opacity-30"
                         title="删除">
@@ -3828,20 +3828,20 @@ function HooksTab({ settings, onSave, saving, saved }) {
                   <div className="space-y-1.5 pt-2 border-t border-canvas-deep/35">
                     <input value={newMatcher} onChange={(e) => setNewMatcher(e.target.value)}
                       placeholder="matcher (可选，如 Bash, '' 匹配全部)"
-                      className="w-full bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono" />
+                      className="w-full bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[0.75rem] font-mono" />
                     <textarea value={newCmd} onChange={(e) => setNewCmd(e.target.value)}
                       placeholder="shell 命令"
-                      className="w-full h-16 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[11px] font-mono resize-none" />
+                      className="w-full h-16 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[0.75rem] font-mono resize-none" />
                     <div className="flex gap-1.5">
                       <button onClick={() => addHook(event)} disabled={!newCmd.trim() || projBusy}
-                        className="btn-accent text-[11px] px-2.5 py-1">添加</button>
+                        className="btn-accent text-[0.75rem] px-2.5 py-1">添加</button>
                       <button onClick={() => { setAdding(null); setNewCmd(''); setNewMatcher(''); }}
-                        className="text-[11px] px-2.5 py-1 text-ink-muted hover:text-ink">取消</button>
+                        className="text-[0.75rem] px-2.5 py-1 text-ink-muted hover:text-ink">取消</button>
                     </div>
                   </div>
                 ) : (
                   <button onClick={() => setAdding(event)}
-                    className="text-[10px] text-accent hover:underline flex items-center gap-1 font-body">
+                    className="text-[0.75rem] text-accent hover:underline flex items-center gap-1 font-body">
                     <Plus size={11} /> 新增 hook
                   </button>
                 )}
@@ -3857,7 +3857,7 @@ function HooksTab({ settings, onSave, saving, saved }) {
 function JsonTab({ rawJson, setRawJson, onSave, onReset, saving, saved }) {
   return (
     <div className="space-y-3">
-      <div className="text-[11px] cg-tone-warn border rounded-lg p-2.5 font-body leading-snug space-y-1">
+      <div className="text-[0.75rem] cg-tone-warn border rounded-lg p-2.5 font-body leading-snug space-y-1">
         <div>⚠️ 这是 <code className="font-mono">~/.claude/settings.json</code> 全文。保存=覆盖此处显示的所有字段;你<b>没看到/不小心删掉</b>的 hooks/mcpServers/enabledPlugins 也会丢。</div>
         <div>编辑前先点右上角刷新,避免和「切 provider」/模型选择器的写入冲突(会用旧值覆盖新值)。一般场景建议用 更新/会话/Hooks 等专用 tab,不直接动这里。</div>
       </div>

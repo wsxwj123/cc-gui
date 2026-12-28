@@ -15,12 +15,12 @@ export class ErrorBoundary extends React.Component {
     const { error } = this.state;
     if (!error) return this.props.children;
     return (
-      <div className="m-3 p-4 rounded-lg border cg-tone-warn text-[12px] font-body space-y-2">
+      <div className="m-3 p-4 rounded-lg border cg-tone-warn text-[0.8125rem] font-body space-y-2">
         <div className="font-medium text-ink">{(this.props.label || '此区域')}渲染出错,其余功能不受影响。</div>
         <div className="text-ink-muted break-all">{String(error?.message || error)}</div>
         <button
           onClick={() => this.setState({ error: null })}
-          className="px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-deep text-[11px]"
+          className="px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-deep text-[0.75rem]"
         >重试</button>
       </div>
     );

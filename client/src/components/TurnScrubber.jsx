@@ -232,7 +232,7 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
           onClick={loadOlder}
           disabled={!scope.hasMore || olderLoading}
           style={{ position: 'absolute', right: 24, top: 0, width: 'max-content', maxWidth: 220 }}
-          className="glass-popover rounded px-1.5 py-0.5 text-[9px] leading-snug font-mono text-ink-faint whitespace-nowrap cursor-pointer hover:text-ink disabled:cursor-default"
+          className="glass-popover rounded px-1.5 py-0.5 text-[0.6875rem] leading-snug font-mono text-ink-faint whitespace-nowrap cursor-pointer hover:text-ink disabled:cursor-default"
           title={`右侧进度条只包含已加载的 ${scope.loaded}/${scope.total} 条消息（更早回合尚未加载）。${scope.hasMore ? '点此补加载一页更早消息；加载后进度条会覆盖更早的回合。' : '已达到加载上限。'}`}
         >
           进度范围 {scope.loaded}/{scope.total}{olderLoading ? ' · 加载中…' : (scope.hasMore ? ' · 加载更早' : ' · 已到上限')}
@@ -273,11 +273,11 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
           style={{ position: 'absolute', top: positions[tipIdx], right: '100%', marginRight: 8, transform: 'translateY(-50%)', maxWidth: 260, width: 'max-content' }}
           className="glass-popover rounded-lg px-3 py-2 shadow-popover pointer-events-none animate-fade-in"
         >
-          <div className="text-[10px] text-ink-faint font-mono mb-0.5 flex items-center gap-1.5">
+          <div className="text-[0.75rem] text-ink-faint font-mono mb-0.5 flex items-center gap-1.5">
             <span>回合 {tipIdx + 1}</span>
             {scope && scope.total > scope.loaded && <span className="text-ink-ghost">· 进度范围 {scope.loaded}/{scope.total} 条</span>}
           </div>
-          <div className="text-[12px] text-ink leading-snug font-body" style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+          <div className="text-[0.8125rem] text-ink leading-snug font-body" style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
             {(turns[tipIdx].text || '(空消息)').slice(0, 200)}
           </div>
         </div>

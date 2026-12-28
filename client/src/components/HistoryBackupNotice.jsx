@@ -40,7 +40,7 @@ export function HistoryBackupNotice() {
     if (r.status !== 200) setError(r.body?.error || `打开失败（HTTP ${r.status}）`);
   };
   return (
-    <div className="fixed bottom-4 right-4 z-[9990] flex items-center gap-2 px-2.5 py-1.5 rounded-md bg-canvas/90 border border-canvas-deep shadow-popover text-[11px] font-body text-ink-faint">
+    <div className="fixed bottom-4 right-4 z-[9990] flex items-center gap-2 px-2.5 py-1.5 rounded-md bg-canvas/90 border border-canvas-deep shadow-popover text-[0.75rem] font-body text-ink-faint">
       <span>{OP_TEXT[entry.op] || '历史操作'}完成{entry.changed === false ? '（无改动）' : ''}</span>
       {entry.backupRef && (
         <button

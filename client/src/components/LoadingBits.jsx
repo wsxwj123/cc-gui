@@ -165,5 +165,5 @@ export function ElapsedTime({ startedAt, className = '' }) {
   if (!startedAt) return null;
   const s = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
   const txt = s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
-  return <span className={`font-mono text-[12px] text-ink-faint tabular-nums shrink-0 ${className}`}>{txt}</span>;
+  return <span className={`font-mono text-[0.8125rem] text-ink-faint tabular-nums shrink-0 ${className}`}>{txt}</span>;
 }

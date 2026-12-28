@@ -19,8 +19,8 @@ import { SKIN_ANCHORS } from '../utils/skinAnchors.js';
 import { buildSkinPrompt } from '../utils/skinPrompt.js';
 
 
-const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-md px-2.5 py-1.5 text-[12px] text-ink font-body focus:outline-none focus:border-accent/50';
-const taCls = `${inputCls} font-mono text-[11px] resize-y min-h-[72px]`;
+const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-md px-2.5 py-1.5 text-[0.8125rem] text-ink font-body focus:outline-none focus:border-accent/50';
+const taCls = `${inputCls} font-mono text-[0.75rem] resize-y min-h-[72px]`;
 
 // r43 文件夹导入:特性检测(老 iOS Safari 等无 webkitdirectory,则不渲染该入口)+
 // 客户端下限(与 server/routes/skins-packs.js 的 DIR_LIMITS 同口径;服务端仍独立硬校验)。
@@ -90,10 +90,10 @@ function SkinCard({ row, active, onChanged }) {
         {row.preview
           ? <img src={row.preview} alt="" className="w-7 h-7 rounded object-cover shrink-0" />
           : <span className="w-7 h-7 rounded shrink-0 border border-canvas-deep" style={{ background: swatchOf(row) }} />}
-        <span className="text-[11.5px] text-ink font-body truncate flex-1" title={row.name}>{row.name}</span>
+        <span className="text-[0.75rem] text-ink font-body truncate flex-1" title={row.name}>{row.name}</span>
         {active && <Check size={12} className="text-accent shrink-0" />}
       </div>
-      <div className="flex items-center gap-1 text-[10.5px] font-body">
+      <div className="flex items-center gap-1 text-[0.75rem] font-body">
         <span className="text-ink-faint mr-auto">{row.manifest?.tier === 2 ? '特效皮肤' : '配色皮肤'}</span>
         <button type="button" onClick={() => apply(true)} className="px-1.5 py-0.5 rounded hover:bg-canvas-deep/60 text-ink-soft" title="试穿(不保存,刷新即回)">试穿</button>
         <button type="button" onClick={() => apply(false)} className="px-1.5 py-0.5 rounded hover:bg-canvas-deep/60 text-accent" title="应用并记住">应用</button>
@@ -126,11 +126,11 @@ function BuiltinSkinCard({ row, active, devOn }) {
     <div className={`rounded-panel border p-2 flex flex-col gap-1.5 ${active ? 'border-accent/60 bg-accent-subtle/40' : 'border-canvas-deep bg-canvas-warm/50'}`}>
       <div className="flex items-center gap-1.5 min-w-0">
         <span className="w-7 h-7 rounded shrink-0 border border-canvas-deep" style={{ background: swatchOf(row) }} />
-        <span className="text-[11.5px] text-ink font-body truncate flex-1" title={row.name}>{row.name}</span>
+        <span className="text-[0.75rem] text-ink font-body truncate flex-1" title={row.name}>{row.name}</span>
         {active && <Check size={12} className="text-accent shrink-0" />}
       </div>
-      {tagline && <div className="text-[10.5px] text-ink-faint font-body leading-snug line-clamp-2" title={tagline}>{tagline}</div>}
-      <div className="flex items-center gap-1 text-[10.5px] font-body">
+      {tagline && <div className="text-[0.75rem] text-ink-faint font-body leading-snug line-clamp-2" title={tagline}>{tagline}</div>}
+      <div className="flex items-center gap-1 text-[0.75rem] font-body">
         <span className="text-ink-faint mr-auto shrink-0 whitespace-nowrap">内置</span>
         {devOn ? (
           <>
@@ -285,12 +285,12 @@ function SkinManagerDialog({ onClose, onChanged }) {
         {/* 头(shrink-0) */}
         <div className="shrink-0 px-4 py-3 border-b border-canvas-deep/60 flex items-center gap-2">
           <Palette size={14} className="text-accent" />
-          <span className="text-[13px] font-medium text-ink font-body flex-1">导入皮肤 / AI 生成</span>
+          <span className="text-[0.8125rem] font-medium text-ink font-body flex-1">导入皮肤 / AI 生成</span>
           <button type="button" onClick={onClose} className="p-1 rounded hover:bg-canvas-deep/60"><X size={13} className="text-ink-faint" /></button>
         </div>
         {/* 正文(flex-1 滚动) */}
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3">
-          <div className="flex items-center gap-1 p-0.5 rounded-panel bg-canvas-warm text-[11px] font-body">
+          <div className="flex items-center gap-1 p-0.5 rounded-panel bg-canvas-warm text-[0.75rem] font-body">
             {[['prompt', 'AI 皮肤提示词'], ['dsw', '粘贴皮肤配置'], ['trio', '粘贴样式与脚本']].map(([id, label]) => (
               <button type="button" key={id} onClick={() => { setTab(id); setNotice(null); }}
                 className={`flex-1 py-1.5 rounded-md transition-colors ${tab === id ? 'bg-accent text-on-accent' : 'text-ink-muted hover:text-ink'}`}>
@@ -300,18 +300,18 @@ function SkinManagerDialog({ onClose, onChanged }) {
           </div>
           <div className="flex items-center gap-2 flex-wrap">
             <button type="button" onClick={() => fileRef.current?.click()} disabled={busy}
-              className="btn-accent px-3 py-1.5 text-[12px] font-body disabled:opacity-40">导入 zip / .cguiskin…</button>
+              className="btn-accent px-3 py-1.5 text-[0.8125rem] font-body disabled:opacity-40">导入 zip / .cguiskin…</button>
             <input ref={fileRef} type="file" accept=".zip,.cguiskin" className="hidden"
               onChange={(e) => { importZip(e.target.files?.[0]); e.target.value = ''; }} />
             {CAN_PICK_DIR && (
               <>
                 <button type="button" onClick={() => dirRef.current?.click()} disabled={busy}
-                  className="px-3 py-1.5 text-[12px] font-body rounded-md border border-canvas-deep hover:bg-canvas-warm text-ink-soft disabled:opacity-40">导入文件夹…</button>
+                  className="px-3 py-1.5 text-[0.8125rem] font-body rounded-md border border-canvas-deep hover:bg-canvas-warm text-ink-soft disabled:opacity-40">导入文件夹…</button>
                 <input ref={dirRef} type="file" webkitdirectory="" directory="" multiple className="hidden"
                   onChange={(e) => { importDir(e.target.files); e.target.value = ''; }} />
               </>
             )}
-            <span className="text-[10.5px] text-ink-faint font-body">支持皮肤包（.zip / .cguiskin / 文件夹，≤30MB）。导入素材版权由使用者自行负责,仅限个人使用。</span>
+            <span className="text-[0.75rem] text-ink-faint font-body">支持皮肤包（.zip / .cguiskin / 文件夹，≤30MB）。导入素材版权由使用者自行负责,仅限个人使用。</span>
           </div>
           {tab !== 'prompt' && (
             <input value={name} onChange={(e) => setName(e.target.value)} maxLength={40}
@@ -319,7 +319,7 @@ function SkinManagerDialog({ onClose, onChanged }) {
           )}
           {tab === 'trio' && (
             <>
-              <div className="text-[10.5px] text-ink-faint font-body">
+              <div className="text-[0.75rem] text-ink-faint font-body">
                 高级扩展：直接粘贴自定义样式与脚本。样式请只用 [data-cgui=…] 锚点选择器；client.js 禁网络/eval 类调用（静态校验），须注册 window.__cguiSkinDispose 卸载器。
               </div>
               <textarea value={css} onChange={(e) => setCss(e.target.value)} placeholder="skin.css" className={taCls} />
@@ -329,24 +329,24 @@ function SkinManagerDialog({ onClose, onChanged }) {
           )}
           {tab === 'dsw' && (
             <>
-              <div className="text-[10.5px] text-ink-faint font-body">
+              <div className="text-[0.75rem] text-ink-faint font-body">
                 粘贴 cgui-skin/1 skin.json（纯配色配置，自动识别）或兼容的 dsh theme-gallery JSON（--dsw-* 变量，可确证项自动映射为 cgui token，不可映射项在导入结果中列出）。dsh skin-gallery 的 JS bundle 绑定 dsh 页面结构，不可直用——请按锚点清单改写为样式与脚本。
               </div>
               <textarea value={dsw} onChange={(e) => setDsw(e.target.value)} placeholder='粘贴 dsh 主题 JSON 或 cgui-skin/1 skin.json' className={`${taCls} min-h-[140px]`} />
             </>
           )}
           {tab === 'prompt' && (
-            <div className="text-[11px] text-ink-soft font-body leading-relaxed space-y-2">
+            <div className="text-[0.75rem] text-ink-soft font-body leading-relaxed space-y-2">
               <p>一键生成完整提示词（内置变量白名单 {SKIN_TOKENS_CLIENT.length - SKIN_TOKENS_REJECTED_CLIENT.length} 项、图标语义名 {Object.keys(ICON_SEMANTICS).length} 项、页面锚点 {SKIN_ANCHORS.length} 项、skin.json 骨架、明暗规范与 {'{name}'} 说明），复制给任意 AI 即可产出可手动导入的 .cguiskin / .zip 皮肤包。</p>
-              <button type="button" onClick={copyPrompt} className="btn-accent px-3 py-1.5 text-[12px] font-body flex items-center gap-1.5">
+              <button type="button" onClick={copyPrompt} className="btn-accent px-3 py-1.5 text-[0.8125rem] font-body flex items-center gap-1.5">
                 <Copy size={12} /> 复制完整提示词
               </button>
               {/* 全文只读展示:不想复制走的人可以直接在这里读完整提示词 */}
-              <pre className="bg-canvas-warm border border-canvas-deep rounded-md px-2.5 py-2 font-mono text-[10.5px] text-ink-soft max-h-[260px] overflow-y-auto whitespace-pre-wrap break-words">{promptText}</pre>
+              <pre className="bg-canvas-warm border border-canvas-deep rounded-md px-2.5 py-2 font-mono text-[0.75rem] text-ink-soft max-h-[260px] overflow-y-auto whitespace-pre-wrap break-words">{promptText}</pre>
             </div>
           )}
           {notice && (
-            <div className={`text-[11px] font-body px-2.5 py-1.5 rounded-md ${notice.ok ? 'bg-accent-subtle/50 text-ink-soft' : 'bg-error-subtle text-error'}`}>
+            <div className={`text-[0.75rem] font-body px-2.5 py-1.5 rounded-md ${notice.ok ? 'bg-accent-subtle/50 text-ink-soft' : 'bg-error-subtle text-error'}`}>
               {notice.text}
             </div>
           )}
@@ -356,7 +356,7 @@ function SkinManagerDialog({ onClose, onChanged }) {
           <div className="shrink-0 px-4 py-2.5 border-t border-canvas-deep/60 flex items-center gap-2">
             {tab === 'trio' && (
               <button type="button" onClick={tryOnTrio} disabled={busy || (!css.trim() && !js.trim() && !a11y.trim())}
-                className="px-3 py-1.5 text-[12px] font-body rounded-md border border-canvas-deep hover:bg-canvas-warm text-ink-soft disabled:opacity-40">
+                className="px-3 py-1.5 text-[0.8125rem] font-body rounded-md border border-canvas-deep hover:bg-canvas-warm text-ink-soft disabled:opacity-40">
                 试穿(不落盘)
               </button>
             )}
@@ -365,7 +365,7 @@ function SkinManagerDialog({ onClose, onChanged }) {
               type="button"
               onClick={() => saveInline(tab)}
               disabled={busy || !name.trim() || (tab === 'trio' ? (!css.trim() && !js.trim() && !a11y.trim()) : !dsw.trim())}
-              className="btn-accent px-3.5 py-1.5 text-[12px] font-body disabled:opacity-40">
+              className="btn-accent px-3.5 py-1.5 text-[0.8125rem] font-body disabled:opacity-40">
               保存为皮肤
             </button>
           </div>
@@ -404,11 +404,11 @@ export function SkinSection() {
     <div className="space-y-1.5" data-cgui-skin-section>
       <div className="flex items-center gap-2">
         <Sparkles size={12} className="text-ink-muted" />
-        <span className="text-[11px] text-ink font-body font-medium flex-1">皮肤</span>
+        <span className="text-[0.75rem] text-ink font-body font-medium flex-1">皮肤</span>
         {activeId && (
-          <button type="button" onClick={() => deactivateSkin()} className="text-[10.5px] text-ink-faint hover:text-ink font-body">停用</button>
+          <button type="button" onClick={() => deactivateSkin()} className="text-[0.75rem] text-ink-faint hover:text-ink font-body">停用</button>
         )}
-        <button type="button" onClick={() => setManagerOpen(true)} className="text-[10.5px] text-accent font-body">导入 / AI 生成…</button>
+        <button type="button" onClick={() => setManagerOpen(true)} className="text-[0.75rem] text-accent font-body">导入 / AI 生成…</button>
       </div>
       {/* r28:内置 gallery 区(服务端列表之外,与导入的用户皮肤同屏共存)。
           r42:内置与导入合并进同一个网格 —— 两个独立网格会各自留奇数孤行
@@ -416,7 +416,7 @@ export function SkinSection() {
           「内置 / 配色皮肤 / 特效皮肤」徽标足以区分来源。 */}
       <div className="space-y-1.5" data-cgui-builtin-gallery>
         {BUILTIN_GALLERY.length > 0 && (
-          <div className="text-[10.5px] text-ink-faint font-body">内置皮肤</div>
+          <div className="text-[0.75rem] text-ink-faint font-body">内置皮肤</div>
         )}
         <div className="grid grid-cols-2 gap-1.5">
           {BUILTIN_GALLERY.map((row) => (
@@ -430,7 +430,7 @@ export function SkinSection() {
       </div>
       <label className="flex items-center gap-2 pt-0.5 cursor-pointer select-none">
         <input type="checkbox" checked={devOn} onChange={toggleDev} className="accent-[var(--color-accent)]" />
-        <span className="text-[10.5px] text-ink-faint font-body">开发者皮肤(本机)——允许带扩展样式与脚本的皮肤运行。脚本拥有页面全部权限，请只导入自己编写或完全信任的皮肤。</span>
+        <span className="text-[0.75rem] text-ink-faint font-body">开发者皮肤(本机)——允许带扩展样式与脚本的皮肤运行。脚本拥有页面全部权限，请只导入自己编写或完全信任的皮肤。</span>
       </label>
       {managerOpen && <SkinManagerDialog onClose={() => setManagerOpen(false)} onChanged={refresh} />}
     </div>

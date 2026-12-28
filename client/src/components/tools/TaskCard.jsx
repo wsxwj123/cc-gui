@@ -228,11 +228,11 @@ export function TaskCard({ toolCall }) {
         </span>
         <div className="flex-1 min-w-0">
           <div className="flex items-baseline gap-2 min-w-0">
-            <span className="text-[10px] uppercase tracking-[0.12em] font-body shrink-0" title={`子代理: ${subagentType}`}>
+            <span className="text-[0.75rem] uppercase tracking-[0.12em] font-body shrink-0" title={`子代理: ${subagentType}`}>
               {subagentType}
             </span>
             {agentModel && (
-              <span className="text-[9px] font-mono truncate" title="该子代理实际使用的模型">
+              <span className="text-[0.6875rem] font-mono truncate" title="该子代理实际使用的模型">
                 {agentModel}
               </span>
             )}
@@ -246,7 +246,7 @@ export function TaskCard({ toolCall }) {
             )}
           </div>
           {description && (
-            <div className="text-[12px] font-body truncate mt-0.5">
+            <div className="text-[0.8125rem] font-body truncate mt-0.5">
               {description}
             </div>
           )}
@@ -282,10 +282,10 @@ export function TaskCard({ toolCall }) {
         <div className="border-t border-canvas-deep pl-3 ml-[21px] border-l border-l-canvas-deep bg-canvas">
           {prompt && (
             <details className="px-3 py-2 border-b border-canvas-deep">
-              <summary className="cursor-pointer text-[10px] text-ink-faint uppercase tracking-wider font-body">
+              <summary className="cursor-pointer text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">
                 派发 Prompt
               </summary>
-              <div className="text-[11px] text-ink-muted font-body whitespace-pre-wrap mt-2 max-h-32 overflow-y-auto">
+              <div className="text-[0.75rem] text-ink-muted font-body whitespace-pre-wrap mt-2 max-h-32 overflow-y-auto">
                 {prompt}
               </div>
             </details>
@@ -293,10 +293,10 @@ export function TaskCard({ toolCall }) {
 
           {thinkingOut && (
             <details className="px-3 py-2 border-b border-canvas-deep">
-              <summary className="cursor-pointer text-[10px] text-ink-faint uppercase tracking-wider font-body">
+              <summary className="cursor-pointer text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">
                 子代理思考
               </summary>
-              <div className="text-[11px] text-ink-muted font-body whitespace-pre-wrap mt-2 max-h-48 overflow-y-auto">
+              <div className="text-[0.75rem] text-ink-muted font-body whitespace-pre-wrap mt-2 max-h-48 overflow-y-auto">
                 {thinkingOut}
               </div>
             </details>
@@ -304,11 +304,11 @@ export function TaskCard({ toolCall }) {
 
           {childTools.length > 0 && (
             <div className="px-3 py-2 border-b border-canvas-deep space-y-1">
-              <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-1">
+              <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-1">
                 子代理调用工具 ({childTools.length})
               </div>
               {childTools.map((tc, i) => (
-                <div key={tc.id || i} className="text-[11px] font-mono text-ink-soft flex items-center gap-1.5">
+                <div key={tc.id || i} className="text-[0.75rem] font-mono text-ink-soft flex items-center gap-1.5">
                   <span className="w-1 h-1 rounded-full bg-accent/60" />
                   <span>{tc.name}</span>
                   {tc.result ? (
@@ -331,10 +331,10 @@ export function TaskCard({ toolCall }) {
 
           {replySegments.length > 0 && (
             <div className="px-3 py-2 border-b border-canvas-deep">
-              <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-1">
+              <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-1">
                 子代理回复
               </div>
-              <div className="text-[12px] text-ink font-body">
+              <div className="text-[0.8125rem] text-ink font-body">
                 {replySegments.map((seg, i) => (seg.errorText
                   ? <ErrorPlainText key={`r-${i}`} text={seg.content} />
                   : <MarkdownRenderer key={`r-${i}`} content={seg.content} />))}
@@ -344,10 +344,10 @@ export function TaskCard({ toolCall }) {
 
           {toolCall.result && (
             <details className="px-3 py-2">
-              <summary className="cursor-pointer text-[10px] text-ink-faint uppercase tracking-wider font-body">
+              <summary className="cursor-pointer text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">
                 Task 工具最终结果
               </summary>
-              <pre className={`text-[11px] font-mono whitespace-pre-wrap mt-2 max-h-64 overflow-y-auto p-2 rounded ${
+              <pre className={`text-[0.75rem] font-mono whitespace-pre-wrap mt-2 max-h-64 overflow-y-auto p-2 rounded ${
                 isError ? 'bg-error-subtle text-error' : 'bg-canvas-warm text-ink-muted'
               }`}>
                 {String(toolCall.result.content || '').slice(0, 8000)}

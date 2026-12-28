@@ -15,11 +15,11 @@ export function ModelFallbackNotice({ notice }) {
     <>
       <span className="flex-1 h-px bg-canvas-deep/70" />
       <span className="flex flex-col items-center min-w-0 max-w-[70%] px-1">
-        <span className="text-[12px] font-semibold font-body leading-tight text-ink-muted flex items-center gap-1.5">
+        <span className="text-[0.8125rem] font-semibold font-body leading-tight text-ink-muted flex items-center gap-1.5">
           <Shield size={11} className="shrink-0 text-ink-faint" />
           已换模型
         </span>
-        <span className="text-[10.5px] text-ink-faint font-body mt-0.5 text-center break-words max-w-full">
+        <span className="text-[0.75rem] text-ink-faint font-body mt-0.5 text-center break-words max-w-full">
           {modelRefusalText(notice)}
         </span>
       </span>
@@ -43,7 +43,7 @@ export function ModelFallbackNotice({ notice }) {
       )}
       {raw && expanded && (
         <div className="border border-canvas-deep rounded-lg overflow-hidden bg-canvas animate-fade-in">
-          <pre className="px-3 py-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-ink-muted bg-canvas-warm/40">{raw}</pre>
+          <pre className="px-3 py-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[0.75rem] text-ink-muted bg-canvas-warm/40">{raw}</pre>
         </div>
       )}
     </div>

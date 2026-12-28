@@ -44,7 +44,7 @@ export function ProviderSourceBadge({ p }) {
   const merged = (p.dupOf || []).some((d) => d.source === 'ccswitch' || d.source === 'openai');
   return (
     <span
-      className="text-[9px] px-1 py-px bg-canvas-warm border border-canvas-deep text-ink-faint rounded font-body shrink-0"
+      className="text-[0.6875rem] px-1 py-px bg-canvas-warm border border-canvas-deep text-ink-faint rounded font-body shrink-0"
       title={merged ? '同名的 cc-switch 导入项已合并进此条(以可编辑的自定义项为准)' : undefined}>
       {SOURCE_BADGE[p.source] || p.source}{merged ? '·含导入' : ''}
     </span>
@@ -323,7 +323,7 @@ export function RemoteControlButton({ session, stacked }) {
       className={`border border-transparent transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
         stacked
           ? 'px-1.5 py-1 rounded-lg flex flex-col items-center gap-0.5'
-          : 'min-w-7 md:h-7 max-md:min-h-7 max-md:py-1 px-2 rounded-control flex items-center justify-center gap-1 text-[11px] font-body'
+          : 'min-w-7 md:h-7 max-md:min-h-7 max-md:py-1 px-2 rounded-control flex items-center justify-center gap-1 text-[0.75rem] font-body'
       } ${active
         ? 'bg-success/15 text-success'
         : 'text-ink-muted hover:text-ink cg-hover'}`}
@@ -331,7 +331,7 @@ export function RemoteControlButton({ session, stacked }) {
       {busy
         ? <Loader2 size={stacked ? 15 : 13} className="shrink-0 animate-spin" />
         : <Smartphone size={stacked ? 15 : 13} className="shrink-0" />}
-      <span className={`ctrl-label cgui-stable-btn border-0 ${stacked ? 'text-[9px] leading-none font-body' : 'whitespace-nowrap'}`}>
+      <span className={`ctrl-label cgui-stable-btn border-0 ${stacked ? 'text-[0.6875rem] leading-none font-body' : 'whitespace-nowrap'}`}>
         {REMOTE_STABLE_LABELS.map((slot) => (
           <span key={slot} className="cgui-stable-slot" aria-hidden="true">
             <span className="cgui-stable-ghost-text" data-label={slot} />
@@ -468,7 +468,7 @@ export function ProviderSwitchList({ onSwitched }) {
 
   return (
     <div>
-      <p className="px-3 pt-1 text-[10px] text-ink-faint font-body leading-snug">
+      <p className="px-3 pt-1 text-[0.75rem] text-ink-faint font-body leading-snug">
         切换会改写 <code className="font-mono">~/.claude/settings.json</code>（自动备份），<b>对新发的消息生效</b>。
       </p>
       {rows.map((p) => (
@@ -479,8 +479,8 @@ export function ProviderSwitchList({ onSwitched }) {
             {/* r78:每行的 provider 头像(用户设的 emoji / 内置图标 / 上传图;未设按名字回落)。 */}
             <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={15} />
             <span className={`flex-1 text-xs font-body truncate ${isCur(p) ? 'text-accent font-medium' : 'text-ink'}`}>{p.name}</span>
-            {p.models?.length > 0 && <span className="text-[9px] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.models.length} 模型</span>}
-            {p.type && p.source === 'custom' && <span className="text-[9px] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>}
+            {p.models?.length > 0 && <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.models.length} 模型</span>}
+            {p.type && p.source === 'custom' && <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>}
             <ProviderSourceBadge p={p} />
             {isCur(p) && <Check size={12} className="text-accent shrink-0" />}
           </button>
@@ -498,7 +498,7 @@ export function ProviderSwitchList({ onSwitched }) {
       {/* r125:加载失败只加一行说明 + 「重试」,上面的列表保持上一次成功的结果(P3-1)。 */}
       {listError && (
         <div data-testid="provider-list-error"
-          className="mx-3 my-1 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[10px] text-warning font-body flex items-center gap-2">
+          className="mx-3 my-1 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[0.75rem] text-warning font-body flex items-center gap-2">
           <span className="flex-1 min-w-0 truncate" title={listError}>
             Provider 列表加载失败：{listError}{rows.length ? '。当前显示的是上一次加载的结果。' : ''}
           </span>
@@ -507,7 +507,7 @@ export function ProviderSwitchList({ onSwitched }) {
         </div>
       )}
       <button onClick={openManager}
-        className="w-full text-left px-3 py-2 mt-1 text-[11px] text-accent hover:bg-canvas-warm border-t border-canvas-deep font-body flex items-center gap-1.5">
+        className="w-full text-left px-3 py-2 mt-1 text-[0.75rem] text-accent hover:bg-canvas-warm border-t border-canvas-deep font-body flex items-center gap-1.5">
         <Settings size={12} /> 管理 Provider（增删改 · 测试 · 隐藏 · 导入）→
       </button>
     </div>
@@ -778,7 +778,7 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
         className="flex items-center gap-1 md:h-7 max-md:min-h-7 max-md:py-1 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors"
         title={`Provider: ${label} — 点击切换;增删改/测试在弹层底部「管理 Provider」`}>
         <Server size={12} className="text-ink-muted shrink-0" />
-        {!hideLabel && <span className="ctrl-label text-[11px] font-body text-ink-muted whitespace-nowrap max-w-[96px] truncate">{label}</span>}
+        {!hideLabel && <span className="ctrl-label text-[0.75rem] font-body text-ink-muted whitespace-nowrap max-w-[96px] truncate">{label}</span>}
         <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {/* r16-2:低额度红点(按钮的兄弟节点,不嵌套在 button 里) */}
@@ -788,7 +788,7 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
         {/* data-testid="provider-switch-list":INTERFACE-r125 §D 切换列表根(头 + 列表一起,即浮层里
             "同时罩住当前 provider 标题与「管理 Provider」的最深容器")。 */}
         <div data-testid="provider-switch-list">
-          <div className="px-3 py-1.5 text-[10px] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep">
+          <div className="px-3 py-1.5 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep">
             Provider · 当前 <b className="normal-case">{label}</b>
           </div>
           <ProviderSwitchList onSwitched={() => setOpen(false)} />
@@ -931,11 +931,11 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
         <Cpu size={12} className="text-ink-muted shrink-0" />
         {isComposer ? (
           <>
-            <span className="ctrl-label cgui-model-label text-[11px] font-body text-ink-soft whitespace-nowrap min-w-0 truncate max-w-[132px]">
+            <span className="ctrl-label cgui-model-label text-[0.75rem] font-body text-ink-soft whitespace-nowrap min-w-0 truncate max-w-[132px]">
               {composerLabel}
             </span>
             {has1m && (
-              <span className="ctrl-label cgui-model-label text-[9.5px] font-mono text-accent/80 shrink-0">1M</span>
+              <span className="ctrl-label cgui-model-label text-[0.6875rem] font-mono text-accent/80 shrink-0">1M</span>
             )}
           </>
         ) : (
@@ -945,7 +945,7 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
                 official Anthropic endpoint — only show it for relays (DeepSeek/MiMo/
                 OpenRouter) where it warns that aliases may be redirected. */}
             {provider && provider !== 'Anthropic' && !compact && (
-              <span className="text-[9px] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">{provider}</span>
+              <span className="text-[0.6875rem] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">{provider}</span>
             )}
           </span>
         )}
@@ -958,11 +958,11 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
       <AnchoredPopover anchorRef={wrapRef} open={open} onRequestClose={() => setOpen(false)} drop={drop}
         className="w-80 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] flex flex-col overflow-hidden">
           <div className="px-3 py-2 shrink-0 bg-canvas border-b border-canvas-deep">
-            <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body flex items-center justify-between">
+            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body flex items-center justify-between">
               <span>选择模型</span>
               {provider && provider !== 'Anthropic' && <span className="text-ink-ghost normal-case">{provider}</span>}
             </div>
-            <p className="text-[10px] text-ink-faint font-body mt-1 leading-snug">
+            <p className="text-[0.75rem] text-ink-faint font-body mt-1 leading-snug">
               <b>alias</b> = CLI 接收 <code className="font-mono">sonnet/opus/haiku</code> 简称，由 CLI 解析到当前 tier 最新模型。
               {provider && provider !== 'Anthropic' && (
                 <span className="block text-warning mt-0.5">
@@ -979,7 +979,7 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
               <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索模型…"
                 className="flex-1 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-xs text-ink focus:outline-none focus:border-accent/40" />
               <button onClick={doFetch} disabled={fetching}
-                className="px-2 py-1 text-[10px] border border-accent text-accent rounded disabled:opacity-50 shrink-0">
+                className="px-2 py-1 text-[0.75rem] border border-accent text-accent rounded disabled:opacity-50 shrink-0">
                 {fetching ? '拉取中…' : '拉取最新'}
               </button>
             </div>
@@ -990,11 +990,11 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
                 placeholder="自定义模型 ID..."
                 className="flex-1 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-xs font-mono text-ink focus:outline-none focus:border-accent/40" />
               <button onClick={handleCustomSubmit} disabled={!customInput.trim()}
-                className="px-2 py-1 text-[10px] bg-accent text-on-accent rounded hover:bg-accent-hover disabled:bg-canvas-deep disabled:text-ink-ghost transition-colors shrink-0">
+                className="px-2 py-1 text-[0.75rem] bg-accent text-on-accent rounded hover:bg-accent-hover disabled:bg-canvas-deep disabled:text-ink-ghost transition-colors shrink-0">
                 应用
               </button>
             </div>
-            {fetchNote && <div className="text-[10px] text-ink-faint font-body mt-1">{fetchNote}</div>}
+            {fetchNote && <div className="text-[0.75rem] text-ink-faint font-body mt-1">{fetchNote}</div>}
           </div>
           <div className="flex-1 min-h-0 overflow-y-auto">
           {/* 1M context toggle — appends [1m] to the active model id.
@@ -1004,11 +1004,11 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
             className="w-full text-left px-3 py-2 hover:bg-canvas-warm transition-colors flex items-center gap-2 border-b border-canvas-deep">
             <div className="flex-1 min-w-0">
               <div className="text-xs font-medium text-ink font-body">1M 上下文</div>
-              <div className="text-[10px] text-ink-faint font-body leading-snug">
+              <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
                 给当前模型追加 <code className="font-mono">[1m]</code> 后缀。opus-4.6 / sonnet-4.6 原生窗口为 200K，需开启此项才是 1M；opus-4.7 及以上、sonnet-5 及以上、haiku-5.5、fable-5 系列原生即 1M，开启无额外效果。改动在下一条消息发出时生效（当前回合的进程沿用旧窗口）。
               </div>
             </div>
-            <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono shrink-0 ${
+            <span className={`text-[0.6875rem] px-1.5 py-0.5 rounded font-mono shrink-0 ${
               has1m ? 'bg-accent text-on-accent' : 'bg-canvas-deep text-ink-faint'}`}>
               {has1m ? '已开启' : '关闭'}
             </span>
@@ -1025,31 +1025,31 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
                   <div className="text-xs font-medium text-ink font-body flex items-center gap-1.5">
                     {m.name}
                     {isAlias && (
-                      <span className="text-[8.5px] px-1 py-px bg-warning/15 text-warning rounded font-mono"
+                      <span className="text-[0.6875rem] px-1 py-px bg-warning/15 text-warning rounded font-mono"
                         title="CLI 解析的简称，实际模型由 CLI 决定">
                         alias
                       </span>
                     )}
                     {m.context1m && (
-                      <span className="text-[8.5px] px-1 py-px bg-accent text-on-accent rounded font-mono"
+                      <span className="text-[0.6875rem] px-1 py-px bg-accent text-on-accent rounded font-mono"
                         title="1M tokens 上下文">
                         1M
                       </span>
                     )}
                     {foreign && (
-                      <span className="text-[8.5px] px-1 py-px bg-warning/15 text-warning rounded font-mono"
+                      <span className="text-[0.6875rem] px-1 py-px bg-warning/15 text-warning rounded font-mono"
                         title="该模型名不属于当前 provider(Claude 官方端点不提供它),通常是切换 provider 后残留在配置里的">
                         异常
                       </span>
                     )}
                   </div>
-                  <div className="text-[10px] text-ink-faint font-mono truncate">
+                  <div className="text-[0.75rem] text-ink-faint font-mono truncate">
                     {isAlias ? '由 CLI 解析到当前 tier 最新' : m.id}
                   </div>
                 </div>
                 {/* tier 可能为空串(model-resolver 推不出来)，空药丸会被当成"莫名标记"；选中行让位给勾。 */}
                 {m.tier && !isSelected && (
-                  <span className="text-[9px] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{m.tier}</span>
+                  <span className="text-[0.6875rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{m.tier}</span>
                 )}
                 {isSelected && <Check size={12} className="text-accent shrink-0" />}
               </button>
@@ -1062,10 +1062,10 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
               <button onClick={() => selectModel(m.id)} className="flex-1 min-w-0 text-left">
                 <div className="text-xs font-medium text-ink font-body flex items-center gap-1.5">
                   {m.name}
-                  <span className="text-[8.5px] px-1 py-px bg-accent-subtle text-accent rounded font-mono">自定义</span>
-                  {m.context1m && <span className="text-[8.5px] px-1 py-px bg-accent text-on-accent rounded font-mono">1M</span>}
+                  <span className="text-[0.6875rem] px-1 py-px bg-accent-subtle text-accent rounded font-mono">自定义</span>
+                  {m.context1m && <span className="text-[0.6875rem] px-1 py-px bg-accent text-on-accent rounded font-mono">1M</span>}
                 </div>
-                <div className="text-[10px] text-ink-faint font-mono truncate">{m.id}</div>
+                <div className="text-[0.75rem] text-ink-faint font-mono truncate">{m.id}</div>
               </button>
               {(currentModel === m.id || currentModel === `${m.id}[1m]`) && <Check size={12} className="text-accent shrink-0" />}
               <button onClick={() => useStore.getState().removeCustomModel(m.id)} title="移除自定义模型"
@@ -1082,7 +1082,7 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
                 (currentModel === m.id || currentModel === `${m.id}[1m]`) ? 'bg-accent-subtle/50' : ''}`}>
               <div className="flex-1 min-w-0">
                 <div className="text-xs font-medium text-ink font-body truncate">{m.name}</div>
-                <div className="text-[10px] text-ink-faint font-mono truncate">实时拉取</div>
+                <div className="text-[0.75rem] text-ink-faint font-mono truncate">实时拉取</div>
               </div>
               {(currentModel === m.id || currentModel === `${m.id}[1m]`) && <Check size={12} className="text-accent shrink-0" />}
             </button>

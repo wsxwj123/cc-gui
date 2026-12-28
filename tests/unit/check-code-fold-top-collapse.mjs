@@ -38,7 +38,7 @@ assert.ok(/absolute top-1\.5 right-2 z-10/.test(body),
   '顶部收起悬在代码区右上角(绝对定位),否则会插一行把头部挤成两条工具条');
 assert.ok(/bg-\[#2b2722\]\/90 border border-\[#3a342b\]/.test(body),
   '按钮要有底色/描边,浮在代码上仍可读');
-assert.ok(/text-\[10px\] font-mono text-\[#9a8e78\] hover:text-\[#cabba0\]/.test(body),
+assert.ok(/text-\[(?:10px|0\.75rem)\] font-mono text-\[#9a8e78\] hover:text-\[#cabba0\]/.test(body),
   '样式对齐现有头部按钮(复制按钮同款小字)');
 // 折叠态的圆角逻辑不许被 relative 容器改掉
 assert.ok(/\$\{collapsible \? '' : 'rounded-b-lg'\}/.test(body), '不可折叠时 <pre> 仍收 rounded-b-lg');

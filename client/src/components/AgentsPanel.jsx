@@ -304,7 +304,7 @@ export function AgentsPanel() {
     <div className="h-full flex flex-col">
       <div className="px-4 py-3 border-b border-canvas-deep shrink-0">
         <div className="flex items-center justify-between">
-          <span className="text-[10px] uppercase tracking-widest text-ink-faint font-body flex items-center gap-1.5">
+          <span className="text-[0.75rem] uppercase tracking-widest text-ink-faint font-body flex items-center gap-1.5">
             <Bot size={11} />Agents · {agents.length}
           </span>
           <div className="flex gap-1">
@@ -317,11 +317,11 @@ export function AgentsPanel() {
             </button>
           </div>
         </div>
-        <p className="text-[10px] text-ink-faint mt-1 font-body leading-snug">
+        <p className="text-[0.75rem] text-ink-faint mt-1 font-body leading-snug">
           列出命令行在当前工作区加载的子代理及来源。个人子代理保存在 <code className="text-ink-muted">~/.claude/agents</code>,可在此编辑、删除;其他来源只能查看。对话过程中 Claude 会按需调用这些 agent 执行子任务。
         </p>
         {agentsNotice && (
-          <div role="status" className="mt-1.5 px-2 py-1 rounded bg-amber-500/10 text-[10px] text-[var(--cg-warn-ink)] font-body leading-snug break-words">
+          <div role="status" className="mt-1.5 px-2 py-1 rounded bg-amber-500/10 text-[0.75rem] text-[var(--cg-warn-ink)] font-body leading-snug break-words">
             {agentsNotice}
           </div>
         )}
@@ -338,9 +338,9 @@ export function AgentsPanel() {
               className="bg-canvas border border-canvas-deep rounded px-1.5 py-1 text-xs font-mono max-w-[140px]">
               {baseModelOpts.map((m) => <option key={m} value={m}>{m}</option>)}
             </select>
-            <button onClick={createNew} className="btn-accent text-[11px] px-2 py-1">创建</button>
+            <button onClick={createNew} className="btn-accent text-[0.75rem] px-2 py-1">创建</button>
           </div>
-          <p className="text-[10px] text-ink-faint font-body leading-snug">
+          <p className="text-[0.75rem] text-ink-faint font-body leading-snug">
             默认使用当前服务商的默认模型（<code className="text-ink-muted">{defaultModel}</code>）。可单独为该 agent 指定模型，与主对话不同。
           </p>
         </div>
@@ -349,28 +349,28 @@ export function AgentsPanel() {
       {showBuiltin && (
         <div className="px-4 py-2 border-b border-canvas-deep bg-canvas-warm/40">
           <div className="flex items-center justify-between mb-1.5">
-            <span className="text-[10px] uppercase tracking-wider text-ink-faint font-body">内置 agent 预设 · 来自 oh-my-opencode-slim</span>
+            <span className="text-[0.75rem] uppercase tracking-wider text-ink-faint font-body">内置 agent 预设 · 来自 oh-my-opencode-slim</span>
             <button onClick={() => installBuiltin(null, false)} disabled={!!installing}
-              className="btn-accent text-[10px] px-2 py-0.5 flex items-center gap-1"><Download size={10} />全部安装</button>
+              className="btn-accent text-[0.75rem] px-2 py-0.5 flex items-center gap-1"><Download size={10} />全部安装</button>
           </div>
           <div className="space-y-1">
             {builtin.map((a) => (
-              <div key={a.name} className="flex items-center gap-2 text-[11px] font-body">
+              <div key={a.name} className="flex items-center gap-2 text-[0.75rem] font-body">
                 <span className="font-mono text-ink-soft w-[88px] shrink-0 truncate">{a.name}</span>
                 <span className="text-ink-faint font-mono shrink-0">{a.model || '继承'}</span>
                 <span className="flex-1 text-ink-faint truncate">{a.description}</span>
                 {a.installed ? (
                   <button onClick={() => installBuiltin([a.name], true)} disabled={!!installing}
-                    className="text-[10px] px-1.5 py-0.5 rounded text-ink-faint hover:text-accent shrink-0" title="覆盖重装">已装·覆盖</button>
+                    className="text-[0.75rem] px-1.5 py-0.5 rounded text-ink-faint hover:text-accent shrink-0" title="覆盖重装">已装·覆盖</button>
                 ) : (
                   <button onClick={() => installBuiltin([a.name], false)} disabled={!!installing}
-                    className="text-[10px] px-1.5 py-0.5 rounded bg-accent/15 text-accent hover:bg-accent/25 shrink-0">安装</button>
+                    className="text-[0.75rem] px-1.5 py-0.5 rounded bg-accent/15 text-accent hover:bg-accent/25 shrink-0">安装</button>
                 )}
               </div>
             ))}
-            {builtin.length === 0 && <p className="text-[10px] text-ink-faint">加载中…</p>}
+            {builtin.length === 0 && <p className="text-[0.75rem] text-ink-faint">加载中…</p>}
           </div>
-          <p className="text-[10px] text-ink-faint mt-1.5 font-body leading-snug">
+          <p className="text-[0.75rem] text-ink-faint mt-1.5 font-body leading-snug">
             安装后即为可编辑的普通 agent。<code className="text-ink-muted">orchestrator</code> 可在输入框旁的 agent 开关中选为主导,自动分配 explorer/oracle/fixer 等执行子任务。
           </p>
         </div>
@@ -382,9 +382,9 @@ export function AgentsPanel() {
         <div className="w-[168px] border-r border-canvas-deep overflow-y-auto shrink-0">
           {agents.length === 0 && (
             <div className="p-3 text-center space-y-2">
-              <p className="text-[11px] text-ink-faint font-body">无 agent</p>
+              <p className="text-[0.75rem] text-ink-faint font-body">无 agent</p>
               <button onClick={() => { setShowBuiltin(true); fetchBuiltin(); }}
-                className="btn-accent text-[10px] px-2 py-1">从内置预设创建</button>
+                className="btn-accent text-[0.75rem] px-2 py-1">从内置预设创建</button>
             </div>
           )}
           {agents.map((a) => {
@@ -409,7 +409,7 @@ export function AgentsPanel() {
                   <FileText size={10} className="shrink-0 mr-1 text-ink-faint" />
                   <span className="truncate">{a.name}</span>
                 </div>
-                <div className="mt-0.5 flex flex-wrap gap-1 text-[9.5px] leading-tight">
+                <div className="mt-0.5 flex flex-wrap gap-1 text-[0.6875rem] leading-tight">
                   <span className="px-1 py-px rounded bg-canvas-deep text-ink-faint">{agentSourceLabel(a)}</span>
                   {a.loaded === false && <span className="px-1 py-px rounded bg-amber-500/15 text-[var(--cg-warn-ink)]">命令行未加载</span>}
                   {a.shadowedBy === 'project' && <span className="px-1 py-px rounded bg-amber-500/15 text-[var(--cg-warn-ink)]">已被工作区同名子代理覆盖</span>}
@@ -433,13 +433,13 @@ export function AgentsPanel() {
             <>
               <div className="px-3 py-2 border-b border-canvas-deep flex items-center justify-between gap-2">
                 <span className="text-xs font-mono text-ink-soft truncate">{selected}.md</span>
-                <button onClick={() => save()} disabled={saving} className="btn-accent flex items-center gap-1 text-[11px] px-2 py-0.5">
+                <button onClick={() => save()} disabled={saving} className="btn-accent flex items-center gap-1 text-[0.75rem] px-2 py-0.5">
                   {saved ? <Check size={11} /> : <Save size={11} />}
                   {saved ? '已存' : saving ? '…' : '保存'}
                 </button>
               </div>
               {conflict && (
-                <div className="px-3 py-2 border-b border-amber-500/30 bg-amber-500/10 text-[10px] text-[var(--cg-warn-ink)] font-body leading-snug shrink-0 space-y-1">
+                <div className="px-3 py-2 border-b border-amber-500/30 bg-amber-500/10 text-[0.75rem] text-[var(--cg-warn-ink)] font-body leading-snug shrink-0 space-y-1">
                   <p>保存已中止:文件在编辑期间被修改(可能是 MCP 自动同步改写了 tools 字段),请查看差异后重试。</p>
                   <div className="flex gap-2">
                     <button onClick={() => { setContent(conflict.content); setFileMtime(conflict.mtimeMs); setConflict(null); }}
@@ -457,16 +457,16 @@ export function AgentsPanel() {
                     <select value={editModel === '' ? 'inherit' : editModel}
                       onChange={(e) => setContent(withModelValue(content, e.target.value))}
                       title="该 agent 使用的模型;inherit 表示继承主对话当前模型。自定义模型 id 可在正文 model: 行手输"
-                      className="bg-canvas border border-canvas-deep rounded px-1 py-0.5 text-[10px] font-mono max-w-[120px] shrink-0">
+                      className="bg-canvas border border-canvas-deep rounded px-1 py-0.5 text-[0.75rem] font-mono max-w-[120px] shrink-0">
                       {editModelOpts.map((m) => <option key={m} value={m}>{m}</option>)}
                     </select>
                   )}
                   {toolTokens && (
                     <>
                       <span title="tools 字段解析摘要(只读)。MCP 面板增删 MCP 时会自动改写此字段"
-                        className="text-[10px] px-1.5 py-0.5 rounded bg-canvas border border-canvas-deep text-ink-muted font-mono">内置工具 ×{builtinToolCount}</span>
+                        className="text-[0.75rem] px-1.5 py-0.5 rounded bg-canvas border border-canvas-deep text-ink-muted font-mono">内置工具 ×{builtinToolCount}</span>
                       {[...mcpGroups].map(([server, g]) => (
-                        <span key={server} className="text-[10px] px-1.5 py-0.5 rounded bg-accent/10 border border-canvas-deep text-accent font-mono">
+                        <span key={server} className="text-[0.75rem] px-1.5 py-0.5 rounded bg-accent/10 border border-canvas-deep text-accent font-mono">
                           {server}({g.all ? '全部工具' : `${g.count} 个工具`})
                         </span>
                       ))}
@@ -475,15 +475,15 @@ export function AgentsPanel() {
                 </div>
               )}
               {unknownTools.length > 0 && (
-                <div className="px-3 py-1.5 border-b border-canvas-deep bg-amber-500/10 text-[10px] text-[var(--cg-warn-ink)] font-body leading-snug shrink-0">
+                <div className="px-3 py-1.5 border-b border-canvas-deep bg-amber-500/10 text-[0.75rem] text-[var(--cg-warn-ink)] font-body leading-snug shrink-0">
                   以下工具名不在当前 CLI 内置工具集,保存后会被 CLI 静默忽略:<code className="font-mono">{unknownTools.join('、')}</code>。
                   {unknownTools.filter((t) => STALE_TOOL_HINTS[t]).map((t) => `${t} ${STALE_TOOL_HINTS[t]};`).join('')}
                   若为 MCP 工具需写完整前缀 <code className="font-mono">mcp__服务器名__工具名</code>。
                 </div>
               )}
               <textarea value={content} onChange={(e) => setContent(e.target.value)} spellCheck={false}
-                className="flex-1 bg-canvas-warm border-0 p-3 text-[11px] font-mono text-ink-soft resize-none focus:outline-none leading-relaxed" />
-              <div className="px-3 py-2 border-t border-canvas-deep bg-canvas-warm/40 text-[10px] text-ink-faint font-body leading-snug shrink-0">
+                className="flex-1 bg-canvas-warm border-0 p-3 text-[0.75rem] font-mono text-ink-soft resize-none focus:outline-none leading-relaxed" />
+              <div className="px-3 py-2 border-t border-canvas-deep bg-canvas-warm/40 text-[0.75rem] text-ink-faint font-body leading-snug shrink-0">
 在 MCP 面板添加/删除 MCP 时,会自动把 <code className="text-ink-muted">mcp__服务器名__*</code> 同步进所有 agent 的 <code className="text-ink-muted">tools</code>,无需手动维护。如需精确控制(只放行单个工具或从某 agent 移除),可在上方手改:<code className="text-ink-muted">mcp__服务器名__*</code> 放行该服务器全部工具,<code className="text-ink-muted">mcp__服务器名__工具名</code> 仅放行单个;删掉对应条目即禁用。<code className="text-ink-muted">tools</code> 字段整行删除则继承全部工具(含所有 MCP)。
               </div>
             </>
@@ -491,19 +491,19 @@ export function AgentsPanel() {
             <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2 font-body">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="text-xs font-mono text-ink-soft break-all">{viewing.name}</span>
-                <span className="text-[10px] px-1 py-px rounded bg-canvas-deep text-ink-faint">{agentSourceLabel(viewing)}</span>
+                <span className="text-[0.75rem] px-1 py-px rounded bg-canvas-deep text-ink-faint">{agentSourceLabel(viewing)}</span>
               </div>
               {(viewing.model || viewing.plugin) && (
-                <div className="text-[10px] text-ink-faint space-x-3">
+                <div className="text-[0.75rem] text-ink-faint space-x-3">
                   {viewing.model && <span>模型 <code className="text-ink-muted">{viewing.model}</code></span>}
                   {viewing.plugin && <span>插件 <code className="text-ink-muted">{viewing.plugin}</code></span>}
                 </div>
               )}
-              <p className="text-[11px] text-ink-muted leading-relaxed whitespace-pre-wrap break-words">{viewing.description || '命令行没有给出说明。'}</p>
-              <p className="text-[10px] text-ink-faint leading-snug break-all">{readOnlyHint(viewing)}</p>
+              <p className="text-[0.75rem] text-ink-muted leading-relaxed whitespace-pre-wrap break-words">{viewing.description || '命令行没有给出说明。'}</p>
+              <p className="text-[0.75rem] text-ink-faint leading-snug break-all">{readOnlyHint(viewing)}</p>
             </div>
           ) : (
-            <p className="text-[11px] text-ink-faint p-6 text-center font-body">选择左侧 agent 编辑</p>
+            <p className="text-[0.75rem] text-ink-faint p-6 text-center font-body">选择左侧 agent 编辑</p>
           )}
         </div>
       </div>

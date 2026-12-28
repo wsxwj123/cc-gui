@@ -106,13 +106,13 @@ export function CuAccessCard({ sessionId = null }) {
         className="rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden"
       >
         <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-amber-500/10">
-          <div data-testid="cu-access-title" className="text-[13px] font-medium text-ink flex-1">
+          <div data-testid="cu-access-title" className="text-[0.8125rem] font-medium text-ink flex-1">
             AI 请求操控以下内容
           </div>
         </div>
         <div className="px-4 py-3 space-y-2">
           {reason && (
-            <div data-testid="cu-access-reason" className="text-[12px] text-ink-muted leading-snug break-words">
+            <div data-testid="cu-access-reason" className="text-[0.8125rem] text-ink-muted leading-snug break-words">
               {`理由：${reason}`}
             </div>
           )}
@@ -127,14 +127,14 @@ export function CuAccessCard({ sessionId = null }) {
                   data-testid="cu-access-item"
                   data-kind={kind}
                   {...(forbidden ? { 'data-forbidden': 'true' } : {})}
-                  className="rounded-md border border-canvas-deep bg-canvas-warm/50 px-3 py-2 text-[12px] text-ink"
+                  className="rounded-md border border-canvas-deep bg-canvas-warm/50 px-3 py-2 text-[0.8125rem] text-ink"
                 >
                   {forbidden ? (
                     <div className="text-rose-700">{`${name} · 不可授权：${item.forbidden.label || ''}`}</div>
                   ) : kind === 'app' ? (
                     <>
                       <div className="font-medium">{name}</div>
-                      <div className="text-[11px] text-ink-faint font-mono break-all">{item.id}</div>
+                      <div className="text-[0.75rem] text-ink-faint font-mono break-all">{item.id}</div>
                     </>
                   ) : (
                     <div>{name || (kind === 'clipboard' ? CLIPBOARD_NAME : BROWSER_NAME)}</div>
@@ -143,14 +143,14 @@ export function CuAccessCard({ sessionId = null }) {
               );
             })}
           </div>
-          {err && <div className="text-[11px] text-rose-600 leading-snug break-words">{err}</div>}
+          {err && <div className="text-[0.75rem] text-rose-600 leading-snug break-words">{err}</div>}
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <button
               type="button"
               data-testid="cu-access-always"
               disabled={busy}
               onClick={() => respond('always')}
-              className="px-3 py-1.5 rounded-md text-[12px] font-medium text-on-accent bg-accent hover:opacity-90 disabled:opacity-50"
+              className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-on-accent bg-accent hover:opacity-90 disabled:opacity-50"
             >
               以后都允许
             </button>
@@ -159,7 +159,7 @@ export function CuAccessCard({ sessionId = null }) {
               data-testid="cu-access-session"
               disabled={busy}
               onClick={() => respond('session')}
-              className="px-3 py-1.5 rounded-md text-[12px] font-medium text-accent border border-accent/40 hover:bg-accent/10 disabled:opacity-50"
+              className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-accent border border-accent/40 hover:bg-accent/10 disabled:opacity-50"
             >
               只这个会话
             </button>
@@ -168,7 +168,7 @@ export function CuAccessCard({ sessionId = null }) {
               data-testid="cu-access-deny"
               disabled={busy}
               onClick={() => respond('deny')}
-              className="ml-auto px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted border border-canvas-deep hover:bg-canvas-warm disabled:opacity-50"
+              className="ml-auto px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted border border-canvas-deep hover:bg-canvas-warm disabled:opacity-50"
             >
               拒绝
             </button>

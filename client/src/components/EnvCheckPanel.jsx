@@ -89,21 +89,21 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Terminal size={16} className="text-accent" />
-          <div className="text-[14px] font-medium text-ink font-body">环境检查</div>
+          <div className="text-[0.875rem] font-medium text-ink font-body">环境检查</div>
         </div>
         {!asModal && (
           <button
             type="button"
             data-testid="env-reopen-onboarding-btn"
             onClick={() => openWizardManual()}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas text-[11px] text-ink-muted hover:text-ink cg-hover"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas text-[0.75rem] text-ink-muted hover:text-ink cg-hover"
           >
             <Sparkles size={11} className="text-accent" />
             <span>重新打开开箱向导</span>
           </button>
         )}
       </div>
-      <p className="text-[12px] text-ink-muted font-body leading-snug">
+      <p className="text-[0.8125rem] text-ink-muted font-body leading-snug">
         cc-gui 需要以下组件。缺失项可点「安装」在终端里一键装,装完点「重新检测」。
       </p>
       <div className="space-y-2">
@@ -122,18 +122,18 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
                 {belowMin ? <AlertTriangle size={12} /> : ok ? <Check size={12} /> : <X size={12} />}
               </div>
               <div className="min-w-0 flex-1">
-                <div className="text-[13px] font-medium text-ink font-body flex items-center gap-2">
+                <div className="text-[0.8125rem] font-medium text-ink font-body flex items-center gap-2">
                   {row.label}
-                  {!row.required && <span className="text-[10px] text-ink-faint border border-canvas-deep rounded px-1">可选</span>}
-                  {ok && item?.managed && <span className="text-[10px] text-accent border border-accent/40 rounded px-1">应用托管</span>}
-                  {ok && ver && <span className="text-[10px] text-ink-faint font-mono">{ver}</span>}
+                  {!row.required && <span className="text-[0.75rem] text-ink-faint border border-canvas-deep rounded px-1">可选</span>}
+                  {ok && item?.managed && <span className="text-[0.75rem] text-accent border border-accent/40 rounded px-1">应用托管</span>}
+                  {ok && ver && <span className="text-[0.75rem] text-ink-faint font-mono">{ver}</span>}
                   {belowMin && (
-                    <span className="text-[10px] text-warning font-body">版本过低,需 ≥ {item.minVersion}</span>
+                    <span className="text-[0.75rem] text-warning font-body">版本过低,需 ≥ {item.minVersion}</span>
                   )}
                 </div>
                 {/* 使用中的安装:实际解析到的二进制路径(env-check 返回 resolvedPath,全部工具) */}
                 {ok && item?.resolvedPath && (
-                  <div className="text-[10px] text-ink-faint font-mono truncate" title={item.resolvedPath}>
+                  <div className="text-[0.75rem] text-ink-faint font-mono truncate" title={item.resolvedPath}>
                     {item.resolvedPath}
                   </div>
                 )}
@@ -141,20 +141,20 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
                     但它的全局前缀(claude 会装到哪)与 registry(npm 渠道快慢)有诊断价值。 */}
                 {row.key === 'node' && data?.npm && (
                   data.npm.found ? (
-                    <div className="mt-0.5 text-[10px] text-ink-faint font-body leading-snug">
+                    <div className="mt-0.5 text-[0.75rem] text-ink-faint font-body leading-snug">
                       npm <span className="font-mono">{data.npm.version}</span>
                       {data.npm.prefix && <> · 全局装到 <span className="font-mono break-all">{data.npm.prefix}</span></>}
                       {data.npm.registry && <> · 源 <span className="font-mono break-all">{String(data.npm.registry).replace(/^https?:\/\//, '').replace(/\/$/, '')}</span></>}
                     </div>
                   ) : (
-                    <div className="mt-0.5 text-[10px] text-warning font-body leading-snug">
+                    <div className="mt-0.5 text-[0.75rem] text-warning font-body leading-snug">
                       未检测到 npm(通常随 Node 附带)。npm 渠道安装 / 更新 Claude Code 将不可用,可改用原生渠道。
                     </div>
                   )
                 )}
                 {/* R8-2:手动指定的 claude 路径已失效(旧后端无此字段则不渲染,可选链兜底) */}
                 {row.key === 'claude' && item?.overrideDead && (
-                  <div className="mt-1 px-2 py-1.5 rounded bg-warning/10 border border-warning/30 text-[10.5px] text-warning font-body leading-snug">
+                  <div className="mt-1 px-2 py-1.5 rounded bg-warning/10 border border-warning/30 text-[0.75rem] text-warning font-body leading-snug">
                     手动指定的 claude 路径已失效:<span className="font-mono break-all">{item.override}</span>
                     {item?.resolvedPath
                       ? <>;当前回落:<span className="font-mono break-all">{item.resolvedPath}</span>{item?.version ? `(v${item.version})` : ''}</>
@@ -178,7 +178,7 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
                 )}
                 {/* r12-①b:暂停中的手动指定(低调提示,等待重装恢复;服务端探测健康自动回钉) */}
                 {row.key === 'claude' && item?.overridePaused && !item?.overrideDead && (
-                  <div className="mt-1 px-2 py-1.5 rounded bg-canvas-warm border border-canvas-deep text-[10.5px] text-ink-muted font-body leading-snug">
+                  <div className="mt-1 px-2 py-1.5 rounded bg-canvas-warm border border-canvas-deep text-[0.75rem] text-ink-muted font-body leading-snug">
                     已暂停手动指定:<span className="font-mono break-all">{item.overridePausedPath}</span>(等待重装恢复,成功后自动回钉)
                     <button onClick={() => putClaudeActive({ path: item.overridePausedPath })}
                       className="ml-1.5 px-1.5 py-0.5 rounded border border-canvas-deep text-ink-soft hover:bg-canvas-deep/40"
@@ -202,13 +202,13 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
                   </div>
                 )}
                 {!ok && data && (
-                  <div className="text-[10px] text-ink-faint font-body leading-snug">{MISSING_HINT}</div>
+                  <div className="text-[0.75rem] text-ink-faint font-body leading-snug">{MISSING_HINT}</div>
                 )}
                 {/* 找到多个安装时可展开查看全部(路径+版本;标出使用中的那一个) */}
                 {installs.length > 1 && (
                   <button
                     onClick={() => setExpanded((p) => ({ ...p, [row.key]: !p[row.key] }))}
-                    className="mt-0.5 flex items-center gap-0.5 text-[10px] text-accent hover:text-accent-hover font-body">
+                    className="mt-0.5 flex items-center gap-0.5 text-[0.75rem] text-accent hover:text-accent-hover font-body">
                     {isExpanded ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
                     检测到 {installs.length} 个安装
                   </button>
@@ -216,29 +216,29 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
               </div>
               {!ok && row.key !== 'node' && (
                 launched[row.key]
-                  ? <span className="text-[11px] text-success font-body shrink-0">已开终端,装完点重新检测</span>
+                  ? <span className="text-[0.75rem] text-success font-body shrink-0">已开终端,装完点重新检测</span>
                   : row.key === 'claude'
                     // CI-2:claude 给 npm / native 两个选项(原来只有 native=官方安装器,Win 上
                     // claude.ai 常被墙;npm 走 node、看得见进度、墙内更稳)。
                     ? <div className="shrink-0 flex items-center gap-1.5">
                         <button onClick={() => install('claude', 'npm')}
                           title="npm install -g @anthropic-ai/claude-code --allow-scripts=@anthropic-ai/claude-code(走 node,看得见进度;墙内更稳)"
-                          className="flex items-center gap-1 px-2.5 py-1 rounded text-[12px] font-medium text-on-accent bg-accent hover:bg-accent-hover">
+                          className="flex items-center gap-1 px-2.5 py-1 rounded text-[0.8125rem] font-medium text-on-accent bg-accent hover:bg-accent-hover">
                           <Download size={12} />npm 安装
                         </button>
                         <button onClick={() => install('claude', 'native')}
                           title="官方安装器(claude.ai/install;墙内可能连不上)"
-                          className="px-2.5 py-1 rounded text-[12px] font-medium text-ink border border-canvas-deep hover:bg-canvas-deep/40">
+                          className="px-2.5 py-1 rounded text-[0.8125rem] font-medium text-ink border border-canvas-deep hover:bg-canvas-deep/40">
                           官方安装器
                         </button>
                       </div>
                     : <button onClick={() => install(row.key)}
-                        className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded text-[12px] font-medium text-on-accent bg-accent hover:bg-accent-hover">
+                        className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded text-[0.8125rem] font-medium text-on-accent bg-accent hover:bg-accent-hover">
                         <Download size={12} />安装
                       </button>
               )}
               {!ok && row.key === 'node' && (
-                <span className="text-[11px] text-error font-body shrink-0">缺失(请重装 node 后重开)</span>
+                <span className="text-[0.75rem] text-error font-body shrink-0">缺失(请重装 node 后重开)</span>
               )}
               </div>
               {row.key === 'claude' && !ok && data && (
@@ -257,9 +257,9 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
                     const active = ins.path === item?.resolvedPath || (ins.real && ins.real === item?.resolvedPath);
                     return (
                       <div key={ins.path} className="flex items-center gap-2 min-w-0">
-                        <span className="text-[10px] text-ink-faint font-mono truncate flex-1" title={ins.path}>{ins.path}</span>
-                        {ins.version && <span className="text-[10px] text-ink-faint font-mono shrink-0">{ins.version}</span>}
-                        {active && <span className="text-[9px] text-success border border-success/40 rounded px-1 shrink-0">使用中</span>}
+                        <span className="text-[0.75rem] text-ink-faint font-mono truncate flex-1" title={ins.path}>{ins.path}</span>
+                        {ins.version && <span className="text-[0.75rem] text-ink-faint font-mono shrink-0">{ins.version}</span>}
+                        {active && <span className="text-[0.6875rem] text-success border border-success/40 rounded px-1 shrink-0">使用中</span>}
                       </div>
                     );
                   })}
@@ -271,11 +271,11 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
       </div>
       <div className="flex items-center gap-2 pt-1">
         <button onClick={() => check(true)} disabled={checking}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded text-[12px] font-medium text-ink border border-canvas-deep hover:bg-canvas-deep/40 disabled:opacity-50">
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded text-[0.8125rem] font-medium text-ink border border-canvas-deep hover:bg-canvas-deep/40 disabled:opacity-50">
           <RefreshCw size={12} className={checking ? 'animate-spin' : ''} />{checking ? '检测中…' : '重新检测'}
         </button>
         {onDismiss && (
-          <button onClick={onDismiss} className="px-3 py-1.5 rounded text-[12px] text-ink-faint hover:text-ink font-body">
+          <button onClick={onDismiss} className="px-3 py-1.5 rounded text-[0.8125rem] text-ink-faint hover:text-ink font-body">
             跳过
           </button>
         )}

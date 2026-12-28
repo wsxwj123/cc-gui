@@ -43,7 +43,7 @@ export function GoalBar({ goal, onSend, permKey = 'global' }) {
             for (const legacy of legacyGoalFps) forgetHiddenGoalIdentity(localStorage, hideKey, legacy);
           } catch {}
         }}
-        className="mb-2 w-full flex items-center gap-1.5 px-3 py-1 text-[10px] text-ink-faint hover:text-ink-muted transition-colors"
+        className="mb-2 w-full flex items-center gap-1.5 px-3 py-1 text-[0.75rem] text-ink-faint hover:text-ink-muted transition-colors"
       >
         <ChevronRight size={11} className="shrink-0" />
         <span>显示目标条</span>
@@ -103,7 +103,7 @@ export function GoalBar({ goal, onSend, permKey = 'global' }) {
               else if (e.key === 'Escape') { e.preventDefault(); e.nativeEvent?.stopImmediatePropagation?.(); cancelEdit(); }
             }}
             placeholder="输入新的目标条件"
-            className="flex-1 min-w-0 bg-transparent text-[12px] text-ink placeholder-ink-faint focus:outline-none font-body"
+            className="flex-1 min-w-0 bg-transparent text-[0.8125rem] text-ink placeholder-ink-faint focus:outline-none font-body"
           />
           <button onClick={saveEdit} title="保存（发送 /goal <新文本>）"
             className="shrink-0 p-1 rounded hover:bg-canvas-deep/40 text-ink-muted hover:text-accent transition-colors">
@@ -117,7 +117,7 @@ export function GoalBar({ goal, onSend, permKey = 'global' }) {
       ) : (
         <>
           <Target size={13} className={`shrink-0 ${stateColor}`} />
-          <span title={title} className="flex-1 min-w-0 text-[12px] text-ink-muted font-body truncate">
+          <span title={title} className="flex-1 min-w-0 text-[0.8125rem] text-ink-muted font-body truncate">
             <span className={stateColor}>{isActive ? '目标进行中：' : `${stateLabel}${stateSuffix}：`}</span>{condition}
           </span>
           {/* r32 的「未达成 ×N」折叠徽标:reader 把同一段未达成判定折叠成一条并带 count,
@@ -126,7 +126,7 @@ export function GoalBar({ goal, onSend, permKey = 'global' }) {
             <span
               data-testid="goal-hook-count"
               title={`本会话目标钩子已拦截 ${goal.count} 次停止`}
-              className="shrink-0 px-1.5 rounded-full bg-canvas-deep/60 text-[10px] leading-[1.4] text-ink-faint font-body tabular-nums"
+              className="shrink-0 px-1.5 rounded-full bg-canvas-deep/60 text-[0.75rem] leading-[1.4] text-ink-faint font-body tabular-nums"
             >
               ×{goal.count}
             </span>

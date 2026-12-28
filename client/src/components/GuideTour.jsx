@@ -209,31 +209,31 @@ export function GuideTour({ open, onClose, hasProject, modal = true }) {
       >
         {step.group && (
           <div className="mb-1">
-            <span className="inline-block px-1.5 py-0.5 rounded bg-accent/10 text-accent text-[10px] font-mono">
+            <span className="inline-block px-1.5 py-0.5 rounded bg-accent/10 text-accent text-[0.75rem] font-mono">
               {step.group}
             </span>
           </div>
         )}
         <div className="flex items-center gap-2 mb-1.5">
-          <span className="text-[13px] font-display font-semibold text-ink flex-1">{step.title}</span>
-          <span className="text-[10px] text-ink-faint font-mono shrink-0">{i + 1}/{steps.length}</span>
+          <span className="text-[0.8125rem] font-display font-semibold text-ink flex-1">{step.title}</span>
+          <span className="text-[0.75rem] text-ink-faint font-mono shrink-0">{i + 1}/{steps.length}</span>
           <button onClick={onClose} className="text-ink-faint hover:text-ink shrink-0" title="关闭指引"><X size={14} /></button>
         </div>
-        <div className="text-[12px] text-ink-muted font-body leading-relaxed mb-3 whitespace-pre-line">{step.desc}</div>
+        <div className="text-[0.8125rem] text-ink-muted font-body leading-relaxed mb-3 whitespace-pre-line">{step.desc}</div>
         <div className="flex items-center gap-2">
-          <button onClick={onClose} className="text-[11px] text-ink-faint hover:text-ink mr-auto">跳过</button>
+          <button onClick={onClose} className="text-[0.75rem] text-ink-faint hover:text-ink mr-auto">跳过</button>
           {i > 0 && (
             <button onClick={() => {
                 let prev = i - 1;
                 while (prev > 0 && !findEl(steps[prev].sel) && !steps[prev].enter) prev--;
                 setI(prev);
               }}
-              className="px-2 py-1 text-[11px] rounded border border-canvas-deep text-ink-soft hover:bg-canvas-deep flex items-center gap-1">
+              className="px-2 py-1 text-[0.75rem] rounded border border-canvas-deep text-ink-soft hover:bg-canvas-deep flex items-center gap-1">
               <ArrowLeft size={11} />上一步
             </button>
           )}
           <button onClick={() => (last ? onClose() : setI(i + 1))}
-            className="px-2.5 py-1 text-[11px] rounded bg-accent text-on-accent hover:bg-accent/90 flex items-center gap-1">
+            className="px-2.5 py-1 text-[0.75rem] rounded bg-accent text-on-accent hover:bg-accent/90 flex items-center gap-1">
             {last ? '完成' : <>下一步<ArrowRight size={11} /></>}
           </button>
         </div>

@@ -42,7 +42,7 @@ function ShowBar({ label, onClick }) {
   return (
     <button
       onClick={onClick}
-      className="mb-2 w-full flex items-center gap-1.5 px-3 py-1 text-[10px] text-ink-faint hover:text-ink-muted transition-colors"
+      className="mb-2 w-full flex items-center gap-1.5 px-3 py-1 text-[0.75rem] text-ink-faint hover:text-ink-muted transition-colors"
     >
       <ChevronRight size={11} className="shrink-0" />
       <span>{label}</span>
@@ -101,12 +101,12 @@ function TodoChecklist({ todos, isStreaming = false, planKey = 'global' }) {
           className="flex items-center gap-2 flex-1 min-w-0 text-left hover:opacity-80 transition-opacity"
         >
           {collapsed ? <ChevronRight size={13} className="text-ink-faint shrink-0" /> : <ChevronDown size={13} className="text-ink-faint shrink-0" />}
-          <span className="text-[11px] font-body font-medium text-ink shrink-0">任务清单</span>
-          <span className="text-[10px] font-mono text-ink-faint shrink-0">{done}/{total}</span>
+          <span className="text-[0.75rem] font-body font-medium text-ink shrink-0">任务清单</span>
+          <span className="text-[0.75rem] font-mono text-ink-faint shrink-0">{done}/{total}</span>
           <div className="flex-1 h-1 rounded-full bg-canvas-deep overflow-hidden">
             <div className="h-full bg-accent transition-all duration-300" style={{ width: `${pct}%` }} />
           </div>
-          <span className="text-[10px] font-mono text-ink-faint shrink-0">{pct}%</span>
+          <span className="text-[0.75rem] font-mono text-ink-faint shrink-0">{pct}%</span>
         </button>
         <button
           onClick={() => { setHidden(true); writeTodoHidden(planKey, true); }}
@@ -188,11 +188,11 @@ function PlanBlock({ plan, signature = normalizePlanText(plan), approved = true,
         >
           {open ? <ChevronDown size={13} className="text-ink-faint shrink-0" /> : <ChevronRight size={13} className="text-ink-faint shrink-0" />}
           <ClipboardList size={13} className="text-accent shrink-0" />
-          <span className="text-[11px] font-body font-medium text-ink shrink-0">
+          <span className="text-[0.75rem] font-body font-medium text-ink shrink-0">
             {approved ? '已批准的计划' : '计划待审查'}
           </span>
           {!open && (
-            <span className="text-[10px] text-ink-faint truncate">
+            <span className="text-[0.75rem] text-ink-faint truncate">
               {plan.split('\n')[0].replace(/^#+\s*/, '')}
             </span>
           )}
@@ -208,9 +208,9 @@ function PlanBlock({ plan, signature = normalizePlanText(plan), approved = true,
         </button>
       </div>
       {open && (
-        // MarkdownRenderer 顶层自带 text-[15px] 基准(标题用 em 相对字号),这里是输入框
+        // MarkdownRenderer 顶层自带 text-[0.9375rem] 基准(标题用 em 相对字号),这里是输入框
         // 上方的小面板,用后代选择器把基准压到 12.5px,整套排版等比缩小。
-        <div className="px-3 pb-2.5 max-h-[min(40vh,calc(var(--app-h,100dvh)*0.4))] overflow-y-auto [&_.markdown-content]:text-[12.5px]">
+        <div className="px-3 pb-2.5 max-h-[min(40vh,calc(var(--app-h,100dvh)*0.4))] overflow-y-auto [&_.markdown-content]:text-[0.8125rem]">
           {/* B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):任务清单面板是只读面。 */}
           <GenuiActionProvider value={null}>
             <MarkdownRenderer content={plan} />
@@ -249,7 +249,7 @@ function TodoRow({ todo, streaming = false }) {
   return (
     <div className="flex items-start gap-2 px-3 py-1.5 hover:bg-canvas-deep/40 transition-colors">
       <Icon size={13} className={`${iconCls} shrink-0 mt-0.5`} strokeWidth={status === 'completed' ? 3 : 2} />
-      <span className={`text-[12px] font-body leading-snug ${textCls}`}>{label}</span>
+      <span className={`text-[0.8125rem] font-body leading-snug ${textCls}`}>{label}</span>
     </div>
   );
 }

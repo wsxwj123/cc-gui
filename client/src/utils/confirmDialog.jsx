@@ -40,12 +40,12 @@ function ConfirmModal({ message, detail, danger, confirmText, cancelText, checkb
       >
         {/* 正文可长(如代码块「运行」要把完整命令摊开给用户核对):给上限高度自己滚,
             不撑破弹窗、也不截断内容。 */}
-        <div className="text-[13px] text-ink font-body whitespace-pre-wrap leading-relaxed mb-4 max-h-[40vh] overflow-y-auto">
+        <div className="text-[0.8125rem] text-ink font-body whitespace-pre-wrap leading-relaxed mb-4 max-h-[40vh] overflow-y-auto">
           {message}
           {detail ? `\n${detail}` : null}
         </div>
         {checkbox && (
-          <label className="flex items-start gap-2 mb-4 cursor-pointer text-[12px] text-ink-soft font-body select-none">
+          <label className="flex items-start gap-2 mb-4 cursor-pointer text-[0.8125rem] text-ink-soft font-body select-none">
             <input
               type="checkbox"
               checked={checked}
@@ -62,7 +62,7 @@ function ConfirmModal({ message, detail, danger, confirmText, cancelText, checkb
             autoFocus={danger}
             data-testid={testId ? `${testId}-cancel` : undefined}
             onClick={() => resolve(false)}
-            className="px-3 py-1.5 rounded-md text-[12px] text-ink-muted hover:bg-canvas-warm font-body transition-colors"
+            className="px-3 py-1.5 rounded-md text-[0.8125rem] text-ink-muted hover:bg-canvas-warm font-body transition-colors"
           >
             {cancelText}
           </button>
@@ -70,7 +70,7 @@ function ConfirmModal({ message, detail, danger, confirmText, cancelText, checkb
             autoFocus={!danger}
             data-testid={okTestId || (testId ? `${testId}-confirm` : undefined)}
             onClick={() => resolve(true)}
-            className={`px-3 py-1.5 rounded-md text-[12px] font-body transition-colors ${danger ? 'bg-red-600 hover:bg-red-500 text-white' : 'bg-accent hover:bg-accent/90 text-on-accent'}`}
+            className={`px-3 py-1.5 rounded-md text-[0.8125rem] font-body transition-colors ${danger ? 'bg-red-600 hover:bg-red-500 text-white' : 'bg-accent hover:bg-accent/90 text-on-accent'}`}
           >
             {confirmText}
           </button>

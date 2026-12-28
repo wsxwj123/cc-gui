@@ -41,11 +41,11 @@ const readPref = (key, allow, fallback) => {
 };
 const writePref = (key, v) => { try { localStorage.setItem(key, v); } catch { /* 隐私模式 / 配额满:偏好丢了不影响功能 */ } };
 
-const TAB_BTN = 'px-2 py-0.5 rounded text-[11px] font-body transition-colors';
+const TAB_BTN = 'px-2 py-0.5 rounded text-[0.75rem] font-body transition-colors';
 const TAB_ON = `${TAB_BTN} bg-accent text-on-accent`;
 const TAB_OFF = `${TAB_BTN} text-ink-muted hover:text-ink hover:bg-canvas-deep`;
 /** 范围切换:选中态实心、未选中态描边(比字号加粗更省横向空间,375px 下三个也放得下)。 */
-const RANGE_BTN = 'px-2 py-0.5 rounded text-[11px] font-body transition-colors';
+const RANGE_BTN = 'px-2 py-0.5 rounded text-[0.75rem] font-body transition-colors';
 const RANGE_ON = `${RANGE_BTN} bg-accent text-on-accent`;
 const RANGE_OFF = `${RANGE_BTN} text-ink-muted border border-canvas-deep hover:text-ink hover:bg-canvas-deep`;
 
@@ -513,7 +513,7 @@ export const HomeUsage = React.memo(function HomeUsage() {
           ))}
           {/* meta.stale:磁盘回放的旧值,服务端正在核对;如实说明,不把旧数当新数(与用量面板同一句)。 */}
           {stale && (
-            <span data-testid="home-usage-stale" className="ml-1 text-[10px] text-ink-ghost font-body hidden sm:inline"
+            <span data-testid="home-usage-stale" className="ml-1 text-[0.75rem] text-ink-ghost font-body hidden sm:inline"
               title="先显示本机缓存的统计,服务端正在核对期间是否有新写入;核对完成后自动刷新。">统计中，数据可能略旧</span>
           )}
         </div>
@@ -524,32 +524,32 @@ export const HomeUsage = React.memo(function HomeUsage() {
             {Array.from({ length: 8 }, (_, i) => <div key={i} className="h-[52px] rounded-lg bg-canvas-warm border border-canvas-deep animate-pulse" />)}
           </div>
           <div className="h-[104px] mt-3 rounded-lg bg-canvas-warm/60 animate-pulse" />
-          {slow && <div className="mt-2 text-[11px] text-ink-faint font-body">正在统计全部会话…</div>}
+          {slow && <div className="mt-2 text-[0.75rem] text-ink-faint font-body">正在统计全部会话…</div>}
         </div>
       )}
       {status === 'error' && (
-        <div data-testid="home-usage-error" className="w-full flex items-center gap-2 text-[12px] text-ink-muted font-body">
+        <div data-testid="home-usage-error" className="w-full flex items-center gap-2 text-[0.8125rem] text-ink-muted font-body">
           <span>无法加载用量数据</span>
           <button type="button" data-testid="home-usage-retry" onClick={() => fetchStats(false)}
-            className="px-2 py-0.5 rounded border border-canvas-deep hover:bg-canvas-deep text-[11px] text-ink">重试</button>
+            className="px-2 py-0.5 rounded border border-canvas-deep hover:bg-canvas-deep text-[0.75rem] text-ink">重试</button>
         </div>
       )}
       {ready && empty && (
-        <div data-testid="home-usage-empty" className="w-full py-6 text-center text-[12px] text-ink-faint font-body">还没有用量记录</div>
+        <div data-testid="home-usage-empty" className="w-full py-6 text-center text-[0.8125rem] text-ink-faint font-body">还没有用量记录</div>
       )}
       {ready && !empty && tab === 'overview' && (
         <>
           <div data-testid="home-usage-cards" data-cols={cols} className={`grid gap-2 w-full ${gridCols}`}>
             {cards.map((c) => (
               <div key={c.key} data-testid={`home-usage-card-${c.key}`} data-value={c.value} className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 min-w-0">
-                <div className="text-[10px] text-ink-faint font-body mb-0.5">{c.label}</div>
+                <div className="text-[0.75rem] text-ink-faint font-body mb-0.5">{c.label}</div>
                 <div className="text-lg font-mono font-medium text-ink truncate" title={c.text}>{c.text}</div>
               </div>
             ))}
           </div>
           <div ref={heatRef} data-testid="home-usage-heatmap" data-weeks={weeks} className="relative w-full mt-3">
             <div className="flex items-start justify-center gap-1">
-              <div style={LABEL_STYLE} className="shrink-0 text-[9px] leading-[11px] text-ink-faint font-body text-right select-none" aria-hidden="true">
+              <div style={LABEL_STYLE} className="shrink-0 text-[0.6875rem] leading-[11px] text-ink-faint font-body text-right select-none" aria-hidden="true">
                 {ROW_LABELS.map((l, i) => <span key={i}>{l}</span>)}
               </div>
               <div ref={gridRef} style={GRID_STYLE} className="shrink-0">{cellNodes}</div>
@@ -568,7 +568,7 @@ export const HomeUsage = React.memo(function HomeUsage() {
             )}
             {tipCell && (
               <div ref={tipRef} role="tooltip" data-testid="home-usage-tip"
-                className="glass-popover absolute z-30 px-2 py-1 text-[11px] font-mono text-ink whitespace-nowrap pointer-events-none"
+                className="glass-popover absolute z-30 px-2 py-1 text-[0.75rem] font-mono text-ink whitespace-nowrap pointer-events-none"
                 style={{ left: tipPos ? tipPos.left : 0, top: tipPos ? tipPos.top : 0, visibility: tipPos ? 'visible' : 'hidden' }}>
                 {tipText(tipCell)}
               </div>
@@ -580,7 +580,7 @@ export const HomeUsage = React.memo(function HomeUsage() {
         <div className="w-full">
           <div ref={chartWrapRef} data-testid="home-usage-chart" className="relative w-full" data-days={chartData.days.length}>
             {chartData.days.length === 0 ? (
-              <div className="py-8 text-center text-[12px] text-ink-faint font-body">这些天的用量没有模型明细</div>
+              <div className="py-8 text-center text-[0.8125rem] text-ink-faint font-body">这些天的用量没有模型明细</div>
             ) : (
               <>
                 <div className="relative w-full" style={{ height: chartH }}>
@@ -589,7 +589,7 @@ export const HomeUsage = React.memo(function HomeUsage() {
                     <div
                       key={t.value}
                       data-testid="home-usage-chart-ytick"
-                      className="absolute text-[9px] leading-none text-ink-faint font-body text-right select-none pointer-events-none"
+                      className="absolute text-[0.6875rem] leading-none text-ink-faint font-body text-right select-none pointer-events-none"
                       style={{ left: 0, width: PAD_LEFT - 6, top: PAD_TOP + plotH - (t.value / (yt[yt.length - 1].value || 1)) * plotH - 4 }}
                     >{t.text}</div>
                   ))}
@@ -600,7 +600,7 @@ export const HomeUsage = React.memo(function HomeUsage() {
                       绝对定位 + translateX(-50%) 时 WebKit 对每个文本块各自取整,相邻间隔实测会差 1–3px
                       (C5b 的"标签等距"抓到过三次)。两端各溢出约半个标签宽:父级 overflow 不裁、不产生横滚。 */}
                   <div
-                    className="absolute flex items-start justify-between text-[9px] leading-none text-ink-faint font-body select-none pointer-events-none"
+                    className="absolute flex items-start justify-between text-[0.6875rem] leading-none text-ink-faint font-body select-none pointer-events-none"
                     style={{ left: PAD_LEFT, width: Math.max(0, plotW), top: chartH - PAD_BOTTOM + 4 }}
                   >
                     {xt.map((i) => (
@@ -612,7 +612,7 @@ export const HomeUsage = React.memo(function HomeUsage() {
                 </div>
                 {ctipDay && (
                   <div ref={ctipRef} role="tooltip" data-testid="home-usage-chart-tip"
-                    className="glass-popover absolute z-30 px-2 py-1 text-[11px] font-mono text-ink whitespace-nowrap pointer-events-none"
+                    className="glass-popover absolute z-30 px-2 py-1 text-[0.75rem] font-mono text-ink whitespace-nowrap pointer-events-none"
                     style={{ left: ctipPos ? ctipPos.left : 0, top: ctipPos ? ctipPos.top : 0, visibility: ctipPos ? 'visible' : 'hidden' }}>
                     <div className="text-ink-soft">{chartTipData.day} · {chartTipData.total}</div>
                     {chartTipData.rows.map((r) => (
@@ -636,20 +636,20 @@ export const HomeUsage = React.memo(function HomeUsage() {
                     title={`${m.model} · ${abbrevTokens(m.input)} in · ${abbrevTokens(m.output)} out · ${m.share.toFixed(1)}% · ${cost.subscription ? '订阅内' : cost.usd != null ? formatCost(displayUsd(cost.usd, cost.currency)) + (cost.partial ? ' *' : '') : '无定价数据'}`}>
                     <span className={`inline-block w-2.5 h-2.5 rounded-[2px] shrink-0 ${m.shade}`} style={{ opacity: m.opacity }} aria-hidden="true" />
                     <span data-testid="home-usage-legend-name" title={m.model}
-                      className="flex-1 min-w-0 truncate text-[11px] font-body text-ink">{m.name}</span>
-                    <span className="shrink-0 text-[10px] font-mono text-ink-faint whitespace-nowrap">
+                      className="flex-1 min-w-0 truncate text-[0.75rem] font-body text-ink">{m.name}</span>
+                    <span className="shrink-0 text-[0.75rem] font-mono text-ink-faint whitespace-nowrap">
                       {abbrevTokens(m.input)} in · {abbrevTokens(m.output)} out
                     </span>
-                    <span className="shrink-0 w-10 text-right text-[10px] font-mono text-ink-muted">{m.share.toFixed(1)}%</span>
+                    <span className="shrink-0 w-10 text-right text-[0.75rem] font-mono text-ink-muted">{m.share.toFixed(1)}%</span>
                     {cost.subscription ? (
-                      <span className="hidden sm:inline shrink-0 w-14 text-right text-[10px] font-body text-ink-faint" title="按订阅或套餐计费，不按 token 计价">订阅内</span>
+                      <span className="hidden sm:inline shrink-0 w-14 text-right text-[0.75rem] font-body text-ink-faint" title="按订阅或套餐计费，不按 token 计价">订阅内</span>
                     ) : cost.usd != null ? (
-                      <span className="hidden sm:inline shrink-0 w-14 text-right text-[10px] font-mono text-accent"
+                      <span className="hidden sm:inline shrink-0 w-14 text-right text-[0.75rem] font-mono text-accent"
                         title={cost.partial ? '该行含无法定价的部分（如缺 TTL 分配的写量 / 时段未知的调用），显示的是已知小计' : undefined}>
                         {formatCost(displayUsd(cost.usd, cost.currency))}{cost.partial ? ' *' : ''}
                       </span>
                     ) : (
-                      <span className="hidden sm:inline shrink-0 w-14 text-right text-[10px] font-mono text-ink-ghost" title="无定价数据">—</span>
+                      <span className="hidden sm:inline shrink-0 w-14 text-right text-[0.75rem] font-mono text-ink-ghost" title="无定价数据">—</span>
                     )}
                   </div>
                 );
@@ -659,7 +659,7 @@ export const HomeUsage = React.memo(function HomeUsage() {
                   type="button"
                   data-testid="home-usage-legend-more"
                   onClick={() => setLegendOpen((v) => !v)}
-                  className="mt-1 px-2 py-0.5 rounded text-[11px] font-body text-ink-muted border border-canvas-deep hover:text-ink hover:bg-canvas-deep"
+                  className="mt-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-ink-muted border border-canvas-deep hover:text-ink hover:bg-canvas-deep"
                 >{legendOpen ? '收起' : `显示其余 ${hiddenLegend} 个`}</button>
               )}
             </div>

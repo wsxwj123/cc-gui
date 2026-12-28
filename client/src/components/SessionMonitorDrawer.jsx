@@ -109,7 +109,7 @@ function BgCommandRow({ task, now }) {
     <div className="rounded-md border border-canvas-deep/70 bg-canvas-warm/60 px-2.5 py-1.5 space-y-1.5">
       <div className="flex items-center justify-between gap-2 min-w-0">
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-[10.5px] font-mono min-w-0">
+          <div className="flex items-center gap-1.5 text-[0.75rem] font-mono min-w-0">
             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isTerminal ? 'bg-ink-ghost' : isIdle ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'}`} />
             <span className="shrink-0 font-medium text-ink">{isTerminal ? '已停' : isIdle ? '空闲' : '后台'}</span>
             <span className="truncate text-ink-soft min-w-0 flex-1" title={task.command || task.description}>
@@ -117,14 +117,14 @@ function BgCommandRow({ task, now }) {
             </span>
             <span className="text-ink-faint shrink-0">{formatElapsed(elapsed)}</span>
           </div>
-          {stopNote && <div className="text-[10px] text-amber-700 mt-0.5">{stopNote}</div>}
+          {stopNote && <div className="text-[0.75rem] text-amber-700 mt-0.5">{stopNote}</div>}
         </div>
         <div className="flex items-center gap-1 shrink-0">
           {task.outputPath && (
             <button
               type="button"
               onClick={() => setLogOpen((v) => !v)}
-              className="h-6 px-2 rounded border border-canvas-deep text-[10px] font-body text-ink-muted hover:text-ink hover:bg-canvas transition-colors flex items-center gap-1"
+              className="h-6 px-2 rounded border border-canvas-deep text-[0.75rem] font-body text-ink-muted hover:text-ink hover:bg-canvas transition-colors flex items-center gap-1"
               title="展开/收起命令输出日志"
             >
               <Terminal size={10} className="shrink-0" />
@@ -136,7 +136,7 @@ function BgCommandRow({ task, now }) {
               type="button"
               onClick={handleKill}
               disabled={stopping}
-              className="h-6 px-2 rounded border border-red-300/70 bg-red-500/10 text-[10px] font-body text-red-600 hover:bg-red-500/20 disabled:opacity-40 transition-colors flex items-center gap-1"
+              className="h-6 px-2 rounded border border-red-300/70 bg-red-500/10 text-[0.75rem] font-body text-red-600 hover:bg-red-500/20 disabled:opacity-40 transition-colors flex items-center gap-1"
               title="终止此后台命令进程"
             >
               {stopping ? <Loader2 size={10} className="animate-spin" /> : <Square size={9} />}
@@ -148,7 +148,7 @@ function BgCommandRow({ task, now }) {
       {logOpen && (
         <pre
           ref={preRef}
-          className="max-h-36 overflow-auto rounded border border-canvas-deep/60 bg-canvas px-2 py-1.5 text-[10px] font-mono text-ink-soft whitespace-pre-wrap break-all leading-relaxed"
+          className="max-h-36 overflow-auto rounded border border-canvas-deep/60 bg-canvas px-2 py-1.5 text-[0.75rem] font-mono text-ink-soft whitespace-pre-wrap break-all leading-relaxed"
         >
           {logText || '（暂无输出或等待写入…）'}
         </pre>
@@ -226,7 +226,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({ o
       className="mb-2 rounded-lg border border-accent/40 bg-canvas shadow-popover overflow-hidden animate-fade-in"
     >
       <div className="px-3 py-1.5 border-b border-canvas-deep/70 bg-canvas-warm/70 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 min-w-0 text-[11px] font-medium text-ink font-body">
+        <div className="flex items-center gap-1.5 min-w-0 text-[0.75rem] font-medium text-ink font-body">
           <Activity size={12} className="text-accent shrink-0" />
           <span className="truncate">当前会话监控（绑定子代理与后台命令）</span>
         </div>
@@ -234,7 +234,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({ o
           <button
             type="button"
             onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-panel', { detail: { id: 'monitor' } }))}
-            className="text-[10px] text-ink-muted hover:text-accent transition-colors flex items-center gap-0.5 font-body"
+            className="text-[0.75rem] text-ink-muted hover:text-accent transition-colors flex items-center gap-0.5 font-body"
             title="打开右侧全局监控面板"
           >
             <span>全局监控</span>
@@ -254,14 +254,14 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({ o
 
       <div className="p-2.5 space-y-2 max-h-60 overflow-y-auto">
         {sessionAgents.length === 0 && sessionBgTasks.length === 0 ? (
-          <div className="py-3 text-center text-[11px] text-ink-faint font-body">
+          <div className="py-3 text-center text-[0.75rem] text-ink-faint font-body">
             当前会话暂无绑定的子代理或后台命令
           </div>
         ) : (
           <>
             {sessionAgents.length > 0 && (
               <div className="space-y-1.5">
-                <div className="text-[10px] font-medium text-ink-faint uppercase tracking-wider px-0.5">
+                <div className="text-[0.75rem] font-medium text-ink-faint uppercase tracking-wider px-0.5">
                   绑定子代理 ({sessionAgents.length})
                 </div>
                 {sessionAgents.map((agent) => {
@@ -277,14 +277,14 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({ o
                       className="rounded-md border border-canvas-deep/70 bg-canvas-warm/60 px-2.5 py-1.5 flex items-center justify-between gap-2 min-w-0"
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 flex-wrap text-[10.5px] font-mono">
+                        <div className="flex items-center gap-1.5 flex-wrap text-[0.75rem] font-mono">
                           <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${st.dot}`} />
                           <span className={`font-medium ${st.tone}`}>{st.text}</span>
                           <span className="font-body font-medium text-ink truncate max-w-[160px]" title={displayName}>{displayName}</span>
                           <span className="text-ink-faint">{formatElapsed(elapsed)}</span>
                           {rate && <span className="text-ink-muted">{rate}</span>}
                         </div>
-                        <div className="text-[10px] text-ink-muted truncate mt-0.5" title={summary}>
+                        <div className="text-[0.75rem] text-ink-muted truncate mt-0.5" title={summary}>
                           {summary}
                         </div>
                       </div>
@@ -292,7 +292,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({ o
                         <button
                           type="button"
                           onClick={() => handleOpenAgentDetail(agent.id)}
-                          className="h-6 px-2 rounded border border-canvas-deep text-[10px] font-body text-ink-muted hover:text-ink hover:bg-canvas transition-colors"
+                          className="h-6 px-2 rounded border border-canvas-deep text-[0.75rem] font-body text-ink-muted hover:text-ink hover:bg-canvas transition-colors"
                           title="展开子代理会话视图"
                         >
                           详情
@@ -302,7 +302,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({ o
                             type="button"
                             onClick={() => handleStopAgent(agent.id)}
                             disabled={stoppingAgentId === agent.id}
-                            className="h-6 px-2 rounded border border-red-300/70 bg-red-500/10 text-[10px] font-body text-red-600 hover:bg-red-500/20 disabled:opacity-40 transition-colors"
+                            className="h-6 px-2 rounded border border-red-300/70 bg-red-500/10 text-[0.75rem] font-body text-red-600 hover:bg-red-500/20 disabled:opacity-40 transition-colors"
                             title="中断该子代理"
                           >
                             {stoppingAgentId === agent.id ? '…' : '停'}
@@ -317,7 +317,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({ o
 
             {sessionBgTasks.length > 0 && (
               <div className="space-y-1.5">
-                <div className="text-[10px] font-medium text-ink-faint uppercase tracking-wider px-0.5">
+                <div className="text-[0.75rem] font-medium text-ink-faint uppercase tracking-wider px-0.5">
                   后台命令行 ({sessionBgTasks.length})
                 </div>
                 {sessionBgTasks.map((task) => (

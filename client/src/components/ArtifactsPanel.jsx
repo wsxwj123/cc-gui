@@ -397,7 +397,7 @@ function CodeLinesView({ code }) {
   const gutterChars = Math.max(2, String(lineCount).length);
 
   return (
-    <div className="flex min-w-0 rounded-md border border-canvas-deep bg-canvas-warm/50 font-mono text-[12px] leading-[1.6] overflow-x-auto">
+    <div className="flex min-w-0 rounded-md border border-canvas-deep bg-canvas-warm/50 font-mono text-[0.8125rem] leading-[1.6] overflow-x-auto">
       <pre
         aria-hidden="true"
         style={{ minWidth: `${gutterChars + 1.5}ch` }}
@@ -1679,7 +1679,7 @@ export function ArtifactsPanel() {
             onClick={() => handleJumpToc(item.id)}
             style={{ paddingLeft: `${8 + indentPx}px` }}
             title={item.text}
-            className={`w-full text-left pr-2 py-1 rounded text-[11px] font-body truncate transition-colors block ${
+            className={`w-full text-left pr-2 py-1 rounded text-[0.75rem] font-body truncate transition-colors block ${
               active
                 ? 'bg-accent-subtle text-accent font-medium'
                 : 'text-ink-muted hover:text-ink hover:bg-canvas-warm'
@@ -1706,7 +1706,7 @@ export function ArtifactsPanel() {
           <div className="text-xs font-medium text-ink-soft font-body">
             {isLocked ? '当前锁定项目暂无活跃会话' : '当前没有活跃会话'}
           </div>
-          <p className="text-[11px] text-ink-faint font-body leading-relaxed">
+          <p className="text-[0.75rem] text-ink-faint font-body leading-relaxed">
             选择一个会话后，可在此集中浏览本会话产出的文档、实施计划、HTML/SVG/Mermaid/React 交互预览与历史版本。
           </p>
         </div>
@@ -1745,7 +1745,7 @@ export function ArtifactsPanel() {
                   setLocalPreview(null);
                   setActiveFilter(tab.id);
                 }}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-body transition-colors whitespace-nowrap ${
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] font-body transition-colors whitespace-nowrap ${
                   active
                     ? 'bg-accent-subtle text-accent font-medium'
                     : 'text-ink-muted hover:text-ink hover:bg-canvas-warm'
@@ -1762,7 +1762,7 @@ export function ArtifactsPanel() {
             data-testid="artifacts-open-local-preview-btn"
             onClick={() => setLocalPickerOpen((v) => !v)}
             title="打开本地文件预览（.docx / .xlsx / 音视频）"
-            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-body transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] font-body transition-colors whitespace-nowrap ${
               localPickerOpen || localPreview
                 ? 'bg-accent-subtle text-accent font-medium'
                 : 'text-ink-muted hover:text-ink hover:bg-canvas-warm'
@@ -1805,13 +1805,13 @@ export function ArtifactsPanel() {
                 }
               }}
               placeholder="输入本地文件路径（.docx / .xlsx / 音视频，Enter 预览）"
-              className="flex-1 min-w-[140px] px-2 py-1 rounded border border-canvas-deep bg-canvas text-[11.5px] font-mono text-ink focus:outline-none focus:border-accent"
+              className="flex-1 min-w-[140px] px-2 py-1 rounded border border-canvas-deep bg-canvas text-[0.75rem] font-mono text-ink focus:outline-none focus:border-accent"
             />
             <button
               type="button"
               onClick={submitLocalPreviewInput}
               disabled={!localPathInput.trim()}
-              className="px-2 py-1 rounded text-[11px] font-body bg-accent text-white disabled:opacity-40 hover:opacity-90 shrink-0"
+              className="px-2 py-1 rounded text-[0.75rem] font-body bg-accent text-white disabled:opacity-40 hover:opacity-90 shrink-0"
             >
               预览
             </button>
@@ -1825,7 +1825,7 @@ export function ArtifactsPanel() {
             </button>
           </div>
           {localQuickFiles.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1 text-[10.5px]">
+            <div className="flex flex-wrap items-center gap-1 text-[0.75rem]">
               <span className="text-ink-soft font-body">工作区文件：</span>
               {localQuickFiles.map((entry) => (
                 <button
@@ -1853,19 +1853,19 @@ export function ArtifactsPanel() {
               <button
                 type="button"
                 onClick={() => setLocalPreview(null)}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-body text-ink-soft hover:text-ink hover:bg-canvas border border-canvas-deep shrink-0"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-ink-soft hover:text-ink hover:bg-canvas border border-canvas-deep shrink-0"
               >
                 <ArrowLeft size={11} />
                 <span>返回制品列表</span>
               </button>
-              <span className="text-[11.5px] font-mono text-ink truncate" title={localPreview.path}>
+              <span className="text-[0.75rem] font-mono text-ink truncate" title={localPreview.path}>
                 {localPreview.name}
               </span>
             </div>
             <button
               type="button"
               onClick={() => handleOpenLocalDefaultApp(localPreview.path)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-body text-ink border border-canvas-deep bg-canvas hover:bg-canvas-deep shrink-0"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-ink border border-canvas-deep bg-canvas hover:bg-canvas-deep shrink-0"
               title="用系统默认应用打开"
             >
               <ExternalLink size={11} />
@@ -1874,7 +1874,7 @@ export function ArtifactsPanel() {
           </div>
           <Suspense
             fallback={(
-              <div className="flex-1 flex items-center justify-center gap-2 p-6 text-[12px] text-ink-soft font-body">
+              <div className="flex-1 flex items-center justify-center gap-2 p-6 text-[0.8125rem] text-ink-soft font-body">
                 <Loader2 size={14} className="animate-spin" />
                 <span>正在加载预览模块…</span>
               </div>
@@ -1892,7 +1892,7 @@ export function ArtifactsPanel() {
       ) : (
       <>
       {listTruncated && (
-        <div className="shrink-0 px-3 py-1 text-[10.5px] font-body text-warning bg-warning/10 border-b border-canvas-deep">
+        <div className="shrink-0 px-3 py-1 text-[0.75rem] font-body text-warning bg-warning/10 border-b border-canvas-deep">
           当前会话制品数量较多，已按最近更新时间优先展示（最多 200 条）。
         </div>
       )}
@@ -1904,7 +1904,7 @@ export function ArtifactsPanel() {
           <button
             type="button"
             onClick={handleManualRefresh}
-            className="px-2.5 py-1 rounded text-[11px] font-body text-accent hover:bg-accent-subtle transition-colors"
+            className="px-2.5 py-1 rounded text-[0.75rem] font-body text-accent hover:bg-accent-subtle transition-colors"
           >
             重试加载
           </button>
@@ -1967,15 +1967,15 @@ export function ArtifactsPanel() {
                   />
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between gap-1.5 min-w-0">
-                      <span className="text-[11.5px] font-medium font-body truncate" title={item.title}>
+                      <span className="text-[0.75rem] font-medium font-body truncate" title={item.title}>
                         {item.title}
                       </span>
-                      <span className="shrink-0 text-[10px] font-mono px-1 py-px rounded bg-canvas-deep/60 text-ink-muted">
+                      <span className="shrink-0 text-[0.75rem] font-mono px-1 py-px rounded bg-canvas-deep/60 text-ink-muted">
                         {item.streaming ? '流式中' : `v${item.latestVersion || 1}`}
                       </span>
                     </div>
                     {item.subtitle && (
-                      <div className="text-[10px] font-mono text-ink-faint truncate mt-0.5" title={item.filePath || item.subtitle}>
+                      <div className="text-[0.75rem] font-mono text-ink-faint truncate mt-0.5" title={item.filePath || item.subtitle}>
                         {item.subtitle}
                       </div>
                     )}
@@ -2021,7 +2021,7 @@ export function ArtifactsPanel() {
                         aria-label="选择制品版本"
                         value={effectiveVersionNum || 1}
                         onChange={handleVersionChange}
-                        className="h-6 px-1.5 rounded border border-canvas-deep bg-canvas text-[11px] font-mono text-ink-soft focus:outline-none focus:border-accent shrink-0"
+                        className="h-6 px-1.5 rounded border border-canvas-deep bg-canvas text-[0.75rem] font-mono text-ink-soft focus:outline-none focus:border-accent shrink-0"
                       >
                         {activeVersions.map((v) => {
                           const opLabel = OP_LABELS[v.op] || v.op || '';
@@ -2042,7 +2042,7 @@ export function ArtifactsPanel() {
                     {activeArtifact.versionsTruncated && (
                       <span
                         title="单个制品仅保留最新 100 个版本"
-                        className="text-[10px] font-body px-1.5 py-0.5 rounded bg-canvas-deep/60 text-ink-muted shrink-0"
+                        className="text-[0.75rem] font-body px-1.5 py-0.5 rounded bg-canvas-deep/60 text-ink-muted shrink-0"
                       >
                         仅保留最新 100 版
                       </span>
@@ -2056,7 +2056,7 @@ export function ArtifactsPanel() {
                       data-testid="artifact-mode-preview"
                       disabled={!previewAllowed}
                       onClick={() => handleSwitchMode('preview')}
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-body transition-colors disabled:opacity-40 ${
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body transition-colors disabled:opacity-40 ${
                         viewMode === 'preview'
                           ? 'bg-accent-subtle text-accent font-medium'
                           : 'text-ink-muted hover:text-ink'
@@ -2069,7 +2069,7 @@ export function ArtifactsPanel() {
                       type="button"
                       data-testid="artifact-mode-code"
                       onClick={() => handleSwitchMode('code')}
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-body transition-colors ${
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body transition-colors ${
                         viewMode === 'code'
                           ? 'bg-accent-subtle text-accent font-medium'
                           : 'text-ink-muted hover:text-ink'
@@ -2083,7 +2083,7 @@ export function ArtifactsPanel() {
                       data-testid="artifact-mode-diff"
                       disabled={!diffAllowed}
                       onClick={() => handleSwitchMode('diff')}
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-body transition-colors disabled:opacity-40 ${
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body transition-colors disabled:opacity-40 ${
                         viewMode === 'diff'
                           ? 'bg-accent-subtle text-accent font-medium'
                           : 'text-ink-muted hover:text-ink'
@@ -2103,7 +2103,7 @@ export function ArtifactsPanel() {
                       data-testid="artifact-action-copy"
                       onClick={handleCopy}
                       title="复制当前版本内容"
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
                     >
                       {copied ? <Check size={11} className="text-success" /> : <Copy size={11} />}
                       <span>{copied ? '已复制' : '复制'}</span>
@@ -2115,7 +2115,7 @@ export function ArtifactsPanel() {
                       disabled={exporting || (!displayContent && !versionDetail?.diffFromPrev)}
                       onClick={handleExport}
                       title="导出保存当前版本"
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors disabled:opacity-40"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors disabled:opacity-40"
                     >
                       {exporting ? <Loader2 size={11} className="animate-spin" /> : <Download size={11} />}
                       <span>导出</span>
@@ -2128,7 +2128,7 @@ export function ArtifactsPanel() {
                           data-testid="artifact-action-reveal"
                           onClick={handleRevealFile}
                           title="在系统文件管理器中定位"
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
                         >
                           <FolderOpen size={11} />
                           <span>定位文件</span>
@@ -2138,7 +2138,7 @@ export function ArtifactsPanel() {
                           data-testid="artifact-action-open-external"
                           onClick={handleOpenExternal}
                           title="用系统默认应用打开"
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
                         >
                           <ExternalLink size={11} />
                           <span>外部打开</span>
@@ -2149,7 +2149,7 @@ export function ArtifactsPanel() {
                             data-testid="artifact-action-open-files"
                             onClick={handleOpenInFiles}
                             title="在文件树面板中查看"
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
                           >
                             <FolderTree size={11} />
                             <span>文件树</span>
@@ -2164,7 +2164,7 @@ export function ArtifactsPanel() {
                         data-testid="artifact-action-jump-turn"
                         onClick={handleJumpToTurn}
                         title={jumpTurnIndex > 0 ? `定位回第 ${jumpTurnIndex} 轮对话` : '定位回产生该版本的对话回合'}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10.5px] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep transition-colors"
                       >
                         <CornerLeftUp size={11} />
                         <span>定位回合</span>
@@ -2173,7 +2173,7 @@ export function ArtifactsPanel() {
                   </div>
 
                   {/* 元信息角标（字节数 / 子代理来源） */}
-                  <div className="flex items-center gap-1.5 text-[10px] font-mono text-ink-faint shrink-0">
+                  <div className="flex items-center gap-1.5 text-[0.75rem] font-mono text-ink-faint shrink-0">
                     {activeVersionMeta?.subagent && (
                       <span className="px-1 py-px rounded bg-canvas-deep/60 text-ink-muted">
                         子代理
@@ -2190,7 +2190,7 @@ export function ArtifactsPanel() {
               {effectiveSnapshotQuality === 'reconstructed' && (
                 <div
                   data-testid="artifact-reconstructed-notice"
-                  className="shrink-0 flex items-start gap-2 px-3 py-1.5 bg-warning/10 border-b border-warning/30 text-[11px] font-body text-warning"
+                  className="shrink-0 flex items-start gap-2 px-3 py-1.5 bg-warning/10 border-b border-warning/30 text-[0.75rem] font-body text-warning"
                 >
                   <AlertTriangle size={12} className="mt-0.5 shrink-0" />
                   <span>
@@ -2200,7 +2200,7 @@ export function ArtifactsPanel() {
               )}
 
               {(versionDetail?.oversized || versionDetail?.truncated) && (
-                <div className="shrink-0 flex items-start gap-2 px-3 py-1.5 bg-canvas-warm border-b border-canvas-deep text-[11px] font-body text-ink-muted">
+                <div className="shrink-0 flex items-start gap-2 px-3 py-1.5 bg-canvas-warm border-b border-canvas-deep text-[0.75rem] font-body text-ink-muted">
                   <AlertTriangle size={12} className="mt-0.5 shrink-0 text-warning" />
                   <span>
                     该版本正文超过 512 KiB 安全展示上限，已按有界长度截断显示。
@@ -2210,7 +2210,7 @@ export function ArtifactsPanel() {
               )}
 
               {activeArtifact.streaming && (
-                <div className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 bg-canvas-warm border-b border-canvas-deep text-[11px] font-body text-ink-muted">
+                <div className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 bg-canvas-warm border-b border-canvas-deep text-[0.75rem] font-body text-ink-muted">
                   <Loader2 size={11} className="animate-spin text-accent shrink-0" />
                   <span>代码块正在流式输出中，当前以只读源码呈现，闭合后自动开放预览。</span>
                 </div>
@@ -2218,7 +2218,7 @@ export function ArtifactsPanel() {
 
               {/* 对比态子栏：选择基线版本 */}
               {viewMode === 'diff' && activeVersions.length >= 2 && (
-                <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm/30 text-[11px] font-body">
+                <div className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm/30 text-[0.75rem] font-body">
                   <div className="flex items-center gap-1.5">
                     <span className="text-ink-muted">基线版本：</span>
                     <select
@@ -2229,7 +2229,7 @@ export function ArtifactsPanel() {
                         const v = Number(e.target.value);
                         if (Number.isInteger(v) && v >= 1) setDiffBaseVersion(v);
                       }}
-                      className="h-6 px-1.5 rounded border border-canvas-deep bg-canvas text-[11px] font-mono text-ink-soft focus:outline-none focus:border-accent"
+                      className="h-6 px-1.5 rounded border border-canvas-deep bg-canvas text-[0.75rem] font-mono text-ink-soft focus:outline-none focus:border-accent"
                     >
                       {activeVersions.map((v) => (
                         <option key={v.version} value={v.version}>
@@ -2242,7 +2242,7 @@ export function ArtifactsPanel() {
                     </span>
                   </div>
                   {diffResult && !diffResult.singleStep && (
-                    <div className="flex items-center gap-1.5 text-[10.5px] font-mono">
+                    <div className="flex items-center gap-1.5 text-[0.75rem] font-mono">
                       {diffResult.additions > 0 && <span className="text-success">+{diffResult.additions}</span>}
                       {diffResult.deletions > 0 && <span className="text-error">-{diffResult.deletions}</span>}
                     </div>
@@ -2260,7 +2260,7 @@ export function ArtifactsPanel() {
                       data-testid="artifact-toc-toggle"
                       aria-expanded={tocOpen}
                       onClick={() => setTocOpen((v) => !v)}
-                      className="w-full flex items-center justify-between gap-2 px-3 py-1.5 text-[11px] font-body text-ink-soft hover:bg-canvas-warm transition-colors"
+                      className="w-full flex items-center justify-between gap-2 px-3 py-1.5 text-[0.75rem] font-body text-ink-soft hover:bg-canvas-warm transition-colors"
                     >
                       <span className="inline-flex items-center gap-1.5">
                         <BookOpen size={12} className="text-accent shrink-0" />
@@ -2286,7 +2286,7 @@ export function ArtifactsPanel() {
                       >
                         <div className="shrink-0 flex items-center justify-between gap-1 px-2 py-1.5 border-b border-canvas-deep/60">
                           {tocOpen && (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-medium font-body text-ink-soft truncate">
+                            <span className="inline-flex items-center gap-1 text-[0.75rem] font-medium font-body text-ink-soft truncate">
                               <BookOpen size={11} className="text-accent shrink-0" />
                               <span>目录大纲</span>
                             </span>
@@ -2339,7 +2339,7 @@ export function ArtifactsPanel() {
                         <button
                           type="button"
                           onClick={handleManualRefresh}
-                          className="px-2.5 py-1 rounded text-[11px] font-body text-accent hover:bg-accent-subtle transition-colors"
+                          className="px-2.5 py-1 rounded text-[0.75rem] font-body text-accent hover:bg-accent-subtle transition-colors"
                         >
                           重试
                         </button>
@@ -2362,7 +2362,7 @@ export function ArtifactsPanel() {
                         ) : diffResult?.diff ? (
                           <>
                             {diffResult.degraded && (
-                              <div className="text-[11px] text-warning font-body px-2 py-1 rounded bg-warning/10 border border-warning/25">
+                              <div className="text-[0.75rem] text-warning font-body px-2 py-1 rounded bg-warning/10 border border-warning/25">
                                 文本行数较多，已采用降级对比视图以保持响应流畅。
                               </div>
                             )}
@@ -2378,7 +2378,7 @@ export function ArtifactsPanel() {
                       </div>
                     ) : isPatchOnly ? (
                       <div className="space-y-2.5">
-                        <div className="rounded-md border border-canvas-deep bg-canvas-warm/50 px-3 py-2 text-[11.5px] font-body text-ink-muted">
+                        <div className="rounded-md border border-canvas-deep bg-canvas-warm/50 px-3 py-2 text-[0.75rem] font-body text-ink-muted">
                           该版本仅保留增量修改记录（无完整全文快照），以下为本步修改差异：
                         </div>
                         {versionDetail?.diffFromPrev ? (
@@ -2402,7 +2402,7 @@ export function ArtifactsPanel() {
                         />
                       </div>
                     ) : activeArtifact.renderKind === 'text' ? (
-                      <pre className="whitespace-pre-wrap break-words font-body text-[13px] leading-relaxed text-ink m-0">
+                      <pre className="whitespace-pre-wrap break-words font-body text-[0.8125rem] leading-relaxed text-ink m-0">
                         {displayContent}
                       </pre>
                     ) : activeArtifact.renderKind === 'svg' ? (

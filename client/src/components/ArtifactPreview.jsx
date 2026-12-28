@@ -126,7 +126,7 @@ function DarkCopyButton({ text }) {
       type="button"
       data-copied={copied ? 'true' : 'false'}
       onClick={async () => { if (await copyText(text)) { clearTimeout(timerRef.current); setCopied(true); timerRef.current = setTimeout(() => setCopied(false), 1500); } }}
-      className="cgui-stable-btn text-[10px] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
+      className="cgui-stable-btn text-[0.75rem] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
     >
       <span className="cgui-stable-slot" aria-hidden="true">
         <span className="w-[10px] h-[10px] shrink-0" />
@@ -173,17 +173,17 @@ export function PreviewErrorBadge({ errors, source }) {
           {/* 头部 shrink-0:标题 + 右上角「发给 AI」,不随列表滚动,小窗也永远可见。
               用 flex 列结构而非 sticky —— webview 下 sticky 在带 transform 容器内失效。 */}
           <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-[#3a342b] shrink-0">
-            <span className="text-[10px] font-mono text-[#9a8e78] truncate">预览运行时报错 · {errors.length} 条</span>
+            <span className="text-[0.75rem] font-mono text-[#9a8e78] truncate">预览运行时报错 · {errors.length} 条</span>
             <button
               onClick={sendToAI}
-              className="shrink-0 px-2 py-0.5 rounded-md bg-[#3a342b] text-[10px] font-mono text-[#e8e2d6] hover:bg-[#453e33] transition-colors"
+              className="shrink-0 px-2 py-0.5 rounded-md bg-[#3a342b] text-[0.75rem] font-mono text-[#e8e2d6] hover:bg-[#453e33] transition-colors"
             >
               发给 AI
             </button>
           </div>
           <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2 space-y-1.5">
             {errors.map((e, i) => (
-              <div key={i} className="text-[11px] font-mono text-[#e8e2d6] break-all leading-snug">
+              <div key={i} className="text-[0.75rem] font-mono text-[#e8e2d6] break-all leading-snug">
                 <span className="text-amber-400/80">[{PREVIEW_ERR_LABEL[e.type] || e.type}]</span> {e.text}
               </div>
             ))}
@@ -195,7 +195,7 @@ export function PreviewErrorBadge({ errors, source }) {
         data-testid="preview-error-badge"
         onClick={() => setOpen((o) => !o)}
         title="预览运行时报错"
-        className="pointer-events-auto flex items-center gap-1 px-2 py-1 rounded-md bg-[#2b2722]/95 border border-amber-500/40 text-[10px] font-mono text-amber-300 shadow-popover hover:bg-[#3a342b] transition-colors"
+        className="pointer-events-auto flex items-center gap-1 px-2 py-1 rounded-md bg-[#2b2722]/95 border border-amber-500/40 text-[0.75rem] font-mono text-amber-300 shadow-popover hover:bg-[#3a342b] transition-colors"
       >
         <AlertTriangle size={11} /> {errors.length}
       </button>
@@ -234,7 +234,7 @@ export function MermaidView({ code }) {
       // 撑高锚容器(内容驱动、卡片跟着长,不会被外层 overflow-hidden 裁)让 calc(100%-2rem)≈142px
       // 足够放下弹层(min-h-[90px])+徽章,替代此前给弹层强撑 min-h 导致向上溢出被裁的回归。
       <div className="relative min-h-[190px]">
-        <div className="flex items-start gap-2 p-4 text-[12px] text-amber-400/90 bg-[#1a1714]">
+        <div className="flex items-start gap-2 p-4 text-[0.8125rem] text-amber-400/90 bg-[#1a1714]">
           <AlertTriangle size={13} className="mt-0.5 shrink-0" />
           <span className="font-mono break-all">Mermaid: {err}</span>
         </div>
@@ -242,7 +242,7 @@ export function MermaidView({ code }) {
       </div>
     );
   }
-  if (!svg) return <div className="p-4 text-[12px] text-[#9a8e78] bg-[#1a1714]">渲染中…</div>;
+  if (!svg) return <div className="p-4 text-[0.8125rem] text-[#9a8e78] bg-[#1a1714]">渲染中…</div>;
   return (
     <div
       className="mermaid-host flex justify-center p-4 bg-[#1a1714] overflow-auto max-h-[520px] [&_svg]:max-w-full"
@@ -281,7 +281,7 @@ export function CollapsibleCode({ code, className = '', collapseAt = 5, header =
             title="收起代码"
             className={theme
               ? 'tc-code-up'
-              : 'absolute top-1.5 right-2 z-10 text-[10px] font-mono text-[#9a8e78] hover:text-[#cabba0] bg-[#2b2722]/90 border border-[#3a342b] rounded px-1.5 py-0.5 transition-colors'}
+              : 'absolute top-1.5 right-2 z-10 text-[0.75rem] font-mono text-[#9a8e78] hover:text-[#cabba0] bg-[#2b2722]/90 border border-[#3a342b] rounded px-1.5 py-0.5 transition-colors'}
           >
             收起 ▴
           </button>
@@ -300,7 +300,7 @@ export function CollapsibleCode({ code, className = '', collapseAt = 5, header =
           onClick={toggle}
           className={theme
             ? 'tc-code-more'
-            : 'w-full text-[11px] font-mono text-[#9a8e78] hover:text-[#cabba0] bg-[#2b2722] border border-[#3a342b] border-t-0 rounded-b-lg py-1 transition-colors'}
+            : 'w-full text-[0.75rem] font-mono text-[#9a8e78] hover:text-[#cabba0] bg-[#2b2722] border border-[#3a342b] border-t-0 rounded-b-lg py-1 transition-colors'}
         >
           {expanded ? '收起' : `展开剩余 ${lines.length - collapseAt} 行 ▾`}
         </button>
@@ -787,11 +787,11 @@ export function JsxSandboxView({
   if (isStreaming) {
     return (
       <div ref={containerRef} className={`relative w-full ${heightCls} flex flex-col bg-[#1a1714]`}>
-        <div className="px-3.5 py-2 text-[11px] font-mono text-[#cabba0] bg-[#2b2722] border-b border-[#3a342b] flex items-center gap-2 shrink-0">
+        <div className="px-3.5 py-2 text-[0.75rem] font-mono text-[#cabba0] bg-[#2b2722] border-b border-[#3a342b] flex items-center gap-2 shrink-0">
           <Loader2 size={12} className="animate-spin shrink-0 text-amber-400" />
           <span>内容流式输出中，代码块闭合后将自动启用离线预览</span>
         </div>
-        <pre className="cgui-dark-select flex-1 min-h-0 p-4 overflow-auto text-[12px] leading-relaxed font-mono text-[#e8e2d6]">
+        <pre className="cgui-dark-select flex-1 min-h-0 p-4 overflow-auto text-[0.8125rem] leading-relaxed font-mono text-[#e8e2d6]">
           <code>{code}</code>
         </pre>
       </div>
@@ -805,7 +805,7 @@ export function JsxSandboxView({
         ref={containerRef}
         className="relative w-full min-h-[160px] flex flex-col items-center justify-center gap-2.5 px-4 py-8 bg-[#1a1714] text-center"
       >
-        <div className="text-[12px] font-body text-[#cabba0]">
+        <div className="text-[0.8125rem] font-body text-[#cabba0]">
           {inView
             ? `已达内联 JSX 并发预览上限（${MAX_INLINE_JSX_INSTANCES} 个），点击按需启动当前预览`
             : '滚动至视口内自动加载离线 JSX 预览'}
@@ -813,7 +813,7 @@ export function JsxSandboxView({
         <button
           type="button"
           onClick={handleManualActivateSlot}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#3a342b] hover:bg-[#4a4237] text-[11px] font-mono text-[#e8e2d6] transition-colors"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#3a342b] hover:bg-[#4a4237] text-[0.75rem] font-mono text-[#e8e2d6] transition-colors"
         >
           <Play size={11} />
           点击启动预览
@@ -830,11 +830,11 @@ export function JsxSandboxView({
           data-testid="jsx-sandbox-error"
           className="max-w-md rounded-lg border border-amber-500/40 bg-[#2b2722] px-4 py-3 text-left space-y-1.5"
         >
-          <div className="flex items-center gap-1.5 text-[12px] font-medium text-amber-300">
+          <div className="flex items-center gap-1.5 text-[0.8125rem] font-medium text-amber-300">
             <Square size={12} className="shrink-0" />
             <span>已中止该 JSX 预览</span>
           </div>
-          <p className="text-[11px] font-mono text-[#cabba0] leading-relaxed">
+          <p className="text-[0.75rem] font-mono text-[#cabba0] leading-relaxed">
             已卸载沙箱并暂停当前代码的自动重跑。检查并修改代码或点击下方按钮手动重试。
           </p>
         </div>
@@ -842,7 +842,7 @@ export function JsxSandboxView({
           <button
             type="button"
             onClick={handleRetryPreview}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#3a342b] hover:bg-[#4a4237] text-[11px] font-mono text-[#e8e2d6] transition-colors"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#3a342b] hover:bg-[#4a4237] text-[0.75rem] font-mono text-[#e8e2d6] transition-colors"
           >
             <RefreshCw size={11} />
             重新尝试
@@ -851,7 +851,7 @@ export function JsxSandboxView({
             <button
               type="button"
               onClick={onRequestCodeMode}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#3a342b] text-[11px] font-mono text-[#cabba0] hover:bg-[#2b2722] transition-colors"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#3a342b] text-[0.75rem] font-mono text-[#cabba0] hover:bg-[#2b2722] transition-colors"
             >
               <Code2 size={11} />
               查看源码
@@ -872,11 +872,11 @@ export function JsxSandboxView({
           data-testid="jsx-sandbox-error"
           className="w-full max-w-lg rounded-lg border border-amber-500/40 bg-[#2b2722] px-4 py-3 space-y-1.5"
         >
-          <div className="flex items-center gap-1.5 text-[12px] font-medium text-amber-300">
+          <div className="flex items-center gap-1.5 text-[0.8125rem] font-medium text-amber-300">
             {isSecurity ? <ShieldAlert size={13} className="shrink-0" /> : <AlertTriangle size={13} className="shrink-0" />}
             <span>{fatalError.title}</span>
           </div>
-          <div className="text-[11px] font-mono text-[#e8e2d6] break-all whitespace-pre-wrap leading-relaxed">
+          <div className="text-[0.75rem] font-mono text-[#e8e2d6] break-all whitespace-pre-wrap leading-relaxed">
             {fatalError.detail}
           </div>
         </div>
@@ -885,7 +885,7 @@ export function JsxSandboxView({
             <button
               type="button"
               onClick={handleRetryPreview}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#3a342b] hover:bg-[#4a4237] text-[11px] font-mono text-[#e8e2d6] transition-colors"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#3a342b] hover:bg-[#4a4237] text-[0.75rem] font-mono text-[#e8e2d6] transition-colors"
             >
               <RefreshCw size={11} />
               重新加载
@@ -895,7 +895,7 @@ export function JsxSandboxView({
             <button
               type="button"
               onClick={onRequestCodeMode}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#3a342b] text-[11px] font-mono text-[#cabba0] hover:bg-[#2b2722] transition-colors"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#3a342b] text-[0.75rem] font-mono text-[#cabba0] hover:bg-[#2b2722] transition-colors"
             >
               <Code2 size={11} />
               切换源码视图
@@ -912,7 +912,7 @@ export function JsxSandboxView({
       {timedOut && (
         <div
           data-testid="jsx-sandbox-error"
-          className="shrink-0 flex items-center justify-between gap-2 px-3 py-2 bg-[#2b2722] border-b border-amber-500/40 text-[11px] font-body text-amber-300"
+          className="shrink-0 flex items-center justify-between gap-2 px-3 py-2 bg-[#2b2722] border-b border-amber-500/40 text-[0.75rem] font-body text-amber-300"
         >
           <div className="flex items-center gap-1.5 min-w-0">
             <AlertTriangle size={12} className="shrink-0" />
@@ -922,7 +922,7 @@ export function JsxSandboxView({
             type="button"
             data-testid="jsx-sandbox-abort-btn"
             onClick={handleAbortPreview}
-            className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white text-[10.5px] font-mono transition-colors"
+            className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white text-[0.75rem] font-mono transition-colors"
           >
             <Square size={10} />
             中止预览
@@ -932,7 +932,7 @@ export function JsxSandboxView({
       {!timedOut && bannerError && (
         <div
           data-testid="jsx-sandbox-error"
-          className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 bg-[#2b2722] border-b border-amber-500/35 text-[11px] font-mono text-amber-300"
+          className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 bg-[#2b2722] border-b border-amber-500/35 text-[0.75rem] font-mono text-amber-300"
         >
           <div className="flex items-center gap-1.5 min-w-0">
             {bannerError.type === 'csp' ? <ShieldAlert size={12} className="shrink-0" /> : <AlertTriangle size={12} className="shrink-0" />}
@@ -944,7 +944,7 @@ export function JsxSandboxView({
       )}
       <div className="relative flex-1 min-h-0 w-full">
         {loading && !sandboxDoc && (
-          <div className="w-full h-full flex items-center justify-center gap-2 bg-[#1a1714] text-[12px] font-mono text-[#9a8e78]">
+          <div className="w-full h-full flex items-center justify-center gap-2 bg-[#1a1714] text-[0.8125rem] font-mono text-[#9a8e78]">
             <Loader2 size={13} className="animate-spin" />
             <span>正在准备离线 React 沙箱…</span>
           </div>
@@ -987,7 +987,7 @@ export function PreviewBody({
     // 全屏有纵向空间,保持 h-full 滚动;内联(会话内)长代码折叠首 5 行,复用 CollapsibleCode。
     if (fullscreen) {
       return (
-        <pre className="cgui-dark-select bg-[#211e19] p-4 overflow-auto text-[13px] leading-relaxed font-mono text-[#e8e2d6] h-full">
+        <pre className="cgui-dark-select bg-[#211e19] p-4 overflow-auto text-[0.8125rem] leading-relaxed font-mono text-[#e8e2d6] h-full">
           <code>{code}</code>
         </pre>
       );
@@ -995,7 +995,7 @@ export function PreviewBody({
     return (
       <CollapsibleCode
         code={code}
-        className="cgui-dark-select bg-[#211e19] p-4 overflow-x-auto text-[13px] leading-relaxed font-mono text-[#e8e2d6]"
+        className="cgui-dark-select bg-[#211e19] p-4 overflow-x-auto text-[0.8125rem] leading-relaxed font-mono text-[#e8e2d6]"
       />
     );
   }
@@ -1105,13 +1105,13 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
   }, [fullscreen]);
 
   const tabBtn = (active) =>
-    `flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono transition-colors ${
+    `flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-mono transition-colors ${
       active ? 'bg-[#3a342b] text-[#e8e2d6]' : 'text-[#9a8e78] hover:text-[#cabba0]'
     }`;
 
   const toolbar = (inModal) => (
     <div className="flex items-center justify-between px-3.5 py-1.5 bg-[#2b2722] border-b border-[#3a342b] shrink-0">
-      <span className="text-[11px] font-mono text-[#9a8e78]">{language}</span>
+      <span className="text-[0.75rem] font-mono text-[#9a8e78]">{language}</span>
       <div className="flex items-center gap-2">
         <div className="flex items-center gap-0.5 rounded-md bg-[#211e19] border border-[#3a342b] p-0.5">
           <button onClick={() => setMode('preview')} className={tabBtn(mode === 'preview')}>
@@ -1126,7 +1126,7 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
           <button
             onClick={() => setFullscreen(false)}
             title="退出全屏 (Esc)"
-            className="flex items-center gap-1 text-[10px] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
+            className="flex items-center gap-1 text-[0.75rem] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
           >
             <X size={12} /> 关闭
           </button>
@@ -1134,7 +1134,7 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
           <button
             onClick={() => setFullscreen(true)}
             title="全屏预览"
-            className="flex items-center gap-1 text-[10px] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
+            className="flex items-center gap-1 text-[0.75rem] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
           >
             <Maximize2 size={11} /> 全屏
           </button>
@@ -1142,7 +1142,7 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
           <button
             onClick={openDock}
             title="停靠到右侧"
-            className="flex items-center gap-1 text-[10px] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
+            className="flex items-center gap-1 text-[0.75rem] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
           >
             <PanelRight size={11} /> 停靠
           </button>
@@ -1159,10 +1159,10 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
           // #3 已停靠且当前为代码档:主体折叠成紧凑代码块 + 提示(实时内容看右侧 dock);toolbar 三按钮保留。
           // 点"预览"(mode='preview')则落到 else 分支的 PreviewBody,内联显示预览 → toggle 生效。
           <div>
-            <pre className="cgui-dark-select bg-[#211e19] px-4 py-2 overflow-hidden text-[12px] leading-snug font-mono text-[#9a8e78] max-h-24">
+            <pre className="cgui-dark-select bg-[#211e19] px-4 py-2 overflow-hidden text-[0.8125rem] leading-snug font-mono text-[#9a8e78] max-h-24">
               <code>{code}</code>
             </pre>
-            <div className="px-3.5 py-1 bg-[#2b2722] text-[10px] font-mono text-[#9a8e78] flex items-center gap-1.5 border-t border-[#3a342b]">
+            <div className="px-3.5 py-1 bg-[#2b2722] text-[0.75rem] font-mono text-[#9a8e78] flex items-center gap-1.5 border-t border-[#3a342b]">
               <PanelRight size={10} className="shrink-0" /> 已停靠到右侧,内容随生成实时更新
             </div>
           </div>
@@ -1370,13 +1370,13 @@ export function ArtifactDock() {
   if (!artifactDock) return null;
 
   const tabBtn = (active) =>
-    `flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono transition-colors ${
+    `flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-mono transition-colors ${
       active ? 'bg-[#3a342b] text-[#e8e2d6]' : 'text-[#9a8e78] hover:text-[#cabba0]'
     }`;
 
   const toolbar = (inModal) => (
     <div className="flex items-center justify-between gap-2 px-3.5 py-1.5 bg-[#2b2722] border-b border-[#3a342b] shrink-0 min-w-0">
-      <span className="text-[11px] font-mono text-[#9a8e78] shrink-0">{language}</span>
+      <span className="text-[0.75rem] font-mono text-[#9a8e78] shrink-0">{language}</span>
       <div className="flex items-center gap-2 min-w-0 flex-wrap justify-end">
         <div className="flex items-center gap-0.5 rounded-md bg-[#211e19] border border-[#3a342b] p-0.5">
           <button onClick={() => setMode('preview')} className={tabBtn(mode === 'preview')}>
@@ -1392,7 +1392,7 @@ export function ArtifactDock() {
             data-testid="artifact-dock-open-drawer"
             onClick={openInArtifactsDrawer}
             title="在制品抽屉中查看"
-            className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-body text-[#cabba0] hover:text-[#e8e2d6] hover:bg-[#3a342b] transition-colors whitespace-nowrap"
+            className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-[#cabba0] hover:text-[#e8e2d6] hover:bg-[#3a342b] transition-colors whitespace-nowrap"
           >
             <Layers size={11} className="shrink-0" />
             <span>在制品抽屉中查看</span>
@@ -1402,14 +1402,14 @@ export function ArtifactDock() {
         <button
           onClick={() => setIframeKey((k) => k + 1)}
           title="刷新预览"
-          className="flex items-center gap-1 text-[10px] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
+          className="flex items-center gap-1 text-[0.75rem] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
         >
           <RefreshCw size={11} /> 刷新
         </button>
         <button
           onClick={() => setFullscreen(!inModal)}
           title={inModal ? '退出全屏 (Esc)' : '全屏预览'}
-          className="flex items-center gap-1 text-[10px] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
+          className="flex items-center gap-1 text-[0.75rem] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
         >
           {inModal ? <X size={12} /> : <Maximize2 size={11} />}
           {inModal ? '退出' : '全屏'}
@@ -1418,7 +1418,7 @@ export function ArtifactDock() {
           <button
             onClick={closeArtifactDock}
             title="关闭停靠面板"
-            className="flex items-center gap-1 text-[10px] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
+            className="flex items-center gap-1 text-[0.75rem] text-[#9a8e78] hover:text-[#cabba0] transition-colors"
           >
             <X size={12} /> 关闭
           </button>

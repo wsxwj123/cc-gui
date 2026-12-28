@@ -41,13 +41,13 @@ export function SkillCard({ toolCall, nameOverride, subLabel, calls }) {
         <span className="flex-1 h-px bg-canvas-deep/70" />
         <span className="flex flex-col items-center min-w-0 max-w-[70%] px-1">
           <span
-            className={`skill-banner-name text-[17px] font-semibold font-body leading-tight truncate max-w-full ${
+            className={`skill-banner-name text-[1.0625rem] font-semibold font-body leading-tight truncate max-w-full ${
               running || interrupted ? '' : (isError ? 'skill-banner-name-error' : 'skill-banner-name-done')
             }`}
           >
             {skillName}
           </span>
-          <span className="text-[10.5px] text-ink-faint font-body mt-0.5 flex items-center gap-1.5 min-w-0 max-w-full">
+          <span className="text-[0.75rem] text-ink-faint font-body mt-0.5 flex items-center gap-1.5 min-w-0 max-w-full">
             {running && <Loader2 size={10} className="animate-spin shrink-0" />}
             <span className="truncate">{statusText}</span>
           </span>
@@ -65,22 +65,22 @@ export function SkillCard({ toolCall, nameOverride, subLabel, calls }) {
             return (
               <div key={tc.id || idx} className={idx > 0 ? 'border-t-2 border-canvas-deep' : ''}>
                 <details className="px-3 py-2 border-b border-canvas-deep" open={!callCount || idx === (calls.length - 1)}>
-                  <summary className="cursor-pointer text-[10px] text-ink-faint uppercase tracking-wider font-body">
+                  <summary className="cursor-pointer text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">
                     输入参数{callCount ? `（第 ${idx + 1} 次）` : ''}
                   </summary>
-                  <pre className="text-[11px] bg-canvas-warm rounded p-2 mt-1 overflow-x-auto max-h-32 font-mono text-ink-muted">
+                  <pre className="text-[0.75rem] bg-canvas-warm rounded p-2 mt-1 overflow-x-auto max-h-32 font-mono text-ink-muted">
                     {JSON.stringify(tc.input, null, 2)}
                   </pre>
                 </details>
                 {tcResult && (
                   tcResult.interrupted && !tcContent ? (
                     // 停止补的合成终态:无返回内容,给一行客观说明而非空白结果块
-                    <div className="px-3 py-2 text-[11px] text-ink-faint bg-canvas-warm/40">已停止,无返回结果</div>
+                    <div className="px-3 py-2 text-[0.75rem] text-ink-faint bg-canvas-warm/40">已停止,无返回结果</div>
                   ) : (
-                  <div className={`px-3 py-2 text-[11px] max-h-[600px] overflow-y-auto ${
+                  <div className={`px-3 py-2 text-[0.75rem] max-h-[600px] overflow-y-auto ${
                     tcErr ? 'bg-error-subtle text-error' : 'bg-canvas-warm/40 text-ink-muted'
                   }`}>
-                    <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-1">结果{callCount ? `（第 ${idx + 1} 次）` : ''}</div>
+                    <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-1">结果{callCount ? `（第 ${idx + 1} 次）` : ''}</div>
                     {tcErr
                       ? <pre className="font-mono whitespace-pre-wrap">{tcContent}</pre>
                       : <MarkdownRenderer content={tcContent} />
