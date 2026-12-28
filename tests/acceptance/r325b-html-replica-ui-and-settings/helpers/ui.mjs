@@ -309,7 +309,9 @@ export async function openHome(page, { initStorage = null, cleanStorage = false,
 }
 
 export async function ensureProjectExpanded(page, workspaceName = 'r325b-ws-alpha') {
-  const projRow = page.locator('[data-cgui="project-row"]').filter({ hasText: workspaceName }).first();
+  const escaped = workspaceName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const exactRe = new RegExp(`(^|\\s)${escaped}(\\s|$)`);
+  const projRow = page.locator('[data-cgui="project-row"]').filter({ hasText: exactRe }).first();
   await expect(projRow, `侧栏应显示工作区 ${workspaceName}`).toBeVisible({ timeout: 15_000 });
   if ((await projRow.getAttribute('aria-expanded')) !== 'true') {
     await projRow.click();

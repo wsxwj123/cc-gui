@@ -49,7 +49,7 @@ function initGitWithWorktree(wsAlphaPath, wsRoot) {
     git(['init', '-q', '-b', 'main']);
     git(['add', 'README.md']);
     git(['commit', '-q', '-m', 'init']);
-    const wtDir = path.join(wsRoot, 'r325b-ws-alpha-wt');
+    const wtDir = path.join(wsRoot, 'r325b-wt-branch');
     git(['worktree', 'add', '-q', '-b', 'feat/r325b-font', wtDir]);
     return fs.realpathSync(wtDir);
   } catch {
@@ -104,7 +104,7 @@ function seedAll(worktree, homeDir, wsRoot, manifestPath) {
 
   const wsAlpha = createWorkspace(homeDir, wsRoot, 'r325b-ws-alpha', now - 10_000);
   const wtPath = initGitWithWorktree(wsAlpha.wsPath, wsRoot);
-  const wsAlphaWt = wtPath ? createWorkspace(homeDir, wsRoot, 'r325b-ws-alpha-wt', now - 12_000, wtPath) : null;
+  const wsAlphaWt = wtPath ? createWorkspace(homeDir, wsRoot, 'r325b-wt-branch', now - 12_000, wtPath) : null;
   const wsBeta = createWorkspace(homeDir, wsRoot, 'r325b-ws-beta', now - 20_000);
   const wsGamma = createWorkspace(homeDir, wsRoot, 'r325b-ws-gamma', now - 30_000);
 
