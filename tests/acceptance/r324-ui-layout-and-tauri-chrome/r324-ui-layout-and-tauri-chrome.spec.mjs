@@ -647,7 +647,7 @@ test('T08 [B9 主路径] 默认主题桌面端三档圆角精确统一：控件 
   const sessionRadii = await page.evaluate(() => {
     const rOf = (el) => (el ? parseFloat(getComputedStyle(el).borderTopLeftRadius) : null);
     const topBtn = document.querySelector('[data-cgui="topbar"] button');
-    const modelSel = document.querySelector('[data-cgui="model-selector"]');
+    const modelSel = document.querySelector('[data-cgui="model-selector"] > button') || document.querySelector('[data-cgui="model-selector"]');
     const quickTile = [...document.querySelectorAll('aside button')].find((b) => (b.textContent || '').trim() === '文件');
     const toolCardHead = document.querySelector('[data-tool-card-head]');
     const toolCard = toolCardHead ? (toolCardHead.closest('[class*="rounded"]') || toolCardHead.parentElement) : null;
@@ -760,7 +760,7 @@ test('T10 [皮肤兼容+错误契约] 自定义皮肤合法圆角变量覆写生
   // 1) 合法皮肤变量覆写生效（强调色与圆角/背景）且浮层不透底
   await importAndApplySkin('R324合法皮肤', {
     '--color-accent': '#1D4ED8',
-    '--radius-composer': '18px',
+    '--radius-popover': '18px',
     '--radius-control': '9px',
   });
   const afterValid = await page.evaluate(() => ({
@@ -777,7 +777,7 @@ test('T10 [皮肤兼容+错误契约] 自定义皮肤合法圆角变量覆写生
 
   // 2) 非法长度/超范围值应被拒绝，不得破坏页面布局或注入样式
   await importAndApplySkin('R324非法皮肤', {
-    '--radius-composer': '9999px; background: url(https://evil.example/x)',
+    '--radius-popover': '9999px; background: url(https://evil.example/x)',
     '--radius-control': '-50px',
     '--color-accent': '#059669',
   });
