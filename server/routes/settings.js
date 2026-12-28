@@ -8,12 +8,17 @@ import { promisify } from 'util';
 import path, { join, isAbsolute, dirname } from 'path';
 import { homedir } from 'os';
 import { randomUUID } from 'crypto';
-import { computeProviderFingerprint, hashProviderSecret, normalizeProviderBase } from '../utils/provider-env.js';
+import { computeProviderFingerprint, normalizeProviderBase } from '../utils/provider-env.js';
 import { checkWorkspacePath, checkFileInsideDir, isPathInside, resolveProjectDirName } from '../utils/safe-path.js';
 import { parseAvatar, sanitizeAvatar, AVATAR_FILE_RE } from '../utils/avatar.js';
 import { createConnection } from 'node:net';
 import { startOpenAIProxy, setOpenAIUpstream, getProxyPort, resolveConfiguredOpenAIProxyPort } from '../services/openai-proxy.js';
-import { startAnthropicProxy, setAnthropicUpstream, getAnthropicProxyPort } from '../services/anthropic-proxy.js';
+import { startAnthropicProxy, setAnthropicUpstream, getAnthropicProxyPort, resolveConfiguredAnthropicProxyPort } from '../services/anthropic-proxy.js';
+import {
+  ApiKeyPool, MAX_BACKUP_KEYS, KEY_POOL_STRATEGIES,
+  cleanPoolKey, cleanKeyLabel, isValidKeySlotId, sha256Hex, computePoolCredHash,
+  maskApiKey, normalizeEndpointOrigin,
+} from '../utils/api-key-pool.js';
 import { isOfficialAnthropic, isClaudeModel, readClaudeSettingsForWrite } from '../services/model-resolver.js';
 import { applyCatalogPrefill, catalogPrefillEntry } from '../utils/model-capabilities.js';
 import { resolveFetchTarget, KEY_URL_MISMATCH_MSG, KEY_URL_MISMATCH_TEST_MSG } from '../utils/fetch-target.js';
@@ -596,6 +601,176 @@ export async function readCustomProviders() {
 // (与 sessions.js writeJsonlAtomic 同模式,单文件只需一条链)。
 // r26-H3:mode 0600 —— 文件里有明文 apiKey/quotaKey,默认 0644 等于同机其他用户可读
 // (与 image.js atomicWriteProviders 同口径)。tmp 新建即 0600,rename 后权限跟随。
+// r328: 内存 ApiKeyPool 注册表（与两路代理共享同一实例，使查询/重置端点与运行时故障态完全同步）
+const customKeyPools = new Map();
+function getOrCreateCustomPool(p) {
+  if (!p || !p.id) return new ApiKeyPool({ primaryKey: p?.apiKey || '', apiKeys: p?.apiKeys || [], strategy: p?.keyPoolStrategy || 'failover' });
+  const existing = customKeyPools.get(p.id);
+  if (existing) return existing;
+  const created = new ApiKeyPool({
+    primaryKey: p.apiKey || '',
+    apiKeys: Array.isArray(p.apiKeys) ? p.apiKeys : [],
+    strategy: p.keyPoolStrategy || 'failover',
+  });
+  customKeyPools.set(p.id, created);
+  return created;
+}
+function syncCustomPool(p) {
+  if (!p || !p.id) return null;
+  const existing = customKeyPools.get(p.id);
+  if (existing) {
+    existing.updateConfig({
+      primaryKey: p.apiKey || '',
+      apiKeys: Array.isArray(p.apiKeys) ? p.apiKeys : [],
+      strategy: p.keyPoolStrategy || 'failover',
+    });
+    return existing;
+  }
+  return getOrCreateCustomPool(p);
+}
+function keyPoolFieldsOut(p) {
+  const pool = getOrCreateCustomPool(p);
+  return {
+    keyMask: maskApiKey(p.apiKey || ''),
+    keyPoolStrategy: p.keyPoolStrategy === 'round_robin' ? 'round_robin' : 'failover',
+    keyPoolCount: pool.getEnabledCount(),
+    ...(p.providerKind === 'ollama' ? { providerKind: 'ollama' } : {}),
+    keyPool: pool.getSnapshot(),
+  };
+}
+function validateProviderKeyPoolInput({ rawApiKey, rawApiKeys, rawStrategy, rawProviderKind, prev = null }) {
+  let providerKind = prev?.providerKind === 'ollama' ? 'ollama' : undefined;
+  if (rawProviderKind !== undefined) {
+    if (rawProviderKind === null || rawProviderKind === '') {
+      providerKind = undefined;
+    } else if (rawProviderKind === 'ollama') {
+      providerKind = 'ollama';
+    } else {
+      return { ok: false, status: 400, error: 'providerKind 仅支持 "ollama" 或省略' };
+    }
+  }
+
+  let keyPoolStrategy = prev?.keyPoolStrategy === 'round_robin' ? 'round_robin' : 'failover';
+  if (rawStrategy !== undefined && rawStrategy !== null && rawStrategy !== '') {
+    if (typeof rawStrategy !== 'string' || !KEY_POOL_STRATEGIES.has(rawStrategy)) {
+      return { ok: false, status: 400, error: 'keyPoolStrategy 必须是 failover 或 round_robin' };
+    }
+    keyPoolStrategy = rawStrategy;
+  }
+
+  let primaryKey = prev?.apiKey || '';
+  let keptPrimary = Boolean(prev?.apiKey);
+  if (!prev) {
+    const res = cleanPoolKey(rawApiKey);
+    if (!res.ok) return { ok: false, status: 400, error: res.error };
+    primaryKey = res.value;
+    keptPrimary = false;
+  } else if (rawApiKey !== undefined) {
+    if (typeof rawApiKey !== 'string') return { ok: false, status: 400, error: 'apiKey 必须是字符串' };
+    if (rawApiKey.trim() === '') {
+      primaryKey = prev.apiKey || '';
+      keptPrimary = Boolean(prev.apiKey);
+    } else {
+      const res = cleanPoolKey(rawApiKey);
+      if (!res.ok) return { ok: false, status: 400, error: res.error };
+      primaryKey = res.value;
+      keptPrimary = false;
+    }
+  }
+
+  let nextApiKeys = Array.isArray(prev?.apiKeys) ? prev.apiKeys.map((k) => ({ ...k })) : [];
+  let keptAnyBackup = Boolean(prev && nextApiKeys.some((k) => k && k.key));
+  const hasExplicitApiKeys = rawApiKeys !== undefined;
+
+  if (hasExplicitApiKeys) {
+    // 先验类型与数量上限（停用槽位计入 19 上限），再做哈希与去重
+    if (!Array.isArray(rawApiKeys)) {
+      return { ok: false, status: 400, error: 'apiKeys 必须是数组' };
+    }
+    if (rawApiKeys.length > MAX_BACKUP_KEYS) {
+      return { ok: false, status: 400, error: `备用 API Key 数量超过上限（最多 ${MAX_BACKUP_KEYS} 枚，含主 Key 总上限 20 枚）` };
+    }
+    const prevById = new Map((prev?.apiKeys || []).map((k) => [k.id, k]));
+    const seenIds = new Set();
+    nextApiKeys = [];
+    keptAnyBackup = false;
+
+    for (let i = 0; i < rawApiKeys.length; i += 1) {
+      const item = rawApiKeys[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return { ok: false, status: 400, error: `备用密钥第 ${i + 1} 项格式非法` };
+      }
+      if (!isValidKeySlotId(item.id)) {
+        return { ok: false, status: 400, error: `备用密钥第 ${i + 1} 项 id 非法（须为 1–64 位字母/数字/_/- 且不得为 primary）` };
+      }
+      if (seenIds.has(item.id)) {
+        return { ok: false, status: 400, error: `备用密钥存在重复 id：${item.id}` };
+      }
+      seenIds.add(item.id);
+
+      const labelRes = cleanKeyLabel(item.label);
+      if (!labelRes.ok) return { ok: false, status: 400, error: labelRes.error };
+
+      if (item.enabled !== undefined && typeof item.enabled !== 'boolean') {
+        return { ok: false, status: 400, error: '备用密钥 enabled 必须是布尔值' };
+      }
+      const enabled = item.enabled !== false;
+
+      let keyVal = '';
+      if (item.key === undefined || item.key === null || (typeof item.key === 'string' && item.key.trim() === '')) {
+        const prevSlot = prevById.get(item.id);
+        if (!prevSlot || !prevSlot.key) {
+          return { ok: false, status: 400, error: `备用密钥「${item.id}」缺少 key，且原配置中不存在该 id` };
+        }
+        keyVal = prevSlot.key;
+        keptAnyBackup = true;
+      } else {
+        const kr = cleanPoolKey(item.key);
+        if (!kr.ok) return { ok: false, status: 400, error: kr.error };
+        if (!kr.value) {
+          const prevSlot = prevById.get(item.id);
+          if (!prevSlot || !prevSlot.key) {
+            return { ok: false, status: 400, error: `备用密钥「${item.id}」缺少有效 key` };
+          }
+          keyVal = prevSlot.key;
+          keptAnyBackup = true;
+        } else {
+          keyVal = kr.value;
+        }
+      }
+
+      const outSlot = { id: item.id, key: keyVal, enabled };
+      if (labelRes.value) outSlot.label = labelRes.value;
+      nextApiKeys.push(outSlot);
+    }
+  }
+
+  // 全量回填完成后再执行 SHA-256 去重（覆盖主 Key 与全部备用槽位；报错绝不回显任何原文）
+  const seenHashes = new Set();
+  if (primaryKey) {
+    seenHashes.add(sha256Hex(primaryKey, 64));
+  }
+  for (const slot of nextApiKeys) {
+    if (!slot.key) continue;
+    const h = sha256Hex(slot.key, 64);
+    if (seenHashes.has(h)) {
+      return { ok: false, status: 400, error: '密钥池中存在重复的 API Key（含主 Key 与备用 Key），请移除重复项' };
+    }
+    seenHashes.add(h);
+  }
+
+  return {
+    ok: true,
+    primaryKey,
+    apiKeys: nextApiKeys,
+    hasExplicitApiKeys,
+    keyPoolStrategy,
+    providerKind,
+    keptPrimary,
+    keptAnyBackup,
+  };
+}
+
 let _customProvidersQueue = Promise.resolve();
 async function writeCustomProviders(list) {
   // r10-9:写侧 denormalize —— modelMeta 并回 models 混合条目落盘(存储形态见 normalize 注释)。
@@ -608,16 +783,7 @@ async function writeCustomProviders(list) {
     // r126:落盘前最后一道闸 —— 文件此刻损坏 / 读不出就拒绝(抛 ConfigGuardError → 409),绝不用内存里的
     // 空列表覆盖它。放在队列里紧贴 rename,前面的读-改与这里之间文件被改坏也拦得住。
     await assertWritable(CUSTOM_PROVIDERS_PATH);
-    await mkdir(join(homedir(), '.claude-gui'), { recursive: true });
-    const tmp = `${CUSTOM_PROVIDERS_PATH}.tmp-${randomUUID()}`;
-    try {
-      await writeFile(tmp, JSON.stringify(wire, null, 2), { mode: 0o600 });
-      await rename(tmp, CUSTOM_PROVIDERS_PATH);
-    } catch (err) {
-      // rename 前抛错会留 tmp-uuid 残留,兜底清掉(文件可能没写成,ENOENT 忽略)。
-      try { await unlink(tmp); } catch {}
-      throw err;
-    }
+    await atomicWriteJson(CUSTOM_PROVIDERS_PATH, wire, { mode: 0o600 });
   });
   _customProvidersQueue = run;
   return run;
@@ -1572,6 +1738,7 @@ router.get('/providers', async (_req, res) => {
       // 保存时发空串 → PUT 判成清除 → 用户"改个名字"把额度接口静默清掉
       // (contextWindow / modelPrices / modelMeta / avatar 四个字段栽过同一个坑)。
       ...quotaFieldsOut(p),
+      ...keyPoolFieldsOut(p),
       hasKey: !!p.apiKey, hasQuotaKey: !!p.quotaKey, isCustom: true, isCurrent: isCur(p.id, false),
     }));
     // B 方案: claude 只读组的 models[] 从其 snapshot.env 的 _MODEL 值提取(切换/导入路径
@@ -1914,21 +2081,30 @@ async function switchToOpenAIUpstream(up, requestedModel, res) {
   // 写失败接口回 500,对话却已发往新的那家)。与上面的 writeFile 之间没有 await,不存在可观察的中间态。
   // r151m:models + defaultModel 供代理做 claude 名兜底映射(hook/bot 硬编码 claude 名时
   // 换成当前 provider 的真实模型),不再只靠 ANTHROPIC_MODEL 环境变量。
-  setOpenAIUpstream({ baseURL: up.baseURL, apiKey: up.apiKey, model, models: up.models, defaultModel: model });
+  const oaPool = up.pool instanceof ApiKeyPool
+    ? up.pool
+    : new ApiKeyPool({ primaryKey: up.apiKey || '', apiKeys: up.apiKeys || [], strategy: up.keyPoolStrategy || 'failover' });
+  setOpenAIUpstream({
+    baseURL: up.baseURL,
+    apiKey: up.apiKey,
+    apiKeys: up.apiKeys || [],
+    keyPoolStrategy: up.keyPoolStrategy || 'failover',
+    providerKind: up.providerKind,
+    contextWindow: up.contextWindow,
+    modelWindows: up.modelWindows,
+    pool: oaPool,
+    model,
+    models: up.models,
+    defaultModel: model,
+  });
   await ensureOnboardingFlag(); // 第三方无需登录:跳过终端首次向导(新机地区屏蔽根治)
-  // Remember the active provider id (not the key) for restart recovery. Also
-  // persist the provider's FULL model list + name so model-resolver can offer
-  // every model in the ModelSelector (not just the one we switched to) — the CLI
-  // sends whichever model the user picks and the proxy forwards it upstream.
   try {
     await mkdir(join(homedir(), '.claude-gui'), { recursive: true });
-    // defaultModel(若有)写入 marker,供 model-resolver 在 model-less relay 兜底时
-    // 用它而非 models[0]。
     const marker = {
       providerId: up.id,
       name: up.name,
       baseURL: normalizeProviderBase(up.baseURL).base,
-      credHash: hashProviderSecret(up.apiKey),
+      credHash: computePoolCredHash(oaPool.getEnabledSlots().map((s) => s.key)),
       model,
       models,
     };
@@ -1966,7 +2142,9 @@ async function switchToAnthropicUpstream(up, requestedModel, res) {
   // AUTH_TOKEN is left as-is — the CLI's value is ignored (OAuth overrides it and
   // the proxy strips both), the proxy injects the real token from its upstream.
   const snapshot = (up.snapshot && typeof up.snapshot === 'object') ? up.snapshot : {};
-  const proxyTargetPort = await pickProxyPort(DAEMON_ANTHROPIC_PORT, port);
+  const proxyTargetPort = resolveConfiguredAnthropicProxyPort() !== null
+    ? port
+    : await pickProxyPort(DAEMON_ANTHROPIC_PORT, port);
   const { chosen, activeModel } = await withSettingsWriteLock(async () => {
     const current = await readClaudeSettingsForWrite();
     let env;
@@ -2029,14 +2207,25 @@ async function switchToAnthropicUpstream(up, requestedModel, res) {
   // r145 F3:落盘成功之后才切上游(同 switchToOpenAIUpstream):写盘失败时上游保持切换前的值。
   // r151m:同上,anthropic 透传路径也带 models + model/defaultModel(映射目标 = chosen);
   // model 与 defaultModel 同值分开传,与 openai 路径同口径。
-  setAnthropicUpstream({ baseURL: up.baseURL, authToken: up.authToken, models: up.models, model: chosen, defaultModel: chosen });
+  const anPool = up.pool instanceof ApiKeyPool
+    ? up.pool
+    : new ApiKeyPool({ primaryKey: up.authToken || '', apiKeys: up.apiKeys || [], strategy: up.keyPoolStrategy || 'failover' });
+  setAnthropicUpstream({
+    baseURL: up.baseURL,
+    authToken: up.authToken,
+    apiKeys: up.apiKeys || [],
+    keyPoolStrategy: up.keyPoolStrategy || 'failover',
+    pool: anPool,
+    models: up.models,
+    model: chosen,
+    defaultModel: chosen,
+  });
   await ensureOnboardingFlag(); // 第三方无需登录:跳过终端首次向导(新机地区屏蔽根治)
-  // Persist the active marker (id/name/baseURL/model/models — NEVER the token).
   try {
     await mkdir(join(homedir(), '.claude-gui'), { recursive: true });
     const marker = {
       providerId: up.id, name: up.name, baseURL: up.baseURL,
-      credHash: hashProviderSecret(up.authToken),
+      credHash: computePoolCredHash(anPool.getEnabledSlots().map((s) => s.key)),
       model: activeModel, models: up.models || [],
     };
     if (up.defaultModel && (up.models || []).includes(up.defaultModel)) marker.defaultModel = up.defaultModel;
@@ -2073,18 +2262,26 @@ async function switchToCustomProvider(p, requestedModel, res) {
   const defModel = (typeof p.defaultModel === 'string' && (p.models || []).includes(p.defaultModel))
     ? p.defaultModel : '';
   const effModel = requestedModel || defModel || undefined;
+  const pool = getOrCreateCustomPool(p);
   if (p.type === 'openai') {
     return switchToOpenAIUpstream(
-      { id: p.id, name: p.name, baseURL: p.baseURL, apiKey: p.apiKey, models: p.models || [], defaultModel: defModel, tierModels: p.tierModels },
+      {
+        id: p.id, name: p.name, baseURL: p.baseURL, apiKey: p.apiKey,
+        apiKeys: p.apiKeys || [], keyPoolStrategy: p.keyPoolStrategy || 'failover',
+        providerKind: p.providerKind, contextWindow: p.contextWindow, modelWindows: p.modelWindows,
+        pool, models: p.models || [], defaultModel: defModel, tierModels: p.tierModels,
+      },
       effModel, res,
     );
   }
-  // anthropic-compatible upstream (third-party Claude relay): route through the
-  // passthrough proxy so a logged-in subscription's OAuth token can't poison it.
   const models = p.models || [];
   if (!isOfficialAnthropic(p.baseURL)) {
     return switchToAnthropicUpstream(
-      { id: p.id, name: p.name, baseURL: p.baseURL, authToken: p.apiKey, clearTierAliases: true, models, defaultModel: defModel, tierModels: p.tierModels },
+      {
+        id: p.id, name: p.name, baseURL: p.baseURL, authToken: p.apiKey,
+        apiKeys: p.apiKeys || [], keyPoolStrategy: p.keyPoolStrategy || 'failover',
+        pool, clearTierAliases: true, models, defaultModel: defModel, tierModels: p.tierModels,
+      },
       effModel, res,
     );
   }
@@ -2244,8 +2441,43 @@ router.get('/custom-providers', async (_req, res) => {
       modelMeta: p.modelMeta || null, // r10-9:每模型思考能力声明
       avatar: p.avatar || '', // r78:头像(两个下发口必须齐,漏一个 = 那个消费者看不到头像)
       ...quotaFieldsOut(p), // 自定义额度端点四键(同上:两个下发口必须齐)
+      ...keyPoolFieldsOut(p), // r328:脱敏密钥池明细与策略
     })),
   });
+});
+
+// r328: 独立池观测与手动恢复端点（纯脱敏，不回传明文密钥）
+router.get('/custom-providers/:id/key-pool', async (req, res) => {
+  try {
+    const list = await readCustomProviders();
+    const p = list.find((item) => item && item.id === req.params.id);
+    if (!p) return res.status(404).json({ error: 'not found' });
+    const pool = getOrCreateCustomPool(p);
+    res.json({
+      id: p.id,
+      keyPoolStrategy: p.keyPoolStrategy === 'round_robin' ? 'round_robin' : 'failover',
+      keyPoolCount: pool.getEnabledCount(),
+      keyPool: pool.getSnapshot(),
+    });
+  } catch (err) { sendRouteError(res, err); }
+});
+
+router.post('/custom-providers/:id/key-pool/reset', async (req, res) => {
+  try {
+    const list = await readCustomProviders();
+    const p = list.find((item) => item && item.id === req.params.id);
+    if (!p) return res.status(404).json({ error: 'not found' });
+    const pool = getOrCreateCustomPool(p);
+    const keyId = typeof req.body?.keyId === 'string' && req.body.keyId.trim() ? req.body.keyId.trim() : null;
+    pool.reset(keyId);
+    res.json({
+      ok: true,
+      id: p.id,
+      keyPoolStrategy: p.keyPoolStrategy === 'round_robin' ? 'round_robin' : 'failover',
+      keyPoolCount: pool.getEnabledCount(),
+      keyPool: pool.getSnapshot(),
+    });
+  } catch (err) { sendRouteError(res, err); }
 });
 
 // POST /api/custom-providers { name, type, baseURL, apiKey, models } — add one.
@@ -2259,15 +2491,32 @@ router.post('/custom-providers', async (req, res) => {
     // SSRF 守卫与 fetch-models/test 同口径(本机环回中转放行):创建时挡下内网地址,
     // 否则切换后 server 会带 apiKey 直连它。
     try { await assertPublicBaseURL(baseURL); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
+    const poolCheck = validateProviderKeyPoolInput({
+      rawApiKey: apiKey,
+      rawApiKeys: req.body?.apiKeys,
+      rawStrategy: req.body?.keyPoolStrategy,
+      rawProviderKind: req.body?.providerKind,
+      prev: null,
+    });
+    if (!poolCheck.ok) return res.status(poolCheck.status).json({ error: poolCheck.error });
     const cleanModels = Array.isArray(models) ? models.filter((m) => typeof m === 'string' && m.trim()).map((m) => m.trim()) : [];
     const entry = {
       id: randomUUID(),
       name: name.trim(),
       type,
       baseURL: baseURL.trim().replace(/\/+$/, ''),
-      apiKey: typeof apiKey === 'string' ? apiKey.trim() : '',
+      apiKey: poolCheck.primaryKey,
       models: cleanModels,
     };
+    if (poolCheck.hasExplicitApiKeys || poolCheck.apiKeys.length > 0) {
+      entry.apiKeys = poolCheck.apiKeys;
+    }
+    if (req.body?.keyPoolStrategy !== undefined && req.body?.keyPoolStrategy !== null && req.body?.keyPoolStrategy !== '') {
+      entry.keyPoolStrategy = poolCheck.keyPoolStrategy;
+    }
+    if (poolCheck.providerKind === 'ollama') {
+      entry.providerKind = 'ollama';
+    }
     // r16-4:额度查询密钥(可选)。没填就不写这个键 —— 缺该字段 = 未配置,存量条目零影响。
     const qkNew = cleanKey(quotaKey);
     if (qkNew === null) return res.status(400).json({ error: `额度查询密钥过长（上限 ${MAX_KEY_LEN} 字符）` });
@@ -2317,6 +2566,7 @@ router.post('/custom-providers', async (req, res) => {
     if (dup) return res.json({ ok: true, id: dup.id, existed: true });
     list.push(entry);
     await writeCustomProviders(list);
+    syncCustomPool(entry);
     res.json({ ok: true, id: entry.id });
   } catch (err) { sendRouteError(res, err); }
 });
@@ -2337,15 +2587,40 @@ router.put('/custom-providers/:id', async (req, res) => {
     if (type !== 'openai' && type !== 'anthropic') return res.status(400).json({ error: 'type 必须是 openai 或 anthropic' });
     let url; try { url = new URL(baseURL); } catch { return res.status(400).json({ error: 'baseURL 非法' }); }
     if (!/^https?:$/.test(url.protocol)) return res.status(400).json({ error: 'baseURL 必须是 http(s)' });
-    // SSRF 守卫(同创建路径):编辑可把 baseURL 改指向内网,而存储 apiKey 保留 → 必须挡。
-    try { await assertPublicBaseURL(baseURL); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
     const prev = list[idx];
+    const nextBaseURL = baseURL.trim().replace(/\/+$/, '');
+    const poolCheck = validateProviderKeyPoolInput({
+      rawApiKey: apiKey,
+      rawApiKeys: req.body?.apiKeys,
+      rawStrategy: req.body?.keyPoolStrategy,
+      rawProviderKind: req.body?.providerKind,
+      prev,
+    });
+    if (!poolCheck.ok) return res.status(poolCheck.status).json({ error: poolCheck.error });
+
+    // r328: Origin 换源与协议降级守卫先于 SSRF/HTTPS 硬拒执行，确保用户先看到 409 明文风险警告；确认后仍必过 assertPublicBaseURL。
+    const prevOrigin = normalizeEndpointOrigin(prev.baseURL);
+    const nextOrigin = normalizeEndpointOrigin(nextBaseURL);
+    const originChanged = Boolean(prevOrigin && nextOrigin && prevOrigin.origin !== nextOrigin.origin);
+    if (originChanged && (poolCheck.keptPrimary || poolCheck.keptAnyBackup) && req.body?.confirmEndpointChange !== true) {
+      const protocolDowngrade = prevOrigin.protocol === 'https:' && nextOrigin.protocol === 'http:';
+      return res.status(409).json({
+        error: protocolDowngrade
+          ? '端点已从 HTTPS 降级为 HTTP（存在明文传输密钥风险），且仍保留旧密钥。请重新填写新密钥或确认变更后重试。'
+          : '端点来源（协议/主机/端口）已变更，且仍保留旧密钥。请重新填写新密钥或确认变更后重试。',
+        code: 'ENDPOINT_CHANGE_KEYS_CONFIRM',
+        protocolDowngrade,
+      });
+    }
+
+    // SSRF 守卫(同创建路径):编辑可把 baseURL 改指向内网或公网明文 http,而存储 apiKey 保留 → 必须挡。
+    try { await assertPublicBaseURL(baseURL); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
+
     // 上下文窗口(token,可选):自动压缩窗口联动用。传 null/'' 清除;传合法数字更新;不传保留。
     const cwNum = Number(contextWindow);
     if (contextWindow === null || contextWindow === '') delete prev.contextWindow;
     else if (Number.isFinite(cwNum) && cwNum >= 1000 && cwNum <= 10_000_000) prev.contextWindow = Math.floor(cwNum);
     // R3: 每模型单价。显式传入则整体覆盖(传 null/空对象/全非法 = 清空);不传则保留旧值。
-    // 整体覆盖是对的:表单每次提交都带全量 modelPrices,删掉的行必须真的消失。
     if (modelPrices !== undefined) {
       const mp = sanitizeModelPrices(modelPrices);
       if (mp) prev.modelPrices = mp; else delete prev.modelPrices;
@@ -2358,10 +2633,22 @@ router.put('/custom-providers/:id', async (req, res) => {
       id: prev.id, // never change the id
       name: name.trim(),
       type,
-      baseURL: baseURL.trim().replace(/\/+$/, ''),
-      apiKey: (typeof apiKey === 'string' && apiKey.trim()) ? apiKey.trim() : prev.apiKey,
+      baseURL: nextBaseURL,
+      apiKey: poolCheck.primaryKey,
       models: nextModels,
     };
+    if (poolCheck.hasExplicitApiKeys) {
+      if (poolCheck.apiKeys.length > 0) list[idx].apiKeys = poolCheck.apiKeys;
+      else delete list[idx].apiKeys;
+    }
+    if (req.body?.keyPoolStrategy !== undefined) {
+      if (poolCheck.keyPoolStrategy === 'round_robin') list[idx].keyPoolStrategy = 'round_robin';
+      else delete list[idx].keyPoolStrategy;
+    }
+    if (req.body?.providerKind !== undefined) {
+      if (poolCheck.providerKind === 'ollama') list[idx].providerKind = 'ollama';
+      else delete list[idx].providerKind;
+    }
     // r26-H4①:baseURL 变更 = 端点换源,旧 quotaKey 与新端点不再同源 —— 保留它会把
     // 额度查询密钥发去错配/攻击者端点(与 fetch-models「用存储 key 时 baseURL 强制取
     // 存储值」的同源闸同语义)。本次保存未显式给新 quotaKey 时一律清掉并打标,前端据
@@ -2437,6 +2724,7 @@ router.put('/custom-providers/:id', async (req, res) => {
       if (merged) list[idx].modelMeta = merged; else delete list[idx].modelMeta;
     }
     await writeCustomProviders(list);
+    syncCustomPool(list[idx]);
     // If the TYPE changed and this provider was active on the OLD type's marker,
     // that marker is now stale (wrong proxy/format) — clear it so GET /provider,
     // restore-on-boot, and getAvailableModels don't read an openai snapshot for a
@@ -2473,6 +2761,7 @@ router.delete('/custom-providers/:id', (req, res) => serializeProviderOp(async (
     const next = list.filter((p) => p.id !== req.params.id);
     if (next.length === list.length) return res.status(404).json({ error: 'not found' });
     await writeCustomProviders(next);
+    customKeyPools.delete(req.params.id);
     // r78:顺手清掉它的头像文件(上传形态才有文件)。删了 provider 还留着图 = 目录只涨不减。
     await deleteAvatarFile(list.find((p) => p.id === req.params.id)?.avatar);
     if ((await readActiveProviderId()) === req.params.id) await unlink(ACTIVE_PROVIDER_PATH).catch(() => {});
@@ -3419,18 +3708,28 @@ export async function restoreOpenAIProvider() {
   const hit = oaRows.find((r) => r.id === active.providerId);
   let upstream = hit ? parseOpenAIProvider(hit.settings_config) : null;
   // Custom openai providers live outside cc-switch — check the GUI store too.
+  let customRec = null;
   if (!upstream) {
-    const custom = (await readCustomProviders()).find((p) => p.id === active.providerId && p.type === 'openai');
-    if (custom) upstream = { baseURL: custom.baseURL, apiKey: custom.apiKey };
+    customRec = (await readCustomProviders()).find((p) => p.id === active.providerId && p.type === 'openai') || null;
+    if (customRec) upstream = { baseURL: customRec.baseURL, apiKey: customRec.apiKey };
   }
   if (!upstream) return;
   await startOpenAIProxy();
-  // r151m:统一映射目标(与 GUI 切换、daemon 8798/8799 同序同值):
-  // settings.env.ANTHROPIC_MODEL → marker.model → marker.defaultModel → models[0]。
-  // 优先 settings:半损/legacy marker 缺 model 时不会落到 models[0],与 CLI 实际在用的模型一致。
   const target = settingsModel || active.model || active.defaultModel || (active.models || [])[0] || '';
-  // model 供 upstreamNoVision 视觉回退(请求体无 model 时),defaultModel 是映射目标;两者分开传。
-  setOpenAIUpstream({ baseURL: upstream.baseURL, apiKey: upstream.apiKey, model: target, defaultModel: target, models: active.models });
+  const pool = customRec ? getOrCreateCustomPool(customRec) : null;
+  setOpenAIUpstream({
+    baseURL: upstream.baseURL,
+    apiKey: upstream.apiKey,
+    apiKeys: customRec?.apiKeys || [],
+    keyPoolStrategy: customRec?.keyPoolStrategy || 'failover',
+    providerKind: customRec?.providerKind,
+    contextWindow: customRec?.contextWindow,
+    modelWindows: customRec?.modelWindows,
+    ...(pool ? { pool } : {}),
+    model: target,
+    defaultModel: target,
+    models: active.models,
+  });
 }
 
 // Boot-time twin of restoreOpenAIProvider for the Anthropic passthrough proxy.
@@ -3457,17 +3756,26 @@ export async function restoreAnthropicProvider() {
       baseURL = baseURL || snap.env?.ANTHROPIC_BASE_URL || '';
     } catch {}
   }
+  let customAnRec = null;
   if (!authToken) {
-    const custom = (await readCustomProviders()).find((p) => p.id === active.providerId && p.type !== 'openai');
-    if (custom) { authToken = custom.apiKey; baseURL = baseURL || custom.baseURL; }
+    customAnRec = (await readCustomProviders()).find((p) => p.id === active.providerId && p.type !== 'openai') || null;
+    if (customAnRec) { authToken = customAnRec.apiKey; baseURL = baseURL || customAnRec.baseURL; }
   }
-  if (!baseURL || !authToken) return;
+  const hasAnyAnKey = Boolean(authToken || customAnRec?.apiKeys?.some((k) => k && k.enabled !== false && k.key));
+  if (!baseURL || !hasAnyAnKey) return;
   await startAnthropicProxy();
-  // r151m:统一映射目标(与 GUI 切换、daemon 8798/8799 同序同值):
-  // settings.env.ANTHROPIC_MODEL → marker.model → marker.defaultModel → models[0]。
-  // 优先 settings:半损/legacy marker 缺 model 时不会落到 models[0],与 CLI 实际在用的模型一致。
   const target = settingsModel || active.model || active.defaultModel || (active.models || [])[0] || '';
-  setAnthropicUpstream({ baseURL, authToken, models: active.models, model: target, defaultModel: target });
+  const anPool = customAnRec ? getOrCreateCustomPool(customAnRec) : null;
+  setAnthropicUpstream({
+    baseURL,
+    authToken,
+    apiKeys: customAnRec?.apiKeys || [],
+    keyPoolStrategy: customAnRec?.keyPoolStrategy || 'failover',
+    ...(anPool ? { pool: anPool } : {}),
+    models: active.models,
+    model: target,
+    defaultModel: target,
+  });
 }
 
 export default router;
