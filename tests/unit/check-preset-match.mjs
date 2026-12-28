@@ -44,6 +44,8 @@ import { presetSuggestion } from '../../client/src/utils/builtinProviders.js';
 
   const qfCoding = presetSuggestion('https://qianfan.baidubce.com/v2/coding', { type: 'openai' });
   assert.equal(qfCoding.preset.id, 'qianfan-coding', '千帆 /v2/coding 最长前缀应命中 qianfan-coding 而非 /v2');
+  const qfExtra = presetSuggestion('https://qianfan.baidubce.com/v2/coding-extra', { type: 'openai' });
+  assert.equal(qfExtra.preset.id, 'ernie-qianfan', '路径段边界:/v2/coding-extra 不得误命中 qianfan-coding');
   const qfToken = presetSuggestion('https://qianfan.baidubce.com/v2/tokenplan/personal', { type: 'openai' });
   assert.equal(qfToken.preset.id, 'qianfan-tokenplan', '千帆 /v2/tokenplan/personal 应命中 qianfan-tokenplan');
   const qfCodingAnth = presetSuggestion('https://qianfan.baidubce.com/anthropic/coding', { type: 'anthropic' });
@@ -61,7 +63,10 @@ import { presetSuggestion } from '../../client/src/utils/builtinProviders.js';
   const lms = matchPresetByBaseURL('http://localhost:1234/v1', { type: 'openai' });
   assert.equal(lms.matched, true);
   assert.equal(lms.preset.id, 'lmstudio-local');
-  for (const miss of ['http://127.0.0.1:8000/v1', 'http://localhost:8788', 'http://127.0.0.1/v1', 'http://[::1]/v1']) {
+  for (const miss of [
+    'http://127.0.0.1:8000/v1', 'http://localhost:8788', 'http://127.0.0.1/v1', 'http://[::1]/v1',
+    'http://127.0.0.1:80/v1', 'https://127.0.0.1:443/v1',
+  ]) {
     assert.equal(matchPresetByBaseURL(miss, { type: 'openai' }).matched, false, `${miss} 不得误撞本地模型预设`);
   }
 }
@@ -94,10 +99,15 @@ import { presetSuggestion } from '../../client/src/utils/builtinProviders.js';
 {
   assert.equal(presetSuggestion('https://my-relay.example.com/v1', { type: 'openai' }), null,
     '自填第三方 host 不在预设表 → 不提示');
-  for (const bad of [undefined, null, '', '   ', 'not a url', 'http://', 'file:///tmp/x', 42, {}, []]) {
+  for (const bad of [
+    undefined, null, '', '   ', 'not a url', 'http://', 'file:///tmp/x',
+    'ws://127.0.0.1:11434/v1', 'ftp://api.deepseek.com/v1', 'file://api.deepseek.com/v1',
+    42, {}, [],
+  ]) {
     let r;
     assert.doesNotThrow(() => { r = presetSuggestion(bad, { type: 'openai' }); }, `${String(bad)} 不得抛`);
     assert.equal(r, null, `${String(bad)} 应报"不提示"`);
+    assert.equal(matchPresetByBaseURL(bad, { type: 'openai' }).matched, false, `${String(bad)} 必须判未命中`);
   }
   // 非法输入也不许被抑制条件救回来(判据顺序:先判命中)
   assert.equal(presetSuggestion('not a url', { initialBaseURL: 'not a url' }), null);

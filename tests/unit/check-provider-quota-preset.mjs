@@ -104,6 +104,16 @@ import { pickCandidates, noEndpointNote, NO_ENDPOINT_KNOWN_NOTE, reasonNote } fr
   assert.deepEqual(mmCnAnth[0].urls, ['https://api.minimax.cn/v1/token_plan/remains']);
   const mmIntl = pickCandidates({ baseURL: 'https://api.minimax.io/v1', type: 'openai' });
   assert.deepEqual(mmIntl[0].urls, ['https://api.minimax.io/v1/token_plan/remains']);
+  // r328c-r2:带尾点 FQDN 归一化后仍走同源 minimax,不偏轨落入 oneapi;仿冒子串域名不误命中 minimax
+  const mmCnDot = pickCandidates({ baseURL: 'https://api.minimax.cn./v1', type: 'openai' });
+  assert.equal(mmCnDot.length, 1);
+  assert.equal(mmCnDot[0].vendor, 'minimax');
+  assert.deepEqual(mmCnDot[0].urls, ['https://api.minimax.cn./v1/token_plan/remains']);
+  assert.equal(
+    pickCandidates({ baseURL: 'https://evil-minimax.io.example.com/v1', type: 'openai' })[0].vendor,
+    'oneapi',
+    '非 minimax 域后缀不得被误判为 minimax',
+  );
 
   // r328c:腾讯云 TokenHub 归入 NO_QUOTA_HOSTS(第②类文案);DeepInfra / NVIDIA NIM / Cohere 不走 oneapi 兜底(第③类文案)
   assert.deepEqual(pickCandidates({ baseURL: 'https://api.lkeap.cloud.tencent.com/coding/v3', type: 'openai' }), []);

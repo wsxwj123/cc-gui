@@ -19,7 +19,7 @@ import { DEEPSEEK_PEAK_VALID_FROM } from '../utils/pricing-rules.js';
 const DEEPSEEK_PERIOD_KEYS = { '高峰时段': 'peak', '空闲时段': 'off-peak' };
 
 // ── 每家官方来源的计费身份 ────────────────────────────────────────────────
-// billingMode: payg 按量 / subscription 套餐 / points 积分 / contract 合同 / local 本地模型
+// billingMode: payg 按量 / subscription 套餐 / points 积分 / contract 合同
 export const PRESET_SOURCES = {
   'deepseek-official': { billingProvider: 'deepseek', market: 'cn', billingMode: 'payg', sourceUrl: 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing/', currency: 'CNY', collector: 'deepseek' },
   'deepseek-anthropic': { billingProvider: 'deepseek', market: 'cn', billingMode: 'payg', sourceUrl: 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing/', currency: 'CNY', collector: 'deepseek' },
@@ -67,9 +67,9 @@ export const PRESET_SOURCES = {
   'zai-coding-anthropic': { billingProvider: 'zai', market: 'global', billingMode: 'subscription', sourceUrl: 'https://docs.z.ai/devpack/quick-start', currency: 'USD', collector: null, planOnly: true },
   'qwen-coding-anthropic': { billingProvider: 'aliyun', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://help.aliyun.com/zh/model-studio/coding-plan', currency: 'CNY', collector: null, planOnly: true },
   poe: { billingProvider: 'poe', market: 'global', billingMode: 'points', sourceUrl: 'https://creator.poe.com/docs/external-applications/openai-compatible-api', currency: null, collector: null, planOnly: true },
-  // r328c:本地模型一键预设(无按量计价)
-  'ollama-local': { billingProvider: 'ollama', market: 'local', billingMode: 'local', sourceUrl: 'https://ollama.com/docs', currency: null, collector: null, planOnly: true },
-  'lmstudio-local': { billingProvider: 'lmstudio', market: 'local', billingMode: 'local', sourceUrl: 'https://lmstudio.ai/docs/developer/openai-compat', currency: null, collector: null, planOnly: true },
+  // r328c:本地模型一键预设(无按量计价;沿用既有 billingMode 四值闭集 contract + planOnly:true)
+  'ollama-local': { billingProvider: 'ollama', market: 'local', billingMode: 'contract', sourceUrl: 'https://ollama.com/docs', currency: null, collector: null, planOnly: true },
+  'lmstudio-local': { billingProvider: 'lmstudio', market: 'local', billingMode: 'contract', sourceUrl: 'https://lmstudio.ai/docs/developer/openai-compat', currency: null, collector: null, planOnly: true },
   // r328c:国内 Token Plan / Coding Plan 套餐
   'minimax-tokenplan': { billingProvider: 'minimax', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://platform.minimaxi.com/docs/coding-plan/intro', currency: 'CNY', collector: null, planOnly: true },
   'minimax-tokenplan-anthropic': { billingProvider: 'minimax', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://platform.minimaxi.com/docs/coding-plan/claude-code', currency: 'CNY', collector: null, planOnly: true },

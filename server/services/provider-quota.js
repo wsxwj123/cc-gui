@@ -289,7 +289,7 @@ export function pickCandidates(provider) {
   if (custom) return [custom];
   const u = safeURL(provider?.baseURL);
   if (!u) return [];
-  const host = u.hostname.toLowerCase();
+  const host = u.hostname.toLowerCase().replace(/\.+$/, '');
   const base = provider.baseURL.trim().replace(/\/+$/, '');
   const origin = u.origin;
   // 身份判定统一走预设表(见文件头的三张表);未命中任何预设(null)= 自填第三方,走原逻辑。
@@ -335,7 +335,11 @@ export function pickCandidates(provider) {
   }
   // OpenAI 官方:走本机 codex 通道(candidate 只作分派标记,urls 为空 = 不发任何带 key 的 HTTP)。
   if (presetId === 'openai') return [{ vendor: 'codex', auth: 'none', urls: [] }];
-  if (host === 'api.minimax.cn' || host.includes('minimaxi.com') || host.includes('minimax.io')) {
+  if (
+    host === 'minimaxi.com' || host.endsWith('.minimaxi.com')
+    || host === 'minimax.io' || host.endsWith('.minimax.io')
+    || host === 'minimax.cn' || host.endsWith('.minimax.cn')
+  ) {
     return [{ vendor: 'minimax', auth: 'bearer', urls: [`${origin}/v1/token_plan/remains`] }];
   }
   if (host === 'opencode.ai') {
