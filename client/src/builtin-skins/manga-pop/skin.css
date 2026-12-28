@@ -78,7 +78,7 @@ body[data-cgui-manga-pop] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[
   box-shadow: 0 0 0 var(--mg-offset);
 }
 body[data-cgui-manga-pop] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed="true"] {
-  background: #e62e2d;
+  background: #cf2322;
   color: #ffffff;
   font-weight: 800;
 }
@@ -114,7 +114,7 @@ body[data-cgui-manga-pop] [data-cgui="composer"] {
   border-color: #00f5d4;
 }
 body[data-cgui-manga-pop] [data-cgui="send-btn"] {
-  background: #e62e2d;
+  background: #cf2322;
   color: #ffffff;
   border: 1.5px solid var(--mg-ink);
   border-radius: 5px;

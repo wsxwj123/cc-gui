@@ -162,13 +162,25 @@ export function useLayoutBudget({
     recentPaneOrder,
   ]);
 
+  const userSizedRef = useRef((() => {
+    try {
+      return localStorage.getItem('cgui-right-panel-width') != null;
+    } catch {
+      return false;
+    }
+  })());
+
   useLayoutEffect(() => {
     const shellEl = rightShellRef?.current;
     if (!shellEl || document.documentElement.hasAttribute('data-cgui-resizing')) return;
     if (budget.expanded) {
-      shellEl.style.width = '';
+      shellEl.style.removeProperty('width');
     } else if (Number.isFinite(budget.rightRenderWidth) && budget.rightRenderWidth > 0) {
-      shellEl.style.width = `${budget.rightRenderWidth}px`;
+      if (userSizedRef.current) {
+        shellEl.style.setProperty('width', `${budget.rightRenderWidth}px`, 'important');
+      } else {
+        shellEl.style.width = `${budget.rightRenderWidth}px`;
+      }
     }
   }, [rightShellRef, budget.expanded, budget.rightRenderWidth]);
 
@@ -201,12 +213,13 @@ export function useLayoutBudget({
       : MAX_PANEL_WIDTH;
     const maxDragW = isOverlay ? maxOverlayW : maxDockedW;
 
-    const overlayRenderedW = shellEl && shellEl.offsetWidth > 0
+    const renderedW = shellEl && shellEl.offsetWidth > 0
       ? Math.round(shellEl.offsetWidth)
-      : curBudget?.rightRenderWidth;
-    const startW = isOverlay
-      ? Math.max(MIN_PANEL_WIDTH, Math.min(maxDragW, clampPanelWidth(overlayRenderedW, rightWidthRef.current)))
-      : Math.max(MIN_PANEL_WIDTH, Math.min(maxDragW, clampPanelWidth(rightWidthRef.current, DEFAULT_RIGHT_PANEL_WIDTH)));
+      : (isOverlay ? curBudget?.rightRenderWidth : rightWidthRef.current);
+    const startW = Math.max(
+      MIN_PANEL_WIDTH,
+      Math.min(maxDragW, clampPanelWidth(renderedW, isOverlay ? rightWidthRef.current : DEFAULT_RIGHT_PANEL_WIDTH)),
+    );
 
     let zoom = 1;
     try {
@@ -277,6 +290,7 @@ export function useLayoutBudget({
         return;
       }
       const commitW = Math.min(latestW, maxDragW);
+      userSizedRef.current = true;
       const saved = writeUnifiedRightPanelWidth(commitW);
       try {
         flushSync(() => {
@@ -287,7 +301,7 @@ export function useLayoutBudget({
         rightWidthRef.current = saved;
         setRightWidth(saved);
       }
-      if (shellEl) shellEl.style.width = `${commitW}px`;
+      if (shellEl) shellEl.style.setProperty('width', `${commitW}px`, 'important');
       cleanupListeners();
     };
 
@@ -304,10 +318,13 @@ export function useLayoutBudget({
   const resetRightPanelWidth = useCallback(() => {
     const id = rightPanelIdRef.current;
     if (!id) return;
+    userSizedRef.current = true;
     const saved = writeUnifiedRightPanelWidth(DEFAULT_RIGHT_PANEL_WIDTH);
     rightWidthRef.current = saved;
     setRightWidth(saved);
-  }, []);
+    const shellEl = rightShellRef?.current;
+    if (shellEl) shellEl.style.setProperty('width', `${saved}px`, 'important');
+  }, [rightShellRef]);
 
   return {
     stageWidth,

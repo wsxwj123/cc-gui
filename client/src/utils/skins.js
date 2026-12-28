@@ -389,6 +389,18 @@ export async function loadT2(id, manifest, texts = null, gen = null) {
     t2.styleNodes.push(node);
   }
   ensureResizeStylesOnTop();
+  // 切换皮肤瞬间屏蔽 1 帧过渡并同步提交初始几何，避免重型皮肤 transition: all !important 导致面板蠕动；
+  // 随后立即移除，不影响皮肤自身后续任何交互过渡动画。
+  let snapStyle = null;
+  try {
+    snapStyle = document.createElement('style');
+    snapStyle.setAttribute('data-cgui-skin-snap', '1');
+    snapStyle.textContent = ':root:not(#__cgui_never__):not(#__cgui_never__):not(#__cgui_never__) *, :root:not(#__cgui_never__):not(#__cgui_never__):not(#__cgui_never__) *::before, :root:not(#__cgui_never__):not(#__cgui_never__):not(#__cgui_never__) *::after { transition: none !important; transition-duration: 0s !important; }';
+    document.head.appendChild(snapStyle);
+    void document.documentElement.offsetHeight;
+  } catch {} finally {
+    try { snapStyle?.remove(); } catch {}
+  }
   skinTrace('loadT2:styles-appended', { id, gen, n: t2.styleNodes.length });
   if (js) {
     // Blob-URL 经典脚本(对齐 dsh 执行模型);皮肤脚本用 window.__cguiSkinDispose 注册卸载器。

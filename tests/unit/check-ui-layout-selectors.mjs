@@ -242,22 +242,22 @@ check('C1 顶栏模型组只剩 ProviderSwitcher 与 PaneCountPicker,且顶栏�
   assert.equal((app.match(/<PermissionModeSelector\b/g) || []).length, 1, 'App 里仅首页输入框保留一处 PermissionModeSelector');
 });
 
-check('C2 首页输入框:桌面端单一复合 ModelSelector(permKey=HOME_DRAFT_KEY, effortPermKey=null, drop=up) 紧跟权限模式,无独立 EffortSelector', () => {
-  assert.match(app, /\{!mobileChrome && <ModelSelector[^>]*permKey=\{HOME_DRAFT_KEY\}[^>]*effortPermKey=\{null\}[^>]*drop="up"[^>]*variant="composer"[^>]*\/>\}\s*<PermissionModeSelector\s*\/>/,
-    '首页输入框应依次渲染桌面复合 ModelSelector(HOME_DRAFT_KEY, effortPermKey=null, drop=up, composer) 与 PermissionModeSelector');
+check('C2 首页输入框:全视口渲染单一复合 ModelSelector(permKey=HOME_DRAFT_KEY, effortPermKey=null, drop=up) 紧跟权限模式,无独立 EffortSelector', () => {
+  assert.match(app, /<ModelSelector[^>]*permKey=\{HOME_DRAFT_KEY\}[^>]*effortPermKey=\{null\}[^>]*drop="up"[^>]*variant="composer"[^>]*\/>\s*<PermissionModeSelector\s*\/>/,
+    '首页输入框应依次渲染复合 ModelSelector(HOME_DRAFT_KEY, effortPermKey=null, drop=up, composer) 与 PermissionModeSelector');
   assert.ok(!/<EffortSelector\b/.test(app), '首页不再渲染独立 EffortSelector');
 });
 
-check('C3 会话输入框工具行:桌面复合 ModelSelector 在最左(权限左边),无独立 EffortSelector,手机不加模型选择', () => {
-  assert.match(chat, /\{!mobileChrome && <ModelSelector compact permKey=\{permKey\} tourAnchor=\{paneIsActive\} drop="up" variant="composer" \/>\}/,
-    '桌面端(!mobileChrome)在权限左侧渲染复合 ModelSelector(permKey, drop=up, tourAnchor=paneIsActive, variant=composer)');
+check('C3 会话输入框工具行:全视口在最左(权限左边)渲染复合 ModelSelector 以支持 <640px 原地钻取,无独立 EffortSelector', () => {
+  assert.match(chat, /<ModelSelector compact permKey=\{permKey\} tourAnchor=\{paneIsActive\} drop="up" variant="composer" \/>/,
+    '会话输入框在权限左侧渲染复合 ModelSelector(permKey, drop=up, tourAnchor=paneIsActive, variant=composer)');
   assert.ok(!/<EffortSelector\b/.test(chat), '会话输入框不再渲染独立 EffortSelector');
   const toolsAt = chat.indexOf('className="cgui-composer-tools');
   assert.ok(toolsAt > 0, '找不到 .cgui-composer-tools 工具行');
   const tools = chat.slice(toolsAt, toolsAt + 1600);
   const mAt = tools.indexOf('<ModelSelector compact permKey={permKey} tourAnchor={paneIsActive} drop="up" variant="composer" />');
   const pAt = tools.indexOf('<PermissionModeSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />');
-  assert.ok(mAt >= 0, '工具行最左渲染复合 ModelSelector(桌面端)');
+  assert.ok(mAt >= 0, '工具行最左渲染复合 ModelSelector');
   assert.ok(pAt > mAt, '权限模式紧跟复合模型选择器右侧');
   assert.ok(!tools.includes('{mobileChrome && <PermissionModeSelector'), '旧的「仅手机渲染权限」写法已移除');
   const beforeModel = tools.slice(0, mAt);

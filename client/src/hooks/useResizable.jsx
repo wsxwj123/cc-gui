@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { beginResizeSession } from '../utils/resizeGuard.js';
 
@@ -33,8 +33,25 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
     return initial;
   });
   const [isDragging, setIsDragging] = useState(false);
+  const userSizedRef = useRef((() => {
+    if (!storageKey) return false;
+    try {
+      return Number.isFinite(parseFloat(localStorage.getItem(storageKey)));
+    } catch {
+      return false;
+    }
+  })());
   const sizeRef = useRef(size);
   sizeRef.current = size;
+
+  // 若用户已拖过或已有持久化宽度，用内联 !important 压过第三方重型皮肤的 width/height !important 锁死。
+  useLayoutEffect(() => {
+    if (!userSizedRef.current) return;
+    const el = targetRef?.current;
+    if (!el || document.documentElement.hasAttribute('data-cgui-resizing')) return;
+    const prop = axis === 'x' ? 'width' : 'height';
+    el.style.setProperty(prop, `${size}px`, 'important');
+  }, [size, axis, targetRef]);
 
   const boundsRef = useRef({ min, max, initial });
   boundsRef.current = { min, max, initial };
@@ -149,7 +166,8 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
         cleanup(false);
         return;
       }
-      // 先 flushSync 同步落入真实 React DOM，再写最终 DOM 与持久化，最后清 CSSOM 守卫防 1 帧回弹
+      // 先 flushSync 同步落入真实 React DOM，再以内联 !important 写最终尺寸压过第三方皮肤 !important 锁死，最后清 CSSOM 守卫防回弹
+      userSizedRef.current = true;
       try {
         flushSync(() => {
           sizeRef.current = latest;
@@ -162,7 +180,7 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
       if (storageKey) {
         try { localStorage.setItem(storageKey, String(latest)); } catch {}
       }
-      if (el) el.style[prop] = `${latest}px`;
+      if (el) el.style.setProperty(prop, `${latest}px`, 'important');
       cleanup(false);
     };
 
@@ -184,7 +202,8 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
     const rendered = Math.max(effMin, Math.min(effMax, rawInitial));
     const el = targetRef?.current || null;
     const prop = axis === 'x' ? 'width' : 'height';
-    if (el) el.style[prop] = `${rendered}px`;
+    userSizedRef.current = true;
+    if (el) el.style.setProperty(prop, `${rendered}px`, 'important');
     sizeRef.current = rawInitial;
     setSize(rawInitial);
     if (storageKey) {

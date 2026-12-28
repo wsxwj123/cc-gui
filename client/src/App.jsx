@@ -2915,7 +2915,7 @@ function EmptyState({ tabIndex = 0 }) {
 // 挂载后的队列排空机制(drainKey 首轮 poll)自动把它经 handleSend 发出,全程走既有
 // 发送链路零旁路。扁平规范首建:小圆角/发丝描边/纯色面/无阴影。icon 与称呼读
 // readHomeCustom 占位(r11-③ 皮肤接管 home.icon/home.greeting),当前为内置默认。
-function HomeState({ tabIndex = 0, mobileChrome = false }) {
+function HomeState({ tabIndex = 0 }) {
   const projects = useStore((s) => s.projects);
   const selectedProject = useStore((s) => s.selectedProject);
   const displayName = useStore((s) => s.displayName); // r11-⑫ 称呼(多端共享)
@@ -3403,7 +3403,7 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
             className="w-full bg-transparent px-3.5 pt-3 pb-1 text-[0.875rem] text-ink font-body resize-none focus:outline-none placeholder-ink-ghost"
           />
           <div className="cgui-composer-tools flex items-center gap-1.5 px-2 pb-2">
-            {!mobileChrome && <ModelSelector compact permKey={HOME_DRAFT_KEY} effortPermKey={null} drop="up" variant="composer" />}
+            <ModelSelector compact permKey={HOME_DRAFT_KEY} effortPermKey={null} drop="up" variant="composer" />
             <PermissionModeSelector />
             <button
               type="button"
@@ -14252,7 +14252,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
             : '会话信息')
           : (hitPctValue !== null
             ? (
-              <span className="inline-flex items-center">
+              <span>
                 <span className="cgui-ctx-hit-prefix">命中 {hitPctValue}% ·&nbsp;</span>
                 <span>{fmtTok(contextTokens)}/{winLabel}</span>
               </span>
@@ -17150,6 +17150,7 @@ export default function App() {
     const st = useStore.getState();
     if (!st.sidebarCollapsed) st.toggleSidebar();
     if (st.paneCount > 1) st.setPaneCount(1);
+    setRightPanel(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isMobile]);
 

@@ -354,9 +354,9 @@
   --color-ink-faint: #71717E;
   --color-ink-ghost: #484854;
 
-  /* 深色默认强调色：低饱和暖陶土(配白字对比度 ≥ 4.6:1 过 AA) */
-  --color-accent: #C0522E;
-  --color-accent-hover: #D4633E;
+  /* 深色默认强调色：低饱和暖陶土(配白字对比度 5.44:1 充裕过 AA) */
+  --color-accent: #B44724;
+  --color-accent-hover: #C85631;
   --color-accent-subtle: rgba(217, 110, 72, 0.16);
   --color-accent-muted: rgba(217, 110, 72, 0.30);
   --color-on-accent: #FFFFFF;
@@ -2756,7 +2756,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   border: none;
   border-radius: var(--radius-control);
   box-shadow: var(--shadow-accent);
-  transition: transform 0.12s ease, box-shadow 0.18s ease, background 0.18s ease;
+  transition: transform 0.12s ease, box-shadow 0.18s ease;
 }
 .btn-accent:hover { background: var(--color-accent-hover); box-shadow: var(--shadow-accent-hover); }
 .btn-accent:active { transform: scale(0.98); }
