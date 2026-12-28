@@ -50,6 +50,11 @@ function makeTempHome(prefix = 'r322-home-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
+function removeTempDir(dir) {
+  // Windows 上子进程退出后文件句柄释放存在短暂延迟，带重试避免 EBUSY / EPERM
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
 function startBackend({ home, port }) {
   const env = { ...process.env };
   for (const k of Object.keys(env)) {
@@ -219,7 +224,7 @@ test('R1: piped stderr 断流后触发 stderr 日志不进入 EPIPE 死循环写
     );
   } finally {
     await forceKill(proc);
-    fs.rmSync(home, { recursive: true, force: true });
+    removeTempDir(home);
   }
 });
 
@@ -244,7 +249,7 @@ test('R2: 高频突发调用 writeCrashLog 受滑窗限流，不得 200 条全�
     assert.equal(parsed[0].type, 'uncaughtException', '首条记录 type 须保持 uncaughtException');
     assert.ok(parsed[0].stack.includes('storm-0'), '首条记录 stack 须保留首个错误内容');
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   }
 });
 
@@ -263,7 +268,7 @@ test('R3: crash.log 已超过 20 MiB 运行期硬上限时 writeCrashLog 必须�
     assert.equal(written, false, '超过 20 MiB 硬上限后 writeCrashLog 必须返回 false');
     assert.equal(afterSize, beforeSize, `超过硬上限后 crash.log 体积不得增长（前=${beforeSize} 后=${afterSize}）`);
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(dir);
   }
 });
 
@@ -302,10 +307,15 @@ test('G1 回归: 正常 stderr 可写时常规错误日志不影响服务存活�
     assert.equal(health, 200, `/api/health 应仍为 200，实际=${health}`);
 
     await stopGraceful(proc);
-    assert.equal(proc.exit?.code, 0, `SIGTERM 应以退出码 0 退出，实际=${JSON.stringify(proc.exit)}`);
+    if (process.platform === 'win32') {
+      // Windows 不支持 POSIX SIGTERM 优雅信号投递，child.kill('SIGTERM') 会强杀并返回 null/非 0 退出码
+      assert.equal(proc.done, true, `Windows 下 stopGraceful 后进程应已退出，实际=${JSON.stringify(proc.exit)}`);
+    } else {
+      assert.equal(proc.exit?.code, 0, `SIGTERM 应以退出码 0 退出，实际=${JSON.stringify(proc.exit)}`);
+    }
   } finally {
     await forceKill(proc);
-    fs.rmSync(home, { recursive: true, force: true });
+    removeTempDir(home);
   }
 });
 
@@ -351,7 +361,7 @@ test('G2 回归: 端口冲突 EADDRINUSE 退出码 1 并写 crash.log/stderr，�
   } finally {
     await forceKill(proc);
     await new Promise((r) => blocker.close(() => r()));
-    fs.rmSync(home, { recursive: true, force: true });
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTempDir(home);
+    removeTempDir(dir);
   }
 });
