@@ -200,6 +200,15 @@ import { relativeOffsetTop } from './utils/markdownToc.js';
 const ArtifactsPanel = React.lazy(() =>
   import('./components/ArtifactsPanel.jsx').then((m) => ({ default: m.ArtifactsPanel })),
 );
+// r331: 懒加载右侧本地网页预览与统一 1A 元素评论面板。
+const WebPreviewPanel = React.lazy(() =>
+  import('./components/WebPreviewPanel.jsx').then((m) => ({ default: m.WebPreviewPanel })),
+);
+import {
+  hasPendingPreviewAnnotations,
+  hasActivePreviewSession,
+  destroyActivePreviewSession,
+} from './utils/webPreviewSessionState.js';
 import { GuideTour } from './components/GuideTour.jsx';
 import { useResizable as useResizableHook, Splitter as SplitterCmp } from './hooks/useResizable.jsx';
 import { useAtomicIconGroup, useAtomicTopbarGroups } from './hooks/useAtomicIconGroup.js';
@@ -269,7 +278,7 @@ import {
   Archive, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
   Menu, SquarePen, Cpu, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
   Download, ClipboardCopy, LayoutGrid, MoreHorizontal, MoreVertical, Star, Puzzle, Package, LogOut,
-  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock,
+  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock, AppWindow,
 } from './components/Icon.jsx';
 import { buildFontEntries, groupFonts, detectFonts, platformCandidates, queryLocalFontFamilies } from './utils/systemFonts.js';
 import { copyText } from './utils/clipboard.js';
@@ -1268,6 +1277,8 @@ const PANEL_MAP = {
   automations: { label: '定时自动化与收件箱', icon: Clock, component: AutomationsPanel },
   // r303 会话产物抽屉：排在 automations 后、settings 前，保持 Cmd/Ctrl+1..9/0 键序纹丝不动。
   artifacts: { label: '会话产物（Artifacts）', icon: Layers, component: ArtifactsPanel },
+  // r331 本地网页预览：排在 artifacts 后、settings 前，保持 Cmd/Ctrl+1..9/0 键序纹丝不动。
+  preview: { label: '网页预览（本地开发服务）', icon: AppWindow, component: WebPreviewPanel },
   // 文案改名(用户指定,仅显示名,id/组件/事件不动):坞入口叫「设置」,本面板入口叫「通用」。
   settings: { label: '通用', icon: Settings, component: SettingsPanel },
 };
@@ -1530,7 +1541,7 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
 // 保留 PANEL_SHORT 与 PANEL_MAP 原始键序（Cmd/Ctrl+1..9/0 快捷键与视觉顺序解耦、一字不变）。
 const PANEL_SHORT = {
   files: '文件', term: '终端', monitor: '监控', agents: 'Agent', usage: '用量', processes: '进程',
-  changes: '审查', mcp: '工具', skills: '技能', memory: '指令', image: '生图', market: '市场', automations: '自动化', settings: '设置',
+  changes: '审查', mcp: '工具', skills: '技能', memory: '指令', image: '生图', market: '市场', automations: '自动化', artifacts: '产物', preview: '预览', settings: '设置',
 };
 
 // Tracks whether the viewport is phone-sized (≤767px). Drives the mobile
@@ -2458,7 +2469,7 @@ function RightPanel({ panelId, onClose, width, isOverlay = false, isExpanded = f
   // data-cgui-panel:面板容器标识。App 的 Esc 监听靠它判断「这一击落在面板里」
   // (面板内输入框的 Esc 不得外泄到会话级停止监听)。别删。
   return (
-    <div data-cgui-panel style={{ width }} className="panel-flank flex-1 min-w-0 flex flex-col overflow-hidden">
+    <div data-cgui-panel style={{ width }} className="panel-flank flex-1 min-w-0 flex flex-col overflow-hidden bg-canvas text-ink">
       <RightPanelHeader
         panelId={panelId}
         onClose={onClose}
@@ -2477,6 +2488,8 @@ function RightPanel({ panelId, onClose, width, isOverlay = false, isExpanded = f
         >
           {panelId === 'automations' ? (
             <PanelComponent onOpenSession={(run) => openAutomationSession(run, { closePanelOnMobile: isMobile, onClose })} />
+          ) : panelId === 'preview' ? (
+            <PanelComponent isExpanded={isExpanded} onToggleExpand={onToggleExpand} />
           ) : (
             <PanelComponent />
           )}
@@ -3112,6 +3125,11 @@ function HomeState({ tabIndex = 0 }) {
       const fillText = detail.text || '';
       const fillAttach = Array.isArray(detail.attachments) ? detail.attachments : null;
       if (!fillText && !fillAttach) return;
+      const hasExpectedSession = Object.hasOwn(detail, 'expectedSessionId') && detail.expectedSessionId !== undefined;
+      if (hasExpectedSession && detail.expectedSessionId !== null) {
+        detail.onHandled?.({ ok: false, reason: 'session-mismatch' });
+        return;
+      }
       if (detail.append) setText((prev) => (prev && !/\s$/.test(prev) ? prev + ' ' : prev) + fillText);
       else if (fillText) setText(fillText);
       if (fillAttach) {
@@ -3126,6 +3144,7 @@ function HomeState({ tabIndex = 0 }) {
         }
       }
       requestAnimationFrame(() => homeInputRef.current?.focus());
+      detail.onHandled?.({ ok: true, targetKey: HOME_DRAFT_KEY, sessionId: null });
     };
     window.addEventListener('cgui:composer-fill', onFill);
     return () => window.removeEventListener('cgui:composer-fill', onFill);
@@ -13899,6 +13918,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         btwUnread={btwUnread}
         mobileChrome={mobileChrome}
         onAutoContinue={handleAutoContinue}
+        coveredBySubagent={showAgentView}
       />
     </div>
     </>
@@ -16759,15 +16779,44 @@ export default function App() {
   // 修正批#7:原 T5#1 "离开设置面板丢 Provider 表单输入"守卫已删——表单随 Provider tab
   // 迁出设置,脏数据守卫改由 ProviderManagerModal 的关闭路径(Esc/点外/X)承担。
   const rightPanelRef = useRef(null);
+  const closingRightPanelRef = useRef(false);
+  // r331: 统一右侧面板关闭入口。所有令 rightPanel 归 null 的路径（关闭钮、侧栏二次 toggle、快捷键二次关闭、
+  // cgui:open-panel 关闭、Esc 关面板）均经此确认：若网页预览中存在未填评论，先经 confirmDialog 确认，
+  // 确认后按所持 sessionId 销毁预览代理再关闭；取消则留驻不关不清空。
+  const requestCloseRightPanel = useCallback(async () => {
+    if (closingRightPanelRef.current) return;
+    if (hasPendingPreviewAnnotations()) {
+      closingRightPanelRef.current = true;
+      let ok = false;
+      try {
+        ok = await confirmDialog('网页预览中仍有未填入输入框的评论，关闭右侧面板将清空这些评论并释放预览代理。确认关闭？', {
+          danger: true,
+          confirmText: '清空并关闭',
+        });
+      } finally {
+        closingRightPanelRef.current = false;
+      }
+      if (!ok) return;
+    }
+    if (hasActivePreviewSession() || hasPendingPreviewAnnotations()) {
+      void destroyActivePreviewSession();
+    }
+    rightPanelRef.current = null;
+    setRightPanelRaw(null);
+  }, []);
   const setRightPanel = useCallback((next) => {
     const target = typeof next === 'function' ? next(rightPanelRef.current) : next;
+    if (target === null && rightPanelRef.current !== null) {
+      void requestCloseRightPanel();
+      return;
+    }
     rightPanelRef.current = target;
     // r303: 任何路径切至 artifacts 面板时一律关闭任何已打开的 ArtifactDock（含 coexist=true），杜绝双预览并排。
     if (target === 'artifacts') {
       useStore.getState().closeArtifactDock();
     }
     setRightPanelRaw(target);
-  }, []);
+  }, [requestCloseRightPanel]);
   const [tourOpen, setTourOpen] = useState(false); // CK-3 使用指引浮层
   const [tourModal, setTourModal] = useState(true); // 自动弹出=非模态(不拦截顶栏),手动打开=模态
   // r10-10:切官方但未检测到订阅登录 → 顶栏下横幅(可关)。由切换调用点的
@@ -17698,7 +17747,7 @@ export default function App() {
     const st = useStore.getState();
     if (!st.sidebarCollapsed) st.toggleSidebar();
     if (st.paneCount > 1) st.setPaneCount(1);
-    setRightPanel(null);
+    if (rightPanelRef.current !== 'preview') setRightPanel(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isMobile]);
 

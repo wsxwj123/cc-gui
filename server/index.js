@@ -76,6 +76,8 @@ import automationsRoutes, { automationsBodyErrorHandler } from './routes/automat
 import artifactsRoutes, { artifactsBodyErrorHandler } from './routes/artifacts.js'; // r303 会话专属 Artifacts 抽屉与安全导出
 import tunnelRoutes from './routes/tunnel.js'; // r335 加密公网隧道控制面
 import remoteHostsRoutes from './routes/remote-hosts.js'; // r335 远程主机 SSH 管理
+import webPreviewRoutes from './routes/web-preview.js'; // r331 本地网页预览控制路由
+import { isActivePreviewProxyOrigin, shutdownWebPreviewProxy } from './services/web-preview-proxy.js';
 import { configureTunnelRuntime, isTunnelActiveOrStarting } from './services/cloudflared-tunnel.js';
 import {
   localOnlyAndScopeGateMiddleware,
@@ -354,9 +356,9 @@ app.use(['/api/cli-installer', '/api/onboarding', '/api/skills'], (_req, res, ne
   res.setHeader('Cache-Control', 'no-store');
   next();
 });
-// r335: 确保 /api/tunnel* 与 /api/remote-hosts* 的全部响应均携带 no-store 头（双轨 OR 匹配）。
+// r335/r331: 确保 /api/tunnel*、/api/remote-hosts* 与 /api/web-preview* 的全部响应均携带 no-store 头（双轨 OR 匹配）。
 app.use((req, res, next) => {
-  if (matchesApiPrefix(req, '/api/tunnel') || matchesApiPrefix(req, '/api/remote-hosts')) {
+  if (matchesApiPrefix(req, '/api/tunnel') || matchesApiPrefix(req, '/api/remote-hosts') || matchesApiPrefix(req, '/api/web-preview')) {
     res.setHeader('Cache-Control', 'no-store');
   }
   next();
@@ -518,8 +520,8 @@ app.use((req, res, next) => {
   const np = req.normalizedPath || req.path || '';
   const rawP = req.path || '';
   const rawNorm = rawP.toLowerCase().replace(/\/+$/, '');
-  // r335: /api/tunnel/* 与 /api/remote-hosts/* 使用路由级 16 KiB 严格 JSON 解析器（双轨 OR 匹配）
-  if (matchesApiPrefix(req, '/api/tunnel') || matchesApiPrefix(req, '/api/remote-hosts')) {
+  // r335/r331: /api/tunnel/*、/api/remote-hosts/*（16 KiB）与 /api/web-preview/*（8 KiB）使用路由级严格 JSON 解析器（双轨 OR 匹配）
+  if (matchesApiPrefix(req, '/api/tunnel') || matchesApiPrefix(req, '/api/remote-hosts') || matchesApiPrefix(req, '/api/web-preview')) {
     return next();
   }
   if (req.method === 'POST' && (isChatBodyPath(np) || isChatBodyPath(rawP) || isQueueBodyPath(np) || isQueueBodyPath(rawP))) {
@@ -564,6 +566,19 @@ app.use((req, res, next) => {
   if (isProtectedLocalOnlyReq(req) && !isPhysicalLocalRequest(req)) {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该操作仅限本机执行' });
+  }
+  return next();
+});
+// r331: 真正外部来源（非回环 socket 或已配置公网隧道）严禁跳过 authMiddleware，设密环境下未认证远端先返 401；
+// 仅本机回环直连附带边缘隧道标记头（非配置隧道）直接交由 localOnlyAndScopeGateMiddleware 统一返 403 PREVIEW_LOCAL_ONLY 并记入审计计数。
+app.use((req, res, next) => {
+  if (
+    matchesApiPrefix(req, '/api/web-preview')
+    && isLoopbackSocket(req)
+    && !isAnyTunnelReq(req)
+    && hasCfMarkerHeaders(req)
+  ) {
+    return localOnlyAndScopeGateMiddleware(req, res, next);
   }
   return next();
 });
@@ -791,6 +806,7 @@ app.use('/api', artifactsRoutes); // r303 会话专属 Artifacts 聚合与安全
 app.use('/api', artifactsBodyErrorHandler); // 把 /api/artifacts/export 与 /api/files/reveal 的请求体错误映射到契约错误码
 app.use('/api', tunnelRoutes); // r335 加密公网隧道控制面（本机专属 + 路由级 16 KiB JSON 解析）
 app.use('/api', remoteHostsRoutes); // r335 远程主机 SSH 管理（本机专属 + 路由级 16 KiB JSON 解析）
+app.use('/api', webPreviewRoutes); // r331 本地网页预览控制路由（本机专属 + 路由级 8 KiB JSON 解析）
 configureTunnelRuntime({ port: PORT, broadcastLocal: broadcastLocalOnly });
 // r151b:向 chat.js 挂跨会话钩子 —— /chat 入口钩子常驻(请求没带两个新字段时立即放行),回合开始 / 结束钩子只在总开关开着时挂。
 // 在 server.listen 之前做,保证第一个 /chat 请求到来时入口钩子已在位。
@@ -1190,33 +1206,46 @@ const server = createServer(app);
 const wss = new WebSocketServer({
   server,
   path: '/ws',
-  verifyClient: (info) => {
-    // 整段(Host 门、来源校验、密码闸)包进同一个 try:verifyClient 里的同步异常会冒到 'upgrade'
-    // 事件成未捕获异常,握手既不拒也不放、客户端一直挂着(r156 实测:verifyToken → getSecret
-    // 写盘 EACCES)。任何意外一律按拒绝处理(401)。保持单参数同步返回布尔值的形式,try 才罩得住。
+  verifyClient: (info, done) => {
+    // 整段(Host 门、来源校验、密码闸)包进同一个 try，done() 置于 try/catch 外严格仅调用一次，
+    // 杜绝 completeUpgrade 同步异常重入 catch 导致双调 done()。
+    // 仅活跃预览代理源跨源握手返 403（r331 S5/T16）；其余拦截保持 r155 既有 401 语义零回归。
+    let allowed = false;
+    let rejectStatus = 401;
+    let rejectMessage = 'Unauthorized';
     try {
       // WS 升级不经 express 中间件,须自带 DNS-rebinding 的 Host 白名单(同 HTTP 层)。
-      if (!isAllowedHost(info.req)) { console.warn('[ws] blocked host=%s', requestHostname(info.req) || '(无)'); return false; }
-      // 来源校验：动态托管隧道强校验 Origin === https://<activeHost>（拒缺失与 http://）；其余沿用 checkOriginSafe。
-      const origin = info.origin || info.req?.headers?.origin;
-      const verdict = isManagedTunnelReq(info.req)
-        ? checkManagedTunnelWsOrigin(origin, info.req)
-        : checkOriginSafe(origin, info.req);
-      if (!verdict.ok) {
-        console.warn(`[ws] blocked origin=${logValue(origin)} host=${logValue(requestHostname(info.req))} sfs=${logValue(info.req?.headers?.['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(info.req?.headers?.host)}`);
-        return false;
+      if (!isAllowedHost(info.req)) {
+        console.warn('[ws] blocked host=%s', requestHostname(info.req) || '(无)');
+      } else {
+        // 来源校验：动态托管隧道强校验 Origin === https://<activeHost>（拒缺失与 http://）；其余沿用 checkOriginSafe。
+        const origin = info.origin || info.req?.headers?.origin;
+        const verdict = isManagedTunnelReq(info.req)
+          ? checkManagedTunnelWsOrigin(origin, info.req)
+          : checkOriginSafe(origin, info.req);
+        if (!verdict.ok) {
+          console.warn(`[ws] blocked origin=${logValue(origin)} host=${logValue(requestHostname(info.req))} sfs=${logValue(info.req?.headers?.['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(info.req?.headers?.host)}`);
+          if (isActivePreviewProxyOrigin(origin)) {
+            rejectStatus = 403;
+            rejectMessage = 'Forbidden';
+          }
+        } else if (isTauriHost() && isLocalReq(info.req) && !windowCredentialOk(info.req) && !windowLoginCookieOk(info.req)) {
+          // r250 安全修复(第 2 轮):原生桌面宿主下,本机回环 WS 必须带窗口凭证或有效登录 Cookie。
+          allowed = false;
+        } else {
+          allowed = Boolean(isAuthorized(info.req));
+        }
       }
-      // r250 安全修复(第 2 轮):原生桌面宿主下,本机回环 WS(主连接、终端面板的第二条连接、
-      // term-open 等控制帧)必须带窗口凭证;有密码时带有效登录 Cookie 的本机浏览器照常放行。
-      if (isTauriHost() && isLocalReq(info.req)) {
-        if (!windowCredentialOk(info.req) && !windowLoginCookieOk(info.req)) return false;
-      }
-      return isAuthorized(info.req);
     } catch (e) {
+      allowed = false;
       try { console.warn('[ws] blocked origin=null host=null sfs=null rule=internal-error rawHost=null'); } catch {}
       // 另记一行异常原因(只记异常信息,不记请求里任何客户端可控的内容),便于查根因(如 EACCES)。
       try { console.warn('[ws] internal error, handshake rejected: %s', logValue(e?.message)); } catch {}
-      return false;
+    }
+    if (allowed) {
+      done(true);
+    } else {
+      done(false, rejectStatus, rejectMessage);
     }
   },
 });
@@ -1501,6 +1530,7 @@ process.on('unhandledRejection', (reason) => {
 registerShutdownTask('queued-release', () => releaseQueuedForShutdown(queueShutdownDeps, { deadlineMs: RELEASE_DEADLINE_MS - 100 }), { phase: 'release' });
 registerShutdownTask('automations-scheduler', stopAutomationsScheduler, { phase: 'kill' });
 registerShutdownTask('gemini-proxy', () => stopGeminiProxy(), { phase: 'release' });
+registerShutdownTask('web-preview-proxy', () => shutdownWebPreviewProxy(), { phase: 'release' });
 registerShutdownTask('cli-installer', shutdownCliInstaller, { phase: 'kill' });
 registerShutdownTask('skills-stage-cleanup', cleanupAllSkillStagesSync, { phase: 'kill' });
 installShutdownSignals();

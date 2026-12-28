@@ -10,7 +10,7 @@
 // 的 ICON_SEMANTIC_NAMES 白名单一致(单测跨文件钉死);未映射图标 wrap(null) 仅包装。
 import { useSyncExternalStore } from 'react';
 import {
-  Activity as L_Activity, AlertCircle as L_AlertCircle, AlertTriangle as L_AlertTriangle, Archive as L_Archive, ArchiveRestore as L_ArchiveRestore, ArrowDownToLine as L_ArrowDownToLine,
+  Activity as L_Activity, AlertCircle as L_AlertCircle, AlertTriangle as L_AlertTriangle, AppWindow as L_AppWindow, Archive as L_Archive, ArchiveRestore as L_ArchiveRestore, ArrowDownToLine as L_ArrowDownToLine,
   ArrowLeft as L_ArrowLeft, ArrowRight as L_ArrowRight, AtSign as L_AtSign, BarChart3 as L_BarChart3, BellOff as L_BellOff, BookOpen as L_BookOpen,
   BookText as L_BookText, Bot as L_Bot, Brain as L_Brain, Calendar as L_Calendar, Camera as L_Camera, Check as L_Check,
   CheckCircle2 as L_CheckCircle2, CheckSquare as L_CheckSquare, ChevronDown as L_ChevronDown, ChevronLeft as L_ChevronLeft, ChevronRight as L_ChevronRight, ChevronUp as L_ChevronUp,
@@ -22,12 +22,12 @@ import {
   HelpCircle as L_HelpCircle, History as L_History, Image as L_Image, KeyRound as L_KeyRound, Layers as L_Layers, LayoutGrid as L_LayoutGrid, ListChecks as L_ListChecks,
   Loader2 as L_Loader2, Lock as L_Lock, LogIn as L_LogIn, LogOut as L_LogOut, MapPin as L_MapPin, Maximize2 as L_Maximize2,
   Menu as L_Menu, MessageSquare as L_MessageSquare, MessageSquareWarning as L_MessageSquareWarning, MessagesSquare as L_MessagesSquare, Minimize2 as L_Minimize2, Minus as L_Minus, Monitor as L_Monitor,
-  Moon as L_Moon, MoreHorizontal as L_MoreHorizontal, MoreVertical as L_MoreVertical, Music as L_Music, Package as L_Package, Palette as L_Palette, PanelLeft as L_PanelLeft, PanelRight as L_PanelRight,
+  Moon as L_Moon, MoreHorizontal as L_MoreHorizontal, MoreVertical as L_MoreVertical, MousePointerClick as L_MousePointerClick, Music as L_Music, Package as L_Package, Palette as L_Palette, PanelLeft as L_PanelLeft, PanelRight as L_PanelRight,
   Paperclip as L_Paperclip, Pencil as L_Pencil, Pin as L_Pin, PinOff as L_PinOff, Play as L_Play, PlayCircle as L_PlayCircle, Plug as L_Plug, Plus as L_Plus,
   Puzzle as L_Puzzle, QrCode as L_QrCode, Redo2 as L_Redo2, RefreshCw as L_RefreshCw, RotateCcw as L_RotateCcw, RotateCw as L_RotateCw, Save as L_Save, Scissors as L_Scissors,
   Search as L_Search, Send as L_Send, Server as L_Server, Settings as L_Settings, Shield as L_Shield, ShieldAlert as L_ShieldAlert,
   ShieldCheck as L_ShieldCheck, ShieldOff as L_ShieldOff, Smartphone as L_Smartphone, Sparkles as L_Sparkles, Square as L_Square, SquarePen as L_SquarePen,
-  Star as L_Star, Sun as L_Sun, Target as L_Target, Terminal as L_Terminal, Trash2 as L_Trash2, Type as L_Type,
+  Star as L_Star, Sun as L_Sun, Tablet as L_Tablet, Target as L_Target, Terminal as L_Terminal, Trash2 as L_Trash2, Type as L_Type,
   SlidersHorizontal as L_SlidersHorizontal, GripVertical as L_GripVertical,
   Undo2 as L_Undo2, Unlock as L_Unlock, User as L_User, Wrench as L_Wrench, X as L_X, XCircle as L_XCircle, Zap as L_Zap,
 } from 'lucide-react';
@@ -69,6 +69,7 @@ function wrap(semantic, Orig) {
 export const Activity = wrap(null, L_Activity);
 export const AlertCircle = wrap(null, L_AlertCircle);
 export const AlertTriangle = wrap("warning", L_AlertTriangle);
+export const AppWindow = wrap(null, L_AppWindow);
 export const Archive = wrap("archive", L_Archive);
 export const ArchiveRestore = wrap(null, L_ArchiveRestore);
 export const ArrowDownToLine = wrap(null, L_ArrowDownToLine);
@@ -144,6 +145,7 @@ export const Monitor = wrap(null, L_Monitor);
 export const Moon = wrap(null, L_Moon);
 export const MoreHorizontal = wrap(null, L_MoreHorizontal);
 export const MoreVertical = wrap(null, L_MoreVertical);
+export const MousePointerClick = wrap(null, L_MousePointerClick);
 export const Music = wrap(null, L_Music);
 export const Package = wrap(null, L_Package);
 export const Palette = wrap(null, L_Palette);
@@ -179,6 +181,7 @@ export const Square = wrap("stop", L_Square);
 export const SquarePen = wrap(null, L_SquarePen);
 export const Star = wrap(null, L_Star);
 export const Sun = wrap(null, L_Sun);
+export const Tablet = wrap(null, L_Tablet);
 export const Target = wrap(null, L_Target);
 export const Terminal = wrap("terminal", L_Terminal);
 export const Trash2 = wrap("delete", L_Trash2);

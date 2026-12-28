@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AppWindow,
   BarChart3,
   BookText,
   Bot,
@@ -45,6 +46,7 @@ const PANEL_ICONS = Object.freeze({
   market: Package,
   automations: Clock,
   artifacts: Layers,
+  preview: AppWindow,
   settings: Settings,
 });
 
@@ -345,8 +347,11 @@ export function RightPanelHeader({
     >
       <div className="flex items-center gap-1.5 min-w-0 flex-1">
         <Icon size={14} className="text-accent shrink-0" />
-        <span className="text-xs font-medium text-ink font-body truncate shrink-0 max-w-[96px]">
-          {meta?.shortLabel || meta?.label || panelId}
+        <span
+          className={`text-xs font-medium text-ink font-body truncate ${panelId === 'preview' ? 'min-w-0 flex-1' : 'shrink-0 max-w-[96px]'}`}
+          title={meta?.label || meta?.shortLabel || panelId}
+        >
+          {panelId === 'preview' ? (meta?.label || '网页预览（本地开发服务）') : (meta?.shortLabel || meta?.label || panelId)}
         </span>
 
         <span
@@ -354,7 +359,9 @@ export function RightPanelHeader({
           data-scope-kind={projectScoped ? 'project' : 'global'}
           data-scope-locked={isLocked && projectScoped ? '1' : '0'}
           title={scopeTitle}
-          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-control text-[0.75rem] font-body min-w-0 flex-1 max-w-[180px] truncate ${
+          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-control text-[0.75rem] font-body truncate ${
+            panelId === 'preview' ? 'shrink-0' : 'min-w-0 flex-1 max-w-[180px]'
+          } ${
             projectScoped && isLocked
               ? 'bg-accent-subtle text-accent'
               : 'bg-[var(--cg-hover)] text-ink-muted'
@@ -421,8 +428,8 @@ export function RightPanelHeader({
           type="button"
           data-testid="right-panel-close-btn"
           onClick={onClose}
-          title="收起面板"
-          aria-label="收起面板"
+          title="关闭面板"
+          aria-label="关闭面板"
           className="w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover transition-colors"
         >
           <X size={14} />

@@ -12,7 +12,7 @@ export const MIN_OVERLAY_W = 260;
 export const MIN_PANEL_WIDTH = 260;
 export const MAX_PANEL_WIDTH = 840;
 export const DEFAULT_RIGHT_PANEL_WIDTH = 360;
-export const MAX_PINNED_PANELS = 14;
+export const MAX_PINNED_PANELS = 15;
 
 export const STORAGE_KEY_PINNED_PANELS = 'cgui-pinned-panels';
 export const STORAGE_KEY_PANEL_WIDTHS = 'cgui-panel-widths';
@@ -35,15 +35,16 @@ export const PANEL_MAP_ORDER = Object.freeze([
   'market',
   'automations',
   'artifacts',
+  'preview',
   'settings',
 ]);
 
-// 14 个功能面板白名单（硬排除独立底栏入口 settings）
+// 15 个功能面板白名单（硬排除独立底栏入口 settings）
 export const TOOL_PANEL_IDS = Object.freeze(PANEL_MAP_ORDER.filter((id) => id !== 'settings'));
 
 export const DEFAULT_PINNED_PANELS = Object.freeze(['files', 'mcp', 'skills', 'market']);
 
-export const EXPANDABLE_PANEL_IDS = Object.freeze(['term', 'changes', 'artifacts']);
+export const EXPANDABLE_PANEL_IDS = Object.freeze(['term', 'changes', 'artifacts', 'preview']);
 
 export const PANEL_META = Object.freeze({
   files: Object.freeze({
@@ -183,6 +184,16 @@ export const PANEL_META = Object.freeze({
     shortLabel: '产物',
     label: '会话产物（Artifacts）',
     scope: 'project',
+    defaultWidth: 460,
+    expandable: true,
+  }),
+  preview: Object.freeze({
+    id: 'preview',
+    shortcutKey: null,
+    navLabel: '网页预览',
+    shortLabel: '预览',
+    label: '网页预览（本地开发服务）',
+    scope: 'global',
     defaultWidth: 460,
     expandable: true,
   }),
