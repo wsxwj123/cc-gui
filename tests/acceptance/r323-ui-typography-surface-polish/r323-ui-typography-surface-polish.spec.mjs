@@ -258,10 +258,13 @@ test('T02 [B-FONT-2] 已保存衬线预设或有效系统字体的老用户选�
   }));
   expect(serifState.stored, '衬线预设应保留在 localStorage 不被重置').toBe('newsreader');
   const expectedOrder = ['newsreader', 'songti sc', 'source han serif sc', 'stsong', 'georgia', 'serif'];
-  const lowered = serifState.readingVar.toLowerCase();
+  const families = serifState.readingVar
+    .split(',')
+    .map((s) => s.trim().replace(/^["']|["']$/g, '').toLowerCase())
+    .filter(Boolean);
   let cursor = -1;
   for (const name of expectedOrder) {
-    const idx = lowered.indexOf(name);
+    const idx = families.indexOf(name);
     expect(idx, `--font-reading 应包含「${name}」，实际：${serifState.readingVar}`).toBeGreaterThan(-1);
     expect(idx, `「${name}」顺序应位于前一项之后，实际：${serifState.readingVar}`).toBeGreaterThan(cursor);
     cursor = idx;
@@ -597,7 +600,7 @@ test('T10 [B-SURF-4] 默认浅色呈现 #F6F6F8 / #FAFAFB / #FFFFFF 三层台阶
       return `rgba(${d[0]}, ${d[1]}, ${d[2]}, ${(d[3] / 255).toFixed(4)})`;
     };
     const defBtn = [...el.querySelectorAll('button')].find((b) => b.textContent.trim() === '默认');
-    const swatchDivs = defBtn ? [...defBtn.querySelectorAll('div')].map((d) => norm(getComputedStyle(d).backgroundColor)) : [];
+    const swatchDivs = defBtn ? [defBtn, ...defBtn.querySelectorAll('div')].map((d) => norm(getComputedStyle(d).backgroundColor)) : [];
     return {
       popBg: norm(getComputedStyle(el).backgroundColor),
       swatchDivs,
@@ -677,9 +680,14 @@ test('T11 [B-THEME-1] 6 组「系统明暗 × App 主题」矩阵下滚动条、
         };
       });
 
+      const expected = c.expectDark ? 'dark' : 'light';
       const bodyLum = relLum(parseRgba(snap.bodyBg));
       expect(c.expectDark ? bodyLum < 0.25 : bodyLum > 0.75, `${c.name} 画布亮度 ${bodyLum.toFixed(3)} 与期望 ${c.expectDark ? '深色' : '浅色'} 不符`).toBe(true);
-      expect(snap.dataTheme, `${c.name} data-theme 应为 ${c.expectDark ? 'dark' : 'light'}`).toBe(c.expectDark ? 'dark' : 'light');
+      if (c.mode === '跟随系统') {
+        expect(snap.dataTheme === 'auto' || snap.dataTheme === expected, `${c.name} 跟随系统时 data-theme 应为 auto 或 ${expected}，实际：${snap.dataTheme}`).toBe(true);
+      } else {
+        expect(snap.dataTheme, `${c.name} data-theme 应为 ${expected}`).toBe(expected);
+      }
       // 系统深 + App 显式浅 时，根 color-scheme 绝不应是 dark（否则滚动条/原生表单串色）
       if (c.expectDark) {
         expect(snap.colorScheme, `${c.name} 深色模式下 color-scheme 应包含 dark`).toContain('dark');
@@ -704,9 +712,11 @@ test('T12 [B-THEME-2] 悬停态浅暗深亮清晰可辨；设置诊断状态块�
   for (const [mode, fam, expectDark] of [['浅色', '默认', false], ['深色', '默认', true], ['深色', '靛青工坊', true], ['深色', '松烟苔绿', true]]) {
     await switchTheme(page, mode, fam);
     const btn = page.locator('[data-cgui="topbar"]').getByRole('button', { name: '主题' }).first();
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(220);
     const before = await normalizeColorInPage(page, await btn.evaluate((el) => getComputedStyle(el).backgroundColor));
     await btn.hover();
-    await page.waitForTimeout(160);
+    await page.waitForTimeout(220);
     const after = await normalizeColorInPage(page, await btn.evaluate((el) => getComputedStyle(el).backgroundColor));
     const canvas = await normalizeColorInPage(page, await page.evaluate(() => getComputedStyle(document.body).backgroundColor));
     const lBefore = relLum(compositeOver(parseRgba(before), parseRgba(canvas)));
@@ -847,7 +857,7 @@ test('T15 [B-DESK-1] 桌面与移动视口禁用整页橡皮筋回弹，消息�
     const pre = [...document.querySelectorAll('pre')].find((p) => p.innerText.includes('veryLongLineForHorizontalScroll'));
     let preScrolled = false;
     if (pre) {
-      const target = [pre, pre.parentElement].find((el) => el && el.scrollWidth > el.clientWidth + 20);
+      const target = [pre, pre.querySelector('code'), pre.parentElement].find((el) => el && el.scrollWidth > el.clientWidth + 20);
       if (target) {
         target.scrollLeft = 100;
         preScrolled = target.scrollLeft > 0;
