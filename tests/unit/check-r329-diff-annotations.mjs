@@ -7,7 +7,14 @@ import {
   formatLineRangeLabel,
   extractSelectionSnapshot,
   wrapSafeCodeBlock,
+  wrapSafeInlineCode,
   formatAnnotationsForPrompt,
+  resolveComposerTargetKey,
+  normalizeAnnotationEntry,
+  clampSessionAnnotations,
+  sanitizeStoredAnnotations,
+  MAX_ANNOTATIONS_PER_SESSION,
+  MAX_ANNOTATION_COMMENT_LEN,
 } from '../../client/src/utils/diffAnnotations.js';
 
 let passed = 0;
@@ -197,6 +204,173 @@ test('全部为空批注或空数组时返回空字符串', () => {
   assert.equal(formatAnnotationsForPrompt([]), '');
   assert.equal(formatAnnotationsForPrompt(null), '');
   assert.equal(formatAnnotationsForPrompt([{ filePath: 'a.js', comment: '   \n\t ' }]), '');
+});
+
+test('resolveComposerTargetKey: 单窗格模式精确命中并严禁跨会话错填或误落首页', () => {
+  const sA = { sessionId: 'sid-a', projectHash: 'p1' };
+  const sB = { sessionId: 'sid-b', projectHash: 'p1' };
+  // 单窗格（paneCount=1），后台槽 paneSessions[1] 残留 sB，审查 sA 命中 sA
+  assert.deepEqual(
+    resolveComposerTargetKey({
+      sessionId: 'sid-a',
+      paneSessions: [sA, sB],
+      paneCount: 1,
+      activeTabIndex: 0,
+      selectedSession: sA,
+    }),
+    { matched: true, targetKey: 'sid-a', reason: 'focused-pane' },
+  );
+  // 单窗格锁定到历史会话 sid-b，但 paneCount=1 实际打开的是 sA → 严禁错填到 sA 或已关闭槽 sB
+  assert.deepEqual(
+    resolveComposerTargetKey({
+      sessionId: 'sid-b',
+      paneSessions: [sA, sB],
+      paneCount: 1,
+      activeTabIndex: 0,
+      selectedSession: sA,
+    }),
+    { matched: false, targetKey: null, reason: 'session-not-open' },
+  );
+  // 单窗格 paneSessions 尚未同步但 selectedSession 正是本会话 → 命中 selected-session
+  assert.deepEqual(
+    resolveComposerTargetKey({
+      sessionId: 'sid-a',
+      paneSessions: [],
+      paneCount: 1,
+      activeTabIndex: 0,
+      selectedSession: sA,
+    }),
+    { matched: true, targetKey: 'sid-a', reason: 'selected-session' },
+  );
+  // 首页无任何打开窗格 → 严禁静默落 HOME_DRAFT_KEY 错填
+  assert.deepEqual(
+    resolveComposerTargetKey({
+      sessionId: 'sid-missing',
+      paneSessions: [null],
+      paneCount: 1,
+      activeTabIndex: 0,
+      selectedSession: null,
+    }),
+    { matched: false, targetKey: null, reason: 'session-not-open' },
+  );
+});
+
+test('resolveComposerTargetKey: 多窗格聚焦窗格优先，锁定面板命中同会话窗格且绝不跨会话错填', () => {
+  const pane0 = { sessionId: 'sid-a', projectHash: 'p1' };
+  const pane1 = { sessionId: 'sid-b', projectHash: 'p2' };
+  const draft1 = { sessionId: null, projectHash: 'p2', draftId: 'd100-1' };
+
+  // 聚焦在第 2 窗格且打开同会话 sid-b，命中 focused-pane
+  assert.deepEqual(
+    resolveComposerTargetKey({
+      sessionId: 'sid-b',
+      paneSessions: [pane0, pane1],
+      paneCount: 2,
+      activeTabIndex: 1,
+      selectedSession: pane0,
+    }),
+    { matched: true, targetKey: 'sid-b', reason: 'focused-pane' },
+  );
+
+  // 多窗格同开同一 sessionId（如均开 sid-a）且聚焦第 2 窗格，优先走 focused-pane
+  const pane1Same = { sessionId: 'sid-a', projectHash: 'p1' };
+  assert.deepEqual(
+    resolveComposerTargetKey({
+      sessionId: 'sid-a',
+      paneSessions: [pane0, pane1Same],
+      paneCount: 2,
+      activeTabIndex: 1,
+      selectedSession: pane0,
+    }),
+    { matched: true, targetKey: 'sid-a', reason: 'focused-pane' },
+  );
+
+  // 锁定面板审查 sid-a，当前焦点在第 2 窗格（草稿），但第 1 窗格开着 sid-a → 精准命中 open-pane
+  assert.deepEqual(
+    resolveComposerTargetKey({
+      sessionId: 'sid-a',
+      paneSessions: [pane0, draft1],
+      paneCount: 2,
+      activeTabIndex: 1,
+      selectedSession: pane0,
+    }),
+    { matched: true, targetKey: 'sid-a', reason: 'open-pane' },
+  );
+
+  // 锁定面板审查未在任何已打开窗格挂载的会话 sid-archived → 拒绝跨会话错填进 pane0 或 draft1
+  assert.deepEqual(
+    resolveComposerTargetKey({
+      sessionId: 'sid-archived',
+      paneSessions: [pane0, draft1],
+      paneCount: 2,
+      activeTabIndex: 1,
+      selectedSession: pane0,
+    }),
+    { matched: false, targetKey: null, reason: 'session-not-open' },
+  );
+});
+
+test('正确处理 \\ No newline at end of file 元信息行（不递增行号）与 Windows CRLF 换行', () => {
+  const diff = [
+    '--- a/src/eof.js',
+    '+++ b/src/eof.js',
+    '@@ -1,3 +1,3 @@',
+    ' const a = 1;',
+    '-const b = 2;',
+    '\\ No newline at end of file',
+    '+const b = 3;',
+    '\\ No newline at end of file',
+    ' const c = 4;',
+  ].join('\r\n');
+
+  const { rows } = parseUnifiedDiffWithLines(diff);
+  assert.equal(rows.length, 4, '\\ No newline 元信息行不应进入渲染行列表');
+  assert.equal(rows[0].content, 'const a = 1;', 'CRLF 尾 \\r 已被规范清除');
+  assert.deepEqual([rows[0].oldLine, rows[0].newLine], [1, 1]);
+  assert.deepEqual([rows[1].oldLine, rows[1].newLine], [2, null]);
+  assert.deepEqual([rows[2].oldLine, rows[2].newLine], [null, 2]);
+  // 紧随元信息行之后的上下文行号不能被多加
+  assert.deepEqual([rows[3].oldLine, rows[3].newLine], [3, 3]);
+  assert.equal(formatLineRangeLabel([rows[2], rows[3]]), 'L2-L3');
+});
+
+test('路径标题内含反引号时动态升级反引号包裹，sessionStorage 脏项清洗过滤缺 id/comment 项', () => {
+  assert.equal(wrapSafeInlineCode('src/demo.js'), '`src/demo.js`');
+  assert.equal(wrapSafeInlineCode('src/a`b.js'), '``src/a`b.js``');
+  assert.equal(wrapSafeInlineCode('`edge`.js'), '`` `edge`.js ``');
+
+  const out = formatAnnotationsForPrompt([
+    { filePath: 'src/a`b.js', lineLabel: 'L3', comment: '检查反引号路径', snippet: '+const k = 1;' },
+  ]);
+  assert.ok(out.includes('### ``src/a`b.js``'), '含反引号路径须升级双反引号包裹');
+
+  const cleaned = sanitizeStoredAnnotations([
+    null,
+    { comment: '缺少 id 的脏数据' },
+    { id: '   ', comment: '空白 id 的脏数据' },
+    { id: 'ok-1', comment: '   ' },
+    { id: 'ok-2', comment: '合法条目', filePath: 'a.js' },
+  ]);
+  assert.equal(cleaned.length, 1);
+  assert.equal(cleaned[0].id, 'ok-2');
+});
+
+test('单会话批注数量上限（100 条）与单条文本上限（2000 字符）防护', () => {
+  const longText = '测'.repeat(MAX_ANNOTATION_COMMENT_LEN + 500);
+  const norm = normalizeAnnotationEntry({ id: 'x', comment: `  ${longText}  `, filePath: 'a.js' });
+  assert.equal(norm.comment.length, MAX_ANNOTATION_COMMENT_LEN);
+  assert.equal(normalizeAnnotationEntry({ id: 'empty', comment: '   ' }), null);
+
+  const many = Array.from({ length: MAX_ANNOTATIONS_PER_SESSION + 25 }, (_, i) => ({
+    id: `id-${i}`,
+    comment: `批注 ${i}`,
+    filePath: 'a.js',
+  }));
+  const clamped = clampSessionAnnotations(many);
+  assert.equal(clamped.length, MAX_ANNOTATIONS_PER_SESSION);
+  // 保留最新的 100 条（跳过最早的 25 条）
+  assert.equal(clamped[0].id, 'id-25');
+  assert.equal(clamped[clamped.length - 1].id, `id-${MAX_ANNOTATIONS_PER_SESSION + 24}`);
 });
 
 console.log(failed ? `\n${passed} 通过，${failed} 失败` : `\n全部通过 (${passed}/${passed})`);

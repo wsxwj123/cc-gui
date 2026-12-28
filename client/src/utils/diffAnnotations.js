@@ -1,16 +1,23 @@
 // r329: Diff 行号元信息解析与审查批注格式化（纯函数模块，无 DOM/React 依赖，裸 node 可直接单测）。
+import { queueKeyFor } from './steerQueue.js';
 
 const HUNK_RANGE_RE = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
 
+export const MAX_ANNOTATIONS_PER_SESSION = 100;
+export const MAX_ANNOTATION_COMMENT_LEN = 2000;
+export const MAX_ANNOTATION_SNIPPET_LEN = 4000;
+
 /**
  * 切分 unified diff 原始行。
- * 保持与原 DiffViewer.parseDiffLines 一致：仅前两行识别 ---/+++ 文件头，
- * 正文里以 --/++ 开头的代码行（如 SQL 注释）不会被误判为文件头。
+ * - 先规范化 Windows CRLF (\r\n / \r) 为 \n，防止行尾残留 \r；
+ * - 仅前两行识别 ---/+++ 文件头，正文里以 --/++ 开头的代码行（如 SQL 注释）不会被误判为文件头；
+ * - 识别 unified diff 的 `\ No newline at end of file` 元信息行（`type: 'meta'`），不计入代码行号。
  */
 export function splitDiffLines(diffText) {
-  return String(diffText || '').split('\n').map((text, i) => {
+  return String(diffText || '').replace(/\r\n?/g, '\n').split('\n').map((text, i) => {
     if (i < 2 && (text.startsWith('+++') || text.startsWith('---'))) return { type: 'file', text };
     if (text.startsWith('@@')) return { type: 'hunk', text };
+    if (text.startsWith('\\ ')) return { type: 'meta', text };
     if (text.startsWith('+')) return { type: 'add', text };
     if (text.startsWith('-')) return { type: 'del', text };
     return { type: 'ctx', text };
@@ -46,7 +53,7 @@ export function parseUnifiedDiffWithLines(diffText) {
   let newCur = null;
 
   for (const line of lines) {
-    if (line.type === 'file') continue;
+    if (line.type === 'file' || line.type === 'meta') continue;
     if (line.type === 'hunk') {
       hunkIndex += 1;
       hunkLineIndex = 0;
@@ -226,6 +233,24 @@ export function wrapSafeCodeBlock(code, lang = 'diff') {
   return `${header}\n${text}\n${fence}`;
 }
 
+/**
+ * 用安全 Markdown 行内代码反引号包裹路径/短文本：自动计算内部最长连续反引号 + 1，
+ * 防止路径包含反引号时破坏标题格式。
+ */
+export function wrapSafeInlineCode(text) {
+  const s = String(text ?? '');
+  let maxBackticks = 0;
+  const matches = s.match(/`+/g);
+  if (matches) {
+    for (const m of matches) {
+      if (m.length > maxBackticks) maxBackticks = m.length;
+    }
+  }
+  const ticks = '`'.repeat(maxBackticks + 1);
+  const needsPad = s.startsWith('`') || s.endsWith('`') || (s.startsWith(' ') && s.endsWith(' ') && s.trim().length > 0);
+  return needsPad ? `${ticks} ${s} ${ticks}` : `${ticks}${s}${ticks}`;
+}
+
 function normalizeSortPath(p) {
   return String(p || '').trim().replace(/\\/g, '/').toLowerCase();
 }
@@ -289,7 +314,7 @@ export function formatAnnotationsForPrompt(annotations) {
       || (a._order - b._order)
     ));
 
-    const lines = [`### \`${group.displayPath}\``];
+    const lines = [`### ${wrapSafeInlineCode(group.displayPath)}`];
     group.items.forEach((item, i) => {
       const loc = item.lineLabel ? `**${item.lineLabel}**：` : '';
       lines.push(`${i + 1}. ${loc}${item.comment}`);
@@ -301,4 +326,90 @@ export function formatAnnotationsForPrompt(annotations) {
   }
 
   return sections.join('\n\n');
+}
+
+/**
+ * 规范化单条批注并强制单条文本/代码片段长度上限，防止超大输入撑爆 sessionStorage 配额。
+ * @param {object} entry
+ * @param {{ requireId?: boolean }} [opts]
+ */
+export function normalizeAnnotationEntry(entry, { requireId = false } = {}) {
+  if (!entry || typeof entry !== 'object') return null;
+  if (requireId && (typeof entry.id !== 'string' || !entry.id.trim())) return null;
+  const rawComment = String(entry.comment ?? '').trim();
+  if (!rawComment) return null;
+  const comment = rawComment.length > MAX_ANNOTATION_COMMENT_LEN
+    ? rawComment.slice(0, MAX_ANNOTATION_COMMENT_LEN)
+    : rawComment;
+  const rawSnippet = entry.snippet == null ? '' : String(entry.snippet);
+  const snippet = rawSnippet.length > MAX_ANNOTATION_SNIPPET_LEN
+    ? `${rawSnippet.slice(0, MAX_ANNOTATION_SNIPPET_LEN)}\n…(已截断)`
+    : rawSnippet;
+  return {
+    ...entry,
+    filePath: String(entry.filePath ?? '').trim(),
+    lineLabel: String(entry.lineLabel ?? '').trim(),
+    snippet,
+    comment,
+  };
+}
+
+/**
+ * 裁剪单会话批注列表至上限（保留最新的 MAX_ANNOTATIONS_PER_SESSION 条）并过滤无效项。
+ */
+export function clampSessionAnnotations(list, maxCount = MAX_ANNOTATIONS_PER_SESSION, opts = undefined) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  const cap = Number.isInteger(maxCount) && maxCount > 0 ? maxCount : MAX_ANNOTATIONS_PER_SESSION;
+  const normalized = [];
+  for (const item of list) {
+    const clean = normalizeAnnotationEntry(item, opts);
+    if (clean) normalized.push(clean);
+  }
+  return normalized.length > cap ? normalized.slice(-cap) : normalized;
+}
+
+/**
+ * 清洗从 sessionStorage 读取的批注列表：过滤缺失 id / comment 的脏项并强制单会话数量与文本上限。
+ */
+export function sanitizeStoredAnnotations(list) {
+  return clampSessionAnnotations(list, MAX_ANNOTATIONS_PER_SESSION, { requireId: true });
+}
+
+/**
+ * 解析审查面板「回填到输入框」的唯一 targetKey，与 FileExplorerPanel.jsx:463 及 ChatInput.jsx permKey 严格同口径：
+ * 1. 仅在当前实际打开的窗格集合 openPanes = paneSessions.slice(0, paneCount) 中查找，忽略已关闭分屏槽残留；
+ * 2. 多窗格同开同一 sessionId 时优先命中 activeTabIndex 对应的聚焦窗格，再回落首个同 sessionId 窗格；
+ * 3. 单窗格模式下若 selectedSession.sessionId === sessionId，回落 queueKeyFor(selectedSession)；
+ * 4. 严禁跨会话静默错填：若面板锁定在会话 A 而主区已打开窗格全是其他会话 B 或在首页，
+ *    返回 `{ matched: false, targetKey: null, reason: 'session-not-open' }`，由 UI 提示用户先打开该会话。
+ */
+export function resolveComposerTargetKey({
+  sessionId = null,
+  paneSessions = [],
+  paneCount = null,
+  activeTabIndex = 0,
+  selectedSession = null,
+} = {}) {
+  if (!sessionId) return { matched: false, targetKey: null, reason: 'no-session' };
+  const panes = Array.isArray(paneSessions) ? paneSessions : [];
+  const visibleCount = Number.isInteger(paneCount) && paneCount > 0
+    ? Math.min(paneCount, panes.length)
+    : panes.length;
+  const openPanes = panes.slice(0, visibleCount);
+  const safeIdx = Number.isInteger(activeTabIndex) && activeTabIndex >= 0 && activeTabIndex < openPanes.length
+    ? activeTabIndex
+    : 0;
+  const focusedPane = openPanes[safeIdx] || null;
+
+  if (focusedPane && focusedPane.sessionId === sessionId) {
+    return { matched: true, targetKey: queueKeyFor(focusedPane), reason: 'focused-pane' };
+  }
+  const matchedPane = openPanes.find((p) => p && p.sessionId === sessionId);
+  if (matchedPane) {
+    return { matched: true, targetKey: queueKeyFor(matchedPane), reason: 'open-pane' };
+  }
+  if (visibleCount <= 1 && selectedSession && selectedSession.sessionId === sessionId) {
+    return { matched: true, targetKey: queueKeyFor(selectedSession), reason: 'selected-session' };
+  }
+  return { matched: false, targetKey: null, reason: 'session-not-open' };
 }

@@ -9,8 +9,13 @@ import {
 } from '../utils/historyOps.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
 import { detectDuplicateBasenames, formatSmartFileParts } from '../utils/fileLabel.js';
-import { formatAnnotationsForPrompt } from '../utils/diffAnnotations.js';
-import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
+import {
+  formatAnnotationsForPrompt,
+  clampSessionAnnotations,
+  normalizeAnnotationEntry,
+  sanitizeStoredAnnotations,
+  resolveComposerTargetKey,
+} from '../utils/diffAnnotations.js';
 
 const ANNOTATION_STORAGE_PREFIX = 'cgui-diff-annotations-';
 const EMPTY_ANNOTATIONS = Object.freeze([]);
@@ -21,7 +26,7 @@ function loadSessionAnnotations(sid) {
     const raw = sessionStorage.getItem(`${ANNOTATION_STORAGE_PREFIX}${sid}`);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return sanitizeStoredAnnotations(parsed);
   } catch {
     return [];
   }
@@ -31,8 +36,9 @@ function persistSessionAnnotations(sid, list) {
   if (!sid) return;
   try {
     const key = `${ANNOTATION_STORAGE_PREFIX}${sid}`;
-    if (!list || list.length === 0) sessionStorage.removeItem(key);
-    else sessionStorage.setItem(key, JSON.stringify(list));
+    const safeList = sanitizeStoredAnnotations(list);
+    if (safeList.length === 0) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, JSON.stringify(safeList));
   } catch {}
 }
 
@@ -326,11 +332,24 @@ export function FileChangesPanel({ sessionId, projectHash }) {
     return map;
   }, [sessionAnnotations]);
 
+  const [filledFlash, setFilledFlash] = useState(false);
+  const [fillWarning, setFillWarning] = useState('');
+  const filledTimerRef = useRef(null);
+  const warningTimerRef = useRef(null);
+  useEffect(() => () => {
+    clearTimeout(filledTimerRef.current);
+    clearTimeout(warningTimerRef.current);
+  }, []);
+  useEffect(() => {
+    setFilledFlash(false);
+    setFillWarning('');
+    clearTimeout(filledTimerRef.current);
+    clearTimeout(warningTimerRef.current);
+  }, [sessionId]);
+
   const addAnnotation = useCallback((changeKey, fallbackFilePath, payload) => {
     if (!sessionId) return;
-    const comment = String(payload?.comment ?? '').trim();
-    if (!comment) return;
-    const entry = {
+    const entry = normalizeAnnotationEntry({
       id: createAnnotationId(),
       changeKey,
       filePath: payload?.filePath || fallbackFilePath || '',
@@ -339,14 +358,15 @@ export function FileChangesPanel({ sessionId, projectHash }) {
       endRowIndex: payload?.endRowIndex,
       startLine: payload?.startLine,
       snippet: payload?.snippet || '',
-      comment,
+      comment: payload?.comment,
       createdAt: Date.now(),
-    };
+    });
+    if (!entry) return;
     setAnnotationsBySession((prev) => {
       const current = Object.prototype.hasOwnProperty.call(prev, sessionId)
         ? prev[sessionId]
         : loadSessionAnnotations(sessionId);
-      const next = [...current, entry];
+      const next = clampSessionAnnotations([...current, entry]);
       persistSessionAnnotations(sessionId, next);
       return { ...prev, [sessionId]: next };
     });
@@ -373,16 +393,30 @@ export function FileChangesPanel({ sessionId, projectHash }) {
   const fillAnnotationsToComposer = useCallback(() => {
     const text = formatAnnotationsForPrompt(sessionAnnotations);
     if (!text) return;
-    // 与 FileExplorerPanel.jsx:463 同口径计算 targetKey：优先匹配当前面板绑定的会话窗格，
-    // 未挂载时落到聚焦窗格或 HOME_DRAFT_KEY，多窗格零串扰。
+    // 与 FileExplorerPanel.jsx:463 及 ChatInput.jsx permKey 严格同口径计算 targetKey：
+    // 仅看前 paneCount 个活跃窗格，优先命中聚焦窗格同会话，再回落首个同会话窗格；
+    // 若面板锁定在未于主区打开的会话，严禁跨会话错填进其他窗格，改为给出清晰内联提示。
     const state = useStore.getState();
-    const panes = Array.isArray(state.paneSessions) ? state.paneSessions : [];
-    const matchedPane = sessionId ? panes.find((p) => p && p.sessionId === sessionId) : null;
-    const focusedPane = panes[state.activeTabIndex || 0] || null;
-    const targetSession = matchedPane || focusedPane || (sessionId ? { sessionId, projectHash } : null);
-    const targetKey = targetSession ? queueKeyFor(targetSession) : HOME_DRAFT_KEY;
-    window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail: { text, append: true, targetKey } }));
-  }, [sessionAnnotations, sessionId, projectHash]);
+    const route = resolveComposerTargetKey({
+      sessionId,
+      paneSessions: state.paneSessions,
+      paneCount: state.paneCount,
+      activeTabIndex: state.activeTabIndex,
+      selectedSession: state.selectedSession,
+    });
+    if (!route.matched || !route.targetKey) {
+      setFillWarning('请先在主区打开该会话后再回填');
+      clearTimeout(warningTimerRef.current);
+      warningTimerRef.current = setTimeout(() => setFillWarning(''), 3000);
+      return;
+    }
+    setFillWarning('');
+    clearTimeout(warningTimerRef.current);
+    window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail: { text, append: true, targetKey: route.targetKey } }));
+    setFilledFlash(true);
+    clearTimeout(filledTimerRef.current);
+    filledTimerRef.current = setTimeout(() => setFilledFlash(false), 1500);
+  }, [sessionAnnotations, sessionId]);
 
   useEffect(() => {
     if (!storageKey) { setReviewedMap({}); return; }
@@ -506,31 +540,38 @@ export function FileChangesPanel({ sessionId, projectHash }) {
       {sessionAnnotations.length > 0 && (
         <div
           data-testid="diff-annotations-summary"
-          className="flex items-center justify-between gap-2 px-2.5 py-1.5 mb-2 rounded-md border border-accent/25 bg-accent-subtle/60"
+          className="mb-2 rounded-md border border-accent/25 bg-accent-subtle/60 px-2.5 py-1.5 space-y-1"
         >
-          <span className="inline-flex items-center gap-1 text-[11px] font-body text-ink shrink-0">
-            <MessageSquare size={11} className="text-accent shrink-0" />
-            <span>{sessionAnnotations.length} 条批注</span>
-          </span>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={fillAnnotationsToComposer}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-body bg-accent text-on-accent hover:bg-accent/90 transition-colors"
-            >
-              <Send size={10} />
-              回填到输入框
-            </button>
-            <button
-              type="button"
-              onClick={clearAnnotations}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-body text-ink-muted hover:text-error hover:bg-error/10 transition-colors"
-              title="清空当前会话全部批注"
-            >
-              <Trash2 size={10} />
-              清空批注
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span className="inline-flex items-center gap-1 text-[11px] font-body text-ink whitespace-nowrap shrink-0">
+              <MessageSquare size={11} className="text-accent shrink-0" />
+              <span>{sessionAnnotations.length} 条批注</span>
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={fillAnnotationsToComposer}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-body bg-accent text-on-accent hover:bg-accent/90 transition-colors whitespace-nowrap shrink-0"
+              >
+                {filledFlash ? <Check size={10} /> : <Send size={10} />}
+                {filledFlash ? '已回填' : '回填到输入框'}
+              </button>
+              <button
+                type="button"
+                onClick={clearAnnotations}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-body text-ink-muted hover:text-error hover:bg-error/10 transition-colors whitespace-nowrap shrink-0"
+                title="清空当前会话全部批注"
+              >
+                <Trash2 size={10} />
+                清空批注
+              </button>
+            </div>
           </div>
+          {fillWarning && (
+            <div role="status" className="text-[10px] font-body text-warning">
+              {fillWarning}
+            </div>
+          )}
         </div>
       )}
       {groupByTurn(changes).map((group) => (

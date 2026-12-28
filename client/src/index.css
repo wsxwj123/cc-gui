@@ -3564,7 +3564,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 }
 .tc-diff-file > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tc-diff-stat { margin-left: auto; flex: none; display: flex; gap: 6px; }
-.tc-diff-rows { overflow: auto; }
+.tc-diff-rows { overflow: auto; container-type: inline-size; }
 .tc-diff-inner { display: grid; min-width: 100%; width: max-content; }
 .tc-dl { display: grid; grid-template-columns: 18px 1fr; align-items: start; color: var(--color-ink-soft); min-width: max-content; }
 .tc-dl[data-diff-line="add"] { background: var(--cg-add); }
@@ -3590,8 +3590,10 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 }
 .tc-diff-note-slot {
   position: sticky; left: 0;
+  box-sizing: border-box;
+  width: min(100cqi, 560px);
+  max-width: 100cqi;
   font-family: var(--font-ui);
-  max-width: min(100%, 560px);
   padding: 6px 8px;
   border-top: 1px solid var(--cg-line);
   border-bottom: 1px solid var(--cg-line);
