@@ -99,6 +99,14 @@ function isSafeBranchName(branch) {
   return branch.split('/').every((s) => s && s !== '.' && s !== '..');
 }
 
+function isSafeSkillRoot(root) {
+  if (root === '') return true;
+  if (typeof root !== 'string' || root.length > 256) return false;
+  if (/[\x00-\x1f\x7f\\]/.test(root)) return false;
+  if (root.startsWith('/') || root.endsWith('/') || root.includes('//')) return false;
+  return root.split('/').every((seg) => seg && seg !== '.' && seg !== '..' && REPO_SEG_RE.test(seg));
+}
+
 function encodePathSegments(p) {
   return String(p || '').split('/').map((seg) => encodeURIComponent(seg)).join('/');
 }
@@ -849,12 +857,14 @@ router.post('/skills/stage/archive', (req, res) => {
     });
   }
 
-  const sendTooLargeAndClose = () => {
+  const sendTooLargeAndClose = (alreadyRead = 0) => {
     if (res.headersSent) return;
+    // 兜底消费 req error 事件，防止早退路径在销毁连接时冒泡未捕获异常
+    req.on('error', () => {});
     res.setHeader('Connection', 'close');
-    // 零缓冲丢弃已入队内核的数据并带兜底上限/超时断开，避免在客户端未读完 413 响应前发送早 RST 引发 write EPIPE
+    // 扣减已读字节：流中超限后额外排水上限 <= 2 MiB，总接收封顶 MAX_ZIP_BYTES + 2 MiB 且 1000ms 硬超时必毁
     let drained = 0;
-    const drainCap = MAX_ZIP_BYTES + 2 * 1024 * 1024;
+    const drainCap = Math.max(0, (MAX_ZIP_BYTES + 2 * 1024 * 1024) - Math.max(0, alreadyRead));
     const killTimer = setTimeout(() => {
       if (!req.destroyed) req.destroy();
     }, 1000);
@@ -879,7 +889,7 @@ router.post('/skills/stage/archive', (req, res) => {
 
   const declaredLen = Number(req.headers['content-length']);
   if (Number.isFinite(declaredLen) && declaredLen > MAX_ZIP_BYTES) {
-    sendTooLargeAndClose();
+    sendTooLargeAndClose(0);
     return;
   }
 
@@ -895,7 +905,7 @@ router.post('/skills/stage/archive', (req, res) => {
       aborted = true;
       chunks.length = 0;
       req.off('data', onData);
-      sendTooLargeAndClose();
+      sendTooLargeAndClose(total);
       return;
     }
     chunks.push(chunk);
@@ -1151,7 +1161,7 @@ router.post('/skills/check-updates', async (_req, res) => {
   const groups = new Map();
   for (const [id, src] of Object.entries(sources)) {
     if (!src?.repo || typeof src?.root !== 'string') continue;
-    if (!isValidSkillId(id) || !isSafeRepoSlug(src.repo)) continue;
+    if (!isValidSkillId(id) || !isSafeRepoSlug(src.repo) || !isSafeSkillRoot(src.root)) continue;
     if (src.branch && !isSafeBranchName(src.branch)) continue;
     const hostKey = src.host || 'github';
     if (typeof hostKey !== 'string' || !Object.hasOwn(HOSTS, hostKey)) continue;
@@ -1162,14 +1172,20 @@ router.post('/skills/check-updates', async (_req, res) => {
   await Promise.all([...groups.values()].map(async (entries) => {
     const [, src0, hostKey0] = entries[0];
     const h = hostOf(hostKey0);
+    let resolvedBranch = typeof src0.branch === 'string' && isSafeBranchName(src0.branch) ? src0.branch : '';
     let dirShas = null;
     if (entries.some(([, s]) => s.sha)) {
       try {
-        const branch = src0.branch || await ghDefaultBranch(src0.repo, hostKey0);
-        const treeRes = await ghJson(h.tree(src0.repo, branch), h.label);
-        dirShas = Object.create(null);
-        for (const t of treeRes.tree || []) if (t.type === 'tree') dirShas[t.path] = t.sha;
-        if (typeof treeRes.sha === 'string') dirShas[''] = treeRes.sha;
+        if (!resolvedBranch) {
+          const defBr = await ghDefaultBranch(src0.repo, hostKey0);
+          if (isSafeBranchName(defBr)) resolvedBranch = defBr;
+        }
+        if (resolvedBranch) {
+          const treeRes = await ghJson(h.tree(src0.repo, resolvedBranch), h.label);
+          dirShas = Object.create(null);
+          for (const t of treeRes.tree || []) if (t.type === 'tree') dirShas[t.path] = t.sha;
+          if (typeof treeRes.sha === 'string') dirShas[''] = treeRes.sha;
+        }
       } catch { dirShas = null; }
     }
     await Promise.all(entries.map(async ([id, src]) => {
@@ -1180,8 +1196,12 @@ router.post('/skills/check-updates', async (_req, res) => {
         updates[id] = { local, remote: null, hasUpdate: src.sha !== dirShas[src.root], via: 'sha' };
         return;
       }
+      const rawBranch = (typeof src.branch === 'string' && isSafeBranchName(src.branch))
+        ? src.branch
+        : resolvedBranch;
+      if (!rawBranch || !isSafeBranchName(rawBranch)) return;
       try {
-        const r = await gfetch(h.raw(src.repo, src.branch, mdPath(src.root)), {
+        const r = await gfetch(h.raw(src.repo, rawBranch, mdPath(src.root)), {
           signal: AbortSignal.timeout(REMOTE_FILE_TIMEOUT_MS),
           maxBytes: MAX_SINGLE_FILE_BYTES,
         });
@@ -1403,6 +1423,6 @@ export function skillsBodyErrorHandler(err, req, res, next) {
 // 导出纯函数供 r124 与 r332 单测复用
 export {
   locateSkills, mdPath, inRoot, relTo, repoNameOf, ghApiBase, ghRawBase, hostOf,
-  isSafeRepoSlug, isSafeBranchName, parseStrictIds,
+  isSafeRepoSlug, isSafeBranchName, isSafeSkillRoot, parseStrictIds,
 };
 export default router;

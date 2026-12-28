@@ -56,24 +56,30 @@ const FORBIDDEN_DICT_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const WIN_RETRYABLE = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const QUOTED_FILE_URL_RE = /(["'])file:\/\/[^"'\r\n]{1,512}\1/gi;
+const FILE_URL_RE = /\bfile:\/\/[^\s'",:;()[\]{}<>]+/gi;
 const QUOTED_WIN_PATH_RE = /(["'])[A-Za-z]:[\\/][^"'\r\n]{1,512}\1/g;
 const QUOTED_UNC_PATH_RE = /(["'])\\\\[A-Za-z0-9._-]+\\[^"'\r\n]{1,512}\1/g;
 const QUOTED_POSIX_PATH_RE = /(["'])\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|srv|root|Library|Applications|proc|sys|dev|usr)\/[^"'\r\n]{1,512}\1/g;
+const QUOTED_ANY_POSIX_PATH_RE = /(["'])\/(?:[^/"'\r\n]+\/)+[^"'\r\n]{1,512}\1/g;
 const POSIX_ABS_PATH_RE = /(?<![A-Za-z0-9:/.-])\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|srv|root|Library|Applications|proc|sys|dev|usr)\/[^\s'",:;()[\]{}<>]+/g;
 const POSIX_DEEP_PATH_RE = /(?<![A-Za-z0-9:/.-])\/(?:[A-Za-z0-9._-]+\/){2,}[^\s'",:;()[\]{}<>]+/g;
 const WIN_ABS_PATH_RE = /\b[A-Za-z]:[\\/][^\s'",:;()[\]{}<>]+/g;
 const WIN_UNC_PATH_RE = /\\\\[A-Za-z0-9._-]+\\[^\s'",:;()[\]{}<>]+/g;
 
 /**
- * 统一对外错误文案净化：先截断防超长输入回溯，再剥离宿主机 POSIX/Windows（含正斜杠与引号内含空格）绝对路径与凭据。
+ * 统一对外错误文案净化：先截断防超长输入回溯，再剥离 file://、宿主机 POSIX/Windows（含正斜杠与引号内含空格/非白名单根）绝对路径与凭据。
  */
 export function sanitizePublicErrorMessage(raw, fallback = '操作失败', maxLen = 200) {
   if (raw === null || raw === undefined) return fallback;
   let text = String(raw).slice(0, 2048);
   text = text
+    .replace(QUOTED_FILE_URL_RE, "'<local-path>'")
+    .replace(FILE_URL_RE, '[path]')
     .replace(QUOTED_UNC_PATH_RE, "'<local-path>'")
     .replace(QUOTED_WIN_PATH_RE, "'<local-path>'")
     .replace(QUOTED_POSIX_PATH_RE, "'<local-path>'")
+    .replace(QUOTED_ANY_POSIX_PATH_RE, "'<local-path>'")
     .replace(WIN_UNC_PATH_RE, '[path]')
     .replace(WIN_ABS_PATH_RE, '[path]')
     .replace(POSIX_ABS_PATH_RE, '[path]')

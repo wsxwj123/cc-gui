@@ -10,15 +10,27 @@ import { detectLocalProxy } from '../routes/version-check.js';
 import { resolveGithubToken, invalidateGithubToken, withGithubAuth } from './github-token.js';
 
 const DEFAULT_PROXY_MAX_BYTES = 10 * 1024 * 1024;
+const SENSITIVE_REDIRECT_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie']);
+
+function stripCrossOriginHeaders(headers) {
+  const out = {};
+  if (!headers || typeof headers !== 'object') return out;
+  for (const [k, v] of Object.entries(headers)) {
+    if (SENSITIVE_REDIRECT_HEADERS.has(String(k).toLowerCase())) continue;
+    out[k] = v;
+  }
+  return out;
+}
 
 // 这里手写标准 CONNECT 隧道(等价 curl -x),仅 skills 的 GitHub/Gitee 请求用,
 // 不设任何全局代理、不碰 claude 子进程环境。仅网络层失败才回落;HTTP 4xx/5xx 正常返回。
-function proxyGet(url, proxyUrl, {
+export function proxyGet(url, proxyUrl, {
   headers = {},
   timeoutMs = 20000,
   redirects = 2,
   signal = null,
   maxBytes = DEFAULT_PROXY_MAX_BYTES,
+  ca = undefined,
 } = {}) {
   const cap = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Number(maxBytes) : DEFAULT_PROXY_MAX_BYTES;
   return new Promise((resolve, reject) => {
@@ -27,8 +39,19 @@ function proxyGet(url, proxyUrl, {
       err.name = 'AbortError';
       return reject(err);
     }
-    const u = new URL(url), p = new URL(proxyUrl);
+    let u, p;
+    try {
+      u = new URL(url);
+      p = new URL(proxyUrl);
+    } catch {
+      return reject(new Error('非法代理或目标 URL'));
+    }
+    if (u.protocol !== 'https:') {
+      return reject(new Error('代理隧道仅允许 HTTPS 目标地址'));
+    }
+
     let settled = false;
+    let redirecting = false;
     let activeReq = null;
     let activeSocket = null;
     const creq = httpRequest({ host: p.hostname, port: Number(p.port) || 80, method: 'CONNECT', path: `${u.hostname}:${u.port || 443}` });
@@ -57,20 +80,47 @@ function proxyGet(url, proxyUrl, {
 
     creq.setTimeout(timeoutMs, () => creq.destroy(new Error('代理连接超时')));
     creq.on('error', (err) => done(err));
+    creq.on('close', () => {
+      if (!settled && !activeSocket) {
+        done(new Error('代理 CONNECT 隧道提前关闭'));
+      }
+    });
     creq.on('connect', (cres, socket) => {
       if (settled) { socket.destroy(); return; }
       activeSocket = socket;
       if (cres.statusCode !== 200) { socket.destroy(); return done(new Error(`代理 CONNECT ${cres.statusCode}`)); }
-      const req = httpsRequest(url, { createConnection: () => socket, agent: false, headers }, (r) => {
+      const req = httpsRequest(url, { createConnection: () => socket, agent: false, headers, ...(ca ? { ca } : {}) }, (r) => {
         if ([301, 302, 307, 308].includes(r.statusCode) && r.headers.location && redirects > 0) {
-          r.resume(); // 丢弃 body
+          let nextUrl;
+          try {
+            nextUrl = new URL(r.headers.location, url);
+          } catch {
+            r.resume();
+            r.destroy();
+            req.destroy();
+            return done(new Error('代理收到非法重定向目标'));
+          }
+          if (nextUrl.protocol !== 'https:') {
+            r.resume();
+            r.destroy();
+            req.destroy();
+            return done(new Error('代理拒绝降级到非 HTTPS 重定向地址'));
+          }
+          const nextHeaders = nextUrl.origin === u.origin ? headers : stripCrossOriginHeaders(headers);
+          redirecting = true;
+          r.resume();
+          r.destroy();
+          req.destroy();
+          try { socket.destroy(); } catch {}
+          activeSocket = null;
           cleanupSignal();
-          return proxyGet(new URL(r.headers.location, url).href, proxyUrl, {
-            headers,
+          return proxyGet(nextUrl.href, proxyUrl, {
+            headers: nextHeaders,
             timeoutMs,
             redirects: redirects - 1,
             signal,
             maxBytes: cap,
+            ...(ca ? { ca } : {}),
           }).then((v) => done(null, v), (e) => done(e));
         }
         const cl = Number(r.headers['content-length']);
@@ -81,6 +131,7 @@ function proxyGet(url, proxyUrl, {
         }
         const chunks = [];
         let total = 0;
+        let ended = false;
         r.on('data', (c) => {
           if (settled) return;
           total += c.length;
@@ -95,6 +146,9 @@ function proxyGet(url, proxyUrl, {
         });
         r.on('error', (err) => done(err));
         r.on('end', () => {
+          ended = true;
+          try { socket.destroy(); } catch {}
+          activeSocket = null;
           if (settled) return;
           const buf = Buffer.concat(chunks, total);
           done(null, {
@@ -106,10 +160,19 @@ function proxyGet(url, proxyUrl, {
             arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
           });
         });
+        r.on('close', () => {
+          try { socket.destroy(); } catch {}
+          activeSocket = null;
+          if (!settled && !ended && !redirecting) {
+            done(new Error('代理响应连接提前关闭'));
+          }
+        });
       });
       activeReq = req;
       req.setTimeout(timeoutMs, () => req.destroy(new Error('代理请求超时')));
-      req.on('error', (err) => done(err));
+      req.on('error', (err) => {
+        if (!redirecting) done(err);
+      });
       req.end();
     });
     creq.end();

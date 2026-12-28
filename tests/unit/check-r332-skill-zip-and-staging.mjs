@@ -4,7 +4,11 @@
 // 大小写覆盖旧键清理与 EXDEV 隐藏目录迁入。
 // Run: node tests/unit/check-r332-skill-zip-and-staging.mjs
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -41,13 +45,18 @@ const {
   sweepSkillStageOnBoot,
 } = await import('../../server/services/skill-staging.js');
 const {
+  default: skillsRouter,
   hostOf,
   isSafeBranchName,
   isSafeRepoSlug,
+  isSafeSkillRoot,
   locateSkills,
   parseStrictIds,
   skillsBodyErrorHandler,
 } = await import('../../server/routes/skills.js');
+const { default: express } = await import('express');
+const { proxyGet } = await import('../../server/utils/github-fetch.js');
+const { sanitizePluginErrorText } = await import('../../server/utils/plugin-git-url.js');
 
 function buildCustomZip(entries) {
   const localParts = [];
@@ -432,6 +441,196 @@ try {
     const dEmpty = createSkillPinnedDispatcher('example.com', { pinnedRecords: [] });
     await dPriv.close().catch(() => {});
     await dEmpty.close().catch(() => {});
+  });
+
+  await run('11. [R4-重要5/6+建议7/8] isSafeSkillRoot、check-updates 穿越/空分支拦截、proxyGet 跨源剥凭证/拒 http 重定向、file:// 脱敏与大日志截断', async () => {
+    // 1. isSafeSkillRoot 校验 + POST /api/skills/check-updates 对 .. 路径与空 branch 零外呼拦截
+    assert.equal(isSafeSkillRoot(''), true);
+    assert.equal(isSafeSkillRoot('skills/my-skill'), true);
+    for (const badRoot of ['../escape', '/abs/path', 'a\\b', 'a/../b', 'a//b', 'a\x00b', './x', 'skills/']) {
+      assert.equal(isSafeSkillRoot(badRoot), false, `非法 root 须被拒: ${JSON.stringify(badRoot)}`);
+    }
+    const stubReqs = [];
+    const fakeGh = http.createServer((req, res) => {
+      stubReqs.push(req.url);
+      res.writeHead(404);
+      res.end();
+    });
+    const miniApp = express();
+    miniApp.use(express.json());
+    miniApp.use('/api', skillsRouter);
+    const miniSrv = http.createServer(miniApp);
+    await Promise.all([
+      new Promise((r) => fakeGh.listen(0, '127.0.0.1', r)),
+      new Promise((r) => miniSrv.listen(0, '127.0.0.1', r)),
+    ]);
+    const prevApi = process.env.CGUI_GITHUB_API_BASE;
+    const prevRaw = process.env.CGUI_GITHUB_RAW_BASE;
+    try {
+      const ghUrl = `http://127.0.0.1:${fakeGh.address().port}`;
+      process.env.CGUI_GITHUB_API_BASE = ghUrl;
+      process.env.CGUI_GITHUB_RAW_BASE = ghUrl;
+      await fs.mkdir(path.join(getSkillsDir(), 'bad-root-sk'), { recursive: true });
+      await fs.writeFile(path.join(getSkillsDir(), 'bad-root-sk', 'SKILL.md'), '---\nname: bad-root-sk\n---\nhi\n');
+      await fs.mkdir(path.join(getSkillsDir(), 'empty-br-sk'), { recursive: true });
+      await fs.writeFile(path.join(getSkillsDir(), 'empty-br-sk', 'SKILL.md'), '---\nname: empty-br-sk\n---\nhi\n');
+      await fs.mkdir(path.join(tmpHome, '.claude-gui'), { recursive: true });
+      await fs.writeFile(path.join(tmpHome, '.claude-gui', 'skill-sources.json'), JSON.stringify({
+        'bad-root-sk': { repo: 'acme/repo', branch: 'main', root: '../escape', host: 'github' },
+        'empty-br-sk': { repo: 'acme/repo', branch: '', root: 'skills/x', host: 'github' },
+      }));
+      const resp = await fetch(`http://127.0.0.1:${miniSrv.address().port}/api/skills/check-updates`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Connection: 'close' },
+        body: '{}',
+      });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.deepEqual(data.updates, {});
+      assert.deepEqual(stubReqs, [], `check-updates 对非法 root 与空 branch 绝不得发出远端请求，实际: ${JSON.stringify(stubReqs)}`);
+    } finally {
+      if (prevApi === undefined) delete process.env.CGUI_GITHUB_API_BASE; else process.env.CGUI_GITHUB_API_BASE = prevApi;
+      if (prevRaw === undefined) delete process.env.CGUI_GITHUB_RAW_BASE; else process.env.CGUI_GITHUB_RAW_BASE = prevRaw;
+      fakeGh.closeAllConnections?.();
+      miniSrv.closeAllConnections?.();
+      await Promise.all([
+        new Promise((r) => fakeGh.close(r)),
+        new Promise((r) => miniSrv.close(r)),
+      ]);
+    }
+
+    // 2. sanitizePublicErrorMessage 脱敏 file:// 与非白名单根引号路径；sanitizePluginErrorText 超大日志入口截断 < 50ms
+    const sFileUrl = sanitizePublicErrorMessage('failed to open file:///Users/alice/secret/a.js and "/custom_root/my dir/secret.key"');
+    assert.ok(!sFileUrl.includes('file://') && !sFileUrl.includes('/Users/alice') && !sFileUrl.includes('custom_root'), `未完全脱敏: ${sFileUrl}`);
+    const t0 = performance.now();
+    sanitizePluginErrorText('x'.repeat(300_000), 1024);
+    assert.ok(performance.now() - t0 < 50, 'sanitizePluginErrorText 300KB 日志耗时须 < 50ms');
+
+    // 3. proxyGet 真实本地 HTTP CONNECT 代理 + 双 HTTPS 源实测：拒绝 http: 重定向、跨源剥离 Authorization/Cookie、同源保留
+    const certDir = await fs.mkdtemp(path.join(tmpHome, 'proxy-ca-'));
+    const keyPath = path.join(certDir, 'key.pem');
+    const certPath = path.join(certDir, 'cert.pem');
+    execFileSync('openssl', [
+      'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+      '-keyout', keyPath, '-out', certPath,
+      '-days', '1', '-subj', '/CN=localhost',
+      '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1',
+    ], { stdio: 'ignore' });
+    const [keyPem, certPem] = await Promise.all([fs.readFile(keyPath), fs.readFile(certPath)]);
+
+    let seenCrossHeaders = null;
+    let seenSameHeaders = null;
+    const srvB = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+      seenCrossHeaders = req.headers;
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('ok-b');
+    });
+    const srvA = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+      if (req.url === '/to-http') {
+        res.writeHead(302, { Location: 'http://127.0.0.1:80/downgrade' });
+        res.end();
+        return;
+      }
+      if (req.url === '/to-cross') {
+        res.writeHead(302, { Location: `https://127.0.0.1:${srvB.address().port}/dest` });
+        res.end();
+        return;
+      }
+      if (req.url === '/to-same') {
+        res.writeHead(302, { Location: '/same-dest' });
+        res.end();
+        return;
+      }
+      if (req.url === '/same-dest') {
+        seenSameHeaders = req.headers;
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok-same');
+        return;
+      }
+      if (req.url === '/drop') {
+        res.writeHead(200, { 'Content-Length': '100' });
+        res.write('partial');
+        res.socket.destroy();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const tunnels = new Set();
+    const proxySrv = http.createServer((_req, res) => { res.writeHead(405); res.end(); });
+    proxySrv.on('connect', (req, clientSock, head) => {
+      const [h, p] = String(req.url || '').split(':');
+      tunnels.add(clientSock);
+      const up = net.connect(Number(p), h, () => {
+        clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head?.length) up.write(head);
+        up.pipe(clientSock);
+        clientSock.pipe(up);
+      });
+      tunnels.add(up);
+      const dropBoth = () => {
+        tunnels.delete(clientSock);
+        tunnels.delete(up);
+        if (!clientSock.destroyed) clientSock.destroy();
+        if (!up.destroyed) up.destroy();
+      };
+      up.on('error', dropBoth);
+      up.on('close', dropBoth);
+      clientSock.on('error', dropBoth);
+      clientSock.on('close', dropBoth);
+    });
+
+    await Promise.all([
+      new Promise((r) => srvA.listen(0, '127.0.0.1', r)),
+      new Promise((r) => srvB.listen(0, '127.0.0.1', r)),
+      new Promise((r) => proxySrv.listen(0, '127.0.0.1', r)),
+    ]);
+    try {
+      const proxyUrl = `http://127.0.0.1:${proxySrv.address().port}`;
+      const portA = srvA.address().port;
+      const secretHeaders = {
+        Authorization: 'Bearer top-secret-token',
+        'Proxy-Authorization': 'Basic c2VjcmV0',
+        Cookie: 'sid=supersecret',
+        'X-Custom': 'keep-me',
+      };
+
+      // A. 拒绝 302 降级到 http:
+      await assert.rejects(
+        () => proxyGet(`https://127.0.0.1:${portA}/to-http`, proxyUrl, { headers: secretHeaders, ca: certPem }),
+        /非 HTTPS/,
+      );
+
+      // B. 跨源 302 强制剥离 Authorization / Proxy-Authorization / Cookie，保留普通头
+      const crossRes = await proxyGet(`https://127.0.0.1:${portA}/to-cross`, proxyUrl, { headers: secretHeaders, ca: certPem });
+      assert.equal(crossRes.status, 200);
+      assert.equal(await crossRes.text(), 'ok-b');
+      assert.equal(seenCrossHeaders.authorization, undefined, '跨源重定向须剥离 authorization');
+      assert.equal(seenCrossHeaders['proxy-authorization'], undefined, '跨源重定向须剥离 proxy-authorization');
+      assert.equal(seenCrossHeaders.cookie, undefined, '跨源重定向须剥离 cookie');
+      assert.equal(seenCrossHeaders['x-custom'], 'keep-me');
+
+      // C. 同源 302 保留 Authorization
+      const sameRes = await proxyGet(`https://127.0.0.1:${portA}/to-same`, proxyUrl, { headers: secretHeaders, ca: certPem });
+      assert.equal(sameRes.status, 200);
+      assert.equal(seenSameHeaders.authorization, 'Bearer top-secret-token');
+
+      // D. 响应流提前关闭不悬空 Promise，稳定 reject
+      await assert.rejects(
+        () => proxyGet(`https://127.0.0.1:${portA}/drop`, proxyUrl, { ca: certPem }),
+      );
+    } finally {
+      for (const s of tunnels) { try { s.destroy(); } catch {} }
+      tunnels.clear();
+      proxySrv.closeAllConnections?.();
+      srvA.closeAllConnections?.();
+      srvB.closeAllConnections?.();
+      await Promise.all([
+        new Promise((r) => proxySrv.close(r)),
+        new Promise((r) => srvA.close(r)),
+        new Promise((r) => srvB.close(r)),
+      ]);
+    }
   });
 } catch (err) {
   failure = err;

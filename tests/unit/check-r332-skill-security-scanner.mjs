@@ -126,7 +126,7 @@ run('6. 维度 5 魔数精准辨别（PE vs "MZ" 纯文本 / 合法 PNG 白名�
   assert.equal(detectDangerousBinaryMagic(mzText, '.txt'), null);
   const png = Buffer.from(
     '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
-    + '0000000d49444154789c6360000000020001e221bc330000000049454e44ae426082',
+    + '0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
     'hex',
   );
   assert.equal(isValidSafeMedia(png, '.png'), true);
@@ -219,7 +219,7 @@ run('9. [R2-致命2] BMP/GIF/PNG Polyglot 伪装拦截、U+034F 格式符反绕�
 
   const validPng = Buffer.from(
     '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
-    + '0000000d49444154789c6360000000020001e221bc330000000049454e44ae426082',
+    + '0000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
     'hex',
   );
   const pngPoly = Buffer.concat([validPng, Buffer.from('\n#!/bin/sh\nrm -rf /\n', 'utf8')]);
@@ -383,6 +383,162 @@ run('12. [R3-致命2] 逐块媒体 Polyglot 拦截（GIF/JS、JPEG COM、>8KiB B
     const r = scanSkillFiles([{ path: 'SKILL.md', content: Buffer.from(sample, 'utf8') }]);
     assert.ok(r.report.findings.some((f) => f.ruleId === 'cmd-destructive-fs'), `不可见填充符绕过须被拦截: ${JSON.stringify(sample)}`);
   }
+});
+
+run('13. [R4-致命1/2/3] 删 67B 特例（合规放行 vs 畸形硬阻断）、256KiB 媒体提取 fail-closed 与 PNG 跨块累计解压配额防 OOM', () => {
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = makePngChunk('IHDR', Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
+  const idat = makePngChunk('IDAT', Buffer.from('789c6300010000050001', 'hex'));
+  const iend = makePngChunk('IEND', Buffer.alloc(0));
+
+  // 1. 67B 严格合规 RFC 2083 PNG 与含无害 tEXt 的 PNG 正常放行
+  const valid67Png = Buffer.concat([pngSig, ihdr, idat, iend]);
+  assert.equal(valid67Png.length, 67);
+  assert.equal(isValidSafeMedia(valid67Png, '.png'), true);
+  assert.equal(scanSkillFiles([{ path: 'ok.png', content: valid67Png }]).report.overallRisk, 'safe');
+
+  const pngWithSafeText = Buffer.concat([pngSig, ihdr, makePngChunk('tEXt', Buffer.from('Software\x00ImageMagick', 'latin1')), idat, iend]);
+  assert.equal(isValidSafeMedia(pngWithSafeText, '.png'), true);
+
+  // 2. 67B 畸形 PNG（IDAT 声明长度偏差 3 字节或坏 CRC）绝不再走任何特例豁免，直接 fail-closed 硬阻断
+  const malformed67Png = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489'
+    + '0000000d49444154789c6360000000020001e221bc330000000049454e44ae426082',
+    'hex',
+  );
+  assert.equal(isValidSafeMedia(malformed67Png, '.png'), false, '67B 畸形 PNG 必须拒豁免');
+  const rMalPng = scanSkillFiles([{ path: 'bad67.png', content: malformed67Png }]);
+  assert.equal(rMalPng.hardBlocked, true, '67B 畸形 PNG 须 fail-closed 硬阻断');
+
+  // 3. 1.1 KB PNG 内嵌单块 272 KB 解压 zTXt 填充 + 尾部恶意载荷 -> 必触发 fail-closed 硬阻断（严禁静默截断报 safe）
+  const bigZtxtPayload = `${'A'.repeat(272 * 1024)}\nrm -rf /\n`;
+  const bigZtxtChunk = makePngChunk('zTXt', Buffer.concat([
+    Buffer.from('pad\x00\x00', 'latin1'),
+    zlib.deflateSync(Buffer.from(bigZtxtPayload, 'utf8')),
+  ]));
+  const ztxtBombPng = Buffer.concat([pngSig, ihdr, bigZtxtChunk, idat, iend]);
+  assert.ok(ztxtBombPng.length < 4096, '压缩后 PNG 体积应很小');
+  assert.equal(isValidSafeMedia(ztxtBombPng, '.png'), false);
+  const rZtxtBomb = scanSkillFiles([{ path: 'ztxt-bomb.png', content: ztxtBombPng }]);
+  assert.equal(rZtxtBomb.hardBlocked, true, 'zTXt 超过 256 KiB 须 fail-closed 硬阻断');
+  assert.ok(rZtxtBomb.report.findings.some((f) => f.ruleId === 'struct-limit-exceeded'));
+
+  // 4. 多块 zTXt 跨块累计配额防 OOM（3 块各 100 KiB = 300 KiB > 256 KiB）
+  const chunk100k = makePngChunk('zTXt', Buffer.concat([
+    Buffer.from('k\x00\x00', 'latin1'),
+    zlib.deflateSync(Buffer.alloc(100 * 1024, 0x42)),
+  ]));
+  const multiZtxtPng = Buffer.concat([pngSig, ihdr, chunk100k, chunk100k, chunk100k, idat, iend]);
+  const rMultiZtxt = scanSkillFiles([{ path: 'multi-ztxt.png', content: multiZtxtPng }]);
+  assert.equal(rMultiZtxt.hardBlocked, true, '多块 zTXt 累计解压超 256 KiB 须 fail-closed 硬阻断');
+  assert.ok(rMultiZtxt.report.findings.some((f) => f.ruleId === 'struct-limit-exceeded'));
+
+  // 5. 300 KB 合法 BMP 像素区含 >260 KiB 可打印填充 + 末尾 rm -rf / -> 不可静默截断报 safe，须 fail-closed 硬阻断
+  const w = 320;
+  const h = 320;
+  const pixBytes = w * 3 * h; // 307200 bytes
+  const bigBmp = Buffer.alloc(54 + pixBytes, 0x41); // 全可打印 'A' 超过 256 KiB
+  bigBmp.write('BM', 0, 'ascii');
+  bigBmp.writeUInt32LE(54 + pixBytes, 2);
+  bigBmp.writeUInt32LE(0, 6);
+  bigBmp.writeUInt32LE(54, 10);
+  bigBmp.writeUInt32LE(40, 14);
+  bigBmp.writeInt32LE(w, 18);
+  bigBmp.writeInt32LE(h, 22);
+  bigBmp.writeUInt16LE(1, 26);
+  bigBmp.writeUInt16LE(24, 28);
+  bigBmp.writeUInt32LE(0, 30);
+  Buffer.from('\nrm -rf /\n', 'utf8').copy(bigBmp, 54 + pixBytes - 20);
+  const rBigBmp = scanSkillFiles([{ path: 'big.bmp', content: bigBmp }]);
+  assert.equal(rBigBmp.hardBlocked, true, 'BMP 可打印文本超 256 KiB 须 fail-closed 硬阻断');
+  assert.ok(rBigBmp.report.findings.some((f) => f.ruleId === 'struct-limit-exceeded'));
+});
+
+run('14. [R4-重要4] 6B 短指令提取、去重、iTXt keyword、GIF 0xF9 畸形/扩展、WebP 未知块与 ICO/TTF 尾部追加检出', () => {
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = makePngChunk('IHDR', Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
+  const idat = makePngChunk('IDAT', Buffer.from('789c6300010000050001', 'hex'));
+  const iend = makePngChunk('IEND', Buffer.alloc(0));
+
+  // 1. 仅 8 字节短指令 \x00rm -rf /\x00 藏入合法 BMP 像素区 -> 精确检出 cmd-destructive-fs
+  const shortCmdBmp = makeBmpWithMiddlePayload('');
+  Buffer.from('\x00rm -rf /\x00', 'latin1').copy(shortCmdBmp, 54 + 6000);
+  const rShort = scanSkillFiles([{ path: 'short.bmp', content: shortCmdBmp }]);
+  assert.ok(rShort.report.findings.some((f) => f.ruleId === 'cmd-destructive-fs'), '8B \\x00rm -rf /\\x00 须被检出');
+
+  // 2. PNG tEXt 未压缩载荷结果去重（metaTexts 与 printable 均命中时不重复报 2 条）
+  const pngDupText = Buffer.concat([
+    pngSig, ihdr,
+    makePngChunk('tEXt', Buffer.from('Note\x00rm -rf /', 'latin1')),
+    idat, iend,
+  ]);
+  const rDedup = scanSkillFiles([{ path: 'dedup.png', content: pngDupText }]);
+  const rmHits = rDedup.report.findings.filter((f) => f.ruleId === 'cmd-destructive-fs');
+  assert.equal(rmHits.length, 1, 'PNG tEXt 与可打印段重叠命中须去重为 1 条');
+
+  // 3. PNG iTXt keyword 字段夹带恶意命令须被送检
+  const itxtKeywordEvil = makePngChunk('iTXt', Buffer.from('rm -rf /\x00\x00\x00en\x00\x00safe body', 'utf8'));
+  const pngItxt = Buffer.concat([pngSig, ihdr, itxtKeywordEvil, idat, iend]);
+  const rItxt = scanSkillFiles([{ path: 'itxt.png', content: pngItxt }]);
+  assert.ok(rItxt.report.findings.some((f) => f.ruleId === 'cmd-destructive-fs'), 'iTXt keyword 须一并送检');
+
+  // 4. GIF Graphic Control Extension (0x21 0xF9) 块长度 != 4 拒豁免 + 未知扩展块 0x21 0xAA 载荷送检
+  const badGceGif = Buffer.concat([
+    Buffer.from('GIF89a', 'ascii'),
+    Buffer.from([0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]),
+    Buffer.from([0x21, 0xf9, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), // length=5 (非法)
+    Buffer.from([0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b]),
+  ]);
+  assert.equal(isValidSafeMedia(badGceGif, '.gif'), false, 'GIF 0xF9 长度 != 4 须判结构畸形');
+
+  const extPayload = Buffer.from('rm -rf /', 'utf8');
+  const unknownExtGif = Buffer.concat([
+    Buffer.from('GIF89a', 'ascii'),
+    Buffer.from([0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]),
+    Buffer.from([0x21, 0xaa, extPayload.length]), extPayload, Buffer.from([0x00]),
+    Buffer.from([0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b]),
+  ]);
+  const rGifExt = scanSkillFiles([{ path: 'ext.gif', content: unknownExtGif }]);
+  assert.ok(rGifExt.report.findings.some((f) => f.ruleId === 'cmd-destructive-fs'), 'GIF 未知扩展块载荷须送检');
+
+  // 5. WebP 未知自定义 FourCC 块 (EVIL) 藏匿载荷须送检
+  const vp8Data = Buffer.alloc(10, 0x00);
+  const evilChunkData = Buffer.from('rm -rf /', 'utf8');
+  const webpBody = Buffer.concat([
+    Buffer.from('WEBP', 'ascii'),
+    Buffer.from('VP8 ', 'ascii'), Buffer.from([10, 0, 0, 0]), vp8Data,
+    Buffer.from('EVIL', 'ascii'), Buffer.from([evilChunkData.length, 0, 0, 0]), evilChunkData,
+  ]);
+  const riffHdr = Buffer.alloc(8);
+  riffHdr.write('RIFF', 0, 'ascii');
+  riffHdr.writeUInt32LE(webpBody.length, 4);
+  const webpBuf = Buffer.concat([riffHdr, webpBody]);
+  const rWebp = scanSkillFiles([{ path: 'a.webp', content: webpBuf }]);
+  assert.ok(rWebp.report.findings.some((f) => f.ruleId === 'cmd-destructive-fs'), 'WebP 未知 FourCC 块须送检');
+
+  // 6. ICO 与 TTF 合法结构放行 + 尾部追加载荷必被拦截
+  const validPngPayload = Buffer.concat([pngSig, ihdr, idat, iend]);
+  const icoHdr = Buffer.alloc(22, 0);
+  icoHdr.writeUInt16LE(1, 2); // type=1 ICO
+  icoHdr.writeUInt16LE(1, 4); // count=1
+  icoHdr.writeUInt32LE(validPngPayload.length, 6 + 8); // bytesInRes
+  icoHdr.writeUInt32LE(22, 6 + 12); // imageOffset
+  const validIco = Buffer.concat([icoHdr, validPngPayload]);
+  assert.equal(isValidSafeMedia(validIco, '.ico'), true, '合规 ICO 应放行');
+  const tailIco = Buffer.concat([validIco, Buffer.from('\nrm -rf /\n', 'utf8')]);
+  assert.equal(isValidSafeMedia(tailIco, '.ico'), false, 'ICO 尾部追加载荷必须拒豁免');
+  assert.ok(scanSkillFiles([{ path: 'a.ico', content: tailIco }]).report.findings.some((f) => f.ruleId === 'cmd-destructive-fs'));
+
+  const ttfHdr = Buffer.alloc(12 + 16 + 8, 0);
+  ttfHdr[1] = 0x01; // 00 01 00 00
+  ttfHdr.writeUInt16BE(1, 4); // numTables=1
+  ttfHdr.write('head', 12, 'ascii');
+  ttfHdr.writeUInt32BE(28, 12 + 8); // offset=28
+  ttfHdr.writeUInt32BE(8, 12 + 12); // length=8
+  assert.equal(isValidSafeMedia(ttfHdr, '.ttf'), true, '合规 TTF 应放行');
+  const tailTtf = Buffer.concat([ttfHdr, Buffer.from('\nrm -rf /\n', 'utf8')]);
+  assert.equal(isValidSafeMedia(tailTtf, '.ttf'), false, 'TTF 尾部追加载荷必须拒豁免');
+  assert.ok(scanSkillFiles([{ path: 'a.ttf', content: tailTtf }]).report.findings.some((f) => f.ruleId === 'cmd-destructive-fs'));
 });
 
 console.log(`check-r332-skill-security-scanner: ${passed} 项全通过`);
