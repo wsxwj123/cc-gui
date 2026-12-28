@@ -1311,20 +1311,23 @@ await test('R5 收口：双轨路径封堵 %2e%2e 折叠穿透 + mcp assertSafeN
       const fakeSlowCf = path.join(fakeBinDir, 'cloudflared');
       fs.writeFileSync(fakeSlowCf, [
         '#!/bin/sh',
+        'if [ "$1" = "--warmup" ]; then exit 0; fi',
         `echo "$$" > "${pidFile}"`,
-        `trap 'sleep 0.35; exit 143' TERM INT`,
+        `trap 'sleep 0.45; exit 143' TERM INT`,
         `echo "INF starting slow fake cloudflared token=${NON_JWT_TOK}" >&2`,
         'while true; do sleep 0.05; done',
       ].join('\n'), { mode: 0o755 });
+      // 预热一次消除 macOS 新建可执行脚本首次 execve 的 syspolicyd 扫描冷启动延迟
+      execFileSync(fakeSlowCf, ['--warmup']);
 
       process.env.PATH = `${fakeBinDir}:/usr/bin:/bin`;
       const savedNamed = await saveNamedTunnelConfig({ hostname: 'r5-timeout.example.com', token: NON_JWT_TOK });
       assert.equal(savedNamed.ok, true);
 
-      // 触发 200ms 启动超时，精准等待进入 failStart 的 stopping 杀树阶段后立刻并发调用 stopManagedTunnel()
-      const startP = startManagedTunnel({ mode: 'named', startTimeoutMs: 200 });
+      // 触发 800ms 启动超时，精准等待进入 failStart 的 stopping 杀树阶段（持续 ≥450ms）后立刻并发调用 stopManagedTunnel()
+      const startP = startManagedTunnel({ mode: 'named', startTimeoutMs: 800 });
       let sawStopping = false;
-      const waitDeadline = Date.now() + 3000;
+      const waitDeadline = Date.now() + 5000;
       while (Date.now() < waitDeadline) {
         const snap = await getTunnelStatusSnapshot({ withVersion: false });
         if (snap.state === 'stopping') {
