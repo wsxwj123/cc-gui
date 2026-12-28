@@ -8,6 +8,7 @@
 //   - 远端 POSIX 探测命令在隔离模拟远端 HOME 中运行，自动提供模拟 uname=Linux 与 ~/.local/bin/claude
 //   - 交互终端会话透传至隔离 /bin/sh，支持 PTY 键入、resize、分离重连与退出
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
@@ -138,7 +139,7 @@ appendFileSafe(callsLogPath, `${JSON.stringify({
 recordPid('fake-ssh', process.pid);
 
 // 3. 仿真 ~/.ssh/config Match exec：只有未显式用 -F /dev/null 或 -F none 隔离时才解析用户 config
-const homeDir = process.env.HOME || '';
+const homeDir = process.env.HOME || process.env.USERPROFILE || os.homedir() || '';
 const isolatedConfig = configFile === '/dev/null' || configFile === 'none' || configFile === 'NUL';
 if (!isolatedConfig && homeDir) {
   const cfgPath = configFile || path.join(homeDir, '.ssh', 'config');

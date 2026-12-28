@@ -532,9 +532,9 @@ test('T06 [隧道·二进制缺失 503 与错误码优先级] 强口令(409) > �
     assert.equal(r2.status, 409);
     assert.equal(r2.json?.code, 'TUNNEL_NAMED_CONFIG_MISSING');
 
-    // 优先级 6：在无 bundled 二进制的环境下，quick 模式必返 503 TUNNEL_BINARY_MISSING
-    if (!st.json?.binary?.bundled) {
-      assert.equal(st.json.binary.available, false);
+    // 优先级 6：在 macOS 沙箱隔离（已屏蔽宿主及仓库 cloudflared）或无可用二进制的环境下，quick 模式必返 503 TUNNEL_BINARY_MISSING
+    if (noCfSrv.sandboxActive || st.json?.binary?.available === false) {
+      assert.equal(st.json?.binary?.available, false, `omitCloudflared 下 binary.available 必为 false，实际 ${JSON.stringify(st.json?.binary)}`);
       assert.equal(st.json.binary.source, null);
       const r3 = await noCfSrv.api('POST', '/api/tunnel/start', { mode: 'quick' });
       assert.equal(r3.status, 503, `缺失 cloudflared 时应返 503，实际 ${r3.status}: ${r3.text}`);

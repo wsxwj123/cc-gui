@@ -677,10 +677,63 @@ test('T20 [SSH 终端·本机托管交互终端完整生命周期] 打开/工作
   assert.equal(cMissingWd.status, 201);
   const hostIdMissingWd = cMissingWd.json.host.id;
 
+  function drainTermOut(wsClient, termId) {
+    let out = '';
+    for (let i = wsClient.messages.length - 1; i >= 0; i -= 1) {
+      const m = wsClient.messages[i];
+      if (m.type === 'term-out' && m.id === termId) {
+        wsClient.messages.splice(i, 1);
+        out = String(m.data || '') + out;
+      }
+    }
+    return out;
+  }
+
+  async function disposeTrackedTerminal(term, candidates) {
+    if (!term || term.closed || !term.id || !term.generation) return;
+    for (const client of candidates) {
+      if (!client || client.isClosed() || client.ws.readyState !== 1) continue;
+      try {
+        client.send({ type: 'term-close', id: term.id, generation: term.generation });
+        const ack = await client.next(
+          (m) => m.id === term.id && (m.type === 'term-closed' || m.type === 'term-error'),
+          2000,
+        ).catch(() => null);
+        if (ack?.type === 'term-closed') {
+          term.closed = true;
+          return;
+        }
+      } catch { /* 继续尝试接管清理 */ }
+    }
+    if (!term.resumeToken) return;
+    let rescue = null;
+    try {
+      rescue = await openWs(srv.port);
+      rescue.send({
+        type: 'term-open',
+        id: term.id,
+        generation: term.generation,
+        resumeToken: term.resumeToken,
+      });
+      const outcome = await rescue.next(
+        (m) => m.id === term.id && (m.type === 'term-opened' || m.type === 'term-error'),
+        2000,
+      ).catch(() => null);
+      if (outcome?.type === 'term-opened') {
+        rescue.send({ type: 'term-close', id: term.id, generation: outcome.generation });
+        await rescue.next((m) => m.type === 'term-closed' && m.id === term.id, 2000).catch(() => {});
+        term.closed = true;
+      }
+    } catch { /* 兜底清理永不覆盖主异常 */ } finally {
+      rescue?.close();
+    }
+  }
+
   const ws1 = await openWs(srv.port);
   let ws2 = null;
   let tid1 = null;
   let tid2 = null;
+  const trackedTerms = [];
   try {
     // 1) 打开带存在 remoteWorkdir 的托管 SSH 终端
     srv.clearFakeSshPids();
@@ -694,20 +747,19 @@ test('T20 [SSH 终端·本机托管交互终端完整生命周期] 打开/工作
       enterWorkdir: true,
     });
     const opened = await ws1.next((m) => m.type === 'term-opened' && m.id === tid1, 8000);
+    const term1 = { id: tid1, generation: opened.generation, resumeToken: opened.resumeToken, closed: false };
+    trackedTerms.push(term1);
     assert.equal(opened.kind, 'ssh', 'term-opened 须附带 kind: "ssh"');
     assert.equal(opened.sshHostId, hostIdOk);
     assert.ok(String(opened.sshLabel || '').includes('Term-OK'), `sshLabel 应含主机别名，实际 ${opened.sshLabel}`);
     assert.ok(opened.generation && opened.resumeToken, '应返回 generation 与 resumeToken');
 
-    // 交互输入与输出（验证已切入 workspace/app）
+    // 交互输入与输出（验证已切入 workspace/app；按对外终端协议使用 term-in / term-out）
     const marker = `R335_SSH_IO_${uniq()}`;
-    ws1.send({ type: 'term-input', id: tid1, generation: opened.generation, data: `pwd; echo ${marker}\n` });
+    ws1.send({ type: 'term-in', id: tid1, generation: opened.generation, data: `pwd; echo ${marker}\n` });
     let buf = '';
     const gotIo = await waitFor(() => {
-      while (ws1.messages.length) {
-        const m = ws1.messages.shift();
-        if (m.type === 'term-data' && m.id === tid1) buf += String(m.data || '');
-      }
+      buf += drainTermOut(ws1, tid1);
       return buf.includes(marker) && buf.includes('workspace/app');
     }, 6000, 80);
     assert.ok(gotIo, `应在 SSH 终端输出中观测到工作目录与回显标志，实际输出: ${buf.slice(-400)}`);
@@ -723,15 +775,14 @@ test('T20 [SSH 终端·本机托管交互终端完整生命周期] 打开/工作
     ws2.send({ type: 'term-open', id: tid1, generation: opened.generation, resumeToken: opened.resumeToken });
     const resumed = await ws2.next((m) => m.type === 'term-opened' && m.id === tid1, 6000);
     assert.equal(resumed.generation, opened.generation);
+    term1.generation = resumed.generation;
+    if (resumed.resumeToken) term1.resumeToken = resumed.resumeToken;
 
     const marker2 = `R335_SSH_RESUMED_${uniq()}`;
-    ws2.send({ type: 'term-input', id: tid1, generation: resumed.generation, data: `echo ${marker2}\n` });
+    ws2.send({ type: 'term-in', id: tid1, generation: resumed.generation, data: `echo ${marker2}\n` });
     let buf2 = '';
     const gotResumed = await waitFor(() => {
-      while (ws2.messages.length) {
-        const m = ws2.messages.shift();
-        if (m.type === 'term-data' && m.id === tid1) buf2 += String(m.data || '');
-      }
+      buf2 += drainTermOut(ws2, tid1);
       return buf2.includes(marker2);
     }, 6000, 80);
     assert.ok(gotResumed, `重连后应继续正常收发，实际输出: ${buf2.slice(-300)}`);
@@ -739,6 +790,8 @@ test('T20 [SSH 终端·本机托管交互终端完整生命周期] 打开/工作
     // 显式关闭后底层假 ssh 进程退出
     const sshPids = srv.readFakeSshPids();
     ws2.send({ type: 'term-close', id: tid1, generation: resumed.generation });
+    const closed1 = await ws2.next((m) => m.type === 'term-closed' && m.id === tid1, 4000).catch(() => null);
+    if (closed1) term1.closed = true;
     await assertPidsExited(sshPids, 'T20 term-close 假 ssh 进程');
 
     // 2) remoteWorkdir 不存在时打开 enterWorkdir:true → 输出提示并保持远端默认登录 shell 存活可继续键入
@@ -752,28 +805,33 @@ test('T20 [SSH 终端·本机托管交互终端完整生命周期] 打开/工作
       enterWorkdir: true,
     });
     const op2 = await ws2.next((m) => m.type === 'term-opened' && m.id === tid2, 8000);
+    const term2 = { id: tid2, generation: op2.generation, resumeToken: op2.resumeToken, closed: false };
+    trackedTerms.push(term2);
     assert.equal(op2.kind, 'ssh');
 
     const aliveMarker = `R335_STILL_ALIVE_${uniq()}`;
     await sleep(300);
-    ws2.send({ type: 'term-input', id: tid2, generation: op2.generation, data: `echo ${aliveMarker}\n` });
+    ws2.send({ type: 'term-in', id: tid2, generation: op2.generation, data: `echo ${aliveMarker}\n` });
     let bufMiss = '';
     const gotAlive = await waitFor(() => {
-      while (ws2.messages.length) {
-        const m = ws2.messages.shift();
-        if (m.type === 'term-data' && m.id === tid2) bufMiss += String(m.data || '');
-      }
+      bufMiss += drainTermOut(ws2, tid2);
       return bufMiss.includes(aliveMarker);
     }, 6000, 80);
     assert.ok(gotAlive, `远端目录不存在时终端不得直接退出，应保持默认 shell 可交互，实际输出: ${bufMiss.slice(-400)}`);
     ws2.send({ type: 'term-close', id: tid2, generation: op2.generation });
+    const closed2 = await ws2.next((m) => m.type === 'term-closed' && m.id === tid2, 4000).catch(() => null);
+    if (closed2) term2.closed = true;
   } finally {
+    for (const t of trackedTerms) {
+      await disposeTrackedTerminal(t, [ws2, ws1]);
+    }
     ws2?.close();
     ws1.close();
   }
 
   // 3) 应用退出时自动清理活跃托管 SSH 进程（独立子实例）
   const exitSrv = await startIsolatedServer({ tag: 't20-exit-clean' });
+  let ews = null;
   try {
     const ch = await exitSrv.api('POST', '/api/remote-hosts', {
       alias: 'Exit-Clean-SSH',
@@ -782,7 +840,7 @@ test('T20 [SSH 终端·本机托管交互终端完整生命周期] 打开/工作
       authMode: 'agent',
     });
     assert.equal(ch.status, 201);
-    const ews = await openWs(exitSrv.port);
+    ews = await openWs(exitSrv.port);
     exitSrv.clearFakeSshPids();
     const etid = `ssh-exit-${uniq()}`;
     ews.send({ type: 'term-open', id: etid, cols: 80, rows: 24, sshHostId: ch.json.host.id });
@@ -790,9 +848,11 @@ test('T20 [SSH 终端·本机托管交互终端完整生命周期] 打开/工作
     const livePids = exitSrv.readFakeSshPids();
     assert.ok(livePids.length > 0);
     ews.close();
+    ews = null;
     await exitSrv.stop();
     await assertPidsExited(livePids, 'T20 服务退出自动回收托管 SSH 进程');
   } catch (err) {
+    ews?.close();
     await exitSrv.stop().catch(() => {});
     throw err;
   }
