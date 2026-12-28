@@ -6,6 +6,8 @@ import { homedir } from 'os';
 import { checkWorkspacePath } from '../utils/safe-path.js';
 import { loadPty } from './remote-control.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
+import { resolveRemoteHostForTerminal } from '../services/remote-hosts.js';
+import { buildCleanSshEnv, buildSshTerminalArgs } from '../utils/tunnel-ssh-guard.js';
 
 // 内置终端:node-pty ↔ 浏览器 xterm.js 的 WS 桥。
 // 复用现有 /ws 连接(WebSocketServer 带 path 过滤,同 server 再挂第二个 wss 抢不到
@@ -139,6 +141,11 @@ function openFrame(entry, reused) {
     replayFromSeq: entry.buf.length ? entry.buf[0].seq : null,
     replayToSeq: entry.seq,
     truncated: entry.bufTruncated,
+    ...(entry.kind === 'ssh' ? {
+      kind: 'ssh',
+      sshHostId: entry.sshHostId,
+      sshLabel: entry.sshLabel,
+    } : {}),
   };
 }
 
@@ -248,18 +255,43 @@ async function withIdGate(ws, id, run) {
   }
 }
 
-// ── 新建:term-open {id,cols,rows,cwd?} ──
-async function createTerminal(ws, msg, id, attempt) {
-  return withIdGate(ws, id, () => createTerminalLocked(ws, msg, id, attempt));
+// ── 新建:term-open {id,cols,rows,cwd?} 或 {id,cols,rows,sshHostId,enterWorkdir?} ──
+async function createTerminal(ws, msg, id, attempt, wsCtx) {
+  return withIdGate(ws, id, () => createTerminalLocked(ws, msg, id, attempt, wsCtx));
 }
 
-async function createTerminalLocked(ws, msg, id, attempt) {
+async function createTerminalLocked(ws, msg, id, attempt, wsCtx) {
   sweepExpired();
   const cols = clampInt(msg.cols, 20, 500, 100);
   const rows = clampInt(msg.rows, 5, 200, 30);
+  const hasSshHost = msg.sshHostId !== undefined && msg.sshHostId !== null && msg.sshHostId !== '';
+
+  if (hasSshHost) {
+    if (wsCtx && wsCtx.isLocal === false) {
+      return termError(ws, id, 'TERM_LOCAL_ONLY', '托管 SSH 终端仅限电脑本机使用');
+    }
+    if (typeof msg.sshHostId !== 'string') {
+      return termError(ws, id, 'TERM_INVALID_INPUT', 'sshHostId 必须是字符串');
+    }
+    if (msg.cwd != null && msg.cwd !== '') {
+      return termError(ws, id, 'TERM_INVALID_INPUT', 'sshHostId 与 cwd 不可同时传入');
+    }
+  }
+
   const existing = terminals.get(id);
   if (existing) {
     if (existing.ws === ws) {
+      if (hasSshHost) {
+        if (existing.kind === 'ssh' && existing.sshHostId === msg.sshHostId && existing.cols === cols && existing.rows === rows) {
+          send(ws, openFrame(existing, true));
+          replayBuf(ws, existing);
+          return;
+        }
+        return termError(ws, id, 'TERM_OPEN_CONFLICT', '同 id 重复 open 但目标主机/尺寸与现终端不一致');
+      }
+      if (existing.kind === 'ssh') {
+        return termError(ws, id, 'TERM_OPEN_CONFLICT', '同 id 现为 SSH 终端，无法按本地终端复用');
+      }
       // 同连接重复创建:规范化 cwd/cols/rows 一致才幂等返回原项;异参
       // TERM_OPEN_CONFLICT(尺寸变化应走 term-resize,不接受 open 换参)。
       let expectedDir = HOME;
@@ -285,6 +317,41 @@ async function createTerminalLocked(ws, msg, id, attempt) {
   if (terminals.size + openingIds.size > MAX_TERMINALS) {
     return termError(ws, id, 'TERM_LIMIT', `并发终端已达上限(${MAX_TERMINALS}),先关闭一些再开`);
   }
+
+  if (hasSshHost) {
+    const enterWorkdir = msg.enterWorkdir === true;
+    const resolved = resolveRemoteHostForTerminal(msg.sshHostId);
+    if (!resolved.ok) {
+      return termError(ws, id, resolved.code, resolved.error);
+    }
+    let term;
+    try {
+      term = await spawnSshPty({
+        cols,
+        rows,
+        host: resolved.host,
+        sshBin: resolved.sshBin,
+        resolvedIdentityFile: resolved.resolvedIdentityFile,
+        enterWorkdir,
+        remoteIsNonPosix: resolved.remoteIsNonPosix,
+      });
+    } catch (err) {
+      return termError(ws, id, 'TERM_UNAVAILABLE', `无法启动 SSH 终端:${err.message}`);
+    }
+    registerTerminal(ws, id, term, {
+      dir: HOME,
+      cols,
+      rows,
+      generation: 1,
+      restartFrom: null,
+      kind: 'ssh',
+      sshHostId: resolved.host.id,
+      sshLabel: `SSH · ${resolved.host.alias}`,
+      enterWorkdir,
+    }, attempt);
+    return;
+  }
+
   let dir = HOME;
   if (msg.cwd != null && msg.cwd !== '') {
     if (typeof msg.cwd !== 'string') {
@@ -317,6 +384,27 @@ async function createTerminalLocked(ws, msg, id, attempt) {
   registerTerminal(ws, id, term, { dir, cols, rows, generation: 1, restartFrom: null }, attempt);
 }
 
+// 启动托管 SSH 交互 PTY（直接 spawn 绝对路径 OpenSSH，-F none 隔离用户配置，正向白名单 env）
+async function spawnSshPty({ cols, rows, host, sshBin, resolvedIdentityFile, enterWorkdir, remoteIsNonPosix }) {
+  const pty = await loadPty();
+  const args = buildSshTerminalArgs(host, {
+    resolvedIdentityFile,
+    enterWorkdir,
+    remoteIsNonPosix,
+  });
+  const termEnv = buildCleanSshEnv(process.env, {
+    authMode: host.authMode,
+    isTerminal: true,
+  });
+  return pty.spawn(sshBin.path, args, {
+    name: 'xterm-256color',
+    cols,
+    rows,
+    cwd: HOME,
+    env: termEnv,
+  });
+}
+
 // 启动 PTY(新建/重启共用):失败抛出,由调用方映射错误码。
 async function spawnPty({ cols, rows, dir }) {
   const pty = await loadPty();
@@ -341,7 +429,10 @@ async function spawnPty({ cols, rows, dir }) {
 // 登记新 generation 并公布 opened(新建/重启共用),返回是否登记成功。
 // 该次 open/restart 已回过 TERM_OPEN_TIMEOUT(attempt.timedOut)→ 客户端已按失败处理:迟到的 shell
 // 不登记、不公布、直接杀掉 —— 登记了就是 attached 态占名额、任何 sweep 都不碰的幽灵 shell。
-function registerTerminal(ws, id, term, { dir, cols, rows, generation, restartFrom }, attempt) {
+function registerTerminal(ws, id, term, {
+  dir, cols, rows, generation, restartFrom,
+  kind = 'local', sshHostId = null, sshLabel = null, enterWorkdir = false,
+}, attempt) {
   if (attempt?.timedOut) {
     try { term.kill(); } catch {}
     return false;
@@ -350,6 +441,7 @@ function registerTerminal(ws, id, term, { dir, cols, rows, generation, restartFr
     id, generation, pid: term.pid, term, ws, cwd: dir, cols, rows,
     resumeToken: newToken(), seq: 0, buf: [], bufBytes: 0, bufTruncated: false,
     detachedAt: null, startedAt: Date.now(), lastAttachAt: Date.now(), restartFrom,
+    kind, sshHostId, sshLabel, enterWorkdir,
   };
   terminals.set(id, entry);
   term.onData((chunk) => {
@@ -375,11 +467,11 @@ function registerTerminal(ws, id, term, { dir, cols, rows, generation, restartFr
 // ── 退出后重启:term-restart {id,generation:<已退出代际>} ──
 // 同一 id 开新 generation(新 pid / 新 token);只允许最后附着该代际的仍有效连接
 // 操作(已断开/分离退出的记录对本机已认证连接开放)。
-async function restartTerminal(ws, msg, id, attempt) {
-  return withIdGate(ws, id, () => restartTerminalLocked(ws, msg, id, attempt));
+async function restartTerminal(ws, msg, id, attempt, wsCtx) {
+  return withIdGate(ws, id, () => restartTerminalLocked(ws, msg, id, attempt, wsCtx));
 }
 
-async function restartTerminalLocked(ws, msg, id, attempt) {
+async function restartTerminalLocked(ws, msg, id, attempt, wsCtx) {
   sweepExpired();
   const live = terminals.get(id);
   if (live) {
@@ -400,33 +492,68 @@ async function restartTerminalLocked(ws, msg, id, attempt) {
   if (rec.ownerWs && rec.ownerWs !== ws && rec.ownerWs.readyState === 1) {
     return termError(ws, id, 'TERM_FORBIDDEN', '该退出终端归属其他连接');
   }
+  if (rec.kind === 'ssh' && wsCtx && wsCtx.isLocal === false) {
+    return termError(ws, id, 'TERM_LOCAL_ONLY', '托管 SSH 终端仅限电脑本机使用');
+  }
   // 同新建:在飞创建的 id 一起占名额(openingIds 含自己)
   if (terminals.size + openingIds.size > MAX_TERMINALS) {
     return termError(ws, id, 'TERM_LIMIT', `并发终端已达上限(${MAX_TERMINALS}),先关闭一些再开`);
   }
   let term;
-  try {
-    term = await spawnPty({ cols: rec.cols, rows: rec.rows, dir: rec.cwd });
-  } catch (err) {
-    // 记录先留着:环境修好后可重试,不把一个可重试失败变成 TERM_NOT_FOUND
-    return termError(ws, id, 'TERM_UNAVAILABLE', `无法启动 shell:${err.message}`);
+  let sshMeta = {};
+  if (rec.kind === 'ssh') {
+    const resolved = resolveRemoteHostForTerminal(rec.sshHostId);
+    if (!resolved.ok) {
+      return termError(ws, id, resolved.code, resolved.error);
+    }
+    try {
+      term = await spawnSshPty({
+        cols: rec.cols,
+        rows: rec.rows,
+        host: resolved.host,
+        sshBin: resolved.sshBin,
+        resolvedIdentityFile: resolved.resolvedIdentityFile,
+        enterWorkdir: rec.enterWorkdir === true,
+        remoteIsNonPosix: resolved.remoteIsNonPosix,
+      });
+      sshMeta = {
+        kind: 'ssh',
+        sshHostId: resolved.host.id,
+        sshLabel: `SSH · ${resolved.host.alias}`,
+        enterWorkdir: rec.enterWorkdir === true,
+      };
+    } catch (err) {
+      return termError(ws, id, 'TERM_UNAVAILABLE', `无法重启 SSH 终端:${err.message}`);
+    }
+  } else {
+    try {
+      term = await spawnPty({ cols: rec.cols, rows: rec.rows, dir: rec.cwd });
+    } catch (err) {
+      // 记录先留着:环境修好后可重试,不把一个可重试失败变成 TERM_NOT_FOUND
+      return termError(ws, id, 'TERM_UNAVAILABLE', `无法启动 shell:${err.message}`);
+    }
   }
   // 先登记成功再撤退出记录:超时作废(registerTerminal 返回 false)时记录同样留着可重试
   if (registerTerminal(ws, id, term, {
     dir: rec.cwd, cols: rec.cols, rows: rec.rows,
     generation: rec.generation + 1, restartFrom: rec.generation,
+    ...sshMeta,
   }, attempt)) exitedTerminals.delete(id);
 }
 
-async function handleOpen(ws, msg, id, attempt) {
+async function handleOpen(ws, msg, id, attempt, wsCtx) {
   // 带任一重连字段(generation/resumeToken)即按重连语义处理(resume 全程同步,不会超时,不需 attempt)
   if (msg.generation != null || msg.resumeToken != null) return resumeTerminal(ws, msg, id);
-  return createTerminal(ws, msg, id, attempt);
+  return createTerminal(ws, msg, id, attempt, wsCtx);
 }
 
 // index.js 的 wss message 处理器按 `term-` 前缀路由到这里。
 // 所有拒绝均不杀原任务;out/exit/error 均带原 id/generation,不被新请求换归属。
-export function handleTerminalMessage(ws, msg) {
+export function handleTerminalMessage(ws, msg, wsCtx = null) {
+  const rawId = typeof msg?.id === 'string' ? msg.id : null;
+  if (wsCtx?.isTunnel) {
+    return termError(ws, rawId, 'TERM_LOCAL_ONLY', '公网隧道访问不支持内置终端');
+  }
   const id = typeof msg.id === 'string' ? msg.id : '';
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
     return termError(ws, null, 'TERM_INVALID_ID', '终端 id 非法(需 1-64 位字母/数字/_/-)');
@@ -442,7 +569,7 @@ export function handleTerminalMessage(ws, msg) {
       {
         const attempt = { timedOut: false, settled: false };
         Promise.race([
-          handleOpen(ws, msg, id, attempt).then(() => { attempt.settled = true; }),
+          handleOpen(ws, msg, id, attempt, wsCtx).then(() => { attempt.settled = true; }),
           new Promise((r) => setTimeout(r, OPEN_TIMEOUT_MS)).then(() => {
             if (attempt.settled) return;
             attempt.timedOut = true;
@@ -484,7 +611,7 @@ export function handleTerminalMessage(ws, msg) {
       // 退出后重启:最多 15s,超时 TERM_OPEN_TIMEOUT(与 open 同口径,超时后迟到的成功同样作废)
       const attempt = { timedOut: false, settled: false };
       Promise.race([
-        restartTerminal(ws, msg, id, attempt).then(() => { attempt.settled = true; }),
+        restartTerminal(ws, msg, id, attempt, wsCtx).then(() => { attempt.settled = true; }),
         new Promise((r) => setTimeout(r, OPEN_TIMEOUT_MS)).then(() => {
           if (attempt.settled) return;
           attempt.timedOut = true;
