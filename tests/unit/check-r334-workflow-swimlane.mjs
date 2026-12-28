@@ -44,6 +44,9 @@ test('parseTimestampMs / formatDurationCompact 基础与脏值防御', () => {
   assert.equal(parseTimestampMs(1000), 1000);
   assert.equal(parseTimestampMs('1000'), 1000);
   assert.equal(parseTimestampMs('2026-01-01T00:00:00.000Z'), Date.parse('2026-01-01T00:00:00.000Z'));
+  assert.equal(parseTimestampMs(0), null);
+  assert.equal(parseTimestampMs('0'), null);
+  assert.equal(parseTimestampMs('1970-01-01T00:00:00.000Z'), null);
   assert.equal(parseTimestampMs(-1), null);
   assert.equal(parseTimestampMs(NaN), null);
   assert.equal(parseTimestampMs(Infinity), null);
@@ -194,6 +197,101 @@ test('缺失时间戳与脏/逆序时间戳安全降级且零 NaN/Infinity', () 
   const sameModel = buildWorkflowSwimlaneModel(sameTs, 'done', t0 + 5000);
   assertAllFiniteNumbers(sameModel);
   assert.equal(sameModel.hasTimeline, false);
+});
+
+test('R1 回归：startedAt:0 不拉爆时间轴、终态 queued 不用 nowMs 现算假耗时、未分阶段无依赖标签', () => {
+  const t0 = 1_700_000_000_000;
+  const thirtyDaysMs = 30 * 24 * 3600 * 1000;
+
+  // startedAt: 0 哨兵视为未开跑，不得把 originMs 拉到 0
+  const zeroStartGroups = groupWorkflowPhases([
+    { type: 'workflow_phase', index: 1, title: '阶段一' },
+    { type: 'workflow_agent', index: 1, label: '未开跑', phaseIndex: 1, state: 'start', startedAt: 0 },
+    { type: 'workflow_agent', index: 2, label: '已完成', phaseIndex: 1, state: 'done', startedAt: t0, durationMs: 5000 },
+  ]);
+  const zeroStartModel = buildWorkflowSwimlaneModel(zeroStartGroups, 'done', t0 + thirtyDaysMs);
+  assertAllFiniteNumbers(zeroStartModel);
+  assert.equal(zeroStartModel.originMs, t0);
+  assert.equal(zeroStartModel.totalMs, 5000);
+
+  // 30 天前终态工作流里的 queued 条目（有 queuedAt 无 startedAt / 有 startedAt 无 durationMs）严禁按 nowMs 估时
+  const oldTerminalGroups = groupWorkflowPhases([
+    { type: 'workflow_phase', index: 1, title: '历史阶段' },
+    { type: 'workflow_agent', index: 1, label: '排队历史A', phaseIndex: 1, state: 'queued', queuedAt: t0 },
+    { type: 'workflow_agent', index: 2, label: '排队历史B', phaseIndex: 1, state: 'start', startedAt: t0 + 1000 },
+    { type: 'workflow_agent', index: 3, label: '正常完成', phaseIndex: 1, state: 'done', startedAt: t0, durationMs: 8000 },
+  ]);
+  for (const eff of ['done', 'error', 'stopped']) {
+    const m = buildWorkflowSwimlaneModel(oldTerminalGroups, eff, t0 + thirtyDaysMs);
+    assertAllFiniteNumbers(m);
+    assert.equal(m.originMs, t0);
+    assert.equal(m.totalMs, 8000, `${eff} 终态不得被 nowMs 拉长`);
+    assert.equal(m.phases[0].agents[0].waitMs, 0);
+    assert.equal(m.phases[0].agents[0].state, eff === 'stopped' ? 'stopped' : 'queued');
+    assert.equal(m.phases[0].agents[0].statusLabel, eff === 'stopped' ? '已停止' : '排队中');
+    assert.equal(m.phases[0].agents[1].durationMs, null);
+  }
+
+  // 未分阶段（index: null）不生成误导性的依赖标签或跨阶段依赖等待
+  const unphasedGroups = groupWorkflowPhases([
+    { type: 'workflow_phase', index: 1, title: '正式阶段' },
+    { type: 'workflow_agent', index: 1, label: '正式助手', phaseIndex: 1, state: 'done', startedAt: t0, durationMs: 3000 },
+    { type: 'workflow_agent', index: 1, label: '孤立助手', state: 'done', startedAt: t0 + 9000, durationMs: 2000 },
+  ]);
+  const unphasedModel = buildWorkflowSwimlaneModel(unphasedGroups, 'done', t0 + 20000);
+  assertAllFiniteNumbers(unphasedModel);
+  const unphased = unphasedModel.phases.find((p) => p.index === null);
+  assert.ok(unphased, '应包含未分阶段分组');
+  assert.equal(unphased.dependsLabel, null);
+  assert.equal(unphased.agents[0].waitMs, 0);
+});
+
+test('R1 回归：buildSubagentTimelineModel 分叉 liveAgents 归属隔离、hydrated 跳过与状态口径统一', () => {
+  const t0 = 1_700_000_000_000;
+  const subRows = [
+    {
+      key: 'sess-fork|t-fork',
+      parentSessionId: 'sess-fork',
+      toolUseId: 't-fork',
+      agentType: 'forked-sub',
+      running: false,
+      hasTranscript: true,
+      lastActivity: new Date(t0 + 10000).toISOString(),
+    },
+    {
+      key: 'sess-main|t-hyd',
+      parentSessionId: 'sess-main',
+      toolUseId: 't-hyd',
+      agentType: 'hydrated-sub',
+      running: false,
+      hasTranscript: true,
+      lastActivity: new Date(t0 + 20000).toISOString(),
+    },
+    {
+      key: 'sess-main|t-live',
+      parentSessionId: 'sess-main',
+      toolUseId: 't-live',
+      agentType: 'live-sub',
+      running: false,
+      hasTranscript: false,
+    },
+  ];
+  const liveAgents = {
+    't-fork': { sessionId: 'sess-origin', startedAt: t0, status: 'working' }, // 分叉源会话活流条目，必须隔离
+    't-hyd': { sessionId: 'sess-main', hydrated: true, startedAt: t0 + 1000, status: 'error' }, // hydrated 占位，必须跳过
+    't-live': { sessionId: 'sess-main', startedAt: t0 + 5000, status: 'working' }, // 同会话非水合活流，必须采用并统一 running
+  };
+  const model = buildSubagentTimelineModel(subRows, liveAgents, t0 + 25000);
+  assertAllFiniteNumbers(model);
+  const [forked, hydrated, live] = model.items;
+  assert.equal(forked.status, 'done', '分叉源会话 live 条目不得污染状态');
+  assert.equal(forked.running, false);
+  assert.equal(forked.isPoint, true, '分叉源会话 live startedAt 不得混入');
+  assert.equal(hydrated.status, 'done', 'hydrated 条目不得覆盖状态');
+  assert.equal(hydrated.isPoint, true, 'hydrated 条目不得覆盖时间');
+  assert.equal(live.status, 'running');
+  assert.equal(live.running, true, 'running 与 status 口径一致');
+  assert.equal(live.durationMs, 20000);
 });
 
 test('resolveSwimlaneAgentState 兼容 blocked/skipped/queued 与既有终态优先级', () => {

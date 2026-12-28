@@ -3,6 +3,7 @@
 // 所有时间输入均先经有限性校验与安全解析，任何缺失、负数、非法字符串或逆序时间戳
 // （queuedAt > startedAt / finishedAt < startedAt）都会安全降级，严禁输出 NaN / Infinity。
 
+import { resolveOwnedAgent } from './agentOwner.js';
 import { agentDisplayState } from './workflowView.js';
 
 const ACTIVE_SWIMLANE_STATES = new Set(['running', 'queued']);
@@ -35,21 +36,22 @@ function clamp(v, min, max) {
 }
 
 /**
- * 安全解析时间戳为毫秒数。仅接受正的有限数字或可解析的日期字符串（排除空串、负数、NaN/Infinity）。
+ * 安全解析时间戳为毫秒数。仅接受严格正的有限数字或可解析的日期字符串
+ * （0、'0'、空串、负数、NaN/Infinity 与非法日期一律返回 null，避免把未开跑哨兵 0 当成 1970 年）。
  */
 export function parseTimestampMs(value) {
   if (typeof value === 'number') {
-    return Number.isFinite(value) && value >= 0 ? value : null;
+    return Number.isFinite(value) && value > 0 ? value : null;
   }
   if (typeof value === 'string') {
     const trimmed = value.trim();
     if (!trimmed) return null;
     if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
       const n = Number(trimmed);
-      return Number.isFinite(n) && n >= 0 ? n : null;
+      return Number.isFinite(n) && n > 0 ? n : null;
     }
     const parsed = Date.parse(trimmed);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
   }
   return null;
 }
@@ -138,6 +140,7 @@ function buildSequentialPct(phaseOrder, totalPhases) {
 export function buildWorkflowSwimlaneModel(groups, effStatus = 'unknown', nowMs = Date.now()) {
   const safeNowMs = parseTimestampMs(nowMs) ?? Date.now();
   const safeGroups = Array.isArray(groups) ? groups.filter((g) => g && typeof g === 'object') : [];
+  const workflowRunning = effStatus === 'running';
 
   // 第一遍：为每个助手提取安全的时间区间与状态（不修改入参）
   const rawPhases = safeGroups.map((g, gi) => {
@@ -146,13 +149,15 @@ export function buildWorkflowSwimlaneModel(groups, effStatus = 'unknown', nowMs 
     const agents = rawAgents.map((entry, ai) => {
       const state = resolveSwimlaneAgentState(entry, effStatus);
       const isActive = ACTIVE_SWIMLANE_STATES.has(state);
+      // 终态工作流（done/error/stopped/unknown）保留 queued/blocked 等状态文案，但严禁用 nowMs 估算假时长。
+      const canEstimateFromNow = workflowRunning && isActive;
       const rawQueuedAt = parseTimestampMs(entry?.queuedAt);
       const rawStartedAt = parseTimestampMs(entry?.startedAt);
       const rawDur = finiteOrNull(entry?.durationMs);
       const explicitDurationMs = rawDur !== null && rawDur >= 0 ? rawDur : null;
 
       let durationMs = explicitDurationMs;
-      if (durationMs === null && isActive && rawStartedAt !== null) {
+      if (durationMs === null && canEstimateFromNow && rawStartedAt !== null) {
         durationMs = Math.max(0, safeNowMs - rawStartedAt);
       }
 
@@ -168,7 +173,7 @@ export function buildWorkflowSwimlaneModel(groups, effStatus = 'unknown', nowMs 
           waitMs = rawStartedAt - rawQueuedAt;
           if (waitMs > 0) waitKind = 'queue';
         }
-      } else if (rawQueuedAt !== null && rawStartedAt === null && isActive) {
+      } else if (rawQueuedAt !== null && rawStartedAt === null && canEstimateFromNow) {
         waitStartMs = rawQueuedAt;
         waitEndMs = Math.max(rawQueuedAt, safeNowMs);
         waitMs = waitEndMs - rawQueuedAt;
@@ -234,11 +239,12 @@ export function buildWorkflowSwimlaneModel(groups, effStatus = 'unknown', nowMs 
     phase.prevPhaseOrder = prevPhase ? prevPhase.phaseOrder : null;
     phase.prevPhaseIndex = prevPhase ? prevPhase.index : null;
     phase.prevPhaseTitle = prevPhase ? prevPhase.title : null;
-    phase.dependsLabel = prevPhase
-      ? `阶段 ${prevPhase.index ?? prevPhase.phaseOrder} → 阶段 ${phase.index ?? phase.phaseOrder}`
+    // 未分阶段（index === null）恒排末尾且无真实阶段依赖语义，不生成依赖标签或依赖等待区间。
+    phase.dependsLabel = prevPhase && phase.index !== null
+      ? `阶段 ${prevPhase.index ?? prevPhase.phaseOrder} → 阶段 ${phase.index}`
       : null;
 
-    if (prevPhaseWithTime && prevPhaseWithTime.phaseEndMs !== null) {
+    if (phase.index !== null && prevPhaseWithTime && prevPhaseWithTime.phaseEndMs !== null) {
       for (const a of phase.agents) {
         if (a.waitMs === 0 && a.waitStartMs === null && a.runStartMs !== null && a.runStartMs > prevPhaseWithTime.phaseEndMs) {
           a.waitStartMs = prevPhaseWithTime.phaseEndMs;
@@ -248,7 +254,7 @@ export function buildWorkflowSwimlaneModel(groups, effStatus = 'unknown', nowMs 
         }
       }
     }
-    if (phase.phaseEndMs !== null) {
+    if (phase.index !== null && phase.phaseEndMs !== null) {
       prevPhaseWithTime = phase;
     }
   }
@@ -391,9 +397,12 @@ export function buildSubagentTimelineModel(subRows, liveAgents = {}, nowMs = Dat
   const liveMap = liveAgents && typeof liveAgents === 'object' ? liveAgents : {};
 
   const intermediate = safeRows.map((row, idx) => {
-    const live = row.toolUseId ? (liveMap[row.toolUseId] || null) : null;
+    const ownedLive = row.toolUseId
+      ? resolveOwnedAgent(liveMap[row.toolUseId] || null, row.parentSessionId || null)
+      : null;
+    const live = ownedLive && !ownedLive.hydrated ? ownedLive : null;
     const status = resolveSubagentStatus(row, live);
-    const running = row.running === true;
+    const running = status === 'running';
     const statusLabel = status === 'running' ? '运行中'
       : status === 'done' ? '完成'
         : status === 'error' ? '失败'
