@@ -3119,7 +3119,7 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
             {attachmentError}
           </div>
         )}
-        <div className="cgui-home-composer w-full relative rounded-lg border border-canvas-deep/70 bg-canvas-warm/60 transition-colors focus-within:border-accent/45">
+        <div className="cgui-home-composer w-full relative border border-canvas-deep/70 bg-canvas-warm/60 transition-colors focus-within:border-accent/45">
           <input
             ref={homeFileInputRef}
             type="file"
@@ -13574,9 +13574,10 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canonicalKey, contextCacheRevision]);
 
+  const effectiveSessionId = info?.sessionId || sessionId || null;
   const mountedRef = useRef(true);
-  const activeSidRef = useRef(info?.sessionId || sessionId || null);
-  activeSidRef.current = info?.sessionId || sessionId || null;
+  const activeSidRef = useRef(effectiveSessionId);
+  activeSidRef.current = effectiveSessionId;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -13591,11 +13592,11 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
   useEffect(() => {
     setCopiedHash(false);
     clearTimeout(hashCopyTimerRef.current);
-  }, [sessionId]);
+  }, [effectiveSessionId]);
 
   const handleCopySessionId = async (e) => {
     e.stopPropagation();
-    const targetSid = info?.sessionId || sessionId;
+    const targetSid = effectiveSessionId;
     if (!targetSid) return;
     try {
       const ok = await copyText(targetSid);
@@ -17234,7 +17235,7 @@ export default function App() {
       ? new MutationObserver(schedule)
       : null;
     if (mo) {
-      mo.observe(html, { attributes: true, attributeFilter: ['data-cgui-mac-overlay', 'data-cgui-skin', 'style'] });
+      mo.observe(html, { attributes: true, attributeFilter: ['data-cgui-mac-overlay', 'data-cgui-mac-shell', 'data-cgui-skin', 'style'] });
     }
     return () => {
       if (raf1) cancelAnimationFrame(raf1);

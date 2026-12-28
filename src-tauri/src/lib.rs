@@ -616,11 +616,17 @@ pub fn detect_initial_system_dark() -> bool {
     }
 }
 
+/// 符合 `winreg.h` 定义 `(HKEY)(ULONG_PTR)((LONG)0x80000001)` 的 `HKEY_CURRENT_USER` 句柄值：
+/// 经 `u32 -> i32 -> isize` 符号扩展，确保 64 位 Windows 高 32 位为 `0xFFFF_FFFF`、32 位 Windows 为 `0x8000_0001`。
+pub const fn hkey_current_user_ptr() -> *mut std::ffi::c_void {
+    0x8000_0001_u32 as i32 as isize as *mut std::ffi::c_void
+}
+
 /// 建窗前非阻塞探测 Windows 系统应用深色外观（读 `HKCU\...\Personalize\AppsUseLightTheme == 0`）。
 #[cfg(target_os = "windows")]
 pub fn detect_initial_system_dark() -> bool {
     use std::ffi::c_void;
-    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001_usize as *mut c_void;
+    const HKEY_CURRENT_USER: *mut c_void = hkey_current_user_ptr();
     const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
 
     #[link(name = "advapi32")]
@@ -781,7 +787,10 @@ fn strip_verbatim_str(s: &str) -> String {
 
 #[cfg(test)]
 mod splash_tests {
-    use super::{detect_initial_system_dark, initial_window_background_color, splash_url};
+    use super::{
+        detect_initial_system_dark, hkey_current_user_ptr, initial_window_background_color,
+        splash_url,
+    };
     // setup 里对 splash_url().parse() 用了 unwrap:若编码不合法是"启动即崩",
     // 这里锁死 data: URL 必须可被 Url 解析(含中文文案的 percent-encode)。
     #[test]
@@ -814,6 +823,15 @@ mod splash_tests {
         } else {
             tauri::window::Color(250, 250, 251, 255)
         });
+    }
+
+    #[test]
+    fn hkey_current_user_sign_extends_per_winreg_abi() {
+        let ptr = hkey_current_user_ptr();
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(ptr as usize, 0xFFFF_FFFF_8000_0001_usize);
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(ptr as usize, 0x8000_0001_usize);
     }
 }
 
@@ -1583,10 +1601,10 @@ pub fn run() {
             let window_builder = window_builder
                 .title_bar_style(tauri::TitleBarStyle::Overlay)
                 .hidden_title(true);
-            // r324/P2-1: 独立语句对齐 macOS 交通灯到 44pt 顶栏视觉中线（不修改上方 Overlay 链以保持守卫锚点）
+            // r324/P2-1: 独立语句将 macOS 交通灯垂直居中于 44pt 顶栏（y=22.0 → 34–36pt 标题栏使灯心落在 21–22pt，与左端按钮对齐；不修改上方 Overlay 链以保持守卫锚点）
             #[cfg(target_os = "macos")]
             let window_builder = window_builder
-                .traffic_light_position(tauri::LogicalPosition::new(14.0, 30.0));
+                .traffic_light_position(tauri::LogicalPosition::new(14.0, 22.0));
             // r29 自愈②(Windows):GPU 进程崩溃后自动重启(去掉 Chromium 的崩溃次数
             // 上限),见 WEBVIEW2_BROWSER_ARGS 注释。非 Windows 平台该方法是 no-op,
             // 这里用 cfg 只在 Windows 上接线并把所用参数落日志(取证可查)。
@@ -1621,7 +1639,8 @@ pub fn run() {
             let _ = window.restore_state(window_state_flags());
             sanitize_restored_window(&window);
             RESTORING_WINDOW_STATE.store(false, std::sync::atomic::Ordering::Relaxed);
-            // 若启动极短窗口内系统外观变化导致 window.theme() 与初值不同，show() 前再同步一次
+            // 若启动极短窗口内系统外观变化导致 window.theme() 与初值不同，show() 前补同步一次 NSWindow 底色
+            // （注意：此调用仅影响 NSWindow，不改 macOS WKWebView.underPageBackgroundColor，后者已由建窗 .background_color(initial_bg) 一次到位）
             if let Ok(actual_theme) = window.theme() {
                 let actual_dark = matches!(actual_theme, tauri::Theme::Dark);
                 if actual_dark != initial_dark {

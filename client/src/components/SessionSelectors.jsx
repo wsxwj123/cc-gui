@@ -926,7 +926,7 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
       }}
         className={isComposer
           ? 'flex items-center gap-1 md:h-7 px-2 max-md:py-1 rounded-control cg-hover transition-colors min-w-0 max-w-full overflow-hidden'
-          : `flex items-center gap-1 md:h-7 px-2 max-md:py-1 rounded-control cg-hover transition-colors overflow-hidden ${compact ? '' : 'px-2.5'}`}
+          : `flex items-center gap-1 md:h-7 max-md:py-1 rounded-control cg-hover transition-colors overflow-hidden ${compact ? 'px-2' : 'px-2.5'}`}
         title={`模型: ${currentModel}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''}`}>
         <Cpu size={12} className="text-ink-muted shrink-0" />
         {isComposer ? (
