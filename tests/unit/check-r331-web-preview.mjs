@@ -859,12 +859,30 @@ check('14. VM 沙盒实测：原型劫持（charCodeAt/toJSON/get/set）零泄�
     __win.top = __parentWin;
     __win.innerWidth = 800;
     __win.innerHeight = 600;
+    const __selState = {
+      collapsed: false,
+      text: 'stale page range',
+      anchorOffset: 0,
+      focusOffset: 10,
+      startOffset: 0,
+      endOffset: 10,
+    };
+    globalThis.__selState = __selState;
     __win.getSelection = () => ({
-      rangeCount: 1,
-      isCollapsed: false,
-      toString: () => 'selected secret text',
+      rangeCount: __selState.collapsed ? 0 : 1,
+      isCollapsed: __selState.collapsed,
+      anchorNode: __targetEl,
+      anchorOffset: __selState.anchorOffset,
+      focusNode: __targetEl,
+      focusOffset: __selState.focusOffset,
+      toString: () => (__selState.collapsed ? '' : __selState.text),
+      removeAllRanges: () => { __selState.collapsed = true; __selState.text = ''; },
       getRangeAt: () => ({
         commonAncestorContainer: __targetEl,
+        startContainer: __targetEl,
+        startOffset: __selState.startOffset,
+        endContainer: __targetEl,
+        endOffset: __selState.endOffset,
         getBoundingClientRect: () => ({ left: 20, top: 30, width: 100, height: 20 }),
         intersectsNode: () => false,
       }),
@@ -1010,25 +1028,66 @@ check('14. VM 沙盒实测：原型劫持（charCodeAt/toJSON/get/set）零泄�
     }], true, false));
     const badgesAfterTrustedControl = badgesLayer ? badgesLayer.childNodes.length : -1;
 
-    // F. 派发 isTrusted=false 的 mouseup 与页面零交互 sel.addRange() 触发的 isTrusted=true selectionchange -> 均不得浮出 +、不得写 lockedSelection、不得吞后续真实点击
+    // F1. 页面零交互 sel.addRange()（静态遗留选区）+ isTrusted=true selectionchange + 完整单击序列 pointerdown(0,0)->pointerup(0,0)->mouseup(detail:1)->click -> 均不得浮出 +、不得锁选、不得吞点击
     const beforeMouseupPosted = __posted.length;
     document.__emit('mouseup', makeTrustedEvent(Event, ['mouseup'], false, false));
     document.__emit('selectionchange', makeTrustedEvent(Event, ['selectionchange'], true, false));
-    const plusDisplayAfterZeroInteractionSelChange = plusBtn ? plusBtn.style.display : 'missing';
-    const afterMouseupPosted = __posted.length;
+    const pdClickEv = makeTrustedEvent(Event, ['pointerdown'], true, false);
+    pdClickEv.clientX = 10; pdClickEv.clientY = 10;
+    document.__emit('pointerdown', pdClickEv);
+    const puClickEv = makeTrustedEvent(Event, ['pointerup'], true, false);
+    puClickEv.clientX = 10; puClickEv.clientY = 10; puClickEv.detail = 1;
+    document.__emit('pointerup', puClickEv);
+    const muClickEv = makeTrustedEvent(Event, ['mouseup'], true, false);
+    muClickEv.detail = 1;
+    document.__emit('mouseup', muClickEv);
+    const plusDisplayAfterStaleClick = plusBtn ? plusBtn.style.display : 'missing';
+    const afterStaleClickPreClickPosted = __posted.length;
 
-    // 紧接着派发一次真实用户点击 __targetEl -> 必须立即上报 picker:selected（证明 selectionchange 未触发 armSuppressClick 或 lockedSelection 吞点击）
     const realClickEv = makeGetterTrustedEvent(Event, ['click'], true, false);
     realClickEv.target = __targetEl;
     document.__emit('click', realClickEv);
-    const afterRealClickAfterSelChangePosted = __posted.length;
+    const afterRealClickAfterStalePosted = __posted.length;
     const clickPostedType = __posted[__posted.length - 1] && __posted[__posted.length - 1].msg.type;
 
-    // 键盘真实 Shift+ArrowRight keyup -> 允许展示 + 按钮
-    const keyupEv = makeTrustedEvent(Event, ['keyup'], true, false);
-    keyupEv.shiftKey = true;
-    keyupEv.key = 'ArrowRight';
-    document.__emit('keyup', keyupEv);
+    // F2. 页面遗留选区下，用户无 Shift 按 PageDown 滚屏 -> 不得浮出 +、不得锁选
+    const pgDownKd = makeTrustedEvent(Event, ['keydown'], true, false);
+    pgDownKd.key = 'PageDown'; pgDownKd.shiftKey = false;
+    document.__emit('keydown', pgDownKd);
+    const pgDownKu = makeTrustedEvent(Event, ['keyup'], true, false);
+    pgDownKu.key = 'PageDown'; pgDownKu.shiftKey = false;
+    document.__emit('keyup', pgDownKu);
+    const plusDisplayAfterPageDown = plusBtn ? plusBtn.style.display : 'missing';
+
+    // F3. 真实鼠标拖拽划选（pointerdown 无选区 -> 拖动 dx=40 产生新选区 -> pointerup）-> 正常浮出 + 并锁选；Esc 复位
+    __selState.collapsed = true;
+    __selState.text = '';
+    const pdDragEv = makeTrustedEvent(Event, ['pointerdown'], true, false);
+    pdDragEv.clientX = 10; pdDragEv.clientY = 10;
+    document.__emit('pointerdown', pdDragEv);
+    __selState.collapsed = false;
+    __selState.text = 'dragged text';
+    __selState.startOffset = 2; __selState.endOffset = 14; __selState.focusOffset = 14;
+    const puDragEv = makeTrustedEvent(Event, ['pointerup'], true, false);
+    puDragEv.clientX = 50; puDragEv.clientY = 10; puDragEv.detail = 1;
+    document.__emit('pointerup', puDragEv);
+    const plusDisplayAfterRealDrag = plusBtn ? plusBtn.style.display : 'missing';
+
+    const escEv = makeTrustedEvent(Event, ['keydown'], true, false);
+    escEv.key = 'Escape';
+    document.__emit('keydown', escEv);
+    const plusDisplayAfterEsc = plusBtn ? plusBtn.style.display : 'missing';
+
+    // F4. 真实键盘 Shift+ArrowRight（keydown 记录变化前选区 -> 选区扩展 -> keyup）-> 正常浮出 +
+    const kdShiftNav = makeTrustedEvent(Event, ['keydown'], true, false);
+    kdShiftNav.shiftKey = true; kdShiftNav.key = 'ArrowRight';
+    document.__emit('keydown', kdShiftNav);
+    __selState.collapsed = false;
+    __selState.text = 'keyboard selected';
+    __selState.startOffset = 0; __selState.endOffset = 17; __selState.focusOffset = 17;
+    const kuShiftNav = makeTrustedEvent(Event, ['keyup'], true, false);
+    kuShiftNav.shiftKey = true; kuShiftNav.key = 'ArrowRight';
+    document.__emit('keyup', kuShiftNav);
     const plusDisplayAfterTrustedKeyup = plusBtn ? plusBtn.style.display : 'missing';
 
     // G. 对 #1 徽标派发伪造点击（isTrusted=false / 可配置数据属性 / 可配置 getter）均拒绝；真实不可配置 getter 点击成功上报且不泄露 annotationId/UP_NONCE
@@ -1057,11 +1116,14 @@ check('14. VM 沙盒实测：原型劫持（charCodeAt/toJSON/get/set）零泄�
       realPortStarted: realPort.started,
       badgesAfterUntrustedControl,
       badgesAfterTrustedControl,
-      plusDisplayAfterZeroInteractionSelChange,
+      plusDisplayAfterStaleClick,
       beforeMouseupPosted,
-      afterMouseupPosted,
-      afterRealClickAfterSelChangePosted,
+      afterStaleClickPreClickPosted,
+      afterRealClickAfterStalePosted,
       clickPostedType,
+      plusDisplayAfterPageDown,
+      plusDisplayAfterRealDrag,
+      plusDisplayAfterEsc,
       plusDisplayAfterTrustedKeyup,
       beforeBadgeClickPosted,
       afterUntrustedBadgeClickPosted,
@@ -1088,12 +1150,15 @@ check('14. VM 沙盒实测：原型劫持（charCodeAt/toJSON/get/set）零泄�
   assert.equal(result.badgesAfterUntrustedControl, 0, 'isTrusted=false 的 sync-annotations 须被拒绝');
   assert.equal(result.badgesAfterTrustedControl, 1, 'isTrusted=true 的 sync-annotations 须渲染 #1 徽标');
 
-  // 断言 F：mouseup(untrusted) 与零交互 selectionchange(trusted) 均不浮出 + 且绝不吞后续真实点击；键盘 Shift+ArrowRight keyup 正常浮出 +
-  assert.equal(result.plusDisplayAfterZeroInteractionSelChange, 'none', '零交互 selectionchange 与 untrusted mouseup 不得展示 + 钮');
-  assert.equal(result.afterMouseupPosted, result.beforeMouseupPosted, '零交互 selectionchange 与 untrusted mouseup 不得上报消息');
-  assert.equal(result.afterRealClickAfterSelChangePosted, result.afterMouseupPosted + 1, '零交互 selectionchange 不得触发 armSuppressClick 或 lockedSelection 吞掉后续真实点击');
+  // 断言 F：旧选区下单击与无 Shift PageDown 均不弹 +、不锁选、不吞点击；真实拖拽与真实 Shift+导航键均正常弹 +
+  assert.equal(result.plusDisplayAfterStaleClick, 'none', '旧选区下单次点击与零交互 selectionchange 不得展示 + 钮');
+  assert.equal(result.afterStaleClickPreClickPosted, result.beforeMouseupPosted, '单击抬起阶段不得提前上报消息');
+  assert.equal(result.afterRealClickAfterStalePosted, result.afterStaleClickPreClickPosted + 1, '旧选区下单次点击不得触发 armSuppressClick/lockedSelection 吞掉真实 click');
   assert.equal(result.clickPostedType, 'picker:selected');
-  assert.equal(result.plusDisplayAfterTrustedKeyup, 'inline-flex', '真实键盘 Shift+ArrowRight keyup 划选须展示 + 钮');
+  assert.equal(result.plusDisplayAfterPageDown, 'none', '旧选区下无 Shift 按 PageDown 滚屏不得展示 + 钮');
+  assert.equal(result.plusDisplayAfterRealDrag, 'inline-flex', '真实鼠标拖拽划选（dx=40 且选区变化）须正常展示 + 钮');
+  assert.equal(result.plusDisplayAfterEsc, 'none', 'Esc 须复位 lockedSelection 并隐藏 + 钮');
+  assert.equal(result.plusDisplayAfterTrustedKeyup, 'inline-flex', '真实键盘 Shift+ArrowRight 选区变化后 keyup 须展示 + 钮');
 
   // 断言 G：徽标点击拒绝伪造事件（含可配置 getter）、放行真实不可配置 getter 点击且全链路 0 原型泄露
   assert.equal(result.afterUntrustedBadgeClickPosted, result.beforeBadgeClickPosted, '徽标伪造点击须全部被拒绝');

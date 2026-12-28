@@ -408,6 +408,11 @@ export function buildPickerBridgeScript(session) {
   var activeAnchorEl = null;
   var activeAnchorRectFallback = null;
   var pointerDownPt = null;
+  var downSelSig = '';
+  var kbdSelArmed = false;
+  var kbdSelBeforeSig = '';
+  var nodeSigIdMap = new WeakMap();
+  var nodeSigSeq = 0;
   var suppressNextClick = false;
   var suppressTimer = 0;
   var hoverRaf = 0;
@@ -428,8 +433,8 @@ export function buildPickerBridgeScript(session) {
   var VOID_TAGS = makeNullSet([
     'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
   ]);
-  var KEYBOARD_SEL_KEYS = makeNullSet([
-    'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown', 'Shift',
+  var KEYBOARD_NAV_KEYS = makeNullSet([
+    'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown',
   ]);
 
   function cloneNullProto(val, depth) {
@@ -762,26 +767,26 @@ export function buildPickerBridgeScript(session) {
       var child = kids[j];
       if (child === hostEl) continue;
       if (child.nodeType === 3) {
-        var txt = (child.nodeValue || '').replace(/\\s+/g, ' ').trim();
+        var txt = callStrTrim(callStrReplace(strCtor(child.nodeValue || ''), /\\s+/g, ' '));
         if (txt) {
-          innerParts.push(escapeTextNode(scrubSensitiveValues(txt.slice(0, 120), secrets)));
+          callArrPush(innerParts, escapeTextNode(scrubSensitiveValues(callStrSlice(txt, 0, 120), secrets)));
           childCount += 1;
         }
       } else if (child.nodeType === 1) {
-        var ct = child.tagName.toLowerCase();
+        var ct = callStrToLowerCase(strCtor(child.tagName || ''));
         if (SKIP_TAGS[ct]) continue;
         if (depth < 3) {
           var sub = extractSafeOuterHtml(child, depth + 1, secrets);
           if (sub) {
-            innerParts.push(sub);
+            callArrPush(innerParts, sub);
             childCount += 1;
           }
         }
       }
     }
-    var out = openTag + innerParts.join('') + '</' + tag + '>';
+    var out = openTag + callArrJoin(innerParts, '') + '</' + tag + '>';
     if (out.length > 1500) {
-      out = out.slice(0, 1490) + '…</' + tag + '>';
+      out = callStrSlice(out, 0, 1490) + '…</' + tag + '>';
     }
     return out;
   }
@@ -932,7 +937,7 @@ export function buildPickerBridgeScript(session) {
   function extractSafeSelection() {
     var active = document.activeElement;
     if (active && active.nodeType === 1) {
-      var at = active.tagName.toLowerCase();
+      var at = callStrToLowerCase(strCtor(active.tagName || ''));
       if (at === 'input' || at === 'textarea' || isSensitiveEl(active)) {
         var ar = active.getBoundingClientRect();
         return {
@@ -945,7 +950,7 @@ export function buildPickerBridgeScript(session) {
     var sel = window.getSelection ? window.getSelection() : null;
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
     var range = sel.getRangeAt(0);
-    var rawText = String(sel.toString() || '').trim();
+    var rawText = callStrTrim(strCtor(sel.toString() || ''));
     if (!rawText) return null;
 
     var ancestor = range.commonAncestorContainer;
@@ -967,7 +972,7 @@ export function buildPickerBridgeScript(session) {
       } catch (_e) {}
     }
 
-    var safeText = hitSensitive ? SENSITIVE_MASK : rawText.slice(0, 300);
+    var safeText = hitSensitive ? SENSITIVE_MASK : callStrSlice(rawText, 0, 300);
     var rect = range.getBoundingClientRect();
     if (!rect || (rect.width === 0 && rect.height === 0)) {
       rect = anchorEl.getBoundingClientRect();
@@ -1142,6 +1147,8 @@ export function buildPickerBridgeScript(session) {
   function clearHoverAndSelection() {
     currentHoverTarget = null;
     lockedSelection = null;
+    kbdSelArmed = false;
+    kbdSelBeforeSig = '';
     if (hoverBoxEl) hoverBoxEl.style.display = 'none';
     if (hoverLabelEl) hoverLabelEl.style.display = 'none';
     if (plusBtnEl) plusBtnEl.style.display = 'none';
@@ -1370,11 +1377,48 @@ export function buildPickerBridgeScript(session) {
     }, 300);
   }
 
-  function handleSelectionCheck(dx, dy) {
+  function getNodeSigId(node) {
+    if (!node || typeof node !== 'object') return 0;
+    var existing = callWeakMapGet(nodeSigIdMap, node);
+    if (existing) return existing;
+    nodeSigSeq += 1;
+    callWeakMapSet(nodeSigIdMap, node, nodeSigSeq);
+    return nodeSigSeq;
+  }
+
+  function getSelectionSig() {
+    try {
+      var active = document.activeElement;
+      if (active && active.nodeType === 1) {
+        var at = callStrToLowerCase(strCtor(active.tagName || ''));
+        if (at === 'input' || at === 'textarea') {
+          var s0 = typeof active.selectionStart === 'number' ? active.selectionStart : -1;
+          var s1 = typeof active.selectionEnd === 'number' ? active.selectionEnd : -1;
+          return 'inp:' + getNodeSigId(active) + ':' + s0 + ':' + s1;
+        }
+      }
+      var sel = window.getSelection ? window.getSelection() : null;
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return 'empty';
+      var r = sel.getRangeAt(0);
+      return 'dom:' + sel.rangeCount
+        + ':' + getNodeSigId(sel.anchorNode) + ':' + (sel.anchorOffset || 0)
+        + ':' + getNodeSigId(sel.focusNode) + ':' + (sel.focusOffset || 0)
+        + ':' + getNodeSigId(r && r.startContainer) + ':' + (r ? (r.startOffset || 0) : 0)
+        + ':' + getNodeSigId(r && r.endContainer) + ':' + (r ? (r.endOffset || 0) : 0)
+        + ':' + strCtor(sel.toString() || '');
+    } catch (_e) {
+      return 'err';
+    }
+  }
+
+  function handleSelectionCheck(dx, dy, detail) {
     if (!pickerEnabled) return;
     var dist = Math.hypot(dx, dy);
+    if (dist < 5 && (detail || 0) < 2) return;
+    var curSig = getSelectionSig();
+    if (curSig === 'empty' || curSig === downSelSig) return;
     var selInfo = extractSafeSelection();
-    if (selInfo && (dist >= 5 || selInfo.text.length > 0)) {
+    if (selInfo && selInfo.text.length > 0) {
       ensureOverlay();
       lockedSelection = selInfo;
       armSuppressClick();
@@ -1404,6 +1448,7 @@ export function buildPickerBridgeScript(session) {
       if (suppressTimer) { clearTimeout(suppressTimer); suppressTimer = 0; }
       suppressNextClick = false;
       pointerDownPt = { x: ev.clientX, y: ev.clientY };
+      downSelSig = getSelectionSig();
     }, true);
 
     callEtAddListener(document, 'pointerup', function (ev) {
@@ -1412,20 +1457,26 @@ export function buildPickerBridgeScript(session) {
       var dx = pointerDownPt ? ev.clientX - pointerDownPt.x : 0;
       var dy = pointerDownPt ? ev.clientY - pointerDownPt.y : 0;
       pointerDownPt = null;
-      handleSelectionCheck(dx, dy);
+      handleSelectionCheck(dx, dy, ev.detail || 0);
     }, true);
 
     callEtAddListener(document, 'mouseup', function (ev) {
       if (!isEventTrusted(ev)) return;
       if (!pickerEnabled || isOverlayEvent(ev)) return;
-      if (lockedSelection) return;
-      handleSelectionCheck(0, 0);
+      if (lockedSelection || (ev.detail || 0) < 2) return;
+      handleSelectionCheck(0, 0, ev.detail);
     }, true);
 
     callEtAddListener(document, 'keyup', function (ev) {
       if (!isEventTrusted(ev)) return;
+      if (!kbdSelArmed) return;
+      if (!ev.shiftKey && !KEYBOARD_NAV_KEYS[ev.key] && ev.key !== 'Shift') return;
+      var beforeSig = kbdSelBeforeSig;
+      kbdSelArmed = false;
+      kbdSelBeforeSig = '';
       if (!pickerEnabled || isOverlayEvent(ev)) return;
-      if (!ev.shiftKey && !KEYBOARD_SEL_KEYS[ev.key]) return;
+      var curSig = getSelectionSig();
+      if (curSig === 'empty' || curSig === beforeSig) return;
       var selInfo = extractSafeSelection();
       if (selInfo && selInfo.text.length > 0) {
         ensureOverlay();
@@ -1460,18 +1511,28 @@ export function buildPickerBridgeScript(session) {
 
     callEtAddListener(document, 'keydown', function (ev) {
       if (!isEventTrusted(ev)) return;
-      if (ev.key !== 'Escape') return;
-      if (ev.isComposing || ev.keyCode === 229) return;
-      if (lockedSelection) {
-        lockedSelection = null;
-        if (plusBtnEl) plusBtnEl.style.display = 'none';
-        try { window.getSelection()?.removeAllRanges(); } catch (_e) {}
+      if (ev.key === 'Escape') {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        kbdSelArmed = false;
+        kbdSelBeforeSig = '';
+        if (lockedSelection) {
+          lockedSelection = null;
+          if (plusBtnEl) plusBtnEl.style.display = 'none';
+          try { window.getSelection()?.removeAllRanges(); } catch (_e) {}
+          return;
+        }
+        if (pickerEnabled) {
+          pickerEnabled = false;
+          clearHoverAndSelection();
+          postUp({ type: 'picker:cancelled' });
+        }
         return;
       }
-      if (pickerEnabled) {
-        pickerEnabled = false;
-        clearHoverAndSelection();
-        postUp({ type: 'picker:cancelled' });
+      if (pickerEnabled && !isOverlayEvent(ev) && ev.shiftKey && KEYBOARD_NAV_KEYS[ev.key]) {
+        if (!kbdSelArmed) {
+          kbdSelArmed = true;
+          kbdSelBeforeSig = getSelectionSig();
+        }
       }
     }, true);
 
