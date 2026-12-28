@@ -1309,8 +1309,234 @@ export function reasonFromBodyText(text, secrets) {
 }
 
 // ── 错误归类(方案 2.3,两个代理同一张表)────────────────────────────────────────
-const QUOTA_CODES = new Set(['insufficient_quota', 'insufficient_balance', 'quota_exceeded', 'billing_hard_limit_reached', 'payment_required']);
-const QUOTA_TEXT_RE = /余额不足|欠费|insufficient balance|credit balance/i;
+const QUOTA_CODES = new Set([
+  'insufficient_quota', 'insufficient_balance', 'quota_exceeded',
+  'billing_hard_limit_reached', 'payment_required',
+  'insufficient_funds', 'arrearage',
+]);
+const QUOTA_TEXT_RE = /余额不足|余额已耗尽|欠费|额度不足|额度已用尽|\binsufficient\s+(?:account\s+)?balance\b|\bcredit\s+balance\b|\binsufficient\s+funds\b/i;
+const QUOTA_400_TEXT_RE = /\b(?:insufficient\s+(?:balance|quota|funds)|credit\s+balance\s+is\s+too\s+low)\b|账户余额不足|账户欠费|余额已耗尽|额度已用尽/i;
+
+export const UPSTREAM_ERROR_CATEGORIES = Object.freeze([
+  'headers_timeout',
+  'invalid_tool_args',
+  'auth_invalid',
+  'quota_exhausted',
+  'content_safety',
+  'context_overflow',
+  'tool_unsupported',
+  'model_not_found_or_denied',
+  'auth_forbidden',
+  'rate_limited',
+  'gateway_transient',
+  'network_non_retryable',
+  'bad_request',
+  'unknown',
+]);
+
+const AUTH_INVALID_CODES = new Set(['invalid_api_key', 'incorrect_api_key', 'authentication_error', 'unauthorized']);
+const CONTENT_SAFETY_CODES = new Set(['content_filter', 'content_policy_violation', 'data_inspection_failed', 'inappropriate_content', 'moderation_blocked', '1301']);
+const CONTENT_SAFETY_TEXT_RE = /flagged by moderation|moderation policy|content moderation|内容安全|安全审核|敏感内容|违规内容/i;
+const CTX_OVERFLOW_DIAG_RE = /prompt is too long|maximum context length|context_length_exceeded|too many tokens|exceeds\b.{0,40}\bcontext|input\b.{0,20}\btoo long|exceed context limit|exceeds the maximum number of tokens allowed|exceeded model token limit/i;
+const TOOL_UNSUPPORTED_TEXT_RE = /tools?\s+(?:is|are)\s+not\s+supported|does\s+not\s+support\s+(?:tools?|function\s*calling)|unsupported\s+parameter[^.\n]{0,30}\btools?\b|function\s*calling\s+not\s+supported|不支持(?:工具|函数调用|function)/i;
+const MODEL_NOT_FOUND_TEXT_RE = /\b(?:model|deployment|engine)\b[^.\n]{0,40}\bdoes not exist\b|\bno access to model\b|模型不存在|无权访问该模型|(?:该)?模型未开通|\bmodel\b[^.\n]{0,30}\bnot\s+(?:enabled|activated)\b/i;
+
+function getHeaderCI(headers, name) {
+  if (!headers) return null;
+  const target = name.toLowerCase();
+  if (typeof headers.get === 'function') {
+    const v = headers.get(target);
+    return typeof v === 'string' ? v : null;
+  }
+  if (typeof headers === 'object') {
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target && typeof v === 'string') return v;
+    }
+  }
+  return null;
+}
+
+function isJsonMediaType(contentType) {
+  const ct = String(contentType || '').split(';')[0].trim().toLowerCase();
+  return ct === 'application/json' || (ct.startsWith('application/') && ct.endsWith('+json'));
+}
+
+function isWafOrHtml403(contentType, headers, message) {
+  if (!isJsonMediaType(contentType)) return true;
+  const cfMit = getHeaderCI(headers, 'cf-mitigated');
+  if (cfMit && cfMit.trim().toLowerCase() === 'challenge') return true;
+  return /__cf_chl|<!doctype\s+html|<html\b/i.test(String(message || ''));
+}
+
+function detectRateLimitSubKind(message) {
+  const s = String(message || '');
+  if (/\brpm\b|requests?\s+per\s+min|per[-\s]?minute\s+request|每分钟.*请求/i.test(s)) return 'rpm';
+  if (/\btpm\b|tokens?\s+per\s+min|too\s+many\s+tokens|每分钟.*token/i.test(s)) return 'tpm';
+  if (/concurren|并发|too\s+many\s+active|in[-\s]?flight/i.test(s)) return 'concurrency';
+  return 'generic';
+}
+
+export function parseRetryAfterMs(header, now = Date.now()) {
+  if (typeof header !== 'string') return null;
+  const trimmed = header.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const sec = Number(trimmed);
+    if (!Number.isSafeInteger(sec)) return null;
+    return Math.min(600_000, Math.max(1_000, sec * 1_000));
+  }
+  // 拒绝带符号/小数/科学计数等非整数秒且非 HTTP 日期的串
+  if (/^[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(trimmed)) return null;
+  const ts = Date.parse(trimmed);
+  if (!Number.isFinite(ts)) return null;
+  const diff = ts - now;
+  return Math.min(600_000, Math.max(1_000, Math.floor(diff)));
+}
+
+export function diagnoseUpstreamError({
+  status,
+  codeStatus = null,
+  categoryOverride = null,
+  message = '',
+  codes = [],
+  contentType = '',
+  headers = null,
+  fetchKind = null,
+  headersTimeout = false,
+  notReply = false,
+  retryAfterHeader = null,
+  startedAt,
+  now = Date.now(),
+} = {}) {
+  const msg = String(message ?? '');
+  const lowerCodes = (Array.isArray(codes) ? codes : []).map((c) => String(c ?? '').trim().toLowerCase()).filter(Boolean);
+  const hasCode = (set) => lowerCodes.some((c) => set.has(c));
+  const isSlow = Number.isFinite(startedAt) && now - startedAt > SLOW_ERROR_MS;
+  const retryAfterMs = parseRetryAfterMs(retryAfterHeader ?? getHeaderCI(headers, 'retry-after'), now);
+
+  const is200Error = status === 200 && !notReply;
+  const effStatus = is200Error ? (Number.isInteger(codeStatus) ? codeStatus : 502) : status;
+
+  const finalize = ({ category, outStatus, subKind = null, baseNoRetry = false, baseFailoverable = false, keyStateHint = null, isAccountSuspended = false }) => {
+    const noRetry = baseNoRetry || isSlow;
+    const failoverable = baseFailoverable && !isSlow;
+    return {
+      category,
+      status: outStatus,
+      subKind,
+      noRetry,
+      retryable: !noRetry,
+      failoverable,
+      keyStateHint,
+      isAccountSuspended,
+      retryAfterMs,
+    };
+  };
+
+  // #1 headers_timeout
+  if (headersTimeout === true || fetchKind === 'abort') {
+    return finalize({ category: 'headers_timeout', outStatus: 502, baseNoRetry: true, baseFailoverable: false, keyStateHint: null });
+  }
+
+  // #2 invalid_tool_args
+  if (categoryOverride === 'invalid_tool_args') {
+    return finalize({ category: 'invalid_tool_args', outStatus: 502, baseNoRetry: true, baseFailoverable: false, keyStateHint: null });
+  }
+
+  // #3 auth_invalid（仅 401 或 200+error 精准鉴权码/401）
+  if (effStatus === 401 || (is200Error && hasCode(AUTH_INVALID_CODES))) {
+    return finalize({ category: 'auth_invalid', outStatus: 401, baseNoRetry: true, baseFailoverable: true, keyStateHint: 'invalid' });
+  }
+
+  // #4 quota_exhausted（严格按状态码桶收紧 400 桶）
+  const quotaBy402 = effStatus === 402;
+  const quotaByGeneralBucket = (effStatus === 403 || effStatus === 429 || (is200Error && effStatus !== 400))
+    && (hasCode(QUOTA_CODES) || QUOTA_TEXT_RE.test(msg));
+  const quotaBy400Bucket = effStatus === 400
+    && (hasCode(QUOTA_CODES) || QUOTA_400_TEXT_RE.test(msg));
+  if (quotaBy402 || quotaByGeneralBucket || quotaBy400Bucket) {
+    return finalize({ category: 'quota_exhausted', outStatus: 429, baseNoRetry: true, baseFailoverable: true, keyStateHint: 'cooling_long' });
+  }
+
+  // #5 content_safety
+  if ((effStatus === 400 || effStatus === 403 || effStatus === 422 || effStatus === 451 || is200Error)
+    && (hasCode(CONTENT_SAFETY_CODES) || CONTENT_SAFETY_TEXT_RE.test(msg))) {
+    return finalize({ category: 'content_safety', outStatus: effStatus, baseNoRetry: true, baseFailoverable: false, keyStateHint: null });
+  }
+
+  // #6 context_overflow（绝不包含 429）
+  if ((effStatus === 400 || effStatus === 413 || (is200Error && effStatus !== 429))
+    && CTX_OVERFLOW_DIAG_RE.test(msg)) {
+    return finalize({ category: 'context_overflow', outStatus: effStatus, baseNoRetry: false, baseFailoverable: false, keyStateHint: null });
+  }
+
+  // #7 tool_unsupported
+  if ((effStatus === 400 || effStatus === 422 || is200Error) && TOOL_UNSUPPORTED_TEXT_RE.test(msg)) {
+    return finalize({ category: 'tool_unsupported', outStatus: effStatus, baseNoRetry: true, baseFailoverable: false, keyStateHint: null });
+  }
+
+  // #8 model_not_found_or_denied
+  const modelDeniedByText = (effStatus === 400 || effStatus === 403 || is200Error)
+    && (lowerCodes.includes('model_not_found') || MODEL_NOT_FOUND_TEXT_RE.test(msg));
+  if (effStatus === 404 || modelDeniedByText) {
+    return finalize({ category: 'model_not_found_or_denied', outStatus: effStatus, baseNoRetry: false, baseFailoverable: false, keyStateHint: null });
+  }
+
+  // #9 auth_forbidden（account_suspended 不计熔断；非 JSON/HTML/WAF 403 归 #11）
+  if ((effStatus === 403 || is200Error) && lowerCodes.includes('account_suspended')) {
+    return finalize({
+      category: 'auth_forbidden',
+      outStatus: 403,
+      baseNoRetry: true,
+      baseFailoverable: true,
+      keyStateHint: 'cooling_long',
+      isAccountSuspended: true,
+    });
+  }
+  if (effStatus === 403) {
+    if (!is200Error && isWafOrHtml403(contentType, headers, msg)) {
+      return finalize({ category: 'gateway_transient', outStatus: 403, baseNoRetry: false, baseFailoverable: false, keyStateHint: null });
+    }
+    return finalize({ category: 'auth_forbidden', outStatus: 403, baseNoRetry: true, baseFailoverable: true, keyStateHint: 'cooling' });
+  }
+
+  // #10 rate_limited
+  if (effStatus === 429) {
+    return finalize({
+      category: 'rate_limited',
+      outStatus: 429,
+      subKind: detectRateLimitSubKind(msg),
+      baseNoRetry: false,
+      baseFailoverable: true,
+      keyStateHint: 'cooling',
+    });
+  }
+
+  // #12 network_non_retryable（先于 #11 的 effStatus === 502 检查，防止 fetchKind='reset'/'dns'/'cert'/'closed' 被 502 吞成 gateway_transient）
+  if (fetchKind === 'dns' || fetchKind === 'cert' || fetchKind === 'closed' || fetchKind === 'reset') {
+    return finalize({ category: 'network_non_retryable', outStatus: 502, baseNoRetry: true, baseFailoverable: false, keyStateHint: null });
+  }
+
+  // #11 gateway_transient（仅原始 HTTP 或 200+error 显式携带数字 codeStatus 时才归入；无数字 codeStatus 的 200+error 归 #14 unknown）
+  const hasExplicitStatus = !is200Error || Number.isInteger(codeStatus);
+  if (fetchKind === 'connect' || (hasExplicitStatus && (effStatus === 502 || effStatus === 503 || effStatus === 504 || effStatus === 529 || effStatus === 408))) {
+    if (notReply) {
+      return finalize({ category: 'unknown', outStatus: 502, baseNoRetry: true, baseFailoverable: false, keyStateHint: null });
+    }
+    return finalize({ category: 'gateway_transient', outStatus: effStatus || 502, baseNoRetry: false, baseFailoverable: false, keyStateHint: null });
+  }
+
+  // #13 bad_request
+  if (effStatus === 400 || effStatus === 422) {
+    return finalize({ category: 'bad_request', outStatus: effStatus, baseNoRetry: false, baseFailoverable: false, keyStateHint: null });
+  }
+
+  // #14 unknown
+  if (notReply || (is200Error && !Number.isInteger(codeStatus))) {
+    return finalize({ category: 'unknown', outStatus: 502, baseNoRetry: true, baseFailoverable: false, keyStateHint: null });
+  }
+  return finalize({ category: 'unknown', outStatus: effStatus || 502, baseNoRetry: false, baseFailoverable: false, keyStateHint: null });
+}
 
 // status:服务商的 HTTP 状态;200 带 error 时是体里的数字码,没有数字码时传 502 并置 notReply。
 // notReply:「200 但内容是错误」或「200 不是回复」:上游已给出结果,重试无用。
@@ -1461,21 +1687,34 @@ export function sendUpstreamError(res, { status, message, type, noRetry = false,
 // ── 两种「服务商回 200 但出错」的写出口(两个代理共用)。ctx:{ secrets, startedAt } ─────────────────
 // 「200 但不是回复」(第 3 类):502(命中额度类回 429)+ 别重试;message = 固定前缀 + 摘要。
 // raw:上游原文或已解析的对象;summaryOverride 给「流里只有注释」这类没有原文可摘的情形。
-export function sendNotReplyError(res, raw, ctx, summaryOverride) {
+export function buildDiagHeaders(diag, failoverTried = 0) {
+  const out = {};
+  if (diag?.category) out['x-cgui-error-category'] = diag.category;
+  if (diag?.category === 'rate_limited' && diag.subKind) out['x-cgui-error-subkind'] = diag.subKind;
+  if (Number.isInteger(failoverTried) && failoverTried > 0) out['x-cgui-key-failover-tried'] = String(failoverTried);
+  return out;
+}
+
+export function sendNotReplyError(res, raw, ctx, summaryOverride, extraHeaders = {}) {
   let obj = isPlainObject(raw) ? raw : null;
   if (!obj && typeof raw === 'string' && raw.trim()[0] === '{') {
     try { const j = JSON.parse(raw); if (isPlainObject(j)) obj = j; } catch {}
   }
   const summary = summaryOverride || summarizeUpstreamBody(raw, ctx.secrets);
-  const cls = classifyUpstreamError({ status: 502, message: summary, codes: extractUpstreamError(obj)?.codes ?? [], notReply: true, startedAt: ctx.startedAt });
-  sendUpstreamError(res, { status: cls.status, message: UNRECOGNIZED_PREFIX + summary, noRetry: cls.noRetry, secrets: ctx.secrets });
+  const codes = extractUpstreamError(obj)?.codes ?? [];
+  const cls = classifyUpstreamError({ status: 502, message: summary, codes, notReply: true, startedAt: ctx.startedAt });
+  const diag = diagnoseUpstreamError({ status: 502, message: summary, codes, notReply: true, startedAt: ctx.startedAt });
+  const headers = { ...buildDiagHeaders(diag, ctx?.failoverTried || 0), ...extraHeaders };
+  sendUpstreamError(res, { status: cls.status, message: UNRECOGNIZED_PREFIX + summary, noRetry: cls.noRetry, secrets: ctx.secrets, headers });
 }
 
 // 「200 但内容是错误」:obj 顶层带真值 error(整段 JSON、流里的数据行、聚合出的错误)。按格式表取原因与数字码:
 // 带 400-599 数字码的按该码归类,没有的回 502(额度类 429)+ 别重试。rewrite(上下文超限改写)只在最终状态不是 429 时用:
 // 某些中转把限流写成 too many tokens,改写会让命令行误触发压缩而非退避。
-export function sendOkBodyError(res, obj, ctx, rewrite) {
+export function sendOkBodyError(res, obj, ctx, rewrite, extraHeaders = {}) {
   const hit = extractUpstreamError(obj) || { codeStatus: null, message: summarizeUpstreamBody(obj, ctx.secrets), codes: [] };
   const cls = classifyUpstreamError({ status: hit.codeStatus ?? 502, message: hit.message, codes: hit.codes, notReply: hit.codeStatus === null, startedAt: ctx.startedAt });
-  sendUpstreamError(res, { status: cls.status, message: hit.message, noRetry: cls.noRetry, secrets: ctx.secrets, rewrite: cls.status === 429 ? undefined : rewrite });
+  const diag = diagnoseUpstreamError({ status: 200, codeStatus: hit.codeStatus, message: hit.message, codes: hit.codes, contentType: 'application/json', notReply: false, startedAt: ctx.startedAt });
+  const headers = { ...buildDiagHeaders(diag, ctx?.failoverTried || 0), ...extraHeaders };
+  sendUpstreamError(res, { status: cls.status, message: hit.message, noRetry: cls.noRetry, secrets: ctx.secrets, rewrite: cls.status === 429 ? undefined : rewrite, headers });
 }

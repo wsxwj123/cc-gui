@@ -111,3 +111,40 @@ export function latestCountTokensOutcome(model, { withinMs = 3000, now = Date.no
   }
   return null;
 }
+
+// ── r328: 从 chat.js 下沉的内置模型窗口规则表（零内部依赖，供 chat.js 与代理 Ollama 适配共用）──
+export const MODEL_WINDOW_RULES = [
+  [/deepseek-?v4|deepseek.*-(flash|pro)\b/i, 1_048_576], // DeepSeek V4 flash/pro 均 1M
+  [/deepseek-(chat|reasoner|coder)/i, 131_072],          // DeepSeek 旧系 128K
+  [/glm-?5\.[2-9]|glm-?[6-9]/i, 1_048_576],              // GLM 5.2+ 1M
+  [/glm-?(4\.[5-9]|5(\.[01])?)\b/i, 204_800],            // GLM 4.5~5.1 200K
+  [/qwen-?3\.7.*max|qwen.*-1m\b/i, 1_048_576],           // Qwen3.7-Max 1M
+  [/^k3-?256k/i, 262_144],                               // Kimi Code k3-256k 固定 256K 档
+  [/kimi-?k3|^k3([.-]|$)/i, 1_048_576],                  // Kimi K3 全系 1M
+  [/kimi-(k2\.[6-9]|for-coding)/i, 262_144],             // Kimi k2.6+/coding 256K
+  [/mimo-?v?2\.5|mimo-?v?([3-9]|[1-9]\d(?!\d))/i, 1_000_000], // 小米 MiMo v2.5+ 1M
+  [/minimax|abab/i, 204_800],                            // MiniMax M2 系 ~200K
+  [/grok-?[4-9]/i, 262_144],
+  [/grok-?3/i, 131_072],
+  [/gemini/i, 1_048_576],
+  [/gpt-?5\.([4-9]|[1-9]\d(?!\d))/i, 1_050_000],         // GPT-5.4 起全系 1.05M
+  [/gpt-?5/i, 400_000],                                  // GPT-5 / mini / nano 400K
+  [/sonar/i, 131_072],                                   // Perplexity Sonar 128K
+];
+
+export function resolveModelWindowInfo(model, providerEntry) {
+  const m = String(model || '');
+  if (/\[1m\]/i.test(m)) return { window: 1_000_000, origin: '1m' };
+  const base = m.replace(/\[1m\]/i, '');
+  const mw = providerEntry?.modelWindows;
+  if (mw && Object.hasOwn(mw, base) && Number.isFinite(Number(mw[base]))) return { window: Number(mw[base]), origin: 'fetched' };
+  if (providerEntry && Number.isFinite(Number(providerEntry.contextWindow))) {
+    return { window: Number(providerEntry.contextWindow), origin: 'manual' };
+  }
+  for (const [re, win] of MODEL_WINDOW_RULES) if (re.test(m)) return { window: win, origin: 'rules' };
+  return { window: null, origin: null };
+}
+
+export function resolveModelWindow(model, providerEntry) {
+  return resolveModelWindowInfo(model, providerEntry).window;
+}
