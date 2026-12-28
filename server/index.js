@@ -52,9 +52,9 @@ import versionCheckRoutes from './routes/version-check.js';
 import cliInstallerRoutes, {
   checkLocalSameOriginHeaders,
   cliInstallerBodyErrorHandler,
-  isCliInstallerOrOnboardingPath,
+  isCliInstallerOrOnboardingReq,
   isPhysicalLocalRequest,
-  isProtectedLocalOnlyRoute,
+  isProtectedLocalOnlyReq,
   isStrictJsonContentType,
   setInheritedProcessEnvProvider,
 } from './routes/cli-installer.js';
@@ -73,6 +73,16 @@ import clientLogRoutes, {
 import xsessionRoutes, { xsessionBodyErrorHandler } from './routes/xsession.js'; // r151b 跨会话消息
 import automationsRoutes, { automationsBodyErrorHandler } from './routes/automations.js'; // r300 定时自动化任务
 import artifactsRoutes, { artifactsBodyErrorHandler } from './routes/artifacts.js'; // r303 会话专属 Artifacts 抽屉与安全导出
+import tunnelRoutes from './routes/tunnel.js'; // r335 加密公网隧道控制面
+import remoteHostsRoutes from './routes/remote-hosts.js'; // r335 远程主机 SSH 管理
+import { configureTunnelRuntime, isTunnelActiveOrStarting } from './services/cloudflared-tunnel.js';
+import {
+  localOnlyAndScopeGateMiddleware,
+  matchesApiPrefix,
+  pathNormalizationMiddleware,
+  pruneLoginFailsMap,
+} from './services/local-only-gate.js';
+import { validateStrongPassword } from './utils/tunnel-ssh-guard.js';
 import { bootAutomations, stopAutomationsScheduler } from './services/automations-scheduler.js';
 import { loadXsInbox, sweepXsLeftovers } from './services/xsession-store.js';
 import { installXsessionRuntime } from './services/xsession.js';
@@ -82,10 +92,15 @@ import {
   authMiddleware, isLocalReq, isAuthorized, parseCookies, verifyToken,
   hasPassword, setPassword, setDefaultRandomPassword, clearPassword, verifyPassword, issueToken, updateConfig, loadConfig,
   requestHostname, getTunnelHostname, checkBrowserOrigin, checkNoOriginFetchSite,
+  withNetworkConfigLock, getManagedTunnelHostname, isLoopbackSocket, hasCfMarkerHeaders,
+  isManagedTunnelReq, isStaticTunnelReq, isAnyTunnelReq,
+  issueManagedTunnelSession, revokeAllTunnelSessions, revokeCurrentRequestSession,
+  getRequestAuthDetails, checkManagedTunnelWsOrigin, registerSessionWs, unregisterSessionWs,
+  recordAuditEvent,
 } from './services/auth.js';
 import { setupFileWatcher } from './services/file-watcher.js';
 import { readStats as readSessionIndexStats } from './services/session-index.js';
-import { clients, broadcast } from './broadcast.js';
+import { clients, broadcast, broadcastLocalOnly } from './broadcast.js';
 import { getDefaultModel, getAvailableModels, setDefaultModel } from './services/model-resolver.js';
 import { isConfigGuardError, sendConfigGuardError } from './utils/guarded-json.js';
 import { readdir } from 'fs/promises';
@@ -316,6 +331,8 @@ if (HOST === '0.0.0.0' && !hasPassword()) {
 let lanMode = HOST === '0.0.0.0';
 
 const app = express();
+// r335: 应用级统一请求路径规范化（必须最前：原始 target 必以 / 开头且不含 #，解码失败/控制符/\ 返 400 INVALID_REQUEST_PATH）
+app.use(pathNormalizationMiddleware);
 // r300 (A02): 确保 /api/automations* 的全部响应（含 Host/CORS/K3 403、鉴权 401 及 JSON 解析错 400）均携带 no-store 头。
 app.use('/api/automations', (_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -327,27 +344,29 @@ app.use(['/api/cli-installer', '/api/onboarding'], (_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   next();
 });
-// ── DNS-rebinding 防护:Host 头白名单(必须在所有中间件/路由最前)──────────────
-// 根因:isLocalReq 只看 socket 是不是回环、CORS 用"Origin==自身 Host"自指判定,
-// 都不校验 Host 头本身。攻击者把 evil.com 短 TTL 重绑到 127.0.0.1,受害者浏览器
-// 连到回环但发 Host: evil.com → 被当本机免密 + CORS 自指放行 → 无密码接管全 API
-// (读 token/写删文件/跑命令)。实测复现:Host 伪装即 authed:true 且读到 network.json。
-// 修:请求 Host 的主机名必须 ∈ {localhost,127.0.0.1,::1,本机 LAN IP(仅 lanMode),
-// tunnelHostname(仅配置且合法时)}。浏览器无法伪造 Host(受 fetch 限制),故 evil.com
-// 的 Host 一定落在白名单外 → 403。
-// 放行无 Host 头(非浏览器/健康探测)与端口无关(只比主机名)。
-// 隧道域名放行只开门不减免密码:isLocalReq 的 CF 标记+Host 双否决保证隧道流量仍要密码。
-// 主机名白名单(Host 门与来源校验共用);lanMode 与隧道名每次调用现读。
+// r335: 确保 /api/tunnel* 与 /api/remote-hosts* 的全部响应均携带 no-store 头（双轨 OR 匹配）。
+app.use((req, res, next) => {
+  if (matchesApiPrefix(req, '/api/tunnel') || matchesApiPrefix(req, '/api/remote-hosts')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
+  next();
+});
+// ── DNS-rebinding 防护:Host 头白名单(必须在所有业务中间件/路由最前)──────────────
 function isAllowedHostname(h) {
   if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true;
   if (lanMode && lanIps().includes(h)) return true;
-  const t = getTunnelHostname(); // 每请求现读,配置生效免重启;未配置/非法 → '' 不放行
+  const mt = getManagedTunnelHostname(); // 动态托管隧道（纯内存，停服/到期 0ms 清零）
+  if (mt && h === mt) return true;
+  const t = getTunnelHostname(); // 历史静态外置隧道，每请求现读
   if (t && h === t) return true;
   return false;
 }
 function isAllowedHost(req) {
   const h = requestHostname(req);
-  if (!h) return true; // 无 Host 头:非浏览器客户端,socket/密码层继续兜底
+  if (!h) {
+    // 仅本机回环直连且无 CF 边缘标记头允许缺失 Host 头；非回环套接字缺失 Host 一律 403
+    return isLoopbackSocket(req) && !hasCfMarkerHeaders(req);
+  }
   return isAllowedHostname(h);
 }
 // 浏览器来源校验(checkBrowserOrigin)的上下文。lanMode 在箭头函数里现读:运行时切局域网立即生效。
@@ -369,8 +388,8 @@ function checkOriginSafe(origin, req) {
 }
 app.use((req, res, next) => {
   if (isAllowedHost(req)) return next();
-  if (isCliInstallerOrOnboardingPath(req.originalUrl || req.path)) {
-    if (isProtectedLocalOnlyRoute(req.method, req.originalUrl || req.path) && !isPhysicalLocalRequest(req)) {
+  if (isCliInstallerOrOnboardingReq(req)) {
+    if (isProtectedLocalOnlyReq(req) && !isPhysicalLocalRequest(req)) {
       return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该操作仅限本机执行' });
     }
     return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
@@ -386,15 +405,17 @@ app.use((req, res, next) => {
 // (POST /api/login 也 301,不吃密码错误或限速次数)。
 // CF-Visitor 只用于判 scheme 这一个用途,不作任何放行依据;无此头 / scheme=https /
 // 非隧道 Host / 本机伪造此头(Host 不匹配) / 畸形 JSON → 一律不 301、不 5xx,按原逻辑走。
+// ── 隧道 http→https 301（同时覆盖动态托管隧道与历史静态外置隧道） ──────────────
 app.use((req, res, next) => {
-  const t = getTunnelHostname();
-  if (!t || requestHostname(req) !== t) return next();
+  if (!isAnyTunnelReq(req)) return next();
   const visitor = req.headers['cf-visitor'];
   if (typeof visitor !== 'string') return next();
   let scheme = null;
   try { scheme = JSON.parse(visitor)?.scheme; } catch { return next(); }
   if (scheme !== 'http') return next();
-  res.redirect(301, `https://${req.headers.host}${req.originalUrl}`);
+  const hostOnly = requestHostname(req);
+  if (!hostOnly) return next();
+  res.redirect(301, `https://${hostOnly}${req.originalUrl}`);
 });
 // 浏览器来源校验(r155,规则见 services/auth.js 的 checkBrowserOrigin):带 Origin 的请求,
 // 来源站点(主机名+端口)必须等于本次访问的 Host 站点 —— 本机别的端口上的网页一律拒。
@@ -416,11 +437,9 @@ app.use(cors((req, cb) => cb(null, {
     return originCb(err);
   },
 })));
-// K3(r156,规则见 services/auth.js 的 checkNoOriginFetchSite):没有 Origin 的 /api 请求,浏览器
-// 自报 same-site/cross-site 就拒(他站网页的导航、<img>/<iframe> 等嵌入不带 Origin,上面放行了)。
-// 路径范围靠 Express 的 /api 挂载匹配(大小写不敏感、容尾斜杠),与路由同一套规则,不手写正则。
-// 位置:来源校验之后、body 解析与密码闸之前,且早于第一个 /api 路由。拒绝走与上面同一个出口。
-app.use('/api', (req, res, next) => {
+// K3(r156,规则见 services/auth.js 的 checkNoOriginFetchSite):双轨 OR 覆盖所有 /api 及路径变体。
+app.use((req, res, next) => {
+  if (!matchesApiPrefix(req, '/api')) return next();
   const verdict = checkNoOriginFetchSite(req);
   if (verdict.ok) return next();
   console.warn(`[cors] blocked origin=${logValue(req.headers.origin)} host=${logValue(requestHostname(req))} path=${logValue(req.originalUrl)} sfs=${logValue(req.headers['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(req.headers.host)}`);
@@ -433,11 +452,27 @@ app.use('/api', (req, res, next) => {
 // 一样免密;这里要求本机回环的 /api/* 带窗口凭证(仅原生窗口经 IPC 取得的 panel-token),静态页面
 // 与登录/健康检查放行。挂在所有 /api 路由与 body 解析之前;非 Tauri 宿主与远程请求不生效。
 installWindowGate(app);
+// r335: POST /api/logout 位于 Host / Origin / K3 / installWindowGate 之后、authMiddleware 之前，
+// 采用双轨 AND 匹配（禁止含 .. 段），确保已过期或被吊销会话也能幂等清除 Cookie，同时免疫跨站 CSRF 与路径折叠穿透。
+app.use((req, res, next) => {
+  if (
+    req.method !== 'POST'
+    || req.hasDotDotSegment === true
+    || req.normalizedPath !== '/api/logout'
+    || req.literalPath !== '/api/logout'
+  ) {
+    return next();
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  revokeCurrentRequestSession(req);
+  const secure = isAnyTunnelReq(req) ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `cgui_token=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0${secure}`);
+  return res.json({ ok: true });
+});
 // r327 (F3): 将 9 个受保护本机专属端点的回环/Host/Sec-Fetch-Site/Origin 与严格 JSON MIME 门禁提前至 jsonParser 之前，
 // 确保非本机或非回环 Host 携带畸形 JSON 时恒先返 403 LOCAL_ONLY / FORBIDDEN_ORIGIN，绝不落入解析层返 400。
 app.use((req, res, next) => {
-  const url = req.originalUrl || req.path;
-  if (!isProtectedLocalOnlyRoute(req.method, url)) return next();
+  if (!isProtectedLocalOnlyReq(req)) return next();
   res.setHeader('Cache-Control', 'no-store');
   const hdrCheck = checkLocalSameOriginHeaders(req);
   if (!hdrCheck.ok) {
@@ -470,8 +505,18 @@ const chatJsonParser = express.json({
 // r223 第二批第 19 条:排队交付、⚡ 并入与 /api/chat/steer 的正文最终同样整段交给命令行,与 POST /api/chat 共用这个上限(见 isQueueBodyPath)。
 // 第三批第 29 条:POST /api/chat 同样按归一后的路径认(/API/chat、/api/chat/ 也进它的处理函数,原先的精确比较让它们走了 25MB 解析器)。
 app.use((req, res, next) => {
-  if (req.method === 'POST' && (isChatBodyPath(req.path) || isQueueBodyPath(req.path))) return chatJsonParser(req, res, next);
-  return req.path === '/api/skins/import-dir' ? next() : jsonParser(req, res, next);
+  const np = req.normalizedPath || req.path || '';
+  const rawP = req.path || '';
+  // r335: /api/tunnel/* 与 /api/remote-hosts/* 使用路由级 16 KiB 严格 JSON 解析器（双轨 OR 匹配）
+  if (matchesApiPrefix(req, '/api/tunnel') || matchesApiPrefix(req, '/api/remote-hosts')) {
+    return next();
+  }
+  if (req.method === 'POST' && (isChatBodyPath(np) || isChatBodyPath(rawP) || isQueueBodyPath(np) || isQueueBodyPath(rawP))) {
+    return chatJsonParser(req, res, next);
+  }
+  return (np === '/api/skins/import-dir' && rawP.toLowerCase().replace(/\/+$/, '') === '/api/skins/import-dir')
+    ? next()
+    : jsonParser(req, res, next);
 });
 
 // Password gate for external clients (no-op for 127.0.0.1 / no-password). Must
@@ -489,30 +534,50 @@ app.get('/api/health', (req, res) => {
   // 以它为服务身份 —— 客户端拿旧实例的 epoch 重发会得到 409 TURN_SERVER_CHANGED。
   res.json({ ok: true, app: 'claude-gui', port: PORT, version: APP_VERSION, localBuild: IS_LOCAL_BUILD, serverEpoch: SERVER_EPOCH });
 });
-// r327: 受保护的 9 个本机专属端点对非本机来源优先返回 403 LOCAL_ONLY（早于密码鉴权，只读查询接口仍走 authMiddleware 返 401）。
-app.use('/api', (req, res, next) => {
-  if (isProtectedLocalOnlyRoute(req.method, req.originalUrl || req.path) && !isPhysicalLocalRequest(req)) {
+// r327: 受保护的 9 个本机专属端点对非本机来源优先返回 403 LOCAL_ONLY（早于密码鉴权，双轨 OR 匹配且零二次解码）。
+app.use((req, res, next) => {
+  if (isProtectedLocalOnlyReq(req) && !isPhysicalLocalRequest(req)) {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该操作仅限本机执行' });
   }
   return next();
 });
-app.use('/api', authMiddleware);
+// r335: 双轨 OR 执行密码鉴权与集中式 LOCAL_ONLY / 动态托管分级隔离（彻底封堵 //api/*、大小写、相对段及参数内编码斜杠绕过）
+app.use((req, res, next) => {
+  if (!matchesApiPrefix(req, '/api')) return next();
+  return authMiddleware(req, res, next);
+});
+app.use((req, res, next) => {
+  if (!matchesApiPrefix(req, '/api')) return next();
+  return localOnlyAndScopeGateMiddleware(req, res, next);
+});
 
 // API responses are dynamic — never cache them. Without this, iOS Safari applies
 // HEURISTIC caching to GET /api/* (no Cache-Control + an ETag is enough): after a
 // `cc switch`, the phone's `fetch('/api/model')` served a STALE cached body so the
 // model list "didn't change, even on refresh". Desktop Chromium revalidated the
 // ETag and dodged it, which is why it only reproduced on the phone.
-app.use('/api', (req, res, next) => {
+app.use((req, res, next) => {
+  if (!matchesApiPrefix(req, '/api')) return next();
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
   next();
 });
 
 // S2:登录失败限速。无此限制时,配合局域网绑定,在线爆破密码可行(scrypt 只防离线)。
-// 按来源 IP 计失败数,≥5 次起指数退避锁定(封顶 5 分钟),成功即清零。纯内存、进程级。
-const _loginFails = new Map(); // ip -> { count, until }
+// 按来源 IP 计失败数,≥5 次起指数退避锁定(封顶 5 分钟),成功即清零。纯内存、进程级，设 1024 上限与过期清理防 OOM。
+const _loginFails = new Map(); // ip -> { count, until, lastFailAt }
+const MAX_LOGIN_FAIL_ENTRIES = 1024;
+const LOGIN_FAIL_IDLE_TTL_MS = 15 * 60_000;
+
+function _pruneLoginFails(now = Date.now()) {
+  pruneLoginFailsMap(_loginFails, {
+    now,
+    maxEntries: MAX_LOGIN_FAIL_ENTRIES,
+    idleTtlMs: LOGIN_FAIL_IDLE_TTL_MS,
+  });
+}
+
 // 分桶 key:隧道流量 socket 全是回环(cloudflared 拨入),按 socket 分桶等于全网共享一桶
 // (一个攻击者锁死所有隧道用户)且攻击者换个出口 IP 也不换桶(限速对隧道爆破失效)。
 // 故仅当三条件同时成立——socket 回环 ∧ Host===配置的 tunnelHostname ∧ cf-ray 存在
@@ -522,9 +587,8 @@ const _loginFails = new Map(); // ip -> { count, until }
 // (仍限速,安全方向)。CF 头在此只用于【分桶】,绝不用于放行/grant。
 function _loginIp(req) {
   const socketIp = req.socket?.remoteAddress || req.ip || 'unknown';
-  const loopback = socketIp === '127.0.0.1' || socketIp === '::1' || socketIp === '::ffff:127.0.0.1';
-  const t = getTunnelHostname();
-  if (loopback && t && requestHostname(req) === t && req.headers?.['cf-ray'] !== undefined) {
+  const loopback = isLoopbackSocket(req);
+  if (loopback && isAnyTunnelReq(req) && req.headers?.['cf-ray'] !== undefined) {
     const cfIp = req.headers['cf-connecting-ip'];
     if (typeof cfIp === 'string' && cfIp) return cfIp;
   }
@@ -532,48 +596,77 @@ function _loginIp(req) {
 }
 function _loginBlockedMs(ip) {
   const r = _loginFails.get(ip);
-  return r && r.until > Date.now() ? r.until - Date.now() : 0;
+  if (!r) return 0;
+  const now = Date.now();
+  if (r.until > now) return r.until - now;
+  if (now - (r.lastFailAt || 0) >= LOGIN_FAIL_IDLE_TTL_MS) _loginFails.delete(ip);
+  return 0;
 }
 function _loginRecordFail(ip) {
-  const r = _loginFails.get(ip) || { count: 0, until: 0 };
+  const now = Date.now();
+  const existing = _loginFails.get(ip);
+  if (!existing && _loginFails.size >= MAX_LOGIN_FAIL_ENTRIES) {
+    _pruneLoginFails(now);
+  }
+  const r = existing ? { ...existing } : { count: 0, until: 0, lastFailAt: now };
+  if (now - (r.lastFailAt || 0) >= LOGIN_FAIL_IDLE_TTL_MS && r.until <= now) {
+    r.count = 0;
+    r.until = 0;
+  }
   r.count += 1;
-  if (r.count >= 5) r.until = Date.now() + Math.min(5 * 60_000, 1000 * 2 ** (r.count - 5));
+  r.lastFailAt = now;
+  if (r.count >= 5) r.until = now + Math.min(5 * 60_000, 1000 * 2 ** (r.count - 5));
+  // 刷新 LRU 顺序
+  _loginFails.delete(ip);
   _loginFails.set(ip, r);
 }
 
 // POST /api/login { password } — verify and hand back an HMAC cookie token.
 app.post('/api/login', (req, res) => {
-  if (!hasPassword()) return res.json({ ok: true, required: false });
+  if (!hasPassword() && !isManagedTunnelReq(req)) return res.json({ ok: true, required: false });
   const ip = _loginIp(req);
+  const src = isAnyTunnelReq(req) ? 'tunnel' : 'lan';
   const blockedMs = _loginBlockedMs(ip);
   if (blockedMs > 0) {
-    return res.status(429).json({ error: `尝试过多，请 ${Math.ceil(blockedMs / 1000)} 秒后再试` });
+    const waitSec = Math.ceil(blockedMs / 1000);
+    recordAuditEvent({ event: 'login_rate_limited', source: src, req, detail: `限速锁定中（剩余 ${waitSec}s）` });
+    return res.status(429).json({ error: `尝试过多，请 ${waitSec} 秒后再试` });
   }
   const { password } = req.body || {};
   if (!verifyPassword(password)) {
     _loginRecordFail(ip);
+    recordAuditEvent({ event: 'login_fail', source: src, req, detail: '登录口令校验失败' });
     return res.status(401).json({ error: '密码错误' });
   }
   _loginFails.delete(ip); // 成功登录清零
-  // Secure 按来源区分(审计-1):隧道域名访问走 https,但 CF 边缘 80 端口默认也开,
-  // 手机一旦走 http:// 隧道域名,30 天 token 会在手机→边缘这段公网明文泄露 → 隧道
-  // 来源的 cookie 追加 Secure(浏览器只在 https 回传)。本机 localhost/LAN 是 http,
-  // 加 Secure 会打断 LAN 登录(Safari 不认 http+Secure)→ 本机/LAN 来源不加。
-  const t = getTunnelHostname();
-  const secure = t && requestHostname(req) === t ? '; Secure' : '';
+  if (isManagedTunnelReq(req)) {
+    const sess = issueManagedTunnelSession({ req });
+    res.setHeader(
+      'Set-Cookie',
+      `cgui_token=${sess.token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${sess.maxAgeSec}; Secure`,
+    );
+    recordAuditEvent({ event: 'login_ok', source: 'tunnel', req, detail: `公网托管隧道登录成功（策略 ${sess.scope}）` });
+    return res.json({ ok: true });
+  }
+  // 历史静态外置隧道与局域网保持既有 30 天会话兼容行为
+  const secure = isStaticTunnelReq(req) ? '; Secure' : '';
   res.setHeader(
     'Set-Cookie',
     `cgui_token=${issueToken()}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${30 * 24 * 3600}${secure}`,
   );
+  recordAuditEvent({ event: 'login_ok', source: src, req, detail: src === 'tunnel' ? '静态隧道登录成功' : '局域网登录成功' });
   res.json({ ok: true });
 });
 
 // GET /api/auth-status — lets the SPA decide whether to show the login screen.
 app.get('/api/auth-status', (req, res) => {
+  const d = getRequestAuthDetails(req, { touch: false });
   res.json({
-    required: hasPassword() && !isLocalReq(req),
-    authed: isAuthorized(req),
-    isLocal: isLocalReq(req),
+    required: d.required,
+    authed: d.authed,
+    isLocal: d.isLocal,
+    viaTunnel: d.viaTunnel,
+    ...(d.authed ? { accessProfile: d.accessProfile, sessionExpiresAt: d.sessionExpiresAt } : {}),
   });
 });
 
@@ -670,6 +763,9 @@ app.use('/api', automationsRoutes); // r300 定时自动化任务与收件箱
 app.use('/api', automationsBodyErrorHandler); // 把 /api/automations* 已鉴权的 JSON 解析错误统一映射为 AUTO_INVALID_INPUT
 app.use('/api', artifactsRoutes); // r303 会话专属 Artifacts 聚合与安全导出
 app.use('/api', artifactsBodyErrorHandler); // 把 /api/artifacts/export 与 /api/files/reveal 的请求体错误映射到契约错误码
+app.use('/api', tunnelRoutes); // r335 加密公网隧道控制面（本机专属 + 路由级 16 KiB JSON 解析）
+app.use('/api', remoteHostsRoutes); // r335 远程主机 SSH 管理（本机专属 + 路由级 16 KiB JSON 解析）
+configureTunnelRuntime({ port: PORT, broadcastLocal: broadcastLocalOnly });
 // r151b:向 chat.js 挂跨会话钩子 —— /chat 入口钩子常驻(请求没带两个新字段时立即放行),回合开始 / 结束钩子只在总开关开着时挂。
 // 在 server.listen 之前做,保证第一个 /chat 请求到来时入口钩子已在位。
 installXsessionRuntime();
@@ -752,19 +848,31 @@ app.post('/api/network', async (req, res) => {
   if (!Number.isInteger(p) || p < 1024 || p > 65535) {
     return res.status(400).json({ error: '端口需为 1024–65535 的整数' });
   }
-  // 密码等价于全主机 RCE(经 /api/chat),限速仅指数退避封顶 5min/IP → 最小 6 位(用户要求,
-  // 便于用 123456 等简单密码;⚠️弱密码在线爆破仍可行,联网暴露风险自负)。
-  if (host === '0.0.0.0' && !hasPassword() && !(typeof password === 'string' && password.length >= 6)) {
-    return res.status(400).json({ error: '开启局域网访问必须先设置访问密码（至少 6 位）', needPassword: true });
-  }
-  try {
-    if (typeof password === 'string' && password.length >= 6) { setPassword(password); updateConfig({ defaultPassword: false }); }
-    // updateConfig merges so passwordHash / tokenSecret aren't clobbered.
-    updateConfig({ host, port: p });
-    res.json({ ok: true, host, port: p, restartRequired: true, watchdog: process.env.CGUI_WATCHDOG === '1' });
-  } catch (e) {
-    res.status(500).json({ error: '写入配置失败：' + e.message });
-  }
+  return withNetworkConfigLock(async () => {
+    if (host === '0.0.0.0' && !hasPassword() && !(typeof password === 'string' && password.length >= 6)) {
+      return res.status(400).json({ error: '开启局域网访问必须先设置访问密码（至少 6 位）', needPassword: true });
+    }
+    if (typeof password === 'string' && password.length > 0 && isTunnelActiveOrStarting()) {
+      const strongChk = validateStrongPassword(password);
+      if (!strongChk.ok) {
+        return res.status(400).json({ ok: false, code: 'TUNNEL_WEAK_PASSWORD', error: strongChk.error });
+      }
+    }
+    try {
+      if (typeof password === 'string' && password.length >= 6) {
+        setPassword(password);
+        updateConfig({ defaultPassword: false });
+        if (isTunnelActiveOrStarting()) {
+          revokeAllTunnelSessions({ recordAudit: true, detail: '修改访问密码并吊销旧隧道会话' });
+        }
+      }
+      // updateConfig merges so passwordHash / tokenSecret aren't clobbered.
+      updateConfig({ host, port: p });
+      res.json({ ok: true, host, port: p, restartRequired: true, watchdog: process.env.CGUI_WATCHDOG === '1' });
+    } catch (e) {
+      res.status(500).json({ error: '写入配置失败：' + e.message });
+    }
+  });
 });
 
 // POST /api/network/password { password } | { clear:true } — change/remove the
@@ -772,24 +880,42 @@ app.post('/api/network', async (req, res) => {
 // r26-H2:局域网监听(0.0.0.0)下禁止清密码 —— 清掉的瞬间 LAN 全员免密放行(密码等价于
 // 全主机 RCE)。live 绑定或配置文件任一为 0.0.0.0 都拒:配置侧的 0.0.0.0 会在下次重启
 // 生效,现在清密码 = 给下一次启动埋免密暴露。要清必须先把监听地址改回 127.0.0.1。
-app.post('/api/network/password', (req, res) => {
+app.post('/api/network/password', async (req, res) => {
   const { password, clear } = req.body || {};
-  if (clear) {
-    const configHost = loadConfig().host === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1';
-    if (lanMode || configHost === '0.0.0.0') {
-      return res.status(409).json({
-        error: '局域网监听模式下必须保留访问密码；要清密码请先把监听地址改回 127.0.0.1',
-        lanMode: true,
-      });
+  return withNetworkConfigLock(async () => {
+    if (clear) {
+      if (isTunnelActiveOrStarting()) {
+        return res.status(409).json({
+          ok: false,
+          code: 'TUNNEL_PASSWORD_REQUIRED',
+          error: '公网隧道运行或启动期间必须保留强口令；请先停止公网隧道',
+        });
+      }
+      const configHost = loadConfig().host === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1';
+      if (lanMode || configHost === '0.0.0.0') {
+        return res.status(409).json({
+          error: '局域网监听模式下必须保留访问密码；要清密码请先把监听地址改回 127.0.0.1',
+          lanMode: true,
+        });
+      }
+      clearPassword();
+      return res.json({ ok: true, hasPassword: false });
     }
-    clearPassword();
-    return res.json({ ok: true, hasPassword: false });
-  }
-  if (typeof password !== 'string' || password.length < 6) {
-    return res.status(400).json({ error: '密码至少 6 位' });
-  }
-  setPassword(password);
-  res.json({ ok: true, hasPassword: true });
+    if (isTunnelActiveOrStarting()) {
+      const check = validateStrongPassword(password);
+      if (!check.ok) {
+        return res.status(400).json({ ok: false, code: 'TUNNEL_WEAK_PASSWORD', error: check.error });
+      }
+      setPassword(password);
+      const { revokedCount } = revokeAllTunnelSessions({ recordAudit: true, detail: '运行中修改访问密码并吊销旧隧道会话' });
+      return res.json({ ok: true, hasPassword: true, hasStrongPassword: true, revokedCount });
+    }
+    if (typeof password !== 'string' || password.length < 6) {
+      return res.status(400).json({ error: '密码至少 6 位' });
+    }
+    const { passwordStrong } = setPassword(password);
+    return res.json({ ok: true, hasPassword: true, hasStrongPassword: passwordStrong });
+  });
 });
 
 // GET /api/model — current default model + available models
@@ -937,13 +1063,16 @@ app.get('/api/slash-commands', async (req, res) => {
 // CORS / error handler: a blocked cross-origin request reaches here via the
 // cors callback's Error. Return a clean 403 (with JSON) instead of letting it
 // fall through to Express's default 500 HTML page.
-app.use('/api', (err, req, res, next) => {
+app.use((err, req, res, next) => {
+  if (!matchesApiPrefix(req, '/api')) return next(err);
   if (res.headersSent) return next(err);
+  const np = req.normalizedPath || req.path || '';
+  const rawP = req.path || req.originalUrl || '';
   // r223 第二批第 19 条:排队交付、⚡ 并入与 steer 超过聊天正文上限 → 413 request-too-large(steer 改动前的超限应答)。
-  if (isQueueBodyPath(req.originalUrl) && (err?.type === 'entity.too.large' || err?.status === 413)) {
+  if ((isQueueBodyPath(np) || isQueueBodyPath(rawP)) && (err?.type === 'entity.too.large' || err?.status === 413)) {
     return res.status(413).json({ ok: false, code: 'request-too-large', error: '消息内容过大' });
   }
-  if (req.originalUrl?.startsWith('/api/chat/steer')) {
+  if (matchesApiPrefix(req, '/api/chat/steer')) {
     if (err?.type === 'entity.too.large' || err?.status === 413) {
       return res.status(413).json({ ok: false, code: 'request-too-large', error: '消息内容过大' });
     }
@@ -953,7 +1082,7 @@ app.use('/api', (err, req, res, next) => {
   }
   // R13:POST /api/chat 的正文超限/畸形 JSON 也必须回同一套 {ok:false,code,error} 信封
   // (不能落到下面通用的 {error} 兜底)。超限即拒,不启动 CLI。r223 第三批第 29 条:路径判断同选解析器那一处(isChatBodyPath)。
-  if (isChatBodyPath(req.originalUrl)) {
+  if (isChatBodyPath(np) || isChatBodyPath(rawP)) {
     if (err?.type === 'entity.too.large' || err?.status === 413) {
       return res.status(413).json({ ok: false, code: 'CHAT_TOO_LARGE', error: `消息内容过大（上限 ${CHAT_BODY_LIMIT}）` });
     }
@@ -961,7 +1090,7 @@ app.use('/api', (err, req, res, next) => {
       return res.status(400).json({ ok: false, code: 'CHAT_INVALID_INPUT', error: '请求 JSON 格式错误' });
     }
   }
-  if (err?.cguiOriginBlocked && isCliInstallerOrOnboardingPath(req.originalUrl || req.path)) {
+  if (err?.cguiOriginBlocked && isCliInstallerOrOnboardingReq(req)) {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
   }
@@ -1042,9 +1171,11 @@ const wss = new WebSocketServer({
     try {
       // WS 升级不经 express 中间件,须自带 DNS-rebinding 的 Host 白名单(同 HTTP 层)。
       if (!isAllowedHost(info.req)) { console.warn('[ws] blocked host=%s', requestHostname(info.req) || '(无)'); return false; }
-      // 来源校验(同 HTTP 的 cors 门)。
+      // 来源校验：动态托管隧道强校验 Origin === https://<activeHost>（拒缺失与 http://）；其余沿用 checkOriginSafe。
       const origin = info.origin || info.req?.headers?.origin;
-      const verdict = checkOriginSafe(origin, info.req);
+      const verdict = isManagedTunnelReq(info.req)
+        ? checkManagedTunnelWsOrigin(origin, info.req)
+        : checkOriginSafe(origin, info.req);
       if (!verdict.ok) {
         console.warn(`[ws] blocked origin=${logValue(origin)} host=${logValue(requestHostname(info.req))} sfs=${logValue(info.req?.headers?.['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(info.req?.headers?.host)}`);
         return false;
@@ -1054,9 +1185,7 @@ const wss = new WebSocketServer({
       if (isTauriHost() && isLocalReq(info.req)) {
         if (!windowCredentialOk(info.req) && !windowLoginCookieOk(info.req)) return false;
       }
-      if (!hasPassword()) return true;
-      if (isLocalReq(info.req)) return true;
-      return verifyToken(parseCookies(info.req).cgui_token);
+      return isAuthorized(info.req);
     } catch (e) {
       try { console.warn('[ws] blocked origin=null host=null sfs=null rule=internal-error rawHost=null'); } catch {}
       // 另记一行异常原因(只记异常信息,不记请求里任何客户端可控的内容),便于查根因(如 EACCES)。
@@ -1177,19 +1306,26 @@ function clearWsSessionFocus(ws) {
   }
 }
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
+  const authDetails = getRequestAuthDetails(req, { touch: false });
+  const wsCtx = {
+    isLocal: authDetails.isLocal,
+    isTunnel: authDetails.viaTunnel,
+    isManagedTunnel: authDetails.isManagedTunnel,
+    sid: authDetails.sid,
+  };
+  ws.__cguiCtx = wsCtx;
   clients.add(ws);
+  registerSessionWs(ws, wsCtx);
   const cleanupWs = () => {
     clients.delete(ws);
+    unregisterSessionWs(ws);
     clearWsSessionFocus(ws);
   };
   ws.on('close', cleanupWs);
   ws.on('error', cleanupWs);
-  // r154/r250:电脑操控授权的面板凭证。原生 Tauri 外壳宿主(CGUI_TAURI=1)下不再经 WebSocket 下发——
-  // 页面由外壳通过原生命令 cu_grant_token() 读取 ~/.claude-gui/cu-runtime/panel-token 取得,普通浏览器
-  // 页面(含模型自带浏览器工具打开的页面)收不到凭证。非 Tauri 宿主(开发/测试/旧验收自起后端)保持原样,
-  // 只对**该连接**单发一次(不广播);握手阶段的 Host / Origin / 密码闸早于 connection 事件,被拒的客户端收不到。
-  if (!isTauriHost()) {
+  // r154/r250/r335: 电脑操控面板凭证仅在非 Tauri 宿主且本机回环连接下发，绝不向外部/隧道连接泄露。
+  if (!isTauriHost() && wsCtx.isLocal) {
     try {
       ws.send(JSON.stringify({ type: 'cu:grant-token', token: getGrantToken() }), () => {});
     } catch { /* 连接已不可写:无其他副作用 */ }
@@ -1204,13 +1340,23 @@ wss.on('connection', (ws) => {
     // 被伪装成"畸形帧"(会把 handler 的 bug 变成客户端的错误码)
     let msg;
     try { msg = JSON.parse(buf); } catch {
+      if (wsCtx.isManagedTunnel) {
+        recordAuditEvent({ event: 'local_only_blocked', source: 'tunnel', req, detail: 'WS 畸形控制帧被拒绝' });
+        if (ws.readyState === 1) {
+          try { ws.send(JSON.stringify({ type: 'ws-error', code: 'LOCAL_ONLY', error: '公网隧道不支持该控制消息' })); } catch {}
+        }
+        return;
+      }
       // 畸形 JSON:按终端合同回 term-error TERM_INVALID_MESSAGE,不执行任何动作
       handleTerminalInvalidJson(ws);
       return;
     }
-    // 内置终端帧按类型分流到 terminal 桥(routes/terminal.js)
+    // 内置终端帧按类型分流到 terminal 桥(routes/terminal.js)；公网隧道一律拒回 TERM_LOCAL_ONLY 并记审计
     if (typeof msg?.type === 'string' && msg.type.startsWith('term-')) {
-      handleTerminalMessage(ws, msg);
+      if (wsCtx.isTunnel) {
+        recordAuditEvent({ event: 'local_only_blocked', source: 'tunnel', req, detail: `WS ${msg.type}` });
+      }
+      handleTerminalMessage(ws, msg, wsCtx);
       return;
     }
     if (msg?.type === 'session-focus') {
@@ -1220,7 +1366,22 @@ wss.on('connection', (ws) => {
       updateWsSessionFocus(ws, rawList);
       return;
     }
-    if (msg?.type === 'ping' && ws.readyState === 1) ws.send('{"type":"pong"}');
+    if (msg?.type === 'ping' && ws.readyState === 1) {
+      ws.send('{"type":"pong"}');
+      return;
+    }
+    // 动态托管隧道正向白名单：除 ping 与 session-focus 外，其余任意控制帧一律拒绝并记审计
+    if (wsCtx.isManagedTunnel) {
+      recordAuditEvent({
+        event: 'local_only_blocked',
+        source: 'tunnel',
+        req,
+        detail: `WS 非白名单控制帧 type=${String(msg?.type || 'unknown').slice(0, 40)}`,
+      });
+      if (ws.readyState === 1) {
+        try { ws.send(JSON.stringify({ type: 'ws-error', code: 'LOCAL_ONLY', error: '公网隧道不支持该控制消息' })); } catch {}
+      }
+    }
   });
   ws.on('close', () => {
     // 面板关闭/页面刷新 = 终端转分离态:shell 与输出缓冲保留,新连接凭 resumeToken

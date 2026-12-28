@@ -52,6 +52,15 @@ export { evaluateInternalTurnGuard };
 import { broadcast, clients, broadcastSessionFileChange } from '../broadcast.js';
 import { watchNewSessionFile } from '../utils/new-session-file-watch.js';
 import { isLocalReq } from '../services/auth.js';
+import {
+  checkActiveSlotStandardScope,
+  checkChatScopeBody,
+  clampStandardPermissionMode,
+  isActiveSlotAllowedUnderScope,
+  isStandardManagedTunnelReq,
+  resolveExitPlanApprovedMode,
+  resolveStandardSafePermissionMode,
+} from '../services/local-only-gate.js';
 import { SERVER_EPOCH } from '../utils/server-epoch.js';
 import { recordDraftSessionBinding } from '../services/draft-session-bindings.js';
 import { cliSupportsSnapshotFlag, snapshotFlagOn, primeHelpCache } from '../utils/prompt-cache-env.js';
@@ -2821,11 +2830,55 @@ export function makeCanUseTool(slot) {
       }
       const r = await ask();
       if (r.decision === 'allow') {
-        // 批准计划 → 切到执行档(写仍弹窗)。SDK 模式切换由前端额外 POST /chat/permission-mode
-        // 完成;这里同步更新 guiMode / permissionMode / effectiveMode 供本回合后续 canUseTool 判定。
-        slot.guiMode = 'acceptEdits';
-        slot.permissionMode = 'acceptEdits';
-        slot.effectiveMode = 'acceptEdits';
+        // 批准计划 → 默认切到执行档(写仍弹窗)；若经公网动态托管 standard / readonly-approve 审批，
+        // 强制钳制为 'default' 并核验 SDK setPermissionMode('default') 回执：仅确认成功才更新 sdkMode 并放行，
+        // 回执失败/超时/非 default 一律 fail-closed 拒绝，杜绝隐式升权至 acceptEdits。
+        const nextMode = resolveExitPlanApprovedMode(r.clampPlanExitToDefault === true);
+        if (nextMode === 'default') {
+          if (typeof slot.query?.setPermissionMode !== 'function') {
+            console.warn('[chat] ExitPlanMode 钳制 default 但当前会话不支持 setPermissionMode，fail-closed 拒绝放行');
+            return {
+              behavior: 'deny',
+              message: '当前公网访问模式禁止退出规划后提升权限档位，且无法确认会话保持默认确认档，请在本机继续操作。',
+            };
+          }
+          try {
+            const rawReceipt = await withControlTimeout(
+              slot.query.setPermissionMode('default'),
+              REUSE_HOT_SWITCH_TIMEOUT_MS,
+              '计划批准保持默认档',
+            );
+            const receipt = parsePermissionModeReceipt('default', rawReceipt, {
+              expectReceipt: slotExpectsPermissionReceipt(slot),
+            });
+            if (receipt.status === 'invalid' || receipt.mode !== 'default') {
+              console.warn(`[chat] ExitPlanMode 钳制 default 回执未通过(${receipt.reason || receipt.mode || 'unknown'})，拒绝放行`);
+              return {
+                behavior: 'deny',
+                message: '当前公网访问模式禁止退出规划后提升权限档位，且未能确认会话保持默认确认档，请在本机继续操作。',
+              };
+            }
+            slot.sdkMode = 'default';
+          } catch (err) {
+            console.warn('[chat] ExitPlanMode 钳制 default 切档失败，拒绝放行:', err?.message || err);
+            return {
+              behavior: 'deny',
+              message: '当前公网访问模式禁止退出规划后提升权限档位，切回默认确认档失败，请在本机继续操作。',
+            };
+          }
+          slot.guiMode = 'default';
+          slot.permissionMode = 'default';
+          slot.effectiveMode = 'default';
+          return {
+            behavior: 'allow',
+            updatedInput: input,
+            updatedPermissions: [{ type: 'setMode', mode: 'default', destination: 'session' }],
+          };
+        }
+        slot.guiMode = nextMode;
+        slot.permissionMode = nextMode;
+        slot.effectiveMode = nextMode;
+        slot.sdkMode = nextMode;
         return { behavior: 'allow', updatedInput: input };
       }
       // 切档重裁(resolvePendingForSession)送来的 U5 deny:用户已切出规划,不能再附
@@ -3805,6 +3858,7 @@ function releaseSendOpLock(req) {
 
 // POST /api/chat 的路由包装(r151c 起抽成命名函数:HTTP 与 startInternalTurn 共用同一个包装)。
 async function chatRoute(req, res) {
+  if (!req?.[INTERNAL_TURN] && !checkChatScopeBody(req, res)) return;
   // 带 clientTurnId 的请求先过锁再进主流程(见 withTurnLock);不带 clientTurnId 的老请求
   // (GUI 现状 / bot)直接进,不吃任何新语义。
   const turnId = typeof req.body?.clientTurnId === 'string' && CLIENT_TURN_RE.test(req.body.clientTurnId)
@@ -4241,12 +4295,19 @@ async function handleChatPostInner(req, res, contCtx) {
   //     保持请求档位 —— 那种情况切档接口本身回 attempted 0,界面档位就是请求档位。
   //   · 覆盖后本条请求的 auto 降级不再适用:界面档位已经由那次切档决定,别把旧降级再报给客户端。
   // 复用路径在锁内、热切之前调;冷启路径在建 slot 之前调(两处之后都有一段同步区,见各自注释)。
+  // r335: 统一计算当前请求（含经 standardScopeClamp 透传的 subagents/followup 内部回合）的 standard 档权限钳制函数
+  const isStandardScopeClamped = req?.[INTERNAL_TURN]?.standardScopeClamp === true
+    || (!req?.[INTERNAL_TURN] && isStandardManagedTunnelReq(req));
+  const clampModeForRequest = (mode) => (
+    isStandardScopeClamped ? resolveStandardSafePermissionMode('standard', mode) : mode
+  );
+
   const applyModeGeneration = () => {
     if (!sessionId) return;
     const st = sessionModeGenerations.get(sessionModeStateKey(sessionId));
     if (!st || st.gen === modeGenAtEntry || !st.confirmedMode) return;
     if (!VALID_PERMISSION_MODES.has(st.confirmedMode)) return;
-    chosenMode = st.confirmedMode;
+    chosenMode = clampModeForRequest(st.confirmedMode);
     sdkPermMode = sdkModeForGuiMode(chosenMode);
     autoGate.downgraded = null;
     downgradeFields = {};
@@ -4453,6 +4514,11 @@ async function handleChatPostInner(req, res, contCtx) {
           // 没回应(r151e ④:之前没有超时,进程活着却不回应时用户发的这条消息一直挂着)→ 放弃复用关旧开新。
           // r151f 修法 3/5:与 POST /chat/permission-mode 共用按会话的锁(按发起顺序逐个执行);5 秒没回应 → 中止旧进程(它被后台命令
           // 保活时不再带着旧档位一直留着);明确失败照旧置关闭中、关输入(回合间空闲,手上没有回合)。中止 / 关闭在锁内做完才放下一个。
+          // 公网 standard 档（含 subagents/followup 透传 standardScopeClamp）下：高权限空闲槽一律无条件中止转冷启，不走热切分支
+          if (isStandardScopeClamped && !isActiveSlotAllowedUnderScope('standard', s)) {
+            abortUnswitchedSlot(s);
+            return 'stale';
+          }
           let reuseModeMismatch = null;
           if (sdkPermMode !== s.sdkMode) {
             try {
@@ -4465,6 +4531,11 @@ async function handleChatPostInner(req, res, contCtx) {
               }
               if (receipt.mode !== sdkPermMode) {
                 const requestedForMismatch = chosenMode;
+                // 公网 standard 档（含 subagents/followup 内部回合）下若热切回执拒绝降档并停留在高权限模式，绝不复用该空闲槽，强制中止转冷启
+                if (clampModeForRequest(receipt.mode) !== receipt.mode) {
+                  abortUnswitchedSlot(s);
+                  return 'stale';
+                }
                 chosenMode = receipt.mode;
                 sdkPermMode = receipt.mode;
                 reuseModeMismatch = { requested: requestedForMismatch, effective: chosenMode };
@@ -7154,17 +7225,22 @@ function canPrecheckEffortForSteer(procs, request) {
 }
 
 export async function handleSteerPost(req, res, procs = activeProcesses) {
+  if (!checkChatScopeBody(req, res)) return;
   try {
     const request = validateSteerRequest(req.body);
     if (!request) {
       return res.status(400).json({ ok: false, code: 'invalid-steer-request', error: '并入请求参数无效' });
     }
+    const preHit = findBusySlot(procs, request.sessionId);
+    if (preHit && !checkActiveSlotStandardScope(req, res, preHit.slot)) return;
     const plan = planTurnContent(request.content, () => steerModelFor(req.body, request.sessionId, procs));
     const { content, imageAttachFields } = plan.read ? await readTurnImages(plan.text) : plan;
     if (request.effort && canPrecheckEffortForSteer(procs, request)) {
       const switching = applyEffortForBusySlot(procs, request.sessionId, request.effort);
       if (switching && typeof switching.then === 'function') await switching;
     }
+    const finalHit = findBusySlot(procs, request.sessionId);
+    if (finalHit && !checkActiveSlotStandardScope(req, res, finalHit.slot)) return;
     const result = acceptSteer(procs, { ...request, pushContent: content });
     res.status(result.status).json(result.status === 200 ? { ...result.body, ...imageAttachFields } : result.body);
   } catch {
@@ -7217,10 +7293,18 @@ const queueHandlers = createQueueHandlers({
   },
   // r237-2:排队交付与并入推入前热切思考强度(与 /api/chat/steer 同口径)。
   applyEffort: (sessionId, effort) => applyEffortForBusySlot(activeProcesses, sessionId, effort),
+  // r335:公网 standard 档禁止向高权限活跃会话注入排队/并入消息。
+  beforePushSlot: (req, res, slot) => checkActiveSlotStandardScope(req, res, slot),
 });
-router.post('/chat/queue', (req, res) => queueHandlers.queue(req, res));
+router.post('/chat/queue', (req, res) => {
+  if (!checkChatScopeBody(req, res)) return;
+  return queueHandlers.queue(req, res);
+});
 router.post('/chat/queue/withdraw', (req, res) => queueHandlers.withdraw(req, res));
-router.post('/chat/queue/promote', (req, res) => queueHandlers.promote(req, res));
+router.post('/chat/queue/promote', (req, res) => {
+  if (!checkChatScopeBody(req, res)) return;
+  return queueHandlers.promote(req, res);
+});
 router.post('/chat/queue/status', (req, res) => queueHandlers.status(req, res));
 
 // r223(接口 3.5):退出流程第 ① 步的依赖,server/index.js 登记 releaseQueuedForShutdown(chat-queue.js)时传入。
@@ -8556,6 +8640,7 @@ async function probeWorkflowInnerTranscript(projectsRealRoot, projectHash, paren
  * r317:向历史已结束普通子代理复开追问（严守定案 3：仅历史已结束普通子代理，零手写 JSONL，注册于 /stop-task 锁区之外）。
  */
 router.post('/subagents/followup', async (req, res) => {
+  if (!checkChatScopeBody(req, res)) return;
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const parentSessionId = typeof body.parentSessionId === 'string' ? body.parentSessionId : '';
   const projectHash = typeof body.projectHash === 'string' ? body.projectHash : '';
@@ -8629,7 +8714,9 @@ router.post('/subagents/followup', async (req, res) => {
   ) {
     return res.status(409).json({ ok: false, code: 'SUBAGENT_PLAN_MODE_FORBIDDEN', error: '当前会话处于只读规划模式，无法复开子代理追问' });
   }
-  const effectiveMode = liveMode || (hasExplicitNonPlanMode ? reqMode : (recorded.permissionMode || 'default'));
+  const rawEffectiveMode = liveMode || (hasExplicitNonPlanMode ? reqMode : (recorded.permissionMode || 'default'));
+  // r335: 公网动态托管 standard 档禁止继承非安全历史/活跃 permissionMode（如 bypassPermissions/auto/dontAsk/acceptEdits），强制收紧为 default
+  const effectiveMode = clampStandardPermissionMode(req, rawEffectiveMode);
 
   // 5) 工作流内子代理拦截（前端 key 形态）
   if (toolUseId.startsWith('agent-')) {
@@ -8734,9 +8821,11 @@ router.post('/subagents/followup', async (req, res) => {
     ...(typeof body.clientTurnId === 'string' && body.clientTurnId ? { clientTurnId: body.clientTurnId } : {}),
   };
 
+  const standardScopeClamp = isStandardManagedTunnelReq(req);
   try {
     const out = await startInternalTurn(turnBody, {
       kind: 'subagent-followup',
+      ...(standardScopeClamp ? { standardScopeClamp: true } : {}),
       guard: {
         kind: 'subagent-followup',
         expectedAgentId: agentId,

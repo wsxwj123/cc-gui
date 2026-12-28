@@ -142,6 +142,14 @@ export const K2_CALL_SITES = [
   { file: 'client/src/App.jsx', what: '新建会话首页可选 Worktree 名称输入框(r333)', anchor: 'data-testid="home-worktree-name-input"', action: 'submit()' },
   { file: 'client/src/components/WorktreeSessionPopover.jsx', what: 'Worktree 顶栏收尾弹层本地提交说明输入框(r333)', anchor: 'data-testid="wt-session-commit-input"', action: 'submitCommit()' },
   { file: 'client/src/components/InlineCommentLayer.jsx', what: '文件与产物统一 1A 行内评论输入框(r329b)', anchor: 'data-testid="inline-comment-input"', action: 'submitAdd()' },
+  { file: 'client/src/components/TunnelSection.jsx', what: '公网隧道手动强口令输入框(r335)', anchor: 'data-testid="tunnel-strong-password-input"', action: 'submitManualPassword()' },
+  { file: 'client/src/components/TunnelSection.jsx', what: '公网命名隧道自定义域名输入框(r335)', anchor: 'data-testid="tunnel-named-hostname-input"', action: 'saveNamedConfig()' },
+  { file: 'client/src/components/TunnelSection.jsx', what: '公网命名隧道令牌输入框(r335)', anchor: 'data-testid="tunnel-named-token-input"', action: 'saveNamedConfig()' },
+  { file: 'client/src/components/RemoteHostsSection.jsx', what: '远程主机别名输入框(r335)', anchor: 'data-testid="ssh-host-alias-input"', action: 'submitForm()' },
+  { file: 'client/src/components/RemoteHostsSection.jsx', what: '远程主机地址输入框(r335)', anchor: 'data-testid="ssh-host-address-input"', action: 'submitForm()' },
+  { file: 'client/src/components/RemoteHostsSection.jsx', what: '远程主机用户名输入框(r335)', anchor: 'data-testid="ssh-host-username-input"', action: 'submitForm()' },
+  { file: 'client/src/components/RemoteHostsSection.jsx', what: '远程主机私钥路径输入框(r335)', anchor: 'data-testid="ssh-host-identity-input"', action: 'submitForm()' },
+  { file: 'client/src/components/RemoteHostsSection.jsx', what: '远程主机远端工作目录输入框(r335)', anchor: 'data-testid="ssh-host-workdir-input"', action: 'submitForm()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';

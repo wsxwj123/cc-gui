@@ -17,6 +17,16 @@ export function broadcast(data) {
   }
 }
 
+/** 仅向本机回环直连的 WebSocket 客户端广播（绝不向公网隧道/局域网暴露本机控制状态）。 */
+export function broadcastLocalOnly(data) {
+  const msg = JSON.stringify(data);
+  for (const client of clients) {
+    if (client.readyState !== 1) continue;
+    if (client.__cguiCtx?.isLocal !== true) continue;
+    try { client.send(msg); } catch { if (client.readyState !== 1) clients.delete(client); }
+  }
+}
+
 // 打包版 Tauri 后端禁用 chokidar watcher(CGUI_DISABLE_FILE_WATCHER=1)→ 改写 jsonl
 // 的端点自身不广播的话,其他客户端(手机/电脑多端)永远收不到"会话变了"的通知,停在
 // 旧画面。修法:写入点自己合成与原 watcher 同型的 file-change 广播(0ms,快于 watcher

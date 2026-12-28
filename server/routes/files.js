@@ -6,6 +6,12 @@ import { broadcast } from '../broadcast.js';
 import { basename, dirname, join, resolve, relative, extname, isAbsolute, posix, win32 } from 'path';
 import { homedir, platform } from 'os';
 import { execFile } from 'child_process';
+import { isLocalReq } from '../services/auth.js';
+import {
+  isRemoteSensitiveHomePath,
+  isRemoteSensitiveHomePathLexical,
+  sendSensitiveLocalOnly,
+} from '../services/local-only-gate.js';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import {
   PATH_GATE_TIMEOUT_MS,
@@ -69,6 +75,8 @@ const HOME = homedir();
 // 指向自己的中转截获 token/植入恶意 MCP,把"可写 $HOME"升级为持久化控制(安全审计)。
 export const PROTECTED_WRITE_RELPATHS = new Set([
   join('.claude-gui', 'network.json'),        // 鉴权(passwordHash/tokenSecret)
+  join('.claude-gui', 'tunnel-config.json'),  // r335: 命名隧道明文 token
+  join('.claude-gui', 'remote-hosts.json'),   // r335: 远程 SSH 主机清单
   join('.claude-gui', 'custom-providers.json'), // 明文 provider apiKey
   // r22-②:生图 provider 同样明文存 apiKey(image.js 以 0600 落盘),此前漏在名单外 ——
   // 任何已认证客户端(公开版默认监听 0.0.0.0,含手机端)GET /files/read 就能拿到明文密钥,
@@ -407,10 +415,13 @@ export async function safePath(p) {
  * 有 git 时用 `git ls-files`(快且天然尊重 .gitignore);否则递归 readdir(限深/限量,
  * 应用 SKIP_DIRS)。全量清单按 cwd 缓存 15s,免得每敲一个字符扫一遍盘。
  */
-const _fileSearchCache = new Map(); // cwd -> { at, list }
-async function listProjectFiles(cwd) {
-  const c = _fileSearchCache.get(cwd);
+const _fileSearchCache = new Map(); // cacheKey -> { at, list }
+async function listProjectFiles(cwd, { isLocal = true } = {}) {
+  const cacheKey = `${isLocal ? 'L' : 'R'}:${cwd}`;
+  const c = _fileSearchCache.get(cacheKey);
   if (c && Date.now() - c.at < 15_000) return c.list;
+  const homeRealState = await ensureFilesHomeRealCached();
+  const homeReal = homeRealState.real || null;
   let list = null;
   // r249a:未信任的工作区不跑 git ls-files(会执行仓库配置里的 fsmonitor),直接走目录遍历。
   if (await isWorkspaceTrusted(cwd)) {
@@ -427,22 +438,60 @@ async function listProjectFiles(cwd) {
       try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
       for (const e of entries) {
         if (list.length >= 5000) return;
-        if (SKIP_EXACT.has(e.name) || (e.isDirectory() && (SKIP_DIRS.has(e.name) || e.name.startsWith('.')))) continue;
+        if (SKIP_EXACT.has(e.name)) continue;
+        const full = join(dir, e.name);
+        if (!isLocal) {
+          if (isRemoteSensitiveHomePathLexical(full, { home: HOME, homeReal })) continue;
+          if (e.isSymbolicLink() && await isRemoteSensitiveHomePath(full, null, { home: HOME })) continue;
+        }
+        if (e.isDirectory() && (SKIP_DIRS.has(e.name) || e.name.startsWith('.'))) continue;
         const r = rel ? `${rel}/${e.name}` : e.name;
-        if (e.isDirectory()) await walk(join(dir, e.name), r, depth + 1);
+        if (e.isDirectory()) await walk(full, r, depth + 1);
         else list.push(r);
       }
     };
     await walk(cwd, '', 0);
   }
-  _fileSearchCache.set(cwd, { at: Date.now(), list });
-  return list;
+  // 统一过滤：非本机彻底隐藏四大敏感目录及指向它们的符号链接；本机同步过滤受保护凭据文件（含指向受保护凭据文件的符号链接）
+  const filtered = [];
+  for (const relPath of list) {
+    const full = join(cwd, relPath);
+    if (!isLocal && isRemoteSensitiveHomePathLexical(full, { home: HOME, homeReal })) continue;
+    if (isProtectedCoreHomeFile(full, { home: HOME, homeReal }) || precheckProtectedLexical(full, { home: HOME })) {
+      continue;
+    }
+    // 对符号链接做定向 lstat + realpath 复检，防止经软链绕过敏感目录（非本机）或受保护凭据文件（本机）过滤
+    const lst = await lstat(full).catch(() => null);
+    if (lst?.isSymbolicLink()) {
+      if (!isLocal && await isRemoteSensitiveHomePath(full, null, { home: HOME })) continue;
+      const targetReal = await realpathWithinLimit(realpathNative, full, PATH_GATE_TIMEOUT_MS);
+      if (targetReal === REALPATH_TIMED_OUT) continue;
+      if (typeof targetReal === 'string' && targetReal) {
+        if (
+          isProtectedCoreHomeFile(targetReal, { home: HOME, homeReal })
+          || precheckProtectedLexical(targetReal, { home: HOME })
+        ) {
+          continue;
+        }
+      }
+    }
+    filtered.push(relPath);
+  }
+  _fileSearchCache.set(cacheKey, { at: Date.now(), list: filtered });
+  return filtered;
 }
 router.get('/files/search', async (req, res) => {
   try {
+    const isLocal = isLocalReq(req);
+    if (!isLocal && typeof req.query.cwd === 'string' && await isRemoteSensitiveHomePath(req.query.cwd, null, { home: HOME })) {
+      return sendSensitiveLocalOnly(req, res, 'GET /api/files/search (sensitive dir)');
+    }
     const cwd = await safePath(req.query.cwd);
+    if (!isLocal && await isRemoteSensitiveHomePath(req.query.cwd, cwd, { home: HOME })) {
+      return sendSensitiveLocalOnly(req, res, 'GET /api/files/search (sensitive dir)');
+    }
     const q = String(req.query.q || '').toLowerCase();
-    const all = await listProjectFiles(cwd);
+    const all = await listProjectFiles(cwd, { isLocal });
     const hits = (q ? all.filter((p) => p.toLowerCase().includes(q)) : all).slice(0, 50);
     res.json({ files: hits });
   } catch (err) {
@@ -457,18 +506,31 @@ router.get('/files/search', async (req, res) => {
  */
 router.get('/files/list', async (req, res) => {
   try {
+    const isLocal = isLocalReq(req);
+    if (!isLocal && typeof req.query.path === 'string' && await isRemoteSensitiveHomePath(req.query.path, null, { home: HOME })) {
+      return sendSensitiveLocalOnly(req, res, 'GET /api/files/list (sensitive dir)');
+    }
     const real = await safePath(req.query.path);
+    if (!isLocal && await isRemoteSensitiveHomePath(req.query.path, real, { home: HOME })) {
+      return sendSensitiveLocalOnly(req, res, 'GET /api/files/list (sensitive dir)');
+    }
     const st = await stat(real);
     if (!st.isDirectory()) return res.status(400).json({ error: 'not a directory' });
 
+    const homeRealState = isLocal ? { real: null } : await ensureFilesHomeRealCached();
+    const homeReal = homeRealState.real || null;
     // all=1 → 显示隐藏文件(所有 . 开头项 + node_modules/dist 等 SKIP_DIRS 也列出);.DS_Store 纯噪音永远跳。
     const showAll = req.query.all === '1';
     const raw = await readdir(real, { withFileTypes: true });
     const entries = [];
     for (const e of raw) {
       if (SKIP_EXACT.has(e.name)) continue;
-      if (!showAll && (e.name.startsWith('.') || (e.isDirectory() && SKIP_DIRS.has(e.name)))) continue;
       const full = join(real, e.name);
+      if (!isLocal) {
+        if (isRemoteSensitiveHomePathLexical(full, { home: HOME, homeReal })) continue;
+        if (e.isSymbolicLink() && await isRemoteSensitiveHomePath(full, null, { home: HOME })) continue;
+      }
+      if (!showAll && (e.name.startsWith('.') || (e.isDirectory() && SKIP_DIRS.has(e.name)))) continue;
       let s;
       try {
         // r243:子项是链接时,Windows 上目标是网络共享形态就不跟随(stat 会连到路径里的主机),按链接项返回;
@@ -515,6 +577,10 @@ async function handleFilesRead(req, res) {
   try {
     await ensureHomeRealCached();
     const rawQueryPath = req.query.path;
+    const isLocal = isLocalReq(req);
+    if (!isLocal && typeof rawQueryPath === 'string' && await isRemoteSensitiveHomePath(rawQueryPath, null, { home: HOME })) {
+      return sendSensitiveLocalOnly(req, res, 'GET /api/files/read (sensitive dir)');
+    }
     // 异步预热 $HOME 真实路径缓存（覆盖软链 $HOME、macOS /var↔/private/var、Windows 短名）；
     // 瞬态超时 fail-closed 返 504，防止软链 $HOME 在超时窗口漏检核心凭据。
     const homeRealState = await ensureFilesHomeRealCached();
@@ -544,6 +610,9 @@ async function handleFilesRead(req, res) {
       return res.status(lexBlocked.status).json({ ok: false, code: lexBlocked.code, error: lexBlocked.error });
     }
     const real = await safePath(rawQueryPath);
+    if (!isLocal && await isRemoteSensitiveHomePath(rawQueryPath, real, { home: HOME })) {
+      return sendSensitiveLocalOnly(req, res, 'GET /api/files/read (sensitive dir)');
+    }
     // 凭据/鉴权配置不经通用读端点吐明文:write/delete 早有 PROTECTED_WRITE_RELPATHS 拦,read
     // 之前没有 → authed 客户端/文件树预览能读出 .credentials.json(OAuth token)、network.json
     // (passwordHash)、custom-providers.json(明文 apiKey)。这些各有专用端点,通用读一律 403；
@@ -873,6 +942,9 @@ async function resolveOfficeRequestPath(rawPath, expectedExt) {
 
 router.get('/files/office/docx', async (req, res) => {
   setOfficeNoStoreHeaders(res);
+  if (!isLocalReq(req) && typeof req.query.path === 'string' && await isRemoteSensitiveHomePath(req.query.path, null, { home: HOME })) {
+    return sendSensitiveLocalOnly(req, res, 'GET /api/files/office/docx (sensitive dir)');
+  }
   const ac = new AbortController();
   const onClose = () => {
     if (!res.writableEnded) ac.abort();
@@ -907,6 +979,9 @@ router.get('/files/office/docx', async (req, res) => {
 
 router.get('/files/office/xlsx', async (req, res) => {
   setOfficeNoStoreHeaders(res);
+  if (!isLocalReq(req) && typeof req.query.path === 'string' && await isRemoteSensitiveHomePath(req.query.path, null, { home: HOME })) {
+    return sendSensitiveLocalOnly(req, res, 'GET /api/files/office/xlsx (sensitive dir)');
+  }
   const ac = new AbortController();
   const onClose = () => {
     if (!res.writableEnded) ac.abort();
@@ -958,6 +1033,9 @@ router.get('/files/office/xlsx', async (req, res) => {
 
 router.get('/files/office/asset', async (req, res) => {
   setOfficeNoStoreHeaders(res);
+  if (!isLocalReq(req) && typeof req.query.path === 'string' && await isRemoteSensitiveHomePath(req.query.path, null, { home: HOME })) {
+    return sendSensitiveLocalOnly(req, res, 'GET /api/files/office/asset (sensitive dir)');
+  }
   const ac = new AbortController();
   let ticket = null;
   let released = false;
@@ -1239,6 +1317,10 @@ const MAX_WRITE_BYTES = 5 * 1024 * 1024; // 5MB
 router.put('/files/write', async (req, res) => {
   try {
     const { path: p, content } = req.body || {};
+    const isLocal = isLocalReq(req);
+    if (!isLocal && typeof p === 'string' && await isRemoteSensitiveHomePath(p, null, { home: HOME })) {
+      return sendSensitiveLocalOnly(req, res, 'PUT /api/files/write (sensitive dir)');
+    }
     if (typeof content !== 'string') {
       return res.status(400).json({ error: 'content (string) required' });
     }
@@ -1251,6 +1333,9 @@ router.put('/files/write', async (req, res) => {
       return res.status(lexBlocked.status).json({ error: lexBlocked.error });
     }
     const real = await safePath(p);
+    if (!isLocal && await isRemoteSensitiveHomePath(p, real, { home: HOME })) {
+      return sendSensitiveLocalOnly(req, res, 'PUT /api/files/write (sensitive dir)');
+    }
     if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || await isProtectedHomePath(p, real)) {
       return res.status(403).json({ error: '该文件受保护,请通过对应的设置界面修改(不可经通用文件写覆盖)' });
     }
@@ -1274,17 +1359,25 @@ router.put('/files/write', async (req, res) => {
  */
 router.post('/files/delete', async (req, res) => {
   try {
+    const isLocal = isLocalReq(req);
+    if (!isLocal && typeof req.body?.path === 'string' && await isRemoteSensitiveHomePath(req.body.path, null, { home: HOME })) {
+      return sendSensitiveLocalOnly(req, res, 'POST /api/files/delete (sensitive dir)');
+    }
+    await ensureHomeRealCached();
+    // 受保护凭据与核心配置文件绝对禁止经通用删除端点删除，优先返回 403（早于 confirm 校验）
+    const lexBlocked = precheckProtectedLexical(req.body?.path, { includeAncestors: true });
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
+    }
     // 服务端二次确认:删除不可逆,必须显式 confirm:true(前端删除流程带上)。防裸请求/误触发
     // 单发即删(P0 rebind 已由 Host 白名单堵,这是纵深防御)。
     if (req.body?.confirm !== true) {
       return res.status(400).json({ error: '删除需带 confirm:true 确认' });
     }
-    await ensureHomeRealCached();
-    const lexBlocked = precheckProtectedLexical(req.body?.path, { includeAncestors: true });
-    if (lexBlocked) {
-      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
-    }
     const real = await safePath(req.body?.path);
+    if (!isLocal && await isRemoteSensitiveHomePath(req.body?.path, real, { home: HOME })) {
+      return sendSensitiveLocalOnly(req, res, 'POST /api/files/delete (sensitive dir)');
+    }
     // 最后一段是符号链接:只删链接本身(unlink),绝不 rm -rf 其指向的目标目录 —— 即便
     // 目标在工作区内,用户点"删除"意图是删这个链接,不是清空它指向的真实目录。safePath 已
     // 挡住"链接指向工作区外"(逃逸防护),这里再保证指向工作区内的链接也只删链接。
@@ -1358,7 +1451,14 @@ function flushProjectEvents(root) {
 
 router.post('/files/watch', async (req, res) => {
   try {
+    const isLocal = isLocalReq(req);
+    if (!isLocal && typeof req.body?.path === 'string' && await isRemoteSensitiveHomePath(req.body.path, null, { home: HOME })) {
+      return sendSensitiveLocalOnly(req, res, 'POST /api/files/watch (sensitive dir)');
+    }
     const real = await safePath(req.body?.path);
+    if (!isLocal && await isRemoteSensitiveHomePath(req.body?.path, real, { home: HOME })) {
+      return sendSensitiveLocalOnly(req, res, 'POST /api/files/watch (sensitive dir)');
+    }
     const st = await stat(real);
     if (!st.isDirectory()) return res.status(400).json({ error: 'not a directory' });
     const existing = PROJECT_WATCHERS.get(real);

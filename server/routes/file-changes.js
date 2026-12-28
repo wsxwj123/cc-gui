@@ -7,6 +7,8 @@ import { homedir } from 'os';
 import { stat, unlink } from 'fs/promises';
 import { checkWorkspacePath } from '../utils/safe-path.js';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
+import { isLocalReq } from '../services/auth.js';
+import { isRemoteSensitiveHomePath, sendSensitiveLocalOnly } from '../services/local-only-gate.js';
 import { gitIn } from '../services/launch-gate.js';
 import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { listSubagentTranscripts } from '../services/subagent-usage.js';
@@ -284,9 +286,16 @@ router.get('/sessions/:sessionId/file-changes', async (req, res) => {
 // Make sure callers can't reach outside the user's home with a crafted path.
 // r243:路径门禁 = 按真实路径在家目录内或已登记工作区内(HOME 外项目/tmp 会话文件回滚曾报 "path outside $HOME",用户实报;
 // 工作区里指向外部的链接不放行);允许不存在(撤回已删除的文件);.. / . 段仍一律拒绝。返回字面路径;被拒抛带 status 的错误。
-async function assertSafePath(p) {
+async function assertSafePath(p, req = null) {
+  const remote = Boolean(req && !isLocalReq(req));
+  if (remote && typeof p === 'string' && await isRemoteSensitiveHomePath(p, null)) {
+    throw Object.assign(new Error('敏感配置与密钥目录仅限电脑本机访问'), { status: 403, code: 'LOCAL_ONLY' });
+  }
   const g = await checkWorkspacePath(p, { requireCanonical: true, legacy: true, mustExist: false });
   if (!g.ok) throw Object.assign(new Error(g.message), { status: g.status });
+  if (remote && await isRemoteSensitiveHomePath(p, g.real)) {
+    throw Object.assign(new Error('敏感配置与密钥目录仅限电脑本机访问'), { status: 403, code: 'LOCAL_ONLY' });
+  }
   // r250 安全修复(第 2 轮建议 6):电脑操控运行目录整棵子树同样拒绝(与通用文件接口同一判定)。
   if (isCuaRuntimePath(g.real)) {
     throw Object.assign(new Error('该路径属于电脑操控运行目录,不提供访问'), { status: 403 });
@@ -301,7 +310,7 @@ async function assertSafePath(p) {
  */
 router.post('/file/revert', async (req, res) => {
   try {
-    const file = await assertSafePath(req.body?.file);
+    const file = await assertSafePath(req.body?.file, req);
     const allowDeleteUntracked = req.body?.allowDeleteUntracked === true;
     // Find the git root by climbing parents until `.git` appears.
     // 终止条件用 dirname(cwd)===cwd(平台无关的文件系统根):Windows 上根是 `C:\`
@@ -339,6 +348,9 @@ router.post('/file/revert', async (req, res) => {
     await gitIn(gitRoot, ['checkout', 'HEAD', '--', rel], { timeout: 10000 });
     res.json({ ok: true, file, gitRoot });
   } catch (err) {
+    if (err?.code === 'LOCAL_ONLY') {
+      return sendSensitiveLocalOnly(req, res, 'POST /api/file/revert (sensitive dir)');
+    }
     res.status(err.status || 500).json({ error: err.message });
   }
 });
@@ -349,7 +361,7 @@ router.post('/file/revert', async (req, res) => {
  */
 router.post('/file/open', async (req, res) => {
   try {
-    const file = await assertSafePath(req.body?.file);
+    const file = await assertSafePath(req.body?.file, req);
     const opener = process.platform === 'darwin' ? 'open'
                  : process.platform === 'win32' ? 'explorer'
                  : 'xdg-open';
@@ -358,6 +370,9 @@ router.post('/file/open', async (req, res) => {
     await execFileP(opener, openArgs, { timeout: 5000 }).catch(() => {});
     res.json({ ok: true });
   } catch (err) {
+    if (err?.code === 'LOCAL_ONLY') {
+      return sendSensitiveLocalOnly(req, res, 'POST /api/file/open (sensitive dir)');
+    }
     res.status(err.status || 500).json({ error: err.message });
   }
 });

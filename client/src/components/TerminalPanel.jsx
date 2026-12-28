@@ -2,12 +2,12 @@ import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { takePendingTerminalCommand } from '../utils/terminalBus.js';
+import { takePendingTerminalCommand, takePendingSshTerminal } from '../utils/terminalBus.js';
 import { refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
 import {
   readTerminalTheme, subscribeTerminalTheme, TERMINAL_FONT_FAMILY, TERMINAL_FONT_SIZE,
 } from '../utils/terminalTheme.js';
-import { Plus, X } from './Icon.jsx';
+import { Plus, Server, X } from './Icon.jsx';
 import { usePanelScope } from './PanelScopeContext.jsx';
 
 // 内置终端面板:node-pty(服务端)↔ xterm.js(本组件)的 WS 桥,帧协议见
@@ -109,9 +109,13 @@ export function TerminalPanel() {
   if (!initRef.current) initRef.current = initialTabs();
   const activeIdRef = useRef(initRef.current.activeId);
   const [tabs, setTabs] = useState(initRef.current.tabs);
+  const tabsRef = useRef(initRef.current.tabs);
+  tabsRef.current = tabs;
   const [activeId, setActiveId] = useState(initRef.current.activeId);
   const [state, setState] = useState('init'); // init | connecting | live | unavailable | ws-dead
   const [error, setError] = useState('');
+  const [sshHosts, setSshHosts] = useState([]);
+  const [sshMenuOpen, setSshMenuOpen] = useState(false);
 
   const goState = useCallback((s) => { stateRef.current = s; setState(s); }, []);
   const goActive = useCallback((id) => { activeIdRef.current = id; setActiveId(id); }, []);
@@ -201,13 +205,16 @@ export function TerminalPanel() {
     try { term.focus(); } catch {}
     const cred = credsRef.current.get(id);
     const exitedGen = exitedGensRef.current.get(id);
+    const tabMeta = tabsRef.current.find((t) => t.id === id);
     const frame = cred
       ? // 重连:凭 sessionStorage 凭据恢复同一 shell(服务端会回放缓冲)
         { type: 'term-open', id, generation: cred.generation, resumeToken: cred.resumeToken }
       : exitedGen != null
         ? // 退出后重启:同一 id 开新 generation/新 pid(旧 token 已撤销,不能 resume)
           { type: 'term-restart', id, generation: exitedGen }
-        : { type: 'term-open', id, cols: term.cols, rows: term.rows, ...(scopeCwdRef.current ? { cwd: scopeCwdRef.current } : {}) };
+        : tabMeta?.kind === 'ssh' && tabMeta.sshHostId
+          ? { type: 'term-open', id, cols: term.cols, rows: term.rows, sshHostId: tabMeta.sshHostId, enterWorkdir: Boolean(tabMeta.enterWorkdir) }
+          : { type: 'term-open', id, cols: term.cols, rows: term.rows, ...(scopeCwdRef.current ? { cwd: scopeCwdRef.current } : {}) };
     sendOpen(id, frame);
   }, [activeId, state, tabs.length, send, sendOpen]);
 
@@ -273,9 +280,18 @@ export function TerminalPanel() {
           // 记住该终端的凭据(内存 + sessionStorage,刷新/重开面板后重连用)
           credsRef.current.set(m.id, { generation: m.generation, resumeToken: m.resumeToken });
           saveStoredCredentials(Object.fromEntries(credsRef.current));
-          // 重启成功(或本就是从死进程恢复):该标签回到运行态
+          // 重启成功(或本就是从死进程恢复):该标签回到运行态，并同步 SSH 标签标题
           exitedGensRef.current.delete(m.id);
-          setTabs((prev) => prev.map((t) => (t.id === m.id && t.exited ? { ...t, exited: false, exitCode: undefined } : t)));
+          setTabs((prev) => prev.map((t) => {
+            if (t.id !== m.id) return t;
+            const next = t.exited ? { ...t, exited: false, exitCode: undefined } : { ...t };
+            if (m.kind === 'ssh') {
+              next.kind = 'ssh';
+              next.sshHostId = m.sshHostId || next.sshHostId;
+              next.sshLabel = m.sshLabel || next.sshLabel;
+            }
+            return next;
+          }));
           // opened 前缓冲的键入此刻落进 shell(只取本标签那一桶);代码块 ▶ 运行的待执行命令也在此消费
           const buffered = pendingInputRef.current.get(m.id) || '';
           pendingInputRef.current.delete(m.id);
@@ -347,7 +363,39 @@ export function TerminalPanel() {
     const id = makeTabId();
     setTabs((prev) => [...prev, { id, exited: false }]);
     goActive(id);
-  }, [goState]);
+  }, [goActive]);
+
+  const addSshTab = useCallback(({ hostId, alias, enterWorkdir = true }) => {
+    if (!hostId) return;
+    const id = makeTabId();
+    const label = alias ? `SSH · ${alias}` : 'SSH';
+    setTabs((prev) => [...prev, { id, exited: false, kind: 'ssh', sshHostId: hostId, sshLabel: label, enterWorkdir: Boolean(enterWorkdir) }]);
+    goActive(id);
+    setSshMenuOpen(false);
+  }, [goActive]);
+
+  // 监听来自设置页「打开 SSH 终端」的总线请求，以及挂载时消费待开 SSH 请求
+  useEffect(() => {
+    const consumePendingSsh = () => {
+      const req = takePendingSshTerminal();
+      if (req?.hostId) addSshTab(req);
+    };
+    consumePendingSsh();
+    window.addEventListener('cgui-open-ssh-terminal', consumePendingSsh);
+    return () => window.removeEventListener('cgui-open-ssh-terminal', consumePendingSsh);
+  }, [addSshTab]);
+
+  // 本机模式加载已保存远程主机（用于标签条 SSH 快捷入口，远端返回 403 静默忽略）
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/remote-hosts', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (alive && d?.ok && Array.isArray(d.hosts)) setSshHosts(d.hosts);
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
 
   const closeTab = useCallback((id) => {
     // 标签 ✕ = 显式关闭:结束该 shell 并撤销凭据(R01 合同:只有显式 close 才杀);
@@ -451,7 +499,7 @@ export function TerminalPanel() {
             title={t.exited ? `已退出(exit=${t.exitCode ?? '?'})` : '运行中'}
           >
             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${t.exited ? 'bg-ink-ghost' : 'bg-green-500'}`} />
-            终端 {i + 1}{t.exited ? '(退)' : ''}
+            {t.sshLabel || `终端 ${i + 1}`}{t.exited ? '(退)' : ''}
             <button
               onClick={(e) => { e.stopPropagation(); closeTab(t.id); }}
               className="p-0.5 rounded cg-hover-strong text-ink-faint hover:text-ink"
@@ -469,6 +517,34 @@ export function TerminalPanel() {
         >
           <Plus size={12} />
         </button>
+        {sshHosts.length > 0 && (
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              disabled={!alive}
+              onClick={() => setSshMenuOpen((v) => !v)}
+              title="新建托管 SSH 终端"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body text-ink-muted hover:bg-canvas-warm hover:text-ink disabled:opacity-40"
+            >
+              <Server size={11} />
+              <span>SSH</span>
+            </button>
+            {sshMenuOpen && (
+              <div className="absolute left-0 top-full mt-1 z-50 min-w-[160px] glass-popover rounded-lg border border-canvas-deep py-1">
+                {sshHosts.map((h) => (
+                  <button
+                    key={h.id}
+                    type="button"
+                    onClick={() => addSshTab({ hostId: h.id, alias: h.alias, enterWorkdir: Boolean(h.remoteWorkdir) })}
+                    className="w-full px-2.5 py-1.5 text-left text-[11px] font-body text-ink hover:bg-canvas-warm truncate"
+                  >
+                    SSH · {h.alias}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         <span className="flex-1" />
         {state === 'live' && <span className="text-[0.75rem] text-green-600 font-body shrink-0">● {tabs.filter((t) => !t.exited).length} 运行</span>}
         {(state === 'ws-dead' || tabs.some((t) => t.exited)) && (

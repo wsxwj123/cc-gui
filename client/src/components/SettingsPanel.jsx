@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { Settings, Save, RefreshCw, AlertCircle, AlertTriangle, Check, Plus, Trash2, Pencil, X, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, ExternalLink, Eye, EyeOff, Search, FolderOpen } from './Icon.jsx';
+import { Settings, Save, RefreshCw, AlertCircle, AlertTriangle, Check, Plus, Trash2, Pencil, X, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, ExternalLink, Eye, EyeOff, Search, FolderOpen, LogOut, Shield } from './Icon.jsx';
 import { openExternalUrl } from '../utils/openExternal.js';
 import { isTauri } from '../utils/pickDirectory.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
@@ -17,6 +17,8 @@ import { findLoadedSession, resolveLatestSessionTitle } from '../utils/sessionTi
 import { useXsEnabled, useXsGuardFailureAt, useXsStoredUnfinished, useXsAutoPaused, useXsAutoUsed, useXsAutoLimit, loadXsConfig, setXsEnabled, clearXsStored, resumeXsAuto } from '../utils/xsession.js';
 import EnvCheckPanel from './EnvCheckPanel.jsx';
 import DiagnosticsSection from './DiagnosticsSection.jsx';
+import TunnelSection from './TunnelSection.jsx';
+import RemoteHostsSection from './RemoteHostsSection.jsx';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { validatePermissionRule, classifyRuleForBadge } from '../../../server/utils/permission-rule-validate.js';
 import { syncMediaLyricsEnabled, subscribeMediaLyricsEnabled } from '../utils/mediaBridge.js';
@@ -89,6 +91,8 @@ const SETTINGS_INDEX = [
   { id: 'set-storage', tab: 'advanced', title: '会话记录备份清理', keys: '存储 备份 bak histbak 会话记录 清理 磁盘 空间' },
   // R44:进程管理收进设置(坞 rail 里不再有它那枚按钮)。进索引 → 搜索框输入「进程」可直达。
   { id: 'set-processes', tab: 'advanced', title: '进程管理 / 停止', keys: '进程 process 停止 kill pid cpu 内存 命令行 后台 claude' },
+  { id: 'set-tunnel', tab: 'network', title: '加密公网隧道（手机远程访问 / 二维码）', keys: '隧道 tunnel cloudflared 公网 手机 远程 二维码 qrcode 强口令 紧急关停 会话 审计' },
+  { id: 'set-remote-hosts', tab: 'network', title: '远程主机 SSH 管理', keys: '远程主机 remote host ssh 私钥 终端 探测 known_hosts agent 开发机' },
   { id: 'set-network', tab: 'network', title: '局域网访问与端口', keys: '网络 局域网 lan 密码 端口 手机 tailscale 远程' },
 ];
 // 文案改名(用户指定):general tab 显示名「通用」→「更新」;id/tabOf 兼容映射不动
@@ -334,7 +338,7 @@ export function SettingsPanel() {
       {tab === 'hooks' && (
         <div id="set-hooks"><HooksTab settings={settings} onSave={save} saving={saving} saved={saved} /></div>
       )}
-      {tab === 'network' && <div id="set-network"><NetworkTab /></div>}
+      {tab === 'network' && <NetworkSettingsContainer />}
       {tab === 'advanced' && (
         <div className="space-y-3">
           {/* 修正批#7:环境变量编辑器自原 Provider tab 迁入(该 tab 已删,provider 相关
@@ -363,6 +367,91 @@ export function SettingsPanel() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// r335: 网络设置容器 —— 本机展示加密公网隧道 + 远程主机 SSH + 局域网配置；远端访问展示只读隔离提示与退出登录。
+function NetworkSettingsContainer() {
+  const [authState, setAuthState] = useState(() => window.__cguiRemoteAuth || null);
+  const [loggingOut, setLoggingOut] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/auth-status', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((d) => {
+        if (alive) {
+          window.__cguiRemoteAuth = {
+            isLocal: d.isLocal !== false,
+            viaTunnel: Boolean(d.viaTunnel),
+            required: Boolean(d.required),
+            accessProfile: d.accessProfile || null,
+          };
+          setAuthState(d);
+        }
+      })
+      .catch(() => { if (alive) setAuthState((cur) => cur || { isLocal: true }); });
+    return () => { alive = false; };
+  }, []);
+
+  const handleLogout = async () => {
+    setLoggingOut(true);
+    try {
+      await fetch('/api/logout', { method: 'POST' });
+    } catch {}
+    window.dispatchEvent(new CustomEvent('cgui:remote-logout'));
+  };
+
+  if (!authState) {
+    return <div className="py-8 flex justify-center"><RefreshCw size={14} className="animate-spin text-ink-faint" /></div>;
+  }
+
+  if (authState.isLocal === false) {
+    return (
+      <div className="space-y-3" data-testid="network-remote-readonly-card">
+        <div className="settings-group-card space-y-2.5">
+          <div className="flex items-center gap-2 text-[13px] font-medium text-ink font-body">
+            <Shield size={14} className="text-accent shrink-0" />
+            <span>网络与远程主机设置仅限电脑本机操作</span>
+          </div>
+          <p className="text-[11.5px] text-ink-muted font-body leading-relaxed">
+            当前正通过{authState.viaTunnel ? '公网加密隧道' : '局域网'}远程访问。出于安全隔离策略，公网隧道启停、强口令管理、远程 SSH 主机与本机监听绑定均禁止在远端修改，请回到电脑本机操作。
+          </p>
+          {authState.accessProfile && (
+            <div className="text-[11px] text-ink-soft font-body">
+              当前公网访问模式：<span className="font-mono text-ink">{authState.accessProfile}</span>
+            </div>
+          )}
+          <div className="pt-1">
+            <button
+              type="button"
+              data-testid="remote-logout-btn"
+              disabled={loggingOut}
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[12px] text-error font-body disabled:opacity-50"
+            >
+              <LogOut size={12} />
+              {loggingOut ? '退出中…' : '退出登录'}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      <div id="set-tunnel" className="settings-group-card">
+        <TunnelSection />
+      </div>
+      <div id="set-remote-hosts" className="settings-group-card">
+        <RemoteHostsSection />
+      </div>
+      <div id="set-network" className="settings-group-card">
+        <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-2">局域网访问与端口</div>
+        <NetworkTab />
+      </div>
     </div>
   );
 }

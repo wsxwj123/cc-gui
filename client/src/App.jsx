@@ -267,7 +267,7 @@ import {
   Sun, Moon, Monitor, Bot, History, Loader2, Shield, FolderTree, Terminal,
   Archive, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
   Menu, SquarePen, Cpu, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
-  Download, ClipboardCopy, LayoutGrid, MoreHorizontal, Star, Puzzle, Package,
+  Download, ClipboardCopy, LayoutGrid, MoreHorizontal, Star, Puzzle, Package, LogOut,
   Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock,
 } from './components/Icon.jsx';
 import { buildFontEntries, groupFonts, detectFonts, platformCandidates, queryLocalFontFamilies } from './utils/systemFonts.js';
@@ -14415,7 +14415,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
 // Full-screen password gate shown to EXTERNAL clients (phone over LAN/Tailscale)
 // when a password is set. The Mac (loopback) never sees this. On success the
 // server sets an HttpOnly cookie; we reload so WS + every fetch carry it.
-function LoginScreen({ onSuccess }) {
+function LoginScreen({ onSuccess, notice = '' }) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -14442,6 +14442,7 @@ function LoginScreen({ onSuccess }) {
     // 视觉上"没居中"。改用与 mobile root 相同的 zoom 不变量 px(--app-w/--app-h,
     // 均在 auth 门控前的 effect 里就已写入)并减去 --kb(软键盘高),始终真居中。
     <div
+      data-testid="login-screen"
       className="flex items-center justify-center bg-canvas px-6"
       style={{
         position: 'fixed', left: 0, top: 0,
@@ -14455,8 +14456,13 @@ function LoginScreen({ onSuccess }) {
           <span className="text-xl font-display font-semibold text-ink tracking-tight">Claude Code</span>
         </div>
         <p className="text-[0.8125rem] text-ink-muted font-body text-center">远程访问需要密码</p>
+        {notice && (
+          <div data-testid="login-revoked-notice" className="w-full text-[0.75rem] cg-tone-warn border rounded-lg px-3 py-2 font-body text-center leading-relaxed">
+            {notice}
+          </div>
+        )}
         <input
-          type="password" autoFocus value={password}
+          type="password" autoFocus autoComplete="current-password" value={password}
           onChange={(e) => setPassword(e.target.value)}
           placeholder="访问密码"
           className="w-full text-[0.9375rem] font-body rounded-panel border border-canvas-deep bg-canvas-warm px-4 py-3 text-ink focus:outline-none focus:border-accent"
@@ -16075,13 +16081,26 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
               <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">外观</div>
               <MobileMenuRow icon={Palette} label="主题与字体" onClick={() => push('appearance')} />
               <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">工具</div>
-              {Object.entries(PANEL_MAP).filter(([id]) => id !== 'settings').map(([id, { icon: Icon, label }]) => (
+              {Object.entries(PANEL_MAP).filter(([id]) => id !== 'settings' && !(id === 'term' && window.__cguiRemoteAuth?.viaTunnel)).map(([id, { icon: Icon, label }]) => (
                 <MobileMenuRow key={id} icon={Icon} label={label} chevron={false} onClick={() => openPanel(id)} />
               ))}
               <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">系统</div>
               {/* 修正批#7:设置里 Provider tab 已删(管理在上方 Provider/模型 入口页内) */}
               {/* 审计批A5:有可用更新时系统行加红点(桌面 PanelDock 红点同语义,手机原来无任何提示)。 */}
               <MobileMenuRow icon={Settings} label="通用（更新 / 会话 / 网络 / 高级）" chevron={false} dot={!!updateNotice} onClick={() => openPanel('settings')} />
+              {window.__cguiRemoteAuth?.isLocal === false && (
+                <MobileMenuRow
+                  icon={LogOut}
+                  label="退出登录"
+                  danger
+                  chevron={false}
+                  onClick={async () => {
+                    onClose();
+                    try { await fetch('/api/logout', { method: 'POST' }); } catch {}
+                    window.dispatchEvent(new CustomEvent('cgui:remote-logout'));
+                  }}
+                />
+              )}
               <div className="h-8" />
             </div>
           )}
@@ -16449,20 +16468,46 @@ export default function App() {
     window.addEventListener('cgui:oauth-missing', on);
     return () => window.removeEventListener('cgui:oauth-missing', on);
   }, []);
-  // 代码块 ▶ 运行:终端面板未开时先开它(命令本体经 terminalBus 待执行队列,
-  // TerminalPanel 挂载连上后自取,这里只负责把面板拉起来)
+  // 代码块 ▶ 运行 & 远程主机 SSH 终端:终端面板未开时先开它
   useEffect(() => {
     const on = () => setRightPanel((cur) => (cur === 'term' ? cur : 'term'));
     window.addEventListener('cgui-run-in-terminal', on);
-    return () => window.removeEventListener('cgui-run-in-terminal', on);
+    window.addEventListener('cgui-open-ssh-terminal', on);
+    return () => {
+      window.removeEventListener('cgui-run-in-terminal', on);
+      window.removeEventListener('cgui-open-ssh-terminal', on);
+    };
   }, [setRightPanel]);
   // Auth gate: external clients with a password set must log in first. Loopback
   // (Mac) always reports authed, so this is a no-op locally.
   const [authLocked, setAuthLocked] = useState(false);
+  const [authNotice, setAuthNotice] = useState('');
+  const [remoteAuthInfo, setRemoteAuthInfo] = useState({ isLocal: true, viaTunnel: false, required: false });
   useEffect(() => {
-    fetch('/api/auth-status').then((r) => r.json())
-      .then((d) => setAuthLocked(!!(d.required && !d.authed)))
+    fetch('/api/auth-status', { cache: 'no-store' }).then((r) => r.json())
+      .then((d) => {
+        const info = { isLocal: d.isLocal !== false, viaTunnel: Boolean(d.viaTunnel), required: Boolean(d.required), accessProfile: d.accessProfile || null };
+        window.__cguiRemoteAuth = info;
+        setRemoteAuthInfo(info);
+        setAuthLocked(!!(d.required && !d.authed));
+      })
       .catch(() => {});
+  }, []);
+  useEffect(() => {
+    const onRevoked = () => {
+      setAuthNotice('当前远程会话已被关闭、踢下线或已过期，请重新输入访问密码登录。');
+      setAuthLocked(true);
+    };
+    const onLogout = () => {
+      setAuthNotice('已退出登录，请重新输入访问密码进入。');
+      setAuthLocked(true);
+    };
+    window.addEventListener('cgui:session-revoked', onRevoked);
+    window.addEventListener('cgui:remote-logout', onLogout);
+    return () => {
+      window.removeEventListener('cgui:session-revoked', onRevoked);
+      window.removeEventListener('cgui:remote-logout', onLogout);
+    };
   }, []);
 
   // CK-6: Cmd/Ctrl+N 在「当前聚焦窗格的会话所属项目」下新建草稿会话(Mac+Win 通用)。
@@ -17818,7 +17863,7 @@ export default function App() {
   );
 
   // All hooks above; safe to short-circuit to the login gate here.
-  if (authLocked) return <LoginScreen onSuccess={() => window.location.reload()} />;
+  if (authLocked) return <LoginScreen notice={authNotice} onSuccess={() => window.location.reload()} />;
 
   // 审计批A3:版本不一致横幅抽成共享块 —— 手机经局域网访问同一前端,旧 bundle 告警
   // 同样需要可见(原来只在桌面 return 里渲染,手机端旧前端会静默伪装成新版)。
@@ -17963,6 +18008,22 @@ export default function App() {
               <HelpCircle size={13} className="shrink-0" />
               <span className="ctrl-label whitespace-nowrap">指引</span>
             </button>
+            {remoteAuthInfo.isLocal === false && (
+              <button
+                type="button"
+                data-testid="topbar-logout-btn"
+                onClick={async () => {
+                  try { await fetch('/api/logout', { method: 'POST' }); } catch {}
+                  window.dispatchEvent(new CustomEvent('cgui:remote-logout'));
+                }}
+                title="退出远程登录"
+                aria-label="退出登录"
+                className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-error hover:bg-canvas-warm transition-colors flex items-center justify-center gap-1 text-[11px] font-body shrink-0"
+              >
+                <LogOut size={13} className="shrink-0" />
+                <span className="ctrl-label whitespace-nowrap">退出</span>
+              </button>
+            )}
           </div>
         </div>
       </header>

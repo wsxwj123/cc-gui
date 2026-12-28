@@ -322,6 +322,7 @@ export function useWebSocket() {
 
   useEffect(() => {
     let cancelled = false;
+    let sessionRevoked = false;
     // r250:connect 改为异步等窗口凭证后,等待期间可能再次被调用(如 visibilitychange);只认最后一次调用,旧的放弃建连。
     let connectSeq = 0;
     // 是否已成功连过一次:重连成功(非首连)才发 cgui:ws-reconnected 让各处对账,
@@ -591,6 +592,10 @@ export function useWebSocket() {
               // r327: 托管 CLI 安装/激活切换/卸载跨标签页状态联动广播（标记 fromWs 防前端事件自激循环）。
               window.dispatchEvent(new CustomEvent('cgui:cli-status-changed', { detail: { ...data, fromWs: true } }));
               break;
+            case 'tunnel:status':
+              // r335: 公网加密隧道状态实时推送（仅本机客户端收到）。
+              window.dispatchEvent(new CustomEvent('cgui:tunnel-status', { detail: data.status }));
+              break;
             case 'turn-complete': {
               // T2: 非聚焦会话回合完成 → 顶部悬浮提醒(标题+摘要,5s,点击跳转)。
               // 由服务端广播驱动 —— 切走会话时前端的 SSE fetch 已被切会话 effect
@@ -617,12 +622,25 @@ export function useWebSocket() {
         } catch {}
       };
 
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (activeWsForFocus === ws) {
           activeWsForFocus = null;
           clearSessionPeersCache();
         }
         if (cancelled) return;
+        // r335: 隧道关闭/紧急熔断/踢下线/会话过期导致服务端以 4001/session_revoked 断开，
+        // 立即终止退避重连风暴并通知 App 切回登录页显示清晰原因。
+        if (ev?.code === 4001 || ev?.reason === 'session_revoked') {
+          sessionRevoked = true;
+          if (reconnectRef.current) {
+            clearTimeout(reconnectRef.current);
+            reconnectRef.current = null;
+          }
+          window.dispatchEvent(new CustomEvent('cgui:session-revoked', {
+            detail: { code: ev?.code || 4001, reason: ev?.reason || 'session_revoked' },
+          }));
+          return;
+        }
         reconnectRef.current = setTimeout(connect, 3000);
       };
 
@@ -658,7 +676,7 @@ export function useWebSocket() {
     // 立即处置:已死 → 马上重连(不等 3s 定时器);还开着 → 发 ping 探活 + 补拉
     // 错过的权限卡(半死连接随后会被心跳判死重连)。
     const onVisible = () => {
-      if (cancelled || document.visibilityState !== 'visible') return;
+      if (cancelled || sessionRevoked || document.visibilityState !== 'visible') return;
       const ws = wsRef.current;
       if (!ws || ws.readyState === 2 || ws.readyState === 3) { // CLOSING/CLOSED/无
         // 判官建议1:先摘掉老 socket 的 onclose 再重连 —— 否则切前台时老 socket 的

@@ -49,3 +49,24 @@ export async function requestTerminalRun(command) {
   window.dispatchEvent(new CustomEvent('cgui-run-in-terminal'));
   return true;
 }
+
+// r335: 远程主机管理区 → 内置终端的托管 SSH 打开总线（单槽 + 60s 陈旧丢弃）。
+let pendingSshOpen = null; // { hostId, alias, enterWorkdir, at }
+export function takePendingSshTerminal() {
+  const p = pendingSshOpen;
+  pendingSshOpen = null;
+  if (p && Date.now() - p.at > 60_000) return null;
+  return p || null;
+}
+
+export function requestOpenSshTerminal({ hostId, alias, enterWorkdir = true } = {}) {
+  if (!hostId) return false;
+  pendingSshOpen = {
+    hostId: String(hostId),
+    alias: String(alias || hostId),
+    enterWorkdir: Boolean(enterWorkdir),
+    at: Date.now(),
+  };
+  window.dispatchEvent(new CustomEvent('cgui-open-ssh-terminal', { detail: pendingSshOpen }));
+  return true;
+}

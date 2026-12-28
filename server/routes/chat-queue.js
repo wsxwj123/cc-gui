@@ -123,6 +123,7 @@ export function createQueueHandlers(deps) {
   const now = typeof deps.now === 'function' ? deps.now : Date.now;
   const prepareContent = typeof deps.prepareContent === 'function' ? deps.prepareContent : null;
   const applyEffort = typeof deps.applyEffort === 'function' ? deps.applyEffort : null;
+  const beforePushSlot = typeof deps.beforePushSlot === 'function' ? deps.beforePushSlot : null;
 
   // 与 findBusySlot 同口径的只读查找,用于热切前预检,绝不在拒收/重号前篡改在跑进程的思考强度。
   function findBusySlotInProcs(sessionId) {
@@ -177,11 +178,19 @@ export function createQueueHandlers(deps) {
     try {
       const request = queueRequestOf(req.body);
       if (!request) return res.status(400).json(invalidBody('排队请求参数无效'));
+      if (beforePushSlot) {
+        const preSlot = findBusySlotInProcs(request.sessionId);
+        if (preSlot && beforePushSlot(req, res, preSlot) === false) return;
+      }
       const ready = contentOf(request, req.body);
       const { pushContent, imageAttachFields } = prepared(isThenable(ready) ? await ready : ready);
       if (request.effort && applyEffort && canPrecheckEffort(request, { priority: 'later' })) {
         const switching = startApplyEffort(request.sessionId, request.effort);
         if (switching) await switching;
+      }
+      if (beforePushSlot) {
+        const finalSlot = findBusySlotInProcs(request.sessionId);
+        if (finalSlot && beforePushSlot(req, res, finalSlot) === false) return;
       }
       const result = pushToBusySlot(procs, { ...request, pushContent: pushContent ?? request.content }, { priority: 'later' });
       res.status(result.status).json(result.status === 200 ? { ...result.body, ...imageAttachFields } : result.body);
@@ -209,6 +218,10 @@ export function createQueueHandlers(deps) {
     try {
       const request = promoteRequestOf(req.body);
       if (!request) return res.status(400).json(invalidBody('并入请求参数无效'));
+      if (beforePushSlot) {
+        const preSlot = findBusySlotInProcs(request.sessionId);
+        if (preSlot && beforePushSlot(req, res, preSlot) === false) return;
+      }
       const ready = contentOf(request, req.body);
       const { pushContent, imageAttachFields } = prepared(isThenable(ready) ? await ready : ready);
       // ⓪ 新编号已登记撤回或账本里已有 → 冲突;旧编号不撤回(从这里到撤回请求发出没有让出点)。
@@ -224,6 +237,10 @@ export function createQueueHandlers(deps) {
       if (request.effort && applyEffort && canPrecheckEffort(request, { priority: null })) {
         const switching = startApplyEffort(request.sessionId, request.effort);
         if (switching) await switching;
+      }
+      if (beforePushSlot) {
+        const finalSlot = findBusySlotInProcs(request.sessionId);
+        if (finalSlot && beforePushSlot(req, res, finalSlot) === false) return;
       }
       const result = pushToBusySlot(procs, {
         sessionId: request.sessionId, uuid: request.newUuid, content: request.content, pushContent: pushContent ?? request.content,
