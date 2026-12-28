@@ -42,6 +42,7 @@ const LOCAL_ONLY_ANY_METHOD_EXACT = new Set([
   '/api/system/open-fda-settings',
   '/api/open-url',
   '/api/pick-directory',
+  '/api/projects/probe-dir',
   '/api/screenshot',
 ]);
 
@@ -187,6 +188,13 @@ function evaluateSingleManagedTunnelPath(profile, m, isRead, targetPath) {
   }
 
   if (profile === 'standard') {
+    if (matchPrefix(targetPath, '/api/projects/probe-dir')) {
+      return {
+        allowed: false,
+        code: 'LOCAL_ONLY',
+        error: '该功能仅限电脑本机操作，远程访问已拦截',
+      };
+    }
     if (isRead || m === 'OPTIONS') {
       return { allowed: true };
     }
@@ -207,6 +215,13 @@ function evaluateSingleManagedTunnelPath(profile, m, isRead, targetPath) {
   }
 
   if (profile === 'readonly-approve') {
+    if (matchPrefix(targetPath, '/api/projects/probe-dir')) {
+      return {
+        allowed: false,
+        code: 'LOCAL_ONLY',
+        error: '该功能仅限电脑本机操作，远程访问已拦截',
+      };
+    }
     if (isRead) {
       if (READONLY_APPROVE_READ_EXACT.has(targetPath)) return { allowed: true };
       for (const pref of READONLY_APPROVE_READ_PREFIXES) {

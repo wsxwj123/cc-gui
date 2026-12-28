@@ -1712,16 +1712,26 @@ export function UnifiedSidebar() {
   const registerProjectPath = async (rawPath, opts = {}) => {
     const path = String(rawPath || '').trim();
     if (!path) return;
-    // r249a:未信任的文件夹先确认;取消则不添加
+    // r249a:未信任的文件夹先确认;取消则不添加（绝不在信任确认前提前探测目录）
     if (!(await ensureWorkspaceTrusted(path))) return;
     setAddingProject(true);
     setAddError('');
     try {
       let effectiveInitGit = Boolean(opts.initGit);
-      // 若通过弹窗提交时防抖探测尚未落定且用户未手动改过勾选，即时探测一次以免丢失默认策略
-      if (opts.resolveInitGitIfPending && !opts.userTouchedInitGit && opts.probedPath !== path) {
+      if (opts.fromPicker) {
+        const pickerProbe = await fetchProjectDirProbe(path);
+        if (pickerProbe?.defaultInitGit === true) {
+          effectiveInitGit = await confirmDialog(
+            '检测到所选文件夹为空目录，是否同时初始化 Git 仓库？',
+            { confirmText: '同时初始化', cancelText: '仅添加工作区' },
+          );
+        } else {
+          effectiveInitGit = false;
+        }
+      } else if (opts.resolveInitGitIfPending && !opts.userTouchedInitGit && opts.probedPath !== path) {
+        // 弹窗提交时若防抖探测尚未落定且用户未手动改过勾选，即时探测一次；失败/超时/非 2xx 严格 fail-closed 为 false
         const latestProbe = await fetchProjectDirProbe(path);
-        if (latestProbe) effectiveInitGit = Boolean(latestProbe.defaultInitGit);
+        effectiveInitGit = Boolean(latestProbe?.defaultInitGit);
       }
       let r = await fetch('/api/settings', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
@@ -1829,8 +1839,16 @@ export function UnifiedSidebar() {
       setAddDialogOpen(true);
       return;
     }
-    const probe = await fetchProjectDirProbe(path);
-    await registerProjectPath(path, { initGit: Boolean(probe?.defaultInitGit) });
+    await registerProjectPath(path, { fromPicker: true });
+  };
+  const submitAddProjectDialog = () => {
+    if (addingProject || !addPathInput.trim()) return;
+    registerProjectPath(addPathInput, {
+      initGit: addInitGit,
+      userTouchedInitGit: userTouchedInitGitRef.current,
+      probedPath: addDirProbe?.path || '',
+      resolveInitGitIfPending: true,
+    });
   };
   const openAddProjectRef = useRef(openAddProject);
   openAddProjectRef.current = openAddProject;
@@ -2877,22 +2895,34 @@ export function UnifiedSidebar() {
               className="p-4"
               onSubmit={(e) => {
                 e.preventDefault();
-                registerProjectPath(addPathInput, {
-                  initGit: addInitGit,
-                  userTouchedInitGit: userTouchedInitGitRef.current,
-                  probedPath: addDirProbe?.path || '',
-                  resolveInitGitIfPending: true,
-                });
+                submitAddProjectDialog();
               }}
             >
               <label className="block text-[0.8125rem] text-ink-muted font-body mb-2">工作区路径</label>
               <input
                 autoFocus
                 value={addPathInput}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    if (isImeReactKeydown(e)) {
+                      e.preventDefault();
+                      return;
+                    }
+                    e.preventDefault();
+                    submitAddProjectDialog();
+                  }
+                }}
                 onChange={(e) => {
                   const nextVal = e.target.value;
                   if (nextVal.trim() !== addPathInput.trim()) {
                     userTouchedInitGitRef.current = false;
+                    probeSeqRef.current += 1;
+                    if (probeTimerRef.current) {
+                      clearTimeout(probeTimerRef.current);
+                      probeTimerRef.current = null;
+                    }
+                    setAddDirProbe(null);
+                    setAddInitGit(false);
                   }
                   setAddPathInput(nextVal);
                   setAddError('');

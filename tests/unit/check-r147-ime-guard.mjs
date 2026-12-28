@@ -150,6 +150,7 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/RemoteHostsSection.jsx', what: '远程主机用户名输入框(r335)', anchor: 'data-testid="ssh-host-username-input"', action: 'submitForm()' },
   { file: 'client/src/components/RemoteHostsSection.jsx', what: '远程主机私钥路径输入框(r335)', anchor: 'data-testid="ssh-host-identity-input"', action: 'submitForm()' },
   { file: 'client/src/components/RemoteHostsSection.jsx', what: '远程主机远端工作目录输入框(r335)', anchor: 'data-testid="ssh-host-workdir-input"', action: 'submitForm()' },
+  { file: 'client/src/components/UnifiedSidebar.jsx', what: '添加工作区路径弹窗输入框(r329c)', anchor: 'placeholder="~/Desktop/my-project"', action: 'submitAddProjectDialog()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';

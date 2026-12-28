@@ -1,15 +1,18 @@
 import { Router } from 'express';
-import { updateClaudeConfig } from '../services/workspace-trust.js';
-import { gitIn } from '../services/launch-gate.js';
-import { readFile, writeFile, mkdir, copyFile, unlink, readdir, rename, chmod, stat as statAsync } from 'fs/promises';
-import { existsSync } from 'fs';
+import { updateClaudeConfig, workspaceTrustGate } from '../services/workspace-trust.js';
+import { gitIn, gitInitNewEmptyDir } from '../services/launch-gate.js';
+import { readFile, writeFile, mkdir, copyFile, unlink, readdir, rename, chmod, stat as statAsync, lstat as lstatAsync, rm as rmAsync } from 'fs/promises';
+import { existsSync, realpathSync } from 'fs';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
 import path, { join, isAbsolute, dirname } from 'path';
 import { homedir } from 'os';
 import { randomUUID } from 'crypto';
 import { computeProviderFingerprint, normalizeProviderBase } from '../utils/provider-env.js';
-import { checkWorkspacePath, checkFileInsideDir, isPathInside, resolveProjectDirName, statWithin } from '../utils/safe-path.js';
+import { checkWorkspacePath, checkFileInsideDir, isPathInside, resolveProjectDirName, statWithin, isWindowsNetworkPath } from '../utils/safe-path.js';
+import { isLocalReq } from '../services/auth.js';
+import { isRemoteSensitiveHomePath } from '../services/local-only-gate.js';
+import { classifyGitInitError } from './git.js';
 import { parseAvatar, sanitizeAvatar, AVATAR_FILE_RE } from '../utils/avatar.js';
 import { createConnection } from 'node:net';
 import { startOpenAIProxy, setOpenAIUpstream, getProxyPort, resolveConfiguredOpenAIProxyPort } from '../services/openai-proxy.js';
@@ -1551,21 +1554,156 @@ export async function probeGitState(dir) {
   return classifyGitProbe({ headErr, insideErr });
 }
 
-function expandProjectInputPath(rawPath) {
-  const trimmed = typeof rawPath === 'string' ? rawPath.trim() : '';
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+/**
+ * r329c: 跨平台工作区输入路径校验与归一化（纯函数，支持单测传入 platform / home）。
+ * 1. 最先拦截空串、控制字符 / NUL 与 `..` 路径段；
+ * 2. 在任何文件系统探测之前拦截 UNC 网络共享路径与设备路径（`\\host\share`、`//host/share`、`\\?\`、`\\.\`）；
+ * 3. Windows 下强制要求带盘符绝对路径（拒绝无盘符 `/foo` 与盘相对 `C:foo`）；
+ * 4. 命中根目录 / 盘根（如 `/`、`C:\`）时原样返回 `root`，避免把 `C:\` 剥离末尾斜杠退化为相对路径 `C:`。
+ */
+export function expandProjectInputPath(rawPath, { home = homedir(), platform = process.platform } = {}) {
+  if (typeof rawPath !== 'string') return { ok: false, error: '工作区路径不能为空' };
+  if (CONTROL_CHAR_RE.test(rawPath)) {
+    return { ok: false, error: '工作区路径包含非法控制字符' };
+  }
+  const trimmed = rawPath.trim();
   if (!trimmed) return { ok: false, error: '工作区路径不能为空' };
+  if (trimmed.split(/[/\\]+/).includes('..')) {
+    return { ok: false, error: '工作区路径不得包含上级目录跳转（..）' };
+  }
+  if (isWindowsNetworkPath(trimmed, platform) || /^\\\\[?.]\\/.test(trimmed)) {
+    return { ok: false, error: '不支持网络共享路径或设备路径' };
+  }
+
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const absPath = trimmed === '~'
-    ? homedir()
+    ? home
     : /^~[/\\]/.test(trimmed)
-      ? join(homedir(), trimmed.slice(2))
+      ? pathApi.join(home, trimmed.slice(2))
       : trimmed;
-  // isAbsolute is platform-aware: accepts /unix and C:\windows paths alike.
-  if (!isAbsolute(absPath)) {
+
+  if (typeof absPath !== 'string' || !absPath || CONTROL_CHAR_RE.test(absPath)) {
+    return { ok: false, error: '工作区路径无效' };
+  }
+  if (absPath.split(/[/\\]+/).includes('..')) {
+    return { ok: false, error: '工作区路径不得包含上级目录跳转（..）' };
+  }
+  if (isWindowsNetworkPath(absPath, platform) || /^\\\\[?.]\\/.test(absPath)) {
+    return { ok: false, error: '不支持网络共享路径或设备路径' };
+  }
+
+  if (platform === 'win32') {
+    if (!/^[A-Za-z]:[\\/]/.test(absPath)) {
+      return { ok: false, error: '工作区路径必须是带盘符的绝对路径或 ~/ 开头' };
+    }
+  } else if (!pathApi.isAbsolute(absPath)) {
     return { ok: false, error: '工作区路径必须是绝对路径或 ~/ 开头' };
   }
-  const root = path.parse(absPath).root;
-  const clean = absPath === root ? absPath : (absPath.replace(/[/\\]+$/, '') || root || absPath);
+
+  const normalized = pathApi.normalize(absPath);
+  const root = pathApi.parse(normalized).root;
+  if (normalized === root) {
+    return { ok: true, clean: root };
+  }
+  let clean = normalized.replace(/[/\\]+$/, '') || root || normalized;
+  if (platform === 'win32' && /^[A-Za-z]:$/.test(clean)) {
+    clean = `${clean}\\`;
+  }
   return { ok: true, clean };
+}
+
+function normalizePathForCompare(p, platform = process.platform) {
+  if (typeof p !== 'string' || !p) return '';
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const norm = pathApi.resolve(p);
+  const root = pathApi.parse(norm).root;
+  const trimmed = norm === root ? root : (norm.replace(/[/\\]+$/, '') || root);
+  return platform === 'linux' ? trimmed : trimmed.toLowerCase();
+}
+
+/**
+ * 判断真实路径是否属于禁止自动执行 `git init` 的高危根目录或用户家目录。
+ */
+export function isForbiddenGitInitDir(targetPath, {
+  home = homedir(),
+  platform = process.platform,
+  realpathSyncFn = (p) => { try { return realpathSync.native(p); } catch { return null; } },
+} = {}) {
+  if (typeof targetPath !== 'string' || !targetPath.trim()) return true;
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const candidates = new Set();
+  const pushNorm = (v) => {
+    const n = normalizePathForCompare(v, platform);
+    if (!n) return;
+    candidates.add(n);
+    if (platform === 'darwin') {
+      if (n.startsWith('/private/var/')) candidates.add(n.slice('/private'.length));
+      else if (n.startsWith('/var/')) candidates.add(`/private${n}`);
+    }
+  };
+  pushNorm(targetPath);
+  const realTarget = realpathSyncFn(targetPath);
+  if (realTarget) pushNorm(realTarget);
+
+  for (const c of candidates) {
+    const root = normalizePathForCompare(pathApi.parse(c).root, platform);
+    if (c === root) return true;
+  }
+
+  const homeCandidates = new Set();
+  const pushHome = (v) => {
+    const n = normalizePathForCompare(v, platform);
+    if (!n) return;
+    homeCandidates.add(n);
+    if (platform === 'darwin') {
+      if (n.startsWith('/private/var/')) homeCandidates.add(n.slice('/private'.length));
+      else if (n.startsWith('/var/')) homeCandidates.add(`/private${n}`);
+    }
+  };
+  pushHome(home);
+  const realHome = realpathSyncFn(home);
+  if (realHome) pushHome(realHome);
+
+  for (const c of candidates) {
+    if (homeCandidates.has(c)) return true;
+  }
+  return false;
+}
+
+/**
+ * 将 `git init` 失败分类为固定脱敏中文提示（绝不泄露 stderr / err.message / 宿主机路径）。
+ */
+function formatSafeGitInitError(err) {
+  if (err?.code === 'WORKSPACE_NOT_TRUSTED') {
+    return '该工作区尚未信任，已跳过初始化 Git 仓库。';
+  }
+  const cls = classifyGitInitError(err);
+  if (cls.code === 'git-missing') return cls.error;
+  if (cls.code === 'no-disk-access') return cls.error;
+  if (cls.code === 'git-init-timeout') return cls.error;
+  return '初始化 Git 仓库失败，请稍后在侧栏重试。';
+}
+
+async function lstatWithinLocal(targetPath, timeoutMs = 2000) {
+  let timer;
+  const timedOutToken = Symbol('lstat-timed-out');
+  const pending = Promise.resolve().then(() => lstatAsync(targetPath));
+  pending.catch(() => {});
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(timedOutToken), timeoutMs);
+  });
+  try {
+    const result = await Promise.race([
+      pending.then((stat) => ({ stat }), (error) => ({ error })),
+      timeoutPromise,
+    ]);
+    if (result === timedOutToken) return { timedOut: true };
+    return result;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function readdirWithin(dir, timeoutMs = 3000) {
@@ -1590,24 +1728,94 @@ async function readdirWithin(dir, timeoutMs = 3000) {
 }
 
 /**
- * r329c: 只读探测目标工作区目录状态（新建/空目录默认勾选初始化 Git；已有非空或已在 Git 仓库内默认不勾选）。
- * 采用 statWithin 与限时 readdir，防止失效网络挂载盘阻塞事件循环。
+ * 向上查找不存在路径的最近存在祖先目录，用于判定新建子目录是否已处于父级 Git 仓库内。
+ */
+async function findNearestExistingAncestorDir(cleanPath, { maxDepth = 64, timeoutMs = 2000 } = {}) {
+  let cur = dirname(cleanPath);
+  for (let depth = 0; depth < maxDepth; depth += 1) {
+    if (!cur || cur === cleanPath) break;
+    const st = await statWithin(cur, { timeoutMs });
+    if (st.timedOut) return { timedOut: true };
+    if (st.stat) {
+      if (st.stat.isDirectory()) return { dir: cur };
+      return { notDir: true };
+    }
+    if (st.error?.code !== 'ENOENT') {
+      return { error: st.error };
+    }
+    const parent = dirname(cur);
+    if (!parent || parent === cur) break;
+    cur = parent;
+  }
+  return { dir: null };
+}
+
+/**
+ * r329c: 只读探测目标工作区目录状态（仅限本机回环访问，拦截敏感配置目录，报错全脱敏）。
+ * 采用 statWithin / lstat / 限时 readdir 防失效挂载盘阻塞，并识别悬空软链与父级 Git 仓库祖先。
  */
 router.get('/projects/probe-dir', async (req, res) => {
   res.set('Cache-Control', 'no-store');
   try {
+    if (!isLocalReq(req)) {
+      return res.status(403).json({
+        code: 'LOCAL_ONLY',
+        error: '该功能仅限电脑本机操作，远程访问已拦截',
+      });
+    }
     const rawPath = typeof req.query?.path === 'string' ? req.query.path : '';
     const expanded = expandProjectInputPath(rawPath);
     if (!expanded.ok) {
       return res.status(400).json({ error: expanded.error });
     }
     const clean = expanded.clean;
+    if (await isRemoteSensitiveHomePath(clean)) {
+      return res.status(403).json({
+        code: 'SENSITIVE_DIR_FORBIDDEN',
+        error: '敏感配置与密钥目录禁止探测',
+      });
+    }
     const st = await statWithin(clean, { timeoutMs: 3000 });
     if (st.timedOut) {
       return res.status(504).json({ error: '探测目录超时，请稍后重试' });
     }
     if (st.error) {
       if (st.error.code === 'ENOENT') {
+        // 先判 lstat：识别悬空符号链接，拒绝将其误判为可新建的不存在目录
+        const lst = await lstatWithinLocal(clean, 2000);
+        if (lst.timedOut) {
+          return res.status(504).json({ error: '探测目录超时，请稍后重试' });
+        }
+        if (lst.stat?.isSymbolicLink()) {
+          return res.status(400).json({ error: '目标路径是失效的符号链接，无法作为工作区' });
+        }
+        // 向上探测最近存在的祖先目录，若已处于父级 Git 仓库内，则不再默认勾选初始化 Git
+        const anc = await findNearestExistingAncestorDir(clean);
+        if (anc.timedOut) {
+          return res.status(504).json({ error: '探测目录超时，请稍后重试' });
+        }
+        if (anc.notDir) {
+          return res.status(400).json({ error: '上级路径不是目录' });
+        }
+        if (anc.dir) {
+          if (await isRemoteSensitiveHomePath(anc.dir)) {
+            return res.status(403).json({
+              code: 'SENSITIVE_DIR_FORBIDDEN',
+              error: '敏感配置与密钥目录禁止探测',
+            });
+          }
+          const parentGit = await probeGitState(anc.dir);
+          const inParentRepo = parentGit.gitState === 'ok' || parentGit.gitState === 'repoNoCommit';
+          if (inParentRepo) {
+            return res.json({
+              exists: false,
+              isEmpty: true,
+              isGitRepo: true,
+              gitState: parentGit.gitState,
+              defaultInitGit: false,
+            });
+          }
+        }
         return res.json({
           exists: false,
           isEmpty: true,
@@ -1618,8 +1826,10 @@ router.get('/projects/probe-dir', async (req, res) => {
       if (st.error.code === 'ENOTDIR') {
         return res.status(400).json({ error: '路径不是目录' });
       }
-      const status = st.error.code === 'EACCES' || st.error.code === 'EPERM' ? 403 : 400;
-      return res.status(status).json({ error: st.error.message || '无法访问该路径' });
+      if (st.error.code === 'EACCES' || st.error.code === 'EPERM') {
+        return res.status(403).json({ error: '无权访问该目录' });
+      }
+      return res.status(400).json({ error: '无法访问该路径' });
     }
     if (!st.stat?.isDirectory()) {
       return res.status(400).json({ error: '路径不是目录' });
@@ -1630,8 +1840,10 @@ router.get('/projects/probe-dir', async (req, res) => {
       return res.status(504).json({ error: '读取目录内容超时，请稍后重试' });
     }
     if (rd.error) {
-      const status = rd.error.code === 'EACCES' || rd.error.code === 'EPERM' ? 403 : 500;
-      return res.status(status).json({ error: rd.error.message || '读取目录内容失败' });
+      if (rd.error.code === 'EACCES' || rd.error.code === 'EPERM') {
+        return res.status(403).json({ error: '无权读取该目录内容' });
+      }
+      return res.status(500).json({ error: '读取目录内容失败' });
     }
 
     const isEmpty = rd.entries.length === 0;
@@ -1645,8 +1857,8 @@ router.get('/projects/probe-dir', async (req, res) => {
       gitState: gitProbe.gitState,
       defaultInitGit,
     });
-  } catch (err) {
-    return res.status(500).json({ error: err.message });
+  } catch {
+    return res.status(500).json({ error: '探测目录失败' });
   }
 });
 
@@ -1674,8 +1886,7 @@ router.put('/settings', async (req, res) => {
     let addedPath = null;
     let noGitHead = false;
     let gitProbe = { gitState: 'ok' };
-    let gitInitialized = false;
-    let gitInitError = null;
+    let createdNewDir = false;
     if (addPath) {
       const expanded = expandProjectInputPath(addPath);
       if (!expanded.ok) {
@@ -1686,13 +1897,18 @@ router.put('/settings', async (req, res) => {
       // First call: tell the client (needsCreate) so it can ask the user. Second
       // call (createDir=true): actually create the real folder, then register.
       if (!existsSync(clean)) {
+        const lst = await lstatWithinLocal(clean, 2000);
+        if (lst.stat?.isSymbolicLink()) {
+          return res.status(400).json({ error: '目标路径是失效的符号链接，无法作为工作区' });
+        }
         if (!createDir) {
           return res.json({ needsCreate: true, addedPath: clean });
         }
         try {
           await mkdir(clean, { recursive: true });
-        } catch (err) {
-          return res.status(500).json({ error: '新建文件夹失败: ' + err.message });
+          createdNewDir = true;
+        } catch {
+          return res.status(500).json({ error: '新建文件夹失败，请检查目录权限或路径是否有效' });
         }
       }
       // r219:会话目录名按命令行的规则(真实路径、macOS 上 NFC、超长截断加校验码,projects 下已有只差大小写的目录时用它的
@@ -1707,21 +1923,6 @@ router.put('/settings', async (req, res) => {
       // A6:导入时探测 git 状态(三态见 classifyGitProbe),只作标记随响应返回,不阻断
       // 导入(链路里既有的 rev-parse 检测都在使用时:worktree/git/checkpoints)。
       gitProbe = await probeGitState(addedPath);
-      // r329c: 仅当显式勾选 _initGit 且确认不在任何 Git 仓库内（notRepo）时执行 `git init`；
-      // 已有仓库（ok / repoNoCommit）或探测异常（gitCheckFailed）绝不触碰。
-      if (initGit && gitProbe.gitState === 'notRepo') {
-        try {
-          await execFileP('git', ['init'], {
-            cwd: addedPath,
-            timeout: 8000,
-            windowsHide: true,
-          });
-          gitInitialized = true;
-          gitProbe = await probeGitState(addedPath);
-        } catch (err) {
-          gitInitError = String(err?.stderr || err?.message || 'git init 失败').trim().slice(0, 200);
-        }
-      }
       // 兼容旧前端 bundle(打包版前端与服务端可能不同版):noGitHead 语义不变。
       noGitHead = gitProbe.gitState !== 'ok';
       const projectDir = join(PROJECTS_DIR, addedHash);
@@ -1804,12 +2005,54 @@ router.put('/settings', async (req, res) => {
             addedPath,
             noGitHead,
             ...gitProbe,
-            ...(gitInitialized ? { gitInitialized: true } : {}),
-            ...(gitInitError ? { gitInitError } : {}),
           } : {}),
         },
       };
     });
+
+    // r329c: 必须在 settings.json 写盘成功之后再执行 _initGit，严禁直接调 execFileP('git', ...)：
+    // - 按真实路径硬拒绝文件系统根、用户家目录与四大敏感目录子树；
+    // - 本次新建空目录走 launch-gate 专用出口 gitInitNewEmptyDir（强校验非软链、确为空目录、noLazyFetchEnv、GIT_CEILING_DIRECTORIES）；
+    // - 已有目录先过 workspaceTrustGate 信任门禁再走 gitIn；
+    // - 初始化失败时仅安全清理本次新建的半残 .git，绝不误删已有仓库，且错误文案全脱敏。
+    if (writeRes.status === 200 && addedHash && addedPath && initGit && gitProbe.gitState === 'notRepo') {
+      let gitInitialized = false;
+      let gitInitError = null;
+      const forbidden = isForbiddenGitInitDir(addedPath) || (await isRemoteSensitiveHomePath(addedPath));
+      if (forbidden) {
+        gitInitError = '该目录为系统根目录、家目录或敏感配置目录，已跳过初始化 Git 仓库。';
+      } else {
+        const dotGitPath = join(addedPath, '.git');
+        const hadDotGitBefore = existsSync(dotGitPath);
+        try {
+          if (createdNewDir) {
+            await gitInitNewEmptyDir(addedPath, { timeout: 8000 });
+          } else {
+            const trustDeny = await workspaceTrustGate(addedPath);
+            if (trustDeny) {
+              throw Object.assign(new Error('workspace not trusted'), { code: 'WORKSPACE_NOT_TRUSTED' });
+            }
+            await gitIn(addedPath, ['init'], { timeout: 8000 });
+          }
+          gitInitialized = true;
+          gitProbe = await probeGitState(addedPath);
+          noGitHead = gitProbe.gitState !== 'ok';
+        } catch (err) {
+          if (!hadDotGitBefore && existsSync(dotGitPath)) {
+            await rmAsync(dotGitPath, { recursive: true, force: true }).catch(() => {});
+          }
+          gitInitError = formatSafeGitInitError(err);
+        }
+      }
+      writeRes.body = {
+        ...writeRes.body,
+        noGitHead,
+        ...gitProbe,
+        ...(gitInitialized ? { gitInitialized: true } : {}),
+        ...(gitInitError ? { gitInitError } : {}),
+      };
+    }
+
     res.status(writeRes.status).json(writeRes.body);
   } catch (err) {
     if (err?.status === 409 && (err?.code === 'CONFIG_CORRUPT' || err?.code === 'CONFIG_UNREADABLE')) {

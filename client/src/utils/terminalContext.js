@@ -1,23 +1,46 @@
-// r329c: 内置终端输出清洗、凭据脱敏、缓冲区提取与对话上下文格式化（纯函数，无 DOM/React 依赖）。
-import { wrapSafeCodeBlock } from './diffAnnotations.js';
+// r329c: 内置终端输出清洗、凭据脱敏、缓冲区提取、对话上下文格式化与注入目标路由（纯函数，无 DOM/React 依赖）。
+import { wrapSafeCodeBlock, resolveComposerTargetKey } from './diffAnnotations.js';
+import { queueKeyFor, HOME_DRAFT_KEY } from './steerQueue.js';
 
 export const DEFAULT_TERMINAL_MAX_LINES = 80;
 export const DEFAULT_TERMINAL_MAX_CHARS = 12000;
+export const DEFAULT_TERMINAL_MAX_LINE_CHARS = DEFAULT_TERMINAL_MAX_CHARS * 2;
 export const TERMINAL_TRUNCATE_NOTICE = '...(仅保留末尾输出)...';
 
 const SK_ANT_RE = /\bsk-ant-[A-Za-z0-9_-]{12,}/g;
 const SK_GENERIC_RE = /\bsk-[A-Za-z0-9_-]{16,}/g;
 const GH_TOKEN_RE = /\bgh[pousr]_[A-Za-z0-9]{16,}/g;
+const GITHUB_PAT_RE = /\bgithub_pat_[A-Za-z0-9_]{20,}/g;
 const GOOGLE_API_KEY_RE = /\bAIza[0-9A-Za-z_-]{20,}/g;
+const AWS_ACCESS_KEY_RE = /\bAKIA[0-9A-Z]{16}\b/g;
 const BEARER_RE = /\b(Bearer[ \t]+)([A-Za-z0-9._~+/=-]{6,})/gi;
-// scheme://user:pass@ —— scheme / user / pass 字符集与分隔符互斥且有上界，严格 O(n) 无 ReDoS。
-const URL_CRED_RE = /\b([a-z][a-z0-9+.-]{1,15}:\/\/)([^\s/@:?#]{1,128}):([^\s/@?#]{1,256})@/gi;
-// 环境变量赋值先匹配有限长度标识符，再由白名单后缀判定，避免多分支共享前缀回溯。
+const BASIC_AUTH_RE = /\b((?:Proxy-)?Authorization[ \t]*:[ \t]*Basic[ \t]+)([A-Za-z0-9+/=]{6,})/gi;
+// scheme://user:pass@ —— 字符集与分隔符互斥且有上界（支持最长 2048 字符 JWT 凭据），严格 O(n) 无 ReDoS。
+const URL_CRED_RE = /\b([a-z][a-z0-9+.-]{1,15}:\/\/)([^\s/@:?#]{1,256}):([^\s/@?#]{1,2048})@/gi;
+// 环境变量赋值先匹配有限长度标识符，再由敏感键名正则判定，避免多分支共享前缀回溯。
 const ENV_ASSIGN_RE = /\b([A-Za-z_][A-Za-z0-9_]{0,63})([ \t]*=[ \t]*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s"'`<>|;&]+))/g;
-const SECRET_ENV_NAME_RE = /^(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|DEEPSEEK_API_KEY|AWS_SECRET_ACCESS_KEY|PASSWORD)$|(?:_API_KEY|_SECRET_ACCESS_KEY|_SECRET_KEY|_ACCESS_TOKEN|_AUTH_TOKEN|_PASSWORD)$/i;
+// 对齐服务端 SENSITIVE_ENV_KEY_RE：覆写独立名与 *_ 后缀（API_KEY/AUTH_TOKEN/ACCESS_TOKEN/SECRET/PASSWORD/TOKEN）。
+const SECRET_ENV_NAME_RE = /^(?:[A-Z0-9_]*_)?(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET_ACCESS_KEY|SECRET_KEY|SECRET|PASSWORD|TOKEN)$/i;
 
 /**
- * 线性 O(n) 剥离 ANSI 转义序列（CSI / OSC / DCS / 单字节 ESC）与不可见控制字符。
+ * 扫描字符串终止型控制负载（OSC / DCS / SOS / PM / APC）：
+ * 遇 BEL(0x07)、8-bit ST(0x9c)、7-bit ST(ESC \) 消耗终止符并停止；
+ * 若畸形未闭合则遇换行（\n / \r）安全停止，绝不吞掉后续有效输出行。
+ */
+function skipStringPayload(s, startIdx, len) {
+  let i = startIdx;
+  while (i < len) {
+    const c = s.charCodeAt(i);
+    if (c === 0x07 || c === 0x9c) return i + 1;
+    if (c === 0x1b && i + 1 < len && s.charCodeAt(i + 1) === 0x5c) return i + 2;
+    if (c === 0x0a || c === 0x0d) return i;
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * 线性 O(n) 剥离 ANSI 转义序列（7-bit 与 8-bit C1：CSI / OSC / DCS / SOS / PM / APC / ESC）与不可见控制字符。
  * 保留 `\n`、`\t`，并将 `\r\n` 与孤立 `\r` 统一归一化为 `\n`。
  */
 export function stripTerminalAnsi(text) {
@@ -45,7 +68,7 @@ export function stripTerminalAnsi(text) {
       continue;
     }
 
-    // ESC (0x1b) 序列
+    // 7-bit ESC (0x1b) 序列
     if (code === 0x1b) {
       flush(i);
       if (i + 1 >= len) {
@@ -69,38 +92,9 @@ export function stripTerminalAnsi(text) {
           }
           break;
         }
-      } else if (next === 0x5d) {
-        // OSC: ESC ] ... (BEL | ST)，若异常未闭合遇到换行即止，避免吞掉后续有效行
-        i += 2;
-        while (i < len) {
-          const c = s.charCodeAt(i);
-          if (c === 0x07) {
-            i += 1;
-            break;
-          }
-          if (c === 0x1b && i + 1 < len && s.charCodeAt(i + 1) === 0x5c) {
-            i += 2;
-            break;
-          }
-          if (c === 0x0a || c === 0x0d) break;
-          i += 1;
-        }
-      } else if (next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
-        // DCS / SOS / PM / APC: ESC (P|X|^|_) ... ST
-        i += 2;
-        while (i < len) {
-          const c = s.charCodeAt(i);
-          if (c === 0x07) {
-            i += 1;
-            break;
-          }
-          if (c === 0x1b && i + 1 < len && s.charCodeAt(i + 1) === 0x5c) {
-            i += 2;
-            break;
-          }
-          if (c === 0x0a || c === 0x0d) break;
-          i += 1;
-        }
+      } else if (next === 0x5d || next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
+        // OSC (]) / DCS (P) / SOS (X) / PM (^) / APC (_): 直到 BEL / 8-bit ST (0x9c) / 7-bit ST (ESC \)
+        i = skipStringPayload(s, i + 2, len);
       } else if (next >= 0x20 && next <= 0x2f) {
         // 字符集选择等中间字节序列，例如 ESC ( B
         i += 2;
@@ -116,7 +110,7 @@ export function stripTerminalAnsi(text) {
       continue;
     }
 
-    // 8-bit C1 CSI (0x9b) / OSC (0x9d)
+    // 8-bit C1 CSI (0x9b)
     if (code === 0x9b) {
       flush(i);
       i += 1;
@@ -135,22 +129,11 @@ export function stripTerminalAnsi(text) {
       segStart = i;
       continue;
     }
-    if (code === 0x9d) {
+
+    // 8-bit C1 字符串型控制序列：DCS(0x90) / SOS(0x98) / OSC(0x9d) / PM(0x9e) / APC(0x9f)
+    if (code === 0x90 || code === 0x98 || code === 0x9d || code === 0x9e || code === 0x9f) {
       flush(i);
-      i += 1;
-      while (i < len) {
-        const c = s.charCodeAt(i);
-        if (c === 0x07 || c === 0x9c) {
-          i += 1;
-          break;
-        }
-        if (c === 0x1b && i + 1 < len && s.charCodeAt(i + 1) === 0x5c) {
-          i += 2;
-          break;
-        }
-        if (c === 0x0a || c === 0x0d) break;
-        i += 1;
-      }
+      i = skipStringPayload(s, i + 1, len);
       segStart = i;
       continue;
     }
@@ -176,7 +159,7 @@ export function stripTerminalAnsi(text) {
 }
 
 /**
- * 对终端输出中的常见凭据、密钥与 URL 账密执行线性无 ReDoS 脱敏，统一替换为 `[REDACTED]`。
+ * 对终端输出中的常见凭据、密钥、授权头与 URL 账密执行线性无 ReDoS 脱敏，统一替换为 `[REDACTED]`。
  */
 export function redactTerminalSecrets(text) {
   let out = String(text ?? '');
@@ -185,9 +168,12 @@ export function redactTerminalSecrets(text) {
   out = out.replace(URL_CRED_RE, '$1[REDACTED]@');
   out = out.replace(SK_ANT_RE, '[REDACTED]');
   out = out.replace(SK_GENERIC_RE, '[REDACTED]');
+  out = out.replace(GITHUB_PAT_RE, '[REDACTED]');
   out = out.replace(GH_TOKEN_RE, '[REDACTED]');
   out = out.replace(GOOGLE_API_KEY_RE, '[REDACTED]');
+  out = out.replace(AWS_ACCESS_KEY_RE, '[REDACTED]');
   out = out.replace(BEARER_RE, '$1[REDACTED]');
+  out = out.replace(BASIC_AUTH_RE, '$1[REDACTED]');
   out = out.replace(ENV_ASSIGN_RE, (full, key, eq, dq, sq, bare) => {
     if (!SECRET_ENV_NAME_RE.test(key)) return full;
     if (dq !== undefined) {
@@ -214,13 +200,20 @@ function readBufferLineText(line, trimRight) {
  * 从 xterm `term.buffer.active` 读取最近有效非空输出行：
  * - 忽略尾部全空行；
  * - 兼容 `line.isWrapped` 自动折行拼接，还原完整逻辑行；
+ * - 对超长单逻辑行实施 `maxLineChars` 字符采集上限（仅保留尾部），防止巨型折行拖慢主线程；
  * - 按逻辑行上限 `maxLines`（默认 80）从末尾截取。
  */
-export function extractTerminalLines(buffer, { maxLines = DEFAULT_TERMINAL_MAX_LINES } = {}) {
+export function extractTerminalLines(buffer, {
+  maxLines = DEFAULT_TERMINAL_MAX_LINES,
+  maxLineChars = DEFAULT_TERMINAL_MAX_LINE_CHARS,
+} = {}) {
   if (!buffer || typeof buffer.getLine !== 'function') return [];
   const total = Number.isInteger(buffer.length) && buffer.length > 0 ? buffer.length : 0;
   if (total === 0) return [];
   const limit = Number.isInteger(maxLines) && maxLines > 0 ? maxLines : DEFAULT_TERMINAL_MAX_LINES;
+  const lineCharCap = Number.isInteger(maxLineChars) && maxLineChars > 0
+    ? maxLineChars
+    : DEFAULT_TERMINAL_MAX_LINE_CHARS;
 
   // 跳过缓冲区尾部全空行
   let endIdx = total - 1;
@@ -243,17 +236,25 @@ export function extractTerminalLines(buffer, { maxLines = DEFAULT_TERMINAL_MAX_L
       blockStart -= 1;
     }
 
-    let joined = '';
-    for (let k = blockStart; k <= blockEnd; k += 1) {
-      const segLine = buffer.getLine(k);
-      joined += readBufferLineText(segLine, k === blockEnd);
+    // 从逻辑行尾向前收集物理行，达到 lineCharCap 上限即停，防止超长折行无界拼接
+    const segs = [];
+    let accChars = 0;
+    for (let k = blockEnd; k >= blockStart; k -= 1) {
+      const segText = readBufferLineText(buffer.getLine(k), k === blockEnd);
+      if (accChars + segText.length > lineCharCap) {
+        const remain = lineCharCap - accChars;
+        if (remain > 0) segs.push(segText.slice(-remain));
+        break;
+      }
+      segs.push(segText);
+      accChars += segText.length;
     }
-    collected.push(joined.replace(/[ \t]+$/, ''));
+    segs.reverse();
+    collected.push(segs.join('').replace(/[ \t]+$/, ''));
     y = blockStart - 1;
   }
 
   collected.reverse();
-  // 去掉首尾多余的纯空行，保留中间空行以维持输出段落结构
   while (collected.length > 0 && collected[0].trim().length === 0) collected.shift();
   while (collected.length > 0 && collected[collected.length - 1].trim().length === 0) collected.pop();
   return collected;
@@ -331,7 +332,7 @@ export function extractTerminalContext({
 }
 
 function sanitizeHeaderMeta(val) {
-  return String(val ?? '').replace(/[\r\n]+/g, ' ').trim();
+  return stripTerminalAnsi(val).replace(/[\r\n\t]+/g, ' ').trim();
 }
 
 /**
@@ -355,4 +356,104 @@ export function formatTerminalContextForPrompt({
   if (dir) metaParts.push(`(${dir})`);
 
   return `${metaParts.join(' ')}\n${wrapSafeCodeBlock(body, 'text')}`;
+}
+
+function normalizeProjectPathForMatch(p) {
+  return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function sameProjectIdentity(a, b) {
+  if (!a || !b) return false;
+  if (a.hash && b.hash && a.hash === b.hash) return true;
+  if (a.path && b.path) {
+    const na = normalizeProjectPathForMatch(a.path);
+    const nb = normalizeProjectPathForMatch(b.path);
+    if (na && nb && na === nb) return true;
+  }
+  return false;
+}
+
+/**
+ * 解析内置终端输出注入聊天框的唯一 targetKey：
+ * - 未锁定面板时：优先精准路由到当前聚焦窗格 `paneSessions[activeTabIndex]`（同时支持已有会话与新建草稿会话）；
+ *   若当前聚焦为空白首页槽，定向写入 `HOME_DRAFT_KEY`，绝不静默回落错填到非聚焦的 `selectedSession` 窗格；
+ * - 已锁定面板时：仅允许写入属于锁定项目的已开窗格（支持真实会话与草稿会话）或锁定项目对应的空白首页，
+ *   若锁定项目未在主区打开则拒绝注入并由 UI 内联提示。
+ */
+export function resolveTerminalComposerTarget({
+  isLocked = false,
+  lockedProjectHash = '',
+  lockedProjectPath = '',
+  effectiveSession = null,
+  paneSessions = [],
+  paneCount = null,
+  activeTabIndex = 0,
+  selectedSession = null,
+  selectedProject = null,
+} = {}) {
+  const panes = Array.isArray(paneSessions) ? paneSessions : [];
+  const safeCount = Number.isInteger(paneCount) && paneCount > 0
+    ? paneCount
+    : Math.max(panes.length, 1);
+  const openPanes = Array.from({ length: safeCount }, (_, i) => panes[i] || null);
+  const safeIdx = Number.isInteger(activeTabIndex) && activeTabIndex >= 0 && activeTabIndex < openPanes.length
+    ? activeTabIndex
+    : 0;
+  const focusedPane = openPanes[safeIdx] || null;
+
+  if (!isLocked) {
+    if (focusedPane) {
+      return {
+        matched: true,
+        targetKey: queueKeyFor(focusedPane),
+        reason: focusedPane.sessionId ? 'focused-pane' : 'focused-draft-pane',
+      };
+    }
+    // 聚焦为空槽（首页槽）：定向写入 HOME_DRAFT_KEY，严禁回落写入非聚焦的 selectedSession
+    return {
+      matched: true,
+      targetKey: HOME_DRAFT_KEY,
+      reason: 'home-draft',
+    };
+  }
+
+  const lockedRef = (lockedProjectHash || lockedProjectPath)
+    ? { hash: lockedProjectHash || '', path: lockedProjectPath || '' }
+    : null;
+
+  // 已锁定面板：优先匹配聚焦窗格（需属于锁定项目），再匹配同项目已开窗格
+  if (focusedPane && (!lockedRef || sameProjectIdentity({ hash: focusedPane.projectHash, path: focusedPane.projectPath }, lockedRef))) {
+    return {
+      matched: true,
+      targetKey: queueKeyFor(focusedPane),
+      reason: focusedPane.sessionId ? 'locked-focused-pane' : 'locked-focused-draft-pane',
+    };
+  }
+
+  if (effectiveSession?.sessionId) {
+    const bySession = resolveComposerTargetKey({
+      sessionId: effectiveSession.sessionId,
+      paneSessions: openPanes,
+      paneCount: safeCount,
+      activeTabIndex: safeIdx,
+      selectedSession,
+    });
+    if (bySession.matched && bySession.targetKey) return bySession;
+  }
+
+  if (lockedRef) {
+    const matchedPane = openPanes.find((p) => p && sameProjectIdentity({ hash: p.projectHash, path: p.projectPath }, lockedRef));
+    if (matchedPane) {
+      return {
+        matched: true,
+        targetKey: queueKeyFor(matchedPane),
+        reason: matchedPane.sessionId ? 'locked-open-pane' : 'locked-open-draft-pane',
+      };
+    }
+    if (!focusedPane && selectedProject && sameProjectIdentity({ hash: selectedProject.hash, path: selectedProject.path }, lockedRef)) {
+      return { matched: true, targetKey: HOME_DRAFT_KEY, reason: 'locked-home-draft' };
+    }
+  }
+
+  return { matched: false, targetKey: null, reason: 'session-not-open' };
 }

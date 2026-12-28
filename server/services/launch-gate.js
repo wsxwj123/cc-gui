@@ -155,3 +155,31 @@ export async function gitGlobalConfigGet(key, { env = process.env, timeoutMs = 5
     throw e;
   }
 }
+
+/**
+ * r329c: 仅针对本次新建的全新空目录执行 `git init` 的受控专用出口。
+ * 强校验：目标必须存在、非符号链接、是目录、严格为空目录且非文件系统根；
+ * 子进程使用 noLazyFetchEnv 与 GIT_CEILING_DIRECTORIES（截断父目录查找），并经参数数组 `['-C', real, 'init']` 执行。
+ */
+export async function gitInitNewEmptyDir(dir, { timeout = 8000, env = process.env } = {}) {
+  if (typeof dir !== 'string' || !dir.trim()) {
+    throw Object.assign(new Error('目标路径无效'), { code: 'EINVAL' });
+  }
+  const lst = fs.lstatSync(dir);
+  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+    throw Object.assign(new Error('目标路径不是普通目录'), { code: 'ENOTDIR' });
+  }
+  const entries = fs.readdirSync(dir);
+  if (entries.length !== 0) {
+    throw Object.assign(new Error('目标目录非空，拒绝通过空目录专用通道初始化'), { code: 'ENOTEMPTY' });
+  }
+  const real = fs.realpathSync.native(dir);
+  if (path.parse(real).root === real) {
+    throw Object.assign(new Error('禁止在文件系统根目录初始化仓库'), { code: 'EPERM' });
+  }
+  const childEnv = {
+    ...noLazyFetchEnv(env),
+    GIT_CEILING_DIRECTORIES: path.dirname(real),
+  };
+  return execFileP('git', ['-C', real, 'init'], { timeout, windowsHide: true, env: childEnv });
+}
