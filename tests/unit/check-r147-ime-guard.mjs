@@ -141,6 +141,7 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/OnboardingWizard.jsx', what: '首启向导步骤 2 模型名输入框(r327)', anchor: 'data-testid="onboarding-model-input"', action: 'handleSaveProvider()' },
   { file: 'client/src/App.jsx', what: '新建会话首页可选 Worktree 名称输入框(r333)', anchor: 'data-testid="home-worktree-name-input"', action: 'submit()' },
   { file: 'client/src/components/WorktreeSessionPopover.jsx', what: 'Worktree 顶栏收尾弹层本地提交说明输入框(r333)', anchor: 'data-testid="wt-session-commit-input"', action: 'submitCommit()' },
+  { file: 'client/src/components/InlineCommentLayer.jsx', what: '文件与产物统一 1A 行内评论输入框(r329b)', anchor: 'data-testid="inline-comment-input"', action: 'submitAdd()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
@@ -164,6 +165,7 @@ const K5_LISTENERS = [
   { file: 'client/src/components/ModelPickModal.jsx', what: '模型勾选弹窗(~:44)', anchor: 'const onKey = (e) =>', action: "setQuery('')" },
   { file: 'client/src/components/DiffViewer.jsx', what: 'Diff 行内批注编辑器 Esc 取消(r329)', anchor: 'const onEsc = (e) =>', action: 'setSelection(null)' },
   { file: 'client/src/components/OnboardingWizard.jsx', what: '首启开箱向导 Esc 关闭(r327)', anchor: 'const onEsc = (e) =>', action: 'closeRef.current?.()' },
+  { file: 'client/src/components/InlineCommentLayer.jsx', what: '文件与产物行内评论框 Esc 取消(r329b)', within: 'function InlineCommentComposer(', anchor: 'const onEsc = (e) =>', action: 'onCancelRef.current?.()' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
 for (const site of K5_LISTENERS) {

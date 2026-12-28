@@ -11,6 +11,13 @@ import { copyButtonKind, pickCopySource, canCopyImageBitmap, copyImageBitmap, CO
 import { officeMediaKind } from '../utils/officeMedia.js';
 import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
+import { normalizeDisplayPath } from '../utils/inlineComments.js';
+import {
+  useInlineComments,
+  InlineCommentSummaryBar,
+  CommentableCodeLines,
+  SelectionCommentZone,
+} from './InlineCommentLayer.jsx';
 
 const OfficeMediaPreview = lazy(() => import('./OfficeMediaPreview.jsx'));
 
@@ -174,11 +181,26 @@ export function FileExplorerPanel() {
     ? (effectiveProject?.path || '')
     : (activeSession?.projectPath || selectedProject?.path || '');
 
+  // r329b: 行内评论严禁在锁定无历史会话工作区时回退至其他项目的 activeSession，杜绝跨项目串库与错填。
+  const commentSession = isLocked ? effectiveSession : activeSession;
+  const commentSessionId = commentSession?.sessionId || null;
+  const lockedProjectPath = isLocked ? (effectiveProject?.path || '') : '';
+  const lockedProjectHash = isLocked ? (effectiveProject?.hash || '') : '';
+  const inlineComments = useInlineComments({
+    scope: 'file',
+    sessionId: commentSessionId,
+    activeSession: commentSession,
+    isLocked,
+    lockedProjectPath,
+    lockedProjectHash,
+  });
+
   // Map<absPath, { entries, loading, error }> — cached so re-expand is instant.
   const [dirs, setDirs] = useState({});
   const [expanded, setExpanded] = useState(() => new Set([rootPath].filter(Boolean)));
   const [selectedFile, setSelectedFile] = useState(null);
   const [preview, setPreview] = useState(null); // { path, content, size, binary, truncated, loading, error }
+  const [previewEditing, setPreviewEditing] = useState(false);
   // Top tree pane height (px). Bottom preview takes the remainder. Dragable
   // splitter sits between them. Persists across sessions.
   const [treeHeight, onSplitDrag] = useResizable({
@@ -548,6 +570,17 @@ export function FileExplorerPanel() {
 
   return (
     <div className="flex flex-col h-full min-w-0 max-w-full overflow-x-hidden">
+      {/* r329b: 攒批汇总栏提升至面板顶层（编辑态隐藏），关闭预览或加载中仍可查看/回填/清空 */}
+      {!previewEditing && (
+        <InlineCommentSummaryBar
+          comments={inlineComments.comments}
+          onFillAll={inlineComments.fillAllComments}
+          onClearAll={inlineComments.clearComments}
+          onDeleteComment={inlineComments.deleteComment}
+          filledFlash={inlineComments.filledFlash}
+          fillWarning={inlineComments.fillWarning}
+        />
+      )}
       {/* Tree pane (height controlled by splitter) */}
       {/* onContextMenu preventDefault:右键点遮罩空白关掉自家菜单后,同手势的 contextmenu 会透到
           遮罩下方元素——落在树区若不压,会弹出系统原生右键菜单("关自家菜单却弹系统菜单"很突兀)。
@@ -691,11 +724,14 @@ export function FileExplorerPanel() {
           <div className="flex-1 min-h-[80px] min-w-0 max-w-full flex flex-col bg-canvas-sunken/40 overflow-hidden">
             <PreviewBody
               preview={preview}
+              rootPath={rootPath}
               sessionId={previewSessionId}
               projectHash={previewProjectHash}
+              inlineComments={inlineComments}
+              onEditingChange={setPreviewEditing}
               onAddToContext={addPathToContext}
               onDelete={deletePath}
-              onClose={() => setPreview(null)}
+              onClose={() => { setPreviewEditing(false); setPreview(null); }}
             />
           </div>
         </>
@@ -791,7 +827,7 @@ function TreeNode({ path, name, depth, isDir, isRoot, parentPath, expanded, dirs
   );
 }
 
-function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToContext, onDelete, onClose }) {
+function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = null, inlineComments = null, onEditingChange = null, onAddToContext, onDelete, onClose }) {
   const e = ext(preview.name || '');
   const kind = preview.officeMediaKind || officeMediaKind(preview.name || preview.path);
   const isImage = IMAGE_EXT.has(e);
@@ -829,6 +865,14 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
     setSavedValue(c);
     setSaveErr(null);
   }, [preview.path, preview.content]);
+
+  useEffect(() => {
+    onEditingChange?.(editing);
+  }, [editing, onEditingChange]);
+
+  useEffect(() => () => {
+    onEditingChange?.(false);
+  }, [onEditingChange]);
 
   const pushValue = useCallback((next) => {
     setHist((h) => {
@@ -1088,10 +1132,23 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
           </div>
         ) : isMarkdown ? (
           <div className="px-3 py-2">
-            {/* B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):文件预览是只读面。 */}
-            <GenuiActionProvider value={null}>
-              <MarkdownRenderer content={preview.content || ''} basePath={preview.path} />
-            </GenuiActionProvider>
+            <SelectionCommentZone
+              filePath={normalizeDisplayPath(preview.path, rootPath)}
+              displayName={preview.name}
+              sourceType="file"
+              targetId={preview.path}
+              sessionKey={inlineComments?.sessionKey || ''}
+              comments={inlineComments?.comments}
+              onAddComment={inlineComments?.addComment}
+              onDirectFill={inlineComments?.directFillComment}
+              onDeleteComment={inlineComments?.deleteComment}
+              fillWarning={inlineComments?.fillWarning}
+            >
+              {/* B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):文件预览是只读面。 */}
+              <GenuiActionProvider value={null}>
+                <MarkdownRenderer content={preview.content || ''} basePath={preview.path} />
+              </GenuiActionProvider>
+            </SelectionCommentZone>
           </div>
         ) : artifactLang ? (
           <div className="px-3 py-2">
@@ -1105,27 +1162,20 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
             />
           </div>
         ) : (
-          (() => {
-            // Both columns MUST derive from the SAME normalized line array.
-            // A CRLF file leaves a stray `\r` at each line end; the content
-            // <pre> renders those `\r` as extra visual breaks while the gutter
-            // (plain numbers) does not, so the columns drift and numbers land
-            // on the wrong rows. Splitting on /\r?\n/ and re-joining with \n
-            // keeps the two columns line-for-line identical.
-            const lines = (preview.content || '').split(/\r?\n/);
-            return (
-              <div className="flex text-[0.75rem] font-mono leading-5 min-w-0">
-                {/* Line-number gutter — fixed on the left while the code column
-                    scrolls horizontally (VS Code behaviour). */}
-                <pre className="px-2 py-2 text-right text-ink-ghost select-none border-r border-canvas-deep bg-canvas-warm/40 shrink-0">
-                  {lines.map((_, i) => i + 1).join('\n')}
-                </pre>
-                <pre className="px-3 py-2 text-ink whitespace-pre overflow-x-auto flex-1">
-                  {lines.join('\n')}
-                </pre>
-              </div>
-            );
-          })()
+          <CommentableCodeLines
+            code={preview.content || ''}
+            filePath={normalizeDisplayPath(preview.path, rootPath)}
+            displayName={preview.name}
+            sourceType="file"
+            targetId={preview.path}
+            sessionKey={inlineComments?.sessionKey || ''}
+            comments={inlineComments?.comments}
+            onAddComment={inlineComments?.addComment}
+            onDirectFill={inlineComments?.directFillComment}
+            onDeleteComment={inlineComments?.deleteComment}
+            fillWarning={inlineComments?.fillWarning}
+            variant="explorer"
+          />
         )}
       </div>
     </div>
