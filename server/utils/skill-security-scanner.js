@@ -565,7 +565,7 @@ function parsePngChunksStrict(buf) {
       if (len !== 0 || crc !== PNG_IEND_CRC) return null;
       seenIend = true;
     } else if (type === 'tEXt') {
-      if (!meta.push(data.toString('latin1').replace(/\x00/g, '\n'))) {
+      if (!meta.push(data.toString('utf8').replace(/\x00/g, '\n'))) {
         return { limitExceeded: true, reason: 'PNG tEXt 元数据体积超过 256 KiB 安全上限，拒绝静默截断' };
       }
     } else if (type === 'zTXt') {
@@ -588,18 +588,20 @@ function parsePngChunksStrict(buf) {
       if (totalInflatedBytes > MAX_MEDIA_INFLATE_TOTAL_BYTES) {
         return { limitExceeded: true, reason: 'PNG 压缩文本块累计解压体积超过 256 KiB 安全上限' };
       }
-      const entryText = `${data.subarray(0, nul).toString('latin1')}\n${inflated.toString('utf8')}`;
+      const entryText = `${data.subarray(0, nul).toString('utf8')}\n${inflated.toString('utf8')}`;
       if (!meta.push(entryText)) {
         return { limitExceeded: true, reason: 'PNG 元数据文本体积超过 256 KiB 安全上限，拒绝静默截断' };
       }
     } else if (type === 'iTXt') {
       const nul1 = data.indexOf(0x00);
       if (nul1 === -1 || nul1 + 3 > data.length) return null;
-      const keyword = data.subarray(0, nul1).toString('latin1');
+      const keyword = data.subarray(0, nul1).toString('utf8');
       const compFlag = data[nul1 + 1];
       const compMethod = data[nul1 + 2];
       const nul2 = data.indexOf(0x00, nul1 + 3);
       if (nul2 === -1) return null;
+      const languageTag = data.subarray(nul1 + 3, nul2).toString('utf8');
+      if (!/^[A-Za-z0-9-]{0,64}$/.test(languageTag)) return null;
       const nul3 = data.indexOf(0x00, nul2 + 1);
       if (nul3 === -1) return null;
       const translatedKeyword = data.subarray(nul2 + 1, nul3).toString('utf8');
@@ -630,7 +632,7 @@ function parsePngChunksStrict(buf) {
       } else {
         return null;
       }
-      const entryText = [keyword, translatedKeyword, bodyText].filter(Boolean).join('\n');
+      const entryText = [keyword, languageTag, translatedKeyword, bodyText].filter(Boolean).join('\n');
       if (!meta.push(entryText)) {
         return { limitExceeded: true, reason: 'PNG iTXt 元数据体积超过 256 KiB 安全上限，拒绝静默截断' };
       }
@@ -874,6 +876,38 @@ function parseBmpStrict(buf) {
   return { metaTexts: [] };
 }
 
+function isValidIcoDibEntry(slice) {
+  if (slice.length < 40) return false;
+  const biSize = slice.readUInt32LE(0);
+  const biWidth = slice.readInt32LE(4);
+  const biHeight = slice.readInt32LE(8);
+  const biPlanes = slice.readUInt16LE(12);
+  const biBitCount = slice.readUInt16LE(14);
+  const biCompression = slice.readUInt32LE(16);
+  const biClrUsed = slice.readUInt32LE(32);
+
+  if (biSize !== 40) return false;
+  if (biWidth < 1 || biWidth > 256) return false;
+  if (biHeight < 2 || biHeight > 512 || (biHeight % 2) !== 0) return false;
+  if (biPlanes !== 1 || !BMP_VALID_BPP.has(biBitCount) || biCompression !== 0) return false;
+
+  let paletteColors = 0;
+  if (biBitCount <= 8) {
+    const maxColors = 1 << biBitCount;
+    if (biClrUsed > maxColors) return false;
+    paletteColors = biClrUsed === 0 ? maxColors : biClrUsed;
+  } else {
+    if (biClrUsed > 256) return false;
+    paletteColors = biClrUsed;
+  }
+  const iconH = biHeight / 2;
+  const paletteBytes = paletteColors * 4;
+  const xorRowBytes = Math.ceil((biWidth * biBitCount) / 32) * 4;
+  const andRowBytes = Math.ceil(biWidth / 32) * 4;
+  const expected = 40 + paletteBytes + xorRowBytes * iconH + andRowBytes * iconH;
+  return expected === slice.length;
+}
+
 function parseIcoStrict(buf) {
   if (buf.length < 22) return null;
   if (!(buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00)) return null;
@@ -881,8 +915,7 @@ function parseIcoStrict(buf) {
   const dirEnd = 6 + count * 16;
   if (count < 1 || count > 64 || dirEnd > buf.length) return null;
 
-  let maxEnd = dirEnd;
-  const meta = createMediaMetaAccumulator();
+  const entries = [];
   for (let i = 0; i < count; i += 1) {
     const off = 6 + i * 16;
     const bytesInRes = buf.readUInt32LE(off + 8);
@@ -890,11 +923,21 @@ function parseIcoStrict(buf) {
     if (bytesInRes < 1 || imageOffset < dirEnd || imageOffset > buf.length - bytesInRes) {
       return null;
     }
-    const end = imageOffset + bytesInRes;
-    if (end > maxEnd) maxEnd = end;
-    // 若 ICO 条目内嵌 PNG，复用严格 PNG 块解析防压缩文本藏匿
-    const slice = buf.subarray(imageOffset, end);
-    if (slice.length >= 8 && slice[0] === 0x89 && slice[1] === 0x50 && slice[2] === 0x4e && slice[3] === 0x47) {
+    entries.push({ offset: imageOffset, length: bytesInRes });
+  }
+
+  // 按偏移升序校验连续无重叠、无空洞、无尾部附加数据
+  entries.sort((a, b) => a.offset - b.offset);
+  let cursor = dirEnd;
+  const meta = createMediaMetaAccumulator();
+  for (const e of entries) {
+    if (e.offset !== cursor) return null;
+    const end = e.offset + e.length;
+    const slice = buf.subarray(e.offset, end);
+    const isPng = slice.length >= 8
+      && slice[0] === 0x89 && slice[1] === 0x50 && slice[2] === 0x4e && slice[3] === 0x47
+      && slice[4] === 0x0d && slice[5] === 0x0a && slice[6] === 0x1a && slice[7] === 0x0a;
+    if (isPng) {
       const pngRes = parsePngChunksStrict(slice);
       if (!pngRes) return null;
       if (pngRes.limitExceeded) return pngRes;
@@ -903,10 +946,12 @@ function parseIcoStrict(buf) {
           return { limitExceeded: true, reason: 'ICO 内嵌 PNG 元数据体积超过 256 KiB 安全上限' };
         }
       }
+    } else if (!isValidIcoDibEntry(slice)) {
+      return null;
     }
+    cursor = end;
   }
-  // 禁止未声明的尾部附加字节（杜绝尾部 Polyglot）
-  if (maxEnd !== buf.length) return null;
+  if (cursor !== buf.length) return null;
   return { metaTexts: meta.texts };
 }
 
@@ -921,22 +966,47 @@ function parseSfntStrict(buf, isOtf) {
   const dirEnd = 12 + numTables * 16;
   if (numTables < 1 || numTables > 128 || dirEnd > buf.length) return null;
 
-  let maxEnd = dirEnd;
+  const tables = [];
   for (let i = 0; i < numTables; i += 1) {
     const off = 12 + i * 16;
+    for (let j = 0; j < 4; j += 1) {
+      const ch = buf[off + j];
+      if (ch < 0x20 || ch > 0x7e) return null;
+    }
     const tableOffset = buf.readUInt32BE(off + 8);
     const tableLength = buf.readUInt32BE(off + 12);
+    if (tableLength < 1 || (tableOffset % 4) !== 0) return null;
     if (tableOffset < dirEnd || tableOffset > buf.length - tableLength) return null;
-    const end = tableOffset + tableLength;
-    const padded = Math.min(buf.length, tableOffset + ((tableLength + 3) & ~3));
-    // 允许最多 3 字节 4 字节对齐补零，补零区必须全 0
-    for (let p = end; p < padded; p += 1) {
+    tables.push({ offset: tableOffset, length: tableLength });
+  }
+
+  tables.sort((a, b) => a.offset - b.offset);
+  let cursor = dirEnd;
+  // 首表前仅允许 <=3 字节 4B 对齐全 0 填充
+  if (tables[0].offset > cursor) {
+    const pad = tables[0].offset - cursor;
+    if (pad > 3) return null;
+    for (let p = cursor; p < tables[0].offset; p += 1) {
       if (buf[p] !== 0) return null;
     }
-    if (padded > maxEnd) maxEnd = padded;
+    cursor = tables[0].offset;
   }
-  // 禁止任何未声明尾部附加数据（杜绝 TTF/OTF 尾部 Polyglot）
-  if (maxEnd !== buf.length) return null;
+
+  for (let i = 0; i < tables.length; i += 1) {
+    const t = tables[i];
+    if (t.offset !== cursor) return null;
+    const end = t.offset + t.length;
+    const alignedEnd = t.offset + Math.ceil(t.length / 4) * 4;
+    const isLast = i === tables.length - 1;
+    const nextCursor = isLast && end === buf.length ? end : alignedEnd;
+    if (nextCursor > buf.length) return null;
+    for (let p = end; p < nextCursor; p += 1) {
+      if (buf[p] !== 0) return null;
+    }
+    cursor = nextCursor;
+  }
+
+  if (cursor !== buf.length) return null;
   return { metaTexts: [] };
 }
 
@@ -1032,7 +1102,7 @@ function inspectSafeMedia(buf, extLower, relPath = 'media') {
     };
   }
   if (printable.text.length > 0) {
-    scanTextContent(relPath, printable.text, 'doc', rawFindings);
+    scanTextContent(relPath, printable.text, 'doc', rawFindings, { skipLongLine: true });
   }
 
   // 对 metaTexts 与全文件可打印段重叠命中的同规则告警去重（保留上下文更完整的摘录，互不包含的独立载荷全部保留）
@@ -1411,7 +1481,7 @@ function fileKindOf(relPath, isMedia, isBinary) {
   return 'text';
 }
 
-function scanTextContent(relPath, rawText, contextKind, findings) {
+function scanTextContent(relPath, rawText, contextKind, findings, { skipLongLine = false } = {}) {
   const seenKeys = new Set(); // 去重同文件同规则同行
   const pushHit = (ruleId, opts) => {
     const key = `${ruleId}:${opts.line || 0}:${opts.column || 0}`;
@@ -1425,7 +1495,7 @@ function scanTextContent(relPath, rawText, contextKind, findings) {
   for (let idx = 0; idx < rawLines.length; idx += 1) {
     const lineStr = rawLines[idx];
     const lineNo = idx + 1;
-    if (lineStr.length > LONG_LINE_THRESHOLD) {
+    if (!skipLongLine && lineStr.length > LONG_LINE_THRESHOLD) {
       pushHit('struct-long-line', {
         line: lineNo,
         column: 1,

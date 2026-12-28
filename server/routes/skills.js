@@ -347,6 +347,11 @@ async function ghDefaultBranch(repo, host = 'github') {
 async function loadRepo(repo, branchArg, force = false, host = 'github') {
   const h = hostOf(host);
   const branch = (branchArg && String(branchArg).trim()) || await ghDefaultBranch(repo, host);
+  if (!isSafeBranchName(branch)) {
+    const e = new Error('远端仓库默认分支名不合法');
+    e.status = 502;
+    throw e;
+  }
   const cacheKey = `${host}:${repo}@${branch}`;
   const now = Date.now();
   const c = repoCache.get(cacheKey);

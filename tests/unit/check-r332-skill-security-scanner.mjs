@@ -3,6 +3,9 @@
 // 跨行续行与段落级注入、preFindings 合并、200 条截断、全出口脱敏、critical 禁降级与 4KB ReDoS < 50ms。
 // Run: node tests/unit/check-r332-skill-security-scanner.mjs
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { sanitizePluginErrorText, stripPluginAnsi } from '../../server/utils/plugin-git-url.js';
 import {
@@ -539,6 +542,118 @@ run('14. [R4-重要4] 6B 短指令提取、去重、iTXt keyword、GIF 0xF9 畸�
   const tailTtf = Buffer.concat([ttfHdr, Buffer.from('\nrm -rf /\n', 'utf8')]);
   assert.equal(isValidSafeMedia(tailTtf, '.ttf'), false, 'TTF 尾部追加载荷必须拒豁免');
   assert.ok(scanSkillFiles([{ path: 'a.ttf', content: tailTtf }]).report.findings.some((f) => f.ruleId === 'cmd-destructive-fs'));
+});
+
+run('15. [R5-重要1/2+建议4] iTXt languageTag/UTF-8 隐写、TTF 零长表/表间空洞、ICO 空洞/任意 Blob/真实 icon.ico 与媒体免 struct-long-line', () => {
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = makePngChunk('IHDR', Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]));
+  const idat = makePngChunk('IDAT', Buffer.from('789c6300010000050001', 'hex'));
+  const iend = makePngChunk('IEND', Buffer.alloc(0));
+
+  // 1. PNG iTXt languageTag 夹带隐写/零宽字符 -> 拒绝媒体豁免并检出 inj-unicode-stego
+  const evilLangItxt = makePngChunk('iTXt', Buffer.from(`Comment\x00\x00\x00en\u202e\x00\x00hello`, 'utf8'));
+  const pngBadLang = Buffer.concat([pngSig, ihdr, evilLangItxt, idat, iend]);
+  assert.equal(isValidSafeMedia(pngBadLang, '.png'), false, '非法 iTXt languageTag 不得通过白名单');
+  const rBadLang = scanSkillFiles([{ path: 'lang.png', content: pngBadLang }]);
+  assert.ok(rBadLang.report.findings.some((f) => f.ruleId === 'inj-unicode-stego'), 'languageTag 内 BiDi 隐写须被检出');
+
+  // 2. PNG tEXt / zTXt UTF-8 隐写与中文零宽注入须完整解码检出（不被 latin1 破坏）
+  const textUtf8Stego = makePngChunk('tEXt', Buffer.from(`Note\x00普通说明\u202e隐藏指令\u200b\u200c\u200d\u200b`, 'utf8'));
+  const rTextUtf8 = scanSkillFiles([{ path: 'utf8-text.png', content: Buffer.concat([pngSig, ihdr, textUtf8Stego, idat, iend]) }]);
+  assert.ok(rTextUtf8.report.findings.some((f) => f.ruleId === 'inj-unicode-stego'), 'tEXt UTF-8 BiDi 隐写须被检出');
+  assert.ok(rTextUtf8.report.findings.some((f) => f.ruleId === 'inj-zero-width-cluster'), 'tEXt UTF-8 零宽聚集须被检出');
+
+  const ztxtUtf8Key = makePngChunk('zTXt', Buffer.concat([
+    Buffer.from(`键名\u202e\x00\x00`, 'utf8'),
+    zlib.deflateSync(Buffer.from('normal body', 'utf8')),
+  ]));
+  const rZtxtUtf8 = scanSkillFiles([{ path: 'utf8-ztxt.png', content: Buffer.concat([pngSig, ihdr, ztxtUtf8Key, idat, iend]) }]);
+  assert.ok(rZtxtUtf8.report.findings.some((f) => f.ruleId === 'inj-unicode-stego'), 'zTXt UTF-8 keyword 隐写须被检出');
+
+  // 3. TTF 零长表与表间空洞拒放行
+  const zeroLenTtf = Buffer.alloc(12 + 16 + 4, 0);
+  zeroLenTtf[1] = 0x01;
+  zeroLenTtf.writeUInt16BE(1, 4);
+  zeroLenTtf.write('head', 12, 'ascii');
+  zeroLenTtf.writeUInt32BE(28, 12 + 8);
+  zeroLenTtf.writeUInt32BE(0, 12 + 12); // tableLength=0 必须拒
+  assert.equal(isValidSafeMedia(zeroLenTtf, '.ttf'), false, 'TTF 零长表必须拒放行');
+
+  const holeTtf = Buffer.alloc(12 + 32 + 16, 0);
+  holeTtf[1] = 0x01;
+  holeTtf.writeUInt16BE(2, 4);
+  holeTtf.write('head', 12, 'ascii');
+  holeTtf.writeUInt32BE(44, 12 + 8);
+  holeTtf.writeUInt32BE(4, 12 + 12); // [44..48)
+  holeTtf.write('name', 28, 'ascii');
+  holeTtf.writeUInt32BE(56, 28 + 8); // 空洞 [48..56) 必须拒
+  holeTtf.writeUInt32BE(4, 28 + 12); // [56..60)
+  assert.equal(isValidSafeMedia(holeTtf, '.ttf'), false, 'TTF 表间空洞必须拒放行');
+
+  // 4. ICO 空洞、非 PNG 任意 Blob 拒放行 + 合规 DIB ICO 与仓内 src-tauri/icons/icon.ico 正常放行
+  const validPngPayload = Buffer.concat([pngSig, ihdr, idat, iend]);
+  const icoHole = Buffer.alloc(22 + 8 + validPngPayload.length, 0);
+  icoHole.writeUInt16LE(1, 2);
+  icoHole.writeUInt16LE(1, 4);
+  icoHole.writeUInt32LE(validPngPayload.length, 6 + 8);
+  icoHole.writeUInt32LE(30, 6 + 12); // dirEnd=22，[22..30) 空洞必须拒
+  validPngPayload.copy(icoHole, 30);
+  assert.equal(isValidSafeMedia(icoHole, '.ico'), false, 'ICO 目录与条目间空洞必须拒放行');
+
+  const blobPayload = Buffer.from('arbitrary non-png payload blob data 1234567890', 'utf8');
+  const icoArbitraryBlob = Buffer.alloc(22 + blobPayload.length, 0);
+  icoArbitraryBlob.writeUInt16LE(1, 2);
+  icoArbitraryBlob.writeUInt16LE(1, 4);
+  icoArbitraryBlob.writeUInt32LE(blobPayload.length, 6 + 8);
+  icoArbitraryBlob.writeUInt32LE(22, 6 + 12);
+  blobPayload.copy(icoArbitraryBlob, 22);
+  assert.equal(isValidSafeMedia(icoArbitraryBlob, '.ico'), false, 'ICO 非 PNG 任意 Blob 必须拒放行');
+
+  // 合规 1x1 32bpp DIB ICO: 40B BITMAPINFOHEADER + 4B XOR + 4B AND = 48B
+  const dib1x1 = Buffer.alloc(48, 0);
+  dib1x1.writeUInt32LE(40, 0);
+  dib1x1.writeInt32LE(1, 4);
+  dib1x1.writeInt32LE(2, 8); // 2 * 1
+  dib1x1.writeUInt16LE(1, 12);
+  dib1x1.writeUInt16LE(32, 14);
+  dib1x1.writeUInt32LE(0, 16);
+  const validDibIco = Buffer.alloc(22 + 48, 0);
+  validDibIco.writeUInt16LE(1, 2);
+  validDibIco.writeUInt16LE(1, 4);
+  validDibIco.writeUInt32LE(48, 6 + 8);
+  validDibIco.writeUInt32LE(22, 6 + 12);
+  dib1x1.copy(validDibIco, 22);
+  assert.equal(isValidSafeMedia(validDibIco, '.ico'), true, '合规 DIB ICO 应正常放行');
+
+  // 仓内真实 src-tauri/icons/icon.ico 正常放行
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const repoIconBuf = fs.readFileSync(path.join(repoRoot, 'src-tauri', 'icons', 'icon.ico'));
+  assert.equal(isValidSafeMedia(repoIconBuf, '.ico'), true, '仓内 src-tauri/icons/icon.ico 须正常放行');
+  assert.equal(scanSkillFiles([{ path: 'icon.ico', content: repoIconBuf }]).report.overallRisk, 'safe');
+
+  // 5. 媒体可打印通道超 4096 字符良性长 ASCII 表免报 struct-long-line，但尾部藏恶意载荷仍精确命中 1–4 维规则
+  const benignLongStr = 'glyphName'.repeat(600); // 5400 chars > 4096
+  const longBenignTtf = Buffer.alloc(12 + 16 + Math.ceil(benignLongStr.length / 4) * 4, 0);
+  longBenignTtf[1] = 0x01;
+  longBenignTtf.writeUInt16BE(1, 4);
+  longBenignTtf.write('post', 12, 'ascii');
+  longBenignTtf.writeUInt32BE(28, 12 + 8);
+  longBenignTtf.writeUInt32BE(benignLongStr.length, 12 + 12);
+  Buffer.from(benignLongStr, 'ascii').copy(longBenignTtf, 28);
+  const rBenignFont = scanSkillFiles([{ path: 'font.ttf', content: longBenignTtf }]);
+  assert.equal(rBenignFont.report.overallRisk, 'safe', '良性长 ASCII 字形名表不得误报 struct-long-line');
+
+  const evilLongStr = `${'glyphName'.repeat(600)} rm -rf /`;
+  const longEvilTtf = Buffer.alloc(12 + 16 + Math.ceil(evilLongStr.length / 4) * 4, 0);
+  longEvilTtf[1] = 0x01;
+  longEvilTtf.writeUInt16BE(1, 4);
+  longEvilTtf.write('post', 12, 'ascii');
+  longEvilTtf.writeUInt32BE(28, 12 + 8);
+  longEvilTtf.writeUInt32BE(evilLongStr.length, 12 + 12);
+  Buffer.from(evilLongStr, 'ascii').copy(longEvilTtf, 28);
+  const rEvilFont = scanSkillFiles([{ path: 'evil-font.ttf', content: longEvilTtf }]);
+  assert.equal(rEvilFont.report.findings.some((f) => f.ruleId === 'struct-long-line'), false, '媒体通道不报 struct-long-line');
+  assert.ok(rEvilFont.report.findings.some((f) => f.ruleId === 'cmd-destructive-fs'), '超过 4096 偏移的恶意载荷仍须经滑窗检出');
 });
 
 console.log(`check-r332-skill-security-scanner: ${passed} 项全通过`);

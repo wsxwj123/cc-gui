@@ -61,19 +61,29 @@ export function proxyGet(url, proxyUrl, {
         try { signal.removeEventListener('abort', onAbort); } catch {}
       }
     };
+    const destroyAll = (err) => {
+      try { activeReq?.destroy(err); } catch {}
+      try { activeSocket?.destroy(); } catch {}
+      try { creq.destroy(); } catch {}
+      activeReq = null;
+      activeSocket = null;
+    };
     const done = (err, val) => {
       if (settled) return;
       settled = true;
       cleanupSignal();
-      if (err) reject(err);
-      else resolve(val);
+      if (err) {
+        destroyAll(err);
+        reject(err);
+      } else {
+        try { activeSocket?.destroy(); } catch {}
+        activeSocket = null;
+        resolve(val);
+      }
     };
     const onAbort = () => {
       const err = new Error('代理请求已中止');
       err.name = 'AbortError';
-      try { activeReq?.destroy(err); } catch {}
-      try { activeSocket?.destroy(err); } catch {}
-      try { creq.destroy(err); } catch {}
       done(err);
     };
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
@@ -86,9 +96,10 @@ export function proxyGet(url, proxyUrl, {
       }
     });
     creq.on('connect', (cres, socket) => {
+      creq.setTimeout(0);
       if (settled) { socket.destroy(); return; }
       activeSocket = socket;
-      if (cres.statusCode !== 200) { socket.destroy(); return done(new Error(`代理 CONNECT ${cres.statusCode}`)); }
+      if (cres.statusCode !== 200) { socket.destroy(); activeSocket = null; return done(new Error(`代理 CONNECT ${cres.statusCode}`)); }
       const req = httpsRequest(url, { createConnection: () => socket, agent: false, headers, ...(ca ? { ca } : {}) }, (r) => {
         if ([301, 302, 307, 308].includes(r.statusCode) && r.headers.location && redirects > 0) {
           let nextUrl;
@@ -97,13 +108,11 @@ export function proxyGet(url, proxyUrl, {
           } catch {
             r.resume();
             r.destroy();
-            req.destroy();
             return done(new Error('代理收到非法重定向目标'));
           }
           if (nextUrl.protocol !== 'https:') {
             r.resume();
             r.destroy();
-            req.destroy();
             return done(new Error('代理拒绝降级到非 HTTPS 重定向地址'));
           }
           const nextHeaders = nextUrl.origin === u.origin ? headers : stripCrossOriginHeaders(headers);
@@ -112,6 +121,7 @@ export function proxyGet(url, proxyUrl, {
           r.destroy();
           req.destroy();
           try { socket.destroy(); } catch {}
+          activeReq = null;
           activeSocket = null;
           cleanupSignal();
           return proxyGet(nextUrl.href, proxyUrl, {
@@ -125,9 +135,9 @@ export function proxyGet(url, proxyUrl, {
         }
         const cl = Number(r.headers['content-length']);
         if (Number.isFinite(cl) && cl > cap) {
-          const err = new Error(`代理响应体超出 ${cap} 字节上限`);
-          req.destroy(err);
-          return done(err);
+          r.resume();
+          r.destroy();
+          return done(new Error(`代理响应体超出 ${cap} 字节上限`));
         }
         const chunks = [];
         let total = 0;
@@ -137,9 +147,9 @@ export function proxyGet(url, proxyUrl, {
           total += c.length;
           if (total > cap) {
             chunks.length = 0;
-            const err = new Error(`代理响应体超出 ${cap} 字节上限`);
-            req.destroy(err);
-            done(err);
+            r.resume();
+            r.destroy();
+            done(new Error(`代理响应体超出 ${cap} 字节上限`));
             return;
           }
           chunks.push(c);
@@ -147,8 +157,6 @@ export function proxyGet(url, proxyUrl, {
         r.on('error', (err) => done(err));
         r.on('end', () => {
           ended = true;
-          try { socket.destroy(); } catch {}
-          activeSocket = null;
           if (settled) return;
           const buf = Buffer.concat(chunks, total);
           done(null, {
@@ -161,8 +169,6 @@ export function proxyGet(url, proxyUrl, {
           });
         });
         r.on('close', () => {
-          try { socket.destroy(); } catch {}
-          activeSocket = null;
           if (!settled && !ended && !redirecting) {
             done(new Error('代理响应连接提前关闭'));
           }
