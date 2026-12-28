@@ -15,7 +15,23 @@ const query = (p) => cliQuery(p, sdkQuery);
 import { workspaceTrustGate, isWorkspaceTrusted, isManagedWorktreeTrustedForInternal } from '../services/workspace-trust.js';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
 import { findSessionFile, readSessionTitles, readFirstRealUserText, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence, readSessionRecordedCwdAndMode, verifySubagentOwnership, findWorkflowRunForToolUse } from '../services/session-reader.js';
-import { dropPendingForProc, dropPendingForSession, pendingUserCardCount, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
+import { dropAutoDenialsForSession, dropPendingForProc, dropPendingForSession, pendingUserCardCount, requestAutoDenialCard, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
+import { appendUserAllowRules } from './settings.js';
+import {
+  checkContinuationCircuitBreaker,
+  consumeContinuationTicket,
+  consumeOneTimeAutoAllow,
+  evaluateNoAlwaysGuards,
+  grantOneTimeAutoAllow,
+  issueContinuationTicket,
+  normalizeSessionKey,
+  peekContinuationTicket,
+  resetContinuationChain,
+  revokeAutoAllowByDenialId,
+  revokeAutoAllowForSession,
+  revokeContinuationTicketsForSession,
+  toolCallFingerprint,
+} from '../services/auto-denial.js';
 import { buildAlwaysAllowUpdates, formatPermissionRule, isPathInsideDirs, resolveDirAuthTarget } from '../utils/permission-rules.js';
 import { stripInheritedProviderEnv } from '../utils/provider-env.js';
 import { resolveClaude, resolveSdkClaude, logSdkClaudeOnce, getSdkCliVersion, resolveDeliveryModes, parseCliVersion, versionAtLeast } from '../utils/claude-resolver.js';
@@ -55,7 +71,7 @@ import { setPluginReloader } from '../services/plugin-reload.js';
 import { sanitizePluginErrorText } from '../utils/plugin-git-url.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
 import { NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, isDangerousCommand, isNarrowConfirmCommand, modeBreadth, nativeModeHookDecision, strictestPermissionMode } from '../utils/perm-shared.js';
-import { DONT_ASK_DENY_TEXT } from '../utils/cli-strings.js';
+import { DONT_ASK_DENY_TEXT, denialKind } from '../utils/cli-strings.js';
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 import { normalizeRewindResult, outcomeOfRejection, rewindFailure } from '../services/native-file-rewind.js';
 import { setSessionOpChecks, withSessionOp } from '../services/session-op-lock.js';
@@ -404,9 +420,13 @@ function readActiveProviderEntry() {
 // init/联动让位口径对齐,避免首帧拿被让位的 provider 窗口造成发消息后跳变;
 // 若用户显式设置了正数压缩窗口且模型允许注入物理窗口,则按 min(显式压缩窗, 模型真实物理窗)
 // 对齐;官方(无 BASE_URL)返回 null —— 前端本地表对官方是准的,且避免显示层与 CLI 自身口径打架。
+function readUserSettingsJsonSync() {
+  return JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8').replace(/^\uFEFF/, ''));
+}
+
 export function resolveDisplayWindowInfo(model) {
   try {
-    const st = JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8'));
+    const st = readUserSettingsJsonSync();
     if (!st?.env?.ANTHROPIC_BASE_URL) return { window: null, origin: null };
     if (hasExplicitMaxContextTokens(st)) return { window: null, origin: null };
     const explicit = explicitCompactWindow(st);
@@ -438,7 +458,7 @@ export function resolveDisplayWindow(model) {
 // 不是各写一份。
 export function resolveLinkedWindowInfo(model) {
   try {
-    const st = JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8'));
+    const st = readUserSettingsJsonSync();
     const explicit = explicitCompactWindow(st);
     if (explicit !== undefined) {
       // 设了但解析不出正数(如 autoCompactWindow:0 / env 写了非数字)→ 联动仍让位,但也没有
@@ -507,7 +527,7 @@ export function compatKeyAcwFingerprint(acwSettings, linkedWin) {
 
 export function resolveCompactWindowSettings(model) {
   try {
-    const st = JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8'));
+    const st = readUserSettingsJsonSync();
     if (!st?.env?.ANTHROPIC_BASE_URL) return null;                   // 官方,CLI 自动已准确
     if (hasExplicitMaxContextTokens(st)) return null;                // 用户手写物理窗口,绝不覆盖
     const explicit = explicitCompactWindow(st);
@@ -1628,28 +1648,146 @@ export function registerLedgerSlot(procId, slot) {
   });
 }
 
+// r316: Auto Mode 事后拦截操作卡、热更新与状态清场辅助。
+const MAX_TURN_TOOL_USES = 256;
+
+function slotWorkspaceDirs(slot) {
+  const dirs = [];
+  if (typeof slot?.cwd === 'string' && slot.cwd) dirs.push(slot.cwd);
+  if (Array.isArray(slot?.workspaceDirs)) {
+    for (const d of slot.workspaceDirs) {
+      if (typeof d === 'string' && d && !dirs.includes(d)) dirs.push(d);
+    }
+  }
+  return dirs;
+}
+
+function enqueueSlotFlagSettings(slot, fn) {
+  const prev = slot.flagSettingsChain || Promise.resolve();
+  const run = prev.then(fn, fn);
+  slot.flagSettingsChain = run.catch(() => {});
+  return run;
+}
+
+async function applySlotAllowRules(sessionId, newRuleStrings) {
+  const sidKey = normalizeSessionKey(sessionId);
+  const rules = Array.isArray(newRuleStrings)
+    ? newRuleStrings.filter((r) => typeof r === 'string' && r.trim()).map((r) => r.trim())
+    : [];
+  if (!sidKey || !rules.length) return { hotApplied: false };
+  const targets = [];
+  for (const s of activeProcesses.values()) {
+    if (!s || normalizeSessionKey(s.sessionId) !== sidKey) continue;
+    if (!slotUsable(s) || typeof s.query?.applyFlagSettings !== 'function') continue;
+    targets.push(s);
+  }
+  if (!targets.length) return { hotApplied: false };
+  let allOk = true;
+  await Promise.all(targets.map((s) => {
+    if (!Array.isArray(s.flagAllowRules)) s.flagAllowRules = [];
+    for (const r of rules) {
+      if (!s.flagAllowRules.includes(r)) s.flagAllowRules.push(r);
+    }
+    return enqueueSlotFlagSettings(s, async () => {
+      const snapshot = [...s.flagAllowRules];
+      try {
+        await withControlTimeout(
+          s.query.applyFlagSettings({ permissions: { allow: snapshot } }),
+          3000,
+          '热更新权限规则',
+        );
+      } catch {
+        allOk = false;
+      }
+    });
+  }));
+  return { hotApplied: allOk };
+}
+
+function effectiveSlotMode(s) {
+  return (typeof s?.effectiveMode === 'string' && s.effectiveMode) ? s.effectiveMode : s?.guiMode;
+}
+
+function sessionIsStillAutoMode(sessionId) {
+  const sidKey = normalizeSessionKey(sessionId);
+  if (!sidKey) return false;
+  let lastMode = null;
+  for (const s of activeProcesses.values()) {
+    if (!s || normalizeSessionKey(s.sessionId) !== sidKey) continue;
+    if (!slotUsable(s)) continue;
+    const eff = effectiveSlotMode(s);
+    if (!eff) continue;
+    lastMode = eff;
+  }
+  return lastMode === null || lastMode === 'auto';
+}
+
+function cleanupSessionAutoDenialState(sessionId, { resetChain = false, reason = '已取消' } = {}) {
+  if (!normalizeSessionKey(sessionId)) return;
+  try { revokeAutoAllowForSession(sessionId); } catch {}
+  try { revokeContinuationTicketsForSession(sessionId); } catch {}
+  if (resetChain) {
+    try { resetContinuationChain(sessionId); } catch {}
+  }
+  try { dropAutoDenialsForSession(sessionId, reason); } catch {}
+}
+
+function releaseActiveContinuationToken(slot) {
+  if (!slot?.activeContinuation) return;
+  const { denialId } = slot.activeContinuation;
+  slot.activeContinuation = null;
+  if (slot.sessionId && denialId) {
+    try { revokeAutoAllowByDenialId(slot.sessionId, denialId); } catch {}
+  }
+}
+
+function resetTurnAutoDenialTracking(slot) {
+  slot.turnToolUses = new Map();
+  slot.turnStepSeq = 0;
+  slot.turnLastAssistantMsgId = null;
+  slot.turnSucceededStepSeq = -1;
+  slot.turnClassifierHandledStep = -1;
+  slot.turnBlockedDenials = new Map();
+}
+
+function recordMainTurnToolUse(slot, id, toolName, toolInput, stepIndex) {
+  if (!id) return;
+  if (!(slot.turnToolUses instanceof Map)) slot.turnToolUses = new Map();
+  if (!slot.turnToolUses.has(id) && slot.turnToolUses.size >= MAX_TURN_TOOL_USES) {
+    const oldest = slot.turnToolUses.keys().next().value;
+    if (oldest !== undefined) slot.turnToolUses.delete(oldest);
+  }
+  slot.turnToolUses.set(id, {
+    toolName: toolName || 'unknown',
+    toolInput: (toolInput && typeof toolInput === 'object') ? toolInput : {},
+    stepIndex,
+  });
+}
+
 // r313:单槽位退出/停止时精准清理本槽挂起权限卡;同一 sessionId 下仍有其他存活槽位时,
 // 只清本槽 procId 与无主卡(procId 缺失),绝不误杀其他存活槽位仍在等待用户的挂起卡。
-export function dropPendingForSlot(slot, procId, { procs = activeProcesses, reason = 'CLI 进程已退出' } = {}) {
+export function dropPendingForSlot(slot, procId, { procs = activeProcesses, reason = 'CLI 进程已退出', skipAutoDenial = false } = {}) {
   const pid = procId || slot?.runId || null;
   let dropped = 0;
   if (pid) {
-    try { dropped += dropPendingForProc(pid, reason); } catch {}
+    try { dropped += dropPendingForProc(pid, reason, { skipAutoDenial }); } catch {}
   }
   const sessionId = slot?.sessionId;
   if (!sessionId) return dropped;
+  const sidKey = normalizeSessionKey(sessionId);
   let hasOtherLive = false;
   if (procs && typeof procs[Symbol.iterator] === 'function') {
     for (const [otherPid, other] of procs) {
       if (!other || other === slot || (pid && otherPid === pid)) continue;
-      if (other.sessionId === sessionId && !other.pumpEnded && other.exitCode === null) {
+      const sameSid = sidKey ? normalizeSessionKey(other.sessionId) === sidKey : other.sessionId === sessionId;
+      if (sameSid && !other.pumpEnded && other.exitCode === null) {
         hasOtherLive = true;
         break;
       }
     }
   }
   try {
-    dropPendingForSession(sessionId, { onlyUnowned: hasOtherLive, reason });
+    dropPendingForSession(sessionId, { onlyUnowned: hasOtherLive, skipAutoDenial, reason });
   } catch {}
   return dropped;
 }
@@ -1660,6 +1798,7 @@ function finishSlot(slot, procId) {
   slot.pumpEnded = true;
   slot.idle = false;
   slot.retryWaitUntil = 0;
+  releaseActiveContinuationToken(slot);
   if (hasRuntimeHook('processEnded')) {
     callRuntimeHook('processEnded', { procId, sessionId: slot.sessionId || null, query: slot.query || null, reason: 'exit', prepared: slot.preparedSession || null });
   }
@@ -1676,7 +1815,23 @@ function finishSlot(slot, procId) {
   slot.finishedAt = Date.now();
   try { slot.nulWatcher?.close(); } catch {}
   sweepWinNulFiles(slot.cwd);
-  try { dropPendingForSlot(slot, procId, { reason: 'CLI 进程已退出' }); } catch {}
+  const preserveAutoDenial = (slot.normalFinishClose === true || slot.replacingForRebuild === true)
+    && !slot.abort?.signal?.aborted
+    && !slot.pumpFailed;
+  try { dropPendingForSlot(slot, procId, { reason: 'CLI 进程已退出', skipAutoDenial: preserveAutoDenial }); } catch {}
+  if (!preserveAutoDenial && slot.sessionId) {
+    const sidKey = normalizeSessionKey(slot.sessionId);
+    let hasOtherLive = false;
+    for (const [otherPid, other] of activeProcesses) {
+      if (!other || other === slot || otherPid === procId) continue;
+      const sameSid = sidKey ? normalizeSessionKey(other.sessionId) === sidKey : other.sessionId === slot.sessionId;
+      if (sameSid && !other.pumpEnded && other.exitCode === null) {
+        hasOtherLive = true;
+        break;
+      }
+    }
+    if (!hasOtherLive) cleanupSessionAutoDenialState(slot.sessionId, { reason: 'CLI 进程已退出' });
+  }
   // closePersistentForSession 的等待方:进程收尾完成,可以安全读写 jsonl 了。
   if (slot.closeWaiters?.length) {
     const ws = slot.closeWaiters;
@@ -2313,10 +2468,17 @@ function watchHookTimeout(slot, signal, toolName, toolUseID) {
   }
 }
 
-// 调用里的绝对文件路径(Write / Edit / MultiEdit / Read 用 file_path,NotebookEdit 用 notebook_path);认不出返回 null。
+// 调用里的绝对文件路径(Write / Edit / MultiEdit / Read 用 file_path,NotebookEdit 用 notebook_path);遍历非空路径避免 file_path: "" 短路。
 function inputFilePath(input) {
-  const p = input && typeof input === 'object' ? (input.file_path ?? input.notebook_path ?? input.path) : null;
-  return typeof p === 'string' && p && isAbsolute(p) ? p : null;
+  if (!input || typeof input !== 'object') return null;
+  for (const key of ['file_path', 'notebook_path', 'path']) {
+    const p = input[key];
+    if (typeof p === 'string' && p.trim()) {
+      const trimmed = p.trim();
+      if (isAbsolute(trimmed)) return trimmed;
+    }
+  }
+  return null;
 }
 // 档位读出错(取值器抛错)按「认不出档位」处理:不算原生档,由 makePreToolUseHook 外层兜底按读不出档位答复(r227)。
 function readGuiMode(slot) {
@@ -2343,6 +2505,13 @@ async function preToolUseDecision(slot, input, toolUseID) {
     safeWarn(() => `[r225] 提权守卫:命令行报告档位 ${input.permission_mode},界面 ${mode}(${toolName || '?'})`);
     if (mode === 'dontAsk') return hookDeny(slot, mode, toolName, toolUseID, HOOK_REASON_ELEVATION);
     return hookOutput('ask', HOOK_REASON_ELEVATION);
+  }
+  // r316: Auto Mode 事后拦截一次性精准放行令牌（严格排在跨会话守卫与提权守卫之后，且须生效模式仍为 auto，绝不绕过 CLI 的 permissions.deny）。
+  if (mode === 'auto' && effectiveSlotMode(slot) === 'auto' && slot.headless !== true && typeof slot.sessionId === 'string' && slot.sessionId) {
+    const granted = consumeOneTimeAutoAllow(slot.sessionId, toolName, input?.tool_input);
+    if (granted.matched) {
+      return hookOutput('allow', '用户已批准仅本次放行此前被自动模式拦截的操作');
+    }
   }
   const thirdParty = thirdPartyAutoPreToolUse({
     thirdParty: slot.thirdPartyProvider === true,
@@ -2524,6 +2693,25 @@ export function makeCanUseTool(slot) {
     }
     // r225:decisionReasonType(命令行为什么问,开发包类型声明里没有、运行时有)记进挂起记录,切档重裁据此认「原因不明」的请求。
     const decisionReasonType = typeof opts.decisionReasonType === 'string' && opts.decisionReasonType ? opts.decisionReasonType : null;
+    // r316: 消费 SDK 0.3.358 Auto Mode 新增字段（suppressAlwaysAllowRule / autoModeUnchecked / defaultToNo / requiresUserInteraction / nonBlocking / protectedFile / decisionReasonCode）。
+    const suppressAlwaysAllowRule = opts.suppressAlwaysAllowRule === true;
+    const autoModeUnchecked = opts.autoModeUnchecked === true;
+    const requiresUserInteraction = opts.requiresUserInteraction === true;
+    const nonBlocking = opts.nonBlocking === true;
+    const protectedFile = typeof opts.protectedFile === 'string' && opts.protectedFile
+      ? opts.protectedFile
+      : (opts.protectedFile === true ? true : null);
+    const decisionReasonCode = typeof opts.decisionReasonCode === 'string' && opts.decisionReasonCode ? opts.decisionReasonCode : null;
+    const defaultToNo = opts.defaultToNo === true || decisionReasonType === 'classifier';
+    const requireUserConfirmed = autoModeUnchecked || requiresUserInteraction || decisionReasonType === 'classifier';
+    if (decisionReasonType === 'classifier') {
+      const rec = opts.toolUseID && slot.turnToolUses instanceof Map ? slot.turnToolUses.get(opts.toolUseID) : null;
+      const stepIdx = rec ? rec.stepIndex : (slot.turnStepSeq || 0);
+      slot.turnClassifierHandledStep = Math.max(
+        typeof slot.turnClassifierHandledStep === 'number' ? slot.turnClassifierHandledStep : -1,
+        stepIdx,
+      );
+    }
     // r225:命令行对工作区外的写文件、读文件不给 blockedPath,只给 decisionReasonType='workingDir'(2.1.334 / 2.1.341 实测),据此取调用里的
     // 绝对路径(file_path / notebook_path / path)当越界路径,弹工作区外路径卡;「授权此目录」回 addDirectories@session。
     // r241(R225-1):所有档位都这样认(原来只在「接受编辑」档:其余档位写文件越界弹普通卡,「规划」档读工作区外文件被当成不越界的读放行)。
@@ -2535,11 +2723,32 @@ export function makeCanUseTool(slot) {
     // r225 安全修复三:「授权此目录」实际授权的目录(命令行建议优先,否则规范化推出);根目录、家目录及其上级不允许整体授权。放进挂起记录给卡片显示。
     // r241:只有工作区外路径卡有「授权此目录」,工作区内的路径询问不算。
     const dirAuth = boundary && !insideWorkspace ? resolveDirAuthTarget({ blockedPath: boundary, toolName, cwd: slot.cwd, suggestions: opts.suggestions, home: homedir() }) : null;
-    // r225 第 20c 条:「始终允许」要写的规则弹卡前算好(命令行建议优先,否则按工具回落;写文件类为这个文件的路径规则),
-    // 放进挂起记录给卡片显示,允许时原样回传;算不出规则的卡不给「始终允许」。
-    const alwaysUpdates = buildAlwaysAllowUpdates(toolName, input, opts.suggestions, { cwd: slot.cwd });
-    const alwaysRules = alwaysUpdates.flatMap((u) => u.rules.map(formatPermissionRule)).filter(Boolean);
-    const withAlways = (noAlways) => (noAlways || !alwaysRules.length ? { noAlways: true } : { alwaysRules });
+    // r316: 接入统一禁持久化安全守卫（7 级优先级），统一采用 effectiveSlotMode(slot) 判定当前生效模式。
+    const activeMode = effectiveSlotMode(slot);
+    const guardWorkspaceDirs = (activeMode === 'auto' || decisionReasonType === 'classifier')
+      ? slotWorkspaceDirs(slot)
+      : null;
+    const guards = evaluateNoAlwaysGuards({
+      toolName,
+      toolInput: input,
+      cwd: slot.cwd,
+      home: homedir(),
+      workspaceDirs: guardWorkspaceDirs,
+      blockedPath: boundary,
+      protectedFile,
+      suppressAlwaysAllowRule,
+      autoModeUnchecked,
+      mode: activeMode,
+      suggestions: opts.suggestions,
+    });
+    const alwaysUpdates = guards.alwaysUpdates;
+    const alwaysRules = guards.alwaysRules;
+    const withAlways = (noAlways, extraReason = null) => {
+      const blocked = noAlways || guards.noAlways || !alwaysRules.length;
+      if (!blocked) return { alwaysRules };
+      const reason = guards.noAlwaysReason || extraReason || null;
+      return { noAlways: true, ...(reason ? { noAlwaysReason: reason } : {}) };
+    };
     const headlessDeny = (baseMessage) => {
       slot.headlessDenyCount = (slot.headlessDenyCount | 0) + 1;
       const reason = slot.headlessDenyCount >= HEADLESS_DENY_LIMIT
@@ -2560,13 +2769,25 @@ export function makeCanUseTool(slot) {
     const ask = (extra = {}) => {
       // r300: 无人值守自动化模式绝不弹人工确认卡，立即确定性拒绝并引导停止重试
       if (slot.headless === true) return Promise.resolve(headlessDeny(HEADLESS_DENY_REASON));
+      const mustPrompt = thirdPartyAutoMustPrompt({ thirdParty: slot.thirdPartyProvider === true, mode: slot.guiMode })
+        || autoModeUnchecked
+        || requiresUserInteraction
+        || decisionReasonType === 'classifier';
       return requestPermission({
         toolName, toolInput: input, sessionId: slot.sessionId, cwd: slot.cwd,
         blockedPath: boundary, insideWorkspace, decisionReason: opts.decisionReason || null, toolUseID: opts.toolUseID || null,
         procId: slot.runId || null,
-        decisionReasonType, ...(dirAuth ? { authDirs: dirAuth.dirs, authDirRefused: dirAuth.refused } : {}), ...extra,
-        // r151a 审查 M1:第三方 auto 档上交的调用(含审核连拦后上交)必须弹卡,前端白名单不得代为放行。按发请求时的档位判。
-        mustPrompt: thirdPartyAutoMustPrompt({ thirdParty: slot.thirdPartyProvider === true, mode: slot.guiMode }),
+        decisionReasonType,
+        ...(suppressAlwaysAllowRule ? { suppressAlwaysAllowRule: true } : {}),
+        ...(autoModeUnchecked ? { autoModeUnchecked: true } : {}),
+        ...(defaultToNo ? { defaultToNo: true } : {}),
+        ...(nonBlocking ? { nonBlocking: true } : {}),
+        ...(decisionReasonCode ? { decisionReasonCode } : {}),
+        ...(requireUserConfirmed ? { requireUserConfirmed: true } : {}),
+        ...(dirAuth ? { authDirs: dirAuth.dirs, authDirRefused: dirAuth.refused } : {}),
+        ...extra,
+        // r151a 审查 M1 / r316: 第三方 auto 档、未检查回退、连拦上交与 requiresUserInteraction 均不吃会话白名单。
+        mustPrompt,
       });
     };
     // 统一 allow 构造:updatedInput 沿用旧语义;r.always=用户点"始终允许"→ 经
@@ -2577,7 +2798,7 @@ export function makeCanUseTool(slot) {
     const allowResult = (r, { allowAlways = true } = {}) => {
       const out = { behavior: 'allow', updatedInput: (r.updatedInput && typeof r.updatedInput === 'object') ? r.updatedInput : input };
       const updates = [];
-      if (allowAlways && r.always && alwaysUpdates.length) {
+      if (allowAlways && !guards.noAlways && r.always && alwaysUpdates.length) {
         updates.push(...alwaysUpdates);
         out.decisionClassification = 'user_permanent';
       }
@@ -2586,6 +2807,9 @@ export function makeCanUseTool(slot) {
           console.warn(`[r225] 「授权此目录」的目录是根目录、家目录或其上级(或推不出),不回传目录授权,按仅本次允许处理:${toolName} ${(dirAuth?.dirs || []).join(', ') || boundary}`);
         } else {
           updates.push({ type: 'addDirectories', directories: [...dirAuth.dirs], destination: r.authorizeDir === 'permanent' ? 'userSettings' : 'session' });
+          if (Array.isArray(slot.workspaceDirs)) {
+            for (const d of dirAuth.dirs) if (d && !slot.workspaceDirs.includes(d)) slot.workspaceDirs.push(d);
+          }
         }
       }
       if (updates.length) {
@@ -2618,8 +2842,10 @@ export function makeCanUseTool(slot) {
       const r = await ask();
       if (r.decision === 'allow') {
         // 批准计划 → 切到执行档(写仍弹窗)。SDK 模式切换由前端额外 POST /chat/permission-mode
-        // 完成;这里更新 guiMode 供本回合后续 canUseTool 判定。
+        // 完成;这里同步更新 guiMode / permissionMode / effectiveMode 供本回合后续 canUseTool 判定。
         slot.guiMode = 'acceptEdits';
+        slot.permissionMode = 'acceptEdits';
+        slot.effectiveMode = 'acceptEdits';
         return { behavior: 'allow', updatedInput: input };
       }
       // 切档重裁(resolvePendingForSession)送来的 U5 deny:用户已切出规划,不能再附
@@ -2638,14 +2864,18 @@ export function makeCanUseTool(slot) {
       const dangerous = isDangerousCommand(toolName, input);
       const forcedConfirm = mode === 'acceptEdits' && isConfirmCommand(toolName, input);
       const hasSuggestions = Array.isArray(opts.suggestions) && opts.suggestions.length > 0;
-      // r241:带越界路径的询问(blockedPath,工作区内外都算)卡上没有「始终允许」,服务端同样忽略 always。
-      const nativeNoAlways = forcedConfirm || dangerous || !!boundary || (decisionReasonType === 'hook' && !hasSuggestions);
-      const r = await ask({ forcedConfirm, ...withAlways(nativeNoAlways) });
+      // r241 / r316:带越界路径的询问与统一安全守卫命中时均不给「始终允许」,服务端同样忽略 always。
+      const nativeNoAlways = forcedConfirm || dangerous || !!boundary || (decisionReasonType === 'hook' && !hasSuggestions) || guards.noAlways;
+      const hookNoSugReason = (decisionReasonType === 'hook' && !hasSuggestions) ? '执行前检查未提供安全规则建议，仅支持本次放行' : null;
+      const r = await ask({ forcedConfirm, ...withAlways(nativeNoAlways, hookNoSugReason) });
       if (r.decision === 'allow') return allowResult(r, { allowAlways: !nativeNoAlways });
       return { behavior: 'deny', message: r.reason || (forcedConfirm || dangerous ? '用户拒绝执行该命令' : '用户拒绝执行该工具') };
     }
     // 其余档位(逐步确认 / 规划 / 自动)的自动裁决统一走 autoDecide(与切档重裁共用一份判定,详见其注释)。
-    const verdict = autoDecide(mode, toolName, input, boundary, { thirdParty: slot.thirdPartyProvider === true });
+    // r316: autoModeUnchecked === true 时短路跳过 autoDecide，直接弹未检查人工回退卡。
+    const verdict = autoModeUnchecked
+      ? null
+      : autoDecide(mode, toolName, input, boundary, { thirdParty: slot.thirdPartyProvider === true });
     if (verdict) {
       if (verdict.decision === 'allow') {
         return allowResult(verdict.authorizeDir ? { authorizeDir: verdict.authorizeDir } : {}, { allowAlways: false });
@@ -2678,8 +2908,11 @@ export function makeCanUseTool(slot) {
     const forcedConfirm = isNarrowConfirmCommand(toolName, input);
     const dangerous = isDangerousCommand(toolName, input);
     const planCommand = mode === 'plan' && (toolName === 'Bash' || toolName === 'PowerShell');
-    const noAlways = forcedConfirm || dangerous || !!boundary || planCommand || (mode === 'plan' && WRITE_CLASS.has(toolName));
-    const r = await ask({ ...(forcedConfirm ? { forcedConfirm: true } : {}), ...withAlways(noAlways) });
+    const noAlways = forcedConfirm || dangerous || !!boundary || planCommand || (mode === 'plan' && WRITE_CLASS.has(toolName)) || guards.noAlways;
+    const planNoAlwaysReason = (planCommand || (mode === 'plan' && WRITE_CLASS.has(toolName)))
+      ? '规划模式下该操作禁止写入永久放行规则，仅支持本次放行'
+      : null;
+    const r = await ask({ ...(forcedConfirm ? { forcedConfirm: true } : {}), ...withAlways(noAlways, planNoAlwaysReason) });
     if (r.decision === 'allow') return allowResult(r, { allowAlways: !noAlways });
     const fallbackReason = (mode === 'plan' && WRITE_CLASS.has(toolName)) ? '规划模式下该写入被拒绝'
       : planCommand ? '规划模式下该命令被拒绝'
@@ -2696,7 +2929,7 @@ export function makeCanUseTool(slot) {
 // 默认值走反。读不到 settings = 按官方(CLI 默认端点)。导出仅为可单测。
 export function settingsProviderIsOfficial() {
   try {
-    return isOfficialAnthropic(JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8'))?.env?.ANTHROPIC_BASE_URL || '');
+    return isOfficialAnthropic(readUserSettingsJsonSync()?.env?.ANTHROPIC_BASE_URL || '');
   } catch { return true; }
 }
 
@@ -2719,7 +2952,7 @@ export function resolvePromptSuggestions(v) {
 // export 仅为可单测。
 export function resolveSnapshotOn() {
   try {
-    return JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8'))?.env?.CLAUDE_CODE_CARVED_SLATE === '1';
+    return readUserSettingsJsonSync()?.env?.CLAUDE_CODE_CARVED_SLATE === '1';
   } catch { return false; }
 }
 
@@ -2742,7 +2975,7 @@ export function resolveSnapshotOn() {
 // (r89 实测:第 2/3 回合不再弹卡),为它重建进程 = 纯浪费一次全量前缀失配。
 // 拆法:非 permissions 部分取内容指纹进键(env/hooks/model 等是 spawn 时定死的,必须冷启);
 // permissions 只有【外部】改动才推进代数进键。
-let settingsSplitCache = { path: '', mtime: -1, nonPerm: '', perm: '', pluginsFp: '' };
+let settingsSplitCache = { path: '', mtime: -1, size: -1, nonPerm: '', perm: '', pluginsFp: '' };
 let lastPermFp = null;      // 上次观测到的 permissions 指纹(null = 尚未建立基线)
 let permEpoch = 0;          // 外部权限改动代数
 let pendingSelfPermWrite = false;
@@ -2801,8 +3034,13 @@ function readSettingsSplit() {
   const cfg = resolveCliConfigDir(process.env, homedir());
   const settingsPath = !cfg.unsafe ? cfg.settingsFile : pathJoin(homedir(), '.claude', 'settings.json');
   let mtime = 0;
-  try { mtime = statSync(settingsPath).mtimeMs; } catch {}
-  if (settingsSplitCache.path === settingsPath && mtime === settingsSplitCache.mtime) return settingsSplitCache;   // 快路:IO 与旧版等价
+  let size = -1;
+  try {
+    const st = statSync(settingsPath);
+    mtime = st.mtimeMs;
+    size = st.size;
+  } catch {}
+  if (settingsSplitCache.path === settingsPath && mtime === settingsSplitCache.mtime && size === settingsSplitCache.size) return settingsSplitCache;   // 快路:IO 与旧版等价
   let nonPerm = '', perm = '', pluginsFp = '';
   try {
     const s = JSON.parse(readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '')) || {};
@@ -2827,7 +3065,7 @@ function readSettingsSplit() {
     // 文件不存在(ENOENT)时 pluginsFp 保持空串(零插件配置时兼容键与基线逐字一致);坏 JSON 则保守冷启。
     pluginsFp = err?.code === 'ENOENT' ? '' : ('unreadable:' + mtime);
   }  // 读不出/坏 JSON → 恒变 → 保守冷启
-  settingsSplitCache = { path: settingsPath, mtime, nonPerm, perm, pluginsFp };
+  settingsSplitCache = { path: settingsPath, mtime, size, nonPerm, perm, pluginsFp };
   return settingsSplitCache;
 }
 
@@ -2985,6 +3223,8 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
 // 已结束则立即 resolve,5s 超时兜底防进程赖死永久等待。
 export function closePersistentForSession(sessionId) {
   if (!sessionId) return Promise.resolve();
+  // r316: 删除/关闭/回滚会话时同步吊销本会话一次性授权、续跑票据、重置熔断计数并撤除挂起拦截卡。
+  cleanupSessionAutoDenialState(sessionId, { resetChain: true, reason: '会话已关闭' });
   // 先清该会话挂起的权限卡:否则卡片残留到进程退出才被 finishSlot 清(删/裁剪会话后
   // 前端仍看到旧卡)。幂等,与 finishSlot 里的清理重复调用无害。
   try { dropPendingForSession(sessionId); } catch {}
@@ -3155,7 +3395,8 @@ const turnLocks = new Map();   // 同 key → { tail, depth }:同 id 并发请�
 // code 取 INTERFACE 的稳定短码;error 是可读短句、≤300 字符、不含堆栈与请求正文。
 export function validateChatTurnInput(body) {
   const b = (body && typeof body === 'object' && !Array.isArray(body)) ? body : {};
-  if (typeof b.prompt !== 'string' || !b.prompt.trim()) {
+  const hasAutoContinueTicket = typeof b.autoContinueDenialId === 'string' && b.autoContinueDenialId.trim().length > 0;
+  if (!hasAutoContinueTicket && (typeof b.prompt !== 'string' || !b.prompt.trim())) {
     return { ok: false, status: 400, code: 'CHAT_INVALID_INPUT', error: 'prompt 必须是非空字符串' };
   }
   if (b.clientTurnId !== undefined && b.clientTurnId !== null && !CLIENT_TURN_RE.test(String(b.clientTurnId))) {
@@ -3196,13 +3437,14 @@ export function chatTurnFingerprint(body, { prompt, cwd, model }) {
     ? b.addDirs.filter((d) => typeof d === 'string' && isAbsolute(d)).sort()
     : [];
   const budget = Number(b.maxBudgetUsd);
+  const hasAutoContinue = typeof b.autoContinueDenialId === 'string' && b.autoContinueDenialId.trim().length > 0;
   return JSON.stringify([
     prompt, cwd, model,
     b.effort ?? null,
     dirs,
     (b.permissionMode && VALID_PERMISSION_MODES.has(b.permissionMode)) ? b.permissionMode : 'default',
     !!b.globalRead,
-    b.appendSystemPrompt ?? null,
+    hasAutoContinue ? null : (b.appendSystemPrompt ?? null),
     b.agent ?? null,
     b.promptSuggestions ?? null,
     b.keepAlive !== false,
@@ -3638,11 +3880,22 @@ async function readTurnImages(text) {
 
 // POST /api/chat 主流程(原 handler 原样下移;所有锁定行为的时序不变)。
 async function handleChatPost(req, res) {
+  const contCtx = { sessionId: null, state: null };
+  try {
+    return await handleChatPostInner(req, res, contCtx);
+  } finally {
+    if (contCtx.state && !contCtx.state.bound && contCtx.sessionId) {
+      try { revokeAutoAllowByDenialId(contCtx.sessionId, contCtx.state.denialId); } catch {}
+    }
+  }
+}
+
+async function handleChatPostInner(req, res, contCtx) {
   // R13 输入闸门:非法输入一律 {ok:false,code,error} 且【不起任何 CLI、不回 pid】。
   const gate = validateChatTurnInput(req.body);
   if (!gate.ok) return res.status(gate.status).json({ ok: false, code: gate.code, error: gate.error });
   const {
-    prompt, sessionId, cwd,
+    prompt: rawPrompt, sessionId, cwd,
     model: requestedModel,
     effort, addDirs,
     permissionMode: requestedPermissionMode,
@@ -3654,6 +3907,12 @@ async function handleChatPost(req, res) {
     maxBudgetUsd,
     genui,
   } = req.body;
+  const prompt = typeof rawPrompt === 'string' ? rawPrompt : '';
+  const autoContinueDenialId = typeof req.body?.autoContinueDenialId === 'string' && req.body.autoContinueDenialId.trim()
+    ? req.body.autoContinueDenialId.trim()
+    : null;
+  // r316: 受控续跑严格剥离客户端传入的 appendSystemPrompt（防经 human origin 注入任意系统提示词或破坏复用键）。
+  const effectiveAppendSystemPrompt = autoContinueDenialId ? '' : appendSystemPrompt;
   // r216:上面的闸门已保证「给了就是合法编号」;不给为 null,交给命令行的消息对象与改动前相同。
   const messageUuid = isMessageUuid(req.body.messageUuid) ? req.body.messageUuid : null;
   // r151g 项2:记下这条请求进入时的"切档代数"(拿到 sessionId 之后、任何 await 之前)。入口钩子 / 换默认模型
@@ -3813,23 +4072,55 @@ async function handleChatPost(req, res) {
   // r223(接口 3.7):排队回合在跑或持有无终态 later 编号 → 409,放在入口钩子之前(不为一条不发出的消息认领跨会话凭据)。
   if (sessionId && sessionHasQueuedWork(activeProcesses, sessionId)) return rejectQueuedWork();
 
-  // r151b X.1.9:/chat 路由入口改写位(没挂接 = 跳过,不多 await)。拒绝 → 撤掉本回合记录、回它给的应答、不起进程;
-  // 改写 → 本回合推给模型的内容换成它给的(R13 指纹仍按请求原文算,同 clientTurnId 重发照旧命中上面的记录)。
-  const entry = hasRuntimeHook('chatEntry')
-    ? await runChatEntryHook({ body: req.body, sessionId: sessionId || null, clientTurnId, principal, internal })
-    : null;
-  if (entry?.reject) {
-    dropTurnRecord(turnRecord);
-    return res.status(entry.reject.status).json(entry.reject.body);
+  // r316: 自动模式事后拦截续跑 —— 入口处仅做只读预检（不核销、不推进 chainDepth），强制锁定 auto 模式并剥离客户端 prompt/多模态附件；
+  // 真正核销延后至全部 409 busy/withdrawn 检查通过后的同步提交点（防止会话忙碌退回前端队列时误焚票据与令牌）。
+  // 常规非续跑用户消息则同步清场本会话未消费令牌、未核销票据、挂起拦截卡并重置熔断计数。
+  let entry = null;
+  let turnPrompt;
+  let turnTag;
+  let turnPreview;
+  let turnContent;
+  let imageAttachFields = {};
+  if (autoContinueDenialId) {
+    if (!normalizeSessionKey(sessionId) || internal?.headless === true || permissionMode !== 'auto') {
+      if (permissionMode !== 'auto' && normalizeSessionKey(sessionId) && internal?.headless !== true) {
+        cleanupSessionAutoDenialState(sessionId, { reason: '生效模式非自动模式' });
+      }
+      dropTurnRecord(turnRecord);
+      return res.status(409).json({ ok: false, code: 'INVALID_CONTINUATION_TICKET', error: '自动续跑票据无效、已过期或当前非自动模式' });
+    }
+    const peeked = peekContinuationTicket(sessionId, autoContinueDenialId);
+    if (!peeked.ok) {
+      dropTurnRecord(turnRecord);
+      return res.status(409).json({ ok: false, code: 'INVALID_CONTINUATION_TICKET', error: '自动续跑票据无效或已过期' });
+    }
+    turnPrompt = peeked.prompt;
+    turnContent = peeked.prompt;
+    turnPreview = '已放行并继续执行';
+  } else {
+    if (sessionId && internal?.headless !== true) {
+      cleanupSessionAutoDenialState(sessionId, { resetChain: true, reason: '用户已发送新消息' });
+    }
+    // r151b X.1.9:/chat 路由入口改写位(没挂接 = 跳过,不多 await)。拒绝 → 撤掉本回合记录、回它给的应答、不起进程;
+    // 改写 → 本回合推给模型的内容换成它给的(R13 指纹仍按请求原文算,同 clientTurnId 重发照旧命中上面的记录)。
+    entry = hasRuntimeHook('chatEntry')
+      ? await runChatEntryHook({ body: req.body, sessionId: sessionId || null, clientTurnId, principal, internal })
+      : null;
+    if (entry?.reject) {
+      dropTurnRecord(turnRecord);
+      return res.status(entry.reject.status).json(entry.reject.body);
+    }
+    turnPrompt = entry ? entry.prompt : prompt;
+    turnTag = entry ? entry.tag : undefined;
+    turnPreview = entry ? (entry.tag?.automationRunId ? String(prompt).slice(0, 80) : REWRITTEN_TURN_PREVIEW) : String(prompt).slice(0, 80);
+    // r193:改写只影响写进命令行标准输入的内容;校验、指纹、预览、日志仍用原字符串。读文件是异步的,
+    // 放在入口钩子之后、下面那道占位复查之前(复查兜住这段 await 期间新出现的占位),之后的复用 / 冷启同步段不再等它。
+    // 不读图(绝大多数消息)时不 await:执行顺序与改动前相同,不多一个让出点。
+    const turnPlan = planTurnContent(turnPrompt, () => model);
+    const resolvedTurn = turnPlan.read ? await readTurnImages(turnPlan.text) : turnPlan;
+    turnContent = resolvedTurn.content;
+    imageAttachFields = resolvedTurn.imageAttachFields;
   }
-  const turnPrompt = entry ? entry.prompt : prompt;
-  const turnTag = entry ? entry.tag : undefined;
-  const turnPreview = entry ? (entry.tag?.automationRunId ? String(prompt).slice(0, 80) : REWRITTEN_TURN_PREVIEW) : String(prompt).slice(0, 80);
-  // r193:改写只影响写进命令行标准输入的内容;校验、指纹、预览、日志仍用原字符串。读文件是异步的,
-  // 放在入口钩子之后、下面那道占位复查之前(复查兜住这段 await 期间新出现的占位),之后的复用 / 冷启同步段不再等它。
-  // 不读图(绝大多数消息)时不 await:执行顺序与改动前相同,不多一个让出点。
-  const turnPlan = planTurnContent(turnPrompt, () => model);
-  const { content: turnContent, imageAttachFields } = turnPlan.read ? await readTurnImages(turnPlan.text) : turnPlan;
   if (entry && turnRecord) {
     // 记下本请求的应答(只有改写过的回合才记;见上方命中处)
     const sendJson = res.json.bind(res);
@@ -3857,11 +4148,34 @@ async function handleChatPost(req, res) {
   const turnParams = () => ({
     body: {
       cwd, model, effort: effort ?? null, addDirs: addDirs ?? null, permissionMode: requestedPermissionMode ?? null,
-      globalRead: globalRead ?? null, appendSystemPrompt: appendSystemPrompt ?? null, promptSuggestions: promptSuggestions ?? null,
+      globalRead: globalRead ?? null, appendSystemPrompt: effectiveAppendSystemPrompt ?? null, promptSuggestions: promptSuggestions ?? null,
       keepAlive: keepAlive ?? null, maxBudgetUsd: maxBudgetUsd ?? null, genui: genui ?? null,
     },
     guiMode: chosenMode,
   });
+
+  // r316: 续跑票据同步提交闸门 —— 严格在所有 409 busy/withdrawn 检查通过之后、紧邻 push 之前原子核销，
+  // 同时强锁定 chosenMode === 'auto'（防切档/热切降级/传非 auto 模式绕过）。返回 false 表示已写入 409 响应。
+  const commitContinuationTicketOrReject = () => {
+    if (!autoContinueDenialId) return true;
+    if (chosenMode !== 'auto') {
+      cleanupSessionAutoDenialState(sessionId, { reason: '生效模式非自动模式' });
+      dropTurnRecord(turnRecord);
+      res.status(409).json({ ok: false, code: 'INVALID_CONTINUATION_TICKET', error: '当前会话已不在自动模式，已取消自动续跑' });
+      return false;
+    }
+    const consumed = consumeContinuationTicket(sessionId, autoContinueDenialId);
+    if (!consumed.ok) {
+      dropTurnRecord(turnRecord);
+      res.status(409).json({ ok: false, code: 'INVALID_CONTINUATION_TICKET', error: '自动续跑票据无效或已过期' });
+      return false;
+    }
+    contCtx.sessionId = sessionId;
+    contCtx.state = { denialId: consumed.denialId, fp: consumed.fp, prompt: consumed.prompt, bound: false };
+    turnPrompt = consumed.prompt;
+    turnContent = consumed.prompt;
+    return true;
+  };
 
   // r151g 项2:这条消息进来之后、它的进程拿到档位之前,同一会话只要有切档完成(回 200 或 409 都算),
   // 这一回合就改按"那次切档之后界面所示的档位"跑,不按这条消息带进来的乐观档位。
@@ -3925,7 +4239,7 @@ async function handleChatPost(req, res) {
   const permissionsLayer = denyInsteadOfPrompting ? { permissions: { denyInsteadOfPrompting: true } } : null;
   const disableResponseCompression = childEnv.CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION === '1';
   const reuseKey = chatCompatKey({
-    workingDir, appendSystemPrompt, promptSuggestions,
+    workingDir, appendSystemPrompt: effectiveAppendSystemPrompt, promptSuggestions,
     mjOff: mcpjsonOff, mjNone: mcpjsonNoMcp,
     globalRead, dirs: [...dirSet].sort(),
     maxBudgetUsd: budget,
@@ -3948,6 +4262,7 @@ async function handleChatPost(req, res) {
         decideIdleSlotReuse({ slotCompatKey: s.compatKey, reuseKey, wantKeepAlive, liveTasks: s.liveTasks }),
         { slotCompatKey: s.compatKey, reuseKey, slotKeepAlive: s.keepAlive, wantKeepAlive, inCloseGrace: inBgTaskCloseGrace(s) });
       if (reuseMode === 'close') {
+        s.replacingForRebuild = true;
         s.closing = true;
         try { s.input.close(); } catch {}
         continue;
@@ -4006,6 +4321,7 @@ async function handleChatPost(req, res) {
             s.currentModel = model;
             s.model = model; // 进程面板/复用响应展示的模型同步对齐
           } catch {
+            s.replacingForRebuild = true;
             s.closing = true;
             try { s.input.close(); } catch {}
             reuseGo = false;
@@ -4024,7 +4340,11 @@ async function handleChatPost(req, res) {
           if (wantEffort !== null) {
             const epochAtSwitch = s.turnEpoch | 0;
             try {
-              await withControlTimeout(s.query.applyFlagSettings({ effortLevel: wantEffort }), REUSE_HOT_SWITCH_TIMEOUT_MS, '切换思考强度');
+              await enqueueSlotFlagSettings(s, () => withControlTimeout(
+                s.query.applyFlagSettings({ effortLevel: wantEffort }),
+                REUSE_HOT_SWITCH_TIMEOUT_MS,
+                '切换思考强度',
+              ));
               s.currentEffort = wantEffort; // 按时兑现 = 进程里已是新强度(下面即使判定期间状态变了,这一点也成立)
             } catch (e) {
               // 超时:晚到的结果仍可能在进程里生效 → 当前强度记成未知(与任何目标都不等),下一条消息重新对账
@@ -4036,6 +4356,7 @@ async function handleChatPost(req, res) {
             if (hasFreshLiveTask(s.liveTasks)) {
               if (s.currentEffort !== wantEffort) configDeferred = true;
             } else {
+              s.replacingForRebuild = true;
               s.closing = true;
               try { s.input.close(); } catch {}
               reuseGo = false;
@@ -4090,8 +4411,10 @@ async function handleChatPost(req, res) {
               s.sdkMode = sdkPermMode;
             } catch (e) {
               // 放弃复用,关旧开新(超时后晚到的结果不改 sdkMode:赋值只在按时兑现时才跑)
-              if (e?.controlTimeout) abortUnswitchedSlot(s);
-              else {
+              if (e?.controlTimeout) {
+                abortUnswitchedSlot(s);
+              } else {
+                s.replacingForRebuild = true;
                 s.closing = true;
                 try { s.input.close(); } catch {}
               }
@@ -4116,6 +4439,12 @@ async function handleChatPost(req, res) {
             s.closing = true;
             try { s.input.close(); } catch {}
             return rejectWithdrawn();
+          }
+          // r316: 复用提交点核销续跑票据并强锁定 chosenMode === 'auto'（拒绝时无条件关闭已清 idleTimer 的空闲进程防泄漏，并返 409）。
+          if (!commitContinuationTicketOrReject()) {
+            s.closing = true;
+            try { s.input.close(); } catch {}
+            return 'handled';
           }
           // 重置回合级状态(新回合从干净缓冲开始;上一回合内容客户端已消费或以 jsonl 为准)
           s.idle = false;
@@ -4149,6 +4478,14 @@ async function handleChatPost(req, res) {
           s.permissionMode = chosenMode;
           s.sdkMode = sdkPermMode;
           s.effectiveMode = chosenMode;
+          if (chosenMode !== 'auto' && sessionId) {
+            cleanupSessionAutoDenialState(sessionId, { reason: '生效模式非自动模式' });
+          }
+          resetTurnAutoDenialTracking(s);
+          s.normalFinishClose = false;
+          s.replacingForRebuild = false;
+          s.pumpFailed = false;
+          s.activeContinuation = contCtx.state ? { denialId: contCtx.state.denialId, fp: contCtx.state.fp } : null;
           // r214:会话常驻开关按这条消息走(它是页面本地设置、每条消息带上来;不进兼容键)。这一回合收尾时 finalize 据它决定去留:
           // 常驻开 → 按空闲回收时长留着;常驻关 → 只在手上还有新鲜活后台任务时留着,都结束、收尾宽限过后就关。不同步的话,常驻开时起的进程被
           // 常驻关的消息沿用('defer')后,后台任务结束了仍会按空闲回收时长(可能是几小时或"从不")留着。
@@ -4177,14 +4514,16 @@ async function handleChatPost(req, res) {
           // r217(接口 3.0.2):①撤回登记上面已查 → ②记交付账本 → ③推入,三步之间没有 await;推入抛错撤销账本记录。
           if (messageUuid) beginHandoff(messageUuid, { sessionId, procId: alivePid });
           try {
-            s.input.push(userTurnMessage(turnContent, messageUuid));
+            s.input.push(userTurnMessage(turnContent, messageUuid, { humanOrigin: Boolean(contCtx.state) }));
           } catch (err) {
+            s.activeContinuation = null;
             s.headless = false;
             s.headlessDenyCount = 0;
             s.internalGuard = null;
             if (messageUuid) abortHandoff(messageUuid);
             throw err;
           }
+          if (contCtx.state) contCtx.state.bound = true;
           if (!s.metricsTracker) s.metricsTracker = new TurnMetricsTracker();
           s.metricsTracker.startTurn(Date.now(), { isCompact: isManualCompactPrompt(turnPrompt) });
           // R13:复用同一进程开新回合 —— 记录绑到本回合的 turnEpoch 上(旧回合的记录早已
@@ -4413,6 +4752,12 @@ async function handleChatPost(req, res) {
   // activeProcesses.set 之间没有 await)。代数变了且拿到确认档位 → 用"那次切档之后界面所示的档位"起
   // 回合(并跳过本条请求的 auto 降级);拿不到确认档位就保持请求档位,不覆盖。
   applyModeGeneration();
+  // r316: 冷启提交点核销续跑票据并强锁定 chosenMode === 'auto'（此前所有 409 busy 均不会焚票）。
+  if (!commitContinuationTicketOrReject()) {
+    abortPreparedSession();
+    releaseInternalColdStart(req);
+    return;
+  }
 
   const procId = 'sdk-' + (++sdkCounter);
   const abort = new AbortController();
@@ -4545,6 +4890,19 @@ async function handleChatPost(req, res) {
     internalGuard: internal?.guard
       ? { ...internal.guard, allowedToolUseId: internal.guard.allowedToolUseId ?? null }
       : null,
+    workspaceDirs: [workingDir, ...dirSet],
+    flagAllowRules: [],
+    flagSettingsChain: Promise.resolve(),
+    turnToolUses: new Map(),
+    turnStepSeq: 0,
+    turnLastAssistantMsgId: null,
+    turnSucceededStepSeq: -1,
+    turnClassifierHandledStep: -1,
+    turnBlockedDenials: new Map(),
+    activeContinuation: contCtx.state ? { denialId: contCtx.state.denialId, fp: contCtx.state.fp } : null,
+    normalFinishClose: false,
+    replacingForRebuild: false,
+    pumpFailed: false,
     metricsTracker: new TurnMetricsTracker(),
   };
   slot.metricsTracker.startTurn(Date.now(), { isCompact: isManualCompactPrompt(turnPrompt) });
@@ -4561,8 +4919,9 @@ async function handleChatPost(req, res) {
   // r217(接口 3.0.2):①撤回登记在起进程之前已查 → ②记交付账本 → ③推入,从那次检查到这里没有 await;推入抛错撤销账本记录。
   if (messageUuid) beginHandoff(messageUuid, { sessionId: sessionId || null, procId });
   try {
-    input.push(userTurnMessage(turnContent, messageUuid));
+    input.push(userTurnMessage(turnContent, messageUuid, { humanOrigin: Boolean(contCtx.state) }));
   } catch (err) {
+    slot.activeContinuation = null;
     if (messageUuid) abortHandoff(messageUuid);
     throw err;
   }
@@ -4572,7 +4931,7 @@ async function handleChatPost(req, res) {
   // win32 不取(照改前:广播按原 cwd、其余按 canonicalCwd 只做替换),这里不让出事件循环。
   if (process.platform !== 'win32') await slotProjectDirName(slot);
 
-  const appendText = composeAppendSystemPrompt(appendSystemPrompt);
+  const appendText = composeAppendSystemPrompt(effectiveAppendSystemPrompt);
   const fullAppend = composeGenuiAppend(appendText, genui);
   const systemPrompt = fullAppend
     ? { type: 'preset', preset: 'claude_code', append: fullAppend }
@@ -4620,6 +4979,8 @@ async function handleChatPost(req, res) {
     // 回到 fail-closed 的"interrupt 杀光后台"。恒定常量,不进 chatCompatKey。
     // 老 CLI(2.1.191)收到这个未知键实测不报错,故不设版本门。
     perTaskStopAffordance: true,
+    // r316: 非无人值守人工交互会话冷启统一声明 askWhenAutoModeCannotCheck: true（经 initialize 帧传递，不增 CLI 标志，旧 CLI 忽略）；无人值守绝不声明。
+    ...(slot.headless === true ? {} : { askWhenAutoModeCannotCheck: true }),
     // r228(方案 1.1):开启命令行原生文件快照(rewindFiles 靠它,不依赖 git)。写法同上一项,不进 chatCompatKey。
     enableFileCheckpointing: true,
     permissionMode: sdkPermMode,
@@ -4815,7 +5176,9 @@ async function handleChatPost(req, res) {
     if (sessionSettings.error) throw sessionSettings.error; // r249b:带拦截名单的设置文件没写出,不起命令行
     q = startQuery();
     slot.query = q;
+    if (contCtx.state) contCtx.state.bound = true;
   } catch (err) {
+    releaseActiveContinuationToken(slot);
     slot.headless = false;
     slot.headlessDenyCount = 0;
     slot.internalGuard = null;
@@ -4977,6 +5340,9 @@ async function handleChatPost(req, res) {
       if (idleMs !== null) slot.idleTimer = setTimeout(idleReclaim, idleMs);
       else slot.idleTimer = null;
     } else {
+      if (!slot.closing && !slot.pumpEnded && !slot.abort?.signal?.aborted) {
+        slot.normalFinishClose = true;
+      }
       try { input.close(); } catch {}
     }
   };
@@ -5189,11 +5555,55 @@ async function handleChatPost(req, res) {
           }
         }
         if (m.type === 'assistant' && Array.isArray(m.message?.content)) {
+          const mainToolBlocks = m.parent_tool_use_id == null
+            ? m.message.content.filter((b) => b?.type === 'tool_use' && b.id)
+            : [];
+          if (mainToolBlocks.length) {
+            const msgId = m.message?.id || null;
+            if (msgId ? msgId !== slot.turnLastAssistantMsgId : mainToolBlocks.some((b) => !slot.turnToolUses?.has(b.id))) {
+              slot.turnStepSeq = (slot.turnStepSeq | 0) + 1;
+              if (msgId) slot.turnLastAssistantMsgId = msgId;
+            }
+            for (const b of mainToolBlocks) {
+              recordMainTurnToolUse(slot, b.id, b.name, b.input, slot.turnStepSeq);
+            }
+          }
           for (const b of m.message.content) {
             if (b?.type === 'tool_use' && (b.name === 'Task' || b.name === 'Agent')) slot.turnSubagentSeen = true;
             // 选择性停止:记下 Bash run_in_background 的 tool_use_id,task_started 时反查判 shell
             if (b?.type === 'tool_use' && b.name === 'Bash' && b.input?.run_in_background === true) slot.bgBashToolIds.add(b.id);
           }
+        }
+        // r316: 主代理 tool_result 成功时记录最近成功步骤序号（用于回合末步骤对账，不误杀同一步并行被拦工具）。
+        if (m.type === 'user' && m.parent_tool_use_id == null && Array.isArray(m.message?.content)) {
+          for (const b of m.message.content) {
+            if (b?.type === 'tool_result' && b.is_error !== true && b.tool_use_id && slot.turnToolUses?.has(b.tool_use_id)) {
+              const info = slot.turnToolUses.get(b.tool_use_id);
+              slot.turnSucceededStepSeq = Math.max(typeof slot.turnSucceededStepSeq === 'number' ? slot.turnSucceededStepSeq : -1, info.stepIndex);
+            }
+          }
+        }
+        // r316: 记录主代理在 auto 档下的分类器显式 blocked 拦截（过滤无结论 unavailable 与子代理 agent_id，且要求生效模式仍为 auto）。
+        if (
+          m.type === 'system'
+          && m.subtype === 'permission_denied'
+          && slot.headless !== true
+          && slot.guiMode === 'auto'
+          && effectiveSlotMode(slot) === 'auto'
+          && !m.agent_id
+          && m.decision_reason_type === 'classifier'
+          && denialKind(m.decision_reason_type, m.decision_reason, m.message) === 'blocked'
+          && m.tool_use_id
+        ) {
+          const tracked = slot.turnToolUses?.get(m.tool_use_id);
+          if (!(slot.turnBlockedDenials instanceof Map)) slot.turnBlockedDenials = new Map();
+          slot.turnBlockedDenials.set(m.tool_use_id, {
+            toolName: m.tool_name || tracked?.toolName || 'unknown',
+            toolUseId: m.tool_use_id,
+            decisionReason: m.decision_reason || m.message || '',
+            message: m.message || '',
+            stepIndex: tracked ? tracked.stepIndex : (slot.turnStepSeq || 0),
+          });
         }
         // F2:CronCreate 成功 = 本会话有内存 cron(/loop 的正解),调度器就跑在这个 CLI 进程里,
         // 15 分钟 idle 回收 = 循环静默死。只改 slot 上的簿记,不碰任何时序。
@@ -5310,6 +5720,9 @@ async function handleChatPost(req, res) {
         // 用户以为在跑自动档、实际是逐步确认。只读 + 发一行,不碰任何时序与 slot 生命周期。
         if (m.type === 'system' && m.subtype === 'init') {
           slot.effectiveMode = m.permissionMode;
+          if (typeof m.permissionMode === 'string' && VALID_PERMISSION_MODES.has(m.permissionMode) && m.permissionMode !== slot.sdkMode) {
+            slot.sdkMode = m.permissionMode;
+          }
           // r103:GUI 侧认定的窗口随 init 下发(徽章分母据此不被 CLI 自报值顶掉)。
           // 只发一行系统消息,不碰任何时序;无解析(官方 OAuth / 规则未命中)不发,
           // 前端保持"采 CLI 自报"的旧行为。
@@ -5324,6 +5737,9 @@ async function handleChatPost(req, res) {
           }
           const mismatch = permissionModeMismatch(slot.guiMode, m.permissionMode);
           if (mismatch) deliverModeMismatch(slot, mismatch);
+          if (typeof m.permissionMode === 'string' && m.permissionMode && m.permissionMode !== 'auto' && slot.sessionId) {
+            cleanupSessionAutoDenialState(slot.sessionId, { reason: '生效模式非自动模式' });
+          }
           if (slot.autoDowngrade) {
             deliverModeMismatch(slot, slot.autoDowngrade);
             slot.autoDowngrade = null;
@@ -5378,6 +5794,156 @@ async function handleChatPost(req, res) {
           lastResultLine = line;
           slot.lastResultAt = Date.now(); // stop 端点优雅窗判据(见 /stop 注释)
           slot.lastResultError = !!m.is_error; // R13:本回合真实终态用(completed / failed)
+          // r316: 续跑回合结算立即回收未消费的一次性精准令牌。
+          releaseActiveContinuationToken(slot);
+          // r316: 按步骤序号末段对账 —— 仅在 finalize() 关流之前推送熔断事件（result → auto_denial_circuit_open → done）并建事后操作卡。
+          if (
+            slot.headless !== true
+            && slot.guiMode === 'auto'
+            && effectiveSlotMode(slot) === 'auto'
+            && !slot.closing
+            && typeof slot.sessionId === 'string'
+            && slot.sessionId
+            && Array.isArray(m.permission_denials)
+            && m.permission_denials.length > 0
+            && slot.turnBlockedDenials instanceof Map
+            && slot.turnBlockedDenials.size > 0
+          ) {
+            const seenIds = new Set();
+            const candidates = [];
+            const minSuccessStep = typeof slot.turnSucceededStepSeq === 'number' ? slot.turnSucceededStepSeq : -1;
+            const handledStep = typeof slot.turnClassifierHandledStep === 'number' ? slot.turnClassifierHandledStep : -1;
+            for (let idx = 0; idx < m.permission_denials.length; idx += 1) {
+              const denial = m.permission_denials[idx];
+              if (!denial || typeof denial !== 'object') continue;
+              if (denial.auto_mode_unchecked != null) continue;
+              const toolUseId = typeof denial.tool_use_id === 'string' ? denial.tool_use_id : '';
+              if (!toolUseId || seenIds.has(toolUseId)) continue;
+              const blocked = slot.turnBlockedDenials.get(toolUseId);
+              if (!blocked) continue;
+              if (blocked.stepIndex < minSuccessStep || blocked.stepIndex <= handledStep) continue;
+              seenIds.add(toolUseId);
+              const tracked = slot.turnToolUses?.get(toolUseId);
+              candidates.push({
+                order: idx,
+                stepIndex: blocked.stepIndex,
+                toolName: denial.tool_name || blocked.toolName || tracked?.toolName || 'unknown',
+                toolInput: (denial.tool_input && typeof denial.tool_input === 'object') ? denial.tool_input : (tracked?.toolInput || {}),
+                toolUseId,
+                decisionReason: blocked.decisionReason || blocked.message || '',
+              });
+            }
+            candidates.sort((a, b) => (a.stepIndex - b.stepIndex) || (a.order - b.order));
+            let circuitSent = false;
+            const targetSid = slot.sessionId;
+            for (const item of candidates) {
+              const fp = toolCallFingerprint(item.toolName, item.toolInput);
+              const cb = checkContinuationCircuitBreaker(targetSid, fp);
+              if (cb.blocked) {
+                if (!circuitSent) {
+                  circuitSent = true;
+                  deliverLine(slot, JSON.stringify({
+                    type: 'system',
+                    subtype: 'auto_denial_circuit_open',
+                    tool_name: item.toolName,
+                    tool_use_id: item.toolUseId,
+                    reason: cb.reason,
+                    message: cb.message,
+                    session_id: targetSid,
+                    uuid: randomUUID(),
+                  }));
+                }
+                continue;
+              }
+              const guards = evaluateNoAlwaysGuards({
+                toolName: item.toolName,
+                toolInput: item.toolInput,
+                cwd: slot.cwd,
+                home: homedir(),
+                workspaceDirs: slotWorkspaceDirs(slot),
+                mode: 'auto',
+              });
+              const targetRules = guards.alwaysRules;
+              requestAutoDenialCard({
+                sessionId: targetSid,
+                cwd: slot.cwd,
+                toolName: item.toolName,
+                toolInput: item.toolInput,
+                toolUseID: item.toolUseId,
+                decisionReason: item.decisionReason,
+                noAlways: guards.noAlways,
+                noAlwaysReason: guards.noAlwaysReason,
+                alwaysRules: targetRules,
+                procId: slot.runId || null,
+              }, {
+                onRespond: async ({ decision, always, isStillActive }) => {
+                  if (decision !== 'allow') return { autoContinue: false };
+                  if (!isStillActive() || !sessionIsStillAutoMode(targetSid)) return { stale: true };
+                  const cbNow = checkContinuationCircuitBreaker(targetSid, fp);
+                  if (cbNow.blocked) {
+                    const err = new Error(cbNow.message);
+                    err.status = 409;
+                    err.code = 'AUTO_CONTINUE_CIRCUIT_OPEN';
+                    throw err;
+                  }
+                  const denialId = randomUUID();
+                  if (always) {
+                    await appendUserAllowRules(targetRules, { onSelfPermWrite: noteSelfPermissionWrite, cwd: slot.cwd });
+                    if (!isStillActive() || !sessionIsStillAutoMode(targetSid)) return { stale: true };
+                    let hotApplied = false;
+                    try {
+                      const hotRes = await applySlotAllowRules(targetSid, targetRules);
+                      hotApplied = hotRes.hotApplied === true;
+                    } catch {
+                      hotApplied = false;
+                    }
+                    if (!isStillActive() || !sessionIsStillAutoMode(targetSid)) return { stale: true };
+                    const issued = issueContinuationTicket(targetSid, {
+                      denialId,
+                      fp,
+                      toolName: item.toolName,
+                      toolUseId: item.toolUseId,
+                      mode: 'auto',
+                    });
+                    if (!issued.ok) {
+                      const err = new Error(issued.error);
+                      err.status = 409;
+                      err.code = issued.code || 'AUTO_CONTINUE_CIRCUIT_OPEN';
+                      throw err;
+                    }
+                    if (!hotApplied) {
+                      grantOneTimeAutoAllow(targetSid, item.toolName, item.toolInput, { denialId });
+                    }
+                    return {
+                      autoContinue: true,
+                      rules: targetRules,
+                      hotApplied,
+                      continuation: { sessionId: targetSid, denialId },
+                    };
+                  }
+                  const issued = issueContinuationTicket(targetSid, {
+                    denialId,
+                    fp,
+                    toolName: item.toolName,
+                    toolUseId: item.toolUseId,
+                    mode: 'auto',
+                  });
+                  if (!issued.ok) {
+                    const err = new Error(issued.error);
+                    err.status = 409;
+                    err.code = issued.code || 'AUTO_CONTINUE_CIRCUIT_OPEN';
+                    throw err;
+                  }
+                  grantOneTimeAutoAllow(targetSid, item.toolName, item.toolInput, { denialId });
+                  return {
+                    autoContinue: true,
+                    continuation: { sessionId: targetSid, denialId },
+                  };
+                },
+              });
+            }
+          }
+          resetTurnAutoDenialTracking(slot);
           if (slot.metricsTracker && !slot.closing) {
             const settledMetrics = slot.metricsTracker.onResult(m, Date.now());
             if (settledMetrics && !slot.closing) {
@@ -5463,6 +6029,9 @@ async function handleChatPost(req, res) {
         }
       }
     } catch (e) {
+      slot.pumpFailed = true;
+      slot.normalFinishClose = false;
+      slot.replacingForRebuild = false;
       if (!isSelfAbortError(e, abort.signal)) {
         await clearRewindOnStartFailure(e?.message || String(e)); // r217(接口 3.3):启动阶段报错退出 → 删回退点、先发 cgui_rewind_cleared
         // r225:命令行拒收执行前检查的设置时会话起不来,日志带上这份配置便于对照。第 20e 条:只在起进程阶段(吐出 init 之前)写;
@@ -5486,6 +6055,7 @@ async function handleChatPost(req, res) {
 
   // R13 / r313:等本回合的进程开口(及必要的 initialize 安全设置/受控 MCP 强校验),共享同一 15s 启动超时。
   const abortInitVerifyFailure = (reasonMsg) => {
+    releaseActiveContinuationToken(slot);
     slot.closing = true;
     slot.headless = false;
     slot.headlessDenyCount = 0;
@@ -6217,6 +6787,7 @@ const UNKNOWN_ASK_BOUNDARY = '(命令行询问原因未知,按越界处理)';
 export function rejudgePendingForMode(mode, r, { thirdParty = false } = {}) {
   const toolName = r?.toolName;
   if (toolName === 'AskUserQuestion') return null;
+  if (r?.autoModeUnchecked === true || r?.requireUserConfirmed === true) return null;
   if (toolName === 'ExitPlanMode') return autoDecide(mode, toolName, r.toolInput, null);
   if (mode === 'bypassPermissions') return { decision: 'allow' };
   if (mode === 'dontAsk') {
@@ -6272,6 +6843,9 @@ async function respondPermissionModeSwitch(res, sessionId, mode, switchKey) {
   const resolvedMode = effectiveMode || mode;
   const tpForRejudge = resolvedMode === 'auto' && !settingsProviderIsOfficial();
   if (delivered > 0 || attempted === 0) {
+    if (resolvedMode !== 'auto') {
+      cleanupSessionAutoDenialState(sessionId, { reason: '权限模式已切出自动档' });
+    }
     try {
       resolvePendingForSession(
         sessionId,
@@ -6471,23 +7045,25 @@ function applyEffortForBusySlot(procs, sessionId, effort) {
   if (!hit) return null;
   const { slot } = hit;
   if (slot.currentEffort === effort || typeof slot.query?.applyFlagSettings !== 'function') return null;
-  let pending;
-  try {
-    pending = slot.query.applyFlagSettings({ effortLevel: effort });
-  } catch (e) {
-    console.warn(`[chat] 推入前热切思考强度失败(${effort}):`, e?.message || e);
-    return null;
-  }
-  return withControlTimeout(Promise.resolve(pending), QUEUE_EFFORT_HOT_SWITCH_TIMEOUT_MS, '切换思考强度')
-    .then(() => {
-      slot.currentEffort = effort;
-      return true;
-    })
-    .catch((e) => {
-      if (e?.controlTimeout) slot.currentEffort = undefined;
+  return enqueueSlotFlagSettings(slot, () => {
+    let pending;
+    try {
+      pending = slot.query.applyFlagSettings({ effortLevel: effort });
+    } catch (e) {
       console.warn(`[chat] 推入前热切思考强度失败(${effort}):`, e?.message || e);
       return false;
-    });
+    }
+    return withControlTimeout(Promise.resolve(pending), QUEUE_EFFORT_HOT_SWITCH_TIMEOUT_MS, '切换思考强度')
+      .then(() => {
+        slot.currentEffort = effort;
+        return true;
+      })
+      .catch((e) => {
+        if (e?.controlTimeout) slot.currentEffort = undefined;
+        console.warn(`[chat] 推入前热切思考强度失败(${effort}):`, e?.message || e);
+        return false;
+      });
+  });
 }
 
 // r237-2:steer 热切前的只读预检(口径与 acceptSteer / pushToBusySlot(priority:null) / promote 对齐),
@@ -7392,6 +7968,9 @@ export function applyStop(slot, pid, flags) { // export 仅为可单测(check-st
   // Promise(deny,防 CLI 永久挂死)+ 按 sessionId 广播 permission:resolved,前端经现成 WS 路径
   // 自动清掉【该会话】的卡片,天然分屏隔离。hard 与选择性两条路径都要清,故置于分支之前。
   // r313:按 procId 精准清理,避免同 sessionId 下多槽位时误杀存活槽位卡。
+  // r316:停止回合立即回收本续跑未消费令牌并清场该会话自动模式拦截状态。
+  releaseActiveContinuationToken(slot);
+  if (slot?.sessionId) cleanupSessionAutoDenialState(slot.sessionId, { reason: '回合已停止' });
   try { dropPendingForSlot(slot, pid, { reason: 'CLI 进程已退出' }); } catch {}
 
   if (hard) {

@@ -1,7 +1,7 @@
 // r244:主会话消息列表(MessageList)与它画的几类专用行从 App.jsx 原样搬出,主会话页面与子代理页面共用同一份。
 // 纯搬移:组件体、回调与 memo 一字未改;不传 onRetryTurn / onRollback / onFork 时对应按钮不画(子代理页面就是这么用的)。
 import React, { useRef, useState } from 'react';
-import { Shield } from './Icon.jsx';
+import { Shield, ShieldAlert } from './Icon.jsx';
 import { isDontAskDenial, DONT_ASK_DENY_TEXT } from '../../../server/utils/cli-strings.js';
 import { isInterruptMarker, INTERRUPT_NOTICE_TEXT } from '../utils/localNotice.js';
 import { MessageBubble } from './MessageBubble.jsx';
@@ -76,6 +76,26 @@ export function DenialNotice({ denial }) {
       <div className="min-w-0 text-[11px] font-body leading-snug">
         <span className="text-ink-muted">已拒绝 {tool}{src ? `（${src}）` : ''}</span>
         {shown && <span className="text-ink-faint" title={dontAsk ? denial.message : undefined}>：{shown}</span>}
+      </div>
+    </div>
+  );
+}
+
+// r316: 自动模式续跑防死循环熔断提示条（SSE system/auto_denial_circuit_open）。
+export function AutoDenialCircuitOpenNotice({ notice }) {
+  const tool = notice?.toolName ? `（${notice.toolName}）` : '';
+  return (
+    <div
+      data-testid="auto-denial-circuit-open"
+      data-reason={notice?.reason || ''}
+      className="max-w-[var(--content-max)] mx-auto px-4 py-2"
+    >
+      <div className="rounded-lg border border-amber-300/80 bg-amber-50/90 px-3 py-2 flex items-start gap-2 text-[12px] font-body leading-snug text-amber-900">
+        <ShieldAlert size={14} className="shrink-0 mt-0.5 text-amber-700" />
+        <div className="min-w-0">
+          <span className="font-medium">自动续跑已暂停{tool}：</span>
+          <span>{notice?.message || '自动续跑已触发防死循环熔断保护，请手动发送消息继续。'}</span>
+        </div>
       </div>
     </div>
   );
@@ -181,6 +201,8 @@ export const MessageList = React.memo(function MessageList({ messages, onRetryTu
         ? <PeerMessageBubble message={msg} />
         : msg.type === 'denial'
         ? <DenialNotice denial={msg} />
+        : msg.type === 'denial-circuit-open'
+        ? <AutoDenialCircuitOpenNotice notice={msg} />
         : msg.type === 'model-fallback'
         ? <ModelFallbackNotice notice={msg} />
         // r246:命令行写进记录的打断标记(`[Request interrupted by user]` 等)不是用户提问,不走下面兜底的用户气泡

@@ -16,7 +16,7 @@ import { GoalBar } from './GoalBar.jsx';
 import { SessionMonitorDrawer } from './SessionMonitorDrawer.jsx';
 import { ImageLightbox } from './ImageLightbox.jsx';
 import { AnchoredPopover, ModelSelector } from './SessionSelectors.jsx';
-import { isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp } from '../utils/steerQueue.js';
+import { isAutoContinueItem, isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp } from '../utils/steerQueue.js';
 import { holdReasonText } from '../utils/backgroundDrain.js';
 import { QUEUE_NOTICE } from '../utils/nativeQueue.js';
 import { ElapsedTime } from './LoadingBits.jsx';
@@ -365,6 +365,7 @@ function steerBlockTitle(canSteer, queueItems) {
     case 'review': return '队列最前面有一条并入结果无法确认的消息：先「取回为新消息」「保留不发」或删除它，后面的消息才能并入。';
     case 'claiming': return '队列最前面有一条消息正在安全取回，完成后才能并入下一条。';
     case 'bg-sending': return '队列最前面的消息正在自动发出，发出之前不能并入下一条。'; // r196
+    case 'auto-continue': return '队列最前面是一条自动续跑消息，需等当前回合结束后自动发出，不能并入当前回合。';
     case 'hidden': return '队列最前面还有一条系统消息（如计划续跑）尚未处理，处理完成后才能并入。';
     default: return '队列最前面没有可并入的消息。消息留在队列中，回合结束后自动发出。';
   }
@@ -402,7 +403,7 @@ function chatInputPropsEqual(prev, next) {
 }
 const NO_ATTACHMENTS = Object.freeze([]);
 
-export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, mobileChrome = false }) {
+export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, mobileChrome = false, onAutoContinue = null }) {
   const [text, setText] = useState('');
   // 编辑重发态(#4):点击「重新编辑并发送」后进入。此时历史消息尚未被破坏,
   // 按 Esc 可整条取消(清空输入+通知上层撤销待回滚),给用户反悔余地。
@@ -1083,7 +1084,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       for (let i = queueItems.length - 1; i >= 0; i--) {
         const q = queueItems[i];
         if (isDelivered(q) && q.delivery.state !== 'queued') continue;
-        if (!q?.hidden && !isSteerBarrier(q) && q?.steerState !== 'kept') { lastIdx = i; break; }
+        if (!q?.hidden && !isAutoContinueItem(q) && !isSteerBarrier(q) && q?.steerState !== 'kept') { lastIdx = i; break; }
       }
       if (lastIdx >= 0 && onEditFromQueue) {
         e.preventDefault();
@@ -1170,6 +1171,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         <PermissionPrompt
           sessionId={sessionId}
           tabIndex={tabIndex}
+          onAutoContinue={onAutoContinue}
           onExecutePlan={() => {
             // 批准计划 → 只同步本会话 GUI 档位为 acceptEdits。SDK 引擎下模型在同一回合内
             // 继续执行(approvePlan 已 allow ExitPlanMode + 切活跃 query 档位),无需另起回合。
@@ -1604,12 +1606,14 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               )}
             </div>
             <ul className="divide-y divide-accent/10">
-              {queueItems.map((q, i) => (
+              {queueItems.map((q, i) => {
                 // 隐藏续跑消息(如计划执行)不在队列里显示(#5)。返回 null 而不是过滤数组 ——
                 // 编辑/删除回调按下标操作 store,索引必须与 store 对齐。
                 // 已并入、等模型读到的条目(r223 起是已交给命令行的 steering 条目;读到要等下一个工具调用,实测几秒~几分钟)
                 // 照常画出,状态行写清它在等什么:队首卡在它身上时「⚡ 并入」是灰的,r116 起如实画出来,不让按钮灰得没头没脑。
-                q.hidden ? null :
+                if (q.hidden) return null;
+                const label = q.text || q.opts?.displayText || '';
+                return (
                 <li key={q.queueId || `${q.queuedAt}-${i}`} data-testid="queue-item" className="px-3 py-1.5 flex items-start gap-2 group hover:bg-accent/5">
                   <span className="text-[10px] text-ink-faint font-mono shrink-0 mt-0.5">#{i + 1}</span>
                   <div className="flex-1 min-w-0">
@@ -1617,7 +1621,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                         display,产物 CSS 里 .block 在后、同权重把它覆盖掉,line-clamp 完全
                         空转 —— 60 行的消息会把排队条撑到 650px。truncate = nowrap + 省略号,
                         一行高度与消息长短无关;全文仍走 title 悬停。 */}
-                    <span className={`block truncate leading-snug ${isSteeringItem(q) ? 'text-ink-faint' : 'text-ink-soft'}`} title={q.text}>{q.text}</span>
+                    <span className={`block truncate leading-snug ${isSteeringItem(q) ? 'text-ink-faint' : 'text-ink-soft'}`} title={label}>{label}</span>
                     {/* r116:在途并入的可见形态 —— 它在等模型读到它(落盘要等下一个工具调用),
                         秒表如实告诉用户"等了多久"(没有秒表就看不出是卡住还是在等)。
                         它没有按钮:结果未定,不给撤回/删除(那会与对账竞态)。
@@ -1662,8 +1666,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                         </button>
                       </>
                     )}
-                    {/* r223:已交给命令行的条目只有 queued 可取出(先撤回,确认后回填) */}
-                    {onEditFromQueue && !isSteerBarrier(q) && (!isDelivered(q) || q.delivery.state === 'queued') && (
+                    {/* r223:已交给命令行的条目只有 queued 可取出(先撤回,确认后回填); r316:自动续跑条目跳过编辑以防丢失 denialId */}
+                    {onEditFromQueue && !isAutoContinueItem(q) && !isSteerBarrier(q) && (!isDelivered(q) || q.delivery.state === 'queued') && (
                       <button
                         onClick={() => onEditFromQueue(q.queueId)}
                         className="p-1 hover:bg-accent/15 rounded"
@@ -1701,7 +1705,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                     )}
                   </div>
                 </li>
-              ))}
+                );
+              })}
             </ul>
           </div>
         )}

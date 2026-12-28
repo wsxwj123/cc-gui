@@ -35,6 +35,11 @@ import { checkQuotaConfig, sameHostURL } from '../services/provider-quota.js';
 // r126:GUI 配置 json 的守卫读写 —— 读不出(半写 / 损坏)就不许写、首读先备份、修好即恢复(BRIEF-r126)。
 import { readJsonGuarded, assertWritable, corruptWarning, isConfigGuardError, sendConfigGuardError } from '../utils/guarded-json.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
+import { atomicWriteJson } from '../utils/atomic-json.js';
+import { withSettingsWriteLock } from '../utils/settings-lock.js';
+import { isSafeAlwaysAllowRule } from '../utils/permission-rules.js';
+import { revokeAllAutoDenialState } from '../services/auto-denial.js';
+import { dropAllAutoDenials } from './permissions.js';
 
 const execFileP = promisify(execFile);
 const CC_SWITCH_DB = join(homedir(), '.cc-switch', 'cc-switch.db');
@@ -43,6 +48,89 @@ const sendRouteError = (res, err) => (isConfigGuardError(err) ? sendConfigGuardE
 
 const router = Router();
 const SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
+const parseJsonStripBom = (raw) => JSON.parse(String(raw || '').replace(/^\uFEFF/, ''));
+
+export { withSettingsWriteLock };
+
+/**
+ * r316: 在全局串行写锁下，将精确权限规则去重追加写入用户级 settings.json 的 permissions.allow。
+ * 写盘前逐条执行安全底线校验（拒绝宽泛/畸形/受保护路径规则）；
+ * 文件不存在时安全初始化新建；存在但 JSON 损坏时抛 409 SETTINGS_CORRUPTED（原文件逐字节不变，读盘前剥离 UTF-8 BOM）；
+ * 零增量（规则已全部存在）时短路返回，不写盘也不置位自写标记；
+ * 存在且有增量时滚动备份并复用 atomicWriteJson 原子落盘，随后触发自写权限通知豁免无谓冷启。
+ */
+export async function appendUserAllowRules(
+  ruleStrings,
+  { settingsPath = SETTINGS_PATH, onSelfPermWrite = null, home = homedir(), cwd = null } = {},
+) {
+  const normalized = Array.isArray(ruleStrings)
+    ? [...new Set(ruleStrings.filter((r) => typeof r === 'string' && r.trim()).map((r) => r.trim()))]
+    : [];
+  if (!normalized.length) return { rules: [], added: [] };
+  for (const rule of normalized) {
+    if (!isSafeAlwaysAllowRule(rule, { home, cwd })) {
+      const err = new Error(`拒绝写入不安全或格式非法的永久权限规则：${rule}`);
+      err.status = 409;
+      err.code = 'ALWAYS_ALLOW_SUPPRESSED';
+      throw err;
+    }
+  }
+  return withSettingsWriteLock(async () => {
+    let existed = false;
+    let data = {};
+    try {
+      const raw = await readFile(settingsPath, 'utf-8');
+      existed = true;
+      let parsed;
+      try {
+        parsed = parseJsonStripBom(raw);
+      } catch {
+        const err = new Error('settings.json 已损坏（非法 JSON），拒绝写入永久权限规则，请先手动修复');
+        err.status = 409;
+        err.code = 'SETTINGS_CORRUPTED';
+        throw err;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        const err = new Error('settings.json 已损坏（非法 JSON），拒绝写入永久权限规则，请先手动修复');
+        err.status = 409;
+        err.code = 'SETTINGS_CORRUPTED';
+        throw err;
+      }
+      data = parsed;
+    } catch (err) {
+      if (err?.code === 'SETTINGS_CORRUPTED') throw err;
+      if (err?.code !== 'ENOENT') throw err;
+      existed = false;
+      data = {};
+    }
+    const perms = (data.permissions && typeof data.permissions === 'object' && !Array.isArray(data.permissions))
+      ? { ...data.permissions }
+      : {};
+    const existingAllow = Array.isArray(perms.allow) ? perms.allow.filter((r) => typeof r === 'string') : [];
+    const allowSet = new Set(existingAllow);
+    const added = [];
+    for (const rule of normalized) {
+      if (!allowSet.has(rule)) {
+        allowSet.add(rule);
+        existingAllow.push(rule);
+        added.push(rule);
+      }
+    }
+    if (existed && added.length === 0) {
+      return { rules: normalized, added: [], allow: existingAllow };
+    }
+    perms.allow = existingAllow;
+    const next = { ...data, permissions: perms };
+    if (existed && settingsPath === SETTINGS_PATH) {
+      await backupSettings(new Date().toISOString().replace(/[:.]/g, '-'));
+    }
+    await atomicWriteJson(settingsPath, next);
+    if (settingsPath === SETTINGS_PATH && typeof onSelfPermWrite === 'function') {
+      try { onSelfPermWrite(); } catch {}
+    }
+    return { rules: normalized, added, allow: existingAllow };
+  });
+}
 
 // BK-8:每次 provider 切换都会备份 settings.json 到 .${ts}.bak。备份后清理旧的,
 // 只保留最近 KEEP 个,避免频繁切 provider 在 ~/.claude/ 无限堆积 .bak 文件。
@@ -143,7 +231,7 @@ function mergeProviderEnv(currentEnv = {}, providerEnv = {}) {
 // 只给读路径(GET 展示)用:读不出当 {}。r145 F1:要写回 settings.json 的路径一律改用
 // readClaudeSettingsForWrite —— 存在但读不出 / 解析失败时抛 409、不写,不能把 {} 写回去冲掉 hooks 等。
 async function readCurrentSettings() {
-  try { return JSON.parse(await readFile(SETTINGS_PATH, 'utf-8')); }
+  try { return parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8')); }
   catch { return {}; }
 }
 // 全新机器(从未跑过 claude)没有 ~/.claude.json,终端交互式 claude 会进"首次引导向导"
@@ -250,26 +338,28 @@ function isThirdPartyEnv(env) {
 // 只在「该开」时动手(第三方 + 偏好 auto/on):官方渠道或偏好 off 一律不写,启动重应用
 // 是补写遗漏,不是清理用户配置。
 export async function reapplyPromptCacheForActiveProvider({ reason = 'boot' } = {}) {
-  let cur;
-  try { cur = JSON.parse(await readFile(SETTINGS_PATH, 'utf-8')); }
-  catch (e) { return { changed: false, reason: e?.code === 'ENOENT' ? 'no-settings' : 'unreadable' }; }
-  if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return { changed: false, reason: 'unreadable' };
-  const env = { ...(cur.env || {}) };
-  const thirdParty = isThirdPartyEnv(env);
-  const before = promptCacheKeys(env);
-  const { mode, memo } = await readPromptCachePref();
-  if (!resolvePromptCacheOn(mode, thirdParty)) {
-    return { changed: false, thirdParty, keys: before, reason: 'not-applicable' };
-  }
-  await applyPromptCacheWithMemo(env, true, mode, memo);
-  const keys = promptCacheKeys(env);
-  if (PROMPT_CACHE_KEY_FIELDS.every((k) => before[k] === keys[k])) {
-    return { changed: false, thirdParty, keys, reason: 'already-applied' };
-  }
-  // 与五条切换路径、PUT 同口径:直写 settings.json 前先备份(BK-8 的滚动 3 份)。
-  await backupSettings(new Date().toISOString().replace(/[:.]/g, '-'));
-  await writeFile(SETTINGS_PATH, JSON.stringify({ ...cur, env }, null, 2));
-  return { changed: true, thirdParty, keys, reason };
+  return withSettingsWriteLock(async () => {
+    let cur;
+    try { cur = parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8')); }
+    catch (e) { return { changed: false, reason: e?.code === 'ENOENT' ? 'no-settings' : 'unreadable' }; }
+    if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return { changed: false, reason: 'unreadable' };
+    const env = { ...(cur.env || {}) };
+    const thirdParty = isThirdPartyEnv(env);
+    const before = promptCacheKeys(env);
+    const { mode, memo } = await readPromptCachePref();
+    if (!resolvePromptCacheOn(mode, thirdParty)) {
+      return { changed: false, thirdParty, keys: before, reason: 'not-applicable' };
+    }
+    await applyPromptCacheWithMemo(env, true, mode, memo);
+    const keys = promptCacheKeys(env);
+    if (PROMPT_CACHE_KEY_FIELDS.every((k) => before[k] === keys[k])) {
+      return { changed: false, thirdParty, keys, reason: 'already-applied' };
+    }
+    // 与五条切换路径、PUT 同口径:直写 settings.json 前先备份(BK-8 的滚动 3 份)。
+    await backupSettings(new Date().toISOString().replace(/[:.]/g, '-'));
+    await atomicWriteJson(SETTINGS_PATH, { ...cur, env });
+    return { changed: true, thirdParty, keys, reason };
+  });
 }
 
 // GET/PUT 的公共响应体。cliSnapshotSupported=false 时前端要说明"当前 claude 版本不支持
@@ -309,16 +399,19 @@ router.put('/prompt-cache', async (req, res) => {
   const mode = req.body?.mode;
   if (!PROMPT_CACHE_MODES.includes(mode)) return res.status(400).json({ error: 'mode 必须是 auto/on/off' });
   try {
-    // r145 F1:settings.json 损坏 / 读不出 → 409,偏好也不改(先于 updatePrefs)。
-    const cur = await readClaudeSettingsForWrite();
-    const env = { ...(cur.env || {}) };
-    const { memo } = await readPromptCachePref();
-    const nextMemo = applyPromptCacheEnv(env, resolvePromptCacheOn(mode, isThirdPartyEnv(env)), memo);
-    await updatePrefs((prefs) => { prefs.promptCache = { mode, memo: nextMemo }; });
-    // 与五条 provider 切换路径同口径:直写 settings.json 前先备份(BK-8 的滚动 3 份)。
-    await backupSettings(new Date().toISOString().replace(/[:.]/g, '-'));
-    await writeFile(SETTINGS_PATH, JSON.stringify({ ...cur, env }, null, 2));
-    res.json({ ok: true, ...promptCacheState(env, mode) });
+    const out = await withSettingsWriteLock(async () => {
+      // r145 F1:settings.json 损坏 / 读不出 → 409,偏好也不改(先于 updatePrefs)。
+      const cur = await readClaudeSettingsForWrite();
+      const env = { ...(cur.env || {}) };
+      const { memo } = await readPromptCachePref();
+      const nextMemo = applyPromptCacheEnv(env, resolvePromptCacheOn(mode, isThirdPartyEnv(env)), memo);
+      await updatePrefs((prefs) => { prefs.promptCache = { mode, memo: nextMemo }; });
+      // 与五条 provider 切换路径同口径:直写 settings.json 前先备份(BK-8 的滚动 3 份)。
+      await backupSettings(new Date().toISOString().replace(/[:.]/g, '-'));
+      await atomicWriteJson(SETTINGS_PATH, { ...cur, env });
+      return promptCacheState(env, mode);
+    });
+    res.json({ ok: true, ...out });
   } catch (err) {
     sendRouteError(res, err);
   }
@@ -736,7 +829,7 @@ router.put('/project-hooks', async (req, res) => {
 router.get('/global-hooks', async (_req, res) => {
   try {
     if (!existsSync(SETTINGS_PATH)) return res.json({ hooks: {} });
-    const data = JSON.parse(await readFile(SETTINGS_PATH, 'utf-8'));
+    const data = parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8'));
     res.json({ hooks: data.hooks || {} });
   } catch (e) { res.status(500).json({ error: 'settings.json 不是合法 JSON: ' + e.message }); }
 });
@@ -744,14 +837,17 @@ router.put('/global-hooks', async (req, res) => {
   try {
     const hooks = req.body?.hooks;
     if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) return res.status(400).json({ error: 'hooks 必须是对象' });
-    let data = {};
-    if (existsSync(SETTINGS_PATH)) {
-      try { data = JSON.parse(await readFile(SETTINGS_PATH, 'utf-8')); }
-      catch { return res.status(500).json({ error: 'settings.json 已损坏(非法 JSON),拒绝写入以免覆盖,请先手动修复' }); }
-    }
-    if (Object.keys(hooks).length) data.hooks = hooks; else delete data.hooks;
-    await writeFile(SETTINGS_PATH, JSON.stringify(data, null, 2));
-    res.json({ ok: true });
+    const result = await withSettingsWriteLock(async () => {
+      let data = {};
+      if (existsSync(SETTINGS_PATH)) {
+        try { data = parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8')); }
+        catch { return { status: 500, body: { error: 'settings.json 已损坏(非法 JSON),拒绝写入以免覆盖,请先手动修复' } }; }
+      }
+      if (Object.keys(hooks).length) data.hooks = hooks; else delete data.hooks;
+      await atomicWriteJson(SETTINGS_PATH, data);
+      return { status: 200, body: { ok: true } };
+    });
+    res.status(result.status).json(result.body);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -764,31 +860,34 @@ router.put('/settings-env', async (req, res) => {
     const set = (req.body?.set && typeof req.body.set === 'object' && !Array.isArray(req.body.set)) ? req.body.set : {};
     const del = Array.isArray(req.body?.del) ? req.body.del : [];
     if (!Object.keys(set).length && !del.length) return res.status(400).json({ error: 'set/del 至少一项' });
-    let data = {};
-    if (existsSync(SETTINGS_PATH)) {
-      try { data = JSON.parse(await readFile(SETTINGS_PATH, 'utf-8')); }
-      catch { return res.status(500).json({ error: 'settings.json 已损坏(非法 JSON),拒绝写入以免覆盖,请先手动修复' }); }
-    }
-    const env = { ...(data.env || {}) };
-    for (const [k, v] of Object.entries(set)) env[String(k)] = String(v);
-    for (const k of del) delete env[String(k)];
-    // SSRF 守卫(与 provider 创建/切换同口径,环回放行):env 面板可直写
-    // ANTHROPIC_BASE_URL,绕过 provider 表单的校验 → 在此兜底挡内网地址。
-    for (const k of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_URL']) {
-      if (env[k]) {
-        try { await assertPublicBaseURL(env[k]); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
+    const result = await withSettingsWriteLock(async () => {
+      let data = {};
+      if (existsSync(SETTINGS_PATH)) {
+        try { data = parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8')); }
+        catch { return { status: 500, body: { error: 'settings.json 已损坏(非法 JSON),拒绝写入以免覆盖,请先手动修复' } }; }
       }
-    }
-    if (Object.keys(env).length) data.env = env; else delete data.env;
-    await writeFile(SETTINGS_PATH, JSON.stringify(data, null, 2));
-    res.json(data);
+      const env = { ...(data.env || {}) };
+      for (const [k, v] of Object.entries(set)) env[String(k)] = String(v);
+      for (const k of del) delete env[String(k)];
+      // SSRF 守卫(与 provider 创建/切换同口径,环回放行):env 面板可直写
+      // ANTHROPIC_BASE_URL,绕过 provider 表单的校验 → 在此兜底挡内网地址。
+      for (const k of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_URL']) {
+        if (env[k]) {
+          try { await assertPublicBaseURL(env[k]); } catch (e) { return { status: e.status || 400, body: { error: e.message } }; }
+        }
+      }
+      if (Object.keys(env).length) data.env = env; else delete data.env;
+      await atomicWriteJson(SETTINGS_PATH, data);
+      return { status: 200, body: data };
+    });
+    res.status(result.status).json(result.body);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
 router.get('/settings', async (req, res) => {
   try {
     const raw = await readFile(SETTINGS_PATH, 'utf-8');
-    const parsed = JSON.parse(raw);
+    const parsed = parseJsonStripBom(raw);
     // Strip the bogus `_addProject` field that a prior buggy version of the
     // GUI may have written into settings.json. It's never meant to live here.
     delete parsed._addProject;
@@ -970,35 +1069,38 @@ router.put('/settings', async (req, res) => {
       }
     }
 
-    let current = {};
-    try {
-      current = JSON.parse(await readFile(SETTINGS_PATH, 'utf-8'));
-    } catch (err) {
-      if (err.code !== 'ENOENT') throw err;
-    }
-    // Also scrub any pre-existing `_addProject` pollution from earlier bug.
-    delete current._addProject;
-    const updated = computeUpdatedSettings(current, body, replace);
-    // 原始配置里 model 字段与 env.ANTHROPIC_MODEL 表达同一意图(默认模型),但 env 在
-    // model-resolver 里优先级更高。用户只在 JSON 改 model、不改 env 时,env 会覆盖
-    // model → "改默认模型看起来没生效"(改 sonnet 顶栏仍 haiku)。官方端点下两者不一致
-    // 时以 model 为准对齐 env(与顶栏选模型同时写两者的行为一致)。第三方 provider
-    // (base_url 非官方)下 env.ANTHROPIC_MODEL 是上游真实模型,不动。
-    {
-      const base = String(updated.env?.ANTHROPIC_BASE_URL || '');
-      const official = !base || /\/\/api\.anthropic\.com/.test(base);
-      if (official && updated.model && updated.env?.ANTHROPIC_MODEL && updated.env.ANTHROPIC_MODEL !== updated.model) {
-        updated.env.ANTHROPIC_MODEL = updated.model;
+    const writeRes = await withSettingsWriteLock(async () => {
+      let current = {};
+      try {
+        current = parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8'));
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
       }
-    }
-    // SSRF 守卫(同口径,环回放行):整包 JSON 编辑可写入任意 ANTHROPIC_BASE_URL。
-    for (const k of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_URL']) {
-      if (updated.env?.[k]) {
-        try { await assertPublicBaseURL(updated.env[k]); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
+      // Also scrub any pre-existing `_addProject` pollution from earlier bug.
+      delete current._addProject;
+      const updated = computeUpdatedSettings(current, body, replace);
+      // 原始配置里 model 字段与 env.ANTHROPIC_MODEL 表达同一意图(默认模型),但 env 在
+      // model-resolver 里优先级更高。用户只在 JSON 改 model、不改 env 时,env 会覆盖
+      // model → "改默认模型看起来没生效"(改 sonnet 顶栏仍 haiku)。官方端点下两者不一致
+      // 时以 model 为准对齐 env(与顶栏选模型同时写两者的行为一致)。第三方 provider
+      // (base_url 非官方)下 env.ANTHROPIC_MODEL 是上游真实模型,不动。
+      {
+        const base = String(updated.env?.ANTHROPIC_BASE_URL || '');
+        const official = !base || /\/\/api\.anthropic\.com/.test(base);
+        if (official && updated.model && updated.env?.ANTHROPIC_MODEL && updated.env.ANTHROPIC_MODEL !== updated.model) {
+          updated.env.ANTHROPIC_MODEL = updated.model;
+        }
       }
-    }
-    await writeFile(SETTINGS_PATH, JSON.stringify(updated, null, 2) + '\n');
-    res.json({ ...updated, ...(addedHash ? { addedHash, addedPath, noGitHead, ...gitProbe } : {}) });
+      // SSRF 守卫(同口径,环回放行):整包 JSON 编辑可写入任意 ANTHROPIC_BASE_URL。
+      for (const k of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_URL']) {
+        if (updated.env?.[k]) {
+          try { await assertPublicBaseURL(updated.env[k]); } catch (e) { return { status: e.status || 400, body: { error: e.message } }; }
+        }
+      }
+      await atomicWriteJson(SETTINGS_PATH, updated);
+      return { status: 200, body: { ...updated, ...(addedHash ? { addedHash, addedPath, noGitHead, ...gitProbe } : {}) } };
+    });
+    res.status(writeRes.status).json(writeRes.body);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1023,7 +1125,7 @@ router.get('/provider', async (_req, res) => {
     let env = {};
     let apiKeyHelper = '';
     try {
-      const settings = JSON.parse(await readFile(SETTINGS_PATH, 'utf-8'));
+      const settings = parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8'));
       if (settings && settings.env && typeof settings.env === 'object') env = settings.env;
       if (typeof settings?.apiKeyHelper === 'string') apiKeyHelper = settings.apiKeyHelper;
     } catch {}
@@ -1282,7 +1384,12 @@ router.post('/provider/switch', (req, res) => serializeProviderOp(async () => {
   } finally {
     res.json = sendJson;
     if (held) {
-      if (res.statusCode >= 200 && res.statusCode < 300) await broadcastAutoAuditStatus();
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        // r316: 切换 provider 后立即全局吊销未消费单次放行授权、未核销续跑票据并撤除挂起的事后拦截卡。
+        try { revokeAllAutoDenialState(); } catch {}
+        try { dropAllAutoDenials('服务商已切换'); } catch {}
+        await broadcastAutoAuditStatus();
+      }
       sendJson(held.body);
     }
   }
@@ -1345,36 +1452,38 @@ async function handleProviderSwitch(req, res) {
     // to deepseek. So for official: strip routing/auth env (use OAuth) and any
     // NON-claude model overrides, then write directly (no proxy).
     if (hit.category === 'official') {
-      const current = await readClaudeSettingsForWrite();
-      const env = { ...(current.env || {}) };
-      for (const k of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_ATTRIBUTION_HEADER']) delete env[k];
-      for (const k of Object.keys(env)) {
-        if (/_MODEL$/.test(k) && !isClaudeModel(env[k])) { delete env[k]; delete env[k + '_NAME']; }
-      }
-      // 主对话模型 env.ANTHROPIC_MODEL 取值顺序(切回官方):
-      //   1. 请求里显式选的 Claude 模型;
-      //   2. env 里本来就有、且不是 haiku 的 Claude 模型(保留用户已钉的选择);
-      //   3. 顶层 `model` 是 Claude 且不是 haiku → 用它(用户的全局默认,如 opus);
-      //   4. 都没有 → 官方默认 sonnet。
-      // haiku 防线(用户报"官方默认变 haiku"):env 被钉成 haiku、或顶层 `model` 是
-      // haiku(含别名 "haiku")时都不采用 —— 顶层 `model` 是 cc 给子代理写的默认档,
-      // 直接拿来当主对话模型会让官方主 chat 变 haiku,所以只在非 haiku 时才兜底。
-      if (model && isClaudeModel(model)) {
-        env.ANTHROPIC_MODEL = model;
-      } else if (!isClaudeModel(env.ANTHROPIC_MODEL) || /haiku/i.test(env.ANTHROPIC_MODEL || '')) {
-        const fallback = isClaudeModel(current.model) && !/haiku/i.test(current.model) ? current.model : 'claude-sonnet-4-6';
-        env.ANTHROPIC_MODEL = fallback;
-      }
-      // r89:官方渠道下按类别关掉前缀缓存 env(并把 ENABLE_TOOL_SEARCH 还给用户原值)。
-      await applyProviderPromptCache(env, false);
-      const next = { ...current, env };
-      // `next.model`(子代理默认档,官方下 cc 用 haiku)保持原样,不影响主 chat。
-      const curModel = current.model;
-      if (model && isClaudeModel(model)) next.model = model;
-      else if (isClaudeModel(curModel)) next.model = curModel;
-      const ts = new Date().toISOString().replace(/[:.]/g, '-');
-      await backupSettings(ts);
-      await writeFile(SETTINGS_PATH, JSON.stringify(next, null, 2));
+      await withSettingsWriteLock(async () => {
+        const current = await readClaudeSettingsForWrite();
+        const env = { ...(current.env || {}) };
+        for (const k of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_ATTRIBUTION_HEADER']) delete env[k];
+        for (const k of Object.keys(env)) {
+          if (/_MODEL$/.test(k) && !isClaudeModel(env[k])) { delete env[k]; delete env[k + '_NAME']; }
+        }
+        // 主对话模型 env.ANTHROPIC_MODEL 取值顺序(切回官方):
+        //   1. 请求里显式选的 Claude 模型;
+        //   2. env 里本来就有、且不是 haiku 的 Claude 模型(保留用户已钉的选择);
+        //   3. 顶层 `model` 是 Claude 且不是 haiku → 用它(用户的全局默认,如 opus);
+        //   4. 都没有 → 官方默认 sonnet。
+        // haiku 防线(用户报"官方默认变 haiku"):env 被钉成 haiku、或顶层 `model` 是
+        // haiku(含别名 "haiku")时都不采用 —— 顶层 `model` 是 cc 给子代理写的默认档,
+        // 直接拿来当主对话模型会让官方主 chat 变 haiku,所以只在非 haiku 时才兜底。
+        if (model && isClaudeModel(model)) {
+          env.ANTHROPIC_MODEL = model;
+        } else if (!isClaudeModel(env.ANTHROPIC_MODEL) || /haiku/i.test(env.ANTHROPIC_MODEL || '')) {
+          const fallback = isClaudeModel(current.model) && !/haiku/i.test(current.model) ? current.model : 'claude-sonnet-4-6';
+          env.ANTHROPIC_MODEL = fallback;
+        }
+        // r89:官方渠道下按类别关掉前缀缓存 env(并把 ENABLE_TOOL_SEARCH 还给用户原值)。
+        await applyProviderPromptCache(env, false);
+        const next = { ...current, env };
+        // `next.model`(子代理默认档,官方下 cc 用 haiku)保持原样,不影响主 chat。
+        const curModel = current.model;
+        if (model && isClaudeModel(model)) next.model = model;
+        else if (isClaudeModel(curModel)) next.model = curModel;
+        const ts = new Date().toISOString().replace(/[:.]/g, '-');
+        await backupSettings(ts);
+        await atomicWriteJson(SETTINGS_PATH, next);
+      });
       await writeActiveProviderId(hit.id);
       await unlink(OPENAI_ACTIVE_PATH).catch(() => {});
       await unlink(ANTHROPIC_ACTIVE_PATH).catch(() => {});
@@ -1406,16 +1515,18 @@ async function handleProviderSwitch(req, res) {
     if (snapBase) {
       try { await assertPublicBaseURL(snapBase); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
     }
-    const current = await readClaudeSettingsForWrite(); // 先读:损坏就 409,连备份都不滚
-    await backupSettings(ts);
+    await withSettingsWriteLock(async () => {
+      const current = await readClaudeSettingsForWrite(); // 先读:损坏就 409,连备份都不滚
+      await backupSettings(ts);
 
-    const env = mergeProviderEnv(current.env, snapshot.env || {});
-    // r89:这条是"claude 格式 provider 直写"路径(官方端点,或非官方但没带 token)。
-    // 按 baseURL 判类别:非官方端点才算第三方。
-    await applyProviderPromptCache(env, !!(snapBase && !isOfficialAnthropic(snapBase)));
-    const next = { ...current, env };
-    if (snapshot.model) next.model = snapshot.model;
-    await writeFile(SETTINGS_PATH, JSON.stringify(next, null, 2));
+      const env = mergeProviderEnv(current.env, snapshot.env || {});
+      // r89:这条是"claude 格式 provider 直写"路径(官方端点,或非官方但没带 token)。
+      // 按 baseURL 判类别:非官方端点才算第三方。
+      await applyProviderPromptCache(env, !!(snapBase && !isOfficialAnthropic(snapBase)));
+      const next = { ...current, env };
+      if (snapshot.model) next.model = snapshot.model;
+      await atomicWriteJson(SETTINGS_PATH, next);
+    });
     await ensureOnboardingFlag(); // 非官方分支同样无需登录:跳过终端首次向导
     await writeActiveProviderId(hit.id);
     await unlink(ANTHROPIC_ACTIVE_PATH).catch(() => {});
@@ -1501,44 +1612,48 @@ async function switchToOpenAIUpstream(up, requestedModel, res) {
     return res.status(503).json({ error: 'OpenAI 兼容代理启动失败' });
   }
 
-  // Start from the live settings.json so hooks/permissions survive the switch.
-  const current = await readClaudeSettingsForWrite();
-  const env = { ...(current.env || {}) };
   const targetPort = resolveConfiguredOpenAIProxyPort() !== null
     ? port
     : await pickProxyPort(DAEMON_OPENAI_PORT, port);
-  env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${targetPort}`;
-  // The CLI must send *some* token; the proxy ignores it and injects the real
-  // upstream key itself, so we never expose the real key to the CLI env file
-  // beyond what cc-switch already stores.
-  env.ANTHROPIC_AUTH_TOKEN = 'sk-openai-proxy';
-  env.ANTHROPIC_MODEL = model;
-  // Route subagent aliases (haiku/sonnet/opus/fable) to the provider's tier models so
-  // Task subagents work under the OpenAI backend too. BB6: per-tier mapping when
-  // configured, else all four = model (current BA1 behavior).
-  {
-    const t = resolveTierModels(up.tierModels, model);
-    env.ANTHROPIC_DEFAULT_HAIKU_MODEL = t.haiku;
-    env.ANTHROPIC_DEFAULT_SONNET_MODEL = t.sonnet;
-    env.ANTHROPIC_DEFAULT_OPUS_MODEL = t.opus;
-    env.ANTHROPIC_DEFAULT_FABLE_MODEL = t.fable;
-  }
-  delete env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME;
-  delete env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME;
-  delete env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME;
-  delete env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME;
-  // A(#50085/#68900): third-party gateways keyed on the full request body get 0%
-  // cache hits because CC prepends a per-request `cch=` nonce to the system prompt.
-  // api.anthropic.com strips it; relays don't → set =0 to omit it. OpenAI proxy is
-  // always a third-party path, so always set it here.
-  env.CLAUDE_CODE_ATTRIBUTION_HEADER = '0';
-  // r89:openai 网关路径恒为第三方 → 按偏好写入静态系统提示快照 + 关 ToolSearch 的 env。
-  await applyProviderPromptCache(env, true);
 
-  const next = { ...current, env };
-  const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  await backupSettings(ts);
-  await writeFile(SETTINGS_PATH, JSON.stringify(next, null, 2));
+  // Start from the live settings.json inside the write lock so concurrent writes
+  // (e.g. permissions.allow / hooks) are never clobbered by a stale snapshot.
+  await withSettingsWriteLock(async () => {
+    const current = await readClaudeSettingsForWrite();
+    const env = { ...(current.env || {}) };
+    env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${targetPort}`;
+    // The CLI must send *some* token; the proxy ignores it and injects the real
+    // upstream key itself, so we never expose the real key to the CLI env file
+    // beyond what cc-switch already stores.
+    env.ANTHROPIC_AUTH_TOKEN = 'sk-openai-proxy';
+    env.ANTHROPIC_MODEL = model;
+    // Route subagent aliases (haiku/sonnet/opus/fable) to the provider's tier models so
+    // Task subagents work under the OpenAI backend too. BB6: per-tier mapping when
+    // configured, else all four = model (current BA1 behavior).
+    {
+      const t = resolveTierModels(up.tierModels, model);
+      env.ANTHROPIC_DEFAULT_HAIKU_MODEL = t.haiku;
+      env.ANTHROPIC_DEFAULT_SONNET_MODEL = t.sonnet;
+      env.ANTHROPIC_DEFAULT_OPUS_MODEL = t.opus;
+      env.ANTHROPIC_DEFAULT_FABLE_MODEL = t.fable;
+    }
+    delete env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME;
+    delete env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME;
+    delete env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME;
+    delete env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME;
+    // A(#50085/#68900): third-party gateways keyed on the full request body get 0%
+    // cache hits because CC prepends a per-request `cch=` nonce to the system prompt.
+    // api.anthropic.com strips it; relays don't → set =0 to omit it. OpenAI proxy is
+    // always a third-party path, so always set it here.
+    env.CLAUDE_CODE_ATTRIBUTION_HEADER = '0';
+    // r89:openai 网关路径恒为第三方 → 按偏好写入静态系统提示快照 + 关 ToolSearch 的 env。
+    await applyProviderPromptCache(env, true);
+
+    const next = { ...current, env };
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    await backupSettings(ts);
+    await atomicWriteJson(SETTINGS_PATH, next);
+  });
   // r145 F3:settings.json 落盘成功之后才切上游 —— 写盘失败时上游保持切换前的值(此前先切上游再写盘,
   // 写失败接口回 500,对话却已发往新的那家)。与上面的 writeFile 之间没有 await,不存在可观察的中间态。
   // r151m:models + defaultModel 供代理做 claude 名兜底映射(hook/bot 硬编码 claude 名时
@@ -1580,53 +1695,66 @@ async function switchToAnthropicUpstream(up, requestedModel, res) {
   // AUTH_TOKEN is left as-is — the CLI's value is ignored (OAuth overrides it and
   // the proxy strips both), the proxy injects the real token from its upstream.
   const snapshot = (up.snapshot && typeof up.snapshot === 'object') ? up.snapshot : {};
-  const current = await readClaudeSettingsForWrite();
-  const env = mergeProviderEnv(current.env, snapshot.env || {});
-  env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${await pickProxyPort(DAEMON_ANTHROPIC_PORT, port)}`;
-  // 全新机器(从未 /login、无 OAuth、无旧 token)修复:CLI 手里必须有【某个】凭证才会发请求,
-  // 否则直接报 "Invalid API key · Please run /login"(用户新机实报)。代理无条件用上游真实
-  // 密钥覆盖鉴权头,CLI 侧值无所谓 → 缺失时写占位 token(与 switchToOpenAIUpstream 758 行
-  // 的 'sk-openai-proxy' 同构);已有真 token(cc-switch snapshot 带的)保持不动。
-  if (!env.ANTHROPIC_AUTH_TOKEN && !env.ANTHROPIC_API_KEY) env.ANTHROPIC_AUTH_TOKEN = 'sk-cgui-anthropic-proxy';
-  // Pick the active model: explicit request (if valid) > the snapshot's existing
-  // ANTHROPIC_MODEL (if it belongs to THIS provider) > the provider's first model.
-  // Without this, clicking a custom provider row (no model arg) would inherit the
-  // PREVIOUS provider's stale ANTHROPIC_MODEL.
-  const models = up.models || [];
-  const chosen = (requestedModel && (!models.length || models.includes(requestedModel)))
-    ? requestedModel
-    : (models.includes(env.ANTHROPIC_MODEL) ? env.ANTHROPIC_MODEL : (models[0] || env.ANTHROPIC_MODEL));
-  if (chosen) env.ANTHROPIC_MODEL = chosen; else delete env.ANTHROPIC_MODEL;
-  // BA1:子代理/标题/compact 等内部调用走 tier alias(haiku/sonnet/opus/fable),claude CLI
-  // 会把 alias 本地展开成【官方 id】(如 claude-sonnet-4-6)再发给上游;第三方 anthropic
-  // 中转没有该 id → 报 "<model> is not a model ... may not exist or no access",还连带
-  // 让 bot 的 --resume 失败丢上下文。把四个 DEFAULT_*_MODEL 指向真实选中模型,alias 即
-  // 重定向到第三方真实模型(与 switchToOpenAIUpstream 同构)。chosen 缺失时清掉,避免
-  // 沿用上一个 provider 的陈旧值。仅 anthropic 第三方路径受影响,官方/openai 不动。
-  if (chosen) {
-    // BB6: per-tier mapping when configured, else all tiers = chosen (BA1 behavior).
-    const t = resolveTierModels(up.tierModels, chosen);
-    env.ANTHROPIC_DEFAULT_HAIKU_MODEL = t.haiku;
-    env.ANTHROPIC_DEFAULT_SONNET_MODEL = t.sonnet;
-    env.ANTHROPIC_DEFAULT_OPUS_MODEL = t.opus;
-    env.ANTHROPIC_DEFAULT_FABLE_MODEL = t.fable;
-  } else {
-    delete env.ANTHROPIC_DEFAULT_HAIKU_MODEL;
-    delete env.ANTHROPIC_DEFAULT_SONNET_MODEL;
-    delete env.ANTHROPIC_DEFAULT_OPUS_MODEL;
-    delete env.ANTHROPIC_DEFAULT_FABLE_MODEL;
-  }
-  // A(#50085/#68900): this path is always a third-party anthropic relay (routed
-  // through the loopback passthrough proxy), never api.anthropic.com — so strip the
-  // per-request `cch=` nonce that otherwise breaks gateway prompt caching.
-  env.CLAUDE_CODE_ATTRIBUTION_HEADER = '0';
-  // r89:anthropic 中转路径恒为第三方 → 同上。
-  await applyProviderPromptCache(env, true);
-  const next = { ...current, env };
-  if (snapshot.model) next.model = snapshot.model;
-  const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  await backupSettings(ts);
-  await writeFile(SETTINGS_PATH, JSON.stringify(next, null, 2));
+  const proxyTargetPort = await pickProxyPort(DAEMON_ANTHROPIC_PORT, port);
+  const { chosen, activeModel } = await withSettingsWriteLock(async () => {
+    const current = await readClaudeSettingsForWrite();
+    let env;
+    if (up.clearTierAliases === true) {
+      env = { ...(current.env || {}) };
+      delete env.ANTHROPIC_DEFAULT_HAIKU_MODEL;
+      delete env.ANTHROPIC_DEFAULT_SONNET_MODEL;
+      delete env.ANTHROPIC_DEFAULT_OPUS_MODEL;
+      delete env.ANTHROPIC_DEFAULT_FABLE_MODEL;
+    } else {
+      env = mergeProviderEnv(current.env, snapshot.env || {});
+    }
+    env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${proxyTargetPort}`;
+    // 全新机器(从未 /login、无 OAuth、无旧 token)修复:CLI 手里必须有【某个】凭证才会发请求,
+    // 否则直接报 "Invalid API key · Please run /login"(用户新机实报)。代理无条件用上游真实
+    // 密钥覆盖鉴权头,CLI 侧值无所谓 → 缺失时写占位 token(与 switchToOpenAIUpstream 758 行
+    // 的 'sk-openai-proxy' 同构);已有真 token(cc-switch snapshot 带的)保持不动。
+    if (!env.ANTHROPIC_AUTH_TOKEN && !env.ANTHROPIC_API_KEY) env.ANTHROPIC_AUTH_TOKEN = 'sk-cgui-anthropic-proxy';
+    // Pick the active model: explicit request (if valid) > the snapshot's existing
+    // ANTHROPIC_MODEL (if it belongs to THIS provider) > the provider's first model.
+    // Without this, clicking a custom provider row (no model arg) would inherit the
+    // PREVIOUS provider's stale ANTHROPIC_MODEL.
+    const models = up.models || [];
+    const nextChosen = (requestedModel && (!models.length || models.includes(requestedModel)))
+      ? requestedModel
+      : (models.includes(env.ANTHROPIC_MODEL) ? env.ANTHROPIC_MODEL : (models[0] || env.ANTHROPIC_MODEL));
+    if (nextChosen) env.ANTHROPIC_MODEL = nextChosen; else delete env.ANTHROPIC_MODEL;
+    // BA1:子代理/标题/compact 等内部调用走 tier alias(haiku/sonnet/opus/fable),claude CLI
+    // 会把 alias 本地展开成【官方 id】(如 claude-sonnet-4-6)再发给上游;第三方 anthropic
+    // 中转没有该 id → 报 "<model> is not a model ... may not exist or no access",还连带
+    // 让 bot 的 --resume 失败丢上下文。把四个 DEFAULT_*_MODEL 指向真实选中模型,alias 即
+    // 重定向到第三方真实模型(与 switchToOpenAIUpstream 同构)。chosen 缺失时清掉,避免
+    // 沿用上一个 provider 的陈旧值。仅 anthropic 第三方路径受影响,官方/openai 不动。
+    if (nextChosen) {
+      // BB6: per-tier mapping when configured, else all tiers = chosen (BA1 behavior).
+      const t = resolveTierModels(up.tierModels, nextChosen);
+      env.ANTHROPIC_DEFAULT_HAIKU_MODEL = t.haiku;
+      env.ANTHROPIC_DEFAULT_SONNET_MODEL = t.sonnet;
+      env.ANTHROPIC_DEFAULT_OPUS_MODEL = t.opus;
+      env.ANTHROPIC_DEFAULT_FABLE_MODEL = t.fable;
+    } else {
+      delete env.ANTHROPIC_DEFAULT_HAIKU_MODEL;
+      delete env.ANTHROPIC_DEFAULT_SONNET_MODEL;
+      delete env.ANTHROPIC_DEFAULT_OPUS_MODEL;
+      delete env.ANTHROPIC_DEFAULT_FABLE_MODEL;
+    }
+    // A(#50085/#68900): this path is always a third-party anthropic relay (routed
+    // through the loopback passthrough proxy), never api.anthropic.com — so strip the
+    // per-request `cch=` nonce that otherwise breaks gateway prompt caching.
+    env.CLAUDE_CODE_ATTRIBUTION_HEADER = '0';
+    // r89:anthropic 中转路径恒为第三方 → 同上。
+    await applyProviderPromptCache(env, true);
+    const next = { ...current, env };
+    if (snapshot.model) next.model = snapshot.model;
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    await backupSettings(ts);
+    await atomicWriteJson(SETTINGS_PATH, next);
+    return { chosen: nextChosen, activeModel: env.ANTHROPIC_MODEL || null };
+  });
   // r145 F3:落盘成功之后才切上游(同 switchToOpenAIUpstream):写盘失败时上游保持切换前的值。
   // r151m:同上,anthropic 透传路径也带 models + model/defaultModel(映射目标 = chosen);
   // model 与 defaultModel 同值分开传,与 openai 路径同口径。
@@ -1637,14 +1765,14 @@ async function switchToAnthropicUpstream(up, requestedModel, res) {
     await mkdir(join(homedir(), '.claude-gui'), { recursive: true });
     const marker = {
       providerId: up.id, name: up.name, baseURL: up.baseURL,
-      model: env.ANTHROPIC_MODEL || null, models: up.models || [],
+      model: activeModel, models: up.models || [],
     };
     if (up.defaultModel && (up.models || []).includes(up.defaultModel)) marker.defaultModel = up.defaultModel;
     await writeFile(ANTHROPIC_ACTIVE_PATH, JSON.stringify(marker));
   } catch {}
   await unlink(OPENAI_ACTIVE_PATH).catch(() => {}); // off the openai proxy
   await writeActiveProviderId(up.id);
-  res.json({ ok: true, name: up.name, model: env.ANTHROPIC_MODEL || null, via: 'anthropic-proxy' });
+  res.json({ ok: true, name: up.name, model: activeModel, via: 'anthropic-proxy' });
 }
 
 // Switch to a GUI custom provider. openai → proxy (reuse upstream switch);
@@ -1675,14 +1803,8 @@ async function switchToCustomProvider(p, requestedModel, res) {
   // passthrough proxy so a logged-in subscription's OAuth token can't poison it.
   const models = p.models || [];
   if (!isOfficialAnthropic(p.baseURL)) {
-    const cur = await readClaudeSettingsForWrite();
-    const snapEnv = { ...(cur.env || {}) };
-    delete snapEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL;
-    delete snapEnv.ANTHROPIC_DEFAULT_SONNET_MODEL;
-    delete snapEnv.ANTHROPIC_DEFAULT_OPUS_MODEL;
-    delete snapEnv.ANTHROPIC_DEFAULT_FABLE_MODEL;
     return switchToAnthropicUpstream(
-      { id: p.id, name: p.name, baseURL: p.baseURL, authToken: p.apiKey, snapshot: { ...cur, env: snapEnv }, models, defaultModel: defModel, tierModels: p.tierModels },
+      { id: p.id, name: p.name, baseURL: p.baseURL, authToken: p.apiKey, clearTierAliases: true, models, defaultModel: defModel, tierModels: p.tierModels },
       effModel, res,
     );
   }
@@ -1691,29 +1813,31 @@ async function switchToCustomProvider(p, requestedModel, res) {
   try { await assertPublicBaseURL(p.baseURL); } catch (e) { return res.status(e.status || 400).json({ error: e.message }); }
   const model = (effModel && models.includes(effModel))
     ? effModel : (defModel || models[0] || effModel || '');
-  const current = await readClaudeSettingsForWrite();
-  const env = { ...(current.env || {}) };
-  env.ANTHROPIC_BASE_URL = p.baseURL;
-  env.ANTHROPIC_AUTH_TOKEN = p.apiKey;
-  if (model) env.ANTHROPIC_MODEL = model; else delete env.ANTHROPIC_MODEL;
-  // Drop proxy-era subagent overrides so aliases resolve against THIS upstream.
-  delete env.ANTHROPIC_DEFAULT_HAIKU_MODEL;
-  delete env.ANTHROPIC_DEFAULT_SONNET_MODEL;
-  delete env.ANTHROPIC_DEFAULT_OPUS_MODEL;
-  delete env.ANTHROPIC_DEFAULT_FABLE_MODEL;
-  delete env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME;
-  delete env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME;
-  delete env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME;
-  delete env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME;
-  // Official-anthropic direct (uses CLI OAuth) → the API strips the nonce itself,
-  // so drop any stale attribution-header override left by a prior third-party switch.
-  delete env.CLAUDE_CODE_ATTRIBUTION_HEADER;
-  // r89:官方端点直连 → 按类别关掉前缀缓存 env(并还原用户的 ENABLE_TOOL_SEARCH)。
-  await applyProviderPromptCache(env, false);
-  const next = { ...current, env };
-  const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  await backupSettings(ts);
-  await writeFile(SETTINGS_PATH, JSON.stringify(next, null, 2));
+  await withSettingsWriteLock(async () => {
+    const current = await readClaudeSettingsForWrite();
+    const env = { ...(current.env || {}) };
+    env.ANTHROPIC_BASE_URL = p.baseURL;
+    env.ANTHROPIC_AUTH_TOKEN = p.apiKey;
+    if (model) env.ANTHROPIC_MODEL = model; else delete env.ANTHROPIC_MODEL;
+    // Drop proxy-era subagent overrides so aliases resolve against THIS upstream.
+    delete env.ANTHROPIC_DEFAULT_HAIKU_MODEL;
+    delete env.ANTHROPIC_DEFAULT_SONNET_MODEL;
+    delete env.ANTHROPIC_DEFAULT_OPUS_MODEL;
+    delete env.ANTHROPIC_DEFAULT_FABLE_MODEL;
+    delete env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME;
+    delete env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME;
+    delete env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME;
+    delete env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME;
+    // Official-anthropic direct (uses CLI OAuth) → the API strips the nonce itself,
+    // so drop any stale attribution-header override left by a prior third-party switch.
+    delete env.CLAUDE_CODE_ATTRIBUTION_HEADER;
+    // r89:官方端点直连 → 按类别关掉前缀缓存 env(并还原用户的 ENABLE_TOOL_SEARCH)。
+    await applyProviderPromptCache(env, false);
+    const next = { ...current, env };
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    await backupSettings(ts);
+    await atomicWriteJson(SETTINGS_PATH, next);
+  });
   await unlink(OPENAI_ACTIVE_PATH).catch(() => {}); // off the proxy
   await writeActiveProviderId(p.id);
   res.json({ ok: true, name: p.name, model: model || null });
@@ -2231,7 +2355,7 @@ export async function computeAutoAuditStatus() {
   try {
     let settings = {};
     let readable = true;
-    try { settings = JSON.parse(await readFile(SETTINGS_PATH, 'utf-8')); } catch (e) { readable = e?.code === 'ENOENT'; settings = {}; }
+    try { settings = parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8')); } catch (e) { readable = e?.code === 'ENOENT'; settings = {}; }
     const env = settings && typeof settings === 'object' && settings.env && typeof settings.env === 'object' ? settings.env : {};
     official = isOfficialAnthropic(env.ANTHROPIC_BASE_URL || '');
     settingsSonnet = typeof env.ANTHROPIC_DEFAULT_SONNET_MODEL === 'string' ? env.ANTHROPIC_DEFAULT_SONNET_MODEL : null;
@@ -2859,7 +2983,7 @@ router.post('/provider/fetch-models', async (req, res) => {
       target = await resolveModelCatalogTarget(id);
       if (!target) return res.status(404).json({ ok: false, code: 'MODELS_PROVIDER_NOT_FOUND', error: 'provider 不存在' });
     } else {
-      try { env = (JSON.parse(await readFile(SETTINGS_PATH, 'utf-8')).env) || {}; } catch {}
+      try { env = (parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8')).env) || {}; } catch {}
       const base = env.ANTHROPIC_BASE_URL || '';
       if (!base) target = { kind: 'official' };
       else if (isLoopbackBaseURL(base)) {
@@ -2953,23 +3077,25 @@ async function syncActiveProviderSnapshot(activePath, providerId, models, defaul
     if (!active.models.includes(active.model)) {
       active.model = active.models[0] || '';
       try {
-        const cur = JSON.parse(await readFile(SETTINGS_PATH, 'utf-8'));
-        if (cur?.env) {
-          if (active.model) {
-            cur.env.ANTHROPIC_MODEL = active.model;
-            // The proxy subagent aliases only exist on the openai-proxy path; only
-            // rewrite them when already present (anthropic switch deletes them).
-            if (cur.env.ANTHROPIC_DEFAULT_SONNET_MODEL) {
-              cur.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = active.model;
-              cur.env.ANTHROPIC_DEFAULT_SONNET_MODEL = active.model;
-              cur.env.ANTHROPIC_DEFAULT_OPUS_MODEL = active.model;
-              cur.env.ANTHROPIC_DEFAULT_FABLE_MODEL = active.model;
+        await withSettingsWriteLock(async () => {
+          const cur = parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8'));
+          if (cur?.env) {
+            if (active.model) {
+              cur.env.ANTHROPIC_MODEL = active.model;
+              // The proxy subagent aliases only exist on the openai-proxy path; only
+              // rewrite them when already present (anthropic switch deletes them).
+              if (cur.env.ANTHROPIC_DEFAULT_SONNET_MODEL) {
+                cur.env.ANTHROPIC_DEFAULT_HAIKU_MODEL = active.model;
+                cur.env.ANTHROPIC_DEFAULT_SONNET_MODEL = active.model;
+                cur.env.ANTHROPIC_DEFAULT_OPUS_MODEL = active.model;
+                cur.env.ANTHROPIC_DEFAULT_FABLE_MODEL = active.model;
+              }
+            } else {
+              delete cur.env.ANTHROPIC_MODEL; // no models left — don't pin a stale one
             }
-          } else {
-            delete cur.env.ANTHROPIC_MODEL; // no models left — don't pin a stale one
+            await atomicWriteJson(SETTINGS_PATH, cur);
           }
-          await writeFile(SETTINGS_PATH, JSON.stringify(cur, null, 2));
-        }
+        });
       } catch { /* settings write failed — snapshot still updated below */ }
     }
     await writeFile(activePath, JSON.stringify(active));
@@ -3003,7 +3129,7 @@ export async function restoreOpenAIProvider() {
   // may have switched back to a claude provider since.
   let settingsModel = '';
   try {
-    const cur = JSON.parse(await readFile(SETTINGS_PATH, 'utf-8'));
+    const cur = parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8'));
     if (!String(cur?.env?.ANTHROPIC_BASE_URL || '').includes('127.0.0.1')) return;
     settingsModel = String(cur?.env?.ANTHROPIC_MODEL || '');
   } catch { return; }
@@ -3036,7 +3162,7 @@ export async function restoreAnthropicProvider() {
   // Only restore if settings.json still points at the loopback proxy.
   let settingsModel = '';
   try {
-    const cur = JSON.parse(await readFile(SETTINGS_PATH, 'utf-8'));
+    const cur = parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8'));
     if (!String(cur?.env?.ANTHROPIC_BASE_URL || '').includes('127.0.0.1')) return;
     settingsModel = String(cur?.env?.ANTHROPIC_MODEL || '');
   } catch { return; }

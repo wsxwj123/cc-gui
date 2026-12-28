@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { broadcast } from '../broadcast.js';
 import { isLocalReq } from '../services/auth.js';
 import { isNarrowConfirmCommand } from '../utils/perm-shared.js';
+import { getAutoDenialSessionGen, normalizeSessionKey } from '../services/auto-denial.js';
 
 const router = Router();
 
@@ -14,6 +15,8 @@ const router = Router();
  * respond / dropPendingForSession / TTL 三处都两类都处理。
  */
 const pending = new Map();
+// r316: 同会话事后拦截卡 allow 异步处理互斥集合，防止并发双写配置或双续跑。
+const resolvingAutoDenialSessions = new Set();
 
 /**
  * r26-H1:respond 一次性 nonce(防仿冒授权)。
@@ -151,9 +154,14 @@ export function requestUserDialog({ dialogKind, payload, toolUseID, sessionId, c
  * resolve 值: { decision:'allow'|'deny', reason?, updatedInput?, always?, authorizeDir? }
  * blockedPath:SDK canUseTool 第三参透传的沙箱越界路径 → 前端渲染"越界访问"卡。
  */
-export function requestPermission({ toolName, toolInput, sessionId, cwd, blockedPath, insideWorkspace, decisionReason, toolUseID, procId, mustPrompt, forcedConfirm, noAlways, decisionReasonType, authDirs, authDirRefused, alwaysRules }) {
+export function requestPermission({
+  toolName, toolInput, sessionId, cwd, blockedPath, insideWorkspace, decisionReason, toolUseID, procId,
+  mustPrompt, forcedConfirm, noAlways, noAlwaysReason, decisionReasonType, authDirs, authDirRefused, alwaysRules,
+  suppressAlwaysAllowRule, autoModeUnchecked, defaultToNo, nonBlocking, decisionReasonCode, requireUserConfirmed,
+}) {
   return new Promise((resolve) => {
     const id = randomUUID();
+    const effectiveNoAlways = noAlways === true || forcedConfirm === true || suppressAlwaysAllowRule === true || autoModeUnchecked === true;
     const request = {
       id,
       toolName: toolName || 'unknown',
@@ -175,18 +183,65 @@ export function requestPermission({ toolName, toolInput, sessionId, cwd, blocked
       // r225:强制确认(「接受编辑」档的删除 / 危险命令):卡上没有「始终允许」,会话白名单不代答,应答接口只认带 userConfirmed 的应答。
       // noAlways:卡上不给「始终允许」(服务端同样忽略 always)。decisionReasonType:命令行为什么问(切档重裁用)。同样只在有值时出现。
       ...(forcedConfirm === true ? { forcedConfirm: true } : {}),
-      ...(noAlways === true ? { noAlways: true } : {}),
+      ...(effectiveNoAlways ? { noAlways: true } : {}),
+      ...(effectiveNoAlways && typeof noAlwaysReason === 'string' && noAlwaysReason ? { noAlwaysReason } : {}),
       ...(typeof decisionReasonType === 'string' && decisionReasonType ? { decisionReasonType } : {}),
+      ...(suppressAlwaysAllowRule === true ? { suppressAlwaysAllowRule: true } : {}),
+      ...(autoModeUnchecked === true ? { autoModeUnchecked: true } : {}),
+      ...(defaultToNo === true ? { defaultToNo: true } : {}),
+      ...(nonBlocking === true ? { nonBlocking: true } : {}),
+      ...(typeof decisionReasonCode === 'string' && decisionReasonCode ? { decisionReasonCode } : {}),
+      ...(requireUserConfirmed === true ? { requireUserConfirmed: true } : {}),
       // r225 安全修复三:工作区外路径卡上「授权此目录」实际要授权的目录(服务端算好,前端只显示);authDirRefused=根目录或家目录,不允许整体授权。
       ...(Array.isArray(authDirs) && authDirs.length ? { authDirs: [...authDirs] } : {}),
       ...(authDirRefused === true ? { authDirRefused: true } : {}),
       // r225 第 20c 条:「始终允许」将写入的规则(服务端算好的显示写法;「记住」下拉选中「始终允许」时卡片显示)。
-      ...(Array.isArray(alwaysRules) && alwaysRules.length && noAlways !== true && forcedConfirm !== true ? { alwaysRules: alwaysRules.filter((r) => typeof r === 'string' && r) } : {}),
+      ...(Array.isArray(alwaysRules) && alwaysRules.length && !effectiveNoAlways ? { alwaysRules: alwaysRules.filter((r) => typeof r === 'string' && r) } : {}),
     };
     const nonce = mintNonce();
     pending.set(id, { request, nonce, resolve });
     broadcast({ type: 'permission:request', request: { ...request, nonce } });
   });
+}
+
+/**
+ * r316: 自动模式事后显式拦截操作卡（kind: 'auto_denial'，非阻塞）。
+ * 复用 pending 表、同源 nonce 与 permission:request 广播，由 onRespond 异步结算放行/写盘/续跑票据。
+ */
+export function requestAutoDenialCard(
+  {
+    sessionId, cwd, toolName, toolInput, toolUseID, decisionReason,
+    noAlways = false, noAlwaysReason = null, alwaysRules = [], suppressAlwaysAllowRule = false, procId = null,
+  },
+  { onRespond } = {},
+) {
+  const id = randomUUID();
+  const isNoAlways = noAlways === true || suppressAlwaysAllowRule === true;
+  const cleanRules = !isNoAlways && Array.isArray(alwaysRules)
+    ? alwaysRules.filter((r) => typeof r === 'string' && r)
+    : [];
+  const request = {
+    id,
+    kind: 'auto_denial',
+    toolName: toolName || 'unknown',
+    toolInput: toolInput || {},
+    sessionId: sessionId || null,
+    cwd: cwd || null,
+    createdAt: Date.now(),
+    defaultToNo: true,
+    requireUserConfirmed: true,
+    noAlways: isNoAlways,
+    ...(procId ? { procId } : {}),
+    ...(toolUseID ? { toolUseID } : {}),
+    ...(decisionReason ? { decisionReason } : {}),
+    ...(suppressAlwaysAllowRule === true ? { suppressAlwaysAllowRule: true } : {}),
+    ...(isNoAlways && typeof noAlwaysReason === 'string' && noAlwaysReason ? { noAlwaysReason } : {}),
+    ...(cleanRules.length ? { alwaysRules: cleanRules } : {}),
+  };
+  const nonce = mintNonce();
+  pending.set(id, { request, nonce, onRespond, resolving: false });
+  broadcast({ type: 'permission:request', request: { ...request, nonce } });
+  return { id, request };
 }
 
 /**
@@ -202,6 +257,8 @@ export function countPendingForSession(pendingMap, sessionId) {
   let n = 0;
   for (const slot of pendingMap.values()) {
     if (!slot || slot.settled) continue;
+    // r316: 事后显式拦截卡为非阻塞卡，不参与活跃回合看门狗的「阻塞等用户」计数。
+    if (slot.request?.kind === 'auto_denial') continue;
     const sid = slot.request?.sessionId;
     if (typeof sid === 'string' && sid.toLowerCase() === id) n += 1;
   }
@@ -221,10 +278,19 @@ export function pendingUserCardCount(sessionId) {
 // 泄漏;所属进程结束时 dropPendingForSession 会清,不会永久悬挂。
 const NO_TTL_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode']);
 const PENDING_TTL_MS = 15 * 60 * 1000;
+const AUTO_DENIAL_TTL_MS = 30 * 60 * 1000;
 setInterval(() => {
   const now = Date.now();
   for (const [id, slot] of pending.entries()) {
-    // kind 卡(elicitation/dialog)同属「等人回来做决定」:撤单权在上游(MCP 服务器 /
+    // r316: 事后显式拦截卡（auto_denial）设 30 分钟独立 TTL，防止未点卡片长期滞留内存。
+    if (slot.request.kind === 'auto_denial') {
+      if (!slot.resolving && now - slot.request.createdAt > AUTO_DENIAL_TTL_MS) {
+        pending.delete(id);
+        broadcast({ type: 'permission:resolved', id, decision: 'timeout' });
+      }
+      continue;
+    }
+    // 其余 kind 卡(elicitation/dialog)同属「等人回来做决定」:撤单权在上游(MCP 服务器 /
     // CLI park deadline),经 signal 到达,本地不再叠一层 15 分钟。
     if (slot.request.kind || NO_TTL_TOOLS.has(slot.request.toolName)) continue;
     if (now - slot.request.createdAt > PENDING_TTL_MS) {
@@ -307,39 +373,103 @@ router.post('/permissions/request', (req, res) => {
  * always=true:"始终允许" → canUseTool 经 updatedPermissions 写 settings.json 规则。
  * authorizeDir='session'|'permanent':越界卡"授权此目录" → addDirectories。
  */
-router.post('/permissions/respond/:id', (req, res) => {
-  const slot = pending.get(req.params.id);
+router.post('/permissions/respond/:id', async (req, res) => {
+  const id = req.params.id;
+  const slot = pending.get(id);
   // Already-resolved (or never-existed) slot: a permission decision is idempotent
   // and repeat requests are safe, so return ok:true instead of 404. Fixes the
   // double-click / two-instance case where the second respond hit a deleted slot
   // and the frontend treated the 404 as a failure. Already-resolved vs.
   // never-existed are indistinguishable here; unify to a harmless idempotent ok.
-  if (!slot) return res.json({ ok: true, alreadyResolved: true });
-  // r26-H1:respond 必携 nonce(X-CGUI-Nonce 头优先,body.nonce 兜底),与 slot 逐字比对。
-  // 拒绝文案保持恒定,绝不回显/暗示正确值。
+  if (!slot) return res.json({ ok: true, alreadyResolved: true, autoContinue: false });
+  // ① 凭证校验（403）首位拦截：绝不泄露卡类型、处理中状态或正确凭证。
   const presented = req.get('X-CGUI-Nonce') || req.body?.nonce;
   if (typeof presented !== 'string' || presented !== slot.nonce) {
     return res.status(403).json({ error: 'nonce 无效或请求已过期' });
   }
-  // r225:强制确认卡只认用户在界面上点的应答(请求体带 userConfirmed: true)。会话白名单代答、脚本代答一律 409,卡保留、继续等。
-  if (slot.request?.forcedConfirm === true && req.body?.userConfirmed !== true) {
+  const decision = req.body?.decision === 'allow' ? 'allow' : 'deny';
+  const isAutoDenial = slot.request?.kind === 'auto_denial';
+  const sidKey = isAutoDenial ? normalizeSessionKey(slot.request?.sessionId) : null;
+  // ② 处理中互斥锁（409）：阻止同卡并发重入及同会话多张事后拦截卡并发放行。
+  if (slot.resolving === true || (isAutoDenial && decision === 'allow' && sidKey && resolvingAutoDenialSessions.has(sidKey))) {
+    return res.status(409).json({ ok: false, code: 'DENIAL_RESOLVING', error: '该会话已有拦截操作正在处理中，请稍候' });
+  }
+  // ③ 人工点击确认（409）：强制确认卡、未检查回退卡、连拦卡及事后拦截卡必须带 userConfirmed: true。
+  if ((slot.request?.forcedConfirm === true || slot.request?.requireUserConfirmed === true || isAutoDenial) && req.body?.userConfirmed !== true) {
     console.warn(`[r225] 强制确认卡收到不带 userConfirmed 的应答,已拒收(${slot.request.toolName})`);
     return res.status(409).json({ ok: false, code: 'USER_CONFIRM_REQUIRED', error: '这条请求需要在界面上点卡片确认' });
   }
-  const decision = req.body?.decision === 'allow' ? 'allow' : 'deny';
+
+  if (isAutoDenial) {
+    const wantAlways = req.body?.always === true;
+    // ④ 事后拦截卡禁止持久化校验（409）：明确拒写盘并保留卡片。
+    if (decision === 'allow' && wantAlways && (slot.request.noAlways === true || slot.request.suppressAlwaysAllowRule === true)) {
+      return res.status(409).json({
+        ok: false,
+        code: 'ALWAYS_ALLOW_SUPPRESSED',
+        error: slot.request.noAlwaysReason || '该操作禁止写入永久放行规则，仅支持本次放行',
+      });
+    }
+    const entryGen = getAutoDenialSessionGen(slot.request.sessionId);
+    const isStillActive = () => pending.get(id) === slot
+      && !slot.settled
+      && getAutoDenialSessionGen(slot.request.sessionId) === entryGen;
+    slot.resolving = true;
+    if (decision === 'allow' && sidKey) resolvingAutoDenialSessions.add(sidKey);
+    let outcome;
+    try {
+      outcome = typeof slot.onRespond === 'function'
+        ? await slot.onRespond({ decision, always: wantAlways, reason: req.body?.reason || null, isStillActive })
+        : { autoContinue: false };
+    } catch (err) {
+      slot.resolving = false;
+      const status = Number.isInteger(err?.status) ? err.status : 500;
+      return res.status(status).json({
+        ok: false,
+        ...(err?.code ? { code: err.code } : {}),
+        error: err?.message || '处理自动模式拦截操作失败',
+      });
+    } finally {
+      if (decision === 'allow' && sidKey) resolvingAutoDenialSessions.delete(sidKey);
+    }
+    // 异步窗口内卡片已被并发撤除或会话已清场：中止结算，若卡片仍滞留 pending 表则立刻清理并广播终态，幂等返回不续跑。
+    if (outcome?.stale === true || !isStillActive()) {
+      slot.resolving = false;
+      if (pending.get(id) === slot) {
+        pending.delete(id);
+        if (settle(slot, { decision: 'deny', reason: '状态已变更' })) {
+          broadcast({ type: 'permission:resolved', id, decision: 'deny' });
+        }
+      }
+      return res.json({ ok: true, alreadyResolved: true, autoContinue: false });
+    }
+    pending.delete(id);
+    if (settle(slot, { decision, reason: req.body?.reason || null, always: wantAlways, byUser: true })) {
+      broadcast({ type: 'permission:resolved', id, decision });
+    }
+    if (outcome?.autoContinue === true) {
+      supersedeOtherAutoDenialsForSession(slot.request.sessionId, id);
+    }
+    return res.json({ ok: true, decision, ...outcome });
+  }
+
   const reason = req.body?.reason || null;
   const updatedInput = req.body?.updatedInput;
-  // 强制确认与 noAlways 的卡忽略「始终允许」(canUseTool 侧同样不写规则,这里再挡一层)
-  const always = req.body?.always === true && slot.request?.forcedConfirm !== true && slot.request?.noAlways !== true;
+  // 阻塞式卡命中强制确认 / noAlways / suppressAlwaysAllowRule / autoModeUnchecked 时强制剥离 always，按仅本次放行处理。
+  const always = req.body?.always === true
+    && slot.request?.forcedConfirm !== true
+    && slot.request?.noAlways !== true
+    && slot.request?.suppressAlwaysAllowRule !== true
+    && slot.request?.autoModeUnchecked !== true;
   const authorizeDir = ['session', 'permanent'].includes(req.body?.authorizeDir) ? req.body.authorizeDir : undefined;
   // content:kind 卡的结构化作答 —— elicitation 的表单值 / dialog 的 {result}。
   // byUser:标记这个终态来自用户界面(而非停止清卡/上游撤单)。kind 卡的翻译函数据此
   // 区分「明确拒绝」与「未作答」,两者对 MCP 服务器和 CLI 是不同语义。授权卡忽略这两个字段。
   const content = (req.body?.content && typeof req.body.content === 'object') ? req.body.content : undefined;
-  pending.delete(req.params.id);
+  pending.delete(id);
   // settle 返回 false = res close 抢先广播过 timeout:不再补播 allow,保持单一终态。
   if (settle(slot, { decision, reason, updatedInput, always, authorizeDir, content, byUser: true })) {
-    broadcast({ type: 'permission:resolved', id: req.params.id, decision });
+    broadcast({ type: 'permission:resolved', id, decision });
   }
   res.json({ ok: true });
 });
@@ -349,12 +479,14 @@ router.post('/permissions/respond/:id', (req, res) => {
  * WS broadcast (refresh while a permission was waiting).
  * r31:对所有已认证请求一律带 nonce(见文件头威胁模型)。旧实现用 isLocalReq 对非本机
  * 剥离,导致 LAN 客户端刷新补拉后卡片无 nonce → respond 403 → 撤卡 → 对账补回 → 死循环。
+ * r316:阻塞式确认卡始终排在非阻塞事后拦截卡（kind: 'auto_denial'）之前，同类保持原到达顺序。
  */
 router.get('/permissions/pending', (req, res) => {
   const list = [];
   for (const slot of pending.values()) {
     list.push({ ...slot.request, nonce: slot.nonce });
   }
+  list.sort((a, b) => Number(a.kind === 'auto_denial') - Number(b.kind === 'auto_denial'));
   res.json({ items: list });
 });
 
@@ -372,8 +504,11 @@ router.get('/permissions/pending', (req, res) => {
  */
 export function resolvePendingForSession(sessionId, decide, { allowedProcIds = null } = {}) {
   const procFilter = allowedProcIds instanceof Set ? allowedProcIds : null;
+  const sidKey = normalizeSessionKey(sessionId);
   for (const [id, slot] of pending.entries()) {
-    if (slot.request.sessionId !== sessionId) continue;
+    const slotSid = slot.request.sessionId;
+    const match = sidKey ? normalizeSessionKey(slotSid) === sidKey : slotSid === sessionId;
+    if (!match) continue;
     if (procFilter && slot.request.procId && !procFilter.has(slot.request.procId)) continue;
     // 切档只重裁工具授权。kind 卡(MCP 表单 / CLI 对话框)不是权限请求,decide(autoDecide)
     // 对它无意义:toolName 为空会落进「其余 → 按档位裁决」,把用户正在填的表单静默判掉。
@@ -394,11 +529,12 @@ export function resolvePendingForSession(sessionId, decide, { allowedProcIds = n
   }
 }
 
-export function dropPendingForProc(procId, reason = '进程已中止') {
+export function dropPendingForProc(procId, reason = '进程已中止', { skipAutoDenial = false } = {}) {
   if (!procId) return 0;
   let dropped = 0;
   for (const [id, slot] of pending.entries()) {
     if (slot.request?.procId === procId) {
+      if (skipAutoDenial && slot.request?.kind === 'auto_denial') continue;
       pending.delete(id);
       dropped += 1;
       if (settle(slot, { decision: 'deny', reason })) {
@@ -409,15 +545,67 @@ export function dropPendingForProc(procId, reason = '进程已中止') {
   return dropped;
 }
 
-export function dropPendingForSession(sessionId, { onlyUnowned = false, reason = 'CLI 进程已退出' } = {}) {
+export function dropPendingForSession(sessionId, { onlyUnowned = false, skipAutoDenial = false, reason = 'CLI 进程已退出' } = {}) {
+  const sidKey = normalizeSessionKey(sessionId);
   for (const [id, slot] of pending.entries()) {
-    if (slot.request.sessionId !== sessionId) continue;
+    const slotSid = slot.request.sessionId;
+    const match = sidKey ? normalizeSessionKey(slotSid) === sidKey : slotSid === sessionId;
+    if (!match) continue;
     if (onlyUnowned && slot.request.procId) continue;
+    if (skipAutoDenial && slot.request.kind === 'auto_denial') continue;
     pending.delete(id);
     if (settle(slot, { decision: 'deny', reason })) {
       broadcast({ type: 'permission:resolved', id, decision: 'deny' });
     }
   }
+}
+
+/** r316: 撤除某会话所有挂起的 auto_denial 事后拦截操作卡。 */
+export function dropAutoDenialsForSession(sessionId, reason = '已取消') {
+  const sidKey = normalizeSessionKey(sessionId);
+  if (!sidKey) return 0;
+  let dropped = 0;
+  for (const [id, slot] of pending.entries()) {
+    if (slot.request?.kind !== 'auto_denial') continue;
+    if (normalizeSessionKey(slot.request?.sessionId) !== sidKey) continue;
+    pending.delete(id);
+    dropped += 1;
+    if (settle(slot, { decision: 'deny', reason })) {
+      broadcast({ type: 'permission:resolved', id, decision: 'deny' });
+    }
+  }
+  return dropped;
+}
+
+/** r316: 撤除同会话除 keepId 外其余仍未决的 auto_denial 卡，广播 decision: 'superseded'。 */
+export function supersedeOtherAutoDenialsForSession(sessionId, keepId) {
+  const sidKey = normalizeSessionKey(sessionId);
+  if (!sidKey) return 0;
+  let dropped = 0;
+  for (const [id, slot] of pending.entries()) {
+    if (id === keepId || slot.request?.kind !== 'auto_denial') continue;
+    if (normalizeSessionKey(slot.request?.sessionId) !== sidKey) continue;
+    pending.delete(id);
+    dropped += 1;
+    if (settle(slot, { decision: 'superseded', reason: '同会话另一项拦截已放行续跑' })) {
+      broadcast({ type: 'permission:resolved', id, decision: 'superseded' });
+    }
+  }
+  return dropped;
+}
+
+/** r316: 全局撤除全部挂起的 auto_denial 事后拦截卡（如切换 provider）。 */
+export function dropAllAutoDenials(reason = '服务商已切换') {
+  let dropped = 0;
+  for (const [id, slot] of pending.entries()) {
+    if (slot.request?.kind !== 'auto_denial') continue;
+    pending.delete(id);
+    dropped += 1;
+    if (settle(slot, { decision: 'deny', reason })) {
+      broadcast({ type: 'permission:resolved', id, decision: 'deny' });
+    }
+  }
+  return dropped;
 }
 
 export default router;

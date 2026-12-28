@@ -7,7 +7,7 @@
 // 所以这里只会发本地待发条目(跨会话「处理」、跨会话自动回合期间发的、隐藏续跑等);发出队首并被受理后调状态库的交付器,把其余
 // 可交付条目交给命令行(与窗格一样合批)。POST /api/chat 回 409 queued-turn-running(命令行正在跑排队那一轮)时条目不动,
 // 按「会话忙」退避,等这一轮结束。
-import { createQueueId, firstDrainableIndex, isDraftQueueKey, withoutBgSendFields } from './steerQueue.js';
+import { createQueueId, firstDrainableIndex, isAutoContinueItem, isDraftQueueKey, withoutBgSendFields } from './steerQueue.js';
 import { QUEUE_NOTICE } from './nativeQueue.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody } from './chatRequest.js';
 import { gateHistModel } from './routing.js';
@@ -110,6 +110,7 @@ export function bgDrainBlockReason(key, input = {}) {
   const head = list[i];
   if (head.runId !== input.runId) return 'other-run';      // 刷新 / 重启之前遗留的:不在后台发
   if (head.hidden) return 'hidden';                        // 计划续跑 / 跨会话卡片「处理」:等用户回到会话
+  if (isAutoContinueItem(head)) return 'auto-continue';    // r316:自动续跑票据条目留给窗格排空携 autoContinueDenialId 发出
   // /clear 在窗格有本地收尾(init 时认出会话编号轮换,换绑窗格、队列与流归属),后台没有:留给用户回到会话时由窗格发。
   // 判法与窗格 handleSend 的 isClear 相同。/compact、/goal 在窗格只有显示上的差别,后台照发。
   if (/^\/clear\b/.test(String(head.text || '').trim())) return 'slash-clear';
