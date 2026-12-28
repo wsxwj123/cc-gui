@@ -105,7 +105,7 @@ function queueOwnerSnapshot(cwd, projectHash, messages) {
 import {
   useStore, THEME_FAMILIES, FONT_OPTIONS, systemPrefersDark, flushAgentDeltas, RUN_ID, PERMISSION_MODES,
   hasInflightPermissionModeSwitch, registerSendAlias, resolveSendAlias, clearSendAliasesForOrig,
-  markTurnStreamAttached, markTurnStreamDetached,
+  markTurnStreamAttached, markTurnStreamDetached, readHiddenProjectsCache,
 } from './stores/sessionStore.js';
 import { resolveReopenedAgentOrigKey } from './utils/agentView.js';
 import { useWebSocket, sendSessionFocus, getSessionPeerCount } from './hooks/useWebSocket.js';
@@ -350,13 +350,13 @@ function EditableSessionTitle({ session }) {
         onBlur={save}
         maxLength={200}
         placeholder="自定义标题（留空恢复默认）"
-        className="text-sm text-ink font-display font-medium bg-canvas-warm border border-accent/40 rounded px-1.5 py-0.5 w-full focus:outline-none"
+        className="text-[0.875rem] text-ink font-display font-semibold bg-canvas-warm border border-accent/40 rounded px-1.5 py-0.5 w-full focus:outline-none"
       />
     );
   }
   return (
     <div className="group/title flex items-center gap-1.5 min-w-0">
-      <span className="text-sm text-ink font-display font-medium truncate" title={display}>{display}</span>
+      <span className="text-[0.875rem] text-ink font-display font-semibold truncate min-w-[80px]" title={display}>{display}</span>
       <button
         onClick={start}
         disabled={!sid}
@@ -882,6 +882,26 @@ export function formatDate(iso) {
   return d.toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' });
 }
 
+export function formatRelativeTimeCompact(iso) {
+  if (!iso) return '';
+  const ts = new Date(iso).getTime();
+  if (!Number.isFinite(ts)) return '';
+  const diff = Date.now() - ts;
+  if (diff < 60000) return '刚刚';
+  if (diff < 3600000) return `${Math.floor(diff / 60000)}m`;
+  if (diff < 86400000) return `${Math.floor(diff / 3600000)}h`;
+  const days = Math.floor(diff / 86400000);
+  if (days === 1) return '昨天';
+  if (days < 7) return `${days}天前`;
+  if (days < 30) return `${Math.floor(days / 7)}周前`;
+  return `${Math.max(1, Math.floor(days / 30))}月前`;
+}
+
+function shortModelLabel(model) {
+  if (!model || typeof model !== 'string') return '';
+  return model.replace(/\[1m\]/ig, '').trim();
+}
+
 export function formatPath(path) {
   if (!path) return '';
   // 家目录缩写为 ~:同时处理 macOS(/Users/x)、Linux(/home/x)、Windows(C:\Users\x)
@@ -1245,18 +1265,41 @@ function SidebarToggleIcon({ open }) {
   );
 }
 
-// Layout C 顶栏工作区/项目下拉选择器：复接 store projects + ensureWorkspaceTrusted 门控 + 目录浏览。
+// Layout C 顶栏工作区/项目下拉选择器：与侧栏共用 hiddenProjects，首帧本地强校验快照防闪现，失败提供清晰重试。
 function TopbarWorkspacePicker() {
   const projects = useStore((s) => s.projects) || EMPTY_ARRAY;
   const selectedProject = useStore((s) => s.selectedProject);
+  const hiddenProjects = useStore((s) => s.hiddenProjects);
+  const hiddenProjectsError = useStore((s) => s.hiddenProjectsError);
+  const hiddenProjectsLoading = useStore((s) => s.hiddenProjectsLoading);
+  const hydrateHiddenProjects = useStore((s) => s.hydrateHiddenProjects);
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
+
+  useEffect(() => {
+    if (open && hiddenProjects === null && !hiddenProjectsLoading) {
+      void hydrateHiddenProjects();
+    }
+  }, [open, hiddenProjects, hiddenProjectsLoading, hydrateHiddenProjects]);
+
+  const cachedHidden = useMemo(
+    () => (hiddenProjects === null ? readHiddenProjectsCache() : null),
+    [hiddenProjects, open],
+  );
+  const effectiveHidden = hiddenProjects !== null ? hiddenProjects : cachedHidden;
+  const waitingHydration = effectiveHidden === null && !hiddenProjectsError;
+  const hardError = effectiveHidden === null && Boolean(hiddenProjectsError);
+  const softError = hiddenProjects === null && effectiveHidden !== null && Boolean(hiddenProjectsError);
+
   const visible = useMemo(() => {
-    const hidden = readHiddenHashes();
-    return visibleHomeProjects(projects, hidden)
+    if (effectiveHidden === null) return EMPTY_ARRAY;
+    const hiddenSet = new Set(effectiveHidden);
+    const curHash = selectedProject?.hash || null;
+    return projects
+      .filter((p) => p && (!hiddenSet.has(p.hash) || (curHash && p.hash === curHash)))
       .slice()
       .sort((a, b) => (b.lastActivity ? new Date(b.lastActivity).getTime() : -1) - (a.lastActivity ? new Date(a.lastActivity).getTime() : -1));
-  }, [projects]);
+  }, [projects, effectiveHidden, selectedProject?.hash]);
 
   const pickProject = async (proj) => {
     setOpen(false);
@@ -1272,7 +1315,6 @@ function TopbarWorkspacePicker() {
 
   const browseProject = async () => {
     setOpen(false);
-    // 侧栏挂载时直接复接 UnifiedSidebar 的完整添加流程（含 gitState 提示与自定义路径对话框）。
     if (!useStore.getState().sidebarCollapsed) {
       window.dispatchEvent(new CustomEvent('cgui:add-project'));
       return;
@@ -1312,14 +1354,15 @@ function TopbarWorkspacePicker() {
     <div ref={wrapRef} data-tour="workspace-picker" className="relative min-w-0">
       <button
         type="button"
+        data-testid="topbar-workspace-trigger"
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="listbox"
         aria-expanded={open}
         title={selectedProject ? `切换工作区：${formatPath(selectedProject.path)}` : '选择工作区'}
-        className="h-7 px-2 rounded-control cg-hover text-[0.75rem] font-mono text-ink flex items-center gap-1.5 min-w-0 transition-colors"
+        className="h-7 px-2 rounded-control cg-hover text-[0.8125rem] font-mono text-ink flex items-center gap-1.5 min-w-0 transition-colors"
       >
         <FolderOpen size={13} className="text-ink-muted shrink-0" />
-        <span className="ctrl-label truncate max-w-[128px]">{label}</span>
+        <span className="ctrl-label truncate max-w-[140px]">{label}</span>
         <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       <AnchoredPopover
@@ -1333,9 +1376,39 @@ function TopbarWorkspacePicker() {
         <div className="px-3 py-1.5 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep/60 shrink-0">
           切换工作区 / Worktree
         </div>
+        {softError && (
+          <div className="px-3 py-1.5 text-[0.75rem] text-warning bg-warning/10 border-b border-canvas-deep/60 flex items-center justify-between gap-2 shrink-0 font-body">
+            <span className="truncate">隐藏列表同步失败，已按上次缓存过滤</span>
+            <button
+              type="button"
+              onClick={() => void hydrateHiddenProjects(true)}
+              className="shrink-0 text-accent hover:underline font-medium"
+            >
+              重试
+            </button>
+          </div>
+        )}
         <div role="listbox" aria-label="切换工作区" className="overflow-y-auto flex-1 py-0.5">
-          {visible.length === 0 ? (
-            <div className="px-3 py-2 text-[0.75rem] text-ink-faint font-body">暂无工作区</div>
+          {waitingHydration ? (
+            <div data-testid="topbar-workspace-loading" className="px-3 py-2.5 text-[0.75rem] text-ink-faint font-body">
+              正在加载工作区…
+            </div>
+          ) : hardError ? (
+            <div data-testid="topbar-workspace-error" className="px-3 py-2.5 space-y-2 text-[0.75rem] font-body">
+              <div className="text-error">隐藏列表加载失败，无法确认隐藏目录</div>
+              <button
+                type="button"
+                data-testid="topbar-workspace-retry"
+                onClick={() => void hydrateHiddenProjects(true)}
+                className="px-2.5 py-1 rounded-control bg-accent text-on-accent text-[0.75rem] font-medium hover:opacity-90 transition-opacity"
+              >
+                重试
+              </button>
+            </div>
+          ) : visible.length === 0 ? (
+            <div className="px-3 py-2 text-[0.75rem] text-ink-faint font-body">
+              {projects.length > 0 ? '所有工作区已隐藏，可在侧栏取消隐藏' : '暂无工作区'}
+            </div>
           ) : visible.map((p) => {
             const active = selectedProject?.hash === p.hash;
             return (
@@ -1346,7 +1419,7 @@ function TopbarWorkspacePicker() {
                 aria-selected={active}
                 onClick={() => pickProject(p)}
                 title={formatPath(p.path)}
-                className={`w-full text-left px-3 py-1.5 text-[0.75rem] font-body flex items-center justify-between gap-2 hover:bg-canvas-warm transition-colors ${active ? 'bg-accent/10 text-accent font-medium' : 'text-ink-soft'}`}
+                className={`w-full text-left px-3 py-1.5 text-[0.8125rem] font-body flex items-center justify-between gap-2 hover:bg-canvas-warm transition-colors ${active ? 'bg-accent/10 text-accent font-medium' : 'text-ink-soft'}`}
               >
                 <span className="min-w-0 flex-1 truncate font-mono">{formatPathShort(p.path)}</span>
                 {p.isWorktree && <span className="shrink-0 text-[0.6875rem] px-1 py-px rounded bg-canvas-deep/60 text-ink-faint font-mono">WT</span>}
@@ -1358,7 +1431,7 @@ function TopbarWorkspacePicker() {
         <button
           type="button"
           onClick={browseProject}
-          className="w-full text-left px-3 py-1.5 text-[0.75rem] font-body text-accent hover:bg-canvas-warm border-t border-canvas-deep/60 shrink-0"
+          className="w-full text-left px-3 py-1.5 text-[0.8125rem] font-body text-accent hover:bg-canvas-warm border-t border-canvas-deep/60 shrink-0"
         >
           + 浏览新文件夹…
         </button>
@@ -1390,13 +1463,16 @@ function useIsMobile() {
   return isMobile;
 }
 
-function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, isMobile, updateNotice = null, jumpToUpdate = null, attentionCount = 0 }) {
+function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, isMobile, onNewChat = null, updateNotice = null, jumpToUpdate = null, attentionCount = 0 }) {
   const sidebarRef = useRef(null);
   const rightShellRef = useRef(null);
+  const isMacPlatform = useMemo(() => (
+    typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '')
+  ), []);
   const [sidebarWidth, onSidebarDrag] = useResizable({
     initial: 248, min: 180, max: 420, axis: 'x', storageKey: 'cgui-sidebar-width', targetRef: sidebarRef, liveSlot: RESIZE_SLOTS.SIDEBAR,
   });
-  const { pinned: pinnedPanels, pinPanel, unpinPanel } = usePinnedPanels();
+  const { pinned: pinnedPanels, pinPanel, unpinPanel, reorderPinned, resetPinned } = usePinnedPanels();
   const runningCount = useStore((s) => s.runningSessionIds?.size || 0);
   const automationUnread = useAutomationStore((s) => s.summary.unreadCount);
   const automationRunning = useAutomationStore((s) => s.summary.runningCount);
@@ -1623,10 +1699,25 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
               style={{ width: sidebarWidth }}
               className="sidebar-flank shrink-0 flex flex-col overflow-hidden"
             >
+              <div className="shrink-0 px-[10px] pt-[10px] pb-[6px]">
+                <button
+                  type="button"
+                  data-testid="sidebar-new-session"
+                  data-tour="sidebar-new-session"
+                  onClick={() => onNewChat?.()}
+                  title={isMacPlatform ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
+                  className="w-full min-h-[36px] px-3 py-2 rounded-[10px] border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[0.8125rem] font-medium font-body flex items-center gap-2 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+                >
+                  <Plus size={15} className="shrink-0 text-ink-soft" />
+                  <span className="truncate">新建对话</span>
+                </button>
+              </div>
               <SidebarQuickPanelsExpanded
                 pinned={pinnedPanels}
                 onPin={pinPanel}
                 onUnpin={unpinPanel}
+                onReorder={reorderPinned}
+                onReset={resetPinned}
                 rightPanel={rightPanel}
                 onTogglePanel={toggleRightPanel}
                 panelStatusMap={panelStatusMap}
@@ -1649,6 +1740,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
             pinned={pinnedPanels}
             rightPanel={rightPanel}
             onTogglePanel={toggleRightPanel}
+            onNewChat={onNewChat}
             panelStatusMap={panelStatusMap}
             updateNotice={updateNotice}
             appVersion={appVersion}
@@ -2363,7 +2455,13 @@ export function SessionRowStatus({ sessionId, running, isSelected, projectHash }
           ))}
         </svg>
       )}
-      {kind === 'done' && <span className="session-dot session-dot-green" aria-hidden />}
+      {kind === 'done' && (
+        <span
+          className="session-dot session-dot-done rounded-full shrink-0"
+          style={{ width: 7, height: 7, background: 'var(--cgui-brand)' }}
+          aria-hidden
+        />
+      )}
       {kind && (
         <span className="sr-only">
           {kind === 'waiting' ? '等待你确认' : kind === 'running' ? '运行中' : '已完成,未查看'}
@@ -2533,13 +2631,13 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
             subagentCount: session.subagents?.length,
             timeText: formatDate(session.lastActivity),
           })}
-          className={`sidebar-item relative w-full text-left pl-3 pr-8 md:pr-6 py-2 rounded-md mb-0.5 transition-colors cursor-pointer flex items-center gap-1.5 min-w-0 ${
+          className={`sidebar-item relative w-full text-left pl-3 pr-8 md:pr-2.5 py-2 rounded-md mb-0.5 transition-colors cursor-pointer flex items-center gap-1.5 min-w-0 border ${
             selMode
-              ? (checked ? 'bg-accent/10' : 'hover:bg-canvas-warm/60')
-              : (isSelected ? 'active bg-canvas-warm' : 'hover:bg-canvas-warm/60')
+              ? (checked ? 'bg-accent/10 border-transparent' : 'border-transparent hover:bg-canvas-warm/60')
+              : (isSelected ? 'active bg-[var(--cgui-surface-elevated)] border-[var(--cg-border-subtle)]' : 'border-transparent hover:bg-canvas-warm/60')
           }`}
         >
-          {/* r11-⑪:单行化——模型/消息数/子任务数/时间收进原生 title tooltip。
+          {/* r11-⑪:单行化——模型/消息数/子任务数/完整时间收进原生 title tooltip。
               r11-p3-2b(dsh 实拍对齐):行首=单一窄固定槽(10px 点位 + gap-1.5 = 16px 列),
               有无标记全部标题同一左缘对齐;子代理三角为 absolute 覆盖在槽位上
               (触屏常显/桌面 hover 现身/展开态常显,带底色,运行点被覆盖仅在三角可见时)。 */}
@@ -2557,7 +2655,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
           ) : (
             <SessionRowStatus sessionId={session.sessionId} running={running} isSelected={isSelected} />
           )}
-          <span className={`text-[0.8125rem] truncate font-body min-w-0 ${isSelected ? 'font-semibold text-ink' : 'text-ink-soft'}`}>
+          <span className={`text-[0.8125rem] truncate font-body min-w-0 ${isSelected ? 'font-medium text-ink' : 'font-normal text-ink-muted'}`}>
             {resolveSessionTitle(session, customTitle, autoTitle) || '(空会话)'}
           </span>
           {projectLabel && (
@@ -2574,14 +2672,24 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
               </span>
             </span>
           )}
-          {!selMode && isSelected && (
-            <span
-              data-cgui="session-active-dot"
-              aria-hidden="true"
-              className={`w-1.5 h-1.5 rounded-full shrink-0 ${xsUnread > 0 ? '' : 'ml-auto'} transition-opacity ${menuOpen ? 'opacity-0' : 'md:group-hover:opacity-0 md:group-focus-within:opacity-0'}`}
-              style={{ background: 'var(--cgui-brand)' }}
-            />
-          )}
+          {!selMode && (() => {
+            const relTime = formatRelativeTimeCompact(session.lastActivity);
+            if (!relTime) return null;
+            return (
+              <span
+                data-testid="session-row-time"
+                className={`text-[0.75rem] text-ink-faint tabular-nums shrink-0 font-body transition-opacity ${
+                  xsUnread > 0 ? '' : 'ml-auto'
+                } ${
+                  menuOpen
+                    ? 'opacity-0'
+                    : 'opacity-0 md:opacity-100 md:group-hover:opacity-0 md:group-focus-within:opacity-0'
+                }`}
+              >
+                {relTime}
+              </span>
+            );
+          })()}
         </div>
       )}
       {/* r11-p3-3(dsh 式):5 图标横排撤销,行尾只留 ⋯ 触发钮(hover/键盘聚焦/菜单开时可见,
@@ -12597,15 +12705,51 @@ ${statsScopeLabel}`;
         toggleSignal={btwToggleSignal}
         onUnreadChange={setBtwUnread}
       />
-      {!mobileChrome && <div className="glass-bar shrink-0 px-6 py-1.5 relative z-30">
-        {/* r324/P1-2: 会话头压缩为紧凑单行 —— 左侧标题 flex-1 min-w-0 优先让位截断，
-            异常告警行内直显，8 位编号/消息数/最近API命中率统一迁入 ContextBreakdownButton 弹层顶部，
-            右侧按钮组 shrink-0 保证极窄多窗格零裁切。 */}
+      {!mobileChrome && <div className="cgui-session-header glass-bar shrink-0 px-6 py-1.5 relative z-30">
+        {/* r325: 浅灰工作区父级 / 深色加粗当前会话标题 + 紧邻轻巧胶囊；窄屏 @container 优先简写命中前缀，其次隐藏父级与 / */}
         <div className="max-w-[var(--content-max)] mx-auto flex items-center justify-between gap-2 min-w-0">
           <div className="min-w-0 flex-1 flex items-center gap-2 overflow-hidden">
-            <div className="min-w-0 flex-1">
-              <EditableSessionTitle session={selectedSession} />
+            <div data-testid="session-breadcrumb" className="min-w-0 flex items-center gap-1.5 overflow-hidden">
+              {(() => {
+                const parentPath = selectedSession?.projectPath || selectedProject?.path || '';
+                const parentName = parentPath ? formatPathShort(parentPath) : '';
+                return parentName ? (
+                  <>
+                    <span
+                      data-testid="breadcrumb-parent"
+                      className="cgui-breadcrumb-parent text-[0.8125rem] font-medium font-body text-ink-muted shrink min-w-0 max-w-[160px] truncate"
+                      title={formatPath(parentPath)}
+                    >
+                      {parentName}
+                    </span>
+                    <span
+                      className="cgui-breadcrumb-sep text-[0.8125rem] text-ink-ghost select-none shrink-0"
+                      aria-hidden="true"
+                    >
+                      /
+                    </span>
+                  </>
+                ) : null;
+              })()}
+              <div className="min-w-[80px] flex-1">
+                <EditableSessionTitle session={selectedSession} />
+              </div>
             </div>
+            {/* P1.2 / r325: 紧随标题右侧的浅底圆角上下文/命中率胶囊 */}
+            <span data-cgui="badge-context" data-tour="ctx-badge" className="inline-flex shrink-0">
+              <ContextBreakdownButton
+                contextTokens={contextTokens}
+                contextWindow={contextWindow}
+                contextPct={contextPct}
+                fmtTok={fmtTok}
+                winLabel={winLabel}
+                sessionId={selectedSession.sessionId}
+                projectHash={selectedSession.projectHash}
+                cwd={selectedSession.projectPath}
+                model={currentModel}
+                info={badgeInfo}
+              />
+            </span>
             {serverUsageTotals?.codes?.length > 0 && (
               <span className="text-[0.75rem] text-error font-body min-w-0 truncate max-w-[180px]"
                 title={`服务端读到的用量字段有问题：${serverUsageTotals.codes.join(' / ')}。原始数字保留在接口响应里，费用一律按未知处理，不按脏数据算钱。`}>
@@ -12621,22 +12765,6 @@ ${statsScopeLabel}`;
             )}
           </div>
           <div className="flex items-center gap-1 shrink-0">
-            {/* P1.2 徽章零态壳:有会话即渲染(不再 contextTokens>0 门控);8 位编号/消息数/
-                最近API命中率与统计信息统一收进弹层(badgeInfo)。 */}
-            <span data-cgui="badge-context" data-tour="ctx-badge" className="inline-flex shrink-0">
-              <ContextBreakdownButton
-                contextTokens={contextTokens}
-                contextWindow={contextWindow}
-                contextPct={contextPct}
-                fmtTok={fmtTok}
-                winLabel={winLabel}
-                sessionId={selectedSession.sessionId}
-                projectHash={selectedSession.projectHash}
-                cwd={selectedSession.projectPath}
-                model={currentModel}
-                info={badgeInfo}
-              />
-            </span>
             {/* R13 关窗格:单窗格没有分屏头(那条 ✕ 只在多窗格时渲染),于是"关闭此窗格"
                 无处可点。语义与分屏头那只完全一致:只移出本窗格的显示,不结束会话、不杀进程
                 (后台照跑,回复照落历史,可随时从左侧列表再打开)。多窗格时由分屏头负责,
@@ -14045,15 +14173,18 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
     </div>
   );
 
-  // P1.2 零态壳:首回合前没有占用数据,徽章仍渲染(弹层可看会话信息),按钮显
-  // ModelBadge + provider hint 代替 0/xx (0%) 的无意义数字。
+  // P1.2 / r325: 浅底圆角胶囊；有缓存分母与上下文数据时显「命中 XX% · 42k/200k」，窄屏容器查询自动简写命中前缀。
   const zero = !(contextTokens > 0);
+  const hitPctValue = (info?.turnCacheTotal > 0 && Number.isFinite(info?.turnCacheHitPct))
+    ? Math.round(info.turnCacheHitPct)
+    : ((info?.sessionCacheTotal > 0 && Number.isFinite(info?.cacheHitPct)) ? Math.round(info.cacheHitPct) : null);
+  const hitTitleLine = hitPctValue !== null ? `缓存命中率 ${hitPctValue}% · 上下文 ${fmtTok(contextTokens)}/${winLabel} (${contextPct}%)\n` : '';
   return (
     <span ref={wrapRef} className="inline-flex shrink-0">
       <button
         onClick={toggle}
-        className={`md:h-7 max-md:py-0.5 text-[0.75rem] font-mono whitespace-nowrap px-2 rounded-control transition-colors cursor-pointer inline-flex items-center gap-1 ${tone}`}
-        title={(contextPct > 100
+        className={`md:h-7 max-md:py-0.5 text-[0.75rem] font-mono tabular-nums whitespace-nowrap px-2.5 rounded-full border border-[var(--cg-border-subtle)] bg-canvas-warm/80 text-ink-soft hover:text-ink transition-colors cursor-pointer inline-flex items-center gap-1 ${tone}`}
+        title={hitTitleLine + (contextPct > 100
           ? `当前模型上下文窗口为 ${winLabel}，该会话已使用约 ${fmtTok(contextTokens)} —— 下一条消息发送将超出窗口，可能触发压缩或被上游拒绝。可切换更大窗口的模型，或手动 /compact 压缩。\n`
           : '') + (info?.bareAliasWindowUnknown
           ? `${winLabel} 分母为本地估算：第三方中转下发的是裸别名，实际窗口以服务商为准。\n`
@@ -14061,9 +14192,16 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
       >
         {zero
           ? (info?.headerModel
-            ? (<><ModelBadge model={info.headerModel} compact />{info.providerHintLabel && <span className="text-amber-700">{info.providerHintLabel}</span>}</>)
+            ? (<span className="truncate max-w-[140px]">{shortModelLabel(info.headerModel)}{info.providerHintLabel ? ` · ${info.providerHintLabel}` : ''}</span>)
             : '会话信息')
-          : `${fmtTok(contextTokens)}/${winLabel} (${contextPct}%)`}
+          : (hitPctValue !== null
+            ? (
+              <span className="inline-flex items-center">
+                <span className="cgui-ctx-hit-prefix">命中 {hitPctValue}% ·&nbsp;</span>
+                <span>{fmtTok(contextTokens)}/{winLabel}</span>
+              </span>
+            )
+            : `${fmtTok(contextTokens)}/${winLabel}`)}
       </button>
       {createPortal(menu, document.body)}
     </span>
@@ -17111,6 +17249,7 @@ export default function App() {
     }
 
     const restoredProject = p;
+    void useStore.getState().hydrateHiddenProjects();
     Promise.resolve(fetchProjects()).then(() => {
       if (!restoredProject?.path) return;
       const st = useStore.getState();
@@ -17506,30 +17645,11 @@ export default function App() {
           >
             <SidebarToggleIcon open={!sidebarCollapsed} />
           </button>
-          <button
-            type="button"
-            data-tour="topbar-new-session"
-            data-testid="topbar-new-session"
-            onClick={startDesktopNewChat}
-            className="w-7 h-7 rounded-control transition-colors inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover"
-            title="新建会话"
-            aria-label="新建会话"
-          >
-            <SquarePen size={14} className="shrink-0" />
-          </button>
           <div className="h-4 w-px bg-canvas-deep mx-0.5 shrink-0" aria-hidden="true" />
         </div>
 
         <div ref={topLeftRef} data-cgui-group="topbar-left" className={`flex items-center gap-1.5 min-w-0 shrink${topbarAtomic.left ? ' group-icon-only' : ''}`}>
           <TopbarWorkspacePicker />
-          {headerPane && headerPaneTitle && (
-            <span
-              className="ctrl-label text-[0.75rem] font-body text-ink-soft truncate max-w-[140px]"
-              title={headerPaneTitle}
-            >
-              {headerPaneTitle}
-            </span>
-          )}
         </div>
 
         <div data-tauri-drag-region="" className="flex-1 min-w-6 self-stretch" />
@@ -17569,6 +17689,7 @@ export default function App() {
         rightPanel={rightPanel}
         setRightPanel={setRightPanel}
         isMobile={isMobile}
+        onNewChat={startDesktopNewChat}
         updateNotice={updateNotice}
         jumpToUpdate={jumpToUpdate}
         attentionCount={attentionCount}

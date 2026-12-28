@@ -1,19 +1,22 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
-import { AnchoredPopover } from './SessionSelectors.jsx';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
   BookText,
   Bot,
   ChevronDown,
+  ChevronUp,
   Clock,
   Cpu,
   FileDiff,
   FolderTree,
+  GripVertical,
   Image as ImageIcon,
   Layers,
   Package,
   Pin,
+  Plus,
+  RotateCcw,
   Settings,
   Sparkles,
   Terminal,
@@ -21,6 +24,7 @@ import {
   X,
 } from './Icon.jsx';
 import {
+  DEFAULT_PINNED_PANELS,
   TOOL_PANEL_IDS,
   PANEL_META,
   readPinnedPanels,
@@ -68,8 +72,7 @@ export function formatBadgeCount(count) {
 }
 
 /**
- * r302: 「更多 ▾」按钮仅聚合未固定面板中的 attention 项（不响应 processes / running 绿点）。
- * 多项 attention 同时存在时用 ' · ' 拼接全部非空 title，全部为空时兜底 '有待处理提醒'。
+ * r302: 折叠按钮仅聚合未固定面板中的 attention 项（不响应 processes / running 绿点）。
  */
 export function resolveHiddenAttentionStatus(hiddenIds, panelStatusMap) {
   if (!Array.isArray(hiddenIds) || !panelStatusMap || typeof panelStatusMap !== 'object') return null;
@@ -100,6 +103,7 @@ function StatusDotBadge({
   badgeClassName = '',
   dotOnly = false,
   inlineBadge = false,
+  activeOnAccent = false,
 }) {
   if (!statusInfo) return null;
   const badgeText = !dotOnly ? formatBadgeCount(statusInfo.badgeCount) : '';
@@ -111,20 +115,22 @@ function StatusDotBadge({
       <span
         data-testid={panelId ? `panel-badge-${panelId}` : undefined}
         data-status={statusInfo.kind || 'attention'}
-        className={`${posClass} min-w-[14px] h-[14px] px-1 rounded-full bg-red-500 text-white text-[0.6875rem] font-semibold font-mono leading-none inline-flex items-center justify-center tabular-nums pointer-events-none select-none`}
+        className={`${posClass} min-w-[16px] h-[16px] px-1 rounded-full bg-red-500 text-white text-[0.6875rem] font-semibold font-mono leading-none inline-flex items-center justify-center tabular-nums pointer-events-none select-none`}
         title={statusInfo.title || ''}
       >
         {badgeText}
       </span>
     );
   }
-  const tone = statusInfo.kind === 'attention'
-    ? 'bg-red-500 animate-pulse'
-    : 'bg-emerald-500';
+  const tone = activeOnAccent
+    ? ''
+    : (statusInfo.kind === 'attention' ? 'bg-red-500 animate-pulse' : 'bg-emerald-500');
+  const posClass = inlineBadge ? 'shrink-0' : `absolute ${className}`;
   return (
     <span
       data-status={statusInfo.kind || 'running'}
-      className={`absolute ${className} w-1.5 h-1.5 rounded-full ${tone} pointer-events-none`}
+      className={`${posClass} w-1.5 h-1.5 rounded-full ${tone} pointer-events-none`}
+      style={activeOnAccent ? { background: 'var(--color-on-accent)' } : undefined}
       title={statusInfo.title || ''}
       aria-hidden="true"
     />
@@ -132,7 +138,7 @@ function StatusDotBadge({
 }
 
 /**
- * 快捷面板置顶状态 Hook（展开态宫格与 44px 收起轨共用单一数据源并持久化）。
+ * 快捷面板置顶状态 Hook（展开态明文直列导航与 44px 收起轨共用单一数据源并持久化）。
  */
 export function usePinnedPanels() {
   const [pinned, setPinned] = useState(() => readPinnedPanels());
@@ -155,24 +161,48 @@ export function usePinnedPanels() {
     setPinned(next);
   }, []);
 
-  return { pinned, pinPanel, unpinPanel };
+  const reorderPinned = useCallback((nextList) => {
+    const next = writePinnedPanels(nextList);
+    pinnedRef.current = next;
+    setPinned(next);
+  }, []);
+
+  const resetPinned = useCallback(() => {
+    const next = writePinnedPanels([...DEFAULT_PINNED_PANELS]);
+    pinnedRef.current = next;
+    setPinned(next);
+  }, []);
+
+  return { pinned, pinPanel, unpinPanel, reorderPinned, resetPinned };
 }
 
 /**
- * 版式 C 左栏展开态顶部「快捷面板」置顶宫格（0–12 格，按固定数量动态增减）与「更多」锚定浮层。
- * 挂 data-cgui="panel-dock" data-tour="panel-dock"。
+ * r325 左栏展开态「明文直列快捷导航」+ 双列原地展开其余工具 + 常驻自定义拖拽/键盘重排。
+ * 严禁任何 <button> 嵌套 <button>；功能主钮与控制按钮以 data-cgui-dock-item / data-cgui-dock-ctrl 严格隔离。
  */
 export function SidebarQuickPanelsExpanded({
   pinned,
   onPin,
   onUnpin,
+  onReorder = null,
+  onReset = null,
   rightPanel,
   onTogglePanel,
   panelStatusMap = EMPTY_STATUS_MAP,
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
-  const moreBtnRef = useRef(null);
+  const [customizing, setCustomizing] = useState(false);
+  const [draggingId, setDraggingId] = useState(null);
   const isMac = useMemo(() => detectIsMac(), []);
+  const navRef = useRef(null);
+  const sectionRef = useRef(null);
+  const pinnedRef = useRef(pinned);
+  pinnedRef.current = pinned;
+  const dragCleanupRef = useRef(null);
+
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+  }, []);
 
   const hiddenIds = useMemo(
     () => TOOL_PANEL_IDS.filter((id) => !pinned.includes(id)),
@@ -184,222 +214,373 @@ export function SidebarQuickPanelsExpanded({
     [hiddenIds, panelStatusMap],
   );
 
-  const closeMore = useCallback(() => {
-    setMoreOpen(false);
+  const focusControl = useCallback((selector) => {
+    if (typeof requestAnimationFrame === 'undefined') return;
+    requestAnimationFrame(() => {
+      const root = sectionRef.current || document;
+      const target = root.querySelector(selector);
+      if (target && !target.disabled && typeof target.focus === 'function') {
+        target.focus();
+      }
+    });
   }, []);
 
-  const handlePinClick = (id) => {
-    if (pinned.includes(id)) return;
-    onPin(id);
-  };
+  const commitReorder = useCallback((nextList) => {
+    if (typeof onReorder === 'function') {
+      onReorder(nextList);
+    } else {
+      writePinnedPanels(nextList);
+    }
+  }, [onReorder]);
 
-  const handleUnpinClick = (id) => {
+  const handleMove = useCallback((id, delta) => {
+    const cur = pinnedRef.current;
+    const idx = cur.indexOf(id);
+    if (idx < 0) return;
+    const targetIdx = idx + delta;
+    if (targetIdx < 0 || targetIdx >= cur.length) return;
+    const next = [...cur];
+    const [item] = next.splice(idx, 1);
+    next.splice(targetIdx, 0, item);
+    commitReorder(next);
+
+    // 焦点安全迁移：目标按钮因到顶/到底禁用时，立即迁移至同行其他合法按钮，避免焦点退回 document.body
+    if (delta < 0 && targetIdx === 0) {
+      focusControl(
+        next.length > 1
+          ? `[data-testid="move-down-panel-${id}"]`
+          : `[data-testid="unpin-panel-${id}"]`,
+      );
+    } else if (delta > 0 && targetIdx === next.length - 1) {
+      focusControl(
+        next.length > 1
+          ? `[data-testid="move-up-panel-${id}"]`
+          : `[data-testid="unpin-panel-${id}"]`,
+      );
+    }
+  }, [commitReorder, focusControl]);
+
+  const handleUnpinWithFocus = useCallback((id, idx) => {
+    const cur = pinnedRef.current;
+    const remaining = cur.filter((x) => x !== id);
     onUnpin(id);
-  };
+    if (remaining.length > 0) {
+      const nextId = remaining[Math.min(idx, remaining.length - 1)];
+      focusControl(`[data-testid="unpin-panel-${nextId}"], [data-testid="quick-panel-${nextId}"]`);
+    } else {
+      focusControl('[data-testid="quick-panels-customize-toggle"]');
+    }
+  }, [onUnpin, focusControl]);
+
+  const handleReset = useCallback(() => {
+    if (typeof onReset === 'function') {
+      onReset();
+    } else {
+      commitReorder([...DEFAULT_PINNED_PANELS]);
+    }
+  }, [onReset, commitReorder]);
+
+  const handlePointerDragStart = useCallback((e, id) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragCleanupRef.current?.();
+
+    const pointerId = e.pointerId;
+    try { e.currentTarget.setPointerCapture?.(pointerId); } catch {}
+    setDraggingId(id);
+
+    const onPointerMove = (ev) => {
+      if (ev.pointerId !== pointerId) return;
+      const listEl = navRef.current;
+      if (!listEl) return;
+      const rows = Array.from(listEl.querySelectorAll('[data-panel-row-id]'));
+      if (rows.length < 2) return;
+      const cur = pinnedRef.current;
+      const fromIdx = cur.indexOf(id);
+      if (fromIdx < 0) return;
+
+      let targetIdx = fromIdx;
+      for (let i = 0; i < rows.length; i += 1) {
+        const rect = rows[i].getBoundingClientRect();
+        const midY = rect.top + rect.height / 2;
+        if (ev.clientY < midY) {
+          targetIdx = i;
+          break;
+        }
+        targetIdx = i;
+      }
+      if (targetIdx !== fromIdx && targetIdx >= 0 && targetIdx < cur.length) {
+        const next = [...cur];
+        const [moved] = next.splice(fromIdx, 1);
+        next.splice(targetIdx, 0, moved);
+        commitReorder(next);
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      window.removeEventListener('blur', onEnd);
+      setDraggingId(null);
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
+    };
+
+    const onEnd = (ev) => {
+      if (ev && ev.pointerId !== undefined && ev.pointerId !== pointerId) return;
+      cleanup();
+    };
+
+    dragCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+    window.addEventListener('blur', onEnd);
+  }, [commitReorder]);
 
   return (
     <section
+      ref={sectionRef}
       data-cgui="panel-dock"
       data-tour="panel-dock"
       data-testid="sidebar-quick-panels"
-      className="shrink-0 px-2.5 pt-2.5 pb-2.5 border-b border-canvas-deep/55"
+      data-customizing={customizing ? '1' : undefined}
+      className="shrink-0 px-[10px] pt-1 pb-2 border-b border-canvas-deep/55"
     >
-      <div className="flex items-center justify-between gap-2 mb-2">
-        <span className="text-[0.75rem] font-medium tracking-wide text-ink-faint font-body select-none">
-          快捷面板
-        </span>
-        <button
-          ref={moreBtnRef}
-          type="button"
-          data-tour="quick-panels-more"
-          data-testid="quick-panels-more"
-          onClick={() => setMoreOpen((v) => !v)}
-          aria-haspopup="dialog"
-          aria-expanded={moreOpen}
-          title={hiddenStatus ? `更多功能面板（${hiddenStatus.title}）` : '查看与自定义更多功能面板'}
-          className={`relative h-7 px-1.5 rounded-control text-[0.75rem] font-body inline-flex items-center gap-0.5 transition-colors shrink-0 ${
-            moreOpen
-              ? 'bg-accent-subtle text-accent'
-              : 'text-ink-muted hover:text-ink cg-hover'
-          }`}
-        >
-          <span>更多</span>
-          <ChevronDown size={11} className="shrink-0" />
-          <StatusDotBadge statusInfo={hiddenStatus} dotOnly className="top-0.5 right-0.5" />
-        </button>
-      </div>
-
       {pinned.length === 0 ? (
         <div
           data-testid="quick-panels-empty"
-          className="px-2 py-2 rounded-md border border-dashed border-canvas-deep/80 text-[0.75rem] text-ink-faint font-body text-center leading-snug"
+          className="px-2.5 py-2 rounded-md border border-dashed border-canvas-deep/80 text-[0.75rem] text-ink-faint font-body text-center leading-snug"
         >
-          暂未固定，点“更多”固定常用面板
+          暂未固定常用工具，点击下方「自定义」或展开其余工具固定
         </div>
       ) : (
-        <div data-testid="quick-panels-grid" className="cgui-quick-panels-grid grid grid-cols-4 gap-1.5 max-h-[184px] overflow-y-auto p-1.5">
-          {pinned.map((id) => {
+        <ul
+          ref={navRef}
+          data-testid="quick-panels-nav"
+          className="space-y-0.5 max-h-[280px] overflow-y-auto"
+        >
+          {pinned.map((id, idx) => {
             const meta = PANEL_META[id];
             const Icon = PANEL_ICONS[id];
             if (!meta || !Icon) return null;
             const active = rightPanel === id;
             const statusInfo = panelStatusMap[id] || null;
+            const isDragging = draggingId === id;
             return (
-              <button
+              <li
                 key={id}
-                type="button"
-                data-tour={`panel-${id}`}
-                data-testid={`quick-panel-${id}`}
-                onClick={() => onTogglePanel(id)}
-                aria-pressed={active}
-                aria-label={meta.shortLabel}
-                title={panelTooltip(id, isMac, statusInfo)}
-                className={`cgui-quick-tile relative h-[50px] px-1 rounded-panel flex flex-col items-center justify-center gap-1 min-w-0 font-body${
-                  active ? ' is-active' : ''
+                data-testid={`quick-panel-row-${id}`}
+                data-panel-row-id={id}
+                className={`flex items-center gap-1 min-w-0 rounded-[8px] ${
+                  isDragging ? 'ring-1 ring-accent bg-accent-subtle/30' : ''
                 }`}
               >
-                <Icon size={15} className="shrink-0" />
-                <span className="text-[0.75rem] leading-tight truncate max-w-full">{meta.shortLabel}</span>
-                <StatusDotBadge
-                  statusInfo={statusInfo}
-                  panelId={id}
-                  className="top-1 right-1"
-                  badgeClassName="top-0.5 right-0.5"
-                />
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      <AnchoredPopover
-        anchorRef={moreBtnRef}
-        open={moreOpen}
-        onRequestClose={closeMore}
-        drop="down"
-        align="left"
-        gap={6}
-        data-testid="quick-panels-popover"
-        className="w-[228px] max-w-[calc(var(--app-w,100vw)-1.5rem)] rounded-panel border border-canvas-deep shadow-popover p-2.5 space-y-2 max-h-[calc(var(--app-h,100dvh)-6rem)] overflow-y-auto"
-      >
-        <div>
-          <div className="flex items-center justify-between text-[0.75rem] text-ink-faint font-body mb-1.5">
-            <span>已固定快捷面板</span>
-            <span className="font-mono tabular-nums">
-              {pinned.length}/{TOOL_PANEL_IDS.length}
-            </span>
-          </div>
-          {pinned.length === 0 ? (
-            <div className="text-[0.75rem] text-ink-faint font-body px-2 py-1.5 rounded-md bg-canvas-warm/60">
-              当前未固定任何项，点下方图钉可固定到快捷面板
-            </div>
-          ) : (
-            <div className="flex flex-wrap gap-1">
-              {pinned.map((id) => {
-                const meta = PANEL_META[id];
-                const Icon = PANEL_ICONS[id];
-                if (!meta || !Icon) return null;
-                return (
+                {customizing && (
                   <span
-                    key={id}
-                    data-testid={`pinned-chip-${id}`}
-                    className="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-md bg-canvas-warm border border-canvas-deep/70 text-[0.75rem] text-ink font-body"
+                    data-testid={`drag-handle-panel-${id}`}
+                    aria-hidden="true"
+                    onPointerDown={(e) => handlePointerDragStart(e, id)}
+                    title={`拖动排序「${meta.navLabel}」`}
+                    className="w-5 h-7 inline-flex items-center justify-center text-ink-faint hover:text-ink cursor-grab active:cursor-grabbing shrink-0 select-none touch-none"
                   >
-                    <Icon size={11} className="text-ink-muted shrink-0" />
-                    <span>{meta.shortLabel}</span>
+                    <GripVertical size={13} />
+                  </span>
+                )}
+
+                <button
+                  type="button"
+                  data-cgui-dock-item="1"
+                  data-tour={`panel-${id}`}
+                  data-testid={`quick-panel-${id}`}
+                  onClick={() => onTogglePanel(id)}
+                  aria-pressed={active}
+                  title={panelTooltip(id, isMac, statusInfo)}
+                  className={`cgui-nav-row-btn flex-1 min-w-0 min-h-[34px] px-2.5 py-1.5 rounded-[8px] flex items-center gap-2 text-left text-[0.8125rem] font-body transition-colors ${
+                    active ? 'is-active bg-accent text-on-accent font-medium' : 'text-ink-soft hover:text-ink cg-hover'
+                  }`}
+                >
+                  <Icon size={15} className="shrink-0" />
+                  <span className="flex-1 min-w-0 truncate">{meta.navLabel}</span>
+                  <StatusDotBadge
+                    statusInfo={statusInfo}
+                    panelId={id}
+                    inlineBadge
+                    activeOnAccent={active}
+                  />
+                </button>
+
+                {customizing && (
+                  <div className="flex items-center gap-0.5 shrink-0">
                     <button
                       type="button"
-                      data-testid={`unpin-panel-${id}`}
-                      onClick={() => handleUnpinClick(id)}
-                      aria-label={`取消固定${meta.shortLabel}`}
-                      title={`取消固定「${meta.shortLabel}」`}
-                      className="w-4 h-4 rounded inline-flex items-center justify-center text-ink-faint hover:text-ink cg-hover-strong transition-colors"
+                      data-cgui-dock-ctrl="1"
+                      data-testid={`move-up-panel-${id}`}
+                      disabled={idx === 0}
+                      onClick={() => handleMove(id, -1)}
+                      aria-label={`上移${meta.navLabel}`}
+                      title="上移"
+                      className="w-6 h-6 rounded inline-flex items-center justify-center text-ink-muted hover:text-ink cg-hover disabled:opacity-30 disabled:pointer-events-none"
                     >
-                      <X size={10} />
+                      <ChevronUp size={12} />
                     </button>
-                  </span>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                    <button
+                      type="button"
+                      data-cgui-dock-ctrl="1"
+                      data-testid={`move-down-panel-${id}`}
+                      disabled={idx === pinned.length - 1}
+                      onClick={() => handleMove(id, 1)}
+                      aria-label={`下移${meta.navLabel}`}
+                      title="下移"
+                      className="w-6 h-6 rounded inline-flex items-center justify-center text-ink-muted hover:text-ink cg-hover disabled:opacity-30 disabled:pointer-events-none"
+                    >
+                      <ChevronDown size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      data-cgui-dock-ctrl="1"
+                      data-testid={`unpin-panel-${id}`}
+                      onClick={() => handleUnpinWithFocus(id, idx)}
+                      aria-label={`取消固定${meta.navLabel}`}
+                      title={`取消固定「${meta.navLabel}」`}
+                      className="w-6 h-6 rounded inline-flex items-center justify-center text-ink-muted hover:text-error cg-hover"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
 
-        <div className="border-t border-canvas-deep/60 pt-2">
-          <div className="text-[0.75rem] text-ink-faint font-body mb-1">
-            更多功能面板（共 {hiddenIds.length} 项）
+      {/* 折叠控制行：展开/收起其余工具 + 常驻「自定义」入口（严禁挂 aria-pressed） */}
+      <div className="flex items-center gap-1 pt-1.5">
+        <button
+          type="button"
+          data-cgui-dock-ctrl="1"
+          data-tour="quick-panels-more"
+          data-testid="quick-panels-more"
+          onClick={() => setMoreOpen((v) => !v)}
+          aria-expanded={moreOpen}
+          title={hiddenStatus ? `其余工具（${hiddenStatus.title}）` : '展开或收起其余工具'}
+          className="flex-1 min-w-0 h-7 px-2 rounded-control text-[0.75rem] font-body text-ink-muted hover:text-ink cg-hover inline-flex items-center gap-1.5 transition-colors text-left"
+        >
+          <span className="truncate">{moreOpen ? '收起其余工具' : '展开其余工具'}</span>
+          {!moreOpen && hiddenStatus && (
+            <StatusDotBadge statusInfo={hiddenStatus} dotOnly inlineBadge />
+          )}
+          <ChevronDown
+            size={12}
+            className={`shrink-0 ml-auto transition-transform ${moreOpen ? 'rotate-180' : ''}`}
+          />
+        </button>
+
+        <button
+          type="button"
+          data-cgui-dock-ctrl="1"
+          data-testid="quick-panels-customize-toggle"
+          onClick={() => setCustomizing((v) => !v)}
+          aria-expanded={customizing}
+          title={customizing ? '完成自定义排序' : '自定义常驻导航与排序'}
+          className={`h-7 px-2 rounded-control text-[0.75rem] font-body shrink-0 transition-colors inline-flex items-center ${
+            customizing ? 'text-accent font-medium cg-hover' : 'text-ink-muted hover:text-ink cg-hover'
+          }`}
+        >
+          {customizing ? '完成' : '自定义'}
+        </button>
+      </div>
+
+      {/* 原地双列其余工具胶囊网格 */}
+      {moreOpen && (
+        hiddenIds.length === 0 ? (
+          <div
+            data-testid="quick-panels-all-pinned"
+            className="mt-1.5 px-2.5 py-2 rounded-md bg-canvas-warm/60 text-[0.75rem] text-ink-faint font-body leading-snug"
+          >
+            全部 {TOOL_PANEL_IDS.length} 项工具已固定到上方导航，可在自定义模式下调整顺序或取消固定
           </div>
-          {hiddenIds.length === 0 ? (
-            <div
-              data-testid="quick-panels-all-pinned"
-              className="text-[0.75rem] text-ink-faint font-body px-2 py-1.5 rounded-md bg-canvas-warm/60 leading-snug"
-            >
-              全部 {TOOL_PANEL_IDS.length} 项已固定，点上方 × 可取消固定
-            </div>
-          ) : (
-          <div className="space-y-0.5">
+        ) : (
+          <div
+            data-testid="quick-panels-more-grid"
+            className="cgui-more-panels-grid grid grid-cols-2 gap-1.5 pt-1.5"
+          >
             {hiddenIds.map((id) => {
               const meta = PANEL_META[id];
               const Icon = PANEL_ICONS[id];
               if (!meta || !Icon) return null;
               const active = rightPanel === id;
-              const shortcut = formatPanelShortcut(id, isMac);
               const statusInfo = panelStatusMap[id] || null;
               return (
                 <div
                   key={id}
-                  className={`flex items-center gap-1 rounded-md transition-colors ${
-                    active ? 'bg-accent-subtle text-accent' : 'hover:bg-canvas-warm text-ink'
-                  }`}
+                  data-testid={`more-panel-item-${id}`}
+                  className="group/more relative flex items-center rounded-[8px] border border-canvas-deep/55 bg-canvas/40 min-w-0"
                 >
                   <button
                     type="button"
+                    data-cgui-dock-item="1"
                     data-testid={`more-panel-${id}`}
-                    onClick={() => {
-                      onTogglePanel(id);
-                      closeMore();
-                    }}
+                    onClick={() => onTogglePanel(id)}
+                    aria-pressed={active}
                     title={panelTooltip(id, isMac, statusInfo)}
-                    className="flex-1 min-w-0 px-2 py-1.5 text-left flex items-center gap-2 font-body"
+                    className={`cgui-more-pill-btn flex-1 min-w-0 h-[30px] pl-2 pr-1 rounded-[7px] flex items-center gap-1.5 text-left text-[0.8125rem] font-body transition-colors ${
+                      active ? 'is-active bg-accent text-on-accent font-medium' : 'text-ink-soft hover:text-ink cg-hover'
+                    }`}
                   >
-                    <span className="relative shrink-0 inline-flex items-center justify-center">
-                      <Icon size={14} className={active ? 'text-accent' : 'text-ink-muted'} />
-                      {!formatBadgeCount(statusInfo?.badgeCount) && (
-                        <StatusDotBadge statusInfo={statusInfo} dotOnly className="-top-0.5 -right-0.5" />
-                      )}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-[0.8125rem]">{meta.shortLabel}</span>
-                    {formatBadgeCount(statusInfo?.badgeCount) && (
-                      <StatusDotBadge statusInfo={statusInfo} panelId={id} inlineBadge />
-                    )}
-                    {shortcut && (
-                      <span className="shrink-0 text-[0.75rem] font-mono text-ink-faint">
-                        {shortcut}
-                      </span>
-                    )}
+                    <Icon size={13} className="shrink-0" />
+                    <span className="flex-1 min-w-0 truncate">{meta.shortLabel}</span>
+                    <StatusDotBadge
+                      statusInfo={statusInfo}
+                      panelId={id}
+                      inlineBadge
+                      activeOnAccent={active}
+                    />
                   </button>
                   <button
                     type="button"
+                    data-cgui-dock-ctrl="1"
                     data-testid={`pin-panel-${id}`}
-                    onClick={() => handlePinClick(id)}
-                    aria-label={`固定${meta.shortLabel}`}
-                    title={`固定「${meta.shortLabel}」到快捷面板`}
-                    className="w-7 h-7 mr-0.5 rounded-md inline-flex items-center justify-center shrink-0 transition-colors text-ink-faint hover:text-accent hover:bg-accent/10"
+                    onClick={() => onPin(id)}
+                    aria-label={`固定${meta.navLabel}`}
+                    title={`固定「${meta.navLabel}」到导航`}
+                    className={`w-6 h-6 mr-0.5 rounded inline-flex items-center justify-center shrink-0 text-ink-faint hover:text-accent cg-hover transition-opacity ${
+                      customizing
+                        ? 'opacity-100'
+                        : 'opacity-100 md:opacity-0 md:group-hover/more:opacity-100 md:group-focus-within/more:opacity-100'
+                    }`}
                   >
-                    <Pin size={12} />
+                    <Pin size={11} />
                   </button>
                 </div>
               );
             })}
           </div>
-          )}
+        )
+      )}
+
+      {customizing && (
+        <div className="flex items-center justify-end pt-1.5 mt-1 border-t border-canvas-deep/40">
+          <button
+            type="button"
+            data-cgui-dock-ctrl="1"
+            data-testid="quick-panels-reset"
+            onClick={handleReset}
+            className="h-6 px-2 rounded-control text-[0.75rem] text-ink-muted hover:text-ink cg-hover font-body inline-flex items-center gap-1 transition-colors"
+          >
+            <RotateCcw size={11} />
+            <span>恢复默认</span>
+          </button>
         </div>
-      </AnchoredPopover>
+      )}
     </section>
   );
 }
 
 /**
- * 版式 C 左栏展开态底栏：左侧「设置」+ 右侧更新位插槽（供 Phase 3 接入 SidebarUpdateControl）。
+ * 版式 C 左栏展开态底栏：左侧「设置」+ 右侧更新位插槽。
  */
 export function SidebarFooter({
   rightPanel,
@@ -460,16 +641,16 @@ export function SidebarFooter({
 }
 
 /**
- * 版式 C 左栏收起态 44px 全工具轨：
- * - 挂 data-cgui="panel-dock" data-tour="panel-dock"，双态锚点恒可见；
- * - 纵向直接展示全部 12 个功能面板实体 28×28 图标（窄高可滚动，无二级折叠）；
- * - 仅在 pinned 非空且 hiddenIds 非空时渲染中间细分割线（0 格不画多余分割线）；
+ * r325 左栏收起态 44px 全工具轨：
+ * - 顶部最上方为紧凑「+ 新建对话」钮（位于 panel-dock 外部上方，与展开态严格对称）；
+ * - 中间滚动区挂 data-cgui="panel-dock" data-tour="panel-dock"，严格按 pinned 顺序排列；
  * - 底部固定放置「设置」实体 28×28 按钮（静态 data-cgui="settings-btn"）与更新位插槽。
  */
 export function SidebarCollapsedRail({
   pinned,
   rightPanel,
   onTogglePanel,
+  onNewChat = null,
   panelStatusMap = EMPTY_STATUS_MAP,
   updateNotice = null,
   appVersion = '',
@@ -495,15 +676,16 @@ export function SidebarCollapsedRail({
       <button
         key={id}
         type="button"
+        data-cgui-dock-item="1"
         data-tour={`panel-${id}`}
         data-testid={`rail-panel-${id}`}
         onClick={() => onTogglePanel(id)}
-        aria-label={meta.shortLabel}
+        aria-label={meta.navLabel || meta.shortLabel}
         aria-pressed={active}
         title={panelTooltip(id, isMac, statusInfo)}
         className={`relative w-[28px] h-[28px] rounded-md transition-colors inline-flex items-center justify-center shrink-0 ${
           active
-            ? 'bg-accent-subtle text-accent'
+            ? 'bg-accent text-on-accent'
             : 'text-ink-muted hover:text-ink cg-hover'
         }`}
       >
@@ -513,6 +695,7 @@ export function SidebarCollapsedRail({
           panelId={id}
           className="top-0.5 right-0.5"
           badgeClassName="-top-1 -right-1.5 !min-w-[14px] !h-[14px] !px-[3px] !text-[0.6875rem]"
+          activeOnAccent={active}
         />
       </button>
     );
@@ -521,12 +704,29 @@ export function SidebarCollapsedRail({
   return (
     <aside
       style={{ width: 44 }}
-      data-cgui="panel-dock"
-      data-tour="panel-dock"
       data-testid="sidebar-collapsed-rail"
       className="sidebar-flank w-[44px] shrink-0 flex flex-col items-center overflow-hidden border-r border-canvas-deep/60"
     >
-      <div className="flex-1 min-h-0 w-full overflow-y-auto overflow-x-hidden py-1.5 flex flex-col items-center gap-1">
+      <div className="shrink-0 w-full pt-2 pb-1.5 flex flex-col items-center">
+        <button
+          type="button"
+          data-testid="sidebar-new-session"
+          data-tour="sidebar-new-session"
+          onClick={() => onNewChat?.()}
+          title={isMac ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
+          aria-label="新建对话"
+          className="w-[28px] h-[28px] rounded-md border border-canvas-deep/80 bg-[var(--cgui-surface-elevated)] text-ink hover:bg-canvas-warm transition-colors inline-flex items-center justify-center shrink-0"
+        >
+          <Plus size={15} className="shrink-0" />
+        </button>
+        <div className="w-5 h-px bg-canvas-deep/80 mt-1.5 shrink-0" aria-hidden="true" />
+      </div>
+
+      <div
+        data-cgui="panel-dock"
+        data-tour="panel-dock"
+        className="flex-1 min-h-0 w-full overflow-y-auto overflow-x-hidden py-1.5 flex flex-col items-center gap-1"
+      >
         {pinned.map(renderRailButton)}
         {showDivider && (
           <div
@@ -549,7 +749,7 @@ export function SidebarCollapsedRail({
           title={`设置${settingsShortcut ? ` (${settingsShortcut})` : ''}`}
           className={`relative w-[28px] h-[28px] rounded-md transition-colors inline-flex items-center justify-center shrink-0 ${
             settingsActive
-              ? 'bg-accent-subtle text-accent'
+              ? 'bg-accent text-on-accent'
               : 'text-ink-muted hover:text-ink cg-hover'
           }`}
         >

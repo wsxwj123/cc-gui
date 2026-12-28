@@ -2007,61 +2007,28 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   border-top-color: var(--cgui-brand);
 }
 
-/* r276/r277/r299: 左侧快捷面板微悬浮卡片质感 + 祖先容器查询在极窄侧栏自动 3 列防英文标签截断 */
+/* r325: 左侧明文直列导航、双列其余工具容器查询（12.5rem 自动折单列）与皮肤控件隔离 */
 [data-cgui="panel-dock"] { container-type: inline-size; }
-@container (max-width: 196px) {
-  .cgui-quick-panels-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+@container (max-width: 12.5rem) {
+  .cgui-more-panels-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
-.cgui-quick-tile {
+[data-cgui="panel-dock"] button[data-cgui-dock-ctrl="1"] {
   background: transparent;
-  color: var(--color-ink-soft);
-  border-radius: var(--radius-panel);
-  border: 1px solid transparent;
   box-shadow: none;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+  border-color: transparent;
 }
-.cgui-quick-tile:hover:not(.is-active) {
+[data-cgui="panel-dock"] button[data-cgui-dock-ctrl="1"]:hover {
   background: var(--cg-hover);
-  color: var(--color-ink);
-  border-color: transparent;
-  box-shadow: none;
 }
-.cgui-quick-tile.is-active {
-  background: var(--cgui-surface-elevated);
-  color: var(--color-ink);
-  border-color: var(--cg-border-subtle);
-  font-weight: 500;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+.cgui-session-header { container-type: inline-size; }
+@container (max-width: 540px) {
+  .cgui-session-header .cgui-ctx-hit-prefix { display: none; }
 }
-:root[data-theme="dark"] .cgui-quick-tile,
-:root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile {
-  background: transparent;
-  border-color: transparent;
-  box-shadow: none;
-}
-:root[data-theme="dark"] .cgui-quick-tile:hover:not(.is-active),
-:root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile:hover:not(.is-active) {
-  background: var(--cg-hover);
-  color: var(--color-ink);
-  border-color: transparent;
-  box-shadow: none;
-}
-:root[data-theme="dark"] .cgui-quick-tile.is-active,
-:root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile.is-active {
-  background: var(--cgui-surface-elevated);
-  color: var(--color-ink);
-  border-color: rgba(255, 255, 255, 0.09);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
-}
-:root[data-cgui-theme^="glass-classic"] .cgui-quick-tile {
-  border-radius: 10px;
-  -webkit-backdrop-filter: var(--backdrop-soft);
-  backdrop-filter: var(--backdrop-soft);
-}
-:root[data-cgui-theme^="glass-classic"] .cgui-quick-tile.is-active {
-  background: var(--glass-thick-bg);
+@container (max-width: 420px) {
+  .cgui-session-header .cgui-breadcrumb-parent,
+  .cgui-session-header .cgui-breadcrumb-sep { display: none; }
 }
 
 /* r276: 面板拖拽期间暂停过渡动画与 iframe 指针事件，保障 120fps 零卡顿跟手 */
@@ -2403,10 +2370,6 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.30);
 }
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item::before {
-  display: none;
-}
-:root[data-cgui-theme^="glass-classic"] [data-cgui="session-active-dot"],
-:root[data-cgui-skin] [data-cgui="session-active-dot"] {
   display: none;
 }
 @media (min-width: 768px) {

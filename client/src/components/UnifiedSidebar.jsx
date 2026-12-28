@@ -2301,7 +2301,7 @@ export function UnifiedSidebar() {
                         >
                           <ChevronRight size={12} className={`text-ink-faint shrink-0 transition-transform ${isPinOpen ? 'rotate-90' : ''}`} />
                           <StatusDot running={runningCwds.has(project.path)} lastActivity={project.lastActivity} />
-                          <span className="text-[0.8125rem] text-ink-soft truncate font-body min-w-0">
+                          <span className="text-[0.875rem] font-semibold text-ink truncate font-body min-w-0">
                             {formatPathShort(project.path)}
                           </span>
                           {project.isWorktree && (
@@ -2555,7 +2555,7 @@ export function UnifiedSidebar() {
                 >
                   <ChevronRight size={12} className={`text-ink-faint shrink-0 transition-transform ${isOpen ? 'rotate-90' : ''}`} />
                   <StatusDot running={runningCwds.has(project.path)} lastActivity={project.lastActivity} />
-                  <span className="text-[0.8125rem] text-ink-soft truncate font-body min-w-0">
+                  <span className="text-[0.875rem] font-semibold text-ink truncate font-body min-w-0">
                     {formatPathShort(project.path)}
                   </span>
                   {project.isWorktree && (

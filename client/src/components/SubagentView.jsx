@@ -302,20 +302,34 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
       data-tool-use-id={agentId || undefined}
       className="flex-1 flex flex-col min-h-0 bg-canvas"
     >
-      {/* 标题栏 — 与正常会话 header 同样式,层级:母会话 / 子代理 */}
-      <div className="glass-bar shrink-0 px-6 py-3 border-b border-canvas-deep">
+      {/* 标题栏 — 与正常会话 header 同样式,层级:浅灰母会话 / 深色加粗子代理 + 轻量胶囊 */}
+      <div className="glass-bar shrink-0 px-6 py-2.5 border-b border-canvas-deep">
         <div className="max-w-[var(--content-max)] mx-auto min-w-0">
-          <div className="flex items-center gap-2 text-[0.9375rem] font-display font-semibold min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
             <button
+              type="button"
+              data-testid="subagent-breadcrumb-parent"
               onClick={onBack}
-              className="text-ink-muted hover:text-accent transition-colors truncate max-w-[40%] shrink-0"
+              className="text-[0.8125rem] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-[38%] shrink-0"
               title="点击返回母会话"
             >
               {parentTitle || '母会话'}
             </button>
-            <span className="text-ink-faint shrink-0 font-normal">/</span>
-            <Bot size={15} className="text-violet-600 shrink-0" />
-            <span className="text-ink truncate">{name}</span>
+            <span className="text-[0.8125rem] text-ink-ghost shrink-0 font-normal select-none" aria-hidden="true">/</span>
+            <Bot size={14} className="text-violet-600 shrink-0" />
+            <span className="text-[0.875rem] font-display font-semibold text-ink truncate min-w-0">{name}</span>
+            <span className="ml-1 inline-flex items-center gap-1.5 px-2.5 h-6 rounded-full border border-[var(--cg-border-subtle)] bg-canvas-warm/80 text-[0.75rem] font-mono tabular-nums text-ink-soft shrink-0">
+              <span className={`${statusMeta.cls} inline-flex items-center gap-1 font-body`}>
+                {working && <Loader2 size={10} className="animate-spin" />}
+                {statusMeta.label}
+              </span>
+              {fmtTok(metaAgent?.contextTokens) && (
+                <>
+                  <span className="text-ink-ghost">·</span>
+                  <span>{fmtTok(metaAgent.contextTokens)} tok</span>
+                </>
+              )}
+            </span>
           </div>
           <div className="flex items-center gap-2 mt-0.5 text-[0.75rem] font-mono text-ink-faint flex-wrap">
             {agentModel && (

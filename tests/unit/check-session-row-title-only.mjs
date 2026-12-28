@@ -45,11 +45,11 @@ import { sessionRowTooltip } from '../../client/src/utils/sessionTitle.js';
   assert.match(item, /model: pinModel \|\| session\.model/, 't2: tooltip 模型含 pin 优先');
   assert.match(item, /timeText: formatDate\(session\.lastActivity\)/, 't2: 时间进 tooltip');
   assert.match(item, /subagentCount: session\.subagents\?\.length/, 't2: 子任务数进 tooltip');
-  // 单行化:标题 truncate,双行 clamp 退场;行高收窄(py-2)
+  // 单行化:标题 truncate,双行 clamp 退场;行高收窄(py-2);r325 行尾支持极淡紧凑相对时间并在 hover/聚焦/开菜单让位
   assert.doesNotMatch(item, /line-clamp-2/, 't2: 双行 clamp 退场');
-  // p1-2→p3-3:标题吃满行宽(桌面 md:pr-6;触屏 pr-8 只留 ⋯ 常显位),
-  // 旧常驻宽留位与 5 图标横排禁回潮。
-  assert.match(item, /pl-3 pr-8 md:pr-6 py-2 [^"]*flex items-center/, 't2: 标题吃满行宽(桌面 pr-6/触屏 pr-8)');
+  assert.match(item, /pl-3 pr-8 md:pr-2\.5 py-2 [^"]*flex items-center/, 't2: 标题吃满行宽(桌面紧凑右边距 + 触屏留 ⋯ 常显位)');
+  assert.match(item, /data-testid="session-row-time"/, 't2: r325 右侧相对时间锚点');
+  assert.doesNotMatch(item, /session-active-dot/, 't2: r325 已彻底移除误导性右侧选中橙点');
   assert.doesNotMatch(item, /pr-\[112px\]|pr-\[108px\]/, 't2: 旧常驻宽留位清零');
   // 子代理折叠三角照旧;p3-3:5 图标横排撤销 → 行尾 ⋯ 触发钮 + AnchoredPopover 菜单
   assert.match(item, /setExpanded\(!expanded\)/, 't2: 子代理折叠三角保留');

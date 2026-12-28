@@ -56,6 +56,26 @@ const recoverDraftSidecarsFromSessions = (sessions, projectHash) => (
 // 放模块级而不放 store:控制器不可序列化,增删也不该触发订阅者重渲染。
 // 格数与窗格下标的夹取规则取自 historyPaging.js(与请求代号表同一处定义)。
 const historyInFlight = Array.from({ length: HISTORY_PANE_SLOTS }, () => ({ refresh: null, older: null }));
+let _hiddenProjectsInFlight = null;
+
+export const HIDDEN_PROJECTS_CACHE_KEY = 'cgui-hidden-projects-cache';
+
+export function readHiddenProjectsCache(storage = typeof localStorage !== 'undefined' ? localStorage : null) {
+  if (!storage || typeof storage.getItem !== 'function') return null;
+  try {
+    const raw = storage.getItem(HIDDEN_PROJECTS_CACHE_KEY);
+    if (raw == null) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || !parsed.every((x) => typeof x === 'string' && x.trim().length > 0)) {
+      try { storage.removeItem?.(HIDDEN_PROJECTS_CACHE_KEY); } catch {}
+      return null;
+    }
+    return parsed;
+  } catch {
+    try { storage.removeItem?.(HIDDEN_PROJECTS_CACHE_KEY); } catch {}
+    return null;
+  }
+}
 
 // sessionId + seq 记下这条请求是谁:fetchMessages 的 skipIfInFlight 据此判断"本窗格本会话
 // 已有一条仍有效的刷新在路上"。
@@ -4867,9 +4887,43 @@ export const useStore = create((set, get) => ({
   // 本地兜底,watcher 跳过 hidden 组(I7②)与启动补拉(r27)的 hidden 过滤整轮失效。
   // 消费端须用 `??`(null 才兜底)或容忍 null(App 的 new Set(null)=空集,安全)。
   hiddenProjects: null,
-  applyHiddenProjects: (hidden) => set({
-    hiddenProjects: Array.isArray(hidden) ? hidden.filter((x) => typeof x === 'string' && x) : [],
-  }),
+  hiddenProjectsLoading: false,
+  hiddenProjectsError: null,
+  applyHiddenProjects: (hidden) => {
+    const clean = Array.isArray(hidden)
+      ? hidden.filter((x) => typeof x === 'string' && x.trim().length > 0)
+      : [];
+    try { localStorage.setItem('cgui-hidden-projects-cache', JSON.stringify(clean)); } catch {}
+    set({ hiddenProjects: clean, hiddenProjectsError: null, hiddenProjectsLoading: false });
+  },
+  hydrateHiddenProjects: async (force = false) => {
+    const st = get();
+    if (!force && st.hiddenProjects !== null) return st.hiddenProjects;
+    if (!force && st.hiddenProjectsLoading && _hiddenProjectsInFlight) return _hiddenProjectsInFlight;
+    set({ hiddenProjectsLoading: true, hiddenProjectsError: null });
+    const req = (async () => {
+      try {
+        const res = await fetch('/api/prefs/hidden-projects');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const list = Array.isArray(data?.hidden)
+          ? data.hidden.filter((x) => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        get().applyHiddenProjects(list);
+        return list;
+      } catch (err) {
+        set({
+          hiddenProjectsLoading: false,
+          hiddenProjectsError: err?.message ? `隐藏列表加载失败（${err.message}）` : '隐藏列表加载失败',
+        });
+        return null;
+      } finally {
+        if (_hiddenProjectsInFlight === req) _hiddenProjectsInFlight = null;
+      }
+    })();
+    _hiddenProjectsInFlight = req;
+    return req;
+  },
 
   // Fetch sessions for a project.
   // `silent` = true means a background refresh (e.g. after a chat just
