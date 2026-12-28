@@ -47,9 +47,9 @@ const SAFE_TOOL_NAME_RE = /^[A-Za-z0-9_.:-]+$/;
 const PROTECTED_SETTINGS_BASENAME_RE = /^settings(\..+)?\.json$/i;
 // 文件类规则：除唯一合法的末尾单段 `/*` 或 `/**` 外，禁止一切复杂通配字符。
 const FORBIDDEN_FILE_GLOB_CHARS_RE = /[?[\]{}]/;
-// 命令类 `:*` 前缀规则：一刀切禁止复杂 shell 语法（引号、反斜杠、赋值等号、管道/重定向/子 shell、括号、前导 `!`）。
-const FORBIDDEN_CMD_PREFIX_CHARS_RE = /['"\\=;|&<>`$()]/;
-// Runner / Shell / 解释器 / 文件破坏 / 网络下载 / 任意命令执行器：一律拒绝作为 `:*` 前缀首词（精确命令不受影响）。
+// 命令类 `:*` 前缀规则：一刀切禁止复杂 shell 语法（引号、反斜杠、赋值等号、管道/重定向/子 shell、括号/花括号/方括号、前导 `!`）。
+const FORBIDDEN_CMD_PREFIX_CHARS_RE = /['"\\=;|&<>`$(){}[\]]/;
+// Runner / Shell / 解释器 / 文件破坏 / 网络下载 / Windows 管理与任意命令执行器：一律拒绝作为 `:*` 前缀首词（精确命令不受影响）。
 const RUNNER_OR_SHELL_PREFIX_WORDS = new Set([
   '.', 'source', 'eval',
   'env', 'nohup', 'exec', 'command', 'builtin', 'nice', 'renice', 'time', 'timeout',
@@ -57,13 +57,23 @@ const RUNNER_OR_SHELL_PREFIX_WORDS = new Set([
   'sudo', 'su', 'doas',
   'sh', 'bash', 'zsh', 'dash', 'ash', 'ksh', 'fish', 'csh', 'tcsh',
   'cmd', 'powershell', 'pwsh', 'osascript',
+  'py', 'pythonw', 'wsl', 'cmdkey', 'reg', 'sc', 'schtasks', 'certutil', 'bitsadmin',
   'npx', 'uvx', 'bunx', 'pnpx',
   'find', 'xargs', 'awk', 'gawk', 'mawk', 'sed',
   'chmod', 'chown', 'chgrp', 'dd', 'mv', 'cp', 'rm', 'rmdir', 'del', 'erase', 'rd', 'tee', 'ln',
   'curl', 'wget', 'tar', 'rsync', 'ssh', 'scp', 'docker', 'kubectl', 'make',
 ]);
-// 版本化脚本解释器与包管理器（如 python / python3.11 / pip / pip3.12 / node20 / ruby3.3）：一律拒绝 `:*` 前缀规则。
-const VERSIONED_INTERPRETER_OR_PKG_RE = /^(?:python|ruby|perl|php|node|deno|bun|lua|pip)\d*(?:\.\d+)*$/i;
+// 版本化脚本解释器、包管理器与 shell（如 python3.13t / pythonw3.12 / pip3.12 / bash5 / zsh5 / pwsh7）：一律拒绝 `:*` 前缀规则。
+const VERSIONED_INTERPRETER_OR_PKG_RE = /^(?:pythonw?|ruby|perl|php|node|deno|bun|lua|pip)(?:\d+(?:\.\d+)*[a-z]?)?$|^(?:bash|zsh|sh|ksh|fish|dash|ash|pwsh)\d+(?:\.\d+)*[a-z]?$/i;
+// PowerShell `:*` 前缀严格只读安全 cmdlet 白名单（其余一律拒绝；git 同步走聚合只读白名单）。
+const POWERSHELL_SAFE_PREFIX_CMDS = new Set([
+  'get-childitem', 'gci', 'ls', 'dir',
+  'get-content', 'gc', 'cat', 'type',
+  'get-location', 'gl', 'pwd',
+  'select-string', 'sls', 'test-path',
+  'write-output', 'echo', 'get-date', 'measure-object',
+  'git',
+]);
 // Shell 保留字/语法引导词：不得作为 `:*` 前缀首词。
 const SHELL_RESERVED_FIRST_WORDS = new Set([
   '!', '{', '}', '[', '[[', 'if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'select', 'function',
@@ -186,13 +196,31 @@ function pathContainsProtectedClaudeSegment(resolvedPath, { home, pathApi, fsApi
  * 3) 对唯一静态字面路径统一执行 `.claude` / `.claude.json` / 盘根 / 系统根 / 家目录根 / 工作区越界校验。
  */
 function ruleTargetsProtectedPath(spec, { cwd, home, pathApi, fsApi, platform }) {
-  const norm = spec.replace(/\\/g, '/').trim();
-  if (!norm) return true;
+  if (typeof spec !== 'string') return true;
+  const trimmed = spec.trim();
+  if (!trimmed || trimmed !== spec) return true;
+  // 1) 一刀切拒绝反斜杠 UNC 路径（\\server\share）
+  if (/^\\\\/.test(spec)) return true;
+
+  const norm = spec.replace(/\\/g, '/');
   if (FORBIDDEN_FILE_GLOB_CHARS_RE.test(norm)) return true;
+  // 2) 一刀切拒绝单斜杠 `/...`（userSettings 下锚定 ~/.claude/）；合法绝对路径须为 `//...` 或 `C:/...`
+  if (norm.startsWith('/') && !norm.startsWith('//')) return true;
+  // 3) win32 下拒绝 `//server/share/...` 形态 UNC（放行 `//C:/...` 盘符绝对路径）
+  if ((platform === 'win32' || pathApi.sep === '\\') && norm.startsWith('//') && !/^\/\/[A-Za-z]:\//.test(norm)) {
+    return true;
+  }
 
   const rawSegs = norm.split('/').filter(Boolean);
-  if (!rawSegs.length || rawSegs.includes('.') || rawSegs.includes('..')) return true;
+  if (!rawSegs.length) return true;
   if (/^\/+[A-Za-z]:[^/]|^[A-Za-z]:[^/]/.test(norm)) return true;
+  // 4) 一刀切拒绝 `.` / `..`、NTFS 尾随点/空格及非盘符段 `:`（含 ADS `::$DATA`）
+  for (let i = 0; i < rawSegs.length; i += 1) {
+    const seg = rawSegs[i];
+    if (seg === '.' || seg === '..') return true;
+    if (/[.\s]$/.test(seg)) return true;
+    if (seg.includes(':') && !(i === 0 && /^[A-Za-z]:$/.test(seg))) return true;
+  }
 
   // 白名单两形态切分：无 `*`（形态 A）或仅末尾单段 `/*` / `/**`（形态 B）
   let isDirGlob = false;
@@ -222,8 +250,8 @@ function ruleTargetsProtectedPath(spec, { cwd, home, pathApi, fsApi, platform })
     if (pathContainsProtectedClaudeSegment(winResolved, { home: winHome, pathApi: path.win32, fsApi, platform: 'win32' })) {
       return true;
     }
-    if (winHome && dirAuthRefused(winResolved, winHome, path.win32, fsApi || DEFAULT_FS, 'win32')) return true;
-    if ((platform === 'win32' || pathApi.sep === '\\') && dirAuthRefused(winResolved, home, path.win32, fsApi || DEFAULT_FS, 'win32')) {
+    const isWinEnv = platform === 'win32' || pathApi.sep === '\\';
+    if ((winHome || isWinEnv) && dirAuthRefused(winResolved, winHome || home, path.win32, fsApi || DEFAULT_FS, 'win32')) {
       return true;
     }
     return false;
@@ -288,11 +316,18 @@ export function isSafeAlwaysAllowRule(rule, { cwd = null, home = homedir(), path
       const tokens = prefix.split(/\s+/).filter(Boolean);
       if (!tokens.length) return false;
       const rawBase = tokens[0].split(/[/\\]/).pop() || '';
+      // 拒绝任何尾随点命令首词（封堵 cmd.exe.、git.exe.、env.、bash. 及裸 `.`）
+      if (!rawBase || /\.$/.test(rawBase)) return false;
       const word = rawBase.replace(/\.(?:exe|cmd|bat|com|ps1)$/i, '').toLowerCase();
       if (!word) return false;
-      if (SHELL_RESERVED_FIRST_WORDS.has(word)) return false;
-      if (RUNNER_OR_SHELL_PREFIX_WORDS.has(word) || VERSIONED_INTERPRETER_OR_PKG_RE.test(word)) return false;
-      if (!isAllowedAggregatePrefix(word, tokens)) return false;
+      if (toolName === 'PowerShell') {
+        if (!POWERSHELL_SAFE_PREFIX_CMDS.has(word)) return false;
+        if (word === 'git' && !isAllowedAggregatePrefix(word, tokens)) return false;
+      } else {
+        if (SHELL_RESERVED_FIRST_WORDS.has(word)) return false;
+        if (RUNNER_OR_SHELL_PREFIX_WORDS.has(word) || VERSIONED_INTERPRETER_OR_PKG_RE.test(word)) return false;
+        if (!isAllowedAggregatePrefix(word, tokens)) return false;
+      }
     }
     if (isDangerousCommand(toolName, { command: prefix }) || isNarrowConfirmCommand(toolName, { command: prefix })) {
       return false;
@@ -308,12 +343,13 @@ export function isSafeAlwaysAllowRule(rule, { cwd = null, home = homedir(), path
   }
 
   if (FILE_RULE_TOOLS.has(toolName)) {
-    const norm = spec.replace(/\\/g, '/');
+    if (ruleContent !== spec || /^\\\\/.test(ruleContent)) return false;
+    const norm = ruleContent.replace(/\\/g, '/');
     const stripped = norm.replace(/^\/+/, '');
     if (!stripped) return false;
     if (/^[*/?.~\s]+$/.test(stripped)) return false;
     if (/^(?:\.{1,2}|~)(?:\/+(?:\*+|\?+))*\/?$/.test(stripped)) return false;
-    if (ruleTargetsProtectedPath(norm, { cwd, home, pathApi, fsApi, platform })) return false;
+    if (ruleTargetsProtectedPath(ruleContent, { cwd, home, pathApi, fsApi, platform })) return false;
     return true;
   }
 

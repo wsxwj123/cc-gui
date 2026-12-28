@@ -1176,6 +1176,64 @@ test('R2 安全审计封堵：受保护配置通配绕过、Windows 盘根与无
       assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), false, `R4 白名单必须拒绝: ${r}`);
       assert.equal(isSafeAlwaysAllowRule(r, { cwd: null, home }), false, `R4 无 cwd 同样必须拒绝: ${r}`);
     }
+
+    // 6) R5 最终边界收口回归：单斜杠 /...、UNC、NTFS 尾随点/空格/ADS、命令首词尾随点、花/方括号、PowerShell 只读白名单、扩展版本化 shell/解释器
+    const r5Rejected = [
+      'Edit(/hooks/**)',
+      'Edit(/hooks/pre.sh)',
+      'Edit(/cfg-link/**)',
+      'Edit(/src/**)',
+      'Edit(\\\\server\\share\\**)',
+      'Edit(C:/Users/Alice/.claude./settings.json)',
+      'Edit(C:/Users/Alice/.claude /settings.json)',
+      'Edit(C:/Users/Alice/.claude.json.)',
+      'Edit(C:/Users/Alice/.claude.json::$DATA)',
+      'Bash(cmd.exe.:*)',
+      'Bash(powershell.exe.:*)',
+      'Bash(python3.exe.:*)',
+      'Bash(npx.cmd.:*)',
+      'Bash(git.exe. push:*)',
+      'Bash(env.:*)',
+      'Bash(bash.:*)',
+      'Bash(echo {a,b}:*)',
+      'Bash(git status [a-z]:*)',
+      'PowerShell(Set-Content:*)',
+      'PowerShell(Add-Content:*)',
+      'PowerShell(Out-File:*)',
+      'PowerShell(Invoke-WebRequest:*)',
+      'PowerShell(iwr:*)',
+      'PowerShell(Invoke-RestMethod:*)',
+      'PowerShell(irm:*)',
+      'PowerShell(iex:*)',
+      'PowerShell(git push:*)',
+      'Bash(py:*)',
+      'Bash(pythonw:*)',
+      'Bash(python3.13t:*)',
+      'Bash(wsl:*)',
+      'Bash(bash5:*)',
+      'Bash(zsh5:*)',
+      'Bash(certutil:*)',
+      'Bash(bitsadmin:*)',
+    ];
+    for (const r of r5Rejected) {
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: ws, home }), false, `R5 必须拒绝: ${r}`);
+      assert.equal(isSafeAlwaysAllowRule(r, { cwd: null, home }), false, `R5 无 cwd 同样必须拒绝: ${r}`);
+    }
+    // win32 下拒绝 `//server/share/**` UNC 形态，放行合法双斜杠盘符 `//C:/Users/Alice/ws/src/**`
+    assert.equal(
+      isSafeAlwaysAllowRule('Edit(//server/share/**)', {
+        cwd: 'C:\\Users\\Alice\\ws',
+        home: 'C:\\Users\\Alice',
+        pathApi: path.win32,
+        platform: 'win32',
+      }),
+      false,
+      'win32 下 //server/share/** 必须按 UNC 拒绝',
+    );
+    assert.equal(isSafeAlwaysAllowRule('PowerShell(Get-ChildItem:*)', { cwd: ws, home }), true, 'PowerShell 只读白名单 cmdlet 应放行');
+    assert.equal(isSafeAlwaysAllowRule('PowerShell(git status:*)', { cwd: ws, home }), true, 'PowerShell git 只读子命令应放行');
+    assert.equal(isSafeAlwaysAllowRule('Edit(//Users/alice/ws/src/**)', { cwd: ws, home }), true, '合法双斜杠绝对路径目录通配应放行');
+    assert.equal(isSafeAlwaysAllowRule('Bash(git status:*)', { cwd: ws, home }), true, '合法 git status 前缀应放行');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
