@@ -539,13 +539,14 @@ function maybeCreateSandboxProfile(runDir, allowPorts) {
     return null;
   }
   const lines = ['(version 1)', '(allow default)', '(deny network-outbound (remote ip "*:*"))'];
+  // macOS Seatbelt 端口 deny 规则须置于 allow 之前，避免编译器误杀允许端口段内的部分端口
+  for (const p of PROTECTED_PORTS) {
+    lines.push(`(deny network-outbound (remote ip "*:${p}"))`);
+  }
   for (const p of allowPorts) {
     if (!PROTECTED_PORTS.has(Number(p))) {
       lines.push(`(allow network-outbound (remote ip "localhost:${p}"))`);
     }
-  }
-  for (const p of PROTECTED_PORTS) {
-    lines.push(`(deny network-outbound (remote ip "*:${p}"))`);
   }
   const profile = path.join(runDir, `sandbox-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.sb`);
   fs.writeFileSync(profile, `${lines.join('\n')}\n`);
