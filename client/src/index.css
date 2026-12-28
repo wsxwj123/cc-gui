@@ -2089,13 +2089,20 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
    按语义锚点统一,零 JSX 改动;内部仍各自居中。 */
 :root { --topbar-control-h: clamp(28px, 1.75rem, 32px); }
 [data-cgui="topbar"] [data-cgui="provider-selector"] > button,
-[data-cgui="topbar"] [data-cgui="effort-selector"] > button,
 [data-cgui="topbar"] [data-cgui="mode-selector"] > button,
 [data-cgui="topbar"] [data-cgui="theme-btn"],
 [data-cgui="topbar"] [data-tour="remote-control"] > button {
   height: var(--topbar-control-h);
   display: inline-flex;
   align-items: center;
+}
+
+/* r325 模块 10: 免疫第三方皮肤针对旧工具栏胶囊写的固定宽/高/行内样式 */
+.glass-popover [data-cgui="effort-selector"] {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: none;
 }
 
 /* r275/r296: macOS Overlay 标题栏非全屏态左安全区避让原生红黄绿灯（原生全屏时自动移除 data-cgui-mac-overlay；
@@ -3480,6 +3487,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   container: cgui-composer-shell / inline-size;
 }
 .cgui-composer-tools { container-type: inline-size; }
+.cgui-composer-tools .cgui-model-icon { display: none; }
 @container (max-width: 460px) {
   .cgui-model-label { max-width: 82px; }
 }
@@ -3508,16 +3516,15 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 }
 @container (max-width: 280px) {
   .cgui-model-label { display: none; }
+  .cgui-composer-tools .cgui-model-icon { display: inline-flex; }
   .cgui-composer-tools .ctrl-caret { display: none; }
   .cgui-composer-tools .cgui-composer-spacer { min-width: 2px; }
   .cgui-composer-tools [data-cgui="model-selector"],
-  .cgui-composer-tools [data-cgui="mode-selector"],
-  .cgui-composer-tools [data-cgui="effort-selector"] {
+  .cgui-composer-tools [data-cgui="mode-selector"] {
     flex-shrink: 0;
   }
   .cgui-composer-tools [data-cgui="model-selector"] > button,
-  .cgui-composer-tools [data-cgui="mode-selector"] > button,
-  .cgui-composer-tools [data-cgui="effort-selector"] > button {
+  .cgui-composer-tools [data-cgui="mode-selector"] > button {
     padding-left: 5px;
     padding-right: 5px;
   }
@@ -3545,8 +3552,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   .cgui-composer-tools .ctrl-caret { display: none; }
   .cgui-composer-tools .cgui-composer-spacer { min-width: 2px; }
   .cgui-composer-tools [data-cgui="model-selector"] > button,
-  .cgui-composer-tools [data-cgui="mode-selector"] > button,
-  .cgui-composer-tools [data-cgui="effort-selector"] > button {
+  .cgui-composer-tools [data-cgui="mode-selector"] > button {
     padding-left: 4px;
     padding-right: 4px;
   }

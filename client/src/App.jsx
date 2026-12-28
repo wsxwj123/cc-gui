@@ -152,7 +152,7 @@ import { isMovedToBackground, parseOutputPath, parseBackgroundDeadline, autoMove
 import { HistoryBackupNotice } from './components/HistoryBackupNotice.jsx';
 import { runHistoryOp, runHistoryOpSettled, trimFailureReason, rollbackFollowupFailedText, ROLLBACK_REFRESH_HINT, stopTurnAndWait, rollbackBusyFor, ROLLBACK_STOPPING_NOTICE, ROLLBACK_STOPPING_NOTICE_MS, ROLLBACK_BUSY_NOTICE, previewHistoryOp, cancelQueuedFor, previewTargetAbsent, REWIND_CLEARED_NOTICE, CHECKPOINT_BEFORE_COMPACT_CONFIRM, FILE_NOTE_RESTORED, FILE_NOTE_UNTOUCHED, fileRestoredConversationFailedText, fileRewindPreviewFailedText, trimFailureCause, CHECKPOINT_RESTORED_PREFIX, CHECKPOINT_FIRST_RESTORED, FIRST_PROMPT_ROLLBACK_DONE, FIRST_PROMPT_RESEND_DONE, CHECKPOINT_PREVIEW_FAILED, CHECKPOINT_BEFORE_COMPACT_RESTORED, CHECKPOINT_BEFORE_COMPACT_MISSING, FILE_REWIND_EMPTY_RESULT, fileRewindSkippedText } from './utils/historyOps.js';
 import { runFileRewindFlow } from './utils/fileRewindFlow.js';
-import { ChatInput, EffortSelector, EFFORT_LEVELS, markAutoUnavailable, MODE_META, PermissionModeSelector } from './components/ChatInput.jsx';
+import { ChatInput, EFFORT_LEVELS, markAutoUnavailable, MODE_META, PermissionModeSelector } from './components/ChatInput.jsx';
 import { isThirdPartyProvider } from './utils/autoAudit.js';
 import { saveOutcome } from './utils/saveOutcome.js';
 import { matchesAutoUnavailable, denialKind } from '../../server/utils/cli-strings.js';
@@ -266,7 +266,7 @@ import {
   RefreshCw, Activity, Settings, Server, GitBranch, GitMerge, FileDiff, Check, Copy, Wrench, X,
   Sun, Moon, Monitor, Bot, History, Loader2, Shield, FolderTree, Terminal,
   Archive, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
-  Menu, SquarePen, Gauge, Cpu, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
+  Menu, SquarePen, Cpu, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
   Download, ClipboardCopy, LayoutGrid, MoreHorizontal, Star, Puzzle, Package,
   Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock,
 } from './components/Icon.jsx';
@@ -3397,9 +3397,8 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
             className="w-full bg-transparent px-3.5 pt-3 pb-1 text-[0.875rem] text-ink font-body resize-none focus:outline-none placeholder-ink-ghost"
           />
           <div className="cgui-composer-tools flex items-center gap-1.5 px-2 pb-2">
-            {!mobileChrome && <ModelSelector compact permKey={HOME_DRAFT_KEY} drop="up" variant="composer" />}
+            {!mobileChrome && <ModelSelector compact permKey={HOME_DRAFT_KEY} effortPermKey={null} drop="up" variant="composer" />}
             <PermissionModeSelector />
-            <EffortSelector drop="up" />
             <button
               type="button"
               data-testid="home-attachment-add"
@@ -14508,65 +14507,72 @@ function MobileModelPage({ permKey }) {
   );
 }
 
-function MobileEffortPage({ permKey }) {
-  const effort = useStore((s) => (permKey && permKey in (s.effortBySession || {})) ? s.effortBySession[permKey] : s.effort);
-  // 审计批C3:判据/文案与桌面 EffortSelector 对齐 —— openai 协议下映射为
-  // reasoning_effort 照常可选;「默认」档 desc 按真实落点显示(设了全局跟随全局)。
+// r325 模块 10: 手机端思考强度整合至「Provider / 模型」页固定底栏（原独立 MobileEffortPage 删除）。
+function MobileEffortSection({ permKey, effortPermKey = undefined }) {
+  const effectiveEffortKey = effortPermKey === undefined ? permKey : effortPermKey;
+  const effort = useStore((s) => (effectiveEffortKey && effectiveEffortKey in (s.effortBySession || {})) ? s.effortBySession[effectiveEffortKey] : s.effort);
   const openAIProtocol = useStore((s) => (s.currentProvider?.protocol || 'anthropic') === 'openai');
   const defaultEffort = useStore((s) => s.defaultEffort || '');
-  // r15-3b:按当前模型的思考能力过滤档位,与桌面 EffortSelector 同一份判据。
-  // 此前手机端六档全列且不过滤,而桌面那颗跑回落 effect 的 EffortSelector 在手机上
-  // 根本不渲染(App.jsx 里 isMobile 提前 return)——于是手机上选了模型不支持的档,
-  // 发送时 handleSend 照样静默摘空 = 本轮要根治的"界面说的≠实际发的"在手机上原样存在。
-  // 这里只做【显示层过滤】不加回落:过滤后不合法的存量档在列表里没有对应项(不显示勾),
-  // 视觉上等同"默认档",而发送侧本来就把它摘成默认档 —— 显示与实际由此一致。
-  // 真正的持久化回落仍由桌面那颗 EffortSelector 负责(同一 store,切回桌面即修正)。
   const modelEffortMeta = useStore((s) => s.modelEffortMeta);
   const selModel = useStore((s) => resolveSelectorModel(s, permKey));
   const caps = effortCapsFor(modelEffortMeta, selModel);
   const locked = caps.reasoning === false;
   const levels = EFFORT_LEVELS.filter((e) => e.id === '' || effortAllowed(caps, e.id));
-  // r105:与桌面 EffortSelector 同一句来源说明(档位来自变体 id 回退时标出基名)。
   const capsNote = effortSourceNote(modelEffortMeta, selModel);
-  // r26-F3②③:手机端补齐桌面那半套 —— ①onClick 写同键同语义的 per-model 记忆
-  // (cgui-effort-<provider>-<modelId>,F6 键形);②挂载同一回落钩子(当前档不被
-  // 新模型支持时持久化回落,静默不弹 toast —— 桌面那颗在手机上不渲染,没人兜底)。
   const providerHint = useStore((s) => s.currentProvider?.providerHint || 'anthropic');
   const bareModelId = String(selModel || '').replace(/\[1m\]/i, '');
   useEffortFallback({
-    permKey, bareModelId, meta: modelEffortMeta, effort,
+    permKey: effectiveEffortKey,
+    bareModelId,
+    meta: modelEffortMeta,
+    effort,
     memoryKey: effortMemoryKey(providerHint, bareModelId),
-    setEffort: (id) => useStore.getState().setEffortFor(permKey, id),
+    setEffort: (id) => useStore.getState().setEffortFor(effectiveEffortKey, id),
   });
+  const defaultHint = (effectiveEffortKey != null && defaultEffort)
+    ? `默认跟随全局：${EFFORT_LEVELS.find((x) => x.id === defaultEffort)?.label || defaultEffort}`
+    : '默认由模型自适应';
   return (
-    <div className="py-1">
-      <div className="px-4 pt-2 pb-1 text-[0.75rem] text-ink-faint font-body">
-        {locked
-          ? '当前模型不支持思考,不会下发思考参数'
-          : `${openAIProtocol ? '推理力度 (reasoning_effort,不支持的端点自动降级) · ' : ''}作用于当前会话(每个会话独立记忆、互不影响)`}
+    <div data-testid="mobile-effort-section" className="shrink-0 border-t border-canvas-deep bg-canvas px-4 py-3">
+      <div className="flex items-center justify-between gap-2 mb-1.5">
+        <span className="text-[0.8125rem] font-medium text-ink font-body">
+          {openAIProtocol ? '思考强度 (reasoning_effort)' : '思考强度'}
+        </span>
+        {!locked && (
+          <span className="text-[0.75rem] text-ink-faint font-body truncate">{defaultHint}</span>
+        )}
       </div>
       {!locked && capsNote && (
-        <div className="px-4 pb-1 text-[0.75rem] text-ink-faint font-body">{capsNote}</div>
+        <div className="mb-1.5 text-[0.75rem] text-ink-faint font-body leading-snug">{capsNote}</div>
       )}
-      {levels.map((e) => {
-        const desc = e.id !== '' ? e.desc
-          : defaultEffort
-            ? `跟随全局设置:${EFFORT_LEVELS.find((x) => x.id === defaultEffort)?.label || defaultEffort}`
-            : '未设全局,由模型自适应';
-        return (
-        <button key={e.id || 'default'} onClick={() => {
-          useStore.getState().setEffortFor(permKey, e.id);
-          if (bareModelId) { try { localStorage.setItem(effortMemoryKey(providerHint, bareModelId), e.id); } catch {} }
-        }}
-          className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-canvas-warm transition-colors">
-          <div className="flex-1 min-w-0">
-            <div className="text-[0.875rem] font-body text-ink">{e.label}</div>
-            <div className="text-[0.75rem] text-ink-faint font-body">{desc}</div>
-          </div>
-          {effort === e.id && <Check size={16} className="text-accent shrink-0" />}
-        </button>
-        );
-      })}
+      {locked ? (
+        <div className="text-[0.75rem] text-ink-faint font-body">当前模型不支持思考，不会下发思考参数</div>
+      ) : (
+        <div className="flex flex-wrap gap-1.5">
+          {levels.map((e) => {
+            const active = effort === e.id;
+            return (
+              <button
+                key={e.id || 'default'}
+                type="button"
+                aria-pressed={active}
+                data-testid={`mobile-effort-option-${e.id || 'default'}`}
+                onClick={() => {
+                  useStore.getState().setEffortFor(effectiveEffortKey, e.id);
+                  if (bareModelId) { try { localStorage.setItem(effortMemoryKey(providerHint, bareModelId), e.id); } catch {} }
+                }}
+                className={`px-2.5 py-1.5 rounded-control text-[0.8125rem] font-body border transition-colors ${
+                  active
+                    ? 'bg-accent text-on-accent border-accent font-medium'
+                    : 'bg-canvas-warm text-ink-soft border-canvas-deep hover:bg-canvas-deep/60'
+                }`}
+              >
+                {e.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
@@ -15498,7 +15504,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
 // 数据仍走 mergeProviderLists(与桌面管理页/顶栏卡片同一选择器);桌面两个独立按钮零改动。
 // 修正批#7:本页只留 切换/选模型;增删改/导入/隐藏/批量删除收进页顶「管理 Provider」
 // 入口(onManage → 同一导航流全屏页,渲染与桌面弹窗同一个 ProviderManager 组件)。
-function MobileProviderPage({ permKey, onPicked, onManage }) {
+function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onManage }) {
   // r125:首帧用最近一次成功的列表(模块级缓存),加载失败时保留它(P3-1)。
   const [providers, setProviders] = useState(() => (Array.isArray(getCachedProviderList()?.providers) ? getCachedProviderList().providers : []));
   const [openaiProviders, setOpenaiProviders] = useState(() => (Array.isArray(getCachedProviderList()?.openaiProviders) ? getCachedProviderList().openaiProviders : []));
@@ -15568,7 +15574,8 @@ function MobileProviderPage({ permKey, onPicked, onManage }) {
     onPicked?.();
   };
   return (
-    <div className="py-1">
+    <div className="flex flex-col h-full">
+      <div className="flex-1 min-h-0 overflow-y-auto py-1">
       {/* 修正批#7:增删改/导入/隐藏/批量删除迁「管理 Provider」全屏页(与桌面弹窗同一
           ProviderManager 组件);本页只留 切换 + 选模型,原页顶内嵌表单/行内编辑删除/多选删除。 */}
       <button onClick={onManage}
@@ -15655,6 +15662,8 @@ function MobileProviderPage({ permKey, onPicked, onManage }) {
           })}
         </>);
       })()}
+      </div>
+      <MobileEffortSection permKey={permKey} effortPermKey={effortPermKey} />
     </div>
   );
 }
@@ -15791,6 +15800,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
   // 与分页列表(只列支持档)、发送侧(不支持的档摘空)三方一致。
   const menuEffortMeta = useStore((s) => s.modelEffortMeta);
   const menuCaps = effortCapsFor(menuEffortMeta, currentModel);
+  const menuLocked = menuCaps.reasoning === false;
   const effortLabel = (effortAllowed(menuCaps, effort || '')
     ? (EFFORT_LEVELS.find((e) => e.id === effort) || EFFORT_LEVELS[0])
     : EFFORT_LEVELS[0]).label;
@@ -15812,9 +15822,8 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
   };
   const openPanel = (id) => { setRightPanel(id); onClose(); };
 
-  // 手机批#4:「模型」「Provider」两个入口合并为一个「Provider / 模型」页(双入口
-  // 让人误以为两套状态)。'model' 路由随之删除,MobileModelPage 内嵌进合并页。
-  const TITLES = { history: '会话与工作区', effort: '推理力度', provider: 'Provider / 模型', providermanage: '管理 Provider', appearance: '外观', theme: '配色方案', readingfont: '界面与正文字体' };
+  // r325 模块 10: 思考强度整合进「Provider / 模型」页固定底栏，移除独立一级「推理力度」入口与 effort 路由。
+  const TITLES = { history: '会话与工作区', provider: 'Provider / 模型', providermanage: '管理 Provider', appearance: '外观', theme: '配色方案', readingfont: '界面与正文字体' };
 
   return (
     <div className="flex flex-col h-full">
@@ -15836,6 +15845,15 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
 
       {page === 'history' ? (
         <div data-cgui="sidebar" className="flex-1 min-h-0"><UnifiedSidebar /></div>
+      ) : page === 'provider' ? (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <MobileProviderPage
+            permKey={activeSession ? permKey : HOME_DRAFT_KEY}
+            effortPermKey={activeSession ? permKey : null}
+            onPicked={() => setStack(['root'])}
+            onManage={() => push('providermanage')}
+          />
+        </div>
       ) : (
         <div className="flex-1 min-h-0 overflow-y-auto">
           {page === 'root' && (
@@ -15843,21 +15861,19 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
               <MobileMenuRow icon={SquarePen} label="新建会话" chevron={false} onClick={startNew} />
               <MobileMenuRow icon={MessageSquare} label="会话与工作区" onClick={() => push('history')} />
               <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">当前会话</div>
-              {/* 手机批#4:合并入口。值 = 解析后的实际发送模型(pin→全局默认),一眼
-                  看到"已继承",不再显示成未选;当前 provider 在入口页内高亮置顶(375px
-                  行宽放不下"provider 名+模型徽章"两段,名字挤成省略号反而更差)。 */}
-              {/* 不走 MobileMenuRow:其 value 槽 max-w-44% 挤压 flex-1 标签,"Provider/模型"
-                  +长模型 id 徽章在 375px 下必有一个被截。此行标签 shrink-0 保完整,徽章占余宽。 */}
+              {/* 手机批#4 / r325 模块 10: 合并单一入口，右侧并排展示模型徽章与当前思考强度短标。 */}
               <button onClick={() => push('provider')}
                 className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-canvas-warm active:bg-canvas-deep/30 transition-colors">
                 <Server size={18} strokeWidth={1.75} className="text-ink-muted" />
                 <span className="shrink-0 text-[0.875rem] font-body text-ink">Provider / 模型</span>
-                <span className="flex-1 min-w-0 flex justify-end"><ModelBadge model={currentModel} compact /></span>
+                <span className="flex-1 min-w-0 flex items-center justify-end gap-1.5">
+                  <ModelBadge model={currentModel} compact />
+                  {!menuLocked && (
+                    <span className="text-[0.75rem] text-ink-muted font-body shrink-0">{effortLabel}</span>
+                  )}
+                </span>
                 <ChevronRight size={16} className="text-ink-ghost shrink-0" />
               </button>
-              {/* 审计批C3:门控判据与桌面 EffortSelector 统一 —— openai 协议同样显示
-                  (映射为 reasoning_effort,不支持的端点自动降级),文案在分页内区分。 */}
-              <MobileMenuRow icon={Gauge} label="推理力度" value={effortLabel} onClick={() => push('effort')} />
               {/* 审计批C1:手机会话内检索入口(桌面为 Cmd+F)。事件由活动窗格的
                   SessionDetail 接住并 setSearchOpen(true);先关抽屉让检索浮层可见。 */}
               {activeSession && (
@@ -15897,8 +15913,6 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
               <div className="h-8" />
             </div>
           )}
-          {page === 'effort' && <MobileEffortPage permKey={permKey} />}
-          {page === 'provider' && <MobileProviderPage permKey={permKey} onPicked={() => setStack(['root'])} onManage={() => push('providermanage')} />}
           {/* 修正批#7:管理页 = 与桌面弹窗同一 ProviderManager 组件,宿主为导航流页面 */}
           {page === 'providermanage' && <div className="px-3 py-2"><ProviderManager /></div>}
           {page === 'appearance' && <MobileAppearancePage push={push} />}

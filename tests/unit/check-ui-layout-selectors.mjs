@@ -16,6 +16,7 @@ const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const read = (p) => readFileSync(join(ROOT, p), 'utf8');
 const app = read('client/src/App.jsx');
 const chat = read('client/src/components/ChatInput.jsx');
+const selectors = read('client/src/components/SessionSelectors.jsx');
 const css = read('client/src/index.css');
 const guide = read('client/src/components/GuideTour.jsx');
 const splitterSrc = read('client/src/hooks/useResizable.jsx');
@@ -223,7 +224,7 @@ check('B5 切换焦点分屏时横滚溢出自动将目标分屏滚入可视区�
   assert.ok(!sm.includes('scrollIntoView'), 'SplitMain 不得调用 scrollIntoView() 以免连带滚动外层容器或顶栏');
 });
 
-// ── C. 模型、权限模式与思考强度迁回输入框 ───────────────────────────────
+// ── C. 复合模型+思考强度入口与权限模式 ───────────────────────────────
 check('C1 顶栏模型组只剩 ProviderSwitcher 与 PaneCountPicker,且顶栏已移除重复 TopbarHitRate', () => {
   const topAt = app.indexOf('data-cgui-group="topbar-model"');
   assert.ok(topAt > 0, '找不到 topbar-model 组');
@@ -236,53 +237,51 @@ check('C1 顶栏模型组只剩 ProviderSwitcher 与 PaneCountPicker,且顶栏�
   assert.ok(!topGroup.includes('<EffortSelector'), '顶栏模型组不得再有 EffortSelector');
   assert.ok(!topGroup.includes('<PermissionModeSelector'), '顶栏模型组不得再有 PermissionModeSelector');
   assert.ok(!app.includes('<TopbarHitRate'), '顶栏不得再渲染重复的 TopbarHitRate');
-  assert.equal((app.match(/<ModelSelector\b/g) || []).length, 1, 'App 里仅首页输入框保留一处 ModelSelector');
-  assert.equal((app.match(/<EffortSelector\b/g) || []).length, 1, 'App 里仅首页输入框保留一处 EffortSelector');
+  assert.equal((app.match(/<ModelSelector\b/g) || []).length, 1, 'App 里仅首页输入框保留一处复合 ModelSelector');
+  assert.equal((app.match(/<EffortSelector\b/g) || []).length, 0, 'App 里不再有独立 EffortSelector');
   assert.equal((app.match(/<PermissionModeSelector\b/g) || []).length, 1, 'App 里仅首页输入框保留一处 PermissionModeSelector');
 });
 
-check('C2 首页输入框:桌面端模型在权限模式左边(绑 HOME_DRAFT_KEY,drop="up"),紧跟权限与思考强度(不绑 permKey 写全局)', () => {
-  assert.match(app, /\{!mobileChrome && <ModelSelector[^>]*permKey=\{HOME_DRAFT_KEY\}[^>]*drop="up"[^>]*variant="composer"[^>]*\/>\}\s*<PermissionModeSelector\s*\/>\s*<EffortSelector\s+drop="up"\s*\/>/,
-    '首页输入框应依次渲染桌面 ModelSelector(HOME_DRAFT_KEY, drop=up, composer)、PermissionModeSelector、EffortSelector(drop=up)');
-  assert.ok(!/<EffortSelector[^>]*permKey=\{headerPermKey\}/.test(app), '不再有绑 headerPermKey 的顶栏力度选择器');
+check('C2 首页输入框:桌面端单一复合 ModelSelector(permKey=HOME_DRAFT_KEY, effortPermKey=null, drop=up) 紧跟权限模式,无独立 EffortSelector', () => {
+  assert.match(app, /\{!mobileChrome && <ModelSelector[^>]*permKey=\{HOME_DRAFT_KEY\}[^>]*effortPermKey=\{null\}[^>]*drop="up"[^>]*variant="composer"[^>]*\/>\}\s*<PermissionModeSelector\s*\/>/,
+    '首页输入框应依次渲染桌面复合 ModelSelector(HOME_DRAFT_KEY, effortPermKey=null, drop=up, composer) 与 PermissionModeSelector');
+  assert.ok(!/<EffortSelector\b/.test(app), '首页不再渲染独立 EffortSelector');
 });
 
-check('C3 会话输入框工具行:桌面模型在最左(权限左边),紧跟权限模式与思考强度,手机不加模型和思考强度', () => {
+check('C3 会话输入框工具行:桌面复合 ModelSelector 在最左(权限左边),无独立 EffortSelector,手机不加模型选择', () => {
   assert.match(chat, /\{!mobileChrome && <ModelSelector compact permKey=\{permKey\} tourAnchor=\{paneIsActive\} drop="up" variant="composer" \/>\}/,
-    '桌面端(!mobileChrome)在权限左侧渲染 ModelSelector(permKey, drop=up, tourAnchor=paneIsActive, variant=composer)');
-  assert.match(chat, /\{!mobileChrome && <EffortSelector permKey=\{permKey\} drop="up" tourAnchor=\{paneIsActive\} \/>\}/,
-    '桌面端(!mobileChrome)紧跟权限按钮渲染 EffortSelector(drop=up, tourAnchor=paneIsActive)');
+    '桌面端(!mobileChrome)在权限左侧渲染复合 ModelSelector(permKey, drop=up, tourAnchor=paneIsActive, variant=composer)');
+  assert.ok(!/<EffortSelector\b/.test(chat), '会话输入框不再渲染独立 EffortSelector');
   const toolsAt = chat.indexOf('className="cgui-composer-tools');
   assert.ok(toolsAt > 0, '找不到 .cgui-composer-tools 工具行');
   const tools = chat.slice(toolsAt, toolsAt + 1600);
   const mAt = tools.indexOf('<ModelSelector compact permKey={permKey} tourAnchor={paneIsActive} drop="up" variant="composer" />');
   const pAt = tools.indexOf('<PermissionModeSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />');
-  const eAt = tools.indexOf('<EffortSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />');
-  assert.ok(mAt >= 0, '工具行最左渲染 ModelSelector(桌面端)');
-  assert.ok(pAt > mAt, '权限模式紧跟模型选择器右侧');
-  assert.ok(eAt > pAt, '思考强度紧跟权限模式右侧');
+  assert.ok(mAt >= 0, '工具行最左渲染复合 ModelSelector(桌面端)');
+  assert.ok(pAt > mAt, '权限模式紧跟复合模型选择器右侧');
   assert.ok(!tools.includes('{mobileChrome && <PermissionModeSelector'), '旧的「仅手机渲染权限」写法已移除');
   const beforeModel = tools.slice(0, mAt);
   assert.ok(!/<button|data-cgui="attach-btn"/.test(beforeModel), '模型选择器之前不得再插别的按钮(它是最左侧)');
 });
 
-check('C4 EffortSelector:文字 span 加 cgui-effort-label;drop="up" 时回落提示向上弹出', () => {
-  const effAt = chat.indexOf('export function EffortSelector(');
-  assert.ok(effAt > 0, '找不到 EffortSelector');
-  const nextExport = chat.indexOf('\nexport ', effAt + 10);
-  const eff = chat.slice(effAt, nextExport > effAt ? nextExport : effAt + 9000);
-  assert.match(eff, /className=\{`ctrl-label cgui-effort-label text-\[11px\][^`]*`\}/,
-    '思考强度文字 span 带 cgui-effort-label 类');
-  const fellAt = eff.indexOf('{fellNotice && (');
+check('C4 复合 ModelSelector:强度短标带 cgui-effort-label;drop="up" 时回落提示向上弹出;回落按 effectiveEffortKey 写入', () => {
+  const msAt = selectors.indexOf('export function ModelSelector(');
+  assert.ok(msAt > 0, '找不到 ModelSelector');
+  const ms = selectors.slice(msAt);
+  assert.match(ms, /const effectiveEffortKey = effortPermKey === undefined \? permKey : effortPermKey;/,
+    'ModelSelector 严格区分 effortPermKey === undefined 与显式 null');
+  assert.match(ms, /className="ctrl-label cgui-effort-label text-\[0\.75rem\][^"]*"/,
+    '复合触发按钮内思考强度短标带 cgui-effort-label 类');
+  const fellAt = ms.indexOf('{fellNotice && (');
   assert.ok(fellAt > 0, '找不到 fellNotice 提示');
-  const fell = eff.slice(fellAt, fellAt + 600);
+  const fell = ms.slice(fellAt, fellAt + 600);
   assert.match(fell, /drop === 'up'\s*\?\s*'bottom-full mb-1'\s*:\s*'top-full mt-1'/,
     '回落提示按 drop 选方向:up 用 bottom-full mb-1,默认仍 top-full mt-1');
-  assert.match(eff, /setEffort: \(id\) => useStore\.getState\(\)\.setEffortFor\(permKey, id\)/,
-    '回落只写本实例 permKey(多窗格各自独立,不写全局)');
+  assert.match(ms, /setEffort: \(id\) => useStore\.getState\(\)\.setEffortFor\(effectiveEffortKey, id\)/,
+    '回落只写本实例 effectiveEffortKey(多窗格各自独立,首页写全局)');
 });
 
-check('C5 窄工具行容器:逐级收窄/隐藏模型、权限与思考强度文字;极窄(最小窗格 240px)连下拉箭头也隐藏不溢出', () => {
+check('C5 窄工具行容器:逐级收窄/隐藏模型、权限与思考强度文字;极窄连下拉箭头也隐藏并回退紧凑图标不溢出', () => {
   const at = css.indexOf('@container (max-width: 400px)');
   assert.ok(at > 0, '找不到 @container (max-width: 400px)');
   const block = css.slice(at, css.indexOf('\n}', at) + 2);
@@ -292,6 +291,7 @@ check('C5 窄工具行容器:逐级收窄/隐藏模型、权限与思考强度�
   assert.ok(modelHideAt > 0, '找不到 @container (max-width: 280px) 隐藏模型文字');
   const modelHide = css.slice(modelHideAt, css.indexOf('\n}', modelHideAt) + 2);
   assert.match(modelHide, /\.cgui-model-label\s*\{\s*display:\s*none;\s*\}/, '更窄断点隐藏模型文字');
+  assert.match(modelHide, /\.cgui-composer-tools\s+\.cgui-model-icon\s*\{\s*display:\s*inline-flex;\s*\}/, '更窄断点回退显示紧凑模型图标');
   assert.match(css, /\.cgui-composer-tools \{ container-type: inline-size; \}/, '工具行仍是尺寸查询容器');
   const tightAt = css.indexOf('@container (max-width: 220px)');
   assert.ok(tightAt > 0, '缺少更窄断点 @container (max-width: 220px) 隐藏下拉箭头');
@@ -300,7 +300,7 @@ check('C5 窄工具行容器:逐级收窄/隐藏模型、权限与思考强度�
 });
 
 // ── D. GuideTour 步骤顺序 ─────────────────────────────────────────
-check('D1 模型、权限模式与推理力度三步在输入框段,顺序与工具行一致(composer → 模型 → 权限 → 推理力度 → 附件 → 旁问)', () => {
+check('D1 复合模型与思考强度及权限模式步骤在输入框段,顺序与工具行一致(composer → 模型与思考强度 → 权限 → 附件 → 旁问)', () => {
   const step = (sel) => {
     const re = new RegExp(`\\['${sel}', '([^']+)', '([^']+)'`);
     const m = guide.match(re);
@@ -310,16 +310,14 @@ check('D1 模型、权限模式与推理力度三步在输入框段,顺序与工
   const composer = step('composer');
   const model = step('model-selector');
   const mode = step('mode-selector');
-  const effort = step('effort-selector');
   const attach = step('attach');
   const aside = step('aside');
-  assert.equal(model.group, '主会话区 · 输入框', '模型选择归入输入框段');
+  assert.equal(model.group, '主会话区 · 输入框', '模型与思考强度归入输入框段');
   assert.equal(mode.group, '主会话区 · 输入框', '权限模式归入输入框段');
-  assert.equal(effort.group, '主会话区 · 输入框', '推理力度归入输入框段');
-  assert.ok(model.at > composer.at, '输入框本体先介绍,再介绍其中的模型选择');
-  assert.ok(mode.at > model.at, '从左到右:模型选择在权限模式左边');
-  assert.ok(effort.at > mode.at, '从左到右:权限模式在推理力度左边');
-  assert.ok(attach.at > effort.at && aside.at > attach.at, '工具行从左到右:模型 → 权限 → 推理力度 → 附件 → 旁问');
+  assert.ok(!guide.includes("['effort-selector'"), '独立 effort-selector 导览步已并入 model-selector');
+  assert.ok(model.at > composer.at, '输入框本体先介绍,再介绍其中的复合模型与思考强度');
+  assert.ok(mode.at > model.at, '从左到右:复合模型在权限模式左边');
+  assert.ok(attach.at > mode.at && aside.at > attach.at, '工具行从左到右:模型与思考强度 → 权限 → 附件 → 旁问');
   assert.ok(!guide.includes("'topbar-hitrate'"), '顶栏不再有重复的 topbar-hitrate 导览步骤');
   const topStart = guide.indexOf('顶栏 · 模型与布局组');
   const topEnd = guide.indexOf('顶栏 · 系统组', topStart);

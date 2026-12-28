@@ -39,7 +39,7 @@ export const SKIN_ANCHORS = [
   { id: 'attach-btn', desc: '附件按钮' },
   { id: 'aside-btn', desc: '旁问按钮' },
   { id: 'mode-selector', desc: '权限模式选择器' },
-  { id: 'effort-selector', desc: '思考力度选择器' },
+  { id: 'effort-selector', desc: '思考强度行（复合模型轻菜单内）' },
   { id: 'model-selector', desc: '模型选择器' },
   { id: 'provider-selector', desc: 'Provider 切换器' },
   // ── 会话头/徽章 ──

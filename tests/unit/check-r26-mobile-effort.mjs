@@ -30,18 +30,19 @@ import { effortCapsFor, effortAllowed, useEffortFallback, effortMemoryKey } from
 const capsSrc = readFileSync(new URL('../../client/src/utils/effortCaps.js', import.meta.url), 'utf8');
 assert.match(capsSrc, /export function useEffortFallback\(/, 'F3: 钩子定义在 effortCaps.js');
 
-const chatInput = readFileSync(new URL('../../client/src/components/ChatInput.jsx', import.meta.url), 'utf8');
-assert.match(chatInput, /useEffortFallback\(\{/, 'F3: 桌面 EffortSelector 挂载同一钩子(不再私有 effect)');
-assert.doesNotMatch(chatInput, /const lastModelRef = useRef\(\{ permKey, model: bareModelId \}\)/,
+const selectors = readFileSync(new URL('../../client/src/components/SessionSelectors.jsx', import.meta.url), 'utf8');
+assert.match(selectors, /useEffortFallback\(\{/, 'F3: 桌面复合 ModelSelector 挂载同一钩子(不再私有 effect)');
+assert.doesNotMatch(selectors, /const lastModelRef = useRef\(\{ permKey, model: bareModelId \}\)/,
   'F3: 旧私有 effect 必须删掉(两份判据 = 漂移源)');
 
 const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
-const effortPageStart = app.indexOf('function MobileEffortPage(');
-assert.ok(effortPageStart > 0, 'F3: MobileEffortPage 不见了(重构后同步本锚)');
-const effortPage = app.slice(effortPageStart, app.indexOf('function MobileReadingFontPage', effortPageStart));
-assert.match(effortPage, /useEffortFallback\(\{/, 'F3: 手机 MobileEffortPage 挂载回落钩子(此前无任何回落)');
-assert.match(effortPage, /localStorage\.setItem\(effortMemoryKey\(providerHint, bareModelId\)/,
+const effortSectionStart = app.indexOf('function MobileEffortSection(');
+assert.ok(effortSectionStart > 0, 'F3: MobileEffortSection 不见了(r325 模块 10 整合至 Provider / 模型页底栏)');
+const effortSection = app.slice(effortSectionStart, app.indexOf('function MobileProviderPage', effortSectionStart));
+assert.match(effortSection, /useEffortFallback\(\{/, 'F3: 手机 MobileEffortSection 挂载回落钩子(此前无任何回落)');
+assert.match(effortSection, /localStorage\.setItem\(effortMemoryKey\(providerHint, bareModelId\)/,
   'F3: 手机端选档写 per-model 记忆(cgui-effort-<provider>-<modelId>,与桌面同键同语义)');
+assert.ok(!app.includes('function MobileEffortPage('), 'F3: 废弃的独立 MobileEffortPage 已删除');
 
 const menuStart = app.indexOf('function MobileMenu(');
 const menu = app.slice(menuStart, menuStart + 4500);

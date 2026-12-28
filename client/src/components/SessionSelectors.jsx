@@ -1,9 +1,9 @@
 // P2.0 组件抽离:ModelSelector / ProviderSwitcher / RemoteControlButton 从 App.jsx
 // 迁出为独立文件 —— ChatInput(composer 工具行)与 App 都要用它们,而 App import
 // ChatInput,留在 App.jsx 会形成循环 import。逻辑原样搬运,不改行为。
-import React, { useState, useRef, useEffect, useLayoutEffect } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronDown, Check, X, Settings, Server, Loader2, Smartphone, Pencil, Cpu } from './Icon.jsx';
+import { ChevronDown, ChevronRight, Check, X, Settings, Server, Loader2, Smartphone, Pencil, Cpu } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { clampPopoverX, popoverMaxWidth } from '../utils/popover.js';
 import { ModelBadge, ProviderMark } from './ModelBadge.jsx';
@@ -16,6 +16,7 @@ import { ModelPickModal, replaceModelLines, stripJunkModels } from './ModelPickM
 import { fetchProviderList, getCachedProviderList } from '../utils/providerListFetch.js';
 import ProviderListWarning from './ProviderListWarning.jsx';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
+import { EFFORT_LEVELS, effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback } from '../utils/effortCaps.js';
 
 const EMPTY_ARRAY = Object.freeze([]);
 
@@ -94,10 +95,21 @@ export function fixedCalibration() {
 // 不传 = 既有行为逐字不变。
 // testId:可选可测锚,透传到浮层根元素(不传 = 不加属性,既有调用方零变化)。
 // 浮层是 portal,DOM 上不在触发按钮附近,只能由调用方在这里点名。
-export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down', align = 'left', gap: gapProp = 8, clampSelector = null, topAlignRef = null, ignoreOutsideSelector = null, role = 'dialog', className = '', 'data-testid': testId, children }) {
+export function AnchoredPopover({
+  anchorRef, open, onRequestClose, drop = 'down', align = 'left', gap: gapProp = 8,
+  clampSelector = null, topAlignRef = null, ignoreOutsideSelector = null,
+  disableEscapeClose = false, popoverRef = null, recalcKey = null, onPositionChange = null,
+  onMouseEnter = null, onMouseLeave = null,
+  role = 'dialog', className = '', 'data-testid': testId, children,
+}) {
   const elRef = useRef(null);
   const [pos, setPos] = useState(null);
   const [bump, setBump] = useState(0);
+
+  const setMergedRef = useCallback((node) => {
+    elRef.current = node;
+    if (popoverRef) popoverRef.current = node;
+  }, [popoverRef]);
 
   useLayoutEffect(() => {
     if (!open) { setPos(null); return; }
@@ -175,7 +187,8 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
         ? prev
         : nextPos
     ));
-  }, [open, drop, align, gapProp, clampSelector, topAlignRef, bump]);
+    onPositionChange?.();
+  }, [open, drop, align, gapProp, clampSelector, topAlignRef, bump, recalcKey, onPositionChange]);
 
   // 内容尺寸变化(异步列表加载)→ 重新定位。
   useLayoutEffect(() => {
@@ -198,7 +211,7 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
     if (!open) return;
     const isIgnoredOpen = () => !!(ignoreOutsideSelector && document.querySelector(ignoreOutsideSelector));
     const onDown = (e) => {
-      if (isIgnoredOpen()) return;
+      if (ignoreOutsideSelector && e.target instanceof Element && e.target.closest(ignoreOutsideSelector)) return;
       if (elRef.current?.contains(e.target)) return;
       if (anchorRef?.current?.contains(e.target)) return;
       onRequestClose?.('outside');
@@ -207,7 +220,7 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
     // R1:相位挂 window 捕获(与灯箱/预览/文件树等浮层同款)。原来挂 document 冒泡 → 晚于
     // 右侧面板监听的 document 捕获,面板开着时这一击先关面板、弹层留着(层级颠倒)。
     // r147 K5:组字中的 Esc 是取消候选词(WebKit 上 isComposing 可能已为 false,只剩 keyCode 229),不关弹层。
-    const onEsc = (e) => { if (e.key === 'Escape' && !isImeKeydown(e)) { if (isIgnoredOpen()) return; e.stopPropagation(); onRequestClose?.('escape'); } };
+    const onEsc = (e) => { if (e.key === 'Escape' && !isImeKeydown(e)) { if (disableEscapeClose || isIgnoredOpen()) return; e.stopPropagation(); onRequestClose?.('escape'); } };
     document.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onEsc, true);
     return () => {
@@ -215,7 +228,7 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
       window.removeEventListener('keydown', onEsc, true);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, ignoreOutsideSelector]);
+  }, [open, ignoreOutsideSelector, disableEscapeClose]);
 
   if (!open) return null;
   const maxWidthStyle = pos?.maxWidth != null
@@ -226,7 +239,9 @@ export function AnchoredPopover({ anchorRef, open, onRequestClose, drop = 'down'
     : 'calc(var(--app-h, 100dvh) - 16px)';
   const hasInternalScrollShell = /\boverflow-hidden\b/.test(className);
   return createPortal(
-    <div ref={elRef} role={role} data-testid={testId}
+    <div ref={setMergedRef} role={role} data-testid={testId}
+      onMouseEnter={onMouseEnter || undefined}
+      onMouseLeave={onMouseLeave || undefined}
       style={{
         position: 'fixed',
         left: pos ? pos.left : 0,
@@ -798,18 +813,188 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
   );
 }
 
-// 修正批#1b / r277: 模型选择器（桌面迁入每个会话与首页输入框工具行左侧，与权限/思考强度同款无框轻量样式）。
-export function ModelSelector({ compact = false, permKey = null, tourAnchor = false, drop = 'down', variant = 'default' }) {
+// r325 模块 10: 宽屏（>=640px 且非粗指针）走桌面双互斥侧滑子菜单；极窄屏或触屏走卡片内原地钻取。
+function readIsSideMenuMode() {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true;
+  return window.matchMedia('(min-width: 640px)').matches && !window.matchMedia('(pointer: coarse)').matches;
+}
+
+function useIsSideMenuMode() {
+  const [sideMode, setSideMode] = useState(readIsSideMenuMode);
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mqWidth = window.matchMedia('(min-width: 640px)');
+    const mqCoarse = window.matchMedia('(pointer: coarse)');
+    const update = () => setSideMode(mqWidth.matches && !mqCoarse.matches);
+    update();
+    if (mqWidth.addEventListener) {
+      mqWidth.addEventListener('change', update);
+      mqCoarse.addEventListener('change', update);
+      return () => {
+        mqWidth.removeEventListener('change', update);
+        mqCoarse.removeEventListener('change', update);
+      };
+    }
+    mqWidth.addListener?.(update);
+    mqCoarse.addListener?.(update);
+    return () => {
+      mqWidth.removeListener?.(update);
+      mqCoarse.removeListener?.(update);
+    };
+  }, []);
+  return sideMode;
+}
+
+// 桌面侧滑二级子菜单 Portal：水平优先右侧（gap 6px），右侧空间不足自动翻转左侧并夹紧视口 [4px] 边界。
+function SideSubmenuPortal({
+  hubPopoverRef, rowRef, open, layoutSeq, testId, className = '', onMouseEnter, onMouseLeave, children,
+}) {
+  const subRef = useRef(null);
+  const [pos, setPos] = useState(null);
+  const [bump, setBump] = useState(0);
+
+  useLayoutEffect(() => {
+    if (!open) { setPos(null); return; }
+    const hubEl = hubPopoverRef?.current;
+    const subEl = subRef.current;
+    if (!hubEl || !subEl) return;
+    const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom')) || 1;
+    const cal = fixedCalibration();
+    const scaleX = cal.sx || z;
+    const scaleY = cal.sy || z;
+    const vw = window.innerWidth * (scaleX / z);
+    const vh = window.innerHeight * (scaleY / z);
+    const pad = 6 * scaleX;
+    const padY = 6 * scaleY;
+    const gap = 6 * scaleX;
+    const hubRect = hubEl.getBoundingClientRect();
+    const rowRect = (rowRef?.current || hubEl).getBoundingClientRect();
+    const subRect = subEl.getBoundingClientRect();
+    if (hubRect.width <= 0 || subRect.width <= 0) return;
+
+    const availRight = vw - hubRect.right;
+    let left = availRight >= subRect.width + 14 * scaleX
+      ? hubRect.right + gap
+      : hubRect.left - gap - subRect.width;
+    left = Math.min(Math.max(left, pad), Math.max(pad, vw - pad - subRect.width));
+
+    const maxHRect = Math.max(120 * scaleY, vh - 2 * padY);
+    const effH = Math.min(subRect.height, maxHRect);
+    let top = rowRect.top - 6 * scaleY;
+    top = Math.min(Math.max(top, padY), Math.max(padY, vh - padY - effH));
+
+    const nextPos = {
+      left: (left - cal.ox) / cal.sx,
+      top: (top - cal.oy) / cal.sy,
+      maxHeight: Math.floor(maxHRect / scaleY),
+    };
+    setPos((prev) => (
+      prev
+      && Math.abs(prev.left - nextPos.left) < 0.5
+      && Math.abs(prev.top - nextPos.top) < 0.5
+      && prev.maxHeight === nextPos.maxHeight
+        ? prev
+        : nextPos
+    ));
+  }, [open, hubPopoverRef, rowRef, layoutSeq, bump, testId]);
+
+  useLayoutEffect(() => {
+    if (!open || !subRef.current) return;
+    const ro = new ResizeObserver(() => setBump((n) => n + 1));
+    ro.observe(subRef.current);
+    return () => ro.disconnect();
+  }, [open, testId]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onResize = () => setBump((n) => n + 1);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [open]);
+
+  if (!open) return null;
+  return createPortal(
+    <div
+      ref={subRef}
+      data-testid={testId}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      style={{
+        position: 'fixed',
+        left: pos ? pos.left : 0,
+        top: pos ? pos.top : 0,
+        zIndex: 10000,
+        visibility: pos ? 'visible' : 'hidden',
+        maxWidth: 'calc(var(--app-w, 100vw) - 12px)',
+        maxHeight: pos?.maxHeight != null ? `min(${pos.maxHeight}px, calc(var(--app-h, 100dvh) - 12px))` : 'calc(var(--app-h, 100dvh) - 12px)',
+      }}
+      className={`glass-popover cgui-pop-surface ${className}`}
+    >
+      {children}
+    </div>,
+    document.body,
+  );
+}
+
+// 修正批#1b / r277 / r325 模块 10: 单一复合模型与思考强度入口（一级 2 行轻菜单 + 双互斥二级子菜单 + 极窄原地钻取）。
+export function ModelSelector({ compact = false, permKey = null, effortPermKey = undefined, tourAnchor = false, drop = 'down', variant = 'default' }) {
+  // 严格区分显式 null 与未传 undefined：首页传 permKey={HOME_DRAFT_KEY} effortPermKey={null} 维持写全局默认语义。
+  const effectiveEffortKey = effortPermKey === undefined ? permKey : effortPermKey;
   const availableModels = useStore((s) => s.availableModels);
   const customModels = useStore((s) => s.customModels);
   const providerHint = useStore((s) => s.currentProvider?.providerHint || 'anthropic');
-  // Per-session model: show/select THIS session's model (falls back to the
-  // global resolved default when the session has no explicit pick). Picking
-  // writes only the session override — never the global settings.json default.
+  const openAIProtocol = useStore((s) => (s.currentProvider?.protocol || 'anthropic') === 'openai');
+  const defaultEffort = useStore((s) => s.defaultEffort || '');
+  const modelEffortMeta = useStore((s) => s.modelEffortMeta);
   // 解析链(pin → 历史 → 全局,再叠 context1m)与徽章/发送同源,在 utils/routing.js。
   const currentModel = useStore((s) => resolveSelectorModel(s, permKey));
+  const effort = useStore((s) => (effectiveEffortKey && effectiveEffortKey in (s.effortBySession || {})) ? s.effortBySession[effectiveEffortKey] : s.effort);
   const setModel = (id) => useStore.getState().setModelFor(permKey, id);
+
+  const bareModelId = String(currentModel || '').replace(/\[1m\]/i, '');
+  const caps = effortCapsFor(modelEffortMeta, currentModel);
+  const effortMemKey = effortMemoryKey(providerHint, bareModelId);
+  const locked = caps.reasoning === false;
+  const visibleLevels = EFFORT_LEVELS.filter((e) => e.id === '' || effortAllowed(caps, e.id));
+  const capsNote = effortSourceNote(modelEffortMeta, currentModel);
+  const currentEffort = EFFORT_LEVELS.find((e) => e.id === effort) || EFFORT_LEVELS[0];
+  const displayEffort = effortAllowed(caps, effort || '') ? currentEffort : EFFORT_LEVELS[0];
+
+  const [fellNotice, setFellNotice] = useState(null);
+  // r325: 回落钩子迁入复合 ModelSelector 顶层（位于 if (!currentModel) return null 之前），使用 effectiveEffortKey。
+  useEffortFallback({
+    permKey: effectiveEffortKey,
+    bareModelId,
+    meta: modelEffortMeta,
+    effort,
+    memoryKey: effortMemKey,
+    setEffort: (id) => useStore.getState().setEffortFor(effectiveEffortKey, id),
+    onNotice: (r) => {
+      if (r.reason === 'fallback') {
+        const label = EFFORT_LEVELS.find((x) => x.id === r.effort)?.label || r.effort;
+        setFellNotice(`该模型不支持原档位,已回落「${label}」`);
+      } else if (r.reason === 'locked' && effort) {
+        setFellNotice('该模型不支持思考,已回落默认');
+      }
+    },
+  });
+  useEffect(() => {
+    if (!fellNotice) return;
+    const id = setTimeout(() => setFellNotice(null), 5000);
+    return () => clearTimeout(id);
+  }, [fellNotice]);
+
+  const setEffort = (id) => {
+    useStore.getState().setEffortFor(effectiveEffortKey, id);
+    if (bareModelId) { try { localStorage.setItem(effortMemKey, id); } catch {} }
+  };
+
   const [open, setOpen] = useState(false);
+  const [activeSubmenu, setActiveSubmenu] = useState('none'); // 'none' | 'model' | 'effort'
+  const [submenuOpenSource, setSubmenuOpenSource] = useState('explicit'); // 'hover' | 'explicit'
+  const [hubLayoutSeq, setHubLayoutSeq] = useState(0);
+  const isSideMenuMode = useIsSideMenuMode();
+
   const [customInput, setCustomInput] = useState('');
   const catalog = useModelCatalog();
   const provider = catalog.provider;
@@ -818,15 +1003,175 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
   const [fetchNote, setFetchNote] = useState('');
   const [fetching, setFetching] = useState(false);
   const [query, setQuery] = useState('');
+
   const wrapRef = useRef(null);
-  // Live catalogue lives in the store (keyed by provider) so it auto-loads AND
-  // survives closing/reopening the picker — instead of vanishing with this
-  // component's local state every time it unmounts.
+  const triggerBtnRef = useRef(null);
+  const hubPopoverRef = useRef(null);
+  const modelRowRef = useRef(null);
+  const effortRowRef = useRef(null);
+  const backBtnRef = useRef(null);
+  const searchInputRef = useRef(null);
+  const effortMenuRef = useRef(null);
+  const effortLockedRef = useRef(null);
+  const hoverIntentTimerRef = useRef(null);
+  const leaveTimerRef = useRef(null);
+  const prevOpenRef = useRef(false);
+  const prevSideModeRef = useRef(isSideMenuMode);
+
   const fetched = useStore((s) => s.fetchedByProvider[provider]) || EMPTY_ARRAY;
   const [pickCandidates, setPickCandidates] = useState(null);
-  // 打开弹窗时的初始勾选集(自定义 = 白名单全部含手填;官方 / 导入 = 打开前下拉正在显示的 ∩ 目录)。
   const [pickExisting, setPickExisting] = useState(EMPTY_ARRAY);
   const isCustomProvider = curProv?.kind === 'custom';
+
+  const clearHoverTimers = useCallback(() => {
+    if (hoverIntentTimerRef.current) {
+      clearTimeout(hoverIntentTimerRef.current);
+      hoverIntentTimerRef.current = null;
+    }
+    if (leaveTimerRef.current) {
+      clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearHoverTimers(), [clearHoverTimers]);
+
+  const isInputFocusedInModelSubmenu = useCallback(() => {
+    const ae = typeof document !== 'undefined' ? document.activeElement : null;
+    if (!ae) return false;
+    const isInput = ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable;
+    return !!(isInput && ae.closest?.('[data-testid="model-submenu"]'));
+  }, []);
+
+  const closeAll = useCallback(({ restoreFocus = false } = {}) => {
+    clearHoverTimers();
+    setActiveSubmenu('none');
+    setOpen(false);
+    if (restoreFocus) {
+      requestAnimationFrame(() => triggerBtnRef.current?.focus());
+    }
+  }, [clearHoverTimers]);
+
+  const closeSubmenu = useCallback(({ restoreRowFocus = true } = {}) => {
+    clearHoverTimers();
+    setActiveSubmenu((prev) => {
+      if (restoreRowFocus && prev !== 'none') {
+        requestAnimationFrame(() => {
+          (prev === 'effort' ? effortRowRef : modelRowRef).current?.focus();
+        });
+      }
+      return 'none';
+    });
+  }, [clearHoverTimers]);
+
+  const focusSubmenuTarget = useCallback((kind) => {
+    requestAnimationFrame(() => {
+      if (kind === 'model') {
+        searchInputRef.current?.focus();
+      } else if (kind === 'effort') {
+        if (locked) {
+          effortLockedRef.current?.focus();
+        } else {
+          const target = effortMenuRef.current?.querySelector('[aria-checked="true"]')
+            || effortMenuRef.current?.querySelector('[role="menuitemradio"]');
+          target?.focus();
+        }
+      }
+    });
+  }, [locked]);
+
+  const openSubmenuExplicit = useCallback((kind, { focusInside = false } = {}) => {
+    clearHoverTimers();
+    setSubmenuOpenSource('explicit');
+    setActiveSubmenu(kind);
+    if (focusInside) focusSubmenuTarget(kind);
+  }, [clearHoverTimers, focusSubmenuTarget]);
+
+  const scheduleHoverSubmenu = useCallback((kind) => {
+    if (!isSideMenuMode) return;
+    if (leaveTimerRef.current) {
+      clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = null;
+    }
+    // model-submenu 内输入框聚焦时屏蔽另一行悬停抢切，防打字过程中斜移鼠标打掉面板。
+    if (isInputFocusedInModelSubmenu()) return;
+    if (activeSubmenu === kind) return;
+    if (hoverIntentTimerRef.current) clearTimeout(hoverIntentTimerRef.current);
+    hoverIntentTimerRef.current = setTimeout(() => {
+      hoverIntentTimerRef.current = null;
+      if (isInputFocusedInModelSubmenu()) return;
+      setSubmenuOpenSource('hover');
+      setActiveSubmenu(kind);
+    }, 100);
+  }, [isSideMenuMode, isInputFocusedInModelSubmenu, activeSubmenu]);
+
+  const scheduleHoverLeave = useCallback(() => {
+    if (!isSideMenuMode) return;
+    if (hoverIntentTimerRef.current) {
+      clearTimeout(hoverIntentTimerRef.current);
+      hoverIntentTimerRef.current = null;
+    }
+    if (submenuOpenSource !== 'hover' || isInputFocusedInModelSubmenu()) return;
+    if (leaveTimerRef.current) clearTimeout(leaveTimerRef.current);
+    leaveTimerRef.current = setTimeout(() => {
+      leaveTimerRef.current = null;
+      if (isInputFocusedInModelSubmenu()) return;
+      setActiveSubmenu('none');
+    }, 150);
+  }, [isSideMenuMode, submenuOpenSource, isInputFocusedInModelSubmenu]);
+
+  const onHubPositionChange = useCallback(() => {
+    setHubLayoutSeq((n) => n + 1);
+  }, []);
+
+  // 打开主轻菜单后初始焦点落至「模型」行。
+  useEffect(() => {
+    if (open && !prevOpenRef.current) {
+      setActiveSubmenu('none');
+      requestAnimationFrame(() => modelRowRef.current?.focus());
+    }
+    prevOpenRef.current = open;
+  }, [open]);
+
+  // 跨 640px 断点切入极窄钻取态时，若原焦点在被卸载的 Portal 子菜单内，下一帧自动承接至返回按钮。
+  useEffect(() => {
+    const wasSide = prevSideModeRef.current;
+    prevSideModeRef.current = isSideMenuMode;
+    if (wasSide && !isSideMenuMode && open && activeSubmenu !== 'none') {
+      requestAnimationFrame(() => {
+        const ae = document.activeElement;
+        if (!ae || ae === document.body || !hubPopoverRef.current?.contains(ae)) {
+          backBtnRef.current?.focus();
+        }
+      });
+    }
+  }, [isSideMenuMode, open, activeSubmenu]);
+
+  // 顶层统一原生 window 捕获键盘监听（严格首行放行 IME 组字；同时覆盖侧滑态与极窄钻取态）。
+  useEffect(() => {
+    if (!open || activeSubmenu === 'none') return;
+    const onSubmenuKey = (e) => {
+      if (isImeKeydown(e)) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeSubmenu({ restoreRowFocus: true });
+        return;
+      }
+      if (e.key === 'ArrowLeft' && isSideMenuMode) {
+        const ae = document.activeElement;
+        const inText = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.isContentEditable);
+        if (!inText) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeSubmenu({ restoreRowFocus: true });
+        }
+      }
+    };
+    window.addEventListener('keydown', onSubmenuKey, true);
+    return () => window.removeEventListener('keydown', onSubmenuKey, true);
+  }, [open, activeSubmenu, isSideMenuMode, closeSubmenu]);
+
   const doFetch = async () => {
     setFetching(true); setFetchNote('');
     try {
@@ -837,9 +1182,10 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
         setFetchNote(note);
       } else {
         setPickExisting(existing);
-        // 先关掉下层弹层再开勾选弹窗:AnchoredPopover 的内联 zIndex:9999 会压盖勾选弹窗,
-        // 且它的 window 捕获 Esc 注册更早会抢跑(第一击关错层)。关掉它两个问题一起消失。
-        setOpen(false); setPickCandidates(candidates); setFetchNote('');
+        // 先关掉下层弹层再开勾选弹窗，避免 zIndex 与 Esc 监听层叠冲突。
+        closeAll({ restoreFocus: false });
+        setPickCandidates(candidates);
+        setFetchNote('');
       }
     } catch (e) { setFetchNote('拉取失败：' + e.message); }
     setFetching(false);
@@ -853,51 +1199,15 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
     } catch (e) { setFetchNote('保存失败：' + e.message); }
   };
 
-  const handleCustomSubmit = () => {
-    const id = customInput.trim();
-    if (id) { useStore.getState().addCustomModel(id); selectModel(id); setCustomInput(''); }
-  };
-  // Merge user-added ids that the server didn't already enumerate, so they show
-  // as selectable rows (with a remove affordance).
-  const q = query.trim().toLowerCase();
-  const match = (id, name) => !q || id.toLowerCase().includes(q) || (name || '').toLowerCase().includes(q);
-  const customRows = customModels
-    .filter((id) => !availableModels.some((m) => m.id === id))
-    .map((id) => ({ id, name: id.replace(/\[1m\]/i, ''), tier: '自定义', source: 'custom', context1m: /\[1m\]/i.test(id) }));
-  // r52:自定义 provider 下**不并入**实时目录 —— 显示的就是用户勾选进白名单的那些
-  // (勾选才显示是本轮的核心诉求;并入全量目录等于把白名单顶掉)。
-  // r125:官方 / 导入项在模型选择存储里有选择时同样不并入(只显示勾选的,P2-2);没有选择
-  // 才照旧并入实时目录(内置清单可能落后于最新发布,P2-3)。
-  const fetchedRows = ((isCustomProvider || hasSelection) ? EMPTY_ARRAY : fetched)
-    .filter((id) => !availableModels.some((m) => m.id === id) && !customModels.includes(id))
-    .filter((id) => match(id, id))
-    .map((id) => ({ id, name: id }));
-
-  // 1M-context toggle: Claude Code enables the 1M beta via a `[1m]` suffix on
-  // the model id (same thing the CLI's /model picker writes). Toggling just
-  // adds/removes the suffix on whatever model is current.
-  // `[1m]` 是 Claude Code 启用 1M 上下文的通用后缀约定。Anthropic(4.6 一代靠它开 1M beta)
-  // 和 MiMo(mimo-v2.5-pro[1m],见官方文档)等兼容 provider 都用它启用 1M。
-  // 因此对所有模型开放——provider 若不支持会自行报错,由用户决定关掉。
-  // context1m 标记已在 resolveSelectorModel 里叠进 currentModel(重装丢 pin 后仍认得出
-  // 该会话开着 1M),此处只需读后缀。
   const has1m = /\[1m\]/i.test(currentModel || '');
-  // 原生 1M 的 claude 模型(4.7 起)上开关无额外效果:headless 实测 claude-sonnet-5 与
-  // claude-sonnet-5[1m] 报的 contextWindow 都是 1,000,000,带后缀也不报错 → 保留可用,只在
-  // title 里说明。第三方未知模型名在兜底表里默认 1M,不能据此宣称"原生 1M",故限 claude 系。
   const native1m = /claude|opus|sonnet|haiku|fable|mythos/i.test(currentModel || '')
     && nativeContextWindow((currentModel || '').replace(/\[1m\]/i, '')) >= 1_000_000;
+  // 切换 1M 上下文保持模型子菜单与一级轻菜单打开。
   const toggle1m = () => {
     const base = (currentModel || '').replace(/\[1m\]/i, '');
     if (!base) return;
     setModel(has1m ? base : `${base}[1m]`);
   };
-  // 防线之三(残留可见):官方端点(provider === 'Anthropic')下出现的非 claude 模型名
-  // 是第三方 provider 的残留 —— cc-switch 的"通用配置"会把 deepseek 等模型名漏进官方
-  // provider 的 env,会话 pin 也可能留着切换前的旧值。服务端已在写入侧拒绝、读取侧自愈
-  // (server/services/model-resolver.js 的 isClaudeModel / healForeignModel,判据须与此处
-  // 一致),但 env 里其它 *_MODEL 键枚举出的行仍会列进来。这类行标成异常、不给勾,
-  // 避免用户当成正常选项点下去,再拿一个官方不存在的模型名发请求。
   const isForeignModel = (id) => {
     if (provider !== 'Anthropic' || !id) return false;
     const base = id.replace(/\[1m\]$/i, '');
@@ -905,192 +1215,432 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
   };
   const currentForeign = isForeignModel(currentModel);
 
-  // 切换模型时保留当前 1M 标记,避免换模型静默丢掉 1M 选择。
+  // 切换模型时保留当前 1M 标记，选中后关闭双菜单并归还焦点至触发按钮。
   const selectModel = (id) => {
     const base = id.replace(/\[1m\]/i, '');
     setModel(has1m ? `${base}[1m]` : base);
-    setOpen(false);
+    closeAll({ restoreFocus: true });
   };
+
+  const handleCustomSubmit = () => {
+    const id = customInput.trim();
+    if (id) { useStore.getState().addCustomModel(id); selectModel(id); setCustomInput(''); }
+  };
+
+  const onEffortMenuKeyDown = (e) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
+    const items = [...(effortMenuRef.current?.querySelectorAll('[role="menuitemradio"]') || [])];
+    if (!items.length) return;
+    e.preventDefault();
+    const idx = items.indexOf(document.activeElement);
+    let nextIdx = 0;
+    if (e.key === 'ArrowDown') nextIdx = idx >= 0 ? (idx + 1) % items.length : 0;
+    else if (e.key === 'ArrowUp') nextIdx = idx >= 0 ? (idx - 1 + items.length) % items.length : items.length - 1;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = items.length - 1;
+    items[nextIdx]?.focus();
+  };
+
+  const q = query.trim().toLowerCase();
+  const match = (id, name) => !q || id.toLowerCase().includes(q) || (name || '').toLowerCase().includes(q);
+  const customRows = customModels
+    .filter((id) => !availableModels.some((m) => m.id === id))
+    .map((id) => ({ id, name: id.replace(/\[1m\]/i, ''), tier: '自定义', source: 'custom', context1m: /\[1m\]/i.test(id) }));
+  const fetchedRows = ((isCustomProvider || hasSelection) ? EMPTY_ARRAY : fetched)
+    .filter((id) => !availableModels.some((m) => m.id === id) && !customModels.includes(id))
+    .filter((id) => match(id, id))
+    .map((id) => ({ id, name: id }));
 
   if (!currentModel) return null;
 
   const isComposer = variant === 'composer';
-  const composerLabel = isComposer ? formatComposerModelLabel(currentModel) : '';
+  const shortModelLabel = formatComposerModelLabel(currentModel);
+  const composerLabel = isComposer ? shortModelLabel : '';
+
+  const modelSubmenuContent = (
+    <>
+      <div className="px-3 py-2 shrink-0 bg-canvas border-b border-canvas-deep">
+        <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body flex items-center justify-between">
+          <span>选择模型</span>
+          {provider && provider !== 'Anthropic' && <span className="text-ink-ghost normal-case">{provider}</span>}
+        </div>
+        <p className="text-[0.75rem] text-ink-faint font-body mt-1 leading-snug">
+          <b>alias</b> = CLI 接收 <code className="font-mono">sonnet/opus/haiku</code> 简称，由 CLI 解析到当前 tier 最新模型。
+          {provider && provider !== 'Anthropic' && (
+            <span className="block text-warning mt-0.5">
+              ⚠ 当前 provider 是 <b>{provider}</b>，alias 可能被该 provider 重定向到其默认模型。建议用具体模型 ID。
+            </span>
+          )}
+          {currentForeign && (
+            <span className="block text-warning mt-0.5">
+              当前模型 <code className="font-mono">{currentModel}</code> 不属于 Claude 官方端点，通常是切换 provider 后的残留。需在下方改选 claude 模型，或切回该模型所属的 provider。
+            </span>
+          )}
+        </p>
+        <div className="flex gap-1.5 mt-2">
+          <input
+            ref={searchInputRef}
+            value={query}
+            onFocus={() => setSubmenuOpenSource('explicit')}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => { if (isImeReactKeydown(e)) return; }}
+            placeholder="搜索模型…"
+            className="flex-1 min-w-0 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-xs text-ink focus:outline-none focus:border-accent/40"
+          />
+          <button type="button" onClick={doFetch} disabled={fetching}
+            className="px-2 py-1 text-[0.75rem] border border-accent text-accent rounded disabled:opacity-50 shrink-0">
+            {fetching ? '拉取中…' : '拉取最新'}
+          </button>
+        </div>
+        <div className="flex gap-1.5 mt-1.5">
+          <input
+            type="text"
+            value={customInput}
+            onFocus={() => setSubmenuOpenSource('explicit')}
+            onChange={(e) => setCustomInput(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) handleCustomSubmit(); }}
+            placeholder="自定义模型 ID..."
+            className="flex-1 min-w-0 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-xs font-mono text-ink focus:outline-none focus:border-accent/40"
+          />
+          <button type="button" onClick={handleCustomSubmit} disabled={!customInput.trim()}
+            className="px-2 py-1 text-[0.75rem] bg-accent text-on-accent rounded hover:bg-accent-hover disabled:bg-canvas-deep disabled:text-ink-ghost transition-colors shrink-0">
+            应用
+          </button>
+        </div>
+        {fetchNote && <div className="text-[0.75rem] text-ink-faint font-body mt-1">{fetchNote}</div>}
+      </div>
+      <div className="flex-1 min-h-0 overflow-y-auto">
+        <button type="button" onClick={toggle1m}
+          title={native1m ? '该模型原生 1M，开启无额外效果' : undefined}
+          className="w-full text-left px-3 py-2 hover:bg-canvas-warm transition-colors flex items-center gap-2 border-b border-canvas-deep">
+          <div className="flex-1 min-w-0">
+            <div className="text-xs font-medium text-ink font-body">1M 上下文</div>
+            <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
+              给当前模型追加 <code className="font-mono">[1m]</code> 后缀。opus-4.6 / sonnet-4.6 原生窗口为 200K，需开启此项才是 1M；opus-4.7 及以上、sonnet-5 及以上、haiku-5.5、fable-5 系列原生即 1M，开启无额外效果。改动在下一条消息发出时生效（当前回合的进程沿用旧窗口）。
+            </div>
+          </div>
+          <span className={`text-[0.6875rem] px-1.5 py-0.5 rounded font-mono shrink-0 ${
+            has1m ? 'bg-accent text-on-accent' : 'bg-canvas-deep text-ink-faint'}`}>
+            {has1m ? '已开启' : '关闭'}
+          </span>
+        </button>
+        {availableModels.filter((m) => match(m.id, m.name)).map((m) => {
+          const isAlias = m.source === 'cli-alias';
+          const foreign = isForeignModel(m.id);
+          const isSelected = !foreign && (currentModel === m.id || currentModel === `${m.id}[1m]`);
+          return (
+            <button type="button" key={m.id} onClick={() => selectModel(m.id)}
+              className={`w-full text-left px-3 py-2 hover:bg-canvas-warm transition-colors flex items-center gap-2 ${
+                isSelected ? 'bg-accent-subtle/50' : ''}`}>
+              <div className="flex-1 min-w-0">
+                <div className="text-xs font-medium text-ink font-body flex items-center gap-1.5">
+                  {m.name}
+                  {isAlias && (
+                    <span className="text-[0.6875rem] px-1 py-px bg-warning/15 text-warning rounded font-mono"
+                      title="CLI 解析的简称，实际模型由 CLI 决定">
+                      alias
+                    </span>
+                  )}
+                  {m.context1m && (
+                    <span className="text-[0.6875rem] px-1 py-px bg-accent text-on-accent rounded font-mono"
+                      title="1M tokens 上下文">
+                      1M
+                    </span>
+                  )}
+                  {foreign && (
+                    <span className="text-[0.6875rem] px-1 py-px bg-warning/15 text-warning rounded font-mono"
+                      title="该模型名不属于当前 provider(Claude 官方端点不提供它),通常是切换 provider 后残留在配置里的">
+                      异常
+                    </span>
+                  )}
+                </div>
+                <div className="text-[0.75rem] text-ink-faint font-mono truncate">
+                  {isAlias ? '由 CLI 解析到当前 tier 最新' : m.id}
+                </div>
+              </div>
+              {m.tier && !isSelected && (
+                <span className="text-[0.6875rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{m.tier}</span>
+              )}
+              {isSelected && <Check size={12} className="text-accent shrink-0" />}
+            </button>
+          );
+        })}
+        {customRows.filter((m) => match(m.id, m.name)).map((m) => (
+          <div key={m.id}
+            className={`w-full px-3 py-2 hover:bg-canvas-warm transition-colors flex items-center gap-2 ${
+              (currentModel === m.id || currentModel === `${m.id}[1m]`) ? 'bg-accent-subtle/50' : ''}`}>
+            <button type="button" onClick={() => selectModel(m.id)} className="flex-1 min-w-0 text-left">
+              <div className="text-xs font-medium text-ink font-body flex items-center gap-1.5">
+                {m.name}
+                <span className="text-[0.6875rem] px-1 py-px bg-accent-subtle text-accent rounded font-mono">自定义</span>
+                {m.context1m && <span className="text-[0.6875rem] px-1 py-px bg-accent text-on-accent rounded font-mono">1M</span>}
+              </div>
+              <div className="text-[0.75rem] text-ink-faint font-mono truncate">{m.id}</div>
+            </button>
+            {(currentModel === m.id || currentModel === `${m.id}[1m]`) && <Check size={12} className="text-accent shrink-0" />}
+            <button type="button" onClick={() => useStore.getState().removeCustomModel(m.id)} title="移除自定义模型"
+              className="p-1 text-ink-faint hover:text-error shrink-0"><X size={12} /></button>
+          </div>
+        ))}
+        {fetchedRows.map((m) => (
+          <button type="button" key={`f-${m.id}`} onClick={() => { useStore.getState().addCustomModel(m.id); selectModel(m.id); }}
+            className={`w-full text-left px-3 py-2 hover:bg-canvas-warm transition-colors flex items-center gap-2 ${
+              (currentModel === m.id || currentModel === `${m.id}[1m]`) ? 'bg-accent-subtle/50' : ''}`}>
+            <div className="flex-1 min-w-0">
+              <div className="text-xs font-medium text-ink font-body truncate">{m.name}</div>
+              <div className="text-[0.75rem] text-ink-faint font-mono truncate">实时拉取</div>
+            </div>
+            {(currentModel === m.id || currentModel === `${m.id}[1m]`) && <Check size={12} className="text-accent shrink-0" />}
+          </button>
+        ))}
+      </div>
+    </>
+  );
+
+  const effortSubmenuContent = (
+    <>
+      <div className="px-3 py-1.5 text-[0.75rem] text-ink-faint font-body border-b border-canvas-deep/60">
+        {openAIProtocol ? '思考强度 (reasoning_effort)' : '思考强度'}
+      </div>
+      {!locked && capsNote && (
+        <div className="px-3 py-1 text-[0.75rem] text-ink-faint font-body leading-snug">{capsNote}</div>
+      )}
+      {locked ? (
+        <div
+          ref={effortLockedRef}
+          role="region"
+          aria-label="思考强度说明"
+          tabIndex={-1}
+          className="px-3 py-2.5 text-[0.75rem] text-ink-faint font-body leading-snug focus:outline-none"
+        >
+          该模型声明不支持思考，本会话不传思考档位
+        </div>
+      ) : (
+        <div ref={effortMenuRef} role="menu" aria-label="思考强度" onKeyDown={onEffortMenuKeyDown} className="py-1">
+          {visibleLevels.map((e) => {
+            const desc = e.id !== '' ? e.desc
+              : (effectiveEffortKey != null && defaultEffort)
+                ? `跟随全局设置：${EFFORT_LEVELS.find((x) => x.id === defaultEffort)?.label || defaultEffort}`
+                : '由模型自适应（不指定）';
+            const checked = effort === e.id;
+            return (
+              <button
+                key={e.id || 'default'}
+                type="button"
+                role="menuitemradio"
+                aria-checked={checked}
+                data-testid={`effort-option-${e.id || 'default'}`}
+                onClick={() => { setEffort(e.id); closeAll({ restoreFocus: true }); }}
+                className={`w-full text-left px-3 py-1.5 hover:bg-canvas-warm transition-colors flex items-center justify-between gap-2 ${checked ? 'bg-accent-subtle/60' : ''}`}
+              >
+                <div className="min-w-0">
+                  <div className="text-[0.8125rem] font-medium text-ink font-body">{e.label}</div>
+                  <div className="text-[0.75rem] text-ink-faint font-body leading-snug">{desc}</div>
+                </div>
+                {checked && <Check size={13} className="text-accent shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </>
+  );
+
+  const isDrillMode = !isSideMenuMode && activeSubmenu !== 'none';
+  const hubPopoverClassName = isDrillMode
+    ? (activeSubmenu === 'model'
+      ? 'w-[min(320px,calc(var(--app-w,100vw)-1.5rem))] max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] rounded-[12px] flex flex-col overflow-hidden'
+      : 'w-[260px] max-w-[calc(var(--app-w,100vw)-1rem)] max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] rounded-[12px] flex flex-col overflow-hidden')
+    : 'w-[260px] max-w-[calc(var(--app-w,100vw)-1rem)] rounded-[12px] p-1.5';
 
   return (
     <div ref={wrapRef} className="relative min-w-0" data-cgui="model-selector" data-tour={tourAnchor ? 'model-selector' : undefined}>
-      <button type="button" onClick={() => {
-        const next = !open;
-        setOpen(next);
-        if (next && !_modelCatalogState.loaded) loadModelCatalog(false);
-      }}
+      <button
+        ref={triggerBtnRef}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => {
+          if (open) {
+            closeAll({ restoreFocus: false });
+          } else {
+            setActiveSubmenu('none');
+            setOpen(true);
+            if (!_modelCatalogState.loaded) loadModelCatalog(false);
+          }
+        }}
         className={isComposer
           ? 'flex items-center gap-1 md:h-7 px-2 max-md:py-1 rounded-control cg-hover transition-colors min-w-0 max-w-full overflow-hidden'
           : `flex items-center gap-1 md:h-7 max-md:py-1 rounded-control cg-hover transition-colors overflow-hidden ${compact ? 'px-2' : 'px-2.5'}`}
-        title={`模型: ${currentModel}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''}`}>
-        <Cpu size={12} className="text-ink-muted shrink-0" />
+        title={`模型: ${currentModel}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''} · 思考强度: ${locked ? '不支持' : displayEffort.label}`}
+      >
+        <Cpu size={13} className={`${isComposer ? 'cgui-model-icon ' : ''}text-ink-muted shrink-0`} />
         {isComposer ? (
           <>
-            <span className="ctrl-label cgui-model-label text-[0.75rem] font-body text-ink-soft whitespace-nowrap min-w-0 truncate max-w-[132px]">
+            <span className="ctrl-label cgui-model-label text-[0.8125rem] font-body text-ink-soft whitespace-nowrap min-w-0 truncate max-w-[144px]">
               {composerLabel}
             </span>
             {has1m && (
-              <span className="ctrl-label cgui-model-label text-[0.6875rem] font-mono text-accent/80 shrink-0">1M</span>
+              <span className="ctrl-label cgui-model-label text-[0.6875rem] font-mono text-accent shrink-0">1M</span>
+            )}
+            {!locked && (
+              <span className="ctrl-label cgui-effort-label text-[0.75rem] font-body text-ink-muted whitespace-nowrap shrink-0">
+                {displayEffort.label}
+              </span>
             )}
           </>
         ) : (
           <span className="ctrl-label inline-flex items-center gap-1 max-w-[120px] overflow-hidden">
             <ModelBadge model={currentModel} compact={compact} />
-            {/* The vendor tag is redundant with the Claude model badge when on the
-                official Anthropic endpoint — only show it for relays (DeepSeek/MiMo/
-                OpenRouter) where it warns that aliases may be redirected. */}
             {provider && provider !== 'Anthropic' && !compact && (
               <span className="text-[0.6875rem] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">{provider}</span>
             )}
           </span>
         )}
-        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
+        <ChevronDown size={12} className={`ctrl-caret text-ink-faint shrink-0 transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
-      {/* 审计批挂账:sticky 头改壳层 flex 列三段 —— AnchoredPopover 带 animate-glass-rise
-          (fill:both 收尾残留 transform),WKWebView/WebView2 里 transform 滚动容器内的
-          sticky top-0 失效(长列表滚动时搜索/自定义输入随内容滚走)。头 shrink-0 固定,
-          列表段独立滚动。 */}
-      <AnchoredPopover anchorRef={wrapRef} open={open} onRequestClose={() => setOpen(false)} drop={drop}
-        className="w-80 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] flex flex-col overflow-hidden">
-          <div className="px-3 py-2 shrink-0 bg-canvas border-b border-canvas-deep">
-            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body flex items-center justify-between">
-              <span>选择模型</span>
-              {provider && provider !== 'Anthropic' && <span className="text-ink-ghost normal-case">{provider}</span>}
-            </div>
-            <p className="text-[0.75rem] text-ink-faint font-body mt-1 leading-snug">
-              <b>alias</b> = CLI 接收 <code className="font-mono">sonnet/opus/haiku</code> 简称，由 CLI 解析到当前 tier 最新模型。
-              {provider && provider !== 'Anthropic' && (
-                <span className="block text-warning mt-0.5">
-                  ⚠ 当前 provider 是 <b>{provider}</b>，alias 可能被该 provider 重定向到其默认模型。建议用具体模型 ID。
-                </span>
-              )}
-              {currentForeign && (
-                <span className="block text-warning mt-0.5">
-                  当前模型 <code className="font-mono">{currentModel}</code> 不属于 Claude 官方端点，通常是切换 provider 后的残留。需在下方改选 claude 模型，或切回该模型所属的 provider。
-                </span>
-              )}
-            </p>
-            <div className="flex gap-1.5 mt-2">
-              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索模型…"
-                className="flex-1 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-xs text-ink focus:outline-none focus:border-accent/40" />
-              <button onClick={doFetch} disabled={fetching}
-                className="px-2 py-1 text-[0.75rem] border border-accent text-accent rounded disabled:opacity-50 shrink-0">
-                {fetching ? '拉取中…' : '拉取最新'}
+      {fellNotice && (
+        <div
+          data-testid="effort-fallback-notice"
+          className={`absolute left-1/2 -translate-x-1/2 ${drop === 'up' ? 'bottom-full mb-1' : 'top-full mt-1'} z-[120] px-2.5 py-1 rounded-md bg-ink/90 text-canvas text-[0.75rem] font-body whitespace-nowrap shadow-popover pointer-events-none`}
+        >
+          {fellNotice}
+        </div>
+      )}
+      <AnchoredPopover
+        anchorRef={wrapRef}
+        popoverRef={hubPopoverRef}
+        open={open}
+        onRequestClose={(reason) => closeAll({ restoreFocus: reason === 'escape' })}
+        drop={drop}
+        disableEscapeClose={activeSubmenu !== 'none'}
+        ignoreOutsideSelector="[data-testid='model-submenu'], [data-testid='effort-submenu']"
+        recalcKey={`${activeSubmenu}:${isSideMenuMode ? 'side' : 'drill'}`}
+        onPositionChange={onHubPositionChange}
+        onMouseEnter={() => { if (leaveTimerRef.current) { clearTimeout(leaveTimerRef.current); leaveTimerRef.current = null; } }}
+        onMouseLeave={scheduleHoverLeave}
+        data-testid="model-hub-popover"
+        className={hubPopoverClassName}
+      >
+        {isDrillMode ? (
+          <>
+            <div className="shrink-0 flex items-center gap-2 px-2.5 py-2 border-b border-canvas-deep bg-canvas">
+              <button
+                ref={backBtnRef}
+                type="button"
+                data-testid="model-hub-back"
+                onClick={() => closeSubmenu({ restoreRowFocus: true })}
+                className="inline-flex items-center gap-0.5 text-[0.75rem] text-accent hover:text-accent-hover font-body shrink-0 px-1 py-0.5 rounded"
+              >
+                ‹ 返回
               </button>
+              <span className="text-[0.8125rem] font-medium text-ink font-body truncate">
+                {activeSubmenu === 'model' ? '模型' : '思考强度'}
+              </span>
             </div>
-            {/* 修正批#5:自定义模型 ID 输入框移到卡片顶部(sticky 头内),列表再长也不用滚着找。 */}
-            <div className="flex gap-1.5 mt-1.5">
-              <input type="text" value={customInput} onChange={e => setCustomInput(e.target.value)}
-                onKeyDown={e => { if (e.key === 'Enter' && !isImeReactKeydown(e)) handleCustomSubmit(); }}
-                placeholder="自定义模型 ID..."
-                className="flex-1 bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-xs font-mono text-ink focus:outline-none focus:border-accent/40" />
-              <button onClick={handleCustomSubmit} disabled={!customInput.trim()}
-                className="px-2 py-1 text-[0.75rem] bg-accent text-on-accent rounded hover:bg-accent-hover disabled:bg-canvas-deep disabled:text-ink-ghost transition-colors shrink-0">
-                应用
-              </button>
-            </div>
-            {fetchNote && <div className="text-[0.75rem] text-ink-faint font-body mt-1">{fetchNote}</div>}
-          </div>
-          <div className="flex-1 min-h-0 overflow-y-auto">
-          {/* 1M context toggle — appends [1m] to the active model id.
-              Claude Code 通用约定:Anthropic / MiMo 等兼容 provider 都用 [1m] 启用 1M。 */}
-          <button onClick={toggle1m}
-            title={native1m ? '该模型原生 1M，开启无额外效果' : undefined}
-            className="w-full text-left px-3 py-2 hover:bg-canvas-warm transition-colors flex items-center gap-2 border-b border-canvas-deep">
-            <div className="flex-1 min-w-0">
-              <div className="text-xs font-medium text-ink font-body">1M 上下文</div>
-              <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
-                给当前模型追加 <code className="font-mono">[1m]</code> 后缀。opus-4.6 / sonnet-4.6 原生窗口为 200K，需开启此项才是 1M；opus-4.7 及以上、sonnet-5 及以上、haiku-5.5、fable-5 系列原生即 1M，开启无额外效果。改动在下一条消息发出时生效（当前回合的进程沿用旧窗口）。
+            {activeSubmenu === 'model' ? (
+              <div data-testid="model-submenu" className="w-full flex-1 min-h-0 flex flex-col overflow-hidden">
+                {modelSubmenuContent}
               </div>
-            </div>
-            <span className={`text-[0.6875rem] px-1.5 py-0.5 rounded font-mono shrink-0 ${
-              has1m ? 'bg-accent text-on-accent' : 'bg-canvas-deep text-ink-faint'}`}>
-              {has1m ? '已开启' : '关闭'}
-            </span>
-          </button>
-          {availableModels.filter((m) => match(m.id, m.name)).map((m) => {
-            const isAlias = m.source === 'cli-alias';
-            const foreign = isForeignModel(m.id);
-            const isSelected = !foreign && (currentModel === m.id || currentModel === `${m.id}[1m]`);
-            return (
-              <button key={m.id} onClick={() => selectModel(m.id)}
-                className={`w-full text-left px-3 py-2 hover:bg-canvas-warm transition-colors flex items-center gap-2 ${
-                  isSelected ? 'bg-accent-subtle/50' : ''}`}>
-                <div className="flex-1 min-w-0">
-                  <div className="text-xs font-medium text-ink font-body flex items-center gap-1.5">
-                    {m.name}
-                    {isAlias && (
-                      <span className="text-[0.6875rem] px-1 py-px bg-warning/15 text-warning rounded font-mono"
-                        title="CLI 解析的简称，实际模型由 CLI 决定">
-                        alias
-                      </span>
-                    )}
-                    {m.context1m && (
-                      <span className="text-[0.6875rem] px-1 py-px bg-accent text-on-accent rounded font-mono"
-                        title="1M tokens 上下文">
-                        1M
-                      </span>
-                    )}
-                    {foreign && (
-                      <span className="text-[0.6875rem] px-1 py-px bg-warning/15 text-warning rounded font-mono"
-                        title="该模型名不属于当前 provider(Claude 官方端点不提供它),通常是切换 provider 后残留在配置里的">
-                        异常
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[0.75rem] text-ink-faint font-mono truncate">
-                    {isAlias ? '由 CLI 解析到当前 tier 最新' : m.id}
-                  </div>
-                </div>
-                {/* tier 可能为空串(model-resolver 推不出来)，空药丸会被当成"莫名标记"；选中行让位给勾。 */}
-                {m.tier && !isSelected && (
-                  <span className="text-[0.6875rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{m.tier}</span>
-                )}
-                {isSelected && <Check size={12} className="text-accent shrink-0" />}
-              </button>
-            );
-          })}
-          {customRows.filter((m) => match(m.id, m.name)).map((m) => (
-            <div key={m.id}
-              className={`w-full px-3 py-2 hover:bg-canvas-warm transition-colors flex items-center gap-2 ${
-                (currentModel === m.id || currentModel === `${m.id}[1m]`) ? 'bg-accent-subtle/50' : ''}`}>
-              <button onClick={() => selectModel(m.id)} className="flex-1 min-w-0 text-left">
-                <div className="text-xs font-medium text-ink font-body flex items-center gap-1.5">
-                  {m.name}
-                  <span className="text-[0.6875rem] px-1 py-px bg-accent-subtle text-accent rounded font-mono">自定义</span>
-                  {m.context1m && <span className="text-[0.6875rem] px-1 py-px bg-accent text-on-accent rounded font-mono">1M</span>}
-                </div>
-                <div className="text-[0.75rem] text-ink-faint font-mono truncate">{m.id}</div>
-              </button>
-              {(currentModel === m.id || currentModel === `${m.id}[1m]`) && <Check size={12} className="text-accent shrink-0" />}
-              <button onClick={() => useStore.getState().removeCustomModel(m.id)} title="移除自定义模型"
-                className="p-1 text-ink-faint hover:text-error shrink-0"><X size={12} /></button>
-            </div>
-          ))}
-          {/* r16-1:fetchedRows 的构造条件就是"既不在 available 也不在 custom",
-              所以选中它必须先登记成自定义模型 —— 否则这个 pin 落在白名单外,
-              显示 guard 会拒(徽章点了不动)、发送侧白名单也会把它丢掉(静默发成别的)。
-              与上方自定义输入框 handleCustomSubmit 同一写法。 */}
-          {fetchedRows.map((m) => (
-            <button key={`f-${m.id}`} onClick={() => { useStore.getState().addCustomModel(m.id); selectModel(m.id); }}
-              className={`w-full text-left px-3 py-2 hover:bg-canvas-warm transition-colors flex items-center gap-2 ${
-                (currentModel === m.id || currentModel === `${m.id}[1m]`) ? 'bg-accent-subtle/50' : ''}`}>
-              <div className="flex-1 min-w-0">
-                <div className="text-xs font-medium text-ink font-body truncate">{m.name}</div>
-                <div className="text-[0.75rem] text-ink-faint font-mono truncate">实时拉取</div>
+            ) : (
+              <div data-testid="effort-submenu" className="w-full py-1 overflow-y-auto">
+                {effortSubmenuContent}
               </div>
-              {(currentModel === m.id || currentModel === `${m.id}[1m]`) && <Check size={12} className="text-accent shrink-0" />}
+            )}
+          </>
+        ) : (
+          <div role="menu" aria-label="模型与思考强度" className="flex flex-col gap-0.5">
+            <button
+              ref={modelRowRef}
+              type="button"
+              role="menuitem"
+              data-testid="model-picker-row"
+              aria-haspopup={isSideMenuMode ? 'menu' : undefined}
+              aria-expanded={activeSubmenu === 'model'}
+              onMouseEnter={() => scheduleHoverSubmenu('model')}
+              onClick={() => openSubmenuExplicit('model', { focusInside: true })}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  effortRowRef.current?.focus();
+                } else if ((isSideMenuMode && e.key === 'ArrowRight') || e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  openSubmenuExplicit('model', { focusInside: true });
+                }
+              }}
+              className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-[8px] text-left transition-colors ${activeSubmenu === 'model' ? 'bg-canvas-warm' : 'hover:bg-canvas-warm'}`}
+            >
+              <span className="text-[0.8125rem] font-medium text-ink font-body shrink-0">模型</span>
+              <span className="flex-1 min-w-0 flex items-center justify-end gap-1">
+                <span className="text-[0.8125rem] text-ink-muted font-body truncate">{shortModelLabel}</span>
+                {has1m && <span className="text-[0.6875rem] font-mono text-accent shrink-0">1M</span>}
+              </span>
+              <ChevronRight size={13} className="text-ink-faint shrink-0" />
             </button>
-          ))}
-          {/* 修正批#5:原底部「自定义模型 ID」块已上移到固定头(用户在长列表下找不到)。 */}
+            <div data-cgui="effort-selector" className="w-full">
+              <button
+                ref={effortRowRef}
+                type="button"
+                role="menuitem"
+                data-testid="model-effort-row"
+                aria-disabled={locked ? 'true' : undefined}
+                aria-haspopup={!locked && isSideMenuMode ? 'menu' : undefined}
+                aria-expanded={activeSubmenu === 'effort'}
+                onMouseEnter={() => scheduleHoverSubmenu('effort')}
+                onClick={() => openSubmenuExplicit('effort', { focusInside: true })}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    modelRowRef.current?.focus();
+                  } else if ((isSideMenuMode && e.key === 'ArrowRight') || e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    openSubmenuExplicit('effort', { focusInside: true });
+                  }
+                }}
+                className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-[8px] text-left transition-colors ${
+                  locked
+                    ? 'opacity-55 hover:bg-canvas-warm/60'
+                    : (activeSubmenu === 'effort' ? 'bg-canvas-warm' : 'hover:bg-canvas-warm')
+                }`}
+              >
+                <span className={`text-[0.8125rem] font-medium font-body shrink-0 ${locked ? 'text-ink-muted' : 'text-ink'}`}>思考强度</span>
+                <span className="flex-1 min-w-0 text-right text-[0.8125rem] text-ink-muted font-body truncate">
+                  {locked ? '不支持' : displayEffort.label}
+                </span>
+                <ChevronRight size={13} className="text-ink-faint shrink-0" />
+              </button>
+            </div>
           </div>
+        )}
       </AnchoredPopover>
-      {/* r52/r125:「拉取最新」的勾选弹窗(三类 provider 都弹;portal 到 body,不受弹层夹紧影响)。 */}
+      {open && isSideMenuMode && activeSubmenu === 'model' && (
+        <SideSubmenuPortal
+          hubPopoverRef={hubPopoverRef}
+          rowRef={modelRowRef}
+          open={true}
+          layoutSeq={hubLayoutSeq}
+          testId="model-submenu"
+          onMouseEnter={clearHoverTimers}
+          onMouseLeave={scheduleHoverLeave}
+          className="w-80 py-1 rounded-[12px] flex flex-col overflow-hidden"
+        >
+          {modelSubmenuContent}
+        </SideSubmenuPortal>
+      )}
+      {open && isSideMenuMode && activeSubmenu === 'effort' && (
+        <SideSubmenuPortal
+          hubPopoverRef={hubPopoverRef}
+          rowRef={effortRowRef}
+          open={true}
+          layoutSeq={hubLayoutSeq}
+          testId="effort-submenu"
+          onMouseEnter={clearHoverTimers}
+          onMouseLeave={scheduleHoverLeave}
+          className="w-52 py-1 rounded-[12px] overflow-y-auto"
+        >
+          {effortSubmenuContent}
+        </SideSubmenuPortal>
+      )}
       {pickCandidates && (
         <ModelPickModal
           candidates={pickCandidates}

@@ -8,6 +8,15 @@ import { useEffect, useRef } from 'react';
 // ChatInput EFFORT_LEVELS 四处必须同一集合(单测钉住),漂了就会出现"算得出、传不过去"。
 export const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
 
+export const EFFORT_LEVELS = [
+  { id: '',       label: '默认', desc: '让 CLI 自己决定' },
+  { id: 'low',    label: '低',   desc: '快速、便宜' },
+  { id: 'medium', label: '中',   desc: '平衡' },
+  { id: 'high',   label: '高',   desc: '深思' },
+  { id: 'xhigh',  label: '极高', desc: '复杂推理' },
+  { id: 'max',    label: '极限', desc: '最大努力' },
+];
+
 // r26-F6:per-model 力度记忆键带 provider 段 —— 旧键 `cgui-effort-<modelId>` 不带
 // provider,同模型 id 在不同 provider 下力度记忆互相串。provider 取
 // currentProvider.providerHint(与 sessionStore lastProviderBySession 同口径)。

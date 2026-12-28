@@ -105,7 +105,14 @@ const RECORD = process.env.R151B_PRINT_OBSERVED === '1'; // 只用于首次录�
 const EXPECTED = {
   // r151n:操作行「重做/分叉」标签新增 cgui-action-label class(分屏图标化的 CSS 钩子),纯 class 增加,
   // 文本/testid/cgui 不变;r151n 锁定验收 S1 覆盖真实渲染行为。
-  'turn-text': { testids: [], cgui: [], len: 3522, sha: '30729ccab5f6205c' },
+  // r325 同步(只读渲染,总开关关时零 xs-*/xsession-* 测试标识守卫照旧生效):
+  //   ① 模块 1/5: TurnBubble 默认无头像极简流 + 紧凑纯文字底行与 turn-actions 操作组 + 外层补齐 data-cgui="message-assistant",
+  //      turn-text 3522→2948、turn-tool 4540→3966、tool-group 728→731(rem 字号类);
+  //   ② 模块 10: 独立 EffortSelector 合并入复合 ModelSelector 轻菜单第 2 行,常态弹窗未开时 input-idle/input-streaming
+  //      cgui 集合不再含独立 effort-selector,渲染长度 5596→4587、6211→5203;
+  //   ③ 模块 1/3: UnifiedSidebar 字体迁 rem + 项目名/会话名层级分层 + 行尾新增 session-row-time,
+  //      sidebar 11208→11795、sidebar-collapsed 8743→8784。
+  'turn-text': { testids: ['turn-actions'], cgui: ['message-assistant'], len: 2948, sha: '0b502598a622ade0' },
   // r152c 重录:折叠条头行改版——可见文字只剩标题、计数挪进 title、去掉左侧 chevron 与左边线、
   // 新增 data-strip-title / data-strip-caret(实心三角 svg);testid/cgui 不变,r152c 验收 C1–C11 覆盖真实渲染。
   // ui-live-line-v2 重录:过程组折叠行文案改版——含工具的组由「N 次工具调用」改为「<本组最后一次工具调用的标题> · N 次工具调用」;
@@ -129,9 +136,9 @@ const EXPECTED = {
   // rounded-r-md → rounded-md(多 25 个字符),渲染结果 4556→4540(净少 16)。已证明只差这两处:把新渲染里这两处原样还原后,
   // 长度 4556、指纹 0b260df7978255d7 与旧基线逐字相同;testid / cgui 集合不变,其余五个场景的长度与指纹都不变。
   // 源码锁见 check-r162-fold-no-bar,r162 验收 F1–F3(r157-live-line 套件)覆盖真实渲染。
-  'turn-tool': { testids: [], cgui: [], len: 4540, sha: '22baa50915ac3b7a' },
+  'turn-tool': { testids: ['turn-actions'], cgui: ['message-assistant'], len: 3966, sha: 'a49f68aa2ac6bc80' },
   // r162 新增场景(没有旧基线可对照):工具分组 ToolCallsGroup 直接渲染一条通用工具调用;结构断言见场景代码(头行文字 / 无灰条 / 头行 class)。
-  'tool-group': { testids: [], cgui: [], len: 728, sha: '30588f04f8605ecb' },
+  'tool-group': { testids: [], cgui: [], len: 731, sha: 'a66bc5e0dd41f1fe' },
   // 版式 C 重录(0.2.479;只读渲染,三个场景 turn-text / turn-tool / tool-group 的长度与指纹逐字不变):
   //   ① 输入框上方新增「会话监控」开关(测试标识 session-monitor-toggle);权限模式选择器移到顶栏,只有手机端
   //      (mobileChrome)才留在输入框,故 input-idle / input-streaming 少了 mode-selector 挂点与 permission-mode-selector
@@ -167,10 +174,10 @@ const EXPECTED = {
   //      叠加 ① 共 +218 字节:input-idle 5378→5596;
   //   ③ r324b 为 SessionItem 的 session-actions 补 md:group-focus-within:opacity-100 及按钮 type/aria-label/aria-expanded(每行 +88 字节 × 2 = +176 字节),
   //      叠加 ① 共 +205 字节:sidebar 11003→11208;testid / cgui 集合完全不变,总开关关时不得出现 xs-* / xsession-* 守卫照旧生效。
-  'input-idle': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'send-btn'], len: 5596, sha: '713fca2eaa98dd37' },
-  'input-streaming': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'effort-selector', 'mode-selector', 'queue-btn', 'stop-btn'], len: 6211, sha: '2ad593c0e1255ed2' },
-  sidebar: { testids: ['session-actions-btn', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 11208, sha: 'ff6c9429b0e6f198' },
-  'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8743, sha: '126c877a8cde8c08' },
+  'input-idle': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'mode-selector', 'send-btn'], len: 4587, sha: 'c28f9295b7689f98' },
+  'input-streaming': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'mode-selector', 'queue-btn', 'stop-btn'], len: 5203, sha: 'cffc53b42ca019c5' },
+  sidebar: { testids: ['session-actions-btn', 'session-row-time', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 11795, sha: '234f0bee9f1c3aa3' },
+  'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8784, sha: '801c7c709cb2eb6d' },
 };
 
 const renderer = await loadRenderer();

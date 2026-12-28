@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Loader2, Square, Gauge, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff, Activity, Target, Clock, CornerLeftUp, FileText } from './Icon.jsx';
+import { Send, Loader2, Square, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff, Activity, Target, Clock, CornerLeftUp, FileText } from './Icon.jsx';
 import { useAtomicIconGroup } from '../hooks/useAtomicIconGroup.js';
 import { useXsEnabled, useXsInbox } from '../utils/xsession.js';
 import { visiblePlanItems } from '../utils/plan.js';
@@ -21,7 +21,6 @@ import { holdReasonText } from '../utils/backgroundDrain.js';
 import { QUEUE_NOTICE } from '../utils/nativeQueue.js';
 import { ElapsedTime } from './LoadingBits.jsx';
 import { resolveSelectorModel } from '../utils/routing.js';
-import { effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback } from '../utils/effortCaps.js';
 import { attachmentBlockReason, buildAttachmentMessage, pendingAttachment, uploadAttachmentFile, draftAttachmentRestoreNotice } from '../utils/attachments.js';
 import { attachmentNoVision } from '../../../server/utils/vision-capability.js';
 import { PendingAttachmentList } from './PendingAttachmentList.jsx';
@@ -222,122 +221,7 @@ export const EFFORT_LEVELS = [
   { id: 'max',    label: '极限', desc: '最大努力' },
 ];
 
-// 修正批#1b:力度按钮(r251 起在输入框工具行,权限模式右侧,仅桌面;Home 输入框也放一颗)。
-// 作用于活跃窗格会话(Home 不传 permKey,写全局默认)。弹层走 AnchoredPopover。
-// r10-9:按当前模型自适应——reasoning:false 锁灰;efforts 声明只列支持档;切模型时
-// 当前档不支持回落最高可用档+toast;per-model 上次选择记忆(localStorage cgui-effort-<id>)。
-export function EffortSelector({ permKey = null, hideLabel = false, tourAnchor = false, drop = 'down' }) {
-  // Per-SESSION effort:这条会话自己的力度,无 entry 回落全局默认。和模型/权限一样按
-  // 会话隔离持久化,改它不影响其他会话。
-  const effort = useStore((s) => (permKey && permKey in (s.effortBySession || {})) ? s.effortBySession[permKey] : s.effort);
-  const openAIProtocol = useStore((s) => (s.currentProvider?.protocol || 'anthropic') === 'openai');
-  // 全局默认思考强度(settings 的 CLAUDE_CODE_EFFORT_LEVEL,/api/model 带回)。"默认"档
-  // 的真实落点:设了全局 → CLI 吃全局值;没设 → 由模型/服务端自适应。文案照实显示。
-  const defaultEffort = useStore((s) => s.defaultEffort || '');
-  // r10-9:当前窗格模型的思考能力(无声明 = 全档,现状不变)。
-  const modelEffortMeta = useStore((s) => s.modelEffortMeta);
-  const selModel = useStore((s) => resolveSelectorModel(s, permKey));
-  const caps = effortCapsFor(modelEffortMeta, selModel);
-  const bareModelId = String(selModel || '').replace(/\[1m\]/i, '');
-  // r26-F6:per-model 记忆键带 provider 段(同模型 id 跨 provider 不串味)。
-  const providerHint = useStore((s) => s.currentProvider?.providerHint || 'anthropic');
-  const effortMemKey = effortMemoryKey(providerHint, bareModelId);
-  const setEffort = (id) => {
-    useStore.getState().setEffortFor(permKey, id);
-    // per-model 记忆:显式选择才写(空档也记——"该模型我就要默认")。
-    if (bareModelId) { try { localStorage.setItem(effortMemKey, id); } catch {} }
-  };
-  const [open, setOpen] = useState(false);
-  const [fellNotice, setFellNotice] = useState(null); // 回落 toast(5s 自清)
-  const wrapRef = useRef(null);
-  // 切模型 → 档位解算。写入永远只针对当前 permKey(= 活跃窗格的会话),不动别的会话。
-  // r15-2:早退条件放宽 —— 原来"模型没变就 return",于是**能力表本身发生变化**的那一刻
-  // 漏判:存量会话存着 effort='xhigh'、模型没动,升级后 /api/model 首次带回 modelMeta
-  // (或用户在 provider 里改了声明)判定该模型只到 high → 按钮仍显示「极高」,而
-  // App.jsx 发送前的门控(effortAllowed)已把它静默摘成空 = 界面说极高、实际不传。
-  // r15-3:上一版只堵住了三条触发路径中的一条。顶栏只有一个 EffortSelector 实例
-  // (permKey=headerPermKey,不重挂),另外三条路径下 permKey/model/能力表都可能不变或
-  // 只有 permKey 变,原早退照样漏:
-  //   ① 切窗格 —— permKey 变 → 老代码直接 return,新窗格的非法档没人拉回;
-  //   ② draft→真 sid 迁移(migrateSessionKey)—— permKey 变,同上;
-  //   ③ 跨设备同步(applyRemoteSessionSync 改写 effortBySession)—— 三个旧 deps 全没动,
-  //      effect 根本不跑。
-  // 故:permKey 变化改为"只挡 per-model 记忆",不再挡回落;effort 进 deps 覆盖 ③。
-  // 不会循环:档位合法时下面那行 return 是 no-op,回落后的新档必合法 → 第二次即 return。
-  // r26-F3:解算本体抽成 useEffortFallback(effortCaps.js),手机 MobileEffortPage 共用。
-  useEffortFallback({
-    permKey, bareModelId, meta: modelEffortMeta, effort, memoryKey: effortMemKey,
-    setEffort: (id) => useStore.getState().setEffortFor(permKey, id),
-    onNotice: (r) => {
-      if (r.reason === 'fallback') {
-        const label = EFFORT_LEVELS.find((x) => x.id === r.effort)?.label || r.effort;
-        setFellNotice(`该模型不支持原档位,已回落「${label}」`);
-      } else if (r.reason === 'locked' && effort) {
-        setFellNotice('该模型不支持思考,已回落默认');
-      }
-    },
-  });
-  useEffect(() => {
-    if (!fellNotice) return;
-    const id = setTimeout(() => setFellNotice(null), 5000);
-    return () => clearTimeout(id);
-  }, [fellNotice]);
-  const current = EFFORT_LEVELS.find((e) => e.id === effort) || EFFORT_LEVELS[0];
-  const locked = caps.reasoning === false;
-  const visibleLevels = EFFORT_LEVELS.filter((e) => e.id === '' || effortAllowed(caps, e.id));
-  // r105:档位来自变体 id 回退时如实标出基名(表里没有这个 id,档位按同族基名取)。
-  const capsNote = effortSourceNote(modelEffortMeta, selModel);
-
-  return (
-    <div ref={wrapRef} className="relative min-w-0" data-cgui="effort-selector" data-tour={tourAnchor ? 'effort-selector' : undefined}>
-      <button onClick={() => setOpen(!open)}
-        className={`flex items-center gap-1 md:h-7 px-2 max-md:py-1 rounded-control transition-colors min-w-0 max-w-full overflow-hidden ${locked ? 'opacity-45 cursor-default' : 'cg-hover'}`}
-        title={locked
-          ? '该模型不支持思考'
-          : openAIProtocol
-          ? `Effort: ${current.label}（OpenAI 兼容模式会映射为 reasoning_effort；不支持的端点自动降级）`
-          : `Effort: ${current.label}`}>
-        <Gauge size={12} className="text-ink-muted shrink-0" />
-        {!hideLabel && <span className={`ctrl-label cgui-effort-label text-[0.75rem] font-body text-ink-muted whitespace-nowrap min-w-0 truncate`}>{locked ? '不支持' : current.label}</span>}
-        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
-      </button>
-      {fellNotice && (
-        <div className={`absolute left-1/2 -translate-x-1/2 ${drop === 'up' ? 'bottom-full mb-1' : 'top-full mt-1'} z-[120] px-2.5 py-1 rounded-md bg-ink/90 text-canvas text-[0.75rem] font-body whitespace-nowrap shadow-popover pointer-events-none`}>
-          {fellNotice}
-        </div>
-      )}
-      <AnchoredPopover anchorRef={wrapRef} open={open} onRequestClose={() => setOpen(false)} drop={drop}
-        className="w-44 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] overflow-y-auto">
-          <div className="px-3 py-1.5 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">
-            {openAIProtocol ? '推理力度 (reasoning_effort)' : '推理力度 (--effort)'}
-          </div>
-          {!locked && capsNote && (
-            <div className="px-3 pb-1.5 text-[0.75rem] text-ink-faint font-body leading-snug">{capsNote}</div>
-          )}
-          {locked ? (
-            <div className="px-3 py-2 text-[0.75rem] text-ink-faint font-body">该模型声明不支持思考,本会话不传思考档位。</div>
-          ) : visibleLevels.map((e) => {
-            // "默认"档 desc 按真实落点显示:全局(settings 环境变量)设了值时 CLI 会吃它,
-            // 并非"CLI 自己决定"——原静态文案在设了全局时是错的(用户实报困惑)。
-            const desc = e.id !== '' ? e.desc
-              : defaultEffort
-                ? `跟随全局设置:${EFFORT_LEVELS.find((x) => x.id === defaultEffort)?.label || defaultEffort}(通用 → 高级 → 环境变量可清除)`
-                : '未设全局,由模型自适应';
-            return (
-            <button key={e.id || 'default'} onClick={() => { setEffort(e.id); setOpen(false); }}
-              className={`w-full text-left px-3 py-1.5 cg-hover flex items-center justify-between ${effort === e.id ? 'bg-accent/12' : ''}`}>
-              <div>
-                <div className="text-xs font-medium text-ink font-body">{e.label}</div>
-                <div className="text-[0.75rem] text-ink-faint font-body">{desc}</div>
-              </div>
-              {effort === e.id && <div className="w-1.5 h-1.5 rounded-full bg-accent" />}
-            </button>
-            );
-          })}
-      </AnchoredPopover>
-    </div>
-  );
-}
+// r325 模块 10: 独立 EffortSelector 已合并入 SessionSelectors.jsx 的复合 ModelSelector。
 
 // #12:任务清单转圈的"仍在工作"判定用的终态集(与监控页 AgentMonitorPanel 口径一致)。
 const TODO_AGENT_TERMINAL = ['done', 'error', 'stopped'];
@@ -1460,12 +1344,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             rows={1}
             className="w-full bg-transparent text-[0.875rem] text-ink placeholder-ink-faint resize-none focus:outline-none font-body leading-relaxed py-1 min-h-[28px] max-h-[200px]"
           />
-          {/* r251/r277:工具行从左到右 [模型(仅桌面)][权限模式][思考强度(仅桌面)][附件][旁问](Provider/分屏/远程在顶栏)。
+          {/* r251/r277/r325:工具行从左到右 [复合模型+思考强度(仅桌面)][权限模式][附件][旁问](Provider/分屏/远程在顶栏)。
               cgui-composer-tools = container query 容器:窄了逐级收窄/隐藏文字只留图标(桌面窄分屏与手机同一套自适应,见 index.css)。 */}
           <div className="cgui-composer-tools flex items-center gap-0.5 mt-1">
             {!mobileChrome && <ModelSelector compact permKey={permKey} tourAnchor={paneIsActive} drop="up" variant="composer" />}
             <PermissionModeSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />
-            {!mobileChrome && <EffortSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />}
             <button
               type="button"
               data-cgui="attach-btn"

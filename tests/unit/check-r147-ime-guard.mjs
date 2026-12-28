@@ -157,6 +157,7 @@ for (const site of K2_CALL_SITES) {
 // K5:三处带输入框的浮层,Esc 捕获监听在关闭前先过输入法判定(原生事件写法)
 const K5_LISTENERS = [
   { file: 'client/src/components/SessionSelectors.jsx', what: '锚定弹层 AnchoredPopover(模型 / Provider 选择,~:159)', within: 'export function AnchoredPopover(', anchor: 'const onEsc = (e) =>', action: "onRequestClose?.('escape')" },
+  { file: 'client/src/components/SessionSelectors.jsx', what: '复合模型二级子菜单 Esc 退回一级(r325 模块 10)', within: 'export function ModelSelector(', anchor: 'const onSubmenuKey = (e) =>', action: 'closeSubmenu(' },
   { file: 'client/src/App.jsx', what: 'Provider 管理弹窗(~:9754)', within: 'function ProviderManagerModal(', anchor: 'const onEsc = (e) =>', action: 'tryClose()' },
   { file: 'client/src/components/ModelPickModal.jsx', what: '模型勾选弹窗(~:44)', anchor: 'const onKey = (e) =>', action: "setQuery('')" },
   { file: 'client/src/components/DiffViewer.jsx', what: 'Diff 行内批注编辑器 Esc 取消(r329)', anchor: 'const onEsc = (e) =>', action: 'setSelection(null)' },
