@@ -46,7 +46,7 @@ export const SKIN_ANCHORS = [
   // 范围 / 口径说明。这几个挂点连同下面消息区的 scrubber-scope、chat-search-scope 共 6 个,0.2.433 起就在
   // 页面上,当时没进本清单(check-skin-anchors 的「挂点不越清单」因此一直红),这里补齐。
   // 它们都只在对应条件成立时出现;不出现时选择器落空,不炸。
-  { id: 'message-count', desc: '会话头信息行里的「N 条消息」计数(桌面)' },
+  { id: 'message-count', desc: '上下文徽章弹层里的「N 条消息」计数(桌面)' },
   { id: 'badge-stats-scope', desc: '上下文徽章弹层里的统计范围说明(全量 / 仅已加载的那一段)' },
   { id: 'badge-cost-scope', desc: '上下文徽章弹层里的费用估算口径说明(费用为估算时出现)' },
   { id: 'mobile-cost-note', desc: '手机顶部统计条下方的统计范围与费用口径说明(有费用时出现)' },

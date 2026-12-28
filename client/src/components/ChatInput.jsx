@@ -162,7 +162,7 @@ export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up
         }}
         data-testid="permission-mode-selector"
         aria-haspopup="listbox" aria-expanded={open}
-        className="flex items-center gap-1 px-2 py-1 rounded-md cg-hover transition-colors min-w-0 max-w-full overflow-hidden"
+        className="flex items-center gap-1 md:h-7 px-2 max-md:py-1 rounded-control cg-hover transition-colors min-w-0 max-w-full overflow-hidden"
         title={`权限模式: ${current.label} — ${descOf(permissionMode)}`}>
         <Icon size={12} className={`${current.tone} shrink-0`} />
         <span className={`ctrl-label cgui-perm-label text-[11px] font-body whitespace-nowrap min-w-0 truncate ${current.tone}`}>{current.label}</span>
@@ -291,7 +291,7 @@ export function EffortSelector({ permKey = null, hideLabel = false, tourAnchor =
   return (
     <div ref={wrapRef} className="relative min-w-0" data-cgui="effort-selector" data-tour={tourAnchor ? 'effort-selector' : undefined}>
       <button onClick={() => setOpen(!open)}
-        className={`flex items-center gap-1 px-2 py-1 rounded-md transition-colors min-w-0 max-w-full overflow-hidden ${locked ? 'opacity-45 cursor-default' : 'cg-hover'}`}
+        className={`flex items-center gap-1 md:h-7 px-2 max-md:py-1 rounded-control transition-colors min-w-0 max-w-full overflow-hidden ${locked ? 'opacity-45 cursor-default' : 'cg-hover'}`}
         title={locked
           ? '该模型不支持思考'
           : openAIProtocol
@@ -1326,7 +1326,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             onClick={() => setMonitorOpen((v) => !v)}
             aria-expanded={monitorOpen}
             title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子代理 / ${sessionActiveBgCount} 个后台命令）`}
-            className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-mono flex items-center gap-1.5 transition-colors shrink-0 ${
+            className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[10.5px] font-mono flex items-center gap-1.5 transition-colors shrink-0 ${
               monitorOpen
                 ? 'border-accent bg-accent text-on-accent font-medium'
                 : (sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0)
@@ -1345,7 +1345,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               onClick={() => setGoalFolded((v) => !v)}
               aria-pressed={!goalFolded}
               title={goalFolded ? '展开目标条 (/goal)' : '收起目标条 (/goal)'}
-              className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-body flex items-center gap-1 transition-colors shrink-0 ${
+              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[10.5px] font-body flex items-center gap-1 transition-colors shrink-0 ${
                 !goalFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
               }`}
             >
@@ -1359,7 +1359,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               onClick={() => setTodoFolded((v) => !v)}
               aria-pressed={!todoFolded}
               title={`已批准计划 (${visiblePlanCount}) — 点击切换展开/收起`}
-              className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-body flex items-center gap-1 transition-colors shrink-0 ${
+              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[10.5px] font-body flex items-center gap-1 transition-colors shrink-0 ${
                 !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
               }`}
             >
@@ -1373,7 +1373,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               onClick={() => setTodoFolded((v) => !v)}
               aria-pressed={!todoFolded}
               title={`待办任务 ${todoDone}/${todoTotal} — 点击切换展开/收起`}
-              className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[10.5px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
                 !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
               }`}
             >
@@ -1387,7 +1387,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               onClick={() => setXsFolded((v) => !v)}
               aria-pressed={!xsFolded}
               title={`跨会话待处理消息 (${xsCount}) — 点击一键收起/展开`}
-              className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[10.5px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
                 !xsFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'cg-tone-warn'
               }`}
             >
@@ -1401,7 +1401,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               onClick={() => setQueueFolded((v) => !v)}
               aria-pressed={!queueFolded}
               title={`排队消息 (${visibleQueueCount}) — 点击切换展开/收起`}
-              className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[10.5px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
                 !queueFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
               }`}
             >
@@ -1415,7 +1415,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               onClick={() => setPermFolded((v) => !v)}
               aria-pressed={!permFolded}
               title={`待审批权限请求 (${pendingPermCount}) — 点击一键收起/展开`}
-              className={`cgui-atomic-btn h-6 px-2 rounded-md border text-[10.5px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[10.5px] font-mono flex items-center gap-1 transition-colors shrink-0 ${
                 !permFolded ? 'border-amber-500/60 bg-amber-500/15 text-amber-700 font-medium' : 'border-amber-500 bg-amber-500 text-white font-medium animate-pulse'
               }`}
             >
@@ -1507,7 +1507,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 {onBackground && (
                   <button
                     onClick={onBackground}
-                    className="shrink-0 h-8 px-2.5 rounded-md bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center transition-colors text-[11px] font-medium"
+                    className="shrink-0 h-8 px-2.5 rounded-control bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center transition-colors text-[11px] font-medium"
                     title="本回合转入后台继续运行,完成后自动提示;期间可切换到其它会话"
                   >
                     <ArrowDownToLine size={11} />
@@ -1523,7 +1523,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               <button
                 data-cgui="stop-background-btn"
                 onClick={() => onStopBackground(sessionId)}
-                className="shrink-0 h-8 px-2.5 rounded-md bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center gap-1.5 max-md:gap-0 transition-colors text-[11px] font-medium"
+                className="shrink-0 h-8 px-2.5 rounded-control bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center gap-1.5 max-md:gap-0 transition-colors text-[11px] font-medium"
                 title="停止本会话所有后台子代理与 teammate。run_in_background 启动的 Bash 长任务不在范围内，需在进程管理中单独停止。"
               >
                 <Square size={11} className="fill-current" />
@@ -1537,7 +1537,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 data-cgui="stop-btn"
                 onClick={onStop}
                 disabled={stopping}
-                className="shrink-0 h-8 px-3 max-md:px-2.5 rounded-md bg-ink/90 hover:bg-ink text-canvas flex items-center justify-center gap-1.5 max-md:gap-0 transition-colors text-[11px] font-medium disabled:opacity-60 disabled:cursor-default"
+                className="shrink-0 h-8 px-3 max-md:px-2.5 rounded-control bg-ink/90 hover:bg-ink text-canvas flex items-center justify-center gap-1.5 max-md:gap-0 transition-colors text-[11px] font-medium disabled:opacity-60 disabled:cursor-default"
                 title={stopping ? '正在停止' : '停止生成'}
               >
                 {stopping

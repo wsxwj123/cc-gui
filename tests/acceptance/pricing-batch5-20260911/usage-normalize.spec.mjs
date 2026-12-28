@@ -186,7 +186,8 @@ function collectFields(object, pattern, prefix = '') {
 
 /**
  * 读页面上某个口径名的命中率。`label` 指定合同口径名（如「会话累计命中率」）时只认那一处；
- * 不指定则读页面上第一处命中率（顶部「最近API命中率」）。
+ * 不指定则读页面上第一处命中率（〈r324〉起「最近API命中率」与「会话累计命中率」均在上下文徽章弹层内，
+ * 调用前须先 openContextBadge(page)）。
  */
 async function displayedHitRate(page, { label = null } = {}) {
   const text = await allText(page);
@@ -200,13 +201,15 @@ async function displayedHitRate(page, { label = null } = {}) {
 }
 
 /**
- * 打开上下文徽章弹层。产品自己写明口径分布（App.jsx）:「顶部 = 最近API命中率;整轮口径见轮末徽章;
- * 会话累计见用量面板与上下文徽章弹层」——所以会话累计口径在桌面会话视图里要从徽章弹层读。
+ * 打开上下文徽章弹层。〈r324〉起「最近API命中率」与「会话累计命中率」均展示在
+ * `[data-cgui="badge-context"]` 展开后的「会话信息」弹层内。
  */
 async function openContextBadge(page) {
-  const badge = page.locator('[data-cgui=badge-context]').first().getByRole('button').first();
+  const wrap = page.locator('[data-cgui=badge-context]').first();
+  const btn = wrap.getByRole('button').first();
+  const badge = (await btn.count()) ? btn : wrap;
   if (!(await badge.count())) {
-    throw new EnvironmentBlocked('会话视图里没有上下文徽章（[data-cgui=badge-context]），读不到「会话累计命中率」');
+    throw new EnvironmentBlocked('会话视图里没有上下文徽章（[data-cgui=badge-context]），读不到会话命中率');
   }
   await badge.click({ timeout: 5_000 });
   await page.waitForTimeout(600);
@@ -267,7 +270,8 @@ test('PR-33 [R23] Anthropic 混合 TTL：5m/1h 分项保留，命中率分母只
   expect(oneHour.length, `用量输出必须保留 1 小时写量分项，实际: ${JSON.stringify(run.usageTotals)}`).toBeGreaterThan(0);
   expect(fiveMinute.map(field => field.value), '5 分钟写量').toContain(1000);
   expect(oneHour.map(field => field.value), '1 小时写量').toContain(1000);
-  const rated = await displayedHitRate(page);
+  await openContextBadge(page); // 〈r324〉「最近API命中率」迁入上下文徽章弹层顶部，先展开再读
+  const rated = await displayedHitRate(page, { label: '最近API命中率' }) || await displayedHitRate(page);
   expect(rated, '会话视图必须显示带口径名的命中率').toBeTruthy();
   const expected = (8000 / (0 + 8000 + 2000)) * 100; // 80.0
   expect(Math.abs(rated.value - expected), `显示 ${rated.raw}，按 read/(input+read+creation) 应为 80.0%`).toBeLessThanOrEqual(0.2);
@@ -316,8 +320,9 @@ test('PR-37 [R24] 会话累计命中率按加权口径：0/1000 与 9000/9000 �
 
 test('PR-38 [R24] 分母为 0 时命中率显示「—」，不显示 0%/NaN', async ({ page, request }) => {
   await stubTurn(page, request, 'zero');
+  await openContextBadge(page); // 〈r324〉「最近API命中率」迁入上下文徽章弹层顶部，先展开再读
   const text = await allText(page);
-  const rated = await displayedHitRate(page);
+  const rated = await displayedHitRate(page, { label: '最近API命中率' }) || await displayedHitRate(page);
   expect(rated, '零用量会话仍必须有命中率位（分子分母都为 0）').toBeTruthy();
   expect(text, '分母 0 时必须显示 —').toMatch(/命中率[^\n]{0,24}(—|–|--)/);
   expect(text, '不得出现 NaN/Infinity').not.toMatch(/NaN|Infinity/);
@@ -348,7 +353,8 @@ test('PR-41 [R22 错误] 分项总量冲突标 USAGE_INCONSISTENT，保留原始
 test('PR-42 [R24 反向] 缓存未命中不伪造：read=0 时命中率 0%，不按 GUI 推测改写', async ({ page, request }) => {
   const run = await stubTurn(page, request, 'cum_a');
   expect(run.usageTotals.cacheRead, '供应商没说命中就必须是 0').toBe(0);
-  const rated = await displayedHitRate(page);
+  await openContextBadge(page); // 〈r324〉「最近API命中率」迁入上下文徽章弹层顶部，先展开再读
+  const rated = await displayedHitRate(page, { label: '最近API命中率' }) || await displayedHitRate(page);
   expect(rated, '命中率位必须存在').toBeTruthy();
   expect(rated.value, `未命中时应显示 0%，实际 ${rated.raw}`).toBeLessThanOrEqual(0.1);
 });

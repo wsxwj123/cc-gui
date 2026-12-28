@@ -259,7 +259,7 @@ import { attachmentBlockReason, attachmentMetaForPersistence, attachmentSidecarN
 import {
   FolderOpen, MessageSquare, ChevronLeft, ChevronRight, ChevronDown,
   Search, Hash, Layers, BarChart3, ArrowLeft, Plus,
-  RefreshCw, Activity, Settings, Server, GitBranch, GitMerge, FileDiff, Check, Wrench, X,
+  RefreshCw, Activity, Settings, Server, GitBranch, GitMerge, FileDiff, Check, Copy, Wrench, X,
   Sun, Moon, Monitor, Bot, History, Loader2, Shield, FolderTree, Terminal,
   Archive, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
   Menu, SquarePen, Gauge, Cpu, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
@@ -268,6 +268,7 @@ import {
 } from './components/Icon.jsx';
 import { buildFontEntries, groupFonts, detectFonts, platformCandidates, queryLocalFontFamilies } from './utils/systemFonts.js';
 import { copyText } from './utils/clipboard.js';
+import { resolveNativeWindowTheme, createNativeThemeSyncer } from './utils/nativeTheme.js';
 import { OFFICIAL_LOGIN_HINT, notifyOauthMissing } from './utils/officialAuth.js';
 import { lastUserIndex, locateRiskAnchor, RISK_CONTINUE_PROMPT } from './utils/contentRisk.js';
 import { effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback } from './utils/effortCaps.js';
@@ -745,7 +746,7 @@ function ThemeToggle() {
         data-tour="theme-toggle"
         aria-haspopup="dialog"
         aria-expanded={open}
-        className="min-w-7 px-2 py-1 rounded-md text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[11px] font-body"
+        className="min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[11px] font-body"
         title="主题与外观">
         <ToneIcon size={13} className="shrink-0" />
         <span className="ctrl-label whitespace-nowrap">主题</span>
@@ -1308,7 +1309,7 @@ function TopbarWorkspacePicker() {
         aria-haspopup="listbox"
         aria-expanded={open}
         title={selectedProject ? `切换工作区：${formatPath(selectedProject.path)}` : '选择工作区'}
-        className="h-7 px-2 py-1 rounded-md cg-hover text-[11px] font-mono text-ink flex items-center gap-1.5 min-w-0 transition-colors"
+        className="h-7 px-2 rounded-control cg-hover text-[11px] font-mono text-ink flex items-center gap-1.5 min-w-0 transition-colors"
       >
         <FolderOpen size={13} className="text-ink-muted shrink-0" />
         <span className="ctrl-label truncate max-w-[128px]">{label}</span>
@@ -3145,7 +3146,7 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
             {attachmentError}
           </div>
         )}
-        <div className="cgui-home-composer w-full relative rounded-lg border border-canvas-deep/70 bg-canvas-warm/60 transition-colors focus-within:border-accent/45">
+        <div className="cgui-home-composer w-full relative border border-canvas-deep/70 bg-canvas-warm/60 transition-colors focus-within:border-accent/45">
           <input
             ref={homeFileInputRef}
             type="file"
@@ -4063,7 +4064,7 @@ function SessionHeaderMore({ children, forceOpenSignal = 0 }) {
       <button
         onClick={() => setOpen((v) => !v)}
         title="更多会话操作（导出 Markdown / Checkpoint 时间线）"
-        className={`p-1.5 rounded-lg transition-colors ${open ? 'bg-accent-subtle text-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-warm'}`}
+        className={`w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 transition-colors ${open ? 'bg-accent-subtle text-accent' : 'text-ink-muted hover:text-ink cg-hover'}`}
       >
         <MoreHorizontal size={14} />
       </button>
@@ -4165,8 +4166,8 @@ const SessionArtifactsButton = React.memo(function SessionArtifactsButton({
       title={coreCount > 0 ? `会话制品（${coreCount} 项核心制品）` : '打开会话制品抽屉（Artifacts）'}
       aria-label={coreCount > 0 ? `会话制品，共 ${coreCount} 项核心制品` : '会话制品'}
       className={compact
-        ? 'ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm transition-colors shrink-0'
-        : 'inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-body text-ink-muted hover:text-ink hover:bg-canvas-warm transition-colors shrink-0'}
+        ? 'ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'
+        : 'inline-flex items-center gap-1 h-7 px-2 rounded-control text-[11px] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'}
     >
       <Layers size={compact ? 11 : 13} className="shrink-0" />
       <span>制品</span>
@@ -12462,6 +12463,10 @@ ${statsScopeLabel}`;
   // 与徽章分子同源),不能用整轮累加的 result.usage —— 那会把 cache_read 加 N 遍。
   const turnCache = readCacheUsage(effectiveUsage);
   const badgeInfo = {
+    sessionId: selectedSession.sessionId || null,
+    messageCount: historyTotalCount + chatMessages.filter((m) => m.type !== 'btw').length,
+    historyLoadedCount,
+    historyTotalCount,
     headerModel, models, toolCallCount,
     providerHintLabel, providerBaseUrl: currentProvider?.baseUrl || '',
     totalAllTokens, totalCostUsd, cacheRead: totalTokens.cacheRead, cacheHitPct, usageDetailTitle,
@@ -12533,64 +12538,46 @@ ${statsScopeLabel}`;
         toggleSignal={btwToggleSignal}
         onUnreadChange={setBtwUnread}
       />
-      {!mobileChrome && <div className="glass-bar shrink-0 px-6 py-3 relative z-30">
-        {/* Title row wraps when the pane is narrow or font is scaled up so
-            the right-side stats/buttons drop to a second line instead of
-            clipping the title. */}
-        <div className="max-w-[var(--content-max)] mx-auto flex items-center justify-between gap-y-2 flex-wrap">
-          <div className="min-w-0 flex-1">
-            <EditableSessionTitle session={selectedSession} />
-            <div className="flex items-center gap-3 mt-0.5 flex-wrap max-md:hidden">
-              <span className="text-[10px] text-ink-faint font-mono flex items-center gap-1 shrink-0 whitespace-nowrap">
-                <Hash size={10} />{selectedSession.sessionId?.slice(0, 8) || '新会话'}
-              </span>
-              {/* r151l 判官建议 C:显示服务端全量 total(旧服务端/未加载完时回落已加载数),
-                  否则 300 条会话只加载 120 条会写成「120 条消息」。 */}
-              <span data-cgui="message-count"
-                title={historyTotalCount > historyLoadedCount
-                  ? `已加载 ${historyLoadedCount} 条，共 ${historyTotalCount} 条`
-                  : undefined}
-                className="text-[10px] text-ink-faint font-mono shrink-0 whitespace-nowrap">
-                {historyTotalCount + chatMessages.filter((m) => m.type !== 'btw').length} 条消息
-              </span>
-              {/* r98:标题行直接给本轮(最近一次 API 调用)命中率;会话累计仍在徽章弹层。 */}
-              {/* R24 口径名:顶部 = 最近一次 API 调用的「最近API命中率」;整轮口径见轮末徽章,
-                  会话累计见用量面板与上下文徽章弹层。三处名字不得混用。 */}
-              <span className="text-[10px] text-ink font-mono shrink-0 whitespace-nowrap" title="最近API命中率 = 最近一次 API 调用的 cache_read /（cache_read + cache_creation + input）；整轮见轮末徽章，会话累计见用量面板">最近API命中率 {formatHitPctOrDash(turnCache.hitPct, turnCache.total)}</span>
-              {serverUsageTotals?.codes?.length > 0 && (
-                <span className="text-[10px] text-error font-body shrink-0 whitespace-nowrap"
-                  title={`服务端读到的用量字段有问题：${serverUsageTotals.codes.join(' / ')}。原始数字保留在接口响应里，费用一律按未知处理，不按脏数据算钱。`}>
-                  用量字段异常 {serverUsageTotals.codes.join(' / ')}
-                </span>
-              )}
-              {/* P1.2 徽章零态壳:有会话即渲染(不再 contextTokens>0 门控);统计/provider
-                  hint/曾用模型收进弹层(badgeInfo),行内不再重复。 */}
-              <span data-cgui="badge-context" data-tour="ctx-badge" className="inline-flex shrink-0">
-                <ContextBreakdownButton
-                  contextTokens={contextTokens}
-                  contextWindow={contextWindow}
-                  contextPct={contextPct}
-                  fmtTok={fmtTok}
-                  winLabel={winLabel}
-                  sessionId={selectedSession.sessionId}
-                  projectHash={selectedSession.projectHash}
-                  cwd={selectedSession.projectPath}
-                  model={currentModel}
-                  info={badgeInfo}
-                />
-              </span>
-              {/* r30:顶栏原 /goal 徽章退役 —— 常驻条已移到 composer 正上方(GoalBar,
-                  见 ChatInput)。活动告警仍保留行内(收进"点开才见"=告警不可见)。 */}
-              {/* 活动告警:需要用户立即注意,保留行内不进弹层(收进"点开才见"=告警不可见)。 */}
-              {hasPendingInteraction && (
-                <span className="text-[10px] text-violet-600 font-body shrink-0 whitespace-nowrap animate-pulse"
-                  title="存在等待你回应的选择/授权。token 已实时计入;你的答复将在模型下一次调用时计入上下文占用">
-                  等待回应 · 答复后占用刷新
-                </span>
-              )}
+      {!mobileChrome && <div className="glass-bar shrink-0 px-6 py-1.5 relative z-30">
+        {/* r324/P1-2: 会话头压缩为紧凑单行 —— 左侧标题 flex-1 min-w-0 优先让位截断，
+            异常告警行内直显，8 位编号/消息数/最近API命中率统一迁入 ContextBreakdownButton 弹层顶部，
+            右侧按钮组 shrink-0 保证极窄多窗格零裁切。 */}
+        <div className="max-w-[var(--content-max)] mx-auto flex items-center justify-between gap-2 min-w-0">
+          <div className="min-w-0 flex-1 flex items-center gap-2 overflow-hidden">
+            <div className="min-w-0 flex-1">
+              <EditableSessionTitle session={selectedSession} />
             </div>
+            {serverUsageTotals?.codes?.length > 0 && (
+              <span className="text-[10px] text-error font-body min-w-0 truncate max-w-[180px]"
+                title={`服务端读到的用量字段有问题：${serverUsageTotals.codes.join(' / ')}。原始数字保留在接口响应里，费用一律按未知处理，不按脏数据算钱。`}>
+                用量字段异常 {serverUsageTotals.codes.join(' / ')}
+              </span>
+            )}
+            {/* 活动告警:需要用户立即注意,保留行内不进弹层(收进"点开才见"=告警不可见)。 */}
+            {hasPendingInteraction && (
+              <span className="text-[10px] text-violet-600 font-body min-w-0 truncate max-w-[160px] animate-pulse"
+                title="存在等待你回应的选择/授权。token 已实时计入;你的答复将在模型下一次调用时计入上下文占用">
+                等待回应 · 答复后占用刷新
+              </span>
+            )}
           </div>
-          <div className="flex items-center gap-2 min-w-0 flex-wrap justify-end">
+          <div className="flex items-center gap-1 shrink-0">
+            {/* P1.2 徽章零态壳:有会话即渲染(不再 contextTokens>0 门控);8 位编号/消息数/
+                最近API命中率与统计信息统一收进弹层(badgeInfo)。 */}
+            <span data-cgui="badge-context" data-tour="ctx-badge" className="inline-flex shrink-0">
+              <ContextBreakdownButton
+                contextTokens={contextTokens}
+                contextWindow={contextWindow}
+                contextPct={contextPct}
+                fmtTok={fmtTok}
+                winLabel={winLabel}
+                sessionId={selectedSession.sessionId}
+                projectHash={selectedSession.projectHash}
+                cwd={selectedSession.projectPath}
+                model={currentModel}
+                info={badgeInfo}
+              />
+            </span>
             {/* R13 关窗格:单窗格没有分屏头(那条 ✕ 只在多窗格时渲染),于是"关闭此窗格"
                 无处可点。语义与分屏头那只完全一致:只移出本窗格的显示,不结束会话、不杀进程
                 (后台照跑,回复照落历史,可随时从左侧列表再打开)。多窗格时由分屏头负责,
@@ -12600,7 +12587,7 @@ ${statsScopeLabel}`;
                 data-testid="pane-close"
                 onClick={() => { closePaneGuarded(tabIndex); }}
                 title="关闭此窗格（不结束会话 / 不杀进程）"
-                className="p-1.5 rounded-lg transition-colors text-ink-muted hover:text-ink hover:bg-canvas-warm"
+                className="w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 transition-colors text-ink-muted hover:text-ink cg-hover"
               >
                 <X size={14} />
               </button>
@@ -13564,6 +13551,8 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
   const [exactUnavailable, setExactUnavailable] = useState(false);
   const [justDone, setJustDone] = useState(false); // 刷新按钮:完成打勾闪一下
   const justDoneTimer = useRef(0);
+  const [copiedHash, setCopiedHash] = useState(false);
+  const hashCopyTimerRef = useRef(0);
   const [showMcp, setShowMcp] = useState(false);
   const wrapRef = useRef(null);
   const menuRef = useRef(null);
@@ -13612,7 +13601,42 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canonicalKey, contextCacheRevision]);
 
-  useEffect(() => () => { cancelRequest(); clearTimeout(justDoneTimer.current); }, [cancelRequest]);
+  const effectiveSessionId = info?.sessionId || sessionId || null;
+  const mountedRef = useRef(true);
+  const activeSidRef = useRef(effectiveSessionId);
+  activeSidRef.current = effectiveSessionId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelRequest();
+      clearTimeout(justDoneTimer.current);
+      clearTimeout(hashCopyTimerRef.current);
+    };
+  }, [cancelRequest]);
+
+  useEffect(() => {
+    setCopiedHash(false);
+    clearTimeout(hashCopyTimerRef.current);
+  }, [effectiveSessionId]);
+
+  const handleCopySessionId = async (e) => {
+    e.stopPropagation();
+    const targetSid = effectiveSessionId;
+    if (!targetSid) return;
+    try {
+      const ok = await copyText(targetSid);
+      if (!ok || !mountedRef.current || activeSidRef.current !== targetSid) return;
+      clearTimeout(hashCopyTimerRef.current);
+      setCopiedHash(true);
+      hashCopyTimerRef.current = setTimeout(() => {
+        if (mountedRef.current) setCopiedHash(false);
+      }, 1500);
+    } catch {
+      // 复制失败不置勾选、不关弹层、不抛未捕获异常
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -13759,9 +13783,41 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
         </button>
       </div>
 
-      {/* P1.2:会话头收纳区 —— 模型/曾用/provider hint/工具调用/token/费用/缓存统计。 */}
+      {/* P1.2/r324:会话头收纳区 —— 会话编号(含复制)/消息数/模型/曾用/provider hint/工具调用/token/费用/缓存统计/最近API命中率。 */}
       {info && (
         <div className="px-3 py-2 border-b border-black/5 space-y-1.5">
+          <div className="flex items-center gap-2 text-[11px] font-body">
+            <span className="text-ink-faint w-14 shrink-0">会话编号</span>
+            <span className="font-mono text-ink-muted inline-flex items-center gap-1 min-w-0">
+              <Hash size={10} className="shrink-0" />
+              <span className="truncate">{(info.sessionId || sessionId)?.slice(0, 8) || '新会话'}</span>
+            </span>
+            {(info.sessionId || sessionId) && (
+              <button
+                type="button"
+                onClick={handleCopySessionId}
+                title={copiedHash ? '已复制完整会话编号' : '复制完整会话编号'}
+                aria-label={copiedHash ? '已复制完整会话编号' : '复制完整会话编号'}
+                className="ml-auto p-1 rounded-control text-ink-faint hover:text-ink cg-hover transition-colors inline-flex items-center justify-center shrink-0"
+              >
+                {copiedHash ? <Check size={11} className="text-success" /> : <Copy size={11} />}
+              </button>
+            )}
+          </div>
+          {typeof info.messageCount === 'number' && (
+            <div className="flex items-center gap-2 text-[11px] font-body">
+              <span className="text-ink-faint w-14 shrink-0">消息数</span>
+              <span
+                data-cgui="message-count"
+                title={info.historyTotalCount > info.historyLoadedCount
+                  ? `已加载 ${info.historyLoadedCount} 条，共 ${info.historyTotalCount} 条`
+                  : undefined}
+                className="font-mono text-ink-muted"
+              >
+                {info.messageCount} 条消息
+              </span>
+            </div>
+          )}
           {info.headerModel && (
             <div className="flex items-center gap-2 text-[11px] font-body">
               <span className="text-ink-faint w-14 shrink-0">模型</span>
@@ -13831,19 +13887,19 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
               <span className="font-mono text-ink-muted">{info.cacheRead.toLocaleString()} · 会话累计命中率 {formatHitPctOrDash(info.cacheHitPct || 0, info.sessionCacheTotal || 0)}</span>
             </div>
           )}
-          {/* r89:本轮命中率 —— 单次 API 调用口径(与上方"当前占用"同一条 usage),
-              与上一行的会话累计口径并列,便于判断刚改的配置有没有把前缀打穿。 */}
-          {info.turnCacheTotal > 0 && (
-            <div className="flex items-center gap-2 text-[11px] font-body"
-              title={`本轮缓存命中率 = 本次 API 调用的 cache_read /（cache_read + cache_creation + input）
+          {/* r89/r324:本轮命中率 —— 单次 API 调用口径(与上方"当前占用"同一条 usage),
+              与上一行的会话累计口径并列；无历史调用时仍保留展示「—」确保信息零丢失。 */}
+          <div className="flex items-center gap-2 text-[11px] font-body"
+            title={`本轮缓存命中率 = 本次 API 调用的 cache_read /（cache_read + cache_creation + input）
 本次命中 ${(info.turnCacheRead || 0).toLocaleString()} / 提示侧合计 ${(info.turnCacheTotal || 0).toLocaleString()}
 单次调用的 ctxUsage 缺失时回退到整轮累加口径，该轮数值会偏低
 会话累计未命中（按未命中价计费）${(info.sessionCacheMiss || 0).toLocaleString()}`}>
-              <span className="text-ink-faint w-14 shrink-0">最近API命中率</span>
-              <span className="font-mono text-ink-muted">{formatHitPctOrDash(info.turnCacheHitPct || 0, info.turnCacheTotal || 0)}</span>
+            <span className="text-ink-faint w-14 shrink-0">最近API命中率</span>
+            <span className="font-mono text-ink-muted">{formatHitPctOrDash(info.turnCacheHitPct || 0, info.turnCacheTotal || 0)}</span>
+            {info.turnCacheTotal > 0 && (
               <span className="text-ink-ghost">· 累计未命中 {(info.sessionCacheMiss || 0).toLocaleString()}</span>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       )}
 
@@ -13937,7 +13993,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
     <span ref={wrapRef} className="inline-flex shrink-0">
       <button
         onClick={toggle}
-        className={`text-[10px] font-mono whitespace-nowrap px-1.5 py-px rounded transition-colors cursor-pointer inline-flex items-center gap-1 ${tone}`}
+        className={`md:h-7 max-md:py-0.5 text-[10px] font-mono whitespace-nowrap px-2 rounded-control transition-colors cursor-pointer inline-flex items-center gap-1 ${tone}`}
         title={(contextPct > 100
           ? `当前模型上下文窗口为 ${winLabel}，该会话已使用约 ${fmtTok(contextTokens)} —— 下一条消息发送将超出窗口，可能触发压缩或被上游拒绝。可切换更大窗口的模型，或手动 /compact 压缩。\n`
           : '') + (info?.bareAliasWindowUnknown
@@ -16910,12 +16966,33 @@ export default function App() {
   // the `data-cgui-theme="<name>"` attribute on <html>, picked up by the
   // theme blocks in index.css.
   const cguiTheme = useStore((s) => s.cguiTheme);
+  const themeTone = useStore((s) => s.themeTone);
+  const extraThemeFamilies = useStore((s) => s.extraThemeFamilies);
+  const nativeThemeSyncerRef = useRef(null);
   useEffect(() => {
     try {
       if (cguiTheme) document.documentElement.setAttribute('data-cgui-theme', cguiTheme);
       else document.documentElement.removeAttribute('data-cgui-theme');
     } catch {}
   }, [cguiTheme]);
+
+  // r324/P2-1: 前端深浅与命名主题切换同步原生 Tauri 窗口外观（Windows 标题栏 / macOS 外观），
+  // 走串行合并同步器防止快切并发乱序覆盖；双态家族 auto 严格返回 null 交还系统跟随；纯浏览器静默跳过。
+  useEffect(() => {
+    if (!isTauri()) return;
+    if (!nativeThemeSyncerRef.current) {
+      nativeThemeSyncerRef.current = createNativeThemeSyncer({
+        applyTheme: async (theme) => {
+          const { getCurrentWindow } = await import('@tauri-apps/api/window');
+          await getCurrentWindow().setTheme(theme);
+        },
+        onError: (err) => console.warn('[native-theme] setTheme failed', err),
+      });
+    }
+    const allFams = [...THEME_FAMILIES, ...(Array.isArray(extraThemeFamilies) ? extraThemeFamilies : [])];
+    const next = resolveNativeWindowTheme(themeTone, cguiTheme, allFams);
+    void nativeThemeSyncerRef.current.sync(next);
+  }, [themeTone, cguiTheme, extraThemeFamilies]);
 
   // Resync remote-control locks on mount. The `remoteControlled` map lives in
   // memory only, so a refresh would clear the composer lock while the server's
@@ -17025,8 +17102,9 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // r275: macOS Tauri Overlay 标题栏原生全屏态感知（仅非全屏 macOS 桌面应用挂 data-cgui-mac-overlay="1"，
-  // 进入原生全屏红黄绿灯隐藏时自动摘除、退出全屏恢复；Windows 与浏览器不受影响）。
+  // r275/r324: macOS Tauri Overlay 标题栏原生全屏态感知（仅非全屏 macOS 桌面应用挂 data-cgui-mac-overlay="1"，
+  // 进入原生全屏红黄绿灯隐藏时自动摘除、退出全屏恢复；同时持续挂 data-cgui-mac-shell="1" 维持 44pt 视觉顶栏高度，
+  // 确保全屏进出零高度跳变；Windows 与浏览器不受影响）。
   useEffect(() => {
     const html = document.documentElement;
     const isMacTauri = isTauri()
@@ -17034,12 +17112,14 @@ export default function App() {
       && /Mac/i.test(navigator.platform || navigator.userAgent || '');
     if (!isMacTauri) {
       html.removeAttribute('data-cgui-mac-overlay');
+      html.removeAttribute('data-cgui-mac-shell');
       return undefined;
     }
 
     let cancelled = false;
     let unlisten = null;
     // 首帧先按非全屏预置，避免原生红黄绿灯与顶栏按钮重叠闪烁
+    html.setAttribute('data-cgui-mac-shell', '1');
     html.setAttribute('data-cgui-mac-overlay', '1');
 
     const applyFullscreenState = (fs) => {
@@ -17083,6 +17163,7 @@ export default function App() {
       }
       if (syncFullscreen) window.removeEventListener('resize', syncFullscreen);
       html.removeAttribute('data-cgui-mac-overlay');
+      html.removeAttribute('data-cgui-mac-shell');
     };
   }, []);
 
@@ -17148,7 +17229,9 @@ export default function App() {
 
     const syncDisplaced = () => {
       const bar = document.querySelector('[data-cgui="topbar"]');
-      if (html.getAttribute('data-cgui-mac-overlay') !== '1') {
+      const macChromeActive = html.getAttribute('data-cgui-mac-overlay') === '1'
+        || html.getAttribute('data-cgui-mac-shell') === '1';
+      if (!macChromeActive) {
         teardownOverlayObservers();
         if (bar) bar.removeAttribute('data-cgui-topbar-displaced');
         return;
@@ -17179,7 +17262,7 @@ export default function App() {
       ? new MutationObserver(schedule)
       : null;
     if (mo) {
-      mo.observe(html, { attributes: true, attributeFilter: ['data-cgui-mac-overlay', 'data-cgui-skin', 'style'] });
+      mo.observe(html, { attributes: true, attributeFilter: ['data-cgui-mac-overlay', 'data-cgui-mac-shell', 'data-cgui-skin', 'style'] });
     }
     return () => {
       if (raf1) cancelAnimationFrame(raf1);
@@ -17325,7 +17408,7 @@ export default function App() {
             data-testid="sidebar-toggle"
             onClick={toggleSidebar}
             aria-pressed={!sidebarCollapsed}
-            className={`w-7 h-7 rounded-md transition-colors inline-flex items-center justify-center shrink-0 ${
+            className={`w-7 h-7 rounded-control transition-colors inline-flex items-center justify-center shrink-0 ${
               !sidebarCollapsed ? 'text-ink cg-hover' : 'text-ink-muted hover:text-ink cg-hover'
             }`}
             title={sidebarCollapsed ? '展开左侧栏' : '收起左侧栏'}
@@ -17338,7 +17421,7 @@ export default function App() {
             data-tour="topbar-new-session"
             data-testid="topbar-new-session"
             onClick={startDesktopNewChat}
-            className="w-7 h-7 rounded-md transition-colors inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover"
+            className="w-7 h-7 rounded-control transition-colors inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover"
             title="新建会话"
             aria-label="新建会话"
           >
@@ -17378,7 +17461,7 @@ export default function App() {
               onClick={() => { setTourModal(true); setTourOpen(true); }}
               title="使用指引 — 逐个介绍界面功能"
               aria-label="使用指引"
-              className="cgui-atomic-btn min-w-7 h-7 px-2 py-1 rounded-md text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[11px] font-body shrink-0"
+              className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[11px] font-body shrink-0"
             >
               <HelpCircle size={13} className="shrink-0" />
               <span className="ctrl-label whitespace-nowrap">指引</span>

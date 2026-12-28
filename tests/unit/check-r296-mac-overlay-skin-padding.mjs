@@ -16,6 +16,6 @@ assert.match(
   'CSS 应在非 displaced 态才对 macOS overlay 顶栏加 78px 左安全区',
 );
 assert.ok(app.includes('data-cgui-topbar-displaced'), 'App.jsx 应自动感知顶栏被自定义皮肤下推并标记 data-cgui-topbar-displaced');
-assert.match(app, /attributeFilter:\s*\['data-cgui-mac-overlay',\s*'data-cgui-skin',\s*'style'\]/, '应监听皮肤与 overlay 切换实时同步');
+assert.match(app, /attributeFilter:\s*\['data-cgui-mac-overlay',\s*(?:'data-cgui-mac-shell',\s*)?'data-cgui-skin',\s*'style'\]/, '应监听皮肤与 overlay/shell 切换实时同步');
 
 console.log('check-r296-mac-overlay-skin-padding: all passed');

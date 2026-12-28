@@ -547,9 +547,17 @@ test('PA-519 轮末与顶部命中率口径名一字未变，轮末数字仍等�
   // R43 起轮末行把 `缓存命中/缓存写入/整轮命中率` 收进了行容器 title → 这三条改读
   // 「窗格可见文本 ∪ 悬停提示」；`输入/输出` 按合同仍留在行内，照旧只读可见文本。
   const paneHay = await paneTextAndTitles(page);
+  // 〈r324〉「最近API命中率」从会话标题栏迁入上下文徽章 [data-cgui="badge-context"] 弹层顶部，
+  // 读法改为先展开该弹层再核对口径名；断言判据一字未改。
+  const ctxBadge = page.locator('[data-cgui="badge-context"]').first();
+  if (await ctxBadge.count()) {
+    const ctxBtn = ctxBadge.getByRole('button').first();
+    await ((await ctxBtn.count()) ? ctxBtn : ctxBadge).click({ timeout: 5_000 });
+    await page.waitForTimeout(300);
+  }
   const pageText = await page.locator('body').innerText();
   expect(paneHay, '轮末命中率口径名不得改').toContain('整轮命中率');
-  expect(pageText, '顶部命中率口径名不得改').toContain('最近API命中率');
+  expect(pageText, '会话信息命中率口径名不得改').toContain('最近API命中率');
   expect(paneText, `轮末必须仍按主回合 usage 显示「输入 ${number(u.input_tokens)}」`).toContain(`输入 ${number(u.input_tokens)}`);
   expect(paneText, `轮末必须仍按主回合 usage 显示「输出 ${number(u.output_tokens)}」`).toContain(`输出 ${number(u.output_tokens)}`);
   expect(paneHay, '轮末必须仍按主回合 usage 显示缓存命中').toContain(`缓存命中 ${number(u.cache_read_input_tokens)}`);

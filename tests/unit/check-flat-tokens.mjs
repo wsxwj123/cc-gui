@@ -17,6 +17,7 @@ const css = readFileSync(new URL('../../client/src/index.css', import.meta.url),
   assert.match(theme, /--radius-2xl: 8px/, 't1: 大档圆角收到 8px');
   assert.match(theme, /--radius-panel: 8px/, 't1: 面板圆角 token(6-8px 档)');
   assert.match(theme, /--radius-control: 6px/, 't1: 控件圆角 token');
+  assert.match(theme, /--radius-popover: 12px/, 't1: 浮层与桌面主输入区圆角 token');
   // 阴影 token 必须在 @theme 之外(TW v4 会把 @theme 阴影值烘死进工具类,
   // 运行时主题覆写失效——实测);扁平值 = 0 0 #0000(组合链列表安全的"无影")
   const themeOnly = css.slice(css.indexOf('@theme {'), css.indexOf('}', css.indexOf('--radius-control')));
@@ -63,6 +64,8 @@ const css = readFileSync(new URL('../../client/src/index.css', import.meta.url),
   assert.match(block, /:root\[data-cgui-theme="glass-classic-dark"\]/, 't3: 深色变体同块(深浅两态都恢复)');
   assert.match(block, /--radius-2xl: 12px/, 't3: 圆角恢复现值');
   assert.match(block, /--radius-panel: 12px/, 't3: 面板圆角恢复');
+  assert.match(block, /--radius-control: 10px/, 't3: 控件圆角恢复');
+  assert.match(block, /--radius-popover: 12px/, 't3: 浮层圆角映射保留');
   assert.match(block, /--backdrop-glass: blur\(18px\)/, 't3: 磨砂恢复 18px');
   assert.match(block, /--backdrop-soft: blur\(4px\)/, 't3: 轻磨砂恢复 4px');
   assert.match(block, /--glass-underlay: transparent/, 't3: 透底恢复');

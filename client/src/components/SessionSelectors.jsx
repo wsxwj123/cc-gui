@@ -323,10 +323,10 @@ export function RemoteControlButton({ session, stacked }) {
       className={`border border-transparent transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
         stacked
           ? 'px-1.5 py-1 rounded-lg flex flex-col items-center gap-0.5'
-          : 'min-w-7 px-2 py-1 rounded-md flex items-center justify-center gap-1 text-[11px] font-body'
+          : 'min-w-7 md:h-7 max-md:min-h-7 max-md:py-1 px-2 rounded-control flex items-center justify-center gap-1 text-[11px] font-body'
       } ${active
         ? 'bg-success/15 text-success'
-        : stacked ? 'text-ink-muted hover:text-ink cg-hover' : 'hover:bg-canvas-deep text-ink-muted'}`}
+        : 'text-ink-muted hover:text-ink cg-hover'}`}
     >
       {busy
         ? <Loader2 size={stacked ? 15 : 13} className="shrink-0 animate-spin" />
@@ -775,7 +775,7 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
   return (
     <div ref={wrapRef} className="relative" data-cgui="provider-selector" data-tour={tourAnchor ? 'provider-selector' : undefined}>
       <button onClick={() => setOpen(!open)}
-        className="flex items-center gap-1 px-2 py-1 rounded-md hover:bg-canvas-deep transition-colors"
+        className="flex items-center gap-1 md:h-7 max-md:min-h-7 max-md:py-1 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors"
         title={`Provider: ${label} — 点击切换;增删改/测试在弹层底部「管理 Provider」`}>
         <Server size={12} className="text-ink-muted shrink-0" />
         {!hideLabel && <span className="ctrl-label text-[11px] font-body text-ink-muted whitespace-nowrap max-w-[96px] truncate">{label}</span>}
@@ -925,8 +925,8 @@ export function ModelSelector({ compact = false, permKey = null, tourAnchor = fa
         if (next && !_modelCatalogState.loaded) loadModelCatalog(false);
       }}
         className={isComposer
-          ? 'flex items-center gap-1 px-2 py-1 rounded-md cg-hover transition-colors min-w-0 max-w-full overflow-hidden'
-          : `flex items-center gap-1 px-2 py-1 rounded-md hover:bg-canvas-deep transition-colors overflow-hidden ${compact ? '' : 'px-2.5'}`}
+          ? 'flex items-center gap-1 md:h-7 px-2 max-md:py-1 rounded-control cg-hover transition-colors min-w-0 max-w-full overflow-hidden'
+          : `flex items-center gap-1 md:h-7 max-md:py-1 rounded-control cg-hover transition-colors overflow-hidden ${compact ? 'px-2' : 'px-2.5'}`}
         title={`模型: ${currentModel}${providerHint !== 'anthropic' ? `（provider: ${provider || providerHint}）` : ''}`}>
         <Cpu size={12} className="text-ink-muted shrink-0" />
         {isComposer ? (

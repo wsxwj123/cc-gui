@@ -164,14 +164,31 @@ test('PR-25 [R20] 「刷新价格」逐家列出成功/partial/失败，不给�
   expect(new Set(presetIds).size, `同一家不得列两行（实际: ${presetIds.join(',')}）`).toBe(rows.length);
 });
 
-test('PR-26 [R24] 会话视图命中率口径：顶部与轮末使用合同名称', async ({ page }) => {
+/**
+ * 〈r324〉「最近API命中率」从会话标题栏迁入上下文徽章 [data-cgui="badge-context"] 展开后的「会话信息」弹层顶部；
+ * 读法改为先点击展开该弹层，原有口径名与数值复算断言一字未改。
+ */
+async function openContextBadge(page) {
+  const wrap = page.locator('[data-cgui="badge-context"]').first();
+  const btn = wrap.getByRole('button').first();
+  const target = (await btn.count()) ? btn : wrap;
+  if (!(await target.count())) {
+    throw new EnvironmentBlocked('会话视图里没有上下文徽章（[data-cgui="badge-context"]），读不到「最近API命中率」');
+  }
+  await target.click({ timeout: 5_000 });
+  await page.waitForTimeout(400);
+}
+
+test('PR-26 [R24] 会话视图命中率口径：会话信息弹层与轮末使用合同名称', async ({ page }) => {
   requireModel();
   await openFixtureSession(page, sessionFlow);
-  const header = await page.locator('[data-cgui=topbar]').first().innerText().catch(() => '');
+  // 〈r324〉「最近API命中率」已从会话头迁入 [data-cgui="badge-context"] 弹层顶部，先展开再读。
+  await openContextBadge(page);
+  const visibleText = await allText(page);
   // 轮末那处的口径名 R43 起进了行容器的悬停提示(title) → 读法=整页可见文本 ∪ 悬停提示。
   const body = await allTextAndTitles(page);
-  const topLabel = /(最近API命中率|整轮命中率|本轮命中)/.exec(header)?.[0] ?? null;
-  expect(topLabel, `顶部徽章必须以「最近API命中率」或「整轮命中率」命名，实际顶部文本: ${header.slice(0, 120)}`)
+  const topLabel = /(最近API命中率|整轮命中率|本轮命中)/.exec(visibleText)?.[0] ?? null;
+  expect(topLabel, `会话信息弹层必须以「最近API命中率」或「整轮命中率」命名，实际文本片段: ${visibleText.slice(0, 160)}`)
     .toMatch(/最近API命中率|整轮命中率/);
   expect(body, '轮末必须标「整轮命中率」').toContain('整轮命中率');
 });
@@ -188,6 +205,8 @@ test('PR-27 [R24] 命中率必须等于 usage 可复算值，不凭 GUI 推测',
   const expected = (cacheRead / denominator) * 100;
 
   await openFixtureSession(page, sessionFlow);
+  // 〈r324〉先展开上下文徽章弹层再读取可见命中率口径与数值。
+  await openContextBadge(page);
   const text = await allText(page);
   const labelMatch = /(最近API命中率|整轮命中率|会话累计命中率)[^\d%]{0,24}(\d+(?:\.\d+)?\s*%)/.exec(text);
   expect(labelMatch, `会话视图必须显示带口径名的命中率，实际文本片段: ${text.slice(0, 200).replace(/\n/g, ' | ')}`).toBeTruthy();
@@ -215,6 +234,8 @@ test('PR-43 [R22/R24 反向] 命中率不得超 100%：cache_read 不得被重�
   const { input = 0, cacheRead = 0, cacheCreation = 0 } = totals.usageTotals ?? {};
   expect(cacheRead, '读缓存量不得超过全部输入（重复计入会立刻暴露）').toBeLessThanOrEqual(input + cacheRead + cacheCreation);
   await openFixtureSession(page, sessionFlow);
+  // 〈r324〉先展开上下文徽章弹层，确保能读到弹层内的命中率数值，避免未展开时漏检。
+  await openContextBadge(page);
   const text = await allText(page);
   const rates = [...text.matchAll(/命中率[^\d%]{0,24}(\d+(?:\.\d+)?)\s*%/g)].map(match => Number(match[1]));
   for (const value of rates) {

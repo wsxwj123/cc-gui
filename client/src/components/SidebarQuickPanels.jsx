@@ -217,7 +217,7 @@ export function SidebarQuickPanelsExpanded({
           aria-haspopup="dialog"
           aria-expanded={moreOpen}
           title={hiddenStatus ? `更多功能面板（${hiddenStatus.title}）` : '查看与自定义更多功能面板'}
-          className={`relative h-6 px-1.5 rounded-md text-[11px] font-body inline-flex items-center gap-0.5 transition-colors shrink-0 ${
+          className={`relative h-7 px-1.5 rounded-control text-[11px] font-body inline-flex items-center gap-0.5 transition-colors shrink-0 ${
             moreOpen
               ? 'bg-accent-subtle text-accent'
               : 'text-ink-muted hover:text-ink cg-hover'
@@ -254,7 +254,7 @@ export function SidebarQuickPanelsExpanded({
                 aria-pressed={active}
                 aria-label={meta.shortLabel}
                 title={panelTooltip(id, isMac, statusInfo)}
-                className={`cgui-quick-tile relative h-[50px] px-1 rounded-md flex flex-col items-center justify-center gap-1 min-w-0 font-body${
+                className={`cgui-quick-tile relative h-[50px] px-1 rounded-panel flex flex-col items-center justify-center gap-1 min-w-0 font-body${
                   active ? ' is-active' : ''
                 }`}
               >
@@ -425,7 +425,7 @@ export function SidebarFooter({
         aria-pressed={active}
         aria-label="设置"
         title={`设置${settingsShortcut ? ` (${settingsShortcut})` : ''}`}
-        className={`relative h-7 px-2 rounded-md transition-colors inline-flex items-center gap-1.5 text-[11.5px] font-body shrink-0 ${
+        className={`relative h-7 px-2 rounded-control transition-colors inline-flex items-center gap-1.5 text-[11.5px] font-body shrink-0 ${
           active
             ? 'bg-accent-subtle text-accent font-medium'
             : 'text-ink-muted hover:text-ink cg-hover'
