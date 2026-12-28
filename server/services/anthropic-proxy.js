@@ -354,7 +354,7 @@ export function normalizeMessagesForCompat(body) {
 
 // r328b: 收到严格验签 Anthropic 中转返回 HTTP 400 思考签名错误时，剥离历史全部 thinking 块、
 // 剔除变空消息并合并因此产生的相邻同角色消息，用于同 Key 原地单次重试。
-const THINKING_SIGNATURE_400_RE = /invalid signature in thinking|thinking.*signature|signature.*required/i;
+const THINKING_SIGNATURE_400_RE = /invalid signature in thinking|thinking[^.\n]{0,80}signature|signature[^.\n]{0,80}required/i;
 
 export function stripAllThinkingFromAnthropicBody(body) {
   let parsed;
@@ -686,7 +686,7 @@ async function handle(req, clientRes) {
         && !thinkingStrippedRetry
         && totalAttempts < MAX_TOTAL_UPSTREAM_ATTEMPTS
         && (failoverTried === 0 || (FAILOVER_BUDGET_MS - (Date.now() - startedAt)) > 1000)
-        && THINKING_SIGNATURE_400_RE.test(`${reason.message}\n${errText}`)
+        && THINKING_SIGNATURE_400_RE.test(`${reason.message}\n${errText}`.slice(0, 4096))
       ) {
         const stripped = stripAllThinkingFromAnthropicBody(currentBody);
         if (stripped.changed && !stripped.empty) {

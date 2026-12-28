@@ -4,7 +4,7 @@
 
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { readFile, stat } from 'node:fs/promises';
+import { lstat, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ApiKeyPool } from '../utils/api-key-pool.js';
@@ -36,6 +36,7 @@ import {
   MAX_REQUEST_BODY_BYTES,
   MAX_SIG_STORE_DISK_BYTES,
   MAX_SIG_STORE_WRITE_BYTES,
+  measureAndCheckInlineData,
   ThoughtSignatureStore,
   anthropicToGeminiRequest,
   updateGeminiUsageAccumulator,
@@ -79,6 +80,7 @@ const MAX_TOTAL_UPSTREAM_ATTEMPTS = 6;
 const MAX_DISTINCT_KEYS_PER_REQ = 5;
 const FAILOVER_BUDGET_MS = 30_000;
 const STREAM_LINE_MAX_UNITS = 4 * 1024 * 1024;
+const EVENT_DATA_MAX_UNITS = 4 * 1024 * 1024;
 const OK_BODY_MAX_BYTES = 16 * 1024 * 1024;
 
 const AUTH_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -217,17 +219,37 @@ async function ensureSigStoreLoaded() {
   if (sigLoadPromise) return sigLoadPromise;
   const p = (async () => {
     const filePath = getSigStorePath();
+    let fh = null;
     try {
-      const st = await stat(filePath);
-      if (!st.isFile() || st.size > MAX_SIG_STORE_DISK_BYTES) {
+      const lst = await lstat(filePath);
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_SIG_STORE_DISK_BYTES) {
         sigStore.clear();
       } else {
-        const raw = await readFile(filePath, 'utf8');
-        const parsed = JSON.parse(raw);
-        sigStore.loadFromObject(parsed);
+        fh = await open(filePath, 'r');
+        const st = await fh.stat();
+        if (!st.isFile() || st.size > MAX_SIG_STORE_DISK_BYTES) {
+          sigStore.clear();
+        } else {
+          const cap = Math.min(st.size + 1, MAX_SIG_STORE_DISK_BYTES + 1);
+          const buf = Buffer.alloc(cap);
+          let totalRead = 0;
+          while (totalRead < cap) {
+            const { bytesRead } = await fh.read(buf, totalRead, cap - totalRead, totalRead);
+            if (bytesRead <= 0) break;
+            totalRead += bytesRead;
+          }
+          if (totalRead > MAX_SIG_STORE_DISK_BYTES) {
+            sigStore.clear();
+          } else {
+            const parsed = JSON.parse(buf.subarray(0, totalRead).toString('utf8'));
+            sigStore.loadFromObject(parsed);
+          }
+        }
       }
     } catch {
       sigStore.clear();
+    } finally {
+      try { await fh?.close(); } catch {}
     }
     sigLoadedForHome = curHome;
     return sigStore;
@@ -808,21 +830,58 @@ function readBodyCapped(req, maxBytes = MAX_REQUEST_BODY_BYTES) {
     const chunks = [];
     let total = 0;
     let settled = false;
-    const finish = (val) => { if (!settled) { settled = true; resolve(val); } };
-    const fail = (err) => { if (!settled) { settled = true; reject(err); } };
-    req.on('data', (chunk) => {
+    const cleanup = () => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      req.removeListener('aborted', onAbort);
+      req.removeListener('close', onClose);
+      chunks.length = 0;
+    };
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const onData = (chunk) => {
       if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       total += buf.length;
       if (total > maxBytes) {
-        finish({ tooLarge: true, buf: null });
+        cleanup();
         try { req.pause(); } catch {}
+        finish({ tooLarge: true, aborted: false, buf: null });
         return;
       }
       chunks.push(buf);
-    });
-    req.on('end', () => finish({ tooLarge: false, buf: Buffer.concat(chunks) }));
-    req.on('error', fail);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      const buf = Buffer.concat(chunks);
+      cleanup();
+      finish({ tooLarge: false, aborted: false, buf });
+    };
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      cleanup();
+      finish({ tooLarge: false, aborted: true, buf: null });
+    };
+    const onClose = () => {
+      if (settled || req.complete) return;
+      cleanup();
+      finish({ tooLarge: false, aborted: true, buf: null });
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAbort);
+    req.on('close', onClose);
   });
 }
 
@@ -868,12 +927,18 @@ function sendBadRequest(res, message, secrets) {
 }
 
 function sendTooLarge(res, message, secrets) {
+  try {
+    res.once('finish', () => {
+      try { res.socket?.destroy(); } catch {}
+    });
+  } catch {}
   sendUpstreamError(res, {
     status: 413,
     type: 'request_too_large',
     message,
     noRetry: true,
     secrets,
+    headers: { Connection: 'close' },
   });
 }
 
@@ -903,6 +968,7 @@ async function respondGeminiStream({
   let parseFails = 0;
   let unrecUnits = 0;
   let aborted = false;
+  let limitError = null;
   let preStreamError = null;
   let safetyErr = null;
   let toolErr = null;
@@ -1034,12 +1100,18 @@ async function respondGeminiStream({
       parsed = JSON.parse(rawData);
     } catch {
       parseFails += 1;
-      if (parseFails >= PARSE_FAIL_MAX) aborted = true;
+      if (parseFails >= PARSE_FAIL_MAX) {
+        limitError = '上游 SSE JSON 解析失败次数超限';
+        aborted = true;
+      }
       return;
     }
     if (!parsed || typeof parsed !== 'object') {
       unrecUnits += rawData.length;
-      if (unrecUnits >= UNREC_MAX_UNITS) aborted = true;
+      if (unrecUnits >= UNREC_MAX_UNITS) {
+        limitError = '上游 SSE 无法识别数据超限';
+        aborted = true;
+      }
       return;
     }
 
@@ -1146,12 +1218,20 @@ async function respondGeminiStream({
   const decoder = new TextDecoder('utf-8');
   let lineBuf = '';
   let dataLines = [];
+  let eventDataUnits = 0;
   let sawTrailingCr = false;
+
+  const clearSseBuffers = () => {
+    lineBuf = '';
+    dataLines.length = 0;
+    eventDataUnits = 0;
+  };
 
   const dispatchEvent = () => {
     if (dataLines.length === 0) return;
     const payload = dataLines.join('\n');
     dataLines = [];
+    eventDataUnits = 0;
     handleDataPayload(payload);
   };
 
@@ -1167,12 +1247,23 @@ async function respondGeminiStream({
     let val = colonIdx === -1 ? '' : line.slice(colonIdx + 1);
     if (val.startsWith(' ')) val = val.slice(1);
     if (field === 'data') {
+      eventDataUnits += val.length + (dataLines.length > 0 ? 1 : 0);
+      if (eventDataUnits > EVENT_DATA_MAX_UNITS) {
+        clearSseBuffers();
+        limitError = '上游单个 SSE 事件超过 4 MiB 上限';
+        aborted = true;
+        return;
+      }
       dataLines.push(val);
     } else if (field === 'event' || field === 'id' || field === 'retry') {
       // 忽略
     } else {
       unrecUnits += line.length;
-      if (unrecUnits >= UNREC_MAX_UNITS) aborted = true;
+      if (unrecUnits >= UNREC_MAX_UNITS) {
+        clearSseBuffers();
+        limitError = '上游 SSE 无法识别内容超限';
+        aborted = true;
+      }
     }
   };
 
@@ -1206,6 +1297,8 @@ async function respondGeminiStream({
       } else {
         lineBuf += ch;
         if (lineBuf.length > STREAM_LINE_MAX_UNITS) {
+          clearSseBuffers();
+          limitError = '上游 SSE 单行超过 4 MiB 上限';
           aborted = true;
           return;
         }
@@ -1269,6 +1362,22 @@ async function respondGeminiStream({
         status: 502,
         type: 'api_error',
         message: formatInvalidToolArgsMessage(toolErr.toolName, toolErr.reasonCode),
+        noRetry: true,
+        secrets: ctx.secrets,
+      });
+    }
+    return { done: true };
+  }
+
+  if (limitError) {
+    abortProxyTiming(timingEntry);
+    if (!started) {
+      sendNotReplyError(clientRes, '', ctx, limitError);
+    } else {
+      sendUpstreamError(clientRes, {
+        status: 502,
+        type: 'api_error',
+        message: limitError,
         noRetry: true,
         secrets: ctx.secrets,
       });
@@ -1523,6 +1632,7 @@ async function respondGeminiNonStream({
 
 async function handleCountTokens(req, clientRes, up) {
   const read = await readBodyCapped(req, MAX_REQUEST_BODY_BYTES);
+  if (read.aborted) return;
   if (read.tooLarge) {
     sendTooLarge(clientRes, '请求体超过 32 MiB 上限', []);
     return;
@@ -1551,6 +1661,13 @@ async function handleCountTokens(req, clientRes, up) {
       sendBadRequest(clientRes, mv.error, []);
       return;
     }
+  }
+
+  // 上游未配置时也先检查内联数据硬上限，保持 413 行为一致
+  const inlineErr = measureAndCheckInlineData(parsedBody.messages);
+  if (inlineErr) {
+    sendTooLarge(clientRes, inlineErr.message, []);
+    return;
   }
 
   // 上游未配置直接本地估算（绝不返回 503）
@@ -1612,36 +1729,56 @@ async function handleCountTokens(req, clientRes, up) {
   const deadlineAt = Date.now() + COUNT_TOKENS_UPSTREAM_TIMEOUT_MS;
   const targetUrl = buildGeminiEndpointURL(up.baseURL, bareModel, 'countTokens');
 
-  const res = await fetchGeminiWithAuthFallback({
-    url: targetUrl,
-    method: 'POST',
-    headers: buildGeminiRequestHeaders({ stream: false, authMode: 'x-goog-api-key', apiKey: ctKey, disableCompression }),
-    body: JSON.stringify(ctReqBody),
-    baseURL: up.baseURL,
-    apiKey: ctKey,
-    timeoutMs: COUNT_TOKENS_UPSTREAM_TIMEOUT_MS,
-    deadlineAt,
-    maxAttemptsRemaining: 2,
-    followSameOrigin: false,
-  });
-
-  if (res.response && res.response.ok) {
-    try {
-      const cap = await readCapped(res.response.body, 64 * 1024);
-      const data = JSON.parse(cap.buf.toString('utf8'));
-      if (typeof data?.totalTokens === 'number' && Number.isFinite(data.totalTokens) && data.totalTokens >= 0) {
-        const inputTokens = Math.floor(data.totalTokens);
-        recordCountTokensOutcome({ model: requestedModel, estimated: false, inputTokens });
-        clientRes.writeHead(200, { 'Content-Type': 'application/json' });
-        clientRes.end(JSON.stringify({ input_tokens: inputTokens }));
-        return;
-      }
-    } catch {}
-  } else if (res.failure && (res.failure.status === 404 || res.failure.status === 405 || res.failure.status === 501)) {
-    tripCountTokensBreaker(origin);
+  let clientGone = Boolean(clientRes.destroyed && !clientRes.writableEnded);
+  let activeAc = null;
+  const onClose = () => {
+    if (clientRes.writableEnded) return;
+    clientGone = true;
+    activeAc?.abort();
+  };
+  clientRes.on('close', onClose);
+  if (clientGone) {
+    clientRes.removeListener('close', onClose);
+    return;
   }
 
-  returnEstimated();
+  try {
+    const res = await fetchGeminiWithAuthFallback({
+      url: targetUrl,
+      method: 'POST',
+      headers: buildGeminiRequestHeaders({ stream: false, authMode: 'x-goog-api-key', apiKey: ctKey, disableCompression }),
+      body: JSON.stringify(ctReqBody),
+      baseURL: up.baseURL,
+      apiKey: ctKey,
+      timeoutMs: COUNT_TOKENS_UPSTREAM_TIMEOUT_MS,
+      deadlineAt,
+      maxAttemptsRemaining: 2,
+      followSameOrigin: false,
+      isClientGone: () => clientGone,
+      onAbortController: (ac) => { activeAc = ac; },
+    });
+    if (clientGone || clientRes.destroyed || clientRes.writableEnded) return;
+
+    if (res.response && res.response.ok) {
+      try {
+        const cap = await readCapped(res.response.body, 64 * 1024);
+        const data = JSON.parse(cap.buf.toString('utf8'));
+        if (typeof data?.totalTokens === 'number' && Number.isFinite(data.totalTokens) && data.totalTokens >= 0) {
+          const inputTokens = Math.floor(data.totalTokens);
+          recordCountTokensOutcome({ model: requestedModel, estimated: false, inputTokens });
+          clientRes.writeHead(200, { 'Content-Type': 'application/json' });
+          clientRes.end(JSON.stringify({ input_tokens: inputTokens }));
+          return;
+        }
+      } catch {}
+    } else if (res.failure && (res.failure.status === 404 || res.failure.status === 405 || res.failure.status === 501)) {
+      tripCountTokensBreaker(origin);
+    }
+
+    returnEstimated();
+  } finally {
+    clientRes.removeListener('close', onClose);
+  }
 }
 
 async function handle(req, clientRes) {
@@ -1667,6 +1804,7 @@ async function handle(req, clientRes) {
   }
 
   const read = await readBodyCapped(req, MAX_REQUEST_BODY_BYTES);
+  if (read.aborted) return;
   if (read.tooLarge) {
     sendTooLarge(clientRes, '请求体超过 32 MiB 上限', []);
     return;

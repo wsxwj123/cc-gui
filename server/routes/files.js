@@ -1,12 +1,19 @@
 import { Router } from 'express';
-import { readdir, stat, lstat, readFile, readlink, realpath, writeFile, rm, unlink } from 'fs/promises';
+import { readdir, stat, lstat, readFile, readlink, writeFile, rm, unlink } from 'fs/promises';
 import { createReadStream, watch as fsWatch } from 'fs';
 import { broadcast } from '../broadcast.js';
 import { dirname, join, resolve, relative, extname, isAbsolute } from 'path';
 import { homedir, platform } from 'os';
 import { execFile } from 'child_process';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
-import { checkWorkspacePath, shouldFollowListedLink } from '../utils/safe-path.js';
+import {
+  checkWorkspacePath,
+  isWindowsNetworkPath,
+  realpathNative,
+  realpathWithinLimit,
+  REALPATH_TIMED_OUT,
+  shouldFollowListedLink,
+} from '../utils/safe-path.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
 import {
   hasUnsafeDotSegments,
@@ -45,39 +52,61 @@ const PROTECTED_WRITE_RELPATHS_LOWER = new Set(
   [...PROTECTED_WRITE_RELPATHS].map((p) => p.replace(/\\/g, '/').toLowerCase()),
 );
 
+function precheckProtectedLexical(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath) return null;
+  const stripped = stripLocalWinLongPrefix(rawPath);
+  if (stripped.isUnsafeNetworkOrDevice || isWindowsNetworkPath(rawPath)) {
+    return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '不支持访问网络共享或设备路径' };
+  }
+  if (hasWindowsReservedOrAds(rawPath)) {
+    return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '路径命中系统保留设备名或非法数据流' };
+  }
+  if (isProtectedArtifactPath(rawPath, null)) {
+    return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '该文件受安全策略保护,不提供通用文件访问' };
+  }
+  return null;
+}
+
+function normalizeProtectedRelForMatch(relPath) {
+  return String(relPath || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg) => seg.replace(/[. ]+$/g, ''))
+    .join('/')
+    .toLowerCase();
+}
+
 async function resolveBestEffortRealpath(targetPath) {
   let cur = resolve(String(targetPath || ''));
   const tail = [];
   for (;;) {
-    try {
-      const base = await realpath(cur);
-      return tail.length ? join(base, ...tail.reverse()) : base;
-    } catch (err) {
-      if (err?.code !== 'ENOENT' && err?.code !== 'ENOTDIR') return cur;
-      const parent = dirname(cur);
-      if (parent === cur) return targetPath;
-      tail.push(cur.slice(parent.length).replace(/^[/\\]+/, ''));
-      cur = parent;
+    const res = await realpathWithinLimit(realpathNative, cur);
+    if (res === REALPATH_TIMED_OUT) return cur;
+    if (typeof res === 'string' && res) {
+      return tail.length ? join(res, ...tail.reverse()) : res;
     }
+    const parent = dirname(cur);
+    if (parent === cur) return targetPath;
+    tail.push(cur.slice(parent.length).replace(/^[/\\]+/, ''));
+    cur = parent;
   }
 }
 
 async function isProtectedHomePath(rawOrRealPath, resolvedPath = null) {
+  if (isProtectedArtifactPath(rawOrRealPath, resolvedPath)) return true;
   const candidates = [];
   if (typeof rawOrRealPath === 'string' && rawOrRealPath) candidates.push(rawOrRealPath);
   if (typeof resolvedPath === 'string' && resolvedPath && resolvedPath !== rawOrRealPath) candidates.push(resolvedPath);
   if (candidates.length === 0) return false;
   const homeRoots = [HOME];
-  try {
-    const homeReal = await realpath(HOME);
-    if (homeReal && homeReal !== HOME) homeRoots.push(homeReal);
-  } catch {}
+  const homeReal = await realpathWithinLimit(realpathNative, HOME);
+  if (typeof homeReal === 'string' && homeReal && homeReal !== HOME) homeRoots.push(homeReal);
   for (const cand of candidates) {
     const candLex = resolve(cand);
     const candReal = await resolveBestEffortRealpath(cand);
     for (const root of homeRoots) {
       for (const p of [candLex, candReal]) {
-        const rel = relative(root, p).replace(/\\/g, '/').toLowerCase();
+        const rel = normalizeProtectedRelForMatch(relative(root, p));
         if (rel && !rel.startsWith('../') && rel !== '..' && PROTECTED_WRITE_RELPATHS_LOWER.has(rel)) {
           return true;
         }
@@ -259,8 +288,9 @@ router.get('/files/list', async (req, res) => {
  */
 router.get('/files/read', async (req, res) => {
   try {
-    if (typeof req.query.path === 'string' && isAbsolute(req.query.path) && await isProtectedHomePath(req.query.path)) {
-      return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
+    const lexBlocked = precheckProtectedLexical(req.query.path);
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ ok: false, code: lexBlocked.code, error: lexBlocked.error });
     }
     const real = await safePath(req.query.path);
     // 凭据/鉴权配置不经通用读端点吐明文:write/delete 早有 PROTECTED_WRITE_RELPATHS 拦,read
@@ -368,7 +398,14 @@ router.get('/files/read', async (req, res) => {
  */
 router.post('/files/open', async (req, res) => {
   try {
+    const lexBlocked = precheckProtectedLexical(req.body?.path);
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
+    }
     const real = await safePath(req.body?.path);
+    if (await isProtectedHomePath(req.body?.path, real)) {
+      return res.status(403).json({ error: '该文件受保护,不可经通用文件打开接口访问' });
+    }
     const os = platform();
     let cmd, args;
     // `--` 分隔符:文件名以 `-` 开头(如 -foo.txt)时 open/xdg-open 会把它当选项解析,加 -- 强制当路径。
@@ -499,8 +536,9 @@ router.put('/files/write', async (req, res) => {
     if (Buffer.byteLength(content, 'utf-8') > MAX_WRITE_BYTES) {
       return res.status(413).json({ error: 'file too large to save (>5MB)' });
     }
-    if (typeof p === 'string' && isAbsolute(p) && await isProtectedHomePath(p)) {
-      return res.status(403).json({ error: '该文件受保护,请通过对应的设置界面修改(不可经通用文件写覆盖)' });
+    const lexBlocked = precheckProtectedLexical(p);
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
     }
     const real = await safePath(p);
     if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || await isProtectedHomePath(p, real)) {
@@ -531,8 +569,9 @@ router.post('/files/delete', async (req, res) => {
     if (req.body?.confirm !== true) {
       return res.status(400).json({ error: '删除需带 confirm:true 确认' });
     }
-    if (typeof req.body?.path === 'string' && isAbsolute(req.body.path) && await isProtectedHomePath(req.body.path)) {
-      return res.status(403).json({ error: '该文件受保护,不可删除' });
+    const lexBlocked = precheckProtectedLexical(req.body?.path);
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
     }
     const real = await safePath(req.body?.path);
     // 最后一段是符号链接:只删链接本身(unlink),绝不 rm -rf 其指向的目标目录 —— 即便

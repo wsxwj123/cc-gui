@@ -22,7 +22,7 @@ import {
   hasQueryOrHashInBaseURL, normalizeGeminiBaseURL, validateGeminiBareModel,
   buildGeminiEndpointURL, buildGeminiRequestHeaders, isOpenAIEndingBaseURL,
 } from '../utils/gemini-compat.js';
-import { readCapped } from '../utils/upstream-errors.js';
+import { finalizeMessage, readCapped } from '../utils/upstream-errors.js';
 import {
   ApiKeyPool, MAX_BACKUP_KEYS, KEY_POOL_STRATEGIES,
   cleanPoolKey, cleanKeyLabel, isValidKeySlotId, sha256Hex, computePoolCredHash,
@@ -3354,7 +3354,21 @@ export async function assertQuotaPublicURL(quotaURL) {
 // 按已保存条目或当前 Provider 拉模型(provider/fetch-models)、生图拉模型(image-providers/fetch-models);
 // 测试连接(testProviderConnection)另有 1 处。改候选地址、请求头轮询、超时、窗口大小解析之前,
 // 要把这几个入口的验收全部回归。
-async function probeGeminiUpstreamModels(baseURL, apiKey, { fetchImpl } = {}) {
+function collectProviderSecrets(providerRec, extraKey) {
+  const out = [];
+  if (typeof extraKey === 'string' && extraKey) out.push(extraKey);
+  if (providerRec) {
+    try {
+      for (const s of getOrCreateCustomPool(providerRec).getAllSecrets()) {
+        if (s) out.push(s);
+      }
+    } catch {}
+  }
+  return [...new Set(out)];
+}
+
+async function probeGeminiUpstreamModels(baseURL, apiKey, { fetchImpl, secrets } = {}) {
+  const allSecrets = [...new Set([...(Array.isArray(secrets) ? secrets : []), ...(typeof apiKey === 'string' && apiKey ? [apiKey] : [])])];
   if (hasQueryOrHashInBaseURL(baseURL)) {
     const e = new Error(GEMINI_QUERY_HASH_ERR); e.status = 400; throw e;
   }
@@ -3396,19 +3410,19 @@ async function probeGeminiUpstreamModels(baseURL, apiKey, { fetchImpl } = {}) {
         throw new Error('拉取模型超时(15s)');
       }
       const f = res.primaryFailure;
-      throw new Error(`上游 ${url} 返回 ${f.status}:${f.errText.replace(/\s+/g, ' ').trim().slice(0, 160)}`);
+      throw new Error(finalizeMessage(`上游 ${url} 返回 ${f.status}:${f.errText}`, allSecrets));
     }
     if (res.refused) {
       throw Object.assign(new Error(redirectRefusedMessage(res.refused)), { type: 'redirect' });
     }
     if (!res.response || !res.response.ok) {
       const f = res.failure || res.primaryFailure;
-      const bodyPreview = String(f?.errText || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+      const bodyRaw = String(f?.errText || '');
       if (f?.status === 401 || f?.status === 403) {
-        throw new Error(`上游 ${url} 返回 ${f.status}(鉴权失败):请检查 API Key${bodyPreview ? `。${bodyPreview}` : ''}`);
+        throw new Error(finalizeMessage(`上游 ${url} 返回 ${f.status}(鉴权失败):请检查 API Key${bodyRaw ? `。${bodyRaw}` : ''}`, allSecrets));
       }
       const suffix = f?.status === 404 && isOpenAIEndingBaseURL(baseURL) ? `\n${GEMINI_OPENAI_SUFFIX_HINT}` : '';
-      throw new Error(`拉取 Gemini 原生模型列表失败（${url} 返回 ${f?.status || '错误'}）${bodyPreview ? `：${bodyPreview}` : ''}${suffix}`);
+      throw new Error(finalizeMessage(`拉取 Gemini 原生模型列表失败（${url} 返回 ${f?.status || '错误'}）${bodyRaw ? `：${bodyRaw}` : ''}${suffix}`, allSecrets));
     }
     const cap = await readCapped(res.response.body, GEMINI_MODELS_PAGE_MAX_BYTES);
     if (cap.overflow) throw new Error('Gemini /models 单页响应超过 2 MiB 上限');
@@ -3434,9 +3448,9 @@ async function probeGeminiUpstreamModels(baseURL, apiKey, { fetchImpl } = {}) {
   return { ids, windows: Object.keys(windows).length ? windows : null };
 }
 
-export async function probeUpstreamModels(baseURL, apiKey, { protocol = 'anthropic', fetchImpl } = {}) {
+export async function probeUpstreamModels(baseURL, apiKey, { protocol = 'anthropic', fetchImpl, secrets } = {}) {
   if (protocol === 'gemini') {
-    return probeGeminiUpstreamModels(baseURL, apiKey, { fetchImpl });
+    return probeGeminiUpstreamModels(baseURL, apiKey, { fetchImpl, secrets });
   }
   // SSRF 守卫放在这里 = 所有调用点(fetch-models 请求值 / provider/fetch-models 存储
   // baseURL / active provider settings.json baseURL)一次全覆盖,不漏 sibling caller。
@@ -3542,7 +3556,7 @@ export async function readClaudeOAuthToken() {
 //  - 不带 id / 条目不存在:按新建态,用请求里的值(现状)。
 // 窗口数据只在实际探测的就是已保存地址时才写进已保存条目;报错正文返回前把 Key 打码。
 router.post('/custom-providers/fetch-models', async (req, res) => {
-  let keyForRedact = '';
+  let secretsForRedact = [];
   try {
     const body = req.body || {};
     const s = body.id ? (await readCustomProviders()).find((p) => p.id === body.id) || null : null;
@@ -3557,11 +3571,11 @@ router.post('/custom-providers/fetch-models', async (req, res) => {
     // r181/r328b:校验最终用的协议,不认识的不发请求。
     if (!isValidProviderType(type)) return res.status(400).json({ error: 'type 必须是 openai、anthropic 或 gemini' });
     if (type === 'gemini' && hasQueryOrHashInBaseURL(baseURL)) return res.status(400).json({ error: GEMINI_QUERY_HASH_ERR });
-    keyForRedact = typeof apiKey === 'string' ? apiKey : '';
+    secretsForRedact = collectProviderSecrets(s, apiKey);
     let base; try { base = new URL(baseURL); } catch { return res.status(400).json({ error: 'baseURL 非法' }); }
     if (!/^https?:$/.test(base.protocol)) return res.status(400).json({ error: 'baseURL 必须是 http(s)' });
     // SSRF 守卫已在 probeUpstreamModels 内(覆盖全部调用点),此处不再重复。
-    const probed = await probeUpstreamModels(baseURL, apiKey, { protocol: type });
+    const probed = await probeUpstreamModels(baseURL, apiKey, { protocol: type, secrets: secretsForRedact });
     // 实抓到窗口、是已存 provider、且探测的就是已保存地址 → 持久化 modelWindows(自动压缩联动的
     // 最权威数据源)。打的是表单里还没保存的新地址时不写(用户可能取消编辑)。
     if (s && t.sameAsStored && probed.windows) persistModelWindows(s.id, probed.windows);
@@ -3573,9 +3587,9 @@ router.post('/custom-providers/fetch-models', async (req, res) => {
     }
     res.json({ models: probed.ids, windows: probed.windows || undefined, catalogMeta: Object.keys(catalogMeta).length ? catalogMeta : undefined });
   } catch (err) {
-    // r179:probeUpstreamModels 会把上游正文原样拼进报错,上游回显 Key 时要先打码。
+    // r179/r328b: 统一先经 4 阶段全池脱敏再截断，绝不泄漏主备/停用密钥。
     res.status(err.status || 502).json({
-      error: redactKey(err.message, keyForRedact),
+      error: finalizeMessage(err.message, secretsForRedact),
       // r181:跳转被拒 → 前端凭它不拼「常见原因 / 这很正常」那段说明。
       ...(err.type === 'redirect' ? { code: 'UPSTREAM_REDIRECT' } : {}),
     });
@@ -3586,8 +3600,9 @@ router.post('/custom-providers/fetch-models', async (req, res) => {
 const PROBE_MAX_TOKENS = 8;
 // /chat/completions、anthropic 兼容打 /v1/messages,max_tokens 取一个很小的值把成本/耗时压到最低;
 // 不用 1:部分中转站(apimart 等)校验 max_tokens 必须 >2,报 invalid_request 会被误判成"连接失败"(用户实报)。
-async function testProviderConnection({ type, baseURL, apiKey, model }) {
+async function testProviderConnection({ type, baseURL, apiKey, model, secrets }) {
   if (type === 'gemini') {
+    const allSecrets = [...new Set([...(Array.isArray(secrets) ? secrets : []), ...(typeof apiKey === 'string' && apiKey ? [apiKey] : [])])];
     if (hasQueryOrHashInBaseURL(baseURL)) return { ok: false, status: 400, error: GEMINI_QUERY_HASH_ERR };
     const mv = validateGeminiBareModel(model);
     if (!mv.ok) return { ok: false, status: 400, error: mv.error };
@@ -3605,13 +3620,14 @@ async function testProviderConnection({ type, baseURL, apiKey, model }) {
       baseURL,
       apiKey: apiKey || '',
       timeoutMs: 20000,
+      deadlineAt: Date.now() + 20000,
       followSameOrigin: true,
       beforeHop: (u) => assertPublicBaseURL(u),
     });
     if (res.refused) return { ok: false, status: res.refused.status, error: redirectRefusedMessage(res.refused) };
     if (res.networkError) {
       const e = res.networkError;
-      return { ok: false, error: (e.name === 'AbortError' || e.name === 'TimeoutError' || typeof e.upstreamHeadersTimeoutMs === 'number') ? '请求超时(20s,可能是网络/代理或端点不可达)' : e.message };
+      return { ok: false, error: (e.name === 'AbortError' || e.name === 'TimeoutError' || typeof e.upstreamHeadersTimeoutMs === 'number') ? '请求超时(20s,可能是网络/代理或端点不可达)' : finalizeMessage(e.message, allSecrets) };
     }
     if (res.fallbackNetworkError) {
       const e = res.fallbackNetworkError;
@@ -3619,13 +3635,16 @@ async function testProviderConnection({ type, baseURL, apiKey, model }) {
         return { ok: false, error: '请求超时(20s,可能是网络/代理或端点不可达)' };
       }
       const f = res.primaryFailure;
-      return { ok: false, status: f.status, error: f.errText.replace(/\s+/g, ' ').trim().slice(0, 300) || `HTTP ${f.status}` };
+      return { ok: false, status: f.status, error: finalizeMessage(f.errText || `HTTP ${f.status}`, allSecrets) };
     }
-    if (res.response && res.response.ok) return { ok: true, status: res.response.status };
+    if (res.response && res.response.ok) {
+      await res.response.body?.cancel?.().catch(() => {});
+      return { ok: true, status: res.response.status };
+    }
     const f = res.failure || res.primaryFailure;
-    let text = String(f?.errText || '').replace(/\s+/g, ' ').trim().slice(0, 300) || `HTTP ${f?.status || '错误'}`;
+    let text = String(f?.errText || '') || `HTTP ${f?.status || '错误'}`;
     if (f?.status === 404 && isOpenAIEndingBaseURL(baseURL)) text += `。${GEMINI_OPENAI_SUFFIX_HINT}`;
-    return { ok: false, status: f?.status, error: text };
+    return { ok: false, status: f?.status, error: finalizeMessage(text, allSecrets) };
   }
   // SSRF 守卫根因覆盖:test 端点不经 probeUpstreamModels,单独在此兜一次。
   await assertPublicBaseURL(baseURL);
@@ -3668,7 +3687,7 @@ async function testProviderConnection({ type, baseURL, apiKey, model }) {
 // 借已保存的 Key 时地址恒为已保存原值,请求里的地址与已保存的不同 → 400,不发请求;协议请求优先,
 // 没带才用已保存的。报错正文返回前把 Key 打码。
 router.post('/custom-providers/test', async (req, res) => {
-  let keyForRedact = '';
+  let secretsForRedact = [];
   try {
     const b = req.body || {};
     const s = b.id ? (await readCustomProviders()).find((p) => p.id === b.id) || null : null;
@@ -3682,7 +3701,7 @@ router.post('/custom-providers/test', async (req, res) => {
     const type = t.protocol;
     if (!isValidProviderType(type)) return res.status(400).json({ ok: false, error: 'type 必须是 openai、anthropic 或 gemini' });
     if (type === 'gemini' && hasQueryOrHashInBaseURL(baseURL)) return res.status(400).json({ ok: false, error: GEMINI_QUERY_HASH_ERR });
-    keyForRedact = typeof apiKey === 'string' ? apiKey : '';
+    secretsForRedact = collectProviderSecrets(s, apiKey);
     if (!baseURL) return res.status(400).json({ ok: false, error: '缺少 Base URL' });
     if (!b.model) return res.status(400).json({ ok: false, error: '请先在「模型」框填一个模型 ID 再测试' });
     if (type === 'gemini') {
@@ -3697,11 +3716,11 @@ router.post('/custom-providers/test', async (req, res) => {
     try { const u = new URL(baseURL); if (!/^https?:$/.test(u.protocol)) throw 0; }
     catch { return res.status(400).json({ ok: false, error: 'Base URL 必须是 http(s)' }); }
     // SSRF 守卫在 testProviderConnection 内(根因覆盖),此处不再重复。
-    const out = await testProviderConnection({ type, baseURL, apiKey, model: b.model });
-    if (out.error) out.error = redactKey(out.error, keyForRedact); // 上游正文回显 Key 时打码
+    const out = await testProviderConnection({ type, baseURL, apiKey, model: b.model, secrets: secretsForRedact });
+    if (out.error) out.error = finalizeMessage(out.error, secretsForRedact); // 上游正文回显 Key 时先全池脱敏再截断
     res.json(out);
   } catch (err) {
-    res.status(err.status || 500).json({ ok: false, error: redactKey(err.message, keyForRedact) });
+    res.status(err.status || 500).json({ ok: false, error: finalizeMessage(err.message, secretsForRedact) });
   }
 });
 
@@ -3880,13 +3899,18 @@ router.post('/provider/fetch-models', async (req, res) => {
       }));
     }
 
+    let secretsForRedact = [];
+    const ownerId = resolvedActiveId || id;
+    const ownerRec = ownerId ? ((await readCustomProviders()).find((p) => p.id === ownerId) || null) : null;
+    secretsForRedact = collectProviderSecrets(ownerRec, target.apiKey);
+
     let probed;
     try {
-      probed = await probeUpstreamModels(target.baseURL, target.apiKey, { protocol: target.protocol });
+      probed = await probeUpstreamModels(target.baseURL, target.apiKey, { protocol: target.protocol, secrets: secretsForRedact });
     } catch (e) {
       const status = e?.status === 400 ? 400 : 200;
-      // r181:报错会拼上游正文,上游回显 Key 时先打码。
-      const msg = redactKey(e.message, typeof target.apiKey === 'string' ? target.apiKey : '');
+      // r181/r328b:报错会拼上游正文,统一先全池脱敏再截断。
+      const msg = finalizeMessage(e.message, secretsForRedact);
       if (status === 400) return res.status(400).json({ ok: false, code: 'MODELS_INVALID_INPUT', error: msg });
       // 网络层/渠道失败:200 + 稳定 code(可重试的读取,不冒充"目录为空")。
       const code = /超时|timeout/i.test(e.message) ? 'MODELS_TIMEOUT' : 'MODELS_UNAVAILABLE';
@@ -3910,7 +3934,7 @@ router.post('/provider/fetch-models', async (req, res) => {
       note: probed.ids.length ? `上游共 ${probed.ids.length} 个模型` : '上游返回了空目录',
     }));
   } catch (err) {
-    res.status(500).json({ ok: false, code: 'MODELS_QUERY_FAILED', error: err.message });
+    res.status(500).json({ ok: false, code: 'MODELS_QUERY_FAILED', error: finalizeMessage(err.message, []) });
   }
 });
 
@@ -4065,7 +4089,7 @@ export async function restoreAnthropicProvider() {
   }
   let customAnRec = null;
   if (!authToken) {
-    customAnRec = (await readCustomProviders()).find((p) => p.id === active.providerId && p.type !== 'openai') || null;
+    customAnRec = (await readCustomProviders()).find((p) => p.id === active.providerId && p.type === 'anthropic') || null;
     if (customAnRec) { authToken = customAnRec.apiKey; baseURL = baseURL || customAnRec.baseURL; }
   }
   const hasAnyAnKey = Boolean(authToken || customAnRec?.apiKeys?.some((k) => k && k.enabled !== false && k.key));
@@ -4101,6 +4125,7 @@ export function restoreGeminiProvider() {
       } catch { return; }
       const customRec = (await readCustomProviders()).find((p) => p.id === active.providerId && p.type === 'gemini') || null;
       if (!customRec || !customRec.baseURL || hasQueryOrHashInBaseURL(customRec.baseURL)) return;
+      try { await assertPublicBaseURL(customRec.baseURL); } catch { return; }
       const hasAnyKey = Boolean(customRec.apiKey || customRec.apiKeys?.some((k) => k && k.enabled !== false && k.key));
       if (!hasAnyKey) return;
       const boundPort = await startGeminiProxy();

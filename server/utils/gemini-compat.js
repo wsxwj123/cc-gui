@@ -57,6 +57,8 @@ const VALID_JSON_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'obj
 
 const MAX_SCHEMA_DEPTH = 12;
 const MAX_SCHEMA_NODES = 1024;
+const MAX_TOOLS = 256;
+const MAX_ALL_TOOLS_NODES = 16384;
 const MAX_REF_LENGTH = 256;
 const MAX_PROPERTIES = 200;
 const MAX_REQUIRED = 200;
@@ -363,17 +365,31 @@ export class ThoughtSignatureStore {
 
   serialize(maxBytes = MAX_SIG_STORE_WRITE_BYTES, now = Date.now()) {
     this._pruneExpired(now);
-    const entries = [];
+    const rows = [];
+    const rowBytes = [];
+    const baseBytes = Buffer.byteLength('{"version":1,"entries":[]}', 'utf8');
+    let totalBytes = baseBytes;
     for (const [k, entry] of this.map) {
-      entries.push([k, entry.sig, entry.ts]);
+      const row = [k, entry.sig, entry.ts];
+      const b = Buffer.byteLength(JSON.stringify(row), 'utf8');
+      if (rows.length > 0) totalBytes += 1;
+      rows.push(row);
+      rowBytes.push(b);
+      totalBytes += b;
     }
-    let json = JSON.stringify({ version: 1, entries });
-    while (Buffer.byteLength(json, 'utf8') > maxBytes && entries.length > 0) {
-      const removed = entries.shift();
-      if (removed) this.map.delete(removed[0]);
-      json = JSON.stringify({ version: 1, entries });
+    let dropCount = 0;
+    while (totalBytes > maxBytes && dropCount < rows.length) {
+      totalBytes -= rowBytes[dropCount];
+      if (dropCount < rows.length - 1) totalBytes -= 1;
+      dropCount += 1;
     }
-    return json;
+    if (dropCount > 0) {
+      for (let i = 0; i < dropCount; i += 1) {
+        this.map.delete(rows[i][0]);
+      }
+      return JSON.stringify({ version: 1, entries: rows.slice(dropCount) });
+    }
+    return JSON.stringify({ version: 1, entries: rows });
   }
 
   loadFromObject(obj, now = Date.now()) {
@@ -582,7 +598,7 @@ function projectGeminiNode(node, root, depth, state, ancestors) {
     ? node.description
     : undefined;
   if (!isPlainObject(node)) return { type: 'OBJECT' };
-  if (depth > MAX_SCHEMA_DEPTH || state.nodes >= MAX_SCHEMA_NODES) {
+  if (depth > MAX_SCHEMA_DEPTH || state.nodes >= state.maxNodes || (state.totalState && state.totalState.nodes >= state.totalState.maxNodes)) {
     return withDesc({ type: 'OBJECT' }, rawDesc);
   }
   if (ancestors.has(node)) {
@@ -590,6 +606,7 @@ function projectGeminiNode(node, root, depth, state, ancestors) {
   }
 
   state.nodes += 1;
+  if (state.totalState) state.totalState.nodes += 1;
   ancestors.add(node);
   try {
     // 1. 本地 $ref 展开（严禁外部 URL 与原型键）
@@ -845,9 +862,13 @@ function projectGeminiNode(node, root, depth, state, ancestors) {
   }
 }
 
-export function sanitizeGeminiToolSchema(schema) {
+export function sanitizeGeminiToolSchema(schema, opts = {}) {
   if (!isPlainObject(schema)) return { type: 'OBJECT' };
-  const state = { nodes: 0 };
+  const state = {
+    nodes: 0,
+    maxNodes: MAX_SCHEMA_NODES,
+    totalState: opts?.totalState || null,
+  };
   const ancestors = new Set();
   return projectGeminiNode(schema, schema, 0, state, ancestors);
 }
@@ -855,14 +876,16 @@ export function sanitizeGeminiToolSchema(schema) {
 export function buildGeminiTools(tools) {
   if (!Array.isArray(tools) || tools.length === 0) return undefined;
   const declarations = [];
+  const totalState = { nodes: 0, maxNodes: MAX_ALL_TOOLS_NODES };
   for (const t of tools) {
+    if (declarations.length >= MAX_TOOLS) break;
     if (!t || typeof t !== 'object' || typeof t.name !== 'string' || !t.name.trim()) continue;
     const decl = { name: t.name };
     if (typeof t.description === 'string' && t.description.length > 0) {
       decl.description = t.description;
     }
     if (isPlainObject(t.input_schema)) {
-      const params = sanitizeGeminiToolSchema(t.input_schema);
+      const params = sanitizeGeminiToolSchema(t.input_schema, { totalState });
       if (
         params.type === 'OBJECT'
         && isPlainObject(params.properties)
@@ -1062,23 +1085,26 @@ function normalizeImageMime(rawMime) {
   return base;
 }
 
-function measureAndCheckInlineData(messages) {
+export function measureAndCheckInlineData(messages) {
   let total = 0;
-  const checkBlock = (b) => {
+  const checkBlock = (b, insideToolResult = false) => {
     if (!b || typeof b !== 'object') return null;
     if ((b.type === 'image' || b.type === 'document') && b.source?.type === 'base64' && typeof b.source.data === 'string') {
-      const len = b.source.data.length;
-      if (len > MAX_INLINE_DATA_CHARS) {
+      const charLen = b.source.data.length;
+      const byteLen = Buffer.byteLength(b.source.data, 'utf8');
+      const size = Math.max(charLen, byteLen);
+      if (size > MAX_INLINE_DATA_CHARS) {
         return { error: 'INLINE_DATA_TOO_LARGE', message: '单个内联图片或文档超过 16 MiB 上限' };
       }
-      total += len;
+      total += size;
       if (total > MAX_TOTAL_INLINE_DATA_CHARS) {
         return { error: 'INLINE_DATA_TOO_LARGE', message: '单次请求内联图片或文档总大小超过 24 MiB 上限' };
       }
     }
-    if (b.type === 'tool_result' && Array.isArray(b.content)) {
+    // 仅允许展开 1 层 tool_result.content，严禁嵌套 tool_result 递归放大
+    if (!insideToolResult && b.type === 'tool_result' && Array.isArray(b.content)) {
       for (const inner of b.content) {
-        const hit = checkBlock(inner);
+        const hit = checkBlock(inner, true);
         if (hit) return hit;
       }
     }
@@ -1087,7 +1113,7 @@ function measureAndCheckInlineData(messages) {
   for (const m of Array.isArray(messages) ? messages : []) {
     if (!m || !Array.isArray(m.content)) continue;
     for (const b of m.content) {
-      const hit = checkBlock(b);
+      const hit = checkBlock(b, false);
       if (hit) return hit;
     }
   }
@@ -1434,14 +1460,14 @@ export function anthropicToGeminiRequest(body, {
         }
       }
 
-      if (orderedToolUses.length > 0 && !stripThoughtSignature) {
+      if (!stripThoughtSignature && parts.length > 0) {
         const turnSig = (sigStore && originHash)
           ? sigStore.get(makeTurnTailSigKey(originHash, lastUserDigest, orderedToolUses.map((t) => t.id).filter(Boolean)))
           : null;
         if (turnSig) {
           parts.push({ text: '', thoughtSignature: turnSig });
           sentThoughtSignature = true;
-        } else if (!anyFcHit && firstFcPartIdx >= 0) {
+        } else if (orderedToolUses.length > 0 && !anyFcHit && firstFcPartIdx >= 0) {
           parts[firstFcPartIdx].thoughtSignature = SKIP_THOUGHT_SIGNATURE_VALIDATOR;
           sentThoughtSignature = true;
         }

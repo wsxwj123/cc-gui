@@ -21,6 +21,7 @@ import {
   makeThoughtSigKey,
   makeTurnTailSigKey,
   MAX_INLINE_DATA_CHARS,
+  measureAndCheckInlineData,
   normalizeGeminiBaseURL,
   sanitizeGeminiToolSchema,
   SKIP_THOUGHT_SIGNATURE_VALIDATOR,
@@ -368,6 +369,81 @@ assert.equal(hOff['Accept-Encoding'], 'identity');
     messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'only' }] }],
   })));
   assert.equal(allEmpty.empty, true);
+}
+
+// 9. R2 返修回归断言：无工具轮次 turn: 尾签名还原、嵌套 tool_result 不递归放大、多字节 UTF-8 超限、O(N) 序列化、256 工具上限与 16384 节点预算
+{
+  const nowTs = Date.now();
+  const sigStore = new ThoughtSignatureStore({ maxEntries: 3000, ttlMs: 60_000, maxValueBytes: 1024 });
+  const originHash = computeOriginHash('https://relay.example.com/v1beta');
+  const prevDigest = computePrevUserDigest({ role: 'user', parts: [{ text: 'u-no-tool' }] });
+  applyModelTurnSignatures({
+    prevUserDigest: prevDigest,
+    toolCalls: [],
+    textBlocks: [{ text: '已有文本', sig: 'sig-text-1' }],
+    thinkingBlocks: [],
+    trailingSigs: ['sig-tail-no-tool'],
+  }, sigStore, originHash, nowTs);
+  const reqNoTool = anthropicToGeminiRequest({
+    model: 'gemini-2.5-flash',
+    messages: [
+      { role: 'user', content: 'u-no-tool' },
+      { role: 'assistant', content: '已有文本' },
+      { role: 'user', content: '继续' },
+    ],
+  }, { bareModel: 'gemini-2.5-flash', originHash, sigStore });
+  const modelParts = reqNoTool.request.contents[1].parts;
+  assert.equal(modelParts[0].thoughtSignature, 'sig-text-1');
+  assert.deepEqual(modelParts[1], { text: '', thoughtSignature: 'sig-tail-no-tool' }, '无工具轮次必须还原 turn: 尾签名');
+
+  // 嵌套 tool_result 不递归放大：仅展开 1 层，深层嵌套被忽略不误触发或栈溢出
+  const nestedIgnored = measureAndCheckInlineData([{
+    role: 'user',
+    content: [{
+      type: 'tool_result',
+      tool_use_id: 't1',
+      content: [{
+        type: 'tool_result',
+        tool_use_id: 't2',
+        content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'A'.repeat(MAX_INLINE_DATA_CHARS + 1) } }],
+      }],
+    }],
+  }]);
+  assert.equal(nestedIgnored, null, '嵌套 tool_result 不应再递归展开');
+
+  // 多字节 UTF-8 字节计量：字符数 < 16 MiB 但 UTF-8 字节数 > 16 MiB 时必须拦截
+  const mbData = '中'.repeat(Math.floor(MAX_INLINE_DATA_CHARS / 2)); // ~8M chars, ~24M UTF-8 bytes
+  const mbErr = measureAndCheckInlineData([{
+    role: 'user',
+    content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: mbData } }],
+  }]);
+  assert.equal(mbErr?.error, 'INLINE_DATA_TOO_LARGE', '多字节 UTF-8 超 16 MiB 字节上限必须拦截');
+
+  // 大索引 O(N) serialize 正确裁剪且不阻塞
+  const bigStore = new ThoughtSignatureStore({ maxEntries: 3000, ttlMs: 10000, maxValueBytes: 2048 });
+  for (let i = 0; i < 2000; i += 1) bigStore.set(`fc:h:k${i}`, 'S'.repeat(200), 100 + i);
+  const bigOut = bigStore.serialize(50_000, 500);
+  assert.ok(Buffer.byteLength(bigOut, 'utf8') <= 50_000);
+  const bigParsed = JSON.parse(bigOut);
+  assert.ok(bigParsed.entries.length > 0 && bigParsed.entries[bigParsed.entries.length - 1][0] === 'fc:h:k1999');
+
+  // buildGeminiTools 256 工具上限与 16384 总节点预算
+  const manyTools = Array.from({ length: 280 }, (_, i) => ({
+    name: `t_${i}`,
+    input_schema: { type: 'object', properties: { p: { type: 'string' } } },
+  }));
+  assert.equal(buildGeminiTools(manyTools)[0].functionDeclarations.length, 256);
+
+  const budgetTools = Array.from({ length: 200 }, (_, i) => ({
+    name: `b_${i}`,
+    input_schema: {
+      type: 'object',
+      properties: Object.fromEntries(Array.from({ length: 120 }, (__, j) => [`k${j}`, { type: 'string' }])),
+    },
+  }));
+  const builtBudget = buildGeminiTools(budgetTools)[0].functionDeclarations;
+  assert.equal(builtBudget.length, 200);
+  assert.equal('parameters' in builtBudget[builtBudget.length - 1], false, '超出 16384 节点总预算后应降级省略 parameters');
 }
 
 console.log('check-r328b-gemini-compat: all passed');
