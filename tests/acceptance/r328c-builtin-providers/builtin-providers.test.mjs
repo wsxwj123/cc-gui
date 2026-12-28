@@ -56,8 +56,9 @@ test('T01 既有 45 条预设（含 r122 快照）零破坏且全部新增 24 �
   // 既有 r122 快照（43 条）+ dmxapi + yunwu 一个都不能变
   const snapPath = path.join(WORKTREE, 'tests/acceptance/r122-ui-batch/helpers/builtin-providers.snapshot.json');
   const snap = JSON.parse(fs.readFileSync(snapPath, 'utf8'));
+  assert.ok(Array.isArray(snap.providers) && snap.providers.length === 43, `r122 快照 providers 应为 43 条，实际 ${snap.providers?.length}`);
   const byId = new Map(BUILTIN_PROVIDERS.map((p) => [p.id, p]));
-  for (const old of [...snap.entries, { id: 'dmxapi', type: 'openai', baseURL: 'https://www.dmxapi.cn/v1' }, { id: 'yunwu', type: 'openai', baseURL: 'https://yunwu.ai/v1' }]) {
+  for (const old of [...snap.providers, { id: 'dmxapi', type: 'openai', baseURL: 'https://www.dmxapi.cn/v1' }, { id: 'yunwu', type: 'openai', baseURL: 'https://yunwu.ai/v1' }]) {
     const cur = byId.get(old.id);
     assert.ok(cur, `既有预设 ${old.id} 丢失`);
     assert.equal(cur.type, old.type, `既有预设 ${old.id} 的 type 不可改变`);
