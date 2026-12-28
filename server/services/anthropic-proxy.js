@@ -383,7 +383,8 @@ async function handle(req, clientRes) {
     let parsedBody = {};
     try { parsedBody = JSON.parse(body.toString('utf-8')) || {}; } catch {}
     try {
-      const ctKey = pool.pick()?.key || up.authToken;
+      const enabledSlots = pool.getEnabledSlots();
+      const ctKey = enabledSlots.find((s) => s.isPrimary)?.key || enabledSlots[0]?.key || up.authToken;
       const ac2 = new AbortController();
       const t2 = setTimeout(() => ac2.abort(), COUNT_TOKENS_UPSTREAM_TIMEOUT_MS);
       const ctHeaders = {
@@ -515,15 +516,16 @@ async function handle(req, clientRes) {
     return true;
   };
 
+  let lastErrorState = null;
   for (;;) {
     if (clientGone) return;
-    if (totalAttempts >= MAX_TOTAL_UPSTREAM_ATTEMPTS) return;
+    if (totalAttempts >= MAX_TOTAL_UPSTREAM_ATTEMPTS) break;
 
     const baseHeadersTimeout = resolveUpstreamHeadersTimeoutMs();
+    const remBudget = FAILOVER_BUDGET_MS - (Date.now() - startedAt);
     const timeoutMs = failoverTried > 0
-      ? Math.min(baseHeadersTimeout, Math.max(0, FAILOVER_BUDGET_MS - (Date.now() - startedAt)))
+      ? Math.max(100, Math.min(baseHeadersTimeout, remBudget))
       : baseHeadersTimeout;
-    if (failoverTried > 0 && timeoutMs <= 1000) return;
 
     triedKeyIds.add(slot.id);
     totalAttempts += 1;
@@ -577,7 +579,7 @@ async function handle(req, clientRes) {
           const pReason = pText.trim() ? reasonFromBodyText(pText, matcher) : { message: '', codes: [] };
           const pDiag = diagnoseUpstreamError({ status: probe.status, message: pReason.message, codes: pReason.codes, contentType: probe.contentType || 'application/json', startedAt });
           pool.markFailure(pickedSlot.id, { category: pDiag.category, keyStateHint: pDiag.keyStateHint, retryAfterMs: pDiag.retryAfterMs, isAccountSuspended: pDiag.isAccountSuspended });
-          respondErrorBody(clientRes, probe.status, probe.contentType || 'application/json', probe.body, false, ctx, buildDiagHeaders(pDiag, failoverTried));
+          respondErrorBody(clientRes, probe.status, probe.contentType || 'application/json', probe.body, false, ctx, buildDiagHeaders(pDiag, failoverTried), pDiag);
           return;
         }
       }
@@ -626,7 +628,8 @@ async function handle(req, clientRes) {
       if (diag.category === 'rate_limited' && diag.retryAfterMs) {
         extraHeaders['Retry-After'] = String(Math.max(1, Math.ceil(diag.retryAfterMs / 1000)));
       }
-      respondErrorBody(clientRes, upstreamResp.status, ct, buf, overflow, ctx, extraHeaders);
+      lastErrorState = { status: upstreamResp.status, ct, buf, overflow, extraHeaders, diag };
+      respondErrorBody(clientRes, upstreamResp.status, ct, buf, overflow, ctx, extraHeaders, diag);
       return;
     }
 
@@ -662,10 +665,9 @@ async function handle(req, clientRes) {
         }
         const extraHeaders = buildDiagHeaders(diag, failoverTried);
         if (preStreamErr.overrideStatus !== null) {
-          const cls = classifyUpstreamError({ status: preStreamErr.overrideStatus, message: hit.message, codes: hit.codes, startedAt });
-          sendUpstreamError(clientRes, { status: cls.status, message: hit.message, noRetry: cls.noRetry, secrets: matcher, headers: extraHeaders });
+          sendUpstreamError(clientRes, { status: diag.status, message: hit.message, noRetry: diag.noRetry, secrets: matcher, headers: extraHeaders });
         } else {
-          sendOkBodyError(clientRes, preStreamErr.obj, ctx, undefined, extraHeaders);
+          sendUpstreamError(clientRes, { status: diag.status, message: hit.message, noRetry: diag.noRetry, secrets: matcher, headers: extraHeaders });
         }
       }
       return;
@@ -697,17 +699,38 @@ async function handle(req, clientRes) {
     try { clientRes.end(); } catch {}
     return;
   }
+
+  if (!clientGone && !clientRes.writableEnded) {
+    if (lastErrorState) {
+      respondErrorBody(clientRes, lastErrorState.status, lastErrorState.ct, lastErrorState.buf, lastErrorState.overflow, ctx, lastErrorState.extraHeaders, lastErrorState.diag);
+    } else {
+      sendUpstreamError(clientRes, {
+        status: 502,
+        message: 'upstream retry attempts exhausted',
+        noRetry: true,
+        secrets: matcher,
+        headers: buildDiagHeaders({ category: 'unknown' }, failoverTried),
+      });
+    }
+  }
 }
 
-// r240:服务商的错误体(非 2xx,或鉴权探测得到的 401/403)。
-function respondErrorBody(clientRes, upstreamStatus, ct, buf, overflow, ctx, extraHeaders = {}) {
+// r240/r328:服务商的错误体(非 2xx,或鉴权探测得到的 401/403)；状态码与 x-should-retry 严格与 diagnoseUpstreamError 一致。
+function respondErrorBody(clientRes, upstreamStatus, ct, buf, overflow, ctx, extraHeaders = {}, preDiag = null) {
   const secretArg = ctx.matcher || ctx.secrets;
   const text = buf.toString('utf8');
   const parsed = overflow ? null : parseJsonRedacted(text, secretArg);
   const obj = parsed && isPlainObject(parsed.value) ? parsed.value : null;
   const reason = (obj && extractUpstreamError(obj)) || reasonFromBodyText(text, secretArg);
-  const cls = classifyUpstreamError({ status: upstreamStatus, message: reason.message, codes: reason.codes, startedAt: ctx.startedAt });
-  const rewrite = cls.status === 400 || cls.status === 413 ? normalizeContextOverflow : undefined;
+  const diag = preDiag || diagnoseUpstreamError({
+    status: upstreamStatus,
+    message: reason.message,
+    codes: reason.codes,
+    contentType: ct,
+    headers: extraHeaders,
+    startedAt: ctx.startedAt,
+  });
+  const rewrite = diag.status === 400 || diag.status === 413 ? normalizeContextOverflow : undefined;
   const mergedHeaders = { 'Cache-Control': 'no-cache', ...extraHeaders };
   if (obj && obj.type === 'error' && isPlainObject(obj.error) && typeof obj.error.type === 'string') {
     let changed = parsed.changed;
@@ -719,15 +742,15 @@ function respondErrorBody(clientRes, upstreamStatus, ct, buf, overflow, ctx, ext
     try { out = changed ? JSON.stringify(obj) : text; } catch {}
     if (out !== null && !textHasSecret(out, secretArg)) {
       try {
-        clientRes.writeHead(cls.status, { 'Content-Type': /json/i.test(ct) ? ct : 'application/json', ...mergedHeaders, ...(cls.noRetry ? { 'x-should-retry': 'false' } : {}) });
+        clientRes.writeHead(diag.status, { 'Content-Type': /json/i.test(ct) ? ct : 'application/json', ...mergedHeaders, ...(diag.noRetry ? { 'x-should-retry': 'false' } : {}) });
         clientRes.end(changed ? out : buf);
       } catch { /* 调用方已断开 */ }
       return;
     }
-    sendUpstreamError(clientRes, { status: cls.status, message: reason.message, type: obj.error.type, noRetry: cls.noRetry, secrets: secretArg, rewrite, headers: mergedHeaders });
+    sendUpstreamError(clientRes, { status: diag.status, message: reason.message, type: obj.error.type, noRetry: diag.noRetry, secrets: secretArg, rewrite, headers: mergedHeaders });
     return;
   }
-  sendUpstreamError(clientRes, { status: cls.status, message: reason.message, noRetry: cls.noRetry, secrets: secretArg, rewrite, headers: mergedHeaders });
+  sendUpstreamError(clientRes, { status: diag.status, message: reason.message, noRetry: diag.noRetry, secrets: secretArg, rewrite, headers: mergedHeaders });
 }
 
 const parseOrUndefined = (s) => { try { return JSON.parse(s); } catch { return undefined; } };

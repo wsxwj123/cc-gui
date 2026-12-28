@@ -19,7 +19,7 @@ import { collectRealToolResultIds } from '../utils/tool-result-reconcile.js';
 import { normalizeOpenAIUsage } from '../utils/openai-usage.js';
 import { resolveUpstreamModel, noteModelFallback } from '../utils/model-fallback.js';
 import {
-  sanitizeToolSchema, repairToolArgumentsJson, createThinkTagParser, splitThinkTags,
+  sanitizeToolSchema, repairToolArgumentsJson, MAX_TOOL_ARGS_UNITS, createThinkTagParser, splitThinkTags,
   isOllamaUpstream, normalizeOllamaChatUrl, resolveOllamaNumCtx,
   isOllamaModelNotFound404, shouldStripOllamaNumCtx,
 } from '../utils/openai-compat.js';
@@ -625,7 +625,12 @@ function sse(res, event, data) {
   res.write(`data: ${JSON.stringify(data)}\n\n`);
 }
 
-const STOP_MAP = { stop: 'end_turn', length: 'max_tokens', tool_calls: 'tool_use', content_filter: 'end_turn' };
+const STOP_MAP = Object.assign(Object.create(null), {
+  stop: 'end_turn',
+  length: 'max_tokens',
+  tool_calls: 'tool_use',
+  content_filter: 'end_turn',
+});
 
 // 上下文超限错误归一化(auto-compact 修复核心):CLI 只认 anthropic 原文
 // "prompt is too long" 才会缩减分组重试摘要请求;OpenAI/中转措辞不被识别 →
@@ -734,6 +739,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
     successNotified = true;
     ctx?.onSuccess?.();
   };
+  const deferSuccess = Boolean(ctx?.hasTools);
   // 不认识的内容全部累积(多行 JSON / 纯文本 / 网页只记第一行会丢掉上游原话):数组加计数,
   // 流结束时 join 一次;总量(含换行分隔)到 65536 个码元后不再累积。不做逐行拼接再截断(平方级)。
   const unrecParts = [];
@@ -779,6 +785,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
     aborted = true;
     if (!sentStop) abortProxyTiming(timingEntry);
     upstreamRes.stop?.();
+    ctx?.onStreamFailed?.();
   });
   const ensureStarted = () => {
     if (started) return;
@@ -851,16 +858,17 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
     for (const ev of evs) {
       if (!ev || !ev.text) continue;
       if (ev.type === 'thinking') {
+        pendingThinking = ''; // r328: 内联 <think> 开启时清空遗留的纯空白 reasoning_content 缓冲
         const idx = ensureThinkingBlock();
         sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: idx,
           delta: { type: 'thinking_delta', thinking: ev.text } });
-        if (toolBlocks.size === 0) notifySuccessOnce();
+        if (!deferSuccess && toolBlocks.size === 0) notifySuccessOnce();
       } else {
         pendingThinking = '';
         const idx = ensureTextBlock();
         sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: idx,
           delta: { type: 'text_delta', text: ev.text } });
-        if (toolBlocks.size === 0) notifySuccessOnce();
+        if (!deferSuccess && toolBlocks.size === 0) notifySuccessOnce();
       }
     }
   };
@@ -938,7 +946,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
         sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: idx,
           delta: { type: 'thinking_delta', thinking: pendingThinking } });
         pendingThinking = '';
-        if (toolBlocks.size === 0) notifySuccessOnce();
+        if (!deferSuccess && toolBlocks.size === 0) notifySuccessOnce();
       }
     }
 
@@ -966,6 +974,16 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
         if (tc.function?.name && !entry.name) entry.name = tc.function.name;
         const argFrag = tc.function?.arguments;
         if (argFrag) {
+          if (entry.jsonBuf.length + argFrag.length > MAX_TOOL_ARGS_UNITS) {
+            aborted = true;
+            abortProxyTiming(timingEntry);
+            upstreamRes.stop?.();
+            ctx?.onStreamFailed?.();
+            withFallbackEnd(() => {
+              sendInvalidToolArgsError(clientRes, entry.name, 'tool_args_too_large', ctx);
+            });
+            return;
+          }
           entry.jsonBuf += argFrag;
         }
       }
@@ -1179,6 +1197,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
       clientRes.end();
     } catch {
       if (!sentStop) abortProxyTiming(timingEntry);
+      ctx?.onStreamFailed?.();
       if (!clientRes.writableEnded) {
         try { clientRes.end(); } catch {}
       }
@@ -1332,12 +1351,14 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
     successNotified = true;
     ctx?.onSuccess?.();
   };
+  const deferSuccess = Boolean(ctx?.hasTools);
 
   ctx?.setOnClientClose?.(() => {
     if (clientRes.writableEnded) return;
     aborted = true;
     if (!sentStop) abortProxyTiming(timingEntry);
     upstreamRes.stop?.();
+    ctx?.onStreamFailed?.();
   });
 
   const ensureStarted = () => {
@@ -1399,16 +1420,17 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
     for (const ev of evs) {
       if (!ev || !ev.text) continue;
       if (ev.type === 'thinking') {
+        pendingThinking = '';
         const idx = ensureThinkingBlock();
         sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: idx,
           delta: { type: 'thinking_delta', thinking: ev.text } });
-        if (toolBlocks.size === 0) notifySuccessOnce();
+        if (!deferSuccess && toolBlocks.size === 0) notifySuccessOnce();
       } else {
         pendingThinking = '';
         const idx = ensureTextBlock();
         sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: idx,
           delta: { type: 'text_delta', text: ev.text } });
-        if (toolBlocks.size === 0) notifySuccessOnce();
+        if (!deferSuccess && toolBlocks.size === 0) notifySuccessOnce();
       }
     }
   };
@@ -1454,7 +1476,7 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
         sse(clientRes, 'content_block_delta', { type: 'content_block_delta', index: idx,
           delta: { type: 'thinking_delta', thinking: pendingThinking } });
         pendingThinking = '';
-        if (toolBlocks.size === 0) notifySuccessOnce();
+        if (!deferSuccess && toolBlocks.size === 0) notifySuccessOnce();
       }
     }
     if (typeof m.content === 'string' && m.content.length) {
@@ -1470,6 +1492,14 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
         const name = tc?.function?.name || '';
         const args = tc?.function?.arguments;
         const jsonBuf = typeof args === 'string' ? args : (args !== undefined ? JSON.stringify(args) : '');
+        if (jsonBuf.length > MAX_TOOL_ARGS_UNITS) {
+          aborted = true;
+          abortProxyTiming(timingEntry);
+          upstreamRes.stop?.();
+          ctx?.onStreamFailed?.();
+          sendInvalidToolArgsError(clientRes, name, 'tool_args_too_large', ctx);
+          return;
+        }
         const entry = { anthropicIndex: null, id, name, jsonBuf };
         toolBlocks.set(idxKey, entry);
       }
@@ -1557,6 +1587,7 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
           aborted = true;
           abortProxyTiming(timingEntry);
           upstreamRes.stop?.();
+          ctx?.onStreamFailed?.();
           sendUpstreamError(clientRes, { status: 502, message: '上游流解析失败次数过多,回复不完整,已中止', noRetry: true, secrets: ctx.secrets });
         }
         return;
@@ -1728,22 +1759,44 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
   }
 }
 
+async function runStreamWithPreRetry(makeStreamFn, clientRes, ctx) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const onClose = () => done({ retry: false });
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      if (typeof clientRes?.off === 'function') clientRes.off('close', onClose);
+      else if (typeof clientRes?.removeListener === 'function') clientRes.removeListener('close', onClose);
+      resolve(val);
+    };
+    if (clientRes?.destroyed && !clientRes?.writableEnded) {
+      done({ retry: false });
+      return;
+    }
+    if (typeof clientRes?.once === 'function') clientRes.once('close', onClose);
+    const innerCtx = {
+      ...ctx,
+      onStreamStarted: () => { ctx?.onStreamStarted?.(); done({ retry: false }); },
+      onStreamFailed: () => { ctx?.onStreamFailed?.(); done({ retry: false }); },
+      onPreStreamError: (chunk) => done({ retry: true, errorChunk: chunk }),
+      onPreStreamNotReply: (raw, sumOverride) => done({ retry: false, notReplyRaw: raw, summaryOverride: sumOverride }),
+    };
+    try {
+      makeStreamFn(innerCtx);
+    } catch {
+      done({ retry: false });
+    }
+  });
+}
+
 async function respondOllamaOk(upstreamResp, wantStream, clientRes, model, ctx) {
   if (wantStream) {
-    return new Promise((resolve) => {
-      let settled = false;
-      const done = (val) => { if (!settled) { settled = true; resolve(val); } };
-      const innerCtx = {
-        ...ctx,
-        onStreamStarted: () => { ctx?.onStreamStarted?.(); done({ retry: false }); },
-        onStreamFailed: () => { ctx?.onStreamFailed?.(); done({ retry: false }); },
-        onPreStreamError: (chunk) => done({ retry: true, errorChunk: chunk }),
-        onPreStreamNotReply: (raw) => done({ retry: false, notReplyRaw: raw }),
-      };
+    return runStreamWithPreRetry((innerCtx) => {
       const s = streamFromWeb(upstreamResp.body);
       ctx.registerStream?.(s);
       streamOllamaToAnthropic(s, clientRes, model, innerCtx);
-    });
+    }, clientRes, ctx);
   }
   const { buf, overflow, failed: readFailed } = await readCapped(upstreamResp.body, OK_BODY_MAX_BYTES);
   if (readFailed) {
@@ -1795,20 +1848,11 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
     const ct = upstreamResp.headers.get('content-type') || '';
     if (/event-stream/i.test(ct)) {
       if (ctx?.allowPreStreamRetry) {
-        return new Promise((resolve) => {
-          let settled = false;
-          const done = (val) => { if (!settled) { settled = true; resolve(val); } };
-          const innerCtx = {
-            ...ctx,
-            onStreamStarted: () => { ctx?.onStreamStarted?.(); done({ retry: false }); },
-            onStreamFailed: () => { ctx?.onStreamFailed?.(); done({ retry: false }); },
-            onPreStreamError: (chunk) => done({ retry: true, errorChunk: chunk }),
-            onPreStreamNotReply: (raw, sumOverride) => done({ retry: false, notReplyRaw: raw, summaryOverride: sumOverride }),
-          };
+        return runStreamWithPreRetry((innerCtx) => {
           const s = streamFromWeb(upstreamResp.body);
           ctx.registerStream?.(s);
           streamOpenAIToAnthropic(s, clientRes, model, innerCtx);
-        });
+        }, clientRes, ctx);
       }
       const s = streamFromWeb(upstreamResp.body);
       ctx.registerStream?.(s);
@@ -1863,6 +1907,13 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
   }
   if (!j && /(?:^|\n)[^\S\n]*data:/.test(txt)) {
     if (wantStream) {
+      if (ctx?.allowPreStreamRetry) {
+        return runStreamWithPreRetry((innerCtx) => {
+          const s = streamFromWeb(new Response(txt).body);
+          ctx.registerStream?.(s);
+          streamOpenAIToAnthropic(s, clientRes, model, innerCtx, txt);
+        }, clientRes, ctx);
+      }
       const s = streamFromWeb(new Response(txt).body);
       ctx.registerStream?.(s);
       streamOpenAIToAnthropic(s, clientRes, model, ctx, txt);
@@ -1960,6 +2011,7 @@ async function handle(req, clientRes) {
     startedAt,
     failoverTried: 0,
     allowPreStreamRetry: true,
+    hasTools: Array.isArray(upstreamBody.tools) && upstreamBody.tools.length > 0,
     registerStream: (s) => {
       activeStream = s;
       if (clientGone) s?.stop?.();
@@ -2076,15 +2128,48 @@ async function handle(req, clientRes) {
     return next;
   };
 
+  const handlePreStreamErrorChunk = (ec, pickedSlot) => {
+    if (ec.__streamError) {
+      sendUpstreamError(clientRes, {
+        status: 502,
+        message: 'upstream stream error: ' + (ec.__streamError?.message || ''),
+        noRetry: true,
+        secrets: ctx.secrets,
+        headers: buildDiagHeaders({ category: 'network_non_retryable' }, failoverTried),
+      });
+      return { retry: false };
+    }
+    const hit = extractUpstreamErrorSafe(ec, ctx.secrets);
+    const diag = diagnoseUpstreamError({
+      status: 200,
+      codeStatus: hit.codeStatus,
+      message: hit.message,
+      codes: hit.codes,
+      notReply: false,
+      startedAt,
+    });
+    pool.markFailure(pickedSlot.id, { category: diag.category, keyStateHint: diag.keyStateHint, retryAfterMs: diag.retryAfterMs, isAccountSuspended: diag.isAccountSuspended });
+    if (canTryNextKey(diag) && tryPickNextSlot()) {
+      return { retry: true };
+    }
+    if (!clientRes.headersSent) {
+      sendOkBodyError(clientRes, ec, ctx, normalizeContextOverflow, buildDiagHeaders(diag, failoverTried));
+    } else {
+      sendOkBodyError(clientRes, ec, ctx, normalizeContextOverflow);
+    }
+    return { retry: false };
+  };
+
+  let lastErrorPayload = null;
   for (;;) {
     if (clientGone) return;
-    if (totalAttempts >= MAX_TOTAL_UPSTREAM_ATTEMPTS) return;
+    if (totalAttempts >= MAX_TOTAL_UPSTREAM_ATTEMPTS) break;
 
     const baseHeadersTimeout = resolveUpstreamHeadersTimeoutMs();
+    const remBudget = FAILOVER_BUDGET_MS - (Date.now() - startedAt);
     const timeoutMs = failoverTried > 0
-      ? Math.min(baseHeadersTimeout, Math.max(0, FAILOVER_BUDGET_MS - (Date.now() - startedAt)))
+      ? Math.max(100, Math.min(baseHeadersTimeout, remBudget))
       : baseHeadersTimeout;
-    if (failoverTried > 0 && timeoutMs <= 1000) return;
 
     triedKeyIds.add(slot.id);
     totalAttempts += 1;
@@ -2154,35 +2239,8 @@ async function handle(req, clientRes) {
         return;
       }
       if (outcome && outcome.retry && outcome.errorChunk) {
-        const ec = outcome.errorChunk;
-        if (ec.__streamError) {
-          sendUpstreamError(clientRes, {
-            status: 502,
-            message: 'upstream stream error: ' + (ec.__streamError?.message || ''),
-            noRetry: true,
-            secrets: ctx.secrets,
-            headers: buildDiagHeaders({ category: 'network_non_retryable' }, failoverTried),
-          });
-          return;
-        }
-        const hit = extractUpstreamErrorSafe(ec, ctx.secrets);
-        const diag = diagnoseUpstreamError({
-          status: 200,
-          codeStatus: hit.codeStatus,
-          message: hit.message,
-          codes: hit.codes,
-          notReply: false,
-          startedAt,
-        });
-        pool.markFailure(pickedSlot.id, { category: diag.category, keyStateHint: diag.keyStateHint, retryAfterMs: diag.retryAfterMs, isAccountSuspended: diag.isAccountSuspended });
-        if (canTryNextKey(diag) && tryPickNextSlot()) {
-          continue;
-        }
-        if (!clientRes.headersSent) {
-          sendOkBodyError(clientRes, ec, ctx, normalizeContextOverflow, buildDiagHeaders(diag, failoverTried));
-        } else {
-          sendOkBodyError(clientRes, ec, ctx, normalizeContextOverflow);
-        }
+        const res = handlePreStreamErrorChunk(outcome.errorChunk, pickedSlot);
+        if (res.retry) continue;
       }
       return;
     }
@@ -2212,25 +2270,34 @@ async function handle(req, clientRes) {
       continue;
     }
 
-    // OpenAI reasoning_effort 被拒时同 Key 原地剥离重试一次（计入总往返上限 6；二次重试失败或超时落回原 400）
+    // OpenAI reasoning_effort 被拒时同 Key 原地剥离重试一次（受 30s 切换预算与总往返上限 6 约束；二次超时或失败落回原 400）
     let finalRespStatus = upstreamResp.status;
     let finalCt = ct;
     let finalRespHeaders = upstreamResp.headers;
-    if (!usingOllama && !reasoningEffortStripped && currentOpenAIReq.reasoning_effort && /reasoning_effort|unsupported parameter|unknown parameter/i.test(txt) && totalAttempts < MAX_TOTAL_UPSTREAM_ATTEMPTS) {
+    const remForStrip = FAILOVER_BUDGET_MS - (Date.now() - startedAt);
+    const canStripRetry = !usingOllama && !reasoningEffortStripped && currentOpenAIReq.reasoning_effort
+      && /reasoning_effort|unsupported parameter|unknown parameter/i.test(txt)
+      && totalAttempts < MAX_TOTAL_UPSTREAM_ATTEMPTS
+      && (failoverTried === 0 || remForStrip > 1000);
+    if (canStripRetry) {
       reasoningEffortStripped = true;
       totalAttempts += 1;
       const retryReq = { ...currentOpenAIReq };
       delete retryReq.reasoning_effort;
       currentOpenAIReq = retryReq;
+      const stripTimeoutMs = failoverTried > 0 ? Math.max(100, Math.min(baseHeadersTimeout, remForStrip)) : baseHeadersTimeout;
       try {
-        const retryResp = await postUpstream(targetUrl, retryReq, pickedSlot.key, baseHeadersTimeout);
+        const retryResp = await postUpstream(targetUrl, retryReq, pickedSlot.key, stripTimeoutMs);
         if (clientGone) return;
         if (retryResp.ok) {
           const outcome = await respondOk(retryResp, wantStream, clientRes, body.model, ctx);
           if (outcome && outcome.notReplyRaw !== undefined) {
             sendNotReplyError(clientRes, outcome.notReplyRaw, ctx, outcome.summaryOverride);
-          } else if (outcome && outcome.retry && outcome.errorChunk) {
-            sendOkBodyError(clientRes, outcome.errorChunk, ctx, normalizeContextOverflow);
+            return;
+          }
+          if (outcome && outcome.retry && outcome.errorChunk) {
+            const res = handlePreStreamErrorChunk(outcome.errorChunk, pickedSlot);
+            if (res.retry) continue;
           }
           return;
         }
@@ -2260,15 +2327,17 @@ async function handle(req, clientRes) {
       isAccountSuspended: diag.isAccountSuspended,
     });
 
-    if (canTryNextKey(diag) && tryPickNextSlot()) {
-      continue;
-    }
-
     const outHeaders = buildDiagHeaders(diag, failoverTried);
     if (diag.category === 'rate_limited' && diag.retryAfterMs) {
       outHeaders['Retry-After'] = String(Math.max(1, Math.ceil(diag.retryAfterMs / 1000)));
     }
     const rewrite = diag.status === 400 || diag.status === 413 ? normalizeContextOverflow : undefined;
+    lastErrorPayload = { status: diag.status, message: reason.message, noRetry: diag.noRetry, rewrite, headers: outHeaders };
+
+    if (canTryNextKey(diag) && tryPickNextSlot()) {
+      continue;
+    }
+
     sendUpstreamError(clientRes, {
       status: diag.status,
       message: reason.message,
@@ -2278,6 +2347,20 @@ async function handle(req, clientRes) {
       headers: outHeaders,
     });
     return;
+  }
+
+  if (!clientGone && !clientRes.writableEnded) {
+    if (lastErrorPayload) {
+      sendUpstreamError(clientRes, { ...lastErrorPayload, secrets: ctx.secrets });
+    } else {
+      sendUpstreamError(clientRes, {
+        status: 502,
+        message: 'upstream retry attempts exhausted',
+        noRetry: true,
+        secrets: ctx.secrets,
+        headers: buildDiagHeaders({ category: 'unknown' }, failoverTried),
+      });
+    }
   }
 }
 
