@@ -145,7 +145,9 @@ test('R2: contextHintsMatchAsync 异步限时比对，慢盘超时安全返回 f
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'r320-r2-'));
   const other = fs.mkdtempSync(path.join(os.tmpdir(), 'r320-r2-other-'));
   try {
-    const meta = { projectHash: 'proj-hash-1', cwd: tmp, canonicalCwd: safePath.canonicalCwd(tmp) };
+    const { canonical } = await safePath.canonicalCwdWithin(tmp);
+    assert.ok(canonical, 'canonicalCwdWithin 应返回非空 canonical 路径');
+    const meta = { projectHash: 'proj-hash-1', cwd: tmp, canonicalCwd: canonical };
     assert.equal(await chatMod.contextHintsMatchAsync({ projectHash: 'proj-hash-1', cwd: tmp }, meta), true, '一致目录应匹配');
     assert.equal(await chatMod.contextHintsMatchAsync({ projectHash: 'proj-hash-1', cwd: other }, meta), false, '不同目录应拒绝');
 
@@ -227,8 +229,13 @@ test('G1 回归: /api/chat 与 /api/chat/btw 对不存在目录、非目录文�
     assert.equal(await proc.waitReady(15000), true, `后端未就绪，stderr=${proc.stderr}`);
     const base = `http://127.0.0.1:${port}`;
 
-    // /api/chat: 不存在目录 / 普通文件 / Windows UNC
-    for (const badCwd of [missingDir, regularFile]) {
+    // Windows 实机额外覆盖 UNC 网络路径；非 Windows 平台下 R1 已通过注入 platform: 'win32' 验证 UNC 零碰盘
+    const badCwds = process.platform === 'win32'
+      ? [missingDir, regularFile, '\\\\fileserver\\share\\proj']
+      : [missingDir, regularFile];
+
+    // /api/chat: 不存在目录 / 普通文件 / Windows UNC（win32）
+    for (const badCwd of badCwds) {
       const r = await fetch(`${base}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -239,8 +246,8 @@ test('G1 回归: /api/chat 与 /api/chat/btw 对不存在目录、非目录文�
       assert.equal(body.code, 'CHAT_INVALID_CWD');
     }
 
-    // /api/chat/btw: 不存在目录 / 普通文件
-    for (const badCwd of [missingDir, regularFile]) {
+    // /api/chat/btw: 不存在目录 / 普通文件 / Windows UNC（win32）
+    for (const badCwd of badCwds) {
       const r = await fetch(`${base}/api/chat/btw`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
