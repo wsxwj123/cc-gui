@@ -845,6 +845,7 @@ test('T20 [SSH 终端·本机托管交互终端完整生命周期] 打开/工作
     const etid = `ssh-exit-${uniq()}`;
     ews.send({ type: 'term-open', id: etid, cols: 80, rows: 24, sshHostId: ch.json.host.id });
     await ews.next((m) => m.type === 'term-opened' && m.id === etid, 8000);
+    await waitFor(() => exitSrv.readFakeSshPids().length > 0, 5000, 50);
     const livePids = exitSrv.readFakeSshPids();
     assert.ok(livePids.length > 0);
     ews.close();
