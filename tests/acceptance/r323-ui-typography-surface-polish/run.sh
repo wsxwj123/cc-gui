@@ -12,7 +12,29 @@ set -euo pipefail
 
 SUITE="$(cd "$(dirname "$0")" && pwd)"
 WORKTREE="$(cd "$SUITE/../../.." && pwd)"
-MAIN_REPO="$(cd "$WORKTREE/../../.." 2>/dev/null && pwd || pwd)"
+resolve_main_repo() {
+  local common_dir
+  common_dir="$(git -C "$WORKTREE" rev-parse --git-common-dir 2>/dev/null || true)"
+  if [ -n "$common_dir" ]; then
+    case "$common_dir" in
+      /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
+      *) common_dir="$WORKTREE/$common_dir" ;;
+    esac
+    if [ -d "$common_dir" ]; then
+      (cd "$common_dir" && cd .. && pwd)
+      return 0
+    fi
+  fi
+  case "$WORKTREE" in
+    */.claude/worktrees/*)
+      (cd "$WORKTREE/../../.." && pwd)
+      ;;
+    *)
+      printf '%s\n' "$WORKTREE"
+      ;;
+  esac
+}
+MAIN_REPO="$(resolve_main_repo)"
 OUT_BASE="${R323_OUTPUT_DIR:-$MAIN_REPO/.devflow/pw-results-r323/test-output}"
 RUN_DIR="/private/var/tmp/cgui-r323-runtime-$$"
 ROOT="$RUN_DIR/runtime-data"
