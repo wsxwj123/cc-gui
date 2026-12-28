@@ -289,8 +289,9 @@ const noProxy = async () => null;
   const ensureBody = src.slice(src.indexOf('async function ensureOfficialMarketplace'));
   assert.ok(!ensureBody.slice(0, ensureBody.indexOf('}')).includes('catch {}'), 't8: ensureOfficialMarketplace 不得再 catch{} 吞错');
   assert.match(src, /await installPluginWithRefresh\(/, 't8: install 路由接重试逻辑');
-  assert.match(src, /env: env \? \{ \.\.\.env \} : \{ \.\.\.process\.env, \.\.\.\(extraEnv \|\| \{\}\) \}/,
+  assert.match(src, /const childEnv = env \? \{ \.\.\.env \} : \{ \.\.\.process\.env, \.\.\.\(extraEnv \|\| \{\}\) \};/,
     't8: runClaude 可接受完整安全env副本');
+  assert.match(src, /env: childEnv,/, 't8: runClaude 将安全副本 childEnv 传入 execFileP');
   assert.ok(!src.includes('sh -lc'), 't8: Windows 红线 —— 不得用 sh -lc');
 
   assert.equal(pluginInstallErrorMessage({ message: '代理不可达' }), '代理不可达',

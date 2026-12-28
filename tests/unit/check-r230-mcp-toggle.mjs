@@ -127,6 +127,8 @@ const wantSettings = (days) => [
   { ...PROBE_SETTINGS, cleanupPeriodDays: days },
   { ...PROBE_SETTINGS, allowedMcpServers: [{ serverName: 'srv' }], cleanupPeriodDays: days },
 ];
+// r313: 探测进程在 CLI 版本未知时经 0600 临时文件投递 settings，版本 ≥2.1.358 时经 initialize 传对象；两态统一解包校验内容。
+const readSettingsOpt = (s) => (typeof s === 'string' ? JSON.parse(fs.readFileSync(s, 'utf-8')) : s);
 
 // ── 第 1 项:cliConfigDir 与修复一 ──
 await check('A1 cliConfigDir:非空绝对路径 → 该目录及其 settings.json、.claude.json;非空相对路径 → { unsafe: true };没有或为空 → 家目录默认', () => {
@@ -152,7 +154,7 @@ await check('A1 cliConfigDir:非空绝对路径 → 该目录及其 settings.jso
 
 await check('A2 带 CLAUDE_CONFIG_DIR(绝对路径):三类读清单的进程按 <该目录>/settings.json 取保留天数,不读家目录那份(R229-10);进程拿到同一个变量', async () => {
   const r = await probeThree({ env: () => ({ PATH: '/usr/bin', CLAUDE_CONFIG_DIR: CFG }) });
-  assert.deepEqual(r.options.map((o) => o.settings), wantSettings(60));
+  assert.deepEqual(r.options.map((o) => readSettingsOpt(o.settings)), wantSettings(60));
   assert.deepEqual(r.readPaths, Array(3).fill(path.join(CFG, 'settings.json')), '每次起进程现读,只读配置目录那份');
   for (const o of r.options) assert.equal(o.env.CLAUDE_CONFIG_DIR, CFG);
   // 配置目录里的设置:没有文件 → 30(家目录写着 7 也不用);坏 JSON、超上限、读不出 → 36500
@@ -163,14 +165,14 @@ await check('A2 带 CLAUDE_CONFIG_DIR(绝对路径):三类读清单的进程按 
     fs.mkdirSync(cfg, { recursive: true });
     if (text !== null) put(path.join(cfg, 'settings.json'), text);
     const c = await probeThree({ env: () => ({ CLAUDE_CONFIG_DIR: cfg }), ...(readFile ? { readFile } : {}) });
-    assert.deepEqual(c.options.map((o) => o.settings), wantSettings(want), label);
+    assert.deepEqual(c.options.map((o) => readSettingsOpt(o.settings)), wantSettings(want), label);
   }
 });
 
 await check('A3 CLAUDE_CONFIG_DIR 是相对路径(配置目录不确定):三类进程的保留天数一律 36500,不读任何个人设置', async () => {
   for (const rel of ['rel-cfg', '~/cfg', './.claude']) {
     const r = await probeThree({ env: () => ({ CLAUDE_CONFIG_DIR: rel }) });
-    assert.deepEqual(r.options.map((o) => o.settings), wantSettings(36500), rel);
+    assert.deepEqual(r.options.map((o) => readSettingsOpt(o.settings)), wantSettings(36500), rel);
     assert.deepEqual(r.readPaths, [], rel);
   }
 });
@@ -178,7 +180,7 @@ await check('A3 CLAUDE_CONFIG_DIR 是相对路径(配置目录不确定):三类�
 await check('A4 没设或为空:读家目录的 ~/.claude/settings.json(r229 行为不变),配置目录 CFG 不读', async () => {
   for (const env of [{ PATH: '/usr/bin' }, { CLAUDE_CONFIG_DIR: '' }]) {
     const r = await probeThree({ env: () => ({ ...env }) });
-    assert.deepEqual(r.options.map((o) => o.settings), wantSettings(7), JSON.stringify(env));
+    assert.deepEqual(r.options.map((o) => readSettingsOpt(o.settings)), wantSettings(7), JSON.stringify(env));
     assert.deepEqual(r.readPaths, Array(3).fill(path.join(HOME, '.claude', 'settings.json')));
   }
 });
@@ -293,7 +295,7 @@ await check('A10 默认环境(不注入 env,走 cleanChildEnv):后端带 CLAUDE_
     await cat.readCommands({ cwd: WS });
     await cat.readMcpTools({ cwd: WS, name: 'srv' });
     assert.equal(sdk.calls.length, 2);
-    for (const c of sdk.calls) assert.deepEqual([c.options.env.CLAUDE_CONFIG_DIR, c.options.settings.cleanupPeriodDays], [CFG, 60]);
+    for (const c of sdk.calls) assert.deepEqual([c.options.env.CLAUDE_CONFIG_DIR, readSettingsOpt(c.options.settings).cleanupPeriodDays], [CFG, 60]);
   } finally { delete process.env.CLAUDE_CONFIG_DIR; }
 });
 
@@ -324,7 +326,7 @@ await check('B1 名字合放行名单(字母、数字、-、_)→ { serverName }
   for (const n of ['srv-ok_1', 'A9', '__proto__', 'constructor']) assert.deepEqual(await cat.allowEntryFor(f.ws, n), { serverName: n });
   const r = await cat.readMcpTools({ cwd: f.ws, name: 'srv-ok_1' });
   assert.equal(r.status, 'connected');
-  assert.deepEqual(sdk.calls[0].options.settings.allowedMcpServers, [{ serverName: 'srv-ok_1' }]);
+  assert.deepEqual(readSettingsOpt(sdk.calls[0].options.settings).allowedMcpServers, [{ serverName: 'srv-ok_1' }]);
   assert.equal(readPaths.some((p) => p.endsWith('.claude.json') || p.endsWith('.mcp.json')), false, '不读配置');
 });
 
@@ -349,7 +351,7 @@ await check('B2 名字含点 / 空格的 stdio:按 local → project → user �
   const r = await cat.readMcpTools({ cwd: f.ws, name });
   assert.deepEqual([r.status, r.tools.map((t) => t.name), r.native.origin], ['connected', ['t1'], 'probe']);
   const o = sdk.calls[0].options;
-  assert.deepEqual(o.settings, { ...PROBE_SETTINGS, allowedMcpServers: [{ serverCommand: ['/opt/user-cmd'] }], cleanupPeriodDays: 30 });
+  assert.deepEqual(readSettingsOpt(o.settings), { ...PROBE_SETTINGS, allowedMcpServers: [{ serverCommand: ['/opt/user-cmd'] }], cleanupPeriodDays: 30 });
   assert.equal(JSON.stringify(o).includes(SECRET), false, '进程选项里没有 env');
   assert.deepEqual([o.mcpServers, o.strictMcpConfig], [undefined, undefined], '不带临时 MCP 配置');
   f.store({ mcpServers: { 'u space': stdioEntry('/opt/space-cmd', '-a') } });
@@ -402,7 +404,7 @@ await check('B5 按启动命令放行后结果里仍没有它 → 409 文案丙(
   const e = await errOf(cat.readMcpTools({ cwd: f.ws, name: 's.dot' }));
   assert.deepEqual([e?.status, e?.code, e?.message], [409, 'MCP_NAME_UNSUPPORTED', MSG.notListed]);
   assert.equal(sdk.calls.length, 1);
-  assert.deepEqual(sdk.calls[0].options.settings.allowedMcpServers, [{ serverCommand: ['/opt/s', '--x'] }]);
+  assert.deepEqual(readSettingsOpt(sdk.calls[0].options.settings).allowedMcpServers, [{ serverCommand: ['/opt/s', '--x'] }]);
   await sleep(150);
   assert.ok(sdk.dead.has(sdk.calls[0].pid), '进程已关');
   const e2 = await errOf(cat.readMcpTools({ cwd: f.ws, name: 'plain' }));
@@ -771,7 +773,7 @@ await check('D3 没有空闲会话 → 中和进程:strictMcpConfig + 空 mcpSer
   await sleep(250);
   const o = sdk.calls[0].options;
   assert.deepEqual([o.cwd, o.settingSources, o.strictMcpConfig, o.mcpServers, o.persistSession], [f.ws, ['user', 'project', 'local'], true, {}, false]);
-  assert.deepEqual(o.settings, { ...PROBE_SETTINGS, cleanupPeriodDays: 30 });
+  assert.deepEqual(readSettingsOpt(o.settings), { ...PROBE_SETTINGS, cleanupPeriodDays: 30 });
   const [p1id, p2id] = sdk.calls.map((c) => c.pid);
   const at = (s) => sdk.events.indexOf(s);
   assert.ok(at(`toggle:${p1id}`) < at('resolved:1') && at('resolved:1') < at(`close:${p1id}`), sdk.events.join(' '));
