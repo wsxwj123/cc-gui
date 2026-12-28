@@ -53,14 +53,14 @@ export function SlashCommandMenu({
   const notice = slashNativeNotice(native);
   return (
     <div className={className}>
-      <div className="px-3 py-2 text-[10px] text-ink-muted uppercase tracking-wider font-body border-b border-white/20 flex items-center justify-between">
+      <div className="px-3 py-2 text-[0.75rem] text-ink-muted uppercase tracking-wider font-body border-b border-white/20 flex items-center justify-between">
         <span>Slash 命令</span>
         <span className="text-ink-ghost">
           {commands.length} 个 · {provider}{!isAnthropic && ' (cc switch)'}
         </span>
       </div>
       {notice && (
-        <div role="status" className="px-3 py-1.5 text-[10.5px] leading-snug text-warning bg-warning/10 border-b border-white/20 font-body break-words">
+        <div role="status" className="px-3 py-1.5 text-[0.75rem] leading-snug text-warning bg-warning/10 border-b border-white/20 font-body break-words">
           {notice}
         </div>
       )}
@@ -92,23 +92,23 @@ export function SlashCommandMenu({
             <span className={`text-xs font-mono shrink-0 ${blocked ? 'line-through text-ink-ghost' : 'text-ink-soft'}`}>
               {c.name}
             </span>
-            <span className="text-[11px] text-ink-faint font-body truncate flex-1">{c.desc}</span>
+            <span className="text-[0.75rem] text-ink-faint font-body truncate flex-1">{c.desc}</span>
             {interactiveOnly && (
-              <span className="text-[9px] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono shrink-0" title="仅交互式终端可用">
+              <span className="text-[0.6875rem] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono shrink-0" title="仅交互式终端可用">
                 TUI
               </span>
             )}
             {partial && (
-              <span className="text-[9px] px-1 py-0.5 bg-warning/10 text-warning rounded font-mono shrink-0">
+              <span className="text-[0.6875rem] px-1 py-0.5 bg-warning/10 text-warning rounded font-mono shrink-0">
                 partial
               </span>
             )}
             {blocked && (
-              <span className="text-[9px] px-1 py-0.5 bg-error/10 text-error rounded font-mono shrink-0">
+              <span className="text-[0.6875rem] px-1 py-0.5 bg-error/10 text-error rounded font-mono shrink-0">
                 仅订阅
               </span>
             )}
-            <span className="text-[9px] px-1 py-0.5 bg-canvas-deep text-ink-ghost rounded font-mono shrink-0">
+            <span className="text-[0.6875rem] px-1 py-0.5 bg-canvas-deep text-ink-ghost rounded font-mono shrink-0">
               {c.source === 'mcp' && c.mcpKind === 'skill' ? 'MCP 技能' : (TYPE_LABELS[c.source] || TYPE_LABELS.other)}
             </span>
           </button>

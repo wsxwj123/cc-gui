@@ -337,7 +337,7 @@ export function RightPanelHeader({
           data-scope-kind={projectScoped ? 'project' : 'global'}
           data-scope-locked={isLocked && projectScoped ? '1' : '0'}
           title={scopeTitle}
-          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-control text-[10.5px] font-body min-w-0 flex-1 max-w-[180px] truncate ${
+          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-control text-[0.75rem] font-body min-w-0 flex-1 max-w-[180px] truncate ${
             projectScoped && isLocked
               ? 'bg-accent-subtle text-accent'
               : 'bg-[var(--cg-hover)] text-ink-muted'
@@ -355,7 +355,7 @@ export function RightPanelHeader({
           <span
             data-testid="right-panel-overlay-badge"
             title="窗口较窄，面板已自动转为浮动覆盖层，拉宽窗口后自动恢复停靠"
-            className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-body bg-amber-500/12 text-amber-700 border border-amber-500/30 whitespace-nowrap"
+            className="shrink-0 px-1.5 py-0.5 rounded text-[0.75rem] font-body bg-amber-500/12 text-amber-700 border border-amber-500/30 whitespace-nowrap"
           >
             窄窗浮动
           </span>

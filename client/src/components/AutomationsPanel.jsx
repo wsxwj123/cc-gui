@@ -365,14 +365,14 @@ function RunStatusPill({ status, phase }) {
   if (status === 'running') {
     if (phase === 'queued') {
       return (
-        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body bg-warning/15 text-warning shrink-0">
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body bg-warning/15 text-warning shrink-0">
           <Clock size={10} />
           排队中
         </span>
       );
     }
     return (
-      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body bg-success/15 text-success shrink-0">
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body bg-success/15 text-success shrink-0">
         <Loader2 size={10} className="animate-spin" />
         执行中
       </span>
@@ -380,7 +380,7 @@ function RunStatusPill({ status, phase }) {
   }
   if (status === 'succeeded') {
     return (
-      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body bg-success/15 text-success shrink-0">
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body bg-success/15 text-success shrink-0">
         <CheckCircle2 size={10} />
         已完成
       </span>
@@ -388,7 +388,7 @@ function RunStatusPill({ status, phase }) {
   }
   if (status === 'failed') {
     return (
-      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body bg-error-subtle text-error shrink-0">
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body bg-error-subtle text-error shrink-0">
         <XCircle size={10} />
         失败
       </span>
@@ -396,14 +396,14 @@ function RunStatusPill({ status, phase }) {
   }
   if (status === 'timed_out') {
     return (
-      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body bg-warning/15 text-warning shrink-0">
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body bg-warning/15 text-warning shrink-0">
         <AlertTriangle size={10} />
         超时
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body bg-canvas-deep/70 text-ink-muted shrink-0">
+    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body bg-canvas-deep/70 text-ink-muted shrink-0">
       <CircleSlash size={10} />
       已中止
     </span>
@@ -915,7 +915,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
 
             {/* 任务名称 */}
             <label className="block space-y-1">
-              <span className="text-[11px] font-medium text-ink-soft">任务名称</span>
+              <span className="text-[0.75rem] font-medium text-ink-soft">任务名称</span>
               <input
                 type="text"
                 data-testid="automation-input-name"
@@ -930,13 +930,13 @@ export function AutomationsPanel({ onOpenSession = null }) {
             {/* 目标工作区 */}
             <div className="space-y-1">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-ink-soft">目标工作区（须已信任）</span>
+                <span className="text-[0.75rem] font-medium text-ink-soft">目标工作区（须已信任）</span>
                 <div className="flex items-center gap-1.5">
                   {isTauri() && (
                     <button
                       type="button"
                       onClick={handlePickCwd}
-                      className="text-[10.5px] text-ink-muted hover:text-ink inline-flex items-center gap-0.5"
+                      className="text-[0.75rem] text-ink-muted hover:text-ink inline-flex items-center gap-0.5"
                     >
                       <FolderOpen size={11} />
                       选择目录
@@ -946,7 +946,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                     <button
                       type="button"
                       onClick={() => setCustomCwdInput((v) => !v)}
-                      className="text-[10.5px] text-ink-muted hover:text-ink"
+                      className="text-[0.75rem] text-ink-muted hover:text-ink"
                     >
                       {customCwdInput ? '从列表选' : '手填路径'}
                     </button>
@@ -975,7 +975,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                 </select>
               )}
               {formValues.cwd && (
-                <div className="text-[10.5px] text-ink-faint font-mono truncate" title={formValues.cwd}>
+                <div className="text-[0.75rem] text-ink-faint font-mono truncate" title={formValues.cwd}>
                   {formValues.cwd}
                 </div>
               )}
@@ -984,8 +984,8 @@ export function AutomationsPanel({ onOpenSession = null }) {
             {/* 提示词 */}
             <label className="block space-y-1">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-ink-soft">任务提示词（Prompt）</span>
-                <span className="text-[10px] font-mono text-ink-faint tabular-nums">
+                <span className="text-[0.75rem] font-medium text-ink-soft">任务提示词（Prompt）</span>
+                <span className="text-[0.75rem] font-mono text-ink-faint tabular-nums">
                   {[...formValues.prompt].length} / 32768
                 </span>
               </div>
@@ -1001,14 +1001,14 @@ export function AutomationsPanel({ onOpenSession = null }) {
 
             {/* 调度计划 */}
             <div className="rounded-lg border border-canvas-deep bg-canvas-warm/50 p-2.5 space-y-2.5">
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink-soft">
+              <div className="flex items-center gap-1.5 text-[0.75rem] font-medium text-ink-soft">
                 <Calendar size={12} className="text-ink-muted" />
                 日程与时区
               </div>
 
               <div className="grid grid-cols-2 gap-2">
                 <label className="space-y-1">
-                  <span className="text-[10.5px] text-ink-muted">执行频率</span>
+                  <span className="text-[0.75rem] text-ink-muted">执行频率</span>
                   <select
                     data-testid="automation-schedule-preset"
                     value={formValues.preset}
@@ -1022,7 +1022,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                 </label>
 
                 <label className="space-y-1">
-                  <span className="text-[10.5px] text-ink-muted">时区（IANA）</span>
+                  <span className="text-[0.75rem] text-ink-muted">时区（IANA）</span>
                   <select
                     data-testid="automation-select-tz"
                     value={formValues.timezone}
@@ -1038,7 +1038,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
 
               {formValues.scheduleType === 'cron' ? (
                 <label className="block space-y-1">
-                  <span className="text-[10.5px] text-ink-muted">5 段 Cron 表达式（分 时 日 月 周）</span>
+                  <span className="text-[0.75rem] text-ink-muted">5 段 Cron 表达式（分 时 日 月 周）</span>
                   <input
                     type="text"
                     value={formValues.cronExpr}
@@ -1049,7 +1049,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                 </label>
               ) : (
                 <label className="block space-y-1">
-                  <span className="text-[10.5px] text-ink-muted">触发日期时间</span>
+                  <span className="text-[0.75rem] text-ink-muted">触发日期时间</span>
                   <input
                     type="datetime-local"
                     value={formValues.runAtLocal}
@@ -1062,7 +1062,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
               {/* 实时日程预览 */}
               <div
                 data-testid="automation-schedule-preview"
-                className="rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-2 text-[11px] space-y-1"
+                className="rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-2 text-[0.75rem] space-y-1"
               >
                 {previewState.loading ? (
                   <div className="flex items-center gap-1.5 text-ink-faint">
@@ -1078,10 +1078,10 @@ export function AutomationsPanel({ onOpenSession = null }) {
                   <>
                     <div className="flex items-center justify-between gap-2 text-ink font-medium">
                       <span className="truncate">{previewState.data.scheduleText}</span>
-                      <span className="text-[10px] font-mono text-ink-faint shrink-0">{previewState.data.timezone}</span>
+                      <span className="text-[0.75rem] font-mono text-ink-faint shrink-0">{previewState.data.timezone}</span>
                     </div>
                     {Array.isArray(previewState.data.nextRuns) && previewState.data.nextRuns.length > 0 && (
-                      <div className="text-[10.5px] text-ink-muted space-y-0.5">
+                      <div className="text-[0.75rem] text-ink-muted space-y-0.5">
                         <div className="text-ink-faint">未来触发时间：</div>
                         <div className="flex flex-wrap gap-1.5 font-mono tabular-nums">
                           {previewState.data.nextRuns.slice(0, 3).map((iso) => (
@@ -1106,7 +1106,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
             <div className="rounded-lg border border-canvas-deep bg-canvas-warm/50 p-2.5 space-y-2.5">
               <div className="grid grid-cols-2 gap-2">
                 <label className="space-y-1">
-                  <span className="text-[10.5px] text-ink-muted">权限模式</span>
+                  <span className="text-[0.75rem] text-ink-muted">权限模式</span>
                   <select
                     data-testid="automation-select-perm"
                     value={formValues.permissionMode}
@@ -1120,7 +1120,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                 </label>
 
                 <label className="space-y-1">
-                  <span className="text-[10.5px] text-ink-muted">会话模式</span>
+                  <span className="text-[0.75rem] text-ink-muted">会话模式</span>
                   <select
                     data-testid="automation-select-session-mode"
                     value={formValues.sessionMode}
@@ -1134,7 +1134,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
               </div>
 
               {formValues.permissionMode === 'bypassPermissions' && (
-                <div className="rounded-md border border-error/30 bg-error-subtle px-2.5 py-2 text-[11px] text-error flex items-start gap-1.5 leading-snug">
+                <div className="rounded-md border border-error/30 bg-error-subtle px-2.5 py-2 text-[0.75rem] text-error flex items-start gap-1.5 leading-snug">
                   <ShieldAlert size={13} className="shrink-0 mt-0.5" />
                   <span>全放行模式会在后台无人值守时跳过命令与文件写入审批，保存前须完成显式二次确认。</span>
                 </div>
@@ -1149,10 +1149,10 @@ export function AutomationsPanel({ onOpenSession = null }) {
                   className="mt-0.5 accent-accent shrink-0"
                 />
                 <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="text-[11px] text-ink font-medium leading-snug">
+                  <div className="text-[0.75rem] text-ink font-medium leading-snug">
                     遇需人工确认时静默拒绝（denyInsteadOfPrompting）
                   </div>
-                  <div className="text-[10.5px] text-ink-faint leading-snug">
+                  <div className="text-[0.75rem] text-ink-faint leading-snug">
                     默认开启，定时任务遇到需人工确认的操作时直接静默拒绝，不阻塞等待；取消勾选后改由无头默认策略拦截。
                   </div>
                 </div>
@@ -1160,7 +1160,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
 
               <div className="grid grid-cols-2 gap-2">
                 <label className="space-y-1">
-                  <span className="text-[10.5px] text-ink-muted">执行环境</span>
+                  <span className="text-[0.75rem] text-ink-muted">执行环境</span>
                   <select
                     data-testid="automation-select-env"
                     value={formValues.executionEnv}
@@ -1173,7 +1173,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                 </label>
 
                 <label className="space-y-1">
-                  <span className="text-[10.5px] text-ink-muted">错过窗口策略</span>
+                  <span className="text-[0.75rem] text-ink-muted">错过窗口策略</span>
                   <select
                     data-testid="automation-select-missed-policy"
                     value={formValues.missedPolicy}
@@ -1188,7 +1188,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
 
               {formValues.executionEnv === 'worktree' && (
                 <label className="block space-y-1">
-                  <span className="text-[10.5px] text-ink-muted">Worktree 基线分支/提交（可选，默认 HEAD）</span>
+                  <span className="text-[0.75rem] text-ink-muted">Worktree 基线分支/提交（可选，默认 HEAD）</span>
                   <input
                     type="text"
                     value={formValues.worktreeBaseRef}
@@ -1201,7 +1201,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
 
               <div className="grid grid-cols-2 gap-2">
                 <label className="space-y-1">
-                  <span className="text-[10.5px] text-ink-muted">超时熔断（1–60 分钟）</span>
+                  <span className="text-[0.75rem] text-ink-muted">超时熔断（1–60 分钟）</span>
                   <input
                     type="number"
                     data-testid="automation-input-timeout"
@@ -1216,7 +1216,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
 
                 {formValues.missedPolicy === 'catch_up_once' ? (
                   <label className="space-y-1">
-                    <span className="text-[10.5px] text-ink-muted">补跑宽限（分钟）</span>
+                    <span className="text-[0.75rem] text-ink-muted">补跑宽限（分钟）</span>
                     <input
                       type="number"
                       min={5}
@@ -1229,7 +1229,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                   </label>
                 ) : (
                   <label className="space-y-1">
-                    <span className="text-[10.5px] text-ink-muted">指定模型（可选）</span>
+                    <span className="text-[0.75rem] text-ink-muted">指定模型（可选）</span>
                     <input
                       type="text"
                       value={formValues.model}
@@ -1243,7 +1243,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
 
               {formValues.missedPolicy === 'catch_up_once' && (
                 <label className="block space-y-1">
-                  <span className="text-[10.5px] text-ink-muted">指定模型（可选，留空跟随全局当前模型）</span>
+                  <span className="text-[0.75rem] text-ink-muted">指定模型（可选，留空跟随全局当前模型）</span>
                   <input
                     type="text"
                     value={formValues.model}
@@ -1256,7 +1256,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
             </div>
 
             {!isEdit && (
-              <div className="text-[11px] text-ink-faint leading-snug px-0.5">
+              <div className="text-[0.75rem] text-ink-faint leading-snug px-0.5">
                 新建任务默认保存为暂停状态，建议先点「立即试跑」确认效果，再开启定时调度。
               </div>
             )}
@@ -1315,13 +1315,13 @@ export function AutomationsPanel({ onOpenSession = null }) {
                   <div className="flex items-start gap-2.5">
                     <ShieldAlert size={18} className="text-error shrink-0 mt-0.5" />
                     <div className="space-y-1 min-w-0">
-                      <div className="text-[13px] font-medium text-ink">
+                      <div className="text-[0.8125rem] font-medium text-ink">
                         确认启用全放行模式（bypassPermissions）
                       </div>
                       <p className="text-xs text-ink-soft leading-relaxed">
                         后台无人值守执行时将自动放行工作区内的文件修改与命令执行，请确认任务提示词与目标工作区可控。
                       </p>
-                      <div className="text-[11px] font-mono text-ink-muted bg-canvas-warm border border-canvas-deep rounded px-2 py-1 truncate">
+                      <div className="text-[0.75rem] font-mono text-ink-muted bg-canvas-warm border border-canvas-deep rounded px-2 py-1 truncate">
                         {formValues.cwd}
                       </div>
                     </div>
@@ -1371,7 +1371,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
             type="button"
             data-testid="automations-tab-inbox"
             onClick={() => setActiveTab('inbox')}
-            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] transition-colors ${
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] transition-colors ${
               activeTab === 'inbox'
                 ? 'bg-canvas text-ink font-medium shadow-xs'
                 : 'text-ink-muted hover:text-ink'
@@ -1380,7 +1380,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
             <History size={12} />
             <span>收件箱</span>
             {summary.unreadCount > 0 && (
-              <span className="px-1 min-w-[16px] h-[15px] rounded-full bg-red-500 text-white text-[9.5px] font-mono inline-flex items-center justify-center tabular-nums">
+              <span className="px-1 min-w-[16px] h-[15px] rounded-full bg-red-500 text-white text-[0.6875rem] font-mono inline-flex items-center justify-center tabular-nums">
                 {summary.unreadCount > 99 ? '99+' : summary.unreadCount}
               </span>
             )}
@@ -1389,7 +1389,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
             type="button"
             data-testid="automations-tab-tasks"
             onClick={() => setActiveTab('tasks')}
-            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11.5px] transition-colors ${
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] transition-colors ${
               activeTab === 'tasks'
                 ? 'bg-canvas text-ink font-medium shadow-xs'
                 : 'text-ink-muted hover:text-ink'
@@ -1397,19 +1397,19 @@ export function AutomationsPanel({ onOpenSession = null }) {
           >
             <ListChecks size={12} />
             <span>任务</span>
-            <span className="text-[10px] font-mono text-ink-faint tabular-nums">{summary.totalTasks}</span>
+            <span className="text-[0.75rem] font-mono text-ink-faint tabular-nums">{summary.totalTasks}</span>
           </button>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <label className="inline-flex items-center gap-1 text-[10.5px] text-ink-muted" title="全局最大并发运行数（1–5）">
+          <label className="inline-flex items-center gap-1 text-[0.75rem] text-ink-muted" title="全局最大并发运行数（1–5）">
             <span>并发</span>
             <select
               data-testid="automations-concurrency-select"
               aria-label="全局最大并发运行数"
               value={maxConcurrentRuns}
               onChange={handleConcurrencyChange}
-              className="h-6 px-1 rounded border border-canvas-deep bg-canvas text-[11px] font-mono tabular-nums text-ink focus:outline-none focus:border-accent"
+              className="h-6 px-1 rounded border border-canvas-deep bg-canvas text-[0.75rem] font-mono tabular-nums text-ink focus:outline-none focus:border-accent"
             >
               {[1, 2, 3, 4, 5].map((n) => (
                 <option key={n} value={n}>{n}</option>
@@ -1421,7 +1421,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
             type="button"
             data-testid="automations-new-btn"
             onClick={handleOpenCreate}
-            className="h-6 px-2 rounded-md text-[11.5px] inline-flex items-center gap-1 bg-accent hover:bg-accent-hover text-on-accent transition-colors"
+            className="h-6 px-2 rounded-md text-[0.75rem] inline-flex items-center gap-1 bg-accent hover:bg-accent-hover text-on-accent transition-colors"
           >
             <Plus size={12} />
             <span>新建</span>
@@ -1432,7 +1432,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
       {/* 通知/错误横幅 */}
       {notice && (
         <div
-          className={`shrink-0 mx-3 mt-2 px-2.5 py-1.5 rounded-md text-[11.5px] flex items-start justify-between gap-2 border ${
+          className={`shrink-0 mx-3 mt-2 px-2.5 py-1.5 rounded-md text-[0.75rem] flex items-start justify-between gap-2 border ${
             notice.kind === 'error'
               ? 'bg-error-subtle text-error border-error/25'
               : 'bg-canvas-warm text-ink-soft border-canvas-deep'
@@ -1460,7 +1460,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                   type="button"
                   data-testid={f.testId}
                   onClick={() => handleFilterChange(f.id)}
-                  className={`px-2 py-0.5 rounded text-[11px] transition-colors ${
+                  className={`px-2 py-0.5 rounded text-[0.75rem] transition-colors ${
                     runsFilter === f.id
                       ? 'bg-accent-subtle text-accent font-medium'
                       : 'text-ink-muted hover:text-ink hover:bg-canvas-warm'
@@ -1477,7 +1477,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                 data-testid="inbox-mark-all-read"
                 disabled={summary.unreadCount <= 0 || Boolean(busyIds.markAll)}
                 onClick={handleMarkAllRead}
-                className="px-2 py-0.5 rounded text-[11px] text-ink-muted hover:text-ink hover:bg-canvas-warm transition-colors disabled:opacity-40 disabled:pointer-events-none"
+                className="px-2 py-0.5 rounded text-[0.75rem] text-ink-muted hover:text-ink hover:bg-canvas-warm transition-colors disabled:opacity-40 disabled:pointer-events-none"
               >
                 全部已读
               </button>
@@ -1512,7 +1512,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                   <button
                     type="button"
                     onClick={handleOpenCreate}
-                    className="mt-1 inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] bg-canvas-warm border border-canvas-deep text-ink-soft hover:text-ink"
+                    className="mt-1 inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[0.75rem] bg-canvas-warm border border-canvas-deep text-ink-soft hover:text-ink"
                   >
                     <Plus size={11} />
                     创建首个定时任务
@@ -1551,14 +1551,14 @@ export function AutomationsPanel({ onOpenSession = null }) {
                         </span>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
-                        <span className="px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep/70 text-[10px] text-ink-faint">
+                        <span className="px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep/70 text-[0.75rem] text-ink-faint">
                           {TRIGGER_LABELS[run.trigger] || run.trigger}
                         </span>
                         <RunStatusPill status={run.status} phase={run.phase} />
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-ink-faint font-mono">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[0.75rem] text-ink-faint font-mono">
                       <span>{formatPreviewTime(run.startedAt)}</span>
                       {durationText && <span>耗时 {durationText}</span>}
                       {run.cwd && (
@@ -1575,7 +1575,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                     </div>
 
                     {run.executionEnv === 'worktree' && run.worktree && (
-                      <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-ink-muted bg-canvas border border-canvas-deep/70 rounded px-2 py-1">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[0.75rem] text-ink-muted bg-canvas border border-canvas-deep/70 rounded px-2 py-1">
                         <GitBranch size={11} className="shrink-0 text-ink-faint" />
                         <span className="font-mono truncate max-w-[160px]" title={run.worktree.branch || run.worktree.path}>
                           {run.worktree.branch || basenameOfPath(run.worktree.path)}
@@ -1598,14 +1598,14 @@ export function AutomationsPanel({ onOpenSession = null }) {
                     )}
 
                     {run.headlessDenyCount > 0 && (
-                      <div className="flex items-center gap-1 text-[10.5px] text-warning">
+                      <div className="flex items-center gap-1 text-[0.75rem] text-warning">
                         <ShieldAlert size={11} className="shrink-0" />
                         <span>无人值守模式已自动拦截 {run.headlessDenyCount} 次需人工确认的操作</span>
                       </div>
                     )}
 
                     {run.sessionFallback && (
-                      <div className="text-[10.5px] text-ink-muted">
+                      <div className="text-[0.75rem] text-ink-muted">
                         {run.sessionFallback === 'worktree_recreated'
                           ? '原工作树丢失，已重建工作树并新开会话'
                           : '上次会话已删除，已自动新开会话'}
@@ -1613,15 +1613,15 @@ export function AutomationsPanel({ onOpenSession = null }) {
                     )}
 
                     {run.summary && (
-                      <div className="text-[11.5px] text-ink-soft leading-relaxed whitespace-pre-wrap break-words bg-canvas border border-canvas-deep/70 rounded px-2 py-1.5">
+                      <div className="text-[0.75rem] text-ink-soft leading-relaxed whitespace-pre-wrap break-words bg-canvas border border-canvas-deep/70 rounded px-2 py-1.5">
                         {run.summary}
                       </div>
                     )}
 
                     {run.error && (
-                      <div className="text-[11px] text-error bg-error-subtle border border-error/20 rounded px-2 py-1.5 break-words leading-snug">
+                      <div className="text-[0.75rem] text-error bg-error-subtle border border-error/20 rounded px-2 py-1.5 break-words leading-snug">
                         {run.error}
-                        {run.errorCode ? <span className="ml-1 font-mono text-[10px] opacity-80">({run.errorCode})</span> : null}
+                        {run.errorCode ? <span className="ml-1 font-mono text-[0.75rem] opacity-80">({run.errorCode})</span> : null}
                       </div>
                     )}
 
@@ -1632,7 +1632,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                           type="button"
                           data-testid={`run-open-session-${run.id}`}
                           onClick={() => handleOpenRunSession(run)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-accent-subtle text-accent hover:bg-accent/15 transition-colors"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] bg-accent-subtle text-accent hover:bg-accent/15 transition-colors"
                         >
                           <ExternalLink size={11} />
                           打开会话
@@ -1645,7 +1645,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                           data-testid={`run-cancel-${run.id}`}
                           disabled={Boolean(busyIds[`cancel:${run.id}`])}
                           onClick={() => handleCancelRun(run)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-error-subtle text-error hover:opacity-90 border border-error/25 transition-opacity disabled:opacity-50"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] bg-error-subtle text-error hover:opacity-90 border border-error/25 transition-opacity disabled:opacity-50"
                         >
                           {busyIds[`cancel:${run.id}`] ? <Loader2 size={11} className="animate-spin" /> : <Square size={10} />}
                           中止
@@ -1657,7 +1657,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                             data-testid={`run-toggle-read-${run.id}`}
                             disabled={Boolean(busyIds[`read:${run.id}`])}
                             onClick={() => handleToggleRunRead(run)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft transition-colors disabled:opacity-50"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft transition-colors disabled:opacity-50"
                           >
                             <Check size={11} />
                             {run.archived || run.read ? '标未读' : '标已读'}
@@ -1668,7 +1668,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                             data-testid={`run-archive-${run.id}`}
                             disabled={Boolean(busyIds[`arch:${run.id}`])}
                             onClick={() => handleToggleRunArchive(run)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft transition-colors disabled:opacity-50"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft transition-colors disabled:opacity-50"
                           >
                             {run.archived ? <ArchiveRestore size={11} /> : <Archive size={11} />}
                             {run.archived ? '取消归档' : '归档'}
@@ -1680,7 +1680,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                               data-testid={`run-retry-${run.id}`}
                               disabled={Boolean(busyIds[`retry:${run.id}`])}
                               onClick={() => handleRetryRun(run)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft transition-colors disabled:opacity-50"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft transition-colors disabled:opacity-50"
                             >
                               {busyIds[`retry:${run.id}`] ? <Loader2 size={11} className="animate-spin" /> : <RotateCcw size={11} />}
                               重试
@@ -1693,7 +1693,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                               data-testid={`run-clean-worktree-${run.id}`}
                               disabled={Boolean(busyIds[`wt:${run.id}`])}
                               onClick={() => handleCleanWorktree(run)}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border border-warning/35 bg-warning/10 text-warning hover:bg-warning/15 transition-colors disabled:opacity-50"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] border border-warning/35 bg-warning/10 text-warning hover:bg-warning/15 transition-colors disabled:opacity-50"
                             >
                               {busyIds[`wt:${run.id}`] ? <Loader2 size={11} className="animate-spin" /> : <Trash2 size={11} />}
                               清理工作树
@@ -1712,7 +1712,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
         /* 任务列表视图 */
         <div className="flex-1 min-h-0 overflow-y-auto px-3 py-2.5 space-y-2">
           {summary.retainedWorktreeCount > 0 && (
-            <div className="px-2.5 py-1.5 rounded-md bg-canvas-warm border border-canvas-deep text-[11px] text-ink-muted flex items-center justify-between">
+            <div className="px-2.5 py-1.5 rounded-md bg-canvas-warm border border-canvas-deep text-[0.75rem] text-ink-muted flex items-center justify-between">
               <span className="inline-flex items-center gap-1.5">
                 <GitBranch size={11} />
                 当前保留托管工作树：{summary.retainedWorktreeCount} / 20
@@ -1735,7 +1735,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
             <div className="py-10 text-center space-y-2">
               <ListChecks size={20} className="mx-auto text-ink-ghost" />
               <div className="text-xs text-ink-muted">尚未创建任何自动化任务</div>
-              <p className="text-[11px] text-ink-faint max-w-[240px] mx-auto leading-relaxed">
+              <p className="text-[0.75rem] text-ink-faint max-w-[240px] mx-auto leading-relaxed">
                 配置定时或一次性后台任务，结果自动汇总至收件箱，无启用任务时零后台占用。
               </p>
               <button
@@ -1766,10 +1766,10 @@ export function AutomationsPanel({ onOpenSession = null }) {
                       <div className="text-xs font-medium text-ink truncate" title={task.name}>
                         {task.name}
                       </div>
-                      <div className="flex items-center gap-1.5 text-[11px] text-ink-muted mt-0.5">
+                      <div className="flex items-center gap-1.5 text-[0.75rem] text-ink-muted mt-0.5">
                         <Clock size={11} className="shrink-0 text-ink-faint" />
                         <span className="truncate">{task.scheduleText || task.cronExpr || '一次性任务'}</span>
-                        <span className="text-[10px] font-mono text-ink-faint shrink-0 flex items-center gap-0.5">
+                        <span className="text-[0.75rem] font-mono text-ink-faint shrink-0 flex items-center gap-0.5">
                           <Globe size={9} />
                           {task.timezone}
                         </span>
@@ -1784,7 +1784,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                       data-testid={`task-toggle-${task.id}`}
                       disabled={toggleBusy}
                       onClick={() => handleToggleTask(task)}
-                      className={`shrink-0 px-2 py-0.5 rounded-full text-[10.5px] border transition-colors disabled:opacity-50 ${
+                      className={`shrink-0 px-2 py-0.5 rounded-full text-[0.75rem] border transition-colors disabled:opacity-50 ${
                         task.enabled
                           ? 'bg-success/15 text-success border-success/30'
                           : 'bg-canvas text-ink-muted border-canvas-deep hover:text-ink'
@@ -1795,12 +1795,12 @@ export function AutomationsPanel({ onOpenSession = null }) {
                   </div>
 
                   {previewText && (
-                    <div className="text-[11px] text-ink-soft line-clamp-2 bg-canvas border border-canvas-deep/60 rounded px-2 py-1 leading-snug">
+                    <div className="text-[0.75rem] text-ink-soft line-clamp-2 bg-canvas border border-canvas-deep/60 rounded px-2 py-1 leading-snug">
                       {previewText}
                     </div>
                   )}
 
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[10.5px] text-ink-faint font-mono">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[0.75rem] text-ink-faint font-mono">
                     <span className="inline-flex items-center gap-0.5 truncate max-w-[160px]" title={task.cwd}>
                       <Folder size={10} className="shrink-0" />
                       <span className="truncate">{basenameOfPath(task.cwd)}</span>
@@ -1815,7 +1815,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                     )}
                   </div>
 
-                  <div className="text-[10.5px] text-ink-muted flex flex-wrap items-center justify-between gap-1">
+                  <div className="text-[0.75rem] text-ink-muted flex flex-wrap items-center justify-between gap-1">
                     <span>
                       {task.enabled && task.nextRunAt
                         ? `下次触发：${formatPreviewTime(task.nextRunAt, task.timezone)}`
@@ -1834,7 +1834,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                       data-testid={`task-run-now-${task.id}`}
                       disabled={runBusy}
                       onClick={() => handleRunTaskNow(task)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-accent-subtle text-accent hover:bg-accent/15 transition-colors disabled:opacity-50"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] bg-accent-subtle text-accent hover:bg-accent/15 transition-colors disabled:opacity-50"
                     >
                       {runBusy ? <Loader2 size={11} className="animate-spin" /> : <Play size={10} />}
                       立即试跑
@@ -1845,7 +1845,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                       data-testid={`task-edit-${task.id}`}
                       disabled={editBusy}
                       onClick={() => handleOpenEdit(task)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft transition-colors disabled:opacity-50"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft transition-colors disabled:opacity-50"
                     >
                       {editBusy ? <Loader2 size={11} className="animate-spin" /> : <Pencil size={10} />}
                       编辑
@@ -1856,7 +1856,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                       data-testid={`task-delete-${task.id}`}
                       disabled={delBusy}
                       onClick={() => handleDeleteTask(task)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] border border-canvas-deep bg-canvas hover:bg-error-subtle hover:text-error hover:border-error/25 text-ink-muted transition-colors disabled:opacity-50 ml-auto"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] border border-canvas-deep bg-canvas hover:bg-error-subtle hover:text-error hover:border-error/25 text-ink-muted transition-colors disabled:opacity-50 ml-auto"
                     >
                       {delBusy ? <Loader2 size={11} className="animate-spin" /> : <Trash2 size={10} />}
                       删除

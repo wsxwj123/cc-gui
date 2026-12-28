@@ -23,6 +23,7 @@ import {
   removeManagedWorktree,
   pruneWorktrees,
   sameWorktreePath,
+  isSameOrSubWorktreePath,
   normPath,
   isValidCommitSha,
 } from './worktree-ops.js';
@@ -123,7 +124,7 @@ export async function isWorktreePathInActiveRun(wtPath) {
   if (typeof wtPath !== 'string' || !wtPath) return false;
   for (const ctx of activeRuns.values()) {
     const cand = ctx.managedWorktree?.path || ctx.effectiveCwd || ctx.run?.effectiveCwd;
-    if (cand && await sameWorktreePath(cand, wtPath)) return true;
+    if (cand && await isSameOrSubWorktreePath(cand, wtPath)) return true;
   }
   return false;
 }

@@ -58,15 +58,15 @@ function ErrorFallbackCard({ fileName, title, reason, onRetry, onOpenDefaultApp 
       <div className="flex items-start gap-2 min-w-0">
         <AlertCircle size={15} className="text-error shrink-0 mt-0.5" />
         <div className="min-w-0 flex-1 space-y-1">
-          <div className="text-[12.5px] font-medium text-ink font-body break-words">
+          <div className="text-[0.8125rem] font-medium text-ink font-body break-words">
             {title || '无法预览该文件'}
           </div>
           {fileName && (
-            <div className="text-[11px] font-mono text-ink-soft break-all">
+            <div className="text-[0.75rem] font-mono text-ink-soft break-all">
               {fileName}
             </div>
           )}
-          <div className="text-[12px] text-ink font-body leading-relaxed break-words">
+          <div className="text-[0.8125rem] text-ink font-body leading-relaxed break-words">
             {reason || '文件无法在内置预览器中展示，请使用系统默认应用打开。'}
           </div>
         </div>
@@ -76,7 +76,7 @@ function ErrorFallbackCard({ fileName, title, reason, onRetry, onOpenDefaultApp 
           <button
             type="button"
             onClick={onRetry}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11.5px] font-body border border-canvas-deep bg-canvas text-ink hover:bg-canvas-deep transition-colors"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[0.75rem] font-body border border-canvas-deep bg-canvas text-ink hover:bg-canvas-deep transition-colors"
           >
             <RefreshCw size={11} />
             <span>重试</span>
@@ -86,7 +86,7 @@ function ErrorFallbackCard({ fileName, title, reason, onRetry, onOpenDefaultApp 
           <button
             type="button"
             onClick={onOpenDefaultApp}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11.5px] font-body border border-canvas-deep bg-canvas text-ink hover:bg-canvas-deep transition-colors"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[0.75rem] font-body border border-canvas-deep bg-canvas text-ink hover:bg-canvas-deep transition-colors"
           >
             <ExternalLink size={11} />
             <span>用默认App打开</span>
@@ -106,7 +106,7 @@ function DocxEmbeddedImage({ block }) {
 
   if (failed || !safeAssetUrl) {
     return (
-      <div className="rounded-md border border-canvas-deep bg-canvas-warm px-3 py-2 text-[12px] text-ink font-body flex items-center gap-2 my-1">
+      <div className="rounded-md border border-canvas-deep bg-canvas-warm px-3 py-2 text-[0.8125rem] text-ink font-body flex items-center gap-2 my-1">
         <ImageIcon size={13} className="text-ink-soft shrink-0" />
         <span className="break-words">内嵌图片加载失败（{block.alt || '图片'}）</span>
       </div>
@@ -140,7 +140,7 @@ function DocxRuns({ runs }) {
       run.italic ? 'italic' : '',
       run.underline ? 'underline' : '',
       run.strike ? 'line-through' : '',
-      run.code ? 'font-mono text-[11.5px] px-1 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-ink' : '',
+      run.code ? 'font-mono text-[0.75rem] px-1 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-ink' : '',
     ].filter(Boolean).join(' ');
 
     if (run.linkBlocked) {
@@ -151,7 +151,7 @@ function DocxRuns({ runs }) {
           className={`${cls} text-ink-soft line-through decoration-dotted cursor-not-allowed`}
         >
           {run.text}
-          <span className="ml-1 text-[10px] px-1 py-px rounded border border-canvas-deep bg-canvas-warm text-ink no-underline inline-block">
+          <span className="ml-1 text-[0.75rem] px-1 py-px rounded border border-canvas-deep bg-canvas-warm text-ink no-underline inline-block">
             已禁用
           </span>
         </span>
@@ -189,12 +189,12 @@ function DocxBlocks({ blocks }) {
     if (block.type === 'heading') {
       const level = Math.min(6, Math.max(1, Number(block.level) || 1));
       const sizeClass = level === 1
-        ? 'text-[17px] font-semibold mt-3 mb-1.5'
+        ? 'text-[1.0625rem] font-semibold mt-3 mb-1.5'
         : level === 2
-          ? 'text-[15px] font-semibold mt-2.5 mb-1'
+          ? 'text-[0.9375rem] font-semibold mt-2.5 mb-1'
           : level === 3
-            ? 'text-[13.5px] font-semibold mt-2 mb-1'
-            : 'text-[12.5px] font-semibold mt-1.5 mb-1';
+            ? 'text-[0.8125rem] font-semibold mt-2 mb-1'
+            : 'text-[0.8125rem] font-semibold mt-1.5 mb-1';
       const Tag = `h${level}`;
       return (
         <Tag
@@ -213,7 +213,7 @@ function DocxBlocks({ blocks }) {
         <p
           key={idx}
           style={indentPx ? { paddingLeft: `${indentPx}px` } : undefined}
-          className={`text-[12.5px] leading-relaxed text-ink font-body break-words m-0 ${alignTextClass(block.align)} ${list ? 'flex items-start gap-1.5' : ''}`}
+          className={`text-[0.8125rem] leading-relaxed text-ink font-body break-words m-0 ${alignTextClass(block.align)} ${list ? 'flex items-start gap-1.5' : ''}`}
         >
           {list && (
             <span className="shrink-0 select-none text-ink-soft font-mono">
@@ -230,7 +230,7 @@ function DocxBlocks({ blocks }) {
     if (block.type === 'table') {
       return (
         <div key={idx} className="my-2 w-full max-w-full min-w-0 overflow-x-auto">
-          <table className="border-collapse text-[12px] text-ink font-body min-w-full">
+          <table className="border-collapse text-[0.8125rem] text-ink font-body min-w-full">
             <tbody>
               {(block.rows || []).map((row, rIdx) => (
                 <tr key={rIdx}>
@@ -256,7 +256,7 @@ function DocxBlocks({ blocks }) {
             </tbody>
           </table>
           {block.truncated && (
-            <div className="mt-1 text-[11px] text-ink-soft font-body">
+            <div className="mt-1 text-[0.75rem] text-ink-soft font-body">
               该表格超出 500 行或 50 列上限，已截断显示。
             </div>
           )}
@@ -273,7 +273,7 @@ function DocxBlocks({ blocks }) {
         <div
           key={idx}
           data-testid={`docx-image-placeholder-${block.reason || 'unknown'}`}
-          className="my-1.5 rounded-md border border-canvas-deep bg-canvas-warm px-3 py-2 text-[12px] text-ink font-body flex items-center gap-2 min-w-0"
+          className="my-1.5 rounded-md border border-canvas-deep bg-canvas-warm px-3 py-2 text-[0.8125rem] text-ink font-body flex items-center gap-2 min-w-0"
         >
           <ImageIcon size={13} className="text-ink-soft shrink-0" />
           <span className="break-words">{block.label || '图片占位符'}</span>
@@ -285,7 +285,7 @@ function DocxBlocks({ blocks }) {
       return (
         <div
           key={idx}
-          className="my-3 flex items-center gap-2 text-[10.5px] text-ink-soft font-body select-none"
+          className="my-3 flex items-center gap-2 text-[0.75rem] text-ink-soft font-body select-none"
         >
           <div className="flex-1 border-t border-dashed border-canvas-deep" />
           <span>分页</span>
@@ -355,7 +355,7 @@ export function DocxPreview({ path: filePath, name, onOpenDefaultApp }) {
 
   if (loading) {
     return (
-      <div className="flex-1 min-h-0 flex items-center justify-center gap-2 p-6 text-[12px] text-ink-soft font-body">
+      <div className="flex-1 min-h-0 flex items-center justify-center gap-2 p-6 text-[0.8125rem] text-ink-soft font-body">
         <Loader2 size={14} className="animate-spin" />
         <span>正在离线解析 Word 文档…</span>
       </div>
@@ -378,7 +378,7 @@ export function DocxPreview({ path: filePath, name, onOpenDefaultApp }) {
     <div data-testid="docx-preview" className="flex-1 min-h-0 min-w-0 max-w-full flex flex-col overflow-hidden bg-canvas text-ink">
       {/* 只读工具条：flex-wrap 适配 280px 窄栏 */}
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-1.5 px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm min-w-0">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-ink font-body min-w-0">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[0.75rem] text-ink font-body min-w-0">
           {data?.docProps?.title && (
             <span className="font-medium truncate max-w-[200px]" title={data.docProps.title}>
               {data.docProps.title}
@@ -387,7 +387,7 @@ export function DocxPreview({ path: filePath, name, onOpenDefaultApp }) {
           {data?.docProps?.author && (
             <span className="text-ink-soft truncate max-w-[140px]">作者：{data.docProps.author}</span>
           )}
-          <span className="text-ink-soft font-mono text-[10.5px]">
+          <span className="text-ink-soft font-mono text-[0.75rem]">
             {data?.stats?.paragraphCount ?? 0} 段
             {data?.stats?.tableCount ? ` · ${data.stats.tableCount} 表` : ''}
             {data?.stats?.imageCount ? ` · ${data.stats.imageCount} 图` : ''}
@@ -397,7 +397,7 @@ export function DocxPreview({ path: filePath, name, onOpenDefaultApp }) {
           <button
             type="button"
             onClick={handleCopyText}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-body border border-canvas-deep bg-canvas text-ink hover:bg-canvas-deep transition-colors"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body border border-canvas-deep bg-canvas text-ink hover:bg-canvas-deep transition-colors"
             title="复制提取后的纯文本（不修改原文件）"
           >
             {copied ? <Check size={11} className="text-success" /> : <ClipboardCopy size={11} />}
@@ -407,7 +407,7 @@ export function DocxPreview({ path: filePath, name, onOpenDefaultApp }) {
       </div>
 
       {Array.isArray(data?.warnings) && data.warnings.length > 0 && (
-        <div className="shrink-0 px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm text-[11px] text-ink font-body space-y-0.5">
+        <div className="shrink-0 px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm text-[0.75rem] text-ink font-body space-y-0.5">
           {data.warnings.map((w, i) => (
             <div key={i} className="flex items-start gap-1.5">
               <AlertTriangle size={12} className="text-warning shrink-0 mt-0.5" />
@@ -421,7 +421,7 @@ export function DocxPreview({ path: filePath, name, onOpenDefaultApp }) {
         {Array.isArray(data?.blocks) && data.blocks.length > 0 ? (
           <DocxBlocks blocks={data.blocks} />
         ) : (
-          <div className="py-8 text-center text-[12px] text-ink-soft font-body">
+          <div className="py-8 text-center text-[0.8125rem] text-ink-soft font-body">
             文档内容为空
           </div>
         )}
@@ -542,7 +542,7 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
 
   if (loading && !data) {
     return (
-      <div className="flex-1 min-h-0 flex items-center justify-center gap-2 p-6 text-[12px] text-ink-soft font-body">
+      <div className="flex-1 min-h-0 flex items-center justify-center gap-2 p-6 text-[0.8125rem] text-ink-soft font-body">
         <Loader2 size={14} className="animate-spin" />
         <span>正在离线解析 Excel 工作簿…</span>
       </div>
@@ -592,7 +592,7 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
                   setRowOffset(0);
                   setColOffset(0);
                 }}
-                className={`shrink-0 px-2 py-1 rounded text-[11px] font-body whitespace-nowrap transition-colors border ${
+                className={`shrink-0 px-2 py-1 rounded text-[0.75rem] font-body whitespace-nowrap transition-colors border ${
                   active
                     ? 'bg-canvas border-accent text-ink font-medium'
                     : 'bg-transparent border-transparent text-ink-soft hover:text-ink hover:bg-canvas'
@@ -607,8 +607,8 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
       )}
 
       {/* 范围摘要、分页控件与复制当页 CSV（flex-wrap 保证 280px 窄栏无裁切） */}
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 border-b border-canvas-deep bg-canvas-warm text-[11px] text-ink min-w-0">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10.5px] text-ink">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 border-b border-canvas-deep bg-canvas-warm text-[0.75rem] text-ink min-w-0">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[0.75rem] text-ink">
           <span>
             行 {rowStartDisp}–{rowEndDisp} / {totalRows}
           </span>
@@ -625,19 +625,19 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
                 type="button"
                 disabled={rowOffset <= 0 || loading}
                 onClick={() => setRowOffset((r) => Math.max(0, r - pageSize))}
-                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink disabled:opacity-40 hover:bg-canvas-deep text-[10.5px] font-body"
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink disabled:opacity-40 hover:bg-canvas-deep text-[0.75rem] font-body"
               >
                 <ChevronLeft size={10} />
                 <span>上一页</span>
               </button>
-              <span className="font-mono text-[10.5px] text-ink-soft px-0.5">
+              <span className="font-mono text-[0.75rem] text-ink-soft px-0.5">
                 {currentRowPage}/{totalRowPages}
               </span>
               <button
                 type="button"
                 disabled={!activeSheet?.hasMoreRows || loading}
                 onClick={() => setRowOffset((r) => r + pageSize)}
-                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink disabled:opacity-40 hover:bg-canvas-deep text-[10.5px] font-body"
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink disabled:opacity-40 hover:bg-canvas-deep text-[0.75rem] font-body"
               >
                 <span>下一页</span>
                 <ChevronRight size={10} />
@@ -657,13 +657,13 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
                 }}
                 placeholder="页码"
                 aria-label="跳转页码"
-                className="w-11 px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink text-[10.5px] font-mono focus:outline-none focus:border-accent"
+                className="w-11 px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink text-[0.75rem] font-mono focus:outline-none focus:border-accent"
               />
               <button
                 type="button"
                 onClick={commitPageJump}
                 disabled={!jumpInput || loading}
-                className="px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink disabled:opacity-40 hover:bg-canvas-deep text-[10.5px] font-body"
+                className="px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink disabled:opacity-40 hover:bg-canvas-deep text-[0.75rem] font-body"
               >
                 跳转
               </button>
@@ -676,7 +676,7 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
                 type="button"
                 disabled={colOffset <= 0 || loading}
                 onClick={() => setColOffset((c) => Math.max(0, c - colPageSize))}
-                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink disabled:opacity-40 hover:bg-canvas-deep text-[10.5px] font-body"
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink disabled:opacity-40 hover:bg-canvas-deep text-[0.75rem] font-body"
               >
                 <span>上一列</span>
               </button>
@@ -684,7 +684,7 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
                 type="button"
                 disabled={!activeSheet?.hasMoreCols || loading}
                 onClick={() => setColOffset((c) => c + colPageSize)}
-                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink disabled:opacity-40 hover:bg-canvas-deep text-[10.5px] font-body"
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink disabled:opacity-40 hover:bg-canvas-deep text-[0.75rem] font-body"
               >
                 <span>下一列</span>
               </button>
@@ -695,7 +695,7 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
             type="button"
             onClick={handleCopyCsv}
             disabled={rows.length === 0}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-ink disabled:opacity-40 hover:bg-canvas-deep text-[10.5px] font-body"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-ink disabled:opacity-40 hover:bg-canvas-deep text-[0.75rem] font-body"
             title="复制当前可见页为 CSV 文本"
           >
             {copiedCsv ? <Check size={10} className="text-success" /> : <ClipboardCopy size={10} />}
@@ -705,7 +705,7 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
       </div>
 
       {Array.isArray(data?.warnings) && data.warnings.length > 0 && (
-        <div className="shrink-0 px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm text-[11px] text-ink font-body space-y-0.5">
+        <div className="shrink-0 px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm text-[0.75rem] text-ink font-body space-y-0.5">
           {data.warnings.map((w, i) => (
             <div key={i} className="flex items-start gap-1.5">
               <AlertTriangle size={12} className="text-warning shrink-0 mt-0.5" />
@@ -718,11 +718,11 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
       {/* 表格滚动容器：吸顶表头使用完全不透明背景防止滚动透字 */}
       <div className="flex-1 min-h-0 min-w-0 max-w-full overflow-auto bg-canvas">
         {rows.length === 0 ? (
-          <div className="py-10 text-center text-[12px] text-ink-soft font-body">
+          <div className="py-10 text-center text-[0.8125rem] text-ink-soft font-body">
             当前工作表或分页范围无单元格数据
           </div>
         ) : (
-          <table className="border-collapse text-[11.5px] font-mono text-ink min-w-full">
+          <table className="border-collapse text-[0.75rem] font-mono text-ink min-w-full">
             <thead className="sticky top-0 z-10">
               <tr>
                 <th
@@ -777,7 +777,7 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
                       >
                         {isFormulaOnly ? (
                           <span className="inline-flex items-center gap-1">
-                            <span className="text-[9.5px] px-1 py-px rounded bg-canvas-warm border border-canvas-deep text-ink-soft font-mono">
+                            <span className="text-[0.6875rem] px-1 py-px rounded bg-canvas-warm border border-canvas-deep text-ink-soft font-mono">
                               fx
                             </span>
                             <span>{cell.v}</span>
@@ -801,7 +801,7 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
                             {hasFormula && (
                               <span
                                 title={`公式：=${cell.formula}`}
-                                className="text-[9px] px-0.5 rounded bg-canvas-warm border border-canvas-deep text-ink-soft"
+                                className="text-[0.6875rem] px-0.5 rounded bg-canvas-warm border border-canvas-deep text-ink-soft"
                               >
                                 fx
                               </span>
@@ -889,7 +889,7 @@ export function MediaPreview({ path: filePath, name, kind, onOpenDefaultApp }) {
       {audioOnlyWebm && (
         <div
           data-testid="audio-only-webm-badge"
-          className="w-full max-w-full rounded-md border border-canvas-deep bg-canvas-warm px-3 py-2 flex items-center gap-2 text-[12px] text-ink font-body"
+          className="w-full max-w-full rounded-md border border-canvas-deep bg-canvas-warm px-3 py-2 flex items-center gap-2 text-[0.8125rem] text-ink font-body"
         >
           <Music size={14} className="text-accent shrink-0" />
           <span className="font-medium">纯音频 WebM 媒体</span>
@@ -898,9 +898,9 @@ export function MediaPreview({ path: filePath, name, kind, onOpenDefaultApp }) {
 
       {isAudio ? (
         <div className="w-full max-w-full min-w-0 rounded-lg border border-canvas-deep bg-canvas-warm p-3 space-y-2 overflow-x-auto">
-          <div className="flex items-center gap-2 text-[12px] text-ink font-body min-w-0">
+          <div className="flex items-center gap-2 text-[0.8125rem] text-ink font-body min-w-0">
             <Music size={14} className="text-accent shrink-0" />
-            <span className="truncate font-mono text-[11.5px]" title={displayName}>{displayName}</span>
+            <span className="truncate font-mono text-[0.75rem]" title={displayName}>{displayName}</span>
           </div>
           <audio
             key={`${src}-${retryKey}`}
@@ -915,7 +915,7 @@ export function MediaPreview({ path: filePath, name, kind, onOpenDefaultApp }) {
       ) : (
         <div className={`w-full max-w-full min-w-0 flex flex-col items-center ${audioOnlyWebm ? 'rounded-lg border border-canvas-deep bg-canvas-warm p-2.5 overflow-x-auto' : 'overflow-x-auto'}`}>
           {!audioOnlyWebm && (
-            <div className="w-full flex items-center gap-1.5 mb-1.5 text-[11.5px] text-ink-soft font-mono min-w-0">
+            <div className="w-full flex items-center gap-1.5 mb-1.5 text-[0.75rem] text-ink-soft font-mono min-w-0">
               <Film size={12} className="shrink-0" />
               <span className="truncate" title={displayName}>{displayName}</span>
             </div>

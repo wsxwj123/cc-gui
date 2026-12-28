@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { beginResizeSession, RESIZE_SLOTS } from '../utils/resizeGuard.js';
 import {
   CHAT_WIDTH_DRAG_THRESHOLD_PX,
   CHAT_WIDTH_HANDLE_OUTSET_PX,
@@ -34,6 +35,7 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
   // 动态补偿滚动条宽 + 在极端窄屏满宽且存在 TurnScrubber 时避让其占用的最右 24px 区域。
   useEffect(() => {
     const syncOverlayGeometry = () => {
+      if (document.documentElement.hasAttribute('data-cgui-resizing')) return;
       const overlayEl = overlayRef.current;
       const colEl = colRef.current;
       const rightHandleEl = rightHandleRef.current;
@@ -73,25 +75,29 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     };
 
     syncOverlayGeometry();
+    const onResizingGuardedSync = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      syncOverlayGeometry();
+    };
     const scrollEl = scrollContainerRef?.current;
     const colEl = colRef.current;
     let ro = null;
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(syncOverlayGeometry);
+      ro = new ResizeObserver(onResizingGuardedSync);
       if (scrollEl) ro.observe(scrollEl);
       if (colEl) ro.observe(colEl);
     }
-    window.addEventListener('resize', syncOverlayGeometry);
+    window.addEventListener('resize', onResizingGuardedSync);
     window.addEventListener('cgui:resize-end', syncOverlayGeometry);
     return () => {
       ro?.disconnect();
-      window.removeEventListener('resize', syncOverlayGeometry);
+      window.removeEventListener('resize', onResizingGuardedSync);
       window.removeEventListener('cgui:resize-end', syncOverlayGeometry);
     };
   }, [scrollContainerRef, hasTurnScrubber]);
 
   const startDrag = (side) => (e) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (e.pointerType !== 'touch' && (e.button !== 0 || e.ctrlKey)) return;
     e.preventDefault();
     e.stopPropagation();
     activeCleanupRef.current?.();
@@ -126,46 +132,19 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     } catch {}
 
     const handleEl = side === 'left' ? leftHandleRef.current : rightHandleRef.current;
-    const badgeEl = badgeRef.current;
     const pointerId = e.pointerId;
     const startX = e.clientX;
-    const prevCustomWidth = document.documentElement.style.getPropertyValue(CSS_VAR_SINGLE_PANE_CONTENT_MAX);
-    const prevBodyCursor = document.body.style.cursor;
-    const prevBodyUserSelect = document.body.style.userSelect;
     let latestW = Math.round(startW);
     let isDragging = false;
-    let rafId = 0;
     let finished = false;
-
-    const showBadge = (w) => {
-      if (!badgeEl) return;
-      badgeEl.textContent = `${w}px`;
-      badgeEl.classList.add('visible');
-    };
-
-    const restoreBeforeDrag = () => {
-      try {
-        if (prevCustomWidth) {
-          document.documentElement.style.setProperty(CSS_VAR_SINGLE_PANE_CONTENT_MAX, prevCustomWidth);
-        } else {
-          document.documentElement.style.removeProperty(CSS_VAR_SINGLE_PANE_CONTENT_MAX);
-        }
-      } catch {}
-    };
+    let resizeSession = null;
 
     const enterDrag = () => {
       if (isDragging) return;
       isDragging = true;
-      document.documentElement.setAttribute('data-cgui-resizing', '1');
       handleEl?.classList.add('dragging');
-      document.body.style.cursor = 'col-resize';
-      document.body.style.userSelect = 'none';
-    };
-
-    const flushFrame = () => {
-      rafId = 0;
-      document.documentElement.style.setProperty(CSS_VAR_SINGLE_PANE_CONTENT_MAX, `${latestW}px`);
-      showBadge(latestW);
+      resizeSession = beginResizeSession({ cursor: 'col-resize' });
+      resizeSession.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE, 'opacity', '1');
     };
 
     const onPointerMove = (ev) => {
@@ -183,35 +162,31 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
       if (nextW === null) return;
       enterDrag();
       latestW = nextW;
-      if (!rafId) rafId = requestAnimationFrame(flushFrame);
+      if (resizeSession) {
+        resizeSession.setLiveRule(RESIZE_SLOTS.SINGLE_CHAT_MAX, '--content-max', `${nextW}px`);
+        resizeSession.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE_AFTER, 'content', `"${nextW}px"`);
+      }
     };
 
     const cleanup = ({ restore = false, commit = false } = {}) => {
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerCancel);
       window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('keydown', onKeyDown, true);
       if (activeCleanupRef.current === abortCleanup) activeCleanupRef.current = null;
 
       if (!isDragging) return;
 
-      handleEl?.classList.remove('dragging');
-      badgeEl?.classList.remove('visible');
-      document.documentElement.removeAttribute('data-cgui-resizing');
-      document.body.style.cursor = prevBodyCursor;
-      document.body.style.userSelect = prevBodyUserSelect;
-
-      if (restore) {
-        restoreBeforeDrag();
-      } else if (commit) {
+      if (!restore && commit && latestW !== Math.round(startW)) {
         applyChatContentWidth(latestW);
         writeChatContentWidth(latestW);
       }
+
+      handleEl?.classList.remove('dragging');
+      resizeSession?.release();
+      resizeSession = null;
 
       try {
         window.dispatchEvent(new Event('cgui:resize-end'));
@@ -234,7 +209,11 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     const onBlur = () => {
       if (finished) return;
       finished = true;
-      cleanup({ commit: true });
+      cleanup({ restore: true });
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) abortCleanup();
     };
 
     const onPointerCancel = (ev) => {
@@ -258,6 +237,7 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     window.addEventListener('pointerup', onPointerUp);
     window.addEventListener('pointercancel', onPointerCancel);
     window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('keydown', onKeyDown, true);
   };
 

@@ -54,18 +54,18 @@ function renderInput(toolName, input) {
     <div className="space-y-1.5">
       {primary != null && (
         <>
-          <div className="text-[11px] text-ink-faint">{label}</div>
-          <pre className="font-mono text-[12px] bg-canvas-warm border border-canvas-deep rounded px-2.5 py-2 whitespace-pre-wrap break-all text-ink max-h-32 overflow-y-auto">{String(primary)}</pre>
+          <div className="text-[0.75rem] text-ink-faint">{label}</div>
+          <pre className="font-mono text-[0.8125rem] bg-canvas-warm border border-canvas-deep rounded px-2.5 py-2 whitespace-pre-wrap break-all text-ink max-h-32 overflow-y-auto">{String(primary)}</pre>
         </>
       )}
       {Object.keys(rest).length > 0 && (
-        <details className="text-[11px] text-ink-faint">
+        <details className="text-[0.75rem] text-ink-faint">
           <summary className="cursor-pointer hover:text-ink-muted select-none">其他参数 ({Object.keys(rest).length}) ▾</summary>
-          <pre className="font-mono text-[11px] bg-canvas-warm border border-canvas-deep rounded px-2.5 py-2 whitespace-pre-wrap break-all text-ink-muted mt-1.5 max-h-40 overflow-y-auto">{JSON.stringify(rest, null, 2)}</pre>
+          <pre className="font-mono text-[0.75rem] bg-canvas-warm border border-canvas-deep rounded px-2.5 py-2 whitespace-pre-wrap break-all text-ink-muted mt-1.5 max-h-40 overflow-y-auto">{JSON.stringify(rest, null, 2)}</pre>
         </details>
       )}
       {primary == null && Object.keys(rest).length === 0 && (
-        <div className="text-[12px] text-ink-faint">（无参数）</div>
+        <div className="text-[0.8125rem] text-ink-faint">（无参数）</div>
       )}
     </div>
   );
@@ -103,9 +103,9 @@ function DecisionReason({ reason }) {
   return (
     <>
       {isAuditStreakReason(text) && (
-        <div data-testid="perm-audit-streak" className="text-[11px] text-amber-700 leading-snug mb-1">自动审核已连续拦下多次操作，这一次由你决定。</div>
+        <div data-testid="perm-audit-streak" className="text-[0.75rem] text-amber-700 leading-snug mb-1">自动审核已连续拦下多次操作，这一次由你决定。</div>
       )}
-      <div className="text-[11px] text-ink-faint leading-snug mb-2">原因：{text}</div>
+      <div className="text-[0.75rem] text-ink-faint leading-snug mb-2">原因：{text}</div>
     </>
   );
 }
@@ -147,7 +147,7 @@ function CardHeadTail({ collapsed, onToggle, summary, children }) {
   return (
     <>
       {collapsed
-        ? (summary ? <div className="text-[10px] text-ink-faint font-mono truncate max-w-[55%]" title={summary}>{summary}</div> : null)
+        ? (summary ? <div className="text-[0.75rem] text-ink-faint font-mono truncate max-w-[55%]" title={summary}>{summary}</div> : null)
         : children}
       <button
         type="button"
@@ -235,12 +235,12 @@ function PlanReviewCard({ req, onResolve, onApprove, processing, position, hydra
         <div className="w-6 h-6 rounded-md cg-tone-info flex items-center justify-center shrink-0">
           <ClipboardList size={13} />
         </div>
-        <div className="text-[13px] font-medium text-ink flex-1">
+        <div className="text-[0.8125rem] font-medium text-ink flex-1">
           Claude 完成了计划，请审查
         </div>
         <CardHeadTail collapsed={collapsed} onToggle={() => setCollapsed((v) => !v)} summary={summary}>
           {req.cwd && (
-            <div className="text-[10px] text-ink-faint font-mono truncate max-w-[40%]" title={req.cwd}>
+            <div className="text-[0.75rem] text-ink-faint font-mono truncate max-w-[40%]" title={req.cwd}>
               {req.cwd}
             </div>
           )}
@@ -278,17 +278,17 @@ function PlanReviewCard({ req, onResolve, onApprove, processing, position, hydra
             placeholder="告诉 Claude 该如何修改这份计划...（⌘/Ctrl+Enter 提交）"
             rows={3}
             autoFocus
-            className="w-full text-[12px] font-body px-2.5 py-2 rounded border border-canvas-deep bg-canvas text-ink resize-none"
+            className="w-full text-[0.8125rem] font-body px-2.5 py-2 rounded border border-canvas-deep bg-canvas text-ink resize-none"
           />
           <div className="flex items-center gap-2">
             <button
               onClick={() => { setShowRefine(false); setFeedback(''); }}
-              className="text-[11px] text-ink-muted hover:text-ink px-2 py-1"
+              className="text-[0.75rem] text-ink-muted hover:text-ink px-2 py-1"
             >取消</button>
             <button
               disabled={!feedback.trim() || processing}
               onClick={submitRefine}
-              className="ml-auto px-3 py-1.5 rounded-md text-[12px] font-medium text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-50"
+              className="ml-auto px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-50"
             >提交修改意见</button>
           </div>
         </div>
@@ -298,19 +298,19 @@ function PlanReviewCard({ req, onResolve, onApprove, processing, position, hydra
           <button
             disabled={processing}
             onClick={() => setShowRefine(true)}
-            className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep"
+            className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted hover:bg-canvas-deep"
             title="附上修改意见，让 AI 重写计划"
           >需要修改</button>
           <button
             disabled={processing}
             onClick={() => onResolve(req, 'deny', '用户取消计划')}
-            className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep"
+            className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted hover:bg-canvas-deep"
             title="Esc"
           >取消</button>
           <button
             disabled={processing}
             onClick={() => onApprove(req)}
-            className="ml-auto px-3 py-1.5 rounded-md text-[12px] font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-1.5"
+            className="ml-auto px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-1.5"
             title="Enter"
           >
             {processing && <Loader2 size={11} className="animate-spin" />}
@@ -426,7 +426,7 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
         <div className="w-6 h-6 rounded-md cg-tone-violet flex items-center justify-center shrink-0">
           <AlertCircle size={13} />
         </div>
-        <div className="text-[13px] font-medium text-ink flex-1">Claude 需要你的选择</div>
+        <div className="text-[0.8125rem] font-medium text-ink flex-1">Claude 需要你的选择</div>
         <CardHeadTail collapsed={collapsed} onToggle={() => setCollapsed((v) => !v)} summary={summary}>
           {total > 1 && (
             <div className="flex items-center gap-1" title="已回答的题为实心点">
@@ -440,8 +440,8 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
         </CardHeadTail>
       </div>
       <CardBody collapsed={collapsed} className="space-y-2">
-        {q.header && <div className="text-[10.5px] uppercase tracking-wide text-ink-faint">{q.header}</div>}
-        <div className="text-[13px] text-ink font-medium">{q.question}{multi && <span className="text-ink-faint font-normal">（可多选）</span>}</div>
+        {q.header && <div className="text-[0.75rem] uppercase tracking-wide text-ink-faint">{q.header}</div>}
+        <div className="text-[0.8125rem] text-ink font-medium">{q.question}{multi && <span className="text-ink-faint font-normal">（可多选）</span>}</div>
         <div className="grid gap-1.5">
           {opts.map((o, oi) => {
             const label = typeof o === 'string' ? o : (o?.label ?? '');
@@ -453,12 +453,12 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
                 key={oi}
                 disabled={processing}
                 onClick={() => choose(label, multi)}
-                className={`text-left px-3 py-2 rounded-lg border text-[12.5px] transition-colors disabled:opacity-50 ${
+                className={`text-left px-3 py-2 rounded-lg border text-[0.8125rem] transition-colors disabled:opacity-50 ${
                   sel ? 'border-violet-400 bg-violet-500/15 text-ink' : 'border-canvas-deep bg-canvas-warm/40 text-ink-soft hover:bg-canvas-deep'
                 }`}
               >
                 <span className="font-medium">{label}</span>
-                {desc && <span className="block text-[11px] text-ink-faint mt-0.5">{desc}</span>}
+                {desc && <span className="block text-[0.75rem] text-ink-faint mt-0.5">{desc}</span>}
               </button>
             );
           })}
@@ -476,7 +476,7 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
               else if (answerOf(qi)) setQi((i) => i + 1);
             }}
             placeholder={total === 1 ? '或自定义回答,回车提交…' : '或自定义回答…'}
-            className="mt-0.5 text-[12px] font-body px-2.5 py-1.5 rounded-md border border-canvas-deep bg-canvas text-ink"
+            className="mt-0.5 text-[0.8125rem] font-body px-2.5 py-1.5 rounded-md border border-canvas-deep bg-canvas text-ink"
           />
         </div>
       </CardBody>
@@ -484,15 +484,15 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
         <button
           disabled={processing}
           onClick={() => { cancelAutoSubmit(); onAnswer(req, '[用户跳过了此问题，请自行用合理默认值继续]'); }}
-          className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
+          className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
         >跳过</button>
         {total > 1 && (
           <>
-            <span className="ml-auto text-[11px] text-ink-faint font-body">{qi + 1} / {total}</span>
+            <span className="ml-auto text-[0.75rem] text-ink-faint font-body">{qi + 1} / {total}</span>
             <button
               disabled={processing || qi === 0}
               onClick={() => setQi((i) => i - 1)}
-              className="px-2.5 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-40"
+              className="px-2.5 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-40"
               title="上一题（←）"
             >← 上一题</button>
           </>
@@ -501,14 +501,14 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
           <button
             disabled={processing}
             onClick={() => setQi((i) => i + 1)}
-            className="px-3 py-1.5 rounded-md text-[12px] font-medium text-white bg-violet-600 hover:bg-violet-700 disabled:opacity-50"
+            className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-white bg-violet-600 hover:bg-violet-700 disabled:opacity-50"
             title="下一题（→ / Enter）"
           >下一题 →</button>
         ) : (
           <button
             disabled={processing || !allAnswered}
             onClick={() => submit()}
-            className={`${total > 1 ? '' : 'ml-auto '}px-3 py-1.5 rounded-md text-[12px] font-medium text-white bg-violet-600 hover:bg-violet-700 disabled:opacity-50 inline-flex items-center gap-1.5`}
+            className={`${total > 1 ? '' : 'ml-auto '}px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-white bg-violet-600 hover:bg-violet-700 disabled:opacity-50 inline-flex items-center gap-1.5`}
             title={allAnswered ? 'Enter' : `第 ${firstUnanswered + 1} 题还未回答`}
           >
             {processing && <Loader2 size={11} className="animate-spin" />}
@@ -557,15 +557,15 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
         <div className="w-6 h-6 rounded-md cg-tone-err flex items-center justify-center shrink-0">
           <ShieldAlert size={13} />
         </div>
-        <div className="text-[13px] font-medium text-ink flex items-center gap-1 flex-1 min-w-0">
+        <div className="text-[0.8125rem] font-medium text-ink flex items-center gap-1 flex-1 min-w-0">
           <span className="shrink-0">Claude 想访问工作目录之外的路径</span>
-          <span className={`px-1.5 py-0.5 rounded font-mono text-[11px] ml-1 ${toolBadgeClass(req.toolName)}`}>
+          <span className={`px-1.5 py-0.5 rounded font-mono text-[0.75rem] ml-1 ${toolBadgeClass(req.toolName)}`}>
             {req.toolName}
           </span>
         </div>
         <CardHeadTail collapsed={collapsed} onToggle={() => setCollapsed((v) => !v)} summary={summary}>
           {req.cwd && (
-            <div className="text-[10px] text-ink-faint font-mono truncate max-w-[40%]" title={req.cwd}>
+            <div className="text-[0.75rem] text-ink-faint font-mono truncate max-w-[40%]" title={req.cwd}>
               {req.cwd}
             </div>
           )}
@@ -574,19 +574,19 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
       <CardBody collapsed={collapsed} className="space-y-2">
         <DecisionReason reason={req.decisionReason} />
         <div>
-          <div className="text-[11px] text-ink-faint">越界路径</div>
-          <pre className="font-mono text-[12px] bg-rose-500/10 border border-rose-400/40 rounded px-2.5 py-2 whitespace-pre-wrap break-all text-ink mt-1">{String(req.blockedPath)}</pre>
+          <div className="text-[0.75rem] text-ink-faint">越界路径</div>
+          <pre className="font-mono text-[0.8125rem] bg-rose-500/10 border border-rose-400/40 rounded px-2.5 py-2 whitespace-pre-wrap break-all text-ink mt-1">{String(req.blockedPath)}</pre>
         </div>
         {authDirs.length > 0 && (
           <div data-testid="boundary-auth-dir">
-            <div className="text-[11px] text-ink-faint">「授权此目录」将授权</div>
-            <pre className="font-mono text-[12px] bg-canvas-warm border border-canvas-deep rounded px-2.5 py-2 whitespace-pre-wrap break-all text-ink mt-1">{authDirs.join('\n')}</pre>
+            <div className="text-[0.75rem] text-ink-faint">「授权此目录」将授权</div>
+            <pre className="font-mono text-[0.8125rem] bg-canvas-warm border border-canvas-deep rounded px-2.5 py-2 whitespace-pre-wrap break-all text-ink mt-1">{authDirs.join('\n')}</pre>
           </div>
         )}
         {renderInput(req.toolName, req.toolInput)}
       </CardBody>
       <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
-        <label className="flex items-center gap-1.5 text-[11px] text-ink-muted mr-auto cursor-pointer select-none" title="写入 ~/.claude/settings.json 的 permissions.additionalDirectories，终端 CLI 同样生效">
+        <label className="flex items-center gap-1.5 text-[0.75rem] text-ink-muted mr-auto cursor-pointer select-none" title="写入 ~/.claude/settings.json 的 permissions.additionalDirectories，终端 CLI 同样生效">
           <input
             type="checkbox"
             className="rounded accent-accent"
@@ -598,29 +598,29 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
         <button
           disabled={processing}
           onClick={() => onResolve(req, 'deny')}
-          className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
+          className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
           title="Esc"
         >拒绝</button>
         <button
           disabled={processing}
           onClick={() => onResolve(req, 'allow')}
           className={isForced
-            ? 'px-3 py-1.5 rounded-md text-[12px] font-medium text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 inline-flex items-center gap-1.5'
-            : 'px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50'}
+            ? 'px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 inline-flex items-center gap-1.5'
+            : 'px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50'}
           title={isForced ? 'Enter。仅放行本次调用，不扩大可访问范围' : '仅放行本次调用，不扩大可访问范围'}
         >
           {isForced && processing && <Loader2 size={11} className="animate-spin" />}
           {isForced ? '仅本次允许 ↵' : '仅本次允许'}
         </button>
         {dirRefused && (
-          <span data-testid="boundary-auth-dir-refused" className="text-[11px] text-rose-600">不能整体授权根目录、家目录或家目录的上级目录,可仅本次允许</span>
+          <span data-testid="boundary-auth-dir-refused" className="text-[0.75rem] text-rose-600">不能整体授权根目录、家目录或家目录的上级目录,可仅本次允许</span>
         )}
         <button
           disabled={processing || dirRefused}
           onClick={() => { if (!dirRefused) onAuthorizeDir(req, permanent); }}
           className={isForced
-            ? 'px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50'
-            : 'px-3 py-1.5 rounded-md text-[12px] font-medium text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 inline-flex items-center gap-1.5'}
+            ? 'px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50'
+            : 'px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 inline-flex items-center gap-1.5'}
           title={isForced ? '未勾选永久时授权仅在本会话进程内有效' : 'Enter。未勾选永久时授权仅在本会话进程内有效'}
         >
           {!isForced && processing && <Loader2 size={11} className="animate-spin" />}
@@ -668,27 +668,27 @@ function ElicitCard({ req, onSubmit, onDecline, processing, position, hydrate, t
         <div className="w-6 h-6 rounded-md cg-tone-info flex items-center justify-center shrink-0">
           <FormInput size={13} />
         </div>
-        <div className="text-[13px] font-medium text-ink flex-1 min-w-0 truncate">
+        <div className="text-[0.8125rem] font-medium text-ink flex-1 min-w-0 truncate">
           {req.title || `${req.displayName || req.serverName} 需要你填写信息`}
         </div>
         <CardHeadTail collapsed={collapsed} onToggle={() => setCollapsed((v) => !v)} summary={summary}>
-          <div className="text-[10px] text-ink-faint font-mono truncate max-w-[35%]" title={`MCP 服务器：${req.serverName}`}>
+          <div className="text-[0.75rem] text-ink-faint font-mono truncate max-w-[35%]" title={`MCP 服务器：${req.serverName}`}>
             {req.serverName}
           </div>
         </CardHeadTail>
       </div>
       <CardBody collapsed={collapsed} className="space-y-3">
-        {req.message && <div className="text-[12.5px] text-ink whitespace-pre-wrap break-words">{req.message}</div>}
-        {req.description && <div className="text-[11px] text-ink-faint leading-snug">{req.description}</div>}
+        {req.message && <div className="text-[0.8125rem] text-ink whitespace-pre-wrap break-words">{req.message}</div>}
+        {req.description && <div className="text-[0.75rem] text-ink-faint leading-snug">{req.description}</div>}
         {fields.length === 0 && (
-          <div className="text-[12px] text-ink-faint">该请求没有需要填写的字段，确认即可继续。</div>
+          <div className="text-[0.8125rem] text-ink-faint">该请求没有需要填写的字段，确认即可继续。</div>
         )}
         {fields.map((f) => (
           <div key={f.key} className="space-y-1">
-            <div className="text-[11px] text-ink-muted">
+            <div className="text-[0.75rem] text-ink-muted">
               {f.label}{f.required && <span className="text-rose-600 ml-0.5">*</span>}
             </div>
-            {f.description && <div className="text-[10.5px] text-ink-faint leading-snug">{f.description}</div>}
+            {f.description && <div className="text-[0.75rem] text-ink-faint leading-snug">{f.description}</div>}
             {f.type === 'enum' ? (
               <div className="grid gap-1.5">
                 {f.options.map((o) => (
@@ -697,14 +697,14 @@ function ElicitCard({ req, onSubmit, onDecline, processing, position, hydrate, t
                     type="button"
                     disabled={processing}
                     onClick={() => setVal(f.key, values[f.key] === o.value ? undefined : o.value)}
-                    className={`text-left px-3 py-1.5 rounded-lg border text-[12.5px] transition-colors disabled:opacity-50 ${
+                    className={`text-left px-3 py-1.5 rounded-lg border text-[0.8125rem] transition-colors disabled:opacity-50 ${
                       values[f.key] === o.value ? 'border-cyan-400 bg-cyan-500/15 text-ink' : 'border-canvas-deep bg-canvas-warm/40 text-ink-soft hover:bg-canvas-deep'
                     }`}
                   >{o.label}</button>
                 ))}
               </div>
             ) : f.type === 'boolean' ? (
-              <label className="flex items-center gap-1.5 text-[12px] text-ink-soft cursor-pointer select-none">
+              <label className="flex items-center gap-1.5 text-[0.8125rem] text-ink-soft cursor-pointer select-none">
                 <input
                   type="checkbox"
                   className="rounded accent-accent"
@@ -725,7 +725,7 @@ function ElicitCard({ req, onSubmit, onDecline, processing, position, hydrate, t
                 onChange={(e) => setVal(f.key, e.target.value)}
                 onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) { e.preventDefault(); submit(); } }}
                 placeholder={f.type === 'number' && (f.min != null || f.max != null) ? `${f.min ?? ''}～${f.max ?? ''}` : ''}
-                className="w-full text-[12px] font-body px-2.5 py-1.5 rounded-md border border-canvas-deep bg-canvas text-ink"
+                className="w-full text-[0.8125rem] font-body px-2.5 py-1.5 rounded-md border border-canvas-deep bg-canvas text-ink"
               />
             )}
           </div>
@@ -735,13 +735,13 @@ function ElicitCard({ req, onSubmit, onDecline, processing, position, hydrate, t
         <button
           disabled={processing}
           onClick={() => onDecline(req)}
-          className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
+          className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
           title="Esc。拒绝后 MCP 服务器会收到「用户拒绝提供」"
         >拒绝</button>
         <button
           disabled={processing || missing.length > 0}
           onClick={submit}
-          className="ml-auto px-3 py-1.5 rounded-md text-[12px] font-medium text-on-accent bg-accent hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5"
+          className="ml-auto px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-on-accent bg-accent hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5"
           title={missing.length ? `还有 ${missing.length} 个必填项未填` : 'Enter'}
         >
           {processing && <Loader2 size={11} className="animate-spin" />}
@@ -785,33 +785,33 @@ function RefusalDialogCard({ req, onChoose, onCancel, processing, position, hydr
         <div className="w-6 h-6 rounded-md cg-tone-warn flex items-center justify-center shrink-0">
           <MessageSquareWarning size={13} />
         </div>
-        <div className="text-[13px] font-medium text-ink flex-1 min-w-0">
+        <div className="text-[0.8125rem] font-medium text-ink flex-1 min-w-0">
           Claude 拒答了这次请求
           {p.apiRefusalCategory && (
-            <span className="ml-1.5 px-1.5 py-0.5 rounded cg-tone-warn text-[10px] font-mono">
+            <span className="ml-1.5 px-1.5 py-0.5 rounded cg-tone-warn text-[0.75rem] font-mono">
               {String(p.apiRefusalCategory)}
             </span>
           )}
         </div>
         <CardHeadTail collapsed={collapsed} onToggle={() => setCollapsed((v) => !v)} summary={summary}>
           {req.cwd && (
-            <div className="text-[10px] text-ink-faint font-mono truncate max-w-[35%]" title={req.cwd}>{req.cwd}</div>
+            <div className="text-[0.75rem] text-ink-faint font-mono truncate max-w-[35%]" title={req.cwd}>{req.cwd}</div>
           )}
         </CardHeadTail>
       </div>
       <CardBody collapsed={collapsed} className="space-y-2">
-        <div className="text-[12.5px] text-ink whitespace-pre-wrap break-words">
+        <div className="text-[0.8125rem] text-ink whitespace-pre-wrap break-words">
           {p.guidanceText || '当前模型拒绝了这次请求。可换用备用模型重试，或改写提问后重新发送。'}
         </div>
         {(p.originalModel || p.fallbackModel) && (
-          <div className="text-[11px] text-ink-faint font-mono">
+          <div className="text-[0.75rem] text-ink-faint font-mono">
             {String(p.originalModel || '当前模型')} → {String(p.fallbackModel || '备用模型')}
           </div>
         )}
         {retracted > 0 && (
           // 取舍:CLI 在用户作答后会把这些消息从后续上下文里剔除,界面仍按 jsonl 原样显示,
           // 故此处只声明影响范围,不改历史渲染(见交付说明)。
-          <div className="text-[11px] text-ink-faint leading-snug">
+          <div className="text-[0.75rem] text-ink-faint leading-snug">
             作答后本次拒答涉及的 {retracted} 条消息不再计入后续上下文，界面仍保留这些消息。
           </div>
         )}
@@ -820,19 +820,19 @@ function RefusalDialogCard({ req, onChoose, onCancel, processing, position, hydr
         <button
           disabled={processing}
           onClick={() => onChoose(req, 'edit_prompt')}
-          className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
+          className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
         >我改一下提问</button>
         <button
           disabled={processing}
           onClick={() => onCancel(req)}
-          className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
+          className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
           title="Esc"
         >取消</button>
         <button
           autoFocus
           disabled={processing}
           onClick={() => onChoose(req, 'retry_fallback')}
-          className="ml-auto px-3 py-1.5 rounded-md text-[12px] font-medium text-white bg-orange-600 hover:bg-orange-700 disabled:opacity-50 inline-flex items-center gap-1.5"
+          className="ml-auto px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-white bg-orange-600 hover:bg-orange-700 disabled:opacity-50 inline-flex items-center gap-1.5"
           title="Enter"
         >
           {processing && <Loader2 size={11} className="animate-spin" />}
@@ -904,15 +904,15 @@ function AutoModeCard({ req, onResolve, onResolveAutoDenial, processing, errorMs
         <div className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${isAutoDenial ? 'cg-tone-err' : 'cg-tone-warn'}`}>
           <ShieldAlert size={13} />
         </div>
-        <div className="text-[13px] font-medium text-ink flex items-center gap-1.5 flex-1 min-w-0">
+        <div className="text-[0.8125rem] font-medium text-ink flex items-center gap-1.5 flex-1 min-w-0">
           <span className="shrink-0">{isAutoDenial ? '自动模式已拦截' : '自动模式未检查 · 需人工确认'}</span>
-          <span className={`px-1.5 py-0.5 rounded font-mono text-[11px] ${toolBadgeClass(req.toolName)}`}>
+          <span className={`px-1.5 py-0.5 rounded font-mono text-[0.75rem] ${toolBadgeClass(req.toolName)}`}>
             {req.toolName}
           </span>
         </div>
         <CardHeadTail collapsed={collapsed} onToggle={() => setCollapsed((v) => !v)} summary={summary}>
           {req.cwd && (
-            <div className="text-[10px] text-ink-faint font-mono truncate max-w-[40%]" title={req.cwd}>
+            <div className="text-[0.75rem] text-ink-faint font-mono truncate max-w-[40%]" title={req.cwd}>
               {req.cwd}
             </div>
           )}
@@ -923,19 +923,19 @@ function AutoModeCard({ req, onResolve, onResolveAutoDenial, processing, errorMs
         {renderInput(req.toolName, req.toolInput)}
       </CardBody>
       {!noAlways && alwaysRules.length > 0 && (
-        <div data-testid="always-rule-preview" className="px-4 py-1.5 text-[11px] text-ink-muted border-t border-canvas-deep break-all">
+        <div data-testid="always-rule-preview" className="px-4 py-1.5 text-[0.75rem] text-ink-muted border-t border-canvas-deep break-all">
           「始终放行」将写入权限规则：{alwaysRules.map((rule, i) => (
             <span key={i}>{i > 0 && '、'}<span className="font-mono text-ink">{rule}</span></span>
           ))}
         </div>
       )}
       {noAlways && (
-        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[11px] bg-[var(--cg-warn-bg)] text-[var(--cg-warn-ink)] border-t border-canvas-deep">
+        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[0.75rem] bg-[var(--cg-warn-bg)] text-[var(--cg-warn-ink)] border-t border-canvas-deep">
           {noAlwaysReason}
         </div>
       )}
       {errorMsg && (
-        <div data-testid="auto-mode-card-error" className="px-4 py-1.5 text-[11px] cg-tone-err border-t">
+        <div data-testid="auto-mode-card-error" className="px-4 py-1.5 text-[0.75rem] cg-tone-err border-t">
           {errorMsg}
         </div>
       )}
@@ -945,7 +945,7 @@ function AutoModeCard({ req, onResolve, onResolveAutoDenial, processing, errorMs
           autoFocus
           disabled={processing}
           onClick={handleDeny}
-          className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted border border-canvas-deep bg-canvas hover:bg-canvas-deep disabled:opacity-50"
+          className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted border border-canvas-deep bg-canvas hover:bg-canvas-deep disabled:opacity-50"
           title="Esc"
         >拒绝</button>
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
@@ -954,7 +954,7 @@ function AutoModeCard({ req, onResolve, onResolveAutoDenial, processing, errorMs
               type="button"
               disabled={processing}
               onClick={handleAllowAlways}
-              className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink border border-canvas-deep bg-canvas hover:bg-canvas-deep disabled:opacity-50 inline-flex items-center gap-1.5"
+              className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink border border-canvas-deep bg-canvas hover:bg-canvas-deep disabled:opacity-50 inline-flex items-center gap-1.5"
               title="将精确权限规则写入 ~/.claude/settings.json 并继续执行"
             >
               {processing && <Loader2 size={11} className="animate-spin" />}
@@ -965,7 +965,7 @@ function AutoModeCard({ req, onResolve, onResolveAutoDenial, processing, errorMs
             type="button"
             disabled={processing}
             onClick={handleAllowOnce}
-            className="px-3 py-1.5 rounded-md text-[12px] font-medium text-on-accent bg-accent hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5"
+            className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-on-accent bg-accent hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5"
           >
             {processing && <Loader2 size={11} className="animate-spin" />}
             {isAutoDenial ? '仅本次放行并续跑' : '仅本次放行'}
@@ -1042,21 +1042,21 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
         <div className="w-6 h-6 rounded-md cg-tone-warn flex items-center justify-center shrink-0">
           <AlertCircle size={13} />
         </div>
-        <div className="text-[13px] font-medium text-ink flex items-center gap-1 flex-1 min-w-0">
+        <div className="text-[0.8125rem] font-medium text-ink flex items-center gap-1 flex-1 min-w-0">
           {/* 后台代理的请求会显示在当前窗格(它的会话没开在任何窗格),必须标明来源:
               否则用户会以为是当前会话要做这件事,在错误的上下文里批准。 */}
           {req.bgAgent && (
-            <span className="shrink-0 px-1.5 py-0.5 rounded cg-tone-violet text-[10px] font-body"
+            <span className="shrink-0 px-1.5 py-0.5 rounded cg-tone-violet text-[0.75rem] font-body"
               title="该请求来自后台代理（claude --bg），不是当前会话">后台代理</span>
           )}
           <span className="shrink-0">Claude 想使用</span>
-          <span className={`px-1.5 py-0.5 rounded font-mono text-[11px] ml-1 ${toolBadgeClass(req.toolName)}`}>
+          <span className={`px-1.5 py-0.5 rounded font-mono text-[0.75rem] ml-1 ${toolBadgeClass(req.toolName)}`}>
             {req.toolName}
           </span>
         </div>
         <CardHeadTail collapsed={collapsed} onToggle={() => setCollapsed((v) => !v)} summary={summary}>
           {req.cwd && (
-            <div className="text-[10px] text-ink-faint font-mono truncate max-w-[40%]" title={req.cwd}>
+            <div className="text-[0.75rem] text-ink-faint font-mono truncate max-w-[40%]" title={req.cwd}>
               {req.cwd}
             </div>
           )}
@@ -1071,7 +1071,7 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
           <button
             disabled={processing}
             onClick={() => onResolveSame(req, 'allow')}
-            className="w-full text-[11px] text-accent hover:bg-accent/10 border border-accent/30 rounded-md px-2 py-1.5 transition-colors disabled:opacity-50"
+            className="w-full text-[0.75rem] text-accent hover:bg-accent/10 border border-accent/30 rounded-md px-2 py-1.5 transition-colors disabled:opacity-50"
             title="把本分屏其他会话里相同工具+相同参数的请求一并允许；不同请求仍单独询问"
           >
             同时允许其他 {sameCount} 个会话的相同请求（{req.toolName}）
@@ -1079,24 +1079,24 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
         </div>
       )}
       {remember === 'always' && !noAlways && alwaysRules.length > 0 && (
-        <div data-testid="always-rule-preview" className="px-4 py-1.5 text-[11px] text-ink-muted border-t border-canvas-deep break-all">
+        <div data-testid="always-rule-preview" className="px-4 py-1.5 text-[0.75rem] text-ink-muted border-t border-canvas-deep break-all">
           将写入权限规则:{alwaysRules.map((rule, i) => (
             <span key={i}>{i > 0 && '、'}<span className="font-mono text-ink">{rule}</span></span>
           ))}
         </div>
       )}
       {noAlways && req.noAlwaysReason && (
-        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[11px] bg-[var(--cg-warn-bg)] text-[var(--cg-warn-ink)] border-t border-canvas-deep">
+        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[0.75rem] bg-[var(--cg-warn-bg)] text-[var(--cg-warn-ink)] border-t border-canvas-deep">
           {req.noAlwaysReason}
         </div>
       )}
       <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
-        <label className="flex items-center gap-1.5 text-[11px] text-ink-muted mr-auto select-none">
+        <label className="flex items-center gap-1.5 text-[0.75rem] text-ink-muted mr-auto select-none">
           记住
           <select
             value={remember}
             onChange={(e) => setRemember(e.target.value)}
-            className="text-[11px] border border-canvas-deep rounded px-1 py-0.5 bg-canvas text-ink"
+            className="text-[0.75rem] border border-canvas-deep rounded px-1 py-0.5 bg-canvas text-ink"
             title={noAlways ? (req.noAlwaysReason || '该命令/工具在当前模式下不提供永久授权') : '“始终允许”写入 ~/.claude/settings.json 的 permissions.allow，终端 CLI 同样生效'}
           >
             <option value="none">仅此次</option>
@@ -1110,13 +1110,13 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
         <button
           disabled={processing}
           onClick={() => onResolve(req, 'deny')}
-          className="px-3 py-1.5 rounded-md text-[12px] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
+          className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
           title="Esc"
         >拒绝</button>
         <button
           disabled={processing}
           onClick={doAllow}
-          className="px-3 py-1.5 rounded-md text-[12px] font-medium text-on-accent bg-accent hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5"
+          className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-on-accent bg-accent hover:opacity-90 disabled:opacity-50 inline-flex items-center gap-1.5"
           title="Enter"
         >
           {processing && <Loader2 size={11} className="animate-spin" />}
@@ -1138,11 +1138,11 @@ function PendingPill({ req, position }) {
         : req.toolName;
   return (
     <div className="rounded-lg bg-canvas/60 border border-canvas-deep px-3 py-1.5 flex items-center gap-2 opacity-70">
-      <span className="text-[10px] font-mono text-ink-faint shrink-0">{position + 1}</span>
-      <span className="text-[12px] text-ink shrink-0">
-        <span className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${toolBadgeClass(req.toolName)}`}>{label}</span>
+      <span className="text-[0.75rem] font-mono text-ink-faint shrink-0">{position + 1}</span>
+      <span className="text-[0.8125rem] text-ink shrink-0">
+        <span className={`px-1.5 py-0.5 rounded font-mono text-[0.75rem] ${toolBadgeClass(req.toolName)}`}>{label}</span>
       </span>
-      <span className="font-mono text-[11px] text-ink-faint truncate flex-1">
+      <span className="font-mono text-[0.75rem] text-ink-faint truncate flex-1">
         {req.kind === 'auto_denial'
           ? (inputSummary(req) || String(req.decisionReason || req.toolName || ''))
           : req.kind
@@ -1424,7 +1424,7 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, onAut
   return (
     <div className="px-6 pb-2 space-y-2 max-w-[var(--content-max)] mx-auto w-full">
       {mine.length > 1 && (
-        <div className="text-[11px] text-ink-muted px-1">
+        <div className="text-[0.75rem] text-ink-muted px-1">
           {mine.length} 个待处理请求 · 上面的先处理
         </div>
       )}

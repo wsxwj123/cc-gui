@@ -3,7 +3,7 @@
 
 // worktree 判据与分屏跟随兜底(App.jsx)同款:GUI 建的树在 <repo>-worktrees/ 下,
 // CLI agent 自动建的在 <repo>/.claude/worktrees/ 下。
-export const WORKTREE_PATH_RE = /-worktrees[\\/]|[\\/]\.claude[\\/]worktrees[\\/]/;
+export const WORKTREE_PATH_RE = /-worktrees[\\/]|[\\/]\.claude[\\/]worktrees[\\/]/i;
 
 const activityTs = (p) => {
   const t = p?.lastActivity ? new Date(p.lastActivity).getTime() : NaN;
@@ -297,7 +297,7 @@ export function clampPaneIndex(i, paneCount) {
 // (调用方据此跳过 set,订阅零通知)。
 // r26-I9:字段清单补 customTitle/aiTitle —— 标题改了但其它字段全同时,旧清单判「行相等」
 // 复用旧对象身份,新标题永远渲染不出来(改标题不重渲)。
-const SESSION_ROW_FIELDS = ['sessionId', 'firstPrompt', 'archived', 'messageCount', 'model', 'lastActivity', 'projectPath', 'projectHash', 'customTitle', 'aiTitle', 'isAutomation'];
+const SESSION_ROW_FIELDS = ['sessionId', 'firstPrompt', 'archived', 'messageCount', 'model', 'lastActivity', 'projectPath', 'projectHash', 'customTitle', 'aiTitle', 'isAutomation', 'isWorktree', 'worktreeBranch'];
 
 export function sameSessionRow(a, b) {
   if (a === b) return true;
@@ -410,8 +410,7 @@ export function getActiveFilterTags(filters = DEFAULT_SIDEBAR_FILTERS) {
 }
 
 export function normalizeComparePath(p) {
-  if (typeof p !== 'string' || !p) return '';
-  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return normalizeWorkspacePathForCompare(p);
 }
 
 export function timeRangeCutoffMs(timeRange, nowMs = Date.now()) {
@@ -777,4 +776,26 @@ export function collectVisibleSessionKeys({
   push(pinnedSessions);
   push(mainSessions);
   return { keys, sessions };
+}
+
+/**
+ * 去除工作区目录末尾多余斜杠（兼容 Windows `\` 与 POSIX `/`），同时显式保留
+ * Windows 盘符根目录（如 `C:\` / `C:/`）与 POSIX 根目录（`/`）。
+ */
+export function stripWorkspaceTrailingSlash(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath) return '';
+  if (/^[a-zA-Z]:[/\\]+$/.test(rawPath)) return rawPath.slice(0, 3);
+  if (/^[/\\]+$/.test(rawPath)) return '/';
+  return rawPath.replace(/[/\\]+$/, '') || rawPath;
+}
+
+/**
+ * 跨平台工作区路径相等性比较归一化：统一转正斜杠、保护根路径、去除非根尾斜杠并转小写。
+ */
+export function normalizeWorkspacePathForCompare(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath) return '';
+  const unified = rawPath.replace(/\\/g, '/');
+  if (/^[a-zA-Z]:\/+$/.test(unified)) return `${unified.slice(0, 2).toLowerCase()}/`;
+  if (/^\/+$/.test(unified)) return '/';
+  return unified.replace(/\/+$/, '').toLowerCase();
 }

@@ -19,7 +19,7 @@ export function CompactDivider() {
   return (
     <div data-cgui="compact-divider" className="max-w-[var(--content-max)] mx-auto px-4 py-3 flex items-center gap-3">
       <div className="flex-1 h-px bg-canvas-deep/60" />
-      <span className="text-[10px] text-ink-faint font-body uppercase tracking-wider whitespace-nowrap"><span>上下文已压缩</span><span>，可继续对话。</span></span>
+      <span className="text-[0.75rem] text-ink-faint font-body uppercase tracking-wider whitespace-nowrap"><span>上下文已压缩</span><span>，可继续对话。</span></span>
       <div className="flex-1 h-px bg-canvas-deep/60" />
     </div>
   );
@@ -58,7 +58,7 @@ export function DenialNotice({ denial }) {
         ? 'max-w-[var(--content-max)] mx-auto px-4 py-1.5 flex items-start justify-center gap-2'
         : 'max-w-[var(--content-max)] mx-auto px-4 py-1.5 flex items-start gap-2'}>
         <Shield size={11} className="shrink-0 mt-0.5 text-ink-faint" />
-        <div className={kind === 'unavailable' ? 'min-w-0 text-[11px] font-body leading-snug text-center' : 'min-w-0 text-[11px] font-body leading-snug'}>
+        <div className={kind === 'unavailable' ? 'min-w-0 text-[0.75rem] font-body leading-snug text-center' : 'min-w-0 text-[0.75rem] font-body leading-snug'}>
           {kind === 'blocked'
             ? <><span className="text-ink-muted">已拒绝 {tool}（自动档审核）</span>{reason && <span className="text-ink-faint">：{reason}</span>}</>
             : <span className="text-ink-muted">未执行 {tool}：审核模型没有给出结论（{reason}）。这不是对该操作安全性的判定。</span>}
@@ -73,7 +73,7 @@ export function DenialNotice({ denial }) {
   return (
     <div data-testid="denial-notice" data-denial-kind="other" className="max-w-[var(--content-max)] mx-auto px-4 py-1.5 flex items-start gap-2">
       <Shield size={11} className="shrink-0 mt-0.5 text-ink-faint" />
-      <div className="min-w-0 text-[11px] font-body leading-snug">
+      <div className="min-w-0 text-[0.75rem] font-body leading-snug">
         <span className="text-ink-muted">已拒绝 {tool}{src ? `（${src}）` : ''}</span>
         {shown && <span className="text-ink-faint" title={dontAsk ? denial.message : undefined}>：{shown}</span>}
       </div>
@@ -90,7 +90,7 @@ export function AutoDenialCircuitOpenNotice({ notice }) {
       data-reason={notice?.reason || ''}
       className="max-w-[var(--content-max)] mx-auto px-4 py-2"
     >
-      <div className="rounded-lg border cg-tone-warn px-3 py-2 flex items-start gap-2 text-[12px] font-body leading-snug">
+      <div className="rounded-lg border cg-tone-warn px-3 py-2 flex items-start gap-2 text-[0.8125rem] font-body leading-snug">
         <ShieldAlert size={14} className="shrink-0 mt-0.5" />
         <div className="min-w-0">
           <span className="font-medium">自动续跑已暂停{tool}：</span>
@@ -129,12 +129,12 @@ export function TaskNoticeRow({ notice }) {
       >
         <span className="flex-1 h-px bg-canvas-deep/70" />
         <span className="flex flex-col items-center min-w-0 max-w-[70%] px-1">
-          <span className="text-[12px] font-semibold font-body leading-tight truncate max-w-full text-ink-muted flex items-center gap-1.5">
+          <span className="text-[0.8125rem] font-semibold font-body leading-tight truncate max-w-full text-ink-muted flex items-center gap-1.5">
             <Shield size={11} className="shrink-0 text-ink-faint" />
             后台任务通知
             {notice.confirmed === false && <span className="text-amber-600">来源未确认</span>}
           </span>
-          <span className="text-[10.5px] text-ink-faint font-body mt-0.5 flex items-center gap-1.5 min-w-0 max-w-full">
+          <span className="text-[0.75rem] text-ink-faint font-body mt-0.5 flex items-center gap-1.5 min-w-0 max-w-full">
             <span className="truncate">{statusText || '查看详情'}</span>
           </span>
         </span>
@@ -142,7 +142,7 @@ export function TaskNoticeRow({ notice }) {
       </button>
       {expanded && (
         <div className="border border-canvas-deep rounded-lg overflow-hidden bg-canvas animate-fade-in">
-          <pre className="px-3 py-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-ink-muted bg-canvas-warm/40">{notice.text}</pre>
+          <pre className="px-3 py-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[0.75rem] text-ink-muted bg-canvas-warm/40">{notice.text}</pre>
         </div>
       )}
     </div>
@@ -154,7 +154,7 @@ export function TaskNoticeRow({ notice }) {
 function InterruptNotice() {
   return (
     <div data-cgui="interrupt-notice" className="max-w-[var(--content-max)] mx-auto px-4 py-1">
-      <div className="text-[12px] text-ink-faint font-body">{INTERRUPT_NOTICE_TEXT}</div>
+      <div className="text-[0.8125rem] text-ink-faint font-body">{INTERRUPT_NOTICE_TEXT}</div>
     </div>
   );
 }

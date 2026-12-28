@@ -12,8 +12,8 @@ export default function ErrorPlainText({ text }) {
   return (
     <div
       data-cgui="error-text"
-      className="text-[15px] font-reading whitespace-pre-wrap [overflow-wrap:anywhere]"
-      style={{ lineHeight: 1.7, color: 'var(--color-ink-soft)' }}
+      className="text-[0.875rem] font-reading whitespace-pre-wrap [overflow-wrap:anywhere]"
+      style={{ lineHeight: 1.65, color: 'var(--color-ink-soft)' }}
     >
       <Linkify text={normalizeErrorNewlines(text)} />
     </div>

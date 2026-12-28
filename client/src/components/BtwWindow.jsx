@@ -222,7 +222,7 @@ export default function BtwWindow({
         className={`shrink-0 flex items-center gap-2 px-3 py-2 border-b border-canvas-deep bg-canvas-warm/60 select-none ${docked ? '' : 'cursor-move'}`}
       >
         <MessageSquare size={13} className="text-accent shrink-0" />
-        <span className="text-[12px] font-body text-ink flex-1">旁问</span>
+        <span className="text-[0.8125rem] font-body text-ink flex-1">旁问</span>
         <button
           onPointerDown={(e) => e.stopPropagation()}
           onClick={async () => {
@@ -245,13 +245,13 @@ export default function BtwWindow({
       {/* 线程正文 */}
       <div ref={bodyRef} onScroll={onBodyScroll} className="flex-1 min-h-0 overflow-y-auto px-3 py-2 space-y-3">
         {thread.length === 0 ? (
-          <div className="text-[12px] text-ink-faint font-body py-4 text-center">
+          <div className="text-[0.8125rem] text-ink-faint font-body py-4 text-center">
             旁问一个问题——不打断当前工作、不写入会话历史。
           </div>
         ) : thread.map((m) => (
           <div key={m.uuid} className="space-y-1">
-            <div className="text-[12px] font-body text-ink bg-canvas-warm/60 rounded-lg px-2.5 py-1.5">{m.question}</div>
-            <div className="text-[13px] font-body pl-1">
+            <div className="text-[0.8125rem] font-body text-ink bg-canvas-warm/60 rounded-lg px-2.5 py-1.5">{m.question}</div>
+            <div className="text-[0.8125rem] font-body pl-1">
               {m.pending
                 ? <span className="text-ink-faint animate-pulse inline-flex items-center gap-1"><Loader2 size={11} className="animate-spin" />思考中…</span>
                 : m.error
@@ -270,14 +270,14 @@ export default function BtwWindow({
           onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !isImeReactKeydown(e)) { e.preventDefault(); submit(); } }}
           rows={1}
           placeholder="继续旁问…（Enter 发送）"
-          className="flex-1 resize-none max-h-24 text-[13px] font-body bg-transparent outline-none placeholder:text-ink-faint"
+          className="flex-1 resize-none max-h-24 text-[0.8125rem] font-body bg-transparent outline-none placeholder:text-ink-faint"
         />
         <button onClick={submit} disabled={!input.trim()} title="发送 (Enter)"
           className="shrink-0 text-accent disabled:text-ink-faint hover:opacity-80 pb-0.5">
           <Send size={15} />
         </button>
       </div>
-      <div className="shrink-0 px-3 pb-1.5 text-[10px] text-ink-faint font-body">
+      <div className="shrink-0 px-3 pb-1.5 text-[0.75rem] text-ink-faint font-body">
         旁问不写入会话历史，刷新后消失{pending ? ' · 回答中…' : ''}
       </div>
     </div>

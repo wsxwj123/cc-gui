@@ -139,6 +139,8 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/ArtifactsPanel.jsx', what: '制品抽屉本地文件预览路径输入框(r330)', anchor: 'data-testid="artifacts-local-preview-input"', action: 'submitLocalPreviewInput()' },
   { file: 'client/src/components/OnboardingWizard.jsx', what: '首启向导步骤 2 API Key 输入框(r327)', anchor: 'data-testid="onboarding-api-key-input"', action: 'handleSaveProvider()' },
   { file: 'client/src/components/OnboardingWizard.jsx', what: '首启向导步骤 2 模型名输入框(r327)', anchor: 'data-testid="onboarding-model-input"', action: 'handleSaveProvider()' },
+  { file: 'client/src/App.jsx', what: '新建会话首页可选 Worktree 名称输入框(r333)', anchor: 'data-testid="home-worktree-name-input"', action: 'submit()' },
+  { file: 'client/src/components/WorktreeSessionPopover.jsx', what: 'Worktree 顶栏收尾弹层本地提交说明输入框(r333)', anchor: 'data-testid="wt-session-commit-input"', action: 'submitCommit()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
@@ -157,6 +159,7 @@ for (const site of K2_CALL_SITES) {
 // K5:三处带输入框的浮层,Esc 捕获监听在关闭前先过输入法判定(原生事件写法)
 const K5_LISTENERS = [
   { file: 'client/src/components/SessionSelectors.jsx', what: '锚定弹层 AnchoredPopover(模型 / Provider 选择,~:159)', within: 'export function AnchoredPopover(', anchor: 'const onEsc = (e) =>', action: "onRequestClose?.('escape')" },
+  { file: 'client/src/components/SessionSelectors.jsx', what: '复合模型二级子菜单 Esc 退回一级(r325 模块 10)', within: 'export function ModelSelector(', anchor: 'const onSubmenuKey = (e) =>', action: 'closeSubmenu(' },
   { file: 'client/src/App.jsx', what: 'Provider 管理弹窗(~:9754)', within: 'function ProviderManagerModal(', anchor: 'const onEsc = (e) =>', action: 'tryClose()' },
   { file: 'client/src/components/ModelPickModal.jsx', what: '模型勾选弹窗(~:44)', anchor: 'const onKey = (e) =>', action: "setQuery('')" },
   { file: 'client/src/components/DiffViewer.jsx', what: 'Diff 行内批注编辑器 Esc 取消(r329)', anchor: 'const onEsc = (e) =>', action: 'setSelection(null)' },

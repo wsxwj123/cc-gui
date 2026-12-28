@@ -240,15 +240,14 @@ assert.equal(clampChatContentWidth(true), null);
   assert.match(handles, /scrollEl\.offsetWidth - scrollEl\.clientWidth/);
   assert.match(handles, /data-cgui="turn-scrubber"/);
 
-  // Pointer Events + data-cgui-resizing + pointercancel + Escape 取消 + cgui:resize-end + 还原 body 原值
+  // Pointer Events + resizeGuard(data-cgui-resizing) + pointercancel + Escape 取消 + cgui:resize-end
   assert.match(handles, /onPointerDown=/);
   assert.doesNotMatch(handles, /onMouseDown=/);
-  assert.match(handles, /setAttribute\('data-cgui-resizing', '1'\)/);
-  assert.match(handles, /removeAttribute\('data-cgui-resizing'\)/);
+  assert.match(handles, /beginResizeSession\(/);
+  assert.match(handles, /resizeSession\?\.release\(\)/);
   assert.match(handles, /'pointercancel'/);
   assert.match(handles, /ev\.key !== 'Escape'/);
-  assert.match(handles, /prevBodyCursor/);
-  assert.match(handles, /prevBodyUserSelect/);
+  assert.match(handles, /'visibilitychange'/);
   assert.match(handles, /new Event\('cgui:resize-end'\)/);
   assert.doesNotMatch(handles, /setProperty\('--content-max'/);
 

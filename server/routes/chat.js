@@ -13,6 +13,7 @@ import { mcpjsonLaunch } from '../services/mcpjson-approval.js'; // r249b
 // r249a:开发包会话经 cliQuery 把关(未信任工作区不起进程);保留本文件对开发包的导入,单测的开发包替身照常生效。
 const query = (p) => cliQuery(p, sdkQuery);
 import { workspaceTrustGate, isWorkspaceTrusted, isManagedWorktreeTrustedForInternal } from '../services/workspace-trust.js';
+import { resolveWorktreeTrustPrecheck } from '../services/worktree-ops.js';
 import { getDefaultModel, isOfficialAnthropic } from '../services/model-resolver.js';
 import { findSessionFile, readSessionTitles, readFirstRealUserText, findAgentRunEvidence, isSessionIdShape, AGENT_TERMINAL_STATUSES, readSubagentUsageForToolUse, isMovedToBackgroundResult, wellFormedRewindPoint, liveRewindPointOf, rewindPointIsStale, rewindPointSessionFile, scanQueueEvidence, readSessionRecordedCwdAndMode, verifySubagentOwnership, findWorkflowRunForToolUse } from '../services/session-reader.js';
 import { dropAutoDenialsForSession, dropPendingForProc, dropPendingForSession, pendingUserCardCount, requestAutoDenialCard, requestElicitation, requestPermission, requestUserDialog, resolvePendingForSession } from './permissions.js';
@@ -1056,13 +1057,32 @@ export function getActiveChatProcesses() {
       usable: slotUsable(slot),
       turnEpoch: slot.turnEpoch | 0,
       liveTasks: slot.liveTasks instanceof Map ? slot.liveTasks.size : 0,
-      ...(slot.liveTasks instanceof Map
+      ...(slot.exitCode === null && !slot.pumpEnded && slot.liveTasks instanceof Map
         ? (() => {
             const subs = [];
+            const bgs = [];
             for (const [taskId, t] of slot.liveTasks.entries()) {
-              if (t && t.kind === 'subagent') subs.push({ taskId, toolUseId: t.toolUseId || null });
+              if (!t) continue;
+              if (t.kind === 'subagent') {
+                subs.push({
+                  taskId,
+                  toolUseId: t.toolUseId || null,
+                  ...(t.description ? { description: t.description } : {}),
+                  ...(t.subagentType ? { subagentType: t.subagentType } : {}),
+                });
+              } else if (t.kind === 'shell' && typeof t.toolUseId === 'string' && t.toolUseId) {
+                bgs.push({
+                  toolUseId: t.toolUseId,
+                  taskId,
+                  outputPath: t.outputPath || null,
+                  description: t.description || '',
+                });
+              }
             }
-            return subs.length ? { liveSubagents: subs } : {};
+            return {
+              ...(subs.length ? { liveSubagents: subs } : {}),
+              ...(bgs.length ? { liveBgTasks: bgs } : {}),
+            };
           })()
         : {}),
       // r198:fgTasks / xsTurn / movedTasks,只在有值时出现(见 liveTurnSnapshot)
@@ -3996,7 +4016,8 @@ async function handleChatPostInner(req, res, contCtx) {
   }
 
   // r249a:工作区未信任 → 403(在回合登记、建会话、写 .cgui-meta.json、起进程之前;被拒的 clientTurnId 没有登记,信任后可原样重发)。
-  // r300 (F5): 仅当私有 Symbol INTERNAL_TURN 且 kind==='automation' && managedWorktree 时，若直接门禁未命中，再走 4 条件托管 Worktree 核验；外部 HTTP 请求门槛零放宽。
+  // r300 (F5): 仅当私有 Symbol INTERNAL_TURN 且 kind==='automation' && managedWorktree 时，若直接门禁未命中，再走 4 条件托管 Worktree 核验。
+  // r333: 统一受管 Worktree 信任语义——位于已信任主仓旁受管容器直接子目录且纯 FS 双向互指（非软链、非伪造）的受管 Worktree 继承主仓信任。
   {
     let deny = await workspaceTrustGate(workingDir);
     if (deny && req[INTERNAL_TURN]?.kind === 'automation' && req[INTERNAL_TURN]?.managedWorktree) {
@@ -4005,6 +4026,12 @@ async function handleChatPostInner(req, res, contCtx) {
         wtPath: workingDir,
       });
       if (ok?.trusted === true) deny = null;
+    }
+    if (deny) {
+      const pre = await resolveWorktreeTrustPrecheck(workingDir);
+      if (pre.kind === 'linked_worktree' && pre.bidirectionalVerified && pre.inManagedContainer && pre.trusted === true) {
+        deny = null;
+      }
     }
     if (deny) return res.status(deny.status).json(deny.body);
   }
@@ -5665,6 +5692,9 @@ async function handleChatPostInner(req, res, contCtx) {
               kind,
               epoch: slot.turnEpoch | 0,
               createdAt: Date.now(),
+              ...(typeof m.description === 'string' && m.description ? { description: m.description } : {}),
+              ...(typeof m.output_file === 'string' && m.output_file ? { outputPath: m.output_file } : {}),
+              ...(typeof m.subagent_type === 'string' && m.subagent_type ? { subagentType: m.subagent_type } : {}),
               ...(kind === 'workflow' ? { wfRunId: null } : {}),
             });
           }

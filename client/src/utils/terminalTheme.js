@@ -18,7 +18,7 @@ import { resolveSkinMode, subscribeSkin } from './skins.js';
 
 /** §A.5：与 --font-mono（index.css @theme）逐字一致。 */
 export const TERMINAL_FONT_FAMILY = "'JetBrains Mono', ui-monospace, SFMono-Regular, monospace";
-/** §A.5：与 CodeBlock.jsx 的 text-[13px] 一致。字距 -0.01em 无法用 xterm 的整数 px 表达，本批不设。 */
+/** §A.5：与 CodeBlock.jsx 的 text-[0.8125rem] 一致。字距 -0.01em 无法用 xterm 的整数 px 表达，本批不设。 */
 export const TERMINAL_FONT_SIZE = 13;
 
 /** §A.1 常量基座：22 键，浅/深两套不同调色板（ANSI 16 槽的唯一来源）。 */

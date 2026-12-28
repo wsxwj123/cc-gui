@@ -393,7 +393,7 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
   }, [local, query, updateInfo]);
   const tabBtn = (id, label, count) => (
     <button onClick={() => setTab(id)}
-      className={`flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-body rounded-lg transition-colors ${
+      className={`flex items-center gap-1.5 px-3 py-1.5 text-[0.8125rem] font-body rounded-lg transition-colors ${
         tab === id ? 'bg-accent text-on-accent' : 'text-ink-muted hover:text-ink hover:bg-canvas-deep'}`}>
       {label}{typeof count === 'number' && <span className="font-mono opacity-70">{count}</span>}
     </button>
@@ -440,11 +440,11 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
             title={hasSources ? undefined : (sourcesReadError
               ? '来源记录文件读取失败,当前无法比对更新。'
               : '仅通过导入页安装的技能有来源记录,可比对更新。手动安装或同步的技能无来源记录。')}
-            className="flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-body rounded-md border border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-deep transition-colors disabled:opacity-50">
+            className="flex items-center gap-1.5 px-2.5 py-1 text-[0.75rem] font-body rounded-md border border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-deep transition-colors disabled:opacity-50">
             {checkingUpd ? <Loader2 size={11} className="animate-spin" /> : <RefreshCw size={11} />}
             检查更新(比对来源仓库的版本号)
           </button>
-          {notice && <div className="text-[11px] text-ink-soft bg-canvas-deep/60 border border-canvas-deep rounded px-2 py-1.5">{notice}</div>}
+          {notice && <div className="text-[0.75rem] text-ink-soft bg-canvas-deep/60 border border-canvas-deep rounded px-2 py-1.5">{notice}</div>}
           {ms.selMode && <BatchBar count={ms.count} busy={ms.busy} onDelete={onBatchDelete} onExit={ms.exit} noun="个技能"
             allIds={filteredLocal.map((s) => s.id)} onSetAll={ms.setAll} selectedSet={ms.selected} />}
           {filteredLocal.length > 0 ? (
@@ -456,18 +456,18 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
                     {ms.selMode && <SelCheckbox checked={ms.selected.has(s.id)} onClick={() => ms.toggle(s.id)} />}
                     <span className="text-xs font-medium font-body text-ink truncate flex-1" title={s.id}>{s.name}</span>
                     {s.metaMissing && (
-                      <span className="shrink-0 text-[9px] px-1 py-px bg-amber-500/10 text-amber-600 border border-amber-500/30 rounded font-body"
+                      <span className="shrink-0 text-[0.6875rem] px-1 py-px bg-amber-500/10 text-amber-600 border border-amber-500/30 rounded font-body"
                         title="SKILL.md 缺失或 frontmatter 未解析到名称,当前以目录名显示;claude 可能无法正确识别该技能">
                         元数据缺失
                       </span>
                     )}
-                    {s.version && <span className="shrink-0 text-[10px] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">v{s.version}</span>}
+                    {s.version && <span className="shrink-0 text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">v{s.version}</span>}
                     <SkillCopyBtn name={s.id} />
                     {sourcesMap[s.id]?.repo && (() => {
                       const u = updateInfo[s.id]; // 检查更新结果:true=有新版本(亮角标) false=已是最新 null/无=未比对
                       return (
                         <>
-                          {u?.hasUpdate === false && <span className="shrink-0 text-[9px] text-ink-faint font-body">已是最新</span>}
+                          {u?.hasUpdate === false && <span className="shrink-0 text-[0.6875rem] text-ink-faint font-body">已是最新</span>}
                           <button onClick={(e) => { e.stopPropagation(); updateSkill(s.id); }} disabled={!!manageBusy}
                             title={u?.hasUpdate
                               ? `有新版本 v${u.remote}(本机 v${u.local})—— 点击从 ${sourcesMap[s.id].repo} 更新`
@@ -492,7 +492,7 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
                     </button>
                     </>)}
                   </div>
-                  {s.description && <div className={`text-[11px] text-ink-muted font-body mt-1 ${expanded === `local:${s.id}` ? 'whitespace-pre-wrap' : 'line-clamp-2'}`}>{s.description}</div>}
+                  {s.description && <div className={`text-[0.75rem] text-ink-muted font-body mt-1 ${expanded === `local:${s.id}` ? 'whitespace-pre-wrap' : 'line-clamp-2'}`}>{s.description}</div>}
                 </div>
               ))}
             </div>
@@ -502,7 +502,7 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
               {/* 空态 CTA:直接进「导入」页从市场装,不让用户面对死胡同 */}
               {!loadingLocal && !query.trim() && (
                 <button onClick={() => setTab('import')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent text-on-accent text-[12px] font-medium hover:bg-accent/90 transition-colors">
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent text-on-accent text-[0.8125rem] font-medium hover:bg-accent/90 transition-colors">
                   <CloudDownload size={13} />从市场导入技能
                 </button>
               )}
@@ -511,8 +511,8 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
         </>
       ) : tab === 'archived' ? (
         <>
-          {notice && <div className="text-[11px] text-ink-soft bg-canvas-deep/60 border border-canvas-deep rounded px-2 py-1.5">{notice}</div>}
-          <div className="text-[10px] text-ink-faint font-body">归档的技能已移出加载目录,claude 不再使用;恢复后重新生效。</div>
+          {notice && <div className="text-[0.75rem] text-ink-soft bg-canvas-deep/60 border border-canvas-deep rounded px-2 py-1.5">{notice}</div>}
+          <div className="text-[0.75rem] text-ink-faint font-body">归档的技能已移出加载目录,claude 不再使用;恢复后重新生效。</div>
           {archived.length > 0 ? (
             <div className="space-y-2">
               {archived.map((s) => (
@@ -521,7 +521,7 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-medium font-body text-ink-muted truncate flex-1" title={s.id}>{s.name}</span>
                     <button onClick={(e) => { e.stopPropagation(); manageSkill('restore', s.id); }} disabled={!!manageBusy}
-                      className="shrink-0 text-[10px] px-2 py-0.5 rounded bg-accent/10 text-accent hover:bg-accent/20 flex items-center gap-1 disabled:opacity-50">
+                      className="shrink-0 text-[0.75rem] px-2 py-0.5 rounded bg-accent/10 text-accent hover:bg-accent/20 flex items-center gap-1 disabled:opacity-50">
                       {manageBusy === s.id ? <Loader2 size={10} className="animate-spin" /> : <RotateCcw size={10} />}恢复
                     </button>
                     <button onClick={(e) => { e.stopPropagation(); manageSkill('delete', s.id); }} disabled={!!manageBusy}
@@ -530,7 +530,7 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
                       <Trash2 size={12} />
                     </button>
                   </div>
-                  {s.description && <div className={`text-[11px] text-ink-muted font-body mt-1 ${expanded === `arch:${s.id}` ? 'whitespace-pre-wrap' : 'line-clamp-2'}`}>{s.description}</div>}
+                  {s.description && <div className={`text-[0.75rem] text-ink-muted font-body mt-1 ${expanded === `arch:${s.id}` ? 'whitespace-pre-wrap' : 'line-clamp-2'}`}>{s.description}</div>}
                 </div>
               ))}
             </div>
@@ -545,7 +545,7 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
           {!marketOnly && (
             <button data-testid="skills-goto-market"
               onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-panel', { detail: { id: 'market' } }))}
-              className="self-start text-[10px] text-ink-faint hover:text-accent font-body">
+              className="self-start text-[0.75rem] text-ink-faint hover:text-accent font-body">
               技能 / 插件 / MCP 一站浏览见「扩展市场」→
             </button>
           )}
@@ -558,7 +558,7 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
                 <button key={s.id} data-testid="market-source-chip" data-source={s.id}
                   onClick={() => { setActiveRepo(null); setActiveBranch(''); setCustomRepo(''); setSource(s.id); }}
                   title={s.id === ALL_SOURCES ? '合并六个内置源(各源分别请求,单源失败不影响其它源)' : undefined}
-                  className={`px-2.5 py-1 text-[11px] font-body rounded-md border transition-colors ${
+                  className={`px-2.5 py-1 text-[0.75rem] font-body rounded-md border transition-colors ${
                     !activeRepo && source === s.id ? 'border-accent text-accent bg-accent/10' : 'border-canvas-deep text-ink-muted hover:text-ink'}`}>
                   {s.name}
                   {typeof n === 'number' && <span className="ml-1 font-mono opacity-70" data-testid="market-source-count">{n}</span>}
@@ -574,9 +574,9 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
               onChange={(e) => setCustomRepo(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent?.isComposing && e.keyCode !== 229) { e.preventDefault(); loadCustomRepo(); } }}
               placeholder="owner/repo、@分支、或 GitHub/Gitee 仓库地址(含 /tree/分支)"
-              className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded-md px-2 py-1 text-[11px] text-ink placeholder-ink-ghost focus:outline-none focus:border-accent/40 font-mono" />
+              className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded-md px-2 py-1 text-[0.75rem] text-ink placeholder-ink-ghost focus:outline-none focus:border-accent/40 font-mono" />
             <button onClick={loadCustomRepo} disabled={loadingOff || !customRepo.trim()}
-              className="shrink-0 px-2.5 py-1 rounded-md bg-accent text-on-accent text-[11px] font-body hover:bg-accent-hover disabled:opacity-50">
+              className="shrink-0 px-2.5 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-body hover:bg-accent-hover disabled:opacity-50">
               拉取仓库
             </button>
           </div>
@@ -589,9 +589,9 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
                 const active = activeRepo === r.repo && (activeBranch || '') === (r.branch || '') && activeHost === rhost;
                 return (
                   <span key={`${rhost}:${label}`}
-                    className={`inline-flex items-center gap-1 pl-2 pr-1 py-1 text-[11px] font-mono rounded-md border transition-colors ${
+                    className={`inline-flex items-center gap-1 pl-2 pr-1 py-1 text-[0.75rem] font-mono rounded-md border transition-colors ${
                       active ? 'border-accent text-accent bg-accent/10' : 'border-canvas-deep text-ink-muted'}`}>
-                    {rhost === 'gitee' && <span className="text-[9px] px-1 rounded bg-red-500/15 text-red-500 shrink-0">Gitee</span>}
+                    {rhost === 'gitee' && <span className="text-[0.6875rem] px-1 rounded bg-red-500/15 text-red-500 shrink-0">Gitee</span>}
                     <button onClick={() => openSavedRepo(r)} className="hover:text-accent max-w-[180px] truncate" title={`打开 ${rhost === 'gitee' ? 'Gitee: ' : ''}${label}`}>{label}</button>
                     <button onClick={() => deleteSavedRepo(r)} title="从列表删除(不删已装 skill)"
                       className="p-0.5 rounded text-ink-faint hover:text-error hover:bg-error/10"><X size={11} /></button>
@@ -601,19 +601,19 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
             </div>
           )}
           {activeRepo ? (
-            <div className="flex items-center gap-2 text-[10px] text-ink-faint font-mono">
+            <div className="flex items-center gap-2 text-[0.75rem] text-ink-faint font-mono">
               <span className="text-accent">{activeHost === 'gitee' ? 'Gitee ' : ''}仓库:{activeRepo}{(officialMeta.branch || activeBranch) ? `@${officialMeta.branch || activeBranch}` : ''}</span>
               <button onClick={() => { setActiveRepo(null); setActiveBranch(''); setActiveHost('github'); setCustomRepo(''); }} className="text-ink-faint hover:text-ink underline">返回内置源</button>
             </div>
           ) : sources.find((s) => s.id === source)?.url && (
             <a href={sources.find((s) => s.id === source).url} target="_blank" rel="noreferrer"
-              className="inline-flex items-center gap-1 text-[10px] text-ink-faint hover:text-accent font-mono">
+              className="inline-flex items-center gap-1 text-[0.75rem] text-ink-faint hover:text-accent font-mono">
               <ExternalLink size={10} />{officialMeta.repo || sources.find((s) => s.id === source).url}
             </a>
           )}
 
           {/* 限流修复:GitHub 令牌一行状态 + 按需展开输入。填入后 GitHub 接口配额 60 次/小时/IP → 5000 次/小时/令牌。 */}
-          <div className="text-[10px] text-ink-faint font-body flex items-center gap-1.5 flex-wrap">
+          <div className="text-[0.75rem] text-ink-faint font-body flex items-center gap-1.5 flex-wrap">
             <span>
               GitHub 令牌:{ghTokenSource
                 ? ({ env: '已配置(环境变量)', pat: '已配置(手动填入)', gh: '已配置(自动使用 gh 命令行登录态)' }[ghTokenSource] || '已配置')
@@ -636,18 +636,18 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
                   onChange={(e) => setTokenInput(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent?.isComposing) { e.preventDefault(); saveToken(); } }}
                   placeholder="粘贴 GitHub 令牌(仅需 public_repo 读权限)"
-                  className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded-md px-2 py-1 text-[11px] text-ink placeholder-ink-ghost focus:outline-none focus:border-accent/40 font-mono" />
+                  className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded-md px-2 py-1 text-[0.75rem] text-ink placeholder-ink-ghost focus:outline-none focus:border-accent/40 font-mono" />
                 <button onClick={saveToken} disabled={tokenBusy || !tokenInput.trim()}
-                  className="shrink-0 px-2.5 py-1 rounded-md bg-accent text-on-accent text-[11px] font-body hover:bg-accent-hover disabled:opacity-50">
+                  className="shrink-0 px-2.5 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-body hover:bg-accent-hover disabled:opacity-50">
                   {tokenBusy ? '验证中…' : '保存'}
                 </button>
               </div>
-              <div className="text-[10px] text-ink-faint font-body">令牌在 github.com → Settings → Developer settings → Personal access tokens 生成,仅保存在本机配置目录;若本机已安装并登录 gh 命令行工具则无需填写。</div>
-              {tokenMsg && <div className="text-[10px] text-error font-body">{tokenMsg}</div>}
+              <div className="text-[0.75rem] text-ink-faint font-body">令牌在 github.com → Settings → Developer settings → Personal access tokens 生成,仅保存在本机配置目录;若本机已安装并登录 gh 命令行工具则无需填写。</div>
+              {tokenMsg && <div className="text-[0.75rem] text-error font-body">{tokenMsg}</div>}
             </div>
           )}
-          {offErr && <div className="text-[11px] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all">{offErr}</div>}
-          {notice && <div className="text-[11px] text-ink-soft bg-canvas-deep/60 border border-canvas-deep rounded px-2 py-1.5">{notice}</div>}
+          {offErr && <div className="text-[0.75rem] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all">{offErr}</div>}
+          {notice && <div className="text-[0.75rem] text-ink-soft bg-canvas-deep/60 border border-canvas-deep rounded px-2 py-1.5">{notice}</div>}
 
           {/* r71 浏览控件:搜索 + 安装状态分面 + 排序。三者都只筛已加载的列表,不发请求。
               条目真实字段只有 id/名称/描述/版本/已安装,所以没有分类与热度维度,排序也只有名称与来源。 */}
@@ -660,7 +660,7 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
               className="w-full bg-canvas border border-canvas-deep rounded-lg pl-8 pr-3 py-1.5 text-xs text-ink placeholder-ink-ghost focus:outline-none focus:border-accent/40 font-body" />
           </div>
           )}
-          <div className="flex items-center gap-1.5 flex-wrap text-[11px] font-body">
+          <div className="flex items-center gap-1.5 flex-wrap text-[0.75rem] font-body">
             {[['all', '全部', marketStats.total], ['available', '未安装', marketStats.available], ['installed', '已安装', marketStats.installed]].map(([v, label, n]) => (
               <button key={v} data-testid="market-installed-filter" data-value={v} onClick={() => setInstFilter(v)}
                 className={`px-2 py-0.5 rounded-md border transition-colors ${
@@ -670,14 +670,14 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
             ))}
             <select value={sortBy} onChange={(e) => setSortBy(e.target.value)} data-testid="market-sort"
               title="排序依据。条目没有更新时间与下载量字段,故只按名称或来源排。"
-              className="ml-auto bg-canvas border border-canvas-deep rounded-md px-1.5 py-0.5 text-[11px] text-ink-muted focus:outline-none focus:border-accent/40">
+              className="ml-auto bg-canvas border border-canvas-deep rounded-md px-1.5 py-0.5 text-[0.75rem] text-ink-muted focus:outline-none focus:border-accent/40">
               <option value="name">名称 A→Z</option>
               <option value="name-desc">名称 Z→A</option>
               <option value="source">按来源</option>
             </select>
           </div>
           {(mq.trim() || instFilter !== 'all') && (
-            <div className="text-[10px] text-ink-faint font-body" data-testid="market-result-count">
+            <div className="text-[0.75rem] text-ink-faint font-body" data-testid="market-result-count">
               命中 {marketView.length} / {official.length} 条
             </div>
           )}
@@ -686,7 +686,7 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
           {ms.selMode && <BatchBar count={ms.count} busy={ms.busy} onDelete={onBatchDeleteImport} onExit={ms.exit} noun="个已装技能"
             allIds={installedIds} onSetAll={ms.setAll} selectedSet={ms.selected} />}
           {officialMeta.truncatedDesc && (
-            <div className="text-[10px] text-ink-faint font-body">
+            <div className="text-[0.75rem] text-ink-faint font-body">
               {isAllSources
                 ? '条目较多的源(Composio / Hermes)仅列名称,不预取描述;这些条目按名称检索,导入后可在本机查看完整描述。'
                 : '该源 skill 较多,仅列名称(不预取描述);导入后可在本机查看。'}
@@ -695,15 +695,15 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
 
           {/* 重名裁决 */}
           {conflicts && conflicts.length > 0 && (
-            <div className="text-[11px] bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+            <div className="text-[0.75rem] bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
               <div className="flex items-center gap-1.5 text-amber-700 font-medium mb-1"><AlertTriangle size={12} />{conflicts.length} 个 skill 已存在</div>
               <div className="text-ink-muted font-mono break-all mb-2">{conflicts.join(', ')}</div>
               <div className="text-ink-muted mb-2">覆盖会用此源版本替换本机同名 skill(本机改动会丢失)。</div>
               <div className="flex items-center gap-2">
                 <button onClick={() => { setConflicts(null); setNotice('已跳过重名 skill'); }}
-                  className="px-2.5 py-1 rounded text-[11px] font-medium border border-canvas-deep text-ink-soft hover:bg-canvas-deep">跳过</button>
+                  className="px-2.5 py-1 rounded text-[0.75rem] font-medium border border-canvas-deep text-ink-soft hover:bg-canvas-deep">跳过</button>
                 <button onClick={() => runImport(conflicts, true, 'all', false, conflictSrc)} disabled={busy.has('all')}
-                  className="px-2.5 py-1 rounded text-[11px] font-medium text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-50 flex items-center gap-1">
+                  className="px-2.5 py-1 rounded text-[0.75rem] font-medium text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-50 flex items-center gap-1">
                   {busy.has('all') && <Loader2 size={11} className="animate-spin" />}覆盖
                 </button>
               </div>
@@ -716,7 +716,7 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
               根目录放 SKILL.md 的仓库正是这样被误报成已导入。0 条时不渲染这颗按钮,改成说明;
               加载失败同样是 0 条,但原因已在上方红框里,这里只说列表为空。 */}
           {marketNoneFound ? (
-            <div className="text-[11px] text-ink-muted font-body bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2" data-testid="market-none-found">
+            <div className="text-[0.75rem] text-ink-muted font-body bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2" data-testid="market-none-found">
               {offErr
                 ? '技能列表为空:本次加载失败,原因见上方提示;处理后可点右上角刷新重试。'
                 : '这个仓库里没有找到技能(SKILL.md):技能仓库需在根目录或某个子目录下包含 SKILL.md 文件。'}
@@ -725,7 +725,7 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
           <button onClick={() => runImport(notInstalled.map((s) => s.id), false, 'all')}
             disabled={loadingOff || busy.size > 0 || notInstalled.length === 0 || ms.selMode || isAllSources}
             title={isAllSources ? '合并视图不支持整批导入,请先在上方选定单个来源' : undefined}
-            className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-accent text-on-accent text-[12px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+            className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-accent text-on-accent text-[0.8125rem] font-medium hover:bg-accent/90 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
             {busy.has('all') ? <Loader2 size={13} className="animate-spin" /> : <CloudDownload size={13} />}
             {loadingOff ? '加载中…' : isAllSources ? '选定单个来源后可一键导入' : notInstalled.length === 0 ? '此源已全部安装' : `一键导入全部(${notInstalled.length})`}
           </button>
@@ -750,16 +750,16 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
                     {ms.selMode && s.installed && <SelCheckbox checked={ms.selected.has(s.id)} onClick={() => ms.toggle(s.id)} />}
                     <span className="text-xs font-medium font-body text-ink truncate flex-1" title={s.id}>{s.name}</span>
                     {isAllSources && s.source && (
-                      <span className="shrink-0 text-[9px] px-1 py-px bg-canvas-deep text-ink-faint rounded font-body" data-testid="market-row-source">
+                      <span className="shrink-0 text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-body" data-testid="market-row-source">
                         {srcName[s.source] || s.source}
                       </span>
                     )}
-                    {s.version && <span className="shrink-0 text-[10px] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">v{s.version}</span>}
+                    {s.version && <span className="shrink-0 text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">v{s.version}</span>}
                     <SkillCopyBtn name={s.id} />
                     {ms.selMode ? null : s.installed ? (
                       <>
                       <button onClick={(e) => { e.stopPropagation(); runImport([s.id], true, k, true, s.source); }} disabled={busy.has(k) || busy.has('all')}
-                        className="shrink-0 text-[10px] px-2 py-0.5 rounded border border-canvas-deep text-ink-faint hover:text-ink hover:bg-canvas-deep flex items-center gap-1 disabled:opacity-50" title="已安装 — 点击用该源最新版本覆盖">
+                        className="shrink-0 text-[0.75rem] px-2 py-0.5 rounded border border-canvas-deep text-ink-faint hover:text-ink hover:bg-canvas-deep flex items-center gap-1 disabled:opacity-50" title="已安装 — 点击用该源最新版本覆盖">
                         {busy.has(k) ? <Loader2 size={10} className="animate-spin" /> : <Check size={10} className="text-success" />}已装·可更新覆盖
                       </button>
                       <button onClick={async (e) => {
@@ -772,12 +772,12 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
                       </>
                     ) : (
                       <button onClick={(e) => { e.stopPropagation(); runImport([s.id], false, k, false, s.source); }} disabled={busy.has(k) || busy.has('all')}
-                        className="shrink-0 text-[10px] px-2 py-0.5 rounded bg-accent/10 text-accent hover:bg-accent/20 flex items-center gap-1 disabled:opacity-50">
+                        className="shrink-0 text-[0.75rem] px-2 py-0.5 rounded bg-accent/10 text-accent hover:bg-accent/20 flex items-center gap-1 disabled:opacity-50">
                         {busy.has(k) ? <Loader2 size={10} className="animate-spin" /> : <Download size={10} />}导入
                       </button>
                     )}
                   </div>
-                  {s.description && <div className={`text-[11px] text-ink-muted font-body mt-1 ${expanded === `off:${k}` ? 'whitespace-pre-wrap' : 'line-clamp-2'}`}>{s.description}</div>}
+                  {s.description && <div className={`text-[0.75rem] text-ink-muted font-body mt-1 ${expanded === `off:${k}` ? 'whitespace-pre-wrap' : 'line-clamp-2'}`}>{s.description}</div>}
                 </div>
                 );
               })}

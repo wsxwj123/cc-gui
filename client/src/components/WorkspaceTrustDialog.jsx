@@ -75,29 +75,29 @@ export default function WorkspaceTrustDialog() {
       {state && (
         <div className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/40" onMouseDown={(e) => { if (e.target === e.currentTarget && !state.busy) close(false); }}>
           <div role="dialog" aria-modal="true" aria-labelledby="cgui-trust-title" className="w-[min(560px,calc(var(--app-w,100vw)*0.92))] rounded-panel bg-canvas p-5 shadow-popover border border-canvas-deep/60 font-body text-ink">
-            <h2 id="cgui-trust-title" className="text-[15px] font-semibold mb-3">信任此工作区？</h2>
-            <div className="text-[12px] font-mono break-all rounded-md bg-canvas-warm px-2.5 py-1.5 mb-3">{info.directory}</div>
+            <h2 id="cgui-trust-title" className="text-[0.9375rem] font-semibold mb-3">信任此工作区？</h2>
+            <div className="text-[0.8125rem] font-mono break-all rounded-md bg-canvas-warm px-2.5 py-1.5 mb-3">{info.directory}</div>
             {info.isHome ? (
-              <p className="text-[13px] mb-2 text-ink-soft">这是家目录。信任只在 CC-GUI 本次运行期间有效，不保存。</p>
+              <p className="text-[0.8125rem] mb-2 text-ink-soft">这是家目录。信任只在 CC-GUI 本次运行期间有效，不保存。</p>
             ) : info.rootIsHome ? (
-              <p className="text-[13px] mb-2 text-ink-soft">此仓库包含你的家目录。信任后，家目录里没有单独建仓的文件夹都算已信任，包括以后加入的。</p>
+              <p className="text-[0.8125rem] mb-2 text-ink-soft">此仓库包含你的家目录。信任后，家目录里没有单独建仓的文件夹都算已信任，包括以后加入的。</p>
             ) : inGit ? (
-              <p className="text-[13px] mb-2 text-ink-soft">{`此文件夹属于 git 仓库 ${info.root}。信任作用于整个仓库，包括以后加入的内容。`}</p>
+              <p className="text-[0.8125rem] mb-2 text-ink-soft">{`此文件夹属于 git 仓库 ${info.root}。信任作用于整个仓库，包括以后加入的内容。`}</p>
             ) : null}
-            <p className="text-[13px] leading-relaxed text-ink-soft">
+            <p className="text-[0.8125rem] leading-relaxed text-ink-soft">
               信任后，会话可以读取、修改、执行这里的文件，工作区设置（钩子、MCP 服务器、权限规则、辅助命令）生效。来源不明的文件夹，先查看内容再信任。
               {info.isHome ? '' : `信任记录写入 ${info.configPath}，与命令行共用。`}
             </p>
-            {state.error && <p className="mt-3 text-[12px] text-red-600">{state.error}</p>}
+            {state.error && <p className="mt-3 text-[0.8125rem] text-red-600">{state.error}</p>}
             <div className="mt-5 flex justify-end gap-2">
-              <button ref={cancelRef} type="button" disabled={state.busy} onClick={() => close(false)} className="px-3.5 py-1.5 rounded-md text-[13px] border border-canvas-deep hover:bg-canvas-warm">取消</button>
-              <button type="button" disabled={state.busy} onClick={onTrust} className="px-3.5 py-1.5 rounded-md text-[13px] bg-accent text-white hover:bg-accent-hover disabled:opacity-60">信任</button>
+              <button ref={cancelRef} type="button" disabled={state.busy} onClick={() => close(false)} className="px-3.5 py-1.5 rounded-md text-[0.8125rem] border border-canvas-deep hover:bg-canvas-warm">取消</button>
+              <button type="button" disabled={state.busy} onClick={onTrust} className="px-3.5 py-1.5 rounded-md text-[0.8125rem] bg-accent text-white hover:bg-accent-hover disabled:opacity-60">信任</button>
             </div>
           </div>
         </div>
       )}
       {toast && (
-        <div role="status" className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[1201] rounded-lg bg-canvas border border-canvas-deep/60 shadow-popover px-4 py-2 text-[12px] font-body text-ink">{toast}</div>
+        <div role="status" className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[1201] rounded-lg bg-canvas border border-canvas-deep/60 shadow-popover px-4 py-2 text-[0.8125rem] font-body text-ink">{toast}</div>
       )}
     </>
   );

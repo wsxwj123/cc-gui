@@ -80,11 +80,11 @@ export const XsNoticeRow = React.memo(function XsNoticeRow({
     <>
       <span className={SEP} aria-hidden="true" />
       <span className="flex flex-col items-center min-w-0 max-w-[70%] px-1">
-        <span className="text-[12px] font-medium font-body leading-tight min-w-0 max-w-full text-ink-soft flex items-center gap-1.5">
+        <span className="text-[0.8125rem] font-medium font-body leading-tight min-w-0 max-w-full text-ink-soft flex items-center gap-1.5">
           {icon}
           <span data-testid={titleTestId} className="min-w-0 flex items-center gap-1.5">{title}</span>
         </span>
-        <span className="text-[10.5px] text-ink-faint font-body mt-0.5 flex items-center gap-1.5 min-w-0 max-w-full">
+        <span className="text-[0.75rem] text-ink-faint font-body mt-0.5 flex items-center gap-1.5 min-w-0 max-w-full">
           {status != null && status !== '' && (
             <span data-testid={statusTestId} className="truncate min-w-0">{status}</span>
           )}
@@ -103,12 +103,12 @@ export const XsNoticeRow = React.memo(function XsNoticeRow({
     const compactHead = (
       <>
         {icon}
-        <span data-testid={titleTestId} className="min-w-0 flex items-center gap-1.5 text-[12px] font-medium leading-tight text-ink-soft">{title}</span>
+        <span data-testid={titleTestId} className="min-w-0 flex items-center gap-1.5 text-[0.8125rem] font-medium leading-tight text-ink-soft">{title}</span>
         {status != null && status !== '' && (
-          <span data-testid={statusTestId} className="truncate min-w-0 text-[10.5px] text-ink-faint">{status}</span>
+          <span data-testid={statusTestId} className="truncate min-w-0 text-[0.75rem] text-ink-faint">{status}</span>
         )}
         {foldable && (
-          <span data-testid={expandTestId} className="shrink-0 text-[10.5px] text-accent">{expanded ? '收起' : '展开全文'}</span>
+          <span data-testid={expandTestId} className="shrink-0 text-[0.75rem] text-accent">{expanded ? '收起' : '展开全文'}</span>
         )}
       </>
     );
@@ -138,12 +138,12 @@ export const XsNoticeRow = React.memo(function XsNoticeRow({
             <span hidden aria-hidden="true">{text}</span>
           )}
           <div id={bodyId} data-testid={bodyTestId} hidden={!bodyShown}
-            className={`mt-1 text-[12.5px] leading-relaxed text-ink font-body whitespace-pre-wrap break-words ${bodyClassName}`}
+            className={`mt-1 text-[0.8125rem] leading-relaxed text-ink font-body whitespace-pre-wrap break-words ${bodyClassName}`}
             style={expanded ? JUSTIFIED_BLOCK : undefined}>
             {bodyShown ? (hasBody ? text : placeholder) : null}
           </div>
           {meta && expanded && (
-            <div data-testid={metaTestId} className="mt-1 px-1 text-[11px] leading-relaxed text-ink-faint font-body whitespace-pre-wrap break-words">
+            <div data-testid={metaTestId} className="mt-1 px-1 text-[0.75rem] leading-relaxed text-ink-faint font-body whitespace-pre-wrap break-words">
               {meta}
             </div>
           )}
@@ -175,12 +175,12 @@ export const XsNoticeRow = React.memo(function XsNoticeRow({
           <span hidden aria-hidden="true">{text}</span>
         )}
         <div id={bodyId} data-testid={bodyTestId} hidden={!bodyShown}
-          className={`mt-1 text-[12.5px] leading-relaxed text-ink font-body whitespace-pre-wrap break-words ${bodyClassName}`}
+          className={`mt-1 text-[0.8125rem] leading-relaxed text-ink font-body whitespace-pre-wrap break-words ${bodyClassName}`}
           style={expanded ? JUSTIFIED_BLOCK : undefined}>
           {bodyShown ? (hasBody ? text : placeholder) : null}
         </div>
         {meta && expanded && (
-          <div data-testid={metaTestId} className="mt-1 px-1 text-[11px] leading-relaxed text-ink-faint font-body whitespace-pre-wrap break-words">
+          <div data-testid={metaTestId} className="mt-1 px-1 text-[0.75rem] leading-relaxed text-ink-faint font-body whitespace-pre-wrap break-words">
             {meta}
           </div>
         )}

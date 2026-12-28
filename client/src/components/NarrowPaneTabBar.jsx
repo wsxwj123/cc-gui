@@ -112,7 +112,7 @@ export function NarrowPaneTabBar({
               data-pane-visible={isVisible ? '1' : '0'}
               onClick={() => onSelectTab?.(i)}
               title={fullTitle}
-              className={`shrink-0 h-7 px-2 rounded-md text-[11px] font-body inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap max-w-[180px] ${
+              className={`shrink-0 h-7 px-2 rounded-md text-[0.75rem] font-body inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap max-w-[180px] ${
                 active
                   ? 'bg-canvas border-accent/40 text-ink font-medium'
                   : isVisible
@@ -120,7 +120,7 @@ export function NarrowPaneTabBar({
                     : 'bg-transparent border-transparent text-ink-muted hover:text-ink cg-hover'
               }`}
             >
-              <span className="font-mono text-[10px] text-ink-faint shrink-0">{i + 1}</span>
+              <span className="font-mono text-[0.75rem] text-ink-faint shrink-0">{i + 1}</span>
               {isPending ? (
                 <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse shrink-0" aria-label="待审批" />
               ) : isRunning ? (
@@ -129,7 +129,7 @@ export function NarrowPaneTabBar({
               <span className="truncate">{label}</span>
               {hasDraft && (
                 <span
-                  className="inline-flex items-center gap-0.5 text-[9.5px] text-accent shrink-0"
+                  className="inline-flex items-center gap-0.5 text-[0.6875rem] text-accent shrink-0"
                   title="含未发送草稿"
                 >
                   <Edit3 size={9} />
@@ -146,7 +146,7 @@ export function NarrowPaneTabBar({
           data-testid="narrow-collapse-sidebar-btn"
           onClick={onCollapseSidebar}
           title="收起左栏以释放更多对话区宽度"
-          className="shrink-0 h-7 px-2 rounded-md border border-canvas-deep/70 bg-canvas/80 hover:bg-canvas text-[11px] text-ink-muted hover:text-ink font-body inline-flex items-center gap-1 transition-colors whitespace-nowrap"
+          className="shrink-0 h-7 px-2 rounded-md border border-canvas-deep/70 bg-canvas/80 hover:bg-canvas text-[0.75rem] text-ink-muted hover:text-ink font-body inline-flex items-center gap-1 transition-colors whitespace-nowrap"
         >
           <PanelLeft size={12} className="shrink-0" />
           <span>收起左栏</span>

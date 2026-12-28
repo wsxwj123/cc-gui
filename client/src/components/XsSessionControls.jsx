@@ -30,12 +30,12 @@ export const XsInboundSelect = React.memo(function XsInboundSelect({ sessionId =
     await setXsInbound(sessionId, next);
   };
   return (
-    <label className="inline-flex items-center gap-1 px-1.5 text-[11px] text-ink-muted font-body whitespace-nowrap"
+    <label className="inline-flex items-center gap-1 px-1.5 text-[0.75rem] text-ink-muted font-body whitespace-nowrap"
       title="这个会话收到其它会话发来的消息时怎么处理">
       <span>收到跨会话消息时：</span>
       {/* r151k:服务端默认自动处理(未显式设置 → auto)。取到值前下拉是禁用态,这里只是占位。 */}
       <select data-testid="xs-inbound-select" value={mode || 'auto'} disabled={!mode} onChange={onChange}
-        className="px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[11px] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
+        className="px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[0.75rem] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
         <option value="card">等你确认</option>
         <option value="auto">自动处理</option>
       </select>
@@ -49,7 +49,7 @@ export const XsInboundNotice = React.memo(function XsInboundNotice({ sessionId =
   if (!error) return null;
   return (
     <div className="shrink-0 px-6 pt-1.5">
-      <div className="max-w-[var(--content-max)] mx-auto flex items-center gap-2 text-[11px] text-error font-body">
+      <div className="max-w-[var(--content-max)] mx-auto flex items-center gap-2 text-[0.75rem] text-error font-body">
         <span className="flex-1 min-w-0">{error}</span>
         <button onClick={() => clearXsInboundError(sessionId)} title="关闭这条提示"
           className="shrink-0 p-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-warm transition-colors">
@@ -80,11 +80,11 @@ export function XsPausedBanner() {
   // 按钮放正中会被它们盖住点不到;也不能把本条层级抬到它们之上(会盖住顶栏弹出的下拉菜单)。
   return (
     <div data-testid="xs-paused-banner" role="status"
-      className="shrink-0 px-4 py-1.5 bg-amber-500/10 border-b border-amber-500/25 text-[12px] text-amber-700 font-body flex items-center gap-3 flex-wrap relative z-30">
+      className="shrink-0 px-4 py-1.5 bg-amber-500/10 border-b border-amber-500/25 text-[0.8125rem] text-amber-700 font-body flex items-center gap-3 flex-wrap relative z-30">
       <span className="flex-1 min-w-0">{`跨会话自动处理已暂停（10 分钟内已自动处理 ${limit} 次）。`}</span>
       {err && <span className="text-error">{err}</span>}
       <button onClick={resume} disabled={busy}
-        className="shrink-0 px-2 py-0.5 rounded-md bg-accent text-white text-[11px] hover:bg-accent/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+        className="shrink-0 px-2 py-0.5 rounded-md bg-accent text-white text-[0.75rem] hover:bg-accent/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
         恢复自动处理
       </button>
     </div>

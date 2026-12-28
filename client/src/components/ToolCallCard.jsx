@@ -71,7 +71,7 @@ export function ToolCallCard({ toolCall, result }) {
         <div className="border-t border-canvas-deep p-3 space-y-3 animate-fade-in">
           {/* Input */}
           <div>
-            <div className="text-[10px] font-medium uppercase tracking-wider text-ink-faint mb-1.5">
+            <div className="text-[0.75rem] font-medium uppercase tracking-wider text-ink-faint mb-1.5">
               输入参数
             </div>
             <pre className="text-xs bg-canvas rounded-md border border-canvas-sunken p-3 overflow-x-auto max-h-48 font-mono text-ink-soft leading-relaxed">
@@ -82,7 +82,7 @@ export function ToolCallCard({ toolCall, result }) {
           {/* Result */}
           {result && (
             <div>
-              <div className="text-[10px] font-medium uppercase tracking-wider text-ink-faint mb-1.5">
+              <div className="text-[0.75rem] font-medium uppercase tracking-wider text-ink-faint mb-1.5">
                 返回结果
                 {hasError && (
                   <span className="ml-2 text-error font-normal">错误</span>

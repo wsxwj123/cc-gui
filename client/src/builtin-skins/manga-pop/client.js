@@ -53,7 +53,7 @@
   };
 
   var onClick = function (e) {
-    if (disposed) return;
+    if (disposed || root.hasAttribute('data-cgui-resizing')) return;
     var t = e.target && e.target.closest
       ? e.target.closest('[data-cgui="send-btn"], [data-testid="home-send"]')
       : null;

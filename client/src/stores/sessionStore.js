@@ -1,8 +1,28 @@
 import { create } from 'zustand';
 import { nextDockCode } from '../utils/artifactDock.js';
+import {
+  VALID_EFFORT_VALUES,
+  isDangerousObjectKey,
+  sanitizeGlobalEffort,
+  readGlobalEffort,
+  sanitizeEffortBySession,
+  readEffortBySession,
+  readOwnEffort,
+  sanitizeCustomModels,
+  readCustomModels,
+} from '../utils/effortCaps.js';
+export { sanitizeEffortBySession, sanitizeCustomModels };
 import { mergeSyncedMap, syncableKey, pushLocalOnlyKeys, createInFlightCounter, shouldMarkMigrated } from '../utils/sessionSync.js';
 import { DEFAULT_READING_FONT, FONT_OPTIONS, readingFontCss, sanitizeReadingFontId } from '../utils/systemFonts.js';
 import { resolveLoadingStyle, readLoadingSpeed, normalizeLoadingSpeed } from '../utils/loadingPrefs.js';
+import {
+  FONT_SCALE_STORAGE_KEY,
+  FONT_SCALE_SCHEMA_KEY,
+  FONT_SCALE_SCHEMA_VERSION,
+  normalizeFontScaleInput,
+  resolveAndMigrateFontScale,
+  applyFontScaleToDocument,
+} from '../utils/fontScale.js';
 import { createQueueId, firstDrainableIndex, isSteerBarrier, reclaimClaimItem, stripSteerState, queueKeyFor, isDraftQueueKey, draftQueueProjectHash, withoutBgSendFields, isDelivered, firstDeliverableIndex, firstSteerableIndex, orderQueue, placeLocal, DELIVERY_UNCONFIRMED } from '../utils/steerQueue.js';
 import { newDeliveryUuid, deliveryUuids, requestDeliver, requestSteer, requestWithdraw, requestPromote, requestStatus, withdrawResultOf, decideAfterDeliver, decideAfterSteer, decideAfterPromote, decideAfterWithdraw, decideAfterStatus, decideRecheck, RECONCILE_RETRY_MS, RECONCILE_HOLD_LIMIT, RECONCILE_MAX_WAIT_MS, QUEUE_UUIDS_MAX } from '../utils/nativeQueue.js';
 import { isValidContextResponse, shouldReplaceContextCache } from '../utils/contextCache.js';
@@ -48,6 +68,26 @@ const recoverDraftSidecarsFromSessions = (sessions, projectHash) => (
 // 放模块级而不放 store:控制器不可序列化,增删也不该触发订阅者重渲染。
 // 格数与窗格下标的夹取规则取自 historyPaging.js(与请求代号表同一处定义)。
 const historyInFlight = Array.from({ length: HISTORY_PANE_SLOTS }, () => ({ refresh: null, older: null }));
+let _hiddenProjectsInFlight = null;
+
+export const HIDDEN_PROJECTS_CACHE_KEY = 'cgui-hidden-projects-cache';
+
+export function readHiddenProjectsCache(storage = typeof localStorage !== 'undefined' ? localStorage : null) {
+  if (!storage || typeof storage.getItem !== 'function') return null;
+  try {
+    const raw = storage.getItem(HIDDEN_PROJECTS_CACHE_KEY);
+    if (raw == null) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || !parsed.every((x) => typeof x === 'string' && x.trim().length > 0)) {
+      try { storage.removeItem?.(HIDDEN_PROJECTS_CACHE_KEY); } catch {}
+      return null;
+    }
+    return parsed;
+  } catch {
+    try { storage.removeItem?.(HIDDEN_PROJECTS_CACHE_KEY); } catch {}
+    return null;
+  }
+}
 
 // sessionId + seq 记下这条请求是谁:fetchMessages 的 skipIfInFlight 据此判断"本窗格本会话
 // 已有一条仍有效的刷新在路上"。
@@ -498,36 +538,36 @@ async function postPermissionMode(sessionId, mode, prevMode) {
 // base 字段,改 id 会让用户已选主题与已装皮肤失配。
 export const THEME_FAMILIES = [
   { id: 'default', name: '默认',
-    light: { id: '', bg: '#FAFAFB', bg2: '#F3F3F6', fg: '#18181B', accent: '#C45A36' },
-    dark:  { id: '', bg: '#161619', bg2: '#1D1D21', fg: '#F4F4F6', accent: '#D96E48' } },
-  // r277: 精选 9 套高质感浅/深双态配色（与默认「曜石暖陶」同源三层灰阶与高对比度校对）
+    light: { id: '', bg: '#FAFAFB', bg2: '#F3F3F6', fg: '#18181B', accent: '#18181B' },
+    dark:  { id: '', bg: '#151518', bg2: '#1B1B1F', fg: '#F4F4F6', accent: '#B44724' } },
+  // r325: 精选 9 套高区分度浅/深双态配色（10 套浅色与 10 套深色画布两两唯一，全量 WCAG 验算通过）
   { id: 'porcelain-teal', name: '青瓷静石',
-    light: { id: 'porcelain-teal-light', bg: '#FCFCFD', bg2: '#F2F5F7', fg: '#142026', accent: '#0F766E' },
-    dark:  { id: 'porcelain-teal-dark',  bg: '#111619', bg2: '#171E22', fg: '#EDF3F6', accent: '#2DD4BF' } },
+    light: { id: 'porcelain-teal-light', bg: '#ECF6F5', bg2: '#DCEEED', fg: '#0F2428', accent: '#0D736B' },
+    dark:  { id: 'porcelain-teal-dark',  bg: '#0C1B1F', bg2: '#12272D', fg: '#E8F6F7', accent: '#2DD4BF' } },
   { id: 'indigo-studio', name: '靛青工坊',
-    light: { id: 'indigo-studio-light', bg: '#FFFFFF', bg2: '#F4F5FA', fg: '#161824', accent: '#4338CA' },
-    dark:  { id: 'indigo-studio-dark',  bg: '#111218', bg2: '#171923', fg: '#F1F2F8', accent: '#818CF8' } },
+    light: { id: 'indigo-studio-light', bg: '#F2F1FC', bg2: '#E4E2F7', fg: '#161630', accent: '#4338CA' },
+    dark:  { id: 'indigo-studio-dark',  bg: '#111126', bg2: '#181836', fg: '#EFEFFF', accent: '#818CF8' } },
   { id: 'moss-pine', name: '松烟苔绿',
-    light: { id: 'moss-pine-light', bg: '#FBFCFA', bg2: '#F2F4F0', fg: '#1A211C', accent: '#2F6F4E' },
-    dark:  { id: 'moss-pine-dark',  bg: '#131715', bg2: '#1A201D', fg: '#EEF3F0', accent: '#52B788' } },
+    light: { id: 'moss-pine-light', bg: '#EFF5EE', bg2: '#E0EBE0', fg: '#152319', accent: '#276749' },
+    dark:  { id: 'moss-pine-dark',  bg: '#0E1A13', bg2: '#15261C', fg: '#EAF5EE', accent: '#52B788' } },
   { id: 'vermilion-ink', name: '绯砂赤墨',
-    light: { id: 'vermilion-ink-light', bg: '#FFFFFF', bg2: '#F7F6F5', fg: '#1A1817', accent: '#B93826' },
-    dark:  { id: 'vermilion-ink-dark',  bg: '#151414', bg2: '#1E1C1C', fg: '#F5F2F0', accent: '#E56B55' } },
+    light: { id: 'vermilion-ink-light', bg: '#FCF2F0', bg2: '#F4E3DF', fg: '#231514', accent: '#B93826' },
+    dark:  { id: 'vermilion-ink-dark',  bg: '#1D1111', bg2: '#291818', fg: '#FAF0EE', accent: '#EC6E57' } },
   { id: 'amber-slate', name: '琥珀黑金',
-    light: { id: 'amber-slate-light', bg: '#FFFFFF', bg2: '#F6F5F3', fg: '#191816', accent: '#B45309' },
-    dark:  { id: 'amber-slate-dark',  bg: '#141416', bg2: '#1C1B1E', fg: '#F5F3EE', accent: '#E5A93C' } },
+    light: { id: 'amber-slate-light', bg: '#FBF6E8', bg2: '#F1E7CE', fg: '#211B11', accent: '#A84E08' },
+    dark:  { id: 'amber-slate-dark',  bg: '#161922', bg2: '#1F2330', fg: '#F7F4EC', accent: '#E8AE3E' } },
   { id: 'mist-plum', name: '雾梅烟紫',
-    light: { id: 'mist-plum-light', bg: '#FFFFFF', bg2: '#F7F5FA', fg: '#1C1824', accent: '#6D28D9' },
-    dark:  { id: 'mist-plum-dark',  bg: '#15131B', bg2: '#1C1924', fg: '#F4F1FA', accent: '#A78BFA' } },
+    light: { id: 'mist-plum-light', bg: '#F8F0FA', bg2: '#ECDEF4', fg: '#21162B', accent: '#6D28D9' },
+    dark:  { id: 'mist-plum-dark',  bg: '#181022', bg2: '#231732', fg: '#F5EEFF', accent: '#B394FC' } },
   { id: 'glacier-cobalt', name: '冰川钴蓝',
-    light: { id: 'glacier-cobalt-light', bg: '#FFFFFF', bg2: '#F4F7FB', fg: '#0F172A', accent: '#1D4ED8' },
-    dark:  { id: 'glacier-cobalt-dark',  bg: '#0E141F', bg2: '#141C2B', fg: '#F1F5F9', accent: '#60A5FA' } },
+    light: { id: 'glacier-cobalt-light', bg: '#EAF3FC', bg2: '#D9E9F8', fg: '#0F1E33', accent: '#1D4ED8' },
+    dark:  { id: 'glacier-cobalt-dark',  bg: '#0A1526', bg2: '#10213A', fg: '#EDF4FF', accent: '#60A5FA' } },
   { id: 'titanium-mono', name: '钛灰无彩',
-    light: { id: 'titanium-mono-light', bg: '#FFFFFF', bg2: '#F5F6F8', fg: '#111317', accent: '#334155' },
-    dark:  { id: 'titanium-mono-dark',  bg: '#121316', bg2: '#191B1F', fg: '#F3F4F6', accent: '#CBD5E1' } },
+    light: { id: 'titanium-mono-light', bg: '#E7E9ED', bg2: '#DADDE3', fg: '#111317', accent: '#1E293B' },
+    dark:  { id: 'titanium-mono-dark',  bg: '#0C0D0F', bg2: '#14161A', fg: '#F5F6F8', accent: '#D0D7E2' } },
   { id: 'espresso-copper', name: '焙铜暖啡',
-    light: { id: 'espresso-copper-light', bg: '#FAF9F7', bg2: '#F3F0EC', fg: '#1F1A17', accent: '#9A4D24' },
-    dark:  { id: 'espresso-copper-dark',  bg: '#171412', bg2: '#1F1B18', fg: '#F5EFE9', accent: '#E0915E' } },
+    light: { id: 'espresso-copper-light', bg: '#F3ECE3', bg2: '#E6D9C9', fg: '#231912', accent: '#9A4A20' },
+    dark:  { id: 'espresso-copper-dark',  bg: '#1C140E', bg2: '#281D15', fg: '#F8EFE6', accent: '#E3925C' } },
   // r11-⑧:全局默认扁平化后,原玻璃观感整体保留为独立主题家族。色值=默认主题
   // (variant 块只恢复形状 token:圆角/阴影/磨砂/透底,见 index.css shape 恢复块)。
   { id: 'glass', name: '玻璃拟态(经典)',
@@ -1409,7 +1449,7 @@ export const useStore = create((set, get) => ({
   // 不许写 `|| []` —— 新引用会触发 React #185 白屏)。
   providerRows: [],
   // CLI session knobs. Persisted to localStorage so they survive reload.
-  effort: (() => { try { return (typeof localStorage !== 'undefined' && localStorage.getItem('cgui-effort')) || ''; } catch { return ''; } })(),
+  effort: readGlobalEffort(),
   addDirs: readLsArr('cgui-add-dirs'),
   // 默认 'default'(每个工具调用弹窗征求同意)。曾默认 'plan'(Bug #9),但选择器
   // 回退 'default'、而 banner/getPermissionModeFor 回退全局('plan') → 新建会话出现
@@ -1438,7 +1478,7 @@ export const useStore = create((set, get) => ({
   // 按会话隔离 + 持久化,同一模型在不同会话可设不同力度、互不影响。无 entry 的会话
   // 回落全局 `effort`(最终 settings.json env)。切模型时若该档不被新模型支持,CLI 自动
   // 降级到 ≤该档的最高支持档,不报错。
-  effortBySession: readLs('cgui-effort-by-session', {}),
+  effortBySession: readEffortBySession(),
   // Per-session "active agent / mode" (BG5). When set, the session is started
   // with `--agent <name>` so that agent (e.g. orchestrator) becomes the primary
   // controller and delegates to subagents. Empty = 普通模式 (no --agent). Only
@@ -1646,6 +1686,10 @@ export const useStore = create((set, get) => ({
     if (text) set({ attachmentRecoveryNotice: { id: Date.now(), text } });
   },
   dismissAttachmentRecoveryNotice: () => set({ attachmentRecoveryNotice: null }),
+  // r333: 跨页面 Worktree 操作提醒（如 HomeState 复用本地已有分支后页面切换卸载，提醒仍持续可见）
+  worktreeNotice: null,
+  showWorktreeNotice: (text) => set({ worktreeNotice: text ? { id: Date.now(), text: String(text) } : null }),
+  dismissWorktreeNotice: () => set({ worktreeNotice: null }),
 
   // splitMode = 派生自 `paneCount > 1`,导出给按 `if (splitMode)` 分支的调用方(App.jsx 多处)。
   // 取同一个 INITIAL_PANE_COUNT:原来这里重读一次存储且不夹上界,存了 8 就成了
@@ -1798,14 +1842,15 @@ export const useStore = create((set, get) => ({
   // /respond is called OR `permission:resolved` arrives (e.g. CLI exited).
   pendingPermissions: [],
 
-  // 0.80 ~ 1.40, applied as `document.documentElement.style.zoom` on mount.
-  // Use zoom (not html font-size) so px-hardcoded Tailwind classes also scale.
+  // r325: 默认无头像极简对话流（cgui-show-chat-avatar === '1' 才开启头像显示，三端双向同步）。
+  showChatAvatar: (() => {
+    try { return localStorage.getItem('cgui-show-chat-avatar') === '1'; } catch { return false; }
+  })(),
+
+  // r325: 原生 1×（零 zoom）四档字号缩放，由 html.style.fontSize = 16 * scale 驱动。
   uiFontScale: (() => {
-    try {
-      const v = parseFloat(localStorage.getItem('cgui-ui-font-scale') || '');
-      if (Number.isFinite(v) && v >= 0.6 && v <= 2) return v;
-    } catch {}
-    return 1.2; // 默认"大"(用户偏好);仅当用户从未手动选过才生效
+    try { return resolveAndMigrateFontScale(typeof localStorage !== 'undefined' ? localStorage : null); }
+    catch { return 1; }
   })(),
 
   // "AI 思考中"加载动画样式(主题弹窗可选)。默认 random(随机,r159 起);r164 起升级后第一次打开
@@ -1933,7 +1978,11 @@ export const useStore = create((set, get) => ({
   setSessions: (sessions) => set({ sessions }),
   setMessages: (messages) => set({ messages }),
   setCurrentModel: (model) => set({ currentModel: model }),
-  setEffort: (e) => { set({ effort: e }); try { localStorage.setItem('cgui-effort', e); } catch {} },
+  setEffort: (e) => {
+    const clean = sanitizeGlobalEffort(e);
+    set({ effort: clean });
+    try { localStorage.setItem('cgui-effort', clean); } catch {}
+  },
   setAddDirs: (dirs) => { set({ addDirs: dirs }); writeLs('cgui-add-dirs', dirs); },
   // setPermissionMode(mode, key?) — when `key` is given, store it against that
   // session and also refresh the active mirror. Without a key it just sets the
@@ -2101,14 +2150,19 @@ export const useStore = create((set, get) => ({
     const patch = {};
     const pushes = []; // Promise<boolean>[];仅 pushLocalOnly 时非空,供 marker 门控
     for (const [srvKey, stateKey, lsKey, kind] of specs) {
-      const server = (d && d[srvKey] && typeof d[srvKey] === 'object') ? d[srvKey] : {};
-      const local = get()[stateKey] || {};
+      const rawServer = (d && d[srvKey] && typeof d[srvKey] === 'object' && !Array.isArray(d[srvKey])) ? d[srvKey] : {};
+      const rawLocal = get()[stateKey];
+      const server = stateKey === 'effortBySession' ? sanitizeEffortBySession(rawServer) : rawServer;
+      const local = stateKey === 'effortBySession'
+        ? sanitizeEffortBySession(rawLocal)
+        : ((rawLocal && typeof rawLocal === 'object' && !Array.isArray(rawLocal)) ? rawLocal : {});
       const skip = new Set(
         syncInFlight.keys().filter((t) => t.startsWith(kind + ':')).map((t) => t.slice(kind.length + 1)),
       );
       // outbox 未送达的键同样不被服务端旧值覆盖(调研③:重放失败的键本地胜,下次水合再重放)。
       for (const k of pendingKeysOf(kind)) skip.add(k);
-      const next = mergeSyncedMap(local, server, skip);
+      const nextRaw = mergeSyncedMap(local, server, skip);
+      const next = stateKey === 'effortBySession' ? sanitizeEffortBySession(nextRaw) : nextRaw;
       // 首次水合:本地有而服务端没有的实键(本功能上线前的存量 pin)推上去,
       // 其他设备也能看到(同 hydrateCustomTitles 的 legacy 合并回推)。
       // 审计批收尾#1:只在初次迁移执行(hydrateSessionSync 以 marker 门控),
@@ -2221,9 +2275,13 @@ export const useStore = create((set, get) => ({
       if (syncableKey(toKey)) putSessionSync('permissionMode', toKey, pms[fromKey]);
     }
     // effort 也按会话隔离,draft→真 sessionId 时一并迁移,否则草稿里设的力度会丢。
-    const ebs = get().effortBySession;
-    if (ebs[fromKey] != null && (force || ebs[toKey] == null)) {
-      const e2 = { ...ebs, [toKey]: ebs[fromKey] }; delete e2[fromKey];
+    const ebs = sanitizeEffortBySession(get().effortBySession);
+    if (!isDangerousObjectKey(fromKey) && !isDangerousObjectKey(toKey)
+      && Object.prototype.hasOwnProperty.call(ebs, fromKey)
+      && (force || !Object.prototype.hasOwnProperty.call(ebs, toKey))) {
+      const e2 = sanitizeEffortBySession(ebs);
+      e2[toKey] = ebs[fromKey];
+      delete e2[fromKey];
       writeLs('cgui-effort-by-session', e2); patch.effortBySession = e2;
       if (syncableKey(toKey)) putSessionSync('effortPin', toKey, ebs[fromKey]);
     }
@@ -2286,16 +2344,17 @@ export const useStore = create((set, get) => ({
   // auto-enumeration only knows models from settings.json env + the provider's
   // config). Kept separate from availableModels because that array is replaced
   // wholesale on every /api/model fetch.
-  customModels: readLsArr('cgui-custom-models'),
+  customModels: readCustomModels(),
   addCustomModel: (id) => {
-    const v = String(id || '').trim();
-    if (!v || get().customModels.includes(v)) return;
-    const list = [...get().customModels, v];
+    const v = typeof id === 'string' ? id.trim() : '';
+    const cur = sanitizeCustomModels(get().customModels);
+    if (!v || cur.includes(v)) return;
+    const list = [...cur, v];
     writeLs('cgui-custom-models', list);
     set({ customModels: list });
   },
   removeCustomModel: (id) => {
-    const list = get().customModels.filter((m) => m !== id);
+    const list = sanitizeCustomModels(get().customModels).filter((m) => m !== id);
     writeLs('cgui-custom-models', list);
     set({ customModels: list });
   },
@@ -2309,21 +2368,21 @@ export const useStore = create((set, get) => ({
   // Per-SESSION effort。'' 是合法值(CLI 默认)。key 为 sessionId 或 draft-<hash>。
   // 无 key 时写全局兜底 `effort`。与 setModelFor/setPermissionMode 同构,实现会话隔离。
   setEffortFor: (key, e) => {
+    const cleanVal = (typeof e === 'string' && VALID_EFFORT_VALUES.has(e)) ? e : '';
     if (key) {
-      const map = { ...get().effortBySession, [key]: e };
+      if (isDangerousObjectKey(key)) return;
+      const map = sanitizeEffortBySession(get().effortBySession);
+      map[key] = cleanVal;
       writeLs('cgui-effort-by-session', map);
       set({ effortBySession: map });
       // 审计批A2:力度 pin 跨设备同步('' 是合法档位「默认」,服务端按值存不删)。
-      if (syncableKey(key)) putSessionSync('effortPin', key, e);
+      if (syncableKey(key)) putSessionSync('effortPin', key, cleanVal);
     } else {
-      set({ effort: e });
-      try { localStorage.setItem('cgui-effort', e); } catch {}
+      set({ effort: cleanVal });
+      try { localStorage.setItem('cgui-effort', cleanVal); } catch {}
     }
   },
-  getEffortFor: (key) => {
-    const map = get().effortBySession || {};
-    return key && key in map ? map[key] : get().effort;
-  },
+  getEffortFor: (key) => readOwnEffort(get().effortBySession, key, get().effort),
   setGlobalRead: (v) => {
     set({ globalRead: !!v });
     writeLs('cgui-global-read', !!v);
@@ -2933,17 +2992,20 @@ export const useStore = create((set, get) => ({
     } catch {}
   },
 
+  setShowChatAvatar: (on) => {
+    const v = Boolean(on);
+    set({ showChatAvatar: v });
+    try { localStorage.setItem('cgui-show-chat-avatar', v ? '1' : '0'); } catch {}
+  },
+
   setUiFontScale: (v) => {
-    const n = Math.max(0.6, Math.min(2, Number(v) || 1));
+    const n = normalizeFontScaleInput(v);
     set({ uiFontScale: n });
-    try { localStorage.setItem('cgui-ui-font-scale', String(n)); } catch {}
     try {
-      document.documentElement.style.zoom = String(n);
-      // Mirror into a CSS var so the root container can size itself as
-      // calc(100dvh / var(--ui-zoom)) — otherwise zoom>1 makes the page taller
-      // than the viewport and the bottom composer scrolls off-screen.
-      document.documentElement.style.setProperty('--ui-zoom', String(n));
+      localStorage.setItem(FONT_SCALE_STORAGE_KEY, String(n));
+      localStorage.setItem(FONT_SCALE_SCHEMA_KEY, FONT_SCALE_SCHEMA_VERSION);
     } catch {}
+    applyFontScaleToDocument(n);
   },
   // Apply a (family, tone) pair: persists both, derives the variant id, and
   // syncs data-theme + data-cgui-theme on <html>. data-theme-system is handled
@@ -3118,6 +3180,7 @@ export const useStore = create((set, get) => ({
       for (const id of ids) if (!nextFg[id]) { nextFg[id] = { sessionId, taskId: null, at: 0 }; fgChanged = true; }
     }
     let nextBg = null;
+    let nextAgents = null;
     for (const a of list) {
       for (const mt of (Array.isArray(a.movedTasks) ? a.movedTasks : [])) {
         if (!mt || typeof mt.toolUseId !== 'string' || !mt.toolUseId || typeof mt.outputPath !== 'string' || !mt.outputPath) continue;
@@ -3134,8 +3197,46 @@ export const useStore = create((set, get) => ({
           moved: true,
         };
       }
+      for (const bt of (Array.isArray(a.liveBgTasks) ? a.liveBgTasks : [])) {
+        if (!bt || typeof bt.toolUseId !== 'string' || !bt.toolUseId) continue;
+        const cur = (nextBg || st.bgTasks || {})[bt.toolUseId];
+        if (cur && (cur.outputPath || !bt.outputPath) && cur.shellId) continue;
+        nextBg = nextBg || { ...(st.bgTasks || {}) };
+        nextBg[bt.toolUseId] = {
+          id: bt.toolUseId, status: 'running', startedAt: now, command: '',
+          ...(cur || {}),
+          description: (cur && cur.description) || bt.description || '',
+          shellId: (cur && cur.shellId) || bt.taskId || null,
+          outputPath: (cur && cur.outputPath) || bt.outputPath || null,
+          sessionId: (cur && cur.sessionId) || a.sessionId,
+        };
+      }
+      for (const sub of (Array.isArray(a.liveSubagents) ? a.liveSubagents : [])) {
+        if (!sub || typeof sub.toolUseId !== 'string' || !sub.toolUseId) continue;
+        const cur = (nextAgents || st.activeAgents || {})[sub.toolUseId];
+        if (cur && cur.taskId) continue;
+        nextAgents = nextAgents || { ...(st.activeAgents || {}) };
+        nextAgents[sub.toolUseId] = {
+          id: sub.toolUseId,
+          name: (cur && cur.name) || sub.subagentType || 'Agent',
+          description: (cur && cur.description) || sub.description || '',
+          status: (cur && cur.status) || 'working',
+          startedAt: (cur && cur.startedAt) || now,
+          ...(cur || {}),
+          taskManaged: true,
+          taskId: (cur && cur.taskId) || sub.taskId || null,
+          agentTaskId: (cur && cur.agentTaskId) || sub.taskId || null,
+          sessionId: (cur && cur.sessionId) || a.sessionId,
+        };
+      }
     }
-    if (fgChanged || nextBg) set({ ...(fgChanged ? { fgTasks: nextFg } : {}), ...(nextBg ? { bgTasks: nextBg } : {}) });
+    if (fgChanged || nextBg || nextAgents) {
+      set({
+        ...(fgChanged ? { fgTasks: nextFg } : {}),
+        ...(nextBg ? { bgTasks: nextBg } : {}),
+        ...(nextAgents ? { activeAgents: nextAgents } : {}),
+      });
+    }
   },
   // 请求把前台任务转到后台:不带 toolUseId =「全部」(回车 / 并入那一路),带 = 只转这一条(按钮那一路)。
   // 页面 10 秒超时(大于后端 5 秒总时限)。结果归一成 { ok, code, error, moved, pending, skipped },不弹窗,提示由调用方按场景给。
@@ -4866,9 +4967,43 @@ export const useStore = create((set, get) => ({
   // 本地兜底,watcher 跳过 hidden 组(I7②)与启动补拉(r27)的 hidden 过滤整轮失效。
   // 消费端须用 `??`(null 才兜底)或容忍 null(App 的 new Set(null)=空集,安全)。
   hiddenProjects: null,
-  applyHiddenProjects: (hidden) => set({
-    hiddenProjects: Array.isArray(hidden) ? hidden.filter((x) => typeof x === 'string' && x) : [],
-  }),
+  hiddenProjectsLoading: false,
+  hiddenProjectsError: null,
+  applyHiddenProjects: (hidden) => {
+    const clean = Array.isArray(hidden)
+      ? hidden.filter((x) => typeof x === 'string' && x.trim().length > 0)
+      : [];
+    try { localStorage.setItem('cgui-hidden-projects-cache', JSON.stringify(clean)); } catch {}
+    set({ hiddenProjects: clean, hiddenProjectsError: null, hiddenProjectsLoading: false });
+  },
+  hydrateHiddenProjects: async (force = false) => {
+    const st = get();
+    if (!force && st.hiddenProjects !== null) return st.hiddenProjects;
+    if (!force && st.hiddenProjectsLoading && _hiddenProjectsInFlight) return _hiddenProjectsInFlight;
+    set({ hiddenProjectsLoading: true, hiddenProjectsError: null });
+    const req = (async () => {
+      try {
+        const res = await fetch('/api/prefs/hidden-projects');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const list = Array.isArray(data?.hidden)
+          ? data.hidden.filter((x) => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        get().applyHiddenProjects(list);
+        return list;
+      } catch (err) {
+        set({
+          hiddenProjectsLoading: false,
+          hiddenProjectsError: err?.message ? `隐藏列表加载失败（${err.message}）` : '隐藏列表加载失败',
+        });
+        return null;
+      } finally {
+        if (_hiddenProjectsInFlight === req) _hiddenProjectsInFlight = null;
+      }
+    })();
+    _hiddenProjectsInFlight = req;
+    return req;
+  },
 
   // Fetch sessions for a project.
   // `silent` = true means a background refresh (e.g. after a chat just
@@ -5196,7 +5331,7 @@ export const useStore = create((set, get) => ({
       if (data.model) set({ currentModel: data.model });
       set({ availableModels: Array.isArray(data.available) ? data.available : [] });
       // r10-9:当前 provider 的每模型思考能力声明(EffortSelector 按当前模型自适应)。
-      set({ modelEffortMeta: (data.modelMeta && typeof data.modelMeta === 'object') ? data.modelMeta : null });
+      set({ modelEffortMeta: (data.modelMeta && typeof data.modelMeta === 'object' && !Array.isArray(data.modelMeta)) ? data.modelMeta : null });
       // 手机批#3:providerName 一并写入(桌面由 ModelSelector 的 load 写;手机端不挂
       // ModelSelector,菜单里"当前 Provider"的显示靠这里)。
       if (data.provider != null) set({ providerName: data.provider });
@@ -5204,8 +5339,9 @@ export const useStore = create((set, get) => ({
       // 思考强度(CLAUDE_CODE_EFFORT_LEVEL)显示,免得"settings 设了 high 却显示默认"。
       // 用户在 GUI 选过则尊重其选择(localStorage 有值,不覆盖)。
       try {
-        if (!localStorage.getItem('cgui-effort') && data.defaultEffort) set({ effort: data.defaultEffort });
-        set({ defaultEffort: data.defaultEffort || '' }); // 判官建议:三个 /api/model 消费点同步此字段,防文案短暂陈旧
+        const defEffort = sanitizeGlobalEffort(data.defaultEffort);
+        if (!readGlobalEffort() && defEffort) set({ effort: defEffort });
+        set({ defaultEffort: defEffort }); // 判官建议:三个 /api/model 消费点同步此字段,防文案短暂陈旧
       } catch {}
     } catch {}
   },

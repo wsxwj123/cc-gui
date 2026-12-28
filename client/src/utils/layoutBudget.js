@@ -49,6 +49,7 @@ export const PANEL_META = Object.freeze({
   files: Object.freeze({
     id: 'files',
     shortcutKey: '1',
+    navLabel: '文件浏览器',
     shortLabel: '文件',
     label: '文件浏览器',
     scope: 'project',
@@ -58,6 +59,7 @@ export const PANEL_META = Object.freeze({
   term: Object.freeze({
     id: 'term',
     shortcutKey: '2',
+    navLabel: '内置终端',
     shortLabel: '终端',
     label: '内置终端',
     scope: 'project',
@@ -67,6 +69,7 @@ export const PANEL_META = Object.freeze({
   changes: Object.freeze({
     id: 'changes',
     shortcutKey: '3',
+    navLabel: '文件审查',
     shortLabel: '审查',
     label: '文件审查',
     scope: 'project',
@@ -76,6 +79,7 @@ export const PANEL_META = Object.freeze({
   monitor: Object.freeze({
     id: 'monitor',
     shortcutKey: '4',
+    navLabel: '子代理监控',
     shortLabel: '监控',
     label: 'Subagent 监控',
     scope: 'project',
@@ -85,6 +89,7 @@ export const PANEL_META = Object.freeze({
   agents: Object.freeze({
     id: 'agents',
     shortcutKey: '5',
+    navLabel: '自定义 Agent',
     shortLabel: 'Agent',
     label: '自定义 Agent（写入 ~/.claude/agents）',
     scope: 'global',
@@ -94,6 +99,7 @@ export const PANEL_META = Object.freeze({
   usage: Object.freeze({
     id: 'usage',
     shortcutKey: '6',
+    navLabel: '用量统计',
     shortLabel: '用量',
     label: '用量统计',
     scope: 'global',
@@ -103,6 +109,7 @@ export const PANEL_META = Object.freeze({
   processes: Object.freeze({
     id: 'processes',
     shortcutKey: '7',
+    navLabel: '进程管理',
     shortLabel: '进程',
     label: '进程管理 / 停止',
     scope: 'global',
@@ -112,6 +119,7 @@ export const PANEL_META = Object.freeze({
   mcp: Object.freeze({
     id: 'mcp',
     shortcutKey: '8',
+    navLabel: '工具 MCP',
     shortLabel: '工具',
     label: '工具（MCP 服务器 · 插件）',
     scope: 'project',
@@ -121,6 +129,7 @@ export const PANEL_META = Object.freeze({
   skills: Object.freeze({
     id: 'skills',
     shortcutKey: '9',
+    navLabel: '技能管理',
     shortLabel: '技能',
     label: 'Skill 市场（导入官方技能）',
     scope: 'global',
@@ -130,7 +139,8 @@ export const PANEL_META = Object.freeze({
   memory: Object.freeze({
     id: 'memory',
     shortcutKey: null,
-    shortLabel: '指令',
+    navLabel: '记忆指令',
+    shortLabel: '记忆',
     label: 'CLAUDE.md 指令',
     scope: 'project',
     defaultWidth: 360,
@@ -139,6 +149,7 @@ export const PANEL_META = Object.freeze({
   image: Object.freeze({
     id: 'image',
     shortcutKey: null,
+    navLabel: '生图工具',
     shortLabel: '生图',
     label: '生图（自定义生图 provider）',
     scope: 'global',
@@ -148,7 +159,8 @@ export const PANEL_META = Object.freeze({
   market: Object.freeze({
     id: 'market',
     shortcutKey: null,
-    shortLabel: '插件',
+    navLabel: '扩展市场',
+    shortLabel: '市场',
     label: '扩展市场（Skill · 插件 · MCP 浏览与安装）',
     scope: 'global',
     defaultWidth: 380,
@@ -157,6 +169,7 @@ export const PANEL_META = Object.freeze({
   automations: Object.freeze({
     id: 'automations',
     shortcutKey: null,
+    navLabel: '定时自动化',
     shortLabel: '自动化',
     label: '定时自动化与收件箱',
     scope: 'global',
@@ -166,8 +179,9 @@ export const PANEL_META = Object.freeze({
   artifacts: Object.freeze({
     id: 'artifacts',
     shortcutKey: null,
-    shortLabel: '制品',
-    label: '会话制品（Artifacts）',
+    navLabel: '会话产物',
+    shortLabel: '产物',
+    label: '会话产物（Artifacts）',
     scope: 'project',
     defaultWidth: 460,
     expandable: true,
@@ -175,6 +189,7 @@ export const PANEL_META = Object.freeze({
   settings: Object.freeze({
     id: 'settings',
     shortcutKey: '0',
+    navLabel: '设置',
     shortLabel: '设置',
     label: '通用',
     scope: 'global',

@@ -33,7 +33,7 @@ const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8')
   ok(CB.includes('if (!sessionId || !projectHash) { setEntries([]); return; }'), '缺会话编号或工作区标识:不发请求,列表为空');
   ok(!CB.includes('/api/checkpoints'), '不再读写影子快照接口');
   for (const gone of ['新快照', '快照中', '删除这一条回滚点', '删除本会话的全部回滚点', '清理全部', '.sha', 'skipReason', 'Camera']) ok(!CB.includes(gone), `已去掉:${gone}`);
-  ok(CB.includes('<p className="px-3 py-4 text-[11px] text-ink-faint text-center font-body">还没有 checkpoint</p>'), '空列表文字不变');
+  ok(CB.includes('<p className="px-3 py-4 text-[0.75rem] text-ink-faint text-center font-body">还没有 checkpoint</p>'), '空列表文字不变');
   ok(CB.includes('key={e.messageUuid} onClick={() => restore(e)}'), '每条按消息编号,点条目交给 onRestore');
   ok(CB.includes('>{e.label}</div>') && CB.includes("{new Date(e.ts).toLocaleString('zh-CN')}"), '每条显示提问文字与 zh-CN 本地时间');
   const NOTE = '只还原写文件、改文件工具改过的文件；命令行和子代理改的文件不会还原。';
@@ -41,7 +41,7 @@ const read = (p) => readFileSync(new URL(`../../${p}`, import.meta.url), 'utf8')
   const iList = CB.indexOf('<div className="max-h-72 overflow-y-auto">');
   const iNote = CB.indexOf('{CHECKPOINT_TIMELINE_NOTE}</p>');
   ok(iList > 0 && iNote > iList, '说明行在列表下方');
-  ok(CB.includes('</div>\n            <p className="px-3 py-2 text-[10px] text-ink-faint font-body leading-relaxed border-t border-white/10">{CHECKPOINT_TIMELINE_NOTE}</p>'),
+  ok(CB.includes('</div>\n            <p className="px-3 py-2 text-[0.75rem] text-ink-faint font-body leading-relaxed border-t border-white/10">{CHECKPOINT_TIMELINE_NOTE}</p>'),
     '说明行紧跟在列表容器之后、不带条件(空列表也显示)');
   ok(CB.includes('const escOpenedRef = useRef(0);') && CB.includes('if (!open) toggle();'), '空手双击 Esc 打开(openSignal)不变');
   const CP = A.slice(A.indexOf('const restoreCheckpoint = useCallback'), A.indexOf('// r211:手机抽屉里的时间线'));

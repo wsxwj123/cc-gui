@@ -72,6 +72,28 @@ import {
   UNREC_MAX_UNITS,
 } from '../utils/upstream-errors.js';
 import { recordUsageIssue } from './usage-issue-log.js';
+import { requestTraceStore } from '../utils/request-trace.js';
+
+function extractGeminiTraceUsage(acc) {
+  if (!acc) return null;
+  const hasPrompt = typeof acc.promptTokenCount === 'number' && Number.isFinite(acc.promptTokenCount) && acc.promptTokenCount >= 0;
+  const hasCached = typeof acc.cachedContentTokenCount === 'number' && Number.isFinite(acc.cachedContentTokenCount) && acc.cachedContentTokenCount >= 0;
+  const hasCand = typeof acc.candidatesTokenCount === 'number' && Number.isFinite(acc.candidatesTokenCount) && acc.candidatesTokenCount >= 0;
+  const hasThought = typeof acc.thoughtsTokenCount === 'number' && Number.isFinite(acc.thoughtsTokenCount) && acc.thoughtsTokenCount >= 0;
+  if (!hasPrompt && !hasCached && !hasCand && !hasThought) return null;
+  const cached = hasCached ? Math.floor(acc.cachedContentTokenCount) : null;
+  const prompt = hasPrompt ? Math.floor(acc.promptTokenCount) : null;
+  const inputTokens = prompt !== null ? Math.max(0, prompt - (cached ?? 0)) : null;
+  const outputTokens = (hasCand || hasThought)
+    ? ((hasCand ? Math.floor(acc.candidatesTokenCount) : 0) + (hasThought ? Math.floor(acc.thoughtsTokenCount) : 0))
+    : null;
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens: cached,
+    cacheCreationTokens: null,
+  };
+}
 
 export { DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS, resolveUpstreamHeadersTimeoutMs };
 
@@ -620,6 +642,9 @@ export function setGeminiUpstream(next) {
 
   upstream = {
     baseURL: String(next.baseURL).replace(/\/+$/, ''),
+    providerName: typeof next.providerName === 'string' && next.providerName.trim()
+      ? next.providerName.trim()
+      : 'Gemini 原生代理',
     apiKey,
     apiKeys,
     keyPoolStrategy,
@@ -634,6 +659,12 @@ export function setGeminiUpstream(next) {
   };
   return upstream;
 }
+
+requestTraceStore.registerSecretProvider('gemini', () => {
+  if (!upstream) return [];
+  const list = upstream.pool?.getAllSecrets?.() || [];
+  return list.length ? list : (upstream.apiKey ? [upstream.apiKey] : []);
+});
 
 export function getGeminiKeyPool() {
   return upstream?.pool || null;
@@ -990,7 +1021,9 @@ async function respondGeminiStream({
   const ensureMessageStart = () => {
     if (started) return;
     started = true;
+    const now = Date.now();
     updateProxyTimingFirstContent(timingEntry);
+    ctx?.trace?.markFirstContent?.(now);
     clientRes.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache',
@@ -1099,7 +1132,7 @@ async function respondGeminiStream({
   const handleDataPayload = (rawData) => {
     if (aborted) return;
     if (rawData === '[DONE]') return;
-    if (rawSample.length < 1024) rawSample += rawData.slice(0, 1024 - rawSample.length);
+    if (rawSample.length < 65536) rawSample += rawData.slice(0, 65536 - rawSample.length);
     let parsed;
     try {
       parsed = JSON.parse(rawData);
@@ -1129,10 +1162,26 @@ async function respondGeminiStream({
       aborted = true;
       abortProxyTiming(timingEntry);
       const pe = extractGeminiUpstreamError(parsed, null);
+      const errMsg = pe.message || '上游流式返回错误';
+      const diag = diagnoseUpstreamError({
+        status: pe.effectiveStatus || 502,
+        codeStatus: pe.hasStructuredError ? pe.effectiveStatus : null,
+        message: errMsg,
+        codes: pe.codes,
+        contentType: 'application/json',
+        startedAt: ctx?.startedAt,
+      });
+      ctx?.trace?.finish?.({
+        status: 'error',
+        httpStatus: diag.status,
+        errorCategory: diag.category,
+        errorSubKind: diag.subKind,
+        errorSummary: errMsg,
+      });
       sendUpstreamError(clientRes, {
         status: pe.effectiveStatus || 502,
         type: 'api_error',
-        message: pe.message || '上游流式返回错误',
+        message: errMsg,
         noRetry: true,
         secrets: ctx.secrets,
       });
@@ -1360,6 +1409,12 @@ async function respondGeminiStream({
 
   if (toolErr) {
     abortProxyTiming(timingEntry);
+    ctx?.trace?.finish?.({
+      status: 'error',
+      httpStatus: 502,
+      errorCategory: 'invalid_tool_args',
+      errorSummary: formatInvalidToolArgsMessage(toolErr.toolName, toolErr.reasonCode),
+    });
     if (!started) {
       sendInvalidToolArgsError(clientRes, toolErr.toolName, toolErr.reasonCode, ctx);
     } else {
@@ -1376,6 +1431,7 @@ async function respondGeminiStream({
 
   if (limitError) {
     abortProxyTiming(timingEntry);
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: limitError });
     if (!started) {
       sendNotReplyError(clientRes, '', ctx, limitError);
     } else {
@@ -1392,6 +1448,7 @@ async function respondGeminiStream({
 
   if (streamError) {
     abortProxyTiming(timingEntry);
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'network_non_retryable', errorSummary: 'upstream stream read failed' });
     if (!started) {
       sendUpstreamError(clientRes, {
         status: 502,
@@ -1416,13 +1473,16 @@ async function respondGeminiStream({
   if (!started) {
     abortProxyTiming(timingEntry);
     if (blockReason || safetyErr) {
+      ctx?.trace?.finish?.({ status: 'error', httpStatus: 400, errorCategory: 'content_safety', errorSummary: String(blockReason || safetyErr) });
       sendContentSafetyError(clientRes, blockReason || safetyErr, ctx);
       return { done: true };
     }
     if (finishReason && GEMINI_TOOL_ERROR_FINISH_REASONS.has(finishReason)) {
+      ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'invalid_tool_args', errorSummary: formatInvalidToolArgsMessage('未知工具', finishReason) });
       sendInvalidToolArgsError(clientRes, '未知工具', finishReason, ctx);
       return { done: true };
     }
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: rawSample || SUMMARY_NO_DATA_LINES });
     sendNotReplyError(
       clientRes,
       rawSample || '',
@@ -1448,6 +1508,12 @@ async function respondGeminiStream({
   });
   sse(clientRes, 'message_stop', { type: 'message_stop' });
   finishProxyTiming(timingEntry);
+  ctx?.trace?.finish?.({
+    status: 'ok',
+    httpStatus: 200,
+    stopReason,
+    usage: extractGeminiTraceUsage(usageAcc),
+  });
   clientRes.end();
   return { done: true };
 }
@@ -1469,6 +1535,7 @@ async function respondGeminiNonStream({
   }
   if (overflow) {
     abortProxyTiming(timingEntry);
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: '上游响应超过 16 MiB 上限' });
     sendUpstreamError(clientRes, {
       status: 502,
       type: 'api_error',
@@ -1484,11 +1551,13 @@ async function respondGeminiNonStream({
     parsed = JSON.parse(text);
   } catch {
     abortProxyTiming(timingEntry);
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: text || '上游返回非 JSON 响应' });
     sendNotReplyError(clientRes, text, ctx);
     return { done: true };
   }
   if (!isPlainObject(parsed)) {
     abortProxyTiming(timingEntry);
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: text || '上游返回非法响应结构' });
     sendNotReplyError(clientRes, text, ctx);
     return { done: true };
   }
@@ -1506,6 +1575,7 @@ async function respondGeminiNonStream({
 
   if (finishReason && GEMINI_TOOL_ERROR_FINISH_REASONS.has(finishReason)) {
     abortProxyTiming(timingEntry);
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'invalid_tool_args', errorSummary: formatInvalidToolArgsMessage('未知工具', finishReason) });
     sendInvalidToolArgsError(clientRes, '未知工具', finishReason, ctx);
     return { done: true };
   }
@@ -1559,6 +1629,7 @@ async function respondGeminiNonStream({
       const fcName = typeof part.functionCall.name === 'string' ? part.functionCall.name : '';
       if (!fcName.trim()) {
         abortProxyTiming(timingEntry);
+        ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'invalid_tool_args', errorSummary: formatInvalidToolArgsMessage('未知工具', 'MALFORMED_FUNCTION_CALL') });
         sendInvalidToolArgsError(clientRes, '未知工具', 'MALFORMED_FUNCTION_CALL', ctx);
         return { done: true };
       }
@@ -1568,6 +1639,7 @@ async function respondGeminiNonStream({
       });
       if (!rep.ok) {
         abortProxyTiming(timingEntry);
+        ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'invalid_tool_args', errorSummary: formatInvalidToolArgsMessage(fcName, rep.error || 'tool_args_invalid_json') });
         sendInvalidToolArgsError(clientRes, fcName, rep.error || 'tool_args_invalid_json', ctx);
         return { done: true };
       }
@@ -1601,9 +1673,11 @@ async function respondGeminiNonStream({
   if (content.length === 0) {
     abortProxyTiming(timingEntry);
     if (blockReason || (finishReason && GEMINI_SAFETY_FINISH_REASONS.has(finishReason))) {
+      ctx?.trace?.finish?.({ status: 'error', httpStatus: 400, errorCategory: 'content_safety', errorSummary: String(blockReason || finishReason) });
       sendContentSafetyError(clientRes, blockReason || finishReason, ctx);
       return { done: true };
     }
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: text || '上游返回空响应' });
     sendNotReplyError(clientRes, text, ctx);
     return { done: true };
   }
@@ -1615,7 +1689,14 @@ async function respondGeminiNonStream({
   const finalUsage = finalizeGeminiAnthropicUsage(usageAcc, { outputZero: false });
   noteUsageIssues(msgId, clientModel, finalUsage);
   const { ccgui_usage: _ignored, ...wireUsage } = finalUsage;
+  const stopReason = mapGeminiFinishReason(finishReason, hasToolUse);
   finishProxyTiming(timingEntry);
+  ctx?.trace?.finish?.({
+    status: 'ok',
+    httpStatus: 200,
+    stopReason,
+    usage: extractGeminiTraceUsage(usageAcc),
+  });
   clientRes.writeHead(200, {
     'Content-Type': 'application/json',
     ...(ctx?.failoverTried > 0 ? { 'x-cgui-key-failover-tried': String(ctx.failoverTried) } : {}),
@@ -1626,7 +1707,7 @@ async function respondGeminiNonStream({
     role: 'assistant',
     model: clientModel,
     content,
-    stop_reason: mapGeminiFinishReason(finishReason, hasToolUse),
+    stop_reason: stopReason,
     stop_sequence: null,
     usage: wireUsage,
   }));
@@ -1803,24 +1884,22 @@ async function handle(req, clientRes) {
   }
 
   if (!up) {
+    const tr = requestTraceStore.beginRequestTrace({
+      protocol: 'gemini',
+      transport: 'gemini_native',
+      providerName: 'Gemini 原生代理',
+      upstreamUrl: '',
+      bodyBytes: 0,
+      startedAt,
+    });
+    tr.finish({
+      status: 'error',
+      httpStatus: 503,
+      errorCategory: 'upstream_unconfigured',
+      errorSummary: 'Gemini upstream not configured',
+    });
     clientRes.writeHead(503, { 'Content-Type': 'application/json' });
     clientRes.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'Gemini upstream not configured' } }));
-    return;
-  }
-
-  const read = await readBodyCapped(req, MAX_REQUEST_BODY_BYTES);
-  if (read.aborted) return;
-  if (read.tooLarge) {
-    sendTooLarge(clientRes, '请求体超过 32 MiB 上限', []);
-    return;
-  }
-
-  let body;
-  try {
-    body = JSON.parse(read.buf.toString('utf8'));
-    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('not object');
-  } catch {
-    sendBadRequest(clientRes, '请求体不是合法 JSON', []);
     return;
   }
 
@@ -1830,12 +1909,76 @@ async function handle(req, clientRes) {
   const allSecrets = pool.getAllSecrets();
   const secrets = allSecrets.length ? allSecrets : [up.apiKey].filter(Boolean);
 
+  const read = await readBodyCapped(req, MAX_REQUEST_BODY_BYTES);
+  if (read.aborted) {
+    const tr = requestTraceStore.beginRequestTrace({
+      protocol: 'gemini',
+      transport: 'gemini_native',
+      providerName: up.providerName || 'Gemini 原生代理',
+      upstreamUrl: up.baseURL,
+      bodyBytes: read.buf?.length || 0,
+      startedAt,
+      secrets,
+    });
+    tr.finish({ status: 'aborted' });
+    return;
+  }
+  const rawBodyBytes = read.totalBytes ?? read.buf?.length ?? 0;
+  if (read.tooLarge) {
+    const tr = requestTraceStore.beginRequestTrace({
+      protocol: 'gemini',
+      transport: 'gemini_native',
+      providerName: up.providerName || 'Gemini 原生代理',
+      upstreamUrl: up.baseURL,
+      bodyBytes: rawBodyBytes,
+      startedAt,
+      secrets,
+    });
+    tr.finish({ status: 'error', httpStatus: 413, errorCategory: 'request_too_large', errorSummary: '请求体超过 32 MiB 上限' });
+    sendTooLarge(clientRes, '请求体超过 32 MiB 上限', []);
+    return;
+  }
+
+  let body;
+  try {
+    body = JSON.parse(read.buf.toString('utf8'));
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('not object');
+  } catch {
+    const tr = requestTraceStore.beginRequestTrace({
+      protocol: 'gemini',
+      transport: 'gemini_native',
+      providerName: up.providerName || 'Gemini 原生代理',
+      upstreamUrl: up.baseURL,
+      bodyBytes: rawBodyBytes,
+      startedAt,
+      secrets,
+    });
+    tr.finish({ status: 'error', httpStatus: 400, errorCategory: 'bad_request', errorSummary: '请求体不是合法 JSON' });
+    sendBadRequest(clientRes, '请求体不是合法 JSON', []);
+    return;
+  }
+
+  const trace = requestTraceStore.beginRequestTrace({
+    protocol: 'gemini',
+    transport: 'gemini_native',
+    providerName: up.providerName || 'Gemini 原生代理',
+    upstreamUrl: up.baseURL,
+    requestedModel: typeof body.model === 'string' ? body.model : null,
+    effectiveModel: null,
+    requestBody: body,
+    bodyBytes: rawBodyBytes,
+    startedAt,
+    secrets,
+  });
+
   if (typeof body.model !== 'string') {
+    trace.finish({ status: 'error', httpStatus: 400, errorCategory: 'bad_request', errorSummary: '模型名必须是字符串' });
     sendBadRequest(clientRes, '模型名必须是字符串', secrets);
     return;
   }
   const reqModelCheck = validateGeminiBareModel(body.model);
   if (!reqModelCheck.ok) {
+    trace.finish({ status: 'error', httpStatus: 400, errorCategory: 'bad_request', errorSummary: reqModelCheck.error });
     sendBadRequest(clientRes, reqModelCheck.error, secrets);
     return;
   }
@@ -1845,8 +1988,10 @@ async function handle(req, clientRes) {
   if (effectiveModel !== requestedModel) {
     noteModelFallback(requestedModel, effectiveModel);
   }
+  trace.setMeta({ requestedModel, effectiveModel });
   const effCheck = validateGeminiBareModel(effectiveModel);
   if (!effCheck.ok) {
+    trace.finish({ status: 'error', httpStatus: 400, errorCategory: 'bad_request', errorSummary: effCheck.error });
     sendBadRequest(clientRes, effCheck.error, secrets);
     return;
   }
@@ -1872,10 +2017,12 @@ async function handle(req, clientRes) {
     includeGenerationConfig: true,
   });
   if (prebuilt.error === 'INLINE_DATA_TOO_LARGE') {
+    trace.finish({ status: 'error', httpStatus: 413, errorCategory: 'request_too_large', errorSummary: prebuilt.message });
     sendTooLarge(clientRes, prebuilt.message, secrets);
     return;
   }
   if (prebuilt.error === 'EMPTY_CONTENTS') {
+    trace.finish({ status: 'error', httpStatus: 400, errorCategory: 'bad_request', errorSummary: prebuilt.message });
     sendBadRequest(clientRes, prebuilt.message, secrets);
     return;
   }
@@ -1890,18 +2037,31 @@ async function handle(req, clientRes) {
     secrets,
     startedAt,
     failoverTried: 0,
+    trace,
     setOnClientClose: (fn) => {
       onClientClose = fn;
       if (clientGone && fn) { try { fn(); } catch {} }
     },
   };
+  clientRes.once('finish', () => {
+    const code = Number.isInteger(clientRes.statusCode) ? clientRes.statusCode : 200;
+    if (code >= 400) {
+      trace.finish({ status: 'error', httpStatus: code, errorCategory: 'unknown', errorSummary: `HTTP ${code}` });
+    } else {
+      trace.finish({ status: 'ok', httpStatus: code });
+    }
+  });
   clientRes.on('close', () => {
     if (clientRes.writableEnded) return;
     clientGone = true;
     activeAc?.abort();
     if (onClientClose) { try { onClientClose(); } catch {} }
+    trace.finish({ status: 'aborted' });
   });
-  if (clientGone) return;
+  if (clientGone) {
+    trace.finish({ status: 'aborted' });
+    return;
+  }
 
   let slot = null;
   if (!singleKeyMode) {
@@ -1909,6 +2069,7 @@ async function handle(req, clientRes) {
     if (!slot) {
       const exh = pool.getExhaustedResponse();
       if (exh) {
+        trace.finish({ status: 'error', httpStatus: exh.status, errorCategory: exh.category, errorSummary: exh.message });
         const eh = { 'x-cgui-error-category': exh.category };
         if (exh.retryAfterSec) eh['Retry-After'] = String(exh.retryAfterSec);
         sendUpstreamError(clientRes, {
@@ -1968,8 +2129,13 @@ async function handle(req, clientRes) {
       includeGenerationConfig: true,
     });
     if (built.error) {
-      if (built.error === 'INLINE_DATA_TOO_LARGE') sendTooLarge(clientRes, built.message, secrets);
-      else sendBadRequest(clientRes, built.message, secrets);
+      if (built.error === 'INLINE_DATA_TOO_LARGE') {
+        trace.finish({ status: 'error', httpStatus: 413, errorCategory: 'request_too_large', errorSummary: built.message });
+        sendTooLarge(clientRes, built.message, secrets);
+      } else {
+        trace.finish({ status: 'error', httpStatus: 400, errorCategory: 'bad_request', errorSummary: built.message });
+        sendBadRequest(clientRes, built.message, secrets);
+      }
       return;
     }
 
@@ -1977,6 +2143,12 @@ async function handle(req, clientRes) {
     ctx.failoverTried = failoverTried;
     const pickedSlot = slot;
     ctx.onSuccess = () => { pool.markSuccess(pickedSlot.id, pickedSlot.epoch); };
+    trace.recordAttempt({
+      slotIndex: pickedSlot.index,
+      hasKey: Boolean(pickedSlot.key),
+      upstreamUrl: targetUrl,
+      transport: 'gemini_native',
+    });
 
     const maxAttemptsRemaining = MAX_TOTAL_UPSTREAM_ATTEMPTS - totalAttempts;
     const res = await fetchGeminiWithAuthFallback({
@@ -1999,20 +2171,37 @@ async function handle(req, clientRes) {
       onAbortController: (ac) => { activeAc = ac; },
     });
     totalAttempts += res.attemptsUsed;
+    for (let extra = 1; extra < (res.attemptsUsed || 1); extra += 1) {
+      trace.recordAttempt({
+        slotIndex: pickedSlot.index,
+        hasKey: Boolean(pickedSlot.key),
+        upstreamUrl: targetUrl,
+        transport: 'gemini_native',
+      });
+    }
 
     if (clientGone) return;
 
     // 首试网络/超时错误（若处于 400 降级二次重试中，按方案落回原 400 响应）
     if (res.networkError) {
       if (attemptedDegrades.size > 0 && lastErrorPayload) {
+        trace.finish({
+          status: 'error',
+          httpStatus: lastErrorPayload.status,
+          errorCategory: lastErrorPayload.category || 'bad_request',
+          errorSubKind: lastErrorPayload.subKind || null,
+          errorSummary: lastErrorPayload.message,
+        });
         sendUpstreamError(clientRes, { ...lastErrorPayload, secrets });
         return;
       }
       const err = res.networkError;
       if (typeof err?.upstreamHeadersTimeoutMs === 'number') {
+        const msg = formatUpstreamHeadersTimeoutMessage(err.upstreamHeadersTimeoutMs);
+        trace.finish({ status: 'error', httpStatus: 502, errorCategory: 'headers_timeout', errorSummary: msg });
         sendUpstreamError(clientRes, {
           status: 502,
-          message: formatUpstreamHeadersTimeoutMessage(err.upstreamHeadersTimeoutMs),
+          message: msg,
           noRetry: true,
           secrets,
           headers: buildDiagHeaders({ category: 'headers_timeout' }, failoverTried),
@@ -2021,9 +2210,11 @@ async function handle(req, clientRes) {
       }
       const kind = fetchFailureKind(err);
       const diag = diagnoseUpstreamError({ status: 502, fetchKind: kind, startedAt });
+      const msg = 'upstream fetch failed: ' + (err?.message || '');
+      trace.finish({ status: 'error', httpStatus: 502, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: msg });
       sendUpstreamError(clientRes, {
         status: 502,
-        message: 'upstream fetch failed: ' + (err?.message || ''),
+        message: msg,
         noRetry: fetchFailureNoRetry(kind) || diag.noRetry,
         secrets,
         headers: buildDiagHeaders(diag, failoverTried),
@@ -2035,9 +2226,11 @@ async function handle(req, clientRes) {
     if (res.fallbackNetworkError) {
       const fbErr = res.fallbackNetworkError;
       if (typeof fbErr?.upstreamHeadersTimeoutMs === 'number') {
+        const msg = formatUpstreamHeadersTimeoutMessage(fbErr.upstreamHeadersTimeoutMs);
+        trace.finish({ status: 'error', httpStatus: 502, errorCategory: 'headers_timeout', errorSummary: msg });
         sendUpstreamError(clientRes, {
           status: 502,
-          message: formatUpstreamHeadersTimeoutMessage(fbErr.upstreamHeadersTimeoutMs),
+          message: msg,
           noRetry: true,
           secrets,
           headers: buildDiagHeaders({ category: 'headers_timeout' }, failoverTried),
@@ -2055,6 +2248,7 @@ async function handle(req, clientRes) {
       if (diag.category === 'rate_limited' && diag.retryAfterMs) {
         outHeaders['Retry-After'] = String(Math.max(1, Math.ceil(diag.retryAfterMs / 1000)));
       }
+      trace.finish({ status: 'error', httpStatus: diag.status, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: parsed.message });
       sendUpstreamError(clientRes, {
         status: diag.status,
         message: parsed.message,
@@ -2064,6 +2258,8 @@ async function handle(req, clientRes) {
       });
       return;
     }
+
+    trace.markHeaders();
 
     // 2xx 响应
     if (res.response && res.response.ok) {
@@ -2094,11 +2290,12 @@ async function handle(req, clientRes) {
         if (diag.category === 'rate_limited' && diag.retryAfterMs) {
           outHeaders['Retry-After'] = String(Math.max(1, Math.ceil(diag.retryAfterMs / 1000)));
         }
-        lastErrorPayload = { status: diag.status, message: pe.message, noRetry: diag.noRetry, headers: outHeaders };
+        lastErrorPayload = { status: diag.status, message: pe.message, noRetry: diag.noRetry, headers: outHeaders, category: diag.category, subKind: diag.subKind };
         if (canTryNextKey(diag)) {
           const next = pool.pick({ excludeIds: triedKeyIds });
           if (next) { slot = next; failoverTried += 1; continue; }
         }
+        trace.finish({ status: 'error', httpStatus: diag.status, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: pe.message });
         sendUpstreamError(clientRes, {
           status: diag.status,
           message: pe.message,
@@ -2113,10 +2310,12 @@ async function handle(req, clientRes) {
     // 非 2xx 响应（严禁跟随或直接透传 3xx 重定向）
     const failure = res.failure || res.primaryFailure;
     if (failure.status >= 300 && failure.status < 400) {
+      const msg = `上游返回重定向（HTTP ${failure.status}），代理已拒绝跟随`;
+      trace.finish({ status: 'error', httpStatus: 502, errorCategory: 'network_non_retryable', errorSummary: msg });
       sendUpstreamError(clientRes, {
         status: 502,
         type: 'api_error',
-        message: `上游返回重定向（HTTP ${failure.status}），代理已拒绝跟随`,
+        message: msg,
         noRetry: true,
         secrets,
         headers: buildDiagHeaders({ category: 'network_non_retryable' }, failoverTried),
@@ -2140,6 +2339,8 @@ async function handle(req, clientRes) {
             message: parsed.message,
             noRetry: diag.noRetry,
             headers: buildDiagHeaders(diag, failoverTried),
+            category: diag.category,
+            subKind: diag.subKind,
           };
         }
         continue;
@@ -2150,7 +2351,7 @@ async function handle(req, clientRes) {
     if (diag.category === 'rate_limited' && diag.retryAfterMs) {
       outHeaders['Retry-After'] = String(Math.max(1, Math.ceil(diag.retryAfterMs / 1000)));
     }
-    lastErrorPayload = { status: diag.status, message: parsed.message, noRetry: diag.noRetry, headers: outHeaders };
+    lastErrorPayload = { status: diag.status, message: parsed.message, noRetry: diag.noRetry, headers: outHeaders, category: diag.category, subKind: diag.subKind };
 
     pool.markFailure(pickedSlot.id, {
       category: diag.category,
@@ -2164,6 +2365,7 @@ async function handle(req, clientRes) {
       if (next) { slot = next; failoverTried += 1; continue; }
     }
 
+    trace.finish({ status: 'error', httpStatus: diag.status, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: parsed.message });
     sendUpstreamError(clientRes, {
       status: diag.status,
       message: parsed.message,
@@ -2176,8 +2378,16 @@ async function handle(req, clientRes) {
 
   if (!clientGone && !clientRes.writableEnded) {
     if (lastErrorPayload) {
+      trace.finish({
+        status: 'error',
+        httpStatus: lastErrorPayload.status,
+        errorCategory: lastErrorPayload.category || 'unknown',
+        errorSubKind: lastErrorPayload.subKind || null,
+        errorSummary: lastErrorPayload.message,
+      });
       sendUpstreamError(clientRes, { ...lastErrorPayload, secrets });
     } else {
+      trace.finish({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: 'upstream retry attempts exhausted' });
       sendUpstreamError(clientRes, {
         status: 502,
         message: 'upstream retry attempts exhausted',

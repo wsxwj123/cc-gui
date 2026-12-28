@@ -35,8 +35,8 @@ import { refMime } from '../utils/refMime.js';
 // r59 程序化写入走撤销通道,否则「恢复」覆盖掉的提示词 ⌘Z 撤不回。
 import { applyProgrammaticText } from '../utils/inputUndo.js';
 
-const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-md px-2.5 py-1.5 text-[12px] text-ink font-body focus:outline-none focus:border-accent/50';
-const labelCls = 'text-[10.5px] text-ink-faint font-body';
+const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-md px-2.5 py-1.5 text-[0.8125rem] text-ink font-body focus:outline-none focus:border-accent/50';
+const labelCls = 'text-[0.75rem] text-ink-faint font-body';
 
 const PROTOCOLS = [
   { id: 'openai', label: 'OpenAI 系（/images/generations）' },
@@ -304,7 +304,7 @@ function MjParamFields({ caps, values, onChange, speed }) {
           />
           <span className="space-y-0.5">
             <span className={`${labelCls} block`}>{label}</span>
-            <span className="text-[10px] text-ink-faint font-body leading-snug block">{off || hint}</span>
+            <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">{off || hint}</span>
           </span>
         </label>
       );
@@ -326,7 +326,7 @@ function MjParamFields({ caps, values, onChange, speed }) {
             placeholder={kind === 'num' && lim ? `${lim[0]}–${lim[1]}，留空不发送` : '留空不发送'}
           />
         )}
-        <span className="text-[10px] text-ink-faint font-body leading-snug block">{off || idle || hint}</span>
+        <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">{off || idle || hint}</span>
       </label>
     );
   };
@@ -336,7 +336,7 @@ function MjParamFields({ caps, values, onChange, speed }) {
       <div className="grid grid-cols-2 gap-2">{MJ_COMMON_FIELDS.map(field)}</div>
       {advanced.length > 0 && (
         <details className="rounded-md border border-canvas-deep px-2 py-1.5">
-          <summary className="text-[10.5px] text-ink-soft font-body cursor-pointer select-none">
+          <summary className="text-[0.75rem] text-ink-soft font-body cursor-pointer select-none">
             高级参数（{advanced.map((f) => MJ_FIELD_META[f][0].replace(/（.*$/, '')).join(' / ')}）
           </summary>
           <div className="grid grid-cols-2 gap-2 pt-2">{advanced.map(field)}</div>
@@ -507,7 +507,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
   return (
     <div className="rounded-panel border border-canvas-deep bg-canvas-warm/40 p-3 space-y-2">
       <div className="flex items-center gap-2">
-        <span className="text-[12px] text-ink font-body flex-1">{form.id ? '编辑生图 provider' : '新增生图 provider'}</span>
+        <span className="text-[0.8125rem] text-ink font-body flex-1">{form.id ? '编辑生图 provider' : '新增生图 provider'}</span>
         <button type="button" onClick={onCancel} className="p-1 rounded hover:bg-canvas-deep/60"><X size={13} className="text-ink-faint" /></button>
       </div>
       <div className="grid grid-cols-2 gap-2">
@@ -523,14 +523,14 @@ function ProviderForm({ initial, onDone, onCancel }) {
       {/* r82:任务制协议与三种同步协议的下发内容不同，选中时把差异写清楚（不写的话
           用户会按同步协议的直觉去填尺寸与参考图，然后得到一个"填了没生效"的结果）。 */}
       {form.protocol === 'mj' && (
-        <div className="text-[10px] text-ink-faint font-body leading-snug">
+        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
           请求发往「接口地址」+ /midjourney/generations，请求体包含提示词、宽高比、版本、速度与附加参数（extra）；模型名不发送，由该路由自动注入。下方设置的标量参数编译成提示词末尾的 --flag 一并发送。参考图按该 provider 的「垫图传法」提交：垫图进 image_urls，角色 / 风格参考编译成 --cref / --oref / --sref。提交后服务端每 5 秒查询一次任务状态，单次生成通常需要 1–2 分钟，一次返回 4 张图并分别落盘；超过 15 分钟未出结果记为失败，此时平台侧任务可能仍在继续。
         </div>
       )}
       {/* r94:第二种 Midjourney 形态（midjourney-proxy 及其分支）。路径、请求体与鉴权头都与
           上面那种不同，说明另起一块写，不与 mj 的说明混在一起。 */}
       {form.protocol === 'mj-proxy' && (
-        <div className="text-[10px] text-ink-faint font-body leading-snug">
+        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
           请求发往「接口地址」+ /mj/submit/imagine，鉴权同时发送 mj-api-secret 与 Authorization 两个头。接口地址填站点根地址（如 https://mj.example.com 或 https://mj.example.com/mj）；末尾的 /mj 会被去掉后保存，避免拼成 /mj/mj/submit/imagine。比例、版本与标量参数编译成提示词末尾的 --flag 发送，速度经账号筛选（accountFilter.modes）发送。垫图固定以 base64 随请求提交（base64Array），该协议没有「垫图传法」可选；角色 / 风格参考仍需公网图片链接。提交后服务端轮询 /mj/task/&#123;id&#125;/fetch 直到出图；原版（非 plus）不提供真放大等按钮操作。
         </div>
       )}
@@ -550,7 +550,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
           new-api 系中转站对不带 /v1 的路径回 200 + 网站首页,用户在这里就能看出基址少了一层;
           openai / chat 且基址里没有任何 /v数字 段时给一键补 /v1 的按钮 —— 只改表单值,不静默改写。 */}
       {form.baseURL.trim() && (
-        <div className="text-[10px] text-ink-faint font-body leading-snug flex flex-wrap items-center gap-x-1.5 gap-y-1">
+        <div className="text-[0.75rem] text-ink-faint font-body leading-snug flex flex-wrap items-center gap-x-1.5 gap-y-1">
           <span className="shrink-0">最终请求地址：</span>
           {form.protocol === 'gemini' && !form.model.trim() ? (
             <span>填写模型后显示</span>
@@ -565,7 +565,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
               data-testid="image-add-v1"
               onClick={() => setForm((f) => ({ ...f, baseURL: `${stripBaseURL(f.baseURL)}/v1` }))}
               title="在接口地址末尾补上 /v1（OpenAI 兼容中转站的接口通常在 /v1 之下；不带 /v1 时多半会打到网站页面）"
-              className="shrink-0 px-1.5 py-0.5 rounded border border-canvas-deep text-[10px] text-ink-soft font-body hover:bg-canvas-deep/60"
+              className="shrink-0 px-1.5 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-soft font-body hover:bg-canvas-deep/60"
             >补 /v1</button>
           )}
         </div>
@@ -588,20 +588,20 @@ function ProviderForm({ initial, onDone, onCancel }) {
             onClick={() => setBrowsing(true)}
             disabled={!(form.models || []).length}
             title={(form.models || []).length ? '浏览全部候选模型（带搜索）' : '候选列表为空，请先「拉取模型」或直接在左侧输入模型名'}
-            className="shrink-0 px-2 rounded-md border border-canvas-deep text-[11.5px] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50"
+            className="shrink-0 px-2 rounded-md border border-canvas-deep text-[0.75rem] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50"
           >浏览</button>
           <button
             type="button"
             onClick={loadModels}
             disabled={fetchingModels || !form.baseURL.trim()}
             title={!form.baseURL.trim() ? '先填写接口地址（baseURL）' : form.id ? '按表单中的接口地址拉取；密钥留空时使用已保存的密钥，且只发往已保存的地址' : '按接口地址与密钥拉取可用模型'}
-            className="shrink-0 px-2 rounded-md border border-canvas-deep text-[11.5px] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50 flex items-center gap-1"
+            className="shrink-0 px-2 rounded-md border border-canvas-deep text-[0.75rem] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50 flex items-center gap-1"
           >
             {fetchingModels ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}拉取模型
           </button>
         </div>
       </div>
-      {modelsMsg && <div className="text-[10px] text-ink-faint font-body leading-snug whitespace-pre-wrap break-all">{modelsMsg}</div>}
+      {modelsMsg && <div className="text-[0.75rem] text-ink-faint font-body leading-snug whitespace-pre-wrap break-all">{modelsMsg}</div>}
       {/* r87:同一个 size 键在两边同名反义(官方 = 像素、apimart = 宽高比),同一个模型名
           在两个上游上语义相反,所以参数面板与请求组装都必须按方言分叉。默认按接口地址预选。 */}
       {form.protocol === 'openai' && (
@@ -613,7 +613,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
           >
             {IMG_DIALECTS.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
           </select>
-          <span className="text-[10px] text-ink-faint font-body leading-snug block">
+          <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">
             按接口地址自动预选，可手动改。选错会让尺寸按另一种语义解析：官方语义下填 16:9 不是该上游期望的形态（官方只收像素串）。apimart 以比例为主，同时也接受像素串。
           </span>
         </label>
@@ -628,15 +628,15 @@ function ProviderForm({ initial, onDone, onCancel }) {
                 type="button"
                 key={r}
                 onClick={() => setForm((f) => ({ ...f, size: f.size === r ? '' : r }))}
-                className={`px-2 py-1 rounded-md border text-[11px] font-body leading-tight ${form.size === r ? 'border-accent bg-accent/10 text-ink' : 'border-canvas-deep text-ink-soft hover:bg-canvas-deep/60'}`}
+                className={`px-2 py-1 rounded-md border text-[0.75rem] font-body leading-tight ${form.size === r ? 'border-accent bg-accent/10 text-ink' : 'border-canvas-deep text-ink-soft hover:bg-canvas-deep/60'}`}
               >
                 <span className="block font-mono">{r}</span>
-                <span className="block text-[9.5px] text-ink-faint">{use}</span>
+                <span className="block text-[0.6875rem] text-ink-faint">{use}</span>
               </button>
             ))}
           </div>
           <div className="flex items-center gap-1">
-            <span className="text-[10.5px] text-ink-faint font-body">自定义</span>
+            <span className="text-[0.75rem] text-ink-faint font-body">自定义</span>
             <input
               className={`${inputCls} w-16 text-center`}
               inputMode="numeric"
@@ -644,7 +644,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
               onChange={(e) => setCustomRatio(e.target.value.replace(/\D/g, ''), customH)}
               placeholder="宽"
             />
-            <span className="text-[11px] text-ink-faint font-mono">:</span>
+            <span className="text-[0.75rem] text-ink-faint font-mono">:</span>
             <input
               className={`${inputCls} w-16 text-center`}
               inputMode="numeric"
@@ -652,9 +652,9 @@ function ProviderForm({ initial, onDone, onCancel }) {
               onChange={(e) => setCustomRatio(customW, e.target.value.replace(/\D/g, ''))}
               placeholder="高"
             />
-            <span className="text-[10px] text-ink-faint font-body">{form.size ? `当前 ${form.size}` : '未指定，由上游取默认比例'}</span>
+            <span className="text-[0.75rem] text-ink-faint font-body">{form.size ? `当前 ${form.size}` : '未指定，由上游取默认比例'}</span>
           </div>
-          <span className="text-[10px] text-ink-faint font-body leading-snug block">
+          <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">
             该上游的 size 是比例不是像素{has('resolution') ? '，实际输出像素由比例与「分辨率档」共同决定' : '，该模型没有分辨率档，输出像素由上游按比例决定'}。也可直接填像素串（如 1881x836），该上游同时接受这种形态。候选按 {sizeCap.family} 的文档范围列出，手动输入不受限制。
           </span>
         </div>
@@ -666,15 +666,15 @@ function ProviderForm({ initial, onDone, onCancel }) {
                 type="button"
                 key={r}
                 onClick={() => setForm((f) => ({ ...f, size: f.size === r ? '' : r }))}
-                className={`px-2 py-1 rounded-md border text-[11px] font-body leading-tight ${form.size === r ? 'border-accent bg-accent/10 text-ink' : 'border-canvas-deep text-ink-soft hover:bg-canvas-deep/60'}`}
+                className={`px-2 py-1 rounded-md border text-[0.75rem] font-body leading-tight ${form.size === r ? 'border-accent bg-accent/10 text-ink' : 'border-canvas-deep text-ink-soft hover:bg-canvas-deep/60'}`}
               >
                 <span className="block font-mono">{r}</span>
-                <span className="block text-[9.5px] text-ink-faint">{use}</span>
+                <span className="block text-[0.6875rem] text-ink-faint">{use}</span>
               </button>
             ))}
           </div>
           <div className="flex items-center gap-1">
-            <span className="text-[10.5px] text-ink-faint font-body">自定义</span>
+            <span className="text-[0.75rem] text-ink-faint font-body">自定义</span>
             <input
               className={`${inputCls} w-16 text-center`}
               inputMode="numeric"
@@ -682,7 +682,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
               onChange={(e) => setCustomRatio(e.target.value.replace(/\D/g, ''), customH)}
               placeholder="宽"
             />
-            <span className="text-[11px] text-ink-faint font-mono">:</span>
+            <span className="text-[0.75rem] text-ink-faint font-mono">:</span>
             <input
               className={`${inputCls} w-16 text-center`}
               inputMode="numeric"
@@ -690,15 +690,15 @@ function ProviderForm({ initial, onDone, onCancel }) {
               onChange={(e) => setCustomRatio(customW, e.target.value.replace(/\D/g, ''))}
               placeholder="高"
             />
-            <span className="text-[10px] text-ink-faint font-body">{form.size ? `当前 ${form.size}` : '未指定，由服务端取默认比例'}</span>
+            <span className="text-[0.75rem] text-ink-faint font-body">{form.size ? `当前 ${form.size}` : '未指定，由服务端取默认比例'}</span>
           </div>
           {/* 存量条目可能存着像素值(r82 时该字段不下发,填什么都不影响);现在它会真发出去。 */}
           {form.size && !/^\d+:\d+$/.test(form.size) && (
-            <span className="text-[10px] text-error font-body leading-snug block">
+            <span className="text-[0.75rem] text-error font-body leading-snug block">
               当前值不是宽高比格式，会被上游按宽高比解析。请选择上面的预设或填写两格自定义值。
             </span>
           )}
-          <span className="text-[10px] text-ink-faint font-body leading-snug block">
+          <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">
             这里填的是比例不是像素。出图像素由上游按该比例决定，提交时无法指定；需要更大的图，在 8.1 / 8.2 版本下勾选「高清（HD）」，或使用上游按钮里的「真放大」（多数中转站不提供该按钮）。
           </span>
         </div>
@@ -710,7 +710,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
           <datalist id="cgui-image-size-options">
             {(sizeOptionsFor(dialect, form.model) ?? SIZE_OPTIONS).map((s) => <option key={s} value={s} />)}
           </datalist>
-          <span className="text-[10px] text-ink-faint font-body leading-snug block">
+          <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">
             {form.protocol === 'openai'
               ? '随请求发送；服务不支持所选尺寸时会报错。'
               : '该协议无原生尺寸字段，此值不发送；需在附加参数（extra）中按服务文档设置。'}
@@ -718,7 +718,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
           {/* r94:未登记模型走的是"放开全部候选"的兜底条目,再说"已按 X 过滤"就是撒谎。
               判据取 cap.unknown 而不是 family 文案 —— 文案改一个字判据就失效。 */}
           {sizeCap && (sizeCap.unknown ? null : (
-            <span className="text-[10px] text-ink-faint font-body leading-snug block">
+            <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">
               候选已按 {sizeCap.family} 的官方支持范围过滤；手动输入不受限制。
             </span>
           ))}
@@ -730,7 +730,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
         <div className="grid grid-cols-2 gap-2">
           {sizeCap?.resolutions && (
             <div className="space-y-1"><span className={labelCls}>分辨率档（resolution）</span>
-              <div className="flex items-center gap-0.5 p-0.5 rounded-md bg-canvas-warm text-[11px] font-body w-max">
+              <div className="flex items-center gap-0.5 p-0.5 rounded-md bg-canvas-warm text-[0.75rem] font-body w-max">
                 {['', ...sizeCap.resolutions].map((r) => (
                   <button
                     type="button"
@@ -740,7 +740,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
                   >{r || '默认'}</button>
                 ))}
               </div>
-              <span className="text-[10px] text-ink-faint font-body leading-snug block">
+              <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">
                 与宽高比共同决定输出像素。选「默认」不发送该字段，由上游按 1k 出图。
               </span>
             </div>
@@ -751,7 +751,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
                 <option value="">默认（1 张）</option>
                 {IMG_COUNTS.map((c) => <option key={c} value={c}>{c} 张</option>)}
               </select>
-              <span className="text-[10px] text-ink-faint font-body leading-snug block">
+              <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">
                 一次任务出几张图，费用随张数变化，以出图后的实付为准。多张图分别落盘到保存目录，条目里可逐张切换。
               </span>
             </label>
@@ -763,7 +763,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
         <details className="rounded-md border border-canvas-deep px-2 py-1.5">
           {/* 摘要按【实际渲染出来的字段】拼:能力表按 (方言, 模型) 显隐,写死四项的话
               apimart 中转渠道(只放开 nsfw_check)的折叠条会承诺三个里面根本没有的控件。 */}
-          <summary className="text-[10.5px] text-ink-soft font-body cursor-pointer select-none">
+          <summary className="text-[0.75rem] text-ink-soft font-body cursor-pointer select-none">
             高级参数（{ADVANCED_FIELD_LABELS.filter(([f]) => has(f)).map(([, l]) => l).join(' / ')}）
           </summary>
           <div className="pt-2 space-y-2">
@@ -798,14 +798,14 @@ function ProviderForm({ initial, onDone, onCancel }) {
                     <option value="">默认（不指定）</option>
                     {IMG_MODERATIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                   </select>
-                  <span className="text-[10px] text-ink-faint font-body leading-snug block">
+                  <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">
                     出图时上游模型的内容过滤松紧{has('nsfwCheck') ? '，与「提交前预审」是两件不同的事' : ''}。
                   </span>
                 </label>
               )}
             </div>
             {bgConflict && (
-              <span className="text-[10px] text-error font-body leading-snug block">
+              <span className="text-[0.75rem] text-error font-body leading-snug block">
                 背景选择透明时，输出格式必须是 png 或 webp；当前的 jpeg 不支持透明通道，上游会返回错误。
               </span>
             )}
@@ -819,7 +819,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
                 />
                 <span className="space-y-0.5">
                   <span className={`${labelCls} block`}>提交前预审（nsfw_check）</span>
-                  <span className="text-[10px] text-ink-faint font-body leading-snug block">
+                  <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">
                     提交前先用 omni-moderation-latest 审核提示词与输入图片，会额外增加成本与延迟。{has('moderation') ? '与「审核强度」是两件不同的事：本项发生在提交前，审核强度作用于出图时的内容过滤。' : ''}
                   </span>
                 </span>
@@ -835,7 +835,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
         <div className="rounded-md border border-canvas-deep px-2 py-1.5">
           <div className="pt-0 space-y-2">
             <div className="space-y-1"><span className={labelCls}>风格分档</span>
-              <div className="flex items-center gap-0.5 p-0.5 rounded-md bg-canvas-warm text-[11px] font-body w-max">
+              <div className="flex items-center gap-0.5 p-0.5 rounded-md bg-canvas-warm text-[0.75rem] font-body w-max">
                 {MJ_VERSION_GROUPS.map((g) => (
                   <button
                     type="button"
@@ -846,7 +846,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
                   >{g.label}</button>
                 ))}
               </div>
-              <span className="text-[10px] text-ink-faint font-body leading-snug block">{mjGroup.hint}</span>
+              <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">{mjGroup.hint}</span>
             </div>
             <div className="grid grid-cols-2 gap-2">
               <label className="space-y-1"><span className={labelCls}>版本</span>
@@ -864,7 +864,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
                   ))}
                 </select>
                 {mjCaps.disabled.speedTurbo && (
-                  <span className="text-[10px] text-ink-faint font-body leading-snug block">{MJ_TURBO_NOTE}</span>
+                  <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">{MJ_TURBO_NOTE}</span>
                 )}
               </label>
             </div>
@@ -886,17 +886,17 @@ function ProviderForm({ initial, onDone, onCancel }) {
                       />
                       <span className="space-y-0.5">
                         <span className={`${labelCls} block`}>{MJ_REF_MODE_META[m][0]}</span>
-                        <span className="text-[10px] text-ink-faint font-body leading-snug block">{MJ_REF_MODE_META[m][1]}</span>
+                        <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">{MJ_REF_MODE_META[m][1]}</span>
                       </span>
                     </label>
                   ))}
                 </div>
-                <span className="text-[10px] text-ink-faint font-body leading-snug block">
+                <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">
                   只影响「垫图」这一类参考图。角色 / 风格参考（--cref / --oref / --sref）的值在任何传法下都只能是公网图片链接。
                 </span>
               </div>
             ) : (
-              <span className="text-[10px] text-ink-faint font-body leading-snug block">
+              <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">
                 该协议固定以 base64 随请求提交垫图，没有「垫图传法」可选。
               </span>
             )}
@@ -910,7 +910,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
           <select className={inputCls} value={form.i2iMode || 'edits'} onChange={set('i2iMode')}>
             {I2I_MODES.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
           </select>
-          <span className="text-[10px] text-ink-faint font-body leading-snug block">
+          <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">
             OpenAI 官方形态发往 /images/edits，参考图以 multipart 上传；方舟形态仍发往 /images/generations，参考图以 image 字段随请求体发送。不带参考图时两者请求一致。
           </span>
         </label>
@@ -919,12 +919,12 @@ function ProviderForm({ initial, onDone, onCancel }) {
         <span className={labelCls}>保存路径（必填，出图后自动落盘到此目录）</span>
         <div className="flex gap-1.5">
           <input className={inputCls} value={form.savePath} onChange={set('savePath')} placeholder="/Users/you/Pictures/ai" />
-          <button type="button" onClick={choosePath} className="shrink-0 px-2 rounded-md border border-canvas-deep text-[11.5px] text-ink-soft font-body hover:bg-canvas-deep/60 flex items-center gap-1">
+          <button type="button" onClick={choosePath} className="shrink-0 px-2 rounded-md border border-canvas-deep text-[0.75rem] text-ink-soft font-body hover:bg-canvas-deep/60 flex items-center gap-1">
             <FolderOpen size={12} />选择
           </button>
         </div>
         {!isTauri() && (
-          <div className="text-[10px] text-ink-faint font-body leading-snug">
+          <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
             浏览器访问时没有原生文件夹选择器：「选择」会在运行 GUI 的那台机器上弹出对话框，也可直接手动填写绝对路径。
           </div>
         )}
@@ -933,19 +933,19 @@ function ProviderForm({ initial, onDone, onCancel }) {
           不读系统代理设置,被墙的域名只能靠这个字段指定出口。 */}
       <label className="space-y-1 block"><span className={labelCls}>代理地址（可选）</span>
         <input className={inputCls} value={form.proxyUrl || ''} onChange={set('proxyUrl')} placeholder="http://127.0.0.1:7897" autoComplete="off" />
-        <span className="text-[10px] text-ink-faint font-body leading-snug block">
+        <span className="text-[0.75rem] text-ink-faint font-body leading-snug block">
           留空直连。填写后本 provider 的生成、拉取模型、图片下载均经此代理（如 Clash 本机端口）；地址不支持内嵌账号密码。
         </span>
       </label>
       <label className="space-y-1 block"><span className={labelCls}>附加参数（可选，JSON 对象，原样并入请求体）</span>
-        <textarea className={`${inputCls} font-mono text-[11px] resize-y min-h-[52px]`} value={form.extra} onChange={set('extra')} placeholder='{"quality": "high"}' />
+        <textarea className={`${inputCls} font-mono text-[0.75rem] resize-y min-h-[52px]`} value={form.extra} onChange={set('extra')} placeholder='{"quality": "high"}' />
       </label>
-      {err && <div className="text-[11px] text-error font-body">{err}</div>}
+      {err && <div className="text-[0.75rem] text-error font-body">{err}</div>}
       <div className="flex gap-2">
-        <button type="button" disabled={saving} onClick={save} className="px-3 py-1.5 rounded-md bg-accent text-on-accent text-[12px] font-body disabled:opacity-50 flex items-center gap-1">
+        <button type="button" disabled={saving} onClick={save} className="px-3 py-1.5 rounded-md bg-accent text-on-accent text-[0.8125rem] font-body disabled:opacity-50 flex items-center gap-1">
           {saving ? <Loader2 size={12} className="animate-spin" /> : <Check size={12} />}保存
         </button>
-        <button type="button" onClick={onCancel} className="px-3 py-1.5 rounded-md border border-canvas-deep text-[12px] text-ink-soft font-body">取消</button>
+        <button type="button" onClick={onCancel} className="px-3 py-1.5 rounded-md border border-canvas-deep text-[0.8125rem] text-ink-soft font-body">取消</button>
       </div>
       {/* r52:拉取结果的勾选弹窗。确认后并进白名单(原有项一律保留),随「保存」落盘。 */}
       {/* r87:「浏览」= 全量候选 + 搜索,选中回填输入框。刻意用【模态】不用锚定浮层 ——
@@ -1543,7 +1543,7 @@ export default function ImagePanel() {
       ? fromButtons
       : (isProxyGrid ? mjActionsFor({ buttons: [], protocol: protocolOf(h), imageCount: MJ_GRID_POSITIONS.length }) : []);
     if (!acts.length) {
-      return <div className="text-[9.5px] text-ink-faint font-body leading-snug">{MJ_NO_UPSCALE_NOTE}</div>;
+      return <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">{MJ_NO_UPSCALE_NOTE}</div>;
     }
     return (
       <div className="space-y-1">
@@ -1559,12 +1559,12 @@ export default function ImagePanel() {
                 : (act.kind === 'upscale'
                   ? `${act.label}：由上游按原图重绘出更大的图，结果记为新任务（要计费）`
                   : `${act.label}：结果记为新任务（要计费）`)}
-              className="px-1.5 py-0.5 rounded border border-canvas-deep text-[9.5px] text-ink-soft font-body hover:bg-accent hover:text-on-accent disabled:opacity-50"
+              className="px-1.5 py-0.5 rounded border border-canvas-deep text-[0.6875rem] text-ink-soft font-body hover:bg-accent hover:text-on-accent disabled:opacity-50"
             >{act.label}{act.mode === 'index' ? ` ${MJ_ACTION_TAG[act.kind] || ''}${act.index}` : ''}</button>
           ))}
         </div>
         {!acts.some((a) => a.kind === 'upscale') && (
-          <div className="text-[9.5px] text-ink-faint font-body leading-snug">{MJ_NO_UPSCALE_NOTE}</div>
+          <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">{MJ_NO_UPSCALE_NOTE}</div>
         )}
       </div>
     );
@@ -1612,7 +1612,7 @@ export default function ImagePanel() {
                     title={act.kind === 'pick'
                       ? `${act.label}：取出四宫格里的第 ${i + 1} 张（${MJ_GRID_POSITIONS[i] || ''}）。${MJ_PICK_NOTE}结果记为新任务`
                       : `${act.label}：以第 ${i + 1} 张（${MJ_GRID_POSITIONS[i] || ''}）为基础重新生成一组，结果记为新任务`}
-                    className="flex-1 py-0.5 bg-canvas-deep/85 text-[9.5px] text-ink font-body hover:bg-accent hover:text-on-accent disabled:opacity-50"
+                    className="flex-1 py-0.5 bg-canvas-deep/85 text-[0.6875rem] text-ink font-body hover:bg-accent hover:text-on-accent disabled:opacity-50"
                   >{act.label}</button>
                 ))}
               </div>
@@ -1632,7 +1632,7 @@ export default function ImagePanel() {
     if (!info || h.status === 'done') return null;
     const d = info.detail || {};
     return (
-      <details data-testid="image-error-detail" className="rounded-md border border-canvas-deep px-2 py-1 text-[10px] font-body">
+      <details data-testid="image-error-detail" className="rounded-md border border-canvas-deep px-2 py-1 text-[0.75rem] font-body">
         <summary className="text-ink-soft cursor-pointer select-none">诊断详情（{ERROR_KIND_LABEL[info.kind] || info.kind}）</summary>
         <div className="pt-1 space-y-0.5">
           {d.url ? <div><span className="text-ink-faint">请求地址 </span><span className="font-mono break-all text-ink-soft">{d.url}</span></div> : null}
@@ -1718,7 +1718,7 @@ export default function ImagePanel() {
   return (
     <div className="h-full overflow-y-auto px-4 py-4 space-y-4">
       {/* 选项卡:生图 / 任务列表(切换只是前端局部态,轮询与后台任务都不受影响) */}
-      <div className="flex items-center gap-1 p-0.5 rounded-panel bg-canvas-warm text-[11px] font-body">
+      <div className="flex items-center gap-1 p-0.5 rounded-panel bg-canvas-warm text-[0.75rem] font-body">
         {[['gen', '生图'], ['jobs', `任务列表${hasRunning ? ` ·${running.length}` : ''}`]].map(([id, label]) => (
           <button
             type="button"
@@ -1765,7 +1765,7 @@ export default function ImagePanel() {
               type="button"
               onClick={() => refFileRef.current?.click()}
               disabled={refs.length >= MAX_REFS}
-              className="px-1.5 py-0.5 rounded border border-canvas-deep text-[10px] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50 flex items-center gap-1"
+              className="px-1.5 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50 flex items-center gap-1"
             ><Plus size={10} />添加参考图</button>
             <input
               ref={refFileRef}
@@ -1790,7 +1790,7 @@ export default function ImagePanel() {
               onClick={addRefUrl}
               disabled={!refUrlDraft.trim() || refs.length >= MAX_REFS || (!!selected && !mjSelected)}
               title={selected && !mjSelected ? '该协议不接受图片链接形式的参考图，请用「添加参考图」选择本地文件' : '把公网图片链接加为参考图'}
-              className="shrink-0 px-1.5 py-0.5 rounded border border-canvas-deep text-[10px] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50"
+              className="shrink-0 px-1.5 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50"
             >添加图片链接</button>
           </div>
           {refs.length > 0 && (
@@ -1804,7 +1804,7 @@ export default function ImagePanel() {
                   {r.kind === 'url'
                     ? <ExternalLink size={11} className="shrink-0 text-ink-faint" />
                     : <img src={r.preview} alt={r.name} className="w-6 h-6 rounded object-cover" />}
-                  <span className={`text-[10px] text-ink-soft font-body truncate ${mjSelected ? 'flex-1 min-w-0' : 'max-w-[110px]'}`} title={r.url || r.name}>{r.url || r.name}</span>
+                  <span className={`text-[0.75rem] text-ink-soft font-body truncate ${mjSelected ? 'flex-1 min-w-0' : 'max-w-[110px]'}`} title={r.url || r.name}>{r.url || r.name}</span>
                   {/* r94 参考图三类:垫图 / 角色参考 / 风格参考,类型与权重都是【这一单】的,
                       不写回 provider —— 换张参考图不该去改配置。类型按当前版本的能力显隐。 */}
                   {mjSelected && (
@@ -1833,7 +1833,7 @@ export default function ImagePanel() {
                           title={selected?.protocol === 'mj'
                             ? '上传换链接：把这张图上传到上游换一个公网链接（每张约 $0.05，链接 72 小时有效）'
                             : '该协议没有上传端点：请用下方「添加图片链接」直接填一个公网图片链接'}
-                          className="shrink-0 px-1.5 py-0.5 rounded border border-canvas-deep text-[10px] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50 flex items-center gap-1"
+                          className="shrink-0 px-1.5 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50 flex items-center gap-1"
                         >
                           {uploadingRef === i ? <Loader2 size={10} className="animate-spin" /> : null}上传换链接
                         </button>
@@ -1852,7 +1852,7 @@ export default function ImagePanel() {
           )}
           {/* r94:上传换来的链接是【有期限】的,过期后上游取不到图,任务会失败在一个看不懂的地方。 */}
           {refs.some((r) => r.expiresAt) && (
-            <div className="text-[10px] text-ink-faint font-body leading-snug">
+            <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
               {refs.some((r) => r.expiresAt && r.expiresAt <= Date.now())
                 ? '有参考图链接已过期，请对该图重新「上传换链接」。'
                 : `${REF_URL_TTL_NOTE}最早一条到期时间：${shortTime(Math.min(...refs.filter((r) => r.expiresAt).map((r) => r.expiresAt)))}`}
@@ -1861,27 +1861,27 @@ export default function ImagePanel() {
           {/* r94 E14:参考图按该 provider 的「垫图传法」提交 —— upload 档下本地图片必须先显式
               换成链接,generate 绝不隐式上传(那是背着用户花钱)。 */}
           {mjRefModeFor(selected) === 'upload' && refs.some((r) => refRole(r) === 'image' && isLocalRef(r)) && (
-            <div className="text-[10px] text-ink-faint font-body leading-snug">
+            <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
               当前 provider 的垫图传法是「先上传换链接」：请先对每张垫图点「上传换链接」（每张约 $0.05，链接 72 小时有效），或在 provider 里把垫图传法改成 inline（base64 直传）。
             </div>
           )}
           {refModeUrlOnly && (
-            <div className="text-[10px] text-error font-body leading-snug">
+            <div className="text-[0.75rem] text-error font-body leading-snug">
               当前 provider 的垫图传法只接受公网图片链接：本地图片会被拒绝。请把垫图传法改成 upload 或 inline，或先自行把图片传到图床后用「添加图片链接」填进来。
             </div>
           )}
           {localNonImageRef && (
-            <div className="text-[10px] text-error font-body leading-snug">
+            <div className="text-[0.75rem] text-error font-body leading-snug">
               角色 / 风格参考（--cref / --oref / --sref）的值只能是公网图片链接：请对该图先「上传换链接」（仅 apimart 形态的 mj 协议提供上传端点），或直接用「添加图片链接」填链接。
             </div>
           )}
           {urlRefOnNonMj && (
-            <div className="text-[10px] text-error font-body leading-snug">
+            <div className="text-[0.75rem] text-error font-body leading-snug">
               该 provider 的协议（{selected.protocol}）发送的是图片内容本身，不接受图片链接：请移除链接型参考图，改用「添加参考图」选择本地文件。
             </div>
           )}
           {selected?.protocol === 'mj-proxy' && refs.length > 0 && (
-            <div className="text-[10px] text-ink-faint font-body leading-snug">
+            <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
               该协议的垫图固定以 base64 随请求提交，本地图片可直接使用；角色 / 风格参考仍只能填公网图片链接。
             </div>
           )}
@@ -1899,7 +1899,7 @@ export default function ImagePanel() {
         {mjSelected && (
           <div className="space-y-1">
             <details className="rounded-md border border-canvas-deep px-2 py-1.5">
-              <summary className="text-[10.5px] text-ink-soft font-body cursor-pointer select-none">
+              <summary className="text-[0.75rem] text-ink-soft font-body cursor-pointer select-none">
                 本次参数（默认值来自 provider，改动只作用于这一次生成{Object.keys(mjOverrides).length ? ` · 已覆盖 ${Object.keys(mjOverrides).length} 项` : ''}）
               </summary>
               <div className="pt-2 space-y-2">
@@ -1913,28 +1913,28 @@ export default function ImagePanel() {
                   type="button"
                   onClick={() => setMjOverrides({})}
                   disabled={!Object.keys(mjOverrides).length}
-                  className="px-2 py-0.5 rounded-md border border-canvas-deep text-[10.5px] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50"
+                  className="px-2 py-0.5 rounded-md border border-canvas-deep text-[0.75rem] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50"
                 >还原为 provider 默认值</button>
               </div>
             </details>
-            <div className="text-[10px] text-ink-faint font-body leading-snug break-all">
+            <div className="text-[0.75rem] text-ink-faint font-body leading-snug break-all">
               将要发送：<span className="font-mono text-ink-soft">{mjPromptSent || '（先填提示词）'}</span>
             </div>
-            <div className="text-[10px] text-ink-faint font-body leading-snug">
+            <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
               比例 {selected.size || '未指定'} · 版本 {selected.mjVersion || '未指定'} · 速度 {mjSpeedEff.speed || '默认（relax）'}
               {mjViaBody.length > 0 && `（${mjViaBody.map((v) => MJ_VIA_BODY_LABEL[v.field] || v.field).join(' / ')} 由${selected.protocol === 'mj' ? '结构化字段' : '账号筛选（accountFilter）'}发送，不进提示词）`}
               ，三项在 provider 里改。
             </div>
             {mjProxyRelax && selected.mjSpeed && (
-              <div className="text-[10px] text-ink-faint font-body leading-snug">
+              <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
                 该协议只在 fast / turbo 时按账号筛选（accountFilter）挑账号，relax 不随请求发送：实际档位由上游账号决定。
               </div>
             )}
             {mjSpeedEff.note && (
-              <div className="text-[10px] text-ink-faint font-body leading-snug">{mjSpeedEff.note}</div>
+              <div className="text-[0.75rem] text-ink-faint font-body leading-snug">{mjSpeedEff.note}</div>
             )}
             {mjCompiled.dropped.length > 0 && (
-              <div className="text-[10px] text-ink-faint font-body leading-snug">
+              <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
                 未发送：{mjCompiled.dropped.map((d) => `${mjFieldLabel(d.field)}（${MJ_DROP_REASONS[d.reason] || d.reason}）`).join('；')}
               </div>
             )}
@@ -1945,7 +1945,7 @@ export default function ImagePanel() {
             type="button"
             disabled={!canGenerate}
             onClick={generate}
-            className="px-3 py-1.5 rounded-md bg-accent text-on-accent text-[12px] font-body disabled:opacity-50 flex items-center gap-1"
+            className="px-3 py-1.5 rounded-md bg-accent text-on-accent text-[0.8125rem] font-body disabled:opacity-50 flex items-center gap-1"
           >
             {submitting ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
             生成
@@ -1955,29 +1955,29 @@ export default function ImagePanel() {
             onClick={clearInputs}
             disabled={!prompt && !refs.length && !(current && current.status === 'done' && !previewHidden)}
             title="清空提示词、参考图与预览图；提示词可用撤销（⌘Z / Ctrl+Z）恢复"
-            className="px-3 py-1.5 rounded-md border border-canvas-deep text-[12px] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50"
+            className="px-3 py-1.5 rounded-md border border-canvas-deep text-[0.8125rem] text-ink-soft font-body hover:bg-canvas-deep/60 disabled:opacity-50"
           >清空</button>
           {refs.length > 0 && (
-            <span className="text-[11px] text-ink-faint font-body">图生图（{refs.length} 张参考）</span>
+            <span className="text-[0.75rem] text-ink-faint font-body">图生图（{refs.length} 张参考）</span>
           )}
           {/* r87:仅 apimart 方言、且报价接口给得出这一档的价格时才显示。展示价按平台的
               default 分组算，实际扣费可能低于它，故只说"约"；出图后以任务列表里的实付为准。 */}
           {estCredits !== null && (
-            <span className="text-[11px] text-ink-faint font-body">预估约 {fmtAmount(estCredits)} credits（按 {estN} 张、平台展示价估算，以出图后的实付为准）</span>
+            <span className="text-[0.75rem] text-ink-faint font-body">预估约 {fmtAmount(estCredits)} credits（按 {estN} 张、平台展示价估算，以出图后的实付为准）</span>
           )}
           {hasRunning && (
-            <span className="text-[11px] text-ink-faint font-body">
+            <span className="text-[0.75rem] text-ink-faint font-body">
               {running.length} 个任务在后台运行，可继续发起新任务（同时最多 3 个）；关闭面板不影响，进度在「任务列表」页。
             </span>
           )}
           {selected && !selected.savePath && (
-            <span className="text-[11px] text-error font-body">该 provider 未设置保存路径，请先编辑并选择保存目录。</span>
+            <span className="text-[0.75rem] text-error font-body">该 provider 未设置保存路径，请先编辑并选择保存目录。</span>
           )}
           {!providers.length && (
-            <span className="text-[11px] text-ink-faint font-body">先用右上角 + 添加一个生图 provider（地址 / 密钥 / 模型 / 尺寸 / 保存路径均由你填写）。</span>
+            <span className="text-[0.75rem] text-ink-faint font-body">先用右上角 + 添加一个生图 provider（地址 / 密钥 / 模型 / 尺寸 / 保存路径均由你填写）。</span>
           )}
         </div>
-        {err && <div className="text-[11px] text-error font-body break-all">{err}</div>}
+        {err && <div className="text-[0.75rem] text-error font-body break-all">{err}</div>}
       </div>
 
       {/* 预览区(当前已完成的那张)。不显示提示词全文:长提示词会把面板顶爆,
@@ -1995,19 +1995,19 @@ export default function ImagePanel() {
           {imageStrip(current)}
           {mjSoloBar(current)}
           <div className="flex items-center gap-2">
-            <span className="text-[10.5px] text-ink-faint font-mono break-all flex-1">{shotFile(current)}</span>
+            <span className="text-[0.75rem] text-ink-faint font-mono break-all flex-1">{shotFile(current)}</span>
             {/* r94:实际像素。上游按比例出图,同一比例在不同版本/HD 档下像素不同,只有图片本身说了算。 */}
             {dimText(shotUrl(current)) && (
-              <span className="shrink-0 text-[10.5px] text-ink-faint font-mono" title="图片实际像素">{dimText(shotUrl(current))}</span>
+              <span className="shrink-0 text-[0.75rem] text-ink-faint font-mono" title="图片实际像素">{dimText(shotUrl(current))}</span>
             )}
             <button
               type="button"
               onClick={() => reveal(shotFile(current))}
-              className="shrink-0 px-2 py-1 rounded border border-canvas-deep text-[11px] text-ink-soft font-body hover:bg-canvas-deep/60 flex items-center gap-1"
+              className="shrink-0 px-2 py-1 rounded border border-canvas-deep text-[0.75rem] text-ink-soft font-body hover:bg-canvas-deep/60 flex items-center gap-1"
             ><ExternalLink size={11} />在文件夹中显示</button>
           </div>
-          {revealErr && <div className="text-[11px] text-error font-body">{revealErr}</div>}
-          {actionErr && <div className="text-[11px] text-error font-body break-all">{actionErr}</div>}
+          {revealErr && <div className="text-[0.75rem] text-error font-body">{revealErr}</div>}
+          {actionErr && <div className="text-[0.75rem] text-error font-body break-all">{actionErr}</div>}
         </div>
       )}
 
@@ -2019,11 +2019,11 @@ export default function ImagePanel() {
           {current.status === 'running' ? (
             <>
               <Loader2 size={14} className="animate-spin text-ink-faint" />
-              <span className="text-[11px] text-ink-faint font-body">生成中 · {elapsedSec(current)}s{current.progress == null ? '' : ` · ${current.progress}%`}</span>
+              <span className="text-[0.75rem] text-ink-faint font-body">生成中 · {elapsedSec(current)}s{current.progress == null ? '' : ` · ${current.progress}%`}</span>
             </>
           ) : (
             <div className="min-w-0 flex-1 space-y-1">
-              <span className="text-[11px] text-error font-body break-all">
+              <span className="text-[0.75rem] text-error font-body break-all">
                 {STATUS_LABEL[current.status] || current.status}{current.error ? ` · ${current.error}` : ''}{cancelNote(current)}
               </span>
               {errorDetail(current)}
@@ -2041,24 +2041,24 @@ export default function ImagePanel() {
             type="button"
             onClick={() => { setSelectMode((v) => !v); setSelectedIds(new Set()); }}
             disabled={!history.length}
-            className={`px-2 py-0.5 rounded-md border text-[10.5px] font-body disabled:opacity-50 ${selectMode ? 'border-accent text-ink' : 'border-canvas-deep text-ink-soft hover:bg-canvas-deep/60'}`}
+            className={`px-2 py-0.5 rounded-md border text-[0.75rem] font-body disabled:opacity-50 ${selectMode ? 'border-accent text-ink' : 'border-canvas-deep text-ink-soft hover:bg-canvas-deep/60'}`}
           >{selectMode ? '退出选择' : '选择'}</button>
           {selectMode && (
             <>
               <button
                 type="button"
                 onClick={() => setSelectedIds((cur) => (cur.size === history.length ? new Set() : new Set(history.map((h) => h.id))))}
-                className="px-2 py-0.5 rounded-md border border-canvas-deep text-[10.5px] text-ink-soft font-body hover:bg-canvas-deep/60"
+                className="px-2 py-0.5 rounded-md border border-canvas-deep text-[0.75rem] text-ink-soft font-body hover:bg-canvas-deep/60"
               >{selectedIds.size === history.length && history.length ? '取消全选' : '全选'}</button>
               <button
                 type="button"
                 onClick={() => deleteEntries([...selectedIds])}
                 disabled={!selectedIds.size}
-                className="px-2 py-0.5 rounded-md border border-canvas-deep text-[10.5px] text-error font-body hover:bg-canvas-deep/60 disabled:opacity-50 flex items-center gap-1"
+                className="px-2 py-0.5 rounded-md border border-canvas-deep text-[0.75rem] text-error font-body hover:bg-canvas-deep/60 disabled:opacity-50 flex items-center gap-1"
               ><Trash2 size={10} />删除所选（{selectedIds.size}）</button>
             </>
           )}
-          <div className="flex items-center gap-0.5 p-0.5 rounded-md bg-canvas-warm text-[10.5px] font-body">
+          <div className="flex items-center gap-0.5 p-0.5 rounded-md bg-canvas-warm text-[0.75rem] font-body">
             {[['grid', '网格'], ['list', '列表']].map(([id, label]) => (
               <button
                 type="button"
@@ -2069,9 +2069,9 @@ export default function ImagePanel() {
             ))}
           </div>
         </div>
-        {!history.length && <div className="text-[11px] text-ink-faint font-body">还没有生成记录。</div>}
-        {revealErr && <div className="text-[11px] text-error font-body">{revealErr}</div>}
-        {actionErr && <div className="text-[11px] text-error font-body break-all">{actionErr}</div>}
+        {!history.length && <div className="text-[0.75rem] text-ink-faint font-body">还没有生成记录。</div>}
+        {revealErr && <div className="text-[0.75rem] text-error font-body">{revealErr}</div>}
+        {actionErr && <div className="text-[0.75rem] text-error font-body break-all">{actionErr}</div>}
         <div className={taskView === 'grid' ? 'grid grid-cols-2 gap-2' : 'space-y-1.5'}>
           {ordered.map((h) => (taskView === 'grid' ? (
             <div key={h.id} className={`rounded-panel border overflow-hidden ${h.id === currentId ? 'border-accent' : 'border-canvas-deep'}`}>
@@ -2089,18 +2089,18 @@ export default function ImagePanel() {
                     <>
                       <Loader2 size={16} className="animate-spin text-ink-faint" />
                       {/* r82:任务制上游会回报进度,有就显示(同步协议没有,保持原样只显示耗时)。 */}
-                      <span className="text-[10px] text-ink-faint font-body">生成中 · {elapsedSec(h)}s{h.progress == null ? '' : ` · ${h.progress}%`}</span>
+                      <span className="text-[0.75rem] text-ink-faint font-body">生成中 · {elapsedSec(h)}s{h.progress == null ? '' : ` · ${h.progress}%`}</span>
                     </>
                   ) : (
                     <>
-                      <span className="text-[10px] text-error font-body break-all line-clamp-5">{h.error || STATUS_LABEL[h.status] || h.status}</span>
-                      {h.status === 'cancelled' && <span className="text-[9.5px] text-ink-faint font-body leading-snug break-all">{CANCEL_NOTE}</span>}
+                      <span className="text-[0.75rem] text-error font-body break-all line-clamp-5">{h.error || STATUS_LABEL[h.status] || h.status}</span>
+                      {h.status === 'cancelled' && <span className="text-[0.6875rem] text-ink-faint font-body leading-snug break-all">{CANCEL_NOTE}</span>}
                     </>
                   )}
                 </div>
               )}
               <div className="px-1.5 py-1 space-y-1">
-                {h.speedNote ? <div className="text-[9.5px] text-ink-faint font-body leading-snug">{h.speedNote}</div> : null}
+                {h.speedNote ? <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">{h.speedNote}</div> : null}
                 {imageStrip(h)}
                 {mjSoloBar(h)}
                 <div className="flex items-start gap-1">
@@ -2113,9 +2113,9 @@ export default function ImagePanel() {
                       className="mt-0.5 shrink-0 accent-red-600"
                     />
                   )}
-                  <div className="text-[10.5px] text-ink font-body truncate flex-1" title={h.prompt}>{h.prompt}</div>
+                  <div className="text-[0.75rem] text-ink font-body truncate flex-1" title={h.prompt}>{h.prompt}</div>
                 </div>
-                <div className="text-[9.5px] text-ink-faint font-body truncate">
+                <div className="text-[0.6875rem] text-ink-faint font-body truncate">
                   {h.refs?.length ? <span className="mr-1 px-1 rounded bg-canvas-deep/60 text-ink-soft">图生图</span> : null}
                   {/* r82:一个任务可能出多张图,预览只显示第一张 —— 张数写出来,否则用户
                       不知道保存目录里还多了几个文件。 */}
@@ -2155,8 +2155,8 @@ export default function ImagePanel() {
                 </div>
               )}
               <div className="min-w-0 flex-1">
-                <div className="text-[11.5px] text-ink font-body truncate" title={h.prompt}>{h.prompt}</div>
-                <div className="text-[10px] text-ink-faint font-body truncate">
+                <div className="text-[0.75rem] text-ink font-body truncate" title={h.prompt}>{h.prompt}</div>
+                <div className="text-[0.75rem] text-ink-faint font-body truncate">
                   {h.refs?.length ? <span className="mr-1 px-1 rounded bg-canvas-deep/60 text-ink-soft">图生图</span> : null}
                   {h.files?.length > 1 ? <span className="mr-1 px-1 rounded bg-canvas-deep/60 text-ink-soft">第 {shotIdx(h) + 1}/{h.files.length} 张</span> : null}
                   {h.mjAction ? <span className="mr-1 px-1 rounded bg-canvas-deep/60 text-ink-soft">{originNote(h)}</span> : null}
@@ -2167,7 +2167,7 @@ export default function ImagePanel() {
                   {h.startedAt ? ` · ${shortTime(h.startedAt)}` : ''}
                 </div>
                 {errorDetail(h)}
-                {h.speedNote ? <div className="text-[9.5px] text-ink-faint font-body leading-snug">{h.speedNote}</div> : null}
+                {h.speedNote ? <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">{h.speedNote}</div> : null}
                 {imageStrip(h)}
                 {mjSoloBar(h)}
               </div>
@@ -2203,11 +2203,11 @@ export default function ImagePanel() {
               <div key={p.id} className="flex items-center gap-2 rounded-md border border-canvas-deep px-2 py-1.5">
                 <Image size={12} className="text-ink-faint shrink-0" />
                 <div className="min-w-0 flex-1">
-                  <div className="text-[12px] text-ink font-body truncate">{p.name}</div>
-                  <div className="text-[10px] text-ink-faint font-mono truncate">
+                  <div className="text-[0.8125rem] text-ink font-body truncate">{p.name}</div>
+                  <div className="text-[0.75rem] text-ink-faint font-mono truncate">
                     {p.protocol} · {p.model}{p.size ? ` · ${p.size}` : ''}{p.hasKey ? ' · 已存密钥' : ' · 无密钥'}
                   </div>
-                  <div className="text-[10px] text-ink-faint font-mono truncate" title={p.savePath}>{p.savePath || '未设置保存路径'}</div>
+                  <div className="text-[0.75rem] text-ink-faint font-mono truncate" title={p.savePath}>{p.savePath || '未设置保存路径'}</div>
                 </div>
                 <button
                   type="button"

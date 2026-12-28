@@ -198,6 +198,78 @@ export async function isWorkspaceTrusted(cwd, { platform = process.platform } = 
   try { return (await trustOf(cwd, { platform })).trusted; } catch { return false; }
 }
 
+/**
+ * r333: 校验目录本身（或其目录祖先，绝不经 .git 指针跳转至兄弟主仓）是否被显式登记为已信任。
+ * 用于非受管外部 Worktree 的双信任核验，纯只读 FS + 内存表，零 git / claude 子进程派生。
+ */
+export async function isDirectoryDirectlyTrusted(cwd, { platform = process.platform, configPath = claudeConfigPath() } = {}) {
+  if (skipJudgment(cwd, platform)) return false;
+  await loadTrustRecords();
+  let directory;
+  try {
+    const raw = await realpathNative(String(cwd));
+    directory = platform === 'win32' ? stripWin32LongPrefix(raw) : raw;
+    if (!(await fsp.stat(directory)).isDirectory()) return false;
+  } catch {
+    return false;
+  }
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const home = await realHome();
+  const homeKey = trustKey(home, platform);
+
+  // 检查 CC-GUI 内存与落盘记录（legacy / ccGui / sessionRun）
+  const selfKey = trustKey(directory, platform);
+  if (selfKey === homeKey && sessionRun.has(selfKey)) return true;
+  if (selfKey !== homeKey) {
+    for (let d = directory; ;) {
+      const dk = trustKey(d, platform);
+      if (dk !== homeKey && (records.legacy.has(dk) || records.ccGui.has(dk))) return true;
+      const parent = pathMod.dirname(d);
+      if (parent === d) break;
+      d = parent;
+    }
+  }
+
+  // 检查命令行配置 .claude.json 的 projects[dir].hasTrustDialogAccepted === true（仅沿目录祖先向上，不跟 .git 指针跳主仓）
+  try {
+    const target = await configTarget(configPath);
+    const { obj } = await readConfigObject(target);
+    const projects = isPlainObject(obj?.projects) ? obj.projects : null;
+    if (projects) {
+      const trustedKeys = new Set();
+      for (const [k, v] of Object.entries(projects)) {
+        if (v && typeof v === 'object' && v.hasTrustDialogAccepted === true) {
+          trustedKeys.add(trustKey(k, platform));
+        }
+      }
+      if (selfKey !== homeKey) {
+        for (let d = directory; ;) {
+          const dk = trustKey(d, platform);
+          if (dk !== homeKey && trustedKeys.has(dk)) return true;
+          const parent = pathMod.dirname(d);
+          if (parent === d) break;
+          d = parent;
+        }
+      }
+    }
+  } catch { /* 读取失败按未直接信任 */ }
+  return false;
+}
+
+/**
+ * r333: 仅限通过纯 FS 双向互指与主仓已信任核验的受管 Worktree 调用，写入进程内托管映射表，
+ * 供 launch-gate 的 isTrustedSync 放行对该受管工作树执行 git status / 启动会话。
+ * 绝不写盘、绝不给未信任主仓或伪造路径放行。
+ */
+export function recordTrustedManagedWorktree(wtReal, mainRootReal, platform = process.platform) {
+  if (typeof wtReal !== 'string' || !wtReal || typeof mainRootReal !== 'string' || !mainRootReal) return false;
+  const wtKey = trustKey(wtReal, platform);
+  const mainKey = trustKey(mainRootReal, platform);
+  if (!wtKey || !mainKey) return false;
+  managedWorktreeInternal.set(wtKey, mainKey);
+  return true;
+}
+
 /** 同步版(只看本次运行已知的结果:缓存、快照、家目录本次运行),给起进程的统一入口兜底用;不起子命令。 */
 export function isTrustedSync(cwd, { platform = process.platform, realpathSyncFn = fs.realpathSync.native } = {}) {
   if (skipJudgment(cwd, platform)) return false; // 网络共享形态与非绝对路径:不取真实路径
@@ -208,8 +280,18 @@ export function isTrustedSync(cwd, { platform = process.platform, realpathSyncFn
   } catch { return false; }
   const k = trustKey(directory, platform);
   if (trustedCache.has(k) || records.legacy.has(k) || sessionRun.has(k)) return true;
-  const mainKey = managedWorktreeInternal.get(k);
-  return !!mainKey && (trustedCache.has(mainKey) || records.legacy.has(mainKey) || sessionRun.has(mainKey));
+  const isMainTrusted = (mk) => !!mk && (trustedCache.has(mk) || records.legacy.has(mk) || sessionRun.has(mk));
+  if (isMainTrusted(managedWorktreeInternal.get(k))) return true;
+  // r333: 支持已登记受管 Worktree 及其严格子目录（按 pathMod.dirname 逐级上溯，防同前缀 wt-1 误中 wt-10）
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  let cur = directory;
+  for (;;) {
+    const parent = pathMod.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+    if (isMainTrusted(managedWorktreeInternal.get(trustKey(cur, platform)))) return true;
+  }
+  return false;
 }
 
 /**

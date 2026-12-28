@@ -1,6 +1,7 @@
 // 会话路由核心逻辑(纯函数,零 React/store 依赖) —— 串扰家族 bug 的聚集地,抽出可测。
 // 历史回归至少 5 轮:per-pane 泄漏(v0.2.9)、I4 标题串扰、U1/U4 模型残留、
 // v0.2.129 draft 串扰、v0.2.131 draftId 漏点回归。改这里必须跑 npm run test:routing。
+import { sanitizeCustomModels } from './effortCaps.js';
 
 /**
  * init 事件是否应该把 session_id 绑定到当前选中的 draft。
@@ -123,7 +124,7 @@ export function gateHistModel(msg, providerEpoch = 0, officialAnthropic = false)
  */
 export function makeProviderModelGuard({ availableModels, customModels, officialAnthropic }) {
   const avail = Array.isArray(availableModels) ? availableModels : [];
-  const custom = Array.isArray(customModels) ? customModels : [];
+  const custom = sanitizeCustomModels(customModels);
   if (avail.length === 0 && custom.length === 0) return () => true;
   const ok = new Set([
     ...avail.map((m) => bareModel(m?.id)),
@@ -178,13 +179,13 @@ export function resolveSelectorModel(s, permKey) {
   return (base && ctx1m && !/\[1m\]/i.test(base)) ? `${base}[1m]` : base;
 }
 
-const bareModel = (m) => String(m || '').replace(/\[1m\]/i, '');
+const bareModel = (m) => (typeof m === 'string' ? m.replace(/\[1m\]/i, '') : '');
 // 官方 Anthropic 下的兜底豁免判据。**故意比服务端 model-resolver.js 的 isClaudeModel
 // 更严**:那个是 /claude/i 子串匹配(用于"这个 id 是不是外来残留"的宽松体检),这个是前缀
 // 锚定(用于"要不要跳过白名单直接放行"的授权判定)。宽松判据用在授权位会把
 // `anthropic.claude-v2` 这类也放行。两者门控条件也不同(那个按 provider==='Anthropic',
 // 这个按 currentProvider.providerHint),改任一处前先确认另一处的用途。
-const isClaudeId = (m) => /^claude-[a-z0-9.-]+(\[1m\])?$/i.test(String(m || ''));
+const isClaudeId = (m) => typeof m === 'string' && /^claude-[a-z0-9.-]+(\[1m\])?$/i.test(m);
 
 /**
  * 发送模型解析(#8/BK-0):pin → 历史 → 全局默认,且做"属于当前 provider 才用"校验。
@@ -198,7 +199,7 @@ const isClaudeId = (m) => /^claude-[a-z0-9.-]+(\[1m\])?$/i.test(String(m || ''))
  */
 export function resolveSendModel({ pin, hist, globalModel, availableModels, customModels, officialAnthropic }) {
   const avail = Array.isArray(availableModels) ? availableModels : [];
-  const custom = Array.isArray(customModels) ? customModels : [];
+  const custom = sanitizeCustomModels(customModels);
   if (avail.length === 0 && custom.length === 0) {
     return pin || hist || globalModel;
   }

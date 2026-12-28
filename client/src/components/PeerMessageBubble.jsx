@@ -38,7 +38,7 @@ export const PeerMessageBubble = React.memo(function PeerMessageBubble({ message
     <>
       <span data-testid="peer-message-from" className="truncate min-w-0">{peerRowLabel(message)}</span>
       {via === 'auto' && (
-        <span data-testid="peer-message-auto" className="shrink-0 px-1.5 py-0.5 rounded bg-accent/12 text-accent text-[10px]">自动处理</span>
+        <span data-testid="peer-message-auto" className="shrink-0 px-1.5 py-0.5 rounded bg-accent/12 text-accent text-[0.75rem]">自动处理</span>
       )}
     </>
   );

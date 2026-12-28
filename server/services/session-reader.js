@@ -319,6 +319,32 @@ export function isInternalWorktreePath(realPath, listedPaths) {
   return false;
 }
 
+const MANAGED_WT_PATH_RE = /[\\/][^\\/]+-worktrees[\\/]/i;
+const CLAUDE_WT_PATH_RE = /[\\/]\.claude[\\/]worktrees[\\/]/i;
+
+/**
+ * r333: 零 git 派生计算单条会话记录的 Worktree 标识与分支名：
+ * - 命中 `-worktrees/` 或 `/.claude/worktrees/` 判为 isWorktree: true；
+ * - 优先取会话记录里的 gitBranch；
+ * - 仅对托管 `-worktrees/<name>` 路径无记录分支时按末段回退 `gui/<末段>`，绝不对 `.claude/worktrees/` 或普通外部路径臆测。
+ */
+export function deriveSessionWorktreeMeta(sessionCwd, recordedGitBranch) {
+  const p = String(sessionCwd ?? '');
+  if (!p) return { isWorktree: false, worktreeBranch: null };
+  const isManaged = MANAGED_WT_PATH_RE.test(p);
+  const isWorktree = isManaged || CLAUDE_WT_PATH_RE.test(p);
+  if (!isWorktree) return { isWorktree: false, worktreeBranch: null };
+  const recorded = typeof recordedGitBranch === 'string' && recordedGitBranch.trim() ? recordedGitBranch.trim() : null;
+  if (recorded) return { isWorktree: true, worktreeBranch: recorded };
+  if (isManaged) {
+    const cleaned = p.replace(/[/\\]+$/, '');
+    const segs = cleaned.split(/[/\\]/).filter(Boolean);
+    const leaf = segs[segs.length - 1];
+    if (leaf) return { isWorktree: true, worktreeBranch: `gui/${leaf}` };
+  }
+  return { isWorktree: true, worktreeBranch: null };
+}
+
 // readSidecarCwd(读 .cgui-meta.json 登记的 cwd)r243 起挪到 safe-path.js,与门禁核对登记的上级共用。
 
 /**
@@ -1071,6 +1097,8 @@ export function deriveProfile(art, st) {
     cwd10: cwdFromHead(head.slice(0, 10)),
     headAssistantModel: head.find((r) => r.type === 'assistant')?.message?.model || null,
     tailAssistantModel: [...tail].reverse().find((r) => r.type === 'assistant' && r.message?.model && !/^</.test(r.message.model))?.message?.model || null,
+    headGitBranch: head.find((r) => typeof r?.gitBranch === 'string' && r.gitBranch.trim())?.gitBranch.trim() || null,
+    tailGitBranch: [...tail].reverse().find((r) => typeof r?.gitBranch === 'string' && r.gitBranch.trim())?.gitBranch.trim() || null,
     lastTs: tail[tail.length - 1]?.timestamp || null,
     // ── 子代理字段(head5 / tail5)──
     agent: {
@@ -1122,6 +1150,7 @@ export function applyIncremental(prev, art, st) {
     aiTitle: art.titles.aiTitle,
     // tail 派生字段全部重算(回读窗口自足,不需要旧尾行)
     tailAssistantModel: [...tail].reverse().find((r) => r.type === 'assistant' && r.message?.model && !/^</.test(r.message.model))?.message?.model || null,
+    tailGitBranch: [...tail].reverse().find((r) => typeof r?.gitBranch === 'string' && r.gitBranch.trim())?.gitBranch.trim() || null,
     lastTs: tail[tail.length - 1]?.timestamp || null,
     agent: {
       ...prev.agent,
@@ -1344,6 +1373,9 @@ export async function listSessions(projectHash) {
         fallbackPrompt: isContinuation ? (prof.continuationPrompt200 ?? null) : null,
       });
 
+      const effectiveCwd = realCwd || sidecarCwd || decodeProjectHash(projectHash);
+      const wtMeta = deriveSessionWorktreeMeta(effectiveCwd, prof.tailGitBranch || prof.headGitBranch || null);
+
       sessions.push({
         sessionId,
         projectHash,
@@ -1365,6 +1397,8 @@ export async function listSessions(projectHash) {
         subagents: subagents.length > 0 ? subagents : undefined,
         archived,
         isAutomation,
+        isWorktree: wtMeta.isWorktree,
+        worktreeBranch: wtMeta.worktreeBranch,
       });
     } catch {
       // skip unreadable files

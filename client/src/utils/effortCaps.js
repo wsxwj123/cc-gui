@@ -8,6 +8,15 @@ import { useEffect, useRef } from 'react';
 // ChatInput EFFORT_LEVELS 四处必须同一集合(单测钉住),漂了就会出现"算得出、传不过去"。
 export const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
 
+export const EFFORT_LEVELS = [
+  { id: '',       label: '默认', desc: '让 CLI 自己决定' },
+  { id: 'low',    label: '低',   desc: '快速、便宜' },
+  { id: 'medium', label: '中',   desc: '平衡' },
+  { id: 'high',   label: '高',   desc: '深思' },
+  { id: 'xhigh',  label: '极高', desc: '复杂推理' },
+  { id: 'max',    label: '极限', desc: '最大努力' },
+];
+
 // r26-F6:per-model 力度记忆键带 provider 段 —— 旧键 `cgui-effort-<modelId>` 不带
 // provider,同模型 id 在不同 provider 下力度记忆互相串。provider 取
 // currentProvider.providerHint(与 sessionStore lastProviderBySession 同口径)。
@@ -23,10 +32,116 @@ export function effortMemoryKey(providerHint, modelId) {
 // "是否用户声明"一律用它,与 server/utils/model-capabilities.js 的同名导出同口径。
 export const isCatalogSource = (s) => s === 'catalog' || s === 'table-variant';
 
+export const VALID_EFFORT_VALUES = new Set(['', ...EFFORT_ORDER]);
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isDangerousObjectKey(key) {
+  return typeof key !== 'string' || !key || DANGEROUS_KEYS.has(key);
+}
+
+export function sanitizeGlobalEffort(val) {
+  return (typeof val === 'string' && VALID_EFFORT_VALUES.has(val)) ? val : '';
+}
+
+export function readGlobalEffort(storage = typeof localStorage !== 'undefined' ? localStorage : null, key = 'cgui-effort') {
+  if (!storage || typeof storage.getItem !== 'function') return '';
+  let raw = null;
+  try { raw = storage.getItem(key); } catch { return ''; }
+  if (raw == null) return '';
+  if (VALID_EFFORT_VALUES.has(raw)) return raw;
+  try { storage.setItem?.(key, ''); } catch {}
+  return '';
+}
+
+// 强校验 cgui-effort-by-session：仅接受 plain object，过滤原型链污染键，仅保留合法档位值，返回无原型安全字典。
+export function sanitizeEffortBySession(raw) {
+  const out = Object.create(null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (isDangerousObjectKey(k)) continue;
+    if (typeof v !== 'string' || !VALID_EFFORT_VALUES.has(v)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+export function readEffortBySession(storage = typeof localStorage !== 'undefined' ? localStorage : null, key = 'cgui-effort-by-session') {
+  const empty = Object.create(null);
+  if (!storage || typeof storage.getItem !== 'function') return empty;
+  let rawText = null;
+  try { rawText = storage.getItem(key); } catch { return empty; }
+  if (rawText == null) return empty;
+  let parsed;
+  try { parsed = JSON.parse(rawText); } catch {
+    try { storage.setItem?.(key, '{}'); } catch {}
+    return empty;
+  }
+  const clean = sanitizeEffortBySession(parsed);
+  const isPlainObj = !!parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    && (Object.getPrototypeOf(parsed) === Object.prototype || Object.getPrototypeOf(parsed) === null);
+  const needsHeal = !isPlainObj || Object.keys(parsed).length !== Object.keys(clean).length
+    || Object.keys(clean).some((k) => parsed[k] !== clean[k]);
+  if (needsHeal) {
+    try { storage.setItem?.(key, JSON.stringify(clean)); } catch {}
+  }
+  return clean;
+}
+
+export function readOwnEffort(map, sessionKey, fallbackEffort = '') {
+  const safeFallback = sanitizeGlobalEffort(fallbackEffort);
+  if (!sessionKey || isDangerousObjectKey(sessionKey)) return safeFallback;
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return safeFallback;
+  if (Object.prototype.hasOwnProperty.call(map, sessionKey)) {
+    const val = map[sessionKey];
+    if (typeof val === 'string' && VALID_EFFORT_VALUES.has(val)) return val;
+  }
+  return safeFallback;
+}
+
+// 强校验 cgui-custom-models：仅保留非空字符串并去重。
+export function sanitizeCustomModels(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const v = item.trim();
+    if (!v || seen.has(v)) continue;
+    seen.add(v);
+    out.push(v);
+  }
+  return out;
+}
+
+export function readCustomModels(storage = typeof localStorage !== 'undefined' ? localStorage : null, key = 'cgui-custom-models') {
+  if (!storage || typeof storage.getItem !== 'function') return [];
+  let rawText = null;
+  try { rawText = storage.getItem(key); } catch { return []; }
+  if (rawText == null) return [];
+  let parsed;
+  try { parsed = JSON.parse(rawText); } catch {
+    try { storage.setItem?.(key, '[]'); } catch {}
+    return [];
+  }
+  const clean = sanitizeCustomModels(parsed);
+  const needsHeal = !Array.isArray(parsed) || parsed.length !== clean.length
+    || clean.some((v, i) => parsed[i] !== v);
+  if (needsHeal) {
+    try { storage.setItem?.(key, JSON.stringify(clean)); } catch {}
+  }
+  return clean;
+}
+
 // 当前模型的能力。查询剥 [1m] 后缀(1M 变体与本体同能力)。
 export function effortCapsFor(modelMeta, modelId) {
   const bare = String(modelId || '').replace(/\[1m\]/i, '');
-  const entry = modelMeta && typeof modelMeta === 'object' ? modelMeta[bare] : null;
+  const entry = (modelMeta && typeof modelMeta === 'object' && !Array.isArray(modelMeta)
+    && bare && !isDangerousObjectKey(bare)
+    && Object.prototype.hasOwnProperty.call(modelMeta, bare))
+    ? modelMeta[bare]
+    : null;
   return {
     reasoning: entry?.reasoning === false ? false : true,
     efforts: Array.isArray(entry?.efforts) && entry.efforts.length ? entry.efforts : null,
@@ -37,33 +152,40 @@ export function effortCapsFor(modelMeta, modelId) {
 // 下拉里如实说明档位取自哪个 id;精确命中/家族正则/无声明一律返回 ''(不显示)。
 export function effortSourceNote(modelMeta, modelId) {
   const bare = String(modelId || '').replace(/\[1m\]/i, '');
-  const entry = modelMeta && typeof modelMeta === 'object' ? modelMeta[bare] : null;
+  const entry = (modelMeta && typeof modelMeta === 'object' && !Array.isArray(modelMeta)
+    && bare && !isDangerousObjectKey(bare)
+    && Object.prototype.hasOwnProperty.call(modelMeta, bare))
+    ? modelMeta[bare]
+    : null;
   if (entry?.source !== 'table-variant' || !entry?.viaId) return '';
   // 文案不提"表":用户面前没有"表"这个指代物,只需知道档位取自哪个 id、以及为什么。
   return `档位按 ${entry.viaId} 判定(未收录 ${bare} 的实测档位)`;
 }
 
 // 某档在该模型下是否可用。''(默认档=不传 --effort)在支持思考时恒可用;
-// reasoning:false 时任何非空档都不可用(锁 off)。
+// reasoning:false 时任何非空档都不可用(锁 off);非法档位值一律返回 false。
 export function effortAllowed(caps, effortId) {
+  if (typeof effortId !== 'string' || !VALID_EFFORT_VALUES.has(effortId)) return false;
   if (!effortId) return caps.reasoning !== false;
   if (caps.reasoning === false) return false;
   return !caps.efforts || caps.efforts.includes(effortId);
 }
 
 // 切模型时的档位解算:锁思考 → 清档;该模型的记忆档合法 → 优先;当前档合法 → 保留;
-// 否则回落该模型最高可用档(无 efforts 声明时不会走到 fallback——任何档都合法)。
+// 否则回落该模型最高可用档(无 efforts 声明时仅合法档位保留,非法脏值回落最高可用档)。
 export function resolveEffortOnModelChange(caps, current, remembered) {
+  const cur = typeof current === 'string' ? current : '';
   if (caps.reasoning === false) {
-    return { effort: '', changed: !!current, reason: 'locked' };
+    return { effort: '', changed: !!cur, reason: 'locked' };
   }
-  if (remembered != null && remembered !== current && effortAllowed(caps, remembered)) {
+  if (typeof remembered === 'string' && VALID_EFFORT_VALUES.has(remembered)
+    && remembered !== cur && effortAllowed(caps, remembered)) {
     return { effort: remembered, changed: true, reason: 'remembered' };
   }
-  if (effortAllowed(caps, current || '')) {
-    return { effort: current || '', changed: false, reason: 'kept' };
+  if (effortAllowed(caps, cur)) {
+    return { effort: cur, changed: false, reason: 'kept' };
   }
-  const supported = caps.efforts || EFFORT_ORDER;
+  const supported = (caps.efforts || EFFORT_ORDER).filter((e) => VALID_EFFORT_VALUES.has(e) && e);
   const highest = [...EFFORT_ORDER].reverse().find((e) => supported.includes(e)) || '';
   return { effort: highest, changed: true, reason: 'fallback' };
 }
@@ -90,6 +212,7 @@ export function useEffortFallback({ permKey, bareModelId, meta, effort, memoryKe
     if (!modelChanged && effortAllowed(caps, effort || '')) return;
     let remembered = null;
     if (modelChanged && memoryKey) { try { remembered = localStorage.getItem(memoryKey); } catch {} }
+    if (remembered != null && !VALID_EFFORT_VALUES.has(remembered)) remembered = null;
     const r = resolveEffortOnModelChange(caps, effort, remembered);
     if (!r.changed) return;
     setEffort(r.effort);

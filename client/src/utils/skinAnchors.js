@@ -17,11 +17,12 @@ export const SKIN_ANCHORS = [
   { id: 'search-hit', desc: '全局搜索结果行(侧栏搜索结果列表里的命中项,原生 button)' },
   { id: 'panel-dock', desc: '左侧快捷面板与收起态 44px 全工具轨（功能面板入口）' },
   { id: 'artifact-dock', desc: '代码/预览停靠面板根' },
-  { id: 'artifacts-drawer', desc: '会话制品（Artifacts）抽屉根' },
+  { id: 'artifacts-drawer', desc: '会话产物（Artifacts）抽屉根' },
   // ── 项目/会话列表 ──
   { id: 'project-row', desc: '工作区行(工作区页)' },
   { id: 'session-row', desc: '会话行' },
-  { id: 'session-active-dot', desc: '选中会话行右侧品牌圆点标记' },
+  // r325 备案：session-active-dot（选中会话行右侧品牌圆点标记）随旗舰 1× 重构退役彻底移除，
+  // 状态圆点仅用于真正「未读完成 / 待确认 / 运行中」状态并统一归位会话名左侧固定槽位。
   { id: 'session-actions', desc: '会话行 hover 操作组' },
   // r13-①备案:drill-back(会话页「返回项目列表」行)随钻入两页退役而删除。
   // T2 皮肤若引用 [data-cgui="drill-back"] 只是选择器落空,不炸。
@@ -38,7 +39,7 @@ export const SKIN_ANCHORS = [
   { id: 'attach-btn', desc: '附件按钮' },
   { id: 'aside-btn', desc: '旁问按钮' },
   { id: 'mode-selector', desc: '权限模式选择器' },
-  { id: 'effort-selector', desc: '思考力度选择器' },
+  { id: 'effort-selector', desc: '思考强度行（复合模型轻菜单内）' },
   { id: 'model-selector', desc: '模型选择器' },
   { id: 'provider-selector', desc: 'Provider 切换器' },
   // ── 会话头/徽章 ──
