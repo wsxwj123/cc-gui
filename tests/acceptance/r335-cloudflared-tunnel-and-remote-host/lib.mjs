@@ -120,7 +120,55 @@ export function rmDirSafe(dir) {
   } catch { /* 忽略清理竞态 */ }
 }
 
-function maybeCreateSandboxProfile(runDir) {
+function escapeSbString(s) {
+  return String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function shellSingleQuote(s) {
+  return `'${String(s).replace(/'/g, "'\\''")}'`;
+}
+
+function collectCloudflaredDenyPaths() {
+  const candidates = new Set([
+    '/opt/homebrew/bin/cloudflared',
+    '/usr/local/bin/cloudflared',
+    '/usr/bin/cloudflared',
+    '/bin/cloudflared',
+    '/opt/local/bin/cloudflared',
+  ]);
+  for (const dir of String(process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+    candidates.add(path.join(dir, 'cloudflared'));
+  }
+  const bundledRoot = path.join(WORKTREE, 'vendor', 'bundled-runtime');
+  if (fs.existsSync(bundledRoot)) {
+    const stack = [bundledRoot];
+    while (stack.length) {
+      const cur = stack.pop();
+      let entries = [];
+      try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { continue; }
+      for (const ent of entries) {
+        const full = path.join(cur, ent.name);
+        if (ent.isDirectory()) {
+          stack.push(full);
+        } else if (ent.name === 'cloudflared') {
+          candidates.add(full);
+        }
+      }
+    }
+  }
+  const resolved = new Set();
+  for (const p of candidates) {
+    if (!p || !path.isAbsolute(p)) continue;
+    resolved.add(p);
+    try {
+      const real = fs.realpathSync(p);
+      if (real && path.isAbsolute(real)) resolved.add(real);
+    } catch { /* 路径不存在时仍保留原字面路径 */ }
+  }
+  return [...resolved];
+}
+
+function maybeCreateSandboxProfile(runDir, { omitCloudflared = false } = {}) {
   if (process.platform !== 'darwin') return null;
   try {
     execFileSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], { stdio: 'ignore' });
@@ -131,15 +179,27 @@ function maybeCreateSandboxProfile(runDir) {
   for (const p of PROTECTED_PORTS) {
     lines.push(`(deny network-outbound (remote ip "*:${p}"))`);
   }
-  const file = path.join(runDir, 'deny-protected-ports.sb');
+  if (omitCloudflared) {
+    for (const p of collectCloudflaredDenyPaths()) {
+      lines.push(`(deny file-read* process-exec (literal "${escapeSbString(p)}"))`);
+    }
+  }
+  const file = path.join(runDir, omitCloudflared ? 'deny-protected-ports-nocf.sb' : 'deny-protected-ports.sb');
   fs.writeFileSync(file, `${lines.join('\n')}\n`);
   return file;
 }
 
-function writeExecShim(destPath, scriptPath) {
-  const escNode = process.execPath.replace(/'/g, "'\\''");
-  const escScript = scriptPath.replace(/'/g, "'\\''");
-  fs.writeFileSync(destPath, `#!/bin/sh\nexec '${escNode}' '${escScript}' "$@"\n`, { mode: 0o755 });
+function writeExecShim(destPath, scriptPath, shimEnv = {}) {
+  const lines = ['#!/bin/sh'];
+  for (const [k, v] of Object.entries(shimEnv || {})) {
+    if (v === undefined || v === null || v === '') continue;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
+      throw new Error(`非法 shim 环境变量名: ${k}`);
+    }
+    lines.push(`export ${k}=${shellSingleQuote(v)}`);
+  }
+  lines.push(`exec ${shellSingleQuote(process.execPath)} ${shellSingleQuote(scriptPath)} "$@"`);
+  fs.writeFileSync(destPath, `${lines.join('\n')}\n`, { mode: 0o755 });
   fs.chmodSync(destPath, 0o755);
 }
 
@@ -215,11 +275,26 @@ export async function startIsolatedServer({
     fs.writeFileSync(permFlag, `${new Date().toISOString()}\n`);
   }
 
+  // 在 shim 脚本内部自导出控制文件路径，完全不依赖被测服务向子进程透传自定义环境变量
+  const cfShimEnv = {
+    R335_FAKE_CF_STATE: cfStatePath,
+    R335_FAKE_CF_CALLS: cfCallsPath,
+    R335_FAKE_CF_PIDS: cfPidsPath,
+    ...(process.env.R335_PIDFILE ? { R335_PIDFILE: process.env.R335_PIDFILE } : {}),
+  };
+  const sshShimEnv = {
+    R335_FAKE_SSH_STATE: sshStatePath,
+    R335_FAKE_SSH_CALLS: sshCallsPath,
+    R335_FAKE_SSH_PIDS: sshPidsPath,
+    R335_FAKE_REMOTE_ROOT: fakeRemoteRoot,
+    ...(process.env.R335_PIDFILE ? { R335_PIDFILE: process.env.R335_PIDFILE } : {}),
+  };
+
   if (enableFakeCloudflared && !omitCloudflared) {
-    writeExecShim(path.join(fakebin, 'cloudflared'), FAKE_CF_SCRIPT);
+    writeExecShim(path.join(fakebin, 'cloudflared'), FAKE_CF_SCRIPT, cfShimEnv);
   }
   if (enableFakeSsh && !omitSsh) {
-    writeExecShim(path.join(fakebin, 'ssh'), FAKE_SSH_SCRIPT);
+    writeExecShim(path.join(fakebin, 'ssh'), FAKE_SSH_SCRIPT, sshShimEnv);
   }
 
   const port = await findFreePort(host === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1');
@@ -244,10 +319,10 @@ export async function startIsolatedServer({
     ]);
     // 仍把未被 omit 的假二进制放进来
     if (!omitCloudflared && enableFakeCloudflared) {
-      writeExecShim(path.join(cleanDir, 'cloudflared'), FAKE_CF_SCRIPT);
+      writeExecShim(path.join(cleanDir, 'cloudflared'), FAKE_CF_SCRIPT, cfShimEnv);
     }
     if (!omitSsh && enableFakeSsh) {
-      writeExecShim(path.join(cleanDir, 'ssh'), FAKE_SSH_SCRIPT);
+      writeExecShim(path.join(cleanDir, 'ssh'), FAKE_SSH_SCRIPT, sshShimEnv);
     }
     effectivePath = cleanDir;
   }
@@ -272,18 +347,10 @@ export async function startIsolatedServer({
     DISABLE_AUTOUPDATER: '1',
     NO_PROXY: '127.0.0.1,localhost,::1',
     no_proxy: '127.0.0.1,localhost,::1',
-    R335_FAKE_CF_STATE: cfStatePath,
-    R335_FAKE_CF_CALLS: cfCallsPath,
-    R335_FAKE_CF_PIDS: cfPidsPath,
-    R335_FAKE_SSH_STATE: sshStatePath,
-    R335_FAKE_SSH_CALLS: sshCallsPath,
-    R335_FAKE_SSH_PIDS: sshPidsPath,
-    R335_FAKE_REMOTE_ROOT: fakeRemoteRoot,
-    ...(process.env.R335_PIDFILE ? { R335_PIDFILE: process.env.R335_PIDFILE } : {}),
     ...extraEnv,
   });
 
-  const sbProfile = maybeCreateSandboxProfile(runDir);
+  const sbProfile = maybeCreateSandboxProfile(runDir, { omitCloudflared });
   const cmd = sbProfile ? '/usr/bin/sandbox-exec' : process.execPath;
   const args = sbProfile ? ['-f', sbProfile, process.execPath, SERVER_ENTRY] : [SERVER_ENTRY];
 
@@ -355,6 +422,7 @@ export async function startIsolatedServer({
     baseURL,
     logPath,
     pid: child.pid,
+    sandboxActive: Boolean(sbProfile),
     tunnelConfigPath: path.join(home, '.claude-gui', 'tunnel-config.json'),
     remoteHostsPath: path.join(home, '.claude-gui', 'remote-hosts.json'),
     networkConfigPath: path.join(home, '.claude-gui', 'network.json'),
