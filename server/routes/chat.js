@@ -52,7 +52,12 @@ export { evaluateInternalTurnGuard };
 import { broadcast, clients, broadcastSessionFileChange } from '../broadcast.js';
 import { watchNewSessionFile } from '../utils/new-session-file-watch.js';
 import { isLocalReq } from '../services/auth.js';
-import { checkChatScopeBody, clampStandardPermissionMode } from '../services/local-only-gate.js';
+import {
+  checkActiveSlotStandardScope,
+  checkChatScopeBody,
+  clampStandardPermissionMode,
+  resolveExitPlanApprovedMode,
+} from '../services/local-only-gate.js';
 import { SERVER_EPOCH } from '../utils/server-epoch.js';
 import { recordDraftSessionBinding } from '../services/draft-session-bindings.js';
 import { cliSupportsSnapshotFlag, snapshotFlagOn, primeHelpCache } from '../utils/prompt-cache-env.js';
@@ -2803,11 +2808,25 @@ export function makeCanUseTool(slot) {
       }
       const r = await ask();
       if (r.decision === 'allow') {
-        // 批准计划 → 切到执行档(写仍弹窗)。SDK 模式切换由前端额外 POST /chat/permission-mode
-        // 完成;这里同步更新 guiMode / permissionMode / effectiveMode 供本回合后续 canUseTool 判定。
-        slot.guiMode = 'acceptEdits';
-        slot.permissionMode = 'acceptEdits';
-        slot.effectiveMode = 'acceptEdits';
+        // 批准计划 → 默认切到执行档(写仍弹窗)；若经公网动态托管 standard / readonly-approve 审批，
+        // 强制钳制为 'default' 并同步回传会话级 setMode:'default' 与 SDK setPermissionMode('default')，杜绝隐式升权至 acceptEdits。
+        const nextMode = resolveExitPlanApprovedMode(r.clampPlanExitToDefault === true);
+        slot.guiMode = nextMode;
+        slot.permissionMode = nextMode;
+        slot.effectiveMode = nextMode;
+        if (nextMode === 'default') {
+          slot.sdkMode = 'default';
+          if (typeof slot.query?.setPermissionMode === 'function') {
+            try {
+              await withControlTimeout(slot.query.setPermissionMode('default'), REUSE_HOT_SWITCH_TIMEOUT_MS, '计划批准保持默认档');
+            } catch { /* 下方 updatedPermissions 与 preToolUseDecision 提权守卫继续兜底 */ }
+          }
+          return {
+            behavior: 'allow',
+            updatedInput: input,
+            updatedPermissions: [{ type: 'setMode', mode: 'default', destination: 'session' }],
+          };
+        }
         return { behavior: 'allow', updatedInput: input };
       }
       // 切档重裁(resolvePendingForSession)送来的 U5 deny:用户已切出规划,不能再附
@@ -4229,7 +4248,7 @@ async function handleChatPostInner(req, res, contCtx) {
     const st = sessionModeGenerations.get(sessionModeStateKey(sessionId));
     if (!st || st.gen === modeGenAtEntry || !st.confirmedMode) return;
     if (!VALID_PERMISSION_MODES.has(st.confirmedMode)) return;
-    chosenMode = st.confirmedMode;
+    chosenMode = req?.[INTERNAL_TURN] ? st.confirmedMode : clampStandardPermissionMode(req, st.confirmedMode);
     sdkPermMode = sdkModeForGuiMode(chosenMode);
     autoGate.downgraded = null;
     downgradeFields = {};
@@ -4448,6 +4467,11 @@ async function handleChatPostInner(req, res, contCtx) {
               }
               if (receipt.mode !== sdkPermMode) {
                 const requestedForMismatch = chosenMode;
+                // 公网 standard 档下若热切回执拒绝降档并停留在高权限模式，绝不复用该空闲槽，强制中止转冷启
+                if (!req?.[INTERNAL_TURN] && clampStandardPermissionMode(req, receipt.mode) !== receipt.mode) {
+                  abortUnswitchedSlot(s);
+                  return 'stale';
+                }
                 chosenMode = receipt.mode;
                 sdkPermMode = receipt.mode;
                 reuseModeMismatch = { requested: requestedForMismatch, effective: chosenMode };
@@ -7140,12 +7164,16 @@ export async function handleSteerPost(req, res, procs = activeProcesses) {
     if (!request) {
       return res.status(400).json({ ok: false, code: 'invalid-steer-request', error: '并入请求参数无效' });
     }
+    const preHit = findBusySlot(procs, request.sessionId);
+    if (preHit && !checkActiveSlotStandardScope(req, res, preHit.slot)) return;
     const plan = planTurnContent(request.content, () => steerModelFor(req.body, request.sessionId, procs));
     const { content, imageAttachFields } = plan.read ? await readTurnImages(plan.text) : plan;
     if (request.effort && canPrecheckEffortForSteer(procs, request)) {
       const switching = applyEffortForBusySlot(procs, request.sessionId, request.effort);
       if (switching && typeof switching.then === 'function') await switching;
     }
+    const finalHit = findBusySlot(procs, request.sessionId);
+    if (finalHit && !checkActiveSlotStandardScope(req, res, finalHit.slot)) return;
     const result = acceptSteer(procs, { ...request, pushContent: content });
     res.status(result.status).json(result.status === 200 ? { ...result.body, ...imageAttachFields } : result.body);
   } catch {
@@ -7198,6 +7226,8 @@ const queueHandlers = createQueueHandlers({
   },
   // r237-2:排队交付与并入推入前热切思考强度(与 /api/chat/steer 同口径)。
   applyEffort: (sessionId, effort) => applyEffortForBusySlot(activeProcesses, sessionId, effort),
+  // r335:公网 standard 档禁止向高权限活跃会话注入排队/并入消息。
+  beforePushSlot: (req, res, slot) => checkActiveSlotStandardScope(req, res, slot),
 });
 router.post('/chat/queue', (req, res) => {
   if (!checkChatScopeBody(req, res)) return;

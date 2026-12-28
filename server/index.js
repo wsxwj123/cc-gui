@@ -78,6 +78,7 @@ import remoteHostsRoutes from './routes/remote-hosts.js'; // r335 远程主机 S
 import { configureTunnelRuntime, isTunnelActiveOrStarting } from './services/cloudflared-tunnel.js';
 import {
   localOnlyAndScopeGateMiddleware,
+  matchesApiPrefix,
   pathNormalizationMiddleware,
   pruneLoginFailsMap,
 } from './services/local-only-gate.js';
@@ -343,10 +344,9 @@ app.use(['/api/cli-installer', '/api/onboarding'], (_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   next();
 });
-// r335: 确保 /api/tunnel* 与 /api/remote-hosts* 的全部响应均携带 no-store 头（含路径变体规范化命中）。
+// r335: 确保 /api/tunnel* 与 /api/remote-hosts* 的全部响应均携带 no-store 头（双轨 OR 匹配）。
 app.use((req, res, next) => {
-  const np = req.normalizedPath || req.path || '';
-  if (np === '/api/tunnel' || np.startsWith('/api/tunnel/') || np === '/api/remote-hosts' || np.startsWith('/api/remote-hosts/')) {
+  if (matchesApiPrefix(req, '/api/tunnel') || matchesApiPrefix(req, '/api/remote-hosts')) {
     res.setHeader('Cache-Control', 'no-store');
   }
   next();
@@ -438,10 +438,9 @@ app.use(cors((req, cb) => cb(null, {
     return originCb(err);
   },
 })));
-// K3(r156,规则见 services/auth.js 的 checkNoOriginFetchSite):按规范化路径覆盖所有 /api 及路径变体。
+// K3(r156,规则见 services/auth.js 的 checkNoOriginFetchSite):双轨 OR 覆盖所有 /api 及路径变体。
 app.use((req, res, next) => {
-  const np = req.normalizedPath || '';
-  if (np !== '/api' && !np.startsWith('/api/')) return next();
+  if (!matchesApiPrefix(req, '/api')) return next();
   const verdict = checkNoOriginFetchSite(req);
   if (verdict.ok) return next();
   console.warn(`[cors] blocked origin=${logValue(req.headers.origin)} host=${logValue(requestHostname(req))} path=${logValue(req.originalUrl)} sfs=${logValue(req.headers['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(req.headers.host)}`);
@@ -502,12 +501,17 @@ const chatJsonParser = express.json({
 // 第三批第 29 条:POST /api/chat 同样按归一后的路径认(/API/chat、/api/chat/ 也进它的处理函数,原先的精确比较让它们走了 25MB 解析器)。
 app.use((req, res, next) => {
   const np = req.normalizedPath || req.path || '';
-  // r335: /api/tunnel/* 与 /api/remote-hosts/* 使用路由级 16 KiB 严格 JSON 解析器（含 415/413/400 与空体语义）
-  if (np === '/api/tunnel' || np.startsWith('/api/tunnel/') || np === '/api/remote-hosts' || np.startsWith('/api/remote-hosts/')) {
+  const rawP = req.path || '';
+  // r335: /api/tunnel/* 与 /api/remote-hosts/* 使用路由级 16 KiB 严格 JSON 解析器（双轨 OR 匹配）
+  if (matchesApiPrefix(req, '/api/tunnel') || matchesApiPrefix(req, '/api/remote-hosts')) {
     return next();
   }
-  if (req.method === 'POST' && (isChatBodyPath(np) || isQueueBodyPath(np))) return chatJsonParser(req, res, next);
-  return np === '/api/skins/import-dir' ? next() : jsonParser(req, res, next);
+  if (req.method === 'POST' && (isChatBodyPath(np) || isChatBodyPath(rawP) || isQueueBodyPath(np) || isQueueBodyPath(rawP))) {
+    return chatJsonParser(req, res, next);
+  }
+  return (np === '/api/skins/import-dir' && rawP.toLowerCase().replace(/\/+$/, '') === '/api/skins/import-dir')
+    ? next()
+    : jsonParser(req, res, next);
 });
 
 // Password gate for external clients (no-op for 127.0.0.1 / no-password). Must
@@ -534,15 +538,13 @@ app.use((req, res, next) => {
   }
   return next();
 });
-// r335: 按规范化路径执行密码鉴权与集中式 LOCAL_ONLY / 动态托管分级隔离（彻底封堵 //api/*、大小写、相对段绕过）
+// r335: 双轨 OR 执行密码鉴权与集中式 LOCAL_ONLY / 动态托管分级隔离（彻底封堵 //api/*、大小写、相对段及参数内编码斜杠绕过）
 app.use((req, res, next) => {
-  const np = req.normalizedPath || '';
-  if (np !== '/api' && !np.startsWith('/api/')) return next();
+  if (!matchesApiPrefix(req, '/api')) return next();
   return authMiddleware(req, res, next);
 });
 app.use((req, res, next) => {
-  const np = req.normalizedPath || '';
-  if (np !== '/api' && !np.startsWith('/api/')) return next();
+  if (!matchesApiPrefix(req, '/api')) return next();
   return localOnlyAndScopeGateMiddleware(req, res, next);
 });
 
@@ -552,8 +554,7 @@ app.use((req, res, next) => {
 // model list "didn't change, even on refresh". Desktop Chromium revalidated the
 // ETag and dodged it, which is why it only reproduced on the phone.
 app.use((req, res, next) => {
-  const np = req.normalizedPath || req.path || '';
-  if (np !== '/api' && !np.startsWith('/api/')) return next();
+  if (!matchesApiPrefix(req, '/api')) return next();
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
   next();
@@ -1059,14 +1060,15 @@ app.get('/api/slash-commands', async (req, res) => {
 // cors callback's Error. Return a clean 403 (with JSON) instead of letting it
 // fall through to Express's default 500 HTML page.
 app.use((err, req, res, next) => {
-  const np = req.normalizedPath || req.path || '';
-  if (np !== '/api' && !np.startsWith('/api/')) return next(err);
+  if (!matchesApiPrefix(req, '/api')) return next(err);
   if (res.headersSent) return next(err);
+  const np = req.normalizedPath || req.path || '';
+  const rawP = req.path || req.originalUrl || '';
   // r223 第二批第 19 条:排队交付、⚡ 并入与 steer 超过聊天正文上限 → 413 request-too-large(steer 改动前的超限应答)。
-  if (isQueueBodyPath(np) && (err?.type === 'entity.too.large' || err?.status === 413)) {
+  if ((isQueueBodyPath(np) || isQueueBodyPath(rawP)) && (err?.type === 'entity.too.large' || err?.status === 413)) {
     return res.status(413).json({ ok: false, code: 'request-too-large', error: '消息内容过大' });
   }
-  if (np.startsWith('/api/chat/steer')) {
+  if (matchesApiPrefix(req, '/api/chat/steer')) {
     if (err?.type === 'entity.too.large' || err?.status === 413) {
       return res.status(413).json({ ok: false, code: 'request-too-large', error: '消息内容过大' });
     }
@@ -1076,7 +1078,7 @@ app.use((err, req, res, next) => {
   }
   // R13:POST /api/chat 的正文超限/畸形 JSON 也必须回同一套 {ok:false,code,error} 信封
   // (不能落到下面通用的 {error} 兜底)。超限即拒,不启动 CLI。r223 第三批第 29 条:路径判断同选解析器那一处(isChatBodyPath)。
-  if (isChatBodyPath(np)) {
+  if (isChatBodyPath(np) || isChatBodyPath(rawP)) {
     if (err?.type === 'entity.too.large' || err?.status === 413) {
       return res.status(413).json({ ok: false, code: 'CHAT_TOO_LARGE', error: `消息内容过大（上限 ${CHAT_BODY_LIMIT}）` });
     }
@@ -1084,7 +1086,7 @@ app.use((err, req, res, next) => {
       return res.status(400).json({ ok: false, code: 'CHAT_INVALID_INPUT', error: '请求 JSON 格式错误' });
     }
   }
-  if (err?.cguiOriginBlocked && isCliInstallerOrOnboardingPath(np)) {
+  if (err?.cguiOriginBlocked && (isCliInstallerOrOnboardingPath(np) || isCliInstallerOrOnboardingPath(rawP))) {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
   }

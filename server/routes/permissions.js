@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { randomUUID } from 'node:crypto';
 import { broadcast } from '../broadcast.js';
 import { isLocalReq } from '../services/auth.js';
-import { checkPermissionRespondScopeBody } from '../services/local-only-gate.js';
+import { checkPermissionRespondScopeBody, shouldClampPlanExitToDefault } from '../services/local-only-gate.js';
 import { isNarrowConfirmCommand } from '../utils/perm-shared.js';
 import { getAutoDenialSessionGen, normalizeSessionKey } from '../services/auto-denial.js';
 
@@ -470,9 +470,10 @@ router.post('/permissions/respond/:id', async (req, res) => {
   // byUser:标记这个终态来自用户界面(而非停止清卡/上游撤单)。kind 卡的翻译函数据此
   // 区分「明确拒绝」与「未作答」,两者对 MCP 服务器和 CLI 是不同语义。授权卡忽略这两个字段。
   const content = (req.body?.content && typeof req.body.content === 'object') ? req.body.content : undefined;
+  const clampPlanExitToDefault = shouldClampPlanExitToDefault(req);
   pending.delete(id);
   // settle 返回 false = res close 抢先广播过 timeout:不再补播 allow,保持单一终态。
-  if (settle(slot, { decision, reason, updatedInput, always, authorizeDir, content, byUser: true })) {
+  if (settle(slot, { decision, reason, updatedInput, always, authorizeDir, content, byUser: true, clampPlanExitToDefault })) {
     broadcast({ type: 'permission:resolved', id, decision });
   }
   res.json({ ok: true });

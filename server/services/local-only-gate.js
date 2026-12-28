@@ -51,6 +51,28 @@ function matchPrefix(normPath, prefix) {
   return normPath === prefix || normPath.startsWith(`${prefix}/`);
 }
 
+function collapseRawReqPath(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  const qIdx = raw.indexOf('?');
+  const pathOnly = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+  let p = pathOnly.replace(/\/{2,}/g, '/').toLowerCase();
+  if (p.length > 1) p = p.replace(/\/+$/, '') || '/';
+  return p;
+}
+
+/**
+ * 双轨 OR 前缀匹配（纵深防御）：同时检查 `req.normalizedPath` 与折叠多斜杠后的小写 `req.path`，
+ * 任一命中 `prefix`（精确相等或 `${prefix}/` 子路径）即为 true，杜绝任意路径变体绕过 `/api` 前置守卫。
+ */
+export function matchesApiPrefix(req, prefix = '/api') {
+  const pref = String(prefix || '/api').toLowerCase().replace(/\/+$/, '') || '/';
+  const np = typeof req?.normalizedPath === 'string' ? req.normalizedPath : '';
+  if (np && matchPrefix(np, pref)) return true;
+  const rp = collapseRawReqPath(req?.path || req?.originalUrl || '');
+  if (rp && matchPrefix(rp, pref)) return true;
+  return false;
+}
+
 /** 判定 (method, normPath) 是否属于对全部非本机来源硬隔离的绝对 LOCAL_ONLY 端点。 */
 export function isAbsoluteLocalOnlyEndpoint(method, normPath) {
   const m = String(method || 'GET').toUpperCase();
@@ -232,7 +254,65 @@ export function clampStandardPermissionMode(req, mode) {
   return resolveStandardSafePermissionMode(mt.accessProfile, mode);
 }
 
-/** 清理登录失败限速表：先清过期，满额时优先淘汰未锁定/已解锁 IP，保留活跃锁定条目防随机 IP 泛洪挤出。 */
+/** 纯判定：目标活跃会话槽在指定公网策略下是否允许继续注入/执行（standard 档禁高权限槽）。 */
+export function isActiveSlotAllowedUnderScope(accessProfile, slot) {
+  if (accessProfile !== 'standard' || !slot) return true;
+  for (const m of [slot.guiMode, slot.permissionMode, slot.effectiveMode]) {
+    if (!STANDARD_SAFE_PERMISSION_MODES.has(m)) return false;
+  }
+  return true;
+}
+
+/**
+ * 检查动态托管 standard 档请求是否试图向活跃的高权限会话槽（bypassPermissions/auto/dontAsk/acceptEdits）
+ * 注入消息（steer / queue / promote）。命中直接返回 403 TUNNEL_SCOPE_RESTRICTED 并写审计。
+ */
+export function checkActiveSlotStandardScope(req, res, slot) {
+  if (!isManagedTunnelReq(req) || !slot) return true;
+  const mt = getActiveManagedTunnel();
+  if (!mt) return true;
+  if (mt.accessProfile === 'readonly-approve') {
+    res.setHeader('Cache-Control', 'no-store');
+    recordAuditEvent({ event: 'scope_restricted', source: 'tunnel', req, detail: `${req.method} ${req.normalizedPath || req.originalUrl}` });
+    res.status(403).json({
+      ok: false,
+      code: 'TUNNEL_SCOPE_RESTRICTED',
+      error: '当前公网访问模式（只读观摩 + 审批）不允许向会话发送消息',
+    });
+    return false;
+  }
+  if (!isActiveSlotAllowedUnderScope(mt.accessProfile, slot)) {
+    res.setHeader('Cache-Control', 'no-store');
+    recordAuditEvent({
+      event: 'scope_restricted',
+      source: 'tunnel',
+      req,
+      detail: `禁止在 standard 模式下向高权限活跃会话注入消息 (guiMode=${String(slot.guiMode || '')}, permissionMode=${String(slot.permissionMode || '')})`,
+    });
+    res.status(403).json({
+      ok: false,
+      code: 'TUNNEL_SCOPE_RESTRICTED',
+      error: '当前公网访问模式（standard）禁止向高权限活跃会话注入或继续执行消息',
+    });
+    return false;
+  }
+  return true;
+}
+
+/** 判定当前审批请求是否受动态托管受限策略（standard / readonly-approve）约束，需将 ExitPlanMode 获批后模式钳制为 default。 */
+export function shouldClampPlanExitToDefault(req) {
+  if (!isManagedTunnelReq(req)) return false;
+  const mt = getActiveManagedTunnel();
+  if (!mt) return false;
+  return mt.accessProfile === 'standard' || mt.accessProfile === 'readonly-approve';
+}
+
+/** 纯判定：ExitPlanMode 获批后的目标权限档（受限时钳制 'default'，否则沿用 'acceptEdits'）。 */
+export function resolveExitPlanApprovedMode(clampToDefault) {
+  return clampToDefault === true ? 'default' : 'acceptEdits';
+}
+
+/** 清理登录失败限速表：先清过期，满额时优先淘汰未锁定/已解锁 IP；全锁定则淘汰最快到期条目，防随机 IP 泛洪挤出活跃锁定。 */
 export function pruneLoginFailsMap(map, {
   now = Date.now(),
   maxEntries = 1024,
@@ -249,9 +329,17 @@ export function pruneLoginFailsMap(map, {
     }
   }
   while (map.size >= maxEntries) {
-    const oldestKey = map.keys().next().value;
-    if (oldestKey === undefined) break;
-    map.delete(oldestKey);
+    let earliestKey;
+    let earliestUntil = Infinity;
+    for (const [k, r] of map.entries()) {
+      const u = typeof r?.until === 'number' ? r.until : 0;
+      if (earliestKey === undefined || u < earliestUntil) {
+        earliestUntil = u;
+        earliestKey = k;
+      }
+    }
+    if (earliestKey === undefined) break;
+    map.delete(earliestKey);
   }
 }
 

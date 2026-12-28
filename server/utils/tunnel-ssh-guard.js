@@ -23,10 +23,11 @@ export const MAX_REMOTE_HOSTS = 32;
 // ── 1. 统一请求路径规范化 ────────────────────────────────────────────────────
 
 /**
- * 在执行 LOCAL_ONLY 与公网分级策略匹配前对原始 request-target 执行严格规范化：
+ * 在执行 LOCAL_ONLY 与公网分级策略匹配前对原始 request-target 执行严格规范化（与 Express 路由段边界一致）：
  * 1. 必须以 `/` 开头且不含 `#`（拒 HTTP/1.1 absolute-form、`*` 与 `#` 截断绕过）；
- * 2. 剥离 `?` 查询串后 `decodeURIComponent`（失败/含控制符/含 `\` 一律 400 INVALID_REQUEST_PATH）；
- * 3. 折叠多斜杠 → `path.posix.normalize` 解析 `.`/`..` → 小写 → 非根去尾斜杠。
+ * 2. 剥离 `?` 查询串后按字面 `/` 逐段切分并折叠空段，对每段执行 `decodeURIComponent`（失败/含控制符/含 `\` 一律 400 INVALID_REQUEST_PATH）；
+ * 3. 仅当整段解码后等于 `.` 或 `..` 时执行相对段折叠；单段内编码出的 `/`（如 `%2f`）按参数字面保留为 `%2f`，绝不跨段参与 `..` 折叠，避免参数含 `%2f..%2f` 脱离 `/api` 前缀；
+ * 4. 统一小写、非根去尾斜杠。
  */
 export function normalizeRequestPath(rawTarget) {
   if (typeof rawTarget !== 'string' || !rawTarget.startsWith('/') || rawTarget.includes('#')) {
@@ -34,20 +35,28 @@ export function normalizeRequestPath(rawTarget) {
   }
   const qIdx = rawTarget.indexOf('?');
   const rawPath = qIdx >= 0 ? rawTarget.slice(0, qIdx) : rawTarget;
-  let decoded;
-  try {
-    decoded = decodeURIComponent(rawPath);
-  } catch {
-    return { ok: false, status: 400, code: 'INVALID_REQUEST_PATH', error: '请求路径编码非法' };
+  const rawSegs = rawPath.split('/');
+  const stack = [];
+  for (const seg of rawSegs) {
+    if (!seg) continue; // 折叠连续多斜杠与首尾空段
+    let decoded;
+    try {
+      decoded = decodeURIComponent(seg);
+    } catch {
+      return { ok: false, status: 400, code: 'INVALID_REQUEST_PATH', error: '请求路径编码非法' };
+    }
+    if (CTRL_CHAR_RE.test(decoded) || decoded.includes('\\')) {
+      return { ok: false, status: 400, code: 'INVALID_REQUEST_PATH', error: '请求路径包含非法字符' };
+    }
+    if (decoded === '.') continue;
+    if (decoded === '..') {
+      stack.pop();
+      continue;
+    }
+    // 单段内解码出的 '/' 在 Express 中不构成跨段分隔符，重新规范编码为 '%2f' 保留在段内
+    stack.push(decoded.replace(/\//g, '%2f').toLowerCase());
   }
-  if (CTRL_CHAR_RE.test(decoded) || decoded.includes('\\')) {
-    return { ok: false, status: 400, code: 'INVALID_REQUEST_PATH', error: '请求路径包含非法字符' };
-  }
-  const collapsed = decoded.replace(/\/{2,}/g, '/');
-  let norm = path.posix.normalize(collapsed);
-  if (!norm.startsWith('/')) norm = `/${norm}`;
-  norm = norm.toLowerCase();
-  if (norm.length > 1) norm = norm.replace(/\/+$/, '') || '/';
+  const norm = stack.length ? `/${stack.join('/')}` : '/';
   return { ok: true, normPath: norm, rawPath };
 }
 

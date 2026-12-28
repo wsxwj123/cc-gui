@@ -468,7 +468,8 @@ async function stopManagedTunnelInternal({
 } = {}) {
   if (stoppingPromise) {
     const res = await stoppingPromise;
-    return res;
+    // 若前序 stoppingPromise 来自 failStart 的杀树阶段，等旧子进程彻底退出后仍继续由显式 stop 收敛状态至 stopped
+    if (!res?.fromFailStart) return res;
   }
 
   const prevState = tunnelState;
@@ -732,8 +733,9 @@ export async function startManagedTunnel({
     pendingStartRejector = abortFromEmergency;
 
     const failStart = async (status, code, msg) => {
+      const safeMsg = redactTunnelSecrets(msg, activeSecrets);
       if (gen !== generation) {
-        finish({ ok: false, status, code, error: msg });
+        finish({ ok: false, status, code, error: safeMsg });
         return;
       }
       clearTimers();
@@ -743,14 +745,24 @@ export async function startManagedTunnel({
       notifyLocalStatus();
       const toKill = activeChild;
       activeChild = null;
-      if (toKill) await killChildTreeAsync(toKill);
+      const killRun = (async () => {
+        if (toKill) await killChildTreeAsync(toKill);
+        return { fromFailStart: true };
+      })();
+      const tracked = killRun.finally(() => {
+        if (stoppingPromise === tracked) stoppingPromise = null;
+      });
+      stoppingPromise = tracked;
+      await tracked;
       if (gen === generation) {
         tunnelState = 'error';
-        lastError = redactTunnelSecrets(msg, activeSecrets);
+        lastError = safeMsg;
         activeSecrets = [];
         notifyLocalStatus();
+      } else {
+        activeSecrets = [];
       }
-      finish({ ok: false, status, code, error: redactTunnelSecrets(msg, activeSecrets) });
+      finish({ ok: false, status, code, error: safeMsg });
     };
 
     const promoteToRunning = async (resolvedHost) => {
@@ -881,6 +893,9 @@ export async function startManagedTunnel({
       handleChildError(earlyError);
     } else if (earlyExit) {
       handleChildExit(earlyExit.code, earlyExit.signal);
+    } else if (child.exitCode !== null || child.signalCode !== null) {
+      // 消除首字节触发 fin() 到锁外挂接 exit 监听之间的微任务丢事件窗口
+      handleChildExit(child.exitCode, child.signalCode);
     }
   });
 }

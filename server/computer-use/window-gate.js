@@ -27,7 +27,7 @@ const AUTH_EXEMPT_API_PATHS = new Set(['/api/login', '/api/auth-status', '/api/h
 
 function normalizePathname(pathname) {
   if (typeof pathname !== 'string' || !pathname) return '';
-  let p = pathname.toLowerCase();
+  let p = pathname.replace(/\/{2,}/g, '/').toLowerCase();
   if (p.length > 1 && p.endsWith('/')) p = p.replace(/\/+$/, '') || '/';
   return p;
 }
@@ -88,17 +88,18 @@ export function windowLoginCookieOk(req) {
 
 /**
  * 挂到 express 上(须在所有 /api 路由与静态资源之前)。仅 isTauriHost() 且 isLocalReq(req) 生效。
- * 路径取 req.path:Express 对 /api 挂载大小写不敏感、容尾斜杠,这里用同一口径判定。
+ * 双轨 OR 校验 req.normalizedPath 与折叠多斜杠后的 req.path：任一命中 /api 即受控，且须所有命中的候选路径均属豁免白名单才放行。
  */
 export function installWindowGate(app) {
   app.use((req, res, next) => {
     try {
       if (!isTauriHost() || !isLocalReq(req)) return next();
-      const pathname = (typeof req.normalizedPath === 'string' && req.normalizedPath)
-        ? req.normalizedPath
-        : (typeof req.path === 'string' ? req.path : '');
-      if (!isApiPath(pathname)) return next();
-      if (isAuthExemptPath(pathname)) return next();
+      const candidates = [];
+      if (typeof req.normalizedPath === 'string' && req.normalizedPath) candidates.push(req.normalizedPath);
+      if (typeof req.path === 'string' && req.path) candidates.push(req.path);
+      const apiHits = candidates.filter((p) => isApiPath(p));
+      if (apiHits.length === 0) return next();
+      if (apiHits.every((p) => isAuthExemptPath(p))) return next();
       if (windowCredentialOk(req)) return next();
       if (windowLoginCookieOk(req)) return next();
       return res.status(403).json({

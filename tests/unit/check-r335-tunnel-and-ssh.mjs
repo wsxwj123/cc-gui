@@ -34,22 +34,35 @@ import {
 } from '../../server/utils/tunnel-ssh-guard.js';
 
 import {
+  checkActiveSlotStandardScope,
   checkChatScopeBody,
   clampStandardPermissionMode,
   evaluateManagedTunnelPolicy,
   isAbsoluteLocalOnlyEndpoint,
+  isActiveSlotAllowedUnderScope,
   isReadonlySafeUpdatedInput,
   isRemoteSensitiveHomePath,
+  matchesApiPrefix,
   pruneLoginFailsMap,
+  resolveExitPlanApprovedMode,
   resolveStandardSafePermissionMode,
+  shouldClampPlanExitToDefault,
 } from '../../server/services/local-only-gate.js';
 
 import {
   clearActiveManagedTunnel,
   setActiveManagedTunnel,
+  setPassword,
 } from '../../server/services/auth.js';
 
-import { buildIsolatedCloudflaredEnv } from '../../server/services/cloudflared-tunnel.js';
+import {
+  buildIsolatedCloudflaredEnv,
+  emergencyStopManagedTunnel,
+  saveNamedTunnelConfig,
+  startManagedTunnel,
+  stopManagedTunnel,
+} from '../../server/services/cloudflared-tunnel.js';
+import { createQueueHandlers } from '../../server/routes/chat-queue.js';
 import { listRemoteHosts, resolveRemoteHostForTerminal } from '../../server/services/remote-hosts.js';
 
 import { encodeQrMatrix, generateQrSvg, QR_MAX_BYTES } from '../../client/src/utils/qrSvg.js';
@@ -246,7 +259,13 @@ await test('SSH identityFile 严格两级 lstat 白名单、枚举排除与 Wind
     fs.mkdirSync(path.join(sshDir, 'subdir'));
     fs.writeFileSync(path.join(sshDir, 'subdir', 'nested_key'), 'KEY\n', { mode: 0o600 });
     fs.writeFileSync(path.join(tmpHome, 'outside_key'), 'KEY\n', { mode: 0o600 });
-    fs.symlinkSync(path.join(tmpHome, 'outside_key'), path.join(sshDir, 'sym_key'));
+    let fileSymlinkCreated = false;
+    try {
+      fs.symlinkSync(path.join(tmpHome, 'outside_key'), path.join(sshDir, 'sym_key'));
+      fileSymlinkCreated = true;
+    } catch (err) {
+      if (process.platform !== 'win32' || (err?.code !== 'EPERM' && err?.code !== 'EACCES')) throw err;
+    }
 
     const okRes = validateIdentityFile('~/.ssh/id_ed25519', { home: tmpHome });
     assert.equal(okRes.ok, true);
@@ -266,7 +285,7 @@ await test('SSH identityFile 严格两级 lstat 白名单、枚举排除与 Wind
       '~/.ssh/huge_key',
       '~/.ssh/subdir',
       '~/.ssh/subdir/nested_key',
-      '~/.ssh/sym_key',
+      ...(fileSymlinkCreated ? ['~/.ssh/sym_key'] : []),
       path.join(tmpHome, 'outside_key'),
       '~/.ssh/../outside_key',
       '~/.ssh/id_ed25519:ads',
@@ -903,15 +922,213 @@ await test('R3 收口：subagents/followup 在 standard 档阻断提权与历史
   }
   assert.equal(fails.has('noise-1'), false, '应优先淘汰最老的未锁定条目 noise-1');
 
-  // 当全部条目均处于锁定期内时，兜底淘汰最老锁定条目确保容量受控
+  // 当全部条目均处于锁定期内时，优先淘汰 until 最早到期的条目（非 Map 插入序最老条目）
   const allLocked = new Map();
-  for (let i = 1; i <= 5; i += 1) {
-    allLocked.set(`locked-${i}`, { count: 6, until: now + 60_000, lastFailAt: now - 100 });
-  }
+  allLocked.set('locked-oldest-long', { count: 6, until: now + 90_000, lastFailAt: now - 500 });
+  allLocked.set('locked-soonest', { count: 6, until: now + 10_000, lastFailAt: now - 400 });
+  allLocked.set('locked-mid', { count: 6, until: now + 50_000, lastFailAt: now - 300 });
+  allLocked.set('locked-long-2', { count: 6, until: now + 80_000, lastFailAt: now - 200 });
+  allLocked.set('locked-long-3', { count: 6, until: now + 70_000, lastFailAt: now - 100 });
   pruneLoginFailsMap(allLocked, { now, maxEntries: 5, idleTtlMs: 15 * 60_000 });
   assert.equal(allLocked.size, 4);
-  assert.equal(allLocked.has('locked-1'), false);
-  assert.equal(allLocked.has('locked-5'), true);
+  assert.equal(allLocked.has('locked-soonest'), false, '全锁定满额时应淘汰 until 最早到期的条目');
+  assert.equal(allLocked.has('locked-oldest-long'), true, '插入最老但锁定剩余最长的条目应保留');
+});
+
+await test('R4 收口：逐段路径规范化与双轨 matchesApiPrefix + standard 活跃高权限槽阻断 + ExitPlanMode 钳制 + failStart 脱敏与共享 stoppingPromise', async () => {
+  // 1) 参数段含 %2f..%2f..%2fx 绝不脱离 /api 前缀；合法 .. / %2e%2e 仍正常折叠
+  for (const craft of [
+    '/api/sessions/%2f..%2f..%2f..%2fx',
+    '/api/%2f..%2f..%2fadmin',
+    '/api/Tunnel/%2f..%2f..%2fstatus',
+  ]) {
+    const res = normalizeRequestPath(craft);
+    assert.equal(res.ok, true, `合法参数段应规范化成功: ${craft}`);
+    assert.ok(res.normPath.startsWith('/api/'), `${craft} 规范化后必须保持在 /api/ 前缀内，实际 ${res.normPath}`);
+  }
+  assert.equal(normalizeRequestPath('/api/chat/../tunnel/start').normPath, '/api/tunnel/start');
+  assert.equal(normalizeRequestPath('/api/chat/%2e%2e/tunnel/start').normPath, '/api/tunnel/start');
+  assert.equal(normalizeRequestPath('/%61pi/tunnel/status').normPath, '/api/tunnel/status');
+
+  // 双轨 OR 兜底 matchesApiPrefix
+  assert.equal(matchesApiPrefix({ normalizedPath: '/other', path: '//API/tunnel/status' }, '/api'), true);
+  assert.equal(matchesApiPrefix({ normalizedPath: '/api/tunnel/status', path: '/other' }, '/api'), true);
+  assert.equal(matchesApiPrefix({ normalizedPath: '/api/tunnel/status', path: '/other' }, '/api/tunnel'), true);
+  assert.equal(matchesApiPrefix({ normalizedPath: '/assets/app.js', path: '/assets/app.js' }, '/api'), false);
+
+  // 2) standard 档活跃高权限槽阻断（steer / queue / promote）与 ExitPlanMode 获批钳制 default
+  const stdHost = 'r335-r4-std.trycloudflare.com';
+  const makeTunnelReq = (urlPath, body = {}) => ({
+    method: 'POST',
+    normalizedPath: urlPath,
+    originalUrl: urlPath,
+    path: urlPath,
+    socket: { remoteAddress: '127.0.0.1' },
+    headers: { host: stdHost, 'cf-ray': 'r4-unit', 'cf-connecting-ip': '203.0.113.88' },
+    body,
+  });
+  const makeMockRes = () => {
+    const state = { status: 200, body: null, headers: {} };
+    return {
+      state,
+      headersSent: false,
+      setHeader(k, v) { state.headers[k.toLowerCase()] = v; },
+      status(c) { state.status = c; return this; },
+      json(obj) { state.body = obj; this.headersSent = true; return this; },
+    };
+  };
+
+  setActiveManagedTunnel({
+    hostname: stdHost,
+    mode: 'quick',
+    accessProfile: 'standard',
+    startedAt: Date.now(),
+    expiresAt: Date.now() + 3600_000,
+    durationMinutes: 60,
+    epoch: 'r4-std-epoch',
+  });
+  try {
+    // 活跃高权限槽判定
+    for (const highMode of ['bypassPermissions', 'auto', 'dontAsk', 'acceptEdits']) {
+      assert.equal(isActiveSlotAllowedUnderScope('standard', { guiMode: highMode, permissionMode: 'default' }), false);
+      assert.equal(isActiveSlotAllowedUnderScope('standard', { guiMode: 'default', permissionMode: highMode }), false);
+    }
+    assert.equal(isActiveSlotAllowedUnderScope('standard', { guiMode: 'default', permissionMode: 'default' }), true);
+    assert.equal(isActiveSlotAllowedUnderScope('standard', { guiMode: 'plan', permissionMode: 'plan' }), true);
+
+    // 真实调用 createQueueHandlers 验证 queue 与 promote 命中活跃高权限槽均返 403 TUNNEL_SCOPE_RESTRICTED 且不触及 push/withdraw
+    let pushed = 0;
+    let withdrawn = 0;
+    const highSlot = {
+      sessionId: 'sess-high-r4',
+      idle: false,
+      closing: false,
+      pumpEnded: false,
+      exitCode: null,
+      guiMode: 'bypassPermissions',
+      permissionMode: 'bypassPermissions',
+      input: { push: () => true },
+    };
+    const procs = new Map([['p-high', highSlot]]);
+    const handlers = createQueueHandlers({
+      procs,
+      pushToBusySlot: () => { pushed += 1; return { status: 200, body: { ok: true, pid: 'p-high' } }; },
+      ledger: {
+        withdrawUuids: async () => { withdrawn += 1; return { cancelled: ['11111111-1111-4111-8111-111111111111'] }; },
+        isMessageWithdrawn: () => false,
+        handoffStateOf: () => ({ known: false }),
+        handoffVerdictOf: () => null,
+        pendingHandoffs: () => [],
+      },
+      liveRegistration: async () => 'none',
+      sessionFileOf: async () => '',
+      scanQueueEvidence: async () => ({ exists: false, processed: new Set(), cancelled: new Set() }),
+      beforePushSlot: (req, res, slot) => checkActiveSlotStandardScope(req, res, slot),
+    });
+
+    const qRes = makeMockRes();
+    await handlers.queue(makeTunnelReq('/api/chat/queue', {
+      sessionId: 'sess-high-r4',
+      uuid: '11111111-1111-4111-8111-111111111111',
+      content: 'inject into high-priv slot',
+    }), qRes);
+    assert.equal(qRes.state.status, 403, 'standard 档 /api/chat/queue 命中活跃高权限槽须返 403');
+    assert.equal(qRes.state.body?.code, 'TUNNEL_SCOPE_RESTRICTED');
+
+    const pRes = makeMockRes();
+    await handlers.promote(makeTunnelReq('/api/chat/queue/promote', {
+      sessionId: 'sess-high-r4',
+      uuid: '11111111-1111-4111-8111-111111111111',
+      newUuid: '22222222-2222-4222-8222-222222222222',
+      content: 'promote into high-priv slot',
+    }), pRes);
+    assert.equal(pRes.state.status, 403, 'standard 档 /api/chat/queue/promote 命中活跃高权限槽须返 403');
+    assert.equal(pRes.state.body?.code, 'TUNNEL_SCOPE_RESTRICTED');
+    assert.equal(pushed, 0, '被拦截时绝不得调用 pushToBusySlot');
+    assert.equal(withdrawn, 0, 'promote 被前置拦截时不得撤回原队列消息');
+
+    // steer 活跃高权限槽检查
+    const sRes = makeMockRes();
+    assert.equal(checkActiveSlotStandardScope(makeTunnelReq('/api/chat/steer', {}), sRes, highSlot), false);
+    assert.equal(sRes.state.status, 403);
+    assert.equal(sRes.state.body?.code, 'TUNNEL_SCOPE_RESTRICTED');
+
+    // ExitPlanMode 在 standard 档下应钳制为 default
+    assert.equal(shouldClampPlanExitToDefault(makeTunnelReq('/api/permissions/respond/id-1', {})), true);
+    assert.equal(resolveExitPlanApprovedMode(true), 'default');
+    assert.equal(resolveExitPlanApprovedMode(false), 'acceptEdits');
+
+    // 切换 readonly-approve 同样钳制为 default
+    setActiveManagedTunnel({
+      hostname: stdHost,
+      mode: 'quick',
+      accessProfile: 'readonly-approve',
+      startedAt: Date.now(),
+      expiresAt: Date.now() + 3600_000,
+      durationMinutes: 60,
+      epoch: 'r4-ro-epoch',
+    });
+    assert.equal(shouldClampPlanExitToDefault(makeTunnelReq('/api/permissions/respond/id-1', {})), true);
+
+    // 切换 lan-parity 或本机不钳制
+    setActiveManagedTunnel({
+      hostname: stdHost,
+      mode: 'quick',
+      accessProfile: 'lan-parity',
+      startedAt: Date.now(),
+      expiresAt: Date.now() + 3600_000,
+      durationMinutes: 60,
+      epoch: 'r4-lan-epoch',
+    });
+    assert.equal(shouldClampPlanExitToDefault(makeTunnelReq('/api/permissions/respond/id-1', {})), false);
+  } finally {
+    clearActiveManagedTunnel();
+  }
+
+  // 3) failStart 脱敏顺序（绝不泄露 Named Token）与并发 stop 等待共享 stoppingPromise
+  if (process.platform !== 'win32') {
+    const savedHome = process.env.HOME;
+    const savedProfile = process.env.USERPROFILE;
+    const savedPath = process.env.PATH;
+    const tmpCfHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r335-r4-cf-'));
+    try {
+      const fakeBinDir = path.join(tmpCfHome, 'bin');
+      fs.mkdirSync(fakeBinDir, { recursive: true });
+      const SECRET_TOK = 'eyJhIjoiUjMzNV9SNF9TRUNSRVRfVE9LRU5fOTg3NjU0MzIxMCIsInQiOiIxIn0=';
+      const pidMarker = path.join(tmpCfHome, 'cf-child.pid');
+      const fakeCf = path.join(fakeBinDir, 'cloudflared');
+      fs.writeFileSync(fakeCf, [
+        '#!/bin/sh',
+        `echo "$$" > "${pidMarker}"`,
+        `echo "ERR auth failed for token=${SECRET_TOK}" >&2`,
+        'exit 1',
+      ].join('\n'), { mode: 0o755 });
+
+      process.env.HOME = tmpCfHome;
+      process.env.USERPROFILE = tmpCfHome;
+      process.env.PATH = `${fakeBinDir}:/usr/bin:/bin`;
+
+      await setPassword('R335!R4Strong#2026');
+      const saved = await saveNamedTunnelConfig({ hostname: 'r4-unit.example.com', token: SECRET_TOK });
+      assert.equal(saved.ok, true);
+
+      const startRes = await startManagedTunnel({ mode: 'named' });
+      assert.equal(startRes.ok, false);
+      assert.equal(startRes.status, 502);
+      assert.equal(startRes.code, 'TUNNEL_START_FAILED');
+      assert.equal(String(startRes.error || '').includes(SECRET_TOK), false, 'failStart 返回错误中绝不得包含明文 Named Token');
+      const stopRes = await stopManagedTunnel();
+      assert.equal(stopRes.ok, true);
+      assert.equal(stopRes.status?.state, 'stopped');
+      await emergencyStopManagedTunnel();
+    } finally {
+      await emergencyStopManagedTunnel().catch(() => {});
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
+      if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath;
+      fs.rmSync(tmpCfHome, { recursive: true, force: true });
+    }
+  }
 });
 
 await test('四大敏感目录整目录判定（含不存在子路径与软链指向 ~/.ssh）', async () => {
@@ -920,13 +1137,25 @@ await test('四大敏感目录整目录判定（含不存在子路径与软链�
     fs.mkdirSync(path.join(tmpHome, '.ssh'));
     fs.mkdirSync(path.join(tmpHome, '.claude-gui'));
     fs.mkdirSync(path.join(tmpHome, 'workspace'));
-    fs.symlinkSync(path.join(tmpHome, '.ssh'), path.join(tmpHome, 'workspace', 'link-ssh'));
+    let dirSymlinkCreated = false;
+    try {
+      fs.symlinkSync(
+        path.join(tmpHome, '.ssh'),
+        path.join(tmpHome, 'workspace', 'link-ssh'),
+        process.platform === 'win32' ? 'junction' : 'dir',
+      );
+      dirSymlinkCreated = true;
+    } catch (err) {
+      if (process.platform !== 'win32' || (err?.code !== 'EPERM' && err?.code !== 'EACCES')) throw err;
+    }
 
     assert.equal(await isRemoteSensitiveHomePath(path.join(tmpHome, '.ssh', 'nonexistent.key'), null, { home: tmpHome }), true);
     assert.equal(await isRemoteSensitiveHomePath(path.join(tmpHome, '.claude-gui', 'tunnel-config.json'), null, { home: tmpHome }), true);
     assert.equal(await isRemoteSensitiveHomePath(path.join(tmpHome, '.gnupg', 'secring.gpg'), null, { home: tmpHome }), true);
     assert.equal(await isRemoteSensitiveHomePath(path.join(tmpHome, '.aws', 'credentials'), null, { home: tmpHome }), true);
-    assert.equal(await isRemoteSensitiveHomePath(path.join(tmpHome, 'workspace', 'link-ssh', 'ghost'), null, { home: tmpHome }), true);
+    if (dirSymlinkCreated) {
+      assert.equal(await isRemoteSensitiveHomePath(path.join(tmpHome, 'workspace', 'link-ssh', 'ghost'), null, { home: tmpHome }), true);
+    }
     assert.equal(await isRemoteSensitiveHomePath(path.join(tmpHome, 'workspace', 'notes.md'), null, { home: tmpHome }), false);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
