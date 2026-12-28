@@ -22,12 +22,24 @@ export const MAX_REMOTE_HOSTS = 32;
 
 // ── 1. 统一请求路径规范化 ────────────────────────────────────────────────────
 
+/** 判定给定路径（已解码或原始）是否包含字面 '..' 路径段。 */
+export function pathHasDotDotSegment(p) {
+  if (typeof p !== 'string' || !p) return false;
+  const qIdx = p.indexOf('?');
+  const pathOnly = qIdx >= 0 ? p.slice(0, qIdx) : p;
+  for (const seg of pathOnly.split('/')) {
+    if (seg === '..') return true;
+  }
+  return false;
+}
+
 /**
- * 在执行 LOCAL_ONLY 与公网分级策略匹配前对原始 request-target 执行严格规范化（与 Express 路由段边界一致）：
+ * 在执行 LOCAL_ONLY 与公网分级策略匹配前对原始 request-target 执行单次逐段解码并同步生成双轨路径：
  * 1. 必须以 `/` 开头且不含 `#`（拒 HTTP/1.1 absolute-form、`*` 与 `#` 截断绕过）；
- * 2. 剥离 `?` 查询串后按字面 `/` 逐段切分并折叠空段，对每段执行 `decodeURIComponent`（失败/含控制符/含 `\` 一律 400 INVALID_REQUEST_PATH）；
- * 3. 仅当整段解码后等于 `.` 或 `..` 时执行相对段折叠；单段内编码出的 `/`（如 `%2f`）按参数字面保留为 `%2f`，绝不跨段参与 `..` 折叠，避免参数含 `%2f..%2f` 脱离 `/api` 前缀；
- * 4. 统一小写、非根去尾斜杠。
+ * 2. 剥离 `?` 查询串后按字面 `/` 逐段切分并折叠空段，对每段执行一次 `decodeURIComponent`（失败/含控制符/含 `\` 一律 400 INVALID_REQUEST_PATH）；
+ * 3. `normPath`（折叠轨）：整段解码后为 `.` / `..` 时执行相对段折叠，单段内编码出的 `/` 重编码为 `%2f` 保留段边界；
+ * 4. `literalPath`（字面轨）：保留逐段解码后的 `.` / `..` 原始段位不折叠，供黑名单双轨 OR 拦截与白名单/免登录双轨 AND 放行彻底封堵 `%2e%2e` 折叠绕过；
+ * 5. 统一小写、非根去尾斜杠。
  */
 export function normalizeRequestPath(rawTarget) {
   if (typeof rawTarget !== 'string' || !rawTarget.startsWith('/') || rawTarget.includes('#')) {
@@ -37,6 +49,8 @@ export function normalizeRequestPath(rawTarget) {
   const rawPath = qIdx >= 0 ? rawTarget.slice(0, qIdx) : rawTarget;
   const rawSegs = rawPath.split('/');
   const stack = [];
+  const literalSegs = [];
+  let hasDotDotSegment = false;
   for (const seg of rawSegs) {
     if (!seg) continue; // 折叠连续多斜杠与首尾空段
     let decoded;
@@ -48,16 +62,20 @@ export function normalizeRequestPath(rawTarget) {
     if (CTRL_CHAR_RE.test(decoded) || decoded.includes('\\')) {
       return { ok: false, status: 400, code: 'INVALID_REQUEST_PATH', error: '请求路径包含非法字符' };
     }
+    // 单段内解码出的 '/' 在 Express 中不构成跨段分隔符，重新规范编码为 '%2f' 保留在段内
+    const safeSeg = decoded.replace(/\//g, '%2f').toLowerCase();
+    literalSegs.push(safeSeg);
     if (decoded === '.') continue;
     if (decoded === '..') {
+      hasDotDotSegment = true;
       stack.pop();
       continue;
     }
-    // 单段内解码出的 '/' 在 Express 中不构成跨段分隔符，重新规范编码为 '%2f' 保留在段内
-    stack.push(decoded.replace(/\//g, '%2f').toLowerCase());
+    stack.push(safeSeg);
   }
   const norm = stack.length ? `/${stack.join('/')}` : '/';
-  return { ok: true, normPath: norm, rawPath };
+  const literalPath = literalSegs.length ? `/${literalSegs.join('/')}` : '/';
+  return { ok: true, normPath: norm, literalPath, hasDotDotSegment, rawPath };
 }
 
 // ── 2. 公网隧道强口令确定性校验与随机生成 ─────────────────────────────────────

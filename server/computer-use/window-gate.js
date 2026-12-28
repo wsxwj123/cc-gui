@@ -96,10 +96,11 @@ export function installWindowGate(app) {
       if (!isTauriHost() || !isLocalReq(req)) return next();
       const candidates = [];
       if (typeof req.normalizedPath === 'string' && req.normalizedPath) candidates.push(req.normalizedPath);
+      if (typeof req.literalPath === 'string' && req.literalPath) candidates.push(req.literalPath);
       if (typeof req.path === 'string' && req.path) candidates.push(req.path);
       const apiHits = candidates.filter((p) => isApiPath(p));
       if (apiHits.length === 0) return next();
-      if (apiHits.every((p) => isAuthExemptPath(p))) return next();
+      if (req.hasDotDotSegment !== true && apiHits.every((p) => isAuthExemptPath(p))) return next();
       if (windowCredentialOk(req)) return next();
       if (windowLoginCookieOk(req)) return next();
       return res.status(403).json({

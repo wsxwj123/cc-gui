@@ -10,9 +10,18 @@ import { scryptSync, randomBytes, timingSafeEqual, createHmac } from 'crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { homedir } from 'os';
-import { maskIp, summarizeUa, validateStrongPassword } from '../utils/tunnel-ssh-guard.js';
+import {
+  maskIp,
+  normalizeRequestPath,
+  pathHasDotDotSegment,
+  summarizeUa,
+  validateStrongPassword,
+} from '../utils/tunnel-ssh-guard.js';
 
-const CONFIG_PATH = join(homedir(), '.claude-gui', 'network.json');
+// 动态求值网络配置文件路径：绝不在模块顶层静态固化 homedir()，确保动态切换 HOME/USERPROFILE 后绝不污染宿主机真实配置。
+export function getNetworkConfigPath() {
+  return join(homedir(), '.claude-gui', 'network.json');
+}
 
 // 进程内串行互斥锁：防止 POST /api/tunnel/start 与 POST /api/network/password / POST /api/tunnel/password
 // 并发交错导致降密 TOCTOU 竞态。
@@ -26,13 +35,15 @@ export function withNetworkConfigLock(fn) {
 // ── config (shared file with host/port) ──────────────────────────
 export function loadConfig() {
   try {
-    if (existsSync(CONFIG_PATH)) return JSON.parse(readFileSync(CONFIG_PATH, 'utf-8'));
+    const cfgPath = getNetworkConfigPath();
+    if (existsSync(cfgPath)) return JSON.parse(readFileSync(cfgPath, 'utf-8'));
   } catch {}
   return {};
 }
 function saveConfig(obj) {
-  mkdirSync(dirname(CONFIG_PATH), { recursive: true });
-  writeFileSync(CONFIG_PATH, JSON.stringify(obj, null, 2));
+  const cfgPath = getNetworkConfigPath();
+  mkdirSync(dirname(cfgPath), { recursive: true });
+  writeFileSync(cfgPath, JSON.stringify(obj, null, 2));
 }
 // Merge a partial update WITHOUT clobbering sibling fields (host/port vs
 // passwordHash vs tokenSecret all live in this one file).
@@ -667,11 +678,40 @@ export function isAuthorized(req) {
   return getRequestAuthDetails(req, { touch: true }).authed;
 }
 
+const AUTH_EXEMPT_SUBPATHS = new Set(['/login', '/auth-status', '/health', '/logout']);
+
+function extractApiSubPath(p) {
+  if (typeof p !== 'string' || !p) return null;
+  const lower = p.toLowerCase();
+  if (lower === '/api') return '/';
+  if (lower.startsWith('/api/')) return lower.slice(4) || '/';
+  return lower;
+}
+
 // Express middleware mounted at /api (or top-level normalized /api/*).
+// 免登录豁免采用双轨 AND（normalizedPath 与 literalPath 同时命中且均不含 '..' 段），
+// 彻底封堵 POST /api/mcp/%2e%2e/login 等折叠后撞上 /api/login 的匿名穿透。
 export function authMiddleware(req, res, next) {
-  const norm = typeof req.normalizedPath === 'string' ? req.normalizedPath : null;
-  const subPath = norm && norm.startsWith('/api') ? (norm.slice(4) || '/') : req.path;
-  if (subPath === '/login' || subPath === '/auth-status' || subPath === '/health' || subPath === '/logout') {
+  let norm = typeof req.normalizedPath === 'string' && req.normalizedPath ? req.normalizedPath : null;
+  let lit = typeof req.literalPath === 'string' && req.literalPath ? req.literalPath : null;
+  if (!norm || !lit) {
+    const raw = typeof req.originalUrl === 'string' && req.originalUrl ? req.originalUrl : (req.path || req.url || '');
+    const parsed = normalizeRequestPath(raw);
+    if (parsed.ok) {
+      if (!norm) norm = parsed.normPath;
+      if (!lit) lit = parsed.literalPath;
+    }
+  }
+  const hasDotDot = req.hasDotDotSegment === true || pathHasDotDotSegment(norm) || pathHasDotDotSegment(lit);
+  const normSub = extractApiSubPath(norm);
+  const litSub = extractApiSubPath(lit);
+  if (
+    !hasDotDot
+    && normSub && litSub
+    && normSub === litSub
+    && AUTH_EXEMPT_SUBPATHS.has(normSub)
+    && AUTH_EXEMPT_SUBPATHS.has(litSub)
+  ) {
     return next();
   }
   if (isAuthorized(req)) return next();

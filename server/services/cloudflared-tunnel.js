@@ -466,9 +466,10 @@ async function stopManagedTunnelInternal({
   auditEvent = 'tunnel_stopped',
   auditDetail = '公网隧道已停止',
 } = {}) {
-  if (stoppingPromise) {
-    const res = await stoppingPromise;
-    // 若前序 stoppingPromise 来自 failStart 的杀树阶段，等旧子进程彻底退出后仍继续由显式 stop 收敛状态至 stopped
+  while (stoppingPromise) {
+    const inFlight = stoppingPromise;
+    const res = await inFlight;
+    // 若前序 stoppingPromise 来自 failStart 的杀树阶段，循环等待直至无残留停机操作后，仍继续由显式 stop 收敛状态至 stopped
     if (!res?.fromFailStart) return res;
   }
 
@@ -537,10 +538,11 @@ async function stopManagedTunnelInternal({
     };
   };
 
-  stoppingPromise = doStop().finally(() => {
-    stoppingPromise = null;
+  const myPromise = doStop().finally(() => {
+    if (stoppingPromise === myPromise) stoppingPromise = null;
   });
-  return stoppingPromise;
+  stoppingPromise = myPromise;
+  return myPromise;
 }
 
 /** 启动托管公网隧道（遵循契约 §2.3 确定性校验顺序与 withNetworkConfigLock 原子线性化状态迁移）。 */
@@ -548,7 +550,11 @@ export async function startManagedTunnel({
   mode = 'quick',
   durationMinutes: reqDuration = 240,
   accessProfile: reqProfile = 'lan-parity',
+  startTimeoutMs = START_TIMEOUT_MS,
 } = {}) {
+  const effectiveStartTimeoutMs = Number.isInteger(startTimeoutMs) && startTimeoutMs > 0
+    ? startTimeoutMs
+    : START_TIMEOUT_MS;
   // 在互斥锁内原子完成：状态机检查 → 强口令 Fail-Closed → named 配置检查 → 二进制检查 → spawn 并等待首字节初始化 → 唯一真相源置 starting
   const prep = await withNetworkConfigLock(async () => {
     if (tunnelState === 'starting' || tunnelState === 'stopping') {
@@ -711,6 +717,7 @@ export async function startManagedTunnel({
 
   return new Promise((resolve) => {
     let settled = false;
+    let failing = false;
 
     const finish = (result) => {
       if (settled) return;
@@ -732,12 +739,29 @@ export async function startManagedTunnel({
     }
     pendingStartRejector = abortFromEmergency;
 
+    const detachChildListeners = () => {
+      child.stdout?.off('data', onStreamData);
+      child.stderr?.off('data', onStreamData);
+      child.removeListener('error', handleChildError);
+      child.removeListener('exit', handleChildExit);
+      child.removeListener('close', handleChildExit);
+      // 保留无害 error 兜底防止晚到 spawn/kill 异常成为未捕获错误事件
+      child.on('error', () => {});
+    };
+
     const failStart = async (status, code, msg) => {
+      if (failing) return;
+      failing = true;
+      // 先用当前活跃密钥集合脱敏；若已跨代则绝不清空新世代的 activeSecrets 或修改新世代全局状态
       const safeMsg = redactTunnelSecrets(msg, activeSecrets);
       if (gen !== generation) {
         finish({ ok: false, status, code, error: safeMsg });
         return;
       }
+      // 归属本代：推进 generation 并立即解绑子进程 exit/error/close 监听，杜绝杀树触发 handleChildExit 重入篡改 504 -> 502 或撕裂 stoppingPromise
+      generation += 1;
+      const failGen = generation;
+      detachChildListeners();
       clearTimers();
       clearActiveManagedTunnel();
       revokeAllTunnelSessions({ recordAudit: false, detail: '隧道启动失败，清理残留会话' });
@@ -754,19 +778,18 @@ export async function startManagedTunnel({
       });
       stoppingPromise = tracked;
       await tracked;
-      if (gen === generation) {
+      // 仅当期间未被并发 stop / emergency-stop / 新世代推进代际时，才收敛为 error 并清空本代 activeSecrets
+      if (failGen === generation) {
         tunnelState = 'error';
         lastError = safeMsg;
         activeSecrets = [];
         notifyLocalStatus();
-      } else {
-        activeSecrets = [];
       }
       finish({ ok: false, status, code, error: safeMsg });
     };
 
     const promoteToRunning = async (resolvedHost) => {
-      if (gen !== generation || settled) return;
+      if (failing || gen !== generation || settled) return;
       if (startTimeoutTimer) {
         clearTimeout(startTimeoutTimer);
         startTimeoutTimer = null;
@@ -816,7 +839,7 @@ export async function startManagedTunnel({
     const onStreamData = (chunk) => {
       const text = chunk.toString('utf8');
       appendTailLog(text);
-      if (gen !== generation || settled) return;
+      if (failing || gen !== generation || settled) return;
       if (tunnelState !== 'starting') return;
       lineBuf += text;
       if (lineBuf.length > 16 * 1024) lineBuf = lineBuf.slice(-8 * 1024);
@@ -833,14 +856,14 @@ export async function startManagedTunnel({
     };
 
     const handleChildError = (err) => {
-      if (gen !== generation) return;
+      if (failing || gen !== generation) return;
       if (!settled) {
         void failStart(502, 'TUNNEL_START_FAILED', `cloudflared 启动错误：${err?.message || 'spawn error'}`);
       }
     };
 
     const handleChildExit = (code, signal) => {
-      if (gen !== generation) return;
+      if (failing || gen !== generation) return;
       if (!settled) {
         const detail = tailLog.trim().split(/\r?\n/).slice(-2).join(' | ');
         const reason = detail
@@ -882,9 +905,9 @@ export async function startManagedTunnel({
     child.once('exit', handleChildExit);
 
     startTimeoutTimer = setTimeout(() => {
-      if (gen !== generation || settled) return;
+      if (failing || gen !== generation || settled) return;
       void failStart(504, 'TUNNEL_START_TIMEOUT', '等待公网隧道就绪超时（30 秒），已终止底层进程');
-    }, START_TIMEOUT_MS);
+    }, effectiveStartTimeoutMs);
     startTimeoutTimer.unref?.();
 
     // 重放锁内初始化窗口期间缓冲的早期输出与退出/错误事件

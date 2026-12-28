@@ -63,31 +63,35 @@ const PROTECTED_ROUTES = new Set([
   'POST:/onboarding/launch-official-login',
 ]);
 
-function normalizeRoutePath(rawUrl) {
+function normalizeRoutePath(rawUrl, { alreadyDecoded = false, preserveDotSegments = false } = {}) {
   const pathOnly = String(rawUrl || '').split('?')[0];
   let decoded = pathOnly;
   let invalidEncoding = false;
-  try {
-    decoded = decodeURIComponent(pathOnly);
-  } catch {
-    invalidEncoding = true;
+  if (!alreadyDecoded) {
+    try {
+      decoded = decodeURIComponent(pathOnly);
+    } catch {
+      invalidEncoding = true;
+    }
   }
   const collapsed = decoded.replace(/\/{2,}/g, '/');
-  const resolved = collapsed.startsWith('/') ? path.posix.normalize(collapsed) : collapsed;
+  const resolved = (!preserveDotSegments && collapsed.startsWith('/'))
+    ? path.posix.normalize(collapsed)
+    : collapsed;
   const normalized = resolved.replace(/\/+$/, '').toLowerCase();
   return { normalized, invalidEncoding };
 }
 
-export function isCliInstallerOrOnboardingPath(rawUrl) {
-  const { normalized } = normalizeRoutePath(rawUrl);
+export function isCliInstallerOrOnboardingPath(rawUrl, opts = undefined) {
+  const { normalized } = normalizeRoutePath(rawUrl, opts);
   return normalized === '/api/cli-installer'
     || normalized.startsWith('/api/cli-installer/')
     || normalized === '/api/onboarding'
     || normalized.startsWith('/api/onboarding/');
 }
 
-export function isProtectedLocalOnlyRoute(method, rawUrl) {
-  const { normalized, invalidEncoding } = normalizeRoutePath(rawUrl);
+export function isProtectedLocalOnlyRoute(method, rawUrl, opts = undefined) {
+  const { normalized, invalidEncoding } = normalizeRoutePath(rawUrl, opts);
   // 命中模块前缀但包含非法百分号编码时，fail-closed 按受保护路径处理
   if (invalidEncoding) {
     return normalized.startsWith('/api/cli-installer') || normalized.startsWith('/api/onboarding');
@@ -96,6 +100,30 @@ export function isProtectedLocalOnlyRoute(method, rawUrl) {
   const upperMethod = String(method || 'GET').toUpperCase();
   const normMethod = upperMethod === 'HEAD' ? 'GET' : upperMethod;
   return PROTECTED_ROUTES.has(`${normMethod}:${clean}`);
+}
+
+/** 双轨 OR 检查请求是否命中 cli-installer / onboarding 前缀（复用已解码的 normalizedPath 与 literalPath，零二次解码）。 */
+export function isCliInstallerOrOnboardingReq(req) {
+  if (typeof req?.normalizedPath === 'string' && req.normalizedPath) {
+    if (isCliInstallerOrOnboardingPath(req.normalizedPath, { alreadyDecoded: true })) return true;
+    if (typeof req.literalPath === 'string' && req.literalPath && req.literalPath !== req.normalizedPath) {
+      if (isCliInstallerOrOnboardingPath(req.literalPath, { alreadyDecoded: true, preserveDotSegments: true })) return true;
+    }
+    return false;
+  }
+  return isCliInstallerOrOnboardingPath(req?.originalUrl || req?.path || '');
+}
+
+/** 双轨 OR 检查请求是否命中 9 个受保护本机专属端点（复用已解码路径，零二次解码）。 */
+export function isProtectedLocalOnlyReq(req) {
+  if (typeof req?.normalizedPath === 'string' && req.normalizedPath) {
+    if (isProtectedLocalOnlyRoute(req.method, req.normalizedPath, { alreadyDecoded: true })) return true;
+    if (typeof req.literalPath === 'string' && req.literalPath && req.literalPath !== req.normalizedPath) {
+      if (isProtectedLocalOnlyRoute(req.method, req.literalPath, { alreadyDecoded: true, preserveDotSegments: true })) return true;
+    }
+    return false;
+  }
+  return isProtectedLocalOnlyRoute(req?.method, req?.originalUrl || req?.path || '');
 }
 
 export function isStrictJsonContentType(contentTypeHeader) {
@@ -196,11 +224,10 @@ export function requireLocalSameOrigin(req, res, next) {
 
 /** 捕获 /api/cli-installer/* 与 /api/onboarding/* 的畸形 JSON 解析错，兜底复核本机/Host 后统一映射为 400 INVALID_INPUT。 */
 export function cliInstallerBodyErrorHandler(err, req, res, next) {
-  const url = req.normalizedPath || req.originalUrl || req.path;
-  if (!isCliInstallerOrOnboardingPath(url)) return next(err);
+  if (!isCliInstallerOrOnboardingReq(req)) return next(err);
   if (res.headersSent) return next(err);
   res.setHeader('Cache-Control', 'no-store');
-  if (isProtectedLocalOnlyRoute(req.method, url)) {
+  if (isProtectedLocalOnlyReq(req)) {
     const hdrCheck = checkLocalSameOriginHeaders(req);
     if (!hdrCheck.ok) {
       return res.status(hdrCheck.status).json({ ok: false, code: hdrCheck.code, error: hdrCheck.error });

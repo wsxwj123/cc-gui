@@ -52,9 +52,9 @@ import versionCheckRoutes from './routes/version-check.js';
 import cliInstallerRoutes, {
   checkLocalSameOriginHeaders,
   cliInstallerBodyErrorHandler,
-  isCliInstallerOrOnboardingPath,
+  isCliInstallerOrOnboardingReq,
   isPhysicalLocalRequest,
-  isProtectedLocalOnlyRoute,
+  isProtectedLocalOnlyReq,
   isStrictJsonContentType,
   setInheritedProcessEnvProvider,
 } from './routes/cli-installer.js';
@@ -388,9 +388,8 @@ function checkOriginSafe(origin, req) {
 }
 app.use((req, res, next) => {
   if (isAllowedHost(req)) return next();
-  const normOrRaw = req.normalizedPath || req.originalUrl || req.path;
-  if (isCliInstallerOrOnboardingPath(normOrRaw)) {
-    if (isProtectedLocalOnlyRoute(req.method, normOrRaw) && !isPhysicalLocalRequest(req)) {
+  if (isCliInstallerOrOnboardingReq(req)) {
+    if (isProtectedLocalOnlyReq(req) && !isPhysicalLocalRequest(req)) {
       return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该操作仅限本机执行' });
     }
     return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
@@ -454,9 +453,16 @@ app.use((req, res, next) => {
 // 与登录/健康检查放行。挂在所有 /api 路由与 body 解析之前;非 Tauri 宿主与远程请求不生效。
 installWindowGate(app);
 // r335: POST /api/logout 位于 Host / Origin / K3 / installWindowGate 之后、authMiddleware 之前，
-// 确保已过期或被吊销会话也能幂等清除 Cookie，同时免疫跨站 CSRF 强制登出。
+// 采用双轨 AND 匹配（禁止含 .. 段），确保已过期或被吊销会话也能幂等清除 Cookie，同时免疫跨站 CSRF 与路径折叠穿透。
 app.use((req, res, next) => {
-  if (req.method !== 'POST' || req.normalizedPath !== '/api/logout') return next();
+  if (
+    req.method !== 'POST'
+    || req.hasDotDotSegment === true
+    || req.normalizedPath !== '/api/logout'
+    || req.literalPath !== '/api/logout'
+  ) {
+    return next();
+  }
   res.setHeader('Cache-Control', 'no-store');
   revokeCurrentRequestSession(req);
   const secure = isAnyTunnelReq(req) ? '; Secure' : '';
@@ -466,8 +472,7 @@ app.use((req, res, next) => {
 // r327 (F3): 将 9 个受保护本机专属端点的回环/Host/Sec-Fetch-Site/Origin 与严格 JSON MIME 门禁提前至 jsonParser 之前，
 // 确保非本机或非回环 Host 携带畸形 JSON 时恒先返 403 LOCAL_ONLY / FORBIDDEN_ORIGIN，绝不落入解析层返 400。
 app.use((req, res, next) => {
-  const url = req.normalizedPath || req.originalUrl || req.path;
-  if (!isProtectedLocalOnlyRoute(req.method, url)) return next();
+  if (!isProtectedLocalOnlyReq(req)) return next();
   res.setHeader('Cache-Control', 'no-store');
   const hdrCheck = checkLocalSameOriginHeaders(req);
   if (!hdrCheck.ok) {
@@ -529,10 +534,9 @@ app.get('/api/health', (req, res) => {
   // 以它为服务身份 —— 客户端拿旧实例的 epoch 重发会得到 409 TURN_SERVER_CHANGED。
   res.json({ ok: true, app: 'claude-gui', port: PORT, version: APP_VERSION, localBuild: IS_LOCAL_BUILD, serverEpoch: SERVER_EPOCH });
 });
-// r327: 受保护的 9 个本机专属端点对非本机来源优先返回 403 LOCAL_ONLY（早于密码鉴权，统一复用 req.normalizedPath 防编码/斜杠绕过）。
+// r327: 受保护的 9 个本机专属端点对非本机来源优先返回 403 LOCAL_ONLY（早于密码鉴权，双轨 OR 匹配且零二次解码）。
 app.use((req, res, next) => {
-  const url = req.normalizedPath || req.originalUrl || req.path;
-  if (isProtectedLocalOnlyRoute(req.method, url) && !isPhysicalLocalRequest(req)) {
+  if (isProtectedLocalOnlyReq(req) && !isPhysicalLocalRequest(req)) {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该操作仅限本机执行' });
   }
@@ -1086,7 +1090,7 @@ app.use((err, req, res, next) => {
       return res.status(400).json({ ok: false, code: 'CHAT_INVALID_INPUT', error: '请求 JSON 格式错误' });
     }
   }
-  if (err?.cguiOriginBlocked && (isCliInstallerOrOnboardingPath(np) || isCliInstallerOrOnboardingPath(rawP))) {
+  if (err?.cguiOriginBlocked && isCliInstallerOrOnboardingReq(req)) {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
   }

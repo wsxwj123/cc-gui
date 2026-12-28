@@ -493,7 +493,11 @@ export function assertSafeName(name) {
   if (typeof name !== 'string' || !name || !name.trim()) {
     throw badRequestError('invalid MCP server name');
   }
-  if (name.startsWith('-') || name.trim().startsWith('-')) {
+  const trimmed = name.trim();
+  if (name === '.' || name === '..' || trimmed === '.' || trimmed === '..') {
+    throw badRequestError('invalid MCP server name');
+  }
+  if (name.startsWith('-') || trimmed.startsWith('-')) {
     throw badRequestError('MCP 服务器名称不能以 - 开头');
   }
   if (UNSAFE_NAME_CHAR_RE.test(name) || !NAME_RE.test(name)) {

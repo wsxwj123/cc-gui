@@ -42,7 +42,10 @@ import {
   isActiveSlotAllowedUnderScope,
   isReadonlySafeUpdatedInput,
   isRemoteSensitiveHomePath,
+  isStandardManagedTunnelReq,
+  localOnlyAndScopeGateMiddleware,
   matchesApiPrefix,
+  pathNormalizationMiddleware,
   pruneLoginFailsMap,
   resolveExitPlanApprovedMode,
   resolveStandardSafePermissionMode,
@@ -50,7 +53,9 @@ import {
 } from '../../server/services/local-only-gate.js';
 
 import {
+  authMiddleware,
   clearActiveManagedTunnel,
+  getNetworkConfigPath,
   setActiveManagedTunnel,
   setPassword,
 } from '../../server/services/auth.js';
@@ -58,11 +63,14 @@ import {
 import {
   buildIsolatedCloudflaredEnv,
   emergencyStopManagedTunnel,
+  getTunnelStatusSnapshot,
   saveNamedTunnelConfig,
   startManagedTunnel,
   stopManagedTunnel,
 } from '../../server/services/cloudflared-tunnel.js';
 import { createQueueHandlers } from '../../server/routes/chat-queue.js';
+import { isProtectedLocalOnlyReq } from '../../server/routes/cli-installer.js';
+import { assertSafeName } from '../../server/routes/mcp.js';
 import { listRemoteHosts, resolveRemoteHostForTerminal } from '../../server/services/remote-hosts.js';
 
 import { encodeQrMatrix, generateQrSvg, QR_MAX_BYTES } from '../../client/src/utils/qrSvg.js';
@@ -1094,7 +1102,8 @@ await test('R4 收口：逐段路径规范化与双轨 matchesApiPrefix + standa
     try {
       const fakeBinDir = path.join(tmpCfHome, 'bin');
       fs.mkdirSync(fakeBinDir, { recursive: true });
-      const SECRET_TOK = 'eyJhIjoiUjMzNV9SNF9TRUNSRVRfVE9LRU5fOTg3NjU0MzIxMCIsInQiOiIxIn0=';
+      // 使用非 eyJ 前缀的高熵自定义 Token，确保脱敏严格依赖 activeSecrets 而非 JWT 前缀正则
+      const SECRET_TOK = 'cf_custom_tok_R5_9f8e7d6c5b4a3210_SECRET_NON_JWT';
       const pidMarker = path.join(tmpCfHome, 'cf-child.pid');
       const fakeCf = path.join(fakeBinDir, 'cloudflared');
       fs.writeFileSync(fakeCf, [
@@ -1104,9 +1113,18 @@ await test('R4 收口：逐段路径规范化与双轨 matchesApiPrefix + standa
         'exit 1',
       ].join('\n'), { mode: 0o755 });
 
+      const hostRealNetCfg = path.join(savedHome || os.homedir(), '.claude-gui', 'network.json');
+      const hostRealBefore = fs.existsSync(hostRealNetCfg) ? fs.readFileSync(hostRealNetCfg) : null;
+
       process.env.HOME = tmpCfHome;
       process.env.USERPROFILE = tmpCfHome;
       process.env.PATH = `${fakeBinDir}:/usr/bin:/bin`;
+
+      assert.equal(
+        getNetworkConfigPath(),
+        path.join(tmpCfHome, '.claude-gui', 'network.json'),
+        'auth.js 必须动态求值 network.json 路径，绝不固定到宿主机 HOME',
+      );
 
       await setPassword('R335!R4Strong#2026');
       const saved = await saveNamedTunnelConfig({ hostname: 'r4-unit.example.com', token: SECRET_TOK });
@@ -1116,11 +1134,21 @@ await test('R4 收口：逐段路径规范化与双轨 matchesApiPrefix + standa
       assert.equal(startRes.ok, false);
       assert.equal(startRes.status, 502);
       assert.equal(startRes.code, 'TUNNEL_START_FAILED');
-      assert.equal(String(startRes.error || '').includes(SECRET_TOK), false, 'failStart 返回错误中绝不得包含明文 Named Token');
+      assert.equal(String(startRes.error || '').includes(SECRET_TOK), false, 'failStart 返回错误中绝不得包含非 eyJ 明文 Named Token');
+      const snapAfterFail = await getTunnelStatusSnapshot({ withVersion: false });
+      assert.equal(String(snapAfterFail.lastError || '').includes(SECRET_TOK), false, 'status.lastError 绝不得包含非 eyJ 明文 Named Token');
       const stopRes = await stopManagedTunnel();
       assert.equal(stopRes.ok, true);
       assert.equal(stopRes.status?.state, 'stopped');
       await emergencyStopManagedTunnel();
+
+      // 验证宿主机真实 network.json 绝对零改动
+      const hostRealAfter = fs.existsSync(hostRealNetCfg) ? fs.readFileSync(hostRealNetCfg) : null;
+      if (hostRealBefore === null) {
+        assert.equal(hostRealAfter, null, '测试绝不得在宿主机新建 ~/.claude-gui/network.json');
+      } else {
+        assert.equal(Buffer.compare(hostRealBefore, hostRealAfter), 0, '测试绝不得改动宿主机 ~/.claude-gui/network.json');
+      }
     } finally {
       await emergencyStopManagedTunnel().catch(() => {});
       if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
@@ -1128,6 +1156,237 @@ await test('R4 收口：逐段路径规范化与双轨 matchesApiPrefix + standa
       if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath;
       fs.rmSync(tmpCfHome, { recursive: true, force: true });
     }
+  }
+});
+
+await test('R5 收口：双轨路径封堵 %2e%2e 折叠穿透 + mcp assertSafeName + failStart 超时 504 不变 502 与并发 stop 等退出 + followup standardScopeClamp', async () => {
+  // 1) 双轨路径校验：%2e%2e 折叠绕过全封死
+  const pMcpLogin = normalizeRequestPath('/api/mcp/%2e%2e/login');
+  assert.equal(pMcpLogin.ok, true);
+  assert.equal(pMcpLogin.normPath, '/api/login');
+  assert.equal(pMcpLogin.literalPath, '/api/mcp/../login');
+  assert.equal(pMcpLogin.hasDotDotSegment, true);
+
+  // assertSafeName 显式拒绝 '.' 与 '..'
+  assert.throws(() => assertSafeName('.'), (e) => e?.status === 400);
+  assert.throws(() => assertSafeName('..'), (e) => e?.status === 400);
+  assert.throws(() => assertSafeName(' .. '), (e) => e?.status === 400);
+
+  // isProtectedLocalOnlyReq 零二次解码 + 双轨 OR
+  assert.equal(isProtectedLocalOnlyReq({
+    method: 'POST',
+    normalizedPath: '/api/cli-installer/install',
+    literalPath: '/api/cli-installer/install',
+  }), true);
+  assert.equal(isProtectedLocalOnlyReq({
+    method: 'POST',
+    normalizedPath: '/api/other',
+    literalPath: '/api/cli-installer/install',
+  }), true);
+  assert.equal(isProtectedLocalOnlyReq({
+    method: 'POST',
+    normalizedPath: '/api/cli-installer/%2578',
+    literalPath: '/api/cli-installer/%2578',
+  }), false);
+
+  // 在隔离临时 HOME 下实测 authMiddleware & localOnlyAndScopeGateMiddleware
+  const savedHome = process.env.HOME;
+  const savedProfile = process.env.USERPROFILE;
+  const savedPath = process.env.PATH;
+  const tmpR5Home = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r335-r5-'));
+  const hostRealNetCfg = path.join(savedHome || os.homedir(), '.claude-gui', 'network.json');
+  const hostRealBefore = fs.existsSync(hostRealNetCfg) ? fs.readFileSync(hostRealNetCfg) : null;
+  try {
+    process.env.HOME = tmpR5Home;
+    process.env.USERPROFILE = tmpR5Home;
+    await setPassword('R335!R5Guard#2026');
+
+    const r5Host = 'r335-r5-dual.trycloudflare.com';
+    setActiveManagedTunnel({
+      hostname: r5Host,
+      mode: 'quick',
+      accessProfile: 'standard',
+      startedAt: Date.now(),
+      expiresAt: Date.now() + 3600_000,
+      durationMinutes: 60,
+      epoch: 'r5-dual-epoch',
+    });
+
+    const runPipeline = (method, rawUrl, { authed = false } = {}) => {
+      const req = {
+        method,
+        originalUrl: rawUrl,
+        url: rawUrl,
+        path: rawUrl.split('?')[0],
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: {
+          host: r5Host,
+          'cf-ray': 'r5-ray',
+          'cf-connecting-ip': '203.0.113.95',
+        },
+      };
+      const out = { status: 200, body: null, passed: false };
+      const res = {
+        setHeader() {},
+        status(c) { out.status = c; return this; },
+        json(obj) { out.body = obj; return this; },
+      };
+      let step1 = false;
+      pathNormalizationMiddleware(req, res, () => { step1 = true; });
+      if (!step1) return out;
+      if (!authed) {
+        let step2 = false;
+        authMiddleware(req, res, () => { step2 = true; });
+        if (!step2) return out;
+        out.passed = true;
+        return out;
+      }
+      let step3 = false;
+      localOnlyAndScopeGateMiddleware(req, res, () => { step3 = true; });
+      if (step3) out.passed = true;
+      return out;
+    };
+
+    // ① POST /api/mcp/%2e%2e/login 匿名访问必须 401（绝不命中 /api/login 免登录）
+    const mcpBypass = runPipeline('POST', '/api/mcp/%2e%2e/login', { authed: false });
+    assert.equal(mcpBypass.passed, false);
+    assert.equal(mcpBypass.status, 401, 'POST /api/mcp/%2e%2e/login 必须返 401 绝不免登录穿透');
+
+    // 正常 POST /api/login 放行
+    const normalLogin = runPipeline('POST', '/api/login', { authed: false });
+    assert.equal(normalLogin.passed, true);
+
+    // ② 已登录访问 DELETE /api/computer-use/session-grants/%2e%2e/%2e%2e (与 3 层 %2e%2e) 及 backups/%2e%2e/reveal 均返 403 LOCAL_ONLY
+    for (const [m, u] of [
+      ['DELETE', '/api/computer-use/session-grants/%2e%2e/%2e%2e'],
+      ['DELETE', '/api/computer-use/session-grants/%2e%2e/%2e%2e/%2e%2e'],
+      ['POST', '/api/sessions/s1/backups/%2e%2e/reveal'],
+    ]) {
+      const r = runPipeline(m, u, { authed: true });
+      assert.equal(r.passed, false, `${m} ${u} 必须拦截`);
+      assert.equal(r.status, 403, `${m} ${u} 应返 403，实际 ${r.status}`);
+      assert.equal(r.body?.code, 'LOCAL_ONLY', `${m} ${u} 应返 LOCAL_ONLY，实际 ${r.body?.code}`);
+    }
+
+    // ③ standard 档正向白名单双轨 AND 禁 '..' 段
+    const stdDotDot = runPipeline('GET', '/api/mcp/%2e%2e/sessions', { authed: true });
+    assert.equal(stdDotDot.passed, false);
+    assert.equal(stdDotDot.status, 403);
+    assert.equal(stdDotDot.body?.code, 'TUNNEL_SCOPE_RESTRICTED');
+
+    // ④ isActiveSlotAllowedUnderScope 同步核查 sdkMode；pruneLoginFailsMap 抗 NaN/Infinity
+    assert.equal(isActiveSlotAllowedUnderScope('standard', {
+      guiMode: 'default',
+      permissionMode: 'default',
+      effectiveMode: 'default',
+      sdkMode: 'bypassPermissions',
+    }), false, 'slot.sdkMode 为高权限时 standard 档必须拒绝');
+    assert.equal(isStandardManagedTunnelReq({
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: { host: r5Host, 'cf-ray': 'r5-ray' },
+    }), true);
+
+    const nanMap = new Map([
+      ['bad-nan', { count: 6, until: Number.NaN, lastFailAt: Date.now() }],
+      ['locked-real', { count: 6, until: Date.now() + 60_000, lastFailAt: Date.now() }],
+    ]);
+    pruneLoginFailsMap(nanMap, { now: Date.now(), maxEntries: 2, idleTtlMs: 15 * 60_000 });
+    assert.equal(nanMap.has('locked-real'), true);
+    assert.equal(nanMap.has('bad-nan'), false);
+
+    // ⑤ subagents/followup standardScopeClamp + ExitPlanMode 回执校验静态锚点
+    const chatSrc = fs.readFileSync(new URL('../../server/routes/chat.js', import.meta.url), 'utf8');
+    assert.ok(chatSrc.includes('standardScopeClamp: true'), 'POST /subagents/followup 须在 standard 档透传 standardScopeClamp');
+    assert.ok(chatSrc.includes('req?.[INTERNAL_TURN]?.standardScopeClamp === true'), 'handleChatPostInner 须识别 standardScopeClamp 不被 INTERNAL_TURN 跳过');
+    assert.ok(chatSrc.includes("parsePermissionModeReceipt('default', rawReceipt"), 'ExitPlanMode 钳制 default 须核验 setPermissionMode 回执');
+
+    clearActiveManagedTunnel();
+
+    // ⑥ 延迟退出伪子进程实测：启动超时严格保持 504 TUNNEL_START_TIMEOUT（绝不被 exit 重入改为 502），且并发 stop 严格等待子进程彻底退出
+    if (process.platform !== 'win32') {
+      const fakeBinDir = path.join(tmpR5Home, 'bin');
+      fs.mkdirSync(fakeBinDir, { recursive: true });
+      const NON_JWT_TOK = 'cf_timeout_tok_R5_z9y8x7w6v5u4t3s2_PLAIN_SECRET';
+      const pidFile = path.join(tmpR5Home, 'slow-cf.pid');
+      const fakeSlowCf = path.join(fakeBinDir, 'cloudflared');
+      fs.writeFileSync(fakeSlowCf, [
+        '#!/bin/sh',
+        `echo "$$" > "${pidFile}"`,
+        `trap 'sleep 0.35; exit 143' TERM INT`,
+        `echo "INF starting slow fake cloudflared token=${NON_JWT_TOK}" >&2`,
+        'while true; do sleep 0.05; done',
+      ].join('\n'), { mode: 0o755 });
+
+      process.env.PATH = `${fakeBinDir}:/usr/bin:/bin`;
+      const savedNamed = await saveNamedTunnelConfig({ hostname: 'r5-timeout.example.com', token: NON_JWT_TOK });
+      assert.equal(savedNamed.ok, true);
+
+      // 触发 200ms 启动超时，精准等待进入 failStart 的 stopping 杀树阶段后立刻并发调用 stopManagedTunnel()
+      const startP = startManagedTunnel({ mode: 'named', startTimeoutMs: 200 });
+      let sawStopping = false;
+      const waitDeadline = Date.now() + 3000;
+      while (Date.now() < waitDeadline) {
+        const snap = await getTunnelStatusSnapshot({ withVersion: false });
+        if (snap.state === 'stopping') {
+          sawStopping = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(sawStopping, true, '超时触发 failStart 后应进入 stopping 杀树阶段');
+
+      const stopP = stopManagedTunnel();
+      const [startOut, stopOut] = await Promise.all([startP, stopP]);
+
+      assert.equal(startOut.ok, false);
+      assert.equal(startOut.status, 504, `启动超时必须严格保持 504 而非被 exit 重入改成 502，实际 ${startOut.status} (${startOut.code})`);
+      assert.equal(startOut.code, 'TUNNEL_START_TIMEOUT');
+      assert.equal(String(startOut.error || '').includes(NON_JWT_TOK), false, '超时错误绝不得泄露非 eyJ 令牌');
+
+      assert.equal(stopOut.ok, true, `并发 stop 应等旧子进程退出后返回 ok:true，实际 ${JSON.stringify(stopOut)}`);
+      assert.equal(stopOut.status?.state, 'stopped');
+
+      // 并发 stop 返回那一刻，伪子进程必须已经彻底退出
+      const recordedPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+      assert.ok(Number.isInteger(recordedPid) && recordedPid > 0, '应记录到慢退出伪子进程 PID');
+      let stillAlive = true;
+      try {
+        process.kill(recordedPid, 0);
+      } catch (e) {
+        if (e?.code === 'ESRCH') stillAlive = false;
+      }
+      assert.equal(stillAlive, false, `并发 stop 返回 200 时子进程(${recordedPid})必须已彻底退出`);
+
+      // 验证连续新世代使用另一非 eyJ 令牌失败时，旧世代绝不误清本代 activeSecrets
+      const NEXT_GEN_TOK = 'cf_gen2_tok_R5_a1b2c3d4e5f60718_NEXT_SECRET';
+      fs.writeFileSync(fakeSlowCf, [
+        '#!/bin/sh',
+        `echo "ERR gen2 failed with token=${NEXT_GEN_TOK}" >&2`,
+        'exit 1',
+      ].join('\n'), { mode: 0o755 });
+      await saveNamedTunnelConfig({ hostname: 'r5-gen2.example.com', token: NEXT_GEN_TOK });
+      const gen2Out = await startManagedTunnel({ mode: 'named' });
+      assert.equal(gen2Out.ok, false);
+      assert.equal(gen2Out.status, 502);
+      assert.equal(String(gen2Out.error || '').includes(NEXT_GEN_TOK), false, '新世代 failStart 必须完整脱敏非 eyJ 令牌');
+      const gen2Snap = await getTunnelStatusSnapshot({ withVersion: false });
+      assert.equal(String(gen2Snap.lastError || '').includes(NEXT_GEN_TOK), false, '新世代 lastError 必须完整脱敏非 eyJ 令牌');
+    }
+
+    // ⑦ 跨代保护校验：宿主机真实 network.json 全程零变动
+    const hostRealAfter = fs.existsSync(hostRealNetCfg) ? fs.readFileSync(hostRealNetCfg) : null;
+    if (hostRealBefore === null) {
+      assert.equal(hostRealAfter, null, 'R5 测试绝不得在宿主机新建 ~/.claude-gui/network.json');
+    } else {
+      assert.equal(Buffer.compare(hostRealBefore, hostRealAfter), 0, 'R5 测试绝不得改动宿主机 ~/.claude-gui/network.json');
+    }
+  } finally {
+    clearActiveManagedTunnel();
+    await emergencyStopManagedTunnel().catch(() => {});
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
+    if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath;
+    fs.rmSync(tmpR5Home, { recursive: true, force: true });
   }
 });
 

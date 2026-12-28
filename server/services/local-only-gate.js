@@ -8,7 +8,7 @@ import {
   isManagedTunnelReq,
   recordAuditEvent,
 } from './auth.js';
-import { normalizeRequestPath } from '../utils/tunnel-ssh-guard.js';
+import { normalizeRequestPath, pathHasDotDotSegment } from '../utils/tunnel-ssh-guard.js';
 import {
   PATH_GATE_TIMEOUT_MS,
   REALPATH_TIMED_OUT,
@@ -61,13 +61,15 @@ function collapseRawReqPath(raw) {
 }
 
 /**
- * 双轨 OR 前缀匹配（纵深防御）：同时检查 `req.normalizedPath` 与折叠多斜杠后的小写 `req.path`，
+ * 双轨/三轨 OR 前缀匹配（纵深防御）：同时检查 `req.normalizedPath`、`req.literalPath` 与折叠多斜杠后的小写 `req.path`，
  * 任一命中 `prefix`（精确相等或 `${prefix}/` 子路径）即为 true，杜绝任意路径变体绕过 `/api` 前置守卫。
  */
 export function matchesApiPrefix(req, prefix = '/api') {
   const pref = String(prefix || '/api').toLowerCase().replace(/\/+$/, '') || '/';
   const np = typeof req?.normalizedPath === 'string' ? req.normalizedPath : '';
   if (np && matchPrefix(np, pref)) return true;
+  const lp = typeof req?.literalPath === 'string' ? req.literalPath : '';
+  if (lp && matchPrefix(lp, pref)) return true;
   const rp = collapseRawReqPath(req?.path || req?.originalUrl || '');
   if (rp && matchPrefix(rp, pref)) return true;
   return false;
@@ -164,27 +166,22 @@ const CHAT_STREAM_RE = /^\/api\/chat\/[^/]+\/stream$/;
 const PERM_RESPOND_RE = /^\/api\/permissions\/respond\/[^/]+$/;
 
 /**
- * 纯策略判定（供中间件与白盒单测共用）：
- * 返回 { allowed: true } 或 { allowed: false, code, error }。
+ * 单路径策略判定内部实现。
  */
-export function evaluateManagedTunnelPolicy(accessProfile, method, normPath) {
-  const m = String(method || 'GET').toUpperCase();
-  const isRead = m === 'GET' || m === 'HEAD';
-
+function evaluateSingleManagedTunnelPath(profile, m, isRead, targetPath) {
   // 基础认证与健康检查永远放行
   if (
-    (isRead && (normPath === '/api/health' || normPath === '/api/auth-status'))
-    || (m === 'POST' && (normPath === '/api/login' || normPath === '/api/logout'))
+    (isRead && (targetPath === '/api/health' || targetPath === '/api/auth-status'))
+    || (m === 'POST' && (targetPath === '/api/login' || targetPath === '/api/logout'))
   ) {
     return { allowed: true };
   }
 
   // 非 /api 的静态前端资源由外层处理，这里只约束 /api 与 /api/*
-  if (!matchPrefix(normPath, '/api')) {
+  if (!matchPrefix(targetPath, '/api')) {
     return { allowed: true };
   }
 
-  const profile = accessProfile || 'lan-parity';
   if (profile === 'lan-parity') {
     return { allowed: true };
   }
@@ -193,12 +190,12 @@ export function evaluateManagedTunnelPolicy(accessProfile, method, normPath) {
     if (isRead || m === 'OPTIONS') {
       return { allowed: true };
     }
-    if (STANDARD_ALLOWED_NON_READ_EXACT.has(`${m}:${normPath}`)) {
+    if (STANDARD_ALLOWED_NON_READ_EXACT.has(`${m}:${targetPath}`)) {
       return { allowed: true };
     }
     if (
       m === 'POST'
-      && (PERM_RESPOND_RE.test(normPath) || CHAT_STOP_RE.test(normPath) || SESSION_ATTACHMENTS_RE.test(normPath))
+      && (PERM_RESPOND_RE.test(targetPath) || CHAT_STOP_RE.test(targetPath) || SESSION_ATTACHMENTS_RE.test(targetPath))
     ) {
       return { allowed: true };
     }
@@ -211,13 +208,13 @@ export function evaluateManagedTunnelPolicy(accessProfile, method, normPath) {
 
   if (profile === 'readonly-approve') {
     if (isRead) {
-      if (READONLY_APPROVE_READ_EXACT.has(normPath)) return { allowed: true };
+      if (READONLY_APPROVE_READ_EXACT.has(targetPath)) return { allowed: true };
       for (const pref of READONLY_APPROVE_READ_PREFIXES) {
-        if (matchPrefix(normPath, pref)) return { allowed: true };
+        if (matchPrefix(targetPath, pref)) return { allowed: true };
       }
-      if (CHAT_STREAM_RE.test(normPath)) return { allowed: true };
+      if (CHAT_STREAM_RE.test(targetPath)) return { allowed: true };
     }
-    if (m === 'POST' && PERM_RESPOND_RE.test(normPath)) {
+    if (m === 'POST' && PERM_RESPOND_RE.test(targetPath)) {
       return { allowed: true };
     }
     return {
@@ -233,6 +230,42 @@ export function evaluateManagedTunnelPolicy(accessProfile, method, normPath) {
     code: 'TUNNEL_SCOPE_RESTRICTED',
     error: '当前公网访问模式禁止此操作',
   };
+}
+
+/**
+ * 纯策略判定（供中间件与白盒单测共用）：
+ * 对受限正向白名单（standard / readonly-approve）实行双轨 AND 放行：
+ * `normPath` 与 `literalPath` 均须通过白名单且均不得含 `..` 段，彻底封堵 `%2e%2e` 折叠穿透。
+ */
+export function evaluateManagedTunnelPolicy(accessProfile, method, normPath, literalPath = normPath) {
+  const m = String(method || 'GET').toUpperCase();
+  const isRead = m === 'GET' || m === 'HEAD';
+  const profile = accessProfile || 'lan-parity';
+  const lit = typeof literalPath === 'string' && literalPath ? literalPath : normPath;
+
+  if (profile === 'lan-parity') {
+    return { allowed: true };
+  }
+
+  // 受限白名单档位严禁携带任何 '..' 相对路径段（无论 normPath 还是 literalPath）
+  if (
+    (matchPrefix(normPath, '/api') || matchPrefix(lit, '/api'))
+    && (pathHasDotDotSegment(normPath) || pathHasDotDotSegment(lit))
+  ) {
+    return {
+      allowed: false,
+      code: 'TUNNEL_SCOPE_RESTRICTED',
+      error: '当前公网访问模式禁止包含相对路径跳转的 API 请求',
+    };
+  }
+
+  const vNorm = evaluateSingleManagedTunnelPath(profile, m, isRead, normPath);
+  if (!vNorm.allowed) return vNorm;
+  if (lit !== normPath) {
+    const vLit = evaluateSingleManagedTunnelPath(profile, m, isRead, lit);
+    if (!vLit.allowed) return vLit;
+  }
+  return { allowed: true };
 }
 
 // ── 3. Body 级细粒度策略守卫（位于 express.json() 之后，路由入口首位） ──────
@@ -254,10 +287,17 @@ export function clampStandardPermissionMode(req, mode) {
   return resolveStandardSafePermissionMode(mt.accessProfile, mode);
 }
 
-/** 纯判定：目标活跃会话槽在指定公网策略下是否允许继续注入/执行（standard 档禁高权限槽）。 */
+/** 判断当前请求是否处于活跃动态托管隧道的 standard 档（供内部回合透传守卫标记）。 */
+export function isStandardManagedTunnelReq(req) {
+  if (!isManagedTunnelReq(req)) return false;
+  const mt = getActiveManagedTunnel();
+  return Boolean(mt && mt.accessProfile === 'standard');
+}
+
+/** 纯判定：目标活跃会话槽在指定公网策略下是否允许继续注入/执行（standard 档禁高权限槽，覆盖 guiMode/permissionMode/effectiveMode/sdkMode）。 */
 export function isActiveSlotAllowedUnderScope(accessProfile, slot) {
   if (accessProfile !== 'standard' || !slot) return true;
-  for (const m of [slot.guiMode, slot.permissionMode, slot.effectiveMode]) {
+  for (const m of [slot.guiMode, slot.permissionMode, slot.effectiveMode, slot.sdkMode]) {
     if (!STANDARD_SAFE_PERMISSION_MODES.has(m)) return false;
   }
   return true;
@@ -332,7 +372,7 @@ export function pruneLoginFailsMap(map, {
     let earliestKey;
     let earliestUntil = Infinity;
     for (const [k, r] of map.entries()) {
-      const u = typeof r?.until === 'number' ? r.until : 0;
+      const u = Number.isFinite(r?.until) ? r.until : 0;
       if (earliestKey === undefined || u < earliestUntil) {
         earliestUntil = u;
         earliestKey = k;
@@ -457,7 +497,7 @@ export function checkPermissionRespondScopeBody(req, res) {
 
 // ── 4. 应用级 Express 中间件 ─────────────────────────────────────────────────
 
-/** 挂载在所有门禁最前：强制校验原始 request-target 并写入 req.normalizedPath。 */
+/** 挂载在所有门禁最前：强制校验原始 request-target 并写入 req.normalizedPath 与 req.literalPath（单次逐段解码）。 */
 export function pathNormalizationMiddleware(req, res, next) {
   const rawTarget = typeof req.originalUrl === 'string' ? req.originalUrl : req.url;
   const parsed = normalizeRequestPath(rawTarget);
@@ -466,17 +506,29 @@ export function pathNormalizationMiddleware(req, res, next) {
     return res.status(400).json({ ok: false, code: parsed.code, error: parsed.error });
   }
   req.normalizedPath = parsed.normPath;
+  req.literalPath = parsed.literalPath;
+  req.hasDotDotSegment = parsed.hasDotDotSegment;
   return next();
 }
 
-/** 挂载在 authMiddleware 之后：执行绝对 LOCAL_ONLY、公网终端隔离与动态托管分级策略。 */
+/** 挂载在 authMiddleware 之后：执行绝对 LOCAL_ONLY（双轨 OR 拦截）、公网终端隔离与动态托管分级策略（双轨 AND 放行）。 */
 export function localOnlyAndScopeGateMiddleware(req, res, next) {
   if (isLocalReq(req)) return next();
 
-  const normPath = req.normalizedPath || normalizeRequestPath(req.originalUrl || req.url).normPath || '/';
+  let normPath = req.normalizedPath;
+  let literalPath = req.literalPath;
+  if (!normPath || !literalPath) {
+    const parsed = normalizeRequestPath(req.originalUrl || req.url);
+    normPath = normPath || parsed.normPath || '/';
+    literalPath = literalPath || parsed.literalPath || normPath;
+  }
   const source = isAnyTunnelReq(req) ? 'tunnel' : 'lan';
 
-  if (isAbsoluteLocalOnlyEndpoint(req.method, normPath)) {
+  // 黑名单 / 绝对 LOCAL_ONLY 路由：双轨 OR 拦截（normalizedPath 或 literalPath 任一命中即拒 403）
+  if (
+    isAbsoluteLocalOnlyEndpoint(req.method, normPath)
+    || (literalPath !== normPath && isAbsoluteLocalOnlyEndpoint(req.method, literalPath))
+  ) {
     res.setHeader('Cache-Control', 'no-store');
     recordAuditEvent({
       event: 'local_only_blocked',
@@ -491,7 +543,7 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
     });
   }
 
-  if (isAnyTunnelReq(req) && matchPrefix(normPath, '/api/terminal')) {
+  if (isAnyTunnelReq(req) && (matchPrefix(normPath, '/api/terminal') || matchPrefix(literalPath, '/api/terminal'))) {
     res.setHeader('Cache-Control', 'no-store');
     recordAuditEvent({
       event: 'local_only_blocked',
@@ -508,7 +560,7 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
 
   if (isManagedTunnelReq(req)) {
     const mt = getActiveManagedTunnel();
-    const verdict = evaluateManagedTunnelPolicy(mt?.accessProfile || 'lan-parity', req.method, normPath);
+    const verdict = evaluateManagedTunnelPolicy(mt?.accessProfile || 'lan-parity', req.method, normPath, literalPath);
     if (!verdict.allowed) {
       res.setHeader('Cache-Control', 'no-store');
       recordAuditEvent({

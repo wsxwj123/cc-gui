@@ -56,7 +56,10 @@ import {
   checkActiveSlotStandardScope,
   checkChatScopeBody,
   clampStandardPermissionMode,
+  isActiveSlotAllowedUnderScope,
+  isStandardManagedTunnelReq,
   resolveExitPlanApprovedMode,
+  resolveStandardSafePermissionMode,
 } from '../services/local-only-gate.js';
 import { SERVER_EPOCH } from '../utils/server-epoch.js';
 import { recordDraftSessionBinding } from '../services/draft-session-bindings.js';
@@ -2809,24 +2812,48 @@ export function makeCanUseTool(slot) {
       const r = await ask();
       if (r.decision === 'allow') {
         // 批准计划 → 默认切到执行档(写仍弹窗)；若经公网动态托管 standard / readonly-approve 审批，
-        // 强制钳制为 'default' 并同步回传会话级 setMode:'default' 与 SDK setPermissionMode('default')，杜绝隐式升权至 acceptEdits。
+        // 强制钳制为 'default' 并核验 SDK setPermissionMode('default') 回执：仅确认成功才更新 sdkMode 并放行，
+        // 回执失败/超时/非 default 一律 fail-closed 拒绝，杜绝隐式升权至 acceptEdits。
         const nextMode = resolveExitPlanApprovedMode(r.clampPlanExitToDefault === true);
-        slot.guiMode = nextMode;
-        slot.permissionMode = nextMode;
-        slot.effectiveMode = nextMode;
         if (nextMode === 'default') {
-          slot.sdkMode = 'default';
           if (typeof slot.query?.setPermissionMode === 'function') {
             try {
-              await withControlTimeout(slot.query.setPermissionMode('default'), REUSE_HOT_SWITCH_TIMEOUT_MS, '计划批准保持默认档');
-            } catch { /* 下方 updatedPermissions 与 preToolUseDecision 提权守卫继续兜底 */ }
+              const rawReceipt = await withControlTimeout(
+                slot.query.setPermissionMode('default'),
+                REUSE_HOT_SWITCH_TIMEOUT_MS,
+                '计划批准保持默认档',
+              );
+              const receipt = parsePermissionModeReceipt('default', rawReceipt, {
+                expectReceipt: slotExpectsPermissionReceipt(slot),
+              });
+              if (receipt.status === 'invalid' || receipt.mode !== 'default') {
+                console.warn(`[chat] ExitPlanMode 钳制 default 回执未通过(${receipt.reason || receipt.mode || 'unknown'})，拒绝放行`);
+                return {
+                  behavior: 'deny',
+                  message: '当前公网访问模式禁止退出规划后提升权限档位，且未能确认会话保持默认确认档，请在本机继续操作。',
+                };
+              }
+              slot.sdkMode = 'default';
+            } catch (err) {
+              console.warn('[chat] ExitPlanMode 钳制 default 切档失败，拒绝放行:', err?.message || err);
+              return {
+                behavior: 'deny',
+                message: '当前公网访问模式禁止退出规划后提升权限档位，切回默认确认档失败，请在本机继续操作。',
+              };
+            }
           }
+          slot.guiMode = 'default';
+          slot.permissionMode = 'default';
+          slot.effectiveMode = 'default';
           return {
             behavior: 'allow',
             updatedInput: input,
             updatedPermissions: [{ type: 'setMode', mode: 'default', destination: 'session' }],
           };
         }
+        slot.guiMode = nextMode;
+        slot.permissionMode = nextMode;
+        slot.effectiveMode = nextMode;
         return { behavior: 'allow', updatedInput: input };
       }
       // 切档重裁(resolvePendingForSession)送来的 U5 deny:用户已切出规划,不能再附
@@ -4243,12 +4270,19 @@ async function handleChatPostInner(req, res, contCtx) {
   //     保持请求档位 —— 那种情况切档接口本身回 attempted 0,界面档位就是请求档位。
   //   · 覆盖后本条请求的 auto 降级不再适用:界面档位已经由那次切档决定,别把旧降级再报给客户端。
   // 复用路径在锁内、热切之前调;冷启路径在建 slot 之前调(两处之后都有一段同步区,见各自注释)。
+  // r335: 统一计算当前请求（含经 standardScopeClamp 透传的 subagents/followup 内部回合）的 standard 档权限钳制函数
+  const isStandardScopeClamped = req?.[INTERNAL_TURN]?.standardScopeClamp === true
+    || (!req?.[INTERNAL_TURN] && isStandardManagedTunnelReq(req));
+  const clampModeForRequest = (mode) => (
+    isStandardScopeClamped ? resolveStandardSafePermissionMode('standard', mode) : mode
+  );
+
   const applyModeGeneration = () => {
     if (!sessionId) return;
     const st = sessionModeGenerations.get(sessionModeStateKey(sessionId));
     if (!st || st.gen === modeGenAtEntry || !st.confirmedMode) return;
     if (!VALID_PERMISSION_MODES.has(st.confirmedMode)) return;
-    chosenMode = req?.[INTERNAL_TURN] ? st.confirmedMode : clampStandardPermissionMode(req, st.confirmedMode);
+    chosenMode = clampModeForRequest(st.confirmedMode);
     sdkPermMode = sdkModeForGuiMode(chosenMode);
     autoGate.downgraded = null;
     downgradeFields = {};
@@ -4455,6 +4489,11 @@ async function handleChatPostInner(req, res, contCtx) {
           // 没回应(r151e ④:之前没有超时,进程活着却不回应时用户发的这条消息一直挂着)→ 放弃复用关旧开新。
           // r151f 修法 3/5:与 POST /chat/permission-mode 共用按会话的锁(按发起顺序逐个执行);5 秒没回应 → 中止旧进程(它被后台命令
           // 保活时不再带着旧档位一直留着);明确失败照旧置关闭中、关输入(回合间空闲,手上没有回合)。中止 / 关闭在锁内做完才放下一个。
+          // 公网 standard 档（含 subagents/followup 透传 standardScopeClamp）下：高权限空闲槽若无可用 setPermissionMode 热切能力，直接中止转冷启
+          if (isStandardScopeClamped && !isActiveSlotAllowedUnderScope('standard', s) && typeof s.query?.setPermissionMode !== 'function') {
+            abortUnswitchedSlot(s);
+            return 'stale';
+          }
           let reuseModeMismatch = null;
           if (sdkPermMode !== s.sdkMode) {
             try {
@@ -4467,8 +4506,8 @@ async function handleChatPostInner(req, res, contCtx) {
               }
               if (receipt.mode !== sdkPermMode) {
                 const requestedForMismatch = chosenMode;
-                // 公网 standard 档下若热切回执拒绝降档并停留在高权限模式，绝不复用该空闲槽，强制中止转冷启
-                if (!req?.[INTERNAL_TURN] && clampStandardPermissionMode(req, receipt.mode) !== receipt.mode) {
+                // 公网 standard 档（含 subagents/followup 内部回合）下若热切回执拒绝降档并停留在高权限模式，绝不复用该空闲槽，强制中止转冷启
+                if (clampModeForRequest(receipt.mode) !== receipt.mode) {
                   abortUnswitchedSlot(s);
                   return 'stale';
                 }
@@ -8754,9 +8793,11 @@ router.post('/subagents/followup', async (req, res) => {
     ...(typeof body.clientTurnId === 'string' && body.clientTurnId ? { clientTurnId: body.clientTurnId } : {}),
   };
 
+  const standardScopeClamp = isStandardManagedTunnelReq(req);
   try {
     const out = await startInternalTurn(turnBody, {
       kind: 'subagent-followup',
+      ...(standardScopeClamp ? { standardScopeClamp: true } : {}),
       guard: {
         kind: 'subagent-followup',
         expectedAgentId: agentId,
