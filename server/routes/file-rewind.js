@@ -131,7 +131,7 @@ async function withExecutor(d, { sessionId, messageUuid, cwd, records }, flow) {
   // 把判定写进缓存,起进程的同步检查(launch-gate.js)随之放行。常驻进程那条路不起新进程,不在这里判。
   const deny = await d.trustGate(sideCwd);
   if (deny) return http(deny.status, deny.body);
-  const { env, claudePath } = d.sideLaunch();
+  const { env, claudePath } = d.sideLaunch(sideCwd);
   const side = await d.sideRewind({ sessionId, cwd: sideCwd, env, claudePath, timeoutMs: d.sideTimeoutMs },
     (rewind) => flow((dryRun) => rewind(messageUuid, { dryRun }), sideCwd));
   return side && side.busy === true ? { busy: true } : side;

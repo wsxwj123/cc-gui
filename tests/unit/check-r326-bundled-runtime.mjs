@@ -17,7 +17,9 @@ import {
   extract7zSfxSafely,
   extractTarBufferSafely,
   extractZipSafely,
+  isDirectCliEntry,
   parsePaxRecords,
+  parseTarOctal,
   runPostSignSmokeTests,
   verifyBinaryArch,
 } from '../../scripts/prepare-bundled-runtime.mjs';
@@ -738,5 +740,45 @@ await withTmpAsync('r2-zip-bounds', async (tmp) => {
   fs.writeFileSync(badDeflate, Buffer.concat([lfh, nb, cd2, nb, eocd2]));
   await assert.rejects(() => extractZipSafely(badDeflate, tmp, { maxExtractedBytes: 1024, maxEntries: 10 }), /压缩长度非法/);
 });
+
+// ── 7. R4 回归单测（isDirectCliEntry realpath/大小写 与 parseTarOctal base-256/八进制）──
+if (process.platform !== 'win32') {
+  withTmp('r4-direct-entry', (tmp) => {
+    const realFile = path.join(tmp, 'real.mjs');
+    const symFile = path.join(tmp, 'link.mjs');
+    fs.writeFileSync(realFile, '// stub\n');
+    fs.symlinkSync(realFile, symFile);
+    assert.equal(isDirectCliEntry(symFile, `file://${realFile}`, 'darwin'), true, 'R4: 符号链入口须经 realpath 匹配');
+    assert.equal(
+      isDirectCliEntry('C:\\Foo\\Script.mjs', 'file:///c:/foo/script.mjs', 'win32', (p) => p),
+      true,
+      'R4: Windows 路径大小写差异须归一匹配',
+    );
+  });
+}
+
+{
+  // 正数 base-256: 0x80 + 0x0100 = 256
+  const posBase256 = Buffer.alloc(12, 0);
+  posBase256[0] = 0x80;
+  posBase256[10] = 0x01;
+  posBase256[11] = 0x00;
+  assert.equal(parseTarOctal(posBase256), 256, 'R4: 正数 GNU base-256 须正确解析');
+
+  // 负数 base-256: 0xff 开头须拒收
+  const negBase256 = Buffer.alloc(12, 0xff);
+  assert.throws(() => parseTarOctal(negBase256), /负数/);
+
+  // 超 Number.MAX_SAFE_INTEGER 的 base-256 须拒收
+  const hugeBase256 = Buffer.alloc(12, 0);
+  hugeBase256[0] = 0x80;
+  hugeBase256[1] = 0x01;
+  assert.throws(() => parseTarOctal(hugeBase256), /安全整数上限/);
+
+  // 畸形八进制 "10xyz" 须拒收，合法八进制 "0000755\0" 正常解析
+  assert.throws(() => parseTarOctal(Buffer.from('10xyz\0', 'ascii')), /八进制/);
+  assert.equal(parseTarOctal(Buffer.from('0000755\0', 'ascii')), 0o755);
+  assert.equal(parseTarOctal(Buffer.from('\0\0\0', 'ascii')), 0);
+}
 
 console.log('PASS check-r326-bundled-runtime');

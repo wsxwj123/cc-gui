@@ -1327,8 +1327,8 @@ const LEVEL_GRACE_MS = 1500;
 const resolveUserClaude = resolveSdkClaude;
 
 // r217(接口 3.0.5):回退校验进程用与这个会话发送时相同的环境与命令行路径(发送见 chatRoute 里的 childEnv 与 claudePath)。
-export function rewindProbeLaunch() {
-  return { env: cleanChildEnv(), claudePath: resolveUserClaude() };
+export function rewindProbeLaunch(workspaceCwd = null) {
+  return { env: cleanChildEnv({ workspaceCwd }), claudePath: resolveUserClaude() };
 }
 
 // 可控异步输入流:首条用户消息推进去后保持打开作 control 通道(setPermissionMode /

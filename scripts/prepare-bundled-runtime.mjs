@@ -747,17 +747,31 @@ function createArchiveValidator(tool) {
 
 // ── TAR（.tar.gz / .tar.xz）安全预检与流式提取 ──────────────────────────────
 
-function parseTarOctal(buf) {
-  const s = buf.toString('ascii').replace(/\0.*$/, '').trim();
-  if (!s) return 0;
-  if (buf[0] & 0x80) {
-    // GNU base-256 整数
-    let val = 0n;
-    for (let i = 1; i < buf.length; i += 1) val = (val << 8n) | BigInt(buf[i]);
+export function parseTarOctal(buf) {
+  if (!buf || buf.length === 0) return 0;
+  if ((buf[0] & 0x80) !== 0) {
+    // GNU base-256 整数（最高位为 1）；bit 6 为 1 表示负数编码，一律拒绝
+    if ((buf[0] & 0x40) !== 0) {
+      throw new FatalContractError('TAR 头 GNU base-256 字段不支持负数编码');
+    }
+    let val = BigInt(buf[0] & 0x3f);
+    for (let i = 1; i < buf.length; i += 1) {
+      val = (val << 8n) | BigInt(buf[i]);
+    }
+    if (val > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new FatalContractError(`TAR 头 GNU base-256 数值超出安全整数上限: ${val.toString()}`);
+    }
     return Number(val);
   }
+  const s = buf.toString('ascii').replace(/\0.*$/, '').trim();
+  if (!s) return 0;
+  if (!/^[0-7]+$/.test(s)) {
+    throw new FatalContractError(`TAR 头八进制数值字段非法: ${s}`);
+  }
   const n = parseInt(s, 8);
-  if (!Number.isFinite(n) || n < 0) throw new FatalContractError(`TAR 头数值字段非法: ${s}`);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new FatalContractError(`TAR 头数值字段非法或溢出: ${s}`);
+  }
   return n;
 }
 
@@ -2187,7 +2201,8 @@ async function main() {
     signMacBinaries(stageDir, opts.platform, targetSigMode);
     runPostSignSmokeTests(stageDir, selectedTools, opts.target);
 
-    // ③ 暂存目录内生成最终 manifest.json
+    // ③ 生成 manifest.json 前复核 stageDir 无越界符号链
+    checkNoEscapingSymlinks(stageDir, fs.realpathSync(stageDir));
     const manifest = buildManifest(stageDir, opts.target, selectedTools, targetSigMode, opts.platform);
     fs.writeFileSync(path.join(stageDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
 
@@ -2199,8 +2214,32 @@ async function main() {
   }
 }
 
-const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isDirectRun) {
+export function isDirectCliEntry(argv1, metaUrl, platform = process.platform, realpathFn = fs.realpathSync) {
+  if (!argv1 || !metaUrl) return false;
+  const resolveSafe = (p) => {
+    try {
+      const real = realpathFn.native ? realpathFn.native(p) : realpathFn(p);
+      return typeof real === 'string' && real ? real : path.resolve(p);
+    } catch {
+      return path.resolve(p);
+    }
+  };
+  let metaPath;
+  try {
+    metaPath = fileURLToPath(metaUrl, { windows: platform === 'win32' });
+  } catch {
+    metaPath = fileURLToPath(metaUrl);
+  }
+  let a = resolveSafe(argv1);
+  let b = resolveSafe(metaPath);
+  if (platform === 'win32') {
+    a = a.replace(/\//g, '\\').toLowerCase();
+    b = b.replace(/\//g, '\\').toLowerCase();
+  }
+  return a === b;
+}
+
+if (isDirectCliEntry(process.argv[1], import.meta.url)) {
   main().catch((err) => {
     fail(err?.message || String(err), 1);
   });

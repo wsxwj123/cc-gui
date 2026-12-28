@@ -1199,11 +1199,20 @@ fn resolve_bundled_runtime_in(
                 }));
             }
         };
-        if std::fs::metadata(&manifest_path).map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
-            return Err(Some(BundledFailure {
-                reason: "validation_failed",
-                detail: "manifest.json exceeds 1 MiB limit".to_string(),
-            }));
+        match std::fs::symlink_metadata(&manifest_path) {
+            Ok(meta) if !is_reparse_or_symlink(&meta) && meta.is_file() && meta.len() <= 1024 * 1024 => {}
+            Ok(meta) if meta.len() > 1024 * 1024 => {
+                return Err(Some(BundledFailure {
+                    reason: "validation_failed",
+                    detail: "manifest.json exceeds 1 MiB limit".to_string(),
+                }));
+            }
+            _ => {
+                return Err(Some(BundledFailure {
+                    reason: "validation_failed",
+                    detail: "manifest.json metadata invalid or symlink".to_string(),
+                }));
+            }
         }
         let mut node_segs: Vec<&str> = rel_prefix.to_vec();
         node_segs.push("bin");

@@ -284,7 +284,7 @@ async function probeRewind(sid, state, plan, { version, signal = null, waitMs = 
     const deny = await workspaceTrustGate(probeCwd);
     if (deny) return { ok: false, status: deny.status, code: deny.body.code, error: deny.body.error, trust: deny.body.trust };
   }
-  const { env, claudePath } = rewindProbeLaunch();
+  const { env, claudePath } = rewindProbeLaunch(probeCwd);
   const key = JSON.stringify([sid, plan.forkAtUuid, plan.dropsTurnUuid ?? null, version]);
   let out;
   try {
