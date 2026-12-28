@@ -52,7 +52,7 @@ export { evaluateInternalTurnGuard };
 import { broadcast, clients, broadcastSessionFileChange } from '../broadcast.js';
 import { watchNewSessionFile } from '../utils/new-session-file-watch.js';
 import { isLocalReq } from '../services/auth.js';
-import { checkChatScopeBody } from '../services/local-only-gate.js';
+import { checkChatScopeBody, clampStandardPermissionMode } from '../services/local-only-gate.js';
 import { SERVER_EPOCH } from '../utils/server-epoch.js';
 import { recordDraftSessionBinding } from '../services/draft-session-bindings.js';
 import { cliSupportsSnapshotFlag, snapshotFlagOn, primeHelpCache } from '../utils/prompt-cache-env.js';
@@ -8543,6 +8543,7 @@ async function probeWorkflowInnerTranscript(projectsRealRoot, projectHash, paren
  * r317:向历史已结束普通子代理复开追问（严守定案 3：仅历史已结束普通子代理，零手写 JSONL，注册于 /stop-task 锁区之外）。
  */
 router.post('/subagents/followup', async (req, res) => {
+  if (!checkChatScopeBody(req, res)) return;
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const parentSessionId = typeof body.parentSessionId === 'string' ? body.parentSessionId : '';
   const projectHash = typeof body.projectHash === 'string' ? body.projectHash : '';
@@ -8616,7 +8617,9 @@ router.post('/subagents/followup', async (req, res) => {
   ) {
     return res.status(409).json({ ok: false, code: 'SUBAGENT_PLAN_MODE_FORBIDDEN', error: '当前会话处于只读规划模式，无法复开子代理追问' });
   }
-  const effectiveMode = liveMode || (hasExplicitNonPlanMode ? reqMode : (recorded.permissionMode || 'default'));
+  const rawEffectiveMode = liveMode || (hasExplicitNonPlanMode ? reqMode : (recorded.permissionMode || 'default'));
+  // r335: 公网动态托管 standard 档禁止继承非安全历史/活跃 permissionMode（如 bypassPermissions/auto/dontAsk/acceptEdits），强制收紧为 default
+  const effectiveMode = clampStandardPermissionMode(req, rawEffectiveMode);
 
   // 5) 工作流内子代理拦截（前端 key 形态）
   if (toolUseId.startsWith('agent-')) {

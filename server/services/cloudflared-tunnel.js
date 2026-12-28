@@ -267,7 +267,7 @@ function clearTimers() {
 }
 
 const CF_ENV_POSIX_ALLOW = new Set([
-  'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'TMPDIR',
+  'PATH', 'USER', 'LOGNAME', 'LANG', 'TMPDIR',
   'SSL_CERT_FILE', 'SSL_CERT_DIR',
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
   'http_proxy', 'https_proxy', 'no_proxy',
@@ -275,7 +275,7 @@ const CF_ENV_POSIX_ALLOW = new Set([
 
 const CF_ENV_WIN_ALLOW_LOWER = new Set([
   'systemroot', 'windir', 'comspec', 'pathext', 'temp', 'tmp',
-  'userprofile', 'appdata', 'localappdata', 'path',
+  'appdata', 'localappdata', 'path',
   'http_proxy', 'https_proxy', 'no_proxy',
 ]);
 
@@ -474,11 +474,15 @@ async function stopManagedTunnelInternal({
   const prevState = tunnelState;
   const wasRunningOrStarting = prevState === 'running' || prevState === 'starting' || Boolean(activeChild);
 
-  // 紧急关停无条件唤醒非空挂起 start（含锁内首字节等待、启动等待与刚切入 running 等待快照的瞬态窗口），立即返 502 TUNNEL_START_FAILED
-  if (emergency && typeof pendingStartRejector === 'function') {
+  // 无论普通 stop 还是紧急关停，只要存在挂起 start 即无条件唤醒并清空，防止并发中断时 start Promise 永久挂死
+  if (typeof pendingStartRejector === 'function') {
     const rejector = pendingStartRejector;
     pendingStartRejector = null;
-    rejector({ status: 502, code: 'TUNNEL_START_FAILED', error: '公网隧道在启动过程中已被紧急关停中止' });
+    rejector({
+      status: 502,
+      code: 'TUNNEL_START_FAILED',
+      error: emergency ? '公网隧道在启动过程中已被紧急关停中止' : '公网隧道启动已被停止操作中断',
+    });
   }
 
   const doStop = async () => {
@@ -700,6 +704,9 @@ export async function startManagedTunnel({
   if (!prep.ok) return prep;
 
   const { gen, child, namedCfg, earlyChunks, earlyError, earlyExit } = prep;
+  if (gen !== generation) {
+    return { ok: false, status: 502, code: 'TUNNEL_START_FAILED', error: '公网隧道启动已被中断' };
+  }
 
   return new Promise((resolve) => {
     let settled = false;
@@ -718,6 +725,10 @@ export async function startManagedTunnel({
     const abortFromEmergency = (errPayload) => {
       finish({ ok: false, ...errPayload });
     };
+    if (gen !== generation) {
+      finish({ ok: false, status: 502, code: 'TUNNEL_START_FAILED', error: '公网隧道启动已被中断' });
+      return;
+    }
     pendingStartRejector = abortFromEmergency;
 
     const failStart = async (status, code, msg) => {
@@ -779,7 +790,13 @@ export async function startManagedTunnel({
       notifyLocalStatus();
       // 不让外部版本探针阻塞就绪：直接复用已缓存版本号
       const status = await getTunnelStatusSnapshot({ withVersion: false });
-      if (gen !== generation || settled) return;
+      if (gen !== generation) {
+        if (!settled) {
+          finish({ ok: false, status: 502, code: 'TUNNEL_START_FAILED', error: '公网隧道启动已被中断' });
+        }
+        return;
+      }
+      if (settled) return;
       finish({ ok: true, status });
     };
 

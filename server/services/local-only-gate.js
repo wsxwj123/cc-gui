@@ -217,7 +217,45 @@ export function evaluateManagedTunnelPolicy(accessProfile, method, normPath) {
 
 const STANDARD_SAFE_PERMISSION_MODES = new Set([undefined, null, '', 'default', 'plan']);
 
-/** 检查 POST /api/chat、/chat/queue、/chat/queue/promote、/chat/steer 的 permissionMode 提权。 */
+/** 纯判定：在动态托管 standard 档下，把任何非安全历史/活会话 permissionMode 强制收紧为 'default'。 */
+export function resolveStandardSafePermissionMode(accessProfile, mode) {
+  if (accessProfile !== 'standard') return mode;
+  if (STANDARD_SAFE_PERMISSION_MODES.has(mode)) return mode || 'default';
+  return 'default';
+}
+
+/** 请求级封装：当请求来自活跃动态托管隧道 standard 档时，禁止继承非安全 permissionMode。 */
+export function clampStandardPermissionMode(req, mode) {
+  if (!isManagedTunnelReq(req)) return mode;
+  const mt = getActiveManagedTunnel();
+  if (!mt) return mode;
+  return resolveStandardSafePermissionMode(mt.accessProfile, mode);
+}
+
+/** 清理登录失败限速表：先清过期，满额时优先淘汰未锁定/已解锁 IP，保留活跃锁定条目防随机 IP 泛洪挤出。 */
+export function pruneLoginFailsMap(map, {
+  now = Date.now(),
+  maxEntries = 1024,
+  idleTtlMs = 15 * 60_000,
+} = {}) {
+  for (const [k, r] of map.entries()) {
+    const expired = !(r.until > now) && (now - (r.lastFailAt || 0) >= idleTtlMs);
+    if (expired) map.delete(k);
+  }
+  if (map.size >= maxEntries) {
+    for (const [k, r] of map.entries()) {
+      if (map.size < maxEntries) break;
+      if (!(r.until > now)) map.delete(k);
+    }
+  }
+  while (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
+/** 检查 POST /api/chat、/chat/queue、/chat/queue/promote、/chat/steer、/subagents/followup 的 permissionMode 提权。 */
 export function checkChatScopeBody(req, res) {
   if (!isManagedTunnelReq(req)) return true;
   const mt = getActiveManagedTunnel();

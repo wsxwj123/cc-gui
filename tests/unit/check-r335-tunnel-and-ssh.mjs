@@ -34,11 +34,20 @@ import {
 } from '../../server/utils/tunnel-ssh-guard.js';
 
 import {
+  checkChatScopeBody,
+  clampStandardPermissionMode,
   evaluateManagedTunnelPolicy,
   isAbsoluteLocalOnlyEndpoint,
   isReadonlySafeUpdatedInput,
   isRemoteSensitiveHomePath,
+  pruneLoginFailsMap,
+  resolveStandardSafePermissionMode,
 } from '../../server/services/local-only-gate.js';
+
+import {
+  clearActiveManagedTunnel,
+  setActiveManagedTunnel,
+} from '../../server/services/auth.js';
 
 import { buildIsolatedCloudflaredEnv } from '../../server/services/cloudflared-tunnel.js';
 import { listRemoteHosts, resolveRemoteHostForTerminal } from '../../server/services/remote-hosts.js';
@@ -804,6 +813,105 @@ await test('R2 加固：validateSshHost 拒首尾空白、带空格探测脚本�
   });
   assert.equal(namedCfEnv.TUNNEL_TOKEN, 'named-token-only');
   assert.equal('AWS_ACCESS_KEY_ID' in namedCfEnv, false);
+
+  // 6) R3: Windows 混合大小写 UserProfile / POSIX HOME 绝不产生双键残留
+  const winCfEnv = buildIsolatedCloudflaredEnv('C:\\Users\\iso\\.claude-gui\\cf', {
+    platform: 'win32',
+    baseEnv: {
+      Path: 'C:\\Windows\\System32',
+      SystemRoot: 'C:\\Windows',
+      UserProfile: 'C:\\Users\\real-host',
+      USERPROFILE: 'C:\\Users\\real-host-upper',
+      AWS_SECRET_ACCESS_KEY: 'nope',
+    },
+  });
+  const upKeys = Object.keys(winCfEnv).filter((k) => k.toLowerCase() === 'userprofile');
+  assert.deepEqual(upKeys, ['USERPROFILE'], 'Windows 隔离环境只能有唯一 USERPROFILE 键，不得残留混合大小写 UserProfile');
+  assert.equal(winCfEnv.USERPROFILE, 'C:\\Users\\iso\\.claude-gui\\cf');
+  assert.equal(winCfEnv.HOME, 'C:\\Users\\iso\\.claude-gui\\cf');
+  assert.equal('AWS_SECRET_ACCESS_KEY' in winCfEnv, false);
+});
+
+await test('R3 收口：subagents/followup 在 standard 档阻断提权与历史降级收紧 + _pruneLoginFails 优先保活跃锁定条目', () => {
+  // 1) 静态锚点验证 chat.js 中 POST /subagents/followup 入口调用 checkChatScopeBody 并经 clampStandardPermissionMode 收紧
+  const chatSrc = fs.readFileSync(new URL('../../server/routes/chat.js', import.meta.url), 'utf8');
+  const followupIdx = chatSrc.indexOf("router.post('/subagents/followup'");
+  assert.ok(followupIdx > 0, '应定位到 POST /subagents/followup 路由');
+  const followupSlice = chatSrc.slice(followupIdx, followupIdx + 4200);
+  assert.ok(followupSlice.includes('if (!checkChatScopeBody(req, res)) return;'), 'POST /subagents/followup 入口须调用 checkChatScopeBody');
+  assert.ok(followupSlice.includes('clampStandardPermissionMode(req,'), 'POST /subagents/followup 须用 clampStandardPermissionMode 收紧历史/活跃权限档位');
+
+  // 2) 运行态动态托管 standard 档下：显式传 bypassPermissions → 403 TUNNEL_SCOPE_RESTRICTED；历史 bypassPermissions/auto/dontAsk/acceptEdits → 降级 default
+  const host = 'r335-std-followup.trycloudflare.com';
+  setActiveManagedTunnel({
+    hostname: host,
+    mode: 'quick',
+    accessProfile: 'standard',
+    startedAt: Date.now(),
+    expiresAt: Date.now() + 3600_000,
+    durationMinutes: 60,
+    epoch: 'r3-unit-epoch',
+  });
+  try {
+    const makeReq = (body) => ({
+      method: 'POST',
+      normalizedPath: '/api/subagents/followup',
+      originalUrl: '/api/subagents/followup',
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: { host, 'cf-ray': 'r3-test', 'cf-connecting-ip': '203.0.113.55' },
+      body,
+    });
+    for (const badMode of ['bypassPermissions', 'auto', 'dontAsk', 'acceptEdits']) {
+      let statusCode = 0;
+      let payload = null;
+      const res = {
+        setHeader() {},
+        status(code) { statusCode = code; return this; },
+        json(obj) { payload = obj; return this; },
+      };
+      const ok = checkChatScopeBody(makeReq({ permissionMode: badMode }), res);
+      assert.equal(ok, false, `standard 档 /subagents/followup 显式传 ${badMode} 必须拦截`);
+      assert.equal(statusCode, 403);
+      assert.equal(payload?.code, 'TUNNEL_SCOPE_RESTRICTED');
+
+      // 未显式传 permissionMode 时，历史/活会话非安全档位必须强制降级为 default
+      assert.equal(clampStandardPermissionMode(makeReq({}), badMode), 'default', `standard 档历史 ${badMode} 必须收紧为 default`);
+      assert.equal(resolveStandardSafePermissionMode('standard', badMode), 'default');
+    }
+    assert.equal(clampStandardPermissionMode(makeReq({}), 'default'), 'default');
+    assert.equal(clampStandardPermissionMode(makeReq({}), 'plan'), 'plan');
+    assert.equal(resolveStandardSafePermissionMode('lan-parity', 'bypassPermissions'), 'bypassPermissions');
+  } finally {
+    clearActiveManagedTunnel();
+  }
+
+  // 3) pruneLoginFailsMap：满额时优先淘汰未锁定 IP，完整保留正在锁定中的暴力破解源
+  const now = 1_700_000_000_000;
+  const fails = new Map();
+  // 先插入 3 个活跃锁定 IP（最老）
+  for (let i = 1; i <= 3; i += 1) {
+    fails.set(`attacker-${i}`, { count: 7, until: now + 60_000, lastFailAt: now - 1000 });
+  }
+  // 再插入 7 个随机未锁定 IP 填满 maxEntries=10
+  for (let i = 1; i <= 7; i += 1) {
+    fails.set(`noise-${i}`, { count: 1, until: 0, lastFailAt: now - 500 });
+  }
+  pruneLoginFailsMap(fails, { now, maxEntries: 10, idleTtlMs: 15 * 60_000 });
+  assert.equal(fails.size, 9, '清理后应空出 1 槽位');
+  for (let i = 1; i <= 3; i += 1) {
+    assert.equal(fails.has(`attacker-${i}`), true, `活跃锁定 IP attacker-${i} 绝不可被未锁定条目挤出`);
+  }
+  assert.equal(fails.has('noise-1'), false, '应优先淘汰最老的未锁定条目 noise-1');
+
+  // 当全部条目均处于锁定期内时，兜底淘汰最老锁定条目确保容量受控
+  const allLocked = new Map();
+  for (let i = 1; i <= 5; i += 1) {
+    allLocked.set(`locked-${i}`, { count: 6, until: now + 60_000, lastFailAt: now - 100 });
+  }
+  pruneLoginFailsMap(allLocked, { now, maxEntries: 5, idleTtlMs: 15 * 60_000 });
+  assert.equal(allLocked.size, 4);
+  assert.equal(allLocked.has('locked-1'), false);
+  assert.equal(allLocked.has('locked-5'), true);
 });
 
 await test('四大敏感目录整目录判定（含不存在子路径与软链指向 ~/.ssh）', async () => {

@@ -79,6 +79,7 @@ import { configureTunnelRuntime, isTunnelActiveOrStarting } from './services/clo
 import {
   localOnlyAndScopeGateMiddleware,
   pathNormalizationMiddleware,
+  pruneLoginFailsMap,
 } from './services/local-only-gate.js';
 import { validateStrongPassword } from './utils/tunnel-ssh-guard.js';
 import { bootAutomations, stopAutomationsScheduler } from './services/automations-scheduler.js';
@@ -344,7 +345,7 @@ app.use(['/api/cli-installer', '/api/onboarding'], (_req, res, next) => {
 });
 // r335: 确保 /api/tunnel* 与 /api/remote-hosts* 的全部响应均携带 no-store 头（含路径变体规范化命中）。
 app.use((req, res, next) => {
-  const np = req.normalizedPath || '';
+  const np = req.normalizedPath || req.path || '';
   if (np === '/api/tunnel' || np.startsWith('/api/tunnel/') || np === '/api/remote-hosts' || np.startsWith('/api/remote-hosts/')) {
     res.setHeader('Cache-Control', 'no-store');
   }
@@ -550,7 +551,9 @@ app.use((req, res, next) => {
 // `cc switch`, the phone's `fetch('/api/model')` served a STALE cached body so the
 // model list "didn't change, even on refresh". Desktop Chromium revalidated the
 // ETag and dodged it, which is why it only reproduced on the phone.
-app.use('/api', (req, res, next) => {
+app.use((req, res, next) => {
+  const np = req.normalizedPath || req.path || '';
+  if (np !== '/api' && !np.startsWith('/api/')) return next();
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
   next();
@@ -563,16 +566,11 @@ const MAX_LOGIN_FAIL_ENTRIES = 1024;
 const LOGIN_FAIL_IDLE_TTL_MS = 15 * 60_000;
 
 function _pruneLoginFails(now = Date.now()) {
-  for (const [k, r] of _loginFails.entries()) {
-    const expiredLock = r.until > 0 && r.until <= now && (now - (r.lastFailAt || 0) >= LOGIN_FAIL_IDLE_TTL_MS);
-    const staleEntry = r.until === 0 && (now - (r.lastFailAt || 0) >= LOGIN_FAIL_IDLE_TTL_MS);
-    if (expiredLock || staleEntry) _loginFails.delete(k);
-  }
-  while (_loginFails.size >= MAX_LOGIN_FAIL_ENTRIES) {
-    const oldestKey = _loginFails.keys().next().value;
-    if (oldestKey === undefined) break;
-    _loginFails.delete(oldestKey);
-  }
+  pruneLoginFailsMap(_loginFails, {
+    now,
+    maxEntries: MAX_LOGIN_FAIL_ENTRIES,
+    idleTtlMs: LOGIN_FAIL_IDLE_TTL_MS,
+  });
 }
 
 // 分桶 key:隧道流量 socket 全是回环(cloudflared 拨入),按 socket 分桶等于全网共享一桶
@@ -1060,13 +1058,15 @@ app.get('/api/slash-commands', async (req, res) => {
 // CORS / error handler: a blocked cross-origin request reaches here via the
 // cors callback's Error. Return a clean 403 (with JSON) instead of letting it
 // fall through to Express's default 500 HTML page.
-app.use('/api', (err, req, res, next) => {
+app.use((err, req, res, next) => {
+  const np = req.normalizedPath || req.path || '';
+  if (np !== '/api' && !np.startsWith('/api/')) return next(err);
   if (res.headersSent) return next(err);
   // r223 第二批第 19 条:排队交付、⚡ 并入与 steer 超过聊天正文上限 → 413 request-too-large(steer 改动前的超限应答)。
-  if (isQueueBodyPath(req.originalUrl) && (err?.type === 'entity.too.large' || err?.status === 413)) {
+  if (isQueueBodyPath(np) && (err?.type === 'entity.too.large' || err?.status === 413)) {
     return res.status(413).json({ ok: false, code: 'request-too-large', error: '消息内容过大' });
   }
-  if (req.originalUrl?.startsWith('/api/chat/steer')) {
+  if (np.startsWith('/api/chat/steer')) {
     if (err?.type === 'entity.too.large' || err?.status === 413) {
       return res.status(413).json({ ok: false, code: 'request-too-large', error: '消息内容过大' });
     }
@@ -1076,7 +1076,7 @@ app.use('/api', (err, req, res, next) => {
   }
   // R13:POST /api/chat 的正文超限/畸形 JSON 也必须回同一套 {ok:false,code,error} 信封
   // (不能落到下面通用的 {error} 兜底)。超限即拒,不启动 CLI。r223 第三批第 29 条:路径判断同选解析器那一处(isChatBodyPath)。
-  if (isChatBodyPath(req.originalUrl)) {
+  if (isChatBodyPath(np)) {
     if (err?.type === 'entity.too.large' || err?.status === 413) {
       return res.status(413).json({ ok: false, code: 'CHAT_TOO_LARGE', error: `消息内容过大（上限 ${CHAT_BODY_LIMIT}）` });
     }
@@ -1084,7 +1084,7 @@ app.use('/api', (err, req, res, next) => {
       return res.status(400).json({ ok: false, code: 'CHAT_INVALID_INPUT', error: '请求 JSON 格式错误' });
     }
   }
-  if (err?.cguiOriginBlocked && isCliInstallerOrOnboardingPath(req.originalUrl || req.path)) {
+  if (err?.cguiOriginBlocked && isCliInstallerOrOnboardingPath(np)) {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
   }
