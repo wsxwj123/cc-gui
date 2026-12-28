@@ -273,7 +273,8 @@ test('T26 [B29] 单一复合入口去重独立思考强度按钮、短标展示�
     await expect(hub).toBeVisible();
     const effortRow = hub.locator('[data-testid="model-effort-row"]');
     await expect(effortRow, '不支持思考时第 2 行须设 aria-disabled="true"').toHaveAttribute('aria-disabled', 'true');
-    expect(await effortRow.isDisabled(), '不支持思考时不得使用原生 disabled（确保可悬停/聚焦阅读提示）').toBe(false);
+    expect(await effortRow.getAttribute('disabled'), '不支持思考时不得使用原生 disabled 属性').toBeNull();
+    expect(await effortRow.evaluate((el) => Boolean(el.disabled)), '不支持思考时 DOM disabled 属性必须为 false').toBe(false);
     await expect(effortRow).toContainText('不支持');
     await effortRow.hover();
     await page.waitForTimeout(250);

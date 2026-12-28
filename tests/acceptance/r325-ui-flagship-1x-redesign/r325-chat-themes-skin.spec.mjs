@@ -29,13 +29,17 @@ function buildHeavyThirdPartySkinZip(skinName = 'R325重型压力皮肤') {
   50% { opacity: 0.9; transform: translateX(4px); }
   100% { opacity: 0.45; transform: translateX(0px); }
 }
+@keyframes r325PulseOpacity {
+  0%, 100% { opacity: 0.92; }
+  50% { opacity: 1; }
+}
 :root[data-cgui-skin] [data-cgui="sidebar"] {
   width: 268px !important;
   transition: all 320ms ease !important;
   backdrop-filter: blur(20px) !important;
   -webkit-backdrop-filter: blur(20px) !important;
   filter: saturate(1.25) !important;
-  animation: r325PulseAnim 2s linear infinite !important;
+  animation: r325PulseOpacity 2s linear infinite !important;
 }
 :root[data-cgui-skin] [data-cgui="sidebar"]::before {
   content: "";
@@ -196,7 +200,7 @@ test('T15 [B17+B18] 默认无头像左缘对齐与等待行对齐、三端「显
 
   // 3) 桌面外观开关 <-> 设置页开关双向实时同步与持久化
   await openMainSession(page, { cleanStorage: true, initStorage: { 'cgui-restore-last-session': '1' } });
-  const pop = await openAppearancePopover(page, '配色');
+  const pop = await openAppearancePopover(page, '界面');
   const deskToggle = pop.locator('[data-testid="show-chat-avatar-toggle"]');
   await expect(deskToggle, '桌面外观弹层应提供 [data-testid="show-chat-avatar-toggle"]').toBeVisible({ timeout: 8_000 });
   await expect(deskToggle).toHaveAttribute('role', 'switch');
@@ -224,14 +228,15 @@ test('T15 [B17+B18] 默认无头像左缘对齐与等待行对齐、三端「显
   await settingsToggle.click();
   await expect(settingsToggle).toHaveAttribute('aria-checked', 'false');
   expect(await page.evaluate(() => localStorage.getItem('cgui-show-chat-avatar'))).toBe('0');
-  const pop2 = await openAppearancePopover(page, '配色');
+  const pop2 = await openAppearancePopover(page, '界面');
   await expect(pop2.locator('[data-testid="show-chat-avatar-toggle"]')).toHaveAttribute('aria-checked', 'false');
 
   // 4) 微信主题（浅/深）在无头像与有头像双态兼容
-  const wechatBtn = pop2.getByRole('button', { name: /微信|WeChat/i }).first();
+  const popColor = await openAppearancePopover(page, '配色');
+  const wechatBtn = popColor.getByRole('button', { name: /微信|WeChat/i }).first();
   if (await wechatBtn.isVisible().catch(() => false)) {
     for (const [mode, expectedHex] of [['浅色', '#95EC69'], ['深色', '#3EB575']]) {
-      await pop2.getByRole('button', { name: mode, exact: true }).click();
+      await popColor.getByRole('button', { name: mode, exact: true }).click();
       await wechatBtn.click();
       await page.waitForTimeout(120);
       const bubbleBg = await page.locator('[data-cgui="message-user"] .chat-user-bubble, [data-cgui="message-user"]').first()
@@ -240,7 +245,8 @@ test('T15 [B17+B18] 默认无头像左缘对齐与等待行对齐、三端「显
       expect(hex, `微信主题 ${mode} 无头像态下用户气泡应为微信绿 ${expectedHex}，实测 ${hex}`).toBe(expectedHex);
     }
     // 开启头像验证微信主题有头像态不重叠
-    await pop2.locator('[data-testid="show-chat-avatar-toggle"]').click();
+    const popInterface = await openAppearancePopover(page, '界面');
+    await popInterface.locator('[data-testid="show-chat-avatar-toggle"]').click();
     await closeAppearancePopover(page);
     await page.waitForTimeout(150);
     await switchTheme(page, '浅色', '默认');
@@ -766,18 +772,22 @@ test('T21 [B24] 4 处手柄拖拽中按 Escape（还原宽度不覆写存储）�
     await startDrag(sbResizer, 80);
     await page.keyboard.press('Escape');
     await page.mouse.up().catch(() => {});
-    await page.waitForTimeout(160);
 
     const afterEsc = await page.evaluate(() => ({
       resizing: document.documentElement.getAttribute('data-cgui-resizing'),
-      sbW: document.querySelector('[data-cgui="sidebar"]').getBoundingClientRect().width,
       stored: localStorage.getItem('cgui-sidebar-width'),
       decorVis: getComputedStyle(document.querySelector('canvas[data-r325-decor-canvas="1"]')).visibility,
     }));
     expect(afterEsc.resizing, 'Escape 取消后应立即移除 data-cgui-resizing').toBeNull();
-    expect(Math.abs(afterEsc.sbW - beforeSbW), `Escape 取消应还原至起拖前宽度 (${beforeSbW} vs ${afterEsc.sbW})`).toBeLessThanOrEqual(4);
     expect(afterEsc.stored, 'Escape 取消不得覆写 localStorage cgui-sidebar-width').toBe(beforeSbStore);
     expect(afterEsc.decorVis, 'Escape 取消后应恢复皮肤装饰画布').toBe('visible');
+    await expect.poll(
+      async () => {
+        const sbW = await sbLocator.evaluate((e) => e.getBoundingClientRect().width);
+        return Math.abs(sbW - beforeSbW);
+      },
+      { timeout: 1500, message: `Escape 取消待皮肤 320ms 过渡完成后应还原至起拖前宽度 (${beforeSbW})` },
+    ).toBeLessThanOrEqual(4);
 
     // 2) 右面板拖拽遇窗口 blur 兜底清理
     await page.locator('[data-testid="quick-panel-files"]').click();
