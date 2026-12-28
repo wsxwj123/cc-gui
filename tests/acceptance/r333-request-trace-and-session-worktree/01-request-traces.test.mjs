@@ -425,21 +425,29 @@ test('T03 [追踪·Failover/错误/中止/400] 多 Key 切换轨迹、错误分�
   });
   assert.equal(rErr.status, 403);
 
-  // 3) 客户端主动中止
+  // 3) 客户端主动中止（第 2 步 403 已使原 3-Key 池全部失效/冷却，切换新可用 Key 池再发流式中止请求）
+  const k4 = 'sk-r333-abort-slot1-DDDDDDDDDDDD';
+  const oaAbort = await activateProvider(srv, {
+    name: 'R333 Abort Pool',
+    type: 'openai',
+    baseURL: `${up.baseURL}/v1`,
+    apiKey: k4,
+    models: ['oa-abort'],
+  });
   up.set((_req, res) => {
     res.writeHead(200, { 'content-type': SSE_CT, connection: 'close' });
     res.write(': keepalive\n\n');
     const t = setTimeout(() => { try { res.end(); } catch { /* 忽略 */ } }, 10_000);
     up.trackTimer(t);
   });
-  await httpPost(oa.proxyPort, {
-    body: { model: 'oa-failover', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'abort me' }] },
+  await httpPost(oaAbort.proxyPort, {
+    body: { model: 'oa-abort', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'abort me' }] },
     abortAfterMs: 260,
   });
 
   // 4) 入站畸形 JSON（400 bad_request，未发上游）
   const badPayload = '{malformed json payload!!!';
-  const rBad = await httpPost(oa.proxyPort, { body: badPayload });
+  const rBad = await httpPost(oaAbort.proxyPort, { body: badPayload });
   assert.equal(rBad.status, 400);
 
   // 等待 4 条记录全部落环（含中止记录异步结算）
@@ -490,7 +498,7 @@ test('T03 [追踪·Failover/错误/中止/400] 多 Key 切换轨迹、错误分�
 
   // 零密钥与密钥备注泄露
   const serialized = JSON.stringify(settled);
-  for (const s of [k1, k2, k3]) assertNoSecretWindows(serialized, s, 'T03 追踪输出');
+  for (const s of [k1, k2, k3, k4]) assertNoSecretWindows(serialized, s, 'T03 追踪输出');
   assert.equal(serialized.includes('REMARK_BACKUP_ONE'), false, '绝不得泄露用户密钥备注');
   assert.equal(serialized.includes('REMARK_BACKUP_TWO'), false, '绝不得泄露用户密钥备注');
 });

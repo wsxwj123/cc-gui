@@ -594,7 +594,7 @@ test('T15 [Worktree·DELETE 清理与非法路径门禁] 默认保留分支、�
     undefined,
     '',
     123,
-    path.join(repo, '..', 'escape'),
+    `${repo}/../escape`,
     `${repo}/./sub`,
     `${repo}\u0000evil`,
     '\\\\server\\share\\wt',

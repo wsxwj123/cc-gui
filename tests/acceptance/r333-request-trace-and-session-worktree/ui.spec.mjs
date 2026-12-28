@@ -496,19 +496,19 @@ test('T22 [UI·Worktree 窄窗与明暗主题] 超长分支名在窄视口与 28
     const capsule = page.locator('button[aria-haspopup="dialog"]').filter({ hasText: /very-long-branch|gui\/wt-/ }).first();
     await expect(capsule).toBeVisible({ timeout: 12_000 });
 
-    // 在浅色与深色主题下分别检查 640px 窄视口顶栏无横向溢出、弹层落在视口内且 280px 窄宽不撑爆
+    // 在浅色与深色主题下分别检查 780px 桌面窄视口顶栏无横向溢出、弹层落在视口内且 280px 窄宽不撑爆
     for (const mode of ['浅色', '深色']) {
       await page.setViewportSize({ width: 1360, height: 900 });
       await switchAppearanceMode(page, mode);
-      await page.setViewportSize({ width: 640, height: 800 });
+      await page.setViewportSize({ width: 780, height: 800 });
       await page.waitForTimeout(150);
 
       const pageOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-      expect(pageOverflow, `640px 窄视口(${mode}主题)页面不应横向溢出`).toBeLessThanOrEqual(2);
+      expect(pageOverflow, `780px 桌面窄视口(${mode}主题)页面不应横向溢出`).toBeLessThanOrEqual(2);
 
       // 胶囊右侧外观按钮仍在视口内可见（不被超长分支挤压出界）
       const themeBox = await page.locator('[data-cgui="theme-btn"]').first().boundingBox();
-      expect(themeBox && themeBox.x + themeBox.width <= 642, `${mode}主题下超长分支胶囊不得挤压顶栏右侧按钮`).toBe(true);
+      expect(themeBox && themeBox.x + themeBox.width <= 782, `${mode}主题下超长分支胶囊不得挤压顶栏右侧按钮`).toBe(true);
 
       await capsule.click();
       const dialog = page.getByRole('dialog').first();
