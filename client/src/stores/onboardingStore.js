@@ -153,14 +153,16 @@ export const useOnboardingStore = create((set, get) => {
         });
         if (serverJob.status === 'running' && serverJob.jobId && (!_eventSource || _streamJobId !== serverJob.jobId)) {
           get().connectStream(serverJob.jobId);
-        } else if (data?.installed === true) {
-          // 若后端已装好托管版但 updateStore.ccInstalls 尚未包含 managed（如重连窗口错过 WS 广播），补刷一次
+        } else if (typeof data?.managed?.installed === 'boolean') {
+          // 漏广播双向兜底：仅在设置页已加载过 ccInstalls（Array）时对称比对 managed 安装态，不一致即补刷
           try {
             const u = useUpdateStore.getState();
-            const hasManaged = Array.isArray(u.ccInstalls) && u.ccInstalls.some((i) => i.managed || i.method === 'managed');
-            if (!hasManaged) {
-              void u.loadCcInstalls?.();
-              void u.loadCcVersion?.();
+            if (Array.isArray(u.ccInstalls)) {
+              const hasManaged = u.ccInstalls.some((i) => i.managed || i.method === 'managed');
+              if (hasManaged !== data.managed.installed) {
+                void u.loadCcInstalls?.();
+                void u.loadCcVersion?.();
+              }
             }
           } catch {}
         }
@@ -549,33 +551,36 @@ export const useOnboardingStore = create((set, get) => {
 // r327: 监听跨组件/跨标签页（WS cli-installer-changed 与 updateStore 卸载）的 CLI 状态变更事件，
 // 卸载后立刻重置陈旧 done job（消除切回 EnvCheckPanel 反复触发刷新）；来自服务端 WS 的变更同步联动
 // 刷新 updateStore 的 ccInstalls 与 ccInfo（fromWs 隔离客户端自发事件，零循环风险）。
+export function handleCliStatusChangedEvent(detail) {
+  const action = detail?.action;
+  const fromWs = detail?.fromWs === true;
+  const state = useOnboardingStore.getState();
+  const syncUpdateStoreFromWs = () => {
+    if (!fromWs) return;
+    try {
+      const u = useUpdateStore.getState();
+      void u.loadCcInstalls?.();
+      void u.loadCcVersion?.();
+    } catch {}
+  };
+  if (action === 'uninstalled') {
+    if (state.job?.status !== 'running') {
+      useOnboardingStore.setState({ job: DEFAULT_JOB, fallbackNotice: null });
+    }
+    void state.loadOnboardingStatus({ autoOpen: false });
+    syncUpdateStoreFromWs();
+    return;
+  }
+  if (action === 'installed' || action === 'activated') {
+    if (state.job?.status !== 'running') {
+      void state.loadOnboardingStatus({ autoOpen: false });
+    }
+    syncUpdateStoreFromWs();
+  }
+}
+
 if (typeof window !== 'undefined') {
   window.addEventListener('cgui:cli-status-changed', (ev) => {
-    const detail = ev?.detail;
-    const action = detail?.action;
-    const fromWs = detail?.fromWs === true;
-    const state = useOnboardingStore.getState();
-    const syncUpdateStoreFromWs = () => {
-      if (!fromWs) return;
-      try {
-        const u = useUpdateStore.getState();
-        void u.loadCcInstalls?.();
-        void u.loadCcVersion?.();
-      } catch {}
-    };
-    if (action === 'uninstalled') {
-      if (state.job?.status !== 'running') {
-        useOnboardingStore.setState({ job: DEFAULT_JOB, fallbackNotice: null });
-      }
-      void state.loadOnboardingStatus({ autoOpen: false });
-      syncUpdateStoreFromWs();
-      return;
-    }
-    if (action === 'installed' || action === 'activated') {
-      if (state.job?.status !== 'running') {
-        void state.loadOnboardingStatus({ autoOpen: false });
-      }
-      syncUpdateStoreFromWs();
-    }
+    handleCliStatusChangedEvent(ev?.detail);
   });
 }

@@ -499,17 +499,20 @@ export const useUpdateStore = create((set, get) => {
     },
 
     loadCcVersion: async () => {
+      const seq = ++_ccCheckSeq;
       try {
         const opts = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
           ? { signal: AbortSignal.timeout(30000) }
           : undefined;
         const d = await (await _adapters.fetch('/api/claude-version-check', opts)).json();
+        if (seq !== _ccCheckSeq) return;
         set({
           ccInfo: d,
           ccLoadError: false,
           ccCheckStatus: d.installed === false ? 'idle' : (d.error ? 'err' : 'ok'),
         });
       } catch {
+        if (seq !== _ccCheckSeq) return;
         set({ ccLoadError: true });
       }
     },

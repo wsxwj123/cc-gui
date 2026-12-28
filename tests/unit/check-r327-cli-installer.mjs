@@ -704,9 +704,12 @@ try {
     // socks5 代理不应被 buildCandidateSourceList 误判为可用 HTTP 代理而加入 npmjs 备选
     _resetCliInstallerForTest();
     setLiveProxyDetector(async () => 'socks5://127.0.0.1:1080');
-    const candsWithSocks = await buildCandidateSourceList('auto', true);
-    assert.equal(candsWithSocks.includes('npmjs'), false, 'socks5 代理不应自动纳入 npmjs 回退');
-    setLiveProxyDetector(null);
+    try {
+      const candsWithSocks = await buildCandidateSourceList('auto', true);
+      assert.equal(candsWithSocks.includes('npmjs'), false, 'socks5 代理不应自动纳入 npmjs 回退');
+    } finally {
+      setLiveProxyDetector(null);
+    }
 
     for (const ip of ['192.0.0.1', '192.0.2.1', '192.88.99.1', '198.51.100.1', '203.0.113.1', '2002::1', '2001:0:4136::1', '100::1']) {
       assert.equal(isBlockedIp(ip), true, `应拦截保留/过渡网段 ${ip}`);
@@ -726,6 +729,183 @@ try {
     assert.equal(socksErr.includes('alice'), false);
     assert.equal(socksErr.includes('s@cret'), false);
     assert.equal(socksErr.includes('a=1'), false);
+  });
+
+  // ── 14. R4: 取消窗口内滞后 onStage 绝不覆写 cancelling ─────────────────────
+  await test('R4: 取消瞬间滞后元数据响应触发的 onStage("downloading") 被 updateStage 拦截不倒退', async () => {
+    _resetCliInstallerForTest();
+    let resolveLatestFetch = null;
+    const latestStarted = new Promise((r) => { resolveLatestFetch = r; });
+    let releaseLatestRes = null;
+    const latestGate = new Promise((r) => { releaseLatestRes = r; });
+    let callCount = 0;
+
+    const startRes = await startInstall(
+      { source: 'npmmirror', autoFallback: false },
+      {
+        statfsImpl: async () => ({ bavail: 1024n * 1024n, bsize: 4096n }),
+        lookupImpl: async () => [{ address: '1.1.1.1', family: 4 }],
+        fetchImpl: async (url) => {
+          callCount += 1;
+          if (callCount === 1) {
+            resolveLatestFetch();
+            // 故意忽略 signal.abort，在 cancelInstall 之后才返回响应，触发滞后阶段推进
+            await latestGate;
+            return new Response(JSON.stringify({ version: '2.1.358' }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (callCount === 2) {
+            return new Response(JSON.stringify({
+              version: '2.1.358',
+              dist: {
+                tarball: 'https://cdn.npmmirror.com/pkg.tgz',
+                integrity: 'sha512-AAAA==',
+              },
+            }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          throw new Error(`unexpected fetch ${url}`);
+        },
+      },
+    );
+    assert.equal(startRes.ok, true);
+    await latestStarted;
+
+    // 挂接 SSE 并立即发起取消
+    const sseFrames = [];
+    const mockReq = { on() {} };
+    const mockRes = {
+      writableEnded: false,
+      destroyed: false,
+      writeHead() {},
+      flushHeaders() {},
+      write(chunk) { sseFrames.push(String(chunk)); return true; },
+      end() { this.writableEnded = true; },
+      destroy() { this.destroyed = true; },
+      on() {},
+    };
+    attachSseStream(mockReq, mockRes, startRes.jobId);
+    const cancelRes = cancelInstall(startRes.jobId);
+    assert.equal(cancelRes.cancelled, true);
+    assert.equal(getCurrentJobSnapshot().stage, 'cancelling');
+
+    // 放行滞后响应并等待后台收敛到 cancelled 终态
+    releaseLatestRes();
+    for (let i = 0; i < 40; i += 1) {
+      if (getCurrentJobSnapshot().status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    assert.equal(getCurrentJobSnapshot().status, 'cancelled');
+    const joined = sseFrames.join('');
+    assert.equal(joined.includes('"stage":"downloading"'), false, 'cancelling 后绝不得发出 downloading 阶段帧');
+    _resetCliInstallerForTest();
+  });
+
+  // ── 15. R4: onboardingStore 双向漏广播兜底、fromWs 隔离与 loadCcVersion seq ─
+  await test('R4: onboardingStore 依据 data.managed.installed 双向补刷 + fromWs 隔离 + loadCcVersion seq 守卫', async () => {
+    const {
+      DEFAULT_JOB,
+      handleCliStatusChangedEvent,
+      useOnboardingStore,
+    } = await import('../../client/src/stores/onboardingStore.js');
+    const { useUpdateStore, setUpdateStoreAdapters } = await import('../../client/src/stores/updateStore.js');
+
+    const origGlobalFetch = globalThis.fetch;
+    let statusPayload = { ok: true, managed: { installed: true }, job: DEFAULT_JOB };
+    const updateCalls = [];
+    const obCalls = [];
+
+    // 拦截 updateStore 的 fetch 与全局 fetch
+    setUpdateStoreAdapters({
+      fetch: async (url) => {
+        updateCalls.push(String(url));
+        if (String(url).includes('/api/claude-installs')) {
+          return new Response(JSON.stringify({ installs: [{ managed: true, method: 'managed', active: true }] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ installed: true, currentVersion: '2.1.358', method: 'managed' }), { status: 200 });
+      },
+    });
+    globalThis.fetch = async (url) => {
+      obCalls.push(String(url));
+      if (String(url).includes('/api/cli-installer/status')) {
+        return new Response(JSON.stringify(statusPayload), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, localInstallAllowed: true, shouldShow: false }), { status: 200 });
+    };
+
+    try {
+      // 1) 首启尚未加载设置页（ccInstalls === null）时，不额外多发 updateStore 请求
+      useUpdateStore.getState().resetForTests();
+      useOnboardingStore.setState({ onboardingStatus: { localInstallAllowed: true }, job: DEFAULT_JOB });
+      updateCalls.length = 0;
+      statusPayload = { ok: true, managed: { installed: true }, job: DEFAULT_JOB };
+      await useOnboardingStore.getState().loadInstallerStatus();
+      assert.equal(updateCalls.length, 0, 'ccInstalls === null 时不应额外触发 updateStore 请求');
+
+      // 2) 设置页已加载且为空数组 []，后端 managed.installed === true（安装后漏广播）→ 触发补刷
+      useUpdateStore.setState({ ccInstalls: [] });
+      updateCalls.length = 0;
+      await useOnboardingStore.getState().loadInstallerStatus();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(updateCalls.some((u) => u.includes('/api/claude-installs')), '安装后漏广播必须补刷 loadCcInstalls');
+      assert.ok(updateCalls.some((u) => u.includes('/api/claude-version-check')), '安装后漏广播必须补刷 loadCcVersion');
+
+      // 3) 一致态（ccInstalls 已含 managed 且 managed.installed === true）→ 不重复请求
+      updateCalls.length = 0;
+      await useOnboardingStore.getState().loadInstallerStatus();
+      assert.equal(updateCalls.length, 0, 'managed 状态一致时不应重复刷新');
+
+      // 4) 卸载后漏广播（ccInstalls 仍残留 managed，后端 managed.installed === false）→ 对称补刷
+      statusPayload = { ok: true, managed: { installed: false }, job: DEFAULT_JOB };
+      updateCalls.length = 0;
+      await useOnboardingStore.getState().loadInstallerStatus();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(updateCalls.some((u) => u.includes('/api/claude-installs')), '卸载后漏广播必须对称补刷 loadCcInstalls');
+      assert.ok(updateCalls.some((u) => u.includes('/api/claude-version-check')), '卸载后漏广播必须对称补刷 loadCcVersion');
+
+      // 5) handleCliStatusChangedEvent：本地自发事件不回调 updateStore，仅重置 job；fromWs:true 同步刷新 updateStore
+      useOnboardingStore.setState({ job: { ...DEFAULT_JOB, jobId: 'j1', status: 'done', stage: 'done' } });
+      updateCalls.length = 0;
+      handleCliStatusChangedEvent({ action: 'uninstalled' });
+      assert.equal(useOnboardingStore.getState().job.status, 'idle', '卸载事件应重置陈旧 done job');
+      assert.equal(updateCalls.length, 0, '非 fromWs 本地事件不得二次回调 updateStore');
+
+      handleCliStatusChangedEvent({ action: 'installed', fromWs: true });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(updateCalls.some((u) => u.includes('/api/claude-installs')), 'fromWs:true 安装广播必须联动刷新 ccInstalls');
+      assert.ok(updateCalls.some((u) => u.includes('/api/claude-version-check')), 'fromWs:true 安装广播必须联动刷新 ccInfo');
+
+      // 6) loadCcVersion 并发序号守卫：后发先至不被先发后至的旧响应覆盖
+      let resolveSlow = null;
+      const slowResp = new Promise((r) => { resolveSlow = r; });
+      let verCall = 0;
+      setUpdateStoreAdapters({
+        fetch: async () => {
+          verCall += 1;
+          if (verCall === 1) {
+            await slowResp;
+            return new Response(JSON.stringify({ installed: false, currentVersion: null }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ installed: true, currentVersion: '2.1.999', method: 'managed' }), { status: 200 });
+        },
+      });
+      const p1 = useUpdateStore.getState().loadCcVersion();
+      const p2 = useUpdateStore.getState().loadCcVersion();
+      await p2;
+      assert.equal(useUpdateStore.getState().ccInfo?.currentVersion, '2.1.999');
+      resolveSlow();
+      await p1;
+      assert.equal(useUpdateStore.getState().ccInfo?.currentVersion, '2.1.999', '旧 loadCcVersion 响应不得覆盖新结果');
+    } finally {
+      globalThis.fetch = origGlobalFetch;
+      setUpdateStoreAdapters();
+      useUpdateStore.getState().resetForTests();
+    }
   });
 } finally {
   _resetCliInstallerForTest();
