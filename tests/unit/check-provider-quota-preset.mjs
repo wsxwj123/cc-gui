@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { matchPresetByBaseURL, BUILTIN_PROVIDERS } from '../../server/utils/builtin-providers.js';
-import { pickCandidates } from '../../server/services/provider-quota.js';
+import { pickCandidates, noEndpointNote, NO_ENDPOINT_KNOWN_NOTE, reasonNote } from '../../server/services/provider-quota.js';
 
 // ── ① matchPresetByBaseURL ───────────────────────────────────────────────
 {
@@ -82,6 +82,36 @@ import { pickCandidates } from '../../server/services/provider-quota.js';
   // 未命中预设的自填第三方 → 原逻辑一字不变(openai 型走 One-API 兜底,anthropic 型空候选)
   assert.equal(pickCandidates({ baseURL: 'https://my-relay.example.com/v1', type: 'openai' })[0].vendor, 'oneapi');
   assert.deepEqual(pickCandidates({ baseURL: 'https://my-relay.example.com/v1', type: 'anthropic' }), []);
+
+  // r328c:本地模型预设(Ollama / LM Studio)及显式 providerKind:'ollama' 不触发额度探测;
+  // 非本地模型端口的本机中转仍保留 One-API 兜底(兼容本机中转与既有单测)
+  for (const baseURL of [
+    'http://127.0.0.1:11434/v1', 'http://localhost:11434/v1', 'http://[::1]:11434/v1',
+    'http://127.0.0.1:1234/v1', 'http://localhost:1234/v1', 'http://[::1]:1234/v1',
+  ]) {
+    assert.deepEqual(pickCandidates({ baseURL, type: 'openai' }), [], `${baseURL} 本地模型不走额度探测`);
+  }
+  assert.deepEqual(pickCandidates({ baseURL: 'http://127.0.0.1:11435/v1', type: 'openai', providerKind: 'ollama' }), [],
+    '显式 providerKind=ollama 同样不走额度探测');
+  assert.equal(pickCandidates({ baseURL: 'http://127.0.0.1:3000/v1', type: 'openai' })[0].vendor, 'oneapi',
+    '非本地模型端口的本机中转继续走 One-API 兜底');
+
+  // r328c:MiniMax 国内 Token Plan (api.minimax.cn) 与国际站 (api.minimax.io) 各自同源,严禁跨法人域发凭证
+  const mmCn = pickCandidates({ baseURL: 'https://api.minimax.cn/v1', type: 'openai' });
+  assert.equal(mmCn.length, 1);
+  assert.deepEqual(mmCn[0].urls, ['https://api.minimax.cn/v1/token_plan/remains']);
+  const mmCnAnth = pickCandidates({ baseURL: 'https://api.minimax.cn/anthropic', type: 'anthropic' });
+  assert.deepEqual(mmCnAnth[0].urls, ['https://api.minimax.cn/v1/token_plan/remains']);
+  const mmIntl = pickCandidates({ baseURL: 'https://api.minimax.io/v1', type: 'openai' });
+  assert.deepEqual(mmIntl[0].urls, ['https://api.minimax.io/v1/token_plan/remains']);
+
+  // r328c:腾讯云 TokenHub 归入 NO_QUOTA_HOSTS(第②类文案);DeepInfra / NVIDIA NIM / Cohere 不走 oneapi 兜底(第③类文案)
+  assert.deepEqual(pickCandidates({ baseURL: 'https://api.lkeap.cloud.tencent.com/coding/v3', type: 'openai' }), []);
+  assert.equal(noEndpointNote({ baseURL: 'https://api.lkeap.cloud.tencent.com/coding/v3' }), NO_ENDPOINT_KNOWN_NOTE);
+  for (const baseURL of ['https://api.deepinfra.com/v1/openai', 'https://integrate.api.nvidia.com/v1', 'https://api.cohere.ai/compatibility/v1']) {
+    assert.deepEqual(pickCandidates({ baseURL, type: 'openai' }), [], `${baseURL} 不落入 oneapi 兜底`);
+    assert.equal(noEndpointNote({ baseURL }), reasonNote('no-endpoint'), `${baseURL} 保持第③类文案`);
+  }
 }
 
 // ── 凭证面:key 只许进请求头,绝不许落进候选/响应/错误文案 ────────────────

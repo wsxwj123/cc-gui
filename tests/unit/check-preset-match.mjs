@@ -36,6 +36,34 @@ import { presetSuggestion } from '../../client/src/utils/builtinProviders.js';
   // 同家不同身份:api.z.ai 不许命中智谱 CN 预设(反之亦然)
   const zai = presetSuggestion('https://api.z.ai/api/paas/v4', { type: 'openai' });
   assert.ok(zai.candidates.every((c) => /^zai-/.test(c.id)), 'api.z.ai 只命中 zai-* 预设');
+
+  // r328c:同 host 多路径(按量 vs 套餐)在同 type 下按最长路径前缀优先选 preset,candidates 仍列全部同 host
+  const volcCoding = presetSuggestion('https://ark.cn-beijing.volces.com/api/coding/v3', { type: 'openai' });
+  assert.equal(volcCoding.preset.id, 'volc-coding', '火山方舟 Coding Plan 路径应优先匹配 volc-coding');
+  assert.deepEqual(volcCoding.candidates.map((c) => c.id), ['doubao-volc', 'volc-coding', 'volc-coding-anthropic']);
+
+  const qfCoding = presetSuggestion('https://qianfan.baidubce.com/v2/coding', { type: 'openai' });
+  assert.equal(qfCoding.preset.id, 'qianfan-coding', '千帆 /v2/coding 最长前缀应命中 qianfan-coding 而非 /v2');
+  const qfToken = presetSuggestion('https://qianfan.baidubce.com/v2/tokenplan/personal', { type: 'openai' });
+  assert.equal(qfToken.preset.id, 'qianfan-tokenplan', '千帆 /v2/tokenplan/personal 应命中 qianfan-tokenplan');
+  const qfCodingAnth = presetSuggestion('https://qianfan.baidubce.com/anthropic/coding', { type: 'anthropic' });
+  assert.equal(qfCodingAnth.preset.id, 'qianfan-coding-anthropic', '千帆 /anthropic/coding 最长前缀应命中 qianfan-coding-anthropic');
+  const qfPaygAnth = presetSuggestion('https://qianfan.baidubce.com/anthropic', { type: 'anthropic' });
+  assert.equal(qfPaygAnth.preset.id, 'ernie-qianfan-anthropic', '千帆 /anthropic 按量应命中 ernie-qianfan-anthropic');
+
+  // r328c:回环地址按显式端口精准隔离(127.0.0.1 / localhost / [::1] 统一归本地回环)
+  for (const u of ['http://127.0.0.1:11434/v1', 'http://localhost:11434/v1', 'http://[::1]:11434/v1']) {
+    const r = matchPresetByBaseURL(u, { type: 'openai' });
+    assert.equal(r.matched, true, `${u} 应命中 ollama-local`);
+    assert.equal(r.preset.id, 'ollama-local');
+    assert.deepEqual(r.candidates.map((c) => c.id), ['ollama-local']);
+  }
+  const lms = matchPresetByBaseURL('http://localhost:1234/v1', { type: 'openai' });
+  assert.equal(lms.matched, true);
+  assert.equal(lms.preset.id, 'lmstudio-local');
+  for (const miss of ['http://127.0.0.1:8000/v1', 'http://localhost:8788', 'http://127.0.0.1/v1', 'http://[::1]/v1']) {
+    assert.equal(matchPresetByBaseURL(miss, { type: 'openai' }).matched, false, `${miss} 不得误撞本地模型预设`);
+  }
 }
 
 // ── ② 两条抑制条件(防空弹) ──────────────────────────────────────────────
@@ -84,8 +112,8 @@ import { presetSuggestion } from '../../client/src/utils/builtinProviders.js';
   // 返回的是预设表里的那条对象(建议目标),不是用户输入的回声 —— 调用方据此填三个字段
   assert.equal(r.preset, BUILTIN_PROVIDERS.find((p) => p.id === 'glm-anthropic'),
     '建议目标是预设表里原样的一条(取它的 name/type/baseURL)');
-  // 2026-09-21 r122 补两家中转站预设(dmxapi、yunwu):43 → 45。
-  assert.equal(BUILTIN_PROVIDERS.length, 45, '预设表仍是 45 条(E 与 D 共用同一份)');
+  // 2026-09-21 r122 补两家中转站预设(43 → 45);r328c 全量扩展补 24 条(45 → 69)。
+  assert.equal(BUILTIN_PROVIDERS.length, 69, '预设表为 69 条(E 与 D 共用同一份)');
   // 返回值里没有"已经替你改好了"这类字段:切不切由用户点,判据只给建议
   assert.deepEqual(Object.keys(r).sort(), ['candidates', 'host', 'matched', 'preset']);
 }
