@@ -177,7 +177,7 @@ export async function warmupTraceSecrets(opts = null) {
           const { stdout } = await execFileP(
             'sqlite3',
             ['-json', '-readonly', ccSwitchDbPath, 'SELECT settings_config FROM providers'],
-            { timeout: 5000, maxBuffer: 16 * 1024 * 1024 },
+            { timeout: 5000, maxBuffer: 16 * 1024 * 1024, windowsHide: true },
           );
           const rows = stdout.trim() ? JSON.parse(stdout.trim()) : [];
           const out = new Set();
@@ -2242,7 +2242,7 @@ async function ccSwitchQueryDetailed(sql) {
   if (!existsSync(CC_SWITCH_DB)) return { rows: [], error: `未找到 cc-switch 数据库（${CC_SWITCH_DB}）`, missing: true };
   try {
     const { stdout } = await execFileP('sqlite3', ['-json', '-readonly', CC_SWITCH_DB, sql], {
-      timeout: 5000, maxBuffer: 16 * 1024 * 1024,
+      timeout: 5000, maxBuffer: 16 * 1024 * 1024, windowsHide: true,
     });
     const t = stdout.trim();
     return { rows: t ? JSON.parse(t) : [], error: null };

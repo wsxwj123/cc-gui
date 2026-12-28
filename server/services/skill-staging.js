@@ -1025,7 +1025,7 @@ export async function deleteAgentsSkill(id, {
 
 // ── 5. 无检出受控 Git 浅克隆 + ls-tree 全树审计 + cat-file 受控提取 ──────────────
 const SAFE_GIT_ENV_KEYS = [
-  'PATH', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'SystemRoot', 'COMSPEC', 'ComSpec',
+  'PATH', 'Path', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'SystemRoot', 'COMSPEC', 'ComSpec',
   'TMP', 'TEMP', 'TMPDIR', 'LANG', 'LC_ALL',
   'http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'no_proxy', 'NO_PROXY',
 ];
@@ -1035,6 +1035,16 @@ export function buildIsolatedGitEnv({ protocol, emptyGitconfig, baseEnv = proces
   for (const k of SAFE_GIT_ENV_KEYS) {
     if (typeof baseEnv[k] === 'string' && baseEnv[k]) env[k] = baseEnv[k];
   }
+  // Windows 展开普通对象可能使用任意大小写 Path 键，兜底按大小写无关复制并防当前目录劫持裸名 git
+  if (!env.PATH && !env.Path) {
+    for (const [k, v] of Object.entries(baseEnv || {})) {
+      if (k.toLowerCase() === 'path' && typeof v === 'string' && v) {
+        env[k] = v;
+        break;
+      }
+    }
+  }
+  env.NoDefaultCurrentDirectoryInExePath = '1';
   if (protocol === 'ssh' && typeof baseEnv.SSH_AUTH_SOCK === 'string' && baseEnv.SSH_AUTH_SOCK) {
     env.SSH_AUTH_SOCK = baseEnv.SSH_AUTH_SOCK;
   }
@@ -1176,9 +1186,11 @@ async function computeDirSizeBytes(dir) {
   return total;
 }
 
-function runGitProcess(args, { env, timeoutMs = GIT_CMD_TIMEOUT_MS, watchDir = null, maxWatchBytes = MAX_CLONE_DIR_BYTES, input = null } = {}) {
+function runGitProcess(args, { env, cwd = null, timeoutMs = GIT_CMD_TIMEOUT_MS, watchDir = null, maxWatchBytes = MAX_CLONE_DIR_BYTES, input = null } = {}) {
   return new Promise((resolve, reject) => {
+    const safeCwd = cwd || (watchDir && fs.existsSync(watchDir) ? watchDir : os.tmpdir());
     const child = spawn('git', args, {
+      cwd: safeCwd,
       env,
       windowsHide: true,
       detached: process.platform !== 'win32',

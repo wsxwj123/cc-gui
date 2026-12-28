@@ -37,6 +37,7 @@ import {
   buildAnnotationOverlaySyncExpression,
   buildMacFocusJxaScript,
   buildSelectionCaptureExpression,
+  buildWinFocusPowershellCommand,
   deriveScreenshotDprFromMetrics,
   isWinProcessCreatedAfterSpawn,
   issueManagedBrowserMcpToken,
@@ -440,6 +441,11 @@ await check('9. R3 安全收口：全链路敏感子树脱敏（>64元素/select
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
+  // 9g) 跨平台复审守卫：Windows PowerShell 聚焦脚本使用单引号包裹 MemberDefinition，杜绝 \" 语法错
+  const winFocusPs = buildWinFocusPowershellCommand();
+  assert.ok(!winFocusPs.includes('\\"'), 'PowerShell 脚本禁止在双引号内使用 \\" 转义');
+  assert.ok(winFocusPs.includes("'[DllImport(\"user32.dll\")]"), 'PowerShell MemberDefinition 必须用单引号包裹');
+  assert.ok(winFocusPs.includes('[CguiMb.WinFocus]::SetForegroundWindow'), '须使用独立命名空间类调用 SetForegroundWindow');
 });
 
 console.log(`\ncheck-r331b-managed-browser: ${pass} passed, ${fail} failed`);

@@ -398,7 +398,7 @@ async function detectUnimportedCcSwitchProvider(homeDir) {
     const { stdout } = await execFileP(
       'sqlite3',
       ['-json', '-readonly', dbPath, "SELECT id, category, settings_config FROM providers WHERE category IS NULL OR category != 'official' LIMIT 10"],
-      { timeout: 3000, maxBuffer: 2 * 1024 * 1024 },
+      { timeout: 3000, maxBuffer: 2 * 1024 * 1024, windowsHide: true },
     );
     const rows = JSON.parse(String(stdout || '').trim() || '[]');
     if (!Array.isArray(rows) || rows.length === 0) return false;

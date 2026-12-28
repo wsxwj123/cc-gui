@@ -1078,7 +1078,7 @@ export function WorkBrowserPanel() {
                       <img
                         src={shotUrl}
                         alt="工作浏览器当前页面缩略图"
-                        className="w-full max-h-[180px] object-contain bg-black/5 block"
+                        className="w-full max-h-[180px] object-contain bg-canvas-warm/60 block"
                       />
                     ) : (
                       <div className="py-5 text-center text-[0.6875rem] text-ink-muted">

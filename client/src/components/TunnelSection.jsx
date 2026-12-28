@@ -44,7 +44,7 @@ const PROFILE_OPTIONS = [
   {
     value: 'standard',
     label: '交互对话 + 审批（收紧）',
-    desc: '允许对话与单次权限审批，但文件/制品/检查点只读，禁止放宽权限档位或修改全局配置与扩展。',
+    desc: '允许对话与单次权限审批，但文件/产物/检查点只读，禁止放宽权限档位或修改全局配置与扩展。',
   },
   {
     value: 'readonly-approve',

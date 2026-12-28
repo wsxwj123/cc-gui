@@ -2786,6 +2786,19 @@ export function buildMacFocusJxaScript() {
   ].join('\n');
 }
 
+/** 生成 Windows PowerShell 窗口聚焦脚本（外层单引号包裹 MemberDefinition，杜绝 PowerShell 双引号内 \\" 语法错误）。 */
+export function buildWinFocusPowershellCommand() {
+  return [
+    '$pidVal = [int]$env:CCGUI_FOCUS_PID',
+    "Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);' -Name WinFocus -Namespace CguiMb -PassThru | Out-Null",
+    '$p = Get-Process -Id $pidVal -ErrorAction SilentlyContinue',
+    'if (-not $p -or $p.MainWindowHandle -eq 0) { Write-Output "BLOCKED"; exit 0 }',
+    '$ok = [CguiMb.WinFocus]::SetForegroundWindow($p.MainWindowHandle)',
+    '$fg = [CguiMb.WinFocus]::GetForegroundWindow(); [uint32]$fgPid = 0; [void][CguiMb.WinFocus]::GetWindowThreadProcessId($fg, [ref]$fgPid)',
+    'if ($ok -and $fgPid -eq $pidVal) { Write-Output "OK" } else { Write-Output "BLOCKED" }',
+  ].join('; ');
+}
+
 export async function focusManagedBrowser(profileIdRaw = 'default') {
   const inst = getActiveInstanceForProfile(profileIdRaw);
   const pid = inst.pid;
@@ -2807,20 +2820,12 @@ export async function focusManagedBrowser(profileIdRaw = 'default') {
   }
 
   if (process.platform === 'win32') {
-    const ps = [
-      '$pidVal = [int]$env:CCGUI_FOCUS_PID',
-      'Add-Type -TypeDefinition "using System; using System.Runtime.InteropServices; public class WinFocus { [DllImport(\\"user32.dll\\")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport(\\"user32.dll\\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\\"user32.dll\\")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid); }"',
-      '$p = Get-Process -Id $pidVal -ErrorAction SilentlyContinue',
-      'if (-not $p -or $p.MainWindowHandle -eq 0) { Write-Output "BLOCKED"; exit 0 }',
-      '$ok = [WinFocus]::SetForegroundWindow($p.MainWindowHandle)',
-      '$fg = [WinFocus]::GetForegroundWindow(); [uint32]$fgPid = 0; [void][WinFocus]::GetWindowThreadProcessId($fg, [ref]$fgPid)',
-      'if ($ok -and $fgPid -eq $pidVal) { Write-Output "OK" } else { Write-Output "BLOCKED" }',
-    ].join('; ');
+    const ps = buildWinFocusPowershellCommand();
     try {
       const { stdout } = await execFileP(
         powershellExePath(process.env),
         ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps],
-        { timeout: 4000, windowsHide: true, env: { ...process.env, CCGUI_FOCUS_PID: String(pid) } },
+        { timeout: 8000, windowsHide: true, env: { ...process.env, CCGUI_FOCUS_PID: String(pid) } },
       );
       if (String(stdout || '').trim() === 'OK') return { ok: true, focused: true, reason: null };
       return { ok: true, focused: false, reason: 'foreground_blocked' };

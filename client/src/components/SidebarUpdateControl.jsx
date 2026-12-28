@@ -1474,7 +1474,7 @@ export function MobileUpdateModalHost({ updateNotice = null, appVersion = '' }) 
         if (e.target === e.currentTarget) closeModal();
       }}
     >
-      <div className="w-[min(348px,calc(100vw-2rem))] max-h-[80dvh] flex flex-col">
+      <div className="w-[min(348px,calc(100vw-2rem))] max-h-[80%] flex flex-col">
         <UpdatePopoverPanel
           open={open}
           onClose={closeModal}
@@ -1482,7 +1482,7 @@ export function MobileUpdateModalHost({ updateNotice = null, appVersion = '' }) 
           appVersion={appVersion}
           focusSection={focusSection}
           popoverContentRef={popoverContentRef}
-          maxScrollHeightClass="max-h-[calc(80dvh-3.25rem)]"
+          maxScrollHeightClass="max-h-full"
         />
       </div>
     </div>,

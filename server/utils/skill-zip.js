@@ -107,9 +107,14 @@ export function decodeUploadName(rawHeader) {
 export function isOsJunkPath(relPath) {
   if (!relPath) return true;
   const parts = relPath.split('/');
-  if (parts[0] === '__MACOSX') return true;
+  if (parts[0].toLowerCase() === '__macosx') return true;
   const base = parts[parts.length - 1];
-  return base === '.DS_Store' || base === 'Thumbs.db';
+  const low = base.toLowerCase();
+  return low === '.ds_store'
+    || low.startsWith('._')
+    || low === 'thumbs.db'
+    || low === 'ehthumbs.db'
+    || low === 'desktop.ini';
 }
 
 /**
