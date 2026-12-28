@@ -123,6 +123,16 @@ function isSafeRelativePath(rel) {
   return true;
 }
 
+function redactUrlForError(rawUrl) {
+  const s = String(rawUrl ?? '');
+  try {
+    const u = new URL(s);
+    return `${u.protocol}//${u.host}${u.pathname}`;
+  } catch {
+    return s.replace(/\/\/[^/@\s]+@/, '//***@').split(/[?#]/)[0];
+  }
+}
+
 function assertSafeHttpsUrl(rawUrl, label) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
     throw new FatalContractError(`${label} 必须是非空 HTTPS URL`);
@@ -131,7 +141,7 @@ function assertSafeHttpsUrl(rawUrl, label) {
   try {
     u = new URL(rawUrl);
   } catch {
-    throw new FatalContractError(`${label} 不是合法 URL: ${rawUrl}`);
+    throw new FatalContractError(`${label} 不是合法 URL: ${redactUrlForError(rawUrl)}`);
   }
   if (u.protocol !== 'https:') {
     throw new FatalContractError(`${label} 仅允许 https:// 协议，拒绝: ${u.protocol}`);
@@ -391,7 +401,7 @@ async function fetchWithManualRedirects(startUrl) {
       try {
         nextUrl = new URL(location, currentUrl).toString();
       } catch {
-        throw new FatalContractError(`重定向 Location 非法: ${location}`);
+        throw new FatalContractError(`重定向 Location 非法: ${redactUrlForError(location)}`);
       }
       assertSafeHttpsUrl(nextUrl, `重定向目标 (第 ${hop + 1} 跳)`);
       // 丢弃跳转体避免句柄泄露
@@ -448,7 +458,7 @@ async function downloadToFileWithLimit(url, destPath, maxBytes, expectedSha256) 
     if (actualSha !== expectedSha256) {
       throw new FatalContractError(`SHA-256 校验失败: 期望 ${expectedSha256}，实际 ${actualSha}`);
     }
-    fs.renameSync(partPath, destPath);
+    renameWithRetry(partPath, destPath);
     return destPath;
   } catch (err) {
     try { fs.rmSync(partPath, { force: true }); } catch {}
@@ -616,7 +626,7 @@ function createArchiveValidator(tool) {
     const { normPath, parts } = validateRawPath(rawName, { allowTrailingSlash: kind === 'dir' });
     const lowerKey = normPath.toLowerCase();
 
-    if (kind === 'file' || kind === 'symlink') {
+    if (kind === 'file' || kind === 'symlink' || kind === 'hardlink') {
       entryCount += 1;
       if (entryCount > tool.maxEntries) {
         throw new FatalContractError(`归档条目数超出 maxEntries 上限 (${entryCount} > ${tool.maxEntries})`);
@@ -637,7 +647,7 @@ function createArchiveValidator(tool) {
         dirKeys.add(prefixLower);
       }
     }
-    if (kind === 'file' || kind === 'symlink') {
+    if (kind === 'file' || kind === 'symlink' || kind === 'hardlink') {
       if (dirKeys.has(lowerKey)) {
         throw new FatalContractError(`归档存在文件-目录前缀碰撞: ${normPath}`);
       }
@@ -758,7 +768,9 @@ export function parsePaxRecords(dataBuf) {
   let pos = 0;
   while (pos < buf.length) {
     const sp = buf.indexOf(0x20, pos); // ' '
-    if (sp < 0) break;
+    if (sp < 0) {
+      throw new FatalContractError('PAX 记录格式畸形: 缺少长度分隔空格');
+    }
     const lenStr = buf.subarray(pos, sp).toString('ascii');
     const len = Number(lenStr);
     if (!Number.isInteger(len) || len <= 0 || pos + len > buf.length) {
@@ -794,7 +806,12 @@ export function extractTarBufferSafely(tarStream, destDir, tool) {
     let gnuLongLink = null;
     let currentWriteFd = null;
     let totalExtracted = 0;
+    let totalMetaBytes = 0;
+    let trailingZeroBytes = 0;
+    let sawEof = false;
     let failed = false;
+    const MAX_TOTAL_META_BYTES = 4 * 1024 * 1024;
+    const MAX_TRAILING_ZERO_BYTES = 64 * 1024;
 
     const closeCurrentFd = () => {
       if (typeof currentWriteFd === 'number') {
@@ -815,8 +832,8 @@ export function extractTarBufferSafely(tarStream, destDir, tool) {
       if (failed) return;
       try {
         closeCurrentFd();
-        if (state !== 'done' && !(state === 'header' && buf.length === 0)) {
-          throw new FatalContractError(`TAR 归档截断或不完整 (state=${state}, remaining=${remaining}, buf=${buf.length})`);
+        if (!sawEof) {
+          throw new FatalContractError(`TAR 归档截断或不完整: 缺少 EOF 全零结束块 (state=${state}, remaining=${remaining}, buf=${buf.length})`);
         }
         validator.validateSymlinkTargets();
         // 全部路径、碰撞、符号链验证通过后，再创建符号链与硬链接
@@ -828,6 +845,19 @@ export function extractTarBufferSafely(tarStream, destDir, tool) {
         for (const h of validator.hardlinks) {
           const dst = path.join(destDir, ...h.normPath.split('/'));
           const src = path.join(destDir, ...h.linkname.split('/'));
+          let srcSt;
+          try {
+            srcSt = fs.lstatSync(src);
+          } catch {
+            throw new FatalContractError(`硬链接源不存在: ${h.linkname}`);
+          }
+          if (srcSt.isSymbolicLink() || !srcSt.isFile()) {
+            throw new FatalContractError(`硬链接源必须是普通文件且非符号链: ${h.linkname}`);
+          }
+          totalExtracted += srcSt.size;
+          if (totalExtracted > tool.maxExtractedBytes) {
+            throw new FatalContractError(`硬链接实体拷贝后总字节超出 maxExtractedBytes 上限 (${totalExtracted} > ${tool.maxExtractedBytes})`);
+          }
           fs.mkdirSync(path.dirname(dst), { recursive: true });
           fs.copyFileSync(src, dst);
         }
@@ -845,6 +875,7 @@ export function extractTarBufferSafely(tarStream, destDir, tool) {
           buf = buf.subarray(512);
           // 全零块表示 EOF
           if (hdr.every((b) => b === 0)) {
+            sawEof = true;
             state = 'done';
             continue;
           }
@@ -859,8 +890,9 @@ export function extractTarBufferSafely(tarStream, destDir, tool) {
           const hdrPad = (512 - (hdrSize % 512)) % 512;
 
           if (typeflag === 'x' || typeflag === 'g' || typeflag === 'L' || typeflag === 'K') {
-            if (hdrSize > 1024 * 1024) {
-              abortWith(new FatalContractError(`TAR 扩展元数据块过大: ${hdrSize}`));
+            totalMetaBytes += hdrSize;
+            if (hdrSize > 1024 * 1024 || totalMetaBytes > MAX_TOTAL_META_BYTES) {
+              abortWith(new FatalContractError(`TAR 扩展元数据块超出安全上限: ${hdrSize} (累计 ${totalMetaBytes})`));
               return;
             }
             metaType = typeflag;
@@ -900,24 +932,36 @@ export function extractTarBufferSafely(tarStream, destDir, tool) {
           gnuLongLink = null;
 
           if (typeflag === '5') {
+            if (size !== 0) {
+              abortWith(new FatalContractError(`TAR 目录条目不得携带非零数据体 (${size}): ${fullName}`));
+              return;
+            }
             const normPath = validator.registerEntry(fullName, 'dir');
             fs.mkdirSync(path.join(destDir, ...normPath.split('/')), { recursive: true });
             pendingEntries.push({ normPath, kind: 'dir', mode: mode || 0o755, size: 0 });
-            remaining = size;
-            pad = dataPad;
-            state = 'skip';
+            remaining = 0;
+            pad = 0;
+            state = 'header';
           } else if (typeflag === '2') {
+            if (size !== 0) {
+              abortWith(new FatalContractError(`TAR 符号链条目不得携带非零数据体 (${size}): ${fullName}`));
+              return;
+            }
             const normPath = validator.registerEntry(fullName, 'symlink', fullLink);
             pendingEntries.push({ normPath, kind: 'symlink', mode: 0o777, size: 0, linkname: fullLink });
-            remaining = size;
-            pad = dataPad;
-            state = 'skip';
+            remaining = 0;
+            pad = 0;
+            state = 'header';
           } else if (typeflag === '1') {
+            if (size !== 0) {
+              abortWith(new FatalContractError(`TAR 硬链接条目不得携带非零数据体 (${size}): ${fullName}`));
+              return;
+            }
             const normPath = validator.registerEntry(fullName, 'hardlink', fullLink);
             pendingEntries.push({ normPath, kind: 'hardlink', mode, size: 0, linkname: fullLink });
-            remaining = size;
-            pad = dataPad;
-            state = 'skip';
+            remaining = 0;
+            pad = 0;
+            state = 'header';
           } else if (typeflag === '0' || typeflag === '\0' || typeflag === '7') {
             if (totalExtracted + size > tool.maxExtractedBytes) {
               abortWith(new FatalContractError(`归档解压总字节超出 maxExtractedBytes 上限 (${totalExtracted + size} > ${tool.maxExtractedBytes})`));
@@ -1009,10 +1053,26 @@ export function extractTarBufferSafely(tarStream, destDir, tool) {
     };
 
     tarStream.on('data', (chunk) => {
-      if (failed || state === 'done') return;
+      if (failed) return;
+      if (state === 'done') {
+        trailingZeroBytes += chunk.length;
+        if (!chunk.every((b) => b === 0) || trailingZeroBytes > MAX_TRAILING_ZERO_BYTES) {
+          abortWith(new FatalContractError('TAR EOF 之后存在非法非零数据或尾随零字节超限'));
+          return;
+        }
+        return;
+      }
       buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
       try {
         processAvailable();
+        if (state === 'done' && buf.length > 0) {
+          trailingZeroBytes += buf.length;
+          if (!buf.every((b) => b === 0) || trailingZeroBytes > MAX_TRAILING_ZERO_BYTES) {
+            abortWith(new FatalContractError('TAR EOF 之后存在非法非零数据或尾随零字节超限'));
+            return;
+          }
+          buf = Buffer.alloc(0);
+        }
       } catch (err) {
         abortWith(err);
       }
@@ -1057,7 +1117,7 @@ function findTrustedXz() {
 async function extractTarXz(archivePath, destDir, tool) {
   const xzBin = findTrustedXz();
   let cmd = xzBin;
-  let args = ['-dc', archivePath];
+  let args = ['-dc', '--', archivePath];
   if (!cmd) {
     const tarBin = fs.existsSync('/usr/bin/tar') ? '/usr/bin/tar' : null;
     if (!tarBin) throw new FatalContractError('缺少系统受信任 xz 或 /usr/bin/tar，无法流式解压 .tar.xz');
@@ -1066,18 +1126,46 @@ async function extractTarXz(archivePath, destDir, tool) {
     args = ['-cf', '-', '--format', 'pax', `@${archivePath}`];
   }
   const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-  let stderr = '';
-  child.stderr.on('data', (c) => { stderr += c.toString('utf8'); });
+  const MAX_STDERR_BYTES = 64 * 1024;
+  let stderrBytes = 0;
+  const stderrChunks = [];
+  child.stderr.on('data', (c) => {
+    if (stderrBytes >= MAX_STDERR_BYTES) return;
+    const take = c.subarray(0, MAX_STDERR_BYTES - stderrBytes);
+    stderrChunks.push(take);
+    stderrBytes += take.length;
+  });
+  // spawn 后立即绑定 close/error Promise，避免在 await 流后才挂监听器导致竞态挂死
+  const closePromise = new Promise((resolve) => {
+    let settled = false;
+    const done = (info) => { if (!settled) { settled = true; resolve(info); } };
+    child.once('error', (err) => done({ error: err, code: null }));
+    child.once('close', (code, signal) => done({ error: null, code, signal }));
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { child.kill('SIGKILL'); } catch {}
+    try { child.stdout.destroy(new FatalContractError(`.tar.xz 流式解压超时 (${EXTRACT_TIMEOUT_MS}ms)`)); } catch {}
+  }, EXTRACT_TIMEOUT_MS);
+  if (timer.unref) timer.unref();
   try {
     const res = await extractTarBufferSafely(child.stdout, destDir, tool);
-    const exitCode = await new Promise((r) => child.once('close', r));
-    if (exitCode !== 0) {
-      throw new FatalContractError(`.tar.xz 流式解压失败 (exit=${exitCode}): ${stderr.trim()}`);
+    const exitInfo = await closePromise;
+    if (timedOut) {
+      throw new FatalContractError(`.tar.xz 流式解压超时 (${EXTRACT_TIMEOUT_MS}ms)`);
+    }
+    if (exitInfo.error || exitInfo.code !== 0) {
+      const errText = Buffer.concat(stderrChunks).toString('utf8').trim();
+      throw new FatalContractError(`.tar.xz 流式解压失败 (exit=${exitInfo.code}): ${exitInfo.error?.message || errText}`);
     }
     return res;
   } catch (err) {
     try { child.kill('SIGKILL'); } catch {}
+    await Promise.race([closePromise, sleep(2000)]);
     throw err;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -1124,12 +1212,16 @@ function readZipCentralDirectory(fd, fileSize) {
     const commentLen = cd.readUInt16LE(pos + 32);
     const extAttr = cd.readUInt32LE(pos + 38);
     const localOffset = cd.readUInt32LE(pos + 42);
+    const nextPos = pos + 46 + nameLen + extraLen + commentLen;
+    if (nextPos > cd.length) {
+      throw new FatalContractError('ZIP 中央目录条目长度越界');
+    }
     if (compSize === 0xffffffff || uncompSize === 0xffffffff || localOffset === 0xffffffff) {
       throw new FatalContractError('ZIP 条目含不支持的 ZIP64 哨兵值');
     }
     const rawName = cd.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
     entries.push({ flags, method, compSize, extAttr, localOffset, rawName });
-    pos += 46 + nameLen + extraLen + commentLen;
+    pos = nextPos;
   }
   return entries;
 }
@@ -1188,7 +1280,10 @@ export async function extractZipSafely(archivePath, destDir, tool) {
 
       fs.mkdirSync(path.dirname(targetPath), { recursive: true });
       const unixMode = ((e.extAttr >>> 16) & 0o777) || 0o644;
-      // F3: 空文件不提前创建未关闭的 inStream，避免 fd 泄露
+      // F3: 空文件不提前创建未关闭的 inStream，同时拒绝 compSize=0 && method=8（防 dataEnd-1 越界）
+      if (e.compSize === 0 && e.method === 8) {
+        throw new FatalContractError(`ZIP DEFLATE 条目压缩长度非法为 0: ${e.rawName}`);
+      }
       if (e.compSize === 0 && e.method === 0) {
         fs.writeFileSync(targetPath, Buffer.alloc(0), { mode: unixMode });
         continue;
@@ -1236,12 +1331,15 @@ function findTrustedSevenZip() {
   return null;
 }
 
-function extract7zSfxSafely(archivePath, destDir, tool) {
-  const sevenZip = findTrustedSevenZip();
+export function extract7zSfxSafely(archivePath, destDir, tool, {
+  sevenZipPath = null,
+  spawnSyncFn = spawnSync,
+} = {}) {
+  const sevenZip = sevenZipPath || findTrustedSevenZip();
   if (!sevenZip) {
     throw new FatalContractError('缺少受信任的静态解压工具 7z（C:\\Program Files\\7-Zip\\7z.exe），严禁直接执行自解压 .exe');
   }
-  const listRes = spawnSync(
+  const listRes = spawnSyncFn(
     sevenZip,
     ['l', '-slt', '-sccUTF-8', '-p', '--', archivePath],
     {
@@ -1256,11 +1354,16 @@ function extract7zSfxSafely(archivePath, destDir, tool) {
     throw new FatalContractError(`7z 预检失败: ${listRes.error?.message || listRes.stderr}`);
   }
   const validator = createArchiveValidator(tool);
-  // M5: 仅解析分隔线 ---------- 之后的条目块
-  const sepIdx = listRes.stdout.indexOf('----------');
-  const bodyAfterSep = sepIdx >= 0 ? listRes.stdout.slice(sepIdx + 10) : '';
+  // R2: 用整行正则定位分隔线，缺失分隔线或解析出 0 条有效条目立即 fail-closed 拒收，严禁跳过预检执行 7z x
+  const stdoutText = String(listRes.stdout || '');
+  const sepMatch = /^-{10,}\r?$/m.exec(stdoutText);
+  if (!sepMatch) {
+    throw new FatalContractError('7z 预检输出缺少条目分隔线，拒绝执行解压');
+  }
+  const bodyAfterSep = stdoutText.slice(sepMatch.index + sepMatch[0].length);
   const blocks = bodyAfterSep.split(/\r?\n\r?\n/);
   let declaredTotal = 0;
+  let parsedEntryCount = 0;
   for (const block of blocks) {
     const fields = {};
     for (const line of block.split(/\r?\n/)) {
@@ -1268,6 +1371,7 @@ function extract7zSfxSafely(archivePath, destDir, tool) {
       if (eq > 0) fields[line.slice(0, eq).trim()] = line.slice(eq + 3);
     }
     if (!fields.Path) continue;
+    parsedEntryCount += 1;
     if (fields.Encrypted === '+') {
       throw new FatalContractError(`7z 条目禁止加密: ${fields.Path}`);
     }
@@ -1280,7 +1384,6 @@ function extract7zSfxSafely(archivePath, destDir, tool) {
     }
     if (fields['Hard Link']) {
       validator.registerEntry(fields.Path, 'hardlink', fields['Hard Link']);
-      // 递增 entryCount（hardlink 也计入条目预算）
       if (validator.hardlinks.length > tool.maxEntries) {
         throw new FatalContractError(`7z 硬链接条目超出 maxEntries 上限`);
       }
@@ -1295,7 +1398,10 @@ function extract7zSfxSafely(archivePath, destDir, tool) {
       }
     }
   }
-  const extRes = spawnSync(
+  if (parsedEntryCount === 0) {
+    throw new FatalContractError('7z 预检未解析出任何有效条目，拒绝执行解压');
+  }
+  const extRes = spawnSyncFn(
     sevenZip,
     ['x', '-y', '-sccUTF-8', '-p', `-o${destDir}`, '--', archivePath],
     {
@@ -1378,8 +1484,23 @@ function detectBinaryArch(filePath) {
       if (cpu === 0x01000007) return { kind: 'macho', arch: 'x64' };
       return { kind: 'macho', arch: 'unknown' };
     }
-    if (magicBE === 0xcafebabe || magicLE === 0xbebafeca) {
-      return { kind: 'macho', arch: 'universal' };
+    if (magicBE === 0xcafebabe && n >= 8) {
+      // 区分 Java .class 与 Mach-O FAT：nfat_arch 须在 1..32 范围内并校验各 slice cputype
+      const nfat = buf.readUInt32BE(4);
+      if (nfat > 0 && nfat <= 32) {
+        const arches = [];
+        for (let i = 0; i < nfat; i += 1) {
+          const sliceOff = 8 + i * 20;
+          const fatArch = Buffer.alloc(4);
+          const got = fs.readSync(fd, fatArch, 0, 4, sliceOff);
+          if (got !== 4) return { kind: 'other' };
+          const cpu = fatArch.readUInt32BE(0);
+          if (cpu === 0x0100000c) arches.push('arm64');
+          else if (cpu === 0x01000007) arches.push('x64');
+        }
+        if (arches.length > 0) return { kind: 'macho', arch: arches.length > 1 ? 'universal' : arches[0], arches };
+      }
+      return { kind: 'other' };
     }
     return { kind: 'other' };
   } catch {
@@ -1558,27 +1679,42 @@ function signMacBinaries(stageDir, targetPlatform, signedMode) {
     if (isDeveloperId) args.push('--timestamp');
     args.push('--sign', identity, full);
 
-    const signRes = spawnSync('codesign', args, { encoding: 'utf8', timeout: 30_000 });
+    const codesignBin = fs.existsSync('/usr/bin/codesign') ? '/usr/bin/codesign' : 'codesign';
+    const signRes = spawnSync(codesignBin, args, { encoding: 'utf8', timeout: 30_000 });
     if (signRes.error || signRes.status !== 0) {
       throw new FatalContractError(`codesign 签名失败 (${name}): ${signRes.error?.message || signRes.stderr}`);
     }
-    const verRes = spawnSync('codesign', ['--verify', '--strict', full], { encoding: 'utf8', timeout: 15_000 });
+    const verRes = spawnSync(codesignBin, ['--verify', '--strict', full], { encoding: 'utf8', timeout: 15_000 });
     if (verRes.error || verRes.status !== 0) {
       throw new FatalContractError(`codesign 校验失败 (${name}): ${verRes.error?.message || verRes.stderr}`);
     }
   }
 }
 
-function runPostSignSmokeTests(stageDir, tools, target) {
+export function runPostSignSmokeTests(stageDir, tools, target) {
   const hostTarget = `${process.platform}-${process.arch}`;
   if (target !== hostTarget) return;
+  const stageBinDir = path.join(stageDir, 'bin');
+  const sep = process.platform === 'win32' ? ';' : ':';
   const env = {
     ...process.env,
     UV_NO_PROGRESS: '1',
     NO_UPDATE_NOTIFIER: '1',
     DISABLE_AUTOUPDATER: '1',
   };
-  // M7: 遍历每个工具的全部可执行 bin/ 入口（涵盖 uv、uvx、rg、cloudflared、node 等）
+  let existingPath = '';
+  if (process.platform === 'win32') {
+    for (const k of Object.keys(env)) {
+      if (k.toLowerCase() === 'path') {
+        if (typeof env[k] === 'string' && env[k]) existingPath = existingPath ? `${existingPath};${env[k]}` : env[k];
+        delete env[k];
+      }
+    }
+  } else {
+    existingPath = env.PATH || '';
+  }
+  env.PATH = existingPath ? `${stageBinDir}${sep}${existingPath}` : stageBinDir;
+  // M7: 遍历每个工具的全部可执行 bin/ 入口（涵盖 uv、uvx、rg、cloudflared、node、npm、npx 等）
   for (const tool of Object.values(tools)) {
     const entries = tool.requiredFiles.filter((f) => f.startsWith('bin/') && !f.endsWith('.cmd') && !f.endsWith('.js'));
     for (const entry of entries) {
@@ -1794,13 +1930,30 @@ function verifyOnly(opts) {
   // F1: 若清单记录了 node.npmEntries（macOS/Linux bin/npm、bin/npx 相对软链），独立验核其指向与实体哈希
   const nodeMeta = manifest.tools && typeof manifest.tools === 'object' ? manifest.tools.node : null;
   if (nodeMeta && nodeMeta.npmEntries && typeof nodeMeta.npmEntries === 'object' && !Array.isArray(nodeMeta.npmEntries)) {
+    assertNoSymlinkChain(path.join(outReal, 'lib', 'node_modules', 'npm', 'bin'), 'npm bin 目录');
     for (const [entryName, expected] of Object.entries(nodeMeta.npmEntries)) {
       if (entryName !== 'npm' && entryName !== 'npx') {
         throw new FatalContractError(`清单 npmEntries 含非法入口名: ${entryName}`);
       }
+      if (
+        !expected
+        || typeof expected !== 'object'
+        || Array.isArray(expected)
+        || typeof expected.sha256 !== 'string'
+        || !SHA256_RE.test(expected.sha256)
+        || !Number.isInteger(expected.size)
+        || expected.size < 0
+      ) {
+        throw new FatalContractError(`清单 npmEntries.${entryName} 格式非法`);
+      }
       const linkPath = path.join(outReal, 'bin', entryName);
       const checked = isAllowedNpmRelativeSymlink(outReal, `bin/${entryName}`, linkPath, manifest.target.startsWith('win32-') ? 'win32' : 'darwin');
-      if (!checked || checked.size !== expected.size || checked.sha256 !== expected.sha256) {
+      if (
+        !checked
+        || checked.size !== expected.size
+        || checked.sha256 !== expected.sha256
+        || (expected.name !== undefined && checked.name !== expected.name)
+      ) {
         throw new FatalContractError(`npm 入口符号链实体校验失败: bin/${entryName}`);
       }
     }
