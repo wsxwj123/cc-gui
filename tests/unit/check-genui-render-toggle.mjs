@@ -82,8 +82,8 @@ const STORE = new URL('../../client/src/stores/sessionStore.js', import.meta.url
     'genui-skill-action', 'genui-skill-scope-note', 'settings-search']) {
     assert.ok(panel.includes(`data-testid="${tid}"`), `t4-c: 设置面板缺锚 ${tid}`);
   }
-  assert.match(panel, /id:\s*'set-genui',\s*tab:\s*'general'/,
-    't4-c: genui 必须登记进 SETTINGS_INDEX 且落默认 tab(否则搜到了也跳不过去/区块不在 DOM)');
+  assert.match(panel, /id:\s*'set-genui',\s*tab:\s*'session'/,
+    't4-c: genui 必须登记进 SETTINGS_INDEX 且落「会话」tab(r325b 7 选项卡重构后搜索点击直达)');
   assert.match(panel, /keys:\s*'[^']*genui[^']*'/, 't4-c: 搜索关键词里要有 genui');
   // 开关不能是 input:面板的 Esc 关闭逻辑会把落在 INPUT 上的那一击当"取消编辑"截住
   const toggleTag = panel.slice(panel.indexOf('data-testid="genui-render-toggle"') - 200,

@@ -181,24 +181,24 @@
   --font-reading: 'DM Sans', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
 
-  /* ── Canvas — 默认主题:三层明度台阶(侧栏 #F3F3F6 < 画布 #FAFAFB < 抬升面 #FFFFFF) ─── */
-  --color-canvas: #FAFAFB;
-  --color-canvas-warm: #F3F3F6;
-  --color-canvas-deep: #E4E4E8;
-  --color-canvas-sunken: #D1D1D7;
+  /* ── Canvas — 默认主题:纯白画布 + 柔和冷灰侧栏（对齐静态 HTML 原型） ─── */
+  --color-canvas: #FFFFFF;
+  --color-canvas-warm: #F6F6F7;
+  --color-canvas-deep: #E5E5E8;
+  --color-canvas-sunken: #D4D4D8;
 
-  /* ── Ink — 锌炭黑灰(高可读性与精致对比度) ────────────────── */
-  --color-ink: #18181B;
+  /* ── Ink — 纯净石墨灰阶(全量通过 WCAG AA/AAA 对比度) ─────────── */
+  --color-ink: #1A1A1A;
   --color-ink-soft: #3F3F46;
-  --color-ink-muted: #63636D;
+  --color-ink-muted: #686870;
   --color-ink-faint: #8E8E98;
   --color-ink-ghost: #C4C4CC;
 
-  /* ── Accent — 碳黑主控(配暖陶点缀 --cgui-brand) ───────────── */
-  --color-accent: #18181B;
+  /* ── Accent — 石墨黑主控(配暖陶点缀 --cgui-brand) ───────────── */
+  --color-accent: #1A1A1A;
   --color-accent-hover: #09090B;
-  --color-accent-subtle: rgba(24, 24, 27, 0.06);
-  --color-accent-muted: rgba(24, 24, 27, 0.16);
+  --color-accent-subtle: rgba(26, 26, 26, 0.06);
+  --color-accent-muted: rgba(26, 26, 26, 0.16);
   /* Text/icon color ON a filled accent surface (accent buttons, active search
      highlight). Default white reads on every dark/colored accent the presets
      ship; a light accent (晴空 缆车黄) overrides this to dark for contrast. */
@@ -232,17 +232,17 @@
   --spacing-sidebar: 268px;
   --spacing-sessions: 312px;
 
-  /* ── Radius — r11-⑧ 全局扁平化:默认小圆角(6-8px) ─────────────
+  /* ── Radius — r325b 柔和圆角体系(常规按钮 8px / 卡片浮层 12px / 输入框与用户气泡 16px) ──
      驱动 var(--radius-*) 与 Tailwind rounded-sm/md/lg/xl/2xl 工具类(@theme token)。
      玻璃拟态(经典)主题家族(data-cgui-theme="glass-classic[-dark]")恢复原值
      7/10/10/11/12(见下方 shape 恢复块)。 */
   --radius-sm: 6px;
-  --radius-md: 7px;
-  --radius-lg: 7px;
-  --radius-xl: 8px;
-  --radius-2xl: 8px;
+  --radius-md: 8px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-2xl: 16px;
 
-  /* ── Shape tokens — r11-⑧ 形状 token 化(供 ③ 皮肤系统复用) ───
+  /* ── Shape tokens — r11-⑧ / r325b 形状 token 化(供 ③ 皮肤系统复用) ───
      散写的 rounded-2xl / shadow / backdrop-blur 收敛到这些变量;默认值=扁平
      (无阴影/发丝描边/面板纯色不磨砂),玻璃观感整体保留为「玻璃拟态(经典)」
      主题家族(其 shape 块恢复全部现值)。命名与 --color- / --glass- 体系一致。
@@ -250,9 +250,10 @@
      rounded-panel / shadow-panel 工具类。注意:注释内严禁出现「星号+斜杠」
      相邻序列(如通配写法),会提前闭合注释把后文变成垃圾声明,静默毒化
      @theme 命名空间(build 不报错但工具类不生成,已实测踩过)。 */
-  --radius-panel: 8px;      /* 面板/卡片/弹层(rounded-xl/2xl 收敛点) */
-  --radius-control: 6px;    /* 控件:按钮/输入框(btn-accent/btn-glass) */
-  --radius-popover: 12px;   /* 浮层下拉与桌面主输入区 */
+  --radius-panel: 12px;     /* 面板/卡片/弹层 */
+  --radius-control: 8px;    /* 控件:常规按钮/列表项/小输入框 */
+  --radius-popover: 12px;   /* 浮层下拉 */
+  --radius-composer: 16px;  /* 桌面主输入区与用户消息气泡柔和圆角 */
 }
 
 /* 形状 token(续,r11-⑧):shadow / backdrop / underlay 刻意放在【@theme 之外】的
@@ -297,14 +298,24 @@
      正文本身不到 4.8 的三个主题在下面单独覆写成与正文同色(tests/unit/check-r158-fold-contrast.mjs 锁) */
   --cg-fold-fg:       color-mix(in srgb, var(--color-ink-muted) 70%, var(--color-ink-soft));
   --cg-fold-fg-hover: var(--color-ink-soft);
-  /* r277: 语义暖陶点缀色(默认主题使用低饱和暖陶土 #C45A36 / 暗黑 #D96E48；命名主题自动跟随 --color-accent) */
-  --cgui-brand: #C45A36;
-  --cgui-brand-soft: rgba(196, 90, 54, 0.12);
-  --cgui-brand-border: rgba(196, 90, 54, 0.48);
+  /* r277 / r325b: 共享顶高、语义暖陶点缀、无边框选态、更新/重启高对比语义令牌与毛玻璃底 */
+  --cgui-topbar-h: 44px;
+  --cgui-brand: #D97757;
+  --cgui-brand-soft: rgba(217, 119, 87, 0.12);
+  --cgui-brand-border: rgba(217, 119, 87, 0.48);
   --cgui-rate-ink: #B54A28;
-  --cgui-rail-bg: #EFEFF3;
+  --cgui-update-btn-bg: #B54A28;
+  --cgui-update-btn-fg: #FFFFFF;
+  --cgui-downloading-btn-bg: color-mix(in srgb, var(--cgui-brand) 14%, var(--color-canvas-warm));
+  --cgui-downloading-btn-fg: var(--color-ink);
+  --cgui-restart-btn-bg: #15803D;
+  --cgui-restart-btn-fg: #FFFFFF;
+  --cgui-rail-bg: #EFEFF2;
   --cgui-surface-elevated: #FFFFFF;
-  --cgui-user-bubble-bg: #FFFFFF;
+  --cgui-user-bubble-bg: #F3F3F5;
+  --cgui-sidebar-hover: rgba(0, 0, 0, 0.055);
+  --cgui-sidebar-active: rgba(0, 0, 0, 0.085);
+  --cgui-glass-pop-bg: rgba(255, 255, 255, 0.80);
   --cg-border-subtle: color-mix(in srgb, var(--color-ink) 8%, transparent);
 
   /* r323: 交互悬停层(2) + 状态语义层(13) + 分类标签层(4) = 19 个语义/分类色变量 */
@@ -342,32 +353,39 @@
 :root[data-theme="dark"],
 :root[data-theme="auto"]:where([data-theme-system="dark"]) {
   color-scheme: dark;
-  /* 默认主题深色 — 对齐版式 C 原型：冷蓝墨灰阶 + 温润暖陶强调色 + 清晰层次。 */
-  --color-canvas: #151518;
-  --color-canvas-warm: #1B1B1F;
-  --color-canvas-deep: #2E2E36;
-  --color-canvas-sunken: #121215;
+  /* 默认主题深色 — 对齐静态 HTML 原型深墨色板 + 高对比主按钮与柔和选态。 */
+  --color-canvas: #18181A;
+  --color-canvas-warm: #1F1F23;
+  --color-canvas-deep: #2E2E35;
+  --color-canvas-sunken: #3E3E48;
 
-  --color-ink: #F4F4F6;
-  --color-ink-soft: #D4D4DC;
-  --color-ink-muted: #9D9DA9;
+  --color-ink: #F4F4F5;
+  --color-ink-soft: #D4D4D8;
+  --color-ink-muted: #9898A3;
   --color-ink-faint: #71717E;
   --color-ink-ghost: #484854;
 
-  /* 深色默认强调色：低饱和暖陶土(配白字对比度 5.44:1 充裕过 AA) */
-  --color-accent: #B44724;
-  --color-accent-hover: #C85631;
-  --color-accent-subtle: rgba(217, 110, 72, 0.16);
-  --color-accent-muted: rgba(217, 110, 72, 0.30);
-  --color-on-accent: #FFFFFF;
+  /* 深色默认主控强调色：柔白底配深墨字（对比度 16.13:1） */
+  --color-accent: #F4F4F5;
+  --color-accent-hover: #E4E4E7;
+  --color-accent-subtle: rgba(244, 244, 245, 0.10);
+  --color-accent-muted: rgba(244, 244, 245, 0.22);
+  --color-on-accent: #18181A;
 
-  --cgui-brand: #D96E48;
-  --cgui-brand-soft: rgba(217, 110, 72, 0.18);
-  --cgui-brand-border: rgba(217, 110, 72, 0.55);
-  --cgui-rate-ink: #DF7A55;
-  --cgui-rail-bg: #121215;
-  --cgui-surface-elevated: #282830;
-  --cgui-user-bubble-bg: #222227;
+  --cgui-brand: #E58C6B;
+  --cgui-brand-soft: rgba(229, 140, 107, 0.18);
+  --cgui-brand-border: rgba(229, 140, 107, 0.55);
+  --cgui-rate-ink: #E58C6B;
+  --cgui-update-btn-bg: #E58C6B;
+  --cgui-update-btn-fg: #18181A;
+  --cgui-restart-btn-bg: #22C55E;
+  --cgui-restart-btn-fg: #18181A;
+  --cgui-rail-bg: #151518;
+  --cgui-surface-elevated: #232328;
+  --cgui-user-bubble-bg: #2B2B32;
+  --cgui-sidebar-hover: rgba(255, 255, 255, 0.075);
+  --cgui-sidebar-active: rgba(255, 255, 255, 0.125);
+  --cgui-glass-pop-bg: rgba(35, 35, 40, 0.78);
   --cg-border-subtle: color-mix(in srgb, var(--color-ink) 10%, transparent);
 
   --color-success: #22C55E;
@@ -417,7 +435,10 @@
   --cgui-rate-ink: var(--color-accent);
   --cgui-rail-bg: var(--color-canvas-warm);
   --cgui-surface-elevated: var(--color-canvas);
-  --cgui-user-bubble-bg: var(--cgui-surface-elevated);
+  --cgui-user-bubble-bg: color-mix(in srgb, var(--color-ink) 5%, var(--color-canvas));
+  --cgui-sidebar-hover: color-mix(in srgb, var(--color-ink) 5.5%, transparent);
+  --cgui-sidebar-active: color-mix(in srgb, var(--color-ink) 9%, transparent);
+  --cgui-glass-pop-bg: color-mix(in srgb, var(--cgui-surface-elevated) 84%, transparent);
 }
 
 /* ── r11-⑧ 玻璃拟态(经典)— shape 恢复块 ─────────────────────────
@@ -484,6 +505,7 @@
   --color-ink-faint: #9A8F89;
   --color-ink-ghost: #C7BDB5;
   --color-accent: #D97757;
+  --color-on-accent: #18181A; /* 暖陶浅色强调底配深墨（5.59:1 >= 4.5:1） */
   --color-accent-hover: #C26545;
   --color-accent-subtle: rgba(217, 119, 87, 0.12);
   --color-accent-muted: rgba(217, 119, 87, 0.28);
@@ -516,6 +538,7 @@
   --color-ink-faint: #999999;
   --color-ink-ghost: #C4C4C4;
   --color-accent: #07C160;
+  --color-on-accent: #18181A; /* 青碧亮绿底配深墨（7.32:1 >= 4.5:1） */
   --color-accent-hover: #06AD56;
   --color-accent-subtle: rgba(7, 193, 96, 0.12);
   --color-accent-muted: rgba(7, 193, 96, 0.28);
@@ -610,10 +633,11 @@
   --color-canvas-sunken: #16161E;
   --color-ink: #C8D3F5;
   --color-ink-soft: #B0BCE0;
-  --color-ink-muted: #737AA2;
+  --color-ink-muted: #828BB8;
   --color-ink-faint: #565F89;
   --color-ink-ghost: #3B4261;
   --color-accent: #82AAFF;
+  --color-on-accent: #1A1B26; /* 亮蓝 accent 底配深字（7.74:1） */
   --color-accent-hover: #98B8FF;
   --color-accent-subtle: rgba(130, 170, 255, 0.16);
   --color-accent-muted: rgba(130, 170, 255, 0.32);
@@ -638,7 +662,7 @@
   --color-canvas-sunken: #242933;
   --color-ink: #ECEFF4;
   --color-ink-soft: #D8DEE9;
-  --color-ink-muted: #8B95A7;
+  --color-ink-muted: #94A0B3;
   --color-ink-faint: #6B7484;
   --color-ink-ghost: #4C566A;
   --color-accent: #88C0D0;
@@ -725,7 +749,7 @@
   --color-canvas-sunken: #CCD0DA;
   --color-ink: #4C4F69;
   --color-ink-soft: #5C5F77;
-  --color-ink-muted: #6C6F85;
+  --color-ink-muted: #5C5F77;
   --color-ink-faint: #8C8FA1;
   --color-ink-ghost: #ACB0BE;
   --color-accent: #1E66F5;
@@ -757,6 +781,7 @@
   --color-ink-faint: #7A7E8E;
   --color-ink-ghost: #555766;
   --color-accent: #BD93F9;
+  --color-on-accent: #282A36; /* 亮紫 accent 底配深字（6.68:1） */
   --color-accent-hover: #D0AEFB;
   --color-accent-subtle: rgba(189, 147, 249, 0.16);
   --color-accent-muted: rgba(189, 147, 249, 0.32);
@@ -785,6 +810,7 @@
   --color-ink-faint: #7C6F64;
   --color-ink-ghost: #5A5450;
   --color-accent: #FE8019;
+  --color-on-accent: #282828; /* 亮橙 accent 底配深字（7.06:1） */
   --color-accent-hover: #FFA94D;
   --color-accent-subtle: rgba(254, 128, 25, 0.14);
   --color-accent-muted: rgba(254, 128, 25, 0.32);
@@ -813,6 +839,7 @@
   --color-ink-faint: #727169;
   --color-ink-ghost: #54546D;
   --color-accent: #7E9CD8;
+  --color-on-accent: #1F1F28; /* 柔蓝 accent 底配深字（6.55:1） */
   --color-accent-hover: #9CB4E0;
   --color-accent-subtle: rgba(126, 156, 216, 0.16);
   --color-accent-muted: rgba(126, 156, 216, 0.32);
@@ -872,7 +899,7 @@
   --color-canvas-sunken: #F2E9E1;
   --color-ink: #575279;
   --color-ink-soft: #575279;
-  --color-ink-muted: #797593;
+  --color-ink-muted: #676382;
   --color-ink-faint: #9893A5;
   --color-ink-ghost: #C9C4D2;
   --color-accent: #31748F;
@@ -900,7 +927,7 @@
   --color-canvas-sunken: #EBDBB2;
   --color-ink: #3C3836;
   --color-ink-soft: #504945;
-  --color-ink-muted: #7C6F64;
+  --color-ink-muted: #665C54;
   --color-ink-faint: #928374;
   --color-ink-ghost: #A89984;
   --color-accent: #076678;
@@ -922,16 +949,18 @@
 
 /* Solarized Light — 奶油米 + 蓝青，科技复古。 */
 :root[data-cgui-theme="solarized-light"] {
+  --cgui-downloading-btn-fg: #2B4249; /* 原生低对比暖米底下载中按钮配深青墨（> 7:1） */
   --color-canvas: #FDF6E3;
   --color-canvas-warm: #F5EFD6;
   --color-canvas-deep: #C8C2A6;
   --color-canvas-sunken: #EEE8D5;
   --color-ink: #586E75;
   --color-ink-soft: #657B83;
-  --color-ink-muted: #839496;
+  --color-ink-muted: #586E75;
   --color-ink-faint: #93A1A1;
   --color-ink-ghost: #B7B19A;
   --color-accent: #268BD2;
+  --color-on-accent: #18181A; /* Solarized 浅色蓝青底配深墨（4.74:1 >= 4.5:1） */
   --color-accent-hover: #1E6BA0;
   --color-accent-subtle: rgba(38, 139, 210, 0.12);
   --color-accent-muted: rgba(38, 139, 210, 0.28);
@@ -987,8 +1016,8 @@
   --color-ink-muted: #5E7A63;
   --color-ink-faint: #8AA88E;
   --color-ink-ghost: #B8CDB9;
-  --color-accent: #4B8B3B;
-  --color-accent-hover: #3A7A2E;
+  --color-accent: #3F7C31;
+  --color-accent-hover: #326626;
   --color-accent-subtle: rgba(75, 139, 59, 0.12);
   --color-accent-muted: rgba(75, 139, 59, 0.28);
   --glass-base-bg: rgba(255, 255, 255, 0.18);
@@ -1006,17 +1035,18 @@
 
 /* Tokyonight Day — 灰蓝白 + 电蓝，现代编辑器感。 */
 :root[data-cgui-theme="tokyonight-day"] {
+  --cgui-downloading-btn-fg: #1F3B82; /* 原生低对比灰蓝底下载中按钮配深靛蓝（> 6:1） */
   --color-canvas: #E1E2E7;
   --color-canvas-warm: #D5D6DB;
   --color-canvas-deep: #B3B5BE;
   --color-canvas-sunken: #C8C9CE;
   --color-ink: #3760BF;
   --color-ink-soft: #4264C0;
-  --color-ink-muted: #737A8C;
+  --color-ink-muted: #4C5368;
   --color-ink-faint: #8990A3;
   --color-ink-ghost: #9699A8;
-  --color-accent: #2E7DE9;
-  --color-accent-hover: #1A6CE7;
+  --color-accent: #256BD1;
+  --color-accent-hover: #1A5BC2;
   --color-accent-subtle: rgba(46, 125, 233, 0.12);
   --color-accent-muted: rgba(46, 125, 233, 0.28);
   --glass-base-bg: rgba(225, 226, 231, 0.18);
@@ -1068,7 +1098,7 @@
   --color-canvas-sunken: #E3DCD2;
   --color-ink: #54433A;
   --color-ink-soft: #635146;
-  --color-ink-muted: #7E6B5A;
+  --color-ink-muted: #6B5949;
   --color-ink-faint: #9E9389;
   --color-ink-ghost: #BFB5A8;
   --color-accent: #2D4F67;
@@ -1137,6 +1167,7 @@
   --color-ink-faint: #808080;
   --color-ink-ghost: #B0B0B0;
   --color-accent: #D2691E;
+  --color-on-accent: #18181A; /* 炭橘浅色强调底配深墨（5.01:1 >= 4.5:1） */
   --color-accent-hover: #B85816;
   --color-accent-subtle: rgba(210, 105, 30, 0.10);
   --color-accent-muted: rgba(210, 105, 30, 0.26);
@@ -1164,8 +1195,8 @@
   --color-ink-muted: #4C566A;
   --color-ink-faint: #6B7484;
   --color-ink-ghost: #AEB6C4;
-  --color-accent: #5E81AC;
-  --color-accent-hover: #4C6E97;
+  --color-accent: #4B6E99;
+  --color-accent-hover: #3D5D85;
   --color-accent-subtle: rgba(94, 129, 172, 0.12);
   --color-accent-muted: rgba(94, 129, 172, 0.28);
   --glass-base-bg: rgba(236, 239, 244, 0.18);
@@ -1211,13 +1242,14 @@
 
 /* Solarized Dark — 官方 base03 深青 + 蓝（solarized-light 的深色对应）。 */
 :root[data-cgui-theme="solarized-dark"] {
+  --cgui-downloading-btn-fg: #D5E2E2; /* 原生低对比深青底下载中按钮配亮青灰（> 8:1） */
   --color-canvas: #002B36;
   --color-canvas-warm: #073642;
   --color-canvas-deep: #0E4451;
   --color-canvas-sunken: #00212B;
   --color-ink: #93A1A1;
   --color-ink-soft: #839496;
-  --color-ink-muted: #657B83;
+  --color-ink-muted: #8FA1A3;
   --color-ink-faint: #586E75;
   --color-ink-ghost: #3E5660;
   --color-accent: #268BD2;
@@ -1249,6 +1281,7 @@
   --color-ink-faint: #6E7681;
   --color-ink-ghost: #484F58;
   --color-accent: #58A6FF;
+  --color-on-accent: #0D1117; /* 亮蓝 accent 底配深字（7.52:1） */
   --color-accent-hover: #79B8FF;
   --color-accent-subtle: rgba(88, 166, 255, 0.16);
   --color-accent-muted: rgba(88, 166, 255, 0.32);
@@ -1842,6 +1875,10 @@
 @media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 2dppx) {
   html { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
 }
+:root[data-cgui-platform="macos"] {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
 
 html, body { overscroll-behavior: none; background-color: var(--color-canvas); }
 
@@ -1868,10 +1905,28 @@ body {
    Below ~1100px it pins to 768px (the old fixed width → no change on laptops);
    past that it scales to a 1120px ceiling (long lines hurt readability). */
 html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
-/* r293/r324: 单窗格默认阅读列宽收敛至 720–820px（基于 --app-w 避 WKWebView zoom 双重除算），
-   保留用户手拖自定义 --cgui-single-pane-content-max 持久化，不污染多窗格、SubagentView 与移动端。 */
+/* r293/r324/r325b: 单窗格阅读列宽自适应左右面板（走 resizeGuard 常驻 CSSOM 槽位维护 --cgui-pane-w，
+   严禁挂 container-type: inline-size 以免劫持内部 position: fixed 浮层/灯箱坐标系）；
+   显式声明基线 --cgui-scrubber-reserve: 0px 杜绝无 scrubber 时 IACVT 级联失效。 */
 [data-cgui-single-chat="1"] {
-  --content-max: var(--cgui-single-pane-content-max, clamp(720px, calc(var(--app-w, 100vw) * 0.68), 820px));
+  --cgui-pane-pad: 48px;
+  --cgui-scrubber-reserve: 0px;
+  --cgui-effective-pad: max(var(--cgui-pane-pad), var(--cgui-scrubber-reserve, 0px));
+  --cgui-pane-w-eff: var(--cgui-pane-w, var(--app-w, 100vw));
+  --cgui-chat-adaptive-cap: min(
+    calc(var(--cgui-pane-w-eff) - var(--cgui-effective-pad)),
+    max(
+      min(calc(var(--cgui-pane-w-eff) - var(--cgui-effective-pad)), 560px),
+      calc(var(--cgui-pane-w-eff) - 88px)
+    )
+  );
+  --content-max: min(
+    var(--cgui-single-pane-content-max, clamp(540px, calc(var(--cgui-pane-w-eff) * 0.8), 820px)),
+    var(--cgui-chat-adaptive-cap)
+  );
+}
+[data-cgui-single-chat="1"][data-has-scrubber="1"] {
+  --cgui-scrubber-reserve: 72px;
 }
 
 /* ── Scrollbars — barely there, glass-friendly ─────────────────
@@ -1973,6 +2028,21 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   transform: translateZ(0);
 }
 
+/* r325b: 扁平定向豁免 — 专供「软件更新」单入口毛玻璃浮层与独立淡入动画（外层容器不设 opacity 防末帧模糊跳变） */
+@keyframes cguiGlassFadeSelf {
+  from { opacity: 0; transform: translateY(4px) scale(0.985); }
+  to   { opacity: 1; transform: translateY(0) scale(1); }
+}
+.cgui-glass-pop {
+  background: var(--cgui-glass-pop-bg);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  backdrop-filter: blur(20px) saturate(1.4);
+  box-shadow: var(--shadow-popover);
+  border: 1px solid var(--color-canvas-deep);
+  border-radius: var(--radius-popover);
+  animation: cguiGlassFadeSelf 220ms var(--cg-ease-out);
+}
+
 /* r11-p4-1:桌面侧栏通栏形态(dsh 式)。布局归布局(App.jsx 去 m-3/圆角/入场卡动画),
    观感归 token(本类只引用既有 token):扁平默认 = 纯色面(underlay 混画布)+右缘
    1px(--glass-border-w)低对比分隔(--glass-edge,各主题已配好的低对比边),零阴影零磨砂;
@@ -2001,10 +2071,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 }
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) [data-cgui="sidebar"].sidebar-flank .sidebar-item:not(.active):hover,
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) [data-cgui="sidebar"].sidebar-flank .hover\:bg-canvas-warm:hover {
-  background: color-mix(in srgb, var(--color-ink) 5.5%, transparent);
-}
-:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) [data-testid="sidebar-collapsed-rail"] {
-  background: color-mix(in srgb, var(--cgui-rail-bg) var(--surface-alpha), transparent);
+  background: var(--cgui-sidebar-hover);
 }
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .glass-popover {
   border-radius: var(--radius-popover);
@@ -2021,7 +2088,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 :where(:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .cgui-home-composer {
   background: var(--cgui-surface-elevated);
   border: 1px solid var(--color-canvas-sunken);
-  border-radius: var(--radius-popover);
+  border-radius: var(--radius-composer);
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.04);
 }
 :where(:root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .chat-composer,
@@ -2032,15 +2099,10 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
 }
 :where(:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-theme^="wechat-"]):not([data-cgui-skin])) .chat-user-bubble {
-  background: var(--cgui-user-bubble-bg, var(--cgui-surface-elevated));
-  border-color: var(--cg-border-subtle);
-  border-radius: 12px 12px 4px 12px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
-}
-:where(:root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-theme^="wechat-"]):not([data-cgui-skin])) .chat-user-bubble,
-:where(:root[data-theme="auto"]:where([data-theme-system="dark"]):not([data-cgui-theme^="glass-classic"]):not([data-cgui-theme^="wechat-"]):not([data-cgui-skin])) .chat-user-bubble {
-  border-color: rgba(255, 255, 255, 0.09);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  background: var(--cgui-user-bubble-bg);
+  border: none;
+  border-radius: var(--radius-composer);
+  box-shadow: none;
 }
 :where(:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin])) .cgui-home-composer:focus-within {
   border-color: var(--cgui-brand-border);
@@ -2105,12 +2167,26 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   max-width: none;
 }
 
-/* r275/r296: macOS Overlay 标题栏非全屏态左安全区避让原生红黄绿灯（原生全屏时自动移除 data-cgui-mac-overlay；
-   当自定义皮肤在窗口顶部注入独立标题栏并将 [data-cgui="topbar"] 推至第二行时，自动挂 data-cgui-topbar-displaced="1" 消除多余 78px 空白） */
-:root[data-cgui-mac-overlay="1"] [data-cgui="topbar"]:not([data-cgui-topbar-displaced="1"]) {
+/* r325b: 收起态顶栏左端「工具」紧凑按钮锁定尺寸，隔离自定义皮肤对侧栏直列导航 [data-cgui="panel-dock"] 的规则 */
+header[data-cgui="topbar"] [data-cgui="panel-dock"] {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  flex-shrink: 0;
+  container-type: normal;
+}
+
+/* r275/r296/r325b: macOS Overlay 标题栏非全屏态单边 78px 安全区避让原生红黄绿灯：
+   左栏展开时落于 [data-cgui="sidebar-header"]，左栏收起时（data-cgui-sidebar-collapsed="1"）切换至主区融合顶栏 [data-cgui="topbar"]；
+   进入原生全屏自动移除 data-cgui-mac-overlay；自定义皮肤下推任一顶区（top >= 18）自动挂 data-cgui-topbar-displaced="1" 消除多余 78px 留白。 */
+:root[data-cgui-mac-overlay="1"]:not([data-cgui-sidebar-collapsed="1"]) [data-cgui="sidebar-header"]:not([data-cgui-topbar-displaced="1"]) {
   padding-left: calc(78px / var(--ui-zoom, 1));
 }
-/* r324/P2-1: macOS 桌面壳一体化顶栏保持恒定 44pt 视觉高（底限 36px 避免大字号缩放裁切 28px 控件），原生全屏进出零高度跳变 */
+:root[data-cgui-mac-overlay="1"][data-cgui-sidebar-collapsed="1"] [data-cgui="topbar"]:not([data-cgui-topbar-displaced="1"]) {
+  padding-left: calc(78px / var(--ui-zoom, 1));
+}
+/* r324/r325b: macOS 桌面壳双通顶等高保持恒定 44pt 视觉高（底限 36px 避免大字号缩放裁切 28px 控件），原生全屏进出零高度跳变与左右零台阶 */
+:root[data-cgui-mac-shell="1"] [data-cgui="sidebar-header"]:not([data-cgui-topbar-displaced="1"]),
 :root[data-cgui-mac-shell="1"] [data-cgui="topbar"]:not([data-cgui-topbar-displaced="1"]) {
   height: max(36px, calc(44px / var(--ui-zoom, 1)));
   min-height: max(36px, calc(44px / var(--ui-zoom, 1)));
@@ -2146,9 +2222,19 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 }
 .cgui-resizer:hover::after,
 .cgui-resizer.dragging::after {
-  background: var(--color-accent);
-  width: 2px;
-  left: 2.5px;
+  background: var(--cgui-brand);
+}
+.cgui-resizer:hover::before,
+.cgui-resizer.dragging::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 3px;
+  background: var(--cgui-brand);
+  opacity: 0.45;
+  pointer-events: none;
 }
 /* r286 / r306: 浮动覆盖态左侧边缘调宽分隔条（位于 right-panel-shell 左缘骑跨内外各 4px 共 8px 热区，居中 1px 视觉线不叠双线） */
 .cgui-resizer.cgui-resizer-overlay {
@@ -2405,26 +2491,19 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   opacity: 1; transform: scaleY(1);
 }
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item {
-  border: 1px solid transparent;
+  border: none;
+  border-radius: var(--radius-lg);
 }
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active {
-  background: var(--cgui-surface-elevated);
-  border-color: var(--cg-border-subtle);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
-}
-:root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active,
-:root[data-theme="auto"]:where([data-theme-system="dark"]):not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active {
-  background: var(--cgui-surface-elevated);
-  border-color: rgba(255, 255, 255, 0.09);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.30);
+  background: var(--cgui-sidebar-active);
+  border: none;
+  box-shadow: none;
 }
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item::before {
   display: none;
 }
 @media (min-width: 768px) {
-  :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
-    background: var(--cgui-surface-elevated);
-  }
+  :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]),
   :root[data-cgui-theme^="glass-classic"] .sidebar-item.active [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]),
   :root[data-cgui-skin] .sidebar-item.active [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
     background: transparent;
@@ -2436,9 +2515,9 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
    ════════════════════════════════════════════════════════════════ */
 .chat-composer,
 .cgui-home-composer {
-  /* r324: 桌面默认与浮层统一 12px (--radius-popover)，保留皮肤对 --radius-popover 覆写；
+  /* r325b: 桌面输入区与用户消息气泡统一 16px (--radius-composer)，保留皮肤对 --radius-composer 覆写；
      玻璃拟态(经典)在桌面下显式保留 1.625rem 胶囊圆角，移动端断点保留 22px。 */
-  border-radius: var(--radius-popover);
+  border-radius: var(--radius-composer);
   transition: box-shadow 0.22s ease, border-color 0.22s ease;
 }
 @media (min-width: 768px) {
@@ -2692,7 +2771,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 .stagger > *:nth-child(5) { animation-delay: 160ms; }
 
 /* ── Markdown content ────────────────────────────────────────── */
-.markdown-content { line-height: 1.65; color: var(--color-ink-soft); }
+.markdown-content { line-height: 1.65; color: var(--color-ink); }
 /* r158:行内代码淡底取主题派生色(深浅主题同一条规则,不再另写深色覆盖);文字色继承正文 */
 .markdown-content code {
   background: var(--cg-fill-2);
@@ -3802,10 +3881,9 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 }
 
 /* r323/P2-2: 细粒度控件级防误选；显式保护侧栏版本号、输入/可编辑区可拖拽选中复制 */
-header[data-cgui="topbar"] button,
+header[data-cgui="topbar"] button:not([data-testid="version-update-btn"]),
 .mobile-topbar button,
 [data-cgui="panel-dock"] button:not([data-testid="version-update-btn"]),
-[data-testid="sidebar-collapsed-rail"] button:not([data-testid="version-update-btn"]),
 [data-cgui="sidebar"] button:not([data-testid="version-update-btn"]),
 [data-cgui="sidebar"] .sidebar-item,
 [data-testid="right-panel-header"] button,
@@ -3818,8 +3896,8 @@ header[data-cgui="topbar"] button,
   user-select: none;
 }
 button[data-testid="version-update-btn"],
+header[data-cgui="topbar"] button[data-testid="version-update-btn"],
 [data-cgui="panel-dock"] button[data-testid="version-update-btn"],
-[data-testid="sidebar-collapsed-rail"] button[data-testid="version-update-btn"],
 [data-cgui="sidebar"] button[data-testid="version-update-btn"],
 [data-testid="sidebar-version-placeholder"],
 input,

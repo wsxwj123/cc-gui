@@ -3,13 +3,12 @@ import { beginResizeSession, RESIZE_SLOTS } from '../utils/resizeGuard.js';
 import {
   CHAT_WIDTH_DRAG_THRESHOLD_PX,
   CHAT_WIDTH_HANDLE_OUTSET_PX,
-  CSS_VAR_SINGLE_PANE_CONTENT_MAX,
   DEFAULT_PANE_PAD_PX,
   TURN_SCRUBBER_SAFE_PX,
   applyChatContentWidth,
   clearChatContentWidth,
   computeResizedChatWidth,
-  getMaxAllowedChatWidth,
+  getEffectiveMaxChatWidth,
   writeChatContentWidth,
 } from '../utils/chatWidth.js';
 
@@ -46,10 +45,31 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
         : 0;
       overlayEl.style.right = scrollbarW > 0 ? `${scrollbarW}px` : '';
 
+      const leftHandleEl = leftHandleRef.current;
       if (colEl && rightHandleEl) {
         const hasScrubber = Boolean(hasTurnScrubber) || Boolean(
           overlayEl.closest?.('[data-cgui-single-chat="1"]')?.querySelector?.('[data-cgui="turn-scrubber"]'),
         );
+        const paneContainerWidth = scrollEl?.clientWidth || overlayEl.clientWidth || 0;
+        const effectiveMax = paneContainerWidth > 0
+          ? getEffectiveMaxChatWidth(paneContainerWidth, { hasScrubber, panePadPx: DEFAULT_PANE_PAD_PX })
+          : 0;
+        // r325b: 可用上限 <= MIN_CHAT_CONTENT_WIDTH (480) 时，隐藏并禁用左右拖柄（仅在非拖拽态同步 DOM 样式）
+        if (paneContainerWidth > 0 && effectiveMax === null) {
+          if (leftHandleEl) {
+            leftHandleEl.style.visibility = 'hidden';
+            leftHandleEl.style.pointerEvents = 'none';
+          }
+          rightHandleEl.style.visibility = 'hidden';
+          rightHandleEl.style.pointerEvents = 'none';
+          return;
+        }
+        if (leftHandleEl) {
+          leftHandleEl.style.visibility = '';
+          leftHandleEl.style.pointerEvents = '';
+        }
+        rightHandleEl.style.visibility = '';
+
         // r299: 右侧可用间隙须计入被 overlayEl.style.right 扣掉的垂直滚动条宽；
         // 严禁把右拖柄向内推入内容列（0px 内侵），外侧间隙放不下 12px 时只在外侧缩窄或隐藏右拖柄，
         // 绝不遮挡消息右侧按钮（如「重做这条回复」「分叉」），也不盖住 TurnScrubber。
@@ -114,14 +134,8 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     const hasScrubber = Boolean(hasTurnScrubber) || Boolean(
       overlayEl?.closest?.('[data-cgui-single-chat="1"]')?.querySelector?.('[data-cgui="turn-scrubber"]'),
     );
-    // 有 TurnScrubber 时对称预留 TurnScrubber（24px）+ 外挂右拖柄（12px）的槽位，防止拉满后重叠；
-    // 无 TurnScrubber 时精确对齐容器真实 px-6（两侧合计 48px）。
-    const effectivePadPx = hasScrubber
-      ? Math.max(DEFAULT_PANE_PAD_PX, (TURN_SCRUBBER_SAFE_PX + CHAT_WIDTH_HANDLE_OUTSET_PX) * 2)
-      : DEFAULT_PANE_PAD_PX;
-
-    // 极窄视口下可用宽度不足 MIN_CHAT_CONTENT_WIDTH(480px)：禁止拖拽，避免覆盖用户在大屏保存的宽度。
-    if (paneContainerWidth > 0 && getMaxAllowedChatWidth(paneContainerWidth, effectivePadPx) === null) {
+    // 极窄容器下自适应上限 <= MIN_CHAT_CONTENT_WIDTH (480px)：实时二次校验禁止拖拽，保护大屏持久化宽度。
+    if (paneContainerWidth > 0 && getEffectiveMaxChatWidth(paneContainerWidth, { hasScrubber, panePadPx: DEFAULT_PANE_PAD_PX }) === null) {
       return;
     }
 
@@ -157,7 +171,8 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
         startWidth: startW,
         deltaPx: delta,
         paneWidth: paneContainerWidth,
-        panePadPx: effectivePadPx,
+        panePadPx: DEFAULT_PANE_PAD_PX,
+        hasScrubber,
       });
       if (nextW === null) return;
       enterDrag();

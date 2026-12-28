@@ -4,6 +4,7 @@ import {
   BarChart3,
   BookText,
   Bot,
+  Check,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -13,6 +14,7 @@ import {
   GripVertical,
   Image as ImageIcon,
   Layers,
+  LayoutGrid,
   Package,
   Pin,
   Plus,
@@ -23,6 +25,8 @@ import {
   Wrench,
   X,
 } from './Icon.jsx';
+import { AnchoredPopover } from './SessionSelectors.jsx';
+import { isImeReactKeydown } from '../utils/imeGuard.js';
 import {
   DEFAULT_PINNED_PANELS,
   TOOL_PANEL_IDS,
@@ -604,8 +608,8 @@ export function SidebarFooter({
         data-tour="panel-settings"
         onClick={onToggleSettings}
         aria-pressed={active}
-        aria-label="设置"
-        title={`设置${settingsShortcut ? ` (${settingsShortcut})` : ''}`}
+        aria-label="通用设置"
+        title={`通用设置${settingsShortcut ? ` (${settingsShortcut})` : ''}`}
         className={`relative h-7 px-2 rounded-control transition-colors inline-flex items-center gap-1.5 text-[0.75rem] font-body shrink-0 ${
           active
             ? 'bg-accent-subtle text-accent font-medium'
@@ -613,7 +617,7 @@ export function SidebarFooter({
         }`}
       >
         <Settings size={14} className="shrink-0" />
-        <span>设置</span>
+        <span>通用设置</span>
         {updateNotice && !renderFooterUpdateSlot && (
           <span
             className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse shrink-0"
@@ -641,143 +645,245 @@ export function SidebarFooter({
 }
 
 /**
- * r325 左栏收起态 44px 全工具轨：
- * - 顶部最上方为紧凑「+ 新建对话」钮（位于 panel-dock 外部上方，与展开态严格对称）；
- * - 中间滚动区挂 data-cgui="panel-dock" data-tour="panel-dock"，严格按 pinned 顺序排列；
- * - 底部固定放置「设置」实体 28×28 按钮（静态 data-cgui="settings-btn"）与更新位插槽。
+ * r325b 左栏收起态主区融合顶栏左端 5 控件组（彻底释放 44px 左轨宽度）：
+ *  1) 展开左侧栏按钮（无重复更新红点）；
+ *  2) 紧凑「+」新建对话图标钮（data-cgui="sidebar-new-chat"）；
+ *  3) 紧凑「工具」下拉触发钮（data-cgui="panel-dock"，点击弹出 role="menu" 完整收纳 14 项功能面板，含焦点管理与键盘导航）；
+ *  4) 独立「通用设置」图标钮（data-cgui="settings-btn"）；
+ *  5) 兜底更新触发器（空闲 28×28 图标钮，非空闲 <=84px 短胶囊）。
  */
-export function SidebarCollapsedRail({
+export function SidebarCollapsedTopbarControls({
   pinned,
   rightPanel,
   onTogglePanel,
   onNewChat = null,
+  onExpandSidebar,
   panelStatusMap = EMPTY_STATUS_MAP,
-  updateNotice = null,
-  appVersion = '',
   renderFooterUpdateSlot = null,
+  sidebarToggleIcon = null,
 }) {
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const toolsBtnRef = useRef(null);
+  const toolsMenuRef = useRef(null);
   const isMac = useMemo(() => detectIsMac(), []);
+
   const hiddenIds = useMemo(
     () => TOOL_PANEL_IDS.filter((id) => !pinned.includes(id)),
     [pinned],
   );
-  const settingsShortcut = formatPanelShortcut('settings', isMac);
-  const settingsActive = rightPanel === 'settings';
-  const showDivider = pinned.length > 0 && hiddenIds.length > 0;
-  const compactTail = appVersion ? (appVersion.split('.').pop() || appVersion) : '';
+  const allAttentionStatus = useMemo(() => {
+    // 聚合全部 14 面板中的 attention 提醒（优先保留有数值角标的项）
+    const hits = [];
+    for (const id of TOOL_PANEL_IDS) {
+      const info = panelStatusMap[id];
+      if (info && info.kind === 'attention') hits.push(info);
+    }
+    if (hits.length === 0) return null;
+    const totalCount = hits.reduce((acc, h) => (
+      typeof h.badgeCount === 'number' && Number.isFinite(h.badgeCount) && h.badgeCount > 0
+        ? acc + Math.floor(h.badgeCount)
+        : acc
+    ), 0);
+    const titles = hits.map((h) => (typeof h.title === 'string' ? h.title.trim() : '')).filter(Boolean);
+    return {
+      kind: 'attention',
+      ...(totalCount > 0 ? { badgeCount: totalCount } : {}),
+      title: titles.length > 0 ? titles.join(' · ') : '有待处理提醒',
+    };
+  }, [panelStatusMap]);
 
-  const renderRailButton = (id) => {
+  const anyToolActive = Boolean(rightPanel && TOOL_PANEL_IDS.includes(rightPanel));
+  const settingsActive = rightPanel === 'settings';
+  const settingsShortcut = formatPanelShortcut('settings', isMac);
+  const showDivider = pinned.length > 0 && hiddenIds.length > 0;
+
+  const closeToolsMenu = useCallback((restoreFocus = false) => {
+    setToolsOpen(false);
+    if (restoreFocus) {
+      toolsBtnRef.current?.focus();
+    }
+  }, []);
+
+  // 打开工具下拉并变为可见的同一提交周期内，同步将焦点移至当前活跃项或首项
+  const focusToolsMenuItem = useCallback(() => {
+    const menu = toolsMenuRef.current;
+    if (!menu) return;
+    const activeItem = rightPanel
+      ? menu.querySelector(`[data-testid="collapsed-tool-item-${rightPanel}"]`)
+      : null;
+    const target = activeItem || menu.querySelector('[role="menuitem"]');
+    target?.focus();
+  }, [rightPanel]);
+
+  const handleMenuKeyDown = useCallback((e) => {
+    if (isImeReactKeydown(e)) return;
+    const menu = toolsMenuRef.current;
+    if (!menu) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeToolsMenu(true);
+      return;
+    }
+    const items = Array.from(menu.querySelectorAll('[role="menuitem"]'));
+    if (items.length === 0) return;
+    const idx = items.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      items[(idx + 1 + items.length) % items.length]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[(idx - 1 + items.length) % items.length]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      items[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      items[items.length - 1]?.focus();
+    }
+  }, [closeToolsMenu]);
+
+  const renderMenuItem = (id) => {
     const meta = PANEL_META[id];
     const Icon = PANEL_ICONS[id];
     if (!meta || !Icon) return null;
     const active = rightPanel === id;
     const statusInfo = panelStatusMap[id] || null;
+    const shortcut = formatPanelShortcut(id, isMac);
     return (
       <button
         key={id}
         type="button"
-        data-cgui-dock-item="1"
-        data-tour={`panel-${id}`}
-        data-testid={`rail-panel-${id}`}
-        onClick={() => onTogglePanel(id)}
-        aria-label={meta.navLabel || meta.shortLabel}
-        aria-pressed={active}
+        role="menuitem"
+        data-testid={`collapsed-tool-item-${id}`}
+        onClick={() => {
+          onTogglePanel(id);
+          closeToolsMenu(true);
+        }}
         title={panelTooltip(id, isMac, statusInfo)}
-        className={`relative w-[28px] h-[28px] rounded-md transition-colors inline-flex items-center justify-center shrink-0 ${
-          active
-            ? 'bg-accent text-on-accent'
-            : 'text-ink-muted hover:text-ink cg-hover'
+        className={`w-full px-2.5 py-1.5 rounded-control flex items-center gap-2 text-left text-[0.8125rem] font-body transition-colors ${
+          active ? 'bg-accent text-on-accent font-medium' : 'text-ink-soft hover:text-ink cg-hover'
         }`}
       >
-        <Icon size={15} className="shrink-0" />
-        <StatusDotBadge
-          statusInfo={statusInfo}
-          panelId={id}
-          className="top-0.5 right-0.5"
-          badgeClassName="-top-1 -right-1.5 !min-w-[14px] !h-[14px] !px-[3px] !text-[0.6875rem]"
-          activeOnAccent={active}
-        />
+        <Icon size={14} className="shrink-0" />
+        <span className="flex-1 min-w-0 truncate">{meta.navLabel}</span>
+        <StatusDotBadge statusInfo={statusInfo} panelId={id} inlineBadge activeOnAccent={active} />
+        {shortcut && (
+          <span className={`text-[0.6875rem] font-mono shrink-0 ${active ? 'opacity-80' : 'text-ink-faint'}`}>
+            {shortcut}
+          </span>
+        )}
+        {active && <Check size={12} className="shrink-0" />}
       </button>
     );
   };
 
   return (
-    <aside
-      style={{ width: 44 }}
-      data-cgui="sidebar"
-      data-testid="sidebar-collapsed-rail"
-      className="sidebar-flank w-[44px] shrink-0 flex flex-col items-center overflow-hidden border-r border-canvas-deep/60"
-    >
-      <div className="shrink-0 w-full pt-2 pb-1.5 flex flex-col items-center">
-        <button
-          type="button"
-          data-testid="sidebar-new-session"
-          data-tour="sidebar-new-session"
-          onClick={() => onNewChat?.()}
-          title={isMac ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
-          aria-label="新建对话"
-          className="w-[28px] h-[28px] rounded-md border border-canvas-deep/80 bg-[var(--cgui-surface-elevated)] text-ink hover:bg-canvas-warm transition-colors inline-flex items-center justify-center shrink-0"
-        >
-          <Plus size={15} className="shrink-0" />
-        </button>
-        <div className="w-5 h-px bg-canvas-deep/80 mt-1.5 shrink-0" aria-hidden="true" />
-      </div>
-
-      <div
-        data-cgui="panel-dock"
-        data-tour="panel-dock"
-        className="flex-1 min-h-0 w-full overflow-y-auto overflow-x-hidden py-1.5 flex flex-col items-center gap-1"
+    <div data-testid="collapsed-topbar-controls" className="flex items-center gap-1 shrink-0">
+      <button
+        type="button"
+        data-tour="sidebar-toggle"
+        data-testid="sidebar-toggle"
+        onClick={onExpandSidebar}
+        aria-pressed={false}
+        title="展开左侧栏"
+        aria-label="展开左侧栏"
+        className="w-[28px] h-[28px] rounded-control transition-colors inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover"
       >
-        {pinned.map(renderRailButton)}
-        {showDivider && (
-          <div
-            data-testid="rail-pinned-divider"
-            className="w-5 h-px bg-canvas-deep/80 my-0.5 shrink-0"
-            aria-hidden="true"
-          />
-        )}
-        {hiddenIds.map(renderRailButton)}
-      </div>
+        {sidebarToggleIcon}
+      </button>
 
-      <div className="shrink-0 w-full py-1.5 border-t border-canvas-deep/60 flex flex-col items-center gap-1">
+      <button
+        type="button"
+        data-testid="sidebar-new-session"
+        data-cgui="sidebar-new-chat"
+        data-tour="sidebar-new-session"
+        onClick={() => onNewChat?.()}
+        title={isMac ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
+        aria-label="新建对话"
+        className="w-[28px] h-[28px] rounded-control transition-colors inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover"
+      >
+        <Plus size={15} className="shrink-0" />
+      </button>
+
+      <div className="relative inline-flex shrink-0">
         <button
+          ref={toolsBtnRef}
           type="button"
-          data-cgui="settings-btn"
-          data-tour="panel-settings"
-          onClick={() => onTogglePanel('settings')}
-          aria-label="设置"
-          aria-pressed={settingsActive}
-          title={`设置${settingsShortcut ? ` (${settingsShortcut})` : ''}`}
-          className={`relative w-[28px] h-[28px] rounded-md transition-colors inline-flex items-center justify-center shrink-0 ${
-            settingsActive
+          data-testid="collapsed-tools-btn"
+          data-cgui="panel-dock"
+          data-tour="panel-dock"
+          onClick={() => setToolsOpen((v) => !v)}
+          aria-haspopup="menu"
+          aria-expanded={toolsOpen}
+          aria-label="工具面板"
+          title={allAttentionStatus ? `工具面板（${allAttentionStatus.title}）` : '工具面板（14 项）'}
+          className={`relative w-[28px] h-[28px] rounded-control transition-colors inline-flex items-center justify-center shrink-0 ${
+            anyToolActive || toolsOpen
               ? 'bg-accent text-on-accent'
               : 'text-ink-muted hover:text-ink cg-hover'
           }`}
         >
-          <Settings size={15} className="shrink-0" />
-          {updateNotice && !renderFooterUpdateSlot && (
-            <span
-              className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse pointer-events-none"
-              title="有可用更新"
-              aria-hidden="true"
-            />
-          )}
+          <LayoutGrid size={15} className="shrink-0" />
+          <StatusDotBadge
+            statusInfo={allAttentionStatus}
+            className="top-0.5 right-0.5"
+            badgeClassName="-top-1 -right-1.5 !min-w-[14px] !h-[14px] !px-[3px] !text-[0.6875rem]"
+            activeOnAccent={anyToolActive || toolsOpen}
+          />
         </button>
 
-        {renderFooterUpdateSlot ? (
-          <div className="w-full flex flex-col items-center">
-            {renderFooterUpdateSlot({ compact: true })}
-          </div>
-        ) : compactTail ? (
-          <span
-            data-testid="sidebar-version-placeholder"
-            className="w-[32px] h-[20px] inline-flex items-center justify-center text-[0.6875rem] font-mono text-ink-faint tabular-nums select-text"
-            title={`CC-GUI v${appVersion}`}
+        <AnchoredPopover
+          anchorRef={toolsBtnRef}
+          popoverRef={toolsMenuRef}
+          open={toolsOpen}
+          onRequestClose={(reason) => closeToolsMenu(reason === 'escape')}
+          onVisible={focusToolsMenuItem}
+          drop="down"
+          align="left"
+          role="menu"
+          data-testid="collapsed-tools-menu"
+          className="w-60 p-1.5"
+        >
+          <div
+            onKeyDown={handleMenuKeyDown}
+            aria-label="工具面板列表"
+            className="space-y-0.5"
           >
-            {compactTail}
-          </span>
-        ) : null}
+            {pinned.map(renderMenuItem)}
+            {showDivider && (
+              <div className="my-1 border-t border-canvas-deep/60" role="separator" />
+            )}
+            {hiddenIds.map(renderMenuItem)}
+          </div>
+        </AnchoredPopover>
       </div>
-    </aside>
+
+      <button
+        type="button"
+        data-testid="collapsed-settings-btn"
+        data-cgui="settings-btn"
+        data-tour="panel-settings"
+        onClick={() => onTogglePanel('settings')}
+        aria-label="通用设置"
+        aria-pressed={settingsActive}
+        title={`通用设置${settingsShortcut ? ` (${settingsShortcut})` : ''}`}
+        className={`relative w-[28px] h-[28px] rounded-control transition-colors inline-flex items-center justify-center shrink-0 ${
+          settingsActive
+            ? 'bg-accent text-on-accent'
+            : 'text-ink-muted hover:text-ink cg-hover'
+        }`}
+      >
+        <Settings size={15} className="shrink-0" />
+      </button>
+
+      {renderFooterUpdateSlot ? (
+        <div className="inline-flex items-center shrink-0">
+          {renderFooterUpdateSlot({ compact: true, topbarFallback: true })}
+        </div>
+      ) : null}
+
+      <div className="h-4 w-px bg-canvas-deep mx-0.5 shrink-0" aria-hidden="true" />
+    </div>
   );
 }

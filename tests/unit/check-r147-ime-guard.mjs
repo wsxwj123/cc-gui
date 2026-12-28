@@ -150,6 +150,7 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/RemoteHostsSection.jsx', what: '远程主机用户名输入框(r335)', anchor: 'data-testid="ssh-host-username-input"', action: 'submitForm()' },
   { file: 'client/src/components/RemoteHostsSection.jsx', what: '远程主机私钥路径输入框(r335)', anchor: 'data-testid="ssh-host-identity-input"', action: 'submitForm()' },
   { file: 'client/src/components/RemoteHostsSection.jsx', what: '远程主机远端工作目录输入框(r335)', anchor: 'data-testid="ssh-host-workdir-input"', action: 'submitForm()' },
+  { file: 'client/src/components/SidebarUpdateControl.jsx', what: '更新浮层未安装态手动指定 claude 路径输入框(r325b)', anchor: 'placeholder="claude 可执行文件的完整路径"', action: 'switchActive(manualPath.trim())' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
@@ -174,6 +175,7 @@ const K5_LISTENERS = [
   { file: 'client/src/components/DiffViewer.jsx', what: 'Diff 行内批注编辑器 Esc 取消(r329)', anchor: 'const onEsc = (e) =>', action: 'setSelection(null)' },
   { file: 'client/src/components/OnboardingWizard.jsx', what: '首启开箱向导 Esc 关闭(r327)', anchor: 'const onEsc = (e) =>', action: 'closeRef.current?.()' },
   { file: 'client/src/components/InlineCommentLayer.jsx', what: '文件与产物行内评论框 Esc 取消(r329b)', within: 'function InlineCommentComposer(', anchor: 'const onEsc = (e) =>', action: 'onCancelRef.current?.()' },
+  { file: 'client/src/components/SidebarUpdateControl.jsx', what: '移动端更新毛玻璃模态 Esc 关闭(r325b)', within: 'export function MobileUpdateModalHost(', anchor: 'const onEsc = (e) =>', action: 'closeModal()' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
 for (const site of K5_LISTENERS) {

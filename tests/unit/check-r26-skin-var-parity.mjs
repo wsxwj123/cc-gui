@@ -46,7 +46,7 @@ const { SKIN_TOKENS, validateSkinVar } = await import('../../server/utils/skin-v
 
 // ① parity 矩阵:全量 token × 值形态,两侧判定逐字全等
 {
-  assert.equal(SKIN_TOKENS_CLIENT.length, 43, '① 夹具:白名单 43 token(哨兵锚)');
+  assert.equal(SKIN_TOKENS_CLIENT.length, 44, '① 夹具:白名单 44 token(哨兵锚)');
   const validFor = (t) => {
     if (t.startsWith('--color-') || t.startsWith('--glass-')) return '#aabbcc';
     if (t.startsWith('--radius-')) return '9px';

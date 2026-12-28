@@ -45,24 +45,27 @@ import { sessionRowTooltip } from '../../client/src/utils/sessionTitle.js';
   assert.match(item, /model: pinModel \|\| session\.model/, 't2: tooltip 模型含 pin 优先');
   assert.match(item, /timeText: formatDate\(session\.lastActivity\)/, 't2: 时间进 tooltip');
   assert.match(item, /subagentCount: session\.subagents\?\.length/, 't2: 子任务数进 tooltip');
-  // 单行化:标题 truncate,双行 clamp 退场;行高收窄(py-2);r325 行尾支持极淡紧凑相对时间并在 hover/聚焦/开菜单让位
+  // 单行化:标题 truncate,双行 clamp 退场;行高收窄(py-2);r325/r325b 行尾支持紧凑相对时间与桌面 hover 快捷归档/删除/⋮ 三钮
   assert.doesNotMatch(item, /line-clamp-2/, 't2: 双行 clamp 退场');
-  assert.match(item, /pl-3 pr-8 md:pr-2\.5 py-2 [^"]*flex items-center/, 't2: 标题吃满行宽(桌面紧凑右边距 + 触屏留 ⋯ 常显位)');
   assert.match(item, /data-testid="session-row-time"/, 't2: r325 右侧相对时间锚点');
   assert.doesNotMatch(item, /session-active-dot/, 't2: r325 已彻底移除误导性右侧选中橙点');
   assert.doesNotMatch(item, /pr-\[112px\]|pr-\[108px\]/, 't2: 旧常驻宽留位清零');
-  // 子代理折叠三角照旧;p3-3:5 图标横排撤销 → 行尾 ⋯ 触发钮 + AnchoredPopover 菜单
+  // 子代理折叠三角照旧;r325b C4: 桌面 hover/focus-within 呈现快捷归档 + 快捷删除 + ⋮ 三钮，桌面未悬停 md:opacity-0 md:pointer-events-none，多选态隐藏防误删
   assert.match(item, /setExpanded\(!expanded\)/, 't2: 子代理折叠三角保留');
   assert.match(item, /ChevronRight/, 't2: 折叠三角图标保留');
-  assert.match(item, /<MoreHorizontal size=\{14\}/, 't2-p3-3: 行尾 ⋯ 触发钮(哨兵b锚)');
-  assert.match(item, /menuOpen \? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100'/, 't2-p3-3: hover/键盘聚焦/菜单开可见,触屏常显');
+  assert.match(item, /<MoreVertical size=\{13\}/, 't2-c4: 行尾 ⋮ 触发钮');
+  assert.match(item, /md:opacity-0 md:pointer-events-none md:group-hover:opacity-100 md:group-hover:pointer-events-auto md:group-focus-within:opacity-100 md:group-focus-within:pointer-events-auto/, 't2-c4: 桌面未悬停透明且不拦截指针');
+  assert.match(item, /data-testid="session-quick-archive-btn"/, 't2-c4: 快捷归档钮存在');
+  assert.match(item, /data-testid="session-quick-delete-btn"/, 't2-c4: 快捷删除钮存在');
+  assert.match(item, /hidden md:inline-flex/, 't2-c4: 快捷归档与删除钮仅桌面显示（移动端保留常显 ⋮）');
+  assert.match(item, /\{!selMode && \(/, 't2-c4: 多选模式下隐藏单行快捷操作区防误删');
   assert.match(item, /<AnchoredPopover anchorRef=\{menuBtnRef\} open=\{menuOpen\}/, 't2-p3-3: 菜单走既有 AnchoredPopover(glass-popover/portal 自管外点)');
   assert.match(item, /confirmDialog\('删除该会话的本地历史记录？操作不可恢复。', \{ danger: true/, 't2-p3-3: 删除走 confirmDialog(Tauri 红线)');
-  assert.doesNotMatch(item, /<DeleteButton/, 't2-p3-3: 行内 morph 删除钮退役(菜单内确认)');
+  assert.doesNotMatch(item, /<DeleteButton/, 't2-p3-3: 行内 morph 删除钮退役(确认框确认)');
   assert.doesNotMatch(item, /bg-gradient-to-l from-canvas-warm/, 't2-p3-3: 旧横排渐变过渡层随横排退役');
-  // 横排禁回潮:操作容器内除 ⋯ 触发钮外无直接图标按钮(全部在菜单里)
+  // 严禁回潮 5 图标旧横排（仅允许快捷归档、快捷删除与 ⋮ 三钮，不含置顶/重命名/分支直接图标）
   const actions = item.slice(item.indexOf('data-cgui="session-actions"'), item.indexOf('<AnchoredPopover'));
-  assert.doesNotMatch(actions, /<Pin |<Pencil |<GitBranch |<Archive |<Trash2 /, 't2-p3-3: 5 图标横排禁回潮(哨兵b锚)');
+  assert.doesNotMatch(actions, /<Pin |<Pencil |<GitBranch /, 't2-c4: 置顶/重命名/分支仍收纳于 ⋮ 菜单内，5 图标旧横排禁回潮');
   // p2-3 行首:💬 彻底移除。p3-2b(dsh 实拍对齐):单一窄固定槽(10px+gap-1.5=16px 列)
   // 恒渲染,有无标记全部标题同一左缘;大恒宽双槽(17px+11px)禁回潮(哨兵a锚);
   // 子代理三角=absolute 覆盖槽位(触屏常显/桌面 hover 现身/展开常显,带底色)。

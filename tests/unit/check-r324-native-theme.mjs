@@ -3,12 +3,17 @@
 // 与单飞串行合并同步器（dark -> light -> dark 并发竞态、dark -> auto(null) 二次同步、失败不污染 lastSynced）。
 // Run: node tests/unit/check-r324-native-theme.mjs
 import assert from 'node:assert/strict';
-import { THEME_FAMILIES } from '../../client/src/stores/sessionStore.js';
+import { THEME_FAMILIES, sanitizeThemeFamily } from '../../client/src/stores/sessionStore.js';
 import { resolveNativeWindowTheme, createNativeThemeSyncer } from '../../client/src/utils/nativeTheme.js';
 
-// t1: 全部 15 套内置主题家族 × (light / dark / auto) 映射矩阵
+// t1: 全部 26 套内置主题家族 × (light / dark / auto) 映射矩阵 + sanitizeThemeFamily 脏值回退
 {
-  assert.equal(THEME_FAMILIES.length, 15, 't1: 内置主题家族数量应为 15 套');
+  assert.equal(THEME_FAMILIES.length, 26, 't1: 内置主题家族数量应为 26 套');
+  assert.equal(sanitizeThemeFamily('tokyonight'), 'tokyonight', 't1: 恢复的经典主题通过白名单校验');
+  assert.equal(sanitizeThemeFamily('__proto__'), 'default', 't1: 原型键名脏值回退 default');
+  assert.equal(sanitizeThemeFamily('evil"><script>'), 'default', 't1: 非法注入字符串回退 default');
+  assert.equal(sanitizeThemeFamily(''), 'default', 't1: 空串回退 default');
+  assert.equal(sanitizeThemeFamily(null), 'default', 't1: null 回退 default');
   for (const fam of THEME_FAMILIES) {
     // auto 模式下，默认族及全部 14 套浅/深双态家族都必须返回 null（交还系统外观跟随）
     for (const simulatedAutoVariant of [fam.light.id, fam.dark.id, '']) {

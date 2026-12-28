@@ -205,6 +205,17 @@ export function PanelScopeProvider({ rightPanel, children }) {
     const pathKey = normalizePathKey(effectivePath);
     let aborted = false;
     let ctrl = null;
+    let pendingBranch = null;
+
+    const commitBranch = (next) => {
+      if (aborted) return;
+      if (typeof document !== 'undefined' && document.documentElement?.hasAttribute('data-cgui-resizing')) {
+        pendingBranch = next;
+        return;
+      }
+      pendingBranch = null;
+      setBranchState((prev) => (prev.pathKey === next.pathKey && prev.branch === next.branch ? prev : next));
+    };
 
     const loadBranch = () => {
       if (ctrl) ctrl.abort();
@@ -214,18 +225,24 @@ export function PanelScopeProvider({ rightPanel, children }) {
         .then((d) => {
           if (aborted) return;
           const b = d?.isRepo && typeof d.branch === 'string' && d.branch.trim() ? d.branch.trim() : null;
-          setBranchState({ pathKey, branch: b });
+          commitBranch({ pathKey, branch: b });
         })
         .catch(() => {});
+    };
+
+    const onResizeEnd = () => {
+      if (pendingBranch) commitBranch(pendingBranch);
     };
 
     loadBranch();
     const onFocus = () => loadBranch();
     window.addEventListener('focus', onFocus);
+    window.addEventListener('cgui:resize-end', onResizeEnd);
     return () => {
       aborted = true;
       if (ctrl) ctrl.abort();
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('cgui:resize-end', onResizeEnd);
     };
   }, [shouldFetchBranch, effectivePath, rightPanel]);
 

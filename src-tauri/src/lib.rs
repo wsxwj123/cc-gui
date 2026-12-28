@@ -543,9 +543,14 @@ fn percent_encode(s: &str) -> String {
     out
 }
 
-// r324/P2-1: 冷启动初始窗口背景色常量，与默认主题画布（#FAFAFB / #161619）一致。
-const INITIAL_BG_LIGHT: tauri::window::Color = tauri::window::Color(250, 250, 251, 255);
-const INITIAL_BG_DARK: tauri::window::Color = tauri::window::Color(22, 22, 25, 255);
+// r325b: 冷启动初始窗口背景色常量，与默认主题画布（#FFFFFF / #18181A）一致。
+const INITIAL_BG_LIGHT: tauri::window::Color = tauri::window::Color(255, 255, 255, 255);
+const INITIAL_BG_DARK: tauri::window::Color = tauri::window::Color(24, 24, 26, 255);
+
+#[cfg(target_os = "macos")]
+const MACOS_TRAFFIC_LIGHT_X: f64 = 14.0;
+#[cfg(target_os = "macos")]
+const MACOS_TRAFFIC_LIGHT_Y: f64 = 18.0; // r324 y=22.0 实测偏低 3.5-4.0pt；线性下调 4pt 对齐 44pt 顶栏中线（真机 AXCloseButton 在 [16.0, 19.0] 锁定终值）
 
 /// 根据系统暗色状态返回建窗初始背景色，确保冷启动与 macOS WKWebView `underPageBackgroundColor` 一次到位。
 pub fn initial_window_background_color(is_dark: bool) -> tauri::window::Color {
@@ -672,10 +677,10 @@ pub fn detect_initial_system_dark() -> bool {
 fn splash_url() -> String {
     let html = r##"<!doctype html><html><head><meta charset="utf-8"><title>cc-gui</title><style>
 html,body{height:100%;margin:0}
-body{display:flex;align-items:center;justify-content:center;background:#FAFAFB;color:#18181B;font:14px -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
-@media (prefers-color-scheme:dark){body{background:#161619;color:#F4F4F6}.spin{border-top-color:#D96E48}}
+body{display:flex;align-items:center;justify-content:center;background:#FFFFFF;color:#1A1A1A;font:14px -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+@media (prefers-color-scheme:dark){body{background:#18181A;color:#F4F4F5}.spin{border-top-color:#E58C6B}}
 .box{text-align:center}
-.spin{width:28px;height:28px;margin:0 auto 14px;border:3px solid rgba(125,125,125,.25);border-top-color:#18181B;border-radius:50%;animation:r .9s linear infinite}
+.spin{width:28px;height:28px;margin:0 auto 14px;border:3px solid rgba(125,125,125,.25);border-top-color:#1A1A1A;border-radius:50%;animation:r .9s linear infinite}
 @keyframes r{to{transform:rotate(360deg)}}
 </style></head><body><div data-tauri-drag-region style="position:fixed;inset:0 0 auto 0;height:38px"></div><div class="box"><div class="spin"></div><div id="st">正在启动后台服务…</div></div></body></html>"##;
     format!("data:text/html;charset=utf-8,{}", percent_encode(html))
@@ -804,27 +809,27 @@ mod splash_tests {
         assert_eq!(parsed.scheme(), "data");
         let lower = u.to_ascii_lowercase();
         assert!(!lower.contains("faf9f5"), "splash_url 不得残留旧暖米底 #faf9f5");
-        assert!(lower.contains("fafafb"), "splash_url 浅色底须为 #FAFAFB");
-        assert!(lower.contains("161619"), "splash_url 深色底须为 #161619");
+        assert!(lower.contains("ffffff"), "splash_url 浅色底须为 #FFFFFF");
+        assert!(lower.contains("18181a"), "splash_url 深色底须为 #18181A");
     }
 
     #[test]
     fn initial_bg_color_matches_system_theme() {
         assert_eq!(
             initial_window_background_color(false),
-            tauri::window::Color(250, 250, 251, 255)
+            tauri::window::Color(255, 255, 255, 255)
         );
         assert_eq!(
             initial_window_background_color(true),
-            tauri::window::Color(22, 22, 25, 255)
+            tauri::window::Color(24, 24, 26, 255)
         );
         // 探测函数在当前宿主机必须无 panic 返回 bool
         let detected = detect_initial_system_dark();
         let chosen = initial_window_background_color(detected);
         assert_eq!(chosen, if detected {
-            tauri::window::Color(22, 22, 25, 255)
+            tauri::window::Color(24, 24, 26, 255)
         } else {
-            tauri::window::Color(250, 250, 251, 255)
+            tauri::window::Color(255, 255, 255, 255)
         });
     }
 
@@ -2057,10 +2062,10 @@ pub fn run() {
             let window_builder = window_builder
                 .title_bar_style(tauri::TitleBarStyle::Overlay)
                 .hidden_title(true);
-            // r324/P2-1: 独立语句将 macOS 交通灯垂直居中于 44pt 顶栏（y=22.0 → 34–36pt 标题栏使灯心落在 21–22pt，与左端按钮对齐；不修改上方 Overlay 链以保持守卫锚点）
+            // r325b: 独立语句将 macOS 交通灯垂直居中于 44pt 顶栏（不修改上方 Overlay 链以保持守卫锚点）
             #[cfg(target_os = "macos")]
             let window_builder = window_builder
-                .traffic_light_position(tauri::LogicalPosition::new(14.0, 22.0));
+                .traffic_light_position(tauri::LogicalPosition::new(MACOS_TRAFFIC_LIGHT_X, MACOS_TRAFFIC_LIGHT_Y));
             // r29 自愈②(Windows):GPU 进程崩溃后自动重启(去掉 Chromium 的崩溃次数
             // 上限),见 WEBVIEW2_BROWSER_ARGS 注释。非 Windows 平台该方法是 no-op,
             // 这里用 cfg 只在 Windows 上接线并把所用参数落日志(取证可查)。

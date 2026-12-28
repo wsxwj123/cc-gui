@@ -10,6 +10,9 @@ export const DEFAULT_PANE_PAD_PX = 48;
 // 单侧外挂拖柄宽度（纯内容列外侧，0px 内侵）与右侧 TurnScrubber 占用的安全留白。
 export const CHAT_WIDTH_HANDLE_OUTSET_PX = 12;
 export const TURN_SCRUBBER_SAFE_PX = 24;
+export const TURN_SCRUBBER_RESERVE_PX = (TURN_SCRUBBER_SAFE_PX + CHAT_WIDTH_HANDLE_OUTSET_PX) * 2; // 72px
+export const ADAPTIVE_BREATHING_MARGIN_PX = 88;
+export const ADAPTIVE_MID_FLOOR_PX = 560;
 export const CHAT_WIDTH_DRAG_THRESHOLD_PX = 3;
 
 function defaultStorage() {
@@ -37,6 +40,38 @@ export function clampChatContentWidth(px, maxAllowed = MAX_CHAT_CONTENT_WIDTH) {
     ? Math.min(MAX_CHAT_CONTENT_WIDTH, Math.max(MIN_CHAT_CONTENT_WIDTH, maxAllowed))
     : MAX_CHAT_CONTENT_WIDTH;
   return Math.round(Math.min(upperBound, Math.max(MIN_CHAT_CONTENT_WIDTH, num)));
+}
+
+export function getEffectivePadPx(hasScrubber = false, panePadPx = DEFAULT_PANE_PAD_PX) {
+  const pad = Number.isFinite(panePadPx) && panePadPx >= 0 ? panePadPx : DEFAULT_PANE_PAD_PX;
+  return hasScrubber ? Math.max(pad, TURN_SCRUBBER_RESERVE_PX) : pad;
+}
+
+/**
+ * 与 index.css `[data-cgui-single-chat="1"]` 的 `--cgui-chat-adaptive-cap` 公式严格同源：
+ *   cap = min(paneW - effectivePad, max(min(paneW - effectivePad, 560), paneW - 88))
+ */
+export function getAdaptiveChatWidthCap(paneWidth, { hasScrubber = false, panePadPx = DEFAULT_PANE_PAD_PX } = {}) {
+  if (paneWidth === null || paneWidth === undefined) return MAX_CHAT_CONTENT_WIDTH;
+  const pw = Number(paneWidth);
+  if (!Number.isFinite(pw) || pw <= 0) return MAX_CHAT_CONTENT_WIDTH;
+  const effectivePad = getEffectivePadPx(hasScrubber, panePadPx);
+  const avail = pw - effectivePad;
+  const cap = Math.min(avail, Math.max(Math.min(avail, ADAPTIVE_MID_FLOOR_PX), pw - ADAPTIVE_BREATHING_MARGIN_PX));
+  return Math.floor(cap);
+}
+
+/**
+ * 返回当前单窗格容器允许拖拽的最大列宽；
+ * 当自适应上限 <= MIN_CHAT_CONTENT_WIDTH (480px) 时返回 null（隐藏/禁用拖柄，避免 min >= max 与覆盖大屏偏好）。
+ */
+export function getEffectiveMaxChatWidth(paneWidth, { hasScrubber = false, panePadPx = DEFAULT_PANE_PAD_PX } = {}) {
+  if (paneWidth === null || paneWidth === undefined) return MAX_CHAT_CONTENT_WIDTH;
+  const pw = Number(paneWidth);
+  if (!Number.isFinite(pw) || pw <= 0) return MAX_CHAT_CONTENT_WIDTH;
+  const cap = getAdaptiveChatWidthCap(pw, { hasScrubber, panePadPx });
+  if (!Number.isFinite(cap) || cap <= MIN_CHAT_CONTENT_WIDTH) return null;
+  return Math.min(MAX_CHAT_CONTENT_WIDTH, cap);
 }
 
 export function getMaxAllowedChatWidth(paneWidth, panePadPx = DEFAULT_PANE_PAD_PX) {
@@ -102,12 +137,13 @@ export function computeResizedChatWidth({
   deltaPx,
   paneWidth,
   panePadPx = DEFAULT_PANE_PAD_PX,
+  hasScrubber = false,
 }) {
   const base = Number(startWidth);
   const delta = Number(deltaPx);
   if (!Number.isFinite(base) || base <= 0 || !Number.isFinite(delta)) return null;
-  const maxAllowed = getMaxAllowedChatWidth(paneWidth, panePadPx);
-  if (maxAllowed === null) return null;
+  const effectiveMax = getEffectiveMaxChatWidth(paneWidth, { hasScrubber, panePadPx });
+  if (effectiveMax === null || effectiveMax <= MIN_CHAT_CONTENT_WIDTH) return null;
   const raw = side === 'left' ? base - delta * 2 : base + delta * 2;
-  return clampChatContentWidth(raw, maxAllowed);
+  return clampChatContentWidth(raw, effectiveMax);
 }

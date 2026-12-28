@@ -32,9 +32,9 @@ import { readFileSync } from 'node:fs';
   assert.ok(!('viaMirror' in assemble({})), 'C4: snap 不带 → 响应不含(键缺席而非 false)');
 }
 
-// ③前端指引钉:viaMirror 提示块 + 手动发布页链接(走 htmlUrl)
+// ③前端指引钉:viaMirror 提示块 + 手动发布页链接(走 htmlUrl)(r325b 迁入 SidebarUpdateControl.jsx)
 {
-  const ui = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8');
+  const ui = readFileSync(new URL('../../client/src/components/SidebarUpdateControl.jsx', import.meta.url), 'utf8');
   assert.match(ui, /state\.viaMirror && \(/, 'C4: 前端必须按 viaMirror 渲染提示');
   assert.match(ui, /检测到镜像源/, 'C4: 提示文案「检测到镜像源」');
   assert.match(ui, /手动到发布页下载/, 'C4: 指引「手动到发布页下载」');

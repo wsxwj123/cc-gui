@@ -60,9 +60,9 @@ for (const [name, src] of Object.entries(files)) {
 assert.ok(/\{usageCodes\.join\(' \/ '\)\}/.test(files.TurnBubble), 'TurnBubble: 用量字段异常 code 必须仍以可见文本渲染');
 assert.ok(/\{usageCodes\.join\(' \/ '\)\}/.test(files.MessageBubble), 'MessageBubble: 用量字段异常 code 必须仍以可见文本渲染');
 
-// ── 4. 行容器要素不许被顺手清掉(契约 §G.1:flex-wrap 必须保留,极窄下自然折行) ────
+// ── 4. 行容器要素不许被顺手清掉(契约 §G.1:flex-wrap 必须保留,极窄下自然折行；r325b 对比度达标改用 text-ink-muted) ────
 for (const [name, src] of Object.entries(files)) {
-  assert.ok(src.includes('flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.75rem] text-ink-faint'),
+  assert.ok(src.includes('flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.75rem] text-ink-muted'),
     `${name}: 用量行容器的 flex/flex-wrap/gap/字号类串必须保留`);
 }
 

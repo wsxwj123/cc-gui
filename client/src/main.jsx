@@ -4,7 +4,7 @@ import ReactDOM from 'react-dom/client';
 import App from './App.jsx';
 import { watchBrandOptical } from './utils/brandMetrics.js';
 import { ErrorBoundary } from './components/ErrorBoundary.jsx';
-import { THEME_FAMILIES, resolveTheme, applyReadingFont } from './stores/sessionStore.js';
+import { THEME_FAMILIES, resolveTheme, applyReadingFont, sanitizeThemeFamily } from './stores/sessionStore.js';
 import { DEFAULT_READING_FONT, sanitizeReadingFontId } from './utils/systemFonts.js';
 import { bootReplaySkin } from './utils/skins.js';
 import { installMediaBridge } from './utils/mediaBridge.js';
@@ -24,9 +24,17 @@ import './genui/genui-responsive.css';
 (function bootstrapTheme() {
   const root = document.documentElement;
 
+  // r325b: macOS 平台标识（供条件抗锯齿使用，保护 Windows 1× 屏 ClearType）
+  try {
+    const plat = (typeof navigator !== 'undefined' && (navigator.platform || navigator.userAgent)) || '';
+    if (/Mac|iPhone|iPad|iPod/i.test(plat)) {
+      root.setAttribute('data-cgui-platform', 'macos');
+    }
+  } catch {}
+
+  const rawFam = localStorage.getItem('cgui-theme-family');
   const family = (() => {
-    const fam = localStorage.getItem('cgui-theme-family');
-    if (fam) return fam;
+    if (rawFam) return sanitizeThemeFamily(rawFam);
     // Migrate from the legacy single preset id.
     const preset = localStorage.getItem('cgui-theme-preset') || '';
     if (!preset) return 'default';
@@ -49,7 +57,7 @@ import './genui/genui-responsive.css';
   // variant when tone === 'auto'.
   mql.addEventListener('change', apply);
 
-  // Persist the migrated family so subsequent loads skip derivation.
+  // Persist the migrated/sanitized family so subsequent loads skip derivation.
   try { localStorage.setItem('cgui-theme-family', family); } catch {}
 
   // Apply the saved reading font before mount so message prose doesn't flash

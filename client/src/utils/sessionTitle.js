@@ -14,11 +14,16 @@ export { resolveSessionTitle };
 // 按会话编号找已加载的列表项:先找它所在工作区那一组 sessionsByProject[projectHash],
 // 再找旧单值槽 sessions(当前选中工作区),再找其余各组;都没有返回 null。
 // 没有会话编号(草稿)返回 null。只读不写,不新建对象。
+function ownMapGet(map, key) {
+  if (!map || typeof map !== 'object' || typeof key !== 'string' || !key) return undefined;
+  return Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
 export function findLoadedSession(st, sessionId, projectHash) {
   if (!st || !sessionId) return null;
   const byProject = (st.sessionsByProject && typeof st.sessionsByProject === 'object') ? st.sessionsByProject : {};
   const findIn = (list) => (Array.isArray(list) ? (list.find((x) => x && x.sessionId === sessionId) || null) : null);
-  if (projectHash) {
+  if (projectHash && Object.hasOwn(byProject, projectHash)) {
     const own = findIn(byProject[projectHash]);
     if (own) return own;
   }
@@ -39,7 +44,78 @@ export function resolveLatestSessionTitle(st, session) {
   const sid = session?.sessionId;
   if (!sid) return resolveSessionTitle(session, undefined, undefined);
   const latest = findLoadedSession(st, sid, session.projectHash);
-  return resolveSessionTitle(latest || session, st?.customTitles?.[sid], st?.autoTitles?.[sid]);
+  return resolveSessionTitle(latest || session, ownMapGet(st?.customTitles, sid), ownMapGet(st?.autoTitles, sid));
+}
+
+// r325b C5: 判定独立打开的会话是否为子代理会话，并反查其主会话对象与实时标题。
+// 严格使用 Object.hasOwn 查表防原型污染（constructor / toString / __proto__），
+// 并按 [/\\] 切分兼容 Windows 反斜杠 filePath。
+export function resolveSubagentBreadcrumb(st, session) {
+  if (!session || typeof session !== 'object') return null;
+  const sid = typeof session.sessionId === 'string' ? session.sessionId : '';
+  const isSubagent = Boolean(
+    session.isSubagent
+    || session.parentSessionId
+    || (sid && /^agent-/.test(sid)),
+  );
+  if (!isSubagent) return null;
+
+  const byProject = (st?.sessionsByProject && typeof st.sessionsByProject === 'object') ? st.sessionsByProject : {};
+  let parentSessionId = typeof session.parentSessionId === 'string' && session.parentSessionId ? session.parentSessionId : '';
+  let parentSession = parentSessionId ? findLoadedSession(st, parentSessionId, session.projectHash) : null;
+
+  if (!parentSession && sid) {
+    const matchInList = (list) => {
+      if (!Array.isArray(list)) return null;
+      for (const s of list) {
+        if (!s || !Array.isArray(s.subagents)) continue;
+        if (s.subagents.some((sub) => sub && sub.sessionId === sid)) return s;
+      }
+      return null;
+    };
+    if (session.projectHash && Object.hasOwn(byProject, session.projectHash)) {
+      parentSession = matchInList(byProject[session.projectHash]);
+    }
+    if (!parentSession) parentSession = matchInList(st?.sessions);
+    if (!parentSession) {
+      for (const hash of Object.keys(byProject)) {
+        if (hash === session.projectHash) continue;
+        parentSession = matchInList(byProject[hash]);
+        if (parentSession) break;
+      }
+    }
+    if (parentSession?.sessionId) parentSessionId = parentSession.sessionId;
+  }
+
+  if (!parentSessionId) {
+    const fp = typeof session.filePath === 'string' ? session.filePath : '';
+    const m = fp.match(/[/\\]([^/\\]+)[/\\]subagents[/\\]/i);
+    if (m && m[1]) {
+      parentSessionId = m[1];
+      parentSession = findLoadedSession(st, parentSessionId, session.projectHash);
+    }
+  }
+
+  let parentTitle = '';
+  if (parentSession) {
+    parentTitle = resolveLatestSessionTitle(st, parentSession);
+  } else if (parentSessionId) {
+    const ct = ownMapGet(st?.customTitles, parentSessionId);
+    const at = ownMapGet(st?.autoTitles, parentSessionId);
+    if (typeof ct === 'string' && ct.trim()) parentTitle = ct.trim();
+    else if (typeof at === 'string' && at.trim()) parentTitle = at.trim();
+  }
+  if (!parentTitle && typeof session.parentTitle === 'string' && session.parentTitle.trim()) {
+    parentTitle = session.parentTitle.trim();
+  }
+  if (!parentTitle) parentTitle = '主会话';
+
+  return {
+    isSubagent: true,
+    parentSessionId,
+    parentSession,
+    parentTitle,
+  };
 }
 
 // r11-⑪:会话行单行化(只显状态点+标题+置顶角标)后,模型/消息数/子任务数/时间

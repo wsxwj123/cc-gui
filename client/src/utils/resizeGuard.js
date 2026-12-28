@@ -15,7 +15,10 @@ export const RESIZE_SLOTS = Object.freeze({
   SINGLE_CHAT_MAX: 8,
   CHAT_WIDTH_BADGE: 9,
   CHAT_WIDTH_BADGE_AFTER: 10,
+  SINGLE_CHAT_PANE_W: 11, // r325b: 常驻 CSSOM 槽位（无 data-cgui-resizing 前缀），唯一维护 --cgui-pane-w
 });
+
+export const PERSISTENT_SLOTS = Object.freeze(new Set([RESIZE_SLOTS.SINGLE_CHAT_PANE_W]));
 
 export const LIVE_SLOT_SELECTORS = Object.freeze([
   `${RESIZE_SELECTOR_PREFIX} [data-cgui="sidebar"]`,
@@ -29,6 +32,7 @@ export const LIVE_SLOT_SELECTORS = Object.freeze([
   `${RESIZE_SELECTOR_PREFIX} [data-cgui-single-chat="1"]`,
   `${RESIZE_SELECTOR_PREFIX} [data-cgui-single-chat="1"] [data-testid="chat-width-indicator"]`,
   `${RESIZE_SELECTOR_PREFIX} [data-cgui-single-chat="1"] [data-testid="chat-width-indicator"]::after`,
+  ':root:not(#__cgui_never__) [data-cgui-single-chat="1"]',
 ]);
 
 export function buildLiveSkeletonText() {
@@ -175,6 +179,7 @@ const _ALLOWED_LIVE_PROPS = new Set([
   'flex-grow',
   'min-width',
   '--content-max',
+  '--cgui-pane-w',
   'opacity',
   'content',
 ]);
@@ -198,7 +203,7 @@ function isSafeLiveValue(prop, val) {
   if (/[\u0000-\u001F\u007F;{}\\]/.test(s)) return false;
   if (s.includes('/*') || s.includes('*/')) return false;
 
-  if (prop === 'width' || prop === 'height' || prop === 'min-width' || prop === '--content-max') {
+  if (prop === 'width' || prop === 'height' || prop === 'min-width' || prop === '--content-max' || prop === '--cgui-pane-w') {
     return LIVE_LENGTH_VALUE_RE.test(s);
   }
   if (prop === 'flex-grow') {
@@ -256,10 +261,21 @@ export function setLiveRule(slot, prop, val, fallbackEl = null, doc = null) {
   return false;
 }
 
+/**
+ * 写入常驻 CSSOM 槽位（如 SINGLE_CHAT_PANE_W 的 --cgui-pane-w），无论拖拽态与非拖拽态均走单一 CSSOM 通道，
+ * 全程 0 DOM 属性变异、不随拖拽结束被清除、并在皮肤移位时随 replayActiveLiveDecls 自动重放。
+ */
+export function setPersistentLiveRule(slot, prop, val, doc = null) {
+  if (!PERSISTENT_SLOTS.has(slot)) return false;
+  return setLiveRule(slot, prop, val, null, doc);
+}
+
 export function clearLiveSlots(slots, doc = null) {
   const liveEl = getLiveStyleEl(doc);
-  const targets = Array.isArray(slots) ? slots : Array.from(activeLiveDecls.keys());
+  const explicit = Array.isArray(slots);
+  const targets = explicit ? slots : Array.from(activeLiveDecls.keys());
   for (const slot of targets) {
+    if (!explicit && PERSISTENT_SLOTS.has(slot)) continue;
     const slotMap = activeLiveDecls.get(slot);
     if (slotMap) {
       for (const prop of slotMap.keys()) {

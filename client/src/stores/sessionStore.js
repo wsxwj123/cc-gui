@@ -538,9 +538,55 @@ async function postPermissionMode(sessionId, mode, prevMode) {
 // base 字段,改 id 会让用户已选主题与已装皮肤失配。
 export const THEME_FAMILIES = [
   { id: 'default', name: '默认',
-    light: { id: '', bg: '#FAFAFB', bg2: '#F3F3F6', fg: '#18181B', accent: '#18181B' },
-    dark:  { id: '', bg: '#151518', bg2: '#1B1B1F', fg: '#F4F4F6', accent: '#B44724' } },
-  // r325: 精选 9 套高区分度浅/深双态配色（10 套浅色与 10 套深色画布两两唯一，全量 WCAG 验算通过）
+    light: { id: '', bg: '#FFFFFF', bg2: '#F6F6F7', fg: '#1A1A1A', accent: '#1A1A1A' },
+    dark:  { id: '', bg: '#18181A', bg2: '#1F1F23', fg: '#F4F4F5', accent: '#F4F4F5' } },
+  { id: 'opencode', name: '炭橘',
+    light: { id: 'opencode-light', bg: '#F0F0F0', bg2: '#EAEAEA', fg: '#1A1A1A', accent: '#D2691E' },
+    dark:  { id: 'opencode-dark',  bg: '#141414', bg2: '#050505', fg: '#EEEEEE', accent: '#FAB283' } },
+  { id: 'claude', name: '暖陶',
+    light: { id: 'claude-warm', bg: '#F2EDE3', bg2: '#E2DBCC', fg: '#1A1A1A', accent: '#D97757' },
+    dark:  { id: 'claude-dark', bg: '#29251F', bg2: '#161412', fg: '#F5F0E8', accent: '#D97757' } },
+  { id: 'wechat', name: '青碧',
+    light: { id: 'wechat-light', bg: '#EDEDED', bg2: '#E3E3E3', fg: '#1A1A1A', accent: '#07C160' },
+    dark:  { id: 'wechat-dark',  bg: '#1A1A1A', bg2: '#0D0D0D', fg: '#EDEDED', accent: '#07C160' } },
+  { id: 'skyline', name: '晴空',
+    light: { id: 'skyline-light', bg: '#EEF5FA', bg2: '#E4EFF6', fg: '#1F2E3A', accent: '#C8901E' },
+    dark:  { id: 'skyline-dark',  bg: '#141E28', bg2: '#1C2A36', fg: '#E6EEF4', accent: '#F0C24E' } },
+  // r325b: 完整恢复 11 套经典编程配色（浅/深变体 id 与 index.css 一字不改）
+  { id: 'tokyonight', name: 'Tokyo Night',
+    light: { id: 'tokyonight-day', bg: '#D5D6DB', bg2: '#C8C9CE', fg: '#3760BF', accent: '#2E7DE9' },
+    dark:  { id: 'tokyonight',     bg: '#1E2030', bg2: '#16161E', fg: '#C8D3F5', accent: '#82AAFF' } },
+  { id: 'nord', name: 'Nord',
+    light: { id: 'nord-light', bg: '#E5E9F0', bg2: '#DDE3EC', fg: '#2E3440', accent: '#5E81AC' },
+    dark:  { id: 'nord',       bg: '#3B4252', bg2: '#242933', fg: '#ECEFF4', accent: '#88C0D0' } },
+  { id: 'rosepine', name: 'Rosé Pine',
+    light: { id: 'rose-pine-dawn', bg: '#FFFAF3', bg2: '#F2E9E1', fg: '#575279', accent: '#31748F' },
+    dark:  { id: 'rosepine',       bg: '#1F1D2E', bg2: '#131019', fg: '#E0DEF4', accent: '#9CCFD8' } },
+  { id: 'catppuccin', name: 'Catppuccin',
+    light: { id: 'catppuccin-latte', bg: '#E6E9EF', bg2: '#CCD0DA', fg: '#4C4F69', accent: '#1E66F5' },
+    dark:  { id: 'catppuccin-mocha', bg: '#313244', bg2: '#181825', fg: '#CDD6F4', accent: '#89B4FA' } },
+  { id: 'dracula', name: 'Dracula',
+    light: { id: 'dracula-light', bg: '#F5F1E0', bg2: '#EDE9D8', fg: '#1F1F1F', accent: '#644AC9' },
+    dark:  { id: 'dracula',       bg: '#383A4A', bg2: '#21222C', fg: '#F8F8F2', accent: '#BD93F9' } },
+  { id: 'gruvbox', name: 'Gruvbox',
+    light: { id: 'gruvbox-light', bg: '#F2E5BC', bg2: '#EBDBB2', fg: '#3C3836', accent: '#076678' },
+    dark:  { id: 'gruvbox-dark',  bg: '#3C3836', bg2: '#1D2021', fg: '#EBDBB2', accent: '#FE8019' } },
+  { id: 'kanagawa', name: 'Kanagawa',
+    light: { id: 'kanagawa-lotus', bg: '#EAE4D7', bg2: '#E3DCD2', fg: '#54433A', accent: '#2D4F67' },
+    dark:  { id: 'kanagawa',       bg: '#2A2A37', bg2: '#16161D', fg: '#DCD7BA', accent: '#7E9CD8' } },
+  { id: 'everforest', name: 'Everforest',
+    light: { id: 'everforest-light', bg: '#FFFFFF', bg2: '#EAF1E4', fg: '#2C4A33', accent: '#4B8B3B' },
+    dark:  { id: 'everforest-dark',  bg: '#1A211C', bg2: '#131A15', fg: '#A8D5A2', accent: '#7FC06E' } },
+  { id: 'solarized', name: 'Solarized',
+    light: { id: 'solarized-light', bg: '#F5EFD6', bg2: '#EEE8D5', fg: '#586E75', accent: '#268BD2' },
+    dark:  { id: 'solarized-dark',  bg: '#073642', bg2: '#00212B', fg: '#93A1A1', accent: '#268BD2' } },
+  { id: 'github', name: '素笺',
+    light: { id: 'github-light', bg: '#F6F8FA', bg2: '#EAEEF2', fg: '#24292F', accent: '#0969DA' },
+    dark:  { id: 'github-dark',  bg: '#161B22', bg2: '#010409', fg: '#E6EDF3', accent: '#58A6FF' } },
+  { id: 'flexoki', name: 'Flexoki',
+    light: { id: 'flexoki-light', bg: '#F2F0E5', bg2: '#E6E4D9', fg: '#100F0F', accent: '#205EA6' },
+    dark:  { id: 'flexoki-dark',  bg: '#1C1B1A', bg2: '#0A0908', fg: '#CECDC3', accent: '#4385BE' } },
+  // r325: 精选 9 套高区分度浅/深双态配色（画布两两唯一，全量 WCAG 验算通过）
   { id: 'porcelain-teal', name: '青瓷静石',
     light: { id: 'porcelain-teal-light', bg: '#ECF6F5', bg2: '#DCEEED', fg: '#0F2428', accent: '#0D736B' },
     dark:  { id: 'porcelain-teal-dark',  bg: '#0C1B1F', bg2: '#12272D', fg: '#E8F6F7', accent: '#2DD4BF' } },
@@ -571,20 +617,8 @@ export const THEME_FAMILIES = [
   // r11-⑧:全局默认扁平化后,原玻璃观感整体保留为独立主题家族。色值=默认主题
   // (variant 块只恢复形状 token:圆角/阴影/磨砂/透底,见 index.css shape 恢复块)。
   { id: 'glass', name: '玻璃拟态(经典)',
-    light: { id: 'glass-classic', bg: '#FFFFFF', bg2: '#F6F6F8', fg: '#18181B', accent: '#18181B' },
-    dark:  { id: 'glass-classic-dark', bg: '#161619', bg2: '#1D1D21', fg: '#F4F4F6', accent: '#D96E48' } },
-  { id: 'claude', name: '暖陶',
-    light: { id: 'claude-warm', bg: '#F2EDE3', bg2: '#E2DBCC', fg: '#1A1A1A', accent: '#D97757' },
-    dark:  { id: 'claude-dark', bg: '#29251F', bg2: '#161412', fg: '#F5F0E8', accent: '#D97757' } },
-  { id: 'opencode', name: '炭橘',
-    light: { id: 'opencode-light', bg: '#F0F0F0', bg2: '#EAEAEA', fg: '#1A1A1A', accent: '#D2691E' },
-    dark:  { id: 'opencode-dark',  bg: '#141414', bg2: '#050505', fg: '#EEEEEE', accent: '#FAB283' } },
-  { id: 'wechat', name: '青碧',
-    light: { id: 'wechat-light', bg: '#EDEDED', bg2: '#E3E3E3', fg: '#1A1A1A', accent: '#07C160' },
-    dark:  { id: 'wechat-dark',  bg: '#1A1A1A', bg2: '#0D0D0D', fg: '#EDEDED', accent: '#07C160' } },
-  { id: 'skyline', name: '晴空',
-    light: { id: 'skyline-light', bg: '#EEF5FA', bg2: '#E4EFF6', fg: '#1F2E3A', accent: '#C8901E' },
-    dark:  { id: 'skyline-dark',  bg: '#141E28', bg2: '#1C2A36', fg: '#E6EEF4', accent: '#F0C24E' } },
+    light: { id: 'glass-classic', bg: '#FFFFFF', bg2: '#F6F6F7', fg: '#1A1A1A', accent: '#1A1A1A' },
+    dark:  { id: 'glass-classic-dark', bg: '#18181A', bg2: '#1F1F23', fg: '#F4F4F5', accent: '#F4F4F5' } },
 ];
 
 // Extra theme families registered at runtime by optional local-only widgets
@@ -595,6 +629,12 @@ export const THEME_FAMILIES = [
 const extraThemeFamilies = [];
 export function allThemeFamilies() { return THEME_FAMILIES.concat(extraThemeFamilies); }
 
+// r325b: 严格按 26 套内置家族及运行时注册家族白名单校验，未知或损坏值静默回退 'default'
+export function sanitizeThemeFamily(raw) {
+  if (typeof raw !== 'string' || !raw) return 'default';
+  return allThemeFamilies().some((f) => f.id === raw) ? raw : 'default';
+}
+
 export function systemPrefersDark() {
   try { return window.matchMedia('(prefers-color-scheme: dark)').matches; }
   catch { return false; }
@@ -604,16 +644,17 @@ export function systemPrefersDark() {
 // tone 'auto' picks light/dark from the OS at call time; presets are fixed
 // palettes so the variant id itself must flip (CSS can't auto-switch them).
 export function resolveTheme(familyId, tone) {
-  const fam = allThemeFamilies().find((f) => f.id === familyId) || THEME_FAMILIES[0];
+  const safeId = sanitizeThemeFamily(familyId);
+  const fam = allThemeFamilies().find((f) => f.id === safeId) || THEME_FAMILIES[0];
   const effDark = tone === 'auto' ? systemPrefersDark() : tone === 'dark';
   return { dataTheme: tone, cguiTheme: (effDark ? fam.dark.id : fam.light.id) || '' };
 }
 
-// Initial family: explicit choice, else derive from a legacy preset id, else default.
+// Initial family: explicit choice (validated), else derive from a legacy preset id, else default.
 function initThemeFamily() {
   try {
     const fam = localStorage.getItem('cgui-theme-family');
-    if (fam) return fam;
+    if (fam) return sanitizeThemeFamily(fam);
     const preset = localStorage.getItem('cgui-theme-preset') || '';
     if (!preset) return 'default';
     const m = allThemeFamilies().find((f) => f.light.id === preset || f.dark.id === preset);
@@ -1971,7 +2012,14 @@ export const useStore = create((set, get) => ({
   listLoading: false,
   error: null,
   searchQuery: '',
-  sidebarCollapsed: !!readLs('cgui-sidebar-collapsed', false),
+  sidebarCollapsed: (() => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('cgui-sidebar-collapsed') : null;
+      return raw === '1' || raw === 'true';
+    } catch {
+      return false;
+    }
+  })(),
 
   // Actions
   setProjects: (projects) => set({ projects }),
@@ -3011,10 +3059,11 @@ export const useStore = create((set, get) => ({
   // syncs data-theme + data-cgui-theme on <html>. data-theme-system is handled
   // separately by the OS-preference listener (needed by the default family).
   setTheme: (familyId, tone) => {
-    const { dataTheme, cguiTheme } = resolveTheme(familyId, tone);
-    set({ themeFamily: familyId, themeTone: tone, cguiTheme });
+    const safeFamily = sanitizeThemeFamily(familyId);
+    const { dataTheme, cguiTheme } = resolveTheme(safeFamily, tone);
+    set({ themeFamily: safeFamily, themeTone: tone, cguiTheme });
     try {
-      localStorage.setItem('cgui-theme-family', familyId);
+      localStorage.setItem('cgui-theme-family', safeFamily);
       localStorage.setItem('cgui-theme', tone);
       localStorage.setItem('cgui-theme-preset', cguiTheme);
     } catch {}
@@ -4435,7 +4484,9 @@ export const useStore = create((set, get) => ({
   setSearchQuery: (query) => set({ searchQuery: query }),
   toggleSidebar: () => set((s) => {
     const collapsed = !s.sidebarCollapsed;
-    writeLs('cgui-sidebar-collapsed', collapsed);
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem('cgui-sidebar-collapsed', collapsed ? '1' : '0');
+    } catch {}
     return { sidebarCollapsed: collapsed };
   }),
 

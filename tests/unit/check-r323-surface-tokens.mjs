@@ -340,13 +340,13 @@ const html = htmlRaw.replace(/<!--[\s\S]*?-->/g, '');
   assert.ok(!preloads.some((a) => /newsreader/i.test(a.href || '')), 'index.html 不得预加载 newsreader');
 }
 
-// ── 4. 抗锯齿条件化、光斑权重、@layer utilities 闭合块与收起轨版本号可选中守卫 ──
+// ── 4. 抗锯齿条件化、光斑权重、@layer utilities 闭合块与顶栏/侧栏版本号可选中守卫 ──
 {
   assert.equal(cssRaw.includes('-*' + '/'), false, 'index.css 禁止出现提前闭合注释序列');
   const webkitSmooth = [...css.matchAll(/-webkit-font-smoothing\s*:\s*antialiased/g)];
   const mozSmooth = [...css.matchAll(/-moz-osx-font-smoothing\s*:\s*grayscale/g)];
-  assert.equal(webkitSmooth.length, 1, '应仅有一处 -webkit-font-smoothing: antialiased');
-  assert.equal(mozSmooth.length, 1, '应仅有一处 -moz-osx-font-smoothing: grayscale');
+  assert.equal(webkitSmooth.length, 2, '应精确仅有两处 -webkit-font-smoothing: antialiased（2dppx + data-cgui-platform="macos"）');
+  assert.equal(mozSmooth.length, 2, '应精确仅有两处 -moz-osx-font-smoothing: grayscale（2dppx + data-cgui-platform="macos"）');
 
   const dppxHeaderMatch = css.match(/@media\s*([^{]*2dppx[^{]*)\{/);
   assert.ok(dppxHeaderMatch, '找不到 2dppx 媒体查询块');
@@ -355,6 +355,10 @@ const html = htmlRaw.replace(/<!--[\s\S]*?-->/g, '');
   const dppxBlock = extractBlockByBrace(css, /@media\s*[^{]*2dppx[^{]*\{/);
   assert.match(dppxBlock, /html\s*\{[^}]*-webkit-font-smoothing\s*:\s*antialiased[^}]*\}/s, 'html -webkit-font-smoothing 必须在 2dppx 内');
   assert.match(dppxBlock, /html\s*\{[^}]*-moz-osx-font-smoothing\s*:\s*grayscale[^}]*\}/s, 'html -moz-osx-font-smoothing 必须在 2dppx 内');
+  const macPlatBlock = extractBlockByBrace(css, /:root\[data-cgui-platform="macos"\]\s*\{/);
+  assert.ok(macPlatBlock, '找不到 :root[data-cgui-platform="macos"] 条件抗锯齿块');
+  assert.match(macPlatBlock, /-webkit-font-smoothing\s*:\s*antialiased/, 'macOS 平台块须启用 -webkit-font-smoothing: antialiased');
+  assert.match(macPlatBlock, /-moz-osx-font-smoothing\s*:\s*grayscale/, 'macOS 平台块须启用 -moz-osx-font-smoothing: grayscale');
 
   assert.match(css, /body\s*\{[^}]*background-image\s*:\s*var\(--cg-ambient-glow,\s*none\)/s, 'body 必须使用 var(--cg-ambient-glow, none)');
   assert.doesNotMatch(css, /:root\[data-cgui-theme[^\]]*\]\s+body\s*\{/, '禁止 :root[data-cgui-theme] body 高权重覆写');
@@ -371,7 +375,7 @@ const html = htmlRaw.replace(/<!--[\s\S]*?-->/g, '');
   assert.match(toneHoverBody, /background-image\s*:\s*linear-gradient\(\s*var\(--cg-hover\)\s*,\s*var\(--cg-hover\)\s*\)/, '.cg-tone-hover:hover 必须使用 linear-gradient(var(--cg-hover), var(--cg-hover))');
 
   assert.match(css, /\[data-cgui="panel-dock"\]\s+button:not\(\[data-testid="version-update-btn"\]\)/, 'panel-dock button 须排除 version-update-btn');
-  assert.match(css, /\[data-testid="sidebar-collapsed-rail"\]\s+button:not\(\[data-testid="version-update-btn"\]\)/, 'sidebar-collapsed-rail button 须排除 version-update-btn');
+  assert.match(css, /header\[data-cgui="topbar"\]\s+button:not\(\[data-testid="version-update-btn"\]\)/, 'topbar button 须排除 version-update-btn（收起态兜底更新位可选中）');
 }
 
 console.log('✓ check-r323-surface-tokens: all passed');

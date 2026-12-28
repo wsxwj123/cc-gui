@@ -126,6 +126,7 @@ const initialState = {
   ccOverridePaused: null,
   ccChannel: null,
   ccChannelExplicit: null,
+  ccChannelLoaded: false,
   ccChannelNote: '',
 
   // 角标已完成/失败提示手动关闭标记
@@ -567,30 +568,57 @@ export const useUpdateStore = create((set, get) => {
 
     loadCcChannel: async () => {
       try {
-        const d = await (await _adapters.fetch('/api/claude-update-channel')).json();
-        set((s) => ({
-          ccChannel: d?.channel || s.ccChannel,
-          ccChannelExplicit: d?.explicit ?? null,
-        }));
-      } catch {}
+        const r = await _adapters.fetch('/api/claude-update-channel');
+        if (!r || ('ok' in r && !r.ok)) {
+          return { ok: false, error: `HTTP ${r?.status || 'ERR'}` };
+        }
+        const d = await r.json();
+        const explicit = d?.explicit ?? null;
+        const channel = d?.channel || get().ccChannel;
+        set({
+          ccChannel: channel,
+          ccChannelExplicit: explicit,
+          ccChannelLoaded: true,
+        });
+        return { ok: true, channel, explicit };
+      } catch (e) {
+        return { ok: false, error: e?.message || '读取更新渠道失败' };
+      }
     },
 
-    pickCcChannel: async (ch) => {
-      set({ ccChannelExplicit: ch, ccChannelNote: '' });
+    pickCcChannel: async (ch, opts = {}) => {
+      const prevExplicit = get().ccChannelExplicit;
+      set({ ccChannelNote: '' });
       try {
-        const d = await (await _adapters.fetch('/api/claude-update-channel', {
+        const r = await _adapters.fetch('/api/claude-update-channel', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ channel: ch }),
-        })).json();
+        });
+        const d = await r?.json?.().catch(() => ({})) || {};
+        if (!r || ('ok' in r && !r.ok) || d?.ok === false) {
+          set({ ccChannelExplicit: prevExplicit });
+          return { ok: false, error: d?.error || `HTTP ${r?.status || 'ERR'}` };
+        }
+        set({
+          ccChannelExplicit: ch,
+          ccChannelLoaded: true,
+          ...(d?.channel !== undefined ? { ccChannel: d.channel } : {}),
+        });
         if (d?.channelInstallMissing) {
           set({
             ccChannelNote: `本机未检测到${ch === 'npm' ? ' npm ' : '原生'}渠道的 claude 安装,继续使用当前安装。若需切换,请在下方安装列表选择或以该方式安装。`,
           });
         }
-        get().checkCcUpdate();
-        get().loadCcInstalls();
-      } catch {}
+        if (opts?.skipRefresh !== true) {
+          get().checkCcUpdate();
+          get().loadCcInstalls();
+        }
+        return { ok: true, data: d };
+      } catch (e) {
+        set({ ccChannelExplicit: prevExplicit });
+        return { ok: false, error: e?.message || '网络错误' };
+      }
     },
 
     switchCcActive: async (path) => {

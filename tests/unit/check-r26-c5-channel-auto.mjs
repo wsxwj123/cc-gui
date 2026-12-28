@@ -74,14 +74,22 @@ try {
     await stopServer(server);
   }
 
-  // ④前端哨兵:跟随选项 + 显式选中态 + null 透传(r252:请求逻辑迁至 updateStore.js)
-  const ui = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8')
-    + '\n'
-    + readFileSync(new URL('../../client/src/stores/updateStore.js', import.meta.url), 'utf8');
-  assert.match(ui, /跟随安装方式\(推荐\)/, 'C5: 渠道选择器必须含「跟随安装方式(推荐)」选项');
-  assert.match(ui, /\{ id: null, label: '跟随安装方式\(推荐\)' \}/, 'C5: 跟随选项映射 null');
-  assert.match(ui, /channelExplicit === c\.id/, 'C5: 选中态按显式选择画(跟随是真实可选状态)');
-  assert.match(ui, /body: JSON\.stringify\(\{ channel: ch \}\)/, 'C5: pickChannel 原样透传(含 null)');
+  // ④前端哨兵(r325b):冗余「更新渠道」单选排已彻底移除,更新渠道自动跟随所选安装方式;
+  //   updateStore 仍保留 channel: ch(含 null)原样透传,且 SidebarUpdateControl 具备
+  //   存量显式渠道自动复位(ensureAutoChannelAligned)与复位失败显式报错/重试(严禁静默吞错)。
+  const sp = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8');
+  const uc = readFileSync(new URL('../../client/src/components/SidebarUpdateControl.jsx', import.meta.url), 'utf8');
+  const store = readFileSync(new URL('../../client/src/stores/updateStore.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(sp, /跟随安装方式\(推荐\)/, 'C5(r325b): SettingsPanel 不得再包含冗余更新渠道单选排');
+  assert.doesNotMatch(uc, /跟随安装方式\(推荐\)/, 'C5(r325b): SidebarUpdateControl 不得再包含冗余更新渠道单选排');
+  assert.match(store, /body: JSON\.stringify\(\{ channel: ch \}\)/, 'C5: pickCcChannel 原样透传(含 null)');
+  assert.match(store, /if \(!r \|\| \('ok' in r && !r\.ok\) \|\| d\?\.ok === false\)/, 'C5(r325b): pickCcChannel 非 2xx 必须显式返回失败不得静默吞错');
+  assert.match(uc, /ensureAutoChannelAligned/, 'C5(r325b): 浮层须具备存量显式渠道自动复位辅助方法');
+  assert.match(uc, /inFlightResetPromiseRef/, 'C5(r325b): 自动复位须单飞防重避免并发双发');
+  assert.match(uc, /pickCcChannel\(null/, 'C5(r325b): 自动复位调用 pickCcChannel(null) 清除旧渠道偏好');
+  assert.match(uc, /cli-channel-reset-error/, 'C5(r325b): 复位失败须在 CLI 卡片顶部展示错误横幅');
+  assert.match(uc, /cli-channel-reset-retry-btn/, 'C5(r325b): 复位失败须提供「重试恢复跟随」按钮');
+  assert.match(uc, /重试恢复跟随/, 'C5(r325b): 重试按钮文案在位');
 } finally {
   cleanupDirs(TMP_HOME);
 }

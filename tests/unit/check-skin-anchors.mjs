@@ -18,6 +18,8 @@ const root = fileURLToPath(new URL('../..', import.meta.url));
   assert.ok(!SKIN_ANCHOR_IDS.includes('peer-message'), 't1: peer-message 已按备案退役(并入 xs-notice)');
   assert.ok(!SKIN_ANCHOR_IDS.includes('session-active-dot'), 't1: session-active-dot 已按 r325 备案退役');
   assert.ok(SKIN_ANCHOR_IDS.includes('xs-notice'), 't1: xs-notice(跨会话消息折叠行)在清单内');
+  assert.ok(SKIN_ANCHOR_IDS.includes('sidebar-header'), 't1: sidebar-header(左栏通顶 44px 顶区)在清单内');
+  assert.ok(SKIN_ANCHOR_IDS.includes('sidebar-new-chat'), 't1: sidebar-new-chat(通栏/收起态新建对话按钮)在清单内');
   assert.equal(new Set(SKIN_ANCHOR_IDS).size, SKIN_ANCHOR_IDS.length, 't1: id 唯一');
   for (const a of SKIN_ANCHORS) {
     assert.match(a.id, /^[a-z][a-z0-9-]*$/, `t1: id 命名规范 ${a.id}`);

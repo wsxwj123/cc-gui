@@ -18,7 +18,7 @@ import {
 
 // t1 token 白名单与值文法
 {
-  assert.equal(SKIN_TOKENS.length, 43, 't1: 43 token(31 原始 + 12 形状)');
+  assert.equal(SKIN_TOKENS.length, 44, 't1: 44 token(31 原始 + 13 形状)');
   assert.deepEqual(SKIN_TOKENS_REJECTED_V1, ['--glass-shadow'], 't1: --glass-shadow 仍 v2(盲审 #11 不复活)');
   assert.ok(!SKIN_TOKENS.includes('--glass-underlay'), 't1: 内部合成 token 不入白名单');
   assert.ok(validateSkinVar('--color-accent', '#5E81AC').ok, 't1: HEX 通过');
@@ -36,6 +36,9 @@ import {
   assert.ok(validateSkinVar('--radius-popover', '12px').ok, 't1: --radius-popover LENGTH 通过');
   assert.equal(validateSkinVar('--radius-popover', '80px').reason, 'grammar', 't1: --radius-popover >64 拒');
   assert.equal(validateSkinVar('--radius-popover', 'var(--x)').reason, 'blacklist', 't1: --radius-popover var( 拒');
+  assert.ok(validateSkinVar('--radius-composer', '16px').ok, 't1: --radius-composer LENGTH 通过');
+  assert.equal(validateSkinVar('--radius-composer', '80px').reason, 'grammar', 't1: --radius-composer >64 拒');
+  assert.equal(validateSkinVar('--radius-composer', 'url(x)').reason, 'blacklist', 't1: --radius-composer url( 拒');
   assert.ok(validateSkinVar('--shadow-panel', '0 0 #0000').ok, 't1: SHADOW 无影哨位通过');
   assert.ok(validateSkinVar('--shadow-panel', 'inset 0 1px 0 rgba(0,0,0,0.1), 0 12px 32px -12px rgba(20,30,60,0.18)').ok, 't1: SHADOW 列表通过');
   assert.equal(validateSkinVar('--shadow-panel', '0 0 url(x)').reason, 'blacklist', 't1: SHADOW 内 url 拒');

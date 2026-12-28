@@ -70,9 +70,9 @@ try {
   const vc = readFileSync(join(ROOT, 'server', 'routes', 'version-check.js'), 'utf8');
   assert.ok((vc.match(/overrideDead/g) || []).length >= 2,
     'version-check 的 claude-installs 与 env-check 两处都要标注 overrideDead');
-  const sp = readFileSync(join(ROOT, 'client', 'src', 'components', 'SettingsPanel.jsx'), 'utf8');
+  const sp = readFileSync(join(ROOT, 'client', 'src', 'components', 'SidebarUpdateControl.jsx'), 'utf8');
   assert.ok(/overrideDead/.test(sp) && /switchActive\(''\)/.test(sp),
-    '设置面板消费 overrideDead 且提供清除动作(switchActive(空))');
+    '软件更新浮层消费 overrideDead 且提供清除动作(switchActive(空))');
   const ep = readFileSync(join(ROOT, 'client', 'src', 'components', 'EnvCheckPanel.jsx'), 'utf8');
   assert.ok(/overrideDead/.test(ep) && /claude-active/.test(ep),
     '环境面板消费 overrideDead 且提供清除动作(PUT claude-active)');

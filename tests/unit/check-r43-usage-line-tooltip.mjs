@@ -95,9 +95,12 @@ for (const [name, src] of Object.entries(files)) {
   for (const word of ['缓存命中', '缓存写入', '整轮命中率', '实际输入', '本轮累计读取']) {
     assert.ok(!visible.includes(word), `${name}: 行内可见文本不得再出现「${word}」(必须只活在悬停文案里)`);
   }
-  // 行内白名单:输入/输出仍在(金额由 check-r42-usage-source-tooltip.mjs 钉)
-  assert.ok(visible.includes('输入 {input.toLocaleString()}'), `${name}: 行内容器仍要显示「输入 {n}」`);
-  assert.ok(visible.includes('输出 {output.toLocaleString()}'), `${name}: 行内容器仍要显示「输出 {n}」`);
+  // 行内白名单:输入/输出仍在(r325b C2: 采用 formatCompactCount 紧凑格式且去除模型名，金额由 check-r42 钉)
+  assert.ok(visible.includes('输入 {formatCompactCount(input)}'), `${name}: 行内容器仍要显示「输入 {formatCompactCount(input)}」`);
+  assert.ok(visible.includes('输出 {formatCompactCount(output)}'), `${name}: 行内容器仍要显示「输出 {formatCompactCount(output)}」`);
+  const usageLineStart = visible.indexOf('data-cgui="usage-line"');
+  const usageLineSnippet = visible.slice(usageLineStart, visible.indexOf('输入 {formatCompactCount(input)}', usageLineStart));
+  assert.ok(!usageLineSnippet.includes('modelShort'), `${name}: usage-line 行内不得再渲染模型名`);
 }
 
 // 旧名全仓退场(§H.3):整个 client/src 不许再有这一串
