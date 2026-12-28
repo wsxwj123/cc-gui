@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Activity, Bot, ChevronRight, Square, Terminal, X, Loader2, ExternalLink } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { computeTokenRate, formatTokenRate } from '../utils/tokenRate.js';
@@ -62,6 +62,11 @@ function BgCommandRow({ task, now }) {
   const isTerminal = BG_TERMINAL.has(task.status);
   const isIdle = !isTerminal && task.livePhase === 'idle';
   const elapsed = task.startedAt ? Math.max(0, (task.finishedAt || now) - task.startedAt) : 0;
+
+  useEffect(() => {
+    offsetRef.current = 0;
+    setLogText('');
+  }, [task.outputPath]);
 
   useEffect(() => {
     if (!logOpen || !task.outputPath) return undefined;
@@ -182,6 +187,9 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
   const selectedSession = useStore((s) => s.selectedSession);
   const [now, setNow] = useState(() => Date.now());
   const [stoppingAgentId, setStoppingAgentId] = useState(null);
+  const basePanelId = useId();
+  const subagentsPanelId = `${basePanelId}-subagents`;
+  const bgtasksPanelId = `${basePanelId}-bgtasks`;
   const fallbackStoreRef = useRef(new Map());
   const mapRef = groupStateBySessionRef || fallbackStoreRef;
 
@@ -377,7 +385,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
             type="button"
             data-testid="session-monitor-group-subagents"
             aria-expanded={groupState.subagents.open}
-            aria-controls="session-monitor-panel-subagents"
+            aria-controls={subagentsPanelId}
             onClick={() => toggleGroup('subagents')}
             className="w-full px-2.5 py-1.5 bg-canvas-warm/50 hover:bg-canvas-warm flex items-center gap-1.5 text-left text-[0.75rem] font-body transition-colors"
           >
@@ -396,7 +404,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
           </button>
           {groupState.subagents.open && (
             <div
-              id="session-monitor-panel-subagents"
+              id={subagentsPanelId}
               data-testid="session-monitor-subagents-list"
               className="p-2 space-y-1.5 border-t border-canvas-deep/45 bg-canvas"
             >
@@ -466,7 +474,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
             type="button"
             data-testid="session-monitor-group-bgtasks"
             aria-expanded={groupState.bgtasks.open}
-            aria-controls="session-monitor-panel-bgtasks"
+            aria-controls={bgtasksPanelId}
             onClick={() => toggleGroup('bgtasks')}
             className="w-full px-2.5 py-1.5 bg-canvas-warm/50 hover:bg-canvas-warm flex items-center gap-1.5 text-left text-[0.75rem] font-body transition-colors"
           >
@@ -485,7 +493,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
           </button>
           {groupState.bgtasks.open && (
             <div
-              id="session-monitor-panel-bgtasks"
+              id={bgtasksPanelId}
               data-testid="session-monitor-bgtasks-list"
               className="p-2 space-y-1.5 border-t border-canvas-deep/45 bg-canvas"
             >

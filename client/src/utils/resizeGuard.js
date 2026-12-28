@@ -169,8 +169,35 @@ export function ensureResizeStylesOnTop(doc) {
   }
 }
 
+export const ALLOWED_LIVE_PROPS = Object.freeze(new Set([
+  'width',
+  'height',
+  'flex-grow',
+  'min-width',
+  '--content-max',
+  'opacity',
+  'content',
+]));
+
+function isSafeLiveValue(prop, val) {
+  if (val === '' || val == null) return true;
+  if (typeof val === 'number' && !Number.isFinite(val)) return false;
+  const s = String(val);
+  if (!s.length || s.length > 128) return false;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001F\u007F;{}\\]/.test(s)) return false;
+  if (s.includes('/*') || s.includes('*/')) return false;
+  if (/(?:^|[^a-z])(?:nan|infinity)(?:px|%|em|rem|vw|vh|[^a-z]|$)/i.test(s)) return false;
+  if (prop === 'content') {
+    return /^"[^"\\\r\n;{}]*"$/.test(s) || /^'[^'\\\r\n;{}]*'$/.test(s);
+  }
+  return true;
+}
+
 export function setLiveRule(slot, prop, val, fallbackEl = null, doc = null) {
   if (!Number.isInteger(slot) || slot < 0 || slot >= LIVE_SLOT_SELECTORS.length) return false;
+  if (typeof prop !== 'string' || !ALLOWED_LIVE_PROPS.has(prop)) return false;
+  if (!isSafeLiveValue(prop, val)) return false;
   if (val === '' || val == null) {
     const slotMap = activeLiveDecls.get(slot);
     if (slotMap) {

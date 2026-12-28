@@ -1353,7 +1353,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             rows={1}
             className="w-full bg-transparent text-[0.875rem] text-ink placeholder-ink-faint resize-none focus:outline-none font-body leading-relaxed py-1 min-h-[28px] max-h-[200px]"
           />
-          {/* r251/r277/r325:工具行从左到右 [复合模型+思考强度(仅桌面)][权限模式][附件][旁问](Provider/分屏/远程在顶栏)。
+          {/* r251/r277/r325:工具行从左到右 [复合模型+思考强度][权限模式][附件][旁问](Provider/分屏/远程在顶栏)。
               cgui-composer-tools = container query 容器:窄了逐级收窄/隐藏文字只留图标(桌面窄分屏与手机同一套自适应,见 index.css)。 */}
           <div className="cgui-composer-tools flex items-center gap-0.5 mt-1">
             <ModelSelector compact permKey={permKey} tourAnchor={paneIsActive} drop="up" variant="composer" />

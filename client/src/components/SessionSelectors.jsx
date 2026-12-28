@@ -16,7 +16,7 @@ import { ModelPickModal, replaceModelLines, stripJunkModels } from './ModelPickM
 import { fetchProviderList, getCachedProviderList } from '../utils/providerListFetch.js';
 import ProviderListWarning from './ProviderListWarning.jsx';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
-import { EFFORT_LEVELS, effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback } from '../utils/effortCaps.js';
+import { EFFORT_LEVELS, effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback, readOwnEffort, sanitizeCustomModels } from '../utils/effortCaps.js';
 
 const EMPTY_ARRAY = Object.freeze([]);
 
@@ -965,7 +965,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
   const modelEffortMeta = useStore((s) => s.modelEffortMeta);
   // 解析链(pin → 历史 → 全局,再叠 context1m)与徽章/发送同源,在 utils/routing.js。
   const currentModel = useStore((s) => resolveSelectorModel(s, permKey));
-  const effort = useStore((s) => (effectiveEffortKey && effectiveEffortKey in (s.effortBySession || {})) ? s.effortBySession[effectiveEffortKey] : s.effort);
+  const effort = useStore((s) => readOwnEffort(s.effortBySession, effectiveEffortKey, s.effort));
   const setModel = (id) => useStore.getState().setModelFor(permKey, id);
 
   const bareModelId = String(currentModel || '').replace(/\[1m\]/i, '');
@@ -1263,11 +1263,12 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
 
   const q = query.trim().toLowerCase();
   const match = (id, name) => !q || id.toLowerCase().includes(q) || (name || '').toLowerCase().includes(q);
-  const customRows = customModels
+  const safeCustomModels = sanitizeCustomModels(customModels);
+  const customRows = safeCustomModels
     .filter((id) => !availableModels.some((m) => m.id === id))
     .map((id) => ({ id, name: id.replace(/\[1m\]/i, ''), tier: '自定义', source: 'custom', context1m: /\[1m\]/i.test(id) }));
   const fetchedRows = ((isCustomProvider || hasSelection) ? EMPTY_ARRAY : fetched)
-    .filter((id) => !availableModels.some((m) => m.id === id) && !customModels.includes(id))
+    .filter((id) => !availableModels.some((m) => m.id === id) && !safeCustomModels.includes(id))
     .filter((id) => match(id, id))
     .map((id) => ({ id, name: id }));
 

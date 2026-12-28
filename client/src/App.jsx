@@ -275,7 +275,7 @@ import { copyText } from './utils/clipboard.js';
 import { resolveNativeWindowTheme, createNativeThemeSyncer } from './utils/nativeTheme.js';
 import { OFFICIAL_LOGIN_HINT, notifyOauthMissing } from './utils/officialAuth.js';
 import { lastUserIndex, locateRiskAnchor, RISK_CONTINUE_PROMPT } from './utils/contentRisk.js';
-import { effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback } from './utils/effortCaps.js';
+import { effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback, readOwnEffort } from './utils/effortCaps.js';
 import { ProviderThinkingEditor } from './components/ProviderThinkingEditor.jsx';
 import { UnifiedSidebar } from './components/UnifiedSidebar.jsx';
 import { escRoute, idleEscAction, escYieldCardId, isEditableTarget } from './utils/escAction.js';
@@ -811,8 +811,6 @@ function ShowChatAvatarToggle() {
 function ChatModeToggle() {
   const chatMode = useStore((s) => s.chatMode);
   const setChatMode = useStore((s) => s.setChatMode);
-  const showChatAvatar = useStore((s) => s.showChatAvatar);
-  const setShowChatAvatar = useStore((s) => s.setShowChatAvatar);
   return (
     <button onClick={() => setChatMode(!chatMode)} className="w-full flex items-center gap-2 py-1 text-left">
       <MessageSquare size={12} className="text-ink-muted shrink-0" />
@@ -1367,7 +1365,7 @@ function TopbarWorkspacePicker() {
       const st = useStore.getState();
       await st.fetchProjects();
       const fresh = useStore.getState().projects || [];
-      const clean = d.addedPath || picked.replace(/\/+$/, '') || '/';
+      const clean = d.addedPath || picked.replace(/[/\\]+$/, '') || picked;
       const proj = (d.addedHash && fresh.find((p) => p.hash === d.addedHash))
         || fresh.find((p) => p.path === clean)
         || (d.addedHash ? { path: clean, hash: d.addedHash, sessionCount: 0, lastActivity: null } : null);
@@ -2002,6 +2000,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
 
   // 拖动相邻两可见分屏的分隔线：普通相邻走 dragAdjacentPaneWeights，折叠态跳号可见相邻仅重分配该两屏权重和、冻结其余隐藏分屏。
   const startResize = (leftIdx, rightIdx) => (e) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     activeSplitDragCleanupRef.current?.();
@@ -14523,7 +14522,7 @@ function MobileModelPage({ permKey }) {
 // r325 模块 10: 手机端思考强度整合至「Provider / 模型」页固定底栏（原独立 MobileEffortPage 删除）。
 function MobileEffortSection({ permKey, effortPermKey = undefined }) {
   const effectiveEffortKey = effortPermKey === undefined ? permKey : effortPermKey;
-  const effort = useStore((s) => (effectiveEffortKey && effectiveEffortKey in (s.effortBySession || {})) ? s.effortBySession[effectiveEffortKey] : s.effort);
+  const effort = useStore((s) => readOwnEffort(s.effortBySession, effectiveEffortKey, s.effort));
   const openAIProtocol = useStore((s) => (s.currentProvider?.protocol || 'anthropic') === 'openai');
   const defaultEffort = useStore((s) => s.defaultEffort || '');
   const modelEffortMeta = useStore((s) => s.modelEffortMeta);
@@ -15808,7 +15807,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
   const currentModel = useStore((s) => resolveSelectorModel(s, permKey)) || null;
   // 审计批C2:导出 Markdown 需要当前会话消息(手机单窗格=pane0/activeTabIndex)。
   const menuMessages = useStore((s) => (s.paneMessages && s.paneMessages[s.activeTabIndex]) || s.messages || EMPTY_ARRAY);
-  const effort = useStore((s) => (permKey && permKey in (s.effortBySession || {})) ? s.effortBySession[permKey] : s.effort);
+  const effort = useStore((s) => readOwnEffort(s.effortBySession, permKey, s.effort));
   // r26-F3①:菜单行 effortLabel 过 caps —— 当前档不被该模型支持时显示回落后的档位,
   // 与分页列表(只列支持档)、发送侧(不支持的档摘空)三方一致。
   const menuEffortMeta = useStore((s) => s.modelEffortMeta);

@@ -191,6 +191,7 @@ export function useLayoutBudget({
   }, []);
 
   const onRightPanelDrag = useCallback((e) => {
+    if (e.button !== 0) return;
     const id = rightPanelIdRef.current;
     if (!id) return;
     e.preventDefault();

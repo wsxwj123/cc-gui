@@ -32,10 +32,99 @@ export function effortMemoryKey(providerHint, modelId) {
 // "是否用户声明"一律用它,与 server/utils/model-capabilities.js 的同名导出同口径。
 export const isCatalogSource = (s) => s === 'catalog' || s === 'table-variant';
 
+export const VALID_EFFORT_VALUES = new Set(['', ...EFFORT_ORDER]);
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function isDangerousObjectKey(key) {
+  return typeof key !== 'string' || !key || DANGEROUS_KEYS.has(key);
+}
+
+// 强校验 cgui-effort-by-session：仅接受 plain object，过滤原型链污染键，仅保留合法档位值，返回无原型安全字典。
+export function sanitizeEffortBySession(raw) {
+  const out = Object.create(null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (isDangerousObjectKey(k)) continue;
+    if (typeof v !== 'string' || !VALID_EFFORT_VALUES.has(v)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+export function readEffortBySession(storage = typeof localStorage !== 'undefined' ? localStorage : null, key = 'cgui-effort-by-session') {
+  const empty = Object.create(null);
+  if (!storage || typeof storage.getItem !== 'function') return empty;
+  let rawText = null;
+  try { rawText = storage.getItem(key); } catch { return empty; }
+  if (rawText == null) return empty;
+  let parsed;
+  try { parsed = JSON.parse(rawText); } catch {
+    try { storage.setItem?.(key, '{}'); } catch {}
+    return empty;
+  }
+  const clean = sanitizeEffortBySession(parsed);
+  const isPlainObj = !!parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    && (Object.getPrototypeOf(parsed) === Object.prototype || Object.getPrototypeOf(parsed) === null);
+  const needsHeal = !isPlainObj || Object.keys(parsed).length !== Object.keys(clean).length
+    || Object.keys(clean).some((k) => parsed[k] !== clean[k]);
+  if (needsHeal) {
+    try { storage.setItem?.(key, JSON.stringify(clean)); } catch {}
+  }
+  return clean;
+}
+
+export function readOwnEffort(map, sessionKey, fallbackEffort = '') {
+  if (!sessionKey || isDangerousObjectKey(sessionKey)) return fallbackEffort;
+  if (!map || typeof map !== 'object' || Array.isArray(map)) return fallbackEffort;
+  if (Object.prototype.hasOwnProperty.call(map, sessionKey)) {
+    const val = map[sessionKey];
+    if (typeof val === 'string' && VALID_EFFORT_VALUES.has(val)) return val;
+  }
+  return fallbackEffort;
+}
+
+// 强校验 cgui-custom-models：仅保留非空字符串并去重。
+export function sanitizeCustomModels(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const v = item.trim();
+    if (!v || seen.has(v)) continue;
+    seen.add(v);
+    out.push(v);
+  }
+  return out;
+}
+
+export function readCustomModels(storage = typeof localStorage !== 'undefined' ? localStorage : null, key = 'cgui-custom-models') {
+  if (!storage || typeof storage.getItem !== 'function') return [];
+  let rawText = null;
+  try { rawText = storage.getItem(key); } catch { return []; }
+  if (rawText == null) return [];
+  let parsed;
+  try { parsed = JSON.parse(rawText); } catch {
+    try { storage.setItem?.(key, '[]'); } catch {}
+    return [];
+  }
+  const clean = sanitizeCustomModels(parsed);
+  const needsHeal = !Array.isArray(parsed) || parsed.length !== clean.length
+    || clean.some((v, i) => parsed[i] !== v);
+  if (needsHeal) {
+    try { storage.setItem?.(key, JSON.stringify(clean)); } catch {}
+  }
+  return clean;
+}
+
 // 当前模型的能力。查询剥 [1m] 后缀(1M 变体与本体同能力)。
 export function effortCapsFor(modelMeta, modelId) {
   const bare = String(modelId || '').replace(/\[1m\]/i, '');
-  const entry = modelMeta && typeof modelMeta === 'object' ? modelMeta[bare] : null;
+  const entry = (modelMeta && typeof modelMeta === 'object' && bare && Object.prototype.hasOwnProperty.call(modelMeta, bare))
+    ? modelMeta[bare]
+    : null;
   return {
     reasoning: entry?.reasoning === false ? false : true,
     efforts: Array.isArray(entry?.efforts) && entry.efforts.length ? entry.efforts : null,
@@ -46,7 +135,9 @@ export function effortCapsFor(modelMeta, modelId) {
 // 下拉里如实说明档位取自哪个 id;精确命中/家族正则/无声明一律返回 ''(不显示)。
 export function effortSourceNote(modelMeta, modelId) {
   const bare = String(modelId || '').replace(/\[1m\]/i, '');
-  const entry = modelMeta && typeof modelMeta === 'object' ? modelMeta[bare] : null;
+  const entry = (modelMeta && typeof modelMeta === 'object' && bare && Object.prototype.hasOwnProperty.call(modelMeta, bare))
+    ? modelMeta[bare]
+    : null;
   if (entry?.source !== 'table-variant' || !entry?.viaId) return '';
   // 文案不提"表":用户面前没有"表"这个指代物,只需知道档位取自哪个 id、以及为什么。
   return `档位按 ${entry.viaId} 判定(未收录 ${bare} 的实测档位)`;

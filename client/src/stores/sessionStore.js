@@ -1,5 +1,15 @@
 import { create } from 'zustand';
 import { nextDockCode } from '../utils/artifactDock.js';
+import {
+  VALID_EFFORT_VALUES,
+  isDangerousObjectKey,
+  sanitizeEffortBySession,
+  readEffortBySession,
+  readOwnEffort,
+  sanitizeCustomModels,
+  readCustomModels,
+} from '../utils/effortCaps.js';
+export { sanitizeEffortBySession, sanitizeCustomModels };
 import { mergeSyncedMap, syncableKey, pushLocalOnlyKeys, createInFlightCounter, shouldMarkMigrated } from '../utils/sessionSync.js';
 import { DEFAULT_READING_FONT, FONT_OPTIONS, readingFontCss, sanitizeReadingFontId } from '../utils/systemFonts.js';
 import { resolveLoadingStyle, readLoadingSpeed, normalizeLoadingSpeed } from '../utils/loadingPrefs.js';
@@ -527,7 +537,7 @@ async function postPermissionMode(sessionId, mode, prevMode) {
 export const THEME_FAMILIES = [
   { id: 'default', name: '默认',
     light: { id: '', bg: '#FAFAFB', bg2: '#F3F3F6', fg: '#18181B', accent: '#18181B' },
-    dark:  { id: '', bg: '#151518', bg2: '#1B1B1F', fg: '#F4F4F6', accent: '#C0522E' } },
+    dark:  { id: '', bg: '#151518', bg2: '#1B1B1F', fg: '#F4F4F6', accent: '#B44724' } },
   // r325: 精选 9 套高区分度浅/深双态配色（10 套浅色与 10 套深色画布两两唯一，全量 WCAG 验算通过）
   { id: 'porcelain-teal', name: '青瓷静石',
     light: { id: 'porcelain-teal-light', bg: '#ECF6F5', bg2: '#DCEEED', fg: '#0F2428', accent: '#0D736B' },
@@ -1466,7 +1476,7 @@ export const useStore = create((set, get) => ({
   // 按会话隔离 + 持久化,同一模型在不同会话可设不同力度、互不影响。无 entry 的会话
   // 回落全局 `effort`(最终 settings.json env)。切模型时若该档不被新模型支持,CLI 自动
   // 降级到 ≤该档的最高支持档,不报错。
-  effortBySession: readLs('cgui-effort-by-session', {}),
+  effortBySession: readEffortBySession(),
   // Per-session "active agent / mode" (BG5). When set, the session is started
   // with `--agent <name>` so that agent (e.g. orchestrator) becomes the primary
   // controller and delegates to subagents. Empty = 普通模式 (no --agent). Only
@@ -2137,7 +2147,8 @@ export const useStore = create((set, get) => ({
       );
       // outbox 未送达的键同样不被服务端旧值覆盖(调研③:重放失败的键本地胜,下次水合再重放)。
       for (const k of pendingKeysOf(kind)) skip.add(k);
-      const next = mergeSyncedMap(local, server, skip);
+      const nextRaw = mergeSyncedMap(local, server, skip);
+      const next = stateKey === 'effortBySession' ? sanitizeEffortBySession(nextRaw) : nextRaw;
       // 首次水合:本地有而服务端没有的实键(本功能上线前的存量 pin)推上去,
       // 其他设备也能看到(同 hydrateCustomTitles 的 legacy 合并回推)。
       // 审计批收尾#1:只在初次迁移执行(hydrateSessionSync 以 marker 门控),
@@ -2250,9 +2261,13 @@ export const useStore = create((set, get) => ({
       if (syncableKey(toKey)) putSessionSync('permissionMode', toKey, pms[fromKey]);
     }
     // effort 也按会话隔离,draft→真 sessionId 时一并迁移,否则草稿里设的力度会丢。
-    const ebs = get().effortBySession;
-    if (ebs[fromKey] != null && (force || ebs[toKey] == null)) {
-      const e2 = { ...ebs, [toKey]: ebs[fromKey] }; delete e2[fromKey];
+    const ebs = sanitizeEffortBySession(get().effortBySession);
+    if (!isDangerousObjectKey(fromKey) && !isDangerousObjectKey(toKey)
+      && Object.prototype.hasOwnProperty.call(ebs, fromKey)
+      && (force || !Object.prototype.hasOwnProperty.call(ebs, toKey))) {
+      const e2 = sanitizeEffortBySession(ebs);
+      e2[toKey] = ebs[fromKey];
+      delete e2[fromKey];
       writeLs('cgui-effort-by-session', e2); patch.effortBySession = e2;
       if (syncableKey(toKey)) putSessionSync('effortPin', toKey, ebs[fromKey]);
     }
@@ -2315,16 +2330,17 @@ export const useStore = create((set, get) => ({
   // auto-enumeration only knows models from settings.json env + the provider's
   // config). Kept separate from availableModels because that array is replaced
   // wholesale on every /api/model fetch.
-  customModels: readLsArr('cgui-custom-models'),
+  customModels: readCustomModels(),
   addCustomModel: (id) => {
-    const v = String(id || '').trim();
-    if (!v || get().customModels.includes(v)) return;
-    const list = [...get().customModels, v];
+    const v = typeof id === 'string' ? id.trim() : '';
+    const cur = sanitizeCustomModels(get().customModels);
+    if (!v || cur.includes(v)) return;
+    const list = [...cur, v];
     writeLs('cgui-custom-models', list);
     set({ customModels: list });
   },
   removeCustomModel: (id) => {
-    const list = get().customModels.filter((m) => m !== id);
+    const list = sanitizeCustomModels(get().customModels).filter((m) => m !== id);
     writeLs('cgui-custom-models', list);
     set({ customModels: list });
   },
@@ -2338,21 +2354,21 @@ export const useStore = create((set, get) => ({
   // Per-SESSION effort。'' 是合法值(CLI 默认)。key 为 sessionId 或 draft-<hash>。
   // 无 key 时写全局兜底 `effort`。与 setModelFor/setPermissionMode 同构,实现会话隔离。
   setEffortFor: (key, e) => {
+    const cleanVal = (typeof e === 'string' && VALID_EFFORT_VALUES.has(e)) ? e : '';
     if (key) {
-      const map = { ...get().effortBySession, [key]: e };
+      if (isDangerousObjectKey(key)) return;
+      const map = sanitizeEffortBySession(get().effortBySession);
+      map[key] = cleanVal;
       writeLs('cgui-effort-by-session', map);
       set({ effortBySession: map });
       // 审计批A2:力度 pin 跨设备同步('' 是合法档位「默认」,服务端按值存不删)。
-      if (syncableKey(key)) putSessionSync('effortPin', key, e);
+      if (syncableKey(key)) putSessionSync('effortPin', key, cleanVal);
     } else {
-      set({ effort: e });
-      try { localStorage.setItem('cgui-effort', e); } catch {}
+      set({ effort: cleanVal });
+      try { localStorage.setItem('cgui-effort', cleanVal); } catch {}
     }
   },
-  getEffortFor: (key) => {
-    const map = get().effortBySession || {};
-    return key && key in map ? map[key] : get().effort;
-  },
+  getEffortFor: (key) => readOwnEffort(get().effortBySession, key, get().effort),
   setGlobalRead: (v) => {
     set({ globalRead: !!v });
     writeLs('cgui-global-read', !!v);

@@ -41,6 +41,11 @@ import {
   effortAllowed,
   effortMemoryKey,
   resolveEffortOnModelChange,
+  sanitizeEffortBySession,
+  readEffortBySession,
+  readOwnEffort,
+  sanitizeCustomModels,
+  readCustomModels,
 } from '../../client/src/utils/effortCaps.js';
 
 const ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
@@ -360,6 +365,53 @@ check('M10-1 effortCapsFor / effortAllowed / resolveEffortOnModelChange 与 EFFO
   assert.deepEqual(resolveEffortOnModelChange(lowMidCaps, 'medium', 'xhigh'), { effort: 'medium', changed: false, reason: 'kept' });
 
   assert.equal(effortMemoryKey('openai', 'gpt-5.2[1m]'), 'cgui-effort-openai-gpt-5.2');
+});
+
+check('M10-2 损坏 localStorage (effortBySession / customModels) 强校验自愈与原型污染防护', () => {
+  // 1) 损坏非对象原始值与数组：readEffortBySession 自愈写回 '{}' 且返回无原型安全字典
+  for (const broken of ['123', '"bad"', 'true', 'null', '[1,2,3]', '{bad-json']) {
+    const st = makeStorage({ 'cgui-effort-by-session': broken });
+    const clean = readEffortBySession(st);
+    assert.equal(Object.getPrototypeOf(clean), null, `${broken} 应返回无原型安全对象`);
+    assert.deepEqual(Object.keys(clean), [], `${broken} 清洗后应为空字典`);
+    assert.equal(st.getItem('cgui-effort-by-session'), '{}', `${broken} 应自愈写回 '{}'`);
+  }
+
+  // 2) 原型污染 payload：JSON.parse 的 "__proto__" 自有属性被彻底过滤，合法会话保留，非法档位丢弃
+  const protoPayload = '{"__proto__":{"polluted":"high"},"constructor":"high","prototype":"low","sid-ok":"high","sid-empty":"","sid-bad":"ultra"}';
+  const stProto = makeStorage({ 'cgui-effort-by-session': protoPayload });
+  const cleanProto = readEffortBySession(stProto);
+  assert.equal(Object.getPrototypeOf(cleanProto), null);
+  assert.equal(({}).polluted, undefined, '全局 Object.prototype 不得被污染');
+  assert.equal(cleanProto['sid-ok'], 'high');
+  assert.equal(cleanProto['sid-empty'], '');
+  assert.equal(Object.prototype.hasOwnProperty.call(cleanProto, 'sid-bad'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(cleanProto, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(cleanProto, 'constructor'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(cleanProto, 'prototype'), false);
+
+  // 3) readOwnEffort 对损坏原始值、原型键与合法键安全读取，不抛 TypeError
+  assert.equal(readOwnEffort(123, 'sid-ok', 'medium'), 'medium');
+  assert.equal(readOwnEffort('bad', 'sid-ok', 'medium'), 'medium');
+  assert.equal(readOwnEffort(null, 'sid-ok', 'low'), 'low');
+  assert.equal(readOwnEffort({}, 'toString', 'low'), 'low');
+  assert.equal(readOwnEffort({}, 'constructor', 'low'), 'low');
+  assert.equal(readOwnEffort(cleanProto, 'sid-ok', 'low'), 'high');
+  assert.equal(readOwnEffort(cleanProto, 'sid-empty', 'high'), '');
+  assert.equal(Object.getPrototypeOf(sanitizeEffortBySession({ a: 'low' })), null);
+
+  // 4) effortCapsFor 对原型属性名（constructor / toString）安全回落默认能力，不把原型函数当条目
+  const emptyMeta = {};
+  assert.deepEqual(effortCapsFor(emptyMeta, 'constructor'), { reasoning: true, efforts: null });
+  assert.deepEqual(effortCapsFor(emptyMeta, 'toString'), { reasoning: true, efforts: null });
+  assert.deepEqual(effortCapsFor(emptyMeta, '__proto__'), { reasoning: true, efforts: null });
+
+  // 5) customModels 损坏值清洗与自愈：过滤非字符串、空串与重复项
+  assert.deepEqual(sanitizeCustomModels([123, null, '', '  ', 'my-model', 'my-model', { id: 'x' }, ' m2 ']), ['my-model', 'm2']);
+  assert.deepEqual(sanitizeCustomModels('not-array'), []);
+  const stCm = makeStorage({ 'cgui-custom-models': '[123, null, "", "valid-id", "valid-id"]' });
+  assert.deepEqual(readCustomModels(stCm), ['valid-id']);
+  assert.equal(stCm.getItem('cgui-custom-models'), '["valid-id"]');
 });
 
 console.log(`\ncheck-r325-ui-flagship: ${pass} passed, ${fails.length} failed`);

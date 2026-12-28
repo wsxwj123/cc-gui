@@ -10,11 +10,13 @@ import {
   RESIZE_ATTR,
   RESIZE_SLOTS,
   LIVE_SLOT_SELECTORS,
+  ALLOWED_LIVE_PROPS,
   buildLiveSkeletonText,
   buildGuardStyleText,
   ensureResizeLiveStyle,
   ensureResizeStylesOnTop,
   beginResizeSession,
+  setLiveRule,
   forceResetResizeSessions,
   getActiveResizeSessionCount,
 } from '../../client/src/utils/resizeGuard.js';
@@ -155,16 +157,40 @@ assert.match(guardCss, /artifact-dock.*canvas/);
   forceResetResizeSessions(doc);
   assert.equal(getActiveResizeSessionCount(), 0);
   assert.equal(doc.documentElement.hasAttribute(RESIZE_ATTR), false);
+
+  // 2b. setLiveRule 属性名白名单与值注入/NaN/Infinity 防护
+  assert.equal(ALLOWED_LIVE_PROPS.has('width'), true);
+  assert.equal(ALLOWED_LIVE_PROPS.has('background'), false);
+  const s2 = beginResizeSession({ cursor: 'col-resize', doc });
+  assert.equal(s2.setLiveRule(RESIZE_SLOTS.SIDEBAR, 'background', 'red'), false, '非白名单属性应被安全拒绝');
+  assert.equal(s2.setLiveRule(RESIZE_SLOTS.SIDEBAR, 'width', '300px; background:red'), false, '含分号注入应被拒绝');
+  assert.equal(s2.setLiveRule(RESIZE_SLOTS.SIDEBAR, 'width', '300px\n} body{display:none}'), false, '含换行/花括号注入应被拒绝');
+  assert.equal(s2.setLiveRule(RESIZE_SLOTS.SIDEBAR, 'width', 'NaNpx'), false, '含 NaN 应被拒绝');
+  assert.equal(s2.setLiveRule(RESIZE_SLOTS.SIDEBAR, 'width', 'Infinitypx'), false, '含 Infinity 应被拒绝');
+  assert.equal(s2.setLiveRule(RESIZE_SLOTS.SIDEBAR, 'flex-grow', Number.NaN), false, '数值 NaN 应被拒绝');
+  assert.equal(s2.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE_AFTER, 'content', '"760px"'), true, '合法 content 应放行');
+  assert.equal(s2.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE_AFTER, 'content', 'url(javascript:alert(1))'), false, '非引号 content 应被拒绝');
+  assert.equal(setLiveRule(RESIZE_SLOTS.SIDEBAR, 'width', '280px', null, doc), true, '合法 width 应放行');
+  assert.equal(liveEl.sheet.cssRules[RESIZE_SLOTS.SIDEBAR].style.getPropertyValue('width'), '280px !important');
+  assert.equal(liveEl.sheet.cssRules[RESIZE_SLOTS.SIDEBAR].style.getPropertyValue('background'), '');
+  s2.release();
 }
 
-// 3. 源码审计：4 条拖拽链路 + 3 处宿主 RO 封堵 + skins.js + 5 套内置皮肤
+// 3. 源码审计：4 条拖拽链路 + 左键防护(e.button !== 0) + 3 处宿主 RO 封堵 + skins.js + 5 套内置皮肤
 {
   const app = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
   const skins = readFileSync(join(ROOT, 'client/src/utils/skins.js'), 'utf8');
   const handles = readFileSync(join(ROOT, 'client/src/components/ChatWidthResizeHandles.jsx'), 'utf8');
+  const resizable = readFileSync(join(ROOT, 'client/src/hooks/useResizable.jsx'), 'utf8');
+  const layoutBudget = readFileSync(join(ROOT, 'client/src/hooks/useLayoutBudget.js'), 'utf8');
 
   assert.match(app, /testId="sidebar-resizer"/);
   assert.match(app, /testId="pane-split-resizer"/);
+  assert.match(app, /const startResize = \(leftIdx, rightIdx\) => \(e\) => \{\s*if \(e\.button !== 0\) return;/);
+  assert.match(resizable, /const onMouseDown = useCallback\(\(e\) => \{\s*if \(e\.button !== 0\) return;/);
+  assert.match(resizable, /const handleDown = useCallback\(\(e\) => \{\s*if \(e\.button !== 0\) return;/);
+  assert.match(layoutBudget, /const onRightPanelDrag = useCallback\(\(e\) => \{\s*if \(e\.button !== 0\) return;/);
+  assert.match(handles, /e\.button !== 0/);
   assert.match(skins, /ensureResizeStylesOnTop\(\)/);
   assert.match(skins, /'data-cgui-resizing'/);
   assert.match(handles, /hasAttribute\('data-cgui-resizing'\)/);
