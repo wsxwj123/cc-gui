@@ -3,11 +3,17 @@
 // 流式 XML SAX/编码/XXE/防原型污染、DOCX/XLSX 核心解析与日期/数字/合并格、敏感路径与前端纯函数。
 // 运行：node tests/unit/check-r330-office-media.mjs
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 import {
   buildFileValidators,
@@ -45,7 +51,12 @@ import {
   parseXlsxArchive,
 } from '../../server/utils/xlsx-parse.js';
 import { ensureHomeRealCached, isProtectedArtifactPath } from '../../server/services/session-artifacts.js';
-import { isStrictAbsoluteOfficePath } from '../../server/routes/files.js';
+import {
+  PROTECTED_WRITE_RELPATHS,
+  ensureFilesHomeRealCached,
+  isProtectedCoreHomeFile,
+  isStrictAbsoluteOfficePath,
+} from '../../server/routes/files.js';
 import {
   colIndexToLabel,
   extractDocxPlainText,
@@ -524,26 +535,181 @@ try {
     }
   });
 
-  await check('[R1-致命3] 软链 $HOME 经 ensureHomeRealCached 预热后严格拦截 7 份核心凭据与 .ssh', async () => {
+  await check('[R1-致命3/R3-§1.6] 软链 $HOME 核心凭据恒返 403，且 /api/files/read 不误拦工作区 .env/secrets.yaml 而 /office/* 仍 403', async () => {
     const realHome = path.join(TMP, 'real-home');
     const symHome = path.join(TMP, 'sym-home');
+    const projDir = path.join(realHome, 'proj');
     fs.mkdirSync(path.join(realHome, '.claude-gui'), { recursive: true });
     fs.mkdirSync(path.join(realHome, '.claude'), { recursive: true });
     fs.mkdirSync(path.join(realHome, '.ssh'), { recursive: true });
+    fs.mkdirSync(projDir, { recursive: true });
     fs.symlinkSync(realHome, symHome);
+
     const realNet = path.join(realHome, '.claude-gui', 'network.json');
     const realCred = path.join(realHome, '.claude', '.credentials.json');
+    const realSettings = path.join(realHome, '.claude', 'settings.json');
     const realSsh = path.join(realHome, '.ssh', 'config');
+    const projEnv = path.join(projDir, '.env');
+    const projSecrets = path.join(projDir, 'secrets.yaml');
+    const sneakyLink = path.join(projDir, 'sneaky.txt');
     fs.writeFileSync(realNet, '{"tokenSecret":"s"}');
-    fs.writeFileSync(realCred, '{}');
+    fs.writeFileSync(realCred, '{"oauth":"x"}');
+    fs.writeFileSync(realSettings, '{"env":{}}');
     fs.writeFileSync(realSsh, 'Host *');
+    fs.writeFileSync(projEnv, 'APP_MODE=local\n');
+    fs.writeFileSync(projSecrets, 'demo: true\n');
+    fs.symlinkSync(realCred, sneakyLink);
 
+    // 1) 纯函数断言：ensureHomeRealCached + isProtectedArtifactPath（用于 /api/files/office/*）
     await ensureHomeRealCached(symHome);
     assert.equal(isProtectedArtifactPath(path.join(symHome, '.claude-gui', 'network.json'), realNet, { home: symHome }), true);
     assert.equal(isProtectedArtifactPath(realNet, realNet, { home: symHome }), true);
     assert.equal(isProtectedArtifactPath(realCred, realCred, { home: symHome }), true);
     assert.equal(isProtectedArtifactPath(realSsh, realSsh, { home: symHome }), true);
+    assert.equal(isProtectedArtifactPath(projEnv, projEnv, { home: symHome }), true);
     assert.equal(isProtectedArtifactPath(path.join(realHome, 'notes.txt'), path.join(realHome, 'notes.txt'), { home: symHome }), false);
+
+    // 2) 纯函数断言：ensureFilesHomeRealCached + isProtectedCoreHomeFile（严格限定 7 份核心凭据，供 /api/files/read）
+    const cachedHomeReal = await ensureFilesHomeRealCached(symHome);
+    assert.ok(cachedHomeReal, 'ensureFilesHomeRealCached 应解析并缓存真实家目录');
+    for (const rel of PROTECTED_WRITE_RELPATHS) {
+      assert.equal(
+        isProtectedCoreHomeFile(path.join(symHome, rel), { home: symHome }),
+        true,
+        `软链家目录核心凭据应被拦截: ${rel}`,
+      );
+      assert.equal(
+        isProtectedCoreHomeFile(path.join(realHome, rel), { home: symHome }),
+        true,
+        `真实家目录核心凭据应被拦截: ${rel}`,
+      );
+    }
+    // macOS /var <-> /private/var 与 /tmp <-> /private/tmp 别名
+    assert.equal(
+      isProtectedCoreHomeFile('/var/folders/x/real-home/.claude-gui/network.json', {
+        home: '/tmp/sym-home',
+        homeReal: '/private/var/folders/x/real-home',
+        platform: 'darwin',
+      }),
+      true,
+    );
+    assert.equal(
+      isProtectedCoreHomeFile('/private/tmp/sym-home/.CLAUDE/.CREDENTIALS.JSON', {
+        home: '/tmp/sym-home',
+        homeReal: '/private/var/folders/x/real-home',
+        platform: 'darwin',
+      }),
+      true,
+    );
+    // Windows 盘符大小写、反斜杠与 \\?\ 长路径前缀（8.3 短名由 realpath 规范化后统一落入 homeReal 比对）
+    assert.equal(
+      isProtectedCoreHomeFile('\\\\?\\c:\\Users\\AliceLong\\.CLAUDE-GUI\\Custom-Providers.json', {
+        home: 'C:\\Users\\ALICE~1',
+        homeReal: 'C:\\Users\\AliceLong',
+        platform: 'win32',
+      }),
+      true,
+    );
+    // 工作区普通项目敏感文件名不得被 isProtectedCoreHomeFile 误拦
+    for (const allowed of [
+      projEnv,
+      projSecrets,
+      path.join(projDir, '.npmrc'),
+      path.join(projDir, 'credentials.json'),
+      path.join(projDir, 'server.key'),
+      path.join(realHome, '.env'),
+    ]) {
+      assert.equal(isProtectedCoreHomeFile(allowed, { home: symHome }), false, `不得误拦: ${allowed}`);
+    }
+
+    // 3) 真实 Express HTTP 路由端到端断言（隔离进程，HOME=symHome，回环随机端口 127.0.0.1:0）
+    const probeScript = `
+      import assert from 'node:assert/strict';
+      import http from 'node:http';
+      import path from 'node:path';
+      import express from 'express';
+      import filesRouter, { PROTECTED_WRITE_RELPATHS } from './server/routes/files.js';
+
+      const symHome = process.env.HOME;
+      const realHome = process.env.TEST_REAL_HOME;
+      const projDir = process.env.TEST_PROJ_DIR;
+      const app = express();
+      app.use('/api', filesRouter);
+      const server = http.createServer(app);
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const port = server.address().port;
+      const base = 'http://127.0.0.1:' + port;
+      const getJson = async (urlPath) => {
+        const res = await fetch(base + urlPath);
+        const body = await res.json();
+        return { status: res.status, body };
+      };
+      try {
+        // 7 份核心凭据（经软链 HOME 与真实 realHome 路径，含尚未落盘的项）在 /api/files/read 均恒返 403 FILE_READ_FORBIDDEN
+        for (const rel of PROTECTED_WRITE_RELPATHS) {
+          for (const root of [symHome, realHome]) {
+            const target = path.join(root, rel);
+            const r1 = await getJson('/api/files/read?path=' + encodeURIComponent(target));
+            assert.equal(r1.status, 403, 'read JSON 应 403: ' + target);
+            assert.equal(r1.body.code, 'FILE_READ_FORBIDDEN');
+            const r2 = await getJson('/api/files/read?raw=1&path=' + encodeURIComponent(target));
+            assert.equal(r2.status, 403, 'read raw=1 应 403: ' + target);
+            assert.equal(r2.body.code, 'FILE_READ_FORBIDDEN');
+          }
+        }
+        // macOS /private/var <-> /var 别名访问核心凭据亦恒返 403
+        if (process.platform === 'darwin' && realHome.startsWith('/private/var/')) {
+          const aliasTarget = path.join(realHome.slice('/private'.length), '.claude-gui', 'network.json');
+          const ra = await getJson('/api/files/read?path=' + encodeURIComponent(aliasTarget));
+          assert.equal(ra.status, 403);
+          assert.equal(ra.body.code, 'FILE_READ_FORBIDDEN');
+        }
+        // 工作区软链指向核心凭据亦在 safePath 后被 403 拦截
+        const rs = await getJson('/api/files/read?path=' + encodeURIComponent(path.join(projDir, 'sneaky.txt')));
+        assert.equal(rs.status, 403);
+        assert.equal(rs.body.code, 'FILE_READ_FORBIDDEN');
+
+        // 工作区 .env 与 secrets.yaml 经 /api/files/read 正常 200 可读（JSON 与 raw=1），
+        // 但经 /api/files/office/docx 仍返 403 OFFICE_FORBIDDEN
+        for (const [name, expectedText] of [['.env', 'APP_MODE=local\\n'], ['secrets.yaml', 'demo: true\\n']]) {
+          const fp = path.join(projDir, name);
+          const okJson = await getJson('/api/files/read?path=' + encodeURIComponent(fp));
+          assert.equal(okJson.status, 200, '工作区文件经 /api/files/read 应 200: ' + name);
+          assert.equal(okJson.body.content, expectedText);
+
+          const okRaw = await fetch(base + '/api/files/read?raw=1&path=' + encodeURIComponent(fp));
+          assert.equal(okRaw.status, 200, '工作区文件经 /api/files/read?raw=1 应 200: ' + name);
+          assert.equal(await okRaw.text(), expectedText);
+
+          const offRes = await getJson('/api/files/office/docx?path=' + encodeURIComponent(fp));
+          assert.equal(offRes.status, 403, '工作区敏感文件经 /api/files/office/docx 应 403: ' + name);
+          assert.equal(offRes.body.code, 'OFFICE_FORBIDDEN');
+        }
+
+        // 不存在的普通文件与 .env.missing 保持既有 404 FILE_READ_NOT_FOUND，相对路径保持 400 FILE_READ_INVALID_PATH
+        for (const miss of ['missing.txt', '.env.missing']) {
+          const rm = await getJson('/api/files/read?path=' + encodeURIComponent(path.join(projDir, miss)));
+          assert.equal(rm.status, 404, '不存在普通文件应保持 404: ' + miss);
+          assert.equal(rm.body.code, 'FILE_READ_NOT_FOUND');
+        }
+        const relBad = await getJson('/api/files/read?path=' + encodeURIComponent('proj/.env'));
+        assert.equal(relBad.status, 400);
+        assert.equal(relBad.body.code, 'FILE_READ_INVALID_PATH');
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    `;
+    const realHomeResolved = fs.realpathSync(realHome);
+    await execFileAsync(process.execPath, ['--input-type=module', '-e', probeScript], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        HOME: symHome,
+        TEST_REAL_HOME: realHomeResolved,
+        TEST_PROJ_DIR: path.join(realHomeResolved, 'proj'),
+      },
+      timeout: 15_000,
+    });
   });
 
   await check('[R1-重要1/2/建议10] Content_Types 宏伪装拦截、Windows 无盘符路径拒绝与跨 OS 重解析点拦截', async () => {

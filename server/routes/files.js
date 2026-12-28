@@ -10,6 +10,7 @@ import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import {
   PATH_GATE_TIMEOUT_MS,
   checkWorkspacePath,
+  realpathOutcome,
   shouldFollowListedLink,
   statWithin,
 } from '../utils/safe-path.js';
@@ -17,6 +18,7 @@ import { revealInFileManager } from '../utils/reveal-path.js';
 import {
   hasUnsafeDotSegments,
   hasWindowsReservedOrAds,
+  normalizeArtifactPathKey,
   stripLocalWinLongPrefix,
 } from '../utils/artifact-id.js';
 import { ensureHomeRealCached, isProtectedArtifactPath } from '../services/session-artifacts.js';
@@ -67,21 +69,101 @@ export const PROTECTED_WRITE_RELPATHS = new Set([
   join('.claude', '.credentials.json'),       // 官方 OAuth token
   '.claude.json',                             // mcpServers(启动即连,可植恶意 MCP)
 ]);
-// 跨平台归一后的受保护相对路径集合（Windows 统一斜杠与小写，补齐 PROTECTED_WRITE_RELPATHS 比对缺口）
-const PROTECTED_WRITE_RELPATHS_NORM = new Set(
-  [...PROTECTED_WRITE_RELPATHS].map((p) => p.replace(/\\/g, '/').toLowerCase()),
+// 跨平台归一后的受保护相对路径集合（严格限定 PROTECTED_WRITE_RELPATHS 7 份核心凭据，
+// 补齐软链 $HOME、macOS /var↔/private/var & /tmp↔/private/tmp 别名及 Windows 盘符/大小写/8.3 短名解析）
+const PROTECTED_WRITE_RELPATHS_POSIX = new Set(
+  [...PROTECTED_WRITE_RELPATHS].map((p) => p.replace(/\\/g, '/')),
 );
-function isProtectedWriteRelpathCrossPlatform(absPath) {
-  if (typeof absPath !== 'string' || !absPath) return false;
-  const normHome = HOME.replace(/\\/g, '/').replace(/\/+$/, '');
-  const normTarget = absPath.replace(/\\/g, '/');
-  const isWin = process.platform === 'win32';
-  const h = isWin ? normHome.toLowerCase() : normHome;
-  const t = isWin ? normTarget.toLowerCase() : normTarget;
-  const prefix = `${h}/`;
-  if (!t.startsWith(prefix)) return false;
-  const rel = normTarget.slice(prefix.length).replace(/\\/g, '/').toLowerCase();
-  return PROTECTED_WRITE_RELPATHS_NORM.has(rel);
+const PROTECTED_WRITE_RELPATHS_NORM = new Set(
+  [...PROTECTED_WRITE_RELPATHS_POSIX].map((p) => p.toLowerCase()),
+);
+const filesHomeRealCache = new Map();
+const MAX_FILES_HOME_REAL_CACHE = 32;
+
+function isNativeAbsoluteHome(p) {
+  return typeof p === 'string' && (process.platform === 'win32' ? /^[A-Za-z]:[\\/]/.test(p) : p.startsWith('/'));
+}
+
+function expandMacPathAliases(normPath, plat) {
+  if (!normPath) return [];
+  if (plat !== 'darwin') return [normPath];
+  const out = [normPath];
+  const add = (p) => { if (p && !out.includes(p)) out.push(p); };
+  const low = normPath.toLowerCase();
+  if (low.startsWith('/private/var/') || low === '/private/var') {
+    add(normPath.slice('/private'.length));
+  } else if (low.startsWith('/var/') || low === '/var') {
+    add(`/private${normPath}`);
+  } else if (low.startsWith('/private/tmp/') || low === '/private/tmp') {
+    add(normPath.slice('/private'.length));
+  } else if (low.startsWith('/tmp/') || low === '/tmp') {
+    add(`/private${normPath}`);
+  }
+  return out;
+}
+
+/** 异步限时解析并缓存 $HOME 真实路径（供 /api/files/read 在软链 $HOME / Windows 短名下精准识别 7 份核心凭据）。 */
+export async function ensureFilesHomeRealCached(homeOverride = HOME) {
+  const h = typeof homeOverride === 'string' && homeOverride ? homeOverride : HOME;
+  if (!h) return null;
+  if (filesHomeRealCache.has(h)) return filesHomeRealCache.get(h);
+  if (!isNativeAbsoluteHome(h)) return null;
+  const r = await realpathOutcome(h, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
+  if (r.real) {
+    if (filesHomeRealCache.size >= MAX_FILES_HOME_REAL_CACHE) {
+      filesHomeRealCache.delete(filesHomeRealCache.keys().next().value);
+    }
+    filesHomeRealCache.set(h, r.real);
+    return r.real;
+  }
+  return null;
+}
+
+/**
+ * 仅判定 candidatePath 是否命中 PROTECTED_WRITE_RELPATHS 7 份核心凭据配置文件集合（§1.6 边界）：
+ * 同时比对未展开 home 与真实 homeReal（并展开 macOS /var↔/private/var、/tmp↔/private/tmp 别名，
+ * 以及 Windows/macOS 大小写与分隔符归一）；绝不拦截用户工作区内的 .env / secrets.yaml / *.key 等普通项目文件。
+ */
+export function isProtectedCoreHomeFile(candidatePath, options = {}) {
+  if (typeof candidatePath !== 'string' || !candidatePath) return false;
+  const plat = options.platform || process.platform;
+  const ci = plat !== 'linux';
+  const normOne = (p) => {
+    const k = normalizeArtifactPathKey(p);
+    if (!k) return null;
+    return ci ? k.toLowerCase() : k;
+  };
+  const targetNorm = normOne(candidatePath);
+  if (!targetNorm) return false;
+
+  const home = typeof options.home === 'string' && options.home ? options.home : HOME;
+  const homeReal = typeof options.homeReal === 'string' && options.homeReal
+    ? options.homeReal
+    : filesHomeRealCache.get(home);
+
+  const rootCandidates = [];
+  const pushRoot = (raw) => {
+    const n = normOne(raw);
+    if (!n) return;
+    for (const alias of expandMacPathAliases(n, plat)) {
+      if (alias && !rootCandidates.includes(alias)) rootCandidates.push(alias);
+    }
+  };
+  pushRoot(home);
+  if (homeReal) pushRoot(homeReal);
+
+  const targetCandidates = expandMacPathAliases(targetNorm, plat);
+  const relSet = ci ? PROTECTED_WRITE_RELPATHS_NORM : PROTECTED_WRITE_RELPATHS_POSIX;
+
+  for (const t of targetCandidates) {
+    for (const root of rootCandidates) {
+      const prefix = root.endsWith('/') ? root : `${root}/`;
+      if (!t.startsWith(prefix)) continue;
+      const rel = t.slice(prefix.length);
+      if (relSet.has(rel)) return true;
+    }
+  }
+  return false;
 }
 
 const MAX_PREVIEW_BYTES = 256 * 1024; // 256KB cap for the read endpoint
@@ -276,22 +358,26 @@ async function handleFilesRead(req, res) {
       return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '路径命中系统保留设备名或非法数据流' });
     }
     // 异步预热 $HOME / RUNTIME_DIR 真实路径缓存（覆盖软链 $HOME、macOS /var↔/private/var、Windows 短名）
-    await ensureHomeRealCached();
-    if (
-      typeof rawQueryPath === 'string'
-      && isStrictAbsoluteOfficePath(rawQueryPath)
-      && isProtectedArtifactPath(rawQueryPath, null)
-    ) {
-      return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
+    await Promise.all([ensureHomeRealCached(), ensureFilesHomeRealCached()]);
+    if (typeof rawQueryPath === 'string') {
+      const strippedPre = stripLocalWinLongPrefix(rawQueryPath);
+      if (
+        !strippedPre.isUnsafeNetworkOrDevice
+        && isStrictAbsoluteOfficePath(strippedPre.path)
+        && isProtectedCoreHomeFile(strippedPre.path)
+      ) {
+        return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
+      }
     }
     const real = await safePath(rawQueryPath);
     // 凭据/鉴权配置不经通用读端点吐明文:write/delete 早有 PROTECTED_WRITE_RELPATHS 拦,read
     // 之前没有 → authed 客户端/文件树预览能读出 .credentials.json(OAuth token)、network.json
-    // (passwordHash)、custom-providers.json(明文 apiKey)。这些各有专用端点,通用读一律 403。
+    // (passwordHash)、custom-providers.json(明文 apiKey)。这些各有专用端点,通用读一律 403；
+    // 按 §1.6 仅拦截 PROTECTED_WRITE_RELPATHS 核心凭据集合（+ safePath 内 isCuaRuntimePath），
+    // 不拦截工作区内的 .env / secrets.yaml / *.key 等普通项目文件。
     if (
       PROTECTED_WRITE_RELPATHS.has(relative(HOME, real))
-      || isProtectedWriteRelpathCrossPlatform(real)
-      || isProtectedArtifactPath(rawQueryPath, real)
+      || isProtectedCoreHomeFile(real)
     ) {
       return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
     }
