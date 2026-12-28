@@ -8,7 +8,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { Readable } from 'node:stream';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { inferResourcesRoot } from '../../server/utils/resources-root.js';
+import {
+  atomicSwapDir,
+  collectManagedFiles,
+  extractTarBufferSafely,
+  extractZipSafely,
+  parsePaxRecords,
+  verifyBinaryArch,
+} from '../../scripts/prepare-bundled-runtime.mjs';
 import {
   MAX_MANIFEST_BYTES,
   applyBundledToolchainEnv,
@@ -61,6 +71,9 @@ function withTmp(tag, fn) {
     }
   }
   assert.equal(lock.targets['win32-arm64'].cloudflared.emulated, true, 'win32-arm64 cloudflared 须显式标 emulated: true');
+  for (const target of ['darwin-arm64', 'darwin-x64', 'win32-x64', 'win32-arm64']) {
+    assert.match(lock.targets[target].node.npmVersion || '', /^\d+\.\d+\.\d+/, `${target}.node 须声明 npmVersion`);
+  }
 }
 
 {
@@ -68,6 +81,25 @@ function withTmp(tag, fn) {
   assert.equal(prepSrc.includes('--allow-empty-hashes'), false, '准备脚本禁含 --allow-empty-hashes');
   assert.equal(prepSrc.includes('Expand-Archive'), false, '准备脚本禁使用黑盒 Expand-Archive');
   assert.equal(/redirect\s*:\s*['"]follow['"]/.test(prepSrc), false, '准备脚本禁使用自动跟随重定向');
+  assert.equal(prepSrc.includes("'-tJvf'"), false, 'F2: 禁保留脆性 -tJvf 文本预检分支');
+  assert.equal(/catch\s*\(err\)\s*\{[^}]*rmSync\(destPath/.test(prepSrc), false, 'F5: downloadToFileWithLimit catch 禁删既有 destPath');
+  assert.ok(prepSrc.includes("fields.Encrypted === '+'"), 'M5: 7z 须拒加密条目');
+  assert.ok(prepSrc.includes("assertNoSymlinkChain(p, '7z 解压工具')"), 'M5: findTrustedSevenZip 须检查父链符号链');
+  assert.ok(prepSrc.includes('THIRD_PARTY_RUNTIME_NOTICES.md'), 'M6: 须生成第三方许可声明');
+  assert.ok(prepSrc.includes('lockTargetSha256'), 'M7: 清单须含锁配置摘要 lockTargetSha256');
+  assert.ok(prepSrc.includes("entries.includes('.partial')"), 'M7: .partial 须精确匹配');
+
+  const indexSrc = fs.readFileSync(path.join(ROOT, 'server', 'index.js'), 'utf8');
+  assert.ok(indexSrc.includes('getToolchainEnvSnapshot()'), 'M3: expandClaudePath 须显式调 getToolchainEnvSnapshot()');
+  assert.ok(indexSrc.includes('filterPathDirs(process.env.PATH'), 'M3: expandClaudePath 须过滤已有 PATH 非法相对段');
+
+  const pubSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'public-build.cjs'), 'utf8');
+  assert.ok(pubSrc.includes('verifyNestedCuaDriver'), 'M8: public-build 须核对 CuaDriver.app');
+  assert.ok(pubSrc.includes('打包产物缺少随包运行时目录'), 'M8: 缺运行时目录须硬失败');
+
+  const ymlFull = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'tauri.yml'), 'utf8');
+  assert.ok(ymlFull.includes('Verify macOS bundle and runtime'), 'M8: tauri.yml 须含 macOS 打包后只读验核步骤');
+  assert.ok(ymlFull.includes('set -euo pipefail'), 'M8: DMG/验核步骤须设 set -euo pipefail');
 
   const plist = fs.readFileSync(path.join(ROOT, 'src-tauri', 'entitlements-node.plist'), 'utf8');
   const keys = [...plist.matchAll(/<key>([^<]+)<\/key>/g)].map((m) => m[1]).sort();
@@ -283,6 +315,269 @@ withTmp('ws-hijack', (tmp) => {
     workspaceCwd: ws,
   });
   assert.equal(hit?.path, path.join(ext, 'rg'), '系统 PATH 探测必须跳过工作区目录');
+});
+
+// ── 5. R1 回归单测（F1/F2/F3/F5/F6/M4/M7） ─────────────────────────────────
+// [F1] macOS bin/npm、bin/npx 相对软链打包与 --verify-only（manifest.files 绝不含 node_modules/npm/）
+if (process.platform !== 'win32') {
+  withTmp('f1-npm-link', (tmp) => {
+    const stage = path.join(tmp, 'stage');
+    fs.mkdirSync(path.join(stage, 'bin'), { recursive: true });
+    fs.mkdirSync(path.join(stage, 'lib', 'node_modules', 'npm', 'bin'), { recursive: true });
+    fs.mkdirSync(path.join(stage, 'licenses'), { recursive: true });
+    const nodeContent = Buffer.from('#!/bin/sh\necho v22.24.0\n');
+    const npmCli = Buffer.from('#!/usr/bin/env node\nconsole.log("10.9.9");\n');
+    fs.writeFileSync(path.join(stage, 'bin', 'node'), nodeContent, { mode: 0o755 });
+    fs.writeFileSync(path.join(stage, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'), npmCli, { mode: 0o755 });
+    fs.symlinkSync('../lib/node_modules/npm/bin/npm-cli.js', path.join(stage, 'bin', 'npm'));
+    fs.writeFileSync(path.join(stage, 'licenses', 'THIRD_PARTY_RUNTIME_NOTICES.md'), '# notices\n');
+    // 非 .partial 的包含 partial 字样文件不应误判为部分产物
+    fs.writeFileSync(path.join(stage, 'partial-notes.txt'), 'ok\n');
+
+    const tools = {
+      node: { name: 'node', version: '22.24.0', license: 'MIT', emulated: false, requiredFiles: ['bin/node', 'bin/npm'] },
+    };
+    const { files, npmEntries } = collectManagedFiles(stage, tools, 'darwin');
+    assert.equal(files.some((f) => f.path.includes('node_modules/npm/')), false, 'manifest.files 禁含 node_modules/npm/');
+    assert.equal(files.some((f) => f.path === 'bin/npm'), false, '软链 bin/npm 不应写入 manifest.files');
+    assert.equal(npmEntries.npm.sha256, sha256(npmCli), 'npmEntries 须记录实体入口哈希');
+
+    fs.writeFileSync(path.join(stage, 'manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      target: `${process.platform}-${process.arch}`,
+      generatedAt: '2026-12-28T00:00:00Z',
+      signatureMode: 'none',
+      npmVersion: '10.9.9',
+      tools: { node: { version: '22.24.0', license: 'MIT', emulated: false, entry: 'bin/node', npmEntries } },
+      files,
+    }));
+    const vOk = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', stage], { encoding: 'utf8' });
+    assert.equal(vOk.status, 0, `F1 verify-only 应通过: ${vOk.stderr}`);
+
+    // 篡改 npm-cli.js 后 --verify-only 须失败
+    fs.writeFileSync(path.join(stage, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'), '#!/usr/bin/env node\nconsole.log("pwn");\n', { mode: 0o755 });
+    const vBad = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', stage], { encoding: 'utf8' });
+    assert.notEqual(vBad.status, 0, 'F1 篡改 npm-cli.js 后 verify-only 须失败');
+
+    // M7: 空 files 数组须被 verify-only 拒绝
+    fs.writeFileSync(path.join(stage, 'manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      target: `${process.platform}-${process.arch}`,
+      generatedAt: '2026-12-28T00:00:00Z',
+      signatureMode: 'none',
+      tools: {},
+      files: [],
+    }));
+    const vEmpty = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', stage], { encoding: 'utf8' });
+    assert.notEqual(vEmpty.status, 0, 'M7 空 files 数组必须被 verify-only 拒绝');
+  });
+}
+
+// [F3] PAX 多字节 UTF-8 字节偏移解析 + 截断 TAR 拒绝
+{
+  const makePax = (k, v) => {
+    const body = ` ${k}=${v}\n`;
+    const byteLen = Buffer.byteLength(body, 'utf8');
+    let total = byteLen + String(byteLen).length;
+    if (String(total).length !== String(byteLen).length) total = byteLen + String(total).length;
+    return Buffer.from(`${total}${body}`, 'utf8');
+  };
+  const paxBuf = Buffer.concat([makePax('path', 'bin/中文工具-rg'), makePax('size', '42')]);
+  const parsed = parsePaxRecords(paxBuf);
+  assert.equal(parsed.path, 'bin/中文工具-rg', 'F3: PAX 多字节 UTF-8 路径解析不得错位');
+  assert.equal(parsed.size, '42', 'F3: PAX size 字段须正确解析');
+
+  await withTmpAsync('f3-trunc', async (tmp) => {
+    const truncated = Buffer.alloc(100, 0x41);
+    await assert.rejects(
+      () => extractTarBufferSafely(Readable.from([truncated]), tmp, { maxExtractedBytes: 1024, maxEntries: 10 }),
+      /截断|不完整/,
+      'F3: 截断 TAR 归档必须拒绝',
+    );
+  });
+}
+
+// [F3] ZIP 空文件（compSize=0, method=0）提取正常且不泄露 fd，Windows 目录属性 0x0010 识别
+async function withTmpAsync(tag, fn) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(tmpBase, `cgui-r326-unit-${tag}-`)));
+  try { return await fn(dir); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+await withTmpAsync('f3-zip', async (tmp) => {
+  const buildStoredZip = (entries) => {
+    const locals = [];
+    const cds = [];
+    let offset = 0;
+    for (const e of entries) {
+      const nb = Buffer.from(e.name, 'utf8');
+      const data = e.data || Buffer.alloc(0);
+      const lfh = Buffer.alloc(30);
+      lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(0, 8);
+      lfh.writeUInt32LE(data.length, 18); lfh.writeUInt32LE(data.length, 22); lfh.writeUInt16LE(nb.length, 26);
+      const cdh = Buffer.alloc(46);
+      cdh.writeUInt32LE(0x02014b50, 0); cdh.writeUInt16LE(20, 4); cdh.writeUInt16LE(20, 6);
+      cdh.writeUInt16LE(0, 10); cdh.writeUInt32LE(data.length, 20); cdh.writeUInt32LE(data.length, 24);
+      cdh.writeUInt16LE(nb.length, 28); cdh.writeUInt32LE(e.extAttr || 0, 38); cdh.writeUInt32LE(offset, 42);
+      locals.push(lfh, nb, data);
+      cds.push(cdh, nb);
+      offset += lfh.length + nb.length + data.length;
+    }
+    const cdBuf = Buffer.concat(cds);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(entries.length, 8); eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12); eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat([...locals, cdBuf, eocd]);
+  };
+  const zipPath = path.join(tmp, 'empty-and-windir.zip');
+  fs.writeFileSync(zipPath, buildStoredZip([
+    { name: 'winfolder', extAttr: 0x0010 },
+    { name: 'empty.txt', data: Buffer.alloc(0) },
+  ]));
+  const dest = path.join(tmp, 'out');
+  fs.mkdirSync(dest, { recursive: true });
+  await extractZipSafely(zipPath, dest, { maxExtractedBytes: 1024, maxEntries: 10 });
+  assert.equal(fs.lstatSync(path.join(dest, 'winfolder')).isDirectory(), true, 'F3: 须识别 Windows 0x0010 目录属性');
+  assert.equal(fs.readFileSync(path.join(dest, 'empty.txt')).length, 0, 'F3: 空文件须成功解压');
+
+  // ZIP64 哨兵值须拒绝
+  const badZip = path.join(tmp, 'zip64.zip');
+  const buf64 = Buffer.alloc(22);
+  buf64.writeUInt32LE(0x06054b50, 0);
+  buf64.writeUInt16LE(0xffff, 8); buf64.writeUInt16LE(0xffff, 10);
+  buf64.writeUInt32LE(0xffffffff, 12); buf64.writeUInt32LE(0xffffffff, 16);
+  fs.writeFileSync(badZip, buf64);
+  await assert.rejects(() => extractZipSafely(badZip, dest, { maxExtractedBytes: 1024, maxEntries: 10 }), /ZIP64/);
+});
+
+// [F2] 真实 .tar.xz 流式解压与实时字节止损
+if (process.platform === 'darwin') {
+  await withTmpAsync('f2-tarxz', async (tmp) => {
+    const src = path.join(tmp, 'src');
+    fs.mkdirSync(path.join(src, 'bin'), { recursive: true });
+    fs.writeFileSync(path.join(src, 'bin', 'big'), Buffer.alloc(4096, 'Z'), { mode: 0o755 });
+    const arch = path.join(tmp, 'big.tar.xz');
+    execFileSync('/usr/bin/tar', ['-cJf', arch, '-C', src, 'bin/big']);
+    const res = spawnSync(process.execPath, [
+      path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'),
+      '--offline', '--lock-file',
+      (() => {
+        const lf = path.join(tmp, 'lock.json');
+        fs.writeFileSync(lf, JSON.stringify({
+          version: 1,
+          targets: {
+            [`${process.platform}-${process.arch}`]: {
+              rg: {
+                version: '1.0.0', license: 'MIT', url: 'https://127.0.0.1:1/big.tar.xz',
+                mirrors: [], sha256: sha256(fs.readFileSync(arch)), archiveType: 'tar.xz',
+                maxBytes: 1024 * 1024, maxExtractedBytes: 1024, maxEntries: 10, requiredFiles: ['bin/big'], emulated: false,
+              },
+            },
+          },
+        }));
+        return lf;
+      })(),
+      '--cache-dir', tmp, '--out-dir', path.join(tmp, 'out'),
+    ], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0, 'F2: .tar.xz 超 maxExtractedBytes 必须实时止损失败');
+    assert.match(res.stdout + res.stderr, /maxExtractedBytes|字节|上限/);
+  });
+}
+
+// [F5] atomicSwapDir 换入失败且回滚失败时保留独立 backupDir，不误删既有 outDir
+withTmp('f5-swap', (tmp) => {
+  const outDir = path.join(tmp, 'out');
+  const stageDir = path.join(tmp, 'stage');
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.mkdirSync(stageDir, { recursive: true });
+  fs.writeFileSync(path.join(outDir, 'keep.txt'), 'good');
+  fs.writeFileSync(path.join(stageDir, 'new.txt'), 'new');
+  let callCount = 0;
+  let thrown = null;
+  try {
+    atomicSwapDir(stageDir, outDir, (s, d) => {
+      callCount += 1;
+      if (callCount === 1) { fs.renameSync(s, d); return; }
+      const err = new Error('simulated rename failure');
+      err.code = 'EXDEV';
+      throw err;
+    });
+  } catch (e) {
+    thrown = e;
+  }
+  assert.ok(thrown && /保留在/.test(thrown.message), 'F5: 回滚失败须抛出包含恢复路径的错误');
+  const bakNames = fs.readdirSync(tmp).filter((n) => n.startsWith('out.bak-'));
+  assert.equal(bakNames.length, 1, 'F5: 既有完好目录须保留在独立 backupDir 中');
+  assert.equal(fs.readFileSync(path.join(tmp, bakNames[0], 'keep.txt'), 'utf8'), 'good');
+});
+
+// [F6] verifyBinaryArch 硬拒 other/unknown 与 raw 脚本
+withTmp('f6-arch', (tmp) => {
+  const elf = path.join(tmp, 'fake.elf');
+  fs.writeFileSync(elf, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]));
+  assert.throws(() => verifyBinaryArch(elf, 'darwin', 'arm64', false, { archiveType: 'tar.gz', relPath: 'bin/rg' }), /魔数/);
+
+  const html = path.join(tmp, 'err.html');
+  fs.writeFileSync(html, '<html>error</html>');
+  assert.throws(() => verifyBinaryArch(html, 'darwin', 'arm64', false, { archiveType: 'raw', relPath: 'bin/cloudflared' }), /魔数/);
+
+  const sh = path.join(tmp, 'wrap.sh');
+  fs.writeFileSync(sh, '#!/bin/sh\necho ok\n');
+  assert.throws(() => verifyBinaryArch(sh, 'darwin', 'arm64', false, { archiveType: 'raw', relPath: 'bin/cloudflared' }), /魔数/);
+  assert.equal(verifyBinaryArch(sh, 'darwin', 'arm64', false, { archiveType: 'tar.gz', relPath: 'bin/rg' }).kind, 'script');
+
+  // win32-arm64 emulated PE x64 放行
+  const peX64 = Buffer.alloc(128, 0);
+  peX64[0] = 0x4d; peX64[1] = 0x5a;
+  peX64.writeUInt32LE(0x40, 0x3c);
+  peX64.write('PE\0\0', 0x40, 'ascii');
+  peX64.writeUInt16LE(0x8664, 0x44);
+  const pePath = path.join(tmp, 'cf.exe');
+  fs.writeFileSync(pePath, peX64);
+  assert.equal(verifyBinaryArch(pePath, 'win32', 'arm64', true, { archiveType: 'raw', relPath: 'bin/cloudflared.exe' }).arch, 'x64');
+  assert.throws(() => verifyBinaryArch(pePath, 'win32', 'arm64', false, { archiveType: 'raw', relPath: 'bin/cloudflared.exe' }), /架构不匹配/);
+});
+
+// [M4] 别名映射（uvx->uv、bash->git）、清单无效回退态 fallback_system、大小写不敏感 fallback 与 bash 变体清理
+withTmp('m4-alias-and-diag', (tmp) => {
+  const anchor = path.join(tmp, 'Resources');
+  const rtDir = path.join(anchor, '_up_', 'vendor', 'bundled-runtime');
+  fs.mkdirSync(path.join(rtDir, 'bin'), { recursive: true });
+  const uvBuf = Buffer.from('#!/bin/sh\necho uvx\n');
+  fs.writeFileSync(path.join(rtDir, 'bin', 'uvx'), uvBuf, { mode: 0o755 });
+  fs.writeFileSync(path.join(rtDir, 'manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    target: `${process.platform}-${process.arch}`,
+    generatedAt: '2026-12-28T00:00:00Z',
+    signatureMode: 'none',
+    tools: { uv: { version: '0.14.0', license: 'MIT OR Apache-2.0', emulated: false, entry: 'bin/uv' } },
+    files: [{ path: 'bin/uvx', size: uvBuf.length, sha256: sha256(uvBuf), executable: true }],
+  }));
+  const uvxHit = resolveBundledTool('uvx', { resourcesDir: anchor, env: {} });
+  assert.equal(uvxHit?.version, '0.14.0', 'M4: uvx 须通过别名映射继承 manifest.tools.uv 版本');
+  assert.equal(uvxHit?.license, 'MIT OR Apache-2.0');
+
+  // 清单损坏但后端处于回退态 -> tools.node.status === 'fallback_system'
+  fs.writeFileSync(path.join(rtDir, 'manifest.json'), '{broken');
+  const diagInvalidFb = getLocalToolchainDiagnostics({
+    resourcesDir: anchor,
+    env: { cgui_bundled_node_fallback: '1', cgui_bundled_node_fallback_reason: 'spawn_error' },
+    home: tmp,
+  });
+  assert.equal(diagInvalidFb.status, 'invalid');
+  assert.equal(diagInvalidFb.tools.node.status, 'fallback_system', 'M4: 清单无效但已回退系统 Node 时须报 fallback_system');
+  assert.equal(diagInvalidFb.tools.node.reason, 'spawn_error');
+
+  // Windows CLAUDE_CODE_GIT_BASH_PATH 大小写变体清理
+  const winEnv = { PATH: 'C:\\Windows\\System32', claude_code_git_bash_path: 'C:\\Old\\bash.exe' };
+  applyBundledToolchainEnv(winEnv, {
+    platform: 'win32',
+    resourcesDir: 'C:\\NoSuchResources',
+    settingsEnv: { CLAUDE_CODE_GIT_BASH_PATH: 'D:\\User\\bash.exe' },
+    lstatFn: () => null,
+  });
+  assert.deepEqual(Object.keys(winEnv).filter((k) => k.toLowerCase() === 'claude_code_git_bash_path'), ['CLAUDE_CODE_GIT_BASH_PATH']);
+  assert.equal(winEnv.CLAUDE_CODE_GIT_BASH_PATH, 'D:\\User\\bash.exe');
 });
 
 console.log('PASS check-r326-bundled-runtime');
