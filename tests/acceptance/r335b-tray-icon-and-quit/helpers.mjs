@@ -11,13 +11,15 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import WebSocket from 'ws';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const SUITE_DIR = __dirname;
 export const WORKTREE = path.resolve(__dirname, '..', '..', '..');
 export const SERVER_ENTRY = path.join(WORKTREE, 'server', 'index.js');
+export const CU_PRELOAD = path.join(WORKTREE, 'tests', 'unit', 'q8-helpers', 'cu-preload.mjs');
+export const CU_PRELOAD_URL = pathToFileURL(CU_PRELOAD).href;
 export const FAKE_CF_SCRIPT = path.join(SUITE_DIR, 'fake-cloudflared.mjs');
 
 export const PROTECTED_PORTS = new Set([6677, 6689, 6710, 8788, 8789, 8790, 8798, 8799]);
@@ -231,7 +233,8 @@ export async function startIsolatedServer({
 
   const sbProfile = maybeCreateSandboxProfile(runDir);
   const cmd = sbProfile ? '/usr/bin/sandbox-exec' : process.execPath;
-  const args = sbProfile ? ['-f', sbProfile, process.execPath, SERVER_ENTRY] : [SERVER_ENTRY];
+  const nodeArgs = ['--import', CU_PRELOAD_URL, SERVER_ENTRY];
+  const args = sbProfile ? ['-f', sbProfile, process.execPath, ...nodeArgs] : nodeArgs;
 
   const child = spawn(cmd, args, {
     cwd: WORKTREE,
@@ -284,6 +287,7 @@ export async function startIsolatedServer({
     tmpDir,
     guiDir,
     closeBehaviorPath: path.join(guiDir, 'close-behavior.json'),
+    panelTokenPath: path.join(guiDir, 'cu-runtime', 'panel-token'),
     port,
     baseURL,
     pid: child.pid,

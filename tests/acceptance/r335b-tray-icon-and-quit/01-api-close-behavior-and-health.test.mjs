@@ -9,6 +9,7 @@ import path from 'node:path';
 import {
   WORKTREE,
   SERVER_ENTRY,
+  CU_PRELOAD_URL,
   startIsolatedServer,
   httpRaw,
   findFreePort,
@@ -335,17 +336,44 @@ test('T07 [安全·子进程环境隔离契约] 桌面托管服务内置交互�
       `前置条件：桌面托管父服务 /api/health 的 managedByShell 应为 true，实际 ${JSON.stringify(parentHealth.json?.managedByShell)}`,
     );
 
-    // 2) 通过公开 WS 协议在托管父服务上打开内置交互终端
-    ws = await openWs(parentSrv.port);
+    // 1.5) 托管模式下，窗口凭证严格落盘于隔离临时目录，且无凭证直连 /ws 必须被安全门禁拒绝（HTTP 401）
+    const grantToken = await waitFor(() => {
+      if (!fs.existsSync(parentSrv.panelTokenPath)) return null;
+      const raw = fs.readFileSync(parentSrv.panelTokenPath, 'utf8').trim();
+      if (!raw) return null;
+      if (raw.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(raw);
+          return typeof parsed?.token === 'string' && parsed.token.trim() ? parsed.token.trim() : null;
+        } catch {
+          return null;
+        }
+      }
+      return raw;
+    }, 8_000, 100);
+    assert.ok(grantToken, `托管父服务应在隔离目录生成窗口凭证 (${parentSrv.panelTokenPath})`);
+
+    await assert.rejects(
+      () => openWs(parentSrv.port),
+      /HTTP 401/,
+      '桌面托管模式下无凭证直连 /ws 应被安全门禁拒绝（HTTP 401）',
+    );
+
+    // 2) 通过公开 WS 协议携带隔离窗口凭证在托管父服务上打开内置交互终端（cwd 使用隔离家目录以满足终端目录安全门禁）
+    ws = await openWs(parentSrv.port, {
+      headers: { 'x-cgui-grant-token': grantToken },
+    });
     const tid = `r335b-iso-${uniq()}`;
-    ws.send({ type: 'term-open', id: tid, cols: 120, rows: 30, cwd: WORKTREE });
-    termOpened = await ws.next((m) => m.type === 'term-opened' && m.id === tid, 10_000);
+    ws.send({ type: 'term-open', id: tid, cols: 120, rows: 30, cwd: parentSrv.home });
+    termOpened = await ws.next((m) => (m.type === 'term-opened' || m.type === 'term-error') && m.id === tid, 10_000);
+    assert.equal(termOpened.type, 'term-opened', `内置终端应成功打开，实际收到: ${JSON.stringify(termOpened)}`);
     assert.ok(termOpened.generation, '内置终端应成功打开并返回 generation');
 
     // 3) 在内置终端中直接手动启动第二个本地服务（刻意不手动 unset 托管环境变量，验证子进程环境隔离）
     const launchCmd = [
       `HOME=${shellQuote(subHome)}`,
       `USERPROFILE=${shellQuote(subHome)}`,
+      `CU_TEST_HOME=${shellQuote(subHome)}`,
       `TMPDIR=${shellQuote(path.join(subRunDir, 'tmp'))}`,
       `HOST=127.0.0.1`,
       `PORT=${subPort}`,
@@ -355,7 +383,7 @@ test('T07 [安全·子进程环境隔离契约] 桌面托管服务内置交互�
       `CGUI_DISABLE_FILE_WATCHER=1`,
       `CGUI_OPEN_BROWSER=0`,
       `DISABLE_AUTOUPDATER=1`,
-      `${shellQuote(process.execPath)} ${shellQuote(SERVER_ENTRY)} > ${shellQuote(subLogFile)} 2>&1 & echo $! > ${shellQuote(subPidFile)}`,
+      `${shellQuote(process.execPath)} --import ${shellQuote(CU_PRELOAD_URL)} ${shellQuote(SERVER_ENTRY)} > ${shellQuote(subLogFile)} 2>&1 & echo $! > ${shellQuote(subPidFile)}`,
     ].join(' ');
 
     ws.send({ type: 'term-in', id: tid, generation: termOpened.generation, data: `${launchCmd}\n` });
