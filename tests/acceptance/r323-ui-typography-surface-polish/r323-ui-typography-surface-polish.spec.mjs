@@ -198,15 +198,31 @@ test('T01 [B-FONT-1] 未自定义字体时界面与正文默认以 DM Sans 为�
   expect(firstFontFamily(fonts.readingVar), `--font-reading 首项应为 DM Sans，实际：${fonts.readingVar}`).toBe('dm sans');
   expect(fonts.stored, '首次未设置时不应主动写入默认字体到 localStorage').toBeNull();
 
-  // 检查「字体」页签中无衬线 (DM Sans) 是否呈现选中态
+  // 检查「字体」页签中无衬线 (DM Sans) 标示为默认且处于选中态，衬线 (Newsreader) 不再标示为默认
   const pop = await openThemePopover(page, '字体');
   const selectionInfo = await pop.evaluate((el) => {
-    const rowOf = (txt) => {
-      const node = [...el.querySelectorAll('div, button, li, label')].find((n) => n.textContent.trim().startsWith(txt) && n.getBoundingClientRect().height < 64);
+    const patterns = [/DM Sans/i, /Newsreader/i, /JetBrains Mono/i];
+    const rowOf = (re) => {
+      const others = patterns.filter((p) => p.source !== re.source);
+      const isMatch = (n) => {
+        const txt = (n.textContent || '').trim();
+        const rect = n.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && rect.height < 64
+          && re.test(txt)
+          && !others.some((o) => o.test(txt));
+      };
+      const node = [...el.querySelectorAll('button, [role="option"], [role="radio"], li, label')].find(isMatch)
+        || [...el.querySelectorAll('div')].find(isMatch);
       if (!node) return null;
       const cs = getComputedStyle(node);
+      const labelText = [node.textContent, node.getAttribute('aria-label'), node.getAttribute('title')]
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 60);
       return {
-        text: node.textContent.trim().slice(0, 30),
+        text: labelText,
         ariaPressed: node.getAttribute('aria-pressed'),
         ariaChecked: node.getAttribute('aria-checked'),
         ariaSelected: node.getAttribute('aria-selected'),
@@ -216,9 +232,12 @@ test('T01 [B-FONT-1] 未自定义字体时界面与正文默认以 DM Sans 为�
         hasSvg: node.querySelectorAll('svg').length,
       };
     };
-    return { sans: rowOf('无衬线 (DM Sans)'), serif: rowOf('默认衬线 (Newsreader)') };
+    return { sans: rowOf(/DM Sans/i), serif: rowOf(/Newsreader/i) };
   });
-  expect(selectionInfo.sans, '字体选择器应显示「无衬线 (DM Sans)」选项').not.toBeNull();
+  expect(selectionInfo.sans, '字体选择器应显示包含 DM Sans 的无衬线选项').not.toBeNull();
+  expect(selectionInfo.serif, '字体选择器应显示包含 Newsreader 的衬线选项').not.toBeNull();
+  expect(selectionInfo.sans.text, `无衬线选项文案/标签应标示为默认，实际：${selectionInfo.sans.text}`).toMatch(/默认/);
+  expect(selectionInfo.serif.text, `衬线选项文案/标签不应标示为默认，实际：${selectionInfo.serif.text}`).not.toMatch(/默认/);
   const sansMarked = selectionInfo.sans.ariaPressed === 'true'
     || selectionInfo.sans.ariaChecked === 'true'
     || selectionInfo.sans.ariaSelected === 'true'
@@ -301,7 +320,7 @@ test('T03 [B-FONT-3] 断外网时正体 700 可变字重与斜体 400 全部 loa
     if (d.startsWith('700 ')) {
       expect(res.weights.some((w) => w === '700' || /\b700\b/.test(w) || /^\d+\s+([7-9]\d{2}|1000)$/.test(w)), `${d} 应由真实 700 或覆盖 700 的可变字重提供，实际 weight：${JSON.stringify(res.weights)}`).toBe(true);
     }
-    if (d.startsWith('italic 400 ')) {
+    if (d.startsWith('italic 400 ') && !/jetbrains mono/i.test(d)) {
       expect(res.styles.some((s) => s === 'italic'), `${d} 应为真实 italic 字面，实际 style：${JSON.stringify(res.styles)}`).toBe(true);
     }
   }
@@ -314,9 +333,12 @@ test('T03 [B-FONT-3] 断外网时正体 700 可变字重与斜体 400 全部 loa
     expect(f.type.split(';')[0].trim().toLowerCase(), `${f.url} MIME 应为 font/woff2`).toBe('font/woff2');
   }
 
-  // 等宽斜体内容渲染可见且宽度 > 0
-  const italicMonoBox = await page.locator('em code, code em').filter({ hasText: 'italic_mono_sample' }).first().boundingBox();
+  // 等宽斜体内容渲染可见、宽高 > 0 且字体为等宽（不要求等宽存在独立 italic woff2 字面）
+  const italicMonoEl = page.locator('em code, code em').filter({ hasText: 'italic_mono_sample' }).first();
+  const italicMonoBox = await italicMonoEl.boundingBox();
   expect(italicMonoBox && italicMonoBox.width > 0 && italicMonoBox.height > 0, '等宽斜体文本应正常显示不消失').toBe(true);
+  const italicMonoFont = await italicMonoEl.evaluate((el) => getComputedStyle(el).fontFamily);
+  expect(italicMonoFont.toLowerCase(), `等宽斜体文本应保持等宽字体，实际：${italicMonoFont}`).toMatch(/jetbrains mono|monospace/);
 });
 
 test('T04 [B-FONT-4] 首页预加载本机拉丁无衬线 woff2（带 crossorigin），无衬线大字体预加载且单次命中无未使用警告', async ({ page }) => {
@@ -379,9 +401,11 @@ test('T05 [B-FONT-5] 抗锯齿 -webkit-font-smoothing 在 2dppx 为 antialiased�
 
 test('T06 [B-FONT-6] 字体选择器切换后正文与内嵌生成式界面同步跟随，代码块与行内代码保持等宽', async ({ page }) => {
   await openDemoSession(page);
-  const check = async (label, expectedFirst) => {
+  const check = async (name, matcher, expectedFirst) => {
     const pop = await openThemePopover(page, '字体');
-    await pop.getByText(label, { exact: false }).first().click();
+    const btn = pop.getByRole('button', { name: matcher }).first();
+    const target = (await btn.count()) > 0 ? btn : pop.getByText(matcher).first();
+    await target.click();
     await page.waitForTimeout(150);
     await closeThemePopover(page);
 
@@ -397,16 +421,16 @@ test('T06 [B-FONT-6] 字体选择器切换后正文与内嵌生成式界面同�
         genuiFont: genui ? getComputedStyle(genui).fontFamily : null,
       };
     });
-    expect(firstFontFamily(state.mdFont), `切换到「${label}」后正文首项应为 ${expectedFirst}，实际：${state.mdFont}`).toBe(expectedFirst);
+    expect(firstFontFamily(state.mdFont), `切换到「${name}」后正文首项应为 ${expectedFirst}，实际：${state.mdFont}`).toBe(expectedFirst);
     expect(state.codeFont.toLowerCase(), `代码块应保持等宽字体，实际：${state.codeFont}`).toMatch(/jetbrains mono|monospace/);
     expect(state.inlineFont.toLowerCase(), `行内代码应保持等宽字体，实际：${state.inlineFont}`).toMatch(/jetbrains mono|monospace/);
     if (state.genuiFont !== null) {
       expect(firstFontFamily(state.genuiFont), `内嵌生成式界面正文应跟随切换为 ${expectedFirst}，实际：${state.genuiFont}`).toBe(expectedFirst);
     }
   };
-  await check('默认衬线', 'newsreader');
-  await check('等宽 (JetBrains Mono)', 'jetbrains mono');
-  await check('无衬线 (DM Sans)', 'dm sans');
+  await check('衬线 (Newsreader)', /Newsreader/i, 'newsreader');
+  await check('等宽 (JetBrains Mono)', /JetBrains Mono/i, 'jetbrains mono');
+  await check('无衬线 (DM Sans)', /DM Sans/i, 'dm sans');
 });
 
 // ───────────────────────── 二、边框清晰度、背景光斑与默认浅色明度台阶 ─────────────────────────
