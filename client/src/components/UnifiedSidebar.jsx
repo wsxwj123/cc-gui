@@ -56,6 +56,12 @@ const SidebarSearchBox = React.memo(function SidebarSearchBox({ value, onChange 
         placeholder="搜索工作区 / 会话 / 消息 (≥2 字符)..."
         value={value}
         onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          // 阻止中文 IME 组字态按 Escape 时触发原生 input[type="search"] 清空搜索词
+          if (e.key === 'Escape' && isImeReactKeydown(e)) {
+            e.preventDefault();
+          }
+        }}
         data-cgui="sidebar-search"
         className={`w-full bg-canvas border border-canvas-sunken rounded-lg pl-8 ${value ? 'pr-7' : 'pr-3'} py-1.5 text-xs text-ink placeholder-ink-ghost focus:outline-none focus:border-accent/40 font-body [&::-webkit-search-cancel-button]:hidden`}
       />

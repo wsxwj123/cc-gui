@@ -165,19 +165,20 @@ export function computeAtomicTopbarState({
   const tSys = Number.isFinite(text.sys) ? Math.max(0, text.sys) : 0;
   const iLeft = Number.isFinite(icon.left) ? Math.max(0, icon.left) : 0;
   const iSys = Number.isFinite(icon.sys) ? Math.max(0, icon.sys) : 0;
+  const hasLeft = tLeft > 0 || iLeft > 0;
 
   // 阶梯 0: 全图文所需宽度
   const needAllText = tLeft + tModel + tSys;
   // 阶梯 1: 仅 sys 退化所需宽度
   const needSysIcon = tLeft + tModel + iSys;
-  // 阶梯 2: sys + left 退化所需宽度
+  // 阶梯 2: sys + left 退化所需宽度（无 left 组时与阶梯 1 等价，直接由 sys 衔接 model）
   const needSysLeftIcon = iLeft + tModel + iSys;
 
   const sys = cur.sys ? availWidth < needAllText + h : availWidth < needAllText;
-  const left = sys
+  const left = hasLeft && sys
     ? (cur.left ? availWidth < needSysIcon + h : availWidth < needSysIcon)
     : false;
-  const model = left
+  const model = (hasLeft ? left : sys)
     ? (cur.model ? availWidth < needSysLeftIcon + h : availWidth < needSysLeftIcon)
     : false;
 
@@ -239,7 +240,20 @@ function measureHeaderLayoutMetrics(header, groupElSet) {
       continue;
     }
 
-    // 非组直系可见子节点：区分弹性拖动空白区与固定占位控件
+    // 非组直系可见子节点：区分单窗格融合会话槽、弹性拖动空白区与固定占位控件
+    if (typeof child.getAttribute === 'function' && child.getAttribute('data-testid') === 'topbar-session-slot') {
+      if (child.childElementCount > 0) {
+        // 为单窗格融合面包屑/徽章/动作簇预留合理占位预算（上限 320px，防止超长标题误触发宽屏提前退化，
+        // 同时确保 1024px 视口或大字号下右侧组先退化，不挤压裁切会话槽）
+        const slotBudget = Math.min(Math.ceil(Math.max(child.offsetWidth || 0, child.scrollWidth || 0)), 320);
+        if (slotBudget > 0) {
+          visibleChildCount += 1;
+          nonGroupWidth += slotBudget;
+        }
+      }
+      continue;
+    }
+
     const flexGrow = parseFloat(cs.flexGrow) || 0;
     const isDragSpacer = (typeof child.hasAttribute === 'function' && child.hasAttribute('data-tauri-drag-region') && flexGrow > 0)
       || (flexGrow > 0 && child.childElementCount === 0 && !(child.textContent || '').trim());
@@ -300,46 +314,55 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
 
   useLayoutEffect(() => {
     const header = headerRef?.current;
-    const leftEl = groupRefs?.left?.current;
+    const leftEl = groupRefs?.left?.current || null;
     const modelEl = groupRefs?.model?.current;
     const sysEl = groupRefs?.sys?.current;
-    if (!header || !leftEl || !modelEl || !sysEl) return undefined;
+    if (!header || !modelEl || !sysEl) return undefined;
 
+    const hasLeft = Boolean(leftEl);
     const els = { left: leftEl, model: modelEl, sys: sysEl };
-    const groupElSet = new Set([leftEl, modelEl, sysEl]);
+    const activeKeys = hasLeft ? ['left', 'model', 'sys'] : ['model', 'sys'];
+    const groupElSet = new Set(hasLeft ? [leftEl, modelEl, sysEl] : [modelEl, sysEl]);
     let measuring = false;
     let rafId = 0;
+
+    // 左侧工作区组卸载（如首页切单窗格会话态）时同步清除旧 left 退化状态，避免残留污染
+    if (!hasLeft && stateRef.current.left) {
+      const cleared = { ...stateRef.current, left: false };
+      stateRef.current = cleared;
+      setState(cleared);
+    }
 
     const measureAll = () => {
       measuring = true;
       const saved = {
-        left: leftEl.classList.contains('group-icon-only'),
+        left: hasLeft ? leftEl.classList.contains('group-icon-only') : false,
         model: modelEl.classList.contains('group-icon-only'),
         sys: sysEl.classList.contains('group-icon-only'),
       };
       const savedFlexShrink = {
-        left: leftEl.style.flexShrink,
+        left: hasLeft ? leftEl.style.flexShrink : '',
         model: modelEl.style.flexShrink,
         sys: sysEl.style.flexShrink,
       };
       // 测量未压缩自然宽时临时禁止收缩，避免在窄窗挂载时量出被压扁的宽度导致少退化溢出
-      for (const k of ['left', 'model', 'sys']) els[k].style.flexShrink = '0';
+      for (const k of activeKeys) els[k].style.flexShrink = '0';
       // 1) 图文态宽度
-      for (const k of ['left', 'model', 'sys']) els[k].classList.remove('group-icon-only');
+      for (const k of activeKeys) els[k].classList.remove('group-icon-only');
       const text = {
-        left: Math.ceil(leftEl.scrollWidth),
+        left: hasLeft ? Math.ceil(leftEl.scrollWidth) : 0,
         model: Math.ceil(modelEl.scrollWidth),
         sys: Math.ceil(sysEl.scrollWidth),
       };
       // 2) 纯图标态宽度
-      for (const k of ['left', 'model', 'sys']) els[k].classList.add('group-icon-only');
+      for (const k of activeKeys) els[k].classList.add('group-icon-only');
       const icon = {
-        left: Math.ceil(leftEl.scrollWidth),
+        left: hasLeft ? Math.ceil(leftEl.scrollWidth) : 0,
         model: Math.ceil(modelEl.scrollWidth),
         sys: Math.ceil(sysEl.scrollWidth),
       };
       // 3) 同帧恢复，不触发中间绘制
-      for (const k of ['left', 'model', 'sys']) {
+      for (const k of activeKeys) {
         els[k].classList.toggle('group-icon-only', saved[k]);
         els[k].style.flexShrink = savedFlexShrink[k];
       }
@@ -357,7 +380,9 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
         measureAll();
       } else {
         const curState = stateRef.current;
-        const canDegradeFurther = !(curState.left && curState.model && curState.sys);
+        const canDegradeFurther = hasLeft
+          ? !(curState.left && curState.model && curState.sys)
+          : !(curState.model && curState.sys);
         if (canDegradeFurther && header.scrollWidth > clientW + 1) {
           // 异步子元素（如 ModelSelector / TopbarHitRate / 字体加载）撑宽导致真实溢出时，
           // 仅刷新一次自然宽缓存并立刻触发更深一档退化，正常无溢出 resize 零重测。
@@ -384,12 +409,13 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
       if (availWidth <= 0) return;
 
       const cur = stateRef.current;
-      const next = computeAtomicTopbarState({
+      const rawNext = computeAtomicTopbarState({
         availWidth,
         widths: widthsRef.current,
         prevState: cur,
         hysteresis,
       });
+      const next = hasLeft ? rawNext : { ...rawNext, left: false };
 
       if (next.sys !== cur.sys || next.left !== cur.left || next.model !== cur.model) {
         stateRef.current = next;

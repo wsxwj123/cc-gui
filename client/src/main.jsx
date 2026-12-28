@@ -4,7 +4,7 @@ import ReactDOM from 'react-dom/client';
 import App from './App.jsx';
 import { watchBrandOptical } from './utils/brandMetrics.js';
 import { ErrorBoundary } from './components/ErrorBoundary.jsx';
-import { THEME_FAMILIES, resolveTheme, applyReadingFont, sanitizeThemeFamily } from './stores/sessionStore.js';
+import { THEME_FAMILIES, resolveTheme, applyReadingFont, sanitizeThemeFamily, sanitizeThemeTone } from './stores/sessionStore.js';
 import { DEFAULT_READING_FONT, sanitizeReadingFontId } from './utils/systemFonts.js';
 import { bootReplaySkin } from './utils/skins.js';
 import { installMediaBridge } from './utils/mediaBridge.js';
@@ -41,7 +41,7 @@ import './genui/genui-responsive.css';
     const m = THEME_FAMILIES.find((f) => f.light.id === preset || f.dark.id === preset);
     return m ? m.id : 'default';
   })();
-  const tone = localStorage.getItem('cgui-theme') || 'auto';
+  const tone = sanitizeThemeTone(localStorage.getItem('cgui-theme'));
 
   const mql = window.matchMedia('(prefers-color-scheme: dark)');
   const apply = () => {

@@ -635,6 +635,12 @@ export function sanitizeThemeFamily(raw) {
   return allThemeFamilies().some((f) => f.id === raw) ? raw : 'default';
 }
 
+const VALID_THEME_TONES = new Set(['auto', 'light', 'dark']);
+
+export function sanitizeThemeTone(raw) {
+  return typeof raw === 'string' && VALID_THEME_TONES.has(raw) ? raw : 'auto';
+}
+
 export function systemPrefersDark() {
   try { return window.matchMedia('(prefers-color-scheme: dark)').matches; }
   catch { return false; }
@@ -645,9 +651,10 @@ export function systemPrefersDark() {
 // palettes so the variant id itself must flip (CSS can't auto-switch them).
 export function resolveTheme(familyId, tone) {
   const safeId = sanitizeThemeFamily(familyId);
+  const safeTone = sanitizeThemeTone(tone);
   const fam = allThemeFamilies().find((f) => f.id === safeId) || THEME_FAMILIES[0];
-  const effDark = tone === 'auto' ? systemPrefersDark() : tone === 'dark';
-  return { dataTheme: tone, cguiTheme: (effDark ? fam.dark.id : fam.light.id) || '' };
+  const effDark = safeTone === 'auto' ? systemPrefersDark() : safeTone === 'dark';
+  return { dataTheme: safeTone, cguiTheme: (effDark ? fam.dark.id : fam.light.id) || '' };
 }
 
 // Initial family: explicit choice (validated), else derive from a legacy preset id, else default.
@@ -662,7 +669,7 @@ function initThemeFamily() {
   } catch { return 'default'; }
 }
 function initThemeTone() {
-  try { return localStorage.getItem('cgui-theme') || 'auto'; }
+  try { return sanitizeThemeTone(localStorage.getItem('cgui-theme')); }
   catch { return 'auto'; }
 }
 
@@ -3060,11 +3067,12 @@ export const useStore = create((set, get) => ({
   // separately by the OS-preference listener (needed by the default family).
   setTheme: (familyId, tone) => {
     const safeFamily = sanitizeThemeFamily(familyId);
-    const { dataTheme, cguiTheme } = resolveTheme(safeFamily, tone);
-    set({ themeFamily: safeFamily, themeTone: tone, cguiTheme });
+    const safeTone = sanitizeThemeTone(tone);
+    const { dataTheme, cguiTheme } = resolveTheme(safeFamily, safeTone);
+    set({ themeFamily: safeFamily, themeTone: safeTone, cguiTheme });
     try {
       localStorage.setItem('cgui-theme-family', safeFamily);
-      localStorage.setItem('cgui-theme', tone);
+      localStorage.setItem('cgui-theme', safeTone);
       localStorage.setItem('cgui-theme-preset', cguiTheme);
     } catch {}
     try {

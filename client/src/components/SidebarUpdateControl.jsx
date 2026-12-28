@@ -972,11 +972,19 @@ function UpdatePopoverPanel({
   const [restartBlockedReason, setRestartBlockedReason] = useState('');
   const [channelResetError, setChannelResetError] = useState('');
   const [retryingChannelReset, setRetryingChannelReset] = useState(false);
-  const inFlightResetPromiseRef = useRef(null);
+  const mountedRef = useRef(true);
+  const alignSeqRef = useRef(0);
   const raf1Ref = useRef(0);
   const raf2Ref = useRef(0);
   const highlightTimerRef = useRef(0);
   const highlightedElRef = useRef(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const guiInfo = useUpdateStore((s) => s.guiInfo);
   const guiCheckStatus = useUpdateStore((s) => s.guiCheckStatus);
@@ -1005,8 +1013,6 @@ function UpdatePopoverPanel({
   const loadCcVersion = useUpdateStore((s) => s.loadCcVersion);
   const checkCcUpdate = useUpdateStore((s) => s.checkCcUpdate);
   const loadCcInstalls = useUpdateStore((s) => s.loadCcInstalls);
-  const loadCcChannel = useUpdateStore((s) => s.loadCcChannel);
-  const pickCcChannel = useUpdateStore((s) => s.pickCcChannel);
   const switchCcActive = useUpdateStore((s) => s.switchCcActive);
   const activateManagedCli = useUpdateStore((s) => s.activateManagedCli);
   const uninstallManagedCli = useUpdateStore((s) => s.uninstallManagedCli);
@@ -1042,42 +1048,15 @@ function UpdatePopoverPanel({
     return { runningCount, pendingCount, total };
   }, [runningSessionIds, runningCwds, pendingPermissions]);
 
-  // r325b E.2: 存量显式更新渠道单飞自动复位（绝不静默吞错）
+  // r325b E.2: 存量显式更新渠道单飞自动复位（委托 updateStore 单飞，卸载后跳过过期 setState）
   const ensureAutoChannelAligned = useCallback(async ({ force = false, afterSwitch = false } = {}) => {
-    if (inFlightResetPromiseRef.current) {
-      return inFlightResetPromiseRef.current;
+    const seq = ++alignSeqRef.current;
+    const res = await useUpdateStore.getState().ensureCcAutoChannelAligned({ force, afterSwitch });
+    if (mountedRef.current && seq === alignSeqRef.current) {
+      setChannelResetError(res?.ok ? '' : (res?.error || '历史更新渠道恢复跟随失败，请先重试'));
     }
-    const run = (async () => {
-      let st = useUpdateStore.getState();
-      if (!st.ccChannelLoaded || force) {
-        await loadCcChannel();
-        st = useUpdateStore.getState();
-      }
-      if (st.ccChannelExplicit === null) {
-        setChannelResetError('');
-        return { ok: true };
-      }
-      const res = await pickCcChannel(null, { skipRefresh: true });
-      if (!res?.ok) {
-        const detail = res?.error || '未能重置旧更新渠道';
-        const msg = afterSwitch
-          ? `安装方式已切但旧渠道偏好解绑失败，请点重试后再检查/更新（${detail}）`
-          : `历史显式更新渠道自动恢复「跟随安装方式」失败（${detail}），请先重试后再检查或更新`;
-        setChannelResetError(msg);
-        return { ok: false, error: msg };
-      }
-      setChannelResetError('');
-      return { ok: true };
-    })();
-    inFlightResetPromiseRef.current = run;
-    try {
-      return await run;
-    } finally {
-      if (inFlightResetPromiseRef.current === run) {
-        inFlightResetPromiseRef.current = null;
-      }
-    }
-  }, [loadCcChannel, pickCcChannel]);
+    return res;
+  }, []);
 
   // 浮层打开时拉取最新 GUI/CLI 完整状态并检查存量显式渠道自动复位
   useEffect(() => {
@@ -1089,10 +1068,9 @@ function UpdatePopoverPanel({
     void reconcileCcUpdate();
     void loadOnboardingStatus({ autoOpen: false });
     void (async () => {
-      await loadCcChannel();
-      if (!alive) return;
-      if (useUpdateStore.getState().ccChannelExplicit !== null) {
-        await ensureAutoChannelAligned();
+      const aligned = await ensureAutoChannelAligned({ force: true });
+      if (alive && aligned?.ok && aligned.reset) {
+        await checkCcUpdate();
       }
     })();
     return () => { alive = false; };
@@ -1103,8 +1081,8 @@ function UpdatePopoverPanel({
     loadCcInstalls,
     reconcileCcUpdate,
     loadOnboardingStatus,
-    loadCcChannel,
     ensureAutoChannelAligned,
+    checkCcUpdate,
   ]);
 
   // 打开瞬间先同步将焦点移入浮层容器（消除第 0 帧焦点未到位竞态）；
@@ -1247,15 +1225,35 @@ function UpdatePopoverPanel({
     await startCcUpdate();
   };
 
+  const handleStartCcUpdateTerminal = async () => {
+    const aligned = await ensureAutoChannelAligned();
+    if (!aligned.ok) return;
+    await startCcUpdateTerminal();
+  };
+
+  const handleSwitchActive = async (targetPath) => {
+    await switchCcActive(targetPath);
+    const aligned = await ensureAutoChannelAligned({ afterSwitch: true });
+    if (aligned?.ok && aligned.reset) {
+      await checkCcUpdate();
+    }
+  };
+
+  const handleInstall = async (method) => {
+    const aligned = await ensureAutoChannelAligned();
+    if (!aligned.ok) return;
+    await installCc(method, ccInfo?.installed !== false);
+  };
+
   const handleRetryChannelReset = async () => {
     setRetryingChannelReset(true);
     try {
       const aligned = await ensureAutoChannelAligned({ force: true });
-      if (aligned.ok) {
+      if (aligned?.ok) {
         await checkCcUpdate();
       }
     } finally {
-      setRetryingChannelReset(false);
+      if (mountedRef.current) setRetryingChannelReset(false);
     }
   };
 
@@ -1266,21 +1264,31 @@ function UpdatePopoverPanel({
     useUpdateStore.setState((s) => ({ ccInstalls: fresh, ccBusy: s.ccRunning }));
     const list = fresh.filter((i) => i.method === m && !i.broken);
     if (list.find((i) => i.active)) {
-      await ensureAutoChannelAligned({ afterSwitch: true });
+      const aligned = await ensureAutoChannelAligned({ afterSwitch: true });
+      if (aligned?.ok && aligned.reset) {
+        await checkCcUpdate();
+      }
       return;
     }
     if (list.length > 0) {
       await switchCcActive(list[0].path);
-      await ensureAutoChannelAligned({ afterSwitch: true });
+      const aligned = await ensureAutoChannelAligned({ afterSwitch: true });
+      if (aligned?.ok && aligned.reset) {
+        await checkCcUpdate();
+      }
       return;
     }
+    const aligned = await ensureAutoChannelAligned();
+    if (!aligned?.ok) return;
     await installCc(m, ccInfo?.installed !== false);
-    await ensureAutoChannelAligned({ afterSwitch: true });
   };
 
   const handleActivateManaged = async () => {
     await activateManagedCli(true);
-    await ensureAutoChannelAligned({ afterSwitch: true });
+    const aligned = await ensureAutoChannelAligned({ afterSwitch: true });
+    if (aligned?.ok && aligned.reset) {
+      await checkCcUpdate();
+    }
   };
 
   const guiState = { ...(guiInfo || {}), status: guiCheckStatus, message: guiCheckError };
@@ -1354,9 +1362,9 @@ function UpdatePopoverPanel({
           onCheckCc={handleCheckCc}
           onStartCcUpdate={handleStartCcUpdate}
           doUpdateCancel={cancelCcUpdate}
-          doUpdateTerminal={startCcUpdateTerminal}
-          doInstall={installCc}
-          switchActive={switchCcActive}
+          doUpdateTerminal={handleStartCcUpdateTerminal}
+          doInstall={handleInstall}
+          switchActive={handleSwitchActive}
           pauseOverride={pauseCcOverride}
           clickMethod={clickMethod}
           onActivateManaged={handleActivateManaged}
@@ -1530,10 +1538,10 @@ export function SidebarUpdateControl({
     ],
   );
 
-  const closePopover = useCallback(() => {
+  const closePopover = useCallback((restoreFocus = false) => {
     setOpen(false);
     setFocusSection(null);
-    if (btnRef.current?.isConnected) {
+    if (restoreFocus && btnRef.current?.isConnected) {
       btnRef.current.focus();
     }
   }, []);
@@ -1607,7 +1615,7 @@ export function SidebarUpdateControl({
       return;
     }
     if (open) {
-      closePopover();
+      closePopover(false);
     } else {
       setFocusSection(null);
       setOpen(true);
@@ -1725,7 +1733,7 @@ export function SidebarUpdateControl({
         <AnchoredPopover
           anchorRef={btnRef}
           open={open}
-          onRequestClose={closePopover}
+          onRequestClose={(reason) => closePopover(reason === 'escape')}
           onVisible={handlePopoverVisible}
           drop={drop}
           align="left"
@@ -1736,7 +1744,7 @@ export function SidebarUpdateControl({
         >
           <UpdatePopoverPanel
             open={open}
-            onClose={closePopover}
+            onClose={() => closePopover(true)}
             updateNotice={updateNotice}
             appVersion={appVersion}
             focusSection={focusSection}

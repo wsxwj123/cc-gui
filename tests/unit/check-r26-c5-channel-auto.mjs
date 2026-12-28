@@ -75,21 +75,108 @@ try {
   }
 
   // ④前端哨兵(r325b):冗余「更新渠道」单选排已彻底移除,更新渠道自动跟随所选安装方式;
-  //   updateStore 仍保留 channel: ch(含 null)原样透传,且 SidebarUpdateControl 具备
-  //   存量显式渠道自动复位(ensureAutoChannelAligned)与复位失败显式报错/重试(严禁静默吞错)。
+  //   updateStore 保留 channel: ch(含 null)原样透传并提供单飞 ensureCcAutoChannelAligned,
+  //   SidebarUpdateControl 全路径（检查/一键更新/改用终端/切换/安装/托管激活）接入并展示错误横幅。
   const sp = readFileSync(new URL('../../client/src/components/SettingsPanel.jsx', import.meta.url), 'utf8');
   const uc = readFileSync(new URL('../../client/src/components/SidebarUpdateControl.jsx', import.meta.url), 'utf8');
-  const store = readFileSync(new URL('../../client/src/stores/updateStore.js', import.meta.url), 'utf8');
+  const storeSrc = readFileSync(new URL('../../client/src/stores/updateStore.js', import.meta.url), 'utf8');
   assert.doesNotMatch(sp, /跟随安装方式\(推荐\)/, 'C5(r325b): SettingsPanel 不得再包含冗余更新渠道单选排');
   assert.doesNotMatch(uc, /跟随安装方式\(推荐\)/, 'C5(r325b): SidebarUpdateControl 不得再包含冗余更新渠道单选排');
-  assert.match(store, /body: JSON\.stringify\(\{ channel: ch \}\)/, 'C5: pickCcChannel 原样透传(含 null)');
-  assert.match(store, /if \(!r \|\| \('ok' in r && !r\.ok\) \|\| d\?\.ok === false\)/, 'C5(r325b): pickCcChannel 非 2xx 必须显式返回失败不得静默吞错');
+  assert.match(storeSrc, /body: JSON\.stringify\(\{ channel: ch \}\)/, 'C5: pickCcChannel 原样透传(含 null)');
+  assert.match(storeSrc, /if \(!r \|\| \('ok' in r && !r\.ok\) \|\| d\?\.ok === false\)/, 'C5(r325b): pickCcChannel 非 2xx 必须显式返回失败不得静默吞错');
+  assert.match(storeSrc, /ensureCcAutoChannelAligned/, 'C5(r325b): updateStore 须提供单飞 ensureCcAutoChannelAligned');
+  assert.match(storeSrc, /_channelAlignFlight/, 'C5(r325b): 自动复位须单飞防重避免并发双发');
   assert.match(uc, /ensureAutoChannelAligned/, 'C5(r325b): 浮层须具备存量显式渠道自动复位辅助方法');
-  assert.match(uc, /inFlightResetPromiseRef/, 'C5(r325b): 自动复位须单飞防重避免并发双发');
-  assert.match(uc, /pickCcChannel\(null/, 'C5(r325b): 自动复位调用 pickCcChannel(null) 清除旧渠道偏好');
+  assert.match(uc, /handleStartCcUpdateTerminal/, 'C5(r325b): 改用终端路径须接入自动复位');
+  assert.match(uc, /handleSwitchActive/, 'C5(r325b): 明细列表/手动路径切换须接入自动复位');
+  assert.match(uc, /handleInstall/, 'C5(r325b): 未安装态安装按钮须接入自动复位');
   assert.match(uc, /cli-channel-reset-error/, 'C5(r325b): 复位失败须在 CLI 卡片顶部展示错误横幅');
   assert.match(uc, /cli-channel-reset-retry-btn/, 'C5(r325b): 复位失败须提供「重试恢复跟随」按钮');
   assert.match(uc, /重试恢复跟随/, 'C5(r325b): 重试按钮文案在位');
+
+  // ⑤动态单测：GET 500 阻断、PUT 500 阻断、force: true 不复用非 force 旧 Promise、恢复 200 成功复位
+  const { useUpdateStore, setUpdateStoreAdapters } = await import('../../client/src/stores/updateStore.js');
+  try {
+    // 5a: GET /api/claude-update-channel 返回 500 必须显式失败阻断，绝不静默放行
+    useUpdateStore.getState().resetForTests();
+    setUpdateStoreAdapters({
+      fetch: async () => ({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: 'get boom' }),
+      }),
+    });
+    const getFail = await useUpdateStore.getState().ensureCcAutoChannelAligned();
+    assert.equal(getFail.ok, false, 'C5-dyn: GET 500 必须返回 ok:false 阻断');
+    assert.equal(getFail.reset, false, 'C5-dyn: GET 500 时 reset 为 false');
+    assert.match(getFail.error || '', /500/, 'C5-dyn: GET 500 错误文案包含状态信息');
+    assert.equal(useUpdateStore.getState().ccChannelLoaded, false, 'C5-dyn: GET 500 不得将 ccChannelLoaded 误置为 true');
+
+    // 5b: GET 返回旧显式渠道 npm，PUT /api/claude-update-channel 返回 500 必须阻断并保留显式态
+    useUpdateStore.getState().resetForTests();
+    let putCalls = 0;
+    setUpdateStoreAdapters({
+      fetch: async (_url, init) => {
+        if (init?.method === 'PUT') {
+          putCalls += 1;
+          return {
+            ok: false,
+            status: 500,
+            json: async () => ({ ok: false, error: 'disk full' }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ channel: 'npm', explicit: 'npm' }),
+        };
+      },
+    });
+    const putFail = await useUpdateStore.getState().ensureCcAutoChannelAligned();
+    assert.equal(putCalls, 1, 'C5-dyn: 应尝试 PUT null 复位');
+    assert.equal(putFail.ok, false, 'C5-dyn: PUT 500 必须返回 ok:false 阻断');
+    assert.equal(putFail.reset, false, 'C5-dyn: PUT 500 时 reset 为 false');
+    assert.match(putFail.error || '', /disk full/, 'C5-dyn: PUT 500 透出服务端失败原因');
+    assert.equal(useUpdateStore.getState().ccChannelExplicit, 'npm', 'C5-dyn: PUT 500 后显式渠道保持 npm 以便重试');
+
+    // 5c: force: true 不复用旧非 force 在飞 Promise，且恢复 200 后成功清除并返回 reset: true
+    useUpdateStore.getState().resetForTests();
+    let releaseSlowGet;
+    let getCount = 0;
+    setUpdateStoreAdapters({
+      fetch: async (_url, init) => {
+        if (init?.method === 'PUT') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, channel: null }),
+          };
+        }
+        getCount += 1;
+        if (getCount === 1) {
+          await new Promise((r) => { releaseSlowGet = r; });
+          return { ok: false, status: 500, json: async () => ({}) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ channel: 'npm', explicit: 'npm' }),
+        };
+      },
+    });
+    const slowNonForce = useUpdateStore.getState().ensureCcAutoChannelAligned({ force: false });
+    const forced = useUpdateStore.getState().ensureCcAutoChannelAligned({ force: true });
+    assert.notEqual(forced, slowNonForce, 'C5-dyn: force:true 不得复用旧非 force 在飞 Promise');
+    const forcedRes = await forced;
+    assert.equal(forcedRes.ok, true, 'C5-dyn: force:true 应成功复位');
+    assert.equal(forcedRes.reset, true, 'C5-dyn: 存在旧显式渠道且成功清零应标记 reset:true');
+    assert.equal(useUpdateStore.getState().ccChannelExplicit, null, 'C5-dyn: 复位后 ccChannelExplicit 归 null');
+    releaseSlowGet();
+    await slowNonForce;
+  } finally {
+    setUpdateStoreAdapters(null);
+    useUpdateStore.getState().resetForTests();
+  }
 } finally {
   cleanupDirs(TMP_HOME);
 }

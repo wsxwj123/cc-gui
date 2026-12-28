@@ -305,6 +305,7 @@ import { rebuildWorkflowEntry } from './utils/workflowEntry.js';
 import { classifyStopTargets } from './utils/stopTargets.js';
 import { SCROLL_SAVED_AT_BOTTOM, advanceScrollTransaction, beginScrollTransaction, clampScrollTop, keyRequestsReading, parseSavedScroll, resizeScrollTop, scrollPersistAllowed, scrollValueToWrite, setIfChanged, shouldPauseAutoScroll, shouldShowReturnToBottom } from './utils/scroll.js';
 import { resolveSessionTitle, resolveLatestSessionTitle, resolveSubagentBreadcrumb, findLoadedSession, sessionRowTooltip } from './utils/sessionTitle.js';
+import { resolveOwnedAgent } from './utils/agentOwner.js';
 import { forkTitleFor, beginFork, endFork } from './utils/forkTitle.js';
 import { listboxKeyAction, listboxOpenIndex } from './utils/listboxKeyboard.js';
 import { createStreamCommit } from './utils/streamCommit.js';
@@ -5106,7 +5107,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const viewingAgentId = useStore((s) => s.viewingAgentByTab[tabIndex] || null);
   const viewingAgent = useStore((s) => {
     const id = s.viewingAgentByTab[tabIndex];
-    return id ? s.activeAgents[id] : null;
+    return id ? resolveOwnedAgent(s.activeAgents[id], selectedSession?.sessionId || null) : null;
   });
   const showAgentView = !!viewingAgentId && !!viewingAgent;
   // r325b C5: 独立打开的子代理会话面包屑（全部使用基元 selector 避免 React #185，实时追踪母会话重命名）
@@ -5135,9 +5136,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       return undefined;
     }
     const el = singleChatEl;
+    let lastW = 0;
     const syncPaneW = () => {
       const w = Math.round(el.clientWidth || 0);
-      if (w > 0) setPersistentLiveRule(RESIZE_SLOTS.SINGLE_CHAT_PANE_W, '--cgui-pane-w', `${w}px`);
+      if (w > 0 && w !== lastW) {
+        lastW = w;
+        setPersistentLiveRule(RESIZE_SLOTS.SINGLE_CHAT_PANE_W, '--cgui-pane-w', `${w}px`);
+      }
     };
     syncPaneW();
     let ro = null;
@@ -12758,15 +12763,65 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       ? <HomeState tabIndex={tabIndex} mobileChrome={mobileChrome} />
       : <EmptyState tabIndex={tabIndex} />;
   }
-  if (loading && tabIndex === 0) return (
-    <div className="flex-1 flex items-center justify-center bg-canvas">
-      <div className="flex gap-1.5">
-        {[0, 0.2, 0.4].map((d) => (
-          <div key={d} className="w-2 h-2 rounded-full bg-accent/40" style={{ animation: `breathe 1.4s ease-in-out infinite ${d}s` }} />
-        ))}
-      </div>
-    </div>
-  );
+  if (loading && tabIndex === 0) {
+    const loadingPortalActive = paneCount === 1 && !mobileChrome && !showAgentView && Boolean(topbarSlotEl);
+    const loadingParentPath = selectedSession?.projectPath || selectedProject?.path || '';
+    const loadingParentName = loadingParentPath ? formatPathShort(loadingParentPath) : '';
+    return (
+      <>
+        {loadingPortalActive && createPortal(
+          <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
+            <div data-testid="session-breadcrumb" className="min-w-0 flex items-center gap-1.5 overflow-hidden">
+              {isSubagentSession ? (
+                <>
+                  <button
+                    type="button"
+                    data-testid="breadcrumb-parent"
+                    onClick={returnToParentSession}
+                    className="cgui-breadcrumb-parent text-[0.8125rem] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-[160px] shrink min-w-0"
+                    title={`返回主会话：${subagentParentTitle}`}
+                  >
+                    {subagentParentTitle}
+                  </button>
+                  <span className="cgui-breadcrumb-sep text-[0.8125rem] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
+                </>
+              ) : loadingParentName ? (
+                <>
+                  <TopbarWorkspacePicker
+                    variant="breadcrumb"
+                    overrideLabel={loadingParentName}
+                    overrideTitle={formatPath(loadingParentPath)}
+                  />
+                  <span className="cgui-breadcrumb-sep text-[0.8125rem] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
+                </>
+              ) : null}
+              <div className="min-w-[64px] flex-1">
+                <EditableSessionTitle session={selectedSession} />
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="pane-close"
+              onClick={(e) => { e.stopPropagation(); closePaneGuarded(tabIndex); }}
+              title="关闭此窗格（不结束会话 / 不杀进程）"
+              aria-label="关闭此窗格"
+              className="w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 transition-colors text-ink-muted hover:text-ink cg-hover"
+            >
+              <X size={14} />
+            </button>
+          </div>,
+          topbarSlotEl,
+        )}
+        <div className="flex-1 flex items-center justify-center bg-canvas">
+          <div className="flex gap-1.5">
+            {[0, 0.2, 0.4].map((d) => (
+              <div key={d} className="w-2 h-2 rounded-full bg-accent/40" style={{ animation: `breathe 1.4s ease-in-out infinite ${d}s` }} />
+            ))}
+          </div>
+        </div>
+      </>
+    );
+  }
 
   // C1:流式缓冲(chatMessages)只在它归属当前查看的会话时才计入统计/渲染 —— liveVisible
   // 与 visibleChat 已上移到 currentTodos 之前(串扰窗口2,hook 区),这里直接使用。
@@ -16489,7 +16544,7 @@ const SHORTCUT_GROUPS = [
   ['界面', [
     ['Ctrl + Tab', '分屏时轮换聚焦窗格'],
     ['Cmd/Ctrl + 1 … 9', '打开/关闭对应面板(1 文件 2 审查 3 监控 4 Agent 5 用量 6 进程 7 工具 8 技能 9 指令)'],
-    ['Cmd/Ctrl + 0', '打开/关闭「通用」面板(顶栏「设置」内)'],
+    ['Cmd/Ctrl + 0', '打开/关闭「通用」设置面板（左侧底栏 / 收起态顶栏独立设置按钮）'],
     ['Cmd/Ctrl + /', '打开/关闭本速查'],
   ]],
 ];
@@ -17946,8 +18001,11 @@ export default function App() {
   const [singleHeaderSlotEl, setSingleHeaderSlotEl] = useState(null);
   const activeViewingAgentId = useStore((s) => s.viewingAgentByTab?.[s.activeTabIndex || 0] || null);
   const activeViewingAgent = useStore((s) => {
-    const id = s.viewingAgentByTab?.[s.activeTabIndex || 0];
-    return id ? s.activeAgents?.[id] : null;
+    const idx = s.activeTabIndex || 0;
+    const id = s.viewingAgentByTab?.[idx];
+    if (!id) return null;
+    const parentSid = (s.paneSessions?.[idx] || s.selectedSession)?.sessionId || null;
+    return resolveOwnedAgent(s.activeAgents?.[id], parentSid);
   });
   const showTopbarWorkspacePicker = paneCount > 1 || (!headerPane && !(activeViewingAgentId && activeViewingAgent));
 
@@ -18119,6 +18177,9 @@ export default function App() {
       selectedProject?.path,
       headerPane?.sessionId,
       headerPaneTitle,
+      showTopbarWorkspacePicker,
+      Boolean(singleHeaderSlotEl),
+      activeViewingAgentId,
       topbarProviderName,
       paneCount,
       sidebarCollapsed,

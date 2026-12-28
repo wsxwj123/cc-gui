@@ -248,11 +248,45 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   }, [active, markReading]);
 
   if (!agent) {
+    const fallbackPortalHeader = Boolean(useTopbarPortal && topbarSlotEl);
+    const fallbackParentLabel = (parentTitle || '母会话').slice(0, 80);
     return (
-      <div className="flex-1 flex flex-col items-center justify-center gap-3 text-ink-faint bg-canvas">
+      <div
+        data-cgui="subagent-view"
+        data-parent-session-id={parentSessionId || undefined}
+        data-tool-use-id={agentId || undefined}
+        className="flex-1 flex flex-col items-center justify-center gap-3 text-ink-faint bg-canvas"
+      >
+        {fallbackPortalHeader && createPortal(
+          <div className="flex items-center justify-between gap-2 min-w-0 flex-1 overflow-hidden">
+            <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+              <button
+                type="button"
+                data-testid="subagent-breadcrumb-parent"
+                onClick={onBack}
+                className="cgui-breadcrumb-parent text-[0.8125rem] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-[180px] shrink min-w-0"
+                title={`返回主会话：${fallbackParentLabel}`}
+              >
+                {fallbackParentLabel}
+              </button>
+              <span className="cgui-breadcrumb-sep text-[0.8125rem] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
+              <span className="text-[0.8125rem] font-body text-ink-faint truncate min-w-0">子代理数据不可用</span>
+            </div>
+            <button
+              type="button"
+              onClick={onBack}
+              className="w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover transition-colors"
+              title="返回母会话"
+              aria-label="返回母会话"
+            >
+              <X size={14} />
+            </button>
+          </div>,
+          topbarSlotEl,
+        )}
         <Bot size={28} className="opacity-40" />
         <div className="text-sm font-body">该子代理数据已不可用</div>
-        <button onClick={onBack} className="text-accent text-xs underline">返回母会话</button>
+        <button type="button" onClick={onBack} className="text-accent text-xs underline">返回母会话</button>
       </div>
     );
   }

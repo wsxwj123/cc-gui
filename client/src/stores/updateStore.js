@@ -90,6 +90,7 @@ let _ccStreamInFlight = false;
 let _ccStartPending = false;
 let _restartInFlight = false;
 let _reconcilePromise = null;
+let _channelAlignFlight = { promise: null, force: false };
 const reconnectRef = { current: 0 };
 let _installPollTimer = null;
 let _guiCheckSeq = 0;
@@ -621,6 +622,47 @@ export const useUpdateStore = create((set, get) => {
       }
     },
 
+    // r325b E.2: 存量显式更新渠道单飞自动复位（绝不静默吞 GET/PUT 错；force: true 不复用非 force 旧在飞 Promise）
+    ensureCcAutoChannelAligned: async ({ force = false, afterSwitch = false } = {}) => {
+      if (_channelAlignFlight.promise && (!force || _channelAlignFlight.force)) {
+        return _channelAlignFlight.promise;
+      }
+      const run = (async () => {
+        let st = get();
+        if (!st.ccChannelLoaded || force) {
+          const loaded = await get().loadCcChannel();
+          st = get();
+          if (!loaded?.ok || !st.ccChannelLoaded) {
+            const detail = loaded?.error || '未能读取更新渠道配置';
+            const msg = afterSwitch
+              ? `安装方式已切但未能确认旧渠道偏好状态，请点重试后再检查/更新（${detail}）`
+              : `无法读取历史更新渠道配置（${detail}），请先重试后再检查或更新`;
+            return { ok: false, reset: false, error: msg };
+          }
+        }
+        if (st.ccChannelExplicit === null) {
+          return { ok: true, reset: false };
+        }
+        const res = await get().pickCcChannel(null, { skipRefresh: true });
+        if (!res?.ok) {
+          const detail = res?.error || '未能重置旧更新渠道';
+          const msg = afterSwitch
+            ? `安装方式已切但旧渠道偏好解绑失败，请点重试后再检查/更新（${detail}）`
+            : `历史显式更新渠道自动恢复「跟随安装方式」失败（${detail}），请先重试后再检查或更新`;
+          return { ok: false, reset: false, error: msg };
+        }
+        return { ok: true, reset: true };
+      })();
+      _channelAlignFlight = { promise: run, force: Boolean(force) };
+      try {
+        return await run;
+      } finally {
+        if (_channelAlignFlight.promise === run) {
+          _channelAlignFlight = { promise: null, force: false };
+        }
+      }
+    },
+
     switchCcActive: async (path) => {
       set({ ccBusy: true });
       try {
@@ -818,6 +860,7 @@ export const useUpdateStore = create((set, get) => {
       _ccStartPending = false;
       _restartInFlight = false;
       _reconcilePromise = null;
+      _channelAlignFlight = { promise: null, force: false };
       _guiCheckSeq = 0;
       _ccCheckSeq = 0;
       _ccInstallsSeq = 0;

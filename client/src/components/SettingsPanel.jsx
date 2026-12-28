@@ -1342,17 +1342,20 @@ function ScreenshotHotkeyPicker() {
           </>
         )}
       </div>
-      {!inTauri && (
+      {!inTauri ? (
         <div className="text-[0.75rem] text-ink-muted font-body mt-1.5">
-          当前在浏览器中访问，全局截图热键需在桌面客户端内启用与修改。
+          需在桌面客户端内启用与修改。
         </div>
+      ) : (
+        <>
+          {err && <div className="text-[0.75rem] text-red-500 font-body mt-1.5">{err}</div>}
+          <div className="text-[0.75rem] text-ink-faint font-body mt-1.5 leading-snug">
+            按下热键触发截图（macOS 框选区域或点击窗口，Windows 抓取主屏），截图自动加入当前会话输入框，完成后 GUI 回到前台。
+            触发时不会抢占前台，避免盖住要截的目标窗口。修改后立即生效，无需重启。修改快捷键需按含 Cmd/Ctrl/Alt/Shift 的组合键，Esc 取消录制。
+            macOS 首次截图需在 系统设置 → 隐私与安全性 → 屏幕录制 勾选 cc-gui。
+          </div>
+        </>
       )}
-      {err && <div className="text-[0.75rem] text-red-500 font-body mt-1.5">{err}</div>}
-      <div className="text-[0.75rem] text-ink-faint font-body mt-1.5 leading-snug">
-        按下热键触发截图（macOS 框选区域或点击窗口，Windows 抓取主屏），截图自动加入当前会话输入框，完成后 GUI 回到前台。
-        触发时不会抢占前台，避免盖住要截的目标窗口。修改后立即生效，无需重启。修改快捷键需按含 Cmd/Ctrl/Alt/Shift 的组合键，Esc 取消录制。
-        macOS 首次截图需在 系统设置 → 隐私与安全性 → 屏幕录制 勾选 cc-gui。
-      </div>
     </div>
   );
 }

@@ -2126,13 +2126,21 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 [data-cgui="panel-dock"] button[data-cgui-dock-ctrl="1"]:hover {
   background: var(--cg-hover);
 }
-.cgui-session-header { container-type: inline-size; }
+[data-testid="pane-header"] { container-type: inline-size; }
 @container (max-width: 540px) {
-  .cgui-session-header .cgui-ctx-hit-prefix { display: none; }
+  [data-testid="pane-header"] .cgui-ctx-hit-prefix { display: none; }
 }
 @container (max-width: 420px) {
-  .cgui-session-header .cgui-breadcrumb-parent,
-  .cgui-session-header .cgui-breadcrumb-sep { display: none; }
+  [data-testid="pane-header"] .cgui-breadcrumb-parent,
+  [data-testid="pane-header"] .cgui-breadcrumb-sep { display: none; }
+}
+header[data-cgui="topbar"] { container-type: inline-size; container-name: cgui-topbar; }
+@container cgui-topbar (max-width: 860px) {
+  [data-testid="topbar-session-slot"] .cgui-ctx-hit-prefix { display: none; }
+}
+@container cgui-topbar (max-width: 720px) {
+  [data-testid="topbar-session-slot"] .cgui-breadcrumb-parent,
+  [data-testid="topbar-session-slot"] .cgui-breadcrumb-sep { display: none; }
 }
 
 /* r276: 面板拖拽期间暂停过渡动画与 iframe 指针事件，保障 120fps 零卡顿跟手 */
