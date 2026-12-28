@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from 'fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, renameSync, statSync } from 'fs';
 import { dirname, join, resolve } from 'path';
 import { homedir } from 'os';
 
@@ -11,7 +11,7 @@ import { homedir } from 'os';
 //   ③ rotateLogIfBig —— 启动时日志滚动(server.log 在 Rust 侧 spawn 前同口径滚动,
 //      因为 stderr 句柄由它持有,JS 侧改名打开中的文件在 Windows 上会失败)
 // r322 防护:为 crash.log 增加运行期 20 MiB 单文件硬上限、按目标路径分桶的滑窗限流,
-// 以及跨平台断管识别(isBrokenPipeError)与全局崩溃重入/限流/断流守卫(createCrashGuard)。
+// 以及跨平台断管识别(isBrokenPipeError)与全局崩溃重入/断流守卫(createCrashGuard)。
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024; // 5MB,超了启动时滚动成 .old(只留一代)
 const MAX_FIELD_CHARS = 2048; // message/stack 单字段截断 2KB
@@ -24,6 +24,9 @@ const MAX_CRASH_BUCKETS = 64; // 限流分桶上限,防长期运行内存泄漏
 
 const BROKEN_PIPE_CODES = new Set(['EPIPE', 'ERR_STREAM_DESTROYED', 'EOF']);
 const crashRateBuckets = new Map(); // normalizedPath -> { windowStart, count, warned }
+// 模块内最近一次 writeCrashLog 的同步结果状态(供 createCrashGuard 联动静音 stderr,不改外部返回签名)
+let lastCrashWriteStatus = 'ok'; // 'ok' | 'rate_limited' | 'capped' | 'io_error'
+let crashWriteSeq = 0;
 
 export function guiLogDir() {
   return join(homedir(), '.claude-gui');
@@ -37,7 +40,7 @@ function crashBucketKey(filePath) {
 
 function pruneCrashBuckets(now, targetMax) {
   for (const [k, b] of crashRateBuckets) {
-    if (now - b.windowStart >= CRASH_RATE_WINDOW_MS) {
+    if (now < b.windowStart || now - b.windowStart >= CRASH_RATE_WINDOW_MS) {
       crashRateBuckets.delete(k);
     }
   }
@@ -48,17 +51,34 @@ function pruneCrashBuckets(now, targetMax) {
   }
 }
 
-function formatCrashStack(err) {
+function safeToString(value, fallback = '[unserializable]') {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'symbol') {
+    try { return value.toString(); } catch { return '[Symbol]'; }
+  }
   try {
-    const raw = (err && typeof err === 'object' && err.stack) ? err.stack : err;
-    return String(raw).slice(0, MAX_FIELD_CHARS);
+    return String(value);
   } catch {
     try {
-      return JSON.stringify(err).slice(0, MAX_FIELD_CHARS);
+      const json = JSON.stringify(value);
+      if (typeof json === 'string') return json;
+    } catch {}
+    return fallback;
+  }
+}
+
+function formatCrashStack(err) {
+  let raw = err;
+  if (err && typeof err === 'object') {
+    try {
+      if (err.stack !== undefined && err.stack !== null && err.stack !== '') {
+        raw = err.stack;
+      }
     } catch {
-      return '[unserializable error]';
+      raw = err;
     }
   }
+  return safeToString(raw, '[unserializable error]').slice(0, MAX_FIELD_CHARS);
 }
 
 // 识别 stdio/管道断流错误(EPIPE / ERR_STREAM_DESTROYED / EOF,含 err.cause.code)。
@@ -96,87 +116,98 @@ export function appendJsonLine(filePath, obj) {
   } catch { return false; }
 }
 
-// 受单文件字节上限约束的同步 JSON 行追加:精确校验 UTF-8 字节数,绝不突破 maxBytes。
+// 受单文件字节上限与文件类型约束的同步 JSON 行追加:
+// 1) lstatSync 拒绝符号链(含悬空符号链)与非普通文件(如目录);
+// 2) 精确校验 UTF-8 字节数,绝不突破 maxBytes。
 function appendCrashLineBounded(filePath, obj, maxBytes = MAX_CRASH_LOG_BYTES) {
   try {
     let currentSize = 0;
     try {
-      currentSize = statSync(filePath).size;
+      const st = lstatSync(filePath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return { ok: false, status: 'io_error' };
+      }
+      currentSize = st.size;
     } catch (e) {
-      if (e?.code !== 'ENOENT') return false;
+      if (e?.code !== 'ENOENT') return { ok: false, status: 'io_error' };
     }
     const line = JSON.stringify(obj) + '\n';
     const lineBytes = Buffer.byteLength(line, 'utf8');
     if (currentSize >= maxBytes || currentSize + lineBytes > maxBytes) {
-      return false;
+      return { ok: false, status: 'capped' };
     }
     mkdirSync(dirname(filePath), { recursive: true });
     appendFileSync(filePath, line);
-    return true;
+    return { ok: true, status: 'ok' };
   } catch {
-    return false;
+    return { ok: false, status: 'io_error' };
   }
 }
 
 // server 全局崩溃落盘:uncaughtException / unhandledRejection 各一行 JSON
 // (时间戳/类型/stack 截 2KB)。dir 参数仅测试用,默认 ~/.claude-gui。
 // 受按路径分桶的滑窗限流(1000ms 内最多 20 条,首次超限落 1 条 crashLogRateLimited 摘要)
-// 与单文件 20 MiB 运行期硬上限双重约束。
+// 与单文件 20 MiB 运行期硬上限双重约束;任何异常内部吞掉并返回 false。
 export function writeCrashLog(type, err, dir = guiLogDir()) {
-  const filePath = join(dir, 'crash.log');
-  const key = crashBucketKey(filePath);
-  const now = Date.now();
+  crashWriteSeq += 1;
+  try {
+    const filePath = join(dir, 'crash.log');
+    const key = crashBucketKey(filePath);
+    const now = Date.now();
+    const safeType = safeToString(type, '[unserializable type]');
 
-  let bucket = crashRateBuckets.get(key);
-  if (!bucket) {
-    if (crashRateBuckets.size >= MAX_CRASH_BUCKETS) {
-      pruneCrashBuckets(now, MAX_CRASH_BUCKETS - 1);
+    let bucket = crashRateBuckets.get(key);
+    if (!bucket) {
+      if (crashRateBuckets.size >= MAX_CRASH_BUCKETS) {
+        pruneCrashBuckets(now, MAX_CRASH_BUCKETS - 1);
+      }
+      bucket = { windowStart: now, count: 0, warned: false };
+      crashRateBuckets.set(key, bucket);
+    } else if (now < bucket.windowStart || now - bucket.windowStart >= CRASH_RATE_WINDOW_MS) {
+      bucket.windowStart = now;
+      bucket.count = 0;
+      bucket.warned = false;
     }
-    bucket = { windowStart: now, count: 0, warned: false };
-    crashRateBuckets.set(key, bucket);
-  } else if (now - bucket.windowStart >= CRASH_RATE_WINDOW_MS) {
-    bucket.windowStart = now;
-    bucket.count = 0;
-    bucket.warned = false;
-  }
 
-  if (bucket.count >= CRASH_RATE_MAX_PER_WINDOW) {
-    if (!bucket.warned) {
-      bucket.warned = true;
-      appendCrashLineBounded(filePath, {
-        ts: now,
-        iso: new Date(now).toISOString(),
-        type: 'crashLogRateLimited',
-        stack: `crash.log rate limited: exceeded ${CRASH_RATE_MAX_PER_WINDOW} entries within ${CRASH_RATE_WINDOW_MS}ms; suppressing further entries in current window (trigger=${String(type)})`,
-      });
+    if (bucket.count >= CRASH_RATE_MAX_PER_WINDOW) {
+      if (!bucket.warned) {
+        bucket.warned = true;
+        appendCrashLineBounded(filePath, {
+          ts: now,
+          iso: new Date(now).toISOString(),
+          type: 'crashLogRateLimited',
+          stack: `crash.log rate limited: exceeded ${CRASH_RATE_MAX_PER_WINDOW} entries within ${CRASH_RATE_WINDOW_MS}ms; suppressing further entries in current window (trigger=${safeType})`,
+        });
+      }
+      lastCrashWriteStatus = 'rate_limited';
+      return false;
     }
+
+    bucket.count += 1;
+    const res = appendCrashLineBounded(filePath, {
+      ts: now,
+      iso: new Date(now).toISOString(),
+      type: safeType,
+      stack: formatCrashStack(err),
+    });
+    lastCrashWriteStatus = res.status;
+    return res.ok;
+  } catch {
+    lastCrashWriteStatus = 'io_error';
     return false;
   }
-
-  bucket.count += 1;
-  return appendCrashLineBounded(filePath, {
-    ts: now,
-    iso: new Date(now).toISOString(),
-    type: String(type),
-    stack: formatCrashStack(err),
-  });
 }
 
-// 全局崩溃守卫:合并 uncaughtException / unhandledRejection 的同步重入锁、入口滑窗限流、
-// safeStderr 断管保护与一次性幂等 stderr 断流止血逻辑。
+// 全局崩溃守卫:合并 uncaughtException / unhandledRejection 的同步重入锁、
+// 与 writeCrashLog 单一限流/上限源联动的 stderr 静音、以及仅源自 stderr 通道的幂等断流止血。
 export function createCrashGuard({
   writeCrash = writeCrashLog,
   safeStderr = (...args) => { console.error(...args); },
   onBrokenStderr = () => {},
-  maxPerWindow = CRASH_RATE_MAX_PER_WINDOW,
-  windowMs = CRASH_RATE_WINDOW_MS,
-  now = () => Date.now(),
 } = {}) {
   const activeKinds = new Set();
   let stderrBroken = false;
   let brokenStderrHandled = false;
-  let windowStart = 0;
-  let windowCount = 0;
 
   function triggerBrokenStderr(err, { skipCrashLog = false } = {}) {
     stderrBroken = true;
@@ -202,23 +233,13 @@ export function createCrashGuard({
     }
   }
 
-  function consumeWindow() {
-    const t = now();
-    if (windowStart === 0 || t - windowStart >= windowMs) {
-      windowStart = t;
-      windowCount = 0;
-    }
-    if (windowCount >= maxPerWindow) return false;
-    windowCount += 1;
-    return true;
-  }
-
   function handle(kind, err, writeFn) {
     if (activeKinds.has(kind)) return { handled: false, reason: 'reentrant' };
     activeKinds.add(kind);
     try {
-      const brokenPipe = isBrokenPipeError(err);
-      if (stderrBroken || (kind === 'uncaughtException' && brokenPipe)) {
+      // 仅当 stderr 已明确标记断流(源自 process.stderr 'error' 或 writeStderr 同步断管)时走止血分支;
+      // 非 stderr 来源的 EPIPE/EOF/ERR_STREAM_DESTROYED 按普通异常处理,严禁误杀正常后端。
+      if (stderrBroken) {
         if (!brokenStderrHandled) {
           try {
             if (writeFn) writeFn();
@@ -229,16 +250,30 @@ export function createCrashGuard({
         return { handled: true, brokenPipe: true };
       }
 
-      if (!consumeWindow()) {
-        return { handled: false, reason: 'rate_limited' };
+      const seqBefore = crashWriteSeq;
+      let wrote = true;
+      let writeThrew = false;
+      try {
+        const res = writeFn ? writeFn() : writeCrash(kind, err);
+        wrote = (res !== false);
+      } catch {
+        wrote = false;
+        writeThrew = true;
       }
 
-      try {
-        if (writeFn) writeFn();
-        else writeCrash(kind, err);
-      } catch {}
+      const usedBuiltinCrashLog = crashWriteSeq !== seqBefore;
+      if (!wrote && !writeThrew) {
+        if (usedBuiltinCrashLog) {
+          if (lastCrashWriteStatus === 'rate_limited' || lastCrashWriteStatus === 'capped') {
+            return { handled: false, reason: lastCrashWriteStatus };
+          }
+          // 纯底层 io_error(未限流且未超 20 MiB 上限):仍允许输出 stderr 保留低频可见性
+        } else {
+          return { handled: false, reason: 'suppressed' };
+        }
+      }
 
-      if (!stderrBroken && !brokenPipe) {
+      if (!stderrBroken) {
         writeStderr(`[${kind}]`, err);
       }
       return { handled: true, brokenPipe: false };

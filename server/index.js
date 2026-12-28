@@ -102,7 +102,6 @@ const crashGuard = createCrashGuard({
   safeStderr: (...args) => console.error(...args),
   onBrokenStderr: () => process.exit(1),
 });
-const safeStderrError = (...args) => crashGuard.writeStderr(...args);
 
 process.stdout?.on?.('error', (err) => {
   if (stdoutBroken || isBrokenPipeError(err)) {
@@ -984,7 +983,7 @@ wss.on('error', () => {});
 // 修复前这些错误靠 uncaughtException 处理记录,接住转发后不能变成静默。
 server.on('error', (err) => {
   writeCrashLog('serverError', err);
-  safeStderrError(`[server] error (${err?.code || 'unknown'}): ${err?.message || err}`);
+  console.error(`[server] error (${err?.code || 'unknown'}): ${err?.message || err}`);
 });
 
 // Track connected clients（clients/broadcast 抽到 ./broadcast.js,避免 route 反向 import 本文件成环）
@@ -1101,7 +1100,7 @@ rotateLogIfBig(join(homedir(), '.claude-gui', 'client.log'));
 // but keep serving the GUI — concurrently kills both processes on exit.
 // r29 取证:console.error 之外同步落一行 JSON 到 ~/.claude-gui/crash.log
 // (时间戳/类型/stack 截 2KB) —— 公开版 server 死了原来零记录。
-// r322:经 crashGuard 统一执行重入锁 + 滑窗限流 + EPIPE/stderr 断流止血;
+// r322:经 crashGuard 统一执行重入锁 + 与 writeCrashLog 联动的限流/上限静音 + stderr 断流止血;
 // 保留字面 writeCrashLog('uncaughtException'/'unhandledRejection', ...) 兼容 r29 哨兵。
 process.on('uncaughtException', (err) => {
   crashGuard.handle('uncaughtException', err, () => writeCrashLog('uncaughtException', err));
@@ -1145,14 +1144,14 @@ async function relisten(newHost) {
   } catch (e) {
     // 监听新地址失败(如端口在 close→listen 间隙被抢):回退旧地址,避免 server 既不听
     // 新也不听旧的死状态(webview 白屏 / 手机端断线无法自恢复)。
-    safeStderrError(`[network] relisten to ${newHost} failed: ${e.message} — reverting to ${oldHost}`);
+    console.error(`[network] relisten to ${newHost} failed: ${e.message} — reverting to ${oldHost}`);
     HOST = oldHost;
     lanMode = (oldHost === '0.0.0.0');
     // 回退也失败时两头都不监听、进程不能服务:与启动监听失败一致,打印提示后以退出码 1 退出,不残留。
     // 错误本身已由 server 上的取证监听记进 crash.log。
     await new Promise((resolve) => {
       const onFallbackErr = (err) => {
-        safeStderrError(`[network] relisten fallback to ${oldHost}:${PORT} failed (${err?.code || 'unknown'}): ${err?.message || err} — exiting`);
+        console.error(`[network] relisten fallback to ${oldHost}:${PORT} failed (${err?.code || 'unknown'}): ${err?.message || err} — exiting`);
         process.exit(1);
       };
       server.once('error', onFallbackErr);
@@ -1189,9 +1188,9 @@ async function relisten(newHost) {
 // 错误本身已由 server 上的取证监听记进 crash.log 与 stderr。
 const onStartupListenError = (err) => {
   if (err?.code === 'EADDRINUSE') {
-    safeStderrError(`\n[!] Port ${PORT} already in use. Run: npm run stop (then npm start)\n`);
+    console.error(`\n[!] Port ${PORT} already in use. Run: npm run stop (then npm start)\n`);
   } else {
-    safeStderrError(`[!] Failed to listen on ${HOST}:${PORT} (${err?.code || 'unknown'}): ${err?.message || err}`);
+    console.error(`[!] Failed to listen on ${HOST}:${PORT} (${err?.code || 'unknown'}): ${err?.message || err}`);
   }
   process.exit(1);
 };
