@@ -26,8 +26,13 @@ fn main() {
     // 配套 capabilities/app-hotkey.json 的 remote.urls 授权这两条命令。
     tauri_build::try_build(
         tauri_build::Attributes::new().app_manifest(
-            tauri_build::AppManifest::new()
-                .commands(&["set_screenshot_hotkey", "focus_main_window", "restart_app", "cu_grant_token"]),
+            tauri_build::AppManifest::new().commands(&[
+                "set_screenshot_hotkey",
+                "focus_main_window",
+                "restart_app",
+                "cu_grant_token",
+                "quit_app",
+            ]),
         ),
     )
     .expect("failed to run tauri-build");

@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { Settings, Save, RefreshCw, AlertCircle, AlertTriangle, Check, Plus, Trash2, Pencil, X, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, ExternalLink, Eye, EyeOff, Search, FolderOpen, LogOut, Shield } from './Icon.jsx';
 import { isTauri } from '../utils/pickDirectory.js';
+import { CLOSE_BEHAVIOR_OPTIONS, fetchCloseBehavior, getCloseBehaviorHint, isMacPlatform, saveCloseBehavior, invokeQuitApp } from '../utils/closeBehavior.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { desktopNotifyEnabled, NOTIFY_PREF_KEY } from '../utils/desktopNotify.js';
 import { useStore } from '../stores/sessionStore.js';
@@ -51,7 +52,7 @@ const SETTINGS_INDEX = [
   { id: 'gui-update', action: 'update-popover', title: 'GUI 版本与更新', keys: 'update 升级 版本 检查更新 下载 软件更新' },
   { id: 'cc-update', action: 'update-popover', title: 'Claude Code CLI 更新 / 切换', keys: 'cli claude npm 原生 安装 版本 路径 软件更新' },
   { id: 'set-display-name', tab: 'general', title: '称呼', keys: '称呼 名字 昵称 问候 首页 name greeting' },
-  { id: 'set-close-behavior', tab: 'general', title: '关闭窗口行为', keys: '关闭 最小化 退出 窗口' },
+  { id: 'set-close-behavior', tab: 'general', title: '关闭窗口行为', keys: '关闭 最小化 退出 窗口 托盘 tray 通知区 菜单栏' },
   { id: 'set-desktop-notify', tab: 'general', title: '桌面通知', keys: '通知 提醒 系统通知 notification 后台 等待' },
   { id: 'set-screenshot-hotkey', tab: 'general', title: '全局截图热键', keys: '截图 热键 快捷键 screenshot hotkey 屏幕录制' },
   { id: 'set-fda', tab: 'general', title: '完全磁盘访问 (FDA)', keys: 'fda 磁盘 授权 权限 macos' },
@@ -1138,34 +1139,130 @@ function CheckpointsTab() {
 // r325b: GUI/CLI 更新组件（NpmUpgradeHint / UpdateAvailable / UpdateChecker / CcUpdater）
 // 已全部收敛至左下角单入口毛玻璃浮层 SidebarUpdateControl.jsx，此处不再保留重复实现。
 
-// P1: 关闭行为 — 点窗口关闭按钮时 询问/最小化/退出。写 ~/.claude-gui/close-behavior.json,
-// Tauri Rust 在 CloseRequested 时读同一文件,保存即生效(无需重启)。仅桌面壳有意义,
-// 浏览器(6677 页)关标签页不受此控制,但选项保留显示无妨。
+// P1/r335b: 关闭行为 — 点窗口关闭按钮时 询问/最小化到托盘/完全退出。写 ~/.claude-gui/close-behavior.json,
+// Tauri Rust 在 CloseRequested 时读同一文件,保存即生效(无需重启)。带请求序号防乱序与失败回滚,
+// 桌面版额外提供带应用内二次确认的「完全退出应用」按钮。
 function CloseBehaviorPicker() {
   const [behavior, setBehavior] = useState('ask');
+  const [error, setError] = useState('');
+  const [quitBusy, setQuitBusy] = useState(false);
+  const reqSeqRef = useRef(0);
+  const committedSeqRef = useRef(0);
+  const committedRef = useRef('ask');
+  const mountedRef = useRef(true);
+  const desktop = isTauri();
+  const isMac = isMacPlatform();
+
   useEffect(() => {
-    fetch('/api/prefs/close-behavior').then((r) => r.json())
-      .then((d) => setBehavior(d.behavior || 'ask')).catch(() => {});
+    mountedRef.current = true;
+    const initSeq = reqSeqRef.current;
+    fetchCloseBehavior()
+      .then((next) => {
+        if (!mountedRef.current || reqSeqRef.current !== initSeq) return;
+        committedSeqRef.current = initSeq;
+        committedRef.current = next;
+        setBehavior(next);
+      })
+      .catch(() => {});
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
-  const save = (b) => {
-    setBehavior(b);
-    fetch('/api/prefs/close-behavior', {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ behavior: b }),
-    }).catch(() => {});
+
+  const save = async (next) => {
+    const seq = ++reqSeqRef.current;
+    try {
+      const saved = await saveCloseBehavior(next);
+      if (!mountedRef.current) return;
+      if (seq > committedSeqRef.current) {
+        committedSeqRef.current = seq;
+        committedRef.current = saved;
+      }
+      if (reqSeqRef.current === seq) {
+        setBehavior(saved);
+        setError('');
+      }
+    } catch (err) {
+      if (!mountedRef.current || reqSeqRef.current !== seq) return;
+      setBehavior(committedRef.current);
+      setError(err?.message || '保存关闭窗口行为失败，请重试');
+    }
   };
+
+  const handleQuitNow = async () => {
+    if (quitBusy) return;
+    setQuitBusy(true);
+    setError('');
+    const confirmed = await confirmDialog(
+      '确定要完全退出 CC-GUI 吗？\n退出会结束后台服务及其全部子进程。',
+      {
+        danger: true,
+        confirmText: '完全退出',
+        cancelText: '取消',
+        testId: 'close-behavior-quit-dialog',
+      },
+    );
+    if (!mountedRef.current) return;
+    if (!confirmed) {
+      setQuitBusy(false);
+      return;
+    }
+    try {
+      await invokeQuitApp({ isTauriImpl: isTauri });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setQuitBusy(false);
+      setError(err?.message || '退出应用失败，请通过系统托盘菜单退出');
+    }
+  };
+
   return (
     <div className="rounded-lg border border-canvas-deep bg-canvas-warm/40 p-3">
-      <div className="text-[0.8125rem] font-medium text-ink font-body mb-1.5 flex items-center gap-1.5">关闭窗口时(桌面版)<EffectBadge level="immediate" /></div>
-      <div className="flex items-center gap-2">
-        {[['ask', '每次询问'], ['minimize', '最小化'], ['quit', '完全退出']].map(([v, label]) => (
-          <button key={v} onClick={() => save(v)}
-            className={`px-2.5 py-1 text-[0.75rem] rounded-md font-body transition-colors ${behavior === v ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}>
+      <div className="text-[0.8125rem] font-medium text-ink font-body mb-1.5 flex items-center justify-between gap-2">
+        <span className="flex items-center gap-1.5">
+          关闭窗口时(桌面版)
+          <EffectBadge level="immediate" />
+        </span>
+        {desktop && (
+          <button
+            type="button"
+            data-testid="close-behavior-quit-now"
+            disabled={quitBusy}
+            onClick={handleQuitNow}
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-[0.75rem] rounded-md font-body border border-error/40 text-error hover:bg-error/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            完全退出应用
+          </button>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {CLOSE_BEHAVIOR_OPTIONS.map(([v, label]) => (
+          <button
+            key={v}
+            type="button"
+            data-testid={`close-behavior-option-${v}`}
+            aria-pressed={behavior === v}
+            onClick={() => save(v)}
+            className={`px-2.5 py-1 text-[0.75rem] rounded-md font-body transition-colors ${behavior === v ? 'bg-accent text-on-accent' : 'bg-canvas-warm text-ink-muted hover:text-ink border border-canvas-deep'}`}
+          >
             {label}
           </button>
         ))}
       </div>
-      <div className="text-[0.75rem] text-ink-faint font-body mt-1.5">完全退出会结束后台服务(6677)及其全部子进程;最小化保持后台运行</div>
+      <div className="text-[0.75rem] text-ink-faint font-body mt-1.5 leading-relaxed">
+        {getCloseBehaviorHint(isMac)}
+      </div>
+      {error && (
+        <div
+          data-testid="close-behavior-error"
+          role="alert"
+          className="mt-2 flex items-center gap-1.5 text-[0.75rem] text-error font-body"
+        >
+          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
     </div>
   );
 }

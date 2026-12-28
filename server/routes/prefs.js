@@ -14,6 +14,7 @@ import {
 import { applySessionSyncPut, normalizeSessionSync, SYNC_KINDS } from '../session-sync.js';
 import { ensureBackup } from '../utils/guarded-json.js';
 import { parsePrefsJson, readDisableResponseCompressionSync } from '../utils/prefs-json.js';
+import { atomicWriteJson } from '../utils/atomic-json.js';
 
 // Server-side preferences that must be SHARED across devices (phone + Mac).
 // Today this is just the hidden-projects list: it used to live in each
@@ -603,29 +604,61 @@ router.put('/prefs/stall-timeout', async (req, res) => {
   res.json({ ok: true, value });
 });
 
-// P1: 关闭行为(ask|minimize|quit)。独立文件 ~/.claude-gui/close-behavior.json —
+// P1/r335b: 关闭行为(ask|minimize|quit)。独立文件 ~/.claude-gui/close-behavior.json —
 // Tauri Rust 侧在 CloseRequested 时直接读同一文件,不经 server。
+// 读端剥 UTF-8 BOM + 验纯对象/枚举;写端经串行队列 + atomicWriteJson(自动建父目录 + 原子替换)。
 const CLOSE_BEHAVIOR_PATH = join(homedir(), '.claude-gui', 'close-behavior.json');
+const VALID_CLOSE_BEHAVIORS = new Set(['ask', 'minimize', 'quit']);
+let _closeBehaviorQueue = Promise.resolve();
+function withCloseBehaviorQueue(task) {
+  const next = _closeBehaviorQueue.then(task, task);
+  _closeBehaviorQueue = next.catch(() => {});
+  return next;
+}
+function parseCloseBehaviorText(raw) {
+  if (typeof raw !== 'string') return 'ask';
+  const trimmed = raw.replace(/^\uFEFF/, '').trim();
+  if (!trimmed) return 'ask';
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'ask';
+    return typeof parsed.behavior === 'string' && VALID_CLOSE_BEHAVIORS.has(parsed.behavior)
+      ? parsed.behavior
+      : 'ask';
+  } catch {
+    return 'ask';
+  }
+}
+function setNoStoreHeaders(res) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+}
 // (已删)/prefs/auto-compact-pct:「压缩触发百分比」与设置页的「自动压缩窗口」是同一件事的
 // 两个入口,且 CLI 的 autoCompactWindow 本就是【窗口】、由 CLI 自己扣固定预留得到触发线,
 // GUI 再乘一遍百分比等于折上折。已合并为单一入口,联动逻辑见 chat.js resolveCompactWindowSettings。
 
 router.get('/prefs/close-behavior', async (_req, res) => {
+  setNoStoreHeaders(res);
   try {
-    const d = JSON.parse(await readFile(CLOSE_BEHAVIOR_PATH, 'utf-8'));
-    res.json({ behavior: ['ask', 'minimize', 'quit'].includes(d.behavior) ? d.behavior : 'ask' });
-  } catch { res.json({ behavior: 'ask' }); }
+    const raw = await readFile(CLOSE_BEHAVIOR_PATH, 'utf-8');
+    res.json({ behavior: parseCloseBehaviorText(raw) });
+  } catch {
+    res.json({ behavior: 'ask' });
+  }
 });
 router.put('/prefs/close-behavior', async (req, res) => {
-  const { behavior } = req.body || {};
-  if (!['ask', 'minimize', 'quit'].includes(behavior)) {
+  setNoStoreHeaders(res);
+  const body = req.body;
+  const behavior = (body && typeof body === 'object' && !Array.isArray(body)) ? body.behavior : undefined;
+  if (typeof behavior !== 'string' || !VALID_CLOSE_BEHAVIORS.has(behavior)) {
     return res.status(400).json({ error: 'behavior 必须是 ask/minimize/quit' });
   }
   try {
-    await mkdir(join(homedir(), '.claude-gui'), { recursive: true });
-    await writeFile(CLOSE_BEHAVIOR_PATH, JSON.stringify({ behavior }, null, 2));
+    await withCloseBehaviorQueue(() => atomicWriteJson(CLOSE_BEHAVIOR_PATH, { behavior }));
     res.json({ ok: true, behavior });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    res.status(500).json({ error: e?.message || '保存关闭窗口行为失败' });
+  }
 });
 
 // F1: 全局截图热键配置。独立文件 ~/.claude-gui/hotkey.json {"enabled":bool,"accelerator":str} —

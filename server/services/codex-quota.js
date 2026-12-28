@@ -22,6 +22,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { stripShellRuntimeEnv } from '../utils/child-env.js';
 
 export const CODEX_TIMEOUT_MS = 15_000;
 const APP_BIN = '/Applications/ChatGPT.app/Contents/Resources/codex';
@@ -58,7 +59,11 @@ export function readCodexRateLimits(bin, { timeoutMs = CODEX_TIMEOUT_MS } = {}) 
     try {
       // stdio 三条都显式给:继承会被 Tauri 的"无 console"环境拖死(项目既有教训);
       // stderr 直接丢 —— 它是 codex 自己的日志,没必要读,更没必要落盘。
-      child = spawn(bin, ['app-server'], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+      child = spawn(bin, ['app-server'], {
+        stdio: ['pipe', 'pipe', 'ignore'],
+        windowsHide: true,
+        env: stripShellRuntimeEnv(process.env),
+      });
     } catch { resolve({ ok: false, code: 'failed' }); return; }
 
     let settled = false;

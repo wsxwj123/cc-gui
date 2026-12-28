@@ -107,7 +107,16 @@ import { isConfigGuardError, sendConfigGuardError } from './utils/guarded-json.j
 import { readdir } from 'fs/promises';
 import { homedir, networkInterfaces } from 'os';
 import { stripInheritedProviderEnv, computeProviderFingerprint } from './utils/provider-env.js';
+import { computeInstanceFingerprint } from './utils/child-env.js';
 import { SERVER_EPOCH } from './utils/server-epoch.js';
+
+// r335b: 启动顶层一次性缓存桌面壳托管标识与安装副本单向指纹,
+// 供 GET /api/health 只读返回,让 Tauri 壳启动复用与退出前二次复核精确判定归属。
+const MANAGED_BY_SHELL = process.env.CGUI_TAURI === '1';
+const INSTANCE_FINGERPRINT = computeInstanceFingerprint(fileURLToPath(import.meta.url), {
+  platform: process.platform,
+  resolveRealpath: true,
+});
 
 // 宿主 env 隔离(必须是模块体的第一条语句):Claude Desktop / 一个 claude 会话起的 server
 // 会继承宿主的 ANTHROPIC_BASE_URL/_MODEL/_TOKEN。settings.json 切到官方后这些键在
@@ -538,7 +547,17 @@ const APP_VERSION = (() => {
 app.get('/api/health', (req, res) => {
   // serverEpoch:本次服务实例的标识(进程启动时生成一次,重启必变)。R13 的 turn 幂等域
   // 以它为服务身份 —— 客户端拿旧实例的 epoch 重发会得到 409 TURN_SERVER_CHANGED。
-  res.json({ ok: true, app: 'claude-gui', port: PORT, version: APP_VERSION, localBuild: IS_LOCAL_BUILD, serverEpoch: SERVER_EPOCH });
+  // r335b: 增量返回只读非敏感字段 managedByShell 与 16 位十六进制 instanceFingerprint。
+  res.json({
+    ok: true,
+    app: 'claude-gui',
+    port: PORT,
+    version: APP_VERSION,
+    localBuild: IS_LOCAL_BUILD,
+    serverEpoch: SERVER_EPOCH,
+    managedByShell: MANAGED_BY_SHELL,
+    instanceFingerprint: INSTANCE_FINGERPRINT,
+  });
 });
 // r327: 受保护的 9 个本机专属端点对非本机来源优先返回 403 LOCAL_ONLY（早于密码鉴权，双轨 OR 匹配且零二次解码）。
 app.use((req, res, next) => {
