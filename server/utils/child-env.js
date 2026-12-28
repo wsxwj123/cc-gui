@@ -81,6 +81,12 @@ export function computeInstanceFingerprint(rawPath, { platform = process.platfor
 // 整套宿主变量并透传给子 CLI —— 子进程自认嵌套在宿主里,启动即挂死(/context 全部
 // 30s 超时的根因;dev server 同代码因 env 干净而正常,A/B 实锤)。这些变量只属于
 // 宿主会话,GUI 的任何子 CLI 都不该见到。
+/**
+ * 原地修改入参 `env` 并返回该对象：剥离宿主 Claude Code 会话变量及桌面壳内部变量（大小写不敏感）。
+ * 注意：会直接 `delete env[k]`，调用方须先传入浅拷贝对象（生产主入口 `cleanChildEnv` 已先做浅拷贝）。
+ * @param {Record<string, string | undefined>} env
+ * @returns {Record<string, string | undefined>}
+ */
 export function stripHostClaudeEnv(env) {
   for (const k of Object.keys(env)) {
     if (/^CLAUDE_CODE_/i.test(k) || /^CLAUDE_AGENT_/i.test(k) || SHELL_RUNTIME_ENV_KEYS_LOWER.has(k.toLowerCase())) {

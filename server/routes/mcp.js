@@ -425,7 +425,7 @@ async function runClaude(args, {
   // Windows 的 .cmd/.bat 不是真正可执行文件,claudeCommand 已包好 cmd.exe /c。
   const { file, args: fullArgs, opts: execOpts } = claudeCommand(await withProbeSettings(args));
   const isWin = process.platform === 'win32';
-  const childEnv = env ? stripShellRuntimeEnv(env) : { ...stripShellRuntimeEnv(process.env), ...(extraEnv || {}) };
+  const childEnv = stripShellRuntimeEnv(env ? env : { ...process.env, ...(extraEnv || {}) });
   if (stripClaudeCode) delete childEnv.CLAUDECODE;
   // Windows:直接子进程是 cmd.exe,execFile 内建超时只 TerminateProcess 掉 cmd.exe,真正的
   // claude(mcp login 时内含 OAuth 回调 HTTP server)成孤儿占死端口 → 重试登录一直失败。
@@ -2184,7 +2184,7 @@ export async function marketplaceProxyEnv(
   baseEnv = process.env,
   probe = probePluginProxy,
 ) {
-  const env = { ...baseEnv };
+  const env = stripShellRuntimeEnv(baseEnv);
   for (const key of Object.keys(env)) {
     if (!PLUGIN_PROXY_KEY_NAMES_LOWER.has(key.toLowerCase())) continue;
     const inherited = env[key];

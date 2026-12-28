@@ -218,7 +218,9 @@ try {
       assert.ok(new RegExp(`'${k}'`).test(helper), `r34-⑦: 判死后必须从子进程 env 删掉 ${k}`);
     }
     assert.ok(/delete env\[k\]/.test(helper), 'r34-⑦: 真的 delete,不是只跳过注入');
-    const envBlock = src.slice(src.indexOf('let env = { ...process.env };'), src.indexOf('updateTask.cmd = cmd;'));
+    const envStart = src.indexOf('let env = stripShellRuntimeEnv(process.env);');
+    assert.ok(envStart > 0, 'r34-⑦: 找得到更新子进程 env 构造段（r335b 起经 stripShellRuntimeEnv 构造）');
+    const envBlock = src.slice(envStart, src.indexOf('updateTask.cmd = cmd;'));
     assert.ok(/else if \(deadProxy\)/.test(envBlock), 'r34-⑦: 判死要有独立分支处理 env');
     assert.ok(/env = withoutProxyEnv\(env\)/.test(envBlock), 'r34-⑦: 判死分支换成删净的副本');
 

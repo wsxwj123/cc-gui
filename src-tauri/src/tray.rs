@@ -429,7 +429,7 @@ fn is_valid_json_object_bytes(bytes: &[u8]) -> bool {
 }
 
 /// 启动阶段初始几何快照：主窗若处于普通可见态，直接走 `save_window_state_and_snapshot`
-/// 捕获经 `sanitize_restored_window` 校正后的合法几何；仅非普通可见态（如恢复进入最大化/全屏）时
+/// 捕获经 `sanitize_restored_window` 校正后的合法几何；仅非普通可见态（如恢复进入全屏/最小化/隐藏）时
 /// 回退预加载盘上既有合法旧字节。
 pub fn preload_or_capture_initial_window_state_snapshot(app: &tauri::AppHandle) {
     if app

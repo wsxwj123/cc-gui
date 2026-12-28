@@ -1152,7 +1152,7 @@ router.post('/claude-update/stream', async (req, res) => {
     updateTask.listeners.clear();
     return;
   }
-  let env = { ...process.env };
+  let env = stripShellRuntimeEnv(process.env);
   if (proxyUrl) { env.HTTP_PROXY = env.HTTPS_PROXY = env.http_proxy = env.https_proxy = proxyUrl; }
   else if (deadProxy) {
     // r34-③修:【判死必须删 env】。detectLocalProxy 的第一分支读的就是 server 自己的

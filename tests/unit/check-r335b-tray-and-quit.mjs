@@ -227,21 +227,38 @@ await check('terminal.js / mcp.js / remote-control.js / version-check.js / cli-i
 
   assert.match(mcpSrc, /import\s*\{[^}]*stripShellRuntimeEnv[^}]*\}\s*from\s*'\.\.\/utils\/child-env\.js'/);
   const probeBody = mcpSrc.slice(mcpSrc.indexOf('async function probeStdioStderr('), mcpSrc.indexOf('async function withProbeSettings('));
+  const runClaudeBody = mcpSrc.slice(mcpSrc.indexOf('async function runClaude('), mcpSrc.indexOf('function badRequestError('));
   const listBody = mcpSrc.slice(mcpSrc.indexOf('export async function listToolsFromCfg('), mcpSrc.indexOf('function parseCommandLine('));
+  const mktStart = mcpSrc.indexOf('export async function marketplaceProxyEnv(');
+  const mktBody = mcpSrc.slice(mktStart, mcpSrc.indexOf('return env;', mktStart) + 12);
   assert.match(probeBody, /stripShellRuntimeEnv\(process\.env\)/, 'probeStdioStderr 须剥离壳环境变量');
+  assert.match(runClaudeBody, /stripShellRuntimeEnv\(/, 'runClaude 须经 stripShellRuntimeEnv 过滤');
   assert.match(listBody, /stripShellRuntimeEnv\(process\.env\)/, 'listToolsFromCfg 须剥离壳环境变量');
+  assert.match(mktBody, /const\s+env\s*=\s*stripShellRuntimeEnv\(baseEnv\)/, 'marketplaceProxyEnv 须基于 stripShellRuntimeEnv(baseEnv)');
   assert.doesNotMatch(probeBody, /\.\.\.process\.env\b/);
   assert.doesNotMatch(listBody, /\.\.\.process\.env\b/);
+  assert.doesNotMatch(mktBody, /const\s+env\s*=\s*\{\s*\.\.\.baseEnv\s*\}/);
+
+  // codex-quota.js: spawn app-server 须显式传入 stripShellRuntimeEnv(process.env)
+  const codexSrc = readText('server/services/codex-quota.js');
+  assert.match(codexSrc, /import\s*\{[^}]*stripShellRuntimeEnv[^}]*\}\s*from\s*'\.\.\/utils\/child-env\.js'/);
+  assert.match(codexSrc, /env:\s*stripShellRuntimeEnv\(process\.env\)/);
 
   // remote-control.js: rcEnv 须经 stripShellRuntimeEnv(process.env) 构造
   assert.match(rcSrc, /import\s*\{[^}]*stripShellRuntimeEnv[^}]*\}\s*from\s*'\.\.\/utils\/child-env\.js'/);
   assert.match(rcSrc, /const\s+rcEnv\s*=\s*stripShellRuntimeEnv\(process\.env\)/);
   assert.doesNotMatch(rcSrc, /const\s+rcEnv\s*=\s*\{\s*\.\.\.process\.env\s*\}/);
 
-  // version-check.js: withoutProxyEnv 须基于 stripShellRuntimeEnv(baseEnv) 收口（同时覆盖 launchInTerminal 与 cli-installer）
+  // version-check.js: withoutProxyEnv 须基于 stripShellRuntimeEnv(baseEnv) 收口，
+  // 且 POST /api/claude-update/stream 的主路径 env 须经 stripShellRuntimeEnv(process.env) 构造
   assert.match(vcSrc, /import\s*\{[^}]*stripShellRuntimeEnv[^}]*\}\s*from\s*'\.\.\/utils\/child-env\.js'/);
   const wpBody = vcSrc.slice(vcSrc.indexOf('export function withoutProxyEnv('), vcSrc.indexOf('function launchInTerminal('));
   assert.match(wpBody, /const\s+env\s*=\s*stripShellRuntimeEnv\(baseEnv\)/);
+  const streamStart = vcSrc.indexOf("router.post('/claude-update/stream'");
+  assert.ok(streamStart > 0, 'version-check.js 须包含 /claude-update/stream 路由');
+  const streamBody = vcSrc.slice(streamStart, vcSrc.indexOf('updateTask.cmd = cmd;', streamStart));
+  assert.match(streamBody, /let\s+env\s*=\s*stripShellRuntimeEnv\(process\.env\)/, '/claude-update/stream 须走 stripShellRuntimeEnv(process.env)');
+  assert.doesNotMatch(streamBody, /let\s+env\s*=\s*\{\s*\.\.\.process\.env\s*\}/, '/claude-update/stream 不得再裸拷 process.env');
 
   // cli-installer.js: spawnOfficialLoginTerminal 须走 withoutProxyEnv()（自动获得壳变量剥离）
   const loginBody = ciSrc.slice(ciSrc.indexOf('function spawnOfficialLoginTerminal('), ciSrc.indexOf("router.post('/onboarding/launch-official-login'"));
