@@ -431,7 +431,8 @@ test('T20 [§3.3, S16-①] 文字划选出 +（抑制容器点击）、滚动夹
   expect(await inlinePopover(page).isVisible().catch(() => false), '划选后须抑制后续容器点击，未点 + 不得直接弹窗').toBe(false);
 
   const selPlus = frame.getByRole('button', { name: /^\+|添加评论|评论/ }).first()
-    .or(panel.getByRole('button', { name: /^\+|添加评论/ }).first());
+    .or(panel.getByRole('button', { name: /^\+|添加评论/ }).first())
+    .first();
   await expect(selPlus, '划选文本后须浮出 + 按钮').toBeVisible({ timeout: 6_000 });
   await selPlus.click();
 
@@ -533,7 +534,12 @@ test('T21 [§3.3, S16-②③] 退出标注恢复原生点击、#N 就地编辑/�
   const p21 = await hoverAndOpenComment(page, panel, frame, '#bulk-item-22');
   await inlinePopoverTextarea(page).fill('超出上限的第21条');
   await p21.getByRole('button', { name: /加入评论单/ }).first().click();
-  await expect(panel.or(p21)).toContainText(/上限|最多\s*20|已满/i, { timeout: 6_000 });
+  const limitRe = /上限|最多\s*20|已满/i;
+  await expect(
+    panel.filter({ hasText: limitRe })
+      .or(p21.filter({ hasText: limitRe }))
+      .first(),
+  ).toBeVisible({ timeout: 6_000 });
   // 单条「直接填入输入框」仍可用
   await p21.getByRole('button', { name: /直接填入输入框/ }).first().click();
   await expect(chatTextarea(page)).toHaveValue(/超出上限的第21条/);
@@ -662,7 +668,8 @@ test('T23 [§3.3, S12] 属性白名单、中英文表单/划选脱敏、200 字�
   await selectTextRangeInFrame(frame, '#sensitive-hint-text');
   await page.waitForTimeout(150);
   const selPlus = frame.getByRole('button', { name: /^\+|添加评论|评论/ }).first()
-    .or(panel.getByRole('button', { name: /^\+|添加评论/ }).first());
+    .or(panel.getByRole('button', { name: /^\+|添加评论/ }).first())
+    .first();
   await expect(selPlus).toBeVisible({ timeout: 6_000 });
   await selPlus.click();
   await inlinePopoverTextarea(page).fill('核查划选脱敏');
@@ -804,10 +811,12 @@ test('T25 [§3.1, §3.3, S15] 切面板保活、被外部替换失效重连提�
   await expect(panel, '只读子代理拦截后须完整保留评论单').toContainText('切面板保活验证评论');
 
   // 退出子代理只读视图回到主会话
-  const backMainBtn = page.getByRole('button', { name: /返回主会话|返回对话|关闭详情|返回/ }).first();
-  if (await backMainBtn.isVisible().catch(() => false)) {
-    await backMainBtn.click();
-  }
+  const backMainBtn = page.getByRole('button', { name: /返回主会话|返回母会话|返回对话|关闭详情|返回/ })
+    .or(page.locator('button[title*="返回母会话"], button[title*="返回主会话"]'))
+    .first();
+  await expect(backMainBtn, '子代理只读视图须提供返回母会话按钮').toBeVisible({ timeout: 6_000 });
+  await backMainBtn.click();
+  await expect(page.getByText('R331_SUBAGENT_READONLY_VIEW_OK')).toBeHidden({ timeout: 8_000 });
   await expect(chatTextarea(page)).toBeVisible({ timeout: 8_000 });
 
   // 3. 外部另一标签通过 API 替换活跃预览会话 -> 切面板再切回「预览」检测到失效并展示一键「重新连接」
@@ -827,7 +836,9 @@ test('T25 [§3.1, §3.3, S15] 切面板保活、被外部替换失效重连提�
   await expect(expandBtn, '标题栏须提供「扩大到主区」按钮').toBeVisible({ timeout: 6_000 });
   await expandBtn.click();
   await panel.getByRole('button', { name: /打包填入输入框/ }).first().click();
-  const restoreBtn = panel.or(page).getByRole('button', { name: /还原侧栏查看|还原侧栏/ }).first();
+  const restoreBtn = panel.getByRole('button', { name: /还原侧栏查看/ })
+    .or(page.getByRole('button', { name: /还原侧栏查看/ }))
+    .first();
   await expect(restoreBtn, '扩大态成功填入后须提示目标会话并提供「还原侧栏查看」按钮').toBeVisible({ timeout: 8_000 });
   await restoreBtn.click();
   await expect(chatTextarea(page)).toHaveValue(/切面板保活验证评论/);
@@ -904,7 +915,13 @@ test('T26 [§3.3, S16-⑥] Cmd/Ctrl+Enter 快捷键严格作用域（零串扰�
       releaseCapture();
       await page.waitForTimeout(300);
       // 严禁把会话 A 发起的截图错误回填进会话 B
-      await expect(panel.or(page)).toContainText(/切换|已变更|会话|拦截|保留/i, { timeout: 6_000 });
+      const captureGuardRe = /切换|已变更|会话|拦截|保留/i;
+      await expect(
+        panel.filter({ hasText: captureGuardRe })
+          .or(popCap.filter({ hasText: captureGuardRe }))
+          .or(page.locator('[role="alert"], [role="status"], [data-cgui-toast]').filter({ hasText: captureGuardRe }))
+          .first(),
+      ).toBeVisible({ timeout: 6_000 });
     }
   }
 });
