@@ -44,15 +44,15 @@ test('T01 工作流卡片切换泳道视图展示并行阶段、耗时跨度、�
   await expect(swimlaneBtn).toHaveAttribute('aria-pressed', 'true');
 
   // 校验两个阶段、全部 4 名助手、耗时跨度与阻塞/等待信息均在泳道视图中呈现且无 NaN
-  await expect(card.getByText('并行调研')).toBeVisible();
-  await expect(card.getByText('汇总复核')).toBeVisible();
-  await expect(card.getByText('前沿调研员')).toBeVisible();
-  await expect(card.getByText('竞品分析员')).toBeVisible();
-  await expect(card.getByText('报告汇总员')).toBeVisible();
-  await expect(card.getByText('合规复核员')).toBeVisible();
-  await expect(card.getByText(/12s/)).toBeVisible();
-  await expect(card.getByText(/18s/)).toBeVisible();
-  await expect(card.getByText(/等待|已拦截|排队/)).toBeVisible();
+  await expect(card.getByText('并行调研').first()).toBeVisible();
+  await expect(card.getByText('汇总复核').first()).toBeVisible();
+  await expect(card.getByText('前沿调研员').first()).toBeVisible();
+  await expect(card.getByText('竞品分析员').first()).toBeVisible();
+  await expect(card.getByText('报告汇总员').first()).toBeVisible();
+  await expect(card.getByText('合规复核员').first()).toBeVisible();
+  await expect(card.getByText(/12s/).first()).toBeVisible();
+  await expect(card.getByText(/18s/).first()).toBeVisible();
+  await expect(card.getByText(/等待|已拦截|排队/).first()).toBeVisible();
 
   const cardText = await card.innerText();
   expect(cardText).not.toMatch(/NaN|Infinity/);
@@ -77,8 +77,8 @@ test('T02 监控面板子代理区切换时间线泳道展示并行时间线并�
   await expect(timelineBtn).toHaveAttribute('aria-pressed', 'true');
 
   // 时间线视图中展示两个子代理条目，无 NaN
-  await expect(monitor.getByText('code-reviewer')).toBeVisible();
-  await expect(monitor.getByText('perf-auditor')).toBeVisible();
+  await expect(monitor.getByText('code-reviewer').first()).toBeVisible();
+  await expect(monitor.getByText('perf-auditor').first()).toBeVisible();
   const monitorText = await monitor.innerText();
   expect(monitorText).not.toMatch(/NaN|Infinity/);
 
@@ -98,7 +98,8 @@ test('T03 缺失时间戳工作流降级渲染无 NaN 且 280px 窄监控面板�
 
   await expect(card.getByText('无时标助手甲')).toBeVisible();
   await expect(card.getByText('无时标助手乙')).toBeVisible();
-  await expect(card.getByText(/无时间轴|顺序展示|排队/)).toBeVisible();
+  await expect(card.getByText(/无时间轴|顺序展示/).first()).toBeVisible();
+  await expect(card.getByText('排队').first()).toBeVisible();
   const text = await card.innerText();
   expect(text).not.toMatch(/NaN|Infinity/);
 
@@ -115,7 +116,7 @@ test('T03 缺失时间戳工作流降级渲染无 NaN 且 280px 窄监控面板�
     el.style.maxWidth = '280px';
   });
   await monitor.getByRole('button', { name: '时间线' }).click();
-  await expect(monitor.getByText('code-reviewer')).toBeVisible();
+  await expect(monitor.getByText('code-reviewer').first()).toBeVisible();
 
   const overflow = await monitor.evaluate((el) => el.scrollWidth - el.clientWidth);
   expect(overflow).toBeLessThanOrEqual(2);
