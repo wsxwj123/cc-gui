@@ -39,6 +39,15 @@ function contrastRatio(c1, c2) {
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
 }
 
+function expectThinSolidBorder(info, label) {
+  const width = parseFloat(info.borderTopWidth);
+  const zoom = Number.isFinite(info.zoom) && info.zoom > 0 ? info.zoom : 1;
+  expect(info.borderTopStyle, `${label}应具备可见实线边框 (solid)，实测 ${info.borderTopStyle}`).toBe('solid');
+  expect(width, `${label}应有 1px 细腻边框 (>=0.75px)，实测 width=${info.borderTopWidth}, zoom=${zoom}`).toBeGreaterThanOrEqual(0.75);
+  expect(width, `${label}应有 1px 细腻边框 (<=1.25px)，实测 width=${info.borderTopWidth}, zoom=${zoom}`).toBeLessThanOrEqual(1.25);
+  expect(Math.round(width * zoom), `${label}按根缩放倍率折算后应为 1px 物理像素边框，实测 width=${info.borderTopWidth}, zoom=${zoom}`).toBe(1);
+}
+
 async function stubUpdateEndpoints(page) {
   for (const api of ['**/api/version-check', '**/api/claude-version-check']) {
     await page.route(api, (r) => r.fulfill({
@@ -173,8 +182,10 @@ test('T01 [新行为] 默认浅色侧栏加深至 #F3F3F6，快捷面板默认�
     return {
       bg: cs.backgroundColor,
       color: cs.color,
+      borderTopStyle: cs.borderTopStyle,
       borderTopWidth: cs.borderTopWidth,
       borderTopColor: cs.borderTopColor,
+      zoom: parseFloat(getComputedStyle(document.documentElement).zoom) || 1,
       boxShadow: cs.boxShadow,
     };
   });
@@ -183,7 +194,7 @@ test('T01 [新行为] 默认浅色侧栏加深至 #F3F3F6，快捷面板默认�
   expect(relLum(lightBg), `浅色快捷面板选中态应为纯白轻浮卡而非深黑大块，实测 bg=${lightActive.bg}`).toBeGreaterThan(0.92);
   expect(relLum(lightFg), `浅色快捷面板选中态文字应为深墨色，实测 color=${lightActive.color}`).toBeLessThan(0.15);
   expect(contrastRatio(lightFg, lightBg), '浅色快捷面板选中态对比度应 >= 4.5').toBeGreaterThanOrEqual(4.5);
-  expect(parseFloat(lightActive.borderTopWidth), '快捷面板选中态应有 1px 细腻边框').toBeCloseTo(1, 1);
+  expectThinSolidBorder(lightActive, '快捷面板选中态');
 
   // 4) 深色模式下激活态应为抬升深灰卡片（非刺眼纯白大块），亮色文字对比度 >= 4.5:1
   await switchTheme(page, '深色', '默认');
@@ -216,8 +227,10 @@ test('T02 [新行为] 选中会话行 1:1 复刻纯白卡片、细腻边框、�
     const dotRect = dot ? dot.getBoundingClientRect() : null;
     return {
       bg: cs.backgroundColor,
+      borderTopStyle: cs.borderTopStyle,
       borderTopWidth: cs.borderTopWidth,
       borderTopColor: cs.borderTopColor,
+      zoom: parseFloat(getComputedStyle(document.documentElement).zoom) || 1,
       boxShadow: cs.boxShadow,
       fontWeight: Number(tcs.fontWeight) || 400,
       titleColor: tcs.color,
@@ -235,7 +248,7 @@ test('T02 [新行为] 选中会话行 1:1 复刻纯白卡片、细腻边框、�
   const activeBg = parseRgba(await normalizeColor(page, activeInfo.bg));
   const activeFg = parseRgba(await normalizeColor(page, activeInfo.titleColor));
   expect(toHex(activeBg), `选中会话行应为纯白抬升卡 #FFFFFF，实测 ${activeInfo.bg}`).toBe('#FFFFFF');
-  expect(parseFloat(activeInfo.borderTopWidth), '选中会话行应带 1px 细腻边框').toBeCloseTo(1, 1);
+  expectThinSolidBorder(activeInfo, '选中会话行');
   expect(activeInfo.fontWeight, `选中会话标题应加粗 (>=500)，实测 ${activeInfo.fontWeight}`).toBeGreaterThanOrEqual(500);
   expect(relLum(activeFg), `选中会话标题应为深墨主色，实测 ${activeInfo.titleColor}`).toBeLessThan(0.05);
   expect(activeInfo.hasDot, '选中会话行右侧应呈现品牌橙点标记').toBe(true);
