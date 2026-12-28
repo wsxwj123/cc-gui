@@ -181,11 +181,18 @@ export function FileExplorerPanel() {
     ? (effectiveProject?.path || '')
     : (activeSession?.projectPath || selectedProject?.path || '');
 
+  // r329b: 行内评论严禁在锁定无历史会话工作区时回退至其他项目的 activeSession，杜绝跨项目串库与错填。
+  const commentSession = isLocked ? effectiveSession : activeSession;
+  const commentSessionId = commentSession?.sessionId || null;
+  const lockedProjectPath = isLocked ? (effectiveProject?.path || '') : '';
+  const lockedProjectHash = isLocked ? (effectiveProject?.hash || '') : '';
   const inlineComments = useInlineComments({
     scope: 'file',
-    sessionId: previewSessionId,
-    activeSession: previewSession,
+    sessionId: commentSessionId,
+    activeSession: commentSession,
     isLocked,
+    lockedProjectPath,
+    lockedProjectHash,
   });
 
   // Map<absPath, { entries, loading, error }> — cached so re-expand is instant.
@@ -193,6 +200,7 @@ export function FileExplorerPanel() {
   const [expanded, setExpanded] = useState(() => new Set([rootPath].filter(Boolean)));
   const [selectedFile, setSelectedFile] = useState(null);
   const [preview, setPreview] = useState(null); // { path, content, size, binary, truncated, loading, error }
+  const [previewEditing, setPreviewEditing] = useState(false);
   // Top tree pane height (px). Bottom preview takes the remainder. Dragable
   // splitter sits between them. Persists across sessions.
   const [treeHeight, onSplitDrag] = useResizable({
@@ -562,6 +570,17 @@ export function FileExplorerPanel() {
 
   return (
     <div className="flex flex-col h-full min-w-0 max-w-full overflow-x-hidden">
+      {/* r329b: 攒批汇总栏提升至面板顶层（编辑态隐藏），关闭预览或加载中仍可查看/回填/清空 */}
+      {!previewEditing && (
+        <InlineCommentSummaryBar
+          comments={inlineComments.comments}
+          onFillAll={inlineComments.fillAllComments}
+          onClearAll={inlineComments.clearComments}
+          onDeleteComment={inlineComments.deleteComment}
+          filledFlash={inlineComments.filledFlash}
+          fillWarning={inlineComments.fillWarning}
+        />
+      )}
       {/* Tree pane (height controlled by splitter) */}
       {/* onContextMenu preventDefault:右键点遮罩空白关掉自家菜单后,同手势的 contextmenu 会透到
           遮罩下方元素——落在树区若不压,会弹出系统原生右键菜单("关自家菜单却弹系统菜单"很突兀)。
@@ -709,9 +728,10 @@ export function FileExplorerPanel() {
               sessionId={previewSessionId}
               projectHash={previewProjectHash}
               inlineComments={inlineComments}
+              onEditingChange={setPreviewEditing}
               onAddToContext={addPathToContext}
               onDelete={deletePath}
-              onClose={() => setPreview(null)}
+              onClose={() => { setPreviewEditing(false); setPreview(null); }}
             />
           </div>
         </>
@@ -807,7 +827,7 @@ function TreeNode({ path, name, depth, isDir, isRoot, parentPath, expanded, dirs
   );
 }
 
-function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = null, inlineComments = null, onAddToContext, onDelete, onClose }) {
+function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = null, inlineComments = null, onEditingChange = null, onAddToContext, onDelete, onClose }) {
   const e = ext(preview.name || '');
   const kind = preview.officeMediaKind || officeMediaKind(preview.name || preview.path);
   const isImage = IMAGE_EXT.has(e);
@@ -845,6 +865,14 @@ function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = n
     setSavedValue(c);
     setSaveErr(null);
   }, [preview.path, preview.content]);
+
+  useEffect(() => {
+    onEditingChange?.(editing);
+  }, [editing, onEditingChange]);
+
+  useEffect(() => () => {
+    onEditingChange?.(false);
+  }, [onEditingChange]);
 
   const pushValue = useCallback((next) => {
     setHist((h) => {
@@ -1053,16 +1081,6 @@ function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = n
           {copyNotice.kind === 'ok' ? <Check size={10} /> : <AlertCircle size={10} />}{copyNotice.text}
         </div>
       )}
-      {!editing && inlineComments && (
-        <InlineCommentSummaryBar
-          comments={inlineComments.comments}
-          onFillAll={inlineComments.fillAllComments}
-          onClearAll={inlineComments.clearComments}
-          onDeleteComment={inlineComments.deleteComment}
-          filledFlash={inlineComments.filledFlash}
-          fillWarning={inlineComments.fillWarning}
-        />
-      )}
       <div className={isOfficeMedia ? 'flex-1 min-h-0 min-w-0 max-w-full flex flex-col overflow-hidden' : 'flex-1 min-w-0 overflow-auto'}>
         {editing ? (
           <textarea
@@ -1119,6 +1137,7 @@ function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = n
               displayName={preview.name}
               sourceType="file"
               targetId={preview.path}
+              sessionKey={inlineComments?.sessionKey || ''}
               comments={inlineComments?.comments}
               onAddComment={inlineComments?.addComment}
               onDirectFill={inlineComments?.directFillComment}
@@ -1149,6 +1168,7 @@ function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = n
             displayName={preview.name}
             sourceType="file"
             targetId={preview.path}
+            sessionKey={inlineComments?.sessionKey || ''}
             comments={inlineComments?.comments}
             onAddComment={inlineComments?.addComment}
             onDirectFill={inlineComments?.directFillComment}

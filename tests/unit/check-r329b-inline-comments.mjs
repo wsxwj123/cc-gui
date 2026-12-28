@@ -8,8 +8,14 @@ import {
   MAX_INLINE_COMMENTS_PER_SESSION,
   MAX_INLINE_COMMENT_LEN,
   MAX_INLINE_SNIPPET_LEN,
+  MAX_INLINE_ID_LEN,
+  MAX_INLINE_PATH_LEN,
+  MAX_INLINE_DISPLAY_NAME_LEN,
+  MAX_INLINE_TARGET_ID_LEN,
+  MAX_INLINE_LINE_LABEL_LEN,
   fenceLangForFile,
   normalizeDisplayPath,
+  normalizeCommentTargetKey,
   formatCodeLineRangeLabel,
   normalizeInlineComment,
   clampInlineComments,
@@ -239,6 +245,138 @@ test('会话隔离键与 composer 回填路由：活动会话、首页 HOME_DRAF
       paneCount: 1,
       activeTabIndex: 0,
       selectedSession: null,
+    }),
+    { matched: true, targetKey: HOME_DRAFT_KEY, reason: 'home-draft' },
+  );
+});
+
+test('Windows 路径与 UNC 路径 targetId 归一化（大小写/反斜杠统一命中，artifact 保持原样）', () => {
+  assert.equal(
+    normalizeCommentTargetKey('C:\\Repo\\Src\\Pricing.js', 'file'),
+    normalizeCommentTargetKey('c:/repo/src/pricing.js', 'file'),
+  );
+  assert.equal(
+    normalizeCommentTargetKey('\\\\Fileserver\\Share\\Docs\\Guide.MD', 'file'),
+    normalizeCommentTargetKey('//fileserver/share/docs/guide.md', 'file'),
+  );
+  assert.equal(normalizeCommentTargetKey('/Users/dev/Src/App.jsx', 'file'), '/Users/dev/Src/App.jsx');
+  assert.equal(normalizeCommentTargetKey('Artifact_V2-Id', 'artifact'), 'Artifact_V2-Id');
+
+  // normalizeInlineComment 写入时自动归一化文件 targetId
+  const itemA = normalizeInlineComment({
+    id: 'w1',
+    sourceType: 'file',
+    targetId: 'C:\\Repo\\src\\a.js',
+    filePath: 'src/a.js',
+    comment: 'Windows 路径测试',
+  }, { requireId: true });
+  const itemB = normalizeInlineComment({
+    id: 'w2',
+    sourceType: 'file',
+    targetId: 'c:/repo/src/a.js',
+    filePath: 'src/a.js',
+    comment: '正斜杠小写路径测试',
+  }, { requireId: true });
+  assert.equal(itemA.targetId, itemB.targetId);
+  assert.equal(itemA.targetId, 'c:/repo/src/a.js');
+});
+
+test('脏项强校验：非字符串 comment / Object.create(null) 过滤、非字符串 snippet 置空及元信息截断与去换行', () => {
+  const nullProto = Object.create(null);
+  nullProto.k = 1;
+  assert.equal(normalizeInlineComment({ id: 'bad1', comment: { a: 1 } }), null);
+  assert.equal(normalizeInlineComment({ id: 'bad2', comment: nullProto }), null);
+  assert.equal(normalizeInlineComment({ id: 'bad3', comment: 12345 }), null);
+  assert.equal(normalizeInlineComment({ id: 'bad4', comment: ['arr'] }), null);
+
+  // snippet 非字符串（含 Object.create(null)）不得抛 TypeError，必须安全置空
+  const safeItem = normalizeInlineComment({
+    id: `  ${'i'.repeat(MAX_INLINE_ID_LEN + 40)}  `,
+    filePath: `dir/\r\n${'p'.repeat(MAX_INLINE_PATH_LEN + 50)}`,
+    displayName: `name\nline2${'d'.repeat(MAX_INLINE_DISPLAY_NAME_LEN + 50)}`,
+    targetId: `t/${'k'.repeat(MAX_INLINE_TARGET_ID_LEN + 50)}`,
+    lineLabel: `L3\r\n注入标题${'x'.repeat(MAX_INLINE_LINE_LABEL_LEN + 30)}`,
+    snippet: nullProto,
+    comment: '合法字符串评论',
+  }, { requireId: true });
+  assert.ok(safeItem);
+  assert.equal(safeItem.snippet, '');
+  assert.equal(safeItem.id.length, MAX_INLINE_ID_LEN);
+  assert.equal(safeItem.filePath.length, MAX_INLINE_PATH_LEN);
+  assert.equal(safeItem.displayName.length, MAX_INLINE_DISPLAY_NAME_LEN);
+  assert.equal(safeItem.targetId.length, MAX_INLINE_TARGET_ID_LEN);
+  assert.equal(safeItem.lineLabel.length, MAX_INLINE_LINE_LABEL_LEN);
+  assert.equal(/[\r\n]/.test(safeItem.lineLabel), false);
+  assert.equal(/[\r\n]/.test(safeItem.filePath), false);
+});
+
+test('锁定无历史会话工作区：会话存储键独立隔离，严禁跨项目回退或错填到其他项目/首页', () => {
+  // 锁定项目 A（无历史会话）存储键独立于首页 HOME_DRAFT_KEY 与锁定项目 B
+  const keyA = inlineCommentSessionKey({
+    sessionId: null,
+    activeSession: null,
+    isLocked: true,
+    lockedProjectPath: 'C:\\Work\\ProjA',
+    lockedProjectHash: 'hash-a',
+  });
+  const keyB = inlineCommentSessionKey({
+    sessionId: null,
+    activeSession: null,
+    isLocked: true,
+    lockedProjectPath: 'C:\\Work\\ProjB',
+    lockedProjectHash: 'hash-b',
+  });
+  assert.notEqual(keyA, HOME_DRAFT_KEY);
+  assert.notEqual(keyA, keyB);
+
+  const otherProjSession = { sessionId: 'sid-q', projectHash: 'hash-q', projectPath: '/work/proj-q' };
+  // 锁定在无会话项目 A，但主区开着项目 Q 的会话 → 必须拒填
+  assert.deepEqual(
+    resolveInlineComposerTarget({
+      sessionId: null,
+      activeSession: null,
+      isLocked: true,
+      lockedProjectPath: '/work/proj-a',
+      lockedProjectHash: 'hash-a',
+      paneSessions: [otherProjSession],
+      paneCount: 1,
+      activeTabIndex: 0,
+      selectedSession: otherProjSession,
+      selectedProject: { hash: 'hash-q', path: '/work/proj-q' },
+    }),
+    { matched: false, targetKey: null, reason: 'session-not-open' },
+  );
+
+  // 锁定在无会话项目 A，主区在首页但当前选中项目是 Q → 严禁跨项目错填首页
+  assert.deepEqual(
+    resolveInlineComposerTarget({
+      sessionId: null,
+      activeSession: null,
+      isLocked: true,
+      lockedProjectPath: '/work/proj-a',
+      lockedProjectHash: 'hash-a',
+      paneSessions: [null],
+      paneCount: 1,
+      activeTabIndex: 0,
+      selectedSession: null,
+      selectedProject: { hash: 'hash-q', path: '/work/proj-q' },
+    }),
+    { matched: false, targetKey: null, reason: 'session-not-open' },
+  );
+
+  // 锁定在无会话项目 A，主区在首页且选中项目正是 A（兼容 Windows 大小写/反斜杠）→ 允许回填首页
+  assert.deepEqual(
+    resolveInlineComposerTarget({
+      sessionId: null,
+      activeSession: null,
+      isLocked: true,
+      lockedProjectPath: 'C:\\Work\\ProjA',
+      lockedProjectHash: '',
+      paneSessions: [null],
+      paneCount: 1,
+      activeTabIndex: 0,
+      selectedSession: null,
+      selectedProject: { hash: '', path: 'c:/work/proja' },
     }),
     { matched: true, targetKey: HOME_DRAFT_KEY, reason: 'home-draft' },
   );

@@ -449,6 +449,8 @@ export function ArtifactsPanel() {
     sessionId: effectiveSid,
     activeSession,
     isLocked,
+    lockedProjectPath: isLocked ? (lockedScope?.projectPath || '') : '',
+    lockedProjectHash: isLocked ? (lockedScope?.projectHash || '') : '',
   });
 
   // 找到当前生效会话对应的窗格消息（严格校验归属 paneMessagesSid）
@@ -1714,6 +1716,7 @@ export function ArtifactsPanel() {
     ? normalizeDisplayPath(activeArtifact.filePath, effectiveProjectPath)
     : (activeArtifact?.title || '');
   const artifactCommentTargetId = activeArtifact?.id || artifactDisplayPath;
+  const artifactCommentContentKey = `${artifactCommentTargetId}::v${effectiveVersionNum ?? ''}`;
 
   return (
     <div
@@ -2401,6 +2404,8 @@ export function ArtifactsPanel() {
                         displayName={activeArtifact.title}
                         sourceType="artifact"
                         targetId={artifactCommentTargetId}
+                        sessionKey={inlineComments.sessionKey}
+                        contentKey={artifactCommentContentKey}
                         comments={inlineComments.comments}
                         onAddComment={inlineComments.addComment}
                         onDirectFill={inlineComments.directFillComment}
@@ -2414,6 +2419,8 @@ export function ArtifactsPanel() {
                           displayName={activeArtifact.title}
                           sourceType="artifact"
                           targetId={artifactCommentTargetId}
+                          sessionKey={inlineComments.sessionKey}
+                          contentKey={artifactCommentContentKey}
                           comments={inlineComments.comments}
                           onAddComment={inlineComments.addComment}
                           onDirectFill={inlineComments.directFillComment}
@@ -2433,6 +2440,8 @@ export function ArtifactsPanel() {
                         displayName={activeArtifact.title}
                         sourceType="artifact"
                         targetId={artifactCommentTargetId}
+                        sessionKey={inlineComments.sessionKey}
+                        contentKey={artifactCommentContentKey}
                         comments={inlineComments.comments}
                         onAddComment={inlineComments.addComment}
                         onDirectFill={inlineComments.directFillComment}
@@ -2469,6 +2478,8 @@ export function ArtifactsPanel() {
                         displayName={activeArtifact.title}
                         sourceType="artifact"
                         targetId={artifactCommentTargetId}
+                        sessionKey={inlineComments.sessionKey}
+                        contentKey={artifactCommentContentKey}
                         comments={inlineComments.comments}
                         onAddComment={inlineComments.addComment}
                         onDirectFill={inlineComments.directFillComment}

@@ -11,6 +11,7 @@ import {
   formatInlineCommentsForPrompt,
   formatSingleInlineComment,
   inlineCommentSessionKey,
+  normalizeCommentTargetKey,
   normalizeInlineComment,
   resolveInlineComposerTarget,
   sanitizeStoredInlineComments,
@@ -47,8 +48,21 @@ function saveStoredComments(storageKey, list) {
  * 按会话键（sessionId / draft key / HOME_DRAFT_KEY）隔离管理面板行内评论仓与回填能力。
  * 切换会话首帧即按新键同步读取，杜绝跨会话串条或旧帧闪现。
  */
-export function useInlineComments({ scope = 'file', sessionId = null, activeSession = null, isLocked = false }) {
-  const sessionKey = inlineCommentSessionKey({ sessionId, activeSession });
+export function useInlineComments({
+  scope = 'file',
+  sessionId = null,
+  activeSession = null,
+  isLocked = false,
+  lockedProjectPath = '',
+  lockedProjectHash = '',
+}) {
+  const sessionKey = inlineCommentSessionKey({
+    sessionId,
+    activeSession,
+    isLocked,
+    lockedProjectPath,
+    lockedProjectHash,
+  });
   const storageKey = `${STORAGE_PREFIX}${scope}:${sessionKey}`;
 
   const [byStorageKey, setByStorageKey] = useState(() => {
@@ -97,10 +111,13 @@ export function useInlineComments({ scope = 'file', sessionId = null, activeSess
       sessionId,
       activeSession,
       isLocked,
+      lockedProjectPath,
+      lockedProjectHash,
       paneSessions: state.paneSessions,
       paneCount: state.paneCount,
       activeTabIndex: state.activeTabIndex,
       selectedSession: state.selectedSession,
+      selectedProject: state.selectedProject,
     });
     if (!route.matched || !route.targetKey) {
       setFillWarning('请先在主区打开该会话后再回填');
@@ -117,7 +134,7 @@ export function useInlineComments({ scope = 'file', sessionId = null, activeSess
     clearTimeout(filledTimerRef.current);
     filledTimerRef.current = setTimeout(() => setFilledFlash(false), 1500);
     return { ok: true };
-  }, [sessionId, activeSession, isLocked]);
+  }, [sessionId, activeSession, isLocked, lockedProjectPath, lockedProjectHash]);
 
   const addComment = useCallback((payload) => {
     const entry = normalizeInlineComment({
@@ -231,7 +248,7 @@ function InlineCommentComposer({
     const text = draft.trim();
     if (!text) return;
     const ok = onAdd?.(text);
-    if (ok !== false) {
+    if (ok === true) {
       setDraft('');
       onCancel?.();
     }
@@ -241,7 +258,7 @@ function InlineCommentComposer({
     const text = draft.trim();
     if (!text) return;
     const res = onDirectFill?.(text);
-    if (res?.ok !== false) {
+    if (res?.ok === true) {
       setDraft('');
       onCancel?.();
     }
@@ -471,6 +488,8 @@ export function CommentableCodeLines({
   displayName = '',
   sourceType = 'file',
   targetId = '',
+  sessionKey = '',
+  contentKey = '',
   comments = EMPTY_COMMENTS,
   onAddComment = null,
   onDirectFill = null,
@@ -486,6 +505,16 @@ export function CommentableCodeLines({
   const isOversized = lineCount > MAX_COMMENTABLE_CODE_LINES;
   const canComment = !isOversized && (typeof onAddComment === 'function' || typeof onDirectFill === 'function');
 
+  const oversizedText = useMemo(() => {
+    if (!isOversized) return null;
+    const nums = new Array(lines.length);
+    for (let i = 0; i < lines.length; i += 1) nums[i] = String(i + 1);
+    return {
+      lineNumbersText: nums.join('\n'),
+      joinedCode: lines.join('\n'),
+    };
+  }, [isOversized, lines]);
+
   // selection: { anchor: 1-based, end: 1-based } | null
   const [selection, setSelection] = useState(null);
   const lastAnchorRef = useRef(null);
@@ -493,12 +522,21 @@ export function CommentableCodeLines({
   useEffect(() => {
     setSelection(null);
     lastAnchorRef.current = null;
-  }, [targetId, code]);
+  }, [sessionKey, targetId, contentKey, code]);
+
+  const normalizedTargetKey = useMemo(
+    () => normalizeCommentTargetKey(targetId || filePath || displayName, sourceType),
+    [targetId, filePath, displayName, sourceType],
+  );
 
   const targetComments = useMemo(() => {
-    if (!Array.isArray(comments) || comments.length === 0) return EMPTY_COMMENTS;
-    return comments.filter((c) => c && c.startLine && (targetId ? c.targetId === targetId : c.filePath === filePath));
-  }, [comments, targetId, filePath]);
+    if (!Array.isArray(comments) || comments.length === 0 || !normalizedTargetKey) return EMPTY_COMMENTS;
+    return comments.filter((c) => {
+      if (!c || !c.startLine) return false;
+      const itemKey = normalizeCommentTargetKey(c.targetId || c.filePath, c.sourceType || sourceType);
+      return itemKey === normalizedTargetKey;
+    });
+  }, [comments, normalizedTargetKey, sourceType]);
 
   const { commentsByEndLine, commentedLines } = useMemo(() => {
     const byEnd = new Map();
@@ -516,8 +554,7 @@ export function CommentableCodeLines({
   const gutterChars = Math.max(2, String(lineCount).length);
   const isArtifact = variant === 'artifact';
 
-  if (isOversized) {
-    const lineNumbersText = lines.map((_, i) => String(i + 1)).join('\n');
+  if (isOversized && oversizedText) {
     return (
       <div className="min-w-0 max-w-full">
         <div className="px-3 py-1 text-[0.75rem] font-body text-ink-faint border-b border-canvas-deep bg-canvas-warm/40">
@@ -534,10 +571,10 @@ export function CommentableCodeLines({
             style={{ minWidth: `${gutterChars + 1.5}ch` }}
             className="shrink-0 select-none text-right px-2.5 py-2 text-ink-faint border-r border-canvas-deep/70 bg-canvas-warm/50 m-0"
           >
-            {lineNumbersText}
+            {oversizedText.lineNumbersText}
           </pre>
           <pre className="flex-1 min-w-0 px-3 py-2 text-ink m-0 whitespace-pre overflow-x-auto">
-            <code>{lines.join('\n')}</code>
+            <code>{oversizedText.joinedCode}</code>
           </pre>
         </div>
       </div>
@@ -559,11 +596,16 @@ export function CommentableCodeLines({
     setSelection({ anchor: lineNum, end: lineNum });
   };
 
+  const closeLineComposer = () => {
+    setSelection(null);
+    lastAnchorRef.current = null;
+  };
+
   const buildPayload = (commentText) => {
     const snippet = lines.slice(selLo - 1, selHi).join('\n');
     return {
       sourceType,
-      targetId: targetId || filePath || displayName,
+      targetId: normalizedTargetKey,
       filePath,
       displayName,
       startLine: selLo,
@@ -619,7 +661,11 @@ export function CommentableCodeLines({
                       type="button"
                       aria-label="添加评论"
                       title="点击添加该行评论（Shift+点击选择多行）"
+                      onMouseDown={(e) => {
+                        if (e.shiftKey) e.preventDefault();
+                      }}
                       onClick={(e) => {
+                        if (e.shiftKey) e.preventDefault();
                         e.stopPropagation();
                         openLineComment(lineNum, e.shiftKey);
                       }}
@@ -634,13 +680,16 @@ export function CommentableCodeLines({
                   )}
                   <span
                     style={{ minWidth: `${gutterChars}ch` }}
+                    onMouseDown={canComment ? (e) => {
+                      if (e.shiftKey) e.preventDefault();
+                    } : undefined}
                     onClick={canComment ? (e) => {
                       if (e.shiftKey) {
                         e.preventDefault();
                         openLineComment(lineNum, true);
                       }
                     } : undefined}
-                    className={`text-right text-ink-faint tabular-nums ${canComment ? 'cursor-pointer' : ''}`}
+                    className="text-right text-ink-faint tabular-nums"
                   >
                     {lineNum}
                   </span>
@@ -669,7 +718,7 @@ export function CommentableCodeLines({
                     locationLabel={selLabel}
                     onAdd={(text) => onAddComment?.(buildPayload(text))}
                     onDirectFill={(text) => onDirectFill?.(buildPayload(text))}
-                    onCancel={() => setSelection(null)}
+                    onCancel={closeLineComposer}
                     fillWarning={fillWarning}
                   />
                 </div>
@@ -694,6 +743,8 @@ export function SelectionCommentZone({
   displayName = '',
   sourceType = 'file',
   targetId = '',
+  sessionKey = '',
+  contentKey = '',
   comments = EMPTY_COMMENTS,
   onAddComment = null,
   onDirectFill = null,
@@ -701,6 +752,7 @@ export function SelectionCommentZone({
   fillWarning = '',
   className = '',
 }) {
+  const canComment = typeof onAddComment === 'function' || typeof onDirectFill === 'function';
   const zoneRef = useRef(null);
   const [trigger, setTrigger] = useState(null); // { text, top, left } | null
   const [activeSelection, setActiveSelection] = useState(null); // { text, top } | null
@@ -710,14 +762,30 @@ export function SelectionCommentZone({
   useEffect(() => {
     setTrigger(null);
     setActiveSelection(null);
-  }, [targetId]);
+    try {
+      window.getSelection?.()?.removeAllRanges?.();
+    } catch {}
+  }, [sessionKey, targetId, contentKey]);
+
+  const normalizedTargetKey = useMemo(
+    () => normalizeCommentTargetKey(targetId || filePath || displayName, sourceType),
+    [targetId, filePath, displayName, sourceType],
+  );
 
   const targetSelectionComments = useMemo(() => {
-    if (!Array.isArray(comments) || comments.length === 0) return EMPTY_COMMENTS;
-    return comments.filter((c) => c && !c.startLine && (targetId ? c.targetId === targetId : c.filePath === filePath));
-  }, [comments, targetId, filePath]);
+    if (!Array.isArray(comments) || comments.length === 0 || !normalizedTargetKey) return EMPTY_COMMENTS;
+    return comments.filter((c) => {
+      if (!c || c.startLine) return false;
+      const itemKey = normalizeCommentTargetKey(c.targetId || c.filePath, c.sourceType || sourceType);
+      return itemKey === normalizedTargetKey;
+    });
+  }, [comments, normalizedTargetKey, sourceType]);
 
   const updateSelectionTrigger = useCallback(() => {
+    if (!canComment) {
+      setTrigger(null);
+      return;
+    }
     const root = zoneRef.current;
     if (!root) return;
     const sel = window.getSelection?.();
@@ -763,19 +831,20 @@ export function SelectionCommentZone({
     const left = Math.max(4, Math.min((box.left - zoneRect.left) / z, maxLeft));
 
     setTrigger({ text: selectedText, top, left });
-  }, []);
+  }, [canComment]);
 
   useEffect(() => {
+    if (!canComment) return undefined;
     const onSelChange = () => {
       if (activeSelectionRef.current) return;
       updateSelectionTrigger();
     };
     document.addEventListener('selectionchange', onSelChange);
     return () => document.removeEventListener('selectionchange', onSelChange);
-  }, [updateSelectionTrigger]);
+  }, [canComment, updateSelectionTrigger]);
 
   const openSelectionComposer = () => {
-    if (!trigger) return;
+    if (!canComment || !trigger) return;
     setActiveSelection({ text: trigger.text, top: trigger.top });
     setTrigger(null);
   };
@@ -790,7 +859,7 @@ export function SelectionCommentZone({
 
   const buildPayload = (commentText) => ({
     sourceType,
-    targetId: targetId || filePath || displayName,
+    targetId: normalizedTargetKey,
     filePath,
     displayName,
     startLine: null,
@@ -804,10 +873,10 @@ export function SelectionCommentZone({
     <div
       ref={zoneRef}
       onMouseUp={() => {
-        if (!activeSelectionRef.current) updateSelectionTrigger();
+        if (canComment && !activeSelectionRef.current) updateSelectionTrigger();
       }}
       onKeyUp={() => {
-        if (!activeSelectionRef.current) updateSelectionTrigger();
+        if (canComment && !activeSelectionRef.current) updateSelectionTrigger();
       }}
       className={`relative min-w-0 max-w-full ${className}`}
     >
@@ -821,7 +890,7 @@ export function SelectionCommentZone({
 
       {children}
 
-      {trigger && !activeSelection && (
+      {canComment && trigger && !activeSelection && (
         <button
           type="button"
           data-testid="selection-comment-trigger"
@@ -843,7 +912,7 @@ export function SelectionCommentZone({
         </button>
       )}
 
-      {activeSelection && (
+      {canComment && activeSelection && (
         <div
           data-inline-comment-ui="1"
           style={{ top: `${Math.max(4, activeSelection.top)}px` }}

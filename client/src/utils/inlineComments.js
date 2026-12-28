@@ -10,6 +10,11 @@ export const MAX_INLINE_COMMENTS_PER_SESSION = 100;
 export const MAX_INLINE_COMMENT_LEN = 2000;
 export const MAX_INLINE_SNIPPET_LEN = 4000;
 export const MAX_COMMENTABLE_CODE_LINES = 4000;
+export const MAX_INLINE_ID_LEN = 128;
+export const MAX_INLINE_PATH_LEN = 1024;
+export const MAX_INLINE_DISPLAY_NAME_LEN = 256;
+export const MAX_INLINE_TARGET_ID_LEN = 1024;
+export const MAX_INLINE_LINE_LABEL_LEN = 64;
 
 // 使用无原型对象存储扩展名映射，防御 __proto__ / constructor / toString 等原型键查询。
 const EXT_TO_FENCE_LANG = Object.freeze(Object.assign(Object.create(null), {
@@ -61,9 +66,29 @@ export function fenceLangForFile(filePathOrName) {
 
 function normalizePathForCompare(p) {
   if (typeof p !== 'string' || !p.trim()) return '';
-  const unified = p.trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  const isWin = /^[A-Za-z]:/.test(unified) || p.includes('\\');
-  return isWin ? unified.toLowerCase() : unified;
+  const trimmed = p.trim();
+  const isUnc = /^[/\\]{2}[^/\\]/.test(trimmed);
+  const unified = trimmed.replace(/\\/g, '/').replace(/\/+$/, '');
+  const isWin = /^[A-Za-z]:/.test(unified) || isUnc || trimmed.includes('\\');
+  if (isWin) {
+    const lower = unified.toLowerCase();
+    return /^[a-z]:$/.test(lower) ? `${lower}/` : lower;
+  }
+  return unified || '/';
+}
+
+/**
+ * 归一化评论目标键（用于写入与按文件/产物匹配高亮和卡片）：
+ * - sourceType === 'file' 时统一 `\` 为 `/`，并在 Windows 盘符 / UNC 路径下转小写，
+ *   确保 `C:\Repo\src\a.js` 与 `c:/repo/src/a.js` 稳定命中同一评论集合；
+ * - sourceType === 'artifact' 时保持产物 ID 原样（仅去首尾空白）。
+ */
+export function normalizeCommentTargetKey(targetId, sourceType = 'file') {
+  if (typeof targetId !== 'string') return '';
+  const trimmed = targetId.trim();
+  if (!trimmed) return '';
+  if (sourceType !== 'file') return trimmed;
+  return normalizePathForCompare(trimmed);
 }
 
 /**
@@ -104,26 +129,33 @@ function safePositiveInt(v) {
   return Number.isInteger(v) && v > 0 ? v : null;
 }
 
+function sanitizeSingleLineMeta(val, maxLen) {
+  if (typeof val !== 'string') return '';
+  return val.replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen);
+}
+
 /**
  * 规范化并清洗单条行内评论：
  * - 显式拷贝白名单字段构造新对象，彻底阻断 `__proto__` / `constructor` 等原型污染；
- * - 过滤非对象、数组、空评论与缺失有效 id（当 requireId 为 true）的非法项；
- * - 评论截断上限 2000 字符，代码/文本片段规范换行为 `\n` 并截断上限 4000 字符。
+ * - 严检 `comment` 必须为非空字符串（非字符串/对象/`Object.create(null)` 直接返回 null）；
+ * - `snippet` 仅接受字符串（非字符串置空），规范换行为 `\n` 并截断上限 4000 字符；
+ * - 对 id / filePath / displayName / targetId / lineLabel 实施长度上限与换行清洗，并按 sourceType 归一化 targetId。
  */
 export function normalizeInlineComment(entry, { requireId = false } = {}) {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-  const rawId = typeof entry.id === 'string' ? entry.id.trim() : '';
+  const rawId = sanitizeSingleLineMeta(entry.id, MAX_INLINE_ID_LEN);
   if (requireId && !rawId) return null;
 
-  const rawComment = typeof entry.comment === 'string'
-    ? entry.comment.trim()
-    : String(entry.comment ?? '').trim();
+  if (typeof entry.comment !== 'string') return null;
+  const rawComment = entry.comment.trim();
   if (!rawComment) return null;
   const comment = rawComment.length > MAX_INLINE_COMMENT_LEN
     ? rawComment.slice(0, MAX_INLINE_COMMENT_LEN)
     : rawComment;
 
-  const rawSnippet = entry.snippet == null ? '' : String(entry.snippet).replace(/\r\n?/g, '\n');
+  const rawSnippet = typeof entry.snippet === 'string'
+    ? entry.snippet.replace(/\r\n?/g, '\n')
+    : '';
   const snippet = rawSnippet.length > MAX_INLINE_SNIPPET_LEN
     ? `${rawSnippet.slice(0, MAX_INLINE_SNIPPET_LEN)}\n…(已截断)`
     : rawSnippet;
@@ -138,12 +170,13 @@ export function normalizeInlineComment(entry, { requireId = false } = {}) {
     endLine = tmp;
   }
 
-  const rawLineLabel = typeof entry.lineLabel === 'string' ? entry.lineLabel.trim() : '';
+  const rawLineLabel = sanitizeSingleLineMeta(entry.lineLabel, MAX_INLINE_LINE_LABEL_LEN);
   const lineLabel = rawLineLabel || formatCodeLineRangeLabel(startLine, endLine);
   const sourceType = entry.sourceType === 'artifact' ? 'artifact' : 'file';
-  const filePath = typeof entry.filePath === 'string' ? entry.filePath.trim() : '';
-  const displayName = typeof entry.displayName === 'string' ? entry.displayName.trim() : '';
-  const targetId = typeof entry.targetId === 'string' ? entry.targetId.trim() : '';
+  const filePath = sanitizeSingleLineMeta(entry.filePath, MAX_INLINE_PATH_LEN);
+  const displayName = sanitizeSingleLineMeta(entry.displayName, MAX_INLINE_DISPLAY_NAME_LEN);
+  const rawTargetId = sanitizeSingleLineMeta(entry.targetId, MAX_INLINE_TARGET_ID_LEN);
+  const targetId = normalizeCommentTargetKey(rawTargetId, sourceType).slice(0, MAX_INLINE_TARGET_ID_LEN);
   const createdAt = typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt)
     ? entry.createdAt
     : 0;
@@ -273,14 +306,39 @@ export function formatInlineCommentsForPrompt(comments) {
   return sections.join('\n\n');
 }
 
+function sameProjectIdentity(a, b) {
+  if (!a || !b) return false;
+  const hashA = typeof a.hash === 'string' ? a.hash.trim() : '';
+  const hashB = typeof b.hash === 'string' ? b.hash.trim() : '';
+  if (hashA && hashB) return hashA === hashB;
+  const pathA = normalizePathForCompare(a.path || '');
+  const pathB = normalizePathForCompare(b.path || '');
+  if (pathA && pathB) return pathA === pathB;
+  return false;
+}
+
 /**
- * 计算会话隔离存储键：真会话用 sessionId，草稿会话用 queueKeyFor(activeSession)，首页落 HOME_DRAFT_KEY。
+ * 计算会话隔离存储键：
+ * - 真会话用 sessionId，草稿会话用 queueKeyFor(activeSession)；
+ * - 锁定在无历史会话工作区时按锁定项目隔离（绝不混入首页或其他项目）；
+ * - 未锁定首页落 HOME_DRAFT_KEY。
  */
-export function inlineCommentSessionKey({ sessionId = null, activeSession = null } = {}) {
+export function inlineCommentSessionKey({
+  sessionId = null,
+  activeSession = null,
+  isLocked = false,
+  lockedProjectPath = '',
+  lockedProjectHash = '',
+} = {}) {
   if (typeof sessionId === 'string' && sessionId.trim()) return sessionId.trim();
   if (activeSession && typeof activeSession === 'object') {
     if (activeSession.sessionId) return activeSession.sessionId;
     if (activeSession.projectHash || activeSession.draftId) return queueKeyFor(activeSession);
+  }
+  if (isLocked) {
+    const hash = typeof lockedProjectHash === 'string' ? lockedProjectHash.trim() : '';
+    const normPath = normalizePathForCompare(lockedProjectPath || '');
+    if (hash || normPath) return `locked:${hash || normPath}`;
   }
   return HOME_DRAFT_KEY;
 }
@@ -289,17 +347,20 @@ export function inlineCommentSessionKey({ sessionId = null, activeSession = null
  * 解析文件/产物行内评论回填到聊天输入框的唯一 targetKey：
  * - 当存在明确 sessionId 时，复用 diffAnnotations.resolveComposerTargetKey 严格校验对应会话在主区打开，
  *   绝不跨会话静默错填；
- * - 无 sessionId 且未锁定面板时，精确路由到当前聚焦窗格（草稿/会话）或首页 HOME_DRAFT_KEY；
- * - 已锁定面板但对应会话未在主区任何活跃窗格打开时，返回 `{ matched: false, targetKey: null, reason: 'session-not-open' }`。
+ * - 已锁定面板且无 sessionId 时，严禁跨项目回落到其他项目的活动会话或首页草稿；
+ * - 未锁定面板且无 sessionId 时，精确路由到当前聚焦窗格（草稿/会话）或首页 HOME_DRAFT_KEY。
  */
 export function resolveInlineComposerTarget({
   sessionId = null,
   activeSession = null,
   isLocked = false,
+  lockedProjectPath = '',
+  lockedProjectHash = '',
   paneSessions = [],
   paneCount = null,
   activeTabIndex = 0,
   selectedSession = null,
+  selectedProject = null,
 } = {}) {
   const targetSid = (typeof sessionId === 'string' && sessionId.trim())
     ? sessionId.trim()
@@ -326,14 +387,41 @@ export function resolveInlineComposerTarget({
   const focusedPane = openPanes[safeIdx] || null;
 
   if (isLocked) {
+    const hasLockedProject = Boolean(
+      (typeof lockedProjectHash === 'string' && lockedProjectHash.trim())
+      || (typeof lockedProjectPath === 'string' && lockedProjectPath.trim()),
+    );
+    const lockedRef = hasLockedProject
+      ? { hash: lockedProjectHash || '', path: lockedProjectPath || '' }
+      : null;
+
     if (activeSession?.draftId) {
+      if (
+        lockedRef
+        && !sameProjectIdentity({ hash: activeSession.projectHash, path: activeSession.projectPath }, lockedRef)
+      ) {
+        return { matched: false, targetKey: null, reason: 'session-not-open' };
+      }
       const targetKey = queueKeyFor(activeSession);
       const matched = openPanes.find((p) => p && queueKeyFor(p) === targetKey);
       if (matched) return { matched: true, targetKey, reason: 'locked-draft-pane' };
       return { matched: false, targetKey: null, reason: 'session-not-open' };
     }
-    if (!focusedPane) return { matched: true, targetKey: HOME_DRAFT_KEY, reason: 'home-draft' };
-    return { matched: false, targetKey: null, reason: 'session-not-open' };
+
+    // 锁定在无历史会话工作区：主区已打开任意会话或首页选中的并非同一锁定项目，一律拒填
+    if (focusedPane) {
+      return { matched: false, targetKey: null, reason: 'session-not-open' };
+    }
+    if (lockedRef) {
+      const homeRef = selectedProject
+        ? { hash: selectedProject.hash || '', path: selectedProject.path || '' }
+        : null;
+      if (homeRef && sameProjectIdentity(homeRef, lockedRef)) {
+        return { matched: true, targetKey: HOME_DRAFT_KEY, reason: 'home-draft' };
+      }
+      return { matched: false, targetKey: null, reason: 'session-not-open' };
+    }
+    return { matched: true, targetKey: HOME_DRAFT_KEY, reason: 'home-draft' };
   }
 
   if (focusedPane) {
