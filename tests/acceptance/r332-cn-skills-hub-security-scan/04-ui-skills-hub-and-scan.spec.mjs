@@ -315,7 +315,7 @@ test('T24 [UI·上传本地中文 .zip 体检弹窗：安全安装、内容类�
     await expect(confirmBtn).toBeEnabled();
     await confirmBtn.click();
     await expect(dlg).toBeHidden({ timeout: 10_000 });
-    expect(fs.existsSync(path.join(srv.skillsDir, 'crit-content-skill', 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(srv.skillsDir, 'crit-content', 'SKILL.md'))).toBe(true);
 
     // 3. 上传结构硬阻断 hardBlocked: true 包 -> 禁止勾选绕过，安装按钮持续禁用，磁盘零写入
     await fileInput.setInputFiles(hardBlockedZipPath);
@@ -327,6 +327,7 @@ test('T24 [UI·上传本地中文 .zip 体检弹窗：安全安装、内容类�
     }
     await dlg.getByRole('button', { name: /取消|关闭/ }).first().click();
     await expect(dlg).toBeHidden({ timeout: 5_000 });
+    expect(fs.existsSync(path.join(srv.skillsDir, 'hard-blocked-elf'))).toBe(false);
     expect(fs.existsSync(path.join(srv.skillsDir, 'hard-bin-skill'))).toBe(false);
   });
 });
