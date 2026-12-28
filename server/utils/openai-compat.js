@@ -513,6 +513,7 @@ export function createThinkTagParser() {
   // 在围栏内探测闭合行
   let fenceClosePhase = false;
   let fenceCloseOnlyWs = true;
+  let fenceCloseSeenWsAfterFence = false;
 
   // 行内反引号跨度（仅存整型计数，零长行 O(n^2)）
   let inInlineCode = false;
@@ -564,6 +565,7 @@ export function createThinkTagParser() {
     lineStartFenceLen = 0;
     fenceClosePhase = false;
     fenceCloseOnlyWs = true;
+    fenceCloseSeenWsAfterFence = false;
   };
 
   const finalizeTickRun = () => {
@@ -797,6 +799,7 @@ export function createThinkTagParser() {
           return;
         }
         if (ch === ' ' || ch === '\t' || ch === '\r') {
+          fenceCloseSeenWsAfterFence = true;
           lineStartBuf += ch;
           if (lineStartBuf.length >= MAX_LINE_START_BUF) {
             const s = lineStartBuf;
@@ -805,11 +808,11 @@ export function createThinkTagParser() {
           }
           return;
         }
-        if (fenceCloseOnlyWs && ch === fenceChar && lineStartBuf.trim().length > 0 && /^[\s]*[`~]+$/.test(lineStartBuf)) {
+        if (fenceCloseOnlyWs && !fenceCloseSeenWsAfterFence && ch === fenceChar) {
           lineStartFenceLen += 1;
           lineStartBuf += ch;
           if (lineStartBuf.length >= MAX_LINE_START_BUF) {
-            // 超长闭合符依然只计长度
+            // 超长闭合符依然只计长度，不依赖被清空的 lineStartBuf
             emitCurrent(lineStartBuf);
             lineStartBuf = '';
           }
@@ -835,6 +838,7 @@ export function createThinkTagParser() {
         if (lineStartFenceLen >= fenceLen) {
           fenceClosePhase = true;
           fenceCloseOnlyWs = true;
+          fenceCloseSeenWsAfterFence = false;
         }
         return;
       }

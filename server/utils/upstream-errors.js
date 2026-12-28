@@ -1517,8 +1517,9 @@ export function diagnoseUpstreamError({
     return finalize({ category: 'network_non_retryable', outStatus: 502, baseNoRetry: true, baseFailoverable: false, keyStateHint: null });
   }
 
-  // #11 gateway_transient
-  if (fetchKind === 'connect' || effStatus === 502 || effStatus === 503 || effStatus === 504 || effStatus === 529 || effStatus === 408) {
+  // #11 gateway_transient（仅原始 HTTP 或 200+error 显式携带数字 codeStatus 时才归入；无数字 codeStatus 的 200+error 归 #14 unknown）
+  const hasExplicitStatus = !is200Error || Number.isInteger(codeStatus);
+  if (fetchKind === 'connect' || (hasExplicitStatus && (effStatus === 502 || effStatus === 503 || effStatus === 504 || effStatus === 529 || effStatus === 408))) {
     if (notReply) {
       return finalize({ category: 'unknown', outStatus: 502, baseNoRetry: true, baseFailoverable: false, keyStateHint: null });
     }
@@ -1531,7 +1532,7 @@ export function diagnoseUpstreamError({
   }
 
   // #14 unknown
-  if (notReply) {
+  if (notReply || (is200Error && !Number.isInteger(codeStatus))) {
     return finalize({ category: 'unknown', outStatus: 502, baseNoRetry: true, baseFailoverable: false, keyStateHint: null });
   }
   return finalize({ category: 'unknown', outStatus: effStatus || 502, baseNoRetry: false, baseFailoverable: false, keyStateHint: null });

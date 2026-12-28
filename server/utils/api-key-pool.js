@@ -259,13 +259,6 @@ export class ApiKeyPool {
     return null;
   }
 
-  advanceCursorAfter(index) {
-    if (this.strategy !== 'round_robin' || this.slots.length === 0) return;
-    if (typeof index === 'number' && index >= 0) {
-      this.cursor = (index + 1) % this.slots.length;
-    }
-  }
-
   getExhaustedResponse(now = Date.now()) {
     this._expireCooldowns(now);
     const enabled = this.getEnabledSlots();
