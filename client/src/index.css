@@ -3575,6 +3575,28 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 .tc-tx { padding-right: 10px; white-space: pre; }
 .tc-wd-add { background: var(--cg-add-2); color: inherit; border-radius: 3px; }
 .tc-wd-del { background: var(--cg-del-2); color: inherit; border-radius: 3px; }
+.tc-dl-annotatable { cursor: pointer; transition: background-color .1s; }
+.tc-dl-annotatable:hover { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--color-accent) 60%, transparent); }
+.tc-dl[data-diff-annotated="1"] { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--color-accent) 55%, transparent); }
+.tc-dl[data-diff-selected="1"] {
+  background: color-mix(in srgb, var(--color-accent) 16%, transparent);
+  box-shadow: inset 3px 0 0 var(--color-accent);
+}
+.tc-dl[data-diff-line="add"][data-diff-selected="1"] {
+  background: color-mix(in srgb, var(--color-accent) 16%, var(--cg-add));
+}
+.tc-dl[data-diff-line="del"][data-diff-selected="1"] {
+  background: color-mix(in srgb, var(--color-accent) 16%, var(--cg-del));
+}
+.tc-diff-note-slot {
+  position: sticky; left: 0;
+  font-family: var(--font-ui);
+  max-width: min(100%, 560px);
+  padding: 6px 8px;
+  border-top: 1px solid var(--cg-line);
+  border-bottom: 1px solid var(--cg-line);
+  background: var(--cg-fill);
+}
 
 /* r158 折叠行(过程条摘要行、工作组头、思考折叠行、工具调用组头、聊天模式折叠条、子代理 / 工作流卡头行):
    没有展开箭头,与正文靠颜色区分 —— 比正文淡、对比度仍 ≥ 4.5;悬停回到正文色。内部文字与非状态图标继承。 */
