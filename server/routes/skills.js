@@ -69,15 +69,15 @@ router.use('/skills', (_req, res, next) => {
 });
 
 const BUILTIN_SKILLS_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'builtin-skills');
-const ID_RE = /^(?!\.+$)[a-zA-Z0-9._-]+$/;
 const GH_HEADERS = { 'User-Agent': 'claude-gui-skills', 'Accept': 'application/vnd.github+json' };
 const ghApiBase = () => (process.env.CGUI_GITHUB_API_BASE || 'https://api.github.com').replace(/\/+$/, '');
 const ghRawBase = () => (process.env.CGUI_GITHUB_RAW_BASE || 'https://raw.githubusercontent.com').replace(/\/+$/, '');
 const DESC_CAP = 30;
-const REPO_SEG_RE = /^[A-Za-z0-9._-]+$/;
+const REPO_SEG_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const HOST_RE = /^(github|gitee)$/;
 const BRANCH_CHAR_RE = /^[A-Za-z0-9._/-]{1,120}$/;
 const REMOTE_FILE_TIMEOUT_MS = 15_000;
+const MAX_API_JSON_BYTES = 10 * 1024 * 1024;
 
 function isSafeRepoSlug(repo) {
   if (typeof repo !== 'string') return false;
@@ -119,16 +119,21 @@ function parseStrictIds(rawIds, { required = true } = {}) {
     }
     return null;
   }
-  const seen = new Set();
+  const seenExact = new Set();
+  const seenLower = new Map(); // lower -> first exact id
   const out = [];
   for (const item of rawIds) {
     if (!isValidSkillId(item)) {
       throw new SkillServiceError('SKILL_INVALID_ID', 400, 'ids 包含非法技能 ID');
     }
-    if (!seen.has(item)) {
-      seen.add(item);
-      out.push(item);
+    if (seenExact.has(item)) continue;
+    const lower = item.toLowerCase();
+    if (seenLower.has(lower)) {
+      throw new SkillServiceError('SKILL_INVALID_INPUT', 400, 'ids 包含跨平台大小写冲突的技能名称');
     }
+    seenExact.add(item);
+    seenLower.set(lower, item);
+    out.push(item);
   }
   return out;
 }
@@ -205,7 +210,7 @@ const SOURCES = [
   { id: 'garden', name: 'Garden Skills', repo: 'ConardLi/garden-skills', url: 'https://github.com/ConardLi/garden-skills' },
 ];
 
-const HOSTS = {
+const HOSTS = Object.assign(Object.create(null), {
   github: {
     label: 'GitHub', domain: 'github.com',
     api: (repo) => `${ghApiBase()}/repos/${encodePathSegments(repo)}`,
@@ -220,8 +225,8 @@ const HOSTS = {
     raw: (repo, branch, p) => `https://gitee.com/${encodePathSegments(repo)}/raw/${encodePathSegments(branch)}/${encodePathSegments(p)}`,
     rateHint: 'Gitee API 限流,请稍后重试',
   },
-};
-const hostOf = (h) => HOSTS[h] || HOSTS.github;
+});
+const hostOf = (h) => (typeof h === 'string' && Object.hasOwn(HOSTS, h) ? HOSTS[h] : HOSTS.github);
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -275,17 +280,19 @@ function locateSkills(tree, repoName = '') {
   const out = [];
   let rootMd = false;
   for (const t of tree) {
-    if (t.type !== 'blob') continue;
+    if (t.type !== 'blob' || typeof t.path !== 'string') continue;
+    if (t.path.startsWith('/') || t.path.split('/').some((seg) => seg === '..')) continue;
     if (/^SKILL\.md$/i.test(t.path)) { rootMd = true; continue; }
     const m = t.path.match(/^(?:(.*)\/)?([^/]+)\/SKILL\.md$/i);
     if (!m) continue;
     if (m[1] && /(^|\/)(node_modules|\.[^/]+)(\/|$)/.test(m[1])) continue;
     const id = m[2];
+    if (!isValidSkillId(id)) continue;
     if (seen.has(id)) continue;
     seen.add(id);
     out.push({ id, root: t.path.replace(/\/SKILL\.md$/i, '') });
   }
-  if (rootMd && repoName && ID_RE.test(repoName) && !seen.has(repoName)) out.push({ id: repoName, root: '' });
+  if (rootMd && repoName && isValidSkillId(repoName) && !seen.has(repoName)) out.push({ id: repoName, root: '' });
   return out;
 }
 const mdPath = (root) => (root ? `${root}/SKILL.md` : 'SKILL.md');
@@ -298,14 +305,30 @@ const TTL = 60 * 60 * 1000;
 
 async function ghJson(url, hostLabel = 'GitHub') {
   let r;
-  try { r = await gfetch(url, { headers: GH_HEADERS, signal: AbortSignal.timeout(REMOTE_FILE_TIMEOUT_MS) }); }
-  catch (e) { const err = new Error(`无法连接 ${hostLabel}(网络受限?可尝试代理):${sanitizePublicErrorMessage(e?.message, '网络错误', 120)}`); err.status = 502; throw err; }
+  try {
+    r = await gfetch(url, {
+      headers: GH_HEADERS,
+      signal: AbortSignal.timeout(REMOTE_FILE_TIMEOUT_MS),
+      maxBytes: MAX_API_JSON_BYTES,
+    });
+  } catch (e) {
+    const err = new Error(`无法连接 ${hostLabel}(网络受限?可尝试代理):${sanitizePublicErrorMessage(e?.message, '网络错误', 120)}`);
+    err.status = 502;
+    throw err;
+  }
   if (!r.ok) { const e = new Error(`${hostLabel} API ${r.status}`); e.status = r.status; throw e; }
   const ct = r.headers.get('content-type') || '';
   if (!ct.includes('json')) {
     const e = new Error(`${hostLabel} 未返回 JSON(可能被网络拦截或需代理)`); e.status = 502; throw e;
   }
-  return r.json();
+  const buf = await readResponseBufferCapped(r, MAX_API_JSON_BYTES, null);
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch {
+    const e = new Error(`${hostLabel} 返回了非法 JSON`);
+    e.status = 502;
+    throw e;
+  }
 }
 
 async function ghDefaultBranch(repo, host = 'github') {
@@ -329,7 +352,10 @@ async function loadRepo(repo, branchArg, force = false, host = 'github') {
     skills = await Promise.all(located.map(async (s) => {
       let name = s.id, description = '', version = null;
       try {
-        const raw = await gfetch(h.raw(repo, branch, mdPath(s.root)), { signal: AbortSignal.timeout(REMOTE_FILE_TIMEOUT_MS) });
+        const raw = await gfetch(h.raw(repo, branch, mdPath(s.root)), {
+          signal: AbortSignal.timeout(REMOTE_FILE_TIMEOUT_MS),
+          maxBytes: MAX_SINGLE_FILE_BYTES,
+        });
         if (raw.ok) {
           const mdBuf = await readResponseBufferCapped(raw, MAX_SINGLE_FILE_BYTES, null);
           const fm = parseSkillFrontmatter(mdBuf.toString('utf8'));
@@ -435,7 +461,10 @@ async function stageFromRemoteRepo({
           const rel = relPaths[curIdx];
           const target = join(skillDir, ...rel.split('/'));
           await mkdir(dirname(target), { recursive: true });
-          const raw = await gfetch(h.raw(repo, branch, f.path), { signal: AbortSignal.timeout(REMOTE_FILE_TIMEOUT_MS) });
+          const raw = await gfetch(h.raw(repo, branch, f.path), {
+            signal: AbortSignal.timeout(REMOTE_FILE_TIMEOUT_MS),
+            maxBytes: MAX_SINGLE_FILE_BYTES,
+          });
           if (!raw.ok) throw new SkillServiceError('SKILL_FETCH_FAILED', 502, `下载 ${rel} 失败 (HTTP ${raw.status})`);
           const buf = await readResponseBufferCapped(raw, MAX_SINGLE_FILE_BYTES, budgetState);
           await writeFile(target, buf);
@@ -782,13 +811,17 @@ router.post('/skills/stage', async (req, res) => {
       if (src.branch && !isSafeBranchName(src.branch)) {
         throw new SkillServiceError('SKILL_INVALID_INPUT', 400, '该技能来源分支名不合法，无法自动更新');
       }
+      const srcHost = src.host || 'github';
+      if (typeof srcHost !== 'string' || !Object.hasOwn(HOSTS, srcHost)) {
+        throw new SkillServiceError('SKILL_INVALID_INPUT', 400, '该技能来源托管平台不合法，无法自动更新');
+      }
       const remoteId = typeof src.remoteSkillId === 'string' && isValidSkillId(src.remoteSkillId)
         ? src.remoteSkillId
         : id;
       return res.json(await stageFromRemoteRepo({
         repo: src.repo,
         branchArg: src.branch || '',
-        host: src.host || 'github',
+        host: srcHost,
         idEntries: [{ remoteId, localId: id }],
         force: true,
         sourceType: 'update',
@@ -816,15 +849,38 @@ router.post('/skills/stage/archive', (req, res) => {
     });
   }
 
-  const declaredLen = Number(req.headers['content-length']);
-  if (Number.isFinite(declaredLen) && declaredLen > MAX_ZIP_BYTES) {
+  const sendTooLargeAndClose = () => {
+    if (res.headersSent) return;
     res.setHeader('Connection', 'close');
-    res.once('finish', () => req.destroy());
-    return res.status(413).json({
+    // 零缓冲丢弃已入队内核的数据并带兜底上限/超时断开，避免在客户端未读完 413 响应前发送早 RST 引发 write EPIPE
+    let drained = 0;
+    const drainCap = MAX_ZIP_BYTES + 2 * 1024 * 1024;
+    const killTimer = setTimeout(() => {
+      if (!req.destroyed) req.destroy();
+    }, 1000);
+    killTimer.unref?.();
+    const clearKill = () => clearTimeout(killTimer);
+    req.once('end', clearKill);
+    req.once('close', clearKill);
+    req.on('data', (c) => {
+      drained += c.length;
+      if (drained > drainCap && !req.destroyed) {
+        clearTimeout(killTimer);
+        req.destroy();
+      }
+    });
+    req.resume();
+    res.status(413).json({
       ok: false,
       code: 'SKILL_ARCHIVE_TOO_LARGE',
       error: '上传压缩包体积超过 15 MiB 上限，已中止接收',
     });
+  };
+
+  const declaredLen = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_ZIP_BYTES) {
+    sendTooLargeAndClose();
+    return;
   }
 
   const uploadName = decodeUploadName(String(req.headers['x-upload-name'] || ''));
@@ -832,28 +888,19 @@ router.post('/skills/stage/archive', (req, res) => {
   let total = 0;
   let aborted = false;
 
-  req.on('data', (chunk) => {
+  const onData = (chunk) => {
     if (aborted) return;
     total += chunk.length;
     if (total > MAX_ZIP_BYTES) {
       aborted = true;
       chunks.length = 0;
-      req.pause();
-      if (!res.headersSent) {
-        res.setHeader('Connection', 'close');
-        res.once('finish', () => req.destroy());
-        res.status(413).json({
-          ok: false,
-          code: 'SKILL_ARCHIVE_TOO_LARGE',
-          error: '上传压缩包体积超过 15 MiB 上限，已中止接收',
-        });
-      } else {
-        req.destroy();
-      }
+      req.off('data', onData);
+      sendTooLargeAndClose();
       return;
     }
     chunks.push(chunk);
-  });
+  };
+  req.on('data', onData);
 
   req.on('error', () => {
     if (!aborted && !res.headersSent) {
@@ -1100,23 +1147,27 @@ router.get('/skills/sources-map', async (_req, res) => {
 // ── 检查更新（支持 remoteSkillId 映射与根目录空串 root） ──────────────────────────
 router.post('/skills/check-updates', async (_req, res) => {
   const sources = await readSkillSources();
-  const updates = {};
+  const updates = Object.create(null);
   const groups = new Map();
   for (const [id, src] of Object.entries(sources)) {
     if (!src?.repo || typeof src?.root !== 'string') continue;
-    const key = `${src.host || 'github'}:${src.repo}@${src.branch || ''}`;
+    if (!isValidSkillId(id) || !isSafeRepoSlug(src.repo)) continue;
+    if (src.branch && !isSafeBranchName(src.branch)) continue;
+    const hostKey = src.host || 'github';
+    if (typeof hostKey !== 'string' || !Object.hasOwn(HOSTS, hostKey)) continue;
+    const key = `${hostKey}:${src.repo}@${src.branch || ''}`;
     if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push([id, src]);
+    groups.get(key).push([id, src, hostKey]);
   }
   await Promise.all([...groups.values()].map(async (entries) => {
-    const src0 = entries[0][1];
-    const h = hostOf(src0.host || 'github');
+    const [, src0, hostKey0] = entries[0];
+    const h = hostOf(hostKey0);
     let dirShas = null;
     if (entries.some(([, s]) => s.sha)) {
       try {
-        const branch = src0.branch || await ghDefaultBranch(src0.repo, src0.host || 'github');
+        const branch = src0.branch || await ghDefaultBranch(src0.repo, hostKey0);
         const treeRes = await ghJson(h.tree(src0.repo, branch), h.label);
-        dirShas = {};
+        dirShas = Object.create(null);
         for (const t of treeRes.tree || []) if (t.type === 'tree') dirShas[t.path] = t.sha;
         if (typeof treeRes.sha === 'string') dirShas[''] = treeRes.sha;
       } catch { dirShas = null; }
@@ -1125,14 +1176,18 @@ router.post('/skills/check-updates', async (_req, res) => {
       const localMd = await readSkillMdNoFollow(join(getSkillsDir(), id));
       if (localMd === null) return;
       const local = parseSkillFrontmatter(localMd).version;
-      if (src.sha && dirShas?.[src.root]) {
+      if (src.sha && dirShas && Object.hasOwn(dirShas, src.root) && dirShas[src.root]) {
         updates[id] = { local, remote: null, hasUpdate: src.sha !== dirShas[src.root], via: 'sha' };
         return;
       }
       try {
-        const r = await gfetch(h.raw(src.repo, src.branch, mdPath(src.root)), { signal: AbortSignal.timeout(15000) });
+        const r = await gfetch(h.raw(src.repo, src.branch, mdPath(src.root)), {
+          signal: AbortSignal.timeout(REMOTE_FILE_TIMEOUT_MS),
+          maxBytes: MAX_SINGLE_FILE_BYTES,
+        });
         if (!r.ok) return;
-        const remoteText = await r.text();
+        const remoteBuf = await readResponseBufferCapped(r, MAX_SINGLE_FILE_BYTES, null);
+        const remoteText = remoteBuf.toString('utf8');
         const remote = parseSkillFrontmatter(remoteText).version;
         const hasUpdate = local && remote ? local !== remote : localMd !== remoteText;
         updates[id] = { local, remote, hasUpdate, via: local && remote ? 'version' : 'content' };
@@ -1247,6 +1302,14 @@ router.post('/skills/update', async (req, res) => {
       error: '该 skill 来源分支名不合法,无法自动更新',
     });
   }
+  const srcHost = src.host || 'github';
+  if (typeof srcHost !== 'string' || !Object.hasOwn(HOSTS, srcHost)) {
+    return res.status(400).json({
+      ok: false,
+      code: 'SKILL_INVALID_INPUT',
+      error: '该 skill 来源托管平台不合法,无法自动更新',
+    });
+  }
 
   try {
     const beforeMd = await readSkillMdNoFollow(join(getSkillsDir(), id)) || '';
@@ -1254,7 +1317,7 @@ router.post('/skills/update', async (req, res) => {
     const staged = await stageFromRemoteRepo({
       repo: src.repo,
       branchArg: src.branch || '',
-      host: src.host || 'github',
+      host: srcHost,
       idEntries: [{ remoteId, localId: id }],
       force: true,
       sourceType: 'update',

@@ -27,6 +27,7 @@ const {
   SkillServiceError,
   buildIsolatedGitEnv,
   commitStageSession,
+  createSkillPinnedDispatcher,
   deleteStageSession,
   getSkillsDir,
   getStageSessionForTest,
@@ -40,8 +41,10 @@ const {
   sweepSkillStageOnBoot,
 } = await import('../../server/services/skill-staging.js');
 const {
+  hostOf,
   isSafeBranchName,
   isSafeRepoSlug,
+  locateSkills,
   parseStrictIds,
   skillsBodyErrorHandler,
 } = await import('../../server/routes/skills.js');
@@ -383,6 +386,52 @@ try {
     skillsBodyErrorHandler(parseErr, remoteReq, res401, () => { throw new Error('不应调用 next'); });
     assert.equal(res401.state.status, 401);
     assert.equal(res401.state.headers['cache-control'], 'no-store');
+  });
+
+  await run('10. [R3-重要1/3/4+建议] 禁前导点/下划线 ID、引号含空格/正斜杠路径脱敏、HOSTS 原型安全、批内大小写判重与 Pinned 二次 IP 校验', async () => {
+    for (const hiddenId of ['.hidden', '.cgui-installing-123', '_internal', '-leading-dash']) {
+      assert.equal(isValidSkillId(hiddenId), false, `隐身/前导符号 ID 须被拒: ${hiddenId}`);
+    }
+
+    // 正斜杠 Windows 路径 + 引号内含空格 POSIX/Windows 绝对路径整段脱敏 + 超长输入耗时 < 50ms
+    const sWinSlash = sanitizePublicErrorMessage('failed at C:/Users/alice/secret/app.js');
+    assert.ok(!sWinSlash.includes('C:/Users/alice'), `正斜杠 Windows 路径未脱敏: ${sWinSlash}`);
+    const sQuotedPosix = sanitizePublicErrorMessage("open '/Users/alice/claude gui/secret file.txt' failed");
+    assert.ok(!sQuotedPosix.includes('claude gui') && !sQuotedPosix.includes('/Users/alice'), `引号含空格 POSIX 路径未脱敏: ${sQuotedPosix}`);
+    const sQuotedWin = sanitizePublicErrorMessage('open "C:/Users/alice/my dir/secret.key" failed');
+    assert.ok(!sQuotedWin.includes('my dir') && !sQuotedWin.includes('C:/Users'), `引号含空格 Windows 路径未脱敏: ${sQuotedWin}`);
+    const t0 = performance.now();
+    sanitizePublicErrorMessage('/Users/x/'.repeat(30_000));
+    assert.ok(performance.now() - t0 < 50);
+
+    // HOSTS 原型键安全
+    assert.equal(hostOf('toString').domain, 'github.com');
+    assert.equal(hostOf('__proto__').domain, 'github.com');
+    assert.equal(hostOf('constructor').domain, 'github.com');
+    assert.equal(hostOf('gitee').domain, 'gitee.com');
+
+    // parseStrictIds 批内跨平台大小写冲突阻断
+    assert.throws(
+      () => parseStrictIds(['Foo', 'foo'], { required: true }),
+      (e) => e instanceof SkillServiceError && e.status === 400 && e.code === 'SKILL_INVALID_INPUT',
+    );
+
+    // locateSkills 拒绝含 .. 与前导点/下划线目录名
+    const located = locateSkills([
+      { type: 'blob', path: '../escape/SKILL.md' },
+      { type: 'blob', path: '.hidden/SKILL.md' },
+      { type: 'blob', path: '_private/SKILL.md' },
+      { type: 'blob', path: 'good-skill/SKILL.md' },
+    ], 'demo');
+    assert.deepEqual(located, [{ id: 'good-skill', root: 'good-skill' }]);
+
+    // createSkillPinnedDispatcher 对含私网 IP 或空数组 pinnedRecords 二次阻断（不抛 TypeError）
+    const dPriv = createSkillPinnedDispatcher('example.com', {
+      pinnedRecords: [{ address: '127.0.0.1', family: 4 }],
+    });
+    const dEmpty = createSkillPinnedDispatcher('example.com', { pinnedRecords: [] });
+    await dPriv.close().catch(() => {});
+    await dEmpty.close().catch(() => {});
   });
 } catch (err) {
   failure = err;

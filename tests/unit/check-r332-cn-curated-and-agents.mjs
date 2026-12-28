@@ -167,6 +167,9 @@ try {
   await run('5. [R2-重要6/11/建议] 镜像禁非 443 端口与 repo/branch 穿越、大小写安装态识别与 deleteAgentsSkill 锁内 lstat', async () => {
     const fakePublicLookup = async () => [{ address: '93.184.216.34', family: 4 }];
     assert.equal((await validateCuratedMirrorUrl('https://mirror.example:8443/index.json', { lookup: fakePublicLookup })).ok, false);
+    assert.equal((await validateCuratedMirrorUrl('https://metadata.goog/index.json', { lookup: fakePublicLookup })).ok, false);
+    assert.equal((await validateCuratedMirrorUrl('https://nas.lan/index.json', { lookup: fakePublicLookup })).ok, false);
+    assert.equal((await validateCuratedMirrorUrl('https://router.home.arpa/index.json', { lookup: fakePublicLookup })).ok, false);
 
     const baseItem = {
       id: 'cn-extra-safe',

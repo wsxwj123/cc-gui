@@ -3,7 +3,7 @@
 import zlib from 'node:zlib';
 import { matchFrontmatterLine } from '../services/native-catalog-parse.js';
 
-export const SKILL_ID_RE = /^(?!\.+$)[A-Za-z0-9._-]{1,128}$/;
+export const SKILL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const MAX_ZIP_BYTES = 15 * 1024 * 1024;
 export const MAX_ZIP_TOTAL_ENTRIES = 1000;
 export const MAX_SKILL_FILES = 200;
@@ -84,7 +84,7 @@ export function sanitizeIdCandidate(raw) {
   s = segs.length ? segs[segs.length - 1] : '';
   s = s.replace(/\.(?:zip|git|md)$/i, '');
   s = s.replace(/\s+/g, '-').replace(/[^A-Za-z0-9._-]/g, '');
-  s = s.replace(/^[-.]+|[-.]+$/g, '');
+  s = s.replace(/^[-._]+|[-.]+$/g, '');
   if (!s || s.length > 128) return null;
   return isValidSkillId(s) ? s : null;
 }

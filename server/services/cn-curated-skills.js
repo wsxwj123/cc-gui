@@ -109,7 +109,18 @@ export async function validateCuratedMirrorUrl(rawUrl, { lookup = dns.lookup, ti
   if (u.username || u.password) return { ok: false, reason: 'credentials_forbidden' };
   if (u.port && u.port !== '443') return { ok: false, reason: 'blocked_port' };
   const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+  if (
+    !host
+    || host === 'localhost'
+    || host === 'metadata'
+    || host === 'metadata.goog'
+    || host === 'instance-data'
+    || host.endsWith('.localhost')
+    || host.endsWith('.local')
+    || host.endsWith('.internal')
+    || host.endsWith('.lan')
+    || host.endsWith('.home.arpa')
+  ) {
     return { ok: false, reason: 'blocked_host' };
   }
   if (net.isIP(host) !== 0) {

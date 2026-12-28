@@ -21,7 +21,7 @@ import {
 const ROW_CV = { contentVisibility: 'auto', containIntrinsicSize: 'auto 64px' };
 const MAX_ZIP_UPLOAD_BYTES = 15 * 1024 * 1024;
 const MAX_MD_UPLOAD_BYTES = 512 * 1024;
-const SKILL_ID_RE = /^(?!\.+$)[A-Za-z0-9._-]{1,128}$/;
+const SKILL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const WIN_RESERVED_ID_RE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)$/i;
 const FORBIDDEN_SKILL_IDS = new Set(['__proto__', 'prototype', 'constructor']);
 
@@ -55,7 +55,7 @@ function sanitizeSkillIdClient(raw) {
   const segs = raw.trim().split(/[/\\]+/).filter(Boolean);
   let s = segs.length ? segs[segs.length - 1] : '';
   s = s.replace(/\.(?:md|zip|git)$/i, '');
-  s = s.replace(/\s+/g, '-').replace(/[^A-Za-z0-9._-]/g, '').replace(/^[-.]+|[-.]+$/g, '');
+  s = s.replace(/\s+/g, '-').replace(/[^A-Za-z0-9._-]/g, '').replace(/^[-._]+|[-.]+$/g, '');
   return isValidSkillIdClient(s) ? s : '';
 }
 

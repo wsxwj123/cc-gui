@@ -9,27 +9,95 @@ import { request as httpsRequest } from 'https';
 import { detectLocalProxy } from '../routes/version-check.js';
 import { resolveGithubToken, invalidateGithubToken, withGithubAuth } from './github-token.js';
 
+const DEFAULT_PROXY_MAX_BYTES = 10 * 1024 * 1024;
+
 // 这里手写标准 CONNECT 隧道(等价 curl -x),仅 skills 的 GitHub/Gitee 请求用,
 // 不设任何全局代理、不碰 claude 子进程环境。仅网络层失败才回落;HTTP 4xx/5xx 正常返回。
-function proxyGet(url, proxyUrl, { headers = {}, timeoutMs = 20000, redirects = 2 } = {}) {
+function proxyGet(url, proxyUrl, {
+  headers = {},
+  timeoutMs = 20000,
+  redirects = 2,
+  signal = null,
+  maxBytes = DEFAULT_PROXY_MAX_BYTES,
+} = {}) {
+  const cap = Number.isFinite(Number(maxBytes)) && Number(maxBytes) > 0 ? Number(maxBytes) : DEFAULT_PROXY_MAX_BYTES;
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('请求已中止');
+      err.name = 'AbortError';
+      return reject(err);
+    }
     const u = new URL(url), p = new URL(proxyUrl);
+    let settled = false;
+    let activeReq = null;
+    let activeSocket = null;
     const creq = httpRequest({ host: p.hostname, port: Number(p.port) || 80, method: 'CONNECT', path: `${u.hostname}:${u.port || 443}` });
+
+    const cleanupSignal = () => {
+      if (signal && onAbort) {
+        try { signal.removeEventListener('abort', onAbort); } catch {}
+      }
+    };
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      cleanupSignal();
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const onAbort = () => {
+      const err = new Error('代理请求已中止');
+      err.name = 'AbortError';
+      try { activeReq?.destroy(err); } catch {}
+      try { activeSocket?.destroy(err); } catch {}
+      try { creq.destroy(err); } catch {}
+      done(err);
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+
     creq.setTimeout(timeoutMs, () => creq.destroy(new Error('代理连接超时')));
-    creq.on('error', reject);
+    creq.on('error', (err) => done(err));
     creq.on('connect', (cres, socket) => {
-      if (cres.statusCode !== 200) { socket.destroy(); return reject(new Error(`代理 CONNECT ${cres.statusCode}`)); }
+      if (settled) { socket.destroy(); return; }
+      activeSocket = socket;
+      if (cres.statusCode !== 200) { socket.destroy(); return done(new Error(`代理 CONNECT ${cres.statusCode}`)); }
       const req = httpsRequest(url, { createConnection: () => socket, agent: false, headers }, (r) => {
         if ([301, 302, 307, 308].includes(r.statusCode) && r.headers.location && redirects > 0) {
           r.resume(); // 丢弃 body
-          return resolve(proxyGet(new URL(r.headers.location, url).href, proxyUrl, { headers, timeoutMs, redirects: redirects - 1 }));
+          cleanupSignal();
+          return proxyGet(new URL(r.headers.location, url).href, proxyUrl, {
+            headers,
+            timeoutMs,
+            redirects: redirects - 1,
+            signal,
+            maxBytes: cap,
+          }).then((v) => done(null, v), (e) => done(e));
+        }
+        const cl = Number(r.headers['content-length']);
+        if (Number.isFinite(cl) && cl > cap) {
+          const err = new Error(`代理响应体超出 ${cap} 字节上限`);
+          req.destroy(err);
+          return done(err);
         }
         const chunks = [];
-        r.on('data', (c) => chunks.push(c));
-        r.on('error', reject);
+        let total = 0;
+        r.on('data', (c) => {
+          if (settled) return;
+          total += c.length;
+          if (total > cap) {
+            chunks.length = 0;
+            const err = new Error(`代理响应体超出 ${cap} 字节上限`);
+            req.destroy(err);
+            done(err);
+            return;
+          }
+          chunks.push(c);
+        });
+        r.on('error', (err) => done(err));
         r.on('end', () => {
-          const buf = Buffer.concat(chunks);
-          resolve({
+          if (settled) return;
+          const buf = Buffer.concat(chunks, total);
+          done(null, {
             ok: r.statusCode >= 200 && r.statusCode < 300,
             status: r.statusCode,
             headers: { get: (k) => r.headers[String(k).toLowerCase()] ?? null },
@@ -39,8 +107,9 @@ function proxyGet(url, proxyUrl, { headers = {}, timeoutMs = 20000, redirects = 
           });
         });
       });
+      activeReq = req;
       req.setTimeout(timeoutMs, () => req.destroy(new Error('代理请求超时')));
-      req.on('error', reject);
+      req.on('error', (err) => done(err));
       req.end();
     });
     creq.end();
@@ -61,13 +130,16 @@ export async function gfetch(url, opts = {}, _noAuth = false) {
     const authed = withGithubAuth(url, headers, (await resolveGithubToken())?.token);
     if (authed) { headers = authed; usedToken = true; }
   }
+  const { maxBytes, ...fetchOpts } = opts;
+  const proxyOpts = { headers, signal: opts.signal, ...(maxBytes !== undefined ? { maxBytes } : {}) };
   let r;
   let viaProxy = false;
-  try { r = await fetch(url, { ...opts, headers }); }
+  try { r = await fetch(url, { ...fetchOpts, headers }); }
   catch (e) {
+    if (opts.signal?.aborted) throw e;
     const proxy = await localProxy();
     if (!proxy) throw e;
-    try { r = await proxyGet(url, proxy, { headers }); viaProxy = true; }
+    try { r = await proxyGet(url, proxy, proxyOpts); viaProxy = true; }
     catch { throw e; } // 代理也失败 → 抛原始直连错误(对用户更可读)
   }
   // 带注入令牌收到 401 = 令牌失效(吊销/过期/gh 已轮换):作废缓存,退回匿名重试一次。
@@ -77,7 +149,7 @@ export async function gfetch(url, opts = {}, _noAuth = false) {
   // 仅匿名请求值得换链路:带令牌后配额按令牌计,换出口 IP 无意义,白耗一次请求(判官 minor-2)。
   if (!usedToken && !viaProxy && r.status === 403 && url.startsWith('https://api.github.com/')) {
     const proxy = await localProxy();
-    if (proxy) { try { const pr = await proxyGet(url, proxy, { headers }); if (pr.ok) return pr; } catch { /* 保留原响应 */ } }
+    if (proxy) { try { const pr = await proxyGet(url, proxy, proxyOpts); if (pr.ok) return pr; } catch { /* 保留原响应 */ } }
   }
   return r;
 }

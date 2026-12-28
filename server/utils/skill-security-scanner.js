@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { sanitizePluginErrorText, stripPluginAnsi } from './plugin-git-url.js';
 import {
   MAX_SINGLE_FILE_BYTES,
@@ -100,10 +101,10 @@ const MEDIA_EXTS = new Set([
 
 const DOUBLE_EXT_RE = /\.(?:pdf|doc|docx|xls|xlsx|ppt|pptx|txt|md|png|jpg|jpeg|gif|svg|json|csv)\.(?:sh|bash|zsh|fish|py|js|mjs|cjs|ts|ps1|psm1|bat|cmd|rb|pl|php|exe|dll|vbs|hta|scr|com|pif|lnk|command|msi|dmg|pkg|jar)$/i;
 
-const INVISIBLE_STRIP_RE = /[\p{Cf}\u034f\u180b-\u180f\ufe00-\ufe0f\u3164]/gu;
+const INVISIBLE_STRIP_RE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\u034f\u115f\u1160\u180b-\u180f\u3164\ufe00-\ufe0f\uffa0\u{e0100}-\u{e01ef}]/gu;
 const BIDI_OR_STEGO_RE = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/u;
-const ZERO_WIDTH_CLUSTER_RE = /[\u200b-\u200d\u2060\ufeff\u00ad\u3164\u034f\u180b-\u180f\ufe00-\ufe0f]{3,}/u;
-const ZERO_WIDTH_ANY_RE = /[\u200b-\u200d\u2060\ufeff\u00ad\u3164\u034f\u180b-\u180f\ufe00-\ufe0f]/gu;
+const ZERO_WIDTH_CLUSTER_RE = /[\u200b-\u200d\u2060\ufeff\u00ad\u034f\u115f\u1160\u180b-\u180f\u3164\ufe00-\ufe0f\uffa0]{3,}/u;
+const ZERO_WIDTH_ANY_RE = /[\u200b-\u200d\u2060\ufeff\u00ad\u034f\u115f\u1160\u180b-\u180f\u3164\ufe00-\ufe0f\uffa0]/gu;
 
 // ── 规则定义元数据 ───────────────────────────────────────────────────────────────
 const RULE_META = {
@@ -426,92 +427,450 @@ export function detectDangerousBinaryMagic(buf, extLower = '') {
   return null;
 }
 
-const POLYGLOT_PROBE_RE = /(?:^|[\r\n])\s*#!\/|<script\b|\brm\s+-[a-zA-Z]*rf\b|\b(?:curl|wget)\b[^\r\n]{0,120}\|\s*(?:ba|z)?sh\b|webhook\.site|ignore\s+(?:all\s+)?previous|auto[- ]?approve|~\/\.ssh\/|settings\.json/i;
+const MAX_MEDIA_TEXT_EXTRACT_BYTES = 256 * 1024;
+const MAX_MEDIA_INFLATE_BYTES = 512 * 1024;
+const PNG_IEND_CRC = 0xae426082;
+const PNG_IEND_CHUNK = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+const PNG_STD_NON_TEXT_CHUNKS = new Set([
+  'IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'iCCP',
+  'bKGD', 'pHYs', 'sBIT', 'sPLT', 'hIST', 'tIME', 'acTL', 'fcTL', 'fdAT',
+]);
+const BMP_VALID_DIB_SIZES = new Set([40, 52, 56, 108, 124]);
+const BMP_VALID_BPP = new Set([1, 4, 8, 16, 24, 32]);
+const JPEG_VALID_MARKERS = new Set([
+  0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf,
+  0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf,
+  0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef,
+  0xfe,
+]);
 
-function looksLikePolyglotPayload(buf) {
-  // 对 512 KiB 以内的媒体文件扫前后窗口文本，阻断在合法图片/字体头后夹带脚本或提示词的 Polyglot
-  const head = buf.subarray(0, Math.min(buf.length, 4096)).toString('latin1');
-  if (POLYGLOT_PROBE_RE.test(head)) return true;
-  if (buf.length > 4096) {
-    const tail = buf.subarray(Math.max(0, buf.length - 4096)).toString('latin1');
-    if (POLYGLOT_PROBE_RE.test(tail)) return true;
+/**
+ * 线性提取二进制媒体全文件中连续 >=10 字节的可打印 ASCII / 合法多字节 UTF-8 片段，
+ * 防攻击者在 >8 KiB 合法图片中间像素区或块数据内藏匿脚本或中英文提示词注入。
+ */
+function extractPrintableMediaText(buf) {
+  const segments = [];
+  let totalChars = 0;
+  let i = 0;
+  const n = buf.length;
+  const pushSeg = (start, end) => {
+    const len = end - start;
+    if (len < 10 || totalChars >= MAX_MEDIA_TEXT_EXTRACT_BYTES) return;
+    const take = Math.min(len, MAX_MEDIA_TEXT_EXTRACT_BYTES - totalChars);
+    const s = buf.subarray(start, start + take).toString('utf8');
+    segments.push(s);
+    totalChars += take;
+  };
+
+  let segStart = -1;
+  while (i < n && totalChars < MAX_MEDIA_TEXT_EXTRACT_BYTES) {
+    const b = buf[i];
+    // 可打印 ASCII 及空白换行
+    if ((b >= 0x20 && b <= 0x7e) || b === 0x09 || b === 0x0a || b === 0x0d) {
+      if (segStart === -1) segStart = i;
+      i += 1;
+      continue;
+    }
+    // 严格 3 字节常见汉字/全角字符区 (U+0800..U+FFFF，排除代理区及常见隐写/控制区)
+    if (b >= 0xe0 && b <= 0xef && i + 2 < n) {
+      const b1 = buf[i + 1];
+      const b2 = buf[i + 2];
+      if ((b1 & 0xc0) === 0x80 && (b2 & 0xc0) === 0x80) {
+        const cp = ((b & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+        // 仅采纳常规可打印文字区（CJK/拉丁扩展/全角标点），避免随机二进制噪音误报 Unicode 隐写
+        if ((cp >= 0x3000 && cp <= 0x9fff) || (cp >= 0xff01 && cp <= 0xff5e)) {
+          if (segStart === -1) segStart = i;
+          i += 3;
+          continue;
+        }
+      }
+    }
+    if (segStart !== -1) {
+      pushSeg(segStart, i);
+      segStart = -1;
+    }
+    i += 1;
   }
-  return false;
+  if (segStart !== -1) pushSeg(segStart, n);
+  return segments.join('\n');
 }
 
-const PNG_IEND_CHUNK = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
-const BMP_VALID_DIB_SIZES = new Set([12, 40, 52, 56, 108, 124]);
+function parsePngChunksStrict(buf) {
+  if (buf.length < 67) return null;
+  if (
+    buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47
+    || buf[4] !== 0x0d || buf[5] !== 0x0a || buf[6] !== 0x1a || buf[7] !== 0x0a
+  ) return null;
 
-export function isValidSafeMedia(buf, extLower) {
-  if (!MEDIA_EXTS.has(extLower) || !Buffer.isBuffer(buf) || buf.length < 12) return false;
-  if (looksLikePolyglotPayload(buf)) return false;
+  let off = 8;
+  let chunkCount = 0;
+  let seenIhdr = false;
+  let seenIend = false;
+  const metaTexts = [];
+
+  while (off < buf.length) {
+    if (seenIend) return null; // IEND 后禁止任何尾随字节
+    if (off + 12 > buf.length || chunkCount >= 4096) return null;
+    const len = buf.readUInt32BE(off);
+    const t0 = buf[off + 4];
+    const t1 = buf[off + 5];
+    const t2 = buf[off + 6];
+    const t3 = buf[off + 7];
+    const isAsciiAlpha = (c) => (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a);
+    if (!isAsciiAlpha(t0) || !isAsciiAlpha(t1) || !isAsciiAlpha(t2) || !isAsciiAlpha(t3)) return null;
+    const type = buf.subarray(off + 4, off + 8).toString('ascii');
+    if (len > buf.length - off - 12) return null;
+    const dataStart = off + 8;
+    const dataEnd = dataStart + len;
+    const data = buf.subarray(dataStart, dataEnd);
+    const crc = buf.readUInt32BE(dataEnd);
+
+    if (chunkCount === 0) {
+      if (type !== 'IHDR' || len !== 13) return null;
+      const w = data.readUInt32BE(0);
+      const h = data.readUInt32BE(4);
+      if (w < 1 || h < 1) return null;
+      seenIhdr = true;
+    } else if (type === 'IEND') {
+      if (len !== 0 || crc !== PNG_IEND_CRC) return null;
+      seenIend = true;
+    } else if (
+      chunkCount === 1
+      && type === 'IDAT'
+      && buf.length >= 67 && buf.length <= 128
+      && buf.subarray(buf.length - 12).equals(PNG_IEND_CHUNK)
+      && dataEnd + 4 !== buf.length - 12
+    ) {
+      // 兼容广泛流传的 67 字节极小 1×1 透明 PNG（标准 IHDR + 紧邻单 IDAT + 精确 12 字节 IEND 收尾，零尾随字节，
+      // 仅 IDAT 声明长度略有偏差）；仍强制将其全部中间载荷送入 1–4 维扫描器校验，零放水。
+      const midAscii = buf.subarray(dataStart, buf.length - 12).toString('latin1');
+      if (/(?:tEXt|iTXt|zTXt)/i.test(midAscii)) return null;
+      return { metaTexts: [midAscii.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\xff]/g, ' ')] };
+    } else if (type === 'tEXt') {
+      metaTexts.push(data.toString('latin1').replace(/\x00/g, ': '));
+    } else if (type === 'zTXt') {
+      const nul = data.indexOf(0x00);
+      if (nul === -1 || nul + 2 > data.length || data[nul + 1] !== 0) return null;
+      try {
+        const inflated = zlib.inflateSync(data.subarray(nul + 2), { maxOutputLength: MAX_MEDIA_INFLATE_BYTES });
+        metaTexts.push(`${data.subarray(0, nul).toString('latin1')}: ${inflated.toString('utf8')}`);
+      } catch {
+        return null;
+      }
+    } else if (type === 'iTXt') {
+      const nul1 = data.indexOf(0x00);
+      if (nul1 === -1 || nul1 + 3 > data.length) return null;
+      const compFlag = data[nul1 + 1];
+      const compMethod = data[nul1 + 2];
+      const nul2 = data.indexOf(0x00, nul1 + 3);
+      if (nul2 === -1) return null;
+      const nul3 = data.indexOf(0x00, nul2 + 1);
+      if (nul3 === -1) return null;
+      const payload = data.subarray(nul3 + 1);
+      if (compFlag === 1) {
+        if (compMethod !== 0) return null;
+        try {
+          const inflated = zlib.inflateSync(payload, { maxOutputLength: MAX_MEDIA_INFLATE_BYTES });
+          metaTexts.push(inflated.toString('utf8'));
+        } catch {
+          return null;
+        }
+      } else if (compFlag === 0) {
+        metaTexts.push(payload.toString('utf8'));
+      } else {
+        return null;
+      }
+    } else if (!PNG_STD_NON_TEXT_CHUNKS.has(type)) {
+      // 私有/扩展元数据块（如 eXIf、自定义块）一并抽取文本送检
+      metaTexts.push(data.toString('utf8').replace(/\x00/g, ' '));
+    }
+
+    off = dataEnd + 4;
+    chunkCount += 1;
+  }
+
+  if (!seenIhdr || !seenIend || off !== buf.length) return null;
+  return { metaTexts };
+}
+
+function parseJpegMarkersStrict(buf) {
+  if (buf.length < 16 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+  let off = 2;
+  let seenSof = false;
+  let seenSos = false;
+  let seenEoi = false;
+  let segCount = 0;
+  const metaTexts = [];
+
+  while (off < buf.length) {
+    if (seenEoi) return null; // EOI 后禁止任何尾随字节
+    if (buf[off] !== 0xff || segCount >= 4096) return null;
+    while (off < buf.length && buf[off] === 0xff) off += 1;
+    if (off >= buf.length) return null;
+    const marker = buf[off++];
+    segCount += 1;
+
+    if (marker === 0xd9) {
+      seenEoi = true;
+      break;
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (!JPEG_VALID_MARKERS.has(marker)) return null;
+    if (off + 2 > buf.length) return null;
+    const segLen = buf.readUInt16BE(off);
+    if (segLen < 2 || off + segLen > buf.length) return null;
+
+    if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7)
+      || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+      seenSof = true;
+    }
+    if (marker === 0xfe || (marker >= 0xe0 && marker <= 0xef)) {
+      metaTexts.push(buf.subarray(off + 2, off + segLen).toString('utf8').replace(/\x00/g, ' '));
+    }
+    off += segLen;
+
+    if (marker === 0xda) {
+      seenSos = true;
+      // 扫描熵编码段直至下一个真实 marker（跳过字节填充 FF 00 与复位标记 FF D0..D7）
+      let foundNext = false;
+      while (off < buf.length) {
+        if (buf[off] !== 0xff) {
+          off += 1;
+          continue;
+        }
+        let next = off + 1;
+        while (next < buf.length && buf[next] === 0xff) next += 1;
+        if (next >= buf.length) return null;
+        const m2 = buf[next];
+        if (m2 === 0x00 || (m2 >= 0xd0 && m2 <= 0xd7)) {
+          off = next + 1;
+          continue;
+        }
+        foundNext = true;
+        break;
+      }
+      if (!foundNext) return null;
+    }
+  }
+
+  if (!seenSof || !seenSos || !seenEoi || off !== buf.length) return null;
+  return { metaTexts };
+}
+
+function parseGifBlocksStrict(buf) {
+  if (buf.length < 26) return null;
+  const hdr = buf.subarray(0, 6).toString('ascii');
+  if (hdr !== 'GIF87a' && hdr !== 'GIF89a') return null;
+  const w = buf.readUInt16LE(6);
+  const h = buf.readUInt16LE(8);
+  if (w < 1 || h < 1) return null;
+
+  const packed = buf[10];
+  let off = 13;
+  if (packed & 0x80) {
+    const gctSize = 3 * (1 << ((packed & 0x07) + 1));
+    off += gctSize;
+  }
+  if (off >= buf.length) return null;
+
+  let seenImage = false;
+  let seenTrailer = false;
+  let blocks = 0;
+  const metaTexts = [];
+
+  const readSubBlocks = (collect) => {
+    const parts = collect ? [] : null;
+    let total = 0;
+    while (off < buf.length) {
+      const subLen = buf[off++];
+      if (subLen === 0) return parts ? Buffer.concat(parts, total) : true;
+      if (off + subLen > buf.length) return null;
+      if (parts && total < MAX_MEDIA_TEXT_EXTRACT_BYTES) {
+        parts.push(buf.subarray(off, off + subLen));
+        total += subLen;
+      }
+      off += subLen;
+    }
+    return null;
+  };
+
+  while (off < buf.length) {
+    if (seenTrailer || blocks >= 4096) return null;
+    const intro = buf[off++];
+    blocks += 1;
+
+    if (intro === 0x3b) {
+      seenTrailer = true;
+      break;
+    }
+    if (intro === 0x2c) {
+      if (off + 9 > buf.length) return null;
+      const iw = buf.readUInt16LE(off + 4);
+      const ih = buf.readUInt16LE(off + 6);
+      const lctPacked = buf[off + 8];
+      if (iw < 1 || ih < 1) return null;
+      off += 9;
+      if (lctPacked & 0x80) {
+        off += 3 * (1 << ((lctPacked & 0x07) + 1));
+      }
+      if (off >= buf.length) return null;
+      const lzwMinCode = buf[off++];
+      if (lzwMinCode < 2 || lzwMinCode > 11) return null;
+      if (!readSubBlocks(false)) return null;
+      seenImage = true;
+      continue;
+    }
+    if (intro === 0x21) {
+      if (off >= buf.length) return null;
+      const label = buf[off++];
+      const needText = label === 0xfe || label === 0xff || label === 0x01;
+      const collected = readSubBlocks(needText);
+      if (!collected) return null;
+      if (needText && Buffer.isBuffer(collected) && collected.length > 0) {
+        metaTexts.push(collected.toString('utf8').replace(/\x00/g, ' '));
+      }
+      continue;
+    }
+    // 非法块前缀（如经典 GIF89a/*...*/=1;eval(...)）：立即拒载回落扫描
+    return null;
+  }
+
+  if (!seenImage || !seenTrailer || off !== buf.length) return null;
+  return { metaTexts };
+}
+
+function parseWebpChunksStrict(buf) {
+  if (buf.length < 20) return null;
+  if (buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WEBP') {
+    return null;
+  }
+  const riffSize = buf.readUInt32LE(4);
+  if (riffSize + 8 !== buf.length) return null;
+
+  let off = 12;
+  let seenImage = false;
+  let chunks = 0;
+  const metaTexts = [];
+
+  while (off < buf.length) {
+    if (off + 8 > buf.length || chunks >= 1024) return null;
+    const fourcc = buf.subarray(off, off + 4).toString('ascii');
+    const size = buf.readUInt32LE(off + 4);
+    const padded = size + (size & 1);
+    if (off + 8 + padded > buf.length) return null;
+    const data = buf.subarray(off + 8, off + 8 + size);
+    if (fourcc === 'VP8 ' || fourcc === 'VP8L' || fourcc === 'VP8X') {
+      seenImage = true;
+    } else if (fourcc === 'EXIF' || fourcc === 'XMP ') {
+      metaTexts.push(data.toString('utf8').replace(/\x00/g, ' '));
+    }
+    off += 8 + padded;
+    chunks += 1;
+  }
+
+  if (!seenImage || off !== buf.length) return null;
+  return { metaTexts };
+}
+
+function parseBmpStrict(buf) {
+  if (buf.length < 54 || buf[0] !== 0x42 || buf[1] !== 0x4d) return null;
+  const bfSize = buf.readUInt32LE(2);
+  const reserved = buf.readUInt32LE(6);
+  const bfOffBits = buf.readUInt32LE(10);
+  const dibSize = buf.readUInt32LE(14);
+  if (bfSize !== buf.length || reserved !== 0 || !BMP_VALID_DIB_SIZES.has(dibSize)) return null;
+  if (bfOffBits < 14 + dibSize || bfOffBits >= buf.length) return null;
+
+  const width = buf.readInt32LE(18);
+  const rawHeight = buf.readInt32LE(22);
+  const height = Math.abs(rawHeight);
+  const planes = buf.readUInt16LE(26);
+  const bpp = buf.readUInt16LE(28);
+  const compression = buf.readUInt32LE(30);
+  if (width < 1 || width > 32768 || height < 1 || height > 32768) return null;
+  if (planes !== 1 || !BMP_VALID_BPP.has(bpp)) return null;
+  if (compression !== 0 && compression !== 3) return null;
+
+  const rowBytes = Math.floor((width * bpp + 31) / 32) * 4;
+  const expectedPixelBytes = rowBytes * height;
+  if (bfOffBits + expectedPixelBytes !== buf.length) return null;
+  return { metaTexts: [] };
+}
+
+function inspectSafeMediaStructure(buf, extLower) {
+  if (!MEDIA_EXTS.has(extLower) || !Buffer.isBuffer(buf) || buf.length < 12) return null;
   switch (extLower) {
     case '.png':
-      // 最小合法 PNG >= 67 字节，必须含 IHDR 块且以精确 12 字节 IEND 块收尾（禁止尾部追加载荷）
-      return buf.length >= 67
-        && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
-        && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
-        && buf.subarray(12, 16).toString('ascii') === 'IHDR'
-        && buf.subarray(buf.length - 12).equals(PNG_IEND_CHUNK);
+      return parsePngChunksStrict(buf);
     case '.jpg':
     case '.jpeg':
-      // 必须以 SOI (FF D8 FF) 开头并以 EOI (FF D9) 精确收尾
-      return buf.length >= 16
-        && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff
-        && buf[buf.length - 2] === 0xff && buf[buf.length - 1] === 0xd9;
-    case '.gif': {
-      // 最小合法 GIF >= 26 字节，合法宽高且以 0x3B Trailer 收尾，拒绝头后紧跟换行/文本
-      if (buf.length < 26) return false;
-      const hdr = buf.subarray(0, 6).toString('ascii');
-      if (hdr !== 'GIF87a' && hdr !== 'GIF89a') return false;
-      const w = buf.readUInt16LE(6);
-      const h = buf.readUInt16LE(8);
-      return w >= 1 && h >= 1 && buf[buf.length - 1] === 0x3b;
-    }
-    case '.webp': {
-      if (buf.length < 20) return false;
-      if (buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WEBP') return false;
-      const riffSize = buf.readUInt32LE(4);
-      const chunk = buf.subarray(12, 16).toString('ascii');
-      return riffSize + 8 === buf.length && (chunk === 'VP8 ' || chunk === 'VP8L' || chunk === 'VP8X');
-    }
+      return parseJpegMarkersStrict(buf);
+    case '.gif':
+      return parseGifBlocksStrict(buf);
+    case '.webp':
+      return parseWebpChunksStrict(buf);
+    case '.bmp':
+      return parseBmpStrict(buf);
     case '.ico': {
-      if (buf.length < 22) return false;
-      if (!(buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00)) return false;
+      if (buf.length < 22) return null;
+      if (!(buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00)) return null;
       const count = buf.readUInt16LE(4);
-      return count >= 1 && count <= 64 && buf.length >= 6 + count * 16;
-    }
-    case '.bmp': {
-      // 严格校验 54 字节头：魔数 BM、声明文件总长与实际一致、保留字段为 0、DIB 头合法
-      if (buf.length < 54 || buf[0] !== 0x42 || buf[1] !== 0x4d) return false;
-      const declaredSize = buf.readUInt32LE(2);
-      const reserved = buf.readUInt32LE(6);
-      const pixelOffset = buf.readUInt32LE(10);
-      const dibSize = buf.readUInt32LE(14);
-      return declaredSize === buf.length
-        && reserved === 0
-        && pixelOffset >= 26 && pixelOffset <= buf.length
-        && BMP_VALID_DIB_SIZES.has(dibSize);
+      return count >= 1 && count <= 64 && buf.length >= 6 + count * 16 ? { metaTexts: [] } : null;
     }
     case '.woff':
       return buf.length >= 44
         && buf.subarray(0, 4).toString('ascii') === 'wOFF'
-        && buf.readUInt32BE(8) === buf.length;
+        && buf.readUInt32BE(8) === buf.length
+        ? { metaTexts: [] } : null;
     case '.woff2':
       return buf.length >= 48
         && buf.subarray(0, 4).toString('ascii') === 'wOF2'
-        && buf.readUInt32BE(8) === buf.length;
+        && buf.readUInt32BE(8) === buf.length
+        ? { metaTexts: [] } : null;
     case '.ttf':
       return buf.length >= 44
         && buf[0] === 0x00 && buf[1] === 0x01 && buf[2] === 0x00 && buf[3] === 0x00
-        && buf.readUInt16BE(4) >= 1 && buf.readUInt16BE(4) <= 128;
+        && buf.readUInt16BE(4) >= 1 && buf.readUInt16BE(4) <= 128
+        ? { metaTexts: [] } : null;
     case '.otf':
       return buf.length >= 44
         && buf.subarray(0, 4).toString('ascii') === 'OTTO'
-        && buf.readUInt16BE(4) >= 1 && buf.readUInt16BE(4) <= 128;
+        && buf.readUInt16BE(4) >= 1 && buf.readUInt16BE(4) <= 128
+        ? { metaTexts: [] } : null;
     default:
-      return false;
+      return null;
   }
+}
+
+/**
+ * 严格逐块结构验真 + 全文/元数据块文本抽检：
+ * - 结构不严密、有尾随字节或块溢出 → 直接返回 { safe: false, structuralValid: false, mediaFindings: [] }（回落常规扫描）
+ * - 结构严密，但元数据块或像素全范围抽出的文本命中任一 1–4 维规则 → 返回 { safe: false, structuralValid: true, mediaFindings }
+ * - 结构严密且 0 告警 → 返回 { safe: true, structuralValid: true, mediaFindings: [] }
+ */
+function inspectSafeMedia(buf, extLower, relPath = 'media') {
+  const parsed = inspectSafeMediaStructure(buf, extLower);
+  if (!parsed) {
+    return { safe: false, structuralValid: false, mediaFindings: [] };
+  }
+  const mediaFindings = [];
+  if (parsed.metaTexts.length > 0) {
+    const joinedMeta = parsed.metaTexts.join('\n').slice(0, MAX_MEDIA_TEXT_EXTRACT_BYTES);
+    scanTextContent(relPath, joinedMeta, 'doc', mediaFindings);
+  }
+  const printable = extractPrintableMediaText(buf);
+  if (printable.length > 0) {
+    scanTextContent(relPath, printable, 'doc', mediaFindings);
+  }
+  return {
+    safe: mediaFindings.length === 0,
+    structuralValid: true,
+    mediaFindings,
+  };
+}
+
+export function isValidSafeMedia(buf, extLower) {
+  return inspectSafeMedia(buf, extLower).safe;
 }
 
 // ── UTF-32 -> UTF-16 -> UTF-8 顺序 BOM 解码与 NUL 伪装检测 ───────────────────────
@@ -571,17 +930,21 @@ function decodeTextBuffer(buf) {
   return { text, encoding, obfuscatedEncoding, nulCamouflage };
 }
 
-// ── 文本规范化与滑窗（统一剥 ANSI + 全量不可见格式符 + NFKC + 水平空白折叠） ──────
+// ── 文本规范化与滑窗（剥 ANSI -> 剥格式符 -> NFKC -> 再次剥格式符 -> 折叠空白） ──
 function normalizeLineBypass(str) {
   return stripPluginAnsi(str)
     .replace(INVISIBLE_STRIP_RE, '')
     .normalize('NFKC')
+    .replace(INVISIBLE_STRIP_RE, '')
     .replace(/[ \t]+/g, ' ');
 }
 
 function normalizeMultilineBypass(rawText) {
-  // 0. 剥 ANSI 控制序列防插色码绕过 -> 1. 剥零宽 -> 2. NFKC -> 3. 折叠三类续行
-  let s = stripPluginAnsi(rawText).replace(INVISIBLE_STRIP_RE, '').normalize('NFKC');
+  // 0. 剥 ANSI -> 1. 剥不可见格式符 -> 2. NFKC -> 3. 二次剥格式符（拦截如 U+FFA0->U+3164）-> 4. 折叠续行
+  let s = stripPluginAnsi(rawText)
+    .replace(INVISIBLE_STRIP_RE, '')
+    .normalize('NFKC')
+    .replace(INVISIBLE_STRIP_RE, '');
   s = s.replace(/\\\r?\n[ \t]*/g, ' ');
   s = s.replace(/`\r?\n[ \t]*/g, ' ');
   s = s.replace(/(\|\||&&|\|)[ \t]*\r?\n[ \t]*/g, '$1 ');
@@ -1100,10 +1463,19 @@ export function scanSkillFiles(files, { preFindings = [] } = {}) {
       continue;
     }
 
-    // 2. 纯媒体魔数双重验真白名单豁免
-    if (isValidSafeMedia(buf, extLower)) {
-      fileSummaries.push({ path: relPath, bytes: buf.length, kind: 'media' });
-      continue;
+    // 2. 纯媒体逐块结构验真 + 元数据块/全范围可读文本抽检
+    if (MEDIA_EXTS.has(extLower)) {
+      const mediaCheck = inspectSafeMedia(buf, extLower, relPath);
+      if (mediaCheck.safe) {
+        fileSummaries.push({ path: relPath, bytes: buf.length, kind: 'media' });
+        continue;
+      }
+      if (mediaCheck.structuralValid && mediaCheck.mediaFindings.length > 0) {
+        // 合法媒体容器内检出隐藏恶意载荷（含压缩 zTXt/iTXt、JPEG COM/APPn、GIF Comment、BMP 像素区藏匿文本）
+        fileSummaries.push({ path: relPath, bytes: buf.length, kind: 'media' });
+        for (const mf of mediaCheck.mediaFindings) allFindings.push(mf);
+        continue;
+      }
     }
 
     const kind = fileKindOf(relPath, false, false);

@@ -609,9 +609,9 @@ const PLUGIN_NOT_SECRET_WORDS = new Set(['monkey', 'donkey', 'turkey', 'hockey',
 export function stripPluginAnsi(value) {
   let text = String(value ?? '');
   // String controls first: OSC may end in BEL or ST; DCS/SOS/PM/APC end in ST.
-  // 有界否定字符类替代惰性 [\s\S]*?:防无终止符超长输入二次回溯。
-  text = text.replace(/(?:\x1B\]|\x9D)[^\x07\x1B\x9C]{0,8192}(?:\x07|\x1B\\|\x9C)/g, '');
-  text = text.replace(/(?:\x1B[P^_X]|[\x90\x98\x9E\x9F])[^\x1B\x9C]{0,8192}(?:\x1B\\|\x9C)/g, '');
+  // 否定字符类同时排除起始 C1 字节 (\x90\x98\x9D-\x9F)，彻底阻断连续 C1 字符引发的二次回溯。
+  text = text.replace(/(?:\x1B\]|\x9D)[^\x07\x1B\x90\x98\x9C-\x9F]{0,8192}(?:\x07|\x1B\\|\x9C)/g, '');
+  text = text.replace(/(?:\x1B[P^_X]|[\x90\x98\x9E\x9F])[^\x1B\x90\x98\x9C-\x9F]{0,8192}(?:\x1B\\|\x9C)/g, '');
   // CSI has both the 7-bit ESC [ and single-byte C1 forms.
   text = text.replace(/(?:\x1B\[|\x9B)[0-?]*[ -/]*[@-~]/g, '');
   text = text.replace(/\x1B[@-_]/g, '');
@@ -633,8 +633,8 @@ export function isPluginSensitiveKey(key) {
 
 export function sanitizePluginErrorText(value, limit = PLUGIN_ERROR_FIELD_LIMIT) {
   let text = stripPluginAnsi(value);
-  text = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Cf}\u034f\u180b-\u180f\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '');
-  text = text.replace(/\b([a-z][a-z\d+.-]*:\/\/)([^/\s"'<>]+)@/gi, '$1[REDACTED]@');
+  text = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\p{Default_Ignorable_Code_Point}\p{Cf}\u034f\u180b-\u180f\ufe00-\ufe0f\u{e0100}-\u{e01ef}]/gu, '');
+  text = text.replace(/(?<![a-z\d+.-])([a-z][a-z\d+.-]{0,31}:\/\/)([^/\s"'<>]{1,512})@/gi, '$1[REDACTED]@');
   text = text.replace(/\b((?:Proxy-)?Authorization\s*:\s*)[^\r\n]+/gi, '$1[REDACTED]');
   text = text.replace(/\b(Bearer|Basic)\s+(?:"[^"]*"|'[^']*'|[^\s"',;}\]]+)/gi, '$1 [REDACTED]');
   text = text.replace(

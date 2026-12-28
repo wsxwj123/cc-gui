@@ -56,18 +56,24 @@ const FORBIDDEN_DICT_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const WIN_RETRYABLE = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const QUOTED_WIN_PATH_RE = /(["'])[A-Za-z]:[\\/][^"'\r\n]{1,512}\1/g;
+const QUOTED_UNC_PATH_RE = /(["'])\\\\[A-Za-z0-9._-]+\\[^"'\r\n]{1,512}\1/g;
+const QUOTED_POSIX_PATH_RE = /(["'])\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|srv|root|Library|Applications|proc|sys|dev|usr)\/[^"'\r\n]{1,512}\1/g;
 const POSIX_ABS_PATH_RE = /(?<![A-Za-z0-9:/.-])\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|srv|root|Library|Applications|proc|sys|dev|usr)\/[^\s'",:;()[\]{}<>]+/g;
 const POSIX_DEEP_PATH_RE = /(?<![A-Za-z0-9:/.-])\/(?:[A-Za-z0-9._-]+\/){2,}[^\s'",:;()[\]{}<>]+/g;
-const WIN_ABS_PATH_RE = /\b[A-Za-z]:\\[^\s'",:;()[\]{}<>]+/g;
+const WIN_ABS_PATH_RE = /\b[A-Za-z]:[\\/][^\s'",:;()[\]{}<>]+/g;
 const WIN_UNC_PATH_RE = /\\\\[A-Za-z0-9._-]+\\[^\s'",:;()[\]{}<>]+/g;
 
 /**
- * 统一对外错误文案净化：剥离宿主机 POSIX/Windows 绝对路径、控制字符与凭据片段。
+ * 统一对外错误文案净化：先截断防超长输入回溯，再剥离宿主机 POSIX/Windows（含正斜杠与引号内含空格）绝对路径与凭据。
  */
 export function sanitizePublicErrorMessage(raw, fallback = '操作失败', maxLen = 200) {
   if (raw === null || raw === undefined) return fallback;
-  let text = String(raw);
+  let text = String(raw).slice(0, 2048);
   text = text
+    .replace(QUOTED_UNC_PATH_RE, "'<local-path>'")
+    .replace(QUOTED_WIN_PATH_RE, "'<local-path>'")
+    .replace(QUOTED_POSIX_PATH_RE, "'<local-path>'")
     .replace(WIN_UNC_PATH_RE, '[path]')
     .replace(WIN_ABS_PATH_RE, '[path]')
     .replace(POSIX_ABS_PATH_RE, '[path]')
@@ -144,6 +150,20 @@ export function parseSkillFrontmatter(content) {
   return out;
 }
 
+async function readFileHandleCapped(fh, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+  for (;;) {
+    const { bytesRead } = await fh.read(chunkBuf, 0, chunkBuf.length, total);
+    if (bytesRead <= 0) break;
+    total += bytesRead;
+    if (total > maxBytes) return null;
+    chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+  }
+  return Buffer.concat(chunks, total);
+}
+
 export async function readSkillMdNoFollow(dirPath) {
   const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0);
   for (const fn of ['SKILL.md', 'skill.md']) {
@@ -160,23 +180,9 @@ export async function readSkillMdNoFollow(dirPath) {
       if (!st.isFile() || st.size > MAX_SINGLE_FILE_BYTES) continue;
       if (typeof st.nlink === 'number' && st.nlink > 1) continue;
 
-      // 分块定界读取，防读取窗口内文件增长导致内存放大
-      const chunks = [];
-      let total = 0;
-      const chunkBuf = Buffer.allocUnsafe(64 * 1024);
-      let exceeded = false;
-      for (;;) {
-        const { bytesRead } = await fh.read(chunkBuf, 0, chunkBuf.length, total);
-        if (bytesRead <= 0) break;
-        total += bytesRead;
-        if (total > MAX_SINGLE_FILE_BYTES) {
-          exceeded = true;
-          break;
-        }
-        chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
-      }
-      if (exceeded) continue;
-      return Buffer.concat(chunks, total).toString('utf8');
+      const buf = await readFileHandleCapped(fh, MAX_SINGLE_FILE_BYTES);
+      if (buf === null) continue;
+      return buf.toString('utf8');
     } catch {
       // try next
     } finally {
@@ -896,20 +902,21 @@ export async function stageFromAgentsDir(id) {
           });
           continue;
         }
-        const buf = await fh.readFile();
-        totalBytes += buf.length;
-        if (totalBytes > MAX_TOTAL_UNPACKED_BYTES) {
+        const remain = Math.min(MAX_SINGLE_FILE_BYTES, Math.max(0, MAX_TOTAL_UNPACKED_BYTES - totalBytes));
+        const buf = await readFileHandleCapped(fh, remain);
+        if (buf === null) {
           if (!limitHit) {
             limitHit = true;
             preFindings.push({
               ruleId: 'struct-limit-exceeded',
               file: rel,
-              excerpt: '总复制体积超过 20 MiB 上限',
+              excerpt: '单文件或总复制体积超过安全上限',
               context: 'structure',
             });
           }
           continue;
         }
+        totalBytes += buf.length;
         await fsp.writeFile(d, buf);
       } catch (err) {
         if (err?.code === 'ELOOP') {
@@ -1037,7 +1044,7 @@ export function buildIsolatedGitEnv({ protocol, emptyGitconfig, baseEnv = proces
 }
 
 function killChildTreeAsync(pid, env = process.env) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
   if (process.platform === 'win32') {
     // 红线：Windows 在线请求路径超时杀进程树严禁同步 execFileSync('taskkill')，走异步 spawn 并吞掉 error 防进程崩
     try {
@@ -1048,7 +1055,7 @@ function killChildTreeAsync(pid, env = process.env) {
       child.on('error', () => {});
       child.unref?.();
     } catch {}
-    return;
+    return null;
   }
   // POSIX: runGitProcess 已设 detached:true，先按进程组 -pid 发送 SIGTERM，再兜底 SIGKILL 与子进程树清理
   try { process.kill(-pid, 'SIGTERM'); } catch {}
@@ -1057,12 +1064,13 @@ function killChildTreeAsync(pid, env = process.env) {
   }, 3000);
   forceTimer.unref?.();
   killTreeByPid(pid);
+  return forceTimer;
 }
 
 /**
  * 构造兼容 undici@7 `options.all` 的 DNS 钉住连接器，消除预检到建连之间的 DNS 重绑定 TOCTOU。
- * - 若传入已校验通过的 pinnedRecords，同域名建连直接使用该固定 IP 列表；
- * - 否则实时调用 lookup 并强制全组公网（或全组 Clash Fake-IP）校验，任一非公网地址即整组阻断。
+ * - 若传入 pinnedRecords，必先二次执行公网/Clash Fake-IP 全组校验（任一私网立即整组阻断）；
+ * - 否则实时调用 lookup 并强制全组校验；绝不对空数组访问 recs[0]。
  */
 export function createSkillPinnedDispatcher(allowedHost, {
   pinnedRecords = null,
@@ -1070,11 +1078,21 @@ export function createSkillPinnedDispatcher(allowedHost, {
   allowClashFakeIp = true,
 } = {}) {
   const normAllowed = String(allowedHost || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  const validPinned = Array.isArray(pinnedRecords) && pinnedRecords.length > 0
-    ? pinnedRecords
-      .filter((r) => r && typeof r.address === 'string' && net.isIP(r.address) !== 0)
-      .map((r) => ({ address: r.address, family: r.family === 6 || net.isIP(r.address) === 6 ? 6 : 4 }))
-    : null;
+  const validateRecordList = (list) => {
+    if (!Array.isArray(list) || list.length === 0) return null;
+    const normalized = [];
+    for (const r of list) {
+      const address = typeof r === 'string' ? r : r?.address;
+      if (typeof address !== 'string' || net.isIP(address) === 0) return null;
+      normalized.push({ address, family: r?.family === 6 || net.isIP(address) === 6 ? 6 : 4 });
+    }
+    const allPublic = normalized.every((r) => !isBlockedIp(r.address, { allowClashFakeIp: false }));
+    const allFakeIp = allowClashFakeIp && normalized.every((r) => isIpv4In198_18(r.address));
+    if (!allPublic && !allFakeIp) return null;
+    return normalized;
+  };
+  const hasExplicitPinned = pinnedRecords !== null && pinnedRecords !== undefined;
+  const validPinned = hasExplicitPinned ? validateRecordList(pinnedRecords) : null;
 
   const pinnedLookup = (hostname, options, callback) => {
     let opts = options;
@@ -1089,13 +1107,21 @@ export function createSkillPinnedDispatcher(allowedHost, {
       return;
     }
     const emit = (recs) => {
+      if (!Array.isArray(recs) || recs.length === 0) {
+        cb(new SkillServiceError('SKILL_DNS_FAILED', 400, '目标域名解析为空'));
+        return;
+      }
       if (opts && opts.all === true) {
         cb(null, recs.map((r) => ({ address: r.address, family: r.family })));
       } else {
         cb(null, recs[0].address, recs[0].family);
       }
     };
-    if (validPinned) {
+    if (hasExplicitPinned) {
+      if (!validPinned) {
+        cb(new SkillServiceError('SKILL_BLOCKED_HOST', 400, '固定连接目标包含非法或非公网地址，已阻断'));
+        return;
+      }
       emit(validPinned);
       return;
     }
@@ -1106,21 +1132,12 @@ export function createSkillPinnedDispatcher(allowedHost, {
           cb(new SkillServiceError('SKILL_DNS_FAILED', 400, '目标域名解析为空'));
           return;
         }
-        const normalized = records.map((r) => {
-          const address = typeof r === 'string' ? r : r?.address;
-          return { address, family: net.isIP(String(address || '')) === 6 ? 6 : 4 };
-        });
-        if (normalized.some((r) => typeof r.address !== 'string' || !r.address)) {
-          cb(new SkillServiceError('SKILL_BLOCKED_HOST', 400, '目标域名解析结果异常'));
-          return;
-        }
-        const allPublic = normalized.every((r) => !isBlockedIp(r.address, { allowClashFakeIp: false }));
-        const allFakeIp = allowClashFakeIp && normalized.every((r) => isIpv4In198_18(r.address));
-        if (!allPublic && !allFakeIp) {
+        const checked = validateRecordList(records);
+        if (!checked) {
           cb(new SkillServiceError('SKILL_BLOCKED_HOST', 400, '目标域名解析包含非公网地址，已阻断'));
           return;
         }
-        emit(normalized);
+        emit(checked);
       })
       .catch((err) => {
         cb(err instanceof SkillServiceError ? err : new SkillServiceError('SKILL_DNS_FAILED', 400, '目标域名解析失败'));
@@ -1168,19 +1185,26 @@ function runGitProcess(args, { env, timeoutMs = GIT_CMD_TIMEOUT_MS, watchDir = n
     let settled = false;
     let timedOut = false;
     let sizeExceeded = false;
+    const killTimers = [];
+    const triggerKill = () => {
+      const t = killChildTreeAsync(child.pid, env);
+      if (t) killTimers.push(t);
+    };
 
     const finish = (err, res) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (pollTimer) clearInterval(pollTimer);
+      for (const kt of killTimers) clearTimeout(kt);
+      killTimers.length = 0;
       if (err) reject(err);
       else resolve(res);
     };
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killChildTreeAsync(child.pid, env);
+      triggerKill();
     }, timeoutMs);
     timer.unref?.();
 
@@ -1191,7 +1215,7 @@ function runGitProcess(args, { env, timeoutMs = GIT_CMD_TIMEOUT_MS, watchDir = n
         const sz = await computeDirSizeBytes(watchDir).catch(() => 0);
         if (sz > maxWatchBytes) {
           sizeExceeded = true;
-          killChildTreeAsync(child.pid, env);
+          triggerKill();
         }
       }, 250);
       pollTimer.unref?.();
@@ -1203,7 +1227,7 @@ function runGitProcess(args, { env, timeoutMs = GIT_CMD_TIMEOUT_MS, watchDir = n
         outChunks.push(chunk);
       } else {
         sizeExceeded = true;
-        killChildTreeAsync(child.pid, env);
+        triggerKill();
       }
     });
     child.stderr.on('data', (chunk) => {
