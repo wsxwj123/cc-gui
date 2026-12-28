@@ -317,13 +317,142 @@ if (argv[0] === 'doctor' && !argv.includes('--input-format')) {
   appendLog({ kind: 'subcmd', argv });
   process.exit(0);
 } else {
-  // stream-json 交互模式（严格只做协议转发，绝不在假 CLI 内自行实现被测 MCP 参数规则）
+  // stream-json 交互模式（模拟真实 claude CLI 2.1.358 原生 permissions.deny/ask/allow 与控制协议）
   const interactive = argv.includes('--input-format');
   let sid = argOf('--session-id') || argOf('--resume') || crypto.randomUUID();
   let curMode = argOf('--permission-mode') || 'default';
   const MODEL = argOf('--model') || 'claude-sonnet-4-6';
 
-  appendLog({ kind: 'session_start', sid, cwd: process.cwd(), argv, interactive, mode: curMode });
+  const BS = String.fromCharCode(92);
+
+  function isStrictAbsConfigDir(raw) {
+    if (typeof raw !== 'string' || !raw || raw.trim() !== raw) return false;
+    if (/[\\x00-\\x1f\\x7f]/.test(raw)) return false;
+    if (process.platform === 'win32') {
+      if (/^[A-Za-z]:/.test(raw) && (raw[2] === '/' || raw[2] === BS)) {
+        return !/[?*:]/.test(raw.slice(2));
+      }
+      if (raw.startsWith(BS + BS) && !raw.startsWith(BS + BS + BS)) {
+        const c2 = raw[2];
+        if ((c2 === '?' || c2 === '.') && raw[3] === BS) return false;
+        const rest = raw.slice(2);
+        if (/[?*:/]/.test(rest)) return false;
+        const parts = rest.split(BS);
+        const host = parts[0] || '';
+        const share = parts[1] || '';
+        if (!host || /\\s/.test(host) || host === '.' || host === '..') return false;
+        const shareTrim = share.trim();
+        if (!shareTrim || shareTrim === '.' || shareTrim === '..') return false;
+        return true;
+      }
+      return false;
+    }
+    return raw.startsWith('/');
+  }
+
+  function resolveEffectiveConfigDir() {
+    const raw = process.env.CLAUDE_CONFIG_DIR;
+    if (isStrictAbsConfigDir(raw)) return raw;
+    return path.join(process.env.HOME || process.env.USERPROFILE || '.', '.claude');
+  }
+
+  function loadStartupPermissions() {
+    const configDir = resolveEffectiveConfigDir();
+    const settingsObj = readJson(path.join(configDir, 'settings.json'), null);
+    const perms = settingsObj && typeof settingsObj === 'object' && !Array.isArray(settingsObj)
+      && settingsObj.permissions && typeof settingsObj.permissions === 'object' && !Array.isArray(settingsObj.permissions)
+      ? settingsObj.permissions
+      : {};
+    const toList = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x.length > 0) : []);
+    return {
+      configDir,
+      deny: toList(perms.deny),
+      ask: toList(perms.ask),
+      allow: toList(perms.allow),
+    };
+  }
+
+  function globToRegExp(pattern, flags = '') {
+    const escaped = pattern.replace(/[.+?^$(){}|[\\]\\\\]/g, '\\\\$&').replace(/\\*/g, '[\\\\s\\\\S]*');
+    return new RegExp('^' + escaped + '$', flags);
+  }
+
+  function stringifyParamValue(val) {
+    if (typeof val === 'string') return val;
+    if (val === null || typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint') {
+      return String(val);
+    }
+    try { return JSON.stringify(val); } catch { return String(val); }
+  }
+
+  function matchPermissionRule(rule, toolName, toolInput, { allowParamRule = true, allowWildcardServer = true } = {}) {
+    if (typeof rule !== 'string' || !rule || rule.trim() !== rule) return false;
+    const lp = rule.indexOf('(');
+    if (lp < 0) {
+      if (rule.includes(')')) return false;
+      if (rule === toolName) return true;
+      if (rule.startsWith('mcp__')) {
+        const body = rule.slice(5);
+        if (!body || /\\s/.test(body) || body.startsWith('__') || body.endsWith('__') || body.includes('____')) return false;
+        const sepIdx = body.indexOf('__');
+        const serverPart = sepIdx < 0 ? body : body.slice(0, sepIdx);
+        if (!allowWildcardServer && serverPart.includes('*')) return false;
+        if (!rule.includes('*')) {
+          if (sepIdx < 0) return toolName.startsWith(rule + '__');
+          return false;
+        }
+        if (rule === 'mcp__*') return toolName.startsWith('mcp__');
+        return globToRegExp(rule).test(toolName);
+      }
+      return false;
+    }
+
+    if (!rule.endsWith(')')) return false;
+    const head = rule.slice(0, lp);
+    const spec = rule.slice(lp + 1, -1);
+    if (!head || head.includes(')') || !spec.trim()) return false;
+
+    if (head.startsWith('mcp__')) {
+      if (!allowParamRule) return false;
+      const body = head.slice(5);
+      if (!body || body.includes('*') || /\\s/.test(body) || !body.includes('__') || body.startsWith('__') || body.endsWith('__') || body.includes('____')) {
+        return false;
+      }
+      if (head !== toolName) return false;
+      const colonIdx = spec.indexOf(':');
+      if (colonIdx < 0) return false;
+      const param = spec.slice(0, colonIdx).trim();
+      const pattern = spec.slice(colonIdx + 1).trim();
+      if (!param || /\\s/.test(param) || !pattern) return false;
+      if (!toolInput || typeof toolInput !== 'object' || Array.isArray(toolInput)) return false;
+      if (!Object.prototype.hasOwnProperty.call(toolInput, param)) return false;
+      const rawVal = toolInput[param];
+      if (rawVal === undefined) return false;
+      const valStr = stringifyParamValue(rawVal).trim();
+      return globToRegExp(pattern, 'i').test(valStr);
+    }
+
+    return false;
+  }
+
+  function findMatchedRule(rules, toolName, toolInput, opts) {
+    for (const r of rules) {
+      if (matchPermissionRule(r, toolName, toolInput, opts)) return r;
+    }
+    return null;
+  }
+
+  function isHostAllowed(resp) {
+    if (!resp || typeof resp !== 'object') return false;
+    if (resp.subtype && resp.subtype !== 'success') return false;
+    const inner = resp.response && typeof resp.response === 'object' ? resp.response : resp;
+    return inner.behavior === 'allow';
+  }
+
+  // 启动时读取一次生效配置目录的 settings.json（反映真实 CLI 进程级配置快照，用于检验服务端热刷新）
+  const startupPerms = loadStartupPermissions();
+
+  appendLog({ kind: 'session_start', sid, cwd: process.cwd(), argv, interactive, mode: curMode, startupPerms });
 
   if (!interactive) {
     const printArg = argOf('-p');
@@ -422,14 +551,97 @@ if (argv[0] === 'doctor' && !argv.includes('--input-format')) {
     const input = t.input || {};
     emitAssistant([{ type: 'tool_use', id, name, input }], 'tool_use');
 
-    // Step 1: PreToolUse hook（所有权限档位含 bypassPermissions 都会执行）
+    // Step 1: 上游 CLI 2.1.358 原生 permissions.deny 最高优先级（不被 PreToolUse allow / permissions.allow / bypassPermissions 放行）
+    const matchedDenyRule = findMatchedRule(startupPerms.deny, name, input, { allowParamRule: true, allowWildcardServer: true });
+    if (matchedDenyRule) {
+      const reason = 'Matched permissions.deny rule: ' + matchedDenyRule;
+      const msg = 'Permission to use ' + name + ' has been denied by rule ' + matchedDenyRule + '.';
+      out({
+        type: 'system',
+        subtype: 'permission_denied',
+        tool_name: name,
+        tool_use_id: id,
+        decision_reason_type: 'rule',
+        decision_reason: reason,
+        message: msg,
+        session_id: sid,
+        uuid: crypto.randomUUID(),
+      });
+      turnDenials.push({ tool_name: name, tool_use_id: id, tool_input: input });
+      appendLog({ kind: 'tool_outcome', sid, toolUseId: id, toolName: name, input, outcome: 'denied_by_rule', rule: matchedDenyRule, reason });
+      return { toolUseId: id, isError: true, content: msg };
+    }
+
+    // Step 2: PreToolUse hook（所有权限档位含 bypassPermissions 都会执行；hook deny 立即拒绝，hook allow 不得绕过 permissions.ask）
     const hookRes = await runPreToolUseHooks(name, input, id);
     if (hookRes.decision === 'deny') {
       const msg = hookRes.reason || 'Denied by PreToolUse hook';
+      out({
+        type: 'system',
+        subtype: 'permission_denied',
+        tool_name: name,
+        tool_use_id: id,
+        decision_reason_type: 'hook',
+        decision_reason: msg,
+        message: msg,
+        session_id: sid,
+        uuid: crypto.randomUUID(),
+      });
       turnDenials.push({ tool_name: name, tool_use_id: id, tool_input: input });
       appendLog({ kind: 'tool_outcome', sid, toolUseId: id, toolName: name, input, outcome: 'denied_by_hook', reason: msg });
       return { toolUseId: id, isError: true, content: msg };
     }
+
+    // Step 3: 上游 CLI 2.1.358 原生 permissions.ask 优先级高于 PreToolUse allow / permissions.allow / bypassPermissions / acceptEdits / dontAsk
+    const matchedAskRule = findMatchedRule(startupPerms.ask, name, input, { allowParamRule: true, allowWildcardServer: true });
+    if (matchedAskRule) {
+      if (curMode === 'dontAsk') {
+        const reason = 'Matched permissions.ask rule in dontAsk mode: ' + matchedAskRule;
+        const msg = 'Permission to use ' + name + ' has been denied in dontAsk mode by ask rule ' + matchedAskRule + '.';
+        out({
+          type: 'system',
+          subtype: 'permission_denied',
+          tool_name: name,
+          tool_use_id: id,
+          decision_reason_type: 'rule',
+          decision_reason: reason,
+          message: msg,
+          session_id: sid,
+          uuid: crypto.randomUUID(),
+        });
+        turnDenials.push({ tool_name: name, tool_use_id: id, tool_input: input });
+        appendLog({ kind: 'tool_outcome', sid, toolUseId: id, toolName: name, input, outcome: 'denied_by_ask_rule_dont_ask', rule: matchedAskRule, reason });
+        return { toolUseId: id, isError: true, content: msg };
+      }
+
+      const resp = await askHost({
+        subtype: 'can_use_tool',
+        tool_name: name,
+        input,
+        tool_use_id: id,
+        decision_reason_type: 'rule',
+        decision_reason: {
+          type: 'rule',
+          message: 'Matched permissions.ask rule: ' + matchedAskRule,
+        },
+        permission_suggestions: [],
+      }, Number(t.timeoutMs) || 30_000);
+      const allowed = isHostAllowed(resp);
+      if (!allowed) turnDenials.push({ tool_name: name, tool_use_id: id, tool_input: input });
+      appendLog({
+        kind: 'tool_outcome',
+        sid,
+        toolUseId: id,
+        toolName: name,
+        input,
+        outcome: allowed ? 'executed_after_rule_ask' : 'denied_after_rule_ask',
+        rule: matchedAskRule,
+        resp,
+      });
+      return { toolUseId: id, isError: !allowed, content: allowed ? (t.okOutput || 'OK_RULE_ASK') : 'Denied after rule ask' };
+    }
+
+    // Step 4: 未命中 deny/ask，保持原有 PreToolUse ask/allow、permissions.allow、bypassPermissions 与 can_use_tool 协议流程
     if (hookRes.decision === 'ask') {
       const resp = await askHost({
         subtype: 'can_use_tool',
@@ -440,7 +652,7 @@ if (argv[0] === 'doctor' && !argv.includes('--input-format')) {
         decision_reason: hookRes.reason || 'PreToolUse hook requested confirmation',
         permission_suggestions: [],
       }, Number(t.timeoutMs) || 30_000);
-      const allowed = Boolean(resp && JSON.stringify(resp).includes('"behavior":"allow"'));
+      const allowed = isHostAllowed(resp);
       if (!allowed) turnDenials.push({ tool_name: name, tool_use_id: id, tool_input: input });
       appendLog({ kind: 'tool_outcome', sid, toolUseId: id, toolName: name, input, outcome: allowed ? 'executed_after_hook_ask' : 'denied_after_hook_ask', resp });
       return { toolUseId: id, isError: !allowed, content: allowed ? (t.okOutput || 'OK_HOOK_ASK') : 'Denied after hook ask' };
@@ -450,13 +662,21 @@ if (argv[0] === 'doctor' && !argv.includes('--input-format')) {
       return { toolUseId: id, isError: false, content: t.okOutput || 'OK_HOOK_ALLOW' };
     }
 
-    // Step 2: bypassPermissions 下若无 PreToolUse hook 拦截，直接放行
+    const matchedAllowRule = curMode === 'plan'
+      ? null
+      : findMatchedRule(startupPerms.allow, name, input, { allowParamRule: false, allowWildcardServer: false });
+    if (matchedAllowRule) {
+      appendLog({ kind: 'tool_outcome', sid, toolUseId: id, toolName: name, input, outcome: 'executed_by_allow_rule', rule: matchedAllowRule });
+      return { toolUseId: id, isError: false, content: t.okOutput || 'OK_ALLOW_RULE' };
+    }
+
+    // Step 5: bypassPermissions 下若无规则/钩子拦截，直接放行
     if (curMode === 'bypassPermissions') {
       appendLog({ kind: 'tool_outcome', sid, toolUseId: id, toolName: name, input, outcome: 'executed_by_bypass' });
       return { toolUseId: id, isError: false, content: t.okOutput || 'OK_BYPASS' };
     }
 
-    // Step 3: 其余模式走宿主 can_use_tool 裁决
+    // Step 6: 其余模式走宿主 can_use_tool 裁决
     const resp = await askHost({
       subtype: 'can_use_tool',
       tool_name: name,
@@ -464,7 +684,7 @@ if (argv[0] === 'doctor' && !argv.includes('--input-format')) {
       tool_use_id: id,
       permission_suggestions: [],
     }, Number(t.timeoutMs) || 30_000);
-    const allowed = Boolean(resp && JSON.stringify(resp).includes('"behavior":"allow"'));
+    const allowed = isHostAllowed(resp);
     if (!allowed) turnDenials.push({ tool_name: name, tool_use_id: id, tool_input: input });
     appendLog({ kind: 'tool_outcome', sid, toolUseId: id, toolName: name, input, outcome: allowed ? 'executed_by_can_use_tool' : 'denied_by_can_use_tool', resp });
     return { toolUseId: id, isError: !allowed, content: allowed ? (t.okOutput || 'OK_ALLOWED') : 'Denied by host' };
