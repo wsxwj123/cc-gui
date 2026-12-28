@@ -3,6 +3,7 @@ import { Bot, Loader2, Square, Clock, RefreshCw, Terminal, ChevronDown, ChevronR
 import { useStore } from '../stores/sessionStore.js';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { WorkflowCard } from './tools/WorkflowCard.jsx';
+import { SubagentMonitorTimeline } from './tools/WorkflowSwimlane.jsx';
 import { SubagentCostContext, SubagentCostTag } from './tools/SubagentCost.jsx';
 import { buildSubagentCostIndex } from '../utils/subagentCost.js';
 import { subscribeAgentsActive, fetchAgentsActiveFresh } from '../utils/agentsActivePoller.js';
@@ -788,6 +789,7 @@ export function AgentMonitorPanel() {
   const [wfAgents, setWfAgents] = useState([]); // workflow 内层 agent(磁盘轮询第四源)
   const [openError, setOpenError] = useState('');   // R11「查看」失败的第一行反馈(保留当前视图)
   const [openingKey, setOpeningKey] = useState(null); // 正在按身份读转写的条目
+  const [subViewMode, setSubViewMode] = useState('list'); // 子代理区视图：list | timeline
   // R11:按身份读转写的取消柄。合同:取消/切换目标只取消这次读取 —— 换目标时中止上一次,
   // 面板关闭时中止当前(中止不产生任何可见文案)。
   const readAbortRef = useRef(null);
@@ -1215,50 +1217,85 @@ export function AgentMonitorPanel() {
             唯一文本凭据(观测用),同名复制品(fork)与源代理按各自的母会话分开列。 */}
         {subRows.length > 0 && (
           <FoldableSection id="subagent-index" icon={<Bot size={10} />} title={`子代理 (${subRows.length})`}>
-            <div className="space-y-1.5">
-              {subRows.map((row) => (
-                <div key={row.key} className="bg-canvas-warm border border-canvas-deep rounded-lg px-2.5 py-1.5">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <Bot size={11} className={`shrink-0 ${row.running ? 'text-violet-600' : 'text-ink-faint'}`} />
-                    <span className="text-[11px] font-mono text-ink truncate min-w-0 flex-1" title={row.agentType || '子代理'}>
-                      {row.agentType || '子代理'}
-                    </span>
-                    {agentModelLabel(row) && (
-                      <span className="text-[9px] px-1 py-px cg-tone-violet rounded font-mono shrink-0">{agentModelLabel(row)}</span>
-                    )}
-                    {/* A 项:该子代理自己的费用。母会话没打开 = 根本没加载过它的消息 →
-                        连小标都不画(costReadyFor 判的就是这个)。 */}
-                    <SubagentCostTag
-                      entry={costForPanes.index.byToolUseId.get(row.toolUseId)}
-                      showMissing={costReadyFor(row.parentSessionId)}
-                      title="该子代理自己的费用（按它自己的模型与调用时刻计价；不含在主回合金额里）"
-                    />
-                    <span className={`text-[9px] px-1 py-px rounded font-body shrink-0 ${
-                      row.running ? 'cg-tone-info border' : 'bg-canvas-deep text-ink-muted'
-                    }`}>{row.running ? '实时' : '历史'}</span>
-                  </div>
-                  {(row.description || row.prompt) && (
-                    <div className="text-[10.5px] text-ink-muted font-body truncate mt-0.5 pl-4" title={row.description || row.prompt}>
-                      {row.description || row.prompt}
-                    </div>
-                  )}
-                  {/* 身份行:工具身份 + 「查看」在同一格 —— 观测脚本按这段文本找行再点查看,
-                      身份与动作必须落在同一个最小容器里。 */}
-                  <div className="flex items-center gap-1.5 mt-0.5 pl-4 min-w-0">
-                    <span className="text-[9.5px] text-ink-faint font-mono truncate min-w-0 flex-1" title={row.toolUseId || row.agentSessionId || ''}>
-                      {row.toolUseId || `${row.agentSessionId || '未知身份'}（无工具身份）`}
-                    </span>
-                    <button
-                      onClick={() => openAgentRow(row)}
-                      disabled={openingKey === row.key}
-                      className="shrink-0 flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-canvas hover:bg-canvas-deep text-ink-soft border border-canvas-deep transition-colors disabled:opacity-50"
-                      title="在母会话窗口里打开这个子代理"
-                    >
-                      {openingKey === row.key ? <Loader2 size={10} className="animate-spin" /> : <Maximize2 size={10} />}查看
-                    </button>
-                  </div>
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex items-center justify-end min-w-0">
+                <div role="group" aria-label="子代理视图切换" className="shrink-0 inline-flex items-center rounded border border-canvas-deep bg-canvas p-0.5">
+                  <button
+                    type="button"
+                    aria-pressed={subViewMode === 'list'}
+                    onClick={() => setSubViewMode('list')}
+                    className={`px-1.5 py-px rounded-xs text-[10px] font-body transition-colors cursor-pointer ${
+                      subViewMode === 'list' ? 'bg-canvas-warm text-ink font-medium' : 'text-ink-faint hover:text-ink-muted'
+                    }`}
+                  >
+                    列表
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={subViewMode === 'timeline'}
+                    onClick={() => setSubViewMode('timeline')}
+                    className={`px-1.5 py-px rounded-xs text-[10px] font-body transition-colors cursor-pointer ${
+                      subViewMode === 'timeline' ? 'bg-canvas-warm text-ink font-medium' : 'text-ink-faint hover:text-ink-muted'
+                    }`}
+                  >
+                    时间线
+                  </button>
                 </div>
-              ))}
+              </div>
+              {subViewMode === 'timeline' ? (
+                <SubagentMonitorTimeline
+                  subRows={subRows}
+                  liveAgents={localAgents}
+                  openingKey={openingKey}
+                  onOpenRow={openAgentRow}
+                />
+              ) : (
+                <div className="space-y-1.5 min-w-0">
+                  {subRows.map((row) => (
+                    <div key={row.key} className="bg-canvas-warm border border-canvas-deep rounded-lg px-2.5 py-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <Bot size={11} className={`shrink-0 ${row.running ? 'text-violet-600' : 'text-ink-faint'}`} />
+                        <span className="text-[11px] font-mono text-ink truncate min-w-0 flex-1" title={row.agentType || '子代理'}>
+                          {row.agentType || '子代理'}
+                        </span>
+                        {agentModelLabel(row) && (
+                          <span className="text-[9px] px-1 py-px cg-tone-violet rounded font-mono shrink-0">{agentModelLabel(row)}</span>
+                        )}
+                        {/* A 项:该子代理自己的费用。母会话没打开 = 根本没加载过它的消息 →
+                            连小标都不画(costReadyFor 判的就是这个)。 */}
+                        <SubagentCostTag
+                          entry={costForPanes.index.byToolUseId.get(row.toolUseId)}
+                          showMissing={costReadyFor(row.parentSessionId)}
+                          title="该子代理自己的费用（按它自己的模型与调用时刻计价；不含在主回合金额里）"
+                        />
+                        <span className={`text-[9px] px-1 py-px rounded font-body shrink-0 ${
+                          row.running ? 'cg-tone-info border' : 'bg-canvas-deep text-ink-muted'
+                        }`}>{row.running ? '实时' : '历史'}</span>
+                      </div>
+                      {(row.description || row.prompt) && (
+                        <div className="text-[10.5px] text-ink-muted font-body truncate mt-0.5 pl-4" title={row.description || row.prompt}>
+                          {row.description || row.prompt}
+                        </div>
+                      )}
+                      {/* 身份行:工具身份 + 「查看」在同一格 —— 观测脚本按这段文本找行再点查看,
+                          身份与动作必须落在同一个最小容器里。 */}
+                      <div className="flex items-center gap-1.5 mt-0.5 pl-4 min-w-0">
+                        <span className="text-[9.5px] text-ink-faint font-mono truncate min-w-0 flex-1" title={row.toolUseId || row.agentSessionId || ''}>
+                          {row.toolUseId || `${row.agentSessionId || '未知身份'}（无工具身份）`}
+                        </span>
+                        <button
+                          onClick={() => openAgentRow(row)}
+                          disabled={openingKey === row.key}
+                          className="shrink-0 flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-canvas hover:bg-canvas-deep text-ink-soft border border-canvas-deep transition-colors disabled:opacity-50"
+                          title="在母会话窗口里打开这个子代理"
+                        >
+                          {openingKey === row.key ? <Loader2 size={10} className="animate-spin" /> : <Maximize2 size={10} />}查看
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </FoldableSection>
         )}
