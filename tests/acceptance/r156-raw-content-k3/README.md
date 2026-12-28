@@ -29,7 +29,7 @@
 
 - Firefox、Windows 真机;真实 Tauri 壳(WKWebView)里的页面(用 Playwright 的 WebKit 近似);Chrome 正式版(只测 Playwright 的完整版 Chromium)。
 - 真实 Cloudflare 隧道;E1 的内部异常只用"只读 network.json + 缺 tokenSecret"这一种黑盒触发方式,别的内部异常来源测不到。
-- 读文件接口的 Range 支持(接口文件说明现状不支持,只验证 HEAD / Range 请求的头与 GET 一致,不验证 206)。
+- 读文件接口的完整 Range 边缘语义（如多区间回退、416 越界、If-Range、并发限流等，由 `r330-office-media-local-preview` 套件覆盖；本套件 A1/A5 已按 r330 新契约同步校验单区间 `Range: bytes=0-1` 返回 `206` 与安全头一致）。
 - F1 只检查 `client/vite.config.js`、`client/package.json`、根 `package.json` 的 scripts;不检查其他启动脚本、环境变量(例如 `VITE_*` 或 CLI 之外的 host 设置)。
 - 其余 4xx/5xx 的响应头(错误应答是否也带 nosniff 接口文件没要求,不测)。
 
@@ -40,4 +40,9 @@
 - D7:拒绝日志的每个字段会被截到 200 字符(r155 定下的口径,接口文件漏写)。本工作树路径长,读文件地址有 241 字符,放在末尾的 `probe=<标签>` 被截没,8 个标签都匹配不到。
   把 `probe` 标记移到查询串最前面;断言本身(每个标签至少一行 `origin=null … rule=no-origin-sfs-veto`、同源对照没有该规则的行)没有任何放松。
 - 以上修订的锁定前基线:原锁 tag 在 11befac53;修订后重锁。
+
+## r330 契约同步（2026-12-28，依据 `.devflow/r330-office-media-local-preview-接口.md`）
+
+- A1 / A5：`/api/files/read?raw=1` 新增单区间 `Range` 支持，将 `Range: bytes=0-1` 的状态码断言由 `200` 更新为 `206` 并补充 `Content-Range`、`Content-Length: 2` 与前 2 字节载荷校验；`HEAD` 仍为 `200` 且空正文；`X-Content-Type-Options: nosniff`、`Content-Security-Policy: sandbox`（及 PDF 不带 CSP）安全防线断言全部保留。
+- A3 / A4：`.ogg` 映射同步为 `audio/ogg`，`.ogv`（`video/ogg`）、`.flac`（`audio/flac`）、`.aac`（`audio/aac`）纳入 A3 已映射音视频组；A4 保留 `.html`/`.xml`/`.txt`/`Makefile` 等未映射类型按 `application/octet-stream` 下发。
 
