@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { readFileSync, writeFileSync, existsSync, realpathSync, readdirSync } from 'fs';
 import { resolveClaudeAsync, listClaudeInstallsAsync, getClaudeOverride, setClaudeOverride, getClaudeOverrideRaw, pauseClaudeOverride, winLivePathDirsAsync, classifyShim, claudeExecSpec, isPathInsideManagedCli } from '../utils/claude-resolver.js';
-import { isCliInstallRunning, setExternalUpdateRunningChecker, setLiveProxyDetector, syncManagedPreferFromClaudeActive } from '../services/cli-installer.js';
+import { isCliInstallRunning, setBeforeManagedUninstallHook, setExternalUpdateRunningChecker, setLiveProxyDetector, syncManagedPreferFromClaudeActive } from '../services/cli-installer.js';
 import { scanAllTools, nodeMeets, NODE_MIN_MAJOR, probeNpm } from '../utils/env-scanner.js';
 import { parsePrefsJson } from '../utils/prefs-json.js';
 import { gfetch } from '../utils/github-fetch.js'; // r14-1:GitHub 直连失败/限流自动走本机代理
@@ -1007,6 +1007,12 @@ export const updateTask = {
 
 setExternalUpdateRunningChecker(() => updateTask.status === 'running');
 setLiveProxyDetector(() => detectLiveProxy());
+setBeforeManagedUninstallHook(async () => {
+  if (process.platform !== 'win32') return;
+  let closed = 0;
+  try { closed = closeAllPersistentProcesses(); } catch {}
+  if (closed > 0) await new Promise((r) => setTimeout(r, 800));
+});
 
 function taskPush(evt) {
   if (evt.type === 'log') {
@@ -1434,8 +1440,12 @@ router.put('/claude-active', async (req, res) => {
   }
   try {
     if (p && isPathInsideManagedCli(p)) {
-      // r327: 托管路径单真值激活分流 —— 严禁向 claude-bin.json 写入带版本号的托管路径防 overrideDead。
-      await syncManagedPreferFromClaudeActive(true, { clearOverride: true });
+      // r327: 托管路径单真值激活分流 —— 严禁向 claude-bin.json 写入带版本号的托管路径防 overrideDead；
+      // 仅当托管版真实存在且成功启用时才清原 override，否则返 404 不改动用户原有 override。
+      const switched = await syncManagedPreferFromClaudeActive(true, { clearOverride: true });
+      if (!switched) {
+        return res.status(404).json({ ok: false, code: 'MANAGED_NOT_INSTALLED', error: '目标应用托管版 CLI 未安装或已失效' });
+      }
       const active = await resolveClaudeAsync({ refresh: true });
       return res.json({ ok: true, active: active?.path || '', via: active?.via || null });
     }

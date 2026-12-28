@@ -235,17 +235,23 @@ export const useOnboardingStore = create((set, get) => {
       es.addEventListener('stage', (e) => {
         const d = parseData(e);
         if (!d || !matchesCurrent(d)) return;
-        set((s) => ({
-          job: {
-            ...s.job,
-            jobId: d.jobId || s.job.jobId,
-            status: 'running',
-            stage: d.stage || s.job.stage,
-            resolvedSource: d.resolvedSource !== undefined ? d.resolvedSource : s.job.resolvedSource,
-            sourceLabel: d.sourceLabel !== undefined ? d.sourceLabel : s.job.sourceLabel,
-            version: d.version !== undefined ? d.version : s.job.version,
-          },
-        }));
+        set((s) => {
+          // cancelling 阶段不可被滞后/重连历史帧倒退回早期阶段
+          const nextStage = s.job.stage === 'cancelling' && d.stage && d.stage !== 'cancelling'
+            ? 'cancelling'
+            : (d.stage || s.job.stage);
+          return {
+            job: {
+              ...s.job,
+              jobId: d.jobId || s.job.jobId,
+              status: 'running',
+              stage: nextStage,
+              resolvedSource: d.resolvedSource !== undefined ? d.resolvedSource : s.job.resolvedSource,
+              sourceLabel: d.sourceLabel !== undefined ? d.sourceLabel : s.job.sourceLabel,
+              version: d.version !== undefined ? d.version : s.job.version,
+            },
+          };
+        });
       });
 
       es.addEventListener('progress', (e) => {
@@ -460,6 +466,7 @@ export const useOnboardingStore = create((set, get) => {
           set({ actionError: data?.error || `卸载失败 (HTTP ${res.status})` });
           return { ok: false, error: data?.error };
         }
+        set({ job: DEFAULT_JOB, fallbackNotice: null });
         await handleInstallTerminalRefresh();
         return { ok: true, data };
       } catch (err) {
@@ -528,3 +535,23 @@ export const useOnboardingStore = create((set, get) => {
     },
   };
 });
+
+// r327: 监听跨组件/跨标签页（WS cli-installer-changed 与 updateStore 卸载）的 CLI 状态变更事件，
+// 卸载后立刻重置陈旧 done job（消除切回 EnvCheckPanel 反复触发刷新），其余变更在非 running 态静默刷新。
+if (typeof window !== 'undefined') {
+  window.addEventListener('cgui:cli-status-changed', (ev) => {
+    const detail = ev?.detail;
+    const action = detail?.action;
+    const state = useOnboardingStore.getState();
+    if (action === 'uninstalled') {
+      if (state.job?.status !== 'running') {
+        useOnboardingStore.setState({ job: DEFAULT_JOB, fallbackNotice: null });
+      }
+      void state.loadOnboardingStatus({ autoOpen: false });
+      return;
+    }
+    if ((action === 'installed' || action === 'activated') && state.job?.status !== 'running') {
+      void state.loadOnboardingStatus({ autoOpen: false });
+    }
+  });
+}

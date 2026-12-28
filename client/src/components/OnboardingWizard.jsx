@@ -34,6 +34,14 @@ const FEATURED_CN_GROUPS = [
   { key: 'siliconflow', title: '硅基流动', desc: '开源模型聚合平台', anthropicId: null, openaiId: 'siliconflow' },
 ];
 
+function getPresetVendorGroup(presetId) {
+  if (!presetId) return null;
+  for (const g of FEATURED_CN_GROUPS) {
+    if (g.anthropicId === presetId || g.openaiId === presetId) return g.key;
+  }
+  return presetId;
+}
+
 export default function OnboardingWizard() {
   const wizardOpen = useOnboardingStore((s) => s.wizardOpen);
   const step = useOnboardingStore((s) => s.step);
@@ -96,16 +104,43 @@ export default function OnboardingWizard() {
     );
   }, [presetQuery]);
 
-  // 切换预设时清空上次测试态与已建缓存，保留用户未保存草稿中可继续编辑的字段
+  // 切换预设时清空上次测试态与已建缓存；跨厂商切换清空 apiKey 防误发，同厂商双协议切换保留 apiKey
   const selectPreset = (presetId) => {
     if (!presetId) return;
+    const prevGroup = getPresetVendorGroup(selectedPresetId);
+    const nextGroup = getPresetVendorGroup(presetId);
     setSelectedPresetId(presetId);
+    if (prevGroup !== nextGroup) {
+      setApiKey('');
+      setShowKey(false);
+    }
     setFetchedModels([]);
     setCustomModel('');
     setTestResult(null);
     setSaveError('');
     setCreatedProvider((prev) => (prev && prev.presetId === presetId ? prev : null));
   };
+
+  // role="dialog" 焦点管理：打开时保存原焦点并聚焦向导对话框，关闭时还原焦点
+  const dialogRef = useRef(null);
+  const prevFocusRef = useRef(null);
+  useEffect(() => {
+    if (wizardOpen) {
+      prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const raf = requestAnimationFrame(() => {
+        dialogRef.current?.focus({ preventScroll: true });
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+    if (prevFocusRef.current) {
+      const target = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (typeof target.focus === 'function' && document.contains(target)) {
+        try { target.focus({ preventScroll: true }); } catch {}
+      }
+    }
+    return undefined;
+  }, [wizardOpen]);
 
   useEffect(() => {
     if (!wizardOpen) return;
@@ -365,13 +400,15 @@ export default function OnboardingWizard() {
       className="fixed inset-0 z-[120] flex items-center justify-center bg-black/40 p-3 sm:p-4"
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="首次启动开箱向导"
         data-testid="onboarding-wizard"
         onCompositionStart={() => { composingRef.current = true; }}
         onCompositionEnd={() => { composingRef.current = false; }}
-        className="w-full max-w-[600px] max-h-[min(88vh,calc(var(--app-h,100dvh)-1.5rem))] flex flex-col rounded-panel bg-canvas border border-canvas-deep shadow-popover animate-glass-rise overflow-hidden"
+        className="w-full max-w-[600px] max-h-[min(88vh,calc(var(--app-h,100dvh)-1.5rem))] flex flex-col rounded-panel bg-canvas border border-canvas-deep shadow-popover animate-glass-rise overflow-hidden focus:outline-none"
       >
         {/* 顶部标题与步骤导航 */}
         <div className="px-4 sm:px-5 py-3.5 border-b border-canvas-deep flex items-center justify-between gap-2 bg-canvas-warm/50 shrink-0">

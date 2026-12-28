@@ -50,7 +50,9 @@ export function getManagedCliRoot() {
 }
 
 function normManagedCompare(p, platform = process.platform) {
-  const s = String(p || '').replace(/^\\\\\?\\/, '');
+  const s = String(p || '')
+    .replace(/^\\\\\?\\UNC\\/i, '\\\\')
+    .replace(/^\\\\\?\\/, '');
   if (platform === 'win32') return winPath.resolve(s.replace(/\//g, '\\')).toLowerCase();
   return posixPath.resolve(s);
 }

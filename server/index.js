@@ -49,10 +49,12 @@ import diagnosticsRoutes from './routes/diagnostics.js';
 import permissionCheckRoutes from './routes/permission-check.js';
 import versionCheckRoutes from './routes/version-check.js';
 import cliInstallerRoutes, {
+  checkLocalSameOriginHeaders,
   cliInstallerBodyErrorHandler,
   isCliInstallerOrOnboardingPath,
   isPhysicalLocalRequest,
   isProtectedLocalOnlyRoute,
+  isStrictJsonContentType,
   setInheritedProcessEnvProvider,
 } from './routes/cli-installer.js';
 import { shutdownCliInstaller, sweepManagedCliOnBoot } from './services/cli-installer.js';
@@ -430,6 +432,22 @@ app.use('/api', (req, res, next) => {
 // 一样免密;这里要求本机回环的 /api/* 带窗口凭证(仅原生窗口经 IPC 取得的 panel-token),静态页面
 // 与登录/健康检查放行。挂在所有 /api 路由与 body 解析之前;非 Tauri 宿主与远程请求不生效。
 installWindowGate(app);
+// r327 (F3): 将 9 个受保护本机专属端点的回环/Host/Sec-Fetch-Site/Origin 与严格 JSON MIME 门禁提前至 jsonParser 之前，
+// 确保非本机或非回环 Host 携带畸形 JSON 时恒先返 403 LOCAL_ONLY / FORBIDDEN_ORIGIN，绝不落入解析层返 400。
+app.use((req, res, next) => {
+  const url = req.originalUrl || req.path;
+  if (!isProtectedLocalOnlyRoute(req.method, url)) return next();
+  res.setHeader('Cache-Control', 'no-store');
+  const hdrCheck = checkLocalSameOriginHeaders(req);
+  if (!hdrCheck.ok) {
+    return res.status(hdrCheck.status).json({ ok: false, code: hdrCheck.code, error: hdrCheck.error });
+  }
+  const method = String(req.method || 'GET').toUpperCase();
+  if ((method === 'POST' || method === 'DELETE') && !isStrictJsonContentType(req.headers?.['content-type'])) {
+    return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: '请求头 Content-Type 必须为 application/json' });
+  }
+  return next();
+});
 // Bumped from default 100kb to 25mb so dragged-in screenshots fit in the JSON body.
 // r43:皮肤文件夹导入把 30MB 目录 base64 进 JSON(≈40MB),必须让路给该路由自己挂的
 // 45mb 解析器(routes/skins-packs.js);全局限额对其余所有路径原样不动。

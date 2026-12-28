@@ -66,9 +66,14 @@ export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 export const MAX_ARCHIVE_BYTES = 500 * 1024 * 1024; // 500 MiB
 export const MAX_EXTRACTED_BYTES = 1024 * 1024 * 1024; // 1024 MiB
 export const MAX_ARCHIVE_ENTRIES = 64;
+export const PROBE_MAX_BODY_BYTES = 512 * 1024; // 512 KiB
+export const METADATA_MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const MAX_PROXY_AGENTS = 16;
 export const MIN_FREE_DISK_BYTES = 1024n * 1024n * 1024n; // 1 GiB
 export const MAX_REDIRECT_HOPS = 5;
 export const MAX_SSE_STREAMS = 16;
+
+const ALLOWED_INSTALL_FIELDS = new Set(['source', 'version', 'autoFallback', 'activate']);
 
 export const HEADERS_TIMEOUT_MS = 8_000;
 export const PROBE_TIMEOUT_MS = 3_500;
@@ -157,9 +162,10 @@ export class InstallerError extends Error {
   }
 }
 
-// ── 外部协作钩子（解耦 version-check.js，避免循环依赖） ──────────────────────
+// ── 外部协作钩子（解耦 version-check.js / chat.js，避免循环依赖） ──────────────
 let _externalUpdateRunningChecker = () => false;
 let _liveProxyDetector = null;
+let _beforeManagedUninstallHook = null;
 
 export function setExternalUpdateRunningChecker(fn) {
   _externalUpdateRunningChecker = typeof fn === 'function' ? fn : () => false;
@@ -167,6 +173,10 @@ export function setExternalUpdateRunningChecker(fn) {
 
 export function setLiveProxyDetector(fn) {
   _liveProxyDetector = typeof fn === 'function' ? fn : null;
+}
+
+export function setBeforeManagedUninstallHook(fn) {
+  _beforeManagedUninstallHook = typeof fn === 'function' ? fn : null;
 }
 
 async function resolveLiveProxy() {
@@ -242,15 +252,20 @@ function parseIpv4Octets(ip) {
   return nums;
 }
 
-function isBlockedIpv4Octets([a, b], allowClashTunFakeIp) {
+function isBlockedIpv4Octets([a, b, c], allowClashTunFakeIp) {
   if (a === 0) return true; // 0.0.0.0/8
   if (a === 10) return true; // 10.0.0.0/8
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10
   if (a === 127) return true; // 127.0.0.0/8
   if (a === 169 && b === 254) return true; // 169.254.0.0/16
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // 192.88.99.0/24 6to4 relay
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
   if (a === 198 && (b === 18 || b === 19)) return !allowClashTunFakeIp; // 198.18.0.0/15 Clash TUN
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
   if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
   return false;
 }
@@ -333,6 +348,10 @@ export function isBlockedIp(rawIp, { allowClashTunFakeIp = false } = {}) {
     if (h[0] === 0x0064 && h[1] === 0xff9b && ((h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) || h[2] === 0x0001)) {
       return true;
     }
+    // Discard-Only: 100::/64；6to4: 2002::/16；Teredo: 2001::/32
+    if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+    if (h[0] === 0x2002) return true;
+    if (h[0] === 0x2001 && h[1] === 0x0000) return true;
     // IPv4-mapped ::ffff:0:0/96（覆盖 ::ffff:127.0.0.1 及十六进制 ::ffff:7f00:1 等全部形态）
     const firstFiveZero = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
     if (firstFiveZero && h[5] === 0xffff) {
@@ -469,18 +488,42 @@ function createDirectAgent(allowedHosts, lookupImpl = null) {
   return agent;
 }
 
-function closeDirectAgent(agent) {
+function closeDirectAgent(agent, { forceDestroy = false } = {}) {
   if (!agent) return;
   _directAgents.delete(agent);
   try {
-    const p = agent.close();
+    const p = forceDestroy && typeof agent.destroy === 'function' ? agent.destroy() : agent.close();
     if (p && typeof p.catch === 'function') p.catch(() => {});
   } catch {}
 }
 
-function getProxyAgent(proxyUrl) {
+/** 规范化代理 URI：自动补全缺失的 http:// 前缀，仅允许 http:/https:，非法或不支持协议返回 null。 */
+export function normalizeProxyUrl(rawProxyUrl) {
+  if (typeof rawProxyUrl !== 'string') return null;
+  const trimmed = rawProxyUrl.trim();
+  if (!trimmed) return null;
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let u;
+  try {
+    u = new URL(withScheme);
+  } catch {
+    return null;
+  }
+  if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) return null;
+  return u.toString();
+}
+
+function getProxyAgent(rawProxyUrl) {
+  const proxyUrl = normalizeProxyUrl(rawProxyUrl);
+  if (!proxyUrl) return null;
   let agent = _proxyAgents.get(proxyUrl);
   if (!agent) {
+    if (_proxyAgents.size >= MAX_PROXY_AGENTS) {
+      const oldestKey = _proxyAgents.keys().next().value;
+      const oldest = _proxyAgents.get(oldestKey);
+      _proxyAgents.delete(oldestKey);
+      try { oldest?.close?.()?.catch?.(() => {}); } catch {}
+    }
     agent = new ProxyAgent({
       uri: proxyUrl,
       requestTls: { rejectUnauthorized: true },
@@ -525,6 +568,11 @@ function linkAbortSignals(outerSignal, timeoutMs) {
   return {
     signal: controller.signal,
     wasTimedOut: () => timedOut,
+    abort: (reason) => {
+      try {
+        if (!controller.signal.aborted) controller.abort(reason || new Error('aborted'));
+      } catch {}
+    },
     clearTimer: () => {
       if (timer) clearTimeout(timer);
     },
@@ -533,6 +581,118 @@ function linkAbortSignals(outerSignal, timeoutMs) {
       if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
     },
   };
+}
+
+/**
+ * 流式受限读取文本响应体：同时强制字节上限与总/停滞超时，防超大响应 OOM 或响应头到达后无限挂起。
+ */
+export async function readResponseTextBounded(res, {
+  maxBytes = METADATA_MAX_BODY_BYTES,
+  timeoutMs = HEADERS_TIMEOUT_MS,
+  signal = null,
+  abortRequest = null,
+} = {}) {
+  const clRaw = res?.headers?.get?.('content-length');
+  const parsedCl = clRaw ? Number(clRaw) : NaN;
+  if (Number.isFinite(parsedCl) && parsedCl > maxBytes) {
+    try { await res.body?.cancel(); } catch {}
+    try { abortRequest?.(new Error('oversize')); } catch {}
+    throw new InstallerError('ARCHIVE_TOO_LARGE', `上游元数据响应超出体积上限 (${maxBytes} bytes)`);
+  }
+
+  if (!res?.body || typeof res.body.getReader !== 'function') {
+    const text = typeof res?.text === 'function' ? await res.text() : '';
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new InstallerError('ARCHIVE_TOO_LARGE', `上游元数据响应超出体积上限 (${maxBytes} bytes)`);
+    }
+    return text;
+  }
+
+  const reader = res.body.getReader();
+  const chunks = [];
+  let receivedBytes = 0;
+  let timedOut = false;
+  let aborted = false;
+  let timer = null;
+  let rejectAbort = null;
+  const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
+
+  const cancelAndAbort = (reason) => {
+    try { reader.cancel(reason).catch(() => {}); } catch {}
+    try { abortRequest?.(reason); } catch {}
+  };
+
+  let abortPromise = null;
+  const onAbort = () => {
+    aborted = true;
+    cancelAndAbort(new Error('aborted'));
+    rejectAbort?.(new InstallerError('CANCELLED', '任务已取消'));
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+      throw new InstallerError('CANCELLED', '任务已取消');
+    }
+    abortPromise = new Promise((_, reject) => { rejectAbort = reject; });
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  try {
+    for (;;) {
+      const racers = [];
+      const readPromise = reader.read();
+      racers.push(readPromise);
+      if (abortPromise) racers.push(abortPromise);
+
+      if (deadline > 0) {
+        const remain = deadline - Date.now();
+        if (remain <= 0) {
+          timedOut = true;
+          cancelAndAbort(new Error('timeout'));
+          readPromise.catch(() => {});
+          throw new InstallerError('NETWORK_TIMEOUT', '读取上游响应超时', { networkLayer: true });
+        }
+        if (timer) clearTimeout(timer);
+        const timeoutPromise = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            cancelAndAbort(new Error('timeout'));
+            reject(new InstallerError('NETWORK_TIMEOUT', '读取上游响应超时', { networkLayer: true }));
+          }, remain);
+        });
+        racers.push(timeoutPromise);
+      }
+
+      if (racers.length > 1) readPromise.catch(() => {});
+      const { done, value } = racers.length > 1 ? await Promise.race(racers) : await readPromise;
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (timedOut) {
+        throw new InstallerError('NETWORK_TIMEOUT', '读取上游响应超时', { networkLayer: true });
+      }
+      if (aborted || signal?.aborted) {
+        throw new InstallerError('CANCELLED', '任务已取消');
+      }
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      const buf = Buffer.isBuffer(value) ? value : Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+      receivedBytes += buf.length;
+      if (receivedBytes > maxBytes) {
+        cancelAndAbort(new Error('oversize'));
+        throw new InstallerError('ARCHIVE_TOO_LARGE', `上游元数据响应超出体积上限 (${maxBytes} bytes)`);
+      }
+      chunks.push(buf);
+    }
+    return Buffer.concat(chunks, receivedBytes).toString('utf8');
+  } catch (err) {
+    if (err instanceof InstallerError) throw err;
+    if (timedOut) throw new InstallerError('NETWORK_TIMEOUT', '读取上游响应超时', { networkLayer: true });
+    if (aborted || signal?.aborted) throw new InstallerError('CANCELLED', '任务已取消');
+    throw new InstallerError('SOURCE_UNREACHABLE', '读取上游响应流中断', { networkLayer: true });
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onAbort);
+  }
 }
 
 /**
@@ -561,8 +721,12 @@ export async function safeFetch(startUrl, {
   const dispatcher = proxyUrl
     ? getProxyAgent(proxyUrl)
     : createDirectAgent(allowedHosts, lookupImpl);
+  if (!dispatcher) {
+    throw new InstallerError('SOURCE_UNREACHABLE', '代理地址不受支持或格式非法', { networkLayer: true });
+  }
 
   let handedOff = false;
+  let shouldForceDestroy = false;
   try {
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
       if (signal?.aborted) {
@@ -584,6 +748,8 @@ export async function safeFetch(startUrl, {
         });
       } catch (err) {
         const timedOut = linked.wasTimedOut();
+        shouldForceDestroy = true;
+        linked.abort(err);
         linked.cleanup();
         const nested = extractInstallerErrorFromCause(err);
         if (nested) throw nested;
@@ -593,7 +759,7 @@ export async function safeFetch(startUrl, {
         }
         throw new InstallerError('SOURCE_UNREACHABLE', '网络连接失败', { networkLayer: true });
       }
-      // 响应头已到达：立刻释放建连超时器，保留外部 cancel signal
+      // 响应头已到达：立刻释放建连超时器，保留外部 cancel signal 与主动 abort 能力
       linked.clearTimer();
 
       if (res.status >= 300 && res.status < 400) {
@@ -601,12 +767,14 @@ export async function safeFetch(startUrl, {
         try { await res.body?.cancel(); } catch {}
         linked.cleanup();
         if (!loc || hop >= MAX_REDIRECT_HOPS) {
+          shouldForceDestroy = true;
           throw new InstallerError('REDIRECT_BLOCKED', '重定向次数超限或缺少跳转目标');
         }
         let nextUrl;
         try {
           nextUrl = new URL(loc, currentUrl).toString();
         } catch {
+          shouldForceDestroy = true;
           throw new InstallerError('REDIRECT_BLOCKED', '重定向地址格式非法');
         }
         validateTargetUrl(nextUrl, allowedHosts);
@@ -618,16 +786,18 @@ export async function safeFetch(startUrl, {
       return {
         res,
         finalUrl: currentUrl,
-        cleanupSignal: () => {
+        abortRequest: (reason) => linked.abort(reason),
+        cleanupSignal: ({ forceDestroy = false } = {}) => {
           linked.cleanup();
-          if (ephemeralDirect) closeDirectAgent(dispatcher);
+          if (ephemeralDirect) closeDirectAgent(dispatcher, { forceDestroy });
         },
       };
     }
+    shouldForceDestroy = true;
     throw new InstallerError('REDIRECT_BLOCKED', '重定向超过 5 跳上限');
   } finally {
     if (ephemeralDirect && !handedOff) {
-      closeDirectAgent(dispatcher);
+      closeDirectAgent(dispatcher, { forceDestroy: shouldForceDestroy });
     }
   }
 }
@@ -645,7 +815,8 @@ async function safeFetchWithBoundedProxy(startUrl, opts) {
     if (signal?.aborted || err?.code === 'CANCELLED') throw err;
     if (err?.code === 'REDIRECT_BLOCKED') throw err;
     if (!err?.networkLayer) throw err;
-    const proxyUrl = await resolveLiveProxy();
+    const rawProxy = await resolveLiveProxy();
+    const proxyUrl = normalizeProxyUrl(rawProxy);
     if (!proxyUrl) throw err;
     const out = await safeFetch(startUrl, { ...opts, proxyUrl });
     return { ...out, viaProxy: true };
@@ -664,7 +835,9 @@ const activeStagingDirs = new Set();
 
 function isInsideRoot(targetReal, rootReal) {
   const norm = (s) => {
-    const clean = String(s || '').replace(/^\\\\\?\\/, '');
+    const clean = String(s || '')
+      .replace(/^\\\\\?\\UNC\\/i, '\\\\')
+      .replace(/^\\\\\?\\/, '');
     return isWin ? path.win32.resolve(clean.replace(/\//g, '\\')).toLowerCase() : path.posix.resolve(clean);
   };
   const sep = isWin ? '\\' : '/';
@@ -1184,7 +1357,7 @@ function pickRecommendedSource(sources) {
   return null;
 }
 
-async function probeSingleSource(src, { fetchImpl = undiciFetch, lookupImpl = dns.lookup } = {}) {
+async function probeSingleSource(src, { signal = null, fetchImpl = undiciFetch, lookupImpl = null } = {}) {
   const start = Date.now();
   const url = src.kind === 'official-native'
     ? `${src.releaseBase}/latest`
@@ -1197,29 +1370,39 @@ async function probeSingleSource(src, { fetchImpl = undiciFetch, lookupImpl = dn
   let lastCode = 'SOURCE_UNREACHABLE';
 
   const attempt = async (proxyUrl, timeoutMs) => {
+    const attemptStart = Date.now();
     const out = await safeFetch(url, {
       method: 'GET',
       sourceId: src.id,
       allowedHosts: src.allowedHosts,
       headers,
       timeoutMs,
+      signal,
       proxyUrl,
       fetchImpl,
       lookupImpl,
     });
+    let failed = false;
     try {
       const { res } = out;
       if (!res.ok) {
         try { await res.body?.cancel(); } catch {}
+        failed = true;
         throw new InstallerError('SOURCE_UNREACHABLE', `HTTP ${res.status}`);
       }
-      const text = await res.text();
+      const bodyTimeout = Math.max(500, timeoutMs - (Date.now() - attemptStart));
+      const text = await readResponseTextBounded(res, {
+        maxBytes: PROBE_MAX_BODY_BYTES,
+        timeoutMs: bodyTimeout,
+        signal,
+        abortRequest: out.abortRequest,
+      });
       let latestVersion = null;
       if (src.kind === 'official-native') {
         const v = String(text || '').trim();
         if (UPSTREAM_VERSION_RE.test(v) && v.length <= 64) latestVersion = v;
       } else {
-        const data = JSON.parse(text);
+        const data = parseJsonNoProto(text);
         const v = String(data?.version || data?.['dist-tags']?.latest || '').trim();
         if (UPSTREAM_VERSION_RE.test(v) && v.length <= 64) latestVersion = v;
       }
@@ -1227,8 +1410,12 @@ async function probeSingleSource(src, { fetchImpl = undiciFetch, lookupImpl = dn
         throw new InstallerError('SOURCE_UNREACHABLE', '版本元数据异常');
       }
       return { latestVersion, latencyMs: Math.max(1, Date.now() - start) };
+    } catch (err) {
+      failed = true;
+      out.abortRequest?.(err);
+      throw err;
     } finally {
-      out.cleanupSignal?.();
+      out.cleanupSignal?.({ forceDestroy: failed });
     }
   };
 
@@ -1246,8 +1433,8 @@ async function probeSingleSource(src, { fetchImpl = undiciFetch, lookupImpl = dn
     };
   } catch (err) {
     lastCode = err?.code || 'SOURCE_UNREACHABLE';
-    if (err?.networkLayer && lastCode !== 'REDIRECT_BLOCKED') {
-      const proxyUrl = await resolveLiveProxy();
+    if (!signal?.aborted && err?.networkLayer && lastCode !== 'REDIRECT_BLOCKED' && lastCode !== 'CANCELLED') {
+      const proxyUrl = normalizeProxyUrl(await resolveLiveProxy());
       if (proxyUrl) {
         const remaining = Math.max(1200, PROBE_TIMEOUT_MS - (Date.now() - start));
         try {
@@ -1474,11 +1661,26 @@ export function attachSseStream(req, res, requestedJobId = null) {
   if (!writeSseFrame(client, 'snapshot', snap)) {
     return { ok: true, ended: true };
   }
-  // 补发当前运行任务已发生的早期 stage 帧（避免 202 返回到客户端建立 SSE 之间错过 resolving）
-  for (const stFrame of _jobStageHistory) {
-    if (stFrame.jobId === snap.jobId) {
-      if (!writeSseFrame(client, 'stage', stFrame)) {
-        return { ok: true, ended: true };
+  // 补发当前运行任务已发生的早期 stage 帧（避免 202 返回到客户端建立 SSE 之间错过 resolving）；
+  // 若当前已处于 cancelling，不再把较早的 downloading 等帧覆盖在 cancelling 之上。
+  if (snap.stage === 'cancelling') {
+    const cancelFrame = _jobStageHistory.find((f) => f.jobId === snap.jobId && f.stage === 'cancelling') || {
+      jobId: snap.jobId,
+      stage: 'cancelling',
+      resolvedSource: snap.resolvedSource,
+      sourceLabel: snap.sourceLabel,
+      version: snap.version,
+      message: '正在取消并清理临时文件…',
+    };
+    if (!writeSseFrame(client, 'stage', cancelFrame)) {
+      return { ok: true, ended: true };
+    }
+  } else {
+    for (const stFrame of _jobStageHistory) {
+      if (stFrame.jobId === snap.jobId) {
+        if (!writeSseFrame(client, 'stage', stFrame)) {
+          return { ok: true, ended: true };
+        }
       }
     }
   }
@@ -1517,9 +1719,9 @@ async function streamDownloadAndHash(url, destFile, {
   expectedAlgoSet,
   onProgress,
   fetchImpl = undiciFetch,
-  lookupImpl = dns.lookup,
+  lookupImpl = null,
 }) {
-  const { res, cleanupSignal } = await safeFetchWithBoundedProxy(url, {
+  const { res, abortRequest, cleanupSignal } = await safeFetchWithBoundedProxy(url, {
     method: 'GET',
     sourceId: source.id,
     allowedHosts: source.allowedHosts,
@@ -1531,6 +1733,7 @@ async function streamDownloadAndHash(url, destFile, {
 
   let fh = null;
   let stallTimer = null;
+  let failed = false;
   const resetStall = (onStall) => {
     if (stallTimer) clearTimeout(stallTimer);
     stallTimer = setTimeout(onStall, STALL_TIMEOUT_MS);
@@ -1547,6 +1750,7 @@ async function streamDownloadAndHash(url, destFile, {
     const totalBytes = Number.isFinite(parsedCl) && parsedCl > 0 ? Math.floor(parsedCl) : null;
     if (totalBytes !== null && totalBytes > MAX_ARCHIVE_BYTES) {
       try { await res.body?.cancel(); } catch {}
+      abortRequest?.(new Error('oversize'));
       throw new InstallerError('ARCHIVE_TOO_LARGE', '上游归档体积超出 500 MiB 安全上限');
     }
 
@@ -1569,10 +1773,12 @@ async function streamDownloadAndHash(url, destFile, {
     const triggerStall = () => {
       stalled = true;
       try { reader.cancel(new Error('stall')); } catch {}
+      try { abortRequest?.(new Error('stall')); } catch {}
     };
 
     const onAbort = () => {
       try { reader.cancel(new Error('aborted')); } catch {}
+      try { abortRequest?.(new Error('aborted')); } catch {}
     };
     if (signal) {
       if (signal.aborted) {
@@ -1600,6 +1806,7 @@ async function streamDownloadAndHash(url, destFile, {
         receivedBytes += buf.length;
         if (receivedBytes > MAX_ARCHIVE_BYTES) {
           try { await reader.cancel(); } catch {}
+          abortRequest?.(new Error('oversize'));
           throw new InstallerError('ARCHIVE_TOO_LARGE', '下载体积超出 500 MiB 安全上限');
         }
 
@@ -1663,13 +1870,15 @@ async function streamDownloadAndHash(url, destFile, {
     }
     return { receivedBytes, totalBytes, digests };
   } catch (err) {
+    failed = true;
+    abortRequest?.(err);
     if (err instanceof InstallerError) throw err;
     if (signal?.aborted) throw new InstallerError('CANCELLED', '任务已取消');
     throw new InstallerError('SOURCE_UNREACHABLE', '下载流意外中断', { networkLayer: true });
   } finally {
     if (stallTimer) clearTimeout(stallTimer);
     if (fh) { try { await fh.close(); } catch {} }
-    cleanupSignal?.();
+    cleanupSignal?.({ forceDestroy: failed });
   }
 }
 
@@ -1728,8 +1937,8 @@ function parseJsonNoProto(text) {
   return obj;
 }
 
-async function fetchJsonSafe(url, { source, signal, headers = {}, fetchImpl = undiciFetch, lookupImpl = dns.lookup }) {
-  const { res, cleanupSignal } = await safeFetchWithBoundedProxy(url, {
+async function fetchJsonSafe(url, { source, signal, headers = {}, fetchImpl = undiciFetch, lookupImpl = null }) {
+  const { res, abortRequest, cleanupSignal } = await safeFetchWithBoundedProxy(url, {
     method: 'GET',
     sourceId: source.id,
     allowedHosts: source.allowedHosts,
@@ -1739,20 +1948,30 @@ async function fetchJsonSafe(url, { source, signal, headers = {}, fetchImpl = un
     fetchImpl,
     lookupImpl,
   });
+  let failed = false;
   try {
     if (!res.ok) {
       try { await res.body?.cancel(); } catch {}
       throw new InstallerError('SOURCE_UNREACHABLE', `上游元数据请求失败 (HTTP ${res.status})`);
     }
-    const text = await res.text();
+    const text = await readResponseTextBounded(res, {
+      maxBytes: METADATA_MAX_BODY_BYTES,
+      timeoutMs: HEADERS_TIMEOUT_MS,
+      signal,
+      abortRequest,
+    });
     return parseJsonNoProto(text);
+  } catch (err) {
+    failed = true;
+    abortRequest?.(err);
+    throw err;
   } finally {
-    cleanupSignal?.();
+    cleanupSignal?.({ forceDestroy: failed });
   }
 }
 
-async function fetchTextSafe(url, { source, signal, headers = {}, fetchImpl = undiciFetch, lookupImpl = dns.lookup }) {
-  const { res, cleanupSignal } = await safeFetchWithBoundedProxy(url, {
+async function fetchTextSafe(url, { source, signal, headers = {}, fetchImpl = undiciFetch, lookupImpl = null }) {
+  const { res, abortRequest, cleanupSignal } = await safeFetchWithBoundedProxy(url, {
     method: 'GET',
     sourceId: source.id,
     allowedHosts: source.allowedHosts,
@@ -1762,14 +1981,24 @@ async function fetchTextSafe(url, { source, signal, headers = {}, fetchImpl = un
     fetchImpl,
     lookupImpl,
   });
+  let failed = false;
   try {
     if (!res.ok) {
       try { await res.body?.cancel(); } catch {}
       throw new InstallerError('SOURCE_UNREACHABLE', `上游请求失败 (HTTP ${res.status})`);
     }
-    return await res.text();
+    return await readResponseTextBounded(res, {
+      maxBytes: METADATA_MAX_BODY_BYTES,
+      timeoutMs: HEADERS_TIMEOUT_MS,
+      signal,
+      abortRequest,
+    });
+  } catch (err) {
+    failed = true;
+    abortRequest?.(err);
+    throw err;
   } finally {
-    cleanupSignal?.();
+    cleanupSignal?.({ forceDestroy: failed });
   }
 }
 
@@ -1936,14 +2165,15 @@ async function executeSingleSourceAttempt({
     // 解压完成立刻删除原始压缩包，绝不带入正式目录
     await fsp.rm(downloadTgz, { force: true }).catch(() => {});
 
-    // 核对提取出的 package.json 包名与版本（允许平台分包名或主包名 @anthropic-ai/claude-code）
+    // 核对提取出的 package.json 包名与版本（允许平台分包名或主包名 @anthropic-ai/claude-code，版本号必须显式存在且匹配）
     const pkgJsonPath = path.join(payloadDir, 'package.json');
     try {
       const pkgText = await fsp.readFile(pkgJsonPath, 'utf8');
       const pkgObj = parseJsonNoProto(pkgText);
       const nameValid = pkgObj.name === platformInfo.npmPkg || pkgObj.name === '@anthropic-ai/claude-code';
-      if (!nameValid || (pkgObj.version && pkgObj.version !== resolvedVersion)) {
-        throw new InstallerError('BINARY_INVALID', '归档内 package.json 包名或版本号不匹配');
+      const versionValid = typeof pkgObj.version === 'string' && pkgObj.version === resolvedVersion;
+      if (!nameValid || !versionValid) {
+        throw new InstallerError('BINARY_INVALID', '归档内 package.json 包名或版本号缺失/不匹配');
       }
     } catch (err) {
       if (err instanceof InstallerError) throw err;
@@ -2073,6 +2303,10 @@ async function executeSingleSourceAttempt({
   });
 
   const checkedVer = await runIsolatedSelfCheck(stagedBin, { signal });
+  const expectedCoreVer = resolvedVersion.split('-')[0];
+  if (checkedVer !== expectedCoreVer) {
+    throw new InstallerError('SELF_CHECK_FAILED', 'CLI 自检返回版本号与目标安装版本不一致');
+  }
   return {
     version: resolvedVersion,
     checkedVersion: checkedVer,
@@ -2135,6 +2369,17 @@ export function resolveEffectiveSource(activeHit) {
   return 'system';
 }
 
+function classifyActiveCliMethod(activeHit, effectiveSource) {
+  if (!activeHit) return null;
+  if (effectiveSource === 'managed') return 'managed';
+  if (isWin) {
+    return /npm|node_modules|nodejs/i.test(activeHit.path) ? 'npm' : 'native';
+  }
+  if (/Caskroom|Cellar|\/brew\//i.test(activeHit.path)) return 'brew';
+  if (/node_modules|\/npm|\.nvm|\.npm-global|\/lib\/node/.test(activeHit.path)) return 'npm';
+  return 'native';
+}
+
 async function probeCliVersionQuick(binPath) {
   if (!binPath) return null;
   const r = await execBinaryProbe(binPath, ['--version'], 6000);
@@ -2162,20 +2407,7 @@ export async function getInstallerStatus() {
     }
   }
 
-  let activeMethod = null;
-  if (activeHit) {
-    if (effectiveSource === 'managed') {
-      activeMethod = 'managed';
-    } else if (isWin) {
-      activeMethod = /npm|node_modules|nodejs/i.test(activeHit.path) ? 'npm' : 'native';
-    } else if (/Caskroom|Cellar|\/brew\//i.test(activeHit.path)) {
-      activeMethod = 'brew';
-    } else if (/node_modules|\/npm|\.nvm|\.npm-global|\/lib\/node/.test(activeHit.path)) {
-      activeMethod = 'npm';
-    } else {
-      activeMethod = 'native';
-    }
-  }
+  const activeMethod = classifyActiveCliMethod(activeHit, effectiveSource);
 
   return {
     ok: true,
@@ -2219,6 +2451,9 @@ export function validateInstallRequestBody(body) {
   for (const key of Object.keys(body)) {
     if (FORBIDDEN_SOURCE_FIELDS.has(key)) {
       return { ok: false, status: 400, code: 'INVALID_SOURCE', error: '不支持自定义下载地址或冲突源字段' };
+    }
+    if (!ALLOWED_INSTALL_FIELDS.has(key)) {
+      return { ok: false, status: 400, code: 'INVALID_INPUT', error: '请求包含不支持的参数字段' };
     }
   }
 
@@ -2293,7 +2528,7 @@ export async function startInstall(body = {}, { fetchImpl = undiciFetch, lookupI
     };
   }
 
-  // 同步占单飞槽（避免并发竞态）
+  // 同步占单飞槽并二次复检既有更新任务（闭合 checkDiskSpaceForManaged await 窗口的并发 TOCTOU）
   if (_currentJob.status === 'running') {
     return {
       ok: false,
@@ -2301,6 +2536,14 @@ export async function startInstall(body = {}, { fetchImpl = undiciFetch, lookupI
       code: 'INSTALL_IN_PROGRESS',
       error: '已有托管 CLI 安装任务正在进行中',
       jobId: _currentJob.jobId,
+    };
+  }
+  if (_externalUpdateRunningChecker()) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'UPDATE_IN_PROGRESS',
+      error: '已有 CLI 更新任务正在运行中，请等待完成或取消后再安装',
     };
   }
 
@@ -2367,6 +2610,7 @@ async function runInstallBackground({
   const stagingName = `.staging-${jobId}`;
   activeStagingDirs.add(stagingName);
   let stagingDir = null;
+  const triedCnSources = new Set();
 
   const updateStage = (stage, extra = {}) => {
     if (_currentJob.jobId !== jobId) return;
@@ -2424,8 +2668,12 @@ async function runInstallBackground({
     let npmjsProbeChecked = false;
     let lastError = null;
     let succeeded = null;
-    let triedAnyCn = false;
-    let failedAllCn = true;
+
+    const safeCleanupStaging = async () => {
+      try {
+        await safeRemoveManagedEntry(['cli', stagingName]);
+      } catch {}
+    };
 
     for (let idx = 0; idx < candidates.length; idx += 1) {
       if (signal.aborted) {
@@ -2436,7 +2684,7 @@ async function runInstallBackground({
       const srcId = candidates[idx];
       const source = SOURCE_BY_ID.get(srcId);
       if (!source) continue;
-      if (source.region === 'cn') triedAnyCn = true;
+      if (source.region === 'cn') triedCnSources.add(source.id);
 
       _currentJob.attempt = idx + 1;
       _currentJob.resolvedSource = source.id;
@@ -2459,7 +2707,6 @@ async function runInstallBackground({
           fetchImpl,
           lookupImpl,
         });
-        if (source.region === 'cn') failedAllCn = false;
         break;
       } catch (err) {
         lastError = err;
@@ -2482,7 +2729,12 @@ async function runInstallBackground({
           const npmjsSnap = snap.sources.find((s) => s.id === 'npmjs');
           if (npmjsSnap && npmjsSnap.reachable === null) {
             const npmjsSrc = SOURCE_BY_ID.get('npmjs');
-            const probeRes = await probeSingleSource(npmjsSrc, { fetchImpl, lookupImpl }).catch(() => null);
+            const probeRes = await probeSingleSource(npmjsSrc, { signal, fetchImpl, lookupImpl }).catch(() => null);
+            if (signal.aborted) {
+              throw wasTotalTimedOut()
+                ? new InstallerError('NETWORK_TIMEOUT', '安装任务总耗时超过 15 分钟上限')
+                : new InstallerError('CANCELLED', '任务已取消');
+            }
             if (probeRes?.reachable === true) {
               candidates.push('npmjs');
             }
@@ -2502,8 +2754,8 @@ async function runInstallBackground({
           reasonCode: err?.code || 'SOURCE_UNREACHABLE',
           reason: sanitizeErrorText(err?.message || '当前源不可用，正在切换备源'),
         });
-        // 清理当前源的暂存文件再试下一源（不承诺断点续传）
-        await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+        // 清理当前源的暂存文件再试下一源（经根锚定删除，不承诺断点续传）
+        await safeCleanupStaging();
         await fsp.mkdir(stagingDir, { recursive: true, mode: 0o700 });
       }
     }
@@ -2556,8 +2808,8 @@ async function runInstallBackground({
       };
       await atomicWriteJson(path.join(cliRoot, 'current.json'), currentPointer, { mode: 0o600 });
 
-      // 立即删除空暂存外壳并尽力清理超出最近 2 版的陈旧托管目录
-      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      // 立即经根锚定删除空暂存外壳并尽力清理超出最近 2 版的陈旧托管目录
+      await safeCleanupStaging();
       await sweepManagedUnlocked({ cleanOldVersions: true, cleanStaleStaging: false });
 
       clearClaudeResolverCache();
@@ -2600,9 +2852,9 @@ async function runInstallBackground({
       effectiveSource,
     }, { closeAfter: true });
   } catch (err) {
-    // 先彻底清理暂存目录，再发布 cancelled / error 终态（保证 cancelling 期间保持 status:'running' 直至清净）
+    // 先经根锚定彻底清理暂存目录，再发布 cancelled / error 终态（保证 cancelling 期间保持 status:'running' 直至清净）
     if (stagingDir) {
-      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      try { await safeRemoveManagedEntry(['cli', stagingName]); } catch {}
     }
     const isCancel = err?.code === 'CANCELLED' && !wasTotalTimedOut();
     if (isCancel) {
@@ -2622,8 +2874,10 @@ async function runInstallBackground({
       const effectiveErr = wasTotalTimedOut()
         ? new InstallerError('NETWORK_TIMEOUT', '安装任务总耗时超过 15 分钟上限')
         : err;
+      const coveredAllCn = CN_SOURCE_IDS.every((id) => triedCnSources.has(id));
       const allCnFailed = requestedSource !== 'official-native'
-        && (requestedSource === 'auto' || CN_SOURCE_IDS.includes(requestedSource))
+        && (requestedSource === 'auto' || autoFallback)
+        && coveredAllCn
         && (effectiveErr?.code === 'SOURCE_UNREACHABLE' || effectiveErr?.code === 'NETWORK_TIMEOUT');
       const details = buildFailureDetails(effectiveErr, { requestedSource, allCnFailed });
       _currentJob.status = 'error';
@@ -2651,7 +2905,7 @@ async function runInstallBackground({
     _activeAbort = null;
     activeStagingDirs.delete(stagingName);
     if (stagingDir) {
-      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      try { await safeRemoveManagedEntry(['cli', stagingName]); } catch {}
     }
   }
 }
@@ -2688,14 +2942,18 @@ export function cancelInstall(requestedJobId = null) {
 
   if (_currentJob.stage !== 'cancelling') {
     _currentJob.stage = 'cancelling';
-    broadcastSse('stage', {
+    const cancelPayload = {
       jobId: _currentJob.jobId,
       stage: 'cancelling',
       resolvedSource: _currentJob.resolvedSource,
       sourceLabel: _currentJob.sourceLabel,
       version: _currentJob.version,
       message: '正在取消并清理临时文件…',
-    });
+    };
+    if (_jobStageHistory.length < 32) {
+      _jobStageHistory.push(cancelPayload);
+    }
+    broadcastSse('stage', cancelPayload);
     try { _activeAbort?.abort(new Error('user_cancelled')); } catch {}
   }
 
@@ -2738,7 +2996,8 @@ export async function syncManagedPreferFromClaudeActive(preferOverSystem, { clea
       throw new InstallerError('INSTALL_IN_PROGRESS', '托管安装任务运行中，请稍后再切换', { status: 409 });
     }
     const updated = await updateCurrentPreferUnlocked(preferOverSystem);
-    if (clearOverride) {
+    // 仅当托管版真实存在且成功写入 preferOverSystem 后才清除原 override，防止托管失效时误清用户配置
+    if (updated && clearOverride) {
       setClaudeOverride('');
     }
     clearClaudeResolverCache();
@@ -2804,9 +3063,7 @@ export async function activateManaged({ preferOverSystem = true } = {}) {
       activeCli: {
         installed: Boolean(activeHit),
         version: activeVer,
-        method: effectiveSource === 'managed'
-          ? 'managed'
-          : (activeHit ? (/npm|node_modules/i.test(activeHit.path) ? 'npm' : 'native') : null),
+        method: classifyActiveCliMethod(activeHit, effectiveSource),
         source: effectiveSource,
         path: activeHit?.path || null,
       },
@@ -2862,6 +3119,7 @@ export async function uninstallManaged() {
 
     const hadManaged = hadCurrent || versionEntries.length > 0;
     if (!hadManaged) {
+      if (overrideCleared) clearClaudeResolverCache();
       const fallbackHit = await resolveClaudeAsync({ refresh: true }).catch(() => null);
       const fallbackVersion = fallbackHit ? await probeCliVersionQuick(fallbackHit.path) : null;
       return {
@@ -2869,13 +3127,23 @@ export async function uninstallManaged() {
         status: 200,
         removed: false,
         pendingCleanup: false,
-        overrideCleared: false,
+        overrideCleared,
         fallbackActiveCli: {
           installed: Boolean(fallbackHit),
           path: fallbackHit?.path || null,
           version: fallbackVersion,
         },
       };
+    }
+
+    // Windows 卸载前先尽力停掉正在运行的托管常驻 CLI，降低 claude.exe 占用触发 pendingCleanup 的概率
+    if (isWin && _beforeManagedUninstallHook) {
+      try {
+        const curActive = await resolveClaudeAsync({ refresh: false }).catch(() => null);
+        if (curActive?.via === 'managed' || (curActive?.path && isPathInsideManagedCli(curActive.path))) {
+          await _beforeManagedUninstallHook();
+        }
+      } catch {}
     }
 
     // 1. 先原子移除 current.json 并立即清缓存 + 广播，绝不遗留半废激活指针
@@ -2924,6 +3192,11 @@ export async function uninstallManaged() {
     }
 
     clearClaudeResolverCache();
+    // 卸载托管版后若无在跑安装任务，复位陈旧的 done/error/cancelled 作业态，避免切回面板误显已完成
+    if (_currentJob.status !== 'running') {
+      _currentJob = createEmptyJob();
+      _jobStageHistory = [];
+    }
     const fallbackHit = await resolveClaudeAsync({ refresh: true }).catch(() => null);
     const fallbackVersion = fallbackHit ? await probeCliVersionQuick(fallbackHit.path) : null;
 
@@ -2977,6 +3250,7 @@ export function _resetCliInstallerForTest() {
   _probeCache = null;
   _probeInflight = null;
   _currentJob = createEmptyJob();
+  _jobStageHistory = [];
   _inCriticalSection = false;
   activeStagingDirs.clear();
   _rosettaCached = null;

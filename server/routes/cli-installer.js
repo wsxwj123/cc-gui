@@ -3,9 +3,10 @@
 // 所有响应一律携带 Cache-Control: no-store。
 import { Router } from 'express';
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, writeFileSync } from 'node:fs';
+import crypto from 'node:crypto';
+import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
 import fsp from 'node:fs/promises';
-import { homedir, tmpdir, userInfo } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -28,6 +29,8 @@ import {
   resolveClaudeAsync,
   resolveManagedClaude,
 } from '../utils/claude-resolver.js';
+import { ownDir } from '../utils/own-empty-dir.js';
+import { cmdExePath } from '../utils/win-cmd.js';
 import { loadPrefs, updatePrefs } from './prefs.js';
 import { detectLiveProxy, withoutProxyEnv } from './version-check.js';
 
@@ -60,17 +63,43 @@ const PROTECTED_ROUTES = new Set([
   'POST:/onboarding/launch-official-login',
 ]);
 
+function normalizeRoutePath(rawUrl) {
+  const pathOnly = String(rawUrl || '').split('?')[0];
+  let decoded = pathOnly;
+  let invalidEncoding = false;
+  try {
+    decoded = decodeURIComponent(pathOnly);
+  } catch {
+    invalidEncoding = true;
+  }
+  const normalized = decoded.replace(/\/{2,}/g, '/').replace(/\/+$/, '').toLowerCase();
+  return { normalized, invalidEncoding };
+}
+
 export function isCliInstallerOrOnboardingPath(rawUrl) {
-  const clean = String(rawUrl || '').split('?')[0].toLowerCase().replace(/\/+$/, '');
-  return clean === '/api/cli-installer'
-    || clean.startsWith('/api/cli-installer/')
-    || clean === '/api/onboarding'
-    || clean.startsWith('/api/onboarding/');
+  const { normalized } = normalizeRoutePath(rawUrl);
+  return normalized === '/api/cli-installer'
+    || normalized.startsWith('/api/cli-installer/')
+    || normalized === '/api/onboarding'
+    || normalized.startsWith('/api/onboarding/');
 }
 
 export function isProtectedLocalOnlyRoute(method, rawUrl) {
-  const clean = String(rawUrl || '').split('?')[0].replace(/^\/api/i, '').replace(/\/+$/, '');
-  return PROTECTED_ROUTES.has(`${String(method || 'GET').toUpperCase()}:${clean}`);
+  const { normalized, invalidEncoding } = normalizeRoutePath(rawUrl);
+  // 命中模块前缀但包含非法百分号编码时，fail-closed 按受保护路径处理
+  if (invalidEncoding) {
+    return normalized.startsWith('/api/cli-installer') || normalized.startsWith('/api/onboarding');
+  }
+  const clean = normalized.replace(/^\/api(?=\/|$)/, '').replace(/\/+$/, '');
+  const upperMethod = String(method || 'GET').toUpperCase();
+  const normMethod = upperMethod === 'HEAD' ? 'GET' : upperMethod;
+  return PROTECTED_ROUTES.has(`${normMethod}:${clean}`);
+}
+
+export function isStrictJsonContentType(contentTypeHeader) {
+  if (typeof contentTypeHeader !== 'string') return false;
+  const essence = contentTypeHeader.split(';')[0].trim().toLowerCase();
+  return essence === 'application/json';
 }
 
 /** 仅检测物理连接来源与 CF 隧道标记（不把 Host 头混淆进 LOCAL_ONLY，确保非回环 Host 返回 FORBIDDEN_ORIGIN）。 */
@@ -91,32 +120,28 @@ function secFetchSiteTokens(req) {
 }
 
 /**
- * 自包含本机同源防跨站与防 DNS 重绑定门禁中间件（覆盖全部 9 个受保护端点）。
+ * 仅校验本机连接、本机回环 Host（缺省或空亦拒）、Sec-Fetch-Site 与 Origin（可在 jsonParser 之前运行）。
  */
-export function requireLocalSameOrigin(req, res, next) {
-  res.setHeader('Cache-Control', 'no-store');
-
+export function checkLocalSameOriginHeaders(req) {
   // 1. 本机回环连接检查（非回环或带 CF 隧道头 → 403 LOCAL_ONLY）
   if (!isPhysicalLocalRequest(req)) {
-    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该操作仅限本机执行' });
+    return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '该操作仅限本机执行' };
   }
 
-  // 2. Host 头必须属于本机回环白名单（127.0.0.1 / localhost / [::1] 及合法端口）
+  // 2. Host 头必须存在且属于本机回环白名单（127.0.0.1 / localhost / [::1] 及合法端口）
   const rawHost = req?.headers?.host;
-  if (rawHost !== undefined && rawHost !== '') {
-    if (typeof rawHost !== 'string' || !HOST_HEADER_RE.test(rawHost)) {
-      return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
-    }
-    const hostName = requestHostname(req).toLowerCase();
-    if (!LOCAL_HOSTNAMES.has(hostName)) {
-      return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
-    }
+  if (typeof rawHost !== 'string' || !rawHost.trim() || !HOST_HEADER_RE.test(rawHost.trim())) {
+    return { ok: false, status: 403, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' };
+  }
+  const hostName = requestHostname(req).toLowerCase();
+  if (!LOCAL_HOSTNAMES.has(hostName)) {
+    return { ok: false, status: 403, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' };
   }
 
   // 3. Sec-Fetch-Site 跨站/同站否决（无论是否带 Origin）
   const sfs = secFetchSiteTokens(req);
   if (sfs.includes('cross-site') || sfs.includes('same-site')) {
-    return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
+    return { ok: false, status: 403, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' };
   }
 
   // 4. 携带 Origin 时必须严格同源（兼容 Vite 本机开发代理 same-origin；无 Origin 的桌面 WebView 放行）
@@ -127,15 +152,28 @@ export function requireLocalSameOrigin(req, res, next) {
       getLanHostnames: () => [],
     });
     if (!verdict.ok) {
-      return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
+      return { ok: false, status: 403, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' };
     }
   }
 
-  // 5. 全部 POST / DELETE 写端点强制 Content-Type 包含 application/json（阻止简单表单 no-cors CSRF）
+  return { ok: true };
+}
+
+/**
+ * 自包含本机同源防跨站与防 DNS 重绑定门禁中间件（覆盖全部 9 个受保护端点）。
+ */
+export function requireLocalSameOrigin(req, res, next) {
+  res.setHeader('Cache-Control', 'no-store');
+
+  const hdrCheck = checkLocalSameOriginHeaders(req);
+  if (!hdrCheck.ok) {
+    return res.status(hdrCheck.status).json({ ok: false, code: hdrCheck.code, error: hdrCheck.error });
+  }
+
+  // 5. 全部 POST / DELETE 写端点强制严格 MIME essence === application/json（阻止简单表单 no-cors CSRF）
   const method = String(req.method || 'GET').toUpperCase();
   if (method === 'POST' || method === 'DELETE') {
-    const ct = String(req.headers?.['content-type'] || '').toLowerCase();
-    if (!ct.includes('application/json')) {
+    if (!isStrictJsonContentType(req.headers?.['content-type'])) {
       return res.status(400).json({
         ok: false,
         code: 'INVALID_INPUT',
@@ -154,11 +192,18 @@ export function requireLocalSameOrigin(req, res, next) {
   return next();
 }
 
-/** 捕获 /api/cli-installer/* 与 /api/onboarding/* 的畸形 JSON 解析错，统一映射为 400 INVALID_INPUT。 */
+/** 捕获 /api/cli-installer/* 与 /api/onboarding/* 的畸形 JSON 解析错，兜底复核本机/Host 后统一映射为 400 INVALID_INPUT。 */
 export function cliInstallerBodyErrorHandler(err, req, res, next) {
-  if (!isCliInstallerOrOnboardingPath(req.originalUrl || req.path)) return next(err);
+  const url = req.originalUrl || req.path;
+  if (!isCliInstallerOrOnboardingPath(url)) return next(err);
   if (res.headersSent) return next(err);
   res.setHeader('Cache-Control', 'no-store');
+  if (isProtectedLocalOnlyRoute(req.method, url)) {
+    const hdrCheck = checkLocalSameOriginHeaders(req);
+    if (!hdrCheck.ok) {
+      return res.status(hdrCheck.status).json({ ok: false, code: hdrCheck.code, error: hdrCheck.error });
+    }
+  }
   if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err?.status === 400)) {
     return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: '请求 JSON 格式错误' });
   }
@@ -365,7 +410,7 @@ async function detectOfficialOAuthLoggedIn(homeDir) {
     if (realUserHome && path.resolve(homeDir) === path.resolve(realUserHome)) {
       try {
         const { stdout } = await execFileP(
-          'security',
+          '/usr/bin/security',
           ['find-generic-password', '-s', 'Claude Code-credentials', '-w'],
           { timeout: 3000 },
         );
@@ -538,6 +583,9 @@ export function buildOfficialLoginScript(binPath, { platform = process.platform,
     const proxyLines = safeProxy && !WIN_CMD_META_RE.test(safeProxy)
       ? `set "HTTP_PROXY=${safeProxy}"\r\nset "HTTPS_PROXY=${safeProxy}"\r\n`
       : '';
+    const invokeLine = /\.(cmd|bat)$/i.test(binPath)
+      ? `call "${binPath}" auth login`
+      : `"${binPath}" auth login`;
     return [
       '@echo off',
       'chcp 65001 >nul',
@@ -550,12 +598,15 @@ export function buildOfficialLoginScript(binPath, { platform = process.platform,
       'set "CLAUDE_CODE_USE_BEDROCK="',
       'set "CLAUDE_CODE_USE_VERTEX="',
       'set "CLAUDE_CODE_USE_FOUNDRY="',
+      'set "CLAUDE_MODEL="',
       'set "CLAUDECODE="',
       'set "AI_AGENT="',
+      'for /f "tokens=1 delims==" %%V in (\'set ANTHROPIC_ 2^>nul\') do set "%%V="',
       'for /f "tokens=1 delims==" %%V in (\'set CLAUDE_CODE_ 2^>nul\') do set "%%V="',
+      'for /f "tokens=1 delims==" %%V in (\'set CLAUDE_AGENT_ 2^>nul\') do set "%%V="',
       ...(proxyLines ? [proxyLines.trimEnd()] : []),
       'echo ▶ 登录 Claude 官方账号',
-      `"${binPath}" auth login`,
+      invokeLine,
       'echo.',
       'echo ===== 已结束，按任意键关闭 =====',
       'pause >nul',
@@ -573,8 +624,8 @@ export function buildOfficialLoginScript(binPath, { platform = process.platform,
     '#!/bin/sh',
     'set -f',
     'trap \'rm -f "$0"\' EXIT',
-    'unset ANTHROPIC_BASE_URL ANTHROPIC_API_URL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_CUSTOM_HEADERS CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDECODE AI_AGENT',
-    'for v in $(env | awk -F= \'/^CLAUDE_CODE_[A-Za-z0-9_]*=/ {print $1}\'); do unset "$v"; done',
+    'unset ANTHROPIC_BASE_URL ANTHROPIC_API_URL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_CUSTOM_HEADERS CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDE_MODEL CLAUDECODE AI_AGENT',
+    'for v in $(env | awk -F= \'/^(ANTHROPIC|CLAUDE_CODE|CLAUDE_AGENT)_[A-Za-z0-9_]*=/ {print $1}\'); do unset "$v"; done',
     ...(proxyLine ? [proxyLine.trimEnd()] : []),
     'echo "▶ 登录 Claude 官方账号"',
     `${escapedBin} auth login`,
@@ -587,18 +638,25 @@ export function buildOfficialLoginScript(binPath, { platform = process.platform,
 }
 
 function spawnOfficialLoginTerminal(scriptContent, platform = process.platform) {
-  const stamp = `cgui-login-${process.pid}-${Date.now()}-${Math.round(Math.random() * 1e6)}`;
+  const scriptDir = ownDir('login-scripts');
+  const stamp = `cgui-login-${process.pid}-${crypto.randomBytes(8).toString('hex')}`;
   const env = withoutProxyEnv();
   for (const k of Object.keys(env)) {
     if (/^(?:ANTHROPIC_|CLAUDE_CODE_|CLAUDE_AGENT_)/i.test(k)) delete env[k];
   }
+  delete env.CLAUDE_MODEL;
   delete env.CLAUDECODE;
   delete env.AI_AGENT;
 
+  const safeUnlink = (filePath) => {
+    try { unlinkSync(filePath); } catch {}
+  };
+
   if (platform === 'darwin') {
-    const file = path.join(tmpdir(), `${stamp}.command`);
-    writeFileSync(file, scriptContent, { mode: 0o700 });
-    // macOS `open` 为非阻塞启动器，等待其移交完成（最多 3s）以确认真实拉起且不误报成功
+    const file = path.join(scriptDir, `${stamp}.command`);
+    writeFileSync(file, scriptContent, { mode: 0o700, flag: 'wx' });
+    // macOS `open` 为非阻塞启动器，等待其移交完成（最多 3s）以确认真实拉起且不误报成功；
+    // 注：保留受控 PATH 查找以兼容无界面自动化测试通过隔离 PATH 拦截终端弹窗。
     return new Promise((resolve, reject) => {
       let settled = false;
       const child = spawn('open', [file], { detached: true, stdio: 'ignore', env });
@@ -613,6 +671,7 @@ function spawnOfficialLoginTerminal(scriptContent, platform = process.platform) 
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        safeUnlink(file);
         reject(err);
       });
       child.once('exit', (code) => {
@@ -620,27 +679,50 @@ function spawnOfficialLoginTerminal(scriptContent, platform = process.platform) 
         settled = true;
         clearTimeout(timer);
         if (code === 0 || code === null) resolve();
-        else reject(new Error(`open exited with code ${code}`));
+        else {
+          safeUnlink(file);
+          reject(new Error(`open exited with code ${code}`));
+        }
       });
     });
   }
   if (platform === 'win32') {
-    const file = path.join(tmpdir(), `${stamp}.bat`);
-    writeFileSync(file, scriptContent, { mode: 0o600 });
+    const file = path.join(scriptDir, `${stamp}.bat`);
+    writeFileSync(file, scriptContent, { mode: 0o600, flag: 'wx' });
+    // 使用 cmdExePath() + /d /s /c 规范引用，兼容含空格的用户目录并防裸名劫持
+    const cmdLine = `"start "" "${file}""`;
     return new Promise((resolve, reject) => {
       let settled = false;
-      const child = spawn('cmd', ['/c', 'start', '', file], { detached: true, stdio: 'ignore', windowsHide: false, env });
-      child.once('error', (err) => { if (!settled) { settled = true; reject(err); } });
+      const child = spawn(cmdExePath(env), ['/d', '/s', '/c', cmdLine], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+        windowsVerbatimArguments: true,
+        env,
+      });
+      child.once('error', (err) => {
+        if (!settled) {
+          settled = true;
+          safeUnlink(file);
+          reject(err);
+        }
+      });
       child.once('spawn', () => { if (!settled) { settled = true; child.unref(); resolve(); } });
     });
   }
-  const file = path.join(tmpdir(), `${stamp}.sh`);
-  writeFileSync(file, scriptContent, { mode: 0o700 });
+  const file = path.join(scriptDir, `${stamp}.sh`);
+  writeFileSync(file, scriptContent, { mode: 0o700, flag: 'wx' });
   const term = process.env.TERMINAL || 'x-terminal-emulator';
   return new Promise((resolve, reject) => {
     let settled = false;
     const child = spawn(term, ['-e', 'sh', file], { detached: true, stdio: 'ignore', env });
-    child.once('error', (err) => { if (!settled) { settled = true; reject(err); } });
+    child.once('error', (err) => {
+      if (!settled) {
+        settled = true;
+        safeUnlink(file);
+        reject(err);
+      }
+    });
     child.once('spawn', () => { if (!settled) { settled = true; child.unref(); resolve(); } });
   });
 }

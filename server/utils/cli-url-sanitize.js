@@ -2,8 +2,9 @@
 // 所有日志、HTTP 响应与 SSE 帧中的 URL 与异常信息均须经过本模块清洗，
 // 绝不泄露 user:pass@、?query、#hash、Bearer/API Key 或底层原始堆栈。
 
-const URL_IN_TEXT_RE = /https?:\/\/[^\s"'<>)\]}]+/gi;
-const RAW_CRED_URL_RE = /([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi;
+const URL_IN_TEXT_RE = /(?:https?|socks5h?|socks4a?):\/\/[^\s"'<>)\]}]+/gi;
+// authority 内不允许 / ? #，贪婪匹配至 authority 中最后一个 @，完整剥离含 @ 的密码
+const RAW_CRED_URL_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]+@/gi;
 
 /**
  * 剥离单个 URL 的 userinfo (user:pass@)、query (?...) 与 hash (#...)。

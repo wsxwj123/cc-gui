@@ -24,17 +24,25 @@ const {
   extractTarGzFileSafely,
   parseTarOctal,
   parsePaxRecords,
+  verifyTarHeaderChecksum,
 } = await import('../../server/utils/safe-archive.js');
 const {
   ALLOWED_SOURCES,
   BUILTIN_SOURCES,
   _resetCliInstallerForTest,
   activateManaged,
+  attachSseStream,
   buildCandidateSourceList,
+  cancelInstall,
   checkDiskSpaceForManaged,
   createPinnedLookup,
+  getCurrentJobSnapshot,
   isBlockedIp,
+  normalizeProxyUrl,
   parseSriIntegrity,
+  readResponseTextBounded,
+  setExternalUpdateRunningChecker,
+  startInstall,
   uninstallManaged,
   validateInstallRequestBody,
   validateTargetUrl,
@@ -42,6 +50,10 @@ const {
 } = await import('../../server/services/cli-installer.js');
 const {
   buildOfficialLoginScript,
+  checkLocalSameOriginHeaders,
+  cliInstallerBodyErrorHandler,
+  isProtectedLocalOnlyRoute,
+  isStrictJsonContentType,
   validateLoginBinaryPath,
 } = await import('../../server/routes/cli-installer.js');
 const {
@@ -333,7 +345,7 @@ try {
     assert.ok(sh.startsWith('#!/bin/sh\nset -f\n'));
     assert.ok(sh.includes('trap \'rm -f "$0"\' EXIT'));
     assert.ok(sh.includes('unset ANTHROPIC_BASE_URL'));
-    assert.ok(sh.includes('CLAUDE_CODE_[A-Za-z0-9_]*='));
+    assert.ok(sh.includes('^(ANTHROPIC|CLAUDE_CODE|CLAUDE_AGENT)_[A-Za-z0-9_]*='));
 
     const bat = buildOfficialLoginScript('C:\\Users\\me\\claude.exe', { platform: 'win32' });
     assert.ok(bat.includes('chcp 65001 >nul'));
@@ -403,11 +415,309 @@ try {
     assert.equal(un1.removed, true);
     assert.equal(un1.pendingCleanup, false);
     assert.equal(resolveManagedClaude(), null);
+    assert.equal(getCurrentJobSnapshot().status, 'idle');
 
     const un2 = await uninstallManaged();
     assert.equal(un2.ok, true);
     assert.equal(un2.removed, false);
     assert.equal(un2.pendingCleanup, false);
+  });
+
+  // ── 8. R1 F1: 流式受限读体（体积上限 + 停滞超时 + 主动中止） ──────────────
+  await test('F1: readResponseTextBounded 严格执行体积上限、停滞超时并触发 abortRequest', async () => {
+    // 正常流
+    const okRes = {
+      body: new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('hello '));
+          c.enqueue(new TextEncoder().encode('world'));
+          c.close();
+        },
+      }),
+    };
+    const okTxt = await readResponseTextBounded(okRes, { maxBytes: 64, timeoutMs: 1000 });
+    assert.equal(okTxt, 'hello world');
+
+    // 超限流
+    let abortedOver = false;
+    const overRes = {
+      body: new ReadableStream({
+        pull(c) {
+          c.enqueue(new Uint8Array(40));
+        },
+      }),
+    };
+    await assert.rejects(
+      () => readResponseTextBounded(overRes, {
+        maxBytes: 64,
+        timeoutMs: 1000,
+        abortRequest: () => { abortedOver = true; },
+      }),
+      (e) => e.code === 'ARCHIVE_TOO_LARGE',
+    );
+    assert.equal(abortedOver, true, '超限时必须触发 abortRequest 切断底层连接');
+
+    // 停滞超时流
+    let abortedStall = false;
+    const stallRes = {
+      body: new ReadableStream({
+        start() {},
+      }),
+    };
+    await assert.rejects(
+      () => readResponseTextBounded(stallRes, {
+        maxBytes: 1024,
+        timeoutMs: 60,
+        abortRequest: () => { abortedStall = true; },
+      }),
+      (e) => e.code === 'NETWORK_TIMEOUT',
+    );
+    assert.equal(abortedStall, true, '读体超时必须触发 abortRequest 切断底层连接');
+  });
+
+  // ── 9. R1 F2/M3: TAR 空目录炸弹、0 字节扩展头、globalPax、校验和与 fileFilter ──
+  await test('F2/M3: TAR 拦截空目录炸弹、0B 扩展头炸弹、globalPax 敏感键、坏校验和与 fileFilter 越界', async () => {
+    // 65 个空目录超 maxEntries: 64
+    const dirEntries = [];
+    for (let i = 0; i < 65; i += 1) {
+      dirEntries.push({ name: `d${i}/`, typeflag: '5', data: '' });
+    }
+    const dirTar = buildTar(dirEntries);
+    await assert.rejects(
+      () => extractTarStreamSafely(Readable.from([dirTar]), path.join(tmpRoot, 'dir-bomb'), { maxEntries: 64 }),
+      (e) => e instanceof ArchiveError && e.code === 'ARCHIVE_TOO_LARGE',
+      '65 个空目录必须触发 ARCHIVE_TOO_LARGE',
+    );
+
+    // 129 个 0 字节 PAX 扩展头超默认 maxMetaBlocks: 128
+    const zeroMetaEntries = [];
+    for (let i = 0; i < 129; i += 1) {
+      zeroMetaEntries.push({ name: `pax-${i}`, typeflag: 'x', data: '' });
+    }
+    zeroMetaEntries.push({ name: 'a.txt', typeflag: '0', data: 'ok' });
+    const metaTar = buildTar(zeroMetaEntries);
+    await assert.rejects(
+      () => extractTarStreamSafely(Readable.from([metaTar]), path.join(tmpRoot, 'meta-bomb')),
+      (e) => e instanceof ArchiveError && e.code === 'ARCHIVE_UNSAFE',
+      '超限 0 字节扩展头必须触发 ARCHIVE_UNSAFE',
+    );
+
+    // globalPax ('g') 禁止携带 path/linkpath/size
+    const gpPayload = '16 path=evil.txt\n';
+    const gpTar = buildTar([
+      { name: 'pax-global', typeflag: 'g', data: gpPayload },
+      { name: 'normal.txt', typeflag: '0', data: 'hi' },
+    ]);
+    await assert.rejects(
+      () => extractTarStreamSafely(Readable.from([gpTar]), path.join(tmpRoot, 'gp-evil')),
+      (e) => e instanceof ArchiveError && e.code === 'ARCHIVE_UNSAFE',
+      'globalPax 含 path 必须拒绝',
+    );
+
+    // 篡改 USTAR 校验和 1 字节
+    const badCsumTar = Buffer.from(buildTar([{ name: 'good.txt', typeflag: '0', data: 'abc' }]));
+    assert.doesNotThrow(() => verifyTarHeaderChecksum(badCsumTar.subarray(0, 512)));
+    badCsumTar[10] ^= 0x01;
+    assert.throws(
+      () => verifyTarHeaderChecksum(badCsumTar.subarray(0, 512)),
+      (e) => e instanceof ArchiveError && e.code === 'ARCHIVE_UNSAFE',
+    );
+    await assert.rejects(
+      () => extractTarStreamSafely(Readable.from([badCsumTar]), path.join(tmpRoot, 'bad-csum')),
+      (e) => e instanceof ArchiveError && e.code === 'ARCHIVE_UNSAFE',
+      '损坏校验和必须拒绝',
+    );
+
+    // fileFilter 返回逃逸路径被二次校验拦截
+    const okTar = buildTar([{ name: 'pkg/a.txt', typeflag: '0', data: 'ok' }]);
+    await assert.rejects(
+      () => extractTarStreamSafely(Readable.from([okTar]), path.join(tmpRoot, 'filter-escape'), {
+        fileFilter: () => '../escape.txt',
+      }),
+      (e) => e instanceof ArchiveError && e.code === 'ARCHIVE_UNSAFE',
+      'fileFilter 返回路径穿越必须被二次校验拦截',
+    );
+  });
+
+  // ── 10. R1 F3: 路由大小写/编码归一、缺 Host、严格 MIME 与 body 错误兜底 ──────
+  await test('F3: 受保护路由大小写/多斜杠/编码归一、严格 JSON MIME 与 body 错误前门禁复核', () => {
+    assert.equal(isProtectedLocalOnlyRoute('POST', '/API//Cli-Installer/Install/'), true);
+    assert.equal(isProtectedLocalOnlyRoute('HEAD', '/api/cli-installer/status'), true);
+    assert.equal(isProtectedLocalOnlyRoute('POST', '/api/cli-installer/%ZZ'), true);
+    assert.equal(isProtectedLocalOnlyRoute('GET', '/api/cli-installer/mirrors'), false);
+
+    assert.equal(isStrictJsonContentType('application/json'), true);
+    assert.equal(isStrictJsonContentType('application/json; charset=utf-8'), true);
+    assert.equal(isStrictJsonContentType('text/plain; x=application/json'), false);
+    assert.equal(isStrictJsonContentType(''), false);
+
+    // 缺失/空 Host 返 403 FORBIDDEN_ORIGIN
+    const noHostRes = checkLocalSameOriginHeaders({
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: {},
+    });
+    assert.equal(noHostRes.ok, false);
+    assert.equal(noHostRes.code, 'FORBIDDEN_ORIGIN');
+
+    // cliInstallerBodyErrorHandler 兜底：非本机畸形 JSON 返 403 LOCAL_ONLY，非回环 Host 返 403 FORBIDDEN_ORIGIN
+    const makeMockRes = () => {
+      const out = { statusCode: 200, headers: {}, body: null };
+      return {
+        out,
+        setHeader(k, v) { out.headers[k] = v; },
+        status(code) { out.statusCode = code; return this; },
+        json(b) { out.body = b; return this; },
+      };
+    };
+    const syntaxErr = Object.assign(new SyntaxError('Unexpected token'), { status: 400, type: 'entity.parse.failed' });
+
+    const r1 = makeMockRes();
+    cliInstallerBodyErrorHandler(
+      syntaxErr,
+      { method: 'POST', originalUrl: '/API/cli-installer/install', socket: { remoteAddress: '192.168.1.50' }, headers: { host: '127.0.0.1:6771' } },
+      r1,
+      () => assert.fail('不应调用 next'),
+    );
+    assert.equal(r1.out.statusCode, 403);
+    assert.equal(r1.out.body?.code, 'LOCAL_ONLY');
+
+    const r2 = makeMockRes();
+    cliInstallerBodyErrorHandler(
+      syntaxErr,
+      { method: 'POST', originalUrl: '/api/cli-installer/install', socket: { remoteAddress: '127.0.0.1' }, headers: { host: 'evil.example.com:6771' } },
+      r2,
+      () => assert.fail('不应调用 next'),
+    );
+    assert.equal(r2.out.statusCode, 403);
+    assert.equal(r2.out.body?.code, 'FORBIDDEN_ORIGIN');
+
+    const r3 = makeMockRes();
+    cliInstallerBodyErrorHandler(
+      syntaxErr,
+      { method: 'POST', originalUrl: '/api/cli-installer/install', socket: { remoteAddress: '127.0.0.1' }, headers: { host: '127.0.0.1:6771' } },
+      r3,
+      () => assert.fail('不应调用 next'),
+    );
+    assert.equal(r3.out.statusCode, 400);
+    assert.equal(r3.out.body?.code, 'INVALID_INPUT');
+  });
+
+  // ── 11. R1 M1: Windows .cmd/.bat 使用 call 并通配清环境变量 ─────────────────
+  await test('M1: Windows .cmd/.bat 登录脚本使用 call 返回控制权并通配清除环境变量', () => {
+    const cmdScript = buildOfficialLoginScript('C:\\Users\\me\\claude.cmd', { platform: 'win32' });
+    assert.ok(cmdScript.includes('call "C:\\Users\\me\\claude.cmd" auth login'), '.cmd 入口必须用 call 调用');
+    assert.ok(cmdScript.includes('set ANTHROPIC_ 2^>nul'));
+    assert.ok(cmdScript.includes('set CLAUDE_CODE_ 2^>nul'));
+    assert.ok(cmdScript.includes('set CLAUDE_AGENT_ 2^>nul'));
+    assert.ok(cmdScript.includes('set "CLAUDE_MODEL="'));
+    assert.ok(cmdScript.includes('set "CLAUDECODE="'));
+    assert.ok(cmdScript.includes('set "AI_AGENT="'));
+
+    const exeScript = buildOfficialLoginScript('C:\\Users\\me\\claude.exe', { platform: 'win32' });
+    assert.ok(exeScript.includes('"C:\\Users\\me\\claude.exe" auth login'));
+    assert.equal(exeScript.includes('call "C:\\Users\\me\\claude.exe"'), false, '.exe 无需多加 call');
+  });
+
+  // ── 12. R1 M2: 并发 TOCTOU 二次复检与 SSE cancelling 重连防倒退 ────────────
+  await test('M2: startInstall await 后复检外部更新互斥 + cancelInstall 后重连 SSE 不倒退 stage', async () => {
+    _resetCliInstallerForTest();
+    // 1) TOCTOU 复检：statfs 异步期间外部更新启动
+    let externalRunning = false;
+    setExternalUpdateRunningChecker(() => externalRunning);
+    const toctouRes = await startInstall(
+      { source: 'npmmirror' },
+      {
+        statfsImpl: async () => {
+          externalRunning = true;
+          return { bavail: 1024n * 1024n, bsize: 4096n };
+        },
+      },
+    );
+    assert.equal(toctouRes.ok, false);
+    assert.equal(toctouRes.status, 409);
+    assert.equal(toctouRes.code, 'UPDATE_IN_PROGRESS');
+    setExternalUpdateRunningChecker(() => false);
+
+    // 2) cancelInstall 后重连 SSE 仅发 cancelling stage，绝不重放早期 resolving/downloading 倒退状态
+    let markFetchStarted = null;
+    const fetchStarted = new Promise((r) => { markFetchStarted = r; });
+    let releaseFetch = null;
+    const fetchDone = new Promise((r) => { releaseFetch = r; });
+    const startRes = await startInstall(
+      { source: 'npmmirror', autoFallback: false },
+      {
+        statfsImpl: async () => ({ bavail: 1024n * 1024n, bsize: 4096n }),
+        lookupImpl: async () => [{ address: '1.1.1.1', family: 4 }],
+        fetchImpl: (_url, opts) => new Promise((_resolve, reject) => {
+          markFetchStarted();
+          const onAbort = () => {
+            // 延后一小段时间再 reject，制造真实 cancelling 窗口
+            setTimeout(() => {
+              const e = new Error('aborted');
+              e.name = 'AbortError';
+              reject(e);
+              releaseFetch();
+            }, 80);
+          };
+          if (opts?.signal?.aborted) onAbort();
+          else opts?.signal?.addEventListener('abort', onAbort, { once: true });
+        }),
+      },
+    );
+    assert.equal(startRes.ok, true);
+    await fetchStarted;
+    const cancelRes = cancelInstall(startRes.jobId);
+    assert.equal(cancelRes.cancelled, true);
+
+    const frames = [];
+    const mockReq = { on() {} };
+    const mockRes = {
+      writableEnded: false,
+      destroyed: false,
+      writeHead() {},
+      flushHeaders() {},
+      write(chunk) { frames.push(String(chunk)); return true; },
+      end() { this.writableEnded = true; },
+      destroy() { this.destroyed = true; },
+      on() {},
+    };
+    const sse = attachSseStream(mockReq, mockRes, startRes.jobId);
+    assert.equal(sse.ok, true);
+    const raw = frames.join('');
+    assert.ok(raw.includes('"stage":"cancelling"'), '重连 SSE 必须保持 cancelling 状态');
+    assert.equal(raw.includes('"stage":"resolving"'), false, '重连 SSE 不得重放早期 resolving 倒退 cancelling');
+    assert.equal(raw.includes('"stage":"downloading"'), false, '重连 SSE 不得重放早期 downloading 倒退 cancelling');
+
+    await fetchDone;
+    await new Promise((r) => setTimeout(r, 40));
+    _resetCliInstallerForTest();
+  });
+
+  // ── 13. R1 M4 & 建议 10/11: 代理规范化、扩展封禁网段、字段白名单与含 @ 密码脱敏 ─
+  await test('M4 & 建议: normalizeProxyUrl、扩展 IP 封禁、请求体白名单与含 @ 密码/socks5 脱敏', () => {
+    assert.equal(normalizeProxyUrl('127.0.0.1:7897'), 'http://127.0.0.1:7897/');
+    assert.equal(normalizeProxyUrl('https://proxy.local:8443'), 'https://proxy.local:8443/');
+    assert.equal(normalizeProxyUrl('socks5://127.0.0.1:1080'), null);
+    assert.equal(normalizeProxyUrl('file:///etc/passwd'), null);
+
+    for (const ip of ['192.0.0.1', '192.0.2.1', '192.88.99.1', '198.51.100.1', '203.0.113.1', '2002::1', '2001:0:4136::1', '100::1']) {
+      assert.equal(isBlockedIp(ip), true, `应拦截保留/过渡网段 ${ip}`);
+    }
+
+    const unknownFieldRes = validateInstallRequestBody({ source: 'auto', unexpectedFlag: true });
+    assert.equal(unknownFieldRes.ok, false);
+    assert.equal(unknownFieldRes.code, 'INVALID_INPUT');
+
+    const atSanitized = stripUrlCredentialsAndQuery('http://user:p@ss@127.0.0.1:7897/path?token=secret');
+    assert.equal(atSanitized.includes('user'), false);
+    assert.equal(atSanitized.includes('p@ss'), false);
+    assert.equal(atSanitized.includes('secret'), false);
+    assert.ok(atSanitized.includes('127.0.0.1:7897'));
+
+    const socksErr = sanitizeErrorText('connect failed via socks5://alice:s@cret@127.0.0.1:1080/x?a=1');
+    assert.equal(socksErr.includes('alice'), false);
+    assert.equal(socksErr.includes('s@cret'), false);
+    assert.equal(socksErr.includes('a=1'), false);
   });
 } finally {
   _resetCliInstallerForTest();

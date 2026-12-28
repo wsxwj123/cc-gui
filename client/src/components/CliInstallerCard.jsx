@@ -1,6 +1,6 @@
 // r327: 可复用的免 VPN 一键安装 Claude Code CLI 卡片组件。
 // 用于 OnboardingWizard 步骤 1 与 EnvCheckPanel 缺失 CLI 时的原地安装。
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -67,6 +67,10 @@ export default function CliInstallerCard({
   const [terminalLaunched, setTerminalLaunched] = useState(null);
   const [terminalErr, setTerminalErr] = useState('');
 
+  const onInstalledRef = useRef(onInstalled);
+  onInstalledRef.current = onInstalled;
+  const notifiedJobIdRef = useRef(null);
+
   useEffect(() => {
     if (localInstallAllowed) {
       void loadInstallerStatus();
@@ -75,10 +79,13 @@ export default function CliInstallerCard({
   }, [localInstallAllowed, loadInstallerStatus, loadMirrors]);
 
   useEffect(() => {
-    if (job?.status === 'done' && onInstalled) {
-      onInstalled(job);
+    if (job?.status === 'done' && job?.jobId && notifiedJobIdRef.current !== job.jobId) {
+      notifiedJobIdRef.current = job.jobId;
+      onInstalledRef.current?.(job);
+    } else if (job?.status !== 'done') {
+      notifiedJobIdRef.current = null;
     }
-  }, [job?.status, job?.jobId, onInstalled]);
+  }, [job?.status, job?.jobId]);
 
   const sourcesList = Array.isArray(mirrorsData?.sources) ? mirrorsData.sources : [];
   const sourceInfoById = new Map(sourcesList.map((s) => [s.id, s]));

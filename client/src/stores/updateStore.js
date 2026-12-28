@@ -645,7 +645,7 @@ export const useUpdateStore = create((set, get) => {
         dispatchRecheckUpdates();
         try {
           if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('cgui:cli-status-changed'));
+            window.dispatchEvent(new CustomEvent('cgui:cli-status-changed', { detail: { action: 'uninstalled' } }));
           }
         } catch {}
         return true;

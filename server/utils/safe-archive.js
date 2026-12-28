@@ -14,8 +14,38 @@ const MAX_SYMLINK_DEPTH = 8;
 const DEFAULT_MAX_PAX_BYTES = 64 * 1024;
 const DEFAULT_MAX_GNU_LONG_NAME_BYTES = 4 * 1024;
 const DEFAULT_MAX_TOTAL_META_BYTES = 256 * 1024;
+const DEFAULT_MAX_META_BLOCKS = 128;
 const DEFAULT_MAX_TRAILING_ZERO_BYTES = 64 * 1024;
 const DEFAULT_STREAM_HIGH_WATER_MARK = 64 * 1024;
+const FORBIDDEN_GLOBAL_PAX_KEYS = new Set(['path', 'linkpath', 'size']);
+
+/**
+ * 校验标准 USTAR / POSIX 512 字节 TAR 头部校验和（兼容无符号与历史有符号字节和）。
+ */
+export function verifyTarHeaderChecksum(headerBuf, { allowMissing = false } = {}) {
+  if (!headerBuf || headerBuf.length < 512) {
+    throw new ArchiveError('ARCHIVE_UNSAFE', 'TAR 头部长度不足 512 字节');
+  }
+  const chksumRaw = headerBuf.subarray(148, 156).toString('ascii').replace(/\0.*$/, '').trim();
+  if (!chksumRaw) {
+    if (allowMissing) return;
+    throw new ArchiveError('ARCHIVE_UNSAFE', 'TAR 头部校验和字段缺失或非法');
+  }
+  if (!/^[0-7]+$/.test(chksumRaw)) {
+    throw new ArchiveError('ARCHIVE_UNSAFE', 'TAR 头部校验和字段缺失或非法');
+  }
+  const expected = parseInt(chksumRaw, 8);
+  let unsignedSum = 0;
+  let signedSum = 0;
+  for (let i = 0; i < 512; i += 1) {
+    const b = (i >= 148 && i < 156) ? 0x20 : headerBuf[i];
+    unsignedSum += b;
+    signedSum += (b >= 128 ? b - 256 : b);
+  }
+  if (expected !== unsignedSum && expected !== signedSum) {
+    throw new ArchiveError('ARCHIVE_UNSAFE', 'TAR 头部校验和不匹配');
+  }
+}
 
 export class ArchiveError extends Error {
   constructor(code, message) {
@@ -151,7 +181,7 @@ export function createArchiveValidator(opts = {}) {
     const { normPath, parts } = validateRawPath(rawName, { allowTrailingSlash: kind === 'dir' });
     const lowerKey = normPath.toLowerCase();
 
-    if (kind === 'file' || kind === 'symlink' || kind === 'hardlink') {
+    if (kind === 'file' || kind === 'dir' || kind === 'symlink' || kind === 'hardlink') {
       entryCount += 1;
       if (entryCount > maxEntries) {
         throw new ArchiveError('ARCHIVE_TOO_LARGE', `归档条目数超出上限 (${entryCount} > ${maxEntries})`);
@@ -267,7 +297,7 @@ export function createArchiveValidator(opts = {}) {
     }
   }
 
-  return { registerEntry, validateSymlinkTargets, hardlinks, symlinks };
+  return { registerEntry, validateRawPath, validateSymlinkTargets, hardlinks, symlinks };
 }
 
 /**
@@ -304,11 +334,15 @@ export async function extractTarStreamSafely(tarStream, destDir, opts = {}) {
   const maxTotalMetaBytes = Number.isInteger(opts.maxTotalMetaBytes) && opts.maxTotalMetaBytes > 0
     ? opts.maxTotalMetaBytes
     : DEFAULT_MAX_TOTAL_META_BYTES;
+  const maxMetaBlocks = Number.isInteger(opts.maxMetaBlocks) && opts.maxMetaBlocks > 0
+    ? opts.maxMetaBlocks
+    : DEFAULT_MAX_META_BLOCKS;
   const maxTrailingZeroBytes = Number.isInteger(opts.maxTrailingZeroBytes) && opts.maxTrailingZeroBytes > 0
     ? opts.maxTrailingZeroBytes
     : DEFAULT_MAX_TRAILING_ZERO_BYTES;
   const fileFilter = typeof opts.fileFilter === 'function' ? opts.fileFilter : null;
   const createDirectories = opts.createDirectories !== false;
+  const allowMissingChecksum = opts.verifyChecksum === 'if-present';
   const signal = opts.signal || null;
 
   const validator = createArchiveValidator({
@@ -336,6 +370,7 @@ export async function extractTarStreamSafely(tarStream, destDir, opts = {}) {
   let totalDecompressed = 0;
   let totalExtracted = 0;
   let totalMetaBytes = 0;
+  let metaBlockCount = 0;
   let trailingZeroBytes = 0;
   let sawEof = false;
 
@@ -403,6 +438,8 @@ export async function extractTarStreamSafely(tarStream, destDir, opts = {}) {
             continue;
           }
 
+          verifyTarHeaderChecksum(headerBuf, { allowMissing: allowMissingChecksum });
+
           const rawNameField = headerBuf.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
           const prefixField = headerBuf.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
           const magic = headerBuf.subarray(257, 263).toString('ascii');
@@ -415,9 +452,13 @@ export async function extractTarStreamSafely(tarStream, destDir, opts = {}) {
 
           if (typeflag === 'x' || typeflag === 'g' || typeflag === 'L' || (typeflag === 'K' && allowGnuLongLink)) {
             const singleLimit = (typeflag === 'L' || typeflag === 'K') ? maxGnuLongNameBytes : maxPaxBytes;
-            totalMetaBytes += hdrSize;
-            if (hdrSize > singleLimit || totalMetaBytes > maxTotalMetaBytes) {
-              throw new ArchiveError('ARCHIVE_UNSAFE', `TAR 扩展元数据块超出安全上限: ${hdrSize} (单块上限 ${singleLimit}, 累计 ${totalMetaBytes})`);
+            metaBlockCount += 1;
+            totalMetaBytes += Math.max(512, hdrSize);
+            if (metaBlockCount > maxMetaBlocks || hdrSize > singleLimit || totalMetaBytes > maxTotalMetaBytes) {
+              throw new ArchiveError(
+                'ARCHIVE_UNSAFE',
+                `TAR 扩展元数据块超出安全上限: size=${hdrSize}, blocks=${metaBlockCount}/${maxMetaBlocks}, total=${totalMetaBytes}/${maxTotalMetaBytes}`,
+              );
             }
             metaType = typeflag;
             metaBuf = Buffer.allocUnsafe(hdrSize);
@@ -426,7 +467,7 @@ export async function extractTarStreamSafely(tarStream, destDir, opts = {}) {
             pad = hdrPad;
             state = 'meta';
             if (remaining === 0 && pad === 0) {
-              // 0 字节扩展块立即消费
+              // 0 字节扩展块立即消费（已按 512 字节与块数计费，防止空扩展头炸弹）
               if (metaType === 'L') gnuLongName = '';
               else if (metaType === 'K') gnuLongLink = '';
               metaBuf = null;
@@ -496,15 +537,21 @@ export async function extractTarStreamSafely(tarStream, destDir, opts = {}) {
               if (!mapped) {
                 shouldWrite = false;
               } else if (typeof mapped === 'string') {
-                targetRel = mapped;
+                // 对调用方 fileFilter 返回的自定义落盘路径再次强校验防穿越
+                targetRel = validator.validateRawPath(mapped, { allowTrailingSlash: false }).normPath;
               }
             }
 
             if (shouldWrite) {
               const targetPath = path.join(destDir, ...targetRel.split('/'));
+              const safeMode = (mode & 0o755) || 0o644;
+              const openFlags = fs.constants.O_WRONLY
+                | fs.constants.O_CREAT
+                | fs.constants.O_TRUNC
+                | (process.platform !== 'win32' && fs.constants.O_NOFOLLOW ? fs.constants.O_NOFOLLOW : 0);
               await fsp.mkdir(path.dirname(targetPath), { recursive: true });
-              currentFh = await fsp.open(targetPath, 'w', mode || 0o644);
-              entries.push({ normPath, targetRel, extractedPath: targetPath, kind: 'file', mode: mode || 0o644, size, written: true });
+              currentFh = await fsp.open(targetPath, openFlags, safeMode);
+              entries.push({ normPath, targetRel, extractedPath: targetPath, kind: 'file', mode: safeMode, size, written: true });
               remaining = size;
               pad = dataPad;
               if (remaining === 0) {
@@ -543,10 +590,21 @@ export async function extractTarStreamSafely(tarStream, destDir, opts = {}) {
           }
           const combined = metaBuf;
           metaBuf = null;
-          if (metaType === 'x') Object.assign(nextPax, parsePaxRecords(combined));
-          else if (metaType === 'g') Object.assign(globalPax, parsePaxRecords(combined));
-          else if (metaType === 'L') gnuLongName = combined.toString('utf8').replace(/\0.*$/, '');
-          else if (metaType === 'K') gnuLongLink = combined.toString('utf8').replace(/\0.*$/, '');
+          if (metaType === 'x') {
+            Object.assign(nextPax, parsePaxRecords(combined));
+          } else if (metaType === 'g') {
+            const parsedGlobal = parsePaxRecords(combined);
+            for (const key of Object.keys(parsedGlobal)) {
+              if (FORBIDDEN_GLOBAL_PAX_KEYS.has(key)) {
+                throw new ArchiveError('ARCHIVE_UNSAFE', `全局 PAX 扩展头禁止覆写 ${key} 字段`);
+              }
+            }
+            Object.assign(globalPax, parsedGlobal);
+          } else if (metaType === 'L') {
+            gnuLongName = combined.toString('utf8').replace(/\0.*$/, '');
+          } else if (metaType === 'K') {
+            gnuLongLink = combined.toString('utf8').replace(/\0.*$/, '');
+          }
           state = 'header';
         } else if (state === 'file') {
           const take = Math.min(remaining, chunk.length - offset);
@@ -682,5 +740,7 @@ export async function extractTarBufferSafely(tarStream, destDir, tool = {}) {
     maxPaxBytes: 1024 * 1024,
     maxGnuLongNameBytes: 1024 * 1024,
     maxTotalMetaBytes: 4 * 1024 * 1024,
+    maxMetaBlocks: 4096,
+    verifyChecksum: 'if-present',
   });
 }
