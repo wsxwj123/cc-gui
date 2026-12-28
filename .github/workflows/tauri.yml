@@ -95,6 +95,34 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
+      # r326: macOS 构建后只读验核外层签名、CuaDriver.app 原身份与 entitlements、包内 --verify-only 与 node-pty 烟测。
+      - name: Verify macOS bundle and runtime
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          APP="src-tauri/target/release/bundle/macos/CC-GUI.app"
+          codesign --verify --deep --strict "$APP"
+          VENDOR_DRIVER="vendor/cua-driver/CuaDriver.app"
+          NEST_DRIVER="$APP/Contents/Resources/_up_/vendor/cua-driver/CuaDriver.app"
+          if [ -d "$VENDOR_DRIVER" ] || [ -d "$NEST_DRIVER" ]; then
+            test -d "$NEST_DRIVER"
+            codesign --verify --deep --strict "$NEST_DRIVER"
+            NEST_SIGN=$(codesign -dv --verbose=4 "$NEST_DRIVER" 2>&1)
+            echo "$NEST_SIGN" | grep -q 'TeamIdentifier=YCK386LBJ7'
+            echo "$NEST_SIGN" | grep -Eq 'Authority=Developer ID Application: .*Cua AI, Inc\. \(YCK386LBJ7\)'
+            if [ -d "$VENDOR_DRIVER" ]; then
+              diff -u <(codesign -d --entitlements :- "$VENDOR_DRIVER" 2>/dev/null || true) <(codesign -d --entitlements :- "$NEST_DRIVER" 2>/dev/null || true)
+            fi
+          fi
+          BUNDLED_RT="$APP/Contents/Resources/_up_/vendor/bundled-runtime"
+          test -d "$BUNDLED_RT"
+          node scripts/prepare-bundled-runtime.mjs --verify-only --out-dir "$BUNDLED_RT"
+          BUNDLED_NODE="$BUNDLED_RT/bin/node"
+          PTY_MOD="$APP/Contents/Resources/_up_/node_modules/node-pty"
+          if [ -x "$BUNDLED_NODE" ] && [ -d "$PTY_MOD" ]; then
+            "$BUNDLED_NODE" -e "const pty=require(process.argv[1]);const p=pty.spawn('/bin/sh',['-c','echo PTY_OK_R326'],{cols:80,rows:24});let out='',s=false;const done=(c)=>{if(s)return;s=true;try{p.kill()}catch{}process.exit(c)};p.onData((d)=>{out+=d;if(out.includes('PTY_OK_R326'))setTimeout(()=>done(0),100)});p.onExit(({exitCode})=>done(exitCode===0&&out.includes('PTY_OK_R326')?0:1));setTimeout(()=>done(1),10000);" "$PTY_MOD"
+          fi
+
       # macOS dmg 里塞一个「使用说明.txt」,与 app 并列。此前塞的是 .command 脚本,
       # 但未公证脚本在 macOS 15(Sequoia)连右键打开都不放行(用户实测报
       # "Apple 无法验证…是否包含恶意软件"),双击必被 Gatekeeper 拦。文本文件
@@ -102,6 +130,7 @@ jobs:
       - name: Inject quarantine instructions into dmg
         if: runner.os == 'macOS'
         run: |
+          set -euo pipefail
           export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
           DMG=$(find src-tauri/target/release/bundle/dmg -name '*.dmg' | head -1)
           if [ -z "$DMG" ]; then echo "no dmg found, skipping"; exit 0; fi

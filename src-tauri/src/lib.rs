@@ -883,11 +883,10 @@ fn windows_node_candidates() -> Vec<(PathBuf, &'static str)> {
 }
 
 fn find_system_node() -> Option<PathBuf> {
-    // 1) 走继承的 PATH 找(开发模式 / 命令行启动时管用)
+    // 1) 走过滤后的继承 PATH 找（拦截 . / .. / 相对路径 / 非法段，防工作目录劫持）
     if let Ok(path_var) = std::env::var("PATH") {
         let sep = if cfg!(windows) { ';' } else { ':' };
-        for dir in path_var.split(sep) {
-            if dir.is_empty() { continue; }
+        for dir in filter_path_entries(&path_var, sep, cfg!(windows)) {
             let exe = if cfg!(windows) { "node.exe" } else { "node" };
             let candidate = PathBuf::from(dir).join(exe);
             if candidate.exists() { return Some(candidate); }
@@ -996,8 +995,8 @@ struct BundledFailure {
 
 #[derive(Clone, Debug)]
 struct BundledRuntime {
-    anchor: PathBuf,
-    runtime_dir: PathBuf,
+    canonical_anchor: PathBuf,
+    rel_prefix: Vec<&'static str>,
     node_path: PathBuf,
 }
 
@@ -1140,34 +1139,41 @@ fn verify_bundled_path_chain(
 
 fn resolve_bundled_runtime_in(
     anchor: &std::path::Path,
-    candidates: &[&[&str]],
+    candidates: &[&'static [&'static str]],
 ) -> Result<BundledRuntime, Option<BundledFailure>> {
     let node_name = if cfg!(target_os = "windows") { "node.exe" } else { "node" };
+    let anchor_clean = strip_verbatim_prefix(anchor.to_path_buf());
     for rel_prefix in candidates {
-        let mut dir_path = strip_verbatim_prefix(anchor.to_path_buf());
+        let mut dir_path = anchor_clean.clone();
         for s in *rel_prefix {
             dir_path.push(s);
         }
         if std::fs::symlink_metadata(&dir_path).is_err() {
             continue;
         }
-        let runtime_dir = match verify_bundled_path_chain(anchor, rel_prefix, true, false) {
-            Ok(p) => p,
-            Err(detail) => {
+        if let Err(detail) = verify_bundled_path_chain(&anchor_clean, rel_prefix, true, false) {
+            return Err(Some(BundledFailure {
+                reason: "validation_failed",
+                detail,
+            }));
+        }
+        let canonical_anchor = match std::fs::canonicalize(&anchor_clean) {
+            Ok(p) => strip_verbatim_prefix(p),
+            Err(e) => {
                 return Err(Some(BundledFailure {
                     reason: "validation_failed",
-                    detail,
+                    detail: format!("anchor canonicalize failed: {e}"),
                 }));
             }
         };
         let mut node_segs: Vec<&str> = rel_prefix.to_vec();
         node_segs.push("bin");
         node_segs.push(node_name);
-        match verify_bundled_path_chain(anchor, &node_segs, false, true) {
+        match verify_bundled_path_chain(&canonical_anchor, &node_segs, false, true) {
             Ok(node_path) => {
                 return Ok(BundledRuntime {
-                    anchor: strip_verbatim_prefix(anchor.to_path_buf()),
-                    runtime_dir,
+                    canonical_anchor,
+                    rel_prefix: rel_prefix.to_vec(),
                     node_path,
                 });
             }
@@ -1186,7 +1192,7 @@ fn resolve_bundled_runtime(app: &tauri::AppHandle) -> Result<BundledRuntime, Opt
     // 严禁读取外部环境变量覆写内置目录；唯一锚点为 resource_dir（开发态未打包时回落 CARGO_MANIFEST_DIR/..）。
     if let Ok(res_dir) = app.path().resource_dir() {
         let anchor = strip_verbatim_prefix(res_dir);
-        let candidates: &[&[&str]] = &[
+        let candidates: &[&'static [&'static str]] = &[
             &["_up_", "vendor", "bundled-runtime"],
             &["vendor", "bundled-runtime"],
         ];
@@ -1199,7 +1205,7 @@ fn resolve_bundled_runtime(app: &tauri::AppHandle) -> Result<BundledRuntime, Opt
     #[cfg(debug_assertions)]
     {
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-        let candidates: &[&[&str]] = &[&["vendor", "bundled-runtime"]];
+        let candidates: &[&'static [&'static str]] = &[&["vendor", "bundled-runtime"]];
         return resolve_bundled_runtime_in(&repo_root, candidates);
     }
     #[cfg(not(debug_assertions))]
@@ -1210,20 +1216,16 @@ fn resolve_bundled_runtime(app: &tauri::AppHandle) -> Result<BundledRuntime, Opt
 
 fn bundled_extra_bin_dirs(rt: &BundledRuntime) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let rel_base = match rt.runtime_dir.strip_prefix(&rt.anchor) {
-        Ok(rel) => rel.components().filter_map(|c| c.as_os_str().to_str()).collect::<Vec<_>>(),
-        Err(_) => return dirs,
-    };
-    let mut bin_segs = rel_base.clone();
+    let mut bin_segs = rt.rel_prefix.clone();
     bin_segs.push("bin");
-    if let Ok(p) = verify_bundled_path_chain(&rt.anchor, &bin_segs, true, false) {
+    if let Ok(p) = verify_bundled_path_chain(&rt.canonical_anchor, &bin_segs, true, false) {
         dirs.push(p);
     }
     if cfg!(target_os = "windows") {
-        let mut git_cmd_segs = rel_base;
+        let mut git_cmd_segs = rt.rel_prefix.clone();
         git_cmd_segs.push("git");
         git_cmd_segs.push("cmd");
-        if let Ok(p) = verify_bundled_path_chain(&rt.anchor, &git_cmd_segs, true, false) {
+        if let Ok(p) = verify_bundled_path_chain(&rt.canonical_anchor, &git_cmd_segs, true, false) {
             dirs.push(p);
         }
     }
@@ -1234,10 +1236,17 @@ fn resolve_bundled_git_bash(rt: &BundledRuntime) -> Option<PathBuf> {
     if !cfg!(target_os = "windows") {
         return None;
     }
-    let rel_base = rt.runtime_dir.strip_prefix(&rt.anchor).ok()?;
-    let mut segs: Vec<&str> = rel_base.components().filter_map(|c| c.as_os_str().to_str()).collect();
+    let mut segs = rt.rel_prefix.clone();
     segs.extend(["git", "bin", "bash.exe"]);
-    verify_bundled_path_chain(&rt.anchor, &segs, false, true).ok()
+    verify_bundled_path_chain(&rt.canonical_anchor, &segs, false, true).ok()
+}
+
+fn is_node_missing_for_dialog(
+    system_node_present: bool,
+    bundled_node_missing: bool,
+    bundled_failed: bool,
+) -> bool {
+    !system_node_present && (bundled_node_missing || bundled_failed)
 }
 
 fn filter_path_entries(raw: &str, sep: char, is_windows: bool) -> Vec<String> {
@@ -2055,7 +2064,11 @@ pub fn run() {
             let port = match selected_port {
                 Some(p) => p,
                 None => {
-                    let node_missing = system_node.is_none() && bundled_node_missing;
+                    let node_missing = is_node_missing_for_dialog(
+                        system_node.is_some(),
+                        bundled_node_missing,
+                        bundled_failure.is_some(),
+                    );
                     log_startup(&format!(
                         "[tauri] backend did not become healthy on any port 6677-6687; node_missing={node_missing}; showing error dialog"
                     ));
@@ -2380,8 +2393,9 @@ mod autosave_debounce_tests {
 #[cfg(test)]
 mod bundled_runtime_tests {
     use super::{
-        build_backend_path, filter_path_entries, is_unsafe_raw_path, resolve_bundled_runtime_in,
-        verify_bundled_path_chain, wait_child_until_accepting, NodeSource,
+        build_backend_path, bundled_extra_bin_dirs, filter_path_entries, is_node_missing_for_dialog,
+        is_unsafe_raw_path, resolve_bundled_runtime_in, verify_bundled_path_chain,
+        wait_child_until_accepting, NodeSource,
     };
     use std::fs;
     use std::net::TcpListener;
@@ -2508,5 +2522,44 @@ mod bundled_runtime_tests {
         let err = wait_child_until_accepting(&mut child, port, Duration::from_secs(3))
             .expect_err("端口就绪前即使 exit 0 也必须判早退");
         assert_eq!(err.reason, "early_exit");
+    }
+
+    #[test]
+    fn extra_bin_dirs_survive_dotdot_and_symlink_anchor() {
+        let root = make_tmp("dotdot");
+        let real_anchor = root.join("real-resources");
+        let bin_dir = real_anchor.join("_up_").join("vendor").join("bundled-runtime").join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let node_name = if cfg!(target_os = "windows") { "node.exe" } else { "node" };
+        let fake_node = bin_dir.join(node_name);
+        fs::write(&fake_node, "#!/bin/sh\necho ok\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+            let sub = root.join("sub");
+            fs::create_dir_all(&sub).unwrap();
+            let link_anchor = root.join("link-resources");
+            std::os::unix::fs::symlink(&real_anchor, &link_anchor).unwrap();
+            let dotdot_anchor = sub.join("..").join("link-resources");
+            let rt = resolve_bundled_runtime_in(&dotdot_anchor, &[&["_up_", "vendor", "bundled-runtime"]])
+                .expect("含 .. 与软链父目录的锚点应能规范化并解析内置运行时");
+            let extra = bundled_extra_bin_dirs(&rt);
+            assert_eq!(extra.len(), 1, "bundled_extra_bin_dirs 不得因 anchor 未规范化而丢失");
+            assert!(extra[0].ends_with("bin"));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dialog_node_missing_covers_bundled_early_exit() {
+        // 内置 Node 存在但运行早退失败且无系统 Node -> 走缺 Node 引导弹窗
+        assert!(is_node_missing_for_dialog(false, false, true));
+        // 两者均缺失 -> 走缺 Node 引导弹窗
+        assert!(is_node_missing_for_dialog(false, true, false));
+        // 存在系统 Node -> 不弹缺 Node
+        assert!(!is_node_missing_for_dialog(true, false, true));
+        // 两者均在但服务未监听 -> 非缺 Node
+        assert!(!is_node_missing_for_dialog(true, false, false));
     }
 }

@@ -94,28 +94,70 @@ function run(command, args, extraEnv = {}) {
   return result.status ?? 1;
 }
 
+function verifyNestedCuaDriver(appPath) {
+  const vendorDriver = path.join(root, 'vendor', 'cua-driver', 'CuaDriver.app');
+  const nestDriver = path.join(appPath, 'Contents', 'Resources', '_up_', 'vendor', 'cua-driver', 'CuaDriver.app');
+  if (!existsSync(vendorDriver) && !existsSync(nestDriver)) return 0;
+  if (!existsSync(nestDriver)) {
+    console.error('[public-build] 缺少嵌套 CuaDriver.app');
+    return 1;
+  }
+  const verifyNest = spawnSync('codesign', ['--verify', '--deep', '--strict', nestDriver], { encoding: 'utf8' });
+  if (verifyNest.error || verifyNest.status !== 0) {
+    console.error('[public-build] 嵌套 CuaDriver.app 签名校验失败:', verifyNest.stderr || verifyNest.error?.message);
+    return 1;
+  }
+  const infoRes = spawnSync('codesign', ['-dv', '--verbose=4', nestDriver], { encoding: 'utf8' });
+  const signText = `${infoRes.stdout || ''}\n${infoRes.stderr || ''}`;
+  if (!signText.includes('TeamIdentifier=YCK386LBJ7') || !/Authority=Developer ID Application: .*Cua AI, Inc\. \(YCK386LBJ7\)/.test(signText)) {
+    console.error('[public-build] 嵌套 CuaDriver.app 签名身份不匹配（须保留 Cua AI, Inc. / YCK386LBJ7）');
+    return 1;
+  }
+  if (existsSync(vendorDriver)) {
+    const vEnt = spawnSync('codesign', ['-d', '--entitlements', ':-', vendorDriver], { encoding: 'utf8' });
+    const nEnt = spawnSync('codesign', ['-d', '--entitlements', ':-', nestDriver], { encoding: 'utf8' });
+    if ((vEnt.stdout || '') !== (nEnt.stdout || '')) {
+      console.error('[public-build] 嵌套 CuaDriver.app entitlements 与 vendor 原件不一致');
+      return 1;
+    }
+  }
+  return 0;
+}
+
 function verifyMacBundleAfterBuild() {
   if (process.platform !== 'darwin') return 0;
   const appPath = path.join(root, 'src-tauri', 'target', 'release', 'bundle', 'macos', 'CC-GUI.app');
   if (!existsSync(appPath)) return 0;
   const codesignCheck = run('codesign', ['--verify', '--deep', '--strict', appPath]);
   if (codesignCheck !== 0) return codesignCheck;
+  const driverCheck = verifyNestedCuaDriver(appPath);
+  if (driverCheck !== 0) return driverCheck;
   const bundledRuntimeDir = path.join(appPath, 'Contents', 'Resources', '_up_', 'vendor', 'bundled-runtime');
-  if (existsSync(bundledRuntimeDir)) {
-    const verifyRes = run('node', ['scripts/prepare-bundled-runtime.mjs', '--verify-only', '--out-dir', bundledRuntimeDir]);
-    if (verifyRes !== 0) return verifyRes;
-    const bundledNode = path.join(bundledRuntimeDir, 'bin', 'node');
-    const serverModules = path.join(appPath, 'Contents', 'Resources', '_up_', 'node_modules');
-    if (existsSync(bundledNode) && existsSync(path.join(serverModules, 'node-pty'))) {
-      const ptySmoke = spawnSync(
-        bundledNode,
-        ['-e', "const pty = require(process.argv[1]); const p = pty.spawn('/bin/sh', ['-c', 'echo PTY_OK_R326'], { cols: 80, rows: 24 }); let out=''; p.onData(d => out += d); p.onExit(({ exitCode }) => { if (exitCode !== 0 || !out.includes('PTY_OK_R326')) process.exit(1); });", path.join(serverModules, 'node-pty')],
-        { stdio: 'inherit', timeout: 15000 },
-      );
-      if (ptySmoke.error || ptySmoke.status !== 0) {
-        console.error('[public-build] 包内 node-pty 烟测失败');
-        return 1;
-      }
+  if (!existsSync(bundledRuntimeDir)) {
+    console.error(`[public-build] 打包产物缺少随包运行时目录: ${bundledRuntimeDir}`);
+    return 1;
+  }
+  const verifyRes = run('node', ['scripts/prepare-bundled-runtime.mjs', '--verify-only', '--out-dir', bundledRuntimeDir]);
+  if (verifyRes !== 0) return verifyRes;
+  const bundledNode = path.join(bundledRuntimeDir, 'bin', 'node');
+  const serverModules = path.join(appPath, 'Contents', 'Resources', '_up_', 'node_modules');
+  if (existsSync(bundledNode) && existsSync(path.join(serverModules, 'node-pty'))) {
+    const ptyScript = [
+      'const pty = require(process.argv[1]);',
+      "const p = pty.spawn('/bin/sh', ['-c', 'echo PTY_OK_R326'], { cols: 80, rows: 24 });",
+      "let out = ''; let settled = false;",
+      'const done = (code) => { if (settled) return; settled = true; try { p.kill(); } catch {} process.exit(code); };',
+      "p.onData((d) => { out += d; if (out.includes('PTY_OK_R326')) setTimeout(() => done(0), 100); });",
+      "p.onExit(({ exitCode }) => done(exitCode === 0 && out.includes('PTY_OK_R326') ? 0 : 1));",
+      'setTimeout(() => done(1), 10000);',
+    ].join(' ');
+    const ptySmoke = spawnSync(bundledNode, ['-e', ptyScript, path.join(serverModules, 'node-pty')], {
+      stdio: 'inherit',
+      timeout: 15000,
+    });
+    if (ptySmoke.error || ptySmoke.status !== 0) {
+      console.error('[public-build] 包内 node-pty 烟测失败');
+      return 1;
     }
   }
   return 0;
