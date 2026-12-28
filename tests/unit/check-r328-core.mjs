@@ -1,8 +1,10 @@
 // r328 核心纯模块白盒单元测试：覆盖 openai-compat.js、api-key-pool.js 与 upstream-errors.js 新增诊断接口。
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import {
   sanitizeToolSchema,
   repairToolArgumentsJson,
+  MAX_TOOL_ARGS_UNITS,
   createThinkTagParser,
   splitThinkTags,
   isOllamaUpstream,
@@ -24,6 +26,12 @@ import {
   parseRetryAfterMs,
   diagnoseUpstreamError,
 } from '../../server/utils/upstream-errors.js';
+import {
+  setOpenAIUpstream, startOpenAIProxy, stopOpenAIProxy, streamOpenAIToAnthropic,
+} from '../../server/services/openai-proxy.js';
+import {
+  setAnthropicUpstream, startAnthropicProxy, stopAnthropicProxy,
+} from '../../server/services/anthropic-proxy.js';
 
 let passed = 0;
 function ok(name, fn) {
@@ -190,6 +198,227 @@ ok('ApiKeyPool epoch 防覆盖、403 熔断、掩码与 Origin 比较', () => {
   assert.equal(b2.id, 'b2');
   assert.equal(pool.markSuccess('b2', b2.epoch), true);
   assert.equal(pool.isForbiddenBreakerOpen(2600), false);
+});
+
+// ── R1 裁判 + 安全审计打回修复专项白盒回归 ──────────────────────────────────────
+function startFakeHttp(handlerFn) {
+  let handler = handlerFn;
+  const srv = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => handler(req, res, body));
+  });
+  return new Promise((resolve) => {
+    srv.listen(0, '127.0.0.1', () => resolve({
+      port: srv.address().port,
+      set(fn) { handler = fn; },
+      close: () => new Promise((r) => srv.close(() => r())),
+    }));
+  });
+}
+
+async function runAsync(name, fn) {
+  await fn();
+  passed += 1;
+  console.log(`PASS: ${name}`);
+}
+
+ok('R1-3 无数字 codeStatus 的 200+error 归 unknown（status 502, noRetry true）', () => {
+  const d = diagnoseUpstreamError({ status: 200, codeStatus: null, message: 'generic upstream failure' });
+  assert.equal(d.category, 'unknown');
+  assert.equal(d.status, 502);
+  assert.equal(d.noRetry, true);
+  assert.equal(d.failoverable, false);
+  const d503 = diagnoseUpstreamError({ status: 200, codeStatus: 503, message: 'busy' });
+  assert.equal(d503.category, 'gateway_transient');
+  assert.equal(d503.status, 503);
+});
+
+ok('R1-顺手3 超 32 字符闭合围栏正确关闭围栏', () => {
+  const openFence = '```';
+  const closeFence = '`'.repeat(40);
+  const txt = `${openFence}js\n<think>字面</think>\n${closeFence}\n<think>真实</think>尾`;
+  const segs = splitThinkTags(txt);
+  assert.equal(segs.filter((s) => s.type === 'thinking').map((s) => s.text).join('|'), '真实');
+  assert.ok(segs.filter((s) => s.type === 'text').map((s) => s.text).join('').includes('<think>字面</think>'));
+});
+
+await runAsync('R1-1 低 headersTimeout (500ms) 多 Key 切换不挂死且返回成功', async () => {
+  const prev = process.env.CGUI_UPSTREAM_HEADERS_TIMEOUT_MS;
+  process.env.CGUI_UPSTREAM_HEADERS_TIMEOUT_MS = '500';
+  const k0 = 'sk-r1-lowto-0-000111222333';
+  const k1 = 'sk-r1-lowto-1-000111222333';
+  const up = await startFakeHttp((req, res) => {
+    const auth = req.headers.authorization || '';
+    if (auth.includes(k0)) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 'invalid_api_key', message: 'bad' } }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ id: 'c1', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }));
+  });
+  const oaPort = await startOpenAIProxy(0);
+  try {
+    setOpenAIUpstream({ baseURL: `http://127.0.0.1:${up.port}/v1`, apiKey: k0, apiKeys: [{ id: 'b1', key: k1, enabled: true }], model: 'm1' });
+    const r = await fetch(`http://127.0.0.1:${oaPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm1', stream: false, messages: [{ role: 'user', content: 'hi' }] }),
+      signal: AbortSignal.timeout(3000),
+    });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('x-cgui-key-failover-tried'), '1');
+  } finally {
+    if (prev === undefined) delete process.env.CGUI_UPSTREAM_HEADERS_TIMEOUT_MS;
+    else process.env.CGUI_UPSTREAM_HEADERS_TIMEOUT_MS = prev;
+    await stopOpenAIProxy();
+    await up.close();
+  }
+});
+
+await runAsync('R1-2 Anthropic 代理 1301 / tool_unsupported / 400 余额 / 403 WAF 与 diagnose 一致', async () => {
+  const up = await startFakeHttp(() => {});
+  const anPort = await startAnthropicProxy(0);
+  try {
+    setAnthropicUpstream({ baseURL: `http://127.0.0.1:${up.port}`, authToken: 'sk-r1-an-000111222333' });
+    const post = () => fetch(`http://127.0.0.1:${anPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm1', stream: false, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+
+    up.set((_q, res) => { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: { code: '1301', message: 'blocked' } })); });
+    let r = await post();
+    assert.equal(r.status, 400);
+    assert.equal(r.headers.get('x-cgui-error-category'), 'content_safety');
+    assert.equal(r.headers.get('x-should-retry'), 'false');
+
+    up.set((_q, res) => { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'tools are not supported' } })); });
+    r = await post();
+    assert.equal(r.status, 400);
+    assert.equal(r.headers.get('x-cgui-error-category'), 'tool_unsupported');
+    assert.equal(r.headers.get('x-should-retry'), 'false');
+
+    up.set((_q, res) => { res.writeHead(400, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ error: { message: '账户余额不足' } })); });
+    r = await post();
+    assert.equal(r.status, 429);
+    assert.equal(r.headers.get('x-cgui-error-category'), 'quota_exhausted');
+    assert.equal(r.headers.get('x-should-retry'), 'false');
+
+    up.set((_q, res) => { res.writeHead(403, { 'Content-Type': 'text/html' }); res.end('<html>Just a moment</html>'); });
+    r = await post();
+    assert.equal(r.status, 403);
+    assert.equal(r.headers.get('x-cgui-error-category'), 'gateway_transient');
+    assert.equal(r.headers.get('x-should-retry'), null);
+  } finally {
+    await stopAnthropicProxy();
+    await up.close();
+  }
+});
+
+await runAsync('R1-4/5/6 流中 256 KiB 早停、混合正文+坏工具不调 onSuccess、未写头断连必 settle', async () => {
+  const makeStreamMock = () => {
+    const ls = {};
+    let stopped = false;
+    return {
+      isStopped: () => stopped,
+      emit: (ev, v) => ls[ev]?.(v),
+      stream: { on(ev, cb) { ls[ev] = cb; return this; }, stop() { stopped = true; } },
+    };
+  };
+  const makeResMock = () => {
+    let body = '';
+    const res = {
+      statusCode: 0,
+      headers: {},
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false,
+      writeHead(s, h) { res.statusCode = s; res.headers = h || {}; res.headersSent = true; },
+      write(chunk) { body += String(chunk); },
+      end(chunk) { if (chunk) body += String(chunk); res.writableEnded = true; },
+      getBody: () => body,
+    };
+    return res;
+  };
+
+  // (5) 流中 256 KiB 早停
+  {
+    const up = makeStreamMock();
+    const res = makeResMock();
+    let failedCalled = 0;
+    streamOpenAIToAnthropic(up.stream, res, 'm1', {
+      secrets: [], startedAt: Date.now(), hasTools: true, onStreamFailed: () => { failedCalled += 1; },
+    });
+    const half = 'x'.repeat(MAX_TOOL_ARGS_UNITS / 2 + 10);
+    up.emit('data', Buffer.from(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 't1', function: { name: 'big_fn', arguments: half } }] } }] })}\n`));
+    up.emit('data', Buffer.from(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: half } }] } }] })}\n`));
+    assert.equal(up.isStopped(), true, '超 256 KiB 应立即中止上游流');
+    assert.equal(failedCalled, 1);
+    assert.equal(res.statusCode, 502);
+    assert.equal(res.headers['x-cgui-error-category'], 'invalid_tool_args');
+  }
+
+  // (6) 混合前置正文 + 损坏工具调用，hasTools=true 时绝不调 onSuccess
+  {
+    const up = makeStreamMock();
+    const res = makeResMock();
+    let successCalled = 0;
+    streamOpenAIToAnthropic(up.stream, res, 'm1', {
+      secrets: [], startedAt: Date.now(), hasTools: true, onSuccess: () => { successCalled += 1; },
+    });
+    up.emit('data', Buffer.from(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '前置正文' } }] })}\n`));
+    up.emit('data', Buffer.from(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 't1', function: { name: 'bad_fn', arguments: '{"x":' } }], }, finish_reason: 'tool_calls' }] })}\n`));
+    up.emit('data', Buffer.from('data: [DONE]\n'));
+    up.emit('end');
+    assert.equal(successCalled, 0, '混合正文+坏工具流绝不得调用 onSuccess');
+    assert.ok(res.getBody().includes('event: error') && !res.getBody().includes('message_stop'));
+  }
+
+  // (4) 未写头断连触发 onStreamFailed
+  {
+    const up = makeStreamMock();
+    const res = makeResMock();
+    let onCloseCb = null;
+    let failedCalled = 0;
+    streamOpenAIToAnthropic(up.stream, res, 'm1', {
+      secrets: [], startedAt: Date.now(), setOnClientClose: (fn) => { onCloseCb = fn; }, onStreamFailed: () => { failedCalled += 1; },
+    });
+    onCloseCb?.();
+    assert.equal(failedCalled, 1);
+  }
+});
+
+await runAsync('R1-8 错标 text/plain SSE 回放分支支持首事件 200+error 切 Key', async () => {
+  const k0 = 'sk-r1-replay-0-000111222333';
+  const k1 = 'sk-r1-replay-1-000111222333';
+  const up = await startFakeHttp((req, res) => {
+    const auth = req.headers.authorization || '';
+    if (auth.includes(k0)) {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('data: {"error":{"code":429,"message":"rate limit"}}\n\n');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.end('data: {"choices":[{"index":0,"delta":{"content":"ok-replay"}}]}\n\ndata: [DONE]\n\n');
+  });
+  const oaPort = await startOpenAIProxy(0);
+  try {
+    setOpenAIUpstream({ baseURL: `http://127.0.0.1:${up.port}/v1`, apiKey: k0, apiKeys: [{ id: 'b1', key: k1, enabled: true }], model: 'm1' });
+    const r = await fetch(`http://127.0.0.1:${oaPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm1', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    const text = await r.text();
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('x-cgui-key-failover-tried'), '1');
+    assert.ok(text.includes('ok-replay'));
+  } finally {
+    await stopOpenAIProxy();
+    await up.close();
+  }
 });
 
 console.log(`Summary: ${passed} passed, 0 failed`);
