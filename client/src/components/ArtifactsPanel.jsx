@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { save as tauriSaveDialog } from '@tauri-apps/plugin-dialog';
 import {
   AlertTriangle,
+  ArrowLeft,
   BookOpen,
   Check,
   ChevronDown,
@@ -20,6 +21,7 @@ import {
   Layers,
   Loader2,
   RefreshCw,
+  X,
 } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
@@ -29,6 +31,8 @@ import { PreviewBody } from './ArtifactPreview.jsx';
 import { Splitter, useResizable } from '../hooks/useResizable.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
+import { isImeReactKeydown } from '../utils/imeGuard.js';
+import { fileBaseName, officeMediaKind } from '../utils/officeMedia.js';
 import { isTauri } from '../utils/pickDirectory.js';
 import {
   extractMarkdownToc,
@@ -42,6 +46,8 @@ import {
   hasWindowsReservedOrAds,
   normalizeFenceLangFamily,
 } from '../../../server/utils/artifact-id.js';
+
+const OfficeMediaPreview = lazy(() => import('./OfficeMediaPreview.jsx'));
 
 const EMPTY_ARRAY = Object.freeze([]);
 const SPLITTER_LAYOUT_PX = 1;
@@ -527,6 +533,57 @@ export function ArtifactsPanel() {
   useEffect(() => () => clearTimeout(copyTimerRef.current), []);
   const [exporting, setExporting] = useState(false);
 
+  // r330: 轻量本地办公/音视频只读预览入口（复用 OfficeMediaPreview，不污染会话制品列表）
+  const [localPickerOpen, setLocalPickerOpen] = useState(false);
+  const [localPathInput, setLocalPathInput] = useState('');
+  const [localPreview, setLocalPreview] = useState(null); // { path, name, kind } | null
+  const [localQuickFiles, setLocalQuickFiles] = useState([]);
+
+  const openLocalFilePreview = useCallback((rawTarget) => {
+    const trimmed = String(rawTarget || '').trim();
+    if (!trimmed) return;
+    setLocalPreview({
+      path: trimmed,
+      name: fileBaseName(trimmed),
+      kind: officeMediaKind(trimmed),
+    });
+    setLocalPickerOpen(false);
+  }, []);
+
+  const submitLocalPreviewInput = useCallback(() => {
+    openLocalFilePreview(localPathInput);
+  }, [localPathInput, openLocalFilePreview]);
+
+  useEffect(() => {
+    if (!localPickerOpen || !effectiveProjectPath) {
+      setLocalQuickFiles([]);
+      return undefined;
+    }
+    const ctrl = new AbortController();
+    fetch(`/api/files/list?path=${encodeURIComponent(effectiveProjectPath)}`, { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (ctrl.signal.aborted || !d || !Array.isArray(d.entries)) return;
+        const candidates = d.entries
+          .filter((entry) => entry && !entry.isDir && officeMediaKind(entry.name))
+          .slice(0, 12);
+        setLocalQuickFiles(candidates);
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [localPickerOpen, effectiveProjectPath]);
+
+  const handleOpenLocalDefaultApp = useCallback(async (targetPath) => {
+    if (!targetPath) return;
+    try {
+      await fetch('/api/files/open', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: targetPath }),
+      });
+    } catch {}
+  }, []);
+
   // ── 流式草稿 + 槽位无缝接管（draftSlotToArtifactId）─────────────────────
   const [liveStreamRaw, setLiveStreamRaw] = useState(null);
   const [streamDrafts, setStreamDrafts] = useState([]);
@@ -608,6 +665,9 @@ export function ArtifactsPanel() {
     setVersionDetail(null);
     setDetailLoading(false);
     setDetailError(null);
+    setLocalPreview(null);
+    setLocalPickerOpen(false);
+    setLocalPathInput('');
     setDiffBaseVersion(null);
     setDiffResult(null);
     setDiffLoading(false);
@@ -1669,7 +1729,7 @@ export function ArtifactsPanel() {
       data-cgui="artifacts-drawer"
       className="h-full flex flex-col min-h-0 min-w-0 bg-canvas text-ink overflow-hidden"
     >
-      {/* 顶栏：3 选 1 互斥筛选标签 + 手动刷新 */}
+      {/* 顶栏：3 选 1 互斥筛选标签 + 本地文件预览入口 + 手动刷新 */}
       <div className="shrink-0 flex items-center justify-between gap-2 px-2.5 py-1.5 border-b border-canvas-deep bg-canvas-warm/40">
         <div className="flex items-center gap-1 min-w-0 flex-wrap" role="tablist" aria-label="制品类别筛选">
           {FILTER_TABS.map((tab) => {
@@ -1681,7 +1741,10 @@ export function ArtifactsPanel() {
                 role="tab"
                 aria-selected={active}
                 data-testid={tab.testId}
-                onClick={() => setActiveFilter(tab.id)}
+                onClick={() => {
+                  setLocalPreview(null);
+                  setActiveFilter(tab.id);
+                }}
                 className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-body transition-colors whitespace-nowrap ${
                   active
                     ? 'bg-accent-subtle text-accent font-medium'
@@ -1693,17 +1756,141 @@ export function ArtifactsPanel() {
             );
           })}
         </div>
-        <button
-          type="button"
-          onClick={handleManualRefresh}
-          title="刷新会话制品列表"
-          aria-label="刷新会话制品列表"
-          className="w-6 h-6 rounded inline-flex items-center justify-center text-ink-muted hover:text-ink hover:bg-canvas-warm shrink-0 transition-colors"
-        >
-          <RefreshCw size={12} className={listLoading ? 'animate-spin' : ''} />
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            data-testid="artifacts-open-local-preview-btn"
+            onClick={() => setLocalPickerOpen((v) => !v)}
+            title="打开本地文件预览（.docx / .xlsx / 音视频）"
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-body transition-colors whitespace-nowrap ${
+              localPickerOpen || localPreview
+                ? 'bg-accent-subtle text-accent font-medium'
+                : 'text-ink-muted hover:text-ink hover:bg-canvas-warm'
+            }`}
+          >
+            <FolderOpen size={11} />
+            <span>打开本地文件预览</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleManualRefresh}
+            title="刷新会话制品列表"
+            aria-label="刷新会话制品列表"
+            className="w-6 h-6 rounded inline-flex items-center justify-center text-ink-muted hover:text-ink hover:bg-canvas-warm shrink-0 transition-colors"
+          >
+            <RefreshCw size={12} className={listLoading ? 'animate-spin' : ''} />
+          </button>
+        </div>
       </div>
 
+      {/* r330: 轻量本地办公/媒体文件预览输入条与工作区快捷选择 */}
+      {localPickerOpen && (
+        <div
+          data-testid="artifacts-local-preview-picker"
+          className="shrink-0 px-2.5 py-2 border-b border-canvas-deep bg-canvas-warm space-y-1.5"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input
+              type="text"
+              data-testid="artifacts-local-preview-input"
+              value={localPathInput}
+              onChange={(e) => setLocalPathInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeReactKeydown(e)) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  submitLocalPreviewInput();
+                } else if (e.key === 'Escape') {
+                  setLocalPickerOpen(false);
+                }
+              }}
+              placeholder="输入本地文件路径（.docx / .xlsx / 音视频，Enter 预览）"
+              className="flex-1 min-w-[140px] px-2 py-1 rounded border border-canvas-deep bg-canvas text-[11.5px] font-mono text-ink focus:outline-none focus:border-accent"
+            />
+            <button
+              type="button"
+              onClick={submitLocalPreviewInput}
+              disabled={!localPathInput.trim()}
+              className="px-2 py-1 rounded text-[11px] font-body bg-accent text-white disabled:opacity-40 hover:opacity-90 shrink-0"
+            >
+              预览
+            </button>
+            <button
+              type="button"
+              onClick={() => setLocalPickerOpen(false)}
+              aria-label="关闭本地文件选择"
+              className="p-1 rounded text-ink-muted hover:text-ink hover:bg-canvas shrink-0"
+            >
+              <X size={12} />
+            </button>
+          </div>
+          {localQuickFiles.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1 text-[10.5px]">
+              <span className="text-ink-soft font-body">工作区文件：</span>
+              {localQuickFiles.map((entry) => (
+                <button
+                  key={entry.path}
+                  type="button"
+                  onClick={() => openLocalFilePreview(entry.path)}
+                  className="px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas text-ink hover:bg-accent-subtle hover:text-accent font-mono truncate max-w-[180px]"
+                  title={entry.path}
+                >
+                  {entry.name}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {localPreview ? (
+        <div
+          data-testid="artifacts-local-preview-view"
+          className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden bg-canvas"
+        >
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm">
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+              <button
+                type="button"
+                onClick={() => setLocalPreview(null)}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-body text-ink-soft hover:text-ink hover:bg-canvas border border-canvas-deep shrink-0"
+              >
+                <ArrowLeft size={11} />
+                <span>返回制品列表</span>
+              </button>
+              <span className="text-[11.5px] font-mono text-ink truncate" title={localPreview.path}>
+                {localPreview.name}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleOpenLocalDefaultApp(localPreview.path)}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-body text-ink border border-canvas-deep bg-canvas hover:bg-canvas-deep shrink-0"
+              title="用系统默认应用打开"
+            >
+              <ExternalLink size={11} />
+              <span>用默认App打开</span>
+            </button>
+          </div>
+          <Suspense
+            fallback={(
+              <div className="flex-1 flex items-center justify-center gap-2 p-6 text-[12px] text-ink-soft font-body">
+                <Loader2 size={14} className="animate-spin" />
+                <span>正在加载预览模块…</span>
+              </div>
+            )}
+          >
+            <OfficeMediaPreview
+              key={localPreview.path}
+              path={localPreview.path}
+              name={localPreview.name}
+              kind={localPreview.kind}
+              onOpenDefaultApp={() => handleOpenLocalDefaultApp(localPreview.path)}
+            />
+          </Suspense>
+        </div>
+      ) : (
+      <>
       {listTruncated && (
         <div className="shrink-0 px-3 py-1 text-[10.5px] font-body text-warning bg-warning/10 border-b border-canvas-deep">
           当前会话制品数量较多，已按最近更新时间优先展示（最多 200 条）。
@@ -2246,6 +2433,8 @@ export function ArtifactsPanel() {
             </div>
           )}
         </div>
+      )}
+      </>
       )}
     </div>
   );

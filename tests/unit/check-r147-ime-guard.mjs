@@ -135,6 +135,8 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/SettingsPanel.jsx', what: 'MCP 参数规则构造器模式输入框(r321)', anchor: 'data-testid="mcp-param-pattern-input"', action: 'addBuilderRule()' },
   { file: 'client/src/components/SettingsPanel.jsx', what: '权限规则行内编辑输入框(r321)', anchor: 'data-testid="perm-rule-edit-input"', action: 'saveEditRule()' },
   { file: 'client/src/components/DiffViewer.jsx', what: 'Diff 行内审查批注输入框(r329)', anchor: 'placeholder="输入批注内容（Enter 保存，Esc 取消）"', action: 'saveAnnotation()' },
+  { file: 'client/src/components/OfficeMediaPreview.jsx', what: 'Excel 分页跳页输入框(r330)', anchor: 'data-testid="xlsx-page-jump-input"', action: 'commitPageJump()' },
+  { file: 'client/src/components/ArtifactsPanel.jsx', what: '制品抽屉本地文件预览路径输入框(r330)', anchor: 'data-testid="artifacts-local-preview-input"', action: 'submitLocalPreviewInput()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';

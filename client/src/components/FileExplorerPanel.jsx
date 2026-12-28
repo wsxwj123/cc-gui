@@ -1,6 +1,6 @@
-import React, { useEffect, useState, useCallback, useRef } from 'react';
+import React, { Suspense, lazy, useEffect, useState, useCallback, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Folder, FolderOpen, File, RefreshCw, AlertCircle, ChevronRight, ChevronDown, FileText, Image as ImageIcon, ExternalLink, Film, Pencil, Save, Undo2, Redo2, X, Check, Trash2, AtSign, MoreVertical, ListChecks, Square, CheckSquare, Eye, EyeOff, ClipboardCopy } from './Icon.jsx';
+import { Folder, FolderOpen, File, RefreshCw, AlertCircle, ChevronRight, ChevronDown, FileSpreadsheet, FileText, Image as ImageIcon, ExternalLink, Film, Music, Pencil, Save, Undo2, Redo2, X, Check, Trash2, AtSign, MoreVertical, ListChecks, Square, CheckSquare, Eye, EyeOff, ClipboardCopy, Loader2 } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
@@ -8,8 +8,11 @@ import { ArtifactPreview } from './ArtifactPreview.jsx';
 import { useResizable, Splitter } from '../hooks/useResizable.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { copyButtonKind, pickCopySource, canCopyImageBitmap, copyImageBitmap, COPY_TEXT_MAX_BYTES } from '../utils/fileCopy.js';
+import { officeMediaKind } from '../utils/officeMedia.js';
 import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
+
+const OfficeMediaPreview = lazy(() => import('./OfficeMediaPreview.jsx'));
 
 const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico']);
 const ARTIFACT_PREVIEW_LANG = Object.freeze(Object.assign(Object.create(null), {
@@ -21,7 +24,7 @@ const ARTIFACT_PREVIEW_LANG = Object.freeze(Object.assign(Object.create(null), {
   tsx: 'tsx',
 }));
 const VIDEO_EXT = new Set(['mp4', 'webm', 'mov', 'm4v', 'ogv']);
-const AUDIO_EXT = new Set(['mp3', 'wav', 'm4a', 'ogg', 'flac']);
+const AUDIO_EXT = new Set(['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac']);
 
 function normalizeFsPathCompare(p) {
   if (typeof p !== 'string' || !p) return '';
@@ -287,6 +290,19 @@ export function FileExplorerPanel() {
 
   const openFile = useCallback(async (entry) => {
     setSelectedFile(entry.path);
+    // r330: 办公文档与音视频直接进入纯本地离线只读预览组件，跳过 /api/files/read 文本探测
+    const kind = officeMediaKind(entry.name || entry.path);
+    if (kind) {
+      setPreview({
+        path: entry.path,
+        name: entry.name,
+        size: entry.size || 0,
+        binary: true,
+        loading: false,
+        officeMediaKind: kind,
+      });
+      return;
+    }
     setPreview({ path: entry.path, loading: true, name: entry.name, size: entry.size });
     try {
       const r = await fetch(`/api/files/read?path=${encodeURIComponent(entry.path)}`);
@@ -531,7 +547,7 @@ export function FileExplorerPanel() {
   }
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex flex-col h-full min-w-0 max-w-full overflow-x-hidden">
       {/* Tree pane (height controlled by splitter) */}
       {/* onContextMenu preventDefault:右键点遮罩空白关掉自家菜单后,同手势的 contextmenu 会透到
           遮罩下方元素——落在树区若不压,会弹出系统原生右键菜单("关自家菜单却弹系统菜单"很突兀)。
@@ -672,7 +688,7 @@ export function FileExplorerPanel() {
       {preview && (
         <>
           <Splitter onMouseDown={onSplitDrag} axis="y" />
-          <div className="flex-1 min-h-[80px] flex flex-col bg-canvas-sunken/40">
+          <div className="flex-1 min-h-[80px] min-w-0 max-w-full flex flex-col bg-canvas-sunken/40 overflow-hidden">
             <PreviewBody
               preview={preview}
               sessionId={previewSessionId}
@@ -777,11 +793,14 @@ function TreeNode({ path, name, depth, isDir, isRoot, parentPath, expanded, dirs
 
 function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToContext, onDelete, onClose }) {
   const e = ext(preview.name || '');
+  const kind = preview.officeMediaKind || officeMediaKind(preview.name || preview.path);
   const isImage = IMAGE_EXT.has(e);
-  const isVideo = VIDEO_EXT.has(e);
-  const isAudio = AUDIO_EXT.has(e);
+  const isVideo = kind === 'video' || VIDEO_EXT.has(e);
+  const isAudio = kind === 'audio' || AUDIO_EXT.has(e);
+  const isOffice = kind === 'docx' || kind === 'xlsx';
+  const isOfficeMedia = Boolean(kind);
   const isPdf = e === 'pdf'; // WKWebView/WebView2 原生渲 PDF,直接 iframe 塞 raw 字节即可
-  const isMedia = isImage || isVideo || isAudio || isPdf;
+  const isMedia = isImage || isVideo || isAudio || isPdf || isOffice;
   // Truncated files can't be edited — saving would write back only the first
   // 256KB and silently destroy the tail.
   const editable = !isMedia && !preview.binary && !preview.truncated && !preview.loading && !preview.error;
@@ -842,7 +861,7 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
     copyNoticeTimer.current = setTimeout(() => setCopyNotice(null), 2500);
   }, []);
   const copyKind = copyButtonKind({
-    isImage, isVideo, isAudio, isPdf,
+    isImage, isVideo, isAudio, isPdf, isOffice,
     binary: preview.binary, loading: preview.loading, error: preview.error, editing,
   });
   const doCopy = useCallback(async () => {
@@ -914,10 +933,18 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
       </div>
     );
   }
-  const HeaderIcon = isVideo || isAudio ? Film : isImage ? ImageIcon : FileText;
+  const HeaderIcon = kind === 'xlsx'
+    ? FileSpreadsheet
+    : isAudio
+      ? Music
+      : isVideo
+        ? Film
+        : isImage
+          ? ImageIcon
+          : FileText;
 
   return (
-    <div className="flex-1 flex flex-col min-h-0">
+    <div className="flex-1 flex flex-col min-h-0 min-w-0 max-w-full overflow-hidden">
       {/* flex-wrap:面板拖窄时按钮整行下折,不再溢出右缘被裁(宽面板单行无变化)。 */}
       <div className="px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm/60 flex flex-wrap items-center gap-x-2 gap-y-1 shrink-0">
         <HeaderIcon size={11} className="text-ink-faint shrink-0" />
@@ -970,9 +997,9 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
                 title="编辑此文件"><Pencil size={10} /><span className="max-md:hidden">编辑</span></button>
             )}
             <button
-              onClick={() => openWithDefaultApp(preview.path)} aria-label="用系统默认应用打开"
+              onClick={() => openWithDefaultApp(preview.path)} aria-label="用默认App打开"
               className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-deep transition-colors shrink-0"
-              title="用系统默认应用打开"
+              title="用默认App打开"
             >
               <ExternalLink size={10} /><span className="max-md:hidden">用默认App打开</span>
             </button>
@@ -1010,7 +1037,7 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
           {copyNotice.kind === 'ok' ? <Check size={10} /> : <AlertCircle size={10} />}{copyNotice.text}
         </div>
       )}
-      <div className="flex-1 overflow-auto">
+      <div className={isOfficeMedia ? 'flex-1 min-h-0 min-w-0 max-w-full flex flex-col overflow-hidden' : 'flex-1 min-w-0 overflow-auto'}>
         {editing ? (
           <textarea
             value={value}
@@ -1032,14 +1059,23 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
               className="max-w-full max-h-[400px] object-contain rounded border border-canvas-deep"
             />
           </div>
-        ) : isVideo ? (
-          <div className="p-3 flex items-center justify-center">
-            <video src={rawUrl(preview.path)} controls className="max-w-full max-h-[400px] rounded border border-canvas-deep" />
-          </div>
-        ) : isAudio ? (
-          <div className="p-3">
-            <audio src={rawUrl(preview.path)} controls className="w-full" />
-          </div>
+        ) : isOfficeMedia ? (
+          <Suspense
+            fallback={(
+              <div className="flex-1 flex items-center justify-center gap-2 p-6 text-[12px] text-ink-soft font-body">
+                <Loader2 size={14} className="animate-spin" />
+                <span>正在加载预览模块…</span>
+              </div>
+            )}
+          >
+            <OfficeMediaPreview
+              key={preview.path}
+              path={preview.path}
+              name={preview.name}
+              kind={kind}
+              onOpenDefaultApp={() => openWithDefaultApp(preview.path)}
+            />
+          </Suspense>
         ) : isPdf ? (
           <iframe
             src={rawUrl(preview.path)}
