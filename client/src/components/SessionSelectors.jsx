@@ -103,6 +103,8 @@ export function AnchoredPopover({
   role = 'dialog', className = '', 'data-testid': testId, children,
 }) {
   const elRef = useRef(null);
+  const onPositionChangeRef = useRef(onPositionChange);
+  onPositionChangeRef.current = onPositionChange;
   const [pos, setPos] = useState(null);
   const [bump, setBump] = useState(0);
 
@@ -110,6 +112,10 @@ export function AnchoredPopover({
     elRef.current = node;
     if (popoverRef) popoverRef.current = node;
   }, [popoverRef]);
+
+  useLayoutEffect(() => {
+    if (open && recalcKey !== null) setBump((n) => n + 1);
+  }, [open, recalcKey]);
 
   useLayoutEffect(() => {
     if (!open) { setPos(null); return; }
@@ -187,8 +193,8 @@ export function AnchoredPopover({
         ? prev
         : nextPos
     ));
-    onPositionChange?.();
-  }, [open, drop, align, gapProp, clampSelector, topAlignRef, bump, recalcKey, onPositionChange]);
+    onPositionChangeRef.current?.();
+  }, [open, drop, align, gapProp, clampSelector, topAlignRef, bump]);
 
   // 内容尺寸变化(异步列表加载)→ 重新定位。
   useLayoutEffect(() => {
