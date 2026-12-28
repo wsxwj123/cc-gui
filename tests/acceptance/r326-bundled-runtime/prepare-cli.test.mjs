@@ -20,6 +20,7 @@ import {
   makeToolEntry,
   removeDirSafe,
   runPrepareCli,
+  runPrepareCliAsync,
   sha256Hex,
   snapshotTree,
   startFixtureHttpServer,
@@ -234,7 +235,7 @@ test('T03 [CLI·重定向校验] 拒绝HTTPS->HTTP降级、含凭据重定向、
           },
         }),
       );
-      const res = runPrepareCli(
+      const res = await runPrepareCliAsync(
         ['--lock-file', lockFile, '--cache-dir', cacheDir, '--out-dir', outDir],
         { env: { NODE_EXTRA_CA_CERTS: tls.caCert } },
       );
@@ -281,7 +282,7 @@ test('T04 [CLI·SHA-256防篡改] 差1字节立即删除残包且不破坏既有
       }),
     );
 
-    const res = runPrepareCli(
+    const res = await runPrepareCliAsync(
       ['--force', '--lock-file', lockFile, '--cache-dir', cacheDir, '--out-dir', outDir],
       { env: { NODE_EXTRA_CA_CERTS: tls.caCert } },
     );
@@ -291,7 +292,7 @@ test('T04 [CLI·SHA-256防篡改] 差1字节立即删除残包且不破坏既有
     assert.deepEqual(cacheLeftover, [], 'SHA-256 不匹配必须删除残缺下载文件');
 
     // 不得提供跳过 SHA-256 校验的绕过参数
-    const bypassRes = runPrepareCli(
+    const bypassRes = await runPrepareCliAsync(
       ['--skip-verify', '--lock-file', lockFile, '--cache-dir', cacheDir, '--out-dir', outDir],
       { env: { NODE_EXTRA_CA_CERTS: tls.caCert } },
     );
@@ -343,7 +344,7 @@ test('T05 [CLI·--mirror-first与体积上限] 镜像优先失败回退官方源
         },
       }),
     );
-    const resA = runPrepareCli(
+    const resA = await runPrepareCliAsync(
       ['--mirror-first', '--lock-file', lockA, '--cache-dir', cacheA, '--out-dir', outA],
       { env: { NODE_EXTRA_CA_CERTS: tls.caCert } },
     );
@@ -368,7 +369,7 @@ test('T05 [CLI·--mirror-first与体积上限] 镜像优先失败回退官方源
         },
       }),
     );
-    const resB = runPrepareCli(
+    const resB = await runPrepareCliAsync(
       ['--lock-file', lockB, '--cache-dir', cacheB, '--out-dir', outB],
       { env: { NODE_EXTRA_CA_CERTS: tls.caCert } },
     );
@@ -413,7 +414,7 @@ test('T06 [CLI·--offline] 零外网合法缓存可组装，缓存缺失/损坏/
         },
       }),
     );
-    const resOk = runPrepareCli(['--offline', '--lock-file', lockOk, '--cache-dir', cacheDir, '--out-dir', outDir]);
+    const resOk = await runPrepareCliAsync(['--offline', '--lock-file', lockOk, '--cache-dir', cacheDir, '--out-dir', outDir]);
     assert.equal(resOk.status, 0, `--offline 命中合法缓存应成功:\n${resOk.combined}`);
     assert.ok(fs.existsSync(path.join(outDir, good.relBin)), '应解压出必需入口文件');
     assert.ok(findManifestPath(outDir), '完整离线组装必须生成清单文件');
@@ -421,7 +422,7 @@ test('T06 [CLI·--offline] 零外网合法缓存可组装，缓存缺失/损坏/
     // 缺失缓存
     const emptyCache = path.join(tmp, 'cache-empty');
     const outMiss = path.join(tmp, 'out-miss');
-    const resMiss = runPrepareCli(['--offline', '--lock-file', lockOk, '--cache-dir', emptyCache, '--out-dir', outMiss]);
+    const resMiss = await runPrepareCliAsync(['--offline', '--lock-file', lockOk, '--cache-dir', emptyCache, '--out-dir', outMiss]);
     assertCliRejected(resMiss, /(offline|cache|missing|not found|离线|缓存|缺失)/i, 'offline 缓存缺失');
 
     // 缓存 SHA-256 不符
@@ -429,17 +430,17 @@ test('T06 [CLI·--offline] 零外网合法缓存可组装，缓存缺失/损坏/
     const corrupted = Buffer.from(good.archiveBuf);
     corrupted[0] ^= 0xff;
     seedOfflineCache(badCache, 'rg.tar.gz', corrupted);
-    const resBadHash = runPrepareCli(['--offline', '--lock-file', lockOk, '--cache-dir', badCache, '--out-dir', path.join(tmp, 'out-badhash')]);
+    const resBadHash = await runPrepareCliAsync(['--offline', '--lock-file', lockOk, '--cache-dir', badCache, '--out-dir', path.join(tmp, 'out-badhash')]);
     assertCliRejected(resBadHash, /(sha[- ]?256|checksum|hash|digest|mismatch|校验|哈希|摘要)/i, 'offline 缓存损坏');
 
     // 缓存目录为符号链
     const symCache = path.join(tmp, 'cache-sym');
     fs.symlinkSync(cacheDir, symCache, 'dir');
-    const resSym = runPrepareCli(['--offline', '--lock-file', lockOk, '--cache-dir', symCache, '--out-dir', path.join(tmp, 'out-sym')]);
+    const resSym = await runPrepareCliAsync(['--offline', '--lock-file', lockOk, '--cache-dir', symCache, '--out-dir', path.join(tmp, 'out-sym')]);
     assertCliRejected(resSym, /(symlink|link|escape|unsafe|符号链|链接|安全)/i, 'offline 缓存符号链');
 
     // 非法工具标识
-    const resBadTool = runPrepareCli(['--offline', '--only', '../evil', '--lock-file', lockOk, '--cache-dir', cacheDir, '--out-dir', path.join(tmp, 'out-badtool')]);
+    const resBadTool = await runPrepareCliAsync(['--offline', '--only', '../evil', '--lock-file', lockOk, '--cache-dir', cacheDir, '--out-dir', path.join(tmp, 'out-badtool')]);
     assertCliRejected(resBadTool, /(tool|invalid|unknown|illegal|工具|非法|未知)/i, 'offline 非法工具标识');
 
     assert.equal(netHits, 0, '--offline 绝不得发起任何网络请求');

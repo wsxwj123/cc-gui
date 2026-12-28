@@ -114,15 +114,19 @@ export function assertNotLoaderFailure(output, label = '') {
   );
 }
 
-export function runPrepareCli(args = [], { env = {}, cwd = WORKTREE, timeoutMs = 20_000 } = {}) {
-  assertPrepareCliExists();
+function buildPrepareCliEnv(env = {}) {
   const baseEnv = { ...process.env };
   for (const k of Object.keys(baseEnv)) {
     if (/^(http_proxy|https_proxy|all_proxy|no_proxy|node_use_env_proxy)$/i.test(k)) {
       delete baseEnv[k];
     }
   }
-  const mergedEnv = { ...baseEnv, ...env };
+  return { ...baseEnv, ...env };
+}
+
+export function runPrepareCli(args = [], { env = {}, cwd = WORKTREE, timeoutMs = 20_000 } = {}) {
+  assertPrepareCliExists();
+  const mergedEnv = buildPrepareCliEnv(env);
   const res = spawnSync(process.execPath, [PREPARE_CLI, ...args], {
     cwd,
     env: mergedEnv,
@@ -139,6 +143,84 @@ export function runPrepareCli(args = [], { env = {}, cwd = WORKTREE, timeoutMs =
     stderr: res.stderr || '',
     combined,
   };
+}
+
+/** 异步执行 prepare CLI，避免阻塞父进程事件循环导致同进程夹具服务器死锁 */
+export async function runPrepareCliAsync(args = [], { env = {}, cwd = WORKTREE, timeoutMs = 20_000 } = {}) {
+  assertPrepareCliExists();
+  const mergedEnv = buildPrepareCliEnv(env);
+  return new Promise((resolve) => {
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let settled = false;
+    let timedOut = false;
+    let spawnError = null;
+    let timer = null;
+    let forceCloseTimer = null;
+
+    const child = spawn(process.execPath, [PREPARE_CLI, ...args], {
+      cwd,
+      env: mergedEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: !IS_WIN,
+      windowsHide: true,
+    });
+
+    if (child.pid) activeChildren.add(child.pid);
+
+    const killGroup = (sig) => {
+      if (!child.pid) return;
+      if (!IS_WIN) {
+        try { process.kill(-child.pid, sig); } catch {}
+      }
+      try { child.kill(sig); } catch {}
+    };
+
+    const finish = (status, signal) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (forceCloseTimer) clearTimeout(forceCloseTimer);
+      if (child.pid) activeChildren.delete(child.pid);
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      resolve({
+        status: status ?? null,
+        signal: signal ?? null,
+        error: spawnError,
+        stdout,
+        stderr,
+        combined: `${stdout}\n${stderr}`,
+      });
+    };
+
+    child.stdout?.on('data', (chunk) => stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    child.stderr?.on('data', (chunk) => stderrChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+
+    child.once('error', (err) => {
+      spawnError = err;
+      finish(null, null);
+    });
+
+    child.once('close', (code, signal) => {
+      finish(code, signal || (timedOut ? 'SIGKILL' : null));
+    });
+
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        const err = new Error(`prepare CLI timed out after ${timeoutMs}ms`);
+        err.code = 'ETIMEDOUT';
+        spawnError = spawnError || err;
+        killGroup('SIGKILL');
+        forceCloseTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(null, 'SIGKILL');
+        }, 1_000);
+      }, timeoutMs);
+    }
+  });
 }
 
 /** 构造可执行的占位工具脚本（macOS 用 sh，避免依赖真实下载二进制） */
