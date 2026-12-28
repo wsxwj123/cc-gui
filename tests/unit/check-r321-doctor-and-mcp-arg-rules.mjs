@@ -15,6 +15,7 @@ import {
   isStrictAbsolutePath,
   isStrictlyInsideDir,
   maskHomePath,
+  maskHomeInMessage,
   stripWin32Prefix,
   findEnvKeyEntries,
   resolveEffectiveConfigDir,
@@ -490,12 +491,76 @@ await check('R1 重要-3 (B6 TOCTOU)：resolveSafeSubdir 非软链逃逸复核�
       fs.symlinkSync(realSkills, path.join(anchor, 'skills'), 'dir');
 
       const broken = await scanBrokenConfigs({ env: {}, home: homeDir });
-      assert.ok(broken.agents.some((a) => a.reasonCode === 'MISSING_FRONTMATTER' && a.displayPath.endsWith('agents/bad-in-link.md') || a.displayPath.endsWith('agents\\bad-in-link.md')));
+      assert.ok(broken.agents.some((a) => a.reasonCode === 'MISSING_FRONTMATTER' && (a.displayPath.endsWith('agents/bad-in-link.md') || a.displayPath.endsWith('agents\\bad-in-link.md'))));
       assert.ok(broken.skills.some((s) => s.reasonCode === 'MISSING_SKILL_MD' && (s.displayPath.endsWith('skills/s1') || s.displayPath.endsWith('skills\\s1'))));
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   }
+});
+
+// ── 7. R2 审计修复专项测试：多行流式 O(N)、超长凭据无泄露与不跨行吞标题、Win UNC/路径脱敏 ──
+
+await check('R2 重要-1 (A3 多行流式 O(N))：250 KB（~125,000 行）多行流式集合 frontmatter 在 <300ms 内完成', () => {
+  const manyLines = ['---', 'name: flow-agent', 'description: valid', 'tags: ['];
+  for (let i = 0; i < 125_000; i += 1) manyLines.push('1,');
+  manyLines.push('2]', '---', 'body');
+  const text = manyLines.join('\n');
+  assert.ok(Buffer.byteLength(text, 'utf8') >= 250_000);
+  const t0 = performance.now();
+  const res = validateMarkdownFrontmatter(text, { kind: 'agent' });
+  const dt = performance.now() - t0;
+  assert.equal(res.ok, true);
+  assert.ok(dt < 300, `250 KB 多行流式集合解析应 <300ms，实际=${dt.toFixed(1)}ms`);
+});
+
+await check('R2 重要-3 (B9 凭据脱敏)：3000 字符 Bearer/sk-* 零尾部泄露、不跨行吞 Diagnostics 节标题、覆盖 gho_*/ASIA*', () => {
+  const longBearerTail = 'TAIL_NEVER_LEAK_3000_BEARER';
+  const longBearer = `${'A'.repeat(3000)}${longBearerTail}`;
+  const longSkTail = 'TAIL_NEVER_LEAK_3000_SK';
+  const longSk = `sk-${'B'.repeat(3000)}${longSkTail}`;
+  const sample = [
+    'Auth mode: Basic',
+    'Diagnostics',
+    ' └ Currently running: npm-global (2.1.358)',
+    '',
+    'Connectivity',
+    ' └ API (127.0.0.1): answered HTTP 200 in 1 ms',
+    '',
+    'Warnings',
+    ` └ Authorization: Bearer ${longBearer}`,
+    ` └ token=${longSk}`,
+    ' └ gho_1234567890abcdef123456 ASIAIOSFODNN7EXAMPLE',
+    ' └ x-api-key:',
+    'Diagnostics',
+  ].join('\n');
+
+  const parsed = parseDoctorOutput(sample);
+  assert.equal(parsed.hasValidReport, true, 'Basic 换行后的 Diagnostics 节标题绝不可被跨行误吞');
+  assert.equal(parsed.summary.running, 'npm-global (2.1.358)');
+  assert.equal(parsed.rawOutput.includes(longBearerTail), false, '3000 字符超长 Bearer 尾部不得泄露');
+  assert.equal(parsed.rawOutput.includes(longSkTail), false, '3000 字符超长 sk-* 尾部不得泄露');
+  assert.equal(parsed.rawOutput.includes('1234567890abcdef123456'), false, 'gho_* 令牌须脱敏');
+  assert.equal(parsed.rawOutput.includes('ASIAIOSFODNN7EXAMPLE'), false, 'ASIA* AWS STS 凭据须脱敏');
+  assert.ok(parsed.rawOutput.includes('Auth mode: Basic\nDiagnostics'), 'Basic 行尾换行后 Diagnostics 必须完整保留');
+  assert.ok(parsed.rawOutput.includes('x-api-key:\nDiagnostics'), 'x-api-key 空值换行后 Diagnostics 必须完整保留');
+});
+
+await check('R2 小建议-4：Windows UNC 共享名收口与 maskHomeInMessage win32 正反斜杠脱敏', () => {
+  assert.equal(isStrictAbsolutePath('\\\\host\\ . ', 'win32'), false);
+  assert.equal(isStrictAbsolutePath('\\\\host\\ .. ', 'win32'), false);
+  assert.equal(isStrictAbsolutePath('\\\\host\\ share', 'win32'), false);
+  assert.equal(isStrictAbsolutePath('\\\\host\\share ', 'win32'), false);
+  assert.equal(isStrictAbsolutePath('\\\\host\\share\\sub', 'win32'), true);
+
+  assert.equal(
+    maskHomeInMessage('spawn EACCES C:/Users/Alice/bin/claude and C:\\Users\\Alice\\cfg', 'C:\\Users\\Alice', 'win32'),
+    'spawn EACCES ~/bin/claude and ~\\cfg',
+  );
+  assert.equal(
+    maskHomeInMessage('spawn EACCES c:/users/alice/bin/claude', 'C:\\Users\\Alice\\', 'win32'),
+    'spawn EACCES ~/bin/claude',
+  );
 });
 
 console.log(failed ? `\ncheck-r321-doctor-and-mcp-arg-rules: ${failed} 项失败` : '\ncheck-r321-doctor-and-mcp-arg-rules: 全部通过');

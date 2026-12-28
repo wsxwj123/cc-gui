@@ -1129,7 +1129,8 @@ router.put('/settings/permissions', async (req, res) => {
     if (err?.status === 409 && (err?.code === 'CONFIG_CORRUPT' || err?.code === 'CONFIG_UNREADABLE')) {
       return res.status(409).json({ code: err.code, error: err.message });
     }
-    return res.status(err?.status || 500).json({ ...(err?.code ? { code: err.code } : {}), error: err?.message || '写入权限配置失败' });
+    console.warn('[settings] PUT /settings/permissions error:', err?.code || err?.name || 'Error');
+    return res.status(500).json({ code: 'SETTINGS_WRITE_ERROR', error: '保存权限规则失败' });
   }
 });
 

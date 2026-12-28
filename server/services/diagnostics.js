@@ -124,7 +124,8 @@ export function isStrictAbsolutePath(p, platform = process.platform) {
       if (parts.length < 2) return false;
       const [host, share] = parts;
       if (!host || /\s/.test(host) || host === '.' || host === '..') return false;
-      if (typeof share !== 'string' || share.trim() === '' || share === '.' || share === '..') return false;
+      const shareTrim = typeof share === 'string' ? share.trim() : '';
+      if (!shareTrim || shareTrim === '.' || shareTrim === '..' || share !== shareTrim) return false;
       return true;
     }
     return false;
@@ -587,7 +588,7 @@ export function validateMarkdownFrontmatter(text, { kind = 'agent' } = {}) {
   let currentTopKey = null;
   let blockKey = null;
   let blockLines = [];
-  const flowState = { depth: 0, quote: null, key: null };
+  const flowState = { depth: 0, quote: null, key: null, lines: [] };
 
   const flushBlock = () => {
     if (blockKey !== null) {
@@ -606,10 +607,15 @@ export function validateMarkdownFrontmatter(text, { kind = 'agent' } = {}) {
         return { ok: false, reasonCode: 'INVALID_FRONTMATTER_YAML', severity: 'error', reason: 'frontmatter 流式集合括号不匹配' };
       }
       if (flowState.key) {
-        const prev = topFields.get(flowState.key) || '';
-        topFields.set(flowState.key, `${prev}\n${trimmed}`.trim());
+        flowState.lines.push(trimmed);
       }
-      if (flowState.depth === 0) flowState.key = null;
+      if (flowState.depth === 0) {
+        if (flowState.key) {
+          topFields.set(flowState.key, flowState.lines.join('\n').trim());
+        }
+        flowState.key = null;
+        flowState.lines = [];
+      }
       continue;
     }
 
@@ -669,15 +675,21 @@ export function validateMarkdownFrontmatter(text, { kind = 'agent' } = {}) {
       continue;
     }
 
-    // 流式数组/对象
+    // 流式数组/对象（多行采用数组收集、闭合时单次 join，严格 O(N) 避免 O(N^2) 字符串拷贝）
     if (valTrim[0] === '[' || valTrim[0] === '{') {
       flowState.depth = 0;
       flowState.quote = null;
+      flowState.key = null;
+      flowState.lines = [];
       if (!scanFlowCollectionLine(valTrim, flowState)) {
         return { ok: false, reasonCode: 'INVALID_FRONTMATTER_YAML', severity: 'error', reason: `frontmatter 字段 ${key} 流式集合格式错误` };
       }
-      topFields.set(key, valTrim);
-      if (flowState.depth > 0) flowState.key = key;
+      if (flowState.depth > 0) {
+        flowState.key = key;
+        flowState.lines = [valTrim];
+      } else {
+        topFields.set(key, valTrim);
+      }
       continue;
     }
 
@@ -1355,6 +1367,14 @@ export async function scanBrokenConfigs({
             reason: '项目 .claude 目录无法解析真实路径',
           }, { home, platform }));
         }
+        if (projAnchor && !isStrictlyInsideDir(realCwd, projAnchor, { platform })) {
+          out.hooks.push(makeBrokenItem('project', dotClaude, {
+            reasonCode: 'SYMLINK_OUTSIDE_ROOT',
+            severity: 'error',
+            reason: '项目 .claude 目录真实路径越出工作区，出于安全策略已跳过',
+          }, { home, platform }));
+          projAnchor = null;
+        }
       }
 
       if (projAnchor) {
@@ -1448,23 +1468,23 @@ export function sanitizeDoctorText(text) {
     .replace(/\r/g, '\n')
     .replace(NON_NEWLINE_CTRL_RE, '');
 
-  // URL 内嵌 user:pass@
-  s = s.replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)[^\s:/?#@]{1,256}:[^\s/?#@]{1,256}@/gi, '$1***@');
-  // URL 查询敏感参数
+  // URL 内嵌 user:pass@（单字符类，不跨空白/换行、无截断上界泄露）
+  s = s.replace(/([a-z][a-z0-9+.-]{0,31}:\/\/)[^\s:/?#@]+:[^\s/?#@]+@/gi, '$1***@');
+  // URL 查询敏感参数（不跨行、无截断上界）
   s = s.replace(/([?&](?:api[_-]?key|access[_-]?token|key|token|secret)=)[^&\s"'<>]+/gi, '$1***');
-  // 常见令牌前缀（sk-* / ghp_* / github_pat_* / AIza* / AKIA*）
-  s = s.replace(/\bsk-[A-Za-z0-9_-]{8,2048}/g, 'sk-***');
-  s = s.replace(/\bghp_[A-Za-z0-9]{12,256}/g, 'ghp_***');
-  s = s.replace(/\bgithub_pat_[A-Za-z0-9_]{12,512}/g, 'github_pat_***');
-  s = s.replace(/\bAIza[A-Za-z0-9_-]{16,256}/g, 'AIza***');
-  s = s.replace(/\bAKIA[0-9A-Z]{16}\b/g, 'AKIA***');
-  // Authorization Bearer / Basic（大小写不敏感）
-  s = s.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,2048}/gi, '$1 ***');
-  // x-api-key（明文与 JSON 引号形式）
-  s = s.replace(/(["']?x-api-key["']?\s*[:=]\s*["']?)[^\s"',;}\]]+/gi, '$1***');
-  // 常见凭据环境变量赋值与 JSON 键值形式
+  // 常见令牌前缀（sk-* / ghp_* / gho_* / ghu_* / ghs_* / ghr_* / github_pat_* / AIza* / AKIA* / ASIA*，无上界截断泄露）
+  s = s.replace(/\bsk-[A-Za-z0-9_-]{8,}/g, 'sk-***');
+  s = s.replace(/\b(gh[pousr])_[A-Za-z0-9]{12,}/g, '$1_***');
+  s = s.replace(/\bgithub_pat_[A-Za-z0-9_]{12,}/g, 'github_pat_***');
+  s = s.replace(/\bAIza[A-Za-z0-9_-]{16,}/g, 'AIza***');
+  s = s.replace(/\b(AKIA|ASIA)[0-9A-Z]{16}\b/g, '$1***');
+  // Authorization Bearer / Basic（仅水平空白，严禁跨行吞节标题；无长度上界防止长 JWT 尾部泄露）
+  s = s.replace(/\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{4,}/gi, '$1 ***');
+  // x-api-key（明文与 JSON 引号形式，仅水平空白，禁止跨行）
+  s = s.replace(/(["']?x-api-key["']?[ \t]*[:=][ \t]*["']?)[^\s"',;}\]]+/gi, '$1***');
+  // 常见凭据环境变量赋值与 JSON 键值形式（仅水平空白，禁止跨行）
   s = s.replace(
-    new RegExp(`(["']?(?:${CREDENTIAL_ENV_NAMES})["']?\\s*[:=]\\s*["']?)[^\\s"',;}\\]]+`, 'gi'),
+    new RegExp(`(["']?(?:${CREDENTIAL_ENV_NAMES})["']?[ \\t]*[:=][ \\t]*["']?)[^\\s"',;}\\]]+`, 'gi'),
     '$1***',
   );
   return s;
@@ -1687,11 +1707,18 @@ export function prepareDoctorChildEnv({
   return { childEnv, configDirSanitized };
 }
 
-function maskHomeInMessage(msg, home, platform) {
+export function maskHomeInMessage(msg, home, platform = process.platform) {
   if (typeof msg !== 'string' || !msg) return '';
   if (typeof home !== 'string' || !home) return msg;
-  const escapedHome = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(escapedHome, platform === 'win32' ? 'gi' : 'g');
+  const cleanHome = platform === 'win32'
+    ? stripWin32Prefix(home).replace(/[/\\]+$/, '')
+    : (home.length > 1 ? home.replace(/\/+$/, '') : home);
+  if (!cleanHome) return msg;
+  let pattern = cleanHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (platform === 'win32') {
+    pattern = pattern.replace(/(?:\\\\|\/)+/g, '[\\\\/]');
+  }
+  const re = new RegExp(pattern, platform === 'win32' ? 'gi' : 'g');
   return msg.replace(re, '~');
 }
 

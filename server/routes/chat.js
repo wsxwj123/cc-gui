@@ -2645,8 +2645,9 @@ export function makeCanUseTool(slot) {
   // suggestions=CLI 生成的"始终允许"规则建议(整组返回即官方 always-allow 语义);
   // decisionReason/toolUseID 透传给前端展示/去重。
   return async (toolName, input, opts = {}) => {
-    // r317:系统受控代发回合主线程第二道硬性工具白名单守卫(!opts?.agentID);与 PreToolUse 共享 allowedToolUseId 幂等放行。
-    // 独立 try/catch 保障任意异常一律 fail-closed 拒绝。
+    // r317 / r321 设计豁免边界：系统代发受控回合（subagent-followup / workflow-resume，由 slot.internalGuard 严格限定于白名单内部工具且非子代理调用 !opts?.agentID），
+    // 不执行用户任意外部工具，先于常规 canUseTool / permissions.ask 分流独立做 fail-closed 白名单裁决。
+    // 与 PreToolUse 共享 allowedToolUseId 幂等放行；独立 try/catch 保障任意异常一律 fail-closed 拒绝。
     if (slot?.internalGuard && !opts?.agentID) {
       let guardVerdict;
       try {
