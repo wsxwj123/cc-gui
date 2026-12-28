@@ -174,11 +174,6 @@ function sendJsonRpc(msg) {
 
 async function handleRequest(msg) {
   const { id, method, params } = msg || {};
-  if (method === 'ccgui/handshake' && typeof params?.token === 'string') {
-    MB_TOKEN = params.token;
-    if (id !== undefined) sendJsonRpc({ jsonrpc: '2.0', id, result: { ok: true } });
-    return;
-  }
   if (method === 'initialize') {
     sendJsonRpc({
       jsonrpc: '2.0',

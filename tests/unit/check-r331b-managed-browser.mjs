@@ -23,7 +23,10 @@ import {
   verifyMacCodesignOutput,
 } from '../../server/services/managed-browser-detect.js';
 import {
+  cancelRuntimeDownload,
   extractSafeZip,
+  getLockedPlatformEntry,
+  getRuntimeProgressSnapshot,
   loadRuntimeLock,
   startRuntimeDownload,
   validateZipEntryName,
@@ -31,8 +34,13 @@ import {
   updateCrc32,
 } from '../../server/services/managed-browser-downloader.js';
 import {
+  buildAnnotationOverlaySyncExpression,
   buildMacFocusJxaScript,
+  buildSelectionCaptureExpression,
+  isWinProcessCreatedAfterSpawn,
   issueManagedBrowserMcpToken,
+  parseLinuxProcNetTcp,
+  resolveSubresourceCacheKey,
   revokeManagedBrowserMcpToken,
   verifyManagedBrowserMcpToken,
 } from '../../server/services/managed-browser-controller.js';
@@ -302,10 +310,10 @@ await check('8. 下载器并发抢占 TOCTOU 锁、macOS JXA stdout 聚焦格式
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 
-  // macOS JXA 绝不使用写 stderr 的 console.log，改由末行表达式返回 stdout
+  // macOS JXA 绝不使用写 stderr 的 console.log，改由末行表达式返回 stdout 并含短轮询与在屏窗口判定
   const jxa = buildMacFocusJxaScript();
   assert.equal(jxa.includes('console.log'), false, 'JXA 脚本不得使用 console.log');
-  assert.ok(jxa.includes('OTHER_SPACE') && jxa.includes('return "OK"'));
+  assert.ok(jxa.includes('OTHER_SPACE') && jxa.includes('return "OK"') && jxa.includes('CGWindowListCopyWindowInfo') && jxa.includes('frontmostApplication'));
 
   // 源码守卫：SQLite 只读 PRAGMA + 前端移除裸 textarea 兜底 + 保留 pendingCapture 划选正文 + 隔离世界无固定 DOM ID
   const importSrc = fs.readFileSync(path.resolve('server/services/managed-browser-import.js'), 'utf8');
@@ -315,6 +323,100 @@ await check('8. 下载器并发抢占 TOCTOU 锁、macOS JXA stdout 聚焦格式
   const panelSrc = fs.readFileSync(path.resolve('client/src/components/WorkBrowserPanel.jsx'), 'utf8');
   assert.equal(panelSrc.includes('[data-cgui="home-input"], textarea'), false, 'dispatchComposerFillVerified 不得包含裸 textarea 兜底');
   assert.ok(panelSrc.includes('pendingCapture?.snippet'), 'submitSidebarComment 必须保留采集到的真实划选正文');
+  const mcpSrc = fs.readFileSync(path.resolve('server/services/managed-browser-mcp.js'), 'utf8');
+  assert.equal(mcpSrc.includes('ccgui/handshake'), false, '应移除未使用的 ccgui/handshake 死分支');
+});
+
+await check('9. R3 安全收口：全链路敏感子树脱敏（>64元素/select/autocomplete）、子资源语法先验与短 TTL、Win CreationDate Fail-Closed、Linux tcp6、锁 size 与划选防覆写', async () => {
+  // 9a) 后端二次兜底脱敏支持 controlSensitive / controlAutocomplete / dataTestId
+  const formatted = formatAnnotationsPrompt({
+    items: [
+      {
+        kind: 'element',
+        title: 't',
+        url: 'https://example.com/',
+        selector: 'div#box',
+        snippet: 'SHOULD_NOT_LEAK_AC',
+        controlAutocomplete: 'one-time-code',
+        comment: 'check',
+      },
+      {
+        kind: 'selection',
+        title: 't',
+        url: 'https://example.com/',
+        snippet: 'SHOULD_NOT_LEAK_FLAG',
+        controlSensitive: true,
+        comment: 'check2',
+      },
+    ],
+  });
+  assert.equal(formatted.promptText.includes('SHOULD_NOT_LEAK_AC'), false);
+  assert.equal(formatted.promptText.includes('SHOULD_NOT_LEAK_FLAG'), false);
+
+  // 9b) 隔离世界敏感检测无 64 元素截断、支持 TreeWalker 上限 Fail-Closed、划选锁定防 onMove 覆写、弹窗阻断冒泡、focusin 与 CSS.escape
+  const overlayExpr = buildAnnotationOverlaySyncExpression('bind_x', 'state_x', true, []);
+  assert.equal(overlayExpr.includes('i < 64'), false, 'isSensitiveTree 不得截断于 64 个元素');
+  assert.ok(overlayExpr.includes('createTreeWalker') && overlayExpr.includes('MAX_SENS_WALK_NODES'));
+  assert.ok(overlayExpr.includes('isSelectionSensitive(selObj)'), 'onSelCheck 必须使用完整跨节点区间敏感检测');
+  assert.ok(overlayExpr.includes('lockedSelection'), '必须锁定划选态防止 onMove 覆写');
+  assert.ok(overlayExpr.includes('stopBubbleAll'), '弹窗必须阻断所有 composed 事件冒泡');
+  assert.ok(overlayExpr.includes('focusin'), '标注态必须监听 focusin 浮出 +');
+  assert.ok(overlayExpr.includes('escapeCssIdent(el.id)'), '必须统一使用 CSS.escape 转义 id');
+  const selExpr = buildSelectionCaptureExpression();
+  assert.ok(selExpr.includes('isSelectionSensitive(selObj)'));
+  const ctrlSrc = fs.readFileSync(path.resolve('server/services/managed-browser-controller.js'), 'utf8');
+  assert.equal(ctrlSrc.includes('document.body.innerText'), false, 'mcpSnapshot 严禁直读 document.body.innerText');
+  const ttlMatch = ctrlSrc.match(/SUBRESOURCE_DNS_CACHE_TTL_MS\s*=\s*([0-9_]+)/);
+  assert.ok(ttlMatch && Number(ttlMatch[1].replace(/_/g, '')) <= 2000, '子资源缓存 TTL 必须 <= 2000ms');
+
+  // 9c) 子资源缓存键先验语法：含 @ 凭据 / 端口 0 / 非法协议直接拒且不产生缓存键
+  for (const bad of ['https://u:p@example.com/a.js', 'http://127.0.0.1:0/x', 'file:///etc/passwd']) {
+    const r = resolveSubresourceCacheKey(bad);
+    assert.equal(r.ok, false, bad);
+    assert.equal(r.cacheKey, null, bad);
+  }
+  const okSub = resolveSubresourceCacheKey('wss://example.com:8443/ws');
+  assert.equal(okSub.ok, true);
+  assert.equal(okSub.cacheKey, 'wss://example.com:8443');
+
+  // 9d) Windows CreationDate 缺失 Fail-Closed
+  const now = Date.now();
+  assert.equal(isWinProcessCreatedAfterSpawn(0, now), false, 'CreationDate 缺失 (0) 必须 Fail-Closed');
+  assert.equal(isWinProcessCreatedAfterSpawn(now - 60_000, now), false, '早于启动前的复用 PID 必须拒绝');
+  assert.equal(isWinProcessCreatedAfterSpawn(now + 200, now), true);
+
+  // 9e) Linux /proc/net/tcp 与 /proc/net/tcp6 解析
+  const tcp4Ok = '  sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n'
+    + '   0: 0100007F:2382 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 99881 1\n';
+  const r4 = parseLinuxProcNetTcp(tcp4Ok, 0x2382, false);
+  assert.equal(r4.sawNonLoopback, false);
+  assert.equal(r4.inodes.has('99881'), true);
+
+  const tcp6Loopback = '  sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n'
+    + '   0: 00000000000000000000000001000000:2382 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 77665 1\n';
+  const r6Ok = parseLinuxProcNetTcp(tcp6Loopback, 0x2382, true);
+  assert.equal(r6Ok.sawNonLoopback, false);
+  assert.equal(r6Ok.inodes.has('77665'), true);
+
+  const tcp6Wildcard = '  sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n'
+    + '   0: 00000000000000000000000000000000:2382 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 77666 1\n';
+  const r6Bad = parseLinuxProcNetTcp(tcp6Wildcard, 0x2382, true);
+  assert.equal(r6Bad.sawNonLoopback, true, 'IPv6 :: 非回环监听必须拒绝');
+
+  // 9f) 锁文件 size 透出校验 + 启动锁窗口并发 cancel 不残留 cancelling 卡死态
+  const locked = getLockedPlatformEntry();
+  assert.ok(Number.isInteger(locked?.size) && locked.size > 100_000_000, 'getLockedPlatformEntry 须透出精确字节 size');
+
+  const tmpHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r331b-cancelwin-')));
+  try {
+    const p = startRuntimeDownload({ source: 'auto', homeOverride: tmpHome }).catch(() => {});
+    const c = cancelRuntimeDownload();
+    assert.equal(c.state, 'idle', '启动前置校验窗口内取消不得卡在 cancelling 态');
+    await p;
+    assert.equal(getRuntimeProgressSnapshot().state, 'idle', '启动窗口取消收尾后进度状态须保持 idle');
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });
 
 console.log(`\ncheck-r331b-managed-browser: ${pass} passed, ${fail} failed`);

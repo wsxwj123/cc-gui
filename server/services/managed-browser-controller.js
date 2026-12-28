@@ -82,8 +82,20 @@ const FETCH_PATTERNS = [
   { urlPattern: 'ws://*', requestStage: 'Request' },
   { urlPattern: 'wss://*', requestStage: 'Request' },
 ];
-const SUBRESOURCE_DNS_CACHE_TTL_MS = 10_000;
+const SUBRESOURCE_DNS_CACHE_TTL_MS = 1_500;
 const SUBRESOURCE_DNS_CACHE_MAX = 256;
+
+export function resolveSubresourceCacheKey(reqUrl) {
+  const syntax = validateUrlSyntax(reqUrl, { allowAboutBlank: false, allowWs: true });
+  if (!syntax.ok || !syntax.url) {
+    return { ok: false, verdict: syntax, cacheKey: null };
+  }
+  return {
+    ok: true,
+    verdict: null,
+    cacheKey: `${syntax.url.protocol}//${syntax.hostname}:${syntax.port}`,
+  };
+}
 
 // ── 全局单实例运行态与设置 ────────────────────────────────────────────────────
 
@@ -293,26 +305,55 @@ function readDevToolsPortFileNoFollow(profileDir, spawnStartMs) {
   }
 }
 
-/** 解析 Linux /proc/net/tcp 与 /proc/<pid>/fd + status 校验回环监听端口与当前用户 UID/进程树归属。 */
+/** 解析 Linux /proc/net/tcp 或 /proc/net/tcp6 监听记录，严格仅放行回环地址（IPv4 127.0.0.1 / IPv6 ::1 或 ::ffff:127.0.0.1）。 */
+export function parseLinuxProcNetTcp(content, port, isIpv6 = false) {
+  const hexPort = port.toString(16).toUpperCase().padStart(4, '0');
+  const lines = String(content || '').split(/\r?\n/).slice(1);
+  const inodes = new Set();
+  let sawNonLoopback = false;
+  const allowedV6Loopbacks = new Set([
+    '00000000000000000000000001000000', // ::1
+    '0000000000000000FFFF00000100007F', // ::ffff:127.0.0.1
+  ]);
+  for (const line of lines) {
+    const cols = line.trim().split(/\s+/);
+    if (cols.length < 10) continue;
+    const [localHexIpRaw, localHexPortRaw] = String(cols[1] || '').split(':');
+    const localHexIp = String(localHexIpRaw || '').toUpperCase();
+    const localHexPort = String(localHexPortRaw || '').toUpperCase();
+    const state = String(cols[3] || '').toUpperCase();
+    if (localHexPort !== hexPort || state !== '0A') continue; // 0A = TCP_LISTEN
+    const isLoopback = isIpv6 ? allowedV6Loopbacks.has(localHexIp) : localHexIp === '0100007F';
+    if (!isLoopback) {
+      sawNonLoopback = true;
+      break;
+    }
+    if (cols[9] && /^\d+$/.test(cols[9])) inodes.add(cols[9]);
+  }
+  return { inodes, sawNonLoopback };
+}
+
+export function isWinProcessCreatedAfterSpawn(createdMs, spawnStartMs) {
+  if (!Number.isFinite(spawnStartMs) || spawnStartMs <= 0) return true;
+  // 缺失有效 CreationDate 时严格 Fail-Closed，杜绝 PID 复用绕过
+  if (!Number.isFinite(createdMs) || createdMs <= 0) return false;
+  return createdMs >= spawnStartMs - 10_000;
+}
+
+/** 解析 Linux /proc/net/tcp + /proc/net/tcp6 与 /proc/<pid>/fd + status 校验回环监听端口与当前用户 UID/进程树归属。 */
 function verifyLinuxPortOwnership(port, rootPid) {
   try {
-    const hexPort = port.toString(16).toUpperCase().padStart(4, '0');
-    const tcpLines = fs.readFileSync('/proc/net/tcp', 'utf8').split(/\r?\n/).slice(1);
-    const listenInodes = new Set();
-    let sawNonLoopback = false;
-    for (const line of tcpLines) {
-      const cols = line.trim().split(/\s+/);
-      if (cols.length < 10) continue;
-      const [localHexIp, localHexPort] = String(cols[1] || '').split(':');
-      const state = cols[3];
-      if (localHexPort !== hexPort || state !== '0A') continue; // 0A = TCP_LISTEN
-      if (localHexIp !== '0100007F') {
-        sawNonLoopback = true;
-        break;
-      }
-      if (cols[9] && /^\d+$/.test(cols[9])) listenInodes.add(cols[9]);
+    const v4 = parseLinuxProcNetTcp(fs.readFileSync('/proc/net/tcp', 'utf8'), port, false);
+    if (v4.sawNonLoopback) return false;
+    const listenInodes = new Set(v4.inodes);
+    try {
+      const v6 = parseLinuxProcNetTcp(fs.readFileSync('/proc/net/tcp6', 'utf8'), port, true);
+      if (v6.sawNonLoopback) return false;
+      for (const ino of v6.inodes) listenInodes.add(ino);
+    } catch (e) {
+      if (e?.code !== 'ENOENT') return false;
     }
-    if (sawNonLoopback || listenInodes.size === 0) return false;
+    if (listenInodes.size === 0) return false;
 
     const expectedUid = typeof process.getuid === 'function' ? process.getuid() : null;
     const ppidCache = new Map();
@@ -484,8 +525,8 @@ async function verifyListeningPortOwnership(port, rootPid, spawnStartMs = 0) {
         const ownPid = Number(c.OwningProcess);
         const ownerMeta = ownerMap.get(ownPid);
         if (!ownerMeta || ownerMeta.sid !== curSid) return false;
-        // 核验 CreationDate 防 PID 复用（允许系统时钟 10 秒抖动）
-        if (spawnStartMs > 0 && ownerMeta.createdMs > 0 && ownerMeta.createdMs < spawnStartMs - 10_000) {
+        // 核验 CreationDate 防 PID 复用（缺失创建时间直接 Fail-Closed）
+        if (!isWinProcessCreatedAfterSpawn(ownerMeta.createdMs, spawnStartMs)) {
           return false;
         }
         let curPid = ownPid;
@@ -588,6 +629,12 @@ async function terminateChildProcessTree(child) {
 const SENSITIVE_PAGE_HELPER_JS = `
   const SENS_KW_RE = /(?:password|passwd|pwd|secret|token|apikey|api_key|api-key|otp|cvv|cvc|pin|auth|credential|cookie|session|密码|口令|验证码|密钥|令牌)/i;
   const SENS_AC_RE = /(?:current-password|new-password|one-time-code|cc-[a-z-]+)/i;
+  const MAX_SENS_WALK_NODES = 2000;
+  const escapeCssIdent = (raw) => {
+    const s = String(raw || '');
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(s);
+    return s.replace(/[^A-Za-z0-9_-]/g, '\\\\$&');
+  };
   const isSensitiveNode = (node) => {
     const el = node && node.nodeType === 1 ? node : (node && node.parentElement ? node.parentElement : null);
     if (!el) return false;
@@ -597,54 +644,89 @@ const SENSITIVE_PAGE_HELPER_JS = `
     const ac = (el.getAttribute && (el.getAttribute('autocomplete') || '')).toLowerCase();
     if (SENS_AC_RE.test(ac)) return true;
     const bag = [
-      el.id, el.getAttribute && el.getAttribute('name'),
+      el.id,
+      el.getAttribute && el.getAttribute('name'),
       el.getAttribute && el.getAttribute('aria-label'),
       el.getAttribute && el.getAttribute('placeholder'),
+      el.getAttribute && el.getAttribute('data-testid'),
     ].filter(Boolean).join(' ');
     return SENS_KW_RE.test(bag);
   };
   const isSensitiveTree = (el) => {
     if (!el) return false;
     let cur = el.nodeType === 1 ? el : el.parentElement;
-    for (let depth = 0; cur && depth < 6; depth += 1) {
+    for (let depth = 0; cur && depth < 10; depth += 1) {
       if (isSensitiveNode(cur)) return true;
       cur = cur.parentElement;
     }
     const root = el.nodeType === 1 ? el : el.parentElement;
-    if (root && root.querySelectorAll) {
-      const descendants = root.querySelectorAll('input,textarea,select');
-      for (let i = 0; i < descendants.length && i < 64; i += 1) {
-        if (isSensitiveNode(descendants[i])) return true;
+    if (root && typeof document !== 'undefined' && document.createTreeWalker) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      let visited = 0;
+      let n = walker.nextNode();
+      while (n) {
+        visited += 1;
+        if (visited > MAX_SENS_WALK_NODES) return true; // 超出线性上限 Fail-Closed 视作敏感
+        if (isSensitiveNode(n)) return true;
+        n = walker.nextNode();
       }
     }
     return false;
   };
+  const isSelectionSensitive = (selObj) => {
+    if (!selObj) return false;
+    if (isSensitiveTree(selObj.anchorNode) || isSensitiveTree(selObj.focusNode)) return true;
+    if (selObj.rangeCount > 0) {
+      try {
+        const range = selObj.getRangeAt(0);
+        if (isSensitiveTree(range.commonAncestorContainer)) return true;
+        const frag = range.cloneContents();
+        if (frag && typeof document !== 'undefined' && document.createTreeWalker) {
+          const walker = document.createTreeWalker(frag, NodeFilter.SHOW_ELEMENT);
+          let visited = 0;
+          let n = walker.nextNode();
+          while (n) {
+            visited += 1;
+            if (visited > MAX_SENS_WALK_NODES) return true;
+            if (isSensitiveNode(n)) return true;
+            n = walker.nextNode();
+          }
+        }
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  };
+  const extractSafeControlMeta = (el, isSens) => {
+    const out = { controlSensitive: Boolean(isSens) };
+    if (!el || el.nodeType !== 1) return out;
+    const tag = String(el.tagName || '').toLowerCase().slice(0, 32);
+    const type = String((el.getAttribute && el.getAttribute('type')) || '').toLowerCase().slice(0, 32);
+    const ac = String((el.getAttribute && el.getAttribute('autocomplete')) || '').toLowerCase().slice(0, 64);
+    const name = String((el.getAttribute && el.getAttribute('name')) || '').slice(0, 64);
+    const aria = String((el.getAttribute && el.getAttribute('aria-label')) || '').slice(0, 100);
+    if (tag) out.controlTag = tag;
+    if (type) out.controlType = type;
+    if (ac) out.controlAutocomplete = ac;
+    if (name) out.controlName = name;
+    if (aria) out.controlAriaLabel = aria;
+    return out;
+  };
 `;
 
-function buildSelectionCaptureExpression() {
+export function buildSelectionCaptureExpression() {
   return `(() => {
     const MASK = ${JSON.stringify(MASKED_SENSITIVE_TEXT)};
     ${SENSITIVE_PAGE_HELPER_JS}
     const selObj = window.getSelection ? window.getSelection() : null;
     const sel = selObj ? String(selObj.toString() || '').trim() : '';
     if (!sel) return { empty: true };
-    let sens = isSensitiveTree(selObj.anchorNode) || isSensitiveTree(selObj.focusNode);
-    if (!sens && selObj.rangeCount > 0) {
-      try {
-        const range = selObj.getRangeAt(0);
-        if (isSensitiveTree(range.commonAncestorContainer)) sens = true;
-        if (!sens) {
-          const frag = range.cloneContents();
-          const controls = frag.querySelectorAll ? frag.querySelectorAll('input,textarea,select') : [];
-          for (let i = 0; i < controls.length; i += 1) {
-            if (isSensitiveNode(controls[i])) { sens = true; break; }
-          }
-        }
-      } catch {}
-    }
+    const sens = isSelectionSensitive(selObj);
     return {
       empty: false,
       sensitive: sens,
+      controlSensitive: sens,
       title: document.title || '',
       url: location.href || 'about:blank',
       snippet: sens ? MASK : sel.slice(0, 1000),
@@ -652,7 +734,7 @@ function buildSelectionCaptureExpression() {
   })()`;
 }
 
-function buildElementPickerExpression(bindingName) {
+export function buildElementPickerExpression(bindingName) {
   return `(() => {
     const BIND = ${JSON.stringify(bindingName)};
     const MASK = ${JSON.stringify(MASKED_SENSITIVE_TEXT)};
@@ -668,9 +750,9 @@ function buildElementPickerExpression(bindingName) {
     const buildSelector = (el) => {
       if (!el || el.nodeType !== 1) return '';
       const tag = el.tagName.toLowerCase();
-      if (el.id) return tag + '#' + CSS.escape(el.id);
+      if (el.id) return tag + '#' + escapeCssIdent(el.id);
       const cls = typeof el.className === 'string' ? el.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2) : [];
-      return cls.length ? tag + '.' + cls.map((c) => CSS.escape(c)).join('.') : tag;
+      return cls.length ? tag + '.' + cls.map((c) => escapeCssIdent(c)).join('.') : tag;
     };
     const extractSnippet = (el) => {
       if (!el) return { snippet: '', sensitive: false };
@@ -716,6 +798,7 @@ function buildElementPickerExpression(bindingName) {
         elementLabel: sel,
         snippet: extracted.snippet,
         sensitive: extracted.sensitive,
+        ...extractSafeControlMeta(el, extracted.sensitive),
       });
     };
     const onKey = (ev) => {
@@ -732,7 +815,7 @@ function buildElementPickerExpression(bindingName) {
   })()`;
 }
 
-function buildAnnotationOverlaySyncExpression(bindingName, stateKey, modeActive, items) {
+export function buildAnnotationOverlaySyncExpression(bindingName, stateKey, modeActive, items) {
   return `(() => {
     const BIND = ${JSON.stringify(bindingName)};
     const STATE_KEY = ${JSON.stringify(stateKey)};
@@ -748,13 +831,21 @@ function buildAnnotationOverlaySyncExpression(bindingName, stateKey, modeActive,
       host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483646;';
       const shadow = host.attachShadow({ mode: 'closed' });
       (document.documentElement || document.body).appendChild(host);
-      state = { host, shadow, cleanupHover: null, cleanupSel: null };
+      state = { host, shadow, cleanupHover: null, cleanupSel: null, cleanupFocus: null, cleanupClearSel: null };
       window[STATE_KEY] = state;
     }
     const shadow = state.shadow;
     if (state.cleanupHover) { state.cleanupHover(); state.cleanupHover = null; }
     if (state.cleanupSel) { state.cleanupSel(); state.cleanupSel = null; }
+    if (state.cleanupFocus) { state.cleanupFocus(); state.cleanupFocus = null; }
+    if (state.cleanupClearSel) { state.cleanupClearSel(); state.cleanupClearSel = null; }
     shadow.innerHTML = '';
+
+    const stopBubbleAll = (el) => {
+      for (const evtName of ['keydown', 'keyup', 'keypress', 'input', 'click', 'mousedown', 'pointerdown']) {
+        el.addEventListener(evtName, (ev) => { ev.stopPropagation(); }, false);
+      }
+    };
 
     const style = document.createElement('style');
     style.textContent = [
@@ -777,11 +868,13 @@ function buildAnnotationOverlaySyncExpression(bindingName, stateKey, modeActive,
       pop.setAttribute('role', 'dialog');
       pop.style.top = Math.min(window.innerHeight - 160, Math.max(12, anchorTop + 26)) + 'px';
       pop.style.left = Math.min(window.innerWidth - 316, Math.max(12, anchorLeft)) + 'px';
+      stopBubbleAll(pop);
       const title = document.createElement('div');
       title.textContent = '#' + item.number + ' 编辑或删除评论';
       title.style.cssText = 'font-weight:600;margin-bottom:6px;';
       const ta = document.createElement('textarea');
       ta.value = item.comment || '';
+      stopBubbleAll(ta);
       let justEndedComposition = false;
       ta.addEventListener('compositionend', () => { justEndedComposition = true; setTimeout(() => { justEndedComposition = false; }, 50); });
       const save = () => {
@@ -795,6 +888,7 @@ function buildAnnotationOverlaySyncExpression(bindingName, stateKey, modeActive,
         pop.remove();
       };
       ta.addEventListener('keydown', (e) => {
+        e.stopPropagation();
         if (e.isComposing || e.keyCode === 229 || e.key === 'Process' || justEndedComposition) return;
         if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); save(); }
         if (e.key === 'Escape') { e.preventDefault(); pop.remove(); }
@@ -846,111 +940,161 @@ function buildAnnotationOverlaySyncExpression(bindingName, stateKey, modeActive,
       shadow.appendChild(b);
     });
 
-    const openCreatePopup = ({ kind, el, selText, selSensitive }) => {
-      const oldPop = shadow.querySelector('.pop');
-      if (oldPop) oldPop.remove();
-      const pop = document.createElement('div');
-      pop.className = 'pop';
-      pop.setAttribute('role', 'dialog');
-      pop.style.top = '48px';
-      pop.style.right = '16px';
-      const hint = document.createElement('div');
-      hint.textContent = '请勿输入密码或机密凭据（Shift+Enter 换行，Enter 提交，Esc 取消）';
-      hint.style.cssText = 'color:#64748b;margin-bottom:6px;font-size:11px;';
-      const ta = document.createElement('textarea');
-      ta.placeholder = '输入评论意见...';
-      let justEndedComposition = false;
-      ta.addEventListener('compositionend', () => { justEndedComposition = true; setTimeout(() => { justEndedComposition = false; }, 50); });
-
-      const buildPayload = (action, commentVal) => {
-        const tag = (el && el.tagName || 'div').toLowerCase();
-        const sel = el && el.id ? tag + '#' + el.id : (el ? tag : '');
-        const isSens = kind === 'selection' ? Boolean(selSensitive) : isSensitiveTree(el);
-        const snip = kind === 'selection'
-          ? (isSens ? MASK : String(selText || '').slice(0, 1000))
-          : (isSens ? MASK : (tag === 'input' || tag === 'textarea' || tag === 'select' ? tag : String(el && (el.innerText || el.textContent) || '').trim().slice(0, 1000)));
-        return {
-          action,
-          kind,
-          title: document.title || '',
-          url: location.href || 'about:blank',
-          ...(sel ? { selector: sel, elementLabel: sel } : {}),
-          snippet: snip,
-          sensitive: isSens,
-          ...(commentVal !== undefined ? { comment: commentVal } : {}),
-        };
-      };
-
-      const emit = (action) => {
-        if (action === 'open_sidebar') {
-          try { window[BIND](JSON.stringify(buildPayload('open_sidebar'))); } catch {}
-          pop.remove();
-          return;
-        }
-        const val = ta.value.trim();
-        if (!val) return;
-        try { window[BIND](JSON.stringify(buildPayload(action, val))); } catch {}
-        pop.remove();
-      };
-
-      ta.addEventListener('keydown', (e) => {
-        if (e.isComposing || e.keyCode === 229 || e.key === 'Process' || justEndedComposition) return;
-        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); emit('add'); }
-        if (e.key === 'Escape') { e.preventDefault(); pop.remove(); }
-      });
-
-      const row = document.createElement('div');
-      row.className = 'row';
-      const btnAdd = document.createElement('button');
-      btnAdd.type = 'button'; btnAdd.className = 'btn btn-pri'; btnAdd.textContent = '加入评论单';
-      btnAdd.onclick = () => emit('add');
-      const btnFill = document.createElement('button');
-      btnFill.type = 'button'; btnFill.className = 'btn'; btnFill.textContent = '直接填入输入框';
-      btnFill.onclick = () => emit('fill_single');
-      const btnSide = document.createElement('button');
-      btnSide.type = 'button'; btnSide.className = 'btn'; btnSide.textContent = '转侧栏安全输入';
-      btnSide.onclick = () => emit('open_sidebar');
-      row.append(btnAdd, btnFill, btnSide);
-      pop.append(hint, ta, row);
-      shadow.appendChild(pop);
-      ta.focus();
-    };
-
     if (ACTIVE) {
       const plus = document.createElement('button');
       plus.className = 'plus';
       plus.type = 'button';
       plus.textContent = '+';
       plus.setAttribute('aria-label', '添加页面评论');
+      stopBubbleAll(plus);
       shadow.appendChild(plus);
       let hoverEl = null;
       let pendingKind = 'element';
       let pendingSelText = '';
       let pendingSelSens = false;
+      let lockedSelection = false;
+
+      const resetSelectionLock = () => {
+        lockedSelection = false;
+        pendingSelText = '';
+        pendingSelSens = false;
+      };
+
+      const openCreatePopup = ({ kind, el, selText, selSensitive }) => {
+        const oldPop = shadow.querySelector('.pop');
+        if (oldPop) oldPop.remove();
+        const pop = document.createElement('div');
+        pop.className = 'pop';
+        pop.setAttribute('role', 'dialog');
+        pop.style.top = '48px';
+        pop.style.right = '16px';
+        stopBubbleAll(pop);
+        const hint = document.createElement('div');
+        hint.textContent = '请勿输入密码或机密凭据（Shift+Enter 换行，Enter 提交，Esc 取消）';
+        hint.style.cssText = 'color:#64748b;margin-bottom:6px;font-size:11px;';
+        const ta = document.createElement('textarea');
+        ta.placeholder = '输入评论意见...';
+        stopBubbleAll(ta);
+        let justEndedComposition = false;
+        ta.addEventListener('compositionend', () => { justEndedComposition = true; setTimeout(() => { justEndedComposition = false; }, 50); });
+
+        const closePopup = () => {
+          resetSelectionLock();
+          pop.remove();
+        };
+
+        const buildPayload = (action, commentVal) => {
+          const tag = (el && el.tagName || 'div').toLowerCase();
+          const sel = el && el.id ? tag + '#' + escapeCssIdent(el.id) : (el ? tag : '');
+          const isSens = kind === 'selection' ? Boolean(selSensitive) : isSensitiveTree(el);
+          const snip = kind === 'selection'
+            ? (isSens ? MASK : String(selText || '').slice(0, 1000))
+            : (isSens ? MASK : (tag === 'input' || tag === 'textarea' || tag === 'select' ? tag : String(el && (el.innerText || el.textContent) || '').trim().slice(0, 1000)));
+          return {
+            action,
+            kind,
+            title: document.title || '',
+            url: location.href || 'about:blank',
+            ...(sel ? { selector: sel, elementLabel: sel } : {}),
+            snippet: snip,
+            sensitive: isSens,
+            ...extractSafeControlMeta(kind === 'selection' ? null : el, isSens),
+            ...(commentVal !== undefined ? { comment: commentVal } : {}),
+          };
+        };
+
+        const emit = (action) => {
+          if (action === 'open_sidebar') {
+            try { window[BIND](JSON.stringify(buildPayload('open_sidebar'))); } catch {}
+            closePopup();
+            return;
+          }
+          const val = ta.value.trim();
+          if (!val) return;
+          try { window[BIND](JSON.stringify(buildPayload(action, val))); } catch {}
+          closePopup();
+        };
+
+        ta.addEventListener('keydown', (e) => {
+          e.stopPropagation();
+          if (e.isComposing || e.keyCode === 229 || e.key === 'Process' || justEndedComposition) return;
+          if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); emit('add'); }
+          if (e.key === 'Escape') { e.preventDefault(); closePopup(); }
+        });
+
+        const row = document.createElement('div');
+        row.className = 'row';
+        const btnAdd = document.createElement('button');
+        btnAdd.type = 'button'; btnAdd.className = 'btn btn-pri'; btnAdd.textContent = '加入评论单';
+        btnAdd.onclick = () => emit('add');
+        const btnFill = document.createElement('button');
+        btnFill.type = 'button'; btnFill.className = 'btn'; btnFill.textContent = '直接填入输入框';
+        btnFill.onclick = () => emit('fill_single');
+        const btnSide = document.createElement('button');
+        btnSide.type = 'button'; btnSide.className = 'btn'; btnSide.textContent = '转侧栏安全输入';
+        btnSide.onclick = () => emit('open_sidebar');
+        const btnCancel = document.createElement('button');
+        btnCancel.type = 'button'; btnCancel.className = 'btn'; btnCancel.textContent = '取消';
+        btnCancel.onclick = closePopup;
+        row.append(btnAdd, btnFill, btnSide, btnCancel);
+        pop.append(hint, ta, row);
+        shadow.appendChild(pop);
+        ta.focus();
+      };
+
+      const positionPlusForRect = (r) => {
+        plus.style.display = 'block';
+        plus.style.top = Math.max(4, Math.min(window.innerHeight - 28, r.top)) + 'px';
+        plus.style.left = Math.max(4, Math.min(window.innerWidth - 28, r.right + 4)) + 'px';
+      };
 
       const onMove = (ev) => {
+        if (shadow.querySelector('.pop')) return;
+        if (lockedSelection) {
+          const curSel = window.getSelection ? String(window.getSelection().toString() || '').trim() : '';
+          const pr = plus.getBoundingClientRect();
+          const nearPlus = ev.clientX >= pr.left - 36 && ev.clientX <= pr.right + 36 && ev.clientY >= pr.top - 36 && ev.clientY <= pr.bottom + 36;
+          if (curSel || nearPlus) return;
+          resetSelectionLock();
+        }
         const el = document.elementFromPoint(ev.clientX, ev.clientY);
         if (!el || el === state.host) return;
         hoverEl = el;
         pendingKind = 'element';
-        const r = el.getBoundingClientRect();
-        plus.style.display = 'block';
-        plus.style.top = Math.max(4, r.top) + 'px';
-        plus.style.left = Math.min(window.innerWidth - 28, r.right + 4) + 'px';
+        positionPlusForRect(el.getBoundingClientRect());
       };
       const onSelCheck = () => {
+        if (shadow.querySelector('.pop')) return;
         const selObj = window.getSelection ? window.getSelection() : null;
         const txt = selObj ? String(selObj.toString() || '').trim() : '';
-        if (!txt || !selObj.rangeCount) return;
+        if (!txt || !selObj.rangeCount) {
+          if (lockedSelection) resetSelectionLock();
+          return;
+        }
         const r = selObj.getRangeAt(0).getBoundingClientRect();
         pendingKind = 'selection';
         pendingSelText = txt;
-        pendingSelSens = isSensitiveTree(selObj.anchorNode) || isSensitiveTree(selObj.focusNode);
-        plus.style.display = 'block';
-        plus.style.top = Math.max(4, r.top) + 'px';
-        plus.style.left = Math.min(window.innerWidth - 28, r.right + 4) + 'px';
+        pendingSelSens = isSelectionSensitive(selObj);
+        lockedSelection = true;
+        positionPlusForRect(r);
       };
-      plus.onclick = () => {
+      const onFocusIn = (ev) => {
+        if (shadow.querySelector('.pop') || lockedSelection) return;
+        const el = ev.target;
+        if (!el || el.nodeType !== 1 || el === state.host || state.host.contains(el)) return;
+        hoverEl = el;
+        pendingKind = 'element';
+        positionPlusForRect(el.getBoundingClientRect());
+      };
+      const onClearSelClick = (ev) => {
+        if (ev.target === state.host) return;
+        const selObj = window.getSelection ? window.getSelection() : null;
+        const txt = selObj ? String(selObj.toString() || '').trim() : '';
+        if (!txt && lockedSelection) resetSelectionLock();
+      };
+      plus.onclick = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
         if (pendingKind === 'selection' && pendingSelText) {
           openCreatePopup({ kind: 'selection', el: null, selText: pendingSelText, selSensitive: pendingSelSens });
         } else if (hoverEl) {
@@ -960,11 +1104,15 @@ function buildAnnotationOverlaySyncExpression(bindingName, stateKey, modeActive,
       window.addEventListener('mousemove', onMove, true);
       window.addEventListener('mouseup', onSelCheck, true);
       window.addEventListener('keyup', onSelCheck, true);
+      document.addEventListener('focusin', onFocusIn, true);
+      document.addEventListener('mousedown', onClearSelClick, false);
       state.cleanupHover = () => window.removeEventListener('mousemove', onMove, true);
       state.cleanupSel = () => {
         window.removeEventListener('mouseup', onSelCheck, true);
         window.removeEventListener('keyup', onSelCheck, true);
       };
+      state.cleanupFocus = () => document.removeEventListener('focusin', onFocusIn, true);
+      state.cleanupClearSel = () => document.removeEventListener('mousedown', onClearSelClick, false);
     }
     return { synced: true };
   })()`;
@@ -1348,25 +1496,22 @@ class ManagedBrowserInstance {
         return;
       }
 
-      // Request 阶段发包前校验（Document 永远实时校验；非 Document 子资源允许 ws/wss 并启用有界短 TTL 缓存防止重绑定域名盲打本地端口）
+      // Request 阶段发包前校验（Document 永远实时校验；非 Document 子资源先同步验语法绝不缓存语法错，再以 <= 1.5s 短 TTL 缓存主机端口判定）
       if (!isMainDoc && params.resourceType !== 'Document') {
         if (/^(?:data:|blob:|about:)/i.test(reqUrl)) {
           await this.sendCdp('Fetch.continueRequest', { requestId }, sessionId, 3000).catch(() => {});
           return;
         }
-        let cacheKey = null;
-        try {
-          const parsedSub = new URL(reqUrl);
-          cacheKey = `${parsedSub.protocol}//${parsedSub.host.toLowerCase()}`;
-        } catch {
-          cacheKey = null;
+        const pre = resolveSubresourceCacheKey(reqUrl);
+        if (!pre.ok) {
+          await this.sendCdp('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, sessionId, 3000).catch(() => {});
+          return;
         }
+        const cacheKey = pre.cacheKey;
         let verdict = null;
-        if (cacheKey) {
-          const hit = this.subresourceVerdictCache.get(cacheKey);
-          if (hit && (Date.now() - hit.at) < SUBRESOURCE_DNS_CACHE_TTL_MS) {
-            verdict = hit.verdict;
-          }
+        const hit = this.subresourceVerdictCache.get(cacheKey);
+        if (hit && (Date.now() - hit.at) < SUBRESOURCE_DNS_CACHE_TTL_MS) {
+          verdict = hit.verdict;
         }
         if (!verdict) {
           verdict = await checkTargetUrl(reqUrl, {
@@ -1374,7 +1519,7 @@ class ManagedBrowserInstance {
             extraProtectedPorts: [this.debugPort],
             allowWs: true,
           });
-          if (cacheKey) {
+          if (verdict.code !== 'MB_URL_FORBIDDEN') {
             if (this.subresourceVerdictCache.size >= SUBRESOURCE_DNS_CACHE_MAX) {
               const oldestKey = this.subresourceVerdictCache.keys().next().value;
               if (oldestKey) this.subresourceVerdictCache.delete(oldestKey);
@@ -1675,16 +1820,22 @@ class ManagedBrowserInstance {
     const run = (async () => {
       let res;
       try {
-        // 读取当前视口尺寸并按 maxWidth 实际缩放，确保高分屏与宽窗截图宽度 <= maxWidth
+        // 读取当前视口偏移与 DPR，按 maxWidth 实际缩放，确保滚动页与高分屏输出真实像素宽 <= maxWidth
         let clip = null;
         try {
-          const metrics = await this.sendCdp('Page.getLayoutMetrics', {}, tab.sessionId, 2000);
+          const [metrics, dprEval] = await Promise.all([
+            this.sendCdp('Page.getLayoutMetrics', {}, tab.sessionId, 2000),
+            this.sendCdp('Runtime.evaluate', { expression: 'Number(window.devicePixelRatio) || 1', returnByValue: true }, tab.sessionId, 1500).catch(() => null),
+          ]);
           const rect = metrics?.cssVisualViewport || metrics?.visualViewport || metrics?.cssLayoutViewport || metrics?.layoutViewport;
           const vw = Number(rect?.clientWidth || rect?.width || 0);
           const vh = Number(rect?.clientHeight || rect?.height || 0);
+          const vx = Number(rect?.pageX || 0);
+          const vy = Number(rect?.pageY || 0);
+          const dpr = Math.max(1, Number(dprEval?.result?.value) || 1);
           if (vw > 0 && vh > 0) {
-            const scale = Math.min(1, maxWidth / Math.max(1, vw));
-            clip = { x: 0, y: 0, width: vw, height: vh, scale };
+            const scale = Math.min(1, maxWidth / Math.max(1, vw * dpr));
+            clip = { x: Math.max(0, vx), y: Math.max(0, vy), width: vw, height: vh, scale };
           }
         } catch { /* fallback to full viewport capture */ }
 
@@ -2179,9 +2330,46 @@ class ManagedBrowserInstance {
     const expr = `(() => {
       const MASK = ${JSON.stringify(MASKED_SENSITIVE_TEXT)};
       ${SENSITIVE_PAGE_HELPER_JS}
+      const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template']);
+      const collectSafeText = (root, maxChars) => {
+        if (!root) return '';
+        const chunks = [];
+        let totalLen = 0;
+        let visited = 0;
+        const walk = (node) => {
+          if (!node || totalLen >= maxChars) return;
+          visited += 1;
+          if (visited > 4000) return;
+          if (node.nodeType === 3) {
+            const t = String(node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+            if (t) {
+              chunks.push(t);
+              totalLen += t.length + 1;
+            }
+            return;
+          }
+          if (node.nodeType !== 1) return;
+          const tag = (node.tagName || '').toLowerCase();
+          if (SKIP_TAGS.has(tag)) return;
+          if (isSensitiveNode(node)) {
+            chunks.push(MASK);
+            totalLen += MASK.length + 1;
+            return;
+          }
+          if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+            return;
+          }
+          const kids = node.childNodes;
+          for (let i = 0; i < kids.length && totalLen < maxChars; i += 1) {
+            walk(kids[i]);
+          }
+        };
+        walk(root);
+        return chunks.join(' ').slice(0, maxChars);
+      };
       const items = [...document.querySelectorAll('a,button,input,textarea,select,[role="button"]')].slice(0, 60).map((el) => {
         const tag = el.tagName.toLowerCase();
-        const sel = el.id ? tag + '#' + el.id : tag;
+        const sel = el.id ? tag + '#' + escapeCssIdent(el.id) : tag;
         const sens = isSensitiveTree(el);
         const rawLabel = (tag === 'input' || tag === 'textarea' || tag === 'select')
           ? String(el.getAttribute('aria-label') || el.getAttribute('placeholder') || tag)
@@ -2195,7 +2383,7 @@ class ManagedBrowserInstance {
       return {
         title: document.title || '',
         url: location.href || 'about:blank',
-        textExcerpt: String(document.body && document.body.innerText || '').trim().slice(0, 4000),
+        textExcerpt: collectSafeText(document.body, 4000),
         controls: items,
       };
     })()`;
@@ -2524,7 +2712,7 @@ export async function closeManagedBrowser(profileIdRaw = 'default') {
   return { ok: true, profileId, closed: true };
 }
 
-/** 生成 macOS JXA 窗口聚焦脚本（末行表达式直接输出至 stdout，绝不使用写 stderr 的 console.log）。 */
+/** 生成 macOS JXA 窗口聚焦脚本（异步激活后短轮询前台 PID + CGWindowListCopyWindowInfo 在屏判定，结果由末行输出至 stdout）。 */
 export function buildMacFocusJxaScript() {
   return [
     'ObjC.import("AppKit");',
@@ -2534,9 +2722,23 @@ export function buildMacFocusJxaScript() {
     '  const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);',
     '  if (!app || app.isNil()) return "MISSING";',
     '  const ok = app.activateWithOptions($.NSApplicationActivateIgnoringOtherApps);',
-    '  if (ok && app.active) return "OK";',
-    '  if (ok) return "OTHER_SPACE";',
-    '  return "BLOCKED";',
+    '  if (!ok) return "BLOCKED";',
+    '  const ws = $.NSWorkspace.sharedWorkspace;',
+    '  let isFront = false;',
+    '  for (let i = 0; i < 12; i += 1) {',
+    '    const front = ws.frontmostApplication;',
+    '    if (front && !front.isNil() && Number(front.processIdentifier) === pid) { isFront = true; break; }',
+    '    $.NSThread.sleepForTimeInterval(0.025);',
+    '  }',
+    '  if (!isFront) return "BLOCKED";',
+    '  try {',
+    '    const raw = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements, 0);',
+    '    const list = ObjC.deepUnwrap(ObjC.castRefToObject(raw)) || [];',
+    '    const hasOnScreenWindow = list.some((w) => Number(w.kCGWindowOwnerPID) === pid && Number(w.kCGWindowLayer || 0) === 0);',
+    '    return hasOnScreenWindow ? "OK" : "OTHER_SPACE";',
+    '  } catch {',
+    '    return "OK";',
+    '  }',
     '})();',
   ].join('\n');
 }
@@ -2789,12 +2991,54 @@ export function verifyManagedBrowserMcpToken(presented) {
   return { sessionId: rec.sessionId };
 }
 
-function writeEphemeralMcpTokenFile(token) {
-  const dir = path.join(managedProfilesRoot(), '.mcp-tokens');
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+function ensureSafeMcpTokenDir() {
+  const root = managedProfilesRoot();
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const dir = path.join(root, '.mcp-tokens');
+  let lst = null;
+  try {
+    lst = fs.lstatSync(dir);
+  } catch (e) {
+    if (e?.code !== 'ENOENT') throw e;
+  }
+  if (lst) {
+    if (lst.isSymbolicLink() || !lst.isDirectory()) {
+      throw new Error('MCP 令牌目录非法（符号链接或非目录），拒绝写入');
+    }
+  } else {
+    fs.mkdirSync(dir, { mode: 0o700 });
+  }
   if (process.platform !== 'win32') {
     try { fs.chmodSync(dir, 0o700); } catch { /* ignore */ }
   }
+  return dir;
+}
+
+function sweepOrphanMcpTokenFiles() {
+  try {
+    const dir = path.join(managedProfilesRoot(), '.mcp-tokens');
+    const lst = fs.lstatSync(dir);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return;
+    const cutoff = Date.now() - 5 * 60_000;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!ent.name.endsWith('.tok')) continue;
+      const full = path.join(dir, ent.name);
+      try {
+        const st = fs.lstatSync(full);
+        if (st.isSymbolicLink()) continue;
+        const pidMatch = ent.name.match(/^mb-(\d+)-/);
+        const ownerPid = pidMatch ? Number(pidMatch[1]) : 0;
+        const ownerDead = ownerPid > 1 && ownerPid !== process.pid && !isPidAlive(ownerPid);
+        if (ownerDead || st.mtimeMs < cutoff) {
+          fs.unlinkSync(full);
+        }
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+}
+
+function writeEphemeralMcpTokenFile(token) {
+  const dir = ensureSafeMcpTokenDir();
   const filePath = path.join(dir, `mb-${process.pid}-${crypto.randomBytes(8).toString('hex')}.tok`);
   const fd = fs.openSync(filePath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
   try {
@@ -2839,6 +3083,7 @@ function registerSessionTokenMapping(sessionId, tokenKey) {
 export function installManagedBrowserSession({ port } = {}) {
   if (mbSessionHookInstalled) return;
   mbSessionHookInstalled = true;
+  sweepOrphanMcpTokenFiles();
   const effectivePort = Number.isInteger(Number(port)) && Number(port) > 0 ? Number(port) : appServerPort;
   const allowedList = MB_MCP_TOOL_NAMES.map((t) => `mcp__${MB_MCP_SERVER_NAME}__${t}`);
 

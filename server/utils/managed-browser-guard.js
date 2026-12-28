@@ -773,6 +773,7 @@ export function isSensitiveControlDescriptor(meta = {}) {
     meta.id,
     meta.ariaLabel,
     meta.placeholder,
+    meta.dataTestId,
   ].filter(Boolean).join(' ');
   if (SENSITIVE_ATTR_RE.test(joined)) return true;
   return false;
@@ -805,14 +806,15 @@ export function sanitizeAnnotationFields(input, { requireComment = true } = {}) 
   const selector = typeof input.selector === 'string' ? sanitizeSingleLine(input.selector, 300) : '';
   const elementLabel = typeof input.elementLabel === 'string' ? sanitizeSingleLine(input.elementLabel, 100) : '';
   const sensitive = isSensitiveControlDescriptor({
-    sensitive: input.sensitive === true,
-    tagName: input.tagName,
-    inputType: input.inputType,
-    autocomplete: input.autocomplete,
+    sensitive: input.sensitive === true || input.controlSensitive === true,
+    tagName: input.controlTag ?? input.tagName,
+    inputType: input.controlType ?? input.inputType,
+    autocomplete: input.controlAutocomplete ?? input.autocomplete,
     name: input.controlName,
     id: input.controlId,
-    ariaLabel: input.ariaLabel,
-    placeholder: input.placeholder,
+    ariaLabel: input.controlAriaLabel ?? input.ariaLabel,
+    placeholder: input.controlPlaceholder ?? input.placeholder,
+    dataTestId: input.controlTestId ?? input.dataTestId,
     selector,
     elementLabel,
   });

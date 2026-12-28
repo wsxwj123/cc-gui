@@ -109,11 +109,14 @@ export function getLockedPlatformEntry(lockPath = LOCK_FILE_PATH) {
     ? Math.min(entry.maxCompressionRatio, HARD_MAX_RATIO)
     : DEFAULT_MAX_RATIO;
 
+  const size = Number.isInteger(entry.size) && entry.size > 0 ? entry.size : null;
+
   return {
     platKey,
     version: String(entry.version || lock.version || ''),
     archivePath: String(entry.archivePath || ''),
     executableRelPath: String(entry.executableRelPath || ''),
+    size,
     sha256,
     mirrors: lock.mirrors || {},
     allowedHosts,
@@ -878,8 +881,11 @@ function openConnectTunnel(proxyCfg, targetHost, targetPort, signal) {
   });
 }
 
-async function fetchDownloadOnce({ url, allowedHosts, destPath, signal, onChunk, useProxy = false }) {
+async function fetchDownloadOnce({ url, allowedHosts, destPath, signal, onChunk, useProxy = false, expectedSize = null }) {
   let currentUrl = url;
+  const maxAllowedBytes = Number.isInteger(expectedSize) && expectedSize > 0
+    ? Math.min(MAX_DOWNLOAD_BYTES, expectedSize)
+    : MAX_DOWNLOAD_BYTES;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
     if (signal?.aborted) throw new Error('ABORTED');
     const { url: u, pinnedRecords } = await validateDownloadHop(currentUrl, allowedHosts, { skipDns: useProxy });
@@ -965,10 +971,16 @@ async function fetchDownloadOnce({ url, allowedHosts, destPath, signal, onChunk,
           if (settled) return;
           resetStall();
           received += chunk.length;
-          if (received > MAX_DOWNLOAD_BYTES) {
+          if (received > maxAllowedBytes) {
             req.destroy();
             outStream.destroy();
-            done(reject, new ManagedBrowserError(502, 'MB_DOWNLOAD_FAILED', '下载包体超过 400 MiB 硬上限'));
+            const isLockedOverflow = Number.isInteger(expectedSize) && expectedSize > 0 && received > expectedSize && received <= MAX_DOWNLOAD_BYTES;
+            done(
+              reject,
+              isLockedOverflow
+                ? new ManagedBrowserError(409, 'MB_CHECKSUM_UNAVAILABLE', '下载包体字节数超过锁文件约定大小')
+                : new ManagedBrowserError(502, 'MB_DOWNLOAD_FAILED', '下载包体超过 400 MiB 硬上限'),
+            );
             return;
           }
           hash.update(chunk);
@@ -1066,6 +1078,7 @@ const dlState = {
 
 const ACTIVE_STATES = new Set(['resolving', 'downloading', 'verifying', 'extracting', 'activating', 'cancelling']);
 let downloadStartingLock = false;
+let startAbortRequested = false;
 
 export function isDownloadActive() {
   return downloadStartingLock || ACTIVE_STATES.has(dlState.state);
@@ -1233,6 +1246,7 @@ export async function startRuntimeDownload({ source = 'auto', body = null, homeO
     throw new ManagedBrowserError(409, 'MB_DOWNLOAD_IN_PROGRESS', '已有进行中的受管浏览器下载任务');
   }
   downloadStartingLock = true;
+  startAbortRequested = false;
 
   try {
     const detected = await detectBrowsers({ homeOverride });
@@ -1258,6 +1272,24 @@ export async function startRuntimeDownload({ source = 'auto', body = null, homeO
     const jobId = `mbdl-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
     const initialSource = source === 'auto' ? 'npmmirror' : source;
     const ac = new AbortController();
+    if (startAbortRequested) {
+      // 启动窗口内已收到取消请求：直接保持 idle 避免卡在 cancelling
+      Object.assign(dlState, {
+        jobId: null,
+        state: 'idle',
+        phase: 'idle',
+        source: null,
+        downloadedBytes: 0,
+        totalBytes: 0,
+        speedBytesPerSec: 0,
+        etaSeconds: null,
+        error: null,
+        abortController: null,
+        activeStageDir: null,
+      });
+      broadcastProgress(true);
+      return { ok: true, jobId, source: initialSource, state: 'idle', phase: 'idle' };
+    }
 
     Object.assign(dlState, {
       jobId,
@@ -1293,6 +1325,7 @@ export async function startRuntimeDownload({ source = 'auto', body = null, homeO
     };
   } finally {
     downloadStartingLock = false;
+    startAbortRequested = false;
   }
 }
 
@@ -1354,6 +1387,7 @@ async function runDownloadPipeline({ jobId, requestedSource, lockEntry, runtimeR
           signal,
           onChunk,
           useProxy: false,
+          expectedSize: lockEntry.size,
         });
         break;
       } catch (err) {
@@ -1368,6 +1402,7 @@ async function runDownloadPipeline({ jobId, requestedSource, lockEntry, runtimeR
               signal,
               onChunk,
               useProxy: true,
+              expectedSize: lockEntry.size,
             });
             break;
           } catch (proxyErr) {
@@ -1387,8 +1422,11 @@ async function runDownloadPipeline({ jobId, requestedSource, lockEntry, runtimeR
     }
     if (signal.aborted) throw new Error('ABORTED');
 
-    // verifying：校验 SHA-256 与锁文件精确一致
+    // verifying：先校验精确字节数再常量时间校验 SHA-256 与锁文件精确一致
     setPhase('verifying', 'verifying');
+    if (Number.isInteger(lockEntry.size) && lockEntry.size > 0 && dlResult.bytes !== lockEntry.size) {
+      throw new ManagedBrowserError(409, 'MB_CHECKSUM_UNAVAILABLE', '下载文件字节数与锁文件不匹配');
+    }
     const actualBuf = Buffer.from(dlResult.sha256, 'utf8');
     const expectBuf = Buffer.from(lockEntry.sha256, 'utf8');
     const hashOk = actualBuf.length === expectBuf.length && crypto.timingSafeEqual(actualBuf, expectBuf);
@@ -1467,7 +1505,12 @@ async function runDownloadPipeline({ jobId, requestedSource, lockEntry, runtimeR
 }
 
 export function cancelRuntimeDownload() {
-  if (!isDownloadActive()) {
+  if (downloadStartingLock && !ACTIVE_STATES.has(dlState.state)) {
+    // 尚在同步启动前置校验窗口：仅置标志，不写入无法推进的 cancelling 态
+    startAbortRequested = true;
+    return { ok: true, cancelled: true, state: 'idle' };
+  }
+  if (!ACTIVE_STATES.has(dlState.state)) {
     return { ok: true, cancelled: false, state: 'idle' };
   }
   dlState.state = 'cancelling';

@@ -76,7 +76,7 @@ function assertPathNotSymlink(filePath) {
   }
 }
 
-function renameSyncWithWinRetry(fromPath, toPath) {
+async function renameWithWinRetryAsync(fromPath, toPath) {
   const retryCodes = new Set(['EPERM', 'EACCES', 'EBUSY']);
   let delayMs = 30;
   for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -85,14 +85,13 @@ function renameSyncWithWinRetry(fromPath, toPath) {
       return;
     } catch (err) {
       if (attempt === 4 || !retryCodes.has(err?.code)) throw err;
-      const end = Date.now() + delayMs;
-      while (Date.now() < end) { /* short backoff for Windows AV/indexer lock */ }
+      await new Promise((r) => setTimeout(r, delayMs));
       delayMs *= 2;
     }
   }
 }
 
-function atomicWriteJsonFile(targetPath, obj) {
+async function atomicWriteJsonFile(targetPath, obj) {
   ensurePrivateDir(path.dirname(targetPath));
   assertPathNotSymlink(targetPath);
   const tmp = `${targetPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
@@ -104,7 +103,7 @@ function atomicWriteJsonFile(targetPath, obj) {
     }
     const fd = fs.openSync(tmp, 'r+');
     try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    renameSyncWithWinRetry(tmp, targetPath);
+    await renameWithWinRetryAsync(tmp, targetPath);
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch { /* ignore */ }
     throw err;
@@ -694,7 +693,7 @@ export function readImportedData(profileId = 'default', homeOverride = null) {
   }
 }
 
-export function deleteImportedData({ profileId = 'default', kind = 'all', homeOverride = null } = {}) {
+export async function deleteImportedData({ profileId = 'default', kind = 'all', homeOverride = null } = {}) {
   const pid = assertProfileId(profileId);
   if (kind !== 'topSites' && kind !== 'extensions' && kind !== 'all') {
     throw new ManagedBrowserError(400, 'MB_INVALID_INPUT', 'kind 须为 topSites、extensions 或 all');
@@ -705,7 +704,7 @@ export function deleteImportedData({ profileId = 'default', kind = 'all', homeOv
     extensions: kind === 'extensions' || kind === 'all' ? [] : current.extensions,
     updatedAt: new Date().toISOString(),
   };
-  atomicWriteJsonFile(importedDataPath(pid, homeOverride), next);
+  await atomicWriteJsonFile(importedDataPath(pid, homeOverride), next);
   const cleared = kind === 'all' ? ['topSites', 'extensions'] : [kind];
   return { ok: true, cleared };
 }
@@ -833,7 +832,7 @@ export async function applyImport({
       } else {
         targetDoc.roots.bookmark_bar.children.push(...newChildren);
       }
-      atomicWriteJsonFile(bmTarget, targetDoc);
+      await atomicWriteJsonFile(bmTarget, targetDoc);
       if (!hadBmBefore) createdBm = true;
     }
 
@@ -858,14 +857,17 @@ export async function applyImport({
           }
         } catch {
           const corruptBak = path.join(targetDefaultDir, `Preferences.corrupt.${Date.now()}.bak`);
-          try { fs.writeFileSync(corruptBak, prefRes.text, { mode: 0o600 }); } catch { /* ignore */ }
+          try {
+            assertPathNotSymlink(corruptBak);
+            fs.writeFileSync(corruptBak, prefRes.text, { mode: 0o600 });
+          } catch { /* ignore */ }
           targetPrefs = Object.create(null);
         }
       }
       for (const entry of pr.entries) {
         setNestedValue(targetPrefs, entry.path, entry.value);
       }
-      atomicWriteJsonFile(prefTarget, targetPrefs);
+      await atomicWriteJsonFile(prefTarget, targetPrefs);
       if (!hadPrefBefore) createdPref = true;
     }
 
@@ -877,7 +879,7 @@ export async function applyImport({
         extensions: wantExtensions ? (ex?.extensions || []) : existing.extensions,
         updatedAt: new Date().toISOString(),
       };
-      atomicWriteJsonFile(importedDataPath(pid, homeOverride), nextImported);
+      await atomicWriteJsonFile(importedDataPath(pid, homeOverride), nextImported);
     }
 
     // 全部落盘成功后清理临时备份文件
@@ -887,12 +889,12 @@ export async function applyImport({
     let rolledBack = true;
     try {
       if (hadBmBefore && fs.existsSync(bmBak)) {
-        renameSyncWithWinRetry(bmBak, bmTarget);
+        await renameWithWinRetryAsync(bmBak, bmTarget);
       } else if (createdBm && fs.existsSync(bmTarget)) {
         fs.unlinkSync(bmTarget);
       }
       if (hadPrefBefore && fs.existsSync(prefBak)) {
-        renameSyncWithWinRetry(prefBak, prefTarget);
+        await renameWithWinRetryAsync(prefBak, prefTarget);
       } else if (createdPref && fs.existsSync(prefTarget)) {
         fs.unlinkSync(prefTarget);
       }

@@ -137,12 +137,14 @@ export function verifyMacCodesignOutput(stderrText, kind) {
 
 const MAC_FRAMEWORK_TARGETS = {
   'system-chrome': {
-    frameworkRel: 'Contents/Frameworks/Google Chrome Framework.framework/Versions/Current/Google Chrome Framework',
-    helperRel: 'Contents/Frameworks/Google Chrome Framework.framework/Versions/Current/Helpers/Google Chrome Helper.app',
+    frameworkDirRel: 'Contents/Frameworks/Google Chrome Framework.framework/Versions/Current',
+    frameworkBinName: 'Google Chrome Framework',
+    helperAppName: 'Google Chrome Helper.app',
   },
   'system-edge': {
-    frameworkRel: 'Contents/Frameworks/Microsoft Edge Framework.framework/Versions/Current/Microsoft Edge Framework',
-    helperRel: 'Contents/Frameworks/Microsoft Edge Framework.framework/Versions/Current/Helpers/Microsoft Edge Helper.app',
+    frameworkDirRel: 'Contents/Frameworks/Microsoft Edge Framework.framework/Versions/Current',
+    frameworkBinName: 'Microsoft Edge Framework',
+    helperAppName: 'Microsoft Edge Helper.app',
   },
 };
 
@@ -173,35 +175,89 @@ async function verifyMacAppSignature({ kind, appBundlePath, binaryPath, plistPat
   const appPrefix = appReal.endsWith(path.sep) ? appReal : `${appReal}${path.sep}`;
   const fwSpec = MAC_FRAMEWORK_TARGETS[kind];
   let fwRealPath = null;
-  let fwSigMeta = '';
   let helperRealPath = null;
+  const componentFingerprints = [];
+
   if (fwSpec) {
-    const fwCandidate = path.join(appReal, fwSpec.frameworkRel);
-    const helperCandidate = path.join(appReal, fwSpec.helperRel);
+    // 核心嵌套 Framework 及其签名资源与主 Helper.app 缺失或越界一律 Fail-Closed
     try {
-      if (fs.existsSync(fwCandidate)) {
-        const real = fs.realpathSync(fwCandidate);
-        if (!real.startsWith(appPrefix)) {
-          return { verified: false, verifyReason: 'untrusted_signature' };
-        }
-        const st = fs.statSync(real);
-        if (!st.isFile()) return { verified: false, verifyReason: 'untrusted_signature' };
-        fwRealPath = real;
-        fwSigMeta = `|fw:${st.size}:${st.mtimeMs}`;
+      const fwDirReal = fs.realpathSync(path.join(appReal, fwSpec.frameworkDirRel));
+      if (!fwDirReal.startsWith(appPrefix)) {
+        return { verified: false, verifyReason: 'untrusted_signature' };
       }
-      if (fs.existsSync(helperCandidate)) {
-        const real = fs.realpathSync(helperCandidate);
-        if (!real.startsWith(appPrefix)) {
+      const fwBinFull = path.join(fwDirReal, fwSpec.frameworkBinName);
+      const fwCodeResFull = path.join(fwDirReal, '_CodeSignature', 'CodeResources');
+      const fwBinLst = fs.lstatSync(fwBinFull);
+      const fwCodeResLst = fs.lstatSync(fwCodeResFull);
+      if (
+        fwBinLst.isSymbolicLink() || !fwBinLst.isFile()
+        || fwCodeResLst.isSymbolicLink() || !fwCodeResLst.isFile()
+      ) {
+        return { verified: false, verifyReason: 'untrusted_signature' };
+      }
+      fwRealPath = fs.realpathSync(fwBinFull);
+      if (!fwRealPath.startsWith(appPrefix)) {
+        return { verified: false, verifyReason: 'untrusted_signature' };
+      }
+      componentFingerprints.push(
+        `fw:${fwBinLst.size}:${fwBinLst.mtimeMs}`,
+        `fwcr:${fwCodeResLst.size}:${fwCodeResLst.mtimeMs}`,
+      );
+
+      // 枚举 Helpers/*.app，将全部内嵌 Helper 二进制与 CodeResources 纳入缓存键，且主 Helper 必存在
+      const helpersDir = path.join(fwDirReal, 'Helpers');
+      const helpersLst = fs.lstatSync(helpersDir);
+      if (helpersLst.isSymbolicLink() || !helpersLst.isDirectory()) {
+        return { verified: false, verifyReason: 'untrusted_signature' };
+      }
+      const helperApps = fs.readdirSync(helpersDir, { withFileTypes: true })
+        .filter((ent) => ent.name.endsWith('.app') && !ent.isSymbolicLink() && ent.isDirectory())
+        .map((ent) => ent.name)
+        .sort();
+      if (!helperApps.includes(fwSpec.helperAppName)) {
+        return { verified: false, verifyReason: 'untrusted_signature' };
+      }
+      for (const hName of helperApps) {
+        const hAppDir = path.join(helpersDir, hName);
+        const hReal = fs.realpathSync(hAppDir);
+        if (!hReal.startsWith(appPrefix)) {
           return { verified: false, verifyReason: 'untrusted_signature' };
         }
-        helperRealPath = real;
+        if (hName === fwSpec.helperAppName) helperRealPath = hReal;
+        const hCrPath = path.join(hReal, 'Contents', '_CodeSignature', 'CodeResources');
+        try {
+          const hCrSt = fs.lstatSync(hCrPath);
+          if (hCrSt.isSymbolicLink() || !hCrSt.isFile()) {
+            return { verified: false, verifyReason: 'untrusted_signature' };
+          }
+          componentFingerprints.push(`hcr:${hName}:${hCrSt.size}:${hCrSt.mtimeMs}`);
+        } catch {
+          if (hName === fwSpec.helperAppName) {
+            return { verified: false, verifyReason: 'untrusted_signature' };
+          }
+        }
+        const hMacDir = path.join(hReal, 'Contents', 'MacOS');
+        try {
+          const bins = fs.readdirSync(hMacDir).sort();
+          for (const bName of bins) {
+            const bSt = fs.lstatSync(path.join(hMacDir, bName));
+            if (bSt.isSymbolicLink() || !bSt.isFile()) {
+              return { verified: false, verifyReason: 'untrusted_signature' };
+            }
+            componentFingerprints.push(`hbin:${hName}/${bName}:${bSt.size}:${bSt.mtimeMs}`);
+          }
+        } catch {
+          if (hName === fwSpec.helperAppName) {
+            return { verified: false, verifyReason: 'untrusted_signature' };
+          }
+        }
       }
     } catch {
       return { verified: false, verifyReason: 'untrusted_signature' };
     }
   }
 
-  const cacheKey = `${kind}|${binaryPath}|${binLst.size}|${binLst.mtimeMs}|${plistSt.size}|${plistSt.mtimeMs}|${codeResSt.size}|${codeResSt.mtimeMs}${fwSigMeta}`;
+  const cacheKey = `${kind}|${binaryPath}|${binLst.size}|${binLst.mtimeMs}|${plistSt.size}|${plistSt.mtimeMs}|${codeResSt.size}|${codeResSt.mtimeMs}|${componentFingerprints.join('|')}`;
   if (verifiedSigCache.has(cacheKey)) {
     return verifiedSigCache.get(cacheKey);
   }

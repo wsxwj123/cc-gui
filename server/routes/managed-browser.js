@@ -338,7 +338,7 @@ router.get('/managed-browser/imported', wrap(async (req, res) => {
 router.delete('/managed-browser/imported', wrap(async (req, res) => {
   const profileId = assertProfileId(req.query.profileId);
   const kind = req.query.kind === undefined ? 'all' : String(req.query.kind);
-  res.json(deleteImportedData({ profileId, kind }));
+  res.json(await deleteImportedData({ profileId, kind }));
 }));
 
 // §5 专属隔离工作浏览器控制
