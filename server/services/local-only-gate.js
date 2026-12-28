@@ -28,6 +28,7 @@ const LOCAL_ONLY_ANY_METHOD_PREFIXES = [
   '/api/web-preview',
   '/api/bots',
   '/api/remote-control',
+  '/api/managed-browser',
 ];
 
 // 本机系统交互（打开外部程序/访达/系统设置/目录选择器/截屏）任意 HTTP 方法一律硬隔离
@@ -557,9 +558,10 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
       req,
       detail: `${req.method} ${normPath}`,
     });
+    const isMb = matchPrefix(normPath, '/api/managed-browser') || matchPrefix(literalPath, '/api/managed-browser');
     return res.status(403).json({
       ok: false,
-      code: 'LOCAL_ONLY',
+      code: isMb ? 'MB_LOCAL_ONLY' : 'LOCAL_ONLY',
       error: '该功能仅限电脑本机操作，远程访问已拦截',
     });
   }

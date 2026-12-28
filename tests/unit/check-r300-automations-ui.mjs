@@ -120,10 +120,10 @@ async function loadFrontendBundle() {
 }
 
 // 1. 面板顺序与快捷键 1..9/0 零错位
-await check('1. 15 面板顺序：automations → artifacts → settings，Cmd/Ctrl+1..9/0 映射与默认 4 格不变', () => {
-  assert.equal(PANEL_MAP_ORDER.length, 15);
-  assert.equal(TOOL_PANEL_IDS.length, 14);
-  assert.equal(MAX_PINNED_PANELS, 14);
+await check('1. 16 面板顺序：automations → artifacts → browser → settings，Cmd/Ctrl+1..9/0 映射与默认 4 格不变', () => {
+  assert.equal(PANEL_MAP_ORDER.length, 16);
+  assert.equal(TOOL_PANEL_IDS.length, 15);
+  assert.equal(MAX_PINNED_PANELS, 15);
   assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'mcp', 'skills', 'market']);
 
   const first9 = PANEL_MAP_ORDER.slice(0, 9);
@@ -131,7 +131,8 @@ await check('1. 15 面板顺序：automations → artifacts → settings，Cmd/C
   assert.equal(PANEL_MAP_ORDER[11], 'market');
   assert.equal(PANEL_MAP_ORDER[12], 'automations');
   assert.equal(PANEL_MAP_ORDER[13], 'artifacts');
-  assert.equal(PANEL_MAP_ORDER[14], 'settings');
+  assert.equal(PANEL_MAP_ORDER[14], 'browser');
+  assert.equal(PANEL_MAP_ORDER[15], 'settings');
 
   for (let i = 0; i < 9; i += 1) {
     assert.equal(formatPanelShortcut(first9[i], true), `⌘${i + 1}`);
@@ -218,8 +219,8 @@ await check('2. 前端新增/改动源码零 emoji 图标、零原生 confirm/al
   assert.ok(panelSrc.includes('createPortal('), 'AutomationsPanel.jsx 须通过 createPortal 将 bypassModal 挂载到 document.body');
   assert.ok(panelSrc.includes('document.body'), 'AutomationsPanel.jsx bypassModal Portal 目标应为 document.body');
   assert.ok(quickSrc.includes('panel-badge-'), 'SidebarQuickPanels.jsx 必须支持 panel-badge-<id>');
-  assert.ok(/market:\s*Package,\s*\n\s*automations:\s*Clock,\s*\n\s*artifacts:\s*Layers,\s*\n\s*settings:\s*Settings,/.test(scopeSrc),
-    'PanelScopeContext.jsx PANEL_ICONS 须按 market → automations → artifacts → settings 顺序注册');
+  assert.ok(/market:\s*Package,\s*\n\s*automations:\s*Clock,\s*\n\s*artifacts:\s*Layers,\s*\n\s*browser:\s*Globe,\s*\n\s*settings:\s*Settings,/.test(scopeSrc),
+    'PanelScopeContext.jsx PANEL_ICONS 须按 market → automations → artifacts → browser → settings 顺序注册');
   assert.ok(appSrc.includes('openAutomationSession'), 'App.jsx 必须实现跨工作区/隐藏 Worktree 跳转函数');
 });
 

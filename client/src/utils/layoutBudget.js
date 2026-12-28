@@ -12,7 +12,7 @@ export const MIN_OVERLAY_W = 260;
 export const MIN_PANEL_WIDTH = 260;
 export const MAX_PANEL_WIDTH = 840;
 export const DEFAULT_RIGHT_PANEL_WIDTH = 360;
-export const MAX_PINNED_PANELS = 14;
+export const MAX_PINNED_PANELS = 15;
 
 export const STORAGE_KEY_PINNED_PANELS = 'cgui-pinned-panels';
 export const STORAGE_KEY_PANEL_WIDTHS = 'cgui-panel-widths';
@@ -35,6 +35,7 @@ export const PANEL_MAP_ORDER = Object.freeze([
   'market',
   'automations',
   'artifacts',
+  'browser',
   'settings',
 ]);
 
@@ -185,6 +186,16 @@ export const PANEL_META = Object.freeze({
     scope: 'project',
     defaultWidth: 460,
     expandable: true,
+  }),
+  browser: Object.freeze({
+    id: 'browser',
+    shortcutKey: null,
+    navLabel: '浏览器',
+    shortLabel: '浏览器',
+    label: '工作浏览器（受控 Chrome/Edge）',
+    scope: 'global',
+    defaultWidth: 460,
+    expandable: false,
   }),
   settings: Object.freeze({
     id: 'settings',

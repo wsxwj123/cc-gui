@@ -10,6 +10,7 @@
 import { chmodSync, lstatSync, mkdirSync, realpathSync, statSync } from 'fs';
 import { homedir, userInfo } from 'os';
 import { dirname, isAbsolute, join, relative, sep } from 'path';
+export { isManagedBrowserProtectedPath, managedBrowserProtectedCandidates } from '../utils/managed-browser-guard.js';
 
 export const RUNTIME_DIR = cuRuntimeDir();
 export const GRANTS_FILE = join(RUNTIME_DIR, 'grants.json');

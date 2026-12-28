@@ -25,6 +25,7 @@ import { workspaceTrustGate } from '../services/workspace-trust.js';
 import { listFileCheckpoints, planFileRestore, applyFileRestore, selectRewindCwd } from '../services/file-history-restore.js';
 import { rewindFilesOnLiveSlot, rewindProbeLaunch, LIVE_REWIND_TIMEOUT_MS } from './chat.js';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
+import { isManagedBrowserProtectedPath } from '../utils/managed-browser-guard.js';
 import { safeId } from './sessions.js';
 
 const INVALID = 'SESSION_INVALID_INPUT';
@@ -168,7 +169,7 @@ async function rewindFilesFlow(exec, { dryRun, expectedHash, sessionId, cwd }) {
       } catch (e) {
         if (!e || (e.code !== 'ENOENT' && e.code !== 'ENOTDIR')) { blocked = true; break; }
       }
-      if (isCuaRuntimePath(real)) { blocked = true; break; }
+      if (isCuaRuntimePath(real) || isManagedBrowserProtectedPath(abs) || isManagedBrowserProtectedPath(real)) { blocked = true; break; }
     }
   }
   if (blocked) {
@@ -252,7 +253,7 @@ async function restoreFileLocked(d, { sessionId, file, messageUuid, target }) {
     return errorHttp(planned);
   }
   // r250 安全修复(第 2 轮建议 6):计划恢复的目标落在电脑操控运行目录时按 403 拒绝(错误形状同本路由既有拒绝)。
-  if (isCuaRuntimePath(planned.plan.target)) {
+  if (isCuaRuntimePath(planned.plan.target) || isManagedBrowserProtectedPath(planned.plan.target)) {
     logOp('restore-file', sessionId, 'FILE_RESTORE_REJECTED', ' status=403 reason=cu-runtime');
     return errorHttp({ status: 403, code: 'FILE_RESTORE_REJECTED', error: '该路径属于电脑操控运行目录,不提供访问' });
   }

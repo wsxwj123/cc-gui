@@ -7,6 +7,7 @@ import { homedir } from 'os';
 import { stat, unlink } from 'fs/promises';
 import { checkWorkspacePath } from '../utils/safe-path.js';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
+import { isManagedBrowserProtectedPath } from '../utils/managed-browser-guard.js';
 import { isLocalReq } from '../services/auth.js';
 import { isRemoteSensitiveHomePath, sendSensitiveLocalOnly } from '../services/local-only-gate.js';
 import { gitIn } from '../services/launch-gate.js';
@@ -299,6 +300,9 @@ async function assertSafePath(p, req = null) {
   // r250 安全修复(第 2 轮建议 6):电脑操控运行目录整棵子树同样拒绝(与通用文件接口同一判定)。
   if (isCuaRuntimePath(g.real)) {
     throw Object.assign(new Error('该路径属于电脑操控运行目录,不提供访问'), { status: 403 });
+  }
+  if (isManagedBrowserProtectedPath(p) || isManagedBrowserProtectedPath(g.real)) {
+    throw Object.assign(new Error('该路径属于受管浏览器保护目录,不提供访问'), { status: 403 });
   }
   return g.lexical;
 }

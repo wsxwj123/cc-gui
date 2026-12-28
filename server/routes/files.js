@@ -13,6 +13,7 @@ import {
   sendSensitiveLocalOnly,
 } from '../services/local-only-gate.js';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
+import { isManagedBrowserProtectedPath } from '../utils/managed-browser-guard.js';
 import {
   PATH_GATE_TIMEOUT_MS,
   REALPATH_TIMED_OUT,
@@ -95,7 +96,14 @@ export const PROTECTED_WRITE_RELPATHS = new Set([
 const PROTECTED_WRITE_RELPATHS_LOWER = new Set(
   [...PROTECTED_WRITE_RELPATHS].map((p) => p.replace(/\\/g, '/').toLowerCase()),
 );
-const PROTECTED_HOME_DIR_PREFIXES = ['.ssh', '.gnupg', '.aws', '.claude-gui/cu-runtime'];
+const PROTECTED_HOME_DIR_PREFIXES = [
+  '.ssh',
+  '.gnupg',
+  '.aws',
+  '.claude-gui/cu-runtime',
+  '.claude-gui/browser-profiles',
+  '.claude-gui/managed-browser',
+];
 const NTFS_ADS_RE = /::\$[A-Za-z0-9_]+|:\$DATA\b/i;
 
 function normalizeProtectedRelForMatch(relPath) {
@@ -245,7 +253,7 @@ export function precheckProtectedLexical(rawPath, { includeAncestors = false, ho
   }
   const pathMod = isWin ? win32 : posix;
   const basePath = isWin ? stripWin32LongPrefix(stripped.path) : stripped.path;
-  if (isRuntimeDirPath(basePath, { includeAncestors, isWin })) {
+  if (isRuntimeDirPath(basePath, { includeAncestors, isWin }) || isManagedBrowserProtectedPath(rawPath, { includeAncestors, home, platform: isWin ? 'win32' : process.platform })) {
     return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '该文件受安全策略保护,不提供通用文件访问' };
   }
   const homeLex = pathMod.resolve(isWin ? stripWin32LongPrefix(home) : home);
@@ -318,10 +326,10 @@ export async function isProtectedHomePath(
     if (stripped.isUnsafeNetworkOrDevice || isWindowsNetworkPath(stripped.path, isWin ? 'win32' : 'posix')) return true;
     const candBase = isWin ? stripWin32LongPrefix(stripped.path) : stripped.path;
     const candLex = pathMod.resolve(candBase);
-    if (isRuntimeDirPath(candLex, { includeAncestors, isWin })) return true;
+    if (isRuntimeDirPath(candLex, { includeAncestors, isWin }) || isManagedBrowserProtectedPath(cand, { includeAncestors, home, platform: isWin ? 'win32' : process.platform })) return true;
     const candReal = await resolveBestEffortRealpath(candBase, { realpathFn, timeoutMs, isWin });
     if (candReal === REALPATH_TIMED_OUT) return true;
-    if (typeof candReal === 'string' && candReal && isRuntimeDirPath(candReal, { includeAncestors, isWin })) return true;
+    if (typeof candReal === 'string' && candReal && (isRuntimeDirPath(candReal, { includeAncestors, isWin }) || isManagedBrowserProtectedPath(candReal, { includeAncestors, home, platform: isWin ? 'win32' : process.platform }))) return true;
     for (const root of homeRoots) {
       for (const p of [candLex, candReal]) {
         if (typeof p !== 'string' || !p) continue;
@@ -403,6 +411,12 @@ export async function safePath(p) {
   // r250:电脑操控运行目录整棵子树一律拒绝(见 isCuaRuntimePath 注释)。
   if (isCuaRuntimePath(g.real)) {
     const err = new Error('该路径属于电脑操控运行目录,不提供访问');
+    err.status = 403;
+    throw err;
+  }
+  // r331b: 受管工作浏览器档案与独立内核目录整棵子树一律拒绝。
+  if (isManagedBrowserProtectedPath(p) || isManagedBrowserProtectedPath(g.real)) {
+    const err = new Error('该路径属于受管浏览器保护目录,不提供访问');
     err.status = 403;
     throw err;
   }
@@ -509,6 +523,10 @@ router.get('/files/list', async (req, res) => {
     const isLocal = isLocalReq(req);
     if (!isLocal && typeof req.query.path === 'string' && await isRemoteSensitiveHomePath(req.query.path, null, { home: HOME })) {
       return sendSensitiveLocalOnly(req, res, 'GET /api/files/list (sensitive dir)');
+    }
+    const lexBlocked = precheckProtectedLexical(req.query.path);
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
     }
     const real = await safePath(req.query.path);
     if (!isLocal && await isRemoteSensitiveHomePath(req.query.path, real, { home: HOME })) {
@@ -905,7 +923,7 @@ async function resolveOfficeRequestPath(rawPath, expectedExt) {
     throw new OfficeError(400, 'OFFICE_INVALID_PARAM', '无法解析目标文件路径');
   }
 
-  if (isCuaRuntimePath(gate.real) || isProtectedArtifactPath(rawPath, gate.real)) {
+  if (isCuaRuntimePath(gate.real) || isManagedBrowserProtectedPath(rawPath) || isManagedBrowserProtectedPath(gate.real) || isProtectedArtifactPath(rawPath, gate.real)) {
     throw new OfficeError(403, 'OFFICE_FORBIDDEN', '该路径受安全策略保护，禁止访问');
   }
 

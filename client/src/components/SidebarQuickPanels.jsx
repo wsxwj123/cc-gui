@@ -11,6 +11,7 @@ import {
   Cpu,
   FileDiff,
   FolderTree,
+  Globe,
   GripVertical,
   Image as ImageIcon,
   Layers,
@@ -53,6 +54,7 @@ const PANEL_ICONS = Object.freeze({
   market: Package,
   automations: Clock,
   artifacts: Layers,
+  browser: Globe,
   settings: Settings,
 });
 

@@ -155,6 +155,9 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/SkillsPanel.jsx', what: '单文件 .md 技能手输 ID 输入框(r332)', anchor: 'data-testid="skill-inline-md-id-input"', action: 'submitInlineMdId()' },
   { file: 'client/src/components/SkillSecurityAuditModal.jsx', what: '安全体检弹窗冲突另存新 ID 输入框(r332)', anchor: 'data-testid="skill-audit-rename-input"', action: 'handleCommit()' },
   { file: 'client/src/components/SidebarUpdateControl.jsx', what: '更新浮层未安装态手动指定 claude 路径输入框(r325b)', anchor: 'placeholder="claude 可执行文件的完整路径"', action: 'switchActive(manualPath.trim())' },
+  { file: 'client/src/components/WorkBrowserPanel.jsx', what: '工作浏览器地址栏输入框(r331b)', anchor: 'data-testid="mb-address-input"', action: 'submitAddressNavigation()' },
+  { file: 'client/src/components/WorkBrowserPanel.jsx', what: '工作浏览器侧栏安全评论输入框(r331b)', anchor: 'data-testid="mb-sidebar-comment-input"', action: 'submitSidebarComment()' },
+  { file: 'client/src/components/WorkBrowserPanel.jsx', what: '工作浏览器评论行内编辑输入框(r331b)', anchor: 'data-testid="mb-edit-comment-input"', action: 'submitEditAnnotation()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
@@ -182,6 +185,7 @@ const K5_LISTENERS = [
   { file: 'client/src/components/SkillSecurityAuditModal.jsx', what: '技能安全体检报告弹窗 Esc 关闭(r332)', anchor: 'const onEsc = (e) =>', action: 'handleCancelRef.current?.()' },
   { file: 'client/src/components/SkillPreviewModal.jsx', what: '内置精选中文技能预览弹窗 Esc 关闭(r332)', anchor: 'const onEsc = (e) =>', action: 'onCloseRef.current?.()' },
   { file: 'client/src/components/SidebarUpdateControl.jsx', what: '移动端更新毛玻璃模态 Esc 关闭(r325b)', within: 'export function MobileUpdateModalHost(', anchor: 'const onEsc = (e) =>', action: 'closeModal()' },
+  { file: 'client/src/components/BrowserImportModal.jsx', what: '工作浏览器本机资料导入对话框 Esc 关闭(r331b)', anchor: 'const onEsc = (e) =>', action: 'onCloseRef.current?.()' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
 for (const site of K5_LISTENERS) {

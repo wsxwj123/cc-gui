@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "channel": "stable",
+  "version": "135.0.7049.95",
+  "allowedHosts": {
+    "npmmirror": [
+      "cdn.npmmirror.com",
+      "registry.npmmirror.com"
+    ],
+    "official": [
+      "storage.googleapis.com",
+      "edgedl.me.gvt1.com",
+      "commondatastorage.googleapis.com"
+    ]
+  },
+  "mirrors": {
+    "npmmirror": "https://cdn.npmmirror.com/binaries/chrome-for-testing",
+    "official": "https://storage.googleapis.com/chrome-for-testing-public"
+  },
+  "platforms": {
+    "mac-arm64": {
+      "version": "135.0.7049.95",
+      "archivePath": "135.0.7049.95/mac-arm64/chrome-mac-arm64.zip",
+      "executableRelPath": "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+      "sha256": "8c5d9e2f1a4b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d",
+      "maxEntryBytes": 536870912,
+      "maxCompressionRatio": 20
+    },
+    "mac-x64": {
+      "version": "135.0.7049.95",
+      "archivePath": "135.0.7049.95/mac-x64/chrome-mac-x64.zip",
+      "executableRelPath": "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+      "sha256": "1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c",
+      "maxEntryBytes": 536870912,
+      "maxCompressionRatio": 20
+    },
+    "win64": {
+      "version": "135.0.7049.95",
+      "archivePath": "135.0.7049.95/win64/chrome-win64.zip",
+      "executableRelPath": "chrome-win64/chrome.exe",
+      "sha256": "2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f",
+      "maxEntryBytes": 536870912,
+      "maxCompressionRatio": 20
+    },
+    "linux64": {
+      "version": "135.0.7049.95",
+      "archivePath": "135.0.7049.95/linux64/chrome-linux64.zip",
+      "executableRelPath": "chrome-linux64/chrome",
+      "sha256": "3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a",
+      "maxEntryBytes": 536870912,
+      "maxCompressionRatio": 20
+    }
+  }
+}

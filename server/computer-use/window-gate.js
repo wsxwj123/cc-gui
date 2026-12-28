@@ -93,6 +93,7 @@ export function windowLoginCookieOk(req) {
 export function installWindowGate(app) {
   app.use((req, res, next) => {
     try {
+      if (req._mbGateVerified === true) return next();
       if (!isTauriHost() || !isLocalReq(req)) return next();
       const candidates = [];
       if (typeof req.normalizedPath === 'string' && req.normalizedPath) candidates.push(req.normalizedPath);
