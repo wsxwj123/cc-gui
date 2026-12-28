@@ -4,6 +4,7 @@
 // 单窗格列宽与拖柄自适应左右面板（零 container-type 劫持、存储不被篡改、TurnScrubber 避让、窄屏隐藏拖柄）。
 import {
   test, expect,
+  apiJson, getManifest,
   openMainSession, openSessionByPattern, ensureProjectExpanded, assertNoHorizontalOverflow,
 } from './helpers/ui.mjs';
 
@@ -212,53 +213,73 @@ test('T12 [B14] 子代理面包屑双路径显示主会话标题（独立会话 
   await overlayParent.click();
   await expect(page.locator('[data-cgui="subagent-view"]')).toHaveCount(0, { timeout: 8_000 });
 
-  // 3) 修改主会话自定义标题后，子代理面包屑同步更新
-  const rowToRename = page.locator('[data-cgui="session-row"]').filter({ hasText: 'R325B_MAIN_SESSION' }).first();
-  await rowToRename.hover();
-  await rowToRename.locator('[data-testid="session-actions-btn"]').click();
-  await page.getByRole('menuitem', { name: /重命名/ }).or(page.getByRole('button', { name: /重命名/ })).first().click();
-  const renameInput = page.locator('[data-cgui="sidebar"] input[type="text"], [data-cgui="sidebar"] input:not([type])').first();
-  await expect(renameInput, '应出现重命名输入框').toBeVisible({ timeout: 5_000 });
-  await renameInput.fill('R325B_RENAMED_PARENT_TITLE');
-  await renameInput.press('Enter');
-  await expect(page.locator('[data-testid="session-breadcrumb"]').first(), '主会话标题应更新为新标题').toContainText('R325B_RENAMED_PARENT_TITLE', { timeout: 8_000 });
+  // 3) 修改主会话自定义标题后，子代理面包屑同步更新（try/finally 还原自定义标题，防止污染后续串行用例）
+  const mainSid = getManifest().ids.MAIN_SID;
+  let renameBlockErr = null;
+  try {
+    const rowToRename = page.locator('[data-cgui="session-row"]').filter({ hasText: 'R325B_MAIN_SESSION' }).first();
+    await rowToRename.hover();
+    await rowToRename.locator('[data-testid="session-actions-btn"]').click();
+    await page.getByRole('menuitem', { name: /重命名/ }).or(page.getByRole('button', { name: /重命名/ })).first().click();
+    const renameInput = page.locator('[data-cgui="sidebar"] input[type="text"], [data-cgui="sidebar"] input:not([type])').first();
+    await expect(renameInput, '应出现重命名输入框').toBeVisible({ timeout: 5_000 });
+    await renameInput.fill('R325B_RENAMED_PARENT_TITLE');
+    const renameDone = page.waitForResponse(
+      (res) => res.url().includes('/api/prefs/custom-titles') && res.request().method() === 'PUT',
+      { timeout: 8_000 },
+    );
+    await renameInput.press('Enter');
+    const renameRes = await renameDone;
+    expect(renameRes.status(), '重命名主会话接口应返回 200').toBe(200);
+    await expect(page.locator('[data-testid="session-breadcrumb"]').first(), '主会话标题应更新为新标题').toContainText('R325B_RENAMED_PARENT_TITLE', { timeout: 8_000 });
 
-  // 覆层路径复核同步标题
-  await openOverlaySub();
-  await expect(page.locator('[data-testid="subagent-breadcrumb-parent"]').first(), '重命名后覆层父级面包屑应实时同步新标题').toContainText('R325B_RENAMED_PARENT_TITLE');
-  await page.locator('[data-testid="subagent-breadcrumb-parent"]').first().click();
-  await expect(page.locator('[data-cgui="subagent-view"]')).toHaveCount(0, { timeout: 8_000 });
+    // 覆层路径复核同步标题
+    await openOverlaySub();
+    await expect(page.locator('[data-testid="subagent-breadcrumb-parent"]').first(), '重命名后覆层父级面包屑应实时同步新标题').toContainText('R325B_RENAMED_PARENT_TITLE');
+    await page.locator('[data-testid="subagent-breadcrumb-parent"]').first().click();
+    await expect(page.locator('[data-cgui="subagent-view"]')).toHaveCount(0, { timeout: 8_000 });
 
-  // 若侧栏子代理入口存在，一并复核独立会话路径同步标题
-  const subItemAgain = page.locator('[data-cgui="sidebar"]').getByText('R325B 主会话子代理任务').first();
-  if (await subItemAgain.isVisible().catch(() => false)) {
-    await subItemAgain.click();
-    await expect(page.locator('[data-testid="breadcrumb-parent"]').first(), '重命名后独立会话路径父级面包屑应实时同步新标题').toContainText('R325B_RENAMED_PARENT_TITLE', { timeout: 8_000 });
-    await page.locator('[data-testid="breadcrumb-parent"]').first().click();
+    // 若侧栏子代理入口存在，一并复核独立会话路径同步标题
+    const subItemAgain = page.locator('[data-cgui="sidebar"]').getByText('R325B 主会话子代理任务').first();
+    if (await subItemAgain.isVisible().catch(() => false)) {
+      await subItemAgain.click();
+      await expect(page.locator('[data-testid="breadcrumb-parent"]').first(), '重命名后独立会话路径父级面包屑应实时同步新标题').toContainText('R325B_RENAMED_PARENT_TITLE', { timeout: 8_000 });
+      await page.locator('[data-testid="breadcrumb-parent"]').first().click();
+    }
+
+    // 4) 特殊字符（含 <img onerror>/<script> 与原型键 constructor）安全纯文本渲染防 XSS
+    await openSessionByPattern(page, /constructor/, { workspaceName: 'r325b-ws-alpha' });
+    const xssHeads = page.locator('[data-work-group-head]');
+    for (let i = 0; i < (await xssHeads.count()); i += 1) {
+      const h = xssHeads.nth(i);
+      if ((await h.getAttribute('aria-expanded')) !== 'true') await h.click().catch(() => {});
+    }
+    await page.getByRole('button', { name: '在子代理会话窗口打开' }).first().click();
+    await expect(page.locator('[data-cgui="subagent-view"]').first()).toBeVisible({ timeout: 8_000 });
+
+    const xssCheck = await page.evaluate(() => {
+      const p = document.querySelector('[data-testid="subagent-breadcrumb-parent"]');
+      return {
+        text: p ? (p.textContent || '') : '',
+        injectedImgCount: document.querySelectorAll('img[src="x"]').length,
+        xssHit: window.__r325bXssHit ?? null,
+      };
+    });
+    expect(xssCheck.text, '原型键名 constructor 与尖括号标签应原样纯文本显示').toContain('constructor');
+    expect(xssCheck.text, 'HTML 标签文本应作为纯文本展示而非被解析').toContain('<img');
+    expect(xssCheck.injectedImgCount, '严禁将标题中 HTML 解析为 DOM 节点').toBe(0);
+    expect(xssCheck.xssHit, '严禁执行标题中的任何脚本').toBeNull();
+  } catch (err) {
+    renameBlockErr = err;
+    throw err;
+  } finally {
+    const resetRes = await apiJson('PUT', '/api/prefs/custom-titles', { sessionId: mainSid, title: '' });
+    if (resetRes.status !== 200 || !resetRes.json?.ok) {
+      const msg = `T12 清理主会话自定义标题失败: HTTP ${resetRes.status} ${resetRes.text}`;
+      if (!renameBlockErr) throw new Error(msg);
+      console.error(msg);
+    }
   }
-
-  // 4) 特殊字符（含 <img onerror>/<script> 与原型键 constructor）安全纯文本渲染防 XSS
-  await openSessionByPattern(page, /constructor/, { workspaceName: 'r325b-ws-alpha' });
-  const xssHeads = page.locator('[data-work-group-head]');
-  for (let i = 0; i < (await xssHeads.count()); i += 1) {
-    const h = xssHeads.nth(i);
-    if ((await h.getAttribute('aria-expanded')) !== 'true') await h.click().catch(() => {});
-  }
-  await page.getByRole('button', { name: '在子代理会话窗口打开' }).first().click();
-  await expect(page.locator('[data-cgui="subagent-view"]').first()).toBeVisible({ timeout: 8_000 });
-
-  const xssCheck = await page.evaluate(() => {
-    const p = document.querySelector('[data-testid="subagent-breadcrumb-parent"]');
-    return {
-      text: p ? (p.textContent || '') : '',
-      injectedImgCount: document.querySelectorAll('img[src="x"]').length,
-      xssHit: window.__r325bXssHit ?? null,
-    };
-  });
-  expect(xssCheck.text, '原型键名 constructor 与尖括号标签应原样纯文本显示').toContain('constructor');
-  expect(xssCheck.text, 'HTML 标签文本应作为纯文本展示而非被解析').toContain('<img');
-  expect(xssCheck.injectedImgCount, '严禁将标题中 HTML 解析为 DOM 节点').toBe(0);
-  expect(xssCheck.xssHit, '严禁执行标题中的任何脚本').toBeNull();
 });
 
 test('T13 [B16a] 单窗格列宽自适应左右面板：containerType===normal、无偏好自动收敛、大屏 1080px 展开右面板收敛且不篡改存储与收起恢复、非法值回退', async ({ page }) => {
@@ -362,7 +383,10 @@ test('T13 [B16a] 单窗格列宽自适应左右面板：containerType===normal�
 
 test('T14 [B16b] 单窗格拖柄贴边对齐、拖至上限零回弹、TurnScrubber 避让零重叠与窄容器自动隐藏拖柄', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  await openMainSession(page, { cleanStorage: true });
+  await openMainSession(page, {
+    cleanStorage: true,
+    initStorage: { 'cgui-restore-last-session': '1' },
+  });
 
   // 1) 拖柄左右边缘紧贴实际生效内容列外侧（误差 <= 2px）
   const leftHandle = page.locator('[data-testid="chat-width-handle-left"]').first();
