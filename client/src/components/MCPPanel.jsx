@@ -1,6 +1,6 @@
 import React, { useEffect, useState, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Server, Package, FolderOpen, RefreshCw, Plug, Activity, Check, X, Plus, Pencil, Trash2, Zap, Download, ArrowLeft, LogIn, LogOut, Search, ChevronRight, MoreHorizontal } from './Icon.jsx';
+import { Server, Package, FolderOpen, RefreshCw, Plug, Activity, Check, X, Plus, Pencil, Trash2, Zap, Download, ArrowLeft, LogIn, LogOut, Search, ChevronRight, MoreHorizontal, Shield } from './Icon.jsx';
 import { BUILTIN_PLUGINS, pluginInstallErrorMessage, formatPluginReloadNotice } from '../utils/builtinPlugins.js';
 import { GitPluginInstallSection } from './GitPluginInstallSection.jsx';
 import { findBuiltinMcp } from '../utils/builtinMcpServers.js';
@@ -1040,10 +1040,20 @@ export function MCPPanel() {
       {/* CQ批次4:刷新按钮移到顶部(原来在最底部要滚到底才点得到)。强制 ?fresh=1 重读 ~/.claude.json。 */}
       <div className="flex items-center justify-between -mb-1">
         <h2 className="text-[11px] font-medium uppercase tracking-widest text-ink-faint font-body">MCP / 插件</h2>
-        <button onClick={() => { fetchData(false, true); if (wsCwd) readWsState(wsCwd); }} title="刷新(重读配置，看到刚用 claude mcp add / plugin install 添加的项)"
-          className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors">
-          <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />刷新
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-settings', { detail: { section: 'set-permissions' } }))}
+            title="前往设置管理 MCP 权限规则（允许 / 询问 / 拒绝）"
+            className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors"
+          >
+            <Shield size={12} />权限规则
+          </button>
+          <button onClick={() => { fetchData(false, true); if (wsCwd) readWsState(wsCwd); }} title="刷新(重读配置，看到刚用 claude mcp add / plugin install 添加的项)"
+            className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors">
+            <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />刷新
+          </button>
+        </div>
       </div>
       {/* ── r16-5 选项卡条(与主题弹层 App.jsx:432 逐字同款)──────────────── */}
       {restartHint && (

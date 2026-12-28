@@ -996,7 +996,7 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
   // r241(R225-1):带越界路径的请求(blockedPath)画成普通卡时(工作区内的路径询问),「记住」只有「仅此次」:没有「始终允许」,
   // 也没有「本会话内允许」(这类请求本来就不吃会话白名单,选了只会把工具名加进白名单、放行之后别的请求)。选项不出现,remember 就到不了
   // 'session'(卡片按请求 id 重建,本地状态不跨卡),doAllow 的分发判据不动(r55 红线)。
-  const noSession = !!req.blockedPath;
+  const noSession = !!req.blockedPath || req.noSession === true;
   const noAlways = dangerous || planNoAlways || !!req.bgAgent || noSession || req.noAlways === true || req.forcedConfirm === true;
   // r225 第 20c 条:「始终允许」将写入的规则(服务端算好放进挂起记录),「记住」选中「始终允许」时显示在按钮上方。
   const alwaysRules = Array.isArray(req.alwaysRules) ? req.alwaysRules.filter((r) => typeof r === 'string' && r) : [];
@@ -1414,6 +1414,7 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, onAut
       && p.autoModeUnchecked !== true && req.autoModeUnchecked !== true
       && p.requireUserConfirmed !== true && req.requireUserConfirmed !== true
       && p.defaultToNo !== true && req.defaultToNo !== true
+      && p.mustPrompt !== true && req.mustPrompt !== true
   );
   const resolveSame = async (req, decision) => {
     const others = matchesAcrossPanes(req);

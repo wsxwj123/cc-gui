@@ -156,7 +156,7 @@ export function requestUserDialog({ dialogKind, payload, toolUseID, sessionId, c
  */
 export function requestPermission({
   toolName, toolInput, sessionId, cwd, blockedPath, insideWorkspace, decisionReason, toolUseID, procId,
-  mustPrompt, forcedConfirm, noAlways, noAlwaysReason, decisionReasonType, authDirs, authDirRefused, alwaysRules,
+  mustPrompt, forcedConfirm, noAlways, noAlwaysReason, noSession, decisionReasonType, authDirs, authDirRefused, alwaysRules,
   suppressAlwaysAllowRule, autoModeUnchecked, defaultToNo, nonBlocking, decisionReasonCode, requireUserConfirmed,
 }) {
   return new Promise((resolve) => {
@@ -185,6 +185,7 @@ export function requestPermission({
       ...(forcedConfirm === true ? { forcedConfirm: true } : {}),
       ...(effectiveNoAlways ? { noAlways: true } : {}),
       ...(effectiveNoAlways && typeof noAlwaysReason === 'string' && noAlwaysReason ? { noAlwaysReason } : {}),
+      ...(noSession === true ? { noSession: true } : {}),
       ...(typeof decisionReasonType === 'string' && decisionReasonType ? { decisionReasonType } : {}),
       ...(suppressAlwaysAllowRule === true ? { suppressAlwaysAllowRule: true } : {}),
       ...(autoModeUnchecked === true ? { autoModeUnchecked: true } : {}),
@@ -455,12 +456,13 @@ router.post('/permissions/respond/:id', async (req, res) => {
 
   const reason = req.body?.reason || null;
   const updatedInput = req.body?.updatedInput;
-  // 阻塞式卡命中强制确认 / noAlways / suppressAlwaysAllowRule / autoModeUnchecked 时强制剥离 always，按仅本次放行处理。
+  // 阻塞式卡命中强制确认 / noAlways / suppressAlwaysAllowRule / autoModeUnchecked / permissions.ask 规则时强制剥离 always，按仅本次放行处理。
   const always = req.body?.always === true
     && slot.request?.forcedConfirm !== true
     && slot.request?.noAlways !== true
     && slot.request?.suppressAlwaysAllowRule !== true
-    && slot.request?.autoModeUnchecked !== true;
+    && slot.request?.autoModeUnchecked !== true
+    && slot.request?.decisionReasonType !== 'rule';
   const authorizeDir = ['session', 'permanent'].includes(req.body?.authorizeDir) ? req.body.authorizeDir : undefined;
   // content:kind 卡的结构化作答 —— elicitation 的表单值 / dialog 的 {result}。
   // byUser:标记这个终态来自用户界面(而非停止清卡/上游撤单)。kind 卡的翻译函数据此

@@ -45,6 +45,7 @@ import { ensureTrustInit } from './services/workspace-trust.js';
 import prefsRoutes, { readXsEnabledSync } from './routes/prefs.js';
 import mediaRoutes, { mediaBodyErrorHandler } from './routes/media.js';
 import cliCheckRoutes from './routes/cli-check.js';
+import diagnosticsRoutes from './routes/diagnostics.js';
 import permissionCheckRoutes from './routes/permission-check.js';
 import versionCheckRoutes from './routes/version-check.js';
 import downloadUpdateRoutes from './routes/download-update.js';
@@ -562,6 +563,7 @@ app.use('/api', workspaceTrustRoutes); // r249a 信任此工作区
 app.use('/api', prefsRoutes);
 app.use('/api', mediaRoutes);
 app.use('/api', cliCheckRoutes);
+app.use('/api', diagnosticsRoutes);
 app.use('/api', permissionCheckRoutes);
 app.use('/api', versionCheckRoutes);
 app.use('/api', downloadUpdateRoutes);

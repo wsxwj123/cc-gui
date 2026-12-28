@@ -132,6 +132,8 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/PermissionPrompt.jsx', what: '计划修改意见(⌘/Ctrl+Enter,~:217)', anchor: 'placeholder="告诉 Claude 该如何修改这份计划...（⌘/Ctrl+Enter 提交）"', action: 'submitRefine()' },
   { file: 'client/src/components/SubagentView.jsx', what: '历史子代理追问输入框(r317)', anchor: 'placeholder="向该历史子代理继续追问（保留原对话上下文，Enter 发送 / Shift+Enter 换行）…"', action: 'handleSendFollowup()' },
   { file: 'client/src/components/GitPluginInstallSection.jsx', what: 'Git 仓库插件直装 URL 输入框(r318)', anchor: 'data-testid="plugin-git-url-input"', action: 'handleInspectAndInstall()' },
+  { file: 'client/src/components/SettingsPanel.jsx', what: 'MCP 参数规则构造器模式输入框(r321)', anchor: 'data-testid="mcp-param-pattern-input"', action: 'addBuilderRule()' },
+  { file: 'client/src/components/SettingsPanel.jsx', what: '权限规则行内编辑输入框(r321)', anchor: 'data-testid="perm-rule-edit-input"', action: 'saveEditRule()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';

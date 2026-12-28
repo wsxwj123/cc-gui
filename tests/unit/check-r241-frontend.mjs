@@ -36,7 +36,7 @@ check('PermissionPrompt:工作区外路径卡只给没有 insideWorkspace 标记
 
 check('PermissionPrompt:带 blockedPath 的普通卡「记住」只有「仅此次」(不给「本会话内允许」与「始终允许」两个选项)', () => {
   const pp = src('client/src/components/PermissionPrompt.jsx');
-  assert.match(pp, /const noSession = !!req\.blockedPath;/);
+  assert.match(pp, /const noSession = !!req\.blockedPath \|\| req\.noSession === true;/);
   assert.match(pp, /const noAlways = dangerous \|\| planNoAlways \|\| !!req\.bgAgent \|\| noSession \|\| req\.noAlways === true \|\| req\.forcedConfirm === true;/);
   // 选项不出现,remember 到不了 'session';doAllow 的分发判据保持原样(r55 红线)
   assert.match(pp, /if \(remember === 'session'\) onWhitelistAndAllow\(req\);/);

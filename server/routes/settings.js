@@ -5,7 +5,7 @@ import { readFile, writeFile, mkdir, copyFile, unlink, readdir, rename, chmod, s
 import { existsSync } from 'fs';
 import { execFile, spawn } from 'child_process';
 import { promisify } from 'util';
-import { join, isAbsolute, dirname } from 'path';
+import path, { join, isAbsolute, dirname } from 'path';
 import { homedir } from 'os';
 import { randomUUID } from 'crypto';
 import { computeProviderFingerprint, hashProviderSecret, normalizeProviderBase } from '../utils/provider-env.js';
@@ -39,6 +39,16 @@ import { revealInFileManager } from '../utils/reveal-path.js';
 import { atomicWriteJson } from '../utils/atomic-json.js';
 import { withSettingsWriteLock } from '../utils/settings-lock.js';
 import { isSafeAlwaysAllowRule } from '../utils/permission-rules.js';
+import {
+  PERMISSION_RULE_LISTS,
+  MAX_RULES_PER_LIST,
+  isPlainObject,
+  hasProtoPollutionKey,
+  isValidRuleList,
+  validatePermissionRule,
+  validatePermissionsPatch,
+} from '../utils/permission-rule-validate.js';
+import { resolveEffectiveConfigDir } from '../services/diagnostics.js';
 import { revokeAllAutoDenialState } from '../services/auto-denial.js';
 import { dropAllAutoDenials } from './permissions.js';
 
@@ -50,6 +60,57 @@ const sendRouteError = (res, err) => (isConfigGuardError(err) ? sendConfigGuardE
 const router = Router();
 const SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
 const parseJsonStripBom = (raw) => JSON.parse(String(raw || '').replace(/^\uFEFF/, ''));
+
+export function resolveSettingsPath(env = process.env, home = homedir(), platform = process.platform) {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  return pathApi.join(resolveEffectiveConfigDir(env, home, platform), 'settings.json');
+}
+
+export function enqueueSettingsWrite(fn) {
+  return withSettingsWriteLock(fn);
+}
+
+/**
+ * 写盘前严格读取 settings.json：
+ * - 仅 ENOENT 按空对象 {} 处理；
+ * - 其余读取失败（EACCES / EISDIR / ELOOP / ENOTDIR 等）抛 409 CONFIG_UNREADABLE；
+ * - 空文件、非法 JSON 或顶层非纯对象抛 409 CONFIG_CORRUPT，原文件逐字节不动。
+ */
+export async function readSettingsFileForWrite(filePath) {
+  let raw;
+  try {
+    raw = await readFile(filePath, 'utf-8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { existed: false, data: {} };
+    const e = new Error('settings.json 无法读取，拒绝写入以免覆盖，请检查文件权限或路径状态');
+    e.status = 409;
+    e.code = 'CONFIG_UNREADABLE';
+    throw e;
+  }
+  const stripped = String(raw || '').replace(/^\uFEFF/, '');
+  if (!stripped.trim()) {
+    const e = new Error('settings.json 为空或已损坏，拒绝写入以免覆盖，请先手动修复');
+    e.status = 409;
+    e.code = 'CONFIG_CORRUPT';
+    throw e;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(stripped);
+  } catch {
+    const e = new Error('settings.json JSON 语法损坏，拒绝写入以免覆盖，请先手动修复');
+    e.status = 409;
+    e.code = 'CONFIG_CORRUPT';
+    throw e;
+  }
+  if (!isPlainObject(parsed)) {
+    const e = new Error('settings.json 顶层不是 JSON 对象，拒绝写入以免覆盖，请先手动修复');
+    e.status = 409;
+    e.code = 'CONFIG_CORRUPT';
+    throw e;
+  }
+  return { existed: true, data: parsed };
+}
 
 export { withSettingsWriteLock };
 
@@ -887,7 +948,7 @@ router.put('/settings-env', async (req, res) => {
 
 router.get('/settings', async (req, res) => {
   try {
-    const raw = await readFile(SETTINGS_PATH, 'utf-8');
+    const raw = await readFile(resolveSettingsPath(), 'utf-8');
     const parsed = parseJsonStripBom(raw);
     // Strip the bogus `_addProject` field that a prior buggy version of the
     // GUI may have written into settings.json. It's never meant to live here.
@@ -899,6 +960,178 @@ router.get('/settings', async (req, res) => {
     } else {
       res.status(500).json({ error: err.message });
     }
+  }
+});
+
+// r321: POST /api/settings/permissions/validate — 纯无副作用校验单条权限规则
+router.post('/settings/permissions/validate', (req, res) => {
+  const body = req.body;
+  if (!isPlainObject(body)) {
+    return res.status(400).json({ code: 'INVALID_INPUT', error: '请求体必须是 JSON 对象' });
+  }
+  const { list, rule } = body;
+  if (!isValidRuleList(list)) {
+    return res.status(400).json({ code: 'INVALID_RULE_LIST', error: 'list 必须是 allow、ask 或 deny' });
+  }
+  return res.status(200).json(validatePermissionRule(rule, list));
+});
+
+// r321: PUT /api/settings/permissions — 原子单步 CRUD 或整组写入 permissions（不调 noteSelfPermissionWrite，使常驻会话自动热刷新）
+router.put('/settings/permissions', async (req, res) => {
+  try {
+    const body = req.body;
+    if (!isPlainObject(body)) {
+      return res.status(400).json({ code: 'INVALID_INPUT', error: '请求体必须是 JSON 对象' });
+    }
+    const hasOp = Object.hasOwn(body, 'op') && body.op !== undefined;
+    const hasPermissions = Object.hasOwn(body, 'permissions') && body.permissions !== undefined;
+    if ((!hasOp && !hasPermissions) || (hasOp && hasPermissions)) {
+      return res.status(400).json({ code: 'INVALID_INPUT', error: '必须且仅能指定 op 或 permissions 之一' });
+    }
+
+    const settingsPath = resolveSettingsPath();
+
+    if (hasOp) {
+      const { op, list, rule, prevRule } = body;
+      if (op !== 'add' && op !== 'remove' && op !== 'update') {
+        return res.status(400).json({ code: 'INVALID_OP', error: 'op 仅支持 add、remove 或 update' });
+      }
+      if (!isValidRuleList(list)) {
+        return res.status(400).json({ code: 'INVALID_RULE_LIST', error: 'list 必须是 allow、ask 或 deny' });
+      }
+
+      let singleValidation = null;
+      if (op === 'add') {
+        singleValidation = validatePermissionRule(rule, list);
+        if (!singleValidation.valid) {
+          return res.status(400).json({ code: singleValidation.code, error: singleValidation.error });
+        }
+      } else if (op === 'remove') {
+        if (typeof rule !== 'string') {
+          return res.status(400).json({ code: 'INVALID_RULE_TYPE', error: '权限规则必须是字符串' });
+        }
+        if (rule.length === 0 || rule !== rule.trim()) {
+          return res.status(400).json({ code: 'EMPTY_OR_UNTRIMMED_RULE', error: '规则不能为空且不能包含首尾空白' });
+        }
+      } else if (op === 'update') {
+        if (typeof prevRule !== 'string' || prevRule.length === 0 || prevRule !== prevRule.trim()) {
+          return res.status(400).json({ code: 'INVALID_PREV_RULE', error: 'prevRule 必须是非空且无首尾空白的字符串' });
+        }
+        singleValidation = validatePermissionRule(rule, list);
+        if (!singleValidation.valid) {
+          return res.status(400).json({ code: singleValidation.code, error: singleValidation.error });
+        }
+      }
+
+      const result = await enqueueSettingsWrite(async () => {
+        const { data: current } = await readSettingsFileForWrite(settingsPath);
+        const perms = isPlainObject(current.permissions) ? { ...current.permissions } : {};
+        const curList = Array.isArray(perms[list]) ? [...perms[list]] : [];
+        const warnings = singleValidation
+          ? singleValidation.warnings.map((w) => ({ code: w.code, message: w.message, list, rule }))
+          : [];
+
+        if (op === 'add') {
+          if (curList.includes(rule)) {
+            return { status: 200, body: { ok: true, permissions: perms, warnings } };
+          }
+          if (curList.length >= MAX_RULES_PER_LIST) {
+            return {
+              status: 400,
+              body: { code: 'RULE_LIST_TOO_LARGE', error: `permissions.${list} 规则数量不能超过 ${MAX_RULES_PER_LIST} 条` },
+            };
+          }
+          perms[list] = [...curList, rule];
+          await atomicWriteJson(settingsPath, { ...current, permissions: perms });
+          return { status: 200, body: { ok: true, permissions: perms, warnings } };
+        }
+
+        if (op === 'remove') {
+          if (!curList.includes(rule)) {
+            return { status: 200, body: { ok: true, removed: false, permissions: perms, warnings: [] } };
+          }
+          const nextList = curList.filter((item) => item !== rule);
+          if (nextList.length > 0) perms[list] = nextList;
+          else delete perms[list];
+          const nextDoc = { ...current };
+          if (Object.keys(perms).length > 0) nextDoc.permissions = perms;
+          else delete nextDoc.permissions;
+          await atomicWriteJson(settingsPath, nextDoc);
+          return {
+            status: 200,
+            body: { ok: true, removed: true, permissions: Object.keys(perms).length > 0 ? perms : {}, warnings: [] },
+          };
+        }
+
+        // op === 'update'
+        const idx = curList.indexOf(prevRule);
+        if (idx === -1) {
+          return { status: 404, body: { code: 'RULE_NOT_FOUND', error: '要修改的原规则不存在' } };
+        }
+        const replaced = [...curList];
+        replaced[idx] = rule;
+        const deduped = [];
+        const seen = new Set();
+        for (const item of replaced) {
+          if (typeof item === 'string') {
+            if (seen.has(item)) continue;
+            seen.add(item);
+          }
+          deduped.push(item);
+        }
+        if (deduped.length > MAX_RULES_PER_LIST) {
+          return {
+            status: 400,
+            body: { code: 'RULE_LIST_TOO_LARGE', error: `permissions.${list} 规则数量不能超过 ${MAX_RULES_PER_LIST} 条` },
+          };
+        }
+        perms[list] = deduped;
+        await atomicWriteJson(settingsPath, { ...current, permissions: perms });
+        return { status: 200, body: { ok: true, permissions: perms, warnings } };
+      });
+      return res.status(result.status).json(result.body);
+    }
+
+    // 整组模式：{ permissions }
+    const nextPermsInput = body.permissions;
+    if (!isPlainObject(nextPermsInput) || hasProtoPollutionKey(nextPermsInput)) {
+      return res.status(400).json({ code: 'INVALID_PERMISSIONS_OBJECT', error: 'permissions 必须是普通对象且不能包含非法键' });
+    }
+
+    const result = await enqueueSettingsWrite(async () => {
+      const { data: current } = await readSettingsFileForWrite(settingsPath);
+      const patchCheck = validatePermissionsPatch(nextPermsInput, current.permissions);
+      if (!patchCheck.valid) {
+        return { status: 400, body: { code: patchCheck.code, error: patchCheck.error } };
+      }
+
+      const perms = isPlainObject(current.permissions) ? { ...current.permissions } : {};
+      for (const list of PERMISSION_RULE_LISTS) {
+        if (!Object.hasOwn(nextPermsInput, list)) continue;
+        const deduped = [...new Set(nextPermsInput[list])];
+        if (deduped.length > 0) perms[list] = deduped;
+        else delete perms[list];
+      }
+      const nextDoc = { ...current };
+      if (Object.keys(perms).length > 0) nextDoc.permissions = perms;
+      else delete nextDoc.permissions;
+      await atomicWriteJson(settingsPath, nextDoc);
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          permissions: Object.keys(perms).length > 0 ? perms : {},
+          warnings: patchCheck.warnings,
+        },
+      };
+    });
+    return res.status(result.status).json(result.body);
+  } catch (err) {
+    if (err?.status === 409 && (err?.code === 'CONFIG_CORRUPT' || err?.code === 'CONFIG_UNREADABLE')) {
+      return res.status(409).json({ code: err.code, error: err.message });
+    }
+    console.warn('[settings] PUT /settings/permissions error:', err?.code || err?.name || 'Error');
+    return res.status(500).json({ code: 'SETTINGS_WRITE_ERROR', error: '保存权限规则失败' });
   }
 });
 
@@ -1070,12 +1303,21 @@ router.put('/settings', async (req, res) => {
       }
     }
 
-    const writeRes = await withSettingsWriteLock(async () => {
-      let current = {};
-      try {
-        current = parseJsonStripBom(await readFile(SETTINGS_PATH, 'utf-8'));
-      } catch (err) {
-        if (err.code !== 'ENOENT') throw err;
+    const hasPermissionsField = Object.hasOwn(body, 'permissions');
+    if (hasPermissionsField) {
+      if (!isPlainObject(body.permissions) || hasProtoPollutionKey(body.permissions)) {
+        return res.status(400).json({ code: 'INVALID_PERMISSIONS_OBJECT', error: 'permissions 必须是普通对象且不能包含非法键' });
+      }
+    }
+
+    const settingsPath = resolveSettingsPath();
+    const writeRes = await enqueueSettingsWrite(async () => {
+      const { data: current } = await readSettingsFileForWrite(settingsPath);
+      if (hasPermissionsField) {
+        const patchCheck = validatePermissionsPatch(body.permissions, current.permissions);
+        if (!patchCheck.valid) {
+          return { status: 400, body: { code: patchCheck.code, error: patchCheck.error } };
+        }
       }
       // Also scrub any pre-existing `_addProject` pollution from earlier bug.
       delete current._addProject;
@@ -1098,11 +1340,14 @@ router.put('/settings', async (req, res) => {
           try { await assertPublicBaseURL(updated.env[k]); } catch (e) { return { status: e.status || 400, body: { error: e.message } }; }
         }
       }
-      await atomicWriteJson(SETTINGS_PATH, updated);
+      await atomicWriteJson(settingsPath, updated);
       return { status: 200, body: { ...updated, ...(addedHash ? { addedHash, addedPath, noGitHead, ...gitProbe } : {}) } };
     });
     res.status(writeRes.status).json(writeRes.body);
   } catch (err) {
+    if (err?.status === 409 && (err?.code === 'CONFIG_CORRUPT' || err?.code === 'CONFIG_UNREADABLE')) {
+      return res.status(409).json({ code: err.code, error: err.message });
+    }
     res.status(500).json({ error: err.message });
   }
 });
