@@ -1056,7 +1056,7 @@ export function getActiveChatProcesses() {
       usable: slotUsable(slot),
       turnEpoch: slot.turnEpoch | 0,
       liveTasks: slot.liveTasks instanceof Map ? slot.liveTasks.size : 0,
-      ...(slot.liveTasks instanceof Map
+      ...(slot.exitCode === null && !slot.pumpEnded && slot.liveTasks instanceof Map
         ? (() => {
             const subs = [];
             const bgs = [];
