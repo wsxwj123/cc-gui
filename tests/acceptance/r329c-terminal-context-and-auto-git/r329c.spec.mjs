@@ -72,6 +72,13 @@ test('T02 添加工作区路径弹窗：新不存在目录与空目录默认勾�
   const pageErrors = [];
   page.on('pageerror', (e) => pageErrors.push(String(e)));
 
+  // 参照 r147-keys.spec.mjs：无头浏览器拦截原生目录选择器走路径弹窗回退，避免在 macOS 弹出真实系统选择框挂起
+  await page.route('**/api/pick-directory', (route) => route.fulfill({
+    status: 500,
+    contentType: 'application/json',
+    body: JSON.stringify({ error: 'headless-fallback-to-path-dialog' }),
+  }));
+
   await openBaseSession(page);
 
   const openAddDialog = async () => {
