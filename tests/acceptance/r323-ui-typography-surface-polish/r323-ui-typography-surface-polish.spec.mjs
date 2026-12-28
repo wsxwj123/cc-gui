@@ -741,6 +741,8 @@ test('T12 [B-THEME-2] 悬停态浅暗深亮清晰可辨；设置诊断状态块�
     await page.keyboard.press('Escape').catch(() => {});
     await switchTheme(page, mode, fam);
     await page.locator('[data-cgui="settings-btn"]').first().click();
+    await expect(page.getByPlaceholder(/搜索设置/).first()).toBeVisible({ timeout: 10_000 });
+    await envTab.click();
     await expect(page.getByText(/r323-broken-agent\.md/).first()).toBeVisible({ timeout: 10_000 });
 
     const badges = await page.evaluate(() => {
@@ -753,7 +755,9 @@ test('T12 [B-THEME-2] 悬停态浅暗深亮清晰可辨；设置诊断状态块�
       };
       const items = [...document.querySelectorAll('span, div')].filter((e) => {
         const t = e.textContent?.trim() || '';
-        return t.length > 0 && t.length <= 24 && e.children.length === 0 && /警告|异常|损坏|错误|生效|正常|只读/.test(t) && e.getBoundingClientRect().width > 0;
+        if (!(t.length > 0 && t.length <= 24 && e.children.length === 0 && /警告|异常|损坏|错误|生效|正常|只读/.test(t) && e.getBoundingClientRect().width > 0)) return false;
+        const selfAlpha = Number((norm(getComputedStyle(e).backgroundColor).match(/rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\)/) || [])[1] || 0);
+        return selfAlpha >= 0.04;
       }).slice(0, 20);
       return items.map((e) => {
         const chain = [];
@@ -761,7 +765,7 @@ test('T12 [B-THEME-2] 悬停态浅暗深亮清晰可辨；设置诊断状态块�
         return { text: e.textContent.trim(), fg: norm(getComputedStyle(e).color), chain };
       });
     });
-    expect(badges.length, `${mode}/${fam} 设置页应采到语义状态文字`).toBeGreaterThan(0);
+    expect(badges.length, `${mode}/${fam} 设置页应采到至少 2 个带语义底色的状态徽章`).toBeGreaterThanOrEqual(2);
     for (const b of badges) {
       let bg = { r: 255, g: 255, b: 255, a: 1 };
       const canvas = parseRgba(b.chain[b.chain.length - 1]);
