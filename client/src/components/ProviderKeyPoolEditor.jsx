@@ -27,6 +27,7 @@ export function ProviderKeyPoolEditor({
   backupKeys,
   onBackupKeysChange,
   primarySnapshot,
+  hasPrimaryInput = false,
   onPoolReset,
   inputCls,
 }) {
@@ -34,7 +35,8 @@ export function ProviderKeyPoolEditor({
   const [resettingId, setResettingId] = useState('');
 
   const items = Array.isArray(backupKeys) ? backupKeys : [];
-  const enabledCount = items.filter((k) => k.enabled !== false).length + (primarySnapshot?.hasKey ? 1 : 0);
+  const hasPrimary = isEdit ? Boolean(primarySnapshot?.hasKey || hasPrimaryInput) : Boolean(hasPrimaryInput);
+  const enabledCount = items.filter((k) => k.enabled !== false).length + (hasPrimary ? 1 : 0);
   const hasFault = [primarySnapshot, ...items].some((k) => k && (k.status === 'cooling' || k.status === 'invalid'));
 
   const addBackup = () => {
@@ -75,7 +77,7 @@ export function ProviderKeyPoolEditor({
     if (!isEdit || !providerId) return;
     setResettingId(keyId || '__all__');
     try {
-      const r = await fetch(`/api/custom-providers/${providerId}/key-pool/reset`, {
+      const r = await fetch(`/api/custom-providers/${encodeURIComponent(providerId)}/key-pool/reset`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(keyId ? { keyId } : {}),
@@ -110,7 +112,7 @@ export function ProviderKeyPoolEditor({
           <span className="truncate">备用密钥池与轮换（已配 {items.length}/{MAX_BACKUP_KEYS} 枚备用）</span>
         </span>
         <span className={`shrink-0 text-[10px] whitespace-nowrap ${hasFault ? 'text-warning' : 'text-ink-faint/80'}`}>
-          {hasFault ? '有故障槽位' : (enabledCount > 1 ? '多 Key 启用' : '单 Key')}
+          {hasFault ? '有故障槽位' : (enabledCount > 1 ? `多 Key 启用（${enabledCount}）` : (enabledCount === 1 ? '单 Key' : '未配置密钥'))}
         </span>
       </button>
 

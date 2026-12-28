@@ -14995,6 +14995,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
         backupKeys={backupKeys}
         onBackupKeysChange={(next) => { setBackupKeys(next); setBackupKeysDirty(true); }}
         primarySnapshot={primaryKeySnap}
+        hasPrimaryInput={!!apiKey.trim()}
         onPoolReset={(nextPool) => {
           setPrimaryKeySnap(nextPool.find((k) => k.isPrimary) || primaryKeySnap);
           setBackupKeys((prev) => prev.map((row) => {

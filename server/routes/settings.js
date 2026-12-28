@@ -2762,6 +2762,21 @@ router.delete('/custom-providers/:id', (req, res) => serializeProviderOp(async (
     if (next.length === list.length) return res.status(404).json({ error: 'not found' });
     await writeCustomProviders(next);
     customKeyPools.delete(req.params.id);
+    // r328: 若删除的是当前活跃代理 Provider，同步清空内存 upstream 与对应 active marker，防止已删密钥驻留内存
+    try {
+      const oaActive = JSON.parse(await readFile(OPENAI_ACTIVE_PATH, 'utf-8'));
+      if (oaActive?.providerId === req.params.id) {
+        setOpenAIUpstream(null);
+        await unlink(OPENAI_ACTIVE_PATH).catch(() => {});
+      }
+    } catch {}
+    try {
+      const anActive = JSON.parse(await readFile(ANTHROPIC_ACTIVE_PATH, 'utf-8'));
+      if (anActive?.providerId === req.params.id) {
+        setAnthropicUpstream(null);
+        await unlink(ANTHROPIC_ACTIVE_PATH).catch(() => {});
+      }
+    } catch {}
     // r78:顺手清掉它的头像文件(上传形态才有文件)。删了 provider 还留着图 = 目录只涨不减。
     await deleteAvatarFile(list.find((p) => p.id === req.params.id)?.avatar);
     if ((await readActiveProviderId()) === req.params.id) await unlink(ACTIVE_PROVIDER_PATH).catch(() => {});
