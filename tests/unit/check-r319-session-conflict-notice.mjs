@@ -8,9 +8,11 @@
 // Run: node tests/unit/check-r319-session-conflict-notice.mjs
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   detectProviderMismatch,
   isExternalSessionWrite,
@@ -41,6 +43,31 @@ function check(name, fn) {
     failed += 1;
     console.log(`  ✗ ${name}\n      ${String(err?.message || err).split('\n').join('\n      ')}`);
   }
+}
+
+async function checkAsync(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`  ✓ ${name}`);
+  } catch (err) {
+    failed += 1;
+    console.log(`  ✗ ${name}\n      ${String(err?.message || err).split('\n').join('\n      ')}`);
+  }
+}
+
+async function pickFreePort() {
+  const forbidden = new Set([6677, 6689, 6710, 8788, 8789, 8798, 8799]);
+  for (let p = 6711; p <= 6739; p += 1) {
+    if (forbidden.has(p)) continue;
+    const ok = await new Promise((resolve) => {
+      const s = net.createServer();
+      s.once('error', () => resolve(false));
+      s.listen(p, '127.0.0.1', () => s.close(() => resolve(true)));
+    });
+    if (ok) return p;
+  }
+  throw new Error('端口段 6711-6739 无可用端口');
 }
 
 function makeMemoryStorage() {
@@ -383,6 +410,13 @@ check('computeProviderFingerprint: 本地 openai-active / anthropic-active 环�
     const fpAn2 = computeProviderFingerprint({ settingsPath, openaiActivePath: oaPath, anthropicActivePath: anPath });
     assert.notEqual(fpAn1, fpAn2, 'Anthropic 本地代理更换上游 Token 后 providerFp 必须变化');
     assert.ok(!fpAn1.includes(tok1) && !fpAn2.includes(tok2), 'Anthropic 代理指纹绝不得泄露明文 Token');
+
+    // 残留同一孤儿 marker 时，不同本地回环端口/路径仍须产出不同 providerFp，避免碰撞
+    fs.writeFileSync(settingsPath, JSON.stringify({
+      env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:8789/alt', ANTHROPIC_AUTH_TOKEN: 'sk-cgui-anthropic-proxy' },
+    }));
+    const fpAnAlt = computeProviderFingerprint({ settingsPath, openaiActivePath: oaPath, anthropicActivePath: anPath });
+    assert.notEqual(fpAnAlt, fpAn2, '不同本地回环端口或路径即使共享残留 marker 也必须产出不同 providerFp');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -453,14 +487,19 @@ check('computeProviderFingerprint: URL 含 userinfo/?key 不泄密、尾斜杠�
   }
 });
 
-// ── 5. 前端接入与安全修正锚点核验 ─────────────────────────────
-check('useWebSocket.js 与 App.jsx 具备 r319 完整事件、横幅、防篡改建档与干净草稿锚点', () => {
+// ── 5. 前端接入、后端导入与 /api/health 运行态核验 ───────────
+check('useWebSocket.js / App.jsx / server/index.js 具备完整接入与导入锚点', () => {
+  const srvSrc = fs.readFileSync(path.join(root, 'server', 'index.js'), 'utf8');
+  assert.match(srvSrc, /import\s*\{[^}]*\breadFileSync\b[^}]*\}\s*from\s*['"]fs['"]/, 'server/index.js 须导入 readFileSync');
+
   const wsSrc = fs.readFileSync(path.join(root, 'client', 'src', 'hooks', 'useWebSocket.js'), 'utf8');
   assert.ok(wsSrc.includes('export function sendSessionFocus('), 'useWebSocket 须导出 sendSessionFocus');
   assert.ok(wsSrc.includes("case 'session-peers':"), 'useWebSocket 须处理 session-peers 帧');
   assert.ok(wsSrc.includes('latestFocusSessionIds.includes(data.sessionId)'), '迟到 session-peers 帧须按当前聚焦列表过滤');
   assert.ok(wsSrc.includes("'cgui:session-peers'"), 'useWebSocket 须派发 cgui:session-peers');
   assert.ok(wsSrc.includes('providerFp: data.providerFp || null'), 'provider-change 须附带 detail.providerFp');
+  assert.ok(wsSrc.includes('function clearSessionPeersCache('), 'useWebSocket 须定义 clearSessionPeersCache');
+  assert.ok((wsSrc.match(/clearSessionPeersCache\(\)/g) || []).length >= 3, '断连/切前台重连/卸载三处均须调用 clearSessionPeersCache()');
 
   const appSrc = fs.readFileSync(path.join(root, 'client', 'src', 'App.jsx'), 'utf8');
   assert.ok(appSrc.includes('data-testid="session-conflict-notice"'), 'App.jsx 须渲染 session-conflict-notice');
@@ -468,12 +507,76 @@ check('useWebSocket.js 与 App.jsx 具备 r319 完整事件、横幅、防篡改
   assert.ok(appSrc.includes('sendSessionFocus('), 'App.jsx 须上报聚焦会话列表');
   assert.ok(appSrc.includes('readDismissedProviderFp(sid) === currentProviderInfo.providerFp'), '自动建档须跳过已忽略指纹');
 
+  const repairIdx = appSrc.indexOf("runHistoryOp(sessionId, 'repair-official-compat'");
+  assert.ok(repairIdx >= 0);
+  const repairSlice = appSrc.slice(Math.max(0, repairIdx - 120), repairIdx + 220);
+  assert.ok(repairSlice.includes('markSessionSelfWrite(sessionId)'), 'repair-official-compat 前后须调用 markSessionSelfWrite');
+
+  const postChatIdx = appSrc.indexOf('postChat: async (body, { signal } = {}) => {');
+  assert.ok(postChatIdx >= 0);
+  const postChatSlice = appSrc.slice(postChatIdx, postChatIdx + 420);
+  assert.ok(postChatSlice.includes('markSessionSelfWrite(body.sessionId)'), 'backgroundDrain postChat 须调用 markSessionSelfWrite');
+
   const bannerIdx = appSrc.indexOf('data-testid="session-provider-mismatch-notice"');
   assert.ok(bannerIdx >= 0);
   const bannerSlice = appSrc.slice(bannerIdx, bannerIdx + 1600);
   assert.ok(!bannerSlice.includes('migrateSessionKey'), '提醒条「新建会话」绝不得调用 migrateSessionKey');
   assert.ok(bannerSlice.includes("firstPrompt: '新会话'"), '提醒条「新建会话」须按标准口径构造干净草稿');
   assert.ok(bannerSlice.includes('setPaneMessages(i, [], null)'), '提醒条「新建会话」须经 paneIndexNow() 清空窗格消息');
+});
+
+await checkAsync('运行态核查: server/index.js 启动后 GET /api/health 返回非空字符串 version', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'r319-health-'));
+  const port = await pickFreePort();
+  const preload = path.join(root, 'tests', 'unit', 'q8-helpers', 'cu-preload.mjs');
+  const entry = path.join(root, 'server', 'index.js');
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) {
+    if (k.startsWith('ANTHROPIC_') || k.startsWith('CLAUDE_CODE_')) delete env[k];
+  }
+  for (const k of ['CLAUDE_CONFIG_DIR', 'CGUI_ENABLE_LOCAL_ROUTES', 'CGUI_WATCHDOG', 'CGUI_TAURI', 'CGUI_OPEN_BROWSER']) {
+    delete env[k];
+  }
+  Object.assign(env, {
+    HOME: home,
+    USERPROFILE: home,
+    CU_TEST_HOME: home,
+    PORT: String(port),
+    HOST: '127.0.0.1',
+    CGUI_DISABLE_FILE_WATCHER: '1',
+    CGUI_OPEN_BROWSER: '0',
+  });
+  const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, entry], {
+    cwd: home,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  let done = false;
+  child.stdout.on('data', (d) => { stdout += d; });
+  child.stderr.on('data', (d) => { stderr += d; });
+  child.once('exit', () => { done = true; });
+  try {
+    const deadline = Date.now() + 15000;
+    while (!stdout.includes('server READY') && !done && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.ok(stdout.includes('server READY'), `后端未就绪，stderr=${stderr}`);
+    const res = await fetch(`http://127.0.0.1:${port}/api/health`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(typeof body.version, 'string', `GET /api/health 须返回字符串 version，实际=${JSON.stringify(body)}`);
+    assert.ok(body.version.trim().length > 0, `GET /api/health version 不得为空，实际=${JSON.stringify(body)}`);
+  } finally {
+    if (!done) {
+      try { child.kill('SIGTERM'); } catch {}
+      const stopEnd = Date.now() + 3000;
+      while (!done && Date.now() < stopEnd) await new Promise((r) => setTimeout(r, 40));
+      if (!done) { try { child.kill('SIGKILL'); } catch {} }
+    }
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });
 
 console.log(`\ncheck-r319-session-conflict-notice: 通过 ${passed} 项，失败 ${failed} 项`);

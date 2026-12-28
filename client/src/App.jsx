@@ -4185,7 +4185,9 @@ function RepairCompatModal({ sessionId, projectHash, onClose, onHint, onCleaned,
     let out;
     try {
       // R25:清理同样走两步流(预览算具体兼容变换,提交才落盘)。
+      markSessionSelfWrite(sessionId);
       const res = await runHistoryOp(sessionId, 'repair-official-compat', { projectHash: projectHash || '' });
+      markSessionSelfWrite(sessionId);
       out = res.ok
         ? classifyRepairOutcome(200, res.data)
         : classifyRepairOutcome(res.status, { error: res.error, code: res.code });
@@ -15694,9 +15696,11 @@ export default function App() {
       store: useStore,
       runId: RUN_ID,
       postChat: async (body, { signal } = {}) => {
+        if (typeof body?.sessionId === 'string' && body.sessionId) markSessionSelfWrite(body.sessionId);
         const r = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
         let json = null;
         try { json = await r.json(); } catch { /* 不是 JSON:按结果不明处理 */ }
+        if (typeof body?.sessionId === 'string' && body.sessionId) markSessionSelfWrite(body.sessionId);
         return { status: r.status, body: json };
       },
       getServerEpoch: () => serverEpochCache || fetchServerEpoch(),

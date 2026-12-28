@@ -27,7 +27,6 @@ export function stripInheritedProviderEnv(env = process.env) {
   return env;
 }
 
-const LOCAL_PROXY_PORTS = new Set(['8788', '8789', '8798', '8799']);
 const ANTHROPIC_PROXY_PORTS = new Set(['8789', '8799']);
 
 function stripUtf8Bom(raw) {
@@ -158,7 +157,7 @@ export function computeProviderFingerprint({
   const norm = normalizeProviderBase(rawBase);
   const proxyHit = readActiveProxyMarker({ norm, openaiActivePath, anthropicActivePath });
 
-  if (proxyHit && (LOCAL_PROXY_PORTS.has(norm.port) || norm.isLoopback)) {
+  if (proxyHit) {
     const { kind, marker } = proxyHit;
     const providerId = typeof marker.providerId === 'string' ? marker.providerId.trim() : '';
     const markerBaseNorm = (typeof marker.baseURL === 'string' && marker.baseURL.trim())
@@ -173,6 +172,7 @@ export function computeProviderFingerprint({
     ].join('|');
     const digestSource = [
       kind,
+      norm.base,
       providerId,
       upstreamBase,
       markerSecretSource,

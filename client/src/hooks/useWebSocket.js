@@ -260,6 +260,24 @@ let activeWsForFocus = null;
 let latestFocusSessionIds = [];
 const latestPeersBySession = new Map();
 
+function clearSessionPeersCache() {
+  if (latestPeersBySession.size === 0) return;
+  const staleSids = [];
+  for (const [sid, peers] of latestPeersBySession.entries()) {
+    if (peers > 1) staleSids.push(sid);
+  }
+  latestPeersBySession.clear();
+  if (typeof window !== 'undefined') {
+    for (const sid of staleSids) {
+      try {
+        window.dispatchEvent(new CustomEvent('cgui:session-peers', {
+          detail: { sessionId: sid, peers: 1 },
+        }));
+      } catch {}
+    }
+  }
+}
+
 function normalizeFocusSessionIds(sessionIds) {
   if (!Array.isArray(sessionIds)) return [];
   const out = [];
@@ -598,7 +616,7 @@ export function useWebSocket() {
       ws.onclose = () => {
         if (activeWsForFocus === ws) {
           activeWsForFocus = null;
-          latestPeersBySession.clear();
+          clearSessionPeersCache();
         }
         if (cancelled) return;
         reconnectRef.current = setTimeout(connect, 3000);
@@ -645,7 +663,7 @@ export function useWebSocket() {
         if (ws) {
           if (activeWsForFocus === ws) {
             activeWsForFocus = null;
-            latestPeersBySession.clear();
+            clearSessionPeersCache();
           }
           ws.onclose = null;
           try { ws.close(); } catch {}
@@ -670,7 +688,7 @@ export function useWebSocket() {
       if (wsRef.current) {
         if (activeWsForFocus === wsRef.current) {
           activeWsForFocus = null;
-          latestPeersBySession.clear();
+          clearSessionPeersCache();
         }
         wsRef.current.onclose = null; // prevent reconnect after unmount
         try { wsRef.current.close(); } catch {}
