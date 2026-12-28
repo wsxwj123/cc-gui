@@ -563,11 +563,16 @@ function FontPicker() {
     const selected = readingFont === e.key;
     const faved = favorites.includes(e.key);
     return (
-      <div key={e.key} onClick={() => setReadingFont(e.key)}
-        className={`flex items-center gap-2 rounded-lg px-2 py-1.5 cursor-pointer transition-colors ${selected ? 'bg-accent/12' : 'hover:bg-canvas-warm'}`}>
-        <span className="flex-1 min-w-0 truncate text-[13px] text-ink" style={{ fontFamily: e.css }} title={e.name}>{e.name}</span>
-        {selected && <Check size={14} className="text-accent shrink-0" />}
-        <button onClick={(ev) => { ev.stopPropagation(); toggleFav(e.key); }}
+      <div key={e.key}
+        className={`flex items-center gap-1 rounded-lg px-2 py-1 transition-colors ${selected ? 'bg-accent/12' : 'hover:bg-canvas-warm'}`}>
+        <button type="button" onClick={() => setReadingFont(e.key)}
+          className="flex-1 min-w-0 flex items-center gap-2 py-0.5 text-left cursor-pointer"
+          aria-pressed={selected}
+          title={e.name}>
+          <span className="flex-1 min-w-0 truncate text-[13px] text-ink" style={{ fontFamily: e.css }}>{e.name}</span>
+          {selected && <Check size={14} className="text-accent shrink-0" />}
+        </button>
+        <button type="button" onClick={(ev) => { ev.stopPropagation(); toggleFav(e.key); }}
           className="shrink-0 p-0.5 text-ink-faint hover:text-amber-500" title={faved ? '取消收藏' : '收藏（置顶）'}>
           <Star size={14} className={faved ? 'fill-amber-400 text-amber-400' : ''} />
         </button>
@@ -676,7 +681,7 @@ function ThemeAppearanceBody() {
           <div className="space-y-1.5">
             <div className="flex items-center gap-2">
               <Type size={12} className="text-ink-muted" />
-              <span className="text-[11px] text-ink font-body font-medium">对话正文字体</span>
+              <span className="text-[11px] text-ink font-body font-medium">界面与正文字体</span>
             </div>
             <FontPicker />
           </div>
@@ -747,9 +752,9 @@ function ThemeToggle() {
         aria-haspopup="dialog"
         aria-expanded={open}
         className="min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[11px] font-body"
-        title="主题与外观">
+        title="外观">
         <ToneIcon size={13} className="shrink-0" />
-        <span className="ctrl-label whitespace-nowrap">主题</span>
+        <span className="ctrl-label whitespace-nowrap">外观</span>
         <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {/* Layout C:统一走 AnchoredPopover(portal 顶层 + 视口边界钳制),不再受顶栏 overflow-hidden 裁切;
@@ -2511,7 +2516,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
           ) : (
             <SessionRowStatus sessionId={session.sessionId} running={running} isSelected={isSelected} />
           )}
-          <span className="text-[13px] text-ink-soft truncate font-body min-w-0">
+          <span className={`text-[13px] truncate font-body min-w-0 ${isSelected ? 'font-semibold text-ink' : 'text-ink-soft'}`}>
             {resolveSessionTitle(session, customTitle, autoTitle) || '(空会话)'}
           </span>
           {projectLabel && (
@@ -2528,19 +2533,27 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
               </span>
             </span>
           )}
+          {!selMode && isSelected && (
+            <span
+              data-cgui="session-active-dot"
+              aria-hidden="true"
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${xsUnread > 0 ? '' : 'ml-auto'} transition-opacity ${menuOpen ? 'opacity-0' : 'md:group-hover:opacity-0'}`}
+              style={{ background: 'var(--cgui-brand)' }}
+            />
+          )}
         </div>
       )}
-      {/* r11-p3-3(dsh 式):5 图标横排撤销,行尾只留 ⋯ 触发钮(hover/选中/菜单开时可见,
+      {/* r11-p3-3(dsh 式):5 图标横排撤销,行尾只留 ⋯ 触发钮(hover/菜单开时可见,
           触屏常显),全部操作收进 AnchoredPopover 菜单。菜单是 portal 自管外点/Esc 的
           既有组件;会话行不在任何自关弹层内,无 p2-2 型误关面(SkinManagerDialog 那类
           让位机制不需要)。删除项走既有 confirmDialog。 */}
       {!renaming && !selMode && (
-      <div data-cgui="session-actions" className={`absolute top-1.5 right-1 flex items-center transition-opacity ${(menuOpen || isSelected) ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100'}`}>
+      <div data-cgui="session-actions" className={`absolute top-1.5 right-1 flex items-center transition-opacity ${menuOpen ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100'}`}>
         <button
           ref={menuBtnRef}
           data-testid="session-actions-btn"
           onClick={(e) => { e.stopPropagation(); setMenuOpen((v) => !v); }}
-          className={`p-1 rounded-md md:bg-canvas-warm hover:bg-canvas-deep/60 transition-colors ${menuOpen ? 'bg-canvas-deep/60' : ''}`}
+          className={`p-1 rounded-md ${isSelected ? 'md:bg-[var(--cgui-surface-elevated)]' : 'md:bg-canvas-warm'} hover:bg-canvas-deep/60 transition-colors ${menuOpen ? 'bg-canvas-deep/60' : ''}`}
           title="会话操作"
         >
           <MoreHorizontal size={14} className="text-ink-muted" />
@@ -3270,11 +3283,12 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
               data-testid="home-send"
               onClick={submit}
               disabled={!!attachmentBlockReason(attachments) || (!text.trim() && attachments.length === 0) || !project}
-              className="ml-auto btn-accent shrink-0 w-8 h-8 rounded-full flex items-center justify-center disabled:opacity-40"
+              className="ml-auto btn-accent shrink-0 h-8 px-3.5 max-md:w-8 max-md:px-0 rounded-control text-[12px] font-medium inline-flex items-center justify-center gap-1.5 max-md:gap-0 disabled:opacity-40"
               title="发送"
               aria-label="发送"
             >
-              <Send size={14} className="text-white -mr-0.5" />
+              <span className="cgui-action-label max-md:hidden">发送</span>
+              <Send size={13} className="shrink-0" />
             </button>
           </div>
           {/* r97:与会话内同一套斜杠命令 / @ 引用。位置固定在工具行之后:插到 textarea 之前会顶掉
@@ -15454,7 +15468,7 @@ function MobileAppearancePage({ push }) {
           options={[{ label: '小', value: 0.9 }, { label: '中', value: 1 }, { label: '大', value: 1.2 }, { label: '超大', value: 1.45 }]
             .map((o) => ({ ...o, active: Math.abs(uiFontScale - o.value) < 0.03 }))} />
       </div>
-      <MobileMenuRow icon={Type} label="对话正文字体" value={fontName} onClick={() => push('readingfont')} />
+      <MobileMenuRow icon={Type} label="界面与正文字体" value={fontName} onClick={() => push('readingfont')} />
       <div className="px-4 pt-2 pb-2 text-[11px] text-ink-faint font-body">对话显示</div>
       <MobileMenuRow icon={MessageSquare} label="聊天模式" value={chatMode ? '开' : '关'} chevron={false} onClick={() => setChatMode(!chatMode)} />
       <div className="px-4 pt-1 text-[10px] text-ink-faint font-body leading-snug">开启后折叠思考/工具/子代理/技能,只看对话文本,配「微信」配色最像微信</div>
@@ -15563,7 +15577,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
 
   // 手机批#4:「模型」「Provider」两个入口合并为一个「Provider / 模型」页(双入口
   // 让人误以为两套状态)。'model' 路由随之删除,MobileModelPage 内嵌进合并页。
-  const TITLES = { history: '会话与工作区', effort: '推理力度', provider: 'Provider / 模型', providermanage: '管理 Provider', appearance: '外观', theme: '配色方案', readingfont: '对话正文字体' };
+  const TITLES = { history: '会话与工作区', effort: '推理力度', provider: 'Provider / 模型', providermanage: '管理 Provider', appearance: '外观', theme: '配色方案', readingfont: '界面与正文字体' };
 
   return (
     <div className="flex flex-col h-full">

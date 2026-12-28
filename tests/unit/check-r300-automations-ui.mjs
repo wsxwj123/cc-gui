@@ -124,7 +124,7 @@ await check('1. 15 面板顺序：automations → artifacts → settings，Cmd/C
   assert.equal(PANEL_MAP_ORDER.length, 15);
   assert.equal(TOOL_PANEL_IDS.length, 14);
   assert.equal(MAX_PINNED_PANELS, 14);
-  assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'mcp', 'skills', 'usage']);
+  assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'mcp', 'skills', 'market']);
 
   const first9 = PANEL_MAP_ORDER.slice(0, 9);
   assert.deepEqual(first9, ['files', 'term', 'changes', 'monitor', 'agents', 'usage', 'processes', 'mcp', 'skills']);

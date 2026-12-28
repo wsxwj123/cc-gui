@@ -21,6 +21,7 @@ export const SKIN_ANCHORS = [
   // ── 项目/会话列表 ──
   { id: 'project-row', desc: '工作区行(工作区页)' },
   { id: 'session-row', desc: '会话行' },
+  { id: 'session-active-dot', desc: '选中会话行右侧品牌圆点标记' },
   { id: 'session-actions', desc: '会话行 hover 操作组' },
   // r13-①备案:drill-back(会话页「返回项目列表」行)随钻入两页退役而删除。
   // T2 皮肤若引用 [data-cgui="drill-back"] 只是选择器落空,不炸。
@@ -51,7 +52,7 @@ export const SKIN_ANCHORS = [
   { id: 'badge-cost-scope', desc: '上下文徽章弹层里的费用估算口径说明(费用为估算时出现)' },
   { id: 'mobile-cost-note', desc: '手机顶部统计条下方的统计范围与费用口径说明(有费用时出现)' },
   { id: 'session-menu', desc: '会话 ⋮ 菜单按钮组' },
-  { id: 'theme-btn', desc: '主题按钮(顶栏)' },
+  { id: 'theme-btn', desc: '外观按钮(顶栏)' },
   { id: 'settings-btn', desc: '设置入口按钮' },
   // ── 消息区 ──
   { id: 'message-list', desc: '消息滚动列表' },
