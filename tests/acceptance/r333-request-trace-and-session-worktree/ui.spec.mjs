@@ -46,6 +46,10 @@ test.beforeAll(() => {
 });
 
 async function prepareApp(page, baseURL) {
+  // 兼容 r327 首启开箱向导：经公开接口关闭隔离 HOME 的首启弹窗，防止遮挡 Worktree UI 交互
+  await page.request.post(`${baseURL}/api/onboarding/dismiss`, {
+    data: { mode: 'dismiss' },
+  }).catch(() => {});
   await page.addInitScript(() => {
     try {
       localStorage.setItem('cgui-tour-seen', '1');

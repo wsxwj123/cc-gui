@@ -734,24 +734,40 @@ test('T06 [追踪·清空幂等与 401 门禁] 清空返回计数、重复清空
     'CF-Ray': 'r333-auth-check-ray',
     'CF-Connecting-IP': '203.0.113.42',
   };
-  const authCheck = await httpRaw(srv.port, { method: 'GET', path: '/api/auth-status', headers: unauthHeaders });
+  let authCheck = await httpRaw(srv.port, { method: 'GET', path: '/api/auth-status', headers: unauthHeaders });
   assert.equal(authCheck.status, 200);
-  assert.equal(authCheck.json?.authed, false, '前置校验：带 CF 头的外部未登录请求应为未认证态');
+  let setTempPassword = false;
+  if (authCheck.json?.authed === true) {
+    // 含 *.local.js 的本地私用构建空 HOME 默认不自动生成随机访问密码；
+    // 经公开接口临时设置测试密码启用远端鉴权后再校验未登录 401。
+    const pwdRes = await srv.api('POST', '/api/network/password', { password: 'r333-test-pass-1234' });
+    assert.equal(pwdRes.status, 200, `临时启用测试密码应返 200，实际 ${pwdRes.status}`);
+    setTempPassword = true;
+    authCheck = await httpRaw(srv.port, { method: 'GET', path: '/api/auth-status', headers: unauthHeaders });
+    assert.equal(authCheck.status, 200);
+  }
+  try {
+    assert.equal(authCheck.json?.authed, false, '前置校验：带 CF 头的外部未登录请求应为未认证态');
 
-  const unauthList = await httpRaw(srv.port, { method: 'GET', path: TRACES_URL, headers: unauthHeaders });
-  assert.equal(unauthList.status, 401, `未授权查询应返 401，实际 ${unauthList.status}`);
-  const unauthExp = await httpRaw(srv.port, { method: 'GET', path: EXPORT_URL, headers: unauthHeaders });
-  assert.equal(unauthExp.status, 401, `未授权导出应返 401，实际 ${unauthExp.status}`);
-  const unauthDel = await httpRaw(srv.port, { method: 'DELETE', path: TRACES_URL, headers: unauthHeaders });
-  assert.equal(unauthDel.status, 401, `未授权清空应返 401，实际 ${unauthDel.status}`);
+    const unauthList = await httpRaw(srv.port, { method: 'GET', path: TRACES_URL, headers: unauthHeaders });
+    assert.equal(unauthList.status, 401, `未授权查询应返 401，实际 ${unauthList.status}`);
+    const unauthExp = await httpRaw(srv.port, { method: 'GET', path: EXPORT_URL, headers: unauthHeaders });
+    assert.equal(unauthExp.status, 401, `未授权导出应返 401，实际 ${unauthExp.status}`);
+    const unauthDel = await httpRaw(srv.port, { method: 'DELETE', path: TRACES_URL, headers: unauthHeaders });
+    assert.equal(unauthDel.status, 401, `未授权清空应返 401，实际 ${unauthDel.status}`);
 
-  // 伪造非法 Host → 403 DNS-rebinding 防护
-  const evilHost = await httpRaw(srv.port, { method: 'GET', path: TRACES_URL, headers: { Host: 'evil.example.invalid' } });
-  assert.equal(evilHost.status, 403, `非法 Host 应返 403，实际 ${evilHost.status}`);
+    // 伪造非法 Host → 403 DNS-rebinding 防护
+    const evilHost = await httpRaw(srv.port, { method: 'GET', path: TRACES_URL, headers: { Host: 'evil.example.invalid' } });
+    assert.equal(evilHost.status, 403, `非法 Host 应返 403，实际 ${evilHost.status}`);
 
-  // 确认未授权 DELETE 未影响数据
-  const stillThere = await srv.api('GET', TRACES_URL);
-  assert.equal(stillThere.json?.totalStored, 2, '未授权 DELETE 绝不得清空追踪数据');
+    // 确认未授权 DELETE 未影响数据
+    const stillThere = await srv.api('GET', TRACES_URL);
+    assert.equal(stillThere.json?.totalStored, 2, '未授权 DELETE 绝不得清空追踪数据');
+  } finally {
+    if (setTempPassword) {
+      await srv.api('POST', '/api/network/password', { clear: true }).catch(() => {});
+    }
+  }
 
   // 2) 本机正常清空 + 幂等重复清空 + 清空后新请求 seq 单调递增
   const del1 = await srv.api('DELETE', TRACES_URL);
