@@ -20,6 +20,7 @@ import {
   commitStageSession,
   deleteAgentsSkill,
   deleteStageSession,
+  ensureStageQuota,
   finalizeStagedSession,
   findActiveSkillConflict,
   getAgentsSkillsDir,
@@ -36,6 +37,7 @@ import {
   readSkillRepos,
   readSkillSources,
   readSkillSourcesSafe,
+  sanitizePublicErrorMessage,
   stageArchiveBuffer,
   stageFromAgentsDir,
   stageFromGitUrl,
@@ -45,7 +47,6 @@ import {
 } from '../services/skill-staging.js';
 import { gfetch } from '../utils/github-fetch.js';
 import { clearGithubToken, resolveGithubToken, saveGithubToken, TOKEN_RE } from '../utils/github-token.js';
-import { sanitizePluginErrorText } from '../utils/plugin-git-url.js';
 import { checkWorkspacePath } from '../utils/safe-path.js';
 import {
   MAX_SINGLE_FILE_BYTES,
@@ -73,9 +74,120 @@ const GH_HEADERS = { 'User-Agent': 'claude-gui-skills', 'Accept': 'application/v
 const ghApiBase = () => (process.env.CGUI_GITHUB_API_BASE || 'https://api.github.com').replace(/\/+$/, '');
 const ghRawBase = () => (process.env.CGUI_GITHUB_RAW_BASE || 'https://raw.githubusercontent.com').replace(/\/+$/, '');
 const DESC_CAP = 30;
-const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
+const REPO_SEG_RE = /^[A-Za-z0-9._-]+$/;
 const HOST_RE = /^(github|gitee)$/;
-const BRANCH_RE = /^[\w.\/-]{1,120}$/;
+const BRANCH_CHAR_RE = /^[A-Za-z0-9._/-]{1,120}$/;
+const REMOTE_FILE_TIMEOUT_MS = 15_000;
+
+function isSafeRepoSlug(repo) {
+  if (typeof repo !== 'string') return false;
+  const parts = repo.split('/');
+  if (parts.length !== 2) return false;
+  for (const seg of parts) {
+    if (!seg || seg === '.' || seg === '..' || seg.includes('..') || !REPO_SEG_RE.test(seg)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isSafeBranchName(branch) {
+  if (typeof branch !== 'string' || !BRANCH_CHAR_RE.test(branch)) return false;
+  if (branch.startsWith('/') || branch.endsWith('/') || branch.includes('//') || branch.includes('..')) {
+    return false;
+  }
+  return branch.split('/').every((s) => s && s !== '.' && s !== '..');
+}
+
+function encodePathSegments(p) {
+  return String(p || '').split('/').map((seg) => encodeURIComponent(seg)).join('/');
+}
+
+function parseStrictIds(rawIds, { required = true } = {}) {
+  if (rawIds === undefined || rawIds === null) {
+    if (required) {
+      throw new SkillServiceError('SKILL_INVALID_INPUT', 400, 'ids 不能为空');
+    }
+    return null;
+  }
+  if (!Array.isArray(rawIds)) {
+    throw new SkillServiceError('SKILL_INVALID_INPUT', 400, 'ids 必须是字符串数组');
+  }
+  if (rawIds.length === 0) {
+    if (required) {
+      throw new SkillServiceError('SKILL_INVALID_INPUT', 400, 'ids 不能为空');
+    }
+    return null;
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of rawIds) {
+    if (!isValidSkillId(item)) {
+      throw new SkillServiceError('SKILL_INVALID_ID', 400, 'ids 包含非法技能 ID');
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+async function readResponseBufferCapped(res, maxSingleBytes, budgetState) {
+  const clHeader = res.headers?.get?.('content-length');
+  if (clHeader !== null && clHeader !== undefined && clHeader !== '') {
+    const declared = Number(clHeader);
+    if (Number.isFinite(declared) && declared > maxSingleBytes) {
+      try { await res.body?.cancel?.(); } catch {}
+      throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, '单文件体积超过 5 MiB 上限', { reason: 'unpacked_too_large' });
+    }
+    if (budgetState && Number.isFinite(declared) && budgetState.totalBytes + declared > budgetState.maxTotalBytes) {
+      try { await res.body?.cancel?.(); } catch {}
+      throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, '技能包总体积超过 20 MiB 上限', { reason: 'unpacked_too_large' });
+    }
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let fileBytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const len = value.byteLength;
+        fileBytes += len;
+        if (fileBytes > maxSingleBytes) {
+          await reader.cancel().catch(() => {});
+          throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, '单文件体积超过 5 MiB 上限', { reason: 'unpacked_too_large' });
+        }
+        if (budgetState) {
+          budgetState.totalBytes += len;
+          if (budgetState.totalBytes > budgetState.maxTotalBytes) {
+            await reader.cancel().catch(() => {});
+            throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, '技能包总体积超过 20 MiB 上限', { reason: 'unpacked_too_large' });
+          }
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+      return Buffer.concat(chunks, fileBytes);
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+  }
+
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > maxSingleBytes) {
+    throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, '单文件体积超过 5 MiB 上限', { reason: 'unpacked_too_large' });
+  }
+  if (budgetState) {
+    budgetState.totalBytes += buf.length;
+    if (budgetState.totalBytes > budgetState.maxTotalBytes) {
+      throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, '技能包总体积超过 20 MiB 上限', { reason: 'unpacked_too_large' });
+    }
+  }
+  return buf;
+}
 
 const ALLOWED_ARCHIVE_MIMES = new Set([
   'application/zip',
@@ -96,16 +208,16 @@ const SOURCES = [
 const HOSTS = {
   github: {
     label: 'GitHub', domain: 'github.com',
-    api: (repo) => `${ghApiBase()}/repos/${repo}`,
-    tree: (repo, branch) => `${ghApiBase()}/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
-    raw: (repo, branch, p) => `${ghRawBase()}/${repo}/${branch}/${p}`,
+    api: (repo) => `${ghApiBase()}/repos/${encodePathSegments(repo)}`,
+    tree: (repo, branch) => `${ghApiBase()}/repos/${encodePathSegments(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+    raw: (repo, branch, p) => `${ghRawBase()}/${encodePathSegments(repo)}/${encodePathSegments(branch)}/${encodePathSegments(p)}`,
     rateHint: 'GitHub API 限流(匿名 60 次/小时,按出口 IP 计):在导入页填入 GitHub 令牌可提升配额,或稍后重试',
   },
   gitee: {
     label: 'Gitee', domain: 'gitee.com',
-    api: (repo) => `https://gitee.com/api/v5/repos/${repo}`,
-    tree: (repo, branch) => `https://gitee.com/api/v5/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
-    raw: (repo, branch, p) => `https://gitee.com/${repo}/raw/${branch}/${p}`,
+    api: (repo) => `https://gitee.com/api/v5/repos/${encodePathSegments(repo)}`,
+    tree: (repo, branch) => `https://gitee.com/api/v5/repos/${encodePathSegments(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+    raw: (repo, branch, p) => `https://gitee.com/${encodePathSegments(repo)}/raw/${encodePathSegments(branch)}/${encodePathSegments(p)}`,
     rateHint: 'Gitee API 限流,请稍后重试',
   },
 };
@@ -121,7 +233,7 @@ function sendSkillError(res, err) {
     return res.status(err.status).json({
       ok: false,
       code: err.code,
-      error: sanitizePluginErrorText(err.message, 240) || '操作失败',
+      error: sanitizePublicErrorMessage(err.message, '操作失败', 240),
       ...(err.extra || {}),
     });
   }
@@ -130,11 +242,11 @@ function sendSkillError(res, err) {
       ok: false,
       code: err.code,
       ...(err.reason ? { reason: err.reason } : {}),
-      error: sanitizePluginErrorText(err.message, 240) || '压缩包校验失败',
+      error: sanitizePublicErrorMessage(err.message, '压缩包校验失败', 240),
     });
   }
   if (err?.status === 403) {
-    return res.status(429).json({ ok: false, code: 'SKILL_FETCH_FAILED', error: sanitizePluginErrorText(err.message, 240) || '上游接口限流' });
+    return res.status(429).json({ ok: false, code: 'SKILL_FETCH_FAILED', error: sanitizePublicErrorMessage(err.message, '上游接口限流', 240) });
   }
   console.error('[skills] internal error:', err?.code || err?.name || 'Error');
   return res.status(500).json({ ok: false, code: 'SKILL_INTERNAL_ERROR', error: '服务端处理失败，请稍后重试' });
@@ -186,8 +298,8 @@ const TTL = 60 * 60 * 1000;
 
 async function ghJson(url, hostLabel = 'GitHub') {
   let r;
-  try { r = await gfetch(url, { headers: GH_HEADERS }); }
-  catch (e) { const err = new Error(`无法连接 ${hostLabel}(网络受限?可尝试代理):${e.message}`); err.status = 502; throw err; }
+  try { r = await gfetch(url, { headers: GH_HEADERS, signal: AbortSignal.timeout(REMOTE_FILE_TIMEOUT_MS) }); }
+  catch (e) { const err = new Error(`无法连接 ${hostLabel}(网络受限?可尝试代理):${sanitizePublicErrorMessage(e?.message, '网络错误', 120)}`); err.status = 502; throw err; }
   if (!r.ok) { const e = new Error(`${hostLabel} API ${r.status}`); e.status = r.status; throw e; }
   const ct = r.headers.get('content-type') || '';
   if (!ct.includes('json')) {
@@ -217,9 +329,10 @@ async function loadRepo(repo, branchArg, force = false, host = 'github') {
     skills = await Promise.all(located.map(async (s) => {
       let name = s.id, description = '', version = null;
       try {
-        const raw = await gfetch(h.raw(repo, branch, mdPath(s.root)));
+        const raw = await gfetch(h.raw(repo, branch, mdPath(s.root)), { signal: AbortSignal.timeout(REMOTE_FILE_TIMEOUT_MS) });
         if (raw.ok) {
-          const fm = parseSkillFrontmatter(await raw.text());
+          const mdBuf = await readResponseBufferCapped(raw, MAX_SINGLE_FILE_BYTES, null);
+          const fm = parseSkillFrontmatter(mdBuf.toString('utf8'));
           name = fm.name || s.id;
           description = fm.description || '';
           version = fm.version || null;
@@ -230,10 +343,12 @@ async function loadRepo(repo, branchArg, force = false, host = 'github') {
   } else {
     skills = located.map((s) => ({ id: s.id, name: s.id, description: '', version: null, root: s.root }));
   }
-  const dirShas = {};
+  const dirShas = Object.create(null);
   for (const t of tree) if (t.type === 'tree') dirShas[t.path] = t.sha;
   if (typeof treeRes.sha === 'string') dirShas[''] = treeRes.sha;
-  const entry = { skills, files: tree.filter((t) => t.type === 'blob'), dirShas, branch, at: now, repo, host };
+  const specialEntries = tree.filter((t) => t.mode === '120000' || t.mode === '160000' || t.type === 'commit');
+  const files = tree.filter((t) => t.type === 'blob' && t.mode !== '120000' && t.mode !== '160000');
+  const entry = { skills, files, specialEntries, dirShas, branch, at: now, repo, host };
   repoCache.set(cacheKey, entry);
   return entry;
 }
@@ -257,6 +372,7 @@ async function stageFromRemoteRepo({
   force = false,
   sourceType = 'repo',
 }) {
+  await ensureStageQuota(0);
   const h = hostOf(host);
   let loaded;
   try {
@@ -265,9 +381,9 @@ async function stageFromRemoteRepo({
     if (err?.status === 403) {
       throw new SkillServiceError('SKILL_FETCH_FAILED', 429, h.rateHint);
     }
-    throw new SkillServiceError('SKILL_FETCH_FAILED', 502, err?.message || '拉取远端仓库失败');
+    throw new SkillServiceError('SKILL_FETCH_FAILED', 502, sanitizePublicErrorMessage(err?.message, '拉取远端仓库失败', 180));
   }
-  const { skills, files, branch, dirShas = {} } = loaded;
+  const { skills, files, specialEntries = [], branch, dirShas = Object.create(null) } = loaded;
   const byId = new Map(skills.map((s) => [s.id, s]));
 
   const stageId = `stg_${crypto.randomBytes(16).toString('hex')}`;
@@ -278,10 +394,10 @@ async function stageFromRemoteRepo({
 
   const stagedSpecs = [];
   const failed = [];
-  const sourcesPatch = {};
+  const sourcesPatch = Object.create(null);
 
   try {
-    let totalBytes = 0;
+    const budgetState = { totalBytes: 0, maxTotalBytes: MAX_TOTAL_UNPACKED_BYTES };
     for (const { remoteId, localId } of idEntries) {
       const meta = byId.get(remoteId);
       if (!meta) {
@@ -289,12 +405,18 @@ async function stageFromRemoteRepo({
         continue;
       }
       const blobs = files.filter((f) => inRoot(meta.root, f.path));
-      if (!blobs.length) {
+      const matchedSpecials = specialEntries.filter((sp) => inRoot(meta.root, sp.path));
+      if (!blobs.length && !matchedSpecials.length) {
         failed.push({ id: localId, error: '无文件' });
         continue;
       }
       if (blobs.length > MAX_SKILL_FILES) {
         throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, `单技能文件数超过 ${MAX_SKILL_FILES} 上限`, { reason: 'unpacked_too_large' });
+      }
+      for (const f of blobs) {
+        if (typeof f.size === 'number' && f.size > MAX_SINGLE_FILE_BYTES) {
+          throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, '单文件体积超过 5 MiB 上限', { reason: 'unpacked_too_large' });
+        }
       }
       const relPaths = blobs.map((f) => {
         const rel = relTo(meta.root, f.path);
@@ -306,26 +428,32 @@ async function stageFromRemoteRepo({
       await mkdir(skillDir, { recursive: true, mode: 0o700 });
 
       let idx = 0;
-      await Promise.all(Array.from({ length: Math.min(5, blobs.length) }, async () => {
+      await Promise.all(Array.from({ length: Math.min(5, Math.max(1, blobs.length)) }, async () => {
         while (idx < blobs.length) {
           const curIdx = idx++;
           const f = blobs[curIdx];
           const rel = relPaths[curIdx];
           const target = join(skillDir, ...rel.split('/'));
           await mkdir(dirname(target), { recursive: true });
-          const raw = await gfetch(h.raw(repo, branch, f.path));
+          const raw = await gfetch(h.raw(repo, branch, f.path), { signal: AbortSignal.timeout(REMOTE_FILE_TIMEOUT_MS) });
           if (!raw.ok) throw new SkillServiceError('SKILL_FETCH_FAILED', 502, `下载 ${rel} 失败 (HTTP ${raw.status})`);
-          const buf = Buffer.from(await raw.arrayBuffer());
-          if (buf.length > MAX_SINGLE_FILE_BYTES) {
-            throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, '单文件体积超过 5 MiB 上限', { reason: 'unpacked_too_large' });
-          }
-          totalBytes += buf.length;
-          if (totalBytes > MAX_TOTAL_UNPACKED_BYTES) {
-            throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, '技能包总体积超过 20 MiB 上限', { reason: 'unpacked_too_large' });
-          }
+          const buf = await readResponseBufferCapped(raw, MAX_SINGLE_FILE_BYTES, budgetState);
           await writeFile(target, buf);
         }
       }));
+
+      const preFindings = matchedSpecials.map((sp) => {
+        const spRel = relTo(meta.root, sp.path);
+        const isSubmodule = sp.mode === '160000' || sp.type === 'commit';
+        return {
+          ruleId: 'struct-symlink-escape',
+          file: spRel,
+          excerpt: isSubmodule
+            ? `远端仓库技能内包含子模块引用 (160000): ${spRel}`
+            : `远端仓库技能内包含符号链接 (120000): ${spRel}`,
+          context: 'structure',
+        };
+      });
 
       // 兼容 r124 来源记录内容锁形态并附带 remoteSkillId
       const id = localId;
@@ -333,6 +461,7 @@ async function stageFromRemoteRepo({
       stagedSpecs.push({
         id: localId,
         dir: skillDir,
+        preFindings,
         sourceMeta: { ...sourcesPatch[id], remoteSkillId: remoteId },
       });
     }
@@ -421,7 +550,7 @@ async function scanClaudeSkillsWithAudit() {
     const md = await readSkillMdNoFollow(dir);
     if (md === null) return null;
     const fm = parseSkillFrontmatter(md);
-    const saved = audits[e.name] || null;
+    const saved = Object.hasOwn(audits, e.name) ? audits[e.name] : null;
     let audit = null;
     if (saved) {
       const dig = await getCachedSkillDirDigest(dir);
@@ -502,7 +631,7 @@ async function scanAgentsSkills() {
       if (agentDig.ok && claudeDig.ok && agentDig.digest === claudeDig.digest) {
         syncState = 'synced';
         conflictWith = null;
-      } else if (sources[existingId]?.fromAgents === true && sources[existingId]?.agentsId === e.name) {
+      } else if (Object.hasOwn(sources, existingId) && sources[existingId]?.fromAgents === true && sources[existingId]?.agentsId === e.name) {
         syncState = 'outdated';
         conflictWith = null;
       } else {
@@ -576,7 +705,7 @@ router.get('/skills', async (req, res) => {
     ]);
     res.json({ skills, agentsSkills, projectSkills });
   } catch (e) {
-    res.json({ skills: [], agentsSkills: [], projectSkills: [], error: sanitizePluginErrorText(e?.message || '读取失败', 160) });
+    res.json({ skills: [], agentsSkills: [], projectSkills: [], error: sanitizePublicErrorMessage(e?.message, '读取失败', 160) });
   }
 });
 
@@ -609,14 +738,12 @@ router.post('/skills/stage', async (req, res) => {
     }
     if (sourceType === 'git') {
       const url = typeof req.body.url === 'string' ? req.body.url : '';
-      const ids = Array.isArray(req.body.ids) ? req.body.ids.filter((s) => isValidSkillId(s)) : null;
+      const ids = parseStrictIds(req.body.ids, { required: false });
       return res.json(await stageFromGitUrl(url, ids));
     }
     if (sourceType === 'official') {
       const src = SOURCES.find((s) => s.id === req.body.source) || SOURCES[0];
-      const rawIds = Array.isArray(req.body.ids) ? req.body.ids : [];
-      const ids = rawIds.filter((s) => isValidSkillId(s));
-      if (!ids.length) throw new SkillServiceError('SKILL_INVALID_INPUT', 400, 'ids 不能为空');
+      const ids = parseStrictIds(req.body.ids, { required: true });
       return res.json(await stageFromRemoteRepo({
         repo: src.repo,
         branchArg: '',
@@ -628,15 +755,16 @@ router.post('/skills/stage', async (req, res) => {
     }
     if (sourceType === 'repo') {
       const repoParam = typeof req.body.repo === 'string' ? req.body.repo.trim() : '';
-      if (!REPO_RE.test(repoParam)) throw new SkillServiceError('SKILL_INVALID_INPUT', 400, 'repo 格式应为 owner/repo');
+      if (!isSafeRepoSlug(repoParam)) throw new SkillServiceError('SKILL_INVALID_INPUT', 400, 'repo 格式应为合法的 owner/repo');
       const host = HOST_RE.test(String(req.body.host || '')) ? req.body.host : 'github';
-      const branchParam = typeof req.body.branch === 'string' && BRANCH_RE.test(req.body.branch.trim()) ? req.body.branch.trim() : '';
-      const rawIds = Array.isArray(req.body.ids) ? req.body.ids : [];
-      const ids = rawIds.filter((s) => isValidSkillId(s));
-      if (!ids.length) throw new SkillServiceError('SKILL_INVALID_INPUT', 400, 'ids 不能为空');
+      const rawBranch = typeof req.body.branch === 'string' ? req.body.branch.trim() : '';
+      if (rawBranch && !isSafeBranchName(rawBranch)) {
+        throw new SkillServiceError('SKILL_INVALID_INPUT', 400, 'branch 分支名称格式不合法');
+      }
+      const ids = parseStrictIds(req.body.ids, { required: true });
       return res.json(await stageFromRemoteRepo({
         repo: repoParam,
-        branchArg: branchParam,
+        branchArg: rawBranch,
         host,
         idEntries: ids.map((id) => ({ remoteId: id, localId: id })),
         force: false,
@@ -647,9 +775,12 @@ router.post('/skills/stage', async (req, res) => {
       const id = typeof req.body.id === 'string' ? req.body.id : '';
       if (!isValidSkillId(id)) throw new SkillServiceError('SKILL_INVALID_ID', 400, '技能 ID 不符合合法标识符规范');
       const sources = await readSkillSources();
-      const src = sources[id];
-      if (!src?.repo) {
-        throw new SkillServiceError('SKILL_INVALID_INPUT', 400, '该技能无远程来源记录，无法从上游更新');
+      const src = Object.hasOwn(sources, id) ? sources[id] : null;
+      if (!src?.repo || !isSafeRepoSlug(src.repo)) {
+        throw new SkillServiceError('SKILL_INVALID_INPUT', 400, '该技能无合法远程来源记录，无法从上游更新');
+      }
+      if (src.branch && !isSafeBranchName(src.branch)) {
+        throw new SkillServiceError('SKILL_INVALID_INPUT', 400, '该技能来源分支名不合法，无法自动更新');
       }
       const remoteId = typeof src.remoteSkillId === 'string' && isValidSkillId(src.remoteSkillId)
         ? src.remoteSkillId
@@ -685,6 +816,17 @@ router.post('/skills/stage/archive', (req, res) => {
     });
   }
 
+  const declaredLen = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_ZIP_BYTES) {
+    res.setHeader('Connection', 'close');
+    res.once('finish', () => req.destroy());
+    return res.status(413).json({
+      ok: false,
+      code: 'SKILL_ARCHIVE_TOO_LARGE',
+      error: '上传压缩包体积超过 15 MiB 上限，已中止接收',
+    });
+  }
+
   const uploadName = decodeUploadName(String(req.headers['x-upload-name'] || ''));
   const chunks = [];
   let total = 0;
@@ -696,15 +838,18 @@ router.post('/skills/stage/archive', (req, res) => {
     if (total > MAX_ZIP_BYTES) {
       aborted = true;
       chunks.length = 0;
+      req.pause();
       if (!res.headersSent) {
         res.setHeader('Connection', 'close');
+        res.once('finish', () => req.destroy());
         res.status(413).json({
           ok: false,
           code: 'SKILL_ARCHIVE_TOO_LARGE',
           error: '上传压缩包体积超过 15 MiB 上限，已中止接收',
         });
+      } else {
+        req.destroy();
       }
-      req.destroy();
       return;
     }
     chunks.push(chunk);
@@ -774,7 +919,7 @@ router.get('/skills/archived', async (_req, res) => {
     }));
     skills.sort((a, b) => a.id.localeCompare(b.id));
     res.json({ skills });
-  } catch (e) { res.json({ skills: [], error: sanitizePluginErrorText(e.message, 160) }); }
+  } catch (e) { res.json({ skills: [], error: sanitizePublicErrorMessage(e?.message, '读取归档失败', 160) }); }
 });
 
 router.post('/skills/delete', async (req, res) => {
@@ -823,11 +968,10 @@ router.post('/skills/restore', async (req, res) => {
       const skillsDir = getSkillsDir();
       const archiveDir = getArchiveDir();
       const dest = join(skillsDir, id);
-      try {
-        if ((await stat(dest)).isDirectory()) {
-          return { conflict: true };
-        }
-      } catch { /* 不存在=可恢复 */ }
+      const conflict = await findActiveSkillConflict(skillsDir, id);
+      if (conflict) {
+        return { conflict: true };
+      }
       await mkdir(skillsDir, { recursive: true });
       await rename(join(archiveDir, id), dest);
       invalidateSkillDigestCache();
@@ -848,14 +992,14 @@ async function builtinSkillState(id) {
 
 router.get('/skills/builtin/:id', async (req, res) => {
   const id = String(req.params.id || '');
-  if (!ID_RE.test(id)) return res.status(400).json({ error: '非法 skill id' });
+  if (!isValidSkillId(id)) return res.status(400).json({ error: '非法 skill id' });
   try { res.json({ id, state: await builtinSkillState(id) }); }
-  catch (e) { res.status(500).json({ error: e.message }); }
+  catch (e) { res.status(500).json({ error: sanitizePublicErrorMessage(e?.message, '读取内置技能状态失败', 160) }); }
 });
 
 router.post('/skills/builtin/:id/install', async (req, res) => {
   const id = String(req.params.id || '');
-  if (!ID_RE.test(id)) return res.status(400).json({ error: '非法 skill id' });
+  if (!isValidSkillId(id)) return res.status(400).json({ error: '非法 skill id' });
   try {
     const out = await withSkillsWriteLock(async () => {
       const cur = await builtinSkillState(id);
@@ -872,7 +1016,7 @@ router.post('/skills/builtin/:id/install', async (req, res) => {
     res.status(out.status).json(out.body);
   } catch (e) {
     const state = await builtinSkillState(id).catch(() => 'missing');
-    res.status(500).json({ error: `安装失败:${e.message}`, state });
+    res.status(500).json({ error: `安装失败:${sanitizePublicErrorMessage(e?.message, '写入失败', 160)}`, state });
   }
 });
 
@@ -896,36 +1040,37 @@ router.post('/skills/github-token', async (req, res) => {
     } catch { /* 网络不通验不了 ≠ 无效 */ }
     await saveGithubToken(token);
     res.json({ ok: true, source: (await resolveGithubToken())?.source || null });
-  } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
+  } catch (e) { res.status(e.status || 500).json({ error: sanitizePublicErrorMessage(e?.message, '保存令牌失败', 160) }); }
 });
 
 router.delete('/skills/github-token', async (_req, res) => {
   try {
     await clearGithubToken();
     res.json({ ok: true, source: (await resolveGithubToken())?.source || null });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { res.status(500).json({ error: sanitizePublicErrorMessage(e?.message, '清除令牌失败', 160) }); }
 });
 
 router.get('/skills/official', async (req, res) => {
   const repoParam = typeof req.query.repo === 'string' ? req.query.repo.trim() : '';
-  const useCustom = REPO_RE.test(repoParam);
+  const useCustom = isSafeRepoSlug(repoParam);
   const src = SOURCES.find((s) => s.id === req.query.source) || SOURCES[0];
   const repo = useCustom ? repoParam : src.repo;
   const host = useCustom && HOST_RE.test(String(req.query.host || '')) ? req.query.host : 'github';
-  if (repoParam && !useCustom) return res.json({ skills: [], error: 'repo 格式应为 owner/repo' });
-  const branchParam = typeof req.query.branch === 'string' && BRANCH_RE.test(req.query.branch.trim()) ? req.query.branch.trim() : '';
+  if (repoParam && !useCustom) return res.json({ skills: [], error: 'repo 格式应为合法的 owner/repo' });
+  const rawBranch = typeof req.query.branch === 'string' ? req.query.branch.trim() : '';
+  if (rawBranch && !isSafeBranchName(rawBranch)) return res.json({ skills: [], error: 'branch 分支名称格式不合法' });
   try {
-    const { skills, branch } = await loadRepo(repo, branchParam, false, host);
-    let installed = new Set();
-    try { installed = new Set(await readdir(getSkillsDir())); } catch { /* 无目录 */ }
-    if (useCustom) { try { await rememberRepo(repo, branchParam, host); } catch { /* 记住失败不影响拉取 */ } }
+    const { skills, branch } = await loadRepo(repo, rawBranch, false, host);
+    let installedLower = new Set();
+    try { installedLower = new Set((await readdir(getSkillsDir())).map((n) => n.toLowerCase())); } catch { /* 无目录 */ }
+    if (useCustom) { try { await rememberRepo(repo, rawBranch, host); } catch { /* 记住失败不影响拉取 */ } }
     res.json({
       source: useCustom ? repo : src.id, repo, branch, host, count: skills.length,
       truncatedDesc: skills.length > DESC_CAP,
-      skills: skills.map((s) => ({ id: s.id, name: s.name, description: s.description, version: s.version || null, installed: installed.has(s.id) })),
+      skills: skills.map((s) => ({ id: s.id, name: s.name, description: s.description, version: s.version || null, installed: installedLower.has(s.id.toLowerCase()) })),
     });
   } catch (e) {
-    res.json({ skills: [], error: e.status === 403 ? hostOf(host).rateHint : sanitizePluginErrorText(e.message, 180) });
+    res.json({ skills: [], error: e.status === 403 ? hostOf(host).rateHint : sanitizePublicErrorMessage(e?.message, '拉取仓库失败', 180) });
   }
 });
 
@@ -1001,20 +1146,22 @@ router.post('/skills/check-updates', async (_req, res) => {
 router.post('/skills/import', async (req, res) => {
   if (!requireJsonObject(req, res)) return;
   const repoParam = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
-  const useCustom = REPO_RE.test(repoParam);
+  const useCustom = isSafeRepoSlug(repoParam);
   const src = SOURCES.find((s) => s.id === req.body?.source) || SOURCES[0];
   const repo = useCustom ? repoParam : src.repo;
   const host = useCustom && HOST_RE.test(String(req.body?.host || '')) ? req.body.host : 'github';
-  if (repoParam && !useCustom) return res.status(400).json({ ok: false, code: 'SKILL_INVALID_INPUT', error: 'repo 格式应为 owner/repo' });
-  const branchParam = typeof req.body?.branch === 'string' && BRANCH_RE.test(req.body.branch.trim()) ? req.body.branch.trim() : '';
-  const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter((s) => isValidSkillId(s)) : [];
+  if (repoParam && !useCustom) return res.status(400).json({ ok: false, code: 'SKILL_INVALID_INPUT', error: 'repo 格式应为合法的 owner/repo' });
+  const rawBranch = typeof req.body?.branch === 'string' ? req.body.branch.trim() : '';
+  if (rawBranch && !isSafeBranchName(rawBranch)) {
+    return res.status(400).json({ ok: false, code: 'SKILL_INVALID_INPUT', error: 'branch 分支名称格式不合法' });
+  }
   const overwrite = !!req.body?.overwrite;
-  if (!ids.length) return res.status(400).json({ ok: false, code: 'SKILL_INVALID_INPUT', error: 'ids 为空' });
 
   try {
+    const ids = parseStrictIds(req.body?.ids, { required: true });
     const staged = await stageFromRemoteRepo({
       repo,
-      branchArg: branchParam,
+      branchArg: rawBranch,
       host,
       idEntries: ids.map((id) => ({ remoteId: id, localId: id })),
       force: false,
@@ -1085,12 +1232,19 @@ router.post('/skills/update', async (req, res) => {
   const id = String(req.body?.id || '');
   if (!isValidSkillId(id)) return res.status(400).json({ ok: false, code: 'SKILL_INVALID_ID', error: '非法 skill id' });
   const sources = await readSkillSources();
-  const src = sources[id];
-  if (!src?.repo) {
+  const src = Object.hasOwn(sources, id) ? sources[id] : null;
+  if (!src?.repo || !isSafeRepoSlug(src.repo)) {
     return res.status(400).json({
       ok: false,
       code: 'SKILL_INVALID_INPUT',
       error: '该 skill 无来源记录(非从 GitHub/Gitee 仓库导入,无法自动更新)',
+    });
+  }
+  if (src.branch && !isSafeBranchName(src.branch)) {
+    return res.status(400).json({
+      ok: false,
+      code: 'SKILL_INVALID_INPUT',
+      error: '该 skill 来源分支名不合法,无法自动更新',
     });
   }
 
@@ -1153,15 +1307,22 @@ router.post('/skills/update', async (req, res) => {
   }
 });
 
-// ── /api/skills* 请求体解析错误处理器（统一映射为 400 SKILL_INVALID_INPUT + no-store） ──
+// ── /api/skills* 请求体解析错误处理器（先守 401 鉴权与本机 403，再映射 400/413 + no-store） ──
 const SKILLS_URL_RE = /^\/api\/skills(?:\/|\?|$)/i;
+const SKILLS_LOCAL_ONLY_URL_RE = /^\/api\/skills\/(?:agents\/delete|stage\/archive)\/?(?:\?|$)/i;
 export function skillsBodyErrorHandler(err, req, res, next) {
   const url = req.originalUrl || '';
   const isBodyError = typeof err?.type === 'string' && err.status >= 400 && err.status < 500;
-  if (!SKILLS_URL_RE.test(url) || !isBodyError || res.headersSent || !isAuthorized(req)) {
+  if (!SKILLS_URL_RE.test(url) || !isBodyError || res.headersSent) {
     return next(err);
   }
   res.setHeader('Cache-Control', 'no-store');
+  if (!isAuthorized(req)) {
+    return res.status(401).json({ ok: false, error: 'Unauthorized', needAuth: true });
+  }
+  if (req.method === 'POST' && SKILLS_LOCAL_ONLY_URL_RE.test(url) && !isLocalReq(req)) {
+    return res.status(403).json({ ok: false, code: 'SKILL_LOCAL_ONLY', error: '该操作仅限本机执行' });
+  }
   if (err.type === 'entity.too.large' || err.status === 413) {
     return res.status(413).json({
       ok: false,
@@ -1176,6 +1337,9 @@ export function skillsBodyErrorHandler(err, req, res, next) {
   });
 }
 
-// 导出纯函数供 r124 单测复用
-export { locateSkills, mdPath, inRoot, relTo, repoNameOf, ghApiBase, ghRawBase, hostOf };
+// 导出纯函数供 r124 与 r332 单测复用
+export {
+  locateSkills, mdPath, inRoot, relTo, repoNameOf, ghApiBase, ghRawBase, hostOf,
+  isSafeRepoSlug, isSafeBranchName, parseStrictIds,
+};
 export default router;

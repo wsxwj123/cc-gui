@@ -7,12 +7,14 @@ import fsp from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fetch as undiciFetch } from 'undici';
 import { isBlockedIp, isIpv4In198_18 } from '../utils/plugin-git-url.js';
 import { readCapped } from '../utils/read-capped.js';
 import { computeSkillDirDigest } from '../utils/skill-security-scanner.js';
 import { isValidSkillId } from '../utils/skill-zip.js';
 import {
   SkillServiceError,
+  createSkillPinnedDispatcher,
   findActiveSkillConflict,
   getArchiveDir,
   getSkillsDir,
@@ -29,8 +31,29 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const CN_CURATED_ASSETS_DIR = path.join(__dirname, '..', 'assets', 'cn-curated-skills');
 
 const VALID_CATEGORIES = new Set(['office', 'writing', 'data', 'dev']);
-const MIRROR_REPO_RE = /^[\w.-]+\/[\w.-]+$/;
-const MIRROR_BRANCH_RE = /^[\w./-]{1,120}$/;
+const MIRROR_REPO_SEG_RE = /^[A-Za-z0-9._-]+$/;
+const MIRROR_BRANCH_RE = /^[A-Za-z0-9._/-]{1,120}$/;
+
+function isSafeRepoSlug(repo) {
+  if (typeof repo !== 'string') return false;
+  const parts = repo.split('/');
+  if (parts.length !== 2) return false;
+  for (const seg of parts) {
+    if (!seg || seg === '.' || seg === '..' || seg.includes('..') || !MIRROR_REPO_SEG_RE.test(seg)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isSafeBranchName(branch) {
+  if (typeof branch !== 'string' || !MIRROR_BRANCH_RE.test(branch)) return false;
+  if (branch.startsWith('/') || branch.endsWith('/') || branch.includes('//') || branch.includes('..')) {
+    return false;
+  }
+  const segs = branch.split('/');
+  return segs.every((s) => s && s !== '.' && s !== '..');
+}
 const MAX_MIRROR_ITEMS = 200;
 const MAX_MIRROR_BYTES = 2 * 1024 * 1024;
 const MIRROR_TIMEOUT_MS = 5000;
@@ -84,6 +107,7 @@ export async function validateCuratedMirrorUrl(rawUrl, { lookup = dns.lookup, ti
   }
   if (u.protocol !== 'https:') return { ok: false, reason: 'https_only' };
   if (u.username || u.password) return { ok: false, reason: 'credentials_forbidden' };
+  if (u.port && u.port !== '443') return { ok: false, reason: 'blocked_port' };
   const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
   if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
     return { ok: false, reason: 'blocked_host' };
@@ -92,7 +116,12 @@ export async function validateCuratedMirrorUrl(rawUrl, { lookup = dns.lookup, ti
     if (isBlockedIp(host, { allowClashFakeIp: false })) {
       return { ok: false, reason: 'blocked_ip' };
     }
-    return { ok: true, url: u.href };
+    return {
+      ok: true,
+      url: u.href,
+      host,
+      resolvedRecords: [{ address: host, family: net.isIP(host) === 6 ? 6 : 4 }],
+    };
   }
   if (!ASCII_FQDN_RE.test(host)) return { ok: false, reason: 'invalid_host' };
 
@@ -121,7 +150,12 @@ export async function validateCuratedMirrorUrl(rawUrl, { lookup = dns.lookup, ti
   if (!allPublic && !allFakeIp) {
     return { ok: false, reason: 'blocked_ip' };
   }
-  return { ok: true, url: u.href };
+  return {
+    ok: true,
+    url: u.href,
+    host,
+    resolvedRecords: addrs.map((address) => ({ address, family: net.isIP(address) === 6 ? 6 : 4 })),
+  };
 }
 
 function sanitizeMirrorText(v, maxLen) {
@@ -164,9 +198,9 @@ export function validateMirrorItems(rawItems, bundledLowerIds) {
     if (!src || typeof src !== 'object' || Array.isArray(src)) continue;
     if (src.type !== 'repo') continue;
     if (src.host !== 'gitee' && src.host !== 'github') continue;
-    if (typeof src.repo !== 'string' || !MIRROR_REPO_RE.test(src.repo.trim())) continue;
+    if (typeof src.repo !== 'string' || !isSafeRepoSlug(src.repo.trim())) continue;
     if (src.branch !== undefined && src.branch !== null && src.branch !== '') {
-      if (typeof src.branch !== 'string' || !MIRROR_BRANCH_RE.test(src.branch.trim())) continue;
+      if (typeof src.branch !== 'string' || !isSafeBranchName(src.branch.trim())) continue;
     }
     if (typeof src.skillId !== 'string' || !isValidSkillId(src.skillId.trim())) continue;
 
@@ -202,47 +236,62 @@ export function validateMirrorItems(rawItems, bundledLowerIds) {
 
 export async function fetchMirrorCuratedItems(mirrorUrl, bundledLowerIds, {
   lookup = dns.lookup,
-  fetchImpl = fetch,
+  fetchImpl = null,
 } = {}) {
   const checked = await validateCuratedMirrorUrl(mirrorUrl, { lookup });
   if (!checked.ok) return { ok: false, items: [] };
 
+  let dispatcher = null;
   let res;
   try {
-    res = await fetchImpl(checked.url, {
-      method: 'GET',
-      redirect: 'manual',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(MIRROR_TIMEOUT_MS),
-    });
-  } catch {
-    return { ok: false, items: [] };
-  }
-  // 禁止 3xx 重定向跟随
-  if (res.status >= 300 && res.status < 400) {
-    try { await res.body?.cancel?.(); } catch {}
-    return { ok: false, items: [] };
-  }
-  if (!res.ok) {
-    try { await res.body?.cancel?.(); } catch {}
-    return { ok: false, items: [] };
-  }
-  const text = await readCapped(res, MAX_MIRROR_BYTES);
-  if (text === null) return { ok: false, items: [] };
-  try {
+    if (typeof fetchImpl === 'function') {
+      res = await fetchImpl(checked.url, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(MIRROR_TIMEOUT_MS),
+      });
+    } else {
+      dispatcher = createSkillPinnedDispatcher(checked.host, {
+        pinnedRecords: checked.resolvedRecords,
+        lookup,
+      });
+      res = await undiciFetch(checked.url, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(MIRROR_TIMEOUT_MS),
+        dispatcher,
+      });
+    }
+    // 禁止 3xx 重定向跟随
+    if (res.status >= 300 && res.status < 400) {
+      try { await res.body?.cancel?.(); } catch {}
+      return { ok: false, items: [] };
+    }
+    if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
+      return { ok: false, items: [] };
+    }
+    const text = await readCapped(res, MAX_MIRROR_BYTES);
+    if (text === null) return { ok: false, items: [] };
     const data = JSON.parse(text);
     const items = validateMirrorItems(data?.skills, bundledLowerIds);
     return { ok: true, items };
   } catch {
     return { ok: false, items: [] };
+  } finally {
+    if (dispatcher) {
+      await dispatcher.close().catch(() => {});
+    }
   }
 }
 
 async function readLocalInstalledVersions() {
   const skillsDir = getSkillsDir();
   const archiveDir = getArchiveDir();
-  const installedMap = new Map(); // id -> version | null
-  const archivedSet = new Set();
+  const installedMap = new Map(); // lowerId -> version | null
+  const archivedSet = new Set(); // lowerId
 
   try {
     const entries = await fsp.readdir(skillsDir, { withFileTypes: true });
@@ -250,7 +299,7 @@ async function readLocalInstalledVersions() {
       if (!e.isDirectory() || e.name.startsWith('.')) continue;
       const md = await readSkillMdNoFollow(path.join(skillsDir, e.name));
       if (md !== null) {
-        installedMap.set(e.name, parseSkillFrontmatter(md).version || null);
+        installedMap.set(e.name.toLowerCase(), parseSkillFrontmatter(md).version || null);
       }
     }
   } catch { /* ignore */ }
@@ -259,7 +308,7 @@ async function readLocalInstalledVersions() {
     const entries = await fsp.readdir(archiveDir, { withFileTypes: true });
     for (const e of entries) {
       if (!e.isDirectory() || e.name.startsWith('.')) continue;
-      archivedSet.add(e.name);
+      archivedSet.add(e.name.toLowerCase());
     }
   } catch { /* ignore */ }
 
@@ -270,7 +319,7 @@ export async function getCnCuratedCatalog({
   refresh = false,
   mirrorUrl = process.env.CGUI_CN_CURATED_MIRROR_URL || '',
   lookup = dns.lookup,
-  fetchImpl = fetch,
+  fetchImpl = null,
 } = {}) {
   const base = loadBundledCatalog();
   const bundledLowerIds = new Set(base.skills.map((s) => s.id.toLowerCase()));
@@ -289,8 +338,9 @@ export async function getCnCuratedCatalog({
   const { installedMap, archivedSet } = await readLocalInstalledVersions();
 
   const bundledSkills = base.skills.map((s) => {
-    const installed = installedMap.has(s.id);
-    const installedVersion = installed ? installedMap.get(s.id) : null;
+    const key = s.id.toLowerCase();
+    const installed = installedMap.has(key);
+    const installedVersion = installed ? installedMap.get(key) : null;
     const updateAvailable = Boolean(installed && installedVersion && s.version && installedVersion !== s.version);
     return {
       id: s.id,
@@ -307,19 +357,20 @@ export async function getCnCuratedCatalog({
       auditStatus: 'verified_builtin',
       installSource: null,
       installed,
-      archived: archivedSet.has(s.id),
+      archived: archivedSet.has(key),
       installedVersion,
       updateAvailable,
     };
   });
 
   const extraSkills = mirrorItems.map((s) => {
-    const installed = installedMap.has(s.id);
-    const installedVersion = installed ? installedMap.get(s.id) : null;
+    const key = s.id.toLowerCase();
+    const installed = installedMap.has(key);
+    const installedVersion = installed ? installedMap.get(key) : null;
     return {
       ...s,
       installed,
-      archived: archivedSet.has(s.id),
+      archived: archivedSet.has(key),
       installedVersion,
       updateAvailable: Boolean(installed && installedVersion && s.version && installedVersion !== s.version),
     };

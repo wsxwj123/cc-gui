@@ -22,9 +22,10 @@ const SIG_LFH = 0x04034b50;
 const CTRL_RE = /[\x00-\x1f\x7f]/;
 const WIN_ILLEGAL_CHAR_RE = /[<>:"|?*]/;
 const WIN_DRIVE_RE = /^[A-Za-z]:/;
-const WIN_RESERVED_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+const WIN_RESERVED_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]|CONIN\$|CONOUT\$)$/i;
 const TRAILING_DOT_SPACE_RE = /[. ]$/;
 const SKILL_MD_NAME_RE = /^SKILL\.md$/i;
+const FORBIDDEN_PROTO_IDS = new Set(['__proto__', 'prototype', 'constructor']);
 
 export class SkillArchiveError extends Error {
   constructor(code, status, message, { reason = null } = {}) {
@@ -55,8 +56,20 @@ export function crc32(buf) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+export function isWindowsReservedName(seg) {
+  if (typeof seg !== 'string' || !seg) return false;
+  // 剥离首个点后的扩展名及尾部空格（封堵 "CON .txt"、"COM0"、"CONIN$" 等绕过）
+  const stem = seg.split('.')[0].replace(/[ ]+$/, '');
+  return WIN_RESERVED_RE.test(stem);
+}
+
 export function isValidSkillId(id) {
-  return typeof id === 'string' && id.length >= 1 && id.length <= 128 && SKILL_ID_RE.test(id);
+  if (typeof id !== 'string' || id.length < 1 || id.length > 128) return false;
+  if (!SKILL_ID_RE.test(id)) return false;
+  if (TRAILING_DOT_SPACE_RE.test(id)) return false;
+  if (FORBIDDEN_PROTO_IDS.has(id.toLowerCase())) return false;
+  if (isWindowsReservedName(id)) return false;
+  return true;
 }
 
 /**
@@ -139,8 +152,7 @@ export function validateEntryPath(rawPath, { allowDirTrailingSlash = false, skip
     if (WIN_ILLEGAL_CHAR_RE.test(seg) || TRAILING_DOT_SPACE_RE.test(seg)) {
       throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, '压缩包包含跨平台非法文件名字符或尾随点/空格', { reason: 'invalid_filename' });
     }
-    const stem = seg.split('.')[0];
-    if (WIN_RESERVED_RE.test(stem)) {
+    if (isWindowsReservedName(seg)) {
       throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, '压缩包包含 Windows 保留设备名', { reason: 'invalid_filename' });
     }
   }
@@ -295,8 +307,13 @@ export function parseSkillZip(buf) {
     if (cdMethod !== 0 && cdMethod !== 8) {
       throw new SkillArchiveError('SKILL_ARCHIVE_INVALID', 400, 'ZIP 使用了不支持的压缩算法');
     }
-    // bit 3 (Data Descriptor) === 0 时强制交叉核验 CRC / 长度 / 加密位
-    if ((cdFlags & 0x0008) === 0 && (lfhFlags & 0x0008) === 0) {
+    // bit 3 (Data Descriptor) 必须双侧一致；为 0 时强验全等，为 1 时 LFH 字段须全 0 或与 CD 一致
+    const cdBit3 = (cdFlags & 0x0008) !== 0;
+    const lfhBit3 = (lfhFlags & 0x0008) !== 0;
+    if (cdBit3 !== lfhBit3) {
+      throw new SkillArchiveError('SKILL_ARCHIVE_INVALID', 400, 'ZIP 本地头与中央目录 Data Descriptor 标志位不一致');
+    }
+    if (!cdBit3) {
       if (
         lfhCrc !== cdCrc
         || lfhCompSize !== cdCompSize
@@ -304,6 +321,12 @@ export function parseSkillZip(buf) {
         || (lfhFlags & 0x0041) !== (cdFlags & 0x0041)
       ) {
         throw new SkillArchiveError('SKILL_ARCHIVE_INVALID', 400, 'ZIP 本地头与中央目录元数据交叉核验失败');
+      }
+    } else {
+      const lfhZeroed = lfhCrc === 0 && lfhCompSize === 0 && lfhUncompSize === 0;
+      const lfhMatchesCd = lfhCrc === cdCrc && lfhCompSize === cdCompSize && lfhUncompSize === cdUncompSize;
+      if (!lfhZeroed && !lfhMatchesCd) {
+        throw new SkillArchiveError('SKILL_ARCHIVE_INVALID', 400, 'ZIP bit 3 条目本地头长度/校验字段非法');
       }
     }
     if (cdMethod === 0 && cdCompSize !== cdUncompSize) {
@@ -388,6 +411,10 @@ export function parseSkillZip(buf) {
     totalUnpackedBytes += out.length;
     if (totalUnpackedBytes > MAX_TOTAL_UNPACKED_BYTES) {
       throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, '压缩包解压总体积超出 20 MiB 上限', { reason: 'unpacked_too_large' });
+    }
+    // 整包全局压缩比拦截：封堵多个 950 KiB 全零条目拼接绕过单条目检查
+    if (totalUnpackedBytes > ZIP_BOMB_MIN_BYTES && buf.length > 0 && (totalUnpackedBytes / buf.length) > ZIP_BOMB_RATIO) {
+      throw new SkillArchiveError('SKILL_ARCHIVE_REJECTED', 422, '压缩包整体膨胀率超限（ZIP 炸弹），已拒绝', { reason: 'zip_bomb' });
     }
 
     entries.push({

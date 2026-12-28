@@ -20,6 +20,7 @@ const {
   assertNoCaseCollisions,
   crc32,
   extractSkillPackages,
+  isValidSkillId,
   parseSkillZip,
 } = await import('../../server/utils/skill-zip.js');
 const {
@@ -33,9 +34,17 @@ const {
   parseGitLsTreeOutput,
   readSkillAudits,
   readSkillSources,
+  sanitizePublicErrorMessage,
+  stageFromGitUrl,
   stageInlineMd,
   sweepSkillStageOnBoot,
 } = await import('../../server/services/skill-staging.js');
+const {
+  isSafeBranchName,
+  isSafeRepoSlug,
+  parseStrictIds,
+  skillsBodyErrorHandler,
+} = await import('../../server/routes/skills.js');
 
 function buildCustomZip(entries) {
   const localParts = [];
@@ -79,7 +88,7 @@ function buildCustomZip(entries) {
     cdh.writeUInt32LE(0x02014b50, 0);
     cdh.writeUInt16LE(((hostOS & 0xff) << 8) | 20, 4);
     cdh.writeUInt16LE(20, 6);
-    cdh.writeUInt16LE(flags, 8);
+    cdh.writeUInt16LE(item.cdFlags ?? flags, 8);
     cdh.writeUInt16LE(method, 10);
     cdh.writeUInt32LE(cdCrc, 16);
     cdh.writeUInt32LE(compBuf.length, 20);
@@ -167,14 +176,16 @@ try {
     const stg = await stageInlineMd('tamper-test', '---\nname: tamper-test\n---\nhello\n');
     const sess = getStageSessionForTest(stg.stageId);
     assert.ok(sess && sess.stageDir);
-    const mdFile = path.join(sess.items[0].stageSkillDir, 'SKILL.md');
+    const skillDirBefore = sess.items[0].stageSkillDir;
+    const mdFile = path.join(skillDirBefore, 'SKILL.md');
     await fs.writeFile(mdFile, '---\nname: tamper-test\n---\nTAMPERED_AFTER_SCAN\n', 'utf8');
 
     await assert.rejects(
       () => commitStageSession({ stageId: stg.stageId, confirmToken: stg.confirmToken }),
       (e) => e instanceof SkillServiceError && e.status === 409 && e.code === 'SKILL_STAGE_TAMPERED',
     );
-    await assert.rejects(() => fs.stat(sess.items[0].stageSkillDir));
+    assert.deepEqual(sess.items, [], 'TAMPERED_DESTROYED 终态须清空 items 释放内存');
+    await assert.rejects(() => fs.stat(skillDirBefore));
   });
 
   await run('5. committing 进行中 DELETE 返 409 SKILL_STAGE_COMMITTING 且不删盘', async () => {
@@ -236,6 +247,142 @@ try {
     await assert.rejects(() => fs.stat(orphanInstalling), '孤儿 .cgui-installing-* 须被清理');
     assert.ok((await fs.stat(orphanBackupMissingTarget)).isDirectory(), '目标缺失时 .cgui-backup-* 须保留防数据丢失');
     void installDirectoryAtomically;
+  });
+
+  await run('7. [R2-重要4/10] 严格技能 ID（禁原型键/Windows 保留名/尾随点）与 ZIP 单边 bit3/全局压缩比/CON .txt 拒载', async () => {
+    for (const badId of ['__proto__', 'prototype', 'constructor', 'CON', 'PRN', 'AUX', 'NUL', 'COM0', 'LPT0', 'CONIN$', 'CONOUT$', 'my-skill.', 'my-skill ', 'con.txt']) {
+      assert.equal(isValidSkillId(badId), false, `非法技能 ID 须被拒绝: ${JSON.stringify(badId)}`);
+    }
+    assert.equal(isValidSkillId('valid-skill_01.v2'), true);
+
+    // Windows 带空格保留设备名 CON .txt
+    const conSpaceZip = buildCustomZip([
+      { name: 'SKILL.md', content: '---\nname: ok\n---\nhi' },
+      { name: 'CON .txt', content: 'x' },
+    ]);
+    assert.throws(() => parseSkillZip(conSpaceZip), (e) => e instanceof SkillArchiveError && e.status === 422 && e.reason === 'invalid_filename');
+
+    // 单边 bit 3 置位（CD 置 0x0808 而 LFH 仅 0x0800）-> 400 SKILL_ARCHIVE_INVALID
+    const oneSidedBit3 = buildCustomZip([
+      { name: 'SKILL.md', content: '---\nname: ok\n---\nhi', flags: 0x0800, cdFlags: 0x0808 },
+    ]);
+    assert.throws(() => parseSkillZip(oneSidedBit3), (e) => e instanceof SkillArchiveError && e.status === 400 && e.code === 'SKILL_ARCHIVE_INVALID');
+
+    // 整包全局压缩比拦截（20 × 950 KiB 全零文件，单文件 < 2 MiB 但总解压 ~19 MiB 且全包压缩比 > 100x）
+    const zeroChunk = Buffer.alloc(950 * 1024, 0);
+    const bombEntries = [{ name: 'SKILL.md', content: '---\nname: bomb\n---\nhi' }];
+    for (let i = 0; i < 20; i += 1) {
+      bombEntries.push({ name: `pad-${i}.txt`, content: zeroChunk });
+    }
+    const globalBombZip = buildCustomZip(bombEntries);
+    assert.throws(() => parseSkillZip(globalBombZip), (e) => e instanceof SkillArchiveError && e.status === 422 && e.reason === 'zip_bomb');
+  });
+
+  await run('8. [R2-重要8/12/建议] 多字节 Token 稳定返 403、重命名撞上无关技能拒覆盖、ls-tree 5000 条上限与终态清空', async () => {
+    const stg = await stageInlineMd('tok-check', '---\nname: tok-check\n---\nhi\n');
+    // 64 个中文字符（UTF-8 192 字节）绝不得触发 timingSafeEqual RangeError 500
+    await assert.rejects(
+      () => commitStageSession({ stageId: stg.stageId, confirmToken: '你'.repeat(64) }),
+      (e) => e instanceof SkillServiceError && e.status === 403 && e.code === 'SKILL_INVALID_CONFIRM_TOKEN',
+    );
+    await deleteStageSession(stg.stageId);
+
+    // 重命名撞上本机无关已有技能：即使 overwrite: true 也必须返 409 且不覆盖无关技能
+    const stgBase = await stageInlineMd('existing-unrelated', '---\nname: existing-unrelated\n---\nDO_NOT_TOUCH\n');
+    await commitStageSession({ stageId: stgBase.stageId, confirmToken: stgBase.confirmToken });
+    const stgIncoming = await stageInlineMd('incoming-skill', '---\nname: incoming-skill\n---\nINCOMING_CONTENT\n');
+    await assert.rejects(
+      () => commitStageSession({
+        stageId: stgIncoming.stageId,
+        confirmToken: stgIncoming.confirmToken,
+        overwrite: true,
+        renameMap: { 'incoming-skill': 'existing-unrelated' },
+      }),
+      (e) => e instanceof SkillServiceError && e.status === 409 && e.code === 'SKILL_NAME_CONFLICT',
+    );
+    const untouched = await fs.readFile(path.join(getSkillsDir(), 'existing-unrelated', 'SKILL.md'), 'utf8');
+    assert.ok(untouched.includes('DO_NOT_TOUCH'), '重命名撞名时绝不得覆盖本机无关技能');
+
+    // 正常提交后终态 session.items 清空释放内存
+    const sess = getStageSessionForTest(stgIncoming.stageId);
+    await commitStageSession({ stageId: stgIncoming.stageId, confirmToken: stgIncoming.confirmToken });
+    assert.equal(sess.status, 'CONSUMED');
+    assert.deepEqual(sess.items, []);
+
+    // ls-tree 超过 5000 条目硬拒 entries_exceeded
+    const oid = 'b'.repeat(40);
+    const manyLines = Array.from({ length: 5005 }, (_, i) => `100644 blob ${oid}    1\tf${i}.txt`).join('\x00') + '\x00';
+    assert.throws(
+      () => parseGitLsTreeOutput(Buffer.from(manyLines)),
+      (e) => e instanceof SkillArchiveError && e.status === 422 && e.reason === 'entries_exceeded',
+    );
+  });
+
+  await run('9. [R2-重要5/6/9/11] repo/branch 防穿越、ids 严校验、非 443 端口拒绝、路径脱敏与畸形 JSON 401/403', async () => {
+    for (const badRepo of ['owner/..', '../repo', './repo', 'a..b/c', 'onlyone', 'a/b/c']) {
+      assert.equal(isSafeRepoSlug(badRepo), false, `非法 repo 须被拒: ${badRepo}`);
+    }
+    assert.equal(isSafeRepoSlug('anthropics/skills'), true);
+
+    for (const badBranch of ['../main', 'a//b', '/main', 'main/', 'a/./b', 'a/..']) {
+      assert.equal(isSafeBranchName(badBranch), false, `非法 branch 须被拒: ${badBranch}`);
+    }
+    assert.equal(isSafeBranchName('release/v1.2'), true);
+
+    assert.throws(
+      () => parseStrictIds(['good-id', '../evil'], { required: true }),
+      (e) => e instanceof SkillServiceError && e.status === 400 && e.code === 'SKILL_INVALID_ID',
+    );
+    assert.deepEqual(parseStrictIds(['a', 'b', 'a'], { required: true }), ['a', 'b']);
+
+    await assert.rejects(
+      () => stageFromGitUrl('https://github.com:8443/owner/repo.git', null, {
+        lookup: async () => [{ address: '140.82.114.4', family: 4 }],
+      }),
+      (e) => e instanceof SkillServiceError && e.status === 400 && e.code === 'SKILL_INVALID_GIT_URL',
+    );
+
+    const leaked = sanitizePublicErrorMessage('ENOENT: open /Users/alice/secret/file.txt and C:\\Users\\bob\\key.pem');
+    assert.ok(!leaked.includes('/Users/alice') && !leaked.includes('C:\\Users\\bob'), `路径未脱敏: ${leaked}`);
+
+    // 畸形 JSON 对未认证远程返回 401（绝不漏给底部全局处理器返 400），对本机专属端点远程已认证返回 403 SKILL_LOCAL_ONLY
+    const makeRes = () => {
+      const state = { status: null, body: null, headers: {}, headersSent: false };
+      return {
+        state,
+        setHeader(k, v) { state.headers[k.toLowerCase()] = v; },
+        status(code) { state.status = code; return this; },
+        json(obj) { state.body = obj; state.headersSent = true; return this; },
+      };
+    };
+    const parseErr = Object.assign(new SyntaxError('bad json'), { type: 'entity.parse.failed', status: 400 });
+
+    // 模拟远程非回环请求（在临时 HOME 无密码时先用带伪装远程地址且已启密码或直接验证本机专属 403）：
+    // 先验证未带认证且为非回环请求但未设密码时 isAuthorized 为 true -> 命中 SKILL_LOCAL_ONLY 403
+    const remoteReq = {
+      method: 'POST',
+      originalUrl: '/api/skills/agents/delete',
+      headers: { host: '192.168.1.10:6677' },
+      socket: { remoteAddress: '192.168.1.25' },
+    };
+    const res403 = makeRes();
+    skillsBodyErrorHandler(parseErr, remoteReq, res403, () => { throw new Error('不应调用 next'); });
+    assert.equal(res403.state.status, 403);
+    assert.equal(res403.state.body?.code, 'SKILL_LOCAL_ONLY');
+    assert.equal(res403.state.headers['cache-control'], 'no-store');
+
+    // 写入网络密码配置后，同一远程请求未带 Cookie -> 必须先返回 401
+    await fs.mkdir(path.join(tmpHome, '.claude-gui'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpHome, '.claude-gui', 'network.json'),
+      JSON.stringify({ passwordHash: 'scrypt:deadbeef:0123456789abcdef', tokenSecret: 'secret' }),
+    );
+    const { invalidateAuthCache } = await import('../../server/services/auth.js');
+    invalidateAuthCache?.();
+    const res401 = makeRes();
+    skillsBodyErrorHandler(parseErr, remoteReq, res401, () => { throw new Error('不应调用 next'); });
+    assert.equal(res401.state.status, 401);
+    assert.equal(res401.state.headers['cache-control'], 'no-store');
   });
 } catch (err) {
   failure = err;

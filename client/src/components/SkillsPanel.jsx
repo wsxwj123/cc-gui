@@ -22,6 +22,18 @@ const ROW_CV = { contentVisibility: 'auto', containIntrinsicSize: 'auto 64px' };
 const MAX_ZIP_UPLOAD_BYTES = 15 * 1024 * 1024;
 const MAX_MD_UPLOAD_BYTES = 512 * 1024;
 const SKILL_ID_RE = /^(?!\.+$)[A-Za-z0-9._-]{1,128}$/;
+const WIN_RESERVED_ID_RE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)$/i;
+const FORBIDDEN_SKILL_IDS = new Set(['__proto__', 'prototype', 'constructor']);
+
+function isValidSkillIdClient(id) {
+  if (typeof id !== 'string' || !SKILL_ID_RE.test(id)) return false;
+  if (/[. ]$/.test(id)) return false;
+  const lower = id.toLowerCase();
+  if (FORBIDDEN_SKILL_IDS.has(lower)) return false;
+  const stem = id.split('.')[0].replace(/[ ]+$/, '');
+  if (WIN_RESERVED_ID_RE.test(stem)) return false;
+  return true;
+}
 
 const RISK_BADGE = {
   safe: { label: '安全', tone: 'cg-tone-ok', Icon: ShieldCheck },
@@ -44,7 +56,7 @@ function sanitizeSkillIdClient(raw) {
   let s = segs.length ? segs[segs.length - 1] : '';
   s = s.replace(/\.(?:md|zip|git)$/i, '');
   s = s.replace(/\s+/g, '-').replace(/[^A-Za-z0-9._-]/g, '').replace(/^[-.]+|[-.]+$/g, '');
-  return SKILL_ID_RE.test(s) ? s : '';
+  return isValidSkillIdClient(s) ? s : '';
 }
 
 function extractFrontmatterNameClient(md) {
@@ -433,8 +445,8 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
   const submitInlineMdId = useCallback(() => {
     if (!pendingInlineMd) return;
     const cleaned = inlineMdId.trim();
-    if (!SKILL_ID_RE.test(cleaned)) {
-      setNotice('技能 ID 仅允许 ASCII 字母、数字、点、下划线和连字符');
+    if (!isValidSkillIdClient(cleaned)) {
+      setNotice('技能 ID 仅允许合法标识符（ASCII 字母、数字、点、下划线和连字符，禁止尾随点及系统保留名）');
       return;
     }
     stageInlineMdWithId(cleaned, pendingInlineMd.content);

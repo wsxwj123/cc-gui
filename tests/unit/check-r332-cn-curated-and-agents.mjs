@@ -16,6 +16,7 @@ process.env.USERPROFILE = tmpHome;
 const {
   CN_CURATED_ASSETS_DIR,
   fetchMirrorCuratedItems,
+  getCnCuratedCatalog,
   loadBundledCatalog,
   normalizeLfSha256,
   validateCuratedMirrorUrl,
@@ -25,7 +26,9 @@ const { scanSkillDirectory } = await import('../../server/utils/skill-security-s
 const {
   SkillServiceError,
   deleteAgentsSkill,
+  getSkillsDir,
   stageFromAgentsDir,
+  withSkillsWriteLock,
 } = await import('../../server/services/skill-staging.js');
 
 let passed = 0;
@@ -159,6 +162,64 @@ try {
       () => deleteAgentsSkill('win-eperm', { platform: 'win32', fspImpl: fakePermErrFs, agentsDir: 'C:\\Users\\demo\\.agents\\skills' }),
       (e) => e.code === 'EPERM',
     );
+  });
+
+  await run('5. [R2-重要6/11/建议] 镜像禁非 443 端口与 repo/branch 穿越、大小写安装态识别与 deleteAgentsSkill 锁内 lstat', async () => {
+    const fakePublicLookup = async () => [{ address: '93.184.216.34', family: 4 }];
+    assert.equal((await validateCuratedMirrorUrl('https://mirror.example:8443/index.json', { lookup: fakePublicLookup })).ok, false);
+
+    const baseItem = {
+      id: 'cn-extra-safe',
+      title: '额外精选',
+      summary: '简述',
+      description: '详细说明',
+      category: 'dev',
+      tags: ['研发'],
+      installSource: { type: 'repo', host: 'gitee', repo: 'org/repo', skillId: 'cn-extra-safe' },
+    };
+    const badMirrorItems = [
+      { ...baseItem, id: 'bad-repo-1', installSource: { ...baseItem.installSource, repo: 'org/..' } },
+      { ...baseItem, id: 'bad-repo-2', installSource: { ...baseItem.installSource, repo: '../evil' } },
+      { ...baseItem, id: 'bad-br-1', installSource: { ...baseItem.installSource, branch: '../main' } },
+      { ...baseItem, id: 'bad-br-2', installSource: { ...baseItem.installSource, branch: 'a//b' } },
+      { ...baseItem, id: 'bad-br-3', installSource: { ...baseItem.installSource, branch: '/main' } },
+    ];
+    assert.deepEqual(validateMirrorItems(badMirrorItems, new Set()), []);
+
+    // 大小写碰撞安装态识别：磁盘安装 CN-WEEKLY-REPORT 时，目录返回 cn-weekly-report.installed === true
+    const upperDir = path.join(getSkillsDir(), 'CN-WEEKLY-REPORT');
+    await fs.mkdir(upperDir, { recursive: true });
+    await fs.writeFile(path.join(upperDir, 'SKILL.md'), '---\nname: cn-weekly-report\nversion: 1.0.0\n---\nhi\n');
+    const cat = await getCnCuratedCatalog({ refresh: false });
+    const wk = cat.skills.find((s) => s.id === 'cn-weekly-report');
+    assert.equal(wk?.installed, true, '大小写差异的已安装目录须识别为 installed: true');
+    await fs.rm(upperDir, { recursive: true, force: true });
+
+    // 验证 deleteAgentsSkill 的 lstat 位于 withSkillsWriteLock 临界区内（在锁持有期间不会抢先执行）
+    const events = [];
+    let releaseLock;
+    const hold = withSkillsWriteLock(() => new Promise((r) => {
+      events.push('lock-acquired');
+      releaseLock = () => { events.push('lock-releasing'); r(); };
+    }));
+    await new Promise((r) => setTimeout(r, 10));
+    const delPromise = deleteAgentsSkill('toctou-skill', {
+      agentsDir: path.join(tmpHome, '.agents', 'skills'),
+      fspImpl: {
+        lstat: async () => {
+          events.push('lstat');
+          const e = new Error('not found');
+          e.code = 'ENOENT';
+          throw e;
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(events, ['lock-acquired'], '写锁释放前 lstat 不得提前执行');
+    releaseLock();
+    await hold;
+    await assert.rejects(() => delPromise, (e) => e instanceof SkillServiceError && e.code === 'SKILL_NOT_FOUND');
+    assert.deepEqual(events, ['lock-acquired', 'lock-releasing', 'lstat']);
   });
 } catch (err) {
   failure = err;

@@ -3,15 +3,19 @@
 // 关键工程约束：所有 ~/.claude/、~/.agents/、~/.claude-gui/ 路径一律按调用动态求值 os.homedir()。
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs, { constants as fsConstants } from 'node:fs';
 import fsp from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Agent as UndiciAgent, fetch as undiciFetch } from 'undici';
 import { atomicWriteJson } from '../utils/atomic-json.js';
 import {
   PluginGitUrlError,
   assertSafePluginGitUrl,
   isBlockedIp,
+  isIpv4In198_18,
   isStrictlyInsideDir,
   sanitizePluginErrorText,
 } from '../utils/plugin-git-url.js';
@@ -44,10 +48,43 @@ export const GIT_CLONE_TIMEOUT_MS = 30_000;
 export const GIT_CMD_TIMEOUT_MS = 15_000;
 export const DIGEST_CACHE_MAX = 500;
 export const STAGE_ID_RE = /^stg_[0-9a-f]{32}$/;
+export const MAX_GIT_TREE_ENTRIES = 5000;
 
 const OID_RE = /^[0-9a-f]{40,64}$/;
+const HEX64_RE = /^[0-9a-f]{64}$/i;
+const FORBIDDEN_DICT_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const WIN_RETRYABLE = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const POSIX_ABS_PATH_RE = /(?<![A-Za-z0-9:/.-])\/(?:Users|home|private|var|tmp|opt|etc|Volumes|mnt|srv|root|Library|Applications|proc|sys|dev|usr)\/[^\s'",:;()[\]{}<>]+/g;
+const POSIX_DEEP_PATH_RE = /(?<![A-Za-z0-9:/.-])\/(?:[A-Za-z0-9._-]+\/){2,}[^\s'",:;()[\]{}<>]+/g;
+const WIN_ABS_PATH_RE = /\b[A-Za-z]:\\[^\s'",:;()[\]{}<>]+/g;
+const WIN_UNC_PATH_RE = /\\\\[A-Za-z0-9._-]+\\[^\s'",:;()[\]{}<>]+/g;
+
+/**
+ * 统一对外错误文案净化：剥离宿主机 POSIX/Windows 绝对路径、控制字符与凭据片段。
+ */
+export function sanitizePublicErrorMessage(raw, fallback = '操作失败', maxLen = 200) {
+  if (raw === null || raw === undefined) return fallback;
+  let text = String(raw);
+  text = text
+    .replace(WIN_UNC_PATH_RE, '[path]')
+    .replace(WIN_ABS_PATH_RE, '[path]')
+    .replace(POSIX_ABS_PATH_RE, '[path]')
+    .replace(POSIX_DEEP_PATH_RE, '[path]');
+  const cleaned = sanitizePluginErrorText(text, maxLen).trim();
+  return cleaned || fallback;
+}
+
+function toNullProtoDict(obj) {
+  const out = Object.create(null);
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+  for (const k of Object.keys(obj)) {
+    if (FORBIDDEN_DICT_KEYS.has(k)) continue;
+    out[k] = obj[k];
+  }
+  return out;
+}
 
 export class SkillServiceError extends Error {
   constructor(code, status, message, extra = {}) {
@@ -113,11 +150,33 @@ export async function readSkillMdNoFollow(dirPath) {
     const p = path.join(dirPath, fn);
     let fh = null;
     try {
+      // 前置 lstat（跨 Windows 无 O_NOFOLLOW 时亦阻断符号链接与多硬链接）
+      const lst = await fsp.lstat(p);
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_SINGLE_FILE_BYTES) continue;
+      if (typeof lst.nlink === 'number' && lst.nlink > 1) continue;
+
       fh = await fsp.open(p, openFlags);
       const st = await fh.stat();
       if (!st.isFile() || st.size > MAX_SINGLE_FILE_BYTES) continue;
-      const buf = await fh.readFile();
-      return buf.toString('utf8');
+      if (typeof st.nlink === 'number' && st.nlink > 1) continue;
+
+      // 分块定界读取，防读取窗口内文件增长导致内存放大
+      const chunks = [];
+      let total = 0;
+      const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+      let exceeded = false;
+      for (;;) {
+        const { bytesRead } = await fh.read(chunkBuf, 0, chunkBuf.length, total);
+        if (bytesRead <= 0) break;
+        total += bytesRead;
+        if (total > MAX_SINGLE_FILE_BYTES) {
+          exceeded = true;
+          break;
+        }
+        chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+      }
+      if (exceeded) continue;
+      return Buffer.concat(chunks, total).toString('utf8');
     } catch {
       // try next
     } finally {
@@ -132,9 +191,9 @@ async function readJsonObjectStrict(filePath) {
   try {
     const raw = await fsp.readFile(filePath, 'utf8');
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    return toNullProtoDict(parsed);
   } catch (err) {
-    if (err?.code === 'ENOENT') return {};
+    if (err?.code === 'ENOENT') return Object.create(null);
     throw err;
   }
 }
@@ -143,7 +202,7 @@ export async function readSkillSourcesSafe() {
   try {
     return { sources: await readJsonObjectStrict(getSourcesFile()), readError: false };
   } catch {
-    return { sources: {}, readError: true };
+    return { sources: Object.create(null), readError: true };
   }
 }
 
@@ -153,13 +212,22 @@ export async function readSkillSources() {
 }
 
 export async function writeSkillSourcesUnlocked(map) {
-  await atomicWriteJson(getSourcesFile(), map);
+  await atomicWriteJson(getSourcesFile(), toNullProtoDict(map));
 }
 
 export async function mergeSkillSourcesUnlocked(patch, deleteKeys = []) {
   const cur = await readSkillSources();
-  for (const k of deleteKeys) delete cur[k];
-  Object.assign(cur, patch);
+  for (const k of deleteKeys) {
+    if (typeof k === 'string' && !FORBIDDEN_DICT_KEYS.has(k) && Object.hasOwn(cur, k)) {
+      delete cur[k];
+    }
+  }
+  if (patch && typeof patch === 'object') {
+    for (const k of Object.keys(patch)) {
+      if (FORBIDDEN_DICT_KEYS.has(k)) continue;
+      cur[k] = patch[k];
+    }
+  }
   await atomicWriteJson(getSourcesFile(), cur);
 }
 
@@ -181,14 +249,23 @@ export async function readSkillAudits() {
   try {
     return await readJsonObjectStrict(getAuditsFile());
   } catch {
-    return {};
+    return Object.create(null);
   }
 }
 
 export async function mergeSkillAuditsUnlocked(patch, deleteKeys = []) {
   const cur = await readSkillAudits();
-  for (const k of deleteKeys) delete cur[k];
-  Object.assign(cur, patch);
+  for (const k of deleteKeys) {
+    if (typeof k === 'string' && !FORBIDDEN_DICT_KEYS.has(k) && Object.hasOwn(cur, k)) {
+      delete cur[k];
+    }
+  }
+  if (patch && typeof patch === 'object') {
+    for (const k of Object.keys(patch)) {
+      if (FORBIDDEN_DICT_KEYS.has(k)) continue;
+      cur[k] = patch[k];
+    }
+  }
   await atomicWriteJson(getAuditsFile(), cur);
 }
 
@@ -427,6 +504,10 @@ export async function sweepSkillStageOnBoot() {
     const m = e.name.match(/^\.cgui-backup-(.+)-[0-9a-f]{12}$/);
     if (m) {
       const targetId = m[1];
+      if (!isValidSkillId(targetId)) {
+        console.warn(`[skills] 跳过命名异常的备份目录 ${e.name}`);
+        continue;
+      }
       const targetDir = path.join(skillsDir, targetId);
       let targetIntact = false;
       try {
@@ -490,7 +571,7 @@ export function getStageSessionForTest(stageId) {
   return stageSessions.get(stageId) || null;
 }
 
-async function ensureStageQuota(incomingBytes = 0) {
+export async function ensureStageQuota(incomingBytes = 0) {
   await pruneExpiredStages();
   const { count, bytes } = activeStageCountAndBytes();
   if (count >= MAX_ACTIVE_STAGES) {
@@ -876,17 +957,18 @@ export async function deleteAgentsSkill(id, {
   const agentsRoot = agentsDir || getAgentsSkillsDir();
   const target = path.join(agentsRoot, id);
 
-  let st;
-  try {
-    st = await fspImpl.lstat(target);
-  } catch (err) {
-    if (err?.code === 'ENOENT') {
-      throw new SkillServiceError('SKILL_NOT_FOUND', 404, '开放生态目录中未找到该技能');
-    }
-    throw err;
-  }
-
+  // 将 lstat 与删除放入同一写锁临界区，消除锁外探测到锁内删除之间的 TOCTOU
   return await withSkillsWriteLock(async () => {
+    let st;
+    try {
+      st = await fspImpl.lstat(target);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        throw new SkillServiceError('SKILL_NOT_FOUND', 404, '开放生态目录中未找到该技能');
+      }
+      throw err;
+    }
+
     if (st.isSymbolicLink()) {
       if (platform === 'win32') {
         try {
@@ -957,17 +1039,100 @@ export function buildIsolatedGitEnv({ protocol, emptyGitconfig, baseEnv = proces
 function killChildTreeAsync(pid, env = process.env) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return;
   if (process.platform === 'win32') {
-    // 红线：Windows 在线请求路径超时杀进程树严禁同步 execFileSync('taskkill')，走异步 spawn
+    // 红线：Windows 在线请求路径超时杀进程树严禁同步 execFileSync('taskkill')，走异步 spawn 并吞掉 error 防进程崩
     try {
       const child = spawn(taskkillExePath(env), ['/T', '/F', '/PID', String(pid)], {
         stdio: 'ignore',
         windowsHide: true,
       });
+      child.on('error', () => {});
       child.unref?.();
     } catch {}
     return;
   }
+  // POSIX: runGitProcess 已设 detached:true，先按进程组 -pid 发送 SIGTERM，再兜底 SIGKILL 与子进程树清理
+  try { process.kill(-pid, 'SIGTERM'); } catch {}
+  const forceTimer = setTimeout(() => {
+    try { process.kill(-pid, 'SIGKILL'); } catch {}
+  }, 3000);
+  forceTimer.unref?.();
   killTreeByPid(pid);
+}
+
+/**
+ * 构造兼容 undici@7 `options.all` 的 DNS 钉住连接器，消除预检到建连之间的 DNS 重绑定 TOCTOU。
+ * - 若传入已校验通过的 pinnedRecords，同域名建连直接使用该固定 IP 列表；
+ * - 否则实时调用 lookup 并强制全组公网（或全组 Clash Fake-IP）校验，任一非公网地址即整组阻断。
+ */
+export function createSkillPinnedDispatcher(allowedHost, {
+  pinnedRecords = null,
+  lookup = dns.lookup,
+  allowClashFakeIp = true,
+} = {}) {
+  const normAllowed = String(allowedHost || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const validPinned = Array.isArray(pinnedRecords) && pinnedRecords.length > 0
+    ? pinnedRecords
+      .filter((r) => r && typeof r.address === 'string' && net.isIP(r.address) !== 0)
+      .map((r) => ({ address: r.address, family: r.family === 6 || net.isIP(r.address) === 6 ? 6 : 4 }))
+    : null;
+
+  const pinnedLookup = (hostname, options, callback) => {
+    let opts = options;
+    let cb = callback;
+    if (typeof opts === 'function') {
+      cb = opts;
+      opts = {};
+    }
+    const cleanHost = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!cleanHost || cleanHost !== normAllowed) {
+      cb(new SkillServiceError('SKILL_BLOCKED_HOST', 400, '连接目标主机与已校验域名不匹配，已拦截'));
+      return;
+    }
+    const emit = (recs) => {
+      if (opts && opts.all === true) {
+        cb(null, recs.map((r) => ({ address: r.address, family: r.family })));
+      } else {
+        cb(null, recs[0].address, recs[0].family);
+      }
+    };
+    if (validPinned) {
+      emit(validPinned);
+      return;
+    }
+    Promise.resolve()
+      .then(() => lookup(cleanHost, { all: true, verbatim: true }))
+      .then((records) => {
+        if (!Array.isArray(records) || records.length === 0) {
+          cb(new SkillServiceError('SKILL_DNS_FAILED', 400, '目标域名解析为空'));
+          return;
+        }
+        const normalized = records.map((r) => {
+          const address = typeof r === 'string' ? r : r?.address;
+          return { address, family: net.isIP(String(address || '')) === 6 ? 6 : 4 };
+        });
+        if (normalized.some((r) => typeof r.address !== 'string' || !r.address)) {
+          cb(new SkillServiceError('SKILL_BLOCKED_HOST', 400, '目标域名解析结果异常'));
+          return;
+        }
+        const allPublic = normalized.every((r) => !isBlockedIp(r.address, { allowClashFakeIp: false }));
+        const allFakeIp = allowClashFakeIp && normalized.every((r) => isIpv4In198_18(r.address));
+        if (!allPublic && !allFakeIp) {
+          cb(new SkillServiceError('SKILL_BLOCKED_HOST', 400, '目标域名解析包含非公网地址，已阻断'));
+          return;
+        }
+        emit(normalized);
+      })
+      .catch((err) => {
+        cb(err instanceof SkillServiceError ? err : new SkillServiceError('SKILL_DNS_FAILED', 400, '目标域名解析失败'));
+      });
+  };
+
+  return new UndiciAgent({
+    connect: {
+      rejectUnauthorized: true,
+      lookup: pinnedLookup,
+    },
+  });
 }
 
 async function computeDirSizeBytes(dir) {
@@ -993,6 +1158,7 @@ function runGitProcess(args, { env, timeoutMs = GIT_CMD_TIMEOUT_MS, watchDir = n
     const child = spawn('git', args, {
       env,
       windowsHide: true,
+      detached: process.platform !== 'win32',
       stdio: [input !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
     const outChunks = [];
@@ -1078,32 +1244,61 @@ function mapPluginGitUrlError(err) {
 }
 
 /**
- * 对 HTTPS Git 仓库执行不跟随重定向的协议预检，阻断 3xx 跳转至内网/非安全地址。
+ * 对 HTTPS Git 仓库执行不跟随重定向且钉住已校验 DNS IP 的协议预检，
+ * 阻断 DNS 重绑定 TOCTOU 与 3xx 跳转至内网/非安全地址。
  */
-async function preflightHttpsGitNoRedirect(normalizedUrl) {
+async function preflightHttpsGitNoRedirect(normalizedUrl, {
+  host = null,
+  pinnedRecords = null,
+  lookup = dns.lookup,
+  fetchImpl = null,
+} = {}) {
   const probeUrl = `${normalizedUrl}/info/refs?service=git-upload-pack`;
+  const targetHost = host || (() => {
+    try { return new URL(probeUrl).hostname.replace(/^\[|\]$/g, '').toLowerCase(); } catch { return ''; }
+  })();
+  let dispatcher = null;
   let res;
   try {
-    res = await fetch(probeUrl, {
-      method: 'GET',
-      redirect: 'manual',
-      headers: { 'User-Agent': 'git/2.40 (cc-gui-skills)' },
-      signal: AbortSignal.timeout(8000),
-    });
+    if (typeof fetchImpl === 'function') {
+      res = await fetchImpl(probeUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { 'User-Agent': 'git/2.40 (cc-gui-skills)' },
+        signal: AbortSignal.timeout(8000),
+      });
+    } else {
+      dispatcher = createSkillPinnedDispatcher(targetHost, { pinnedRecords, lookup });
+      res = await undiciFetch(probeUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { 'User-Agent': 'git/2.40 (cc-gui-skills)' },
+        signal: AbortSignal.timeout(8000),
+        dispatcher,
+      });
+    }
   } catch (err) {
+    if (err instanceof SkillServiceError) throw err;
+    if (err?.cause instanceof SkillServiceError) throw err.cause;
     if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
       throw new SkillServiceError('SKILL_FETCH_TIMEOUT', 504, '连接 Git 仓库超时');
     }
     throw new SkillServiceError('SKILL_FETCH_FAILED', 502, '无法连接目标 Git 仓库');
+  } finally {
+    if (res) {
+      try { await res.body?.cancel?.(); } catch {}
+    }
+    if (dispatcher) {
+      await dispatcher.close().catch(() => {});
+    }
   }
-  try { await res.body?.cancel?.(); } catch {}
 
   if (res.status >= 300 && res.status < 400) {
     const loc = res.headers.get('location') || '';
     try {
       const target = new URL(loc, probeUrl);
-      const host = target.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-      if (target.protocol !== 'https:' || host === 'localhost' || host.endsWith('.local') || isBlockedIp(host)) {
+      const redirHost = target.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      if (target.protocol !== 'https:' || redirHost === 'localhost' || redirHost.endsWith('.local') || isBlockedIp(redirHost)) {
         throw new SkillServiceError('SKILL_BLOCKED_HOST', 400, '目标仓库返回了指向本机、内网或非 HTTPS 地址的重定向，已拒绝');
       }
     } catch (e) {
@@ -1115,6 +1310,14 @@ async function preflightHttpsGitNoRedirect(normalizedUrl) {
 
 export function parseGitLsTreeOutput(buf) {
   const records = buf.toString('utf8').split('\0').filter(Boolean);
+  if (records.length > MAX_GIT_TREE_ENTRIES) {
+    throw new SkillArchiveError(
+      'SKILL_ARCHIVE_REJECTED',
+      422,
+      `Git 仓库条目总数超过安全上限（最多 ${MAX_GIT_TREE_ENTRIES} 条）`,
+      { reason: 'entries_exceeded' },
+    );
+  }
   const out = [];
   for (const rec of records) {
     const tabIdx = rec.indexOf('\t');
@@ -1192,11 +1395,28 @@ export async function stageFromGitUrl(rawUrl, idsFilter = null, { lookup } = {})
   if (parsed.ref && parsed.ref.startsWith('-')) {
     throw new SkillServiceError('SKILL_INVALID_GIT_URL', 400, '引用名 (#ref) 不能以 - 开头');
   }
+  if (parsed.protocol === 'https' && parsed.port !== null && parsed.port !== 443) {
+    throw new SkillServiceError('SKILL_INVALID_GIT_URL', 400, 'HTTPS Git 仓库仅允许标准 443 端口');
+  }
+  if (idsFilter !== null && idsFilter !== undefined) {
+    if (!Array.isArray(idsFilter)) {
+      throw new SkillServiceError('SKILL_INVALID_INPUT', 400, 'ids 必须是字符串数组');
+    }
+    for (const rawId of idsFilter) {
+      if (!isValidSkillId(rawId)) {
+        throw new SkillServiceError('SKILL_INVALID_ID', 400, '包含非法技能 ID');
+      }
+    }
+  }
 
   await ensureStageQuota(0);
 
   if (parsed.protocol === 'https') {
-    await preflightHttpsGitNoRedirect(parsed.normalizedUrl);
+    await preflightHttpsGitNoRedirect(parsed.normalizedUrl, {
+      host: parsed.host,
+      pinnedRecords: parsed.resolvedRecords,
+      lookup,
+    });
   }
 
   const stageId = `stg_${crypto.randomBytes(16).toString('hex')}`;
@@ -1238,7 +1458,7 @@ export async function stageFromGitUrl(rawUrl, idsFilter = null, { lookup } = {})
       maxWatchBytes: MAX_CLONE_DIR_BYTES,
     });
     if (cloneRes.code !== 0) {
-      throw new SkillServiceError('SKILL_FETCH_FAILED', 502, `Git 克隆失败：${sanitizePluginErrorText(cloneRes.stderr, 160) || '请检查仓库地址与网络'}`);
+      throw new SkillServiceError('SKILL_FETCH_FAILED', 502, `Git 克隆失败：${sanitizePublicErrorMessage(cloneRes.stderr, '请检查仓库地址与网络', 160)}`);
     }
 
     // 全程不执行 git checkout：静态 ls-tree 审计全树
@@ -1341,8 +1561,11 @@ export async function deleteStageSession(stageId) {
 // ── 7. 提交安装（零 await 同步并发保护 + 风控门禁 + 冲突检查 + TOCTOU 复核 + 原子迁入） ──
 function verifyTokenConstantTime(expected, actual) {
   if (typeof expected !== 'string' || typeof actual !== 'string') return false;
-  if (expected.length !== actual.length || expected.length !== 64) return false;
-  return crypto.timingSafeEqual(Buffer.from(expected, 'utf8'), Buffer.from(actual, 'utf8'));
+  if (!HEX64_RE.test(expected) || !HEX64_RE.test(actual)) return false;
+  const bufA = Buffer.from(expected, 'utf8');
+  const bufB = Buffer.from(actual, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 export async function commitStageSession(body, { renameImpl = fsp.rename } = {}) {
@@ -1425,7 +1648,12 @@ export async function commitStageSession(body, { renameImpl = fsp.rename } = {})
         throw new SkillServiceError('SKILL_INVALID_INPUT', 400, '同一批次中存在冲突或大小写碰撞的目标技能名称');
       }
       batchLowerTargets.add(lower);
-      targetPlan.push({ item, sourceId: item.id, targetId });
+      targetPlan.push({
+        item,
+        sourceId: item.id,
+        targetId,
+        isRenamed: targetId.toLowerCase() !== item.id.toLowerCase(),
+      });
     }
 
     // 风控门禁（仅针对选中子集；前置拒绝均保持 STAGED 不消费票据）
@@ -1454,23 +1682,29 @@ export async function commitStageSession(body, { renameImpl = fsp.rename } = {})
       const skillsDir = getSkillsDir();
       await fsp.mkdir(skillsDir, { recursive: true });
 
-      // 1. 复核活跃目录冲突（冲突且未覆盖返 409 且不消费票据）
-      if (!overwrite) {
-        const conflicts = [];
-        for (const { sourceId, targetId } of targetPlan) {
-          const hit = await findActiveSkillConflict(skillsDir, targetId);
-          if (hit) {
-            conflicts.push({
-              id: sourceId,
-              targetId,
-              existingId: hit.existingId,
-              reason: hit.reason,
-            });
-          }
+      // 1. 复核活跃目录冲突（冲突且未覆盖返 409 且不消费票据；
+      //    经 renameMap 改名的新目标 ID 若撞上本机其他无关技能，即使 overwrite:true 也一律 409 拒绝覆盖）
+      const conflicts = [];
+      for (const { sourceId, targetId, isRenamed } of targetPlan) {
+        const hit = await findActiveSkillConflict(skillsDir, targetId);
+        if (hit && (isRenamed || !overwrite)) {
+          conflicts.push({
+            id: sourceId,
+            targetId,
+            existingId: hit.existingId,
+            reason: isRenamed ? 'rename_target_exists' : hit.reason,
+          });
         }
-        if (conflicts.length > 0) {
-          throw new SkillServiceError('SKILL_NAME_CONFLICT', 409, '本机已存在同名技能，请确认覆盖或重命名', { conflicts });
-        }
+      }
+      if (conflicts.length > 0) {
+        throw new SkillServiceError(
+          'SKILL_NAME_CONFLICT',
+          409,
+          conflicts.some((c) => c.reason === 'rename_target_exists')
+            ? '重命名后的目标技能 ID 已存在，请更换其他名称'
+            : '本机已存在同名技能，请确认覆盖或重命名',
+          { conflicts },
+        );
       }
 
       // 2. TOCTOU 完整性复核：逐项重算暂存目录全常规文件 sha256
@@ -1478,6 +1712,9 @@ export async function commitStageSession(body, { renameImpl = fsp.rename } = {})
         const recheck = await computeSkillDirDigest(item.stageSkillDir);
         if (!recheck.ok || recheck.digest !== item.contentDigest) {
           session.status = 'TAMPERED_DESTROYED';
+          session.items = [];
+          session.failed = [];
+          session.totalBytes = 0;
           const dir = session.stageDir;
           session.stageDir = null;
           if (dir) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -1491,14 +1728,14 @@ export async function commitStageSession(body, { renameImpl = fsp.rename } = {})
       const installed = [];
       const badMeta = [];
       const failed = [];
-      const sourcesPatch = {};
-      const auditsPatch = {};
+      const sourcesPatch = Object.create(null);
+      const auditsPatch = Object.create(null);
       const obsoleteKeys = [];
 
-      for (const { item, sourceId, targetId } of targetPlan) {
+      for (const { item, sourceId, targetId, isRenamed } of targetPlan) {
         try {
           const moveRes = await installDirectoryAtomically(item.stageSkillDir, skillsDir, targetId, {
-            overwrite,
+            overwrite: overwrite && !isRenamed,
             renameImpl,
           });
           imported.push(sourceId);
@@ -1535,7 +1772,7 @@ export async function commitStageSession(body, { renameImpl = fsp.rename } = {})
             contentDigest: item.contentDigest,
           };
         } catch (err) {
-          failed.push({ id: sourceId, error: sanitizePluginErrorText(err?.message || '安装失败', 160) });
+          failed.push({ id: sourceId, error: sanitizePublicErrorMessage(err?.message, '安装失败', 160) });
         }
       }
 
@@ -1547,6 +1784,9 @@ export async function commitStageSession(body, { renameImpl = fsp.rename } = {})
       }
 
       session.status = 'CONSUMED';
+      session.items = [];
+      session.failed = [];
+      session.totalBytes = 0;
       const dir = session.stageDir;
       session.stageDir = null;
       if (dir) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -1586,7 +1826,7 @@ export async function auditInstalledSkills({ scope = 'claude', id = null, all = 
 
     const results = [];
     const summary = { safe: 0, low: 0, medium: 0, high: 0, critical: 0 };
-    const auditsPatch = {};
+    const auditsPatch = Object.create(null);
 
     for (const entry of candidates) {
       const target = path.join(baseDir, entry.name);

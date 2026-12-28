@@ -50,11 +50,11 @@ export function SkillSecurityAuditModal({
   const [selectedSet, setSelectedSet] = useState(() => new Set(
     items.filter((it) => it.canCommit && !it.hardBlocked).map((it) => it.id),
   ));
-  // 冲突处理策略：每个冲突项默认 'overwrite'（若 defaultOverwrite 为 true）否则 'overwrite' / 'rename'
+  // 冲突处理策略：更新场景默认 'overwrite'，其余冲突场景默认 'rename'（另存为新 ID，避免误覆盖）
   const [conflictMode, setConflictMode] = useState(() => {
     const init = {};
     for (const it of items) {
-      if (it.conflict) init[it.id] = defaultOverwrite ? 'overwrite' : 'overwrite';
+      if (it.conflict) init[it.id] = defaultOverwrite ? 'overwrite' : 'rename';
     }
     return init;
   });
@@ -197,7 +197,7 @@ export function SkillSecurityAuditModal({
     try {
       const selectedIds = selectedItems.map((it) => it.id);
       const renameMap = {};
-      let needOverwrite = Boolean(defaultOverwrite);
+      let needOverwrite = false;
       for (const it of selectedItems) {
         if (it.conflict) {
           if (conflictMode[it.id] === 'rename') {
@@ -206,6 +206,10 @@ export function SkillSecurityAuditModal({
             needOverwrite = true;
           }
         }
+      }
+      // 更新模式但暂存项未触发常规冲突标记时仍保留覆盖语义，前提是未被改名
+      if (!needOverwrite && defaultOverwrite && Object.keys(renameMap).length === 0) {
+        needOverwrite = true;
       }
 
       const payload = {

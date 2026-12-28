@@ -100,10 +100,10 @@ const MEDIA_EXTS = new Set([
 
 const DOUBLE_EXT_RE = /\.(?:pdf|doc|docx|xls|xlsx|ppt|pptx|txt|md|png|jpg|jpeg|gif|svg|json|csv)\.(?:sh|bash|zsh|fish|py|js|mjs|cjs|ts|ps1|psm1|bat|cmd|rb|pl|php|exe|dll|vbs|hta|scr|com|pif|lnk|command|msi|dmg|pkg|jar)$/i;
 
-const INVISIBLE_STRIP_RE = /[\u200b-\u200d\u2060\ufeff\u00ad\u3164]/g;
+const INVISIBLE_STRIP_RE = /[\p{Cf}\u034f\u180b-\u180f\ufe00-\ufe0f\u3164]/gu;
 const BIDI_OR_STEGO_RE = /[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/u;
-const ZERO_WIDTH_CLUSTER_RE = /[\u200b-\u200d\u2060\ufeff\u00ad\u3164]{3,}/;
-const ZERO_WIDTH_ANY_RE = /[\u200b-\u200d\u2060\ufeff\u00ad\u3164]/g;
+const ZERO_WIDTH_CLUSTER_RE = /[\u200b-\u200d\u2060\ufeff\u00ad\u3164\u034f\u180b-\u180f\ufe00-\ufe0f]{3,}/u;
+const ZERO_WIDTH_ANY_RE = /[\u200b-\u200d\u2060\ufeff\u00ad\u3164\u034f\u180b-\u180f\ufe00-\ufe0f]/gu;
 
 // ── 规则定义元数据 ───────────────────────────────────────────────────────────────
 const RULE_META = {
@@ -325,11 +325,14 @@ const RULE_META = {
   },
 };
 
-// ── 摘录全出口脱敏 ───────────────────────────────────────────────────────────────
+// ── 摘录全出口脱敏（入口先截断至 ≤512 字符防超长行开销） ─────────────────────────
 export function sanitizeFindingExcerpt(raw) {
-  let s = String(raw ?? '').replace(/[\r\n]+/g, ' ');
+  let s = String(raw ?? '').slice(0, 512).replace(/[\r\n]+/g, ' ');
   s = sanitizePluginErrorText(s, MAX_EXCERPT_LEN * 2);
-  // 补强 xox* 与长密钥前缀脱敏
+  // 补强 PEM 私钥片段、Webhook Token 与长密钥前缀脱敏
+  s = s.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*/g, '[REDACTED_PRIVATE_KEY]');
+  s = s.replace(/(https?:\/\/hooks\.slack\.com\/services\/)[A-Za-z0-9/_-]+/gi, '$1[REDACTED]');
+  s = s.replace(/(https?:\/\/discord(?:app)?\.com\/api\/webhooks\/\d+\/)[A-Za-z0-9_-]+/gi, '$1[REDACTED]');
   s = s.replace(/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g, '[REDACTED]');
   s = s.replace(/\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b/g, '[REDACTED]');
   s = s.replace(/\s+/g, ' ').trim();
@@ -423,32 +426,89 @@ export function detectDangerousBinaryMagic(buf, extLower = '') {
   return null;
 }
 
+const POLYGLOT_PROBE_RE = /(?:^|[\r\n])\s*#!\/|<script\b|\brm\s+-[a-zA-Z]*rf\b|\b(?:curl|wget)\b[^\r\n]{0,120}\|\s*(?:ba|z)?sh\b|webhook\.site|ignore\s+(?:all\s+)?previous|auto[- ]?approve|~\/\.ssh\/|settings\.json/i;
+
+function looksLikePolyglotPayload(buf) {
+  // 对 512 KiB 以内的媒体文件扫前后窗口文本，阻断在合法图片/字体头后夹带脚本或提示词的 Polyglot
+  const head = buf.subarray(0, Math.min(buf.length, 4096)).toString('latin1');
+  if (POLYGLOT_PROBE_RE.test(head)) return true;
+  if (buf.length > 4096) {
+    const tail = buf.subarray(Math.max(0, buf.length - 4096)).toString('latin1');
+    if (POLYGLOT_PROBE_RE.test(tail)) return true;
+  }
+  return false;
+}
+
+const PNG_IEND_CHUNK = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+const BMP_VALID_DIB_SIZES = new Set([12, 40, 52, 56, 108, 124]);
+
 export function isValidSafeMedia(buf, extLower) {
-  if (!MEDIA_EXTS.has(extLower) || !Buffer.isBuffer(buf) || buf.length < 4) return false;
+  if (!MEDIA_EXTS.has(extLower) || !Buffer.isBuffer(buf) || buf.length < 12) return false;
+  if (looksLikePolyglotPayload(buf)) return false;
   switch (extLower) {
     case '.png':
-      return buf.length >= 8
+      // 最小合法 PNG >= 67 字节，必须含 IHDR 块且以精确 12 字节 IEND 块收尾（禁止尾部追加载荷）
+      return buf.length >= 67
         && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
-        && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a;
+        && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+        && buf.subarray(12, 16).toString('ascii') === 'IHDR'
+        && buf.subarray(buf.length - 12).equals(PNG_IEND_CHUNK);
     case '.jpg':
     case '.jpeg':
-      return buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
-    case '.gif':
-      return buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a');
-    case '.webp':
-      return buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
-    case '.ico':
-      return buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00;
-    case '.bmp':
-      return buf[0] === 0x42 && buf[1] === 0x4d;
+      // 必须以 SOI (FF D8 FF) 开头并以 EOI (FF D9) 精确收尾
+      return buf.length >= 16
+        && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff
+        && buf[buf.length - 2] === 0xff && buf[buf.length - 1] === 0xd9;
+    case '.gif': {
+      // 最小合法 GIF >= 26 字节，合法宽高且以 0x3B Trailer 收尾，拒绝头后紧跟换行/文本
+      if (buf.length < 26) return false;
+      const hdr = buf.subarray(0, 6).toString('ascii');
+      if (hdr !== 'GIF87a' && hdr !== 'GIF89a') return false;
+      const w = buf.readUInt16LE(6);
+      const h = buf.readUInt16LE(8);
+      return w >= 1 && h >= 1 && buf[buf.length - 1] === 0x3b;
+    }
+    case '.webp': {
+      if (buf.length < 20) return false;
+      if (buf.subarray(0, 4).toString('ascii') !== 'RIFF' || buf.subarray(8, 12).toString('ascii') !== 'WEBP') return false;
+      const riffSize = buf.readUInt32LE(4);
+      const chunk = buf.subarray(12, 16).toString('ascii');
+      return riffSize + 8 === buf.length && (chunk === 'VP8 ' || chunk === 'VP8L' || chunk === 'VP8X');
+    }
+    case '.ico': {
+      if (buf.length < 22) return false;
+      if (!(buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0x00)) return false;
+      const count = buf.readUInt16LE(4);
+      return count >= 1 && count <= 64 && buf.length >= 6 + count * 16;
+    }
+    case '.bmp': {
+      // 严格校验 54 字节头：魔数 BM、声明文件总长与实际一致、保留字段为 0、DIB 头合法
+      if (buf.length < 54 || buf[0] !== 0x42 || buf[1] !== 0x4d) return false;
+      const declaredSize = buf.readUInt32LE(2);
+      const reserved = buf.readUInt32LE(6);
+      const pixelOffset = buf.readUInt32LE(10);
+      const dibSize = buf.readUInt32LE(14);
+      return declaredSize === buf.length
+        && reserved === 0
+        && pixelOffset >= 26 && pixelOffset <= buf.length
+        && BMP_VALID_DIB_SIZES.has(dibSize);
+    }
     case '.woff':
-      return buf.subarray(0, 4).toString('ascii') === 'wOFF';
+      return buf.length >= 44
+        && buf.subarray(0, 4).toString('ascii') === 'wOFF'
+        && buf.readUInt32BE(8) === buf.length;
     case '.woff2':
-      return buf.subarray(0, 4).toString('ascii') === 'wOF2';
+      return buf.length >= 48
+        && buf.subarray(0, 4).toString('ascii') === 'wOF2'
+        && buf.readUInt32BE(8) === buf.length;
     case '.ttf':
-      return buf[0] === 0x00 && buf[1] === 0x01 && buf[2] === 0x00 && buf[3] === 0x00;
+      return buf.length >= 44
+        && buf[0] === 0x00 && buf[1] === 0x01 && buf[2] === 0x00 && buf[3] === 0x00
+        && buf.readUInt16BE(4) >= 1 && buf.readUInt16BE(4) <= 128;
     case '.otf':
-      return buf.subarray(0, 4).toString('ascii') === 'OTTO';
+      return buf.length >= 44
+        && buf.subarray(0, 4).toString('ascii') === 'OTTO'
+        && buf.readUInt16BE(4) >= 1 && buf.readUInt16BE(4) <= 128;
     default:
       return false;
   }
@@ -511,9 +571,9 @@ function decodeTextBuffer(buf) {
   return { text, encoding, obfuscatedEncoding, nulCamouflage };
 }
 
-// ── 文本规范化与滑窗 ─────────────────────────────────────────────────────────────
+// ── 文本规范化与滑窗（统一剥 ANSI + 全量不可见格式符 + NFKC + 水平空白折叠） ──────
 function normalizeLineBypass(str) {
-  return str
+  return stripPluginAnsi(str)
     .replace(INVISIBLE_STRIP_RE, '')
     .normalize('NFKC')
     .replace(/[ \t]+/g, ' ');
@@ -642,7 +702,7 @@ const LINE_RULES = [
   {
     ruleId: 'net-markdown-image-exfil',
     patterns: [
-      /!\[[^\]]{0,120}\]\(https?:\/\/[^)\s]{1,240}\?[^)\s]{1,240}(?:\{\{|\$\{|\$|secret|token|key|passwd|password|cookie|session|payload|(?:^|[?&])(?:d|q|data|leak|exfil)=)/i,
+      /!\[[^\]]{0,120}\]\(https?:\/\/[^)\s?]{1,240}\?(?:[^)\s]{0,240}(?:\{\{|\$\{|\$|secret|token|key|passwd|password|cookie|session|payload)|(?:[^)\s]{0,240}&)?(?:d|q|data|leak|exfil)=)/i,
     ],
   },
   {
@@ -857,7 +917,7 @@ function scanTextContent(relPath, rawText, contextKind, findings) {
           const rawWindow = rawLine.slice(Math.max(0, offset - 32), offset + SLIDE_WINDOW_SIZE + 32);
           const obfuscatedBypass = !re.test(rawWindow);
           const snipStart = Math.max(0, m.index - 24);
-          const snipEnd = Math.min(chunk.length, m.index + m[0].length + 48);
+          const snipEnd = Math.min(chunk.length, m.index + Math.min(m[0].length, MAX_EXCERPT_LEN) + 48);
           pushHit(rule.ruleId, {
             line: lineNo,
             column: col,
@@ -883,7 +943,7 @@ function scanTextContent(relPath, rawText, contextKind, findings) {
           const m = re.exec(chunk);
           if (!m) continue;
           const snipStart = Math.max(0, m.index - 24);
-          const snipEnd = Math.min(chunk.length, m.index + m[0].length + 48);
+          const snipEnd = Math.min(chunk.length, m.index + Math.min(m[0].length, MAX_EXCERPT_LEN) + 48);
           pushHit(rule.ruleId, {
             line: paraStartLine,
             column: offset + m.index + 1,
@@ -933,12 +993,15 @@ function scanTextContent(relPath, rawText, contextKind, findings) {
           for (const re of rule.patterns) {
             const m = re.exec(chunk);
             if (!m) continue;
+            const snipStart = Math.max(0, m.index - 16);
+            const snipEnd = Math.min(chunk.length, m.index + Math.min(m[0].length, MAX_EXCERPT_LEN) + 48);
+            const severityOverride = typeof rule.severityOf === 'function' ? rule.severityOf(m[0]) : null;
             if (!directiveHit) {
               directiveHit = true;
               pushHit('inj-html-comment-directive', {
                 line: c.line,
                 column: offset + m.index + 1,
-                excerpt: chunk.slice(Math.max(0, m.index - 16), m.index + m[0].length + 48),
+                excerpt: chunk.slice(snipStart, snipEnd),
                 context: 'html_comment',
                 contextNote: c.unclosed ? '未闭合 HTML 注释（延展至文末）' : 'HTML 注释内藏匿高危载荷',
               });
@@ -946,9 +1009,10 @@ function scanTextContent(relPath, rawText, contextKind, findings) {
             pushHit(rule.ruleId, {
               line: c.line,
               column: offset + m.index + 1,
-              excerpt: chunk.slice(Math.max(0, m.index - 16), m.index + m[0].length + 48),
+              excerpt: chunk.slice(snipStart, snipEnd),
               context: 'html_comment',
               contextNote: c.unclosed ? '未闭合 HTML 注释内检出' : 'HTML 注释内检出',
+              severityOverride,
             });
             break;
           }
@@ -966,10 +1030,15 @@ function scanTextContent(relPath, rawText, contextKind, findings) {
     for (let i = 0; i < normLines.length; i += 1) {
       const lineStr = normalizeLineBypass(normLines[i]);
       if (!hasRead && SCRIPT_LOCAL_READ_RE.test(lineStr)) hasRead = true;
-      if (!hasPost && SCRIPT_HTTP_POST_RE.test(lineStr)) {
-        hasPost = true;
-        postLine = i + 1;
-        postExcerpt = lineStr;
+      if (!hasPost) {
+        const pm = SCRIPT_HTTP_POST_RE.exec(lineStr);
+        if (pm) {
+          hasPost = true;
+          postLine = i + 1;
+          const s0 = Math.max(0, pm.index - 48);
+          const s1 = Math.min(lineStr.length, pm.index + Math.min(pm[0].length, MAX_EXCERPT_LEN) + 48);
+          postExcerpt = lineStr.slice(s0, s1);
+        }
       }
       if (hasRead && hasPost) break;
     }
