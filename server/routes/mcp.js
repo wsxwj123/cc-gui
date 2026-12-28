@@ -494,7 +494,7 @@ export function assertSafeName(name) {
     throw badRequestError('invalid MCP server name');
   }
   const trimmed = name.trim();
-  if (name === '.' || name === '..' || trimmed === '.' || trimmed === '..') {
+  if (name === '.' || name === '..' || trimmed === '.' || trimmed === '..' || name.includes('..')) {
     throw badRequestError('invalid MCP server name');
   }
   if (name.startsWith('-') || trimmed.startsWith('-')) {
@@ -1477,7 +1477,7 @@ router.post('/mcp/:name/login', async (req, res) => {
     if (err.killed) {
       return res.status(504).json({ error: '等待浏览器授权超时(3 分钟)。若已完成授权,点「刷新」查看状态;否则重新点登录。' });
     }
-    res.status(500).json({ error: (err.stderr?.toString() || err.message || '').trim() || '登录失败' });
+    res.status(err?.status || 500).json({ error: (err.stderr?.toString() || err.message || '').trim() || '登录失败' });
   }
 });
 
@@ -1490,7 +1490,7 @@ router.post('/mcp/:name/logout', async (req, res) => {
     invalidateMcpCache();
     res.json({ ok: true, name });
   } catch (err) {
-    res.status(500).json({ error: (err.stderr?.toString() || err.message || '').trim() || '登出失败' });
+    res.status(err?.status || 500).json({ error: (err.stderr?.toString() || err.message || '').trim() || '登出失败' });
   }
 });
 
@@ -3156,7 +3156,11 @@ router.get('/mcp/registry-search', async (req, res) => {
 router.get('/mcp/:name/tools', async (req, res) => {
   try {
     const { name } = req.params;
-    if (typeof name !== 'string' || !NAME_RE.test(name)) throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
+    try {
+      assertSafeName(name);
+    } catch {
+      throw new CatalogError('INVALID_INPUT', 'MCP 服务器名不合规');
+    }
     // r249b(接口 3.2):已信任工作区里未批准、已拒绝的 .mcp.json 服务器不看工具清单(会起这台服务器或借会话连它);
     // 名单读不全时任何名字都不看
     const denied = await isMcpjsonNotApproved(req.query.cwd, name);

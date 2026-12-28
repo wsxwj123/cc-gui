@@ -1393,6 +1393,160 @@ await test('R5 收口：双轨路径封堵 %2e%2e 折叠穿透 + mcp assertSafeN
   }
 });
 
+await test('R6 收口：%3f/%23 段重编码堵截断绕过 + ExitPlanMode/空闲槽冷启守卫 + 停机宽限期跨代日志脱敏零污染', async () => {
+  // 1) %3f / %23 段重编码与双保险 hasDotDotSegment 拦截
+  const pQ1 = normalizeRequestPath('/api/mcp/a%3f/%2e%2e/sessions');
+  assert.equal(pQ1.ok, true);
+  assert.equal(pQ1.literalPath, '/api/mcp/a%3f/../sessions', '段内 ? 必须重编码为 %3f，防止截断隐藏后续 .. 段');
+  assert.equal(pQ1.hasDotDotSegment, true);
+
+  const pQ2 = normalizeRequestPath('/api/sessions/a%3f/%2e%2e/backups/b1');
+  assert.equal(pQ2.ok, true);
+  assert.equal(pQ2.literalPath, '/api/sessions/a%3f/../backups/b1');
+  assert.equal(pQ2.hasDotDotSegment, true);
+
+  const pHash = normalizeRequestPath('/api/sessions/a%23b/messages');
+  assert.equal(pHash.ok, true);
+  assert.equal(pHash.normPath, '/api/sessions/a%23b/messages');
+
+  // mcp assertSafeName 同步拒绝包含 '..' 的服务器名
+  assert.throws(() => assertSafeName('a..b'), (e) => e?.status === 400);
+
+  const runScopeGate = (profile, method, rawUrl) => {
+    const r6Host = 'r335-r6-scope.trycloudflare.com';
+    setActiveManagedTunnel({
+      hostname: r6Host,
+      mode: 'quick',
+      accessProfile: profile,
+      startedAt: Date.now(),
+      expiresAt: Date.now() + 3600_000,
+      durationMinutes: 60,
+      epoch: `r6-${profile}`,
+    });
+    const req = {
+      method,
+      originalUrl: rawUrl,
+      url: rawUrl,
+      path: rawUrl.split('?')[0],
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: { host: r6Host, 'cf-ray': 'r6-ray', 'cf-connecting-ip': '203.0.113.96' },
+    };
+    const out = { status: 200, body: null, passed: false };
+    const res = {
+      setHeader() {},
+      status(c) { out.status = c; return this; },
+      json(obj) { out.body = obj; return this; },
+    };
+    let s1 = false;
+    pathNormalizationMiddleware(req, res, () => { s1 = true; });
+    if (!s1) return out;
+    localOnlyAndScopeGateMiddleware(req, res, () => { out.passed = true; });
+    return out;
+  };
+
+  try {
+    const stdBypass = runScopeGate('standard', 'GET', '/api/mcp/a%3f/%2e%2e/sessions');
+    assert.equal(stdBypass.passed, false);
+    assert.equal(stdBypass.status, 403);
+    assert.equal(stdBypass.body?.code, 'TUNNEL_SCOPE_RESTRICTED');
+
+    const roBypass = runScopeGate('readonly-approve', 'GET', '/api/sessions/a%3f/%2e%2e/backups/b1');
+    assert.equal(roBypass.passed, false);
+    assert.equal(roBypass.status, 403);
+    assert.equal(roBypass.body?.code, 'TUNNEL_SCOPE_RESTRICTED');
+  } finally {
+    clearActiveManagedTunnel();
+  }
+
+  // 2) chat.js：ExitPlanMode 更新 slot.sdkMode + 缺 setPermissionMode fail-closed + tryReuseIdleSlot 无条件中止高权限空闲槽
+  const chatSrc = fs.readFileSync(new URL('../../server/routes/chat.js', import.meta.url), 'utf8');
+  const exitIdx = chatSrc.indexOf('const nextMode = resolveExitPlanApprovedMode(');
+  assert.ok(exitIdx > 0, '应定位到 ExitPlanMode 获批分支');
+  const exitSlice = chatSrc.slice(exitIdx, exitIdx + 2400);
+  assert.ok(
+    exitSlice.includes("if (typeof slot.query?.setPermissionMode !== 'function')") && exitSlice.includes("behavior: 'deny'"),
+    'ExitPlanMode 钳制 default 缺 setPermissionMode 时必须 fail-closed 返回 deny',
+  );
+  assert.ok(
+    exitSlice.includes('slot.sdkMode = nextMode;'),
+    'ExitPlanMode 正常批准分支必须同步更新 slot.sdkMode = nextMode',
+  );
+  assert.ok(
+    chatSrc.includes("if (isStandardScopeClamped && !isActiveSlotAllowedUnderScope('standard', s)) {\n            abortUnswitchedSlot(s);"),
+    'tryReuseIdleSlot 在 standard 档下遇高权限空闲槽必须无条件中止转冷启',
+  );
+
+  // 3) cloudflared-tunnel.js：停机宽限期 SIGTERM 输出含非 eyJ 令牌绝不污染下一世代 tailLog / lastError，且宿主机 network.json 零变动
+  if (process.platform !== 'win32') {
+    const savedHome = process.env.HOME;
+    const savedProfile = process.env.USERPROFILE;
+    const savedPath = process.env.PATH;
+    const tmpR6Home = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r335-r6-cf-'));
+    const hostRealNetCfg = path.join(savedHome || os.homedir(), '.claude-gui', 'network.json');
+    const hostRealBefore = fs.existsSync(hostRealNetCfg) ? fs.readFileSync(hostRealNetCfg) : null;
+    try {
+      const fakeBinDir = path.join(tmpR6Home, 'bin');
+      fs.mkdirSync(fakeBinDir, { recursive: true });
+      const GEN1_TOK = 'cf_r6_gen1_secret_token_9876543210_NON_JWT';
+      const GRACE_MARKER = 'R6_GEN1_GRACE_TERM_LOG_MARKER';
+      const fakeCf = path.join(fakeBinDir, 'cloudflared');
+
+      // 第 1 代：注册成功后挂起，收到 SIGTERM 时在宽限期刷出包含非 eyJ 令牌的日志再退出
+      fs.writeFileSync(fakeCf, [
+        '#!/bin/sh',
+        'if [ "$1" = "--warmup" ]; then exit 0; fi',
+        `trap 'echo "ERR ${GRACE_MARKER} leaked=${GEN1_TOK}" >&2; sleep 0.25; exit 143' TERM INT`,
+        'echo "INF Registered tunnel connection connIndex=0" >&2',
+        'while true; do sleep 0.05; done',
+      ].join('\n'), { mode: 0o755 });
+      execFileSync(fakeCf, ['--warmup']);
+
+      process.env.HOME = tmpR6Home;
+      process.env.USERPROFILE = tmpR6Home;
+      process.env.PATH = `${fakeBinDir}:/usr/bin:/bin`;
+
+      await setPassword('R335!R6Strong#2026');
+      await saveNamedTunnelConfig({ hostname: 'r6-gen1.example.com', token: GEN1_TOK });
+
+      const s1 = await startManagedTunnel({ mode: 'named' });
+      assert.equal(s1.ok, true, `第 1 代启动应成功，实际 ${JSON.stringify(s1)}`);
+      assert.equal(s1.status?.state, 'running');
+
+      const stop1 = await stopManagedTunnel();
+      assert.equal(stop1.ok, true);
+      assert.equal(stop1.status?.state, 'stopped');
+
+      // 立即切换第 2 代为早退失败，验证其 error 与 lastError 绝不被第 1 代 SIGTERM 宽限期日志或非 eyJ 令牌污染
+      fs.writeFileSync(fakeCf, [
+        '#!/bin/sh',
+        'echo "ERR gen2 clean failure only" >&2',
+        'exit 1',
+      ].join('\n'), { mode: 0o755 });
+      const s2 = await startManagedTunnel({ mode: 'quick' });
+      assert.equal(s2.ok, false);
+      assert.equal(s2.status, 502);
+      assert.equal(String(s2.error || '').includes(GEN1_TOK), false, '第 2 代错误绝不得包含第 1 代非 eyJ 令牌');
+      assert.equal(String(s2.error || '').includes(GRACE_MARKER), false, '第 2 代错误绝不得包含第 1 代宽限期日志');
+      const snap2 = await getTunnelStatusSnapshot({ withVersion: false });
+      assert.equal(String(snap2.lastError || '').includes(GEN1_TOK), false);
+      assert.equal(String(snap2.lastError || '').includes(GRACE_MARKER), false);
+
+      const hostRealAfter = fs.existsSync(hostRealNetCfg) ? fs.readFileSync(hostRealNetCfg) : null;
+      if (hostRealBefore === null) {
+        assert.equal(hostRealAfter, null, 'R6 测试绝不得在宿主机新建 ~/.claude-gui/network.json');
+      } else {
+        assert.equal(Buffer.compare(hostRealBefore, hostRealAfter), 0, 'R6 测试绝不得改动宿主机 ~/.claude-gui/network.json');
+      }
+    } finally {
+      await emergencyStopManagedTunnel().catch(() => {});
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
+      if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath;
+      fs.rmSync(tmpR6Home, { recursive: true, force: true });
+    }
+  }
+});
+
 await test('四大敏感目录整目录判定（含不存在子路径与软链指向 ~/.ssh）', async () => {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r335-unit-sens-'));
   try {

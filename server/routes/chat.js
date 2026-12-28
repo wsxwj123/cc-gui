@@ -2816,31 +2816,36 @@ export function makeCanUseTool(slot) {
         // 回执失败/超时/非 default 一律 fail-closed 拒绝，杜绝隐式升权至 acceptEdits。
         const nextMode = resolveExitPlanApprovedMode(r.clampPlanExitToDefault === true);
         if (nextMode === 'default') {
-          if (typeof slot.query?.setPermissionMode === 'function') {
-            try {
-              const rawReceipt = await withControlTimeout(
-                slot.query.setPermissionMode('default'),
-                REUSE_HOT_SWITCH_TIMEOUT_MS,
-                '计划批准保持默认档',
-              );
-              const receipt = parsePermissionModeReceipt('default', rawReceipt, {
-                expectReceipt: slotExpectsPermissionReceipt(slot),
-              });
-              if (receipt.status === 'invalid' || receipt.mode !== 'default') {
-                console.warn(`[chat] ExitPlanMode 钳制 default 回执未通过(${receipt.reason || receipt.mode || 'unknown'})，拒绝放行`);
-                return {
-                  behavior: 'deny',
-                  message: '当前公网访问模式禁止退出规划后提升权限档位，且未能确认会话保持默认确认档，请在本机继续操作。',
-                };
-              }
-              slot.sdkMode = 'default';
-            } catch (err) {
-              console.warn('[chat] ExitPlanMode 钳制 default 切档失败，拒绝放行:', err?.message || err);
+          if (typeof slot.query?.setPermissionMode !== 'function') {
+            console.warn('[chat] ExitPlanMode 钳制 default 但当前会话不支持 setPermissionMode，fail-closed 拒绝放行');
+            return {
+              behavior: 'deny',
+              message: '当前公网访问模式禁止退出规划后提升权限档位，且无法确认会话保持默认确认档，请在本机继续操作。',
+            };
+          }
+          try {
+            const rawReceipt = await withControlTimeout(
+              slot.query.setPermissionMode('default'),
+              REUSE_HOT_SWITCH_TIMEOUT_MS,
+              '计划批准保持默认档',
+            );
+            const receipt = parsePermissionModeReceipt('default', rawReceipt, {
+              expectReceipt: slotExpectsPermissionReceipt(slot),
+            });
+            if (receipt.status === 'invalid' || receipt.mode !== 'default') {
+              console.warn(`[chat] ExitPlanMode 钳制 default 回执未通过(${receipt.reason || receipt.mode || 'unknown'})，拒绝放行`);
               return {
                 behavior: 'deny',
-                message: '当前公网访问模式禁止退出规划后提升权限档位，切回默认确认档失败，请在本机继续操作。',
+                message: '当前公网访问模式禁止退出规划后提升权限档位，且未能确认会话保持默认确认档，请在本机继续操作。',
               };
             }
+            slot.sdkMode = 'default';
+          } catch (err) {
+            console.warn('[chat] ExitPlanMode 钳制 default 切档失败，拒绝放行:', err?.message || err);
+            return {
+              behavior: 'deny',
+              message: '当前公网访问模式禁止退出规划后提升权限档位，切回默认确认档失败，请在本机继续操作。',
+            };
           }
           slot.guiMode = 'default';
           slot.permissionMode = 'default';
@@ -2854,6 +2859,7 @@ export function makeCanUseTool(slot) {
         slot.guiMode = nextMode;
         slot.permissionMode = nextMode;
         slot.effectiveMode = nextMode;
+        slot.sdkMode = nextMode;
         return { behavior: 'allow', updatedInput: input };
       }
       // 切档重裁(resolvePendingForSession)送来的 U5 deny:用户已切出规划,不能再附
@@ -4489,8 +4495,8 @@ async function handleChatPostInner(req, res, contCtx) {
           // 没回应(r151e ④:之前没有超时,进程活着却不回应时用户发的这条消息一直挂着)→ 放弃复用关旧开新。
           // r151f 修法 3/5:与 POST /chat/permission-mode 共用按会话的锁(按发起顺序逐个执行);5 秒没回应 → 中止旧进程(它被后台命令
           // 保活时不再带着旧档位一直留着);明确失败照旧置关闭中、关输入(回合间空闲,手上没有回合)。中止 / 关闭在锁内做完才放下一个。
-          // 公网 standard 档（含 subagents/followup 透传 standardScopeClamp）下：高权限空闲槽若无可用 setPermissionMode 热切能力，直接中止转冷启
-          if (isStandardScopeClamped && !isActiveSlotAllowedUnderScope('standard', s) && typeof s.query?.setPermissionMode !== 'function') {
+          // 公网 standard 档（含 subagents/followup 透传 standardScopeClamp）下：高权限空闲槽一律无条件中止转冷启，不走热切分支
+          if (isStandardScopeClamped && !isActiveSlotAllowedUnderScope('standard', s)) {
             abortUnswitchedSlot(s);
             return 'stale';
           }

@@ -228,6 +228,7 @@ let lastError = null;
 
 let generation = 0;
 let activeChild = null;
+let detachActiveChildListeners = null;
 let activeSecrets = [];
 let startTimeoutTimer = null;
 let expiryTimer = null;
@@ -246,8 +247,11 @@ export function isTunnelActiveOrStarting() {
   return tunnelState === 'starting' || tunnelState === 'running';
 }
 
-function appendTailLog(chunk) {
-  const clean = redactTunnelSecrets(String(chunk || ''), activeSecrets);
+function appendTailLog(chunk, extraSecrets = null) {
+  const secrets = Array.isArray(extraSecrets) && extraSecrets.length
+    ? [...activeSecrets, ...extraSecrets]
+    : activeSecrets;
+  const clean = redactTunnelSecrets(String(chunk || ''), secrets);
   if (!clean) return;
   tailLog += clean;
   if (Buffer.byteLength(tailLog, 'utf8') > RING_LOG_MAX_BYTES) {
@@ -470,7 +474,10 @@ async function stopManagedTunnelInternal({
     const inFlight = stoppingPromise;
     const res = await inFlight;
     // 若前序 stoppingPromise 来自 failStart 的杀树阶段，循环等待直至无残留停机操作后，仍继续由显式 stop 收敛状态至 stopped
-    if (!res?.fromFailStart) return res;
+    if (!res?.fromFailStart) {
+      const status = await getTunnelStatusSnapshot({ withVersion: false });
+      return { ...res, status };
+    }
   }
 
   const prevState = tunnelState;
@@ -496,9 +503,15 @@ async function stopManagedTunnelInternal({
       detail: auditDetail,
     });
 
+    // 杀树前先解绑活跃子进程全部流/退出监听，防止 SIGTERM 宽限期残留输出污染下一世代 tailLog
+    const detach = detachActiveChildListeners;
+    detachActiveChildListeners = null;
+    if (typeof detach === 'function') {
+      try { detach(); } catch {}
+    }
+
     const child = activeChild;
     activeChild = null;
-    activeSecrets = [];
 
     if (wasRunningOrStarting) {
       tunnelState = 'stopping';
@@ -509,6 +522,8 @@ async function stopManagedTunnelInternal({
       await killChildTreeAsync(child);
     }
 
+    // 进程树彻底退出后再清空密钥与收敛 stopped，并与 stoppingPromise 清空保持在同一同步点
+    activeSecrets = [];
     tunnelState = 'stopped';
     tunnelMode = null;
     publicUrl = null;
@@ -528,13 +543,11 @@ async function stopManagedTunnelInternal({
       });
     }
     notifyLocalStatus();
-    const status = await getTunnelStatusSnapshot({ withVersion: false });
     return {
       ok: true,
       stopped: prevState === 'running',
       revokedCount,
       disconnectedWs,
-      status,
     };
   };
 
@@ -542,7 +555,10 @@ async function stopManagedTunnelInternal({
     if (stoppingPromise === myPromise) stoppingPromise = null;
   });
   stoppingPromise = myPromise;
-  return myPromise;
+  const stopBase = await myPromise;
+  // 把异步状态快照延后到 stoppingPromise 清理之后，杜绝尾窗内 tunnelState='stopped' 且 stoppingPromise 仍非空的竞态
+  const status = await getTunnelStatusSnapshot({ withVersion: false });
+  return { ...stopBase, status };
 }
 
 /** 启动托管公网隧道（遵循契约 §2.3 确定性校验顺序与 withNetworkConfigLock 原子线性化状态迁移）。 */
@@ -557,7 +573,7 @@ export async function startManagedTunnel({
     : START_TIMEOUT_MS;
   // 在互斥锁内原子完成：状态机检查 → 强口令 Fail-Closed → named 配置检查 → 二进制检查 → spawn 并等待首字节初始化 → 唯一真相源置 starting
   const prep = await withNetworkConfigLock(async () => {
-    if (tunnelState === 'starting' || tunnelState === 'stopping') {
+    if (tunnelState === 'starting' || tunnelState === 'stopping' || stoppingPromise) {
       return { ok: false, status: 409, code: 'TUNNEL_BUSY', error: '隧道正在启动或关闭中，请稍候' };
     }
     if (tunnelState === 'running') {
@@ -615,6 +631,7 @@ export async function startManagedTunnel({
 
     generation += 1;
     const gen = generation;
+    const genSecrets = namedCfg?.token ? [namedCfg.token] : [];
     tunnelMode = mode;
     accessProfile = reqProfile;
     durationMinutes = reqDuration;
@@ -624,7 +641,7 @@ export async function startManagedTunnel({
     expiresAt = null;
     lastError = null;
     tailLog = '';
-    activeSecrets = namedCfg?.token ? [namedCfg.token] : [];
+    activeSecrets = [...genSecrets];
 
     const args = mode === 'named'
       ? ['tunnel', '--no-autoupdate', 'run']
@@ -642,7 +659,8 @@ export async function startManagedTunnel({
       });
     } catch (err) {
       tunnelState = 'error';
-      lastError = redactTunnelSecrets(err?.message || '启动 cloudflared 进程失败', activeSecrets);
+      lastError = redactTunnelSecrets(err?.message || '启动 cloudflared 进程失败', [...activeSecrets, ...genSecrets]);
+      activeSecrets = [];
       notifyLocalStatus();
       return { ok: false, status: 502, code: 'TUNNEL_START_FAILED', error: '启动 cloudflared 进程失败' };
     }
@@ -658,14 +676,18 @@ export async function startManagedTunnel({
 
     await new Promise((resolveReady) => {
       let done = false;
-      const fin = () => {
-        if (done) return;
-        done = true;
-        clearTimeout(readyTimer);
+      const detachEarly = () => {
         child.stdout?.off('data', onEarlyData);
         child.stderr?.off('data', onEarlyData);
         child.off('error', onEarlyErr);
         child.off('exit', onEarlyExit);
+      };
+      const fin = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(readyTimer);
+        detachEarly();
+        if (detachActiveChildListeners === detachEarly) detachActiveChildListeners = null;
         if (pendingStartRejector === onEarlyEmergency) pendingStartRejector = null;
         resolveReady();
       };
@@ -685,6 +707,7 @@ export async function startManagedTunnel({
         earlyAborted = errPayload;
         fin();
       };
+      detachActiveChildListeners = detachEarly;
       pendingStartRejector = onEarlyEmergency;
       child.stdout?.on('data', onEarlyData);
       child.stderr?.on('data', onEarlyData);
@@ -705,12 +728,12 @@ export async function startManagedTunnel({
 
     tunnelState = 'starting';
     notifyLocalStatus();
-    return { ok: true, gen, child, namedCfg, earlyChunks, earlyError, earlyExit };
+    return { ok: true, gen, genSecrets, child, namedCfg, earlyChunks, earlyError, earlyExit };
   });
 
   if (!prep.ok) return prep;
 
-  const { gen, child, namedCfg, earlyChunks, earlyError, earlyExit } = prep;
+  const { gen, genSecrets, child, namedCfg, earlyChunks, earlyError, earlyExit } = prep;
   if (gen !== generation) {
     return { ok: false, status: 502, code: 'TUNNEL_START_FAILED', error: '公网隧道启动已被中断' };
   }
@@ -745,15 +768,17 @@ export async function startManagedTunnel({
       child.removeListener('error', handleChildError);
       child.removeListener('exit', handleChildExit);
       child.removeListener('close', handleChildExit);
+      if (detachActiveChildListeners === detachChildListeners) detachActiveChildListeners = null;
       // 保留无害 error 兜底防止晚到 spawn/kill 异常成为未捕获错误事件
       child.on('error', () => {});
     };
+    detachActiveChildListeners = detachChildListeners;
 
     const failStart = async (status, code, msg) => {
       if (failing) return;
       failing = true;
-      // 先用当前活跃密钥集合脱敏；若已跨代则绝不清空新世代的 activeSecrets 或修改新世代全局状态
-      const safeMsg = redactTunnelSecrets(msg, activeSecrets);
+      // 合并当前活跃密钥与本世代不可变 genSecrets 脱敏；若已跨代绝不清空新世代 activeSecrets 或修改新世代全局状态
+      const safeMsg = redactTunnelSecrets(msg, [...activeSecrets, ...genSecrets]);
       if (gen !== generation) {
         finish({ ok: false, status, code, error: safeMsg });
         return;
@@ -837,9 +862,10 @@ export async function startManagedTunnel({
 
     let lineBuf = '';
     const onStreamData = (chunk) => {
-      const text = chunk.toString('utf8');
-      appendTailLog(text);
+      // 先判代际与状态，绝不让旧世代或已退出/停机子进程的残余输出污染下一世代 tailLog
       if (failing || gen !== generation || settled) return;
+      const text = chunk.toString('utf8');
+      appendTailLog(text, genSecrets);
       if (tunnelState !== 'starting') return;
       lineBuf += text;
       if (lineBuf.length > 16 * 1024) lineBuf = lineBuf.slice(-8 * 1024);
@@ -874,6 +900,7 @@ export async function startManagedTunnel({
       }
       // 运行态意外退出：0ms 清白名单 + 强制吊销会话 + 断 WS + 写审计
       if (tunnelState === 'running') {
+        detachChildListeners();
         clearTimers();
         clearActiveManagedTunnel();
         activeChild = null;
@@ -885,7 +912,7 @@ export async function startManagedTunnel({
         expiresAt = null;
         lastError = redactTunnelSecrets(
           `cloudflared 进程意外退出（code=${code ?? 'null'}, signal=${signal ?? 'null'}）`,
-          activeSecrets,
+          [...activeSecrets, ...genSecrets],
         );
         activeSecrets = [];
         recordAuditEvent({

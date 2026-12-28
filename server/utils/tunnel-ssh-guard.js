@@ -62,8 +62,12 @@ export function normalizeRequestPath(rawTarget) {
     if (CTRL_CHAR_RE.test(decoded) || decoded.includes('\\')) {
       return { ok: false, status: 400, code: 'INVALID_REQUEST_PATH', error: '请求路径包含非法字符' };
     }
-    // 单段内解码出的 '/' 在 Express 中不构成跨段分隔符，重新规范编码为 '%2f' 保留在段内
-    const safeSeg = decoded.replace(/\//g, '%2f').toLowerCase();
+    // 单段内解码出的 '/' / '?' / '#' 在 Express 中不构成跨段分隔符或查询/片段截断，统一重编码保留在段内
+    const safeSeg = decoded
+      .replace(/\//g, '%2f')
+      .replace(/\?/g, '%3f')
+      .replace(/#/g, '%23')
+      .toLowerCase();
     literalSegs.push(safeSeg);
     if (decoded === '.') continue;
     if (decoded === '..') {

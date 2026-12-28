@@ -235,9 +235,15 @@ function evaluateSingleManagedTunnelPath(profile, m, isRead, targetPath) {
 /**
  * 纯策略判定（供中间件与白盒单测共用）：
  * 对受限正向白名单（standard / readonly-approve）实行双轨 AND 放行：
- * `normPath` 与 `literalPath` 均须通过白名单且均不得含 `..` 段，彻底封堵 `%2e%2e` 折叠穿透。
+ * `normPath` 与 `literalPath` 均须通过白名单且均不得含 `..` 段（并与上游 `hasDotDotSegment` 构成双保险），彻底封堵 `%2e%2e` / `%3f` 截断穿透。
  */
-export function evaluateManagedTunnelPolicy(accessProfile, method, normPath, literalPath = normPath) {
+export function evaluateManagedTunnelPolicy(
+  accessProfile,
+  method,
+  normPath,
+  literalPath = normPath,
+  { hasDotDotSegment = false } = {},
+) {
   const m = String(method || 'GET').toUpperCase();
   const isRead = m === 'GET' || m === 'HEAD';
   const profile = accessProfile || 'lan-parity';
@@ -247,10 +253,10 @@ export function evaluateManagedTunnelPolicy(accessProfile, method, normPath, lit
     return { allowed: true };
   }
 
-  // 受限白名单档位严禁携带任何 '..' 相对路径段（无论 normPath 还是 literalPath）
+  // 受限白名单档位严禁携带任何 '..' 相对路径段（无论上游标记、normPath 还是 literalPath）
   if (
     (matchPrefix(normPath, '/api') || matchPrefix(lit, '/api'))
-    && (pathHasDotDotSegment(normPath) || pathHasDotDotSegment(lit))
+    && (hasDotDotSegment === true || pathHasDotDotSegment(normPath) || pathHasDotDotSegment(lit))
   ) {
     return {
       allowed: false,
@@ -560,7 +566,13 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
 
   if (isManagedTunnelReq(req)) {
     const mt = getActiveManagedTunnel();
-    const verdict = evaluateManagedTunnelPolicy(mt?.accessProfile || 'lan-parity', req.method, normPath, literalPath);
+    const verdict = evaluateManagedTunnelPolicy(
+      mt?.accessProfile || 'lan-parity',
+      req.method,
+      normPath,
+      literalPath,
+      { hasDotDotSegment: req.hasDotDotSegment === true },
+    );
     if (!verdict.allowed) {
       res.setHeader('Cache-Control', 'no-store');
       recordAuditEvent({
