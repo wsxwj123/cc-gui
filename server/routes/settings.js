@@ -3403,7 +3403,7 @@ async function probeGeminiUpstreamModels(baseURL, apiKey, { fetchImpl, secrets }
         throw new Error('拉取模型超时(15s)');
       }
       if (res.networkError?.status === 400) throw res.networkError;
-      throw new Error(`连不上 ${url}:${res.networkError?.message || ''}`);
+      throw new Error(finalizeMessage(`连不上 ${url}:${res.networkError?.message || ''}`, allSecrets));
     }
     if (res.fallbackNetworkError) {
       if (res.fallbackNetworkError?.name === 'AbortError' || res.fallbackNetworkError?.name === 'TimeoutError' || typeof res.fallbackNetworkError?.upstreamHeadersTimeoutMs === 'number') {
@@ -4135,6 +4135,10 @@ export function restoreGeminiProvider() {
       try {
         await withSettingsWriteLock(async () => {
           const cur = await readClaudeSettingsForWrite();
+          if (cur?.env?.ANTHROPIC_AUTH_TOKEN !== 'sk-gemini-proxy') return;
+          let latestActive;
+          try { latestActive = JSON.parse(await readFile(GEMINI_ACTIVE_PATH, 'utf-8')); } catch { return; }
+          if (!latestActive?.providerId || latestActive.providerId !== active.providerId) return;
           const curBase = String(cur?.env?.ANTHROPIC_BASE_URL || '').replace(/\/+$/, '');
           if (curBase.startsWith('http://127.0.0.1:') && curBase !== expectedBase) {
             const next = { ...cur, env: { ...(cur.env || {}), ANTHROPIC_BASE_URL: expectedBase } };

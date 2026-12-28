@@ -2,17 +2,19 @@ import { Router } from 'express';
 import { readdir, stat, lstat, readFile, readlink, writeFile, rm, unlink } from 'fs/promises';
 import { createReadStream, watch as fsWatch } from 'fs';
 import { broadcast } from '../broadcast.js';
-import { dirname, join, resolve, relative, extname, isAbsolute } from 'path';
+import { dirname, join, resolve, relative, extname, isAbsolute, win32 } from 'path';
 import { homedir, platform } from 'os';
 import { execFile } from 'child_process';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
 import {
   checkWorkspacePath,
   isWindowsNetworkPath,
+  PATH_GATE_TIMEOUT_MS,
   realpathNative,
   realpathWithinLimit,
   REALPATH_TIMED_OUT,
   shouldFollowListedLink,
+  stripWin32LongPrefix,
 } from '../utils/safe-path.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
 import {
@@ -51,63 +53,125 @@ export const PROTECTED_WRITE_RELPATHS = new Set([
 const PROTECTED_WRITE_RELPATHS_LOWER = new Set(
   [...PROTECTED_WRITE_RELPATHS].map((p) => p.replace(/\\/g, '/').toLowerCase()),
 );
+const PROTECTED_HOME_DIR_PREFIXES = ['.ssh', '.gnupg', '.aws', '.claude-gui/cu-runtime'];
+const NTFS_ADS_RE = /::\$[A-Za-z0-9_]+|:\$DATA\b/i;
 
-function precheckProtectedLexical(rawPath) {
+function normalizeProtectedRelForMatch(relPath) {
+  return String(relPath || '')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/g, '')
+    .split('/')
+    .map((seg) => (seg === '.' || seg === '..' ? seg : seg.replace(/[. ]+$/g, '')))
+    .join('/')
+    .toLowerCase();
+}
+
+function matchProtectedHomeRel(rel, { includeAncestors = false } = {}) {
+  if (typeof rel !== 'string' || !rel) return false;
+  const normRel = normalizeProtectedRelForMatch(rel);
+  if (!normRel || normRel === '.' || normRel === '..' || normRel.startsWith('../') || normRel.startsWith('/')) {
+    return false;
+  }
+  const segs = normRel.split('/');
+  if (segs.includes('..')) return false;
+  if (PROTECTED_WRITE_RELPATHS_LOWER.has(normRel)) return true;
+  for (const dir of PROTECTED_HOME_DIR_PREFIXES) {
+    if (normRel === dir || normRel.startsWith(`${dir}/`)) return true;
+  }
+  if (includeAncestors) {
+    const prefix = `${normRel}/`;
+    for (const prot of PROTECTED_WRITE_RELPATHS_LOWER) {
+      if (prot.startsWith(prefix)) return true;
+    }
+    for (const dir of PROTECTED_HOME_DIR_PREFIXES) {
+      if (dir.startsWith(prefix)) return true;
+    }
+  }
+  return false;
+}
+
+export function precheckProtectedLexical(rawPath, { includeAncestors = false, home = HOME, isWin = platform() === 'win32' } = {}) {
   if (typeof rawPath !== 'string' || !rawPath) return null;
   const stripped = stripLocalWinLongPrefix(rawPath);
-  if (stripped.isUnsafeNetworkOrDevice || isWindowsNetworkPath(rawPath)) {
+  if (stripped.isUnsafeNetworkOrDevice || isWindowsNetworkPath(stripped.path, isWin ? 'win32' : 'posix')) {
     return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '不支持访问网络共享或设备路径' };
   }
-  if (hasWindowsReservedOrAds(rawPath)) {
+  // 仅在 Windows 检查保留设备名与冒号 ADS；非 Windows 只拦明确 NTFS ADS，不误拦 POSIX 合法冒号或名为 con 的文件。
+  if (isWin ? hasWindowsReservedOrAds(rawPath) : NTFS_ADS_RE.test(rawPath)) {
     return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '路径命中系统保留设备名或非法数据流' };
   }
-  if (isProtectedArtifactPath(rawPath, null)) {
+  const pathMod = isWin ? win32 : { resolve, relative, isAbsolute };
+  const basePath = isWin ? stripWin32LongPrefix(stripped.path) : stripped.path;
+  if (isCuaRuntimePath(basePath)) {
+    return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '该文件受安全策略保护,不提供通用文件访问' };
+  }
+  const homeLex = pathMod.resolve(isWin ? stripWin32LongPrefix(home) : home);
+  const candLex = pathMod.resolve(basePath);
+  const lexRel = pathMod.relative(homeLex, candLex);
+  if (lexRel && !pathMod.isAbsolute(lexRel) && matchProtectedHomeRel(lexRel, { includeAncestors })) {
     return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '该文件受安全策略保护,不提供通用文件访问' };
   }
   return null;
 }
 
-function normalizeProtectedRelForMatch(relPath) {
-  return String(relPath || '')
-    .replace(/\\/g, '/')
-    .split('/')
-    .map((seg) => seg.replace(/[. ]+$/g, ''))
-    .join('/')
-    .toLowerCase();
-}
-
-async function resolveBestEffortRealpath(targetPath) {
-  let cur = resolve(String(targetPath || ''));
+async function resolveBestEffortRealpath(targetPath, { realpathFn = realpathNative, timeoutMs = PATH_GATE_TIMEOUT_MS, isWin = platform() === 'win32' } = {}) {
+  const pathMod = isWin ? win32 : { dirname, join, resolve };
+  const rawNorm = isWin ? stripWin32LongPrefix(String(targetPath || '')) : String(targetPath || '');
+  let cur = pathMod.resolve(rawNorm);
   const tail = [];
   for (;;) {
-    const res = await realpathWithinLimit(realpathNative, cur);
-    if (res === REALPATH_TIMED_OUT) return cur;
+    const res = await realpathWithinLimit(realpathFn, cur, timeoutMs);
+    if (res === REALPATH_TIMED_OUT) return REALPATH_TIMED_OUT;
     if (typeof res === 'string' && res) {
-      return tail.length ? join(res, ...tail.reverse()) : res;
+      const realBase = isWin ? stripWin32LongPrefix(res) : res;
+      return tail.length ? pathMod.join(realBase, ...tail.reverse()) : realBase;
     }
-    const parent = dirname(cur);
-    if (parent === cur) return targetPath;
+    const parent = pathMod.dirname(cur);
+    if (parent === cur) return rawNorm;
     tail.push(cur.slice(parent.length).replace(/^[/\\]+/, ''));
     cur = parent;
   }
 }
 
-async function isProtectedHomePath(rawOrRealPath, resolvedPath = null) {
-  if (isProtectedArtifactPath(rawOrRealPath, resolvedPath)) return true;
+export async function isProtectedHomePath(
+  rawOrRealPath,
+  resolvedPath = null,
+  {
+    includeAncestors = false,
+    home = HOME,
+    realpathFn = realpathNative,
+    timeoutMs = PATH_GATE_TIMEOUT_MS,
+    isWin = platform() === 'win32',
+  } = {},
+) {
+  const pathMod = isWin ? win32 : { resolve, relative, isAbsolute };
   const candidates = [];
   if (typeof rawOrRealPath === 'string' && rawOrRealPath) candidates.push(rawOrRealPath);
   if (typeof resolvedPath === 'string' && resolvedPath && resolvedPath !== rawOrRealPath) candidates.push(resolvedPath);
   if (candidates.length === 0) return false;
-  const homeRoots = [HOME];
-  const homeReal = await realpathWithinLimit(realpathNative, HOME);
-  if (typeof homeReal === 'string' && homeReal && homeReal !== HOME) homeRoots.push(homeReal);
+  const homeLex = pathMod.resolve(isWin ? stripWin32LongPrefix(home) : home);
+  const homeRealRaw = await realpathWithinLimit(realpathFn, homeLex, timeoutMs);
+  if (homeRealRaw === REALPATH_TIMED_OUT) return true;
+  const homeRoots = [homeLex];
+  if (typeof homeRealRaw === 'string' && homeRealRaw) {
+    const homeReal = pathMod.resolve(isWin ? stripWin32LongPrefix(homeRealRaw) : homeRealRaw);
+    const sameRoot = isWin ? homeReal.toLowerCase() === homeLex.toLowerCase() : homeReal === homeLex;
+    if (!sameRoot) homeRoots.push(homeReal);
+  }
   for (const cand of candidates) {
-    const candLex = resolve(cand);
-    const candReal = await resolveBestEffortRealpath(cand);
+    const stripped = stripLocalWinLongPrefix(cand);
+    if (stripped.isUnsafeNetworkOrDevice || isWindowsNetworkPath(stripped.path, isWin ? 'win32' : 'posix')) return true;
+    const candBase = isWin ? stripWin32LongPrefix(stripped.path) : stripped.path;
+    const candLex = pathMod.resolve(candBase);
+    if (isCuaRuntimePath(candLex)) return true;
+    const candReal = await resolveBestEffortRealpath(candBase, { realpathFn, timeoutMs, isWin });
+    if (candReal === REALPATH_TIMED_OUT) return true;
+    if (typeof candReal === 'string' && candReal && isCuaRuntimePath(candReal)) return true;
     for (const root of homeRoots) {
       for (const p of [candLex, candReal]) {
-        const rel = normalizeProtectedRelForMatch(relative(root, p));
-        if (rel && !rel.startsWith('../') && rel !== '..' && PROTECTED_WRITE_RELPATHS_LOWER.has(rel)) {
+        if (typeof p !== 'string' || !p) continue;
+        const rel = pathMod.relative(root, p);
+        if (rel && !pathMod.isAbsolute(rel) && matchProtectedHomeRel(rel, { includeAncestors })) {
           return true;
         }
       }
@@ -292,6 +356,7 @@ router.get('/files/read', async (req, res) => {
     if (lexBlocked) {
       return res.status(lexBlocked.status).json({ ok: false, code: lexBlocked.code, error: lexBlocked.error });
     }
+    await ensureHomeRealCached();
     const real = await safePath(req.query.path);
     // 凭据/鉴权配置不经通用读端点吐明文:write/delete 早有 PROTECTED_WRITE_RELPATHS 拦,read
     // 之前没有 → authed 客户端/文件树预览能读出 .credentials.json(OAuth token)、network.json
@@ -402,6 +467,7 @@ router.post('/files/open', async (req, res) => {
     if (lexBlocked) {
       return res.status(lexBlocked.status).json({ error: lexBlocked.error });
     }
+    await ensureHomeRealCached();
     const real = await safePath(req.body?.path);
     if (await isProtectedHomePath(req.body?.path, real)) {
       return res.status(403).json({ error: '该文件受保护,不可经通用文件打开接口访问' });
@@ -540,6 +606,7 @@ router.put('/files/write', async (req, res) => {
     if (lexBlocked) {
       return res.status(lexBlocked.status).json({ error: lexBlocked.error });
     }
+    await ensureHomeRealCached();
     const real = await safePath(p);
     if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || await isProtectedHomePath(p, real)) {
       return res.status(403).json({ error: '该文件受保护,请通过对应的设置界面修改(不可经通用文件写覆盖)' });
@@ -569,10 +636,11 @@ router.post('/files/delete', async (req, res) => {
     if (req.body?.confirm !== true) {
       return res.status(400).json({ error: '删除需带 confirm:true 确认' });
     }
-    const lexBlocked = precheckProtectedLexical(req.body?.path);
+    const lexBlocked = precheckProtectedLexical(req.body?.path, { includeAncestors: true });
     if (lexBlocked) {
       return res.status(lexBlocked.status).json({ error: lexBlocked.error });
     }
+    await ensureHomeRealCached();
     const real = await safePath(req.body?.path);
     // 最后一段是符号链接:只删链接本身(unlink),绝不 rm -rf 其指向的目标目录 —— 即便
     // 目标在工作区内,用户点"删除"意图是删这个链接,不是清空它指向的真实目录。safePath 已
@@ -580,13 +648,13 @@ router.post('/files/delete', async (req, res) => {
     const orig = resolve(req.body?.path || '');
     const lst = await lstat(orig).catch(() => null);
     if (lst?.isSymbolicLink()) {
-      if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, orig)) || await isProtectedHomePath(orig, real)) {
+      if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, orig)) || await isProtectedHomePath(orig, real, { includeAncestors: true })) {
         return res.status(403).json({ error: '该文件受保护,不可删除' });
       }
       await unlink(orig);
       return res.json({ ok: true, path: orig });
     }
-    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || await isProtectedHomePath(req.body?.path, real)) {
+    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || await isProtectedHomePath(req.body?.path, real, { includeAncestors: true })) {
       return res.status(403).json({ error: '该文件受保护,不可删除' });
     }
     // 拒绝删除 HOME 本身/已知工作区根:误触根节点的兜底(树 UI 不给根出删除项,双保险)。

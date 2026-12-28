@@ -446,4 +446,152 @@ assert.equal(hOff['Accept-Encoding'], 'identity');
   assert.equal('parameters' in builtBudget[builtBudget.length - 1], false, '超出 16384 节点总预算后应降级省略 parameters');
 }
 
+// 13. R3 files.js 路径守卫回归：fail-closed、祖先目录删除拦截、工作区文件不误拦、Windows 长前缀与 8.3 短名
+{
+  const { isProtectedHomePath, precheckProtectedLexical } = await import('../../server/routes/files.js');
+
+  const fakeHome = '/Users/alice';
+  const neverResolve = () => new Promise(() => {});
+
+  // realpathFn 超时必须 fail-closed（返回 true）
+  assert.equal(
+    await isProtectedHomePath('/tmp/workspace/readme.md', null, {
+      home: fakeHome,
+      realpathFn: neverResolve,
+      timeoutMs: 20,
+      isWin: false,
+    }),
+    true,
+    'home realpath 超时必须 fail-closed 返回 true',
+  );
+  assert.equal(
+    await isProtectedHomePath('/tmp/workspace/readme.md', null, {
+      home: fakeHome,
+      realpathFn: async (p) => {
+        if (p === fakeHome) return fakeHome;
+        return neverResolve();
+      },
+      timeoutMs: 20,
+      isWin: false,
+    }),
+    true,
+    '目标路径 realpath 超时必须 fail-closed 返回 true',
+  );
+
+  const echoReal = async (p) => p;
+
+  // includeAncestors: true 拦截受保护文件的祖先目录与顶层敏感目录
+  for (const anc of [
+    `${fakeHome}/.claude-gui`,
+    `${fakeHome}/.claude`,
+    `${fakeHome}/.ssh`,
+    `${fakeHome}/.gnupg`,
+    `${fakeHome}/.aws`,
+  ]) {
+    assert.equal(
+      Boolean(precheckProtectedLexical(anc, { includeAncestors: true, home: fakeHome, isWin: false })),
+      true,
+      `词法预检应拦截祖先目录删除: ${anc}`,
+    );
+    assert.equal(
+      await isProtectedHomePath(anc, null, {
+        includeAncestors: true,
+        home: fakeHome,
+        realpathFn: echoReal,
+        isWin: false,
+      }),
+      true,
+      `规范路径守卫应拦截祖先目录删除: ${anc}`,
+    );
+  }
+
+  // 敏感目录内文件在普通读写也应拦截
+  for (const sec of [
+    `${fakeHome}/.ssh/id_rsa`,
+    `${fakeHome}/.aws/credentials`,
+    `${fakeHome}/.gnupg/secring.gpg`,
+    `${fakeHome}/.claude-gui/network.json`,
+  ]) {
+    assert.equal(
+      Boolean(precheckProtectedLexical(sec, { home: fakeHome, isWin: false })),
+      true,
+      `应拦截敏感路径: ${sec}`,
+    );
+  }
+
+  // 工作区内的 .env、*.key、*.pem 及 POSIX 含冒号 / con 文件名不得误拦
+  for (const okPath of [
+    `${fakeHome}/projects/app/.env`,
+    `${fakeHome}/projects/app/app.key`,
+    `${fakeHome}/projects/app/cert.pem`,
+    `${fakeHome}/projects/app/note:1.txt`,
+    `${fakeHome}/projects/app/con`,
+    '/tmp/workspace/.env',
+  ]) {
+    assert.equal(
+      precheckProtectedLexical(okPath, { home: fakeHome, isWin: false }),
+      null,
+      `词法预检不得误拦正常文件: ${okPath}`,
+    );
+    assert.equal(
+      await isProtectedHomePath(okPath, null, {
+        home: fakeHome,
+        realpathFn: echoReal,
+        isWin: false,
+      }),
+      false,
+      `规范路径守卫不得误拦正常文件: ${okPath}`,
+    );
+  }
+
+  // 非 Windows 仍拦截明确 NTFS ADS
+  assert.equal(
+    Boolean(precheckProtectedLexical('/tmp/workspace/file.txt::$DATA', { home: fakeHome, isWin: false })),
+    true,
+    '非 Windows 仍应拦截明确 NTFS ADS',
+  );
+
+  // Windows \\?\ 长前缀与 8.3 短名展开后仍拦截受保护文件
+  const winHomeLong = 'C:\\Users\\Administrator';
+  const winHomeShort = 'C:\\Users\\ADMINI~1';
+  const winReal = async (p) => {
+    const clean = String(p).replace(/^\\\\\?\\/, '');
+    if (/ADMINI~1/i.test(clean)) return `\\\\?\\${clean.replace(/ADMINI~1/i, 'Administrator')}`;
+    return `\\\\?\\${clean}`;
+  };
+  assert.equal(
+    Boolean(precheckProtectedLexical('\\\\?\\C:\\Users\\Administrator\\.claude-gui\\network.json', { home: winHomeLong, isWin: true })),
+    true,
+    'Windows \\\\?\\ 长前缀敏感路径应在词法预检命中',
+  );
+  assert.equal(
+    await isProtectedHomePath(`${winHomeShort}\\.claude-gui\\network.json`, null, {
+      home: winHomeLong,
+      realpathFn: winReal,
+      isWin: true,
+    }),
+    true,
+    'Windows 8.3 短名展开且带 \\\\?\\ 前缀后仍应命中受保护路径',
+  );
+  assert.equal(
+    Boolean(precheckProtectedLexical('\\\\?\\UNC\\evil\\share\\a', { home: winHomeLong, isWin: true })),
+    true,
+    'Windows UNC 长路径必须在词法预检拦截',
+  );
+  assert.equal(
+    precheckProtectedLexical('\\\\?\\C:\\Users\\Administrator\\projects\\app\\.env', { home: winHomeLong, isWin: true }),
+    null,
+    'Windows 本地 \\\\?\\ 长前缀工作区 .env 词法预检不得误拦',
+  );
+  assert.equal(
+    await isProtectedHomePath('\\\\?\\C:\\Users\\Administrator\\projects\\app\\.env', null, {
+      home: winHomeLong,
+      realpathFn: winReal,
+      isWin: true,
+    }),
+    false,
+    'Windows 工作区 .env 不得误拦',
+  );
+}
+
 console.log('check-r328b-gemini-compat: all passed');

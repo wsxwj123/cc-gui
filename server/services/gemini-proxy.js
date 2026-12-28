@@ -4,6 +4,7 @@
 
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -225,7 +226,10 @@ async function ensureSigStoreLoaded() {
       if (lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_SIG_STORE_DISK_BYTES) {
         sigStore.clear();
       } else {
-        fh = await open(filePath, 'r');
+        const openFlags = process.platform === 'win32'
+          ? 'r'
+          : (fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0));
+        fh = await open(filePath, openFlags);
         const st = await fh.stat();
         if (!st.isFile() || st.size > MAX_SIG_STORE_DISK_BYTES) {
           sigStore.clear();
@@ -849,6 +853,7 @@ function readBodyCapped(req, maxBytes = MAX_REQUEST_BODY_BYTES) {
       total += buf.length;
       if (total > maxBytes) {
         cleanup();
+        req.on('error', () => {});
         try { req.pause(); } catch {}
         finish({ tooLarge: true, aborted: false, buf: null });
         return;
@@ -1640,7 +1645,7 @@ async function handleCountTokens(req, clientRes, up) {
   let parsedBody;
   try {
     parsedBody = JSON.parse(read.buf.toString('utf8'));
-    if (!parsedBody || typeof parsedBody !== 'object') throw new Error('not object');
+    if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) throw new Error('not object');
   } catch {
     sendBadRequest(clientRes, '请求体不是合法 JSON', []);
     return;
