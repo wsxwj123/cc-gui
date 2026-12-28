@@ -271,6 +271,112 @@ export const BUILTIN_PROVIDERS = [
     note: 'OpenRouter 聚合平台的 OpenAI 兼容端点。模型 ID 需带 provider 前缀(anthropic/、google/ 等)。Anthropic 协议条目见下。',
     docs: 'https://openrouter.ai/docs/quickstart',
   },
+  // ─── 本地模型一键预设（OpenAI 兼容，走本机回环默认端口） ───
+  {
+    id: 'ollama-local',
+    name: 'Ollama（本机）',
+    type: 'openai',
+    baseURL: 'http://127.0.0.1:11434/v1',
+    note: 'Ollama 本机默认端口。免 API Key（可填任意占位串），经内置代理自动走原生 /api/chat 透传 num_ctx；模型用「获取模型」拉取。',
+    docs: 'https://ollama.com/docs',
+  },
+  {
+    id: 'lmstudio-local',
+    name: 'LM Studio（本机）',
+    type: 'openai',
+    baseURL: 'http://127.0.0.1:1234/v1',
+    note: 'LM Studio 本机默认端口，OpenAI 兼容。免 API Key（可填任意占位串），请先在 LM Studio 中启动 Local Server 后使用。',
+    docs: 'https://lmstudio.ai/docs/developer/openai-compat',
+  },
+  // ─── 国内 Token Plan / Coding Plan 套餐与按量/国际站/海外补缺（OpenAI 兼容） ───
+  {
+    id: 'minimax-tokenplan',
+    name: 'MiniMax Token Plan（套餐）',
+    type: 'openai',
+    baseURL: 'https://api.minimax.cn/v1',
+    note: 'MiniMax 国内 Token Plan 套餐专用 OpenAI 兼容端点，需套餐专用 API Key。Anthropic 协议端点见下。',
+    docs: 'https://platform.minimaxi.com/docs/coding-plan/intro',
+  },
+  {
+    id: 'volc-coding',
+    name: '豆包火山方舟 Coding Plan（套餐）',
+    type: 'openai',
+    baseURL: 'https://ark.cn-beijing.volces.com/api/coding/v3',
+    note: '火山方舟 Coding Plan 套餐专用 OpenAI 兼容端点，需套餐专用 API Key（与通用按量端点 /api/v3 不同）。Anthropic 协议端点见下。',
+    docs: 'https://www.volcengine.com/docs/82379/1925114',
+  },
+  {
+    id: 'tencent-tokenhub-coding',
+    name: '腾讯云 TokenHub Coding Plan（套餐）',
+    type: 'openai',
+    baseURL: 'https://api.lkeap.cloud.tencent.com/coding/v3',
+    note: '腾讯云 TokenHub Coding Plan 套餐专用 OpenAI 兼容端点，需套餐专用 API Key。Anthropic 协议端点见下。',
+    docs: 'https://cloud.tencent.com/document/product/1772/128947',
+  },
+  {
+    id: 'qianfan-coding',
+    name: '百度千帆 Coding Plan（套餐）',
+    type: 'openai',
+    baseURL: 'https://qianfan.baidubce.com/v2/coding',
+    note: '百度智能云千帆 Coding Plan 套餐专用 OpenAI 兼容端点，需套餐专用 API Key。Anthropic 协议端点见下。',
+    docs: 'https://cloud.baidu.com/doc/qianfan/s/wmm334890',
+  },
+  {
+    id: 'qianfan-tokenplan',
+    name: '百度千帆 Token Plan 个人版（套餐）',
+    type: 'openai',
+    baseURL: 'https://qianfan.baidubce.com/v2/tokenplan/personal',
+    note: '百度智能云千帆 Token Plan 个人版套餐专用 OpenAI 兼容端点，需套餐专用 API Key。Anthropic 协议端点见下。',
+    docs: 'https://cloud.baidu.com/doc/qianfan/s/wmh4sv6ya',
+  },
+  {
+    id: 'mimo-payg',
+    name: '小米 MiMo（按量）',
+    type: 'openai',
+    baseURL: 'https://api.xiaomimimo.com/v1',
+    note: '小米 MiMo 按量付费 OpenAI 兼容端点（与 Token Plan 套餐端点 token-plan-cn.xiaomimimo.com 不同 host）。Anthropic 协议端点见下。',
+    docs: 'https://platform.xiaomimimo.com/',
+  },
+  {
+    id: 'moonshot-intl',
+    name: 'Moonshot Kimi 国际站',
+    type: 'openai',
+    baseURL: 'https://api.moonshot.ai/v1',
+    note: 'Moonshot Kimi 国际站 OpenAI 兼容端点（USD 计价，API Key 与国内站 api.moonshot.cn 不通用）。Anthropic 协议端点见下。',
+    docs: 'https://platform.moonshot.ai/docs/pricing/chat',
+  },
+  {
+    id: 'minimax-intl',
+    name: 'MiniMax 国际站',
+    type: 'openai',
+    baseURL: 'https://api.minimax.io/v1',
+    note: 'MiniMax 国际站 OpenAI 兼容端点（USD 计价，API Key 与国内站 api.minimaxi.com / api.minimax.cn 不通用）。Anthropic 协议端点见下。',
+    docs: 'https://platform.minimax.io/docs/api-reference/text-openai-api',
+  },
+  {
+    id: 'deepinfra',
+    name: 'DeepInfra',
+    type: 'openai',
+    baseURL: 'https://api.deepinfra.com/v1/openai',
+    note: 'DeepInfra 开源模型推理平台，OpenAI 兼容，USD 按量计费。模型用「获取模型」拉取。',
+    docs: 'https://deepinfra.com/pricing',
+  },
+  {
+    id: 'nvidia-nim',
+    name: 'NVIDIA NIM',
+    type: 'openai',
+    baseURL: 'https://integrate.api.nvidia.com/v1',
+    note: 'NVIDIA Build / NIM 推理端点，OpenAI 兼容（需 nvapi- 开头 API Key）。模型用「获取模型」拉取。',
+    docs: 'https://build.nvidia.com/',
+  },
+  {
+    id: 'cohere',
+    name: 'Cohere',
+    type: 'openai',
+    baseURL: 'https://api.cohere.ai/compatibility/v1',
+    note: 'Cohere 官方 OpenAI 兼容端点，USD 按量计费。模型用「获取模型」拉取。',
+    docs: 'https://docs.cohere.com/docs/compatibility-api',
+  },
 
   // ─── Anthropic 协议(直接发 anthropic 格式给端点) ───
   {
@@ -385,44 +491,179 @@ export const BUILTIN_PROVIDERS = [
     note: 'AiHubMix 的 Anthropic 兼容端点(/v1/messages,官方标注 Beta),可用 Anthropic 协议调用平台全部模型。',
     docs: 'https://docs.aihubmix.com/cn/api/Anthropic-Compatible',
   },
+  // ─── 国内套餐与按量/国际站补缺（Anthropic 协议） ───
+  {
+    id: 'minimax-tokenplan-anthropic',
+    name: 'MiniMax Token Plan（套餐，Anthropic 协议）',
+    type: 'anthropic',
+    baseURL: 'https://api.minimax.cn/anthropic',
+    note: 'MiniMax 国内 Token Plan 套餐官方给 Claude Code 的 Anthropic 兼容端点，需套餐专用 API Key。',
+    docs: 'https://platform.minimaxi.com/docs/coding-plan/claude-code',
+  },
+  {
+    id: 'volc-coding-anthropic',
+    name: '豆包火山方舟 Coding Plan（套餐，Anthropic 协议）',
+    type: 'anthropic',
+    baseURL: 'https://ark.cn-beijing.volces.com/api/coding',
+    note: '火山方舟 Coding Plan 套餐官方给 Claude Code 的 Anthropic 兼容端点，需套餐专用 API Key。',
+    docs: 'https://www.volcengine.com/docs/82379/1925114',
+  },
+  {
+    id: 'tencent-tokenhub-coding-anthropic',
+    name: '腾讯云 TokenHub Coding Plan（套餐，Anthropic 协议）',
+    type: 'anthropic',
+    baseURL: 'https://api.lkeap.cloud.tencent.com/coding/anthropic',
+    note: '腾讯云 TokenHub Coding Plan 套餐官方给 Claude Code 的 Anthropic 兼容端点，需套餐专用 API Key。',
+    docs: 'https://cloud.tencent.com/document/product/1772/128947',
+  },
+  {
+    id: 'qianfan-coding-anthropic',
+    name: '百度千帆 Coding Plan（套餐，Anthropic 协议）',
+    type: 'anthropic',
+    baseURL: 'https://qianfan.baidubce.com/anthropic/coding',
+    note: '百度智能云千帆 Coding Plan 套餐官方给 Claude Code 的 Anthropic 兼容端点，需套餐专用 API Key。',
+    docs: 'https://cloud.baidu.com/doc/qianfan/s/wmm334890',
+  },
+  {
+    id: 'qianfan-tokenplan-anthropic',
+    name: '百度千帆 Token Plan 个人版（套餐，Anthropic 协议）',
+    type: 'anthropic',
+    baseURL: 'https://qianfan.baidubce.com/anthropic/tokenplan/personal',
+    note: '百度智能云千帆 Token Plan 个人版套餐官方给 Claude Code 的 Anthropic 兼容端点，需套餐专用 API Key。',
+    docs: 'https://cloud.baidu.com/doc/qianfan/s/wmh4sv6ya',
+  },
+  {
+    id: 'mimo-payg-anthropic',
+    name: '小米 MiMo（按量，Anthropic 协议）',
+    type: 'anthropic',
+    baseURL: 'https://api.xiaomimimo.com/anthropic',
+    note: '小米 MiMo 按量付费 Anthropic 兼容端点（与 Token Plan 套餐端点 token-plan-cn.xiaomimimo.com/anthropic 不同 host）。',
+    docs: 'https://platform.xiaomimimo.com/',
+  },
+  {
+    id: 'moonshot-anthropic',
+    name: 'Moonshot Kimi（Anthropic 协议）',
+    type: 'anthropic',
+    baseURL: 'https://api.moonshot.cn/anthropic',
+    note: 'Moonshot Kimi 国内开放平台按量付费的 Anthropic 兼容端点（与 Kimi Code 会员套餐 api.kimi.com/coding 不同）。',
+    docs: 'https://platform.moonshot.cn/docs/guide/agent-support',
+  },
+  {
+    id: 'moonshot-intl-anthropic',
+    name: 'Moonshot Kimi 国际站（Anthropic 协议）',
+    type: 'anthropic',
+    baseURL: 'https://api.moonshot.ai/anthropic',
+    note: 'Moonshot Kimi 国际站按量付费的 Anthropic 兼容端点（USD 计价，API Key 与国内站不通用）。',
+    docs: 'https://platform.moonshot.ai/docs/guide/agent-support',
+  },
+  {
+    id: 'minimax-intl-anthropic',
+    name: 'MiniMax 国际站（Anthropic 协议）',
+    type: 'anthropic',
+    baseURL: 'https://api.minimax.io/anthropic',
+    note: 'MiniMax 国际站 Anthropic 兼容端点（USD 计价，API Key 与国内站不通用）。',
+    docs: 'https://platform.minimax.io/docs/api-reference/text-anthropic-api',
+  },
+  {
+    id: 'ernie-qianfan-anthropic',
+    name: '百度文心 ERNIE（千帆，Anthropic 协议）',
+    type: 'anthropic',
+    baseURL: 'https://qianfan.baidubce.com/anthropic',
+    note: '百度智能云千帆按量付费的 Anthropic 兼容端点（套餐端点见千帆 Coding Plan / Token Plan 条目）。',
+    docs: 'https://cloud.baidu.com/doc/qianfan/s/wmh4sv6ya',
+  },
+  {
+    id: 'hunyuan-anthropic',
+    name: '腾讯混元 Hunyuan（Anthropic 协议）',
+    type: 'anthropic',
+    baseURL: 'https://api.hunyuan.cloud.tencent.com/anthropic',
+    note: '腾讯混元开放平台按量付费的 Anthropic 兼容端点。',
+    docs: 'https://cloud.tencent.com/document/product/1729/111007',
+  },
 ];
 
 export function findBuiltin(id) {
   return BUILTIN_PROVIDERS.find((p) => p.id === id) || null;
 }
 
-// baseURL → host(小写、去末尾点)。URL 自己会折叠大小写、丢掉默认端口,末尾点它不管
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+function isLoopbackHost(host) {
+  return LOOPBACK_HOSTS.has(host);
+}
+
+function normalizePathname(pathname) {
+  const trimmed = String(pathname || '').replace(/\/+$/, '');
+  return trimmed || '/';
+}
+
+// baseURL → { host, port, pathname }。URL 自己会折叠大小写、丢掉默认端口,末尾点它不管
 // (`open.bigmodel.cn.` 的 hostname 就带点)→ 归一后不比出两个身份。无 host(非法 URL /
 // file: / 空串)返回 null,调用方据此判"未命中"。
-function hostOf(url) {
+function parseURLParts(url) {
   if (typeof url !== 'string' || !url.trim()) return null;
   try {
-    const h = new URL(url.trim()).hostname.toLowerCase().replace(/\.$/, '');
-    return h || null;
+    const u = new URL(url.trim());
+    const host = u.hostname.toLowerCase().replace(/\.$/, '');
+    if (!host) return null;
+    return { host, port: u.port, pathname: normalizePathname(u.pathname) };
   } catch { return null; }
+}
+
+// 路径段边界前缀匹配:输入路径等于预设路径,或以 `${presetPath}/` 开头。
+// 根路径 '/' 仅作兜底不视作精确路径前缀,避免抢占具体子路径预设。
+function pathPrefixScore(inputPath, presetPath) {
+  if (!presetPath || presetPath === '/') return -1;
+  if (inputPath === presetPath || inputPath.startsWith(`${presetPath}/`)) return presetPath.length;
+  return -1;
 }
 
 /**
  * 把用户填的 baseURL 对到内置预设上 —— **全产品唯一一份"这是不是某家官方入口"的口径**
  * (D 项:额度候选按预设身份挂;E 项:保存时提示跳转。两处共用,不许各写一份 host 判据)。
  *
- * 比对 = host **逐字相等**:同一家的任意协议入口是同 host 的不同 path,天然都命中
- * (open.bigmodel.cn 的 /api/paas/v4 与 /api/anthropic 都算智谱)。**不做子域近似** ——
- * coding.dashscope.aliyuncs.com 与 dashscope.aliyuncs.com 是两个 host;提示是"建议"
- * 不是"判定",漏报只维持现状,误报才伤用户。
+ * 比对规则:
+ * - 公网 host:**逐字相等**(同一家的任意协议入口是同 host 的不同 path,天然都命中;不做子域近似)。
+ * - 回环地址(`127.0.0.1`/`localhost`/`::1`/`[::1]`):统一视为本地回环,必须同时校验**显式端口相等**
+ *   (11434 仅命中 ollama-local,1234 仅命中 lmstudio-local;其余端口或无端口一律未命中,绝不误撞自建本地服务)。
  *
  * @param {unknown} baseURL 用户填的 Base URL
  * @param {{type?: 'openai'|'anthropic'|null}} [opts] 表单当前协议(多命中时用于挑建议目标)
  * @returns {{matched:false} | {matched:true, host:string, preset:object, candidates:object[]}}
- *   非法输入一律 {matched:false},**不抛**;preset = 建议目标(同 type 优先,否则预设表
- *   声明顺序第一条);candidates = 全部同 host 预设(**声明顺序**,含 preset 自己)。
+ *   非法输入一律 {matched:false},**不抛**;preset = 建议目标(同 type 且最长路径前缀精确命中 >
+ *   同 type > 预设表声明顺序第一条);candidates = 全部命中预设(**声明顺序**,含 preset 自己)。
  */
 export function matchPresetByBaseURL(baseURL, opts) {
-  const host = hostOf(baseURL);
-  if (!host) return { matched: false };
-  const candidates = BUILTIN_PROVIDERS.filter((p) => hostOf(p.baseURL) === host);
+  const parsed = parseURLParts(baseURL);
+  if (!parsed) return { matched: false };
+  const loopback = isLoopbackHost(parsed.host);
+  if (loopback && !parsed.port) return { matched: false };
+
+  const candidates = BUILTIN_PROVIDERS.filter((p) => {
+    const pp = parseURLParts(p.baseURL);
+    if (!pp) return false;
+    if (loopback) return isLoopbackHost(pp.host) && pp.port === parsed.port;
+    return pp.host === parsed.host;
+  });
   if (!candidates.length) return { matched: false };
+
   const type = opts?.type;
-  const preset = (type && candidates.find((p) => p.type === type)) || candidates[0];
-  return { matched: true, host, preset, candidates };
+  let preset = candidates[0];
+  if (type) {
+    const sameType = candidates.filter((p) => p.type === type);
+    if (sameType.length) {
+      let best = sameType[0];
+      let bestScore = -1;
+      for (const p of sameType) {
+        const pp = parseURLParts(p.baseURL);
+        const score = pp ? pathPrefixScore(parsed.pathname, pp.pathname) : -1;
+        if (score > bestScore) {
+          bestScore = score;
+          best = p;
+        }
+      }
+      preset = best;
+    }
+  }
+  return { matched: true, host: parsed.host, preset, candidates };
 }

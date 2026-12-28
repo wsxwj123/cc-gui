@@ -16,6 +16,10 @@ import { matchPresetByBaseURL } from '../utils/builtin-providers.js';
 // 为什么要有这三张表:预设表本身只有 id/name/type/baseURL/note/docs,不为本项加字段。
 const ZHIPU_CN_PRESETS = ['zhipu-glm', 'glm-coding', 'glm-anthropic']; // host = open.bigmodel.cn
 const ZAI_PRESETS = ['zai-intl', 'zai-coding', 'zai-coding-anthropic']; // host = api.z.ai
+// 本地模型预设(Ollama / LM Studio):不发任何额度探测,同时保留本机 One-API 中转场景走兜底。
+const LOCAL_MODEL_PRESETS = ['ollama-local', 'lmstudio-local'];
+// 海外纯官方按量站:无 One-API 面板接口,不落入 oneapi 兜底(保留第③类「未登记额度接口」文案)。
+const NO_ONEAPI_FALLBACK_PRESETS = ['deepinfra', 'nvidia-nim', 'cohere'];
 // 智谱 CN 账户余额。**只发智谱 CN 域族**:余额端点在 www.bigmodel.cn,而判据是 provider
 // 的 baseURL —— 两者是两件事(判据看预设身份,请求地址是这一条固定 URL)。
 // 路径来自用户实测(不是探测出来的:智谱对**任意路径**都回 200 + code:1001,探测无区分力)。
@@ -27,7 +31,7 @@ const UNLIMITED = 1e8;
 // 明确没有额度接口的 host(探针实证:MiMo 四域名 × 七种路径全 404,而 /v1/models 401
 // 证明 host 正常;四家云厂商的计费 API 要 AK/SK 签名,GUI 只有一把推理 key 拿不到)。
 // 命中即不发任何请求,直接按 D-4 的第②类文案说明(这批 host 有额度接口,只是本期未接入)。
-const NO_QUOTA_HOSTS = ['xiaomimimo', 'aliyuncs', 'dashscope', 'volces', 'tencentcloud', 'hunyuan', 'baidubce', 'qianfan'];
+const NO_QUOTA_HOSTS = ['xiaomimimo', 'aliyuncs', 'dashscope', 'volces', 'tencentcloud', 'hunyuan', 'lkeap.cloud.tencent.com', 'baidubce', 'qianfan'];
 
 // D-4 第②类识别名单(INTERFACE §10.4)= 上面这批 host + anthropic.com。这两批是**同一个
 // 集合的两半**:NO_QUOTA_HOSTS 是"探针实证过没有可用额度端点"的(它们有额度**网页**,
@@ -292,6 +296,11 @@ export function pickCandidates(provider) {
   const matched = matchPresetByBaseURL(provider?.baseURL, { type: provider?.type });
   const presetId = matched.matched ? matched.preset.id : null;
 
+  // 本地模型服务(Ollama / LM Studio):绝不发公网或 One-API 额度探测。
+  if (provider?.providerKind === 'ollama' || (presetId && LOCAL_MODEL_PRESETS.includes(presetId))) {
+    return [];
+  }
+
   // Kimi Code(套餐):/v1/usages —— **复数**,官方文档未收录(证据是第三方插件实现)。
   if (host === 'api.kimi.com' && u.pathname.includes('/coding')) {
     return [{ vendor: 'kimi-coding', auth: 'bearer', urls: [v1(base, 'usages')] }];
@@ -326,7 +335,7 @@ export function pickCandidates(provider) {
   }
   // OpenAI 官方:走本机 codex 通道(candidate 只作分派标记,urls 为空 = 不发任何带 key 的 HTTP)。
   if (presetId === 'openai') return [{ vendor: 'codex', auth: 'none', urls: [] }];
-  if (host.includes('minimaxi.com') || host.includes('minimax.io')) {
+  if (host === 'api.minimax.cn' || host.includes('minimaxi.com') || host.includes('minimax.io')) {
     return [{ vendor: 'minimax', auth: 'bearer', urls: [`${origin}/v1/token_plan/remains`] }];
   }
   if (host === 'opencode.ai') {
@@ -346,6 +355,7 @@ export function pickCandidates(provider) {
     }
     return [{ vendor: 'openrouter', auth: 'bearer', urls: ['https://openrouter.ai/api/v1/key'], currency: 'USD' }];
   }
+  if (presetId && NO_ONEAPI_FALLBACK_PRESETS.includes(presetId)) return [];
   if (NO_QUOTA_HOSTS.some((h) => host.includes(h))) return [];
   // 兜底:其余 openai 协议 provider 走 One-API 系的两条 dashboard 端点(两条都要)。
   if (provider?.type === 'openai') {

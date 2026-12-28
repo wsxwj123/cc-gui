@@ -19,7 +19,7 @@ import { DEEPSEEK_PEAK_VALID_FROM } from '../utils/pricing-rules.js';
 const DEEPSEEK_PERIOD_KEYS = { '高峰时段': 'peak', '空闲时段': 'off-peak' };
 
 // ── 每家官方来源的计费身份 ────────────────────────────────────────────────
-// billingMode: payg 按量 / subscription 套餐 / points 积分 / contract 合同
+// billingMode: payg 按量 / subscription 套餐 / points 积分 / contract 合同 / local 本地模型
 export const PRESET_SOURCES = {
   'deepseek-official': { billingProvider: 'deepseek', market: 'cn', billingMode: 'payg', sourceUrl: 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing/', currency: 'CNY', collector: 'deepseek' },
   'deepseek-anthropic': { billingProvider: 'deepseek', market: 'cn', billingMode: 'payg', sourceUrl: 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing/', currency: 'CNY', collector: 'deepseek' },
@@ -67,6 +67,34 @@ export const PRESET_SOURCES = {
   'zai-coding-anthropic': { billingProvider: 'zai', market: 'global', billingMode: 'subscription', sourceUrl: 'https://docs.z.ai/devpack/quick-start', currency: 'USD', collector: null, planOnly: true },
   'qwen-coding-anthropic': { billingProvider: 'aliyun', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://help.aliyun.com/zh/model-studio/coding-plan', currency: 'CNY', collector: null, planOnly: true },
   poe: { billingProvider: 'poe', market: 'global', billingMode: 'points', sourceUrl: 'https://creator.poe.com/docs/external-applications/openai-compatible-api', currency: null, collector: null, planOnly: true },
+  // r328c:本地模型一键预设(无按量计价)
+  'ollama-local': { billingProvider: 'ollama', market: 'local', billingMode: 'local', sourceUrl: 'https://ollama.com/docs', currency: null, collector: null, planOnly: true },
+  'lmstudio-local': { billingProvider: 'lmstudio', market: 'local', billingMode: 'local', sourceUrl: 'https://lmstudio.ai/docs/developer/openai-compat', currency: null, collector: null, planOnly: true },
+  // r328c:国内 Token Plan / Coding Plan 套餐
+  'minimax-tokenplan': { billingProvider: 'minimax', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://platform.minimaxi.com/docs/coding-plan/intro', currency: 'CNY', collector: null, planOnly: true },
+  'minimax-tokenplan-anthropic': { billingProvider: 'minimax', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://platform.minimaxi.com/docs/coding-plan/claude-code', currency: 'CNY', collector: null, planOnly: true },
+  'volc-coding': { billingProvider: 'volcengine', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://www.volcengine.com/docs/82379/1925114', currency: 'CNY', collector: null, planOnly: true },
+  'volc-coding-anthropic': { billingProvider: 'volcengine', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://www.volcengine.com/docs/82379/1925114', currency: 'CNY', collector: null, planOnly: true },
+  'tencent-tokenhub-coding': { billingProvider: 'tencent', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://cloud.tencent.com/document/product/1772/128947', currency: 'CNY', collector: null, planOnly: true },
+  'tencent-tokenhub-coding-anthropic': { billingProvider: 'tencent', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://cloud.tencent.com/document/product/1772/128947', currency: 'CNY', collector: null, planOnly: true },
+  'qianfan-coding': { billingProvider: 'baidu', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://cloud.baidu.com/doc/qianfan/s/wmm334890', currency: 'CNY', collector: null, planOnly: true },
+  'qianfan-coding-anthropic': { billingProvider: 'baidu', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://cloud.baidu.com/doc/qianfan/s/wmm334890', currency: 'CNY', collector: null, planOnly: true },
+  'qianfan-tokenplan': { billingProvider: 'baidu', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://cloud.baidu.com/doc/qianfan/s/wmh4sv6ya', currency: 'CNY', collector: null, planOnly: true },
+  'qianfan-tokenplan-anthropic': { billingProvider: 'baidu', market: 'cn', billingMode: 'subscription', sourceUrl: 'https://cloud.baidu.com/doc/qianfan/s/wmh4sv6ya', currency: 'CNY', collector: null, planOnly: true },
+  // r328c:国内按量 API 与国际站补缺(国际站 USD 价目不复用国内 CNY 采集器)
+  'mimo-payg': { billingProvider: 'xiaomi', market: 'cn', billingMode: 'payg', sourceUrl: 'https://platform.xiaomimimo.com/', currency: 'CNY', collector: null },
+  'mimo-payg-anthropic': { billingProvider: 'xiaomi', market: 'cn', billingMode: 'payg', sourceUrl: 'https://platform.xiaomimimo.com/', currency: 'CNY', collector: null },
+  'moonshot-anthropic': { billingProvider: 'moonshot', market: 'cn', billingMode: 'payg', sourceUrl: 'https://platform.kimi.com/docs/pricing/chat', currency: 'CNY', collector: null },
+  'moonshot-intl': { billingProvider: 'moonshot', market: 'global', billingMode: 'payg', sourceUrl: 'https://platform.moonshot.ai/docs/pricing/chat', currency: 'USD', collector: null },
+  'moonshot-intl-anthropic': { billingProvider: 'moonshot', market: 'global', billingMode: 'payg', sourceUrl: 'https://platform.moonshot.ai/docs/pricing/chat', currency: 'USD', collector: null },
+  'minimax-intl': { billingProvider: 'minimax', market: 'global', billingMode: 'payg', sourceUrl: 'https://platform.minimax.io/docs/api-reference/text-openai-api', currency: 'USD', collector: null },
+  'minimax-intl-anthropic': { billingProvider: 'minimax', market: 'global', billingMode: 'payg', sourceUrl: 'https://platform.minimax.io/docs/api-reference/text-anthropic-api', currency: 'USD', collector: null },
+  'ernie-qianfan-anthropic': { billingProvider: 'baidu', market: 'cn', billingMode: 'payg', sourceUrl: 'https://cloud.baidu.com/doc/qianfan/s/wmh4sv6ya', currency: 'CNY', collector: null },
+  'hunyuan-anthropic': { billingProvider: 'tencent', market: 'cn', billingMode: 'payg', sourceUrl: 'https://cloud.tencent.cn/document/product/1729/97731', currency: 'CNY', collector: null },
+  // r328c:海外主流按量补缺
+  deepinfra: { billingProvider: 'deepinfra', market: 'global', billingMode: 'payg', sourceUrl: 'https://deepinfra.com/pricing', currency: 'USD', collector: null },
+  'nvidia-nim': { billingProvider: 'nvidia', market: 'global', billingMode: 'payg', sourceUrl: 'https://build.nvidia.com/', currency: 'USD', collector: null },
+  cohere: { billingProvider: 'cohere', market: 'global', billingMode: 'payg', sourceUrl: 'https://docs.cohere.com/docs/compatibility-api', currency: 'USD', collector: null },
 };
 
 /** 产品唯一 registry 里的全部预设 id(新增预设自动进目录,不需要改本文件)。 */
