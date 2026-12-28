@@ -11,6 +11,7 @@ import { installMediaBridge } from './utils/mediaBridge.js';
 import { initInputUndo } from './utils/inputUndo.js';
 import { readChatContentWidth, applyChatContentWidth } from './utils/chatWidth.js';
 import { resolveAndMigrateFontScale, applyFontScaleToDocument } from './utils/fontScale.js';
+import { ensureResizeLiveStyle } from './utils/resizeGuard.js';
 import './index.css';
 // genui 窄屏降级。放全局入口而不是随 GenuiFence 走:它按 data-genui-* 属性挂钩,
 // 与围栏组件何时被加载无关,且 index.css 之后引入才排在同源同特异性规则的后面。
@@ -80,6 +81,9 @@ import './genui/genui-responsive.css';
 
   // r298: 在应用与皮肤启动前挂载只读冻结宿主媒体桥 window.__cguiMedia（零订阅零开销）。
   installMediaBridge();
+
+  // r325: 预先挂载静态 11 槽位 CSSOM 拖拽宽通道（拖拽滑行期 0 DOM 变异）。
+  try { ensureResizeLiveStyle(document); } catch {}
 
   // r11-③:皮肤 FOUC 防护——激活皮肤的展开值缓存同步重放(vars+背景+图标,不等网络);
   // App 挂载后 reconcileSkinOnBoot 拉列表校对(失效清/有变重应用)。

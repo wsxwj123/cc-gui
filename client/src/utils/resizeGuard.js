@@ -1,0 +1,291 @@
+// r325: 第三方皮肤拖拽面板流畅根治协调器（3 层联合架构：ID 级置尾守卫 + 11 槽位 O(1) CSSOM 零 DOM 变异宽通道 + 异常全回收）
+// 零 React 依赖，可独立在 Node 环境下单元测试。
+
+export const LIVE_STYLE_ATTR = 'data-cgui-resize-live';
+export const GUARD_STYLE_ATTR = 'data-cgui-resize-guard';
+export const RESIZE_ATTR = 'data-cgui-resizing';
+export const RESIZE_SELECTOR_PREFIX =
+  ':root[data-cgui-resizing="1"]:not(#__cgui_never__):not(#__cgui_never__):not(#__cgui_never__)';
+
+export const RESIZE_SLOTS = Object.freeze({
+  SIDEBAR: 0,
+  RIGHT_PANEL: 1,
+  PANE_BASE: 2, // 2..7 对应 data-pane-index="0".."5"
+  PANE_MAX_COUNT: 6,
+  SINGLE_CHAT_MAX: 8,
+  CHAT_WIDTH_BADGE: 9,
+  CHAT_WIDTH_BADGE_AFTER: 10,
+});
+
+export const LIVE_SLOT_SELECTORS = Object.freeze([
+  `${RESIZE_SELECTOR_PREFIX} [data-cgui="sidebar"]`,
+  `${RESIZE_SELECTOR_PREFIX} [data-testid="right-panel-shell"]`,
+  `${RESIZE_SELECTOR_PREFIX} [data-cgui-pane-split] > [data-testid="pane"][data-pane-index="0"]`,
+  `${RESIZE_SELECTOR_PREFIX} [data-cgui-pane-split] > [data-testid="pane"][data-pane-index="1"]`,
+  `${RESIZE_SELECTOR_PREFIX} [data-cgui-pane-split] > [data-testid="pane"][data-pane-index="2"]`,
+  `${RESIZE_SELECTOR_PREFIX} [data-cgui-pane-split] > [data-testid="pane"][data-pane-index="3"]`,
+  `${RESIZE_SELECTOR_PREFIX} [data-cgui-pane-split] > [data-testid="pane"][data-pane-index="4"]`,
+  `${RESIZE_SELECTOR_PREFIX} [data-cgui-pane-split] > [data-testid="pane"][data-pane-index="5"]`,
+  `${RESIZE_SELECTOR_PREFIX} [data-cgui-single-chat="1"]`,
+  `${RESIZE_SELECTOR_PREFIX} [data-cgui-single-chat="1"] [data-testid="chat-width-indicator"]`,
+  `${RESIZE_SELECTOR_PREFIX} [data-cgui-single-chat="1"] [data-testid="chat-width-indicator"]::after`,
+]);
+
+export function buildLiveSkeletonText() {
+  return LIVE_SLOT_SELECTORS.map((sel) => `${sel} { }`).join('\n');
+}
+
+export function buildGuardStyleText(cursor = 'col-resize') {
+  const safeCursor = typeof cursor === 'string' && /^[a-z-]+$/i.test(cursor.trim())
+    ? cursor.trim()
+    : 'col-resize';
+  const G = RESIZE_SELECTOR_PREFIX;
+  return [
+    `${G} { --cgui-drag-cursor: ${safeCursor}; }`,
+    `${G} *,`,
+    `${G} *::before,`,
+    `${G} *::after {`,
+    '  transition: none !important;',
+    '  transition-duration: 0s !important;',
+    '  animation-play-state: paused !important;',
+    '  -webkit-backdrop-filter: none !important;',
+    '  backdrop-filter: none !important;',
+    '}',
+    `${G} *:not(.xterm):not(.xterm *):not([data-testid="artifacts-panel"] canvas):not([data-cgui="artifact-dock"] canvas),`,
+    `${G} *::before,`,
+    `${G} *::after {`,
+    '  filter: none !important;',
+    '}',
+    `${G} iframe,`,
+    `${G} webview {`,
+    '  pointer-events: none !important;',
+    '}',
+    `${G} canvas[aria-hidden="true"]:not(.xterm canvas):not([data-testid="artifacts-panel"] canvas):not([data-cgui="artifact-dock"] canvas),`,
+    `${G} [class*="-fx-layer"] {`,
+    '  visibility: hidden !important;',
+    '}',
+    `${G},`,
+    `${G} * {`,
+    '  cursor: var(--cgui-drag-cursor, col-resize) !important;',
+    '  user-select: none !important;',
+    '}',
+  ].join('\n');
+}
+
+const activeSessions = new Set();
+/** @type {Map<number, Map<string, string>>} */
+const activeLiveDecls = new Map();
+let activeCursor = 'col-resize';
+
+function getDoc(doc) {
+  if (doc) return doc;
+  return typeof document !== 'undefined' ? document : null;
+}
+
+function getLiveStyleEl(doc) {
+  const d = getDoc(doc);
+  if (!d || !d.head) return null;
+  return d.head.querySelector(`style[${LIVE_STYLE_ATTR}]`);
+}
+
+function getGuardStyleEl(doc) {
+  const d = getDoc(doc);
+  if (!d || !d.head) return null;
+  return d.head.querySelector(`style[${GUARD_STYLE_ATTR}]`);
+}
+
+function applyDeclToSheet(liveEl, slot, prop, val) {
+  try {
+    const rule = liveEl?.sheet?.cssRules?.[slot];
+    if (!rule || !rule.style) return false;
+    if (val === '' || val == null) {
+      rule.style.removeProperty(prop);
+    } else {
+      rule.style.setProperty(prop, String(val), 'important');
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function replayActiveLiveDecls(liveEl) {
+  if (!liveEl) return;
+  for (const [slot, propMap] of activeLiveDecls.entries()) {
+    for (const [prop, val] of propMap.entries()) {
+      applyDeclToSheet(liveEl, slot, prop, val);
+    }
+  }
+}
+
+export function ensureResizeLiveStyle(doc) {
+  const d = getDoc(doc);
+  if (!d || !d.head) return null;
+  let el = getLiveStyleEl(d);
+  if (!el) {
+    el = d.createElement('style');
+    el.setAttribute(LIVE_STYLE_ATTR, '1');
+    el.textContent = buildLiveSkeletonText();
+    d.head.appendChild(el);
+  }
+  return el;
+}
+
+/**
+ * 保持 <head> 末段相对顺序：...[data-cgui-skin-style] → data-cgui-resize-live → data-cgui-resize-guard。
+ * 仅当顺序错位时才 appendChild 移位，避免无谓重建 CSSStyleSheet；移位后同步重放活跃声明。
+ */
+export function ensureResizeStylesOnTop(doc) {
+  const d = getDoc(doc);
+  if (!d || !d.head) return;
+  const head = d.head;
+  const liveEl = ensureResizeLiveStyle(d);
+  const guardEl = getGuardStyleEl(d);
+  if (!liveEl) return;
+
+  const children = Array.from(head.children || []);
+  let lastSkinIdx = -1;
+  for (let i = 0; i < children.length; i += 1) {
+    if (children[i]?.hasAttribute?.('data-cgui-skin-style')) lastSkinIdx = i;
+  }
+  const liveIdx = children.indexOf(liveEl);
+  const guardIdx = guardEl ? children.indexOf(guardEl) : -1;
+
+  let movedLive = false;
+  if (liveIdx < 0 || (lastSkinIdx >= 0 && liveIdx < lastSkinIdx)) {
+    head.appendChild(liveEl);
+    movedLive = true;
+  }
+  if (guardEl) {
+    const nextChildren = Array.from(head.children || []);
+    const nextLiveIdx = nextChildren.indexOf(liveEl);
+    const nextGuardIdx = nextChildren.indexOf(guardEl);
+    if (nextGuardIdx < 0 || nextGuardIdx < nextLiveIdx || (lastSkinIdx >= 0 && nextGuardIdx < lastSkinIdx)) {
+      head.appendChild(guardEl);
+    }
+  }
+  if (movedLive && activeLiveDecls.size > 0) {
+    replayActiveLiveDecls(liveEl);
+  }
+}
+
+export function setLiveRule(slot, prop, val, fallbackEl = null, doc = null) {
+  if (!Number.isInteger(slot) || slot < 0 || slot >= LIVE_SLOT_SELECTORS.length) return false;
+  if (val === '' || val == null) {
+    const slotMap = activeLiveDecls.get(slot);
+    if (slotMap) {
+      slotMap.delete(prop);
+      if (slotMap.size === 0) activeLiveDecls.delete(slot);
+    }
+  } else {
+    let slotMap = activeLiveDecls.get(slot);
+    if (!slotMap) {
+      slotMap = new Map();
+      activeLiveDecls.set(slot, slotMap);
+    }
+    slotMap.set(prop, String(val));
+  }
+
+  const liveEl = ensureResizeLiveStyle(doc);
+  if (applyDeclToSheet(liveEl, slot, prop, val)) return true;
+
+  // 安全降级（受限环境/无 CSSOM sheet 时）
+  if (fallbackEl && fallbackEl.style) {
+    try {
+      if (val === '' || val == null) {
+        if (typeof fallbackEl.style.removeProperty === 'function') fallbackEl.style.removeProperty(prop);
+        else fallbackEl.style[prop] = '';
+      } else if (typeof fallbackEl.style.setProperty === 'function') {
+        fallbackEl.style.setProperty(prop, String(val));
+      } else {
+        fallbackEl.style[prop] = String(val);
+      }
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+export function clearLiveSlots(slots, doc = null) {
+  const liveEl = getLiveStyleEl(doc);
+  const targets = Array.isArray(slots) ? slots : Array.from(activeLiveDecls.keys());
+  for (const slot of targets) {
+    const slotMap = activeLiveDecls.get(slot);
+    if (slotMap) {
+      for (const prop of slotMap.keys()) {
+        applyDeclToSheet(liveEl, slot, prop, '');
+      }
+      activeLiveDecls.delete(slot);
+    }
+  }
+}
+
+export function getActiveResizeSessionCount() {
+  return activeSessions.size;
+}
+
+export function beginResizeSession({ cursor = 'col-resize', doc = null } = {}) {
+  const d = getDoc(doc);
+  const token = { doc: d, released: false, touchedSlots: new Set() };
+  const wasEmpty = activeSessions.size === 0;
+  activeSessions.add(token);
+
+  if (d && d.head && d.documentElement) {
+    ensureResizeLiveStyle(d);
+    let guardEl = getGuardStyleEl(d);
+    if (!guardEl) {
+      guardEl = d.createElement('style');
+      guardEl.setAttribute(GUARD_STYLE_ATTR, '1');
+      guardEl.textContent = buildGuardStyleText(cursor);
+      activeCursor = cursor;
+      d.head.appendChild(guardEl);
+    } else if (wasEmpty || cursor !== activeCursor) {
+      guardEl.textContent = buildGuardStyleText(cursor);
+      activeCursor = cursor;
+    }
+    ensureResizeStylesOnTop(d);
+    if (wasEmpty || d.documentElement.getAttribute(RESIZE_ATTR) !== '1') {
+      d.documentElement.setAttribute(RESIZE_ATTR, '1');
+    }
+  }
+
+  return {
+    setLiveRule(slot, prop, val, fallbackEl = null) {
+      if (token.released) return false;
+      token.touchedSlots.add(slot);
+      return setLiveRule(slot, prop, val, fallbackEl, d);
+    },
+    clearLiveRules(slots = null) {
+      const list = Array.isArray(slots) ? slots : Array.from(token.touchedSlots);
+      clearLiveSlots(list, d);
+      if (!Array.isArray(slots)) token.touchedSlots.clear();
+      else for (const s of slots) token.touchedSlots.delete(s);
+    },
+    release() {
+      if (token.released) return;
+      token.released = true;
+      clearLiveSlots(Array.from(token.touchedSlots), d);
+      token.touchedSlots.clear();
+      activeSessions.delete(token);
+      if (activeSessions.size === 0 && d) {
+        clearLiveSlots(null, d);
+        try { getGuardStyleEl(d)?.remove(); } catch {}
+        try { d.documentElement?.removeAttribute(RESIZE_ATTR); } catch {}
+      }
+    },
+  };
+}
+
+export function forceResetResizeSessions(doc = null) {
+  const d = getDoc(doc);
+  for (const token of activeSessions) {
+    token.released = true;
+    token.touchedSlots.clear();
+  }
+  activeSessions.clear();
+  clearLiveSlots(null, d);
+  if (d) {
+    try { getGuardStyleEl(d)?.remove(); } catch {}
+    try { d.documentElement?.removeAttribute(RESIZE_ATTR); } catch {}
+  }
+}

@@ -1,0 +1,177 @@
+#!/usr/bin/env node
+// r325 Batch 1C: 第三方皮肤拖拽流畅根治（resizeGuard 3 层架构、置尾重放、异常回收与 3 处 RO 封堵）单测
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  LIVE_STYLE_ATTR,
+  GUARD_STYLE_ATTR,
+  RESIZE_ATTR,
+  RESIZE_SLOTS,
+  LIVE_SLOT_SELECTORS,
+  buildLiveSkeletonText,
+  buildGuardStyleText,
+  ensureResizeLiveStyle,
+  ensureResizeStylesOnTop,
+  beginResizeSession,
+  forceResetResizeSessions,
+  getActiveResizeSessionCount,
+} from '../../client/src/utils/resizeGuard.js';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+function createMockDoc() {
+  const headChildren = [];
+  const rootAttrs = new Map();
+  const makeStyleNode = (tag) => {
+    const attrs = new Map();
+    const rules = LIVE_SLOT_SELECTORS.map(() => {
+      const props = new Map();
+      return {
+        style: {
+          setProperty(k, v, prio) { props.set(k, prio ? `${v} !${prio}` : String(v)); },
+          removeProperty(k) { props.delete(k); },
+          getPropertyValue(k) { return props.get(k) || ''; },
+          _props: props,
+        },
+      };
+    });
+    const node = {
+      tagName: tag.toUpperCase(),
+      textContent: '',
+      _attrs: attrs,
+      sheet: { cssRules: rules },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k); },
+      remove() {
+        const idx = headChildren.indexOf(node);
+        if (idx >= 0) headChildren.splice(idx, 1);
+      },
+    };
+    return node;
+  };
+  const head = {
+    children: headChildren,
+    appendChild(node) {
+      const idx = headChildren.indexOf(node);
+      if (idx >= 0) headChildren.splice(idx, 1);
+      headChildren.push(node);
+      // 模拟移位后重建 CSSStyleSheet（旧规则声明清空）
+      if (node.hasAttribute(LIVE_STYLE_ATTR)) {
+        node.sheet = {
+          cssRules: LIVE_SLOT_SELECTORS.map(() => {
+            const props = new Map();
+            return {
+              style: {
+                setProperty(k, v, prio) { props.set(k, prio ? `${v} !${prio}` : String(v)); },
+                removeProperty(k) { props.delete(k); },
+                getPropertyValue(k) { return props.get(k) || ''; },
+                _props: props,
+              },
+            };
+          }),
+        };
+      }
+      return node;
+    },
+    querySelector(sel) {
+      const m = sel.match(/style\[([^\]]+)\]/);
+      if (!m) return null;
+      return headChildren.find((n) => n.hasAttribute(m[1])) || null;
+    },
+  };
+  const documentElement = {
+    setAttribute(k, v) { rootAttrs.set(k, String(v)); },
+    getAttribute(k) { return rootAttrs.has(k) ? rootAttrs.get(k) : null; },
+    hasAttribute(k) { return rootAttrs.has(k); },
+    removeAttribute(k) { rootAttrs.delete(k); },
+  };
+  return {
+    head,
+    documentElement,
+    createElement: makeStyleNode,
+  };
+}
+
+// 1. 11 条静态空规则骨架 + ID 级守卫豁免终端与预览画布
+assert.equal(LIVE_SLOT_SELECTORS.length, 11);
+assert.equal(buildLiveSkeletonText().split('\n').length, 11);
+const guardCss = buildGuardStyleText('col-resize');
+assert.match(guardCss, /:not\(#__cgui_never__\):not\(#__cgui_never__\):not\(#__cgui_never__\)/);
+assert.match(guardCss, /\*::before/);
+assert.match(guardCss, /\*::after/);
+assert.match(guardCss, /:not\(\.xterm\)/);
+assert.match(guardCss, /artifacts-panel.*canvas/);
+assert.match(guardCss, /artifact-dock.*canvas/);
+
+// 2. 会话生命周期、热切皮肤置尾重放、幂等 release 与 forceReset
+{
+  const doc = createMockDoc();
+  forceResetResizeSessions(doc);
+  const liveEl = ensureResizeLiveStyle(doc);
+  assert.ok(liveEl);
+  assert.equal(doc.head.children.length, 1);
+
+  const s1 = beginResizeSession({ cursor: 'col-resize', doc });
+  assert.equal(getActiveResizeSessionCount(), 1);
+  assert.equal(doc.documentElement.getAttribute(RESIZE_ATTR), '1');
+  assert.ok(doc.head.querySelector(`style[${GUARD_STYLE_ATTR}]`));
+
+  s1.setLiveRule(RESIZE_SLOTS.SIDEBAR, 'width', '312px');
+  assert.equal(liveEl.sheet.cssRules[RESIZE_SLOTS.SIDEBAR].style.getPropertyValue('width'), '312px !important');
+
+  // 模拟拖拽中动态注入第三方皮肤样式到 head 末尾，ensureResizeStylesOnTop 置尾并重放声明
+  const skinNode = doc.createElement('style');
+  skinNode.setAttribute('data-cgui-skin-style', 'heavy-skin');
+  doc.head.appendChild(skinNode);
+  ensureResizeStylesOnTop(doc);
+
+  const order = doc.head.children.map((n) => (
+    n.hasAttribute('data-cgui-skin-style') ? 'skin'
+      : n.hasAttribute(LIVE_STYLE_ATTR) ? 'live'
+        : n.hasAttribute(GUARD_STYLE_ATTR) ? 'guard' : 'other'
+  ));
+  assert.deepEqual(order, ['skin', 'live', 'guard']);
+  assert.equal(
+    liveEl.sheet.cssRules[RESIZE_SLOTS.SIDEBAR].style.getPropertyValue('width'),
+    '312px !important',
+    '移位重建 sheet 后应同步重放活跃声明',
+  );
+
+  // 幂等 release
+  s1.release();
+  s1.release();
+  assert.equal(getActiveResizeSessionCount(), 0);
+  assert.equal(doc.documentElement.hasAttribute(RESIZE_ATTR), false);
+  assert.equal(doc.head.querySelector(`style[${GUARD_STYLE_ATTR}]`), null);
+  assert.equal(liveEl.sheet.cssRules[RESIZE_SLOTS.SIDEBAR].style.getPropertyValue('width'), '');
+
+  // forceReset
+  beginResizeSession({ cursor: 'row-resize', doc });
+  beginResizeSession({ cursor: 'col-resize', doc });
+  assert.equal(getActiveResizeSessionCount(), 2);
+  forceResetResizeSessions(doc);
+  assert.equal(getActiveResizeSessionCount(), 0);
+  assert.equal(doc.documentElement.hasAttribute(RESIZE_ATTR), false);
+}
+
+// 3. 源码审计：4 条拖拽链路 + 3 处宿主 RO 封堵 + skins.js + 5 套内置皮肤
+{
+  const app = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
+  const skins = readFileSync(join(ROOT, 'client/src/utils/skins.js'), 'utf8');
+  const handles = readFileSync(join(ROOT, 'client/src/components/ChatWidthResizeHandles.jsx'), 'utf8');
+
+  assert.match(app, /testId="sidebar-resizer"/);
+  assert.match(app, /testId="pane-split-resizer"/);
+  assert.match(skins, /ensureResizeStylesOnTop\(\)/);
+  assert.match(skins, /'data-cgui-resizing'/);
+  assert.match(handles, /hasAttribute\('data-cgui-resizing'\)/);
+  for (const skin of ['black-myth', 'ghibli-sky', 'grand-line', 'nerv-eva', 'manga-pop']) {
+    const js = readFileSync(join(ROOT, `client/src/builtin-skins/${skin}/client.js`), 'utf8');
+    assert.match(js, /data-cgui-resizing/, `${skin}/client.js 须包含拖拽期跳帧守卫`);
+  }
+}
+
+console.log('check-r325-resize-guard: all passed');

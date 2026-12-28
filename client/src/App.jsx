@@ -1,5 +1,5 @@
 import React, { startTransition, useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, useSyncExternalStore } from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { ensureWorkspaceTrusted, resendAfterWorkspaceTrust, cancelWorkspaceTrustPrompt } from './utils/workspaceTrust'; // r249a
 
 // Stable empty array reference for zustand selectors — prevents React error
@@ -133,6 +133,7 @@ import TurnScrubber from './components/TurnScrubber.jsx';
 import ChatWidthResizeHandles from './components/ChatWidthResizeHandles.jsx';
 import { STORAGE_KEY_CHAT_CONTENT_WIDTH, readChatContentWidth, applyChatContentWidth } from './utils/chatWidth.js';
 import { FONT_SCALES, applyFontScaleToDocument } from './utils/fontScale.js';
+import { beginResizeSession, RESIZE_SLOTS } from './utils/resizeGuard.js';
 import { LoadingMark } from './components/LoadingBits.jsx';
 import { LiveStatusLine } from './components/LiveStatusLine.jsx';
 import { liveStatusLabel, isLiveLineHostedByGroup, formatHookHeartbeatStatus, formatApiRetryStatus } from './utils/liveStatus.js';
@@ -1393,7 +1394,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
   const sidebarRef = useRef(null);
   const rightShellRef = useRef(null);
   const [sidebarWidth, onSidebarDrag] = useResizable({
-    initial: 248, min: 180, max: 420, axis: 'x', storageKey: 'cgui-sidebar-width', targetRef: sidebarRef,
+    initial: 248, min: 180, max: 420, axis: 'x', storageKey: 'cgui-sidebar-width', targetRef: sidebarRef, liveSlot: RESIZE_SLOTS.SIDEBAR,
   });
   const { pinned: pinnedPanels, pinPanel, unpinPanel } = usePinnedPanels();
   const runningCount = useStore((s) => s.runningSessionIds?.size || 0);
@@ -1516,6 +1517,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
     let raf = 0;
     let el = null;
     const measure = () => {
+      if (document.documentElement.hasAttribute('data-cgui-resizing')) return;
       const target = el && el.offsetWidth > 0 ? el : mainStageRef.current;
       if (!target) return;
       const appRoot = target.closest('[data-cgui-app-root]') || document.getElementById('root')?.firstElementChild || null;
@@ -1537,10 +1539,12 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
     };
     attach();
     window.addEventListener('resize', measure);
+    window.addEventListener('cgui:resize-end', measure);
     return () => {
       cancelAnimationFrame(raf);
       if (ro) ro.disconnect();
       window.removeEventListener('resize', measure);
+      window.removeEventListener('cgui:resize-end', measure);
       const s = document.documentElement.style;
       s.removeProperty('--content-left');
       s.removeProperty('--content-w');
@@ -1638,7 +1642,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                 renderFooterUpdateSlot={renderFooterUpdateSlot}
               />
             </aside>
-            <Splitter onMouseDown={onSidebarDrag} axis="x" />
+            <Splitter testId="sidebar-resizer" ariaLabel="调节左侧栏宽度" onMouseDown={onSidebarDrag} axis="x" />
           </>
         ) : (
           <SidebarCollapsedRail
@@ -1911,29 +1915,39 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     let latestWidths = startPaneWidths;
     const maxOverflowPanePx = Math.max(1200, Math.round(rowEl?.clientWidth || 1200));
     let rafId = 0;
+    let moved = false;
+    const leftSlot = RESIZE_SLOTS.PANE_BASE + leftIdx;
+    const rightSlot = RESIZE_SLOTS.PANE_BASE + rightIdx;
+    const resizeSession = beginResizeSession({ cursor: 'col-resize' });
 
-    document.documentElement.setAttribute('data-cgui-resizing', '1');
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-
-    const applyFlexGrow = (arr, widthsArr = null) => {
-      if (leftNode && rightNode && Array.isArray(arr)) {
-        if (Number.isFinite(arr[leftIdx])) leftNode.style.flexGrow = String(arr[leftIdx]);
-        if (Number.isFinite(arr[rightIdx])) rightNode.style.flexGrow = String(arr[rightIdx]);
+    const applyLiveFlexGrow = (arr, widthsArr = null) => {
+      if (Array.isArray(arr)) {
+        if (Number.isFinite(arr[leftIdx])) {
+          resizeSession.setLiveRule(leftSlot, 'flex-grow', String(arr[leftIdx]), leftNode);
+        }
+        if (Number.isFinite(arr[rightIdx])) {
+          resizeSession.setLiveRule(rightSlot, 'flex-grow', String(arr[rightIdx]), rightNode);
+        }
         if (isOverflowDrag && Array.isArray(widthsArr)) {
-          if (Number.isFinite(widthsArr[leftIdx])) leftNode.style.minWidth = `${widthsArr[leftIdx]}px`;
-          if (Number.isFinite(widthsArr[rightIdx])) rightNode.style.minWidth = `${widthsArr[rightIdx]}px`;
+          if (Number.isFinite(widthsArr[leftIdx])) {
+            resizeSession.setLiveRule(leftSlot, 'min-width', `${widthsArr[leftIdx]}px`, leftNode);
+          }
+          if (Number.isFinite(widthsArr[rightIdx])) {
+            resizeSession.setLiveRule(rightSlot, 'min-width', `${widthsArr[rightIdx]}px`, rightNode);
+          }
         }
       }
     };
 
     const flushFrame = () => {
       rafId = 0;
-      applyFlexGrow(latestWeights, latestWidths);
+      applyLiveFlexGrow(latestWeights, latestWidths);
     };
 
     const onMove = (ev) => {
       const dx = (ev.clientX - startX) / zoom;
+      if (Math.abs(dx) < 0.5) return;
+      moved = true;
       const prev = weightsRef.current;
       let next;
       if (isOverflowDrag) {
@@ -1970,7 +1984,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     };
 
     let finished = false;
-    const cleanup = (restoreDom = false) => {
+    const cleanup = () => {
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -1978,11 +1992,11 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       document.removeEventListener('pointerup', onUp);
-      window.removeEventListener('blur', onUp);
-      document.documentElement.removeAttribute('data-cgui-resizing');
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      if (restoreDom) applyFlexGrow(initialWeights, startPaneWidths);
+      document.removeEventListener('pointercancel', abortCleanup);
+      window.removeEventListener('blur', abortCleanup);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('keydown', onKeyDown, true);
+      resizeSession.release();
       if (activeSplitDragCleanupRef.current === abortCleanup) activeSplitDragCleanupRef.current = null;
       try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
     };
@@ -1990,24 +2004,48 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     const abortCleanup = () => {
       if (finished) return;
       finished = true;
-      cleanup(true);
+      cleanup();
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) abortCleanup();
+    };
+
+    const onKeyDown = (ev) => {
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      abortCleanup();
     };
 
     const onUp = () => {
       if (finished) return;
       finished = true;
-      cleanup(false);
-      applyFlexGrow(latestWeights, latestWidths);
+      if (!moved) {
+        cleanup();
+        return;
+      }
       const saved = writePaneWeightsForCount(paneCount, latestWeights);
-      weightsRef.current = saved;
-      setWeights(saved);
+      try {
+        flushSync(() => {
+          weightsRef.current = saved;
+          setWeights(saved);
+        });
+      } catch {
+        weightsRef.current = saved;
+        setWeights(saved);
+      }
+      cleanup();
     };
 
     activeSplitDragCleanupRef.current = abortCleanup;
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
     document.addEventListener('pointerup', onUp);
-    window.addEventListener('blur', onUp);
+    document.addEventListener('pointercancel', abortCleanup);
+    window.addEventListener('blur', abortCleanup);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('keydown', onKeyDown, true);
   };
 
   const handleDoubleClickSplitter = (leftIdx, rightIdx) => {
@@ -2140,6 +2178,8 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
             {/* 手柄只放在相邻可见窗格之间；拖动调整相邻两屏比例，双击仅均分该相邻两屏 */}
             {!soloPane && !isHiddenPane && nextVisiblePaneIdx !== null && (
               <SplitterCmp
+                testId="pane-split-resizer"
+                ariaLabel="调节相邻分屏比例"
                 onMouseDown={startResize(i, nextVisiblePaneIdx)}
                 onDoubleClick={() => handleDoubleClickSplitter(i, nextVisiblePaneIdx)}
                 axis="x"
@@ -17264,6 +17304,7 @@ export default function App() {
     };
 
     const syncDisplaced = () => {
+      if (html.hasAttribute('data-cgui-resizing')) return;
       const bar = document.querySelector('[data-cgui="topbar"]');
       const macChromeActive = html.getAttribute('data-cgui-mac-overlay') === '1'
         || html.getAttribute('data-cgui-mac-shell') === '1';
@@ -17300,10 +17341,12 @@ export default function App() {
     if (mo) {
       mo.observe(html, { attributes: true, attributeFilter: ['data-cgui-mac-overlay', 'data-cgui-mac-shell', 'data-cgui-skin', 'style'] });
     }
+    window.addEventListener('cgui:resize-end', schedule);
     return () => {
       if (raf1) cancelAnimationFrame(raf1);
       if (raf2) cancelAnimationFrame(raf2);
       if (mo) mo.disconnect();
+      window.removeEventListener('cgui:resize-end', schedule);
       teardownOverlayObservers();
       const bar = document.querySelector('[data-cgui="topbar"]');
       if (bar) bar.removeAttribute('data-cgui-topbar-displaced');

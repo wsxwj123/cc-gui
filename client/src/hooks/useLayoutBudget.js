@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
+import { beginResizeSession, RESIZE_SLOTS } from '../utils/resizeGuard.js';
 import {
   MIN_PANEL_WIDTH,
   MAX_PANEL_WIDTH,
@@ -214,22 +216,11 @@ export function useLayoutBudget({
     let latestW = startW;
     let moved = false;
     let rafId = 0;
-
-    document.documentElement.setAttribute('data-cgui-resizing', '1');
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
+    const resizeSession = beginResizeSession({ cursor: 'col-resize' });
 
     const flushFrame = () => {
       rafId = 0;
-      if (shellEl) {
-        shellEl.style.width = `${latestW}px`;
-      } else {
-        setRightWidth((prev) => {
-          if (prev === latestW) return prev;
-          rightWidthRef.current = latestW;
-          return latestW;
-        });
-      }
+      resizeSession.setLiveRule(RESIZE_SLOTS.RIGHT_PANEL, 'width', `${latestW}px`, shellEl);
     };
 
     const onMove = (ev) => {
@@ -242,7 +233,7 @@ export function useLayoutBudget({
     };
 
     let finished = false;
-    const cleanupListeners = (restoreDom = false) => {
+    const cleanupListeners = () => {
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -250,11 +241,11 @@ export function useLayoutBudget({
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       document.removeEventListener('pointerup', onUp);
-      window.removeEventListener('blur', onUp);
-      document.documentElement.removeAttribute('data-cgui-resizing');
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      if (restoreDom && shellEl) shellEl.style.width = `${startW}px`;
+      document.removeEventListener('pointercancel', abortCleanup);
+      window.removeEventListener('blur', abortCleanup);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('keydown', onKeyDown, true);
+      resizeSession.release();
       if (activeDragCleanupRef.current === abortCleanup) {
         activeDragCleanupRef.current = null;
       }
@@ -264,26 +255,50 @@ export function useLayoutBudget({
     const abortCleanup = () => {
       if (finished) return;
       finished = true;
-      cleanupListeners(true);
+      cleanupListeners();
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) abortCleanup();
+    };
+
+    const onKeyDown = (ev) => {
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      abortCleanup();
     };
 
     const onUp = () => {
       if (finished) return;
       finished = true;
-      cleanupListeners(false);
-      if (!moved && latestW === startW) return;
+      if (!moved && latestW === startW) {
+        cleanupListeners();
+        return;
+      }
       const commitW = Math.min(latestW, maxDragW);
-      if (shellEl) shellEl.style.width = `${commitW}px`;
       const saved = writeUnifiedRightPanelWidth(commitW);
-      rightWidthRef.current = saved;
-      setRightWidth(saved);
+      try {
+        flushSync(() => {
+          rightWidthRef.current = saved;
+          setRightWidth(saved);
+        });
+      } catch {
+        rightWidthRef.current = saved;
+        setRightWidth(saved);
+      }
+      if (shellEl) shellEl.style.width = `${commitW}px`;
+      cleanupListeners();
     };
 
     activeDragCleanupRef.current = abortCleanup;
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
     document.addEventListener('pointerup', onUp);
-    window.addEventListener('blur', onUp);
+    document.addEventListener('pointercancel', abortCleanup);
+    window.addEventListener('blur', abortCleanup);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('keydown', onKeyDown, true);
   }, [rightShellRef, stageRef]);
 
   const resetRightPanelWidth = useCallback(() => {

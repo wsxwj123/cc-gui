@@ -1,4 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { flushSync } from 'react-dom';
+import { beginResizeSession } from '../utils/resizeGuard.js';
 
 function readUiZoom() {
   try {
@@ -18,7 +20,7 @@ function readUiZoom() {
  * - 返回四元组 [size, onMouseDown, resetSize, isDragging]，向后兼容 [size, onMouseDown] 解构；
  * - 支持动态上下限、从当前实际渲染尺寸平滑起拖、零位移松手保护、单次幂等松手清理与双击复位。
  */
-export function useResizable({ initial, min, max, axis = 'x', storageKey, invert = false, targetRef = null }) {
+export function useResizable({ initial, min, max, axis = 'x', storageKey, invert = false, targetRef = null, liveSlot = null }) {
   const [size, setSize] = useState(() => {
     const effMin = Number.isFinite(min) ? min : 0;
     const effMax = Number.isFinite(max) ? Math.max(effMin, max) : effMin;
@@ -76,15 +78,14 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
     let moved = false;
     let rafId = 0;
     let finished = false;
-
     setIsDragging(true);
-    document.documentElement.setAttribute('data-cgui-resizing', '1');
-    document.body.style.cursor = axis === 'x' ? 'col-resize' : 'row-resize';
-    document.body.style.userSelect = 'none';
+    const resizeSession = beginResizeSession({ cursor: axis === 'x' ? 'col-resize' : 'row-resize' });
 
     const flushFrame = () => {
       rafId = 0;
-      if (el) {
+      if (liveSlot !== null && liveSlot !== undefined) {
+        resizeSession.setLiveRule(liveSlot, prop, `${latest}px`, el);
+      } else if (el) {
         el.style[prop] = `${latest}px`;
       } else {
         setSize(latest);
@@ -109,12 +110,15 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       document.removeEventListener('pointerup', onUp);
-      window.removeEventListener('blur', onUp);
-      document.documentElement.removeAttribute('data-cgui-resizing');
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
+      document.removeEventListener('pointercancel', abortCleanup);
+      window.removeEventListener('blur', abortCleanup);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('keydown', onKeyDown, true);
+      if (restoreDom && el && (liveSlot === null || liveSlot === undefined)) {
+        el.style[prop] = `${startSize}px`;
+      }
+      resizeSession.release();
       setIsDragging(false);
-      if (restoreDom && el) el.style[prop] = `${startSize}px`;
       if (activeCleanupRef.current === abortCleanup) activeCleanupRef.current = null;
       try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
     };
@@ -125,6 +129,17 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
       cleanup(true);
     };
 
+    const onVisibilityChange = () => {
+      if (document.hidden) abortCleanup();
+    };
+
+    const onKeyDown = (ev) => {
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      abortCleanup();
+    };
+
     const onUp = () => {
       if (finished) return;
       finished = true;
@@ -133,22 +148,32 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
         cleanup(false);
         return;
       }
-      // 先同步写回最终 DOM 尺寸，再清理并派发 cgui:resize-end，确保同步监听器读到最新布局
-      if (el) el.style[prop] = `${latest}px`;
-      cleanup(false);
-      sizeRef.current = latest;
-      setSize(latest);
+      // 先 flushSync 同步落入真实 React DOM，再写最终 DOM 与持久化，最后清 CSSOM 守卫防 1 帧回弹
+      try {
+        flushSync(() => {
+          sizeRef.current = latest;
+          setSize(latest);
+        });
+      } catch {
+        sizeRef.current = latest;
+        setSize(latest);
+      }
       if (storageKey) {
         try { localStorage.setItem(storageKey, String(latest)); } catch {}
       }
+      if (el) el.style[prop] = `${latest}px`;
+      cleanup(false);
     };
 
     activeCleanupRef.current = abortCleanup;
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
     document.addEventListener('pointerup', onUp);
-    window.addEventListener('blur', onUp);
-  }, [axis, invert, storageKey, targetRef]);
+    document.addEventListener('pointercancel', abortCleanup);
+    window.addEventListener('blur', abortCleanup);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('keydown', onKeyDown, true);
+  }, [axis, invert, liveSlot, storageKey, targetRef]);
 
   const resetSize = useCallback(() => {
     const { min: curMin, max: curMax, initial: curInitial } = boundsRef.current;
@@ -190,21 +215,33 @@ export function Splitter({
 
   const handleDown = useCallback((e) => {
     dragCleanupRef.current?.();
-    setDragging(true);
+    try { flushSync(() => setDragging(true)); } catch { setDragging(true); }
     const cleanup = () => {
       window.removeEventListener('mouseup', onUp);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
       window.removeEventListener('blur', onUp);
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('keydown', onEsc, true);
       if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
     };
     const onUp = () => {
       cleanup();
       setDragging(false);
     };
+    const onVis = () => {
+      if (document.hidden) onUp();
+    };
+    const onEsc = (ev) => {
+      if (ev.key === 'Escape') onUp();
+    };
     dragCleanupRef.current = cleanup;
     window.addEventListener('mouseup', onUp);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
     window.addEventListener('blur', onUp);
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('keydown', onEsc, true);
     onMouseDown?.(e);
   }, [onMouseDown]);
   return (
