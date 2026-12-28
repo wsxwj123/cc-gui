@@ -54,7 +54,7 @@ export function AtRefPanel({
       )}
       {!busy && tab === 'files' && files.map((f, i) => (
         <button key={f.kind === 'up' ? '..' : f.rel} onClick={() => onPick(f)}
-          className={`w-full text-left px-3 py-2 flex items-center gap-2 transition-colors ${i === index ? 'bg-accent/12' : 'hover:bg-black/5'}`}>
+          className={`w-full text-left px-3 py-2 flex items-center gap-2 transition-colors ${i === index ? 'bg-accent/12' : 'cg-hover'}`}>
           {f.kind === 'up' ? <CornerLeftUp size={12} className="text-ink-faint shrink-0" />
             : f.kind === 'dir' ? <Folder size={12} className="text-amber-600 shrink-0" />
             : <FileText size={12} className="text-accent shrink-0" />}
@@ -66,7 +66,7 @@ export function AtRefPanel({
       {!busy && tab === 'sessions' && sessions.map((s, i) => (
         <button key={s.sessionId} onClick={() => onPick(s)}
           title="将该会话内容(精简 Markdown)作为上下文引用"
-          className={`w-full text-left px-3 py-2 flex items-center gap-2 transition-colors ${i === index ? 'bg-accent/12' : 'hover:bg-black/5'}`}>
+          className={`w-full text-left px-3 py-2 flex items-center gap-2 transition-colors ${i === index ? 'bg-accent/12' : 'cg-hover'}`}>
           <MessagesSquare size={12} className="text-accent shrink-0" />
           <span className="text-[11px] font-body text-ink-soft truncate flex-1">{s.firstPrompt || s.sessionId}</span>
           <span className="text-[9px] text-ink-ghost font-mono shrink-0">{(s.lastActivity || '').slice(5, 16).replace('T', ' ')}</span>

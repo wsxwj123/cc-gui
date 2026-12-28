@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { nextDockCode } from '../utils/artifactDock.js';
 import { mergeSyncedMap, syncableKey, pushLocalOnlyKeys, createInFlightCounter, shouldMarkMigrated } from '../utils/sessionSync.js';
-import { FONT_OPTIONS, readingFontCss } from '../utils/systemFonts.js';
+import { DEFAULT_READING_FONT, FONT_OPTIONS, readingFontCss, sanitizeReadingFontId } from '../utils/systemFonts.js';
 import { resolveLoadingStyle, readLoadingSpeed, normalizeLoadingSpeed } from '../utils/loadingPrefs.js';
 import { createQueueId, firstDrainableIndex, isSteerBarrier, reclaimClaimItem, stripSteerState, queueKeyFor, isDraftQueueKey, draftQueueProjectHash, withoutBgSendFields, isDelivered, firstDeliverableIndex, firstSteerableIndex, orderQueue, placeLocal, DELIVERY_UNCONFIRMED } from '../utils/steerQueue.js';
 import { newDeliveryUuid, deliveryUuids, requestDeliver, requestSteer, requestWithdraw, requestPromote, requestStatus, withdrawResultOf, decideAfterDeliver, decideAfterSteer, decideAfterPromote, decideAfterWithdraw, decideAfterStatus, decideRecheck, RECONCILE_RETRY_MS, RECONCILE_HOLD_LIMIT, RECONCILE_MAX_WAIT_MS, QUEUE_UUIDS_MAX } from '../utils/nativeQueue.js';
@@ -498,7 +498,7 @@ async function postPermissionMode(sessionId, mode, prevMode) {
 // base 字段,改 id 会让用户已选主题与已装皮肤失配。
 export const THEME_FAMILIES = [
   { id: 'default', name: '默认',
-    light: { id: '', bg: '#FFFFFF', bg2: '#F6F6F8', fg: '#18181B', accent: '#C45A36' },
+    light: { id: '', bg: '#FAFAFB', bg2: '#F6F6F8', fg: '#18181B', accent: '#C45A36' },
     dark:  { id: '', bg: '#161619', bg2: '#1D1D21', fg: '#F4F4F6', accent: '#D96E48' } },
   // r277: 精选 9 套高质感浅/深双态配色（与默认「曜石暖陶」同源三层灰阶与高对比度校对）
   { id: 'porcelain-teal', name: '青瓷静石',
@@ -590,8 +590,8 @@ function initThemeTone() {
 // css-resolution live in utils/systemFonts.js; a stored value is either a preset
 // id or an enumerated system family name (readingFontCss resolves both).
 function initReadingFont() {
-  try { return localStorage.getItem('cgui-reading-font') || 'newsreader'; }
-  catch { return 'newsreader'; }
+  try { return sanitizeReadingFontId(localStorage.getItem('cgui-reading-font')); }
+  catch { return DEFAULT_READING_FONT; }
 }
 // Favorite fonts are per-device (each device enumerates its own families, so its
 // favorites are its own too) — plain localStorage, never in the cross-device sync.
@@ -601,7 +601,7 @@ function initFavoriteFonts() {
 }
 // Apply a reading-font value to the <html> --font-reading custom property.
 export function applyReadingFont(id) {
-  try { document.documentElement.style.setProperty('--font-reading', readingFontCss(id)); } catch {}
+  try { document.documentElement.style.setProperty('--font-reading', readingFontCss(sanitizeReadingFontId(id))); } catch {}
 }
 
 // Monotonic counter for fresh stable pane identity tokens (see paneIds).
@@ -2972,9 +2972,10 @@ export const useStore = create((set, get) => ({
   },
   // Reading font: persist + apply the --font-reading custom property.
   setReadingFont: (id) => {
-    set({ readingFont: id });
-    try { localStorage.setItem('cgui-reading-font', id); } catch {}
-    applyReadingFont(id);
+    const next = sanitizeReadingFontId(id);
+    set({ readingFont: next });
+    try { localStorage.setItem('cgui-reading-font', next); } catch {}
+    applyReadingFont(next);
   },
   // Toggle a font as favorite (bubbles to the top of the picker). Per-device.
   toggleFavoriteFont: (key) => {

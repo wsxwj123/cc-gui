@@ -12,10 +12,10 @@ const SOURCE_LABELS = {
 };
 
 const CONNECTIVITY_BADGE = {
-  ok: ['正常', 'bg-emerald-50 text-emerald-700 border-emerald-200'],
-  http_error: ['HTTP 异常应答', 'bg-amber-50 text-amber-800 border-amber-300'],
-  timeout: ['超时', 'bg-amber-50 text-amber-800 border-amber-300'],
-  unreachable: ['不可达', 'bg-red-50 text-red-700 border-red-200'],
+  ok: ['正常', 'cg-tone-ok'],
+  http_error: ['HTTP 异常应答', 'cg-tone-warn'],
+  timeout: ['超时', 'cg-tone-warn'],
+  unreachable: ['不可达', 'cg-tone-err'],
   not_tested: ['未测试', 'bg-canvas-warm text-ink-muted border-canvas-deep'],
   unknown: ['未知状态', 'bg-canvas-warm text-ink-muted border-canvas-deep'],
 };
@@ -41,8 +41,8 @@ function BrokenGroup({ title, items }) {
             <div className="flex items-center gap-1.5 flex-wrap">
               <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono border ${
                 item.severity === 'error'
-                  ? 'bg-red-50 text-red-700 border-red-200'
-                  : 'bg-amber-50 text-amber-800 border-amber-200'
+                  ? 'cg-tone-err'
+                  : 'cg-tone-warn'
               }`}>
                 {item.severity === 'error' ? '错误' : '警告'}
               </span>
@@ -195,10 +195,10 @@ export default function DiagnosticsSection() {
           {cfg && (
             <span className={`px-1.5 py-0.5 rounded text-[10px] border font-body ${
               cfg.status === 'error'
-                ? 'bg-red-50 text-red-700 border-red-200'
+                ? 'cg-tone-err'
                 : cfg.status === 'warning'
-                  ? 'bg-amber-50 text-amber-800 border-amber-200'
-                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  ? 'cg-tone-warn'
+                  : 'cg-tone-ok'
             }`}>
               {cfg.status === 'error' ? '存在错误' : cfg.status === 'warning' ? '存在提醒' : '正常'}
             </span>
@@ -225,12 +225,12 @@ export default function DiagnosticsSection() {
                 key={`${issue.source}-${issue.code}-${idx}`}
                 className={`rounded-md p-2.5 border space-y-1.5 ${
                   issue.severity === 'error'
-                    ? 'bg-red-50/70 border-red-200'
-                    : 'bg-amber-50/70 border-amber-200'
+                    ? 'bg-[var(--cg-err-bg)] border-[var(--cg-err-border)]'
+                    : 'bg-[var(--cg-warn-bg)] border-[var(--cg-warn-border)]'
                 }`}
               >
                 <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
-                  <AlertTriangle size={12} className={issue.severity === 'error' ? 'text-red-700' : 'text-amber-700'} />
+                  <AlertTriangle size={12} className={issue.severity === 'error' ? 'text-[var(--cg-err-ink)]' : 'text-[var(--cg-warn-ink)]'} />
                   <span className="font-medium text-ink font-body">{SOURCE_LABELS[issue.source] || issue.source}</span>
                   <span className="font-mono text-[10px] text-ink-faint">{issue.code}</span>
                 </div>
@@ -307,8 +307,8 @@ export default function DiagnosticsSection() {
         </div>
 
         {doctorError && (
-          <div className="rounded-md border border-red-200 bg-red-50/70 p-2.5 space-y-1 text-[11.5px]">
-            <div className="flex items-center gap-1.5 text-red-700 font-medium font-body">
+          <div className="rounded-md border cg-tone-err p-2.5 space-y-1 text-[11.5px]">
+            <div className="flex items-center gap-1.5 font-medium font-body">
               <AlertCircle size={13} className="shrink-0" />
               <span>{doctorError.message}</span>
             </div>
@@ -331,7 +331,7 @@ export default function DiagnosticsSection() {
                 <div className="text-[11px] font-mono text-ink-muted break-all">{conn.summary}</div>
               )}
               {conn?.status === 'http_error' && (
-                <div className="text-[11px] text-amber-800 bg-amber-50/80 border border-amber-200 rounded px-2 py-1 font-body">
+                <div className="text-[11px] cg-tone-warn border rounded px-2 py-1 font-body">
                   端点已应答，探测不携带 API Key（返回 HTTP {conn.httpStatus} 通常说明网络可达但未带认证头）。
                 </div>
               )}
@@ -352,8 +352,8 @@ export default function DiagnosticsSection() {
             )}
 
             {doctorData.invalidSettings?.length > 0 && (
-              <div className="rounded-md border border-red-200 bg-red-50/60 p-2 space-y-1">
-                <div className="text-[11px] font-medium text-red-700 font-body">无效设置（Invalid Settings）</div>
+              <div className="rounded-md border border-[var(--cg-err-border)] bg-[var(--cg-err-bg)] p-2 space-y-1">
+                <div className="text-[11px] font-medium text-[var(--cg-err-ink)] font-body">无效设置（Invalid Settings）</div>
                 {doctorData.invalidSettings.map((line, i) => (
                   <div key={i} className="text-[11px] font-mono text-ink break-all">{line}</div>
                 ))}
@@ -361,8 +361,8 @@ export default function DiagnosticsSection() {
             )}
 
             {doctorData.ruleWarnings?.length > 0 && (
-              <div className="rounded-md border border-amber-200 bg-amber-50/60 p-2 space-y-1">
-                <div className="text-[11px] font-medium text-amber-800 font-body">规则警告（Rule Warnings）</div>
+              <div className="rounded-md border border-[var(--cg-warn-border)] bg-[var(--cg-warn-bg)] p-2 space-y-1">
+                <div className="text-[11px] font-medium text-[var(--cg-warn-ink)] font-body">规则警告（Rule Warnings）</div>
                 {doctorData.ruleWarnings.map((line, i) => (
                   <div key={i} className="text-[11px] font-mono text-ink break-all">{line}</div>
                 ))}
@@ -370,8 +370,8 @@ export default function DiagnosticsSection() {
             )}
 
             {doctorData.warnings?.length > 0 && (
-              <div className="rounded-md border border-amber-200 bg-amber-50/60 p-2 space-y-1">
-                <div className="text-[11px] font-medium text-amber-800 font-body">系统警告（Warnings）</div>
+              <div className="rounded-md border border-[var(--cg-warn-border)] bg-[var(--cg-warn-bg)] p-2 space-y-1">
+                <div className="text-[11px] font-medium text-[var(--cg-warn-ink)] font-body">系统警告（Warnings）</div>
                 {doctorData.warnings.map((line, i) => (
                   <div key={i} className="text-[11px] font-mono text-ink break-all">{line}</div>
                 ))}

@@ -321,7 +321,7 @@ export function AgentsPanel() {
           列出命令行在当前工作区加载的子代理及来源。个人子代理保存在 <code className="text-ink-muted">~/.claude/agents</code>,可在此编辑、删除;其他来源只能查看。对话过程中 Claude 会按需调用这些 agent 执行子任务。
         </p>
         {agentsNotice && (
-          <div role="status" className="mt-1.5 px-2 py-1 rounded bg-amber-500/10 text-[10px] text-amber-700 font-body leading-snug break-words">
+          <div role="status" className="mt-1.5 px-2 py-1 rounded bg-amber-500/10 text-[10px] text-[var(--cg-warn-ink)] font-body leading-snug break-words">
             {agentsNotice}
           </div>
         )}
@@ -411,16 +411,16 @@ export function AgentsPanel() {
                 </div>
                 <div className="mt-0.5 flex flex-wrap gap-1 text-[9.5px] leading-tight">
                   <span className="px-1 py-px rounded bg-canvas-deep text-ink-faint">{agentSourceLabel(a)}</span>
-                  {a.loaded === false && <span className="px-1 py-px rounded bg-amber-500/15 text-amber-700">命令行未加载</span>}
-                  {a.shadowedBy === 'project' && <span className="px-1 py-px rounded bg-amber-500/15 text-amber-700">已被工作区同名子代理覆盖</span>}
+                  {a.loaded === false && <span className="px-1 py-px rounded bg-amber-500/15 text-[var(--cg-warn-ink)]">命令行未加载</span>}
+                  {a.shadowedBy === 'project' && <span className="px-1 py-px rounded bg-amber-500/15 text-[var(--cg-warn-ink)]">已被工作区同名子代理覆盖</span>}
                 </div>
               </button>
               {!ms.selMode && a.editable && (
                 <div className="absolute right-1 top-1 flex opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                   <button onClick={() => open(key)} title="编辑该子代理"
-                    className="p-1 rounded text-ink-faint hover:text-accent hover:bg-black/5"><Pencil size={11} /></button>
+                    className="p-1 rounded text-ink-faint hover:text-accent cg-hover"><Pencil size={11} /></button>
                   <button onClick={() => del(a)} title="删除该子代理"
-                    className="p-1 rounded text-ink-faint hover:text-red-500 hover:bg-black/5"><Trash2 size={11} /></button>
+                    className="p-1 rounded text-ink-faint hover:text-red-500 cg-hover"><Trash2 size={11} /></button>
                 </div>
               )}
             </div>
@@ -439,14 +439,14 @@ export function AgentsPanel() {
                 </button>
               </div>
               {conflict && (
-                <div className="px-3 py-2 border-b border-amber-500/30 bg-amber-500/10 text-[10px] text-amber-700 font-body leading-snug shrink-0 space-y-1">
+                <div className="px-3 py-2 border-b border-amber-500/30 bg-amber-500/10 text-[10px] text-[var(--cg-warn-ink)] font-body leading-snug shrink-0 space-y-1">
                   <p>保存已中止:文件在编辑期间被修改(可能是 MCP 自动同步改写了 tools 字段),请查看差异后重试。</p>
                   <div className="flex gap-2">
                     <button onClick={() => { setContent(conflict.content); setFileMtime(conflict.mtimeMs); setConflict(null); }}
-                      className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 hover:bg-amber-500/20"
+                      className="px-1.5 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)]"
                       title="用磁盘上的最新内容替换编辑区(丢弃本次未保存的修改)">加载最新</button>
                     <button onClick={() => save(true)}
-                      className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 hover:bg-amber-500/20"
+                      className="px-1.5 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)]"
                       title="用编辑区内容覆盖磁盘文件(丢弃外部改动,含 MCP 同步结果)">强制覆盖</button>
                   </div>
                 </div>
@@ -475,7 +475,7 @@ export function AgentsPanel() {
                 </div>
               )}
               {unknownTools.length > 0 && (
-                <div className="px-3 py-1.5 border-b border-canvas-deep bg-amber-500/10 text-[10px] text-amber-700 font-body leading-snug shrink-0">
+                <div className="px-3 py-1.5 border-b border-canvas-deep bg-amber-500/10 text-[10px] text-[var(--cg-warn-ink)] font-body leading-snug shrink-0">
                   以下工具名不在当前 CLI 内置工具集,保存后会被 CLI 静默忽略:<code className="font-mono">{unknownTools.join('、')}</code>。
                   {unknownTools.filter((t) => STALE_TOOL_HINTS[t]).map((t) => `${t} ${STALE_TOOL_HINTS[t]};`).join('')}
                   若为 MCP 工具需写完整前缀 <code className="font-mono">mcp__服务器名__工具名</code>。

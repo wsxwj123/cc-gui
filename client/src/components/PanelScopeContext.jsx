@@ -375,7 +375,7 @@ export function RightPanelHeader({
             className={`w-7 h-7 rounded-md inline-flex items-center justify-center shrink-0 transition-colors disabled:opacity-40 ${
               isLocked
                 ? 'bg-accent-subtle text-accent hover:bg-accent/15'
-                : 'text-ink-muted hover:text-ink hover:bg-black/5'
+                : 'text-ink-muted hover:text-ink cg-hover'
             }`}
           >
             {isLocked ? <Lock size={13} /> : <Unlock size={13} />}
@@ -393,7 +393,7 @@ export function RightPanelHeader({
             className={`w-7 h-7 rounded-md inline-flex items-center justify-center shrink-0 transition-colors ${
               isExpanded
                 ? 'bg-accent-subtle text-accent hover:bg-accent/15'
-                : 'text-ink-muted hover:text-ink hover:bg-black/5'
+                : 'text-ink-muted hover:text-ink cg-hover'
             }`}
           >
             {isExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
@@ -406,7 +406,7 @@ export function RightPanelHeader({
           onClick={onClose}
           title="收起面板"
           aria-label="收起面板"
-          className="w-7 h-7 rounded-md inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink hover:bg-black/5 transition-colors"
+          className="w-7 h-7 rounded-md inline-flex items-center justify-center shrink-0 text-ink-muted hover:text-ink cg-hover transition-colors"
         >
           <X size={14} />
         </button>

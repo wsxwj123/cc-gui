@@ -36,10 +36,10 @@ function NpmUpgradeHint({ info }) {
   };
   if (info.npmUpgradeCommand) {
     return (
-      <div className="text-[11px] text-amber-800 bg-amber-100/60 border border-amber-300 rounded p-2 space-y-1.5">
+      <div className="text-[11px] cg-tone-warn border rounded p-2 space-y-1.5">
         <div>你是用 npm 安装的，升级请执行：</div>
         <div className="flex items-center gap-1.5">
-          <code className="font-mono text-[10.5px] bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 flex-1 min-w-0 truncate select-all">
+          <code className="font-mono text-[10.5px] bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] rounded px-1.5 py-0.5 flex-1 min-w-0 truncate select-all">
             {info.npmUpgradeCommand}
           </code>
           <button
@@ -59,7 +59,7 @@ function NpmUpgradeHint({ info }) {
     );
   }
   return (
-    <div className="text-[11px] text-amber-800 bg-amber-100/60 border border-amber-300 rounded p-2 space-y-1">
+    <div className="text-[11px] cg-tone-warn border rounded p-2 space-y-1">
       <div>
         {info.npmChannelUnknown
           ? '暂时查询不到 npm 通道的最新版本（可能是 registry 不可达）。'
@@ -220,7 +220,7 @@ export function SidebarUpdateControl({
       ? 'bg-success/10 border-success/30 text-success hover:bg-success/15'
       : summary.tone === 'accent'
         ? 'bg-accent-subtle border-accent/25 text-accent hover:bg-accent/15'
-        : 'text-ink-muted hover:text-ink hover:bg-black/5';
+        : 'text-ink-muted hover:text-ink cg-hover';
 
   const btnTitle = summary.kind === 'both-updating'
     ? 'CC-GUI 与 Claude Code CLI 正在并行更新 — 点击查看进度'
@@ -279,7 +279,7 @@ export function SidebarUpdateControl({
           aria-label={summary.label}
           aria-expanded={open}
           aria-haspopup="dialog"
-          className={`w-7 h-7 rounded-md border border-transparent transition-colors inline-flex items-center justify-center shrink-0 tabular-nums select-none ${toneClass}`}
+          className={`w-7 h-7 rounded-md border border-transparent transition-colors inline-flex items-center justify-center shrink-0 tabular-nums select-text ${toneClass}`}
         >
           {summary.compactLabel ? (
             <span className="text-[9.5px] font-mono leading-none">{summary.compactLabel}</span>
@@ -299,7 +299,7 @@ export function SidebarUpdateControl({
           aria-label={summary.label}
           aria-expanded={open}
           aria-haspopup="dialog"
-          className={`cgui-stable-btn h-7 px-2 rounded-md transition-colors text-[11px] font-body shrink-0 select-none ${toneClass}`}
+          className={`cgui-stable-btn h-7 px-2 rounded-md transition-colors text-[11px] font-body shrink-0 select-text ${toneClass}`}
         >
           {reserveSlots.map((slot) => (
             <span key={slot} className="cgui-stable-slot" aria-hidden="true">
@@ -332,7 +332,7 @@ export function SidebarUpdateControl({
             aria-label="收起"
             title="收起（后台更新继续运行）"
             onClick={() => setOpen(false)}
-            className="w-7 h-7 rounded-md inline-flex items-center justify-center hover:bg-black/5 text-ink-muted hover:text-ink transition-colors"
+            className="w-7 h-7 rounded-md inline-flex items-center justify-center cg-hover text-ink-muted hover:text-ink transition-colors"
           >
             <X size={13} />
           </button>
@@ -357,7 +357,7 @@ export function SidebarUpdateControl({
                   onClick={() => checkGuiUpdate()}
                   disabled={guiCheckStatus === 'checking' || guiAu.status === 'checking' || guiAu.status === 'downloading' || guiDl.status === 'downloading'}
                   title="检查 CC-GUI 桌面端更新"
-                  className="px-1.5 py-0.5 rounded text-[10.5px] text-ink-muted hover:text-ink hover:bg-black/5 disabled:opacity-50 inline-flex items-center gap-1 transition-colors"
+                  className="px-1.5 py-0.5 rounded text-[10.5px] text-ink-muted hover:text-ink cg-hover disabled:opacity-50 inline-flex items-center gap-1 transition-colors"
                 >
                   <RefreshCw size={10} className={guiCheckStatus === 'checking' ? 'animate-spin' : ''} />
                   检查更新
@@ -366,7 +366,7 @@ export function SidebarUpdateControl({
             </div>
 
             {isLocalBuild ? (
-              <div className="text-[11.5px] text-amber-800 bg-amber-50 border border-amber-200 rounded p-2 space-y-1">
+              <div className="text-[11.5px] cg-tone-warn border rounded p-2 space-y-1">
                 <div>当前是本机构建（含本地签名），请使用本地重建脚本升级，不提供公开包下载。</div>
                 {guiInfo?.htmlUrl && (
                   <button
@@ -384,12 +384,12 @@ export function SidebarUpdateControl({
 
                 {guiAu.status === 'ready' ? (
                   <div className="space-y-2">
-                    <div className="text-[11.5px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded p-1.5">
+                    <div className="text-[11.5px] cg-tone-ok border rounded p-1.5">
                       ✓ 更新已下载并安装完成，重启应用即可生效。
                     </div>
 
                     {activeSessionStats.total > 0 ? (
-                      <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded p-2 space-y-1.5">
+                      <div className="text-[11px] cg-tone-warn border rounded p-2 space-y-1.5">
                         <div data-testid="restart-active-sessions-warn">
                           当前有 {activeSessionStats.total} 个活跃会话（{activeHintParts.join('，')}），立即重启将中断这些会话。
                         </div>
@@ -515,10 +515,10 @@ export function SidebarUpdateControl({
 
                     {canAutoUpdate && guiAu.status === 'downloading' && (
                       <div className="space-y-1">
-                        <div className="h-1.5 w-full rounded-full bg-amber-200 overflow-hidden">
-                          <div className="h-full bg-amber-600 transition-all duration-150" style={{ width: `${guiAu.percent || 0}%` }} />
+                        <div className="h-1.5 w-full rounded-full bg-[var(--cg-hover-strong)] overflow-hidden">
+                          <div className="h-full bg-[var(--color-warning)] transition-all duration-150" style={{ width: `${guiAu.percent || 0}%` }} />
                         </div>
-                        <div className="text-[10.5px] text-amber-700 font-mono tabular-nums">
+                        <div className="text-[10.5px] text-[var(--cg-warn-ink)] font-mono tabular-nums">
                           {guiAu.total > 0
                             ? `${guiAu.percent || 0}% · ${Math.round((guiAu.received || 0) / 1048576)}/${Math.round((guiAu.total || 0) / 1048576)}MB`
                             : '下载中…'}
@@ -527,14 +527,14 @@ export function SidebarUpdateControl({
                     )}
 
                     {guiAu.status === 'fallback' && (
-                      <div className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded p-1.5 space-y-1">
+                      <div className="text-[11px] cg-tone-warn border rounded p-1.5 space-y-1">
                         <div>自动更新通道异常，已回落手动下载{guiAu.message ? `：${guiAu.message}` : ''}</div>
                         {asset && (
                           <button
                             type="button"
                             onClick={() => startGuiDownload(asset)}
                             disabled={guiDl.status === 'downloading'}
-                            className="text-[11px] text-amber-800 underline disabled:opacity-50"
+                            className="text-[11px] underline disabled:opacity-50"
                           >
                             重试手动下载
                           </button>
@@ -544,10 +544,10 @@ export function SidebarUpdateControl({
 
                     {guiDl.status === 'downloading' && (
                       <div className="space-y-1">
-                        <div className="h-1.5 w-full rounded-full bg-amber-200 overflow-hidden">
-                          <div className="h-full bg-amber-600 transition-all duration-150" style={{ width: `${guiDl.percent || 0}%` }} />
+                        <div className="h-1.5 w-full rounded-full bg-[var(--cg-hover-strong)] overflow-hidden">
+                          <div className="h-full bg-[var(--color-warning)] transition-all duration-150" style={{ width: `${guiDl.percent || 0}%` }} />
                         </div>
-                        <div className="text-[10.5px] text-amber-700 font-mono tabular-nums">
+                        <div className="text-[10.5px] text-[var(--cg-warn-ink)] font-mono tabular-nums">
                           {guiDl.total > 0
                             ? `${guiDl.percent || 0}% · ${Math.round((guiDl.received || 0) / 1048576)}/${Math.round((guiDl.total || 0) / 1048576)}MB`
                             : '下载中…'}
@@ -556,7 +556,7 @@ export function SidebarUpdateControl({
                     )}
 
                     {guiDl.status === 'done' && (
-                      <div className="text-[11.5px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded p-1.5 space-y-1">
+                      <div className="text-[11.5px] cg-tone-ok border rounded p-1.5 space-y-1">
                         <div>✓ 已下载并打开安装包</div>
                         {guiDl.path && <div className="text-[10.5px] break-all font-mono">{guiDl.path}</div>}
                         <div className="text-[10.5px] text-ink-muted">
@@ -585,7 +585,7 @@ export function SidebarUpdateControl({
                     )}
 
                     {!canAutoUpdate && !asset && guiHasUpdate && (
-                      <div className="text-[11px] text-amber-700">
+                      <div className="text-[11px] text-[var(--cg-warn-ink)]">
                         没找到当前平台的安装包，请点上方链接手动下载。
                       </div>
                     )}
@@ -617,7 +617,7 @@ export function SidebarUpdateControl({
                   onClick={() => checkCcUpdate()}
                   disabled={ccCheckStatus === 'checking' || ccRunning}
                   title="检查 Claude Code CLI 更新"
-                  className="px-1.5 py-0.5 rounded text-[10.5px] text-ink-muted hover:text-ink hover:bg-black/5 disabled:opacity-50 inline-flex items-center gap-1 transition-colors"
+                  className="px-1.5 py-0.5 rounded text-[10.5px] text-ink-muted hover:text-ink cg-hover disabled:opacity-50 inline-flex items-center gap-1 transition-colors"
                 >
                   <RefreshCw size={10} className={ccCheckStatus === 'checking' ? 'animate-spin' : ''} />
                   检查更新
@@ -643,7 +643,7 @@ export function SidebarUpdateControl({
                   type="button"
                   onClick={startCcUpdateTerminal}
                   disabled={ccBusy || ccRunning}
-                  className="text-[11px] text-amber-800/80 hover:text-amber-900 underline disabled:opacity-50"
+                  className="text-[11px] text-[var(--cg-warn-ink)] opacity-85 hover:opacity-100 underline disabled:opacity-50"
                 >
                   改用终端
                 </button>
@@ -671,7 +671,7 @@ export function SidebarUpdateControl({
 
             {ccResult && (
               ccResult.ok ? (
-                <div className="text-[11.5px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded p-1.5">
+                <div className="text-[11.5px] cg-tone-ok border rounded p-1.5">
                   {ccResult.done
                     ? '✓ Claude Code 更新完成。'
                     : `✓ 已在终端启动 ${ccResult.command || '更新命令'}。`}

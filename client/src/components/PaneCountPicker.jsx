@@ -32,7 +32,7 @@ export function PaneCountPicker() {
         className={`h-7 px-2 py-1 rounded-md transition-colors flex items-center gap-1 text-[11px] font-body ${
           paneCount > 1
             ? 'bg-accent-subtle text-accent font-medium'
-            : 'text-ink-muted hover:text-ink hover:bg-black/5'
+            : 'text-ink-muted hover:text-ink cg-hover'
         }`}
       >
         <Columns2 size={13} className="shrink-0" />

@@ -90,8 +90,8 @@ export function AutoDenialCircuitOpenNotice({ notice }) {
       data-reason={notice?.reason || ''}
       className="max-w-[var(--content-max)] mx-auto px-4 py-2"
     >
-      <div className="rounded-lg border border-amber-300/80 bg-amber-50/90 px-3 py-2 flex items-start gap-2 text-[12px] font-body leading-snug text-amber-900">
-        <ShieldAlert size={14} className="shrink-0 mt-0.5 text-amber-700" />
+      <div className="rounded-lg border cg-tone-warn px-3 py-2 flex items-start gap-2 text-[12px] font-body leading-snug">
+        <ShieldAlert size={14} className="shrink-0 mt-0.5" />
         <div className="min-w-0">
           <span className="font-medium">自动续跑已暂停{tool}：</span>
           <span>{notice?.message || '自动续跑已触发防死循环熔断保护，请手动发送消息继续。'}</span>

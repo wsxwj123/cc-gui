@@ -15,8 +15,8 @@ export class ErrorBoundary extends React.Component {
     const { error } = this.state;
     if (!error) return this.props.children;
     return (
-      <div className="m-3 p-4 rounded-lg border border-amber-300 bg-amber-50 text-[12px] font-body text-ink space-y-2">
-        <div className="font-medium">{(this.props.label || '此区域')}渲染出错,其余功能不受影响。</div>
+      <div className="m-3 p-4 rounded-lg border cg-tone-warn text-[12px] font-body space-y-2">
+        <div className="font-medium text-ink">{(this.props.label || '此区域')}渲染出错,其余功能不受影响。</div>
         <div className="text-ink-muted break-all">{String(error?.message || error)}</div>
         <button
           onClick={() => this.setState({ error: null })}

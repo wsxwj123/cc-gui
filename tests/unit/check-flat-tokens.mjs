@@ -43,7 +43,7 @@ const css = readFileSync(new URL('../../client/src/index.css', import.meta.url),
   assert.match(css, /\.glass-thin \{[^}]*box-shadow: var\(--shadow-bevel\)/s, 't2: thin 走 shadow-bevel');
   assert.match(css, /\.glass-bar \{[^}]*backdrop-filter: var\(--backdrop-glass\)/s, 't2: bar 磨砂走 token');
   assert.match(css, /\.glass-capsule \{[^}]*box-shadow: var\(--shadow-capsule\)/s, 't2: capsule 走 token');
-  assert.match(css, /\.glass-popover \{[^}]*background: var\(--color-canvas\)/s, 't2: 红线——popover 恒画布纯色不透底');
+  assert.match(css, /\.glass-popover \{[^}]*background: var\(--cgui-surface-elevated, var\(--color-canvas\)\)/s, 't2: 红线——popover 恒纯色不透底(默认浅色抬升面 #FFFFFF)');
   assert.match(css, /\.glass-popover \{[^}]*box-shadow: var\(--shadow-popover\)/s, 't2: popover 阴影走 token');
   // 五类玻璃面的 background 全部带 underlay 混合臂
   assert.equal((css.match(/var\(--surface-alpha\), var\(--glass-underlay\)\)/g) || []).length >= 5 ? true : false, true,

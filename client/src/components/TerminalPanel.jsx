@@ -454,7 +454,7 @@ export function TerminalPanel() {
             终端 {i + 1}{t.exited ? '(退)' : ''}
             <button
               onClick={(e) => { e.stopPropagation(); closeTab(t.id); }}
-              className="p-0.5 rounded hover:bg-black/10 text-ink-faint hover:text-ink"
+              className="p-0.5 rounded cg-hover-strong text-ink-faint hover:text-ink"
               title="关闭此标签(结束对应进程)"
             >
               <X size={10} />

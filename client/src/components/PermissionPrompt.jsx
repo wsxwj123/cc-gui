@@ -25,11 +25,11 @@ const PLAN_WRITE_CLASS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit'])
 function toolBadgeClass(name) {
   if (!name) return 'bg-canvas-deep text-ink-muted';
   const m = name.toLowerCase();
-  if (m === 'bash') return 'bg-amber-100 text-amber-800';
-  if (m === 'write') return 'bg-rose-100 text-rose-800';
-  if (m === 'edit' || m === 'notebookedit') return 'bg-blue-100 text-blue-800';
-  if (m === 'read') return 'bg-emerald-100 text-emerald-800';
-  if (m.startsWith('webfetch') || m.startsWith('websearch')) return 'bg-violet-100 text-violet-800';
+  if (m === 'bash') return 'cg-tone-warn';
+  if (m === 'write') return 'cg-tone-err';
+  if (m === 'edit' || m === 'notebookedit') return 'cg-tone-info';
+  if (m === 'read') return 'cg-tone-ok';
+  if (m.startsWith('webfetch') || m.startsWith('websearch')) return 'cg-tone-violet';
   return 'bg-canvas-deep text-ink-muted';
 }
 
@@ -232,8 +232,8 @@ function PlanReviewCard({ req, onResolve, onApprove, processing, position, hydra
     // 主题下 text-ink 是浅色,压在固定浅底上不可读;半透明染色叠在主题 canvas 上明暗都成立。
     <div data-cgui="permission-card" onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
       <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-blue-500/10">
-        <div className="w-6 h-6 rounded-md bg-blue-100 flex items-center justify-center shrink-0">
-          <ClipboardList size={13} className="text-blue-700" />
+        <div className="w-6 h-6 rounded-md cg-tone-info flex items-center justify-center shrink-0">
+          <ClipboardList size={13} />
         </div>
         <div className="text-[13px] font-medium text-ink flex-1">
           Claude 完成了计划，请审查
@@ -423,8 +423,8 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
   return (
     <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
       <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-violet-500/10">
-        <div className="w-6 h-6 rounded-md bg-violet-100 flex items-center justify-center shrink-0">
-          <AlertCircle size={13} className="text-violet-700" />
+        <div className="w-6 h-6 rounded-md cg-tone-violet flex items-center justify-center shrink-0">
+          <AlertCircle size={13} />
         </div>
         <div className="text-[13px] font-medium text-ink flex-1">Claude 需要你的选择</div>
         <CardHeadTail collapsed={collapsed} onToggle={() => setCollapsed((v) => !v)} summary={summary}>
@@ -554,8 +554,8 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
   return (
     <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
       <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-rose-500/10">
-        <div className="w-6 h-6 rounded-md bg-rose-100 flex items-center justify-center shrink-0">
-          <ShieldAlert size={13} className="text-rose-700" />
+        <div className="w-6 h-6 rounded-md cg-tone-err flex items-center justify-center shrink-0">
+          <ShieldAlert size={13} />
         </div>
         <div className="text-[13px] font-medium text-ink flex items-center gap-1 flex-1 min-w-0">
           <span className="shrink-0">Claude 想访问工作目录之外的路径</span>
@@ -665,8 +665,8 @@ function ElicitCard({ req, onSubmit, onDecline, processing, position, hydrate, t
   return (
     <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
       <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-cyan-500/10">
-        <div className="w-6 h-6 rounded-md bg-cyan-100 flex items-center justify-center shrink-0">
-          <FormInput size={13} className="text-cyan-700" />
+        <div className="w-6 h-6 rounded-md cg-tone-info flex items-center justify-center shrink-0">
+          <FormInput size={13} />
         </div>
         <div className="text-[13px] font-medium text-ink flex-1 min-w-0 truncate">
           {req.title || `${req.displayName || req.serverName} 需要你填写信息`}
@@ -782,13 +782,13 @@ function RefusalDialogCard({ req, onChoose, onCancel, processing, position, hydr
   return (
     <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
       <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-orange-500/10">
-        <div className="w-6 h-6 rounded-md bg-orange-100 flex items-center justify-center shrink-0">
-          <MessageSquareWarning size={13} className="text-orange-700" />
+        <div className="w-6 h-6 rounded-md cg-tone-warn flex items-center justify-center shrink-0">
+          <MessageSquareWarning size={13} />
         </div>
         <div className="text-[13px] font-medium text-ink flex-1 min-w-0">
           Claude 拒答了这次请求
           {p.apiRefusalCategory && (
-            <span className="ml-1.5 px-1.5 py-0.5 rounded bg-orange-100 text-orange-700 text-[10px] font-mono">
+            <span className="ml-1.5 px-1.5 py-0.5 rounded cg-tone-warn text-[10px] font-mono">
               {String(p.apiRefusalCategory)}
             </span>
           )}
@@ -901,8 +901,8 @@ function AutoModeCard({ req, onResolve, onResolveAutoDenial, processing, errorMs
       className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative"
     >
       <div className={`px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep ${isAutoDenial ? 'bg-rose-500/10' : 'bg-amber-500/10'}`}>
-        <div className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${isAutoDenial ? 'bg-rose-100' : 'bg-amber-100'}`}>
-          <ShieldAlert size={13} className={isAutoDenial ? 'text-rose-700' : 'text-amber-700'} />
+        <div className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${isAutoDenial ? 'cg-tone-err' : 'cg-tone-warn'}`}>
+          <ShieldAlert size={13} />
         </div>
         <div className="text-[13px] font-medium text-ink flex items-center gap-1.5 flex-1 min-w-0">
           <span className="shrink-0">{isAutoDenial ? '自动模式已拦截' : '自动模式未检查 · 需人工确认'}</span>
@@ -930,12 +930,12 @@ function AutoModeCard({ req, onResolve, onResolveAutoDenial, processing, errorMs
         </div>
       )}
       {noAlways && (
-        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[11px] text-amber-800 bg-amber-50/70 border-t border-canvas-deep">
+        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[11px] bg-[var(--cg-warn-bg)] text-[var(--cg-warn-ink)] border-t border-canvas-deep">
           {noAlwaysReason}
         </div>
       )}
       {errorMsg && (
-        <div data-testid="auto-mode-card-error" className="px-4 py-1.5 text-[11px] text-rose-700 bg-rose-50 border-t border-rose-200">
+        <div data-testid="auto-mode-card-error" className="px-4 py-1.5 text-[11px] cg-tone-err border-t">
           {errorMsg}
         </div>
       )}
@@ -1039,14 +1039,14 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
   return (
     <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
       <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-amber-500/10">
-        <div className="w-6 h-6 rounded-md bg-amber-100 flex items-center justify-center shrink-0">
-          <AlertCircle size={13} className="text-amber-700" />
+        <div className="w-6 h-6 rounded-md cg-tone-warn flex items-center justify-center shrink-0">
+          <AlertCircle size={13} />
         </div>
         <div className="text-[13px] font-medium text-ink flex items-center gap-1 flex-1 min-w-0">
           {/* 后台代理的请求会显示在当前窗格(它的会话没开在任何窗格),必须标明来源:
               否则用户会以为是当前会话要做这件事,在错误的上下文里批准。 */}
           {req.bgAgent && (
-            <span className="shrink-0 px-1.5 py-0.5 rounded bg-violet-100 text-violet-700 text-[10px] font-body"
+            <span className="shrink-0 px-1.5 py-0.5 rounded cg-tone-violet text-[10px] font-body"
               title="该请求来自后台代理（claude --bg），不是当前会话">后台代理</span>
           )}
           <span className="shrink-0">Claude 想使用</span>
@@ -1086,7 +1086,7 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
         </div>
       )}
       {noAlways && req.noAlwaysReason && (
-        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[11px] text-amber-800 bg-amber-50/70 border-t border-canvas-deep">
+        <div data-testid="no-always-reason" className="px-4 py-1.5 text-[11px] bg-[var(--cg-warn-bg)] text-[var(--cg-warn-ink)] border-t border-canvas-deep">
           {req.noAlwaysReason}
         </div>
       )}

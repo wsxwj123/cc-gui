@@ -5,6 +5,7 @@ import App from './App.jsx';
 import { watchBrandOptical } from './utils/brandMetrics.js';
 import { ErrorBoundary } from './components/ErrorBoundary.jsx';
 import { THEME_FAMILIES, resolveTheme, applyReadingFont } from './stores/sessionStore.js';
+import { DEFAULT_READING_FONT, sanitizeReadingFontId } from './utils/systemFonts.js';
 import { bootReplaySkin } from './utils/skins.js';
 import { installMediaBridge } from './utils/mediaBridge.js';
 import { initInputUndo } from './utils/inputUndo.js';
@@ -50,8 +51,9 @@ import './genui/genui-responsive.css';
   try { localStorage.setItem('cgui-theme-family', family); } catch {}
 
   // Apply the saved reading font before mount so message prose doesn't flash
-  // the default serif then swap.
-  try { applyReadingFont(localStorage.getItem('cgui-reading-font') || 'newsreader'); } catch {}
+  // then swap. Missing or unsafe values fall back to DEFAULT_READING_FONT without writing storage.
+  try { applyReadingFont(sanitizeReadingFontId(localStorage.getItem('cgui-reading-font'))); }
+  catch { applyReadingFont(DEFAULT_READING_FONT); }
 
   // 界面不透明度:启动前预置 --surface-alpha,避免面板先按 100% 画一帧再跳。
   try {

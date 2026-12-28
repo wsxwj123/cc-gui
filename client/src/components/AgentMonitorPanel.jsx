@@ -240,7 +240,7 @@ function BackgroundAgentsSection({ stoppingPid, onStop }) {
                 )}
                 {(a.id || a.sessionId) && (
                   <button onClick={() => stopBg(a)} disabled={stoppingId === (a.id || a.sessionId)}
-                    className="shrink-0 flex items-center gap-1 text-[10px] px-2 py-1 rounded bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 transition-colors disabled:opacity-50">
+                    className="shrink-0 flex items-center gap-1 text-[10px] px-2 py-1 rounded cg-tone-err cg-tone-hover border transition-colors disabled:opacity-50">
                     {stoppingId === (a.id || a.sessionId) ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}停止
                   </button>
                 )}
@@ -248,7 +248,7 @@ function BackgroundAgentsSection({ stoppingPid, onStop }) {
               {/* needs = CLI 写的人话待办(如 approve Write: /abs/path)。受阻的代理
                   在等什么,直接写出来,不用点进会话翻。 */}
               {a.needs && (
-                <div className="text-[10.5px] text-amber-700 font-body line-clamp-2 mt-1" title={a.needs}>{a.needs}</div>
+                <div className="text-[10.5px] text-[var(--cg-warn-ink)] font-body line-clamp-2 mt-1" title={a.needs}>{a.needs}</div>
               )}
               {a.cwd && <div className="text-[10px] text-ink-faint font-mono truncate mt-1" title={a.cwd}>{a.cwd.split(/[/\\]+/).pop()}</div>}
             </div>
@@ -325,7 +325,7 @@ function RemoteAgentCard({ agent, stoppingPid, onStop }) {
           <button
             onClick={() => onStop(agent.pid, agent.sessionId)}
             disabled={stoppingPid === agent.pid}
-            className="flex items-center gap-1 text-[10px] px-2 py-1 rounded bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 transition-colors disabled:opacity-50"
+            className="flex items-center gap-1 text-[10px] px-2 py-1 rounded cg-tone-err cg-tone-hover border transition-colors disabled:opacity-50"
           >
             {stoppingPid === agent.pid ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}
             停止
@@ -442,21 +442,21 @@ function AgentCard({ agent }) {
   const tools = agent.toolCalls || [];
   const hasDetail = replySegments.length > 0 || thinking || tools.length > 0 || agent.result;
   return (
-    <div className="bg-canvas-warm border border-violet-200 rounded-lg overflow-hidden">
+    <div className="bg-canvas-warm border border-[var(--cg-violet-border)] rounded-lg overflow-hidden">
       <button
         onClick={() => hasDetail && setExpanded(!expanded)}
         className="w-full p-2.5 text-left"
         disabled={!hasDetail}
       >
         <div className="flex items-center gap-2 mb-1">
-          {hasDetail && (expanded ? <ChevronDown size={11} className="text-violet-600 shrink-0" /> : <ChevronRight size={11} className="text-violet-600 shrink-0" />)}
-          <Bot size={11} className="text-violet-600 shrink-0" />
-          <span className="text-xs font-semibold text-violet-900 font-mono truncate">{displayName}</span>
+          {hasDetail && (expanded ? <ChevronDown size={11} className="text-[var(--cg-violet-ink)] shrink-0" /> : <ChevronRight size={11} className="text-[var(--cg-violet-ink)] shrink-0" />)}
+          <Bot size={11} className="text-[var(--cg-violet-ink)] shrink-0" />
+          <span className="text-xs font-semibold text-[var(--cg-violet-ink)] font-mono truncate">{displayName}</span>
           {agent.workflow && (
-            <span className="text-[9px] px-1 py-px bg-amber-100 text-amber-700 rounded font-body shrink-0" title="Workflow 工具起的工作流(整体作为一个单元显示;内层 agent 详情见会话转写)">工作流</span>
+            <span className="text-[9px] px-1 py-px cg-tone-warn rounded font-body shrink-0" title="Workflow 工具起的工作流(整体作为一个单元显示;内层 agent 详情见会话转写)">工作流</span>
           )}
           {displayModel && (
-            <span className="text-[9px] px-1 py-px bg-violet-100 text-violet-700 rounded font-mono shrink-0" title="该子代理实际使用的模型">
+            <span className="text-[9px] px-1 py-px cg-tone-violet rounded font-mono shrink-0" title="该子代理实际使用的模型">
               {displayModel}
             </span>
           )}
@@ -533,7 +533,7 @@ function AgentCard({ agent }) {
                 }
                 setViewingAgent(tab, agent.id);
               }}
-              className="p-0.5 rounded text-violet-500 hover:text-violet-800 hover:bg-violet-100 cursor-pointer"
+              className="p-0.5 rounded text-[var(--cg-violet-ink)] hover:bg-[var(--cg-hover)] cursor-pointer"
               title="在子代理会话窗口打开"
             >
               <Maximize2 size={11} />
@@ -554,7 +554,7 @@ function AgentCard({ agent }) {
         </div>
       </button>
       {expanded && hasDetail && (
-        <div className="border-t border-violet-200 px-3 py-2 space-y-2 text-[11px] bg-canvas">
+        <div className="border-t border-[var(--cg-violet-border)] px-3 py-2 space-y-2 text-[11px] bg-canvas">
           {thinking && (
             <details>
               <summary className="cursor-pointer text-[10px] text-ink-faint uppercase tracking-wider font-body">思考 ({thinking.length} 字)</summary>
@@ -610,25 +610,25 @@ const WAITING_FOR_LABEL = {
 // waitingFor:等待原因,追加为徽章副标题;needs:CLI 写的人话待办,进 tooltip。
 function StatusBadge({ status, waitingFor = null, needs = '' }) {
   const map = {
-    streaming:   { label: '运行中',  bg: 'bg-blue-50',  fg: 'text-blue-700',   border: 'border-blue-200' },
-    starting:    { label: '启动中',  bg: 'bg-amber-50', fg: 'text-amber-700',  border: 'border-amber-200' },
-    working:     { label: '工作中',  bg: 'bg-blue-50',  fg: 'text-blue-700',   border: 'border-blue-200' },
-    done:        { label: '完成',    bg: 'bg-green-50', fg: 'text-green-700',  border: 'border-green-200' },
-    idle:        { label: '空闲',    bg: 'bg-amber-50', fg: 'text-amber-700',  border: 'border-amber-200' },
-    stopped:     { label: '已停止',  bg: 'bg-red-50',   fg: 'text-red-700',    border: 'border-red-200' },
-    error:       { label: '错误',    bg: 'bg-red-50',   fg: 'text-red-700',    border: 'border-red-200' },
-    needs_input: { label: '待输入',  bg: 'bg-violet-50', fg: 'text-violet-700', border: 'border-violet-200' },
+    streaming:   { label: '运行中',  bg: 'bg-[var(--cg-info-bg)]',   fg: 'text-[var(--cg-info-ink)]',   border: 'border-[var(--cg-info-border)]' },
+    starting:    { label: '启动中',  bg: 'bg-[var(--cg-warn-bg)]',   fg: 'text-[var(--cg-warn-ink)]',   border: 'border-[var(--cg-warn-border)]' },
+    working:     { label: '工作中',  bg: 'bg-[var(--cg-info-bg)]',   fg: 'text-[var(--cg-info-ink)]',   border: 'border-[var(--cg-info-border)]' },
+    done:        { label: '完成',    bg: 'bg-[var(--cg-ok-bg)]',     fg: 'text-[var(--cg-ok-ink)]',     border: 'border-[var(--cg-ok-border)]' },
+    idle:        { label: '空闲',    bg: 'bg-[var(--cg-warn-bg)]',   fg: 'text-[var(--cg-warn-ink)]',   border: 'border-[var(--cg-warn-border)]' },
+    stopped:     { label: '已停止',  bg: 'bg-[var(--cg-err-bg)]',    fg: 'text-[var(--cg-err-ink)]',    border: 'border-[var(--cg-err-border)]' },
+    error:       { label: '错误',    bg: 'bg-[var(--cg-err-bg)]',    fg: 'text-[var(--cg-err-ink)]',    border: 'border-[var(--cg-err-border)]' },
+    needs_input: { label: '待输入',  bg: 'bg-[var(--cg-violet-bg)]', fg: 'text-[var(--cg-violet-ink)]', border: 'border-[var(--cg-violet-border)]' },
     // 'alive' = 外部 CLI 会话(终端/Claude Desktop)的进程还活着,是否正在生成无从判断
     // (注册表文件只在启动时写一次)。用中性色,不与"工作中"的活跃蓝混淆。
     alive:       { label: '存活',    bg: 'bg-canvas-warm', fg: 'text-ink-muted', border: 'border-canvas-deep' },
     // 后台代理(claude agents --json)的 state 取值(实测 2.1.200:working/blocked/done 等)
-    running:     { label: '运行中',  bg: 'bg-blue-50',  fg: 'text-blue-700',   border: 'border-blue-200' },
-    failed:      { label: '失败',    bg: 'bg-red-50',   fg: 'text-red-700',    border: 'border-red-200' },
-    killed:      { label: '已终止',  bg: 'bg-red-50',   fg: 'text-red-700',    border: 'border-red-200' },
-    blocked:     { label: '受阻',    bg: 'bg-amber-50', fg: 'text-amber-700',  border: 'border-amber-200' },
+    running:     { label: '运行中',  bg: 'bg-[var(--cg-info-bg)]',   fg: 'text-[var(--cg-info-ink)]',   border: 'border-[var(--cg-info-border)]' },
+    failed:      { label: '失败',    bg: 'bg-[var(--cg-err-bg)]',    fg: 'text-[var(--cg-err-ink)]',    border: 'border-[var(--cg-err-border)]' },
+    killed:      { label: '已终止',  bg: 'bg-[var(--cg-err-bg)]',    fg: 'text-[var(--cg-err-ink)]',    border: 'border-[var(--cg-err-border)]' },
+    blocked:     { label: '受阻',    bg: 'bg-[var(--cg-warn-bg)]',   fg: 'text-[var(--cg-warn-ink)]',   border: 'border-[var(--cg-warn-border)]' },
     // 'waiting' = CLI 注册表写下的"会话停下来等人"(waitingFor 说明等什么)。
     // 与 needs_input 同色系:两者都是"在等你",不是在跑。
-    waiting:     { label: '等待中',  bg: 'bg-violet-50', fg: 'text-violet-700', border: 'border-violet-200' },
+    waiting:     { label: '等待中',  bg: 'bg-[var(--cg-violet-bg)]', fg: 'text-[var(--cg-violet-ink)]', border: 'border-[var(--cg-violet-border)]' },
   };
   const m = map[status] || { label: status || '—', bg: 'bg-canvas-warm', fg: 'text-ink-muted', border: 'border-canvas-deep' };
   const sub = waitingFor ? (WAITING_FOR_LABEL[waitingFor] || String(waitingFor)) : '';
@@ -727,11 +727,11 @@ function BgTaskCard({ task }) {
 
   const elapsed = task.startedAt ? now - task.startedAt : 0;
   return (
-    <div className="bg-canvas-warm border border-amber-200 rounded-lg overflow-hidden">
+    <div className="bg-canvas-warm border border-[var(--cg-warn-border)] rounded-lg overflow-hidden">
       <button onClick={() => setExpanded(!expanded)} className="w-full p-2.5 text-left">
         <div className="flex items-center gap-2 mb-1">
-          {expanded ? <ChevronDown size={11} className="text-amber-600 shrink-0" /> : <ChevronRight size={11} className="text-amber-600 shrink-0" />}
-          <PlayCircle size={11} className="text-amber-600 shrink-0" />
+          {expanded ? <ChevronDown size={11} className="text-[var(--cg-warn-ink)] shrink-0" /> : <ChevronRight size={11} className="text-[var(--cg-warn-ink)] shrink-0" />}
+          <PlayCircle size={11} className="text-[var(--cg-warn-ink)] shrink-0" />
           <span className="text-xs font-medium text-ink font-mono truncate" title={task.command}>
             {task.description || task.command || '后台命令'}
           </span>
@@ -742,7 +742,7 @@ function BgTaskCard({ task }) {
                 role="button"
                 tabIndex={0}
                 onClick={onStop}
-                className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 cursor-pointer disabled:opacity-50"
+                className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cg-tone-err cg-tone-hover border cursor-pointer disabled:opacity-50"
                 title="中断这个后台任务(杀掉其进程)"
               >
                 {stopping ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}停止
@@ -760,10 +760,10 @@ function BgTaskCard({ task }) {
             <span className="truncate opacity-70 font-body" title={`由子代理 ${ownerAgentName} 启动`}>子代理 {ownerAgentName}</span>
           )}
         </div>
-        {stopNote && <div className="mt-1.5 pl-5 text-[10px] text-amber-700 font-body leading-snug">{stopNote}</div>}
+        {stopNote && <div className="mt-1.5 pl-5 text-[10px] text-[var(--cg-warn-ink)] font-body leading-snug">{stopNote}</div>}
       </button>
       {expanded && (
-        <div className="border-t border-amber-200 bg-canvas">
+        <div className="border-t border-[var(--cg-warn-border)] bg-canvas">
           {output ? (
             <pre ref={preRef} className="m-0 px-3 py-2 font-mono text-[10.5px] leading-snug whitespace-pre-wrap break-words text-ink-muted max-h-56 overflow-y-auto">{output}</pre>
           ) : (
@@ -1224,7 +1224,7 @@ export function AgentMonitorPanel() {
                       {row.agentType || '子代理'}
                     </span>
                     {agentModelLabel(row) && (
-                      <span className="text-[9px] px-1 py-px bg-violet-100 text-violet-700 rounded font-mono shrink-0">{agentModelLabel(row)}</span>
+                      <span className="text-[9px] px-1 py-px cg-tone-violet rounded font-mono shrink-0">{agentModelLabel(row)}</span>
                     )}
                     {/* A 项:该子代理自己的费用。母会话没打开 = 根本没加载过它的消息 →
                         连小标都不画(costReadyFor 判的就是这个)。 */}
@@ -1234,7 +1234,7 @@ export function AgentMonitorPanel() {
                       title="该子代理自己的费用（按它自己的模型与调用时刻计价；不含在主回合金额里）"
                     />
                     <span className={`text-[9px] px-1 py-px rounded font-body shrink-0 ${
-                      row.running ? 'bg-blue-50 text-blue-700 border border-blue-200' : 'bg-canvas-deep text-ink-muted'
+                      row.running ? 'cg-tone-info border' : 'bg-canvas-deep text-ink-muted'
                     }`}>{row.running ? '实时' : '历史'}</span>
                   </div>
                   {(row.description || row.prompt) && (

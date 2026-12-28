@@ -85,7 +85,7 @@ export function SlashCommandMenu({
             className={`w-full text-left px-3 py-2.5 flex items-center gap-2 transition-colors ${
               blocked
                 ? 'opacity-40 cursor-not-allowed'
-                : i === selectedIndex ? 'bg-accent/12' : 'hover:bg-black/5'
+                : i === selectedIndex ? 'bg-accent/12' : 'cg-hover'
             }`}
           >
             <Icon size={12} className="text-accent shrink-0" />
