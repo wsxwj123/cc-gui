@@ -322,13 +322,6 @@
   --cg-violet-border: color-mix(in srgb, var(--cg-violet-base) 26%, transparent);
   --cg-violet-ink:    color-mix(in srgb, var(--cg-violet-base) 72%, var(--color-ink));
 }
-:where(:root[data-cgui-theme]:not([data-cgui-theme="glass-classic"]):not([data-cgui-theme="glass-classic-dark"])) {
-  --cgui-brand: var(--color-accent);
-  --cgui-brand-soft: var(--color-accent-subtle);
-  --cgui-brand-border: color-mix(in srgb, var(--color-accent) 48%, transparent);
-  --cgui-rail-bg: var(--color-canvas-warm);
-  --cgui-surface-elevated: var(--color-canvas);
-}
 
 /* Dark tokens — packed into a mixin selector so they can be triggered by
  * (a) explicit user choice via [data-theme="dark"] on <html>, or
@@ -399,6 +392,16 @@
   --cg-violet-bg:     color-mix(in srgb, var(--cg-violet-base) 13%, transparent);
   --cg-violet-border: color-mix(in srgb, var(--cg-violet-base) 32%, transparent);
   --cg-violet-ink:    color-mix(in srgb, var(--cg-violet-base) 25%, var(--color-ink));
+}
+
+/* 非玻璃命名主题默认重置（权重 (0,2,0)，按源码顺序覆写 :root 与深色 mixin，
+   同时允许居后自带 --cgui-surface-elevated 的 18 个命名主题继续覆写）。 */
+:root[data-cgui-theme]:where(:not([data-cgui-theme="glass-classic"]):not([data-cgui-theme="glass-classic-dark"])) {
+  --cgui-brand: var(--color-accent);
+  --cgui-brand-soft: var(--color-accent-subtle);
+  --cgui-brand-border: color-mix(in srgb, var(--color-accent) 48%, transparent);
+  --cgui-rail-bg: var(--color-canvas-warm);
+  --cgui-surface-elevated: var(--color-canvas);
 }
 
 /* ── r11-⑧ 玻璃拟态(经典)— shape 恢复块 ─────────────────────────
@@ -2651,7 +2654,6 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
     width: 100%;
     min-height: 100%;
     overflow: hidden;
-    overscroll-behavior: none;
     background: var(--color-canvas);
   }
 
@@ -3632,8 +3634,8 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 /* r323/P2-2: 细粒度控件级防误选；显式保护侧栏版本号、输入/可编辑区可拖拽选中复制 */
 header[data-cgui="topbar"] button,
 .mobile-topbar button,
-[data-cgui="panel-dock"] button,
-[data-testid="sidebar-collapsed-rail"] button,
+[data-cgui="panel-dock"] button:not([data-testid="version-update-btn"]),
+[data-testid="sidebar-collapsed-rail"] button:not([data-testid="version-update-btn"]),
 [data-cgui="sidebar"] button:not([data-testid="version-update-btn"]),
 [data-cgui="sidebar"] .sidebar-item,
 [data-testid="right-panel-header"] button,
@@ -3645,8 +3647,10 @@ header[data-cgui="topbar"] button,
   -webkit-user-select: none;
   user-select: none;
 }
+button[data-testid="version-update-btn"],
+[data-cgui="panel-dock"] button[data-testid="version-update-btn"],
+[data-testid="sidebar-collapsed-rail"] button[data-testid="version-update-btn"],
 [data-cgui="sidebar"] button[data-testid="version-update-btn"],
-[data-testid="version-update-btn"],
 [data-testid="sidebar-version-placeholder"],
 input,
 textarea,
@@ -3663,6 +3667,7 @@ textarea,
   .sidebar-item::before,
   .cg-hover,
   .cg-hover-strong,
+  .cg-tone-hover,
   .btn-glass,
   .btn-accent,
   .provider-mark,

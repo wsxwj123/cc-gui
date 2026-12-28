@@ -515,10 +515,10 @@ export function SidebarUpdateControl({
 
                     {canAutoUpdate && guiAu.status === 'downloading' && (
                       <div className="space-y-1">
-                        <div className="h-1.5 w-full rounded-full bg-amber-200 overflow-hidden">
-                          <div className="h-full bg-amber-600 transition-all duration-150" style={{ width: `${guiAu.percent || 0}%` }} />
+                        <div className="h-1.5 w-full rounded-full bg-[var(--cg-hover-strong)] overflow-hidden">
+                          <div className="h-full bg-[var(--color-warning)] transition-all duration-150" style={{ width: `${guiAu.percent || 0}%` }} />
                         </div>
-                        <div className="text-[10.5px] text-amber-700 font-mono tabular-nums">
+                        <div className="text-[10.5px] text-[var(--cg-warn-ink)] font-mono tabular-nums">
                           {guiAu.total > 0
                             ? `${guiAu.percent || 0}% · ${Math.round((guiAu.received || 0) / 1048576)}/${Math.round((guiAu.total || 0) / 1048576)}MB`
                             : '下载中…'}
@@ -544,10 +544,10 @@ export function SidebarUpdateControl({
 
                     {guiDl.status === 'downloading' && (
                       <div className="space-y-1">
-                        <div className="h-1.5 w-full rounded-full bg-amber-200 overflow-hidden">
-                          <div className="h-full bg-amber-600 transition-all duration-150" style={{ width: `${guiDl.percent || 0}%` }} />
+                        <div className="h-1.5 w-full rounded-full bg-[var(--cg-hover-strong)] overflow-hidden">
+                          <div className="h-full bg-[var(--color-warning)] transition-all duration-150" style={{ width: `${guiDl.percent || 0}%` }} />
                         </div>
-                        <div className="text-[10.5px] text-amber-700 font-mono tabular-nums">
+                        <div className="text-[10.5px] text-[var(--cg-warn-ink)] font-mono tabular-nums">
                           {guiDl.total > 0
                             ? `${guiDl.percent || 0}% · ${Math.round((guiDl.received || 0) / 1048576)}/${Math.round((guiDl.total || 0) / 1048576)}MB`
                             : '下载中…'}

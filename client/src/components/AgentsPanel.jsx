@@ -439,7 +439,7 @@ export function AgentsPanel() {
                 </button>
               </div>
               {conflict && (
-                <div className="px-3 py-2 border-b border-amber-500/30 bg-amber-500/10 text-[10px] text-amber-700 font-body leading-snug shrink-0 space-y-1">
+                <div className="px-3 py-2 border-b border-amber-500/30 bg-amber-500/10 text-[10px] text-[var(--cg-warn-ink)] font-body leading-snug shrink-0 space-y-1">
                   <p>保存已中止:文件在编辑期间被修改(可能是 MCP 自动同步改写了 tools 字段),请查看差异后重试。</p>
                   <div className="flex gap-2">
                     <button onClick={() => { setContent(conflict.content); setFileMtime(conflict.mtimeMs); setConflict(null); }}

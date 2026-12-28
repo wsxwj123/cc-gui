@@ -1171,10 +1171,10 @@ function UpdateAvailable({ state }) {
       {/* 自动更新进度条(与旧下载流同一套视觉) */}
       {canAutoUpdate && au.status === 'downloading' && (
         <div className="space-y-1">
-          <div className="h-2 w-full rounded-full bg-amber-200 overflow-hidden">
-            <div className="h-full bg-amber-600 transition-all duration-150" style={{ width: `${au.percent || 0}%` }} />
+          <div className="h-2 w-full rounded-full bg-[var(--cg-hover-strong)] overflow-hidden">
+            <div className="h-full bg-[var(--color-warning)] transition-all duration-150" style={{ width: `${au.percent || 0}%` }} />
           </div>
-          <div className="text-[11px] text-amber-700 font-mono">
+          <div className="text-[11px] text-[var(--cg-warn-ink)] font-mono">
             {au.percent || 0}% · {Math.round((au.received || 0) / 1048576)}/{Math.round((au.total || 0) / 1048576)}MB
           </div>
         </div>
@@ -1198,10 +1198,10 @@ function UpdateAvailable({ state }) {
       {/* CJ-1:下载进度条 */}
       {dl.status === 'downloading' && (
         <div className="space-y-1">
-          <div className="h-2 w-full rounded-full bg-amber-200 overflow-hidden">
-            <div className="h-full bg-amber-600 transition-all duration-150" style={{ width: `${dl.percent || 0}%` }} />
+          <div className="h-2 w-full rounded-full bg-[var(--cg-hover-strong)] overflow-hidden">
+            <div className="h-full bg-[var(--color-warning)] transition-all duration-150" style={{ width: `${dl.percent || 0}%` }} />
           </div>
-          <div className="text-[11px] text-amber-700 font-mono">
+          <div className="text-[11px] text-[var(--cg-warn-ink)] font-mono">
             {dl.percent || 0}% · {Math.round((dl.received || 0) / 1048576)}/{Math.round((dl.total || 0) / 1048576)}MB
           </div>
         </div>
@@ -1226,7 +1226,7 @@ function UpdateAvailable({ state }) {
       )}
 
       {!canAutoUpdate && !asset && (
-        <div className="text-[11px] text-amber-700">
+        <div className="text-[11px] text-[var(--cg-warn-ink)]">
           ⚠️ 没找到当前平台的安装包,请点上方链接手动下载。
         </div>
       )}
