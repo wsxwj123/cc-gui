@@ -161,7 +161,16 @@ cleanup() {
   fi
   case "$RUN_DIR" in
     /private/var/tmp/cgui-r325b-runtime-*)
-      node -e 'for (const p of process.argv.slice(1)) { try { require("node:fs").rmSync(p, { recursive: true, force: true }); } catch {} }' "$RUN_DIR" 2>/dev/null || true
+      node -e '
+        const fs = require("node:fs");
+        for (const p of process.argv.slice(1)) {
+          for (let attempt = 0; attempt < 5; attempt += 1) {
+            try { fs.rmSync(p, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 }); } catch {}
+            if (!fs.existsSync(p)) break;
+            try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120); } catch {}
+          }
+        }
+      ' "$RUN_DIR" 2>/dev/null || true
       ;;
   esac
 }
