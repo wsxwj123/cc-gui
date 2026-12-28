@@ -369,12 +369,24 @@ test('T04 新增内置预设 gemini-native 价目接入、type="gemini" 完整 C
   });
   assert.equal(msg.status, 200);
 
-  // 检查 .claude-gui 下全部敏感落盘文件（凭据、激活路由状态、签名索引；跳过非敏感界面偏好 prefs.json）均被 /api/files/read 拒绝，含软链与大小写变体
-  const files = fs.readdirSync(srv.cguiDir).filter((f) => f.endsWith('.json') && f.toLowerCase() !== 'prefs.json');
+  // 仅筛选 .claude-gui 下真实敏感落盘文件（凭据文件、含密钥/上游地址/签名的状态或索引文件、POSIX 0600 文件），避免误扫公开缓存
   const credBase = path.basename(srv.customProvidersPath).toLowerCase();
+  const sensitiveMarkers = [secretMain, up.baseURL, 'sig-t04-secret-token'];
+  const files = fs.readdirSync(srv.cguiDir).filter((f) => {
+    if (!f.endsWith('.json')) return false;
+    const full = path.join(srv.cguiDir, f);
+    const st = fs.statSync(full);
+    if (!st.isFile()) return false;
+    if (f.toLowerCase() === credBase) return true;
+    if (process.platform !== 'win32' && (st.mode & 0o777) === 0o600) return true;
+    const content = fs.readFileSync(full, 'utf8');
+    return sensitiveMarkers.some((m) => content.includes(m));
+  });
+  const hasCred = files.some((f) => f.toLowerCase() === credBase);
+  const hasOtherSensitive = files.some((f) => f.toLowerCase() !== credBase);
   assert.ok(
-    files.length >= 2 && files.some((f) => f.toLowerCase() === credBase),
-    `隔离 .claude-gui 下应至少落盘凭据文件与状态/索引文件（已跳过 prefs.json），实际 ${JSON.stringify(files)}`,
+    files.length >= 2 && hasCred && hasOtherSensitive,
+    `隔离 .claude-gui 下应至少命中凭据文件与至少 1 个激活路由状态或签名索引文件，实际 ${JSON.stringify(files)}`,
   );
   for (const fname of files) {
     const full = path.join(srv.cguiDir, fname);
@@ -387,13 +399,17 @@ test('T04 新增内置预设 gemini-native 价目接入、type="gemini" 完整 C
     const rUpper = await srv.api('GET', `/api/files/read?path=${encodeURIComponent(upperPath)}`);
     assert.ok(rUpper.status >= 400 && rUpper.status < 500, `/api/files/read 必须拒读大小写变体 ${fname.toUpperCase()}，实际 ${rUpper.status}`);
 
-    // 软链接绕过尝试（非 Windows 或支持 symlink 时）
+    // 软链接绕过尝试（仅捕获创建软链失败，避免吞掉拒读断言错误）
     const linkPath = path.join(srv.tmpDir, `link-${fname}`);
+    let linked = false;
     try {
       fs.symlinkSync(full, linkPath);
+      linked = true;
+    } catch { /* 极少数无软链权限环境跳过 */ }
+    if (linked) {
       const rLink = await srv.api('GET', `/api/files/read?path=${encodeURIComponent(linkPath)}`);
       assert.ok(rLink.status >= 400 && rLink.status < 500, `/api/files/read 必须拒读指向 ${fname} 的符号链接，实际 ${rLink.status}`);
-    } catch { /* 极少数无软链权限环境跳过 */ }
+    }
   }
 });
 
