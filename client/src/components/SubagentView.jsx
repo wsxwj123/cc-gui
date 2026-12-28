@@ -318,7 +318,7 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
             </button>
             <span className="text-[0.8125rem] text-ink-ghost shrink-0 font-normal select-none" aria-hidden="true">/</span>
             <Bot size={14} className="text-violet-600 shrink-0" />
-            <span className="text-[0.875rem] font-display font-semibold text-ink truncate min-w-0">{name}</span>
+            <span className="text-[0.875rem] font-display font-semibold text-ink truncate min-w-0">{description || name}</span>
             <span className="ml-1 inline-flex items-center gap-1.5 px-2.5 h-6 rounded-full border border-[var(--cg-border-subtle)] bg-canvas-warm/80 text-[0.75rem] font-mono tabular-nums text-ink-soft shrink-0">
               <span className={`${statusMeta.cls} inline-flex items-center gap-1 font-body`}>
                 {working && <Loader2 size={10} className="animate-spin" />}
@@ -411,7 +411,9 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
                 <Square size={9} className="fill-current" />停止
               </button>
             )}
-            {description && <span className="truncate font-body">{description}</span>}
+            {description && name && description !== name && (
+              <span className="truncate font-body">{name}</span>
+            )}
           </div>
         </div>
       </div>

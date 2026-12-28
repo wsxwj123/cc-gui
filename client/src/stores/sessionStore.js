@@ -3150,6 +3150,7 @@ export const useStore = create((set, get) => ({
       for (const id of ids) if (!nextFg[id]) { nextFg[id] = { sessionId, taskId: null, at: 0 }; fgChanged = true; }
     }
     let nextBg = null;
+    let nextAgents = null;
     for (const a of list) {
       for (const mt of (Array.isArray(a.movedTasks) ? a.movedTasks : [])) {
         if (!mt || typeof mt.toolUseId !== 'string' || !mt.toolUseId || typeof mt.outputPath !== 'string' || !mt.outputPath) continue;
@@ -3166,8 +3167,46 @@ export const useStore = create((set, get) => ({
           moved: true,
         };
       }
+      for (const bt of (Array.isArray(a.liveBgTasks) ? a.liveBgTasks : [])) {
+        if (!bt || typeof bt.toolUseId !== 'string' || !bt.toolUseId) continue;
+        const cur = (nextBg || st.bgTasks || {})[bt.toolUseId];
+        if (cur && (cur.outputPath || !bt.outputPath) && cur.shellId) continue;
+        nextBg = nextBg || { ...(st.bgTasks || {}) };
+        nextBg[bt.toolUseId] = {
+          id: bt.toolUseId, status: 'running', startedAt: now, command: '',
+          ...(cur || {}),
+          description: (cur && cur.description) || bt.description || '',
+          shellId: (cur && cur.shellId) || bt.taskId || null,
+          outputPath: (cur && cur.outputPath) || bt.outputPath || null,
+          sessionId: (cur && cur.sessionId) || a.sessionId,
+        };
+      }
+      for (const sub of (Array.isArray(a.liveSubagents) ? a.liveSubagents : [])) {
+        if (!sub || typeof sub.toolUseId !== 'string' || !sub.toolUseId) continue;
+        const cur = (nextAgents || st.activeAgents || {})[sub.toolUseId];
+        if (cur && cur.taskId) continue;
+        nextAgents = nextAgents || { ...(st.activeAgents || {}) };
+        nextAgents[sub.toolUseId] = {
+          id: sub.toolUseId,
+          name: (cur && cur.name) || sub.subagentType || 'Agent',
+          description: (cur && cur.description) || sub.description || '',
+          status: (cur && cur.status) || 'working',
+          startedAt: (cur && cur.startedAt) || now,
+          ...(cur || {}),
+          taskManaged: true,
+          taskId: (cur && cur.taskId) || sub.taskId || null,
+          agentTaskId: (cur && cur.agentTaskId) || sub.taskId || null,
+          sessionId: (cur && cur.sessionId) || a.sessionId,
+        };
+      }
     }
-    if (fgChanged || nextBg) set({ ...(fgChanged ? { fgTasks: nextFg } : {}), ...(nextBg ? { bgTasks: nextBg } : {}) });
+    if (fgChanged || nextBg || nextAgents) {
+      set({
+        ...(fgChanged ? { fgTasks: nextFg } : {}),
+        ...(nextBg ? { bgTasks: nextBg } : {}),
+        ...(nextAgents ? { activeAgents: nextAgents } : {}),
+      });
+    }
   },
   // 请求把前台任务转到后台:不带 toolUseId =「全部」(回车 / 并入那一路),带 = 只转这一条(按钮那一路)。
   // 页面 10 秒超时(大于后端 5 秒总时限)。结果归一成 { ok, code, error, moved, pending, skipped },不弹窗,提示由调用方按场景给。

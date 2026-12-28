@@ -176,6 +176,10 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
   const activeAgents = useStore((s) => s.activeAgents);
   const bgTasks = useStore((s) => s.bgTasks);
   const pendingPermissions = useStore((s) => s.pendingPermissions);
+  const sessions = useStore((s) => s.sessions);
+  const sessionsByProject = useStore((s) => s.sessionsByProject);
+  const paneSessions = useStore((s) => s.paneSessions);
+  const selectedSession = useStore((s) => s.selectedSession);
   const [now, setNow] = useState(() => Date.now());
   const [stoppingAgentId, setStoppingAgentId] = useState(null);
   const fallbackStoreRef = useRef(new Map());
@@ -183,20 +187,61 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
 
   const sessionAgents = useMemo(() => {
     if (!sessionId) return [];
-    const all = Object.values(activeAgents || {})
-      .filter((a) => a && !a.hydrated && a.sessionId === sessionId);
+    const byId = new Map();
+    for (const a of Object.values(activeAgents || {})) {
+      if (!a || a.sessionId !== sessionId) continue;
+      const key = a.id || a.toolUseId;
+      if (key) byId.set(key, a);
+    }
+    // 合并当前会话元数据中的历史子代理（避免未打开全局监控面板时历史会话子智能体计数为 0）
+    const metaSources = [];
+    if (selectedSession?.sessionId === sessionId) metaSources.push(selectedSession);
+    for (const ps of (Array.isArray(paneSessions) ? paneSessions : [])) {
+      if (ps?.sessionId === sessionId) metaSources.push(ps);
+    }
+    for (const s of (Array.isArray(sessions) ? sessions : [])) {
+      if (s?.sessionId === sessionId) metaSources.push(s);
+    }
+    for (const list of Object.values(sessionsByProject || {})) {
+      if (!Array.isArray(list)) continue;
+      for (const s of list) {
+        if (s?.sessionId === sessionId) metaSources.push(s);
+      }
+    }
+    for (const src of metaSources) {
+      for (const sub of (Array.isArray(src?.subagents) ? src.subagents : [])) {
+        const key = sub?.toolUseId || sub?.sessionId;
+        if (!key || byId.has(key)) continue;
+        byId.set(key, {
+          id: key,
+          sessionId,
+          agentSessionId: sub.sessionId || null,
+          agentProjectHash: src.projectHash || null,
+          agentTaskId: typeof sub.sessionId === 'string' && sub.sessionId.startsWith('agent-') ? sub.sessionId.slice('agent-'.length) : null,
+          name: sub.agentType || '子代理',
+          description: sub.description || sub.firstPrompt || '',
+          model: sub.model || null,
+          status: 'done',
+          startedAt: sub.startedAt || src.lastActivity || 0,
+          finishedAt: sub.lastActivity || src.lastActivity || 0,
+          hydrated: true,
+          _fromSessionMeta: true,
+        });
+      }
+    }
+    const all = [...byId.values()];
     const live = all.filter((a) => !AGENT_TERMINAL.has(a.status))
       .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
     const done = all.filter((a) => AGENT_TERMINAL.has(a.status))
       .sort((a, b) => (b.finishedAt || b.startedAt || 0) - (a.finishedAt || a.startedAt || 0))
       .slice(0, 6);
     return [...live, ...done];
-  }, [activeAgents, sessionId]);
+  }, [activeAgents, sessionId, selectedSession, paneSessions, sessions, sessionsByProject]);
 
   const sessionBgTasks = useMemo(() => {
     if (!sessionId) return [];
     return Object.values(bgTasks || {})
-      .filter((t) => t && t.outputPath && t.sessionId === sessionId)
+      .filter((t) => t && t.sessionId === sessionId && (t.outputPath || t.shellId || t.command))
       .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
       .slice(0, 8);
   }, [bgTasks, sessionId]);
@@ -255,19 +300,39 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
 
   if (!open) return null;
 
-  const handleStopAgent = async (agentId) => {
+  const handleStopAgent = async (agent) => {
+    const agentId = typeof agent === 'string' ? agent : agent?.id;
     if (!sessionId || !agentId || stoppingAgentId) return;
     setStoppingAgentId(agentId);
     try {
-      await useStore.getState().stopSingleTask(sessionId, agentId);
+      const ag = typeof agent === 'object' && agent ? agent : useStore.getState().activeAgents?.[agentId];
+      await useStore.getState().stopSingleTask(sessionId, agentId, {
+        targetToolUseId: ag?.activeRunToolUseId || null,
+        agentId: ag?.agentTaskId || ag?.taskId || null,
+      });
     } finally {
       setStoppingAgentId(null);
     }
   };
 
-  const handleOpenAgentDetail = (agentId) => {
+  const handleOpenAgentDetail = (agent) => {
+    const agentId = typeof agent === 'string' ? agent : agent?.id;
     if (!agentId) return;
-    useStore.getState().setViewingAgent(tabIndex ?? 0, agentId);
+    const st = useStore.getState();
+    if (!st.activeAgents?.[agentId] && typeof agent === 'object' && agent) {
+      st.upsertAgent(agentId, {
+        sessionId,
+        agentSessionId: agent.agentSessionId || null,
+        agentProjectHash: agent.agentProjectHash || null,
+        agentTaskId: agent.agentTaskId || null,
+        name: agent.name || '子代理',
+        description: agent.description || '',
+        model: agent.model || null,
+        status: agent.status || 'done',
+        hydrated: true,
+      });
+    }
+    st.setViewingAgent(tabIndex ?? 0, agentId);
     onClose?.();
   };
 
@@ -370,7 +435,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onClick={() => handleOpenAgentDetail(agent.id)}
+                        onClick={() => handleOpenAgentDetail(agent)}
                         className="h-6 px-2 rounded border border-canvas-deep text-[0.75rem] font-body text-ink-muted hover:text-ink hover:bg-canvas transition-colors"
                         title="展开子代理会话视图"
                       >
@@ -379,7 +444,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                       {isLive && (
                         <button
                           type="button"
-                          onClick={() => handleStopAgent(agent.id)}
+                          onClick={() => handleStopAgent(agent)}
                           disabled={stoppingAgentId === agent.id}
                           className="h-6 px-2 rounded border border-red-300/70 bg-red-500/10 text-[0.75rem] font-body text-red-600 hover:bg-red-500/20 disabled:opacity-40 transition-colors"
                           title="中断该子代理"

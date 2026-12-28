@@ -1021,11 +1021,19 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
       const next = shouldShowBottomCopy({ bubbleH: el.offsetHeight, viewH: scroller.clientHeight });
       setShowBottomCopy((prev) => (prev === next ? prev : next));
     };
-    const ro = new ResizeObserver(measure);
+    const onObs = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      measure();
+    };
+    const ro = new ResizeObserver(onObs);
     ro.observe(el);
     ro.observe(scroller);
+    window.addEventListener('cgui:resize-end', measure);
     measure();
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', measure);
+    };
   }, []);
   // 聊天模式:未展开时把思考/工具/子代理/skill 折叠成一行"思考并执行了 N 步操作"(r158 起不带箭头,靠淡色区分),
   // 点开还原完整过程;展开后给一行"收起过程"。两条在有序 blocks 与 legacy 路径共用。
@@ -1136,8 +1144,9 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
         'streaming') 切到 chatMessages(key='chat-assistant-…') 再切到 jsonl(真 uuid),
         三次换 key → React 反复卸载重挂 TurnBubble。若固化后的 turn 仍带 animate-fade-up,
         每次重挂都会重放淡入 → 用户看到"回复完成后闪烁一下再显示"。固化 turn 去掉动画即可。 */}
-    <div ref={bubbleRef} data-cgui="message-assistant" className={`group px-6 py-4 ${isLiveStream ? 'animate-fade-up' : ''}`} style={isLiveStream ? { animationDuration: '0.25s' } : undefined}>
-      <div className={`max-w-[var(--content-max)] mx-auto flex items-start ${showChatAvatar ? 'gap-4' : ''}`}>
+    <div ref={bubbleRef} className={`group px-6 py-4 ${isLiveStream ? 'animate-fade-up' : ''}`} style={isLiveStream ? { animationDuration: '0.25s' } : undefined}>
+      <div className="max-w-[var(--content-max)] mx-auto">
+      <div data-cgui="message-assistant" className={`flex items-start ${showChatAvatar ? 'gap-4' : ''}`}>
         {showChatAvatar && <ProviderAvatar model={turn.model} size={34} thinking={isLiveStream} />}
 
         {/* Content */}
@@ -1303,6 +1312,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
             </div>
           )}
         </div>
+      </div>
       </div>
       {/* r151w 发送提示:本回合里的跨会话发送(以及原生被引导拒绝)。挂在内容列之后、工具折叠之外 ——
           聊天模式把过程折成「执行了 N 步操作」、条带默认收起,都不能把这条吞掉。同一 tool_use_id 只画一次

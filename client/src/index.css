@@ -366,7 +366,7 @@
   --cgui-brand-border: rgba(217, 110, 72, 0.55);
   --cgui-rate-ink: #DF7A55;
   --cgui-rail-bg: #121215;
-  --cgui-surface-elevated: #222227;
+  --cgui-surface-elevated: #282830;
   --cgui-user-bubble-bg: #222227;
   --cg-border-subtle: color-mix(in srgb, var(--color-ink) 10%, transparent);
 
@@ -2422,11 +2422,11 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   display: none;
 }
 @media (min-width: 768px) {
-  :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active + [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
+  :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
     background: var(--cgui-surface-elevated);
   }
-  :root[data-cgui-theme^="glass-classic"] .sidebar-item.active + [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]),
-  :root[data-cgui-skin] .sidebar-item.active + [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
+  :root[data-cgui-theme^="glass-classic"] .sidebar-item.active [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]),
+  :root[data-cgui-skin] .sidebar-item.active [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
     background: transparent;
   }
 }
@@ -2761,9 +2761,10 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 .btn-accent:hover { background: var(--color-accent-hover); box-shadow: var(--shadow-accent-hover); }
 .btn-accent:active { transform: scale(0.98); }
 .btn-accent:disabled {
-  background: var(--cg-hover-strong);
-  color: var(--color-ink-faint);
+  background: var(--color-accent);
+  color: var(--color-on-accent, white);
   box-shadow: none;
+  cursor: not-allowed;
 }
 :root[data-cgui-skin] [data-cgui="send-btn"]:disabled,
 :root[data-cgui-skin] [data-testid="home-send"]:disabled {

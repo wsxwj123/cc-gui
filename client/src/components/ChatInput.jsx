@@ -23,6 +23,19 @@ import { ElapsedTime } from './LoadingBits.jsx';
 import { resolveSelectorModel } from '../utils/routing.js';
 import { attachmentBlockReason, buildAttachmentMessage, pendingAttachment, uploadAttachmentFile, draftAttachmentRestoreNotice } from '../utils/attachments.js';
 import { attachmentNoVision } from '../../../server/utils/vision-capability.js';
+
+const ComposerFileInput = React.memo(function ComposerFileInput({ inputRef, onPickRef }) {
+  return (
+    <input
+      ref={inputRef}
+      type="file"
+      multiple
+      accept="image/*,text/*,application/pdf,.pdf,.txt,.md,.markdown,.csv,.tsv,.log,.json,.jsonl,.js,.jsx,.ts,.tsx,.css,.html,.xml,.yaml,.yml,.toml,.ini,.sh,.py,.sql,.doc,.docx,.xls,.xlsx,.ppt,.pptx"
+      onChange={(e) => onPickRef.current?.(e)}
+      className="hidden"
+    />
+  );
+});
 import { PendingAttachmentList } from './PendingAttachmentList.jsx';
 import { listboxKeyAction, listboxOpenIndex } from '../utils/listboxKeyboard.js';
 import { filterSlashCommands, slashBlocked, fetchSlashCommands, retryIfStale } from '../utils/slashCommands.js';
@@ -1047,6 +1060,9 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     }
   };
 
+  const filePickRef = useRef(null);
+  filePickRef.current = handleFilePick;
+
   return (
     <div>
       {/* Permission popup — sits ABOVE the composer (Claude Desktop style),
@@ -1323,14 +1339,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           onDragLeave={() => setDragging(false)}
           onDrop={handleDrop}
         >
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept="image/*,text/*,application/pdf,.pdf,.txt,.md,.markdown,.csv,.tsv,.log,.json,.jsonl,.js,.jsx,.ts,.tsx,.css,.html,.xml,.yaml,.yml,.toml,.ini,.sh,.py,.sql,.doc,.docx,.xls,.xlsx,.ppt,.pptx"
-            onChange={handleFilePick}
-            className="hidden"
-          />
+          <ComposerFileInput inputRef={fileInputRef} onPickRef={filePickRef} />
           <textarea
             data-cgui="composer-input"
             data-tour={paneIsActive ? 'composer' : undefined}

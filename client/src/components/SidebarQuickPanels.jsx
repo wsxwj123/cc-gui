@@ -704,6 +704,7 @@ export function SidebarCollapsedRail({
   return (
     <aside
       style={{ width: 44 }}
+      data-cgui="sidebar"
       data-testid="sidebar-collapsed-rail"
       className="sidebar-flank w-[44px] shrink-0 flex flex-col items-center overflow-hidden border-r border-canvas-deep/60"
     >

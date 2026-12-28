@@ -853,11 +853,18 @@ function useIsSideMenuMode() {
 
 // 桌面侧滑二级子菜单 Portal：水平优先右侧（gap 6px），右侧空间不足自动翻转左侧并夹紧视口 [4px] 边界。
 function SideSubmenuPortal({
-  hubPopoverRef, rowRef, open, layoutSeq, testId, className = '', onMouseEnter, onMouseLeave, children,
+  hubPopoverRef, rowRef, open, layoutSeq, testId, role = undefined, ariaLabel = undefined,
+  tabIndex = undefined, containerRef = null, onKeyDown = undefined,
+  className = '', onMouseEnter, onMouseLeave, children,
 }) {
   const subRef = useRef(null);
   const [pos, setPos] = useState(null);
   const [bump, setBump] = useState(0);
+
+  const setMergedSubRef = useCallback((node) => {
+    subRef.current = node;
+    if (containerRef) containerRef.current = node;
+  }, [containerRef]);
 
   useLayoutEffect(() => {
     if (!open) { setPos(null); return; }
@@ -921,8 +928,12 @@ function SideSubmenuPortal({
   if (!open) return null;
   return createPortal(
     <div
-      ref={subRef}
+      ref={setMergedSubRef}
+      role={role}
+      aria-label={ariaLabel}
+      tabIndex={tabIndex}
       data-testid={testId}
+      onKeyDown={onKeyDown}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
       style={{
@@ -1054,6 +1065,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     setActiveSubmenu('none');
     setOpen(false);
     if (restoreFocus) {
+      try { triggerBtnRef.current?.focus(); } catch {}
       requestAnimationFrame(() => triggerBtnRef.current?.focus());
     }
   }, [clearHoverTimers]);
@@ -1062,6 +1074,8 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
     clearHoverTimers();
     setActiveSubmenu((prev) => {
       if (restoreRowFocus && prev !== 'none') {
+        const rowEl = (prev === 'effort' ? effortRowRef : modelRowRef).current;
+        try { rowEl?.focus(); } catch {}
         requestAnimationFrame(() => {
           (prev === 'effort' ? effortRowRef : modelRowRef).current?.focus();
         });
@@ -1316,13 +1330,20 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
         {fetchNote && <div className="text-[0.75rem] text-ink-faint font-body mt-1">{fetchNote}</div>}
       </div>
       <div className="flex-1 min-h-0 overflow-y-auto">
-        <button type="button" onClick={toggle1m}
-          title={native1m ? '该模型原生 1M，开启无额外效果' : undefined}
-          className="w-full text-left px-3 py-2 hover:bg-canvas-warm transition-colors flex items-center gap-2 border-b border-canvas-deep">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={has1m}
+          onClick={toggle1m}
+          title={native1m
+            ? '该模型原生 1M，开启无额外效果'
+            : '给当前模型追加 [1m] 后缀（200K 原生窗口模型需开启此项以启用 1M 上下文；原生即 1M 的模型开启无额外效果；改动在下一条消息发出时生效）'}
+          className="w-full text-left px-3 py-2 hover:bg-canvas-warm transition-colors flex items-center gap-2 border-b border-canvas-deep"
+        >
           <div className="flex-1 min-w-0">
             <div className="text-xs font-medium text-ink font-body">1M 上下文</div>
             <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
-              给当前模型追加 <code className="font-mono">[1m]</code> 后缀。opus-4.6 / sonnet-4.6 原生窗口为 200K，需开启此项才是 1M；opus-4.7 及以上、sonnet-5 及以上、haiku-5.5、fable-5 系列原生即 1M，开启无额外效果。改动在下一条消息发出时生效（当前回合的进程沿用旧窗口）。
+              给当前模型追加 <code className="font-mono">[1m]</code> 后缀，下一条消息发出时生效（原生 1M 模型无需开启）。
             </div>
           </div>
           <span className={`text-[0.6875rem] px-1.5 py-0.5 rounded font-mono shrink-0 ${
@@ -1414,15 +1435,13 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
       {locked ? (
         <div
           ref={effortLockedRef}
-          role="region"
-          aria-label="思考强度说明"
           tabIndex={-1}
           className="px-3 py-2.5 text-[0.75rem] text-ink-faint font-body leading-snug focus:outline-none"
         >
           该模型声明不支持思考，本会话不传思考档位
         </div>
       ) : (
-        <div ref={effortMenuRef} role="menu" aria-label="思考强度" onKeyDown={onEffortMenuKeyDown} className="py-1">
+        <div ref={effortMenuRef} className="py-1">
           {visibleLevels.map((e) => {
             const desc = e.id !== '' ? e.desc
               : (effectiveEffortKey != null && defaultEffort)
@@ -1549,7 +1568,14 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                 {modelSubmenuContent}
               </div>
             ) : (
-              <div data-testid="effort-submenu" className="w-full py-1 overflow-y-auto">
+              <div
+                data-testid="effort-submenu"
+                role={locked ? 'region' : 'menu'}
+                aria-label={locked ? '思考强度说明' : '思考强度'}
+                tabIndex={locked ? -1 : undefined}
+                onKeyDown={!locked ? onEffortMenuKeyDown : undefined}
+                className="w-full py-1 overflow-y-auto focus:outline-none"
+              >
                 {effortSubmenuContent}
               </div>
             )}
@@ -1640,9 +1666,13 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
           open={true}
           layoutSeq={hubLayoutSeq}
           testId="effort-submenu"
+          role={locked ? 'region' : 'menu'}
+          ariaLabel={locked ? '思考强度说明' : '思考强度'}
+          tabIndex={locked ? -1 : undefined}
+          onKeyDown={!locked ? onEffortMenuKeyDown : undefined}
           onMouseEnter={clearHoverTimers}
           onMouseLeave={scheduleHoverLeave}
-          className="w-52 py-1 rounded-[12px] overflow-y-auto"
+          className="w-52 py-1 rounded-[12px] overflow-y-auto focus:outline-none"
         >
           {effortSubmenuContent}
         </SideSubmenuPortal>

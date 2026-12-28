@@ -744,8 +744,9 @@ export function MessageBubble({ message, onRollback, onFork }) {
   }
 
   return (
-    <div data-cgui="message-assistant" data-testid="message-card" data-message-id={message.uuid || undefined} className="group px-6 py-4 animate-fade-up" style={{ animationDuration: '0.25s' }}>
-      <div className={`max-w-[var(--content-max)] mx-auto flex items-start ${showChatAvatar ? 'gap-3' : ''}`}>
+    <div data-testid="message-card" data-message-id={message.uuid || undefined} className="group px-6 py-4 animate-fade-up" style={{ animationDuration: '0.25s' }}>
+      <div className="max-w-[var(--content-max)] mx-auto">
+      <div data-cgui="message-assistant" className={`flex items-start ${showChatAvatar ? 'gap-3' : ''}`}>
         {showChatAvatar && (
           <div className="mt-0.5 shrink-0">
             <ProviderAvatar model={message.model} size={34} />
@@ -803,6 +804,7 @@ export function MessageBubble({ message, onRollback, onFork }) {
             </div>
           </div>
         </div>
+      </div>
       </div>
     </div>
   );

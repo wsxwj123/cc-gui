@@ -1309,10 +1309,10 @@ function TopbarWorkspacePicker() {
   const wrapRef = useRef(null);
 
   useEffect(() => {
-    if (open && hiddenProjects === null && !hiddenProjectsLoading) {
+    if (open && hiddenProjects === null && !hiddenProjectsLoading && !hiddenProjectsError) {
       void hydrateHiddenProjects();
     }
-  }, [open, hiddenProjects, hiddenProjectsLoading, hydrateHiddenProjects]);
+  }, [open, hiddenProjects, hiddenProjectsLoading, hiddenProjectsError, hydrateHiddenProjects]);
 
   const cachedHidden = useMemo(
     () => (hiddenProjects === null ? readHiddenProjectsCache() : null),
@@ -2722,65 +2722,62 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
               </span>
             );
           })()}
-        </div>
-      )}
-      {/* r11-p3-3(dsh 式):5 图标横排撤销,行尾只留 ⋯ 触发钮(hover/键盘聚焦/菜单开时可见,
-          触屏常显),全部操作收进 AnchoredPopover 菜单。菜单是 portal 自管外点/Esc 的
-          既有组件;会话行不在任何自关弹层内,无 p2-2 型误关面(SkinManagerDialog 那类
-          让位机制不需要)。删除项走既有 confirmDialog。 */}
-      {!renaming && !selMode && (
-      <div data-cgui="session-actions" className={`absolute top-1.5 right-1 flex items-center transition-opacity ${menuOpen ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100'}`}>
-        <button
-          type="button"
-          ref={menuBtnRef}
-          data-testid="session-actions-btn"
-          onClick={(e) => { e.stopPropagation(); setMenuOpen((v) => !v); }}
-          aria-label="会话操作"
-          aria-expanded={menuOpen}
-          className={`p-1 rounded-md md:bg-canvas-warm hover:bg-canvas-deep/60 transition-colors ${menuOpen ? 'bg-canvas-deep/60' : ''}`}
-          title="会话操作"
-        >
-          <MoreHorizontal size={14} className="text-ink-muted" />
-        </button>
-        {/* r11-p5-2:gap=4 紧贴行下展开(默认态不覆盖本行标题;底部不足时沿用组件既有
-            翻转逻辑);clampSelector=侧栏容器——菜单右缘 ≤ 侧栏右缘-8,窄栏宽度上限
-            侧栏宽-16,不再溢出侧栏压到会话区。 */}
-        <AnchoredPopover anchorRef={menuBtnRef} open={menuOpen} onRequestClose={() => setMenuOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} className="w-44 py-1" data-testid="session-actions-menu">
-          {/* act:可测锚用的功能名(INTERFACE §9.3)。label 会随状态翻转(置顶↔取消置顶、
-              归档↔取消归档),照文字定位必红,故按功能命名。 */}
-          {[
-            { act: 'pin', icon: <Pin size={12} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />, label: pinned ? '取消置顶' : '置顶到列表最前', disabled: isDraft, run: () => onTogglePin?.(session) },
-            { act: 'rename', icon: <Pencil size={12} className="text-ink-faint" />, label: '重命名', disabled: isDraft, run: () => startRename() },
-            { act: 'fork', icon: <GitBranch size={12} className={forking ? 'text-accent animate-spin' : 'text-ink-faint'} />, label: '分支会话', disabled: forking, run: () => onFork(session) },
-            { act: 'archive', icon: isArchived ? <ArchiveRestore size={12} className="text-accent" /> : <Archive size={12} className="text-ink-faint" />, label: isArchived ? '取消归档' : '收纳到归档页', run: () => onArchive(session) },
-          ].map((it) => (
-            <button
-              key={it.label}
-              role="menuitem"
-              data-testid={`session-actions-${it.act}`}
-              disabled={it.disabled}
-              onClick={(e) => { e.stopPropagation(); setMenuOpen(false); it.run(); }}
-              className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[0.8125rem] text-ink-soft font-body hover:bg-canvas-warm disabled:opacity-40 transition-colors"
-            >
-              {it.icon}{it.label}
-            </button>
-          ))}
-          <button
-            role="menuitem"
-            data-testid="session-actions-delete"
-            onClick={async (e) => {
-              e.stopPropagation();
-              setMenuOpen(false);
-              // r209:删除会话时服务端连带删掉它的会话记录备份(.histbak 等),确认框另起一行写明;原句不动。
-              const ok = await confirmDialog('删除该会话的本地历史记录？操作不可恢复。', { danger: true, confirmText: '删除', detail: '该会话的会话记录备份(.histbak 等)也会一并删除,删了找不回。\n子代理的对话记录和另存的工具输出也会一并删除。' });
-              if (ok) onDelete(session);
-            }}
-            className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[0.8125rem] text-error font-body hover:bg-error-subtle/60 border-t border-canvas-deep/40 mt-1 pt-1.5 transition-colors"
+          {/* r11-p3-3(dsh 式):5 图标横排撤销,行尾只留 ⋯ 触发钮(hover/键盘聚焦/菜单开时可见,
+              触屏常显),全部操作收进 AnchoredPopover 菜单。放在 session-row 内部以保证行容器作用域完整。 */}
+          {!selMode && (
+          <div
+            data-cgui="session-actions"
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            className={`absolute top-1.5 right-1 flex items-center transition-opacity ${menuOpen ? 'opacity-100' : 'opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100'}`}
           >
-            <Trash2 size={12} />删除会话
-          </button>
-        </AnchoredPopover>
-      </div>
+            <button
+              type="button"
+              ref={menuBtnRef}
+              data-testid="session-actions-btn"
+              onClick={(e) => { e.stopPropagation(); setMenuOpen((v) => !v); }}
+              aria-label="会话操作"
+              aria-expanded={menuOpen}
+              className={`p-1 rounded-md md:bg-canvas-warm hover:bg-canvas-deep/60 transition-colors ${menuOpen ? 'bg-canvas-deep/60' : ''}`}
+              title="会话操作"
+            >
+              <MoreHorizontal size={14} className="text-ink-muted" />
+            </button>
+            <AnchoredPopover anchorRef={menuBtnRef} open={menuOpen} onRequestClose={() => setMenuOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} className="w-44 py-1" data-testid="session-actions-menu">
+              {[
+                { act: 'pin', icon: <Pin size={12} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />, label: pinned ? '取消置顶' : '置顶到列表最前', disabled: isDraft, run: () => onTogglePin?.(session) },
+                { act: 'rename', icon: <Pencil size={12} className="text-ink-faint" />, label: '重命名', disabled: isDraft, run: () => startRename() },
+                { act: 'fork', icon: <GitBranch size={12} className={forking ? 'text-accent animate-spin' : 'text-ink-faint'} />, label: '分支会话', disabled: forking, run: () => onFork(session) },
+                { act: 'archive', icon: isArchived ? <ArchiveRestore size={12} className="text-accent" /> : <Archive size={12} className="text-ink-faint" />, label: isArchived ? '取消归档' : '收纳到归档页', run: () => onArchive(session) },
+              ].map((it) => (
+                <button
+                  key={it.label}
+                  role="menuitem"
+                  data-testid={`session-actions-${it.act}`}
+                  disabled={it.disabled}
+                  onClick={(e) => { e.stopPropagation(); setMenuOpen(false); it.run(); }}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[0.8125rem] text-ink-soft font-body hover:bg-canvas-warm disabled:opacity-40 transition-colors"
+                >
+                  {it.icon}{it.label}
+                </button>
+              ))}
+              <button
+                role="menuitem"
+                data-testid="session-actions-delete"
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  setMenuOpen(false);
+                  const ok = await confirmDialog('删除该会话的本地历史记录？操作不可恢复。', { danger: true, confirmText: '删除', detail: '该会话的会话记录备份(.histbak 等)也会一并删除,删了找不回。\n子代理的对话记录和另存的工具输出也会一并删除。' });
+                  if (ok) onDelete(session);
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[0.8125rem] text-error font-body hover:bg-error-subtle/60 border-t border-canvas-deep/40 mt-1 pt-1.5 transition-colors"
+              >
+                <Trash2 size={12} />删除会话
+              </button>
+            </AnchoredPopover>
+          </div>
+          )}
+        </div>
       )}
       {!selMode && expanded && hasSubagents && (
         <div className="ml-5 pl-2 border-l border-canvas-deep space-y-0.5 mb-1">
@@ -3011,9 +3008,18 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
   // 即时跟随);挂载时仍拉一次 GET 水合 store(读失败回落「不过滤」,不是「全过滤」)。
   const hiddenProjectsList = useStore((s) => s.hiddenProjects);
   useEffect(() => {
-    fetch('/api/prefs/hidden-projects').then((r) => r.json())
+    fetch('/api/prefs/hidden-projects')
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d) => useStore.getState().applyHiddenProjects([...readHiddenHashes(d)])) // 解析仍走共用纯函数
-      .catch(() => {});
+      .catch((err) => {
+        const st = useStore.getState();
+        if (st.hiddenProjects === null) {
+          useStore.setState({
+            hiddenProjectsLoading: false,
+            hiddenProjectsError: err?.message ? `隐藏列表加载失败（${err.message}）` : '隐藏列表加载失败',
+          });
+        }
+      });
   }, []);
   const hiddenHashes = useMemo(() => new Set(hiddenProjectsList), [hiddenProjectsList]);
   // r24:聚焦窗格(activeTabIndex)当前会话所属的项目 —— 新建会话的默认 cwd 跟着你**正在看**
@@ -6400,6 +6406,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const nativeAnchor = typeof CSS !== 'undefined' && !!CSS.supports?.('overflow-anchor', 'auto');
     let lastWidth = node.clientWidth;
     const ro = new ResizeObserver(() => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       const width = node.clientWidth;
       if (width !== lastWidth) {
         lastWidth = width;
@@ -6429,7 +6436,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 内容是容器的若干直接子元素(没有单一内容盒),所以逐个观察直接子元素,子元素的增删由
     // MutationObserver 跟上 —— 不改 DOM 结构(选择器、offsetTop 口径、sticky 都不受影响)。
     // 子元素被移除(如回合结束时流式气泡换成历史)不会有 RO 回调,由 MutationObserver 回调补一次重算。
-    const contentRo = new ResizeObserver(() => followLayoutChange(node));
+    const contentRo = new ResizeObserver(() => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      followLayoutChange(node);
+    });
     for (const child of node.children) contentRo.observe(child);
     const childMo = typeof MutationObserver === 'undefined' ? null : new MutationObserver((records) => {
       for (const record of records) {
@@ -8264,6 +8274,17 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                   agentTaskId: event.task_id,
                   sessionId: _ownerSid,
                 });
+              } else if (event.task_type === 'local_bash') {
+                const _prevBg = _s0.bgTasks?.[event.tool_use_id];
+                _s0.upsertBgTask(event.tool_use_id, {
+                  command: _prevBg?.command || '',
+                  description: event.description || _prevBg?.description || '',
+                  status: 'running',
+                  startedAt: _prevBg?.startedAt || Date.now(),
+                  shellId: event.task_id || _prevBg?.shellId,
+                  ...(event.output_file ? { outputPath: event.output_file } : {}),
+                  sessionId: _prevBg?.sessionId || _ownerSid,
+                });
               }
             }
             // workflow 实时可见性(v0.2.212,实测定档):Workflow 工具起的独立 runtime agent 不发
@@ -8902,16 +8923,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 }
                 // 后台任务:result 文本含 "ID: <shellId>" 和 "written to: <path>.output"。
                 // 提取后供 AgentMonitorPanel 直接 tail 那个文件(优先用返回的绝对路径原文)。
-                if (store.bgTasks[block.tool_use_id]) {
+                {
                   const txt = typeof block.content === 'string' ? block.content : JSON.stringify(block.content);
                   const idm = txt.match(/ID:\s*([A-Za-z0-9_-]+)/);
-                  // \S+? 遇第一个空格即停 → Windows 含空格用户名(C:\Users\John Doe\...)路径被截断 →
-                  // 拿不到 outputPath → 后台任务卡"运行中"。改非贪婪匹配到首个 .output,允许路径含空格。
                   const pm = txt.match(/written to:\s*(.+?\.output)/);
-                  store.upsertBgTask(block.tool_use_id, {
-                    ...(idm ? { shellId: idm[1] } : {}),
-                    ...(pm ? { outputPath: pm[1] } : {}),
-                  });
+                  if (store.bgTasks[block.tool_use_id] || (/Command running in background/i.test(txt) && (idm || pm))) {
+                    const prevBg = store.bgTasks[block.tool_use_id];
+                    store.upsertBgTask(block.tool_use_id, {
+                      ...(prevBg ? {} : { status: 'running', startedAt: Date.now(), sessionId: streamOwnerSid() }),
+                      ...(idm ? { shellId: idm[1] } : {}),
+                      ...(pm ? { outputPath: pm[1] } : {}),
+                    });
+                  }
                 }
                 // r198:出了结果 = 不再挡在前台。被转到后台的前台命令按结构化字段认(tool_use_result 是整条消息的,只有一个
                 // 工具结果时才读):结果里带 movedToBackground / bgTaskId(卡片显示「已移到后台」),并按后台命令登记进程面板。
@@ -12769,7 +12792,7 @@ ${statsScopeLabel}`;
               </div>
             </div>
             {/* P1.2 / r325: 紧随标题右侧的浅底圆角上下文/命中率胶囊 */}
-            <span data-cgui="badge-context" data-tour="ctx-badge" className="inline-flex shrink-0">
+            <span data-cgui="badge-context" data-tour="ctx-badge" className="inline-flex shrink-0 text-[0.75rem]">
               <ContextBreakdownButton
                 contextTokens={contextTokens}
                 contextWindow={contextWindow}
@@ -17203,10 +17226,13 @@ export default function App() {
   useEffect(() => {
     const html = document.documentElement;
     const apply = () => {
+      if (html.hasAttribute('data-cgui-resizing')) return;
       try {
         applyFontScaleToDocument(uiFontScale, document);
-        html.style.setProperty('--app-w', window.innerWidth + 'px');
-        html.style.setProperty('--app-h', window.innerHeight + 'px');
+        const nextW = window.innerWidth + 'px';
+        const nextH = window.innerHeight + 'px';
+        if (html.style.getPropertyValue('--app-w') !== nextW) html.style.setProperty('--app-w', nextW);
+        if (html.style.getPropertyValue('--app-h') !== nextH) html.style.setProperty('--app-h', nextH);
       } catch {}
     };
     apply();
@@ -17469,7 +17495,10 @@ export default function App() {
       ? new MutationObserver(() => schedule())
       : null;
     const ro = typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver(() => schedule())
+      ? new ResizeObserver(() => {
+        if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+        schedule();
+      })
       : null;
 
     const teardownOverlayObservers = () => {

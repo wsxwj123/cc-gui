@@ -78,7 +78,8 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
     let moved = false;
     let rafId = 0;
     let finished = false;
-    setIsDragging(true);
+    const useLiveSlot = liveSlot !== null && liveSlot !== undefined;
+    if (!useLiveSlot) setIsDragging(true);
     const resizeSession = beginResizeSession({ cursor: axis === 'x' ? 'col-resize' : 'row-resize' });
 
     const flushFrame = () => {
@@ -118,7 +119,7 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
         el.style[prop] = `${startSize}px`;
       }
       resizeSession.release();
-      setIsDragging(false);
+      if (!useLiveSlot) setIsDragging(false);
       if (activeCleanupRef.current === abortCleanup) activeCleanupRef.current = null;
       try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
     };

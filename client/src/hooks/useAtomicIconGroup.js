@@ -86,10 +86,18 @@ export function useAtomicIconGroup(containerRef, deps = [], options = {}) {
     };
 
     evaluate(true);
-    const ro = new ResizeObserver(() => evaluate(true));
+    const onResizeEnd = () => evaluate(true);
+    const ro = new ResizeObserver(() => {
+      if (typeof document !== 'undefined' && document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      evaluate(true);
+    });
     ro.observe(availEl);
     if (availEl !== groupEl) ro.observe(groupEl);
-    return () => ro.disconnect();
+    window.addEventListener('cgui:resize-end', onResizeEnd);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', onResizeEnd);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [disabled, hysteresis, minTextWidth, reservePx, ...deps]);
 
@@ -393,17 +401,22 @@ export function useAtomicTopbarGroups(headerRef, groupRefs, deps = [], options =
     measureAll();
     evaluateFromCache();
 
-    // 纯 resize 仅合帧读缓存评估，严禁在 resize 回调中切换 DOM 类重测导致回流震荡
+    // 纯 resize 仅合帧读缓存评估，严禁在 resize 回调中切换 DOM 类重测导致回流震荡；拖拽期间跳过，松手后补量
+    const onResizeEnd = () => evaluateFromCache();
     const ro = new ResizeObserver(() => {
+      if (typeof document !== 'undefined' && document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       if (rafId) cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(() => {
         rafId = 0;
+        if (typeof document !== 'undefined' && document.documentElement?.hasAttribute('data-cgui-resizing')) return;
         evaluateFromCache();
       });
     });
     ro.observe(header);
+    window.addEventListener('cgui:resize-end', onResizeEnd);
     return () => {
       ro.disconnect();
+      window.removeEventListener('cgui:resize-end', onResizeEnd);
       if (rafId) cancelAnimationFrame(rafId);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

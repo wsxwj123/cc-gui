@@ -100,11 +100,19 @@ export function applyFontScaleToDocument(scale, doc = typeof document !== 'undef
   if (!doc || !doc.documentElement) return meta;
   const root = doc.documentElement;
   try {
-    root.style.zoom = '';
-    root.style.setProperty('--ui-zoom', '1');
-    root.style.setProperty('--ui-font-scale', String(meta.value));
-    root.setAttribute('data-cgui-font-scale', meta.id);
-    root.style.fontSize = `${16 * meta.value}px`;
+    if (root.style.zoom !== '') root.style.zoom = '';
+    const nextScale = String(meta.value);
+    const nextFs = `${16 * meta.value}px`;
+    if (typeof root.style.getPropertyValue !== 'function' || root.style.getPropertyValue('--ui-zoom') !== '1') {
+      root.style.setProperty('--ui-zoom', '1');
+    }
+    if (typeof root.style.getPropertyValue !== 'function' || root.style.getPropertyValue('--ui-font-scale') !== nextScale) {
+      root.style.setProperty('--ui-font-scale', nextScale);
+    }
+    if (typeof root.getAttribute !== 'function' || root.getAttribute('data-cgui-font-scale') !== meta.id) {
+      root.setAttribute('data-cgui-font-scale', meta.id);
+    }
+    if (root.style.fontSize !== nextFs) root.style.fontSize = nextFs;
   } catch {}
   return meta;
 }

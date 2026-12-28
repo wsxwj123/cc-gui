@@ -43,6 +43,34 @@ import {
 import { pickDirectory, isTauri } from '../utils/pickDirectory.js';
 import { completionTracker, subscribeDots, getDotsVersion } from '../utils/sessionDots.js';
 import { AnchoredPopover } from './SessionSelectors.jsx';
+
+const SidebarSearchBox = React.memo(function SidebarSearchBox({ value, onChange }) {
+  return (
+    <div className="relative">
+      <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-ghost" />
+      <input
+        type="text"
+        placeholder="搜索工作区 / 会话 / 消息 (≥2 字符)..."
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        data-cgui="sidebar-search"
+        className={`w-full bg-canvas border border-canvas-sunken rounded-lg pl-8 ${value ? 'pr-7' : 'pr-3'} py-1.5 text-xs text-ink placeholder-ink-ghost focus:outline-none focus:border-accent/40 font-body`}
+      />
+      {value && (
+        <button
+          type="button"
+          data-cgui="sidebar-search-clear"
+          onClick={() => onChange('')}
+          title="清空搜索"
+          aria-label="清空搜索"
+          className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-ink-ghost hover:text-ink-soft"
+        >
+          <X size={12} />
+        </button>
+      )}
+    </div>
+  );
+});
 import { escYieldCardId, isEditableTarget } from '../utils/escAction.js';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 // 循环 import(App.jsx ⇄ 本文件)安全性:这些都是 App.jsx 的模块级 function 声明
@@ -437,7 +465,7 @@ export function UnifiedSidebar() {
   useEffect(() => {
     let active = true;
     fetch('/api/prefs/hidden-projects')
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((d) => {
         if (!active || !d) return;
         const serverSet = new Set(Array.isArray(d.hidden) ? d.hidden : []);
@@ -453,7 +481,16 @@ export function UnifiedSidebar() {
           useStore.getState().applyHiddenProjects([...serverSet]);
         }
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (!active) return;
+        const st = useStore.getState();
+        if (st.hiddenProjects === null) {
+          useStore.setState({
+            hiddenProjectsLoading: false,
+            hiddenProjectsError: err?.message ? `隐藏列表加载失败（${err.message}）` : '隐藏列表加载失败',
+          });
+        }
+      })
       .finally(() => {
         if (active) setHiddenLoaded(true);
       });
@@ -2128,29 +2165,7 @@ export function UnifiedSidebar() {
             </button>
           </div>
         </div>
-        <div className="relative">
-          <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-ghost" />
-          <input
-            type="text"
-            placeholder="搜索工作区 / 会话 / 消息 (≥2 字符)..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            data-cgui="sidebar-search"
-            className={`w-full bg-canvas border border-canvas-sunken rounded-lg pl-8 ${searchQuery ? 'pr-7' : 'pr-3'} py-1.5 text-xs text-ink placeholder-ink-ghost focus:outline-none focus:border-accent/40 font-body`}
-          />
-          {searchQuery && (
-            <button
-              type="button"
-              data-cgui="sidebar-search-clear"
-              onClick={() => setSearchQuery('')}
-              title="清空搜索"
-              aria-label="清空搜索"
-              className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-ink-ghost hover:text-ink-soft"
-            >
-              <X size={12} />
-            </button>
-          )}
-        </div>
+        <SidebarSearchBox value={searchQuery} onChange={setSearchQuery} />
       </div>
       {sidebarNotice && (
         <div
