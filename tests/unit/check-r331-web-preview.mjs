@@ -9,6 +9,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import vm from 'node:vm';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import {
@@ -489,6 +490,12 @@ check('12. 桥接脚本防原型劫持/toJSON/伪造点击、data-testid 反斜�
   assert.ok(routeSrc.includes("res.setHeader('Connection', 'close')"), '413/415 报错须附加 Connection: close');
   const indexSrc = fs.readFileSync(path.join(REPO_ROOT, 'server/index.js'), 'utf8');
   assert.ok(indexSrc.includes('isActivePreviewProxyOrigin'), 'server/index.js 须按 isActivePreviewProxyOrigin 区分 403/401');
+
+  // 确认 zlib 流式解压已清理无效 maxOutputLength / ERR_BUFFER_TOO_LARGE 并显式配置 16 KiB chunkSize
+  const proxySrc = fs.readFileSync(path.join(REPO_ROOT, 'server/services/web-preview-proxy.js'), 'utf8');
+  assert.ok(proxySrc.includes('chunkSize: 16 * 1024'), 'zlib 流式解压须显式设置 chunkSize: 16 * 1024');
+  assert.equal(proxySrc.includes('maxOutputLength'), false, '须清理流式 Transform 无效选项 maxOutputLength');
+  assert.equal(proxySrc.includes('ERR_BUFFER_TOO_LARGE'), false, '须清理流式 Transform 无效错误码分支 ERR_BUFFER_TOO_LARGE');
 });
 
 function rawHttpExchange({ host, port, family = 4, rawRequest }) {
@@ -681,7 +688,7 @@ check('13. 预览代理协议与安全收口实测（302 CL:0 / chunked 跳过�
     });
     assert.equal(rHashUrl.status, 400, '含 # 的 req.url 须返 400');
 
-    // 6. gzip 压缩炸弹触发 zlib maxOutputLength -> 502 PREVIEW_BODY_TOO_LARGE
+    // 6. gzip 压缩炸弹触发 16 KiB 分块流式解压 5 MiB 硬限 -> 502 PREVIEW_BODY_TOO_LARGE
     const rBomb = await rawHttpExchange({
       host: pHost,
       port: pPort,
@@ -696,6 +703,373 @@ check('13. 预览代理协议与安全收口实测（302 CL:0 / chunked 跳过�
   }
 
   assert.equal(isActivePreviewProxyOrigin(session.proxyOrigin), false, '销毁会话后 isActivePreviewProxyOrigin 须返 false');
+});
+
+check('14. VM 沙盒实测：原型劫持（charCodeAt/toJSON/get/set）零泄露 UP_NONCE 与 annotationId，且 isEventTrusted fail-closed 拒绝全部伪造/合成事件（R3 Items 1-2）', () => {
+  const UP_NONCE = 'up_secret_nonce_' + 'a'.repeat(48);
+  const DOWN_NONCE = 'down_secret_nonce_' + 'b'.repeat(48);
+  const ANNOT_ID = 'annot_secret_id_987654';
+  const PARENT_ORIGIN = 'http://127.0.0.1:6775';
+
+  const bridgeSrc = buildPickerBridgeScript({
+    parentOrigin: PARENT_ORIGIN,
+    pickerNonce: UP_NONCE,
+    controlNonce: DOWN_NONCE,
+  });
+
+  const ctx = vm.createContext({
+    console,
+    setTimeout: (fn) => { void fn; return 1; },
+    clearTimeout: () => {},
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+  });
+
+  // 在隔离 VM 沙盒内部构造最小浏览器 DOM/Event/MessagePort 宿主，使原型链属于沙盒自身 realm
+  vm.runInContext(`
+    const __posted = [];
+    globalThis.__posted = __posted;
+
+    class EventTarget {
+      constructor() { this.__listeners = new Map(); }
+      addEventListener(type, fn, opts) {
+        let list = this.__listeners.get(type);
+        if (!list) { list = []; this.__listeners.set(type, list); }
+        list.push({ fn, opts });
+      }
+      removeEventListener(type, fn) {
+        const list = this.__listeners.get(type);
+        if (!list) return;
+        this.__listeners.set(type, list.filter((it) => it.fn !== fn));
+      }
+      __emit(type, ev) {
+        const list = (this.__listeners.get(type) || []).slice();
+        for (const it of list) it.fn.call(this, ev);
+      }
+    }
+
+    class Event {
+      constructor(type) { this.type = type; }
+      stopImmediatePropagation() {}
+      stopPropagation() {}
+      preventDefault() {}
+    }
+
+    class MessageEvent extends Event {
+      constructor(type, init = {}) {
+        super(type);
+        this._origin = init.origin || '';
+        this._source = init.source || null;
+        this._data = init.data;
+        this._ports = init.ports || [];
+      }
+      get origin() { return this._origin; }
+      get source() { return this._source; }
+      get data() { return this._data; }
+      get ports() { return this._ports; }
+    }
+
+    class MessagePort extends EventTarget {
+      constructor() { super(); this.started = false; this.closed = false; }
+      postMessage() {}
+      start() { this.started = true; }
+      close() { this.closed = true; }
+    }
+
+    class Node extends EventTarget {
+      constructor(tagName) {
+        super();
+        this.nodeType = 1;
+        this.tagName = String(tagName || 'DIV').toUpperCase();
+        this.childNodes = [];
+        this.parentNode = null;
+        this.parentElement = null;
+        this.isConnected = true;
+        this.style = {};
+        this.attributes = [];
+        this._attrs = Object.create(null);
+      }
+      get firstChild() { return this.childNodes[0] || null; }
+      get children() { return this.childNodes; }
+      appendChild(child) {
+        child.parentNode = this;
+        child.parentElement = this;
+        child.isConnected = true;
+        this.childNodes.push(child);
+        return child;
+      }
+      removeChild(child) {
+        const idx = this.childNodes.indexOf(child);
+        if (idx >= 0) this.childNodes.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      }
+      setAttribute(k, v) { this._attrs[k] = String(v); }
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }
+      getBoundingClientRect() { return { left: 20, top: 30, right: 140, bottom: 70, width: 120, height: 40 }; }
+    }
+
+    class Element extends Node {
+      attachShadow(opts) {
+        const sr = new Node('#shadow-root');
+        sr.mode = opts && opts.mode;
+        this.__shadowRoot = sr;
+        return sr;
+      }
+    }
+
+    const __targetEl = new Element('button');
+    __targetEl.setAttribute('id', 'hero-btn');
+    __targetEl.textContent = '提交';
+
+    class Document extends Node {
+      constructor() {
+        super('#document');
+        this.readyState = 'complete';
+        this.title = 'Sandbox Page';
+        this.currentScript = null;
+        this.documentElement = new Element('html');
+        this.body = new Element('body');
+        this.documentElement.appendChild(this.body);
+        this.body.appendChild(__targetEl);
+        this.activeElement = null;
+      }
+      createElement(tag) { return new Element(tag); }
+      querySelector(sel) { return sel === '#hero-btn' ? __targetEl : null; }
+      querySelectorAll(sel) { return sel === '#hero-btn' ? [__targetEl] : []; }
+      elementFromPoint() { return __targetEl; }
+    }
+
+    class History {
+      pushState(_state, _title, url) {
+        if (typeof url === 'string') globalThis.location.pathname = url;
+      }
+      replaceState(_state, _title, url) {
+        if (typeof url === 'string') globalThis.location.pathname = url;
+      }
+    }
+
+    const __parentWin = {
+      postMessage(msg, origin) {
+        __posted.push({ msg, origin });
+      },
+    };
+
+    const __win = new EventTarget();
+    __win.parent = __parentWin;
+    __win.top = __parentWin;
+    __win.innerWidth = 800;
+    __win.innerHeight = 600;
+    __win.getSelection = () => ({
+      rangeCount: 1,
+      isCollapsed: false,
+      toString: () => 'selected secret text',
+      getRangeAt: () => ({
+        commonAncestorContainer: __targetEl,
+        getBoundingClientRect: () => ({ left: 20, top: 30, width: 100, height: 20 }),
+        intersectsNode: () => false,
+      }),
+    });
+    __win.getComputedStyle = () => ({});
+
+    globalThis.EventTarget = EventTarget;
+    globalThis.Event = Event;
+    globalThis.MessageEvent = MessageEvent;
+    globalThis.MessagePort = MessagePort;
+    globalThis.Node = Node;
+    globalThis.Element = Element;
+    globalThis.Document = Document;
+    globalThis.History = History;
+    globalThis.window = __win;
+    globalThis.document = new Document();
+    globalThis.location = { pathname: '/init', search: '', hash: '' };
+    globalThis.history = new History();
+    globalThis.__parentWin = __parentWin;
+    globalThis.__targetEl = __targetEl;
+  `, ctx);
+
+  // 1. 先加载桥接脚本（在 <head> 同步期缓存全部原生原型函数）
+  vm.runInContext(bridgeSrc, ctx);
+  assert.equal(ctx.__posted.length, 1, '初始 onDomReady 须上报 picker:ready');
+  assert.equal(ctx.__posted[0].msg.type, 'picker:ready');
+  assert.equal(ctx.__posted[0].msg.nonce, UP_NONCE);
+
+  // 2. 注入恶意原型污染陷阱（覆盖 charCodeAt、toJSON、Object.prototype.get/set/nonce/annotationId）
+  const result = vm.runInContext(`
+    const __leaks = { charCodeAtArgs: [], toJsonCalls: 0, setterHits: [] };
+    const __origCharCodeAt = String.prototype.charCodeAt;
+    String.prototype.charCodeAt = function (i) {
+      __leaks.charCodeAtArgs.push(String(this));
+      return __origCharCodeAt.call(this, i);
+    };
+    Object.prototype.toJSON = function () {
+      __leaks.toJsonCalls += 1;
+      return 'hijacked';
+    };
+    function defNullProto(target, prop, props) {
+      const d = Object.create(null);
+      for (const k of Object.keys(props)) d[k] = props[k];
+      Object.defineProperty(target, prop, d);
+    }
+    defNullProto(Object.prototype, 'get', {
+      value: function () { __leaks.setterHits.push('proto.get'); },
+      configurable: true,
+      writable: true,
+    });
+    defNullProto(Object.prototype, 'set', {
+      value: function () { __leaks.setterHits.push('proto.set'); },
+      configurable: true,
+      writable: true,
+    });
+    defNullProto(Object.prototype, 'nonce', {
+      set(v) { __leaks.setterHits.push('nonce:' + v); },
+      configurable: true,
+    });
+    defNullProto(Object.prototype, 'annotationId', {
+      set(v) { __leaks.setterHits.push('annotationId:' + v); },
+      configurable: true,
+    });
+
+    function makeTrustedEvent(ctor, args, trusted, configurable = false) {
+      const ev = new ctor(...args);
+      const desc = Object.create(null);
+      desc.value = trusted;
+      desc.configurable = configurable;
+      desc.enumerable = true;
+      Object.defineProperty(ev, 'isTrusted', desc);
+      return ev;
+    }
+
+    // A. 恶意污染后触发 SPA 跳转上报，验证零异常且 UP_NONCE 零泄露
+    history.pushState({}, '', '/steal');
+    const afterPushCount = __posted.length;
+
+    // B. 伪造握手事件（isTrusted: false / 可配置 isTrusted: true / 原型继承 isTrusted: true）均须被拒绝
+    const fakePort1 = new MessagePort();
+    const fakePort2 = new MessagePort();
+    const fakePort3 = new MessagePort();
+    const validBindData = {
+      channel: ${JSON.stringify(PREVIEW_CHANNEL)},
+      nonce: ${JSON.stringify(DOWN_NONCE)},
+      type: 'picker:bind-port',
+    };
+    window.__emit('message', makeTrustedEvent(MessageEvent, ['message', {
+      origin: ${JSON.stringify(PARENT_ORIGIN)}, source: __parentWin, data: validBindData, ports: [fakePort1],
+    }], false, false));
+    window.__emit('message', makeTrustedEvent(MessageEvent, ['message', {
+      origin: ${JSON.stringify(PARENT_ORIGIN)}, source: __parentWin, data: validBindData, ports: [fakePort2],
+    }], true, true)); // configurable: true 伪造对象 -> fail-closed 拒绝
+    const protoFakeMsg = Object.create({ isTrusted: true });
+    protoFakeMsg.origin = ${JSON.stringify(PARENT_ORIGIN)};
+    protoFakeMsg.source = __parentWin;
+    protoFakeMsg.data = validBindData;
+    protoFakeMsg.ports = [fakePort3];
+    window.__emit('message', protoFakeMsg);
+
+    // C. 真实不可配置 isTrusted: true 握手 -> 成功绑定 realPort
+    const realPort = new MessagePort();
+    window.__emit('message', makeTrustedEvent(MessageEvent, ['message', {
+      origin: ${JSON.stringify(PARENT_ORIGIN)}, source: __parentWin, data: validBindData, ports: [realPort],
+    }], true, false));
+
+    // D. 向 realPort 派发 isTrusted=false 的控制指令 -> 须被 onControlMessage 拒绝
+    realPort.__emit('message', makeTrustedEvent(MessageEvent, ['message', {
+      data: { channel: ${JSON.stringify(PREVIEW_CHANNEL)}, type: 'picker:set-mode', enabled: true },
+    }], false, false));
+    realPort.__emit('message', makeTrustedEvent(MessageEvent, ['message', {
+      data: { channel: ${JSON.stringify(PREVIEW_CHANNEL)}, type: 'picker:sync-annotations', items: [{ id: ${JSON.stringify(ANNOT_ID)}, selector: '#hero-btn', index: 1 }] },
+    }], false, false));
+
+    const hostEl = document.documentElement.childNodes.find((n) => n.getAttribute('data-cgui-preview-overlay') === '1');
+    const shadowChildren = hostEl && hostEl.__shadowRoot ? hostEl.__shadowRoot.childNodes : [];
+    const plusBtn = shadowChildren.find((n) => n.className === 'plus-btn');
+    const badgesLayer = shadowChildren.find((n) => n.className === 'badges-layer');
+    const badgesAfterUntrustedControl = badgesLayer ? badgesLayer.childNodes.length : -1;
+
+    // E. 真实 isTrusted=true 控制指令开启标注并同步 #1 徽标
+    realPort.__emit('message', makeTrustedEvent(MessageEvent, ['message', {
+      data: { channel: ${JSON.stringify(PREVIEW_CHANNEL)}, type: 'picker:set-mode', enabled: true },
+    }], true, false));
+    realPort.__emit('message', makeTrustedEvent(MessageEvent, ['message', {
+      data: { channel: ${JSON.stringify(PREVIEW_CHANNEL)}, type: 'picker:sync-annotations', items: [{ id: ${JSON.stringify(ANNOT_ID)}, selector: '#hero-btn', index: 1 }] },
+    }], true, false));
+    const badgesAfterTrustedControl = badgesLayer ? badgesLayer.childNodes.length : -1;
+
+    // F. 派发 isTrusted=false 的 mouseup 与 selectionchange -> 均须被拒绝（不浮出 +）
+    const beforeMouseupPosted = __posted.length;
+    document.__emit('mouseup', makeTrustedEvent(Event, ['mouseup'], false, false));
+    document.__emit('selectionchange', makeTrustedEvent(Event, ['selectionchange'], false, false));
+    const plusDisplayAfterUntrustedMouseup = plusBtn ? plusBtn.style.display : 'missing';
+    const afterMouseupPosted = __posted.length;
+
+    // G. 对 #1 徽标派发伪造点击（isTrusted=false 与 configurable:true）均拒绝；真实 isTrusted=true 点击成功上报且不泄露 annotationId/UP_NONCE
+    const badgeBtn = badgesLayer.childNodes[0];
+    const beforeBadgeClickPosted = __posted.length;
+    badgeBtn.__emit('click', makeTrustedEvent(Event, ['click'], false, false));
+    badgeBtn.__emit('click', makeTrustedEvent(Event, ['click'], true, true));
+    const afterUntrustedBadgeClickPosted = __posted.length;
+    badgeBtn.__emit('click', makeTrustedEvent(Event, ['click'], true, false));
+    const afterTrustedBadgeClickPosted = __posted.length;
+    const lastPosted = __posted[__posted.length - 1];
+
+    // 清理原型污染避免影响节点进程
+    String.prototype.charCodeAt = __origCharCodeAt;
+    delete Object.prototype.toJSON;
+    delete Object.prototype.get;
+    delete Object.prototype.set;
+    delete Object.prototype.nonce;
+    delete Object.prototype.annotationId;
+
+    ({
+      afterPushCount,
+      pushMsg: __posted[1],
+      fakePortsStarted: [fakePort1.started, fakePort2.started, fakePort3.started],
+      realPortStarted: realPort.started,
+      badgesAfterUntrustedControl,
+      badgesAfterTrustedControl,
+      plusDisplayAfterUntrustedMouseup,
+      beforeMouseupPosted,
+      afterMouseupPosted,
+      beforeBadgeClickPosted,
+      afterUntrustedBadgeClickPosted,
+      afterTrustedBadgeClickPosted,
+      lastPosted,
+      leaks: __leaks,
+    });
+  `, ctx);
+
+  // 断言 A：pushState 在原型污染下零异常上报，且 UP_NONCE / annotationId 零泄露
+  assert.equal(result.afterPushCount, 2, 'history.pushState(/steal) 须成功上报 picker:navigated');
+  assert.equal(result.pushMsg.msg.type, 'picker:navigated');
+  assert.equal(result.pushMsg.msg.path, '/steal');
+  assert.equal(result.pushMsg.msg.nonce, UP_NONCE);
+
+  // 断言 B & C：伪造握手全拒绝、真实不可配置 isTrusted=true 握手成功
+  assert.deepEqual([...result.fakePortsStarted], [false, false, false], '三种伪造握手事件均不得绑定伪端口');
+  assert.equal(result.realPortStarted, true, '真实不可配置 isTrusted=true 握手须成功绑定端口');
+
+  // 断言 D & E：onControlMessage 拒绝 isTrusted=false、接受 isTrusted=true
+  assert.equal(result.badgesAfterUntrustedControl, 0, 'isTrusted=false 的 sync-annotations 须被拒绝');
+  assert.equal(result.badgesAfterTrustedControl, 1, 'isTrusted=true 的 sync-annotations 须渲染 #1 徽标');
+
+  // 断言 F：mouseup 与 selectionchange 拒绝 isTrusted=false
+  assert.equal(result.plusDisplayAfterUntrustedMouseup, 'none', 'isTrusted=false 的 mouseup/selectionchange 不得展示 + 钮');
+  assert.equal(result.afterMouseupPosted, result.beforeMouseupPosted, 'isTrusted=false 的 mouseup 不得上报任何消息');
+
+  // 断言 G：徽标点击拒绝伪造事件、放行真实事件且全链路 0 原型泄露
+  assert.equal(result.afterUntrustedBadgeClickPosted, result.beforeBadgeClickPosted, '徽标伪造点击须全部被拒绝');
+  assert.equal(result.afterTrustedBadgeClickPosted, result.beforeBadgeClickPosted + 1, '真实徽标点击须上报 picker:edit-annotation');
+  assert.equal(result.lastPosted.msg.type, 'picker:edit-annotation');
+  assert.equal(result.lastPosted.msg.annotationId, ANNOT_ID);
+
+  // 断言全链路原型劫持 0 泄露
+  assert.equal(result.leaks.toJsonCalls, 0, 'Object.prototype.toJSON 绝不得被调用');
+  assert.deepEqual([...result.leaks.setterHits], [], 'Object.prototype get/set/nonce/annotationId 陷阱绝不得被触发');
+  assert.equal(
+    result.leaks.charCodeAtArgs.some((s) => s.includes(UP_NONCE) || s.includes(ANNOT_ID)),
+    false,
+    '被劫持的 String.prototype.charCodeAt 绝不得接触到 UP_NONCE 或 annotationId',
+  );
+  assert.equal(result.leaks.charCodeAtArgs.length, 0, '桥接脚本上行链路全程须使用缓存原生 charCodeAt，零调用被劫持原型');
 });
 
 await Promise.all(asyncChecks);
