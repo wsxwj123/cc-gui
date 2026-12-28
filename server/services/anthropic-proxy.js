@@ -37,7 +37,7 @@ import { readDisableResponseCompressionSync } from '../utils/prefs-json.js';
 // Fixed loopback port (distinct from openai-proxy's 8788) so the URL written into
 // settings.json survives watchdog restarts. Ephemeral fallback if it's taken.
 export const ANTHROPIC_PROXY_PORT = 8789;
-const RESERVED_ANTHROPIC_PROXY_PORTS = new Set([6677, 6689, 6710, 8788, 8798, 8799]);
+const RESERVED_ANTHROPIC_PROXY_PORTS = new Set([6677, 6689, 6710, 8788, 8790, 8798, 8799]);
 const MAX_TOTAL_UPSTREAM_ATTEMPTS = 6;
 const MAX_DISTINCT_KEYS_PER_REQ = 5;
 const FAILOVER_BUDGET_MS = 30_000;
@@ -162,16 +162,35 @@ export function normalizeMessagesForCompat(body) {
   // 会把空 thinking 翻成空 reasoning_content 下发 —— 三路不一致,空 thinking 块
   // 泄漏到严格端点同样可能 400。现两路 proxy 与 session-repair 对齐:空 thinking
   // 一律丢弃(非空 thinking 保留,deepseek 系上游要求 thinking 轮次回传)。
+  const mergedAfterDelete = new WeakSet();
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i];
     if (!m || !Array.isArray(m.content)) continue;
     const orig = m.content;
     const kept = orig.filter((c) => !(c && typeof c === 'object'
       && ((c.type === 'text' && (!c.text || String(c.text).trim() === ''))
-        || (c.type === 'thinking' && (!c.thinking || String(c.thinking).trim() === '')))));
+        || (c.type === 'thinking' && (!c.thinking || String(c.thinking).trim() === '' || c.signature === '')))));
     if (kept.length === orig.length) continue;
-    if (kept.length === 0) { msgs.splice(i, 1); patched++; }
-    else { m.content = kept; patched++; }
+    if (kept.length === 0) {
+      msgs.splice(i, 1);
+      if (i > 0 && i < msgs.length && msgs[i] && typeof msgs[i] === 'object') {
+        mergedAfterDelete.add(msgs[i]);
+      }
+      patched++;
+    } else {
+      m.content = kept;
+      patched++;
+    }
+  }
+  // 因剔除变空消息而新产生的相邻同角色消息，兼容 string/array 形态合并（不改变原生相邻 string user 的既有契约）。
+  for (let i = msgs.length - 1; i > 0; i--) {
+    const prev = msgs[i - 1], cur = msgs[i];
+    if (!cur || typeof cur !== 'object' || !mergedAfterDelete.has(cur)) continue;
+    if (!prev || prev.role !== cur.role) continue;
+    const a = Array.isArray(prev.content) ? prev.content : [{ type: 'text', text: String(prev.content ?? '') }];
+    const b = Array.isArray(cur.content) ? cur.content : [{ type: 'text', text: String(cur.content ?? '') }];
+    prev.content = [...a, ...b];
+    msgs.splice(i, 1);
   }
 
   // r9-fix: 跨协议 provider 切换时,历史里的 document 块(CLI 读 PDF/文档注入的
@@ -333,7 +352,46 @@ export function normalizeMessagesForCompat(body) {
   return Buffer.from(JSON.stringify(parsed));
 }
 
-// r151m:claude 名兜底映射。只在真的发生映射时重新序列化,未映射请求逐字节不动
+// r328b: 收到严格验签 Anthropic 中转返回 HTTP 400 思考签名错误时，剥离历史全部 thinking 块、
+// 剔除变空消息并合并因此产生的相邻同角色消息，用于同 Key 原地单次重试。
+const THINKING_SIGNATURE_400_RE = /invalid signature in thinking|thinking[^.\n]{0,80}signature|signature[^.\n]{0,80}required/i;
+
+export function stripAllThinkingFromAnthropicBody(body) {
+  let parsed;
+  try { parsed = JSON.parse(body.toString('utf-8')); } catch { return { changed: false, empty: false, body }; }
+  if (!parsed || !Array.isArray(parsed.messages)) return { changed: false, empty: false, body };
+
+  let changed = false;
+  const nextMsgs = [];
+  for (const m of parsed.messages) {
+    if (!m || typeof m !== 'object') continue;
+    if (!Array.isArray(m.content)) {
+      nextMsgs.push(m);
+      continue;
+    }
+    const kept = m.content.filter((c) => !(c && typeof c === 'object' && c.type === 'thinking'));
+    if (kept.length !== m.content.length) changed = true;
+    if (kept.length === 0) continue;
+    nextMsgs.push({ ...m, content: kept });
+  }
+  if (!changed) return { changed: false, empty: false, body };
+
+  const merged = [];
+  for (const m of nextMsgs) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.role === m.role) {
+      const a = Array.isArray(prev.content) ? prev.content : [{ type: 'text', text: String(prev.content ?? '') }];
+      const b = Array.isArray(m.content) ? m.content : [{ type: 'text', text: String(m.content ?? '') }];
+      prev.content = [...a, ...b];
+    } else {
+      merged.push(m);
+    }
+  }
+
+  if (merged.length === 0) return { changed: true, empty: true, body };
+  parsed.messages = merged;
+  return { changed: true, empty: false, body: Buffer.from(JSON.stringify(parsed)) };
+}
 // (保证既有 normalize/user_id 的「无改动就不重写 body」性质不被本功能破坏)。
 // 响应透传不在此处理:Anthropic 形态上游会看到映射后的模型,响应里的 model 因此是
 // 上游模型名(与 OpenAI 代理回译路径不同,见验收报告偏差说明)。
@@ -505,6 +563,8 @@ async function handle(req, clientRes) {
   const triedKeyIds = new Set();
   let totalAttempts = 0;
   let failoverTried = 0;
+  let thinkingStrippedRetry = false;
+  let currentBody = body;
 
   const canTryNextKey = (diag) => {
     if (clientGone || singleKeyMode || !isMessagesPost || !diag.failoverable) return false;
@@ -547,7 +607,7 @@ async function handle(req, clientRes) {
       upstreamResp = await fetch(url, {
         method: req.method,
         headers: makeAuthHeaders(pickedSlot.key),
-        body,
+        body: currentBody,
         signal: ac.signal,
         redirect: 'manual',
       }).finally(() => clearTimeout(timer));
@@ -618,6 +678,23 @@ async function handle(req, clientRes) {
         extraHeaders['Retry-After'] = String(Math.max(1, Math.ceil(diag.retryAfterMs / 1000)));
       }
       lastErrorState = { status: upstreamResp.status, ct, buf, overflow, extraHeaders, diag };
+      // r328b: 跨 Provider 切回严格验签的第三方 Anthropic 中转遇 400 思考签名错误时，
+      // 同 Key 反应式剥离全部历史 thinking 块、剔除变空消息并合并相邻同角色后重试 1 次（不标 Key 故障）。
+      if (
+        isMessagesPost
+        && upstreamResp.status === 400
+        && !thinkingStrippedRetry
+        && totalAttempts < MAX_TOTAL_UPSTREAM_ATTEMPTS
+        && (failoverTried === 0 || (FAILOVER_BUDGET_MS - (Date.now() - startedAt)) > 1000)
+        && THINKING_SIGNATURE_400_RE.test(`${reason.message}\n${errText}`.slice(0, 4096))
+      ) {
+        const stripped = stripAllThinkingFromAnthropicBody(currentBody);
+        if (stripped.changed && !stripped.empty) {
+          thinkingStrippedRetry = true;
+          currentBody = stripped.body;
+          continue;
+        }
+      }
       if (isMessagesPost) {
         pool.markFailure(pickedSlot.id, {
           category: diag.category,

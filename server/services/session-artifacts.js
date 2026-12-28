@@ -64,6 +64,11 @@ export const PROTECTED_HOME_RELPATHS = Object.freeze([
   '.claude-gui/network.json',
   '.claude-gui/custom-providers.json',
   '.claude-gui/image-providers.json',
+  '.claude-gui/gemini-thought-sigs.json',
+  '.claude-gui/gemini-active.json',
+  '.claude-gui/openai-active.json',
+  '.claude-gui/anthropic-active.json',
+  '.claude-gui/active-provider.json',
   '.claude/settings.json',
   '.claude/settings.local.json',
   '.claude/.credentials.json',
@@ -231,6 +236,9 @@ function extractRelativeSegments(targetPath, baseDir, { caseInsensitive = true, 
 const homeRealCache = new Map();
 const configDirRealCache = new Map();
 const runtimeRealCache = new Map();
+const runtimeEstRealCache = new Map();
+const runtimeNegCache = new Map();
+const RUNTIME_NEG_TTL_MS = 60_000;
 const MAX_HOME_REAL_CACHE = 32;
 
 function pushMacSystemAliases(out, raw, { caseInsensitive = true, platform = process.platform } = {}) {
@@ -264,6 +272,32 @@ function cacheBoundedSet(map, key, val) {
   map.set(key, val);
 }
 
+async function resolveMissingRuntimeParentReal(targetDir) {
+  const deadline = Date.now() + PATH_GATE_TIMEOUT_MS;
+  let cur = dirname(targetDir);
+  const tail = [targetDir.slice(cur.length).replace(/^[/\\]+/, '')];
+  for (;;) {
+    const rem = deadline - Date.now();
+    if (rem <= 0) return { transient: true, estReal: null };
+    const pr = await realpathOutcome(cur, { timeoutMs: rem, stuckKind: 'probe' });
+    if (pr.real) {
+      return { transient: false, estReal: tail.length ? join(pr.real, ...tail.reverse()) : pr.real };
+    }
+    if (pr.timedOut || pr.error?.code !== 'ENOENT') {
+      return { transient: true, estReal: null };
+    }
+    const parent = dirname(cur);
+    if (parent === cur) return { transient: false, estReal: null };
+    tail.push(cur.slice(parent.length).replace(/^[/\\]+/, ''));
+    cur = parent;
+  }
+}
+
+export function getCachedHomeReal(homeOverride) {
+  const home = typeof homeOverride === 'string' && homeOverride ? homeOverride : homedir();
+  return homeRealCache.get(home) || null;
+}
+
 export async function ensureHomeRealCached(homeOverride, configDirOverride = null) {
   const home = typeof homeOverride === 'string' && homeOverride ? homeOverride : homedir();
   const effConfigDir = resolveEffConfigDir(home, configDirOverride, homeOverride);
@@ -276,8 +310,19 @@ export async function ensureHomeRealCached(homeOverride, configDirOverride = nul
     if (cr.real) cacheBoundedSet(configDirRealCache, effConfigDir, cr.real);
   }
   if (typeof RUNTIME_DIR === 'string' && RUNTIME_DIR && !runtimeRealCache.has(RUNTIME_DIR) && isNativeOsAbsolute(RUNTIME_DIR)) {
-    const rt = await realpathOutcome(RUNTIME_DIR, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
-    if (rt.real) cacheBoundedSet(runtimeRealCache, RUNTIME_DIR, rt.real);
+    const negAt = runtimeNegCache.get(RUNTIME_DIR);
+    if (!negAt || Date.now() - negAt >= RUNTIME_NEG_TTL_MS) {
+      const rt = await realpathOutcome(RUNTIME_DIR, { timeoutMs: PATH_GATE_TIMEOUT_MS, stuckKind: 'probe' });
+      if (rt.real) {
+        cacheBoundedSet(runtimeRealCache, RUNTIME_DIR, rt.real);
+        runtimeEstRealCache.delete(RUNTIME_DIR);
+        runtimeNegCache.delete(RUNTIME_DIR);
+      } else if (!rt.timedOut && rt.error?.code === 'ENOENT') {
+        const back = await resolveMissingRuntimeParentReal(RUNTIME_DIR);
+        if (back.estReal) cacheBoundedSet(runtimeEstRealCache, RUNTIME_DIR, back.estReal);
+        if (!back.transient) cacheBoundedSet(runtimeNegCache, RUNTIME_DIR, Date.now());
+      }
+    }
   }
 }
 
@@ -305,14 +350,64 @@ function resolveConfigDirCandidates(homeOverride, configDirOverride = null, { ca
   return out;
 }
 
-function resolveRuntimeDirCandidates({ platform = process.platform } = {}) {
+function resolveRuntimeDirCandidates({ platform = process.platform, runtimeDir = RUNTIME_DIR } = {}) {
   const out = [];
-  if (typeof RUNTIME_DIR === 'string' && RUNTIME_DIR) {
-    pushMacSystemAliases(out, RUNTIME_DIR, { caseInsensitive: true, platform });
-    const cachedReal = runtimeRealCache.get(RUNTIME_DIR);
-    if (cachedReal) pushMacSystemAliases(out, cachedReal, { caseInsensitive: true, platform });
+  if (typeof runtimeDir === 'string' && runtimeDir) {
+    pushMacSystemAliases(out, runtimeDir, { caseInsensitive: true, platform });
+    if (runtimeDir === RUNTIME_DIR) {
+      const cachedReal = runtimeRealCache.get(RUNTIME_DIR);
+      if (cachedReal) pushMacSystemAliases(out, cachedReal, { caseInsensitive: true, platform });
+      const cachedEst = runtimeEstRealCache.get(RUNTIME_DIR);
+      if (cachedEst) pushMacSystemAliases(out, cachedEst, { caseInsensitive: true, platform });
+    }
   }
   return out;
+}
+
+function stripWinTrailingDotsSpaces(normPath) {
+  return normPath
+    .split('/')
+    .map((seg, i) => {
+      if (seg === '' || seg === '.' || seg === '..' || (i === 0 && /^[a-z]:$/i.test(seg))) return seg;
+      return seg.replace(/[. ]+$/g, '');
+    })
+    .join('/');
+}
+
+/**
+ * 纯内存零 I/O 判定路径是否命中电脑操控运行目录（消费 ensureHomeRealCached() 预热的真实路径与父级回溯预估路径缓存）。
+ * includeAncestors=true 时同时拦截运行目录自身及其祖先目录，防止递归删除清空运行目录。
+ */
+export function isRuntimeDirPath(
+  rawPath,
+  {
+    includeAncestors = false,
+    isWin = process.platform === 'win32',
+    platform = null,
+    runtimeDir = RUNTIME_DIR,
+  } = {},
+) {
+  if (typeof rawPath !== 'string' || !rawPath) return false;
+  const { path: stripped, isUnsafeNetworkOrDevice } = stripLocalWinLongPrefix(rawPath);
+  if (isUnsafeNetworkOrDevice) return true;
+  const plat = platform || (isWin ? 'win32' : (process.platform === 'darwin' ? 'darwin' : 'posix'));
+  let targetNorm = normalizeLowerSlash(stripped);
+  if (!targetNorm) return false;
+  if (plat === 'win32') targetNorm = stripWinTrailingDotsSpaces(targetNorm);
+  const targetAliases = expandMacAliases(targetNorm, plat);
+  const runtimeNorms = resolveRuntimeDirCandidates({ platform: plat, runtimeDir }).map((rt) => (
+    plat === 'win32' ? stripWinTrailingDotsSpaces(rt) : rt
+  ));
+  for (const ta of targetAliases) {
+    const taClean = ta.replace(/\/+$/g, '');
+    for (const rt of runtimeNorms) {
+      const rtClean = rt.replace(/\/+$/g, '');
+      if (!rtClean) continue;
+      if (ta === rtClean || ta.startsWith(`${rtClean}/`)) return true;
+      if (includeAncestors && (ta === '/' || (taClean && rtClean.startsWith(`${taClean}/`)))) return true;
+    }
+  }
+  return false;
 }
 
 /**

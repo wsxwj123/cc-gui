@@ -26,6 +26,7 @@ export const PRESET_SOURCES = {
   'anthropic-official': { billingProvider: 'anthropic', market: 'global', billingMode: 'payg', sourceUrl: 'https://platform.claude.com/docs/en/about-claude/pricing', currency: 'USD', collector: 'anthropic' },
   openai: { billingProvider: 'openai', market: 'global', billingMode: 'payg', sourceUrl: 'https://developers.openai.com/api/docs/pricing', currency: 'USD', collector: 'openai' },
   gemini: { billingProvider: 'google', market: 'global', billingMode: 'payg', sourceUrl: 'https://ai.google.dev/gemini-api/docs/pricing', currency: 'USD', collector: 'gemini' },
+  'gemini-native': { billingProvider: 'google', market: 'global', billingMode: 'payg', sourceUrl: 'https://ai.google.dev/gemini-api/docs/pricing', currency: 'USD', collector: 'gemini' },
   moonshot: { billingProvider: 'moonshot', market: 'cn', billingMode: 'payg', sourceUrl: 'https://platform.kimi.com/docs/pricing/chat', currency: 'CNY', collector: null },
   'xai-grok': { billingProvider: 'xai', market: 'global', billingMode: 'payg', sourceUrl: 'https://docs.x.ai/developers/pricing', currency: 'USD', collector: 'xai' },
   'zhipu-glm': { billingProvider: 'zhipu', market: 'cn', billingMode: 'payg', sourceUrl: 'https://docs.bigmodel.cn/cn/guide/start/pricing', currency: 'CNY', collector: 'bigmodel' },
@@ -463,7 +464,7 @@ export const COLLECTORS = {
   // Gemini:每个模型一个 section,表头写「Paid Tier, per 1M tokens in USD」,未来生效价不能被当现价。
   gemini: {
     id: 'gemini',
-    presetIds: ['gemini'],
+    presetIds: ['gemini', 'gemini-native'],
     request: { url: 'https://ai.google.dev/gemini-api/docs/pricing', format: 'html' },
     parse(text) {
       // 每个模型一个 h2 section,section 内按 h3 分档(Standard/Batch/Flex/Priority),表格是

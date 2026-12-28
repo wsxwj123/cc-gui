@@ -28,6 +28,7 @@ export function stripInheritedProviderEnv(env = process.env) {
 }
 
 const ANTHROPIC_PROXY_PORTS = new Set(['8789', '8799']);
+const GEMINI_PROXY_PORTS = new Set(['8790']);
 
 function stripUtf8Bom(raw) {
   return String(raw || '').replace(/^\uFEFF/, '');
@@ -112,19 +113,28 @@ function parseSettingsSource({ settingsRaw, settingsPath }) {
   return readJsonSyncStripBom(target) || {};
 }
 
-function readActiveProxyMarker({ norm, openaiActivePath, anthropicActivePath }) {
+function readActiveProxyMarker({ norm, openaiActivePath, anthropicActivePath, geminiActivePath }) {
   if (!norm.isLoopback) return null;
   const oaPath = openaiActivePath !== undefined ? openaiActivePath : join(homedir(), '.claude-gui', 'openai-active.json');
   const anPath = anthropicActivePath !== undefined ? anthropicActivePath : join(homedir(), '.claude-gui', 'anthropic-active.json');
-  const order = ANTHROPIC_PROXY_PORTS.has(norm.port)
+  const gmPath = geminiActivePath !== undefined ? geminiActivePath : join(homedir(), '.claude-gui', 'gemini-active.json');
+  const order = GEMINI_PROXY_PORTS.has(norm.port)
     ? [
+      { kind: 'gemini-proxy', path: gmPath },
       { kind: 'anthropic-proxy', path: anPath },
       { kind: 'openai-proxy', path: oaPath },
     ]
-    : [
-      { kind: 'openai-proxy', path: oaPath },
-      { kind: 'anthropic-proxy', path: anPath },
-    ];
+    : (ANTHROPIC_PROXY_PORTS.has(norm.port)
+      ? [
+        { kind: 'anthropic-proxy', path: anPath },
+        { kind: 'gemini-proxy', path: gmPath },
+        { kind: 'openai-proxy', path: oaPath },
+      ]
+      : [
+        { kind: 'openai-proxy', path: oaPath },
+        { kind: 'gemini-proxy', path: gmPath },
+        { kind: 'anthropic-proxy', path: anPath },
+      ]);
   for (const item of order) {
     const marker = readJsonSyncStripBom(item.path);
     if (marker && (marker.providerId || marker.baseURL || marker.credHash || marker.apiKey || marker.authToken)) {
@@ -146,6 +156,7 @@ export function computeProviderFingerprint({
   settingsPath,
   openaiActivePath,
   anthropicActivePath,
+  geminiActivePath,
   settingsRaw,
 } = {}) {
   const settings = parseSettingsSource({ settingsRaw, settingsPath });
@@ -155,7 +166,7 @@ export function computeProviderFingerprint({
   const cred = String(env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_API_KEY || apiKeyHelper || '');
 
   const norm = normalizeProviderBase(rawBase);
-  const proxyHit = readActiveProxyMarker({ norm, openaiActivePath, anthropicActivePath });
+  const proxyHit = readActiveProxyMarker({ norm, openaiActivePath, anthropicActivePath, geminiActivePath });
 
   if (proxyHit) {
     const { kind, marker } = proxyHit;

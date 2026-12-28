@@ -65,7 +65,7 @@ function noteUsageIssues(messageId, model, usage) {
 // stays valid across server restarts (watchdog). Falls back to an ephemeral
 // port only if this one is already taken.
 export const PROXY_PORT = 8788;
-const RESERVED_OPENAI_PROXY_PORTS = new Set([6677, 6689, 6710, 8789, 8798, 8799]);
+const RESERVED_OPENAI_PROXY_PORTS = new Set([6677, 6689, 6710, 8789, 8790, 8798, 8799]);
 const MAX_TOTAL_UPSTREAM_ATTEMPTS = 6;
 const MAX_DISTINCT_KEYS_PER_REQ = 5;
 const FAILOVER_BUDGET_MS = 30_000;

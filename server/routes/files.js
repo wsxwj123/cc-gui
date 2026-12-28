@@ -2,18 +2,32 @@ import { Router } from 'express';
 import { readdir, stat, lstat, readFile, readlink, writeFile, rm, unlink } from 'fs/promises';
 import { createReadStream, watch as fsWatch } from 'fs';
 import { broadcast } from '../broadcast.js';
-import { dirname, join, resolve, relative, extname, isAbsolute } from 'path';
+import { basename, dirname, join, resolve, relative, extname, isAbsolute, posix, win32 } from 'path';
 import { homedir, platform } from 'os';
 import { execFile } from 'child_process';
 import { isCuaRuntimePath } from '../computer-use/cu-common.js';
-import { checkWorkspacePath, shouldFollowListedLink } from '../utils/safe-path.js';
+import {
+  checkWorkspacePath,
+  isWindowsNetworkPath,
+  PATH_GATE_TIMEOUT_MS,
+  realpathNative,
+  realpathWithinLimit,
+  REALPATH_TIMED_OUT,
+  shouldFollowListedLink,
+  stripWin32LongPrefix,
+} from '../utils/safe-path.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
 import {
   hasUnsafeDotSegments,
   hasWindowsReservedOrAds,
   stripLocalWinLongPrefix,
 } from '../utils/artifact-id.js';
-import { ensureHomeRealCached, isProtectedArtifactPath } from '../services/session-artifacts.js';
+import {
+  ensureHomeRealCached,
+  getCachedHomeReal,
+  isProtectedArtifactPath,
+  isRuntimeDirPath,
+} from '../services/session-artifacts.js';
 import { gitIn } from '../services/launch-gate.js';
 import { isWorkspaceTrusted } from '../services/workspace-trust.js';
 import { rawResponseSecurityHeaders } from '../utils/raw-response-headers.js';
@@ -31,11 +45,158 @@ export const PROTECTED_WRITE_RELPATHS = new Set([
   // 任何已认证客户端(公开版默认监听 0.0.0.0,含手机端)GET /files/read 就能拿到明文密钥,
   // 写端点还能把 baseURL 改到攻击者服务器,下次出图带着密钥打过去。
   join('.claude-gui', 'image-providers.json'), // 明文生图 apiKey
+  join('.claude-gui', 'gemini-thought-sigs.json'), // r328b: 原生 Gemini 签名持久化索引
+  join('.claude-gui', 'gemini-active.json'),       // r328b: 原生 Gemini 激活标记
+  join('.claude-gui', 'openai-active.json'),       // r328b: OpenAI 激活路由状态
+  join('.claude-gui', 'anthropic-active.json'),    // r328b: Anthropic 激活路由状态
+  join('.claude-gui', 'active-provider.json'),     // r328b: 当前激活 Provider 状态
   join('.claude', 'settings.json'),           // provider env/token
   join('.claude', 'settings.local.json'),
   join('.claude', '.credentials.json'),       // 官方 OAuth token
   '.claude.json',                             // mcpServers(启动即连,可植恶意 MCP)
 ]);
+const PROTECTED_WRITE_RELPATHS_LOWER = new Set(
+  [...PROTECTED_WRITE_RELPATHS].map((p) => p.replace(/\\/g, '/').toLowerCase()),
+);
+const PROTECTED_HOME_DIR_PREFIXES = ['.ssh', '.gnupg', '.aws', '.claude-gui/cu-runtime'];
+const NTFS_ADS_RE = /::\$[A-Za-z0-9_]+|:\$DATA\b/i;
+
+function normalizeProtectedRelForMatch(relPath) {
+  return String(relPath || '')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/g, '')
+    .split('/')
+    .map((seg) => (seg === '.' || seg === '..' ? seg : seg.replace(/[. ]+$/g, '')))
+    .join('/')
+    .toLowerCase();
+}
+
+function matchProtectedHomeRel(rel, { includeAncestors = false } = {}) {
+  if (typeof rel !== 'string') return false;
+  if (rel === '') return includeAncestors;
+  const normRel = normalizeProtectedRelForMatch(rel);
+  if (!normRel || normRel === '.') return includeAncestors;
+  if (normRel.startsWith('/')) return false;
+  const segs = normRel.split('/');
+  if (segs.every((s) => s === '..')) return includeAncestors;
+  if (segs.includes('..')) return false;
+  if (PROTECTED_WRITE_RELPATHS_LOWER.has(normRel)) return true;
+  for (const dir of PROTECTED_HOME_DIR_PREFIXES) {
+    if (normRel === dir || normRel.startsWith(`${dir}/`)) return true;
+  }
+  if (includeAncestors) {
+    const prefix = `${normRel}/`;
+    for (const prot of PROTECTED_WRITE_RELPATHS_LOWER) {
+      if (prot.startsWith(prefix)) return true;
+    }
+    for (const dir of PROTECTED_HOME_DIR_PREFIXES) {
+      if (dir.startsWith(prefix)) return true;
+    }
+  }
+  return false;
+}
+
+export function precheckProtectedLexical(rawPath, { includeAncestors = false, home = HOME, isWin = platform() === 'win32' } = {}) {
+  if (typeof rawPath !== 'string' || !rawPath) return null;
+  const stripped = stripLocalWinLongPrefix(rawPath);
+  if (stripped.isUnsafeNetworkOrDevice || isWindowsNetworkPath(stripped.path, isWin ? 'win32' : 'posix')) {
+    return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '不支持访问网络共享或设备路径' };
+  }
+  // 仅在 Windows 检查保留设备名与冒号 ADS；非 Windows 只拦明确 NTFS ADS，不误拦 POSIX 合法冒号或名为 con 的文件。
+  if (isWin ? hasWindowsReservedOrAds(rawPath) : NTFS_ADS_RE.test(rawPath)) {
+    return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '路径命中系统保留设备名或非法数据流' };
+  }
+  const pathMod = isWin ? win32 : posix;
+  const basePath = isWin ? stripWin32LongPrefix(stripped.path) : stripped.path;
+  if (isRuntimeDirPath(basePath, { includeAncestors, isWin })) {
+    return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '该文件受安全策略保护,不提供通用文件访问' };
+  }
+  const homeLex = pathMod.resolve(isWin ? stripWin32LongPrefix(home) : home);
+  const homeRoots = [homeLex];
+  const cachedHomeReal = getCachedHomeReal(home);
+  if (cachedHomeReal) {
+    const homeRealNorm = pathMod.resolve(isWin ? stripWin32LongPrefix(cachedHomeReal) : cachedHomeReal);
+    const sameRoot = isWin ? homeRealNorm.toLowerCase() === homeLex.toLowerCase() : homeRealNorm === homeLex;
+    if (!sameRoot) homeRoots.push(homeRealNorm);
+  }
+  const candLex = pathMod.resolve(basePath);
+  for (const root of homeRoots) {
+    const lexRel = pathMod.relative(root, candLex);
+    if (!pathMod.isAbsolute(lexRel) && matchProtectedHomeRel(lexRel, { includeAncestors })) {
+      return { status: 403, code: 'FILE_READ_FORBIDDEN', error: '该文件受安全策略保护,不提供通用文件访问' };
+    }
+  }
+  return null;
+}
+
+async function resolveBestEffortRealpath(targetPath, { realpathFn = realpathNative, timeoutMs = PATH_GATE_TIMEOUT_MS, isWin = platform() === 'win32' } = {}) {
+  const pathMod = isWin ? win32 : posix;
+  const deadline = Date.now() + Math.max(1, timeoutMs);
+  const rawNorm = isWin ? stripWin32LongPrefix(String(targetPath || '')) : String(targetPath || '');
+  let cur = pathMod.resolve(rawNorm);
+  const tail = [];
+  for (;;) {
+    const rem = deadline - Date.now();
+    if (rem <= 0) return REALPATH_TIMED_OUT;
+    const res = await realpathWithinLimit(realpathFn, cur, rem);
+    if (res === REALPATH_TIMED_OUT) return REALPATH_TIMED_OUT;
+    if (typeof res === 'string' && res) {
+      const realBase = isWin ? stripWin32LongPrefix(res) : res;
+      return tail.length ? pathMod.join(realBase, ...tail.reverse()) : realBase;
+    }
+    const parent = pathMod.dirname(cur);
+    if (parent === cur) return rawNorm;
+    tail.push(cur.slice(parent.length).replace(/^[/\\]+/, ''));
+    cur = parent;
+  }
+}
+
+export async function isProtectedHomePath(
+  rawOrRealPath,
+  resolvedPath = null,
+  {
+    includeAncestors = false,
+    home = HOME,
+    realpathFn = realpathNative,
+    timeoutMs = PATH_GATE_TIMEOUT_MS,
+    isWin = platform() === 'win32',
+  } = {},
+) {
+  const pathMod = isWin ? win32 : posix;
+  const candidates = [];
+  if (typeof rawOrRealPath === 'string' && rawOrRealPath) candidates.push(rawOrRealPath);
+  if (typeof resolvedPath === 'string' && resolvedPath && resolvedPath !== rawOrRealPath) candidates.push(resolvedPath);
+  if (candidates.length === 0) return false;
+  const homeLex = pathMod.resolve(isWin ? stripWin32LongPrefix(home) : home);
+  const homeRealRaw = await realpathWithinLimit(realpathFn, homeLex, timeoutMs);
+  if (homeRealRaw === REALPATH_TIMED_OUT) return true;
+  const homeRoots = [homeLex];
+  if (typeof homeRealRaw === 'string' && homeRealRaw) {
+    const homeReal = pathMod.resolve(isWin ? stripWin32LongPrefix(homeRealRaw) : homeRealRaw);
+    const sameRoot = isWin ? homeReal.toLowerCase() === homeLex.toLowerCase() : homeReal === homeLex;
+    if (!sameRoot) homeRoots.push(homeReal);
+  }
+  for (const cand of candidates) {
+    const stripped = stripLocalWinLongPrefix(cand);
+    if (stripped.isUnsafeNetworkOrDevice || isWindowsNetworkPath(stripped.path, isWin ? 'win32' : 'posix')) return true;
+    const candBase = isWin ? stripWin32LongPrefix(stripped.path) : stripped.path;
+    const candLex = pathMod.resolve(candBase);
+    if (isRuntimeDirPath(candLex, { includeAncestors, isWin })) return true;
+    const candReal = await resolveBestEffortRealpath(candBase, { realpathFn, timeoutMs, isWin });
+    if (candReal === REALPATH_TIMED_OUT) return true;
+    if (typeof candReal === 'string' && candReal && isRuntimeDirPath(candReal, { includeAncestors, isWin })) return true;
+    for (const root of homeRoots) {
+      for (const p of [candLex, candReal]) {
+        if (typeof p !== 'string' || !p) continue;
+        const rel = pathMod.relative(root, p);
+        if (!pathMod.isAbsolute(rel) && matchProtectedHomeRel(rel, { includeAncestors })) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
 const MAX_PREVIEW_BYTES = 256 * 1024; // 256KB cap for the read endpoint
 
 // raw 字节入口的并发/时长边界(合同:最多 4 个并行 raw 读,超出 429 FILE_READ_BUSY;
@@ -209,11 +370,16 @@ router.get('/files/list', async (req, res) => {
  */
 router.get('/files/read', async (req, res) => {
   try {
+    await ensureHomeRealCached();
+    const lexBlocked = precheckProtectedLexical(req.query.path);
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ ok: false, code: lexBlocked.code, error: lexBlocked.error });
+    }
     const real = await safePath(req.query.path);
     // 凭据/鉴权配置不经通用读端点吐明文:write/delete 早有 PROTECTED_WRITE_RELPATHS 拦,read
     // 之前没有 → authed 客户端/文件树预览能读出 .credentials.json(OAuth token)、network.json
     // (passwordHash)、custom-providers.json(明文 apiKey)。这些各有专用端点,通用读一律 403。
-    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real))) {
+    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || await isProtectedHomePath(req.query.path, real)) {
       return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
     }
     const st = await stat(real);
@@ -315,7 +481,15 @@ router.get('/files/read', async (req, res) => {
  */
 router.post('/files/open', async (req, res) => {
   try {
+    await ensureHomeRealCached();
+    const lexBlocked = precheckProtectedLexical(req.body?.path);
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
+    }
     const real = await safePath(req.body?.path);
+    if (await isProtectedHomePath(req.body?.path, real)) {
+      return res.status(403).json({ error: '该文件受保护,不可经通用文件打开接口访问' });
+    }
     const os = platform();
     let cmd, args;
     // `--` 分隔符:文件名以 `-` 开头(如 -foo.txt)时 open/xdg-open 会把它当选项解析,加 -- 强制当路径。
@@ -446,8 +620,13 @@ router.put('/files/write', async (req, res) => {
     if (Buffer.byteLength(content, 'utf-8') > MAX_WRITE_BYTES) {
       return res.status(413).json({ error: 'file too large to save (>5MB)' });
     }
+    await ensureHomeRealCached();
+    const lexBlocked = precheckProtectedLexical(p);
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
+    }
     const real = await safePath(p);
-    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real))) {
+    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || await isProtectedHomePath(p, real)) {
       return res.status(403).json({ error: '该文件受保护,请通过对应的设置界面修改(不可经通用文件写覆盖)' });
     }
     const st = await stat(real);
@@ -475,6 +654,11 @@ router.post('/files/delete', async (req, res) => {
     if (req.body?.confirm !== true) {
       return res.status(400).json({ error: '删除需带 confirm:true 确认' });
     }
+    await ensureHomeRealCached();
+    const lexBlocked = precheckProtectedLexical(req.body?.path, { includeAncestors: true });
+    if (lexBlocked) {
+      return res.status(lexBlocked.status).json({ error: lexBlocked.error });
+    }
     const real = await safePath(req.body?.path);
     // 最后一段是符号链接:只删链接本身(unlink),绝不 rm -rf 其指向的目标目录 —— 即便
     // 目标在工作区内,用户点"删除"意图是删这个链接,不是清空它指向的真实目录。safePath 已
@@ -482,25 +666,40 @@ router.post('/files/delete', async (req, res) => {
     const orig = resolve(req.body?.path || '');
     const lst = await lstat(orig).catch(() => null);
     if (lst?.isSymbolicLink()) {
-      if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, orig))) {
+      if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, orig)) || await isProtectedHomePath(orig, real, { includeAncestors: true })) {
+        return res.status(403).json({ error: '该文件受保护,不可删除' });
+      }
+      // 防双层软链绕过（如 ~/alias -> ~/.claude 后删除 ~/alias/settings.json 软链自身）
+      const parentReal = await realpathWithinLimit(realpathNative, dirname(orig), PATH_GATE_TIMEOUT_MS);
+      if (parentReal === REALPATH_TIMED_OUT || typeof parentReal !== 'string' || !parentReal) {
+        return res.status(403).json({ error: '该文件受保护,不可删除' });
+      }
+      const origViaParentReal = join(stripWin32LongPrefix(parentReal), basename(orig));
+      if (await isProtectedHomePath(origViaParentReal, real, { includeAncestors: true })) {
         return res.status(403).json({ error: '该文件受保护,不可删除' });
       }
       await unlink(orig);
       return res.json({ ok: true, path: orig });
     }
-    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real))) {
+    if (PROTECTED_WRITE_RELPATHS.has(relative(HOME, real)) || await isProtectedHomePath(req.body?.path, real, { includeAncestors: true })) {
       return res.status(403).json({ error: '该文件受保护,不可删除' });
     }
     // 拒绝删除 HOME 本身/已知工作区根:误触根节点的兜底(树 UI 不给根出删除项,双保险)。
     // Windows 大小写不敏感文件系统 + CLI cwd 常以小写盘符记录(d:\proj)→ real(realpath
     // 已规范盘符/大小写)与 resolve(客户端原串)直接 === 可不匹配,第二道保险悄悄失效;
-    // 故 win32 下不分大小写比较。
-    const sameFsPath = (a, b) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+    // 故 win32 下剥除 \\?\ 前缀后不分大小写比较，并叠加展开后的 homeReal 形成双保险。
+    const normCmp = (v) => (process.platform === 'win32' ? stripWin32LongPrefix(v).toLowerCase() : v);
+    const sameFsPath = (a, b) => normCmp(a) === normCmp(b);
+    const homeRealRaw = await realpathWithinLimit(realpathNative, HOME, PATH_GATE_TIMEOUT_MS);
+    if (homeRealRaw === REALPATH_TIMED_OUT) {
+      return res.status(403).json({ error: '该目录受保护,不可删除' });
+    }
+    const homeReal = typeof homeRealRaw === 'string' && homeRealRaw ? stripWin32LongPrefix(homeRealRaw) : null;
     // rootPath 缺失时 resolve('')=server cwd,拿它比较等于没比(P3):只在客户端确实传了 rootPath 时比。
     const rootReal = req.body?.rootPath ? resolve(req.body.rootPath) : null;
     // HOME 永远不许删;项目根目录默认拒绝,仅当前端根删除流程显式带 allowRoot:true
     // (走过"删除项目文件夹"危险确认框)才放行 —— 误触根节点的兜底保留,授权删除放开。
-    if (sameFsPath(real, HOME) || (rootReal && sameFsPath(real, rootReal) && req.body?.allowRoot !== true)) {
+    if (sameFsPath(real, HOME) || (homeReal && sameFsPath(real, homeReal)) || (rootReal && sameFsPath(real, rootReal) && req.body?.allowRoot !== true)) {
       return res.status(400).json({ error: '不允许删除根目录' });
     }
     // maxRetries:Windows 上文件被占用(刚"用默认 App 打开"又删)EBUSY/EPERM 概率高,直接报错。
