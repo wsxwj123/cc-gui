@@ -406,6 +406,53 @@ export async function workspaceDirPresent(p, { timeoutMs = REALPATH_TIMEOUT_MS, 
   return r.timedOut ? true : !!r.real;
 }
 
+// 同一路径上一次 stat 还没返回时复用它(按 statOf 分开存),避免卡住的网络盘反复占满 libuv 线程池。
+const pendingStats = new WeakMap();
+
+function sharedStat(statOf, p) {
+  let byPath = pendingStats.get(statOf);
+  if (!byPath) pendingStats.set(statOf, (byPath = new Map()));
+  let pending = byPath.get(p);
+  if (!pending) {
+    pending = Promise.resolve().then(() => statOf(p));
+    // 同步绑定双态回调:既在落定后清理在途表,又吞掉超时后的滞后 reject 防止 unhandledRejection。
+    const clear = () => { if (byPath.get(p) === pending) byPath.delete(p); };
+    pending.then(clear, clear);
+    byPath.set(p, pending);
+  }
+  return pending;
+}
+
+/**
+ * 跨平台异步限时 stat(同路径在途去重,Windows 网络共享路径零碰盘,超时吞掉滞后 reject)。
+ * 返回 { stat } | { error } | { timedOut: true }。
+ */
+export async function statWithin(p, {
+  timeoutMs = REALPATH_TIMEOUT_MS,
+  statOf = statPromise,
+  platform = process.platform,
+} = {}) {
+  if (typeof p !== 'string' || !p.trim()) {
+    return { error: Object.assign(new Error('invalid path'), { code: 'EINVAL' }) };
+  }
+  if (isWindowsNetworkPath(p.trim(), platform)) {
+    return { error: Object.assign(new Error('network path'), { code: 'ENETUNREACH' }) };
+  }
+  if (!(timeoutMs > 0)) return { timedOut: true };
+  const pending = sharedStat(statOf, p);
+  let timer;
+  const timedOut = new Promise((done) => { timer = setTimeout(done, timeoutMs, REALPATH_TIMED_OUT); });
+  try {
+    const r = await Promise.race([
+      pending.then((stat) => ({ stat }), (error) => ({ error })),
+      timedOut,
+    ]);
+    return r === REALPATH_TIMED_OUT ? { timedOut: true } : r;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // 限时等一个异步操作:结果 | null(出错或结果为空)| REALPATH_TIMED_OUT。
 async function settleWithin(fn, ms) {
   if (!(ms > 0)) return REALPATH_TIMED_OUT;
