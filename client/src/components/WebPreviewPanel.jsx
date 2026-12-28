@@ -155,6 +155,10 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
   const summaryToggleRef = useRef(null);
 
   const port1Ref = useRef(null);
+  const docBoundInCurrentLoadRef = useRef(false);
+  const awaitingFirstLoadEventRef = useRef(true);
+  const deferredReadyMsgRef = useRef(null);
+  const popoverSeqRef = useRef(0);
   const suppressNextNavPathRef = useRef(null);
   const mountedRef = useRef(true);
   const screenshotReqSeqRef = useRef(0);
@@ -332,6 +336,117 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
     return () => window.removeEventListener('keydown', onUrlEsc, true);
   }, []);
 
+  const resetHandshakeForNewNavigation = useCallback(() => {
+    try { port1Ref.current?.close?.(); } catch {}
+    port1Ref.current = null;
+    docBoundInCurrentLoadRef.current = false;
+    awaitingFirstLoadEventRef.current = true;
+    deferredReadyMsgRef.current = null;
+  }, []);
+
+  const bindPortAndSyncForReady = useCallback((msg) => {
+    const cur = sharedRef.current;
+    const curSession = cur.session;
+    if (!curSession || !iframeRef.current?.contentWindow) return;
+
+    // 单文档周期内仅执行一次私有 MessageChannel 握手与口令移交
+    try { port1Ref.current?.close?.(); } catch {}
+    const ch = new MessageChannel();
+    port1Ref.current = ch.port1;
+    if (typeof ch.port1.start === 'function') ch.port1.start();
+    try {
+      iframeRef.current.contentWindow.postMessage(
+        {
+          channel: PREVIEW_CHANNEL,
+          nonce: curSession.controlNonce,
+          type: 'picker:bind-port',
+        },
+        curSession.proxyOrigin,
+        [ch.port2],
+      );
+    } catch {}
+    docBoundInCurrentLoadRef.current = true;
+
+    // 同步路径与 MPA 被动跳离检测
+    const incomingPath = msg.path || '/';
+    const prevPath = cur.currentPath || '/';
+    const suppressed = suppressNextNavPathRef.current === incomingPath;
+    if (suppressed) suppressNextNavPathRef.current = null;
+
+    const prevPageNoHash = extractPagePathWithoutHash(prevPath);
+    const nextPageNoHash = extractPagePathWithoutHash(incomingPath);
+    const pageChanged = prevPageNoHash !== nextPageNoHash;
+
+    let nextAnnotations = cur.annotations;
+    let nextNavNotice = cur.navNotice;
+    if (pageChanged && cur.annotations.length > 0) {
+      nextAnnotations = cur.annotations.map((it) => (
+        extractPagePathWithoutHash(it.pagePath) !== nextPageNoHash
+          ? { ...it, fromPreviousPage: true }
+          : it
+      ));
+      nextNavNotice = `页面已跳转至 ${nextPageNoHash}，原有未填评论已暂留于底部评论单（来自先前页面）。`;
+    }
+
+    let nextHistory = cur.history;
+    let nextIndex = cur.historyIndex;
+    if (!suppressed && incomingPath !== prevPath) {
+      const base = cur.history.slice(0, cur.historyIndex + 1);
+      nextHistory = [...base, incomingPath];
+      nextIndex = nextHistory.length - 1;
+    }
+
+    const nextFullUrl = `${curSession.targetOrigin}${incomingPath}`;
+    updateWebPreviewState({
+      currentPath: incomingPath,
+      inputUrl: nextFullUrl,
+      history: nextHistory,
+      historyIndex: nextIndex,
+      annotations: nextAnnotations,
+      navNotice: nextNavNotice,
+      staleNotice: null,
+    });
+
+    // 经新私有端口立即重同步标注开关与属于当前页的 #N 标记
+    try {
+      ch.port1.postMessage({
+        channel: PREVIEW_CHANNEL,
+        type: 'picker:set-mode',
+        enabled: Boolean(cur.pickerEnabled),
+      });
+      const curPage = nextPageNoHash;
+      const items = [];
+      for (let i = 0; i < nextAnnotations.length; i += 1) {
+        const it = nextAnnotations[i];
+        if (!it || it.fromPreviousPage) continue;
+        if (extractPagePathWithoutHash(it.pagePath) !== curPage) continue;
+        items.push({ id: it.id, index: i + 1, selector: it.element?.selector || '' });
+      }
+      ch.port1.postMessage({
+        channel: PREVIEW_CHANNEL,
+        type: 'picker:sync-annotations',
+        items,
+      });
+    } catch {}
+  }, []);
+
+  const handleIframeLoad = useCallback(() => {
+    if (awaitingFirstLoadEventRef.current) {
+      // 首份文档完成加载的原生 load：绝不复位已绑标志，丢弃期间恶意重放的 picker:ready
+      awaitingFirstLoadEventRef.current = false;
+      deferredReadyMsgRef.current = null;
+      return;
+    }
+    // 浏览器宿主触发了后续新文档（如 MPA 跳转 /page2）的真实 load，方允许新周期唯一一次握手
+    const pending = deferredReadyMsgRef.current;
+    deferredReadyMsgRef.current = null;
+    if (pending) {
+      bindPortAndSyncForReady(pending);
+    } else {
+      docBoundInCurrentLoadRef.current = false;
+    }
+  }, [bindPortAndSyncForReady]);
+
   // ── 跨窗六重门控与 MessageChannel 握手 ──────────────────────────────────
   useEffect(() => {
     const onMessage = (e) => {
@@ -346,84 +461,12 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
       if (!msg) return;
 
       if (msg.type === 'picker:ready') {
-        // 重建私有 MessageChannel 端口并单次握手移交 port2
-        try { port1Ref.current?.close?.(); } catch {}
-        const ch = new MessageChannel();
-        port1Ref.current = ch.port1;
-        if (typeof ch.port1.start === 'function') ch.port1.start();
-        try {
-          iframeRef.current.contentWindow.postMessage(
-            {
-              channel: PREVIEW_CHANNEL,
-              nonce: curSession.controlNonce,
-              type: 'picker:bind-port',
-            },
-            curSession.proxyOrigin,
-            [ch.port2],
-          );
-        } catch {}
-
-        // 同步路径与 MPA 被动跳离检测
-        const incomingPath = msg.path || '/';
-        const prevPath = cur.currentPath || '/';
-        const suppressed = suppressNextNavPathRef.current === incomingPath;
-        if (suppressed) suppressNextNavPathRef.current = null;
-
-        const prevPageNoHash = extractPagePathWithoutHash(prevPath);
-        const nextPageNoHash = extractPagePathWithoutHash(incomingPath);
-        const pageChanged = prevPageNoHash !== nextPageNoHash;
-
-        let nextAnnotations = cur.annotations;
-        let nextNavNotice = cur.navNotice;
-        if (pageChanged && cur.annotations.length > 0) {
-          nextAnnotations = cur.annotations.map((it) => (
-            extractPagePathWithoutHash(it.pagePath) !== nextPageNoHash
-              ? { ...it, fromPreviousPage: true }
-              : it
-          ));
-          nextNavNotice = `页面已跳转至 ${nextPageNoHash}，原有未填评论已暂留于底部评论单（来自先前页面）。`;
+        if (docBoundInCurrentLoadRef.current) {
+          // 同文档周期已绑定私有端口：绝不下发新 controlNonce/port2，仅暂存供真实 MPA onLoad 消费
+          deferredReadyMsgRef.current = msg;
+          return;
         }
-
-        let nextHistory = cur.history;
-        let nextIndex = cur.historyIndex;
-        if (!suppressed && incomingPath !== prevPath) {
-          const base = cur.history.slice(0, cur.historyIndex + 1);
-          nextHistory = [...base, incomingPath];
-          nextIndex = nextHistory.length - 1;
-        }
-
-        const nextFullUrl = `${curSession.targetOrigin}${incomingPath}`;
-        updateWebPreviewState({
-          currentPath: incomingPath,
-          inputUrl: nextFullUrl,
-          history: nextHistory,
-          historyIndex: nextIndex,
-          annotations: nextAnnotations,
-          navNotice: nextNavNotice,
-          staleNotice: null,
-        });
-
-        // 经新私有端口立即重同步标注开关与属于当前页的 #N 标记
-        try {
-          ch.port1.postMessage({
-            channel: PREVIEW_CHANNEL,
-            type: 'picker:set-mode',
-            enabled: Boolean(cur.pickerEnabled),
-          });
-          const curPage = nextPageNoHash;
-          const items = [];
-          for (let i = 0; i < nextAnnotations.length; i += 1) {
-            const it = nextAnnotations[i];
-            if (!it || it.fromPreviousPage) continue;
-            if (extractPagePathWithoutHash(it.pagePath) !== curPage) continue;
-            items.push({ id: it.id, index: i + 1, selector: it.element?.selector || '' });
-          }
-          ch.port1.postMessage({
-            channel: PREVIEW_CHANNEL,
-            type: 'picker:sync-annotations',
-            items,
-          });
-        } catch {}
+        bindPortAndSyncForReady(msg);
         return;
       }
 
@@ -495,6 +538,7 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
         // 门控 6：非标注态静默丢弃选中消息
         if (!cur.pickerEnabled) return;
         setPopover({
+          instanceId: ++popoverSeqRef.current,
           mode: 'create',
           element: msg.element,
           anchorRect: msg.anchorRect || msg.element.rect || null,
@@ -513,6 +557,7 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
         const hit = cur.annotations.find((it) => it.id === msg.annotationId);
         if (!hit) return;
         setPopover({
+          instanceId: ++popoverSeqRef.current,
           mode: 'edit',
           annotationId: hit.id,
           element: hit.element,
@@ -544,7 +589,7 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, []);
+  }, [bindPortAndSyncForReady]);
 
   // ── 建连 / 换源 / 导航 / 重置 ────────────────────────────────────────────
   const loadTargetUrl = useCallback(async (rawUrl, { skipConfirm = false, preserveAnnotations = false } = {}) => {
@@ -596,8 +641,7 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
       closePopover({ skipFocusRestore: true });
       setHoverInfo(null);
 
-      try { port1Ref.current?.close?.(); } catch {}
-      port1Ref.current = null;
+      resetHandshakeForNewNavigation();
       suppressNextNavPathRef.current = data.initialPath;
 
       updateWebPreviewState((prev) => ({
@@ -620,7 +664,7 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
     } finally {
       if (mountedRef.current) setLoading(false);
     }
-  }, [closePopover]);
+  }, [closePopover, resetHandshakeForNewNavigation]);
 
   const submitUrlInput = useCallback(() => {
     void loadTargetUrl(draftUrl);
@@ -642,6 +686,7 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
       if (!ok) return;
     }
     const nextPath = cur.history[nextIdx];
+    resetHandshakeForNewNavigation();
     suppressNextNavPathRef.current = nextPath;
     closePopover({ skipFocusRestore: true });
     setHoverInfo(null);
@@ -654,7 +699,7 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
     });
     setIframeSrc(`${cur.session.proxyOrigin}${nextPath}`);
     setReloadNonce((n) => n + 1);
-  }, [closePopover]);
+  }, [closePopover, resetHandshakeForNewNavigation]);
 
   const handleRefresh = useCallback(async () => {
     const cur = sharedRef.current;
@@ -668,11 +713,12 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
     }
     closePopover({ skipFocusRestore: true });
     setHoverInfo(null);
+    resetHandshakeForNewNavigation();
     suppressNextNavPathRef.current = cur.currentPath;
     updateWebPreviewState({ annotations: [], navNotice: null });
     setIframeSrc(`${cur.session.proxyOrigin}${cur.currentPath || '/'}`);
     setReloadNonce((n) => n + 1);
-  }, [closePopover]);
+  }, [closePopover, resetHandshakeForNewNavigation]);
 
   const handleReset = useCallback(async () => {
     const cur = sharedRef.current;
@@ -687,11 +733,10 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
     setHoverInfo(null);
     setErrorMsg('');
     setStatusNotice(null);
-    try { port1Ref.current?.close?.(); } catch {}
-    port1Ref.current = null;
+    resetHandshakeForNewNavigation();
     setIframeSrc('');
     await destroyActivePreviewSession();
-  }, [closePopover]);
+  }, [closePopover, resetHandshakeForNewNavigation]);
 
   const handleOpenInBrowser = useCallback(async () => {
     const curUrl = sharedRef.current.inputUrl;
@@ -823,7 +868,7 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
   const handleCaptureScreenshot = useCallback(async () => {
     if (screenshotBusy || !screenshotSupported) return;
     const snap = getFocusedSessionSnapshot();
-    const popAtStart = popoverRef.current;
+    const popIdAtStart = popoverRef.current?.instanceId ?? null;
     const mySeq = ++screenshotReqSeqRef.current;
     setScreenshotBusy(true);
     setPopoverError('');
@@ -849,8 +894,8 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
         name: String(pathVal).split(/[/\\]+/).pop() || 'screenshot.png',
         bytes: Number(d.bytes) || 0,
       };
-      // 保留截图在当前评论草稿中
-      if (popoverRef.current && popoverRef.current === popAtStart) {
+      // 按单调 instanceId 匹配写回草稿，防止预览页滚动重算坐标更换 popover 对象引用导致误丢截图
+      if (popIdAtStart !== null && popoverRef.current?.instanceId === popIdAtStart) {
         setPopoverAttachment(att);
       }
       // 核对发起时冻结的目标窗格/会话是否发生切换
@@ -921,6 +966,7 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
   const openEditFromList = useCallback((item) => {
     if (!item) return;
     setPopover({
+      instanceId: ++popoverSeqRef.current,
       mode: 'edit',
       annotationId: item.id,
       element: item.element,
@@ -1364,6 +1410,7 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
                 ref={iframeRef}
                 title="本地开发服务安全预览"
                 src={iframeSrc}
+                onLoad={handleIframeLoad}
                 sandbox="allow-scripts allow-forms allow-same-origin"
                 referrerPolicy="origin"
                 style={

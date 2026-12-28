@@ -72,6 +72,8 @@ const STRIP_INBOUND_HEADERS = new Set([
   'strict-transport-security',
   'content-security-policy',
   'content-security-policy-report-only',
+  'clear-site-data',
+  'refresh',
   'connection',
   'keep-alive',
   'proxy-connection',
@@ -197,6 +199,7 @@ function sendProxyError(req, res, session, status, code, errorMsg, { allowHtml =
 
 function buildFilteredResponseHeaders(upHeaders, {
   stripEncodingAndLength = false,
+  stripTransferAndLength = false,
   isNoBodyStatus = false,
   cspHeaders = [],
   forceNoStore = false,
@@ -211,7 +214,7 @@ function buildFilteredResponseHeaders(upHeaders, {
     if (stripEncodingAndLength && (k === 'content-encoding' || k === 'transfer-encoding' || k === 'etag' || k === 'content-length')) {
       continue;
     }
-    if (isNoBodyStatus && (k === 'transfer-encoding' || k === 'content-length')) {
+    if ((stripTransferAndLength || isNoBodyStatus) && (k === 'transfer-encoding' || k === 'content-length')) {
       continue;
     }
     out[k] = rawVal;
@@ -264,12 +267,10 @@ function consumeScriptToken(session, token) {
  * 避免跨源属性读取触发 WebKit/WKWebView C++ 层错误上报。
  */
 export function buildPickerBridgeScript(session) {
-  const cfg = JSON.stringify({
-    channel: PREVIEW_CHANNEL,
-    parentOrigin: session.parentOrigin,
-    upNonce: session.pickerNonce,
-    downNonce: session.controlNonce,
-  });
+  const channelLit = JSON.stringify(PREVIEW_CHANNEL);
+  const parentOriginLit = JSON.stringify(session.parentOrigin);
+  const upNonceLit = JSON.stringify(session.pickerNonce);
+  const downNonceLit = JSON.stringify(session.controlNonce);
 
   return `(function () {
   'use strict';
@@ -279,26 +280,104 @@ export function buildPickerBridgeScript(session) {
     return;
   }
 
-  var CFG = ${cfg};
   var PARENT_WIN = window.parent;
-  var PARENT_ORIGIN = CFG.parentOrigin;
-  var CHANNEL = CFG.channel;
-  var UP_NONCE = CFG.upNonce;
-  var DOWN_NONCE = CFG.downNonce;
+  var PARENT_ORIGIN = ${parentOriginLit};
+  var CHANNEL = ${channelLit};
+  var UP_NONCE = ${upNonceLit};
+  var DOWN_NONCE = ${downNonceLit};
 
-  var origStopImmediate = Event.prototype.stopImmediatePropagation;
-  var origStopProp = Event.prototype.stopPropagation;
-  var origPreventDefault = Event.prototype.preventDefault;
-  var winAddListener = Window.prototype.addEventListener;
-  var winRemoveListener = Window.prototype.removeEventListener;
+  // ── 顶层同步缓存全部原生函数、原型方法与 getter，免疫后续页面原型污染与 toJSON 泄露 ──
+  var fnBind = Function.prototype.bind;
+  var fnCall = Function.prototype.call;
+  var fnApply = Function.prototype.apply;
+  var uncurry = fnBind.call(fnBind, fnCall);
+  var callFn = uncurry(fnCall);
+  var callApply = uncurry(fnApply);
+
+  var objCreate = Object.create;
+  var objDefineProp = Object.defineProperty;
+  var objKeys = Object.keys;
+  var getOwnPropDesc = Object.getOwnPropertyDescriptor;
+  var arrayIsArray = Array.isArray;
+  var callHasOwn = uncurry(Object.prototype.hasOwnProperty);
+
+  var callWeakMapGet = uncurry(WeakMap.prototype.get);
+  var callWeakMapSet = uncurry(WeakMap.prototype.set);
+  var callWeakMapDelete = uncurry(WeakMap.prototype.delete);
+
+  var callEtAddListener = uncurry(EventTarget.prototype.addEventListener);
+  var callEtRemoveListener = uncurry(EventTarget.prototype.removeEventListener);
+  var callAttachShadow = uncurry(Element.prototype.attachShadow);
+  var callCreateElement = uncurry(Document.prototype.createElement);
+  var callAppendChild = uncurry(Node.prototype.appendChild);
+  var callRemoveChild = uncurry(Node.prototype.removeChild);
+
+  var callStopImmediate = uncurry(Event.prototype.stopImmediatePropagation);
+  var callStopProp = uncurry(Event.prototype.stopPropagation);
+  var callPreventDefault = uncurry(Event.prototype.preventDefault);
   var origPushState = History.prototype.pushState;
   var origReplaceState = History.prototype.replaceState;
-  var jsonStringify = JSON.stringify;
+
+  function cacheProtoGetter(proto, prop) {
+    try {
+      var d = proto ? getOwnPropDesc(proto, prop) : null;
+      return d && typeof d.get === 'function' ? uncurry(d.get) : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  var callGetProtoIsTrusted = cacheProtoGetter(Event.prototype, 'isTrusted');
+  var callGetMsgOrigin = cacheProtoGetter(MessageEvent.prototype, 'origin');
+  var callGetMsgSource = cacheProtoGetter(MessageEvent.prototype, 'source');
+  var callGetMsgData = cacheProtoGetter(MessageEvent.prototype, 'data');
+  var callGetMsgPorts = cacheProtoGetter(MessageEvent.prototype, 'ports');
+
+  var callPortPostMessage = typeof MessagePort !== 'undefined' && MessagePort.prototype && typeof MessagePort.prototype.postMessage === 'function'
+    ? uncurry(MessagePort.prototype.postMessage)
+    : null;
+  var callPortStart = typeof MessagePort !== 'undefined' && MessagePort.prototype && typeof MessagePort.prototype.start === 'function'
+    ? uncurry(MessagePort.prototype.start)
+    : null;
+  var callPortClose = typeof MessagePort !== 'undefined' && MessagePort.prototype && typeof MessagePort.prototype.close === 'function'
+    ? uncurry(MessagePort.prototype.close)
+    : null;
+
+  var callParentPostMessage = (function () {
+    try {
+      return fnBind.call(PARENT_WIN.postMessage, PARENT_WIN);
+    } catch (_e) {
+      return function (msg, origin) {
+        PARENT_WIN.postMessage(msg, origin);
+      };
+    }
+  })();
+
+  function isEventTrusted(ev) {
+    if (!ev || typeof ev !== 'object') return false;
+    try {
+      if (callGetProtoIsTrusted) return Boolean(callGetProtoIsTrusted(ev));
+      var ownDesc = getOwnPropDesc(ev, 'isTrusted');
+      if (ownDesc) {
+        if (typeof ownDesc.get === 'function') return Boolean(callFn(ownDesc.get, ev));
+        return ownDesc.value === true && ownDesc.configurable === false;
+      }
+      return ev.isTrusted === true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function makeNullSet(items) {
+    var s = objCreate(null);
+    for (var i = 0; i < items.length; i += 1) s[items[i]] = 1;
+    return s;
+  }
 
   // 立即同步移除自身 <script> 节点
   try {
     var cs = document.currentScript;
-    if (cs && cs.parentNode) cs.parentNode.removeChild(cs);
+    if (cs && cs.parentNode) callRemoveChild(cs.parentNode, cs);
   } catch (_e) {}
 
   var controlPort = null;
@@ -330,18 +409,99 @@ export function buildPickerBridgeScript(session) {
   var SENSITIVE_AUTO_RE = /(?:^|\\s)(?:current-password|new-password|one-time-code|cc-[a-z0-9-]+)(?:\\s|$)/i;
   var SENSITIVE_MASK = '[已隐藏敏感输入]';
   var DATA_URI_MASK = '[data-uri 已省略]';
-  var ATTR_WHITELIST = {
-    id: 1, class: 1, role: 1, type: 1, name: 1, href: 1, src: 1, alt: 1,
-    title: 1, placeholder: 1, 'data-testid': 1, 'data-slot': 1, 'data-state': 1,
-    disabled: 1, readonly: 1, checked: 1, selected: 1, colspan: 1, rowspan: 1, for: 1,
-  };
-  var SKIP_TAGS = { script: 1, style: 1, noscript: 1, iframe: 1 };
+  var ATTR_WHITELIST = makeNullSet([
+    'id', 'class', 'role', 'type', 'name', 'href', 'src', 'alt',
+    'title', 'placeholder', 'data-testid', 'data-slot', 'data-state',
+    'disabled', 'readonly', 'checked', 'selected', 'colspan', 'rowspan', 'for',
+  ]);
+  var SKIP_TAGS = makeNullSet(['script', 'style', 'noscript', 'iframe']);
+  var VOID_TAGS = makeNullSet([
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+  ]);
+
+  function cloneNullProto(val, depth) {
+    if (val === null || val === undefined) return val;
+    var t = typeof val;
+    if (t === 'string' || t === 'number' || t === 'boolean') return val;
+    if (t !== 'object' || depth > 6) return null;
+    if (arrayIsArray(val)) {
+      var arr = [];
+      for (var i = 0; i < val.length; i += 1) {
+        objDefineProp(arr, i, {
+          value: cloneNullProto(val[i], depth + 1),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return arr;
+    }
+    var out = objCreate(null);
+    var keys = objKeys(val);
+    for (var j = 0; j < keys.length; j += 1) {
+      var k = keys[j];
+      if (k === '__proto__') continue;
+      out[k] = cloneNullProto(val[k], depth + 1);
+    }
+    return out;
+  }
+
+  function estimateUtf8StringBytes(str) {
+    var total = 2;
+    for (var i = 0; i < str.length; i += 1) {
+      var code = str.charCodeAt(i);
+      if (code <= 0x7f) total += 1;
+      else if (code <= 0x7ff) total += 2;
+      else if (code >= 0xd800 && code <= 0xdbff) {
+        total += 4;
+        i += 1;
+      } else {
+        total += 3;
+      }
+    }
+    return total;
+  }
+
+  function estimatePayloadBytes(val, depth) {
+    if (depth > 8 || val === null || val === undefined) return 4;
+    var t = typeof val;
+    if (t === 'string') return estimateUtf8StringBytes(val);
+    if (t === 'boolean') return val ? 4 : 5;
+    if (t === 'number') return 16;
+    if (t !== 'object') return 4;
+    if (arrayIsArray(val)) {
+      var arrTotal = 2;
+      for (var i = 0; i < val.length; i += 1) {
+        arrTotal += estimatePayloadBytes(val[i], depth + 1) + 1;
+        if (arrTotal > 32000) return arrTotal;
+      }
+      return arrTotal;
+    }
+    var objTotal = 2;
+    var keys = objKeys(val);
+    for (var j = 0; j < keys.length; j += 1) {
+      var k = keys[j];
+      objTotal += estimateUtf8StringBytes(k) + 2 + estimatePayloadBytes(val[k], depth + 1);
+      if (objTotal > 32000) return objTotal;
+    }
+    return objTotal;
+  }
 
   function postUp(payload) {
     try {
-      var msg = Object.assign({ channel: CHANNEL, nonce: UP_NONCE }, payload);
-      if (jsonStringify(msg).length > 30000) return;
-      PARENT_WIN.postMessage(msg, PARENT_ORIGIN);
+      var msg = objCreate(null);
+      msg.channel = CHANNEL;
+      msg.nonce = UP_NONCE;
+      if (payload && typeof payload === 'object') {
+        var keys = objKeys(payload);
+        for (var i = 0; i < keys.length; i += 1) {
+          var k = keys[i];
+          if (k === 'channel' || k === 'nonce' || k === '__proto__') continue;
+          msg[k] = cloneNullProto(payload[k], 0);
+        }
+      }
+      if (estimatePayloadBytes(msg, 0) > 30000) return;
+      callParentPostMessage(msg, PARENT_ORIGIN);
     } catch (_e) {}
   }
 
@@ -352,26 +512,39 @@ export function buildPickerBridgeScript(session) {
   // ── 捕获阶段单次握手切入 MessageChannel 私有端口 ────────────────────────
   function onHandshakeMessage(e) {
     if (handshakeDone) return;
-    if (e.source !== PARENT_WIN || e.origin !== PARENT_ORIGIN) return;
-    var d = e.data;
+    var src = callGetMsgSource ? callGetMsgSource(e) : e.source;
+    var org = callGetMsgOrigin ? callGetMsgOrigin(e) : e.origin;
+    if (src !== PARENT_WIN || org !== PARENT_ORIGIN) return;
+    var d = callGetMsgData ? callGetMsgData(e) : e.data;
     if (!d || typeof d !== 'object') return;
-    if (d.channel !== CHANNEL || d.nonce !== DOWN_NONCE || d.type !== 'picker:bind-port') return;
-    if (!e.ports || !e.ports[0]) return;
-    try { origStopImmediate.call(e); } catch (_e) {}
-    try { origStopProp.call(e); } catch (_e) {}
+    if (!callHasOwn(d, 'channel') || d.channel !== CHANNEL) return;
+    if (!callHasOwn(d, 'nonce') || d.nonce !== DOWN_NONCE) return;
+    if (!callHasOwn(d, 'type') || d.type !== 'picker:bind-port') return;
+    var ports = callGetMsgPorts ? callGetMsgPorts(e) : e.ports;
+    if (!ports || !ports[0]) return;
+    try { callStopImmediate(e); } catch (_e) {}
+    try { callStopProp(e); } catch (_e) {}
     handshakeDone = true;
-    try { winRemoveListener.call(window, 'message', onHandshakeMessage, true); } catch (_e) {}
-    controlPort = e.ports[0];
-    controlPort.onmessage = onControlMessage;
-    if (typeof controlPort.start === 'function') controlPort.start();
+    try { callEtRemoveListener(window, 'message', onHandshakeMessage, true); } catch (_e) {}
+    controlPort = ports[0];
+    try {
+      callEtAddListener(controlPort, 'message', onControlMessage);
+      if (callPortStart) callPortStart(controlPort);
+    } catch (_e) {
+      if (callPortClose) {
+        try { callPortClose(controlPort); } catch (_e2) {}
+      }
+      controlPort = null;
+    }
   }
-  winAddListener.call(window, 'message', onHandshakeMessage, true);
+  callEtAddListener(window, 'message', onHandshakeMessage, true);
 
   function onControlMessage(e) {
-    var d = e && e.data;
-    if (!d || typeof d !== 'object' || d.channel !== CHANNEL) return;
-    if (d.type === 'picker:set-mode') {
-      pickerEnabled = Boolean(d.enabled);
+    var d = e ? (callGetMsgData ? callGetMsgData(e) : e.data) : null;
+    if (!d || typeof d !== 'object' || !callHasOwn(d, 'channel') || d.channel !== CHANNEL) return;
+    var msgType = callHasOwn(d, 'type') ? d.type : '';
+    if (msgType === 'picker:set-mode') {
+      pickerEnabled = Boolean(callHasOwn(d, 'enabled') && d.enabled);
       if (!pickerEnabled) {
         clearHoverAndSelection();
       } else {
@@ -380,21 +553,21 @@ export function buildPickerBridgeScript(session) {
       renderAnnotationBadges();
       return;
     }
-    if (d.type === 'picker:sync-annotations') {
-      annotations = Array.isArray(d.items) ? d.items : [];
+    if (msgType === 'picker:sync-annotations') {
+      annotations = callHasOwn(d, 'items') && arrayIsArray(d.items) ? d.items : [];
       ensureOverlay();
       renderAnnotationBadges();
       return;
     }
-    if (d.type === 'picker:clear-active-anchor') {
+    if (msgType === 'picker:clear-active-anchor') {
       activeAnchorEl = null;
       activeAnchorRectFallback = null;
       return;
     }
-    if (d.type === 'picker:track-selector') {
+    if (msgType === 'picker:track-selector') {
       activeAnchorEl = null;
       activeAnchorRectFallback = null;
-      if (typeof d.selector === 'string' && d.selector) {
+      if (callHasOwn(d, 'selector') && typeof d.selector === 'string' && d.selector) {
         try {
           activeAnchorEl = document.querySelector(d.selector);
         } catch (_e) {}
@@ -402,6 +575,9 @@ export function buildPickerBridgeScript(session) {
       scheduleAnchorUpdate();
     }
   }
+  // 预留控制端口原生发送引用（避免闲置变量被移除）
+  void callPortPostMessage;
+  void callWeakMapDelete;
 
   // ── 敏感识别、属性白名单与结构化提取 ──────────────────────────────────────
   function isEditableEl(el) {
@@ -463,7 +639,7 @@ export function buildPickerBridgeScript(session) {
 
   function collectSensitiveValues(el) {
     var vals = [];
-    var seen = {};
+    var seen = objCreate(null);
     var root = null;
     try {
       var cur = el && el.nodeType === 1 ? el : (el ? el.parentElement : null);
@@ -553,8 +729,7 @@ export function buildPickerBridgeScript(session) {
       attrs.push(name + '="' + escapeAttrVal(val) + '"');
     }
     var openTag = '<' + tag + (attrs.length ? ' ' + attrs.join(' ') : '') + '>';
-    var voidTags = { area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1, input: 1, link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1 };
-    if (voidTags[tag]) return openTag;
+    if (VOID_TAGS[tag]) return openTag;
 
     if (tag === 'textarea' || isSensitiveEl(el)) {
       return openTag + SENSITIVE_MASK + '</' + tag + '>';
@@ -620,7 +795,7 @@ export function buildPickerBridgeScript(session) {
       }
       var dt = cur.getAttribute('data-testid');
       if (dt && dt.trim()) {
-        segs.unshift(tag + '[data-testid="' + dt.trim().replace(/"/g, '\\\\"') + '"]');
+        segs.unshift(tag + '[data-testid="' + dt.trim().replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"') + '"]');
         break;
       }
       var part = tag;
@@ -644,7 +819,7 @@ export function buildPickerBridgeScript(session) {
   }
 
   function extractKeyStyles(el) {
-    var out = {};
+    var out = objCreate(null);
     try {
       var cs = window.getComputedStyle(el);
       if (!cs) return out;
@@ -675,7 +850,7 @@ export function buildPickerBridgeScript(session) {
 
   function extractComponentHint(el) {
     try {
-      var keys = Object.keys(el);
+      var keys = objKeys(el);
       for (var i = 0; i < keys.length; i += 1) {
         var k = keys[i];
         if (k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance$') === 0) {
@@ -788,7 +963,7 @@ export function buildPickerBridgeScript(session) {
   function applyStyles(el, map) {
     if (!el || !el.style) return;
     for (var k in map) {
-      if (Object.prototype.hasOwnProperty.call(map, k)) {
+      if (callHasOwn(map, k)) {
         el.style[k] = map[k];
       }
     }
@@ -797,7 +972,7 @@ export function buildPickerBridgeScript(session) {
   function ensureOverlay() {
     if (overlayMounted && hostEl && hostEl.isConnected) return;
     if (!document.documentElement) return;
-    hostEl = document.createElement('div');
+    hostEl = callCreateElement(document, 'div');
     hostEl.setAttribute('data-cgui-preview-overlay', '1');
     applyStyles(hostEl, {
       display: 'block',
@@ -815,9 +990,9 @@ export function buildPickerBridgeScript(session) {
       border: '0',
       overflow: 'visible',
     });
-    shadowRoot = hostEl.attachShadow({ mode: 'open' });
+    shadowRoot = callAttachShadow(hostEl, { mode: 'open' });
 
-    hoverBoxEl = document.createElement('div');
+    hoverBoxEl = callCreateElement(document, 'div');
     hoverBoxEl.className = 'hover-box';
     applyStyles(hoverBoxEl, {
       position: 'fixed',
@@ -832,7 +1007,7 @@ export function buildPickerBridgeScript(session) {
       padding: '0',
     });
 
-    hoverLabelEl = document.createElement('div');
+    hoverLabelEl = callCreateElement(document, 'div');
     hoverLabelEl.className = 'hover-label';
     applyStyles(hoverLabelEl, {
       position: 'fixed',
@@ -855,7 +1030,7 @@ export function buildPickerBridgeScript(session) {
       border: '0',
     });
 
-    plusBtnEl = document.createElement('button');
+    plusBtnEl = callCreateElement(document, 'button');
     plusBtnEl.type = 'button';
     plusBtnEl.className = 'plus-btn';
     plusBtnEl.setAttribute('aria-label', '+');
@@ -884,7 +1059,7 @@ export function buildPickerBridgeScript(session) {
       boxSizing: 'border-box',
     });
 
-    badgesLayerEl = document.createElement('div');
+    badgesLayerEl = callCreateElement(document, 'div');
     badgesLayerEl.className = 'badges-layer';
     applyStyles(badgesLayerEl, {
       position: 'fixed',
@@ -898,14 +1073,21 @@ export function buildPickerBridgeScript(session) {
     });
 
     function stopAll(ev) {
-      try { origPreventDefault.call(ev); } catch (_e) {}
-      try { origStopProp.call(ev); } catch (_e) {}
-      try { origStopImmediate.call(ev); } catch (_e) {}
+      try { callPreventDefault(ev); } catch (_e) {}
+      try { callStopProp(ev); } catch (_e) {}
+      try { callStopImmediate(ev); } catch (_e) {}
     }
 
-    plusBtnEl.addEventListener('pointerdown', stopAll, true);
-    plusBtnEl.addEventListener('mousedown', stopAll, true);
-    plusBtnEl.addEventListener('click', function (ev) {
+    callEtAddListener(plusBtnEl, 'pointerdown', function (ev) {
+      if (!isEventTrusted(ev)) return;
+      stopAll(ev);
+    }, true);
+    callEtAddListener(plusBtnEl, 'mousedown', function (ev) {
+      if (!isEventTrusted(ev)) return;
+      stopAll(ev);
+    }, true);
+    callEtAddListener(plusBtnEl, 'click', function (ev) {
+      if (!isEventTrusted(ev)) return;
       stopAll(ev);
       if (!pickerEnabled) return;
       if (lockedSelection) {
@@ -927,11 +1109,11 @@ export function buildPickerBridgeScript(session) {
       }
     }, true);
 
-    shadowRoot.appendChild(hoverBoxEl);
-    shadowRoot.appendChild(hoverLabelEl);
-    shadowRoot.appendChild(plusBtnEl);
-    shadowRoot.appendChild(badgesLayerEl);
-    document.documentElement.appendChild(hostEl);
+    callAppendChild(shadowRoot, hoverBoxEl);
+    callAppendChild(shadowRoot, hoverLabelEl);
+    callAppendChild(shadowRoot, plusBtnEl);
+    callAppendChild(shadowRoot, badgesLayerEl);
+    callAppendChild(document.documentElement, hostEl);
     overlayMounted = true;
   }
 
@@ -1007,10 +1189,41 @@ export function buildPickerBridgeScript(session) {
     });
   }
 
+  function bindBadgeHandlers(badgeBtn) {
+    function stopBadge(ev) {
+      try { callPreventDefault(ev); } catch (_e) {}
+      try { callStopProp(ev); } catch (_e) {}
+      try { callStopImmediate(ev); } catch (_e) {}
+    }
+    callEtAddListener(badgeBtn, 'pointerdown', function (ev) {
+      if (!isEventTrusted(ev)) return;
+      stopBadge(ev);
+    }, true);
+    callEtAddListener(badgeBtn, 'mousedown', function (ev) {
+      if (!isEventTrusted(ev)) return;
+      stopBadge(ev);
+    }, true);
+    callEtAddListener(badgeBtn, 'click', function (ev) {
+      if (!isEventTrusted(ev)) return;
+      stopBadge(ev);
+      var meta = callWeakMapGet(badgeIdMap, badgeBtn);
+      if (!meta) return;
+      activeAnchorEl = meta.el;
+      var br = meta.el.getBoundingClientRect();
+      var arect = { left: br.left, top: br.top, width: br.width, height: br.height };
+      activeAnchorRectFallback = arect;
+      postUp({
+        type: 'picker:edit-annotation',
+        annotationId: meta.id,
+        anchorRect: arect,
+      });
+    }, true);
+  }
+
   function renderAnnotationBadges() {
     if (!overlayMounted || !badgesLayerEl) return;
-    while (badgesLayerEl.firstChild) badgesLayerEl.removeChild(badgesLayerEl.firstChild);
-    if (!Array.isArray(annotations) || annotations.length === 0) return;
+    while (badgesLayerEl.firstChild) callRemoveChild(badgesLayerEl, badgesLayerEl.firstChild);
+    if (!arrayIsArray(annotations) || annotations.length === 0) return;
 
     var placed = [];
     var vw = window.innerWidth || 320;
@@ -1049,7 +1262,7 @@ export function buildPickerBridgeScript(session) {
       }
       placed.push({ x: bx, y: by });
 
-      var btn = document.createElement('button');
+      var btn = callCreateElement(document, 'button');
       btn.type = 'button';
       btn.className = 'badge-btn';
       btn.textContent = '#' + String(item.index || (i + 1));
@@ -1078,31 +1291,9 @@ export function buildPickerBridgeScript(session) {
         boxSizing: 'border-box',
       });
 
-      badgeIdMap.set(btn, { id: item.id, el: targetEl });
-
-      var stopBadge = function (ev) {
-        try { origPreventDefault.call(ev); } catch (_e) {}
-        try { origStopProp.call(ev); } catch (_e) {}
-        try { origStopImmediate.call(ev); } catch (_e) {}
-      };
-      btn.addEventListener('pointerdown', stopBadge, true);
-      btn.addEventListener('mousedown', stopBadge, true);
-      btn.addEventListener('click', function (ev) {
-        stopBadge(ev);
-        var meta = badgeIdMap.get(ev.currentTarget);
-        if (!meta) return;
-        activeAnchorEl = meta.el;
-        var br = meta.el.getBoundingClientRect();
-        var arect = { left: br.left, top: br.top, width: br.width, height: br.height };
-        activeAnchorRectFallback = arect;
-        postUp({
-          type: 'picker:edit-annotation',
-          annotationId: meta.id,
-          anchorRect: arect,
-        });
-      }, true);
-
-      badgesLayerEl.appendChild(btn);
+      callWeakMapSet(badgeIdMap, btn, { id: item.id, el: targetEl });
+      bindBadgeHandlers(btn);
+      callAppendChild(badgesLayerEl, btn);
     }
   }
 
@@ -1167,7 +1358,8 @@ export function buildPickerBridgeScript(session) {
   }
 
   function bindDomEvents() {
-    document.addEventListener('pointermove', function (ev) {
+    callEtAddListener(document, 'pointermove', function (ev) {
+      if (!isEventTrusted(ev)) return;
       if (!pickerEnabled || isOverlayEvent(ev) || lockedSelection) return;
       pendingHoverPt = { x: ev.clientX, y: ev.clientY };
       if (!hoverRaf) {
@@ -1180,14 +1372,16 @@ export function buildPickerBridgeScript(session) {
       }
     }, true);
 
-    document.addEventListener('pointerdown', function (ev) {
+    callEtAddListener(document, 'pointerdown', function (ev) {
+      if (!isEventTrusted(ev)) return;
       if (isOverlayEvent(ev)) return;
       if (suppressTimer) { clearTimeout(suppressTimer); suppressTimer = 0; }
       suppressNextClick = false;
       pointerDownPt = { x: ev.clientX, y: ev.clientY };
     }, true);
 
-    document.addEventListener('pointerup', function (ev) {
+    callEtAddListener(document, 'pointerup', function (ev) {
+      if (!isEventTrusted(ev)) return;
       if (!pickerEnabled || isOverlayEvent(ev)) return;
       var dx = pointerDownPt ? ev.clientX - pointerDownPt.x : 0;
       var dy = pointerDownPt ? ev.clientY - pointerDownPt.y : 0;
@@ -1195,18 +1389,19 @@ export function buildPickerBridgeScript(session) {
       handleSelectionCheck(dx, dy);
     }, true);
 
-    document.addEventListener('mouseup', function (ev) {
+    callEtAddListener(document, 'mouseup', function (ev) {
       if (!pickerEnabled || isOverlayEvent(ev)) return;
       if (lockedSelection) return;
       handleSelectionCheck(0, 0);
     }, true);
 
-    document.addEventListener('click', function (ev) {
+    callEtAddListener(document, 'click', function (ev) {
+      if (!isEventTrusted(ev)) return;
       if (isOverlayEvent(ev)) return;
       if (!pickerEnabled) return;
-      try { origPreventDefault.call(ev); } catch (_e) {}
-      try { origStopProp.call(ev); } catch (_e) {}
-      try { origStopImmediate.call(ev); } catch (_e) {}
+      try { callPreventDefault(ev); } catch (_e) {}
+      try { callStopProp(ev); } catch (_e) {}
+      try { callStopImmediate(ev); } catch (_e) {}
       if (suppressNextClick) {
         suppressNextClick = false;
         if (suppressTimer) { clearTimeout(suppressTimer); suppressTimer = 0; }
@@ -1223,7 +1418,8 @@ export function buildPickerBridgeScript(session) {
       }
     }, true);
 
-    document.addEventListener('keydown', function (ev) {
+    callEtAddListener(document, 'keydown', function (ev) {
+      if (!isEventTrusted(ev)) return;
       if (ev.key !== 'Escape') return;
       if (ev.isComposing || ev.keyCode === 229) return;
       if (lockedSelection) {
@@ -1239,8 +1435,8 @@ export function buildPickerBridgeScript(session) {
       }
     }, true);
 
-    window.addEventListener('scroll', scheduleAnchorUpdate, true);
-    window.addEventListener('resize', scheduleAnchorUpdate, true);
+    callEtAddListener(window, 'scroll', scheduleAnchorUpdate, true);
+    callEtAddListener(window, 'resize', scheduleAnchorUpdate, true);
   }
 
   // ── SPA History 劫持与路由上报 ────────────────────────────────────────────
@@ -1258,19 +1454,19 @@ export function buildPickerBridgeScript(session) {
 
   try {
     history.pushState = function () {
-      var ret = origPushState.apply(this, arguments);
+      var ret = callApply(origPushState, this, arguments);
       reportNavigation('push');
       return ret;
     };
     history.replaceState = function () {
-      var ret = origReplaceState.apply(this, arguments);
+      var ret = callApply(origReplaceState, this, arguments);
       reportNavigation('replace');
       return ret;
     };
   } catch (_e) {}
 
-  window.addEventListener('popstate', function () { reportNavigation('pop'); });
-  window.addEventListener('hashchange', function () { reportNavigation('pop'); });
+  callEtAddListener(window, 'popstate', function () { reportNavigation('pop'); });
+  callEtAddListener(window, 'hashchange', function () { reportNavigation('pop'); });
 
   function onDomReady() {
     ensureOverlay();
@@ -1284,7 +1480,7 @@ export function buildPickerBridgeScript(session) {
   }
 
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', onDomReady, { once: true });
+    callEtAddListener(document, 'DOMContentLoaded', onDomReady, { once: true });
   } else {
     onDomReady();
   }
@@ -1332,6 +1528,11 @@ async function teardownSession(session) {
 }
 
 function handleProxyRequest(session, req, res) {
+  // 0. 活跃态与竞态空指针防护（localhost 双栈绑定完成前 sessionRef.current 可能为空）
+  if (!session || session.closed || activeSession !== session) {
+    return sendProxyError(req, res, session, 403, 'PREVIEW_ACCESS_FORBIDDEN', '预览会话已失效');
+  }
+
   // 1. 回环套接字门禁
   if (!isLoopbackIpAddress(req.socket?.remoteAddress || '')) {
     return sendProxyError(req, res, session, 403, 'PREVIEW_ACCESS_FORBIDDEN', '预览代理仅限本机回环访问');
@@ -1343,12 +1544,18 @@ function handleProxyRequest(session, req, res) {
     return sendProxyError(req, res, session, 403, 'PREVIEW_ACCESS_FORBIDDEN', 'Host 头与隔离预览代理源不匹配');
   }
 
-  // 检查活跃态
-  if (session.closed || activeSession !== session) {
-    return sendProxyError(req, res, session, 403, 'PREVIEW_ACCESS_FORBIDDEN', '预览会话已失效');
+  // 2.5 严格 origin-form 路径校验（拒绝对 URL/asterisk-form/锚点/ASCII 控制符）
+  const rawReqUrl = req.url;
+  if (
+    typeof rawReqUrl !== 'string'
+    || !rawReqUrl.startsWith('/')
+    || rawReqUrl.includes('#')
+    || /[\x00-\x1F\x7F]/.test(rawReqUrl)
+  ) {
+    return sendProxyError(req, res, session, 400, 'PREVIEW_INVALID_INPUT', '请求路径必须为合法的 origin-form');
   }
 
-  const reqUrl = String(req.url || '/');
+  const reqUrl = rawReqUrl;
   const qIdx = reqUrl.indexOf('?');
   const pathname = qIdx >= 0 ? reqUrl.slice(0, qIdx) : reqUrl;
   const originHeader = req.headers?.origin;
@@ -1411,6 +1618,21 @@ function handleProxyRequest(session, req, res) {
   if (sfsDest !== 'iframe') {
     if (sfsSite && sfsSite !== 'same-origin') {
       return sendProxyError(req, res, session, 403, 'PREVIEW_ACCESS_FORBIDDEN', '禁止非同源子资源读取预览代理');
+    }
+  } else if (sfsSite && sfsSite !== 'same-origin') {
+    // 跨源/同站跨端口 iframe 嵌入须携带匹配父源的 Referer，封堵 referrerpolicy="no-referrer" 蹭读与挤占 scriptToken
+    const rawRef = req.headers?.referer;
+    if (!rawRef) {
+      return sendProxyError(req, res, session, 403, 'PREVIEW_ACCESS_FORBIDDEN', '禁止未携带父源 Referer 的外部页面嵌套预览代理');
+    }
+    let refOrigin = '';
+    try {
+      refOrigin = new URL(String(rawRef)).origin;
+    } catch {
+      refOrigin = '';
+    }
+    if (refOrigin !== session.parentOrigin) {
+      return sendProxyError(req, res, session, 403, 'PREVIEW_ACCESS_FORBIDDEN', '禁止外部页面嵌套预览代理');
     }
   } else if (req.headers?.referer) {
     let refOrigin = '';
@@ -1530,14 +1752,18 @@ function forwardToUpstream(session, req, res, outboundHeaders, sfsDest, ipIndex)
     }
   });
 
-  upReq = http.request({
-    host: ipEntry.address,
-    family: ipEntry.family,
-    port: session.targetPort,
-    method: req.method,
-    path: req.url || '/',
-    headers: outboundHeaders,
-  });
+  try {
+    upReq = http.request({
+      host: ipEntry.address,
+      family: ipEntry.family,
+      port: session.targetPort,
+      method: req.method,
+      path: req.url || '/',
+      headers: outboundHeaders,
+    });
+  } catch {
+    return finishWithError(502, 'PREVIEW_UPSTREAM_UNREACHABLE', `无法连接到本地开发服务 ${session.targetOrigin}`);
+  }
 
   upReq.on('error', (err) => {
     if (settled) return;
@@ -1583,11 +1809,12 @@ function forwardToUpstream(session, req, res, outboundHeaders, sfsDest, ipIndex)
         injected: false,
       });
       const outHeaders = buildFilteredResponseHeaders(incoming.headers, {
-        stripEncodingAndLength: false,
+        stripEncodingAndLength: true,
+        stripTransferAndLength: true,
         isNoBodyStatus: false,
         cspHeaders: csp.headers,
         forceNoStore: true,
-        extraHeaders: { location: locRes.location },
+        extraHeaders: { location: locRes.location, 'content-length': '0' },
       });
       res.writeHead(statusCode, outHeaders);
       res.end();
@@ -1645,9 +1872,10 @@ function forwardToUpstream(session, req, res, outboundHeaders, sfsDest, ipIndex)
           });
           const outHeaders = buildFilteredResponseHeaders(incoming.headers, {
             stripEncodingAndLength: Boolean(encInfo.encoding),
+            stripTransferAndLength: true,
             cspHeaders: csp.headers,
             forceNoStore: true,
-            extraHeaders: encInfo.encoding ? { 'content-length': String(rawBuf.length) } : { 'content-length': String(rawBuf.length) },
+            extraHeaders: { 'content-length': String(rawBuf.length) },
           });
           res.writeHead(200, outHeaders);
           res.end(rawBuf);
@@ -1665,6 +1893,7 @@ function forwardToUpstream(session, req, res, outboundHeaders, sfsDest, ipIndex)
           });
           const outHeaders = buildFilteredResponseHeaders(incoming.headers, {
             stripEncodingAndLength: Boolean(encInfo.encoding),
+            stripTransferAndLength: true,
             cspHeaders: csp.headers,
             forceNoStore: true,
             extraHeaders: { 'content-length': String(rawBuf.length) },
@@ -1702,12 +1931,13 @@ function forwardToUpstream(session, req, res, outboundHeaders, sfsDest, ipIndex)
       });
 
       if (encInfo.encoding) {
+        const zlibOpts = { maxOutputLength: MAX_HTML_INJECT_BYTES + 1 };
         if (encInfo.encoding === 'gzip' || encInfo.encoding === 'x-gzip') {
-          decompressor = zlib.createGunzip();
+          decompressor = zlib.createGunzip(zlibOpts);
         } else if (encInfo.encoding === 'deflate') {
-          decompressor = zlib.createInflate();
+          decompressor = zlib.createInflate(zlibOpts);
         } else if (encInfo.encoding === 'br') {
-          decompressor = zlib.createBrotliDecompress();
+          decompressor = zlib.createBrotliDecompress(zlibOpts);
         }
         incoming.on('data', (chunk) => {
           if (settled) return;
@@ -1728,7 +1958,11 @@ function forwardToUpstream(session, req, res, outboundHeaders, sfsDest, ipIndex)
         });
         decompressor.on('data', onDecodedChunk);
         decompressor.on('end', onDecodedEnd);
-        decompressor.on('error', () => {
+        decompressor.on('error', (err) => {
+          if (err && err.code === 'ERR_BUFFER_TOO_LARGE') {
+            finishWithError(502, 'PREVIEW_BODY_TOO_LARGE', '待注入 HTML 解压后超过 5 MiB 上限');
+            return;
+          }
           finishWithError(502, 'PREVIEW_UPSTREAM_UNREACHABLE', '解压上游 HTML 响应失败');
         });
       } else {
@@ -2016,6 +2250,15 @@ export async function resolveAndVerifyTargetLoopback(hostname) {
 
 export function getPreviewProxyPort() {
   return activeSession && !activeSession.closed ? activeSession.proxyPort : null;
+}
+
+/**
+ * 判断给定 Origin 是否精确命中当前活跃隔离预览代理源（供主应用 /ws 跨源握手区分 403/401）。
+ */
+export function isActivePreviewProxyOrigin(origin) {
+  if (!origin || typeof origin !== 'string') return false;
+  if (!activeSession || activeSession.closed) return false;
+  return origin.trim().toLowerCase() === activeSession.proxyOrigin.toLowerCase();
 }
 
 export function getPreviewStatus({ sessionIdParam } = {}) {

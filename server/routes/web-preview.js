@@ -67,6 +67,9 @@ function collectDynamicProtectedPorts(req, parentPort) {
 function sendJsonError(res, status, code, error) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  if (status === 413 || status === 415) {
+    res.setHeader('Connection', 'close');
+  }
   return res.status(status).json({ ok: false, code, error });
 }
 

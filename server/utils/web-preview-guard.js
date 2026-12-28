@@ -198,8 +198,8 @@ export function validatePreviewUrl(rawUrl, { dynamicProtectedPorts = [] } = {}) 
   if (ASCII_CTRL_RE.test(trimmed)) {
     return { ok: false, status: 400, code: 'PREVIEW_INVALID_INPUT', error: '预览地址不得包含控制字符' };
   }
-  // 缺协议前缀的 host:port 形式（如 localhost:5173）归类为格式无效而非未知协议
-  if (/^[A-Za-z0-9.-]+:\d+(?:[/?#]|$)/.test(trimmed)) {
+  // 缺协议前缀的 host:port 形式（如 localhost:5173 或含点域名/IP，排除 javascript:123 等伪协议）归类为格式无效
+  if (/^(?:localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+):\d+(?:[/?#]|$)/i.test(trimmed)) {
     return { ok: false, status: 400, code: 'PREVIEW_INVALID_INPUT', error: '预览地址须以 http:// 协议开头' };
   }
   const protoMatch = PROTOCOL_PREFIX_RE.exec(trimmed);
@@ -536,29 +536,43 @@ function findTagClose(html, startIdx) {
 
 /**
  * 在原始文本元素（script/style/textarea/title/iframe/noscript/xmp/noembed/noframes）中查找对应闭合标签结束 '>'。
+ * 采用纯 ASCII charCodeAt 线性扫描：严格 O(N) 避免 O(N²) DoS，且彻底免疫 Unicode 变长小写化（如 'İ' U+0130）导致的索引错位。
  */
 function findRawTextCloseEnd(html, startIdx, tagName) {
-  const lowerHtml = html.toLowerCase();
-  const needle = `</${tagName}`;
+  const len = html.length;
+  const tagLen = tagName.length;
   let pos = startIdx;
-  while (pos < html.length) {
-    const idx = lowerHtml.indexOf(needle, pos);
+  while (pos < len) {
+    const idx = html.indexOf('</', pos);
     if (idx < 0) return -1;
-    const after = idx + needle.length;
-    const nextCh = html[after];
-    if (
-      nextCh === '>'
-      || nextCh === '/'
-      || nextCh === ' '
-      || nextCh === '\t'
-      || nextCh === '\n'
-      || nextCh === '\r'
-      || nextCh === '\f'
-    ) {
-      const gt = html.indexOf('>', after);
-      return gt >= 0 ? gt + 1 : html.length;
+    const after = idx + 2 + tagLen;
+    if (after <= len) {
+      let matched = true;
+      for (let k = 0; k < tagLen; k += 1) {
+        let code = html.charCodeAt(idx + 2 + k);
+        if (code >= 65 && code <= 90) code += 32; // ASCII A-Z -> a-z
+        if (code !== tagName.charCodeAt(k)) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        const nextCh = html[after];
+        if (
+          nextCh === '>'
+          || nextCh === '/'
+          || nextCh === ' '
+          || nextCh === '\t'
+          || nextCh === '\n'
+          || nextCh === '\r'
+          || nextCh === '\f'
+        ) {
+          const gt = html.indexOf('>', after);
+          return gt >= 0 ? gt + 1 : len;
+        }
+      }
     }
-    pos = after;
+    pos = idx + 2;
   }
   return -1;
 }
@@ -829,7 +843,9 @@ export function sanitizeSingleLineField(str, maxLen = 200) {
 }
 
 export function sanitizeMultilineUntrusted(str, maxLen = 1500) {
-  let clean = stripUnsafeTextChars(str).replace(/\r\n?/g, '\n');
+  let clean = stripUnsafeTextChars(str)
+    .replace(/\r\n?/g, '\n')
+    .replace(/`{3,}/g, (m) => "'".repeat(m.length));
   if (maxLen > 0 && clean.length > maxLen) {
     clean = `${clean.slice(0, Math.max(0, maxLen - 1))}…`;
   }

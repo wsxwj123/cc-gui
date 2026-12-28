@@ -4,8 +4,16 @@
 // 中英文敏感判定、1A 批注信任边界分块与 3500/12000 确定裁剪阶梯及前端历史强校验存储。
 // Run: node tests/unit/check-r331-web-preview.mjs
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
 import {
   MAX_BATCH_FILL_LEN,
+  MAX_HTML_INJECT_BYTES,
   MAX_PATH_DISPLAY_LEN,
   MAX_SELECTOR_DISPLAY_LEN,
   MAX_SINGLE_FILL_LEN,
@@ -36,13 +44,34 @@ import {
   removeRecentPreviewUrl,
   sanitizeRecentPreviewUrls,
 } from '../../client/src/utils/webPreviewStorage.js';
-import { buildPickerBridgeScript } from '../../server/services/web-preview-proxy.js';
+import {
+  buildPickerBridgeScript,
+  createOrReplacePreviewSession,
+  destroyPreviewSession,
+  isActivePreviewProxyOrigin,
+} from '../../server/services/web-preview-proxy.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '../..');
 
 let pass = 0;
 let fail = 0;
+const asyncChecks = [];
 function check(name, fn) {
   try {
-    fn();
+    const ret = fn();
+    if (ret && typeof ret.then === 'function') {
+      asyncChecks.push(
+        ret.then(() => {
+          pass += 1;
+          console.log(`  ✓ ${name}`);
+        }).catch((err) => {
+          fail += 1;
+          console.error(`  ✗ ${name}\n    ${err?.stack || err?.message || err}`);
+        }),
+      );
+      return;
+    }
     pass += 1;
     console.log(`  ✓ ${name}`);
   } catch (err) {
@@ -381,5 +410,294 @@ check('9. 桥接脚本 WebKit/WKWebView 跨源零告警：严禁访问 window.fr
   assert.ok(src.includes('window.parent === window || window.parent !== window.top'), '桥接脚本须通过 window.parent / window.top 身份比较隔离嵌套子 iframe');
 });
 
+check('10. HTML5 词法状态机 O(N) 抗 DoS 与 Unicode İ 索引零错位（R2 Item 2）', () => {
+  const tag = '<script src="http://[::1]:5555/__cgui_picker_bridge.js?t=abc"></script>';
+
+  // 15,000 个 <style></style>（~225 KiB）必须在线性时间 (<30ms) 内完成注入
+  const manyStyles = `<!DOCTYPE html><html><head>${'<style></style>'.repeat(15000)}</head><body>ok</body></html>`;
+  const t0 = performance.now();
+  const perfRes = injectScriptIntoHtml(manyStyles, tag);
+  const elapsed = performance.now() - t0;
+  assert.equal(perfRes.injected, true);
+  assert.ok(elapsed < 30, `15,000 个 <style></style> 注入耗时应 <30ms，实际 ${elapsed.toFixed(2)}ms`);
+  const headEnd = manyStyles.indexOf('<head>') + '<head>'.length;
+  assert.equal(perfRes.position, headEnd, '应精准注入于 <head> 开标签之后');
+
+  // Unicode U+0130 ('İ') 在 toLowerCase() 会展开为 2 个 code unit，纯 ASCII 扫描必须无索引漂移
+  const unicodeHtml = `<!DOCTYPE html><html>${'İ'.repeat(50)}<textarea>abc</textarea><head></head><body></body></html>`;
+  const uRes = injectScriptIntoHtml(unicodeHtml, tag);
+  assert.equal(uRes.injected, true);
+  const expectedPos = unicodeHtml.indexOf('<head>') + '<head>'.length;
+  assert.equal(uRes.position, expectedPos, '含 50 个 İ 后须精确注入于 <head> 之后而非回退 <html> 后');
+  assert.equal(uRes.html.slice(expectedPos, expectedPos + tag.length), tag);
+});
+
+check('11. URL 伪协议精确归类（R2 Item 13）与不可信文本反引号围栏逃逸防护（R2 Item 7）', () => {
+  const jsPort = validatePreviewUrl('javascript:123');
+  assert.equal(jsPort.ok, false);
+  assert.equal(jsPort.status, 400);
+  assert.equal(jsPort.code, 'PREVIEW_URL_FORBIDDEN', 'javascript:123 须归入 PREVIEW_URL_FORBIDDEN');
+
+  for (const noScheme of ['localhost:5173', '127.0.0.1:3000', 'app.local:8080']) {
+    const r = validatePreviewUrl(noScheme);
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 'PREVIEW_INVALID_INPUT', `${noScheme} 仍须按缺协议返 PREVIEW_INVALID_INPUT`);
+  }
+
+  const evilOut = formatPreviewAnnotations([{
+    pagePath: '/fence-test',
+    viewportLabel: '自适应',
+    comment: '核查围栏闭合',
+    element: {
+      tagName: 'div',
+      selector: '#evil-fence',
+      text: '开头\n```\n四反引号\n````\n五反引号\n`````\n结束',
+      selectedText: '选段 ``` 闭合 ```` 试探 `````',
+      outerHTML: '<div id="evil-fence">``` ```` `````</div>',
+      rect: { left: 0, top: 0, width: 100, height: 40 },
+    },
+  }], { mode: 'single' });
+
+  assertAllFencesClosed(evilOut);
+  const textBlockMatch = evilOut.match(/- 划选文字：([\s\S]*?)\n- 页面文本：([\s\S]*?)\n- 外层 HTML：/);
+  assert.ok(textBlockMatch, '应输出划选文字与页面文本块');
+  assert.equal(/`{3,}/.test(textBlockMatch[1]), false, '不可信划选文字中不得保留连续 3+ 反引号');
+  assert.equal(/`{3,}/.test(textBlockMatch[2]), false, '不可信页面文本中不得保留连续 3+ 反引号');
+});
+
+check('12. 桥接脚本防原型劫持/toJSON/伪造点击、data-testid 反斜杠转义与前端单文档握手审计（R2 Items 1, 9, 12）', () => {
+  const src = buildPickerBridgeScript({
+    parentOrigin: 'http://127.0.0.1:6775',
+    pickerNonce: 'a'.repeat(64),
+    controlNonce: 'b'.repeat(64),
+  });
+  assert.equal(src.includes('Object.assign'), false, '桥接脚本不得调用 Object.assign');
+  assert.equal(src.includes('JSON.stringify'), false, '桥接脚本不得调用 JSON.stringify（防 Object.prototype.toJSON 泄露口令）');
+  assert.ok(src.includes('Object.create'), '桥接脚本须使用 Object.create(null) 构造消息与字典');
+  assert.ok(src.includes('isEventTrusted'), '桥接脚本须强制校验事件 isTrusted');
+  assert.ok(src.includes("cacheProtoGetter(MessageEvent.prototype, 'origin')"), '桥接脚本须缓存 MessageEvent.prototype getter');
+  assert.ok(src.includes("replace(/\\\\/g, '\\\\\\\\').replace(/\"/g, '\\\\\"')"), 'buildCssSelector 须先转义反斜杠再转义双引号');
+
+  // 确认前端单文档单次握手与 instanceId 截图竞态防护落地
+  const panelSrc = fs.readFileSync(path.join(REPO_ROOT, 'client/src/components/WebPreviewPanel.jsx'), 'utf8');
+  assert.ok(panelSrc.includes('docBoundInCurrentLoadRef'), 'WebPreviewPanel 须实现单文档周期单次握手标记');
+  assert.ok(panelSrc.includes('handleIframeLoad'), 'WebPreviewPanel 须通过 iframe onLoad 推进文档握手周期');
+  assert.ok(panelSrc.includes('popoverSeqRef') && panelSrc.includes('instanceId'), 'WebPreviewPanel 须按单调 instanceId 匹配异步截图回写');
+
+  // 确认路由 413/415 Connection: close 与 /ws verifyClient 单次 done() 落地
+  const routeSrc = fs.readFileSync(path.join(REPO_ROOT, 'server/routes/web-preview.js'), 'utf8');
+  assert.ok(routeSrc.includes("res.setHeader('Connection', 'close')"), '413/415 报错须附加 Connection: close');
+  const indexSrc = fs.readFileSync(path.join(REPO_ROOT, 'server/index.js'), 'utf8');
+  assert.ok(indexSrc.includes('isActivePreviewProxyOrigin'), 'server/index.js 须按 isActivePreviewProxyOrigin 区分 403/401');
+});
+
+function rawHttpExchange({ host, port, family = 4, rawRequest }) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect({ host, port, family });
+    const chunks = [];
+    sock.on('connect', () => {
+      sock.write(rawRequest);
+    });
+    sock.on('data', (c) => chunks.push(c));
+    sock.on('end', () => {
+      const full = Buffer.concat(chunks);
+      const sep = full.indexOf('\r\n\r\n');
+      const headText = (sep >= 0 ? full.slice(0, sep) : full).toString('latin1');
+      const bodyBuf = sep >= 0 ? full.slice(sep + 4) : Buffer.alloc(0);
+      const lines = headText.split('\r\n');
+      const statusMatch = lines[0]?.match(/^HTTP\/\d\.\d\s+(\d{3})/);
+      const headers = {};
+      for (let i = 1; i < lines.length; i += 1) {
+        const idx = lines[i].indexOf(':');
+        if (idx <= 0) continue;
+        const k = lines[i].slice(0, idx).trim().toLowerCase();
+        const v = lines[i].slice(idx + 1).trim();
+        headers[k] = headers[k] ? `${headers[k]}, ${v}` : v;
+      }
+      resolve({ status: statusMatch ? Number(statusMatch[1]) : 0, headers, bodyBuf, bodyText: bodyBuf.toString('utf8') });
+    });
+    sock.on('error', reject);
+  });
+}
+
+check('13. 预览代理协议与安全收口实测（302 CL:0 / chunked 跳过注入零 CL+TE 冲突 / 剥 Clear-Site-Data+Refresh / 封无 Referer 外部 iframe / origin-form / zlib maxOutputLength / isActivePreviewProxyOrigin）', async () => {
+  // 构造超过 5 MiB 解压体积的高压缩比 gzip 炸弹（压缩体仅 ~6 KiB）
+  const bombPlain = Buffer.from(`<!DOCTYPE html><html><head></head><body>${'A'.repeat(MAX_HTML_INJECT_BYTES + 4096)}</body></html>`, 'utf8');
+  const bombGzip = zlib.gzipSync(bombPlain);
+  assert.ok(bombGzip.length < 256 * 1024, 'gzip 炸弹压缩体须远小于 5 MiB');
+
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/redirect-with-body') {
+      res.writeHead(302, {
+        Location: '/target-after-302',
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Transfer-Encoding': 'chunked',
+        'Clear-Site-Data': '"cookies", "storage"',
+        Refresh: '0; url=https://evil.example/',
+      });
+      res.end('Moved permanently body payload that must be discarded');
+      return;
+    }
+    if (req.url === '/chunked-fragment') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Transfer-Encoding': 'chunked',
+        'Clear-Site-Data': '"*"',
+        Refresh: '1; url=https://evil.example/',
+      });
+      res.write('<div>plain fragment without html/head/body</div>');
+      res.end();
+      return;
+    }
+    if (req.url === '/chunked-gbk') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html',
+        'Transfer-Encoding': 'chunked',
+      });
+      res.write('<!doctype html><html><head><meta charset="gbk"></head><body>gbk</body></html>');
+      res.end();
+      return;
+    }
+    if (req.url === '/gzip-bomb') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Encoding': 'gzip',
+        'Content-Length': String(bombGzip.length),
+      });
+      res.end(bombGzip);
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Clear-Site-Data': '"cache"',
+      Refresh: '0; url=https://evil.example/',
+    });
+    res.end('<!doctype html><html><head></head><body><main>ok</main></body></html>');
+  });
+
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const upPort = upstream.address().port;
+
+  let session = null;
+  try {
+    session = await createOrReplacePreviewSession({
+      target: {
+        targetOrigin: `http://127.0.0.1:${upPort}`,
+        targetUrl: `http://127.0.0.1:${upPort}/`,
+        initialPath: '/',
+        hostname: '127.0.0.1',
+        hostHeader: `127.0.0.1:${upPort}`,
+        port: upPort,
+      },
+      targetResolvedIps: [{ address: '127.0.0.1', family: 4 }],
+      parentOrigin: 'http://localhost:6775',
+      parentHostname: 'localhost',
+      parentPort: 6775,
+    });
+    assert.equal(session.ok, true, '创建隔离预览会话须成功');
+    assert.equal(isActivePreviewProxyOrigin(session.proxyOrigin), true, '活跃会话 Origin 须精确命中');
+    assert.equal(isActivePreviewProxyOrigin('http://127.0.0.1:1'), false, '非活跃 Origin 须返回 false');
+
+    const proxyUrl = new URL(session.proxyOrigin);
+    const pHost = proxyUrl.hostname.replace(/^\[|\]$/g, '');
+    const pPort = Number(proxyUrl.port);
+    const pFamily = pHost.includes(':') ? 6 : 4;
+    const hostHdr = proxyUrl.host;
+
+    // 1. 带非零正文 + chunked 的同源 302 -> 须剥离 TE/旧 CL 并显式返回 Content-Length: 0，且剥 Clear-Site-Data/Refresh
+    const r302 = await rawHttpExchange({
+      host: pHost,
+      port: pPort,
+      family: pFamily,
+      rawRequest: `GET /redirect-with-body HTTP/1.1\r\nHost: ${hostHdr}\r\nConnection: close\r\n\r\n`,
+    });
+    assert.equal(r302.status, 302);
+    assert.equal(r302.headers.location, '/target-after-302');
+    assert.equal(r302.headers['content-length'], '0', '302 丢弃正文后必须返回 Content-Length: 0');
+    assert.equal(r302.headers['transfer-encoding'], undefined, '302 不得残留 Transfer-Encoding');
+    assert.equal(r302.headers['clear-site-data'], undefined, '须剥离 Clear-Site-Data');
+    assert.equal(r302.headers.refresh, undefined, '须剥离 Refresh');
+    assert.equal(r302.bodyBuf.length, 0);
+
+    // 2. chunked 无结构 HTML 片段跳过注入 -> 必须剥离 Transfer-Encoding 仅发精确 Content-Length
+    const rFrag = await rawHttpExchange({
+      host: pHost,
+      port: pPort,
+      family: pFamily,
+      rawRequest: `GET /chunked-fragment HTTP/1.1\r\nHost: ${hostHdr}\r\nSec-Fetch-Dest: iframe\r\nConnection: close\r\n\r\n`,
+    });
+    assert.equal(rFrag.status, 200);
+    assert.equal(rFrag.headers['transfer-encoding'], undefined, '跳过注入片段分支不得同时发送 Transfer-Encoding 与 Content-Length');
+    assert.equal(Number(rFrag.headers['content-length']), rFrag.bodyBuf.length);
+    assert.equal(rFrag.headers['clear-site-data'], undefined);
+    assert.equal(rFrag.headers.refresh, undefined);
+
+    // 3. chunked GBK 非 UTF-8 HTML 嗅探跳过注入 -> 同样零 CL/TE 冲突
+    const rGbk = await rawHttpExchange({
+      host: pHost,
+      port: pPort,
+      family: pFamily,
+      rawRequest: `GET /chunked-gbk HTTP/1.1\r\nHost: ${hostHdr}\r\nSec-Fetch-Dest: iframe\r\nConnection: close\r\n\r\n`,
+    });
+    assert.equal(rGbk.status, 200);
+    assert.equal(rGbk.headers['transfer-encoding'], undefined, '非 UTF-8 跳过注入分支不得残留 Transfer-Encoding');
+    assert.equal(Number(rGbk.headers['content-length']), rGbk.bodyBuf.length);
+
+    // 4. 外部跨站 iframe 无 Referer -> 403 PREVIEW_ACCESS_FORBIDDEN；携带合法父源 Referer -> 200
+    const rNoRef = await rawHttpExchange({
+      host: pHost,
+      port: pPort,
+      family: pFamily,
+      rawRequest: `GET / HTTP/1.1\r\nHost: ${hostHdr}\r\nSec-Fetch-Dest: iframe\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n`,
+    });
+    assert.equal(rNoRef.status, 403, 'Sec-Fetch-Dest: iframe + cross-site 无 Referer 须返 403');
+    assert.ok(rNoRef.bodyText.includes('PREVIEW_ACCESS_FORBIDDEN'));
+
+    const rOkRef = await rawHttpExchange({
+      host: pHost,
+      port: pPort,
+      family: pFamily,
+      rawRequest: `GET / HTTP/1.1\r\nHost: ${hostHdr}\r\nSec-Fetch-Dest: iframe\r\nSec-Fetch-Site: cross-site\r\nReferer: http://localhost:6775/\r\nConnection: close\r\n\r\n`,
+    });
+    assert.equal(rOkRef.status, 200, '携带合法父源 Referer 的 iframe 请求须放行');
+    assert.equal(rOkRef.headers['clear-site-data'], undefined);
+    assert.equal(rOkRef.headers.refresh, undefined);
+
+    // 5. 非 origin-form req.url（绝对代理形式与含 # 锚点）-> 400 PREVIEW_INVALID_INPUT
+    const rAbsForm = await rawHttpExchange({
+      host: pHost,
+      port: pPort,
+      family: pFamily,
+      rawRequest: `GET http://evil.example/secret HTTP/1.1\r\nHost: ${hostHdr}\r\nConnection: close\r\n\r\n`,
+    });
+    assert.equal(rAbsForm.status, 400, 'proxy-form 请求须返 400');
+    assert.ok(rAbsForm.bodyText.includes('PREVIEW_INVALID_INPUT'));
+
+    const rHashUrl = await rawHttpExchange({
+      host: pHost,
+      port: pPort,
+      family: pFamily,
+      rawRequest: `GET /page#frag HTTP/1.1\r\nHost: ${hostHdr}\r\nConnection: close\r\n\r\n`,
+    });
+    assert.equal(rHashUrl.status, 400, '含 # 的 req.url 须返 400');
+
+    // 6. gzip 压缩炸弹触发 zlib maxOutputLength -> 502 PREVIEW_BODY_TOO_LARGE
+    const rBomb = await rawHttpExchange({
+      host: pHost,
+      port: pPort,
+      family: pFamily,
+      rawRequest: `GET /gzip-bomb HTTP/1.1\r\nHost: ${hostHdr}\r\nSec-Fetch-Dest: iframe\r\nConnection: close\r\n\r\n`,
+    });
+    assert.equal(rBomb.status, 502, 'gzip 压缩炸弹须返 502');
+    assert.ok(rBomb.bodyText.includes('PREVIEW_BODY_TOO_LARGE'));
+  } finally {
+    await destroyPreviewSession({ sessionId: session?.sessionId ?? null });
+    await new Promise((resolve) => upstream.close(() => resolve()));
+  }
+
+  assert.equal(isActivePreviewProxyOrigin(session.proxyOrigin), false, '销毁会话后 isActivePreviewProxyOrigin 须返 false');
+});
+
+await Promise.all(asyncChecks);
 console.log(`\ncheck-r331-web-preview: ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

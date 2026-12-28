@@ -77,7 +77,7 @@ import artifactsRoutes, { artifactsBodyErrorHandler } from './routes/artifacts.j
 import tunnelRoutes from './routes/tunnel.js'; // r335 加密公网隧道控制面
 import remoteHostsRoutes from './routes/remote-hosts.js'; // r335 远程主机 SSH 管理
 import webPreviewRoutes from './routes/web-preview.js'; // r331 本地网页预览控制路由
-import { shutdownWebPreviewProxy } from './services/web-preview-proxy.js';
+import { isActivePreviewProxyOrigin, shutdownWebPreviewProxy } from './services/web-preview-proxy.js';
 import { configureTunnelRuntime, isTunnelActiveOrStarting } from './services/cloudflared-tunnel.js';
 import {
   localOnlyAndScopeGateMiddleware,
@@ -550,15 +550,16 @@ app.use((req, res, next) => {
   }
   return next();
 });
-// r331: /api/web-preview/* 为本机回环专属端点，过应用级 Host/CORS/K3/windowGate 后对非本机或带隧道头请求早于密码鉴权返 403 PREVIEW_LOCAL_ONLY。
+// r331: 真正外部来源（非回环 socket 或已配置公网隧道）严禁跳过 authMiddleware，设密环境下未认证远端先返 401；
+// 仅本机回环直连附带边缘隧道标记头（非配置隧道）直接交由 localOnlyAndScopeGateMiddleware 统一返 403 PREVIEW_LOCAL_ONLY 并记入审计计数。
 app.use((req, res, next) => {
-  if (matchesApiPrefix(req, '/api/web-preview') && !isLocalReq(req)) {
-    res.setHeader('Cache-Control', 'no-store');
-    return res.status(403).json({
-      ok: false,
-      code: 'PREVIEW_LOCAL_ONLY',
-      error: '本地网页预览仅限电脑本机回环访问，远程或隧道访问已拦截',
-    });
+  if (
+    matchesApiPrefix(req, '/api/web-preview')
+    && isLoopbackSocket(req)
+    && !isAnyTunnelReq(req)
+    && hasCfMarkerHeaders(req)
+  ) {
+    return localOnlyAndScopeGateMiddleware(req, res, next);
   }
   return next();
 });
@@ -1187,40 +1188,45 @@ const wss = new WebSocketServer({
   server,
   path: '/ws',
   verifyClient: (info, done) => {
-    // 整段(Host 门、来源校验、密码闸)包进同一个 try:verifyClient 里的同步异常会冒到 'upgrade'
-    // 事件成未捕获异常,握手既不拒也不放、客户端一直挂着(r156 实测:verifyToken → getSecret
-    // 写盘 EACCES)。任何意外一律按拒绝处理。
+    // 整段(Host 门、来源校验、密码闸)包进同一个 try，done() 置于 try/catch 外严格仅调用一次，
+    // 杜绝 completeUpgrade 同步异常重入 catch 导致双调 done()。
+    // 仅活跃预览代理源跨源握手返 403（r331 S5/T16）；其余拦截保持 r155 既有 401 语义零回归。
+    let allowed = false;
+    let rejectStatus = 401;
+    let rejectMessage = 'Unauthorized';
     try {
       // WS 升级不经 express 中间件,须自带 DNS-rebinding 的 Host 白名单(同 HTTP 层)。
       if (!isAllowedHost(info.req)) {
         console.warn('[ws] blocked host=%s', requestHostname(info.req) || '(无)');
-        return done(false, 403, 'Forbidden');
-      }
-      // 来源校验：动态托管隧道强校验 Origin === https://<activeHost>（拒缺失与 http://）；其余沿用 checkOriginSafe。
-      const origin = info.origin || info.req?.headers?.origin;
-      const verdict = isManagedTunnelReq(info.req)
-        ? checkManagedTunnelWsOrigin(origin, info.req)
-        : checkOriginSafe(origin, info.req);
-      if (!verdict.ok) {
-        console.warn(`[ws] blocked origin=${logValue(origin)} host=${logValue(requestHostname(info.req))} sfs=${logValue(info.req?.headers?.['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(info.req?.headers?.host)}`);
-        return done(false, 403, 'Forbidden');
-      }
-      // r250 安全修复(第 2 轮):原生桌面宿主下,本机回环 WS(主连接、终端面板的第二条连接、
-      // term-open 等控制帧)必须带窗口凭证;有密码时带有效登录 Cookie 的本机浏览器照常放行。
-      if (isTauriHost() && isLocalReq(info.req)) {
-        if (!windowCredentialOk(info.req) && !windowLoginCookieOk(info.req)) {
-          return done(false, 403, 'Forbidden');
+      } else {
+        // 来源校验：动态托管隧道强校验 Origin === https://<activeHost>（拒缺失与 http://）；其余沿用 checkOriginSafe。
+        const origin = info.origin || info.req?.headers?.origin;
+        const verdict = isManagedTunnelReq(info.req)
+          ? checkManagedTunnelWsOrigin(origin, info.req)
+          : checkOriginSafe(origin, info.req);
+        if (!verdict.ok) {
+          console.warn(`[ws] blocked origin=${logValue(origin)} host=${logValue(requestHostname(info.req))} sfs=${logValue(info.req?.headers?.['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(info.req?.headers?.host)}`);
+          if (isActivePreviewProxyOrigin(origin)) {
+            rejectStatus = 403;
+            rejectMessage = 'Forbidden';
+          }
+        } else if (isTauriHost() && isLocalReq(info.req) && !windowCredentialOk(info.req) && !windowLoginCookieOk(info.req)) {
+          // r250 安全修复(第 2 轮):原生桌面宿主下,本机回环 WS 必须带窗口凭证或有效登录 Cookie。
+          allowed = false;
+        } else {
+          allowed = Boolean(isAuthorized(info.req));
         }
       }
-      if (!isAuthorized(info.req)) {
-        return done(false, 401, 'Unauthorized');
-      }
-      return done(true);
     } catch (e) {
+      allowed = false;
       try { console.warn('[ws] blocked origin=null host=null sfs=null rule=internal-error rawHost=null'); } catch {}
       // 另记一行异常原因(只记异常信息,不记请求里任何客户端可控的内容),便于查根因(如 EACCES)。
       try { console.warn('[ws] internal error, handshake rejected: %s', logValue(e?.message)); } catch {}
-      return done(false, 403, 'Forbidden');
+    }
+    if (allowed) {
+      done(true);
+    } else {
+      done(false, rejectStatus, rejectMessage);
     }
   },
 });
