@@ -598,6 +598,15 @@ async function handle(req, clientRes) {
     },
   };
 
+  clientRes.once('finish', () => {
+    if (!trace) return;
+    const code = Number.isInteger(clientRes.statusCode) ? clientRes.statusCode : 200;
+    if (code >= 400) {
+      trace.finish({ status: 'error', httpStatus: code, errorCategory: 'unknown', errorSummary: `HTTP ${code}` });
+    } else {
+      trace.finish({ status: 'ok', httpStatus: code });
+    }
+  });
   clientRes.on('close', () => {
     if (clientRes.writableEnded) return;
     clientGone = true;
@@ -1969,6 +1978,17 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
     } catch { abortProxyTiming(timingEntry); }
   };
 
+  const finishTraceOkBodyError = (obj) => {
+    if (!ctx.trace) return;
+    const hit = extractUpstreamError(obj) || { message: summarizeUpstreamBody(obj, matcher), codes: [] };
+    const diag = diagnoseUpstreamError({ status: 200, codeStatus: hit.codeStatus, message: hit.message, codes: hit.codes, contentType: 'application/json', startedAt: ctx.startedAt });
+    ctx.trace.finish({ status: 'error', httpStatus: diag.status, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: hit.message });
+  };
+  const finishTraceNotReply = (raw, sumOverride) => {
+    if (!ctx.trace) return;
+    const summary = sumOverride || (typeof raw === 'string' ? raw : summarizeUpstreamBody(raw, matcher)) || '上游返回空响应';
+    ctx.trace.finish({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: summary });
+  };
   let sseLike = false;
   const passThroughGuarded = async (sseMode) => {
     const head = getTextPrefix(RAW_CHECK_UNITS);
@@ -1977,8 +1997,13 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       stopReading();
       const fullText = total <= OK_BODY_MAX_BYTES ? getText() : null;
       const j = fullText !== null ? parseOrUndefined(fullText) : null;
-      if (isPlainObject(j) && j.error) sendOkBodyError(clientRes, j, ctx);
-      else sendNotReplyError(clientRes, head, ctx);
+      if (isPlainObject(j) && j.error) {
+        finishTraceOkBodyError(j);
+        sendOkBodyError(clientRes, j, ctx);
+      } else {
+        finishTraceNotReply(head);
+        sendNotReplyError(clientRes, head, ctx);
+      }
       return;
     }
     await passThrough(sseMode);
@@ -2049,8 +2074,13 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
           stopReading();
           if (isPlainObject(j) && j.error) {
             if (typeof ctx.onPreStreamError === 'function') { ctx.onPreStreamError(j); return; }
+            finishTraceOkBodyError(j);
             sendOkBodyError(clientRes, j, ctx);
-          } else sendNotReplyError(clientRes, getText(), ctx);
+          } else {
+            const rawText = getText();
+            finishTraceNotReply(rawText);
+            sendNotReplyError(clientRes, rawText, ctx);
+          }
           return;
         }
         if (ended) {
@@ -2058,7 +2088,9 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
           // 没有 data: 行、但有 event: 行或注释行时用固定文案(与 OpenAI 转换代理一致);连这些流格式行都没有的纯文本
           // (首字符是 e、d,如 `error code: 1015`)不是流,按第 3 类用原文做摘要(裁判建议 1、任务文件安全审计修复第 6 条)
           const noDataLines = !SSE_DATA_LINE_RE.test(full) && (SSE_EVENT_LINE_RE.test(full) || SSE_COMMENT_LINE_RE.test(full));
-          sendNotReplyError(clientRes, full, ctx, noDataLines ? SUMMARY_NO_DATA_LINES : undefined);
+          const sumOverride = noDataLines ? SUMMARY_NO_DATA_LINES : undefined;
+          finishTraceNotReply(full, sumOverride);
+          sendNotReplyError(clientRes, full, ctx, sumOverride);
           return;
         }
         if (total > FIRST_EVENT_MAX_BYTES) { await passThroughGuarded(true); return; }
@@ -2079,10 +2111,16 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       // 超 16MB 的 JSON 原样转发前(R240-6 / r255):全量 16MB 滑窗查凭证片段,查到就按第 3 类报错(统一出口打码)
       if (first === '{' && !bufferedHasSecret()) { await passThrough(false); return; }
       stopReading();
-      sendNotReplyError(clientRes, getTextPrefix(RAW_CHECK_UNITS), ctx);
+      const prefix = getTextPrefix(RAW_CHECK_UNITS);
+      finishTraceNotReply(prefix);
+      sendNotReplyError(clientRes, prefix, ctx);
       return;
     }
-    if (!first) { sendNotReplyError(clientRes, '', ctx); return; }
+    if (!first) {
+      finishTraceNotReply('', '上游返回空响应');
+      sendNotReplyError(clientRes, '', ctx);
+      return;
+    }
     const full = getText();
     if (first === '{') {
       const j = parseOrUndefined(full);
@@ -2105,9 +2143,11 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       }
       if (isPlainObject(j) && j.error) {
         if (typeof ctx.onPreStreamError === 'function') { ctx.onPreStreamError(j); return; }
+        finishTraceOkBodyError(j);
         sendOkBodyError(clientRes, j, ctx);
         return;
       }
+      finishTraceNotReply(full);
       sendNotReplyError(clientRes, isPlainObject(j) ? j : full, ctx);
       return;
     }
@@ -2115,7 +2155,9 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       // 首字符像流、整段却没有 data: 或 event: 行:不按 200 原样透传,按第 3 类报错(裁判建议 1)。只有注释行时用固定文案
       // (与 OpenAI 转换代理一致),连注释行也没有的纯文本用原文做摘要(任务文件安全审计修复第 6 条)
       if (!SSE_DATA_LINE_RE.test(full) && !SSE_EVENT_LINE_RE.test(full)) {
-        sendNotReplyError(clientRes, full, ctx, SSE_COMMENT_LINE_RE.test(full) ? SUMMARY_NO_DATA_LINES : undefined);
+        const sumOverride = SSE_COMMENT_LINE_RE.test(full) ? SUMMARY_NO_DATA_LINES : undefined;
+        finishTraceNotReply(full, sumOverride);
+        sendNotReplyError(clientRes, full, ctx, sumOverride);
         return;
       }
       // 逐个事件块往后走(不生成整段数组),任一事件是错误就报错。安全复审重要 1:解析失败到 PARSE_FAIL_MAX 次、或不认识的
@@ -2132,7 +2174,11 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
         if (ev.data !== null && j === undefined) { failures++; junk += ev.data.length; }
         else if (ev.data !== null && !(isPlainObject(j) && (typeof j.type === 'string' || j.error))) junk += ev.data.length;
         if (failures >= PARSE_FAIL_MAX || junk >= UNREC_MAX_UNITS) {
-          if (!recognized) { sendNotReplyError(clientRes, full, ctx); return; }
+          if (!recognized) {
+            finishTraceNotReply(full);
+            sendNotReplyError(clientRes, full, ctx);
+            return;
+          }
           break;
         }
         if (!isPlainObject(j)) continue;
@@ -2144,11 +2190,14 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
           }
           const hit = extractUpstreamError(j) || { message: summarizeUpstreamBody(j, matcher), codes: [] };
           const cls = classifyUpstreamError({ status: statusForErrorType(isPlainObject(j.error) ? j.error.type : undefined), message: hit.message, codes: hit.codes, startedAt: ctx.startedAt });
+          const diag = diagnoseUpstreamError({ status: cls.status, message: hit.message, codes: hit.codes, contentType: 'application/json', startedAt: ctx.startedAt });
+          ctx.trace?.finish({ status: 'error', httpStatus: cls.status, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: hit.message });
           sendUpstreamError(clientRes, { status: cls.status, message: hit.message, noRetry: cls.noRetry, secrets: matcher });
           return;
         }
         if (typeof j.type !== 'string' && j.error) {
           if (typeof ctx.onPreStreamError === 'function') { ctx.onPreStreamError(j); return; }
+          finishTraceOkBodyError(j);
           sendOkBodyError(clientRes, j, ctx);
           return;
         }
@@ -2158,6 +2207,7 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       await passThrough();
       return;
     }
+    finishTraceNotReply(full);
     sendNotReplyError(clientRes, full, ctx);
   } finally {
     ctx.setOnClientClose?.(null);

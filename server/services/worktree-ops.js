@@ -2,6 +2,7 @@
 // 全部仓库命令经 services/launch-gate.js 的 gitIn 执行，参数统一使用 '--' 隔断，严禁拼接 shell。
 import path, { join, dirname, basename, resolve as pathResolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import { mkdir, stat, lstat, realpath, rm, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import {
@@ -23,8 +24,9 @@ const WINDOWS_RESERVED_DEVICES = new Set([
   'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
 ]);
 const DOT_GIT_FILE_MAX_BYTES = 8 * 1024;
-const UNSAFE_BRANCH_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u2018-\u201b\s~^:?*[\\`$"';|&<>()!{}]/;
-const UNSAFE_PATH_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\r\n\u202a-\u202e\u2066-\u2069\u2018-\u201b]/;
+const SMALL_FILE_OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK || 0) | (fsConstants.O_NOFOLLOW || 0);
+const UNSAFE_BRANCH_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\u2018-\u201b\ufeff\s~^:?*[\\`$"';|&<>()!{}]/;
+const UNSAFE_PATH_CHARS_RE = /[\u0000-\u001f\u007f-\u009f\r\n\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\u2018-\u201b\ufeff]/;
 const CMD_SPECIAL_CHARS_RE = /[&|<>^%]/;
 const PATH_BUSY_ERR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
 const PATH_BUSY_MSG_RE = /Permission denied|Device or resource busy|Directory not empty|Unlink of file .* failed|Resource temporarily unavailable|being used by another process/i;
@@ -129,20 +131,30 @@ export async function isSameOrSubWorktreePath(
 }
 
 async function readSmallRegularFile(filePath, maxBytes = DOT_GIT_FILE_MAX_BYTES) {
-  let st;
+  let fh;
   try {
-    st = await lstat(filePath);
+    fh = await open(filePath, SMALL_FILE_OPEN_FLAGS);
   } catch {
     return null;
   }
-  if (!st.isFile() || st.isSymbolicLink() || st.size > maxBytes) return null;
-  const fh = await open(filePath, 'r');
   try {
-    const buf = Buffer.alloc(st.size);
-    const { bytesRead } = await fh.read(buf, 0, st.size, 0);
-    return buf.subarray(0, bytesRead).toString('utf8');
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const chunks = [];
+    let total = 0;
+    for (let want = st.size + 1; total <= maxBytes; want = 4096) {
+      const buf = Buffer.allocUnsafe(Math.min(want, maxBytes + 1 - total));
+      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+      if (!bytesRead) break;
+      chunks.push(buf.subarray(0, bytesRead));
+      total += bytesRead;
+    }
+    if (total > maxBytes) return null;
+    return Buffer.concat(chunks, total).toString('utf8');
+  } catch {
+    return null;
   } finally {
-    await fh.close();
+    await fh.close().catch(() => {});
   }
 }
 
@@ -316,8 +328,8 @@ export async function resolveWorktreeTrustPrecheck(
     }
   }
 
-  // 缺失叶目录 prunable_candidate 检查
-  if (kind === 'not_git' && allowMissingLeaf) {
+  // 缺失叶目录 prunable_candidate 检查：仅当目标路径本身不存在（!cwdExists）才允许进入，绝不把已存在普通非 Git 目录误判为 prunable
+  if (kind === 'not_git' && allowMissingLeaf && !cwdExists) {
     const canonTarget = await canonicalizePathWithMissingTail(cwd, { platform, realpathFn: rp });
     if (canonTarget) {
       const parentDir = pathMod.dirname(canonTarget);
@@ -326,8 +338,16 @@ export async function resolveWorktreeTrustPrecheck(
       if (m && m[1]) {
         const candidateMain = pathMod.join(pathMod.dirname(parentDir), m[1]);
         try {
-          const st = await lstat(pathMod.join(candidateMain, '.git'));
-          if (st.isDirectory() && !st.isSymbolicLink()) {
+          const [parentSt, mainSt, dotGitSt] = await Promise.all([
+            lstat(parentDir),
+            lstat(candidateMain),
+            lstat(pathMod.join(candidateMain, '.git')),
+          ]);
+          if (
+            !parentSt.isSymbolicLink() && parentSt.isDirectory()
+            && !mainSt.isSymbolicLink() && mainSt.isDirectory()
+            && !dotGitSt.isSymbolicLink() && dotGitSt.isDirectory()
+          ) {
             const realMain = await safeReal(candidateMain);
             kind = 'prunable_candidate';
             candidateRoot = realMain;
@@ -353,26 +373,29 @@ export async function resolveWorktreeTrustPrecheck(
   }
 
   // Step B：统一三接口的信任语义
-  const rootTrusted = candidateRoot ? Boolean(await isWorkspaceTrustedFn(candidateRoot)) : false;
+  const directFn = isDirectoryDirectlyTrustedFn
+    || (isWorkspaceTrustedFn === isWorkspaceTrusted ? isDirectoryDirectlyTrusted : isWorkspaceTrustedFn);
   let trusted = false;
-  if (kind === 'prunable_candidate') {
-    trusted = rootTrusted;
-  } else if (kind === 'linked_worktree' && bidirectionalVerified && inManagedContainer) {
-    trusted = rootTrusted;
-    if (trusted && worktreeRoot && candidateRoot && isWorkspaceTrustedFn === isWorkspaceTrusted) {
-      recordTrustedManagedWorktree(worktreeRoot, candidateRoot, platform);
-    }
-  } else if (kind === 'linked_worktree') {
-    const directFn = isDirectoryDirectlyTrustedFn
-      || (isWorkspaceTrustedFn === isWorkspaceTrusted ? isDirectoryDirectlyTrusted : isWorkspaceTrustedFn);
-    const wtTrusted = worktreeRoot ? Boolean(await directFn(worktreeRoot)) : false;
-    trusted = rootTrusted && wtTrusted;
+  if (kind === 'non_worktree_git') {
+    // 文件型 .git 且不属于合法双向互指受管 Worktree（Submodule / --separate-git-dir / 伪造 .git 指针）：
+    // 严禁调用会跟随 .git 指针跳转的 isWorkspaceTrusted，强制改用纯只读目录祖先直信校验
+    trusted = candidateRoot ? Boolean(await directFn(candidateRoot)) : false;
   } else {
-    // main_repo 或 non_worktree_git
-    const cwdTrusted = worktreeRoot && normPath(worktreeRoot, platform) !== normPath(candidateRoot, platform)
-      ? Boolean(await isWorkspaceTrustedFn(worktreeRoot))
-      : rootTrusted;
-    trusted = rootTrusted && cwdTrusted;
+    const rootTrusted = candidateRoot ? Boolean(await isWorkspaceTrustedFn(candidateRoot)) : false;
+    if (kind === 'prunable_candidate') {
+      trusted = rootTrusted;
+    } else if (kind === 'linked_worktree' && bidirectionalVerified && inManagedContainer) {
+      trusted = rootTrusted;
+      if (trusted && worktreeRoot && candidateRoot && isWorkspaceTrustedFn === isWorkspaceTrusted) {
+        recordTrustedManagedWorktree(worktreeRoot, candidateRoot, platform);
+      }
+    } else if (kind === 'linked_worktree') {
+      const wtTrusted = worktreeRoot ? Boolean(await directFn(worktreeRoot)) : false;
+      trusted = rootTrusted && wtTrusted;
+    } else {
+      // main_repo（.git 为目录，无 .git 文件指针跳转风险）
+      trusted = rootTrusted;
+    }
   }
 
   return {
@@ -443,10 +466,13 @@ export function buildMergeGuidance({
   if (mainDirtyCount > 0) blockers.push('MAIN_DIRTY');
   if (branch && mainBranch && aheadCount === 0) blockers.push('NO_AHEAD_COMMITS');
 
+  const missingRoot = typeof root !== 'string' || !root.trim();
+  if (missingRoot) blockers.push('MISSING_REPO_ROOT');
+
   const hasUnsafeBranchOrPath = (
     (branch !== null && !isSafeBranchNameForShell(branch))
     || (mainBranch !== null && !isSafeBranchNameForShell(mainBranch))
-    || (root !== null && !isSafePathForShell(root))
+    || (!missingRoot && !isSafePathForShell(root))
     || (worktreePath !== null && !isSafePathForShell(worktreePath))
   );
   if (hasUnsafeBranchOrPath) {
@@ -462,6 +488,8 @@ export function buildMergeGuidance({
 
   if (hasUnsafeBranchOrPath) {
     steps.push('检测到分支名或仓库路径包含异常特殊字符、控制符、双向控制符或弯单引号，已拒绝自动合并与命令生成，请在终端中人工核查分支与路径。');
+  } else if (missingRoot) {
+    steps.push('未能解析该工作树对应的主仓库根路径，已拒绝自动合并与命令生成，请在终端中人工核查仓库位置。');
   } else if (!branch || !mainBranch) {
     steps.push(!branch
       ? '当前工作树处于分离头指针（detached HEAD），请先切换到具名本地分支后再合并。'

@@ -1519,6 +1519,7 @@ async function respondGeminiNonStream({
   }
   if (overflow) {
     abortProxyTiming(timingEntry);
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: '上游响应超过 16 MiB 上限' });
     sendUpstreamError(clientRes, {
       status: 502,
       type: 'api_error',
@@ -1534,11 +1535,13 @@ async function respondGeminiNonStream({
     parsed = JSON.parse(text);
   } catch {
     abortProxyTiming(timingEntry);
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: text || '上游返回非 JSON 响应' });
     sendNotReplyError(clientRes, text, ctx);
     return { done: true };
   }
   if (!isPlainObject(parsed)) {
     abortProxyTiming(timingEntry);
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: text || '上游返回非法响应结构' });
     sendNotReplyError(clientRes, text, ctx);
     return { done: true };
   }
@@ -1556,6 +1559,7 @@ async function respondGeminiNonStream({
 
   if (finishReason && GEMINI_TOOL_ERROR_FINISH_REASONS.has(finishReason)) {
     abortProxyTiming(timingEntry);
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'invalid_tool_args', errorSummary: formatInvalidToolArgsMessage('未知工具', finishReason) });
     sendInvalidToolArgsError(clientRes, '未知工具', finishReason, ctx);
     return { done: true };
   }
@@ -1609,6 +1613,7 @@ async function respondGeminiNonStream({
       const fcName = typeof part.functionCall.name === 'string' ? part.functionCall.name : '';
       if (!fcName.trim()) {
         abortProxyTiming(timingEntry);
+        ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'invalid_tool_args', errorSummary: formatInvalidToolArgsMessage('未知工具', 'MALFORMED_FUNCTION_CALL') });
         sendInvalidToolArgsError(clientRes, '未知工具', 'MALFORMED_FUNCTION_CALL', ctx);
         return { done: true };
       }
@@ -1618,6 +1623,7 @@ async function respondGeminiNonStream({
       });
       if (!rep.ok) {
         abortProxyTiming(timingEntry);
+        ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'invalid_tool_args', errorSummary: formatInvalidToolArgsMessage(fcName, rep.error || 'tool_args_invalid_json') });
         sendInvalidToolArgsError(clientRes, fcName, rep.error || 'tool_args_invalid_json', ctx);
         return { done: true };
       }
@@ -1655,7 +1661,7 @@ async function respondGeminiNonStream({
       sendContentSafetyError(clientRes, blockReason || finishReason, ctx);
       return { done: true };
     }
-    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: text.slice(0, 500) });
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: text || '上游返回空响应' });
     sendNotReplyError(clientRes, text, ctx);
     return { done: true };
   }
@@ -2021,6 +2027,14 @@ async function handle(req, clientRes) {
       if (clientGone && fn) { try { fn(); } catch {} }
     },
   };
+  clientRes.once('finish', () => {
+    const code = Number.isInteger(clientRes.statusCode) ? clientRes.statusCode : 200;
+    if (code >= 400) {
+      trace.finish({ status: 'error', httpStatus: code, errorCategory: 'unknown', errorSummary: `HTTP ${code}` });
+    } else {
+      trace.finish({ status: 'ok', httpStatus: code });
+    }
+  });
   clientRes.on('close', () => {
     if (clientRes.writableEnded) return;
     clientGone = true;

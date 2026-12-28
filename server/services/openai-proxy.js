@@ -874,6 +874,7 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
     } finally {
       if (!clientRes.writableEnded) {
         abortProxyTiming(timingEntry);
+        ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: MESSAGE_UNPROCESSABLE });
         try {
           sendUpstreamError(clientRes, { status: 502, message: MESSAGE_UNPROCESSABLE, noRetry: true, secrets: [] });
         } catch {
@@ -894,6 +895,9 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
       ctx.onPreStreamError(chunk);
       return;
     }
+    const hit = extractUpstreamErrorSafe(chunk, ctx?.secrets || []);
+    const diag = diagnoseUpstreamError({ status: 200, codeStatus: hit.codeStatus, message: hit.message, codes: hit.codes, contentType: 'application/json', startedAt: ctx?.startedAt });
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: diag.status, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: hit.message });
     withFallbackEnd(() => {
       sendOkBodyError(clientRes, chunk, ctx, normalizeContextOverflow);
     });
@@ -1041,6 +1045,12 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
             abortProxyTiming(timingEntry);
             upstreamRes.stop?.();
             ctx?.onStreamFailed?.();
+            ctx?.trace?.finish?.({
+              status: 'error',
+              httpStatus: 502,
+              errorCategory: 'invalid_tool_args',
+              errorSummary: formatInvalidToolArgsMessage(entry.name, 'tool_args_too_large'),
+            });
             withFallbackEnd(() => {
               sendInvalidToolArgsError(clientRes, entry.name, 'tool_args_too_large', ctx);
             });
@@ -1064,6 +1074,12 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
       aborted = true;
       abortProxyTiming(timingEntry);
       upstreamRes.stop?.();
+      ctx?.trace?.finish?.({
+        status: 'error',
+        httpStatus: 502,
+        errorCategory: 'unknown',
+        errorSummary: '上游流解析失败次数过多,回复不完整,已中止',
+      });
       withFallbackEnd(() => {
         sendUpstreamError(clientRes, { status: 502, message: '上游流解析失败次数过多,回复不完整,已中止', noRetry: true, secrets: ctx.secrets });
       });
@@ -1189,12 +1205,14 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
         aborted = true;
         abortProxyTiming(timingEntry);
         upstreamRes.stop?.();
+        const unrecSource = pickUnrecognizedSource(unrecParts.join('\n'), replayRaw);
         if (typeof ctx?.onPreStreamNotReply === 'function') {
-          ctx.onPreStreamNotReply(pickUnrecognizedSource(unrecParts.join('\n'), replayRaw));
+          ctx.onPreStreamNotReply(unrecSource);
           return;
         }
+        ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: unrecSource });
         withFallbackEnd(() => {
-          sendNotReplyError(clientRes, pickUnrecognizedSource(unrecParts.join('\n'), replayRaw), ctx);
+          sendNotReplyError(clientRes, unrecSource, ctx);
         });
         return;
       }
@@ -1202,12 +1220,14 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
         aborted = true;
         abortProxyTiming(timingEntry);
         upstreamRes.stop?.();
+        const sumOverride = sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined;
         if (typeof ctx?.onPreStreamNotReply === 'function') {
-          ctx.onPreStreamNotReply('', sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined);
+          ctx.onPreStreamNotReply('', sumOverride);
           return;
         }
+        ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: sumOverride || '上游返回空响应' });
         withFallbackEnd(() => {
-          sendNotReplyError(clientRes, '', ctx, sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined);
+          sendNotReplyError(clientRes, '', ctx, sumOverride);
         });
         return;
       }
@@ -1270,9 +1290,10 @@ export function streamOpenAIToAnthropic(upstreamRes, clientRes, model, ctx, repl
       });
       ctx?.setOnClientClose?.(null);
       clientRes.end();
-    } catch {
+    } catch (err) {
       if (!sentStop) abortProxyTiming(timingEntry);
       ctx?.onStreamFailed?.();
+      ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: err?.message || 'stream finalize failed' });
       if (!clientRes.writableEnded) {
         try { clientRes.end(); } catch {}
       }
@@ -1553,6 +1574,9 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
         ctx.onPreStreamError(j);
         return;
       }
+      const hit = extractUpstreamErrorSafe(j, ctx?.secrets || []);
+      const diag = diagnoseUpstreamError({ status: 200, codeStatus: hit.codeStatus, message: hit.message, codes: hit.codes, contentType: 'application/json', startedAt: ctx?.startedAt });
+      ctx?.trace?.finish?.({ status: 'error', httpStatus: diag.status, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: hit.message });
       sendOkBodyError(clientRes, j, ctx, normalizeContextOverflow);
       return;
     }
@@ -1592,6 +1616,12 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
           abortProxyTiming(timingEntry);
           upstreamRes.stop?.();
           ctx?.onStreamFailed?.();
+          ctx?.trace?.finish?.({
+            status: 'error',
+            httpStatus: 502,
+            errorCategory: 'invalid_tool_args',
+            errorSummary: formatInvalidToolArgsMessage(name, 'tool_args_too_large'),
+          });
           sendInvalidToolArgsError(clientRes, name, 'tool_args_too_large', ctx);
           return;
         }
@@ -1613,11 +1643,13 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
       aborted = true;
       abortProxyTiming(timingEntry);
       upstreamRes.stop?.();
+      const unrecRaw = unrecParts.join('\n');
       if (typeof ctx?.onPreStreamNotReply === 'function') {
-        ctx.onPreStreamNotReply(unrecParts.join('\n'));
+        ctx.onPreStreamNotReply(unrecRaw);
         return;
       }
-      sendNotReplyError(clientRes, unrecParts.join('\n'), ctx);
+      ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: unrecRaw || '上游返回空响应' });
+      sendNotReplyError(clientRes, unrecRaw, ctx);
       return;
     }
     try {
@@ -1632,6 +1664,12 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
             abortProxyTiming(timingEntry);
             upstreamRes.stop?.();
             ctx?.onStreamFailed?.();
+            ctx?.trace?.finish?.({
+              status: 'error',
+              httpStatus: 502,
+              errorCategory: 'invalid_tool_args',
+              errorSummary: formatInvalidToolArgsMessage(entry.name, rep.error),
+            });
             sendInvalidToolArgsError(clientRes, entry.name, rep.error, ctx);
             return;
           }
@@ -1669,9 +1707,10 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
       });
       ctx?.setOnClientClose?.(null);
       clientRes.end();
-    } catch {
+    } catch (err) {
       if (!sentStop) abortProxyTiming(timingEntry);
       ctx?.onStreamFailed?.();
+      ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: err?.message || 'ollama stream finalize failed' });
       if (!clientRes.writableEnded) { try { clientRes.end(); } catch {} }
     }
   };
@@ -1692,6 +1731,7 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
           abortProxyTiming(timingEntry);
           upstreamRes.stop?.();
           ctx?.onStreamFailed?.();
+          ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: '上游流解析失败次数过多,回复不完整,已中止' });
           sendUpstreamError(clientRes, { status: 502, message: '上游流解析失败次数过多,回复不完整,已中止', noRetry: true, secrets: ctx.secrets });
         }
         return;
@@ -1705,6 +1745,7 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
         abortProxyTiming(timingEntry);
         upstreamRes.stop?.();
         ctx?.onStreamFailed?.();
+        ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: '上游流解析失败次数过多,回复不完整,已中止' });
         if (!started && !clientRes.headersSent) {
           sendUpstreamError(clientRes, { status: 502, message: '上游流解析失败次数过多,回复不完整,已中止', noRetry: true, secrets: ctx.secrets });
         } else if (!clientRes.writableEnded) {
@@ -1730,6 +1771,12 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
     if (toolBlocks.size > 0) {
       ctx?.onStreamFailed?.();
       const firstTool = toolBlocks.values().next().value;
+      ctx?.trace?.finish?.({
+        status: 'error',
+        httpStatus: 502,
+        errorCategory: 'invalid_tool_args',
+        errorSummary: formatInvalidToolArgsMessage(firstTool?.name, 'tool_args_truncated'),
+      });
       sendInvalidToolArgsError(clientRes, firstTool?.name, 'tool_args_truncated', ctx);
       return;
     }
@@ -1737,8 +1784,10 @@ export function streamOllamaToAnthropic(upstreamRes, clientRes, model, ctx) {
       ctx.onPreStreamError({ __streamError: err });
       return;
     }
+    const errMsg = 'upstream stream error: ' + (err?.message || '');
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'network_non_retryable', errorSummary: errMsg });
     if (!started) {
-      sendUpstreamError(clientRes, { status: 502, message: 'upstream stream error: ' + (err?.message || ''), noRetry: true, secrets: ctx.secrets });
+      sendUpstreamError(clientRes, { status: 502, message: errMsg, noRetry: true, secrets: ctx.secrets });
     } else {
       try { clientRes.end(); } catch {}
     }
@@ -1830,12 +1879,22 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
   }
   if (errorChunk) {
     if (typeof ctx?.onPreStreamError === 'function') { ctx.onPreStreamError(errorChunk); return; }
+    const hit = extractUpstreamErrorSafe(errorChunk, ctx?.secrets || []);
+    const diag = diagnoseUpstreamError({ status: 200, codeStatus: hit.codeStatus, message: hit.message, codes: hit.codes, contentType: 'application/json', startedAt: ctx?.startedAt });
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: diag.status, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: hit.message });
     sendOkBodyError(clientRes, errorChunk, ctx, normalizeContextOverflow);
     return;
   }
   if (!sawData) {
-    if (unrec.length > 0) sendNotReplyError(clientRes, pickUnrecognizedSource(unrec.join('\n'), txt), ctx);
-    else sendNotReplyError(clientRes, '', ctx, sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined);
+    if (unrec.length > 0) {
+      const src = pickUnrecognizedSource(unrec.join('\n'), txt);
+      ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: src });
+      sendNotReplyError(clientRes, src, ctx);
+    } else {
+      const sumOverride = sawNonBlank ? SUMMARY_NO_DATA_LINES : undefined;
+      ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: sumOverride || '上游返回空响应' });
+      sendNotReplyError(clientRes, '', ctx, sumOverride);
+    }
     return;
   }
   const message = { role: 'assistant', content: text || null };
@@ -1850,6 +1909,7 @@ function respondAggregatedStream(clientRes, txt, model, ctx) {
     msg = openAIToAnthropicMessage({ id, choices: [{ index: 0, message, finish_reason: finishReason }], usage }, model, { streamAborted });
   } catch (err) {
     if (err?.code === 'INVALID_TOOL_ARGS') {
+      ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'invalid_tool_args', errorSummary: err.message });
       sendInvalidToolArgsError(clientRes, err.toolName, err.reasonCode, ctx);
       return;
     }
@@ -1922,13 +1982,23 @@ async function respondOllamaOk(upstreamResp, wantStream, clientRes, model, ctx) 
   }
   const { buf, overflow, failed: readFailed } = await readCapped(upstreamResp.body, OK_BODY_MAX_BYTES);
   if (readFailed) {
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'network_non_retryable', errorSummary: 'upstream response read failed' });
     clientRes.writeHead(200, { 'Content-Type': 'application/json' });
     clientRes.end(JSON.stringify(openAIToAnthropicMessage({}, model)));
     return { retry: false };
   }
-  if (overflow) { sendNotReplyError(clientRes, new TextDecoder().decode(buf.subarray(0, 64 * 1024)), ctx); return { retry: false }; }
+  if (overflow) {
+    const sample = new TextDecoder().decode(buf.subarray(0, 64 * 1024));
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: sample || '上游响应超过 16 MiB 上限' });
+    sendNotReplyError(clientRes, sample, ctx);
+    return { retry: false };
+  }
   const txt = new TextDecoder().decode(buf);
-  if (!txt.trim()) { sendNotReplyError(clientRes, '', ctx); return { retry: false }; }
+  if (!txt.trim()) {
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: '上游返回空响应' });
+    sendNotReplyError(clientRes, '', ctx);
+    return { retry: false };
+  }
   let j = null;
   try { j = JSON.parse(txt); } catch {}
   if (j && j.error) return { retry: true, errorChunk: j };
@@ -1968,7 +2038,7 @@ async function respondOllamaOk(upstreamResp, wantStream, clientRes, model, ctx) 
     }
     return { retry: false };
   }
-  ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: txt.slice(0, 500) });
+  ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: txt });
   sendNotReplyError(clientRes, isPlainObject(j) ? j : txt, ctx);
   return { retry: false };
 }
@@ -1992,17 +2062,30 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
   }
   const { buf, overflow, failed: readFailed } = await readCapped(upstreamResp.body, OK_BODY_MAX_BYTES);
   if (readFailed) {
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'network_non_retryable', errorSummary: 'upstream response read failed' });
     clientRes.writeHead(200, { 'Content-Type': 'application/json' });
     clientRes.end(JSON.stringify(openAIToAnthropicMessage({}, model)));
     return { retry: false };
   }
-  if (overflow) { sendNotReplyError(clientRes, new TextDecoder().decode(buf.subarray(0, 64 * 1024)), ctx); return { retry: false }; }
+  if (overflow) {
+    const sample = new TextDecoder().decode(buf.subarray(0, 64 * 1024));
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: sample || '上游响应超过 16 MiB 上限' });
+    sendNotReplyError(clientRes, sample, ctx);
+    return { retry: false };
+  }
   const txt = new TextDecoder().decode(buf);
-  if (!txt.trim()) { sendNotReplyError(clientRes, '', ctx); return { retry: false }; }
+  if (!txt.trim()) {
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: '上游返回空响应' });
+    sendNotReplyError(clientRes, '', ctx);
+    return { retry: false };
+  }
   let j = null;
   try { j = JSON.parse(txt); } catch {}
   if (j && j.error) {
     if (ctx?.allowPreStreamRetry) return { retry: true, errorChunk: j };
+    const hit = extractUpstreamErrorSafe(j, ctx?.secrets || []);
+    const diag = diagnoseUpstreamError({ status: 200, codeStatus: hit.codeStatus, message: hit.message, codes: hit.codes, contentType: 'application/json', startedAt: ctx?.startedAt });
+    ctx?.trace?.finish?.({ status: 'error', httpStatus: diag.status, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: hit.message });
     sendOkBodyError(clientRes, j, ctx, normalizeContextOverflow);
     return { retry: false };
   }
@@ -2062,6 +2145,7 @@ async function respondOk(upstreamResp, wantStream, clientRes, model, ctx) {
     if (aggErr) return { retry: true, errorChunk: aggErr };
     return { retry: false };
   }
+  ctx?.trace?.finish?.({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: txt });
   sendNotReplyError(clientRes, isPlainObject(j) ? j : txt, ctx);
   return { retry: false };
 }
@@ -2224,6 +2308,14 @@ async function handle(req, clientRes) {
       if (clientGone && fn) { try { fn(); } catch {} }
     },
   };
+  clientRes.once('finish', () => {
+    const code = Number.isInteger(clientRes.statusCode) ? clientRes.statusCode : 200;
+    if (code >= 400) {
+      trace.finish({ status: 'error', httpStatus: code, errorCategory: 'unknown', errorSummary: `HTTP ${code}` });
+    } else {
+      trace.finish({ status: 'ok', httpStatus: code });
+    }
+  });
   clientRes.on('close', () => {
     if (clientRes.writableEnded) return;
     clientGone = true;
@@ -2497,7 +2589,7 @@ async function handle(req, clientRes) {
           status: 'error',
           httpStatus: 502,
           errorCategory: 'unknown',
-          errorSummary: outcome.summaryOverride || String(outcome.notReplyRaw || '').slice(0, 500),
+          errorSummary: outcome.summaryOverride || String(outcome.notReplyRaw || ''),
         });
         sendNotReplyError(clientRes, outcome.notReplyRaw, ctx, outcome.summaryOverride);
         return;

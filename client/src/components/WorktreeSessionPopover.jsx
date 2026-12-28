@@ -30,19 +30,31 @@ export default function WorktreeSessionPopover({
   const [cleaning, setCleaning] = useState(false);
 
   const capsuleRef = useRef(null);
+  const reqSeqRef = useRef(0);
+  const abortRef = useRef(null);
   const rawId = useId();
   const popoverId = `wt-session-popover-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
   const fetchSummary = useCallback(async () => {
+    abortRef.current?.abort();
+    const seq = ++reqSeqRef.current;
     if (!cwd) {
+      abortRef.current = null;
       setSummary(null);
+      setLoading(false);
       return;
     }
+    const ac = new AbortController();
+    abortRef.current = ac;
     setLoading(true);
     setError('');
     try {
-      const r = await fetch(`/api/worktree/session-summary?cwd=${encodeURIComponent(cwd)}`, { cache: 'no-store' });
+      const r = await fetch(`/api/worktree/session-summary?cwd=${encodeURIComponent(cwd)}`, {
+        cache: 'no-store',
+        signal: ac.signal,
+      });
       const d = await r.json().catch(() => ({}));
+      if (seq !== reqSeqRef.current || ac.signal.aborted) return;
       if (!r.ok) {
         setSummary(null);
         setError(d.error || `读取 Worktree 状态失败 (HTTP ${r.status})`);
@@ -53,19 +65,26 @@ export default function WorktreeSessionPopover({
         setSelectedFiles(new Set(d.dirtyFiles.map((f) => f.file)));
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || seq !== reqSeqRef.current || ac.signal.aborted) return;
       setError(err?.message || '读取 Worktree 状态失败');
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) setLoading(false);
     }
   }, [cwd]);
 
   useEffect(() => {
     setOpen(false);
     setSummary(null);
+    setSelectedFiles(new Set());
     setNotice('');
     setError('');
     setCommitOpen(false);
     fetchSummary();
+    return () => {
+      reqSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, [cwd, fetchSummary]);
 
   // 会话回合结束后刷新一次状态，使领先提交/脏文件/活跃态保持最新
@@ -272,7 +291,7 @@ export default function WorktreeSessionPopover({
         <GitBranch size={11} className="text-accent shrink-0" />
         <span className="truncate min-w-0 flex-1">{displayBranch}</span>
         {dirtyCount > 0 && (
-          <span className="text-[9.5px] text-amber-700 shrink-0 tabular-nums" title={`${dirtyCount} 个未提交改动`}>
+          <span className="text-[9.5px] text-[var(--cg-warn-ink)] shrink-0 tabular-nums" title={`${dirtyCount} 个未提交改动`}>
             *{dirtyCount}
           </span>
         )}

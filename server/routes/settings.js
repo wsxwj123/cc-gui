@@ -55,23 +55,133 @@ import { withSettingsWriteLock } from '../utils/settings-lock.js';
 import { isSafeAlwaysAllowRule } from '../utils/permission-rules.js';
 import { requestTraceStore } from '../utils/request-trace.js';
 
-let configuredProviderSecrets = [];
+const PLACEHOLDER_PROXY_TOKENS = new Set([
+  'sk-openai-proxy',
+  'sk-anthropic-proxy',
+  'sk-cgui-anthropic-proxy',
+  'sk-gemini-proxy',
+]);
+const SENSITIVE_ENV_KEY_RE = /(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN|SECRET|PASSWORD|TOKEN)$/i;
+
+let customProviderSecrets = [];
+let settingsEnvSecrets = [];
+let ccSwitchSecrets = [];
+
+function addSecretIfValid(out, val) {
+  if (typeof val !== 'string') return;
+  const trimmed = val.trim();
+  if (trimmed.length < 4 || PLACEHOLDER_PROXY_TOKENS.has(trimmed)) return;
+  out.add(trimmed);
+}
+
+function extractSecretsFromEnvObj(envObj, out) {
+  if (!envObj || typeof envObj !== 'object' || Array.isArray(envObj)) return;
+  for (const [k, v] of Object.entries(envObj)) {
+    if (SENSITIVE_ENV_KEY_RE.test(k)) addSecretIfValid(out, v);
+  }
+}
+
 function refreshConfiguredProviderSecrets(list) {
   const out = new Set();
   for (const p of (Array.isArray(list) ? list : [])) {
     if (!p || typeof p !== 'object') continue;
-    if (typeof p.apiKey === 'string' && p.apiKey.length >= 4) out.add(p.apiKey);
-    if (typeof p.authToken === 'string' && p.authToken.length >= 4) out.add(p.authToken);
-    if (typeof p.quotaKey === 'string' && p.quotaKey.length >= 4) out.add(p.quotaKey);
+    addSecretIfValid(out, p.apiKey);
+    addSecretIfValid(out, p.authToken);
+    addSecretIfValid(out, p.quotaKey);
     if (Array.isArray(p.apiKeys)) {
       for (const slot of p.apiKeys) {
-        if (slot && typeof slot.key === 'string' && slot.key.length >= 4) out.add(slot.key);
+        if (!slot || typeof slot !== 'object') continue;
+        addSecretIfValid(out, slot.key);
+        addSecretIfValid(out, slot.label);
       }
     }
   }
-  configuredProviderSecrets = Array.from(out);
+  customProviderSecrets = Array.from(out);
 }
-requestTraceStore.registerSecretProvider('configured-providers', () => configuredProviderSecrets);
+
+function refreshSettingsEnvSecrets(settingsObj) {
+  const out = new Set();
+  if (settingsObj && typeof settingsObj === 'object' && !Array.isArray(settingsObj)) {
+    extractSecretsFromEnvObj(settingsObj.env, out);
+  }
+  settingsEnvSecrets = Array.from(out);
+}
+
+function extractCcSwitchConfigSecrets(rawConfig, out) {
+  let d;
+  try { d = JSON.parse(rawConfig); } catch { return; }
+  if (!d || typeof d !== 'object') return;
+  extractSecretsFromEnvObj(d.env, out);
+  addSecretIfValid(out, d.apiKey);
+  addSecretIfValid(out, d.api_key);
+  addSecretIfValid(out, d.authToken);
+  addSecretIfValid(out, d.auth_token);
+  if (d.options && typeof d.options === 'object') {
+    addSecretIfValid(out, d.options.apiKey);
+    addSecretIfValid(out, d.options.api_key);
+    addSecretIfValid(out, d.options.authToken);
+    addSecretIfValid(out, d.options.auth_token);
+  }
+}
+
+requestTraceStore.registerSecretProvider('configured-providers', () => [
+  ...customProviderSecrets,
+  ...settingsEnvSecrets,
+  ...ccSwitchSecrets,
+]);
+
+/**
+ * r333: 主动只读异步预热全池敏感凭据与密钥备注快照（零写盘、失败静默降级）。
+ * 覆盖：custom-providers.json（含停用备用 Key 与备注 label）、settings.json env 凭据、cc-switch.db 服务商密钥。
+ */
+export async function warmupTraceSecrets({
+  customProvidersPath = CUSTOM_PROVIDERS_PATH,
+  settingsPath = SETTINGS_PATH,
+  ccSwitchDbPath = CC_SWITCH_DB,
+} = {}) {
+  await Promise.all([
+    // 1. custom-providers.json（纯只读，不触发写盘或损坏备份）
+    (async () => {
+      try {
+        const raw = await readFile(customProvidersPath, 'utf-8');
+        const parsed = JSON.parse(String(raw || '').replace(/^\uFEFF/, ''));
+        if (Array.isArray(parsed)) refreshConfiguredProviderSecrets(parsed);
+      } catch { /* ENOENT / 解析失败静默跳过 */ }
+    })(),
+    // 2. settings.json env 凭据
+    (async () => {
+      try {
+        const raw = await readFile(settingsPath, 'utf-8');
+        const parsed = JSON.parse(String(raw || '').replace(/^\uFEFF/, ''));
+        refreshSettingsEnvSecrets(parsed);
+      } catch { /* ENOENT / 解析失败静默跳过 */ }
+    })(),
+    // 3. cc-switch.db 服务商密钥（仅数据库文件存在时只读查询）
+    (async () => {
+      try {
+        if (!existsSync(ccSwitchDbPath)) return;
+        const { stdout } = await execFileP(
+          'sqlite3',
+          ['-json', '-readonly', ccSwitchDbPath, 'SELECT settings_config FROM providers'],
+          { timeout: 5000, maxBuffer: 16 * 1024 * 1024 },
+        );
+        const rows = stdout.trim() ? JSON.parse(stdout.trim()) : [];
+        const out = new Set();
+        for (const row of (Array.isArray(rows) ? rows : [])) {
+          if (typeof row?.settings_config === 'string') {
+            extractCcSwitchConfigSecrets(row.settings_config, out);
+          }
+        }
+        ccSwitchSecrets = Array.from(out);
+      } catch { /* 无 sqlite3 / 锁 / 表不存在时静默跳过 */ }
+    })(),
+  ]);
+  return {
+    customCount: customProviderSecrets.length,
+    settingsCount: settingsEnvSecrets.length,
+    ccSwitchCount: ccSwitchSecrets.length,
+  };
+}
 import {
   PERMISSION_RULE_LISTS,
   MAX_RULES_PER_LIST,
@@ -1955,6 +2065,7 @@ async function handleProviderSwitch(req, res) {
         const ts = new Date().toISOString().replace(/[:.]/g, '-');
         await backupSettings(ts);
         await atomicWriteJson(SETTINGS_PATH, next);
+        refreshSettingsEnvSecrets(next);
       });
       await writeActiveProviderId(hit.id);
       await unlink(OPENAI_ACTIVE_PATH).catch(() => {});
@@ -2000,6 +2111,7 @@ async function handleProviderSwitch(req, res) {
       const next = { ...current, env };
       if (snapshot.model) next.model = snapshot.model;
       await atomicWriteJson(SETTINGS_PATH, next);
+      refreshSettingsEnvSecrets(next);
     });
     await ensureOnboardingFlag(); // 非官方分支同样无需登录:跳过终端首次向导
     await writeActiveProviderId(hit.id);
@@ -2129,6 +2241,7 @@ async function switchToOpenAIUpstream(up, requestedModel, res) {
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
     await backupSettings(ts);
     await atomicWriteJson(SETTINGS_PATH, next);
+    refreshSettingsEnvSecrets(next);
   });
   // r145 F3:settings.json 落盘成功之后才切上游 —— 写盘失败时上游保持切换前的值(此前先切上游再写盘,
   // 写失败接口回 500,对话却已发往新的那家)。与上面的 writeFile 之间没有 await,不存在可观察的中间态。
@@ -2259,6 +2372,7 @@ async function switchToAnthropicUpstream(up, requestedModel, res) {
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
     await backupSettings(ts);
     await atomicWriteJson(SETTINGS_PATH, next);
+    refreshSettingsEnvSecrets(next);
     return { chosen: nextChosen, activeModel: env.ANTHROPIC_MODEL || null };
   });
   // r145 F3:落盘成功之后才切上游(同 switchToOpenAIUpstream):写盘失败时上游保持切换前的值。
@@ -2346,6 +2460,7 @@ async function switchToGeminiUpstream(up, requestedModel, res) {
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
     await backupSettings(ts);
     await atomicWriteJson(SETTINGS_PATH, next);
+    refreshSettingsEnvSecrets(next);
   });
 
   const gmPool = up.pool instanceof ApiKeyPool
@@ -4195,5 +4310,10 @@ export function restoreGeminiProvider() {
   }
   return geminiRestorePromise;
 }
+
+// 模块加载时主动只读异步预热全池凭据快照（消除冷启动脱敏盲区，不写盘、失败静默）
+queueMicrotask(() => {
+  void warmupTraceSecrets().catch(() => {});
+});
 
 export default router;

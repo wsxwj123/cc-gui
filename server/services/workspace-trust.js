@@ -277,8 +277,18 @@ export function isTrustedSync(cwd, { platform = process.platform, realpathSyncFn
   } catch { return false; }
   const k = trustKey(directory, platform);
   if (trustedCache.has(k) || records.legacy.has(k) || sessionRun.has(k)) return true;
-  const mainKey = managedWorktreeInternal.get(k);
-  return !!mainKey && (trustedCache.has(mainKey) || records.legacy.has(mainKey) || sessionRun.has(mainKey));
+  const isMainTrusted = (mk) => !!mk && (trustedCache.has(mk) || records.legacy.has(mk) || sessionRun.has(mk));
+  if (isMainTrusted(managedWorktreeInternal.get(k))) return true;
+  // r333: 支持已登记受管 Worktree 及其严格子目录（按 pathMod.dirname 逐级上溯，防同前缀 wt-1 误中 wt-10）
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  let cur = directory;
+  for (;;) {
+    const parent = pathMod.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+    if (isMainTrusted(managedWorktreeInternal.get(trustKey(cur, platform)))) return true;
+  }
+  return false;
 }
 
 /**

@@ -3060,7 +3060,9 @@ function HomeState({ tabIndex = 0, mobileChrome = false }) {
           return;
         }
         if (d.reusedBranch) {
-          setWtNotice(`已复用已有本地分支 ${d.branch}（保留其既有提交历史）。`);
+          const msg = `已复用已有本地分支 ${d.branch}（保留其既有提交历史）。`;
+          setWtNotice(msg);
+          useStore.getState().showWorktreeNotice(msg);
         }
         targetProject = {
           hash: d.projectHash,
@@ -12712,7 +12714,10 @@ ${statsScopeLabel}`;
                 const st = useStore.getState();
                 st.fetchProjects();
                 if (info?.root) {
-                  const mainProj = st.projects.find((p) => p?.path === info.root);
+                  const normCmp = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+                  const targetNorm = normCmp(info.root);
+                  const mainProj = st.projects.find((p) => p?.path === info.root)
+                    || st.projects.find((p) => p?.path && normCmp(p.path) === targetNorm);
                   if (mainProj) st.setSelectedProject(mainProj);
                 }
                 closePaneGuarded(tabIndex);
@@ -12828,7 +12833,10 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 const st = useStore.getState();
                 st.fetchProjects();
                 if (info?.root) {
-                  const mainProj = st.projects.find((p) => p?.path === info.root);
+                  const normCmp = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+                  const targetNorm = normCmp(info.root);
+                  const mainProj = st.projects.find((p) => p?.path === info.root)
+                    || st.projects.find((p) => p?.path && normCmp(p.path) === targetNorm);
                   if (mainProj) st.setSelectedProject(mainProj);
                 }
                 closePaneGuarded(tabIndex);
@@ -15930,6 +15938,30 @@ function AttachmentRecoveryNotice() {
   );
 }
 
+function WorktreeNoticeBanner() {
+  const notice = useStore((s) => s.worktreeNotice);
+  const dismiss = useStore((s) => s.dismissWorktreeNotice);
+  useEffect(() => {
+    if (!notice) return undefined;
+    const t = setTimeout(() => { dismiss(); }, 8000);
+    return () => clearTimeout(t);
+  }, [notice, dismiss]);
+  if (!notice) return null;
+  return (
+    <div className="fixed top-[60px] right-4 z-[152] pointer-events-none max-w-[calc(var(--app-w,100vw)-2rem)]" role="status" aria-live="polite">
+      <div className="pointer-events-auto glass-popover w-[420px] max-w-full rounded-panel border cg-tone-warn shadow-popover px-4 py-2.5 animate-glass-rise">
+        <div className="flex items-start gap-2">
+          <GitBranch size={13} className="mt-0.5 shrink-0" />
+          <span className="text-[12px] leading-relaxed font-body flex-1 break-words">{notice.text}</span>
+          <button type="button" onClick={dismiss} className="opacity-75 hover:opacity-100 shrink-0" aria-label="关闭 Worktree 提示">
+            <X size={13} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ─── 快捷键速查(Cmd/Ctrl+/)────────────────────────────────────
 // 纯静态清单,单实例挂在 App 顶层(非 per-pane 组件,不涉及窗格状态)。
 const SHORTCUT_GROUPS = [
@@ -17559,6 +17591,7 @@ export default function App() {
         {oauthMissingBanner}
         <CompletionToasts />
         <AttachmentRecoveryNotice />
+        <WorktreeNoticeBanner />
         {!cliInstalled && !cliCheckDismissed && (
           <EnvCheckPanel onRecheck={checkCli} onDismiss={dismissCliCheck} />
         )}
@@ -17673,6 +17706,7 @@ export default function App() {
       {oauthMissingBanner}
       <CompletionToasts />
       <AttachmentRecoveryNotice />
+      <WorktreeNoticeBanner />
       {/* F1: 截图热键状态提示(截图中/成功/失败)。取消不显示。 */}
       {shotStatus && (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[210] max-w-[80vw]">

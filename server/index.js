@@ -14,7 +14,7 @@ import { readCommands } from './services/native-catalog.js';
 import { releaseQueuedForShutdown, isQueueBodyPath, isChatBodyPath } from './routes/chat-queue.js';
 import { installShutdownSignals, registerShutdownTask, RELEASE_DEADLINE_MS, RESTART_EXIT_CODE } from './utils/shutdown.js';
 import processRoutes from './routes/processes.js';
-import settingsRoutes, { restoreOpenAIProvider, restoreAnthropicProvider, restoreGeminiProvider, activeProviderModelMeta, ensureCustomProvidersMode, reapplyPromptCacheForActiveProvider, applyProviderModelSelection } from './routes/settings.js';
+import settingsRoutes, { restoreOpenAIProvider, restoreAnthropicProvider, restoreGeminiProvider, warmupTraceSecrets, activeProviderModelMeta, ensureCustomProvidersMode, reapplyPromptCacheForActiveProvider, applyProviderModelSelection } from './routes/settings.js';
 import { stopGeminiProxy } from './services/gemini-proxy.js';
 import usageRoutes from './routes/usage.js';
 import subscriptionUsageRoutes from './routes/subscription-usage.js';
@@ -1391,6 +1391,8 @@ server.listen(PORT, HOST, () => {
   // (~/.claude-gui/session-index/),重启后不再从零扫,预热彻底没有存在理由,整块删除。
   // r26-H3:旧版落盘的 custom-providers.json 可能是 0644,启动时 best-effort 收 0600。
   ensureCustomProvidersMode().catch(() => {});
+  // r333: 主动异步预热全池密钥与备注快照（custom-providers / settings.json / cc-switch），消除冷启动脱敏盲区。
+  warmupTraceSecrets().catch(() => {});
   // Re-arm the OpenAI translation proxy if a codex/opencode provider was active
   // before this (re)start, so settings.json's proxy URL keeps resolving.
   restoreOpenAIProvider().catch(() => {});

@@ -49,39 +49,73 @@ const EXT_SECRET_KEY_PATTERN = [
   'signature',
 ].join('|');
 
-// 三形态引号凭据匹配构造器：双引号 / 单引号 / 嵌套转义 JSON 引号（首/次字符严格互斥，线性 O(N) 防 ReDoS，尾部 (?:"|$) 兜底截断残片）
+// 三形态引号凭据匹配构造器：双引号 / 单引号 / 嵌套转义 JSON 引号（无 4096 长度截断盲区，首/次字符严格互斥，线性 O(N) 防 ReDoS，尾部 (?:"|$) 兜底截断残片）
 function buildQuotedMatchers(keyPattern) {
   return {
-    dq: new RegExp(`("?(?:${keyPattern})"?\\s*[:=]\\s*)"(?:[^"\\\\\\r\\n]|\\\\.){1,4096}(?:"|$)`, 'gi'),
-    sq: new RegExp(`('?(?:${keyPattern})'?\\s*[:=]\\s*)'(?:[^'\\\\\\r\\n]|\\\\.){1,4096}(?:'|$)`, 'gi'),
+    dq: new RegExp(`("?(?:${keyPattern})"?\\s*[:=]\\s*)"(?:[^"\\\\\\r\\n]|\\\\.)+(?:"|$)`, 'gi'),
+    sq: new RegExp(`('?(?:${keyPattern})'?\\s*[:=]\\s*)'(?:[^'\\\\\\r\\n]|\\\\.)+(?:'|$)`, 'gi'),
     esc: new RegExp(
-      `(\\\\"(?:${keyPattern})\\\\"\\s*[:=]\\s*)\\\\"(?:[^"\\\\\\r\\n]|\\\\[^"\\\\\\r\\n]|\\\\\\\\(?:\\\\"|\\\\\\\\|[^"\\\\\\r\\n])){1,4096}(?:\\\\"|$)`,
+      `(\\\\"(?:${keyPattern})\\\\"\\s*[:=]\\s*)\\\\"(?:[^"\\\\\\r\\n]|\\\\[^"\\\\\\r\\n]|\\\\\\\\(?:\\\\"|\\\\\\\\|[^"\\\\\\r\\n]))+(?:\\\\"|$)`,
       'gi',
     ),
   };
 }
 
-const COOKIE_QUOTED = buildQuotedMatchers(COOKIE_KEY_PATTERN);
+// 仅匹配带引号键名的 JSON/对象字段（避免裸 HTTP 头 `Set-Cookie: "sid=s1"; sessionid=...` 被首段引号截停）
+function buildQuotedKeyMatchers(keyPattern) {
+  return {
+    dq: new RegExp(`("(?:${keyPattern})"\\s*[:=]\\s*)"(?:[^"\\\\\\r\\n]|\\\\.)+(?:"|$)`, 'gi'),
+    sq: new RegExp(`('(?:${keyPattern})'\\s*[:=]\\s*)'(?:[^'\\\\\\r\\n]|\\\\.)+(?:'|$)`, 'gi'),
+    esc: new RegExp(
+      `(\\\\"(?:${keyPattern})\\\\"\\s*[:=]\\s*)\\\\"(?:[^"\\\\\\r\\n]|\\\\[^"\\\\\\r\\n]|\\\\\\\\(?:\\\\"|\\\\\\\\|[^"\\\\\\r\\n]))+(?:\\\\"|$)`,
+      'gi',
+    ),
+  };
+}
+
+const COOKIE_QUOTED_KEY = buildQuotedKeyMatchers(COOKIE_KEY_PATTERN);
+// 裸键且整个引号值后紧跟闭合界符（非 `;` 后跟后续 Cookie 键值对）
+const COOKIE_QUOTED_SINGLE_DQ = /(\b(?:set-)?cookie\s*[:=]\s*)"(?:[^"\\\r\n]|\\.)+(?:"(?=\s*(?:[,}\]\r\n]|$))|$)/gi;
+const COOKIE_QUOTED_SINGLE_SQ = /(\b(?:set-)?cookie\s*[:=]\s*)'(?:[^'\\\r\n]|\\.)+(?:'(?=\s*(?:[,}\]\r\n]|$))|$)/gi;
 const AUTH_QUOTED = buildQuotedMatchers(AUTH_KEY_PATTERN);
 const EXT_SECRET_QUOTED = buildQuotedMatchers(EXT_SECRET_KEY_PATTERN);
+const ALL_SECRET_HEADER_PATTERN = `${AUTH_KEY_PATTERN}|${EXT_SECRET_KEY_PATTERN}`;
+const QUOTED_OR_PLAIN_PARAM_VAL = '(?:"(?:[^"\\\\\\r\\n]|\\\\.)*(?:"|$)|\'(?:[^\'\\\\\\r\\n]|\\\\.)*(?:\'|$)|[^\\s,;\\\'"}\\]]+)';
 
-// 行级 Cookie 与 AWS4 多参数头（在换行转空格前执行，精准收止于行尾不误吞下一行）
-const COOKIE_LINE_PLAIN_RE = /((?:^|[\r\n\s{,;])(?:set-)?cookie\s*[:=]\s*)(?!\[REDACTED\]|["']|\\")[^\r\n}\]]{1,4096}/gi;
-const AWS4_LINE_PLAIN_RE = /((?:^|[\r\n\s{,;])(?:proxy-)?authorization\s*[:=]\s*)(?!\[REDACTED\])AWS4-[A-Za-z0-9_-]+\s+[^\r\n"'}\]]{1,4096}/gi;
+// 行级 Cookie 与多参数认证头（AWS4 / Digest / OAuth 等，在换行转空格前整行清洗，不因首段引号截停、不误吞下一行）
+const COOKIE_LINE_PLAIN_RE = /((?:^|[\r\n\s{,;])(?:set-)?cookie\s*[:=]\s*)(?!\[REDACTED\])[^\r\n}\]]+/gi;
+const AUTH_MULTI_PARAM_LINE_RE = /((?:^|[\r\n\s{,;])(?:proxy-)?authorization\s*[:=]\s*)(?!\[REDACTED\])(?:AWS4-[A-Za-z0-9_-]+|Digest|OAuth|HOBA|Mutual|SCRAM-[A-Za-z0-9_-]+|NTLM|Negotiate)\s+[^\r\n}\]]+/gi;
 
-// Step 4 通用凭据正则集合
-const URL_EMBEDDED_CREDS_RE = /(https?:\/\/)[^/\s"'@]+:[^/\s"'@]+@/gi;
+// Step 4 通用凭据正则集合（全部严格线性 O(N)，零 ReDoS）
+const URL_EMBEDDED_CREDS_RE = /(https?:\/\/)[^/\s"'@:]+:[^/\s"'@]+@/gi;
+const URL_ENCODED_EMBEDDED_CREDS_RE = /(https?%3A%2F%2F)(?:[^%\s"'@:]|%(?!2[Ff]|3[Aa]|40))+(?:%3A|:)(?:[^%\s"'@]|%(?!2[Ff]|40))+(?:%40|@)/gi;
 const URL_QUERY_SECRET_RE = /([?&](?:key|api[_-]?key|token|access[_-]?token|auth|secret|password|sig|signature)=)[^&\s#"']+/gi;
-const COOKIE_FALLBACK_PLAIN_RE = /(\b(?:set-)?cookie\s*[:=]\s*)(?!\[REDACTED\]|["']|\\")[^}\]]{1,4096}/gi;
-const AWS4_FALLBACK_PLAIN_RE = /(\b(?:proxy-)?authorization\s*[:=]\s*)(?!\[REDACTED\])AWS4-[A-Za-z0-9_-]+\s+[^"'}\]]{1,4096}/gi;
-// 明文 Authorization / 敏感键值：仅当下一词非 `nextKey:`/`nextKey=<非等号值>` 且非容器起始符时把前词视作认证方案名（防误把 base64 `==` 尾缀判作键值对，亦防吞掉相邻键值头）
-const AUTH_PLAIN_RE = /(\b(?:proxy-)?authorization\s*[:=]\s*)(?!\[REDACTED\]|["']|\\")(?:[A-Za-z][A-Za-z0-9._-]{0,31}\s+(?![{"'\[]|[A-Za-z][A-Za-z0-9_.-]{0,31}\s*(?::|=(?!=|\s|$))))?[^\s,;'"}\]]{1,4096}/gi;
-const EXT_SECRET_PLAIN_RE = new RegExp(
-  `(\\b(?:${EXT_SECRET_KEY_PATTERN})\\s*[:=]\\s*)(?!\\[REDACTED\\]|["']|\\\\")(?:[A-Za-z][A-Za-z0-9._-]{0,31}\\s+(?![{"'\\[]|[A-Za-z][A-Za-z0-9_.-]{0,31}\\s*(?::|=(?!=|\\s|$))))?[^\\s,;'"}\\]]{1,4096}`,
+const URL_ENCODED_QUERY_SECRET_RE = /((?:%3F|%26|[?&])(?:key|api[_-]?key|token|access[_-]?token|auth|secret|password|sig|signature)%3D)(?:[^%\s&#"']|%(?!(?:26|23|20|0[aAdD]|22|27)))+/gi;
+const URL_ENCODED_HEADER_SECRET_RE = /(\b(?:(?:proxy-)?authorization|x-api-key|x-goog-api-key|x-auth-token|api[_-]?key|auth[_-]?token|access[_-]?token|(?:set-)?cookie)%3A(?:%20|\+)*)(?:(?:Bearer|Basic|Token|ApiKey|Digest|OAuth|AWS4-[A-Za-z0-9_-]+)(?:%20|\+)+)?(?:[^%\s&#"']|%(?!(?:26|23|20|0[aAdD]|22|27|2[Cc]|3[Bb])))+/gi;
+const URL_ENCODED_SCHEME_RE = /\b(?:Bearer|Basic)(?:%20|\+)+[A-Za-z0-9._~+/=-]{6,}/gi;
+const COOKIE_FALLBACK_PLAIN_RE = /(\b(?:set-)?cookie\s*[:=]\s*)(?!\[REDACTED\])[^}\]]+/gi;
+const AUTH_MULTI_PARAM_FALLBACK_RE = new RegExp(
+  `(\\b(?:proxy-)?authorization\\s*[:=]\\s*)(?!\\[REDACTED\\])(?:AWS4-[A-Za-z0-9_-]+|Digest|OAuth|HOBA|Mutual|SCRAM-[A-Za-z0-9_-]+)\\s+[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL}(?:\\s*,\\s*[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL})*`,
   'gi',
 );
-const STANDALONE_SCHEME_RE = /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
-const KNOWN_KEY_PREFIX_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|tp-[A-Za-z0-9_-]{8,}|pk-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16})\b/g;
+// 方案名后接引号凭据（如 Authorization: Bearer "QUOTED_TOKEN"、x-api-key: Token "QUOTED_KEY"）
+const HEADER_SCHEME_QUOTED_RE = new RegExp(
+  `(\\b(?:${ALL_SECRET_HEADER_PATTERN})\\s*[:=]\\s*)(?!\\[REDACTED\\])[A-Za-z][A-Za-z0-9._-]{0,31}\\s+(?:"(?:[^"\\\\\\r\\n]|\\\\.)*(?:"|$)|'(?:[^'\\\\\\r\\n]|\\\\.)*(?:'|$)|\\\\"(?:[^"\\\\\\r\\n]|\\\\[^"\\\\\\r\\n]|\\\\\\\\(?:\\\\"|\\\\\\\\|[^"\\\\\\r\\n]))*(?:\\\\"|$))`,
+  'gi',
+);
+// 方案名后接 k=v 参数（如 Authorization: ApiKey key=SECRET、Authorization: Bearer token=SECRET、x-api-key: Token id=SECRET）
+const HEADER_SCHEME_KV_RE = new RegExp(
+  `(\\b(?:${ALL_SECRET_HEADER_PATTERN})\\s*[:=]\\s*)(?!\\[REDACTED\\])[A-Za-z][A-Za-z0-9._-]{0,31}\\s+[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL}(?:\\s*,\\s*[A-Za-z0-9_.-]+=${QUOTED_OR_PLAIN_PARAM_VAL})*`,
+  'gi',
+);
+// 明文 Authorization / 敏感键值：仅排除下一词是独立头名 `NextHeader:` 或容器起始符，不因 `=` 放弃方案名
+const AUTH_PLAIN_RE = /(\b(?:proxy-)?authorization\s*[:=]\s*)(?!\[REDACTED\]|["']|\\")(?:[A-Za-z][A-Za-z0-9._-]{0,31}\s+(?![{"'\[]|[A-Za-z][A-Za-z0-9_.-]{0,31}\s*:))?[^\s,;'"}\]]+/gi;
+const EXT_SECRET_PLAIN_RE = new RegExp(
+  `(\\b(?:${EXT_SECRET_KEY_PATTERN})\\s*[:=]\\s*)(?!\\[REDACTED\\]|["']|\\\\")(?:[A-Za-z][A-Za-z0-9._-]{0,31}\\s+(?![{"'\\[]|[A-Za-z][A-Za-z0-9_.-]{0,31}\\s*:))?[^\\s,;'"}\\]]+`,
+  'gi',
+);
+const STANDALONE_SCHEME_RE = /\b(?:Bearer|Basic)\s+(?:"(?:[^"\\\r\n]|\\.)+(?:"|$)|'(?:[^'\\\r\n]|\\.)+(?:'|$)|[A-Za-z0-9_.-]+=[^\s,;'"}\]]+|[A-Za-z0-9._~+/=-]{6,})/gi;
+const KNOWN_KEY_PREFIX_RE = /\b(?:sk-[A-Za-z0-9_-]{8,}|tp-[A-Za-z0-9_-]{8,}|pk-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16})\b/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
 
 // 双出口仅复检自由/外部文本字段，绝不误伤固定白名单枚举
@@ -113,13 +147,21 @@ export function redactGenericCredentials(input) {
   let s = String(input ?? '');
   if (!s) return s;
   s = s.replace(URL_EMBEDDED_CREDS_RE, '$1[REDACTED]@');
+  s = s.replace(URL_ENCODED_EMBEDDED_CREDS_RE, '$1[REDACTED]@');
   s = s.replace(URL_QUERY_SECRET_RE, '$1[REDACTED]');
-  s = applyQuotedRedaction(s, COOKIE_QUOTED);
+  s = s.replace(URL_ENCODED_QUERY_SECRET_RE, '$1[REDACTED]');
+  s = s.replace(URL_ENCODED_HEADER_SECRET_RE, '$1[REDACTED]');
+  s = s.replace(URL_ENCODED_SCHEME_RE, '[REDACTED]');
+  s = applyQuotedRedaction(s, COOKIE_QUOTED_KEY);
+  s = s.replace(COOKIE_QUOTED_SINGLE_DQ, '$1"[REDACTED]"');
+  s = s.replace(COOKIE_QUOTED_SINGLE_SQ, "$1'[REDACTED]'");
   s = s.replace(COOKIE_FALLBACK_PLAIN_RE, '$1[REDACTED]');
   s = applyQuotedRedaction(s, AUTH_QUOTED);
-  s = s.replace(AWS4_FALLBACK_PLAIN_RE, '$1[REDACTED]');
-  s = s.replace(AUTH_PLAIN_RE, '$1[REDACTED]');
   s = applyQuotedRedaction(s, EXT_SECRET_QUOTED);
+  s = s.replace(AUTH_MULTI_PARAM_FALLBACK_RE, '$1[REDACTED]');
+  s = s.replace(HEADER_SCHEME_QUOTED_RE, '$1[REDACTED]');
+  s = s.replace(HEADER_SCHEME_KV_RE, '$1[REDACTED]');
+  s = s.replace(AUTH_PLAIN_RE, '$1[REDACTED]');
   s = s.replace(EXT_SECRET_PLAIN_RE, '$1[REDACTED]');
   s = s.replace(STANDALONE_SCHEME_RE, '[REDACTED]');
   s = s.replace(KNOWN_KEY_PREFIX_RE, '[REDACTED]');
@@ -130,7 +172,7 @@ export function redactGenericCredentials(input) {
 /**
  * 固定 4 步净化流水线：
  * 1. 剥完整 ANSI 转义序列；
- * 2. 行级 Cookie/Set-Cookie 与 AWS4 签名头先脱敏，再将换行/制表规范化为单个空格（保留词边界 \b）；
+ * 2. 行级 Cookie/Set-Cookie 与多参数认证头（AWS4/Digest/OAuth 等）先脱敏，再将换行/制表规范化为单个空格（保留词边界 \b）；
  * 3. 剥其余控制符与 Unicode 双向控制符；
  * 4. 全池密钥脱敏（r255 4 阶段）+ 完整通用凭据正则二轮扫描。
  */
@@ -142,10 +184,10 @@ export function sanitizeSensitiveText(raw, secrets = []) {
   // Step 1: 剥 ANSI
   s = stripAnsi(s);
 
-  // Step 2: 原始换行边界上先行脱敏 Cookie/Set-Cookie 与 AWS4 签名头，随后换行/制表归一为空格
-  s = applyQuotedRedaction(s, COOKIE_QUOTED);
+  // Step 2: 原始换行边界上先行脱敏 JSON 引号键 Cookie、裸行 Cookie/Set-Cookie 与多参数认证头，随后换行/制表归一为空格
+  s = applyQuotedRedaction(s, COOKIE_QUOTED_KEY);
   s = s.replace(COOKIE_LINE_PLAIN_RE, '$1[REDACTED]');
-  s = s.replace(AWS4_LINE_PLAIN_RE, '$1[REDACTED]');
+  s = s.replace(AUTH_MULTI_PARAM_LINE_RE, '$1[REDACTED]');
   s = s.replace(/\r\n|\r|\n|\t/g, ' ');
 
   // Step 3: 剥其余控制符与 bidi
@@ -519,10 +561,10 @@ export function sanitizeRecordForOutput(record, activeSecrets = [], maxEntryByte
     if (typeof val !== 'string' || val.length === 0) continue;
     if (field === 'stopReason') {
       const checked = sanitizeSensitiveText(val, activeSecrets);
-      out.stopReason = checked.includes('[REDACTED]') ? null : sanitizeStopReason(checked);
+      out.stopReason = checked !== val ? null : sanitizeStopReason(checked);
     } else if (field === 'errorCategory' || field === 'errorSubKind') {
       const checked = sanitizeSensitiveText(val, activeSecrets);
-      out[field] = checked.includes('[REDACTED]') ? null : sanitizeErrorCode(checked);
+      out[field] = checked !== val ? null : sanitizeErrorCode(checked);
     } else if (field === 'errorSummary') {
       out.errorSummary = sanitizeErrorSummary(val, activeSecrets);
     } else if (field === 'upstreamUrl') {

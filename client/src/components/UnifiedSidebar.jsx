@@ -1921,7 +1921,8 @@ export function UnifiedSidebar() {
       }
       const wtHash = d.projectHash;
       if (!wtHash) return;
-      seedNewSessionDefaults(wtHash);
+      const draftId = newDraftId();
+      seedNewSessionDefaults(wtHash, draftId);
       const st = useStore.getState();
       const wtProj = st.projects.find((p) => p.hash === wtHash)
         || { hash: wtHash, path: d.path, isWorktree: true, sessionCount: 0, lastActivity: new Date().toISOString() };
@@ -1932,7 +1933,7 @@ export function UnifiedSidebar() {
       st.fetchSessionsForPanel(wtHash);
       const draft = {
         draft: true,
-        draftId: newDraftId(),
+        draftId,
         sessionId: null,
         projectHash: wtHash,
         projectPath: d.path,
