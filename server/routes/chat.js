@@ -38,7 +38,7 @@ import { resolveClaude, resolveSdkClaude, logSdkClaudeOnce, getSdkCliVersion, re
 import { winCmdSpawnSpec, spawnViaCmdExe } from '../utils/win-cmd.js';
 import { repairOfficialCompat } from '../utils/session-repair.js';
 import { contextTimeoutBudget, latestCountTokensOutcome } from '../utils/context-tokens.js';
-import { canonicalCwd, resolveProjectDirName, sameProjectDirName, isWindowsNetworkPath, PATH_GATE_MESSAGES, checkWorkspacePath } from '../utils/safe-path.js';
+import { canonicalCwd, canonicalCwdWithin, statWithin, resolveProjectDirName, sameProjectDirName, isWindowsNetworkPath, PATH_GATE_MESSAGES, checkWorkspacePath } from '../utils/safe-path.js';
 import { GENUI_SECTION_TEXT } from '../utils/genui-section.js';
 import {
   WF_SAFE_ID, WF_RUN_ID, WF_AGENT_ID, WF_TOOL_USE_ID, WF_MAX_SNAPSHOT_BYTES,
@@ -123,7 +123,20 @@ export function maybeBroadcastTurnComplete(slot, line) {
 // opts:platform 与透传给 resolveProjectDirName 的 realpathOf / timeoutMs / projectsDir,仅供单测注入。(export 仅为可单测。)
 export async function slotProjectDirName(slot, { platform = process.platform, ...resolveOpts } = {}) {
   const cwd = slot.cwd;
-  if (platform === 'win32') return canonicalCwd(cwd || '', platform).replace(/[^A-Za-z0-9]/g, '-');
+  if (platform === 'win32') {
+    if (!cwd) return '';
+    // r320:win32 统一走异步限时 canonicalCwdWithin(不透传 resolveOpts.realpathOf,不读写 slot 缓存),
+    // 防止 Windows 慢盘/离线共享阻塞事件循环;超时返回 null。
+    let resolved = null;
+    try {
+      resolved = await canonicalCwdWithin(cwd, {
+        platform: 'win32',
+        ...(resolveOpts.timeoutMs !== undefined ? { timeoutMs: resolveOpts.timeoutMs } : {}),
+      });
+    } catch { resolved = null; }
+    if (!resolved || resolved.timedOut) return null;
+    return (resolved.canonical || '').replace(/[^A-Za-z0-9]/g, '-');
+  }
   if (typeof slot.projectDirName === 'string' && slot.projectDirNameFor === cwd) return slot.projectDirName;
   let resolved = null;
   try { resolved = await resolveProjectDirName(cwd, { platform, ...resolveOpts }); } catch { resolved = null; }
@@ -2984,11 +2997,19 @@ let pendingSelfPermWrite = false;
 // MCP 服务器(命令行原生,写进命令行配置)成功后加一:这个工作区所有现存进程的兼容键随即过期(mcpWs 不在
 // DEFERRABLE_KEY_FIELDS 里),下一条消息关旧开新、从配置读到新状态;已在进程里调用成功的由 withMcpWsEpoch 改成新代数。
 // 不 touch 全局换代戳,别的工作区的键不变。
+// r320:mcpWorkspaceEpochs 读写两侧(canonicalCwd / canonicalCwdWithin)与 liveQueryEntries 统一走底层 binding.realpath
+// (realpathSync.native 与 fs/promises.realpath 在 Windows 上均展开 8.3 短名),三方键名口径一致。
 const mcpWorkspaceEpochs = new Map();
 function mcpWorkspaceEpoch(cwd) {
   if (!mcpWorkspaceEpochs.size) return 0; // 从没停用 / 启用过:不取真实路径
   const key = canonicalCwd(cwd || '');
   return (key && mcpWorkspaceEpochs.get(key)) || 0;
+}
+async function mcpWorkspaceEpochAsync(cwd, opts = {}) {
+  if (!mcpWorkspaceEpochs.size) return 0; // 从没停用 / 启用过:不取真实路径
+  const r = await canonicalCwdWithin(cwd || '', opts);
+  if (r.timedOut || !r.canonical) return 0;
+  return mcpWorkspaceEpochs.get(r.canonical) || 0;
 }
 export function bumpMcpWorkspaceEpoch(cwd) { // export 仅为可单测;运行时经注入给取数层的 bumpMcpEpoch 调用
   const key = canonicalCwd(cwd || '');
@@ -3132,7 +3153,41 @@ function resolveCuDisableBrowserTools(explicit) {
   return readCuDisableBrowserToolsFromDisk();
 }
 
-export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone, cuDisableBrowserTools, headless, denyInsteadOfPrompting, disableResponseCompression }) { // export 仅为可单测
+// r320 (R217-3): 私有 Symbol 透传异步限时预计算的工作区 FS 结果，绝不序列化进 JSON 键，
+// 保证 chatCompatKeyAsync 与同步 chatCompatKey 共用同一套序列化体且逐字一致。
+const COMPAT_WS_PRE = Symbol('compat-ws-precomputed');
+
+async function precomputeCompatWorkspaceFs(workingDir, { timeoutMs, statOf, realpathOf, platform } = {}) {
+  if (typeof workingDir !== 'string' || !workingDir) {
+    return { projSettingsMtime: 0, mcpWs: 0 };
+  }
+  const statOpts = {
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(statOf !== undefined ? { statOf } : {}),
+    ...(platform !== undefined ? { platform } : {}),
+  };
+  const cwdOpts = {
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(realpathOf !== undefined ? { realpathOf } : {}),
+    ...(platform !== undefined ? { platform } : {}),
+  };
+  const [stMain, stLocal, mcpWs] = await Promise.all([
+    statWithin(pathJoin(workingDir, '.claude', 'settings.json'), statOpts),
+    statWithin(pathJoin(workingDir, '.claude', 'settings.local.json'), statOpts),
+    mcpWorkspaceEpochAsync(workingDir, cwdOpts),
+  ]);
+  let projSettingsMtime = 0;
+  if (!stMain.timedOut && Number.isFinite(stMain.stat?.mtimeMs)) projSettingsMtime += stMain.stat.mtimeMs;
+  if (!stLocal.timedOut && Number.isFinite(stLocal.stat?.mtimeMs)) projSettingsMtime += stLocal.stat.mtimeMs;
+  return { projSettingsMtime, mcpWs };
+}
+
+export async function chatCompatKeyAsync(params, { timeoutMs, statOf, realpathOf, platform } = {}) {
+  const wsPre = await precomputeCompatWorkspaceFs(params?.workingDir, { timeoutMs, statOf, realpathOf, platform });
+  return chatCompatKey({ ...params, [COMPAT_WS_PRE]: wsPre });
+}
+
+export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone, cuDisableBrowserTools, headless, denyInsteadOfPrompting, disableResponseCompression, [COMPAT_WS_PRE]: pre }) { // export 仅为可单测
   const { nonPerm, perm, pluginsFp } = readSettingsSplit();
   const pluginStamp = readPluginStamp();
   if (lastPermFp === null) lastPermFp = perm;              // 首次调用建基线,不推进代数
@@ -3166,9 +3221,13 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
   // 不是"摘掉不管":外部权限改动照旧推进 permEpoch → 照旧冷启,滞后只发生在"GUI 自写"
   // 这一次,且有上界(标记消费即清零),与被否决的那版无上界滞后不是一回事。
   let projSettingsMtime = 0;
-  try { projSettingsMtime += statSync(pathJoin(workingDir, '.claude', 'settings.json')).mtimeMs; } catch {}
-  try { projSettingsMtime += statSync(pathJoin(workingDir, '.claude', 'settings.local.json')).mtimeMs; } catch {}
-  const mcpWs = mcpWorkspaceEpoch(workingDir);
+  if (pre) {
+    projSettingsMtime = pre.projSettingsMtime;
+  } else {
+    try { projSettingsMtime += statSync(pathJoin(workingDir, '.claude', 'settings.json')).mtimeMs; } catch {}
+    try { projSettingsMtime += statSync(pathJoin(workingDir, '.claude', 'settings.local.json')).mtimeMs; } catch {}
+  }
+  const mcpWs = pre ? pre.mcpWs : mcpWorkspaceEpoch(workingDir);
   const cuNoBrowser = resolveCuDisableBrowserTools(cuDisableBrowserTools);
   return JSON.stringify({
     // r237:思考强度不进键 —— 复用常驻进程时与 slot.currentEffort 对账,不同就经原生 applyFlagSettings 热切(见 tryReuseIdleSlot)。
@@ -3954,9 +4013,8 @@ async function handleChatPostInner(req, res, contCtx) {
   if (isWindowsNetworkPath(workingDir)) {
     return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: PATH_GATE_MESSAGES.network });
   }
-  try {
-    if (!statSync(workingDir).isDirectory()) throw new Error('not a directory');
-  } catch {
+  const cwdStat = await statWithin(workingDir);
+  if (cwdStat.timedOut || !cwdStat.stat?.isDirectory()) {
     return res.status(400).json({
       ok: false,
       code: 'CHAT_INVALID_CWD',
@@ -4238,6 +4296,8 @@ async function handleChatPostInner(req, res, contCtx) {
   const denyInsteadOfPrompting = internal?.kind === 'automation' && internal?.denyInsteadOfPrompting === true;
   const permissionsLayer = denyInsteadOfPrompting ? { permissions: { denyInsteadOfPrompting: true } } : null;
   const disableResponseCompression = childEnv.CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION === '1';
+  // r320:预计算工作区异步 FS 后经私有 Symbol 交给 chatCompatKey(保留 `const reuseKey = chatCompatKey({... genui, ...})` 形态以兼容既有单测源码锁)。
+  const wsPre = await precomputeCompatWorkspaceFs(workingDir);
   const reuseKey = chatCompatKey({
     workingDir, appendSystemPrompt: effectiveAppendSystemPrompt, promptSuggestions,
     mjOff: mcpjsonOff, mjNone: mcpjsonNoMcp,
@@ -4250,6 +4310,7 @@ async function handleChatPostInner(req, res, contCtx) {
     headless: internal?.headless === true,
     denyInsteadOfPrompting,
     disableResponseCompression,
+    [COMPAT_WS_PRE]: wsPre,
   });
   // r199:复用块包成闭包(块体原样不动,只此一份),由冷启前等待段之后的主流程调用,最多调两遍。返回 'handled' = 已回过应答
   // (复用成功回 200,或入口复核拒绝回了钩子给的应答);'stale' = 选中的进程这次用不成(已放锁、清占位);'none' = 没有可复用的空闲进程。
@@ -9011,8 +9072,8 @@ router.post('/chat/btw', async (req, res) => {
   const cwd = req.body.cwd;
   // r243:同 /api/chat,Windows 网络共享形态的工作目录在任何文件系统调用之前拒绝。
   if (isWindowsNetworkPath(cwd)) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: PATH_GATE_MESSAGES.network });
-  try { if (!statSync(cwd).isDirectory()) throw new Error('nd'); }
-  catch { return res.status(400).json({ error: '工作目录无效' }); }
+  const cwdStat = await statWithin(cwd);
+  if (cwdStat.timedOut || !cwdStat.stat?.isDirectory()) return res.status(400).json({ error: '工作目录无效' });
   // r249a:工作区未信任 → 403,不起进程(会话进程原生回答的那条路也一并挡在这里之前)。
   {
     const deny = await workspaceTrustGate(cwd);
@@ -9341,7 +9402,9 @@ async function trustedContextMeta(sessionId) {
     // r26-B4:projectHash 由 canonicalCwd(slot.cwd) 派生而非原始字符串 —— CLI 落盘目录名
     // 按解析后的真实路径编码,slot.cwd 可能是 symlink 别名形态(mac /tmp、win 大小写),
     // 不归一则与客户端按真实路径算出的 projectHash 恒不等 → 永久 409。
-    const canonical = cwd ? canonicalCwd(cwd) : '';
+    // r320:改为异步限时 canonicalCwdWithin,超时返回 ''(安全不可匹配,绝不阻塞主线程)。
+    const resolvedCwd = cwd ? await canonicalCwdWithin(cwd) : { canonical: '' };
+    const canonical = resolvedCwd.timedOut ? '' : (resolvedCwd.canonical || '');
     return {
       sessionId,
       // r219:目录名按命令行的换算(slot 上存的那份,超时时重算);仍超时为 '',按对不上处理。win32 照改前(canonicalCwd 编码)。
@@ -9373,6 +9436,30 @@ export function contextHintsMatch(request, meta) {
     && (!reqCwd || reqCwd === metaCwd);
 }
 
+// r320 (R217-3): contextHintsMatch 的异步限时版，供 GET /api/context/:sessionId 使用，避免慢盘阻塞事件循环。
+export async function contextHintsMatchAsync(request, meta, { timeoutMs, realpathOf, platform } = {}) {
+  if (request.projectHash && !sameProjectDirName(request.projectHash, meta.projectHash, platform)) {
+    return false;
+  }
+  if (!String(request.cwd || '').trim()) return true;
+  const cwdOpts = {
+    ...(platform !== undefined ? { platform } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(realpathOf !== undefined ? { realpathOf } : {}),
+  };
+  const [reqRes, metaRes] = await Promise.all([
+    canonicalCwdWithin(request.cwd, cwdOpts),
+    meta.canonicalCwd
+      ? Promise.resolve({ canonical: meta.canonicalCwd })
+      : (meta.cwd ? canonicalCwdWithin(meta.cwd, cwdOpts) : Promise.resolve({ canonical: '' })),
+  ]);
+  if (reqRes.timedOut) return false;
+  const reqCwd = reqRes.canonical || '';
+  if (!reqCwd) return true;
+  if (metaRes.timedOut) return false;
+  return reqCwd === (metaRes.canonical || '');
+}
+
 export function validContextPayload(payload) {
   const label = (value) => typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 200;
   const nonNegative = (value) => Number.isFinite(value) && value >= 0;
@@ -9393,7 +9480,7 @@ router.get('/context/:sessionId', async (req, res) => {
   if (!request) return res.status(400).json({ ok: false, code: 'invalid-context-request', error: '上下文请求参数无效' });
   const meta = await trustedContextMeta(request.sessionId);
   if (!meta) return res.status(404).json({ ok: false, code: 'context-session-not-found', error: '找不到对应会话' });
-  if (!contextHintsMatch(request, meta)) {
+  if (!(await contextHintsMatchAsync(request, meta))) {
     return res.status(409).json({ ok: false, code: 'context-session-mismatch', error: '上下文请求与会话不匹配' });
   }
   const { sessionId } = request;
@@ -9403,8 +9490,12 @@ router.get('/context/:sessionId', async (req, res) => {
   if (isWindowsNetworkPath(cwd)) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: PATH_GATE_MESSAGES.network });
   // r249a:工作区未信任 → 不起进程、不借会话进程,回 available:false。工作目录不存在或不是目录的不在这里判,留给下面慢路径
   // 原有的 400 context-cwd-invalid(只 stat 目录,不读会话文件)。
-  let cwdIsDir = false;
-  try { cwdIsDir = statSync(cwd).isDirectory(); } catch { /* 不存在:走原有 400 */ }
+  // r320:慢盘超时必须在此 fail-closed 返 400,防止跳过 isWorkspaceTrusted 门禁后误入 meta.slot 快路返回 200。
+  const cwdStat = await statWithin(cwd);
+  if (cwdStat.timedOut) {
+    return res.status(400).json({ ok: false, code: 'context-cwd-invalid', error: '会话工作目录无效' });
+  }
+  const cwdIsDir = Boolean(cwdStat.stat?.isDirectory());
   if (cwdIsDir && !(await isWorkspaceTrusted(cwd))) return res.json({ available: false, reason: 'WORKSPACE_NOT_TRUSTED' });
 
   // 快路(#26 常驻进程红利):目标会话的保活进程还在(流式中或 idle)→ 直调 SDK 控制
@@ -9437,8 +9528,10 @@ router.get('/context/:sessionId', async (req, res) => {
       // "精确计算必超时"的用户可见形态)。
     }
   }
-  try { if (!statSync(cwd).isDirectory()) throw new Error('nd'); }
-  catch { return res.status(400).json({ ok: false, code: 'context-cwd-invalid', error: '会话工作目录无效' }); }
+  const slowCwdStat = (cwdIsDir && meta.slot) ? await statWithin(cwd) : cwdStat;
+  if (slowCwdStat.timedOut || !slowCwdStat.stat?.isDirectory()) {
+    return res.status(400).json({ ok: false, code: 'context-cwd-invalid', error: '会话工作目录无效' });
+  }
 
   const args = [
     '-p', '/context',

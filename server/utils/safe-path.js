@@ -31,8 +31,8 @@ export function canonicalCwd(p, platform = process.platform) {
   return finalCwdForm(s, platform);
 }
 
-// canonicalCwd 的限时异步版(r243 审计后定案第 5 条):口径相同,取真实路径改走 realpathOutcome(限时、同路径在途合并、按卷熔断;
-// 用 fs/promises 的 realpath,不展开 Windows 8.3 短名,比对的两侧须同用本函数)。返回 { canonical } | { timedOut: true }。
+// canonicalCwd 的限时异步版(r243 审计后定案第 5 条):口径与 canonicalCwd 一致,取真实路径改走 realpathOutcome(限时、同路径在途合并、按卷熔断;
+// Node.js 的 fs/promises.realpath 与 realpathSync.native 同走底层 binding.realpath,在 Windows 上均展开 8.3 短名)。返回 { canonical } | { timedOut: true }。
 export async function canonicalCwdWithin(p, { platform = process.platform, timeoutMs = REALPATH_TIMEOUT_MS, realpathOf = realpathPromise } = {}) {
   const t = trimCwdText(p);
   if (!t.text) return { canonical: '' };
@@ -344,21 +344,30 @@ export function volumeKeyOf(p, platform = process.platform) {
 // r243 审计后定案第 4 条:标记按来源分开记。'gate' = 门禁(5 秒期限)超时打下的;'probe' = 其余限时探测(列工作区每项 500 毫秒、
 // 斜杠命令清单找配置键等)超时打下的。门禁只认 'gate':冷盘或杀毒扫描让某次 500 毫秒的探测超时时,不至于整个盘(Windows 上按盘符)
 // 的门禁请求都直接 504;探测两种都认(门禁等满 5 秒的卷确实卡住)。
+// 生产默认 FS(fs/promises.realpath 与 fs/promises.stat)共享同一个按卷熔断桶,
+// 慢卷被任一原语触发熔断后,另一原语的同卷请求立即短路不再占满 4 线程 libuv 线程池;
+// 单测注入的自定义桩仍按函数引用各自隔离。
+const DEFAULT_VOLUME_FS = Object.freeze({ defaultFs: true });
+function volumeFsKeyOf(fsFn) {
+  return (fsFn === realpathPromise || fsFn === statPromise) ? DEFAULT_VOLUME_FS : fsFn;
+}
+
 const stuckVolumes = new WeakMap();
-function stuckMapOf(realpathOf, kind) {
-  let byKind = stuckVolumes.get(realpathOf);
-  if (!byKind) stuckVolumes.set(realpathOf, (byKind = { gate: new Map(), probe: new Map() }));
+function stuckMapOf(fsFn, kind) {
+  const bucketKey = volumeFsKeyOf(fsFn);
+  let byKind = stuckVolumes.get(bucketKey);
+  if (!byKind) stuckVolumes.set(bucketKey, (byKind = { gate: new Map(), probe: new Map() }));
   return byKind[kind === 'gate' ? 'gate' : 'probe'];
 }
-function markVolumeStuck(realpathOf, kind, key, pending) {
-  const m = stuckMapOf(realpathOf, kind);
+function markVolumeStuck(fsFn, kind, key, pending) {
+  const m = stuckMapOf(fsFn, kind);
   m.set(key, pending);
   const clear = () => { if (m.get(key) === pending) m.delete(key); };
   pending.then(clear, clear);
 }
 // kind 为 'gate' 时只看门禁的标记,其余两种都看。
-function volumeStuckFor(realpathOf, kind, key) {
-  return stuckMapOf(realpathOf, 'gate').has(key) || (kind !== 'gate' && stuckMapOf(realpathOf, 'probe').has(key));
+function volumeStuckFor(fsFn, kind, key) {
+  return stuckMapOf(fsFn, 'gate').has(key) || (kind !== 'gate' && stuckMapOf(fsFn, 'probe').has(key));
 }
 /** 该路径所在的卷当前是否标为卡住(kind:'gate' 只看门禁超时打下的标记;缺省两种都看)。 */
 export function isVolumeStuck(p, { platform = process.platform, realpathOf = realpathPromise, kind = 'probe' } = {}) {
@@ -404,6 +413,63 @@ export async function workspaceDirPresent(p, { timeoutMs = REALPATH_TIMEOUT_MS, 
   if (isWindowsNetworkPath(p, platform)) return true;
   const r = await realpathOutcome(p, { timeoutMs, platform, realpathOf });
   return r.timedOut ? true : !!r.real;
+}
+
+// 同一路径上一次 stat 还没返回时复用它(按 statOf 分开存),避免卡住的网络盘反复占满 libuv 线程池。
+const pendingStats = new WeakMap();
+
+function sharedStat(statOf, p) {
+  let byPath = pendingStats.get(statOf);
+  if (!byPath) pendingStats.set(statOf, (byPath = new Map()));
+  let pending = byPath.get(p);
+  if (!pending) {
+    pending = Promise.resolve().then(() => statOf(p));
+    // 同步绑定双态回调:既在落定后清理在途表,又吞掉超时后的滞后 reject 防止 unhandledRejection。
+    const clear = () => { if (byPath.get(p) === pending) byPath.delete(p); };
+    pending.then(clear, clear);
+    byPath.set(p, pending);
+  }
+  return pending;
+}
+
+/**
+ * 跨平台异步限时 stat(同路径在途去重 + 按卷熔断,Windows 网络共享路径零碰盘,超时吞掉滞后 reject)。
+ * 返回 { stat } | { error } | { timedOut: true[, stuck: true] }。
+ */
+export async function statWithin(p, {
+  timeoutMs = REALPATH_TIMEOUT_MS,
+  statOf = statPromise,
+  platform = process.platform,
+  stuckKind = 'probe',
+} = {}) {
+  if (typeof p !== 'string' || !p.trim()) {
+    return { error: Object.assign(new Error('invalid path'), { code: 'EINVAL' }) };
+  }
+  const trimmed = p.trim();
+  if (isWindowsNetworkPath(trimmed, platform)) {
+    return { error: Object.assign(new Error('network path'), { code: 'ENETUNREACH' }) };
+  }
+  const volKey = volumeKeyOf(trimmed, platform);
+  if (volKey && volumeStuckFor(statOf, stuckKind, volKey)) {
+    return { timedOut: true, stuck: true };
+  }
+  if (!(timeoutMs > 0)) return { timedOut: true };
+  const pending = sharedStat(statOf, p);
+  let timer;
+  const timedOut = new Promise((done) => { timer = setTimeout(done, timeoutMs, REALPATH_TIMED_OUT); });
+  try {
+    const r = await Promise.race([
+      pending.then((stat) => ({ stat }), (error) => ({ error })),
+      timedOut,
+    ]);
+    if (r === REALPATH_TIMED_OUT) {
+      if (volKey) markVolumeStuck(statOf, stuckKind, volKey, pending);
+      return { timedOut: true };
+    }
+    return r;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // 限时等一个异步操作:结果 | null(出错或结果为空)| REALPATH_TIMED_OUT。
