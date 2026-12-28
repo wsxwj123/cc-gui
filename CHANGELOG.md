@@ -6,6 +6,40 @@
 格式约定（解析器只认这个）：版本号一行一个 `## x.y.z（日期可选）`，下面用 `### 新增` /
 `### 修复` / `### 优化` 等三级标题分组，组名不写死，写什么渲染什么。
 
+## 0.2.503 (2026-12-28)
+
+### 新增
+- **Auto Mode 拦截交互操作卡与未检查转人工确认（r316）**：
+  - 接入 `askWhenAutoModeCannotCheck` 握手能力：自动模式分类器未覆盖工具调用时自动转为人工确认卡（支持「仅本次放行 / 始终放行 / 拒绝」），严格尊重 SDK `suppressAlwaysAllowRule`（命中时禁止持久化并说明原因），且无人值守自动化会话保持零声明零弹卡。
+  - 新增事后显式拦截操作卡（`kind: 'auto_denial'`）：自动模式拦截工具调用后可在对话区直接「仅本次放行并续跑」或「始终放行并续跑」，通过服务端一次性参数指纹令牌、受控纯文本续跑票据与防死循环熔断器自动续跑；同步补齐全链路 `settings.json` 写锁、UTF-8 BOM 容错与永久权限规则白名单一刀切校验（全面拦截反斜杠转义、单斜杠锚定、UNC、NTFS 尾随点/ADS、`PowerShell` 外部脚本冒充与 `Bash` 盘符相对路径）。
+- **工作流一键断点续跑、子代理单停与历史子代理复开追问（r317）**：
+  - 支持在失败/中断的工作流卡片一键「断点续跑」，自动跳过已完成步骤并沿用剩余节点；支持在不中断主会话及其他并行任务的前提下单独停止指定运行中子代理。
+  - 在 `SubagentView` 历史已结束普通子代理抽屉底部新增追问输入框，沿用原 subagent 记录与完整上下文发起受控追问（不触及运行中子代理消息通道）；修复常驻保活进程 `procExited` 与后台流接管令牌竞态，避免跨窗格接管或二次续聊误回滚。
+- **插件面板 Git URL 直装与安全热重载（r318）**：
+  - MCP 插件弹层与技能市场插件页新增「从 Git 仓库安装」，支持公网 `https://` 与 `git@` SSH 地址（含私有仓库与 `#ref` 指定版本），安装前强制预检并弹窗展示规范化仓库地址、目标分支及代理虚拟 IP 警示；全程采用 `--` 隔断、协议/语法白名单与双栈 DNS + 比特级 CIDR SSRF 防护，严禁 `file://`、本地路径、选项注入与环回/私网/云元数据地址。
+  - 接入 SDK `reloadPlugins({ refuseIfBusy: true })` 安全热重载：装卸/启停插件后对空闲常驻会话原地热更新插件配置并仅同步插件指纹（不破坏 Provider/MCP/权限状态），忙碌会话自动安全跳过。
+- **Agent SDK `0.3.358` 升级与高价值原生能力接入（r313）**：
+  - 升级 `@anthropic-ai/claude-agent-sdk` 至 `^0.3.358`，按 CLI 版本门控启用 `mcpServersDelivery` / `settingsDelivery: 'initialize'`（低版本自动回落 0600 临时文件防 `argv` 暴露），MCP 添加/更新改走 `claude mcp add-json <name> -` 标准输入通道并全程脱敏报错凭据。
+  - 接入 `setPermissionMode` 三态回执全序收敛（失步立即中止并按进程精确重裁挂起卡）、长 Hook 30 秒心跳序号隔离、以及精确用量百分比（`utilization_precise`）与 6 小时限流重置看门狗保护。
+- **定时自动化无提示拒绝与禁用模型响应压缩开关（r312）**：
+  - 定时自动化任务新增并默认开启 `permissions.denyInsteadOfPrompting`（任务编辑页可按任务单独关闭），防止无人值守后台任务在权限弹窗处阻塞挂起，普通交互会话不受影响。
+  - 设置页新增「禁用模型响应压缩」开关，同步向 CLI 注入 `CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION=1` 并令两路本地代理统一发送 `accept-encoding: identity`。
+- **MCP 远程错误透出与 MCP Skills 斜杠补全（r314）**：
+  - MCP 连接失败时自动解析并透出远程 JSON-RPC `Server message` 原文，便于快速定位服务端配置与鉴权报错；运行中会话暴露的 MCP Skills（`server:skill`）自动接入输入框 `/` 斜杠命令补全菜单。
+
+### 优化
+- **Opus 5.6 / Sonnet 5.6 / Fable 5.2 模型 1M 窗口与价目表对齐（r310）**：
+  - 补齐 Opus 5.6、Sonnet 5.6、Fable 5.2、Mythos 5.2 原生 1M 上下文窗口判定、内置价目表（含 `cacheWrite5m` / `cacheWrite1h` / `longPrompt` 阶梯计价）、默认裸别名解析与「1M 上下文」说明文案。
+- **记忆面板 Git 主仓根对齐与 `MEMORY.md` 截断告警（r311）**：
+  - 记忆面板对齐 CLI 自动记忆目录规则：在 Git 仓库子目录及 linked worktree 中自动归位至主仓根目录（兼容子模块与分离 gitdir，并显式标注已对齐状态），结清遗留项 `R219-2`。
+  - 当 `MEMORY.md` 超过 CLI 上限（200 行或 25,000 字节）时在记忆面板标红展示截断告警及精确行/字节计数。
+- **路径门禁缓存与验收测试缺口清零（r315）**：
+  - `registeredRecordOnDisk` 引入有界 LRU（512）多文件纳秒指纹缓存，显著降低高频路径门禁磁盘 IO（结清 `R243-5`）；修复 `r64-genui` B48 分叉窗格按钮选择器竞态（结清 `R222-2`），并补齐 `r2528-batch6` 一键断网沙箱运行脚本（结清 `R217-7`）。
+
+### 修复
+- **WKWebView 中文输入法上屏误提交与窄分屏卡片按钮换行修复**：
+  - 统一 `SubagentView` 历史子代理追问框与 `GitPluginInstallSection` Git 地址输入框经 `isImeReactKeydown` 守卫（覆盖 WebKit `keyCode === 229` 与 `Process` 帧）并纳入 `check-r147-ime-guard` 永久看守；为 `AutoModeCard` 右侧操作按钮组补齐 `flex-wrap` 防 280px 窄窗格裁切，并将权限应答重新收敛回 `respondPermission` 单入口。
+
 ## 0.2.502 (2026-12-26)
 
 ### 修复

@@ -43,15 +43,15 @@ Everything the `claude` CLI can do, made visual — plus shell-only conveniences
 
 **Permissions & planning**
 - Six permission modes (default / acceptEdits / plan / auto / don't-disturb / bypass), switchable mid-run; graphical permission cards; a permission-rules page
-- **Auto mode** — a reviewer model checks each tool call: safe ones run, uncertain ones ask you. Works directly with the official provider; for third-party providers turn it on in Settings → Permissions (you can pick the reviewer model), and dangerous commands still require confirmation
+- **Auto mode & interactive denial cards** — a reviewer model checks each tool call: safe ones run, uncovered calls fall back to manual confirmation via `askWhenAutoModeCannotCheck` (honoring `suppressAlwaysAllowRule`), and explicit denials raise interactive cards offering "Allow once & continue / Always allow & continue / Deny" backed by one-time parameter-fingerprint tokens, circuit breakers, and strict allowlist validation for permanent rules. Works directly with the official provider; for third-party providers turn it on in Settings → Permissions (you can pick the reviewer model), and dangerous commands still require confirmation
 - **Don't-disturb mode** — read-only actions and MCP tools you ticked for auto-run go ahead; everything else is refused without a prompt
 - Permission cards show why they were raised; refused actions leave a note in the message stream (tool and reason)
 - **MCP form cards** — when an MCP server asks for input, a form pops up (text / choice / toggle / number) and the answer is passed back as is
 - **Refusal retry cards** — when the model refuses, choose "retry with a fallback model" or "edit the prompt"
 
 **MCP & plugins**
-- Manage MCP servers (add, ping, OAuth login, enable/disable, edit) with **per-tool enable/disable + tool listing**
-- One-click official plugin install (enable/disable/update/remove), auto-synced to your agents
+- Manage MCP servers (add, ping, OAuth login, enable/disable, edit) with **per-tool enable/disable + tool listing**, remote JSON-RPC `Server message` surfacing on connection failures, live MCP Skills (`server:skill`) in `/` slash completion, and stdin-based `mcp add-json` delivery to avoid credential exposure in argv
+- One-click official plugin install (enable/disable/update/remove), direct install from public `https://` and `git@` Git URLs (with `#ref`, preflight confirmation, and SSRF protection), safe in-place `reloadPlugins` hot reload for idle sessions, and auto-sync to your agents
 - **Computer use** — bundled `cua-driver` running one scoped embedded daemon per session for window inspection, clicking, typing, clipboard access and browser automation (macOS / Windows); includes one-click setup guidance, an "allow all regular desktop apps" toggle and a native OS app picker; runs in the background by default, with a global time-limited foreground toggle when real mouse movement is needed; supports a standalone "disable built-in browser tools" toggle (automatically invalidating session reuse keys) and is forcibly excluded from headless scheduled automations; see [docs/computer-use.md](docs/computer-use.md)
 
 **Skills**
@@ -79,7 +79,9 @@ Everything the `claude` CLI can do, made visual — plus shell-only conveniences
 
 **Sessions & automations**
 - **Pinned sidebar section, filters & batch delete** — dedicated top "Pinned" section supporting both individual sessions and workspace folders; view menu filters (by activity time, running/attention-needed only, archived only, plus a persistent "Show automation sessions" toggle); multi-select batch deletion across workspaces with delete locks and active-turn protection
-- **Scheduled automations & inbox** — run unattended tasks on weekly, interval, or one-shot schedules (IANA timezone wall-clock) in a target workspace or isolated worktree (new or reused); paused by default with one-click run-now and cancel; includes an Automations Inbox for run summaries and safe worktree cleanup, with computer-use tools forcibly disabled
+- **Scheduled automations & inbox** — run unattended tasks on weekly, interval, or one-shot schedules (IANA timezone wall-clock) in a target workspace or isolated worktree (new or reused); paused by default with `permissions.denyInsteadOfPrompting` enabled by default (toggleable per task), one-click run-now, and cancel; includes an Automations Inbox for run summaries and safe worktree cleanup, with computer-use tools forcibly disabled
+- **Workflow resume & subagent controls** — one-click checkpoint resume for failed/interrupted workflows (skipping completed steps), single-subagent stop without interrupting the parent session, and context-preserving follow-up input for finished regular subagents
+- **Memory Git-root alignment & limit alerts** — aligns auto-memory with the CLI Git main-repo / linked-worktree root rule and highlights truncation warnings when `MEMORY.md` exceeds 200 lines or 25,000 bytes; Settings also includes a "Disable response compression" toggle for both CLI and local proxies
 - Custom titles, archiving, auto titles, session fork, targeted compaction & trim, per-turn spend cap; custom titles are written into the session record so the `claude --resume` picker in a terminal shows them too
 - **Goal (`/goal`) status** — the session header shows "goal in progress"; auto-continue and goal completion leave marks in the message stream
 - Scheduled tasks (`/loop`) are in the command list; sessions that created one keep their process alive instead of being reclaimed when idle
