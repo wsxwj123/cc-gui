@@ -38,7 +38,7 @@ import { resolveClaude, resolveSdkClaude, logSdkClaudeOnce, getSdkCliVersion, re
 import { winCmdSpawnSpec, spawnViaCmdExe } from '../utils/win-cmd.js';
 import { repairOfficialCompat } from '../utils/session-repair.js';
 import { contextTimeoutBudget, latestCountTokensOutcome } from '../utils/context-tokens.js';
-import { canonicalCwd, canonicalCwdWithin, statWithin, resolveProjectDirName, sameProjectDirName, isWindowsNetworkPath, PATH_GATE_MESSAGES, checkWorkspacePath } from '../utils/safe-path.js';
+import { canonicalCwd, canonicalCwdJs, canonicalCwdWithin, statWithin, resolveProjectDirName, sameProjectDirName, isWindowsNetworkPath, PATH_GATE_MESSAGES, checkWorkspacePath } from '../utils/safe-path.js';
 import { GENUI_SECTION_TEXT } from '../utils/genui-section.js';
 import {
   WF_SAFE_ID, WF_RUN_ID, WF_AGENT_ID, WF_TOOL_USE_ID, WF_MAX_SNAPSHOT_BYTES,
@@ -125,11 +125,8 @@ export async function slotProjectDirName(slot, { platform = process.platform, ..
   const cwd = slot.cwd;
   if (platform === 'win32') {
     if (!cwd) return '';
-    // r219 兼容契约(check-r219-chat-slot.mjs:100):win32 + 注入 realpathOf 时不触发外部 realpathOf;
-    // 运行期(未注入 realpathOf)走异步限时 canonicalCwdWithin,避免 Windows 慢盘/离线共享阻塞事件循环。
-    if (resolveOpts.realpathOf) {
-      return canonicalCwd(cwd, platform).replace(/[^A-Za-z0-9]/g, '-');
-    }
+    // r320:win32 统一走异步限时 canonicalCwdWithin(不透传 resolveOpts.realpathOf,不读写 slot 缓存),
+    // 防止 Windows 慢盘/离线共享阻塞事件循环;超时返回 null。
     let resolved = null;
     try {
       resolved = await canonicalCwdWithin(cwd, {
@@ -3000,10 +2997,12 @@ let pendingSelfPermWrite = false;
 // MCP 服务器(命令行原生,写进命令行配置)成功后加一:这个工作区所有现存进程的兼容键随即过期(mcpWs 不在
 // DEFERRABLE_KEY_FIELDS 里),下一条消息关旧开新、从配置读到新状态;已在进程里调用成功的由 withMcpWsEpoch 改成新代数。
 // 不 touch 全局换代戳,别的工作区的键不变。
+// r320:mcpWorkspaceEpochs 读写两侧统一用 JS 版 realpath(canonicalCwdJs / canonicalCwdWithin,均不展开 Windows 8.3 短名),
+// 保证同步 chatCompatKey、异步 chatCompatKeyAsync 与 bumpMcpWorkspaceEpoch 在 Windows 8.3 短名路径下键名逐字节一致。
 const mcpWorkspaceEpochs = new Map();
 function mcpWorkspaceEpoch(cwd) {
   if (!mcpWorkspaceEpochs.size) return 0; // 从没停用 / 启用过:不取真实路径
-  const key = canonicalCwd(cwd || '');
+  const key = canonicalCwdJs(cwd || '');
   return (key && mcpWorkspaceEpochs.get(key)) || 0;
 }
 async function mcpWorkspaceEpochAsync(cwd, opts = {}) {
@@ -3013,7 +3012,7 @@ async function mcpWorkspaceEpochAsync(cwd, opts = {}) {
   return mcpWorkspaceEpochs.get(r.canonical) || 0;
 }
 export function bumpMcpWorkspaceEpoch(cwd) { // export 仅为可单测;运行时经注入给取数层的 bumpMcpEpoch 调用
-  const key = canonicalCwd(cwd || '');
+  const key = canonicalCwdJs(cwd || '');
   if (!key) return null;
   const next = (mcpWorkspaceEpochs.get(key) || 0) + 1;
   mcpWorkspaceEpochs.set(key, next);
@@ -4297,6 +4296,7 @@ async function handleChatPostInner(req, res, contCtx) {
   const denyInsteadOfPrompting = internal?.kind === 'automation' && internal?.denyInsteadOfPrompting === true;
   const permissionsLayer = denyInsteadOfPrompting ? { permissions: { denyInsteadOfPrompting: true } } : null;
   const disableResponseCompression = childEnv.CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION === '1';
+  // r320:预计算工作区异步 FS 后经私有 Symbol 交给 chatCompatKey(保留 `const reuseKey = chatCompatKey({... genui, ...})` 形态以兼容既有单测源码锁)。
   const wsPre = await precomputeCompatWorkspaceFs(workingDir);
   const reuseKey = chatCompatKey({
     workingDir, appendSystemPrompt: effectiveAppendSystemPrompt, promptSuggestions,
@@ -9490,8 +9490,12 @@ router.get('/context/:sessionId', async (req, res) => {
   if (isWindowsNetworkPath(cwd)) return res.status(400).json({ ok: false, code: 'CHAT_INVALID_CWD', error: PATH_GATE_MESSAGES.network });
   // r249a:工作区未信任 → 不起进程、不借会话进程,回 available:false。工作目录不存在或不是目录的不在这里判,留给下面慢路径
   // 原有的 400 context-cwd-invalid(只 stat 目录,不读会话文件)。
+  // r320:慢盘超时必须在此 fail-closed 返 400,防止跳过 isWorkspaceTrusted 门禁后误入 meta.slot 快路返回 200。
   const cwdStat = await statWithin(cwd);
-  const cwdIsDir = Boolean(!cwdStat.timedOut && cwdStat.stat?.isDirectory());
+  if (cwdStat.timedOut) {
+    return res.status(400).json({ ok: false, code: 'context-cwd-invalid', error: '会话工作目录无效' });
+  }
+  const cwdIsDir = Boolean(cwdStat.stat?.isDirectory());
   if (cwdIsDir && !(await isWorkspaceTrusted(cwd))) return res.json({ available: false, reason: 'WORKSPACE_NOT_TRUSTED' });
 
   // 快路(#26 常驻进程红利):目标会话的保活进程还在(流式中或 idle)→ 直调 SDK 控制

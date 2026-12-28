@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // r320-chat-async-fs 白盒单测（R217-3）：
-// 覆盖 statWithin（正常/ENOENT/非法入参/Windows UNC 零碰盘/超时不阻塞/滞后 reject 吞噬/并发去重）、
+// 覆盖 statWithin（正常/ENOENT/非法入参/Windows UNC 零碰盘/超时不阻塞/滞后 reject 吞噬/并发去重/按卷熔断与恢复）、
+// canonicalCwdJs 与 canonicalCwdWithin 同口径对齐、
 // contextHintsMatchAsync（正常/符号链/大小写/projectHash 短路/复用 meta.canonicalCwd/超时）、
 // chatCompatKeyAsync（与同步 chatCompatKey 逐字一致/项目 settings mtime/bumpMcpWorkspaceEpoch/慢盘降级）、
-// slotProjectDirName win32 异步限时与外部 realpathOf 兼容契约，以及 chat.js 路由体零同步 statSync 源码哨兵。
+// slotProjectDirName win32 异步限时与零测试特判，以及 chat.js / safe-path.js 关键源码哨兵。
 // Run: node tests/unit/check-r320-chat-async-fs.mjs
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -28,7 +29,7 @@ for (const k of Object.keys(process.env)) {
 const safePath = await import('../../server/utils/safe-path.js');
 const chatMod = await import('../../server/routes/chat.js');
 
-const { statWithin, canonicalCwd } = safePath;
+const { statWithin, canonicalCwdJs, canonicalCwdWithin, isVolumeStuck } = safePath;
 const {
   chatCompatKey,
   chatCompatKeyAsync,
@@ -158,6 +159,89 @@ try {
     assert.equal(again.stat.mtimeMs, 2);
   });
 
+  await check('按卷熔断：同卷不同路径短路不碰盘，probe 不误伤 gate，底层释放后自动恢复', async () => {
+    const calls = [];
+    let releaseFirst;
+    let firstBlocked = true;
+    const controllableStat = (p) => {
+      calls.push(p);
+      if (firstBlocked && p === '/Volumes/r320-nas/proj-a') {
+        return new Promise((resolve) => {
+          releaseFirst = () => {
+            firstBlocked = false;
+            resolve({ isDirectory: () => true, mtimeMs: 1 });
+          };
+        });
+      }
+      return Promise.resolve({ isDirectory: () => true, mtimeMs: 2 });
+    };
+
+    // 1. 首次超时打下 probe 熔断标记
+    const r1 = await statWithin('/Volumes/r320-nas/proj-a', {
+      platform: 'darwin',
+      timeoutMs: 40,
+      statOf: controllableStat,
+    });
+    assert.deepEqual(r1, { timedOut: true });
+    assert.equal(isVolumeStuck('/Volumes/r320-nas/any', { platform: 'darwin', realpathOf: controllableStat }), true);
+    assert.equal(isVolumeStuck('/Volumes/r320-nas/any', { platform: 'darwin', realpathOf: controllableStat, kind: 'gate' }), false);
+
+    // 2. 同卷不同路径 probe 立即短路不碰盘
+    const t0 = Date.now();
+    const r2 = await statWithin('/Volumes/r320-nas/proj-b', {
+      platform: 'darwin',
+      timeoutMs: 200,
+      statOf: controllableStat,
+    });
+    assert.deepEqual(r2, { timedOut: true, stuck: true });
+    assert.ok(Date.now() - t0 < 80, '熔断短路期间不得等待');
+    assert.deepEqual(calls, ['/Volumes/r320-nas/proj-a'], '同卷子路径不得再次调用 statOf');
+
+    // 3. probe 标记不误伤 gate，也不影响其他卷
+    const rGate = await statWithin('/Volumes/r320-nas/proj-gate', {
+      platform: 'darwin',
+      timeoutMs: 200,
+      statOf: controllableStat,
+      stuckKind: 'gate',
+    });
+    assert.equal(rGate.stat?.mtimeMs, 2, 'probe 标记不得阻断 gate 请求');
+    const rOther = await statWithin('/Volumes/r320-other/proj-c', {
+      platform: 'darwin',
+      timeoutMs: 200,
+      statOf: controllableStat,
+    });
+    assert.equal(rOther.stat?.mtimeMs, 2, '其他卷不得受影响');
+
+    // 4. 释放底层挂起 Promise 后，同卷熔断自动清除并恢复正常
+    releaseFirst();
+    await sleep(15);
+    assert.equal(isVolumeStuck('/Volumes/r320-nas/proj-b', { platform: 'darwin', realpathOf: controllableStat }), false);
+    const rRecovered = await statWithin('/Volumes/r320-nas/proj-b', {
+      platform: 'darwin',
+      timeoutMs: 200,
+      statOf: controllableStat,
+    });
+    assert.equal(rRecovered.stat?.mtimeMs, 2, '底层释放后同卷请求应自动恢复');
+
+    // 5. Windows 盘符卷：gate 超时后同时熔断 probe 与 gate，reject 释放同样清除
+    let rejectWin;
+    const winCalls = [];
+    const winStub = (p) => {
+      winCalls.push(p);
+      if (p === 'Z:\\proj-1') return new Promise((_, reject) => { rejectWin = reject; });
+      return Promise.resolve({ isDirectory: () => true, mtimeMs: 9 });
+    };
+    const w1 = await statWithin('Z:\\proj-1', { platform: 'win32', timeoutMs: 30, statOf: winStub, stuckKind: 'gate' });
+    assert.deepEqual(w1, { timedOut: true });
+    const w2 = await statWithin('z:\\proj-2', { platform: 'win32', timeoutMs: 200, statOf: winStub, stuckKind: 'probe' });
+    assert.deepEqual(w2, { timedOut: true, stuck: true }, 'gate 熔断须覆盖同盘符 probe');
+    assert.deepEqual(winCalls, ['Z:\\proj-1']);
+    rejectWin(Object.assign(new Error('offline'), { code: 'EIO' }));
+    await sleep(15);
+    const w3 = await statWithin('z:\\proj-2', { platform: 'win32', timeoutMs: 200, statOf: winStub, stuckKind: 'probe' });
+    assert.equal(w3.stat?.mtimeMs, 9, '滞后 reject 后卷标记也须自动清除');
+  });
+
   console.log('[2. contextHintsMatchAsync]');
   await check('正常匹配、不同目录拒绝、符号链收敛、尾斜杠、Windows 大小写归一', async () => {
     const realDir = path.join(TMP, 'ctx-real');
@@ -165,16 +249,25 @@ try {
     const linkDir = path.join(TMP, 'ctx-link');
     fs.mkdirSync(realDir, { recursive: true });
     fs.mkdirSync(otherDir, { recursive: true });
-    fs.symlinkSync(realDir, linkDir);
 
-    const meta = { projectHash: 'Proj-Hash', cwd: realDir, canonicalCwd: canonicalCwd(realDir) };
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(realDir, linkDir, process.platform === 'win32' ? 'junction' : undefined);
+      symlinkCreated = true;
+    } catch (e) {
+      if (e?.code !== 'EPERM') throw e;
+    }
+
+    const { canonical } = await canonicalCwdWithin(realDir);
+    assert.ok(canonical, 'canonicalCwdWithin 须返回非空 canonical');
+    const meta = { projectHash: 'Proj-Hash', cwd: realDir, canonicalCwd: canonical };
     assert.equal(await contextHintsMatchAsync({ projectHash: 'Proj-Hash', cwd: realDir }, meta), true);
-    assert.equal(await contextHintsMatchAsync({ projectHash: 'Proj-Hash', cwd: linkDir }, meta), true, '符号链接别名应匹配');
     assert.equal(await contextHintsMatchAsync({ projectHash: 'Proj-Hash', cwd: `${realDir}/` }, meta), true, '尾斜杠应匹配');
     assert.equal(await contextHintsMatchAsync({ projectHash: 'Proj-Hash', cwd: otherDir }, meta), false, '不同目录应拒绝');
-
-    // 无 meta.canonicalCwd 时异步解析 meta.cwd
-    assert.equal(await contextHintsMatchAsync({ projectHash: 'Proj-Hash', cwd: linkDir }, { projectHash: 'Proj-Hash', cwd: realDir }), true);
+    if (symlinkCreated) {
+      assert.equal(await contextHintsMatchAsync({ projectHash: 'Proj-Hash', cwd: linkDir }, meta), true, '符号链接别名应匹配');
+      assert.equal(await contextHintsMatchAsync({ projectHash: 'Proj-Hash', cwd: linkDir }, { projectHash: 'Proj-Hash', cwd: realDir }), true);
+    }
 
     // Windows 大小写与正反斜杠归一
     const winMeta = { projectHash: 'c--users-dev-app', cwd: 'C:\\Users\\Dev\\App' };
@@ -182,7 +275,7 @@ try {
       await contextHintsMatchAsync(
         { projectHash: 'C--Users-Dev-App', cwd: 'c:/users/dev/app/' },
         winMeta,
-        { platform: 'win32', realpathOf: async (p) => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); } },
+        { platform: 'win32', realpathOf: async () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); } },
       ),
       true,
       'win32 下 projectHash 与 cwd 大小写及分隔符均应归一匹配',
@@ -206,7 +299,7 @@ try {
     assert.equal(calls, 0);
 
     // meta.canonicalCwd 已有时仅解析 request.cwd 一次
-    const realTmp = canonicalCwd(TMP);
+    const { canonical: realTmp } = await canonicalCwdWithin(TMP);
     const seen = [];
     const tracking = async (p) => { seen.push(p); return realTmp; };
     assert.equal(
@@ -236,14 +329,22 @@ try {
     assert.ok(ticks >= 2, `ticks=${ticks}`);
   });
 
-  console.log('[3. chatCompatKeyAsync]');
-  await check('与同步 chatCompatKey 逐字一致（含项目 settings.json / settings.local.json 与 bumpMcpWorkspaceEpoch）', async () => {
+  console.log('[3. chatCompatKeyAsync & canonicalCwdJs 口径对齐]');
+  await check('与同步 chatCompatKey 逐字一致（含项目 settings.json / settings.local.json、canonicalCwdJs 与 bumpMcpWorkspaceEpoch）', async () => {
     const wsA = path.join(TMP, 'compat-ws-a');
     const wsB = path.join(TMP, 'compat-ws-b');
     fs.mkdirSync(path.join(wsA, '.claude'), { recursive: true });
     fs.mkdirSync(path.join(wsB, '.claude'), { recursive: true });
     fs.writeFileSync(path.join(wsA, '.claude', 'settings.json'), '{"a":1}');
     fs.writeFileSync(path.join(wsA, '.claude', 'settings.local.json'), '{"b":2}');
+
+    // canonicalCwdJs 与 canonicalCwdWithin 严格同口径
+    assert.equal(canonicalCwdJs(wsA), (await canonicalCwdWithin(wsA)).canonical);
+    assert.equal(
+      canonicalCwdJs('C:/PROGRA~1/App/', 'win32'),
+      (await canonicalCwdWithin('C:/PROGRA~1/App/', { platform: 'win32', realpathOf: async (p) => p })).canonical,
+      'win32 8.3 短名形态下同步与异步键归一口径须逐字节一致',
+    );
 
     const baseArgs = (workingDir) => ({
       workingDir,
@@ -300,7 +401,7 @@ try {
   });
 
   console.log('[4. slotProjectDirName win32]');
-  await check('win32 生产走异步限时 canonicalCwdWithin，超时返回 null；注入 realpathOf 时不触发外部 realpathOf', async () => {
+  await check('win32 统一走异步限时 canonicalCwdWithin，超时返回 null；注入 realpathOf 时不触发外部 realpathOf', async () => {
     const winCwd = 'C:\\Users\\Admin\\Proj';
     const slot = { cwd: winCwd, projectDirName: 'keep-me', projectDirNameFor: winCwd };
     assert.equal(await slotProjectDirName(slot, { platform: 'win32' }), 'c--users-admin-proj');
@@ -315,48 +416,64 @@ try {
   });
 
   console.log('[5. 源码哨兵]');
-  await check('POST /api/chat、POST /api/chat/btw、GET /api/context/:sessionId 路由体内零同步 statSync(workingDir)/statSync(cwd)', () => {
-    const chatPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'server', 'routes', 'chat.js');
-    const src = fs.readFileSync(chatPath, 'utf8');
+  await check('路由体零同步 statSync、/context 超时 fail-closed、slotProjectDirName 无测试特判、默认 FS 共享熔断桶', () => {
+    const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const chatSrc = fs.readFileSync(path.join(repoRoot, 'server', 'routes', 'chat.js'), 'utf8');
+    const safeSrc = fs.readFileSync(path.join(repoRoot, 'server', 'utils', 'safe-path.js'), 'utf8');
     const stripComments = (s) => s.replace(/\/\/.*$/gm, '');
 
+    // safe-path: 生产默认 realpathPromise 与 statPromise 共享 DEFAULT_VOLUME_FS
+    assert.match(safeSrc, /fn === realpathPromise \|\| fsFn === statPromise|fsFn === realpathPromise \|\| fsFn === statPromise/);
+
+    // slotProjectDirName: win32 分支不得存在 resolveOpts.realpathOf 测试特判或同步 canonicalCwd 回退
+    const slotStart = chatSrc.indexOf('export async function slotProjectDirName(');
+    const slotEnd = chatSrc.indexOf('export function turnCompleteProjectHash(', slotStart);
+    const slotCode = stripComments(chatSrc.slice(slotStart, slotEnd));
+    assert.doesNotMatch(slotCode, /resolveOpts\.realpathOf/, 'slotProjectDirName 不得含 resolveOpts.realpathOf 特判');
+    assert.doesNotMatch(slotCode, /\bcanonicalCwd\s*\(/, 'slotProjectDirName 不得回退同步 canonicalCwd');
+
     // POST /api/chat 主处理段：workingDir 校验至 reuseKey 计算
-    const chatPostStart = src.indexOf('const workingDir = cwd;');
-    const chatPostEnd = src.indexOf('const tryReuseIdleSlot = async () => {', chatPostStart);
+    const chatPostStart = chatSrc.indexOf('const workingDir = cwd;');
+    const chatPostEnd = chatSrc.indexOf('const tryReuseIdleSlot = async () => {', chatPostStart);
     assert.ok(chatPostStart > 0 && chatPostEnd > chatPostStart);
-    const chatPostCode = stripComments(src.slice(chatPostStart, chatPostEnd));
+    const chatPostCode = stripComments(chatSrc.slice(chatPostStart, chatPostEnd));
     assert.doesNotMatch(chatPostCode, /\bstatSync\s*\(\s*workingDir\b/, 'POST /api/chat 不得存在同步 statSync(workingDir)');
     assert.match(chatPostCode, /await\s+statWithin\s*\(\s*workingDir\s*\)/, 'POST /api/chat 须使用 await statWithin(workingDir)');
     assert.match(chatPostCode, /await\s+precomputeCompatWorkspaceFs\s*\(\s*workingDir\s*\)/, 'POST /api/chat 须异步预计算工作区兼容键 FS');
 
     // POST /api/chat/btw 路由体
-    const btwStart = src.indexOf("router.post('/chat/btw'");
-    const btwEnd = src.indexOf('function parseTokNum(', btwStart);
+    const btwStart = chatSrc.indexOf("router.post('/chat/btw'");
+    const btwEnd = chatSrc.indexOf('function parseTokNum(', btwStart);
     assert.ok(btwStart > 0 && btwEnd > btwStart);
-    const btwCode = stripComments(src.slice(btwStart, btwEnd));
+    const btwCode = stripComments(chatSrc.slice(btwStart, btwEnd));
     assert.doesNotMatch(btwCode, /\bstatSync\s*\(\s*cwd\b/, 'POST /api/chat/btw 不得存在同步 statSync(cwd)');
     assert.match(btwCode, /await\s+statWithin\s*\(\s*cwd\s*\)/, 'POST /api/chat/btw 须使用 await statWithin(cwd)');
 
     // trustedContextMeta
-    const metaStart = src.indexOf('async function trustedContextMeta(');
-    const metaEnd = src.indexOf('export function contextHintsMatch(', metaStart);
+    const metaStart = chatSrc.indexOf('async function trustedContextMeta(');
+    const metaEnd = chatSrc.indexOf('export function contextHintsMatch(', metaStart);
     assert.ok(metaStart > 0 && metaEnd > metaStart);
-    const metaCode = stripComments(src.slice(metaStart, metaEnd));
+    const metaCode = stripComments(chatSrc.slice(metaStart, metaEnd));
     assert.doesNotMatch(metaCode, /\bcanonicalCwd\s*\(/, 'trustedContextMeta 不得存在同步 canonicalCwd(');
     assert.match(metaCode, /await\s+canonicalCwdWithin\s*\(\s*cwd\s*\)/, 'trustedContextMeta 须使用 await canonicalCwdWithin(cwd)');
 
-    // GET /api/context/:sessionId 路由体
-    const ctxStart = src.indexOf("router.get('/context/:sessionId'");
-    const ctxCode = stripComments(src.slice(ctxStart));
+    // GET /api/context/:sessionId 路由体：超时须在 isWorkspaceTrusted 与 getContextUsage 前 fail-closed 返 400
+    const ctxStart = chatSrc.indexOf("router.get('/context/:sessionId'");
+    const ctxCode = stripComments(chatSrc.slice(ctxStart));
     assert.doesNotMatch(ctxCode, /\bstatSync\s*\(\s*cwd\b/, 'GET /api/context/:sessionId 不得存在同步 statSync(cwd)');
     assert.match(ctxCode, /await\s+contextHintsMatchAsync\s*\(/, 'GET /api/context/:sessionId 须使用 await contextHintsMatchAsync(');
     assert.match(ctxCode, /await\s+statWithin\s*\(\s*cwd\s*\)/, 'GET /api/context/:sessionId 须使用 await statWithin(cwd)');
+    const iTimeoutGuard = ctxCode.indexOf('if (cwdStat.timedOut)');
+    const iTrust = ctxCode.indexOf('isWorkspaceTrusted(cwd)');
+    const iFastPath = ctxCode.indexOf('getContextUsage');
+    assert.ok(iTimeoutGuard > 0 && iTimeoutGuard < iTrust && iTrust < iFastPath, 'statWithin 超时须在信任门禁和快路之前 fail-closed');
   });
 } finally {
-  process.env.HOME = SAVED_HOME;
+  if (SAVED_HOME === undefined) delete process.env.HOME;
+  else process.env.HOME = SAVED_HOME;
   if (SAVED_PROFILE === undefined) delete process.env.USERPROFILE;
   else process.env.USERPROFILE = SAVED_PROFILE;
-  fs.rmSync(TMP, { recursive: true, force: true });
+  fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
 const failed = results.filter((x) => !x).length;
