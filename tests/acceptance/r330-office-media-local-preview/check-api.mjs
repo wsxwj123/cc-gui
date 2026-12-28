@@ -1114,21 +1114,24 @@ defCase('A14', '错误路径', '资源超限 413 OFFICE_TOO_LARGE（>25MiB源包
   fs.truncateSync(hugePkg, 26 * 1024 * 1024);
   assertOfficeError(await httpReq({ urlPath: qPath('/api/files/office/docx', hugePkg) }), 413, 'OFFICE_TOO_LARGE', '源包 > 25 MiB');
 
-  // 2) 单条目解压 > 16 MiB（混入伪随机字符保持压缩比 ~25:1 << 100:1，确保命中 TOO_LARGE 而非 ZIP_BOMB）
-  const noise16 = makeLowRatioSafeNoise(600 * 1024);
+  // 2) 单条目解压 > 16 MiB（6 段各 100 KiB 独立随机文本节点，保持单节点 <= 128 KiB 且压缩比 ~35:1 << 100:1，确保命中 TOO_LARGE 而非 UNSAFE_XML/ZIP_BOMB）
+  const noise16Parts = Array.from(
+    { length: 6 },
+    () => `<w:p><w:r><w:t>${makeLowRatioSafeNoise(100 * 1024)}</w:t></w:r></w:p>`,
+  ).join('');
   const seg = `<w:p><w:r><w:t>${'A'.repeat(2000)}</w:t></w:r></w:p>`;
-  const body16 = `<w:p><w:r><w:t>${noise16}</w:t></w:r></w:p>` + seg.repeat(8200); // > 16.6 MiB
+  const body16 = noise16Parts + seg.repeat(8200); // > 16.5 MiB
   const over16Docx = writeFileEnsure(path.join(apiScratchDir, 'entry-over-16m.docx'), buildDocx({ bodyXml: body16 }));
   assertOfficeError(await httpReq({ urlPath: qPath('/api/files/office/docx', over16Docx) }), 413, 'OFFICE_TOO_LARGE', '单条目 > 16 MiB');
 
-  // 3) 单次请求总解压 > 64 MiB（5 个必读 XML 部件各 ~14 MiB，单条 < 16 MiB、压缩比 ~28:1 << 100:1、总包 ~2.5 MiB << 25 MiB）
+  // 3) 单次请求总解压 > 64 MiB（5 个必读 XML 部件各 ~14 MiB，单条 < 16 MiB、单文本 <= 120 KiB、单属性 <= 3.1 KiB、压缩比 << 100:1、总包 ~2.5 MiB << 25 MiB）
   const padChunk = (prefix, targetBytes) => {
-    const noise = makeLowRatioSafeNoise(480 * 1024);
+    const noiseChunks = Array.from({ length: 4 }, () => makeLowRatioSafeNoise(120 * 1024));
     const items = [];
-    let len = noise.length + 200;
+    let len = 200;
     let idx = 0;
     while (len < targetBytes) {
-      const s = prefix(idx, idx === 0 ? noise : 'X'.repeat(1800));
+      const s = prefix(idx, idx < noiseChunks.length ? noiseChunks[idx] : 'X'.repeat(1800));
       items.push(s);
       len += s.length;
       idx += 1;
@@ -1142,10 +1145,10 @@ defCase('A14', '错误路径', '资源超限 413 OFFICE_TOO_LARGE（>25MiB源包
   const bigRels = Array.from({ length: 7600 }, (_, i) => ({
     id: `rIdPad${i}`,
     type: 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink',
-    target: `https://example.com/${i === 0 ? makeLowRatioSafeNoise(450 * 1024) : 'p'.repeat(1750)}/${i}`,
+    target: `https://example.com/${i < 150 ? makeLowRatioSafeNoise(3 * 1024) : 'p'.repeat(1750)}/${i}`,
     external: true,
   }));
-  const bigCt = Array.from({ length: 7600 }, (_, i) => `<Override PartName="/xl/pad${i === 0 ? makeLowRatioSafeNoise(450 * 1024) : 'k'.repeat(1750)}${i}.xml" ContentType="application/xml"/>`);
+  const bigCt = Array.from({ length: 7600 }, (_, i) => `<Override PartName="/xl/pad${i < 150 ? makeLowRatioSafeNoise(3 * 1024) : 'k'.repeat(1750)}${i}.xml" ContentType="application/xml"/>`);
   const over64Xlsx = writeFileEnsure(
     path.join(apiScratchDir, 'total-over-64m.xlsx'),
     buildXlsx({
