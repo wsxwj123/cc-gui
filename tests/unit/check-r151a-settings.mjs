@@ -18,7 +18,7 @@ for (const line of UI.NOTICE_LINES) assert.ok(src.includes(`<div>${line}</div>`)
 // 该变量时按 sonnet 档解析」。验收 texts.mjs 本轮锁定不改,所以这条新文案在这里直接断言源码;
 // 验收解锁后应把 texts.mjs 的 ALIAS_NOTE 同步成同一句(本文件的断言不用再动)。
 const ALIAS_NOTE_R151J = '审核模型存在 sonnet 档，并会作为分类器模型显式传给命令行；旧版命令行不认该变量时按 sonnet 档解析。';
-assert.ok(src.includes(`<div data-testid="auto-audit-alias-note" className="text-[10.5px] text-ink-faint font-body">${ALIAS_NOTE_R151J}</div>`), '文案:alias-note(r151j)');
+assert.ok(src.includes(`<div data-testid="auto-audit-alias-note" className="text-[0.75rem] text-ink-faint font-body">${ALIAS_NOTE_R151J}</div>`), '文案:alias-note(r151j)');
 for (const t of [UI.MODEL_HINT, UI.OFFICIAL_NOTE, UI.UNKNOWN_PROVIDER_NOTE, UI.RESET_BTN, UI.APPLY_FAILED_TEXT, UI.FOLLOW_DEFAULT, UI.UNUSABLE_MARK]) {
   assert.ok(src.includes(t), `文案:${t}`);
 }

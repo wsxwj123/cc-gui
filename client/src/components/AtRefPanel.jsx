@@ -25,28 +25,28 @@ export function AtRefPanel({
       <div className="px-3 py-2 border-b border-white/20 flex items-center gap-2">
         <AtSign size={11} className="text-accent shrink-0" />
         <button onClick={() => onTab('files')}
-          className={`text-[11px] px-2 py-0.5 rounded font-body ${tab === 'files' ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:text-ink'}`}>
+          className={`text-[0.75rem] px-2 py-0.5 rounded font-body ${tab === 'files' ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:text-ink'}`}>
           文件
         </button>
         <button onClick={() => onTab('sessions')}
-          className={`text-[11px] px-2 py-0.5 rounded font-body ${tab === 'sessions' ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:text-ink'}`}>
+          className={`text-[0.75rem] px-2 py-0.5 rounded font-body ${tab === 'sessions' ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:text-ink'}`}>
           会话
         </button>
-        <span className="ml-auto text-[10px] text-ink-ghost font-body">Tab 切换 · Enter 选择/进入</span>
+        <span className="ml-auto text-[0.75rem] text-ink-ghost font-body">Tab 切换 · Enter 选择/进入</span>
       </div>
       {/* 层级浏览时显示当前所在目录(面包屑) */}
       {tab === 'files' && !query && dir && (
-        <div className="px-3 py-1 border-b border-white/10 text-[10px] font-mono text-ink-faint truncate">
+        <div className="px-3 py-1 border-b border-white/10 text-[0.75rem] font-mono text-ink-faint truncate">
           {dir}/
         </div>
       )}
       {busy && (
-        <div className="px-3 py-3 text-[11px] text-ink-faint font-body flex items-center gap-2">
+        <div className="px-3 py-3 text-[0.75rem] text-ink-faint font-body flex items-center gap-2">
           <Loader2 size={12} className="animate-spin" />正在生成会话引用...
         </div>
       )}
       {!busy && items.length === 0 && (
-        <div className="px-3 py-3 text-[11px] text-ink-faint font-body">
+        <div className="px-3 py-3 text-[0.75rem] text-ink-faint font-body">
           {tab === 'files'
             ? (cwd ? '没有匹配的文件' : '当前会话无工作区目录')
             : '本工作区没有其它可引用的会话'}
@@ -58,7 +58,7 @@ export function AtRefPanel({
           {f.kind === 'up' ? <CornerLeftUp size={12} className="text-ink-faint shrink-0" />
             : f.kind === 'dir' ? <Folder size={12} className="text-amber-600 shrink-0" />
             : <FileText size={12} className="text-accent shrink-0" />}
-          <span className="text-[11px] font-mono text-ink-soft truncate">
+          <span className="text-[0.75rem] font-mono text-ink-soft truncate">
             {f.kind === 'up' ? '返回上级' : query ? f.rel : f.name}{f.kind === 'dir' ? '/' : ''}
           </span>
         </button>
@@ -68,8 +68,8 @@ export function AtRefPanel({
           title="将该会话内容(精简 Markdown)作为上下文引用"
           className={`w-full text-left px-3 py-2 flex items-center gap-2 transition-colors ${i === index ? 'bg-accent/12' : 'cg-hover'}`}>
           <MessagesSquare size={12} className="text-accent shrink-0" />
-          <span className="text-[11px] font-body text-ink-soft truncate flex-1">{s.firstPrompt || s.sessionId}</span>
-          <span className="text-[9px] text-ink-ghost font-mono shrink-0">{(s.lastActivity || '').slice(5, 16).replace('T', ' ')}</span>
+          <span className="text-[0.75rem] font-body text-ink-soft truncate flex-1">{s.firstPrompt || s.sessionId}</span>
+          <span className="text-[0.6875rem] text-ink-ghost font-mono shrink-0">{(s.lastActivity || '').slice(5, 16).replace('T', ' ')}</span>
         </button>
       ))}
     </div>

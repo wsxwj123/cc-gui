@@ -29,7 +29,7 @@ export function PaneCountPicker() {
         aria-haspopup="menu"
         aria-expanded={open}
         title={`分屏数量（当前 ${paneCount}，可选 1–6）`}
-        className={`h-7 px-2 rounded-control transition-colors flex items-center gap-1 text-[11px] font-body ${
+        className={`h-7 px-2 rounded-control transition-colors flex items-center gap-1 text-[0.75rem] font-body ${
           paneCount > 1
             ? 'bg-accent-subtle text-accent font-medium'
             : 'text-ink-muted hover:text-ink cg-hover'
@@ -50,7 +50,7 @@ export function PaneCountPicker() {
         align="right"
         className="w-44 py-1.5 rounded-panel"
       >
-        <div className="px-3 py-1 text-[10px] text-ink-faint uppercase tracking-wider font-body">
+        <div className="px-3 py-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">
           分屏数量
         </div>
         <div className="grid grid-cols-3 gap-1 px-2 pb-1.5">
@@ -63,7 +63,7 @@ export function PaneCountPicker() {
                 data-testid={`pane-count-${n}`}
                 aria-pressed={active}
                 onClick={() => pick(n)}
-                className={`h-7 rounded-control text-[12px] font-mono tabular-nums transition-colors inline-flex items-center justify-center ${
+                className={`h-7 rounded-control text-[0.8125rem] font-mono tabular-nums transition-colors inline-flex items-center justify-center ${
                   active
                     ? 'bg-accent text-on-accent font-medium'
                     : 'hover:bg-canvas-warm text-ink'
@@ -74,7 +74,7 @@ export function PaneCountPicker() {
             );
           })}
         </div>
-        <div className="px-3 pb-1 text-[10px] text-ink-faint font-body leading-snug">
+        <div className="px-3 pb-1 text-[0.75rem] text-ink-faint font-body leading-snug">
           点格选数量，再点左侧会话填入当前高亮分屏；双击分隔线均分相邻两格。
         </div>
       </AnchoredPopover>

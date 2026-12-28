@@ -83,16 +83,16 @@ export function ModelPickModal({ candidates = [], existing = [], onConfirm, onPi
         {/* 头:标题 + 已选中计数 + 搜索 */}
         <div className="shrink-0 px-4 py-3 border-b border-canvas-deep bg-canvas space-y-2">
           <div className="flex items-center gap-2">
-            <div className="flex-1 text-[13px] font-medium text-ink font-body">{title}</div>
-            <span className="text-[11px] text-ink-faint font-body">{onPick ? `${filtered.length} 个` : `已选中 ${visibleChecked} 个`}</span>
+            <div className="flex-1 text-[0.8125rem] font-medium text-ink font-body">{title}</div>
+            <span className="text-[0.75rem] text-ink-faint font-body">{onPick ? `${filtered.length} 个` : `已选中 ${visibleChecked} 个`}</span>
             <button type="button" onClick={() => onClose?.()} className="p-1 rounded hover:bg-canvas-warm transition-colors">
               <X size={13} className="text-ink-faint" />
             </button>
           </div>
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索模型…" autoFocus
             data-testid="model-pick-search"
-            className="w-full bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[12px] text-ink font-body focus:outline-none focus:border-accent/50" />
-          <div className="text-[10px] text-ink-faint font-body leading-snug">
+            className="w-full bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-[0.8125rem] text-ink font-body focus:outline-none focus:border-accent/50" />
+          <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
             {onPick
               ? '点击任一模型即填入「模型」输入框并关闭本窗口。列表为该 provider 已保存的候选模型；要新增候选请用「拉取模型」。'
               : '已在列表中的模型已预先勾选，取消勾选即从列表移除；点「确认」后以本窗口的勾选结果为准写回。'}
@@ -104,7 +104,7 @@ export function ModelPickModal({ candidates = [], existing = [], onConfirm, onPi
         {/* 正文:整行可点(label 包裹 checkbox) */}
         <div className="flex-1 min-h-0 overflow-y-auto">
           {filtered.length === 0 && (
-            <div className="px-4 py-6 text-[12px] text-ink-faint font-body text-center">无匹配模型。</div>
+            <div className="px-4 py-6 text-[0.8125rem] text-ink-faint font-body text-center">无匹配模型。</div>
           )}
           {filtered.map((id, i) => {
             const added = existingSet.has(id);
@@ -119,8 +119,8 @@ export function ModelPickModal({ candidates = [], existing = [], onConfirm, onPi
                   onClick={() => onPick(id)}
                   className={`w-full text-left flex items-center gap-2 px-4 py-2 transition-colors hover:bg-canvas-warm ${i % 2 ? 'bg-canvas-warm/30' : ''}`}
                 >
-                  <span className="flex-1 min-w-0 text-[12px] font-mono text-ink truncate">{id}</span>
-                  {added && <span className="text-[10px] text-ink-faint font-body shrink-0">当前候选</span>}
+                  <span className="flex-1 min-w-0 text-[0.8125rem] font-mono text-ink truncate">{id}</span>
+                  {added && <span className="text-[0.75rem] text-ink-faint font-body shrink-0">当前候选</span>}
                 </button>
               );
             }
@@ -133,7 +133,7 @@ export function ModelPickModal({ candidates = [], existing = [], onConfirm, onPi
                   i % 2 ? 'bg-canvas-warm/30' : ''}`}>
                 <input type="checkbox" checked={checked.has(id)}
                   onChange={() => toggle(id)} className="accent-accent shrink-0" />
-                <span className="flex-1 min-w-0 text-[12px] font-mono text-ink truncate">{id}</span>
+                <span className="flex-1 min-w-0 text-[0.8125rem] font-mono text-ink truncate">{id}</span>
               </label>
             );
           })}
@@ -144,16 +144,16 @@ export function ModelPickModal({ candidates = [], existing = [], onConfirm, onPi
           {!onPick && <button type="button" disabled={checked.size === 0}
             data-testid="model-pick-confirm"
             onClick={() => onConfirm?.([...checked])}
-            className="px-3 py-1.5 rounded-md bg-accent text-on-accent text-[12px] font-body disabled:bg-canvas-deep disabled:text-ink-ghost transition-colors flex items-center gap-1">
+            className="px-3 py-1.5 rounded-md bg-accent text-on-accent text-[0.8125rem] font-body disabled:bg-canvas-deep disabled:text-ink-ghost transition-colors flex items-center gap-1">
             <Check size={12} />确认
           </button>}
           <button type="button" onClick={() => onClose?.()}
-            className="px-3 py-1.5 rounded-md border border-canvas-deep text-[12px] text-ink-soft font-body">取消</button>
+            className="px-3 py-1.5 rounded-md border border-canvas-deep text-[0.8125rem] text-ink-soft font-body">取消</button>
           <div className="flex-1" />
           {!onPick && <button type="button" onClick={selectAll}
-            className="px-2 py-1 rounded-md text-[11px] text-accent font-body hover:bg-canvas-warm transition-colors">全选</button>}
+            className="px-2 py-1 rounded-md text-[0.75rem] text-accent font-body hover:bg-canvas-warm transition-colors">全选</button>}
           {!onPick && <button type="button" onClick={clearAll}
-            className="px-2 py-1 rounded-md text-[11px] text-ink-soft font-body hover:bg-canvas-warm transition-colors">全不选</button>}
+            className="px-2 py-1 rounded-md text-[0.75rem] text-ink-soft font-body hover:bg-canvas-warm transition-colors">全不选</button>}
         </div>
       </div>
     </div>,

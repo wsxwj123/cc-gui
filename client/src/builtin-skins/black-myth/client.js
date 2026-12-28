@@ -69,6 +69,10 @@
   var tick = function () {
     rafId = 0;
     if (disposed || !ctx || document.hidden) return;
+    if (document.documentElement.hasAttribute('data-cgui-resizing')) {
+      rafId = window.requestAnimationFrame(tick);
+      return;
+    }
     ctx.clearRect(0, 0, w, h);
     for (var i = 0; i < embers.length; i++) {
       var m = embers[i];

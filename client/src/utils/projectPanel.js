@@ -410,8 +410,7 @@ export function getActiveFilterTags(filters = DEFAULT_SIDEBAR_FILTERS) {
 }
 
 export function normalizeComparePath(p) {
-  if (typeof p !== 'string' || !p) return '';
-  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return normalizeWorkspacePathForCompare(p);
 }
 
 export function timeRangeCutoffMs(timeRange, nowMs = Date.now()) {
@@ -777,4 +776,26 @@ export function collectVisibleSessionKeys({
   push(pinnedSessions);
   push(mainSessions);
   return { keys, sessions };
+}
+
+/**
+ * 去除工作区目录末尾多余斜杠（兼容 Windows `\` 与 POSIX `/`），同时显式保留
+ * Windows 盘符根目录（如 `C:\` / `C:/`）与 POSIX 根目录（`/`）。
+ */
+export function stripWorkspaceTrailingSlash(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath) return '';
+  if (/^[a-zA-Z]:[/\\]+$/.test(rawPath)) return rawPath.slice(0, 3);
+  if (/^[/\\]+$/.test(rawPath)) return '/';
+  return rawPath.replace(/[/\\]+$/, '') || rawPath;
+}
+
+/**
+ * 跨平台工作区路径相等性比较归一化：统一转正斜杠、保护根路径、去除非根尾斜杠并转小写。
+ */
+export function normalizeWorkspacePathForCompare(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath) return '';
+  const unified = rawPath.replace(/\\/g, '/');
+  if (/^[a-zA-Z]:\/+$/.test(unified)) return `${unified.slice(0, 2).toLowerCase()}/`;
+  if (/^\/+$/.test(unified)) return '/';
+  return unified.replace(/\/+$/, '').toLowerCase();
 }

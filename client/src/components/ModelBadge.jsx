@@ -192,7 +192,7 @@ export function ProviderAvatar({ model, size = 28, className = '', thinking = fa
  */
 export function AssistantName({ model }) {
   const { name } = useAssistantProvider(model);
-  return <span className="text-[13px] font-medium text-ink font-body">{name}</span>;
+  return <span className="text-[0.8125rem] font-medium text-ink font-body">{name}</span>;
 }
 
 function getModelStyle(model) {
@@ -229,7 +229,7 @@ export function ModelBadge({ model, compact = false }) {
   if (compact) {
     return (
       <span
-        className="inline-flex items-center px-1.5 py-px text-[10px] font-medium rounded font-body max-w-[200px] truncate"
+        className="inline-flex items-center px-1.5 py-px text-[0.75rem] font-medium rounded font-body max-w-[200px] truncate"
         style={{ background: style.bg, color: style.fg, border: `1px solid ${style.border}` }}
         title={style.full || style.label}
       >
@@ -240,7 +240,7 @@ export function ModelBadge({ model, compact = false }) {
 
   return (
     <span
-      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-md font-body max-w-[240px]"
+      className="inline-flex items-center gap-1 px-2 py-0.5 text-[0.75rem] font-medium rounded-md font-body max-w-[240px]"
       style={{ background: style.bg, color: style.fg, border: `1px solid ${style.border}` }}
       title={style.full || style.label}
     >

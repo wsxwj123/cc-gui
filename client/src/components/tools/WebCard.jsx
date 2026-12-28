@@ -46,7 +46,7 @@ export function WebCard({ toolCall }) {
       {result && (
         <>
         <ToolResultImages images={result.images} name={toolCall.name || 'WebCard'} className="mb-2" />
-        <div className={`tc-block text-[11px] max-h-[600px] overflow-y-auto ${isError ? 'tc-block-err' : ''}`} style={isError ? undefined : { fontFamily: 'inherit' }}>
+        <div className={`tc-block text-[0.75rem] max-h-[600px] overflow-y-auto ${isError ? 'tc-block-err' : ''}`} style={isError ? undefined : { fontFamily: 'inherit' }}>
           {isError
             ? <pre className="font-mono whitespace-pre-wrap">{content}</pre>
             : <MarkdownRenderer content={content} />

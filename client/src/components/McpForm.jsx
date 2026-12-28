@@ -332,9 +332,9 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
     }
   };
 
-  const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[13px] text-ink font-body focus:outline-none focus:border-accent/50';
-  const labelCls = 'text-[12px] font-medium text-ink font-body';
-  const hintCls = 'text-[11px] text-ink-faint font-body';
+  const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[0.8125rem] text-ink font-body focus:outline-none focus:border-accent/50';
+  const labelCls = 'text-[0.8125rem] font-medium text-ink font-body';
+  const hintCls = 'text-[0.75rem] text-ink-faint font-body';
 
   // 审计批E2:portal 到 body —— 宿主面板 animate-glass-rise 收尾残留 transform 会把
   // fixed inset-0 遮罩困在面板内(盖不满全屏、卡片被裁),portal 后不受任何祖先
@@ -349,14 +349,14 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
             transform 滚动容器内的 sticky bottom-0 失效 → 长表单滚不到底、看不到「添加」按钮。 */}
         <div className="px-5 py-4 border-b border-canvas-deep flex items-center gap-3 shrink-0 bg-canvas">
           <button onClick={onClose} className="p-1 -ml-1 text-ink-faint hover:text-ink rounded transition-colors" title="返回"><ArrowLeft size={16} /></button>
-          <div className="flex-1 text-[14px] font-medium text-ink font-body">{isEdit ? '编辑 MCP 服务器' : '添加 MCP 服务器'}</div>
+          <div className="flex-1 text-[0.875rem] font-medium text-ink font-body">{isEdit ? '编辑 MCP 服务器' : '添加 MCP 服务器'}</div>
           <button onClick={onClose} className="p-1.5 hover:bg-canvas-warm rounded transition-colors"><X size={14} className="text-ink-faint" /></button>
         </div>
 
         {(
           <div className="px-5 py-4 space-y-4 flex-1 overflow-y-auto min-h-0">
             {isEdit && refining && (
-              <div className="flex items-center gap-2 text-[11px] text-ink-faint">
+              <div className="flex items-center gap-2 text-[0.75rem] text-ink-faint">
                 <RefreshCw size={11} className="animate-spin" /> 正在载入完整配置(环境变量等)…
               </div>
             )}
@@ -387,14 +387,14 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                 )}
                 {/* uvx 型模板缺 uv 时的内联引导(全平台扫描见后端 detectUv) */}
                 {(uvStatus === 'missing' || uvStatus === 'launched') && (
-                  <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-[11px] text-ink-soft font-body leading-snug">
+                  <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-[0.75rem] text-ink-soft font-body leading-snug">
                     {uvStatus === 'launched' ? (
                       <span className="text-success">已在终端启动 uv 安装,装完回来重选该模板即可。</span>
                     ) : (
                       <div className="flex items-center gap-2">
                         <span className="flex-1">此 MCP 用 <code className="font-mono">uvx</code> 运行,本机未检测到 <code className="font-mono">uv</code>。装上后即可使用(uv 会自动备好 Python)。</span>
                         <button onClick={installUv}
-                          className="shrink-0 px-2.5 py-1 rounded text-on-accent bg-accent hover:bg-accent-hover text-[11px] font-medium">安装 uv</button>
+                          className="shrink-0 px-2.5 py-1 rounded text-on-accent bg-accent hover:bg-accent-hover text-[0.75rem] font-medium">安装 uv</button>
                       </div>
                     )}
                   </div>
@@ -407,7 +407,7 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
               <div className="space-y-1.5">
                 <button
                   onClick={() => setRegOpen((v) => !v)}
-                  className="w-full flex items-center gap-1.5 text-[12px] font-medium text-ink-faint hover:text-ink transition-colors">
+                  className="w-full flex items-center gap-1.5 text-[0.8125rem] font-medium text-ink-faint hover:text-ink transition-colors">
                   <ChevronRight size={13} className={`transition-transform ${regOpen ? 'rotate-90' : ''}`} />
                   <Search size={12} />
                   从 MCP 注册表搜索
@@ -423,10 +423,10 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                         className={`${inputCls} pl-8`} />
                     </div>
                     <div className={hintCls}>数据来自 registry.modelcontextprotocol.io。选中条目后配置预填入下方表单,确认或修改后点「添加」。</div>
-                    {regErr && <div className="text-[11px] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all">{regErr}</div>}
-                    {regLoading && <div className="flex items-center gap-1.5 text-[11px] text-ink-faint"><RefreshCw size={11} className="animate-spin" />搜索中…</div>}
+                    {regErr && <div className="text-[0.75rem] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all">{regErr}</div>}
+                    {regLoading && <div className="flex items-center gap-1.5 text-[0.75rem] text-ink-faint"><RefreshCw size={11} className="animate-spin" />搜索中…</div>}
                     {!regLoading && !regErr && regItems && regItems.length === 0 && (
-                      <div className="text-[11px] text-ink-faint py-1">无匹配结果,换个关键词。</div>
+                      <div className="text-[0.75rem] text-ink-faint py-1">无匹配结果,换个关键词。</div>
                     )}
                     {!regLoading && regItems && regItems.length > 0 && (
                       <div className="max-h-[220px] overflow-y-auto rounded-lg border border-canvas-deep divide-y divide-canvas-deep/60">
@@ -435,13 +435,13 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                             title="选中后将该条目的配置预填入下方表单"
                             className="w-full text-left px-3 py-2 hover:bg-canvas-warm transition-colors">
                             <div className="flex items-center gap-2">
-                              <span className="text-[12px] font-medium text-ink font-body truncate">{it.id || it.name}</span>
-                              <span className="shrink-0 text-[9px] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
+                              <span className="text-[0.8125rem] font-medium text-ink font-body truncate">{it.id || it.name}</span>
+                              <span className="shrink-0 text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
                                 {it.kind === 'remote' ? `远程 ${it.transport}` : it.kind}
                               </span>
-                              {it.version && <span className="shrink-0 text-[9px] text-ink-ghost font-mono">v{it.version}</span>}
+                              {it.version && <span className="shrink-0 text-[0.6875rem] text-ink-ghost font-mono">v{it.version}</span>}
                             </div>
-                            {it.description && <div className="text-[10px] text-ink-faint font-body leading-snug mt-0.5 line-clamp-2">{it.description}</div>}
+                            {it.description && <div className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5 line-clamp-2">{it.description}</div>}
                           </button>
                         ))}
                       </div>
@@ -497,7 +497,7 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
               </div>
               <label className="flex items-center gap-2 pt-7 cursor-pointer select-none">
                 <input type="checkbox" checked={autoApprove} onChange={(e) => setAutoApprove(e.target.checked)} className="accent-accent" />
-                <span className="text-[13px] text-ink font-body">自动执行工具</span>
+                <span className="text-[0.8125rem] text-ink font-body">自动执行工具</span>
                 <span className={hintCls} title="勾选后该服务器的工具调用不再弹权限确认，直接放行">(免确认)</span>
               </label>
             </div>
@@ -521,14 +521,14 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
               ))}
               {/* 内置目录带的 env 说明(去哪申请 key 等):独立成区,不塞进窄的 value 输入框(会显示不全)。 */}
               {envRows.some((r) => r.hint) && (
-                <div className="rounded-lg bg-canvas-warm/60 border border-canvas-deep px-3 py-2 text-[11px] text-ink-muted font-body leading-snug space-y-1">
+                <div className="rounded-lg bg-canvas-warm/60 border border-canvas-deep px-3 py-2 text-[0.75rem] text-ink-muted font-body leading-snug space-y-1">
                   {envRows.filter((r) => r.hint).map((r, i) => (
                     <div key={i}><span className="font-mono text-ink-soft">{r.k || 'KEY'}</span>:{r.hint}</div>
                   ))}
                 </div>
               )}
               {emptyTplEnvKeys.length > 0 && (
-                <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-[11px] text-amber-700 font-body leading-snug">
+                <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-[0.75rem] text-amber-700 font-body leading-snug">
                   未填 {emptyTplEnvKeys.join('、')},该 server 可能无法连接。可先保存,稍后编辑补填。
                 </div>
               )}
@@ -556,13 +556,13 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                   </div>
                 ))}
                 {badHeaderKeys.length > 0 && (
-                  <div className="text-[11px] text-error font-body leading-snug">
+                  <div className="text-[0.75rem] text-error font-body leading-snug">
                     键名 {badHeaderKeys.join('、')} 含非法字符(仅允许字母数字与 {'!#$%&\'*+.^_`|~-'}),保存时该请求头将被忽略。
                   </div>
                 )}
                 {/* 注册表条目声明的请求头说明(必填/密钥等),布局同 env 的 hint 区。 */}
                 {headerRows.some((r) => r.hint) && (
-                  <div className="rounded-lg bg-canvas-warm/60 border border-canvas-deep px-3 py-2 text-[11px] text-ink-muted font-body leading-snug space-y-1">
+                  <div className="rounded-lg bg-canvas-warm/60 border border-canvas-deep px-3 py-2 text-[0.75rem] text-ink-muted font-body leading-snug space-y-1">
                     {headerRows.filter((r) => r.hint).map((r, i) => (
                       <div key={i}><span className="font-mono text-ink-soft">{r.k || 'Header'}</span>:{r.hint}</div>
                     ))}
@@ -578,7 +578,7 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                   <span className={labelCls}>工具</span>
                   {!toolsState.open && (
                     <button onClick={() => loadTools()}
-                      className="flex items-center gap-1 text-[11px] px-2 py-0.5 rounded text-accent hover:bg-accent/10">
+                      className="flex items-center gap-1 text-[0.75rem] px-2 py-0.5 rounded text-accent hover:bg-accent/10">
                       <RefreshCw size={11} />{isEdit ? '查看工具（可单独启用/禁用）' : '查看工具（按当前配置连一次预览）'}
                     </button>
                   )}
@@ -589,25 +589,25 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                   )}
                 </div>
                 {toolsState.loading && <div className={hintCls}>正在连接 server 拉取工具清单…（约几秒)</div>}
-                {toolsState.err && <div className="text-[11px] text-error whitespace-pre-wrap break-all">{toolsState.err}</div>}
+                {toolsState.err && <div className="text-[0.75rem] text-error whitespace-pre-wrap break-all">{toolsState.err}</div>}
                 {toolsState.note && <div className={`${hintCls} whitespace-pre-wrap break-all`}>{toolsState.note}</div>}
                 {toolsState.open && !toolsState.loading && Array.isArray(toolsState.list) && (
                   <div className="max-h-[220px] overflow-y-auto rounded-lg border border-canvas-deep divide-y divide-canvas-deep/60">
-                    {toolsState.list.length === 0 && <div className="px-3 py-2 text-[11px] text-ink-faint">该 server 未暴露工具。</div>}
+                    {toolsState.list.length === 0 && <div className="px-3 py-2 text-[0.75rem] text-ink-faint">该 server 未暴露工具。</div>}
                     {toolsState.list.map((t) => (
                       <div key={t.name} className="flex items-start gap-2 px-3 py-1.5">
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center gap-1 min-w-0">
-                            <span className={`text-[12px] font-mono truncate ${t.enabled === false ? 'text-ink-faint' : 'text-ink'}`}>{t.name}</span>
+                            <span className={`text-[0.8125rem] font-mono truncate ${t.enabled === false ? 'text-ink-faint' : 'text-ink'}`}>{t.name}</span>
                             {toolAnnotationTags(t).map((tag) => (
-                              <span key={tag} className="shrink-0 text-[9.5px] px-1 py-px rounded bg-canvas-deep text-ink-faint font-body">{tag}</span>
+                              <span key={tag} className="shrink-0 text-[0.6875rem] px-1 py-px rounded bg-canvas-deep text-ink-faint font-body">{tag}</span>
                             ))}
                           </div>
-                          {t.description && <div className="text-[10px] text-ink-faint leading-snug line-clamp-2">{t.description}</div>}
+                          {t.description && <div className="text-[0.75rem] text-ink-faint leading-snug line-clamp-2">{t.description}</div>}
                         </div>
                         {isEdit && (
                           <button onClick={() => toggleTool(t.name, !t.enabled)} disabled={toolsBusy === t.name}
-                            className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded transition-colors ${
+                            className={`shrink-0 text-[0.75rem] px-1.5 py-0.5 rounded transition-colors ${
                               t.enabled ? 'text-accent hover:bg-accent/10' : 'text-ink-faint bg-canvas-warm hover:text-ink'
                             } disabled:opacity-40`}>
                             {t.enabled ? '已启用' : '已禁用'}
@@ -621,10 +621,10 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
               </div>
             )}
 
-            {err && <div className="text-[12px] text-error bg-error/10 border border-error/20 rounded px-3 py-2 whitespace-pre-wrap break-all">{err}</div>}
+            {err && <div className="text-[0.8125rem] text-error bg-error/10 border border-error/20 rounded px-3 py-2 whitespace-pre-wrap break-all">{err}</div>}
             {/* 保存已成功但 server 丢弃了非法请求头键:琥珀色警告(非错误),用户修正键名重新保存即可。 */}
             {warn && (
-              <div className="text-[12px] text-amber-700 bg-amber-500/10 border border-amber-500/25 rounded px-3 py-2 whitespace-pre-wrap break-all">
+              <div className="text-[0.8125rem] text-amber-700 bg-amber-500/10 border border-amber-500/25 rounded px-3 py-2 whitespace-pre-wrap break-all">
                 已保存,但:{warn}
               </div>
             )}
@@ -632,9 +632,9 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
         )}
 
         <div className="px-5 py-3 border-t border-canvas-deep flex items-center justify-end gap-2 bg-canvas-warm/40 shrink-0">
-          <button onClick={onClose} className="px-3 py-1.5 text-[12px] text-ink-muted hover:text-ink rounded-md hover:bg-canvas-warm transition-colors">取消</button>
+          <button onClick={onClose} className="px-3 py-1.5 text-[0.8125rem] text-ink-muted hover:text-ink rounded-md hover:bg-canvas-warm transition-colors">取消</button>
           <button onClick={save} disabled={saving}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-[12px] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors disabled:opacity-50">
+            className="flex items-center gap-1.5 px-3 py-1.5 text-[0.8125rem] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors disabled:opacity-50">
             {saving && <RefreshCw size={12} className="animate-spin" />}
             {isEdit ? '保存' : '添加'}
           </button>

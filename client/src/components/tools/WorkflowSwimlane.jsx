@@ -36,14 +36,14 @@ function clip(v, max = 160) {
 function TimelineRuler({ hasTimeline, ticks, fallbackNote, compact = false }) {
   if (!hasTimeline) {
     return (
-      <div className="flex items-center justify-between gap-2 text-[10px] font-body text-ink-faint px-2 py-1 rounded bg-canvas-warm/70 border border-canvas-deep min-w-0">
+      <div className="flex items-center justify-between gap-2 text-[0.75rem] font-body text-ink-faint px-2 py-1 rounded bg-canvas-warm/70 border border-canvas-deep min-w-0">
         <span className="truncate min-w-0">{fallbackNote}</span>
       </div>
     );
   }
   const [startTick, midTick, endTick] = ticks;
   return (
-    <div className={`flex items-center justify-between gap-2 text-[9.5px] font-mono tabular-nums text-ink-faint min-w-0 ${compact ? 'px-0.5' : 'px-1'}`}>
+    <div className={`flex items-center justify-between gap-2 text-[0.6875rem] font-mono tabular-nums text-ink-faint min-w-0 ${compact ? 'px-0.5' : 'px-1'}`}>
       <span className="shrink-0">{startTick?.label ?? '0s'}</span>
       <span className="truncate">{midTick?.label ?? ''}</span>
       <span className="shrink-0">{endTick?.label ?? ''}</span>
@@ -53,7 +53,7 @@ function TimelineRuler({ hasTimeline, ticks, fallbackNote, compact = false }) {
 
 function SwimlaneLegend({ compact = false, variant = 'workflow' }) {
   return (
-    <div className={`flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[9.5px] font-body text-ink-faint min-w-0 ${compact ? 'px-0.5' : 'px-1'}`}>
+    <div className={`flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[0.6875rem] font-body text-ink-faint min-w-0 ${compact ? 'px-0.5' : 'px-1'}`}>
       {variant === 'workflow' && (
         <span className="inline-flex items-center gap-1 shrink-0">
           <span className="inline-block w-2.5 h-1.5 rounded-xs border border-dashed border-ink-faint bg-canvas-deep" />
@@ -101,7 +101,7 @@ export function WorkflowSwimlane({ groups, effStatus, compact = false, onOpenAge
 
   if (model.phases.length === 0) {
     return (
-      <div className={`${pad} text-[10.5px] text-ink-faint font-body`}>
+      <div className={`${pad} text-[0.75rem] text-ink-faint font-body`}>
         暂无可展示的阶段泳道
       </div>
     );
@@ -127,7 +127,7 @@ export function WorkflowSwimlane({ groups, effStatus, compact = false, onOpenAge
           return (
             <div key={phase.key} className="min-w-0 space-y-1">
               {phase.dependsLabel && (
-                <div className="flex items-center gap-1 text-[9.5px] font-body text-ink-faint px-1 min-w-0">
+                <div className="flex items-center gap-1 text-[0.6875rem] font-body text-ink-faint px-1 min-w-0">
                   <ArrowRight size={9} className="shrink-0 text-ink-faint" />
                   <span className="truncate min-w-0">依赖前置阶段 · {phase.dependsLabel}</span>
                 </div>
@@ -136,20 +136,20 @@ export function WorkflowSwimlane({ groups, effStatus, compact = false, onOpenAge
               <div className="border border-canvas-deep rounded-md bg-canvas-warm/40 overflow-hidden min-w-0">
                 <div className="flex items-center justify-between gap-2 px-2 py-1 border-b border-canvas-deep bg-canvas-warm/80 min-w-0">
                   <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="shrink-0 font-mono text-[9.5px] text-ink-faint tabular-nums">
+                    <span className="shrink-0 font-mono text-[0.6875rem] text-ink-faint tabular-nums">
                       {phase.index == null ? '·' : `P${phase.index}`}
                     </span>
-                    <span className="text-[11px] font-body text-ink truncate min-w-0" title={safePhaseTitle}>
+                    <span className="text-[0.75rem] font-body text-ink truncate min-w-0" title={safePhaseTitle}>
                       {clip(phase.title, 80)}
                     </span>
                   </div>
-                  <span className="shrink-0 font-mono text-[9.5px] text-ink-faint tabular-nums">
+                  <span className="shrink-0 font-mono text-[0.6875rem] text-ink-faint tabular-nums">
                     {phase.doneCount}/{phase.totalCount}
                   </span>
                 </div>
 
                 {phase.agents.length === 0 ? (
-                  <div className="px-2 py-1.5 text-[10px] text-ink-faint font-body">
+                  <div className="px-2 py-1.5 text-[0.75rem] text-ink-faint font-body">
                     该阶段尚未派出助手
                   </div>
                 ) : (
@@ -197,15 +197,15 @@ export function WorkflowSwimlane({ groups, effStatus, compact = false, onOpenAge
                             {item.state === 'running' && (
                               <Loader2 size={9} className="shrink-0 text-accent animate-spin" />
                             )}
-                            <span className="flex-1 min-w-0 truncate text-[10.5px] font-body text-ink">
+                            <span className="flex-1 min-w-0 truncate text-[0.75rem] font-body text-ink">
                               {clip(item.label, 80)}
                             </span>
-                            <span className={`shrink-0 text-[9.5px] font-body ${textCls}`}>
+                            <span className={`shrink-0 text-[0.6875rem] font-body ${textCls}`}>
                               {item.statusLabel}
                             </span>
                           </div>
                           {track}
-                          <div className="flex items-center justify-between gap-2 text-[9.5px] font-mono tabular-nums text-ink-faint min-w-0">
+                          <div className="flex items-center justify-between gap-2 text-[0.6875rem] font-mono tabular-nums text-ink-faint min-w-0">
                             <span className="truncate min-w-0">{item.waitLabel || ' '}</span>
                             <span className="shrink-0">{item.durationLabel || '—'}</span>
                           </div>
@@ -216,12 +216,12 @@ export function WorkflowSwimlane({ groups, effStatus, compact = false, onOpenAge
                             {item.state === 'running' && (
                               <Loader2 size={9} className="shrink-0 text-accent animate-spin" />
                             )}
-                            <span className="truncate text-[11px] font-body text-ink min-w-0" title={safeLabel}>
+                            <span className="truncate text-[0.75rem] font-body text-ink min-w-0" title={safeLabel}>
                               {clip(item.label, 80)}
                             </span>
                           </div>
                           <div className="flex-1 min-w-0">{track}</div>
-                          <div className="w-[7.75rem] shrink-0 min-w-0 flex items-center justify-end gap-1.5 text-[10px] font-mono tabular-nums">
+                          <div className="w-[7.75rem] shrink-0 min-w-0 flex items-center justify-end gap-1.5 text-[0.75rem] font-mono tabular-nums">
                             <span className="truncate text-ink-faint min-w-0" title={metaRight}>
                               {item.durationLabel || ''}
                               {item.durationLabel && item.waitLabel ? ' · ' : ''}
@@ -266,7 +266,7 @@ export function WorkflowSwimlane({ groups, effStatus, compact = false, onOpenAge
                       <button
                         type="button"
                         onClick={() => setShowAll((p) => new Set(p).add(phase.key))}
-                        className="w-full px-2 py-1 text-left text-[10px] text-ink-faint hover:text-ink-muted font-body cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-accent"
+                        className="w-full px-2 py-1 text-left text-[0.75rem] text-ink-faint hover:text-ink-muted font-body cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-accent"
                       >
                         显示全部 ({phase.agents.length})
                       </button>
@@ -294,7 +294,7 @@ export function SubagentMonitorTimeline({ subRows, liveAgents = {}, openingKey =
 
   if (model.items.length === 0) {
     return (
-      <div className="text-[10.5px] text-ink-faint font-body py-2 text-center bg-canvas-warm border border-canvas-deep rounded-lg">
+      <div className="text-[0.75rem] text-ink-faint font-body py-2 text-center bg-canvas-warm border border-canvas-deep rounded-lg">
         暂无子代理记录
       </div>
     );
@@ -359,16 +359,16 @@ export function SubagentMonitorTimeline({ subRows, liveAgents = {}, openingKey =
                 ) : (
                   <span className={`shrink-0 w-1.5 h-1.5 rounded-full ${dotCls}`} />
                 )}
-                <span className="flex-1 min-w-0 truncate text-[10.5px] font-mono text-ink">
+                <span className="flex-1 min-w-0 truncate text-[0.75rem] font-mono text-ink">
                   {clip(item.label, 80)}
                 </span>
-                <span className={`shrink-0 text-[9.5px] font-body ${badgeCls}`}>
+                <span className={`shrink-0 text-[0.6875rem] font-body ${badgeCls}`}>
                   {item.statusLabel}
                 </span>
               </div>
 
               {desc && (
-                <div className="text-[10px] text-ink-muted font-body truncate min-w-0 mt-0.5">
+                <div className="text-[0.75rem] text-ink-muted font-body truncate min-w-0 mt-0.5">
                   {desc}
                 </div>
               )}
@@ -381,7 +381,7 @@ export function SubagentMonitorTimeline({ subRows, liveAgents = {}, openingKey =
                     style={{ left: `${item.leftPct}%`, width: `${item.widthPct}%` }}
                   />
                 </div>
-                <span className="shrink-0 text-[9.5px] font-mono tabular-nums text-ink-faint">
+                <span className="shrink-0 text-[0.6875rem] font-mono tabular-nums text-ink-faint">
                   {item.timeLabel}
                 </span>
               </div>

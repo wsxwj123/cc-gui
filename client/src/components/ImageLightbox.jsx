@@ -61,15 +61,15 @@ export function ImageLightbox({ src, name, path, onClose, onPrev, onNext, counte
            portal 到 body、无 transform 祖先，fixed 的落点与原来的 absolute 逐像素相同。 */
         <div className="fixed top-4 left-4 z-10 flex items-center gap-2">
           {counter && (
-            <div className="px-2.5 py-1.5 rounded-lg bg-white/10 text-white text-[12px] font-body">{counter}</div>
+            <div className="px-2.5 py-1.5 rounded-lg bg-white/10 text-white text-[0.8125rem] font-body">{counter}</div>
           )}
           {meta && (
-            <div className="px-2.5 py-1.5 rounded-lg bg-white/10 text-white text-[12px] font-mono" title="图片实际像素">{meta}</div>
+            <div className="px-2.5 py-1.5 rounded-lg bg-white/10 text-white text-[0.8125rem] font-mono" title="图片实际像素">{meta}</div>
           )}
           {onToggleActualSize && (
             <button
               onClick={(e) => { e.stopPropagation(); onToggleActualSize(); }}
-              className={`px-2.5 py-1.5 rounded-lg text-[12px] font-body transition-colors ${actualSize ? 'bg-white/30 text-white' : 'bg-white/10 hover:bg-white/20 text-white'}`}
+              className={`px-2.5 py-1.5 rounded-lg text-[0.8125rem] font-body transition-colors ${actualSize ? 'bg-white/30 text-white' : 'bg-white/10 hover:bg-white/20 text-white'}`}
               title={actualSize ? '恢复自适应缩放' : '按原始像素显示（超出部分可滚动）'}
             >
               {actualSize ? '自适应' : '1:1'}
@@ -83,7 +83,7 @@ export function ImageLightbox({ src, name, path, onClose, onPrev, onNext, counte
             e.stopPropagation();
             fetch('/api/files/open', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }) }).catch(() => {});
           }}
-          className="absolute top-4 right-16 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[12px] font-body transition-colors"
+          className="absolute top-4 right-16 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[0.8125rem] font-body transition-colors"
           title="用默认 App 打开"
         >
           <ExternalLink size={13} /> 用默认 App 打开

@@ -49,6 +49,7 @@ body[data-cgui-ghibli-sky] [data-cgui="sidebar"] {
 /* 绘本 Q 弹卡片按钮（仅作用于快捷面板瓷砖，不误伤「更多」轻按钮） */
 body[data-cgui-ghibli-sky] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed] {
   background: #ffffff;
+  color: #2e251f;
   border: 1.5px solid var(--gh-outline);
   border-radius: 10px;
   box-shadow: 1.5px 1.5px 0 var(--gh-outline);

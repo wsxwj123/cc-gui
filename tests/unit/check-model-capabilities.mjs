@@ -391,10 +391,10 @@ const runIsolated = (home) => JSON.parse(execFileSync(process.execPath, ['-e', C
 // r26-F3 换锚:解算本体抽成 effortCaps.js 的 useEffortFallback(手机端共用),
 // 钉子同步移到钩子源码 + ChatInput 的挂载接线。
 {
-  const ci = readFileSync(new URL('../../client/src/components/ChatInput.jsx', import.meta.url), 'utf8');
+  const sel = readFileSync(new URL('../../client/src/components/SessionSelectors.jsx', import.meta.url), 'utf8');
   const ec = readFileSync(new URL('../../client/src/utils/effortCaps.js', import.meta.url), 'utf8');
-  assert.match(ci, /useEffortFallback\(\{/, 't13: EffortSelector 挂载共用回落钩子(r26-F3 抽取)');
-  assert.match(ci, /memoryKey: effortMemKey/, 't13: per-model 记忆键注入钩子(F6 键形)');
+  assert.match(sel, /useEffortFallback\(\{/, 't13: 复合 ModelSelector 挂载共用回落钩子(r325 模块 10 迁移)');
+  assert.match(sel, /memoryKey: effortMemKey/, 't13: per-model 记忆键注入钩子(F6 键形)');
   assert.match(ec, /if \(!modelChanged && effortAllowed\(caps, effort \|\| ''\)\) return;/,
     't13: 早退放宽 —— 模型没变但当前档已不合法时仍跑回落');
   // r15-3:上一版只堵住三条触发路径里的一条。permKey 变化(切窗格 / draft→真 sid 迁移)
@@ -410,8 +410,8 @@ const runIsolated = (home) => JSON.parse(execFileSync(process.execPath, ['-e', C
     /prev\.permKey !== permKey\) return;/, 't13: 切窗格不再整段早退(否则新窗格的非法档没人拉回)');
   assert.match(ec, /if \(modelChanged && memoryKey\) \{ try \{ remembered = localStorage\.getItem/,
     't13: per-model 记忆只在真换模型时参与(能力表/同步路径只做"拉回合法档")');
-  assert.match(ci, /setEffort: \(id\) => useStore\.getState\(\)\.setEffortFor\(permKey, id\)/,
-    't13: 写入只针对当前 permKey(不动别的会话)');
+  assert.match(sel, /setEffort: \(id\) => useStore\.getState\(\)\.setEffortFor\(effectiveEffortKey, id\)/,
+    't13: 写入只针对当前 effectiveEffortKey(不动别的会话)');
   // 行为侧:升级瞬间的解算结果(xhigh 不在 gpt-5 家族档位里 → 回落最高可用档 high)
   const { effortCapsFor, effortAllowed, resolveEffortOnModelChange } = await import('../../client/src/utils/effortCaps.js');
   const caps = effortCapsFor({ 'gpt-5.2': catalogPrefillEntry('gpt-5.2') }, 'gpt-5.2');
@@ -554,7 +554,9 @@ const runIsolated = (home) => JSON.parse(execFileSync(process.execPath, ['-e', C
   assert.doesNotMatch(ed, /移除声明\(回到全默认\)/, 't17: 旧的误导文案已撤');
 
   const app = readFileSync(new URL('../../client/src/App.jsx', import.meta.url), 'utf8');
-  const mob = app.slice(app.indexOf('function MobileEffortPage'), app.indexOf('function MobileEffortPage') + 2400);
+  const mobStart = app.indexOf('function MobileEffortSection(');
+  assert.ok(mobStart > 0, 't17: MobileEffortSection 存在于 App.jsx（原 MobileEffortPage 已整合至 Provider/模型固定底栏）');
+  const mob = app.slice(mobStart, mobStart + 2600);
   assert.match(mob, /const caps = effortCapsFor\(modelEffortMeta, selModel\);/, 't17: 手机端取当前模型 caps');
   assert.match(mob, /const levels = EFFORT_LEVELS\.filter\(\(e\) => e\.id === '' \|\| effortAllowed\(caps, e\.id\)\);/,
     't17: 手机端按 caps 过滤档位(与桌面 visibleLevels 同口径)');

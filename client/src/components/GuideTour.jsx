@@ -21,9 +21,8 @@ function buildSteps(hasProject) {
   //   五、中央主会话区与输入区（会话头 → 状态胶囊与监控 → 输入框与工具行）
   const steps = [
     // ── ① 贯通顶栏 · 左侧组（从左到右）──────────────────────────
-    ['sidebar-toggle', '贯通顶栏 · 左侧组', '展开 / 收起左侧栏', '切换左侧栏展开态与 44px 全工具轨：无论开合，左上角侧栏开关与新建会话按钮位置永久固定不跳动。'],
-    ['topbar-new-session', '贯通顶栏 · 左侧组', '快速新建会话', '随时在当前聚焦窗格新建草稿会话（快捷键 Cmd/Ctrl+N）；若终端/审查处于扩大主区态会自动还原侧栏。'],
-    ['workspace-picker', '贯通顶栏 · 左侧组', '工作区 / Worktree 切换', '下拉快速切换当前工作区或 Git Worktree，也可直接点底部「+ 浏览新文件夹…」导入本地目录。'],
+    ['sidebar-toggle', '贯通顶栏 · 左侧组', '展开 / 收起左侧栏', '切换左侧栏展开态与 44px 全工具轨：左侧栏与收起轨最顶部均固定保留「+ 新建对话」入口。'],
+    ['workspace-picker', '贯通顶栏 · 左侧组', '工作区 / Worktree 切换', '下拉快速切换当前工作区或 Git Worktree（自动隐藏已折叠目录），也可直接点底部「+ 浏览新文件夹…」导入本地目录。'],
 
     // ── ② 顶栏 · 模型与布局组（从左到右）────────────────────────
     ['provider-selector', '顶栏 · 模型与布局', 'Provider 切换', '切换 API 服务来源：官方 Anthropic 与第三方中转一键切换，对新发的消息生效。\n· 增删改 / 测试 / 隐藏 / 导入在下拉底部「管理 Provider」弹窗。'],
@@ -34,9 +33,10 @@ function buildSteps(hasProject) {
     ['theme-toggle', '顶栏 · 系统组', '主题与皮肤', '明暗模式、内置配色方案、界面字号、对话字体、30 种加载动画、聊天模式、自定义背景，以及 T1/T2 皮肤包的导入与 AI 生成。'],
     ['help', '顶栏 · 系统组', '使用指引 & 快捷键', '随时点击这里从头按分区重看指引；按 Cmd/Ctrl+/ 打开快捷键速查表（支持切会话、切窗格、面板直达）。'],
 
-    // ── ④ 左侧栏 · 快捷面板与「更多」（从上到下）────────────────
-    ['panel-dock', '左侧栏 · 快捷面板', '快捷面板与 44px 全工具轨', '全部 12 个功能面板统一归入左侧栏：展开态置顶按固定数量展示快捷入口（0–12 项自由增减），收起左栏则化为 44px 全工具轨直接列出全部 12 项。\n· 快捷键 Cmd/Ctrl+1..9 保持原始映射不随自定义顺序错位；右面板按面板独立记忆宽，终端/审查支持扩大主区。'],
-    ['quick-panels-more', '左侧栏 · 快捷面板', '更多功能面板与自定义固定', '点击「更多」弹出锚定浮层（不推挤下方工作区树），查看全部 12 个功能面板、状态圆点与平台快捷键，点击图钉可自由固定任意项到快捷面板。'],
+    // ── ④ 左侧栏 · 新建对话与明文直列导航（从上到下）────────────────
+    ['sidebar-new-session', '左侧栏 · 新建对话', '快速新建对话', '随时在当前聚焦窗格新建草稿会话（快捷键 Cmd/Ctrl+N）；展开态位于左栏最顶部通栏，收起态同步保留在 44px 轨顶。'],
+    ['panel-dock', '左侧栏 · 直列快捷导航', '明文直列导航与 44px 全工具轨', '常用工具以左图标+右完整中文名直列展示，收起左栏则化为 44px 全工具轨按同顺序展示全部 14 项。\n· 快捷键 Cmd/Ctrl+1..9 保持原始映射不随自定义顺序错位；右面板终端/审查/产物支持扩大主区。'],
+    ['quick-panels-more', '左侧栏 · 直列快捷导航', '展开其余工具与自定义排序', '点击「展开其余工具」原地呈现双列胶囊网格；点右侧常驻「自定义」可自由固定、拖拽/键盘重排或恢复默认。'],
 
     // ── ⑤ 左侧栏 · 工作区折叠树（从左到右、从上到下）────────────
     ['sidebar-view', '左侧栏 · 工作区树', '分组与排序', '切换会话列表组织方式：按工作区折叠树或全工作区单列表平铺，支持按最近更新或桌面端拖拽手动排序。'],
@@ -61,9 +61,8 @@ function buildSteps(hasProject) {
     ['session-menu', '主会话区 · 会话头', '会话更多菜单（⋮）', '导出 Markdown、Checkpoint 检查点时间线回滚（先预演变更文件再还原）、兼容体检清理与跨会话接收设置。'],
     ['session-monitor', '主会话区 · 状态胶囊', '会话监控与状态条', '点击最左侧「会话监控」原地向上展开当前会话绑定的子代理与后台命令行列表（支持看详情、看日志、单卡停止与终止）。\n· 同排按需显示目标 / 计划 / 待办 / 跨会话 / 排队 / 审批胶囊：待审批与跨会话消息默认展开，点胶囊可一键收起或恢复。', 'cgui:tour-ensure-draft'],
     ['composer', '主会话区 · 输入框', '消息输入框', 'Enter 发送、Shift+Enter 换行；输入 / 打开斜杠命令，输入 @ 引用文件或其他会话；支持拖放图片、PDF 与 Office 文件。\n· 回复生成中发送会自动入队；每条回复底部会显示输入/输出 Token、平均输出速率（tok/s）与费用。', 'cgui:tour-ensure-draft'],
-    ['model-selector', '主会话区 · 输入框', '模型选择', '选择当前会话窗格使用的模型（分屏时各窗格独立记忆）。\n· 支持 1M 上下文开关、搜索、手填自定义模型 ID 与「拉取最新」勾选目录。', 'cgui:tour-ensure-draft'],
+    ['model-selector', '主会话区 · 输入框', '模型与思考强度', '单入口点击后在轻菜单中选择模型、1M 上下文与思考强度（低 / 中 / 高 / 极高 / 极限），按模型能力自动过滤支持档位，分屏时各窗格独立记忆。\n· 支持搜索、手填自定义模型 ID 与「拉取最新」勾选目录。', 'cgui:tour-ensure-draft'],
     ['mode-selector', '主会话区 · 输入框', '权限模式（6 档）', '控制 AI 执行动作前是否询问你（按会话独立记忆）：\n· 逐步确认 / 接受编辑 / 规划 / 自动 / 不打扰 / 放任 6 档完整保留。\n· 「自动」由审核模型逐动作判定；「放任」跳过全部确认卡（仅建议隔离环境）。', 'cgui:tour-ensure-draft'],
-    ['effort-selector', '主会话区 · 输入框', '推理力度', '调节思考强度（低 / 中 / 高 / 极高 / 极限），按当前模型能力自动过滤不支持的档位。', 'cgui:tour-ensure-draft'],
     ['attach', '主会话区 · 输入框', '附件导入', '添加图片、PDF、Office 文档或代码文件到本条消息；图片附件可单击灯箱放大查看。', 'cgui:tour-ensure-draft'],
     ['aside', '主会话区 · 输入框', '旁问（/btw）', '不打断当前主线工作、不写入主会话历史的临时提问浮窗，适合在 AI 运行长任务时顺手查资料。', 'cgui:tour-ensure-draft'],
   );
@@ -209,31 +208,31 @@ export function GuideTour({ open, onClose, hasProject, modal = true }) {
       >
         {step.group && (
           <div className="mb-1">
-            <span className="inline-block px-1.5 py-0.5 rounded bg-accent/10 text-accent text-[10px] font-mono">
+            <span className="inline-block px-1.5 py-0.5 rounded bg-accent/10 text-accent text-[0.75rem] font-mono">
               {step.group}
             </span>
           </div>
         )}
         <div className="flex items-center gap-2 mb-1.5">
-          <span className="text-[13px] font-display font-semibold text-ink flex-1">{step.title}</span>
-          <span className="text-[10px] text-ink-faint font-mono shrink-0">{i + 1}/{steps.length}</span>
+          <span className="text-[0.8125rem] font-display font-semibold text-ink flex-1">{step.title}</span>
+          <span className="text-[0.75rem] text-ink-faint font-mono shrink-0">{i + 1}/{steps.length}</span>
           <button onClick={onClose} className="text-ink-faint hover:text-ink shrink-0" title="关闭指引"><X size={14} /></button>
         </div>
-        <div className="text-[12px] text-ink-muted font-body leading-relaxed mb-3 whitespace-pre-line">{step.desc}</div>
+        <div className="text-[0.8125rem] text-ink-muted font-body leading-relaxed mb-3 whitespace-pre-line">{step.desc}</div>
         <div className="flex items-center gap-2">
-          <button onClick={onClose} className="text-[11px] text-ink-faint hover:text-ink mr-auto">跳过</button>
+          <button onClick={onClose} className="text-[0.75rem] text-ink-faint hover:text-ink mr-auto">跳过</button>
           {i > 0 && (
             <button onClick={() => {
                 let prev = i - 1;
                 while (prev > 0 && !findEl(steps[prev].sel) && !steps[prev].enter) prev--;
                 setI(prev);
               }}
-              className="px-2 py-1 text-[11px] rounded border border-canvas-deep text-ink-soft hover:bg-canvas-deep flex items-center gap-1">
+              className="px-2 py-1 text-[0.75rem] rounded border border-canvas-deep text-ink-soft hover:bg-canvas-deep flex items-center gap-1">
               <ArrowLeft size={11} />上一步
             </button>
           )}
           <button onClick={() => (last ? onClose() : setI(i + 1))}
-            className="px-2.5 py-1 text-[11px] rounded bg-accent text-on-accent hover:bg-accent/90 flex items-center gap-1">
+            className="px-2.5 py-1 text-[0.75rem] rounded bg-accent text-on-accent hover:bg-accent/90 flex items-center gap-1">
             {last ? '完成' : <>下一步<ArrowRight size={11} /></>}
           </button>
         </div>

@@ -104,14 +104,19 @@ check('1. 15 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及
   assert.equal(formatPanelShortcut('memory', true), '');
   assert.equal(formatPanelShortcut('automations', true), '');
   assert.equal(formatPanelShortcut('artifacts', true), '');
-  assert.equal(PANEL_META.market.shortLabel, '插件');
+  assert.equal(PANEL_META.market.shortLabel, '市场');
+  assert.equal(PANEL_META.market.navLabel, '扩展市场');
   assert.equal(PANEL_META.automations.shortLabel, '自动化');
   assert.equal(PANEL_META.automations.label, '定时自动化与收件箱');
-  assert.equal(PANEL_META.artifacts.shortLabel, '制品');
-  assert.equal(PANEL_META.artifacts.label, '会话制品（Artifacts）');
+  assert.equal(PANEL_META.artifacts.shortLabel, '产物');
+  assert.equal(PANEL_META.artifacts.navLabel, '会话产物');
+  assert.equal(PANEL_META.artifacts.label, '会话产物（Artifacts）');
   assert.equal(PANEL_META.settings.shortLabel, '设置');
   assert.equal(PANEL_META.term.label, '内置终端');
   assert.equal(PANEL_META.term.shortLabel, '终端');
+  for (const id of TOOL_PANEL_IDS) {
+    assert.ok(PANEL_META[id]?.navLabel && typeof PANEL_META[id].navLabel === 'string', `${id} 须配置完整 navLabel`);
+  }
 });
 
 check('2. 扩大主区与窄窗浮动/折叠严格互斥，且仅 term/changes/artifacts 允许扩大', () => {

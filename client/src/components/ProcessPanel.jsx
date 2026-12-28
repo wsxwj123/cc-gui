@@ -65,7 +65,7 @@ export function ProcessPanel({ embedded = false }) {
     <div className={embedded ? 'space-y-5' : 'px-4 py-4 space-y-5 overflow-y-auto h-full'}>
       {/* Session processes */}
       <div>
-        <h3 className="text-[10px] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
+        <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
           <Activity size={11} />
           会话进程
         </h3>
@@ -85,14 +85,14 @@ export function ProcessPanel({ embedded = false }) {
                   <span className="text-xs font-mono text-ink-soft">
                     PID {proc.pid || '?'}
                   </span>
-                  <span className={`text-[10px] px-1.5 py-0.5 rounded ${proc.alive ? 'bg-success/15 text-success' : 'bg-canvas-deep text-ink-faint'}`}>
+                  <span className={`text-[0.75rem] px-1.5 py-0.5 rounded ${proc.alive ? 'bg-success/15 text-success' : 'bg-canvas-deep text-ink-faint'}`}>
                     {proc.alive ? '运行中' : '已结束'}
                   </span>
                   {proc.alive && proc.pid && (
                     <button
                       onClick={() => killProcess(proc.pid)}
                       disabled={killing === proc.pid}
-                      className="ml-auto flex items-center gap-1 text-[10px] px-2 py-0.5 rounded cg-tone-err cg-tone-hover border disabled:opacity-50"
+                      className="ml-auto flex items-center gap-1 text-[0.75rem] px-2 py-0.5 rounded cg-tone-err cg-tone-hover border disabled:opacity-50"
                       title={`SIGTERM PID ${proc.pid}`}
                     >
                       {killing === proc.pid ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}
@@ -101,17 +101,17 @@ export function ProcessPanel({ embedded = false }) {
                   )}
                 </div>
                 {proc.promptPreview && (
-                  <div className="text-[12px] text-ink mb-1.5 font-body leading-snug bg-canvas border border-canvas-deep rounded px-2 py-1 truncate">
+                  <div className="text-[0.8125rem] text-ink mb-1.5 font-body leading-snug bg-canvas border border-canvas-deep rounded px-2 py-1 truncate">
                     💬 {proc.promptPreview}
                   </div>
                 )}
                 {proc.cwd && (
-                  <div className="flex items-center gap-1.5 text-[11px] text-ink-faint font-mono mb-1">
+                  <div className="flex items-center gap-1.5 text-[0.75rem] text-ink-faint font-mono mb-1">
                     <MapPin size={10} />
                     <span className="truncate">{proc.cwd}</span>
                   </div>
                 )}
-                <div className="flex flex-wrap gap-2 text-[10px] text-ink-faint font-mono mt-1.5">
+                <div className="flex flex-wrap gap-2 text-[0.75rem] text-ink-faint font-mono mt-1.5">
                   {proc.model && <span className="bg-canvas-warm px-1.5 py-0.5 rounded">{proc.model}</span>}
                   {proc.permissionMode && proc.permissionMode !== 'default' && (
                     <span className="bg-warning/15 text-warning px-1.5 py-0.5 rounded">{proc.permissionMode}</span>
@@ -128,7 +128,7 @@ export function ProcessPanel({ embedded = false }) {
                   )}
                 </div>
                 {proc.sessionId && (
-                  <div className="text-[10px] text-ink-ghost font-mono mt-1 truncate">
+                  <div className="text-[0.75rem] text-ink-ghost font-mono mt-1 truncate">
                     {proc.sessionId}
                   </div>
                 )}
@@ -141,7 +141,7 @@ export function ProcessPanel({ embedded = false }) {
       {/* Claude processes from ps */}
       {claudeProcs.length > 0 && (
         <div>
-          <h3 className="text-[10px] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
+          <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
             <Cpu size={11} />
             Claude 进程
           </h3>
@@ -151,11 +151,11 @@ export function ProcessPanel({ embedded = false }) {
                 <div className="flex items-center gap-2">
                   <Zap size={11} className="text-warning/60" />
                   <span className="text-xs font-mono text-ink-soft">PID {proc.pid}</span>
-                  <span className="text-[10px] text-ink-faint font-mono">
+                  <span className="text-[0.75rem] text-ink-faint font-mono">
                     CPU {proc.cpu}% · MEM {proc.mem}% · {proc.elapsed}
                   </span>
                 </div>
-                <div className="text-[10px] text-ink-ghost font-mono mt-1 truncate pl-[19px]">
+                <div className="text-[0.75rem] text-ink-ghost font-mono mt-1 truncate pl-[19px]">
                   {proc.command}
                 </div>
               </div>

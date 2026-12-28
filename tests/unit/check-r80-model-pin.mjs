@@ -115,13 +115,13 @@ check('T2b 首页输入框模型选择器指向待发草稿键 HOME_DRAFT_KEY,�
   assert.match(chatInput, /<ModelSelector[^>]*permKey=\{permKey\}/,
     '会话输入框 ModelSelector 未绑窗格 permKey');
 });
-check('T2f 力度选择器随输入框迁回后,Home 那颗不绑会话键(Home 力度写全局,不许改成一次性 pin)', () => {
-  // 版式调整:顶栏不再放力度/权限;Home 输入框并排渲染 PermissionModeSelector + EffortSelector(drop="up"),
-  // 后者不传 permKey → setEffortFor(null, e) 写全局默认,与原顶栏 headerPermKey=null 时同一落盘行为。
-  assert.match(app, /<PermissionModeSelector\s*\/>\s*<EffortSelector\s+drop="up"\s*\/>/,
-    'Home 输入框应有不绑 permKey 的力度选择器(Home 设的力度写全局默认,不退化成一次性 pin)');
-  assert.ok(!/<EffortSelector[^>]*permKey=\{headerPermKey\}/.test(app),
-    '顶栏的力度选择器已移除,不得再出现绑定 headerPermKey 的旧挂法');
+check('T2f 复合模型与思考强度入口在 Home 传 effortPermKey={null}(Home 力度写全局,不许改成一次性 pin)', () => {
+  // r325 模块 10: 思考强度合并入复合 ModelSelector；Home 传 permKey={HOME_DRAFT_KEY} effortPermKey={null}，
+  // 维持 Home 设的力度写全局默认、模型走 HOME_DRAFT_KEY 的语义。
+  assert.match(app, /<ModelSelector[^>]*permKey=\{HOME_DRAFT_KEY\}[^>]*effortPermKey=\{null\}[^>]*drop="up"[^>]*variant="composer"[^>]*\/>/,
+    'Home 输入框复合 ModelSelector 应显式传 permKey={HOME_DRAFT_KEY} effortPermKey={null}');
+  assert.ok(!/<EffortSelector\b/.test(app),
+    '独立的 EffortSelector 已合并入复合 ModelSelector，不得再单独渲染');
 });
 check('T2c HOME_DRAFT_KEY 由键构造单一来源 steerQueue.js 导出', () => {
   assert.match(steer, /export const HOME_DRAFT_KEY\s*=/,

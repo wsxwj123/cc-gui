@@ -160,7 +160,7 @@ export function DiffViewer({ diff, maxHeight = 'max-h-72', annotations = null, o
   }, [hasNotes, noteList, rows]);
 
   if (rows.length === 0) {
-    return <div className="text-[11px] text-ink-faint font-body px-3 py-2">没有可显示的 diff</div>;
+    return <div className="text-[0.75rem] text-ink-faint font-body px-3 py-2">没有可显示的 diff</div>;
   }
 
   const cancelAnnotation = () => {
@@ -242,7 +242,7 @@ export function DiffViewer({ diff, maxHeight = 'max-h-72', annotations = null, o
         )}
       </div>
       {canSelect && (
-        <div className="px-2.5 py-0.5 text-[10px] text-ink-faint font-body border-b border-canvas-deep/60 bg-canvas-warm/40 truncate">
+        <div className="px-2.5 py-0.5 text-[0.75rem] text-ink-faint font-body border-b border-canvas-deep/60 bg-canvas-warm/40 truncate">
           点击或 Shift / 拖拽框选代码行添加批注
         </div>
       )}
@@ -317,11 +317,11 @@ export function DiffViewer({ diff, maxHeight = 'max-h-72', annotations = null, o
                     <div className="flex items-start justify-between gap-2 rounded-md border border-canvas-deep bg-canvas px-2 py-1.5">
                       <div className="min-w-0 flex-1 space-y-0.5">
                         {ann.lineLabel && (
-                          <span className="inline-block text-[10px] font-mono px-1.5 py-px rounded bg-accent-subtle text-accent">
+                          <span className="inline-block text-[0.75rem] font-mono px-1.5 py-px rounded bg-accent-subtle text-accent">
                             {ann.lineLabel}
                           </span>
                         )}
-                        <div className="text-[11px] text-ink font-body whitespace-pre-wrap break-words leading-snug">
+                        <div className="text-[0.75rem] text-ink font-body whitespace-pre-wrap break-words leading-snug">
                           {ann.comment}
                         </div>
                       </div>
@@ -347,7 +347,7 @@ export function DiffViewer({ diff, maxHeight = 'max-h-72', annotations = null, o
                     onClick={(e) => e.stopPropagation()}
                   >
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-accent-subtle text-accent shrink-0">
+                      <span className="text-[0.75rem] font-mono px-1.5 py-0.5 rounded bg-accent-subtle text-accent shrink-0">
                         {selectionSnapshot.lineLabel}
                       </span>
                       <input
@@ -357,7 +357,7 @@ export function DiffViewer({ diff, maxHeight = 'max-h-72', annotations = null, o
                         value={draft}
                         onChange={(e) => setDraft(e.target.value)}
                         placeholder="输入批注内容（Enter 保存，Esc 取消）"
-                        className="flex-1 min-w-[140px] px-2 py-1 text-[11px] font-body bg-canvas border border-canvas-deep rounded text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent"
+                        className="flex-1 min-w-[140px] px-2 py-1 text-[0.75rem] font-body bg-canvas border border-canvas-deep rounded text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent"
                         onKeyDown={(e) => {
                           if (isImeReactKeydown(e)) return;
                           if (e.key === 'Enter') {
@@ -375,7 +375,7 @@ export function DiffViewer({ diff, maxHeight = 'max-h-72', annotations = null, o
                         type="button"
                         onClick={saveAnnotation}
                         disabled={!draft.trim()}
-                        className="px-2 py-1 rounded text-[11px] font-body bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 transition-colors shrink-0 whitespace-nowrap"
+                        className="px-2 py-1 rounded text-[0.75rem] font-body bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 transition-colors shrink-0 whitespace-nowrap"
                       >
                         保存
                       </button>
@@ -384,7 +384,7 @@ export function DiffViewer({ diff, maxHeight = 'max-h-72', annotations = null, o
                         onClick={cancelAnnotation}
                         aria-label="取消批注"
                         title="取消"
-                        className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded text-[11px] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0 whitespace-nowrap"
+                        className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded text-[0.75rem] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0 whitespace-nowrap"
                       >
                         <X size={11} />
                         取消

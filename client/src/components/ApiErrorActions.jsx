@@ -24,7 +24,7 @@ export default function ApiErrorActions({
       {hintList.length > 0 && (
         <div className="px-4 pb-2 -mt-1">
           {hintList.map((h) => (
-            <div key={h} className="text-[12px] text-ink-muted font-body leading-relaxed border-l-2 border-canvas-deep pl-2 mb-1">
+            <div key={h} className="text-[0.8125rem] text-ink-muted font-body leading-relaxed border-l-2 border-canvas-deep pl-2 mb-1">
               {h}
             </div>
           ))}
@@ -37,7 +37,7 @@ export default function ApiErrorActions({
         <div className="px-4 pb-2 -mt-1">
           <button
             onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-provider'))}
-            className="px-3 py-1.5 rounded-lg border border-canvas-deep bg-canvas-warm text-[12px] text-accent font-body hover:border-accent/40 transition-colors">
+            className="px-3 py-1.5 rounded-lg border border-canvas-deep bg-canvas-warm text-[0.8125rem] text-accent font-body hover:border-accent/40 transition-colors">
             检查 Provider 设置
           </button>
         </div>
@@ -46,18 +46,18 @@ export default function ApiErrorActions({
           (三态反馈全显式,统计数字持久于 localStorage,刷新后仍可唤出)。 */}
       {action === 'repair-official' && sessionId && (
         <div className="px-4 pb-2 -mt-1">
-          <div className="text-[12px] text-ink-muted font-body mb-1.5">
+          <div className="text-[0.8125rem] text-ink-muted font-body mb-1.5">
             {repairReport
               ? `检测到历史含官方不接受的空内容块(空text ${repairReport.emptyText || 0} 处/空thinking ${repairReport.emptyThinking || 0} 处)`
               : '检测到历史可能含官方不接受的空内容块'}
           </div>
           {/* r151r:清理只删空段落;不空的第三方思考段落不带官方签名,清理后仍可能被拒 → 固定给出路。 */}
-          <div className="text-[12px] text-ink-muted font-body mb-1.5 leading-relaxed">
+          <div className="text-[0.8125rem] text-ink-muted font-body mb-1.5 leading-relaxed">
             清理只删除空段落。清理后仍被拒：切回原来的 provider,在此会话执行 /compact 后再切回;或新开会话。
           </div>
           <button
             onClick={() => onOpenRepair({ sessionId, projectHash })}
-            className="px-3 py-1.5 rounded-lg border border-canvas-deep bg-canvas-warm text-[12px] text-accent font-body hover:border-accent/40 transition-colors">
+            className="px-3 py-1.5 rounded-lg border border-canvas-deep bg-canvas-warm text-[0.8125rem] text-accent font-body hover:border-accent/40 transition-colors">
             体检与清理(自动备份原文件)…
           </button>
         </div>
@@ -67,7 +67,7 @@ export default function ApiErrorActions({
           不加 mobileChrome 门控:手机同样需要这两个动作,且不依赖顶栏弹层。 */}
       {action === 'content-risk' && (
         <div className="px-4 pb-2 -mt-1">
-          <div className="text-[12px] text-ink-muted font-body mb-1.5 leading-relaxed">
+          <div className="text-[0.8125rem] text-ink-muted font-body mb-1.5 leading-relaxed">
             该请求被服务商的内容审核拒绝，不是本机或 CLI 的故障。触发内容通常是最近一条工具输出或消息正文。
             该内容仍在会话上下文中，不移除则之后每一轮请求都会被同样拒绝。
             {riskRewound
@@ -76,12 +76,12 @@ export default function ApiErrorActions({
           <div className="flex flex-wrap gap-2">
             <button
               onClick={onContentRiskRewind}
-              className="px-3 py-1.5 rounded-lg border border-canvas-deep bg-canvas-warm text-[12px] text-accent font-body hover:border-accent/40 transition-colors">
+              className="px-3 py-1.5 rounded-lg border border-canvas-deep bg-canvas-warm text-[0.8125rem] text-accent font-body hover:border-accent/40 transition-colors">
               {contentRiskAnchor ? '回退到上一条工具输出之前并重发' : '回退到上一条消息之前并重新编辑'}
             </button>
             <button
               onClick={onNewSessionWithLastUser}
-              className="px-3 py-1.5 rounded-lg border border-canvas-deep bg-canvas-warm text-[12px] text-ink-muted font-body hover:border-accent/40 transition-colors">
+              className="px-3 py-1.5 rounded-lg border border-canvas-deep bg-canvas-warm text-[0.8125rem] text-ink-muted font-body hover:border-accent/40 transition-colors">
               新开会话(带上最后一条消息)
             </button>
           </div>

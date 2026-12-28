@@ -417,8 +417,8 @@ export default function OnboardingWizard() {
               <Sparkles size={15} />
             </div>
             <div className="min-w-0">
-              <h2 className="text-[14px] font-medium text-ink font-body truncate">欢迎使用 CC-GUI</h2>
-              <p className="text-[11px] text-ink-muted font-body truncate">
+              <h2 className="text-[0.875rem] font-medium text-ink font-body truncate">欢迎使用 CC-GUI</h2>
+              <p className="text-[0.75rem] text-ink-muted font-body truncate">
                 两步完成开箱配置，无需翻墙即可开始对话
               </p>
             </div>
@@ -441,27 +441,27 @@ export default function OnboardingWizard() {
             type="button"
             data-testid="onboarding-step-tab-1"
             onClick={() => setStep(1)}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-body transition-colors ${
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[0.8125rem] font-body transition-colors ${
               step === 1 ? 'bg-accent/12 text-accent font-medium' : 'text-ink-muted hover:text-ink'
             }`}
           >
-            <span className={`w-4 h-4 rounded-full text-[10px] inline-flex items-center justify-center ${
+            <span className={`w-4 h-4 rounded-full text-[0.75rem] inline-flex items-center justify-center ${
               cliReady ? 'bg-success/20 text-success' : step === 1 ? 'bg-accent text-on-accent' : 'bg-canvas-deep text-ink-muted'
             }`}>
               {cliReady ? <Check size={10} /> : '1'}
             </span>
             <span>环境与 CLI</span>
           </button>
-          <span className="text-ink-faint text-[11px]">/</span>
+          <span className="text-ink-faint text-[0.75rem]">/</span>
           <button
             type="button"
             data-testid="onboarding-step-tab-2"
             onClick={() => setStep(2)}
-            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-body transition-colors ${
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[0.8125rem] font-body transition-colors ${
               step === 2 ? 'bg-accent/12 text-accent font-medium' : 'text-ink-muted hover:text-ink'
             }`}
           >
-            <span className={`w-4 h-4 rounded-full text-[10px] inline-flex items-center justify-center ${
+            <span className={`w-4 h-4 rounded-full text-[0.75rem] inline-flex items-center justify-center ${
               onboardingStatus?.providerConfigured ? 'bg-success/20 text-success' : step === 2 ? 'bg-accent text-on-accent' : 'bg-canvas-deep text-ink-muted'
             }`}>
               {onboardingStatus?.providerConfigured ? <Check size={10} /> : '2'}
@@ -469,7 +469,7 @@ export default function OnboardingWizard() {
             <span>模型平台与密钥</span>
           </button>
           {isInstalling && (
-            <span className="ml-auto text-[10.5px] text-accent font-body truncate">
+            <span className="ml-auto text-[0.75rem] text-accent font-body truncate">
               后台下载中（关闭窗口不中断）
             </span>
           )}
@@ -481,11 +481,11 @@ export default function OnboardingWizard() {
             <>
               {/* 内置工具链就绪摘要 */}
               <div className="rounded-lg border border-canvas-deep bg-canvas-warm/40 px-3 py-2.5 space-y-1.5">
-                <div className="flex items-center gap-1.5 text-[12px] font-medium text-ink font-body">
+                <div className="flex items-center gap-1.5 text-[0.8125rem] font-medium text-ink font-body">
                   <ShieldCheck size={14} className="text-success shrink-0" />
                   <span>基础运行环境已就绪</span>
                 </div>
-                <div className="flex items-center gap-2 flex-wrap text-[11px] text-ink-muted font-body">
+                <div className="flex items-center gap-2 flex-wrap text-[0.75rem] text-ink-muted font-body">
                   <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-canvas border border-canvas-deep">
                     <Check size={10} className="text-success" />
                     Node.js {envSnap?.node?.version || ''}
@@ -509,7 +509,7 @@ export default function OnboardingWizard() {
               {onboardingStatus?.overrideDead && (
                 <div
                   data-testid="onboarding-override-dead-banner"
-                  className="rounded-lg border cg-tone-warn p-3 text-[11.5px] font-body space-y-2"
+                  className="rounded-lg border cg-tone-warn p-3 text-[0.75rem] font-body space-y-2"
                 >
                   <div className="flex items-start gap-1.5">
                     <AlertTriangle size={14} className="shrink-0 mt-0.5" />
@@ -542,7 +542,7 @@ export default function OnboardingWizard() {
               {onboardingStatus?.overridePaused && !onboardingStatus?.overrideDead && (
                 <div
                   data-testid="onboarding-override-paused-banner"
-                  className="rounded-lg border border-canvas-deep bg-canvas-warm p-3 text-[11.5px] text-ink-muted font-body space-y-2"
+                  className="rounded-lg border border-canvas-deep bg-canvas-warm p-3 text-[0.75rem] text-ink-muted font-body space-y-2"
                 >
                   <div className="break-all">
                     已暂停手动指定：<code className="font-mono text-ink">{onboardingStatus.overridePath}</code>
@@ -573,7 +573,7 @@ export default function OnboardingWizard() {
               {cliReady && (
                 <div
                   data-testid="onboarding-cli-ready-card"
-                  className="rounded-lg border cg-tone-ok px-3.5 py-2.5 text-[12px] font-body space-y-1"
+                  className="rounded-lg border cg-tone-ok px-3.5 py-2.5 text-[0.8125rem] font-body space-y-1"
                 >
                   <div className="flex items-center gap-1.5 font-medium">
                     <CheckCircle2 size={15} className="shrink-0" />
@@ -584,7 +584,7 @@ export default function OnboardingWizard() {
                     </span>
                   </div>
                   {onboardingStatus?.activeCli?.path && (
-                    <div className="text-[11px] font-mono opacity-85 break-all">
+                    <div className="text-[0.75rem] font-mono opacity-85 break-all">
                       {onboardingStatus.activeCli.path}
                     </div>
                   )}
@@ -602,7 +602,7 @@ export default function OnboardingWizard() {
                   type="button"
                   data-testid="onboarding-mode-thirdparty"
                   onClick={() => setProviderMode('thirdparty')}
-                  className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-[12px] font-body transition-colors ${
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-[0.8125rem] font-body transition-colors ${
                     providerMode === 'thirdparty'
                       ? 'border-accent bg-accent/10 text-ink font-medium'
                       : 'border-canvas-deep bg-canvas-warm/50 text-ink-muted hover:text-ink'
@@ -617,7 +617,7 @@ export default function OnboardingWizard() {
                   disabled={!cliReady}
                   title={!cliReady ? '请先完成步骤 1 安装 Claude Code CLI' : undefined}
                   onClick={() => { if (cliReady) setProviderMode('official'); }}
-                  className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-[12px] font-body transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                  className={`flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border text-[0.8125rem] font-body transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                     providerMode === 'official'
                       ? 'border-accent bg-accent/10 text-ink font-medium'
                       : 'border-canvas-deep bg-canvas-warm/50 text-ink-muted hover:text-ink'
@@ -631,7 +631,7 @@ export default function OnboardingWizard() {
               {!cliReady && providerMode !== 'official' && (
                 <div
                   data-testid="onboarding-official-cli-required"
-                  className="rounded-md border cg-tone-warn px-3 py-2 text-[11.5px] font-body flex items-center justify-between gap-2 flex-wrap"
+                  className="rounded-md border cg-tone-warn px-3 py-2 text-[0.75rem] font-body flex items-center justify-between gap-2 flex-wrap"
                 >
                   <span className="inline-flex items-center gap-1.5">
                     <AlertTriangle size={13} className="shrink-0" />
@@ -641,7 +641,7 @@ export default function OnboardingWizard() {
                     type="button"
                     data-testid="onboarding-back-to-step1-btn"
                     onClick={() => setStep(1)}
-                    className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[11px] font-medium hover:bg-accent-hover shrink-0"
+                    className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent-hover shrink-0"
                   >
                     返回步骤 1 安装 CLI
                   </button>
@@ -653,17 +653,17 @@ export default function OnboardingWizard() {
                   data-testid="onboarding-official-panel"
                   className="rounded-lg border border-canvas-deep bg-canvas-warm/50 p-4 space-y-3"
                 >
-                  <div className="text-[13px] font-medium text-ink font-body">
+                  <div className="text-[0.8125rem] font-medium text-ink font-body">
                     使用 Anthropic Claude 订阅 / 官方账号登录
                   </div>
-                  <p className="text-[12px] text-ink-muted font-body leading-relaxed">
+                  <p className="text-[0.8125rem] text-ink-muted font-body leading-relaxed">
                     点击下方按钮将在独立隔离的系统终端中启动 <code className="font-mono">claude auth login</code>（已自动清理第三方 API 环境变量）。官方登录需要可访问 claude.ai 的网络环境。
                   </p>
 
                   {!cliReady ? (
                     <div
                       data-testid="onboarding-official-cli-required"
-                      className="rounded-md border cg-tone-warn p-3 text-[12px] font-body space-y-2"
+                      className="rounded-md border cg-tone-warn p-3 text-[0.8125rem] font-body space-y-2"
                     >
                       <div className="flex items-start gap-1.5">
                         <AlertTriangle size={14} className="shrink-0 mt-0.5" />
@@ -673,13 +673,13 @@ export default function OnboardingWizard() {
                         type="button"
                         data-testid="onboarding-back-to-step1-btn"
                         onClick={() => setStep(1)}
-                        className="px-3 py-1 rounded-md bg-accent text-on-accent text-[11.5px] font-medium hover:bg-accent-hover"
+                        className="px-3 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent-hover"
                       >
                         返回步骤 1 安装 CLI
                       </button>
                     </div>
                   ) : !localInstallAllowed ? (
-                    <div className="rounded-md border border-canvas-deep bg-canvas p-3 text-[12px] text-ink-muted font-body">
+                    <div className="rounded-md border border-canvas-deep bg-canvas p-3 text-[0.8125rem] text-ink-muted font-body">
                       官方账号登录仅限电脑端本地执行，请在电脑桌面端完成登录。
                     </div>
                   ) : (
@@ -690,7 +690,7 @@ export default function OnboardingWizard() {
                           data-testid="onboarding-launch-official-login-btn"
                           disabled={loginLaunching}
                           onClick={handleLaunchOfficialLogin}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-accent text-on-accent text-[12px] font-medium hover:bg-accent-hover disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-accent text-on-accent text-[0.8125rem] font-medium hover:bg-accent-hover disabled:opacity-50"
                         >
                           <LogIn size={13} />
                           <span>{loginLaunching ? '正在打开终端…' : '在终端启动官方账号登录'}</span>
@@ -699,19 +699,19 @@ export default function OnboardingWizard() {
                           type="button"
                           data-testid="onboarding-refresh-official-btn"
                           onClick={handleRefreshOfficialAuth}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-canvas-deep bg-canvas text-[12px] text-ink cg-hover"
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-canvas-deep bg-canvas text-[0.8125rem] text-ink cg-hover"
                         >
                           <RefreshCw size={12} />
                           <span>已完成登录，刷新状态</span>
                         </button>
                       </div>
                       {loginMsg && (
-                        <div className="rounded-md border cg-tone-info px-2.5 py-1.5 text-[11.5px] font-body">
+                        <div className="rounded-md border cg-tone-info px-2.5 py-1.5 text-[0.75rem] font-body">
                           {loginMsg}
                         </div>
                       )}
                       {loginErr && (
-                        <div className="rounded-md border cg-tone-err px-2.5 py-1.5 text-[11.5px] font-body">
+                        <div className="rounded-md border cg-tone-err px-2.5 py-1.5 text-[0.75rem] font-body">
                           {loginErr}
                         </div>
                       )}
@@ -723,12 +723,12 @@ export default function OnboardingWizard() {
                   {/* 精选国内常用平台卡片 */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11.5px] font-medium text-ink font-body">国内常用平台（直连免 VPN）</span>
+                      <span className="text-[0.75rem] font-medium text-ink font-body">国内常用平台（直连免 VPN）</span>
                       <button
                         type="button"
                         data-testid="onboarding-more-presets-toggle"
                         onClick={() => setShowAllPresets((v) => !v)}
-                        className="text-[11px] text-accent hover:underline font-body"
+                        className="text-[0.75rem] text-accent hover:underline font-body"
                       >
                         {showAllPresets ? '收起全部平台' : '更多内置平台…'}
                       </button>
@@ -754,8 +754,8 @@ export default function OnboardingWizard() {
                               onClick={() => selectPreset(g.primary.id)}
                               className="w-full text-left"
                             >
-                              <div className="text-[12px] font-medium text-ink font-body truncate">{g.title}</div>
-                              <div className="text-[10px] text-ink-muted font-body truncate mt-0.5">{g.desc}</div>
+                              <div className="text-[0.8125rem] font-medium text-ink font-body truncate">{g.title}</div>
+                              <div className="text-[0.75rem] text-ink-muted font-body truncate mt-0.5">{g.desc}</div>
                             </button>
                             {g.anthropic && g.openai && (
                               <div className="mt-1.5 flex items-center gap-1">
@@ -763,7 +763,7 @@ export default function OnboardingWizard() {
                                   type="button"
                                   data-testid={`onboarding-proto-${g.key}-anthropic`}
                                   onClick={() => selectPreset(g.anthropic.id)}
-                                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-body border ${
+                                  className={`px-1.5 py-0.5 rounded text-[0.6875rem] font-body border ${
                                     isSelected && currentProto === 'anthropic'
                                       ? 'border-accent bg-accent text-on-accent'
                                       : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
@@ -775,7 +775,7 @@ export default function OnboardingWizard() {
                                   type="button"
                                   data-testid={`onboarding-proto-${g.key}-openai`}
                                   onClick={() => selectPreset(g.openai.id)}
-                                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-body border ${
+                                  className={`px-1.5 py-0.5 rounded text-[0.6875rem] font-body border ${
                                     isSelected && currentProto === 'openai'
                                       ? 'border-accent bg-accent text-on-accent'
                                       : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
@@ -802,7 +802,7 @@ export default function OnboardingWizard() {
                           value={presetQuery}
                           onChange={(e) => setPresetQuery(e.target.value)}
                           placeholder="搜索全部内置平台（如 Coding Plan / Ollama / OpenRouter）…"
-                          className="w-full rounded-md border border-canvas-deep bg-canvas pl-8 pr-3 py-1.5 text-[12px] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent"
+                          className="w-full rounded-md border border-canvas-deep bg-canvas pl-8 pr-3 py-1.5 text-[0.8125rem] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent"
                         />
                       </div>
                       <div className="max-h-36 overflow-y-auto divide-y divide-canvas-deep/50 rounded-md border border-canvas-deep bg-canvas">
@@ -814,16 +814,16 @@ export default function OnboardingWizard() {
                               selectPreset(p.id);
                               setShowAllPresets(false);
                             }}
-                            className={`w-full px-2.5 py-1.5 text-left flex items-center justify-between gap-2 text-[11.5px] font-body cg-hover ${
+                            className={`w-full px-2.5 py-1.5 text-left flex items-center justify-between gap-2 text-[0.75rem] font-body cg-hover ${
                               selectedPresetId === p.id ? 'bg-accent/10 text-accent font-medium' : 'text-ink'
                             }`}
                           >
                             <span className="truncate">{p.name}</span>
-                            <span className="text-[10px] text-ink-faint font-mono shrink-0">{p.type}</span>
+                            <span className="text-[0.75rem] text-ink-faint font-mono shrink-0">{p.type}</span>
                           </button>
                         ))}
                         {filteredPresets.length === 0 && (
-                          <div className="px-3 py-2 text-[11px] text-ink-faint font-body">没有匹配的内置平台</div>
+                          <div className="px-3 py-2 text-[0.75rem] text-ink-faint font-body">没有匹配的内置平台</div>
                         )}
                       </div>
                     </div>
@@ -833,8 +833,8 @@ export default function OnboardingWizard() {
                   <div className="rounded-lg border border-canvas-deep bg-canvas-warm/50 p-3.5 space-y-3">
                     <div className="flex items-start justify-between gap-2 flex-wrap">
                       <div className="min-w-0">
-                        <div className="text-[12.5px] font-medium text-ink font-body">{activePreset.name}</div>
-                        <div className="text-[10.5px] font-mono text-ink-faint break-all mt-0.5">{activePreset.baseURL}</div>
+                        <div className="text-[0.8125rem] font-medium text-ink font-body">{activePreset.name}</div>
+                        <div className="text-[0.75rem] font-mono text-ink-faint break-all mt-0.5">{activePreset.baseURL}</div>
                       </div>
                       {activeGroup?.anthropic && activeGroup?.openai && (
                         <button
@@ -842,19 +842,19 @@ export default function OnboardingWizard() {
                           onClick={() => selectPreset(
                             selectedPresetId === activeGroup.anthropic.id ? activeGroup.openai.id : activeGroup.anthropic.id,
                           )}
-                          className="px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-[10.5px] text-ink-muted hover:text-ink font-body shrink-0"
+                          className="px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-[0.75rem] text-ink-muted hover:text-ink font-body shrink-0"
                         >
                           切换到 {selectedPresetId === activeGroup.anthropic.id ? 'OpenAI' : 'Anthropic'} 协议
                         </button>
                       )}
                     </div>
                     {activePreset.note && (
-                      <p className="text-[11px] text-ink-muted font-body leading-snug">{activePreset.note}</p>
+                      <p className="text-[0.75rem] text-ink-muted font-body leading-snug">{activePreset.note}</p>
                     )}
 
                     {/* API Key 输入框（Enter 提交走 isImeReactKeydown 守卫） */}
                     <div className="space-y-1">
-                      <label className="block text-[11.5px] font-medium text-ink font-body" htmlFor="onboarding-api-key">
+                      <label className="block text-[0.75rem] font-medium text-ink font-body" htmlFor="onboarding-api-key">
                         API Key {isLocalFree ? '（本地免密，可留空）' : ''}
                       </label>
                       <div className="relative flex items-center">
@@ -873,7 +873,7 @@ export default function OnboardingWizard() {
                           }}
                           placeholder={isLocalFree ? '本地服务无需 API Key' : '粘贴你的 API Key…'}
                           autoComplete="off"
-                          className="w-full rounded-md border border-canvas-deep bg-canvas pl-3 pr-9 py-1.5 text-[12px] font-mono text-ink placeholder-ink-faint focus:outline-none focus:border-accent"
+                          className="w-full rounded-md border border-canvas-deep bg-canvas pl-3 pr-9 py-1.5 text-[0.8125rem] font-mono text-ink placeholder-ink-faint focus:outline-none focus:border-accent"
                         />
                         <button
                           type="button"
@@ -888,7 +888,7 @@ export default function OnboardingWizard() {
 
                     {/* 模型名称（可选手填或选择拉取结果） */}
                     <div className="space-y-1">
-                      <label className="block text-[11.5px] font-medium text-ink font-body" htmlFor="onboarding-model-input">
+                      <label className="block text-[0.75rem] font-medium text-ink font-body" htmlFor="onboarding-model-input">
                         默认模型（可选，测试连接后自动拉取）
                       </label>
                       <input
@@ -905,7 +905,7 @@ export default function OnboardingWizard() {
                           }
                         }}
                         placeholder="留空自动使用首个拉取到的模型，或手填模型 ID…"
-                        className="w-full rounded-md border border-canvas-deep bg-canvas px-3 py-1.5 text-[12px] font-mono text-ink placeholder-ink-faint focus:outline-none focus:border-accent"
+                        className="w-full rounded-md border border-canvas-deep bg-canvas px-3 py-1.5 text-[0.8125rem] font-mono text-ink placeholder-ink-faint focus:outline-none focus:border-accent"
                       />
                       {fetchedModels.length > 0 && (
                         <div className="flex items-center gap-1 flex-wrap pt-0.5">
@@ -914,7 +914,7 @@ export default function OnboardingWizard() {
                               key={m}
                               type="button"
                               onClick={() => setCustomModel(m)}
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                              className={`px-1.5 py-0.5 rounded text-[0.75rem] font-mono border ${
                                 customModel === m
                                   ? 'border-accent bg-accent/15 text-accent'
                                   : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
@@ -931,7 +931,7 @@ export default function OnboardingWizard() {
                     {testResult && (
                       <div
                         data-testid="onboarding-test-result"
-                        className={`rounded-md border px-2.5 py-2 text-[11.5px] font-body space-y-1.5 ${
+                        className={`rounded-md border px-2.5 py-2 text-[0.75rem] font-body space-y-1.5 ${
                           testResult.ok ? 'cg-tone-ok' : 'cg-tone-warn'
                         }`}
                       >
@@ -945,7 +945,7 @@ export default function OnboardingWizard() {
                             data-testid="onboarding-force-save-btn"
                             disabled={saving}
                             onClick={handleSaveProvider}
-                            className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[11.5px] font-medium hover:bg-accent-hover disabled:opacity-50"
+                            className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent-hover disabled:opacity-50"
                           >
                             {saving ? '保存中…' : '仍保存此配置'}
                           </button>
@@ -956,7 +956,7 @@ export default function OnboardingWizard() {
                     {saveError && (
                       <div
                         data-testid="onboarding-save-error"
-                        className="rounded-md border cg-tone-err px-2.5 py-2 text-[11.5px] font-body break-words"
+                        className="rounded-md border cg-tone-err px-2.5 py-2 text-[0.75rem] font-body break-words"
                       >
                         {saveError}
                       </div>
@@ -968,7 +968,7 @@ export default function OnboardingWizard() {
                         data-testid="onboarding-test-btn"
                         disabled={testing || saving}
                         onClick={handleTestConnection}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-canvas-deep bg-canvas text-[12px] text-ink cg-hover disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-canvas-deep bg-canvas text-[0.8125rem] text-ink cg-hover disabled:opacity-50"
                       >
                         <RefreshCw size={12} className={testing ? 'animate-spin' : ''} />
                         <span>{testing ? '测试中…' : '测试连接并获取模型'}</span>
@@ -978,7 +978,7 @@ export default function OnboardingWizard() {
                         data-testid="onboarding-save-provider-btn"
                         disabled={saving || testing || (!apiKey.trim() && !isLocalFree)}
                         onClick={handleSaveProvider}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-accent text-on-accent text-[12px] font-medium hover:bg-accent-hover disabled:opacity-50"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-accent text-on-accent text-[0.8125rem] font-medium hover:bg-accent-hover disabled:opacity-50"
                       >
                         <span>{saving ? '保存中…' : createdProvider ? '重试激活并开始对话' : '保存并开始对话'}</span>
                       </button>
@@ -998,7 +998,7 @@ export default function OnboardingWizard() {
                 type="button"
                 data-testid="onboarding-prev-step-btn"
                 onClick={() => setStep(1)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-canvas-deep bg-canvas text-[12px] text-ink cg-hover"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-canvas-deep bg-canvas text-[0.8125rem] text-ink cg-hover"
               >
                 <ArrowLeft size={12} />
                 <span>上一步</span>
@@ -1008,7 +1008,7 @@ export default function OnboardingWizard() {
               type="button"
               data-testid="onboarding-dismiss-btn"
               onClick={() => (isInstalling ? closeWizardSessionOnly() : void dismissWizard('dismiss'))}
-              className="px-2.5 py-1.5 rounded-md text-[12px] text-ink-muted hover:text-ink font-body"
+              className="px-2.5 py-1.5 rounded-md text-[0.8125rem] text-ink-muted hover:text-ink font-body"
             >
               {isInstalling ? '后台下载并关闭' : '稍后配置'}
             </button>
@@ -1018,7 +1018,7 @@ export default function OnboardingWizard() {
               type="button"
               data-testid="onboarding-next-step-btn"
               onClick={() => setStep(2)}
-              className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-md bg-accent text-on-accent text-[12px] font-medium hover:bg-accent-hover"
+              className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-md bg-accent text-on-accent text-[0.8125rem] font-medium hover:bg-accent-hover"
             >
               <span>{cliReady ? '下一步：配置模型平台' : '先跳过，去配置模型平台'}</span>
               <ArrowRight size={13} />

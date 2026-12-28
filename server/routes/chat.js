@@ -1057,13 +1057,32 @@ export function getActiveChatProcesses() {
       usable: slotUsable(slot),
       turnEpoch: slot.turnEpoch | 0,
       liveTasks: slot.liveTasks instanceof Map ? slot.liveTasks.size : 0,
-      ...(slot.liveTasks instanceof Map
+      ...(slot.exitCode === null && !slot.pumpEnded && slot.liveTasks instanceof Map
         ? (() => {
             const subs = [];
+            const bgs = [];
             for (const [taskId, t] of slot.liveTasks.entries()) {
-              if (t && t.kind === 'subagent') subs.push({ taskId, toolUseId: t.toolUseId || null });
+              if (!t) continue;
+              if (t.kind === 'subagent') {
+                subs.push({
+                  taskId,
+                  toolUseId: t.toolUseId || null,
+                  ...(t.description ? { description: t.description } : {}),
+                  ...(t.subagentType ? { subagentType: t.subagentType } : {}),
+                });
+              } else if (t.kind === 'shell' && typeof t.toolUseId === 'string' && t.toolUseId) {
+                bgs.push({
+                  toolUseId: t.toolUseId,
+                  taskId,
+                  outputPath: t.outputPath || null,
+                  description: t.description || '',
+                });
+              }
             }
-            return subs.length ? { liveSubagents: subs } : {};
+            return {
+              ...(subs.length ? { liveSubagents: subs } : {}),
+              ...(bgs.length ? { liveBgTasks: bgs } : {}),
+            };
           })()
         : {}),
       // r198:fgTasks / xsTurn / movedTasks,只在有值时出现(见 liveTurnSnapshot)
@@ -5673,6 +5692,9 @@ async function handleChatPostInner(req, res, contCtx) {
               kind,
               epoch: slot.turnEpoch | 0,
               createdAt: Date.now(),
+              ...(typeof m.description === 'string' && m.description ? { description: m.description } : {}),
+              ...(typeof m.output_file === 'string' && m.output_file ? { outputPath: m.output_file } : {}),
+              ...(typeof m.subagent_type === 'string' && m.subagent_type ? { subagentType: m.subagent_type } : {}),
               ...(kind === 'workflow' ? { wfRunId: null } : {}),
             });
           }

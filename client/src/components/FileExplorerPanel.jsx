@@ -540,7 +540,7 @@ export function FileExplorerPanel() {
 
   if (!rootPath) {
     return (
-      <div className="px-4 py-8 text-center text-[12px] text-ink-faint font-body">
+      <div className="px-4 py-8 text-center text-[0.8125rem] text-ink-faint font-body">
         请先选择一个会话或工作区
       </div>
     );
@@ -557,7 +557,7 @@ export function FileExplorerPanel() {
         className={`overflow-y-auto px-1 py-2 ${preview ? 'shrink-0 border-b border-canvas-deep' : 'flex-1 min-h-0'}`}
         onContextMenu={(e) => e.preventDefault()}>
         <div className="flex items-center justify-between px-3 mb-2">
-          <span className="text-[10px] text-ink-faint font-mono truncate" title={rootPath}>
+          <span className="text-[0.75rem] text-ink-faint font-mono truncate" title={rootPath}>
             {rootPath.split(/[/\\]+/).slice(-2).join('/')}
           </span>
           <div className="flex items-center gap-0.5">
@@ -588,32 +588,32 @@ export function FileExplorerPanel() {
         </div>
         {selMode && (
           <div className="mx-2 mb-1 px-2 py-1.5 rounded-lg bg-accent/10 border border-accent/20 flex items-center gap-2">
-            <span className="text-[11px] font-body text-ink flex-1">已选 {selected.size} 项(点击条目勾选)</span>
+            <span className="text-[0.75rem] font-body text-ink flex-1">已选 {selected.size} 项(点击条目勾选)</span>
             <button onClick={batchDelete} disabled={!selected.size || batchBusy}
-              className="text-[11px] px-2 py-0.5 rounded bg-red-600 text-white disabled:opacity-40 hover:bg-red-700">{batchBusy ? '删除中…' : '删除所选'}</button>
-            <button onClick={exitSelMode} className="text-[11px] text-ink-muted hover:text-ink">取消</button>
+              className="text-[0.75rem] px-2 py-0.5 rounded bg-red-600 text-white disabled:opacity-40 hover:bg-red-700">{batchBusy ? '删除中…' : '删除所选'}</button>
+            <button onClick={exitSelMode} className="text-[0.75rem] text-ink-muted hover:text-ink">取消</button>
           </div>
         )}
         {/* 待删除横条:每项独立 10s 倒计时,点撤销恢复;进入删除中则禁用撤销 */}
         {pendingItems.map(([p, info]) => (
           <div key={p} className="mx-2 mb-1 px-2 py-1.5 rounded-lg bg-red-500/10 border border-red-500/20 flex items-center gap-2">
             <Trash2 size={11} className="text-red-600 shrink-0" />
-            <span className="text-[11px] font-mono text-ink truncate flex-1" title={p}>{info.name}</span>
+            <span className="text-[0.75rem] font-mono text-ink truncate flex-1" title={p}>{info.name}</span>
             {info.deleting ? (
-              <span className="text-[10px] text-red-600 font-body shrink-0">删除中…</span>
+              <span className="text-[0.75rem] text-red-600 font-body shrink-0">删除中…</span>
             ) : (
               <>
-                <span className="text-[10px] text-ink-faint font-mono shrink-0">
+                <span className="text-[0.75rem] text-ink-faint font-mono shrink-0">
                   {Math.max(0, Math.ceil((info.deadline - nowTick) / 1000))}s
                 </span>
                 <button onClick={() => undoPendingDelete(p)}
-                  className="text-[11px] text-accent hover:underline shrink-0 font-body">撤销</button>
+                  className="text-[0.75rem] text-accent hover:underline shrink-0 font-body">撤销</button>
               </>
             )}
           </div>
         ))}
         {rootGone ? (
-          <div className="px-4 py-8 text-center text-[12px] text-ink-faint font-body">
+          <div className="px-4 py-8 text-center text-[0.8125rem] text-ink-faint font-body">
             工作区文件夹已删除。可在侧栏工作区列表移除该条目。
           </div>
         ) : (
@@ -653,11 +653,11 @@ export function FileExplorerPanel() {
             style={{ left: ctxMenu.x, top: ctxMenu.y }}
             onMouseDown={(e) => e.stopPropagation()}>
             <button onClick={() => addPathToContext(ctxMenu.entry.path)}
-              className="w-full text-left px-3 py-1.5 text-[12px] font-body text-ink hover:bg-accent/10 flex items-center gap-2">
+              className="w-full text-left px-3 py-1.5 text-[0.8125rem] font-body text-ink hover:bg-accent/10 flex items-center gap-2">
               <AtSign size={12} className="text-accent shrink-0" />添加到上下文
             </button>
             <button onClick={() => { openWithDefaultApp(ctxMenu.entry.path); setCtxMenu(null); }}
-              className="w-full text-left px-3 py-1.5 text-[12px] font-body text-ink hover:bg-accent/10 flex items-center gap-2">
+              className="w-full text-left px-3 py-1.5 text-[0.8125rem] font-body text-ink hover:bg-accent/10 flex items-center gap-2">
               <ExternalLink size={12} className="text-ink-faint shrink-0" />用默认 App 打开
             </button>
             {ctxMenu.entry.isRoot ? (
@@ -670,12 +670,12 @@ export function FileExplorerPanel() {
                     { danger: true, confirmText: '删除整个文件夹' });
                   if (ok) deletePath(entry);
                 }}
-                className="w-full text-left px-3 py-1.5 text-[12px] font-body text-red-600 hover:bg-red-500/10 flex items-center gap-2">
+                className="w-full text-left px-3 py-1.5 text-[0.8125rem] font-body text-red-600 hover:bg-red-500/10 flex items-center gap-2">
                 <Trash2 size={12} className="shrink-0" />删除工作区文件夹…
               </button>
             ) : (
               <button onClick={() => deletePath(ctxMenu.entry)}
-                className="w-full text-left px-3 py-1.5 text-[12px] font-body text-red-600 hover:bg-red-500/10 flex items-center gap-2">
+                className="w-full text-left px-3 py-1.5 text-[0.8125rem] font-body text-red-600 hover:bg-red-500/10 flex items-center gap-2">
                 <Trash2 size={12} className="shrink-0" />删除(10 秒内可撤销)
               </button>
             )}
@@ -720,7 +720,7 @@ function TreeNode({ path, name, depth, isDir, isRoot, parentPath, expanded, dirs
         // 同手势随后的 contextmenu 落在遮罩上被压掉。(曾归因"macOS WKWebView 对 select-none
         // 不派发 contextmenu",已被同版最小复现推翻——真因是自家手势时序 bug,f2f7a8b 已修。)
         onMouseDown={(e) => { if (e.button === 2 && onCtx) onCtx(e, { path, name, isDir, isRoot: !!isRoot, parentPath }); }}
-        className={`group flex items-center gap-1 px-2 py-0.5 rounded cursor-pointer text-[12px] font-body select-none ${
+        className={`group flex items-center gap-1 px-2 py-0.5 rounded cursor-pointer text-[0.8125rem] font-body select-none ${
           isChecked ? 'bg-accent/20 text-ink' : isSelected ? 'bg-accent/15 text-accent' : 'hover:bg-canvas-warm text-ink'
         }`}
         style={{ paddingLeft: `${0.5 + depth * 0.9}rem` }}
@@ -756,12 +756,12 @@ function TreeNode({ path, name, depth, isDir, isRoot, parentPath, expanded, dirs
       {isDir && isOpen && dir && (
         <>
           {dir.loading && (
-            <div className="text-[10px] text-ink-faint px-3 py-1" style={{ paddingLeft: `${1.5 + depth * 0.9}rem` }}>
+            <div className="text-[0.75rem] text-ink-faint px-3 py-1" style={{ paddingLeft: `${1.5 + depth * 0.9}rem` }}>
               加载中…
             </div>
           )}
           {dir.error && (
-            <div className="text-[10px] text-red-600 px-3 py-1 flex items-center gap-1" style={{ paddingLeft: `${1.5 + depth * 0.9}rem` }}>
+            <div className="text-[0.75rem] text-red-600 px-3 py-1 flex items-center gap-1" style={{ paddingLeft: `${1.5 + depth * 0.9}rem` }}>
               <AlertCircle size={10} />{dir.error}
             </div>
           )}
@@ -921,14 +921,14 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
   ) : null;
   if (preview.loading) {
     return (
-      <div className="relative flex-1 flex items-center justify-center text-[11px] text-ink-faint">
+      <div className="relative flex-1 flex items-center justify-center text-[0.75rem] text-ink-faint">
         <RefreshCw size={12} className="animate-spin mr-1.5" /> 读取中…{closeBtn}
       </div>
     );
   }
   if (preview.error) {
     return (
-      <div className="relative flex-1 flex items-center justify-center text-[11px] text-red-600 gap-1.5">
+      <div className="relative flex-1 flex items-center justify-center text-[0.75rem] text-red-600 gap-1.5">
         <AlertCircle size={12} />{preview.error}{closeBtn}
       </div>
     );
@@ -948,10 +948,10 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
       {/* flex-wrap:面板拖窄时按钮整行下折,不再溢出右缘被裁(宽面板单行无变化)。 */}
       <div className="px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm/60 flex flex-wrap items-center gap-x-2 gap-y-1 shrink-0">
         <HeaderIcon size={11} className="text-ink-faint shrink-0" />
-        <span className="text-[11px] font-mono text-ink truncate flex-1 min-w-0" title={preview.path}>
+        <span className="text-[0.75rem] font-mono text-ink truncate flex-1 min-w-0" title={preview.path}>
           {preview.name}{dirty ? ' ·' : ''}
         </span>
-        <span className="text-[10px] text-ink-faint font-mono shrink-0">
+        <span className="text-[0.75rem] text-ink-faint font-mono shrink-0">
           {fmtSize(preview.size || 0)}{preview.truncated ? ' · 已截断' : ''}
         </span>
         {editing ? (
@@ -963,12 +963,12 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
               className="p-1 rounded text-ink-faint hover:text-ink hover:bg-canvas-deep disabled:opacity-30 disabled:hover:bg-transparent shrink-0"
               title="重做"><Redo2 size={12} /></button>
             <button onClick={save} disabled={!dirty || saving} aria-label="保存到磁盘"
-              className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded text-accent hover:bg-accent/10 disabled:opacity-40 disabled:hover:bg-transparent shrink-0"
+              className="flex items-center gap-1 text-[0.75rem] px-1.5 py-0.5 rounded text-accent hover:bg-accent/10 disabled:opacity-40 disabled:hover:bg-transparent shrink-0"
               title="保存到磁盘">
               {saving ? <RefreshCw size={10} className="animate-spin" /> : <Save size={10} />}<span className="max-md:hidden">保存</span>
             </button>
             <button onClick={() => { setEditing(false); setHist({ stack: [savedValue], ptr: 0 }); }} aria-label="取消编辑"
-              className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-deep shrink-0"
+              className="flex items-center gap-1 text-[0.75rem] px-1.5 py-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-deep shrink-0"
               title="取消编辑"><X size={10} /><span className="max-md:hidden">取消</span></button>
           </>
         ) : (
@@ -978,7 +978,7 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
                 四个文字按钮固定横排不换行,375px 下「删除」溢出屏幕右缘被裁。桌面空间充裕保留文字。 */}
             {onAddToContext && (
               <button onClick={() => onAddToContext(preview.path)} aria-label="在输入框 @ 引用此文件"
-                className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded text-accent hover:bg-accent/10 transition-colors shrink-0"
+                className="flex items-center gap-1 text-[0.75rem] px-1.5 py-0.5 rounded text-accent hover:bg-accent/10 transition-colors shrink-0"
                 title="在输入框 @ 引用此文件"><AtSign size={10} /><span className="max-md:hidden">添加到上下文</span></button>
             )}
             {/* r11-⑦:复制 —— 文本复制全文(截断态取完整文件),图片复制位图;
@@ -986,19 +986,19 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
             {copyKind && (
               <button onClick={doCopy}
                 aria-label={copyKind === 'image' ? '复制图片' : '复制全文'}
-                className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-deep transition-colors shrink-0"
+                className="flex items-center gap-1 text-[0.75rem] px-1.5 py-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-deep transition-colors shrink-0"
                 title={copyKind === 'image' ? '把图片位图复制到剪贴板' : '复制文件全文到剪贴板（截断预览也复制完整文件）'}>
                 <ClipboardCopy size={10} /><span className="max-md:hidden">{copyKind === 'image' ? '复制图片' : '复制全文'}</span>
               </button>
             )}
             {editable && (
               <button onClick={() => setEditing(true)} aria-label="编辑此文件"
-                className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-deep transition-colors shrink-0"
+                className="flex items-center gap-1 text-[0.75rem] px-1.5 py-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-deep transition-colors shrink-0"
                 title="编辑此文件"><Pencil size={10} /><span className="max-md:hidden">编辑</span></button>
             )}
             <button
               onClick={() => openWithDefaultApp(preview.path)} aria-label="用默认App打开"
-              className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-deep transition-colors shrink-0"
+              className="flex items-center gap-1 text-[0.75rem] px-1.5 py-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-deep transition-colors shrink-0"
               title="用默认App打开"
             >
               <ExternalLink size={10} /><span className="max-md:hidden">用默认App打开</span>
@@ -1026,12 +1026,12 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
         )}
       </div>
       {saveErr && (
-        <div className="px-3 py-1 text-[10px] text-red-600 bg-red-500/5 border-b border-canvas-deep flex items-center gap-1 shrink-0">
+        <div className="px-3 py-1 text-[0.75rem] text-red-600 bg-red-500/5 border-b border-canvas-deep flex items-center gap-1 shrink-0">
           <AlertCircle size={10} />保存失败：{saveErr}
         </div>
       )}
       {copyNotice && (
-        <div className={`px-3 py-1 text-[10px] border-b border-canvas-deep flex items-center gap-1 shrink-0 animate-fade-in ${
+        <div className={`px-3 py-1 text-[0.75rem] border-b border-canvas-deep flex items-center gap-1 shrink-0 animate-fade-in ${
           copyNotice.kind === 'ok' ? 'text-emerald-600 bg-emerald-500/5' : 'text-red-600 bg-red-500/5'
         }`}>
           {copyNotice.kind === 'ok' ? <Check size={10} /> : <AlertCircle size={10} />}{copyNotice.text}
@@ -1049,7 +1049,7 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
               else if (mod && (ev.key === 'y' || (ev.shiftKey && ev.key === 'z'))) { ev.preventDefault(); redo(); }
             }}
             spellCheck={false}
-            className="w-full h-full min-h-[200px] px-3 py-2 text-[11px] font-mono leading-5 text-ink bg-canvas resize-none focus:outline-none"
+            className="w-full h-full min-h-[200px] px-3 py-2 text-[0.75rem] font-mono leading-5 text-ink bg-canvas resize-none focus:outline-none"
           />
         ) : isImage ? (
           <div className="p-3 flex items-center justify-center">
@@ -1062,7 +1062,7 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
         ) : isOfficeMedia ? (
           <Suspense
             fallback={(
-              <div className="flex-1 flex items-center justify-center gap-2 p-6 text-[12px] text-ink-soft font-body">
+              <div className="flex-1 flex items-center justify-center gap-2 p-6 text-[0.8125rem] text-ink-soft font-body">
                 <Loader2 size={14} className="animate-spin" />
                 <span>正在加载预览模块…</span>
               </div>
@@ -1083,7 +1083,7 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
             className="w-full h-full min-h-[400px] border-0 bg-white"
           />
         ) : preview.binary ? (
-          <div className="px-3 py-4 text-[11px] text-ink-faint">
+          <div className="px-3 py-4 text-[0.75rem] text-ink-faint">
             二进制文件 · 不渲染预览（点上方「用默认App打开」查看）
           </div>
         ) : isMarkdown ? (
@@ -1114,7 +1114,7 @@ function PreviewBody({ preview, sessionId = null, projectHash = null, onAddToCon
             // keeps the two columns line-for-line identical.
             const lines = (preview.content || '').split(/\r?\n/);
             return (
-              <div className="flex text-[11px] font-mono leading-5 min-w-0">
+              <div className="flex text-[0.75rem] font-mono leading-5 min-w-0">
                 {/* Line-number gutter — fixed on the left while the code column
                     scrolls horizontally (VS Code behaviour). */}
                 <pre className="px-2 py-2 text-right text-ink-ghost select-none border-r border-canvas-deep bg-canvas-warm/40 shrink-0">

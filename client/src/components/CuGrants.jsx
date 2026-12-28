@@ -235,7 +235,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   };
 
   const rowError = (scope) => (rowErr && rowErr.scope === scope
-    ? <div data-testid="cu-grant-error" className="text-[10.5px] text-error font-body leading-snug mt-0.5">{rowErr.message}</div>
+    ? <div data-testid="cu-grant-error" className="text-[0.75rem] text-error font-body leading-snug mt-0.5">{rowErr.message}</div>
     : null);
 
   const rows = [...(grants?.apps || [])].sort(byBundleId);
@@ -443,49 +443,49 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
   return (
     <div data-testid="cu-grants" className="mt-2 pt-2 border-t border-canvas-deep">
       <div className="flex items-center justify-between gap-1.5">
-        <div data-testid="cu-grants-title" className="text-[11.5px] text-ink font-body font-medium">{TITLE}</div>
+        <div data-testid="cu-grants-title" className="text-[0.75rem] text-ink font-body font-medium">{TITLE}</div>
         <div className="flex items-center gap-1.5 shrink-0">
           <button type="button" data-testid="cu-quick-setup-btn" aria-expanded={quickOpen} onClick={toggleQuickSetup}
             disabled={busy || !grants}
-            className="px-2 py-1 rounded-md text-[10px] bg-accent/10 text-accent hover:bg-accent/20 border border-accent/30 font-body font-medium transition-colors disabled:opacity-50">
+            className="px-2 py-1 rounded-md text-[0.75rem] bg-accent/10 text-accent hover:bg-accent/20 border border-accent/30 font-body font-medium transition-colors disabled:opacity-50">
             {QUICK_SETUP_BTN}
           </button>
           <button type="button" data-testid="cu-grant-add" aria-expanded={open} onClick={toggleAdd} disabled={busy}
-            className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50">
+            className="px-2 py-1 rounded-md text-[0.75rem] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50">
             {ADD}
           </button>
         </div>
       </div>
-      <div data-testid="cu-grants-desc" className="text-[10.5px] text-ink-faint font-body leading-snug mt-0.5">{W.desc}</div>
+      <div data-testid="cu-grants-desc" className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5">{W.desc}</div>
 
       {quickOpen && (
         <div data-testid="cu-quick-setup-panel" className="mt-2 p-2.5 rounded-lg bg-canvas border border-canvas-deep space-y-1.5">
-          <div className="text-[11px] text-ink font-body font-medium">勾选需要的常用权限，一次确认即可生效</div>
-          <label className="flex items-start gap-2 text-[10.5px] text-ink font-body cursor-pointer">
+          <div className="text-[0.75rem] text-ink font-body font-medium">勾选需要的常用权限，一次确认即可生效</div>
+          <label className="flex items-start gap-2 text-[0.75rem] text-ink font-body cursor-pointer">
             <input type="checkbox" data-testid="cu-quick-opt-allApps" checked={quickOpts.allApps}
               onChange={(e) => setQuickOpts((prev) => ({ ...prev, allApps: e.target.checked }))}
               className="mt-0.5 shrink-0 accent-accent" />
             <span>{ALL_APPS_LABEL}（终端、CC-GUI、系统设置与密码管理器仍受禁止名单硬保护）</span>
           </label>
-          <label className="flex items-start gap-2 text-[10.5px] text-ink font-body cursor-pointer">
+          <label className="flex items-start gap-2 text-[0.75rem] text-ink font-body cursor-pointer">
             <input type="checkbox" data-testid="cu-quick-opt-screenScope" checked={quickOpts.screenScope}
               onChange={(e) => setQuickOpts((prev) => ({ ...prev, screenScope: e.target.checked }))}
               className="mt-0.5 shrink-0 accent-accent" />
             <span>{SCOPE_TITLE}</span>
           </label>
-          <label className="flex items-start gap-2 text-[10.5px] text-ink font-body cursor-pointer">
+          <label className="flex items-start gap-2 text-[0.75rem] text-ink font-body cursor-pointer">
             <input type="checkbox" data-testid="cu-quick-opt-foreground" checked={quickOpts.foreground}
               onChange={(e) => setQuickOpts((prev) => ({ ...prev, foreground: e.target.checked }))}
               className="mt-0.5 shrink-0 accent-accent" />
             <span>{FG_LABEL}（{FG_MINUTES} 分钟自动关闭）</span>
           </label>
-          <label className="flex items-start gap-2 text-[10.5px] text-ink font-body cursor-pointer">
+          <label className="flex items-start gap-2 text-[0.75rem] text-ink font-body cursor-pointer">
             <input type="checkbox" data-testid="cu-quick-opt-clipboard" checked={quickOpts.clipboard}
               onChange={(e) => setQuickOpts((prev) => ({ ...prev, clipboard: e.target.checked }))}
               className="mt-0.5 shrink-0 accent-accent" />
             <span>{CLIP_LABEL}</span>
           </label>
-          <label className={`flex items-start gap-2 text-[10.5px] text-ink font-body ${disableBrowserOn ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
+          <label className={`flex items-start gap-2 text-[0.75rem] text-ink font-body ${disableBrowserOn ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
             <input type="checkbox" data-testid="cu-quick-opt-browserProfile"
               checked={disableBrowserOn ? false : quickOpts.browserProfile}
               disabled={disableBrowserOn}
@@ -496,11 +496,11 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
           <div className="flex items-center gap-2 pt-1">
             <button type="button" data-testid="cu-quick-setup-apply" onClick={applyQuickSetup}
               disabled={busy || quickSelectedCount === 0}
-              className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[10.5px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50">
+              className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50">
               {QUICK_SETUP_APPLY}
             </button>
             <button type="button" onClick={() => setQuickOpen(false)} disabled={busy}
-              className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas-deep/40 font-body transition-colors disabled:opacity-50">
+              className="px-2 py-1 rounded-md text-[0.75rem] text-ink-muted hover:bg-canvas-deep/40 font-body transition-colors disabled:opacity-50">
               取消
             </button>
           </div>
@@ -508,7 +508,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
         </div>
       )}
 
-      {grantErr && <div data-testid="cu-grants-error" className="text-[10.5px] text-error font-body leading-snug mt-1.5">{grantErr}</div>}
+      {grantErr && <div data-testid="cu-grants-error" className="text-[0.75rem] text-error font-body leading-snug mt-1.5">{grantErr}</div>}
 
       {/* 顶部整体开关:允许全部普通桌面应用、前台操控(限时,按 expiresAt 实算还剩 N 分钟)、剪贴板、浏览器 */}
       <div className="mt-2">
@@ -518,8 +518,8 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
             <span className={knobCls(allAppsOn)} />
           </button>
           <div className="min-w-0">
-            <div data-testid="cu-all-apps-title" className="text-[11px] text-ink font-body font-medium">{ALL_APPS_LABEL}</div>
-            <div className="text-[10px] text-ink-faint font-body leading-snug">{ALL_APPS_HINT}</div>
+            <div data-testid="cu-all-apps-title" className="text-[0.75rem] text-ink font-body font-medium">{ALL_APPS_LABEL}</div>
+            <div className="text-[0.75rem] text-ink-faint font-body leading-snug">{ALL_APPS_HINT}</div>
           </div>
         </div>
         {rowError('allApps')}
@@ -532,8 +532,8 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
             <span className={knobCls(fgOn)} />
           </button>
           <div className="min-w-0">
-            <div data-testid="cu-foreground-title" className="text-[11px] text-ink font-body font-medium">{fgLabel}</div>
-            <div className="text-[10px] text-ink-faint font-body leading-snug">{FG_HINT}</div>
+            <div data-testid="cu-foreground-title" className="text-[0.75rem] text-ink font-body font-medium">{fgLabel}</div>
+            <div className="text-[0.75rem] text-ink-faint font-body leading-snug">{FG_HINT}</div>
           </div>
         </div>
         {rowError('foreground')}
@@ -546,7 +546,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
             <span className={knobCls(clipboardOn)} />
           </button>
           <div className="min-w-0">
-            <div data-testid="cu-clipboard-title" className="text-[11px] text-ink font-body font-medium">{CLIP_LABEL}</div>
+            <div data-testid="cu-clipboard-title" className="text-[0.75rem] text-ink font-body font-medium">{CLIP_LABEL}</div>
           </div>
         </div>
         {rowError('clipboard')}
@@ -559,8 +559,8 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
             <span className={knobCls(browserOn)} />
           </button>
           <div className="min-w-0">
-            <div data-testid="cu-browser-profile-title" className="text-[11px] text-ink font-body font-medium">{BROWSER_LABEL}</div>
-            <div className="text-[10px] text-ink-faint font-body leading-snug">
+            <div data-testid="cu-browser-profile-title" className="text-[0.75rem] text-ink font-body font-medium">{BROWSER_LABEL}</div>
+            <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
               {disableBrowserOn ? BROWSER_DISABLED_HINT : BROWSER_WIN_HINT}
             </div>
           </div>
@@ -575,8 +575,8 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
             <span className={knobCls(disableBrowserOn)} />
           </button>
           <div className="min-w-0">
-            <div data-testid="cu-disable-browser-tools-title" className="text-[11px] text-ink font-body font-medium">{DISABLE_BROWSER_LABEL}</div>
-            <div className="text-[10px] text-ink-faint font-body leading-snug">{DISABLE_BROWSER_HINT}</div>
+            <div data-testid="cu-disable-browser-tools-title" className="text-[0.75rem] text-ink font-body font-medium">{DISABLE_BROWSER_LABEL}</div>
+            <div className="text-[0.75rem] text-ink-faint font-body leading-snug">{DISABLE_BROWSER_HINT}</div>
           </div>
         </div>
         {rowError('disableBrowserTools')}
@@ -584,17 +584,17 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
 
       <div data-testid="cu-grants-list" className="mt-1.5">
         {grants && !grantErr && rows.length === 0 && sessionRows.length === 0 && (
-          <div data-testid="cu-grants-empty" className="text-[10.5px] text-ink-faint font-body leading-snug">{W.empty}</div>
+          <div data-testid="cu-grants-empty" className="text-[0.75rem] text-ink-faint font-body leading-snug">{W.empty}</div>
         )}
         {rows.map((a) => (
           <div key={`always:${a.bundleId}`} data-testid="cu-grant-row" data-scope="always" data-bundle-id={a.bundleId}
-            className="flex items-center gap-2 py-1 text-[10.5px] font-body">
+            className="flex items-center gap-2 py-1 text-[0.75rem] font-body">
             <span className="text-ink truncate">{a.name}</span>
             <span className="text-ink-faint font-mono truncate">{a.bundleId}</span>
             {a.grantedAt && <span className="text-ink-faint shrink-0">{new Date(a.grantedAt).toLocaleString()}</span>}
             <button type="button" data-testid="cu-grant-revoke" data-bundle-id={a.bundleId} disabled={busy}
               onClick={() => postGrant({ bundleId: a.bundleId, granted: false }, 'list')}
-              className="ml-auto px-2 py-0.5 rounded-md text-[10px] text-error hover:bg-error/10 font-body transition-colors disabled:opacity-50 shrink-0">
+              className="ml-auto px-2 py-0.5 rounded-md text-[0.75rem] text-error hover:bg-error/10 font-body transition-colors disabled:opacity-50 shrink-0">
               {REVOKE}
             </button>
           </div>
@@ -602,7 +602,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
         {sessionRows.map((it) => (
           <div key={`session:${it.sessionId}:${it.itemId}`} data-testid="cu-grant-row" data-scope="session"
             data-bundle-id={it.kind === 'app' ? it.id : undefined}
-            className="flex items-center gap-2 py-1 text-[10.5px] font-body">
+            className="flex items-center gap-2 py-1 text-[0.75rem] font-body">
             <span className="text-ink truncate">{it.name || it.id}</span>
             {it.kind === 'app' && <span className="text-ink-faint font-mono truncate">{it.id}</span>}
             <span data-testid="cu-grant-session-badge" className="text-ink-faint border border-canvas-deep rounded px-1 shrink-0">
@@ -610,53 +610,53 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
             </span>
             <button type="button" data-testid="cu-grant-revoke" disabled={busy}
               onClick={() => revokeSession(it)}
-              className="ml-auto px-2 py-0.5 rounded-md text-[10px] text-error hover:bg-error/10 font-body transition-colors disabled:opacity-50 shrink-0">
+              className="ml-auto px-2 py-0.5 rounded-md text-[0.75rem] text-error hover:bg-error/10 font-body transition-colors disabled:opacity-50 shrink-0">
               {REVOKE}
             </button>
           </div>
         ))}
         {rowError('list')}
       </div>
-      {hint && <div data-testid="cu-grant-hint" className="text-[10.5px] text-ink-muted font-body leading-snug mt-1">{hint}</div>}
+      {hint && <div data-testid="cu-grant-hint" className="text-[0.75rem] text-ink-muted font-body leading-snug mt-1">{hint}</div>}
 
       {open && (
         <div className="mt-2 pt-2 border-t border-canvas-deep">
           <div className="flex items-center gap-2 mb-1.5">
             <button type="button" data-testid="cu-pick-app" onClick={pickAppFromOs} disabled={busy}
-              className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[10.5px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50 shrink-0">
+              className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50 shrink-0">
               {picking ? '正在打开程序选择器…' : PICK_APP_BTN}
             </button>
-            <span className="text-[10px] text-ink-faint font-body leading-snug">直接点选桌面程序或快捷方式，无需手输路径</span>
+            <span className="text-[0.75rem] text-ink-faint font-body leading-snug">直接点选桌面程序或快捷方式，无需手输路径</span>
           </div>
-          <div data-testid="cu-apps-note" className="text-[10.5px] text-ink-faint font-body leading-snug">{W.appsNote}</div>
+          <div data-testid="cu-apps-note" className="text-[0.75rem] text-ink-faint font-body leading-snug">{W.appsNote}</div>
           {phase === 'loading' && (
-            <div data-testid="cu-apps-loading" className="text-[10.5px] text-ink-faint font-body leading-snug mt-1">{APPS_LOADING}</div>
+            <div data-testid="cu-apps-loading" className="text-[0.75rem] text-ink-faint font-body leading-snug mt-1">{APPS_LOADING}</div>
           )}
           {phase === 'unavailable' && (
-            <div data-testid="cu-apps-unavailable" className="text-[10.5px] text-ink-faint font-body leading-snug mt-1">{W.appsUnavailable}</div>
+            <div data-testid="cu-apps-unavailable" className="text-[0.75rem] text-ink-faint font-body leading-snug mt-1">{W.appsUnavailable}</div>
           )}
           {phase === 'error' && (
-            <div data-testid="cu-apps-error" className="text-[10.5px] text-error font-body leading-snug mt-1">读取应用列表失败：{appsErr}</div>
+            <div data-testid="cu-apps-error" className="text-[0.75rem] text-error font-body leading-snug mt-1">读取应用列表失败：{appsErr}</div>
           )}
           <div className="flex items-center gap-1.5 mt-1.5">
             <input data-testid="cu-app-search" value={filter} onChange={(e) => setFilter(e.target.value)}
               placeholder={W.searchPlaceholder}
-              className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded-md px-2 py-1 text-[10.5px] text-ink font-body placeholder:text-ink-faint outline-none focus:border-accent" />
+              className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded-md px-2 py-1 text-[0.75rem] text-ink font-body placeholder:text-ink-faint outline-none focus:border-accent" />
             <button type="button" data-testid="cu-apps-refresh" onClick={() => loadApps({ refresh: true })} disabled={phase === 'loading'}
-              className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50 shrink-0">
+              className="px-2 py-1 rounded-md text-[0.75rem] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50 shrink-0">
               {REFRESH}
             </button>
           </div>
           {selectedPending.length > 0 && (
             <div className="flex items-center justify-between gap-2 mt-1.5 px-2 py-1 rounded-md bg-accent/10 border border-accent/20">
-              <span className="text-[10px] text-ink font-body">已选 {selectedPending.length} 个应用</span>
+              <span className="text-[0.75rem] text-ink font-body">已选 {selectedPending.length} 个应用</span>
               <div className="flex items-center gap-1.5">
                 <button type="button" data-testid="cu-batch-grant" onClick={batchGrantApps} disabled={busy}
-                  className="px-2 py-0.5 rounded-md bg-accent text-on-accent text-[10px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50">
+                  className="px-2 py-0.5 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50">
                   一键授权选中 ({selectedPending.length})
                 </button>
                 <button type="button" onClick={() => setSelectedApps({})} disabled={busy}
-                  className="px-1.5 py-0.5 rounded-md text-[10px] text-ink-muted hover:bg-canvas font-body transition-colors disabled:opacity-50">
+                  className="px-1.5 py-0.5 rounded-md text-[0.75rem] text-ink-muted hover:bg-canvas font-body transition-colors disabled:opacity-50">
                   清空
                 </button>
               </div>
@@ -664,10 +664,10 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
           )}
           <div className="mt-1">
             {phase === 'ok' && (apps || []).length === 0 && (
-              <div data-testid="cu-apps-empty" className="text-[10.5px] text-ink-faint font-body leading-snug">{W.appsEmpty}</div>
+              <div data-testid="cu-apps-empty" className="text-[0.75rem] text-ink-faint font-body leading-snug">{W.appsEmpty}</div>
             )}
             {phase === 'ok' && (apps || []).length > 0 && visible.length === 0 && (
-              <div className="text-[10.5px] text-ink-faint font-body leading-snug">没有匹配「{filter}」的应用。</div>
+              <div className="text-[0.75rem] text-ink-faint font-body leading-snug">没有匹配「{filter}」的应用。</div>
             )}
             {visible.map((a) => {
               const key = normKey(a.bundleId);
@@ -675,7 +675,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
               const checked = !granted && Object.prototype.hasOwnProperty.call(selectedApps, key);
               return (
                 <div key={a.bundleId} data-testid="cu-app-option" data-bundle-id={a.bundleId} data-granted={granted ? 'true' : 'false'}
-                  className="flex items-center gap-2 py-1 text-[10.5px] font-body">
+                  className="flex items-center gap-2 py-1 text-[0.75rem] font-body">
                   {!granted && (
                     <input type="checkbox" checked={checked} disabled={busy}
                       onChange={(e) => toggleSelectApp(a, e.target.checked)}
@@ -684,11 +684,11 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
                   <span className="text-ink truncate">{a.name}</span>
                   <span className="text-ink-faint font-mono truncate">{a.bundleId}</span>
                   {granted ? (
-                    <span data-testid="cu-app-granted-mark" className="ml-auto text-[10px] text-success shrink-0">{GRANTED_MARK}</span>
+                    <span data-testid="cu-app-granted-mark" className="ml-auto text-[0.75rem] text-success shrink-0">{GRANTED_MARK}</span>
                   ) : (
                     <button type="button" data-testid="cu-app-grant" data-bundle-id={a.bundleId} disabled={busy}
                       onClick={() => postGrant({ bundleId: a.bundleId, name: a.name, granted: true }, 'apps')}
-                      className="ml-auto px-2 py-0.5 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50 shrink-0">
+                      className="ml-auto px-2 py-0.5 rounded-md text-[0.75rem] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50 shrink-0">
                       {GRANT}
                     </button>
                   )}
@@ -701,37 +701,37 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
           <div className="mt-2 pt-2 border-t border-canvas-deep">
             <button type="button" data-testid="cu-manual-toggle" aria-expanded={manualOpen}
               onClick={() => setManualOpen((v) => !v)}
-              className="text-[10.5px] text-ink-faint hover:text-ink font-body transition-colors">
+              className="text-[0.75rem] text-ink-faint hover:text-ink font-body transition-colors">
               {manualOpen ? '▾' : '▸'} 高级：{W.manualTitle}
             </button>
             {manualOpen && (
               <div className="mt-1.5">
-                <div data-testid="cu-manual-title" className="text-[10.5px] text-ink-muted font-body">{W.manualTitle}</div>
+                <div data-testid="cu-manual-title" className="text-[0.75rem] text-ink-muted font-body">{W.manualTitle}</div>
                 <div className="flex items-center gap-1.5 mt-1">
                   <input data-testid="cu-manual-input" value={manualId}
                     onChange={(e) => { setManualId(e.target.value); setCheck(null); setCheckErr(''); }}
                     placeholder={W.manualPlaceholder}
-                    className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded-md px-2 py-1 text-[10.5px] text-ink font-mono outline-none focus:border-accent" />
+                    className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded-md px-2 py-1 text-[0.75rem] text-ink font-mono outline-none focus:border-accent" />
                   <button type="button" data-testid="cu-manual-check" onClick={checkManual} disabled={checking || !manualId.trim()}
-                    className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50 shrink-0">
+                    className="px-2 py-1 rounded-md text-[0.75rem] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50 shrink-0">
                     {CHECK}
                   </button>
                   <button type="button" data-testid="cu-manual-grant" disabled={!manualId.trim() || busy}
                     onClick={() => { const id = manualId.trim(); postGrant({ bundleId: id, ...(check?.state === 'ok' && check.name ? { name: check.name } : {}), granted: true }, 'manual'); }}
-                    className="px-2 py-1 rounded-md bg-accent text-on-accent text-[10px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50 shrink-0">
+                    className="px-2 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50 shrink-0">
                     {GRANT}
                   </button>
                 </div>
                 {manualId.trim() && (
                   <div data-testid="cu-manual-result" data-state={manualState}
-                    className={`text-[10.5px] font-body leading-snug mt-1 ${manualState === 'ok' ? 'text-ink-muted' : 'text-ink-faint'}`}>
+                    className={`text-[0.75rem] font-body leading-snug mt-1 ${manualState === 'ok' ? 'text-ink-muted' : 'text-ink-faint'}`}>
                     {manualState === 'ok'
                       ? (check.path ? `已安装：${check.name}（${check.path}）` : `已安装：${check.name}`)
                       : manualState === 'missing' ? W.resultMissing : W.resultUnverified}
                   </div>
                 )}
                 {checkErr && (
-                  <div data-testid="cu-manual-error" className="text-[10.5px] text-error font-body leading-snug mt-0.5">
+                  <div data-testid="cu-manual-error" className="text-[0.75rem] text-error font-body leading-snug mt-0.5">
                     校验不可用:{checkErr}
                   </div>
                 )}
@@ -751,13 +751,13 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
             <span className={knobCls(scopeOn)} />
           </button>
           <div className="min-w-0">
-            <div data-testid="cu-screen-scope-title" className="text-[11px] text-ink font-body font-medium">{SCOPE_TITLE}</div>
-            <div data-testid="cu-screen-scope-state" className="text-[10px] text-ink-faint font-body leading-snug">
+            <div data-testid="cu-screen-scope-title" className="text-[0.75rem] text-ink font-body font-medium">{SCOPE_TITLE}</div>
+            <div data-testid="cu-screen-scope-state" className="text-[0.75rem] text-ink-faint font-body leading-snug">
               {!grants ? '' : scopeOn ? '已开启' : '已关闭'}
             </div>
           </div>
         </div>
-        <div data-testid="cu-screen-scope-desc" className="text-[10.5px] text-ink-faint font-body leading-snug mt-1">{SCOPE_DESC}</div>
+        <div data-testid="cu-screen-scope-desc" className="text-[0.75rem] text-ink-faint font-body leading-snug mt-1">{SCOPE_DESC}</div>
         {rowError('screen')}
       </div>
     </div>

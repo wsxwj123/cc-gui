@@ -194,17 +194,17 @@ function ChangeItem({
           </span>
         )}
         {change.subagent && (
-          <span className="text-[9px] px-1 py-px rounded bg-canvas-deep text-ink-faint shrink-0" title={`来自子代理 ${change.subagent}`}>子代理</span>
+          <span className="text-[0.6875rem] px-1 py-px rounded bg-canvas-deep text-ink-faint shrink-0" title={`来自子代理 ${change.subagent}`}>子代理</span>
         )}
         {change.diff && (
-          <span className="flex items-center gap-1 text-[10px] font-mono shrink-0">
+          <span className="flex items-center gap-1 text-[0.75rem] font-mono shrink-0">
             {change.deletions > 0 && <span className="text-red-500">-{change.deletions}</span>}
             {change.additions > 0 && <span className="text-green-600">+{change.additions}</span>}
           </span>
         )}
         {annotations.length > 0 && (
           <span
-            className="inline-flex items-center gap-0.5 text-[10px] font-mono text-accent bg-accent-subtle px-1 rounded shrink-0"
+            className="inline-flex items-center gap-0.5 text-[0.75rem] font-mono text-accent bg-accent-subtle px-1 rounded shrink-0"
             title={`该文件变更含 ${annotations.length} 条批注`}
           >
             <MessageSquare size={9} />
@@ -212,7 +212,7 @@ function ChangeItem({
           </span>
         )}
         {flash && (
-          <span className="flex items-center gap-0.5 text-[10px] text-success shrink-0 animate-fade-up">
+          <span className="flex items-center gap-0.5 text-[0.75rem] text-success shrink-0 animate-fade-up">
             <Check size={10} /> {flash}
           </span>
         )}
@@ -239,17 +239,17 @@ function ChangeItem({
             </span>
           )}
         </span>
-        <span className="text-[10px] text-ink-faint font-mono shrink-0">
+        <span className="text-[0.75rem] text-ink-faint font-mono shrink-0">
           {formatTime(change.timestamp)}
         </span>
       </div>
 
       {expanded && (
         <div className="border-t border-canvas-deep p-3 space-y-2 animate-fade-in bg-canvas">
-          <div className="text-[10px] text-ink-faint font-body">
+          <div className="text-[0.75rem] text-ink-faint font-body">
             类型: {change.type === 'edit' ? '编辑' : change.type === 'write' ? '写入' : '命令'}
           </div>
-          <div className="text-[10px] text-ink-muted font-mono break-all">
+          <div className="text-[0.75rem] text-ink-muted font-mono break-all">
             {detail}
           </div>
           {change.diff ? (
@@ -264,24 +264,24 @@ function ChangeItem({
               />
             </div>
           ) : change.type === 'bash' ? (
-            <div className="text-[11px] text-ink-faint font-body bg-canvas-warm border border-canvas-sunken rounded p-2">
+            <div className="text-[0.75rem] text-ink-faint font-body bg-canvas-warm border border-canvas-sunken rounded p-2">
               该命令可能修改文件，但无法从命令文本可靠生成逐文件 diff。请结合 Git 面板或文件树确认实际变更。
             </div>
           ) : null}
           {!change.diff && change.type === 'edit' && change.oldPreview && (
             <div>
-              <div className="text-[10px] text-ink-faint font-body mb-1">旧内容:</div>
-              <pre className="text-[11px] bg-canvas-warm border border-canvas-sunken rounded p-2 font-mono text-ink-muted overflow-x-auto max-h-24">
+              <div className="text-[0.75rem] text-ink-faint font-body mb-1">旧内容:</div>
+              <pre className="text-[0.75rem] bg-canvas-warm border border-canvas-sunken rounded p-2 font-mono text-ink-muted overflow-x-auto max-h-24">
                 {change.oldPreview}
               </pre>
             </div>
           )}
           {!change.diff && change.preview && (
             <div>
-              <div className="text-[10px] text-ink-faint font-body mb-1">
+              <div className="text-[0.75rem] text-ink-faint font-body mb-1">
                 {change.type === 'edit' ? '新内容:' : '内容预览:'}
               </div>
-              <pre className="text-[11px] bg-canvas-warm border border-canvas-sunken rounded p-2 font-mono text-ink-muted overflow-x-auto max-h-24">
+              <pre className="text-[0.75rem] bg-canvas-warm border border-canvas-sunken rounded p-2 font-mono text-ink-muted overflow-x-auto max-h-24">
                 {change.preview}
               </pre>
             </div>
@@ -514,7 +514,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between mb-2">
-        <span className="text-[10px] text-ink-faint font-mono">
+        <span className="text-[0.75rem] text-ink-faint font-mono">
           {changes.filter((change) => reviewedMap[reviewKey(change)]).length}/{changes.length} 已审查
         </span>
         <div className="flex items-center gap-1">
@@ -524,13 +524,13 @@ export function FileChangesPanel({ sessionId, projectHash }) {
               for (const change of changes) next[reviewKey(change)] = { reviewedAt: new Date().toISOString() };
               saveReviewedMap(next);
             }}
-            className="text-[10px] text-ink-faint hover:text-ink-muted font-body px-1 py-0.5 rounded hover:bg-canvas-warm"
+            className="text-[0.75rem] text-ink-faint hover:text-ink-muted font-body px-1 py-0.5 rounded hover:bg-canvas-warm"
           >
             完成审查
           </button>
           <button
             onClick={fetchChanges}
-            className="text-[10px] text-ink-faint hover:text-ink-muted font-body p-1 rounded hover:bg-canvas-warm"
+            className="text-[0.75rem] text-ink-faint hover:text-ink-muted font-body p-1 rounded hover:bg-canvas-warm"
             title="刷新"
           >
             <RefreshCw size={10} />
@@ -543,7 +543,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
           className="mb-2 rounded-md border border-accent/25 bg-accent-subtle/60 px-2.5 py-1.5 space-y-1"
         >
           <div className="flex flex-wrap items-center justify-between gap-1.5">
-            <span className="inline-flex items-center gap-1 text-[11px] font-body text-ink whitespace-nowrap shrink-0">
+            <span className="inline-flex items-center gap-1 text-[0.75rem] font-body text-ink whitespace-nowrap shrink-0">
               <MessageSquare size={11} className="text-accent shrink-0" />
               <span>{sessionAnnotations.length} 条批注</span>
             </span>
@@ -551,7 +551,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
               <button
                 type="button"
                 onClick={fillAnnotationsToComposer}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-body bg-accent text-on-accent hover:bg-accent/90 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body bg-accent text-on-accent hover:bg-accent/90 transition-colors whitespace-nowrap shrink-0"
               >
                 {filledFlash ? <Check size={10} /> : <Send size={10} />}
                 {filledFlash ? '已回填' : '回填到输入框'}
@@ -559,7 +559,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
               <button
                 type="button"
                 onClick={clearAnnotations}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-body text-ink-muted hover:text-error hover:bg-error/10 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:text-error hover:bg-error/10 transition-colors whitespace-nowrap shrink-0"
                 title="清空当前会话全部批注"
               >
                 <Trash2 size={10} />
@@ -568,7 +568,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
             </div>
           </div>
           {fillWarning && (
-            <div role="status" className="text-[10px] font-body text-warning">
+            <div role="status" className="text-[0.75rem] font-body text-warning">
               {fillWarning}
             </div>
           )}
@@ -577,11 +577,11 @@ export function FileChangesPanel({ sessionId, projectHash }) {
       {groupByTurn(changes).map((group) => (
         <div key={group.turnIndex} className="space-y-1.5">
           <div className="flex items-center gap-2 px-1 pt-2 pb-1 border-b border-canvas-deep/40">
-            <span className="text-[10px] font-mono text-accent shrink-0">回合 {group.turnIndex || '—'}</span>
-            <span className="text-[11px] text-ink-muted font-body truncate" title={group.turnPrompt}>
+            <span className="text-[0.75rem] font-mono text-accent shrink-0">回合 {group.turnIndex || '—'}</span>
+            <span className="text-[0.75rem] text-ink-muted font-body truncate" title={group.turnPrompt}>
               {group.turnPrompt || '(无对应用户消息)'}
             </span>
-            <span className="text-[9px] text-ink-faint font-mono shrink-0 ml-auto">{formatTime(group.turnTs)}</span>
+            <span className="text-[0.6875rem] text-ink-faint font-mono shrink-0 ml-auto">{formatTime(group.turnTs)}</span>
           </div>
           {group.items.map((change, i) => {
             const cKey = reviewKey(change);

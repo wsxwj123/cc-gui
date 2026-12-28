@@ -69,10 +69,10 @@ export function ReleaseNotesModal({ open, initialVersion, initialNotes = null, o
         <div className="shrink-0 flex items-start gap-3 px-5 py-4 border-b border-canvas-deep">
           <div className="w-9 h-9 rounded-lg bg-accent/10 flex items-center justify-center shrink-0 text-accent"><Sparkles size={18} /></div>
           <div className="flex-1 min-w-0">
-            <div className="text-[14px] font-display font-semibold text-ink">
+            <div className="text-[0.875rem] font-display font-semibold text-ink">
               本次更新 <span className="font-mono text-accent">v{cur.version}</span>
             </div>
-            <div className="text-[11px] text-ink-faint font-body mt-0.5">
+            <div className="text-[0.75rem] text-ink-faint font-body mt-0.5">
               {cur.date || '更新说明'}
               {list.length > 1 && <span className="ml-2">共 {list.length} 个版本可翻看</span>}
             </div>
@@ -84,26 +84,26 @@ export function ReleaseNotesModal({ open, initialVersion, initialNotes = null, o
 
         {/* 正文:唯一的滚动区 */}
         <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
-          {failed && <div className="text-[12px] text-ink-muted font-body">这一版的更新说明没能载入。</div>}
-          {!failed && !notes && <div className="text-[12px] text-ink-faint font-body">载入中…</div>}
+          {failed && <div className="text-[0.8125rem] text-ink-muted font-body">这一版的更新说明没能载入。</div>}
+          {!failed && !notes && <div className="text-[0.8125rem] text-ink-faint font-body">载入中…</div>}
           {groups.map((g, i) => (
             <div key={`${g.title}-${i}`} className="space-y-1.5">
               {g.title && (
-                <div className="text-[11px] font-body font-medium text-ink-muted uppercase tracking-wider">{g.title}</div>
+                <div className="text-[0.75rem] font-body font-medium text-ink-muted uppercase tracking-wider">{g.title}</div>
               )}
-              <div className="text-[12.5px] text-ink font-body leading-relaxed">
+              <div className="text-[0.8125rem] text-ink font-body leading-relaxed">
                 <MarkdownRenderer content={(g.items || []).map((it) => `- ${it}`).join('\n')} />
               </div>
             </div>
           ))}
           {notes && !groups.length && (
-            <div className="text-[12px] text-ink-muted font-body">这一版没有记录条目。</div>
+            <div className="text-[0.8125rem] text-ink-muted font-body">这一版没有记录条目。</div>
           )}
         </div>
 
         {/* 底:不用 sticky,靠 flex 列固定在卡片底部 */}
         <div className="shrink-0 px-5 py-3 border-t border-canvas-deep flex items-center justify-between gap-2 bg-canvas-warm/40">
-          <div className="flex items-center gap-1 text-[11px] text-ink-faint font-mono">
+          <div className="flex items-center gap-1 text-[0.75rem] text-ink-faint font-mono">
             <button
               onClick={() => setIdx((i) => Math.max(0, i - 1))}
               disabled={idx === 0}
@@ -124,7 +124,7 @@ export function ReleaseNotesModal({ open, initialVersion, initialNotes = null, o
           </div>
           <button
             onClick={close}
-            className="px-3 py-1.5 text-[12px] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors"
+            className="px-3 py-1.5 text-[0.8125rem] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors"
           >
             已知晓
           </button>

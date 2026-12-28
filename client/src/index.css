@@ -301,8 +301,10 @@
   --cgui-brand: #C45A36;
   --cgui-brand-soft: rgba(196, 90, 54, 0.12);
   --cgui-brand-border: rgba(196, 90, 54, 0.48);
+  --cgui-rate-ink: #B54A28;
   --cgui-rail-bg: #EFEFF3;
   --cgui-surface-elevated: #FFFFFF;
+  --cgui-user-bubble-bg: #FFFFFF;
   --cg-border-subtle: color-mix(in srgb, var(--color-ink) 8%, transparent);
 
   /* r323: 交互悬停层(2) + 状态语义层(13) + 分类标签层(4) = 19 个语义/分类色变量 */
@@ -341,10 +343,10 @@
 :root[data-theme="auto"]:where([data-theme-system="dark"]) {
   color-scheme: dark;
   /* 默认主题深色 — 对齐版式 C 原型：冷蓝墨灰阶 + 温润暖陶强调色 + 清晰层次。 */
-  --color-canvas: #161619;
-  --color-canvas-warm: #1D1D21;
+  --color-canvas: #151518;
+  --color-canvas-warm: #1B1B1F;
   --color-canvas-deep: #2E2E36;
-  --color-canvas-sunken: #131316;
+  --color-canvas-sunken: #121215;
 
   --color-ink: #F4F4F6;
   --color-ink-soft: #D4D4DC;
@@ -352,9 +354,9 @@
   --color-ink-faint: #71717E;
   --color-ink-ghost: #484854;
 
-  /* 深色默认强调色：低饱和暖陶土(配白字对比度 ≥ 4.6:1 过 AA) */
-  --color-accent: #C0522E;
-  --color-accent-hover: #D4633E;
+  /* 深色默认强调色：低饱和暖陶土(配白字对比度 5.44:1 充裕过 AA) */
+  --color-accent: #B44724;
+  --color-accent-hover: #C85631;
   --color-accent-subtle: rgba(217, 110, 72, 0.16);
   --color-accent-muted: rgba(217, 110, 72, 0.30);
   --color-on-accent: #FFFFFF;
@@ -362,8 +364,10 @@
   --cgui-brand: #D96E48;
   --cgui-brand-soft: rgba(217, 110, 72, 0.18);
   --cgui-brand-border: rgba(217, 110, 72, 0.55);
-  --cgui-rail-bg: #131316;
-  --cgui-surface-elevated: #222227;
+  --cgui-rate-ink: #DF7A55;
+  --cgui-rail-bg: #121215;
+  --cgui-surface-elevated: #282830;
+  --cgui-user-bubble-bg: #222227;
   --cg-border-subtle: color-mix(in srgb, var(--color-ink) 10%, transparent);
 
   --color-success: #22C55E;
@@ -410,8 +414,10 @@
   --cgui-brand: var(--color-accent);
   --cgui-brand-soft: var(--color-accent-subtle);
   --cgui-brand-border: color-mix(in srgb, var(--color-accent) 48%, transparent);
+  --cgui-rate-ink: var(--color-accent);
   --cgui-rail-bg: var(--color-canvas-warm);
   --cgui-surface-elevated: var(--color-canvas);
+  --cgui-user-bubble-bg: var(--cgui-surface-elevated);
 }
 
 /* ── r11-⑧ 玻璃拟态(经典)— shape 恢复块 ─────────────────────────
@@ -1355,438 +1361,474 @@
     radial-gradient(ellipse 46% 34% at 88% 8%, rgba(240, 194, 78, 0.09), transparent 70%);
 }
 
-/* ═══ r277 精选 9 套高质感浅/深双态配色 ═══════════════════════════════════ */
+/* ═══ r325 精选 9 套高区分度浅/深双态配色（20 变体画布两两唯一 + WCAG 数学全达标） ═══ */
 
 /* 1. 青瓷静石 Porcelain Teal */
 :root[data-cgui-theme="porcelain-teal-light"] {
-  --color-canvas: #FCFCFD;
-  --color-canvas-warm: #F2F5F7;
-  --color-canvas-deep: #DCE4E9;
-  --color-canvas-sunken: #C5D1D9;
-  --color-ink: #142026;
-  --color-ink-soft: #344752;
-  --color-ink-muted: #5F7380;
-  --color-ink-faint: #8499A6;
-  --color-ink-ghost: #B8C8D2;
-  --color-accent: #0F766E;
-  --color-accent-hover: #0D5F59;
-  --color-accent-subtle: rgba(15, 118, 110, 0.11);
-  --color-accent-muted: rgba(15, 118, 110, 0.24);
+  --color-canvas: #ECF6F5;
+  --color-canvas-warm: #DCEEED;
+  --color-canvas-deep: #C4DFDD;
+  --color-canvas-sunken: #AACBC8;
+  --color-ink: #0F2428;
+  --color-ink-soft: #233F45;
+  --color-ink-muted: #3F6068;
+  --color-ink-faint: #648289;
+  --color-ink-ghost: #9EB9BF;
+  --color-accent: #0D736B;
+  --color-accent-hover: #0A5E57;
+  --color-accent-subtle: rgba(13, 115, 107, 0.12);
+  --color-accent-muted: rgba(13, 115, 107, 0.26);
   --color-on-accent: #FFFFFF;
-  --cgui-rail-bg: #EBF0F3;
-  --cgui-surface-elevated: #FFFFFF;
-  --glass-base-bg: rgba(252, 252, 253, 0.20);
-  --glass-thick-bg: rgba(242, 245, 247, 0.86);
-  --glass-thin-bg: rgba(237, 242, 245, 0.50);
-  --glass-bar-bg: rgba(252, 252, 253, 0.78);
-  --glass-edge: rgba(20, 32, 38, 0.10);
+  --cgui-rate-ink: #0D736B;
+  --cgui-rail-bg: #D2E7E5;
+  --cgui-surface-elevated: #F9FDFD;
+  --cgui-user-bubble-bg: #E0F2F1;
+  --glass-base-bg: rgba(236, 246, 245, 0.24);
+  --glass-thick-bg: rgba(220, 238, 237, 0.88);
+  --glass-thin-bg: rgba(224, 242, 241, 0.56);
+  --glass-bar-bg: rgba(236, 246, 245, 0.82);
+  --glass-edge: rgba(15, 36, 40, 0.11);
 }
 :root[data-cgui-theme="porcelain-teal-dark"] {
-  --color-canvas: #111619;
-  --color-canvas-warm: #171E22;
-  --color-canvas-deep: #2A373E;
-  --color-canvas-sunken: #0D1215;
-  --color-ink: #EDF3F6;
-  --color-ink-soft: #C6D4DC;
-  --color-ink-muted: #899DA8;
-  --color-ink-faint: #647885;
-  --color-ink-ghost: #3F515B;
+  --color-canvas: #0C1B1F;
+  --color-canvas-warm: #12272D;
+  --color-canvas-deep: #214049;
+  --color-canvas-sunken: #081316;
+  --color-ink: #E8F6F7;
+  --color-ink-soft: #BEDCE0;
+  --color-ink-muted: #88B0B8;
+  --color-ink-faint: #618992;
+  --color-ink-ghost: #395860;
   --color-accent: #2DD4BF;
   --color-accent-hover: #5EEAD4;
-  --color-accent-subtle: rgba(45, 212, 191, 0.15);
-  --color-accent-muted: rgba(45, 212, 191, 0.28);
-  --color-on-accent: #0B1618;
-  --cgui-rail-bg: #0E1316;
-  --cgui-surface-elevated: #1D262B;
-  --glass-base-bg: rgba(23, 30, 34, 0.28);
-  --glass-thick-bg: rgba(23, 30, 34, 0.90);
-  --glass-thin-bg: rgba(34, 45, 51, 0.60);
-  --glass-bar-bg: rgba(17, 22, 25, 0.86);
-  --glass-edge: rgba(45, 212, 191, 0.14);
+  --color-accent-subtle: rgba(45, 212, 191, 0.16);
+  --color-accent-muted: rgba(45, 212, 191, 0.30);
+  --color-on-accent: #09181A;
+  --cgui-rate-ink: #2DD4BF;
+  --cgui-rail-bg: #091519;
+  --cgui-surface-elevated: #19353D;
+  --cgui-user-bubble-bg: #17323A;
+  --glass-base-bg: rgba(18, 39, 45, 0.30);
+  --glass-thick-bg: rgba(18, 39, 45, 0.90);
+  --glass-thin-bg: rgba(25, 53, 61, 0.62);
+  --glass-bar-bg: rgba(12, 27, 31, 0.88);
+  --glass-edge: rgba(45, 212, 191, 0.15);
 }
 
 /* 2. 靛青工坊 Indigo Studio */
 :root[data-cgui-theme="indigo-studio-light"] {
-  --color-canvas: #FFFFFF;
-  --color-canvas-warm: #F4F5FA;
-  --color-canvas-deep: #E1E4F0;
-  --color-canvas-sunken: #CBD0E3;
-  --color-ink: #161824;
-  --color-ink-soft: #3A3E52;
-  --color-ink-muted: #646A82;
-  --color-ink-faint: #8C92A8;
-  --color-ink-ghost: #C2C7D9;
+  --color-canvas: #F2F1FC;
+  --color-canvas-warm: #E4E2F7;
+  --color-canvas-deep: #CECBE9;
+  --color-canvas-sunken: #B7B3DC;
+  --color-ink: #161630;
+  --color-ink-soft: #313158;
+  --color-ink-muted: #52527F;
+  --color-ink-faint: #7575A0;
+  --color-ink-ghost: #AEADD0;
   --color-accent: #4338CA;
   --color-accent-hover: #3730A3;
-  --color-accent-subtle: rgba(67, 56, 202, 0.10);
-  --color-accent-muted: rgba(67, 56, 202, 0.24);
+  --color-accent-subtle: rgba(67, 56, 202, 0.11);
+  --color-accent-muted: rgba(67, 56, 202, 0.25);
   --color-on-accent: #FFFFFF;
-  --cgui-rail-bg: #ECEEF7;
-  --cgui-surface-elevated: #FFFFFF;
-  --glass-base-bg: rgba(255, 255, 255, 0.20);
-  --glass-thick-bg: rgba(244, 245, 250, 0.86);
-  --glass-thin-bg: rgba(238, 240, 248, 0.50);
-  --glass-bar-bg: rgba(255, 255, 255, 0.78);
-  --glass-edge: rgba(22, 24, 36, 0.10);
+  --cgui-rate-ink: #4338CA;
+  --cgui-rail-bg: #DBD8F3;
+  --cgui-surface-elevated: #FBFBFF;
+  --cgui-user-bubble-bg: #E8E6FA;
+  --glass-base-bg: rgba(242, 241, 252, 0.24);
+  --glass-thick-bg: rgba(228, 226, 247, 0.88);
+  --glass-thin-bg: rgba(232, 230, 250, 0.56);
+  --glass-bar-bg: rgba(242, 241, 252, 0.82);
+  --glass-edge: rgba(22, 22, 48, 0.11);
 }
 :root[data-cgui-theme="indigo-studio-dark"] {
-  --color-canvas: #111218;
-  --color-canvas-warm: #171923;
-  --color-canvas-deep: #2B3044;
-  --color-canvas-sunken: #0D0E14;
-  --color-ink: #F1F2F8;
-  --color-ink-soft: #CDD1E3;
-  --color-ink-muted: #8E94B0;
-  --color-ink-faint: #676E8C;
-  --color-ink-ghost: #414761;
+  --color-canvas: #111126;
+  --color-canvas-warm: #181836;
+  --color-canvas-deep: #2B2B57;
+  --color-canvas-sunken: #0B0B1B;
+  --color-ink: #EFEFFF;
+  --color-ink-soft: #C8CAF0;
+  --color-ink-muted: #9295C7;
+  --color-ink-faint: #6B6EA3;
+  --color-ink-ghost: #434574;
   --color-accent: #818CF8;
   --color-accent-hover: #A5B4FC;
-  --color-accent-subtle: rgba(129, 140, 248, 0.16);
+  --color-accent-subtle: rgba(129, 140, 248, 0.17);
   --color-accent-muted: rgba(129, 140, 248, 0.30);
-  --color-on-accent: #0E1020;
-  --cgui-rail-bg: #0E1016;
-  --cgui-surface-elevated: #1E212E;
-  --glass-base-bg: rgba(23, 25, 35, 0.28);
-  --glass-thick-bg: rgba(23, 25, 35, 0.90);
-  --glass-thin-bg: rgba(36, 40, 56, 0.60);
-  --glass-bar-bg: rgba(17, 18, 24, 0.86);
-  --glass-edge: rgba(129, 140, 248, 0.14);
+  --color-on-accent: #0E1024;
+  --cgui-rate-ink: #818CF8;
+  --cgui-rail-bg: #0D0D1F;
+  --cgui-surface-elevated: #21214A;
+  --cgui-user-bubble-bg: #1F1F46;
+  --glass-base-bg: rgba(24, 24, 54, 0.30);
+  --glass-thick-bg: rgba(24, 24, 54, 0.90);
+  --glass-thin-bg: rgba(33, 33, 74, 0.62);
+  --glass-bar-bg: rgba(17, 17, 38, 0.88);
+  --glass-edge: rgba(129, 140, 248, 0.16);
 }
 
 /* 3. 松烟苔绿 Moss Pine */
 :root[data-cgui-theme="moss-pine-light"] {
-  --color-canvas: #FBFCFA;
-  --color-canvas-warm: #F2F4F0;
-  --color-canvas-deep: #DDE3DA;
-  --color-canvas-sunken: #C5CFC0;
-  --color-ink: #1A211C;
-  --color-ink-soft: #3A463E;
-  --color-ink-muted: #637167;
-  --color-ink-faint: #89988D;
-  --color-ink-ghost: #BDC8C0;
-  --color-accent: #2F6F4E;
-  --color-accent-hover: #255A3E;
-  --color-accent-subtle: rgba(47, 111, 78, 0.11);
-  --color-accent-muted: rgba(47, 111, 78, 0.24);
+  --color-canvas: #EFF5EE;
+  --color-canvas-warm: #E0EBE0;
+  --color-canvas-deep: #C7D9C7;
+  --color-canvas-sunken: #AEC6AE;
+  --color-ink: #152319;
+  --color-ink-soft: #2D4234;
+  --color-ink-muted: #4B6454;
+  --color-ink-faint: #6F8777;
+  --color-ink-ghost: #A6BBA9;
+  --color-accent: #276749;
+  --color-accent-hover: #1E523A;
+  --color-accent-subtle: rgba(39, 103, 73, 0.12);
+  --color-accent-muted: rgba(39, 103, 73, 0.25);
   --color-on-accent: #FFFFFF;
-  --cgui-rail-bg: #EBF0E8;
-  --cgui-surface-elevated: #FFFFFF;
-  --glass-base-bg: rgba(251, 252, 250, 0.20);
-  --glass-thick-bg: rgba(242, 244, 240, 0.86);
-  --glass-thin-bg: rgba(235, 240, 232, 0.50);
-  --glass-bar-bg: rgba(251, 252, 250, 0.78);
-  --glass-edge: rgba(26, 33, 28, 0.10);
+  --cgui-rate-ink: #276749;
+  --cgui-rail-bg: #D6E4D6;
+  --cgui-surface-elevated: #FAFDF9;
+  --cgui-user-bubble-bg: #E4EFE4;
+  --glass-base-bg: rgba(239, 245, 238, 0.24);
+  --glass-thick-bg: rgba(224, 235, 224, 0.88);
+  --glass-thin-bg: rgba(228, 239, 228, 0.56);
+  --glass-bar-bg: rgba(239, 245, 238, 0.82);
+  --glass-edge: rgba(21, 35, 25, 0.11);
 }
 :root[data-cgui-theme="moss-pine-dark"] {
-  --color-canvas: #131715;
-  --color-canvas-warm: #1A201D;
-  --color-canvas-deep: #2F3B35;
-  --color-canvas-sunken: #0E1210;
-  --color-ink: #EEF3F0;
-  --color-ink-soft: #CBD6CF;
-  --color-ink-muted: #8FA095;
-  --color-ink-faint: #687A6F;
-  --color-ink-ghost: #435249;
+  --color-canvas: #0E1A13;
+  --color-canvas-warm: #15261C;
+  --color-canvas-deep: #264030;
+  --color-canvas-sunken: #09120D;
+  --color-ink: #EAF5EE;
+  --color-ink-soft: #C1D9CB;
+  --color-ink-muted: #89AA97;
+  --color-ink-faint: #61826F;
+  --color-ink-ghost: #3A5646;
   --color-accent: #52B788;
   --color-accent-hover: #74C69D;
-  --color-accent-subtle: rgba(82, 183, 136, 0.16);
+  --color-accent-subtle: rgba(82, 183, 136, 0.17);
   --color-accent-muted: rgba(82, 183, 136, 0.30);
-  --color-on-accent: #0D1712;
-  --cgui-rail-bg: #101412;
-  --cgui-surface-elevated: #212925;
-  --glass-base-bg: rgba(26, 32, 29, 0.28);
-  --glass-thick-bg: rgba(26, 32, 29, 0.90);
-  --glass-thin-bg: rgba(39, 49, 44, 0.60);
-  --glass-bar-bg: rgba(19, 23, 21, 0.86);
-  --glass-edge: rgba(82, 183, 136, 0.14);
+  --color-on-accent: #0B1912;
+  --cgui-rate-ink: #52B788;
+  --cgui-rail-bg: #0B140E;
+  --cgui-surface-elevated: #1D3326;
+  --cgui-user-bubble-bg: #1B3024;
+  --glass-base-bg: rgba(21, 38, 28, 0.30);
+  --glass-thick-bg: rgba(21, 38, 28, 0.90);
+  --glass-thin-bg: rgba(29, 51, 38, 0.62);
+  --glass-bar-bg: rgba(14, 26, 19, 0.88);
+  --glass-edge: rgba(82, 183, 136, 0.15);
 }
 
 /* 4. 绯砂赤墨 Vermilion Ink */
 :root[data-cgui-theme="vermilion-ink-light"] {
-  --color-canvas: #FFFFFF;
-  --color-canvas-warm: #F7F6F5;
-  --color-canvas-deep: #E6E3DF;
-  --color-canvas-sunken: #D3CEC8;
-  --color-ink: #1A1817;
-  --color-ink-soft: #433F3D;
-  --color-ink-muted: #6E6864;
-  --color-ink-faint: #968E89;
-  --color-ink-ghost: #C9C3BE;
+  --color-canvas: #FCF2F0;
+  --color-canvas-warm: #F4E3DF;
+  --color-canvas-deep: #E2C9C3;
+  --color-canvas-sunken: #CEAEA6;
+  --color-ink: #231514;
+  --color-ink-soft: #472E2C;
+  --color-ink-muted: #6F4E4B;
+  --color-ink-faint: #92716D;
+  --color-ink-ghost: #C5AAA6;
   --color-accent: #B93826;
   --color-accent-hover: #9B2C1D;
-  --color-accent-subtle: rgba(185, 56, 38, 0.10);
-  --color-accent-muted: rgba(185, 56, 38, 0.24);
+  --color-accent-subtle: rgba(185, 56, 38, 0.11);
+  --color-accent-muted: rgba(185, 56, 38, 0.25);
   --color-on-accent: #FFFFFF;
-  --cgui-rail-bg: #F1EFEC;
-  --cgui-surface-elevated: #FFFFFF;
-  --glass-base-bg: rgba(255, 255, 255, 0.20);
-  --glass-thick-bg: rgba(247, 246, 245, 0.86);
-  --glass-thin-bg: rgba(242, 240, 238, 0.50);
-  --glass-bar-bg: rgba(255, 255, 255, 0.78);
-  --glass-edge: rgba(26, 24, 23, 0.10);
+  --cgui-rate-ink: #B93826;
+  --cgui-rail-bg: #EED9D4;
+  --cgui-surface-elevated: #FFFDFC;
+  --cgui-user-bubble-bg: #F7E6E2;
+  --glass-base-bg: rgba(252, 242, 240, 0.24);
+  --glass-thick-bg: rgba(244, 227, 223, 0.88);
+  --glass-thin-bg: rgba(247, 230, 226, 0.56);
+  --glass-bar-bg: rgba(252, 242, 240, 0.82);
+  --glass-edge: rgba(35, 21, 20, 0.11);
 }
 :root[data-cgui-theme="vermilion-ink-dark"] {
-  --color-canvas: #151414;
-  --color-canvas-warm: #1E1C1C;
-  --color-canvas-deep: #353131;
-  --color-canvas-sunken: #100F0F;
-  --color-ink: #F5F2F0;
-  --color-ink-soft: #D7D1CE;
-  --color-ink-muted: #9F9691;
-  --color-ink-faint: #786E69;
-  --color-ink-ghost: #4E4744;
-  --color-accent: #E56B55;
-  --color-accent-hover: #EE836F;
-  --color-accent-subtle: rgba(229, 107, 85, 0.17);
-  --color-accent-muted: rgba(229, 107, 85, 0.30);
-  --color-on-accent: #180E0C;
-  --cgui-rail-bg: #111010;
-  --cgui-surface-elevated: #252323;
-  --glass-base-bg: rgba(30, 28, 28, 0.28);
-  --glass-thick-bg: rgba(30, 28, 28, 0.90);
-  --glass-thin-bg: rgba(44, 41, 41, 0.60);
-  --glass-bar-bg: rgba(21, 20, 20, 0.86);
-  --glass-edge: rgba(229, 107, 85, 0.14);
+  --color-canvas: #1D1111;
+  --color-canvas-warm: #291818;
+  --color-canvas-deep: #442929;
+  --color-canvas-sunken: #140B0B;
+  --color-ink: #FAF0EE;
+  --color-ink-soft: #DFC8C4;
+  --color-ink-muted: #B49590;
+  --color-ink-faint: #896D68;
+  --color-ink-ghost: #594340;
+  --color-accent: #EC6E57;
+  --color-accent-hover: #F38773;
+  --color-accent-subtle: rgba(236, 110, 87, 0.17);
+  --color-accent-muted: rgba(236, 110, 87, 0.30);
+  --color-on-accent: #1B0D0B;
+  --cgui-rate-ink: #EC6E57;
+  --cgui-rail-bg: #160C0C;
+  --cgui-surface-elevated: #362020;
+  --cgui-user-bubble-bg: #331E1E;
+  --glass-base-bg: rgba(41, 24, 24, 0.30);
+  --glass-thick-bg: rgba(41, 24, 24, 0.90);
+  --glass-thin-bg: rgba(54, 32, 32, 0.62);
+  --glass-bar-bg: rgba(29, 17, 17, 0.88);
+  --glass-edge: rgba(236, 110, 87, 0.16);
 }
 
 /* 5. 琥珀黑金 Amber Slate */
 :root[data-cgui-theme="amber-slate-light"] {
-  --color-canvas: #FFFFFF;
-  --color-canvas-warm: #F6F5F3;
-  --color-canvas-deep: #E5E2DC;
-  --color-canvas-sunken: #D2CDC3;
-  --color-ink: #191816;
-  --color-ink-soft: #423F3B;
-  --color-ink-muted: #6C675F;
-  --color-ink-faint: #948E84;
-  --color-ink-ghost: #C7C1B7;
-  --color-accent: #B45309;
-  --color-accent-hover: #92400E;
-  --color-accent-subtle: rgba(180, 83, 9, 0.11);
-  --color-accent-muted: rgba(180, 83, 9, 0.25);
+  --color-canvas: #FBF6E8;
+  --color-canvas-warm: #F1E7CE;
+  --color-canvas-deep: #DED0AD;
+  --color-canvas-sunken: #C7B68C;
+  --color-ink: #211B11;
+  --color-ink-soft: #453924;
+  --color-ink-muted: #6B5A3C;
+  --color-ink-faint: #8D7C5F;
+  --color-ink-ghost: #C0B297;
+  --color-accent: #A84E08;
+  --color-accent-hover: #8B3F06;
+  --color-accent-subtle: rgba(168, 78, 8, 0.12);
+  --color-accent-muted: rgba(168, 78, 8, 0.26);
   --color-on-accent: #FFFFFF;
-  --cgui-rail-bg: #EFECE7;
-  --cgui-surface-elevated: #FFFFFF;
-  --glass-base-bg: rgba(255, 255, 255, 0.20);
-  --glass-thick-bg: rgba(246, 245, 243, 0.86);
-  --glass-thin-bg: rgba(240, 238, 234, 0.50);
-  --glass-bar-bg: rgba(255, 255, 255, 0.78);
-  --glass-edge: rgba(25, 24, 22, 0.10);
+  --cgui-rate-ink: #A84E08;
+  --cgui-rail-bg: #EADEC0;
+  --cgui-surface-elevated: #FFFDF7;
+  --cgui-user-bubble-bg: #F6ECD3;
+  --glass-base-bg: rgba(251, 246, 232, 0.24);
+  --glass-thick-bg: rgba(241, 231, 206, 0.88);
+  --glass-thin-bg: rgba(246, 236, 211, 0.56);
+  --glass-bar-bg: rgba(251, 246, 232, 0.82);
+  --glass-edge: rgba(33, 27, 17, 0.11);
 }
 :root[data-cgui-theme="amber-slate-dark"] {
-  --color-canvas: #141416;
-  --color-canvas-warm: #1C1B1E;
-  --color-canvas-deep: #34323A;
-  --color-canvas-sunken: #0F0F11;
-  --color-ink: #F5F3EE;
-  --color-ink-soft: #D8D3C8;
-  --color-ink-muted: #9E988C;
-  --color-ink-faint: #767066;
-  --color-ink-ghost: #4C4842;
-  --color-accent: #E5A93C;
-  --color-accent-hover: #F0BC5A;
-  --color-accent-subtle: rgba(229, 169, 60, 0.16);
-  --color-accent-muted: rgba(229, 169, 60, 0.30);
-  --color-on-accent: #151412;
-  --cgui-rail-bg: #101012;
-  --cgui-surface-elevated: #232226;
-  --glass-base-bg: rgba(28, 27, 30, 0.28);
-  --glass-thick-bg: rgba(28, 27, 30, 0.90);
-  --glass-thin-bg: rgba(42, 41, 47, 0.60);
-  --glass-bar-bg: rgba(20, 20, 22, 0.86);
-  --glass-edge: rgba(229, 169, 60, 0.14);
+  --color-canvas: #161922;
+  --color-canvas-warm: #1F2330;
+  --color-canvas-deep: #363C52;
+  --color-canvas-sunken: #101219;
+  --color-ink: #F7F4EC;
+  --color-ink-soft: #D8D4C8;
+  --color-ink-muted: #A5A194;
+  --color-ink-faint: #7A776C;
+  --color-ink-ghost: #4F4D47;
+  --color-accent: #E8AE3E;
+  --color-accent-hover: #F2BF5C;
+  --color-accent-subtle: rgba(232, 174, 62, 0.17);
+  --color-accent-muted: rgba(232, 174, 62, 0.30);
+  --color-on-accent: #14120C;
+  --cgui-rate-ink: #E8AE3E;
+  --cgui-rail-bg: #12141C;
+  --cgui-surface-elevated: #292E3E;
+  --cgui-user-bubble-bg: #252A38;
+  --glass-base-bg: rgba(31, 35, 48, 0.30);
+  --glass-thick-bg: rgba(31, 35, 48, 0.90);
+  --glass-thin-bg: rgba(41, 46, 62, 0.62);
+  --glass-bar-bg: rgba(22, 25, 34, 0.88);
+  --glass-edge: rgba(232, 174, 62, 0.15);
 }
 
 /* 6. 雾梅烟紫 Mist Plum */
 :root[data-cgui-theme="mist-plum-light"] {
-  --color-canvas: #FFFFFF;
-  --color-canvas-warm: #F7F5FA;
-  --color-canvas-deep: #E5E0EE;
-  --color-canvas-sunken: #D2C9E2;
-  --color-ink: #1C1824;
-  --color-ink-soft: #443B54;
-  --color-ink-muted: #6E6480;
-  --color-ink-faint: #968CA8;
-  --color-ink-ghost: #C9C1D6;
+  --color-canvas: #F8F0FA;
+  --color-canvas-warm: #ECDEF4;
+  --color-canvas-deep: #D8C2E6;
+  --color-canvas-sunken: #C1A4D4;
+  --color-ink: #21162B;
+  --color-ink-soft: #423054;
+  --color-ink-muted: #67517C;
+  --color-ink-faint: #89729E;
+  --color-ink-ghost: #BDAAD0;
   --color-accent: #6D28D9;
   --color-accent-hover: #5B21B6;
-  --color-accent-subtle: rgba(109, 40, 217, 0.10);
-  --color-accent-muted: rgba(109, 40, 217, 0.24);
+  --color-accent-subtle: rgba(109, 40, 217, 0.11);
+  --color-accent-muted: rgba(109, 40, 217, 0.25);
   --color-on-accent: #FFFFFF;
-  --cgui-rail-bg: #F0ECF7;
-  --cgui-surface-elevated: #FFFFFF;
-  --glass-base-bg: rgba(255, 255, 255, 0.20);
-  --glass-thick-bg: rgba(247, 245, 250, 0.86);
-  --glass-thin-bg: rgba(241, 238, 247, 0.50);
-  --glass-bar-bg: rgba(255, 255, 255, 0.78);
-  --glass-edge: rgba(28, 24, 36, 0.10);
+  --cgui-rate-ink: #6D28D9;
+  --cgui-rail-bg: #E4D3EF;
+  --cgui-surface-elevated: #FDFBFF;
+  --cgui-user-bubble-bg: #F0E2F7;
+  --glass-base-bg: rgba(248, 240, 250, 0.24);
+  --glass-thick-bg: rgba(236, 222, 244, 0.88);
+  --glass-thin-bg: rgba(240, 226, 247, 0.56);
+  --glass-bar-bg: rgba(248, 240, 250, 0.82);
+  --glass-edge: rgba(33, 22, 43, 0.11);
 }
 :root[data-cgui-theme="mist-plum-dark"] {
-  --color-canvas: #15131B;
-  --color-canvas-warm: #1C1924;
-  --color-canvas-deep: #352F47;
-  --color-canvas-sunken: #100E15;
-  --color-ink: #F4F1FA;
-  --color-ink-soft: #D5CEE3;
-  --color-ink-muted: #9B92B0;
-  --color-ink-faint: #736988;
-  --color-ink-ghost: #4B435E;
-  --color-accent: #A78BFA;
-  --color-accent-hover: #C4B5FD;
-  --color-accent-subtle: rgba(167, 139, 250, 0.16);
-  --color-accent-muted: rgba(167, 139, 250, 0.30);
-  --color-on-accent: #141021;
-  --cgui-rail-bg: #110F17;
-  --cgui-surface-elevated: #231F2E;
-  --glass-base-bg: rgba(28, 25, 36, 0.28);
-  --glass-thick-bg: rgba(28, 25, 36, 0.90);
-  --glass-thin-bg: rgba(42, 37, 56, 0.60);
-  --glass-bar-bg: rgba(21, 19, 27, 0.86);
-  --glass-edge: rgba(167, 139, 250, 0.14);
+  --color-canvas: #181022;
+  --color-canvas-warm: #231732;
+  --color-canvas-deep: #3C2A54;
+  --color-canvas-sunken: #110B19;
+  --color-ink: #F5EEFF;
+  --color-ink-soft: #D6C5EC;
+  --color-ink-muted: #A58FC4;
+  --color-ink-faint: #7A6699;
+  --color-ink-ghost: #4F3F6B;
+  --color-accent: #B394FC;
+  --color-accent-hover: #CBB4FD;
+  --color-accent-subtle: rgba(179, 148, 252, 0.17);
+  --color-accent-muted: rgba(179, 148, 252, 0.30);
+  --color-on-accent: #160F24;
+  --cgui-rate-ink: #B394FC;
+  --cgui-rail-bg: #130C1B;
+  --cgui-surface-elevated: #2F2042;
+  --cgui-user-bubble-bg: #2C1D3F;
+  --glass-base-bg: rgba(35, 23, 50, 0.30);
+  --glass-thick-bg: rgba(35, 23, 50, 0.90);
+  --glass-thin-bg: rgba(47, 32, 66, 0.62);
+  --glass-bar-bg: rgba(24, 16, 34, 0.88);
+  --glass-edge: rgba(179, 148, 252, 0.16);
 }
 
 /* 7. 冰川钴蓝 Glacier Cobalt */
 :root[data-cgui-theme="glacier-cobalt-light"] {
-  --color-canvas: #FFFFFF;
-  --color-canvas-warm: #F4F7FB;
-  --color-canvas-deep: #DCE4F0;
-  --color-canvas-sunken: #C4D2E6;
-  --color-ink: #0F172A;
-  --color-ink-soft: #334155;
-  --color-ink-muted: #64748B;
-  --color-ink-faint: #8A99AE;
-  --color-ink-ghost: #C0CCE0;
+  --color-canvas: #EAF3FC;
+  --color-canvas-warm: #D9E9F8;
+  --color-canvas-deep: #BED6EE;
+  --color-canvas-sunken: #A1C1E2;
+  --color-ink: #0F1E33;
+  --color-ink-soft: #273D59;
+  --color-ink-muted: #466080;
+  --color-ink-faint: #6A82A0;
+  --color-ink-ghost: #A3B8D1;
   --color-accent: #1D4ED8;
   --color-accent-hover: #1E40AF;
-  --color-accent-subtle: rgba(29, 78, 216, 0.10);
-  --color-accent-muted: rgba(29, 78, 216, 0.24);
+  --color-accent-subtle: rgba(29, 78, 216, 0.11);
+  --color-accent-muted: rgba(29, 78, 216, 0.25);
   --color-on-accent: #FFFFFF;
-  --cgui-rail-bg: #ECF1F8;
-  --cgui-surface-elevated: #FFFFFF;
-  --glass-base-bg: rgba(255, 255, 255, 0.20);
-  --glass-thick-bg: rgba(244, 247, 251, 0.86);
-  --glass-thin-bg: rgba(236, 241, 248, 0.50);
-  --glass-bar-bg: rgba(255, 255, 255, 0.78);
-  --glass-edge: rgba(15, 23, 42, 0.10);
+  --cgui-rate-ink: #1D4ED8;
+  --cgui-rail-bg: #CFE2F5;
+  --cgui-surface-elevated: #FAFCFF;
+  --cgui-user-bubble-bg: #DEEDFC;
+  --glass-base-bg: rgba(234, 243, 252, 0.24);
+  --glass-thick-bg: rgba(217, 233, 248, 0.88);
+  --glass-thin-bg: rgba(222, 237, 252, 0.56);
+  --glass-bar-bg: rgba(234, 243, 252, 0.82);
+  --glass-edge: rgba(15, 30, 51, 0.11);
 }
 :root[data-cgui-theme="glacier-cobalt-dark"] {
-  --color-canvas: #0E141F;
-  --color-canvas-warm: #141C2B;
-  --color-canvas-deep: #2A3954;
-  --color-canvas-sunken: #0A0F18;
-  --color-ink: #F1F5F9;
-  --color-ink-soft: #CBD5E1;
-  --color-ink-muted: #94A3B8;
-  --color-ink-faint: #697990;
-  --color-ink-ghost: #41516B;
+  --color-canvas: #0A1526;
+  --color-canvas-warm: #10213A;
+  --color-canvas-deep: #223B61;
+  --color-canvas-sunken: #070F1C;
+  --color-ink: #EDF4FF;
+  --color-ink-soft: #C2D5F0;
+  --color-ink-muted: #8BA6CC;
+  --color-ink-faint: #627EA6;
+  --color-ink-ghost: #3A5278;
   --color-accent: #60A5FA;
   --color-accent-hover: #93C5FD;
-  --color-accent-subtle: rgba(96, 165, 250, 0.16);
+  --color-accent-subtle: rgba(96, 165, 250, 0.17);
   --color-accent-muted: rgba(96, 165, 250, 0.30);
-  --color-on-accent: #0B1324;
-  --cgui-rail-bg: #0B101A;
-  --cgui-surface-elevated: #1B2538;
-  --glass-base-bg: rgba(20, 28, 43, 0.28);
-  --glass-thick-bg: rgba(20, 28, 43, 0.90);
-  --glass-thin-bg: rgba(34, 46, 69, 0.60);
-  --glass-bar-bg: rgba(14, 20, 31, 0.86);
-  --glass-edge: rgba(96, 165, 250, 0.14);
+  --color-on-accent: #0A1426;
+  --cgui-rate-ink: #60A5FA;
+  --cgui-rail-bg: #08111F;
+  --cgui-surface-elevated: #182E50;
+  --cgui-user-bubble-bg: #162B4B;
+  --glass-base-bg: rgba(16, 33, 58, 0.30);
+  --glass-thick-bg: rgba(16, 33, 58, 0.90);
+  --glass-thin-bg: rgba(24, 46, 80, 0.62);
+  --glass-bar-bg: rgba(10, 21, 38, 0.88);
+  --glass-edge: rgba(96, 165, 250, 0.16);
 }
 
 /* 8. 钛灰无彩 Titanium Mono */
 :root[data-cgui-theme="titanium-mono-light"] {
-  --color-canvas: #FFFFFF;
-  --color-canvas-warm: #F5F6F8;
-  --color-canvas-deep: #E1E4E8;
-  --color-canvas-sunken: #CBD0D8;
+  --color-canvas: #E7E9ED;
+  --color-canvas-warm: #DADDE3;
+  --color-canvas-deep: #C4C9D2;
+  --color-canvas-sunken: #AEB5C0;
   --color-ink: #111317;
-  --color-ink-soft: #374151;
-  --color-ink-muted: #6B7280;
-  --color-ink-faint: #9198A4;
-  --color-ink-ghost: #C4C9D2;
-  --color-accent: #334155;
-  --color-accent-hover: #1E293B;
-  --color-accent-subtle: rgba(51, 65, 85, 0.10);
-  --color-accent-muted: rgba(51, 65, 85, 0.22);
+  --color-ink-soft: #2E333C;
+  --color-ink-muted: #4D5461;
+  --color-ink-faint: #707885;
+  --color-ink-ghost: #A3AAB5;
+  --color-accent: #1E293B;
+  --color-accent-hover: #0F172A;
+  --color-accent-subtle: rgba(30, 41, 59, 0.11);
+  --color-accent-muted: rgba(30, 41, 59, 0.24);
   --color-on-accent: #FFFFFF;
-  --cgui-rail-bg: #ECEEF2;
-  --cgui-surface-elevated: #FFFFFF;
-  --glass-base-bg: rgba(255, 255, 255, 0.20);
-  --glass-thick-bg: rgba(245, 246, 248, 0.86);
-  --glass-thin-bg: rgba(236, 238, 242, 0.50);
-  --glass-bar-bg: rgba(255, 255, 255, 0.78);
-  --glass-edge: rgba(17, 19, 23, 0.10);
+  --cgui-rate-ink: #1E293B;
+  --cgui-rail-bg: #D1D5DC;
+  --cgui-surface-elevated: #F7F8FA;
+  --cgui-user-bubble-bg: #F0F2F5;
+  --glass-base-bg: rgba(231, 233, 237, 0.24);
+  --glass-thick-bg: rgba(218, 221, 227, 0.88);
+  --glass-thin-bg: rgba(240, 242, 245, 0.56);
+  --glass-bar-bg: rgba(231, 233, 237, 0.82);
+  --glass-edge: rgba(17, 19, 23, 0.11);
 }
 :root[data-cgui-theme="titanium-mono-dark"] {
-  --color-canvas: #121316;
-  --color-canvas-warm: #191B1F;
-  --color-canvas-deep: #303540;
-  --color-canvas-sunken: #0D0E10;
-  --color-ink: #F3F4F6;
-  --color-ink-soft: #D1D5DB;
-  --color-ink-muted: #9CA3AF;
-  --color-ink-faint: #707784;
-  --color-ink-ghost: #484E5A;
-  --color-accent: #CBD5E1;
-  --color-accent-hover: #E2E8F0;
-  --color-accent-subtle: rgba(203, 213, 225, 0.14);
-  --color-accent-muted: rgba(203, 213, 225, 0.26);
-  --color-on-accent: #121316;
-  --cgui-rail-bg: #0E0F12;
-  --cgui-surface-elevated: #202329;
-  --glass-base-bg: rgba(25, 27, 31, 0.28);
-  --glass-thick-bg: rgba(25, 27, 31, 0.90);
-  --glass-thin-bg: rgba(39, 43, 51, 0.60);
-  --glass-bar-bg: rgba(18, 19, 22, 0.86);
-  --glass-edge: rgba(203, 213, 225, 0.13);
+  --color-canvas: #0C0D0F;
+  --color-canvas-warm: #14161A;
+  --color-canvas-deep: #2A2E37;
+  --color-canvas-sunken: #07080A;
+  --color-ink: #F5F6F8;
+  --color-ink-soft: #CFD3DA;
+  --color-ink-muted: #989FA9;
+  --color-ink-faint: #6D7480;
+  --color-ink-ghost: #444A54;
+  --color-accent: #D0D7E2;
+  --color-accent-hover: #E5E9F0;
+  --color-accent-subtle: rgba(208, 215, 226, 0.15);
+  --color-accent-muted: rgba(208, 215, 226, 0.28);
+  --color-on-accent: #0E1014;
+  --cgui-rate-ink: #D0D7E2;
+  --cgui-rail-bg: #090A0C;
+  --cgui-surface-elevated: #1E2127;
+  --cgui-user-bubble-bg: #1B1E23;
+  --glass-base-bg: rgba(20, 22, 26, 0.30);
+  --glass-thick-bg: rgba(20, 22, 26, 0.90);
+  --glass-thin-bg: rgba(30, 33, 39, 0.62);
+  --glass-bar-bg: rgba(12, 13, 15, 0.88);
+  --glass-edge: rgba(208, 215, 226, 0.14);
 }
 
 /* 9. 焙铜暖啡 Espresso Copper */
 :root[data-cgui-theme="espresso-copper-light"] {
-  --color-canvas: #FAF9F7;
-  --color-canvas-warm: #F3F0EC;
-  --color-canvas-deep: #E2DBD2;
-  --color-canvas-sunken: #CEC4B8;
-  --color-ink: #1F1A17;
-  --color-ink-soft: #4A403A;
-  --color-ink-muted: #786B62;
-  --color-ink-faint: #9E8F84;
-  --color-ink-ghost: #CFC5BC;
-  --color-accent: #9A4D24;
-  --color-accent-hover: #7E3D1B;
-  --color-accent-subtle: rgba(154, 77, 36, 0.11);
-  --color-accent-muted: rgba(154, 77, 36, 0.25);
+  --color-canvas: #F3ECE3;
+  --color-canvas-warm: #E6D9C9;
+  --color-canvas-deep: #D2C0AA;
+  --color-canvas-sunken: #BCA68C;
+  --color-ink: #231912;
+  --color-ink-soft: #473529;
+  --color-ink-muted: #6B5444;
+  --color-ink-faint: #8D7463;
+  --color-ink-ghost: #BFAA9A;
+  --color-accent: #9A4A20;
+  --color-accent-hover: #7D3B18;
+  --color-accent-subtle: rgba(154, 74, 32, 0.12);
+  --color-accent-muted: rgba(154, 74, 32, 0.26);
   --color-on-accent: #FFFFFF;
-  --cgui-rail-bg: #ECE7E0;
-  --cgui-surface-elevated: #FFFFFF;
-  --glass-base-bg: rgba(250, 249, 247, 0.20);
-  --glass-thick-bg: rgba(243, 240, 236, 0.86);
-  --glass-thin-bg: rgba(236, 231, 224, 0.50);
-  --glass-bar-bg: rgba(250, 249, 247, 0.78);
-  --glass-edge: rgba(31, 26, 23, 0.10);
+  --cgui-rate-ink: #9A4A20;
+  --cgui-rail-bg: #DED0BE;
+  --cgui-surface-elevated: #FCF8F2;
+  --cgui-user-bubble-bg: #ECDFCF;
+  --glass-base-bg: rgba(243, 236, 227, 0.24);
+  --glass-thick-bg: rgba(230, 217, 201, 0.88);
+  --glass-thin-bg: rgba(236, 223, 207, 0.56);
+  --glass-bar-bg: rgba(243, 236, 227, 0.82);
+  --glass-edge: rgba(35, 25, 18, 0.11);
 }
 :root[data-cgui-theme="espresso-copper-dark"] {
-  --color-canvas: #171412;
-  --color-canvas-warm: #1F1B18;
-  --color-canvas-deep: #3A322C;
-  --color-canvas-sunken: #110E0D;
-  --color-ink: #F5EFE9;
-  --color-ink-soft: #D8CDC3;
-  --color-ink-muted: #A19388;
-  --color-ink-faint: #7A6D63;
-  --color-ink-ghost: #4F453E;
-  --color-accent: #E0915E;
-  --color-accent-hover: #ECA67A;
-  --color-accent-subtle: rgba(224, 145, 94, 0.17);
-  --color-accent-muted: rgba(224, 145, 94, 0.30);
-  --color-on-accent: #1A130F;
-  --cgui-rail-bg: #120F0D;
-  --cgui-surface-elevated: #27221E;
-  --glass-base-bg: rgba(31, 27, 24, 0.28);
-  --glass-thick-bg: rgba(31, 27, 24, 0.90);
-  --glass-thin-bg: rgba(47, 41, 36, 0.60);
-  --glass-bar-bg: rgba(23, 20, 18, 0.86);
-  --glass-edge: rgba(224, 145, 94, 0.14);
+  --color-canvas: #1C140E;
+  --color-canvas-warm: #281D15;
+  --color-canvas-deep: #453326;
+  --color-canvas-sunken: #130D09;
+  --color-ink: #F8EFE6;
+  --color-ink-soft: #DECBB8;
+  --color-ink-muted: #B09984;
+  --color-ink-faint: #856F5C;
+  --color-ink-ghost: #574639;
+  --color-accent: #E3925C;
+  --color-accent-hover: #EEA778;
+  --color-accent-subtle: rgba(227, 146, 92, 0.17);
+  --color-accent-muted: rgba(227, 146, 92, 0.30);
+  --color-on-accent: #1B120C;
+  --cgui-rate-ink: #E3925C;
+  --cgui-rail-bg: #150F0A;
+  --cgui-surface-elevated: #36271C;
+  --cgui-user-bubble-bg: #33241A;
+  --glass-base-bg: rgba(40, 29, 21, 0.30);
+  --glass-thick-bg: rgba(40, 29, 21, 0.90);
+  --glass-thin-bg: rgba(54, 39, 28, 0.62);
+  --glass-bar-bg: rgba(28, 20, 14, 0.88);
+  --glass-edge: rgba(227, 146, 92, 0.16);
 }
 
 /* 叠加 T1 自定义皮肤时，弹层背景跟随皮肤 --color-canvas（位于全部 48 个命名主题之后、T2 皮肤样式表之前）。 */
@@ -1990,7 +2032,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.42);
 }
 :where(:root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-theme^="wechat-"]):not([data-cgui-skin])) .chat-user-bubble {
-  background: var(--cgui-surface-elevated);
+  background: var(--cgui-user-bubble-bg, var(--cgui-surface-elevated));
   border-color: var(--cg-border-subtle);
   border-radius: 12px 12px 4px 12px;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
@@ -2007,61 +2049,28 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   border-top-color: var(--cgui-brand);
 }
 
-/* r276/r277/r299: 左侧快捷面板微悬浮卡片质感 + 祖先容器查询在极窄侧栏自动 3 列防英文标签截断 */
+/* r325: 左侧明文直列导航、双列其余工具容器查询（12.5rem 自动折单列）与皮肤控件隔离 */
 [data-cgui="panel-dock"] { container-type: inline-size; }
-@container (max-width: 196px) {
-  .cgui-quick-panels-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+@container (max-width: 12.5rem) {
+  .cgui-more-panels-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
-.cgui-quick-tile {
+[data-cgui="panel-dock"] button[data-cgui-dock-ctrl="1"] {
   background: transparent;
-  color: var(--color-ink-soft);
-  border-radius: var(--radius-panel);
-  border: 1px solid transparent;
   box-shadow: none;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+  border-color: transparent;
 }
-.cgui-quick-tile:hover:not(.is-active) {
+[data-cgui="panel-dock"] button[data-cgui-dock-ctrl="1"]:hover {
   background: var(--cg-hover);
-  color: var(--color-ink);
-  border-color: transparent;
-  box-shadow: none;
 }
-.cgui-quick-tile.is-active {
-  background: var(--cgui-surface-elevated);
-  color: var(--color-ink);
-  border-color: var(--cg-border-subtle);
-  font-weight: 500;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+.cgui-session-header { container-type: inline-size; }
+@container (max-width: 540px) {
+  .cgui-session-header .cgui-ctx-hit-prefix { display: none; }
 }
-:root[data-theme="dark"] .cgui-quick-tile,
-:root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile {
-  background: transparent;
-  border-color: transparent;
-  box-shadow: none;
-}
-:root[data-theme="dark"] .cgui-quick-tile:hover:not(.is-active),
-:root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile:hover:not(.is-active) {
-  background: var(--cg-hover);
-  color: var(--color-ink);
-  border-color: transparent;
-  box-shadow: none;
-}
-:root[data-theme="dark"] .cgui-quick-tile.is-active,
-:root[data-theme="auto"]:where([data-theme-system="dark"]) .cgui-quick-tile.is-active {
-  background: var(--cgui-surface-elevated);
-  color: var(--color-ink);
-  border-color: rgba(255, 255, 255, 0.09);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
-}
-:root[data-cgui-theme^="glass-classic"] .cgui-quick-tile {
-  border-radius: 10px;
-  -webkit-backdrop-filter: var(--backdrop-soft);
-  backdrop-filter: var(--backdrop-soft);
-}
-:root[data-cgui-theme^="glass-classic"] .cgui-quick-tile.is-active {
-  background: var(--glass-thick-bg);
+@container (max-width: 420px) {
+  .cgui-session-header .cgui-breadcrumb-parent,
+  .cgui-session-header .cgui-breadcrumb-sep { display: none; }
 }
 
 /* r276: 面板拖拽期间暂停过渡动画与 iframe 指针事件，保障 120fps 零卡顿跟手 */
@@ -2078,15 +2087,22 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 /* r13-p2-18:顶栏控件统一高度 —— 面板坞按钮(图标+标签两行)34px,而
    provider/model/力度/远程 只有 24.5-27px,一排高低不齐(导入皮肤后尤其明显)。
    按语义锚点统一,零 JSX 改动;内部仍各自居中。 */
-:root { --topbar-control-h: 28px; }
+:root { --topbar-control-h: clamp(28px, 1.75rem, 32px); }
 [data-cgui="topbar"] [data-cgui="provider-selector"] > button,
-[data-cgui="topbar"] [data-cgui="effort-selector"] > button,
 [data-cgui="topbar"] [data-cgui="mode-selector"] > button,
 [data-cgui="topbar"] [data-cgui="theme-btn"],
 [data-cgui="topbar"] [data-tour="remote-control"] > button {
   height: var(--topbar-control-h);
   display: inline-flex;
   align-items: center;
+}
+
+/* r325 模块 10: 免疫第三方皮肤针对旧工具栏胶囊写的固定宽/高/行内样式 */
+.glass-popover [data-cgui="effort-selector"] {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: none;
 }
 
 /* r275/r296: macOS Overlay 标题栏非全屏态左安全区避让原生红黄绿灯（原生全屏时自动移除 data-cgui-mac-overlay；
@@ -2405,16 +2421,12 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item::before {
   display: none;
 }
-:root[data-cgui-theme^="glass-classic"] [data-cgui="session-active-dot"],
-:root[data-cgui-skin] [data-cgui="session-active-dot"] {
-  display: none;
-}
 @media (min-width: 768px) {
-  :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active + [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
+  :root:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .sidebar-item.active [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
     background: var(--cgui-surface-elevated);
   }
-  :root[data-cgui-theme^="glass-classic"] .sidebar-item.active + [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]),
-  :root[data-cgui-skin] .sidebar-item.active + [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
+  :root[data-cgui-theme^="glass-classic"] .sidebar-item.active [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]),
+  :root[data-cgui-skin] .sidebar-item.active [data-cgui="session-actions"] [data-testid="session-actions-btn"]:not(:hover):not([aria-expanded="true"]) {
     background: transparent;
   }
 }
@@ -2680,7 +2692,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 .stagger > *:nth-child(5) { animation-delay: 160ms; }
 
 /* ── Markdown content ────────────────────────────────────────── */
-.markdown-content { line-height: 1.7; color: var(--color-ink-soft); }
+.markdown-content { line-height: 1.65; color: var(--color-ink-soft); }
 /* r158:行内代码淡底取主题派生色(深浅主题同一条规则,不再另写深色覆盖);文字色继承正文 */
 .markdown-content code {
   background: var(--cg-fill-2);
@@ -2700,7 +2712,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   margin: 12px 0; max-width: 100%; overflow-x: auto;
   border: 1px solid var(--cg-line); border-radius: 10px;
 }
-.md-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; }
+.md-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.8125rem; }
 .md-th {
   padding: 8px 12px; text-align: left; font-weight: 600; color: var(--color-ink-soft);
   background: var(--cg-fill); border-bottom: 1px solid var(--cg-line);
@@ -2716,7 +2728,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   gap: 4px;
   padding: 2px 8px;
   border-radius: 9999px;
-  font-size: 10px;
+  font-size: 0.75rem;
   font-weight: 500;
   background: var(--cg-hover-strong);
   color: var(--color-ink-soft);
@@ -2744,14 +2756,15 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   border: none;
   border-radius: var(--radius-control);
   box-shadow: var(--shadow-accent);
-  transition: transform 0.12s ease, box-shadow 0.18s ease, background 0.18s ease;
+  transition: transform 0.12s ease, box-shadow 0.18s ease;
 }
 .btn-accent:hover { background: var(--color-accent-hover); box-shadow: var(--shadow-accent-hover); }
 .btn-accent:active { transform: scale(0.98); }
 .btn-accent:disabled {
-  background: var(--cg-hover-strong);
-  color: var(--color-ink-faint);
+  background: var(--color-accent);
+  color: var(--color-on-accent, white);
   box-shadow: none;
+  cursor: not-allowed;
 }
 :root[data-cgui-skin] [data-cgui="send-btn"]:disabled,
 :root[data-cgui-skin] [data-testid="home-send"]:disabled {
@@ -2781,7 +2794,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   input,
   textarea,
   select {
-    font-size: max(16px, calc(16px / var(--ui-zoom, 1))) !important;
+    font-size: max(16px, 0.875rem) !important;
   }
 
   .cgui-mobile-root {
@@ -2799,7 +2812,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
      own overflow-x-auto; this is the inline/prose safety net. */
   .markdown-content { overflow-wrap: anywhere; word-break: break-word; }
   .markdown-content pre { max-width: 100%; }
-  .markdown-content table { font-size: 12px; }
+  .markdown-content table { font-size: 0.75rem; }
 
   .mobile-topbar {
     height: 48px;
@@ -3475,6 +3488,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   container: cgui-composer-shell / inline-size;
 }
 .cgui-composer-tools { container-type: inline-size; }
+.cgui-composer-tools .cgui-model-icon { display: none; }
 @container (max-width: 460px) {
   .cgui-model-label { max-width: 82px; }
 }
@@ -3503,16 +3517,15 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 }
 @container (max-width: 280px) {
   .cgui-model-label { display: none; }
+  .cgui-composer-tools .cgui-model-icon { display: inline-flex; }
   .cgui-composer-tools .ctrl-caret { display: none; }
   .cgui-composer-tools .cgui-composer-spacer { min-width: 2px; }
   .cgui-composer-tools [data-cgui="model-selector"],
-  .cgui-composer-tools [data-cgui="mode-selector"],
-  .cgui-composer-tools [data-cgui="effort-selector"] {
+  .cgui-composer-tools [data-cgui="mode-selector"] {
     flex-shrink: 0;
   }
   .cgui-composer-tools [data-cgui="model-selector"] > button,
-  .cgui-composer-tools [data-cgui="mode-selector"] > button,
-  .cgui-composer-tools [data-cgui="effort-selector"] > button {
+  .cgui-composer-tools [data-cgui="mode-selector"] > button {
     padding-left: 5px;
     padding-right: 5px;
   }
@@ -3540,8 +3553,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   .cgui-composer-tools .ctrl-caret { display: none; }
   .cgui-composer-tools .cgui-composer-spacer { min-width: 2px; }
   .cgui-composer-tools [data-cgui="model-selector"] > button,
-  .cgui-composer-tools [data-cgui="mode-selector"] > button,
-  .cgui-composer-tools [data-cgui="effort-selector"] > button {
+  .cgui-composer-tools [data-cgui="mode-selector"] > button {
     padding-left: 4px;
     padding-right: 4px;
   }
@@ -3574,36 +3586,36 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 .tc-card[data-status="ok"] .tc-icon { color: color-mix(in srgb, var(--color-success) 78%, var(--color-ink-faint)); }
 .tc-card[data-status="err"] .tc-icon { color: var(--color-error); }
 .tc-name {
-  flex: none; font: 500 10.5px/1 var(--font-mono); padding: 3px 6px; border-radius: 5px;
+  flex: none; font: 500 0.75rem/1 var(--font-mono); padding: 3px 6px; border-radius: 5px;
   background: var(--cg-fill-2); color: inherit; white-space: nowrap;
 }
 .tc-title {
   flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  font-size: 12.5px; color: inherit;
+  font-size: 0.8125rem; color: inherit;
 }
-.tc-title.tc-mono { font-family: var(--font-mono); font-size: 12px; }
+.tc-title.tc-mono { font-family: var(--font-mono); font-size: 0.8125rem; }
 .tc-meta {
   flex: none; display: flex; align-items: center; gap: 8px; white-space: nowrap;
-  font: 11px/1 var(--font-mono); color: inherit;
+  font: 0.75rem/1 var(--font-mono); color: inherit;
 }
 .tc-meta:empty { display: none; }
 .tc-add { color: var(--color-success); font-weight: 600; }
 .tc-del { color: var(--color-error); font-weight: 600; }
 .tc-body { padding: 0 11px 11px; min-width: 0; }
-.tc-sub { font-size: 10.5px; color: var(--color-ink-muted); margin-bottom: 6px; }
+.tc-sub { font-size: 0.75rem; color: var(--color-ink-muted); margin-bottom: 6px; }
 .tc-block {
   margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--cg-code-bg);
-  border: 1px solid var(--cg-line); font: 11.5px/1.6 var(--font-mono);
+  border: 1px solid var(--cg-line); font: 0.8125rem/1.6 var(--font-mono);
   color: var(--color-ink-soft); overflow: auto;
 }
 .tc-block-err { border-color: color-mix(in srgb, var(--color-error) 38%, var(--cg-line)); color: var(--color-error); }
-.tc-label { font-size: 9.5px; letter-spacing: .06em; color: var(--color-ink-muted); margin-bottom: 4px; }
+.tc-label { font-size: 0.6875rem; letter-spacing: .06em; color: var(--color-ink-muted); margin-bottom: 4px; }
 
 /* 终端块(Bash) */
 .tc-term { border-radius: 9px; background: var(--cg-code-bg); border: 1px solid var(--cg-line); overflow: hidden; min-width: 0; }
 .tc-term-cmd {
   display: flex; gap: 9px; align-items: flex-start; padding: 8px 10px;
-  font: 12px/1.6 var(--font-mono); border-bottom: 1px solid var(--cg-line); min-width: 0;
+  font: 0.8125rem/1.6 var(--font-mono); border-bottom: 1px solid var(--cg-line); min-width: 0;
 }
 .tc-term-cmd:last-child { border-bottom: 0; }
 .tc-prompt { color: var(--color-ink-muted); user-select: none; flex: none; }
@@ -3614,18 +3626,18 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
    (默认深色的强调色是深灰 #52525B、暖色浅色是橙),混一半正文色保住色调又够清楚。 */
 .tc-tok-num { color: color-mix(in srgb, var(--color-accent) 50%, var(--color-ink)); }
 .tc-term-out {
-  margin: 0; padding: 8px 10px; font: 11.5px/1.65 var(--font-mono); color: var(--color-ink-soft);
+  margin: 0; padding: 8px 10px; font: 0.8125rem/1.65 var(--font-mono); color: var(--color-ink-soft);
   white-space: pre-wrap; word-break: break-word; max-height: 210px; overflow: auto;
 }
 .tc-term-foot {
   display: flex; gap: 14px; padding: 5px 10px; border-top: 1px solid var(--cg-line);
-  font: 11px/1.3 var(--font-mono); color: var(--color-ink-muted);
+  font: 0.75rem/1.3 var(--font-mono); color: var(--color-ink-muted);
 }
 /* 错误色混 30% 正文色:纯错误色小字在不少主题的代码底上不到 4.5:1(nord 等),混后仍明显偏红 */
 .tc-term-foot[data-ok="false"] { color: color-mix(in srgb, var(--color-error) 70%, var(--color-ink)); }
 .tc-copy {
   margin-left: auto; flex: none; border: 0; background: transparent; color: var(--color-ink-muted);
-  font: 11px/1.4 var(--font-ui); padding: 1px 7px; border-radius: 6px; cursor: pointer;
+  font: 0.75rem/1.4 var(--font-ui); padding: 1px 7px; border-radius: 6px; cursor: pointer;
 }
 .tc-copy:hover { background: var(--cg-fill-2); color: var(--color-ink); }
 .tc-copy[data-copied="true"] { color: var(--color-success); }
@@ -3645,18 +3657,18 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 .tc-code.tc-code-folds { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
 .tc-code-bar {
   display: flex; align-items: center; gap: 8px; flex: none; min-width: 0;
-  padding: 5px 8px 5px 12px; border-bottom: 1px solid var(--cg-line);
-  font: 12px/1.4 var(--font-ui); color: var(--color-ink-muted); white-space: normal;
+  padding: 6px 10px 6px 12px; border-bottom: 1px solid var(--cg-line);
+  font: 0.75rem/1.4 var(--font-ui); color: var(--color-ink-muted); white-space: normal;
 }
 .tc-code-lang {
-  font: 500 11px/1 var(--font-mono); padding: 3px 6px; border-radius: 5px;
-  background: var(--cg-fill-2); color: var(--color-ink-soft);
+  font: 500 0.75rem/1 var(--font-mono); padding: 0; border-radius: 0;
+  background: transparent; color: var(--color-ink-muted);
 }
 .tc-code-sp { flex: 1; }
 .tc-code-bar .tc-copy { margin-left: 0; }
 .tc-code-run {
   display: inline-flex; align-items: center; gap: 4px; flex: none; border: 0; background: transparent;
-  color: var(--color-ink-muted); font: 11px/1.4 var(--font-ui); padding: 1px 7px; border-radius: 6px; cursor: pointer;
+  color: var(--color-ink-muted); font: 0.75rem/1.4 var(--font-ui); padding: 1px 7px; border-radius: 6px; cursor: pointer;
   transition: color .15s, background-color .15s;
 }
 .tc-code-run:hover { background: var(--cg-fill-2); color: var(--color-ink); }
@@ -3664,7 +3676,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
 .tc-code > .tc-code-body {
   display: block; margin: 0; padding: 12px 14px; min-width: 0;
   overflow-x: auto; white-space: pre; tab-size: 4;
-  font: 12.5px/1.68 var(--font-mono); color: var(--color-ink-soft);
+  font: 0.8125rem/1.65 var(--font-mono); color: var(--color-ink-soft);
   background: transparent; border-radius: 0;
 }
 /* 折叠按钮:底部「展开剩余 N 行 ▾ / 收起」接在块下沿;展开后右上角另有「收起 ▴」(避开工具条) */
@@ -3672,7 +3684,7 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   display: block; width: 100%; padding: 6px; cursor: pointer;
   border: 1px solid var(--cg-line); border-top: 0; border-radius: 0 0 var(--radius-panel) var(--radius-panel);
   background: var(--cg-fill); color: var(--color-ink-muted);
-  font: 12px/1.4 var(--font-ui); transition: color .15s, background-color .15s;
+  font: 0.75rem/1.4 var(--font-ui); transition: color .15s, background-color .15s;
 }
 :root[data-cgui-theme^="glass-classic"] .tc-code-more {
   border-radius: 0 0 11px 11px;
@@ -3682,12 +3694,12 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   position: absolute; top: 40px; right: 10px; z-index: 10; cursor: pointer;
   border: 1px solid var(--cg-line); border-radius: 6px; padding: 1px 7px;
   background: var(--cg-code-bg); color: var(--color-ink-muted);
-  font: 11px/1.4 var(--font-ui); transition: color .15s, background-color .15s;
+  font: 0.75rem/1.4 var(--font-ui); transition: color .15s, background-color .15s;
 }
 .tc-code-up:hover { background: color-mix(in srgb, var(--color-ink) 8%, var(--cg-code-bg)); color: var(--color-ink); }
 
 /* Diff(DiffViewer:Edit 卡、文件改动面板、界面生成的 diff 共用) */
-.tc-diff { border: 1px solid var(--cg-line); border-radius: 9px; overflow: hidden; font: 11.5px/1.65 var(--font-mono); min-width: 0; }
+.tc-diff { border: 1px solid var(--cg-line); border-radius: 9px; overflow: hidden; font: 0.8125rem/1.65 var(--font-mono); min-width: 0; }
 .tc-diff-file {
   display: flex; align-items: center; gap: 10px; padding: 5px 10px; min-width: 0;
   background: var(--cg-fill); border-bottom: 1px solid var(--cg-line); color: var(--color-ink-muted);

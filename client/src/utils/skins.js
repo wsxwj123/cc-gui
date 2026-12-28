@@ -5,6 +5,7 @@
 import { setIconOverrides } from './iconOverrides.js';
 import { useStore } from '../stores/sessionStore.js';
 import { disposeSkinMediaSubscribers } from './mediaBridge.js';
+import { ensureResizeStylesOnTop } from './resizeGuard.js';
 
 // 与 server/utils/skin-validate.js 的 SKIN_TOKENS/SKIN_TOKENS_REJECTED_V1 逐字一致
 // (单测跨文件钉死;客户端复制而非 import server 文件,避免打包边界纠缠)。
@@ -387,6 +388,19 @@ export async function loadT2(id, manifest, texts = null, gen = null) {
     document.head.appendChild(node);
     t2.styleNodes.push(node);
   }
+  ensureResizeStylesOnTop();
+  // 切换皮肤瞬间屏蔽 1 帧过渡并同步提交初始几何，避免重型皮肤 transition: all !important 导致面板蠕动；
+  // 随后立即移除，不影响皮肤自身后续任何交互过渡动画。
+  let snapStyle = null;
+  try {
+    snapStyle = document.createElement('style');
+    snapStyle.setAttribute('data-cgui-skin-snap', '1');
+    snapStyle.textContent = ':root:not(#__cgui_never__):not(#__cgui_never__):not(#__cgui_never__) *, :root:not(#__cgui_never__):not(#__cgui_never__):not(#__cgui_never__) *::before, :root:not(#__cgui_never__):not(#__cgui_never__):not(#__cgui_never__) *::after { transition: none !important; transition-duration: 0s !important; }';
+    document.head.appendChild(snapStyle);
+    void document.documentElement.offsetHeight;
+  } catch {} finally {
+    try { snapStyle?.remove(); } catch {}
+  }
   skinTrace('loadT2:styles-appended', { id, gen, n: t2.styleNodes.length });
   if (js) {
     // Blob-URL 经典脚本(对齐 dsh 执行模型);皮肤脚本用 window.__cguiSkinDispose 注册卸载器。
@@ -419,7 +433,7 @@ export async function loadT2(id, manifest, texts = null, gen = null) {
 // 皮肤存活期间用户换主题写的 data-theme / data-cgui-theme(或 --ui-zoom 等 style 内的
 // app 变量)会被当成「皮肤/第三方新增」误删,停用皮肤=把用户主题设置摘掉。style 由
 // clearVars(appliedVars)精确清皮肤变量,这里只豁免「整段不摘除」。
-const APP_ATTRS = new Set(['data-theme', 'data-cgui-theme', 'data-theme-system', 'style']);
+const APP_ATTRS = new Set(['data-theme', 'data-cgui-theme', 'data-theme-system', 'data-cgui-resizing', 'data-cgui-font-scale', 'style']);
 
 /** 卸载 T2:①皮肤自注册 disposer → ②标记节点逐项移除 → ③documentElement 属性按双快照 diff 还原。 */
 export function disposeT2() {

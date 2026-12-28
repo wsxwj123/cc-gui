@@ -79,8 +79,8 @@ function ComputerUseCard({ onChanged }) {
   if (!st.supported) {
     return (
       <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 mb-2">
-        <div className="text-[12px] text-ink font-body font-medium">桌面操控(computer use)</div>
-        <div data-testid="cu-card-subtitle" className="text-[10.5px] text-ink-faint font-body leading-snug mt-0.5">
+        <div className="text-[0.8125rem] text-ink font-body font-medium">桌面操控(computer use)</div>
+        <div data-testid="cu-card-subtitle" className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5">
           当前平台({st.platform})不支持:没有可用的执行层
         </div>
       </div>
@@ -159,19 +159,19 @@ function ComputerUseCard({ onChanged }) {
     } catch { /* 打开失败不影响面板 */ }
   };
 
-  const toneWarn = 'mt-2 text-[10.5px] font-body leading-snug border rounded px-2 py-1.5 text-amber-700 border-amber-500/30 bg-amber-500/10';
-  const toneErr = 'mt-2 text-[10.5px] font-body leading-snug border rounded px-2 py-1.5 text-error border-error/30 bg-error/10';
-  const toneMuted = 'mt-2 text-[10.5px] font-body leading-snug border rounded px-2 py-1.5 text-ink-faint border-canvas-deep bg-canvas';
+  const toneWarn = 'mt-2 text-[0.75rem] font-body leading-snug border rounded px-2 py-1.5 text-amber-700 border-amber-500/30 bg-amber-500/10';
+  const toneErr = 'mt-2 text-[0.75rem] font-body leading-snug border rounded px-2 py-1.5 text-error border-error/30 bg-error/10';
+  const toneMuted = 'mt-2 text-[0.75rem] font-body leading-snug border rounded px-2 py-1.5 text-ink-faint border-canvas-deep bg-canvas';
 
   return (
     <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 mb-2">
       <div className="flex items-center justify-between">
         <div className="min-w-0">
-          <div className="text-[12px] text-ink font-body font-medium flex items-center gap-1.5">
+          <div className="text-[0.8125rem] text-ink font-body font-medium flex items-center gap-1.5">
             桌面操控(computer use)
-            {enabled && <span className="text-[10px] text-green-600">● 已启用</span>}
+            {enabled && <span className="text-[0.75rem] text-green-600">● 已启用</span>}
           </div>
-          <div data-testid="cu-card-subtitle" className="text-[10.5px] text-ink-faint font-body leading-snug mt-0.5">
+          <div data-testid="cu-card-subtitle" className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5">
             {CU_ENGINE_SUBTITLE}
           </div>
         </div>
@@ -179,17 +179,17 @@ function ComputerUseCard({ onChanged }) {
           {enabled ? (
             <>
               <button onClick={runDoctor} disabled={!!busy}
-                className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50">
+                className="px-2 py-1 rounded-md text-[0.75rem] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50">
                 {busy === 'doctor' ? '检测中…' : '环境自检'}
               </button>
               <button onClick={uninstall} disabled={!!busy}
-                className="px-2 py-1 rounded-md text-[10px] text-error hover:bg-error/10 font-body transition-colors disabled:opacity-50">
+                className="px-2 py-1 rounded-md text-[0.75rem] text-error hover:bg-error/10 font-body transition-colors disabled:opacity-50">
                 卸载
               </button>
             </>
           ) : (
             <button onClick={install} disabled={!!busy}
-              className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[10px] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50">
+              className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50">
               {busy === 'install' ? '安装中…' : '安装'}
             </button>
           )}
@@ -219,11 +219,11 @@ function ComputerUseCard({ onChanged }) {
           </div>
           <div className="flex items-center gap-1.5 mt-1.5">
             <button type="button" data-testid="cu-open-settings" onClick={() => openSettings(perm.pane)}
-              className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors">
+              className="px-2 py-1 rounded-md text-[0.75rem] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors">
               {CU_PERM_OPEN}
             </button>
             <button type="button" data-testid="cu-recheck" onClick={runDoctor} disabled={!!busy}
-              className="px-2 py-1 rounded-md text-[10px] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50">
+              className="px-2 py-1 rounded-md text-[0.75rem] text-ink-muted hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50">
               {CU_RECHECK}
             </button>
           </div>
@@ -248,13 +248,13 @@ function ComputerUseCard({ onChanged }) {
           className={`mt-0.5 shrink-0 w-9 h-5 rounded-full transition-colors relative ${third ? 'bg-accent' : 'bg-ink-faint/30'} disabled:opacity-50`}>
           <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${third ? 'left-[18px]' : 'left-0.5'}`} />
         </button>
-        <div data-testid="cu-thirdparty-label" className="text-[10.5px] text-ink-muted font-body leading-snug">{CU_THIRD_PARTY_LABEL}</div>
+        <div data-testid="cu-thirdparty-label" className="text-[0.75rem] text-ink-muted font-body leading-snug">{CU_THIRD_PARTY_LABEL}</div>
       </div>
 
       {enabled && <CuGrants appIdKind={st.appIdKind || 'bundleId'} />}
-      {err && <div className="mt-2 text-[10.5px] text-error font-body">{err}</div>}
+      {err && <div className="mt-2 text-[0.75rem] text-error font-body">{err}</div>}
       {doctor && (
-        <pre className="mt-2 text-[10px] font-mono whitespace-pre-wrap break-all leading-snug max-h-40 overflow-auto text-ink-soft border border-canvas-deep rounded p-2">
+        <pre className="mt-2 text-[0.75rem] font-mono whitespace-pre-wrap break-all leading-snug max-h-40 overflow-auto text-ink-soft border border-canvas-deep rounded p-2">
           {JSON.stringify(doctor, null, 1)}
         </pre>
       )}
@@ -307,10 +307,10 @@ function PingButton({ name }) {
         <div className="absolute left-0 right-0 top-full mt-1 z-[60] max-h-56 overflow-auto rounded-lg border border-error/30 bg-canvas shadow-popover p-2.5"
           onClick={(e) => e.stopPropagation()}>
           <div className="flex items-center justify-between mb-1.5">
-            <span className="text-[11px] text-error font-body font-medium">连接失败原因</span>
+            <span className="text-[0.75rem] text-error font-body font-medium">连接失败原因</span>
             <button onClick={(e) => { e.stopPropagation(); setState(null); }} className="text-ink-faint hover:text-ink"><X size={11} /></button>
           </div>
-          <pre className="text-[10px] text-ink-soft font-mono whitespace-pre-wrap break-all leading-snug">{detail}</pre>
+          <pre className="text-[0.75rem] text-ink-soft font-mono whitespace-pre-wrap break-all leading-snug">{detail}</pre>
         </div>
       )}
     </span>
@@ -826,7 +826,7 @@ export function MCPPanel() {
     const cmdLine = mcpjsonCommandLine(a);
     return (
       <>
-        <div className="flex items-center gap-1.5 mt-1.5 text-[10.5px] font-body">
+        <div className="flex items-center gap-1.5 mt-1.5 text-[0.75rem] font-body">
           <span className={`min-w-0 flex-1 truncate ${tone}`}>
             {label}{elsewhere ? `(${ownGet(MCPJSON_VIA_LABEL, a.via) || a.via})` : ''}
           </span>
@@ -838,14 +838,14 @@ export function MCPPanel() {
           ))}
         </div>
         {cmdLine && (
-          <div className="mt-0.5 text-[10px] font-mono text-ink-faint truncate" title={cmdLine} data-testid="mcpjson-command">{cmdLine}</div>
+          <div className="mt-0.5 text-[0.75rem] font-mono text-ink-faint truncate" title={cmdLine} data-testid="mcpjson-command">{cmdLine}</div>
         )}
       </>
     );
   };
   const wsErrorLine = (name) => {
     const text = ownGet(wsErrors, name);
-    return text ? <div data-testid="mcp-toggle-error" className="mt-1 px-1 text-[10.5px] text-error font-body leading-snug break-all">{text}</div> : null;
+    return text ? <div data-testid="mcp-toggle-error" className="mt-1 px-1 text-[0.75rem] text-error font-body leading-snug break-all">{text}</div> : null;
   };
   // r150 E2:账号同步的插件(Claude CLI 从 claude.ai 账号同步到本机的,后端标 source: 'synced')单独成组。
   // 它们不是在本机安装的:只给停用 / 启用,不给卸载、更新、查看内容(这三样都按 installed_plugins.json 工作)。
@@ -1024,7 +1024,7 @@ export function MCPPanel() {
       <div className="px-4 py-8 text-center space-y-3">
         <Server size={24} className="text-ink-ghost mx-auto" />
         <p className="text-xs text-ink-faint font-body">加载 MCP 信息失败</p>
-        <p className="text-[10px] text-ink-ghost font-mono">{error}</p>
+        <p className="text-[0.75rem] text-ink-ghost font-mono">{error}</p>
         <button
           onClick={() => fetchData()}
           className="text-xs text-accent hover:text-accent-hover font-body transition-colors"
@@ -1039,42 +1039,42 @@ export function MCPPanel() {
     <div className="px-4 py-4 space-y-5 overflow-y-auto h-full">
       {/* CQ批次4:刷新按钮移到顶部(原来在最底部要滚到底才点得到)。强制 ?fresh=1 重读 ~/.claude.json。 */}
       <div className="flex items-center justify-between -mb-1">
-        <h2 className="text-[11px] font-medium uppercase tracking-widest text-ink-faint font-body">MCP / 插件</h2>
+        <h2 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body">MCP / 插件</h2>
         <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-settings', { detail: { section: 'set-permissions' } }))}
             title="前往设置管理 MCP 权限规则（允许 / 询问 / 拒绝）"
-            className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors"
+            className="flex items-center gap-1 px-2 py-1 rounded-md text-[0.75rem] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors"
           >
             <Shield size={12} />权限规则
           </button>
           <button onClick={() => { fetchData(false, true); if (wsCwd) readWsState(wsCwd); }} title="刷新(重读配置，看到刚用 claude mcp add / plugin install 添加的项)"
-            className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors">
+            className="flex items-center gap-1 px-2 py-1 rounded-md text-[0.75rem] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors">
             <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />刷新
           </button>
         </div>
       </div>
       {/* ── r16-5 选项卡条(与主题弹层 App.jsx:432 逐字同款)──────────────── */}
       {restartHint && (
-        <div className="flex items-start gap-2 text-[11px] text-amber-700 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
+        <div className="flex items-start gap-2 text-[0.75rem] text-amber-700 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2">
           <span className="flex-1">配置已保存到 claude code,将在每个会话的<b>下条消息</b>自动生效,无需重启会话。</span>
           <button onClick={() => setRestartHint(false)} className="text-amber-700/70 hover:text-amber-700">✕</button>
         </div>
       )}
       {/* 添加后自动探测结果:进行中 / 失败(含子进程 stderr 真因),成功不打扰 */}
       {probe?.busy && (
-        <div className="flex items-center gap-2 text-[11px] text-ink-faint bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2">
+        <div className="flex items-center gap-2 text-[0.75rem] text-ink-faint bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2">
           <Activity size={11} className="animate-pulse" />正在测试「{probe.name}」连通性…
         </div>
       )}
       {probe && !probe.busy && (
         <div className="rounded-lg border border-error/30 bg-error/5 px-3 py-2 space-y-1">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] text-error font-body font-medium">「{probe.name}」已添加,但连接测试失败</span>
+            <span className="text-[0.75rem] text-error font-body font-medium">「{probe.name}」已添加,但连接测试失败</span>
             <button onClick={() => setProbe(null)} className="text-ink-faint hover:text-ink"><X size={11} /></button>
           </div>
-          <pre className="text-[10px] text-ink-soft font-mono whitespace-pre-wrap break-all leading-snug max-h-40 overflow-auto">{probe.detail}</pre>
+          <pre className="text-[0.75rem] text-ink-soft font-mono whitespace-pre-wrap break-all leading-snug max-h-40 overflow-auto">{probe.detail}</pre>
         </div>
       )}
 
@@ -1088,7 +1088,7 @@ export function MCPPanel() {
             role="tab"
             aria-selected={tab === t.id}
             onClick={() => setTab(t.id)}
-            className={`px-2.5 py-1.5 text-[11px] font-body transition-colors border-b-2 -mb-px ${
+            className={`px-2.5 py-1.5 text-[0.75rem] font-body transition-colors border-b-2 -mb-px ${
               tab === t.id ? 'border-accent text-ink font-medium' : 'border-transparent text-ink-muted hover:text-ink'}`}
           >
             {t.label}
@@ -1098,21 +1098,21 @@ export function MCPPanel() {
       {/* MCP Servers(r16-5:整块进「MCP 服务器」页,块内一行未动) */}
       {tab === 'mcp' && (
       <div>
-        <h3 className="text-[10px] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
+        <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
           <Server size={11} />
           MCP 服务器
           <div className="flex-1" />
           <button onClick={() => setForm({ add: true })}
-            className="flex items-center gap-1 px-2 py-1 rounded-md bg-accent text-on-accent text-[10px] font-medium hover:bg-accent/90 transition-colors normal-case tracking-normal">
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90 transition-colors normal-case tracking-normal">
             <Plus size={11} />添加
           </button>
         </h3>
         {/* r230:没有当前工作区时开关置灰,列表上方同一句提示;读不出这个工作区的停用状态时显示原因 */}
         {!wsCwd && (
-          <div className="text-[10.5px] text-ink-faint font-body leading-snug border border-canvas-deep bg-canvas rounded px-2 py-1.5 mb-2">{WS_NO_CWD_HINT}</div>
+          <div className="text-[0.75rem] text-ink-faint font-body leading-snug border border-canvas-deep bg-canvas rounded px-2 py-1.5 mb-2">{WS_NO_CWD_HINT}</div>
         )}
         {wsReady && wsState.error && (
-          <div className="text-[10.5px] font-body leading-snug border rounded px-2 py-1.5 mb-2 break-all text-amber-700 border-amber-500/30 bg-amber-500/10">{wsState.error}</div>
+          <div className="text-[0.75rem] font-body leading-snug border rounded px-2 py-1.5 mb-2 break-all text-amber-700 border-amber-500/30 bg-amber-500/10">{wsState.error}</div>
         )}
         <ComputerUseCard onChanged={() => reloadAfterChange()} />
         {servers.length > 0 || wsExtras.length > 0 ? (
@@ -1154,16 +1154,16 @@ export function MCPPanel() {
                     <div className="flex items-center gap-1 shrink-0 ml-auto">
                       <div className={`flex items-center gap-1 ${disabled ? 'opacity-50' : ''}`}>
                         {!disabled && srv.status === 'connected' && (
-                          <span className="text-[10px] text-success" title="已连接（claude mcp list 显示 connected）">✓</span>
+                          <span className="text-[0.75rem] text-success" title="已连接（claude mcp list 显示 connected）">✓</span>
                         )}
                         {!disabled && srv.status === 'disconnected' && (
-                          <span className="text-[10px] text-error" title="未连接">✗</span>
+                          <span className="text-[0.75rem] text-error" title="未连接">✗</span>
                         )}
                         {/* 退出登录:仅 http/sse(OAuth 型)已连接的服务器。stdio 无登录态不显示。 */}
                         {!disabled && srv.status === 'connected' && srv.transport !== 'stdio' && (
                           <button onClick={() => handleLogout(srv)} disabled={loggingOut === srv.name}
                             title="退出登录:执行 claude mcp logout 清除已存储的授权凭证"
-                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-body text-ink-faint hover:text-ink-muted hover:bg-canvas-deep transition-colors disabled:opacity-60">
+                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-ink-faint hover:text-ink-muted hover:bg-canvas-deep transition-colors disabled:opacity-60">
                             {loggingOut === srv.name ? <RefreshCw size={10} className="animate-spin" /> : <LogOut size={10} />}
                             退出登录
                           </button>
@@ -1171,7 +1171,7 @@ export function MCPPanel() {
                         {!disabled && srv.status === 'needs-auth' && (
                           <button onClick={() => handleLogin(srv)} disabled={loggingIn === srv.name}
                             title="该服务器需要 OAuth 授权。点击执行 claude mcp login，会打开系统浏览器完成授权。"
-                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-body cg-tone-warn cg-tone-hover transition-colors disabled:opacity-60">
+                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[0.75rem] font-body cg-tone-warn cg-tone-hover transition-colors disabled:opacity-60">
                             {loggingIn === srv.name ? <RefreshCw size={10} className="animate-spin" /> : <LogIn size={10} />}
                             {loggingIn === srv.name ? '等待授权…' : '登录'}
                           </button>
@@ -1192,7 +1192,7 @@ export function MCPPanel() {
                           {moreOpen === srv.name && (
                             <div className="absolute right-0 top-full mt-1 z-[60] min-w-[148px] rounded-lg border border-canvas-deep bg-canvas shadow-popover py-1">
                               <button onClick={() => handleAllWorkspaces(srv, false)} disabled={!!allBusy}
-                                className="w-full text-left px-3 py-1.5 text-[11px] font-body text-error hover:bg-error/10 transition-colors disabled:opacity-50">
+                                className="w-full text-left px-3 py-1.5 text-[0.75rem] font-body text-error hover:bg-error/10 transition-colors disabled:opacity-50">
                                 在所有工作区停用
                               </button>
                             </div>
@@ -1203,7 +1203,7 @@ export function MCPPanel() {
                         {allOff ? (
                           <button data-testid="mcp-restore" title="在所有工作区恢复:写回命令行配置"
                             onClick={() => handleAllWorkspaces(srv, true)} disabled={allBusy === srv.name}
-                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-body bg-accent/10 text-accent hover:bg-accent/20 transition-colors disabled:opacity-60">
+                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[0.75rem] font-body bg-accent/10 text-accent hover:bg-accent/20 transition-colors disabled:opacity-60">
                             {allBusy === srv.name && <RefreshCw size={10} className="animate-spin" />}
                             恢复
                           </button>
@@ -1216,34 +1216,34 @@ export function MCPPanel() {
                     {(srv.transport || srv.autoApprove || disabled) && (
                       <div className="flex flex-wrap items-center gap-1.5 mb-1">
                         {srv.transport && (
-                          <span className="shrink-0 text-[10px] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono"
+                          <span className="shrink-0 text-[0.75rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono"
                             title="传输协议 (stdio = 子进程, http = HTTP MCP)">
                             {srv.transport}
                           </span>
                         )}
                         {srv.autoApprove && (
-                          <span className="shrink-0 text-[10px] px-1.5 py-0.5 cg-tone-warn rounded font-body flex items-center gap-0.5"
+                          <span className="shrink-0 text-[0.75rem] px-1.5 py-0.5 cg-tone-warn rounded font-body flex items-center gap-0.5"
                             title="自动执行工具:该服务器的工具调用免确认直接放行">
                             <Zap size={9} />免确认
                           </span>
                         )}
                         {disabled && (
-                          <span className="text-[10px] text-ink-ghost">
+                          <span className="text-[0.75rem] text-ink-ghost">
                             {allOff ? '已在所有工作区停用' : '在这个工作区已停用'}
                           </span>
                         )}
                       </div>
                     )}
-                    <div className="text-[11px] text-ink-muted font-mono truncate">
+                    <div className="text-[0.75rem] text-ink-muted font-mono truncate">
                       {srv.command}{srv.args?.length > 0 ? ' ' + srv.args.join(' ') : ''}
                     </div>
                     {srv.env?.length > 0 && (
-                      <div className="text-[10px] text-ink-faint mt-1">
+                      <div className="text-[0.75rem] text-ink-faint mt-1">
                         环境变量: {srv.env.join(', ')}
                       </div>
                     )}
                     {tplEnvKeys.length > 0 && (
-                      <div className="text-[10px] text-amber-700 mt-1 font-body">
+                      <div className="text-[0.75rem] text-amber-700 mt-1 font-body">
                         可能缺 {tplEnvKeys.join(' / ')},点编辑填写。
                       </div>
                     )}
@@ -1271,14 +1271,14 @@ export function MCPPanel() {
                         <span className={`text-xs font-medium font-body truncate ${wsOn ? 'text-ink' : 'text-ink-faint line-through'}`} title={x.name}>
                           {x.name}
                         </span>
-                        <span className="shrink-0 text-[10px] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-body">{x.tag}</span>
+                        <span className="shrink-0 text-[0.75rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-body">{x.tag}</span>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
                         {wsToggleFor(x)}
                       </div>
                     </div>
                     {/* 同上:停用徽章放名字下方一行,不与开关挤在同一行。 */}
-                    {!wsOn && <div className="text-[10px] text-ink-ghost mt-1">在这个工作区已停用</div>}
+                    {!wsOn && <div className="text-[0.75rem] text-ink-ghost mt-1">在这个工作区已停用</div>}
                     {approvalLine(x.name)}
                   </div>
                   {wsErrorLine(x.name)}
@@ -1291,7 +1291,7 @@ export function MCPPanel() {
             <div>没有配置 MCP 服务器</div>
             {/* 空态 CTA:直接打开添加表单(内含内置推荐模板,选模板自动填好命令/env) */}
             <button onClick={() => setForm({ add: true })}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-accent text-on-accent text-[11px] font-medium hover:bg-accent/90 transition-colors">
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90 transition-colors">
               <Plus size={11} />添加 MCP 服务器(含内置推荐)
             </button>
           </div>
@@ -1303,7 +1303,7 @@ export function MCPPanel() {
       {tab === 'plugins' && (
       <div>
         <div data-testid="plugins-installed-group">
-        <h3 className="text-[10px] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
+        <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
           <Package size={11} />
           已安装插件
           <div className="flex-1" />
@@ -1313,21 +1313,21 @@ export function MCPPanel() {
             onClick={() => void handleManualReloadPlugins()}
             disabled={reloadingPlugins}
             title="对当前空闲常驻会话安全热重载插件（忙碌会话不打断）"
-            className="flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-warm text-[10px] font-medium transition-colors normal-case tracking-normal disabled:opacity-50"
+            className="flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-warm text-[0.75rem] font-medium transition-colors normal-case tracking-normal disabled:opacity-50"
           >
             <RefreshCw size={11} className={reloadingPlugins ? 'animate-spin' : ''} />
             {reloadingPlugins ? '热重载中…' : '热重载插件'}
           </button>
           {/* 对齐 MCP 服务器的交互:推荐安装项收进"添加"弹层,不再平铺在面板上 */}
           <button onClick={() => { setPluginErr(''); setPluginAddOpen(true); }}
-            className="flex items-center gap-1 px-2 py-1 rounded-md bg-accent text-on-accent text-[10px] font-medium hover:bg-accent/90 transition-colors normal-case tracking-normal">
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90 transition-colors normal-case tracking-normal">
             <Plus size={11} />添加
           </button>
         </h3>
         {reloadStatus && (
           <div
             data-testid="plugins-reload-status"
-            className={`flex items-start gap-2 text-[11px] rounded-lg px-2.5 py-1.5 mb-2 font-body border ${
+            className={`flex items-start gap-2 text-[0.75rem] rounded-lg px-2.5 py-1.5 mb-2 font-body border ${
               reloadStatus.ok
                 ? 'text-ink-muted bg-canvas-warm border-canvas-deep'
                 : 'text-error bg-error/10 border-error/20'
@@ -1339,7 +1339,7 @@ export function MCPPanel() {
             </button>
           </div>
         )}
-        {!pluginAddOpen && pluginErr && <div className="text-[11px] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all mb-2 normal-case tracking-normal">{pluginErr}</div>}
+        {!pluginAddOpen && pluginErr && <div className="text-[0.75rem] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all mb-2 normal-case tracking-normal">{pluginErr}</div>}
         {sortedPlugins.length > 0 ? (
           <div className="space-y-2">
             {sortedPlugins.map((plugin) => {
@@ -1359,7 +1359,7 @@ export function MCPPanel() {
                     <span className={`text-xs font-medium font-body ${disabled ? 'text-ink-faint line-through' : 'text-ink'}`}>
                       {plugin.name}
                     </span>
-                    <span className="text-[10px] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">
+                    <span className="text-[0.75rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">
                       v{plugin.version}
                     </span>
                     <div className="ml-auto flex items-center gap-1">
@@ -1381,7 +1381,7 @@ export function MCPPanel() {
                       />
                     </div>
                   </div>
-                  <div className="flex items-center gap-3 text-[10px] text-ink-faint font-mono">
+                  <div className="flex items-center gap-3 text-[0.75rem] text-ink-faint font-mono">
                     <span>scope: {plugin.scope}</span>
                     {plugin.installedAt && (
                       <span>安装: {new Date(plugin.installedAt).toLocaleDateString('zh-CN')}</span>
@@ -1395,12 +1395,12 @@ export function MCPPanel() {
                       MCP / LSP 服务器、常驻上下文估算;解析不出时显示命令行原文。名字一律按文本显示。 */}
                   {pluginContents[plugin.name]?.open && (() => {
                     const pc = pluginContents[plugin.name];
-                    if (pc.loading) return <div className="mt-2 pt-2 border-t border-canvas-deep/60 text-[10px] text-ink-faint font-body">读取中…</div>;
-                    if (pc.err) return <div className="mt-2 pt-2 border-t border-canvas-deep/60 text-[10px] text-ink-faint font-body whitespace-pre-wrap break-all">{pc.err}</div>;
+                    if (pc.loading) return <div className="mt-2 pt-2 border-t border-canvas-deep/60 text-[0.75rem] text-ink-faint font-body">读取中…</div>;
+                    if (pc.err) return <div className="mt-2 pt-2 border-t border-canvas-deep/60 text-[0.75rem] text-ink-faint font-body whitespace-pre-wrap break-all">{pc.err}</div>;
                     const d = pc.data || {};
                     if (d.parsed === false) {
                       return (
-                        <div className="mt-2 pt-2 border-t border-canvas-deep/60 space-y-1 text-[10px] font-body">
+                        <div className="mt-2 pt-2 border-t border-canvas-deep/60 space-y-1 text-[0.75rem] font-body">
                           <div className="text-ink-faint">命令行输出的格式未能解析,以下为原文:</div>
                           <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-ink-muted bg-canvas rounded p-2">{typeof d.raw === 'string' ? d.raw : ''}</pre>
                         </div>
@@ -1413,7 +1413,7 @@ export function MCPPanel() {
                     ];
                     const alwaysOn = d.tokens?.alwaysOn;
                     return (
-                      <div className="mt-2 pt-2 border-t border-canvas-deep/60 space-y-1 text-[10px] font-body">
+                      <div className="mt-2 pt-2 border-t border-canvas-deep/60 space-y-1 text-[0.75rem] font-body">
                         {sections.map(([label, list]) => (
                           <div key={label} className="text-ink-faint break-all">
                             <span>{label}</span>({list.length}):<span className="font-mono text-ink-muted">{list.length ? list.join('、') : '无'}</span>
@@ -1439,11 +1439,11 @@ export function MCPPanel() {
             卸载、更新不提供 —— 它们由账号同步管理,本机卸了下次同步还会回来。 */}
         {sortedSyncedPlugins.length > 0 && (
           <div data-testid="plugins-synced-group" className="mt-5">
-            <h3 className="text-[10px] font-medium uppercase tracking-widest text-ink-faint font-body mb-1.5 flex items-center gap-1.5">
+            <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-1.5 flex items-center gap-1.5">
               <Package size={11} />
               账号同步的插件
             </h3>
-            <p className="text-[10.5px] text-ink-faint font-body leading-snug mb-2">
+            <p className="text-[0.75rem] text-ink-faint font-body leading-snug mb-2">
               Claude CLI 从 claude.ai 账号同步到本机的插件。在此停用或启用；安装、卸载与更新在 claude.ai 账号中进行。
             </p>
             <div className="space-y-2">
@@ -1465,12 +1465,12 @@ export function MCPPanel() {
                         {plugin.name}
                       </span>
                       {plugin.version && plugin.version !== '?' && (
-                        <span className="shrink-0 text-[10px] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">
+                        <span className="shrink-0 text-[0.75rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">
                           v{plugin.version}
                         </span>
                       )}
                       <div className="ml-auto flex items-center gap-1 shrink-0">
-                        {disabled && <span className="text-[10px] text-ink-ghost">已停用</span>}
+                        {disabled && <span className="text-[0.75rem] text-ink-ghost">已停用</span>}
                         <Toggle
                           enabled={!disabled}
                           loading={toggling === plugin.name}
@@ -1492,7 +1492,7 @@ export function MCPPanel() {
           分页后那样会让这一页全白 —— 故补一句空态,与另外两页一致) */}
       {tab === 'external' && (external.length > 0 ? (
         <div>
-          <h3 className="text-[10px] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
+          <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
             <FolderOpen size={11} />
             外部 MCP 项目
           </h3>
@@ -1502,12 +1502,12 @@ export function MCPPanel() {
                 <div className="flex items-center gap-2 mb-1">
                   <FolderOpen size={12} className="text-warning/70" />
                   <span className="text-xs font-medium text-ink font-body">{ext.name}</span>
-                  <span className="text-[10px] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">
+                  <span className="text-[0.75rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">
                     {ext.type}
                   </span>
                 </div>
                 {ext.files?.length > 0 && (
-                  <div className="text-[10px] text-ink-faint font-mono truncate">
+                  <div className="text-[0.75rem] text-ink-faint font-mono truncate">
                     {ext.files.slice(0, 5).join(', ')}
                   </div>
                 )}
@@ -1517,7 +1517,7 @@ export function MCPPanel() {
         </div>
       ) : (
         <div>
-          <h3 className="text-[10px] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
+          <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3 flex items-center gap-1.5">
             <FolderOpen size={11} />
             外部 MCP 项目
           </h3>
@@ -1547,7 +1547,7 @@ export function MCPPanel() {
                 (长列表滚动时头部含关闭按钮会跟着滚走)→ 头/尾 shrink-0 + 正文 flex-1 滚动。 */}
             <div className="shrink-0 px-5 py-4 border-b border-canvas-deep flex items-center gap-3 bg-canvas">
               <button onClick={() => setPluginAddOpen(false)} className="p-1 -ml-1 text-ink-faint hover:text-ink rounded transition-colors" title="返回"><ArrowLeft size={16} /></button>
-              <div className="flex-1 text-[14px] font-medium text-ink font-body">添加插件</div>
+              <div className="flex-1 text-[0.875rem] font-medium text-ink font-body">添加插件</div>
               <button onClick={() => setPluginAddOpen(false)} className="p-1.5 hover:bg-canvas-warm rounded transition-colors"><X size={14} className="text-ink-faint" /></button>
             </div>
             <div className="flex-1 overflow-y-auto min-h-0 px-5 py-4 space-y-3">
@@ -1561,7 +1561,7 @@ export function MCPPanel() {
                 <div className="flex items-center">
                   <button
                     onClick={() => setSearchOpen((v) => !v)}
-                    className="flex-1 flex items-center gap-1.5 text-[12px] font-medium text-ink-faint hover:text-ink transition-colors">
+                    className="flex-1 flex items-center gap-1.5 text-[0.8125rem] font-medium text-ink-faint hover:text-ink transition-colors">
                     <ChevronRight size={13} className={`transition-transform ${searchOpen ? 'rotate-90' : ''}`} />
                     <Search size={12} />
                     从全部 marketplace 搜索(高级)
@@ -1569,7 +1569,7 @@ export function MCPPanel() {
                   {/* r74 分工互链:完整浏览(装机量排序 + MCP 注册表可逛)在扩展市场。 */}
                   <button data-testid="mcp-goto-market"
                     onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-panel', { detail: { id: 'market' } }))}
-                    className="shrink-0 text-[10px] text-ink-faint hover:text-accent font-body">
+                    className="shrink-0 text-[0.75rem] text-ink-faint hover:text-accent font-body">
                     完整浏览见「扩展市场」→
                   </button>
                 </div>
@@ -1581,15 +1581,15 @@ export function MCPPanel() {
                         value={searchQuery}
                         onChange={(e) => setSearchQuery(e.target.value)}
                         placeholder="按名称 / 描述 / 来源过滤,留空列出全部"
-                        className="w-full pl-8 pr-3 py-1.5 text-[12px] bg-canvas-warm border border-canvas-deep rounded-lg text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent" />
+                        className="w-full pl-8 pr-3 py-1.5 text-[0.8125rem] bg-canvas-warm border border-canvas-deep rounded-lg text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent" />
                     </div>
-                    {searchErr && <div className="text-[11px] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all">{searchErr}</div>}
-                    {searchLoading && <div className="flex items-center gap-1.5 text-[11px] text-ink-faint"><RefreshCw size={11} className="animate-spin" />搜索中…</div>}
+                    {searchErr && <div className="text-[0.75rem] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all">{searchErr}</div>}
+                    {searchLoading && <div className="flex items-center gap-1.5 text-[0.75rem] text-ink-faint"><RefreshCw size={11} className="animate-spin" />搜索中…</div>}
                     {!searchLoading && searchResult && (
                       <>
-                        {searchResult.items.length === 0 && <div className="text-[11px] text-ink-faint py-1">无匹配插件。</div>}
+                        {searchResult.items.length === 0 && <div className="text-[0.75rem] text-ink-faint py-1">无匹配插件。</div>}
                         {searchResult.total > searchResult.items.length && (
-                          <div className="text-[10px] text-ink-faint">共 {searchResult.total} 项,仅显示前 {searchResult.items.length} 项,请细化关键词。</div>
+                          <div className="text-[0.75rem] text-ink-faint">共 {searchResult.total} 项,仅显示前 {searchResult.items.length} 项,请细化关键词。</div>
                         )}
                         <div className="space-y-2">
                           {searchResult.items.map((r) => {
@@ -1600,17 +1600,17 @@ export function MCPPanel() {
                                 <div className="min-w-0 flex-1">
                                   <div className="flex items-center gap-2">
                                     <span className="text-xs font-medium text-ink font-body">{r.name}</span>
-                                    {r.marketplace && <span className="text-[9px] px-1 py-px bg-canvas-deep text-ink-faint rounded shrink-0">{r.marketplace}</span>}
+                                    {r.marketplace && <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded shrink-0">{r.marketplace}</span>}
                                   </div>
-                                  {r.description && <div className="text-[10px] text-ink-faint font-body leading-snug mt-0.5">{r.description}</div>}
+                                  {r.description && <div className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5">{r.description}</div>}
                                 </div>
                                 {installed ? (
-                                  <span className="shrink-0 flex items-center gap-1 px-2.5 py-1 text-[12px] font-medium text-success">
+                                  <span className="shrink-0 flex items-center gap-1 px-2.5 py-1 text-[0.8125rem] font-medium text-success">
                                     <Check size={12} />已安装
                                   </span>
                                 ) : (
                                   <button onClick={() => installPlugin({ id: r.name, name: r.name, marketplace: r.marketplace })} disabled={!!installingPlugin}
-                                    className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded text-[12px] font-medium text-on-accent bg-accent hover:bg-accent-hover disabled:opacity-50">
+                                    className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded text-[0.8125rem] font-medium text-on-accent bg-accent hover:bg-accent-hover disabled:opacity-50">
                                     {busy ? <RefreshCw size={12} className="animate-spin" /> : <Download size={12} />}
                                     {busy ? '安装中…' : '安装'}
                                   </button>
@@ -1625,10 +1625,10 @@ export function MCPPanel() {
                 )}
               </div>
 
-              <div className="text-[11px] text-ink-faint font-body leading-snug">
+              <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
                 Anthropic 官方精选,安装后无需配置,新会话生效。带 MCP 标记的插件安装时自动配好对应 MCP,无需再手填。
               </div>
-              {pluginErr && <div className="text-[11px] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all">{pluginErr}</div>}
+              {pluginErr && <div className="text-[0.75rem] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all">{pluginErr}</div>}
               {/* 全部内置插件都列出,已装的标「已安装」而非整条隐藏 —— 否则用户装过的插件
                   (如 superpowers)从列表消失,以为"缺失"(用户实报)。 */}
               <div className="space-y-2">
@@ -1640,18 +1640,18 @@ export function MCPPanel() {
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
                           <span className="text-xs font-medium text-ink font-body">{p.name}</span>
-                          {p.mcp && <span className="text-[9px] px-1 py-px bg-canvas-deep text-ink-faint rounded">MCP</span>}
+                          {p.mcp && <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded">MCP</span>}
                         </div>
                         {/* 不 truncate:关键说明(如 superpowers 的 skill 命名规则)被单行截断会看不到 */}
-                        <div className="text-[10px] text-ink-faint font-body leading-snug mt-0.5">{p.desc}</div>
+                        <div className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5">{p.desc}</div>
                       </div>
                       {installed ? (
-                        <span className="shrink-0 flex items-center gap-1 px-2.5 py-1 text-[12px] font-medium text-success">
+                        <span className="shrink-0 flex items-center gap-1 px-2.5 py-1 text-[0.8125rem] font-medium text-success">
                           <Check size={12} />已安装
                         </span>
                       ) : (
                         <button onClick={() => installPlugin(p)} disabled={!!installingPlugin}
-                          className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded text-[12px] font-medium text-on-accent bg-accent hover:bg-accent-hover disabled:opacity-50">
+                          className="shrink-0 flex items-center gap-1 px-2.5 py-1 rounded text-[0.8125rem] font-medium text-on-accent bg-accent hover:bg-accent-hover disabled:opacity-50">
                           {busy ? <RefreshCw size={12} className="animate-spin" /> : <Download size={12} />}
                           {busy ? '安装中…' : '安装'}
                         </button>

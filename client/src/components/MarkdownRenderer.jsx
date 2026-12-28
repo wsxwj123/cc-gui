@@ -100,7 +100,7 @@ const markdownComponents = {
 
   // ── Paragraph ─────────────────────────────────────────────────
   p: ({ children }) => (
-    <p className="my-3 leading-relaxed">{children}</p>
+    <p className="my-3 leading-[1.65]">{children}</p>
   ),
 
   // ── Blockquote ────────────────────────────────────────────────
@@ -211,7 +211,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
       // 超限 data 图片只给占位:整个 base64 字符串不进 DOM(几 MB 的 src 属性同样拖垮渲染)。
       if (oversized) {
         return (
-          <div className="my-3 rounded border border-canvas-deep bg-canvas-warm px-3 py-2 text-[13px] text-ink-muted">
+          <div className="my-3 rounded border border-canvas-deep bg-canvas-warm px-3 py-2 text-[0.8125rem] text-ink-muted">
             🖼 {alt || '图片'} — {oversized}
           </div>
         );
@@ -251,7 +251,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   );
 
   return (
-    <div className="markdown-content text-[15px] font-reading leading-relaxed">
+    <div className="markdown-content text-[0.875rem] font-reading leading-[1.65]">
       {/* remarkGfm: GitHub-flavored markdown — tables, strikethrough, task
           lists, autolinks. Without it Claude's `| col | col |` tables come
           out as a single run-on text line (which is what was happening). */}

@@ -4,7 +4,7 @@
 // 读取出错 / 损坏);ccswitch-missing(未安装)不算警告,不渲染。筛选与文案在 utils/providerListFetch.js(可单测)。
 import { visibleProviderWarnings, providerWarningText } from '../utils/providerListFetch.js';
 
-export default function ProviderListWarning({ warnings, className = '', textClass = 'text-[10px]' }) {
+export default function ProviderListWarning({ warnings, className = '', textClass = 'text-[0.75rem]' }) {
   const list = visibleProviderWarnings({ warnings });
   if (!list.length) return null;
   return (

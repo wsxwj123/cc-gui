@@ -156,10 +156,10 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
       data-testid="plugin-git-install-section"
       className={`${compact ? 'bg-canvas-warm border border-canvas-deep rounded-lg p-2.5' : 'border-b border-canvas-deep pb-3'} space-y-2`}
     >
-      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-medium text-ink font-body">
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.75rem] font-medium text-ink font-body">
         <GitBranch size={12} className="text-accent shrink-0" />
         <span>从 Git 仓库安装</span>
-        <span className="text-[10px] font-normal text-ink-faint">（仅公网 https:// 或 git@，支持 #ref）</span>
+        <span className="text-[0.75rem] font-normal text-ink-faint">（仅公网 https:// 或 git@，支持 #ref）</span>
       </div>
 
       <div className="flex items-center gap-2">
@@ -179,14 +179,14 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
           disabled={busy}
           data-testid="plugin-git-url-input"
           placeholder="https://github.com/owner/repo.git#v1.0.0 或 git@github.com:owner/repo.git"
-          className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded-lg px-2.5 py-1.5 text-[11.5px] font-mono text-ink placeholder:text-ink-ghost focus:outline-none focus:border-accent/50 disabled:opacity-60"
+          className="flex-1 min-w-0 bg-canvas border border-canvas-deep rounded-lg px-2.5 py-1.5 text-[0.75rem] font-mono text-ink placeholder:text-ink-ghost focus:outline-none focus:border-accent/50 disabled:opacity-60"
         />
         <button
           type="button"
           onClick={() => void handleInspectAndInstall()}
           disabled={busy || !url.trim()}
           data-testid="plugin-git-install-btn"
-          className="shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium font-body bg-accent text-on-accent hover:bg-accent-hover disabled:opacity-50 transition-colors"
+          className="shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[0.75rem] font-medium font-body bg-accent text-on-accent hover:bg-accent-hover disabled:opacity-50 transition-colors"
         >
           {busy ? <RefreshCw size={12} className="animate-spin" /> : <Download size={12} />}
           {phase === 'inspecting' ? '校验中…' : phase === 'installing' && !installingName ? '安装中…' : '安装'}
@@ -196,7 +196,7 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
       {error && (
         <div
           data-testid="plugin-git-error"
-          className="text-[11px] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all font-body"
+          className="text-[0.75rem] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all font-body"
         >
           {error}
         </div>
@@ -205,7 +205,7 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
       {notice && (
         <div
           data-testid="plugin-git-notice"
-          className="flex items-start gap-1.5 text-[11px] text-amber-700 bg-amber-500/10 border border-amber-500/30 rounded px-2 py-1.5 font-body"
+          className="flex items-start gap-1.5 text-[0.75rem] text-amber-700 bg-amber-500/10 border border-amber-500/30 rounded px-2 py-1.5 font-body"
         >
           <AlertTriangle size={12} className="shrink-0 mt-0.5" />
           <span className="break-words">{notice}</span>
@@ -217,7 +217,7 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
           data-testid="plugin-git-select-list"
           className="rounded-lg border border-canvas-deep bg-canvas p-2.5 space-y-2"
         >
-          <div className="flex items-center justify-between gap-2 text-[11px] font-body">
+          <div className="flex items-center justify-between gap-2 text-[0.75rem] font-body">
             <span className="text-ink font-medium truncate">
               仓库市场「{selection.marketplace}」包含 {selection.plugins.length} 个插件，请选择要安装的项：
             </span>
@@ -225,7 +225,7 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
               type="button"
               onClick={() => setSelection(null)}
               disabled={busy}
-              className="shrink-0 text-[10px] text-ink-faint hover:text-ink disabled:opacity-50"
+              className="shrink-0 text-[0.75rem] text-ink-faint hover:text-ink disabled:opacity-50"
             >
               收起
             </button>
@@ -245,13 +245,13 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
                     <div className="flex items-center gap-1.5">
                       <span className="text-xs font-medium text-ink font-body truncate">{row.name}</span>
                       {row.version && (
-                        <span className="shrink-0 text-[9.5px] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
+                        <span className="shrink-0 text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
                           v{row.version}
                         </span>
                       )}
                     </div>
                     {row.description && (
-                      <div className="text-[10.5px] text-ink-faint font-body leading-snug mt-0.5 break-words">
+                      <div className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5 break-words">
                         {row.description}
                       </div>
                     )}
@@ -261,7 +261,7 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
                       type="button"
                       disabled
                       data-testid="plugin-git-select-install-btn"
-                      className="shrink-0 flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium text-success bg-canvas-deep/50 opacity-75 cursor-not-allowed"
+                      className="shrink-0 flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] font-medium text-success bg-canvas-deep/50 opacity-75 cursor-not-allowed"
                     >
                       <Check size={11} />已安装
                     </button>
@@ -275,7 +275,7 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
                         confirmedSpec: selection.confirmedSpec,
                         pluginName: row.name,
                       })}
-                      className="shrink-0 flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium text-on-accent bg-accent hover:bg-accent-hover disabled:opacity-50"
+                      className="shrink-0 flex items-center gap-1 px-2 py-1 rounded text-[0.75rem] font-medium text-on-accent bg-accent hover:bg-accent-hover disabled:opacity-50"
                     >
                       {isRowBusy ? <RefreshCw size={11} className="animate-spin" /> : <Download size={11} />}
                       {isRowBusy ? '安装中…' : '安装'}

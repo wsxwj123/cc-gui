@@ -50,7 +50,7 @@ function FoldableSection({ id, icon, title, defaultOpen = true, children }) {
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((v) => { writeFold(id, !v); return !v; })}
-        className="w-full text-left text-[10px] uppercase tracking-widest text-ink-faint font-body mb-2 flex items-center gap-1.5 hover:text-ink-muted transition-colors"
+        className="w-full text-left text-[0.75rem] uppercase tracking-widest text-ink-faint font-body mb-2 flex items-center gap-1.5 hover:text-ink-muted transition-colors"
       >
         {open ? <ChevronDown size={10} className="shrink-0" /> : <ChevronRight size={10} className="shrink-0" />}
         {icon}{title}
@@ -206,47 +206,47 @@ function BackgroundAgentsSection({ stoppingPid, onStop }) {
           onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent?.isComposing && e.keyCode !== 229) dispatch(); }}
           placeholder={selectedProject ? `派一个后台任务到 ${selectedProject.name || '当前工作区'}` : '先在左侧选择工作区'}
           disabled={!selectedProject || dispatching}
-          className="flex-1 min-w-0 text-[11px] font-body bg-canvas-warm border border-canvas-deep rounded px-2 py-1.5 text-ink focus:border-accent outline-none" />
+          className="flex-1 min-w-0 text-[0.75rem] font-body bg-canvas-warm border border-canvas-deep rounded px-2 py-1.5 text-ink focus:border-accent outline-none" />
         <button onClick={dispatch} disabled={!prompt.trim() || !selectedProject || dispatching}
-          className="shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded text-[11px] font-medium text-on-accent bg-accent hover:bg-accent/90 disabled:opacity-40">
+          className="shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded text-[0.75rem] font-medium text-on-accent bg-accent hover:bg-accent/90 disabled:opacity-40">
           {dispatching ? <Loader2 size={11} className="animate-spin" /> : <PlayCircle size={11} />}派发
         </button>
       </div>
       {/* 权限档独占一行:面板窄(~300px),与说明文字并排会把说明挤成四行 */}
       <div className="mb-2">
         <select value={permMode} onChange={(e) => setPermMode(e.target.value)} disabled={dispatching}
-          className="w-full text-[11px] font-body bg-canvas-warm border border-canvas-deep rounded px-1.5 py-1 text-ink focus:border-accent outline-none">
+          className="w-full text-[0.75rem] font-body bg-canvas-warm border border-canvas-deep rounded px-1.5 py-1 text-ink focus:border-accent outline-none">
           <option value="acceptEdits">自动执行文件编辑（acceptEdits）</option>
           <option value="default">逐项确认（default）</option>
           <option value="plan">规划（plan）</option>
         </select>
-        <div className="text-[10px] text-ink-faint font-body leading-snug mt-1">
+        <div className="text-[0.75rem] text-ink-faint font-body leading-snug mt-1">
           {permMode === 'acceptEdits'
             ? '文件编辑自动执行。删除类命令执行前以权限卡出现在界面上，标记为「后台代理」，5 分钟内未应答按拒绝；其余请求仍会询问（询问期间代理处于等待状态）。'
             : `${permMode === 'plan' ? '代理只做调研与计划，不写文件。' : '每项操作都要你确认。'}授权请求会以权限卡出现在界面上，标记为「后台代理」；5 分钟内未应答按拒绝处理。`}
         </div>
       </div>
-      {note && <div className="text-[10px] text-ink-faint font-mono mb-2 truncate" title={note}>{note}</div>}
+      {note && <div className="text-[0.75rem] text-ink-faint font-mono mb-2 truncate" title={note}>{note}</div>}
       {running.length > 0 && (
         <div className="space-y-2">
           {running.map((a) => (
             <div key={a.sessionId || a.pid || a.id} className="bg-canvas-warm border border-canvas-deep rounded-lg p-2.5">
               <div className="flex items-center gap-2">
                 <Bot size={11} className="text-accent" />
-                <span className="text-[11px] text-ink font-body truncate flex-1" title={a.name}>{a.name || `bg #${a.pid}`}</span>
+                <span className="text-[0.75rem] text-ink font-body truncate flex-1" title={a.name}>{a.name || `bg #${a.pid}`}</span>
                 {a.state && <StatusBadge status={a.state} waitingFor={a.waitingFor} needs={a.needs} />}
-                <span className="text-[10px] text-ink-faint font-mono shrink-0">{fmtElapsed(a.elapsedMs)}</span>
+                <span className="text-[0.75rem] text-ink-faint font-mono shrink-0">{fmtElapsed(a.elapsedMs)}</span>
                 {/* 运行中(含 blocked=等待授权/额度)也能直接查看会话,不必先停止 —— 修用户报
                     "受阻状态点停止后才能查看结果" */}
                 {a.sessionId && a.projectHash && (
                   <button onClick={() => openBgAgentSession(a)} title="查看该代理会话(看它在等什么/进度)"
-                    className="shrink-0 flex items-center gap-1 text-[10px] px-2 py-1 rounded bg-canvas hover:bg-canvas-deep text-ink-soft border border-canvas-deep transition-colors">
+                    className="shrink-0 flex items-center gap-1 text-[0.75rem] px-2 py-1 rounded bg-canvas hover:bg-canvas-deep text-ink-soft border border-canvas-deep transition-colors">
                     <Maximize2 size={10} />查看
                   </button>
                 )}
                 {(a.id || a.sessionId) && (
                   <button onClick={() => stopBg(a)} disabled={stoppingId === (a.id || a.sessionId)}
-                    className="shrink-0 flex items-center gap-1 text-[10px] px-2 py-1 rounded cg-tone-err cg-tone-hover border transition-colors disabled:opacity-50">
+                    className="shrink-0 flex items-center gap-1 text-[0.75rem] px-2 py-1 rounded cg-tone-err cg-tone-hover border transition-colors disabled:opacity-50">
                     {stoppingId === (a.id || a.sessionId) ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}停止
                   </button>
                 )}
@@ -254,9 +254,9 @@ function BackgroundAgentsSection({ stoppingPid, onStop }) {
               {/* needs = CLI 写的人话待办(如 approve Write: /abs/path)。受阻的代理
                   在等什么,直接写出来,不用点进会话翻。 */}
               {a.needs && (
-                <div className="text-[10.5px] text-[var(--cg-warn-ink)] font-body line-clamp-2 mt-1" title={a.needs}>{a.needs}</div>
+                <div className="text-[0.75rem] text-[var(--cg-warn-ink)] font-body line-clamp-2 mt-1" title={a.needs}>{a.needs}</div>
               )}
-              {a.cwd && <div className="text-[10px] text-ink-faint font-mono truncate mt-1" title={a.cwd}>{a.cwd.split(/[/\\]+/).pop()}</div>}
+              {a.cwd && <div className="text-[0.75rem] text-ink-faint font-mono truncate mt-1" title={a.cwd}>{a.cwd.split(/[/\\]+/).pop()}</div>}
             </div>
           ))}
         </div>
@@ -264,27 +264,27 @@ function BackgroundAgentsSection({ stoppingPid, onStop }) {
       {/* 已结束的后台代理:结束时间 + 最终状态 + 结果摘要 + 查看结果(打开会话转写) */}
       {finished.length > 0 && (
         <div className="mt-2">
-          <div className="text-[10px] uppercase tracking-wider text-ink-faint font-body mb-1.5">已结束 ({finished.length})</div>
+          <div className="text-[0.75rem] uppercase tracking-wider text-ink-faint font-body mb-1.5">已结束 ({finished.length})</div>
           <div className="space-y-2">
             {finished.map((a) => (
               <div key={a.sessionId || a.id} className="bg-canvas-warm border border-canvas-deep rounded-lg p-2.5">
                 <div className="flex items-center gap-2">
                   <Bot size={11} className="text-ink-faint" />
-                  <span className="text-[11px] text-ink font-body truncate flex-1" title={a.name}>{a.name || a.id || '后台代理'}</span>
+                  <span className="text-[0.75rem] text-ink font-body truncate flex-1" title={a.name}>{a.name || a.id || '后台代理'}</span>
                   <StatusBadge status={a.state} />
                   {/* 已终态无需停止按钮(claude stop 已把它移入此区);查看结果见下方 */}
                 </div>
                 {(a.detail || a.resultPreview) && (
-                  <div className="text-[10.5px] text-ink-muted font-body line-clamp-2 mt-1" title={a.detail || a.resultPreview}>
+                  <div className="text-[0.75rem] text-ink-muted font-body line-clamp-2 mt-1" title={a.detail || a.resultPreview}>
                     {a.detail || a.resultPreview}
                   </div>
                 )}
-                <div className="flex items-center gap-3 mt-1.5 text-[10px] text-ink-faint font-mono">
+                <div className="flex items-center gap-3 mt-1.5 text-[0.75rem] text-ink-faint font-mono">
                   {a.endedAt && <span className="flex items-center gap-1"><Clock size={9} />结束于 {fmtWhen(a.endedAt)}</span>}
                   {a.cwd && <span className="truncate opacity-70" title={a.cwd}>{a.cwd.split(/[/\\]+/).pop()}</span>}
                   {a.sessionId && a.projectHash && (
                     <button onClick={() => openBgAgentSession(a)}
-                      className="ml-auto shrink-0 flex items-center gap-1 text-[10px] px-2 py-1 rounded bg-canvas hover:bg-canvas-deep text-ink-soft border border-canvas-deep transition-colors">
+                      className="ml-auto shrink-0 flex items-center gap-1 text-[0.75rem] px-2 py-1 rounded bg-canvas hover:bg-canvas-deep text-ink-soft border border-canvas-deep transition-colors">
                       <Maximize2 size={10} />查看结果
                     </button>
                   )}
@@ -312,11 +312,11 @@ function RemoteAgentCard({ agent, stoppingPid, onStop }) {
         <div className="ml-auto"><StatusBadge status={agent.status} waitingFor={agent.waitingFor} needs={agent.needs} /></div>
       </div>
       {(agent.promptPreview || agent.lastResponse) && (
-        <div className="text-[10.5px] text-ink-muted font-body line-clamp-2" title={agent.promptPreview || agent.lastResponse}>
+        <div className="text-[0.75rem] text-ink-muted font-body line-clamp-2" title={agent.promptPreview || agent.lastResponse}>
           {agent.promptPreview || agent.lastResponse}
         </div>
       )}
-      <div className="flex items-center gap-3 mt-1.5 text-[10px] text-ink-faint font-mono">
+      <div className="flex items-center gap-3 mt-1.5 text-[0.75rem] text-ink-faint font-mono">
         {agent.startedAt && <span className="flex items-center gap-1"><Clock size={9} />{fmtElapsed(agent.elapsedMs ?? (Date.now() - agent.startedAt))}</span>}
         {agentModelLabel(agent) && <span className="truncate">{agentModelLabel(agent)}</span>}
         {agent.cwd && <span className="truncate opacity-70" title={agent.cwd}>{agent.cwd.split(/[/\\]+/).pop()}</span>}
@@ -331,7 +331,7 @@ function RemoteAgentCard({ agent, stoppingPid, onStop }) {
           <button
             onClick={() => onStop(agent.pid, agent.sessionId)}
             disabled={stoppingPid === agent.pid}
-            className="flex items-center gap-1 text-[10px] px-2 py-1 rounded cg-tone-err cg-tone-hover border transition-colors disabled:opacity-50"
+            className="flex items-center gap-1 text-[0.75rem] px-2 py-1 rounded cg-tone-err cg-tone-hover border transition-colors disabled:opacity-50"
           >
             {stoppingPid === agent.pid ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}
             停止
@@ -349,7 +349,7 @@ function RemoteBucket({ id, title, titleColor, defaultOpen, agents, stoppingPid,
     <div>
       <button
         onClick={() => setOpen((v) => { writeFold(id, !v); return !v; })}
-        className="w-full flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-ink-faint font-body py-1 hover:text-ink-muted"
+        className="w-full flex items-center gap-1.5 text-[0.75rem] uppercase tracking-wider text-ink-faint font-body py-1 hover:text-ink-muted"
       >
         {open ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
         <span className={titleColor}>{title}</span>
@@ -378,7 +378,7 @@ function AgentBucket({ id, title, titleColor, defaultOpen, agents, readyFor = nu
     <div>
       <button
         onClick={() => setOpen((v) => { writeFold(id, !v); return !v; })}
-        className="w-full flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-ink-faint font-body py-1 hover:text-ink-muted"
+        className="w-full flex items-center gap-1.5 text-[0.75rem] uppercase tracking-wider text-ink-faint font-body py-1 hover:text-ink-muted"
       >
         {open ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
         <span className={titleColor}>{title}</span>
@@ -459,17 +459,17 @@ function AgentCard({ agent }) {
           <Bot size={11} className="text-[var(--cg-violet-ink)] shrink-0" />
           <span className="text-xs font-semibold text-[var(--cg-violet-ink)] font-mono truncate">{displayName}</span>
           {agent.workflow && (
-            <span className="text-[9px] px-1 py-px cg-tone-warn rounded font-body shrink-0" title="Workflow 工具起的工作流(整体作为一个单元显示;内层 agent 详情见会话转写)">工作流</span>
+            <span className="text-[0.6875rem] px-1 py-px cg-tone-warn rounded font-body shrink-0" title="Workflow 工具起的工作流(整体作为一个单元显示;内层 agent 详情见会话转写)">工作流</span>
           )}
           {displayModel && (
-            <span className="text-[9px] px-1 py-px cg-tone-violet rounded font-mono shrink-0" title="该子代理实际使用的模型">
+            <span className="text-[0.6875rem] px-1 py-px cg-tone-violet rounded font-mono shrink-0" title="该子代理实际使用的模型">
               {displayModel}
             </span>
           )}
           <SubagentCostTag entry={costEntry} title="该子代理自己的费用（按它自己的模型与调用时刻计价；不含在主回合金额里）" />
           <div className="ml-auto flex items-center gap-1.5">
             {!inOpenPane && (
-              <span className="text-[9px] px-1 py-px bg-canvas-deep text-ink-muted rounded font-body shrink-0" title="该子代理归属的会话未打开在任何窗格,点放大自动跳转">
+              <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-muted rounded font-body shrink-0" title="该子代理归属的会话未打开在任何窗格,点放大自动跳转">
                 后台会话
               </span>
             )}
@@ -505,7 +505,7 @@ function AgentCard({ agent }) {
                     }
                   }
                 }}
-                className={`px-1.5 py-px rounded bg-canvas-deep text-ink-muted flex items-center gap-0.5 text-[10px] font-body ${stopping ? 'opacity-50 cursor-not-allowed' : 'hover:text-error hover:bg-error/10 cursor-pointer'}`}
+                className={`px-1.5 py-px rounded bg-canvas-deep text-ink-muted flex items-center gap-0.5 text-[0.75rem] font-body ${stopping ? 'opacity-50 cursor-not-allowed' : 'hover:text-error hover:bg-error/10 cursor-pointer'}`}
                 title={stopping ? '正在停止该子代理…' : '单停该运行中子代理'}
               >
                 {stopping ? <Loader2 size={8} className="animate-spin" /> : <Square size={8} className="fill-current" />}
@@ -547,9 +547,9 @@ function AgentCard({ agent }) {
           </div>
         </div>
         {agent.description && (
-          <div className="text-[10.5px] text-ink-muted font-body truncate pl-5">{agent.description}</div>
+          <div className="text-[0.75rem] text-ink-muted font-body truncate pl-5">{agent.description}</div>
         )}
-        <div className="flex items-center gap-3 mt-1.5 pl-5 text-[10px] text-ink-faint font-mono">
+        <div className="flex items-center gap-3 mt-1.5 pl-5 text-[0.75rem] text-ink-faint font-mono">
           {agent.startedAt && (
             <span className="flex items-center gap-1">
               <Clock size={9} />
@@ -560,18 +560,18 @@ function AgentCard({ agent }) {
         </div>
       </button>
       {expanded && hasDetail && (
-        <div className="border-t border-[var(--cg-violet-border)] px-3 py-2 space-y-2 text-[11px] bg-canvas">
+        <div className="border-t border-[var(--cg-violet-border)] px-3 py-2 space-y-2 text-[0.75rem] bg-canvas">
           {thinking && (
             <details>
-              <summary className="cursor-pointer text-[10px] text-ink-faint uppercase tracking-wider font-body">思考 ({thinking.length} 字)</summary>
+              <summary className="cursor-pointer text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">思考 ({thinking.length} 字)</summary>
               <div className="mt-1 text-ink-muted whitespace-pre-wrap max-h-40 overflow-y-auto font-body">{thinking}</div>
             </details>
           )}
           {tools.length > 0 && (
             <div>
-              <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-1">工具调用 ({tools.length})</div>
+              <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-1">工具调用 ({tools.length})</div>
               {tools.map((tc, i) => (
-                <div key={tc.id || i} className="flex items-center gap-1.5 text-[11px] font-mono text-ink-soft py-0.5">
+                <div key={tc.id || i} className="flex items-center gap-1.5 text-[0.75rem] font-mono text-ink-soft py-0.5">
                   <span className="w-1 h-1 rounded-full bg-violet-400 shrink-0" />
                   <span>{tc.name}</span>
                   {tc.result ? (tc.result.isError ? <span className="text-error">✗</span> : <span className="text-success">✓</span>)
@@ -583,7 +583,7 @@ function AgentCard({ agent }) {
           )}
           {replySegments.length > 0 && (
             <div>
-              <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-1">回复</div>
+              <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-1">回复</div>
               <div className="text-ink">
                 {replySegments.map((seg, i) => (seg.errorText
                   ? <ErrorPlainText key={`r-${i}`} text={seg.content} />
@@ -593,7 +593,7 @@ function AgentCard({ agent }) {
           )}
           {agent.result && (
             <details>
-              <summary className="cursor-pointer text-[10px] text-ink-faint uppercase tracking-wider font-body">最终结果</summary>
+              <summary className="cursor-pointer text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">最终结果</summary>
               <pre className="mt-1 font-mono whitespace-pre-wrap max-h-48 overflow-y-auto p-1.5 rounded bg-canvas-warm text-ink-muted">{String(agent.result).slice(0, 4000)}</pre>
             </details>
           )}
@@ -640,7 +640,7 @@ function StatusBadge({ status, waitingFor = null, needs = '' }) {
   const sub = waitingFor ? (WAITING_FOR_LABEL[waitingFor] || String(waitingFor)) : '';
   return (
     <span title={needs || undefined}
-      className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${m.bg} ${m.fg} border ${m.border}`}>
+      className={`text-[0.75rem] px-1.5 py-0.5 rounded font-mono ${m.bg} ${m.fg} border ${m.border}`}>
       {m.label}{sub ? ` · ${sub}` : ''}
     </span>
   );
@@ -748,7 +748,7 @@ function BgTaskCard({ task }) {
                 role="button"
                 tabIndex={0}
                 onClick={onStop}
-                className="flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded cg-tone-err cg-tone-hover border cursor-pointer disabled:opacity-50"
+                className="flex items-center gap-1 text-[0.75rem] px-1.5 py-0.5 rounded cg-tone-err cg-tone-hover border cursor-pointer disabled:opacity-50"
                 title="中断这个后台任务(杀掉其进程)"
               >
                 {stopping ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}停止
@@ -757,23 +757,23 @@ function BgTaskCard({ task }) {
           </div>
         </div>
         {task.command && (
-          <div className="text-[10.5px] text-ink-muted font-mono truncate pl-5" title={task.command}>$ {task.command}</div>
+          <div className="text-[0.75rem] text-ink-muted font-mono truncate pl-5" title={task.command}>$ {task.command}</div>
         )}
-        <div className="flex items-center gap-3 mt-1.5 pl-5 text-[10px] text-ink-faint font-mono">
+        <div className="flex items-center gap-3 mt-1.5 pl-5 text-[0.75rem] text-ink-faint font-mono">
           {task.startedAt && <span className="flex items-center gap-1"><Clock size={9} />{fmtElapsed(elapsed)}</span>}
           {task.shellId && <span className="truncate opacity-70" title={task.shellId}>{task.shellId}</span>}
           {ownerAgentName && (
             <span className="truncate opacity-70 font-body" title={`由子代理 ${ownerAgentName} 启动`}>子代理 {ownerAgentName}</span>
           )}
         </div>
-        {stopNote && <div className="mt-1.5 pl-5 text-[10px] text-[var(--cg-warn-ink)] font-body leading-snug">{stopNote}</div>}
+        {stopNote && <div className="mt-1.5 pl-5 text-[0.75rem] text-[var(--cg-warn-ink)] font-body leading-snug">{stopNote}</div>}
       </button>
       {expanded && (
         <div className="border-t border-[var(--cg-warn-border)] bg-canvas">
           {output ? (
-            <pre ref={preRef} className="m-0 px-3 py-2 font-mono text-[10.5px] leading-snug whitespace-pre-wrap break-words text-ink-muted max-h-56 overflow-y-auto">{output}</pre>
+            <pre ref={preRef} className="m-0 px-3 py-2 font-mono text-[0.75rem] leading-snug whitespace-pre-wrap break-words text-ink-muted max-h-56 overflow-y-auto">{output}</pre>
           ) : (
-            <div className="px-3 py-3 text-[10.5px] text-ink-faint font-body text-center">{task.outputPath ? '等待输出…' : '无输出文件路径'}</div>
+            <div className="px-3 py-3 text-[0.75rem] text-ink-faint font-body text-center">{task.outputPath ? '等待输出…' : '无输出文件路径'}</div>
           )}
         </div>
       )}
@@ -1170,14 +1170,14 @@ export function AgentMonitorPanel() {
     <div data-cgui="agent-monitor" className="h-full flex flex-col">
       <div className="px-4 py-3 border-b border-canvas-deep shrink-0">
         <div className="flex items-center justify-between">
-          <span className="text-[10px] uppercase tracking-widest text-ink-faint font-body flex items-center gap-1.5">
+          <span className="text-[0.75rem] uppercase tracking-widest text-ink-faint font-body flex items-center gap-1.5">
             <Bot size={11} />Subagent 监控
           </span>
           <button onClick={refreshAll} className="p-1 text-ink-faint hover:text-ink-muted" title="刷新">
             <RefreshCw size={11} className={loading ? 'animate-spin' : ''} />
           </button>
         </div>
-        <p className="text-[10px] text-ink-faint mt-1 font-body leading-snug">
+        <p className="text-[0.75rem] text-ink-faint mt-1 font-body leading-snug">
           实时显示当前活跃的 subagent 与本地 Claude 子进程。
           数据源：本地 chat <b>{remote.sources.chatProcesses}</b> · CLI session <b>{remote.sources.cliSessions}</b>
         </p>
@@ -1185,7 +1185,7 @@ export function AgentMonitorPanel() {
         {openError && (
           // 刻意不挂 data-cgui:锚点层是"跨版本稳定的 chrome 区域",这条是随时可变的
           // 临时提示行(可观测口径是它的文案本身,锁定用例也按文案找)。
-          <div className="mt-1.5 text-[11px] text-amber-700 font-body leading-snug flex items-start gap-1.5">
+          <div className="mt-1.5 text-[0.75rem] text-amber-700 font-body leading-snug flex items-start gap-1.5">
             <span className="flex-1 min-w-0">{openError}</span>
             <button onClick={() => setOpenError('')} className="shrink-0 text-ink-faint hover:text-ink-muted underline">知道了</button>
           </div>
@@ -1229,7 +1229,7 @@ export function AgentMonitorPanel() {
                     type="button"
                     aria-pressed={subViewMode === 'list'}
                     onClick={() => setSubViewMode('list')}
-                    className={`px-1.5 py-px rounded-xs text-[10px] font-body transition-colors cursor-pointer ${
+                    className={`px-1.5 py-px rounded-xs text-[0.75rem] font-body transition-colors cursor-pointer ${
                       subViewMode === 'list' ? 'bg-canvas-warm text-ink font-medium' : 'text-ink-faint hover:text-ink-muted'
                     }`}
                   >
@@ -1239,7 +1239,7 @@ export function AgentMonitorPanel() {
                     type="button"
                     aria-pressed={subViewMode === 'timeline'}
                     onClick={() => setSubViewMode('timeline')}
-                    className={`px-1.5 py-px rounded-xs text-[10px] font-body transition-colors cursor-pointer ${
+                    className={`px-1.5 py-px rounded-xs text-[0.75rem] font-body transition-colors cursor-pointer ${
                       subViewMode === 'timeline' ? 'bg-canvas-warm text-ink font-medium' : 'text-ink-faint hover:text-ink-muted'
                     }`}
                   >
@@ -1260,11 +1260,11 @@ export function AgentMonitorPanel() {
                     <div key={row.key} className="bg-canvas-warm border border-canvas-deep rounded-lg px-2.5 py-1.5">
                       <div className="flex items-center gap-1.5 min-w-0">
                         <Bot size={11} className={`shrink-0 ${row.running ? 'text-violet-600' : 'text-ink-faint'}`} />
-                        <span className="text-[11px] font-mono text-ink truncate min-w-0 flex-1" title={row.agentType || '子代理'}>
+                        <span className="text-[0.75rem] font-mono text-ink truncate min-w-0 flex-1" title={row.agentType || '子代理'}>
                           {row.agentType || '子代理'}
                         </span>
                         {agentModelLabel(row) && (
-                          <span className="text-[9px] px-1 py-px cg-tone-violet rounded font-mono shrink-0">{agentModelLabel(row)}</span>
+                          <span className="text-[0.6875rem] px-1 py-px cg-tone-violet rounded font-mono shrink-0">{agentModelLabel(row)}</span>
                         )}
                         {/* A 项:该子代理自己的费用。母会话没打开 = 根本没加载过它的消息 →
                             连小标都不画(costReadyFor 判的就是这个)。 */}
@@ -1273,25 +1273,25 @@ export function AgentMonitorPanel() {
                           showMissing={costReadyFor(row.parentSessionId)}
                           title="该子代理自己的费用（按它自己的模型与调用时刻计价；不含在主回合金额里）"
                         />
-                        <span className={`text-[9px] px-1 py-px rounded font-body shrink-0 ${
+                        <span className={`text-[0.6875rem] px-1 py-px rounded font-body shrink-0 ${
                           row.running ? 'cg-tone-info border' : 'bg-canvas-deep text-ink-muted'
                         }`}>{row.running ? '实时' : '历史'}</span>
                       </div>
                       {(row.description || row.prompt) && (
-                        <div className="text-[10.5px] text-ink-muted font-body truncate mt-0.5 pl-4" title={row.description || row.prompt}>
+                        <div className="text-[0.75rem] text-ink-muted font-body truncate mt-0.5 pl-4" title={row.description || row.prompt}>
                           {row.description || row.prompt}
                         </div>
                       )}
                       {/* 身份行:工具身份 + 「查看」在同一格 —— 观测脚本按这段文本找行再点查看,
                           身份与动作必须落在同一个最小容器里。 */}
                       <div className="flex items-center gap-1.5 mt-0.5 pl-4 min-w-0">
-                        <span className="text-[9.5px] text-ink-faint font-mono truncate min-w-0 flex-1" title={row.toolUseId || row.agentSessionId || ''}>
+                        <span className="text-[0.6875rem] text-ink-faint font-mono truncate min-w-0 flex-1" title={row.toolUseId || row.agentSessionId || ''}>
                           {row.toolUseId || `${row.agentSessionId || '未知身份'}（无工具身份）`}
                         </span>
                         <button
                           onClick={() => openAgentRow(row)}
                           disabled={openingKey === row.key}
-                          className="shrink-0 flex items-center gap-1 text-[10px] px-2 py-0.5 rounded bg-canvas hover:bg-canvas-deep text-ink-soft border border-canvas-deep transition-colors disabled:opacity-50"
+                          className="shrink-0 flex items-center gap-1 text-[0.75rem] px-2 py-0.5 rounded bg-canvas hover:bg-canvas-deep text-ink-soft border border-canvas-deep transition-colors disabled:opacity-50"
                           title="在母会话窗口里打开这个子代理"
                         >
                           {openingKey === row.key ? <Loader2 size={10} className="animate-spin" /> : <Maximize2 size={10} />}查看
@@ -1330,7 +1330,7 @@ export function AgentMonitorPanel() {
                 return (
                 <div key={a.id} className="flex items-center gap-2 bg-canvas-warm border border-canvas-deep rounded-lg px-2.5 py-1.5">
                   <Bot size={11} className="text-violet-600 shrink-0" />
-                  <span className="text-[11px] font-mono text-ink truncate flex-1" title={`${a.workflowId} · ${a.id}`}>
+                  <span className="text-[0.75rem] font-mono text-ink truncate flex-1" title={`${a.workflowId} · ${a.id}`}>
                     {a.agentType || 'agent'} <span className="text-ink-faint">#{String(a.id).slice(-4)}</span>
                   </span>
                   {/* A 项:该内层 agent 自己的费用(匹配口径 = agentSessionId 去 'agent-' 前缀 === 行 id) */}
@@ -1382,7 +1382,7 @@ export function AgentMonitorPanel() {
               );
             })()
           ) : (
-            <div className="text-[11px] text-ink-faint font-body py-4 text-center bg-canvas-warm border border-canvas-deep rounded-lg">
+            <div className="text-[0.75rem] text-ink-faint font-body py-4 text-center bg-canvas-warm border border-canvas-deep rounded-lg">
               {loading ? '加载中…' : '没有活跃的 subagent'}
             </div>
           )}

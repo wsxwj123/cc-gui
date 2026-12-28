@@ -117,7 +117,7 @@ export default function CliInstallerCard({
     return (
       <div
         data-testid="cli-installer-remote-notice"
-        className="rounded-lg border border-canvas-deep bg-canvas-warm px-3.5 py-3 text-[12px] text-ink-muted font-body space-y-1.5"
+        className="rounded-lg border border-canvas-deep bg-canvas-warm px-3.5 py-3 text-[0.8125rem] text-ink-muted font-body space-y-1.5"
       >
         <div className="flex items-center gap-2 text-ink font-medium">
           <Globe size={14} className="text-accent shrink-0" />
@@ -137,11 +137,11 @@ export default function CliInstallerCard({
     >
       <div className="flex items-start justify-between gap-2 flex-wrap">
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5 text-[13px] font-medium text-ink font-body">
+          <div className="flex items-center gap-1.5 text-[0.8125rem] font-medium text-ink font-body">
             <Download size={14} className="text-accent shrink-0" />
             <span>免 VPN 一键安装 Claude Code CLI</span>
           </div>
-          <p className="text-[11px] text-ink-muted font-body mt-0.5 leading-snug">
+          <p className="text-[0.75rem] text-ink-muted font-body mt-0.5 leading-snug">
             应用内直接流式下载至独立托管目录，不修改全局 npm 配置，可随时切换或卸载。
           </p>
         </div>
@@ -150,7 +150,7 @@ export default function CliInstallerCard({
           data-testid="cli-probe-btn"
           onClick={() => probeMirrors(true)}
           disabled={probing || isRunning}
-          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas text-[11px] text-ink-muted hover:text-ink cg-hover disabled:opacity-50 shrink-0"
+          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas text-[0.75rem] text-ink-muted hover:text-ink cg-hover disabled:opacity-50 shrink-0"
         >
           <RefreshCw size={11} className={probing ? 'animate-spin' : ''} />
           <span>{probing ? '测速中…' : '测速'}</span>
@@ -158,7 +158,7 @@ export default function CliInstallerCard({
       </div>
 
       {installerStatus?.rosettaWarning && (
-        <div className="rounded-md border cg-tone-warn px-2.5 py-1.5 text-[11px] font-body flex items-start gap-1.5">
+        <div className="rounded-md border cg-tone-warn px-2.5 py-1.5 text-[0.75rem] font-body flex items-start gap-1.5">
           <AlertTriangle size={13} className="shrink-0 mt-0.5" />
           <span>检测到当前运行在 Apple Silicon Rosetta 转译环境下，将按当前进程架构安装对应版本。</span>
         </div>
@@ -166,7 +166,7 @@ export default function CliInstallerCard({
 
       {/* 封闭安装源选择 */}
       <div className="space-y-1.5">
-        <div className="text-[11px] text-ink-muted font-body">下载通道</div>
+        <div className="text-[0.75rem] text-ink-muted font-body">下载通道</div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
           {SOURCE_OPTIONS.map((opt) => {
             const info = sourceInfoById.get(opt.id);
@@ -185,13 +185,13 @@ export default function CliInstallerCard({
                     : 'border-canvas-deep bg-canvas text-ink-soft hover:border-accent/40'
                 }`}
               >
-                <span className="min-w-0 truncate text-[11.5px] font-body flex items-center gap-1.5">
+                <span className="min-w-0 truncate text-[0.75rem] font-body flex items-center gap-1.5">
                   <span className="truncate">{opt.label}</span>
                   {isRec && (
-                    <span className="text-[9.5px] px-1 py-0.2 rounded cg-tone-ok border shrink-0">推荐</span>
+                    <span className="text-[0.6875rem] px-1 py-0.2 rounded cg-tone-ok border shrink-0">推荐</span>
                   )}
                 </span>
-                <span className="text-[10.5px] font-mono tabular-nums shrink-0 text-ink-faint">
+                <span className="text-[0.75rem] font-mono tabular-nums shrink-0 text-ink-faint">
                   {opt.id === 'auto' ? (
                     <Zap size={11} className="text-accent" />
                   ) : info?.reachable === true && Number.isFinite(info.latencyMs) ? (
@@ -214,7 +214,7 @@ export default function CliInstallerCard({
           data-testid="cli-install-progress"
           className="rounded-md border border-canvas-deep bg-canvas p-3 space-y-2"
         >
-          <div className="flex items-center justify-between gap-2 text-[11.5px] font-body">
+          <div className="flex items-center justify-between gap-2 text-[0.75rem] font-body">
             <span className="font-medium text-ink truncate" data-testid="cli-install-stage">
               {stageText}
             </span>
@@ -242,7 +242,7 @@ export default function CliInstallerCard({
             )}
           </div>
 
-          <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] text-ink-muted font-mono tabular-nums">
+          <div className="flex items-center justify-between gap-2 flex-wrap text-[0.75rem] text-ink-muted font-mono tabular-nums">
             <span>
               {formatBytes(job?.receivedBytes || 0)}
               {job?.totalBytes != null ? ` / ${formatBytes(job.totalBytes)}` : ''}
@@ -255,7 +255,7 @@ export default function CliInstallerCard({
           </div>
 
           {fallbackNotice && (
-            <div className="rounded border cg-tone-info px-2 py-1 text-[11px] font-body">
+            <div className="rounded border cg-tone-info px-2 py-1 text-[0.75rem] font-body">
               已自动从 {fallbackNotice.fromSource} 切换至 {fallbackNotice.toSourceLabel || fallbackNotice.toSource} 重试
             </div>
           )}
@@ -266,7 +266,7 @@ export default function CliInstallerCard({
       {job?.status === 'done' && (
         <div
           data-testid="cli-install-done"
-          className="rounded-md border cg-tone-ok px-3 py-2 text-[12px] font-body space-y-2"
+          className="rounded-md border cg-tone-ok px-3 py-2 text-[0.8125rem] font-body space-y-2"
         >
           <div className="flex items-center gap-1.5 font-medium">
             <CheckCircle2 size={14} className="shrink-0" />
@@ -283,7 +283,7 @@ export default function CliInstallerCard({
                 data-testid="cli-clear-override-activate-btn"
                 disabled={activating}
                 onClick={() => activateManaged(true)}
-                className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[11.5px] font-medium hover:bg-accent-hover disabled:opacity-50"
+                className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent-hover disabled:opacity-50"
               >
                 {activating ? '切换中…' : '清除手动覆盖并启用托管版'}
               </button>
@@ -296,7 +296,7 @@ export default function CliInstallerCard({
       {job?.status === 'cancelled' && (
         <div
           data-testid="cli-install-cancelled"
-          className="rounded-md border border-canvas-deep bg-canvas px-3 py-2 text-[11.5px] text-ink-muted font-body"
+          className="rounded-md border border-canvas-deep bg-canvas px-3 py-2 text-[0.75rem] text-ink-muted font-body"
         >
           已取消本次安装并清理全部临时文件，你可以重新选择源开始安装。
         </div>
@@ -306,14 +306,14 @@ export default function CliInstallerCard({
       {job?.status === 'error' && (
         <div
           data-testid="cli-install-error"
-          className="rounded-md border cg-tone-err px-3 py-2.5 text-[12px] font-body space-y-2"
+          className="rounded-md border cg-tone-err px-3 py-2.5 text-[0.8125rem] font-body space-y-2"
         >
           <div className="flex items-start gap-1.5">
             <AlertCircle size={14} className="shrink-0 mt-0.5" />
             <div className="min-w-0 space-y-0.5">
               <div className="font-medium break-words">{job.error || '安装失败'}</div>
               {job.recoveryHint && (
-                <div className="text-[11px] opacity-90 leading-snug break-words">{job.recoveryHint}</div>
+                <div className="text-[0.75rem] opacity-90 leading-snug break-words">{job.recoveryHint}</div>
               )}
             </div>
           </div>
@@ -322,7 +322,7 @@ export default function CliInstallerCard({
               type="button"
               data-testid="cli-retry-btn"
               onClick={() => startInstall({ source: selectedSource })}
-              className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[11.5px] font-medium hover:bg-accent-hover"
+              className="px-2.5 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent-hover"
             >
               重试安装
             </button>
@@ -331,7 +331,7 @@ export default function CliInstallerCard({
                 type="button"
                 data-testid="cli-switch-cn-btn"
                 onClick={() => startInstall({ source: 'auto' })}
-                className="px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas text-ink text-[11.5px] cg-hover"
+                className="px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas text-ink text-[0.75rem] cg-hover"
               >
                 改用免 VPN 国内镜像（推荐）
               </button>
@@ -340,7 +340,7 @@ export default function CliInstallerCard({
                 type="button"
                 data-testid="cli-switch-official-btn"
                 onClick={() => startInstall({ source: 'official-native' })}
-                className="px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas text-ink text-[11.5px] cg-hover"
+                className="px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas text-ink text-[0.75rem] cg-hover"
               >
                 切换官方原生通道下载
               </button>
@@ -350,7 +350,7 @@ export default function CliInstallerCard({
       )}
 
       {actionError && (
-        <div className="rounded-md border cg-tone-err px-2.5 py-1.5 text-[11.5px] font-body break-words">
+        <div className="rounded-md border cg-tone-err px-2.5 py-1.5 text-[0.75rem] font-body break-words">
           {actionError}
         </div>
       )}
@@ -363,7 +363,7 @@ export default function CliInstallerCard({
             data-testid="cli-install-start-btn"
             disabled={installerStatus && installerStatus.supported === false}
             onClick={() => startInstall({ source: selectedSource })}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-accent text-on-accent text-[12px] font-medium hover:bg-accent-hover disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-accent text-on-accent text-[0.8125rem] font-medium hover:bg-accent-hover disabled:opacity-50"
           >
             <Download size={13} />
             <span>{job?.status === 'done' ? '重新安装托管版' : '一键安装 Claude Code CLI'}</span>
@@ -374,7 +374,7 @@ export default function CliInstallerCard({
             data-testid="cli-install-cancel-btn"
             disabled={isCancelling || isCritical}
             onClick={cancelInstall}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-canvas-deep bg-canvas text-[12px] text-ink hover:border-error/50 hover:text-error disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-canvas-deep bg-canvas text-[0.8125rem] text-ink hover:border-error/50 hover:text-error disabled:opacity-50"
           >
             <Square size={11} />
             <span>{isCancelling ? '正在取消…' : isCritical ? '正在切换激活…' : '取消安装'}</span>
@@ -388,14 +388,14 @@ export default function CliInstallerCard({
           type="button"
           data-testid="cli-terminal-fallback-toggle"
           onClick={() => setTerminalOpen((v) => !v)}
-          className="inline-flex items-center gap-1 text-[11px] text-ink-muted hover:text-ink font-body"
+          className="inline-flex items-center gap-1 text-[0.75rem] text-ink-muted hover:text-ink font-body"
         >
           {terminalOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
           <Terminal size={11} />
           <span>改用外部终端安装（兜底）</span>
         </button>
         {terminalOpen && (
-          <div className="mt-2 space-y-1.5 text-[11px] text-ink-muted font-body">
+          <div className="mt-2 space-y-1.5 text-[0.75rem] text-ink-muted font-body">
             <p className="leading-snug">
               若希望自行在系统终端运行官方安装脚本或全局 npm 安装，可点击下方按钮打开外部终端：
             </p>

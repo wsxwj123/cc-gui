@@ -10,6 +10,7 @@ import { ModelBadge, ProviderAvatar, AssistantName } from './ModelBadge.jsx';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { cacheHitPct, formatHitPct } from '../utils/cacheStats.js';
 import { formatTokenRate, resolveTurnRateInfo, formatRateTooltip, formatUsageLineRateSuffix } from '../utils/tokenRate.js';
+import { formatCompactCount, shortUsageModel } from '../utils/usageFormat.js';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { BashCard, MoveToBgButton } from './tools/BashCard.jsx';
 import { foregroundMoveTarget, hasMovedCommand, movedIdsKey } from '../utils/movedToBackground.js';
@@ -74,7 +75,7 @@ function ToolCallWithRetry({ toolCall, onRetryTool, hoverOnly = false, children 
         <div className={`flex justify-end ${hoverOnly ? 'opacity-0 group-hover/tcretry:opacity-100 max-md:opacity-60 transition-opacity' : ''}`}>
           <button
             onClick={() => onRetryTool(toolCall)}
-            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-accent-muted bg-accent-subtle/40 text-[11px] font-medium text-accent hover:bg-accent-subtle hover:border-accent transition-colors font-body"
+            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-accent-muted bg-accent-subtle/40 text-[0.75rem] font-medium text-accent hover:bg-accent-subtle hover:border-accent transition-colors font-body"
             title="回退到这个工具调用之前，让 AI 从这一步重新执行"
           >
             <RotateCcw size={12} />
@@ -267,23 +268,44 @@ function formatTime(ts) {
 }
 
 // ─── Copy Button ───────────────────────────────────────────────
-function CopyButton({ text }) {
+function CopyButton({ text, labeled = false }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef(null);
   useEffect(() => () => clearTimeout(timerRef.current), []);
+  const handleCopy = async () => {
+    if (await copyText(text)) {
+      clearTimeout(timerRef.current); // 连点复制:清旧 timer,保住新状态的完整时长
+      setCopied(true);
+      timerRef.current = setTimeout(() => setCopied(false), 1500);
+    }
+  };
+  if (!labeled) {
+    return (
+      <button
+        type="button"
+        onClick={handleCopy}
+        className="p-1 hover:bg-canvas-deep rounded"
+        title="复制"
+      >
+        {copied ? <Check size={12} className="text-success" /> : <Copy size={12} className="text-ink-faint" />}
+      </button>
+    );
+  }
   return (
     <button
-      onClick={async () => {
-        if (await copyText(text)) {
-          clearTimeout(timerRef.current); // 连点复制:清旧 timer,保住新状态的完整时长
-          setCopied(true);
-          timerRef.current = setTimeout(() => setCopied(false), 1500);
-        }
-      }}
-      className="p-1 hover:bg-canvas-deep rounded"
-      title="复制"
+      type="button"
+      onClick={handleCopy}
+      className="cgui-stable-btn h-7 px-2.5 rounded-[7px] border border-[var(--cg-border-subtle)] bg-[var(--cgui-surface-elevated)] text-[0.75rem] font-body text-ink-muted hover:text-ink transition-colors"
+      title={copied ? '已复制' : '复制'}
     >
-      {copied ? <Check size={12} className="text-success" /> : <Copy size={12} className="text-ink-faint" />}
+      <span className="cgui-stable-slot" aria-hidden="true">
+        <Check size={11} />
+        <span className="cgui-stable-ghost-text" data-label="已复制" />
+      </span>
+      <span className="cgui-stable-slot">
+        {copied ? <Check size={11} className="text-success" /> : <Copy size={11} />}
+        <span>{copied ? '已复制' : '复制'}</span>
+      </span>
     </button>
   );
 }
@@ -444,16 +466,16 @@ function ToolCallsGroup({ toolCalls, onRetryTool }) {
         <span className="text-xs font-body">
           {totalCalls} 次工具调用
         </span>
-        <span className="text-[10px] font-mono">
+        <span className="text-[0.75rem] font-mono">
           ({summaryParts.join(', ')})
         </span>
         {groups.agent.length > 0 && (
-          <span className="text-[10px] text-accent bg-accent-subtle border border-accent-muted rounded px-1.5 py-px font-mono flex items-center gap-1 shrink-0">
+          <span className="text-[0.75rem] text-accent bg-accent-subtle border border-accent-muted rounded px-1.5 py-px font-mono flex items-center gap-1 shrink-0">
             <Bot size={10} /> 含 {groups.agent.length} 个子代理调用
           </span>
         )}
         {errorCount > 0 && (
-          <span className="text-[10px] text-error ml-auto">{errorCount} 错误</span>
+          <span className="text-[0.75rem] text-error ml-auto">{errorCount} 错误</span>
         )}
       </button>
 
@@ -468,7 +490,7 @@ function ToolCallsGroup({ toolCalls, onRetryTool }) {
               <div key={cat}>
                 <div className="flex items-center gap-1.5 mb-1.5">
                   <CatIcon size={11} className={cfg.color} />
-                  <span className={`text-[10px] font-medium ${cfg.color}`}>
+                  <span className={`text-[0.75rem] font-medium ${cfg.color}`}>
                     {cfg.label} ({items.length})
                   </span>
                 </div>
@@ -607,7 +629,7 @@ function ThinkingFold({ content, live = false }) {
       <button
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open ? 'true' : 'false'}
-        className="cg-fold flex items-center gap-1.5 text-[11px] cursor-pointer font-body w-full text-left"
+        className="cg-fold flex items-center gap-1.5 text-[0.75rem] cursor-pointer font-body w-full text-left"
       >
         <Brain size={12} className={`shrink-0 ${live ? 'entry-live' : ''}`} />
         <span className="truncate">{thinkingLabel(text)}</span>
@@ -886,48 +908,54 @@ function UsageDisplay({ message, hideCost = false }) {
   // 「本轮累计读取」(旧名会让人误以为"我的上下文有 6 万 token")= 输入 + 缓存命中 + 缓存写入,
   // 是这一轮所有底层 API 调用提示侧 token 之和 —— 一轮里模型每调一次 API 都要重读整段上下文,
   // 累加自然大于单次窗口。数值口径与旧名时期一字未改,只是不再占据行内版面。
+  const modelShort = shortUsageModel(model);
+  const showRate = output > 0 || (Number.isFinite(message.durationMs) && message.durationMs > 0);
+  const usageCodes = Array.isArray(usage.ccgui_usage?.codes) ? usage.ccgui_usage.codes : [];
+  const showCost = Boolean(authoritative || cost);
+  const showUnavailable = !showCost && !usageCodes.length && Boolean(unavailable);
   return (
     <div
       data-cgui="usage-line"
       data-usage-scope="turn"
       title={`缓存命中 ${cacheRead.toLocaleString()} · 缓存写入 ${cacheWrite.toLocaleString()}\n本轮累计读取 ${(input + cacheRead + cacheWrite).toLocaleString()}（= 输入 ${input.toLocaleString()} + 缓存命中 ${cacheRead.toLocaleString()} + 缓存写入 ${cacheWrite.toLocaleString()}；一轮里模型每次调用 API 都要重读整段上下文，累计读取量会大于单次上下文大小）\n整轮命中率 ${cacheRead + cacheWrite + input > 0 ? formatHitPct(cacheHitPct(cacheRead, cacheWrite, input)) : '—'}（= 整轮 cache_read /（普通 input + cache_read + cache_creation），整轮所有 API 调用累计加权；切模型或进程冷启的那一轮偏低属正常。分母 0 显示 —）${usageRateTitleSuffix}`}
-      className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-ink-faint mt-1.5 pt-0.5 opacity-70 hover:opacity-100 transition-opacity"
+      className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.75rem] text-ink-faint font-body"
     >
-      <span title="input_tokens — 仅指未命中缓存的新 token(Anthropic 计费口径),不是全部输入">输入 {input.toLocaleString()}</span>
-      <span>输出 {output.toLocaleString()}</span>
-      {(output > 0 || (Number.isFinite(message.durationMs) && message.durationMs > 0)) && (
-        <span
-          data-testid="usage-tok-rate"
-          className={`px-1.5 py-px rounded border border-canvas-deep font-mono ${rateText ? 'bg-canvas-warm/70 text-ink-soft' : 'text-ink-ghost'}`}
-          title={rateTooltip || '本轮未记录生成耗时'}
-        >
-          {rateText || '-- tok/s'}
-        </span>
-      )}
-      {/* R24 轮末徽章:这里是【整轮】口径(整轮所有 API 调用累计),名字必须叫「整轮命中率」;
-          顶部标题行那条单次调用口径叫「最近API命中率」,会话累计在用量面板 —— 三处不得混用。
-          R43:整段(名字 + 加权累计公式 + 分母守卫 + 0 分母回退)原样搬进行容器悬停,一字未改;
-          分母(普通 input + read + creation)为 0 时仍显示「—」,不显示 0.0%。 */}
-      {Array.isArray(usage.ccgui_usage?.codes) && usage.ccgui_usage.codes.length > 0 && (
-        <span className="text-error" title="上游回报的用量字段无效或自相矛盾，数字原样保留、费用按未知处理">
-          {usage.ccgui_usage.codes.join(' / ')}
-        </span>
-      )}
-      {/* R24 费用展示:来源(用户手填单价 / 按官网价估算 / 官方计费口径)与费用必居其一,拿不到价
-          (官方价目里查不到该型号,也不做最长前缀近似)时如实写「未定价」,不显示 0 总价。
-          R42:来源词不再占行内版面(窄面板下它把这条行撑换行),改为金额 title 的**首行**(悬停可见)。
-          「已知小计」说明仍留在行内 —— 它是"钱没算全"的声明,收起来等于把部分金额当成完整金额。 */}
-      {(authoritative || cost) ? (
+      {modelShort && (
         <>
-          {/* R42:ml-auto 原挂在被删的来源 span 上 —— 迁到金额自己身上(不再包一层容器:
-              包了会让金额的父元素从行容器变成容器,"轮末费用位"这类按父元素文本定位的
-              既有探针会失准,且金额与「已知小计」说明本来就该贴着)。 */}
+          <span className="font-mono text-ink-muted">{modelShort}</span>
+          <span className="text-ink-ghost" aria-hidden="true">·</span>
+        </>
+      )}
+      <span title={`input_tokens: ${input.toLocaleString()} — 仅指未命中缓存的新 token(Anthropic 计费口径),不是全部输入`}>输入 {formatCompactCount(input)}</span>
+      <span className="text-ink-ghost" aria-hidden="true">·</span>
+      <span title={`output_tokens: ${output.toLocaleString()}`}>输出 {formatCompactCount(output)}</span>
+      {showRate && (
+        <>
+          <span className="text-ink-ghost" aria-hidden="true">·</span>
+          <span
+            data-testid="usage-tok-rate"
+            className={`font-mono ${rateText ? '' : 'text-ink-muted'}`}
+            style={rateText ? { color: 'var(--cgui-rate-ink, var(--color-accent))' } : undefined}
+            title={rateTooltip || '本轮未记录生成耗时'}
+          >
+            {rateText || '-- tok/s'}
+          </span>
+        </>
+      )}
+      {usageCodes.length > 0 && (
+        <>
+          <span className="text-ink-ghost" aria-hidden="true">·</span>
+          <span className="text-error" title="上游回报的用量字段无效或自相矛盾，数字原样保留、费用按未知处理">
+            {usageCodes.join(' / ')}
+          </span>
+        </>
+      )}
+      {showCost && (
+        <>
+          <span className="text-ink-ghost" aria-hidden="true">·</span>
           <span
             data-cgui="usage-amount"
-            className="ml-auto text-accent/80 font-mono"
-            // R3:非 authoritative 分支的说明文案由 pricing.js 统一给(三个费用显示点共用),
-            // 用户填过单价时如实说明是按他填写的单价算,不再说"按官网价估算"。
-            // R42:title 首行 = 来源词(官方计费口径 或 costSourceLabel),第二行起为原有说明。
+            className="text-ink-muted font-mono"
             title={
               authoritative
                 ? `官方计费口径\nCLI 上报的本轮实际成本（total_cost_usd，官方计费口径；美元计价模型按 1 USD ≈ 7.2 CNY 换算，人民币计价模型为原生定价）`
@@ -937,17 +965,19 @@ function UsageDisplay({ message, hideCost = false }) {
             {formatCost(authoritative ? costUsd : displayUsd(cost.totalUsd, cost.currency))}
           </span>
           {cost && costUnknownNote(cost) && (
-            <span className="text-[9px] text-ink-ghost" title="上面金额是已知小计，不含被判定为未知的那部分费用">
+            <span className="text-[0.6875rem] text-ink-ghost" title="上面金额是已知小计，不含被判定为未知的那部分费用">
               {costUnknownNote(cost)}
             </span>
           )}
         </>
-      ) : (
-        !usage.ccgui_usage?.codes?.length && unavailable && (
-          <span className="ml-auto text-[9px] text-ink-ghost" title={`${unavailable.detail}（费用未知，不显示 0）`}>
+      )}
+      {showUnavailable && (
+        <>
+          <span className="text-ink-ghost" aria-hidden="true">·</span>
+          <span className="text-[0.6875rem] text-ink-ghost" title={`${unavailable.detail}（费用未知，不显示 0）`}>
             {COST_REASON_TEXT[unavailable.reason] || COST_REASON_TEXT.NO_PRICE}
           </span>
-        )
+        </>
       )}
     </div>
   );
@@ -963,6 +993,7 @@ function UsageDisplay({ message, hideCost = false }) {
 function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hiddenSendNotices = null, isLiveTurn = false, hideCost = false }) {
   const [showThinking, setShowThinking] = useState(false);
   const chatMode = useStore((s) => s.chatMode);
+  const showChatAvatar = useStore((s) => s.showChatAvatar);
   const [chatExpanded, setChatExpanded] = useState(false);
   // A 项:子代理逐条计价的 provider —— 与 UsageDisplay 取的是同一个 store 字段。
   const provider = useStore((s) => s.currentProvider);
@@ -990,23 +1021,31 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
       const next = shouldShowBottomCopy({ bubbleH: el.offsetHeight, viewH: scroller.clientHeight });
       setShowBottomCopy((prev) => (prev === next ? prev : next));
     };
-    const ro = new ResizeObserver(measure);
+    const onObs = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      measure();
+    };
+    const ro = new ResizeObserver(onObs);
     ro.observe(el);
     ro.observe(scroller);
+    window.addEventListener('cgui:resize-end', measure);
     measure();
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', measure);
+    };
   }, []);
   // 聊天模式:未展开时把思考/工具/子代理/skill 折叠成一行"思考并执行了 N 步操作"(r158 起不带箭头,靠淡色区分),
   // 点开还原完整过程;展开后给一行"收起过程"。两条在有序 blocks 与 legacy 路径共用。
   const chatFoldBar = (label) => (
     <button key="chat-fold" type="button" aria-expanded="false" onClick={() => setChatExpanded(true)}
-      className="cg-fold flex items-center gap-1.5 text-[11px] cursor-pointer font-body mt-1">
+      className="cg-fold flex items-center gap-1.5 text-[0.75rem] cursor-pointer font-body mt-1">
       <span>{label}</span>
     </button>
   );
   const chatUnfoldBar = (
     <button key="chat-unfold" type="button" aria-expanded="true" onClick={() => setChatExpanded(false)}
-      className="cg-fold flex items-center gap-1.5 text-[11px] cursor-pointer font-body mt-1">
+      className="cg-fold flex items-center gap-1.5 text-[0.75rem] cursor-pointer font-body mt-1">
       <span>收起过程</span>
     </button>
   );
@@ -1106,47 +1145,18 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
         三次换 key → React 反复卸载重挂 TurnBubble。若固化后的 turn 仍带 animate-fade-up,
         每次重挂都会重放淡入 → 用户看到"回复完成后闪烁一下再显示"。固化 turn 去掉动画即可。 */}
     <div ref={bubbleRef} className={`group px-6 py-4 ${isLiveStream ? 'animate-fade-up' : ''}`} style={isLiveStream ? { animationDuration: '0.25s' } : undefined}>
-      <div className="max-w-[var(--content-max)] mx-auto flex items-start gap-4">
-        {/* Avatar — tinted by the actual provider behind the model.
-            无 mt + 标题行 min-h-[34px] items-center → 头像与「Claude …」标题行等高、
-            垂直中线对齐(与流式 Connecting 头像位一致),不再偏下(用户报图4错位)。 */}
-        <ProviderAvatar model={turn.model} size={34} thinking={isLiveStream} />
+      <div className="max-w-[var(--content-max)] mx-auto">
+      <div data-cgui="message-assistant" className={`flex items-start ${showChatAvatar ? 'gap-4' : ''}`}>
+        {showChatAvatar && <ProviderAvatar model={turn.model} size={34} thinking={isLiveStream} />}
 
         {/* Content */}
         <div className="flex-1 min-w-0">
-          {/* Header */}
-          <div className="flex items-center gap-2 mb-1.5 min-h-[34px]">
-            <AssistantName model={turn.model} />
-            {turn.model && <ModelBadge model={turn.model} compact />}
-            <span className="text-[11px] text-ink-faint font-mono">{formatTime(turn.timestamp)}</span>
-            <div className="flex-1" />
-            {onRetry && !isTurnActive && (
-              // Bug #6:重做这一轮回复。AI 模型本身随机,重做不保证调同一组工具 —
-              // 这是"让 AI 基于同一 prompt 重新生成,可能重选工具/重选实现"的功能。
-              // 一键 = trim 到这条 turn 之前的 user message + resend 它(复用 handleRollback)。
-              <button
-                onClick={() => onRetry(turn)}
-                className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"
-                title="回滚到这条 AI 回复之前,让 AI 重新生成(包括重新调工具)"
-              >
-                <RotateCcw size={11} />
-                <span className="cgui-action-label hidden md:inline">重做</span>
-              </button>
-            )}
-            <CopyButton text={fullText} />
-            {/* r151b 跨会话消息:转发按钮。总开关关着 / 流式中的临时回复(没有会话 id)时不渲染任何东西 */}
-            <XsForwardButton text={fullText} sessionId={turn.sessionId} bubbleRef={bubbleRef} />
-            {onFork && (
-              <button
-                onClick={() => onFork(turn.uuid)}
-                className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"
-                title="从这条回复分叉出一条新线(只保留到此为止的上下文,丢弃其后对话,原会话不动)"
-              >
-                <GitBranch size={11} />
-                <span className="cgui-action-label hidden md:inline">分叉</span>
-              </button>
-            )}
-          </div>
+          {showChatAvatar && (
+            <div className="flex items-center gap-2 mb-1.5 min-h-[34px]">
+              <AssistantName model={turn.model} />
+              <span className="text-[0.75rem] text-ink-faint font-mono">{formatTime(turn.timestamp)}</span>
+            </div>
+          )}
 
           {/* 聊天模式:把 AI 内容套进左对齐白气泡(bg-canvas-warm,微信主题下=白,左上角小圆角
               贴头像);非聊天模式用 display:contents 让 wrapper 透明,完全维持原文档流布局。 */}
@@ -1168,7 +1178,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
               if (cut >= 0) { renderBlocks = markedBlocks.slice(0, cut); showRetrying = true; }
             }
             const trailing = (showRetrying && retryActive) ? (
-              <div key="retrying" className="flex items-center gap-2 text-[12px] text-accent font-body px-1 py-1.5">
+              <div key="retrying" className="flex items-center gap-2 text-[0.8125rem] text-accent font-body px-1 py-1.5">
                 <Loader2 size={12} className="animate-spin" />
                 <span>正在重做此工具…</span>
               </div>
@@ -1205,7 +1215,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
                     type="button"
                     onClick={() => setShowThinking(!showThinking)}
                     aria-expanded={showThinking ? 'true' : 'false'}
-                    className="cg-fold flex items-center gap-1.5 text-[11px] cursor-pointer font-body"
+                    className="cg-fold flex items-center gap-1.5 text-[0.75rem] cursor-pointer font-body"
                   >
                     <Brain size={12} className="shrink-0" />
                     <span className="truncate">{thinkingLabel(fullThinking)}</span>
@@ -1240,7 +1250,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
                 chatFoldBar(`执行了 ${inlineCalls.length + groupedCalls.length} 步操作`)}
               {chatMode && chatExpanded && (hasInlineCalls || hasGroupedCalls) && chatUnfoldBar}
               {legacyShowRetrying && retryActive && (
-                <div className="flex items-center gap-2 text-[12px] text-accent font-body px-1 py-1.5">
+                <div className="flex items-center gap-2 text-[0.8125rem] text-accent font-body px-1 py-1.5">
                   <Loader2 size={12} className="animate-spin" />
                   <span>正在重做此工具…</span>
                 </div>
@@ -1261,26 +1271,48 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
           {/* #2 气泡内中文状态行已移除 — 只保留气泡外橙色工作文本(App.jsx StreamingStatusLine,
               claude-code 原生 tool 名/动词 + 前置 spinner),避免同屏两行语义重复。 */}
 
-          {/* Usage */}
-          {!isTurnActive && <UsageDisplay message={turn} hideCost={hideCost} />}
-          {/* 末尾右下操作行:长回复补的复制按钮(与顶部同一个 CopyButton)+ 重做这条回复。
-              两者共用一行,免得各占一行叠在正文下面。 */}
-          {(showBottomCopy || (onRetry && !isTurnActive)) && (
-            <div className="flex justify-end items-center gap-1 mt-2">
-              {showBottomCopy && <CopyButton text={fullText} />}
-              {onRetry && !isTurnActive && (
-                <button
-                  onClick={() => onRetry(turn)}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"
-                  title="回滚到这条 AI 回复之前，让 AI 重新生成"
-                >
-                  <RotateCcw size={12} />
-                  <span>重做这条回复</span>
-                </button>
-              )}
+          {/* r325: 极简纯文字底部用量行 + 同行右对齐轻操作按钮组（流式进行中隐藏，报错/无 usage 定稿保留底行与操作钮） */}
+          {!isTurnActive && (
+            <div className="flex items-center justify-between flex-wrap gap-x-3 gap-y-1.5 mt-2.5 pt-1">
+              <div className="min-w-0 flex-1">
+                {turn.usage ? (
+                  <UsageDisplay message={turn} hideCost={hideCost} />
+                ) : (
+                  shortUsageModel(turn.model) ? (
+                    <span className="text-[0.75rem] font-mono text-ink-faint">{shortUsageModel(turn.model)}</span>
+                  ) : null
+                )}
+              </div>
+              <div data-testid="turn-actions" className="flex items-center gap-1.5 shrink-0">
+                <CopyButton text={fullText} labeled />
+                {onRetry && (
+                  <button
+                    type="button"
+                    onClick={() => onRetry(turn)}
+                    className="h-7 px-2.5 rounded-[7px] border border-[var(--cg-border-subtle)] bg-[var(--cgui-surface-elevated)] text-[0.75rem] font-body text-ink-muted hover:text-ink transition-colors inline-flex items-center gap-1"
+                    title="回滚到这条 AI 回复之前，让 AI 重新生成"
+                  >
+                    <RotateCcw size={11} />
+                    <span className="cgui-action-label">重做</span>
+                  </button>
+                )}
+                {onFork && (
+                  <button
+                    type="button"
+                    onClick={() => onFork(turn.uuid)}
+                    className="h-7 px-2.5 rounded-[7px] border border-[var(--cg-border-subtle)] bg-[var(--cgui-surface-elevated)] text-[0.75rem] font-body text-ink-muted hover:text-ink transition-colors inline-flex items-center gap-1"
+                    title="从这条回复分叉出一条新线（只保留到此为止的上下文，丢弃其后对话，原会话不动）"
+                  >
+                    <GitBranch size={11} />
+                    <span className="cgui-action-label">分叉</span>
+                  </button>
+                )}
+                <XsForwardButton text={fullText} sessionId={turn.sessionId} bubbleRef={bubbleRef} />
+              </div>
             </div>
           )}
         </div>
+      </div>
       </div>
       {/* r151w 发送提示:本回合里的跨会话发送(以及原生被引导拒绝)。挂在内容列之后、工具折叠之外 ——
           聊天模式把过程折成「执行了 N 步操作」、条带默认收起,都不能把这条吞掉。同一 tool_use_id 只画一次

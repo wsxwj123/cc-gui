@@ -162,7 +162,7 @@ export function TerminalPanel() {
     const host = hostRefs.current.get(id);
     if (!host) return;
     const term = new Terminal({
-      fontSize: TERMINAL_FONT_SIZE,      // 13px,与 CodeBlock 的 text-[13px] 一致
+      fontSize: TERMINAL_FONT_SIZE,      // 13px,与 CodeBlock 的 text-[0.8125rem] 一致
       fontFamily: TERMINAL_FONT_FAMILY,  // 与 --font-mono 同一 fallback 链
       cursorBlink: true,
       scrollback: 5000,
@@ -444,7 +444,7 @@ export function TerminalPanel() {
         {tabs.map((t, i) => (
           <span
             key={t.id}
-            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] font-body cursor-pointer transition-colors whitespace-nowrap ${
+            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[0.75rem] font-body cursor-pointer transition-colors whitespace-nowrap ${
               t.id === activeId ? 'bg-canvas-deep/30 text-ink' : 'text-ink-muted hover:bg-canvas-warm'
             }`}
             onClick={() => goActive(t.id)}
@@ -470,15 +470,15 @@ export function TerminalPanel() {
           <Plus size={12} />
         </button>
         <span className="flex-1" />
-        {state === 'live' && <span className="text-[10px] text-green-600 font-body shrink-0">● {tabs.filter((t) => !t.exited).length} 运行</span>}
+        {state === 'live' && <span className="text-[0.75rem] text-green-600 font-body shrink-0">● {tabs.filter((t) => !t.exited).length} 运行</span>}
         {(state === 'ws-dead' || tabs.some((t) => t.exited)) && (
-          <button onClick={connect} className="px-2 py-0.5 rounded border border-canvas-deep hover:bg-canvas-warm text-[10px] font-body shrink-0">
+          <button onClick={connect} className="px-2 py-0.5 rounded border border-canvas-deep hover:bg-canvas-warm text-[0.75rem] font-body shrink-0">
             重新连接
           </button>
         )}
       </div>
       {state === 'unavailable' && (
-        <div className="flex-1 flex flex-col items-center justify-center gap-2 p-4 text-[12px] text-ink-muted font-body text-center">
+        <div className="flex-1 flex flex-col items-center justify-center gap-2 p-4 text-[0.8125rem] text-ink-muted font-body text-center">
           <span>终端不可用</span>
           <span className="text-ink-ghost break-all">{error}</span>
           <span className="text-ink-ghost">通常为 node-pty 原生模块与当前 Node 版本不匹配,其余功能不受影响</span>
@@ -497,10 +497,10 @@ export function TerminalPanel() {
       </div>
       {/* 终端的可读错误(重启记录过期、被拒等):面板内联提示,不静默吞掉 */}
       {state !== 'unavailable' && error && (
-        <div className="px-3 py-1.5 text-[11px] text-amber-600 font-body border-t border-canvas-deep">{error}</div>
+        <div className="px-3 py-1.5 text-[0.75rem] text-amber-600 font-body border-t border-canvas-deep">{error}</div>
       )}
       {state === 'ws-dead' && (
-        <div className="px-3 py-2 text-[11px] text-ink-muted font-body border-t border-canvas-deep">
+        <div className="px-3 py-2 text-[0.75rem] text-ink-muted font-body border-t border-canvas-deep">
           连接已断开。终端进程仍在后台运行,点上方「重新连接」恢复查看(输入会继续送达)。
         </div>
       )}

@@ -16,7 +16,7 @@ import {
   xsCardFromText, xsCardReasonText, xsCardHopText,
 } from '../utils/xsession.js';
 
-const BTN = 'shrink-0 px-2.5 py-1 rounded-md text-[12px] font-body transition-colors disabled:opacity-40 disabled:cursor-not-allowed';
+const BTN = 'shrink-0 px-2.5 py-1 rounded-md text-[0.8125rem] font-body transition-colors disabled:opacity-40 disabled:cursor-not-allowed';
 const BTN_PRIMARY = `${BTN} bg-accent text-white hover:bg-accent/90`;
 const BTN_PLAIN = `${BTN} border border-canvas-deep text-ink-muted hover:border-accent/40 hover:text-ink`;
 
@@ -46,14 +46,14 @@ const XsCard = React.memo(function XsCard({ message, onProcess, onRelease, onDis
   const title = (
     <>
       <span data-testid="xs-card-from" title={fromText} className="truncate min-w-0">{fromText}</span>
-      {hopText && <span data-testid="xs-card-hop" className="shrink-0 px-1.5 py-0.5 rounded bg-accent/12 text-accent text-[10px]">{hopText}</span>}
+      {hopText && <span data-testid="xs-card-hop" className="shrink-0 px-1.5 py-0.5 rounded bg-accent/12 text-accent text-[0.75rem]">{hopText}</span>}
       {arrival && <span className="shrink-0 text-ink-faint font-mono" title={new Date(Date.parse(message.createdAt)).toLocaleString()}>{arrival}</span>}
     </>
   );
   // 原因 + 动作:独立一行(不在标题行按钮里 —— 不嵌套交互元素),收起态照样渲染、照样可点
   const actions = (
     <>
-      <span data-testid="xs-card-reason" title={reasonText} className="flex-1 min-w-0 truncate text-[11px] text-ink-faint font-body">{reasonText}</span>
+      <span data-testid="xs-card-reason" title={reasonText} className="flex-1 min-w-0 truncate text-[0.75rem] text-ink-faint font-body">{reasonText}</span>
       <button data-testid="xs-card-process" disabled={!canProcess} onClick={() => onProcess(message.id)} className={BTN_PRIMARY}
         title="把这条消息交给本会话的模型处理(用本会话当前的模型与权限档)">处理</button>
       {status === 'claimed' && (
@@ -121,7 +121,7 @@ export const XsInbox = React.memo(function XsInbox({ sessionId = null, onSend })
   const { onProcess, onRelease, onDismiss } = handlersRef.current;
   return (
     <div data-testid="xs-inbox" data-cgui="xs-inbox" className="px-6 pb-2 space-y-1 max-w-[var(--content-max)] mx-auto w-full">
-      {error && <div className="text-[11px] text-amber-700 font-body px-1">{error}</div>}
+      {error && <div className="text-[0.75rem] text-amber-700 font-body px-1">{error}</div>}
       {/* r152d:上限 20% 视口高(原 42% 实测把消息区挤到 28%),超出内部滚动 */}
       <div className="space-y-1 max-h-[min(20vh,calc(var(--app-h,100dvh)*0.20))] overflow-y-auto">
         {messages.map((m) => (

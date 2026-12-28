@@ -62,6 +62,10 @@
   var tick = function () {
     rafId = 0;
     if (disposed || !ctx) return;
+    if (document.documentElement.hasAttribute('data-cgui-resizing')) {
+      if (waves.length > 0) rafId = window.requestAnimationFrame(tick);
+      return;
+    }
     if (document.hidden) {
       waves.length = 0;
       ctx.clearRect(0, 0, w, h);
