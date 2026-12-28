@@ -276,7 +276,7 @@ import { resolveNativeWindowTheme, createNativeThemeSyncer } from './utils/nativ
 import { OFFICIAL_LOGIN_HINT, notifyOauthMissing } from './utils/officialAuth.js';
 import { lastUserIndex, locateRiskAnchor, RISK_CONTINUE_PROMPT } from './utils/contentRisk.js';
 import { effortCapsFor, effortAllowed, effortMemoryKey, effortSourceNote, useEffortFallback, readOwnEffort, sanitizeCustomModels } from './utils/effortCaps.js';
-import { stripWorkspaceTrailingSlash, normalizeWorkspacePathForCompare } from './utils/projectPanel.js';
+import { stripWorkspaceTrailingSlash, normalizeWorkspacePathForCompare, parentDirectoryOfPath } from './utils/projectPanel.js';
 import { ProviderThinkingEditor } from './components/ProviderThinkingEditor.jsx';
 import { UnifiedSidebar } from './components/UnifiedSidebar.jsx';
 import WorktreeSessionPopover from './components/WorktreeSessionPopover.jsx';
@@ -1385,8 +1385,7 @@ function TopbarWorkspacePicker() {
       const clean = d.addedPath || stripWorkspaceTrailingSlash(picked);
       const cleanNorm = normalizeWorkspacePathForCompare(clean);
       try {
-        const parent = clean.replace(/[/\\][^/\\]+[/\\]?$/, '') || '/';
-        localStorage.setItem('cgui-picker-last-start', parent);
+        localStorage.setItem('cgui-picker-last-start', parentDirectoryOfPath(clean));
       } catch {}
       const proj = (d.addedHash && fresh.find((p) => p.hash === d.addedHash))
         || fresh.find((p) => p?.path && normalizeWorkspacePathForCompare(p.path) === cleanNorm)

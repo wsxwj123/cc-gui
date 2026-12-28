@@ -410,7 +410,8 @@ export function TerminalPanel() {
     }
 
     const selection = typeof term.getSelection === 'function' ? term.getSelection() : '';
-    const hasSelection = stripTerminalAnsi(selection).trim().length > 0;
+    const selectionTail = selection.length > 65536 ? selection.slice(-65536) : selection;
+    const hasSelection = stripTerminalAnsi(selectionTail).trim().length > 0;
     // 选区非空时跳过全缓冲扫描，避免长 scrollback 无谓遍历
     const lines = hasSelection ? [] : extractTerminalLines(term.buffer?.active);
     const ctx = extractTerminalContext({ selection: hasSelection ? selection : '', lines });
@@ -431,9 +432,14 @@ export function TerminalPanel() {
       activeTabIndex: storeState.activeTabIndex,
       selectedSession: storeState.selectedSession,
       selectedProject: storeState.selectedProject,
+      projectsCount: Array.isArray(storeState.projects) ? storeState.projects.length : null,
     });
     if (!route.matched || !route.targetKey) {
-      showInjectNotice('当前锁定项目的会话未在主区打开，请先打开该会话后再注入');
+      showInjectNotice(
+        route.reason === 'no-project'
+          ? '请先添加工作区并打开会话后再注入终端输出'
+          : '当前锁定项目的会话未在主区打开，请先打开该会话后再注入',
+      );
       return;
     }
 

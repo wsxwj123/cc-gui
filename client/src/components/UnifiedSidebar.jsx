@@ -42,6 +42,7 @@ import {
   WORKTREE_PATH_RE,
   stripWorkspaceTrailingSlash,
   normalizeWorkspacePathForCompare,
+  parentDirectoryOfPath,
 } from '../utils/projectPanel.js';
 import { pickDirectory, isTauri } from '../utils/pickDirectory.js';
 import { completionTracker, subscribeDots, getDotsVersion } from '../utils/sessionDots.js';
@@ -1782,8 +1783,7 @@ export function UnifiedSidebar() {
         }
       }
       try {
-        const parent = clean.replace(/\/[^/]+\/?$/, '') || '/';
-        localStorage.setItem('cgui-picker-last-start', parent);
+        localStorage.setItem('cgui-picker-last-start', parentDirectoryOfPath(clean));
       } catch {}
       const gitState = data.gitState || (data.noGitHead ? 'legacy' : 'ok');
       if (data.gitInitError || gitState !== 'ok') {

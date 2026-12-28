@@ -280,10 +280,56 @@ function truncateTailSafe(text, maxChars) {
 }
 
 /**
+ * 严格 O(n) 线性索引扫描去除首尾仅含空格或制表符的空白整行，杜绝正则回溯 ReDoS，
+ * 同时完整保留有效首末行的缩进与中间空行。
+ */
+export function trimBlankEdgeLines(str) {
+  const s = String(str ?? '');
+  const len = s.length;
+  if (len === 0) return '';
+
+  let start = 0;
+  while (start < len) {
+    let lineEnd = s.indexOf('\n', start);
+    if (lineEnd === -1) lineEnd = len;
+    let blank = true;
+    for (let i = start; i < lineEnd; i += 1) {
+      const c = s.charCodeAt(i);
+      if (c !== 0x20 && c !== 0x09) {
+        blank = false;
+        break;
+      }
+    }
+    if (!blank) break;
+    if (lineEnd === len) return '';
+    start = lineEnd + 1;
+  }
+
+  let end = len;
+  while (end > start) {
+    const prevNl = s.lastIndexOf('\n', end - 1);
+    const lineStart = prevNl === -1 ? start : Math.max(start, prevNl + 1);
+    let blank = true;
+    for (let i = lineStart; i < end; i += 1) {
+      const c = s.charCodeAt(i);
+      if (c !== 0x20 && c !== 0x09) {
+        blank = false;
+        break;
+      }
+    }
+    if (!blank) break;
+    if (prevNl < start) return '';
+    end = prevNl;
+  }
+
+  return s.slice(start, end);
+}
+
+/**
  * 汇总待注入的终端输出上下文：
- * - 优先使用非空选区 `selection`（`source: 'selection'`）；
+ * - 优先使用非空选区 `selection`（`source: 'selection'`，对超大选区先按尾部窗口截断对齐换行防阻塞主线程）；
  * - 否则使用最近输出行 `lines`（`source: 'recent'`）；
- * - 依次完成 ANSI 剥离、凭据脱敏、尾部截断至 `maxChars`（默认 12000）。
+ * - 依次完成 ANSI 剥离、线性首尾空行裁剪、凭据脱敏、尾部截断至 `maxChars`（默认 12000）。
  */
 export function extractTerminalContext({
   selection = '',
@@ -294,7 +340,24 @@ export function extractTerminalContext({
   const lineLimit = Number.isInteger(maxLines) && maxLines > 0 ? maxLines : DEFAULT_TERMINAL_MAX_LINES;
   const charLimit = Number.isInteger(maxChars) && maxChars > 0 ? maxChars : DEFAULT_TERMINAL_MAX_CHARS;
 
-  const cleanedSelection = stripTerminalAnsi(selection);
+  const rawSelection = String(selection ?? '');
+  const selectionWindow = Math.max(charLimit * 4, 65536);
+  let selectionSlice = rawSelection;
+  let selectionPreTrimmed = false;
+  if (rawSelection.length > selectionWindow) {
+    selectionPreTrimmed = true;
+    let start = rawSelection.length - selectionWindow;
+    const nextNl = rawSelection.indexOf('\n', start);
+    if (nextNl !== -1 && nextNl < rawSelection.length - 1) {
+      start = nextNl + 1;
+    } else if (start > 0 && start < rawSelection.length) {
+      const code = rawSelection.charCodeAt(start);
+      if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+    }
+    selectionSlice = rawSelection.slice(start);
+  }
+
+  const cleanedSelection = stripTerminalAnsi(selectionSlice);
   let source = null;
   let raw = '';
 
@@ -302,6 +365,7 @@ export function extractTerminalContext({
     source = 'selection';
     raw = cleanedSelection;
   } else {
+    selectionPreTrimmed = false;
     const rawLines = Array.isArray(lines)
       ? lines.map((item) => stripTerminalAnsi(item))
       : stripTerminalAnsi(lines).split('\n');
@@ -321,11 +385,20 @@ export function extractTerminalContext({
     return { content: '', source: null, truncated: false, lineCount: 0 };
   }
 
-  const normalized = raw
-    .replace(/^(?:[ \t]*\n)+/, '')
-    .replace(/(?:\n[ \t]*)+$/, '');
+  const normalized = trimBlankEdgeLines(raw);
+  if (!normalized) {
+    return { content: '', source: null, truncated: false, lineCount: 0 };
+  }
   const redacted = redactTerminalSecrets(normalized);
-  const { content, truncated } = truncateTailSafe(redacted, charLimit);
+  let { content, truncated } = truncateTailSafe(redacted, charLimit);
+  if (selectionPreTrimmed && !truncated) {
+    const prefix = `${TERMINAL_TRUNCATE_NOTICE}\n`;
+    if (charLimit > prefix.length) {
+      content = truncateTailSafe(redacted, charLimit - prefix.length).content;
+      if (!content.startsWith(prefix)) content = `${prefix}${content}`;
+    }
+    truncated = true;
+  }
   const lineCount = content ? content.split('\n').length : 0;
 
   return { content, source, truncated, lineCount };
@@ -390,6 +463,7 @@ export function resolveTerminalComposerTarget({
   activeTabIndex = 0,
   selectedSession = null,
   selectedProject = null,
+  projectsCount = null,
 } = {}) {
   const panes = Array.isArray(paneSessions) ? paneSessions : [];
   const safeCount = Number.isInteger(paneCount) && paneCount > 0
@@ -400,6 +474,7 @@ export function resolveTerminalComposerTarget({
     ? activeTabIndex
     : 0;
   const focusedPane = openPanes[safeIdx] || null;
+  const hasZeroProjectsEmptyState = projectsCount === 0 && !selectedProject;
 
   if (!isLocked) {
     if (focusedPane) {
@@ -408,6 +483,10 @@ export function resolveTerminalComposerTarget({
         targetKey: queueKeyFor(focusedPane),
         reason: focusedPane.sessionId ? 'focused-pane' : 'focused-draft-pane',
       };
+    }
+    // 零项目 EmptyState 下主区无首页输入框，明确拒填避免「已注入」假成功
+    if (hasZeroProjectsEmptyState) {
+      return { matched: false, targetKey: null, reason: 'no-project' };
     }
     // 聚焦为空槽（首页槽）：定向写入 HOME_DRAFT_KEY，严禁回落写入非聚焦的 selectedSession
     return {
@@ -431,12 +510,13 @@ export function resolveTerminalComposerTarget({
   }
 
   if (effectiveSession?.sessionId) {
+    // 锁定分支严禁传 selectedSession，避免主区空槽时回落错命中残留旧 selectedSession
     const bySession = resolveComposerTargetKey({
       sessionId: effectiveSession.sessionId,
       paneSessions: openPanes,
       paneCount: safeCount,
       activeTabIndex: safeIdx,
-      selectedSession,
+      selectedSession: null,
     });
     if (bySession.matched && bySession.targetKey) return bySession;
   }
@@ -450,7 +530,7 @@ export function resolveTerminalComposerTarget({
         reason: matchedPane.sessionId ? 'locked-open-pane' : 'locked-open-draft-pane',
       };
     }
-    if (!focusedPane && selectedProject && sameProjectIdentity({ hash: selectedProject.hash, path: selectedProject.path }, lockedRef)) {
+    if (!focusedPane && !hasZeroProjectsEmptyState && selectedProject && sameProjectIdentity({ hash: selectedProject.hash, path: selectedProject.path }, lockedRef)) {
       return { matched: true, targetKey: HOME_DRAFT_KEY, reason: 'locked-home-draft' };
     }
   }
