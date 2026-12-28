@@ -2,7 +2,7 @@ import React, { useEffect, useState, useRef } from 'react';
 import { Settings, Save, RefreshCw, AlertCircle, AlertTriangle, Check, Plus, Trash2, Pencil, X, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, ExternalLink, Eye, EyeOff, Search, FolderOpen, LogOut, Shield } from './Icon.jsx';
 import { openExternalUrl } from '../utils/openExternal.js';
 import { isTauri } from '../utils/pickDirectory.js';
-import { CLOSE_BEHAVIOR_OPTIONS, getCloseBehaviorHint, isMacPlatform, saveCloseBehavior, invokeQuitApp } from '../utils/closeBehavior.js';
+import { CLOSE_BEHAVIOR_OPTIONS, fetchCloseBehavior, getCloseBehaviorHint, isMacPlatform, saveCloseBehavior, invokeQuitApp } from '../utils/closeBehavior.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { desktopNotifyEnabled, NOTIFY_PREF_KEY } from '../utils/desktopNotify.js';
 import { copyText } from '../utils/clipboard.js';
@@ -1843,6 +1843,7 @@ function CloseBehaviorPicker() {
   const [error, setError] = useState('');
   const [quitBusy, setQuitBusy] = useState(false);
   const reqSeqRef = useRef(0);
+  const committedSeqRef = useRef(0);
   const committedRef = useRef('ask');
   const mountedRef = useRef(true);
   const desktop = isTauri();
@@ -1851,11 +1852,10 @@ function CloseBehaviorPicker() {
   useEffect(() => {
     mountedRef.current = true;
     const initSeq = reqSeqRef.current;
-    fetch('/api/prefs/close-behavior', { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
+    fetchCloseBehavior()
+      .then((next) => {
         if (!mountedRef.current || reqSeqRef.current !== initSeq) return;
-        const next = d && typeof d.behavior === 'string' ? d.behavior : 'ask';
+        committedSeqRef.current = initSeq;
         committedRef.current = next;
         setBehavior(next);
       })
@@ -1869,10 +1869,15 @@ function CloseBehaviorPicker() {
     const seq = ++reqSeqRef.current;
     try {
       const saved = await saveCloseBehavior(next);
-      if (!mountedRef.current || reqSeqRef.current !== seq) return;
-      committedRef.current = saved;
-      setBehavior(saved);
-      setError('');
+      if (!mountedRef.current) return;
+      if (seq > committedSeqRef.current) {
+        committedSeqRef.current = seq;
+        committedRef.current = saved;
+      }
+      if (reqSeqRef.current === seq) {
+        setBehavior(saved);
+        setError('');
+      }
     } catch (err) {
       if (!mountedRef.current || reqSeqRef.current !== seq) return;
       setBehavior(committedRef.current);
@@ -1920,7 +1925,7 @@ function CloseBehaviorPicker() {
             data-testid="close-behavior-quit-now"
             disabled={quitBusy}
             onClick={handleQuitNow}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-[0.75rem] rounded-md font-body border border-red-500/40 text-red-600 dark:text-red-400 hover:bg-red-500/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            className="inline-flex items-center gap-1 px-2.5 py-1 text-[0.75rem] rounded-md font-body border border-error/40 text-error hover:bg-error/10 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
           >
             <LogOut className="w-3.5 h-3.5" />
             完全退出应用
@@ -1948,7 +1953,7 @@ function CloseBehaviorPicker() {
         <div
           data-testid="close-behavior-error"
           role="alert"
-          className="mt-2 flex items-center gap-1.5 text-[0.75rem] text-red-600 dark:text-red-400 font-body"
+          className="mt-2 flex items-center gap-1.5 text-[0.75rem] text-error font-body"
         >
           <AlertCircle className="w-3.5 h-3.5 shrink-0" />
           <span>{error}</span>

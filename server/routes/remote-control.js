@@ -12,6 +12,7 @@ import { getAvailableModels } from '../services/model-resolver.js';
 import { registerShutdownTask } from '../utils/shutdown.js';
 import { mcpjsonLaunch } from '../services/mcpjson-approval.js';
 import { emptyMcpConfigSpec, writeBgHookSettings } from '../utils/bg-hook-settings.js';
+import { stripShellRuntimeEnv } from '../utils/child-env.js';
 
 // node-pty 是本 server 唯一的原生模块,其 .node 二进制按「构建时的 Node ABI」编译。
 // 打包发布时(CI Node 20)编译进 bundle,但 app 运行时 spawn 的是用户机器上「任意版本」
@@ -228,9 +229,10 @@ router.post('/remote-control', async (req, res) => {
     }
 
     // Same provider-routing hygiene as the chat spawn (see chat.js): strip
-    // inherited official ANTHROPIC_* so the resumed session talks to the
-    // provider in settings.json, not a Claude-Desktop-injected official base/token.
-    const rcEnv = { ...process.env };
+    // inherited official ANTHROPIC_* and shell runtime flags (CGUI_TAURI etc.)
+    // so the resumed session talks to the provider in settings.json and never
+    // inherits desktop-shell management markers.
+    const rcEnv = stripShellRuntimeEnv(process.env);
     for (const k of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY']) {
       delete rcEnv[k];
     }

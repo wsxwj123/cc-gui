@@ -316,6 +316,7 @@ pub fn parse_health_ownership_match(http_response: &str, expected_fp: &str) -> b
 
 // ==== Windows 系统工具绝对路径与 netstat.exe 纯 Rust 解析（零 cmd.exe / 零 PATH 劫持） ====
 
+#[cfg(any(target_os = "windows", test))]
 pub fn windows_system32_exe_from(system_root: Option<&str>, exe_name: &str) -> PathBuf {
     let valid_root = system_root.and_then(|raw| {
         let trimmed = raw.trim();
@@ -359,7 +360,9 @@ pub fn windows_system32_exe(exe_name: &str) -> PathBuf {
     windows_system32_exe_from(env_root.as_deref(), exe_name)
 }
 
-/// 解析 `netstat.exe -ano -p TCP` 输出，精准提取处于 LISTENING 态且本地地址精确绑定 `port` 的 PID（去重保序）。
+/// 解析 `netstat.exe -ano` 输出，精准提取处于 LISTENING 态且本地地址精确绑定在本机回环或通配地址 `port` 的 PID（去重保序），
+/// 严格过滤绑定在特定网卡/虚拟网卡 IP 上的无关进程。
+#[cfg(any(target_os = "windows", test))]
 pub fn parse_windows_netstat_listening_pids(stdout: &str, port: u16) -> Vec<u32> {
     let port_str = port.to_string();
     let mut pids = Vec::new();
@@ -378,7 +381,10 @@ pub fn parse_windows_netstat_listening_pids(stdout: &str, port: u16) -> Vec<u32>
         let Some((host, parsed_port)) = local_addr.rsplit_once(':') else {
             continue;
         };
-        if host.is_empty() || parsed_port != port_str {
+        if !matches!(host, "127.0.0.1" | "0.0.0.0" | "[::1]" | "[::]") {
+            continue;
+        }
+        if parsed_port != port_str {
             continue;
         }
         if let Ok(pid) = cols[4].parse::<u32>() {
@@ -422,20 +428,26 @@ fn is_valid_json_object_bytes(bytes: &[u8]) -> bool {
     )
 }
 
-/// 启动阶段预加载已有合法 .window-state.json 快照；若首次冷启动盘上无文件，
-/// 则在主窗普通可见态拍一次初始快照，防止未触发 autosave 即全屏/进托盘后退出写入脏几何。
+/// 启动阶段初始几何快照：主窗若处于普通可见态，直接走 `save_window_state_and_snapshot`
+/// 捕获经 `sanitize_restored_window` 校正后的合法几何；仅非普通可见态（如恢复进入最大化/全屏）时
+/// 回退预加载盘上既有合法旧字节。
 pub fn preload_or_capture_initial_window_state_snapshot(app: &tauri::AppHandle) {
+    if app
+        .get_webview_window("main")
+        .is_some_and(|w| is_main_window_normal_visible(&w))
+    {
+        save_window_state_and_snapshot(app);
+        return;
+    }
     if let Some(path) = window_state_file_path(app) {
         if let Ok(bytes) = fs::read(&path) {
             if is_valid_json_object_bytes(&bytes) {
                 if let Ok(mut guard) = LAST_VISIBLE_WINDOW_STATE.lock() {
                     *guard = Some(bytes);
                 }
-                return;
             }
         }
     }
-    save_window_state_and_snapshot(app);
 }
 
 /// 仅当主窗口处于「可见、非最小化、非全屏」时调用插件落盘并更新内存快照。
@@ -890,6 +902,9 @@ Active Connections
 
   Proto  Local Address          Foreign Address        State           PID
   TCP    0.0.0.0:6677           0.0.0.0:0              LISTENING       1234
+  TCP    192.168.1.50:6677      0.0.0.0:0              LISTENING       6543
+  TCP    10.0.0.2:6677          0.0.0.0:0              LISTENING       6544
+  TCP    [fe80::1]:6677         [::]:0                 LISTENING       6545
   TCP    127.0.0.1:6677         127.0.0.1:54321        ESTABLISHED     9999
   TCP    0.0.0.0:66770          0.0.0.0:0              LISTENING       8888
   TCP    0.0.0.0:667            0.0.0.0:0              LISTENING       3333
@@ -900,7 +915,8 @@ Active Connections
 ";
         assert_eq!(
             parse_windows_netstat_listening_pids(sample, 6677),
-            vec![1234, 5678]
+            vec![1234, 5678],
+            "特定网卡/虚拟网卡 IP (192.168.1.50 / 10.0.0.2 / [fe80::1]) 不得被提取"
         );
         assert_eq!(
             parse_windows_netstat_listening_pids(sample, 667),

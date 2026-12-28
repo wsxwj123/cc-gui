@@ -15,6 +15,7 @@ import WebSocket from 'ws';
 import {
   SHELL_RUNTIME_ENV_KEYS,
   stripShellRuntimeEnv,
+  stripHostClaudeEnv,
   cleanChildEnv,
   normalizeInstanceFingerprintPath,
   computeInstanceFingerprint,
@@ -157,26 +158,39 @@ await check('normalizeInstanceFingerprintPath & computeInstanceFingerprint 与 R
   assert.notEqual(fp1, fp3, '不同安装副本路径必须产生不同指纹');
 });
 
-await check('stripShellRuntimeEnv 返回新对象、不原地修改入参且彻底剥离 5 个壳变量', async () => {
+await check('stripShellRuntimeEnv 返回新对象、不原地修改入参且按大小写不敏感剥离 5 个壳变量', async () => {
   const input = {
     PATH: '/usr/bin',
     HOME: '/tmp/home',
     KEEP_ME: 'ok',
     CGUI_TAURI: '1',
+    cgui_tauri: '1',
+    Cgui_Tauri: '1',
     CGUI_ENABLE_LOCAL_ROUTES: '1',
+    cgui_enable_local_routes: '1',
     CGUI_DISABLE_FILE_WATCHER: '1',
     CGUI_BUNDLED_NODE_FALLBACK: '1',
+    Cgui_Bundled_Node_Fallback_Reason: 'early_exit',
     CGUI_BUNDLED_NODE_FALLBACK_REASON: 'early_exit',
   };
   const snapshot = { ...input };
   const out = stripShellRuntimeEnv(input);
   assert.notEqual(out, input, '必须返回浅拷贝新对象');
   assert.deepEqual(input, snapshot, '绝不得原地修改入参对象');
+  const outLower = new Set(Object.keys(out).map((k) => k.toLowerCase()));
   for (const k of SHELL_RUNTIME_ENV_KEYS) {
-    assert.equal(k in out, false, `输出不得保留壳变量 ${k}`);
+    assert.equal(outLower.has(k.toLowerCase()), false, `输出不得保留壳变量或其混合大小写变体 ${k}`);
   }
   assert.equal(out.PATH, '/usr/bin');
   assert.equal(out.KEEP_ME, 'ok');
+
+  // stripHostClaudeEnv 同样大小写不敏感剥离
+  const hostCopy = { ...input };
+  stripHostClaudeEnv(hostCopy);
+  const hostLower = new Set(Object.keys(hostCopy).map((k) => k.toLowerCase()));
+  for (const k of SHELL_RUNTIME_ENV_KEYS) {
+    assert.equal(hostLower.has(k.toLowerCase()), false, `stripHostClaudeEnv 不得保留 ${k} 或其混合大小写变体`);
+  }
 });
 
 await check('cleanChildEnv 在宿主带 CGUI_TAURI=1 时自动剥离壳内部变量', async () => {
@@ -198,9 +212,13 @@ await check('cleanChildEnv 在宿主带 CGUI_TAURI=1 时自动剥离壳内部变
   }
 });
 
-await check('terminal.js 与 mcp.js 全部子进程派生点已接入 stripShellRuntimeEnv', async () => {
+await check('terminal.js / mcp.js / remote-control.js / version-check.js / cli-installer.js 全部派生点已隔离壳环境变量', async () => {
   const termSrc = readText('server/routes/terminal.js');
   const mcpSrc = readText('server/routes/mcp.js');
+  const rcSrc = readText('server/routes/remote-control.js');
+  const vcSrc = readText('server/routes/version-check.js');
+  const ciSrc = readText('server/routes/cli-installer.js');
+
   assert.match(termSrc, /import\s*\{[^}]*stripShellRuntimeEnv[^}]*\}\s*from\s*'\.\.\/utils\/child-env\.js'/);
   const spawnPtyBody = termSrc.slice(termSrc.indexOf('async function spawnPty('), termSrc.indexOf('function registerTerminal('));
   assert.doesNotMatch(spawnPtyBody, /\benv:\s*process\.env\b/, 'Windows PTY 不得裸传 process.env');
@@ -214,6 +232,20 @@ await check('terminal.js 与 mcp.js 全部子进程派生点已接入 stripShell
   assert.match(listBody, /stripShellRuntimeEnv\(process\.env\)/, 'listToolsFromCfg 须剥离壳环境变量');
   assert.doesNotMatch(probeBody, /\.\.\.process\.env\b/);
   assert.doesNotMatch(listBody, /\.\.\.process\.env\b/);
+
+  // remote-control.js: rcEnv 须经 stripShellRuntimeEnv(process.env) 构造
+  assert.match(rcSrc, /import\s*\{[^}]*stripShellRuntimeEnv[^}]*\}\s*from\s*'\.\.\/utils\/child-env\.js'/);
+  assert.match(rcSrc, /const\s+rcEnv\s*=\s*stripShellRuntimeEnv\(process\.env\)/);
+  assert.doesNotMatch(rcSrc, /const\s+rcEnv\s*=\s*\{\s*\.\.\.process\.env\s*\}/);
+
+  // version-check.js: withoutProxyEnv 须基于 stripShellRuntimeEnv(baseEnv) 收口（同时覆盖 launchInTerminal 与 cli-installer）
+  assert.match(vcSrc, /import\s*\{[^}]*stripShellRuntimeEnv[^}]*\}\s*from\s*'\.\.\/utils\/child-env\.js'/);
+  const wpBody = vcSrc.slice(vcSrc.indexOf('export function withoutProxyEnv('), vcSrc.indexOf('function launchInTerminal('));
+  assert.match(wpBody, /const\s+env\s*=\s*stripShellRuntimeEnv\(baseEnv\)/);
+
+  // cli-installer.js: spawnOfficialLoginTerminal 须走 withoutProxyEnv()（自动获得壳变量剥离）
+  const loginBody = ciSrc.slice(ciSrc.indexOf('function spawnOfficialLoginTerminal('), ciSrc.indexOf("router.post('/onboarding/launch-official-login'"));
+  assert.match(loginBody, /const\s+env\s*=\s*withoutProxyEnv\(\)/);
 });
 
 console.log('[2. 隔离后端实测 /api/health 与 /api/prefs/close-behavior]');
@@ -496,12 +528,14 @@ await check('Rust lib.rs 与 tray.rs 的纵深校验、单锁收口、macOS cfg 
   assert.match(libRs, /#\[cfg\(target_os = "macos"\)\]\s*\n\s*tauri::RunEvent::Reopen/);
   assert.match(libRs, /tauri::RunEvent::ExitRequested/);
 
-  // kill_port_tree 零 cmd.exe 拼接
+  // kill_port_tree 零 cmd.exe 拼接、使用 netstat -ano（同时覆盖 IPv4/IPv6）并检查退出码
   const kptIdx = libRs.indexOf('fn kill_port_tree(');
   assert.ok(kptIdx > 0);
   const kptBody = libRs.slice(kptIdx, libRs.indexOf('\n}\n', kptIdx) + 3);
   assert.doesNotMatch(kptBody, /Command::new\("cmd"\)/, 'kill_port_tree 禁止经 cmd.exe 拼接执行');
   assert.match(kptBody, /windows_system32_exe\("netstat\.exe"\)/);
+  assert.match(kptBody, /\.args\(\["-ano"\]\)/, 'netstat.exe 须传 ["-ano"] 同时覆盖 IPv4 与 IPv6');
+  assert.match(kptBody, /!out\.status\.success\(\)/, 'netstat.exe 非零退出须记日志并跳过');
   assert.match(kptBody, /windows_system32_exe\("taskkill\.exe"\)/);
 
   // tray.rs: icon_as_template(false)、显式 drop(tray)、macOS app.hide/app.show 门控

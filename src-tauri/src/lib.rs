@@ -1887,11 +1887,18 @@ fn kill_port_tree(port: u16) {
         let netstat_exe = tray::windows_system32_exe("netstat.exe");
         let taskkill_exe = tray::windows_system32_exe("taskkill.exe");
         match Command::new(&netstat_exe)
-            .args(["-ano", "-p", "TCP"])
+            .args(["-ano"])
             .creation_flags(0x08000000)
             .output()
         {
             Ok(out) => {
+                if !out.status.success() {
+                    log_startup(&format!(
+                        "[tauri] kill_port_tree({port}) netstat exited with {}",
+                        out.status
+                    ));
+                    return;
+                }
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 for pid in tray::parse_windows_netstat_listening_pids(&stdout, port) {
                     if let Err(e) = Command::new(&taskkill_exe)

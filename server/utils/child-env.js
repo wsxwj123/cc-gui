@@ -21,11 +21,17 @@ export const SHELL_RUNTIME_ENV_KEYS = Object.freeze([
   'CGUI_BUNDLED_NODE_FALLBACK_REASON',
 ]);
 
-// 始终基于浅拷贝返回新对象(绝不原地修改入参),剥离桌面壳内部运行时变量。
+const SHELL_RUNTIME_ENV_KEYS_LOWER = new Set(
+  SHELL_RUNTIME_ENV_KEYS.map((k) => k.toLowerCase()),
+);
+
+// 始终基于浅拷贝返回新对象(绝不原地修改入参),按大小写不敏感剥离桌面壳内部运行时变量。
 export function stripShellRuntimeEnv(env) {
   const out = { ...(env || {}) };
-  for (const k of SHELL_RUNTIME_ENV_KEYS) {
-    delete out[k];
+  for (const k of Object.keys(out)) {
+    if (SHELL_RUNTIME_ENV_KEYS_LOWER.has(k.toLowerCase())) {
+      delete out[k];
+    }
   }
   return out;
 }
@@ -77,11 +83,12 @@ export function computeInstanceFingerprint(rawPath, { platform = process.platfor
 // 宿主会话,GUI 的任何子 CLI 都不该见到。
 export function stripHostClaudeEnv(env) {
   for (const k of Object.keys(env)) {
-    if (/^CLAUDE_CODE_/i.test(k) || /^CLAUDE_AGENT_/i.test(k)) delete env[k];
+    if (/^CLAUDE_CODE_/i.test(k) || /^CLAUDE_AGENT_/i.test(k) || SHELL_RUNTIME_ENV_KEYS_LOWER.has(k.toLowerCase())) {
+      delete env[k];
+    }
   }
   for (const k of ['CLAUDECODE', 'AI_AGENT', 'CLAUDE_EFFORT', 'API_TIMEOUT_MS',
-    'ENABLE_TOOL_SEARCH', 'MCP_CONNECTION_NONBLOCKING', 'DISABLE_MICROCOMPACT', 'DISABLE_AUTOUPDATER',
-    ...SHELL_RUNTIME_ENV_KEYS]) {
+    'ENABLE_TOOL_SEARCH', 'MCP_CONNECTION_NONBLOCKING', 'DISABLE_MICROCOMPACT', 'DISABLE_AUTOUPDATER']) {
     delete env[k];
   }
   return env;

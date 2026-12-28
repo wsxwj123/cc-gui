@@ -16,6 +16,7 @@ import { updatePrefs } from './prefs.js'; // r26-C6:prefs 写统一走共享队�
 import { isLocalReq } from '../services/auth.js';
 import { ownEmptyDir } from '../utils/own-empty-dir.js';
 import { getToolchainEnvSnapshot, resolveBundledTool } from '../utils/bundled-tools.js';
+import { stripShellRuntimeEnv } from '../utils/child-env.js';
 
 const execFileP = promisify(execFile);
 
@@ -794,7 +795,7 @@ export function maskProxy(url) {
 // (.npmrc 里的配置管不到,故日志不说"直连")。键表只此一份:流式通道与终端脚本通道共用。
 const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'npm_config_proxy', 'npm_config_https_proxy'];
 export function withoutProxyEnv(baseEnv = process.env) {
-  const env = { ...baseEnv };
+  const env = stripShellRuntimeEnv(baseEnv);
   for (const k of PROXY_ENV_KEYS) delete env[k];
   return env;
 }
