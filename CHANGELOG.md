@@ -6,26 +6,6 @@
 格式约定（解析器只认这个）：版本号一行一个 `## x.y.z（日期可选）`，下面用 `### 新增` /
 `### 修复` / `### 优化` 等三级标题分组，组名不写死，写什么渲染什么。
 
-## 0.2.504 (2026-12-28)
-
-### 新增
-- **环境诊断增强与按需 `claude doctor` 连通性检查（r321）**：
-  - 设置 → 「环境」页新增纯本地只读诊断区（零外网、不起子进程、不改写用户文件）：实时检测进程及 `settings*.json` 中未展开的 `CLAUDE_CONFIG_DIR`（含 `~` / `~user` / 相对路径 / Windows 设备命名空间与大小写混写变体）并给出建议绝对路径；扫描用户与已选工作区 `.claude/` 下的损坏 Agent / Skill / Hook 清单（全链路符号链接根锚定、`O_NOFOLLOW` 非阻塞限量读、O(N) 线性 frontmatter 校验与 500 项安全截断，不回显任何 Hook `command` / `prompt` / `headers`）。
-  - 新增按钮按需触发的 `claude doctor` 健康与 API 连通性探测（默认不自动执行，与秒回环境检查解耦）：无工作区时锁在 `0700` 一次性空目录运行并清理，带工作区时串联路径门禁、信任门禁与非法 `CLAUDE_CONFIG_DIR` 409 拦截以防工作区建出字面 `~` 目录；输出经全类凭据单行无尾泄脱敏与 UTF-8 码点边界 256 KB 截断，并附 HTTP 401 不带 API Key 说明。
-- **MCP 参数级 `deny` / `ask` 规则与运行时权限收紧（r321）**：
-  - 权限规则页全面接入服务端规则校验（`POST /api/settings/permissions/validate`）与原子串行写接口（`PUT /api/settings/permissions`，共用 `withSettingsWriteLock` + 0600 原子写盘，不可读/损坏配置返 409 拒绝覆盖，历史规则按栏独立豁免），新增面向 `deny` / `ask` 的 MCP 参数规则快捷构造器（`mcp__<server>__<tool>(<param>:<pattern>)`）、行内编辑（带中文输入法守卫）、Windows 盘符歧义提醒与 MCP 面板头部「权限规则」快捷跳转入口。
-  - 运行时全链路对齐 CLI `2.1.358` 原生 `decision_reason_type: 'rule'` 语义且只收紧不放宽：在 6 档权限模式、无头自动化、切档重裁、审批应答端与前端会话白名单/跨窗格批量放行中全面保护 `permissions.ask`（保留 `plan` 等原有硬拒绝，禁用 `always` 与会话级白名单放行）。
-- **多宿主并发会话冲突与切 Provider 续接提醒（r319）**：
-  - WebSocket 新增 `session-focus` / `session-peers` 追踪，多窗口/多设备同开同一会话或检测到外部进程写入当前会话记录时在会话顶部显示温和提醒条与一键刷新；切换 Provider / 账号（含内置 `8788`/`8789` 回环代理上游变更）后续接旧会话时弹出跨环境续接提醒，支持一键「新建会话」或按 `(sessionId, providerFp)` 持久化「忽略」（不篡改旧会话记录）。
-
-### 修复
-- **`server/index.js` `stderr` 断管 EPIPE 死循环写爆 `crash.log` 根治（r322）**：
-  - 为 `process.stdout` / `process.stderr` 挂接 `error` 监听，明确源自 `stderr` 的断管幂等落 1 条记录后立即退出止血（不误杀非 `stderr` 断管）；为 `uncaughtException` / `unhandledRejection` 补齐同步重入锁、单源 1000ms/20 条滑窗限流（第 21 条落限流摘要）以及 `crash.log` 20 MiB UTF-8 硬上限与 `lstatSync` 软链/目录防护。
-- **`server/routes/chat.js` 主链路网络盘同步 FS 改造（r320，结清 `R217-3`）**：
-  - 在 `server/utils/safe-path.js` 新增异步限时 `statWithin` 并接入共享按卷熔断桶，将 `POST /api/chat`、`POST /api/chat/btw`、`GET /api/context/:sessionId` 等 9 处工作区目录同步 `statSync` / `canonicalCwd` 全面改为异步限时（`/api/context` 超时 fail-closed 返 400 不跳过信任门禁，Windows UNC 零碰盘）。
-- **跨平台兼容加固（Windows 异步杀树与 280px 窄窗布局）**：
-  - `runClaudeDoctor` Windows 超时杀树由同步裸名 `execFileSync('taskkill')` 改为同仓标准异步 `spawn(taskkillExePath(env), ...)`；补齐会话顶部提醒条、权限规则行内编辑行与诊断操作栏的 `flex-wrap` 与 `min-w-0` 防 280px 窄窗格裁切。
-
 ## 0.2.503 (2026-12-28)
 
 ### 新增
