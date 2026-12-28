@@ -1904,7 +1904,7 @@ export async function buildCandidateSourceList(requestedSource, autoFallback) {
   });
 
   const npmjsReachable = byId.get('npmjs')?.reachable === true;
-  const hasLiveProxy = Boolean(await resolveLiveProxy());
+  const hasLiveProxy = Boolean(normalizeProxyUrl(await resolveLiveProxy()));
   const allowNpmjsFallback = npmjsReachable || hasLiveProxy;
 
   if (requestedSource === 'auto') {
@@ -2614,6 +2614,7 @@ async function runInstallBackground({
 
   const updateStage = (stage, extra = {}) => {
     if (_currentJob.jobId !== jobId) return;
+    if (_currentJob.stage === 'cancelling' && stage !== 'cancelling') return;
     _currentJob.stage = stage;
     if (extra.resolvedSource !== undefined) _currentJob.resolvedSource = extra.resolvedSource;
     if (extra.sourceLabel !== undefined) _currentJob.sourceLabel = extra.sourceLabel;

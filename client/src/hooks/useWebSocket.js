@@ -588,8 +588,8 @@ export function useWebSocket() {
               window.dispatchEvent(new CustomEvent('cgui:plugins-changed', { detail: data }));
               break;
             case 'cli-installer-changed':
-              // r327: 托管 CLI 安装/激活切换/卸载跨标签页状态联动广播。
-              window.dispatchEvent(new CustomEvent('cgui:cli-status-changed', { detail: data }));
+              // r327: 托管 CLI 安装/激活切换/卸载跨标签页状态联动广播（标记 fromWs 防前端事件自激循环）。
+              window.dispatchEvent(new CustomEvent('cgui:cli-status-changed', { detail: { ...data, fromWs: true } }));
               break;
             case 'turn-complete': {
               // T2: 非聚焦会话回合完成 → 顶部悬浮提醒(标题+摘要,5s,点击跳转)。

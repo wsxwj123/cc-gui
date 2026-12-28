@@ -12,6 +12,7 @@ import {
   pickAssetForPlatform,
   describeAssetTarget,
 } from '../stores/updateStore.js';
+import { useOnboardingStore } from '../stores/onboardingStore.js';
 import { findLoadedSession, resolveLatestSessionTitle } from '../utils/sessionTitle.js';
 import { useXsEnabled, useXsGuardFailureAt, useXsStoredUnfinished, useXsAutoPaused, useXsAutoUsed, useXsAutoLimit, loadXsConfig, setXsEnabled, clearXsStored, resumeXsAuto } from '../utils/xsession.js';
 import EnvCheckPanel from './EnvCheckPanel.jsx';
@@ -1340,6 +1341,7 @@ function CcUpdater() {
   const doUpdateTerminal = useUpdateStore((s) => s.startCcUpdateTerminal);
   const doInstall = useUpdateStore((s) => s.installCc);
   const reconcileCcUpdate = useUpdateStore((s) => s.reconcileCcUpdate);
+  const loadOnboardingStatus = useOnboardingStore((s) => s.loadOnboardingStatus);
 
   const state = { ...(ccInfo || {}), status: ccCheckStatus, loadError: ccLoadError };
   const installListRef = useRef(null);
@@ -1350,7 +1352,9 @@ function CcUpdater() {
     loadInstalls();
     loadCcChannel();
     reconcileCcUpdate();
-  }, [loadCcVersion, loadInstalls, loadCcChannel, reconcileCcUpdate]);
+    // r327: 进入设置「更新」页时同步拉取最新托管安装态（含后台在途任务自动挂接 SSE 与漏广播兜底）
+    void loadOnboardingStatus({ autoOpen: false });
+  }, [loadCcVersion, loadInstalls, loadCcChannel, reconcileCcUpdate, loadOnboardingStatus]);
 
   // 常驻的「原生版/npm 版」按钮:点击时先重扫安装列表,该方式已装→直接切换;未装→走安装流程。
   const clickMethod = async (m) => {

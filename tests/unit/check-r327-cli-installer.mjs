@@ -42,6 +42,7 @@ const {
   parseSriIntegrity,
   readResponseTextBounded,
   setExternalUpdateRunningChecker,
+  setLiveProxyDetector,
   startInstall,
   uninstallManaged,
   validateInstallRequestBody,
@@ -694,11 +695,18 @@ try {
   });
 
   // ── 13. R1 M4 & 建议 10/11: 代理规范化、扩展封禁网段、字段白名单与含 @ 密码脱敏 ─
-  await test('M4 & 建议: normalizeProxyUrl、扩展 IP 封禁、请求体白名单与含 @ 密码/socks5 脱敏', () => {
+  await test('M4 & 建议: normalizeProxyUrl、扩展 IP 封禁、请求体白名单与含 @ 密码/socks5 脱敏', async () => {
     assert.equal(normalizeProxyUrl('127.0.0.1:7897'), 'http://127.0.0.1:7897/');
     assert.equal(normalizeProxyUrl('https://proxy.local:8443'), 'https://proxy.local:8443/');
     assert.equal(normalizeProxyUrl('socks5://127.0.0.1:1080'), null);
     assert.equal(normalizeProxyUrl('file:///etc/passwd'), null);
+
+    // socks5 代理不应被 buildCandidateSourceList 误判为可用 HTTP 代理而加入 npmjs 备选
+    _resetCliInstallerForTest();
+    setLiveProxyDetector(async () => 'socks5://127.0.0.1:1080');
+    const candsWithSocks = await buildCandidateSourceList('auto', true);
+    assert.equal(candsWithSocks.includes('npmjs'), false, 'socks5 代理不应自动纳入 npmjs 回退');
+    setLiveProxyDetector(null);
 
     for (const ip of ['192.0.0.1', '192.0.2.1', '192.88.99.1', '198.51.100.1', '203.0.113.1', '2002::1', '2001:0:4136::1', '100::1']) {
       assert.equal(isBlockedIp(ip), true, `应拦截保留/过渡网段 ${ip}`);
