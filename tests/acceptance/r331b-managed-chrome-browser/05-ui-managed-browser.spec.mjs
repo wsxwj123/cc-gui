@@ -384,6 +384,14 @@ test('T27 [UI·1A 评论底栏汇总、打包回填与「让 AI 操作此页面�
   const targetSrv = await createLocalTargetServer({ port: targetPort, appPort: srv.port });
 
   try {
+    // 预置 1 个隔离工作区（避免零工作区空态渲染 <EmptyState /> 无聊天 textarea）
+    const wsPath = fs.realpathSync(srv.workDir);
+    const wsHash = wsPath.replace(/[^a-zA-Z0-9]/g, '-');
+    const projDir = path.join(srv.home, '.claude', 'projects', wsHash);
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.writeFileSync(path.join(projDir, '.cgui-meta.json'), `${JSON.stringify({ cwd: wsPath, addedAt: new Date().toISOString() })}\n`);
+    await srv.api('POST', '/api/projects', { cwd: wsPath, path: wsPath }).catch(() => {});
+
     const launched = await srv.api('POST', '/api/managed-browser/launch', {
       profileId: 'default',
       url: `${targetSrv.baseURL}/page-a`,
@@ -404,6 +412,17 @@ test('T27 [UI·1A 评论底栏汇总、打包回填与「让 AI 操作此页面�
     expect(posted.status).toBe(201);
 
     await bootApp(page, srv.baseURL);
+
+    // 确保处于有效工作区对话主界面，聊天输入框 textarea 已渲染可见
+    const chatBoxPre = page.locator('[data-cgui="chat-input"] textarea, [data-cgui="home-input"] textarea, textarea').last();
+    if (!(await chatBoxPre.isVisible().catch(() => false))) {
+      const newBtn = page.locator('[data-testid="sidebar-new-session"]').first();
+      if (await newBtn.isVisible().catch(() => false)) {
+        await newBtn.click();
+        await page.waitForTimeout(200);
+      }
+    }
+    await expect(chatBoxPre, '注册隔离工作区后主区应渲染聊天输入框 textarea').toBeVisible({ timeout: 10_000 });
 
     // 全局拦截监听 /api/chat，严格断言任何回填或交接按钮绝不自动发送消息
     let chatPostCount = 0;

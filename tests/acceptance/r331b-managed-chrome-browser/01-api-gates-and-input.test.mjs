@@ -319,7 +319,9 @@ test('T04 [安全·通用文件接口隔离受管目录] 未创建前/大小写/
     assert.equal(launchRes.status, 200, `探测实例启动专属浏览器须返 200（基线未实现时此处精准报红），实际 ${launchRes.status}: ${launchRes.text.slice(0, 160)}`);
     await probeSrv.api('POST', '/api/managed-browser/close', { profileId: 'default' });
     const afterEntries = fs.readdirSync(probeSrv.guiDir);
-    managedRelDirs = afterEntries.filter((name) => !beforeEntries.has(name));
+    managedRelDirs = afterEntries.filter(
+      (name) => !beforeEntries.has(name) && fs.statSync(path.join(probeSrv.guiDir, name)).isDirectory(),
+    );
   } finally {
     await probeSrv.stop();
   }

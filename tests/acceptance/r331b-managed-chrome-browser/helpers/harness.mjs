@@ -140,8 +140,12 @@ function escapeSb(s) {
 function maybeCreateSandboxProfile(runDir, {
   hideSystemBrowsers = false,
   breakChromeCodeSignature = false,
+  useSandbox = false,
 } = {}) {
   if (process.platform !== 'darwin') return null;
+  // 仅在屏蔽系统浏览器、破坏签名或显式要求沙箱的用例启用 sandbox-exec，
+  // 避免 macOS XNU 内核禁止嵌套 Seatbelt 沙箱导致真实 Chrome（不传 --no-sandbox）子进程 SIGTRAP 崩溃。
+  if (!hideSystemBrowsers && !breakChromeCodeSignature && !useSandbox) return null;
   try {
     execFileSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], { stdio: 'ignore' });
   } catch {
@@ -436,7 +440,9 @@ export function httpRaw(port, {
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      req.destroy(new Error(`httpRaw 超时 (${timeoutMs}ms): ${method} ${reqPath}`));
+      const err = new Error(`httpRaw 超时 (${timeoutMs}ms): ${method} ${reqPath}`);
+      req.destroy(err);
+      reject(err);
     }, timeoutMs);
     req.on('error', (err) => {
       if (settled) return;
@@ -605,6 +611,7 @@ export async function startIsolatedServer({
   existingRunDir = null,
   hideSystemBrowsers = false,
   breakChromeCodeSignature = false,
+  useSandbox = false,
   enableNetPreload = false,
   httpsStubPort = 0,
   caCertPath = '',
@@ -621,6 +628,11 @@ export async function startIsolatedServer({
 
   fs.mkdirSync(cuRuntimeDir, { recursive: true });
   fs.mkdirSync(fakebin, { recursive: true });
+
+  // 强制安全隔离兜底断言：隔离 HOME 严禁与宿主机真实 HOME 重合
+  const realIsolatedHome = fs.realpathSync(home);
+  const realHostHome = HOST_HOME && fs.existsSync(HOST_HOME) ? fs.realpathSync(HOST_HOME) : HOST_HOME;
+  assert.notEqual(realIsolatedHome, realHostHome, '隔离测试 HOME 严禁等于宿主机真实 HOME');
 
   // 预置 prefs.json 含 onboardingCompleted: true 跳过首启向导
   const prefsPath = path.join(guiDir, 'prefs.json');
@@ -670,10 +682,10 @@ export async function startIsolatedServer({
   if (!fs.existsSync(rulesFile)) fs.writeFileSync(rulesFile, JSON.stringify({ offlineAllUnknown: true }));
   if (!fs.existsSync(netLogFile)) fs.writeFileSync(netLogFile, '');
 
-  const port = await findFreePort(host === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1');
-  const oaProxyPort = await findFreePort();
-  const anProxyPort = await findFreePort();
-  const gmProxyPort = await findFreePort();
+  const port = assertSafePort(await findFreePort(host === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1'), 'server port');
+  const oaProxyPort = assertSafePort(await findFreePort(), 'openai proxy port');
+  const anProxyPort = assertSafePort(await findFreePort(), 'anthropic proxy port');
+  const gmProxyPort = assertSafePort(await findFreePort(), 'gemini proxy port');
   const logPath = path.join(runDir, `server-${port}.log`);
   const logFd = fs.openSync(logPath, 'a');
 
@@ -721,7 +733,7 @@ export async function startIsolatedServer({
   }
   nodeArgs.push(SERVER_ENTRY);
 
-  const sbProfile = maybeCreateSandboxProfile(runDir, { hideSystemBrowsers, breakChromeCodeSignature });
+  const sbProfile = maybeCreateSandboxProfile(runDir, { hideSystemBrowsers, breakChromeCodeSignature, useSandbox });
   const cmd = sbProfile ? '/usr/bin/sandbox-exec' : process.execPath;
   const spawnArgs = sbProfile ? ['-f', sbProfile, process.execPath, ...nodeArgs] : nodeArgs;
 
@@ -812,7 +824,7 @@ export async function startIsolatedServer({
     },
     async stop({ cleanupDir = ownsDir } = {}) {
       // 尽量通过公开接口优雅关闭可能运行中的专属工作浏览器
-      try { await httpRaw(port, { method: 'POST', path: '/api/managed-browser/close', body: {}, headers: { 'Content-Type': 'application/json' }, timeoutMs: 2500 }); } catch { /* ignore */ }
+      try { await httpRaw(port, { method: 'POST', path: '/api/managed-browser/close', body: {}, headers: { 'Content-Type': 'application/json' }, timeoutMs: 5000 }); } catch { /* ignore */ }
 
       if (child.exitCode === null) {
         const kids = spawnSync('pgrep', ['-P', String(child.pid)], { encoding: 'utf8' });
