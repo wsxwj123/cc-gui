@@ -1,0 +1,619 @@
+#!/usr/bin/env node
+// r335 白盒单测：路径规范化、强口令、Quick/Named 隧道校验、SSH 跨平台安全白名单与参数构造、
+// 离线 QR V1–V12 Level M 矩阵解码回读闭环、三档公网策略与四大敏感目录隔离。
+// Run: node tests/unit/check-r335-tunnel-and-ssh.mjs
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+  buildCleanSshEnv,
+  buildPosixWorkdirExpr,
+  buildSshProbeArgs,
+  buildSshTerminalArgs,
+  classifySshProbeError,
+  extractQuickTunnelHostname,
+  generateStrongPassword,
+  listSafeSshKeys,
+  maskIp,
+  normalizeRequestPath,
+  parseSshProbeStdout,
+  redactTunnelSecrets,
+  resolveSshBinary,
+  summarizeUa,
+  validateIdentityFile,
+  validateNamedTunnelHostname,
+  validateNamedTunnelToken,
+  validateRemoteHostPayload,
+  validateRemoteWorkdir,
+  validateSshHost,
+  validateStrongPassword,
+} from '../../server/utils/tunnel-ssh-guard.js';
+
+import {
+  evaluateManagedTunnelPolicy,
+  isAbsoluteLocalOnlyEndpoint,
+  isRemoteSensitiveHomePath,
+} from '../../server/services/local-only-gate.js';
+
+import { encodeQrMatrix, generateQrSvg, QR_MAX_BYTES } from '../../client/src/utils/qrSvg.js';
+
+let passed = 0;
+function test(name, fn) {
+  return Promise.resolve()
+    .then(fn)
+    .then(() => {
+      passed += 1;
+    })
+    .catch((err) => {
+      console.error(`✗ ${name}\n  ${err?.stack || err}`);
+      process.exit(1);
+    });
+}
+
+// ── 1. 路径规范化 ────────────────────────────────────────────────────────────
+await test('路径规范化：拒绝非 / 开头、# 片段、畸形编码、控制符与反斜杠', () => {
+  for (const bad of [
+    '',
+    'http://127.0.0.1/api/tunnel/start',
+    'https://evil.com/api/tunnel/start',
+    '*',
+    '/api/tunnel/start#frag',
+    '/api/files/%ZZbad',
+    '/api/files/%00null',
+    '/api/files/%0d%0ainject',
+    '/api/files/a\\b',
+    '/api/files/%5csecret',
+  ]) {
+    const r = normalizeRequestPath(bad);
+    assert.equal(r.ok, false, `应拒绝: ${JSON.stringify(bad)}`);
+    assert.equal(r.code, 'INVALID_REQUEST_PATH');
+  }
+});
+
+await test('路径规范化：折叠多斜杠、解析 ./..、转小写、去尾斜杠与剥查询串', () => {
+  assert.equal(normalizeRequestPath('//api///Tunnel//Start/?a=1').normPath, '/api/tunnel/start');
+  assert.equal(normalizeRequestPath('/api/chat/../tunnel/start').normPath, '/api/tunnel/start');
+  assert.equal(normalizeRequestPath('/api/files/%77rite').normPath, '/api/files/write');
+  assert.equal(normalizeRequestPath('/api/./RESTART/').normPath, '/api/restart');
+  assert.equal(normalizeRequestPath('/').normPath, '/');
+});
+
+// ── 2. 强口令规则与随机生成 ──────────────────────────────────────────────────
+await test('强口令校验：拒绝过短/过长/控制符/单类/双字符循环/单调步进/黑名单', () => {
+  for (const weak of [
+    'Short1!',            // <10
+    'a'.repeat(129) + '1', // >128
+    'Abcd12345\n6',       // 控制符
+    'abcdefghij',         // 单类 + 步进
+    '0123456789',         // 单类 + 步进
+    '1111111111',         // 全相同
+    'a1a1a1a1a1',         // 2字符循环
+    'AbCdEfGhIj',         // 忽略大小写 ASCII 步进 +1
+    'JiHgFeDcBa',         // 忽略大小写 ASCII 步进 -1
+    'Password123',        // 黑名单
+    'qwerty12345',        // 黑名单
+    'Admin12345',         // 黑名单
+  ]) {
+    const r = validateStrongPassword(weak);
+    assert.equal(r.ok, false, `弱口令应被拒绝: ${weak}`);
+    assert.equal(r.code, 'TUNNEL_WEAK_PASSWORD');
+  }
+});
+
+await test('强口令校验：放行 2 类及以上合规强口令（含非 ASCII 归符号类）及随机生成', () => {
+  for (const strong of [
+    'Coral7Bridge',
+    'my-pass-2026!',
+    '你好世界2026测试口令',
+    'Xk9#mP2qWz7v',
+  ]) {
+    assert.equal(validateStrongPassword(strong).ok, true, `强口令应放行: ${strong}`);
+  }
+  for (let i = 0; i < 20; i += 1) {
+    const g = generateStrongPassword(12);
+    assert.equal(g.length, 12);
+    assert.equal(validateStrongPassword(g).ok, true);
+  }
+});
+
+// ── 3. Quick / Named 隧道校验与脱敏 ──────────────────────────────────────────
+await test('Quick / Named 域名与 Token 校验及脱敏', () => {
+  assert.equal(
+    extractQuickTunnelHostname('INF |  https://demo-node-123.trycloudflare.com  |'),
+    'demo-node-123.trycloudflare.com',
+  );
+  assert.equal(extractQuickTunnelHostname('https://evil.com/trycloudflare.com'), null);
+  assert.equal(extractQuickTunnelHostname('https://-bad.trycloudflare.com'), null);
+
+  assert.equal(validateNamedTunnelHostname('chat.example.com').hostname, 'chat.example.com');
+  assert.equal(validateNamedTunnelHostname('Chat.Example.COM').hostname, 'chat.example.com');
+  for (const badHost of [
+    'https://chat.example.com',
+    'chat.example.com:443',
+    'chat.example.com/a',
+    '*.example.com',
+    '127.0.0.1',
+    '1.2.3.4',
+    'localhost',
+    'a.localhost',
+    'chat.example.com.',
+    'singlelabel',
+    ' bad.example.com',
+  ]) {
+    assert.equal(validateNamedTunnelHostname(badHost).ok, false, `非法命名域名应拒: ${badHost}`);
+  }
+
+  const goodTok = 'eyJhIjoiMSIsImIiOiIyIn0_valid-Token+123456==';
+  assert.equal(validateNamedTunnelToken(goodTok).ok, true);
+  assert.equal(validateNamedTunnelToken('short').ok, false);
+  assert.equal(validateNamedTunnelToken('bad token with spaces 1234567890123456').ok, false);
+
+  const redacted = redactTunnelSecrets(`--token ${goodTok} TUNNEL_TOKEN=${goodTok}`, [goodTok]);
+  assert.equal(redacted.includes(goodTok), false);
+  assert.equal(maskIp('::ffff:203.0.113.42'), '203.0.*.*');
+  assert.equal(summarizeUa('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Safari/604.1'), 'iOS Safari');
+});
+
+// ── 4. SSH 输入校验与跨平台 identityFile 安全白名单 ──────────────────────────
+await test('SSH 主机、用户名、明文凭据拦截与 remoteWorkdir 正向白名单', () => {
+  assert.equal(validateSshHost('10.0.1.25').ok, true);
+  assert.equal(validateSshHost('dev-01.example.com').ok, true);
+  assert.equal(validateSshHost('2001:db8::1').ok, true, '合法裸 IPv6 应放行');
+  for (const bad of ['-oProxyCommand=id', '[::1]', 'fe80::1%en0', 'host name', 'a;id', 'bad..com']) {
+    assert.equal(validateSshHost(bad).ok, false, `非法 host 应拒: ${bad}`);
+  }
+
+  for (const credKey of ['password', 'passphrase', 'privateKey', 'privateKeyContent', 'secret']) {
+    const r = validateRemoteHostPayload({
+      alias: 'dev',
+      host: '10.0.0.1',
+      username: 'dev',
+      authMode: 'agent',
+      [credKey]: 'nope',
+    });
+    assert.equal(r.ok, false);
+    assert.equal(r.code, 'SSH_PASSWORD_NOT_ALLOWED');
+  }
+
+  const unknownRes = validateRemoteHostPayload({
+    alias: 'dev',
+    host: '10.0.0.1',
+    username: 'dev',
+    authMode: 'agent',
+    extraArgs: ['-oProxyCommand=id'],
+  });
+  assert.equal(unknownRes.ok, false);
+  assert.equal(unknownRes.code, 'SSH_INVALID_INPUT');
+
+  assert.equal(validateRemoteWorkdir('~').workdir, '~');
+  assert.equal(validateRemoteWorkdir('~/workspace/my app').workdir, '~/workspace/my app');
+  assert.equal(validateRemoteWorkdir('/srv/app-1').workdir, '/srv/app-1');
+  assert.equal(buildPosixWorkdirExpr('~'), '"$HOME"');
+  assert.equal(buildPosixWorkdirExpr('~/workspace/app'), '"$HOME/"\'workspace/app\'');
+  assert.equal(buildPosixWorkdirExpr('/srv/app'), "'/srv/app'");
+
+  for (const badDir of [
+    '~root',
+    '~/../etc',
+    '/srv/./app',
+    '~/a;id',
+    '~/$(id)',
+    '~/`whoami`',
+    '~/%PATH%',
+    '~/a^b',
+    '~/a!b',
+    '~/a\\b',
+    '~/a(b)',
+    '~/a\nid',
+    'relative/path',
+  ]) {
+    const r = validateRemoteWorkdir(badDir);
+    assert.equal(r.ok, false, `非法 remoteWorkdir 应拒: ${badDir}`);
+    assert.equal(r.code, 'SSH_UNSAFE_WORKDIR');
+  }
+});
+
+await test('SSH identityFile 严格两级 lstat 白名单、枚举排除与 Windows 8.3/ADS/保留名拦截', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r335-unit-ssh-'));
+  try {
+    const sshDir = path.join(tmpHome, '.ssh');
+    fs.mkdirSync(sshDir, { mode: 0o700 });
+    fs.writeFileSync(path.join(sshDir, 'id_ed25519'), 'PRIVATE-KEY-STUB\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(sshDir, 'id_ed25519.pub'), 'ssh-ed25519 AAA...\n', { mode: 0o644 });
+    fs.writeFileSync(path.join(sshDir, 'known_hosts'), 'host key\n', { mode: 0o644 });
+    fs.writeFileSync(path.join(sshDir, 'config'), 'Host *\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(sshDir, 'environment'), 'A=1\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(sshDir, 'rc'), 'echo hi\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(sshDir, 'empty_key'), '', { mode: 0o600 });
+    fs.writeFileSync(path.join(sshDir, 'huge_key'), Buffer.alloc(65 * 1024, 65), { mode: 0o600 });
+    fs.mkdirSync(path.join(sshDir, 'subdir'));
+    fs.writeFileSync(path.join(sshDir, 'subdir', 'nested_key'), 'KEY\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(tmpHome, 'outside_key'), 'KEY\n', { mode: 0o600 });
+    fs.symlinkSync(path.join(tmpHome, 'outside_key'), path.join(sshDir, 'sym_key'));
+
+    const okRes = validateIdentityFile('~/.ssh/id_ed25519', { home: tmpHome });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.identityFile, '~/.ssh/id_ed25519');
+    assert.equal(okRes.permWarning, false);
+
+    const listed = listSafeSshKeys({ home: tmpHome });
+    assert.deepEqual(listed.map((k) => k.name), ['id_ed25519']);
+
+    for (const bad of [
+      '~/.ssh/id_ed25519.pub',
+      '~/.ssh/known_hosts',
+      '~/.ssh/config',
+      '~/.ssh/environment',
+      '~/.ssh/rc',
+      '~/.ssh/empty_key',
+      '~/.ssh/huge_key',
+      '~/.ssh/subdir',
+      '~/.ssh/subdir/nested_key',
+      '~/.ssh/sym_key',
+      path.join(tmpHome, 'outside_key'),
+      '~/.ssh/../outside_key',
+      '~/.ssh/id_ed25519:ads',
+      '~/.ssh/CON',
+      '~/.ssh/nul.txt',
+      '~/.ssh/id_ed25519.',
+      '~/.ssh/id_ed25519 ',
+      '\\\\server\\share\\id_ed25519',
+      '\\\\?\\C:\\Users\\a\\.ssh\\id_ed25519',
+    ]) {
+      const r = validateIdentityFile(bad, { home: tmpHome });
+      assert.equal(r.ok, false, `非法 identityFile 应拒: ${bad}`);
+      assert.equal(r.code, 'SSH_UNSAFE_IDENTITY_PATH');
+    }
+
+    // 模拟 Windows 8.3 短名展开命中黑名单（KNOWN_~1 -> known_hosts）
+    const fakeStat = (isDir, size = 128) => ({
+      isSymbolicLink: () => false,
+      isDirectory: () => isDir,
+      isFile: () => !isDir,
+      size,
+      mode: 0o600,
+    });
+    const winShortRes = validateIdentityFile('~/.ssh/KNOWN_~1', {
+      home: 'C:\\Users\\dev',
+      platform: 'win32',
+      lstatSync: (p) => (p.toLowerCase().endsWith('\\.ssh') ? fakeStat(true) : fakeStat(false)),
+      realpathSync: Object.assign(
+        (p) => (p.toUpperCase().includes('KNOWN_~1') ? '\\\\?\\C:\\Users\\dev\\.ssh\\known_hosts' : p),
+        { native: (p) => (p.toUpperCase().includes('KNOWN_~1') ? '\\\\?\\C:\\Users\\dev\\.ssh\\known_hosts' : p) },
+      ),
+    });
+    assert.equal(winShortRes.ok, false);
+    assert.equal(winShortRes.code, 'SSH_UNSAFE_IDENTITY_PATH');
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+// ── 5. SSH 参数数组、正向白名单 env、Windows 优先序与错误分类 ───────────────
+await test('SSH 参数数组、正向白名单 env 与错误码精确分类', () => {
+  const hostCfg = {
+    host: '2001:db8::1',
+    port: 2222,
+    username: 'dev',
+    authMode: 'key',
+    hostKeyPolicy: 'accept-new',
+    remoteWorkdir: '~/workspace/app',
+  };
+  const probeArgs = buildSshProbeArgs(hostCfg, { resolvedIdentityFile: '/Users/x/.ssh/id_ed25519' });
+  assert.equal(probeArgs[0], '-F');
+  assert.equal(probeArgs[1], 'none');
+  assert.ok(probeArgs.includes('-T'));
+  assert.ok(probeArgs.includes('BatchMode=yes'));
+  assert.ok(probeArgs.includes('IdentitiesOnly=yes'));
+  assert.ok(probeArgs.includes('IdentityAgent=none'));
+  assert.ok(probeArgs.includes('StrictHostKeyChecking=accept-new'));
+  const ddIdx = probeArgs.indexOf('--');
+  assert.equal(probeArgs[ddIdx - 2], '-l');
+  assert.equal(probeArgs[ddIdx - 1], 'dev');
+  assert.equal(probeArgs[ddIdx + 1], '2001:db8::1');
+
+  const termArgs = buildSshTerminalArgs(hostCfg, {
+    resolvedIdentityFile: '/Users/x/.ssh/id_ed25519',
+    enterWorkdir: true,
+    remoteIsNonPosix: false,
+  });
+  assert.ok(termArgs.includes('-t'));
+  assert.ok(termArgs[termArgs.length - 1].includes('exec "${SHELL:-/bin/sh}" -l'));
+
+  const envKey = buildCleanSshEnv(
+    { PATH: '/usr/bin', HOME: '/Users/x', SSH_AUTH_SOCK: '/tmp/agent.sock', ANTHROPIC_API_KEY: 'sk-secret' },
+    { authMode: 'key', platform: 'darwin' },
+  );
+  assert.equal(envKey.SSH_AUTH_SOCK, undefined, 'key 模式绝不注入 SSH_AUTH_SOCK');
+  assert.equal(envKey.ANTHROPIC_API_KEY, undefined, '绝不透传无关敏感环境变量');
+
+  const envAgent = buildCleanSshEnv(
+    { PATH: '/usr/bin', HOME: '/Users/x', SSH_AUTH_SOCK: '/tmp/agent.sock', SECRET: 'x' },
+    { authMode: 'agent', platform: 'darwin' },
+  );
+  assert.equal(envAgent.SSH_AUTH_SOCK, '/tmp/agent.sock');
+  assert.equal(envAgent.SECRET, undefined);
+
+  // Windows 系统 OpenSSH 严格优先于 bundled-git
+  const winBin = resolveSshBinary({
+    platform: 'win32',
+    env: { SystemRoot: 'C:\\Windows', PATH: 'C:\\Program Files\\Git\\usr\\bin' },
+    statSync: (p) => (p === 'C:\\Windows\\System32\\OpenSSH\\ssh.exe' ? { isFile: () => true } : (() => { throw new Error('ENOENT'); })()),
+  });
+  assert.equal(winBin.source, 'system');
+  assert.equal(winBin.agentSupported, true);
+
+  assert.equal(classifySshProbeError('WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!').errorCode, 'SSH_HOST_KEY_CHANGED');
+  assert.equal(classifySshProbeError('Host key verification failed.').errorCode, 'SSH_HOST_KEY_UNTRUSTED');
+  assert.equal(classifySshProbeError('command-line line 0: Bad yes/no argument: accept-new', { hostKeyPolicy: 'accept-new' }).errorCode, 'SSH_UNSUPPORTED_HOST_KEY_POLICY');
+  assert.equal(classifySshProbeError('WARNING: UNPROTECTED PRIVATE KEY FILE!').errorCode, 'SSH_KEY_PERMISSIONS');
+  assert.equal(classifySshProbeError('Permission denied (publickey).').errorCode, 'SSH_AUTH_FAILED');
+  assert.equal(classifySshProbeError('Connection refused').errorCode, 'SSH_UNREACHABLE');
+  assert.equal(classifySshProbeError('', { timedOut: true }).errorCode, 'SSH_TIMEOUT');
+
+  const parsed = parseSshProbeStdout('__CGUI_SSH_OK__\n__CGUI_OS__Linux\n__CGUI_CLAUDE_OK__\n__CGUI_CLAUDE_VER__2.1.358 (Claude Code)\n__CGUI_DIR_OK__\n', { configuredWorkdir: '~/app' });
+  assert.equal(parsed.anchored, true);
+  assert.equal(parsed.os, 'Linux');
+  assert.equal(parsed.claude.installed, true);
+  assert.equal(parsed.claude.version, '2.1.358');
+  assert.equal(parsed.workdir.status, 'ok');
+});
+
+// ── 6. 离线 QR Code Model 2 (V1–V12 Level M) 独立解码回读闭环 ────────────────
+function decodeQrMatrixForTest(modules) {
+  const size = modules.length;
+  const version = (size - 17) / 4;
+  assert.ok(Number.isInteger(version) && version >= 1 && version <= 12);
+
+  // 读两份 Format Info 并验证完全一致 & Level M (00)
+  let fmt1 = 0;
+  for (let i = 0; i <= 5; i += 1) fmt1 |= (modules[i][8] & 1) << i;
+  fmt1 |= (modules[7][8] & 1) << 6;
+  fmt1 |= (modules[8][8] & 1) << 7;
+  fmt1 |= (modules[8][7] & 1) << 8;
+  for (let i = 9; i < 15; i += 1) fmt1 |= (modules[8][14 - i] & 1) << i;
+
+  let fmt2 = 0;
+  for (let i = 0; i < 8; i += 1) fmt2 |= (modules[8][size - 1 - i] & 1) << i;
+  for (let i = 8; i < 15; i += 1) fmt2 |= (modules[size - 15 + i][8] & 1) << i;
+
+  assert.equal(fmt1, fmt2, '两份 Format Info 必须逐位一致');
+  const unmaskedFmt = fmt1 ^ 0x5412;
+  const ecLevel = (unmaskedFmt >>> 13) & 0x3;
+  const mask = (unmaskedFmt >>> 10) & 0x7;
+  assert.equal(ecLevel, 0b00, 'Level M 指示位必须为 00');
+
+  // 验证 V7..V12 双份 Version Info
+  if (version >= 7) {
+    let v1 = 0;
+    let v2 = 0;
+    for (let i = 0; i < 18; i += 1) {
+      const a = size - 11 + (i % 3);
+      const b = Math.floor(i / 3);
+      v1 |= (modules[b][a] & 1) << i;
+      v2 |= (modules[a][b] & 1) << i;
+    }
+    assert.equal(v1, v2, '两份 Version Info 必须一致');
+    assert.equal(v1 >>> 12, version, 'Version Info 高 6 位必须等于版本号');
+  }
+
+  // 构造功能区掩码，按蛇形路径读回码字并去掩码
+  const ALIGN = [
+    null, [], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34],
+    [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50], [6, 30, 54], [6, 32, 58],
+  ][version];
+  const isFunc = Array.from({ length: size }, () => new Uint8Array(size));
+  const markRect = (r0, c0, r1, c1) => {
+    for (let r = Math.max(0, r0); r <= Math.min(size - 1, r1); r += 1) {
+      for (let c = Math.max(0, c0); c <= Math.min(size - 1, c1); c += 1) isFunc[r][c] = 1;
+    }
+  };
+  for (let i = 0; i < size; i += 1) { isFunc[6][i] = 1; isFunc[i][6] = 1; }
+  markRect(0, 0, 8, 8);
+  markRect(0, size - 8, 8, size - 1);
+  markRect(size - 8, 0, size - 1, 8);
+  for (let i = 0; i < ALIGN.length; i += 1) {
+    for (let j = 0; j < ALIGN.length; j += 1) {
+      const corner = (i === 0 && j === 0) || (i === 0 && j === ALIGN.length - 1) || (i === ALIGN.length - 1 && j === 0);
+      if (!corner) markRect(ALIGN[i] - 2, ALIGN[j] - 2, ALIGN[i] + 2, ALIGN[j] + 2);
+    }
+  }
+  if (version >= 7) {
+    markRect(0, size - 11, 5, size - 9);
+    markRect(size - 11, 0, size - 9, 5);
+  }
+
+  const maskFn = (r, c) => {
+    switch (mask) {
+      case 0: return ((r + c) & 1) === 0;
+      case 1: return (r & 1) === 0;
+      case 2: return c % 3 === 0;
+      case 3: return (r + c) % 3 === 0;
+      case 4: return ((Math.floor(r / 2) + Math.floor(c / 3)) & 1) === 0;
+      case 5: return ((r * c) % 2) + ((r * c) % 3) === 0;
+      case 6: return ((((r * c) % 2) + ((r * c) % 3)) & 1) === 0;
+      case 7: return ((((r + c) % 2) + ((r * c) % 3)) & 1) === 0;
+      default: return false;
+    }
+  };
+
+  const bits = [];
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    const upward = ((right + 1) & 2) === 0;
+    for (let vert = 0; vert < size; vert += 1) {
+      const r = upward ? size - 1 - vert : vert;
+      for (let j = 0; j < 2; j += 1) {
+        const c = right - j;
+        if (isFunc[r][c]) continue;
+        const rawBit = modules[r][c] & 1;
+        bits.push(maskFn(r, c) ? (rawBit ^ 1) : rawBit);
+      }
+    }
+  }
+
+  const GROUPS = [
+    null,
+    { ec: 10, g: [[1, 16]] },
+    { ec: 16, g: [[1, 28]] },
+    { ec: 26, g: [[1, 44]] },
+    { ec: 18, g: [[2, 32]] },
+    { ec: 24, g: [[2, 43]] },
+    { ec: 16, g: [[4, 27]] },
+    { ec: 18, g: [[4, 31]] },
+    { ec: 22, g: [[2, 38], [2, 39]] },
+    { ec: 22, g: [[3, 36], [2, 37]] },
+    { ec: 26, g: [[4, 43], [1, 44]] },
+    { ec: 30, g: [[1, 50], [4, 51]] },
+    { ec: 22, g: [[6, 36], [2, 37]] },
+  ][version];
+
+  const totalCw = GROUPS.g.reduce((s, [c, d]) => s + c * (d + GROUPS.ec), 0);
+  const codewords = new Uint8Array(totalCw);
+  for (let i = 0; i < totalCw; i += 1) {
+    let b = 0;
+    for (let k = 0; k < 8; k += 1) b = (b << 1) | bits[i * 8 + k];
+    codewords[i] = b;
+  }
+
+  // 解交织并校验每个 RS 块的伴随式全部为 0
+  const blocks = [];
+  for (const [cnt, dc] of GROUPS.g) {
+    for (let i = 0; i < cnt; i += 1) blocks.push({ data: new Uint8Array(dc), ec: new Uint8Array(GROUPS.ec) });
+  }
+  const maxDc = Math.max(...blocks.map((b) => b.data.length));
+  let pos = 0;
+  for (let i = 0; i < maxDc; i += 1) {
+    for (const blk of blocks) {
+      if (i < blk.data.length) blk.data[i] = codewords[pos++];
+    }
+  }
+  for (let i = 0; i < GROUPS.ec; i += 1) {
+    for (const blk of blocks) blk.ec[i] = codewords[pos++];
+  }
+
+  // GF(256) 伴随式校验：S_k = poly(alpha^k) === 0 (k = 0..ec-1)
+  const gfExp = new Uint8Array(512);
+  const gfLog = new Uint8Array(256);
+  let x = 1;
+  for (let i = 0; i < 255; i += 1) {
+    gfExp[i] = x; gfLog[x] = i;
+    x <<= 1; if (x & 0x100) x ^= 0x11d;
+  }
+  for (let i = 255; i < 512; i += 1) gfExp[i] = gfExp[i - 255];
+  const gfMul = (a, b) => (a && b ? gfExp[gfLog[a] + gfLog[b]] : 0);
+
+  for (const blk of blocks) {
+    const full = new Uint8Array(blk.data.length + blk.ec.length);
+    full.set(blk.data, 0);
+    full.set(blk.ec, blk.data.length);
+    for (let k = 0; k < GROUPS.ec; k += 1) {
+      let syn = 0;
+      const root = gfExp[k];
+      for (let i = 0; i < full.length; i += 1) syn = gfMul(syn, root) ^ full[i];
+      assert.equal(syn, 0, `V${version} RS 伴随式 k=${k} 必须为 0`);
+    }
+  }
+
+  const streamBits = [];
+  for (const blk of blocks) {
+    for (const byte of blk.data) {
+      for (let b = 7; b >= 0; b -= 1) streamBits.push((byte >>> b) & 1);
+    }
+  }
+  let ptr = 0;
+  const readBits = (n) => {
+    let v = 0;
+    for (let i = 0; i < n; i += 1) v = (v << 1) | streamBits[ptr++];
+    return v;
+  };
+  assert.equal(readBits(4), 0b0100, 'Byte Mode 标志必须为 0100');
+  const lenBits = version >= 10 ? 16 : 8;
+  const byteLen = readBits(lenBits);
+  const decodedBytes = new Uint8Array(byteLen);
+  for (let i = 0; i < byteLen; i += 1) decodedBytes[i] = readBits(8);
+  return new TextDecoder().decode(decodedBytes);
+}
+
+await test('离线 QR V1–V12 Level M 覆盖短域名/长域名(250+字符)/287上限与 288 安全降级', () => {
+  const vectors = [
+    'https://a.io/',                                                              // V1
+    'https://quick-demo-2026.trycloudflare.com/',                                 // V3
+    `https://${'sub-domain-label-12345.'.repeat(5)}example.com/`,                 // V7
+    `https://${'very-long-subdomain-segment-0123456789.'.repeat(6)}example.org/`, // V10–V12 (>240 chars)
+    `https://${'a'.repeat(274)}.com/`,                                            // 287 bytes exact max (V12)
+  ];
+  for (const url of vectors) {
+    const res = generateQrSvg(url);
+    assert.equal(res.ok, true, `应成功编码 (${url.length} chars)`);
+    assert.ok(res.svg.startsWith('<svg ') && res.svg.includes('<path d="'));
+    assert.equal(/https?:\/\/(?!www\.w3\.org\/2000\/svg)/.test(res.svg), false, 'SVG 中除 w3.org 命名空间外不得包含任何外部 URL');
+    const roundtrip = decodeQrMatrixForTest(res.modules);
+    assert.equal(roundtrip, url, `QR 解码回读必须逐字节一致 (V${res.version})`);
+  }
+  const over = encodeQrMatrix('a'.repeat(QR_MAX_BYTES + 1));
+  assert.equal(over.ok, false);
+  assert.equal(over.reason, 'overflow');
+});
+
+// ── 7. 三档公网策略、绝对 LOCAL_ONLY 清单与敏感目录 ──────────────────────────
+await test('绝对 LOCAL_ONLY 清单与三档动态托管策略（lan-parity / standard / readonly-approve）', () => {
+  for (const [m, p] of [
+    ['GET', '/api/tunnel/status'],
+    ['POST', '/api/tunnel/start'],
+    ['GET', '/api/remote-hosts'],
+    ['POST', '/api/network/password'],
+    ['POST', '/api/restart'],
+    ['POST', '/api/computer-use/enable'],
+    ['POST', '/api/permissions/request'],
+    ['POST', '/api/files/open'],
+    ['POST', '/api/files/reveal'],
+    ['GET', '/api/diagnostics/local'],
+    ['POST', '/api/diagnostics/doctor'],
+  ]) {
+    assert.equal(isAbsoluteLocalOnlyEndpoint(m, p), true, `应属绝对 LOCAL_ONLY: ${m} ${p}`);
+  }
+
+  // lan-parity 允许普通业务读写
+  assert.equal(evaluateManagedTunnelPolicy('lan-parity', 'PUT', '/api/files/write').allowed, true);
+  assert.equal(evaluateManagedTunnelPolicy('lan-parity', 'POST', '/api/chat').allowed, true);
+
+  // standard 禁止切权限档、禁止写文件/配置/制品/检查点
+  assert.equal(evaluateManagedTunnelPolicy('standard', 'POST', '/api/chat/permission-mode').allowed, false);
+  assert.equal(evaluateManagedTunnelPolicy('standard', 'PUT', '/api/files/write').allowed, false);
+  assert.equal(evaluateManagedTunnelPolicy('standard', 'GET', '/api/files/read').allowed, true);
+  assert.equal(evaluateManagedTunnelPolicy('standard', 'POST', '/api/artifacts/export').allowed, false);
+  assert.equal(evaluateManagedTunnelPolicy('standard', 'PUT', '/api/settings-env').allowed, false);
+  assert.equal(evaluateManagedTunnelPolicy('standard', 'POST', '/api/chat').allowed, true);
+
+  // readonly-approve Fail-Closed 仅放白名单只读与单次审批
+  assert.equal(evaluateManagedTunnelPolicy('readonly-approve', 'GET', '/api/sessions').allowed, true);
+  assert.equal(evaluateManagedTunnelPolicy('readonly-approve', 'GET', '/api/files/read').allowed, true);
+  assert.equal(evaluateManagedTunnelPolicy('readonly-approve', 'POST', '/api/permissions/respond/abc').allowed, true);
+  assert.equal(evaluateManagedTunnelPolicy('readonly-approve', 'POST', '/api/chat').allowed, false);
+  assert.equal(evaluateManagedTunnelPolicy('readonly-approve', 'PUT', '/api/files/write').allowed, false);
+  assert.equal(evaluateManagedTunnelPolicy('readonly-approve', 'POST', '/api/unknown-future-endpoint').allowed, false);
+});
+
+await test('四大敏感目录整目录判定（含不存在子路径与软链指向 ~/.ssh）', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r335-unit-sens-'));
+  try {
+    fs.mkdirSync(path.join(tmpHome, '.ssh'));
+    fs.mkdirSync(path.join(tmpHome, '.claude-gui'));
+    fs.mkdirSync(path.join(tmpHome, 'workspace'));
+    fs.symlinkSync(path.join(tmpHome, '.ssh'), path.join(tmpHome, 'workspace', 'link-ssh'));
+
+    assert.equal(await isRemoteSensitiveHomePath(path.join(tmpHome, '.ssh', 'nonexistent.key'), null, { home: tmpHome }), true);
+    assert.equal(await isRemoteSensitiveHomePath(path.join(tmpHome, '.claude-gui', 'tunnel-config.json'), null, { home: tmpHome }), true);
+    assert.equal(await isRemoteSensitiveHomePath(path.join(tmpHome, '.gnupg', 'secring.gpg'), null, { home: tmpHome }), true);
+    assert.equal(await isRemoteSensitiveHomePath(path.join(tmpHome, '.aws', 'credentials'), null, { home: tmpHome }), true);
+    assert.equal(await isRemoteSensitiveHomePath(path.join(tmpHome, 'workspace', 'link-ssh', 'ghost'), null, { home: tmpHome }), true);
+    assert.equal(await isRemoteSensitiveHomePath(path.join(tmpHome, 'workspace', 'notes.md'), null, { home: tmpHome }), false);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+console.log(`PASS check-r335-tunnel-and-ssh (${passed} test groups passed)`);
