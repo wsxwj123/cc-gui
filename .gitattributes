@@ -4,3 +4,5 @@
 # 批处理一律以 CRLF 检出:cmd.exe 读 LF 行尾的批处理时,goto / call 找标签有已知缺陷(文件越长越容易报找不到标签),
 # gui.bat 的守护循环靠 goto loop 回到开头。仓库内照常存 LF,检出、git archive(含 GitHub 源码 zip)时转成 CRLF。
 *.bat text eol=crlf
+# r332 内置中文精选技能正文与清单固定 LF，避免 Windows 检出 CRLF 影响完整性与 diff
+server/assets/cn-curated-skills/** text eol=lf

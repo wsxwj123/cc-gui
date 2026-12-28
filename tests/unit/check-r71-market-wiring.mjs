@@ -34,28 +34,31 @@ assert.ok(/style=\{ROW_CV\}/.test(panel), 'ROW_CV 必须挂到行上(模块级�
 assert.ok(!/fetch\(/.test(market), 'skillMarket.js 必须是纯函数模块,不许发请求');
 assert.ok(!/method: 'POST'|method: 'DELETE'/.test(market), 'skillMarket.js 不许有写操作');
 
-// ── ② 安装链路内容锁:这些行一个字都不该因为本轮改动而变 ──────────────────
+// ── ② 安装链路内容锁（r332 对齐两阶段隔离体检确认：先 /api/skills/stage 体检弹窗再 /api/skills/commit） ──
 const server = read('server/routes/skills.js');
+const modal = read('client/src/components/SkillSecurityAuditModal.jsx');
 for (const line of [
+  "router.post('/skills/stage', async (req, res) => {",
+  "router.post('/skills/commit', async (req, res) => {",
   "router.post('/skills/import', async (req, res) => {",
-  'async function doImport(repo, branchArg, ids, overwrite, force = false, host = \'github\') {',
-  'if (exists && !overwrite) { conflicts.push(id); continue; }',
-  'const existed = await stat(dest).then(() => true).catch(() => false);',
-  'if (existed) { dstashed = `${dest}.old-${Date.now()}`; await rename(dest, dstashed); }',
   'sourcesPatch[id] = { repo, branch, root: meta.root, host, sha: dirShas[meta.root] || null };',
 ]) assert.ok(server.includes(line), `安装逻辑被动过:缺 ${line.slice(0, 60)}`);
 
-// 前端导入请求体形状不变(只多了一个显式 source 覆盖 —— 合并视图下每条按自己的源装,
-// 否则 source='__all__' 传到后端会静默回落 SOURCES[0],把同名 skill 从错误仓库装进来)
-assert.ok(panel.includes("await fetch('/api/skills/import', {"), '导入仍走同一端点');
-assert.ok(/activeRepo \? \{ repo: activeRepo, branch: activeBranch, host: activeHost, ids, overwrite \} : \{ source: srcOverride \|\| source, ids, overwrite \}/.test(panel),
-  '导入请求体形状必须保持(自定义仓库分支原样,内置源分支只加 srcOverride 兜底)');
-assert.ok(/runImport\(\[s\.id\], false, k, false, s\.source\)/.test(panel), '合并视图逐条导入必须带上该条自己的来源');
-assert.ok(/runImport\(conflicts, true, 'all', false, conflictSrc\)/.test(panel), '重名覆盖必须沿用触发时的来源');
+// 前端第三方导入先走 /api/skills/stage 弹出安全体检报告，确认后再经 /api/skills/commit 原子落盘
+assert.ok(panel.includes("await fetch('/api/skills/stage', {"), '第三方导入须先走 /api/skills/stage 隔离体检');
+assert.ok(panel.includes('<SkillSecurityAuditModal'), '第三方导入须经 SkillSecurityAuditModal 弹窗确认');
+assert.ok(modal.includes("await fetch('/api/skills/commit', {"), '确认后须经 /api/skills/commit 持一次性票据提交');
+assert.ok(
+  /sourceType: 'repo', repo: activeRepo, branch: activeBranch, host: activeHost, ids/.test(panel)
+  && /sourceType: 'official', source: srcOverride \|\| source, ids/.test(panel),
+  '自定义仓库与内置源分支均须透传完整来源（合并视图带 srcOverride 防装错源）',
+);
+assert.ok(/stageAndInstallRemote\(\[s\.id\], false, k, false, s\.source\)/.test(panel), '合并视图逐条导入必须带上该条自己的来源');
 assert.ok(/disabled=\{loadingOff \|\| busy\.size > 0 \|\| notInstalled\.length === 0 \|\| ms\.selMode \|\| isAllSources\}/.test(panel),
   '合并视图必须禁用一键导入全部(一次调用只能带一个 source,硬装会装错仓库)');
-// 浏览层不许新增任何"点一下就执行"的通道:市场条目是纯文本清单
+// 浏览层不许新增任何"点一下就执行"的通道:市场条目与体检弹窗是纯文本渲染
 assert.ok(!/dangerouslySetInnerHTML|eval\(|new Function/.test(panel), '市场组件不得引入任何执行通道');
+assert.ok(!/dangerouslySetInnerHTML|eval\(|new Function/.test(modal), '体检弹窗不得引入任何执行通道');
 
 // ③(已拆)r71 开发期曾有"改动文件名单锁"(diff 对 merge-base 必须落在 4 文件白名单),
 // 属该轮的一次性审查纪律——合并进 master 后它在任何后续分支/带在制品的工作区必红

@@ -141,6 +141,9 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/OnboardingWizard.jsx', what: '首启向导步骤 2 模型名输入框(r327)', anchor: 'data-testid="onboarding-model-input"', action: 'handleSaveProvider()' },
   { file: 'client/src/App.jsx', what: '新建会话首页可选 Worktree 名称输入框(r333)', anchor: 'data-testid="home-worktree-name-input"', action: 'submit()' },
   { file: 'client/src/components/WorktreeSessionPopover.jsx', what: 'Worktree 顶栏收尾弹层本地提交说明输入框(r333)', anchor: 'data-testid="wt-session-commit-input"', action: 'submitCommit()' },
+  { file: 'client/src/components/SkillsPanel.jsx', what: '公网 Git URL 技能导入输入框(r332)', anchor: 'data-testid="skill-git-url-input"', action: 'handleStageGitUrl()' },
+  { file: 'client/src/components/SkillsPanel.jsx', what: '单文件 .md 技能手输 ID 输入框(r332)', anchor: 'data-testid="skill-inline-md-id-input"', action: 'submitInlineMdId()' },
+  { file: 'client/src/components/SkillSecurityAuditModal.jsx', what: '安全体检弹窗冲突另存新 ID 输入框(r332)', anchor: 'data-testid="skill-audit-rename-input"', action: 'handleCommit()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
@@ -164,6 +167,8 @@ const K5_LISTENERS = [
   { file: 'client/src/components/ModelPickModal.jsx', what: '模型勾选弹窗(~:44)', anchor: 'const onKey = (e) =>', action: "setQuery('')" },
   { file: 'client/src/components/DiffViewer.jsx', what: 'Diff 行内批注编辑器 Esc 取消(r329)', anchor: 'const onEsc = (e) =>', action: 'setSelection(null)' },
   { file: 'client/src/components/OnboardingWizard.jsx', what: '首启开箱向导 Esc 关闭(r327)', anchor: 'const onEsc = (e) =>', action: 'closeRef.current?.()' },
+  { file: 'client/src/components/SkillSecurityAuditModal.jsx', what: '技能安全体检报告弹窗 Esc 关闭(r332)', anchor: 'const onEsc = (e) =>', action: 'handleCancelRef.current?.()' },
+  { file: 'client/src/components/SkillPreviewModal.jsx', what: '内置精选中文技能预览弹窗 Esc 关闭(r332)', anchor: 'const onEsc = (e) =>', action: 'onCloseRef.current?.()' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
 for (const site of K5_LISTENERS) {

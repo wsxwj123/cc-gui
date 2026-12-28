@@ -1,0 +1,159 @@
+{
+  "schemaVersion": 1,
+  "categories": [
+    {
+      "id": "office",
+      "label": "办公效率"
+    },
+    {
+      "id": "writing",
+      "label": "写作学术"
+    },
+    {
+      "id": "data",
+      "label": "数据分析"
+    },
+    {
+      "id": "dev",
+      "label": "研发协作"
+    }
+  ],
+  "skills": [
+    {
+      "id": "cn-weekly-report",
+      "name": "cn-weekly-report",
+      "title": "周报与工作总结",
+      "category": "office",
+      "tags": [
+        "周报",
+        "汇报",
+        "总结"
+      ],
+      "summary": "从零散记录与提交日志中提炼结构化周报、月报与向上汇报",
+      "description": "将零散的日程记录、任务进展、协作事项和交付成果，整理为结构清晰、重点突出、适合向上汇报或团队同步的中文周报与月报。",
+      "version": "1.0.0",
+      "author": "CC-GUI 官方精选",
+      "license": "MIT",
+      "sha256": "bc1113159a3ef09799c8f9c1b4db6c377126e1a369b27d0994e9756fbafb4473"
+    },
+    {
+      "id": "cn-meeting-minutes",
+      "name": "cn-meeting-minutes",
+      "title": "会议纪要与行动项",
+      "category": "office",
+      "tags": [
+        "会议",
+        "纪要",
+        "待办"
+      ],
+      "summary": "将会议速记或讨论记录提炼为决策结论与可追踪行动项表格",
+      "description": "把冗长、跳跃或口语化的会议讨论内容，整理成可直接发送给参会人确认的中文会议纪要、分歧记录与责任人行动项清单。",
+      "version": "1.0.0",
+      "author": "CC-GUI 官方精选",
+      "license": "MIT",
+      "sha256": "93c61502f59ccef8d167859e62dfe9652fd30c01667784b4576599bf103660e0"
+    },
+    {
+      "id": "cn-requirement-brief",
+      "name": "cn-requirement-brief",
+      "title": "需求拆解与一页纸",
+      "category": "office",
+      "tags": [
+        "需求",
+        "方案",
+        "验收"
+      ],
+      "summary": "将模糊想法梳理为业务目标、范围边界、关键流程与验收标准",
+      "description": "帮助产品经理、研发负责人与独立开发者在动手前理清需求背景、核心流程、边界异常与可验证验收标准（One-Pager）。",
+      "version": "1.0.0",
+      "author": "CC-GUI 官方精选",
+      "license": "MIT",
+      "sha256": "7cf06d5fb69990f9c9933c17e062d38f290c278b085decffcd97efe4769fbd2f"
+    },
+    {
+      "id": "cn-doc-polish",
+      "name": "cn-doc-polish",
+      "title": "中文专业文档润色",
+      "category": "writing",
+      "tags": [
+        "润色",
+        "写作",
+        "学术"
+      ],
+      "summary": "在严守原意与事实数据的前提下优化中文文档的简洁度与专业表达",
+      "description": "针对技术文档、分析报告、研究论文中文稿与正式书面说明，消除冗余与翻译腔，统一术语标点并提升逻辑连贯性。",
+      "version": "1.0.0",
+      "author": "CC-GUI 官方精选",
+      "license": "MIT",
+      "sha256": "5f6b708d5b5adf4307a16cd9ab79f026355f155822526ef621ca88c8d2214567"
+    },
+    {
+      "id": "cn-data-analysis",
+      "name": "cn-data-analysis",
+      "title": "数据分析与口径核对",
+      "category": "data",
+      "tags": [
+        "指标",
+        "归因",
+        "报表"
+      ],
+      "summary": "辅助完成指标分层拆解、统计口径核对与异常波动归因分析",
+      "description": "围绕业务指标波动、报表解读与专题调研，提供严谨的统计口径校验清单、维度分层拆解思路与数据驱动的结论简报。",
+      "version": "1.0.0",
+      "author": "CC-GUI 官方精选",
+      "license": "MIT",
+      "sha256": "a3cb6ea7dfbb7937793d490a1e39b19fb1360540923ac51424a62853315ca4ff"
+    },
+    {
+      "id": "cn-tech-doc",
+      "name": "cn-tech-doc",
+      "title": "技术设计文档 (RFC)",
+      "category": "dev",
+      "tags": [
+        "架构",
+        "设计文档",
+        "接口"
+      ],
+      "summary": "撰写结构严谨的软件技术方案、接口契约、容错边界与回滚预案",
+      "description": "系统化沉淀技术设计文档（RFC），覆盖整体架构、接口与错误码契约、跨平台容错边界、风险矩阵与可验证测试计划。",
+      "version": "1.0.0",
+      "author": "CC-GUI 官方精选",
+      "license": "MIT",
+      "sha256": "0f3aa358a5de08b3bc4f0cc5602b3440282dbd3daf254a1c2df089338e6b30c2"
+    },
+    {
+      "id": "cn-code-review",
+      "name": "cn-code-review",
+      "title": "代码审查与风险评估",
+      "category": "dev",
+      "tags": [
+        "Code Review",
+        "安全",
+        "质量"
+      ],
+      "summary": "按正确性、安全性、并发一致性与跨平台兼容执行分级代码审查",
+      "description": "对 PR 与模块重构执行有依据、分优先级（阻塞/重要/建议）的专业代码审查，聚焦真实缺陷、安全边界与并发资源生命周期。",
+      "version": "1.0.0",
+      "author": "CC-GUI 官方精选",
+      "license": "MIT",
+      "sha256": "8ede44c0497ecf3d800b8de11e6ce7f813236fc2228b5376ecd2abb1d0be9e31"
+    },
+    {
+      "id": "cn-git-commit",
+      "name": "cn-git-commit",
+      "title": "Git 提交与变更日志",
+      "category": "dev",
+      "tags": [
+        "Git",
+        "Commit",
+        "Changelog"
+      ],
+      "summary": "依据代码变更生成规范 Conventional Commits 提交说明与更新日志",
+      "description": "分析代码改动意图与影响范围，生成精炼准确的规范化提交信息以及面向用户的版本发布说明与变更日志。",
+      "version": "1.0.0",
+      "author": "CC-GUI 官方精选",
+      "license": "MIT",
+      "sha256": "b77b29f358ea8e318619e9f6297a6a25d02afdf738472d91c71a8762613cf01b"
+    }
+  ]
+}
