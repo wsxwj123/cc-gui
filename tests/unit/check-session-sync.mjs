@@ -376,6 +376,107 @@ if (existsSync(join(ROOT, 'client', 'node_modules', 'zustand', 'package.json')))
     syncPuts.some((b) => b.kind === 'permissionMode' && b.sessionId === 'sid-legacy-rb' && b.value === null),
     'prev===undefined 回滚必须发 null 删除同步键而非写 defaultPermissionMode',
   );
+
+  // 6) r346 R3 重要-1a: 双 403 慢 GET 重叠切换（default → bypassPermissions 403 慢 GET 未回 → auto 403 + GET 403）
+  //    最终必须回滚至最初未污染的基线 'default'，绝不得固化未获认可的 'bypassPermissions'
+  useStore.setState({ defaultPermissionMode: 'default', permissionMode: 'default', defaultPermissionModeError: null });
+  lsData.set('cgui-default-permission-mode', JSON.stringify('default'));
+  lsData.set('cgui-sync-pending', JSON.stringify({}));
+  let releaseFirst403Get;
+  const first403GetGate = new Promise((r) => { releaseFirst403Get = r; });
+  let getCountDouble403 = 0;
+  globalThis.fetch = async (url, opts = {}) => {
+    if (String(url) === '/api/prefs/session-sync' && opts.method === 'PUT') {
+      return { ok: false, status: 403, json: async () => ({ error: '双 403 受限禁止修改' }) };
+    }
+    if (String(url) === '/api/prefs/session-sync' && (!opts.method || opts.method === 'GET')) {
+      getCountDouble403 += 1;
+      if (getCountDouble403 === 1) {
+        await first403GetGate;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ permissionModes: {}, modelPins: {}, effortPins: {}, defaultPermissionMode: 'plan' }),
+        };
+      }
+      return { ok: false, status: 403, json: async () => ({ error: 'readonly-approve' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  useStore.getState().setDefaultPermissionMode('bypassPermissions'); // 第 1 次 403，慢 GET 挂起
+  await new Promise((r) => setTimeout(r, 20));
+  useStore.getState().setDefaultPermissionMode('auto'); // 第 2 次 403 + GET 403
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(useStore.getState().defaultPermissionMode, 'default', '双 403 重叠切换后必须回到最初基线 default');
+  assert.equal(JSON.parse(lsData.get('cgui-default-permission-mode')), 'default');
+  assert.deepEqual(JSON.parse(lsData.get('cgui-sync-pending') || '{}'), {});
+  releaseFirst403Get(); // 第 1 个慢 GET 此时才回来（携带 'plan'），须被淘汰
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(useStore.getState().defaultPermissionMode, 'default', '过期慢 GET 绝不得覆盖已回滚的 default');
+
+  // 7) r346 R3 重要-1b: 5xx/断网点 bypassPermissions 失败后，遇 403 切回/切换最终必须回到基线 'default'
+  useStore.setState({ defaultPermissionMode: 'default', permissionMode: 'default', defaultPermissionModeError: null });
+  lsData.set('cgui-default-permission-mode', JSON.stringify('default'));
+  lsData.set('cgui-sync-pending', JSON.stringify({}));
+  let putStep5xx = 0;
+  globalThis.fetch = async (url, opts = {}) => {
+    if (String(url) === '/api/prefs/session-sync' && opts.method === 'PUT') {
+      putStep5xx += 1;
+      if (putStep5xx === 1) {
+        return { ok: false, status: 503, json: async () => ({ error: 'upstream 503' }) };
+      }
+      return { ok: false, status: 403, json: async () => ({ error: '只读受限' }) };
+    }
+    if (String(url) === '/api/prefs/session-sync' && (!opts.method || opts.method === 'GET')) {
+      return { ok: false, status: 403, json: async () => ({ error: 'readonly-approve' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  useStore.getState().setDefaultPermissionMode('bypassPermissions'); // 503 失败，pending 残留、乐观态为 bypassPermissions
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(useStore.getState().defaultPermissionMode, 'bypassPermissions');
+  useStore.getState().setDefaultPermissionMode('auto'); // 403 + GET 403，必须沿用 'default' 基线回滚
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(useStore.getState().defaultPermissionMode, 'default', '5xx 失败后遇 403 必须回到原始基线 default');
+  assert.equal(JSON.parse(lsData.get('cgui-default-permission-mode')), 'default');
+  assert.deepEqual(JSON.parse(lsData.get('cgui-sync-pending') || '{}'), {});
+
+  // 8) r346 R3 重要-1c & 建议-1: 403 慢 GET 在途期间 WS applyRemoteSessionSync 落地远端新值后，
+  //    滞后慢 GET 绝不得倒覆该新值，也不得重挂旧 403 错误
+  useStore.setState({ defaultPermissionMode: 'default', permissionMode: 'default', defaultPermissionModeError: null });
+  lsData.set('cgui-default-permission-mode', JSON.stringify('default'));
+  lsData.set('cgui-sync-pending', JSON.stringify({}));
+  let releaseWsSlowGet;
+  const wsSlowGetGate = new Promise((r) => { releaseWsSlowGet = r; });
+  globalThis.fetch = async (url, opts = {}) => {
+    if (String(url) === '/api/prefs/session-sync' && opts.method === 'PUT') {
+      return { ok: false, status: 403, json: async () => ({ error: '旧 403 拒绝' }) };
+    }
+    if (String(url) === '/api/prefs/session-sync' && (!opts.method || opts.method === 'GET')) {
+      await wsSlowGetGate;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ permissionModes: {}, modelPins: {}, effortPins: {}, defaultPermissionMode: 'plan' }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  useStore.getState().setDefaultPermissionMode('bypassPermissions'); // 403 + 慢 GET 挂起
+  await new Promise((r) => setTimeout(r, 20));
+  // 此时 WS 广播到达，将 defaultPermissionMode 收敛为 'acceptEdits'
+  useStore.getState().applyRemoteSessionSync({
+    permissionModes: {},
+    modelPins: {},
+    effortPins: {},
+    defaultPermissionMode: 'acceptEdits',
+  });
+  assert.equal(useStore.getState().defaultPermissionMode, 'acceptEdits');
+  assert.equal(useStore.getState().defaultPermissionModeError, null);
+  releaseWsSlowGet(); // 滞后慢 GET 返回 'plan'
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(useStore.getState().defaultPermissionMode, 'acceptEdits', 'WS 收敛后滞后慢 GET 绝不得倒覆新值');
+  assert.equal(useStore.getState().defaultPermissionModeError, null, 'WS 收敛后滞后慢 GET 绝不得重挂旧 403 错误');
 }
 
 console.log('check-session-sync: all assertions passed');

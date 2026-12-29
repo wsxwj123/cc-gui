@@ -13648,6 +13648,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               const _s = getLocalSession();
               if (_s) {
                 const _nd = newDraftId();
+                seedNewSessionDefaults(_s.projectHash, _nd);
                 setSelectedSession({
                   draft: true,
                   draftId: _nd,

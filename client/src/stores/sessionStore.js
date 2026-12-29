@@ -392,11 +392,15 @@ const DEFAULT_PERM_SYNC_KEY = '__global__';
 const DEFAULT_PERM_FLIGHT_TAG = `${DEFAULT_PERM_SYNC_KIND}:${DEFAULT_PERM_SYNC_KEY}`;
 const DEFAULT_PERM_REJECT_FALLBACK = '无法修改新建会话默认权限模式（当前连接可能处于只读或受限状态）';
 
-// r346: 单槽串行发送队列 —— 同一时刻最多 1 个 defaultPermissionMode PUT 在途，
-// 防止快速连点（如 bypassPermissions -> default）时迟到旧请求反超覆盖高风险档。
-let defaultPermFlight = null; // { latestMode, latestSeq, prevMode, promise }
+// r346 R3: 单槽串行发送队列 + 独立未确认回滚基线 + 单调版本号：
+// - 同一时刻最多 1 个 defaultPermissionMode PUT 在途，防连点乱序反超；
+// - unconfirmedDefaultPermBase 记录本轮未获服务端确认前的稳定基线，防双 403 重叠或 5xx→403 时被乐观高风险档污染；
+// - defaultPermVersion 在每次本地设置与远端同步落地时单调自增，防慢 GET 在 WS 收敛或后续 200 后倒覆状态。
+let defaultPermFlight = null; // { latestMode, latestSeq, latestVersion, promise }
+let unconfirmedDefaultPermBase = null;
+let defaultPermVersion = 0;
 
-async function syncServerDefaultPermissionModeAfterReject(errorText, sentSeq, prevMode) {
+async function syncServerDefaultPermissionModeAfterReject(errorText, sentSeq, expectedVersion, fallbackBase) {
   let rollbackMode = null;
   try {
     const r = await fetch('/api/prefs/session-sync');
@@ -407,10 +411,17 @@ async function syncServerDefaultPermissionModeAfterReject(errorText, sentSeq, pr
       }
     }
   } catch {}
-  // 消除 ABA 竞态：若回滚拉取期间启动了新 flight 或 seq 已推进（例如后续新写入已 200 完成），
-  // 绝不用旧 GET 或旧错误覆写新状态。
-  if (defaultPermFlight || pendingSeq.get(DEFAULT_PERM_FLIGHT_TAG) !== sentSeq) return;
-  const targetMode = rollbackMode || normalizeDefaultPermissionMode(prevMode);
+  // 消除 ABA 与 WS 收敛竞态：若期间启动了新 flight、seq 推进或版本号已变化（含 WS 广播落地），
+  // 绝不用旧 GET 或旧错误倒覆新状态。
+  if (
+    defaultPermFlight
+    || pendingSeq.get(DEFAULT_PERM_FLIGHT_TAG) !== sentSeq
+    || defaultPermVersion !== expectedVersion
+  ) {
+    return;
+  }
+  const targetMode = rollbackMode || normalizeDefaultPermissionMode(fallbackBase);
+  unconfirmedDefaultPermBase = null;
   writeLs('cgui-default-permission-mode', targetMode);
   useStore.setState({
     defaultPermissionMode: targetMode,
@@ -419,18 +430,24 @@ async function syncServerDefaultPermissionModeAfterReject(errorText, sentSeq, pr
   });
 }
 
-const putDefaultPermissionMode = (mode, { untracked = false, prevMode } = {}) => {
+const putDefaultPermissionMode = (mode, { untracked = false, expectedVersion } = {}) => {
   const tag = DEFAULT_PERM_FLIGHT_TAG;
-  const seq = untracked ? pendingSeq.get(tag) : trackPending(DEFAULT_PERM_SYNC_KIND, DEFAULT_PERM_SYNC_KEY, mode);
   if (defaultPermFlight) {
+    // 建议-2：outbox 重放（untracked）遇在途 flight 直接复用，绝不覆写当前页最新意图。
+    if (untracked) return defaultPermFlight.promise;
+    const seq = trackPending(DEFAULT_PERM_SYNC_KIND, DEFAULT_PERM_SYNC_KEY, mode);
     defaultPermFlight.latestMode = mode;
     defaultPermFlight.latestSeq = seq;
+    defaultPermFlight.latestVersion = expectedVersion ?? defaultPermVersion;
     return defaultPermFlight.promise;
   }
-  const fallbackPrev = normalizeDefaultPermissionMode(
-    prevMode !== undefined ? prevMode : useStore.getState().defaultPermissionMode,
-  );
-  const flight = { latestMode: mode, latestSeq: seq, prevMode: fallbackPrev, promise: null };
+  const seq = untracked ? pendingSeq.get(tag) : trackPending(DEFAULT_PERM_SYNC_KIND, DEFAULT_PERM_SYNC_KEY, mode);
+  const flight = {
+    latestMode: mode,
+    latestSeq: seq,
+    latestVersion: expectedVersion ?? defaultPermVersion,
+    promise: null,
+  };
   defaultPermFlight = flight;
   syncInFlight.acquire(tag);
 
@@ -440,6 +457,7 @@ const putDefaultPermissionMode = (mode, { untracked = false, prevMode } = {}) =>
       for (;;) {
         const sentMode = flight.latestMode;
         const sentSeq = flight.latestSeq;
+        const sentVersion = flight.latestVersion;
         let res = null;
         try {
           res = await fetch('/api/prefs/session-sync', {
@@ -453,9 +471,10 @@ const putDefaultPermissionMode = (mode, { untracked = false, prevMode } = {}) =>
 
         if (res && res.ok) {
           clearPending(DEFAULT_PERM_SYNC_KIND, DEFAULT_PERM_SYNC_KEY, sentSeq);
-          flight.prevMode = sentMode;
+          unconfirmedDefaultPermBase = sentMode;
           lastOk = true;
           if (flight.latestMode === sentMode && flight.latestSeq === sentSeq) {
+            unconfirmedDefaultPermBase = null;
             useStore.setState({ defaultPermissionModeError: null });
           }
         } else if (res && (res.status === 400 || res.status === 403)) {
@@ -469,10 +488,10 @@ const putDefaultPermissionMode = (mode, { untracked = false, prevMode } = {}) =>
           clearPending(DEFAULT_PERM_SYNC_KIND, DEFAULT_PERM_SYNC_KEY, sentSeq);
           lastOk = false;
           if (flight.latestMode === sentMode && flight.latestSeq === sentSeq) {
-            const rollbackPrev = flight.prevMode;
+            const fallbackBase = unconfirmedDefaultPermBase || 'default';
             defaultPermFlight = null;
             syncInFlight.release(tag);
-            await syncServerDefaultPermissionModeAfterReject(msg, sentSeq, rollbackPrev);
+            await syncServerDefaultPermissionModeAfterReject(msg, sentSeq, sentVersion, fallbackBase);
             return false;
           }
         } else {
@@ -550,7 +569,7 @@ async function replayPendingSync() {
         ok = r.ok;
       } else if (kind === DEFAULT_PERM_SYNC_KIND) {
         ok = PERMISSION_MODES.includes(value)
-          ? await putDefaultPermissionMode(value, { untracked: true, prevMode: 'default' })
+          ? await putDefaultPermissionMode(value, { untracked: true })
           : true;
       } else {
         ok = await putSessionSync(kind, sessionId, value, { untracked: true });
@@ -2170,10 +2189,15 @@ export const useStore = create((set, get) => ({
   // r346:设置新建会话默认权限模式(严格 6 档白名单 + 本地持久化 + 单槽串行 session-sync 跨端同步)。
   setDefaultPermissionMode: (m) => {
     if (typeof m !== 'string' || !PERMISSION_MODES.includes(m)) return;
-    const prevMode = normalizeDefaultPermissionMode(get().defaultPermissionMode);
+    // 仅当无未结清基线且 outbox 无待送达项时捕获当前稳定值；否则沿用已有基线，防止乐观值污染。
+    if (unconfirmedDefaultPermBase === null && !pendingKeysOf(DEFAULT_PERM_SYNC_KIND).has(DEFAULT_PERM_SYNC_KEY)) {
+      unconfirmedDefaultPermBase = normalizeDefaultPermissionMode(get().defaultPermissionMode);
+    }
+    defaultPermVersion += 1;
+    const expectedVersion = defaultPermVersion;
     writeLs('cgui-default-permission-mode', m);
     set({ defaultPermissionMode: m, permissionMode: m, defaultPermissionModeError: null });
-    putDefaultPermissionMode(m, { prevMode });
+    putDefaultPermissionMode(m, { expectedVersion });
   },
   clearDefaultPermissionModeError: () => set({ defaultPermissionModeError: null }),
   // r346:清除指定会话/草稿键的单次权限覆写(如点「新建对话」清空 HOME_DRAFT_KEY 残留),
@@ -2381,6 +2405,8 @@ export const useStore = create((set, get) => ({
       const defaultInFlight = syncInFlight.has(DEFAULT_PERM_FLIGHT_TAG)
         || pendingKeysOf(DEFAULT_PERM_SYNC_KIND).has(DEFAULT_PERM_SYNC_KEY);
       if (!defaultInFlight) {
+        defaultPermVersion += 1;
+        unconfirmedDefaultPermBase = null;
         writeLs('cgui-default-permission-mode', d.defaultPermissionMode);
         patch.defaultPermissionMode = d.defaultPermissionMode;
         patch.permissionMode = d.defaultPermissionMode;
@@ -2482,18 +2508,20 @@ export const useStore = create((set, get) => ({
       if (syncableKey(toKey)) putSessionSync('modelPin', toKey, mbs[fromKey]);
     }
     const pms = sanitizePermissionModeBySession(get().permissionModeBySession);
-    if (pms[fromKey] != null && (force || pms[toKey] == null)) {
+    const hasFromPerm = !isDangerousObjectKey(fromKey) && Object.prototype.hasOwnProperty.call(pms, fromKey);
+    const hasToPerm = !isDangerousObjectKey(toKey) && Object.prototype.hasOwnProperty.call(pms, toKey);
+    if (hasFromPerm && (force || !hasToPerm)) {
       const p = { ...pms, [toKey]: pms[fromKey] }; delete p[fromKey];
       writeLs('cgui-perm-mode-by-session', p); patch.permissionModeBySession = p;
       if (syncableKey(toKey)) putSessionSync('permissionMode', toKey, pms[fromKey]);
-    } else if (isDraftQueueKey(fromKey) && syncableKey(toKey) && pms[fromKey] == null && pms[toKey] == null) {
+    } else if (isDraftQueueKey(fromKey) && syncableKey(toKey) && !hasFromPerm && !hasToPerm) {
       // r346: 兜底固化新建草稿升格为真 sessionId 时的默认权限模式并同步服务端，
       // 避免后续修改 defaultPermissionMode 漂移或无记录老会话跌回 'default'。
       const effectiveMode = normalizeDefaultPermissionMode(get().defaultPermissionMode);
       const p = { ...pms, [toKey]: effectiveMode };
       writeLs('cgui-perm-mode-by-session', p); patch.permissionModeBySession = p;
       putSessionSync('permissionMode', toKey, effectiveMode);
-    } else if (syncableKey(fromKey) && isDraftQueueKey(toKey) && pms[fromKey] == null && (force || pms[toKey] == null)) {
+    } else if (syncableKey(fromKey) && isDraftQueueKey(toKey) && !hasFromPerm && (force || !hasToPerm)) {
       // r346 R2: 无显式记录的老会话因失效/首条回滚转回草稿时，原有效档恒为 'default'；
       // 显式写入目标草稿键，防止自动重发读到全局高风险 defaultPermissionMode 造成静默提权。
       const p = { ...pms, [toKey]: 'default' };
