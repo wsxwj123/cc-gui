@@ -52,6 +52,11 @@ export function subscribeBrowserOpenQueue(listener) {
   };
 }
 
+export function clearPendingBrowserOpenQueue() {
+  pendingQueue.length = 0;
+  pendingErrorBanner = null;
+}
+
 export function clearBrowserOpenQueueForTests() {
   pendingQueue.length = 0;
   pendingErrorBanner = null;

@@ -233,6 +233,7 @@ import {
   isValidOpenBrowserMode,
 } from './utils/browserUrlRouter.js';
 import {
+  clearPendingBrowserOpenQueue,
   enqueueBrowserOpenRequest,
   hasAnyPendingBrowserAnnotations,
   setManagedCanvasPendingAnnotationsCount,
@@ -16964,6 +16965,7 @@ export default function App() {
       }
       if (!ok) return;
     }
+    clearPendingBrowserOpenQueue();
     setManagedCanvasPendingAnnotationsCount(0);
     if (hasActivePreviewSession() || hasPendingPreviewAnnotations()) {
       void destroyActivePreviewSession();

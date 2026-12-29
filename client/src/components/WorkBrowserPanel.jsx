@@ -517,6 +517,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
 
     setViewMode('browser');
     setErrorMsg('');
+    setAddressInput(route.normalizedUrl);
 
     if (route.engine === 'local-direct') {
       // 本地直连：绝不启动受管 Chrome；后端 403 当场报错绝不回落至受管浏览器！
