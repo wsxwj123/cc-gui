@@ -73,21 +73,24 @@ export function makeWebp() {
   return Buffer.from('UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=', 'base64');
 }
 
-/** 合法 24-bit BMP。 */
+/** 合法 24-bit BMP（BITMAPFILEHEADER 保留位与 BITMAPINFOHEADER 未用字段严格清零，像素区非空有效）。 */
 export function makeBmp(width = 8, height = 8) {
   const rowStride = Math.ceil((width * 3) / 4) * 4;
   const pixelBytes = rowStride * height;
   const fileSize = 54 + pixelBytes;
-  const buf = Buffer.alloc(fileSize, 0x42);
+  const buf = Buffer.alloc(fileSize);
   buf.write('BM', 0, 'ascii');
   buf.writeUInt32LE(fileSize, 2);
+  // BITMAPFILEHEADER 偏移 6..9: bfReserved1 / bfReserved2 保持 0x00
   buf.writeUInt32LE(54, 10);
   buf.writeUInt32LE(40, 14);
   buf.writeInt32LE(width, 18);
   buf.writeInt32LE(height, 22);
   buf.writeUInt16LE(1, 26);
   buf.writeUInt16LE(24, 28);
+  // BITMAPINFOHEADER 偏移 30..33: biCompression = 0 (BI_RGB)
   buf.writeUInt32LE(pixelBytes, 34);
+  buf.fill(0x42, 54);
   return buf;
 }
 

@@ -826,7 +826,9 @@ for (let i = 1; i <= 32; i += 1) {
   const f = turnFiles[i - 1];
   const filler = `第 ${num} 轮长会话内容填充段落：用于确保 32 轮对话具有足够垂直滚动高度，验证屏外远端消息不提前触发 HEAD 探测，滚入视口与临近预热区后自动加载完整显示。`.repeat(3);
   longTurns.push({
-    prompt: `R343_TURN_${num} 请生成第 ${num} 轮图表`,
+    prompt: i === 1
+      ? `R343_S24_LONG_32 R343_TURN_${num} 请生成第 ${num} 轮图表`
+      : `R343_TURN_${num} 请生成第 ${num} 轮图表`,
     steps: [
       {
         role: 'assistant',

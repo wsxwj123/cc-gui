@@ -3,6 +3,7 @@
 import {
   expect,
   openSession,
+  rightPanel,
   switchSession,
   test,
   waitImgDecoded,
@@ -75,6 +76,17 @@ test('T08 [B08] 只读检查/删除复合命令、失败/中断工具与输入�
 });
 
 test('T09 [B09] 跨来源精确去重（正文与工具同路径只显 1 次）与同工具内存/落盘合并去重', async ({ page }) => {
+  const okGetUrls = [];
+  page.on('response', (res) => {
+    if (res.request().method() === 'GET' && res.status() === 200 && res.url().includes('/api/files/inline-media')) {
+      try {
+        okGetUrls.push(decodeURIComponent(res.url()));
+      } catch {
+        okGetUrls.push(res.url());
+      }
+    }
+  });
+
   await openSession(page, 'R343_S09_DEDUP');
 
   // 1) 正文 1 张（plot.png）+ 画廊 2 张（gen.png 合并保留落盘版 + gen-missing.png 保留内存回退版）= 整条消息精准共 3 张图
@@ -90,16 +102,69 @@ test('T09 [B09] 跨来源精确去重（正文与工具同路径只显 1 次）�
   const galleryCards = gallery.locator('[data-testid="inline-media-image"]');
   await expect(galleryCards, '画廊不得重复展示正文已内联的 plot.png，且 gen.png 合并后画廊应恰好 2 张').toHaveCount(2);
 
-  const gallerySrcs = await galleryCards.locator('img').evaluateAll((els) => els.map((e) => decodeURIComponent(e.getAttribute('src') || '')));
-  expect(gallerySrcs.some((s) => s.includes('plot.png')), '画廊严禁重复出现 plot.png').toBe(false);
-  expect(gallerySrcs.some((s) => s.includes('gen.png')), '落盘存在的 gen.png 须优先以落盘文件形式展示').toBe(true);
-  expect(gallerySrcs.some((s) => s.startsWith('data:image/')), '落盘缺失的 gen-missing.png 须自动保留内存图像块展示').toBe(true);
+  // 网络层核实：落盘存在的 plot.png 与 gen.png 均经 /api/files/inline-media 成功加载
+  expect(okGetUrls.some((u) => u.includes('plot.png')), '正文内联的 plot.png 须经 /api/files/inline-media 成功加载').toBe(true);
+  expect(okGetUrls.some((u) => u.includes('gen.png')), '落盘存在的 gen.png 须优先以落盘文件经 /api/files/inline-media 加载').toBe(true);
+
+  // 提取画廊 2 张卡片的对外可见语义（兼容 blob: 与直连 /api/files/inline-media，不强绑 img.src 含文件名）
+  const cardInfos = await galleryCards.evaluateAll((cards) => cards.map((card, index) => {
+    const img = card.querySelector('img');
+    const rawSrc = img?.getAttribute('src') || '';
+    let decodedSrc = rawSrc;
+    try { decodedSrc = decodeURIComponent(rawSrc); } catch { /* ignore */ }
+    const openBtn = card.querySelector('[data-testid="inline-media-open-file"]');
+    const semantic = [
+      decodedSrc,
+      img?.getAttribute('alt') || '',
+      img?.getAttribute('title') || '',
+      img?.getAttribute('aria-label') || '',
+      card.getAttribute('title') || '',
+      card.getAttribute('aria-label') || '',
+      card.textContent || '',
+      openBtn?.getAttribute('title') || '',
+      openBtn?.getAttribute('aria-label') || '',
+    ].join(' ');
+    return {
+      index,
+      src: decodedSrc,
+      semantic,
+      hasOpenFileBtn: Boolean(openBtn),
+    };
+  }));
+
+  expect(cardInfos.some((c) => c.semantic.includes('plot.png')), '画廊严禁重复出现 plot.png').toBe(false);
 
   // 3) 画廊中仅落盘存在的 gen.png 提供「在右侧文件面板打开」按钮，纯内存回退条目不显示该按钮
   await expect(
     gallery.locator('[data-testid="inline-media-open-file"]'),
     '画廊仅可定位落盘的 gen.png 显示打开文件按钮（精准 1 个）',
   ).toHaveCount(1);
+
+  const diskCards = cardInfos.filter((c) => c.hasOpenFileBtn);
+  const memCards = cardInfos.filter((c) => !c.hasOpenFileBtn);
+  expect(diskCards, '画廊应恰好有 1 张带打开文件按钮的落盘图片卡片（gen.png）').toHaveLength(1);
+  expect(memCards, '画廊应恰好有 1 张无打开文件按钮的内存回退图片卡片（gen-missing）').toHaveLength(1);
+
+  const [diskCard] = diskCards;
+  const [memCard] = memCards;
+  expect(diskCard.src.startsWith('data:image/'), '落盘存在的 gen.png 卡片不得退回 data:image/ 内存块').toBe(false);
+  expect(
+    diskCard.src.startsWith('blob:') || diskCard.src.includes('/api/files/inline-media'),
+    `落盘存在的 gen.png 卡片 src 应为 blob: 或 /api/files/inline-media（实测 ${diskCard.src.slice(0, 64)}）`,
+  ).toBe(true);
+  expect(memCard.src.startsWith('data:image/'), '落盘缺失的 gen-missing.png 须自动保留 data:image/ 内存图像块展示').toBe(true);
+
+  // 进一步识别落盘卡片确为 gen.png：若卡片可见文本/属性未直接写出文件名，则经公开「打开文件」按钮核验右侧面板定位结果
+  if (!diskCard.semantic.includes('gen.png')) {
+    const targetCard = galleryCards.nth(diskCard.index);
+    await targetCard.hover();
+    const openBtn = targetCard.locator('[data-testid="inline-media-open-file"]').first();
+    await expect(openBtn).toBeVisible({ timeout: 8_000 });
+    await openBtn.click();
+    const panel = rightPanel(page);
+    await expect(panel, '点击画廊落盘卡片打开按钮须在右侧文件面板定位 gen.png').toBeVisible({ timeout: 10_000 });
+    await expect(panel, '画廊落盘卡片对应的落盘文件必须为 gen.png 而非 plot.png').toContainText('gen.png', { timeout: 10_000 });
+  }
 });
 
 test('T10 [B10] 14 张图自适应多图网格、6 项默认折叠 / 12 项上限与遇 429 自动退避重试零丢图', async ({ page }) => {

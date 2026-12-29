@@ -21,6 +21,130 @@ async function openFileFromCard(cardLocator) {
   await btn.click();
 }
 
+/**
+ * 按对外可见语义定位特定内联图片（兼容 blob: 与直连 URL，不强绑 img[src] 含文件名）。
+ */
+function inlineImageBySemantic(scope, { filename, alt } = {}) {
+  const parts = [];
+  if (filename) {
+    const esc = filename.replace(/["\\]/g, '\\$&');
+    parts.push(
+      scope.locator(
+        `[data-testid="inline-media-image"] img[src*="${esc}"], `
+        + `[data-testid="inline-media-image"] img[alt*="${esc}"], `
+        + `[data-testid="inline-media-image"] img[title*="${esc}"], `
+        + `[data-testid="inline-media-image"] img[aria-label*="${esc}"], `
+        + `[data-testid="inline-media-image"][title*="${esc}"] img, `
+        + `[data-testid="inline-media-image"][aria-label*="${esc}"] img`,
+      ),
+      scope.locator('[data-testid="inline-media-image"]').filter({ hasText: filename }).locator('img'),
+      scope.locator('[data-testid="inline-media-image"]').filter({
+        has: scope.locator(
+          `[data-testid="inline-media-open-file"][title*="${esc}"], [data-testid="inline-media-open-file"][aria-label*="${esc}"]`,
+        ),
+      }).locator('img'),
+    );
+  }
+  if (alt) {
+    const escAlt = alt.replace(/["\\]/g, '\\$&');
+    parts.push(
+      scope.locator(`[data-testid="inline-media-image"] img[alt="${escAlt}"], [data-testid="inline-media-image"] img[alt*="${escAlt}"]`),
+    );
+  }
+  return parts.reduce((acc, loc) => (acc ? acc.or(loc) : loc), null);
+}
+
+/**
+ * 在长会话中结合轮次标记上下文与卡片语义，定位指定轮次的内联图片并检查可见与解码状态。
+ */
+async function probeTurnImageState(markerLocator, turnNum) {
+  const filename = `turn-${turnNum}.png`;
+  const markerText = `R343_LONG_MARKER_${turnNum}`;
+  return markerLocator.evaluate((markerEl, { fname, mText, tNum }) => {
+    const isVisibleEl = (el) => {
+      if (!el || !el.isConnected) return false;
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+    const readImgState = (img, via) => {
+      if (!img.complete || img.naturalWidth === 0) {
+        try { img.scrollIntoView({ block: 'nearest' }); } catch { /* ignore */ }
+      }
+      return {
+        found: true,
+        via,
+        visible: isVisibleEl(img),
+        decoded: Boolean(img.complete && img.naturalWidth > 0),
+        naturalWidth: img.naturalWidth || 0,
+      };
+    };
+    const cardMatchesFile = (card) => {
+      const img = card.querySelector('img');
+      if (!img) return false;
+      let src = img.getAttribute('src') || '';
+      try { src = decodeURIComponent(src); } catch { /* ignore */ }
+      const openBtn = card.querySelector('[data-testid="inline-media-open-file"]');
+      const bag = [
+        src,
+        img.getAttribute('alt') || '',
+        img.getAttribute('title') || '',
+        img.getAttribute('aria-label') || '',
+        card.getAttribute('title') || '',
+        card.getAttribute('aria-label') || '',
+        card.textContent || '',
+        openBtn?.getAttribute('title') || '',
+        openBtn?.getAttribute('aria-label') || '',
+      ].join(' ');
+      return bag.includes(fname);
+    };
+
+    // 1) 优先按卡片/图片对外可见语义匹配 turn-XX.png
+    for (const card of document.querySelectorAll('[data-testid="inline-media-image"]')) {
+      if (cardMatchesFile(card)) {
+        const img = card.querySelector('img');
+        if (img) return readImgState(img, 'semantic');
+      }
+    }
+
+    // 2) 回退：从当前轮次 marker 向上查找仅含当前轮次标记（不跨轮）的消息容器内图片
+    const hasOtherTurnMarker = (el) => {
+      const matches = (el.textContent || '').match(/R343_LONG_MARKER_\d{2}/g);
+      return Boolean(matches && matches.some((m) => m !== mText));
+    };
+
+    let cur = markerEl;
+    let turnContainer = null;
+    while (cur && cur !== document.body) {
+      if (hasOtherTurnMarker(cur)) break;
+      const img = cur.querySelector('[data-testid="inline-media-image"] img');
+      if (img) return readImgState(img, 'turn-container');
+      turnContainer = cur;
+      cur = cur.parentElement;
+    }
+
+    // 3) 兼容工具画廊与正文分处相邻兄弟消息项的情况（遇相邻轮次即停止，绝不跨轮误匹配）
+    if (turnContainer) {
+      for (const dir of ['nextElementSibling', 'previousElementSibling']) {
+        let sib = turnContainer[dir];
+        for (let step = 0; step < 3 && sib; step += 1) {
+          const txt = sib.textContent || '';
+          const markers = txt.match(/R343_LONG_MARKER_\d{2}/g);
+          if (markers && markers.some((m) => m !== mText)) break;
+          const turns = txt.match(/R343_TURN_\d{2}/g);
+          if (turns && turns.some((t) => t !== `R343_TURN_${tNum}`)) break;
+          const img = sib.querySelector('[data-testid="inline-media-image"] img');
+          if (img) return readImgState(img, `sibling-${dir}`);
+          sib = sib[dir];
+        }
+      }
+    }
+
+    return { found: false, via: 'none', visible: false, decoded: false, naturalWidth: 0 };
+  }, { fname: filename, mText: markerText, tNum: turnNum });
+}
+
 test('T12 [B12] 全屏灯箱多图切换（按钮与方向键）、缩放（放大/缩小/重置/双击）、真实下载与 Esc 隔离关闭', async ({ page }) => {
   await openSession(page, 'R343_S12_LIGHTBOX');
 
@@ -269,13 +393,16 @@ test('T16 [B16] 右侧文件面板锁定他项目时点击内联媒体打开按�
 test('T24 [B24] 32 轮长会话屏外零探测、滚入即触发无死锁，以及流式输出与定稿无闪烁、无重复探测', async ({ page }) => {
   // ---- 第一部分：32 轮长会话懒探测 ----
   const probedTurns = new Set();
+  const okGetTurns = new Set();
   const streamHeadHits = [];
+  const streamGetOkHits = [];
   const brokenFragmentHits = [];
 
   page.on('request', (req) => {
     const url = req.url();
     if (!url.includes('/api/files/inline-media')) return;
-    const decoded = decodeURIComponent(url);
+    let decoded = url;
+    try { decoded = decodeURIComponent(url); } catch { /* ignore */ }
     const tm = decoded.match(/turn-(\d{2})\.png/);
     if (tm) probedTurns.add(tm[1]);
     if (decoded.includes('stream-gen.png') && req.method() === 'HEAD') {
@@ -284,6 +411,16 @@ test('T24 [B24] 32 轮长会话屏外零探测、滚入即触发无死锁，以�
     if (decoded.endsWith('/out/stream') || decoded.includes('/out/stream&')) {
       brokenFragmentHits.push(decoded);
     }
+  });
+  page.on('response', (res) => {
+    const url = res.url();
+    if (!url.includes('/api/files/inline-media')) return;
+    if (res.request().method() !== 'GET' || res.status() !== 200) return;
+    let decoded = url;
+    try { decoded = decodeURIComponent(url); } catch { /* ignore */ }
+    const tm = decoded.match(/turn-(\d{2})\.png/);
+    if (tm) okGetTurns.add(tm[1]);
+    if (decoded.includes('stream-gen.png')) streamGetOkHits.push(Date.now());
   });
 
   await openSession(page, 'R343_S24_LONG_32');
@@ -310,13 +447,23 @@ test('T24 [B24] 32 轮长会话屏外零探测、滚入即触发无死锁，以�
       () => probedTurns.has(turnNum),
       { timeout: 10_000, message: `滚动至${label}后 turn-${turnNum}.png 必须自动触发探测` },
     ).toBe(true);
-    const turnImg = page.locator(`[data-testid="inline-media-image"] img[src*="turn-${turnNum}.png"]`).first();
-    await waitImgDecoded(turnImg, `T24 ${label} turn-${turnNum}.png`);
+    await expect.poll(
+      () => okGetTurns.has(turnNum),
+      { timeout: 12_000, message: `滚动至${label}后 turn-${turnNum}.png 须经 /api/files/inline-media GET 200 加载` },
+    ).toBe(true);
+    await expect.poll(
+      async () => {
+        const st = await probeTurnImageState(marker, turnNum);
+        return st.found && st.visible && st.decoded;
+      },
+      { timeout: 12_000, message: `T24 ${label} turn-${turnNum}.png 须在对应轮次可见且成功解码（naturalWidth > 0）` },
+    ).toBe(true);
   }
 
   // ---- 第二部分：流式对话防闪烁与无重复探测 ----
   await switchSession(page, 'R343_S24_STREAM');
   streamHeadHits.length = 0;
+  streamGetOkHits.length = 0;
   brokenFragmentHits.length = 0;
 
   const box = chatTextarea(page);
@@ -325,7 +472,19 @@ test('T24 [B24] 32 轮长会话屏外零探测、滚入即触发无死锁，以�
 
   // 等待离线 fake-claude 流式完成定稿
   await expect(page.locator('main'), '流式回复应正常完成定稿').toContainText('R343_STREAM_FINAL_DONE', { timeout: 25_000 });
-  const streamImg = page.locator('[data-testid="inline-media-image"] img[src*="stream-gen.png"]').first();
+  await expect.poll(
+    () => streamGetOkHits.length,
+    { timeout: 12_000, message: 'stream-gen.png 须经 /api/files/inline-media GET 200 成功加载' },
+  ).toBeGreaterThanOrEqual(1);
+
+  const streamCards = page.locator('[data-testid="inline-media-image"]');
+  await expect.poll(
+    () => streamCards.count(),
+    { timeout: 12_000, message: '流式定稿后须渲染内联图片卡片 stream-gen.png' },
+  ).toBeGreaterThanOrEqual(1);
+  const streamImg = inlineImageBySemantic(page, { filename: 'stream-gen.png', alt: '流式生成结果' })
+    .or(streamCards.locator('img'))
+    .first();
   await waitImgDecoded(streamImg, 'T24 流式定稿图片 stream-gen.png');
 
   // 流式期间未闭合的末行碎片不得提前发出无效探测请求
@@ -338,6 +497,15 @@ test('T24 [B24] 32 轮长会话屏外零探测、滚入即触发无死锁，以�
 });
 
 test('T25 [B25] 正文普通本地代码链接（#L10）与内联图片并存互不干扰', async ({ page }) => {
+  let uiPngGetOk = false;
+  page.on('response', (res) => {
+    if (res.request().method() === 'GET' && res.status() === 200 && res.url().includes('/api/files/inline-media')) {
+      let decoded = res.url();
+      try { decoded = decodeURIComponent(decoded); } catch { /* ignore */ }
+      if (decoded.includes('ui.png')) uiPngGetOk = true;
+    }
+  });
+
   await openSession(page, 'R343_S25_COEXIST');
 
   // 1) 普通本地代码链接 [app.js](src/app.js#L10) 点击打开右侧面板并定位第 10 行
@@ -351,8 +519,16 @@ test('T25 [B25] 正文普通本地代码链接（#L10）与内联图片并存互
   await expect(line10, '须定位到 app.js 第 10 行').toBeVisible({ timeout: 10_000 });
   await expect(line10).toContainText('R343_LINE_10_TARGET');
 
-  // 2) 同条消息中的内联图片 ![效果图](./out/ui.png) 正常展示，点击打开全屏灯箱
-  const inlineImg = page.locator('[data-testid="inline-media-image"] img[src*="ui.png"]').first();
+  // 2) 同条消息中的内联图片 ![效果图](./out/ui.png) 正常展示，点击打开全屏灯箱（兼容 blob: 与直连 URL）
+  await expect.poll(
+    () => uiPngGetOk,
+    { timeout: 12_000, message: 'T25 同条消息中的 ui.png 须经 /api/files/inline-media GET 200 加载' },
+  ).toBe(true);
+  const inlineCards = page.locator('[data-testid="inline-media-image"]');
+  await expect(inlineCards, 'T25 同条消息应精准渲染 1 张内联图片 ui.png').toHaveCount(1, { timeout: 12_000 });
+  const inlineImg = inlineImageBySemantic(page, { filename: 'ui.png', alt: '效果图' })
+    .or(inlineCards.first().locator('img'))
+    .first();
   await waitImgDecoded(inlineImg, 'T25 同条消息内联图片 ui.png');
   await inlineImg.click();
 
