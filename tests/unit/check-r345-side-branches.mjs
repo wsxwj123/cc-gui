@@ -1980,3 +1980,109 @@ test('R7回归：parseSummaryStdout 拦截截断/损坏 JSON 且 summarize 子�
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('R8回归：session-sync clear/kind 互斥 400 零污染 + NDJSON 数组错误帧拦截 + updateSideBranch 叠加屏障投影', async () => {
+  // 1) 多行 NDJSON 含数组错误帧一律返 ''
+  const ndjsonArrayErr = [
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '前序内容' }] } }),
+    JSON.stringify([{ type: 'error', is_error: true }]),
+  ].join('\n');
+  assert.equal(parseSummaryStdout(ndjsonArrayErr), '');
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r8-'));
+  const prevHome = process.env.HOME;
+  process.env.HOME = tmpHome;
+  _resetSideBranchesCacheForTest();
+  try {
+    const guiDir = path.join(tmpHome, '.claude-gui');
+    fs.mkdirSync(guiDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(guiDir, 'prefs.json'), JSON.stringify({ xsEnabled: false }), { mode: 0o600 });
+
+    const sidPerm = randomUUID();
+    const sidModel = randomUUID();
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const chatUrl = pathToFileURL(path.join(repoRoot, 'server/routes/chat.js')).href;
+    const prefsUrl = pathToFileURL(path.join(repoRoot, 'server/routes/prefs.js')).href;
+    const sbUrl = pathToFileURL(path.join(repoRoot, 'server/services/side-branches.js')).href;
+
+    const script = `
+      import http from 'node:http';
+      import express from 'express';
+      import { getConfirmedSessionMode } from ${JSON.stringify(chatUrl)};
+      import prefsRouter from ${JSON.stringify(prefsUrl)};
+      import { getResidentAuthoritativeMode } from ${JSON.stringify(sbUrl)};
+
+      const app = express();
+      app.use(express.json());
+      app.use('/api', prefsRouter);
+      const server = http.createServer(app);
+      await new Promise((r) => server.listen(0, '127.0.0.1', r));
+      const { port } = server.address();
+
+      const put = (body) => new Promise((resolve, reject) => {
+        const data = JSON.stringify(body);
+        const req = http.request({
+          hostname: '127.0.0.1', port, method: 'PUT', path: '/api/prefs/session-sync',
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data), Host: '127.0.0.1:' + port },
+        }, (res) => {
+          let buf = '';
+          res.on('data', (c) => { buf += c; });
+          res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(buf) }));
+        });
+        req.on('error', reject);
+        req.write(data);
+        req.end();
+      });
+
+      const r1 = await put({ clear: 'permissionModes', kind: 'permissionMode', sessionId: ${JSON.stringify(sidPerm)}, value: 'bypassPermissions' });
+      const r2 = await put({ clear: 'modelPins', kind: 'permissionMode', sessionId: ${JSON.stringify(sidModel)}, value: 'bypassPermissions' });
+      await new Promise((r) => server.close(r));
+      console.log(JSON.stringify({
+        s1: r1.status,
+        s2: r2.status,
+        c1: getConfirmedSessionMode(${JSON.stringify(sidPerm)}),
+        res1: getResidentAuthoritativeMode(${JSON.stringify(sidPerm)}),
+        c2: getConfirmedSessionMode(${JSON.stringify(sidModel)}),
+        res2: getResidentAuthoritativeMode(${JSON.stringify(sidModel)}),
+      }));
+    `;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      env: { ...process.env, HOME: tmpHome },
+      encoding: 'utf8',
+    }).trim().split('\n').pop();
+    const res = JSON.parse(out);
+    assert.equal(res.s1, 400);
+    assert.equal(res.s2, 400);
+    assert.equal(res.c1, null);
+    assert.equal(res.res1, null);
+    assert.equal(res.c2, null);
+    assert.equal(res.res2, null);
+
+    // 2) updateSideBranch 返回叠加实时屏障后的投影
+    const parentId = randomUUID();
+    const branchId = randomUUID();
+    await registerSideBranch({
+      sessionId: branchId,
+      parentSessionId: parentId,
+      forkedFromSessionId: parentId,
+      projectHash: 'p-r8',
+      parentPermissionMode: 'bypassPermissions',
+      maxPermissionClass: 'permissive',
+      notifyParent: false,
+      noTools: false,
+    });
+    const tightenPromise = onSideBranchModeChange({ sessionId: parentId, mode: 'default' });
+    const pendingTok = Symbol('r8-notify');
+    const pendingStatus = { state: 'card', reason: 'class-mismatch', messageId: randomUUID(), at: new Date().toISOString() };
+    setPendingNotifyStatus(branchId, pendingStatus, pendingTok);
+    const updatedProj = await updateSideBranch(branchId, { notifyParent: true });
+    assert.equal(updatedProj.maxPermissionClass, 'guarded');
+    assert.deepEqual(updatedProj.lastNotifyStatus, pendingStatus);
+    clearPendingNotifyStatus(branchId, pendingTok);
+    await tightenPromise;
+  } finally {
+    process.env.HOME = prevHome;
+    _resetSideBranchesCacheForTest();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

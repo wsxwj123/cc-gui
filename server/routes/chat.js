@@ -5453,8 +5453,8 @@ async function handleChatPostInner(req, res, contCtx) {
         'disable-slash-commands': null,
       };
       delete options.allowedTools;
-    } catch (err) {
-      emptyMcpError = err;
+    } catch {
+      emptyMcpError = new Error('支线零工具配置文件初始化失败');
     }
   } else {
     applySessionOptions(slot, options); // r151c:按会话挂工具(没挂接 = 跳过)
@@ -5546,6 +5546,7 @@ async function handleChatPostInner(req, res, contCtx) {
     // r217:进程没起来 = 首条消息没交给命令行,撤销账本记录、注销撤回函数
     if (messageUuid) abortHandoff(messageUuid);
     unregisterSlot(procId);
+    try { slot.nulWatcher?.close(); } catch {}
     if (slot.startupTimer) { clearTimeout(slot.startupTimer); slot.startupTimer = null; } // R13:泵没起,超时表也不留
     dropTurnRecord(turnRecord); // R13:进程没起来 = 该 turn 从未送达,撤记录让同 id 重试能重新开始
     if (acwTmpFile) { try { unlinkSync(acwTmpFile); } catch {} } // 泵未启动,finally 不会跑,就地清理(判官建议)

@@ -382,7 +382,7 @@ export function parseSummaryStdout(stdout) {
       const obj = JSON.parse(line);
       if (obj && typeof obj === 'object') {
         sawJsonFrame = true;
-        if (isSummaryErrorFrame(obj)) return '';
+        if (Array.isArray(obj) ? obj.some(isSummaryErrorFrame) : isSummaryErrorFrame(obj)) return '';
         if (obj.type === 'result' && typeof obj.result === 'string' && obj.result.trim()) {
           lastValidText = obj.result.trim();
         } else if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
@@ -1073,6 +1073,7 @@ router.post('/side-branches/:sessionId/summarize', async (req, res) => {
         if (stdout.length + chunk.length > 512 * 1024) {
           stdoutOverflow = true;
           stdout = '';
+          killProc();
           return;
         }
         stdout += chunk;

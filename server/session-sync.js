@@ -22,6 +22,7 @@ export const VALID_DEFAULT_PERMISSION_MODES = [
 const VALID_DEFAULT_PERMISSION_MODE_SET = new Set(VALID_DEFAULT_PERMISSION_MODES);
 const MAP_KEYS = Object.values(SYNC_KINDS);
 const MIXED_DEFAULT_PERM_FIELDS = ['kind', 'sessionId', 'value', 'clear'];
+const MIXED_CLEAR_FIELDS = ['kind', 'sessionId', 'value'];
 
 // 归一化:任何来源的 sessionSync 对象 → 恒有三张 map + 合法 defaultPermissionMode。
 export function normalizeSessionSync(raw) {
@@ -74,6 +75,16 @@ export function applySessionSyncPut(cur, body) {
   }
   const { kind, sessionId, value, clear } = rawBody;
   if (clear != null) {
+    const hasMixedClear = MIXED_CLEAR_FIELDS.some(
+      (f) => Object.prototype.hasOwnProperty.call(rawBody, f) && rawBody[f] !== undefined,
+    );
+    if (hasMixedClear) {
+      return {
+        maps,
+        changed: false,
+        error: 'clear 不能与 kind/sessionId/value 同时提交',
+      };
+    }
     if (!MAP_KEYS.includes(clear)) return { maps, changed: false, error: `clear 必须是 ${MAP_KEYS.join('/')}` };
     const changed = Object.keys(maps[clear]).length > 0;
     maps[clear] = {};

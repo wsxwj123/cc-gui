@@ -895,8 +895,9 @@ router.get('/prefs/session-sync', async (_req, res) => {
 // 幂等:同 body 重放结果一致;无变化时不写盘不广播。
 router.put('/prefs/session-sync', async (req, res) => {
   try {
-    // r345 R7: 若写入合法支线会话的 permissionMode，写盘前先校验支线权限上限（非支线普通会话零变化）
-    const isPermPut = req.body?.kind === 'permissionMode'
+    // r345 R7/R8: 仅 clear 未传时才判定单键 permissionMode 写入/清除（互斥校验由 applySessionSyncPut 统一兜底返 400）
+    const isPermPut = req.body?.clear == null
+      && req.body?.kind === 'permissionMode'
       && typeof req.body.sessionId === 'string'
       && SESSION_UUID_RE.test(req.body.sessionId);
     const isPermSet = isPermPut && typeof req.body.value === 'string' && req.body.value !== '';
@@ -931,14 +932,8 @@ router.put('/prefs/session-sync', async (req, res) => {
     });
     if (out.error) return res.status(400).json({ error: out.error });
     if (out.changed) broadcast({ type: 'session-sync', ...out.maps });
-    // r345 R6/R7: 同步更新常驻权威档位并联动收紧既有子支线（含单条删除与整表清空回退 default）
-    if (isPermSet && permissionClass(req.body.value)) {
-      recordConfirmedSessionMode(req.body.sessionId, req.body.value);
-      await onSideBranchModeChange({ sessionId: req.body.sessionId, mode: req.body.value });
-    } else if (isPermClearOne) {
-      recordConfirmedSessionMode(req.body.sessionId, 'default');
-      await onSideBranchModeChange({ sessionId: req.body.sessionId, mode: 'default' });
-    } else if (req.body?.clear === 'permissionModes') {
+    // r345 R6/R7/R8: clear 整表清空优先处理；同步更新常驻权威档位并联动收紧既有子支线
+    if (req.body?.clear === 'permissionModes') {
       const affected = new Set();
       for (const id of out.clearedIds || []) {
         if (typeof id === 'string' && SESSION_UUID_RE.test(id)) affected.add(id.toLowerCase());
@@ -955,6 +950,12 @@ router.put('/prefs/session-sync', async (req, res) => {
         recordConfirmedSessionMode(sid, 'default');
         await onSideBranchModeChange({ sessionId: sid, mode: 'default' });
       }
+    } else if (isPermSet && permissionClass(req.body.value)) {
+      recordConfirmedSessionMode(req.body.sessionId, req.body.value);
+      await onSideBranchModeChange({ sessionId: req.body.sessionId, mode: req.body.value });
+    } else if (isPermClearOne) {
+      recordConfirmedSessionMode(req.body.sessionId, 'default');
+      await onSideBranchModeChange({ sessionId: req.body.sessionId, mode: 'default' });
     }
     res.json({ ok: true, ...out.maps });
   } catch (e) {

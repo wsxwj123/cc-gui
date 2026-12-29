@@ -847,7 +847,7 @@ export async function updateSideBranch(sessionId, mutatorOrPatch, { broadcastDel
   }, homeKey);
 
   if (!updated) return null;
-  const pub = publicBranchMeta(updated.rec);
+  const pub = publicBranchMeta(applyBarrierToRecord(updated.rec, homeKey));
   if (!updated.unchanged && broadcastDelta) {
     broadcast({ type: 'side-branches:delta', op: 'upsert', branch: pub });
   }
