@@ -612,12 +612,16 @@ router.put('/prefs/subagent-spawn-approval', async (req, res) => {
   }
   const { enabled } = body;
   try {
-    await updatePrefs((prefs) => { prefs.subagentSpawnApproval = enabled; });
+    await withPrefsQueue(async () => {
+      const prefs = await loadPrefsForWrite();
+      prefs.subagentSpawnApproval = enabled;
+      await savePrefs(prefs);
+      subagentApprovalLastGood = enabled;
+      subagentApprovalCache = null;
+    });
   } catch {
     return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '保存失败，请重试' });
   }
-  subagentApprovalLastGood = enabled;
-  subagentApprovalCache = null;
   for (const hook of [...subagentApprovalChangedHooks]) {
     try { hook(enabled); } catch {}
   }

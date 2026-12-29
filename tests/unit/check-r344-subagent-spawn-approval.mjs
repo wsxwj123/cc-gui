@@ -64,7 +64,7 @@ await check('perm-shared: normalizeSubagentModelChoice 封闭四档枚举与非�
   }
 });
 
-await check('perm-shared: matchesSubagentAskRule 覆盖粗/细粒度、冒号通配、前缀通配与首尾空白', () => {
+await check('perm-shared: matchesSubagentAskRule 覆盖粗/细粒度、冒号/空格通配、任意位置无回溯 glob 与超长代理名', () => {
   const { matchesSubagentAskRule } = permShared;
   assert.equal(matchesSubagentAskRule(['Agent'], 'Agent', 'Explore'), true);
   assert.equal(matchesSubagentAskRule(['  Task  '], 'Agent', 'general-purpose'), true);
@@ -74,7 +74,19 @@ await check('perm-shared: matchesSubagentAskRule 覆盖粗/细粒度、冒号通
   assert.equal(matchesSubagentAskRule(['Agent(:*)'], 'Agent', 'Explore'), true);
   assert.equal(matchesSubagentAskRule(['Agent(Explore)'], 'Agent', 'explore'), true);
   assert.equal(matchesSubagentAskRule(['Agent(Explore:*)'], 'Agent', 'Explore'), true);
+  assert.equal(matchesSubagentAskRule(['Agent(my-plugin:*)'], 'Agent', 'my-plugin:reviewer'), true);
+  assert.equal(matchesSubagentAskRule(['Agent(my-plugin:*)'], 'Agent', 'my-plugin'), true);
+  assert.equal(matchesSubagentAskRule(['Agent(my-plugin:*)'], 'Agent', 'my-plugin-other'), false);
+  assert.equal(matchesSubagentAskRule(['Agent(Explore *)'], 'Agent', 'Explore'), true);
+  assert.equal(matchesSubagentAskRule(['Agent(Explore *)'], 'Agent', 'Explore fast'), true);
+  assert.equal(matchesSubagentAskRule(['Agent(Explore *)'], 'Agent', 'Explorer'), false);
+  assert.equal(matchesSubagentAskRule(['Agent(*Explore*)'], 'Agent', 'deep-Explore-v2'), true);
+  assert.equal(matchesSubagentAskRule(['Agent(code-*-review)'], 'Agent', 'code-security-review'), true);
+  assert.equal(matchesSubagentAskRule(['Agent(code-*-review)'], 'Agent', 'code-review'), false);
   assert.equal(matchesSubagentAskRule(['Agent(Exp*)'], 'Agent', 'Explore'), true);
+  const longName = `${'a'.repeat(110)}-target-suffix`;
+  assert.equal(matchesSubagentAskRule([`Agent(${longName})`], 'Agent', longName), true);
+  assert.equal(matchesSubagentAskRule(['Agent(*-target-suffix)'], 'Agent', longName), true);
   assert.equal(matchesSubagentAskRule(['Agent(Explore)'], 'Agent', 'general-purpose'), false);
   assert.equal(matchesSubagentAskRule(['Agent(Explore:*)'], 'Agent', 'general-purpose'), false);
   assert.equal(matchesSubagentAskRule(['Bash(rm *)'], 'Agent', 'Explore'), false);
@@ -252,6 +264,20 @@ await check('chat: 三层 permissions.ask（含 CLAUDE_CONFIG_DIR 与损坏 Fail
       // 非数组 permissions.ask → Fail-Closed 返回 true
       fs.writeFileSync(path.join(ws, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { ask: 'Agent' } }));
       assert.equal(hasExplicitSubagentAskRuleSync(ws, 'Agent', 'general-purpose'), true);
+
+      // permissions.ask 含非字符串元素 → Fail-Closed 返回 true
+      fs.writeFileSync(path.join(ws, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { ask: [123] } }));
+      assert.equal(hasExplicitSubagentAskRuleSync(ws, 'Agent', 'general-purpose'), true);
+
+      // 恢复空规则后校验非绝对 cwd → Fail-Closed 返回 true
+      fs.writeFileSync(path.join(ws, '.claude', 'settings.local.json'), JSON.stringify({ permissions: { ask: [] } }));
+      assert.equal(hasExplicitSubagentAskRuleSync('relative/project/dir', 'Agent', 'general-purpose'), true);
+
+      // 相对 CLAUDE_CONFIG_DIR → Fail-Closed 返回 true
+      process.env.CLAUDE_CONFIG_DIR = 'relative-claude-dir';
+      assert.equal(hasExplicitSubagentAskRuleSync(ws, 'Agent', 'general-purpose'), true);
+      process.env.CLAUDE_CONFIG_DIR = customCfg;
+      assert.equal(hasExplicitSubagentAskRuleSync(ws, 'Agent', 'general-purpose'), false);
     `;
     execFileSync(process.execPath, ['--input-type=module', '-e', script], {
       env: { ...process.env, HOME: home, USERPROFILE: home },
@@ -355,6 +381,43 @@ await check('chat: subagentBypassEpoch 代数逻辑、PreToolUse 交叉 ask 规�
       const headOut = await makePreToolUseHook(headSlot)({ tool_name: 'Agent', tool_input: { subagent_type: 'general-purpose' } }, 'tu-hl', {});
       assert.equal(headOut?.continue, true);
 
+      // internalGuard：主线程（无 agent_id/agentID）走白名单不弹卡，被唤醒子代理（带 agent_id/agentID）嵌套派生仍受 r344 门控与 dontAsk 约束
+      const internalGuard = { kind: 'subagent-followup', allowedTool: 'Agent', expectedResume: 'agent-1', used: false };
+      const igSlotDefault = mkSlot({ sessionId: 'sid-ig-1', guiMode: 'default', internalGuard });
+      const igSubHookOut = await makePreToolUseHook(igSlotDefault)(
+        { tool_name: 'Agent', agent_id: 'awakened-agent-1', tool_input: { subagent_type: 'Explore' } },
+        'tu-ig-sub-1',
+        {},
+      );
+      assert.equal(igSubHookOut?.hookSpecificOutput?.permissionDecision, 'ask', '被唤醒子代理嵌套派发须触发 r344 ask');
+
+      const igSlotDont = mkSlot({ sessionId: 'sid-ig-2', guiMode: 'dontAsk', effectiveMode: 'dontAsk', internalGuard });
+      const igSubDontHook = await makePreToolUseHook(igSlotDont)(
+        { tool_name: 'Agent', agent_id: 'awakened-agent-2', tool_input: { subagent_type: 'Explore' } },
+        'tu-ig-sub-2',
+        {},
+      );
+      assert.equal(igSubDontHook?.hookSpecificOutput?.permissionDecision, 'deny', '被唤醒子代理在 dontAsk 下须直接拒绝');
+
+      const igSubDontCut = await makeCanUseTool(igSlotDont)(
+        'Agent',
+        { subagent_type: 'Explore', prompt: 'nested' },
+        { agentID: 'awakened-agent-2', decisionReasonType: 'hook', toolUseID: 'tu-ig-cut-dont' },
+      );
+      assert.equal(igSubDontCut.behavior, 'deny', 'canUseTool 侧被唤醒子代理在 dontAsk 下须直接拒绝');
+
+      // 超长 subagent_type（>100 字符）匹配 permissions.ask 不被 100 字截断破坏
+      const longSubType = 'x'.repeat(110) + '-secret-suffix';
+      fs.writeFileSync(path.join(home, '.claude', 'settings.json'), JSON.stringify({
+        permissions: { ask: ['Agent(*-secret-suffix)', 'Agent(Explore)'] },
+      }));
+      const longRuleOut = await makePreToolUseHook(crossSlot)(
+        { tool_name: 'Agent', tool_input: { subagent_type: longSubType } },
+        'tu-long-rule',
+        {},
+      );
+      assert.equal(longRuleOut?.hookSpecificOutput?.permissionDecision, 'ask', '超长 subagent_type 命中后缀 ask 规则不可因 100 字截断漏判');
+
       // 3) rejudgePendingForMode：subagent_spawn 仅切 dontAsk 时 deny，其余全留卡
       const fakeCard = { kind: 'subagent_spawn', toolName: 'Agent', requireUserConfirmed: true };
       assert.equal(rejudgePendingForMode('dontAsk', fakeCard)?.decision, 'deny');
@@ -437,6 +500,28 @@ await check('chat: subagentBypassEpoch 代数逻辑、PreToolUse 交叉 ask 规�
         const outFork = await pFork;
         assert.equal(outFork.behavior, 'allow');
         assert.equal(Object.prototype.hasOwnProperty.call(outFork.updatedInput, 'model'), false, 'fork 类型必须忽略模型覆写');
+
+        // 5d) 非 byUser 系统拒绝（如 signal 中止）直接返回系统 reason，不误拼「用户拒绝…修改意见：」前缀
+        const sysCtrl = new AbortController();
+        const pSysAbort = cutNormal('Agent', { subagent_type: 'general-purpose', prompt: 'abort me' }, { decisionReasonType: 'hook', toolUseID: 'tu-sys-abort', signal: sysCtrl.signal });
+        const abortCard = (await listPending()).find((x) => x.sessionId === 'sid-cut-normal');
+        assert.ok(abortCard);
+        sysCtrl.abort();
+        const outSysAbort = await pSysAbort;
+        assert.equal(outSysAbort.behavior, 'deny');
+        assert.equal(outSysAbort.message, '请求已被发起方取消');
+        assert.equal(outSysAbort.message.includes('修改意见：'), false);
+
+        // 5e) 被唤醒子代理（slot.internalGuard + opts.agentID 非空）在 canUseTool 正常弹专属子代理卡
+        const cutIgSub = makeCanUseTool(mkSlot({ sessionId: 'sid-ig-card', guiMode: 'default', internalGuard }));
+        const pIgCard = cutIgSub('Agent', { subagent_type: 'general-purpose', description: 'nested', prompt: 'run nested' }, { agentID: 'parent-sub-99', decisionReasonType: 'hook', toolUseID: 'tu-ig-card' });
+        const igCard = (await listPending()).find((x) => x.sessionId === 'sid-ig-card');
+        assert.ok(igCard && igCard.kind === 'subagent_spawn', '被唤醒子代理嵌套调用须弹出 subagent_spawn 审批卡');
+        assert.equal(igCard.subagentMeta.nestedParentAgentId, 'parent-sub-99');
+        assert.equal((await replyCard(igCard, { decision: 'deny', userConfirmed: true, reason: '暂不嵌套' })).status, 200);
+        const outIgCard = await pIgCard;
+        assert.equal(outIgCard.behavior, 'deny');
+        assert.equal(outIgCard.message, '用户拒绝派出该子代理。修改意见：暂不嵌套');
       } finally {
         srv.close();
       }
@@ -650,6 +735,91 @@ await check('permissions & local-only-gate: 应答校验、特权字段屏蔽、
   } finally {
     srv.close();
   }
+});
+
+// ── 5. 前端 useWebSocket.js 403 TUNNEL_SCOPE_RESTRICTED 与 nonce 403 分流白盒验证 ──
+await check('useWebSocket: 403 TUNNEL_SCOPE_RESTRICTED 保留挂起卡、不重试且返 terminal:false，普通 nonce 403 照常撤卡', () => {
+  const script = `
+    import assert from 'node:assert/strict';
+    import { pathToFileURL } from 'node:url';
+    import path from 'node:path';
+
+    // 最小浏览器环境替身（供纯 ESM 导入 useWebSocket.js 与 sessionStore.js）
+    const lsMap = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+      setItem: (k, v) => { lsMap.set(k, String(v)); },
+      removeItem: (k) => { lsMap.delete(k); },
+    };
+    globalThis.window = {
+      location: { protocol: 'http:', host: '127.0.0.1:6777' },
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {},
+    };
+    globalThis.document = {
+      documentElement: { style: { setProperty() {} }, dataset: {}, classList: { toggle() {}, add() {}, remove() {} } },
+      visibilityState: 'visible',
+      hasFocus: () => true,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    const { useStore } = await import(${JSON.stringify(pathToFileURL(path.join(ROOT, 'client/src/stores/sessionStore.js')).href)});
+    const { respondPermission, respondPermissionDetailed } = await import(${JSON.stringify(pathToFileURL(path.join(ROOT, 'client/src/hooks/useWebSocket.js')).href)});
+
+    let fetchCalls = 0;
+    let nextResp = { status: 200, body: { ok: true } };
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      const cur = nextResp;
+      return {
+        ok: cur.status >= 200 && cur.status < 300,
+        status: cur.status,
+        json: async () => cur.body,
+      };
+    };
+
+    // 1) detailed 分支遇 403 TUNNEL_SCOPE_RESTRICTED：不删卡、terminal=false、透传错误
+    useStore.getState().addPendingPermission({ id: 'card-ro-1', kind: 'subagent_spawn', nonce: 'n-1' });
+    nextResp = { status: 403, body: { ok: false, code: 'TUNNEL_SCOPE_RESTRICTED', error: '只读模式禁止修改模型' } };
+    fetchCalls = 0;
+    const rDetScope = await respondPermissionDetailed('card-ro-1', { decision: 'allow', userConfirmed: true, subagentModel: 'opus', nonce: 'n-1' });
+    assert.equal(fetchCalls, 1);
+    assert.equal(rDetScope.ok, false);
+    assert.equal(rDetScope.status, 403);
+    assert.equal(rDetScope.terminal, false);
+    assert.equal(rDetScope.body?.code, 'TUNNEL_SCOPE_RESTRICTED');
+    assert.equal(rDetScope.error, '只读模式禁止修改模型');
+    assert.equal(useStore.getState().pendingPermissions.some((p) => p.id === 'card-ro-1'), true, 'TUNNEL_SCOPE_RESTRICTED 不可撤卡');
+
+    // 2) 普通分支遇 403 TUNNEL_SCOPE_RESTRICTED：不删卡且不重试，直接返回 false
+    fetchCalls = 0;
+    const rNormScope = await respondPermission('card-ro-1', { decision: 'allow', userConfirmed: true, nonce: 'n-1' });
+    assert.equal(fetchCalls, 1, '普通分支遇 TUNNEL_SCOPE_RESTRICTED 不可重试');
+    assert.equal(rNormScope, false);
+    assert.equal(useStore.getState().pendingPermissions.some((p) => p.id === 'card-ro-1'), true, '普通分支遇 TUNNEL_SCOPE_RESTRICTED 不可撤卡');
+
+    // 3) detailed 分支遇普通 nonce 403：照常撤卡且 terminal=true
+    nextResp = { status: 403, body: { error: 'nonce 无效或请求已过期' } };
+    const rDetNonce = await respondPermissionDetailed('card-ro-1', { decision: 'allow', userConfirmed: true, nonce: 'bad' });
+    assert.equal(rDetNonce.ok, false);
+    assert.equal(rDetNonce.terminal, true);
+    assert.equal(useStore.getState().pendingPermissions.some((p) => p.id === 'card-ro-1'), false, '普通 nonce 403 须撤卡');
+
+    // 4) 普通分支遇普通 nonce 403：照常撤卡且不重试
+    useStore.getState().addPendingPermission({ id: 'card-nonce-2', kind: 'subagent_spawn', nonce: 'n-2' });
+    fetchCalls = 0;
+    const rNormNonce = await respondPermission('card-nonce-2', { decision: 'allow', userConfirmed: true, nonce: 'bad' });
+    assert.equal(fetchCalls, 1);
+    assert.equal(rNormNonce, false);
+    assert.equal(useStore.getState().pendingPermissions.some((p) => p.id === 'card-nonce-2'), false, '普通分支 nonce 403 须撤卡');
+  `;
+  execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env },
+    stdio: 'pipe',
+  });
 });
 
 console.log(failed ? `\n${failed} 项失败` : '\n全部通过');

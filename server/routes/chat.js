@@ -407,8 +407,9 @@ function readActiveProviderEntry() {
 // 若用户显式设置了正数压缩窗口且模型允许注入物理窗口,则按 min(显式压缩窗, 模型真实物理窗)
 // 对齐;官方(无 BASE_URL)返回 null —— 前端本地表对官方是准的,且避免显示层与 CLI 自身口径打架。
 export function resolveUserClaudeConfigDir() {
-  const custom = typeof process.env.CLAUDE_CONFIG_DIR === 'string' ? process.env.CLAUDE_CONFIG_DIR.trim() : '';
-  return custom || pathJoin(homedir(), '.claude');
+  const resolved = resolveCliConfigDir(process.env, homedir());
+  if (resolved.unsafe) return pathJoin(homedir(), '.claude');
+  return resolved.dir;
 }
 
 function readUserSettingsJsonSync() {
@@ -416,16 +417,22 @@ function readUserSettingsJsonSync() {
 }
 
 // r344: 三层 settings 的 permissions.ask 独立容错双保险检查（不复用吞错 helper）：
-// 仅 ENOENT 跳过；任何非 ENOENT 读错、损坏 JSON 或非法 permissions/ask 结构均 Fail-Closed 返回 true。
+// 仅 ENOENT 跳过；非绝对 CLAUDE_CONFIG_DIR、非绝对 cwd、非 ENOENT 读错、损坏 JSON 或非法 permissions/ask 结构（含非字符串元素）均 Fail-Closed 返回 true。
 export function hasExplicitSubagentAskRuleSync(cwd, toolName, subagentType) {
   if (!isSubagentSpawnTool(toolName)) return false;
-  const files = [pathJoin(resolveUserClaudeConfigDir(), 'settings.json')];
-  if (typeof cwd === 'string' && cwd.trim() && isAbsolute(cwd.trim())) {
+  const cfgDir = resolveCliConfigDir(process.env, homedir());
+  if (cfgDir.unsafe) return true;
+  const files = [cfgDir.settingsFile];
+  if (cwd !== undefined && cwd !== null) {
+    if (typeof cwd !== 'string') return true;
     const cleanCwd = cwd.trim();
-    files.push(
-      pathJoin(cleanCwd, '.claude', 'settings.json'),
-      pathJoin(cleanCwd, '.claude', 'settings.local.json'),
-    );
+    if (cleanCwd) {
+      if (!isAbsolute(cleanCwd)) return true;
+      files.push(
+        pathJoin(cleanCwd, '.claude', 'settings.json'),
+        pathJoin(cleanCwd, '.claude', 'settings.local.json'),
+      );
+    }
   }
   for (const file of files) {
     let raw;
@@ -446,11 +453,13 @@ export function hasExplicitSubagentAskRuleSync(cwd, toolName, subagentType) {
       if (!parsed.permissions || typeof parsed.permissions !== 'object' || Array.isArray(parsed.permissions)) {
         return true;
       }
-      if (parsed.permissions.ask !== undefined && !Array.isArray(parsed.permissions.ask)) {
-        return true;
-      }
-      if (matchesSubagentAskRule(parsed.permissions.ask, toolName, subagentType)) {
-        return true;
+      if (parsed.permissions.ask !== undefined) {
+        if (!Array.isArray(parsed.permissions.ask) || parsed.permissions.ask.some((item) => typeof item !== 'string')) {
+          return true;
+        }
+        if (matchesSubagentAskRule(parsed.permissions.ask, toolName, subagentType)) {
+          return true;
+        }
       }
     }
   }
@@ -2669,23 +2678,24 @@ async function preToolUseDecision(slot, input, toolUseID) {
       return hookOutput('allow', '用户已批准仅本次放行此前被自动模式拦截的操作');
     }
   }
-  // r344:「派子代理前先询问我」执行前门控：仅拦截非定时自动化、非受控内部回合的原生 Agent / Task 调用；
-  // dontAsk 绝不返回 ask（直接 deny 保持只收紧不放宽）；命中显式 permissions.ask 时免询问失效；
+  // r344:「派子代理前先询问我」执行前门控：仅拦截非定时自动化、非受控内部回合主线程的原生 Agent / Task 调用；
+  // 受控内部回合（subagents/followup / workflows/resume）中被唤醒子代理（带 agent_id）嵌套派生仍受门控与 dontAsk 约束；
+  // dontAsk 绝不返回 ask（直接 deny 保持只收紧不放宽）；命中显式 permissions.ask 时免询问失效（传入未截断 subagent_type）；
   // 命中免询问且无显式 ask 规则时不提前 return，自然落入后续 thirdPartyAutoPreToolUse 与 nativeModeHookDecision。
   if (
     isSubagentSpawnTool(toolName)
     && slot.headless !== true
-    && !slot.internalGuard
+    && !(slot.internalGuard && !input?.agent_id)
     && readSubagentSpawnApprovalSync() === true
   ) {
     if (mode === 'dontAsk') {
       return hookDeny(slot, mode, toolName, toolUseID, HOOK_REASON_SUBAGENT_DONT_ASK);
     }
-    const subagentType = sanitizeSubagentDisplayText(
+    const rawSubagentType = sanitizeSubagentDisplayText(
       input?.tool_input?.subagent_type || 'general-purpose',
-      { maxChars: 100 },
+      { maxChars: 0 },
     ).text || 'general-purpose';
-    const mustAskByRule = hasExplicitSubagentAskRuleSync(slot.cwd, toolName, subagentType);
+    const mustAskByRule = hasExplicitSubagentAskRuleSync(slot.cwd, toolName, rawSubagentType);
     if (!isSubagentBypassed(slot) || mustAskByRule) {
       return hookOutput('ask', HOOK_REASON_SUBAGENT_SPAWN);
     }
@@ -3087,9 +3097,10 @@ export function makeCanUseTool(slot) {
       return { behavior: 'deny', message: `${refineReason}\n\n请根据以上反馈修订计划,然后再次调用 ExitPlanMode 重新提交修订后的计划等待用户确认。在计划获批前不要开始执行实际改动。` };
     }
     // r344: 原生子代理派出专属审批分流（早于 NATIVE_GUI_MODES 与 autoDecide，确保 plan/bypassPermissions/auto 等全档均走专属审批卡）。
+    // 仅豁免受控内部回合主线程（slot.internalGuard && !opts?.agentID）；被唤醒子代理嵌套派生（带 agentID）照常受 r344 门控与 dontAsk 约束。
     if (
       isSubagentSpawnTool(toolName)
-      && !slot.internalGuard
+      && !(slot.internalGuard && !opts?.agentID)
       && !autoModeUnchecked
       && decisionReasonType !== 'classifier'
       && (readSubagentSpawnApprovalSync() === true || decisionReasonType === 'hook' || isRuleAsk === true)
@@ -3111,8 +3122,12 @@ export function makeCanUseTool(slot) {
         }));
         return { behavior: 'deny', message: DONT_ASK_DENY_REASON };
       }
-      const subagentType = sanitizeSubagentDisplayText(
+      const rawSubagentType = sanitizeSubagentDisplayText(
         input?.subagent_type || 'general-purpose',
+        { maxChars: 0 },
+      ).text || 'general-purpose';
+      const subagentType = sanitizeSubagentDisplayText(
+        rawSubagentType,
         { maxChars: 100 },
       ).text || 'general-purpose';
       const description = sanitizeSubagentDisplayText(input?.description || '', { maxChars: 500 }).text;
@@ -3122,7 +3137,7 @@ export function makeCanUseTool(slot) {
         : null;
       const parentModel = sanitizeSubagentDisplayText(slot.currentModel || slot.model || '', { maxChars: 128 }).text;
       const tierModels = readTierModelsSync();
-      const modelEditable = subagentType.toLowerCase() !== 'fork';
+      const modelEditable = rawSubagentType.toLowerCase() !== 'fork';
       const runInBackground = typeof input?.run_in_background === 'boolean' ? input.run_in_background : null;
       const isolation = (typeof input?.isolation === 'string' && SUBAGENT_ISOLATION_SET.has(input.isolation))
         ? input.isolation
@@ -3149,7 +3164,7 @@ export function makeCanUseTool(slot) {
         nestedParentAgentId,
       };
       const allowSessionBypass = !isRuleAsk
-        && !hasExplicitSubagentAskRuleSync(slot.cwd, toolName, subagentType)
+        && !hasExplicitSubagentAskRuleSync(slot.cwd, toolName, rawSubagentType)
         && slot.guiMode !== 'dontAsk';
       const displayToolInput = (input && typeof input === 'object' && !Array.isArray(input)) ? { ...input } : {};
       delete displayToolInput.prompt;
@@ -3186,8 +3201,11 @@ export function makeCanUseTool(slot) {
         }
         return { behavior: 'allow', updatedInput: nextInput };
       }
-      if (typeof r.reason === 'string' && r.reason.trim()) {
+      if (r.byUser === true && typeof r.reason === 'string' && r.reason.trim()) {
         return { behavior: 'deny', message: `用户拒绝派出该子代理。修改意见：${r.reason.trim()}` };
+      }
+      if (r.byUser !== true && typeof r.reason === 'string' && r.reason.trim()) {
+        return { behavior: 'deny', message: r.reason.trim() };
       }
       return {
         behavior: 'deny',

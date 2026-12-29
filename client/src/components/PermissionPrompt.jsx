@@ -1174,6 +1174,14 @@ function SubagentSpawnRow({
     onRejectOpenChange?.(item.id, nextOpen);
   };
 
+  useEffect(() => {
+    if (isReadonlyTunnel && rejectOpen) {
+      setRejectOpen(false);
+      setRejectReason('');
+      onRejectOpenChange?.(item.id, false);
+    }
+  }, [isReadonlyTunnel, rejectOpen, item.id, onRejectOpenChange]);
+
   useEffect(() => () => onRejectOpenChange?.(item.id, false), [item.id, onRejectOpenChange]);
 
   const submitRejectWithReason = () => {
@@ -1388,8 +1396,14 @@ function SubagentSpawnCardGroup({ items, onRemove, position, hydrate, tabIndex }
   });
   const [busyIds, setBusyIds] = useState(() => new Set());
   const [batchBusy, setBatchBusy] = useState(false);
+  const busyIdsRef = useRef(new Set());
+  const batchBusyRef = useRef(false);
   const [errorsById, setErrorsById] = useState({});
   const rejectOpenIdsRef = useRef(new Set());
+
+  useEffect(() => {
+    if (isReadonlyTunnel) rejectOpenIdsRef.current.clear();
+  }, [isReadonlyTunnel]);
 
   // 仅初始化新条目选值并清理已撤除条目，保留用户正在编辑的模型选择。
   useEffect(() => {
@@ -1427,14 +1441,18 @@ function SubagentSpawnCardGroup({ items, onRemove, position, hydrate, tabIndex }
   }, []);
 
   const markBusy = useCallback((ids, on) => {
-    setBusyIds((prev) => {
-      const next = new Set(prev);
-      for (const id of ids) {
-        if (on) next.add(id);
-        else next.delete(id);
-      }
-      return next;
-    });
+    const nextRef = new Set(busyIdsRef.current);
+    for (const id of ids) {
+      if (on) nextRef.add(id);
+      else nextRef.delete(id);
+    }
+    busyIdsRef.current = nextRef;
+    setBusyIds(nextRef);
+  }, []);
+
+  const setBatchLock = useCallback((on) => {
+    batchBusyRef.current = on;
+    setBatchBusy(on);
   }, []);
 
   const clearErrors = useCallback((ids) => {
@@ -1475,7 +1493,7 @@ function SubagentSpawnCardGroup({ items, onRemove, position, hydrate, tabIndex }
   }, [computeSubagentModelField]);
 
   const handleApproveOne = useCallback(async (it) => {
-    if (batchBusy || busyIds.has(it.id)) return;
+    if (batchBusyRef.current || busyIdsRef.current.has(it.id)) return;
     markBusy([it.id], true);
     clearErrors([it.id]);
     try {
@@ -1488,10 +1506,10 @@ function SubagentSpawnCardGroup({ items, onRemove, position, hydrate, tabIndex }
     } finally {
       markBusy([it.id], false);
     }
-  }, [batchBusy, busyIds, markBusy, clearErrors, submitApproveRequest, onRemove, setRowError]);
+  }, [markBusy, clearErrors, submitApproveRequest, onRemove, setRowError]);
 
   const handleRejectOne = useCallback(async (it, reasonText) => {
-    if (batchBusy || busyIds.has(it.id)) return;
+    if (batchBusyRef.current || busyIdsRef.current.has(it.id)) return;
     markBusy([it.id], true);
     clearErrors([it.id]);
     try {
@@ -1512,14 +1530,14 @@ function SubagentSpawnCardGroup({ items, onRemove, position, hydrate, tabIndex }
     } finally {
       markBusy([it.id], false);
     }
-  }, [batchBusy, busyIds, isReadonlyTunnel, markBusy, clearErrors, onRemove, setRowError]);
+  }, [isReadonlyTunnel, markBusy, clearErrors, onRemove, setRowError]);
 
   const handleApproveAll = useCallback(async () => {
-    if (batchBusy || busyIds.size > 0) return;
-    const targets = items.filter((it) => !busyIds.has(it.id));
+    if (batchBusyRef.current || busyIdsRef.current.size > 0) return;
+    const targets = items.filter((it) => !busyIdsRef.current.has(it.id));
     if (!targets.length) return;
     const targetIds = targets.map((it) => it.id);
-    setBatchBusy(true);
+    setBatchLock(true);
     markBusy(targetIds, true);
     clearErrors(targetIds);
     try {
@@ -1537,13 +1555,13 @@ function SubagentSpawnCardGroup({ items, onRemove, position, hydrate, tabIndex }
       }
     } finally {
       markBusy(targetIds, false);
-      setBatchBusy(false);
+      setBatchLock(false);
     }
-  }, [batchBusy, busyIds, items, markBusy, clearErrors, submitApproveRequest, onRemove, setRowError]);
+  }, [items, setBatchLock, markBusy, clearErrors, submitApproveRequest, onRemove, setRowError]);
 
   const handleSessionBypass = useCallback(async () => {
-    if (isReadonlyTunnel || isStandardTunnel || batchBusy || busyIds.size > 0) return;
-    const eligible = items.filter((it) => !busyIds.has(it.id) && it.allowSessionBypass === true);
+    if (isReadonlyTunnel || isStandardTunnel || batchBusyRef.current || busyIdsRef.current.size > 0) return;
+    const eligible = items.filter((it) => !busyIdsRef.current.has(it.id) && it.allowSessionBypass === true);
     if (!eligible.length) return;
     // 优先选择未改模型的条目作为最终提交免询问的 primaryItem，确保全部改模条目在发出 sessionBypassSubagent 前独立提交并校验成功。
     const unmodified = eligible.find((it) => computeSubagentModelField(it) === undefined);
@@ -1552,7 +1570,7 @@ function SubagentSpawnCardGroup({ items, onRemove, position, hydrate, tabIndex }
       (it) => it.id !== primaryItem.id && computeSubagentModelField(it) !== undefined,
     );
     const lockIds = [primaryItem.id, ...modifiedOthers.map((it) => it.id)];
-    setBatchBusy(true);
+    setBatchLock(true);
     markBusy(lockIds, true);
     clearErrors(lockIds);
     try {
@@ -1583,15 +1601,14 @@ function SubagentSpawnCardGroup({ items, onRemove, position, hydrate, tabIndex }
       }
     } finally {
       markBusy(lockIds, false);
-      setBatchBusy(false);
+      setBatchLock(false);
     }
   }, [
     isReadonlyTunnel,
     isStandardTunnel,
-    batchBusy,
-    busyIds,
     items,
     computeSubagentModelField,
+    setBatchLock,
     markBusy,
     clearErrors,
     submitApproveRequest,
@@ -1605,7 +1622,7 @@ function SubagentSpawnCardGroup({ items, onRemove, position, hydrate, tabIndex }
     const single = items[0];
     const onKey = (e) => {
       if (!paneHasKeyboard(tabIndex)) return;
-      if (batchBusy || busyIds.has(single.id) || rejectOpenIdsRef.current.has(single.id)) return;
+      if (batchBusyRef.current || busyIdsRef.current.has(single.id) || rejectOpenIdsRef.current.has(single.id)) return;
       const t = e.target;
       if (isEditableTarget(t)) return;
       if (e.key === 'Enter') {
@@ -2016,6 +2033,7 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, onAut
           —— 连同 <details> 的展开态(非受控 DOM 态)会原样带进新卡并被提交。 */}
       {isSubagentLead ? (
         <SubagentSpawnCardGroup
+          key={selectedSid || 'draft'}
           items={subagentItems}
           onRemove={removePendingPermission}
           position={0}

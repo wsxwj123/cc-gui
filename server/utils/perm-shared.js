@@ -4442,10 +4442,32 @@ export function normalizeSubagentModelChoice(val) {
   return { ok: false };
 }
 
+function matchGlobNoBacktrack(pattern, text) {
+  if (pattern === '*') return true;
+  const parts = pattern.split('*');
+  if (parts.length === 1) return text === pattern;
+  const first = parts[0];
+  const last = parts[parts.length - 1];
+  if (first && !text.startsWith(first)) return false;
+  if (last && (!text.endsWith(last) || text.length < first.length + last.length)) return false;
+  let pos = first.length;
+  const endLimit = text.length - last.length;
+  for (let i = 1; i < parts.length - 1; i += 1) {
+    const seg = parts[i];
+    if (!seg) continue;
+    const idx = text.indexOf(seg, pos);
+    if (idx < 0 || idx + seg.length > endLimit) return false;
+    pos = idx + seg.length;
+  }
+  return true;
+}
+
 /**
  * 校验 permissions.ask 规则数组是否命中本次子代理派出调用。
- * 支持粗粒度（Agent / Task / Agent(*) / Agent(*:*) / Agent(:*)）与细粒度（Agent(Explore) / Agent(Explore:*) / Agent(Explore*)），
- * 括号内参数去首尾空白、剥尾随 :* 后大小写不敏感匹配。
+ * 支持粗粒度（Agent / Task / Agent(*) / Agent(*:*) / Agent(:*)）与细粒度：
+ *   - 尾随 `:*` 同时匹配 `target === stem` 与 `target.startsWith(`${stem}:`)`（如 Agent(my-plugin:*) 命中 my-plugin:reviewer）；
+ *   - 尾随 ` *` 同时匹配 `target === stem` 与 `target.startsWith(`${stem} `)`（如 Agent(Explore *)）；
+ *   - 任意位置 `*` 采用无回溯线性分段 `indexOf` 匹配（杜绝 ReDoS）。
  */
 export function matchesSubagentAskRule(askRules, toolName, subagentType) {
   if (!Array.isArray(askRules) || !isSubagentSpawnTool(toolName)) return false;
@@ -4457,14 +4479,27 @@ export function matchesSubagentAskRule(askRules, toolName, subagentType) {
     if (trimmed === 'Agent' || trimmed === 'Task') return true;
     const m = trimmed.match(/^(?:Agent|Task)\(([^)]+)\)$/);
     if (!m) continue;
-    const inner = m[1].trim().replace(/:\*$/, '').trim();
-    if (inner === '' || inner === '*') return true;
-    const lowerInner = inner.toLowerCase();
-    if (lowerInner === target) return true;
-    if (lowerInner.endsWith('*')) {
-      const prefix = lowerInner.slice(0, -1);
-      if (prefix === '' || target.startsWith(prefix)) return true;
+    const rawInner = m[1].trim().toLowerCase();
+    if (rawInner === '' || rawInner === '*' || rawInner === ':*' || rawInner === '*:*') return true;
+    if (rawInner.endsWith(':*')) {
+      const stem = rawInner.slice(0, -2);
+      if (stem === '' || stem === '*') return true;
+      if (target === stem || target.startsWith(`${stem}:`)) return true;
+      if (stem.includes('*') && (matchGlobNoBacktrack(stem, target) || matchGlobNoBacktrack(`${stem}:*`, target))) return true;
+      continue;
     }
+    if (rawInner.endsWith(' *')) {
+      const stem = rawInner.slice(0, -2);
+      if (stem === '' || stem === '*') return true;
+      if (target === stem || target.startsWith(`${stem} `)) return true;
+      if (stem.includes('*') && (matchGlobNoBacktrack(stem, target) || matchGlobNoBacktrack(`${stem} *`, target))) return true;
+      continue;
+    }
+    if (rawInner.includes('*')) {
+      if (matchGlobNoBacktrack(rawInner, target)) return true;
+      continue;
+    }
+    if (rawInner === target) return true;
   }
   return false;
 }
