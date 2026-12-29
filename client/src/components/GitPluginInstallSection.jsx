@@ -127,7 +127,7 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
         `目标版本 / 分支：${d.ref || '默认分支'}`,
       ];
       if (d.fakeIpDetected === true) {
-        confirmLines.push('', '⚠️ 检测到代理虚拟 IP，本地无法校验目标域名的真实解析 IP，请确认域名可信。');
+        confirmLines.push('', '注意：检测到代理虚拟 IP，本地无法校验目标域名的真实解析 IP，请确认域名可信。');
       }
       confirmLines.push('', '安全提示：第三方插件可能提供命令、技能、子代理或 MCP 配置，仅安装你信任来源的仓库。');
 
@@ -245,7 +245,7 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
                     <div className="flex items-center gap-1.5">
                       <span className="text-xs font-medium text-ink font-body truncate">{row.name}</span>
                       {row.version && (
-                        <span className="shrink-0 text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
+                        <span className="shrink-0 text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
                           v{row.version}
                         </span>
                       )}

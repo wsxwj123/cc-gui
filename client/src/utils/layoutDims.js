@@ -16,7 +16,7 @@ export const SCALAR_DIM_SPECS = Object.freeze({
   leftW:       Object.freeze({ min: 190, max: 420,  def: 248,  cssVar: '--cgui-dim-left-w',        root: true }),
   rightW:      Object.freeze({ min: 280, max: 960,  def: 472,  cssVar: '--cgui-dim-right-w',       root: true }),
   proseW:      Object.freeze({ min: 560, max: 1240, def: 760,  cssVar: '--cgui-dim-prose-w',       root: true }),
-  homeColW:    Object.freeze({ min: 480, max: 1040, def: 680,  cssVar: '--cgui-dim-home-col-w',    root: true }),
+  homeColW:    Object.freeze({ min: 480, max: 1040, def: 720,  cssVar: '--cgui-dim-home-col-w',    root: true }),
   compTaH:     Object.freeze({ min: 38,  max: 220,  def: 46,   cssVar: '--cgui-dim-comp-ta-h',     root: true }),
   setModalW:   Object.freeze({ min: 680, max: 1600, def: 1020, cssVar: '--cgui-dim-set-modal-w',   root: false }),
   setModalH:   Object.freeze({ min: 460, max: 1200, def: 680,  cssVar: '--cgui-dim-set-modal-h',   root: false }),

@@ -777,7 +777,7 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
                       >
                         {isFormulaOnly ? (
                           <span className="inline-flex items-center gap-1">
-                            <span className="text-[0.6875rem] px-1 py-px rounded bg-canvas-warm border border-canvas-deep text-ink-soft font-mono">
+                            <span className="text-[0.75rem] px-1 py-px rounded bg-canvas-warm border border-canvas-deep text-ink-soft font-mono">
                               fx
                             </span>
                             <span>{cell.v}</span>
@@ -801,7 +801,7 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
                             {hasFormula && (
                               <span
                                 title={`公式：=${cell.formula}`}
-                                className="text-[0.6875rem] px-0.5 rounded bg-canvas-warm border border-canvas-deep text-ink-soft"
+                                className="text-[0.75rem] px-0.5 rounded bg-canvas-warm border border-canvas-deep text-ink-soft"
                               >
                                 fx
                               </span>

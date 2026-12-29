@@ -184,6 +184,25 @@ await check('混合编码含字面 %、中间段 #、非 #L 文档锚点、段�
   }
 
   assert.equal(chatLinks.classifyMarkdownHref('docs/console.js').kind, 'local-file');
+
+  // r352 M11: 合法冒号行号与省略 L 区间放行；C:120 / 空文件名 / 越界行号继续拦截
+  const colon1 = chatLinks.classifyMarkdownHref('src/app.js:120');
+  assert.equal(colon1.kind, 'local-file');
+  assert.equal(colon1.filePath, 'src/app.js');
+  assert.equal(colon1.startLine, 120);
+  assert.equal(colon1.endLine, 120);
+  const colonRange = chatLinks.classifyMarkdownHref('src/app.js:120:5-135:20');
+  assert.equal(colonRange.kind, 'local-file');
+  assert.equal(colonRange.filePath, 'src/app.js');
+  assert.equal(colonRange.startLine, 120);
+  assert.equal(colonRange.endLine, 135);
+  const hashNoL = chatLinks.classifyMarkdownHref('src/app.js#120-145');
+  assert.equal(hashNoL.kind, 'local-file');
+  assert.equal(hashNoL.startLine, 120);
+  assert.equal(hashNoL.endLine, 145);
+  for (const badColon of ['C:120', ':120', 'src/:120', 'docs/file%3Astream', 'src/app.js:0', 'src/app.js:120:0', 'src/app.js:9999999']) {
+    assert.equal(chatLinks.classifyMarkdownHref(badColon).kind, 'blocked', `应拦截 ${badColon}`);
+  }
 });
 
 await check('isPathWithinRoot 分隔符边界与无工作区全形态 NO_WORKSPACE', () => {

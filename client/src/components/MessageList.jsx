@@ -1,9 +1,10 @@
 // r244:主会话消息列表(MessageList)与它画的几类专用行从 App.jsx 原样搬出,主会话页面与子代理页面共用同一份。
 // 纯搬移:组件体、回调与 memo 一字未改;不传 onRetryTurn / onRollback / onFork 时对应按钮不画(子代理页面就是这么用的)。
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Shield, ShieldAlert } from './Icon.jsx';
 import { isDontAskDenial, DONT_ASK_DENY_TEXT } from '../../../server/utils/cli-strings.js';
 import { isInterruptMarker, INTERRUPT_NOTICE_TEXT } from '../utils/localNotice.js';
+import { buildTurnUserAttachmentsMap } from '../utils/chatInlineMedia.js';
 import { MessageBubble } from './MessageBubble.jsx';
 import { TurnBubble, LiveHostContext } from './TurnBubble.jsx';
 import { PeerMessageBubble } from './PeerMessageBubble.jsx';
@@ -170,7 +171,9 @@ function InterruptNotice() {
 // r244d:hideCost —— 子代理页面传 true,回合用量行只显示 token 与命中率、不显示金额(金额只在任务卡上);主会话不传,页面不变。
 // r307:liveActiveUuid —— 重接时当前正在运行的助手回合 uuid(含聊天模式/末段正文/停止中/压缩中/带尾巴场景),
 // 透传给对应 TurnBubble 的 isLiveTurn,用于隐藏未完成回合的中间态用量与重做按钮。
-export const MessageList = React.memo(function MessageList({ messages, onRetryTurn, onRetryTool, onRollback, onFork, onOpenSideBranch = null, onQuoteToParent = null, retryActiveUuid, hiddenSendIds = null, liveActiveUuid = null, liveHostUuid = null, liveHostValue = null, hideCost = false }) {
+export const MessageList = React.memo(function MessageList({ messages, onRetryTurn, onRetryTool, onRollback, onFork, onOpenSideBranch = null, onQuoteToParent = null, retryActiveUuid, hiddenSendIds = null, liveActiveUuid = null, liveHostUuid = null, liveHostValue = null, hideCost = false, isReadOnly = false }) {
+  // r352 M14: 单趟 O(N) 预计算每回合用户附件路径集合（含主提问 + steered 并入），供 Read 内联媒体去重
+  const turnUserAttachments = useMemo(() => buildTurnUserAttachmentsMap(messages), [messages]);
   // BK-6:此前每行内联 `(toolCall) => onRetryTool(msg, toolCall)` 每次渲染新建箭头
   // 函数 → TurnBubble(自身 React.memo)的 onRetryTool prop 身份每次变 → memo 失效,
   // retryActiveUuid 一变(进/出"重做"态)就整表 2万节点重渲。改为按 msg.uuid 记忆化:
@@ -226,7 +229,12 @@ export const MessageList = React.memo(function MessageList({ messages, onRetryTu
             <TurnBubble turn={msg} onRetry={onRetryTurn} onRetryTool={onRetryTool ? getToolCb(msg) : undefined} onFork={onFork}
               onOpenSideBranch={onOpenSideBranch} onQuoteToParent={onQuoteToParent}
               retryActive={retryActiveUuid === msg.uuid}
-              hiddenSendNotices={(hiddenSendIds && msg.uuid && hiddenSendIds.get(msg.uuid)) || null} isLiveTurn={Boolean(liveActiveUuid && msg.uuid === liveActiveUuid)} hideCost={hideCost} />
+              hiddenSendNotices={(hiddenSendIds && msg.uuid && hiddenSendIds.get(msg.uuid)) || null}
+              isLiveTurn={Boolean(liveActiveUuid && msg.uuid === liveActiveUuid)}
+              isLiveOrRecent={false}
+              userAttachmentPaths={(msg.uuid && turnUserAttachments.byTurnUuid.get(msg.uuid)) || null}
+              isReadOnly={isReadOnly}
+              hideCost={hideCost} />
           </LiveHostContext.Provider>
         )
         : <MessageBubble message={{ ...msg, role: msg.type }}

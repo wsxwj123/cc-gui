@@ -61,7 +61,9 @@ const HEADER_KEY_RE = /^[!#$%&'*+.^_`|~A-Za-z0-9-]+$/;
 
 // seed:r73 扩展市场的 MCP 行点「添加」时带进来的注册表条目 —— 挂载即预填表单
 // (与面板内注册表搜索选中同一条路径),用户确认后才走下方「添加」提交,不自动连接/安装。
-export function McpForm({ editing, seed, onClose, onSaved }) {
+export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false }) {
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const effectiveRestricted = Boolean(isRestricted || !remoteAuth?.resolved || remoteAuth?.isLocal !== true);
   const isEdit = !!editing;
   // 不再用全屏 spinner 阻塞:编辑时立即用列表已有的 command/transport 回填,表单秒开可编辑。
   // env/scope/autoApprove/label 这些列表里没有的字段后台拉 /config 补齐(claude mcp get 冷启动 ~3s)。
@@ -109,6 +111,7 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
     } catch { setUvStatus('idle'); } // server 异常不阻断,按未知处理
   };
   const installUv = async () => {
+    if (effectiveRestricted) return;
     try {
       const r = await fetch('/api/env-check/install', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -238,6 +241,7 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
   const delHeader = (i) => setHeaderRows((rows) => rows.filter((_, idx) => idx !== i));
 
   const loadTools = async (refresh = false) => {
+    if (effectiveRestricted) return;
     // 编辑:按已配置的 server 名、当前选中工作区查;没有选中工作区不发请求。
     if (isEdit && !toolsCwd) {
       setToolsState({ open: true, loading: false, list: null, err: '', note: '选择一个工作区后可查看工具' });
@@ -275,7 +279,7 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
   }, [isEdit, editing?.name, toolsCwd, toolsSessionId]);
   // 切换单个工具启用态 → 即时 PUT 保存该 server 的禁用清单(独立于配置保存,下个回合生效)。
   const toggleTool = async (toolName, nextEnabled) => {
-    if (toolsBusy) return;
+    if (effectiveRestricted || toolsBusy) return;
     setToolsBusy(toolName);
     const nextList = toolsState.list.map((t) => t.name === toolName ? { ...t, enabled: nextEnabled } : t);
     const disabled = nextList.filter((t) => !t.enabled).map((t) => t.name);
@@ -299,6 +303,7 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
   const badHeaderKeys = isStdio ? [] : headerRows.map((r) => r.k.trim()).filter((k) => k && !HEADER_KEY_RE.test(k));
 
   const save = async () => {
+    if (effectiveRestricted) return;
     setErr('');
     setWarn('');
     if (!name.trim()) { setErr('ID 不能为空'); return; }
@@ -354,7 +359,8 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
         </div>
 
         {(
-          <div className="px-5 py-4 space-y-4 flex-1 overflow-y-auto min-h-0">
+          <div className="px-5 py-4 flex-1 overflow-y-auto min-h-0">
+          <fieldset disabled={effectiveRestricted} className={`min-w-0 border-0 p-0 m-0 space-y-4 ${effectiveRestricted ? 'opacity-65' : ''}`}>
             {isEdit && refining && (
               <div className="flex items-center gap-2 text-[0.75rem] text-ink-faint">
                 <RefreshCw size={11} className="animate-spin" /> 正在载入完整配置(环境变量等)…
@@ -393,8 +399,8 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                     ) : (
                       <div className="flex items-center gap-2">
                         <span className="flex-1">此 MCP 用 <code className="font-mono">uvx</code> 运行,本机未检测到 <code className="font-mono">uv</code>。装上后即可使用(uv 会自动备好 Python)。</span>
-                        <button onClick={installUv}
-                          className="shrink-0 px-2.5 py-1 rounded text-on-accent bg-accent hover:bg-accent-hover text-[0.75rem] font-medium">安装 uv</button>
+                        <button type="button" disabled={effectiveRestricted} onClick={() => { if (!effectiveRestricted) void installUv(); }}
+                          className="shrink-0 px-2.5 py-1 rounded text-on-accent bg-accent hover:bg-accent-hover text-[0.75rem] font-medium disabled:opacity-45 disabled:cursor-not-allowed">安装 uv</button>
                       </div>
                     )}
                   </div>
@@ -436,10 +442,10 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                             className="w-full text-left px-3 py-2 hover:bg-canvas-warm transition-colors">
                             <div className="flex items-center gap-2">
                               <span className="text-[0.8125rem] font-medium text-ink font-body truncate">{it.id || it.name}</span>
-                              <span className="shrink-0 text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
+                              <span className="shrink-0 text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
                                 {it.kind === 'remote' ? `远程 ${it.transport}` : it.kind}
                               </span>
-                              {it.version && <span className="shrink-0 text-[0.6875rem] text-ink-ghost font-mono">v{it.version}</span>}
+                              {it.version && <span className="shrink-0 text-[0.75rem] text-ink-ghost font-mono">v{it.version}</span>}
                             </div>
                             {it.description && <div className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5 line-clamp-2">{it.description}</div>}
                           </button>
@@ -577,13 +583,13 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                 <div className="flex items-center gap-2">
                   <span className={labelCls}>工具</span>
                   {!toolsState.open && (
-                    <button onClick={() => loadTools()}
-                      className="flex items-center gap-1 text-[0.75rem] px-2 py-0.5 rounded text-accent hover:bg-accent/10">
+                    <button type="button" disabled={effectiveRestricted} onClick={() => { if (!effectiveRestricted) void loadTools(); }}
+                      className="flex items-center gap-1 text-[0.75rem] px-2 py-0.5 rounded text-accent hover:bg-accent/10 disabled:opacity-45 disabled:cursor-not-allowed">
                       <RefreshCw size={11} />{isEdit ? '查看工具（可单独启用/禁用）' : '查看工具（按当前配置连一次预览）'}
                     </button>
                   )}
                   {toolsState.open && !toolsState.loading && (
-                    <button onClick={() => loadTools(true)} className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-accent" title="刷新(重新连接读取)">
+                    <button type="button" disabled={effectiveRestricted} onClick={() => { if (!effectiveRestricted) void loadTools(true); }} className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-accent disabled:opacity-45 disabled:cursor-not-allowed" title="刷新(重新连接读取)">
                       <RefreshCw size={12} />
                     </button>
                   )}
@@ -600,13 +606,13 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                           <div className="flex items-center gap-1 min-w-0">
                             <span className={`text-[0.8125rem] font-mono truncate ${t.enabled === false ? 'text-ink-faint' : 'text-ink'}`}>{t.name}</span>
                             {toolAnnotationTags(t).map((tag) => (
-                              <span key={tag} className="shrink-0 text-[0.6875rem] px-1 py-px rounded bg-canvas-deep text-ink-faint font-body">{tag}</span>
+                              <span key={tag} className="shrink-0 text-[0.75rem] px-1 py-px rounded bg-canvas-deep text-ink-faint font-body">{tag}</span>
                             ))}
                           </div>
                           {t.description && <div className="text-[0.75rem] text-ink-faint leading-snug line-clamp-2">{t.description}</div>}
                         </div>
                         {isEdit && (
-                          <button onClick={() => toggleTool(t.name, !t.enabled)} disabled={toolsBusy === t.name}
+                          <button onClick={() => { if (!effectiveRestricted) void toggleTool(t.name, !t.enabled); }} disabled={effectiveRestricted || toolsBusy === t.name}
                             className={`shrink-0 text-[0.75rem] px-1.5 py-0.5 rounded transition-colors ${
                               t.enabled ? 'text-accent hover:bg-accent/10' : 'text-ink-faint bg-canvas-warm hover:text-ink'
                             } disabled:opacity-40`}>
@@ -628,13 +634,14 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                 已保存,但:{warn}
               </div>
             )}
+          </fieldset>
           </div>
         )}
 
         <div className="px-5 py-3 border-t border-canvas-deep flex items-center justify-end gap-2 bg-canvas-warm/40 shrink-0">
           <button onClick={onClose} className="px-3 py-1.5 text-[0.8125rem] text-ink-muted hover:text-ink rounded-md hover:bg-canvas-warm transition-colors">取消</button>
-          <button onClick={save} disabled={saving}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-[0.8125rem] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors disabled:opacity-50">
+          <button onClick={() => { if (!effectiveRestricted) void save(); }} disabled={effectiveRestricted || saving}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-[0.8125rem] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
             {saving && <RefreshCw size={12} className="animate-spin" />}
             {isEdit ? '保存' : '添加'}
           </button>

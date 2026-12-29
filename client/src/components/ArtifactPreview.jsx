@@ -895,7 +895,7 @@ export function PreviewIframe({
               left: `${Math.round(hoverGeometry.pill.left)}px`,
               backgroundColor: accentColor,
             }}
-            className="pointer-events-none absolute px-1.5 py-0.5 rounded text-white font-mono text-[11px] font-semibold leading-[1.3] whitespace-nowrap max-w-[260px] truncate shadow-popover"
+            className="pointer-events-none absolute px-1.5 py-0.5 rounded text-white font-mono text-[0.75rem] font-semibold leading-[1.3] whitespace-nowrap max-w-[260px] truncate shadow-popover"
           >
             {hoverInfo.label} · {hoverInfo.width}×{hoverInfo.height}
           </div>

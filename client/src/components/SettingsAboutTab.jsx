@@ -6,8 +6,41 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Check, Copy, Download, HelpCircle, RefreshCw, ShieldCheck, AlertCircle,
+  ExternalLink, GitBranch, BookOpen, History, MessageSquareWarning,
 } from './Icon.jsx';
 import { copyText } from '../utils/clipboard.js';
+import { openExternalUrl } from '../utils/openExternal.js';
+
+const PROJECT_LINKS = Object.freeze([
+  {
+    id: 'repo',
+    title: 'GitHub 仓库主页',
+    desc: '源码与项目简介',
+    url: 'https://github.com/wsxwj123/claude-gui',
+    icon: GitBranch,
+  },
+  {
+    id: 'readme',
+    title: '使用文档（README）',
+    desc: '快速上手与功能说明',
+    url: 'https://github.com/wsxwj123/claude-gui#readme',
+    icon: BookOpen,
+  },
+  {
+    id: 'releases',
+    title: '更新日志（Releases）',
+    desc: '各版本变更记录',
+    url: 'https://github.com/wsxwj123/claude-gui/releases',
+    icon: History,
+  },
+  {
+    id: 'issues',
+    title: '问题反馈（Issues）',
+    desc: '提交缺陷与建议',
+    url: 'https://github.com/wsxwj123/claude-gui/issues',
+    icon: MessageSquareWarning,
+  },
+]);
 
 const CHANNEL_OPTIONS = [
   { id: 'auto', label: '跟随安装方式' },
@@ -156,7 +189,7 @@ export function SettingsAboutTab({
               单用户桌面图形外壳，所有会话、配置与密钥均落盘于本机，不经第三方中转或统计服务
             </div>
           </div>
-          <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full border cg-tone-ok text-[0.6875rem] font-body">
+          <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full border cg-tone-ok text-[0.75rem] font-body">
             <ShieldCheck size={12} /> 100% 本地运行
           </span>
         </div>
@@ -248,7 +281,7 @@ export function SettingsAboutTab({
             <span className="text-[0.75rem] text-ink-soft font-body">
               Claude Code CLI 更新通道（与左下角软件更新浮层实时同步）
             </span>
-            <span className="text-[0.6875rem] font-mono text-ink-faint">
+            <span className="text-[0.75rem] font-mono text-ink-faint">
               当前生效：{channelState.channel}
             </span>
           </div>
@@ -279,6 +312,48 @@ export function SettingsAboutTab({
               远程/公网模式下 CLI 通道切换与更新操作已禁用（仅限电脑本机）。
             </div>
           )}
+        </div>
+      </div>
+
+      {/* 2.5 项目与文档（4 条静态 GitHub 外链：本机调 openExternalUrl，远端放行原生 <a> 防双开） */}
+      <div
+        data-testid="settings-about-links"
+        className="settings-group-card space-y-2.5"
+      >
+        <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">项目与文档</div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {PROJECT_LINKS.map((item) => {
+            const LinkIcon = item.icon;
+            return (
+              <a
+                key={item.id}
+                href={item.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid={`about-link-${item.id}`}
+                onClick={(e) => {
+                  if (isLocal === true) {
+                    e.preventDefault();
+                    void openExternalUrl(item.url);
+                  }
+                }}
+                className="group rounded-lg border border-canvas-deep bg-canvas hover:bg-canvas-warm px-3 py-2.5 flex items-start gap-2.5 transition-colors no-underline"
+              >
+                <span className="mt-0.5 text-ink-muted group-hover:text-accent shrink-0 transition-colors">
+                  <LinkIcon size={16} />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-[length:var(--fs-ui)] font-medium text-ink font-body truncate">
+                    {item.title}
+                  </span>
+                  <span className="block text-[length:var(--fs-meta)] text-ink-faint font-body truncate mt-0.5">
+                    {item.desc}
+                  </span>
+                </span>
+                <ExternalLink size={14} className="mt-0.5 text-ink-faint group-hover:text-accent shrink-0 transition-colors" />
+              </a>
+            );
+          })}
         </div>
       </div>
 
@@ -317,13 +392,13 @@ export function SettingsAboutTab({
       {/* 4. 脱敏诊断包导出与使用指引 */}
       <div className="settings-group-card flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-[0.8125rem] font-medium text-ink font-body">脱敏诊断包与使用指引</div>
-          <div className="text-[0.75rem] text-ink-faint font-body mt-0.5">
-            导出不含任何 API Key、私钥、Cookie、环境变量值或会话正文的 .json 诊断快照（上限 256 KiB）
+          <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">脱敏诊断包与使用指引</div>
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body mt-0.5">
+            导出不含密钥、Cookie 或会话正文的 .json 诊断快照（上限 256 KiB）
           </div>
           {exportErr && (
-            <div className="mt-1.5 flex items-center gap-1.5 text-[0.75rem] text-error font-body">
-              <AlertCircle size={12} className="shrink-0" />
+            <div className="mt-1.5 flex items-center gap-1.5 text-[length:var(--fs-meta)] text-error font-body">
+              <AlertCircle size={14} className="shrink-0" />
               <span>{exportErr}</span>
             </div>
           )}
@@ -335,17 +410,17 @@ export function SettingsAboutTab({
             disabled={!isLocal || isRestricted || exporting}
             title={!isLocal || isRestricted ? '诊断包导出仅限电脑本机操作' : '导出脱敏 .json 诊断包'}
             onClick={() => { void handleExportBundle(); }}
-            className="btn-accent h-8 px-3 text-[0.75rem] font-body inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+            className="btn-accent h-8 px-3 text-[length:var(--fs-ui)] font-body inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
           >
-            <Download size={13} />
+            <Download size={14} />
             {exporting ? '正在导出…' : '导出诊断包 (.json)'}
           </button>
           <button
             type="button"
             onClick={() => onOpenGuide?.()}
-            className="h-8 px-3 rounded-control border border-canvas-deep text-[0.75rem] font-body text-ink-soft hover:text-ink cg-hover inline-flex items-center gap-1.5"
+            className="h-8 px-3 rounded-control border border-canvas-deep text-[length:var(--fs-ui)] font-body text-ink-soft hover:text-ink cg-hover inline-flex items-center gap-1.5"
           >
-            <HelpCircle size={13} />
+            <HelpCircle size={14} />
             查看指引
           </button>
         </div>

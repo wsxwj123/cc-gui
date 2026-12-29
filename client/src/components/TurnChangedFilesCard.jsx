@@ -47,7 +47,7 @@ export function TurnChangedFilesCard({ files = [], sessionId = null }) {
           onClick={() => setExpanded((v) => !v)}
           className="flex-1 min-w-0 flex items-center gap-2 text-left hover:opacity-85 transition-opacity"
         >
-          <span className="text-[0.8125rem] font-body font-medium text-ink whitespace-nowrap">
+          <span className="text-[length:var(--fs-prose)] font-body font-medium text-ink whitespace-nowrap">
             已更改 {files.length} 个文件
           </span>
           <span className="inline-flex items-center gap-1.5 text-[0.75rem] font-mono tabular-nums shrink-0">

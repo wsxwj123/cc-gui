@@ -129,7 +129,10 @@ import { SideBranchExpandedChildren, hasActiveOrUnreadChildBranch, SideBranchCon
 const pendingSideBranchInitialPrompt = new Map();
 import { MessageList, CompactDivider, DenialNotice, AutoDenialCircuitOpenNotice, TaskNoticeRow } from './components/MessageList.jsx';
 import { makeReattachTail, tailMarkBlockDone, tailAssignUuid, tailMarkSnapshot, tailMarkEnded, tailMarkSettled, tailReadBack, visibleTailBlocks, lastPromptTs } from './utils/reattachTail.js';
-import { stripSummary, tailBlockInfo, latestToolTitles } from './utils/streamStatus.js';
+import {
+  stripSummary, tailBlockInfo, latestToolTitles,
+  promoteLiveWorkGroupBucket, clearLiveWorkGroupBucket, commitLiveWorkGroupBucketToTurns,
+} from './utils/streamStatus.js';
 import { initialSpan, extendUp, needsExtend, sliceRows, resolveAutoFrom } from './utils/mountWindow.js';
 import { historyMessageKey, HISTORY_PAGE_SIZE, pagingHasOlder, persistedTurnCount } from './utils/historyPaging.js';
 import { HISTORY_COST_ESTIMATE_NOTE, hasFullHistoryStats, historyStatsScopeLabel } from './utils/historyStatsScope.js';
@@ -179,7 +182,7 @@ import { HomeSeasonalScene } from './components/HomeSeasonalScene.jsx';
 import { HomePoetryBar } from './components/HomePoetryBar.jsx';
 import { detectLocalSeasonAndTod } from './data/homePoetry.js';
 import { ProcessPanel } from './components/ProcessPanel.jsx';
-import { SettingsPanel, ChatBackgroundCard, normalizeSettingsTab } from './components/SettingsPanel.jsx';
+import { SettingsPanel, ChatBackgroundCard, normalizeSettingsTab, inferExtensionsSubTab, tabOf } from './components/SettingsPanel.jsx';
 import { SettingsModalShell } from './components/SettingsModalShell.jsx';
 import { useBoundaryDrag, resetAllLayoutDims, getPaneWeightsDim, setPaneWeightsDim, showDragBadge, hideDragBadge, SplitPane } from './hooks/useBoundaryDrag.js';
 import { SidebarUpdateControl, MobileUpdateModalHost } from './components/SidebarUpdateControl.jsx';
@@ -299,7 +302,7 @@ import { localEntryVisible, makeClientTurnId, resolveStopOwner } from './utils/s
 import { localTurnTakenOver, makeTurnIdentityIndex } from './utils/turnIdentity.js';   // r141 渲染期身份闸门
 import { isInitBindingOrigin, isResetBindingOrigin, isCliNoContentPlaceholder, makeProviderModelGuard, paneMessagesOwned, lastRealModelMsg, resolveHistModel, resolveSelectorModel, resolveSendModel } from './utils/routing.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody, chatCwdFor, gateThirdPartyAuto } from './utils/chatRequest.js';
-import { hasLocalWithdrawal, isLocallyWithdrawn, newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
+import { findRetryUserMessage, hasLocalWithdrawal, isLocallyWithdrawn, newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
 import { promoteDraftArtifacts } from './utils/draftPromotion.js';
 import { migrateOptimisticGoalOwner, optimisticGoalForOwner, parseGoalCommand } from './utils/goal.js';
 import { approvedPlanItems, migrateSessionVisibilityOwner } from './utils/plan.js';
@@ -340,6 +343,19 @@ import { ProviderThinkingEditor } from './components/ProviderThinkingEditor.jsx'
 import { UnifiedSidebar } from './components/UnifiedSidebar.jsx';
 import WorktreeSessionPopover from './components/WorktreeSessionPopover.jsx';
 import { WORKTREE_PATH_RE } from './utils/projectPanel.js';
+import {
+  WT_PREFS_EVENT,
+  getWorktreeDefaultMode,
+  getWorktreeNamePrefix,
+  buildAutoWorktreeName,
+} from './utils/worktreePrefs.js';
+import { refreshWorkspaceFileIndex, setActiveWorkspaceRoots } from './utils/chatFileRefs.js';
+import {
+  buildTurnUserAttachmentsMap,
+  invalidateInlineMediaCache,
+  mediaKindOfPath,
+} from './utils/chatInlineMedia.js';
+import { classifyBgTaskToolResult } from './utils/bgTaskState.js';
 import { escRoute, idleEscAction, escYieldCardId, isEditableTarget } from './utils/escAction.js';
 import { isImeKeydown, isImeReactKeydown } from './utils/imeGuard.js';
 import { waitingSessionKeys, countAttention, applyAttentionBadge } from './utils/attention.js';
@@ -563,7 +579,7 @@ function CheckpointButton({ sessionId, cwd, projectHash, onRestore, openSignal =
                   {/* 提问前 80 字(服务端已压掉连续空白、截好),整段显示,不再单行截断 */}
                   <div className="text-[0.75rem] font-body text-ink-soft break-words">{e.label}</div>
                   {e.ts ? (
-                    <div className="text-[0.6875rem] text-ink-faint font-mono mt-0.5">{new Date(e.ts).toLocaleString('zh-CN')}</div>
+                    <div className="text-[0.75rem] text-ink-faint font-mono mt-0.5">{new Date(e.ts).toLocaleString('zh-CN')}</div>
                   ) : null}
                 </button>
               ))}
@@ -649,7 +665,7 @@ function FontPicker() {
       </div>
     );
   };
-  const label = (text) => <div key={`l-${text}`} className="px-2 pt-2 pb-0.5 text-[0.6875rem] uppercase tracking-wider text-ink-faint font-body">{text}</div>;
+  const label = (text) => <div key={`l-${text}`} className="px-2 pt-2 pb-0.5 text-[0.75rem] uppercase tracking-wider text-ink-faint font-body">{text}</div>;
 
   return (
     <div className="space-y-1.5">
@@ -761,7 +777,7 @@ function ThemeAppearanceBody({ inModal = false, isLocal = true, isRestricted = f
             <div className="flex items-center gap-2">
               <Palette size={12} className="text-ink-muted" />
               <span className="text-[0.75rem] text-ink font-body font-medium">配色外观</span>
-              <span className="ml-auto text-[0.6875rem] text-ink-faint font-body">当前 {toneKey === 'dark' ? '深色' : '浅色'}</span>
+              <span className="ml-auto text-[0.75rem] text-ink-faint font-body">当前 {toneKey === 'dark' ? '深色' : '浅色'}</span>
             </div>
             <div className={`grid grid-cols-2 gap-1.5 ${inModal ? 'max-h-[380px]' : 'max-h-[300px]'} overflow-y-auto pr-0.5`}>
               {(() => {
@@ -794,7 +810,7 @@ function ThemeAppearanceBody({ inModal = false, isLocal = true, isRestricted = f
           </div>
           )}
 
-      {/* 界面页:聊天模式 / 显示对话头像 / 简洁首页 / 首页动效 / 实时天气 / 空间呼吸密度 / 加载动画 / 对话区背景 / 重置列宽 */}
+      {/* 界面页:聊天模式 / 显示对话头像 / 简洁首页 / 首页动效 / 实时天气 / 布局紧凑度 / 加载动画 / 对话区背景 / 重置列宽 */}
       {tab === 'ui' && <ChatModeToggle />}
       {tab === 'ui' && <ShowChatAvatarToggle />}
       {tab === 'ui' && <HomeMinimalToggle />}
@@ -815,9 +831,9 @@ function ThemeToggle() {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
   const themeTone = useStore((s) => s.themeTone);
-  const remoteAccessProfile = useStore((s) => s.remoteAccessProfile);
-  const isLocal = window.__cguiRemoteAuth?.isLocal !== false;
-  const isRestricted = !isLocal && (window.__cguiRemoteAuth?.viaTunnel === true || (remoteAccessProfile && remoteAccessProfile !== 'lan-parity'));
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isLocal = remoteAuth?.resolved === true && remoteAuth?.isLocal === true;
+  const isRestricted = !isLocal;
   const ToneIcon = themeTone === 'light' ? Sun : themeTone === 'dark' ? Moon : Monitor;
 
   return (
@@ -827,11 +843,11 @@ function ThemeToggle() {
         data-tour="theme-toggle"
         aria-haspopup="dialog"
         aria-expanded={open}
-        className="min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[0.75rem] font-body"
+        className="min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[length:var(--fs-ui)] font-body"
         title="外观">
-        <ToneIcon size={13} className="shrink-0" />
+        <ToneIcon size={16} className="shrink-0" />
         <span className="ctrl-label whitespace-nowrap">外观</span>
-        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
+        <ChevronDown size={14} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {/* Layout C:统一走 AnchoredPopover(portal 顶层 + 视口边界钳制),不再受顶栏 overflow-hidden 裁切;
           ignoreOutsideSelector 保住皮肤导入弹窗与确认弹窗(createPortal 到 body)内点击与 Esc 不误关主题弹层。 */}
@@ -857,7 +873,7 @@ function ShowChatAvatarToggle() {
     <div className="w-full flex items-center gap-2 py-1">
       <div className="flex-1 min-w-0">
         <div className="text-[0.75rem] text-ink font-body font-medium">显示对话头像</div>
-        <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">默认无头像极简排版，开启后显示消息头像</div>
+        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">默认无头像极简排版，开启后显示消息头像</div>
       </div>
       <button
         type="button"
@@ -897,11 +913,11 @@ function ChatModeToggle() {
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5 text-[0.75rem] text-ink font-body font-medium">
           <span>纯聊天模式</span>
-          <kbd className="px-1 py-0.25 rounded border border-canvas-deep bg-canvas-warm text-[0.625rem] font-mono text-ink-faint">
+          <kbd className="px-1 py-0.25 rounded border border-canvas-deep bg-canvas-warm text-[0.75rem] font-mono text-ink-faint">
             {isMac ? '⌘⇧C' : 'Ctrl+Shift+C'}
           </kbd>
         </div>
-        <div className="text-[0.6875rem] text-ink-faint font-body leading-tight">隐藏思考、工具、产物条与账单，只留纯净对话正文</div>
+        <div className="text-[0.75rem] text-ink-faint font-body leading-tight">隐藏思考、工具、产物条与账单，只留纯净对话正文</div>
       </div>
       <span className={`shrink-0 w-8 h-[18px] rounded-full transition-colors relative ${chatMode ? 'bg-accent' : 'bg-canvas-sunken'}`}>
         <span className={`absolute top-[2px] w-[14px] h-[14px] rounded-full bg-white shadow transition-all ${chatMode ? 'left-[16px]' : 'left-[2px]'}`} />
@@ -911,9 +927,9 @@ function ChatModeToggle() {
 }
 
 const UI_DENSITY_OPTIONS = [
-  { id: 'compact', label: '紧凑' },
+  { id: 'compact', label: '紧密' },
   { id: 'balanced', label: '标准' },
-  { id: 'relaxed', label: '疏朗' },
+  { id: 'relaxed', label: '宽松' },
 ];
 
 function DensityPicker() {
@@ -922,12 +938,12 @@ function DensityPicker() {
   return (
     <div className="space-y-1.5">
       <div className="flex items-center gap-2">
-        <SlidersHorizontal size={12} className="text-ink-muted shrink-0" />
-        <span className="text-[0.75rem] text-ink font-body font-medium">空间呼吸密度</span>
-        <span className="ml-auto text-[0.6875rem] text-ink-faint font-body">行高与留白</span>
+        <SlidersHorizontal size={14} className="text-ink-muted shrink-0" />
+        <span className="text-[length:var(--fs-ui)] text-ink font-body font-medium">布局紧凑度</span>
+        <span className="ml-auto text-[length:var(--fs-meta)] text-ink-faint font-body">行高与留白</span>
       </div>
       <div
-        aria-label="空间呼吸密度"
+        aria-label="布局紧凑度"
         data-testid="appearance-density-group"
         className="flex items-center gap-1 rounded-panel bg-canvas-warm p-0.5"
       >
@@ -985,7 +1001,7 @@ function HomeMotionToggle() {
       <Sparkles size={12} className="text-ink-muted shrink-0" />
       <div className="flex-1 min-w-0">
         <div className="text-[0.75rem] text-ink font-body font-medium">首页动效</div>
-        <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">关闭后版画定格静帧、古诗词停止自动轮播</div>
+        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">关闭后版画定格静帧、古诗词停止自动轮播</div>
       </div>
       <button
         type="button"
@@ -1113,7 +1129,7 @@ function HomeWeatherControl({ isLocal = true }) {
         <Sun size={12} className="text-ink-muted shrink-0" />
         <div className="flex-1 min-w-0">
           <div className="text-[0.75rem] text-ink font-body font-medium">同步首页实时天气</div>
-          <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">
+          <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
             {isLocal
               ? '默认纯离线（零外部请求），开启并确认城市后按实时气象同步首页版画与古诗词'
               : (cityMasked
@@ -1182,7 +1198,7 @@ function HomeWeatherControl({ isLocal = true }) {
             )}
           </div>
           {error && (
-            <div role="alert" className="text-[0.6875rem] text-error font-body leading-snug">
+            <div role="alert" className="text-[0.75rem] text-error font-body leading-snug">
               {error}
             </div>
           )}
@@ -1206,7 +1222,7 @@ function ResetLayoutDimsRow() {
     <div className="pt-2 border-t border-canvas-deep/60 flex items-center justify-between gap-2">
       <div className="min-w-0">
         <div className="text-[0.75rem] text-ink font-body font-medium">布局与列宽</div>
-        <div className="text-[0.6875rem] text-ink-faint font-body leading-tight">恢复侧栏、分屏与设置窗默认尺寸</div>
+        <div className="text-[0.75rem] text-ink-faint font-body leading-tight">恢复侧栏、分屏与设置窗默认尺寸</div>
       </div>
       <button
         type="button"
@@ -1237,7 +1253,7 @@ function HomeMinimalToggle() {
       <EyeOff size={12} className="text-ink-muted shrink-0" />
       <div className="min-w-0 flex-1">
         <div className="text-[0.75rem] text-ink font-body font-medium">简洁首页</div>
-        <div className="text-[0.6875rem] text-ink-faint font-body leading-tight">隐藏首页热力图与用量概览，只保留问候语与输入框，避免遮挡皮肤背景形象</div>
+        <div className="text-[0.75rem] text-ink-faint font-body leading-tight">隐藏首页热力图与用量概览，只保留问候语与输入框，避免遮挡皮肤背景形象</div>
       </div>
       <span className={`shrink-0 w-8 h-[18px] rounded-full transition-colors relative ${hideHomeUsage ? 'bg-accent' : 'bg-canvas-sunken'}`}>
         <span className={`absolute top-[2px] w-[14px] h-[14px] rounded-full bg-white shadow transition-all ${hideHomeUsage ? 'left-[16px]' : 'left-[2px]'}`} />
@@ -1263,7 +1279,7 @@ function LoadingStylePicker() {
       <div className="flex items-center gap-2">
         <Loader2 size={12} className="text-ink-muted" />
         <span className="text-[0.75rem] text-ink font-body font-medium">加载动画</span>
-        <span className="ml-auto text-[0.6875rem] text-ink-faint font-body">AI 思考时的指示样式</span>
+        <span className="ml-auto text-[0.75rem] text-ink-faint font-body">AI 思考时的指示样式</span>
       </div>
       <div role="radiogroup" aria-label="加载动画样式" className="grid grid-cols-4 gap-1.5 max-h-[220px] overflow-y-auto pr-0.5">
         {LOADING_OPTIONS.map((opt) => {
@@ -1273,14 +1289,14 @@ function LoadingStylePicker() {
               role="radio" aria-checked={active ? 'true' : 'false'} data-loading-option={opt.id}
               className={`flex flex-col items-center gap-1 px-1 py-2 rounded-lg border transition-all hover:bg-canvas-warm ${active ? 'border-accent ring-1 ring-accent/40 bg-accent/8' : 'border-canvas-deep'}`}>
               <span className="h-6 flex items-center justify-center text-accent"><LoadingMark size={20} variant={opt.id} /></span>
-              <span className="text-[0.6875rem] text-ink-faint font-body leading-none truncate max-w-full">{opt.label}</span>
+              <span className="text-[0.75rem] text-ink-faint font-body leading-none truncate max-w-full">{opt.label}</span>
             </button>
           );
         })}
       </div>
       <div className="flex items-center gap-2 pt-1">
         <span className="text-[0.75rem] text-ink font-body font-medium">转速</span>
-        <span className="ml-auto text-[0.6875rem] text-ink-faint font-body">随机与旋转类动画的速度</span>
+        <span className="ml-auto text-[0.75rem] text-ink-faint font-body">随机与旋转类动画的速度</span>
       </div>
       <div role="radiogroup" aria-label="加载动画转速" className="grid grid-cols-3 gap-1.5">
         {LOADING_SPEED_OPTIONS.map((opt) => {
@@ -1658,6 +1674,8 @@ const PANEL_MAP = {
   artifacts: { label: '会话产物（Artifacts）', icon: Layers, component: ArtifactsPanel },
   // r338 统一右侧「浏览器」面板（合并原 preview + browser）：排在 artifacts 后、settings 前，保持 Cmd/Ctrl+1..9/0 与默认 4 格不变。
   browser: { label: '浏览器', icon: Globe, component: WorkBrowserPanel },
+  // r352 M4: 左栏「扩展」三合一（MCP · 技能 · 插件）快捷入口（点开定向设置中心「扩展」页）
+  extensions: { label: '扩展（MCP · 技能 · 插件）', icon: Wrench, component: MCPPanel },
   // 文案改名(用户指定,仅显示名,id/组件/事件不动):坞入口叫「设置」,本面板入口叫「通用」。
   settings: { label: '通用', icon: Settings, component: SettingsPanel },
 };
@@ -1836,9 +1854,9 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
           title={titleText}
           className="h-7 px-2 rounded-control cg-hover text-[0.8125rem] font-body text-ink flex items-center gap-1.5 min-w-0 transition-colors"
         >
-          <FolderOpen size={13} className="text-ink-muted shrink-0" />
+          <FolderOpen size={16} className="text-ink-muted shrink-0" />
           <span className="ctrl-label truncate max-w-[140px]">{label}</span>
-          <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
+          <ChevronDown size={14} className="ctrl-caret text-ink-faint shrink-0" />
         </button>
       )}
       <AnchoredPopover
@@ -1898,7 +1916,7 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
                 className={`w-full text-left px-3 py-1.5 text-[0.8125rem] font-body flex items-center justify-between gap-2 hover:bg-canvas-warm transition-colors ${active ? 'bg-accent/10 text-accent font-medium' : 'text-ink-soft'}`}
               >
                 <span className="min-w-0 flex-1 truncate font-body">{formatPathShort(p.path)}</span>
-                {p.isWorktree && <span className="shrink-0 text-[0.6875rem] px-1 py-px rounded bg-canvas-deep/60 text-ink-faint font-mono">WT</span>}
+                {p.isWorktree && <GitBranch size={12} className="shrink-0 text-accent" title="独立分支工作树" />}
                 {active && <Check size={12} className="shrink-0 text-accent" />}
               </button>
             );
@@ -1939,7 +1957,7 @@ function useIsMobile() {
   return isMobile;
 }
 
-function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, settingsOpen = false, onToggleSettings = null, isMobile, onNewChat = null, updateNotice = null, jumpToUpdate = null, attentionCount = 0, renderDesktopTopbar = null }) {
+function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, settingsOpen = false, activeSettingsTab = null, activeSettingsSection = null, onToggleSettings = null, isMobile, onNewChat = null, updateNotice = null, jumpToUpdate = null, attentionCount = 0, renderDesktopTopbar = null }) {
   const sidebarRef = useRef(null);
   const rightShellRef = useRef(null);
   const isMacPlatform = useMemo(() => (
@@ -2191,6 +2209,8 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
       pinned={pinnedPanels}
       rightPanel={rightPanel}
       settingsOpen={settingsOpen}
+      activeSettingsTab={settingsOpen ? activeSettingsTab : null}
+      activeSettingsSection={settingsOpen ? activeSettingsSection : null}
       onTogglePanel={toggleRightPanel}
       onToggleSettings={onToggleSettings}
       onNewChat={onNewChat}
@@ -2209,6 +2229,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
             <aside
               ref={sidebarRef}
               data-cgui="sidebar"
+              data-tour="section-sidebar"
               style={{ width: sidebarWidth }}
               className="sidebar-flank shrink-0 flex flex-col overflow-hidden"
             >
@@ -2240,9 +2261,9 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                   data-tour="sidebar-new-session"
                   onClick={() => onNewChat?.()}
                   title={isMacPlatform ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
-                  className="w-full min-h-[36px] px-3 py-2 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[0.8125rem] font-medium font-body flex items-center gap-2 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+                  className="w-full min-h-[calc(var(--row-h)+4px)] px-3 py-1.5 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[length:var(--fs-prose)] font-medium font-body flex items-center gap-2.5 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
                 >
-                  <Plus size={15} className="shrink-0 text-ink-soft" />
+                  <Plus size={16} className="shrink-0 text-ink-soft" />
                   <span className="truncate">新建对话</span>
                 </button>
               </div>
@@ -2253,6 +2274,8 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                 onReorder={reorderPinned}
                 onReset={resetPinned}
                 rightPanel={rightPanel}
+                activeSettingsTab={settingsOpen ? activeSettingsTab : null}
+                activeSettingsSection={settingsOpen ? activeSettingsSection : null}
                 onTogglePanel={toggleRightPanel}
                 panelStatusMap={panelStatusMap}
               />
@@ -2292,6 +2315,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
             >
               {/* 始终保持 SplitMain 挂载（扩大主区时以 display:none 保活会话草稿、流状态与滚动位置） */}
               <main
+                data-tour="section-main-chat"
                 className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden"
                 style={budget.expanded ? { display: 'none' } : undefined}
               >
@@ -2331,6 +2355,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                   <div
                     ref={rightShellRef}
                     data-testid="right-panel-shell"
+                    data-tour="section-right-panel"
                     data-panel-mode={budget.expanded ? 'expanded' : budget.rightOverlay ? 'overlay' : 'docked'}
                     style={
                       budget.expanded
@@ -2989,7 +3014,7 @@ function RightPanel({ panelId, onClose, width, isOverlay = false, isExpanded = f
         isExpanded={isExpanded}
         onToggleExpand={onToggleExpand}
       />
-      <div className="cgui-stage-body flex-1 min-h-0 overflow-hidden">
+      <div className="cgui-stage-body flex-1 min-h-0 flex flex-col overflow-hidden">
         <React.Suspense
           fallback={(
             <div className="h-full flex items-center justify-center gap-1.5 text-xs text-ink-faint font-body">
@@ -3290,11 +3315,12 @@ export const SessionItem = React.memo(function SessionItem({
             subagentCount: session.subagents?.length,
             timeText: formatDate(session.lastActivity),
           })}
-          className={`sidebar-item cgui-cds-soft relative w-full text-left pl-3 pr-2.5 py-2 rounded-lg mb-0.5 cursor-pointer flex items-center gap-1.5 min-w-0 ${
+          className={`sidebar-item cgui-cds-soft relative w-full text-left min-h-[var(--row-h)] pl-3 pr-2.5 py-1 rounded-lg cursor-pointer flex items-center gap-1.5 min-w-0 ${
             selMode
               ? (checked ? 'bg-accent/10' : '')
               : (isSelected ? 'active text-ink font-medium' : '')
           }`}
+          style={{ marginBottom: 'var(--row-gap)' }}
         >
           {/* r11-⑪:单行化——模型/消息数/子任务数/完整时间收进原生 title tooltip。
               r11-p3-2b(dsh 实拍对齐):行首=单一窄固定槽(10px 点位 + gap-1.5 = 16px 列),
@@ -3322,7 +3348,7 @@ export const SessionItem = React.memo(function SessionItem({
             <span
               data-testid="session-side-branch-badge"
               title={`包含 ${childSideBranches.length} 条支线会话`}
-              className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-accent/12 text-accent text-[0.6875rem] font-mono tabular-nums shrink-0"
+              className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-accent/12 text-accent text-[0.75rem] font-mono tabular-nums shrink-0"
             >
               {hasCollapsedBranchAlert && <span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse shrink-0" />}
               <span>{childSideBranches.length}</span>
@@ -3330,7 +3356,7 @@ export const SessionItem = React.memo(function SessionItem({
           )}
           {archivedParentBranch && (
             <span
-              className="inline-flex items-center px-1.5 py-px rounded bg-amber-500/12 text-amber-700 text-[0.6875rem] font-body shrink-0"
+              className="inline-flex items-center px-1.5 py-px rounded bg-amber-500/12 text-amber-700 text-[0.75rem] font-body shrink-0"
               title="所属主会话已归档，该活跃支线独立显示"
             >
               来自已归档主会话
@@ -3338,7 +3364,7 @@ export const SessionItem = React.memo(function SessionItem({
           )}
           {session.worktreeBranch && (
             <span
-              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-[10px] font-mono text-ink-muted max-w-[96px] truncate shrink-0"
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-[0.75rem] font-mono text-ink-muted max-w-[96px] truncate shrink-0"
               title={`Worktree 分支：${session.worktreeBranch}`}
             >
               <GitBranch size={9} className="text-accent shrink-0" />
@@ -3666,10 +3692,8 @@ function HomeState({ tabIndex = 0 }) {
   // r349 M7: 全场景 Δy===0.0px 零位移锚定 ref 与方案 A 透明底垫状态
   const homeShellRef = useRef(null);
   const homeStageRef = useRef(null);
-  const wtRowWrapRef = useRef(null);
   const attachWrapRef = useRef(null);
   const usageDrawerRef = useRef(null);
-  const wtDeltaHRef = useRef(0);
   const [lockedTopPad, setLockedTopPad] = useState(48);
   const [floorSpacerPx, setFloorSpacerPx] = useState(0);
   const floorSpacerRef = useRef(0);
@@ -3759,14 +3783,42 @@ function HomeState({ tabIndex = 0 }) {
   }, []);
   const [attachmentError, setAttachmentError] = useState('');
   const [restoredOrphan, setRestoredOrphan] = useState(null);
-  // r333: 新建会话首页一键隔离 Git Worktree 状态（对已是 Worktree 的项目自动禁用防套娃）
-  const [isolateWorktree, setIsolateWorktree] = useState(false);
+  // r352 M10: 新建会话首页紧凑运行模式轻选单（响应式 Fail-Closed + 默认模式竞态兜底）
+  const homeRemoteAuth = useStore((s) => s.remoteAuth);
+  const isHomeRestricted = !homeRemoteAuth?.resolved || homeRemoteAuth?.isLocal !== true;
+  const [isolateWorktree, setIsolateWorktree] = useState(() => !isHomeRestricted && getWorktreeDefaultMode() === 'worktree');
+  const homeUserPickedModeRef = useRef(false);
+  useEffect(() => {
+    if (!isHomeRestricted && !homeUserPickedModeRef.current && getWorktreeDefaultMode() === 'worktree') {
+      setIsolateWorktree(true);
+    }
+  }, [isHomeRestricted]);
+  const [wtMenuOpen, setWtMenuOpen] = useState(false);
+  const [wtCustomOpen, setWtCustomOpen] = useState(false);
   const [wtCustomName, setWtCustomName] = useState('');
+  const [wtCustomBase, setWtCustomBase] = useState('');
   const [wtCreating, setWtCreating] = useState(false);
   const [wtError, setWtError] = useState('');
   const [wtNotice, setWtNotice] = useState('');
+  const [homeGitSummary, setHomeGitSummary] = useState(null);
+  const [homeGitProbing, setHomeGitProbing] = useState(false);
+  const wtMenuBtnRef = useRef(null);
+  const cwdEpochRef = useRef(0);
+  const homeGitProbePromiseRef = useRef(null);
+  const homeSendingRef = useRef(false);
   const homeFileInputRef = useRef(null);
   const homeInputRef = useRef(null);
+  useEffect(() => {
+    const syncPrefs = () => {
+      if (isHomeRestricted) {
+        setIsolateWorktree(false);
+        return;
+      }
+      setIsolateWorktree(getWorktreeDefaultMode() === 'worktree');
+    };
+    window.addEventListener(WT_PREFS_EVENT, syncPrefs);
+    return () => window.removeEventListener(WT_PREFS_EVENT, syncPrefs);
+  }, [isHomeRestricted]);
   useEffect(() => {
     try {
       if (text) localStorage.setItem(HOME_DRAFT_STORAGE_KEY, text);
@@ -3875,12 +3927,53 @@ function HomeState({ tabIndex = 0 }) {
     [projects, hiddenHashes, focusedProjectHash]);
   // selectedProject 仍按原样传:用户显式打开的隐藏项目(侧栏窗格豁免同理)不该被踢掉。
   const project = pickHomeProject({ chosenHash, focusedProjectHash, projects: visibleProjects, selectedProject });
-  const isCurrentWorktree = Boolean(project?.isWorktree || WORKTREE_PATH_RE.test(project?.path || ''));
+  const isCurrentWorktree = Boolean(
+    project?.isWorktree
+    || WORKTREE_PATH_RE.test(project?.path || '')
+    || homeGitSummary?.isWorktree,
+  );
   useEffect(() => {
-    if (isCurrentWorktree && isolateWorktree) setIsolateWorktree(false);
+    const epoch = ++cwdEpochRef.current;
+    setWtMenuOpen(false);
     setWtError('');
     setWtNotice('');
-  }, [isCurrentWorktree, project?.hash]);
+    // 公网受限模式可能将 $HOME 下工作区脱敏为 ~/...，非绝对路径不发本机 worktree 探测避免 400
+    if (!project?.path || !/^(?:\/|[A-Za-z]:[\\/])/.test(project.path)) {
+      setHomeGitSummary(null);
+      setHomeGitProbing(false);
+      homeGitProbePromiseRef.current = null;
+      return undefined;
+    }
+    const ac = new AbortController();
+    setHomeGitSummary(null);
+    setHomeGitProbing(true);
+    const probePromise = fetch(`/api/worktree/session-summary?cwd=${encodeURIComponent(project.path)}`, {
+      cache: 'no-store',
+      signal: ac.signal,
+    })
+      .then((r) => (r.ok ? r.json().catch(() => null) : null))
+      .then((d) => {
+        if (cwdEpochRef.current !== epoch || ac.signal.aborted) return null;
+        const normalized = d && typeof d === 'object' ? d : { isGitRepo: false, isWorktree: false };
+        setHomeGitSummary(normalized);
+        setHomeGitProbing(false);
+        return normalized;
+      })
+      .catch(() => {
+        if (cwdEpochRef.current !== epoch || ac.signal.aborted) return null;
+        const fallback = { isGitRepo: false, isWorktree: false };
+        setHomeGitSummary(fallback);
+        setHomeGitProbing(false);
+        return fallback;
+      });
+    homeGitProbePromiseRef.current = { epoch, promise: probePromise };
+    return () => {
+      ac.abort();
+    };
+  }, [project?.hash, project?.path]);
+  useEffect(() => {
+    if ((isCurrentWorktree || isHomeRestricted) && isolateWorktree) setIsolateWorktree(false);
+  }, [isCurrentWorktree, isHomeRestricted, isolateWorktree]);
   // ── 斜杠命令(与会话内同一套) ──────────────────────────────
   // cwd = 所选项目路径(它就是新会话的 cwd),项目级命令随项目切换重取;
   // focus 重取:切走再切回 / 终端 cc switch 换了 provider 后,列表与置灰状态跟着变。
@@ -4048,142 +4141,171 @@ function HomeState({ tabIndex = 0 }) {
     || (homeChips.length > 0 && canSendAnnotatedMessage({ text, chips: homeChips })),
   );
   const submit = async () => {
-    if (wtCreating || homeSendingCtxRef.current) return;
+    if (homeSendingRef.current || wtCreating || homeSendingCtxRef.current) return;
     if (!project || attachmentBlockReason(attachments)) return;
-    const currentHomeChips = useStore.getState().draftContextChips?.[HOME_DRAFT_KEY] || EMPTY_CONTEXT_CHIPS;
-    if (currentHomeChips.length > 0 && useStore.getState().remoteAccessProfile === 'readonly-approve') {
-      const msg = '当前为公网只读模式（readonly-approve），禁止标注上传与发送';
-      setAttachmentError(msg);
-      useStore.getState().setContextChipNotice({ level: 'warning', text: msg });
-      return;
-    }
-    if (currentHomeChips.length > 0 && !text.trim() && attachments.length === 0 && !canSendAnnotatedMessage({ text, chips: currentHomeChips })) {
-      useStore.getState().setContextChipNotice({
-        level: 'info',
-        text: '请先补充批注、画布文字或左侧修改指令后再发送',
-      });
-      homeInputRef.current?.focus();
-      return;
-    }
-
-    let built = null;
-    if (currentHomeChips.length > 0) {
-      homeSendingCtxRef.current = true;
-      setHomeSendingCtx(true);
-      try {
-        await waitForPendingCanvasRecompose(HOME_DRAFT_KEY);
-        const stNow = useStore.getState();
-        const latestChips = stNow.draftContextChips?.[HOME_DRAFT_KEY] || EMPTY_CONTEXT_CHIPS;
-        const canvasSnapshots = stNow.draftCanvasSnapshots?.[HOME_DRAFT_KEY] || {};
-        const packed = await buildContextAwareMessage({
-          text,
-          chips: latestChips,
-          normalAttachments: attachments,
-          canvasSnapshots,
-          uploadBlobFn: uploadAnnotatedBlob,
-        });
-        built = buildAttachmentMessage(packed.text, packed.attachments);
-      } catch (err) {
-        setAttachmentError(`上下文打包失败：${err?.message || '未知错误'}`);
+    const capturedCwdEpoch = cwdEpochRef.current;
+    homeSendingRef.current = true;
+    try {
+      const currentHomeChips = useStore.getState().draftContextChips?.[HOME_DRAFT_KEY] || EMPTY_CONTEXT_CHIPS;
+      if (currentHomeChips.length > 0 && useStore.getState().remoteAccessProfile === 'readonly-approve') {
+        const msg = '当前为公网只读模式（readonly-approve），禁止标注上传与发送';
+        setAttachmentError(msg);
+        useStore.getState().setContextChipNotice({ level: 'warning', text: msg });
         return;
-      } finally {
-        homeSendingCtxRef.current = false;
-        setHomeSendingCtx(false);
       }
-    } else {
-      built = buildAttachmentMessage(guardPlainTextAgainstEnvelope(text), attachments);
-    }
-    if (!built) return;
-    setWtError('');
-    setWtNotice('');
-
-    let targetProject = project;
-    let createdWorktreeMeta = null;
-    if (isolateWorktree && !isCurrentWorktree) {
-      if (!(await ensureWorkspaceTrusted(project.path))) return;
-      setWtCreating(true);
-      try {
-        const payload = { cwd: project.path };
-        if (wtCustomName !== '') payload.name = wtCustomName;
-        const r = await fetch('/api/worktree', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
+      if (currentHomeChips.length > 0 && !text.trim() && attachments.length === 0 && !canSendAnnotatedMessage({ text, chips: currentHomeChips })) {
+        useStore.getState().setContextChipNotice({
+          level: 'info',
+          text: '请先补充批注、画布文字或左侧修改指令后再发送',
         });
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok) {
-          setWtError(d.error || `创建隔离 Worktree 失败 (HTTP ${r.status})`);
+        homeInputRef.current?.focus();
+        return;
+      }
+
+      let built = null;
+      if (currentHomeChips.length > 0) {
+        homeSendingCtxRef.current = true;
+        setHomeSendingCtx(true);
+        try {
+          await waitForPendingCanvasRecompose(HOME_DRAFT_KEY);
+          const stNow = useStore.getState();
+          const latestChips = stNow.draftContextChips?.[HOME_DRAFT_KEY] || EMPTY_CONTEXT_CHIPS;
+          const canvasSnapshots = stNow.draftCanvasSnapshots?.[HOME_DRAFT_KEY] || {};
+          const packed = await buildContextAwareMessage({
+            text,
+            chips: latestChips,
+            normalAttachments: attachments,
+            canvasSnapshots,
+            uploadBlobFn: uploadAnnotatedBlob,
+          });
+          built = buildAttachmentMessage(packed.text, packed.attachments);
+        } catch (err) {
+          setAttachmentError(`上下文打包失败：${err?.message || '未知错误'}`);
           return;
+        } finally {
+          homeSendingCtxRef.current = false;
+          setHomeSendingCtx(false);
         }
-        if (d.reusedBranch) {
-          const msg = `已复用已有本地分支 ${d.branch}（保留其既有提交历史）。`;
-          setWtNotice(msg);
-          useStore.getState().showWorktreeNotice(msg);
-        }
-        targetProject = {
-          hash: d.projectHash,
-          path: d.path,
-          isWorktree: true,
-          sessionCount: 0,
-          lastActivity: new Date().toISOString(),
-        };
-        createdWorktreeMeta = { isWorktree: true, worktreeBranch: d.branch || null };
-      } catch (err) {
-        setWtError(`创建隔离 Worktree 失败：${err?.message || '网络异常'}`);
-        return;
-      } finally {
-        setWtCreating(false);
+      } else {
+        built = buildAttachmentMessage(guardPlainTextAgainstEnvelope(text), attachments);
       }
-    }
+      if (!built) return;
+      if (cwdEpochRef.current !== capturedCwdEpoch) return;
+      setWtError('');
+      setWtNotice('');
 
-    const st = useStore.getState();
-    if (createdWorktreeMeta) {
-      st.setSelectedProject(targetProject);
-      st.ensureProjectExpanded(targetProject.hash);
-      st.fetchProjects();
+      // r352 M10: 默认 worktree 模式竞态兜底（最多等 2000ms 让当前目录 Git 探测落定；切目录立即取消；非 Git/超时安全回落本地直改）
+      let resolvedGit = homeGitSummary;
+      if (isolateWorktree && !isHomeRestricted && !isCurrentWorktree && !resolvedGit) {
+        const activeProbe = homeGitProbePromiseRef.current;
+        if (activeProbe && activeProbe.epoch === capturedCwdEpoch && activeProbe.promise) {
+          resolvedGit = await Promise.race([
+            activeProbe.promise,
+            new Promise((resolve) => setTimeout(() => resolve(null), 2000)),
+          ]);
+        }
+        if (cwdEpochRef.current !== capturedCwdEpoch) return;
+      }
+
+      const canCreateWorktree = Boolean(
+        isolateWorktree
+        && !isHomeRestricted
+        && !isCurrentWorktree
+        && resolvedGit?.isGitRepo === true
+        && !resolvedGit?.isWorktree,
+      );
+
+      let targetProject = project;
+      let createdWorktreeMeta = null;
+      if (canCreateWorktree) {
+        if (!(await ensureWorkspaceTrusted(project.path))) return;
+        if (cwdEpochRef.current !== capturedCwdEpoch) return;
+        setWtCreating(true);
+        try {
+          const payload = { cwd: project.path };
+          const trimmedName = wtCustomName.trim();
+          const trimmedBase = wtCustomBase.trim();
+          if (trimmedName) {
+            payload.name = trimmedName;
+          } else {
+            const autoName = buildAutoWorktreeName(getWorktreeNamePrefix());
+            if (autoName) payload.name = autoName;
+          }
+          if (trimmedBase) payload.base = trimmedBase;
+          const r = await fetch('/api/worktree', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const d = await r.json().catch(() => ({}));
+          if (cwdEpochRef.current !== capturedCwdEpoch) return;
+          if (!r.ok) {
+            setWtError(d.error || `创建独立分支工作树失败 (HTTP ${r.status})`);
+            return;
+          }
+          if (d.reusedBranch) {
+            const msg = `已复用已有本地分支 ${d.branch}（保留其既有提交历史）。`;
+            setWtNotice(msg);
+            useStore.getState().showWorktreeNotice(msg);
+          }
+          targetProject = {
+            hash: d.projectHash,
+            path: d.path,
+            isWorktree: true,
+            sessionCount: 0,
+            lastActivity: new Date().toISOString(),
+          };
+          createdWorktreeMeta = { isWorktree: true, worktreeBranch: d.branch || null };
+        } catch (err) {
+          setWtError(`创建独立分支工作树失败：${err?.message || '网络异常'}`);
+          return;
+        } finally {
+          setWtCreating(false);
+        }
+      }
+
+      const st = useStore.getState();
+      if (createdWorktreeMeta) {
+        st.setSelectedProject(targetProject);
+        st.ensureProjectExpanded(targetProject.hash);
+        st.fetchProjects();
+      }
+      const _did = newDraftId();
+      seedNewSessionDefaults(targetProject.hash, _did);
+      const _rawDraft = buildHomeDraft(targetProject, _did);
+      if (!_rawDraft) return;
+      const _homeDraft = createdWorktreeMeta ? { ..._rawDraft, ...createdWorktreeMeta } : _rawDraft;
+      st.migrateSessionKey(HOME_DRAFT_KEY, queueKeyFor(_homeDraft), true);
+      const homeDraftArgs = {
+        store: st,
+        sessionKey: queueKeyFor(_homeDraft),
+        envelope: {
+          text: built.prompt,
+          queuedAt: Date.now(),
+          opts: { meta: attachmentMetaForPersistence(built.meta) },
+        },
+        tabIndex,
+        draft: _homeDraft,
+      };
+      const queued = restoredOrphan
+        ? enqueueRestoredHomeDraft({
+          ...homeDraftArgs,
+          orphanQueueKey: restoredOrphan.queueKey,
+          orphanQueueId: restoredOrphan.queueId,
+        })
+        : enqueueHomeDraft(homeDraftArgs);
+      if (!queued) {
+        setAttachmentError(queueSaveFailedNotice({ hasAttachments: attachments.length > 0, fromComposer: true }));
+        return;
+      }
+      try { localStorage.removeItem(HOME_DRAFT_STORAGE_KEY); } catch {}
+      setText(() => '');
+      useStore.getState().setDraftAttachments(HOME_DRAFT_KEY, []);
+      useStore.getState().clearDraftContextChips(HOME_DRAFT_KEY);
+      setRestoredOrphan(null);
+    } finally {
+      homeSendingRef.current = false;
     }
-    // r31:先领 draftId 再 seed —— seed 要写到 `draft-<hash>-<draftId>`(窗格 permKey)才被
-    // 读到,否则落到旧形态 `draft-<hash>` 孤儿键,新建会话不继承思考强度。
-    const _did = newDraftId();
-    seedNewSessionDefaults(targetProject.hash, _did); // 与侧栏新建同一 seed(力度继承/权限 default)
-    // r26-B5:先造 draft 再入队 —— 队列键带 draftId,与同项目其他 draft 窗格隔离。
-    const _rawDraft = buildHomeDraft(targetProject, _did);
-    if (!_rawDraft) return; // 项目缺 path 造不出 draft(旧代码会入队后清空窗格,键还匹配不上)
-    const _homeDraft = createdWorktreeMeta ? { ..._rawDraft, ...createdWorktreeMeta } : _rawDraft;
-    // r80(A1) / r346:把首页在 HOME_DRAFT_KEY 选的模型与单次权限覆写交接到这条真 draft 键上,
-    // 后续由既有 init 迁移落到真 sessionId。migrateSessionKey 搬完即删源键,下一次回到 Home
-    // 是干净的新建默认;若首页未单次切过权限,则保留 seedNewSessionDefaults 写入的 defaultPermissionMode。
-    st.migrateSessionKey(HOME_DRAFT_KEY, queueKeyFor(_homeDraft), true);
-    // 队列信封是首页与正常输入框共用的公开形态；先持久化成功，才能切换 pane。
-    const homeDraftArgs = {
-      store: st,
-      sessionKey: queueKeyFor(_homeDraft),
-      envelope: {
-        text: built.prompt,
-        queuedAt: Date.now(),
-        opts: { meta: attachmentMetaForPersistence(built.meta) },
-      },
-      tabIndex,
-      draft: _homeDraft,
-    };
-    const queued = restoredOrphan
-      ? enqueueRestoredHomeDraft({
-        ...homeDraftArgs,
-        orphanQueueKey: restoredOrphan.queueKey,
-        orphanQueueId: restoredOrphan.queueId,
-      })
-      : enqueueHomeDraft(homeDraftArgs);
-    if (!queued) {
-      // r149 S6:走到这里 = 落盘失败且自动腾空间重试后仍失败(见 persistQueueSnapshot)。没带附件时不提附件。
-      setAttachmentError(queueSaveFailedNotice({ hasAttachments: attachments.length > 0, fromComposer: true }));
-      return;
-    }
-    // r265(R247-2):提交成功后同步清空首页文字草稿与持久化附件(窗格随即切至新草稿卸载 HomeState),防止下次回到首页残留已发内容。
-    try { localStorage.removeItem(HOME_DRAFT_STORAGE_KEY); } catch {}
-    setText(() => '');
-    useStore.getState().setDraftAttachments(HOME_DRAFT_KEY, []);
-    useStore.getState().clearDraftContextChips(HOME_DRAFT_KEY);
-    setRestoredOrphan(null);
   };
   const submitRef = useRef(submit);
   submitRef.current = submit;
@@ -4227,10 +4349,9 @@ function HomeState({ tabIndex = 0 }) {
       if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       const shellH = shell.clientHeight || 0;
       if (shellH <= 0) return;
-      const wtH = wtRowWrapRef.current?.offsetHeight || 0;
       const attachH = attachWrapRef.current?.offsetHeight || 0;
       const drawerH = usageDrawerRef.current?.offsetHeight || 0;
-      const baseH = Math.max(120, stage.offsetHeight - wtH - attachH - drawerH);
+      const baseH = Math.max(120, stage.offsetHeight - attachH - drawerH);
       const free = Math.max(0, shellH - baseH - 16);
       const nextPad = Math.max(18, Math.min(Math.round(free * 0.42), Math.max(18, shellH - baseH - 20)));
       setLockedTopPad((prev) => (Math.abs(prev - nextPad) <= 1 ? prev : nextPad));
@@ -4258,15 +4379,7 @@ function HomeState({ tabIndex = 0 }) {
     };
   }, [hideHomeUsage, uiDensity, paneCount]);
 
-  // 缓存首次展开 Worktree 输入行的增量高度
-  useLayoutEffect(() => {
-    if (isolateWorktree && !isCurrentWorktree) {
-      const h = wtRowWrapRef.current?.offsetHeight || 0;
-      if (h > 0) wtDeltaHRef.current = h;
-    }
-  }, [isolateWorktree, isCurrentWorktree]);
-
-  // 方案 A 透明底垫：收起热力图或关闭 Worktree 且处于已滚动态时，瞬间托住 scrollHeight >= scrollTop + clientHeight 防弹回
+  // 方案 A 透明底垫：收起热力图且处于已滚动态时，瞬间托住 scrollHeight >= scrollTop + clientHeight 防弹回
   const stabilizeBeforeCollapse = useCallback((collapsingHeight) => {
     const shell = homeShellRef.current;
     const stage = homeStageRef.current;
@@ -4287,14 +4400,8 @@ function HomeState({ tabIndex = 0 }) {
     setUsageOpen(Boolean(nextOpen));
   }, [usageOpen, stabilizeBeforeCollapse]);
 
-  const handleToggleWorktree = useCallback(() => {
-    setWtError('');
-    if (isolateWorktree && !isCurrentWorktree) {
-      const wh = wtRowWrapRef.current?.offsetHeight || wtDeltaHRef.current || 0;
-      stabilizeBeforeCollapse(wh);
-    }
-    setIsolateWorktree((v) => !v);
-  }, [isolateWorktree, isCurrentWorktree, stabilizeBeforeCollapse]);
+  const isHomeNotGit = Boolean(homeGitSummary && homeGitSummary.isGitRepo === false && !isCurrentWorktree);
+  const effectiveIsolate = Boolean(isolateWorktree && !isCurrentWorktree && !isHomeRestricted && !isHomeNotGit);
 
   const handleHomeShellScroll = useCallback(() => {
     if (floorSpacerRef.current <= 0) return;
@@ -4333,7 +4440,7 @@ function HomeState({ tabIndex = 0 }) {
           marginRight: 'auto',
           marginBottom: 0,
           paddingBottom: '12px',
-          maxWidth: 'var(--cgui-dim-home-col-w, 680px)',
+          maxWidth: 'var(--cgui-dim-home-col-w, 720px)',
         }}
         className="w-full relative flex flex-col items-center shrink-0"
       >
@@ -4418,7 +4525,7 @@ function HomeState({ tabIndex = 0 }) {
             </div>
           )}
           {wtError && (
-            <div role="alert" aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-err px-2.5 py-1.5 text-[11.5px] font-body leading-snug flex items-start justify-between gap-2">
+            <div role="alert" aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-err px-2.5 py-1.5 text-[0.75rem] font-body leading-snug flex items-start justify-between gap-2">
               <span className="break-words">{wtError}</span>
               <button type="button" onClick={() => setWtError('')} aria-label="关闭错误提示" className="shrink-0 opacity-70 hover:opacity-100">
                 <X size={12} />
@@ -4426,13 +4533,13 @@ function HomeState({ tabIndex = 0 }) {
             </div>
           )}
           {wtNotice && (
-            <div aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-warn px-2.5 py-1.5 text-[11.5px] font-body leading-snug">
+            <div aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-warn px-2.5 py-1.5 text-[0.75rem] font-body leading-snug">
               {wtNotice}
             </div>
           )}
         </div>
 
-        <div className="cgui-home-composer cgui-cds-card w-full relative transition-colors">
+        <div data-tour="section-composer" className="cgui-home-composer cgui-cds-card w-full relative transition-colors">
           <div className="px-3 pt-2">
             <ComposerContextChips permKey={HOME_DRAFT_KEY} />
           </div>
@@ -4482,7 +4589,7 @@ function HomeState({ tabIndex = 0 }) {
             aria-label={project ? '输入消息，开始一个新会话… (/ 打开命令)' : '先选择一个工作区'}
             className="w-full bg-transparent px-4 pt-2.5 pb-1 text-[0.875rem] text-ink font-body resize-none focus:outline-none placeholder-ink-ghost"
           />
-          <div className="cgui-composer-tools flex items-center gap-1.5 px-2.5 pb-2.5 pt-1">
+          <div className="cgui-composer-tools flex items-center gap-1 px-2 pb-2 pt-1">
             <ModelSelector compact permKey={HOME_DRAFT_KEY} effortPermKey={null} drop="up" variant="composer" />
             <PermissionModeSelector permKey={HOME_DRAFT_KEY} />
             <button
@@ -4508,11 +4615,11 @@ function HomeState({ tabIndex = 0 }) {
                     openProjectListbox(event.key);
                   }
                 }}
-                className="flex w-full items-center gap-1.5 px-2 py-1 rounded-md border border-canvas-deep/70 hover:bg-canvas-warm text-[0.8125rem] text-ink-soft font-body min-w-0 max-w-full overflow-hidden transition-colors"
+                className="flex w-full items-center gap-1 px-1.5 py-1 rounded-md border border-canvas-deep/70 hover:bg-canvas-warm text-[0.8125rem] text-ink-soft font-body min-w-0 max-w-full overflow-hidden transition-colors"
                 title={project ? formatPath(project.path) : '选择工作区'}
               >
                 <FolderOpen size={12} className="text-ink-faint shrink-0" />
-                <span className="truncate min-w-0 max-w-[200px]">{project ? formatPathShort(project.path) : '选择工作区'}</span>
+                <span className="truncate min-w-0 max-w-[148px]">{project ? formatPathShort(project.path) : '选择工作区'}</span>
                 <ChevronDown size={11} className="ctrl-caret text-ink-faint shrink-0" />
               </button>
               <AnchoredPopover anchorRef={projBtnRef} open={projOpen}
@@ -4541,22 +4648,132 @@ function HomeState({ tabIndex = 0 }) {
                 </button>
               </AnchoredPopover>
             </div>
-            <button
-              type="button"
-              data-testid="home-worktree-toggle"
-              aria-pressed={isolateWorktree && !isCurrentWorktree}
-              disabled={isCurrentWorktree || !project || wtCreating}
-              onClick={handleToggleWorktree}
-              title={isCurrentWorktree ? '当前工作区已是独立 Worktree，无需重复隔离' : '发送首条消息时在独立 Git Worktree 中隔离启动会话'}
-              className={`shrink-0 h-7 px-2 rounded-md border text-[11.5px] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-                isolateWorktree && !isCurrentWorktree
-                  ? 'border-accent bg-accent/12 text-accent'
-                  : 'border-canvas-deep/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
-              }`}
-            >
-              <GitBranch size={12} className="shrink-0" />
-              <span className="whitespace-nowrap">隔离 Worktree</span>
-            </button>
+            {project && !isHomeNotGit && (
+              <div ref={wtMenuBtnRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  data-testid="home-worktree-toggle"
+                  aria-haspopup="dialog"
+                  aria-expanded={wtMenuOpen}
+                  aria-pressed={effectiveIsolate}
+                  disabled={isCurrentWorktree || isHomeRestricted || wtCreating}
+                  onClick={() => { setWtError(''); setWtMenuOpen((v) => !v); }}
+                  title={
+                    isCurrentWorktree
+                      ? '当前目录已在独立分支工作树中，无需重复隔离'
+                      : isHomeRestricted
+                        ? '公网受限模式仅允许本地直改'
+                        : (effectiveIsolate ? '在独立分支工作树中隔离运行' : '在当前目录直接修改')
+                  }
+                  className={`shrink-0 h-7 px-1.5 rounded-md border text-[length:var(--fs-meta)] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                    effectiveIsolate
+                      ? 'border-accent bg-accent/12 text-accent'
+                      : 'border-canvas-deep/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
+                  }`}
+                >
+                  <GitBranch size={14} className="shrink-0" />
+                  <span className="whitespace-nowrap">
+                    {isCurrentWorktree ? '已在独立分支' : (effectiveIsolate ? '独立分支' : '本地直改')}
+                  </span>
+                  {!isCurrentWorktree && <ChevronDown size={11} className="ctrl-caret opacity-70 shrink-0" />}
+                </button>
+                <AnchoredPopover
+                  anchorRef={wtMenuBtnRef}
+                  open={wtMenuOpen && !isCurrentWorktree && !isHomeRestricted}
+                  onRequestClose={() => setWtMenuOpen(false)}
+                  drop="up"
+                  align="left"
+                  gap={6}
+                  className="w-72 max-w-[calc(var(--app-w,100%)-1.5rem)] p-2 space-y-1.5"
+                >
+                  <div className="px-1.5 py-0.5 text-[length:var(--fs-meta)] font-body text-ink-faint">运行模式</div>
+                  <button
+                    type="button"
+                    data-testid="home-wt-mode-local"
+                    onClick={() => { homeUserPickedModeRef.current = true; setIsolateWorktree(false); setWtMenuOpen(false); }}
+                    className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors ${
+                      !effectiveIsolate
+                        ? 'border-accent bg-accent/10 text-ink'
+                        : 'border-transparent hover:bg-canvas-warm text-ink-soft'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[length:var(--fs-ui)] font-medium font-body">
+                      <span>本地直改</span>
+                      {!effectiveIsolate && <Check size={14} className="text-accent shrink-0" />}
+                    </div>
+                    <div className="text-[length:var(--fs-meta)] text-ink-faint font-body mt-0.5 truncate">
+                      当前目录直接修改{homeGitSummary?.branch ? `（${homeGitSummary.branch}）` : (homeGitProbing ? '（探测分支中…）' : '')}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="home-wt-mode-worktree"
+                    onClick={() => { homeUserPickedModeRef.current = true; setIsolateWorktree(true); }}
+                    className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors ${
+                      effectiveIsolate
+                        ? 'border-accent bg-accent/10 text-ink'
+                        : 'border-transparent hover:bg-canvas-warm text-ink-soft'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[length:var(--fs-ui)] font-medium font-body">
+                      <span className="inline-flex items-center gap-1.5">
+                        <GitBranch size={14} className="text-accent shrink-0" />
+                        <span>独立分支隔离运行</span>
+                      </span>
+                      {effectiveIsolate && <Check size={14} className="text-accent shrink-0" />}
+                    </div>
+                    <div className="text-[length:var(--fs-meta)] text-ink-faint font-body mt-0.5">
+                      自动命名，不改主目录
+                    </div>
+                  </button>
+                  <div className="border-t border-canvas-deep/50 pt-1.5">
+                    <button
+                      type="button"
+                      data-testid="home-wt-custom-toggle"
+                      aria-expanded={wtCustomOpen}
+                      onClick={() => {
+                        setIsolateWorktree(true);
+                        setWtCustomOpen((v) => !v);
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-1.5 py-1 text-[length:var(--fs-meta)] text-ink-muted hover:text-ink font-body rounded hover:bg-canvas-warm transition-colors"
+                    >
+                      <span>自定义分支名 / 起点分支</span>
+                      <ChevronDown size={14} className={`shrink-0 transition-transform ${wtCustomOpen ? 'rotate-180' : ''}`} />
+                    </button>
+                    {wtCustomOpen && (
+                      <div className="mt-1.5 px-1 space-y-1.5">
+                        <input
+                          type="text"
+                          data-testid="home-worktree-name-input"
+                          value={wtCustomName}
+                          onChange={(e) => { setWtCustomName(e.target.value); setIsolateWorktree(true); if (wtError) setWtError(''); }}
+                          onKeyDown={(e) => {
+                            if (isImeReactKeydown(e)) return;
+                            if (e.key === 'Enter') { e.preventDefault(); setWtMenuOpen(false); submit(); }
+                          }}
+                          placeholder="自定义分支名（留空自动命名）"
+                          aria-label="自定义分支名"
+                          className="w-full rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[length:var(--fs-meta)] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
+                        />
+                        <input
+                          type="text"
+                          data-testid="home-worktree-base-input"
+                          value={wtCustomBase}
+                          onChange={(e) => { setWtCustomBase(e.target.value); setIsolateWorktree(true); if (wtError) setWtError(''); }}
+                          onKeyDown={(e) => {
+                            if (isImeReactKeydown(e)) return;
+                            if (e.key === 'Enter') { e.preventDefault(); setWtMenuOpen(false); submit(); }
+                          }}
+                          placeholder="起点分支（留空用当前分支）"
+                          aria-label="起点分支"
+                          className="w-full rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[length:var(--fs-meta)] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
+                        />
+                      </div>
+                    )}
+                  </div>
+                </AnchoredPopover>
+              </div>
+            )}
             <button
               type="button"
               data-testid="home-send"
@@ -4569,26 +4786,6 @@ function HomeState({ tabIndex = 0 }) {
               <span className="cgui-action-label max-md:hidden whitespace-nowrap">{wtCreating ? '创建中' : (homeSendingCtx ? '发送中' : '发送')}</span>
               <Send size={13} className="shrink-0" />
             </button>
-          </div>
-          <div ref={wtRowWrapRef}>
-            {isolateWorktree && !isCurrentWorktree && (
-              <div className="px-3 pb-2.5 flex items-center gap-2 min-w-0">
-                <input
-                  type="text"
-                  data-testid="home-worktree-name-input"
-                  value={wtCustomName}
-                  onChange={(e) => { setWtCustomName(e.target.value); if (wtError) setWtError(''); }}
-                  onKeyDown={(e) => {
-                    if (isImeReactKeydown(e)) return;
-                    if (e.key === 'Enter') { e.preventDefault(); submit(); }
-                  }}
-                  placeholder="可选 Worktree 名称（留空自动命名）"
-                  aria-label="可选 Worktree 名称"
-                  className="flex-1 min-w-0 rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[12px] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
-                />
-                <span className="text-[10.5px] text-ink-faint font-body shrink-0 max-sm:hidden">将在独立分支中隔离运行</span>
-              </div>
-            )}
           </div>
           {showCmds && (
             <SlashCommandMenu
@@ -4893,7 +5090,8 @@ export function GitInitBanner({ cwd }) {
   const statusCwdRef = useRef(null);
   statusRef.current = status;
   useEffect(() => {
-    if (!cwd) return;
+    // 公网受限模式下 $HOME 内工作区路径会被脱敏为 ~/...，非绝对路径不发本机 git 探测避免 400
+    if (!cwd || !/^(?:\/|[A-Za-z]:[\\/])/.test(cwd)) return;
     // 用户操作的结果态不被重探测冲掉:init 成功后 setStatus('done'/'partial'),
     // 而本 effect 会立刻把它改回 'unknown'→'repo' → 绿条闪一下就没,用户只看到
     // 按钮回弹、以为没生效(实测反馈)。busy 期间同理不能被覆盖。
@@ -5511,7 +5709,7 @@ const SessionArtifactsButton = React.memo(function SessionArtifactsButton({
       <Layers size={compact ? 11 : 13} className="shrink-0" />
       <span>产物</span>
       {badgeText && (
-        <span className="min-w-[16px] h-[15px] px-1 rounded-full bg-accent-subtle text-accent text-[0.6875rem] font-mono font-medium leading-none inline-flex items-center justify-center tabular-nums">
+        <span className="min-w-[16px] h-[15px] px-1 rounded-full bg-accent-subtle text-accent text-[0.75rem] font-mono font-medium leading-none inline-flex items-center justify-center tabular-nums">
           {badgeText}
         </span>
       )}
@@ -5730,6 +5928,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     () => ({ workspaceRoot: sessionWorkspaceRoot, baseDir: '' }),
     [sessionWorkspaceRoot],
   );
+  // r352 M11: 保护 1–6 分屏当前活跃工作区不被 LRU 驱逐并预热本窗格文件索引
+  useEffect(() => {
+    const roots = (paneSessions || []).map((s) => s?.projectPath).filter(Boolean);
+    if (sessionWorkspaceRoot) roots.push(sessionWorkspaceRoot);
+    setActiveWorkspaceRoots(roots);
+    if (sessionWorkspaceRoot) {
+      void refreshWorkspaceFileIndex(sessionWorkspaceRoot);
+    }
+  }, [paneSessions, sessionWorkspaceRoot]);
+  const [branchSummary, setBranchSummary] = useState(null);
+  const paneRemoteAuth = useStore((s) => s.remoteAuth);
+  const isPaneRestricted = !paneRemoteAuth?.resolved || paneRemoteAuth?.isLocal !== true;
   const paneId = useStore((s) => s.paneIds?.[tabIndex] || `pane-${tabIndex}`);
   // R13:本窗格当前 owner 绑定代际 —— 与窗格根上的 data-generation 同源,发布在流动内容
   // 容器上(合同:窗格给 pane-id/owner-key,流动内容容器给 generation/run-id)。
@@ -8505,6 +8715,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 本次流真正归属的 sessionId:发起于真会话=闭包 sid;发起于 draft=init 事件里的新 sid。
     // result 后的标题兜底等"归属敏感"逻辑一律用它,绝不摸 getLocalSession()(用户可能已切走)。
     let streamSid = selectedSession?.sessionId || null;
+    const initialWorkBucketKey = streamSid || sessionQueueKey;
+    clearLiveWorkGroupBucket(initialWorkBucketKey);
     // r146 R2:本流是否真的接上过服务端的流(attach 2xx)。POST 窗口里就切走的流(下面
     // 「孤儿流复判」直接 return)一个字都没收过,不代表任何直播内容 —— 它不能写直播快照。
     let streamAttached = false;
@@ -9222,7 +9434,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // leaves localStorage with the old draft (sessionId=null), so a
           // page refresh forgets the session even though it exists on disk.
           if (event.type === 'system' && event.subtype === 'init' && event.session_id) {
+            const prevBucketKey = streamSid || initialWorkBucketKey;
             streamSid = event.session_id; // 本次流归属的真 sid(draft 发起时在此确定)
+            promoteLiveWorkGroupBucket(prevBucketKey, event.session_id);
             if (isCurrentTurn() && streamingRef.current && myPaneStreamKey !== event.session_id) {
               bindPaneStream(event.session_id);
             }
@@ -9548,6 +9762,23 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // completed|failed|stopped}(实测恒在子代理真正结束那刻、带我们的卡片键 tool_use_id)。
           // 据此精确标 done,不再靠 tool_result(124ms 提前回执,竞态)也不靠 5s 猜时长。
           // task_started 建立 task_id↔tool_use_id 映射,供只带 task_id 的 task_updated 兜底。
+          // r352 M15: 独立 local_bash 后台任务允许无 tool_use_id，按 task_id 作键登记 bgTasks，避免后台列表漏登。
+          if (event.type === 'system' && event.subtype === 'task_started' && event.task_id && !event.tool_use_id && event.task_type === 'local_bash') {
+            const _s0 = useStore.getState();
+            const _ownerSid = streamOwnerSid();
+            const bgKey = event.task_id;
+            taskIdToToolUse[event.task_id] = bgKey;
+            const _prevBg = _s0.bgTasks?.[bgKey];
+            _s0.upsertBgTask(bgKey, {
+              command: _prevBg?.command || '',
+              description: event.description || _prevBg?.description || '',
+              status: 'running',
+              startedAt: _prevBg?.startedAt || Date.now(),
+              shellId: event.task_id || _prevBg?.shellId,
+              ...(event.output_file ? { outputPath: event.output_file } : {}),
+              sessionId: _prevBg?.sessionId || _ownerSid,
+            });
+          }
           if (event.type === 'system' && event.subtype === 'task_started' && event.task_id && event.tool_use_id) {
             const _s0 = useStore.getState();
             const _ownerSid = streamOwnerSid();
@@ -9681,6 +9912,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             const tuid = resolveSendAlias(rawTuid) || (rawTuid && _st.activeAgents[rawTuid] ? rawTuid : findAgentIdByTaskId(_st, event.task_id)) || rawTuid;
             // authoritative=true:权威终态,允许覆盖 taskManaged 的猜测性 stopped(停止链路 #1 UI 侧)。
             if (tuid && _st.activeAgents[tuid]) finalizeAgent(_st, tuid, event.status, undefined, true);
+            // r352 M15 通道 1: 同步收口对应后台任务（采信事件时间 + 跨会话隔离）
+            _st.finalizeBgTask?.({
+              toolUseId: rawTuid,
+              taskId: event.task_id || null,
+              status: event.status,
+              eventTimestamp: event.timestamp || null,
+              sessionId: streamOwnerSid(),
+            });
           }
           // 直播补齐(2026-09-13):子代理完成通知之后紧跟的一条伴随事件(见 chat.js 的
           // queueLiveSubagentUsage)—— 服务端在完成那一刻定向读了它那一条转写,把金额
@@ -9717,6 +9956,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             const tuid = resolveSendAlias(rawUpdTu) || (rawUpdTu && _st.activeAgents[rawUpdTu] ? rawUpdTu : null)
               || findAgentIdByTaskId(_st, event.task_id);
             if (tuid && _st.activeAgents[tuid]) finalizeAgent(_st, tuid, event.patch.status === 'killed' ? 'stopped' : event.patch.status, undefined, true);
+            // r352 M15 通道 2: task_updated 终态同步收口后台任务
+            _st.finalizeBgTask?.({
+              toolUseId: rawUpdTu,
+              taskId: event.task_id || null,
+              status: event.patch?.status,
+              eventTimestamp: event.timestamp || null,
+              sessionId: streamOwnerSid(),
+            });
           }
           // r151a:审核进行中。缺 tool_use_id 或 status 不是 checking / done 的一律忽略。
           if (event.type === 'system' && event.subtype === 'permission_check_status') {
@@ -10291,11 +10538,33 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                     ...(_path ? { outputPath: _path } : {}),
                     moved: true,
                   });
+                } else if (store.bgTasks[block.tool_use_id]) {
+                  // r352 M15 通道 4: tool_result 同步完结 / 前置报错短路判定（兼容字符串/数组 content 与 run_in_background 校验）
+                  const _bgTc = currentToolCalls.find((tc) => tc.id === block.tool_use_id);
+                  const _bgCls = classifyBgTaskToolResult(block, _tur, _bgTc?.input || null);
+                  if (_bgCls === 'done' || _bgCls === 'failed') {
+                    store.finalizeBgTask?.({
+                      toolUseId: block.tool_use_id,
+                      status: _bgCls,
+                      eventTimestamp: event.timestamp || null,
+                      sessionId: streamOwnerSid(),
+                    });
+                  }
                 }
                 // Also patch the ordered blocks list so the in-place card shows result.
                 // r226:结果对象与子代理分支同一个出口;同一个块只算一次,下面 blocks 与 toolCalls 两处各展开成独立对象。
                 const blockResult = toolResultFromBlock(block);
                 const resultPayload = { ...blockResult, ...movedFields };
+                // r352 M14 通道 ①：本回合写盘媒体文件完成时定向失效该路径缓存，确保同名覆写图立显新帧
+                if (!block.is_error) {
+                  const _doneTc = currentToolCalls.find((tc) => tc.id === block.tool_use_id);
+                  if (_doneTc && (_doneTc.name === 'Write' || _doneTc.name === 'Edit' || _doneTc.name === 'MultiEdit')) {
+                    const _fp = _doneTc.input?.file_path || _doneTc.input?.path;
+                    if (typeof _fp === 'string' && mediaKindOfPath(_fp)) {
+                      invalidateInlineMediaCache([_fp], sessionWorkspaceRoot);
+                    }
+                  }
+                }
                 orderedBlocks = orderedBlocks.map((b) =>
                   b.type === 'tool_use' && b.toolCall?.id === block.tool_use_id
                     ? { ...b, toolCall: { ...b.toolCall, result: resultPayload } }
@@ -10328,9 +10597,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               ownerKey: streamSid || sessionQueueKey,
               timestamp: new Date().toISOString(),
               model: streamingModel,
-              text: [`⏸ ${event.text || '上游长时间无输出,本回合已自动收尾。'}`],
+              text: [event.text || '上游长时间无输出，本回合已自动收尾。'],
               thinking: [], toolCalls: [],
-              blocks: [{ type: 'text', content: `⏸ ${event.text || '上游长时间无输出,本回合已自动收尾。'}` }],
+              blocks: [{ type: 'text', content: event.text || '上游长时间无输出，本回合已自动收尾。' }],
               usage: null,
             }]);
             continue;
@@ -10543,10 +10812,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 ownerKey: streamSid || sessionQueueKey,
                 timestamp: new Date().toISOString(),
                 model: streamingModel,
-                text: [`❌ ${msg}`],
+                text: [msg],
                 thinking: [],
                 toolCalls: [],
-                blocks: [{ type: 'text', content: `❌ ${msg}`, errorText: true }],
+                blocks: [{ type: 'text', content: msg, errorText: true }],
                 usage: null,
                 ...(errUi.action ? { errorAction: errUi.action } : {}),
                 ...(errUi.hints.length ? { errorHints: errUi.hints } : {}),
@@ -10751,6 +11020,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           ...(sawApiErrorMessage && apiErrorUi?.hints?.length ? { errorHints: apiErrorUi.hints } : {}),
         };
         const finalTurnUuid = 'chat-assistant-' + Date.now();
+        // r352 M1: 在触发历史/chatMessages 状态更新之前同步迁入 200 LRU 展开态表，确保首帧无损继承
+        commitLiveWorkGroupBucketToTurns(streamSid || initialWorkBucketKey, [
+          finalTurnUuid,
+          ...streamOwnUuids,
+          ...resultAssistantUuids,
+        ]);
         const finalDurationMs = resultDurationMs || (firstOutputAt ? (Date.now() - firstOutputAt) : (turnStreamStart ? (Date.now() - turnStreamStart) : 0));
         const finalOutputTok = resultUsage?.output_tokens || liveOutputTokens || 0;
         const finalTokensPerSec = computeTokenRate(finalOutputTok, finalDurationMs);
@@ -10815,7 +11090,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // 本地条目没有历史孪生、永远排在历史之后,压缩后继续对话会一直挡在最新消息下面。
         producedReply = true;
         setLiveContextUsage(null);
-        const okText = isClear ? '✅ 会话已清空，请发送新的消息。' : '';
+        const okText = isClear ? '会话已清空，请发送新的消息。' : '';
         if (okText) {
           setChatMessages((prev) => [...prev, {
             uuid: 'chat-cleared-' + Date.now(),
@@ -10852,10 +11127,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           ownerKey: streamSid || sessionQueueKey,
           timestamp: new Date().toISOString(),
           model: streamingModel,
-          text: [`⚠️ ${msg}`],
+          text: [msg],
           thinking: [],
           toolCalls: [],
-          blocks: [{ type: 'text', content: `⚠️ ${msg}` }],
+          blocks: [{ type: 'text', content: msg }],
           usage: null,
         }]);
       }
@@ -10881,6 +11156,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 真错误(sawError 分支之外的非网络错)另有错误 turn,不在这里重复提示。
       if (isNetworkDrop) setStreamConnNotice('interrupted');
       if (err.name === 'AbortError') {
+        clearLiveWorkGroupBucket(streamSid || initialWorkBucketKey);
         // 仅【真杀进程】(POST /stop:停止/加速/编辑重发)才让 finally 收后台化子代理为 stopped;
         // 后台化(backgroundify)与切会话(detach)只 abort 客户端流、进程继续跑 → killedRef=false →
         // taskManaged 子代理留 working 等它自己的 task_notification(fable 复审 P1 根治)。
@@ -10941,6 +11217,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           }
         } else {
         console.error('Chat error:', err);
+        clearLiveWorkGroupBucket(streamSid || initialWorkBucketKey);
         // Render the failure as a visible turn so the user isn't left staring at
         // a frozen "connecting" with no explanation (e.g. invalid project dir).
         setChatMessages((prev) => [...prev, {
@@ -10950,11 +11227,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           ownerKey: streamSid || sessionQueueKey,
           timestamp: new Date().toISOString(),
           model: null,
-          text: [`❌ ${err.message || '发送失败'}`],
+          text: [err.message || '发送失败'],
           thinking: [],
           toolCalls: [],
           // r183:发送失败的说明来自后端响应体,原样显示(errorText 块),不交给 Markdown。
-          blocks: [{ type: 'text', content: `❌ ${err.message || '发送失败'}`, errorText: true }],
+          blocks: [{ type: 'text', content: err.message || '发送失败', errorText: true }],
           usage: null,
         }]);
         }
@@ -11717,6 +11994,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 记下「这一轮已被要求停止」并立即进入「停止中」;拿到进程号后由发送流程调 stopCurrentTurn(false) 停下
   // (见 handleSend 里 killedRef 重置之后)。只认本窗格当前这一代流、发起后没切过会话的那次发送。
   const handleStop = useCallback(() => {
+    clearLiveWorkGroupBucket(streamOwnerKeyRef.current || selectedSession?.sessionId || sessionQueueKey);
     // r249-20:发送后正等用户在「信任此工作区？」框里选择(尚无命令行进程在跑):点停止等同取消这次发送并收起信任框。
     // 正在写入信任记录时吞掉这次停止(不关框、不记延迟停止记号,等写入结果);有真实进程时一律走原停止链路。
     const _trust = (!activeProcRef.current && !backgroundPid) ? cancelWorkspaceTrustPrompt() : 'none';
@@ -12928,21 +13206,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     return () => window.removeEventListener('cgui:composer-cancel-edit', onCancel);
   }, [selectedSession?.sessionId, selectedSession?.projectHash, setPendingEditRollback]);
 
-  // Bug #6:重做一整轮 AI 回复。找 turn 之前最近的 user message,触发 handleRollback
-  // (mode: 'message') — 等于 trim 到 user 之后 + 重发同一 prompt,让 AI 重新生成
-  // (含重选/重调工具)。LLM 有随机性,不保证重做出"一模一样的工具序列",这是
-  // 设计的:用户的诉求一般是"这轮回复(含工具调用)有问题,让 AI 换条路再试"。
+  // Bug #6 / r352 M13: 重做一整轮 AI 回复。使用 findRetryUserMessage 跳过打断标记、元记录、纯 tool_result 与空行，
+  // 精准回退至真实用户提问并重发；找不到有效原始提问时弹提示中止，绝不发空回退。
   const handleRetryTurn = useCallback((turn) => {
     if (!turn || !turn.uuid) return;
     const all = [...messages, ...chatMessages];
-    const turnIdx = all.findIndex((m) => m.uuid === turn.uuid);
-    if (turnIdx === -1) return;
-    let userMsg = null;
-    for (let i = turnIdx - 1; i >= 0; i--) {
-      if (all[i].type === 'user') { userMsg = all[i]; break; }
-    }
+    const userMsg = findRetryUserMessage(all, turn.uuid);
     if (!userMsg) {
-      confirmDialog('找不到该 AI 回复对应的用户消息,无法重做');
+      confirmDialog('找不到可回退的原始用户提问，无法重做该回复。');
       return;
     }
     // 重做整轮:有文件快照就还原+重做;没有(非 git 项目/旧会话)则降级为只裁剪
@@ -13469,6 +13740,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       </div>
     );
   }, [reattachTail, streamingBlocks, messages, sessionQueueKey, streamingModel]);
+  const isSessionReadOnly = Boolean(selectedSession?.archived || isPaneRestricted);
+  const liveTurnUserAttachments = useMemo(
+    () => buildTurnUserAttachmentsMap([...peerPlacement.list, ...renderChat], sessionWorkspaceRoot).latestActivePaths,
+    [peerPlacement.list, renderChat, sessionWorkspaceRoot],
+  );
   const liveStreamBubble = useMemo(
     () => (liveSteerSegments || [{ blocks: streamingBlocks, steer: null }]).map((seg, si, segs) => {
       const first = si === 0;
@@ -13484,11 +13760,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               // 不强制展开就会在切口在途时画成收起(口径 3 要求整轮展开)。
               ? { forceOpen: true, headless: si > 0, summary: liveSteerSummary }
               : { forceOpen: false, headless: false, summary: null }}>
-              <TurnBubble turn={{
+              <TurnBubble
+                turn={{
                 // 'streaming' 是 TurnBubble 的"这条还在产出"哨兵(头像转、入场动画、
                 // isLive)。新内容只会追加到【最后一段】,所以哨兵给它;切口之前的
                 // 段已经定型,拿到 streaming-<i> 就不再转圈。
-                uuid: si === segs.length - 1 ? 'streaming' : `streaming-${si}`, type: 'turn', timestamp: new Date().toISOString(), model: streamingModel,
+                // r352 M14: 直播态不写伪服务端 timestamp，由已固化的 startedAt 严格代表客户端时钟域
+                uuid: si === segs.length - 1 ? 'streaming' : `streaming-${si}`, type: 'turn', timestamp: null, model: streamingModel,
+                ownerKey: streamOwnerKeyRef.current || sessionQueueKey,
                 // legacy 三件套只属于第一段:不发 partial stream_event 的 provider
                 // 没有 blocks 可切,内容全在这里,复制到每段就是重复渲染。
                 text: first && streamingText ? [streamingText] : [],
@@ -13501,14 +13780,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 usage: null,
                 // 已完成的子代理各自那条金额(键 = toolUseId,见 liveSubUsageTurn)。
                 subUsage: liveSubUsageTurn,
-              }} />
+              }}
+                isLiveOrRecent
+                userAttachmentPaths={liveTurnUserAttachments}
+                isReadOnly={isSessionReadOnly}
+              />
             </StripRoundContext.Provider>
           )}
           {seg.steer && renderSteerBubbleRef.current(seg.steer)}
         </React.Fragment>
       );
     }),
-    [streamingBlocks, streamingText, streamingThinking, streamingToolCalls, liveSteerSegments, streamingModel, liveSubUsageTurn],
+    [streamingBlocks, streamingText, streamingThinking, streamingToolCalls, liveSteerSegments, streamingModel, liveSubUsageTurn, liveTurnUserAttachments, isSessionReadOnly],
   );
   // r157:流式气泡外的「实时状态行宿主」context(值变了只重渲订阅它的 CoworkBlocks,不打穿上面的记忆化)。
   // 是否由工作组头行承载走唯一判定 isLiveLineHostedByGroup;blocks 取最后一段(新内容只追加到它,
@@ -14317,6 +14600,11 @@ ${statsScopeLabel}`;
         cwd={parentPath}
         branchHint={selectedSession?.worktreeBranch || null}
         isStreaming={liveVisible && isStreaming}
+        tabIndex={tabIndex}
+        sessionId={selectedSession?.sessionId || null}
+        projectHash={selectedSession?.projectHash || null}
+        isRestricted={isPaneRestricted}
+        onSummaryChange={setBranchSummary}
         onCleaned={(info) => {
           const st = useStore.getState();
           st.fetchProjects();
@@ -14627,6 +14915,11 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               cwd={selectedSession?.projectPath || selectedProject?.path || ''}
               branchHint={selectedSession?.worktreeBranch || null}
               isStreaming={liveVisible && isStreaming}
+              tabIndex={tabIndex}
+              sessionId={selectedSession?.sessionId || null}
+              projectHash={selectedSession?.projectHash || null}
+              isRestricted={isPaneRestricted}
+              onSummaryChange={setBranchSummary}
               onCleaned={(info) => {
                 const st = useStore.getState();
                 st.fetchProjects();
@@ -14645,7 +14938,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               估算依据(当前价目表)+ 已知偏差来源(跨生效日/分档/TTL 分项)+ 子代理口径差异。 */}
           {totalCostUsd > 0 && (
             <div data-cgui="mobile-cost-note"
-              className="shrink-0 px-3 pb-1 text-[0.6875rem] leading-snug text-ink-ghost font-body border-b border-canvas-deep/40 relative z-30">
+              className="shrink-0 px-3 pb-1 text-[0.75rem] leading-snug text-ink-ghost font-body border-b border-canvas-deep/40 relative z-30">
               {statsScopeLabel}。{!costByMessage && HISTORY_COST_ESTIMATE_NOTE}
             </div>
           )}
@@ -14678,12 +14971,12 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               ? 'cg-tone-info'
               : 'cg-tone-warn'
           }`}>
-          <span className="text-[0.8125rem] font-body leading-snug flex-1">
+          <span className="text-[0.8125rem] font-body leading-snug flex-1 inline-flex items-center gap-1.5">
             {streamConnNotice === 'takeover'
-              ? '↪ 此运行已在另一处查看'
+              ? <><CornerLeftUp size={14} className="shrink-0" /><span>此运行已在另一处查看</span></>
               : streamConnNotice === 'gap'
-                ? '⏳ 实时记录已截断，正在恢复历史'
-                : '⏳ 连接中断，正在恢复'}
+                ? <><Clock size={14} className="shrink-0" /><span>实时记录已截断，正在恢复历史</span></>
+                : <><Clock size={14} className="shrink-0" /><span>连接中断，正在恢复</span></>}
           </span>
           <button
             onClick={() => setStreamConnNotice(null)}
@@ -14779,9 +15072,10 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
           backend won't reject the resumed history. */}
       {!(ctxOverflow && ctxOverflow.ownerKey === sessionQueueKey) && shownNotice && (
         <div className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md cg-tone-warn border flex items-start gap-2 animate-fade-up">
-          <span className="text-[0.8125rem] font-body leading-snug flex-1">
-            {/* r198:plain 的提示(转到后台的结果)不带图标,整行就是提示原文 */}
-            {shownNotice.plain ? null : '🔄 '}{shownNotice.text}
+          <span className="text-[0.8125rem] font-body leading-snug flex-1 inline-flex items-start gap-1.5">
+            {/* r198 / r352 M13: plain 态不带图标，非 plain 态改细线 SVG 图标零 Emoji */}
+            {shownNotice.plain ? null : <RefreshCw size={14} className="shrink-0 mt-0.5" />}
+            <span>{shownNotice.text}</span>
           </span>
           {/* 三振出局(attach 连败 ATTACH_MAX_TRIES 次)后的手动重连入口。原文案让用户
               "切走再切回"才能重试 —— 那是把复位动作交给用户去猜。点这里等价:清该 pid
@@ -14822,7 +15116,8 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
       {ctxOverflow && ctxOverflow.ownerKey === sessionQueueKey && (
         <div className="shrink-0 mx-6 mt-2 px-3 py-2.5 rounded-md cg-tone-err border animate-fade-up">
           <div className="text-[0.8125rem] font-body leading-snug mb-2">
-            ⚠️ {ctxOverflow.wasCompact ? '/compact 失败' : '上下文超出模型窗口'}：
+            <AlertTriangle size={14} className="inline-block mr-1 align-[-2px]" />
+            {ctxOverflow.wasCompact ? '/compact 失败' : '上下文超出模型窗口'}：
             {ctxOverflow.limit
               ? `当前对话 ${Math.round(ctxOverflow.used / 1000)}k tokens，已超过该模型的真实上下文窗口 ${Math.round(ctxOverflow.limit / 1000)}k。`
               : '当前对话已超过模型上下文上限，'}
@@ -14956,6 +15251,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 liveHostUuid={reattachHostUuid}
                 liveHostValue={reattachHostValue}
                 liveActiveUuid={reattachActiveUuid}
+                isReadOnly={isSessionReadOnly}
               />
               {historyApiErrorUi && (
                 <div key={`api-error-actions-${historyApiErrorUi.uuid || ''}`}>
@@ -14988,7 +15284,11 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                           <TurnBubble turn={msg} onRetry={handleRetryTurn} onRetryTool={(toolCall) => handleRetryTool(msg, toolCall)}
                             onOpenSideBranch={openSideBranchAtTurn} onQuoteToParent={currentSideBranch ? quoteToParent : null}
                             retryActive={retryActiveUuid === msg.uuid}
-                            hiddenSendNotices={liveSendHidden.get(msg.uuid) || null} isLiveTurn={Boolean(reattachActiveUuid && msg.uuid === reattachActiveUuid)} />
+                            hiddenSendNotices={liveSendHidden.get(msg.uuid) || null}
+                            isLiveTurn={Boolean(reattachActiveUuid && msg.uuid === reattachActiveUuid)}
+                            isLiveOrRecent
+                            userAttachmentPaths={liveTurnUserAttachments}
+                            isReadOnly={isSessionReadOnly} />
                         </LiveHostContext.Provider>
                         {/* r176:动作区与历史回合共用 ApiErrorActions(三种动作的处理函数不变)。 */}
                         {(msg.errorAction || msg.errorHints) && (
@@ -15192,6 +15492,9 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         mobileChrome={mobileChrome}
         onAutoContinue={handleAutoContinue}
         coveredBySubagent={showAgentView}
+        cwd={parentPath}
+        gitBranch={branchSummary?.branch || selectedSession?.worktreeBranch || ''}
+        isWorktreeSession={Boolean(branchSummary?.isWorktree || selectedSession?.isWorktree)}
       />
     </div>
     </ChatWorkspaceContext.Provider>
@@ -15201,39 +15504,113 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
 // (P2.0) ModelSelector / ProviderSwitcher / RemoteControlButton 已抽离到
 // components/SessionSelectors.jsx(消循环 import,composer 与 App 共用)。
 
-// P1.4 Provider 管理(设置→Provider tab)。原顶栏 ProviderSwitcher 弹层的管理段整体
-// 迁到这里:增删改/测试/隐藏/批量删除/cc-switch 导入/默认模型·档位映射/OpenAI 模型多选,
-// 一项不少;点行仍可切换。顶栏 ProviderSwitcher 瘦身为纯切换列表(见下),底部链到本页。
-// Switching overwrites ~/.claude/settings.json with the chosen provider snapshot
-// (server backs it up first); the file-watcher then broadcasts provider-change.
-function ProviderManager({ initialEditId = null, isRestricted = false }) {
+// r352 M6: Provider 管理页（双栏锁高独立滚动 + 左置顶添加 + 点行右侧查看/编辑 + 单入口防重入脏态守卫）
+function ProviderManager({
+  initialEditId = null,
+  isRestricted = false,
+  dirtyGuardRef = null,
+  extraFooterSlot = null,
+}) {
   const ms = useMultiSelect();
-  // r125:首帧用最近一次成功的列表(模块级缓存),加载失败时保留它(P3-1)。
   const [providers, setProviders] = useState(() => (Array.isArray(getCachedProviderList()?.providers) ? getCachedProviderList().providers : []));
-  // OpenAI-format providers (codex/opencode) — routed through the embedded
-  // Anthropic↔OpenAI proxy on switch so the claude CLI can use them.
   const [openaiProviders, setOpenaiProviders] = useState(() => (Array.isArray(getCachedProviderList()?.openaiProviders) ? getCachedProviderList().openaiProviders : []));
   const [customProviders, setCustomProviders] = useState(() => (Array.isArray(getCachedProviderList()?.customProviders) ? getCachedProviderList().customProviders : []));
   const [overrides, setOverrides] = useState({});
   const [switching, setSwitching] = useState(false);
-  // Optimistic current id: the CC Switch db's is_current isn't updated by us
-  // (we never write that db), so after a switch we mark the active one locally.
   const [activeId, setActiveId] = useState(null);
-  // cc-switch providers can't be deleted from the read-only db, so "hiding" them
-  // (server-persisted set of ids) is how a removal sticks. Custom providers are
-  // truly deleted instead.
   const [hiddenProviders, setHiddenProviders] = useState(new Set());
   const [showHidden, setShowHidden] = useState(false);
+  const [searchQ, setSearchQ] = useState('');
+  const [inspectMode, setInspectMode] = useState('detail'); // 'detail' | 'create'
+  const [selectedRowId, setSelectedRowId] = useState(null);
+  const [cloneSeed, setCloneSeed] = useState(null);
+  const [formDirty, setFormDirty] = useState(false);
+  const [formResetKey, setFormResetKey] = useState(0);
+  const [headerTestBusy, setHeaderTestBusy] = useState(false);
+  const [headerTestResult, setHeaderTestResult] = useState(null);
+  const formDirtyRef = useRef(false);
+  const guardInFlightRef = useRef(false);
   const currentProvider = useStore((s) => s.currentProvider);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const effectiveRestricted = Boolean(isRestricted || !remoteAuth?.resolved || remoteAuth?.isLocal !== true);
+  const [isNarrow, setIsNarrow] = useState(() => (
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 767px)').matches
+      : false
+  ));
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(() => Boolean(initialEditId));
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const sync = () => setIsNarrow(mq.matches);
+    sync();
+    mq.addEventListener?.('change', sync);
+    return () => mq.removeEventListener?.('change', sync);
+  }, []);
 
   const [importStatus, setImportStatus] = useState({ imported: true, ccSwitchAvailable: false, ccSwitchCount: 0 });
   const [importing, setImporting] = useState(false);
-  // r125:加载失败(服务端报错 / 形状不对 / 超时)不清空列表,只显示错误行 + 「重试」(P3-1);
-  // /api/providers 经 fetchProviderList 在途复用(P3-2)。
   const [listError, setListError] = useState('');
-  // r126:服务端的结构化警告(某份配置 json 损坏 / cc-switch 库出错),列表每次重拉都刷新,修好即消失。
   const [listWarnings, setListWarnings] = useState(() => (Array.isArray(getCachedProviderList()?.warnings) ? getCachedProviderList().warnings : []));
-  const load = () => {
+
+  const clearFormDirty = useCallback(() => {
+    formDirtyRef.current = false;
+    setFormDirty(false);
+    window.__cguiProviderFormDirty = false;
+  }, []);
+
+  const handleFormDirtyChange = useCallback((d) => {
+    const next = Boolean(d);
+    formDirtyRef.current = next;
+    setFormDirty(next);
+    window.__cguiProviderFormDirty = next;
+  }, []);
+
+  // 单入口防重入异步守卫：锁获取与释放严格置于 try/finally
+  const runWithDirtyGuard = useCallback(async (nextAction, { resetFormOnDiscard = false } = {}) => {
+    if (guardInFlightRef.current) return false;
+    if (!formDirtyRef.current) {
+      await nextAction?.();
+      return true;
+    }
+    guardInFlightRef.current = true;
+    try {
+      const ok = await confirmDialog('当前表单有未保存的修改，是否放弃并继续？', {
+        danger: true,
+        confirmText: '放弃未保存修改并继续',
+        cancelText: '取消',
+      });
+      if (!ok) return false;
+      clearFormDirty();
+      if (resetFormOnDiscard) {
+        setFormResetKey((k) => k + 1);
+      }
+      await nextAction?.();
+      return true;
+    } finally {
+      guardInFlightRef.current = false;
+    }
+  }, [clearFormDirty]);
+
+  useEffect(() => () => {
+    window.__cguiProviderFormDirty = false;
+  }, []);
+
+  useEffect(() => {
+    if (!dirtyGuardRef) return undefined;
+    dirtyGuardRef.current = async () => {
+      let passed = false;
+      await runWithDirtyGuard(() => { passed = true; });
+      return passed;
+    };
+    return () => {
+      if (dirtyGuardRef.current) dirtyGuardRef.current = null;
+      window.__cguiProviderFormDirty = false;
+    };
+  }, [dirtyGuardRef, runWithDirtyGuard]);
+
+  const load = useCallback(() => {
     fetchProviderList().then((d) => {
       setProviders(d.providers);
       setOpenaiProviders(Array.isArray(d.openaiProviders) ? d.openaiProviders : []);
@@ -15241,8 +15618,6 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
       setOverrides(d.overrides && typeof d.overrides === 'object' ? d.overrides : {});
       setListWarnings(Array.isArray(d.warnings) ? d.warnings : []);
       setListError('');
-      // R3:顺手把用户自填单价装进计价层。pricing.js 自己也会 hydrate + 监听
-      // cgui:provider-change,这里只是省掉一次往返,不是唯一入口。
       setUserPrices(Array.isArray(d.customProviders) ? d.customProviders : []);
     }).catch((e) => setListError(e?.message || '加载失败'));
     fetch('/api/providers/import-status').then((r) => r.json())
@@ -15250,8 +15625,10 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
     fetch('/api/prefs/hidden-providers').then((r) => r.json())
       .then((d) => setHiddenProviders(new Set(Array.isArray(d.hidden) ? d.hidden : [])))
       .catch(() => {});
-  };
+  }, []);
+
   const importFromCCSwitch = async () => {
+    if (effectiveRestricted) return;
     setImporting(true);
     try {
       const r = await fetch('/api/providers/import-from-ccswitch', { method: 'POST' });
@@ -15261,13 +15638,16 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
     } catch (e) { confirmDialog(`导入失败: ${e.message}`); }
     finally { setImporting(false); }
   };
+
   const persistHiddenProviders = (set) => {
     fetch('/api/prefs/hidden-providers', {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ hidden: [...set] }),
     }).catch(() => {});
   };
+
   const toggleHideProvider = (id) => {
+    if (effectiveRestricted) return;
     setHiddenProviders((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id); else next.add(id);
@@ -15275,50 +15655,91 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
       return next;
     });
   };
+
+  const rows = useMemo(
+    () => mergeProviderLists({ providers, openaiProviders, customProviders, hidden: showHidden ? null : hiddenProviders }),
+    [providers, openaiProviders, customProviders, showHidden, hiddenProviders],
+  );
+  const hasExplicitCurrent = useMemo(
+    () => rows.some((r) => rowIsCurrent(r, activeId)),
+    [rows, activeId],
+  );
+  // r352: 后端合成的 builtin-official 行在未显式 switch 前 is_current=0；
+  // 当全表无显式 current 且全局 provider 未指向自定义中转（无 baseURL）时，官方 Anthropic 即为当前使用。
+  const isOfficialFallbackActive = Boolean(
+    activeId == null
+    && !hasExplicitCurrent
+    && (!currentProvider || currentProvider.isOfficial || !currentProvider.baseURL),
+  );
+  const isCur = useCallback(
+    (p) => (rowIsCurrent(p, activeId) || (isOfficialFallbackActive && p?.source === 'official')),
+    [activeId, isOfficialFallbackActive],
+  );
+  const filteredRows = useMemo(() => {
+    const q = searchQ.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter((p) => {
+      const hay = `${p.name || ''} ${p.id || ''} ${p.baseURL || ''} ${p.type || ''} ${p.source || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [rows, searchQ]);
+
+  const inspectedRow = useMemo(
+    () => rows.find((p) => p.id === selectedRowId) || rows.find(isCur) || rows[0] || null,
+    [rows, selectedRowId, isCur],
+  );
+
+  // 删除后若被删的是当前查看项，安全回落到存活的当前生效项或列表首项
+  const fallbackAfterDelete = useCallback((deletedIds) => {
+    const delSet = new Set(deletedIds);
+    clearFormDirty();
+    setHeaderTestResult(null);
+    setSelectedRowId((curSel) => {
+      if (curSel && !delSet.has(curSel)) return curSel;
+      const survivor = rows.filter((r) => !delSet.has(r.id));
+      const activeSurv = survivor.find((r) => isCur(r));
+      return activeSurv?.id || survivor[0]?.id || null;
+    });
+    setInspectMode('detail');
+  }, [clearFormDirty, rows, isCur]);
+
   const removeCustom = async (id, name) => {
+    if (effectiveRestricted) return;
     if (!(await confirmDialog(`删除自定义 Provider「${name}」?`, { danger: true, confirmText: '删除' }))) return;
-    // If this provider is open in the edit form, close it first — otherwise the
-    // form lingers on a now-deleted target ("更新" would 404).
-    setEditingProvider((cur) => (cur?.id === id ? null : cur));
-    // r126:删除被拒(如 custom-providers.json 损坏 → 409 CONFIG_CORRUPT)要让用户看到原因,不再吞掉。
     try {
-      const r = await fetch(`/api/custom-providers/${id}`, { method: 'DELETE' });
+      const r = await fetch(`/api/custom-providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || `删除失败（${r.status}）`); }
+      fallbackAfterDelete([id]);
+      load();
     } catch (e) { confirmDialog(`删除失败：${e.message}`); }
-    load();
   };
-  const [editingProvider, setEditingProvider] = useState(null);
-  // 行内编辑直达(顶栏切换卡片每行的铅笔按钮):自定义项在列表加载后自动进编辑态;
-  // 导入项(ccswitch/openai)的编辑内容(档位映射/模型管理)本就在行内展开,无需定位。
-  // 每个 editId 只处理一次:列表刷新(import/provider-change 后的 load)会换 customProviders
-  // 引用,不设闸会把用户正在编辑的表单反复重置(判官 S3)。
+
+  // 行内编辑直达（如顶栏切换卡片点击某行铅笔）
   const handledEditIdRef = useRef(null);
   useEffect(() => {
-    // editId 清空(弹窗关闭)时复位闸:之后再次点同一行铅笔才能再进编辑态(判官 delta)。
     if (!initialEditId) { handledEditIdRef.current = null; return; }
     if (handledEditIdRef.current === initialEditId) return;
-    const p = customProviders.find((x) => x.id === initialEditId);
-    if (p) { handledEditIdRef.current = initialEditId; setEditingProvider(p); }
-  }, [initialEditId, customProviders]);
+    const hit = rows.find((x) => x.id === initialEditId);
+    if (hit) {
+      handledEditIdRef.current = initialEditId;
+      setInspectMode('detail');
+      setSelectedRowId(hit.id);
+      setHeaderTestResult(null);
+      setMobileDetailOpen(true);
+    }
+  }, [initialEditId, rows]);
+
   useEffect(() => {
     load();
     const onCh = () => load();
     window.addEventListener('cgui:provider-change', onCh);
     return () => window.removeEventListener('cgui:provider-change', onCh);
-  }, []);
+  }, [load]);
 
-  // Always render — even with zero providers the panel still hosts the
-  // "添加 Provider" form, so a fresh machine (no CC Switch, nothing added yet)
-  // can set up its first provider.
-
-  // 审计批挂账:isCur 兼配 dupOf 里的 id(raw 数组无 dupOf 时退化为原判定)。
-  const isCur = (p) => rowIsCurrent(p, activeId);
-  const cur = providers.find(isCur) || openaiProviders.find(isCur) || customProviders.find(isCur);
-  // providerHint is lowercase server-side (pricing/compare logic depends on it),
-  // so capitalize only for display.
   const capHint = (h) => (h ? h.charAt(0).toUpperCase() + h.slice(1) : h);
 
   const switchTo = async (id, model) => {
+    if (effectiveRestricted) return;
     setSwitching(true);
     try {
       const r = await fetch('/api/provider/switch', {
@@ -15327,13 +15748,11 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || '切换失败');
-      notifyOauthMissing(d); // r10-10:切官方但未检测到订阅登录 → 全局横幅指引
+      notifyOauthMissing(d);
       setActiveId(id);
       useStore.getState().clearModelOverrides?.();
       useStore.getState().fetchProvider?.();
       useStore.getState().fetchModel?.();
-      // Notify ModelSelector et al. so their live-fetched catalogue re-keys to the
-      // new provider instead of showing the previous provider's fetched models.
       window.dispatchEvent(new CustomEvent('cgui:provider-change'));
     } catch (e) {
       confirmDialog('切换 provider 失败：' + e.message);
@@ -15341,109 +15760,234 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
     setSwitching(false);
   };
 
-  const rows = mergeProviderLists({ providers, openaiProviders, customProviders, hidden: showHidden ? null : hiddenProviders });
+  const runHeaderTest = async (row) => {
+    if (effectiveRestricted || !row || row.source !== 'custom' || headerTestBusy) return;
+    const model = row.defaultModel || row.models?.[0] || '';
+    if (!row.baseURL) {
+      setHeaderTestResult({ ok: false, error: '当前项未配置 Base URL' });
+      return;
+    }
+    if (!model) {
+      setHeaderTestResult({ ok: false, error: '请先配置至少一个模型 ID 再测试' });
+      return;
+    }
+    setHeaderTestBusy(true);
+    setHeaderTestResult(null);
+    try {
+      const r = await fetch('/api/custom-providers/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: row.type, baseURL: row.baseURL, apiKey: '', model, id: row.id }),
+      });
+      const d = await r.json();
+      if (d.code === 'STORED_KEY_URL_MISMATCH') {
+        setHeaderTestResult({ ok: false, notice: true, error: d.error });
+      } else {
+        setHeaderTestResult(d.ok
+          ? { ok: true, model }
+          : { ok: false, error: (typeof d.error === 'string' ? d.error : d.error?.message) || `HTTP ${d.status || '错误'}` });
+      }
+    } catch (e) {
+      setHeaderTestResult({ ok: false, error: e.message });
+    }
+    setHeaderTestBusy(false);
+  };
+
   const hasCustom = customProviders.length > 0;
   const hiddenCount = [...providers, ...openaiProviders].filter((p) => hiddenProviders.has(p.id)).length;
-  const [selectedRowId, setSelectedRowId] = useState(null);
-  const inspectedRow = rows.find((p) => p.id === selectedRowId) || rows.find(isCur) || rows[0] || null;
+  const inspectedIsActive = inspectedRow ? isCur(inspectedRow) : false;
+
+  const protocolLabelOf = (row) => {
+    if (!row) return '';
+    if (row.source === 'official') return '官方 Anthropic';
+    if (row.type === 'gemini') return 'Gemini 原生';
+    if (row.type === 'anthropic') return 'Anthropic 兼容';
+    return 'OpenAI 兼容';
+  };
 
   const masterListPane = (
-    <div className="h-full flex flex-col min-h-0 bg-canvas-warm/25">
-      <div className="px-3 py-2 border-b border-canvas-deep flex items-center gap-1 shrink-0">
-        <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body flex-1 truncate">
-          全部 Provider <span className="text-ink-ghost normal-case tracking-normal">{isRestricted ? '· 公网只读' : '· 点击切换'}</span>
+    <div data-testid="provider-master-pane" className="h-full flex flex-col min-h-0 overflow-hidden bg-[var(--cgui-rail-bg)]">
+      {/* 左栏顶部固定槽位（不随列表滚走）：+ 添加 Provider 与紧凑搜索过滤框 */}
+      <div className="shrink-0 p-2.5 space-y-2 border-b border-canvas-deep">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="provider-add-top-btn"
+            disabled={effectiveRestricted}
+            title={effectiveRestricted ? '公网受限模式禁止新增 Provider' : '新增自定义 Provider'}
+            onClick={() => {
+              if (effectiveRestricted) return;
+              void runWithDirtyGuard(() => {
+                setCloneSeed(null);
+                setHeaderTestResult(null);
+                setInspectMode('create');
+                setMobileDetailOpen(true);
+              });
+            }}
+            className={`flex-1 h-8 px-2.5 rounded-lg text-[length:var(--fs-ui)] font-medium font-body inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+              inspectMode === 'create'
+                ? 'bg-[var(--cgui-brand)] text-white'
+                : 'btn-accent'
+            }`}
+          >
+            <Plus size={14} className="shrink-0" />
+            <span className="truncate">添加 Provider</span>
+          </button>
+          {hasCustom && !effectiveRestricted && (
+            <SelModeToggle selMode={ms.selMode} onToggle={() => (ms.selMode ? ms.exit() : ms.enter())} size={14} />
+          )}
         </div>
-        {hasCustom && !isRestricted && <SelModeToggle selMode={ms.selMode} onToggle={() => (ms.selMode ? ms.exit() : ms.enter())} size={12} />}
+        <div className="relative">
+          <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint pointer-events-none" />
+          <input
+            type="text"
+            data-testid="provider-search-input"
+            value={searchQ}
+            onChange={(e) => setSearchQ(e.target.value)}
+            onKeyDown={(e) => {
+              if (isImeReactKeydown(e)) return;
+              if (e.key === 'Escape' && searchQ) {
+                e.preventDefault();
+                e.stopPropagation();
+                setSearchQ('');
+              }
+            }}
+            placeholder="筛选 Provider…"
+            className="w-full h-8 bg-canvas border border-canvas-deep rounded-lg pl-8 pr-2.5 text-[length:var(--fs-ui)] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent"
+          />
+        </div>
       </div>
-      <ProviderListWarning warnings={listWarnings} className="mx-2.5 my-1.5" />
+
+      <ProviderListWarning warnings={listWarnings} className="mx-2.5 my-1.5 shrink-0" />
       {listError && (
         <div data-testid="provider-list-error"
-          className="mx-2.5 my-1.5 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[0.75rem] text-warning font-body flex items-center gap-2">
+          className="mx-2.5 my-1.5 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[length:var(--fs-meta)] text-warning font-body flex items-center gap-2 shrink-0">
           <span className="flex-1 min-w-0 truncate" title={listError}>
-            Provider 列表加载失败：{listError}{rows.length ? '。当前显示的是上一次加载的结果。' : ''}
+            列表加载失败：{listError}
           </span>
           <button type="button" onClick={load}
             className="shrink-0 px-1.5 py-0.5 rounded border border-warning/40 hover:bg-warning/15 transition-colors">重试</button>
         </div>
       )}
-      {ms.selMode && hasCustom && (
-        <BatchBar count={ms.count} busy={ms.busy} noun="个 Provider" onExit={ms.exit}
-          allIds={customProviders.map((p) => p.id)} onSetAll={ms.setAll} selectedSet={ms.selected}
-          onDelete={async () => {
-            const res = await ms.runDelete(
-              (id) => fetch(`/api/custom-providers/${id}`, { method: 'DELETE' }).then(async (r) => { if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || '删除失败'); } }),
-              { noun: '个 Provider', nameOf: (id) => customProviders.find((p) => p.id === id)?.name || id });
-            if (res) load();
-          }} />
+      {ms.selMode && hasCustom && !effectiveRestricted && (
+        <div className="shrink-0">
+          <BatchBar count={ms.count} busy={ms.busy} noun="个 Provider" onExit={ms.exit}
+            allIds={customProviders.map((p) => p.id)} onSetAll={ms.setAll} selectedSet={ms.selected}
+            onDelete={async () => {
+              if (effectiveRestricted) return;
+              const targetIds = [...ms.selected];
+              const res = await ms.runDelete(
+                (id) => fetch(`/api/custom-providers/${encodeURIComponent(id)}`, { method: 'DELETE' }).then(async (r) => { if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || '删除失败'); } }),
+                { noun: '个 Provider', nameOf: (id) => customProviders.find((p) => p.id === id)?.name || id });
+              if (res) {
+                fallbackAfterDelete(targetIds);
+                load();
+              }
+            }} />
+        </div>
       )}
-      <div className="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-0.5">
-        {rows.map((p) => {
+
+      {/* 左栏中部独立滚动区 */}
+      <div data-testid="provider-list-scroll" className="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-0.5">
+        {filteredRows.length === 0 && (
+          <div className="px-3 py-6 text-center text-[length:var(--fs-meta)] text-ink-faint font-body">
+            {searchQ.trim() ? '没有匹配的 Provider' : '暂无可用 Provider'}
+          </div>
+        )}
+        {filteredRows.map((p) => {
           const active = isCur(p);
-          const selected = inspectedRow?.id === p.id;
+          const selected = inspectMode === 'detail' && inspectedRow?.id === p.id;
           return (
             <div
               key={p.id}
-              data-active={selected || active ? 'true' : undefined}
-              className={`cgui-cds-soft rounded-lg px-2 py-1.5 ${hiddenProviders.has(p.id) ? 'opacity-50' : ''}`}
+              data-testid={`provider-row-${p.id}`}
+              data-provider-row="1"
+              data-selected={selected ? 'true' : undefined}
+              data-current={active ? 'true' : undefined}
+              className={`rounded-lg px-2 py-1.5 min-h-[var(--row-h)] flex items-center gap-1.5 group/prov transition-colors border-l-2 ${
+                selected
+                  ? 'bg-[var(--cgui-brand-soft)] border-[var(--cgui-brand)]'
+                  : 'border-transparent hover:bg-canvas-warm/70'
+              } ${hiddenProviders.has(p.id) ? 'opacity-50' : ''}`}
             >
-              <div className="flex items-center gap-1.5 group/prov">
-                {ms.selMode && p.source === 'custom' && (
-                  <SelCheckbox checked={ms.selected.has(p.id)} onClick={() => ms.toggle(p.id)} size={13} />
-                )}
-                <button
-                  type="button"
-                  disabled={switching || isRestricted}
-                  title={isRestricted ? '公网受限模式禁止切换 Provider' : undefined}
-                  onClick={() => {
-                    if (isRestricted) return;
+              {ms.selMode && p.source === 'custom' && !effectiveRestricted && (
+                <SelCheckbox checked={ms.selected.has(p.id)} onClick={() => ms.toggle(p.id)} size={14} />
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  if (ms.selMode && p.source === 'custom' && !effectiveRestricted) {
+                    ms.toggle(p.id);
+                    return;
+                  }
+                  if (inspectMode === 'detail' && inspectedRow?.id === p.id) {
+                    if (isNarrow) setMobileDetailOpen(true);
+                    return;
+                  }
+                  void runWithDirtyGuard(() => {
+                    setCloneSeed(null);
+                    setHeaderTestResult(null);
+                    setInspectMode('detail');
                     setSelectedRowId(p.id);
-                    if (ms.selMode && p.source === 'custom') {
-                      ms.toggle(p.id);
-                    } else {
-                      switchTo(p.id);
-                    }
-                  }}
-                  className={`flex-1 min-w-0 text-left flex items-center gap-2 max-md:flex-wrap disabled:cursor-not-allowed ${switching || isRestricted ? 'opacity-65' : ''}`}
-                >
-                  <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={16} />
-                  <span title={p.name} className={`flex-1 min-w-0 max-md:!basis-full text-xs font-body truncate ${active ? 'text-[var(--cgui-brand)] font-medium' : 'text-ink'}`}>{p.name}</span>
-                  {p.models?.length > 0 && <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.models.length}</span>}
-                  <ProviderSourceBadge p={p} />
-                  {active && <Check size={12} className="text-[var(--cgui-brand)] shrink-0" />}
-                </button>
-                {!ms.selMode && p.source === 'custom' && (
-                  <span className="flex items-center gap-0.5 opacity-0 group-hover/prov:opacity-100 group-focus-within/prov:opacity-100 max-md:opacity-100 transition-opacity shrink-0">
-                    <button type="button" disabled={isRestricted} onClick={() => { if (isRestricted) return; setSelectedRowId(p.id); setEditingProvider(p); }} title={isRestricted ? '公网受限模式禁止编辑' : '编辑'} className="p-0.5 text-ink-faint hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"><Pencil size={12} /></button>
-                    <button type="button" disabled={isRestricted} onClick={() => { if (isRestricted) return; removeCustom(p.id, p.name); }} title={isRestricted ? '公网受限模式禁止删除' : '删除'} className="p-0.5 text-ink-faint hover:text-error disabled:opacity-40 disabled:cursor-not-allowed"><Trash2 size={12} /></button>
+                    setMobileDetailOpen(true);
+                  });
+                }}
+                className="flex-1 min-w-0 text-left flex items-center gap-2"
+              >
+                <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={16} />
+                <span title={p.name} className={`flex-1 min-w-0 text-[length:var(--fs-ui)] font-body truncate ${selected || active ? 'text-ink font-medium' : 'text-ink-soft'}`}>
+                  {p.name}
+                </span>
+                {active && (
+                  <span
+                    data-testid="provider-row-active-badge"
+                    className="shrink-0 px-1.5 py-0.5 rounded-full bg-[var(--cgui-brand)] text-white text-[length:var(--fs-meta)] leading-none font-body font-medium"
+                  >
+                    当前使用
                   </span>
                 )}
-                {(p.source === 'ccswitch' || p.source === 'openai') && (
-                  <button type="button" disabled={isRestricted} onClick={() => { if (isRestricted) return; toggleHideProvider(p.id); }} title={isRestricted ? '公网受限模式禁止隐藏/恢复' : (hiddenProviders.has(p.id) ? '取消隐藏' : '从列表隐藏')}
-                    className="p-0.5 text-ink-faint hover:text-ink-muted shrink-0 opacity-0 group-hover/prov:opacity-100 group-focus-within/prov:opacity-100 max-md:opacity-100 transition-opacity disabled:opacity-40 disabled:cursor-not-allowed">
-                    {hiddenProviders.has(p.id) ? <ArchiveRestore size={12} /> : <EyeOff size={12} />}
-                  </button>
-                )}
-              </div>
+              </button>
+              {!ms.selMode && p.source === 'custom' && !effectiveRestricted && (
+                <button
+                  type="button"
+                  onClick={() => { void removeCustom(p.id, p.name); }}
+                  title="删除"
+                  className="p-1 text-ink-faint hover:text-error opacity-0 group-hover/prov:opacity-100 group-focus-within/prov:opacity-100 max-md:opacity-100 transition-opacity shrink-0"
+                >
+                  <Trash2 size={14} />
+                </button>
+              )}
+              {(p.source === 'ccswitch' || p.source === 'openai') && !effectiveRestricted && (
+                <button
+                  type="button"
+                  onClick={() => toggleHideProvider(p.id)}
+                  title={hiddenProviders.has(p.id) ? '取消隐藏' : '从列表隐藏'}
+                  className="p-1 text-ink-faint hover:text-ink shrink-0 opacity-0 group-hover/prov:opacity-100 group-focus-within/prov:opacity-100 max-md:opacity-100 transition-opacity"
+                >
+                  {hiddenProviders.has(p.id) ? <ArchiveRestore size={14} /> : <EyeOff size={14} />}
+                </button>
+              )}
             </div>
           );
         })}
       </div>
+
       {hiddenCount > 0 && (
         <button type="button" onClick={() => setShowHidden((v) => !v)}
-          className="w-full text-left px-3 py-1.5 text-[0.75rem] text-ink-faint hover:text-ink-muted border-t border-canvas-deep font-body shrink-0">
-          {showHidden ? '收起已隐藏' : `显示 ${hiddenCount} 个已隐藏的 provider`}
+          className="w-full text-left px-3 py-1.5 text-[length:var(--fs-meta)] text-ink-faint hover:text-ink border-t border-canvas-deep font-body shrink-0">
+          {showHidden ? '收起已隐藏' : `显示 ${hiddenCount} 个已隐藏项`}
         </button>
       )}
       {importStatus.ccSwitchAvailable && (
         <div className="px-2.5 py-2 border-t border-canvas-deep shrink-0">
-          <button type="button" onClick={importFromCCSwitch} disabled={importing || isRestricted}
-            title={isRestricted ? '公网受限模式禁止导入 cc-switch 配置' : undefined}
-            className="w-full text-[0.75rem] px-2 py-1.5 rounded border border-canvas-deep hover:bg-canvas-warm text-ink-muted font-body disabled:opacity-50 disabled:cursor-not-allowed">
+          <button type="button" onClick={importFromCCSwitch} disabled={importing || effectiveRestricted}
+            title={effectiveRestricted ? '公网受限模式禁止导入 cc-switch 配置' : undefined}
+            className="w-full text-[length:var(--fs-meta)] px-2 py-1.5 rounded border border-canvas-deep hover:bg-canvas-warm text-ink-muted font-body disabled:opacity-50 disabled:cursor-not-allowed">
             {importing
               ? '导入中…'
               : importStatus.imported
-                ? `再次导入 cc-switch (${importStatus.ccSwitchCount} 项)`
-                : `从 cc-switch 导入 (${importStatus.ccSwitchCount} 项)`}
+                ? `再次导入 cc-switch (${importStatus.ccSwitchCount})`
+                : `从 cc-switch 导入 (${importStatus.ccSwitchCount})`}
           </button>
         </div>
       )}
@@ -15451,45 +15995,268 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
   );
 
   const detailConfigPane = (
-    <div className="h-full overflow-y-auto">
-      <div className="px-3.5 py-2.5 bg-canvas-warm/50 border-b border-canvas-deep">
-        <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">
-          Provider 管理 · 当前:{cur?.name || capHint(currentProvider?.providerHint) || '—'}
-        </div>
-        <p className="text-[0.75rem] text-ink-faint font-body mt-1 leading-snug">
-          切换会改写 <code className="font-mono">~/.claude/settings.json</code>（自动备份），<b>对新发的消息生效</b>。OpenAI 走本地代理 <code className="font-mono">:8788</code>、Anthropic 走 <code className="font-mono">:8789</code>（默认 300s 响应头超时，支持多 Key 池与档位覆盖）。
-        </p>
-      </div>
-      <fieldset disabled={isRestricted} className={`min-w-0 border-0 p-0 m-0 ${isRestricted ? 'opacity-70' : ''}`}>
-        <CustomProviderForm
-          editing={editingProvider}
-          customCount={customProviders.length}
-          onCancel={() => setEditingProvider(null)}
-          onSaved={() => { setEditingProvider(null); load(); }}
-          onDirtyChange={(d) => { window.__cguiProviderFormDirty = d; }}
-        />
-        {inspectedRow && (inspectedRow.source === 'openai' || inspectedRow.source === 'ccswitch') && (
-          <div className="px-3.5 py-2.5 border-t border-canvas-deep space-y-2">
-            <div className="text-[0.75rem] font-medium text-ink font-body">
-              当前项高级配置：{inspectedRow.name}
+    <div data-testid="provider-detail-pane" className="h-full flex flex-col min-h-0 overflow-hidden bg-canvas">
+      {/* 右栏顶部固定头栏（不随表单滚走） */}
+      <div className="shrink-0 px-5 py-3 border-b border-canvas-deep bg-canvas flex items-center justify-between gap-3 flex-wrap">
+        {isNarrow && (
+          <button
+            type="button"
+            data-testid="provider-mobile-back-list-btn"
+            onClick={() => {
+              void runWithDirtyGuard(() => {
+                setCloneSeed(null);
+                setInspectMode('detail');
+                setMobileDetailOpen(false);
+              });
+            }}
+            className="inline-flex items-center gap-1 text-[length:var(--fs-ui)] text-accent font-body shrink-0 -ml-1 px-1 py-0.5 rounded hover:bg-canvas-warm"
+          >
+            <ChevronLeft size={16} />
+            <span>列表</span>
+          </button>
+        )}
+        {inspectMode === 'create' ? (
+          <>
+            <div className="min-w-0 flex-1">
+              <div className="text-[length:var(--fs-title)] font-semibold text-ink font-body">
+                {cloneSeed ? `复制自「${cloneSeed.name}」` : '新建自定义 Provider'}
+              </div>
+              <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">
+                保存后可在左侧选中并设为当前使用
+              </div>
             </div>
-            {inspectedRow.source === 'openai' && <OpenAIModelManager provider={inspectedRow} onSaved={load} />}
-            <ProviderOverrideEditor provider={inspectedRow} override={overrides[inspectedRow.id]} onSaved={load} />
+            <button
+              type="button"
+              data-testid="provider-create-cancel-btn"
+              onClick={() => {
+                void runWithDirtyGuard(() => {
+                  setCloneSeed(null);
+                  setInspectMode('detail');
+                  if (isNarrow) setMobileDetailOpen(false);
+                });
+              }}
+              className="h-8 px-3 rounded-lg border border-canvas-deep text-[length:var(--fs-ui)] text-ink-muted hover:text-ink hover:bg-canvas-warm font-body shrink-0"
+            >
+              取消返回
+            </button>
+          </>
+        ) : inspectedRow ? (
+          <>
+            <div className="min-w-0 flex-1 flex items-center gap-2.5">
+              <ProviderMark row={inspectedRow} name={inspectedRow.name} official={inspectedRow.source === 'official'} size={20} />
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[length:var(--fs-title)] font-semibold text-ink font-body truncate">{inspectedRow.name}</span>
+                  <span className="px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas-warm text-[length:var(--fs-meta)] text-ink-muted font-body">
+                    {protocolLabelOf(inspectedRow)}
+                  </span>
+                  {formDirty && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 text-[length:var(--fs-meta)] font-body">
+                      未保存修改
+                    </span>
+                  )}
+                </div>
+                {inspectedRow.baseURL && (
+                  <div className="text-[length:var(--fs-meta)] text-ink-faint font-mono truncate max-w-[420px]" title={inspectedRow.baseURL}>
+                    {inspectedRow.baseURL}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {inspectedRow.source === 'custom' && (
+                <button
+                  type="button"
+                  data-testid="provider-test-top-btn"
+                  disabled={headerTestBusy || effectiveRestricted}
+                  onClick={() => {
+                    if (effectiveRestricted) return;
+                    void runWithDirtyGuard(() => runHeaderTest(inspectedRow), { resetFormOnDiscard: true });
+                  }}
+                  className="h-8 px-3 rounded-lg border border-canvas-deep text-[length:var(--fs-ui)] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  {headerTestBusy ? '测试中…' : '测试连接'}
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="provider-activate-btn"
+                disabled={switching || inspectedIsActive || effectiveRestricted}
+                title={effectiveRestricted ? '公网受限模式禁止切换 Provider' : (inspectedIsActive ? '已是当前全局生效项' : '设为当前全局生效的 Provider')}
+                onClick={() => {
+                  if (effectiveRestricted || inspectedIsActive) return;
+                  void runWithDirtyGuard(() => switchTo(inspectedRow.id), { resetFormOnDiscard: true });
+                }}
+                className={`h-8 px-3 rounded-lg text-[length:var(--fs-ui)] font-medium font-body inline-flex items-center gap-1.5 transition-colors disabled:cursor-not-allowed ${
+                  inspectedIsActive
+                    ? 'border border-canvas-deep bg-canvas-warm text-ink-muted opacity-80'
+                    : 'btn-accent disabled:opacity-45'
+                }`}
+              >
+                {inspectedIsActive ? <><Check size={14} /><span>当前使用中</span></> : <span>{switching ? '切换中…' : '设为当前使用'}</span>}
+              </button>
+            </div>
+          </>
+        ) : (
+          <div className="text-[length:var(--fs-title)] font-semibold text-ink font-body">
+            Provider 管理 · 当前：{capHint(currentProvider?.providerHint) || '—'}
           </div>
         )}
-      </fieldset>
+      </div>
+
+      {/* 右栏主体独立滚动区 */}
+      <div data-testid="provider-detail-scroll" className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
+        {headerTestResult && inspectMode === 'detail' && (
+          <div className={`text-[length:var(--fs-meta)] font-body rounded-lg px-3 py-2 border flex items-start gap-1.5 ${headerTestResult.ok
+            ? 'text-success border-success/30 bg-success/10'
+            : headerTestResult.notice
+              ? 'text-warning border-warning/30 bg-warning/10'
+              : 'text-error border-error/30 bg-error/10'}`}>
+            {headerTestResult.ok ? (
+              <>
+                <Check size={14} className="shrink-0 mt-0.5" />
+                <span>连接成功 —— 模型「{headerTestResult.model}」可正常响应</span>
+              </>
+            ) : headerTestResult.notice ? (
+              <span className="break-all whitespace-pre-wrap">{headerTestResult.error}</span>
+            ) : (
+              <>
+                <X size={14} className="shrink-0 mt-0.5" />
+                <span className="break-all whitespace-pre-wrap">连接失败：{headerTestResult.error}</span>
+              </>
+            )}
+          </div>
+        )}
+
+        {inspectMode === 'create' ? (
+          <fieldset disabled={effectiveRestricted} className={`min-w-0 border-0 p-0 m-0 ${effectiveRestricted ? 'opacity-70' : ''}`}>
+            <CustomProviderForm
+              key={`create-${cloneSeed?.id || 'blank'}-${formResetKey}`}
+              embedded
+              editing={null}
+              initialSeed={cloneSeed}
+              customCount={customProviders.length}
+              onCancel={() => {
+                void runWithDirtyGuard(() => {
+                  setCloneSeed(null);
+                  setInspectMode('detail');
+                  if (isNarrow) setMobileDetailOpen(false);
+                });
+              }}
+              onSaved={(savedId) => {
+                clearFormDirty();
+                setCloneSeed(null);
+                if (savedId) setSelectedRowId(savedId);
+                setInspectMode('detail');
+                load();
+              }}
+              onDirtyChange={handleFormDirtyChange}
+            />
+          </fieldset>
+        ) : inspectedRow?.source === 'custom' ? (
+          <fieldset disabled={effectiveRestricted} className={`min-w-0 border-0 p-0 m-0 ${effectiveRestricted ? 'opacity-70' : ''}`}>
+            <CustomProviderForm
+              key={`edit-${inspectedRow.id}-${formResetKey}`}
+              embedded
+              editing={inspectedRow}
+              customCount={customProviders.length}
+              onCancel={() => {
+                setFormResetKey((k) => k + 1);
+                clearFormDirty();
+              }}
+              onSaved={(savedId) => {
+                clearFormDirty();
+                if (savedId) setSelectedRowId(savedId);
+                load();
+              }}
+              onDirtyChange={handleFormDirtyChange}
+            />
+          </fieldset>
+        ) : inspectedRow ? (
+          <div className="space-y-4 max-w-[760px]">
+            <div className="settings-group-card space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-[length:var(--fs-prose)] font-medium text-ink font-body">端点概要</span>
+                {!effectiveRestricted && (
+                  <button
+                    type="button"
+                    data-testid="provider-clone-custom-btn"
+                    onClick={() => {
+                      if (effectiveRestricted) return;
+                      void runWithDirtyGuard(() => {
+                        setCloneSeed({
+                          id: inspectedRow.id,
+                          name: `${inspectedRow.name}（副本）`,
+                          type: inspectedRow.type || (inspectedRow.source === 'official' ? 'anthropic' : 'openai'),
+                          baseURL: inspectedRow.baseURL || '',
+                          models: Array.isArray(inspectedRow.models) ? inspectedRow.models : [],
+                        });
+                        setHeaderTestResult(null);
+                        setInspectMode('create');
+                        setMobileDetailOpen(true);
+                      });
+                    }}
+                    className="h-7 px-2.5 rounded-lg border border-canvas-deep text-[length:var(--fs-meta)] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body"
+                  >
+                    复制为自定义 Provider
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[length:var(--fs-meta)] font-body">
+                <div className="rounded-lg bg-canvas border border-canvas-deep px-3 py-2">
+                  <div className="text-ink-faint">协议类型</div>
+                  <div className="text-ink mt-0.5">{protocolLabelOf(inspectedRow)}</div>
+                </div>
+                <div className="rounded-lg bg-canvas border border-canvas-deep px-3 py-2">
+                  <div className="text-ink-faint">可用模型数</div>
+                  <div className="font-mono text-ink mt-0.5">{inspectedRow.models?.length || '跟随 CLI 默认'}</div>
+                </div>
+                {inspectedRow.baseURL && (
+                  <div className="rounded-lg bg-canvas border border-canvas-deep px-3 py-2 sm:col-span-2">
+                    <div className="text-ink-faint">Base URL</div>
+                    <div className="font-mono text-ink mt-0.5 break-all">{inspectedRow.baseURL}</div>
+                  </div>
+                )}
+              </div>
+              <p className="text-[length:var(--fs-meta)] text-ink-faint font-body">
+                点击顶栏「设为当前使用」写入 <code className="font-mono">~/.claude/settings.json</code>（自动备份），对新发消息生效。
+              </p>
+            </div>
+            {(inspectedRow.source === 'openai' || inspectedRow.source === 'ccswitch') && (
+              <fieldset disabled={effectiveRestricted} className={`min-w-0 border-0 p-0 m-0 ${effectiveRestricted ? 'opacity-70' : ''}`}>
+                <div className="settings-group-card space-y-3">
+                  <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">模型与档位覆盖</div>
+                  {inspectedRow.source === 'openai' && <OpenAIModelManager provider={inspectedRow} onSaved={load} />}
+                  <ProviderOverrideEditor provider={inspectedRow} override={overrides[inspectedRow.id]} onSaved={load} />
+                </div>
+              </fieldset>
+            )}
+          </div>
+        ) : null}
+
+        {extraFooterSlot}
+      </div>
     </div>
   );
 
+  if (isNarrow) {
+    return (
+      <div data-testid="provider-manager" className="h-full flex-1 min-h-0 flex flex-col overflow-hidden bg-canvas">
+        {mobileDetailOpen ? detailConfigPane : masterListPane}
+      </div>
+    );
+  }
+
   return (
-    <div data-testid="provider-manager" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[400px] flex flex-col">
+    <div data-testid="provider-manager" className="h-full flex-1 min-h-0 flex flex-col overflow-hidden bg-canvas">
       <SplitPane
         dimKey="setMasterW"
         resizerTestId="sub-panel-resizer"
-        min={200}
-        max={380}
-        defaultSize={250}
-        className="flex-1 min-h-[400px]"
+        min={184}
+        max={300}
+        defaultSize={228}
+        firstClassName="max-w-[30%]"
+        className="flex-1 min-h-0"
         first={masterListPane}
         second={detailConfigPane}
       />
@@ -15729,10 +16496,10 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
         {/* r11-⑨:数据来源与口径标注 —— 本地估算 / 精确(SDK·CLI 实测,第三方经代理) + 新鲜度 + 耗时。
             r26-G3(契约 C-G3):服务端估算路径回 estimated:true → 标「估算」,
             估算不得冒充精确值展示。 */}
-        {data?.localOnly && !loading && <span className="text-[0.6875rem] text-ink-faint font-body">本地估算</span>}
-        {loading && <span className="text-[0.6875rem] text-ink-faint font-body">正在精确计算…</span>}
+        {data?.localOnly && !loading && <span className="text-[0.75rem] text-ink-faint font-body">本地估算</span>}
+        {loading && <span className="text-[0.75rem] text-ink-faint font-body">正在精确计算…</span>}
         {!loading && !data?.localOnly && data?.sampledAt && (
-          <span className="text-[0.6875rem] text-ink-faint font-body" title={data.sampledAt}>
+          <span className="text-[0.75rem] text-ink-faint font-body" title={data.sampledAt}>
             {data?.estimated ? '估算（约数）' : '精确'} · {data.source === 'sdk' ? 'SDK 实测' : 'CLI 实测'}{info?.providerHintLabel ? '（第三方经代理）' : ''} · {relativeAgeLabel(data.sampledAt)}
             {Number.isFinite(data._elapsedMs) ? ` · 耗时 ${(data._elapsedMs / 1000).toFixed(1)}s` : ''}
           </span>
@@ -15787,7 +16554,7 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
               <span className="text-ink-faint w-14 shrink-0">模型</span>
               <ModelBadge model={info.headerModel} compact />
               {(info.models || []).filter((m) => m !== info.headerModel).length > 0 && (
-                <span className="text-[0.6875rem] text-ink-ghost font-mono truncate"
+                <span className="text-[0.75rem] text-ink-ghost font-mono truncate"
                   title={`本会话历史用过: ${(info.models || []).join(', ')}`}>
                   曾用 {(info.models || []).filter((m) => m !== info.headerModel).length} 个其他
                 </span>
@@ -15830,7 +16597,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
           {/* r151l 判官修正:费用/工具数/模型与 token 同一统计范围,范围写在弹层里(全量/仅已加载)。 */}
           {info.statsScopeLabel && (
             <div data-cgui="badge-stats-scope"
-              className={`text-[0.6875rem] leading-snug font-body ${info.statsFull ? 'text-ink-ghost' : 'text-amber-700'}`}
+              className={`text-[0.75rem] leading-snug font-body ${info.statsFull ? 'text-ink-ghost' : 'text-amber-700'}`}
               title={info.statsScopeLabel}>
               {info.statsScopeLabel}
             </div>
@@ -15840,7 +16607,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
               r151q:全部已加载时费用按逐条计价(与气泡一致),这句说明不成立,不显示。 */}
           {info.totalCostUsd > 0 && !info.costByMessage && (
             <div data-cgui="badge-cost-scope"
-              className="text-[0.6875rem] leading-snug font-body text-ink-ghost"
+              className="text-[0.75rem] leading-snug font-body text-ink-ghost"
               title={HISTORY_COST_ESTIMATE_NOTE}>
               {HISTORY_COST_ESTIMATE_NOTE}
             </div>
@@ -15940,11 +16707,11 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
       {/* r11-⑨:静默降级小字(唯一的失败呈现,无弹窗无红字)+ 口径可视化脚注
           (分子/分母来源说明,防未来再盲修)。 */}
       {exactUnavailable && !loading && (
-        <div className="px-3 pt-1.5 text-[0.6875rem] text-ink-faint font-body">
+        <div className="px-3 pt-1.5 text-[0.75rem] text-ink-faint font-body">
           精确计算暂不可用 · 显示{data?.localOnly ? '估算（来源：本地估算）' : '上次精确结果'}
         </div>
       )}
-      <div className="px-3 pt-1.5 pb-0.5 text-[0.6875rem] text-ink-ghost font-body leading-relaxed border-t border-black/5 mt-2">
+      <div className="px-3 pt-1.5 pb-0.5 text-[0.75rem] text-ink-ghost font-body leading-relaxed border-t border-black/5 mt-2">
         口径：分子 = 单次请求实测（message_start/delta 事件，非整轮累加）；分母 = {info?.winSource || `${winLabel} 窗口`}
       </div>
     </div>
@@ -16089,6 +16856,8 @@ function MobileSegmented({ options, onChange }) {
 }
 
 function MobileModelPage({ permKey }) {
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isMobileRestricted = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
   const availableModels = useStore((s) => s.availableModels);
   const customModels = useStore((s) => s.customModels);
   const storeProvider = useStore((s) => s.providerName || '');
@@ -16128,7 +16897,11 @@ function MobileModelPage({ permKey }) {
   const addCustom = (v) => { useStore.getState().addCustomModel(v); pick(v); };
   const safeCustomModels = sanitizeCustomModels(customModels);
   // r304: 手机端「拉取最新」复用桌面同一条候选拉取 + ModelPickModal 勾选写回链路。
+  useEffect(() => {
+    if (isMobileRestricted) setPickCandidates(null);
+  }, [isMobileRestricted]);
   const doFetch = async () => {
+    if (isMobileRestricted) return;
     setFetching(true); setFetchNote('');
     try {
       const { candidates, existing, note } = await fetchProviderModelCandidates({
@@ -16145,6 +16918,7 @@ function MobileModelPage({ permKey }) {
     setFetching(false);
   };
   const applyPick = async (ids) => {
+    if (isMobileRestricted) { setPickCandidates(null); return; }
     const candidates = pickCandidates || [];
     setPickCandidates(null);
     try {
@@ -16167,8 +16941,13 @@ function MobileModelPage({ permKey }) {
         <div className="flex gap-2">
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索模型…"
             className="flex-1 bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[0.8125rem] text-ink focus:outline-none focus:border-accent" />
-          <button onClick={doFetch} disabled={fetching}
-            className="px-3 py-2 text-[0.8125rem] border border-accent text-accent rounded-lg disabled:opacity-50 shrink-0">
+          <button
+            type="button"
+            onClick={() => { if (!isMobileRestricted) void doFetch(); }}
+            disabled={fetching || isMobileRestricted}
+            title={isMobileRestricted ? '公网受限模式禁止拉取并写回模型列表' : undefined}
+            className="px-3 py-2 text-[0.8125rem] border border-accent text-accent rounded-lg disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+          >
             {fetching ? '拉取中…' : '拉取最新'}
           </button>
         </div>
@@ -16234,7 +17013,7 @@ function MobileModelPage({ permKey }) {
             <button onClick={() => pick(m.id)} className="flex-1 min-w-0 text-left">
               <div className="text-[0.875rem] font-body text-ink truncate flex items-center gap-1.5">
                 {m.name}
-                <span className="text-[0.6875rem] px-1 py-px bg-accent-subtle text-accent rounded font-mono shrink-0">自定义</span>
+                <span className="text-[0.75rem] px-1 py-px bg-accent-subtle text-accent rounded font-mono shrink-0">自定义</span>
               </div>
               <div className="text-[0.75rem] text-ink-faint font-mono truncate">{m.id}</div>
             </button>
@@ -16245,7 +17024,7 @@ function MobileModelPage({ permKey }) {
         );
       })}
       {/* 修正批#5:原底部「自定义模型 ID」块已上移到页顶。 */}
-      {pickCandidates && (
+      {!isMobileRestricted && pickCandidates && (
         <ModelPickModal
           candidates={pickCandidates}
           existing={pickExisting}
@@ -16532,121 +17311,189 @@ function presetSuggestionText({ preset, candidates }) {
     + (others ? `\n\n同一家的其它入口：${others}` : '');
 }
 
-// Shared add-custom-provider form. Both protocols; can live-fetch the upstream's
-// model catalogue via /v1/models. onSaved() refreshes the parent's list.
-// customCount = 保存前父级自定义 provider 数:仅添加**第一个**自定义 provider 时
-// 自动切换过去(新机首配免二次操作),已有自定义条目时只添加不切换(避免打断当前会话所用 provider)。
-function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customCount = 0 }) {
-  const [open, setOpen] = useState(false);
-  const [name, setName] = useState('');
-  const [type, setType] = useState('openai');
-  const [baseURL, setBaseURL] = useState('');
+function makeCustomProviderSnapshot(fields) {
+  return JSON.stringify({
+    name: fields.name || '',
+    type: fields.type || 'openai',
+    baseURL: fields.baseURL || '',
+    apiKey: fields.apiKey || '',
+    quotaKey: fields.quotaKey || '',
+    quotaKeyCleared: Boolean(fields.quotaKeyCleared),
+    quotaURL: fields.quotaURL || '',
+    quotaPath: fields.quotaPath || '',
+    quotaAuth: fields.quotaAuth || 'bearer',
+    quotaCurrency: fields.quotaCurrency || '',
+    modelsText: fields.modelsText || '',
+    defaultModel: fields.defaultModel || '',
+    tierModels: {
+      haiku: fields.tierModels?.haiku || '',
+      sonnet: fields.tierModels?.sonnet || '',
+      opus: fields.tierModels?.opus || '',
+      fable: fields.tierModels?.fable || '',
+    },
+    ctxWindow: fields.ctxWindow || '',
+    modelPrices: fields.modelPrices || {},
+    modelCaps: fields.modelCaps || {},
+    keyPoolStrategy: fields.keyPoolStrategy || 'failover',
+    providerKind: fields.providerKind || '',
+    backupKeysDirty: Boolean(fields.backupKeysDirty),
+    avatar: fields.avatar || '',
+  });
+}
+
+function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customCount = 0, embedded = false, initialSeed = null }) {
+  const initSrc = editing || initialSeed || null;
+  const initTierModels = {
+    haiku: editing?.tierModels?.haiku || '',
+    sonnet: editing?.tierModels?.sonnet || '',
+    opus: editing?.tierModels?.opus || '',
+    fable: editing?.tierModels?.fable || '',
+  };
+  const initModelPrices = editing ? pricesToForm(editing.modelPrices) : {};
+  const initModelCaps = editing?.modelMeta ? { ...editing.modelMeta } : {};
+  const initName = initSrc?.name || '';
+  const initType = initSrc?.type || 'openai';
+  const initBaseURL = initSrc?.baseURL || '';
+  const initModelsText = Array.isArray(initSrc?.models) ? initSrc.models.join('\n') : '';
+  const initDefaultModel = editing?.defaultModel || '';
+  const initCtxWindow = editing?.contextWindow ? String(editing.contextWindow) : '';
+  const initQuotaURL = editing?.quotaURL || '';
+  const initQuotaPath = editing?.quotaPath || '';
+  const initQuotaAuth = editing?.quotaAuth || 'bearer';
+  const initQuotaCurrency = editing?.quotaCurrency || '';
+  const initKeyPoolStrategy = editing?.keyPoolStrategy === 'round_robin' ? 'round_robin' : 'failover';
+  const initProviderKind = editing?.providerKind === 'ollama' ? 'ollama' : '';
+  const initAvatar = editing?.avatar || '';
+
+  const [open, setOpen] = useState(embedded || Boolean(editing));
+  const [name, setName] = useState(initName);
+  const [type, setType] = useState(initType);
+  const [baseURL, setBaseURL] = useState(initBaseURL);
   const [apiKey, setApiKey] = useState('');
-  // r16-4:额度查询密钥(可选)。部分 provider 的额度接口认的不是推理 key(OpenRouter 账户
-  // 余额要 management key)。与 apiKey 同样从不回显明文 → 编辑态留空 = 不修改,
-  // 要删掉已存的密钥只能靠这个显式标记(它让保存时发出空串 = 清除)。
   const [quotaKey, setQuotaKey] = useState('');
   const [quotaKeyCleared, setQuotaKeyCleared] = useState(false);
-  // 自定义额度查询端点(可选)。与 quotaKey 同族但**语义相反**:这四格是非敏感的配置值,
-  // 表单持有全值 → 地址清空即"清除"(保存时发空串,四键一起删);quotaKey 是密钥,留空=
-  // 保留,要删得靠显式「清除」。
-  const [quotaURL, setQuotaURL] = useState('');
-  const [quotaPath, setQuotaPath] = useState('');
-  const [quotaAuth, setQuotaAuth] = useState('bearer');
-  const [quotaCurrency, setQuotaCurrency] = useState('');
-  // 额度接口测试横幅:{ ok, text } | null。可见且不自动消失(与 testResult 同行为),
-  // 下一次测试或切换编辑对象时清空。
+  const [quotaURL, setQuotaURL] = useState(initQuotaURL);
+  const [quotaPath, setQuotaPath] = useState(initQuotaPath);
+  const [quotaAuth, setQuotaAuth] = useState(initQuotaAuth);
+  const [quotaCurrency, setQuotaCurrency] = useState(initQuotaCurrency);
   const [quotaTestResult, setQuotaTestResult] = useState(null);
-  const [modelsText, setModelsText] = useState('');
-  // r59:模型框 DOM 引用 —— 勾选确认的合并结果经 applyProgrammaticText 写入,否则纯
-  // setState 不产生 input 事件,合并进来的几十行 ⌘Z 撤不回(用户实报)。
+  const [modelsText, setModelsText] = useState(initModelsText);
   const modelsRef = useRef(null);
-  // r52:「拉取模型」的候选(非空 = 勾选弹窗打开)。目录只作候选,勾中的才进模型框。
   const [pickCandidates, setPickCandidates] = useState(null);
-  const [testResult, setTestResult] = useState(null); // BZ-1:{ ok, error } | null
-  const [defaultModel, setDefaultModel] = useState('');  // AZ8:该 provider 默认模型(空=用列表第一个)
-  // BB6:档位映射 —— 子代理/标题/compact 用的 haiku/sonnet/opus/fable alias 各自映射到该
-  // provider 的真实模型(空=回退默认模型/选中模型,即维持 BA1 行为)。
-  const [tierModels, setTierModels] = useState({ haiku: '', sonnet: '', opus: '', fable: '' });
-  // 上下文窗口(token,可选):自动压缩窗口按它联动(切到该 provider 时压缩线=窗口×0.85)。
-  // 空 = 不联动(CLI 按 200K 假设;窗口更大的模型会被过早压缩用不满)。
-  const [ctxWindow, setCtxWindow] = useState('');
-  // R3:每模型实付单价(CNY/百万 token)。编辑器内部值是字符串(输入框原样),保存时转数字。
-  // 形态 { [modelId]: { in, out, cacheRead, cacheWrite, plan } };空 = 全部回落内置官网价。
-  const [modelPrices, setModelPrices] = useState({});
-  // r10-9:每模型思考能力声明({[id]:{reasoning?:false,efforts?:[]}};空对象条目=全默认,后端 sanitize 丢弃)。
-  const [modelCaps, setModelCaps] = useState({});
-  // r328: 备用 API Key 池、轮换策略与 Ollama 显式标记（独立组件 ProviderKeyPoolEditor）。
-  const [keyPoolStrategy, setKeyPoolStrategy] = useState('failover');
-  const [providerKind, setProviderKind] = useState('');
-  const [backupKeys, setBackupKeys] = useState([]);
+  const [testResult, setTestResult] = useState(null);
+  const [defaultModel, setDefaultModel] = useState(initDefaultModel);
+  const [tierModels, setTierModels] = useState(initTierModels);
+  const [ctxWindow, setCtxWindow] = useState(initCtxWindow);
+  const [modelPrices, setModelPrices] = useState(initModelPrices);
+  const [modelCaps, setModelCaps] = useState(initModelCaps);
+  const [keyPoolStrategy, setKeyPoolStrategy] = useState(initKeyPoolStrategy);
+  const [providerKind, setProviderKind] = useState(initProviderKind);
+  const [backupKeys, setBackupKeys] = useState(() => {
+    const poolRows = Array.isArray(editing?.keyPool) ? editing.keyPool : [];
+    return poolRows.filter((k) => !k.isPrimary).map((k) => ({
+      id: k.id,
+      label: k.label || '',
+      enabled: k.enabled !== false,
+      key: '',
+      mask: k.mask || '',
+      hasKey: !!k.hasKey,
+      status: k.status || 'active',
+      cooldownUntil: k.cooldownUntil || null,
+      lastErrorCategory: k.lastErrorCategory || null,
+      isExisting: true,
+    }));
+  });
   const [backupKeysDirty, setBackupKeysDirty] = useState(false);
-  const [primaryKeySnap, setPrimaryKeySnap] = useState(null);
-  // r78:该 provider 的头像。一个字符串,三形态(内置图标名 / 上传文件名 / emoji);
-  // 空 = 未设置,渲染按名字关键字回落。avatarInput 是「图片 URL 或 emoji」那一格。
-  const [avatar, setAvatar] = useState('');
+  const [primaryKeySnap, setPrimaryKeySnap] = useState(() => {
+    const poolRows = Array.isArray(editing?.keyPool) ? editing.keyPool : [];
+    return poolRows.find((k) => k.isPrimary) || (editing?.hasKey ? { id: 'primary', hasKey: true, mask: editing.keyMask || '***', status: 'active' } : null);
+  });
+  const [avatar, setAvatar] = useState(initAvatar);
   const [avatarOpen, setAvatarOpen] = useState(false);
   const [avatarInput, setAvatarInput] = useState('');
   const [avatarErr, setAvatarErr] = useState('');
   const [avatarBusy, setAvatarBusy] = useState(false);
-  // 内置图标 56 枚,平铺翻不动 —— 一个搜索框按【键名 / 显示名 / 别名】过滤。
   const [markQ, setMarkQ] = useState('');
   const markList = searchMarks(markQ);
   const avatarFileRef = useRef(null);
   const [busy, setBusy] = useState('');
-  // E 项(INTERFACE §10.8):保存时若 Base URL 撞上内置预设入口,弹窗问一句要不要切过去
-  // (自建 provider 拿不到预设带的计价规则与额度接口)。两条抑制条件的数据源:
-  //   ① 打开表单时的初值(编辑态没动 URL 就不必再问);
-  //   ② 最近一次经「内置模板」下拉填充的那条预设(刚选完模板,提示没有新信息)。
-  const initialBaseURLRef = useRef('');
+  const initialBaseURLRef = useRef(initBaseURL);
   const templateRef = useRef(null);
+  const baselineSnapRef = useRef(makeCustomProviderSnapshot({
+    name: initName,
+    type: initType,
+    baseURL: initBaseURL,
+    apiKey: '',
+    quotaKey: '',
+    quotaKeyCleared: false,
+    quotaURL: initQuotaURL,
+    quotaPath: initQuotaPath,
+    quotaAuth: initQuotaAuth,
+    quotaCurrency: initQuotaCurrency,
+    modelsText: initModelsText,
+    defaultModel: initDefaultModel,
+    tierModels: initTierModels,
+    ctxWindow: initCtxWindow,
+    modelPrices: initModelPrices,
+    modelCaps: initModelCaps,
+    keyPoolStrategy: initKeyPoolStrategy,
+    providerKind: initProviderKind,
+    backupKeysDirty: false,
+    avatar: initAvatar,
+  }));
   const isEdit = !!editing;
-  // 后端只下发 hasQuotaKey 布尔(明文永不出服务端);点过「清除」后按未配置显示。
   const savedQuotaKey = isEdit && !!editing?.hasQuotaKey && !quotaKeyCleared;
   const formRef = useRef(null);
-  // 表单挂在列表顶部:点下方条目的「编辑」时列表往往已滚远,展开后把表单滚进视野。
-  // block:'start' 而非 'nearest' —— 表单比滚动容器高,'nearest' 会因"已覆盖视口"
-  // 而不滚,标题/名称字段留在视野外(实测)。scroll-mt-60 抵消下拉版 sticky 头部
-  // 高度(scrollTop clamp 到 0 = 滚回容器顶),不写死滚动容器,设置面板版同样适用。
   useEffect(() => {
-    if (open || isEdit) formRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
-  }, [open, editing?.id]);
-  // 新增态已填内容时点某条目「编辑」,预填会整表单覆盖 → 先经 confirmDialog 确认。
-  // 每次渲染在**非编辑态**记录 dirty;进入编辑态的那次渲染不更新,ref 里留的就是
-  // "点编辑前新增表单是否有未保存输入"。编辑态之间互切(A→B)不算新增态丢失,不拦。
+    if (!embedded && (open || isEdit)) formRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }, [embedded, open, editing?.id]);
   const addDirtyRef = useRef(false);
   useEffect(() => { if (!editing) addDirtyRef.current = dirty; });
-  // Entering edit mode: pre-fill from the chosen provider. The apiKey is NEVER
-  // sent to the client (only `hasKey`), so leave it blank — blank means "keep".
   useEffect(() => {
     if (!editing) return;
-    let stale = false; // 确认框挂起期间 editing 又变了(再点别的编辑/删除)则放弃本次预填
+    let stale = false;
     (async () => {
-      if (addDirtyRef.current) {
+      if (!embedded && addDirtyRef.current) {
         const ok = await confirmDialog(`放弃当前未保存的输入,改为编辑「${editing.name}」?`, { danger: true, confirmText: '放弃并编辑' });
         if (stale) return;
-        if (!ok) { onCancel?.(); return; } // 保留新增表单已填内容,退回新增态
+        if (!ok) { onCancel?.(); return; }
         addDirtyRef.current = false;
       }
-      setName(editing.name || '');
-      setType(editing.type || 'openai');
-      setBaseURL(editing.baseURL || '');
-      initialBaseURLRef.current = editing.baseURL || '';  // E 项抑制①
-      templateRef.current = null;                          // E 项抑制②
+      const nextName = editing.name || '';
+      const nextType = editing.type || 'openai';
+      const nextBaseURL = editing.baseURL || '';
+      const nextQuotaURL = editing.quotaURL || '';
+      const nextQuotaPath = editing.quotaPath || '';
+      const nextQuotaAuth = editing.quotaAuth || 'bearer';
+      const nextQuotaCurrency = editing.quotaCurrency || '';
+      const nextModelsText = (editing.models || []).join('\n');
+      const nextDefaultModel = editing.defaultModel || '';
+      const nextTierModels = { haiku: editing.tierModels?.haiku || '', sonnet: editing.tierModels?.sonnet || '', opus: editing.tierModels?.opus || '', fable: editing.tierModels?.fable || '' };
+      const nextCtxWindow = editing.contextWindow ? String(editing.contextWindow) : '';
+      const nextModelPrices = pricesToForm(editing.modelPrices);
+      const nextModelCaps = editing.modelMeta ? { ...editing.modelMeta } : {};
+      const nextKeyPoolStrategy = editing.keyPoolStrategy === 'round_robin' ? 'round_robin' : 'failover';
+      const nextProviderKind = editing.providerKind === 'ollama' ? 'ollama' : '';
+      const nextAvatar = editing.avatar || '';
+
+      setName(nextName);
+      setType(nextType);
+      setBaseURL(nextBaseURL);
+      initialBaseURLRef.current = nextBaseURL;
+      templateRef.current = null;
       setApiKey('');
       setQuotaKey(''); setQuotaKeyCleared(false);
-      // 自定义额度端点四格:缺省分别落 '' / '' / 'bearer' / ''(E.6)。
-      setQuotaURL(editing.quotaURL || ''); setQuotaPath(editing.quotaPath || '');
-      setQuotaAuth(editing.quotaAuth || 'bearer'); setQuotaCurrency(editing.quotaCurrency || '');
+      setQuotaURL(nextQuotaURL); setQuotaPath(nextQuotaPath);
+      setQuotaAuth(nextQuotaAuth); setQuotaCurrency(nextQuotaCurrency);
       setQuotaTestResult(null);
-      setModelsText((editing.models || []).join('\n'));
-      setDefaultModel(editing.defaultModel || '');
-      setTierModels({ haiku: editing.tierModels?.haiku || '', sonnet: editing.tierModels?.sonnet || '', opus: editing.tierModels?.opus || '', fable: editing.tierModels?.fable || '' });
-      setCtxWindow(editing.contextWindow ? String(editing.contextWindow) : '');
-      setModelPrices(pricesToForm(editing.modelPrices));
-      setModelCaps(editing.modelMeta ? { ...editing.modelMeta } : {});
-      setKeyPoolStrategy(editing.keyPoolStrategy === 'round_robin' ? 'round_robin' : 'failover');
-      setProviderKind(editing.providerKind === 'ollama' ? 'ollama' : '');
+      setModelsText(nextModelsText);
+      setDefaultModel(nextDefaultModel);
+      setTierModels(nextTierModels);
+      setCtxWindow(nextCtxWindow);
+      setModelPrices(nextModelPrices);
+      setModelCaps(nextModelCaps);
+      setKeyPoolStrategy(nextKeyPoolStrategy);
+      setProviderKind(nextProviderKind);
       const poolRows = Array.isArray(editing.keyPool) ? editing.keyPool : [];
       setPrimaryKeySnap(poolRows.find((k) => k.isPrimary) || (editing.hasKey ? { id: 'primary', hasKey: true, mask: editing.keyMask || '***', status: 'active' } : null));
       setBackupKeys(poolRows.filter((k) => !k.isPrimary).map((k) => ({
@@ -16662,32 +17509,64 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
         isExisting: true,
       })));
       setBackupKeysDirty(false);
-      // r78:头像预填。**下发→预填→保存回传**这条链缺一环就会"改个名字把头像清掉"
-      // (服务端 GET /api/providers 与 GET /api/custom-providers 都已下发 avatar)。
-      setAvatar(editing.avatar || '');
+      setAvatar(nextAvatar);
       setAvatarOpen(false); setAvatarInput(''); setAvatarErr('');
-      setTestResult(null); // 切到另一个 provider 编辑时清掉上一个的测试结果横幅(否则误导)
+      setTestResult(null);
       setBusy('');
       setOpen(true);
+      baselineSnapRef.current = makeCustomProviderSnapshot({
+        name: nextName,
+        type: nextType,
+        baseURL: nextBaseURL,
+        apiKey: '',
+        quotaKey: '',
+        quotaKeyCleared: false,
+        quotaURL: nextQuotaURL,
+        quotaPath: nextQuotaPath,
+        quotaAuth: nextQuotaAuth,
+        quotaCurrency: nextQuotaCurrency,
+        modelsText: nextModelsText,
+        defaultModel: nextDefaultModel,
+        tierModels: nextTierModels,
+        ctxWindow: nextCtxWindow,
+        modelPrices: nextModelPrices,
+        modelCaps: nextModelCaps,
+        keyPoolStrategy: nextKeyPoolStrategy,
+        providerKind: nextProviderKind,
+        backupKeysDirty: false,
+        avatar: nextAvatar,
+      });
     })();
     return () => { stale = true; };
-  }, [editing?.id]);
-  const reset = () => { initialBaseURLRef.current = ''; templateRef.current = null; setName(''); setType('openai'); setBaseURL(''); setApiKey(''); setQuotaKey(''); setQuotaKeyCleared(false); setQuotaURL(''); setQuotaPath(''); setQuotaAuth('bearer'); setQuotaCurrency(''); setQuotaTestResult(null); setModelsText(''); setDefaultModel(''); setTierModels({ haiku: '', sonnet: '', opus: '', fable: '' }); setCtxWindow(''); setModelPrices({}); setModelCaps({}); setKeyPoolStrategy('failover'); setProviderKind(''); setBackupKeys([]); setBackupKeysDirty(false); setPrimaryKeySnap(null); setAvatar(''); setAvatarOpen(false); setMarkQ(''); setAvatarInput(''); setAvatarErr(''); setTestResult(null); setOpen(false); };
-  const close = () => { reset(); onCancel?.(); };
+  }, [editing?.id, embedded]);
+  const reset = () => {
+    initialBaseURLRef.current = '';
+    templateRef.current = null;
+    setName(''); setType('openai'); setBaseURL(''); setApiKey(''); setQuotaKey(''); setQuotaKeyCleared(false);
+    setQuotaURL(''); setQuotaPath(''); setQuotaAuth('bearer'); setQuotaCurrency(''); setQuotaTestResult(null);
+    setModelsText(''); setDefaultModel(''); setTierModels({ haiku: '', sonnet: '', opus: '', fable: '' });
+    setCtxWindow(''); setModelPrices({}); setModelCaps({}); setKeyPoolStrategy('failover'); setProviderKind('');
+    setBackupKeys([]); setBackupKeysDirty(false); setPrimaryKeySnap(null);
+    setAvatar(''); setAvatarOpen(false); setMarkQ(''); setAvatarInput(''); setAvatarErr(''); setTestResult(null);
+    baselineSnapRef.current = makeCustomProviderSnapshot({
+      name: '', type: 'openai', baseURL: '', apiKey: '', quotaKey: '', quotaKeyCleared: false,
+      quotaURL: '', quotaPath: '', quotaAuth: 'bearer', quotaCurrency: '', modelsText: '',
+      defaultModel: '', tierModels: { haiku: '', sonnet: '', opus: '', fable: '' }, ctxWindow: '',
+      modelPrices: {}, modelCaps: {}, keyPoolStrategy: 'failover', providerKind: '', backupKeysDirty: false, avatar: '',
+    });
+    if (!embedded) setOpen(false);
+  };
+  const close = () => { if (!embedded) reset(); onCancel?.(); };
   const parseModels = () => modelsText.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
-  // BZ-2:有未保存内容时上报 dirty,父级据此阻止外部点击/Esc 关闭下拉(避免丢输入)。
-  // R5-d:ctxWindow / modelPrices 原先不在判据里 —— 只填了上下文窗口或单价就点下拉外面,
-  // 下拉静默关掉、输入没了。modelPrices 只要有行就算 dirty(值全空也是用户选过模型的结果,
-  // 丢掉同样是丢输入);编辑态本来就因预填的 name/baseURL 恒 dirty,这两项只在新增态起作用。
-  const dirty = (open || isEdit) && !!(name.trim() || baseURL.trim() || apiKey.trim() || quotaKey.trim()
-    || quotaKeyCleared || modelsText.trim()
-    || ctxWindow.trim() || Object.keys(modelPrices).length || Object.keys(modelCaps).length || avatar
-    // 自定义额度端点四格:只改了额度接口地址就点关闭会静默丢输入 —— ctxWindow/modelPrices
-    // 栽过同一个坑,新字段一律计入(三个下拉判"非缺省"即可,缺省态等价于没改)。
-    || quotaURL.trim() || quotaPath.trim() || quotaCurrency || quotaAuth !== 'bearer'
-    || backupKeysDirty || providerKind !== '' || keyPoolStrategy !== 'failover');
-  useEffect(() => { onDirtyChange?.(dirty); }, [dirty]);
-  useEffect(() => () => onDirtyChange?.(false), []); // 卸载时清掉,避免残留 dirty 卡住关闭
+  const currentSnap = makeCustomProviderSnapshot({
+    name, type, baseURL, apiKey, quotaKey, quotaKeyCleared, quotaURL, quotaPath, quotaAuth, quotaCurrency,
+    modelsText, defaultModel, tierModels, ctxWindow, modelPrices, modelCaps, keyPoolStrategy, providerKind,
+    backupKeysDirty, avatar,
+  });
+  // r352 M6: 编辑态与新建态统一基线快照精准比较；编辑态刚打开及空新建态刚打开均不误报 dirty
+  const dirty = (embedded || open || isEdit) && (currentSnap !== baselineSnapRef.current);
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
   // BZ-1:测试连接 —— 给默认模型/列表第一个发最小请求,验证鉴权 + 模型可达。
   const testConnection = async () => {
     const model = (defaultModel && parseModels().includes(defaultModel)) ? defaultModel : parseModels()[0];
@@ -16920,7 +17799,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
         ({ resp: r, data: d } = await sendSave({ confirmEndpointChange: true }));
       }
       if (!r.ok) throw new Error(d.error || '保存失败');
-      if (!isEdit && d.id && customCount === 0) {
+      if (!embedded && !isEdit && d.id && customCount === 0) {
         const sr = await fetch('/api/provider/switch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -16928,12 +17807,10 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
         });
         const sd = await sr.json().catch(() => ({}));
         if (!sr.ok) {
-          // 添加已成功持久化,只是切换失败——绝不能报"保存失败"(用户会重试→重复条目,
-          // 新机实报)。如实提示 + 正常关表单,列表里可手动切换。
           useStore.getState().fetchModel?.();
           window.dispatchEvent(new CustomEvent('cgui:provider-change'));
           reset();
-          onSaved?.();
+          onSaved?.(d.id);
           setBusy('');
           confirmDialog(`Provider 已保存,但自动切换失败:${sd.error || '未知错误'}\n\n可稍后在 Provider 列表中手动点击切换。`);
           return;
@@ -16944,13 +17821,48 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       // snapshot — re-read /api/model so the picker reflects it without a re-switch.
       useStore.getState().fetchModel?.();
       window.dispatchEvent(new CustomEvent('cgui:provider-change'));
-      reset();
-      onSaved?.();
+      const savedSnap = makeCustomProviderSnapshot({
+        name: eff.name,
+        type: eff.type,
+        baseURL: eff.baseURL,
+        apiKey: '',
+        quotaKey: '',
+        quotaKeyCleared: false,
+        quotaURL,
+        quotaPath,
+        quotaAuth,
+        quotaCurrency,
+        modelsText,
+        defaultModel,
+        tierModels,
+        ctxWindow,
+        modelPrices,
+        modelCaps,
+        keyPoolStrategy,
+        providerKind,
+        backupKeysDirty: false,
+        avatar,
+      });
+      baselineSnapRef.current = savedSnap;
+      setApiKey('');
+      setQuotaKey('');
+      setQuotaKeyCleared(false);
+      setBackupKeysDirty(false);
+      onDirtyChange?.(false);
+      if (!embedded) reset();
+      onSaved?.(isEdit ? editing.id : d.id);
     } catch (e) { confirmDialog('保存失败：' + e.message); }
     setBusy('');
   };
-  const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[0.8125rem] text-ink focus:outline-none focus:border-accent';
-  if (!open && !isEdit) {
+  const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[length:var(--fs-ui)] text-ink focus:outline-none focus:border-accent';
+  const handleFormKeyDown = (e) => {
+    if (isImeReactKeydown(e)) return;
+    if (e.key === 'Escape' && e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')) {
+      e.stopPropagation();
+      e.target.blur?.();
+    }
+  };
+  if (!embedded && !open && !isEdit) {
     return (
       <button onClick={() => { initialBaseURLRef.current = ''; templateRef.current = null; setOpen(true); }}
         data-testid="provider-add"
@@ -16960,12 +17872,19 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
     );
   }
   return (
-    <div ref={formRef} data-testid="provider-form" className="px-4 py-3 border-b border-canvas-deep/40 mb-1 space-y-2.5 scroll-mt-60">
-      <div className="flex items-center gap-2">
-        <button onClick={close} className="p-1 -ml-1 text-ink-faint hover:text-ink" title="返回"><ArrowLeft size={16} /></button>
-        <span className="flex-1 text-[0.8125rem] font-display font-semibold text-ink">{isEdit ? '编辑 Provider' : '新增 Provider'}<span className="text-[0.75rem] font-body font-normal text-ink-faint ml-1">保存到本机</span></span>
-        <button onClick={close} className="p-1 text-ink-faint hover:text-ink"><X size={16} /></button>
-      </div>
+    <div
+      ref={formRef}
+      data-testid="provider-form"
+      onKeyDown={handleFormKeyDown}
+      className={embedded ? 'space-y-3 max-w-[760px]' : 'px-4 py-3 border-b border-canvas-deep/40 mb-1 space-y-2.5 scroll-mt-60'}
+    >
+      {!embedded && (
+        <div className="flex items-center gap-2">
+          <button onClick={close} className="p-1 -ml-1 text-ink-faint hover:text-ink" title="返回"><ArrowLeft size={16} /></button>
+          <span className="flex-1 text-[0.8125rem] font-display font-semibold text-ink">{isEdit ? '编辑 Provider' : '新增 Provider'}<span className="text-[0.75rem] font-body font-normal text-ink-faint ml-1">保存到本机</span></span>
+          <button onClick={close} className="p-1 text-ink-faint hover:text-ink"><X size={16} /></button>
+        </div>
+      )}
       <MobileSegmented onChange={setType} options={[
         { value: 'openai', label: 'OpenAI 兼容', active: type === 'openai' },
         { value: 'anthropic', label: 'Anthropic 兼容', active: type === 'anthropic' },
@@ -17205,8 +18124,8 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
           {busy === 'test' ? '测试中…' : '测试连接'}
         </button>
         <button onClick={save} disabled={!!busy} data-testid="provider-save"
-          className="flex-1 px-3 py-2 text-[0.8125rem] bg-accent text-on-accent rounded-lg disabled:opacity-50">
-          {busy === 'save' ? '保存中…' : (isEdit ? '更新' : '保存')}
+          className="flex-1 px-3 py-2 text-[length:var(--fs-ui)] bg-accent text-on-accent rounded-lg disabled:opacity-50">
+          {busy === 'save' ? '保存中…' : (isEdit ? '保存修改' : '保存')}
         </button>
       </div>
       {/* BZ-1:连接测试结果(成功/失败原因,可见且不自动消失) */}
@@ -17256,6 +18175,8 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
 // 修正批#7:本页只留 切换/选模型;增删改/导入/隐藏/批量删除收进页顶「管理 Provider」
 // 入口(onManage → 同一导航流全屏页,渲染与桌面弹窗同一个 ProviderManager 组件)。
 function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onManage }) {
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isMobileRestricted = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
   // r125:首帧用最近一次成功的列表(模块级缓存),加载失败时保留它(P3-1)。
   const [providers, setProviders] = useState(() => (Array.isArray(getCachedProviderList()?.providers) ? getCachedProviderList().providers : []));
   const [openaiProviders, setOpenaiProviders] = useState(() => (Array.isArray(getCachedProviderList()?.openaiProviders) ? getCachedProviderList().openaiProviders : []));
@@ -17293,6 +18214,7 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
   // 既有切换链路原样保留(/api/provider/switch + clearModelOverrides + 双 fetch +
   // provider-change 广播),只加了成功返回值供 pickModel 判断。
   const switchTo = async (id, model) => {
+    if (isMobileRestricted) return false;
     setSwitching(true);
     let ok = false;
     try {
@@ -17319,6 +18241,7 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
   // 展开列表里点某个模型 id:切到该 provider(既有链路)+ per-pane 选中该模型,
   // 成功后返回菜单根(onPicked)。m 为空 = 该 provider 无模型列表,仅切换。
   const pickModel = async (p, m) => {
+    if (isMobileRestricted) return;
     const ok = await switchTo(p.id, m || undefined);
     if (!ok) return;
     if (m) useStore.getState().setModelFor(permKey, m); // clearModelOverrides 之后再钉,pin 存活
@@ -17373,7 +18296,7 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
                     <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={18} />
                     <span className={`flex-1 min-w-[64px] text-[0.875rem] font-body truncate ${cur ? 'text-accent font-medium' : 'text-ink'}`}>{p.name}</span>
                     {p.source === 'custom' && p.type && (
-                      <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>
+                      <span className="text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>
                     )}
                     <ProviderSourceBadge p={p} />
                     {cur && <Check size={16} className="text-accent shrink-0" />}
@@ -17392,8 +18315,13 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
                     ) : (
                       <div className="py-1">
                         {(models.length ? models : [null]).map((m) => (
-                          <button key={m ?? 'default'} disabled={switching} onClick={() => pickModel(p, m)}
-                            className={`w-full flex items-center gap-2 pl-8 pr-4 py-2.5 text-left hover:bg-canvas-warm transition-colors ${switching ? 'opacity-50' : ''}`}>
+                          <button
+                            key={m ?? 'default'}
+                            disabled={switching || isMobileRestricted}
+                            title={isMobileRestricted ? '公网受限模式禁止切换 Provider' : undefined}
+                            onClick={() => { if (!isMobileRestricted) void pickModel(p, m); }}
+                            className={`w-full flex items-center gap-2 pl-8 pr-4 py-2.5 text-left hover:bg-canvas-warm transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${switching ? 'opacity-50' : ''}`}
+                          >
                             <span className="flex-1 text-[0.8125rem] font-mono text-ink truncate">{m || '（默认模型）'}</span>
                             <span className="text-[0.75rem] text-ink-faint font-body shrink-0">切换并使用</span>
                           </button>
@@ -17401,10 +18329,14 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
                       </div>
                     )}
                     {p.source === 'openai' && (
-                      <div className="px-4"><OpenAIModelManager provider={p} onSaved={load} /></div>
+                      <fieldset disabled={isMobileRestricted} className={`px-4 min-w-0 border-0 m-0 ${isMobileRestricted ? 'opacity-65' : ''}`}>
+                        <OpenAIModelManager provider={p} onSaved={load} />
+                      </fieldset>
                     )}
                     {(p.source === 'ccswitch' || p.source === 'openai') && (
-                      <div className="px-4"><ProviderOverrideEditor provider={p} override={overrides[p.id]} onSaved={load} /></div>
+                      <fieldset disabled={isMobileRestricted} className={`px-4 min-w-0 border-0 m-0 ${isMobileRestricted ? 'opacity-65' : ''}`}>
+                        <ProviderOverrideEditor provider={p} override={overrides[p.id]} onSaved={load} />
+                      </fieldset>
                     )}
                   </div>
                 )}
@@ -17431,6 +18363,8 @@ function MobileAppearancePage({ push }) {
   const showChatAvatar = useStore((s) => s.showChatAvatar);
   const setShowChatAvatar = useStore((s) => s.setShowChatAvatar);
   const extraThemeFamilies = useStore((s) => s.extraThemeFamilies);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isMobileLocal = remoteAuth?.resolved === true && remoteAuth?.isLocal === true;
   const famName = [...THEME_FAMILIES, ...extraThemeFamilies].find((f) => f.id === themeFamily)?.name || '默认';
   const fontName = FONT_OPTIONS.find((f) => f.id === readingFont)?.name || readingFont;
   return (
@@ -17472,7 +18406,7 @@ function MobileAppearancePage({ push }) {
       {/* P2.3:设置「外观」tab 删除后,加载动画与对话区背景在手机端的入口迁到这里
           (桌面端在顶栏「主题」弹层),不丢功能。 */}
       <div className="px-4 pt-3"><LoadingStylePicker /></div>
-      <div className="px-4 pt-3 pb-4"><ChatBackgroundCard /></div>
+      <div className="px-4 pt-3 pb-4"><ChatBackgroundCard isLocal={isMobileLocal} /></div>
     </div>
   );
 }
@@ -17534,6 +18468,10 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
   const paneSessions = useStore((s) => s.paneSessions);
   const selectedSession = useStore((s) => s.selectedSession);
   const selectedProject = useStore((s) => s.selectedProject);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isMobileRestricted = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
+  const hideMobileTerm = !remoteAuth?.resolved || remoteAuth?.viaTunnel === true;
+  const showMobileLogout = remoteAuth?.resolved === true && remoteAuth?.isLocal === false;
   const activeSession = (paneSessions && paneSessions[activeTabIndex]) || selectedSession;
   const permKey = queueKeyFor(activeSession);
   // r148 P1:导出文件名用的会话标题改成订阅(原来渲染时现读 store,见 SessionDetail 的 sessionTitle)。
@@ -17606,6 +18544,10 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
             onManage={() => push('providermanage')}
           />
         </div>
+      ) : page === 'providermanage' ? (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <ProviderManager isRestricted={isMobileRestricted} />
+        </div>
       ) : (
         <div className="flex-1 min-h-0 overflow-y-auto">
           {page === 'root' && (
@@ -17655,7 +18597,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
               <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">外观</div>
               <MobileMenuRow icon={Palette} label="主题与字体" onClick={() => push('appearance')} />
               <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">工具</div>
-              {Object.entries(PANEL_MAP).filter(([id]) => id !== 'settings' && !(id === 'term' && window.__cguiRemoteAuth?.viaTunnel)).map(([id, { icon: Icon, label }]) => (
+              {Object.entries(PANEL_MAP).filter(([id]) => id !== 'settings' && !(id === 'term' && hideMobileTerm)).map(([id, { icon: Icon, label }]) => (
                 <MobileMenuRow key={id} icon={Icon} label={label} chevron={false} onClick={() => openPanel(id)} />
               ))}
               <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">系统</div>
@@ -17671,7 +18613,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
                 }}
               />
               <MobileMenuRow icon={Settings} label="设置" chevron={false} onClick={() => openPanel('settings')} />
-              {window.__cguiRemoteAuth?.isLocal === false && (
+              {showMobileLogout && (
                 <MobileMenuRow
                   icon={LogOut}
                   label="退出登录"
@@ -17687,8 +18629,6 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
               <div className="h-8" />
             </div>
           )}
-          {/* 修正批#7:管理页 = 与桌面弹窗同一 ProviderManager 组件,宿主为导航流页面 */}
-          {page === 'providermanage' && <div className="px-3 py-2"><ProviderManager /></div>}
           {page === 'appearance' && <MobileAppearancePage push={push} />}
           {page === 'theme' && <MobileThemePage />}
           {page === 'readingfont' && <MobileReadingFontPage />}
@@ -17823,18 +18763,17 @@ function WorktreeNoticeBanner() {
   );
 }
 
-// r349 M2: 独立 ShortcutsPanel 模态已淘汰，快捷键速查已迁入居中悬浮设置中心「快捷键」页（Cmd/Ctrl+/ 直达）。
-// 表 1 兼容路由：原管理类 PANEL_MAP 9 项统一分流至居中悬浮设置中心对应分类。
+// r352 M4: 7 项边聊边看画布直开右侧并排工作区（含 automations），5 项管理配置快捷入口 + 兼容旧键直达居中悬浮设置中心
 const SETTINGS_CENTER_PANEL_ROUTES = Object.freeze({
   settings: { tab: null },
+  extensions: { tab: 'extensions' },
   agents: { tab: 'agents' },
   usage: { tab: 'usage' },
   processes: { tab: 'runtime', section: 'set-processes' },
-  mcp: { tab: 'mcp' },
-  skills: { tab: 'plugins', subTab: 'skills' },
-  market: { tab: 'plugins', subTab: 'market' },
+  mcp: { tab: 'extensions', subTab: 'mcp' },
+  skills: { tab: 'extensions', subTab: 'skills' },
+  market: { tab: 'extensions', subTab: 'plugins' },
   memory: { tab: 'memory', section: 'set-memory' },
-  automations: { tab: 'automations', section: 'set-automations' },
 });
 
 // r319: 跨分屏共享的按 sessionId 键控本端写入时间戳（上限 200 条），避免多窗格同开或收尾刷新触发外部写入误报
@@ -17960,13 +18899,16 @@ export default function App() {
           const r = await fetch(`/api/bgtask/output?path=${encodeURIComponent(t.outputPath)}&offset=${prev.size}`);
           const d = await r.json();
           if (!d.exists) continue; // 文件未落盘/被清,不妄判
+          // 写回前复查最新状态：若在 await 期间该任务已收敛至终态，绝不覆写 livePhase
+          const latest = useStore.getState().bgTasks?.[t.id];
+          if (!latest || ['done', 'failed', 'killed', 'stopped', 'error'].includes(latest.status)) continue;
           if (d.size > prev.size) {
             sizes[t.id] = { size: d.size, stale: 0 };
-            if (t.livePhase !== 'running') st.upsertBgTask(t.id, { livePhase: 'running' });
+            if (latest.livePhase !== 'running') st.upsertBgTask(t.id, { livePhase: 'running' });
           } else {
             const stale = prev.stale + 1;
             sizes[t.id] = { size: prev.size, stale };
-            if (stale >= 6 && t.livePhase !== 'idle') st.upsertBgTask(t.id, { livePhase: 'idle' });
+            if (stale >= 6 && latest.livePhase !== 'idle') st.upsertBgTask(t.id, { livePhase: 'idle' });
           }
         } catch { /* 网络瞬断,下轮再试 */ }
       }
@@ -17988,32 +18930,67 @@ export default function App() {
   // r194:顶栏会话名按编号取已加载列表里最新的那一项解析(与侧栏同口径;headerPane 可能只有编号或是旧快照)。
   // 选择器返回字符串,改名、自动标题生成、列表刷新后都跟着变(U6:顶栏也要跟随 AI 自动标题)。
   const headerPaneTitle = useStore((s) => (headerPane ? resolveLatestSessionTitle(s, headerPane) : ''));
-  // r349 M2: 居中悬浮设置中心单一事实源（桌面 1020×680 居中，移动端全屏）
+  // r349/r352: 居中悬浮设置中心单一事实源（含脏态守卫单入口与活动 section 跟踪）
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsModalTab, setSettingsModalTab] = useState(null);
   const [settingsModalSubTab, setSettingsModalSubTab] = useState(null);
+  const [settingsModalSection, setSettingsModalSection] = useState(null);
   const [settingsProviderEditId, setSettingsProviderEditId] = useState(null);
   const settingsModalOpenRef = useRef(false);
   settingsModalOpenRef.current = settingsModalOpen;
   const settingsModalTabRef = useRef(null);
   settingsModalTabRef.current = settingsModalTab;
+  const settingsDirtyGuardRef = useRef(null);
 
-  const openSettingsCenter = useCallback((tab = null, { subTab = null, section = null, editId = null, toggle = false } = {}) => {
-    const resolvedTab = tab !== null && tab !== undefined ? normalizeSettingsTab(tab) : null;
-    if (toggle && settingsModalOpenRef.current && (!resolvedTab || settingsModalTabRef.current === resolvedTab)) {
+  const runWithSettingsDirtyGuard = useCallback(async (nextAction) => {
+    const guard = settingsDirtyGuardRef.current;
+    if (typeof guard === 'function') {
+      const ok = await guard();
+      if (!ok) return false;
+    }
+    nextAction?.();
+    return true;
+  }, []);
+
+  const closeSettingsCenter = useCallback(() => {
+    if (!settingsModalOpenRef.current) return;
+    void runWithSettingsDirtyGuard(() => {
       setSettingsModalOpen(false);
       setSettingsProviderEditId(null);
+      setSettingsModalSection(null);
+    });
+  }, [runWithSettingsDirtyGuard]);
+
+  const openSettingsCenter = useCallback((tab = null, { subTab = null, section = null, editId = null, toggle = false } = {}) => {
+    const inferredFromSection = (tab === null || tab === undefined) && section ? tabOf(section) : null;
+    const resolvedTab = tab !== null && tab !== undefined ? normalizeSettingsTab(tab) : inferredFromSection;
+    const resolvedSub = inferExtensionsSubTab(tab, subTab);
+    if (toggle && settingsModalOpenRef.current && (!resolvedTab || settingsModalTabRef.current === resolvedTab)) {
+      closeSettingsCenter();
       return;
     }
-    if (resolvedTab) setSettingsModalTab(resolvedTab);
-    setSettingsModalSubTab(subTab || null);
-    setSettingsProviderEditId(editId || null);
-    setSettingsModalOpen(true);
-    if (section || resolvedTab) {
-      window.__cguiSettingsJump = section && !resolvedTab ? section : { section, tab: resolvedTab || undefined };
-      window.dispatchEvent(new CustomEvent('cgui:settings-jump', { detail: { section, tab: resolvedTab || undefined } }));
+    const performOpen = () => {
+      if (resolvedTab) setSettingsModalTab(resolvedTab);
+      setSettingsModalSubTab(resolvedSub || null);
+      setSettingsModalSection(section || null);
+      setSettingsProviderEditId(editId || null);
+      setSettingsModalOpen(true);
+      if (section || resolvedTab || resolvedSub) {
+        const detail = {
+          section: section || undefined,
+          tab: resolvedTab || undefined,
+          subTab: resolvedSub || undefined,
+        };
+        window.__cguiSettingsJump = detail;
+        window.dispatchEvent(new CustomEvent('cgui:settings-jump', { detail }));
+      }
+    };
+    if (settingsModalOpenRef.current && resolvedTab && resolvedTab !== settingsModalTabRef.current) {
+      void runWithSettingsDirtyGuard(performOpen);
+      return;
     }
-  }, []);
+    performOpen();
+  }, [closeSettingsCenter, runWithSettingsDirtyGuard]);
 
   const lastCanvasPanelRef = useRef('files');
   const [rightPanel, setRightPanelRaw] = useState(() => {
@@ -18117,7 +19094,7 @@ export default function App() {
   // (Mac) always reports authed, so this is a no-op locally.
   const [authLocked, setAuthLocked] = useState(false);
   const [authNotice, setAuthNotice] = useState('');
-  const [remoteAuthInfo, setRemoteAuthInfo] = useState({ isLocal: true, viaTunnel: false, required: false });
+  const appRemoteAuth = useStore((s) => s.remoteAuth);
   useEffect(() => {
     let alive = true;
     fetch('/api/auth-status', { cache: 'no-store' })
@@ -18135,8 +19112,7 @@ export default function App() {
           resolved: true,
         };
         window.__cguiRemoteAuth = info;
-        setRemoteAuthInfo(info);
-        useStore.getState().setRemoteAccessProfile(info.accessProfile);
+        useStore.getState().setRemoteAuth(info);
         setAuthLocked(!!(d?.required && !d?.authed));
         if (!info.isLocal) {
           disposeT2();
@@ -18148,7 +19124,7 @@ export default function App() {
         if (!alive) return;
         const fallback = { isLocal: false, viaTunnel: true, required: false, accessProfile: null, resolved: true };
         window.__cguiRemoteAuth = fallback;
-        setRemoteAuthInfo(fallback);
+        useStore.getState().setRemoteAuth(fallback);
         disposeT2();
       });
     return () => { alive = false; };
@@ -18178,6 +19154,7 @@ export default function App() {
   useEffect(() => {
     const onKey = (e) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (e.key === 'n' || e.key === 'N')) {
+        if (settingsModalOpenRef.current) { e.preventDefault(); return; }
         const st = useStore.getState();
         const idx = st.activeTabIndex || 0;
         const sel = (st.paneSessions && st.paneSessions[idx]) || st.selectedSession;
@@ -18282,11 +19259,13 @@ export default function App() {
       }
       if (meta && !e.shiftKey && !e.altKey && String(e.key || '').toLowerCase() === 'j') {
         e.preventDefault();
+        if (settingsModalOpenRef.current) return;
         setRightPanel((cur) => (cur ? null : (lastCanvasPanelRef.current || 'files')));
         return;
       }
       if (meta && !e.shiftKey && !e.altKey && e.key === '\\') {
         e.preventDefault();
+        if (settingsModalOpenRef.current) return;
         const st = useStore.getState();
         st.setPaneCount((st.paneCount || 1) > 1 ? 1 : 2);
         return;
@@ -18539,8 +19518,9 @@ export default function App() {
     return () => window.removeEventListener('cgui:tour-ensure-draft', onEnsureDraft);
   }, []);
 
-  // r349 §3.1: Cmd/Ctrl+1..9 快捷键直达（移除易与浏览器缩放冲突的 Cmd/Ctrl+0）：
-  // 1 文件 · 2 终端 · 3 审查 · 4 向上会话监控抽屉 · 5 自定义 Agent · 6 用量 · 7 环境与进程 · 8 MCP · 9 插件与技能
+  // r349/r352: Cmd/Ctrl+1..9 快捷键直达与设置开启期边界：
+  // 1 文件 · 2 终端 · 3 审查 · 4 向上会话监控抽屉（设置开启期拦截不穿透）
+  // 5 自定义 Agent · 6 用量 · 7 环境与进程 · 8 扩展·MCP · 9 扩展·技能（设置开启期走脏态守卫切分类）
   useEffect(() => {
     const digitRoutes = {
       '1': { kind: 'panel', id: 'files' },
@@ -18550,8 +19530,8 @@ export default function App() {
       '5': { kind: 'settings', tab: 'agents' },
       '6': { kind: 'settings', tab: 'usage' },
       '7': { kind: 'settings', tab: 'runtime', section: 'set-processes' },
-      '8': { kind: 'settings', tab: 'mcp' },
-      '9': { kind: 'settings', tab: 'plugins', subTab: 'skills' },
+      '8': { kind: 'settings', tab: 'extensions', subTab: 'mcp' },
+      '9': { kind: 'settings', tab: 'extensions', subTab: 'skills' },
     };
     const onKey = (e) => {
       if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) return;
@@ -18560,10 +19540,13 @@ export default function App() {
       const route = digitRoutes[e.key];
       if (!route) return;
       e.preventDefault();
+      if (route.kind === 'settings') {
+        openSettingsCenter(route.tab, { subTab: route.subTab || null, section: route.section || null });
+        return;
+      }
+      if (settingsModalOpenRef.current) return;
       if (route.kind === 'monitor') {
         window.dispatchEvent(new CustomEvent('cgui:toggle-session-monitor'));
-      } else if (route.kind === 'settings') {
-        openSettingsCenter(route.tab, { subTab: route.subTab || null, section: route.section || null });
       } else {
         setRightPanel((cur) => (cur === route.id ? null : route.id));
       }
@@ -18843,7 +19826,7 @@ export default function App() {
   // finalizeAgent 收尾(幂等:已终态条目 no-op),级联嵌套子代理一并收。
   useEffect(() => {
     const onBgTaskNotification = (e) => {
-      const { tool_use_id, task_id, status, sessionId: notifySid } = e.detail || {};
+      const { tool_use_id, task_id, status, sessionId: notifySid, timestamp: notifyTs } = e.detail || {};
       const st = useStore.getState();
       // 双键(批A A4) + r317 复开别名表归位
       const aliased = resolveSendAlias(tool_use_id);
@@ -18853,6 +19836,14 @@ export default function App() {
       // authoritative=true:真 task_notification 允许覆盖 taskManaged 的猜测性 stopped(#1 UI 侧)。
       // 归属校验:迟到/跨会话广播不得改写 fork 副本或其他会话的同 id 条目(条目未记 sessionId 时才放行)。
       if (id && (!notifySid || !ag?.sessionId || ag.sessionId === notifySid)) finalizeAgent(st, id, status, undefined, true);
+      // r352 M15 通道 3: WS / 后台重播兜底终态同步收口 bgTasks
+      st.finalizeBgTask?.({
+        toolUseId: tool_use_id || null,
+        taskId: task_id || null,
+        status,
+        eventTimestamp: notifyTs || null,
+        sessionId: notifySid || null,
+      });
     };
     // 直播补齐(2026-09-13):子代理【完成那一刻】服务端定向读它那一条转写,把金额条目
     // 经全局 WS 兜底送来(跨回合跑完的后台子代理只走这条路,那时它的 SSE 早已关)。
@@ -18940,17 +19931,36 @@ export default function App() {
       applyWorkflowProgress(useStore.getState(), d.tool_use_id, d.workflow_progress,
         { taskId: d.task_id || null, sessionId: d.sessionId || null });
     };
+    // r352 M15 通道 5: WS 断线重连后基于 /api/agents/active 双键精确对账 bgTasks（reconcileEpoch 丢弃过期回包）
+    let bgReconcileEpoch = 0;
+    const onWsReconnectedBgTasks = () => {
+      const myEpoch = ++bgReconcileEpoch;
+      const reconcileStartTs = Date.now();
+      const stNow = useStore.getState();
+      const hasLiveBg = Object.values(stNow.bgTasks || {}).some((t) => t && !['done', 'failed', 'killed', 'stopped', 'error'].includes(t.status));
+      if (!hasLiveBg) return;
+      fetch('/api/agents/active', { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (myEpoch !== bgReconcileEpoch || !d) return;
+          useStore.getState().reconcileBgTasks?.(d.agents || [], { reconcileStartTs, graceMs: 5000 });
+        })
+        .catch(() => {});
+    };
     window.addEventListener('cgui:task-notification-bg', onBgTaskNotification);
     window.addEventListener('cgui:subagent-usage-bg', onSubagentUsage);
     window.addEventListener('cgui:background-tasks', onBackgroundTasks);
     window.addEventListener('cgui:session-procs-killed', onSessionProcsKilled);
     window.addEventListener('cgui:workflow-progress-bg', onWorkflowProgressBg);
+    window.addEventListener('cgui:ws-reconnected', onWsReconnectedBgTasks);
     return () => {
+      bgReconcileEpoch += 1;
       window.removeEventListener('cgui:task-notification-bg', onBgTaskNotification);
       window.removeEventListener('cgui:subagent-usage-bg', onSubagentUsage);
       window.removeEventListener('cgui:background-tasks', onBackgroundTasks);
       window.removeEventListener('cgui:session-procs-killed', onSessionProcsKilled);
       window.removeEventListener('cgui:workflow-progress-bg', onWorkflowProgressBg);
+      window.removeEventListener('cgui:ws-reconnected', onWsReconnectedBgTasks);
     };
   }, []);
 
@@ -19702,7 +20712,7 @@ export default function App() {
   const settingsModalNode = (
     <SettingsModalShell
       open={settingsModalOpen}
-      onClose={() => { setSettingsModalOpen(false); setSettingsProviderEditId(null); }}
+      onClose={closeSettingsCenter}
       isMobile={isMobile}
     >
       <SettingsPanel
@@ -19711,11 +20721,24 @@ export default function App() {
         providerEditId={settingsProviderEditId}
         isMobile={isMobile}
         renderAppearance={(props) => <ThemeAppearanceBody {...props} />}
-        renderProvider={(props) => <ProviderManager {...props} />}
-        onOpenGuide={() => { setSettingsModalOpen(false); setTourModal(true); setTourOpen(true); }}
-        onOpenAutomationSession={(run) => {
-          setSettingsModalOpen(false);
-          openAutomationSession(run);
+        renderProvider={(props) => <ProviderManager {...props} dirtyGuardRef={settingsDirtyGuardRef} />}
+        onActiveTabChange={(nextTab, nextSection) => {
+          setSettingsModalTab(nextTab);
+          setSettingsModalSection(nextSection || null);
+        }}
+        beforeTabChange={(nextAction) => runWithSettingsDirtyGuard(nextAction)}
+        onOpenGuide={() => {
+          void runWithSettingsDirtyGuard(() => {
+            setSettingsModalOpen(false);
+            setTourModal(true);
+            setTourOpen(true);
+          });
+        }}
+        onOpenAutomationsCanvas={() => {
+          void runWithSettingsDirtyGuard(() => {
+            setSettingsModalOpen(false);
+            setRightPanel('automations');
+          });
         }}
       />
     </SettingsModalShell>
@@ -19788,7 +20811,7 @@ export default function App() {
   }
 
   const renderDesktopTopbar = ({ collapsedControls }) => (
-    <header ref={topbarRef} data-cgui="topbar" className="glass-bar h-[var(--cgui-topbar-h)] min-h-[var(--cgui-topbar-h)] px-3 flex items-center gap-2 flex-nowrap overflow-hidden shrink-0 relative z-40">
+    <header ref={topbarRef} data-cgui="topbar" data-tour="section-topbar" className="glass-bar h-[var(--cgui-topbar-h)] min-h-[var(--cgui-topbar-h)] px-3 flex items-center gap-2 flex-nowrap overflow-hidden shrink-0 relative z-40">
       {collapsedControls}
 
       <div
@@ -19820,14 +20843,14 @@ export default function App() {
             type="button"
             data-tour="help"
             onClick={() => { setTourModal(true); setTourOpen(true); }}
-            title="使用指引 — 逐个介绍界面功能"
+            title="使用指引 — 分板块快速了解界面"
             aria-label="使用指引"
-            className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[0.75rem] font-body shrink-0"
+            className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[length:var(--fs-ui)] font-body shrink-0"
           >
-            <HelpCircle size={13} className="shrink-0" />
+            <HelpCircle size={16} className="shrink-0" />
             <span className="ctrl-label whitespace-nowrap">指引</span>
           </button>
-          {remoteAuthInfo.isLocal === false && (
+          {appRemoteAuth?.resolved === true && appRemoteAuth?.isLocal === false && (
             <button
               type="button"
               data-testid="topbar-logout-btn"
@@ -19837,9 +20860,9 @@ export default function App() {
               }}
               title="退出远程登录"
               aria-label="退出登录"
-              className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-error hover:bg-canvas-warm transition-colors flex items-center justify-center gap-1 text-[11px] font-body shrink-0"
+              className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-error hover:bg-canvas-warm transition-colors flex items-center justify-center gap-1 text-[length:var(--fs-ui)] font-body shrink-0"
             >
-              <LogOut size={13} className="shrink-0" />
+              <LogOut size={16} className="shrink-0" />
               <span className="ctrl-label whitespace-nowrap">退出</span>
             </button>
           )}
@@ -19864,6 +20887,8 @@ export default function App() {
         rightPanel={rightPanel}
         setRightPanel={setRightPanel}
         settingsOpen={settingsModalOpen}
+        activeSettingsTab={settingsModalTab}
+        activeSettingsSection={settingsModalSection}
         onToggleSettings={() => openSettingsCenter(null, { toggle: true })}
         isMobile={isMobile}
         onNewChat={startDesktopNewChat}

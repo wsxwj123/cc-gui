@@ -259,7 +259,7 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
                       <div key={ins.path} className="flex items-center gap-2 min-w-0">
                         <span className="text-[0.75rem] text-ink-faint font-mono truncate flex-1" title={ins.path}>{ins.path}</span>
                         {ins.version && <span className="text-[0.75rem] text-ink-faint font-mono shrink-0">{ins.version}</span>}
-                        {active && <span className="text-[0.6875rem] text-success border border-success/40 rounded px-1 shrink-0">使用中</span>}
+                        {active && <span className="text-[0.75rem] text-success border border-success/40 rounded px-1 shrink-0">使用中</span>}
                       </div>
                     );
                   })}

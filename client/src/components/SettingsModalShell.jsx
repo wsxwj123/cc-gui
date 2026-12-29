@@ -2,13 +2,12 @@
 // 关键守卫：
 // 1. 纯 opacity 淡入（零残余 transform/filter，绝不困住内部 fixed/sticky）；
 // 2. 右下角双轴 ×2 拖拽缩放手柄 + 双击复位 1020×680，矮窗/窄窗最小尺寸自动安全收缩，<768px 自动全屏；
-// 3. 打开期屏蔽底层工作区快捷键 Cmd/Ctrl+1..9、Cmd/Ctrl+J、Cmd/Ctrl+\、Cmd/Ctrl+N；
+// 3. 打开期屏蔽底层工作区快捷键 Cmd/Ctrl+1..4、Cmd/Ctrl+J、Cmd/Ctrl+\、Cmd/Ctrl+N（放行 Cmd/Ctrl+5..9 做设置内直达切页）；
 // 4. Esc 捕获先过 isImeKeydown(e)，严格让行更高层模态/确认框/弹层/热键录制；
-// 5. 关闭前检查 Provider 表单脏状态（window.__cguiProviderFormDirty）。
+// 5. 关闭与切页统一收口经父级 onClose（由 App.jsx 的 runWithSettingsDirtyGuard 单入口守门，杜绝重复弹确认框）。
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from './Icon.jsx';
-import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { isImeKeydown } from '../utils/imeGuard.js';
 import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 
@@ -33,15 +32,7 @@ export function SettingsModalShell({ open, onClose, isMobile = false, children }
     h: getLayoutDim('setModalH', DEFAULT_MODAL_H),
   }));
 
-  const tryClose = useCallback(async () => {
-    if (window.__cguiProviderFormDirty) {
-      const ok = await confirmDialog('Provider 表单有未保存的输入，关闭将丢弃。仍要关闭？', {
-        danger: true,
-        confirmText: '丢弃并关闭',
-      });
-      if (!ok) return;
-      window.__cguiProviderFormDirty = false;
-    }
+  const tryClose = useCallback(() => {
     onClose?.();
   }, [onClose]);
 
@@ -77,7 +68,7 @@ export function SettingsModalShell({ open, onClose, isMobile = false, children }
           void tryCloseRef.current?.();
           return;
         }
-        if (/^[1-9]$/.test(e.key) || keyLower === 'j' || e.key === '\\' || keyLower === 'n') {
+        if (/^[1-4]$/.test(e.key) || keyLower === 'j' || e.key === '\\' || keyLower === 'n') {
           e.preventDefault();
           e.stopPropagation();
           return;
@@ -128,17 +119,17 @@ export function SettingsModalShell({ open, onClose, isMobile = false, children }
 
   const panelStyle = isMobile
     ? {
-        width: 'var(--app-w, 100vw)',
-        height: 'var(--app-h, 100dvh)',
+        width: 'var(--app-w, 100%)',
+        height: 'var(--app-h, 100%)',
         borderRadius: 0,
       }
     : {
         '--cgui-dim-set-modal-w': `${modalSize.w}px`,
         '--cgui-dim-set-modal-h': `${modalSize.h}px`,
-        width: 'min(var(--cgui-dim-set-modal-w, 1020px), calc(var(--app-w, 100vw) - 56px))',
-        height: 'min(var(--cgui-dim-set-modal-h, 680px), calc(var(--app-h, 100dvh) - 56px))',
-        minWidth: 'min(680px, calc(var(--app-w, 100vw) - 32px))',
-        minHeight: 'min(460px, calc(var(--app-h, 100dvh) - 32px))',
+        width: 'min(var(--cgui-dim-set-modal-w, 1020px), calc(var(--app-w, 100%) - 56px))',
+        height: 'min(var(--cgui-dim-set-modal-h, 680px), calc(var(--app-h, 100%) - 56px))',
+        minWidth: 'min(680px, calc(var(--app-w, 100%) - 32px))',
+        minHeight: 'min(460px, calc(var(--app-h, 100%) - 32px))',
       };
 
   return createPortal(
@@ -171,7 +162,7 @@ export function SettingsModalShell({ open, onClose, isMobile = false, children }
           onClick={() => { void tryClose(); }}
           className="absolute top-2.5 right-3 z-20 w-7 h-7 rounded-control inline-flex items-center justify-center text-ink-muted hover:text-ink cg-hover transition-colors"
         >
-          <X size={15} />
+          <X size={16} />
         </button>
 
         <div className="flex-1 min-h-0 min-w-0 flex overflow-hidden">

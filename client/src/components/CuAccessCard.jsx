@@ -103,7 +103,7 @@ export function CuAccessCard({ sessionId = null }) {
       <div
         data-testid="cu-access-card"
         data-request-id={card.id}
-        className="rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden"
+        className="rounded-panel bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover overflow-hidden"
       >
         <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-amber-500/10">
           <div data-testid="cu-access-title" className="text-[0.8125rem] font-medium text-ink flex-1">
@@ -127,7 +127,7 @@ export function CuAccessCard({ sessionId = null }) {
                   data-testid="cu-access-item"
                   data-kind={kind}
                   {...(forbidden ? { 'data-forbidden': 'true' } : {})}
-                  className="rounded-md border border-canvas-deep bg-canvas-warm/50 px-3 py-2 text-[0.8125rem] text-ink"
+                  className="rounded-md border border-canvas-deep bg-canvas-warm px-3 py-2 text-[0.8125rem] text-ink"
                 >
                   {forbidden ? (
                     <div className="text-rose-700">{`${name} · 不可授权：${item.forbidden.label || ''}`}</div>

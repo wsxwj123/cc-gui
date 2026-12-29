@@ -165,19 +165,24 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/VisualAnnotationCanvas.jsx', what: '可视化画布文字工具输入框(r347)', anchor: 'data-testid="visual-anno-text-input"', action: 'commitTextAnnotation()' },
   { file: 'client/src/components/VisualAnnotationCanvas.jsx', what: '可视化画布就地批注气泡输入框(r347)', anchor: 'data-testid="visual-anno-bubble-input"', action: 'commitBubbleNote()' },
   { file: 'client/src/components/MarkdownBlockComment.jsx', what: 'Markdown 块级内嵌评论卡输入框(r347)', anchor: 'data-testid="inline-comment-input"', action: 'submitBlockComment()' },
-  { file: 'client/src/components/SettingsPanel.jsx', what: '居中悬浮设置中心跨 6 组 18 项搜索输入框(r349)', anchor: 'data-testid="settings-search"', action: 'jumpFirstSearchHit()' },
+  { file: 'client/src/components/SettingsPanel.jsx', what: '居中悬浮设置中心跨 6 组 17 项搜索输入框(r349/r352)', anchor: 'data-testid="settings-search"', action: 'jumpFirstSearchHit()' },
   { file: 'client/src/App.jsx', what: '外观→界面首页实时天气城市输入框(r349)', anchor: 'data-testid="home-weather-city-input"', action: 'commitHomeWeatherCity()' },
+  { file: 'client/src/App.jsx', what: 'Provider 左侧搜索过滤框(r352 M6)', anchor: 'data-testid="provider-search-input"', action: "setSearchQ('')", keyToken: 'Escape' },
+  { file: 'client/src/App.jsx', what: 'Provider 自定义编辑表单 Esc 退出输入框(r352 M6)', within: 'function CustomProviderForm(', anchor: 'const handleFormKeyDown = (e) =>', mode: 'fn', action: 'blur?.()', keyToken: 'Escape' },
+  { file: 'client/src/App.jsx', what: '新建会话首页起点分支输入框(r352 M10)', anchor: 'data-testid="home-worktree-base-input"', action: 'submit()' },
+  { file: 'client/src/components/SettingsPanel.jsx', what: '设置页独立分支自动前缀输入框(r352 M10)', anchor: 'data-testid="settings-wt-prefix-input"', action: 'commitPrefix()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
 for (const site of K2_CALL_SITES) {
-  await check(`K2 ${site.file.replace('client/src/', '')} · ${site.what}:Enter 提交前先过输入法判定`, async () => {
+  await check(`K2 ${site.file.replace('client/src/', '')} · ${site.what}:Enter/Esc 处理前先过输入法判定`, async () => {
     const body = keyHandler(read(site.file), site);
-    assert.ok(body.includes('Enter'), `取到的处理器里没有 Enter 分支(锚点取错了?):\n${body.slice(0, 300)}`);
+    const tok = site.keyToken || 'Enter';
+    assert.ok(body.includes(tok), `取到的处理器里没有 ${tok} 分支(锚点取错了?):\n${body.slice(0, 300)}`);
     const a = body.indexOf(site.action);
     assert.ok(a >= 0, `处理器里找不到提交动作 ${site.action}:\n${body.slice(0, 300)}`);
     const g = body.indexOf(GUARD_REACT);
-    assert.ok(g >= 0, `缺输入法守卫:Enter 分支没有调用共用判定 ${GUARD_REACT}\n      处理器:${body.replace(/\s+/g, ' ').slice(0, 260)}`);
+    assert.ok(g >= 0, `缺输入法守卫:${tok} 分支没有调用共用判定 ${GUARD_REACT}\n      处理器:${body.replace(/\s+/g, ' ').slice(0, 260)}`);
     assert.ok(g < a, `守卫在提交动作之后才判(${GUARD_REACT} 应先于 ${site.action})`);
   });
 }
@@ -202,7 +207,7 @@ const K5_LISTENERS = [
   { file: 'client/src/components/ComposerContextChips.jsx', what: '上下文折叠芯片预览浮层 Esc 关闭(r347)', within: 'export function ComposerContextChips(', anchor: 'const onEsc = (e) =>', action: 'setOpenChipId(null)' },
   { file: 'client/src/components/MarkdownBlockComment.jsx', what: 'Markdown 块级评论卡 Esc 关闭(r347)', within: 'function MarkdownInlineCommentCard(', anchor: 'const onEsc = (e) =>', action: 'onCancelRef.current?.()' },
   { file: 'client/src/hooks/useVisualAnnotationSession.js', what: '可视化标注会话 5 级单层 Esc 退场(r347)', within: 'export function useVisualAnnotationSession(', anchor: 'const onKeyDown = (e) =>', action: 'setToolbarOpen(false)' },
-  { file: 'client/src/components/GuideTour.jsx', what: '功能指引浮层 Esc 关闭(r349)', within: 'export function GuideTour(', anchor: 'const onGuideEsc = (e) =>', action: 'onClose?.()' },
+  { file: 'client/src/components/GuideTour.jsx', what: '功能指引浮层 Esc 关闭与左右方向键翻页(r352 M9)', within: 'export function GuideTour(', anchor: 'const onGuideKeydown = (e) =>', action: 'onClose?.()', extraTokens: ['ArrowRight', 'ArrowLeft'] },
   { file: 'client/src/components/ChatInput.jsx', what: '会话监控向上抽屉 Esc 单层退场(r349)', within: 'function ChatInput(', anchor: 'const onDrawerEsc = (e) =>', action: 'setMonitorOpen(false)' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
@@ -215,6 +220,12 @@ for (const site of K5_LISTENERS) {
     const g = body.indexOf(GUARD_NATIVE);
     assert.ok(g >= 0, `缺输入法守卫:Esc 监听没有调用共用判定 ${GUARD_NATIVE}\n      监听:${body.replace(/\s+/g, ' ').slice(0, 260)}`);
     assert.ok(g < a, `守卫在关闭动作之后才判(${GUARD_NATIVE} 应先于 ${site.action})`);
+    if (Array.isArray(site.extraTokens)) {
+      for (const tok of site.extraTokens) {
+        const idx = body.indexOf(tok);
+        assert.ok(idx > g, `${tok} 分支必须存在且位于 ${GUARD_NATIVE} 守卫之后`);
+      }
+    }
   });
 }
 

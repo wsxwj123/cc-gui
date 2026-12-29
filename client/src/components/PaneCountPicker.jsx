@@ -35,11 +35,11 @@ export function PaneCountPicker() {
             : 'text-ink-muted hover:text-ink cg-hover'
         }`}
       >
-        <Columns2 size={13} className="shrink-0" />
+        <Columns2 size={16} className="shrink-0" />
         <span className="ctrl-label whitespace-nowrap">
           分屏{paneCount > 1 ? `:${paneCount}` : ''}
         </span>
-        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
+        <ChevronDown size={14} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
 
       <AnchoredPopover

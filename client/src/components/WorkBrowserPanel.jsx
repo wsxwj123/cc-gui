@@ -61,7 +61,17 @@ import {
   shiftBrowserOpenRequest,
   subscribeBrowserOpenQueue,
 } from '../utils/browserOpenQueue.js';
-import { getWebPreviewState } from '../utils/webPreviewSessionState.js';
+import {
+  destroyActivePreviewSession,
+  deriveBrowserStageState,
+  getWebPreviewState,
+  isBlankUrl,
+} from '../utils/webPreviewSessionState.js';
+import {
+  COMMON_DEV_PORTS,
+  readRecentPreviewUrls,
+  removeRecentPreviewUrl,
+} from '../utils/webPreviewStorage.js';
 import {
   mbActivateTab,
   mbAddAnnotation,
@@ -278,13 +288,24 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
   const [progress, setProgress] = useState(null);
 
   // 统一地址栏与状态提示
-  const [addressInput, setAddressInput] = useState(() => getWebPreviewState().inputUrl || '');
+  const [addressInput, setAddressInput] = useState(() => {
+    const u = getWebPreviewState().inputUrl || '';
+    return isBlankUrl(u) ? '' : u;
+  });
   const [loadedUrl, setLoadedUrl] = useState(() => getWebPreviewState().inputUrl || '');
   const [busyAction, setBusyAction] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [launchError, setLaunchError] = useState('');
+  const [navError, setNavError] = useState('');
+  const [crashed, setCrashed] = useState(false);
+  const [forceStartGuide, setForceStartGuide] = useState(false);
+  const [lastAttemptedNavUrl, setLastAttemptedNavUrl] = useState('');
+  const [recentStartUrls, setRecentStartUrls] = useState(() => readRecentPreviewUrls());
   const [notice, setNotice] = useState(null); // { kind: 'info'|'warn'|'success', text, showRestore? }
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+  const launchEpochRef = useRef(0);
+  const navEpochRef = useRef(0);
 
   // 本地直连舞台导航状态镜像
   const [localNavState, setLocalNavState] = useState({
@@ -526,7 +547,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
       setTabs(list);
       setActiveTabId(nextTabId);
       if (syncAddress && cur?.url && activeEngineRef.current !== 'local-direct') {
-        setAddressInput(cur.url);
+        setAddressInput(isBlankUrl(cur.url) ? '' : cur.url);
         setLoadedUrl(cur.url);
       }
       return { tabs: list, activeTab: cur };
@@ -553,6 +574,13 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
 
       const inst = st?.instance;
       const isManagedLive = Boolean(inst && (inst.state === 'running' || inst.state === 'switching'));
+      if (isManagedLive) {
+        setCrashed(false);
+        setLaunchError('');
+      } else if (inst && (inst.state === 'crashed' || inst.crashed === true || inst.state === 'error')) {
+        setCrashed(true);
+        if (inst.error) setLaunchError(String(inst.error));
+      }
       const intentChangedDuringFetch = intentGenAtStart !== engineIntentGenRef.current;
       const keepLocal = preferKeepLocal
         || intentChangedDuringFetch
@@ -627,12 +655,40 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
     return st;
   }, []);
 
+  const returnToStartGuide = useCallback(() => {
+    launchEpochRef.current += 1;
+    navEpochRef.current += 1;
+    engineIntentGenRef.current += 1;
+    setBusyAction('');
+    setLaunchError('');
+    setNavError('');
+    setCrashed(false);
+    setErrorMsg('');
+    if (activeEngineRef.current === 'local-direct') {
+      void destroyActivePreviewSession({ keepalive: false, clearMemory: true });
+      const inst = status?.instance;
+      const running = Boolean(inst && (inst.state === 'running' || inst.state === 'switching'));
+      const nextEng = running ? (inst.mode === 'window' ? 'managed-window' : 'managed-canvas') : 'idle';
+      activeEngineRef.current = nextEng;
+      setActiveEngine(nextEng);
+    }
+    setForceStartGuide(true);
+    setRecentStartUrls(readRecentPreviewUrls());
+    setAddressInput('');
+  }, [status]);
+
   const openViaManagedEngine = useCallback(async (url, { targetMode = 'managed', newTab = false, localFileSession = null } = {}) => {
+    const myNavEpoch = ++navEpochRef.current;
+    setForceStartGuide(false);
+    setNavError('');
+    setLaunchError('');
+    setCrashed(false);
+    setLastAttemptedNavUrl(url);
     setBusyAction('navigate');
     setErrorMsg('');
     try {
       const st = await waitUntilManagedStable();
-      if (!mountedRef.current) return { ok: false };
+      if (!mountedRef.current || myNavEpoch !== navEpochRef.current) return { ok: false, stale: true };
       const inst = st?.instance;
       const isRunning = inst?.state === 'running';
       const curMode = inst?.mode || null;
@@ -662,12 +718,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
           }
           void mbFocus(PROFILE_ID).catch(() => {});
         }
+        if (myNavEpoch !== navEpochRef.current) return { ok: false, stale: true };
         setActiveEngine('managed-window');
       } else {
         // targetMode === 'managed' | 'auto'（非本地直连）
         if (!isRunning) {
           const r = await mbLaunch({ profileId: PROFILE_ID, mode: 'embedded', url });
           openedTabId = r?.activeTabId || r?.tabId || r?.instance?.activeTabId || r?.tabs?.[0]?.tabId || null;
+          if (myNavEpoch !== navEpochRef.current) return { ok: false, stale: true };
           setActiveEngine('managed-canvas');
         } else if (curMode === 'window') {
           // 独立窗口态直接复用现独立窗口按 newTab 打开，绝不强抢切回、不报 MB_MODE_MISMATCH
@@ -678,6 +736,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
             const navRes = await mbNavigate(url, activeTabIdRef.current || undefined, PROFILE_ID);
             openedTabId = navRes?.tabId || navRes?.tab?.tabId || activeTabIdRef.current || null;
           }
+          if (myNavEpoch !== navEpochRef.current) return { ok: false, stale: true };
           setActiveEngine('managed-window');
         } else {
           if (newTab) {
@@ -693,11 +752,13 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               releaseLocalFileSession(prevLocal.sessionId);
             }
           }
+          if (myNavEpoch !== navEpochRef.current) return { ok: false, stale: true };
           setActiveEngine('managed-canvas');
         }
       }
 
-      setAddressInput(url);
+      if (myNavEpoch !== navEpochRef.current) return { ok: false, stale: true };
+      setAddressInput(isBlankUrl(url) ? '' : url);
       setLoadedUrl(url);
       await refreshAll({ preferKeepLocal: false });
       if (localFileSession?.sessionId) {
@@ -727,12 +788,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
       }
       return { ok: true };
     } catch (err) {
-      if (mountedRef.current && err?.code !== 'MB_CAPTURE_CANCELLED') {
-        setErrorMsg(err?.message || '打开受管网页失败');
+      if (mountedRef.current && myNavEpoch === navEpochRef.current && err?.code !== 'MB_CAPTURE_CANCELLED') {
+        const msg = err?.message || '打开受管网页失败';
+        setErrorMsg(msg);
+        setNavError(msg);
       }
       return { ok: false, error: err?.message };
     } finally {
-      if (mountedRef.current) setBusyAction('');
+      if (mountedRef.current && myNavEpoch === navEpochRef.current) setBusyAction('');
     }
   }, [refreshAll, releaseLocalFileSession, remapManagedAnnotationsByTabIdMap, waitUntilManagedStable, watchLocalFileDirectory]);
 
@@ -747,8 +810,10 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
     }
 
     setViewMode('browser');
+    setForceStartGuide(false);
+    setNavError('');
     setErrorMsg('');
-    setAddressInput(route.normalizedUrl);
+    setAddressInput(isBlankUrl(route.normalizedUrl) ? '' : route.normalizedUrl);
 
     if (route.engine === 'local-direct' && !localFileSession) {
       // 本地直连：绝不启动受管 Chrome；后端 403 当场报错绝不回落至受管浏览器！
@@ -852,18 +917,27 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
     if (evt.type === 'tab_switched') {
       if (evt.tabId) setActiveTabId(evt.tabId);
       if (evt.url && activeEngineRef.current !== 'local-direct') {
-        setAddressInput(evt.url);
+        setAddressInput(isBlankUrl(evt.url) ? '' : evt.url);
         setLoadedUrl(evt.url);
+        if (!isBlankUrl(evt.url)) setForceStartGuide(false);
       }
       void refreshManagedTabs({ syncAddress: false });
     } else if (evt.type === 'navigation') {
       if (evt.url && activeEngineRef.current !== 'local-direct') {
-        setAddressInput(evt.url);
+        setAddressInput(isBlankUrl(evt.url) ? '' : evt.url);
         setLoadedUrl(evt.url);
+        if (!isBlankUrl(evt.url)) {
+          setForceStartGuide(false);
+          setNavError('');
+        }
       }
       setTabs((prev) => prev.map((t) => (
         t.tabId === evt.tabId ? { ...t, url: evt.url || t.url, title: evt.title ?? t.title } : t
       )));
+    } else if (evt.type === 'crashed' || evt.type === 'error') {
+      setCrashed(true);
+      setLaunchError(evt.error || '内置浏览器进程异常退出');
+      void refreshAll({ preferKeepLocal: activeEngineRef.current === 'local-direct' });
     } else if (evt.type === 'mode_switching') {
       setStatus((prev) => (prev ? {
         ...prev,
@@ -916,17 +990,27 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
   };
 
   const handleLaunchManaged = async (initialUrl, mode = 'embedded') => {
+    const myLaunchEpoch = ++launchEpochRef.current;
+    setForceStartGuide(false);
+    setLaunchError('');
+    setNavError('');
+    setCrashed(false);
     setBusyAction('launch');
     setErrorMsg('');
     try {
       await mbLaunch({ profileId: PROFILE_ID, mode, ...(initialUrl ? { url: initialUrl } : {}) });
+      if (!mountedRef.current || myLaunchEpoch !== launchEpochRef.current) return;
       setActiveEngine(mode === 'window' ? 'managed-window' : 'managed-canvas');
       await refreshAll({ preferKeepLocal: false });
+      if (!mountedRef.current || myLaunchEpoch !== launchEpochRef.current) return;
       flashNotice(mode === 'window' ? '独立工作浏览器窗口已启动' : '右侧实时互动画布已就绪');
     } catch (err) {
-      setErrorMsg(err?.message || '启动工作浏览器失败');
+      if (!mountedRef.current || myLaunchEpoch !== launchEpochRef.current) return;
+      const msg = err?.message || '启动工作浏览器失败';
+      setErrorMsg(msg);
+      setLaunchError(msg);
     } finally {
-      setBusyAction('');
+      if (mountedRef.current && myLaunchEpoch === launchEpochRef.current) setBusyAction('');
     }
   };
 
@@ -990,9 +1074,11 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
 
   const handleNewTab = async () => {
     setErrorMsg('');
+    setNavError('');
     try {
       await mbNewTab('about:blank', PROFILE_ID);
       await refreshManagedTabs({ syncAddress: true });
+      setAddressInput('');
     } catch (err) {
       setErrorMsg(err?.message || '新建标签页失败');
     }
@@ -1000,13 +1086,15 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
 
   const handleSwitchTab = async (tabId) => {
     setErrorMsg('');
+    setNavError('');
     try {
       await mbActivateTab(tabId, PROFILE_ID);
       setActiveTabId(tabId);
       const found = tabsRef.current.find((t) => t.tabId === tabId);
       if (found?.url) {
-        setAddressInput(found.url);
+        setAddressInput(isBlankUrl(found.url) ? '' : found.url);
         setLoadedUrl(found.url);
+        if (!isBlankUrl(found.url)) setForceStartGuide(false);
       }
       setCanvasPopover(null);
     } catch (err) {
@@ -1613,9 +1701,23 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
   const instState = status?.instance?.state || 'idle';
   const instMode = status?.instance?.mode || null;
   const isManagedRunning = instState === 'running' || instState === 'switching';
-  const isLocalDirect = activeEngine === 'local-direct';
-  const isManagedCanvas = activeEngine === 'managed-canvas';
-  const isManagedWindow = activeEngine === 'managed-window';
+  const currentActiveTab = tabs.find((t) => t.tabId === activeTabId) || tabs[0] || null;
+  const currentTabUrl = currentActiveTab?.url ?? loadedUrl ?? '';
+  const stageInfo = deriveBrowserStageState({
+    activeEngine,
+    isManagedRunning,
+    instMode,
+    busyAction,
+    launchError,
+    crashed,
+    isNavigating: busyAction === 'navigate',
+    navError,
+    currentTabUrl,
+    forceStartGuide,
+  });
+  const isLocalDirect = stageInfo.stage === 'local-direct';
+  const isManagedCanvas = stageInfo.stage === 'managed-canvas';
+  const isManagedWindow = stageInfo.stage === 'managed-window';
   const kernel = status?.kernel;
   const takeover = status?.takeover;
   const dlPct = progress?.totalBytes > 0
@@ -1696,14 +1798,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
           <div className="flex items-center justify-between gap-2">
             <div>
               <div className="font-medium text-ink">独立受控 AI 桥接</div>
-              <div className="text-[0.6875rem] text-ink-muted">允许当前会话 AI 通过封闭工具操作受控浏览器</div>
+              <div className="text-[0.75rem] text-ink-muted">允许当前会话 AI 通过封闭工具操作受控浏览器</div>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={Boolean(settings.aiBridgeEnabled)}
               onClick={handleToggleAiBridge}
-              className={`px-2.5 py-1 rounded-md text-[0.6875rem] font-medium transition-colors ${
+              className={`px-2.5 py-1 rounded-md text-[0.75rem] font-medium transition-colors ${
                 settings.aiBridgeEnabled ? 'bg-accent text-on-accent' : 'bg-canvas border border-canvas-deep text-ink-muted'
               }`}
             >
@@ -1719,7 +1821,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   role="radio"
                   aria-checked={settings.keychainMode === 'mock'}
                   onClick={() => handleKeychainModeChange('mock')}
-                  className={`px-2.5 py-1 rounded-md text-[0.6875rem] border transition-colors ${
+                  className={`px-2.5 py-1 rounded-md text-[0.75rem] border transition-colors ${
                     settings.keychainMode === 'mock'
                       ? 'border-accent bg-accent/10 text-ink font-medium'
                       : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
@@ -1733,7 +1835,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                 role="radio"
                 aria-checked={settings.keychainMode === 'system'}
                 onClick={() => handleKeychainModeChange('system')}
-                className={`px-2.5 py-1 rounded-md text-[0.6875rem] border transition-colors ${
+                className={`px-2.5 py-1 rounded-md text-[0.75rem] border transition-colors ${
                   settings.keychainMode === 'system'
                     ? 'border-accent bg-accent/10 text-ink font-medium'
                     : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
@@ -1743,7 +1845,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               </button>
             </div>
             {settings.restartRequired && (
-              <div className="text-[0.6875rem] text-amber-600">策略已变更，重启工作浏览器后生效。</div>
+              <div className="text-[0.75rem] text-amber-600">策略已变更，重启工作浏览器后生效。</div>
             )}
           </div>
         </div>
@@ -1825,7 +1927,8 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
             </button>
           </div>
 
-          {/* 引擎状态与动作行 */}
+          {/* 引擎状态与动作行（空闲起始引导态不展示全灰不可用的点选/标注行，让起始引导页更舒展） */}
+          {stageInfo.stage !== 'idle' && stageInfo.overlay !== 'start-guide' && (
           <div className="flex flex-wrap items-center gap-1 min-w-0">
             <button
               type="button"
@@ -1927,6 +2030,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               </button>
             )}
           </div>
+          )}
 
           {/* 四档视口预设（双模式统一） */}
           <div className="flex flex-wrap items-center gap-1 min-w-0">
@@ -1951,7 +2055,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                 </button>
               );
             })}
-            <span className="text-[0.6875rem] text-ink-faint ml-auto shrink-0">
+            <span className="text-[0.75rem] text-ink-faint ml-auto shrink-0">
               {isLocalDirect ? '本地直连' : isManagedCanvas ? '内嵌画布' : isManagedWindow ? '独立窗口' : '待打开'}
             </span>
           </div>
@@ -2067,8 +2171,8 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               </button>
             </div>
           )}
-          {/* 本地直连隔离 iframe 舞台（始终挂载以保留 loadUrl 句柄，在非本地直连或空态切换显示） */}
-          <div className={isLocalDirect || activeEngine === 'idle' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
+          {/* 本地直连隔离 iframe 舞台（始终挂载以保留 loadUrl 句柄，在 local-direct / idle 态可见） */}
+          <div className={stageInfo.stage === 'local-direct' || stageInfo.stage === 'idle' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
             <LocalDirectPreviewStage
               ref={localStageRef}
               viewport={viewportPreset}
@@ -2077,7 +2181,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               onNotice={setNotice}
               onUrlSync={(u) => {
                 if (activeEngineRef.current === 'local-direct') {
-                  setAddressInput(u);
+                  setAddressInput(isBlankUrl(u) ? '' : u);
                   setLoadedUrl(u);
                 }
               }}
@@ -2087,12 +2191,13 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                 if (!url) return;
                 void openViaManagedEngine(url, { targetMode: 'managed', newTab: false });
               }}
-              showEmptyGuide={activeEngine === 'idle'}
+              onReturnToStartGuide={returnToStartGuide}
+              showEmptyGuide={stageInfo.stage === 'idle'}
               commentInputRef={localCommentInputRef}
             />
 
             {/* 空态附加：受管浏览器内核卡 / 免 VPN 下载 / 已导入站点（支持局部水平分割线拖拽调高 subBrowserH） */}
-            {activeEngine === 'idle' && (
+            {stageInfo.stage === 'idle' && (
               <>
                 <div
                   role="separator"
@@ -2113,12 +2218,18 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                       <Globe size={14} className="text-accent shrink-0" />
                       <div className="min-w-0">
                         <div className="font-medium text-ink truncate">
-                          {kernel?.available ? `${kernel.displayName} ${kernel.version || ''}`.trim() : '尚未检测到可用浏览器内核'}
+                          {status === null
+                            ? '正在检测可用浏览器内核…'
+                            : kernel?.available
+                              ? `${kernel.displayName} ${kernel.version || ''}`.trim()
+                              : '尚未检测到可用浏览器内核'}
                         </div>
-                        <div className="text-[0.6875rem] text-ink-muted flex items-center gap-1">
-                          {kernel?.verified ? (
+                        <div className="text-[0.75rem] text-ink-muted flex items-center gap-1">
+                          {status === null ? (
+                            <span>正在检查本机已安装的浏览器内核</span>
+                          ) : kernel?.verified ? (
                             <span className="inline-flex items-center gap-1 text-emerald-600">
-                              <ShieldCheck size={11} /> 系统权威验签通过
+                              <ShieldCheck size={14} /> 系统权威验签通过
                             </span>
                           ) : (
                             <span>可免 VPN 下载独立受管 Chromium</span>
@@ -2144,14 +2255,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                     <div className="space-y-1.5 pt-1 border-t border-canvas-deep/60">
                       {dlActive ? (
                         <div className="space-y-1">
-                          <div className="flex items-center justify-between text-[0.6875rem] text-ink-soft">
+                          <div className="flex items-center justify-between text-[0.75rem] text-ink-soft">
                             <span>阶段：{progress?.phase || dlState}</span>
                             <span>{dlPct}%</span>
                           </div>
                           <div className="w-full h-1.5 rounded-full bg-canvas-deep overflow-hidden">
                             <div className="h-full bg-accent transition-all" style={{ width: `${dlPct}%` }} />
                           </div>
-                          <div className="flex items-center justify-between text-[0.6875rem] text-ink-muted">
+                          <div className="flex items-center justify-between text-[0.75rem] text-ink-muted">
                             <span>{formatBytes(progress?.downloadedBytes)} / {formatBytes(progress?.totalBytes)}</span>
                             <button type="button" onClick={handleCancelDownload} className="text-red-600 hover:underline">
                               取消下载
@@ -2169,7 +2280,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                             <Download size={12} />
                             <span>免 VPN 下载独立 Chromium</span>
                           </button>
-                          <span className="text-[0.6875rem] text-ink-muted">或安装 Google Chrome / Microsoft Edge</span>
+                          <span className="text-[0.75rem] text-ink-muted">或安装 Google Chrome / Microsoft Edge</span>
                         </div>
                       )}
                     </div>
@@ -2182,7 +2293,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                       <div className="space-y-1">
                         <div className="flex items-center justify-between">
                           <span className="font-medium text-ink">已导入常用站点 ({imported.topSites.length})</span>
-                          <button type="button" onClick={() => void handleClearImported('topSites')} className="text-[0.6875rem] text-ink-muted hover:text-red-600">清空</button>
+                          <button type="button" onClick={() => void handleClearImported('topSites')} className="text-[0.75rem] text-ink-muted hover:text-red-600">清空</button>
                         </div>
                         <div className="flex flex-wrap gap-1">
                           {imported.topSites.slice(0, 10).map((site) => (
@@ -2190,7 +2301,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                               key={site.url}
                               type="button"
                               onClick={() => void openUnifiedUrl(site.url, { mode: 'managed' })}
-                              className="max-w-full px-2 py-0.5 rounded border border-canvas-deep bg-canvas-warm/40 hover:bg-canvas-warm text-[0.6875rem] text-ink-soft truncate"
+                              className="max-w-full px-2 py-0.5 rounded border border-canvas-deep bg-canvas-warm/40 hover:bg-canvas-warm text-[0.75rem] text-ink-soft truncate"
                             >
                               {site.title}
                             </button>
@@ -2202,11 +2313,11 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                       <div className="space-y-1">
                         <div className="flex items-center justify-between">
                           <span className="font-medium text-ink">已装扩展官方商店指引 ({imported.extensions.length})</span>
-                          <button type="button" onClick={() => void handleClearImported('extensions')} className="text-[0.6875rem] text-ink-muted hover:text-red-600">清空</button>
+                          <button type="button" onClick={() => void handleClearImported('extensions')} className="text-[0.75rem] text-ink-muted hover:text-red-600">清空</button>
                         </div>
                         <div className="space-y-1">
                           {imported.extensions.slice(0, 6).map((ext) => (
-                            <div key={ext.id} className="flex items-center justify-between gap-2 text-[0.6875rem] px-2 py-1 rounded bg-canvas-warm/30 border border-canvas-deep">
+                            <div key={ext.id} className="flex items-center justify-between gap-2 text-[0.75rem] px-2 py-1 rounded bg-canvas-warm/30 border border-canvas-deep">
                               <span className="truncate text-ink">{ext.name}</span>
                               <button
                                 type="button"
@@ -2227,9 +2338,193 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
             )}
           </div>
 
-          {/* 受管 Chrome 实时互动画布与独立窗口状态卡（保持 WS 挂载，切本地时仅隐藏并自动 pause） */}
-          {isManagedRunning && (
-            <div className={!isLocalDirect ? 'flex-1 min-h-0 flex flex-col overflow-hidden relative' : 'hidden'}>
+          {/* 启动过渡态（无逻辑真空） */}
+          {stageInfo.stage === 'starting' && (
+            <div
+              data-testid="browser-starting-stage"
+              className="flex-1 min-h-0 flex flex-col items-center justify-center p-6 text-center bg-canvas gap-3"
+            >
+              <Loader2 size={24} className="animate-spin text-accent" />
+              <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">正在启动内置浏览器…</div>
+              <div className="text-[length:var(--fs-meta)] text-ink-muted font-body">首次拉起可能需要数秒，完成后将自动就绪</div>
+              <button
+                type="button"
+                data-testid="browser-return-start-btn"
+                onClick={returnToStartGuide}
+                className="mt-1 px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas-warm/60 hover:bg-canvas-warm text-[length:var(--fs-ui)] text-ink-soft hover:text-ink font-body"
+              >
+                返回起始页
+              </button>
+            </div>
+          )}
+
+          {/* 启动失败 / 进程崩溃态（绝不卡死在启动中或变空白） */}
+          {stageInfo.stage === 'launch-error' && (
+            <div
+              data-testid="browser-launch-error-stage"
+              className="flex-1 min-h-0 flex flex-col items-center justify-center p-6 text-center bg-canvas gap-3"
+            >
+              <AlertTriangle size={24} className="text-error" />
+              <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">
+                {crashed ? '内置浏览器进程已意外退出' : '内置浏览器启动失败'}
+              </div>
+              <div className="text-[length:var(--fs-meta)] text-ink-muted font-body max-w-sm break-words">
+                {launchError || '未能连接到浏览器内核，请重试启动或返回起始页检查内核状态。'}
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  data-testid="browser-retry-launch-btn"
+                  onClick={() => void handleLaunchManaged(undefined, 'embedded')}
+                  className="px-3 py-1.5 rounded-control bg-accent text-on-accent hover:bg-accent/90 text-[length:var(--fs-ui)] font-body font-medium"
+                >
+                  重试启动
+                </button>
+                <button
+                  type="button"
+                  data-testid="browser-return-start-btn"
+                  onClick={returnToStartGuide}
+                  className="px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] text-ink-soft hover:text-ink font-body"
+                >
+                  返回起始页
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* 受管 Chrome 实时互动画布与独立窗口状态卡（保持 WS 挂载不断连，按 stageInfo.overlay 叠加起始页/加载/错误） */}
+          {(stageInfo.mountManagedCanvas || stageInfo.stage === 'managed-window') && (
+            <div className={stageInfo.stage === 'managed-canvas' || stageInfo.stage === 'managed-window' ? 'flex-1 min-h-0 flex flex-col overflow-hidden relative' : 'hidden'}>
+              {stageInfo.stage === 'managed-canvas' && stageInfo.overlay === 'start-guide' && (
+                <div
+                  data-testid="browser-start-guide"
+                  className="absolute inset-0 z-20 bg-canvas overflow-y-auto p-3 space-y-3 min-w-0"
+                >
+                  <div className="rounded-panel border border-canvas-deep bg-canvas-warm/30 p-3 space-y-1.5">
+                    <div className="flex items-center gap-1.5 text-[length:var(--fs-prose)] font-medium font-body text-ink">
+                      <Globe size={16} className="text-accent shrink-0" />
+                      <span>内置浏览器已就绪</span>
+                    </div>
+                    <p className="text-[length:var(--fs-meta)] font-body text-ink-muted leading-relaxed">
+                      在顶部地址栏输入本地端口（<span className="font-mono">localhost:5173</span>）极速直连预览，或输入任意 <span className="font-mono">https://</span> 外网地址直接打开。
+                    </p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="text-[length:var(--fs-meta)] font-medium font-body text-ink-muted">常见本机开发端口</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {COMMON_DEV_PORTS.map((item) => (
+                        <button
+                          key={item.url}
+                          type="button"
+                          onClick={() => void openUnifiedUrl(item.url, { mode: 'auto' })}
+                          className="px-2.5 py-1 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] font-mono text-ink hover:bg-canvas-warm transition-colors"
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {recentStartUrls.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[length:var(--fs-meta)] font-medium font-body text-ink-muted">最近访问</div>
+                      <div className="space-y-1">
+                        {recentStartUrls.map((url) => (
+                          <div key={url} className="flex items-center gap-1 rounded border border-canvas-deep bg-canvas px-2 py-1 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => void openUnifiedUrl(url, { mode: 'auto' })}
+                              className="flex-1 min-w-0 text-left text-[length:var(--fs-meta)] font-mono text-ink hover:text-accent truncate"
+                              title={url}
+                            >
+                              {url}
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`移除历史 ${url}`}
+                              onClick={() => setRecentStartUrls(removeRecentPreviewUrl(url))}
+                              className="p-0.5 text-ink-faint hover:text-ink shrink-0"
+                            >
+                              <X size={14} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {imported.topSites.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[length:var(--fs-meta)] font-medium font-body text-ink-muted">已导入常用站点</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {imported.topSites.slice(0, 12).map((site) => (
+                          <button
+                            key={site.url}
+                            type="button"
+                            onClick={() => void openUnifiedUrl(site.url, { mode: 'managed' })}
+                            className="max-w-full px-2.5 py-1 rounded border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-meta)] text-ink-soft truncate"
+                          >
+                            {site.title}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {stageInfo.stage === 'managed-canvas' && stageInfo.overlay === 'navigating' && (
+                <div
+                  data-testid="browser-navigating-overlay"
+                  className="absolute inset-0 z-20 bg-canvas flex flex-col items-center justify-center p-6 text-center gap-3"
+                >
+                  <Loader2 size={22} className="animate-spin text-accent" />
+                  <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">正在加载页面…</div>
+                  {lastAttemptedNavUrl && (
+                    <div className="text-[length:var(--fs-meta)] font-mono text-ink-faint max-w-sm truncate">{lastAttemptedNavUrl}</div>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="browser-return-start-btn"
+                    onClick={returnToStartGuide}
+                    className="mt-1 px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas-warm/60 hover:bg-canvas-warm text-[length:var(--fs-ui)] text-ink-soft hover:text-ink font-body"
+                  >
+                    返回起始页
+                  </button>
+                </div>
+              )}
+
+              {stageInfo.stage === 'managed-canvas' && stageInfo.overlay === 'nav-error' && (
+                <div
+                  data-testid="browser-nav-error-overlay"
+                  className="absolute inset-0 z-20 bg-canvas flex flex-col items-center justify-center p-6 text-center gap-3"
+                >
+                  <AlertTriangle size={22} className="text-error" />
+                  <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">页面加载失败</div>
+                  <div className="text-[length:var(--fs-meta)] text-ink-muted font-body max-w-sm break-words">{navError}</div>
+                  <div className="flex items-center gap-2 pt-1">
+                    {lastAttemptedNavUrl && (
+                      <button
+                        type="button"
+                        data-testid="browser-retry-nav-btn"
+                        onClick={() => void openViaManagedEngine(lastAttemptedNavUrl, { targetMode: 'managed', newTab: false })}
+                        className="px-3 py-1.5 rounded-control bg-accent text-on-accent hover:bg-accent/90 text-[length:var(--fs-ui)] font-body font-medium"
+                      >
+                        重试
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="browser-return-start-btn"
+                      onClick={returnToStartGuide}
+                      className="px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] text-ink-soft hover:text-ink font-body"
+                    >
+                      返回起始页
+                    </button>
+                  </div>
+                </div>
+              )}
               {localRefreshPending && (
                 <div
                   data-testid="visual-anno-refresh-notice"
@@ -2243,14 +2538,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                       type="button"
                       data-testid="visual-anno-refresh-btn"
                       onClick={(e) => { e.stopPropagation(); void handleConfirmLocalHotRefresh(); }}
-                      className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.6875rem] font-medium hover:bg-accent/90"
+                      className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90"
                     >
                       刷新并清空标注
                     </button>
                     <button
                       type="button"
                       onClick={(e) => { e.stopPropagation(); setLocalRefreshPending(false); }}
-                      className="px-1.5 py-0.5 rounded border border-canvas-deep text-[0.6875rem] text-ink-muted hover:text-ink"
+                      className="px-1.5 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-muted hover:text-ink"
                     >
                       忽略
                     </button>
@@ -2339,7 +2634,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                     {sidebarCommentOpen && (
                       <div className="rounded-lg border border-canvas-deep bg-canvas p-2.5 space-y-1.5">
                         {pendingCapture?.snippet && (
-                          <div className="flex items-center justify-between gap-1.5 rounded border border-canvas-deep bg-canvas-warm/70 px-2 py-1 text-[0.6875rem] text-ink-soft">
+                          <div className="flex items-center justify-between gap-1.5 rounded border border-canvas-deep bg-canvas-warm/70 px-2 py-1 text-[0.75rem] text-ink-soft">
                             <span className="truncate">已采集摘录：{pendingCapture.snippet}</span>
                             <button type="button" onClick={() => setPendingCapture(null)} aria-label="清除采集摘录">
                               <X size={11} />
@@ -2364,7 +2659,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                             placeholder="在安全侧栏输入评论意见（Enter 加入评论单）"
                             className="flex-1 min-w-0 px-2 py-1 rounded border border-canvas-deep bg-canvas text-ink text-xs focus:outline-none focus:border-accent"
                           />
-                          <button type="button" onClick={() => void submitSidebarComment()} className="px-2.5 py-1 rounded bg-accent text-on-accent text-[0.6875rem] shrink-0">
+                          <button type="button" onClick={() => void submitSidebarComment()} className="px-2.5 py-1 rounded bg-accent text-on-accent text-[0.75rem] shrink-0">
                             加入
                           </button>
                         </div>
@@ -2414,7 +2709,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                                   data-testid="mb-edit-comment-input"
                                   className="flex-1 min-w-0 px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-xs"
                                 />
-                                <button type="button" onClick={() => void submitEditAnnotation()} className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.6875rem]">保存</button>
+                                <button type="button" onClick={() => void submitEditAnnotation()} className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.75rem]">保存</button>
                               </div>
                             ) : (
                               <div className="text-xs text-ink break-words">{item.comment}</div>
@@ -2425,7 +2720,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                           <button
                             type="button"
                             onClick={async () => { await mbClearAnnotations(activeTabId, PROFILE_ID); await refreshWindowAnns(activeTabId); }}
-                            className="px-2 py-0.5 rounded text-[0.6875rem] text-ink-muted hover:text-red-600"
+                            className="px-2 py-0.5 rounded text-[0.75rem] text-ink-muted hover:text-red-600"
                           >
                             清空独立窗评论
                           </button>
@@ -2481,7 +2776,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               <span>本机已登录浏览器接管状态</span>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 text-[0.6875rem]">
+            <div className="grid grid-cols-2 gap-2 text-[0.75rem]">
               <div className="rounded border border-canvas-deep bg-canvas p-2">
                 <div className="text-ink-muted">电脑操控引擎</div>
                 <div className="font-medium text-ink mt-0.5">
@@ -2501,7 +2796,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
             </div>
 
             {takeover?.browserToolsDisabled && (
-              <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[0.6875rem] text-ink-soft">
+              <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[0.75rem] text-ink-soft">
                 当前已开启「禁用内置浏览器工具」，AI 接管通道处于停用状态。
               </div>
             )}
@@ -2534,12 +2829,12 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
           <div className="rounded-lg border border-canvas-deep bg-canvas-warm/30 p-3 space-y-2">
             <div className="flex items-center justify-between">
               <span className="font-medium text-ink">检测到的运行中外部浏览器</span>
-              <button type="button" onClick={() => void refreshAll({ preferKeepLocal: activeEngineRef.current === 'local-direct' })} className="text-[0.6875rem] text-accent hover:underline">
+              <button type="button" onClick={() => void refreshAll({ preferKeepLocal: activeEngineRef.current === 'local-direct' })} className="text-[0.75rem] text-accent hover:underline">
                 刷新列表
               </button>
             </div>
             {(!takeover?.runningBrowsers || takeover.runningBrowsers.length === 0) ? (
-              <div className="text-[0.6875rem] text-ink-muted py-2">
+              <div className="text-[0.75rem] text-ink-muted py-2">
                 未检测到运行中的个人 Chrome / Edge / Brave 进程（仅读取进程元数据，绝不读取页面内容）。
               </div>
             ) : (
@@ -2548,13 +2843,13 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   <div key={rb.pid} className="flex items-center justify-between gap-2 px-2.5 py-2 rounded border border-canvas-deep bg-canvas">
                     <div className="min-w-0">
                       <div className="font-medium text-ink truncate">{rb.displayName}</div>
-                      <div className="text-[0.6875rem] text-ink-muted">PID: {rb.pid} · 窗口数: {rb.windowCount}</div>
+                      <div className="text-[0.75rem] text-ink-muted">PID: {rb.pid} · 窗口数: {rb.windowCount}</div>
                     </div>
                     <button
                       type="button"
                       disabled={!takeover?.computerUseEnabled || !takeover?.takeoverGranted || takeover?.browserToolsDisabled}
                       onClick={() => void handleExistingHandoff(rb.pid)}
-                      className="px-2.5 py-1 rounded bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 text-[0.6875rem] shrink-0"
+                      className="px-2.5 py-1 rounded bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 text-[0.75rem] shrink-0"
                     >
                       交由 AI 接管
                     </button>

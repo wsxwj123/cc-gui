@@ -101,8 +101,9 @@ export function ProcessPanel({ embedded = false }) {
                   )}
                 </div>
                 {proc.promptPreview && (
-                  <div className="text-[0.8125rem] text-ink mb-1.5 font-body leading-snug bg-canvas border border-canvas-deep rounded px-2 py-1 truncate">
-                    💬 {proc.promptPreview}
+                  <div className="text-[0.8125rem] text-ink mb-1.5 font-body leading-snug bg-canvas border border-canvas-deep rounded px-2 py-1 flex items-center gap-1.5 min-w-0">
+                    <Activity size={14} className="text-ink-faint shrink-0" />
+                    <span className="truncate">{proc.promptPreview}</span>
                   </div>
                 )}
                 {proc.cwd && (

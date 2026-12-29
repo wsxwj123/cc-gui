@@ -97,10 +97,10 @@ async function loadFrontendBundle() {
     `export * as desktopNotify from ${src('utils/desktopNotify.js')};`,
     `export * as quickPanels from ${src('components/SidebarQuickPanels.jsx')};`,
     `export * as automationsPanel from ${src('components/AutomationsPanel.jsx')};`,
-    `import { SidebarQuickPanelsExpanded, SidebarCollapsedRail } from ${src('components/SidebarQuickPanels.jsx')};`,
+    `import { SidebarQuickPanelsExpanded, SidebarCollapsedTopbarControls } from ${src('components/SidebarQuickPanels.jsx')};`,
     `import { AutomationsPanel } from ${src('components/AutomationsPanel.jsx')};`,
     'export const renderExpandedQuickPanels = (props) => renderToStaticMarkup(React.createElement(SidebarQuickPanelsExpanded, props));',
-    'export const renderCollapsedRail = (props) => renderToStaticMarkup(React.createElement(SidebarCollapsedRail, props));',
+    'export const renderCollapsedControls = (props) => renderToStaticMarkup(React.createElement(SidebarCollapsedTopbarControls, props));',
     'export const renderAutomationsPanel = (props) => renderToStaticMarkup(React.createElement(AutomationsPanel, props));',
   ].join('\n'));
 
@@ -119,12 +119,12 @@ async function loadFrontendBundle() {
   return { ...mod, cleanup: () => rmSync(work, { recursive: true, force: true }) };
 }
 
-// 1. 面板顺序与快捷键 1..9/0 零错位
-await check('1. 16 面板顺序：automations → artifacts → browser → settings，Cmd/Ctrl+1..9/0 映射与默认 4 格不变', () => {
-  assert.equal(PANEL_MAP_ORDER.length, 16);
-  assert.equal(TOOL_PANEL_IDS.length, 15);
-  assert.equal(MAX_PINNED_PANELS, 15);
-  assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'mcp', 'skills', 'market']);
+// 1. 面板顺序与 r352 12 项(3+9)分流：automations 属默认 3 项并在右侧并排画布打开
+await check('1. 17 面板顺序：extensions → automations → artifacts → browser → settings，默认 3 项含 automations 且属右侧画布', () => {
+  assert.equal(PANEL_MAP_ORDER.length, 17);
+  assert.equal(TOOL_PANEL_IDS.length, 12);
+  assert.equal(MAX_PINNED_PANELS, 12);
+  assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'automations', 'browser']);
 
   const first9 = PANEL_MAP_ORDER.slice(0, 9);
   assert.deepEqual(first9, ['files', 'term', 'changes', 'monitor', 'agents', 'usage', 'processes', 'mcp', 'skills']);
@@ -132,13 +132,14 @@ await check('1. 16 面板顺序：automations → artifacts → browser → sett
   assert.equal(PANEL_MAP_ORDER[12], 'automations');
   assert.equal(PANEL_MAP_ORDER[13], 'artifacts');
   assert.equal(PANEL_MAP_ORDER[14], 'browser');
-  assert.equal(PANEL_MAP_ORDER[15], 'settings');
+  assert.equal(PANEL_MAP_ORDER[15], 'extensions');
+  assert.equal(PANEL_MAP_ORDER[16], 'settings');
 
   for (let i = 0; i < 9; i += 1) {
     assert.equal(formatPanelShortcut(first9[i], true), `⌘${i + 1}`);
     assert.equal(formatPanelShortcut(first9[i], false), `Ctrl+${i + 1}`);
   }
-  assert.equal(formatPanelShortcut('settings', true), '⌘0');
+  assert.equal(formatPanelShortcut('settings', true), '⌘,');
   assert.equal(formatPanelShortcut('automations', true), '');
   assert.equal(isProjectScopedPanel('automations'), false);
   assert.equal(canExpandPanelToMain('automations'), false);
@@ -150,6 +151,8 @@ await check('1. 16 面板顺序：automations → artifacts → browser → sett
   assert.ok(m, 'App.jsx 中必须存在 PANEL_MAP');
   const appKeys = [...m[1].matchAll(/^\s{2}([a-z]+):\s*\{/gm)].map((x) => x[1]);
   assert.deepEqual(appKeys, [...PANEL_MAP_ORDER], 'App.jsx PANEL_MAP 键序必须与 PANEL_MAP_ORDER 完全一致');
+  assert.ok(!/SETTINGS_CENTER_PANEL_ROUTES\s*=\s*Object\.freeze\(\{[\s\S]*?\bautomations\s*:/.test(appSrc),
+    'r352 M4: automations 已解除进设置中心拦截，必须在右侧并排画布打开');
 });
 
 // 2. 零 emoji、零原生弹窗与关键源码契约
@@ -235,7 +238,7 @@ if (!bundle) {
       quickPanels,
       automationsPanel,
       renderExpandedQuickPanels,
-      renderCollapsedRail,
+      renderCollapsedControls,
       renderAutomationsPanel,
     } = bundle;
 
@@ -446,7 +449,7 @@ if (!bundle) {
     });
 
     // 5. badgeCount 99+ 格式化与 SidebarQuickPanels 真实渲染
-    await check('5. SidebarQuickPanels：formatBadgeCount 99+ 格式化与展开宫格 / 44px 收起轨真实渲染', () => {
+    await check('5. SidebarQuickPanels：formatBadgeCount 99+ 格式化与展开区默认含 automations / 收起态顶栏菜单渲染', () => {
       const { formatBadgeCount } = quickPanels;
       assert.equal(formatBadgeCount(0), '');
       assert.equal(formatBadgeCount(-5), '');
@@ -457,9 +460,9 @@ if (!bundle) {
       assert.equal(formatBadgeCount(105), '99+');
 
       const noop = () => {};
-      // 未固定时：默认 4 格不含 automations，「更多」有红点但无 panel-badge-automations
+      // 手动取消固定 automations 时：常驻区无 quick-panel-automations，「更多」有红点
       const htmlUnpinned = renderExpandedQuickPanels({
-        pinned: [...DEFAULT_PINNED_PANELS],
+        pinned: ['files', 'browser'],
         onPin: noop,
         onUnpin: noop,
         rightPanel: null,
@@ -468,13 +471,13 @@ if (!bundle) {
           automations: { kind: 'attention', badgeCount: 105, title: '105 条未读' },
         },
       });
-      assert.ok(!htmlUnpinned.includes('quick-panel-automations'), '默认 4 格不应包含 automations');
-      assert.ok(!htmlUnpinned.includes('panel-badge-automations'), '未固定折叠浮层态，「更多」按钮只显红点不放 panel-badge-automations');
+      assert.ok(!htmlUnpinned.includes('quick-panel-automations'), '取消固定后常驻区不应包含 automations');
+      assert.ok(!htmlUnpinned.includes('panel-badge-automations'), '未固定折叠态，「更多」按钮只显红点不放 panel-badge-automations');
       assert.ok(htmlUnpinned.includes('bg-red-500'), '未固定有未读时「更多」按钮应有红点');
 
-      // 固定后：快捷宫格出现 quick-panel-automations 与 99+ 胶囊
+      // 默认 3 项已包含 automations：直接呈现 quick-panel-automations 与 99+ 胶囊
       const htmlPinned = renderExpandedQuickPanels({
-        pinned: [...DEFAULT_PINNED_PANELS, 'automations'],
+        pinned: [...DEFAULT_PINNED_PANELS],
         onPin: noop,
         onUnpin: noop,
         rightPanel: null,
@@ -487,23 +490,21 @@ if (!bundle) {
       assert.ok(htmlPinned.includes('data-testid="panel-badge-automations"'));
       assert.ok(htmlPinned.includes('>99+<'));
 
-      // 44px 收起轨：包含 rail-panel-automations、99+ 胶囊与 overflow-x-hidden
-      const htmlRail = renderCollapsedRail({
-        pinned: [...DEFAULT_PINNED_PANELS, 'automations'],
+      // 收起态顶栏回退入口组包含 section-sidebar-collapsed 与展开画布入口按钮
+      const htmlCollapsed = renderCollapsedControls({
+        pinned: [...DEFAULT_PINNED_PANELS],
         rightPanel: null,
         onTogglePanel: noop,
         panelStatusMap: {
           automations: { kind: 'attention', badgeCount: 105, title: '105 条未读' },
         },
       });
-      assert.ok(htmlRail.includes('data-testid="rail-panel-automations"'));
-      assert.ok(htmlRail.includes('data-testid="panel-badge-automations"'));
-      assert.ok(htmlRail.includes('>99+<'));
-      assert.ok(htmlRail.includes('overflow-x-hidden'), '44px 收起轨滚动区应禁止横向溢出');
+      assert.ok(htmlCollapsed.includes('data-tour="section-sidebar-collapsed"'));
+      assert.ok(htmlCollapsed.includes('data-testid="collapsed-tools-btn"'));
 
       // 未读清零、仅运行中时：无数字角标，切回绿点
       const htmlRunning = renderExpandedQuickPanels({
-        pinned: [...DEFAULT_PINNED_PANELS, 'automations'],
+        pinned: [...DEFAULT_PINNED_PANELS],
         onPin: noop,
         onUnpin: noop,
         rightPanel: null,

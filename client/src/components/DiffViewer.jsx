@@ -314,7 +314,7 @@ export function DiffViewer({ diff, maxHeight = 'max-h-72', annotations = null, o
                 </span>
                 <span
                   data-testid="code-line-number"
-                  className="min-w-[3ch] text-right font-mono text-[0.72rem] text-ink-faint tabular-nums shrink-0"
+                  className="min-w-[3ch] text-right font-mono text-[0.75rem] text-ink-faint tabular-nums shrink-0"
                 >
                   {displayLineNum ?? ''}
                 </span>

@@ -53,9 +53,9 @@ export function MarkdownInlineCommentCard({ blockLabel, snippet, onSubmit, onCan
       onClick={(e) => e.stopPropagation()}
       className="mt-2 mb-1 rounded-xl border border-canvas-deep bg-canvas shadow-md p-2.5 space-y-2 text-ink font-body not-italic font-normal"
     >
-      <div className="flex items-center justify-between gap-2 text-[0.72rem] text-ink-muted">
+      <div className="flex items-center justify-between gap-2 text-[0.75rem] text-ink-muted">
         <span className="inline-flex items-center gap-1.5 min-w-0">
-          <span className="px-1.5 py-0.5 rounded bg-accent/12 text-accent font-mono text-[0.68rem] shrink-0">
+          <span className="px-1.5 py-0.5 rounded bg-accent/12 text-accent font-mono text-[0.75rem] shrink-0">
             {blockLabel || '文档块'}
           </span>
           {snippet && (
@@ -101,7 +101,7 @@ export function MarkdownInlineCommentCard({ blockLabel, snippet, onSubmit, onCan
         <button
           type="button"
           onClick={onCancel}
-          className="px-2.5 py-1 rounded-lg text-[0.73rem] text-ink-muted hover:text-ink cg-hover"
+          className="px-2.5 py-1 rounded-lg text-[0.75rem] text-ink-muted hover:text-ink cg-hover"
         >
           取消
         </button>
@@ -110,7 +110,7 @@ export function MarkdownInlineCommentCard({ blockLabel, snippet, onSubmit, onCan
           data-testid="inline-comment-submit-btn"
           onClick={submitBlockComment}
           disabled={!draft.trim()}
-          className="px-3 py-1 rounded-lg text-[0.73rem] font-medium bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 transition-colors"
+          className="px-3 py-1 rounded-lg text-[0.75rem] font-medium bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 transition-colors"
         >
           添加评论
         </button>

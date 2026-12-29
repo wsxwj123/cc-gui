@@ -204,7 +204,7 @@ function ChangeItem({
           </span>
         )}
         {change.subagent && (
-          <span className="text-[0.6875rem] px-1 py-px rounded bg-canvas-deep text-ink-faint shrink-0" title={`来自子代理 ${change.subagent}`}>子代理</span>
+          <span className="text-[0.75rem] px-1 py-px rounded bg-canvas-deep text-ink-faint shrink-0" title={`来自子代理 ${change.subagent}`}>子代理</span>
         )}
         {change.diff && (
           <span className="flex items-center gap-1 text-[0.75rem] font-mono shrink-0">
@@ -777,7 +777,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
             <span className="text-[0.75rem] text-ink-muted font-body truncate" title={group.turnPrompt}>
               {group.turnPrompt || '(无对应用户消息)'}
             </span>
-            <span className="text-[0.6875rem] text-ink-faint font-mono shrink-0 ml-auto">{formatTime(group.turnTs)}</span>
+            <span className="text-[0.75rem] text-ink-faint font-mono shrink-0 ml-auto">{formatTime(group.turnTs)}</span>
           </div>
           {group.items.map((change, i) => {
             const cKey = reviewKey(change);
@@ -814,7 +814,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
             style={{ width: 'var(--cgui-dim-sub-changes-w, 180px)' }}
             className="shrink-0 min-w-0 overflow-y-auto pr-2 space-y-1 border-r border-canvas-deep/50"
           >
-            <div className="px-1.5 py-1 text-[0.6875rem] font-medium text-ink-faint font-body">
+            <div className="px-1.5 py-1 text-[0.75rem] font-medium text-ink-faint font-body">
               变更文件（{changes.length}）
             </div>
             {changes.map((c, idx) => {

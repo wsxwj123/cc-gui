@@ -24,7 +24,7 @@ export function SubagentCostTag({ entry, showMissing = false, title = '' }) {
         title={title || '该子代理的费用（不含在主回合金额里）'}>
         <span className="font-mono text-accent/80">{formatCost(displayUsd(entry.usd, entry.currency))}</span>
         {entry.failed > 0 && (
-          <span className="text-[0.6875rem] text-ink-faint font-body" title={entry.reason || MISSING_TITLE}>
+          <span className="text-[0.75rem] text-ink-faint font-body" title={entry.reason || MISSING_TITLE}>
             另有 {entry.failed} 个未能计价
           </span>
         )}
@@ -33,7 +33,7 @@ export function SubagentCostTag({ entry, showMissing = false, title = '' }) {
   }
   if (!showMissing) return null;
   return (
-    <span className="shrink-0 text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-muted rounded font-body"
+    <span className="shrink-0 text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-muted rounded font-body"
       title={entry?.reason || MISSING_TITLE}>
       未能计价
     </span>

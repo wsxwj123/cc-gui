@@ -19,6 +19,8 @@ import {
   resolveWorkspaceFileLink,
 } from '../utils/chatLinks.js';
 import { getLockedPanelScope } from './PanelScopeContext.jsx';
+import { formatFileLinkHoverTitle } from '../utils/chatFileRefs.js';
+import { normalizeWorkspaceRelPath } from '../utils/turnChangedFiles.js';
 
 const DEFAULT_CHAT_WORKSPACE = Object.freeze({
   workspaceRoot: '',
@@ -26,6 +28,8 @@ const DEFAULT_CHAT_WORKSPACE = Object.freeze({
 });
 
 export const ChatWorkspaceContext = createContext(DEFAULT_CHAT_WORKSPACE);
+export const TurnFileRefsContext = createContext(null);
+export const InsideLinkContext = createContext(false);
 
 export function useChatWorkspace() {
   return useContext(ChatWorkspaceContext);
@@ -197,7 +201,23 @@ export function FileLinkBadge({ spec }) {
         data-file-badge={spec.badge}
         data-file-tone={spec.tone}
         className="cgui-file-link-badge"
-      />
+      >
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.5}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className="cgui-file-link-svg"
+        >
+          <path d="M4 2.5h5.2L12.5 5.8V13.5H4V2.5Z" />
+          <path d="M9 2.5v3.5h3.5" />
+          <path d="M6.4 8.4 5.2 9.6l1.2 1.2" />
+          <path d="M9.6 8.4 10.8 9.6l-1.2 1.2" />
+        </svg>
+      </span>
     );
   }
   return <FileLinkSvgIcon icon={spec.icon} tone={spec.tone} />;
@@ -210,63 +230,69 @@ export function FileLinkBadge({ spec }) {
  * - 网页链接按「每次询问 / 默认内置 / 默认外部」三态路由；
  * - 危险协议严格剥离 href 与事件呈惰性文本。
  */
-export function MarkdownLink({ href, basePath = '', children }) {
+export function MarkdownLink({ href, basePath = '', className = '', titleOverride = '', isCodeFileRef = false, children }) {
   const ctx = useChatWorkspace();
   const classified = classifyMarkdownHref(href);
 
   // 1. 页内锚点：保持原生 <a href="#...">
   if (classified.kind === 'hash') {
     return (
-      <a
-        href={classified.hash}
-        className="text-accent hover:text-accent-hover underline underline-offset-2 decoration-accent-muted hover:decoration-accent transition-colors"
-      >
-        {children}
-      </a>
+      <InsideLinkContext.Provider value={true}>
+        <a
+          href={classified.hash}
+          className="text-accent hover:text-accent-hover underline underline-offset-2 decoration-accent-muted hover:decoration-accent transition-colors"
+        >
+          {children}
+        </a>
+      </InsideLinkContext.Provider>
     );
   }
 
   // 2. 邮件链接：维持既有直接外呼行为
   if (classified.kind === 'mailto') {
     return (
-      <a
-        href={classified.url}
-        target="_blank"
-        rel="noopener noreferrer"
-        onClick={(e) => {
-          e.preventDefault();
-          openExternalUrl(classified.url);
-        }}
-        className="text-accent hover:text-accent-hover underline underline-offset-2 decoration-accent-muted hover:decoration-accent transition-colors"
-      >
-        {children}
-      </a>
+      <InsideLinkContext.Provider value={true}>
+        <a
+          href={classified.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => {
+            e.preventDefault();
+            openExternalUrl(classified.url);
+          }}
+          className="text-accent hover:text-accent-hover underline underline-offset-2 decoration-accent-muted hover:decoration-accent transition-colors"
+        >
+          {children}
+        </a>
+      </InsideLinkContext.Provider>
     );
   }
 
   // 3. 网页链接（http/https）：点击时同步读取三态偏好
   if (classified.kind === 'web') {
     return (
-      <a
-        href={classified.url}
-        target="_blank"
-        rel="noopener noreferrer"
-        data-link-kind="web"
-        onClick={(e) => {
-          e.preventDefault();
-          const mode = getChatWebLinkMode();
-          if (mode === 'builtin') {
-            dispatchOpenInBrowser(classified.url, { focus: true, source: 'chat-link' });
-          } else if (mode === 'external') {
-            openExternalUrl(classified.url);
-          } else {
-            openChatLinkPopover({ url: classified.url, anchorEl: e.currentTarget });
-          }
-        }}
-        className="text-accent hover:text-accent-hover underline underline-offset-2 decoration-accent-muted hover:decoration-accent transition-colors"
-      >
-        {children}
-      </a>
+      <InsideLinkContext.Provider value={true}>
+        <a
+          href={classified.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          data-link-kind="web"
+          onClick={(e) => {
+            e.preventDefault();
+            const mode = getChatWebLinkMode();
+            if (mode === 'builtin') {
+              dispatchOpenInBrowser(classified.url, { focus: true, source: 'chat-link' });
+            } else if (mode === 'external') {
+              openExternalUrl(classified.url);
+            } else {
+              openChatLinkPopover({ url: classified.url, anchorEl: e.currentTarget });
+            }
+          }}
+          className="text-accent hover:text-accent-hover underline underline-offset-2 decoration-accent-muted hover:decoration-accent transition-colors"
+        >
+          {children}
+        </a>
+      </InsideLinkContext.Provider>
     );
   }
 
@@ -376,24 +402,36 @@ export function MarkdownLink({ href, basePath = '', children }) {
       window.dispatchEvent(new CustomEvent('cgui:files-select', { detail }));
     };
 
+    const displayRel = ctx?.workspaceRoot
+      ? normalizeWorkspaceRelPath(classified.filePath, ctx.workspaceRoot)
+      : classified.filePath;
+    const hoverTitle = titleOverride || formatFileLinkHoverTitle(
+      displayRel || classified.filePath,
+      classified.hasLineFragment ? classified.startLine : null,
+      classified.hasLineFragment ? classified.endLine : null,
+    );
+
     return (
-      <a
-        href={classified.rawHref}
-        data-link-kind="local-file"
-        data-file-category={iconSpec.category}
-        onClick={(e) => { void handleLocalClick(e); }}
-        onAuxClick={(e) => {
-          if (e.button === 1) {
-            e.preventDefault();
-            void handleLocalClick(e);
-          }
-        }}
-        title={classified.filePath}
-        className="cgui-local-file-link"
-      >
-        <FileLinkBadge spec={iconSpec} />
-        {children}
-      </a>
+      <InsideLinkContext.Provider value={true}>
+        <a
+          href={classified.rawHref}
+          data-link-kind="local-file"
+          data-file-category={iconSpec.category}
+          data-code-file-ref={isCodeFileRef ? '1' : undefined}
+          onClick={(e) => { void handleLocalClick(e); }}
+          onAuxClick={(e) => {
+            if (e.button === 1) {
+              e.preventDefault();
+              void handleLocalClick(e);
+            }
+          }}
+          title={hoverTitle}
+          className={className ? `cgui-local-file-link ${className}` : 'cgui-local-file-link'}
+        >
+          <FileLinkBadge spec={iconSpec} />
+          {children}
+        </a>
+      </InsideLinkContext.Provider>
     );
   }
 
@@ -578,7 +616,7 @@ export function ChatLinkPopoverHost() {
           className="fixed z-[9999] w-[216px] rounded-lg border border-canvas-deep bg-canvas shadow-popover p-1.5 space-y-1 font-body"
           onMouseDown={(e) => e.stopPropagation()}
         >
-          <div className="px-2 py-0.5 text-[0.6875rem] font-mono text-ink-faint truncate" title={popover.url}>
+          <div className="px-2 py-0.5 text-[0.75rem] font-mono text-ink-faint truncate" title={popover.url}>
             {popover.url}
           </div>
           <button

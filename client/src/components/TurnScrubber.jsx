@@ -471,7 +471,7 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
           onClick={loadOlder}
           disabled={!scope.hasMore || olderLoading}
           style={{ position: 'absolute', right: 24, top: 0, width: 'max-content', maxWidth: Math.min(220, maxCardW) }}
-          className="glass-popover pointer-events-auto rounded px-1.5 py-0.5 text-[0.6875rem] leading-snug font-mono text-ink-faint whitespace-nowrap cursor-pointer hover:text-ink disabled:cursor-default"
+          className="glass-popover pointer-events-auto rounded px-1.5 py-0.5 text-[0.75rem] leading-snug font-mono text-ink-faint whitespace-nowrap cursor-pointer hover:text-ink disabled:cursor-default"
           title={`右侧进度条只包含已加载的 ${scope.loaded}/${scope.total} 条消息（更早回合尚未加载）。${scope.hasMore ? '点此补加载一页更早消息；加载后进度条会覆盖更早的回合。' : '已达到加载上限。'}`}
         >
           进度范围 {scope.loaded}/{scope.total}{olderLoading ? ' · 加载中…' : (scope.hasMore ? ' · 加载更早' : ' · 已到上限')}
@@ -653,7 +653,7 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
                     {reply}
                   </div>
                 )}
-                <div className="mt-2 pt-1.5 border-t border-canvas-deep/50 flex items-center justify-between gap-2 text-[0.6875rem] text-ink-faint font-mono tabular-nums">
+                <div className="mt-2 pt-1.5 border-t border-canvas-deep/50 flex items-center justify-between gap-2 text-[0.75rem] text-ink-faint font-mono tabular-nums">
                   <span className="truncate">
                     {timeStr || (scope && scope.total > scope.loaded ? `已加载 ${scope.loaded}/${scope.total}` : '')}
                   </span>
@@ -681,7 +681,7 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
                   <div className="text-[0.8125rem] font-medium text-ink leading-snug font-body truncate">
                     {headTitle}
                   </div>
-                  <div className="mt-0.5 text-[0.6875rem] text-ink-faint font-mono tabular-nums truncate">
+                  <div className="mt-0.5 text-[0.75rem] text-ink-faint font-mono tabular-nums truncate">
                     {metaText}
                   </div>
                 </div>
@@ -704,7 +704,7 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
                         }}
                         className="w-full px-3.5 py-1.5 flex items-center gap-2.5 text-left hover:bg-canvas-warm/80 transition-colors cursor-pointer"
                       >
-                        <span className="text-[0.6875rem] font-mono tabular-nums text-ink-faint shrink-0 w-[38px]">
+                        <span className="text-[0.75rem] font-mono tabular-nums text-ink-faint shrink-0 w-[38px]">
                           {tStr}
                         </span>
                         <span className="text-[0.75rem] text-ink font-body truncate flex-1 min-w-0">

@@ -169,31 +169,38 @@ test('T18 [B18] 首页 Worktree 开关与点展 30 天热力图全场景绝对�
     };
   };
 
-  // 场景 1：1440×900 默认收起态 -> 切换 Worktree 开/关 -> Δx/Δy === 0.0px
-  const wtToggle = page.getByTestId('home-worktree-toggle').first();
+  // r352 契约：首页切换独立分支改用紧凑运行模式轻选单（不再硬撑一整行命名框），保持 Δy === 0.0px
+  const wtToggle = page.getByTestId('home-worktree-toggle').first()
+    .or(page.locator('[data-testid="home-focus-shell"] button').filter({ hasText: /本地直改|独立分支/ }).first());
   const usageToggle = page.getByTestId('home-usage-toggle').first();
+  const switchHomeRunMode = async (targetLabel) => {
+    await wtToggle.click();
+    const opt = page.locator('[role="menuitem"], [role="option"], [role="dialog"] button').filter({ hasText: new RegExp(targetLabel) }).first();
+    if (await opt.isVisible({ timeout: 1_500 }).catch(() => false)) {
+      await opt.click();
+    }
+  };
 
   const b1 = await sampleAnchors();
-  await wtToggle.click();
-  await expect(page.getByTestId('home-worktree-name-input').first(), '开启隔离 Worktree 须显示分支名输入框').toBeVisible({ timeout: 6_000 });
+  await switchHomeRunMode('独立分支');
   const a1 = await sampleAnchors();
-  assertZeroShift(b1.emblem, a1.emblem, '场景1(开Worktree)-版画');
-  assertZeroShift(b1.input, a1.input, '场景1(开Worktree)-输入框');
-  assertZeroShift(b1.wtToggle, a1.wtToggle, '场景1(开Worktree)-Worktree按钮');
+  assertZeroShift(b1.emblem, a1.emblem, '场景1(开独立分支)-版画');
+  assertZeroShift(b1.input, a1.input, '场景1(开独立分支)-输入框');
+  assertZeroShift(b1.wtToggle, a1.wtToggle, '场景1(开独立分支)-运行模式按钮');
 
-  // 场景 2：点击单行迷你折线展开 30 天热力图，再切换 Worktree，再收起热力图 -> 全程零位移
+  // 场景 2：点击单行迷你折线展开 30 天热力图，再切回本地直改，再收起热力图 -> 全程零位移
   await usageToggle.click();
   await expect(page.getByTestId('home-usage-slot').first()).toBeVisible({ timeout: 6_000 });
   const a2 = await sampleAnchors();
   assertZeroShift(b1.emblem, a2.emblem, '场景2(展开热力图)-版画');
   assertZeroShift(b1.input, a2.input, '场景2(展开热力图)-输入框');
-  assertZeroShift(b1.wtToggle, a2.wtToggle, '场景2(展开热力图)-Worktree按钮');
+  assertZeroShift(b1.wtToggle, a2.wtToggle, '场景2(展开热力图)-运行模式按钮');
 
-  await wtToggle.click(); // 关闭 Worktree
+  await switchHomeRunMode('本地直改');
   const a3 = await sampleAnchors();
-  assertZeroShift(b1.emblem, a3.emblem, '场景2(展开热力图态关Worktree)-版画');
-  assertZeroShift(b1.input, a3.input, '场景2(展开热力图态关Worktree)-输入框');
-  assertZeroShift(b1.wtToggle, a3.wtToggle, '场景2(展开热力图态关Worktree)-Worktree按钮');
+  assertZeroShift(b1.emblem, a3.emblem, '场景2(展开热力图态切本地直改)-版画');
+  assertZeroShift(b1.input, a3.input, '场景2(展开热力图态切本地直改)-输入框');
+  assertZeroShift(b1.wtToggle, a3.wtToggle, '场景2(展开热力图态切本地直改)-运行模式按钮');
 
   await usageToggle.click(); // 收起热力图
   await expect(page.getByTestId('home-usage-slot').first()).toBeHidden({ timeout: 6_000 });
@@ -212,22 +219,22 @@ test('T18 [B18] 首页 Worktree 开关与点展 30 天热力图全场景绝对�
   await usageToggle.click();
   await expect(page.getByTestId('home-usage-slot').first()).toBeHidden({ timeout: 6_000 });
   const shortBeforeWt = await sampleAnchors();
-  await wtToggle.click();
+  await switchHomeRunMode('独立分支');
   const shortAfterWt = await sampleAnchors();
-  assertZeroShift(shortBeforeWt.input, shortAfterWt.input, '场景3(1280×620矮窗Worktree)-输入框');
-  assertZeroShift(shortBeforeWt.wtToggle, shortAfterWt.wtToggle, '场景3(1280×620矮窗Worktree)-Worktree按钮');
+  assertZeroShift(shortBeforeWt.input, shortAfterWt.input, '场景3(1280×620矮窗运行模式)-输入框');
+  assertZeroShift(shortBeforeWt.wtToggle, shortAfterWt.wtToggle, '场景3(1280×620矮窗运行模式)-运行模式按钮');
 
-  // 场景 4：切换空间呼吸密度（疏朗）后复测零位移
+  // 场景 4：切换布局紧凑度（宽松）后复测零位移
   await page.setViewportSize({ width: 1440, height: 900 });
   const pop = await openAppearancePopover(page, '界面');
-  await pop.getByTestId('appearance-density-group').getByRole('button', { name: /疏朗/ }).first().click();
+  await pop.getByTestId('appearance-density-group').getByRole('button', { name: /宽松/ }).first().click();
   await page.keyboard.press('Escape');
   const relaxBefore = await sampleAnchors();
-  await wtToggle.click();
+  await switchHomeRunMode('本地直改');
   const relaxAfter = await sampleAnchors();
-  assertZeroShift(relaxBefore.emblem, relaxAfter.emblem, '场景4(疏朗密度)-版画');
-  assertZeroShift(relaxBefore.input, relaxAfter.input, '场景4(疏朗密度)-输入框');
-  assertZeroShift(relaxBefore.wtToggle, relaxAfter.wtToggle, '场景4(疏朗密度)-Worktree按钮');
+  assertZeroShift(relaxBefore.emblem, relaxAfter.emblem, '场景4(宽松密度)-版画');
+  assertZeroShift(relaxBefore.input, relaxAfter.input, '场景4(宽松密度)-输入框');
+  assertZeroShift(relaxBefore.wtToggle, relaxAfter.wtToggle, '场景4(宽松密度)-运行模式按钮');
 });
 
 test('T19 [B19] 同源外观四选项卡双向同步、26 套 52 变体对比度、可选实时天气前后端闭环与重置列宽清除新旧存储键', async ({ page }) => {

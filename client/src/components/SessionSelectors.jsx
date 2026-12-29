@@ -45,7 +45,7 @@ export function ProviderSourceBadge({ p }) {
   const merged = (p.dupOf || []).some((d) => d.source === 'ccswitch' || d.source === 'openai');
   return (
     <span
-      className="text-[0.6875rem] px-1 py-px bg-canvas-warm border border-canvas-deep text-ink-faint rounded font-body shrink-0"
+      className="text-[0.75rem] px-1 py-px bg-canvas-warm border border-canvas-deep text-ink-faint rounded font-body shrink-0"
       title={merged ? '同名的 cc-switch 导入项已合并进此条(以可编辑的自定义项为准)' : undefined}>
       {SOURCE_BADGE[p.source] || p.source}{merged ? '·含导入' : ''}
     </span>
@@ -361,9 +361,9 @@ export function RemoteControlButton({ session, stacked }) {
         : 'text-ink-muted hover:text-ink cg-hover'}`}
     >
       {busy
-        ? <Loader2 size={stacked ? 15 : 13} className="shrink-0 animate-spin" />
-        : <Smartphone size={stacked ? 15 : 13} className="shrink-0" />}
-      <span className={`ctrl-label cgui-stable-btn border-0 ${stacked ? 'text-[0.6875rem] leading-none font-body' : 'whitespace-nowrap'}`}>
+        ? <Loader2 size={stacked ? 16 : 16} className="shrink-0 animate-spin" />
+        : <Smartphone size={stacked ? 16 : 16} className="shrink-0" />}
+      <span className={`ctrl-label cgui-stable-btn border-0 ${stacked ? 'text-[length:var(--fs-meta)] leading-none font-body' : 'whitespace-nowrap'}`}>
         {REMOTE_STABLE_LABELS.map((slot) => (
           <span key={slot} className="cgui-stable-slot" aria-hidden="true">
             <span className="cgui-stable-ghost-text" data-label={slot} />
@@ -511,8 +511,8 @@ export function ProviderSwitchList({ onSwitched }) {
             {/* r78:每行的 provider 头像(用户设的 emoji / 内置图标 / 上传图;未设按名字回落)。 */}
             <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={15} />
             <span className={`flex-1 text-xs font-body truncate ${isCur(p) ? 'text-accent font-medium' : 'text-ink'}`}>{p.name}</span>
-            {p.models?.length > 0 && <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.models.length} 模型</span>}
-            {p.type && p.source === 'custom' && <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>}
+            {p.models?.length > 0 && <span className="text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.models.length} 模型</span>}
+            {p.type && p.source === 'custom' && <span className="text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>}
             <ProviderSourceBadge p={p} />
             {isCur(p) && <Check size={12} className="text-accent shrink-0" />}
           </button>
@@ -811,9 +811,9 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
       <button onClick={() => setOpen(!open)}
         className="flex items-center gap-1 md:h-7 max-md:min-h-7 max-md:py-1 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors"
         title={`Provider: ${label} — 点击切换;增删改/测试在弹层底部「管理 Provider」`}>
-        <Server size={12} className="text-ink-muted shrink-0" />
-        {!hideLabel && <span className="ctrl-label text-[0.75rem] font-body text-ink-muted whitespace-nowrap max-w-[96px] truncate">{label}</span>}
-        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
+        <Server size={16} className="text-ink-muted shrink-0" />
+        {!hideLabel && <span className="ctrl-label text-[length:var(--fs-ui)] font-body text-ink-muted whitespace-nowrap max-w-[96px] truncate">{label}</span>}
+        <ChevronDown size={14} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {/* r16-2:低额度红点(按钮的兄弟节点,不嵌套在 button 里) */}
       {quotaLow && <QuotaLowDot className="absolute -top-0.5 -right-0.5" />}
@@ -1143,7 +1143,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
               {composerLabel}
             </span>
             {has1m && (
-              <span className="ctrl-label cgui-model-label text-[0.6875rem] font-mono text-accent shrink-0">1M</span>
+              <span className="ctrl-label cgui-model-label text-[0.75rem] font-mono text-accent shrink-0">1M</span>
             )}
             {!locked && (
               <span className="ctrl-label cgui-effort-label text-[0.75rem] font-body text-ink-muted whitespace-nowrap shrink-0">
@@ -1155,7 +1155,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
           <span className="ctrl-label inline-flex items-center gap-1 max-w-[120px] overflow-hidden">
             <ModelBadge model={currentModel} compact={compact} />
             {provider && provider !== 'Anthropic' && !compact && (
-              <span className="text-[0.6875rem] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">{provider}</span>
+              <span className="text-[0.75rem] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono">{provider}</span>
             )}
           </span>
         )}
@@ -1202,7 +1202,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
               <span className="text-[0.8125rem] font-medium text-ink font-body shrink-0">模型</span>
               <span className="flex-1 min-w-0 flex items-center justify-end gap-1">
                 <span className="text-[0.8125rem] text-ink-muted font-body truncate">{shortModelLabel}</span>
-                {has1m && <span className="text-[0.6875rem] font-mono text-accent shrink-0">1M</span>}
+                {has1m && <span className="text-[0.75rem] font-mono text-accent shrink-0">1M</span>}
               </span>
               <ChevronRight size={13} className="text-ink-faint shrink-0" />
             </button>
@@ -1258,7 +1258,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                 data-testid="model-1m-toggle"
                 onClick={toggle1m}
                 title={native1m ? '该模型原生支持 1M 上下文' : '追加或移除 [1m] 上下文后缀'}
-                className={`px-1.5 py-0.5 rounded text-[0.6875rem] font-mono shrink-0 transition-colors border ${
+                className={`px-1.5 py-0.5 rounded text-[0.75rem] font-mono shrink-0 transition-colors border ${
                   has1m
                     ? 'bg-accent text-on-accent border-accent'
                     : 'bg-canvas-warm text-ink-muted border-canvas-deep hover:text-ink'
@@ -1280,7 +1280,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
             {/* 紧凑搜索框 + 独立紧凑自定义模型 ID 行 */}
             <div className="shrink-0 px-2.5 py-2 border-b border-canvas-deep/70 bg-canvas space-y-1.5">
               {currentForeign && (
-                <div className="text-[0.6875rem] text-warning font-body leading-snug">
+                <div className="text-[0.75rem] text-warning font-body leading-snug">
                   当前模型 <code className="font-mono">{currentModel}</code> 不属于当前 Provider，请改选或切换 Provider。
                 </div>
               )}
@@ -1310,7 +1310,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                   应用
                 </button>
               </div>
-              {fetchNote && <div className="text-[0.6875rem] text-ink-faint font-body">{fetchNote}</div>}
+              {fetchNote && <div className="text-[0.75rem] text-ink-faint font-body">{fetchNote}</div>}
             </div>
 
             {/* 简洁分组列表 */}
@@ -1333,17 +1333,17 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                       <div className="text-[0.75rem] font-body flex items-center gap-1.5 truncate">
                         <span className="truncate">{m.name}</span>
                         {isAlias && (
-                          <span className="text-[0.625rem] px-1 py-px bg-warning/15 text-warning rounded font-mono shrink-0">alias</span>
+                          <span className="text-[0.75rem] px-1 py-px bg-warning/15 text-warning rounded font-mono shrink-0">alias</span>
                         )}
                         {m.context1m && (
-                          <span className="text-[0.625rem] px-1 py-px bg-accent/15 text-accent rounded font-mono shrink-0">1M</span>
+                          <span className="text-[0.75rem] px-1 py-px bg-accent/15 text-accent rounded font-mono shrink-0">1M</span>
                         )}
                         {foreign && (
-                          <span className="text-[0.625rem] px-1 py-px bg-warning/15 text-warning rounded font-mono shrink-0">异常</span>
+                          <span className="text-[0.75rem] px-1 py-px bg-warning/15 text-warning rounded font-mono shrink-0">异常</span>
                         )}
                       </div>
                       {!isAlias && m.id !== m.name && (
-                        <div className="text-[0.6875rem] text-ink-faint font-mono truncate">{m.id}</div>
+                        <div className="text-[0.75rem] text-ink-faint font-mono truncate">{m.id}</div>
                       )}
                     </div>
                     {isSelected && <Check size={12} className="text-[var(--cgui-brand)] shrink-0" />}
@@ -1363,7 +1363,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                     <button type="button" onClick={() => selectModel(m.id)} className="flex-1 min-w-0 text-left">
                       <div className="text-[0.75rem] font-body flex items-center gap-1.5 truncate">
                         <span className="truncate">{m.name}</span>
-                        <span className="text-[0.625rem] px-1 py-px bg-accent-subtle text-accent rounded font-mono shrink-0">自定义</span>
+                        <span className="text-[0.75rem] px-1 py-px bg-accent-subtle text-accent rounded font-mono shrink-0">自定义</span>
                       </div>
                     </button>
                     {isSelected && <Check size={12} className="text-[var(--cgui-brand)] shrink-0" />}
@@ -1451,7 +1451,7 @@ export function ModelSelector({ compact = false, permKey = null, effortPermKey =
                     >
                       <div className="min-w-0">
                         <div className="text-[0.8125rem] font-body">{e.label}</div>
-                        <div className="text-[0.6875rem] text-ink-faint font-body leading-snug truncate">{desc}</div>
+                        <div className="text-[0.75rem] text-ink-faint font-body leading-snug truncate">{desc}</div>
                       </div>
                       {checked && <Check size={13} className="text-[var(--cgui-brand)] shrink-0" />}
                     </button>

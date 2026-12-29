@@ -786,7 +786,7 @@ function CliUpdateCard({
                 }`}
               >
                 <span className="block text-[0.75rem] font-body text-ink">{label}</span>
-                <span className={`block text-[0.6875rem] font-body mt-0.5 ${isActive ? 'text-accent' : it ? 'text-ink-muted' : 'text-ink-faint'}`}>
+                <span className={`block text-[0.75rem] font-body mt-0.5 ${isActive ? 'text-accent' : it ? 'text-ink-muted' : 'text-ink-faint'}`}>
                   {isActive ? `当前使用${it.version ? ` · v${it.version}` : ''}`
                     : it ? `已安装${it.version ? ` v${it.version}` : ''} · 点击切换`
                     : '未安装 · 点击安装'}
@@ -806,9 +806,9 @@ function CliUpdateCard({
               <div className="min-w-0 flex-1">
                 <div className="text-[0.75rem] font-body text-ink flex items-center gap-1.5 flex-wrap">
                   <span>应用托管版</span>
-                  <span className="text-[0.6875rem] px-1 rounded border border-accent/40 text-accent">托管</span>
+                  <span className="text-[0.75rem] px-1 rounded border border-accent/40 text-accent">托管</span>
                   {managedItem.version && <span className="font-mono text-[0.75rem] text-ink-muted">v{managedItem.version}</span>}
-                  {managedItem.active && <span className="text-[0.6875rem] px-1 rounded cg-tone-ok border">当前使用</span>}
+                  {managedItem.active && <span className="text-[0.75rem] px-1 rounded cg-tone-ok border">当前使用</span>}
                 </div>
                 <div className="text-[0.75rem] font-mono text-ink-faint truncate mt-0.5" title={managedItem.path}>
                   {managedItem.path}
@@ -871,9 +871,9 @@ function CliUpdateCard({
                   <span className="min-w-0 flex-1">
                     <span className="text-[0.75rem] font-body text-ink">
                       {label}{it.version ? ` · v${it.version}` : ''}{it.active ? ' · 当前' : ''}
-                      {isManaged && <span className="ml-1 text-[0.6875rem] text-accent border border-accent/40 rounded px-1">应用托管</span>}
-                      {it.shim && !it.broken && <span className="ml-1 text-[0.6875rem] text-ink-faint border border-canvas-deep rounded px-1">npm 壳包</span>}
-                      {it.broken && <span className="ml-1 text-[0.6875rem] text-warning border border-warning/40 rounded px-1">不可用</span>}
+                      {isManaged && <span className="ml-1 text-[0.75rem] text-accent border border-accent/40 rounded px-1">应用托管</span>}
+                      {it.shim && !it.broken && <span className="ml-1 text-[0.75rem] text-ink-faint border border-canvas-deep rounded px-1">npm 壳包</span>}
+                      {it.broken && <span className="ml-1 text-[0.75rem] text-warning border border-warning/40 rounded px-1">不可用</span>}
                     </span>
                     <span className="block text-[0.75rem] font-mono text-ink-faint truncate">{it.path}</span>
                     {it.broken && (
@@ -888,7 +888,7 @@ function CliUpdateCard({
             })}
           </div>
         )}
-        <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">
+        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
           切换后立即对聊天/子代理/MCP 生效（不重装、不下载），更新来源自动跟随当前安装方式。
         </div>
       </div>
@@ -1725,7 +1725,7 @@ export function SidebarUpdateControl({
           className={`w-[28px] h-[28px] rounded-control border transition-colors inline-flex items-center justify-center shrink-0 tabular-nums select-text ${toneClass}`}
         >
           {summary.compactLabel ? (
-            <span className="text-[0.6875rem] font-mono leading-none">{summary.compactLabel}</span>
+            <span className="text-[0.75rem] font-mono leading-none">{summary.compactLabel}</span>
           ) : (
             renderSummaryIcon(summary.icon, 13)
           )}

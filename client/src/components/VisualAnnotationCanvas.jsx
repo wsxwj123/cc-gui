@@ -231,7 +231,7 @@ export function VisualAnnotationCanvas({
             type="button"
             data-testid="visual-anno-refresh-notice"
             onClick={(e) => { e.stopPropagation(); onConfirmRefresh?.(); }}
-            className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500 text-white text-[0.73rem] font-medium shadow-md hover:bg-amber-600 transition-colors"
+            className="pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500 text-white text-[0.75rem] font-medium shadow-md hover:bg-amber-600 transition-colors"
           >
             <RefreshCw size={12} />
             <span>文件已更新 · 点击刷新预览（将清空未发标注）</span>
@@ -242,7 +242,7 @@ export function VisualAnnotationCanvas({
           <div
             data-testid="visual-anno-drift-notice"
             onClick={(e) => e.stopPropagation()}
-            className="pointer-events-auto max-w-[96%] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-amber-500/40 bg-canvas/95 text-ink text-[0.72rem] shadow-md backdrop-blur-sm"
+            className="pointer-events-auto max-w-[96%] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-amber-500/40 bg-canvas/95 text-ink text-[0.75rem] shadow-md backdrop-blur-sm"
           >
             <AlertTriangle size={13} className="text-amber-500 shrink-0" />
             <span>{driftReason || '页面已滚动或视口变化，已锁定旧快照绘制；可继续发送或清空重标'}</span>
@@ -253,7 +253,7 @@ export function VisualAnnotationCanvas({
           <div
             role="status"
             onClick={(e) => e.stopPropagation()}
-            className="pointer-events-auto max-w-[96%] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-accent/40 bg-canvas/95 text-ink text-[0.72rem] shadow-md backdrop-blur-sm"
+            className="pointer-events-auto max-w-[96%] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-accent/40 bg-canvas/95 text-ink text-[0.75rem] shadow-md backdrop-blur-sm"
           >
             <ShieldAlert size={13} className="text-accent shrink-0" />
             <span>{failClosedNotice}</span>
@@ -272,7 +272,7 @@ export function VisualAnnotationCanvas({
           <div
             role="status"
             onClick={(e) => e.stopPropagation()}
-            className="pointer-events-auto max-w-[96%] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-amber-500/40 bg-canvas/95 text-ink text-[0.72rem] shadow-md"
+            className="pointer-events-auto max-w-[96%] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border border-amber-500/40 bg-canvas/95 text-ink text-[0.75rem] shadow-md"
           >
             <ShieldAlert size={13} className="text-amber-500 shrink-0" />
             <span>{readonlyNotice}</span>
@@ -282,7 +282,7 @@ export function VisualAnnotationCanvas({
         {hostSwitchNotice && (
           <div
             onClick={(e) => e.stopPropagation()}
-            className="pointer-events-auto max-w-[96%] flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 rounded-xl border border-canvas-deep bg-canvas/95 text-ink text-[0.73rem] shadow-lg backdrop-blur-sm"
+            className="pointer-events-auto max-w-[96%] flex flex-wrap items-center justify-center gap-2 px-3 py-1.5 rounded-xl border border-canvas-deep bg-canvas/95 text-ink text-[0.75rem] shadow-lg backdrop-blur-sm"
           >
             <span>{hostSwitchNotice}</span>
             {typeof onSwitchToCanvas === 'function' && (
@@ -293,7 +293,7 @@ export function VisualAnnotationCanvas({
                   setHostSwitchNotice('');
                   onSwitchToCanvas();
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-accent text-on-accent hover:bg-accent/90 text-[0.72rem] font-medium"
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-accent text-on-accent hover:bg-accent/90 text-[0.75rem] font-medium"
               >
                 <ExternalLink size={11} />
                 <span>{switchCanvasLabel}</span>
@@ -401,7 +401,7 @@ export function VisualAnnotationCanvas({
               }}
               style={{ pointerEvents: 'auto' }}
               title={`编辑标注 #${it.badgeIndex}`}
-              className="absolute -left-2.5 -top-2.5 w-5 h-5 rounded-full bg-[#2563eb] text-white border-2 border-white shadow-sm flex items-center justify-center text-[0.65rem] font-bold hover:scale-110 transition-transform"
+              className="absolute -left-2.5 -top-2.5 w-5 h-5 rounded-full bg-[#2563eb] text-white border-2 border-white shadow-sm flex items-center justify-center text-[0.75rem] font-bold hover:scale-110 transition-transform"
             >
               {it.badgeIndex}
             </button>
@@ -458,9 +458,9 @@ export function VisualAnnotationCanvas({
           onClick={(e) => e.stopPropagation()}
           className="absolute z-[44] w-[min(270px,88%)] rounded-xl border border-canvas-deep bg-canvas shadow-xl p-2 space-y-1.5"
         >
-          <div className="flex items-center justify-between gap-1.5 text-[0.7rem] text-ink-muted">
+          <div className="flex items-center justify-between gap-1.5 text-[0.75rem] text-ink-muted">
             <span className="inline-flex items-center gap-1 min-w-0 truncate">
-              <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-[#2563eb] text-white text-[0.62rem] font-bold shrink-0">
+              <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-[#2563eb] text-white text-[0.75rem] font-bold shrink-0">
                 {activeItem.badgeIndex}
               </span>
               <span className="truncate font-mono">{activeItem.elementLabel || '标注项'}</span>
@@ -485,7 +485,7 @@ export function VisualAnnotationCanvas({
                 updateItemNote(activeItem.id, e.target.value);
               }}
               placeholder="输入修改意见（Enter 确认，Shift+Enter 换行）"
-              className="flex-1 min-w-0 px-2 py-1 text-[0.74rem] font-body bg-canvas-warm/50 border border-canvas-deep rounded-lg text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent resize-none"
+              className="flex-1 min-w-0 px-2 py-1 text-[0.75rem] font-body bg-canvas-warm/50 border border-canvas-deep rounded-lg text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent resize-none"
               onKeyDown={(e) => {
                 if (isImeReactKeydown(e)) return;
                 if (e.key === 'Enter' && !e.shiftKey) {

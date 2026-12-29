@@ -165,8 +165,12 @@ const ttsMp3 = writeEnsure(path.join(outDir, 'tts.mp3'), makeMp3());
 const standaloneWav = writeEnsure(path.join(outDir, 'standalone.wav'), makeWav(0.6));
 const bigWav = writeEnsure(path.join(outDir, 'big-stream-8m.wav'), makeLargeWav(8 * 1024 * 1024));
 
-// T08 只读/失败/中断诱饵文件（磁盘上真实存在，验证是靠过滤逻辑排除而非靠 404）
+// T08 只读/失败/中断诱饵文件（磁盘上真实存在，验证是靠过滤逻辑排除而非靠 404；old-read.png 将 mtime 置为 3 天前以符合 r352 15 分钟新鲜窗契约）
 const oldReadPng = writeEnsure(path.join(outDir, 'old-read.png'), makePng(28, 28, [0x64, 0x74, 0x8b]));
+{
+  const threeDaysAgoSec = (Date.now() - 3 * 86_400_000) / 1000;
+  fs.utimesSync(oldReadPng, threeDaysAgoSec, threeDaysAgoSec);
+}
 const oldLsPng = writeEnsure(path.join(outDir, 'old-ls.png'), makePng(28, 28, [0x78, 0x71, 0x6c]));
 const failedGenPng = writeEnsure(path.join(outDir, 'failed-gen.png'), makePng(28, 28, [0xdc, 0x26, 0x26]));
 const abortedGenPng = writeEnsure(path.join(outDir, 'aborted-gen.png'), makePng(28, 28, [0xd9, 0x77, 0x06]));
