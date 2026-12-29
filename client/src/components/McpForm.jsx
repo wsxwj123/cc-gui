@@ -111,6 +111,7 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
     } catch { setUvStatus('idle'); } // server 异常不阻断,按未知处理
   };
   const installUv = async () => {
+    if (effectiveRestricted) return;
     try {
       const r = await fetch('/api/env-check/install', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -240,6 +241,7 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
   const delHeader = (i) => setHeaderRows((rows) => rows.filter((_, idx) => idx !== i));
 
   const loadTools = async (refresh = false) => {
+    if (effectiveRestricted) return;
     // 编辑:按已配置的 server 名、当前选中工作区查;没有选中工作区不发请求。
     if (isEdit && !toolsCwd) {
       setToolsState({ open: true, loading: false, list: null, err: '', note: '选择一个工作区后可查看工具' });
@@ -357,7 +359,8 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
         </div>
 
         {(
-          <div className="px-5 py-4 space-y-4 flex-1 overflow-y-auto min-h-0">
+          <div className="px-5 py-4 flex-1 overflow-y-auto min-h-0">
+          <fieldset disabled={effectiveRestricted} className={`min-w-0 border-0 p-0 m-0 space-y-4 ${effectiveRestricted ? 'opacity-65' : ''}`}>
             {isEdit && refining && (
               <div className="flex items-center gap-2 text-[0.75rem] text-ink-faint">
                 <RefreshCw size={11} className="animate-spin" /> 正在载入完整配置(环境变量等)…
@@ -396,8 +399,8 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
                     ) : (
                       <div className="flex items-center gap-2">
                         <span className="flex-1">此 MCP 用 <code className="font-mono">uvx</code> 运行,本机未检测到 <code className="font-mono">uv</code>。装上后即可使用(uv 会自动备好 Python)。</span>
-                        <button onClick={installUv}
-                          className="shrink-0 px-2.5 py-1 rounded text-on-accent bg-accent hover:bg-accent-hover text-[0.75rem] font-medium">安装 uv</button>
+                        <button type="button" disabled={effectiveRestricted} onClick={() => { if (!effectiveRestricted) void installUv(); }}
+                          className="shrink-0 px-2.5 py-1 rounded text-on-accent bg-accent hover:bg-accent-hover text-[0.75rem] font-medium disabled:opacity-45 disabled:cursor-not-allowed">安装 uv</button>
                       </div>
                     )}
                   </div>
@@ -580,13 +583,13 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
                 <div className="flex items-center gap-2">
                   <span className={labelCls}>工具</span>
                   {!toolsState.open && (
-                    <button onClick={() => loadTools()}
-                      className="flex items-center gap-1 text-[0.75rem] px-2 py-0.5 rounded text-accent hover:bg-accent/10">
+                    <button type="button" disabled={effectiveRestricted} onClick={() => { if (!effectiveRestricted) void loadTools(); }}
+                      className="flex items-center gap-1 text-[0.75rem] px-2 py-0.5 rounded text-accent hover:bg-accent/10 disabled:opacity-45 disabled:cursor-not-allowed">
                       <RefreshCw size={11} />{isEdit ? '查看工具（可单独启用/禁用）' : '查看工具（按当前配置连一次预览）'}
                     </button>
                   )}
                   {toolsState.open && !toolsState.loading && (
-                    <button onClick={() => loadTools(true)} className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-accent" title="刷新(重新连接读取)">
+                    <button type="button" disabled={effectiveRestricted} onClick={() => { if (!effectiveRestricted) void loadTools(true); }} className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-accent disabled:opacity-45 disabled:cursor-not-allowed" title="刷新(重新连接读取)">
                       <RefreshCw size={12} />
                     </button>
                   )}
@@ -631,6 +634,7 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
                 已保存,但:{warn}
               </div>
             )}
+          </fieldset>
           </div>
         )}
 

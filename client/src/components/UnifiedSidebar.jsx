@@ -2188,6 +2188,13 @@ export function UnifiedSidebar() {
   const [wtExpand, setWtExpand] = useState(null);
   const [wtAgentOpen, setWtAgentOpen] = useState(false);
 
+  useEffect(() => {
+    if (!isSidebarRestricted) return;
+    setWtProject(null);
+    setWtExpand(null);
+    setWtBaseOpen(false);
+  }, [isSidebarRestricted]);
+
   const openWorktreePicker = async (project = wtProject) => {
     if (isSidebarRestricted || !project) return;
     setWtProject(project);
@@ -2336,7 +2343,7 @@ export function UnifiedSidebar() {
   const wtBaseLabel = (t) => (t.aheadBase === 'upstream' ? '上游' : (t.aheadBase || '主分支'));
   const mergeWorktree = async (tree, e) => {
     e?.stopPropagation();
-    if (!tree?.path || !wtProject || tree.isMain) return;
+    if (isSidebarRestricted || !tree?.path || !wtProject || tree.isMain) return;
     const mainTree = Array.isArray(worktreeList) ? worktreeList.find((t) => t.isMain) : null;
     const branchDisplay = (!tree.branch || tree.branch === '(detached)') ? '游离提交（未挂分支）' : tree.branch;
     const msg = `把分支 ${branchDisplay} 合并到 ${mainTree?.branch || '主工作树当前分支'}？\n\n` +
@@ -2367,7 +2374,7 @@ export function UnifiedSidebar() {
   };
   const deleteWorktree = async (tree, e) => {
     e?.stopPropagation();
-    if (!tree?.path || !wtProject || tree.isMain) return;
+    if (isSidebarRestricted || !tree?.path || !wtProject || tree.isMain) return;
     const dirty = tree.dirtyFileCount > 0;
     const hasBranch = tree.branch && tree.branch !== '(detached)';
     const aheadNote = tree.aheadCount > 0 ? `该工作树领先 ${tree.aheadCount} 个提交，删除后分支保留、提交不丢。\n` : '';
@@ -2439,6 +2446,7 @@ export function UnifiedSidebar() {
     return { ...s, checked };
   });
   const wtCommit = async (t) => {
+    if (isSidebarRestricted) return;
     const s = wtExpand;
     if (!s || s.path !== t.path) return;
     const files = [...(s.checked || [])];
@@ -3208,7 +3216,7 @@ export function UnifiedSidebar() {
         </div>,
         document.body,
       )}
-      {wtProject && createPortal((
+      {!isSidebarRestricted && wtProject && createPortal((
         <WorktreePickerModal
           wtProject={wtProject}
           worktreeList={worktreeList}

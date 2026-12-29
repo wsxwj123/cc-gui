@@ -1709,19 +1709,25 @@ export const useStore = create((set, get) => ({
   remoteAuth: { resolved: false, isLocal: false, viaTunnel: false, accessProfile: null },
   setRemoteAccessProfile: (profile) => set((s) => {
     const nextProfile = typeof profile === 'string' && profile ? profile : null;
+    const nextAuth = s.remoteAuth
+      ? { ...s.remoteAuth, accessProfile: nextProfile }
+      : { resolved: false, isLocal: false, viaTunnel: false, accessProfile: nextProfile };
+    if (typeof window !== 'undefined') window.__cguiRemoteAuth = nextAuth;
     return {
       remoteAccessProfile: nextProfile,
-      remoteAuth: s.remoteAuth ? { ...s.remoteAuth, accessProfile: nextProfile } : { resolved: false, isLocal: false, viaTunnel: false, accessProfile: nextProfile },
+      remoteAuth: nextAuth,
     };
   }),
   setRemoteAuth: (next) => set(() => {
+    const resolved = next?.resolved === true;
     const profile = typeof next?.accessProfile === 'string' && next.accessProfile ? next.accessProfile : null;
     const auth = {
-      resolved: next?.resolved === true,
-      isLocal: next?.isLocal === true,
+      resolved,
+      isLocal: resolved ? next?.isLocal === true : false,
       viaTunnel: next?.viaTunnel === true,
       accessProfile: profile,
     };
+    if (typeof window !== 'undefined') window.__cguiRemoteAuth = auth;
     return { remoteAuth: auth, remoteAccessProfile: profile };
   }),
   // r76:已配置 provider 行(mergeProviderLists 的输出,含 name + models[])。

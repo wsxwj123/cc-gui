@@ -15593,6 +15593,10 @@ function ProviderManager({
     }
   }, [clearFormDirty]);
 
+  useEffect(() => () => {
+    window.__cguiProviderFormDirty = false;
+  }, []);
+
   useEffect(() => {
     if (!dirtyGuardRef) return undefined;
     dirtyGuardRef.current = async () => {
@@ -16852,6 +16856,8 @@ function MobileSegmented({ options, onChange }) {
 }
 
 function MobileModelPage({ permKey }) {
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isMobileRestricted = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
   const availableModels = useStore((s) => s.availableModels);
   const customModels = useStore((s) => s.customModels);
   const storeProvider = useStore((s) => s.providerName || '');
@@ -16891,7 +16897,11 @@ function MobileModelPage({ permKey }) {
   const addCustom = (v) => { useStore.getState().addCustomModel(v); pick(v); };
   const safeCustomModels = sanitizeCustomModels(customModels);
   // r304: 手机端「拉取最新」复用桌面同一条候选拉取 + ModelPickModal 勾选写回链路。
+  useEffect(() => {
+    if (isMobileRestricted) setPickCandidates(null);
+  }, [isMobileRestricted]);
   const doFetch = async () => {
+    if (isMobileRestricted) return;
     setFetching(true); setFetchNote('');
     try {
       const { candidates, existing, note } = await fetchProviderModelCandidates({
@@ -16908,6 +16918,7 @@ function MobileModelPage({ permKey }) {
     setFetching(false);
   };
   const applyPick = async (ids) => {
+    if (isMobileRestricted) { setPickCandidates(null); return; }
     const candidates = pickCandidates || [];
     setPickCandidates(null);
     try {
@@ -16930,8 +16941,13 @@ function MobileModelPage({ permKey }) {
         <div className="flex gap-2">
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索模型…"
             className="flex-1 bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[0.8125rem] text-ink focus:outline-none focus:border-accent" />
-          <button onClick={doFetch} disabled={fetching}
-            className="px-3 py-2 text-[0.8125rem] border border-accent text-accent rounded-lg disabled:opacity-50 shrink-0">
+          <button
+            type="button"
+            onClick={() => { if (!isMobileRestricted) void doFetch(); }}
+            disabled={fetching || isMobileRestricted}
+            title={isMobileRestricted ? '公网受限模式禁止拉取并写回模型列表' : undefined}
+            className="px-3 py-2 text-[0.8125rem] border border-accent text-accent rounded-lg disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+          >
             {fetching ? '拉取中…' : '拉取最新'}
           </button>
         </div>
@@ -17008,7 +17024,7 @@ function MobileModelPage({ permKey }) {
         );
       })}
       {/* 修正批#5:原底部「自定义模型 ID」块已上移到页顶。 */}
-      {pickCandidates && (
+      {!isMobileRestricted && pickCandidates && (
         <ModelPickModal
           candidates={pickCandidates}
           existing={pickExisting}

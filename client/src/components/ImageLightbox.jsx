@@ -253,16 +253,6 @@ function triggerBlobDownload(blob, fileName) {
   }
 }
 
-function isRemoteHttpUrl(src) {
-  if (typeof src !== 'string' || !/^https?:\/\//i.test(src)) return false;
-  try {
-    const u = new URL(src);
-    return typeof window === 'undefined' || u.origin !== window.location.origin;
-  } catch {
-    return false;
-  }
-}
-
 // #7 全屏图片放大预览。portal 到 body(逃 transform 包含块,同 ArtifactPreview 全屏范式)。
 // src 为空 → 不渲染。Esc 关闭(capture + stopImmediatePropagation,防误触上层 Esc:
 // 中断会话/关面板);点背景关闭;锁 body 滚动。内置"用默认 App 打开"按钮(有 path 时)。
@@ -348,7 +338,7 @@ export function ImageLightbox({
     e.stopPropagation();
     if (!src) return;
     const fileName = sanitizeDownloadFileName(name, path, src, isSvg);
-    const remote = isRemote || isRemoteHttpUrl(src);
+    const remote = Boolean(isRemote || isCrossOriginUrl(src));
 
     try {
       if (src.startsWith('data:')) {
@@ -377,8 +367,15 @@ export function ImageLightbox({
       triggerBlobDownload(blob, fileName);
     } catch {
       if (remote) {
-        openExternalUrl(src);
-        flashNotice('受跨域限制，已改为在外部浏览器打开保存');
+        let opened = false;
+        try {
+          const u = new URL(String(src).trim(), window.location.href);
+          if (u.protocol === 'http:' || u.protocol === 'https:') {
+            openExternalUrl(u.href);
+            opened = true;
+          }
+        } catch {}
+        flashNotice(opened ? '受跨域限制，已改为在外部浏览器打开保存' : '下载图片失败，请稍后重试');
       } else {
         flashNotice('下载图片失败，请稍后重试');
       }
@@ -408,7 +405,7 @@ export function ImageLightbox({
     copyImageToClipboardSync({
       src,
       isSvg,
-      isRemote: isRemote || isRemoteHttpUrl(src),
+      isRemote: Boolean(isRemote || isCrossOriginUrl(src)),
       onSuccess: () => {
         setCopiedImg(true);
         flashNotice('已复制图片到剪贴板');
