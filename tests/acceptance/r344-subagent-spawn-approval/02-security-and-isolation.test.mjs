@@ -485,6 +485,7 @@ test('T23 [B23·定时自动化与受控内部回合不弹窗] 开启开关下�
       cronExpr: '0 9 * * 1-5',
       timezone: 'Asia/Shanghai',
       permissionMode: 'bypassPermissions',
+      confirmBypass: true,
       enabled: false,
     });
     assert.equal(createTask.status, 201, `创建自动化任务应 201: ${createTask.status} ${createTask.text}`);

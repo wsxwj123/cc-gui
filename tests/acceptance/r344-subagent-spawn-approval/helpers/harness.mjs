@@ -831,7 +831,15 @@ rl.on('line', (line) => {
         response: {
           subtype: 'success',
           request_id: msg.request_id,
-          response: { commands: [], output_style: 'default', available_output_styles: ['default'], settings_applied: true },
+          response: {
+            commands: [],
+            output_style: 'default',
+            available_output_styles: ['default'],
+            claude_code_version: String(cfg().version || '2.1.358').split(' ')[0],
+            current_permission_mode: curMode,
+            settings_applied: true,
+            mcp_servers_applied: true,
+          },
         },
       });
       return;
