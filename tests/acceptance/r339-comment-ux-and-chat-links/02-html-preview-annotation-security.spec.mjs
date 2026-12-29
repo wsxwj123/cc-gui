@@ -53,6 +53,24 @@ async function locateHoverPlusButton(scope, frame) {
   return inFrame;
 }
 
+// 兼容宿主叠加层与 iframe 内渲染的 #N 徽标可见性断言（Playwright 禁止在 .or() 复合定位器中嵌套 FrameLocator，故通过 poll 分别探测）
+async function expectAnnotateBadgeVisible(scope, frameLocator, { scopeText, message, timeout = 6_000 }) {
+  const inScope = scope.locator('[data-testid="html-annotate-badge"]').filter({ hasText: scopeText }).first();
+  let matched = null;
+  await expect.poll(async () => {
+    if (await inScope.isVisible().catch(() => false)) {
+      matched = inScope;
+      return 'visible';
+    }
+    if (await frameLocator.isVisible().catch(() => false)) {
+      matched = frameLocator;
+      return 'visible';
+    }
+    return 'hidden';
+  }, { message, timeout }).toBe('visible');
+  await expect(matched, message).toBeVisible({ timeout: 1_000 });
+}
+
 async function openCommentOnHtmlElement(page, scope, frame, selector, { position } = {}) {
   const el = frame.locator(selector).first();
   await expect(el, `HTML 预览内元素 ${selector} 须可见`).toBeVisible({ timeout: 10_000 });
@@ -232,7 +250,11 @@ test('T07 [B07] 单条直填、代码行与 HTML 元素跨类型攒批、停靠�
 
   const summary = page.locator('[data-testid="inline-comments-summary"]').first();
   await expect(summary, '跨类型攒批后汇总栏须显示 2 条评论').toContainText(/2\s*条评论/);
-  await expect(frame.getByText(/#\d+/).first(), '预览页面对应元素上须显示 #N 序号徽标').toBeVisible({ timeout: 6_000 });
+  await expectAnnotateBadgeVisible(panel, frame.getByText(/#\d+/).first(), {
+    scopeText: /^#\d+$/,
+    message: '预览页面对应元素上须显示 #N 序号徽标',
+    timeout: 6_000,
+  });
 
   // 3) 停靠本地 HTML 到右侧大图预览 -> 与来源视图共享同一评论队列与 #N 徽标
   const dockBtn = panel.getByRole('button', { name: /停靠|右侧预览|放大预览/ }).first();
@@ -243,7 +265,11 @@ test('T07 [B07] 单条直填、代码行与 HTML 元素跨类型攒批、停靠�
   await expect(dock, '停靠大图预览面板须展开可见').toBeVisible({ timeout: 8_000 });
   await expect(dock.locator('[data-testid="inline-comments-summary"]').first().or(summary), '停靠视图须同步显示 2 条评论').toContainText(/2\s*条评论/);
   const dockFrame = dock.frameLocator('iframe').first();
-  await expect(dockFrame.getByText(/#\d+/).first(), '停靠大图预览页面内须同步显示 #N 徽标').toBeVisible({ timeout: 8_000 });
+  await expectAnnotateBadgeVisible(dock, dockFrame.getByText(/#\d+/).first(), {
+    scopeText: /^#\d+$/,
+    message: '停靠大图预览页面内须同步显示 #N 徽标',
+    timeout: 8_000,
+  });
 
   // 4) 在停靠视图开启标注并对 #lp-action-btn 选择「直接填入」-> 单条追加至聊天框且不污染 2 条攒批
   await enableAnnotateMode(dock);
@@ -288,7 +314,11 @@ test('T08 [B08] 产物抽屉 HTML 预览同套元素标注：提交批注、#1 �
   const summary = artPanel.locator('[data-testid="inline-comments-summary"]').first()
     .or(page.locator('[data-testid="inline-comments-summary"]').first());
   await expect(summary, '产物评论汇总栏须显示 1 条评论').toContainText(/1\s*条评论/);
-  await expect(frame.getByText('#1', { exact: true }).first(), '产物预览元素上须显示 #1 徽标').toBeVisible({ timeout: 6_000 });
+  await expectAnnotateBadgeVisible(artPanel, frame.getByText('#1', { exact: true }).first(), {
+    scopeText: /^#1$/,
+    message: '产物预览元素上须显示 #1 徽标',
+    timeout: 6_000,
+  });
 
   // 展开查看批注文案
   if (!(await artPanel.getByText('B08_产物抽屉HTML标题批注').isVisible().catch(() => false))) {
