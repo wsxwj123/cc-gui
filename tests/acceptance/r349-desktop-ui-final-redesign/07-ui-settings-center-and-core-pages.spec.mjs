@@ -258,8 +258,16 @@ test('T22 [B22] 设置 5 大核心业务页闭环（Provider/权限/按 PID 精�
   await expect(permSection, '权限页顶部须保留 6 档新建会话默认权限模式').toBeVisible({ timeout: 8_000 });
   await permSection.getByTestId('default-perm-mode-plan').first().click();
   await expect(permSection.getByTestId('default-perm-mode-plan').first()).toHaveAttribute('aria-checked', 'true');
-  expect((await srv.api('GET', '/api/prefs/session-sync')).json?.defaultPermissionMode).toBe('plan');
+  await expect.poll(
+    async () => (await srv.api('GET', '/api/prefs/session-sync')).json?.defaultPermissionMode,
+    { timeout: 8_000, message: '切换默认权限模式为 plan 后须落盘至 /api/prefs/session-sync' },
+  ).toBe('plan');
   await permSection.getByTestId('default-perm-mode-default').first().click();
+  await expect(permSection.getByTestId('default-perm-mode-default').first()).toHaveAttribute('aria-checked', 'true');
+  await expect.poll(
+    async () => (await srv.api('GET', '/api/prefs/session-sync')).json?.defaultPermissionMode,
+    { timeout: 8_000, message: '切回默认权限模式为 default 后须落盘至 /api/prefs/session-sync' },
+  ).toBe('default');
 
   // ③ 环境与进程页：按记录 PID 精准单停（启动一个完全无关旁观进程，确认环境与进程页操作绝不误杀旁观进程）
   const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { stdio: 'ignore' });
