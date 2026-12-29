@@ -31,6 +31,7 @@ import {
 import {
   INLINE_MEDIA_MAX_PATH_LEN,
   SVG_MAX_BYTES,
+  collectProtectedRuntimeDirs,
   getInlineMediaSpec,
   hasControlChars as hasInlineMediaControlChars,
   hasDisallowedAdsOrColon,
@@ -40,9 +41,10 @@ import {
   inlineMediaSecurityHeaders,
   inspectInlineMediaHeader,
   isFilesystemRootPath,
-  isHomeRootItself,
+  isHomeOrAncestorRoot,
   isInsideDirStrict,
   isProtectedInlineMediaPath,
+  isProtectedRuntimeLexical,
   isSafeRegisteredRoot,
 } from '../utils/inline-media-policy.js';
 import { readRegisteredImageSavePaths } from './image.js';
@@ -1603,6 +1605,7 @@ export async function resolveInlineMediaRequest(rawPath, {
   isRemoteSensitiveFn = isRemoteSensitiveHomePath,
   realpathOutcomeFn = realpathOutcome,
   lstatFn = lstat,
+  statFn = stat,
   readlinkFn = readlink,
 } = {}) {
   const isWin = plat === 'win32';
@@ -1685,10 +1688,9 @@ export async function resolveInlineMediaRequest(rawPath, {
       || hasReservedWindowsDeviceName(rawWithin)
       || hasDisallowedAdsOrColon(rawWithin, plat)
       || isFilesystemRootPath(rawWithin, plat)
-      || isHomeRootItself(rawWithin, { home, homeReal, platform: plat })
+      || isHomeOrAncestorRoot(rawWithin, { home, homeReal, platform: plat })
       || isProtectedInlineMediaPath(rawWithin, { home, homeReal, platform: plat })
-      || isCuaRuntimePath(rawWithin)
-      || isManagedBrowserProtectedPath(rawWithin, { home, platform: plat })
+      || isProtectedRuntimeLexical(rawWithin, { home, homeReal, platform: plat })
     ) {
       return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '工作区范围受安全策略限制，拒绝访问' };
     }
@@ -1717,10 +1719,9 @@ export async function resolveInlineMediaRequest(rawPath, {
     }
     if (
       isFilesystemRootPath(withinReal, plat)
-      || isHomeRootItself(withinReal, { home, homeReal, platform: plat })
+      || isHomeOrAncestorRoot(withinReal, { home, homeReal, platform: plat })
       || isProtectedInlineMediaPath(withinReal, { home, homeReal, platform: plat })
-      || isCuaRuntimePath(withinReal)
-      || isManagedBrowserProtectedPath(withinReal, { home, platform: plat })
+      || isProtectedRuntimeLexical(withinReal, { home, homeReal, platform: plat })
       || !isInsideDirStrict(pathMod, withinReal, workspaceReal)
     ) {
       return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '工作区真实目录命中安全限制，拒绝访问' };
@@ -1728,14 +1729,13 @@ export async function resolveInlineMediaRequest(rawPath, {
     withinRoot = { raw: rawWithin, real: withinReal };
   }
 
-  // ── 阶段 2：目标静态黑名单 + 编码分隔符 + 尾斜杠拒绝 + 19 类词法扩展名白名单 ──
+  // ── 阶段 2：目标静态黑名单 + 编码分隔符 + 尾斜杠拒绝 + 19 类词法扩展名白名单（纯词法、零同步 FS） ──
   if (
     hasEncodedPathSeparator(rawPath)
     || hasReservedWindowsDeviceName(rawPath)
     || hasDisallowedAdsOrColon(rawPath, plat)
     || isProtectedInlineMediaPath(rawPath, { home, homeReal, platform: plat })
-    || isCuaRuntimePath(rawPath)
-    || isManagedBrowserProtectedPath(rawPath, { home, platform: plat })
+    || isProtectedRuntimeLexical(rawPath, { home, homeReal, platform: plat })
   ) {
     return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标路径命中安全黑名单，拒绝访问' };
   }
@@ -1754,7 +1754,46 @@ export async function resolveInlineMediaRequest(rawPath, {
   }
 
   // ── 阶段 3：按序惰性逐段软链校验 + ENOENT 立即短路 + 黑名单与 19 类扩展名双复核 ──
-  const checkResolvedTargetSecurity = async (targetPath) => {
+  const checkProtectedRuntimeDevInoAsync = async (resolvedReal) => {
+    const protectedDirs = collectProtectedRuntimeDirs({ home, homeReal, platform: plat });
+    if (protectedDirs.length === 0) return null;
+    const perStatMs = Math.min(timeoutMs, 1000);
+    const ids = new Set();
+    const statResults = await Promise.all(
+      protectedDirs.map((d) => statWithin(d, { statOf: statFn, timeoutMs: perStatMs, platform: plat, stuckKind: 'probe' })),
+    );
+    for (const r of statResults) {
+      if (r?.timedOut) {
+        return { ok: false, status: 504, code: 'MEDIA_TIMEOUT', error: '复核安全目录身份超时，请稍后重试' };
+      }
+      const st = r?.stat;
+      if (st && st.isDirectory?.() && st.dev != null && st.ino != null && String(st.ino) !== '0') {
+        ids.add(`${st.dev}:${st.ino}`);
+      }
+    }
+    if (ids.size === 0) return null;
+
+    let cur = pathMod.resolve(resolvedReal);
+    for (let i = 0; i < 64; i += 1) {
+      const r = await statWithin(cur, { statOf: statFn, timeoutMs: perStatMs, platform: plat, stuckKind: 'probe' });
+      if (r?.timedOut) {
+        return { ok: false, status: 504, code: 'MEDIA_TIMEOUT', error: '复核目标目录身份超时，请稍后重试' };
+      }
+      if (r?.error) {
+        if (r.error.code !== 'ENOENT' && r.error.code !== 'ENOTDIR') {
+          return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标路径命中安全策略限制，拒绝访问' };
+        }
+      } else if (r?.stat && r.stat.dev != null && r.stat.ino != null && ids.has(`${r.stat.dev}:${r.stat.ino}`)) {
+        return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标路径命中受保护运行时目录，拒绝访问' };
+      }
+      const parent = pathMod.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return null;
+  };
+
+  const checkResolvedTargetSecurity = async (targetPath, { verifyDevIno = false } = {}) => {
     if (!isLocal && await isRemoteSensitiveFn(targetPath, null, { home, platform: plat })) {
       return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
     }
@@ -1764,10 +1803,12 @@ export async function resolveInlineMediaRequest(rawPath, {
       || hasReservedWindowsDeviceName(targetPath)
       || hasDisallowedAdsOrColon(targetPath, plat)
       || isProtectedInlineMediaPath(targetPath, { home, homeReal, platform: plat })
-      || isCuaRuntimePath(targetPath)
-      || isManagedBrowserProtectedPath(targetPath, { home, platform: plat })
+      || isProtectedRuntimeLexical(targetPath, { home, homeReal, platform: plat })
     ) {
       return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标路径命中安全策略限制，拒绝访问' };
+    }
+    if (verifyDevIno) {
+      return checkProtectedRuntimeDevInoAsync(targetPath);
     }
     return null;
   };
@@ -1806,7 +1847,7 @@ export async function resolveInlineMediaRequest(rawPath, {
       return { ok: false, status: 404, code: 'MEDIA_NOT_FOUND', error: '目标媒体文件不存在' };
     }
     if (r.status === 'found') {
-      const secErr = await checkResolvedTargetSecurity(r.real);
+      const secErr = await checkResolvedTargetSecurity(r.real, { verifyDevIno: true });
       if (secErr) return secErr;
       if (r.trailingDirHint || !r.stat?.isFile?.()) {
         return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '目标不是普通媒体文件' };
@@ -1838,12 +1879,11 @@ export async function resolveInlineMediaRequest(rawPath, {
     }
   }
 
-  // ③ 惰性逐条遍历已登记生图配置保存目录 savePath（单条超时跳过不阻断其余合法根）
+  // ③ 惰性逐条遍历已登记生图配置保存目录 savePath（纯词法预检、零同步 FS，单条超时跳过不阻断其余合法根）
   const rawSavePaths = typeof savePathsFn === 'function' ? await savePathsFn() : [];
   if (Array.isArray(rawSavePaths) && rawSavePaths.length > 0) {
     for (const sp of rawSavePaths) {
       if (!isSafeRegisteredRoot(sp, { home, homeReal, platform: plat })) continue;
-      if (isCuaRuntimePath(sp) || isManagedBrowserProtectedPath(sp, { home, platform: plat })) continue;
       if (!isLocal && await isRemoteSensitiveFn(sp, null, { home, platform: plat })) continue;
 
       const spRealRes = await realpathOutcomeFn(sp, { timeoutMs, platform: plat, stuckKind: 'probe' });
@@ -1855,7 +1895,6 @@ export async function resolveInlineMediaRequest(rawPath, {
 
       const spReal = isWin ? stripWin32LongPrefix(spRealRes.real) : spRealRes.real;
       if (!isSafeRegisteredRoot(spReal, { home, homeReal, platform: plat })) continue;
-      if (isCuaRuntimePath(spReal) || isManagedBrowserProtectedPath(spReal, { home, platform: plat })) continue;
       if (!isLocal && await isRemoteSensitiveFn(sp, spReal, { home, platform: plat })) continue;
 
       const verdict = await tryAllowRoot({ raw: sp, real: spReal });
@@ -1966,6 +2005,10 @@ async function handleInlineMedia(req, res) {
         return res.status(200).end();
       }
 
+      if (req.destroyed || res.destroyed || res.writableEnded) {
+        return undefined;
+      }
+
       const bucket = isPartial ? activeInlineRangeReads : activeInlineMediaReads;
       const maxParallel = isPartial ? MAX_PARALLEL_INLINE_RANGE_READS : MAX_PARALLEL_INLINE_MEDIA_READS;
       if (bucket.size >= maxParallel) {
@@ -1990,6 +2033,11 @@ async function handleInlineMedia(req, res) {
         clearTimeout(idleTimer);
         bucket.delete(ticket);
       };
+
+      if (req.destroyed || res.destroyed || res.writableEnded) {
+        release();
+        return undefined;
+      }
 
       const streamOpts = isPartial
         ? { start: rangeRes.start, end: rangeRes.end, autoClose: true }

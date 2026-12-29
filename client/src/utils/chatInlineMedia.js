@@ -66,7 +66,7 @@ export function mediaExtOfPath(filePath) {
   const base = cleaned.split(/[/\\]/).pop() || '';
   if (!base || base === '.' || base === '..') return '';
   const dot = base.lastIndexOf('.');
-  if (dot < 0 || dot === base.length - 1) return '';
+  if (dot <= 0 || dot === base.length - 1) return '';
   return base.slice(dot + 1).toLowerCase();
 }
 
@@ -209,35 +209,54 @@ function decodeBase64ToUtf8(b64) {
 }
 
 function isLoopbackHost(hostname) {
-  const h = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
-  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0' || /^127\.\d+\.\d+\.\d+$/.test(h);
+  const h = String(hostname || '')
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '')
+    .toLowerCase();
+  if (!h) return false;
+  if (h === 'localhost' || h.endsWith('.localhost')) return true;
+  if (h === '::1' || h === '::' || h === '0.0.0.0' || h === '0:0:0:0:0:0:0:0' || h === '0:0:0:0:0:0:0:1') return true;
+  if (/^127(?:\.\d+){3}$/.test(h)) return true;
+  if (/^::ffff:(?:127\.|7f[0-9a-f]{2}:)/i.test(h)) return true;
+  return false;
 }
 
-/** 检测规范化后的路径是否为站内 `/api` 或 `/api/...` 接口路径（含折叠与编码变体）。 */
+/** 纯路径段栈折叠（先折叠连续斜杠并统一反斜杠，绝不调用 new URL(raw, base) 以杜绝 //api 协议相对绕过）。 */
+function foldPathnameLexical(raw) {
+  const unified = String(raw || '').replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+  const segs = unified.split('/');
+  const stack = [];
+  for (const seg of segs) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    stack.push(seg);
+  }
+  return `/${stack.join('/')}`;
+}
+
+/** 检测规范化后的路径是否为站内 `/api` 或 `/api/...` 接口路径（含连续斜杠、`.`/`..` 折叠与编码变体）。 */
 function isInternalApiPathname(rawPathname) {
   if (typeof rawPathname !== 'string' || !rawPathname) return false;
-  // 先把反斜杠视作路径分隔符，避免 `/foo/..\api/...` 绕过
-  const unified = rawPathname.replace(/\\/g, '/');
-  let collapsed;
-  try {
-    collapsed = new URL(unified, 'http://local.invalid').pathname;
-  } catch {
-    return true; // 无法解析按 fail-closed 拦截
-  }
+  const collapsed = foldPathnameLexical(rawPathname);
+  if (/^\/api(?:\/|$)/i.test(collapsed)) return true;
   let decoded;
   try {
     decoded = decodeURIComponent(collapsed);
   } catch {
     return true; // 非法百分号编码按 fail-closed 拦截
   }
-  const decodedUnified = decoded.replace(/\\/g, '/');
-  let finalPath;
+  if (/^\/api(?:\/|$)/i.test(foldPathnameLexical(decoded))) return true;
+  let rawDecoded;
   try {
-    finalPath = new URL(decodedUnified, 'http://local.invalid').pathname;
+    rawDecoded = decodeURIComponent(rawPathname);
   } catch {
     return true;
   }
-  return /^\/api(?:\/|$)/i.test(collapsed) || /^\/api(?:\/|$)/i.test(finalPath);
+  return /^\/api(?:\/|$)/i.test(foldPathnameLexical(rawDecoded));
 }
 
 /** 逐段安全解码 URL 编码段（先拦截 %2f/%5c 编码分隔符，非法编码 strict 时报错、非 strict 保留原段）。 */
@@ -337,34 +356,26 @@ export function parseChatMediaTarget(rawSrc, {
   if (s.startsWith('<') && s.endsWith('>') && s.length >= 2) {
     s = s.slice(1, -1).trim();
   }
-  if (!s || s.length > INLINE_MEDIA_MAX_PATH_LEN || CTRL_RE.test(s)) {
-    // 对超长合法 data:image/* 做特例折叠提示（300,000+ 字符的 base64 图片数据 URI）
-    if (s && !CTRL_RE.test(s) && /^data:image\/(?:png|jpeg|jpg|webp|gif|bmp|avif|svg\+xml)/i.test(s)) {
-      const note = oversizedImageDataNote(s);
-      if (note) return { kind: 'data-image', oversized: true, note };
-    }
+  if (!s || CTRL_RE.test(s)) {
     return { kind: 'blocked', reason: 'invalid' };
   }
 
-  // 步骤 2a：无协议单斜杠开头路径若折叠/解码后命中 `/api` 或 `/api/...`，一律硬拒
-  if (s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\')) {
-    const pathOnly = s.split(/[?#]/)[0];
-    if (isInternalApiPathname(pathOnly)) {
-      return { kind: 'blocked', reason: 'internal-api-url' };
-    }
-  }
-
-  // 步骤 3：内联 data: URI
+  // 步骤 1：内联 data: URI 优先于 INLINE_MEDIA_MAX_PATH_LEN(4096) 处理，
+  // 由 IMAGE_DATA_MAX_CHARS(300_000) 与 SVG 体积上限统一管控，避免合法内联 base64 图被 4096 静默拦截。
   if (/^data:/i.test(s)) {
     const oversized = oversizedImageDataNote(s);
-    const rasterMatch = /^data:image\/(png|jpeg|jpg|webp|gif|bmp|avif);base64,([A-Za-z0-9+/=\s]+)$/i.exec(s);
-    if (rasterMatch) {
+    const rasterPrefix = /^data:image\/(png|jpeg|jpg|webp|gif|bmp|avif);base64,/i.exec(s);
+    if (rasterPrefix) {
       if (oversized) return { kind: 'data-image', oversized: true, note: oversized };
+      const b64Body = s.slice(rasterPrefix[0].length);
+      if (!b64Body || !/^[A-Za-z0-9+/=\s]+$/.test(b64Body)) {
+        return { kind: 'blocked', reason: 'unsafe-data-uri' };
+      }
       return {
         kind: 'data-image',
         mediaKind: 'image',
         isSvg: false,
-        mime: `image/${rasterMatch[1].toLowerCase() === 'jpg' ? 'jpeg' : rasterMatch[1].toLowerCase()}`,
+        mime: `image/${rasterPrefix[1].toLowerCase() === 'jpg' ? 'jpeg' : rasterPrefix[1].toLowerCase()}`,
         src: s,
       };
     }
@@ -379,7 +390,7 @@ export function parseChatMediaTarget(rawSrc, {
       } else {
         try { rawSvg = decodeURIComponent(payload); } catch { rawSvg = null; }
       }
-      if (!rawSvg || !rawSvg.trim()) {
+      if (!rawSvg || !rawSvg.trim() || rawSvg.length > SVG_MAX_BYTES) {
         return { kind: 'blocked', reason: 'invalid-svg' };
       }
       // 浏览器或传入了自定义清洗器时立即清洗；裸 Node 无 DOMParser 时标记由视图层清洗
@@ -408,6 +419,19 @@ export function parseChatMediaTarget(rawSrc, {
       };
     }
     return { kind: 'blocked', reason: 'unsafe-data-uri' };
+  }
+
+  // 非 data: 路径/URL 保持 4096 字符上限
+  if (s.length > INLINE_MEDIA_MAX_PATH_LEN) {
+    return { kind: 'blocked', reason: 'invalid' };
+  }
+
+  // 步骤 2a：无协议单斜杠开头路径若折叠/解码后命中 `/api` 或 `/api/...`，一律硬拒
+  if (s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\')) {
+    const pathOnly = s.split(/[?#]/)[0];
+    if (isInternalApiPathname(pathOnly)) {
+      return { kind: 'blocked', reason: 'internal-api-url' };
+    }
   }
 
   // 步骤 2b & 4：远程 http(s)://（同源或回环 /api/... 硬拒；外域图床/媒体正常走远程防外带确认）
@@ -1387,8 +1411,17 @@ const RETRY_DELAYS_MS = [250, 700, 1500];
 const MAX_RETRY_AFTER_MS = 3000;
 
 const probeCache = new Map(); // streamUrl -> { at, result }
-const probeInFlight = new Map(); // streamUrl -> Promise
+let probeInFlightByFetch = new WeakMap(); // fetchFn -> Map<streamUrl, { controller, promise, subscribers, settled }>
 const svgDataUrlCache = new Map(); // streamUrl -> dataUrl
+
+function getProbeInFlightMap(fetchFn) {
+  let m = probeInFlightByFetch.get(fetchFn);
+  if (!m) {
+    m = new Map();
+    probeInFlightByFetch.set(fetchFn, m);
+  }
+  return m;
+}
 
 function createConcurrencyPool(limit) {
   let active = 0;
@@ -1476,73 +1509,110 @@ export function peekProbeInlineMediaCache(streamUrl) {
 }
 
 /**
- * 静默 HEAD 存在性探测（4 槽 FIFO 队列 + 256 项 30s 内存 LRU + 429 有界退避重试）。
- * 同时在 Tauri 原生窗口下先于音视频标签触发 window.fetch 完成 cgui_wt Cookie 写入。
+ * 静默 HEAD 存在性探测（4 槽 FIFO 队列 + 256 项 30s 内存 LRU + 429 有界退避重试 + 引用计数共享）。
+ * 底层共享探测持有独立 AbortController：单个订阅者卸载 abort 仅解除自身等待，绝不中断同 URL 其余挂载组件；
+ * 仅当全部订阅者均 abort 时才中止底层 HEAD 请求。
  */
 export async function probeInlineMedia(streamUrl, { signal, fetchFn = globalThis.fetch } = {}) {
   if (typeof streamUrl !== 'string' || !streamUrl) {
     return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH' };
   }
+  if (signal?.aborted) {
+    return { ok: false, aborted: true, status: 0, code: 'ABORTED' };
+  }
   const cached = getCachedProbe(streamUrl);
   if (cached) return cached;
 
-  // 若使用默认 fetch 且已有同 URL 在途探测，直接复用（避免同页双挂载重复打 HEAD）
-  if (fetchFn === globalThis.fetch && probeInFlight.has(streamUrl)) {
-    try {
-      return await probeInFlight.get(streamUrl);
-    } catch (err) {
-      if (signal?.aborted || err?.name === 'AbortError') {
+  const inFlightMap = typeof fetchFn === 'function' ? getProbeInFlightMap(fetchFn) : null;
+  let entry = inFlightMap?.get(streamUrl) || null;
+
+  if (!entry) {
+    const controller = new AbortController();
+    const innerSignal = controller.signal;
+    const runProbe = async () => {
+      for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+        if (innerSignal.aborted) {
+          return { ok: false, aborted: true, status: 0, code: 'ABORTED' };
+        }
+        const resp = await probePool(() => fetchFn(streamUrl, { method: 'HEAD', signal: innerSignal }), innerSignal);
+        if (resp.status === 429 && attempt < RETRY_DELAYS_MS.length) {
+          const delayMs = parseRetryAfterMs(resp.headers?.get?.('Retry-After'), attempt);
+          await waitWithAbort(delayMs, innerSignal);
+          continue;
+        }
+        const result = resp.ok
+          ? {
+            ok: true,
+            status: resp.status,
+            mediaKind: resp.headers?.get?.('X-CGUI-Media-Kind') || '',
+            contentType: resp.headers?.get?.('Content-Type') || '',
+          }
+          : {
+            ok: false,
+            status: resp.status,
+            code: resp.headers?.get?.('X-CGUI-Error-Code') || '',
+          };
+        if (!innerSignal.aborted && resp.status !== 429) {
+          setCachedProbe(streamUrl, result);
+        }
+        return result;
+      }
+      return { ok: false, status: 429, code: 'MEDIA_READ_BUSY' };
+    };
+
+    const promise = runProbe().catch((err) => {
+      if (innerSignal.aborted || err?.name === 'AbortError') {
         return { ok: false, aborted: true, status: 0, code: 'ABORTED' };
       }
       return { ok: false, status: 0, code: 'NETWORK_ERROR' };
-    }
-  }
+    });
 
-  const runProbe = async () => {
-    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
-      if (signal?.aborted) {
-        return { ok: false, aborted: true, status: 0, code: 'ABORTED' };
-      }
-      const resp = await probePool(() => fetchFn(streamUrl, { method: 'HEAD', signal }), signal);
-      if (resp.status === 429 && attempt < RETRY_DELAYS_MS.length) {
-        const delayMs = parseRetryAfterMs(resp.headers?.get?.('Retry-After'), attempt);
-        await waitWithAbort(delayMs, signal);
-        continue;
-      }
-      const result = resp.ok
-        ? {
-          ok: true,
-          status: resp.status,
-          mediaKind: resp.headers?.get?.('X-CGUI-Media-Kind') || '',
-          contentType: resp.headers?.get?.('Content-Type') || '',
-        }
-        : {
-          ok: false,
-          status: resp.status,
-          code: resp.headers?.get?.('X-CGUI-Error-Code') || '',
-        };
-      if (!signal?.aborted && resp.status !== 429) {
-        setCachedProbe(streamUrl, result);
-      }
-      return result;
-    }
-    return { ok: false, status: 429, code: 'MEDIA_READ_BUSY' };
-  };
-
-  const promise = runProbe().catch((err) => {
-    if (signal?.aborted || err?.name === 'AbortError') {
-      return { ok: false, aborted: true, status: 0, code: 'ABORTED' };
-    }
-    return { ok: false, status: 0, code: 'NETWORK_ERROR' };
-  });
-
-  if (fetchFn === globalThis.fetch) {
-    probeInFlight.set(streamUrl, promise);
+    entry = { controller, promise, subscribers: 0, settled: false };
+    inFlightMap?.set(streamUrl, entry);
     promise.finally(() => {
-      if (probeInFlight.get(streamUrl) === promise) probeInFlight.delete(streamUrl);
+      entry.settled = true;
+      if (inFlightMap?.get(streamUrl) === entry) inFlightMap.delete(streamUrl);
     });
   }
-  return promise;
+
+  entry.subscribers += 1;
+  let released = false;
+  const detach = (fromAbort) => {
+    if (released) return;
+    released = true;
+    entry.subscribers = Math.max(0, entry.subscribers - 1);
+    if (fromAbort && entry.subscribers === 0 && !entry.settled) {
+      entry.controller.abort();
+      if (inFlightMap?.get(streamUrl) === entry) inFlightMap.delete(streamUrl);
+    }
+  };
+
+  if (!signal) {
+    try {
+      return await entry.promise;
+    } finally {
+      detach(false);
+    }
+  }
+
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      detach(true);
+      resolve({ ok: false, aborted: true, status: 0, code: 'ABORTED' });
+    };
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then((res) => {
+      signal.removeEventListener('abort', onAbort);
+      if (!released) {
+        detach(false);
+        resolve(res);
+      }
+    });
+  });
 }
 
 function getCachedSvgDataUrl(streamUrl) {
@@ -1640,6 +1710,6 @@ export async function loadInlineMediaBlob(streamUrl, {
 
 export function clearInlineMediaCaches() {
   probeCache.clear();
-  probeInFlight.clear();
+  probeInFlightByFetch = new WeakMap();
   svgDataUrlCache.clear();
 }

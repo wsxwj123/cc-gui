@@ -82,7 +82,7 @@ export function openInlineMediaInFilePanel({ path, workspaceRoot = '' }) {
 const REVEAL_ROOT_MARGIN_PX = 400;
 
 function useTurnViewportReveal(isLive, active) {
-  const sentinelRef = useRef(null);
+  const [sentinelEl, setSentinelEl] = useState(null);
   const [revealed, setRevealed] = useState(() => Boolean(isLive));
 
   useEffect(() => {
@@ -92,15 +92,13 @@ function useTurnViewportReveal(isLive, active) {
   }, [isLive, revealed]);
 
   useEffect(() => {
-    if (revealed || !active) return undefined;
-    const el = sentinelRef.current;
-    if (!el) return undefined;
+    if (revealed || !active || !sentinelEl) return undefined;
     if (typeof IntersectionObserver === 'undefined') {
       setRevealed(true);
       return undefined;
     }
-    const rootEl = el.closest?.('[data-chat-scroll]') || null;
-    const targetEl = el.closest?.('.chat-turn-block') || el;
+    const rootEl = sentinelEl.closest?.('[data-chat-scroll]') || null;
+    const targetEl = sentinelEl.closest?.('.chat-turn-block') || sentinelEl;
     let done = false;
     let rafId = 0;
 
@@ -140,9 +138,8 @@ function useTurnViewportReveal(isLive, active) {
     );
     io.observe(targetEl);
 
-    // WebKit 兜底：大跨度 scrollIntoView 跨越 content-visibility: auto skipped 块时，
-    // IntersectionObserver 偶发漏派发回调；监听 scroll 与 contentvisibilityautostatechange
-    // 在 rAF 校验真实视口预热区，命中即触发并彻底卸载监听。
+    // 节点初次挂载或从哨兵切换为画廊后立即兜底校验一次，并监听 scroll / contentvisibilityautostatechange
+    scheduleCheck();
     const scrollTarget = rootEl || window;
     scrollTarget.addEventListener('scroll', scheduleCheck, { passive: true });
     targetEl.addEventListener('contentvisibilityautostatechange', scheduleCheck);
@@ -154,9 +151,9 @@ function useTurnViewportReveal(isLive, active) {
       scrollTarget.removeEventListener('scroll', scheduleCheck);
       targetEl.removeEventListener('contentvisibilityautostatechange', scheduleCheck);
     };
-  }, [revealed, active]);
+  }, [revealed, active, sentinelEl]);
 
-  return { sentinelRef, revealed };
+  return { sentinelRef: setSentinelEl, revealed };
 }
 
 // ── 公共子组件：视频与音频原生播放器（绝不自动播放、纯音频 WebM 紧凑适配、卸载零假报错）──
@@ -470,6 +467,7 @@ function LoadedLocalImageCard({
       if (ownedObjectUrl) {
         try { URL.revokeObjectURL(ownedObjectUrl); } catch {}
       }
+      onSrcReady?.(lightboxKey, null);
     };
   }, [streamUrl, isSvg, fallbackSrc, fileName, alt, path, lightboxKey, onSrcReady]);
 
@@ -611,8 +609,8 @@ function MarkdownChatInlineMediaInner({ src, alt, title, basePath, isStreaming, 
       setProbeState(hit.ok ? 'ok' : 'failed');
       return undefined;
     }
+    setProbeState('idle');
     if (!revealed) {
-      setProbeState('idle');
       return undefined;
     }
     let cancelled = false;
@@ -931,7 +929,12 @@ export function ChatInlineMediaGallery({
     return out;
   }, [candidates, probeMap]);
 
-  // 收集画廊已就绪图片（按展示顺序）供同回合灯箱使用
+  const visibleItems = useMemo(
+    () => (expanded ? resolvedItems : resolvedItems.slice(0, DEFAULT_VISIBLE_GALLERY_ITEMS)),
+    [expanded, resolvedItems],
+  );
+
+  // 收集当前可见且已就绪的画廊图片（按展示顺序）供同回合灯箱使用，收起时隐藏项立即注销
   const loadedLocalSrcRef = useRef(new Map());
   const [srcRev, setSrcRev] = useState(0);
   const handleLocalSrcReady = useCallback((key, info) => {
@@ -951,7 +954,7 @@ export function ChatInlineMediaGallery({
 
   useEffect(() => {
     const imgs = [];
-    for (const item of resolvedItems) {
+    for (const item of visibleItems) {
       if (item.mediaKind !== 'image') continue;
       if (item.kind === 'memory-image') {
         imgs.push({
@@ -970,7 +973,7 @@ export function ChatInlineMediaGallery({
       }
     }
     onGalleryImagesChange?.(imgs);
-  }, [resolvedItems, srcRev, onGalleryImagesChange]);
+  }, [visibleItems, srcRev, onGalleryImagesChange]);
 
   useEffect(() => () => {
     onGalleryImagesChange?.([]);
@@ -985,7 +988,6 @@ export function ChatInlineMediaGallery({
 
   if (resolvedItems.length === 0) return null;
 
-  const visibleItems = expanded ? resolvedItems : resolvedItems.slice(0, DEFAULT_VISIBLE_GALLERY_ITEMS);
   const hiddenCount = Math.max(0, resolvedItems.length - DEFAULT_VISIBLE_GALLERY_ITEMS);
   const imageItems = visibleItems.filter((it) => it.mediaKind === 'image');
   const avItems = visibleItems.filter((it) => it.mediaKind !== 'image');
@@ -993,6 +995,7 @@ export function ChatInlineMediaGallery({
 
   return (
     <div
+      ref={sentinelRef}
       data-testid="chat-inline-media-gallery"
       className="mt-2.5 space-y-2 max-w-full"
     >

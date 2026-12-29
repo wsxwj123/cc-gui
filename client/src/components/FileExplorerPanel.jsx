@@ -1219,7 +1219,16 @@ function PreviewBody({
   const doCopy = useCallback(async () => {
     if (copyKind === 'image') {
       if (!canCopyImageBitmap()) { flashCopy('err', '当前环境不支持复制图片'); return; }
-      const r = await copyImageBitmap(inlineMediaUrl || rawUrl(preview.path), e);
+      let copySrc = inlineMediaUrl || rawUrl(preview.path);
+      if (isInlineMedia && e === 'svg' && inlineMediaUrl) {
+        const loaded = await loadInlineMediaBlob(inlineMediaUrl, { isSvg: true });
+        if (!loaded?.ok || !loaded.src) {
+          flashCopy('err', '复制失败：SVG 清洗或加载失败');
+          return;
+        }
+        copySrc = loaded.src;
+      }
+      const r = await copyImageBitmap(copySrc, e);
       flashCopy(r.ok ? 'ok' : 'err', r.ok ? '已复制图片'
         : r.reason === 'unsupported' ? '当前环境不支持复制图片' : `复制失败：${r.reason}`);
       return;
@@ -1243,7 +1252,7 @@ function PreviewBody({
     }
     const ok = await copyText(text);
     flashCopy(ok ? 'ok' : 'err', ok ? '已复制' : '复制失败：剪贴板不可用');
-  }, [copyKind, preview, e, flashCopy, inlineMediaUrl]);
+  }, [copyKind, preview, e, flashCopy, isInlineMedia, inlineMediaUrl]);
 
   const save = useCallback(async () => {
     setSaving(true);

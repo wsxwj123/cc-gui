@@ -350,6 +350,7 @@ export function ImageLightbox({
       <img
         src={src}
         alt={name || ''}
+        referrerPolicy="no-referrer"
         data-zoom-scale={String(zoomScale)}
         onClick={(e) => e.stopPropagation()}
         onDoubleClick={handleDoubleClick}

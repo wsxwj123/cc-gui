@@ -16,11 +16,17 @@ import {
   hasUnsafeDoubleSlashOrDevicePrefix,
   inlineMediaSecurityHeaders,
   inspectInlineMediaHeader,
+  isHomeOrAncestorRoot,
   isInsideDirStrict,
   isProtectedInlineMediaPath,
+  isProtectedRuntimeLexical,
   isSafeRegisteredRoot,
 } from '../../server/utils/inline-media-policy.js';
-import { projectDirNameOf, UPLOAD_DIR } from '../../server/utils/safe-path.js';
+import {
+  checkRegisteredWorkspaceRoot,
+  projectDirNameOf,
+  UPLOAD_DIR,
+} from '../../server/utils/safe-path.js';
 import { resolveInlineMediaRequest } from '../../server/routes/files.js';
 
 let passed = 0;
@@ -166,6 +172,9 @@ await test('19 类媒体白名单、MIME 与安全响应头（含 SVG 强 CSP）
   }
   assert.equal(getInlineMediaSpec('/ws/index.html'), null);
   assert.equal(getInlineMediaSpec('/ws/.env'), null);
+  assert.equal(getInlineMediaSpec('/ws/.png'), null, '裸隐藏文件 .png 必须拒收');
+  assert.equal(getInlineMediaSpec('C:\\ws\\.mp4'), null, 'Windows 裸隐藏文件 .mp4 必须拒收');
+  assert.ok(getInlineMediaSpec('/ws/..foo.png'), '..foo.png 仍应正常识别为 png');
 });
 
 await test('全量严格魔数/容器头防伪装校验（含空 ID3、UTF-16 BOM、<!--free-->、SVG 内部子集 [）', async () => {
@@ -243,10 +252,118 @@ await test('精确段界（保护 ..foo.png）、5 步保留名、双斜杠/设�
 
   assert.equal(isProtectedInlineMediaPath('/Users/alice/.ssh/id.png', { home: '/Users/alice', platform: 'darwin' }), true);
   assert.equal(isProtectedInlineMediaPath('/Users/alice/ws/.claude/diagrams/arch.png', { home: '/Users/alice', platform: 'darwin' }), false);
+  assert.equal(isProtectedRuntimeLexical('/Users/alice/.claude-gui/cu-runtime/a.png', { home: '/Users/alice', platform: 'darwin' }), true);
+  assert.equal(isProtectedRuntimeLexical('/Users/alice/.claude-gui/browser-profiles/default/a.png', { home: '/Users/alice', platform: 'darwin' }), true);
+  assert.equal(isProtectedRuntimeLexical('/Users/alice/.claude-gui/managed-browser/a.png', { home: '/Users/alice', platform: 'darwin' }), true);
+  assert.equal(isProtectedRuntimeLexical('/Users/alice/.claude-gui/cu-runtime-backup/a.png', { home: '/Users/alice', platform: 'darwin' }), false);
+
+  assert.equal(isHomeOrAncestorRoot('/Users', { home: '/Users/alice', platform: 'darwin' }), true);
+  assert.equal(isHomeOrAncestorRoot('/home', { home: '/home/alice', platform: 'linux' }), true);
+  assert.equal(isHomeOrAncestorRoot('C:\\Users', { home: 'C:\\Users\\alice', platform: 'win32' }), true);
+  assert.equal(isHomeOrAncestorRoot('/Users/alice-other', { home: '/Users/alice', platform: 'darwin' }), false);
+
   assert.equal(isSafeRegisteredRoot('/', { home: '/Users/alice', platform: 'darwin' }), false);
   assert.equal(isSafeRegisteredRoot('/Users/alice', { home: '/Users/alice', platform: 'darwin' }), false);
+  assert.equal(isSafeRegisteredRoot('/Users', { home: '/Users/alice', platform: 'darwin' }), false);
+  assert.equal(isSafeRegisteredRoot('/home', { home: '/home/alice', platform: 'linux' }), false);
+  assert.equal(isSafeRegisteredRoot('C:\\Users', { home: 'C:\\Users\\alice', platform: 'win32' }), false);
   assert.equal(isSafeRegisteredRoot('/Users/alice/.ssh', { home: '/Users/alice', platform: 'darwin' }), false);
   assert.equal(isSafeRegisteredRoot('/Users/alice/AI-Images', { home: '/Users/alice', platform: 'darwin' }), true);
+});
+
+await test('checkRegisteredWorkspaceRoot: 拒收 $HOME 真祖先、区分大小写卷 dev:ino 防冒用与慢盘抗阻塞', async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'r343-safe-root-'));
+  try {
+    const projectsDir = path.join(tmpDir, '.claude', 'projects');
+    mkdirSync(projectsDir, { recursive: true });
+
+    // 1) $HOME 真祖先目录（/Users、/home、C:\Users）一律返 403 FORBIDDEN
+    for (const [cand, home, plat] of [
+      ['/Users', '/Users/alice', 'darwin'],
+      ['/home', '/home/alice', 'linux'],
+      ['C:\\Users', 'C:\\Users\\alice', 'win32'],
+    ]) {
+      const r = await checkRegisteredWorkspaceRoot(cand, {
+        home,
+        platform: plat,
+        projectsDir,
+        activeWorkspaces: [cand],
+        realpathOf: async (p) => p,
+      });
+      assert.equal(r.ok, false, `$HOME 祖先 ${cand} 必须拒收`);
+      assert.equal(r.status, 403);
+      assert.equal(r.code, 'FORBIDDEN');
+    }
+
+    // 2) 区分大小写 APFS / Windows 目录：仅登记 /Volumes/CaseAPFS/Project，以不同 dev:ino 请求 /Volumes/CaseAPFS/project 必须拒 403
+    const regPath = '/Volumes/CaseAPFS/Project';
+    const spoofPath = '/Volumes/CaseAPFS/project';
+    const regKey = projectDirNameOf(regPath, 'darwin');
+    const regProjDir = path.join(projectsDir, regKey);
+    mkdirSync(regProjDir, { recursive: true });
+    writeFileSync(path.join(regProjDir, '.cgui-meta.json'), JSON.stringify({ cwd: regPath, addedAt: Date.now() }));
+
+    const rSpoof = await checkRegisteredWorkspaceRoot(spoofPath, {
+      home: '/Users/alice',
+      platform: 'darwin',
+      projectsDir,
+      realpathOf: async (p) => p,
+      statOf: async () => ({ isDirectory: () => true }),
+      lstatOf: async (p) => {
+        if (p === regPath) return { dev: 99n, ino: 1001n, isSymbolicLink: () => false, isDirectory: () => true };
+        if (p === spoofPath) return { dev: 99n, ino: 2002n, isSymbolicLink: () => false, isDirectory: () => true };
+        return { dev: 1n, ino: 1n, isSymbolicLink: () => false, isDirectory: () => true };
+      },
+    });
+    assert.equal(rSpoof.ok, false, '区分大小写卷不同 dev:ino 不得被大小写折叠短路放行');
+    assert.equal(rSpoof.status, 403);
+    assert.equal(rSpoof.code, 'FORBIDDEN');
+
+    // 同一 dev:ino（不区分大小写卷指向同目录）正常放行
+    const rSameIno = await checkRegisteredWorkspaceRoot(spoofPath, {
+      home: '/Users/alice',
+      platform: 'darwin',
+      projectsDir,
+      realpathOf: async (p) => p,
+      statOf: async () => ({ isDirectory: () => true }),
+      lstatOf: async (p) => {
+        if (p === regPath || p === spoofPath) return { dev: 99n, ino: 1001n, isSymbolicLink: () => false, isDirectory: () => true };
+        return { dev: 1n, ino: 1n, isSymbolicLink: () => false, isDirectory: () => true };
+      },
+    });
+    assert.equal(rSameIno.ok, true, '相同 dev:ino 同目录应放行');
+
+    // 3) 优先匹配 ~/.claude/projects（无视慢盘 activeWorkspaces），且 activeWorkspaces 首条慢盘超时跳过后可命中后续合法根
+    const regSlowCheck = await checkRegisteredWorkspaceRoot(regPath, {
+      home: '/Users/alice',
+      platform: 'darwin',
+      projectsDir,
+      activeWorkspaces: ['/Volumes/StuckActive'],
+      realpathOf: async (p) => {
+        if (p.includes('StuckActive')) throw Object.assign(new Error('should not touch slow active ws'), { code: 'EIO' });
+        return p;
+      },
+      statOf: async () => ({ isDirectory: () => true }),
+    });
+    assert.equal(regSlowCheck.ok, true, '已登记工作区应先于 activeWorkspaces 命中');
+
+    const activeGood = '/Users/alice/fresh-ws';
+    const rActiveSkipSlow = await checkRegisteredWorkspaceRoot(activeGood, {
+      home: '/Users/alice',
+      platform: 'darwin',
+      projectsDir,
+      timeoutMs: 800,
+      activeWorkspaces: ['/Volumes/StuckActive', activeGood],
+      realpathOf: async (p) => {
+        if (p.includes('StuckActive')) return new Promise(() => {}); // 永久挂起模拟慢盘
+        return p;
+      },
+      statOf: async () => ({ isDirectory: () => true }),
+    });
+    assert.equal(rActiveSkipSlow.ok, true, 'activeWorkspaces 单条慢盘超时应跳过并继续命中后续合法根');
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 await test('resolveInlineMediaRequest 惰性短路与慢盘 savePath 跳过/504 判定', async () => {
@@ -305,6 +422,17 @@ await test('resolveInlineMediaRequest 惰性短路与慢盘 savePath 跳过/504 
     assert.equal(rTimeout.ok, false);
     assert.equal(rTimeout.status, 504);
     assert.equal(rTimeout.code, 'MEDIA_TIMEOUT');
+
+    // 确认 resolveInlineMediaRequest 热路径不包含同步 FS 调用（isCuaRuntimePath / isManagedBrowserProtectedPath）
+    const { readFileSync } = await import('node:fs');
+    const filesRouteSrc = readFileSync(path.resolve('server/routes/files.js'), 'utf8');
+    const fnStart = filesRouteSrc.indexOf('export async function resolveInlineMediaRequest');
+    const fnEnd = filesRouteSrc.indexOf('async function handleInlineMedia', fnStart);
+    assert.ok(fnStart > 0 && fnEnd > fnStart);
+    const fnBody = filesRouteSrc.slice(fnStart, fnEnd);
+    assert.ok(!fnBody.includes('isCuaRuntimePath('), 'resolveInlineMediaRequest 热路径不得调用同步 isCuaRuntimePath');
+    assert.ok(!fnBody.includes('isManagedBrowserProtectedPath('), 'resolveInlineMediaRequest 热路径不得调用同步 isManagedBrowserProtectedPath');
+    assert.ok(!/\b(?:statSync|lstatSync|realpathSync|readlinkSync)\b/.test(fnBody), 'resolveInlineMediaRequest 不得包含同步 FS syscall');
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -494,6 +622,13 @@ try {
     const rHtml = await httpRequest({ port, reqPath: q(wsHtml, wsDir) });
     assert.equal(rHtml.status, 403);
     assert.equal(rHtml.headers['x-cgui-error-code'], 'MEDIA_UNSUPPORTED_TYPE');
+
+    // 裸隐藏文件 .png 拒收 403 MEDIA_UNSUPPORTED_TYPE
+    const wsBareHiddenPng = path.join(wsDir, '.png');
+    writeFileSync(wsBareHiddenPng, VALID_PNG);
+    const rBareHidden = await httpRequest({ port, reqPath: q(wsBareHiddenPng, wsDir) });
+    assert.equal(rBareHidden.status, 403);
+    assert.equal(rBareHidden.headers['x-cgui-error-code'], 'MEDIA_UNSUPPORTED_TYPE');
 
     for (const fake of [wsFakePng, wsFakeMp4, wsFakeMp3, wsEmptyId3Mp3, wsXxeSvg]) {
       const r = await httpRequest({ port, reqPath: q(fake, wsDir) });

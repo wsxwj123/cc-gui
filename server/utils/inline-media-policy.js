@@ -70,7 +70,7 @@ export function getInlineMediaSpec(filePathOrExt) {
   const base = trimmed.split(/[/\\]/).pop() || '';
   if (!base || base === '.' || base === '..') return null;
   const dot = base.lastIndexOf('.');
-  if (dot < 0 || dot === base.length - 1) return null;
+  if (dot <= 0 || dot === base.length - 1) return null;
   const ext = base.slice(dot + 1).toLowerCase();
   return INLINE_MEDIA_SPECS[ext] || null;
 }
@@ -183,6 +183,87 @@ function collectHomeRoots(home, homeReal, plat) {
   return roots;
 }
 
+const PROTECTED_RUNTIME_REL_DIRS = Object.freeze([
+  ['.claude-gui', 'cu-runtime'],
+  ['.claude-gui', 'browser-profiles'],
+  ['.claude-gui', 'managed-browser'],
+]);
+
+function isPlatformPathMatch(p, plat) {
+  if (typeof p !== 'string' || !p) return false;
+  return plat === 'win32' ? /^[A-Za-z]:[\\/]/.test(p) : p.startsWith('/');
+}
+
+function collectRuntimeHomes(home, homeReal, plat) {
+  const out = [];
+  const push = (p) => {
+    if (!isPlatformPathMatch(p, plat)) return;
+    if (!out.includes(p)) out.push(p);
+  };
+  push(home);
+  push(homeReal);
+  // 仅当目标平台与当前宿主一致时附带 os.userInfo().homedir 与 os.homedir()，
+  // 覆盖 launcher/HOME 覆写双保险，同时避免跨平台单测混入宿主路径，且零同步 FS syscall。
+  if (plat === process.platform) {
+    try {
+      const uh = os.userInfo()?.homedir;
+      push(uh);
+    } catch { /* ignore */ }
+    try {
+      push(os.homedir());
+    } catch { /* ignore */ }
+  }
+  return out;
+}
+
+/** 收集 CUA 运行时与受管浏览器保护目录的纯词法路径候选（零同步 FS 调用）。 */
+export function collectProtectedRuntimeDirs({
+  home = os.homedir(),
+  homeReal = null,
+  platform: plat = process.platform,
+} = {}) {
+  const pathMod = plat === 'win32' ? path.win32 : path.posix;
+  const homes = collectRuntimeHomes(home, homeReal, plat);
+  const dirs = [];
+  for (const h of homes) {
+    for (const segs of PROTECTED_RUNTIME_REL_DIRS) {
+      const d = pathMod.join(h, ...segs);
+      if (d && !dirs.includes(d)) dirs.push(d);
+    }
+  }
+  return dirs;
+}
+
+/**
+ * 纯词法、零同步 I/O 的 CUA 运行时 / 受管浏览器受保护目录边界判定。
+ * 用于请求热路径预检与 savePaths 过滤，彻底避免 `*Sync` syscall 卡死事件循环或破坏断连慢盘超时跳过。
+ */
+export function isProtectedRuntimeLexical(candidatePath, {
+  home = os.homedir(),
+  homeReal = null,
+  platform: plat = process.platform,
+} = {}) {
+  if (typeof candidatePath !== 'string' || !candidatePath) return false;
+  const candNorm = normalizeComparablePath(candidatePath, plat);
+  if (!candNorm) return false;
+  const candAliases = expandMacAliases(candNorm, plat);
+  const protectedDirs = collectProtectedRuntimeDirs({ home, homeReal, platform: plat });
+  const normBases = [];
+  for (const d of protectedDirs) {
+    const n = normalizeComparablePath(d, plat);
+    if (!n) continue;
+    for (const a of expandMacAliases(n, plat)) {
+      if (a && !normBases.includes(a)) normBases.push(a);
+    }
+  }
+  for (const cand of candAliases) {
+    for (const base of normBases) {
+      if (cand === base || cand.startsWith(`${base}/`)) return true;
+    }
+  }
+  return false;
+}
+
 /** 判断路径是否正好等于 `$HOME` 或 `homeReal` 本身（含 macOS `/var`↔`/private/var` 别名）。 */
 export function isHomeRootItself(candidatePath, {
   home = os.homedir(),
@@ -195,6 +276,24 @@ export function isHomeRootItself(candidatePath, {
   if (!candNorm) return false;
   for (const cand of expandMacAliases(candNorm, plat)) {
     if (homeRoots.includes(cand)) return true;
+  }
+  return false;
+}
+
+/** 判断路径是否等于 `$HOME`/`homeReal` 或为其任意真祖先目录（如 `/Users`、`/home`、`C:\Users`）。 */
+export function isHomeOrAncestorRoot(candidatePath, {
+  home = os.homedir(),
+  homeReal = null,
+  platform: plat = process.platform,
+} = {}) {
+  if (typeof candidatePath !== 'string' || !candidatePath) return false;
+  const homeRoots = collectHomeRoots(home, homeReal, plat);
+  const candNorm = normalizeComparablePath(candidatePath, plat);
+  if (!candNorm) return false;
+  for (const cand of expandMacAliases(candNorm, plat)) {
+    for (const hr of homeRoots) {
+      if (hr === cand || cand === '/' || hr.startsWith(`${cand}/`)) return true;
+    }
   }
   return false;
 }
@@ -243,8 +342,9 @@ export function isSafeRegisteredRoot(rootPath, {
   const isAbs = plat === 'win32' ? /^[A-Za-z]:[\\/]/.test(rootPath) : rootPath.startsWith('/');
   if (!isAbs) return false;
   if (isFilesystemRootPath(rootPath, plat)) return false;
-  if (isHomeRootItself(rootPath, { home, homeReal, platform: plat })) return false;
+  if (isHomeOrAncestorRoot(rootPath, { home, homeReal, platform: plat })) return false;
   if (isProtectedInlineMediaPath(rootPath, { home, homeReal, platform: plat })) return false;
+  if (isProtectedRuntimeLexical(rootPath, { home, homeReal, platform: plat })) return false;
   return true;
 }
 

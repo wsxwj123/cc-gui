@@ -60,9 +60,17 @@ await test('parseChatMediaTarget: 精准拦截站内 /api/...（含折叠与回�
   for (const blockedApi of [
     '/api/files/read?path=/Users/me/private.png&raw=1',
     '/foo/../api/files/read?path=/a.png&raw=1',
+    '/foo/..//api/files/read?path=/a.png&raw=1',
+    '/foo/..%2f/api/files/read?path=/a.png&raw=1',
     'http://127.0.0.1:6677/api/files/inline-media?path=/other/a.png&within=/other',
+    'http://127.0.0.1:6677//api/files/read?path=/a.png&raw=1',
     'http://localhost:6677/api/files/read?path=/a.png&raw=1',
+    'http://localhost.:6677/api/files/read?path=/a.png&raw=1',
+    'http://a.localhost:6677/api/files/read?path=/a.png&raw=1',
+    'http://a.localhost.:6677/api/files/read?path=/a.png&raw=1',
     'http://[::1]:6677/api/files/read?path=/a.png&raw=1',
+    'http://[::]:6677/api/files/read?path=/a.png&raw=1',
+    'http://[::ffff:127.0.0.1]:6677/api/files/read?path=/a.png&raw=1',
   ]) {
     const r = parseChatMediaTarget(blockedApi, opts);
     assert.equal(r.kind, 'blocked', `should block ${blockedApi}`);
@@ -103,6 +111,23 @@ await test('parseChatMediaTarget: 危险协议、保留名、编码分隔符、�
     const r = parseChatMediaTarget(bad, { workspaceRoot: '/ws' });
     assert.equal(r.kind, 'blocked', `expected blocked for ${bad}, got ${JSON.stringify(r)}`);
   }
+
+  // 10,000 字符合法 data:image/png（大于 4096 路径上限且小于 300k 上限）必须正常解析放行
+  const medB64 = `data:image/png;base64,${'A'.repeat(10_000)}`;
+  const rMed = parseChatMediaTarget(medB64, { workspaceRoot: '/ws' });
+  assert.equal(rMed.kind, 'data-image', '10,000 字符合法 data:image/png 不得被 4096 上限拦截');
+  assert.equal(Boolean(rMed.oversized), false);
+  assert.equal(rMed.src, medB64);
+
+  // 非 data: 路径超过 4096 字符仍应拦截
+  const longLocal = `/ws/${'a'.repeat(4200)}.png`;
+  const rLongLocal = parseChatMediaTarget(longLocal, { workspaceRoot: '/ws' });
+  assert.equal(rLongLocal.kind, 'blocked');
+  assert.equal(rLongLocal.reason, 'invalid');
+
+  // 裸隐藏文件 .png 拒收为 unsupported
+  const rBareHidden = parseChatMediaTarget('./.png', { workspaceRoot: '/ws' });
+  assert.notEqual(rBareHidden.kind, 'local');
 
   const bigB64 = `data:image/png;base64,${'A'.repeat(300_500)}`;
   const rBig = parseChatMediaTarget(bigB64, { workspaceRoot: '/ws' });
@@ -343,6 +368,60 @@ await test('probeInlineMedia & loadInlineMediaBlob: 4 槽并发池、429 退避�
   assert.equal(p1.ok, true);
   assert.equal(p2.ok, true);
   assert.equal(headCount, 1);
+
+  // 同 URL 双订阅者共享探测：订阅者 1 中途 abort 后订阅者 2 依然收到 ok: true，且仅发 1 次底层 HEAD
+  clearInlineMediaCaches();
+  let sharedCalls = 0;
+  let sharedInnerAborted = false;
+  let releaseShared = null;
+  const sharedFetch = (url, { signal }) => {
+    sharedCalls += 1;
+    signal?.addEventListener?.('abort', () => { sharedInnerAborted = true; });
+    return new Promise((resolve, reject) => {
+      signal?.addEventListener?.('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+      releaseShared = () => resolve({
+        ok: true,
+        status: 200,
+        headers: { get: (k) => (k.toLowerCase() === 'x-cgui-media-kind' ? 'image' : 'image/png') },
+      });
+    });
+  };
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const sharedUrl = '/api/files/inline-media?path=%2Fws%2Fshared.png';
+  const sub1 = probeInlineMedia(sharedUrl, { signal: ac1.signal, fetchFn: sharedFetch });
+  const sub2 = probeInlineMedia(sharedUrl, { signal: ac2.signal, fetchFn: sharedFetch });
+  await new Promise((r) => setTimeout(r, 10));
+  ac1.abort();
+  const res1 = await sub1;
+  assert.equal(res1.ok, false);
+  assert.equal(res1.aborted, true);
+  assert.equal(sharedInnerAborted, false, '尚有在挂订阅者时底层 HEAD 不得被中止');
+  releaseShared();
+  const res2 = await sub2;
+  assert.equal(res2.ok, true);
+  assert.equal(res2.status, 200);
+  assert.equal(sharedCalls, 1, '双订阅者应共享同一在途 HEAD 请求');
+
+  // 全部订阅者均 abort 时应立即中止底层 HEAD 释放槽位
+  clearInlineMediaCaches();
+  let allAborted = false;
+  const cancelFetch = (_u, { signal }) => new Promise((_resolve, reject) => {
+    signal?.addEventListener?.('abort', () => {
+      allAborted = true;
+      reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    });
+  });
+  const acOnly = new AbortController();
+  const onlyP = probeInlineMedia('/api/files/inline-media?path=%2Fws%2Fonly.png', {
+    signal: acOnly.signal,
+    fetchFn: cancelFetch,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  acOnly.abort();
+  const onlyRes = await onlyP;
+  assert.equal(onlyRes.aborted, true);
+  assert.equal(allAborted, true, '全部订阅者均取消时底层 HEAD 应同步中止');
 });
 
 console.log(`\ncheck-r343-inline-media-client: ${passed} passed, 0 failed`);
