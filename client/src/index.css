@@ -1929,6 +1929,14 @@ html { --content-max: clamp(768px, calc(var(--app-w, 100vw) * 0.7), 1120px); }
   --cgui-scrubber-reserve: 72px;
 }
 
+/* r340: 长会话历史非流式消息块启用 content-visibility: auto，避免拖拽改宽时屏外海量 DOM 全量重排。
+   前置 0 180px 兜底不支持 auto 关键字的旧引擎，现代引擎使用 auto 180px 记忆真实渲染高度防止滚动回跳。 */
+.chat-turn-block {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 180px;
+  contain-intrinsic-size: auto 180px;
+}
+
 /* ── Scrollbars — barely there, glass-friendly ─────────────────
    Track follows --scrollbar-thumb / --scrollbar-thumb-hover so every
    theme preset can tune contrast. Fallback to ink-ghost which always

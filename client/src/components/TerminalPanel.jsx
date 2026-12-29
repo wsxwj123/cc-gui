@@ -571,7 +571,15 @@ export function TerminalPanel() {
     }
     connect();
     let fitRaf = 0;
+    const runFit = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      const host = hostRefs.current.get(activeIdRef.current);
+      if (!host || host.clientWidth <= 0 || host.clientHeight <= 0) return;
+      const t = termsRef.current.get(activeIdRef.current);
+      if (t) { try { t.fit.fit(); } catch {} }
+    };
     const ro = new ResizeObserver((entries) => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       const entry = entries[0];
       const targetEl = stageRef.current || hostRefs.current.get(activeIdRef.current);
       const w = entry?.contentRect?.width ?? targetEl?.clientWidth ?? 0;
@@ -580,17 +588,16 @@ export function TerminalPanel() {
       if (fitRaf) cancelAnimationFrame(fitRaf);
       fitRaf = requestAnimationFrame(() => {
         fitRaf = 0;
-        const host = hostRefs.current.get(activeIdRef.current);
-        if (!host || host.clientWidth <= 0 || host.clientHeight <= 0) return;
-        const t = termsRef.current.get(activeIdRef.current);
-        if (t) { try { t.fit.fit(); } catch {} }
+        runFit();
       });
     });
     const observeTarget = stageRef.current || hostRefs.current.get(activeId);
     if (observeTarget) ro.observe(observeTarget);
+    window.addEventListener('cgui:resize-end', runFit);
     return () => {
       mountedRef.current = false;
       if (fitRaf) cancelAnimationFrame(fitRaf);
+      window.removeEventListener('cgui:resize-end', runFit);
       if (injectFlashTimerRef.current) {
         clearTimeout(injectFlashTimerRef.current);
         injectFlashTimerRef.current = null;

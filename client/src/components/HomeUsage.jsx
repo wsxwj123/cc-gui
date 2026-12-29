@@ -196,15 +196,24 @@ export const HomeUsage = React.memo(function HomeUsage() {
   }, [stats, fetchStats]);
 
   // 量容器宽:useLayoutEffect 先同步量一次(否则首帧按 0 宽 = 8 周 / 两列闪一下),再由 ResizeObserver 跟随。
+  // r340: 拖拽期暂停 RO 重渲染，松手后通过 cgui:resize-end 一次性同步。
   useLayoutEffect(() => {
     const el = rootRef.current;
     if (!el) return undefined;
-    const measure = () => setWidth(el.clientWidth || 0);
+    const measure = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      const w = el.clientWidth || 0;
+      setWidth((prev) => (prev === w ? prev : w));
+    };
     measure();
     if (typeof ResizeObserver === 'undefined') return undefined;
     const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => ro.disconnect();
+    window.addEventListener('cgui:resize-end', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', measure);
+    };
   }, []);
 
   const todayKey = localTodayKey();   // 每次渲染重取:跨午夜后的下一次渲染自然换日
@@ -417,10 +426,18 @@ export const HomeUsage = React.memo(function HomeUsage() {
     const el = ctipRef.current;
     const box = el?.parentElement;
     if (!ctipDay || !el || !box || typeof ResizeObserver === 'undefined') return undefined;
-    const ro = new ResizeObserver(() => setCtipRev((n) => n + 1));
+    const onResize = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      setCtipRev((n) => n + 1);
+    };
+    const ro = new ResizeObserver(onResize);
     ro.observe(el);
     ro.observe(box);
-    return () => ro.disconnect();
+    window.addEventListener('cgui:resize-end', onResize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', onResize);
+    };
   }, [ctipDay]);
 
   // 格子数组只随 grid 变(回调都是稳定引用):hover 的 setTip 只重渲浮层节点,不重建几百个格子。

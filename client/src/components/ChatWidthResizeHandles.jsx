@@ -1,8 +1,9 @@
 import React, { useEffect, useRef } from 'react';
-import { beginResizeSession, RESIZE_SLOTS } from '../utils/resizeGuard.js';
+import { beginResizeSession, hasActiveCustomSkin, RESIZE_SLOTS } from '../utils/resizeGuard.js';
 import {
   CHAT_WIDTH_DRAG_THRESHOLD_PX,
   CHAT_WIDTH_HANDLE_OUTSET_PX,
+  CSS_VAR_SINGLE_PANE_CONTENT_MAX,
   DEFAULT_PANE_PAD_PX,
   TURN_SCRUBBER_SAFE_PX,
   applyChatContentWidth,
@@ -146,10 +147,16 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     } catch {}
 
     const handleEl = side === 'left' ? leftHandleRef.current : rightHandleRef.current;
+    const singleChatEl = overlayEl?.closest?.('[data-cgui-single-chat="1"]') || null;
+    const badgeEl = badgeRef.current;
+    const useLiveSheet = hasActiveCustomSkin();
+    const prevSingleMax = singleChatEl ? singleChatEl.style.getPropertyValue(CSS_VAR_SINGLE_PANE_CONTENT_MAX) : '';
+    const prevSingleMaxPrio = singleChatEl ? singleChatEl.style.getPropertyPriority(CSS_VAR_SINGLE_PANE_CONTENT_MAX) : '';
     const pointerId = e.pointerId;
     const startX = e.clientX;
     let latestW = Math.round(startW);
     let isDragging = false;
+    let rafId = 0;
     let finished = false;
     let resizeSession = null;
 
@@ -158,7 +165,23 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
       isDragging = true;
       handleEl?.classList.add('dragging');
       resizeSession = beginResizeSession({ cursor: 'col-resize' });
-      resizeSession.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE, 'opacity', '1');
+      if (useLiveSheet) {
+        resizeSession.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE, 'opacity', '1');
+      } else if (badgeEl) {
+        badgeEl.classList.add('visible');
+      }
+    };
+
+    const flushFrame = () => {
+      rafId = 0;
+      if (useLiveSheet) {
+        if (!resizeSession) return;
+        resizeSession.setLiveRule(RESIZE_SLOTS.SINGLE_CHAT_MAX, '--content-max', `${latestW}px`);
+        resizeSession.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE_AFTER, 'content', `"${latestW}px"`);
+      } else {
+        if (singleChatEl) singleChatEl.style.setProperty(CSS_VAR_SINGLE_PANE_CONTENT_MAX, `${latestW}px`);
+        if (badgeEl) badgeEl.textContent = `${latestW}px`;
+      }
     };
 
     const onPointerMove = (ev) => {
@@ -177,13 +200,20 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
       if (nextW === null) return;
       enterDrag();
       latestW = nextW;
-      if (resizeSession) {
-        resizeSession.setLiveRule(RESIZE_SLOTS.SINGLE_CHAT_MAX, '--content-max', `${nextW}px`);
-        resizeSession.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE_AFTER, 'content', `"${nextW}px"`);
-      }
+      if (!rafId) rafId = requestAnimationFrame(flushFrame);
+    };
+
+    const restoreSingleChatInline = () => {
+      if (!singleChatEl) return;
+      if (prevSingleMax) singleChatEl.style.setProperty(CSS_VAR_SINGLE_PANE_CONTENT_MAX, prevSingleMax, prevSingleMaxPrio);
+      else singleChatEl.style.removeProperty(CSS_VAR_SINGLE_PANE_CONTENT_MAX);
     };
 
     const cleanup = ({ restore = false, commit = false } = {}) => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerCancel);
@@ -197,6 +227,14 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
       if (!restore && commit && latestW !== Math.round(startW)) {
         applyChatContentWidth(latestW);
         writeChatContentWidth(latestW);
+      }
+
+      if (!useLiveSheet) {
+        restoreSingleChatInline();
+        if (badgeEl) {
+          badgeEl.classList.remove('visible');
+          badgeEl.textContent = '';
+        }
       }
 
       handleEl?.classList.remove('dragging');

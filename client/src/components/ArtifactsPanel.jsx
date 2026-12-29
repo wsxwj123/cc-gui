@@ -1126,18 +1126,21 @@ export function ArtifactsPanel() {
   const [contentHeight, setContentHeight] = useState(0);
   const [readingWidth, setReadingWidth] = useState(0);
 
-  // 容器测量均走 rAF 合帧 + 整数去重，不在全局 data-cgui-resizing="1" 期间暂停，确保拖外框/兄弟分隔条时其余子栏实时夹紧
+  // r340: 容器测量均走 rAF 合帧 + 整数去重，在全局 data-cgui-resizing 期间暂停重测避免拖 1px 触发整树 React 重渲染，
+  // 松手后由 cgui:resize-end 一次性同步夹紧。
   useLayoutEffect(() => {
     const el = rootRef.current;
     if (!el) return undefined;
     let raf = 0;
     const measure = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       const w = Math.round(el.clientWidth || 0);
       if (w > 0) setPanelWidth((prev) => (prev === w ? prev : w));
     };
     measure();
     if (typeof ResizeObserver !== 'function') return undefined;
     const ro = new ResizeObserver(() => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       if (raf) cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
         raf = 0;
@@ -1145,9 +1148,11 @@ export function ArtifactsPanel() {
       });
     });
     ro.observe(el);
+    window.addEventListener('cgui:resize-end', measure);
     return () => {
       if (raf) cancelAnimationFrame(raf);
       ro.disconnect();
+      window.removeEventListener('cgui:resize-end', measure);
     };
   }, [hasActiveSession]);
 
@@ -1156,12 +1161,14 @@ export function ArtifactsPanel() {
     if (!el) return undefined;
     let raf = 0;
     const measure = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       const h = Math.round(el.clientHeight || 0);
       if (h > 0) setContentHeight((prev) => (prev === h ? prev : h));
     };
     measure();
     if (typeof ResizeObserver !== 'function') return undefined;
     const ro = new ResizeObserver(() => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       if (raf) cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
         raf = 0;
@@ -1169,9 +1176,11 @@ export function ArtifactsPanel() {
       });
     });
     ro.observe(el);
+    window.addEventListener('cgui:resize-end', measure);
     return () => {
       if (raf) cancelAnimationFrame(raf);
       ro.disconnect();
+      window.removeEventListener('cgui:resize-end', measure);
     };
   }, [hasActiveSession, hasListError, hasArtifacts]);
 
@@ -1182,12 +1191,14 @@ export function ArtifactsPanel() {
     if (!el) return undefined;
     let raf = 0;
     const measure = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       const w = Math.round(el.clientWidth || 0);
       if (w > 0) setReadingWidth((prev) => (prev === w ? prev : w));
     };
     measure();
     if (typeof ResizeObserver !== 'function') return undefined;
     const ro = new ResizeObserver(() => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       if (raf) cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
         raf = 0;
@@ -1195,9 +1206,11 @@ export function ArtifactsPanel() {
       });
     });
     ro.observe(el);
+    window.addEventListener('cgui:resize-end', measure);
     return () => {
       if (raf) cancelAnimationFrame(raf);
       ro.disconnect();
+      window.removeEventListener('cgui:resize-end', measure);
     };
   }, [hasActiveSession, hasListError, hasArtifacts, hasActiveArtifact, wideLayout, viewMode]);
 

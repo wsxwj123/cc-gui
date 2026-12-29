@@ -238,16 +238,22 @@ export function EChartNode({ node }: { node: GenuiEChart }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Resize observer: keep the chart responsive.
+  // Resize observer: keep the chart responsive (pause during panel drag, sync once on cgui:resize-end).
   useEffect(() => {
     if (status !== 'ready') return
     const el = ref.current
     if (el === null) return
-    const ro = new ResizeObserver(() => {
+    const onResize = () => {
+      if (typeof document !== 'undefined' && document.documentElement?.hasAttribute('data-cgui-resizing')) return
       instanceRef.current?.resize()
-    })
+    }
+    const ro = new ResizeObserver(onResize)
     ro.observe(el)
-    return () => { ro.disconnect() }
+    window.addEventListener('cgui:resize-end', onResize)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('cgui:resize-end', onResize)
+    }
   }, [status])
 
   // Update option when the node changes (model re-render). `status` is in

@@ -202,18 +202,25 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
     return () => { alive = false; };
   }, [session?.sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 监听舞台尺寸以驱动四档视口缩放与浮层夹紧
+  // 监听舞台尺寸以驱动四档视口缩放与浮层夹紧（r340: 拖拽期暂停 RO，松手由 cgui:resize-end 一次性同步）
   useEffect(() => {
     const el = stageRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return undefined;
     const measure = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       const rect = el.getBoundingClientRect();
-      setStageSize({ width: Math.floor(rect.width), height: Math.floor(rect.height) });
+      const width = Math.floor(rect.width);
+      const height = Math.floor(rect.height);
+      setStageSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
     };
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => ro.disconnect();
+    window.addEventListener('cgui:resize-end', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', measure);
+    };
   }, [Boolean(session)]);
 
   const activePreset = viewportPresetOf(viewport);
