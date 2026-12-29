@@ -408,7 +408,9 @@ export function normalizeMessagesForCompat(body) {
 // 剔除变空消息并合并因此产生的相邻同角色消息，用于同 Key 原地单次重试（保留请求顶层 thinking 开关）。
 const THINKING_SIG_PAIR_RE = /\b(?:redacted_)?thinking\b[^\r\n]{0,80}\bsignature\b|\bsignature\b[^\r\n]{0,80}\b(?:redacted_)?thinking\b/i;
 const THINKING_SIG_REASON_RE = /\b(?:required|empty|invalid|blank|missing|mismatch|malformed|corrupt(?:ed)?|unrecognized|cannot be empty)\b/i;
-export const isThinkingSignature400 = (s) => THINKING_SIG_PAIR_RE.test(s) && THINKING_SIG_REASON_RE.test(s);
+export const isThinkingSignature400 = (s) => String(s ?? '')
+  .split(/\r?\n|\r/)
+  .some((line) => THINKING_SIG_PAIR_RE.test(line) && THINKING_SIG_REASON_RE.test(line));
 
 export function stripAllThinkingFromAnthropicBody(body) {
   let parsed;
@@ -857,7 +859,10 @@ async function handle(req, clientRes) {
       };
       await respondMessagesOk(upstreamResp, clientRes, ct, wantStream, innerCtx);
       if (preStreamErr) {
-        const hit = extractUpstreamError(preStreamErr.obj) || { codeStatus: null, message: summarizeUpstreamBody(preStreamErr.obj, matcher), codes: [] };
+        const rawHit = extractUpstreamError(preStreamErr.obj);
+        const hit = (rawHit && isMeaningfulStructuredError(rawHit, preStreamErr.obj))
+          ? rawHit
+          : { codeStatus: null, message: summarizeUpstreamBody(preStreamErr.obj, matcher), codes: [] };
         const effCodeStatus = preStreamErr.overrideStatus ?? hit.codeStatus;
         const diag = diagnoseUpstreamError({
           status: 200,
@@ -1984,7 +1989,10 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       abortProxyTiming(timingEntry);
       stopReading();
       const { obj, data } = fatal;
-      const hit = (obj && extractUpstreamError(obj)) || { message: summarizeUpstreamBody(obj ?? data, matcher) };
+      const rawHit = obj && extractUpstreamError(obj);
+      const hit = (rawHit && isMeaningfulStructuredError(rawHit, obj))
+        ? rawHit
+        : { message: summarizeUpstreamBody(obj ?? data, matcher) };
       const type = isPlainObject(obj?.error) && typeof obj.error.type === 'string' ? obj.error.type : 'api_error';
       ctx.trace?.finish({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: hit.message });
       sendUpstreamError(clientRes, { status: 502, message: hit.message, type, noRetry: true, secrets: matcher });
@@ -2003,7 +2011,10 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
 
   const finishTraceOkBodyError = (obj) => {
     if (!ctx.trace) return;
-    const hit = extractUpstreamError(obj) || { message: summarizeUpstreamBody(obj, matcher), codes: [] };
+    const rawHit = extractUpstreamError(obj);
+    const hit = (rawHit && isMeaningfulStructuredError(rawHit, obj))
+      ? rawHit
+      : { message: summarizeUpstreamBody(obj, matcher), codes: [] };
     const diag = diagnoseUpstreamError({ status: 200, codeStatus: hit.codeStatus, message: hit.message, codes: hit.codes, contentType: 'application/json', startedAt: ctx.startedAt });
     ctx.trace.finish({ status: 'error', httpStatus: diag.status, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: hit.message });
   };
@@ -2211,7 +2222,10 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
             ctx.onPreStreamError(j, statusForErrorType(isPlainObject(j.error) ? j.error.type : undefined));
             return;
           }
-          const hit = extractUpstreamError(j) || { message: summarizeUpstreamBody(j, matcher), codes: [] };
+          const rawHit = extractUpstreamError(j);
+          const hit = (rawHit && isMeaningfulStructuredError(rawHit, j))
+            ? rawHit
+            : { message: summarizeUpstreamBody(j, matcher), codes: [] };
           const cls = classifyUpstreamError({ status: statusForErrorType(isPlainObject(j.error) ? j.error.type : undefined), message: hit.message, codes: hit.codes, startedAt: ctx.startedAt });
           const diag = diagnoseUpstreamError({ status: cls.status, message: hit.message, codes: hit.codes, contentType: 'application/json', startedAt: ctx.startedAt });
           ctx.trace?.finish({ status: 'error', httpStatus: cls.status, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: hit.message });

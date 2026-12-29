@@ -1337,7 +1337,7 @@ const QUOTA_CODES = new Set([
   'insufficient_funds', 'arrearage',
 ]);
 const QUOTA_TEXT_RE = /余额不足|余额已耗尽|欠费|额度不足|额度已用尽|\binsufficient(?:\s+account)?[\s_]+balance\b|\bcredit\s+balance\b|\binsufficient[\s_]+funds\b/i;
-const QUOTA_400_TEXT_RE = /\b(?:insufficient\s+(?:balance|quota|funds)|credit\s+balance\s+is\s+too\s+low)\b|账户余额不足|账户欠费|余额已耗尽|额度已用尽/i;
+const QUOTA_400_TEXT_RE = /\b(?:insufficient[\s_]+(?:account[\s_]+)?balance|insufficient[\s_]+(?:quota|funds)|credit[\s_]+balance\s+is\s+too\s+low)\b|账户余额不足|账户欠费|余额已耗尽|额度已用尽/i;
 
 export const UPSTREAM_ERROR_CATEGORIES = Object.freeze([
   'headers_timeout',
@@ -1470,13 +1470,13 @@ export function diagnoseUpstreamError({
     return finalize({ category: 'auth_invalid', outStatus: 401, baseNoRetry: true, baseFailoverable: true, keyStateHint: 'invalid' });
   }
 
-  // #4 quota_exhausted（严格按状态码桶收紧 400 桶；HTTP 500 命中额度亦优先归 429 quota_exhausted，与 classifyUpstreamError 口径一致）
+  // #4 quota_exhausted（严格按状态码桶收紧 400 与 500 桶，避免普通 500 含裸词 credit balance 被误杀为额度耗尽并冷却切 Key）
   const quotaBy402 = effStatus === 402;
-  const quotaByGeneralBucket = (effStatus === 403 || effStatus === 429 || effStatus === 500 || (is200Error && effStatus !== 400))
+  const quotaByGeneralBucket = (effStatus === 403 || effStatus === 429 || (is200Error && effStatus !== 400 && effStatus !== 500))
     && (hasCode(QUOTA_CODES) || QUOTA_TEXT_RE.test(msg));
-  const quotaBy400Bucket = effStatus === 400
+  const quotaByTightBucket = (effStatus === 400 || effStatus === 500)
     && (hasCode(QUOTA_CODES) || QUOTA_400_TEXT_RE.test(msg));
-  if (quotaBy402 || quotaByGeneralBucket || quotaBy400Bucket) {
+  if (quotaBy402 || quotaByGeneralBucket || quotaByTightBucket) {
     return finalize({ category: 'quota_exhausted', outStatus: 429, baseNoRetry: true, baseFailoverable: true, keyStateHint: 'cooling_long' });
   }
 
@@ -1734,7 +1734,10 @@ export function sendNotReplyError(res, raw, ctx, summaryOverride, extraHeaders =
 // 带 400-599 数字码的按该码归类,没有的回 502(额度类 429)+ 别重试。rewrite(上下文超限改写)只在最终状态不是 429 时用:
 // 某些中转把限流写成 too many tokens,改写会让命令行误触发压缩而非退避。
 export function sendOkBodyError(res, obj, ctx, rewrite, extraHeaders = {}) {
-  const hit = extractUpstreamError(obj) || { codeStatus: null, message: summarizeUpstreamBody(obj, ctx.secrets), codes: [] };
+  const rawHit = extractUpstreamError(obj);
+  const hit = (rawHit && isMeaningfulStructuredError(rawHit, obj))
+    ? rawHit
+    : { codeStatus: null, message: summarizeUpstreamBody(obj, ctx.secrets), codes: [] };
   const cls = classifyUpstreamError({ status: hit.codeStatus ?? 502, message: hit.message, codes: hit.codes, notReply: hit.codeStatus === null, startedAt: ctx.startedAt });
   const diag = diagnoseUpstreamError({ status: 200, codeStatus: hit.codeStatus, message: hit.message, codes: hit.codes, contentType: 'application/json', notReply: false, startedAt: ctx.startedAt });
   const headers = { ...buildDiagHeaders(diag, ctx?.failoverTried || 0), ...extraHeaders };

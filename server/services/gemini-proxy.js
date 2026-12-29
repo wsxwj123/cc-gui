@@ -2273,7 +2273,7 @@ async function handle(req, clientRes) {
         const pe = extractGeminiUpstreamError(outcome.preStreamError, null);
         const diag = diagnoseUpstreamError({
           status: 200,
-          codeStatus: pe.embeddedCode,
+          codeStatus: pe.embeddedCode === null ? null : pe.effectiveStatus,
           message: pe.message,
           codes: pe.codes,
           contentType: 'application/json',

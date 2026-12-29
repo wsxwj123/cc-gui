@@ -1623,7 +1623,13 @@ export function extractGeminiUpstreamError(rawTextOrObj, httpStatus = 500) {
     errObj = parsed.error;
   }
 
-  const embeddedCode = (Number.isInteger(errObj?.code) && errObj.code >= 400 && errObj.code <= 599) ? errObj.code : null;
+  let embeddedCode = null;
+  if (Number.isInteger(errObj?.code) && errObj.code >= 400 && errObj.code <= 599) {
+    embeddedCode = errObj.code;
+  } else if (typeof errObj?.code === 'string' && /^\s*\d+\s*$/.test(errObj.code)) {
+    const n = Number(errObj.code);
+    if (Number.isInteger(n) && n >= 400 && n <= 599) embeddedCode = n;
+  }
   const baseStatus = (httpStatus === undefined || httpStatus === null)
     ? (embeddedCode ?? 502)
     : (Number.isInteger(httpStatus) ? httpStatus : (embeddedCode ?? 500));
@@ -1705,6 +1711,7 @@ export function extractGeminiUpstreamError(rawTextOrObj, httpStatus = 500) {
       (typeof errObj.message === 'string' && errObj.message.trim() !== '')
       || embeddedCode !== null
       || (typeof errObj.status === 'string' && errObj.status.trim() !== '')
+      || codes.length > 0
     ),
   );
 

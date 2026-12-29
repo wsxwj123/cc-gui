@@ -547,6 +547,21 @@ ok('r350 HTTP 500 归 gateway_transient、10000 vs 10001ms 边界、15s 额度 5
   assert.equal(dQuotaSnake.noRetry, true);
   assert.equal(dQuotaSnake.failoverable, false);
 
+  const dCreditSvc = diagnoseUpstreamError({
+    status: 500, message: 'Internal error while querying credit balance service', startedAt: now - 200, now,
+  });
+  assert.equal(dCreditSvc.category, 'gateway_transient');
+  assert.equal(dCreditSvc.status, 500);
+  assert.equal(dCreditSvc.failoverable, false, '普通 500 含裸词 credit balance 不得误杀为额度耗尽并切 Key');
+  assert.equal(dCreditSvc.noRetry, false);
+  const dCreditSvc200 = diagnoseUpstreamError({
+    status: 200, codeStatus: 500, message: 'Internal error while querying credit balance service', startedAt: now - 15_000, now,
+  });
+  assert.equal(dCreditSvc200.category, 'gateway_transient');
+  assert.equal(dCreditSvc200.status, 500);
+  assert.equal(dCreditSvc200.failoverable, false);
+  assert.equal(dCreditSvc200.noRetry, true);
+
   for (const bad of ['{}', '{"foo":"bar"}', '{"error":""}', '{"error":"   "}', '{"error":null}', '{"error":{}}', '{"error":{"message":"   "}}', '{"detail":""}', '{"detail":"   "}']) {
     const r = reasonFromBodyText(bad, []);
     assert.equal(r.format, 'text', `退化 JSON 应降回 text: ${bad}`);
@@ -589,6 +604,30 @@ await runAsync('r350 gemini-proxy preStreamError 200+code:500 与无码 200+erro
     assert.equal(r.status, 502);
     assert.equal(r.headers.get('x-cgui-error-category'), 'unknown');
     assert.equal(r.headers.get('x-should-retry'), 'false');
+
+    up.set((_q, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('data: {"error":{"code":400,"status":"RESOURCE_EXHAUSTED","message":"quota hit"}}\n\n');
+    });
+    r = await post();
+    assert.equal(r.status, 429);
+    assert.equal(r.headers.get('x-cgui-error-category'), 'rate_limited');
+
+    up.set((_q, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('data: {"error":{"code":400,"status":"INVALID_ARGUMENT","message":"blocked","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_IP_ADDRESS_BLOCKED"}]}}\n\n');
+    });
+    r = await post();
+    assert.equal(r.status, 403);
+    assert.equal(r.headers.get('x-cgui-error-category'), 'auth_forbidden');
+
+    up.set((_q, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('data: {"error":{"code":"500","message":"boom"}}\n\n');
+    });
+    r = await post();
+    assert.equal(r.status, 500);
+    assert.equal(r.headers.get('x-cgui-error-category'), 'gateway_transient');
   } finally {
     await stopGeminiProxy();
     await up.close();

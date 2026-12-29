@@ -349,6 +349,13 @@ assert.equal(hOff['Accept-Encoding'], 'identity');
   const eStrCode = extractGeminiUpstreamError({ error: { code: 'insufficient_balance', type: 'billing_error', message: 'empty' } }, 500);
   assert.deepEqual(eStrCode.codes, ['insufficient_balance', 'billing_error']);
   assert.equal(eStrCode.embeddedCode, null);
+  assert.equal(eStrCode.hasStructuredError, true);
+  const eStrOnlyCode = extractGeminiUpstreamError({ error: { code: 'insufficient_balance' } }, 500);
+  assert.equal(eStrOnlyCode.hasStructuredError, true);
+  const eStrHttpCode = extractGeminiUpstreamError({ error: { code: '500', message: 'boom' } }, null);
+  assert.equal(eStrHttpCode.hasStructuredError, true);
+  assert.equal(eStrHttpCode.embeddedCode, 500);
+  assert.equal(eStrHttpCode.effectiveStatus, 500);
 
   // systemInstruction 数组保留独立 text parts
   const sysReq = anthropicToGeminiRequest({
@@ -391,9 +398,11 @@ assert.equal(hOff['Accept-Encoding'], 'identity');
     'missing api_key signature',
     'signature cannot be empty',
     'thinking mode requires budget_tokens',
+    'thinking signature\nmissing',
   ]) {
     assert.equal(isThinkingSignature400(neg), false, `不得误伤非思考签名 400: ${neg}`);
   }
+  assert.equal(isThinkingSignature400('first line ok\nredacted_thinking signature invalid'), true);
 
   const stripped = stripAllThinkingFromAnthropicBody(Buffer.from(JSON.stringify({
     thinking: { type: 'enabled', budget_tokens: 1024 },
