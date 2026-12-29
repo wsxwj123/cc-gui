@@ -398,7 +398,7 @@ test('T18 [B18] 归档父会话时活跃支线在默认活跃列表带标识可�
   expect(JSON.stringify(chatOk.events)).toContain('R345_REPLY');
 
   // 切换至「仅看已归档」视图 -> 已归档的 A 出现，且已归档支线 B2 仍归属在 A 下方
-  const viewBtn = page.locator('[data-cgui="sidebar"]').getByRole('button', { name: /筛选|视图|已归档|更多/ }).first();
+  const viewBtn = page.locator('[data-cgui="sidebar"]').getByRole('button', { name: /筛选|视图|已归档/ }).first();
   await viewBtn.click();
   await page.getByText('仅看已归档').first().click();
   await page.keyboard.press('Escape');

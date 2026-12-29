@@ -730,26 +730,16 @@ test.describe('r302-sidebar-pin-filter 前端 WebKit 黑盒验收', () => {
     await expect(pinnedSection(page), '隐藏列表请求失败时绝不锁死置顶区，仍应展示置顶项').toContainText(M.alpha.name, { timeout: 15_000 });
     await page.unroute('**/api/prefs/hidden-projects');
 
-    // ③ 显式置顶 Worktree 工作区 W，在无筛选态通过视图菜单关闭隔离工作树显示后仍在置顶区保持可见（r352 迁入视图筛选菜单）
+    // ③ 显式置顶 Worktree 工作区 W，在无筛选态关闭 WT 按钮后仍在置顶区保持可见
     await api('PUT', '/api/prefs/pinned', { kind: 'project', id: M.wt.hash, pinned: true });
     await page.reload({ waitUntil: 'domcontentloaded' });
     await expect(page.locator('[data-cgui="project-row"]').first()).toBeVisible({ timeout: 15_000 });
-    const legacyWtBtn = sidebar(page).getByRole('button', { name: /Worktree/i }).first();
-    if (await legacyWtBtn.isVisible().catch(() => false)) {
-      if ((await legacyWtBtn.getAttribute('aria-pressed')) === 'true') await legacyWtBtn.click();
-    } else {
-      await openViewMenu(page);
-      const wtItem = page.locator('[role="menuitemcheckbox"], [role="menuitem"], button, label').filter({ hasText: /隔离|独立分支|工作树|Worktree/i }).first();
-      await expect(wtItem, '侧栏视图筛选菜单应包含显示隔离工作树目录开关').toBeVisible({ timeout: 8_000 });
-      const isChecked = await wtItem.evaluate((el) => (
-        el.getAttribute('aria-checked') === 'true'
-        || el.getAttribute('aria-pressed') === 'true'
-        || Boolean(el.querySelector('input:checked'))
-      ));
-      if (isChecked) await wtItem.click();
-      await page.keyboard.press('Escape');
+    const wtBtn = sidebar(page).getByRole('button', { name: /Worktree/i }).first();
+    await expect(wtBtn, '侧栏顶部应有 Worktree(WT) 切换按钮').toBeVisible({ timeout: 8_000 });
+    if ((await wtBtn.getAttribute('aria-pressed')) === 'true') {
+      await wtBtn.click();
     }
-    await expect(pinnedSection(page), '无筛选态关闭隔离工作树显示后，被显式置顶的 Worktree 仍应在置顶区可见')
+    await expect(pinnedSection(page), '无筛选态关闭 WT 按钮后，被显式置顶的 Worktree 仍应在置顶区可见')
       .toContainText(M.wt.name, { timeout: 10_000 });
   });
 
