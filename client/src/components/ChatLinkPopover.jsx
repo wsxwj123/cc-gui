@@ -188,7 +188,7 @@ function FileLinkSvgIcon({ icon, tone }) {
   }
 }
 
-function FileLinkBadge({ spec }) {
+export function FileLinkBadge({ spec }) {
   if (!spec) return null;
   if (spec.kind === 'badge') {
     return (

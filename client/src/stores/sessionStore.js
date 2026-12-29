@@ -2491,6 +2491,20 @@ export const useStore = create((set, get) => ({
     try { return localStorage.getItem('cgui-chat-mode') === '1'; } catch { return false; }
   })(),
 
+  // r349: 空间呼吸密度（紧凑 / 标准 / 疏朗）与首页动效模式（正常 / 定格）
+  uiDensity: (() => {
+    try {
+      const v = localStorage.getItem('cgui-ui-density');
+      return (v === 'compact' || v === 'balanced' || v === 'relaxed') ? v : 'balanced';
+    } catch { return 'balanced'; }
+  })(),
+
+  homeMotion: (() => {
+    try {
+      return localStorage.getItem('cgui-home-motion') === 'reduced' ? 'reduced' : 'normal';
+    } catch { return 'normal'; }
+  })(),
+
   // 简洁首页(全局,localStorage):开启后单屏首页也隐藏热力图与用量概览,仅保留
   // 问候语与输入框,避免遮挡人物/主题皮肤背景。默认关。
   hideHomeUsage: (() => {
@@ -3582,8 +3596,26 @@ export const useStore = create((set, get) => ({
 
 
   setChatMode: (on) => {
-    set({ chatMode: !!on });
-    try { localStorage.setItem('cgui-chat-mode', on ? '1' : '0'); } catch {}
+    const next = !!on;
+    set({ chatMode: next });
+    try { localStorage.setItem('cgui-chat-mode', next ? '1' : '0'); } catch {}
+    try { document.documentElement?.setAttribute('data-chat-mode', next ? 'pure' : 'dev'); } catch {}
+    try { window.dispatchEvent(new CustomEvent('cgui:view-density-change', { detail: { chatMode: next } })); } catch {}
+  },
+
+  setUiDensity: (density) => {
+    const next = (density === 'compact' || density === 'balanced' || density === 'relaxed') ? density : 'balanced';
+    set({ uiDensity: next });
+    try { localStorage.setItem('cgui-ui-density', next); } catch {}
+    try { document.documentElement?.setAttribute('data-density', next); } catch {}
+    try { window.dispatchEvent(new CustomEvent('cgui:view-density-change', { detail: { density: next } })); } catch {}
+  },
+
+  setHomeMotion: (motion) => {
+    const next = motion === 'reduced' ? 'reduced' : 'normal';
+    set({ homeMotion: next });
+    try { localStorage.setItem('cgui-home-motion', next); } catch {}
+    try { document.documentElement?.setAttribute('data-home-motion', next); } catch {}
   },
 
   setHideHomeUsage: (on) => {

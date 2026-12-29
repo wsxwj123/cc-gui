@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from 'react';
+import { useStore } from '../stores/sessionStore.js';
 import {
   buildLayeredScrubberItems,
   resolveLayeredLayoutConfig,
@@ -50,6 +51,8 @@ function bandEdgeOpacity(item, isHovered) {
 export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpToTurn, scope = null }) {
   const rootRef = useRef(null);
   const cardRef = useRef(null);
+  const chatMode = useStore((s) => s.chatMode);
+  const uiDensity = useStore((s) => s.uiDensity);
   const turnsRef = useRef(turns);
   turnsRef.current = turns;
 
@@ -161,16 +164,23 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
 
   useEffect(() => {
     const el = containerRef.current;
-    if (!el) return;
+    if (!el) return undefined;
+    let rafId = 0;
     const onObs = () => {
       if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
-      measure();
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+        measure();
+      });
     };
     const ro = new ResizeObserver(onObs);
     ro.observe(el);
     window.addEventListener('resize', onObs);
     window.addEventListener('cgui:resize-end', measure);
     return () => {
+      if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
       window.removeEventListener('resize', onObs);
       window.removeEventListener('cgui:resize-end', measure);
@@ -239,6 +249,16 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
       }
     };
   }, [containerRef, syncFocusFromScroll, firstUuid, lastUuid]);
+
+  // r349 M6: 切换纯聊天模式或空间呼吸密度后下一帧重算刻度轨道与视口焦点，消除位置漂移
+  useEffect(() => {
+    if (!hasMultipleTurns) return undefined;
+    const raf = requestAnimationFrame(() => {
+      measure();
+      syncFocusFromScroll();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [chatMode, uiDensity, hasMultipleTurns, measure, syncFocusFromScroll]);
 
   // 卸载统一清理所有在途定时器、rAF 与锁。
   useEffect(() => () => clearTransientState(), [clearTransientState]);
@@ -434,7 +454,7 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
   const maxCardW = box.paneWidth > 0 ? Math.max(180, box.paneWidth - 44) : 304;
   const previewCardW = Math.min(272, maxCardW);
   const groupCardW = Math.min(304, maxCardW);
-  const bandBarH = Math.min(14, Math.max(8, layoutConfig.bandSlot - 4));
+  const bandBarH = Math.min(13, Math.max(10, layoutConfig.bandSlot - 3));
 
   return (
     <div
@@ -537,7 +557,9 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
           }
 
           const isHov = hovered?.kind === 'dot' && hovered.index === item.index;
-          const size = item.isActive ? 6 : (isHov ? 7 : 5);
+          const distFromHover = hovered?.kind === 'dot' ? Math.abs(hovered.index - item.index) : 99;
+          const waveBoost = distFromHover <= 2 ? Math.cos((distFromHover / 2.5) * (Math.PI / 2)) * 2.4 : 0;
+          const size = Number((Math.max(item.isActive ? 6 : 5, 5 + waveBoost)).toFixed(1));
           return (
             <div
               key={item.key}

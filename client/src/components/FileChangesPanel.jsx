@@ -10,6 +10,7 @@ import {
 import { usePanelScope } from './PanelScopeContext.jsx';
 import { detectDuplicateBasenames, formatSmartFileParts } from '../utils/fileLabel.js';
 import { basenameCrossPlatform } from '../utils/contextChips.js';
+import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import {
   formatAnnotationsForPrompt,
   clampSessionAnnotations,
@@ -85,8 +86,16 @@ function ChangeItem({
   annotations = EMPTY_ANNOTATIONS,
   onAddAnnotation,
   onDeleteAnnotation,
+  forceExpandNonce = 0,
 }) {
   const [expanded, setExpanded] = useState(false);
+  const itemRef = useRef(null);
+  useEffect(() => {
+    if (forceExpandNonce > 0) {
+      setExpanded(true);
+      try { itemRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); } catch {}
+    }
+  }, [forceExpandNonce]);
   const [busy, setBusy] = useState(null);
   const [reverted, setReverted] = useState(false);
   // AZ13:回滚成功原本只把 hover-only 图标变勾,鼠标移开就看不见 → 用户感知不到成功。
@@ -162,7 +171,7 @@ function ChangeItem({
   const detail = isBash ? change.command : change.file;
 
   return (
-    <div className={`group border rounded-lg overflow-hidden animate-fade-up ${reviewed ? 'border-success/25 bg-success/5' : 'border-canvas-deep'}`}>
+    <div ref={itemRef} className={`group border rounded-lg overflow-hidden animate-fade-up ${reviewed ? 'border-success/25 bg-success/5' : 'border-canvas-deep'}`}>
       <div
         role="button"
         tabIndex={0}
@@ -298,6 +307,13 @@ export function FileChangesPanel({ sessionId, projectHash }) {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
   const [reviewedMap, setReviewedMap] = useState({});
+  const [focusExpandMap, setFocusExpandMap] = useState({});
+  const [focusNotice, setFocusNotice] = useState('');
+  const pendingFocusRef = useRef(
+    typeof window !== 'undefined' && window.__cguiPendingChangesFocus
+      ? window.__cguiPendingChangesFocus
+      : null,
+  );
   const storageKey = sessionId ? `cgui-file-review-${sessionId}` : null;
 
   // r329: 按 sessionId 隔离存储 Diff 行内批注（Map 结构 + sessionStorage 持久化），
@@ -565,12 +581,98 @@ export function FileChangesPanel({ sessionId, projectHash }) {
 
   useEffect(() => { fetchChanges(); }, [sessionId, projectHash]);
 
+  // r349 M6: 监听回复末尾审查条 cgui:changes-focus，精准定位并展开对应文件 Diff（无逐行 Diff 时给出优雅降级提示）
+  const applyPendingFocus = useCallback((target, list) => {
+    if (!target || !Array.isArray(list)) return;
+    if (target.sessionId && sessionId && target.sessionId !== sessionId) return;
+    const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const targetFp = norm(target.filePath);
+    const targetRel = norm(target.relPath);
+    const targetName = String(target.fileName || '').trim().toLowerCase();
+    const hit = list.find((c) => {
+      if (!c || c.type === 'bash' || !c.file) return false;
+      const cf = norm(c.file);
+      if (targetFp && cf === targetFp) return true;
+      if (targetRel && (cf === targetRel || cf.endsWith(`/${targetRel}`))) return true;
+      if (targetName && (cf === targetName || cf.endsWith(`/${targetName}`))) return true;
+      return false;
+    });
+    pendingFocusRef.current = null;
+    if (typeof window !== 'undefined') delete window.__cguiPendingChangesFocus;
+    if (!hit) {
+      setFocusNotice(`未能匹配到「${target.fileName || target.relPath || target.filePath || '目标文件'}」的逐行 Diff（可能已被删除或无可比对快照）`);
+      return;
+    }
+    const key = reviewKey(hit);
+    setFocusExpandMap((prev) => ({ ...prev, [key]: (prev[key] || 0) + 1 }));
+    setFocusNotice(hit.diff ? '' : `「${target.fileName || hit.file}」暂无逐行 Diff，已展开变更摘要`);
+  }, [sessionId]);
+
+  useEffect(() => {
+    const onFocus = (e) => {
+      const d = e?.detail;
+      if (!d) return;
+      pendingFocusRef.current = d;
+      if (!loading) applyPendingFocus(d, changes);
+    };
+    window.addEventListener('cgui:changes-focus', onFocus);
+    return () => window.removeEventListener('cgui:changes-focus', onFocus);
+  }, [loading, changes, applyPendingFocus]);
+
+  useEffect(() => {
+    if (!loading && pendingFocusRef.current) {
+      applyPendingFocus(pendingFocusRef.current, changes);
+    }
+  }, [loading, changes, applyPendingFocus]);
+
   const duplicateBasenames = useMemo(
     () => detectDuplicateBasenames(
       changes.filter((c) => c && c.type !== 'bash' && c.file).map((c) => c.file),
     ),
     [changes],
   );
+
+  const splitRootRef = useRef(null);
+  const [panelW, setPanelW] = useState(0);
+  const [listPaneW, setListPaneW] = useState(() => getLayoutDim('subChangesW', 180));
+  useEffect(() => {
+    const el = splitRootRef.current;
+    if (!el) return undefined;
+    const measure = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      const w = Math.round(el.clientWidth || 0);
+      if (w > 0) setPanelW((prev) => (prev === w ? prev : w));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    window.addEventListener('cgui:resize-end', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', measure);
+    };
+  }, [loading, loadError, changes.length]);
+  useEffect(() => {
+    const onReset = () => {
+      setListPaneW(180);
+      splitRootRef.current?.style?.setProperty('--cgui-dim-sub-changes-w', '180px');
+    };
+    window.addEventListener('cgui:layout-dims-reset', onReset);
+    return () => window.removeEventListener('cgui:layout-dims-reset', onReset);
+  }, []);
+  const changesSplitDrag = useBoundaryDrag({
+    axis: 'x',
+    dimKey: 'subChangesW',
+    cssVar: '--cgui-dim-sub-changes-w',
+    targetRef: splitRootRef,
+    min: 120,
+    max: 360,
+    defaultValue: 180,
+    getStartValue: () => listPaneW,
+    onCommit: (nextW) => setListPaneW(nextW),
+    onReset: (defW) => setListPaneW(defW),
+  });
 
   if (loading) {
     return (
@@ -597,8 +699,11 @@ export function FileChangesPanel({ sessionId, projectHash }) {
     );
   }
 
-  return (
-    <div className="space-y-1.5">
+  const wideTwoCol = panelW >= 520;
+  const groupedChanges = groupByTurn(changes);
+
+  const mainDiffColumn = (
+    <div className="space-y-1.5 min-w-0">
       <div className="flex items-center justify-between mb-2">
         <span className="text-[0.75rem] text-ink-faint font-mono">
           {changes.filter((change) => reviewedMap[reviewKey(change)]).length}/{changes.length} 已审查
@@ -623,6 +728,11 @@ export function FileChangesPanel({ sessionId, projectHash }) {
           </button>
         </div>
       </div>
+      {focusNotice && (
+        <div role="status" data-testid="file-changes-focus-notice" className="mb-2 rounded-md border border-canvas-deep bg-canvas-warm/70 px-2.5 py-1.5 text-[0.75rem] text-ink-muted font-body">
+          {focusNotice}
+        </div>
+      )}
       {sessionAnnotations.length > 0 && (
         <div
           data-testid="diff-annotations-summary"
@@ -660,7 +770,7 @@ export function FileChangesPanel({ sessionId, projectHash }) {
           )}
         </div>
       )}
-      {groupByTurn(changes).map((group) => (
+      {groupedChanges.map((group) => (
         <div key={group.turnIndex} className="space-y-1.5">
           <div className="flex items-center gap-2 px-1 pt-2 pb-1 border-b border-canvas-deep/40">
             <span className="text-[0.75rem] font-mono text-accent shrink-0">回合 {group.turnIndex || '—'}</span>
@@ -683,11 +793,62 @@ export function FileChangesPanel({ sessionId, projectHash }) {
                 annotations={annotationsByChange.get(cKey) || EMPTY_ANNOTATIONS}
                 onAddAnnotation={(note) => addAnnotation(cKey, change.file, note)}
                 onDeleteAnnotation={deleteAnnotation}
+                forceExpandNonce={focusExpandMap[cKey] || 0}
               />
             );
           })}
         </div>
       ))}
+    </div>
+  );
+
+  return (
+    <div
+      ref={splitRootRef}
+      style={{ '--cgui-dim-sub-changes-w': `${listPaneW}px` }}
+      className={wideTwoCol ? 'flex h-full min-h-0 min-w-0 overflow-hidden' : 'min-w-0'}
+    >
+      {wideTwoCol ? (
+        <>
+          <div
+            style={{ width: 'var(--cgui-dim-sub-changes-w, 180px)' }}
+            className="shrink-0 min-w-0 overflow-y-auto pr-2 space-y-1 border-r border-canvas-deep/50"
+          >
+            <div className="px-1.5 py-1 text-[0.6875rem] font-medium text-ink-faint font-body">
+              变更文件（{changes.length}）
+            </div>
+            {changes.map((c, idx) => {
+              const cKey = reviewKey(c);
+              const name = c.file ? basenameCrossPlatform(c.file) : (c.command || '变更');
+              const isRev = Boolean(reviewedMap[cKey]);
+              return (
+                <button
+                  key={cKey || idx}
+                  type="button"
+                  onClick={() => setFocusExpandMap((prev) => ({ ...prev, [cKey]: Date.now() }))}
+                  title={c.file || c.command || ''}
+                  className={`w-full text-left px-2 py-1 rounded-md text-[0.75rem] font-mono truncate transition-colors ${
+                    isRev ? 'text-ink-faint hover:bg-canvas-warm' : 'text-ink-soft hover:text-ink hover:bg-canvas-warm'
+                  }`}
+                >
+                  {name}
+                </button>
+              );
+            })}
+          </div>
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            data-testid="sub-panel-resizer"
+            title="拖动调整变更文件列表宽度（双击复位）"
+            className="cgui-sub-resizer-v"
+            {...changesSplitDrag.handleProps}
+          />
+          <div className="flex-1 min-w-0 overflow-y-auto pl-2.5">
+            {mainDiffColumn}
+          </div>
+        </>
+      ) : mainDiffColumn}
     </div>
   );
 }

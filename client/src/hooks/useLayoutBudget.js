@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { beginResizeSession, hasActiveCustomSkin, RESIZE_SLOTS } from '../utils/resizeGuard.js';
+import { getLayoutDim, setLayoutDim } from '../utils/layoutDims.js';
+import { showDragBadge, hideDragBadge } from './useBoundaryDrag.js';
 import {
   MIN_PANEL_WIDTH,
   MAX_PANEL_WIDTH,
@@ -53,7 +55,11 @@ export function useLayoutBudget({
   activeTabIndex = 0,
   recentPaneOrder = [],
 }) {
-  const [rightWidth, setRightWidth] = useState(() => readUnifiedRightPanelWidth());
+  const [rightWidth, setRightWidth] = useState(() => {
+    const v1 = getLayoutDim('rightW', null);
+    if (Number.isFinite(v1)) return clampPanelWidth(v1, DEFAULT_RIGHT_PANEL_WIDTH);
+    return readUnifiedRightPanelWidth();
+  });
   const rightWidthRef = useRef(rightWidth);
   rightWidthRef.current = rightWidth;
 
@@ -163,12 +169,25 @@ export function useLayoutBudget({
   ]);
 
   const userSizedRef = useRef((() => {
+    if (Number.isFinite(getLayoutDim('rightW', null))) return true;
     try {
       return localStorage.getItem('cgui-right-panel-width') != null;
     } catch {
       return false;
     }
   })());
+
+  useEffect(() => {
+    const onResetAll = () => {
+      userSizedRef.current = false;
+      rightWidthRef.current = DEFAULT_RIGHT_PANEL_WIDTH;
+      setRightWidth(DEFAULT_RIGHT_PANEL_WIDTH);
+      const shellEl = rightShellRef?.current;
+      if (shellEl) shellEl.style.width = `${DEFAULT_RIGHT_PANEL_WIDTH}px`;
+    };
+    window.addEventListener('cgui:layout-dims-reset', onResetAll);
+    return () => window.removeEventListener('cgui:layout-dims-reset', onResetAll);
+  }, [rightShellRef]);
 
   useLayoutEffect(() => {
     const shellEl = rightShellRef?.current;
@@ -191,13 +210,21 @@ export function useLayoutBudget({
   }, []);
 
   const onRightPanelDrag = useCallback((e) => {
-    if (e.button !== 0 || e.ctrlKey) return;
+    if (e.pointerType !== 'touch' && (e.button !== 0 || e.ctrlKey)) return;
     const id = rightPanelIdRef.current;
     if (!id) return;
     e.preventDefault();
     activeDragCleanupRef.current?.();
 
+    const handleEl = e.currentTarget;
+    const pointerId = typeof e.pointerId === 'number' ? e.pointerId : null;
+    if (pointerId !== null) {
+      try { handleEl?.setPointerCapture?.(pointerId); } catch {}
+    }
+
     const startX = e.clientX;
+    let lastClientX = e.clientX;
+    let lastClientY = e.clientY;
     const shellEl = rightShellRef?.current || null;
     const curBudget = budgetRef.current;
     const isOverlay = Boolean(curBudget?.rightOverlay);
@@ -234,6 +261,7 @@ export function useLayoutBudget({
     const prevInlineW = shellEl ? shellEl.style.getPropertyValue('width') : '';
     const prevInlinePrio = shellEl ? shellEl.style.getPropertyPriority('width') : '';
     const resizeSession = beginResizeSession({ cursor: 'col-resize' });
+    showDragBadge(`${latestW} px`, lastClientX, lastClientY);
 
     const flushFrame = () => {
       rafId = 0;
@@ -242,12 +270,19 @@ export function useLayoutBudget({
       } else if (shellEl) {
         shellEl.style.setProperty('width', `${latestW}px`, 'important');
       }
+      showDragBadge(`${latestW} px`, lastClientX, lastClientY);
     };
 
     const onMove = (ev) => {
+      if (pointerId !== null && typeof ev.pointerId === 'number' && ev.pointerId !== pointerId) return;
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
       const delta = (ev.clientX - startX) / zoom;
       const nextW = Math.max(MIN_PANEL_WIDTH, Math.min(maxDragW, Math.round(startW - delta)));
-      if (nextW === latestW) return;
+      if (nextW === latestW) {
+        showDragBadge(`${latestW} px`, lastClientX, lastClientY);
+        return;
+      }
       moved = true;
       latestW = nextW;
       if (!rafId) rafId = requestAnimationFrame(flushFrame);
@@ -259,6 +294,7 @@ export function useLayoutBudget({
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
+      document.removeEventListener('pointermove', onMove);
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       document.removeEventListener('pointerup', onUp);
@@ -266,10 +302,14 @@ export function useLayoutBudget({
       window.removeEventListener('blur', abortCleanup);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('keydown', onKeyDown, true);
+      if (pointerId !== null) {
+        try { handleEl?.releasePointerCapture?.(pointerId); } catch {}
+      }
       if (restoreDom && shellEl && !useLiveSheet) {
         if (prevInlineW) shellEl.style.setProperty('width', prevInlineW, prevInlinePrio);
         else shellEl.style.removeProperty('width');
       }
+      hideDragBadge();
       resizeSession.release();
       if (activeDragCleanupRef.current === abortCleanup) {
         activeDragCleanupRef.current = null;
@@ -304,6 +344,7 @@ export function useLayoutBudget({
       const commitW = Math.min(latestW, maxDragW);
       userSizedRef.current = true;
       const saved = writeUnifiedRightPanelWidth(commitW);
+      setLayoutDim('rightW', saved);
       try {
         flushSync(() => {
           rightWidthRef.current = saved;
@@ -318,6 +359,7 @@ export function useLayoutBudget({
     };
 
     activeDragCleanupRef.current = abortCleanup;
+    document.addEventListener('pointermove', onMove);
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
     document.addEventListener('pointerup', onUp);
@@ -332,6 +374,7 @@ export function useLayoutBudget({
     if (!id) return;
     userSizedRef.current = true;
     const saved = writeUnifiedRightPanelWidth(DEFAULT_RIGHT_PANEL_WIDTH);
+    setLayoutDim('rightW', null);
     rightWidthRef.current = saved;
     setRightWidth(saved);
     const shellEl = rightShellRef?.current;

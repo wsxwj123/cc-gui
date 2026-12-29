@@ -1,6 +1,16 @@
-// r321 / r333: 诊断路由（local、doctor 及内存有界脱敏模型 API 请求追踪日志查询/清空/导出）。
+// r321 / r333 / r349: 诊断路由（local、doctor、脱敏诊断包 bundle、关于元数据 about 及请求追踪日志）。
+import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Router } from 'express';
-import { runLocalDiagnostics, runClaudeDoctor } from '../services/diagnostics.js';
+import {
+  runLocalDiagnostics,
+  runClaudeDoctor,
+  maskHomePath,
+  resolveEffectiveConfigDir,
+} from '../services/diagnostics.js';
 import { isPlainObject } from '../utils/permission-rule-validate.js';
 import {
   requestTraceStore,
@@ -8,6 +18,86 @@ import {
   VALID_PROTOCOLS,
   VALID_STATUSES,
 } from '../utils/request-trace.js';
+import {
+  buildDiagnosticBundlePayload,
+  serializeDiagnosticBundle,
+  maskShortSecret,
+  MAX_BUNDLE_TRACES,
+} from '../utils/diagnostic-bundle.js';
+import { getLocalToolchainDiagnostics } from '../utils/bundled-tools.js';
+import { resolveClaude } from '../utils/claude-resolver.js';
+import {
+  resolveUpstreamHeadersTimeoutMs,
+  DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS,
+} from '../utils/upstream-errors.js';
+import {
+  getProxyPort as getOpenAIProxyPort,
+  resolveConfiguredOpenAIProxyPort,
+} from '../services/openai-proxy.js';
+import {
+  getAnthropicProxyPort,
+  resolveConfiguredAnthropicProxyPort,
+} from '../services/anthropic-proxy.js';
+import {
+  getGeminiProxyPort,
+  resolveConfiguredGeminiProxyPort,
+} from '../services/gemini-proxy.js';
+import {
+  readCustomProviders,
+  readActiveProviderId,
+  resolveSettingsPath,
+} from './settings.js';
+import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
+
+const __diagDir = path.dirname(fileURLToPath(import.meta.url));
+const PKG_PATH = path.resolve(__diagDir, '../../package.json');
+
+let cachedPkgMeta = null;
+function readPackageVersions() {
+  if (cachedPkgMeta) return cachedPkgMeta;
+  try {
+    const pkg = JSON.parse(readFileSync(PKG_PATH, 'utf8'));
+    cachedPkgMeta = {
+      app: String(pkg?.version || 'unknown'),
+      agentSdk: String(pkg?.dependencies?.['@anthropic-ai/claude-agent-sdk'] || 'unknown'),
+    };
+  } catch {
+    cachedPkgMeta = { app: 'unknown', agentSdk: 'unknown' };
+  }
+  return cachedPkgMeta;
+}
+
+// 进程内缓存最近一次 claude doctor 脱敏结果，供诊断包复用（绝不写盘、不存未脱敏原文）
+let lastDoctorCache = null;
+
+function collectLocalPaths({ home = homedir(), env = process.env, platform = process.platform } = {}) {
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
+  const configDir = resolveEffectiveConfigDir(env, home, platform);
+  const guiDataDir = pathApi.join(home, '.claude-gui');
+  const settingsFile = resolveSettingsPath(env, home, platform);
+  const logsDir = pathApi.join(guiDataDir, 'logs');
+  return { configDir, guiDataDir, settingsFile, logsDir };
+}
+
+function collectVersionMatrix() {
+  const pkg = readPackageVersions();
+  let cliVersion = null;
+  let cliMethod = null;
+  try {
+    const cli = resolveClaude();
+    if (cli?.version) cliVersion = String(cli.version);
+    if (cli?.method) cliMethod = String(cli.method);
+  } catch {}
+  return {
+    app: pkg.app,
+    agentSdk: pkg.agentSdk,
+    node: process.version,
+    cli: cliVersion,
+    cliMethod,
+    platform: process.platform,
+    arch: process.arch,
+  };
+}
 
 const router = Router();
 
@@ -76,6 +166,20 @@ router.post('/diagnostics/doctor', async (req, res) => {
     }
     const hasCwd = body && Object.hasOwn(body, 'cwd') && body.cwd !== undefined;
     const result = await runClaudeDoctor({ cwd: hasCwd ? body.cwd : undefined });
+    if (result.status === 200 && result.body?.ok) {
+      lastDoctorCache = {
+        ranAt: new Date().toISOString(),
+        exitCode: result.body.exitCode,
+        durationMs: result.body.durationMs,
+        truncated: result.body.truncated,
+        summary: result.body.summary,
+        connectivity: result.body.connectivity,
+        invalidSettings: result.body.invalidSettings,
+        ruleWarnings: result.body.ruleWarnings,
+        warnings: result.body.warnings,
+        rawOutput: result.body.rawOutput,
+      };
+    }
     return res.status(result.status).json(result.body);
   } catch (err) {
     console.warn('[diagnostics] doctor error:', err?.code || err?.name || 'Error');
@@ -112,7 +216,7 @@ router.get('/diagnostics/request-traces/export', (req, res) => {
     return res.status(400).json({ code: parsed.code, error: parsed.error });
   }
   const result = requestTraceStore.query(parsed.filters);
-  const filename = `cc-gui-request-traces-${formatLocalExportTimestamp(new Date())}.json`;
+  const filename = `request-traces-${formatLocalExportTimestamp(new Date())}.json`;
   const payload = {
     schemaVersion: 1,
     exportedAt: Date.now(),
@@ -126,6 +230,134 @@ router.get('/diagnostics/request-traces/export', (req, res) => {
   res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   return res.status(200).send(JSON.stringify(payload, null, 2));
+});
+
+// r349 M2: 脱敏诊断包 .json 导出（仅限本机访问，local-only-gate 已列为绝对 LOCAL_ONLY）。
+// 严格字段白名单 + 源头短密钥脱敏 + 双层脱敏 + 6 级结构化合法 JSON 裁剪（<= 256 KiB）。
+router.get('/diagnostics/bundle', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  try {
+    const home = homedir();
+    const platform = process.platform;
+    const paths = collectLocalPaths({ home, env: process.env, platform });
+    const versions = collectVersionMatrix();
+    const toolchain = getLocalToolchainDiagnostics({ home, platform, env: process.env });
+    const headersTimeoutMs = resolveUpstreamHeadersTimeoutMs(process.env.CGUI_UPSTREAM_HEADERS_TIMEOUT_MS)
+      || DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS;
+
+    let envKeyNames = [];
+    try {
+      const rawSettings = await readFile(paths.settingsFile, 'utf8');
+      const parsed = JSON.parse(rawSettings.replace(/^\uFEFF/, ''));
+      if (parsed && typeof parsed === 'object' && parsed.env && typeof parsed.env === 'object' && !Array.isArray(parsed.env)) {
+        envKeyNames = Object.keys(parsed.env);
+      }
+    } catch {}
+
+    let activeProviderId = null;
+    try { activeProviderId = await readActiveProviderId(); } catch {}
+
+    const oaPort = getOpenAIProxyPort() || resolveConfiguredOpenAIProxyPort() || 8788;
+    const anPort = getAnthropicProxyPort() || resolveConfiguredAnthropicProxyPort() || 8789;
+    const gmPort = getGeminiProxyPort() || resolveConfiguredGeminiProxyPort() || null;
+
+    let providerSummary = [];
+    try {
+      const customs = await readCustomProviders();
+      providerSummary = (Array.isArray(customs) ? customs : [])
+        .filter((p) => p && typeof p === 'object')
+        .map((p) => {
+          const rawKeys = [];
+          if (typeof p.apiKey === 'string' && p.apiKey.trim()) rawKeys.push(p.apiKey.trim());
+          if (Array.isArray(p.apiKeys)) {
+            for (const item of p.apiKeys) {
+              const raw = typeof item === 'string' ? item : item?.key;
+              if (typeof raw === 'string' && raw.trim()) rawKeys.push(raw.trim());
+            }
+          }
+          const uniqKeys = [...new Set(rawKeys)];
+          const maskedKeys = uniqKeys.map((k) => maskShortSecret(k));
+          const proto = p.type === 'openai' ? 'openai' : (p.type === 'gemini' ? 'gemini' : 'anthropic');
+          return {
+            id: p.id,
+            name: p.name || 'unnamed',
+            protocol: proto,
+            proxyPort: proto === 'openai' ? oaPort : (proto === 'gemini' ? gmPort : anPort),
+            headersTimeoutMs,
+            keyPoolCount: maskedKeys.length,
+            maskedKeys,
+            isCurrent: activeProviderId != null && p.id === activeProviderId,
+          };
+        });
+    } catch {}
+
+    const proxyHealth = {
+      openai: {
+        port: oaPort,
+        running: Boolean(getOpenAIProxyPort()),
+        headersTimeoutMs,
+      },
+      anthropic: {
+        port: anPort,
+        running: Boolean(getAnthropicProxyPort()),
+        headersTimeoutMs,
+      },
+      gemini: {
+        port: gmPort,
+        running: Boolean(getGeminiProxyPort()),
+        headersTimeoutMs,
+      },
+    };
+
+    const traceQuery = requestTraceStore.query({ limit: MAX_BUNDLE_TRACES });
+    const recentTraces = Array.isArray(traceQuery?.traces) ? traceQuery.traces : [];
+
+    const payload = buildDiagnosticBundlePayload({
+      exportedAt: new Date().toISOString(),
+      versions,
+      paths,
+      toolchain,
+      providerSummary,
+      envKeyNames,
+      proxyHealth,
+      recentTraces,
+      lastDoctor: lastDoctorCache,
+      home,
+      platform,
+    });
+
+    const filename = `diagnostics-sanitized-${formatLocalExportTimestamp(new Date())}.json`;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.status(200).send(serializeDiagnosticBundle(payload));
+  } catch (err) {
+    console.warn('[diagnostics] bundle error:', err?.code || err?.name || 'Error');
+    return res.status(500).json({ code: 'DIAGNOSTICS_BUNDLE_ERROR', error: '生成脱敏诊断包失败' });
+  }
+});
+
+// r349 M2: 「关于」页版本矩阵与 4 项本地目录元数据（公网受限自动掩码家目录为 ~ 相对路径）。
+router.get('/about', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const home = homedir();
+  const platform = process.platform;
+  const restricted = isTunnelRestrictedRead(req);
+  const rawPaths = collectLocalPaths({ home, env: process.env, platform });
+  const paths = restricted
+    ? Object.fromEntries(Object.entries(rawPaths).map(([k, v]) => [k, maskHomePath(v, home, platform)]))
+    : rawPaths;
+  const oaPort = getOpenAIProxyPort() || resolveConfiguredOpenAIProxyPort() || 8788;
+  const anPort = getAnthropicProxyPort() || resolveConfiguredAnthropicProxyPort() || 8789;
+  return res.status(200).json({
+    ok: true,
+    versions: collectVersionMatrix(),
+    paths,
+    maskedPaths: restricted,
+    proxyPorts: { openai: oaPort, anthropic: anPort },
+    headersTimeoutMs: resolveUpstreamHeadersTimeoutMs(process.env.CGUI_UPSTREAM_HEADERS_TIMEOUT_MS)
+      || DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS,
+  });
 });
 
 export default router;

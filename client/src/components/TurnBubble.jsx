@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useContext, useMemo } from 'react';
 import {
-  Brain, Copy, Check, CornerLeftUp,
+  Copy, Check, CornerLeftUp,
   Wrench, BookOpen, Pencil, Terminal, FileText, Search,
   Globe, Edit3, Loader2, RotateCcw, Bot, GitBranch, Send, ShieldAlert
 } from './Icon.jsx';
@@ -43,8 +43,16 @@ import ErrorPlainText from './ErrorPlainText.jsx';
 import { errorTextIndexes, markErrorTextBlocks } from '../utils/apiErrorActions.js';
 import { ToolResultImages } from './tools/ToolResultImages.jsx';
 import { TurnInlineMediaHost } from './ChatInlineMedia.jsx';
+import { ChatWorkspaceContext } from './ChatLinkPopover.jsx';
+import { TurnArtifactsBar } from './TurnArtifactsBar.jsx';
+import { TurnChangedFilesCard } from './TurnChangedFilesCard.jsx';
+import { extractTurnArtifacts, extractTurnChangedFiles } from '../utils/turnChangedFiles.js';
+import { collectMarkdownInlineMediaKeys, extractTurnGalleryItems } from '../utils/chatInlineMedia.js';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
 import { XsForwardButton } from './XsForwardDialog.jsx';
+
+const EMPTY_TURN_FILES = Object.freeze([]);
+const EMPTY_TURN_ARTIFACTS = Object.freeze([]);
 
 // Tools that get their own bespoke inline card (rendered in chronological order
 // inside the turn). Anything not in this set falls through to ToolCallsGroup,
@@ -457,14 +465,13 @@ function ToolCallsGroup({ toolCalls, onRetryTool }) {
   // 头行用 -ml-1.5 + pl-1.5 把悬停底色向左多伸 6px,图标与正文左缘仍对齐。
   return (
     <div>
-      {/* Header — always visible */}
+      {/* Header — always visible (r349 M6: 纯文字大一档 13px 无前置图标与箭头) */}
       <button
         onClick={() => setExpanded(!expanded)}
         aria-expanded={expanded ? 'true' : 'false'}
-        className="cg-fold w-[calc(100%+0.375rem)] flex items-center gap-2 -ml-1.5 pl-1.5 pr-3 py-1.5 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer"
+        className="cg-fold w-[calc(100%+0.375rem)] flex items-center gap-2 -ml-1.5 pl-1.5 pr-3 py-1.5 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer text-[0.8125rem] font-body"
       >
-        <Wrench size={13} className="shrink-0" />
-        <span className="text-xs font-body">
+        <span>
           {totalCalls} 次工具调用
         </span>
         <span className="text-[0.75rem] font-mono">
@@ -566,19 +573,14 @@ function WorkGroup({ items, expanded, onToggle, onRetryTool, movedIds = null, li
         data-work-group-head=""
         aria-expanded={expanded ? 'true' : 'false'}
         onClick={onToggle}
-        className="cg-fold w-[calc(100%+0.375rem)] min-w-0 flex items-center gap-2 -ml-1.5 pl-1.5 pr-3 py-1.5 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer"
+        className="cg-fold w-[calc(100%+0.375rem)] min-w-0 flex items-center gap-2 -ml-1.5 pl-1.5 pr-3 py-1.5 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer text-[0.8125rem] font-body"
       >
         {hosting
           ? (liveExtra
             ? <><LiveStatusLine label={liveLabel} startedAt={startedAt} className="min-w-0" />{liveExtra}<span className="flex-1" /></>
             : <LiveStatusLine label={liveLabel} startedAt={startedAt} className="flex-1" />)
           : (
-            <>
-              {hasThinking
-                ? <Brain size={13} className="shrink-0" />
-                : <Wrench size={13} className="shrink-0" />}
-              <span className="min-w-0 truncate text-xs font-body">{summary}</span>
-            </>
+            <span className="min-w-0 truncate text-[0.8125rem] font-body">{summary}</span>
           )}
         {moveTarget && <MoveToBgButton toolCall={moveTarget.toolCall} sessionId={moveTarget.sessionId} />}
         {/* 出错标记:只有红点、不带文字(头行可见文字保持「标题 · N 次工具调用」),数目在悬停提示里 */}
@@ -595,8 +597,18 @@ function WorkGroup({ items, expanded, onToggle, onRetryTool, movedIds = null, li
       {expanded && (
         <div className="pl-3 pr-2 pt-1 pb-2 space-y-2 animate-fade-in">
           {items.map((b, i) => {
-            // 思考链与工具行一致:默认折叠一行,点击展开(用户要求)。
-            if (b.type === 'thinking') return <ThinkingFold key={`th-${i}`} content={b.content} live={b === liveBlock} />;
+            // 纯思考组只有 1 块思考时直接展开正文，避免二次点击折叠
+            if (b.type === 'thinking') {
+              if (toolN === 0 && items.length === 1) {
+                const thText = typeof b.content === 'string' ? b.content : JSON.stringify(b.content);
+                return (
+                  <div key={`th-${i}`} className="thinking-block p-4 rounded-lg text-xs text-ink-muted whitespace-pre-wrap max-h-64 overflow-y-auto font-body leading-relaxed">
+                    {thText}
+                  </div>
+                );
+              }
+              return <ThinkingFold key={`th-${i}`} content={b.content} live={b === liveBlock} />;
+            }
             const tc = b.toolCall;
             const rich = renderRichToolCard(tc);
             // r154:每个工具条目包一层带 data-entry-state 的真实元素(运行中的小圆环在它里面)
@@ -628,11 +640,11 @@ function ThinkingFold({ content, live = false }) {
   return (
     <div className="mb-1" data-entry-live={live ? 'true' : undefined}>
       <button
+        type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open ? 'true' : 'false'}
-        className="cg-fold flex items-center gap-1.5 text-[0.75rem] cursor-pointer font-body w-full text-left"
+        className={`cg-fold flex items-center gap-1.5 text-[0.8125rem] cursor-pointer font-body w-full text-left py-1 ${live ? 'entry-live' : ''}`}
       >
-        <Brain size={12} className={`shrink-0 ${live ? 'entry-live' : ''}`} />
         <span className="truncate">{thinkingLabel(text)}</span>
       </button>
       {open && (
@@ -702,72 +714,20 @@ export function CoworkBlocks({
   const movedKey = useStore((s) => movedIdsKey(s.bgTasks, toolIds, ownerSid));
   const movedIds = useMemo(() => new Set(movedKey ? movedKey.split(',') : []), [movedKey]);
 
-  // 聊天模式:维持现状 —— 思考小折叠 + 工具折成"执行了 N 步操作"一行,不做 cowork 分组
-  // (按原始 block 顺序逐块渲染,保持思考/工具的交错顺序,不重排)。
+  // r349 M6: 纯聊天模式彻底精简 —— 仅保留纯净正文（Markdown）与报错原文，
+  // 隐藏全部思考折叠、工具调用、子代理、技能、工作流与旧折叠条（必答阻断态由 ChatInput 条件渲染强制放行）。
   if (chatMode) {
+    void chatExpanded;
+    void chatFoldBar;
+    void chatUnfoldBar;
     const out = [];
-    let bucket = [];
-    let hiddenTools = 0;
-    const flushBucket = (keyHint) => {
-      if (bucket.length > 0) { out.push(<ToolCallsGroup key={`bucket-${keyHint}`} toolCalls={bucket} onRetryTool={onRetryTool} />); bucket = []; }
-    };
     list.forEach((b, i) => {
       if (b.type === 'text' && b.content) {
-        flushBucket(i);
-        // r183:报错原文块(errorText 标记)原样显示,不交给 Markdown。
         out.push(b.errorText
           ? <ErrorPlainText key={`b-${i}`} text={b.content} />
           : <MarkdownRenderer key={`b-${i}`} content={b.content} dockKeyPrefix={`${dockKeyPrefix}:${i}`} isStreaming={isLive} />);
-        return;
-      }
-      // 未展开:收起工具/子代理/skill(思考照常显示,清单不计)。工作流不在此列 ——
-      // 见 WORKFLOW_TOOL 的注释,折起来就等于看不到它跑到哪一阶段。
-      if (!chatExpanded && b.type === 'tool_use' && b.toolCall && b.toolCall.name !== WORKFLOW_TOOL) {
-        if (!TASK_TOOL_NAMES.has(b.toolCall.name)) hiddenTools++;
-        return;
-      }
-      if (b.type === 'thinking' && b.content) {
-        flushBucket(i);
-        out.push(<ThinkingFold key={`b-${i}`} content={b.content} live={isLive && i === list.length - 1} />);
-        return;
-      }
-      if (b.type === 'tool_use' && b.toolCall) {
-        if (TASK_TOOL_NAMES.has(b.toolCall.name)) { flushBucket(i); return; }
-        if (b.toolCall.name === 'Skill') {
-          const skillOf = (tc) => tc?.input?.skill || tc?.input?.name || tc?.name;
-          const sameSkill = (blk) => blk?.type === 'tool_use' && blk.toolCall?.name === 'Skill' && skillOf(blk.toolCall) === skillOf(b.toolCall);
-          if (sameSkill(list[i - 1])) return;
-          const calls = [b.toolCall];
-          for (let j = i + 1; j < list.length && sameSkill(list[j]); j++) calls.push(list[j].toolCall);
-          flushBucket(i);
-          const latest = calls[calls.length - 1];
-          out.push(<ToolCallWithRetry key={`b-${i}`} toolCall={latest} onRetryTool={onRetryTool} hoverOnly><SkillCard toolCall={latest} calls={calls} /></ToolCallWithRetry>);
-          return;
-        }
-        const skillDocName = getSkillDocReadName(b.toolCall);
-        if (skillDocName) {
-          flushBucket(i);
-          out.push(<ToolCallWithRetry key={`b-${i}`} toolCall={b.toolCall} onRetryTool={onRetryTool} hoverOnly><SkillCard toolCall={b.toolCall} nameOverride={skillDocName} subLabel="读取技能文档" /></ToolCallWithRetry>);
-          return;
-        }
-        if (b.toolCall.name === WORKFLOW_TOOL) {
-          flushBucket(i);
-          out.push(<WorkflowCard key={`b-${i}`} toolUseId={b.toolCall.id} ownerSessionId={ownerSid} toolCall={b.toolCall} onOpenAgent={openWfAgent} />);
-          return;
-        }
-        if (b.toolCall.name === 'Task' || b.toolCall.name === 'Agent') {
-          flushBucket(i);
-          out.push(<ToolCallWithRetry key={`b-${i}`} toolCall={b.toolCall} onRetryTool={onRetryTool} hoverOnly><TaskCard toolCall={b.toolCall} /></ToolCallWithRetry>);
-          return;
-        }
-        bucket.push(b.toolCall);
       }
     });
-    flushBucket('end');
-    if (!chatExpanded && hiddenTools > 0 && chatFoldBar) out.push(chatFoldBar(`执行了 ${hiddenTools} 步操作`));
-    if (chatExpanded && chatUnfoldBar && list.some((b) => b.type === 'tool_use' && b.toolCall && !TASK_TOOL_NAMES.has(b.toolCall.name))) out.push(chatUnfoldBar);
-    // 聊天模式不做条带(那条路径自己就把整轮过程折成一行「执行了 N 步操作」),
-    // 根上仍带 data-strip-root + state=off —— 便于区分"这条路径不走条带"与"渲染坏了"。
     return <div data-strip-root data-strip-state="off" className="space-y-2">{out}{trailing}</div>;
   }
 
@@ -827,6 +787,33 @@ export function CoworkBlocks({
           const autoOpen = hasMovedCommand(seg.items, movedIds) || (hostMode ? false : (seg.key === activeKey));
           const wantOpen = override.has(seg.key) ? override.get(seg.key) : autoOpen;
           const expanded = wantOpen;
+          const isHostingThis = Boolean(hostLabel && seg.key === activeKey);
+          const thinkingItems = !isHostingThis ? seg.items.filter((b) => b.type === 'thinking' && b.content) : [];
+          const toolItems = !isHostingThis ? seg.items.filter((b) => b.type === 'tool_use') : [];
+          // r349 M6: 当本组同时包含思考与工具且处于非直播态时，将思考行拆出独立呈现为 13px 无图标折叠行，
+          // 点击一次即可直接展开/收起思考正文，工具组保持独立 13px 无图标折叠行。
+          if (!isHostingThis && thinkingItems.length > 0 && toolItems.length > 0) {
+            return (
+              <div className="space-y-1">
+                {thinkingItems.map((th, idx) => (
+                  <ThinkingFold key={`th-split-${idx}`} content={th.content} live={th === (isLive ? list[list.length - 1] : null)} />
+                ))}
+                <WorkGroup
+                  items={toolItems}
+                  expanded={expanded}
+                  onToggle={() => {
+                    setOverride((p) => { const n = new Map(p); n.set(seg.key, !expanded); return n; });
+                  }}
+                  onRetryTool={onRetryTool}
+                  movedIds={movedIds}
+                  liveBlock={isLive ? list[list.length - 1] || null : null}
+                  liveLabel={null}
+                  liveExtra={null}
+                  startedAt={liveHost?.startedAt ?? roundStartedAt}
+                />
+              </div>
+            );
+          }
           return (
             <WorkGroup
               items={seg.items}
@@ -837,8 +824,8 @@ export function CoworkBlocks({
               onRetryTool={onRetryTool}
               movedIds={movedIds}
               liveBlock={isLive ? list[list.length - 1] || null : null}
-              liveLabel={hostLabel && seg.key === activeKey ? hostLabel : null}
-              liveExtra={hostLabel && seg.key === activeKey ? (liveHost.headExtra || null) : null}
+              liveLabel={isHostingThis ? hostLabel : null}
+              liveExtra={isHostingThis ? (liveHost.headExtra || null) : null}
               startedAt={liveHost?.startedAt ?? roundStartedAt}
             />
           );
@@ -998,6 +985,8 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
   const roundStripRec = useStore((s) => (stateSessionId ? s.roundStrip?.[stateSessionId] : null));
   const round = useContext(StripRoundContext);
   const liveHost = useContext(LiveHostContext);
+  const wsCtx = useContext(ChatWorkspaceContext);
+  const cwd = wsCtx?.workspaceRoot || turn.cwd || '';
 
   // 长回复(气泡高过所在窗格可视区)在气泡末尾补一个复制按钮 —— 看到末尾时顶部那个
   // 已经滚出视野。判据只比高度不追滚动位置(shouldShowBottomCopy 单测)。
@@ -1127,6 +1116,31 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
     [subagentCost, subagentCostHistory],
   );
 
+  // r349 M6: 回复末尾双折叠条（Hooks 顺序严格置于所有早返回前，流式期内部首行早退零重算）
+  const turnChangedFiles = useMemo(() => {
+    if (isTurnActive || chatMode) return EMPTY_TURN_FILES;
+    return extractTurnChangedFiles(turn, cwd);
+  }, [turn, cwd, isTurnActive, chatMode]);
+
+  const turnArtifacts = useMemo(() => {
+    if (isTurnActive || chatMode) return EMPTY_TURN_ARTIFACTS;
+    const excluded = [];
+    try {
+      const mdKeys = collectMarkdownInlineMediaKeys(fullText, { workspaceRoot: cwd });
+      if (mdKeys) {
+        for (const k of mdKeys) excluded.push(k);
+      }
+      const galleryItems = extractTurnGalleryItems(turn, { fullText, workspaceRoot: cwd });
+      if (Array.isArray(galleryItems)) {
+        for (const it of galleryItems) {
+          if (it?.path) excluded.push(it.path);
+          if (it?.rawPath) excluded.push(it.rawPath);
+        }
+      }
+    } catch {}
+    return extractTurnArtifacts(turn, cwd, excluded);
+  }, [turn, fullText, cwd, isTurnActive, chatMode]);
+
   return (
     // 本回合的会话归属(session-reader 给每条历史 turn 打的 record.sessionId)供给
     // 树内所有 TaskCard:分支(fork)复制出的卡片与源会话共用 tool_use.id,没有这个值
@@ -1152,12 +1166,11 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
             </div>
           )}
 
-          {/* 聊天模式:把 AI 内容套进左对齐白气泡(bg-canvas-warm,微信主题下=白,左上角小圆角
-              贴头像);非聊天模式用 display:contents 让 wrapper 透明,完全维持原文档流布局。 */}
+          {/* r349 M6: AI 回复彻底无气泡底色外框（纯净文档流），纯聊天模式亦不套气泡底色 */}
           <TurnInlineMediaHost turn={turn} fullText={fullText} isLive={isLiveStream}>
           {({ gallery }) => (
           <>
-          <div className={chatMode ? 'chat-ai-bubble inline-block align-top max-w-[85%] overflow-hidden bg-canvas-warm border border-canvas-deep rounded-panel rounded-tl-md px-3.5 py-2 [&>*:first-child]:!mt-0 [&>*:last-child]:!mb-0' : 'contents'}>
+          <div className="contents">
           {/* Primary render path — preserves chronological order.
               We fold every RUN of consecutive tool_use blocks into a single
               ToolCallsGroup so the layout reads as: text → [round 1 tools] →
@@ -1206,15 +1219,14 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
           })() : (
             <>
               {/* Legacy path for historical messages (no blocks array) */}
-              {fullThinking && (
+              {!chatMode && fullThinking && (
                 <div className="mb-3">
                   <button
                     type="button"
                     onClick={() => setShowThinking(!showThinking)}
                     aria-expanded={showThinking ? 'true' : 'false'}
-                    className="cg-fold flex items-center gap-1.5 text-[0.75rem] cursor-pointer font-body"
+                    className="cg-fold flex items-center gap-1.5 text-[0.8125rem] cursor-pointer font-body py-1"
                   >
-                    <Brain size={12} className="shrink-0" />
                     <span className="truncate">{thinkingLabel(fullThinking)}</span>
                   </button>
                   {showThinking && (
@@ -1232,20 +1244,16 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
                 ? <ErrorPlainText key={p.key} text={p.content} />
                 : <MarkdownRenderer key={p.key} content={p.content} dockKeyPrefix={p.prefix} isStreaming={isLiveStream} />))}
               {/* 任务清单只走输入框上方常驻面板,legacy 路径同样不再内联渲染(见上)。 */}
-              {!(chatMode && !chatExpanded) && hasInlineCalls && (
+              {!chatMode && hasInlineCalls && (
                 <div className="mt-2 space-y-2">
                   {inlineCalls.map((tc, i) => (
                     <InlineToolCard key={tc.id || `inline-${i}`} toolCall={tc} onRetryTool={onRetryTool} />
                   ))}
                 </div>
               )}
-              {!(chatMode && !chatExpanded) && hasGroupedCalls && (
+              {!chatMode && hasGroupedCalls && (
                 <div className="mt-2"><ToolCallsGroup toolCalls={groupedCalls} onRetryTool={onRetryTool} /></div>
               )}
-              {/* 聊天模式折叠/收起(legacy 路径,只折工具,思考照常显示) */}
-              {chatMode && !chatExpanded && (hasInlineCalls || hasGroupedCalls) &&
-                chatFoldBar(`执行了 ${inlineCalls.length + groupedCalls.length} 步操作`)}
-              {chatMode && chatExpanded && (hasInlineCalls || hasGroupedCalls) && chatUnfoldBar}
               {legacyShowRetrying && retryActive && (
                 <div className="flex items-center gap-2 text-[0.8125rem] text-accent font-body px-1 py-1.5">
                   <Loader2 size={12} className="animate-spin" />
@@ -1256,6 +1264,12 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
           )}
           </div>
           {gallery}
+          {!isTurnActive && !chatMode && (
+            <>
+              <TurnArtifactsBar artifacts={turnArtifacts} sessionId={stateSessionId} />
+              <TurnChangedFilesCard files={turnChangedFiles} sessionId={stateSessionId} />
+            </>
+          )}
           </>
           )}
           </TurnInlineMediaHost>
@@ -1272,16 +1286,18 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
           {/* #2 气泡内中文状态行已移除 — 只保留气泡外橙色工作文本(App.jsx StreamingStatusLine,
               claude-code 原生 tool 名/动词 + 前置 spinner),避免同屏两行语义重复。 */}
 
-          {/* r325: 极简纯文字底部用量行 + 同行右对齐轻操作按钮组（流式进行中隐藏，报错/无 usage 定稿保留底行与操作钮） */}
+          {/* r325/r349: 底部用量行 + 同行右对齐轻操作按钮组（纯聊天模式隐藏 Token/速率/费用仅留操作按钮） */}
           {!isTurnActive && (
             <div className="flex items-center justify-between flex-wrap gap-x-3 gap-y-1.5 mt-2.5 pt-1">
               <div className="min-w-0 flex-1">
-                {turn.usage ? (
-                  <UsageDisplay message={turn} hideCost={hideCost} />
-                ) : (
-                  shortUsageModel(turn.model) ? (
-                    <span className="text-[0.75rem] font-mono text-ink-faint">{shortUsageModel(turn.model)}</span>
-                  ) : null
+                {!chatMode && (
+                  turn.usage ? (
+                    <UsageDisplay message={turn} hideCost={hideCost} />
+                  ) : (
+                    shortUsageModel(turn.model) ? (
+                      <span className="text-[0.75rem] font-mono text-ink-faint">{shortUsageModel(turn.model)}</span>
+                    ) : null
+                  )
                 )}
               </div>
               <div data-testid="turn-actions" className="flex items-center gap-1.5 shrink-0">

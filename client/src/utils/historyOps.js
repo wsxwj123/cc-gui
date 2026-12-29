@@ -185,7 +185,7 @@ const TRIM_FAILURE_REASONS = Object.freeze({
   SESSION_REWIND_BEFORE_COMPACT: '原因：这条消息在最近一次压缩之前，命令行只能从压缩之后续接。',
   SESSION_REWIND_UNSUPPORTED: '原因：当前命令行版本不支持原生回退，请升级到 2.1.318 或更新的版本。',
   SESSION_REWIND_UNCONFIRMED: '原因：命令行没有确认这次回退，请稍后再试。',
-  SESSION_REWIND_MISMATCH: '原因：命令行与 CC-GUI 对当前对话的判断不一致，请重新打开这个会话后再试。',
+  SESSION_REWIND_MISMATCH: '原因：命令行与桌面客户端对当前对话的判断不一致，请重新打开这个会话后再试。',
   SESSION_VIEW_STALE: '原因：会话里有页面还没显示的新内容，请重新打开这个会话后再回退。',
 });
 

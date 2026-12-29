@@ -81,8 +81,8 @@ function NpmUpgradeHint({ info }) {
         </div>
         <div>
           {info.serverPlatform === 'win32'
-            ? '装完后完全退出 CC-GUI，再执行 cc-gui 重新打开。'
-            : '装完后完全退出 CC-GUI（macOS 按 Cmd+Q），再执行 cc-gui 重新打开。'}
+            ? '装完后完全退出桌面客户端，再重新打开即可。'
+            : '装完后完全退出桌面客户端（macOS 按 Cmd+Q），再重新打开即可。'}
         </div>
       </div>
     );
@@ -155,7 +155,7 @@ function GuiUpdateCard({
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="font-medium text-ink">CC-GUI 桌面端</span>
+            <span className="font-medium text-ink">桌面客户端</span>
             {currentVersion && (
               <span className="font-mono text-[0.75rem] text-ink-faint">v{currentVersion}</span>
             )}
@@ -166,7 +166,7 @@ function GuiUpdateCard({
           {typeof __BUILD_VERSION__ !== 'undefined' && (
             <div className={`text-[0.75rem] font-mono mt-0.5 whitespace-nowrap ${currentVersion && currentVersion !== __BUILD_VERSION__ ? 'text-error font-bold' : 'text-ink-faint'}`}>
               界面 v{__BUILD_VERSION__}
-              {currentVersion && currentVersion !== __BUILD_VERSION__ && ' ⚠️ 与服务端不一致'}
+              {currentVersion && currentVersion !== __BUILD_VERSION__ && ' · 与服务端不一致'}
             </div>
           )}
         </div>
@@ -182,7 +182,7 @@ function GuiUpdateCard({
             type="button"
             onClick={() => checkGuiUpdate()}
             disabled={state.status === 'checking' || guiAu.status === 'checking' || guiAu.status === 'downloading' || guiDl.status === 'downloading'}
-            title="检查 CC-GUI 桌面端更新"
+            title="检查桌面客户端更新"
             className="px-1.5 py-0.5 rounded text-[0.75rem] text-ink-muted hover:text-ink cg-hover disabled:opacity-50 inline-flex items-center gap-1 transition-colors"
           >
             <RefreshCw size={10} className={state.status === 'checking' ? 'animate-spin' : ''} />
@@ -416,7 +416,7 @@ function GuiUpdateCard({
                   {guiDl.path && <div className="text-[0.75rem] break-all font-mono">{guiDl.path}</div>}
                   <div className="text-[0.75rem] text-ink-muted">
                     {guiDl.platform === 'darwin'
-                      ? '把弹出的「cc-gui.app」拖到「应用程序」即可。装完关闭旧版，运行新版。'
+                      ? '把弹出的应用程序拖到「应用程序」文件夹即可。装完关闭旧版，运行新版。'
                       : guiDl.platform === 'win32'
                         ? 'SmartScreen 提示时点「更多信息 → 仍要运行」。装完关闭旧版，运行新版。'
                         : '装完关闭旧版，运行新版。'}
@@ -1073,7 +1073,15 @@ function UpdatePopoverPanel({
         await checkCcUpdate();
       }
     })();
-    return () => { alive = false; };
+    const onChannelChanged = () => {
+      void loadCcVersion();
+      void loadCcInstalls();
+    };
+    window.addEventListener('cgui:claude-channel-changed', onChannelChanged);
+    return () => {
+      alive = false;
+      window.removeEventListener('cgui:claude-channel-changed', onChannelChanged);
+    };
   }, [
     open,
     fetchGuiVersionOnly,
@@ -1387,8 +1395,21 @@ function UpdatePopoverPanel({
         />
       </div>
 
-      {!isRunning && hasFinished && (
-        <div className="shrink-0 px-3 py-2 border-t border-canvas-deep bg-canvas-warm/40 flex items-center justify-between gap-2">
+      <div className="shrink-0 px-3 py-2 border-t border-canvas-deep bg-canvas-warm/40 flex items-center justify-between gap-2">
+        <button
+          type="button"
+          data-testid="update-popover-goto-about"
+          onClick={() => {
+            onClose();
+            try {
+              window.dispatchEvent(new CustomEvent('cgui:open-settings', { detail: { tab: 'about' } }));
+            } catch {}
+          }}
+          className="text-[0.75rem] text-ink-muted hover:text-ink font-body transition-colors"
+        >
+          查看关于与诊断 →
+        </button>
+        {!isRunning && hasFinished && (
           <button
             type="button"
             onClick={() => { dismissCornerFinished(); onClose(); }}
@@ -1396,8 +1417,8 @@ function UpdatePopoverPanel({
           >
             关闭提示
           </button>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }
@@ -1605,21 +1626,21 @@ export function SidebarUpdateControl({
   const toneClass = resolveTriggerToneClass(summary.kind);
 
   const btnTitle = summary.kind === 'both-updating'
-    ? 'CC-GUI 与 Claude Code CLI 正在并行更新 — 点击查看进度'
+    ? '桌面客户端与 Claude Code CLI 正在并行更新 — 点击查看进度'
     : summary.kind === 'gui-downloading'
-      ? `CC-GUI 桌面端${summary.label} — 点击查看进度`
+      ? `桌面客户端${summary.label} — 点击查看进度`
       : summary.kind === 'cli-updating'
         ? 'Claude Code CLI 正在后台更新 — 点击查看进度'
         : summary.kind === 'checking'
           ? '正在检查更新 — 点击查看详情'
           : summary.kind === 'attention-both'
-            ? 'CC-GUI 更新待重启且 Claude Code CLI 更新失败 — 点击处理'
+            ? '桌面客户端更新待重启且 Claude Code CLI 更新失败 — 点击处理'
             : summary.kind === 'error'
               ? '更新异常 — 点击查看原因与重试'
               : summary.kind === 'ready'
-                ? 'CC-GUI 更新已就绪 — 点击重启应用'
+                ? '桌面客户端更新已就绪 — 点击重启应用'
                 : summary.kind === 'available'
-                  ? `发现可用更新${guiHasUpdate && guiLatest ? ` · GUI v${guiLatest}` : ''}${ccHasUpdate && ccLatest ? ` · CLI v${ccLatest}` : ''} — 点击展开更新浮层`
+                  ? `发现可用更新${guiHasUpdate && guiLatest ? ` · 桌面端 v${guiLatest}` : ''}${ccHasUpdate && ccLatest ? ` · CLI v${ccLatest}` : ''} — 点击展开更新浮层`
                   : `软件更新 · v${currentVersion || '0.0.0'}`;
 
   const handleToggle = () => {

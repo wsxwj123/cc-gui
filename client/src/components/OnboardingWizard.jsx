@@ -417,7 +417,7 @@ export default function OnboardingWizard() {
               <Sparkles size={15} />
             </div>
             <div className="min-w-0">
-              <h2 className="text-[0.875rem] font-medium text-ink font-body truncate">欢迎使用 CC-GUI</h2>
+              <h2 className="text-[0.875rem] font-medium text-ink font-body truncate">欢迎使用 Claude 桌面工作台</h2>
               <p className="text-[0.75rem] text-ink-muted font-body truncate">
                 两步完成开箱配置，无需翻墙即可开始对话
               </p>

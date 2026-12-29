@@ -17,6 +17,7 @@ import { permissionClass } from '../services/xsession-policy.js';
 import { ensureBackup } from '../utils/guarded-json.js';
 import { parsePrefsJson, readDisableResponseCompressionSync } from '../utils/prefs-json.js';
 import { atomicWriteJson } from '../utils/atomic-json.js';
+import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
 
 // Server-side preferences that must be SHARED across devices (phone + Mac).
 // Today this is just the hidden-projects list: it used to live in each
@@ -77,6 +78,37 @@ export function registerSubagentApprovalChangedHook(fn) {
   if (typeof fn !== 'function') return () => {};
   subagentApprovalChangedHooks.add(fn);
   return () => { subagentApprovalChangedHooks.delete(fn); };
+}
+
+// r349 M7: 首页可选实时天气偏好变更钩子（供 home-weather.js 立即清缓存与冷却，避免循环导入）。
+const homeWeatherChangedHooks = new Set();
+export function registerHomeWeatherChangedHook(fn) {
+  if (typeof fn !== 'function') return () => {};
+  homeWeatherChangedHooks.add(fn);
+  return () => { homeWeatherChangedHooks.delete(fn); };
+}
+
+const HOME_WEATHER_MAX_CITY_LEN = 40;
+// 拦截所有 ASCII 控制字符；首尾空白在 trim 时处理（保留仅含空白与制表符的纯空白串被归为 "" 的兼容，中间或含换行/NUL/回车均拦截）。
+const HOME_WEATHER_CTRL_RAW_RE = /[\u0000-\u0008\u000A-\u001F\u007F]/;
+const HOME_WEATHER_CTRL_TRIMMED_RE = /[\u0000-\u001F\u007F]/;
+
+export function normalizeHomeWeatherPrefs(raw) {
+  const hw = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+  const enabled = hw?.enabled === true;
+  let city = '';
+  if (typeof hw?.city === 'string' && !HOME_WEATHER_CTRL_RAW_RE.test(hw.city)) {
+    const t = hw.city.trim();
+    if (!HOME_WEATHER_CTRL_TRIMMED_RE.test(t) && t.length <= HOME_WEATHER_MAX_CITY_LEN) {
+      city = t;
+    }
+  }
+  return { enabled, city };
+}
+
+export async function loadHomeWeatherPrefs() {
+  const prefs = await loadPrefs();
+  return normalizeHomeWeatherPrefs(prefs?.homeWeather);
 }
 
 // r345: 依赖反转桥接（由 services/side-branches.js 顶层注入），避免 prefs.js ↔ chat.js/side-branches.js 循环导入触发 TDZ。
@@ -635,6 +667,71 @@ router.put('/prefs/subagent-spawn-approval', async (req, res) => {
   }
   broadcast({ type: 'subagent-spawn-approval', enabled });
   res.json({ ok: true, enabled });
+});
+
+// r349 M7: 首页可选实时天气偏好（默认纯离线关闭，公网受限档隐藏明文城市名）。
+router.get('/prefs/home-weather', async (req, res) => {
+  setNoStoreHeaders(res);
+  const hw = await loadHomeWeatherPrefs();
+  if (isTunnelRestrictedRead(req)) {
+    return res.json({
+      enabled: hw.enabled,
+      city: '',
+      cityMasked: Boolean(hw.city),
+    });
+  }
+  return res.json({ enabled: hw.enabled, city: hw.city });
+});
+
+router.put('/prefs/home-weather', async (req, res) => {
+  setNoStoreHeaders(res);
+  const body = req.body;
+  if (
+    !body
+    || typeof body !== 'object'
+    || Array.isArray(body)
+    || typeof body.enabled !== 'boolean'
+    || typeof body.city !== 'string'
+  ) {
+    return res.status(400).json({
+      ok: false,
+      code: 'INVALID_INPUT',
+      error: 'enabled 必须为布尔值且 city 必须为字符串',
+    });
+  }
+  if (HOME_WEATHER_CTRL_RAW_RE.test(body.city)) {
+    return res.status(400).json({
+      ok: false,
+      code: 'INVALID_INPUT',
+      error: '城市名不可包含控制字符',
+    });
+  }
+  const city = body.city.trim();
+  if (HOME_WEATHER_CTRL_TRIMMED_RE.test(city) || city.length > HOME_WEATHER_MAX_CITY_LEN) {
+    return res.status(400).json({
+      ok: false,
+      code: 'INVALID_INPUT',
+      error: `城市名长度不可超过 ${HOME_WEATHER_MAX_CITY_LEN} 个字符且不可包含控制字符`,
+    });
+  }
+  const enabled = body.enabled;
+  try {
+    await updatePrefs((prefs) => {
+      prefs.homeWeather = { enabled, city };
+    });
+  } catch {
+    return res.status(500).json({
+      ok: false,
+      code: 'STORAGE_WRITE_FAILED',
+      error: '保存首页天气偏好失败，请重试',
+    });
+  }
+  for (const hook of [...homeWeatherChangedHooks]) {
+    try { hook({ enabled, city }); } catch {}
+  }
+  // WS 仅广播非敏感布尔状态，避免向任何已连远端泄露明文城市名。
+  broadcast({ type: 'home-weather-prefs', enabled, cityMasked: Boolean(city) });
+  return res.json({ ok: true, enabled, city });
 });
 
 // r151k:会话常驻的空闲回收时长(设置页「会话常驻」区)。GET 现读(默认 1h);PUT 只收枚举值,

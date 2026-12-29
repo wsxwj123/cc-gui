@@ -2,7 +2,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { registerTrustDialogOpener, registerTrustDialogCloser, postWorkspaceTrust, fetchWorkspaceTrust } from '../utils/workspaceTrust';
 
-const NATIVE_UNVERIFIED = '命令行未认这条信任记录。CC-GUI 内可用，命令行里仍会询问。';
+const NATIVE_UNVERIFIED = '命令行未认这条信任记录。当前桌面应用内可用，命令行里仍会询问。';
 
 export default function WorkspaceTrustDialog() {
   const [state, setState] = useState(null); // { info, resolve, busy, error }
@@ -78,7 +78,7 @@ export default function WorkspaceTrustDialog() {
             <h2 id="cgui-trust-title" className="text-[0.9375rem] font-semibold mb-3">信任此工作区？</h2>
             <div className="text-[0.8125rem] font-mono break-all rounded-md bg-canvas-warm px-2.5 py-1.5 mb-3">{info.directory}</div>
             {info.isHome ? (
-              <p className="text-[0.8125rem] mb-2 text-ink-soft">这是家目录。信任只在 CC-GUI 本次运行期间有效，不保存。</p>
+              <p className="text-[0.8125rem] mb-2 text-ink-soft">这是家目录。信任只在当前桌面应用本次运行期间有效，不保存。</p>
             ) : info.rootIsHome ? (
               <p className="text-[0.8125rem] mb-2 text-ink-soft">此仓库包含你的家目录。信任后，家目录里没有单独建仓的文件夹都算已信任，包括以后加入的。</p>
             ) : inGit ? (
@@ -97,7 +97,7 @@ export default function WorkspaceTrustDialog() {
         </div>
       )}
       {toast && (
-        <div role="status" className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[1201] rounded-lg bg-canvas border border-canvas-deep/60 shadow-popover px-4 py-2 text-[0.8125rem] font-body text-ink">{toast}</div>
+        <div role="status" className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[10100] rounded-lg bg-canvas border border-canvas-deep/60 shadow-popover px-4 py-2 text-[0.8125rem] font-body text-ink">{toast}</div>
       )}
     </>
   );

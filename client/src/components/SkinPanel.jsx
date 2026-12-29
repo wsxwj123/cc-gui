@@ -10,7 +10,7 @@ import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { copyText } from '../utils/clipboard.js';
 import {
   activateSkin, deactivateSkin, getSkinState, subscribeSkin, getSkinVersion,
-  devSkinsEnabled, setDevSkinsEnabled, SKIN_TOKENS_CLIENT, SKIN_TOKENS_REJECTED_CLIENT,
+  devSkinsEnabled, setDevSkinsEnabled, isRemoteSkinSession, SKIN_TOKENS_CLIENT, SKIN_TOKENS_REJECTED_CLIENT,
 } from '../utils/skins.js';
 // r28:内置 gallery(注册表自注册进 BUILTIN_SKINS;面板直接读 BUILTIN_GALLERY 渲染)。
 import { BUILTIN_GALLERY } from '../builtin-skins/registry.js';
@@ -57,6 +57,7 @@ async function ensureDevSkins() {
 // null = 不提示:成功不提示,superseded(已被用户随后的另一次激活取代)不提示。
 function t2FailureText(t2) {
   if (!t2 || t2.loaded) return null;
+  if (t2.reason === 'remote_disabled') return '远程/公网访问模式下已强制禁用开发者皮肤脚本，仅应用纯配色样式。';
   if (t2.reason === 'disabled') return '皮肤的样式与脚本未载入：需先开启下方「开发者皮肤(本机)」开关。配色变量部分已应用。';
   if (t2.reason === 'script_rejected') return `皮肤的 client.js 未通过安全校验，脚本未载入（命中：${(t2.hits || []).join('、')}）。样式与配色部分已应用。`;
   if (t2.reason === 'superseded') return null;
@@ -68,22 +69,30 @@ async function reportT2Failure(t2) {
   if (text) await confirmDialog(text, { confirmText: '知道了' });
 }
 
-function SkinCard({ row, active, onChanged }) {
+function SkinCard({ row, active, onChanged, isRemote = false }) {
   // r28:内置皮肤不再混入本网格(独立 gallery 区块,见 BuiltinGallery),这里只渲染
   // 服务端用户皮肤,删除按钮安全(DELETE /api/skins/<id> 不会打到 builtin- id)。
   const apply = async (tryOn) => {
-    if (row.manifest?.tier === 2 && !(await ensureDevSkins())) return;
+    if (row.manifest?.tier === 2) {
+      if (isRemote) {
+        await confirmDialog('远程/公网访问模式下已强制禁用开发者皮肤脚本，仅支持切换纯配色皮肤。', { confirmText: '知道了' });
+        return;
+      }
+      if (!(await ensureDevSkins())) return;
+    }
     const { t2 } = await activateSkin(row, { tryOn }) || {};
     onChanged?.();
     await reportT2Failure(t2);
   };
   const remove = async () => {
+    if (isRemote) return;
     const ok = await confirmDialog(`删除皮肤「${row.name}」？文件将从本机皮肤库移除。`, { danger: true, confirmText: '删除' });
     if (!ok) return;
     try { await fetch(`/api/skins/${row.id}`, { method: 'DELETE' }); } catch {}
     if (getSkinState().id === row.id) deactivateSkin();
     onChanged?.(true);
   };
+  const disableApply = isRemote && row.manifest?.tier === 2;
   return (
     <div className={`rounded-panel border p-2 flex flex-col gap-1.5 ${active ? 'border-accent/60 bg-accent-subtle/40' : 'border-canvas-deep bg-canvas-warm/50'}`}>
       <div className="flex items-center gap-1.5 min-w-0">
@@ -95,11 +104,19 @@ function SkinCard({ row, active, onChanged }) {
       </div>
       <div className="flex items-center gap-1 text-[0.75rem] font-body">
         <span className="text-ink-faint mr-auto">{row.manifest?.tier === 2 ? '特效皮肤' : '配色皮肤'}</span>
-        <button type="button" onClick={() => apply(true)} className="px-1.5 py-0.5 rounded hover:bg-canvas-deep/60 text-ink-soft" title="试穿(不保存,刷新即回)">试穿</button>
-        <button type="button" onClick={() => apply(false)} className="px-1.5 py-0.5 rounded hover:bg-canvas-deep/60 text-accent" title="应用并记住">应用</button>
-        <button type="button" onClick={remove} className="p-0.5 rounded hover:bg-canvas-deep/60" title="删除">
-          <Trash2 size={11} className="text-ink-faint" />
-        </button>
+        {disableApply ? (
+          <span className="text-ink-ghost">远程已禁用脚本</span>
+        ) : (
+          <>
+            <button type="button" onClick={() => apply(true)} className="px-1.5 py-0.5 rounded hover:bg-canvas-deep/60 text-ink-soft" title="试穿(不保存,刷新即回)">试穿</button>
+            <button type="button" onClick={() => apply(false)} className="px-1.5 py-0.5 rounded hover:bg-canvas-deep/60 text-accent" title="应用并记住">应用</button>
+          </>
+        )}
+        {!isRemote && (
+          <button type="button" onClick={remove} className="p-0.5 rounded hover:bg-canvas-deep/60" title="删除">
+            <Trash2 size={11} className="text-ink-faint" />
+          </button>
+        )}
       </div>
     </div>
   );
@@ -381,19 +398,44 @@ export function SkinSection() {
   useSyncExternalStore(subscribeSkin, getSkinVersion, getSkinVersion);
   const [installed, setInstalled] = useState([]);
   const [managerOpen, setManagerOpen] = useState(false);
-  const [devOn, setDevOn] = useState(devSkinsEnabled());
+  const [isRemote, setIsRemote] = useState(() => isRemoteSkinSession());
+  const [devOn, setDevOn] = useState(() => devSkinsEnabled());
   const activeId = getSkinState().id;
 
   const refresh = async () => {
     try {
       const r = await fetch('/api/skins');
-      const d = await r.json();
-      setInstalled(Array.isArray(d.skins) ? d.skins : []);
+      if (r.ok) {
+        const d = await r.json();
+        setInstalled(Array.isArray(d.skins) ? d.skins : []);
+      } else {
+        setInstalled([]);
+      }
     } catch { setInstalled([]); }
   };
-  useEffect(() => { refresh(); }, []);
+  useEffect(() => {
+    void refresh();
+    let alive = true;
+    fetch('/api/auth-status', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!alive || !d) return;
+        const remote = d.isLocal === false;
+        window.__cguiRemoteAuth = {
+          ...(window.__cguiRemoteAuth || {}),
+          isLocal: d.isLocal !== false,
+          viaTunnel: d.viaTunnel === true,
+          accessProfile: d.accessProfile || null,
+        };
+        setIsRemote(remote);
+        setDevOn(devSkinsEnabled());
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
 
   const toggleDev = async () => {
+    if (isRemote) return;
     if (!devOn) { if (!(await ensureDevSkins())) return; }
     else setDevSkinsEnabled(false);
     setDevOn(devSkinsEnabled());
@@ -408,31 +450,44 @@ export function SkinSection() {
         {activeId && (
           <button type="button" onClick={() => deactivateSkin()} className="text-[0.75rem] text-ink-faint hover:text-ink font-body">停用</button>
         )}
-        <button type="button" onClick={() => setManagerOpen(true)} className="text-[0.75rem] text-accent font-body">导入 / AI 生成…</button>
+        <button
+          type="button"
+          disabled={isRemote}
+          title={isRemote ? '远程/公网访问禁止向服务端导入皮肤' : '导入 / AI 生成皮肤'}
+          onClick={() => setManagerOpen(true)}
+          className="text-[0.75rem] text-accent font-body disabled:opacity-40 disabled:cursor-not-allowed"
+        >
+          导入 / AI 生成…
+        </button>
       </div>
-      {/* r28:内置 gallery 区(服务端列表之外,与导入的用户皮肤同屏共存)。
-          r42:内置与导入合并进同一个网格 —— 两个独立网格会各自留奇数孤行
-          (3 张内置=2+1、1 张导入=1,视觉上两行只有单卡),卡片自带
-          「内置 / 配色皮肤 / 特效皮肤」徽标足以区分来源。 */}
+      {isRemote && (
+        <div data-testid="skin-remote-disabled-notice" className="text-[0.75rem] rounded-md border cg-tone-warn px-2.5 py-1.5 font-body leading-snug">
+          远程/公网访问已强制禁用开发者皮肤脚本（T2）与服务端皮肤安装/删除操作，仅可在本浏览器切换纯配色外观。
+        </div>
+      )}
       <div className="space-y-1.5" data-cgui-builtin-gallery>
         {BUILTIN_GALLERY.length > 0 && (
           <div className="text-[0.75rem] text-ink-faint font-body">内置皮肤</div>
         )}
         <div className="grid grid-cols-2 gap-1.5">
           {BUILTIN_GALLERY.map((row) => (
-            <BuiltinSkinCard key={row.id} row={row} active={activeId === row.id} devOn={devOn} />
+            <BuiltinSkinCard key={row.id} row={row} active={activeId === row.id} devOn={!isRemote && devOn} />
           ))}
           {rows.map((row) => (
-            <SkinCard key={row.id} row={row} active={activeId === row.id}
+            <SkinCard key={row.id} row={row} active={activeId === row.id} isRemote={isRemote}
               onChanged={(removed) => { if (removed) refresh(); }} />
           ))}
         </div>
       </div>
-      <label className="flex items-center gap-2 pt-0.5 cursor-pointer select-none">
-        <input type="checkbox" checked={devOn} onChange={toggleDev} className="accent-[var(--color-accent)]" />
-        <span className="text-[0.75rem] text-ink-faint font-body">开发者皮肤(本机)——允许带扩展样式与脚本的皮肤运行。脚本拥有页面全部权限，请只导入自己编写或完全信任的皮肤。</span>
+      <label className={`flex items-center gap-2 pt-0.5 select-none ${isRemote ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
+        <input type="checkbox" checked={!isRemote && devOn} disabled={isRemote} onChange={toggleDev} className="accent-[var(--color-accent)]" />
+        <span className="text-[0.75rem] text-ink-faint font-body">
+          {isRemote
+            ? '开发者皮肤(本机)——远程/公网访问已强制禁用脚本执行。'
+            : '开发者皮肤(本机)——允许带扩展样式与脚本的皮肤运行。脚本拥有页面全部权限，请只导入自己编写或完全信任的皮肤。'}
+        </span>
       </label>
-      {managerOpen && <SkinManagerDialog onClose={() => setManagerOpen(false)} onChanged={refresh} />}
+      {!isRemote && managerOpen && <SkinManagerDialog onClose={() => setManagerOpen(false)} onChanged={refresh} />}
     </div>
   );
 }

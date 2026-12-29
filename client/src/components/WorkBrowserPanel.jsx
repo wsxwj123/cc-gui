@@ -34,6 +34,7 @@ import {
   X,
 } from './Icon.jsx';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
+import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { BrowserImportModal } from './BrowserImportModal.jsx';
@@ -228,6 +229,49 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
   // 受管浏览器运行态
   const [status, setStatus] = useState(null);
   const [settings, setSettings] = useState(null);
+  // r349 M8: 统一浏览器局部容器测量（拖拽期暂停 RO，松手 cgui:resize-end 同步）与底栏水平拖拽（subBrowserH，96–420px，双击复位 148px）
+  const browserRootRef = useRef(null);
+  const [, setBrowserPanelW] = useState(0);
+  const [browserFooterH, setBrowserFooterH] = useState(() => getLayoutDim('subBrowserH', 148));
+  useEffect(() => {
+    const el = browserRootRef.current;
+    if (!el) return undefined;
+    const measure = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      const w = Math.round(el.clientWidth || 0);
+      if (w > 0) setBrowserPanelW((prev) => (prev === w ? prev : w));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    window.addEventListener('cgui:resize-end', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', measure);
+    };
+  }, []);
+  useEffect(() => {
+    const onReset = () => {
+      setBrowserFooterH(148);
+      browserRootRef.current?.style?.setProperty('--cgui-dim-sub-browser-h', '148px');
+    };
+    window.addEventListener('cgui:layout-dims-reset', onReset);
+    return () => window.removeEventListener('cgui:layout-dims-reset', onReset);
+  }, []);
+  const browserFooterDrag = useBoundaryDrag({
+    axis: 'y',
+    dimKeyY: 'subBrowserH',
+    cssVarY: '--cgui-dim-sub-browser-h',
+    targetRef: browserRootRef,
+    minY: 96,
+    maxY: 420,
+    defaultValueY: 148,
+    scaleY: -1,
+    getStartValueY: () => browserFooterH,
+    onCommit: (nextH) => setBrowserFooterH(nextH),
+    onReset: (defH) => setBrowserFooterH(defH),
+  });
   const [tabs, setTabs] = useState([]);
   const [activeTabId, setActiveTabId] = useState(null);
   const [imported, setImported] = useState({ topSites: [], extensions: [] });
@@ -2047,9 +2091,22 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               commentInputRef={localCommentInputRef}
             />
 
-            {/* 空态附加：受管浏览器内核卡 / 免 VPN 下载 / 已导入站点 */}
+            {/* 空态附加：受管浏览器内核卡 / 免 VPN 下载 / 已导入站点（支持局部水平分割线拖拽调高 subBrowserH） */}
             {activeEngine === 'idle' && (
-              <div className="shrink-0 max-h-[45%] overflow-y-auto border-t border-canvas-deep px-3 py-2.5 space-y-2.5 bg-canvas-warm/25">
+              <>
+                <div
+                  role="separator"
+                  aria-orientation="horizontal"
+                  data-testid="sub-panel-resizer"
+                  title="拖动调整浏览器底栏高度（双击复位）"
+                  className="cgui-sub-resizer-h"
+                  {...browserFooterDrag.handleProps}
+                />
+                <div
+                  ref={browserRootRef}
+                  style={{ '--cgui-dim-sub-browser-h': `${browserFooterH}px`, height: 'var(--cgui-dim-sub-browser-h, 148px)' }}
+                  className="shrink-0 overflow-y-auto border-t border-canvas-deep px-3 py-2.5 space-y-2.5 bg-canvas-warm/25"
+                >
                 <div className="rounded-lg border border-canvas-deep bg-canvas p-2.5 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
@@ -2166,6 +2223,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   </div>
                 )}
               </div>
+              </>
             )}
           </div>
 

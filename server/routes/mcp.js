@@ -35,6 +35,8 @@ export { stripPluginAnsi, sanitizePluginErrorText, sanitizePluginPublicValue };
 import {
   setPluginCacheInvalidator, reloadLiveSessionsPlugins, notifyPluginsChanged, emptyPluginReloadSummary,
 } from '../services/plugin-reload.js';
+import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
+import { redactMcpPayloadForTunnel } from '../utils/diagnostic-bundle.js';
 
 const execFileP = promisify(execFile);
 
@@ -902,10 +904,12 @@ function refreshMcpCache() {
 // 冷加载(无缓存)走"快路径"(不做健康检查,~300ms 秒回),在线状态由后台补——彻底消除
 // "每次进面板都卡几十秒等 claude mcp list 健康检查"。?fresh=1 强制阻塞做完整健康检查。
 router.get('/mcp', async (req, res) => {
+  const restricted = isTunnelRestrictedRead(req);
+  const sendBody = (body) => (restricted ? res.json(redactMcpPayloadForTunnel(body)) : res.json(body));
   const fresh = req.query.fresh === '1';
   const hit = fresh ? null : mcpListCache.peek();
   if (hit) {
-    res.json(hit.value);
+    sendBody(hit.value);
     if (Date.now() - hit.at >= MCP_CACHE_TTL_MS) refreshMcpCache();
     return;
   }
@@ -915,7 +919,7 @@ router.get('/mcp', async (req, res) => {
     const result = await buildMcpList({ liveStatus: fresh });
     // 构建途中缓存被作废(有人刚改了 MCP / 插件)→ 这份结果照常回给本次请求,但不进缓存,下次读取重建。
     mcpListCache.commit(token, result);
-    res.json(result);
+    sendBody(result);
     if (!fresh) refreshMcpCache(); // 后台 liveStatus:true 覆盖在线状态 + 补 plugin/project MCP
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1352,6 +1356,9 @@ export async function probeHttpJsonRpcError(url, {
  * a HEAD request to the URL.
  */
 router.get('/mcp/:name/ping', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ error: '仅本机允许执行 MCP 连通探测', code: 'LOCAL_ONLY' });
+  }
   try {
     const { name } = req.params;
     assertSafeName(name);
@@ -1939,6 +1946,14 @@ router.delete('/mcp/:name', async (req, res) => {
 // 禁用态读 disabled.json)。返回 { name, transport, commandLine, url, env, scope, autoApprove, label }。
 router.get('/mcp/:name/config', async (req, res) => {
   try {
+    const restricted = isTunnelRestrictedRead(req);
+    const sendCfg = (payload) => {
+      if (restricted) {
+        res.setHeader('Cache-Control', 'no-store');
+        return res.json(redactMcpPayloadForTunnel(payload));
+      }
+      return res.json(payload);
+    };
     const { name } = req.params;
     assertSafeName(name);
     const autoApprove = (await readJsonFile(AUTOAPPROVE_FILE, [])).includes?.(name) || false;
@@ -1948,7 +1963,7 @@ router.get('/mcp/:name/config', async (req, res) => {
     if (dis[name]) {
       const c = dis[name];
       const transport = c.transport || 'stdio';
-      return res.json({
+      return sendCfg({
         name, transport, scope: c.scope || 'user', autoApprove, label,
         commandLine: transport === 'stdio' ? [c.command, ...(c.args || [])].filter(Boolean).join(' ') : '',
         url: transport !== 'stdio' ? (c.command || '') : '',
@@ -1968,7 +1983,7 @@ router.get('/mcp/:name/config', async (req, res) => {
     const cargs = argsMatch && argsMatch[1].trim() ? argsMatch[1].trim() : '';
     // 解析 Environment: 段(缩进的 KEY=value),否则编辑时会丢失已有 env。
     const env = parseEnvFromDetails(details);
-    res.json({
+    sendCfg({
       name, transport,
       scope: scopeMatch ? scopeMatch[1].trim().toLowerCase() : 'user',
       autoApprove, label,
@@ -3179,6 +3194,10 @@ router.get('/mcp/:name/tools', async (req, res) => {
       const disabled = new Set(Array.isArray(list) ? list : []);
       r.tools = r.tools.map((t) => ({ ...t, enabled: !disabled.has(t.name) }));
     }
+    if (isTunnelRestrictedRead(req)) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(redactMcpPayloadForTunnel(r));
+    }
     res.json(r);
   } catch (err) { sendCatalogError(res, err); }
 });
@@ -3219,6 +3238,10 @@ router.get('/mcp-workspace', async (req, res) => {
         console.warn(`[mcp-workspace] .mcp.json 批准状态读取失败 err=${e?.code || 'Error'}`);
         r.mcpjson = { servers: [], unparsable: [], unreadable: [], target: null, commands: {} };
       }
+    }
+    if (isTunnelRestrictedRead(req)) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(redactMcpPayloadForTunnel(r));
     }
     res.json(r);
   } catch (err) { sendCatalogError(res, err); }

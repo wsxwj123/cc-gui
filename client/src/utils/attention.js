@@ -54,7 +54,7 @@ export function nextBadgeState(n, xsExtra = 0) {
   const dock = count + extra;
   return {
     count: dock > 0 ? dock : undefined,
-    title: count > 0 ? `CC-GUI (${count})` : 'CC-GUI',
+    title: count > 0 ? `Claude 桌面工作台 (${count})` : 'Claude 桌面工作台',
   };
 }
 

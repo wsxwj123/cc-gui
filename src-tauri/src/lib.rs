@@ -700,7 +700,7 @@ pub fn detect_initial_system_dark() -> bool {
 // 内置极简启动页:打包进二进制的 data: URL,不依赖后端与磁盘文件。窗口创建即有
 // 内容可见;后端就绪后 navigate 到真实 UI 时整页替换。
 fn splash_url() -> String {
-    let html = r##"<!doctype html><html><head><meta charset="utf-8"><title>cc-gui</title><style>
+    let html = r##"<!doctype html><html><head><meta charset="utf-8"><title>Claude 桌面工作台</title><style>
 html,body{height:100%;margin:0}
 body{display:flex;align-items:center;justify-content:center;background:#FFFFFF;color:#1A1A1A;font:14px -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
 @media (prefers-color-scheme:dark){body{background:#18181A;color:#F4F4F5}.spin{border-top-color:#E58C6B}}
@@ -2189,7 +2189,7 @@ pub fn run() {
                 "main",
                 WebviewUrl::External(splash_url().parse().unwrap()),
             )
-            .title("cc-gui")
+            .title("Claude 桌面工作台")
             .inner_size(win_w, win_h)
             .min_inner_size(900.0, 600.0)
             .visible(false)
@@ -2225,7 +2225,7 @@ pub fn run() {
                 Err(e) => {
                     log_startup(&format!("[tauri] FATAL: webview window creation failed: {e}"));
                     rfd::MessageDialog::new()
-                        .set_title("cc-gui 无法启动")
+                        .set_title("桌面客户端无法启动")
                         .set_description(format!(
                             "窗口创建失败:{e}\n\n\
                              Windows 上常见原因是 WebView2 Runtime 缺失或损坏,\
@@ -2491,7 +2491,7 @@ pub fn run() {
                             format!(
                                 "后台服务未能启动:未找到可用 Node.js。\n\n\
                                  {}\
-                                 CC-GUI 需要 Node.js 20+ 运行。点「确定」打开官方下载页,\
+                                 桌面客户端需要 Node.js 20+ 运行。点「确定」打开官方下载页,\
                                  安装后重新打开本应用即可。\n\n\
                                  若已安装 node:请重启系统后再试 —— 安装时写入的 PATH \
                                  不会即时刷新到桌面启动的程序里。\n\n\
@@ -2512,7 +2512,7 @@ pub fn run() {
                             )
                         };
                         let res = rfd::MessageDialog::new()
-                            .set_title("cc-gui 无法启动")
+                            .set_title("桌面客户端无法启动")
                             .set_description(desc)
                             .set_buttons(if node_missing { rfd::MessageButtons::OkCancel } else { rfd::MessageButtons::Ok })
                             .show();
@@ -2589,7 +2589,7 @@ pub fn run() {
                             // ask(默认): 绑定主窗防落于窗口后方；「是」完全退出、「否」最小化到托盘、「取消」保持打开。
                             let choice = rfd::MessageDialog::new()
                                 .set_parent(window)
-                                .set_title("关闭 CC-GUI")
+                                .set_title("关闭桌面客户端")
                                 .set_description(
                                     "退出会结束后台服务及其全部子进程。\n\n\
                                      「是」完全退出 · 「否」最小化到托盘 · 「取消」保持打开\n\n\

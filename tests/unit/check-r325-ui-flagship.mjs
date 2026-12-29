@@ -355,23 +355,25 @@ check('M6-2 全部 26 套家族精确排序、5 套深色经典亮强调色与 5
   assert.equal(checkedVariants, 52, '必须覆盖全部 26 家族 × 2 态 = 52 变体');
 });
 
-// ── 3. 模块 2：直列导航元数据、清洗与老用户兼容 ─────────────────────────
-check('M2-1 默认 4 项与 15 项完整 navLabel 合规', () => {
-  assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'mcp', 'skills', 'market']);
-  assert.equal(TOOL_PANEL_IDS.length, 15);
+// ── 3. 模块 2：左栏 6 画布直列导航元数据、无状态过滤与老用户 3 态迁移 ──
+check('M2-1 默认 4 项与 6 项实时画布简洁 navLabel 合规', () => {
+  assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'term', 'changes', 'browser']);
+  assert.equal(TOOL_PANEL_IDS.length, 6);
   for (const id of TOOL_PANEL_IDS) {
     const meta = PANEL_META[id];
     assert.ok(meta && typeof meta.navLabel === 'string' && meta.navLabel.trim().length >= 2, `${id} 缺少合法 navLabel`);
   }
-  assert.equal(PANEL_META.artifacts.navLabel, '会话产物');
+  assert.equal(PANEL_META.artifacts.navLabel, '产物');
   assert.equal(PANEL_META.artifacts.shortLabel, '产物');
-  assert.equal(PANEL_META.market.shortLabel, '市场');
+  assert.equal(PANEL_META.image.navLabel, '生图');
 });
 
-check('M2-2 老用户自定义 pinned 列表无损保留、非法/重复/settings 自动清洗', () => {
-  const custom = ['term', 'changes', 'usage'];
-  const st = makeStorage({ [STORAGE_KEY_PINNED_PANELS]: JSON.stringify(custom) });
-  assert.deepEqual(readPinnedPanels(st), custom, '老用户自定义组合不得被覆盖回默认');
+check('M2-2 老用户 3 态无状态自愈迁移、非法/重复/旧管理项自动清洗', () => {
+  const legacyOnly = makeStorage({ [STORAGE_KEY_PINNED_PANELS]: JSON.stringify(['mcp', 'skills']) });
+  assert.deepEqual(readPinnedPanels(legacyOnly), ['files', 'term', 'changes', 'browser'], '全旧管理项应回落默认 4 画布');
+
+  const mixed = makeStorage({ [STORAGE_KEY_PINNED_PANELS]: JSON.stringify(['term', 'changes', 'usage']) });
+  assert.deepEqual(readPinnedPanels(mixed), ['term', 'changes'], '混合列表仅保留有效实时画布');
 
   const dirty = makeStorage({
     [STORAGE_KEY_PINNED_PANELS]: JSON.stringify(['files', 'settings', 'files', 'unknown-id', 'artifacts']),
@@ -385,9 +387,9 @@ check('M2-2 老用户自定义 pinned 列表无损保留、非法/重复/setting
   assert.deepEqual(readPinnedPanels(corrupt), [...DEFAULT_PINNED_PANELS], '损坏 JSON 回落默认 4 项');
 
   const stWrite = makeStorage({});
-  const saved = writePinnedPanels(['term', 'settings', 'term', 'mcp'], stWrite);
-  assert.deepEqual(saved, ['term', 'mcp']);
-  assert.deepEqual(readPinnedPanels(stWrite), ['term', 'mcp']);
+  const saved = writePinnedPanels(['term', 'settings', 'term', 'mcp', 'image'], stWrite);
+  assert.deepEqual(saved, ['term', 'image']);
+  assert.deepEqual(readPinnedPanels(stWrite), ['term', 'image']);
 });
 
 // ── 4. 模块 5：紧凑用量格式化与无尾点 ────────────────────────────────────

@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
+import { maskProjectsForTunnel } from '../utils/diagnostic-bundle.js';
 import { readdir, stat, readFile, writeFile, rename, mkdir, unlink, rm, chmod } from 'fs/promises';
 import { join, dirname, isAbsolute, resolve } from 'path';
 import { isLocalReq } from '../services/auth.js';
@@ -306,6 +308,10 @@ export function projectsAccessDeniedBody(platform) {
 router.get('/projects', async (req, res) => {
   try {
     const projects = await listProjects();
+    if (isTunnelRestrictedRead(req)) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(maskProjectsForTunnel(projects));
+    }
     res.json(projects);
   } catch (err) {
     // r26-E3:顶层 projects 目录被拒(未授完全磁盘访问/受控文件夹访问等)不能笼统 500

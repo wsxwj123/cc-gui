@@ -33,6 +33,8 @@ export const SKIN_ANCHORS = [
   { id: 'new-worktree-btn', desc: '新建 worktree 按钮' },
   // ── 输入区 ──
   { id: 'composer', desc: '输入区容器' },
+  { id: 'composer-status-pills', desc: '输入框上方单行横向滚动状态胶囊条' },
+  { id: 'composer-card', desc: '底部悬浮圆角一体笺输入卡片' },
   { id: 'composer-input', desc: '消息输入框(textarea)' },
   { id: 'send-btn', desc: '发送按钮' },
   { id: 'stop-btn', desc: '停止生成按钮' },
@@ -59,6 +61,7 @@ export const SKIN_ANCHORS = [
   { id: 'settings-btn', desc: '设置入口按钮' },
   // ── 消息区 ──
   { id: 'message-list', desc: '消息滚动列表' },
+  { id: 'turn-item', desc: '消息列表单条回合/节点行容器' },
   { id: 'message-user', desc: '用户消息整行容器（改气泡背景/边框请用 [data-cgui="message-user"] .chat-user-bubble）' },
   { id: 'message-assistant', desc: 'AI 回复气泡容器' },
   // 0.2.479:压缩位置的分隔线(挂点在 MessageList.jsx 的 CompactDivider);上下文被压缩后出现。

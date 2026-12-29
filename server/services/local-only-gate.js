@@ -108,9 +108,55 @@ export function isAbsoluteLocalOnlyEndpoint(method, normPath) {
       return true;
     }
   }
-  if (isRead && normPath === '/api/diagnostics/local') {
+  if (isRead && (
+    normPath === '/api/diagnostics/local'
+    || normPath === '/api/diagnostics/bundle'
+    || matchPrefix(normPath, '/api/diagnostics/request-traces')
+    || matchPrefix(normPath, '/api/diagnostics/traces')
+    || matchPrefix(normPath, '/api/request-traces')
+  )) {
     return true;
   }
+  if (m === 'DELETE' && (
+    matchPrefix(normPath, '/api/diagnostics/request-traces')
+    || matchPrefix(normPath, '/api/diagnostics/traces')
+    || matchPrefix(normPath, '/api/request-traces')
+  )) {
+    return true;
+  }
+  return false;
+}
+
+const MCP_PING_RE = /^\/api\/mcp\/[^/]+\/ping$/;
+
+/**
+ * r349 M2: 判定 (method, normPath) 是否为公网受限态下强制锁定 403 LOCAL_ONLY 的只读敏感端点
+ * （生图网关配置、请求追踪读接口与会直出未脱敏 CLI 详情并触发宿主机探测的 MCP ping）。
+ */
+export function isTunnelRestrictedLocalOnlyRead(method, normPath) {
+  const m = String(method || 'GET').toUpperCase();
+  if (m !== 'GET' && m !== 'HEAD') return false;
+  return (
+    matchPrefix(normPath, '/api/image-providers')
+    || matchPrefix(normPath, '/api/image/providers')
+    || matchPrefix(normPath, '/api/diagnostics/request-traces')
+    || matchPrefix(normPath, '/api/diagnostics/traces')
+    || matchPrefix(normPath, '/api/request-traces')
+    || MCP_PING_RE.test(normPath)
+  );
+}
+
+/**
+ * r349 M2: 判断当前请求是否处于公网受限访问态（非本机，且为非 lan-parity 动态托管隧道或静态外置隧道）。
+ * 用于驱动 GET /api/settings、MCP 读接口、工作区路径与关于目录的跨端点脱敏与掩码。
+ */
+export function isTunnelRestrictedRead(req) {
+  if (isLocalReq(req)) return false;
+  if (isManagedTunnelReq(req)) {
+    const mt = getActiveManagedTunnel();
+    return !mt || mt.accessProfile !== 'lan-parity';
+  }
+  if (isAnyTunnelReq(req)) return true;
   return false;
 }
 
@@ -145,6 +191,7 @@ const SIDE_BRANCH_SUMMARIZE_RE = /^\/api\/side-branches\/[^/]+\/summarize$/;
 const READONLY_APPROVE_READ_EXACT = new Set([
   '/api/health',
   '/api/auth-status',
+  '/api/about',
   '/api/model',
   '/api/slash-commands',
   '/api/subscription-usage',
@@ -194,7 +241,7 @@ function evaluateSingleManagedTunnelPath(profile, m, isRead, targetPath) {
   }
 
   if (profile === 'standard') {
-    if (matchPrefix(targetPath, '/api/projects/probe-dir')) {
+    if (matchPrefix(targetPath, '/api/projects/probe-dir') || isTunnelRestrictedLocalOnlyRead(m, targetPath)) {
       return {
         allowed: false,
         code: 'LOCAL_ONLY',
@@ -221,7 +268,7 @@ function evaluateSingleManagedTunnelPath(profile, m, isRead, targetPath) {
   }
 
   if (profile === 'readonly-approve') {
-    if (matchPrefix(targetPath, '/api/projects/probe-dir')) {
+    if (matchPrefix(targetPath, '/api/projects/probe-dir') || isTunnelRestrictedLocalOnlyRead(m, targetPath)) {
       return {
         allowed: false,
         code: 'LOCAL_ONLY',
@@ -680,6 +727,24 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
       ok: false,
       code: 'LOCAL_ONLY',
       error: '公网隧道访问不支持内置终端，仅限电脑本机使用',
+    });
+  }
+
+  if (isTunnelRestrictedRead(req) && (
+    isTunnelRestrictedLocalOnlyRead(req.method, normPath)
+    || (literalPath !== normPath && isTunnelRestrictedLocalOnlyRead(req.method, literalPath))
+  )) {
+    res.setHeader('Cache-Control', 'no-store');
+    recordAuditEvent({
+      event: 'local_only_blocked',
+      source: 'tunnel',
+      req,
+      detail: `${req.method} ${normPath}`,
+    });
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '该功能仅限电脑本机操作，公网受限访问已拦截',
     });
   }
 

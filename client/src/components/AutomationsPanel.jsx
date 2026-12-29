@@ -1302,6 +1302,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
             const modal = (
               <div
                 data-cgui-confirm="1"
+                data-cgui-submodal="1"
                 className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/45 px-4"
                 onClick={() => !submitting && setBypassModal(null)}
               >

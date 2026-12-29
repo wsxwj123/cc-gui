@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Activity, ChevronRight, Columns2, Plus, Square, Terminal, X, Loader2, ExternalLink } from './Icon.jsx';
+import { Activity, ChevronRight, Columns2, Plus, Square, Terminal, X, Loader2 } from './Icon.jsx';
+import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import { useStore } from '../stores/sessionStore.js';
 import { computeTokenRate, formatTokenRate } from '../utils/tokenRate.js';
 import { completionTracker, getDotsVersion, subscribeDots } from '../utils/sessionDots.js';
@@ -55,7 +56,7 @@ function agentRateText(agent, now) {
   return null;
 }
 
-function BgCommandRow({ task, now }) {
+function BgCommandRow({ task, now, narrow = false }) {
   const [logOpen, setLogOpen] = useState(false);
   const [logText, setLogText] = useState('');
   const [stopping, setStopping] = useState(false);
@@ -120,8 +121,8 @@ function BgCommandRow({ task, now }) {
   };
 
   return (
-    <div className="rounded-md border border-canvas-deep/70 bg-canvas-warm/60 px-2.5 py-1.5 space-y-1.5">
-      <div className="flex items-center justify-between gap-2 min-w-0">
+    <div className="rounded-md border border-canvas-deep/70 bg-canvas-warm/60 px-2.5 py-1.5 space-y-1.5 min-w-0">
+      <div className={`flex ${narrow ? 'flex-col items-stretch gap-1.5' : 'items-center justify-between gap-2'} min-w-0`}>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5 text-[0.75rem] font-mono min-w-0">
             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isTerminal ? 'bg-ink-ghost' : isIdle ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'}`} />
@@ -197,6 +198,64 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
   const backgroundSessions = useStore((s) => s.backgroundSessions);
   const [now, setNow] = useState(() => Date.now());
   const [stoppingAgentId, setStoppingAgentId] = useState(null);
+  const drawerRef = useRef(null);
+  const [isNarrow, setIsNarrow] = useState(false);
+  const [monitorColW, setMonitorColW] = useState(() => getLayoutDim('subMonitorW', 220));
+
+  useEffect(() => {
+    const onReset = () => {
+      setMonitorColW(220);
+      drawerRef.current?.style?.setProperty('--cgui-dim-sub-monitor-w', '220px');
+    };
+    window.addEventListener('cgui:layout-dims-reset', onReset);
+    return () => window.removeEventListener('cgui:layout-dims-reset', onReset);
+  }, []);
+
+  const monitorSplitDrag = useBoundaryDrag({
+    axis: 'x',
+    dimKey: 'subMonitorW',
+    cssVar: '--cgui-dim-sub-monitor-w',
+    targetRef: drawerRef,
+    min: 140,
+    max: 420,
+    defaultValue: 220,
+    getStartValue: () => monitorColW,
+    onCommit: (nextW) => setMonitorColW(nextW),
+    onReset: (defW) => setMonitorColW(defW),
+  });
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const el = drawerRef.current;
+    if (!el) return undefined;
+    let rafId = 0;
+    const check = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      const w = el.clientWidth || 0;
+      if (w > 0) {
+        const next = w < 560;
+        setIsNarrow((prev) => (prev === next ? prev : next));
+      }
+    };
+    const scheduleCheck = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        check();
+      });
+    };
+    check();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(scheduleCheck);
+    ro.observe(el);
+    window.addEventListener('cgui:resize-end', check);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', check);
+    };
+  }, [open]);
   const basePanelId = useId();
   const subagentsPanelId = `${basePanelId}-subagents`;
   const bgtasksPanelId = `${basePanelId}-bgtasks`;
@@ -469,29 +528,23 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
 
   return (
     <div
+      ref={drawerRef}
+      style={{ '--cgui-dim-sub-monitor-w': `${monitorColW}px` }}
       data-testid="session-monitor-drawer"
-      className="mb-2 rounded-lg border border-accent/40 bg-canvas shadow-popover overflow-hidden animate-fade-in"
+      data-narrow={isNarrow ? '1' : undefined}
+      className="flex flex-col max-h-full min-h-0 rounded-xl border border-canvas-deep bg-[var(--cgui-surface-elevated)] shadow-popover overflow-hidden overflow-x-hidden animate-fade-in"
     >
-      <div className="px-3 py-1.5 border-b border-canvas-deep/70 bg-canvas-warm/70 flex items-center justify-between gap-2">
+      <div className="shrink-0 px-3 py-1.5 border-b border-canvas-deep/70 bg-canvas-warm/70 flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0 text-[0.75rem] font-medium text-ink font-body">
-          <Activity size={12} className="text-accent shrink-0" />
+          <Activity size={12} className="text-[var(--cgui-brand)] shrink-0" />
           <span className="truncate">当前会话监控</span>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-panel', { detail: { id: 'monitor' } }))}
-            className="text-[0.75rem] text-ink-muted hover:text-accent transition-colors flex items-center gap-0.5 font-body"
-            title="打开右侧全局监控面板"
-          >
-            <span>全局监控</span>
-            <ExternalLink size={10} />
-          </button>
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={onClose}
             className="cgui-hit-safe p-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-deep/40 transition-colors"
-            title="收起会话监控"
+            title="收起会话监控 (Esc)"
             aria-label="收起会话监控"
           >
             <X size={12} />
@@ -499,7 +552,14 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
         </div>
       </div>
 
-      <div className="p-2.5 space-y-2 max-h-64 overflow-y-auto">
+      <div className={isNarrow
+        ? 'flex-1 min-h-0 p-2.5 space-y-2 overflow-y-auto overflow-x-hidden'
+        : 'flex-1 min-h-0 p-2.5 flex items-start gap-0 overflow-y-auto overflow-x-hidden'}
+      >
+        <div
+          style={isNarrow ? undefined : { width: 'var(--cgui-dim-sub-monitor-w, 220px)' }}
+          className={isNarrow ? 'min-w-0' : 'shrink-0 min-w-0 pr-2'}
+        >
         {/* 分组 1：子智能体 */}
         <div className="rounded-md border border-canvas-deep/60 overflow-hidden">
           <button
@@ -542,7 +602,9 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                 return (
                   <div
                     key={agent.id}
-                    className="rounded-md border border-canvas-deep/70 bg-canvas-warm/60 px-2.5 py-1.5 flex items-center justify-between gap-2 min-w-0"
+                    className={`rounded-md border border-canvas-deep/70 bg-canvas-warm/60 px-2.5 py-1.5 flex ${
+                      isNarrow ? 'flex-col items-stretch gap-1.5' : 'items-center justify-between gap-2'
+                    } min-w-0`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 flex-wrap text-[0.75rem] font-mono">
@@ -597,7 +659,20 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
             </div>
           )}
         </div>
+        </div>
 
+        {!isNarrow && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            data-testid="sub-panel-resizer"
+            title="拖动调整监控抽屉双栏比例（双击复位）"
+            className="cgui-sub-resizer-v self-stretch min-h-[72px]"
+            {...monitorSplitDrag.handleProps}
+          />
+        )}
+
+        <div className={isNarrow ? 'space-y-2 min-w-0' : 'flex-1 min-w-0 pl-2 space-y-2'}>
         {/* 分组 2：后台任务 */}
         <div className="rounded-md border border-canvas-deep/60 overflow-hidden">
           <button
@@ -631,7 +706,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                   当前会话暂无后台任务
                 </div>
               ) : sessionBgTasks.map((task) => (
-                <BgCommandRow key={task.id} task={task} now={now} />
+                <BgCommandRow key={task.id} task={task} now={now} narrow={isNarrow} />
               ))}
             </div>
           )}
@@ -685,7 +760,9 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                     key={branch.sessionId}
                     data-testid="monitor-side-branch-row"
                     data-branch-status={stMeta.key}
-                    className={`rounded-md border px-2.5 py-1.5 flex items-center justify-between gap-2 min-w-0 ${
+                    className={`rounded-md border px-2.5 py-1.5 flex ${
+                      isNarrow ? 'flex-col items-stretch gap-1.5' : 'items-center justify-between gap-2'
+                    } min-w-0 ${
                       isCurrent ? 'border-accent/50 bg-accent/5' : 'border-canvas-deep/70 bg-canvas-warm/60'
                     }`}
                   >
@@ -754,6 +831,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
             当前会话暂无子智能体、后台任务或支线会话
           </div>
         )}
+        </div>
       </div>
     </div>
   );

@@ -9,7 +9,7 @@ import { ArtifactPreview } from './ArtifactPreview.jsx';
 import { ImageAnnotatablePreview } from './ImageAnnotatablePreview.jsx';
 import { MarkdownBlockCommentProvider } from './MarkdownBlockComment.jsx';
 import { basenameCrossPlatform } from '../utils/contextChips.js';
-import { useResizable, Splitter } from '../hooks/useResizable.jsx';
+import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import { copyText } from '../utils/clipboard.js';
 import { copyButtonKind, pickCopySource, canCopyImageBitmap, copyImageBitmap, COPY_TEXT_MAX_BYTES } from '../utils/fileCopy.js';
 import { officeMediaKind } from '../utils/officeMedia.js';
@@ -256,10 +256,28 @@ export function FileExplorerPanel() {
   const [previewEditing, setPreviewEditing] = useState(false);
   const [jumpHighlight, setJumpHighlight] = useState(null); // { path, startLine, endLine, nonce } | null
   const [forceCodeView, setForceCodeView] = useState(false);
-  // Top tree pane height (px). Bottom preview takes the remainder. Dragable
-  // splitter sits between them. Persists across sessions.
-  const [treeHeight, onSplitDrag] = useResizable({
-    initial: 280, min: 100, max: 600, axis: 'y', storageKey: 'cgui-files-tree-h',
+  // r349 M8: 目录树/预览分割线接入局部 useBoundaryDrag（subFilesW，120–360px，双击复位 168px，响应一键重置列宽）
+  const panelRootRef = useRef(null);
+  const [treeHeight, setTreeHeight] = useState(() => getLayoutDim('subFilesW', 168));
+  useEffect(() => {
+    const onReset = () => {
+      setTreeHeight(168);
+      panelRootRef.current?.style?.setProperty('--cgui-dim-sub-files-w', '168px');
+    };
+    window.addEventListener('cgui:layout-dims-reset', onReset);
+    return () => window.removeEventListener('cgui:layout-dims-reset', onReset);
+  }, []);
+  const filesSplitDrag = useBoundaryDrag({
+    axis: 'y',
+    dimKeyY: 'subFilesW',
+    cssVarY: '--cgui-dim-sub-files-w',
+    targetRef: panelRootRef,
+    minY: 120,
+    maxY: 360,
+    defaultValueY: 168,
+    getStartValueY: () => treeHeight,
+    onCommit: (nextH) => setTreeHeight(nextH),
+    onReset: (defH) => setTreeHeight(defH),
   });
 
   // 显示隐藏文件(.git/node_modules 等 SKIP_DIRS)。ref 供 fetchDir/watcher 读当前值避免闭包过期。
@@ -789,7 +807,11 @@ export function FileExplorerPanel() {
   }
 
   return (
-    <div className="flex flex-col h-full min-w-0 max-w-full overflow-x-hidden">
+    <div
+      ref={panelRootRef}
+      style={{ '--cgui-dim-sub-files-w': `${treeHeight}px` }}
+      className="flex flex-col h-full min-w-0 max-w-full overflow-x-hidden"
+    >
       {/* r329b: 攒批汇总栏提升至面板顶层（编辑态或 HTML 停靠大图已接管汇总栏时隐藏，避免双份重复），关闭预览或加载中仍可查看/回填/清空 */}
       {!previewEditing && !dockOwnsCommentBar && (
         <InlineCommentSummaryBar
@@ -806,7 +828,7 @@ export function FileExplorerPanel() {
           遮罩下方元素——落在树区若不压,会弹出系统原生右键菜单("关自家菜单却弹系统菜单"很突兀)。
           只压树区不做全局压制;行上右键不受影响(行的 onCtx 已 stopPropagation,到不了这里)。 */}
       {/* 无预览时树占满全高(预览区整体不存在);有预览时按 splitter 高度分栏。 */}
-      <div style={preview ? { height: treeHeight } : undefined}
+      <div style={preview ? { height: 'var(--cgui-dim-sub-files-w, 168px)' } : undefined}
         className={`overflow-y-auto px-1 py-2 ${preview ? 'shrink-0 border-b border-canvas-deep' : 'flex-1 min-h-0'}`}
         onContextMenu={(e) => e.preventDefault()}>
         <div className="flex items-center justify-between px-3 mb-2">
@@ -940,7 +962,14 @@ export function FileExplorerPanel() {
       {/* 预览区(含分隔条)只在打开了预览时存在;关闭按钮把整个区域收起,树回满高。 */}
       {preview && (
         <>
-          <Splitter onMouseDown={onSplitDrag} axis="y" />
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            data-testid="sub-panel-resizer"
+            title="拖动调整目录树与预览区比例（双击复位）"
+            className="cgui-sub-resizer-h"
+            {...filesSplitDrag.handleProps}
+          />
           <div className="flex-1 min-h-[80px] min-w-0 max-w-full flex flex-col bg-canvas-sunken/40 overflow-hidden">
             <PreviewBody
               preview={preview}

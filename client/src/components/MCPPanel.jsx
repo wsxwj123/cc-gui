@@ -39,7 +39,7 @@ function permissionMissingParts(st) {
   if (p.screenRecording === false) missing.push('屏幕录制');
   if (!missing.length) return null;
   const host = p.hostApp && typeof p.hostApp === 'object' ? p.hostApp : {};
-  const hostName = host.name || host.bundleId || 'CC-GUI';
+  const hostName = host.name || host.bundleId || '当前桌面应用';
   const pane = p.accessibility === false ? 'accessibility' : 'screenRecording';
   return { missing, hostName, pane };
 }
@@ -206,7 +206,7 @@ function ComputerUseCard({ onChanged }) {
       )}
       {versionWarn && (
         <div data-testid="cu-driver-version-warn" className={toneWarn}>
-          {`正在使用自备驱动 ${driver.version}，与 CC-GUI 适配的 ${driver.expectedVersion} 不同，部分功能可能不可用。`}
+          {`正在使用自备驱动 ${driver.version}，与桌面客户端适配的 ${driver.expectedVersion} 不同，部分功能可能不可用。`}
         </div>
       )}
       {sessionZero && (
@@ -231,7 +231,7 @@ function ComputerUseCard({ onChanged }) {
       )}
       {locked && (
         <div data-testid="cu-runtime-error" className={toneErr}>
-          {`电脑操控运行时启动失败：被另一个 CC-GUI 实例（进程 ${lockedPid}）占用。`}
+          {`电脑操控运行时启动失败：被另一个桌面客户端实例（进程 ${lockedPid}）占用。`}
         </div>
       )}
       {!locked && runtimeErr && (
@@ -1540,8 +1540,8 @@ export function MCPPanel() {
       {/* 审计批E2:portal 到 body —— 面板 animate-glass-rise 残留 transform 会困住
           fixed 遮罩(盖不满全屏),portal 后恒为真全屏遮罩;点外关闭逻辑不变。 */}
       {pluginAddOpen && createPortal(
-        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/40 backdrop-blur-soft animate-fade-in" onClick={() => setPluginAddOpen(false)}>
-          <div data-cgui-panel className="glass-popover w-[560px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[min(90vh,calc(var(--app-h,100dvh)-2rem))] flex flex-col overflow-hidden rounded-panel shadow-popover animate-glass-rise"
+        <div data-cgui-submodal="1" className="fixed inset-0 z-[9500] flex items-center justify-center bg-black/40 backdrop-blur-soft animate-fade-in" onClick={() => setPluginAddOpen(false)}>
+          <div data-cgui-panel className="glass-popover w-[560px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[calc(var(--app-h,100dvh)-2rem)] flex flex-col overflow-hidden rounded-panel shadow-popover animate-glass-rise"
             onClick={(e) => e.stopPropagation()}>
             {/* flex 列三段:animate-glass-rise 收尾留 transform,其内 sticky 头在 WKWebView 失效
                 (长列表滚动时头部含关闭按钮会跟着滚走)→ 头/尾 shrink-0 + 正文 flex-1 滚动。 */}

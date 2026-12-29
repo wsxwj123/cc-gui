@@ -1,14 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
-  BarChart3,
-  BookText,
-  Bot,
   Check,
   ChevronDown,
   ChevronUp,
-  Clock,
-  Cpu,
   FileDiff,
   FolderTree,
   Globe,
@@ -16,14 +10,11 @@ import {
   Image as ImageIcon,
   Layers,
   LayoutGrid,
-  Package,
   Pin,
   Plus,
   RotateCcw,
   Settings,
-  Sparkles,
   Terminal,
-  Wrench,
   X,
 } from './Icon.jsx';
 import { AnchoredPopover } from './SessionSelectors.jsx';
@@ -43,19 +34,9 @@ const PANEL_ICONS = Object.freeze({
   files: FolderTree,
   term: Terminal,
   changes: FileDiff,
-  monitor: Activity,
-  agents: Bot,
-  usage: BarChart3,
-  processes: Cpu,
-  mcp: Wrench,
-  skills: Sparkles,
-  memory: BookText,
-  image: ImageIcon,
-  market: Package,
-  automations: Clock,
-  artifacts: Layers,
   browser: Globe,
-  settings: Settings,
+  artifacts: Layers,
+  image: ImageIcon,
 });
 
 function detectIsMac() {
@@ -359,7 +340,7 @@ export function SidebarQuickPanelsExpanded({
           data-testid="quick-panels-empty"
           className="px-2.5 py-2 rounded-md border border-dashed border-canvas-deep/80 text-[0.75rem] text-ink-faint font-body text-center leading-snug"
         >
-          暂未固定常用工具，点击下方「自定义」或展开其余工具固定
+          暂未固定常用画布，点击下方「展开其余画布」或「自定义」添加
         </div>
       ) : (
         <ul
@@ -400,20 +381,20 @@ export function SidebarQuickPanelsExpanded({
                   data-cgui-dock-item="1"
                   data-tour={`panel-${id}`}
                   data-testid={`quick-panel-${id}`}
+                  data-active={active ? 'true' : undefined}
                   onClick={() => onTogglePanel(id)}
                   aria-pressed={active}
                   title={panelTooltip(id, isMac, statusInfo)}
-                  className={`cgui-nav-row-btn flex-1 min-w-0 min-h-[34px] px-2.5 py-1.5 rounded-[8px] flex items-center gap-2 text-left text-[0.8125rem] font-body transition-colors ${
-                    active ? 'is-active bg-accent text-on-accent font-medium' : 'text-ink-soft hover:text-ink cg-hover'
+                  className={`cgui-nav-row-btn cgui-cds-soft cgui-cds-soft-accent flex-1 min-w-0 min-h-[34px] px-2.5 py-1.5 rounded-[8px] flex items-center gap-2 text-left text-[0.8125rem] font-body ${
+                    active ? 'is-active text-ink font-medium' : 'text-ink-soft'
                   }`}
                 >
-                  <Icon size={15} className="shrink-0" />
+                  <Icon size={15} className={`shrink-0 ${active ? 'text-[var(--cgui-brand)]' : 'text-ink-muted'}`} />
                   <span className="flex-1 min-w-0 truncate">{meta.navLabel}</span>
                   <StatusDotBadge
                     statusInfo={statusInfo}
                     panelId={id}
                     inlineBadge
-                    activeOnAccent={active}
                   />
                 </button>
 
@@ -462,27 +443,29 @@ export function SidebarQuickPanelsExpanded({
         </ul>
       )}
 
-      {/* 折叠控制行：展开/收起其余工具 + 常驻「自定义」入口（严禁挂 aria-pressed） */}
-      <div className="flex items-center gap-1 pt-1.5">
-        <button
-          type="button"
-          data-cgui-dock-ctrl="1"
-          data-tour="quick-panels-more"
-          data-testid="quick-panels-more"
-          onClick={() => setMoreOpen((v) => !v)}
-          aria-expanded={moreOpen}
-          title={hiddenStatus ? `其余工具（${hiddenStatus.title}）` : '展开或收起其余工具'}
-          className="flex-1 min-w-0 h-7 px-2 rounded-control text-[0.75rem] font-body text-ink-muted hover:text-ink cg-hover inline-flex items-center gap-1.5 transition-colors text-left"
-        >
-          <span className="truncate">{moreOpen ? '收起其余工具' : '展开其余工具'}</span>
-          {!moreOpen && hiddenStatus && (
-            <StatusDotBadge statusInfo={hiddenStatus} dotOnly inlineBadge />
-          )}
-          <ChevronDown
-            size={12}
-            className={`shrink-0 ml-auto transition-transform ${moreOpen ? 'rotate-180' : ''}`}
-          />
-        </button>
+      {/* r349 M4: 折叠控制行 —— 6 项全常驻上限态自动隐藏「展开其余画布」，仅留右对齐「自定义」 */}
+      <div className={`flex items-center gap-1 pt-1.5 ${hiddenIds.length === 0 ? 'justify-end' : ''}`}>
+        {hiddenIds.length > 0 && (
+          <button
+            type="button"
+            data-cgui-dock-ctrl="1"
+            data-tour="quick-panels-more"
+            data-testid="quick-panels-more"
+            onClick={() => setMoreOpen((v) => !v)}
+            aria-expanded={moreOpen}
+            title={hiddenStatus ? `其余画布（${hiddenStatus.title}）` : '展开或收起其余画布'}
+            className="flex-1 min-w-0 h-7 px-2 rounded-control text-[0.75rem] font-body text-ink-muted hover:text-ink cg-hover inline-flex items-center gap-1.5 transition-colors text-left"
+          >
+            <span className="truncate">{moreOpen ? '收起其余画布' : '展开其余画布'}</span>
+            {!moreOpen && hiddenStatus && (
+              <StatusDotBadge statusInfo={hiddenStatus} dotOnly inlineBadge />
+            )}
+            <ChevronDown
+              size={12}
+              className={`shrink-0 ml-auto transition-transform ${moreOpen ? 'rotate-180' : ''}`}
+            />
+          </button>
+        )}
 
         <button
           type="button"
@@ -490,7 +473,7 @@ export function SidebarQuickPanelsExpanded({
           data-testid="quick-panels-customize-toggle"
           onClick={() => setCustomizing((v) => !v)}
           aria-expanded={customizing}
-          title={customizing ? '完成自定义排序' : '自定义常驻导航与排序'}
+          title={customizing ? '完成自定义排序' : '自定义常驻画布与排序'}
           className={`h-7 px-2 rounded-control text-[0.75rem] font-body shrink-0 transition-colors inline-flex items-center ${
             customizing ? 'text-accent font-medium cg-hover' : 'text-ink-muted hover:text-ink cg-hover'
           }`}
@@ -499,72 +482,95 @@ export function SidebarQuickPanelsExpanded({
         </button>
       </div>
 
-      {/* 原地双列其余工具胶囊网格 */}
-      {moreOpen && (
-        hiddenIds.length === 0 ? (
-          <div
-            data-testid="quick-panels-all-pinned"
-            className="mt-1.5 px-2.5 py-2 rounded-md bg-canvas-warm/60 text-[0.75rem] text-ink-faint font-body leading-snug"
-          >
-            全部 {TOOL_PANEL_IDS.length} 项工具已固定到上方导航，可在自定义模式下调整顺序或取消固定
-          </div>
-        ) : (
-          <div
-            data-testid="quick-panels-more-grid"
-            className="cgui-more-panels-grid grid grid-cols-2 gap-1.5 pt-1.5"
-          >
+      {/* 原地双列其余画布胶囊网格（普通展开态渲染；自定义态切为下方可勾选常驻清单） */}
+      {!customizing && moreOpen && hiddenIds.length > 0 && (
+        <div
+          data-testid="quick-panels-more-grid"
+          className="cgui-more-panels-grid grid grid-cols-2 gap-1.5 pt-1.5"
+        >
+          {hiddenIds.map((id) => {
+            const meta = PANEL_META[id];
+            const Icon = PANEL_ICONS[id];
+            if (!meta || !Icon) return null;
+            const active = rightPanel === id;
+            const statusInfo = panelStatusMap[id] || null;
+            return (
+              <div
+                key={id}
+                data-testid={`more-panel-item-${id}`}
+                className="group/more relative flex items-center rounded-[8px] border border-canvas-deep/55 bg-canvas/40 min-w-0"
+              >
+                <button
+                  type="button"
+                  data-cgui-dock-item="1"
+                  data-testid={`more-panel-${id}`}
+                  data-active={active ? 'true' : undefined}
+                  onClick={() => onTogglePanel(id)}
+                  aria-pressed={active}
+                  title={panelTooltip(id, isMac, statusInfo)}
+                  className={`cgui-more-pill-btn cgui-cds-soft cgui-cds-soft-accent flex-1 min-w-0 h-[30px] pl-2.5 pr-1 rounded-[7px] flex items-center gap-1.5 text-left text-[0.8125rem] font-body ${
+                    active ? 'is-active text-ink font-medium' : 'text-ink-soft'
+                  }`}
+                >
+                  <Icon size={13} className={`shrink-0 ${active ? 'text-[var(--cgui-brand)]' : 'text-ink-muted'}`} />
+                  <span className="flex-1 min-w-0 truncate">{meta.shortLabel}</span>
+                  <StatusDotBadge
+                    statusInfo={statusInfo}
+                    panelId={id}
+                    inlineBadge
+                  />
+                </button>
+                <button
+                  type="button"
+                  data-cgui-dock-ctrl="1"
+                  data-testid={`pin-panel-${id}`}
+                  onClick={() => onPin(id)}
+                  aria-label={`固定${meta.navLabel}`}
+                  title={`固定「${meta.navLabel}」到导航`}
+                  className="w-6 h-6 mr-0.5 rounded inline-flex items-center justify-center shrink-0 text-ink-faint hover:text-accent cg-hover transition-opacity opacity-100 md:opacity-0 md:group-hover/more:opacity-100 md:group-focus-within/more:opacity-100"
+                >
+                  <Pin size={11} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* 自定义态：显露未固定画布直接勾选设为常驻 */}
+      {customizing && hiddenIds.length > 0 && (
+        <div
+          data-testid="quick-panels-customize-add-list"
+          className="pt-1.5 mt-1 border-t border-canvas-deep/40 space-y-1"
+        >
+          <div className="px-1 text-[0.6875rem] text-ink-faint font-body">可固定到常驻区</div>
+          <div className="grid grid-cols-2 gap-1.5">
             {hiddenIds.map((id) => {
               const meta = PANEL_META[id];
               const Icon = PANEL_ICONS[id];
               if (!meta || !Icon) return null;
-              const active = rightPanel === id;
-              const statusInfo = panelStatusMap[id] || null;
               return (
                 <div
                   key={id}
-                  data-testid={`more-panel-item-${id}`}
-                  className="group/more relative flex items-center rounded-[8px] border border-canvas-deep/55 bg-canvas/40 min-w-0"
+                  data-testid={`customize-panel-${id}`}
+                  className="flex items-center gap-1.5 px-2 h-[30px] rounded-[8px] border border-dashed border-canvas-deep/80 bg-canvas/40 hover:bg-canvas-warm transition-colors min-w-0"
                 >
-                  <button
-                    type="button"
-                    data-cgui-dock-item="1"
-                    data-testid={`more-panel-${id}`}
-                    onClick={() => onTogglePanel(id)}
-                    aria-pressed={active}
-                    title={panelTooltip(id, isMac, statusInfo)}
-                    className={`cgui-more-pill-btn flex-1 min-w-0 h-[30px] pl-2 pr-1 rounded-[7px] flex items-center gap-1.5 text-left text-[0.8125rem] font-body transition-colors ${
-                      active ? 'is-active bg-accent text-on-accent font-medium' : 'text-ink-soft hover:text-ink cg-hover'
-                    }`}
-                  >
-                    <Icon size={13} className="shrink-0" />
-                    <span className="flex-1 min-w-0 truncate">{meta.shortLabel}</span>
-                    <StatusDotBadge
-                      statusInfo={statusInfo}
-                      panelId={id}
-                      inlineBadge
-                      activeOnAccent={active}
-                    />
-                  </button>
-                  <button
-                    type="button"
+                  <input
+                    type="checkbox"
+                    checked={false}
                     data-cgui-dock-ctrl="1"
                     data-testid={`pin-panel-${id}`}
-                    onClick={() => onPin(id)}
                     aria-label={`固定${meta.navLabel}`}
-                    title={`固定「${meta.navLabel}」到导航`}
-                    className={`w-6 h-6 mr-0.5 rounded inline-flex items-center justify-center shrink-0 text-ink-faint hover:text-accent cg-hover transition-opacity ${
-                      customizing
-                        ? 'opacity-100'
-                        : 'opacity-100 md:opacity-0 md:group-hover/more:opacity-100 md:group-focus-within/more:opacity-100'
-                    }`}
-                  >
-                    <Pin size={11} />
-                  </button>
+                    onChange={() => onPin(id)}
+                    className="accent-accent shrink-0 cursor-pointer"
+                  />
+                  <Icon size={13} className="shrink-0 text-ink-muted" />
+                  <span className="text-[0.8125rem] font-body text-ink-soft truncate">{meta.shortLabel}</span>
                 </div>
               );
             })}
           </div>
-        )
+        </div>
       )}
 
       {customizing && (
@@ -590,14 +596,14 @@ export function SidebarQuickPanelsExpanded({
  */
 export function SidebarFooter({
   rightPanel,
+  settingsOpen = false,
   onToggleSettings,
   updateNotice = null,
   appVersion = '',
   renderFooterUpdateSlot = null,
 }) {
   const isMac = useMemo(() => detectIsMac(), []);
-  const settingsShortcut = formatPanelShortcut('settings', isMac);
-  const active = rightPanel === 'settings';
+  const active = Boolean(settingsOpen || rightPanel === 'settings');
 
   return (
     <div
@@ -610,8 +616,8 @@ export function SidebarFooter({
         data-tour="panel-settings"
         onClick={onToggleSettings}
         aria-pressed={active}
-        aria-label="通用设置"
-        title={`通用设置${settingsShortcut ? ` (${settingsShortcut})` : ''}`}
+        aria-label="设置"
+        title={isMac ? '设置 (⌘,)' : '设置 (Ctrl+,)'}
         className={`relative h-7 px-2 rounded-control transition-colors inline-flex items-center gap-1.5 text-[0.75rem] font-body shrink-0 ${
           active
             ? 'bg-accent-subtle text-accent font-medium'
@@ -619,7 +625,7 @@ export function SidebarFooter({
         }`}
       >
         <Settings size={14} className="shrink-0" />
-        <span>通用设置</span>
+        <span>设置</span>
         {updateNotice && !renderFooterUpdateSlot && (
           <span
             className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse shrink-0"
@@ -636,7 +642,7 @@ export function SidebarFooter({
           <span
             data-testid="sidebar-version-placeholder"
             className="text-[0.75rem] font-mono text-ink-faint tabular-nums px-1.5 select-text truncate"
-            title={`CC-GUI v${appVersion}`}
+            title={`桌面客户端 v${appVersion}`}
           >
             {appVersion}
           </span>
@@ -657,7 +663,9 @@ export function SidebarFooter({
 export function SidebarCollapsedTopbarControls({
   pinned,
   rightPanel,
+  settingsOpen = false,
   onTogglePanel,
+  onToggleSettings = null,
   onNewChat = null,
   onExpandSidebar,
   panelStatusMap = EMPTY_STATUS_MAP,
@@ -695,8 +703,7 @@ export function SidebarCollapsedTopbarControls({
   }, [panelStatusMap]);
 
   const anyToolActive = Boolean(rightPanel && TOOL_PANEL_IDS.includes(rightPanel));
-  const settingsActive = rightPanel === 'settings';
-  const settingsShortcut = formatPanelShortcut('settings', isMac);
+  const settingsActive = Boolean(settingsOpen || rightPanel === 'settings');
   const showDivider = pinned.length > 0 && hiddenIds.length > 0;
 
   const closeToolsMenu = useCallback((restoreFocus = false) => {
@@ -758,24 +765,25 @@ export function SidebarCollapsedTopbarControls({
         type="button"
         role="menuitem"
         data-testid={`collapsed-tool-item-${id}`}
+        data-active={active ? 'true' : undefined}
         onClick={() => {
           onTogglePanel(id);
           closeToolsMenu(true);
         }}
         title={panelTooltip(id, isMac, statusInfo)}
-        className={`w-full px-2.5 py-1.5 rounded-control flex items-center gap-2 text-left text-[0.8125rem] font-body transition-colors ${
-          active ? 'bg-accent text-on-accent font-medium' : 'text-ink-soft hover:text-ink cg-hover'
+        className={`cgui-cds-soft cgui-cds-soft-accent w-full px-2.5 py-1.5 rounded-control flex items-center gap-2 text-left text-[0.8125rem] font-body ${
+          active ? 'text-ink font-medium' : 'text-ink-soft'
         }`}
       >
-        <Icon size={14} className="shrink-0" />
+        <Icon size={14} className={`shrink-0 ${active ? 'text-[var(--cgui-brand)]' : 'text-ink-muted'}`} />
         <span className="flex-1 min-w-0 truncate">{meta.navLabel}</span>
-        <StatusDotBadge statusInfo={statusInfo} panelId={id} inlineBadge activeOnAccent={active} />
+        <StatusDotBadge statusInfo={statusInfo} panelId={id} inlineBadge />
         {shortcut && (
-          <span className={`text-[0.6875rem] font-mono shrink-0 ${active ? 'opacity-80' : 'text-ink-faint'}`}>
+          <span className="text-[0.6875rem] font-mono shrink-0 text-ink-faint">
             {shortcut}
           </span>
         )}
-        {active && <Check size={12} className="shrink-0" />}
+        {active && <Check size={12} className="shrink-0 text-[var(--cgui-brand)]" />}
       </button>
     );
   };
@@ -818,11 +826,11 @@ export function SidebarCollapsedTopbarControls({
           onClick={() => setToolsOpen((v) => !v)}
           aria-haspopup="menu"
           aria-expanded={toolsOpen}
-          aria-label="工具面板"
-          title={allAttentionStatus ? `工具面板（${allAttentionStatus.title}）` : '工具面板（14 项）'}
+          aria-label="工作画布"
+          title={allAttentionStatus ? `工作画布（${allAttentionStatus.title}）` : '工作画布（6 项）'}
           className={`relative w-[28px] h-[28px] rounded-control transition-colors inline-flex items-center justify-center shrink-0 ${
             anyToolActive || toolsOpen
-              ? 'bg-accent text-on-accent'
+              ? 'bg-[var(--cgui-sidebar-active)] text-ink'
               : 'text-ink-muted hover:text-ink cg-hover'
           }`}
         >
@@ -866,13 +874,13 @@ export function SidebarCollapsedTopbarControls({
         data-testid="collapsed-settings-btn"
         data-cgui="settings-btn"
         data-tour="panel-settings"
-        onClick={() => onTogglePanel('settings')}
-        aria-label="通用设置"
+        onClick={() => (onToggleSettings ? onToggleSettings() : onTogglePanel('settings'))}
+        aria-label="设置"
         aria-pressed={settingsActive}
-        title={`通用设置${settingsShortcut ? ` (${settingsShortcut})` : ''}`}
+        title={isMac ? '设置 (⌘,)' : '设置 (Ctrl+,)'}
         className={`relative w-[28px] h-[28px] rounded-control transition-colors inline-flex items-center justify-center shrink-0 ${
           settingsActive
-            ? 'bg-accent text-on-accent'
+            ? 'bg-[var(--cgui-sidebar-active)] text-ink'
             : 'text-ink-muted hover:text-ink cg-hover'
         }`}
       >

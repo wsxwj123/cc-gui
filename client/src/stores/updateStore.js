@@ -489,7 +489,7 @@ export const useUpdateStore = create((set, get) => {
           return true;
         } catch (e) {
           const quitHint = get().guiInfo?.serverPlatform === 'win32'
-            ? '请手动完全退出 CC-GUI 再重新打开即可完成更新。'
+            ? '请手动完全退出桌面客户端再重新打开即可完成更新。'
             : '请手动完全退出 App(Cmd+Q)再重新打开即可完成更新。';
           const errMsg = '自动重启失败：' + String(e?.message || e) + `\n\n更新其实已下载安装，${quitHint}`;
           set({ lastRestartBlockReason: errMsg });

@@ -15,7 +15,7 @@ import { normalizePlanText, planIdentityKey, pruneHiddenPlanIdentities, visibleP
  * 两个按钮:折叠(只留"任务清单"标题行 + "下一条")/ 隐藏(整块消失,只留一条"显示任务
  * 清单"小条,清单再更新也不自动再现;隐藏按会话记)。任务全部完成时自动折叠。
  */
-export function TodoPanel({ todos, plan = '', plans = null, isStreaming = false, planKey = 'global' }) {
+export function TodoPanel({ todos, plan = '', plans = null, isStreaming = false, planKey = 'global', defaultExpanded = false }) {
   const hasTodos = Array.isArray(todos) && todos.length > 0;
   const visiblePlans = visiblePlanItems(plans, plan);
   if (!hasTodos && visiblePlans.length === 0) return null;
@@ -32,7 +32,7 @@ export function TodoPanel({ todos, plan = '', plans = null, isStreaming = false,
           planKey={planKey}
         />
       ))}
-      {hasTodos && <TodoChecklist todos={todos} isStreaming={isStreaming} planKey={planKey} />}
+      {hasTodos && <TodoChecklist todos={todos} isStreaming={isStreaming} planKey={planKey} defaultExpanded={defaultExpanded} />}
     </>
   );
 }
@@ -50,9 +50,10 @@ function ShowBar({ label, onClick }) {
   );
 }
 
-function TodoChecklist({ todos, isStreaming = false, planKey = 'global' }) {
-  // r30:默认折叠(用户从未碰过 = 折叠);手动切换的选择记本设备(cgui-todo-collapsed)。
-  const [collapsed, setCollapsed] = useState(() => readTodoCollapsed());
+function TodoChecklist({ todos, isStreaming = false, planKey = 'global', defaultExpanded = false }) {
+  // r30/r349: 当作为向上抽屉显式展开时默认展开完整清单，避免再折叠一层
+  const [collapsed, setCollapsed] = useState(() => (defaultExpanded ? false : readTodoCollapsed()));
+  const [localDoneMap, setLocalDoneMap] = useState({});
   // r34:隐藏是【按会话的开关】而非清单签名 —— 点了隐藏,清单再更新(内容/勾选)也不弹回来,
   // 只有用户自己点"显示任务清单"才恢复。旧实现记的是隐藏那一刻的签名,活跃回合里清单一动
   // 卡片就自己冒出来(用户实报)。
@@ -118,12 +119,33 @@ function TodoChecklist({ todos, isStreaming = false, planKey = 'global' }) {
       </div>
       {/* 折叠:标题行 + 下一条;展开:完整清单(上限 40vh 滚动,给输入框留空间) */}
       {collapsed ? (
-        <div className="py-1.5">{nextTodo && <TodoRow todo={nextTodo} streaming={isStreaming} />}</div>
+        <div className="py-1.5">
+          {nextTodo && (
+            <TodoRow
+              todo={nextTodo}
+              streaming={isStreaming}
+              localDone={Boolean(localDoneMap[nextTodo.id ?? nextTodo.taskId ?? nextTodo.content ?? 'next'])}
+              onToggleLocalDone={() => {
+                const k = nextTodo.id ?? nextTodo.taskId ?? nextTodo.content ?? 'next';
+                setLocalDoneMap((prev) => ({ ...prev, [k]: !prev[k] }));
+              }}
+            />
+          )}
+        </div>
       ) : (
-        <div className="max-h-[min(40vh,calc(var(--app-h,100dvh)*0.4))] overflow-y-auto py-1.5">
-          {todos.map((t, i) => (
-            <TodoRow key={t.id ?? t.taskId ?? t.content ?? i} todo={t} streaming={isStreaming} />
-          ))}
+        <div className="max-h-[calc(var(--app-h,100dvh)*0.4)] overflow-y-auto py-1.5">
+          {todos.map((t, i) => {
+            const k = t.id ?? t.taskId ?? t.content ?? i;
+            return (
+              <TodoRow
+                key={k}
+                todo={t}
+                streaming={isStreaming}
+                localDone={Boolean(localDoneMap[k])}
+                onToggleLocalDone={() => setLocalDoneMap((prev) => ({ ...prev, [k]: !prev[k] }))}
+              />
+            );
+          })}
         </div>
       )}
     </div>
@@ -210,7 +232,7 @@ function PlanBlock({ plan, signature = normalizePlanText(plan), approved = true,
       {open && (
         // MarkdownRenderer 顶层自带 text-[0.9375rem] 基准(标题用 em 相对字号),这里是输入框
         // 上方的小面板,用后代选择器把基准压到 12.5px,整套排版等比缩小。
-        <div className="px-3 pb-2.5 max-h-[min(40vh,calc(var(--app-h,100dvh)*0.4))] overflow-y-auto [&_.markdown-content]:text-[0.8125rem]">
+        <div className="px-3 pb-2.5 max-h-[calc(var(--app-h,100dvh)*0.4)] overflow-y-auto [&_.markdown-content]:text-[0.8125rem]">
           {/* B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):任务清单面板是只读面。 */}
           <GenuiActionProvider value={null}>
             <MarkdownRenderer content={plan} />
@@ -221,11 +243,12 @@ function PlanBlock({ plan, signature = normalizePlanText(plan), approved = true,
   );
 }
 
-function TodoRow({ todo, streaming = false }) {
-  const status = todo.status || 'pending';
+function TodoRow({ todo, streaming = false, localDone = false, onToggleLocalDone = null }) {
+  const rawStatus = todo.status || 'pending';
+  const status = localDone ? 'completed' : rawStatus;
   // Claude convention: when in_progress, show the activeForm (present-tense
   // progressive). Fall back to content if activeForm is missing.
-  const label = status === 'in_progress'
+  const label = rawStatus === 'in_progress'
     ? (todo.activeForm || todo.content || '')
     : (todo.content || '');
 
@@ -233,7 +256,7 @@ function TodoRow({ todo, streaming = false }) {
   if (status === 'completed') {
     Icon = Check;
     iconCls = 'text-success';
-    textCls = 'text-ink-faint line-through';
+    textCls = 'cgui-todo-strike';
   } else if (status === 'in_progress') {
     Icon = Loader2;
     // 仅在会话【真的在流式】时转圈;停止/非流式时渲染静态图标——否则会话停了那条 in_progress
@@ -247,9 +270,14 @@ function TodoRow({ todo, streaming = false }) {
   }
 
   return (
-    <div className="flex items-start gap-2 px-3 py-1.5 hover:bg-canvas-deep/40 transition-colors">
+    <button
+      type="button"
+      onClick={onToggleLocalDone || undefined}
+      data-todo-status={status}
+      className="w-full text-left flex items-start gap-2 px-3 py-1.5 hover:bg-canvas-deep/40 transition-colors"
+    >
       <Icon size={13} className={`${iconCls} shrink-0 mt-0.5`} strokeWidth={status === 'completed' ? 3 : 2} />
       <span className={`text-[0.8125rem] font-body leading-snug ${textCls}`}>{label}</span>
-    </div>
+    </button>
   );
 }
