@@ -63,6 +63,13 @@ const runAnthropic = (messages) =>
   const asst = msgs.find((m) => m.role === 'assistant');
   assert.ok(asst.content.some((c) => c.type === 'thinking' && c.thinking === '推理过程'),
     't3: anthropic 路非空 thinking 必须保留');
+  const sigMsgs = runAnthropic([
+    { role: 'user', content: '问' },
+    { role: 'assistant', content: [{ type: 'thinking', thinking: '有内容但空签名', signature: '' }, { type: 'text', text: '答' }] },
+  ]);
+  const sigAsst = sigMsgs.find((m) => m.role === 'assistant');
+  assert.ok(sigAsst.content.some((c) => c.type === 'thinking' && c.thinking === '有内容但空签名' && c.signature === ''),
+    't3b: r350 非空 thinking + signature: "" 在预处理阶段必须保留');
 }
 
 console.log('check-r26-g5-empty-thinking: all passed');

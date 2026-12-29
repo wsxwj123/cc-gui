@@ -18,7 +18,7 @@
 import http from 'node:http';
 import { normalizeContextOverflow, probeUpstreamAuth } from './openai-proxy.js';
 import {
-  SUMMARY_NO_DATA_LINES, MESSAGE_UNPROCESSABLE, isPlainObject, summarizeUpstreamBody, extractUpstreamError, reasonFromBodyText,
+  SUMMARY_NO_DATA_LINES, MESSAGE_UNPROCESSABLE, isPlainObject, summarizeUpstreamBody, extractUpstreamError, isMeaningfulStructuredError, reasonFromBodyText,
   classifyUpstreamError, diagnoseUpstreamError, buildDiagHeaders,
   statusForErrorType, parseJsonRedacted, finalizeMessage, sendUpstreamError, sendNotReplyError, sendOkBodyError,
   fetchFailureKind, fetchFailureNoRetry, readCapped, redactSecrets, compileSecretMatcher, hasSecretInText, normalizeVisibleForScan, findNormalizedTailSplit, stripAnsi,
@@ -193,7 +193,7 @@ export function normalizeMessagesForCompat(body) {
   // 不滤空 thinking,而 session-repair.js 的 R2 早已删空 thinking、openai-proxy
   // 会把空 thinking 翻成空 reasoning_content 下发 —— 三路不一致,空 thinking 块
   // 泄漏到严格端点同样可能 400。现两路 proxy 与 session-repair 对齐:空 thinking
-  // 一律丢弃(非空 thinking 保留,deepseek 系上游要求 thinking 轮次回传)。
+  // 一律丢弃(非空 thinking 保留,无论 signature 是否为空串,严格验签上游由下方 400 反应式剥离兜底)。
   const mergedAfterDelete = new WeakSet();
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i];
@@ -201,7 +201,7 @@ export function normalizeMessagesForCompat(body) {
     const orig = m.content;
     const kept = orig.filter((c) => !(c && typeof c === 'object'
       && ((c.type === 'text' && (!c.text || String(c.text).trim() === ''))
-        || (c.type === 'thinking' && (!c.thinking || String(c.thinking).trim() === '' || c.signature === '')))));
+        || (c.type === 'thinking' && (!c.thinking || String(c.thinking).trim() === '')))));
     if (kept.length === orig.length) continue;
     if (kept.length === 0) {
       msgs.splice(i, 1);
@@ -274,18 +274,37 @@ export function normalizeMessagesForCompat(body) {
   // 合并成一条(Anthropic 规范允许单条 assistant 含多个 tool_use;实测 Kimi
   // 接受单 assistant 多 tool_use + 合并 user)。只合并**不含 text 块**的 assistant,
   // 避免把带正文的轮次捏在一起。
+  const isBlockObj = (b) => !!b && typeof b === 'object';
+  const isThoughtBlock = (b) => b.type === 'thinking' || b.type === 'redacted_thinking';
+  const splitAssistantBlocks = (content) => {
+    const thoughts = [], others = [], tools = [];
+    for (const b of content) {
+      if (!isBlockObj(b)) continue;
+      if (b.type === 'tool_use') tools.push(b);
+      else if (isThoughtBlock(b)) thoughts.push(b);
+      else if (b.type !== 'text') others.push(b);
+    }
+    return { thoughts, others, tools };
+  };
   for (let i = msgs.length - 1; i > 0; i--) {
     const cur = msgs[i], prev = msgs[i-1];
     if (cur?.role !== 'assistant' || prev?.role !== 'assistant') continue;
     if (!Array.isArray(cur.content) || !Array.isArray(prev.content)) continue;
-    const curTools = cur.content.filter((b) => b?.type === 'tool_use');
-    const curText = cur.content.filter((b) => b?.type === 'text');
-    const prevTools = prev.content.filter((b) => b?.type === 'tool_use');
-    const prevText = prev.content.filter((b) => b?.type === 'text');
-    // 两条都必须"只有 tool_use,没有 text"(纯调用轮)
-    if (curTools.length === 0 || curText.length > 0) continue;
-    if (prevTools.length === 0 || prevText.length > 0) continue;
-    prev.content = [...prevTools, ...curTools];
+    const prevSplit = splitAssistantBlocks(prev.content);
+    const curSplit = splitAssistantBlocks(cur.content);
+    const prevHasText = prev.content.some((b) => isBlockObj(b) && b.type === 'text');
+    const curHasText = cur.content.some((b) => isBlockObj(b) && b.type === 'text');
+    // 两条都必须不含 text 块且至少含 1 个 tool_use；合并保留 thinking / redacted_thinking 与其他非 text 块（思考在前、其余居中、tool_use 在后、不去重）。
+    if (curSplit.tools.length === 0 || curHasText) continue;
+    if (prevSplit.tools.length === 0 || prevHasText) continue;
+    prev.content = [
+      ...prevSplit.thoughts,
+      ...curSplit.thoughts,
+      ...prevSplit.others,
+      ...curSplit.others,
+      ...prevSplit.tools,
+      ...curSplit.tools,
+    ];
     msgs.splice(i, 1);
     patched++;
   }
@@ -384,9 +403,14 @@ export function normalizeMessagesForCompat(body) {
   return Buffer.from(JSON.stringify(parsed));
 }
 
-// r328b: 收到严格验签 Anthropic 中转返回 HTTP 400 思考签名错误时，剥离历史全部 thinking 块、
-// 剔除变空消息并合并因此产生的相邻同角色消息，用于同 Key 原地单次重试。
-const THINKING_SIGNATURE_400_RE = /invalid signature in thinking|thinking[^.\n]{0,80}signature|signature[^.\n]{0,80}required/i;
+// r328b/r350: 收到严格验签 Anthropic 中转返回 HTTP 400 思考签名错误时，双语序思考语境判定（允许点号路径、
+// 同行间距 <= 80、不误伤 HMAC/JWT 等非思考签名 400），同步剥离历史全部 thinking 与 redacted_thinking 块、
+// 剔除变空消息并合并因此产生的相邻同角色消息，用于同 Key 原地单次重试（保留请求顶层 thinking 开关）。
+const THINKING_SIG_PAIR_RE = /\b(?:redacted_)?thinking\b[^\r\n]{0,80}\bsignature\b|\bsignature\b[^\r\n]{0,80}\b(?:redacted_)?thinking\b/i;
+const THINKING_SIG_REASON_RE = /\b(?:required|empty|invalid|blank|missing|mismatch|malformed|corrupt(?:ed)?|unrecognized|cannot be empty)\b/i;
+export const isThinkingSignature400 = (s) => String(s ?? '')
+  .split(/\r?\n|\r/)
+  .some((line) => THINKING_SIG_PAIR_RE.test(line) && THINKING_SIG_REASON_RE.test(line));
 
 export function stripAllThinkingFromAnthropicBody(body) {
   let parsed;
@@ -401,7 +425,7 @@ export function stripAllThinkingFromAnthropicBody(body) {
       nextMsgs.push(m);
       continue;
     }
-    const kept = m.content.filter((c) => !(c && typeof c === 'object' && c.type === 'thinking'));
+    const kept = m.content.filter((c) => !(c && typeof c === 'object' && (c.type === 'thinking' || c.type === 'redacted_thinking')));
     if (kept.length !== m.content.length) changed = true;
     if (kept.length === 0) continue;
     nextMsgs.push({ ...m, content: kept });
@@ -793,7 +817,7 @@ async function handle(req, clientRes) {
         && !thinkingStrippedRetry
         && totalAttempts < MAX_TOTAL_UPSTREAM_ATTEMPTS
         && (failoverTried === 0 || (FAILOVER_BUDGET_MS - (Date.now() - startedAt)) > 1000)
-        && THINKING_SIGNATURE_400_RE.test(`${reason.message}\n${errText}`.slice(0, 4096))
+        && isThinkingSignature400(`${reason.message}\n${errText}`.slice(0, 4096))
       ) {
         const stripped = stripAllThinkingFromAnthropicBody(currentBody);
         if (stripped.changed && !stripped.empty) {
@@ -835,7 +859,10 @@ async function handle(req, clientRes) {
       };
       await respondMessagesOk(upstreamResp, clientRes, ct, wantStream, innerCtx);
       if (preStreamErr) {
-        const hit = extractUpstreamError(preStreamErr.obj) || { codeStatus: null, message: summarizeUpstreamBody(preStreamErr.obj, matcher), codes: [] };
+        const rawHit = extractUpstreamError(preStreamErr.obj);
+        const hit = (rawHit && isMeaningfulStructuredError(rawHit, preStreamErr.obj))
+          ? rawHit
+          : { codeStatus: null, message: summarizeUpstreamBody(preStreamErr.obj, matcher), codes: [] };
         const effCodeStatus = preStreamErr.overrideStatus ?? hit.codeStatus;
         const diag = diagnoseUpstreamError({
           status: 200,
@@ -950,7 +977,8 @@ function respondErrorBody(clientRes, upstreamStatus, ct, buf, overflow, ctx, ext
   const text = buf.toString('utf8');
   const parsed = overflow ? null : parseJsonRedacted(text, secretArg);
   const obj = parsed && isPlainObject(parsed.value) ? parsed.value : null;
-  const reason = (obj && extractUpstreamError(obj)) || reasonFromBodyText(text, secretArg);
+  const rawHit = obj && extractUpstreamError(obj);
+  const reason = (rawHit && isMeaningfulStructuredError(rawHit, obj)) ? rawHit : reasonFromBodyText(text, secretArg);
   const diag = preDiag || diagnoseUpstreamError({
     status: upstreamStatus,
     message: reason.message,
@@ -1961,7 +1989,10 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
       abortProxyTiming(timingEntry);
       stopReading();
       const { obj, data } = fatal;
-      const hit = (obj && extractUpstreamError(obj)) || { message: summarizeUpstreamBody(obj ?? data, matcher) };
+      const rawHit = obj && extractUpstreamError(obj);
+      const hit = (rawHit && isMeaningfulStructuredError(rawHit, obj))
+        ? rawHit
+        : { message: summarizeUpstreamBody(obj ?? data, matcher) };
       const type = isPlainObject(obj?.error) && typeof obj.error.type === 'string' ? obj.error.type : 'api_error';
       ctx.trace?.finish({ status: 'error', httpStatus: 502, errorCategory: 'unknown', errorSummary: hit.message });
       sendUpstreamError(clientRes, { status: 502, message: hit.message, type, noRetry: true, secrets: matcher });
@@ -1980,7 +2011,10 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
 
   const finishTraceOkBodyError = (obj) => {
     if (!ctx.trace) return;
-    const hit = extractUpstreamError(obj) || { message: summarizeUpstreamBody(obj, matcher), codes: [] };
+    const rawHit = extractUpstreamError(obj);
+    const hit = (rawHit && isMeaningfulStructuredError(rawHit, obj))
+      ? rawHit
+      : { message: summarizeUpstreamBody(obj, matcher), codes: [] };
     const diag = diagnoseUpstreamError({ status: 200, codeStatus: hit.codeStatus, message: hit.message, codes: hit.codes, contentType: 'application/json', startedAt: ctx.startedAt });
     ctx.trace.finish({ status: 'error', httpStatus: diag.status, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: hit.message });
   };
@@ -2188,7 +2222,10 @@ async function respondMessagesOk(upstreamResp, clientRes, ct, wantStream, ctx) {
             ctx.onPreStreamError(j, statusForErrorType(isPlainObject(j.error) ? j.error.type : undefined));
             return;
           }
-          const hit = extractUpstreamError(j) || { message: summarizeUpstreamBody(j, matcher), codes: [] };
+          const rawHit = extractUpstreamError(j);
+          const hit = (rawHit && isMeaningfulStructuredError(rawHit, j))
+            ? rawHit
+            : { message: summarizeUpstreamBody(j, matcher), codes: [] };
           const cls = classifyUpstreamError({ status: statusForErrorType(isPlainObject(j.error) ? j.error.type : undefined), message: hit.message, codes: hit.codes, startedAt: ctx.startedAt });
           const diag = diagnoseUpstreamError({ status: cls.status, message: hit.message, codes: hit.codes, contentType: 'application/json', startedAt: ctx.startedAt });
           ctx.trace?.finish({ status: 'error', httpStatus: cls.status, errorCategory: diag.category, errorSubKind: diag.subKind, errorSummary: hit.message });

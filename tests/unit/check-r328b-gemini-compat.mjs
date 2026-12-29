@@ -32,6 +32,7 @@ import {
   validateGeminiBareModel,
 } from '../../server/utils/gemini-compat.js';
 import {
+  isThinkingSignature400,
   normalizeMessagesForCompat,
   stripAllThinkingFromAnthropicBody,
 } from '../../server/services/anthropic-proxy.js';
@@ -328,7 +329,33 @@ assert.equal(hOff['Accept-Encoding'], 'identity');
     },
   }, null);
   assert.equal(eEmbedded.effectiveStatus, 429);
+  assert.equal(eEmbedded.embeddedCode, 429);
   assert.equal(eEmbedded.retryAfterSec, 5);
+
+  // r350: 退化 JSON 不得判为有效结构化错误，embeddedCode 仅接受 400-599 整数
+  for (const raw of ['{"error":{}}', '{"error":{"message":"   "}}', '{"error":{"status":"   "}}', '{}']) {
+    const eBad = extractGeminiUpstreamError(raw, 500);
+    assert.equal(eBad.hasStructuredError, false, `退化 JSON 应为 hasStructuredError=false: ${raw}`);
+    assert.equal(eBad.embeddedCode, null);
+  }
+  const e500 = extractGeminiUpstreamError({ error: { code: 500, message: 'boom' } }, null);
+  assert.equal(e500.hasStructuredError, true);
+  assert.equal(e500.embeddedCode, 500);
+  assert.equal(e500.effectiveStatus, 500);
+  const eNoCode = extractGeminiUpstreamError({ error: { message: 'boom without code' } }, null);
+  assert.equal(eNoCode.hasStructuredError, true);
+  assert.equal(eNoCode.embeddedCode, null);
+  assert.equal(eNoCode.effectiveStatus, 502);
+  const eStrCode = extractGeminiUpstreamError({ error: { code: 'insufficient_balance', type: 'billing_error', message: 'empty' } }, 500);
+  assert.deepEqual(eStrCode.codes, ['insufficient_balance', 'billing_error']);
+  assert.equal(eStrCode.embeddedCode, null);
+  assert.equal(eStrCode.hasStructuredError, true);
+  const eStrOnlyCode = extractGeminiUpstreamError({ error: { code: 'insufficient_balance' } }, 500);
+  assert.equal(eStrOnlyCode.hasStructuredError, true);
+  const eStrHttpCode = extractGeminiUpstreamError({ error: { code: '500', message: 'boom' } }, null);
+  assert.equal(eStrHttpCode.hasStructuredError, true);
+  assert.equal(eStrHttpCode.embeddedCode, 500);
+  assert.equal(eStrHttpCode.effectiveStatus, 500);
 
   // systemInstruction 数组保留独立 text parts
   const sysReq = anthropicToGeminiRequest({
@@ -339,7 +366,7 @@ assert.equal(hOff['Accept-Encoding'], 'identity');
   assert.deepEqual(sysReq.request.systemInstruction.parts, [{ text: '规则一' }, { text: '规则二' }]);
 }
 
-// 8. anthropic-proxy 空串签名剥离与反应式全量剥离（保留 undefined signature）
+// 8. r350: anthropic-proxy 预处理保留非空 thinking（含 signature: '' 与 undefined）+ 反应式 400 双语序自愈
 {
   const norm = JSON.parse(normalizeMessagesForCompat(Buffer.from(JSON.stringify({
     messages: [
@@ -349,25 +376,51 @@ assert.equal(hOff['Accept-Encoding'], 'identity');
       { role: 'assistant', content: [{ type: 'thinking', thinking: 'no-sig-field' }, { type: 'text', text: 'ok' }] },
     ],
   }))).toString('utf8')).messages;
-  assert.equal(norm[0].role, 'user');
-  assert.equal(norm[0].content.length, 2, '剔除空串签名消息后相邻 user 应合并');
-  assert.equal(norm[1].content.some((b) => b.type === 'thinking' && b.thinking === 'no-sig-field'), true, '无 signature 字段非空 thinking 必须保留');
+  assert.equal(norm.length, 4, '预处理阶段不得静态删除非空 thinking(即使 signature 为空串)');
+  assert.equal(norm[1].content.some((b) => b.type === 'thinking' && b.thinking === 'empty-sig' && b.signature === ''), true, 'signature: "" 非空 thinking 必须保留');
+  assert.equal(norm[3].content.some((b) => b.type === 'thinking' && b.thinking === 'no-sig-field'), true, '无 signature 字段非空 thinking 必须保留');
+
+  // 双语序思考签名 400 判定（含点号路径、empty signature、redacted_thinking 与 HMAC/JWT 等反例）
+  for (const pos of [
+    'signature cannot be empty in thinking',
+    'empty signature in thinking block',
+    'messages.1.content.0.thinking.signature: Field required',
+    'redacted_thinking signature invalid',
+    'Invalid `signature` in `thinking` block',
+    'thinking block signature mismatch',
+  ]) {
+    assert.equal(isThinkingSignature400(pos), true, `应命中思考签名 400: ${pos}`);
+  }
+  for (const neg of [
+    'HMAC signature invalid',
+    'JWT signature missing',
+    'webhook signature required',
+    'missing api_key signature',
+    'signature cannot be empty',
+    'thinking mode requires budget_tokens',
+    'thinking signature\nmissing',
+  ]) {
+    assert.equal(isThinkingSignature400(neg), false, `不得误伤非思考签名 400: ${neg}`);
+  }
+  assert.equal(isThinkingSignature400('first line ok\nredacted_thinking signature invalid'), true);
 
   const stripped = stripAllThinkingFromAnthropicBody(Buffer.from(JSON.stringify({
+    thinking: { type: 'enabled', budget_tokens: 1024 },
     messages: [
       { role: 'user', content: 'a' },
-      { role: 'assistant', content: [{ type: 'thinking', thinking: 't', signature: 'foreign' }] },
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 't', signature: 'foreign' }, { type: 'redacted_thinking', data: 'r' }] },
       { role: 'user', content: 'b' },
     ],
   })));
   assert.equal(stripped.changed, true);
   assert.equal(stripped.empty, false);
-  const sMsgs = JSON.parse(stripped.body.toString('utf8')).messages;
-  assert.equal(sMsgs.length, 1);
-  assert.equal(sMsgs[0].role, 'user');
+  const sParsed = JSON.parse(stripped.body.toString('utf8'));
+  assert.deepEqual(sParsed.thinking, { type: 'enabled', budget_tokens: 1024 }, '剥离历史思考块时须保留顶层 thinking 开关');
+  assert.equal(sParsed.messages.length, 1);
+  assert.equal(sParsed.messages[0].role, 'user');
 
   const allEmpty = stripAllThinkingFromAnthropicBody(Buffer.from(JSON.stringify({
-    messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'only' }] }],
+    messages: [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'only' }, { type: 'redacted_thinking', data: 'x' }] }],
   })));
   assert.equal(allEmpty.empty, true);
 }

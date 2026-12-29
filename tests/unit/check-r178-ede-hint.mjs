@@ -4,7 +4,7 @@
 // 白盒,直接 import 纯函数。
 import assert from 'node:assert/strict';
 import {
-  deriveApiErrorUi, EDE_EMPTY_HINT, EDE_UNKNOWN_HINT, edeUnknownTypeHint, ONE_M_HINT, LOGIN_HINT, SIGNATURE_HINT,
+  deriveApiErrorUi, EDE_EMPTY_HINT, EDE_UNKNOWN_HINT, edeUnknownTypeHint, ONE_M_HINT, LOGIN_HINT, SIGNATURE_HINT, localProxyGatewayHint,
 } from '../../client/src/utils/apiErrorActions.js';
 
 let n = 0;
@@ -122,6 +122,34 @@ t('1M / 官方未登录 / 签名 三条都命中,ede 说明排第四', () => {
 t('说明文字不含 ede_diagnostic', () => {
   for (const h of [EDE_EMPTY_HINT, EDE_UNKNOWN_HINT, edeUnknownTypeHint('reasoning')]) {
     assert.ok(!h.includes('ede_diagnostic'), h);
+  }
+});
+
+// ── r350: 5 条 hints 固定顺序与 200,000+ 字符性能 ──
+t('r350 5 条 hints 顺序固定，本地代理提示排第 5 位', () => {
+  const msg = [
+    'API Error: 500 Internal Server Error [1m]',
+    'Not logged in · Please run /login',
+    'invalid signature in thinking block',
+    NONE,
+    'check your inference gateway (127.0.0.1:8789)',
+  ].join('\n');
+  assert.deepEqual(deriveApiErrorUi(msg).hints, [
+    ONE_M_HINT,
+    LOGIN_HINT,
+    SIGNATURE_HINT,
+    EDE_EMPTY_HINT,
+    localProxyGatewayHint('127.0.0.1', 8789),
+  ]);
+});
+t('r350 200,000+ 字符极端重复输入 < 1000ms', () => {
+  for (const sample of [
+    '127.0.0.1:87890 '.repeat(15000) + 'status: 500',
+    'api error: '.repeat(20000) + '127.0.0.1:8789',
+    'status' + ' '.repeat(210000) + '127.0.0.1:8789',
+  ]) {
+    const { ms } = timed(sample);
+    assert.ok(ms < 1000, `极端输入用时 ${ms.toFixed(1)}ms`);
   }
 });
 

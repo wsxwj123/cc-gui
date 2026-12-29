@@ -24,14 +24,23 @@ import {
 import {
   UPSTREAM_ERROR_CATEGORIES,
   parseRetryAfterMs,
+  classifyUpstreamError,
   diagnoseUpstreamError,
+  isMeaningfulStructuredError,
+  reasonFromBodyText,
+  sendOkBodyError,
+  SLOW_ERROR_MS,
 } from '../../server/utils/upstream-errors.js';
+import { requestTraceStore } from '../../server/utils/request-trace.js';
 import {
   setOpenAIUpstream, startOpenAIProxy, stopOpenAIProxy, streamOpenAIToAnthropic, streamOllamaToAnthropic,
 } from '../../server/services/openai-proxy.js';
 import {
   setAnthropicUpstream, startAnthropicProxy, stopAnthropicProxy,
 } from '../../server/services/anthropic-proxy.js';
+import {
+  setGeminiUpstream, startGeminiProxy, stopGeminiProxy,
+} from '../../server/services/gemini-proxy.js';
 
 let passed = 0;
 function ok(name, fn) {
@@ -494,6 +503,188 @@ ok('R2-顺手2/3 对象型工具参数超 256 KiB 拒收与 CRLF 含空格空行
   const crlf = '正文 `未闭合\r\n   \r\n<think>应识别</think>尾';
   const segs = splitThinkTags(crlf);
   assert.equal(segs.filter((s) => s.type === 'thinking').map((s) => s.text).join('|'), '应识别');
+});
+
+ok('r350 HTTP 500 归 gateway_transient、10000 vs 10001ms 边界、15s 额度 500 与退化 JSON 拦截', () => {
+  assert.equal(SLOW_ERROR_MS, 10_000);
+  const now = 5_000_000;
+  const dExact = diagnoseUpstreamError({ status: 500, message: 'boom', startedAt: now - SLOW_ERROR_MS, now });
+  assert.equal(dExact.category, 'gateway_transient');
+  assert.equal(dExact.status, 500);
+  assert.equal(dExact.noRetry, false, '恰好 10000ms 不应标 noRetry');
+  assert.equal(dExact.failoverable, false);
+  assert.equal(dExact.keyStateHint, null);
+
+  const dOver = diagnoseUpstreamError({ status: 500, message: 'boom', startedAt: now - SLOW_ERROR_MS - 1, now });
+  assert.equal(dOver.category, 'gateway_transient');
+  assert.equal(dOver.status, 500);
+  assert.equal(dOver.noRetry, true, '10001ms 必须标 noRetry');
+  assert.equal(dOver.failoverable, false);
+
+  const d200 = diagnoseUpstreamError({ status: 200, codeStatus: 500, message: 'boom', startedAt: now - 200, now });
+  assert.equal(d200.category, 'gateway_transient');
+  assert.equal(d200.status, 500);
+  assert.equal(d200.noRetry, false);
+
+  const dQuotaCode = diagnoseUpstreamError({
+    status: 500, codes: ['insufficient_balance'], message: 'balance empty', startedAt: now - 15_000, now,
+  });
+  assert.equal(dQuotaCode.category, 'quota_exhausted');
+  assert.equal(dQuotaCode.status, 429);
+  assert.equal(dQuotaCode.noRetry, true);
+  assert.equal(dQuotaCode.failoverable, false, '15s 额度 500 不应切 Key');
+
+  const dQuotaMsg = diagnoseUpstreamError({
+    status: 500, message: 'Insufficient Balance', startedAt: now - 15_000, now,
+  });
+  assert.equal(dQuotaMsg.category, 'quota_exhausted');
+  assert.equal(dQuotaMsg.status, 429);
+  assert.equal(dQuotaMsg.noRetry, true);
+  assert.equal(dQuotaMsg.failoverable, false);
+
+  const dQuotaSnake = diagnoseUpstreamError({
+    status: 500, message: 'insufficient_balance: account depleted', startedAt: now - 15_000, now,
+  });
+  assert.equal(dQuotaSnake.category, 'quota_exhausted');
+  assert.equal(dQuotaSnake.status, 429);
+  assert.equal(dQuotaSnake.noRetry, true);
+  assert.equal(dQuotaSnake.failoverable, false);
+
+  const dCreditSvc = diagnoseUpstreamError({
+    status: 500, message: 'Internal error while querying credit balance service', startedAt: now - 200, now,
+  });
+  assert.equal(dCreditSvc.category, 'gateway_transient');
+  assert.equal(dCreditSvc.status, 500);
+  assert.equal(dCreditSvc.failoverable, false, '普通 500 含裸词 credit balance 不得误杀为额度耗尽并切 Key');
+  assert.equal(dCreditSvc.noRetry, false);
+  const dCreditSvc200 = diagnoseUpstreamError({
+    status: 200, codeStatus: 500, message: 'Internal error while querying credit balance service', startedAt: now - 15_000, now,
+  });
+  assert.equal(dCreditSvc200.category, 'gateway_transient');
+  assert.equal(dCreditSvc200.status, 500);
+  assert.equal(dCreditSvc200.failoverable, false);
+  assert.equal(dCreditSvc200.noRetry, true);
+
+  // R2: classifyUpstreamError 与 diagnoseUpstreamError / sendOkBodyError 在 400/500 额度桶上完全一致
+  assert.deepEqual(
+    classifyUpstreamError({ status: 500, message: 'Internal error while querying credit balance service', startedAt: now - 200, now }),
+    { status: 500, noRetry: false },
+  );
+  assert.deepEqual(
+    classifyUpstreamError({ status: 500, message: 'insufficient_balance', startedAt: now - 200, now }),
+    { status: 429, noRetry: true },
+  );
+  for (const qm of ['credit_balance_too_low', 'quota exhausted', 'credits depleted']) {
+    assert.deepEqual(classifyUpstreamError({ status: 500, message: qm, startedAt: now - 200, now }), { status: 429, noRetry: true }, qm);
+  }
+  const fakeOkRes = {
+    statusCode: 0, headers: {}, headersSent: false, body: '',
+    writeHead(s, h) { this.statusCode = s; this.headers = h || {}; this.headersSent = true; },
+    end(c) { if (c) this.body += String(c); },
+  };
+  sendOkBodyError(fakeOkRes, { error: { code: 500, message: 'Internal error while querying credit balance service' } }, { secrets: [], startedAt: Date.now() });
+  assert.equal(fakeOkRes.statusCode, 500);
+  assert.equal(fakeOkRes.headers['x-cgui-error-category'], 'gateway_transient');
+  assert.equal(fakeOkRes.headers['x-should-retry'], undefined);
+
+  assert.equal(isMeaningfulStructuredError({ format: 'openai', message: '{"status":500}', codes: [] }, { error: { status: 500 } }), true);
+  assert.equal(isMeaningfulStructuredError({ format: 'openai', message: '{"status":500}', codes: [] }), true);
+  assert.equal(isMeaningfulStructuredError({ format: 'openai', message: '{"code":1}', codes: [] }, { error: { code: 1 } }), false);
+  assert.equal(isMeaningfulStructuredError({ format: 'openai', message: '{"code":500}', codes: [] }, { error: { code: 500 } }), true);
+
+  for (const bad of ['{}', '{"foo":"bar"}', '{"error":""}', '{"error":"   "}', '{"error":null}', '{"error":{}}', '{"error":{"message":"   "}}', '{"detail":""}', '{"detail":"   "}']) {
+    const r = reasonFromBodyText(bad, []);
+    assert.equal(r.format, 'text', `退化 JSON 应降回 text: ${bad}`);
+    assert.equal(isMeaningfulStructuredError(r), false, `退化 JSON 不得判为结构化错误: ${bad}`);
+  }
+  assert.equal(isMeaningfulStructuredError({ format: 'openai', message: '{}', codes: [] }), false);
+  assert.equal(isMeaningfulStructuredError({ format: 'openai', message: 'x', codes: [] }, { error: { message: '   ' } }), false);
+  assert.equal(isMeaningfulStructuredError({ format: 'anthropic', message: 'x', codes: [] }, { type: 'error', error: { message: '   ' } }), false);
+  assert.equal(isMeaningfulStructuredError({ format: 'detail', message: '   ', codes: [] }, { detail: '   ' }), false);
+  for (const good of ['{"error":{"code":500}}', '{"error":{"type":"api_error"}}', '{"error":{"message":"boom"}}', '{"detail":"bad"}']) {
+    assert.notEqual(reasonFromBodyText(good, []).format, 'text', `有效错误 JSON 应保留结构化格式: ${good}`);
+  }
+});
+
+await runAsync('r350 gemini-proxy preStreamError 200+code:500 与无码 200+error 准确区分', async () => {
+  const up = await startFakeHttp(() => {});
+  const gPort = await startGeminiProxy(0);
+  try {
+    setGeminiUpstream({ baseURL: `http://127.0.0.1:${up.port}/v1beta`, apiKey: 'sk-r350-gem-000111222333' });
+    const post = () => fetch(`http://127.0.0.1:${gPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'gemini-2.5-flash', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+
+    up.set((_q, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('data: {"error":{"code":500,"message":"boom"}}\n\n');
+    });
+    let r = await post();
+    assert.equal(r.status, 500);
+    assert.equal(r.headers.get('x-cgui-error-category'), 'gateway_transient');
+    assert.equal(r.headers.get('x-should-retry'), null);
+
+    up.set((_q, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('data: {"error":{"message":"no code"}}\n\n');
+    });
+    r = await post();
+    assert.equal(r.status, 502);
+    assert.equal(r.headers.get('x-cgui-error-category'), 'unknown');
+    assert.equal(r.headers.get('x-should-retry'), 'false');
+
+    up.set((_q, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('data: {"error":{"code":400,"status":"RESOURCE_EXHAUSTED","message":"quota hit"}}\n\n');
+    });
+    r = await post();
+    assert.equal(r.status, 429);
+    assert.equal(r.headers.get('x-cgui-error-category'), 'rate_limited');
+
+    up.set((_q, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('data: {"error":{"code":400,"status":"INVALID_ARGUMENT","message":"blocked","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_IP_ADDRESS_BLOCKED"}]}}\n\n');
+    });
+    r = await post();
+    assert.equal(r.status, 403);
+    assert.equal(r.headers.get('x-cgui-error-category'), 'auth_forbidden');
+
+    up.set((_q, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('data: {"error":{"code":"500","message":"boom"}}\n\n');
+    });
+    r = await post();
+    assert.equal(r.status, 500);
+    assert.equal(r.headers.get('x-cgui-error-category'), 'gateway_transient');
+
+    // R2: 流中途 parsed.error（started === true）与 preStreamError 统一口径
+    up.set((_q, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n\n');
+      res.end('data: {"error":{"message":"no code mid"}}\n\n');
+    });
+    r = await post();
+    await r.text();
+    let lastTrace = requestTraceStore.query({ limit: 1 }).traces[0];
+    assert.equal(lastTrace.httpStatus, 502);
+    assert.equal(lastTrace.errorCategory, 'unknown');
+
+    up.set((_q, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n\n');
+      res.end('data: {"error":{"code":500,"message":"mid boom"}}\n\n');
+    });
+    r = await post();
+    await r.text();
+    lastTrace = requestTraceStore.query({ limit: 1 }).traces[0];
+    assert.equal(lastTrace.httpStatus, 500);
+    assert.equal(lastTrace.errorCategory, 'gateway_transient');
+  } finally {
+    await stopGeminiProxy();
+    await up.close();
+  }
 });
 
 console.log(`Summary: ${passed} passed, 0 failed`);

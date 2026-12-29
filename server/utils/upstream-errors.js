@@ -1296,13 +1296,37 @@ export function extractUpstreamError(obj) {
   return null;
 }
 
-// 任意响应体文字的原因:JSON 按格式表取;HTML 与纯文本用摘要(去标签、压空白、最多 300 码点)。
+// r350: 过滤 {"error":{}}、{"detail":""}、{"detail":"   "}、{"error":{"message":"   "}} 等退化 JSON，
+// 仅保留含非空错误文字、非空错误类型或合法错误码的有效结构化错误。
+export function isMeaningfulStructuredError(reason, obj = null) {
+  if (!reason || typeof reason !== 'object') return false;
+  const format = reason.format;
+  if (!format || format === 'text') return false;
+  if (format === 'detail' || format === 'string' || format === 'relay') {
+    return nonEmptyString(reason.message);
+  }
+  if (format === 'anthropic' || format === 'openai') {
+    if (isPlainObject(obj) && isPlainObject(obj.error)) {
+      const e = obj.error;
+      const hasCode = nonEmptyString(e.code)
+        || httpCodeOf(e.code) !== null
+        || (format === 'openai' && httpCodeOf(e.status) !== null);
+      return nonEmptyString(e.message) || nonEmptyString(e.type) || hasCode;
+    }
+    const msg = typeof reason.message === 'string' ? reason.message.trim() : '';
+    return (msg !== '' && msg !== '{}') || (Array.isArray(reason.codes) && reason.codes.some(nonEmptyString));
+  }
+  return false;
+}
+
+// 任意响应体文字的原因:JSON 按格式表取(退化空错误降回 text);HTML 与纯文本用摘要(去标签、压空白、最多 300 码点)。
 export function reasonFromBodyText(text, secrets) {
   const trimmed = String(text ?? '').trim();
   if (trimmed[0] === '{') {
     try {
-      const hit = extractUpstreamError(JSON.parse(trimmed));
-      if (hit) return hit;
+      const parsed = JSON.parse(trimmed);
+      const hit = extractUpstreamError(parsed);
+      if (hit && isMeaningfulStructuredError(hit, parsed)) return hit;
     } catch {}
   }
   return { format: 'text', codeStatus: null, message: summarizeUpstreamBody(text, secrets), codes: [] };
@@ -1314,8 +1338,8 @@ const QUOTA_CODES = new Set([
   'billing_hard_limit_reached', 'payment_required',
   'insufficient_funds', 'arrearage',
 ]);
-const QUOTA_TEXT_RE = /余额不足|余额已耗尽|欠费|额度不足|额度已用尽|\binsufficient\s+(?:account\s+)?balance\b|\bcredit\s+balance\b|\binsufficient\s+funds\b/i;
-const QUOTA_400_TEXT_RE = /\b(?:insufficient\s+(?:balance|quota|funds)|credit\s+balance\s+is\s+too\s+low)\b|账户余额不足|账户欠费|余额已耗尽|额度已用尽/i;
+const QUOTA_TEXT_RE = /余额不足|余额已耗尽|欠费|额度不足|额度已用尽|\binsufficient(?:\s+account)?[\s_]+balance\b|\bcredit\s+balance\b|\binsufficient[\s_]+funds\b/i;
+const QUOTA_400_TEXT_RE = /\b(?:insufficient[\s_]+(?:account[\s_]+)?balance|insufficient[\s_]+(?:quota|funds)|credit[\s_]+balance[\s_]+(?:is[\s_]+)?too[\s_]+low|quota[\s_]+(?:exhausted|exceeded)|credits?[\s_]+(?:exhausted|depleted))\b|账户余额不足|账户欠费|已欠费|余额已耗尽|额度已用尽/i;
 
 export const UPSTREAM_ERROR_CATEGORIES = Object.freeze([
   'headers_timeout',
@@ -1448,13 +1472,13 @@ export function diagnoseUpstreamError({
     return finalize({ category: 'auth_invalid', outStatus: 401, baseNoRetry: true, baseFailoverable: true, keyStateHint: 'invalid' });
   }
 
-  // #4 quota_exhausted（严格按状态码桶收紧 400 桶）
+  // #4 quota_exhausted（严格按状态码桶收紧 400 与 500 桶，避免普通 500 含裸词 credit balance 被误杀为额度耗尽并冷却切 Key）
   const quotaBy402 = effStatus === 402;
-  const quotaByGeneralBucket = (effStatus === 403 || effStatus === 429 || (is200Error && effStatus !== 400))
+  const quotaByGeneralBucket = (effStatus === 403 || effStatus === 429 || (is200Error && effStatus !== 400 && effStatus !== 500))
     && (hasCode(QUOTA_CODES) || QUOTA_TEXT_RE.test(msg));
-  const quotaBy400Bucket = effStatus === 400
+  const quotaByTightBucket = (effStatus === 400 || effStatus === 500)
     && (hasCode(QUOTA_CODES) || QUOTA_400_TEXT_RE.test(msg));
-  if (quotaBy402 || quotaByGeneralBucket || quotaBy400Bucket) {
+  if (quotaBy402 || quotaByGeneralBucket || quotaByTightBucket) {
     return finalize({ category: 'quota_exhausted', outStatus: 429, baseNoRetry: true, baseFailoverable: true, keyStateHint: 'cooling_long' });
   }
 
@@ -1519,7 +1543,7 @@ export function diagnoseUpstreamError({
 
   // #11 gateway_transient（仅原始 HTTP 或 200+error 显式携带数字 codeStatus 时才归入；无数字 codeStatus 的 200+error 归 #14 unknown）
   const hasExplicitStatus = !is200Error || Number.isInteger(codeStatus);
-  if (fetchKind === 'connect' || (hasExplicitStatus && (effStatus === 502 || effStatus === 503 || effStatus === 504 || effStatus === 529 || effStatus === 408))) {
+  if (fetchKind === 'connect' || (hasExplicitStatus && (effStatus === 500 || effStatus === 502 || effStatus === 503 || effStatus === 504 || effStatus === 529 || effStatus === 408))) {
     if (notReply) {
       return finalize({ category: 'unknown', outStatus: 502, baseNoRetry: true, baseFailoverable: false, keyStateHint: null });
     }
@@ -1543,9 +1567,10 @@ export function diagnoseUpstreamError({
 // 返回 { status, noRetry }:noRetry 为 true 时代理回 x-should-retry:false。
 export function classifyUpstreamError({ status, message = '', codes = [], notReply = false, startedAt, now = Date.now() }) {
   if (status === 401 || status === 403) return { status, noRetry: true };
+  const quotaRe = (status === 400 || status === 500) ? QUOTA_400_TEXT_RE : QUOTA_TEXT_RE;
   const quota = status === 402
     || codes.some((c) => QUOTA_CODES.has(String(c).toLowerCase()))
-    || QUOTA_TEXT_RE.test(String(message ?? ''));
+    || quotaRe.test(String(message ?? ''));
   if (quota) return { status: 429, noRetry: true };
   if (notReply) return { status: 502, noRetry: true };
   // 其余 429、其余 4xx、408/409/5xx/529:原状态,不加;等了 10 秒以上才回的改为加(网关超时类重试只会把等待乘上次数)
@@ -1712,7 +1737,10 @@ export function sendNotReplyError(res, raw, ctx, summaryOverride, extraHeaders =
 // 带 400-599 数字码的按该码归类,没有的回 502(额度类 429)+ 别重试。rewrite(上下文超限改写)只在最终状态不是 429 时用:
 // 某些中转把限流写成 too many tokens,改写会让命令行误触发压缩而非退避。
 export function sendOkBodyError(res, obj, ctx, rewrite, extraHeaders = {}) {
-  const hit = extractUpstreamError(obj) || { codeStatus: null, message: summarizeUpstreamBody(obj, ctx.secrets), codes: [] };
+  const rawHit = extractUpstreamError(obj);
+  const hit = (rawHit && isMeaningfulStructuredError(rawHit, obj))
+    ? rawHit
+    : { codeStatus: null, message: summarizeUpstreamBody(obj, ctx.secrets), codes: [] };
   const cls = classifyUpstreamError({ status: hit.codeStatus ?? 502, message: hit.message, codes: hit.codes, notReply: hit.codeStatus === null, startedAt: ctx.startedAt });
   const diag = diagnoseUpstreamError({ status: 200, codeStatus: hit.codeStatus, message: hit.message, codes: hit.codes, contentType: 'application/json', notReply: false, startedAt: ctx.startedAt });
   const headers = { ...buildDiagHeaders(diag, ctx?.failoverTried || 0), ...extraHeaders };

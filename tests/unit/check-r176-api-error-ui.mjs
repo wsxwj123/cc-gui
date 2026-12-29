@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import {
   deriveApiErrorUi, deriveHistoryApiErrorUi, isApiErrorTurn,
   shouldSkipLocalErrorBlock, ONE_M_HINT, LOGIN_HINT, SIGNATURE_HINT,
+  LOCAL_PROXY_PORTS, findLocalProxyGateway, localProxyGatewayHint,
 } from '../../client/src/utils/apiErrorActions.js';
 import { OFFICIAL_LOGIN_HINT } from '../../client/src/utils/officialAuth.js';
 
@@ -150,6 +151,51 @@ t('报错原文去空白后为空 → 不省', () => {
   assert.equal(shouldSkipLocalErrorBlock(AUTH, '   ', true), false);
   assert.equal(shouldSkipLocalErrorBlock(AUTH, '', false), false);
   assert.equal(shouldSkipLocalErrorBlock(AUTH, undefined, true), false);
+});
+
+// ── r350: 本机转发代理端口上游 5xx 中文归因提示 ──
+t('r350 LOCAL_PROXY_PORTS 含 5 个白名单端口', () => {
+  assert.deepEqual(LOCAL_PROXY_PORTS, [8788, 8789, 8790, 8798, 8799]);
+});
+t('r350 用户原报错文本命中 127.0.0.1:8789', () => {
+  const raw = 'API Error: 500 Internal Server Error (request_id: x). This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:8789).';
+  const ui = deriveApiErrorUi(raw);
+  assert.equal(ui.action, null);
+  assert.deepEqual(ui.hints, [localProxyGatewayHint('127.0.0.1', 8789)]);
+  assert.ok(ui.hints[0].includes('模型 API 请求追踪'));
+});
+t('r350 五端口/大小写 host/多种 5xx 特征与结构化 500 正例', () => {
+  assert.deepEqual(deriveApiErrorUi('502 Bad Gateway at LOCALHOST:8788').hints, [localProxyGatewayHint('localhost', 8788)]);
+  assert.deepEqual(deriveApiErrorUi('HTTP/1.1 500 on [::1]:8790').hints, [localProxyGatewayHint('[::1]', 8790)]);
+  assert.deepEqual(deriveApiErrorUi('status: 500 via 127.0.0.1:8798').hints, [localProxyGatewayHint('127.0.0.1', 8798)]);
+  assert.deepEqual(deriveApiErrorUi('overloaded_error 127.0.0.1:8799').hints, [localProxyGatewayHint('127.0.0.1', 8799)]);
+  assert.deepEqual(deriveApiErrorUi('gateway (127.0.0.1:8789)', { status: 500 }).hints, [localProxyGatewayHint('127.0.0.1', 8789)]);
+});
+t('r350 多端口命中取最先出现', () => {
+  assert.deepEqual(findLocalProxyGateway('first 127.0.0.1:8788 then 127.0.0.1:8789'), { host: '127.0.0.1', port: 8788 });
+  assert.deepEqual(findLocalProxyGateway('first localhost:8790 then 127.0.0.1:8788'), { host: 'localhost', port: 8790 });
+});
+t('r350 反向抑制与边界排除', () => {
+  assert.deepEqual(deriveApiErrorUi('API Error: 500 overloaded').hints, []);
+  assert.deepEqual(deriveApiErrorUi('ECONNREFUSED 127.0.0.1:8789').hints, []);
+  assert.deepEqual(deriveApiErrorUi('anthropic upstream not configured 127.0.0.1:8789').hints, []);
+  assert.deepEqual(deriveApiErrorUi('502 upstream fetch failed: upstream headers timeout (300s) 127.0.0.1:8789').hints, []);
+  const auth401 = deriveApiErrorUi('API Error: 401 Unauthorized (127.0.0.1:8789)');
+  assert.equal(auth401.action, 'provider');
+  assert.deepEqual(auth401.hints, []);
+  assert.deepEqual(deriveApiErrorUi('API Error: 500 (127.0.0.1:8789)', { status: 400 }).hints, []);
+  assert.deepEqual(deriveApiErrorUi('API Error: 500 (127.0.0.1:11434)').hints, []);
+  assert.deepEqual(deriveApiErrorUi('API Error: 500 (127.0.0.1:87890)').hints, []);
+  assert.deepEqual(deriveApiErrorUi('API Error: 500 (my_127.0.0.1:8789)').hints, []);
+  assert.deepEqual(deriveApiErrorUi('API Error: 500 (not_localhost:8789)').hints, []);
+});
+t('r350 历史最后回合报错展示，普通与已恢复回合不展示', () => {
+  const msg = 'API Error: 500 Internal Server Error (127.0.0.1:8789)';
+  const ui = deriveHistoryApiErrorUi([user('u1', 'q'), errTurn('a1', msg, { status: 500 })]);
+  assert.deepEqual(ui.hints, [localProxyGatewayHint('127.0.0.1', 8789)]);
+  assert.equal(deriveHistoryApiErrorUi([user('u1', 'q'), turn('a1', msg)]), null);
+  assert.equal(deriveHistoryApiErrorUi([user('u1', 'q'), errTurn('a1', msg, { status: 500 }), user('u2', 'ok'), turn('a2', 'done')]), null);
+  assert.equal(deriveHistoryApiErrorUi([user('u1', 'q'), errTurn('a1', msg, { status: 500 }), user('u2', 'retry')]), null);
 });
 
 console.log(`check-r176-api-error-ui: ${n} passed`);

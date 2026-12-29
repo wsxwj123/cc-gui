@@ -75,6 +75,62 @@ function edeHint(msg) {
   return edeUnknownTypeHint(type);
 }
 
+// r350: 本机转发代理端口白名单（OpenAI 8788 / Anthropic 8789 / Gemini 8790 / 常驻 OpenAI 8798 / 常驻 Anthropic 8799）。
+export const LOCAL_PROXY_PORTS = Object.freeze([8788, 8789, 8790, 8798, 8799]);
+const LOCAL_PROXY_PORT_STRS = LOCAL_PROXY_PORTS.map(String);
+const LOCAL_PROXY_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const HOST_BOUNDARY_RE = /[A-Za-z0-9._-]/;
+const UPSTREAM_5XX_TEXT_RE = /(?:api error:\s*|http(?:\/1\.[01])?\s*|status\s*:\s*)5(?:00|02|03|04|29)\b|\b502\s+bad\s+gateway\b|\b503\s+service\s+unavailable\b|\b504\s+gateway\s+timeout\b|internal server error|overloaded_error|server[-_ ]side issue/i;
+const LOCAL_GATEWAY_SELF_ERR_RE = /econnrefused|upstream not configured|upstream fetch failed|headers timeout/i;
+
+// 线性 indexOf 扫描回环代理地址：前置排除 [A-Za-z0-9._-]，端口后不得为 ASCII 数字，多命中取最先出现。
+export function findLocalProxyGateway(msg) {
+  const s = String(msg || '');
+  let best = null;
+  for (let pIdx = 0; pIdx < LOCAL_PROXY_PORT_STRS.length; pIdx++) {
+    const portStr = LOCAL_PROXY_PORT_STRS[pIdx];
+    const needle = `:${portStr}`;
+    for (let at = s.indexOf(needle); at >= 0; at = s.indexOf(needle, at + 1)) {
+      const after = s.charCodeAt(at + needle.length);
+      if (after >= 48 && after <= 57) continue;
+      const startMin = Math.max(0, at - 16);
+      const prefix = s.slice(startMin, at);
+      let matchedHost = null;
+      for (const host of LOCAL_PROXY_HOSTS) {
+        if (prefix.length < host.length) continue;
+        const candidate = prefix.slice(prefix.length - host.length);
+        if (candidate.toLowerCase() !== host) continue;
+        const matchStart = at - host.length;
+        if (matchStart > 0 && HOST_BOUNDARY_RE.test(s.charAt(matchStart - 1))) continue;
+        matchedHost = host;
+        break;
+      }
+      if (!matchedHost) continue;
+      const matchStart = at - matchedHost.length;
+      if (!best || matchStart < best.start) {
+        best = { host: matchedHost, port: LOCAL_PROXY_PORTS[pIdx], start: matchStart };
+      }
+      break;
+    }
+  }
+  return best ? { host: best.host, port: best.port } : null;
+}
+
+export function localProxyGatewayHint(host, port) {
+  return `${host}:${port} 为本机转发代理地址（负责转发请求与管理凭证），本次 5xx 错误通常由上游模型服务商或中转服务返回。请稍后重试；若持续发生，请核查当前 Provider 服务状态、切换模型，或打开「模型 API 请求追踪」查看上游原始报错。`;
+}
+
+function localProxyGatewayHintIfMatched(msg, marker) {
+  const status = marker && typeof marker === 'object' ? marker.status : undefined;
+  if (Number.isInteger(status) && status >= 400 && status <= 499) return null;
+  const has5xxMarker = Number.isInteger(status) && status >= 500 && status <= 599;
+  if (!has5xxMarker && !UPSTREAM_5XX_TEXT_RE.test(msg)) return null;
+  if (LOCAL_GATEWAY_SELF_ERR_RE.test(msg)) return null;
+  const gw = findLocalProxyGateway(msg);
+  if (!gw) return null;
+  return localProxyGatewayHint(gw.host, gw.port);
+}
+
 function markerSaysAuth(marker) {
   if (!marker || typeof marker !== 'object') return false;
   return marker.status === 401 || marker.status === 403 || marker.kind === 'authentication_failed';
@@ -95,6 +151,8 @@ export function deriveApiErrorUi(text, marker = null) {
   if (SIGNATURE_RE.test(msg)) hints.push(SIGNATURE_HINT);
   const ede = edeHint(msg);
   if (ede) hints.push(ede);
+  const localGw = localProxyGatewayHintIfMatched(msg, marker);
+  if (localGw) hints.push(localGw);
   return { action, hints };
 }
 
