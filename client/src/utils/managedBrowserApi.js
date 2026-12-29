@@ -61,6 +61,8 @@ export const mbGetImported = (profileId = 'default') => requestJson(`/api/manage
 export const mbDeleteImported = (kind = 'all', profileId = 'default') => requestJson(`/api/managed-browser/imported?profileId=${encodeURIComponent(profileId)}&kind=${encodeURIComponent(kind)}`, { method: 'DELETE' });
 
 export const mbLaunch = (payload = { profileId: 'default' }) => requestJson('/api/managed-browser/launch', { method: 'POST', body: payload });
+export const mbSwitchMode = (mode, profileId = 'default') => requestJson('/api/managed-browser/switch-mode', { method: 'POST', body: { profileId, mode } });
+export const mbCreateCanvasTicket = (profileId = 'default') => requestJson('/api/managed-browser/canvas/ticket', { method: 'POST', body: { profileId } });
 export const mbFocus = (profileId = 'default') => requestJson('/api/managed-browser/focus', { method: 'POST', body: { profileId } });
 export const mbClose = (profileId = 'default') => requestJson('/api/managed-browser/close', { method: 'POST', body: { profileId } });
 export const mbGetTabs = (profileId = 'default') => requestJson(`/api/managed-browser/tabs?profileId=${encodeURIComponent(profileId)}`);

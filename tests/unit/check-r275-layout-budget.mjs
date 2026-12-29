@@ -67,13 +67,13 @@ function makeMemoryStorage(initial = {}) {
   };
 }
 
-check('1. 17 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及快捷键完全一致', () => {
-  assert.equal(PANEL_MAP_ORDER.length, 17);
-  assert.equal(TOOL_PANEL_IDS.length, 16);
+check('1. 16 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及快捷键完全一致', () => {
+  assert.equal(PANEL_MAP_ORDER.length, 16);
+  assert.equal(TOOL_PANEL_IDS.length, 15);
   assert.ok(!TOOL_PANEL_IDS.includes('settings'), 'TOOL_PANEL_IDS 不得包含 settings');
   assert.ok(TOOL_PANEL_IDS.includes('automations'), 'TOOL_PANEL_IDS 须包含 automations');
   assert.ok(TOOL_PANEL_IDS.includes('artifacts'), 'TOOL_PANEL_IDS 须包含 artifacts');
-  assert.ok(TOOL_PANEL_IDS.includes('preview'), 'TOOL_PANEL_IDS 须包含 preview');
+  assert.ok(!TOOL_PANEL_IDS.includes('preview'), 'r338 已将独立 preview 合并入统一 browser');
   assert.ok(TOOL_PANEL_IDS.includes('browser'), 'TOOL_PANEL_IDS 须包含 browser');
   assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'mcp', 'skills', 'market']);
 
@@ -86,23 +86,21 @@ check('1. 17 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及
   const projectPanels = PANEL_MAP_ORDER.filter((id) => isProjectScopedPanel(id));
   const globalPanels = PANEL_MAP_ORDER.filter((id) => !isProjectScopedPanel(id));
   assert.deepEqual(projectPanels, ['files', 'term', 'changes', 'monitor', 'mcp', 'memory', 'artifacts']);
-  assert.deepEqual(globalPanels, ['agents', 'usage', 'processes', 'skills', 'image', 'market', 'automations', 'preview', 'browser', 'settings']);
+  assert.deepEqual(globalPanels, ['agents', 'usage', 'processes', 'skills', 'image', 'market', 'automations', 'browser', 'settings']);
 
   assert.equal(getDefaultPanelWidth('files'), 300);
   assert.equal(getDefaultPanelWidth('term'), 410);
   assert.equal(getDefaultPanelWidth('changes'), 430);
   assert.equal(getDefaultPanelWidth('automations'), 380);
   assert.equal(getDefaultPanelWidth('artifacts'), 460);
-  assert.equal(getDefaultPanelWidth('preview'), 460);
   assert.equal(getDefaultPanelWidth('browser'), 460);
   assert.equal(getDefaultPanelWidth('settings'), 350);
   assert.equal(canExpandPanelToMain('term'), true);
   assert.equal(canExpandPanelToMain('changes'), true);
   assert.equal(canExpandPanelToMain('artifacts'), true);
-  assert.equal(canExpandPanelToMain('preview'), true);
+  assert.equal(canExpandPanelToMain('browser'), true);
   assert.equal(canExpandPanelToMain('files'), false);
   assert.equal(canExpandPanelToMain('automations'), false);
-  assert.equal(canExpandPanelToMain('browser'), false);
 
   assert.equal(formatPanelShortcut('files', true), '⌘1');
   assert.equal(formatPanelShortcut('files', false), 'Ctrl+1');
@@ -110,7 +108,6 @@ check('1. 17 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及
   assert.equal(formatPanelShortcut('memory', true), '');
   assert.equal(formatPanelShortcut('automations', true), '');
   assert.equal(formatPanelShortcut('artifacts', true), '');
-  assert.equal(formatPanelShortcut('preview', true), '');
   assert.equal(formatPanelShortcut('browser', true), '');
   assert.equal(PANEL_META.market.shortLabel, '市场');
   assert.equal(PANEL_META.market.navLabel, '扩展市场');
@@ -119,12 +116,9 @@ check('1. 17 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及
   assert.equal(PANEL_META.artifacts.shortLabel, '产物');
   assert.equal(PANEL_META.artifacts.navLabel, '会话产物');
   assert.equal(PANEL_META.artifacts.label, '会话产物（Artifacts）');
-  assert.equal(PANEL_META.preview.shortLabel, '预览');
-  assert.equal(PANEL_META.preview.navLabel, '网页预览');
-  assert.equal(PANEL_META.preview.label, '网页预览（本地开发服务）');
   assert.equal(PANEL_META.browser.shortLabel, '浏览器');
   assert.equal(PANEL_META.browser.navLabel, '浏览器');
-  assert.equal(PANEL_META.browser.label, '工作浏览器（受控 Chrome/Edge）');
+  assert.equal(PANEL_META.browser.label, '浏览器');
   assert.equal(PANEL_META.settings.shortLabel, '设置');
   assert.equal(PANEL_META.term.label, '内置终端');
   assert.equal(PANEL_META.term.shortLabel, '终端');
@@ -133,8 +127,8 @@ check('1. 17 面板元数据静态表与 App.jsx PANEL_MAP 键序、作用域及
   }
 });
 
-check('2. 扩大主区与窄窗浮动/折叠严格互斥，且仅 term/changes/artifacts/preview 允许扩大', () => {
-  for (const id of ['term', 'changes', 'artifacts', 'preview']) {
+check('2. 扩大主区与窄窗浮动/折叠严格互斥，且仅 term/changes/artifacts/browser 允许扩大', () => {
+  for (const id of ['term', 'changes', 'artifacts', 'browser']) {
     const res = computeLayoutBudget({
       stageWidth: 720,
       rightOpen: true,
@@ -448,16 +442,17 @@ check('11. r286 统一右侧面板宽度读写与平滑迁移：放宽上限至 
     260,
   );
 
-  // pre-r275 → r275 → r286 双键并存时：优先迁移 cgui-panel-widths，落盘单键并清除旧 map，后续写入不再受旧 map 干扰
+  // pre-r275 → r275 → r286/r338 双键并存时：优先迁移 cgui-panel-widths 并保留清洗后的有效 map（支持 preview→browser 无损迁移），写入统一宽后才清除旧 map
   const dualStore = makeMemoryStorage({
     [STORAGE_KEY_LEGACY_RIGHT_WIDTH]: '340',
     [STORAGE_KEY_PANEL_WIDTHS]: JSON.stringify({ files: 300, changes: 560 }),
   });
   assert.equal(readUnifiedRightPanelWidth(dualStore), 560);
   assert.equal(dualStore.getItem(STORAGE_KEY_LEGACY_RIGHT_WIDTH), '560');
-  assert.equal(dualStore.getItem(STORAGE_KEY_PANEL_WIDTHS), null, '迁移后应清除旧 cgui-panel-widths');
+  assert.deepEqual(JSON.parse(dualStore.getItem(STORAGE_KEY_PANEL_WIDTHS)), { files: 300, changes: 560 });
   assert.equal(readUnifiedRightPanelWidth(dualStore), 560);
   assert.equal(writeUnifiedRightPanelWidth(480, dualStore), 480);
+  assert.equal(dualStore.getItem(STORAGE_KEY_PANEL_WIDTHS), null);
   assert.equal(readUnifiedRightPanelWidth(dualStore), 480);
 
   // 双键并存但旧 map 为空或损坏时：清理残留旧 map，回退读取有效 cgui-right-panel-width
