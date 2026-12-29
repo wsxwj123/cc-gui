@@ -7,6 +7,7 @@ import { promisify } from 'util';
 import { getActiveChatProcesses } from './chat.js';
 import { createMemorySwr } from '../utils/memory-swr.js';
 import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
+import { powershellExePath } from '../utils/win-cmd.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
@@ -103,10 +104,14 @@ async function winQueryProcesses(filter = null) {
   const where = filter != null ? `-Filter 'ProcessId=${Number(filter)}'` : '';
   // CreationDate 是 CIM DateTime,ConvertTo-Json 会序列化成 /Date(...)/;显式转成
   // 与 wmic 同款的 yyyyMMddHHmmss 字符串,下游 startedAt 消费方无需分平台。
-  const ps = `Get-CimInstance Win32_Process ${where} | Select-Object ProcessId,ParentProcessId,CommandLine,@{N='CreationDate';E={ if($_.CreationDate){$_.CreationDate.ToString('yyyyMMddHHmmss')}else{''} }} | ConvertTo-Json -Compress`;
+  // 显式指定 UTF-8 输出编码，避免中文 Windows（OEM cp936）输出乱码及 GBK 0x5C 尾字节破坏 JSON 转义。
+  const ps = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Get-CimInstance Win32_Process ${where} | Select-Object ProcessId,ParentProcessId,CommandLine,@{N='CreationDate';E={ if($_.CreationDate){$_.CreationDate.ToString('yyyyMMddHHmmss')}else{''} }} | ConvertTo-Json -Compress`;
   try {
-    const { stdout } = await execFileP('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps],
-      { encoding: 'utf-8', maxBuffer: 32 * 1024 * 1024, timeout: 15000, windowsHide: true });
+    const { stdout } = await execFileP(
+      powershellExePath(process.env),
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps],
+      { encoding: 'utf-8', maxBuffer: 32 * 1024 * 1024, timeout: 15000, windowsHide: true },
+    );
     const t = stdout.trim();
     if (!t) return [];
     const parsed = JSON.parse(t);

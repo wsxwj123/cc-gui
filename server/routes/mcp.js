@@ -37,9 +37,10 @@ import {
 } from '../services/plugin-reload.js';
 import { isTunnelRestrictedRead, hasAnyQueryParam } from '../services/local-only-gate.js';
 import { redactMcpPayloadForTunnel } from '../utils/diagnostic-bundle.js';
-import { broadcast, broadcastLocalOnly } from '../broadcast.js';
+import { broadcastLocalOnly } from '../broadcast.js';
 import { createMemorySwr } from '../utils/memory-swr.js';
 import { readPublicDiskCache, writePublicDiskCache } from '../utils/public-disk-cache.js';
+import { registerShutdownTask } from '../utils/shutdown.js';
 
 const execFileP = promisify(execFile);
 
@@ -1081,12 +1082,19 @@ router.get('/mcp', async (req, res) => {
 // 外部加的)。add-only 幂等——已含则 rewrite 返回 null 不写盘,无副作用。符合用户选择的
 // "所有 agent 都能用所有 MCP"。删除 MCP 由 DELETE 端点同步移除,故此处只 add 当前集不会复活已删的。
 if (process.env.NODE_ENV !== 'test' && process.env.CGUI_DISABLE_STARTUP_WARMUP !== '1') {
-  setTimeout(async () => {
+  let mcpBackfillStopped = false;
+  const mcpBackfillTimer = setTimeout(async () => {
+    if (mcpBackfillStopped) return;
     try {
       const names = (await readUserMcpServers()).map((s) => s.name);
-      if (names.length) await syncMcpToAgents({ add: names });
+      if (!mcpBackfillStopped && names.length) await syncMcpToAgents({ add: names });
     } catch {}
-  }, 9000).unref();
+  }, 9000);
+  mcpBackfillTimer.unref();
+  registerShutdownTask('mcp-startup-backfill', () => {
+    mcpBackfillStopped = true;
+    clearTimeout(mcpBackfillTimer);
+  }, { phase: 'kill' });
 }
 
 // Helper: read disabled MCP configs
