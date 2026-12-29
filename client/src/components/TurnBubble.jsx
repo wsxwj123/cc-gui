@@ -46,10 +46,10 @@ import ErrorPlainText from './ErrorPlainText.jsx';
 import { errorTextIndexes, markErrorTextBlocks } from '../utils/apiErrorActions.js';
 import { ToolResultImages } from './tools/ToolResultImages.jsx';
 import { TurnInlineMediaHost } from './ChatInlineMedia.jsx';
-import { ChatWorkspaceContext } from './ChatLinkPopover.jsx';
+import { ChatWorkspaceContext, TurnFileRefsContext } from './ChatLinkPopover.jsx';
 import { TurnArtifactsBar } from './TurnArtifactsBar.jsx';
 import { TurnChangedFilesCard } from './TurnChangedFilesCard.jsx';
-import { extractTurnArtifacts, extractTurnChangedFiles } from '../utils/turnChangedFiles.js';
+import { extractTurnArtifacts, extractTurnChangedFiles, extractTurnTouchedFiles } from '../utils/turnChangedFiles.js';
 import { collectMarkdownInlineMediaKeys, extractTurnGalleryItems } from '../utils/chatInlineMedia.js';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
 import { XsForwardButton } from './XsForwardDialog.jsx';
@@ -1169,6 +1169,12 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
     turnUuid: turn.uuid || null,
   }), [turn.ownerKey, stateSessionId, turn.uuid]);
 
+  // r352 M11: 本轮工具触达文件集合（写优先于读），供正文反引号短文件名消歧
+  const turnTouchedFiles = useMemo(
+    () => extractTurnTouchedFiles(turn, cwd),
+    [turn, cwd],
+  );
+
   return (
     // 本回合的会话归属(session-reader 给每条历史 turn 打的 record.sessionId)供给
     // 树内所有 TaskCard:分支(fork)复制出的卡片与源会话共用 tool_use.id,没有这个值
@@ -1177,6 +1183,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
     <TaskOwnerContext.Provider value={turn.sessionId || null}>
     <SubagentCostContext.Provider value={subagentCostValue}>
     <WorkGroupExpandMetaContext.Provider value={expandMetaValue}>
+    <TurnFileRefsContext.Provider value={turnTouchedFiles}>
     {/* 入场动画只给"正在流式"的临时 turn 播放。回复完成后这条会从 streaming(key=
         'streaming') 切到 chatMessages(key='chat-assistant-…') 再切到 jsonl(真 uuid),
         三次换 key → React 反复卸载重挂 TurnBubble。若固化后的 turn 仍带 animate-fade-up,
@@ -1423,6 +1430,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
         </div>
       )}
     </div>
+    </TurnFileRefsContext.Provider>
     </WorkGroupExpandMetaContext.Provider>
     </SubagentCostContext.Provider>
     </TaskOwnerContext.Provider>

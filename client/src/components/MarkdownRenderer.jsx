@@ -1,4 +1,4 @@
-import React, { useContext, useMemo } from 'react';
+import React, { useCallback, useContext, useMemo, useSyncExternalStore } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
@@ -11,8 +11,16 @@ import { ArtifactPreview, isPreviewable } from './ArtifactPreview.jsx';
 import { CodeBlock } from './CodeBlock.jsx';
 import { isGenuiLang } from './GenuiFence.jsx';
 import { GenuiFenceGate } from './GenuiFenceGate.jsx';
-import { MarkdownLink } from './ChatLinkPopover.jsx';
+import { InsideLinkContext, MarkdownLink, TurnFileRefsContext, useChatWorkspace } from './ChatLinkPopover.jsx';
 import { ChatInlineMediaContext, MarkdownInlineMedia } from './ChatInlineMedia.jsx';
+import {
+  formatFileLinkHoverTitle,
+  getWorkspaceFileIndexSnapshot,
+  quickPrecheckInlineFileRef,
+  resolveInlineFileRef,
+  shouldMountInlineFileRefSubscriber,
+  subscribeWorkspaceFileIndex,
+} from '../utils/chatFileRefs.js';
 import {
   CommentableMarkdownBlock,
   InsideCommentableBlockContext,
@@ -23,6 +31,92 @@ import {
   readBlockSnippet,
 } from './MarkdownBlockComment.jsx';
 import { dockKeyFor } from '../utils/artifactDock.js';
+
+function encodeRelPathForLink(relPath, startLine, endLine) {
+  const encodedPath = String(relPath || '')
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  if (Number.isInteger(startLine) && startLine >= 1) {
+    if (Number.isInteger(endLine) && endLine > startLine) {
+      return `${encodedPath}#L${startLine}-L${endLine}`;
+    }
+    return `${encodedPath}#L${startLine}`;
+  }
+  return encodedPath;
+}
+
+function InlineCodeFileRef({ prechecked, workspaceRoot, turnTouchedFiles, rawText, codeProps, children }) {
+  const subscribe = useCallback(
+    (onStoreChange) => subscribeWorkspaceFileIndex(workspaceRoot, onStoreChange),
+    [workspaceRoot],
+  );
+  const getSnapshot = useCallback(() => {
+    const entry = getWorkspaceFileIndexSnapshot(workspaceRoot);
+    const resolved = resolveInlineFileRef(prechecked, entry, turnTouchedFiles);
+    if (!resolved) return '';
+    return `${resolved.relPath}\0${resolved.startLine ?? ''}\0${resolved.endLine ?? ''}`;
+  }, [prechecked, workspaceRoot, turnTouchedFiles]);
+
+  const snapKey = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  if (!snapKey) {
+    return (
+      <code className="md-inline-code font-mono" {...codeProps}>
+        {children}
+      </code>
+    );
+  }
+  const [relPath, sStr, eStr] = snapKey.split('\0');
+  const startLine = sStr ? Number(sStr) : null;
+  const endLine = eStr ? Number(eStr) : null;
+  const href = encodeRelPathForLink(relPath, startLine, endLine);
+  const hoverTitle = formatFileLinkHoverTitle(relPath, startLine, endLine);
+  return (
+    <MarkdownLink
+      href={href}
+      titleOverride={hoverTitle}
+      className="cgui-code-file-link"
+      isCodeFileRef
+    >
+      {rawText}
+    </MarkdownLink>
+  );
+}
+
+function InlineCodeGate({ children, codeProps }) {
+  const insideLink = useContext(InsideLinkContext);
+  const workspace = useChatWorkspace();
+  const turnTouchedFiles = useContext(TurnFileRefsContext);
+
+  const workspaceRoot = workspace?.workspaceRoot || '';
+  if (!insideLink && workspaceRoot) {
+    const rawStr = typeof children === 'string'
+      ? children
+      : (Array.isArray(children) && children.every((c) => typeof c === 'string') ? children.join('') : '');
+    if (rawStr) {
+      const prechecked = quickPrecheckInlineFileRef(rawStr, workspaceRoot);
+      if (prechecked && shouldMountInlineFileRefSubscriber(prechecked, workspaceRoot, turnTouchedFiles)) {
+        return (
+          <InlineCodeFileRef
+            prechecked={prechecked}
+            workspaceRoot={workspaceRoot}
+            turnTouchedFiles={turnTouchedFiles}
+            rawText={rawStr}
+            codeProps={codeProps}
+          >
+            {children}
+          </InlineCodeFileRef>
+        );
+      }
+    }
+  }
+
+  return (
+    <code className="md-inline-code font-mono" {...codeProps}>
+      {children}
+    </code>
+  );
+}
 
 // 围栏代码渲染。抽成函数以便注入 dockKeyPrefix(#3 稳定停靠身份的前缀);node 由
 // react-markdown 透传(passNode),node.position.start.offset 是本块在源文本中的起始偏移。
@@ -57,14 +151,7 @@ function renderCode({ children, className, node, dockKeyPrefix, isStreaming, ...
     );
   }
 
-  return (
-    <code
-      className="md-inline-code font-mono"
-      {...props}
-    >
-      {children}
-    </code>
-  );
+  return <InlineCodeGate codeProps={props}>{children}</InlineCodeGate>;
 }
 
 const DEFAULT_REHYPE_PLUGINS = [rehypeKatex];

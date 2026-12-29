@@ -15,7 +15,14 @@ const WIN_DRIVE_SEG_RE = /^[A-Za-z]:$/;
 const WIN_DOUBLE_SEP_RE = /^[/\\]{2}/;
 const WIN_DEVICE_PREFIX_RE = /^(?:\\\\[.?]\\|\\\?\?\\|\\Device\\)/i;
 const WINDOWS_RESERVED_BASE_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$/i;
-const LINE_FRAGMENT_RE = /^#L(\d+)(?:-L?(\d+))?$/i;
+const LINE_FRAGMENT_RE = /^#(?:L(\d+)(?:-L?(\d+))?|(\d+)-(\d+))$/i;
+const COLON_LINE_RANGE_RE = /:(\d+)(?::(\d+)(?:-L?(\d+)(?::(\d+))?)?|-L?(\d+)(?::(\d+))?)?$/;
+const FORBIDDEN_URI_SCHEMES = new Set([
+  'javascript', 'vbscript', 'data', 'blob', 'about', 'chrome', 'edge',
+  'view-source', 'ftp', 'ftps', 'smb', 'ssh', 'git', 'ws', 'wss',
+  'tel', 'sms', 'callto', 'facetime', 'urn', 'cid', 'mid', 'filesystem',
+  'jar', 'magnet', 'intent',
+]);
 const PCT_RUN_RE = /(?:%[0-9A-Fa-f]{2})+/g;
 
 const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
@@ -49,14 +56,16 @@ export function safeDecodeSegment(seg) {
 }
 
 /**
- * 解析尾部 `#L行号` 或 `#L起-L止`（1 <= line <= 1_000_000，逆序自动交换）。
+ * 解析尾部 `#L行号`、`#L起-L止` 或省略 L 的区间 `#起-止`（1 <= line <= 1_000_000，逆序自动交换）。
  */
 export function parseLineFragment(fragment) {
   if (typeof fragment !== 'string' || !fragment) return null;
   const m = LINE_FRAGMENT_RE.exec(fragment);
   if (!m) return null;
-  const n1 = Number(m[1]);
-  const n2 = m[2] !== undefined ? Number(m[2]) : n1;
+  const n1 = m[1] !== undefined ? Number(m[1]) : Number(m[3]);
+  const n2 = m[1] !== undefined
+    ? (m[2] !== undefined ? Number(m[2]) : n1)
+    : Number(m[4]);
   if (
     !Number.isInteger(n1) || !Number.isInteger(n2)
     || n1 < 1 || n1 > MAX_CHAT_LINK_LINE_NUMBER
@@ -67,6 +76,72 @@ export function parseLineFragment(fragment) {
   return {
     startLine: Math.min(n1, n2),
     endLine: Math.max(n1, n2),
+  };
+}
+
+function isValidLineOrColNumber(rawNumStr) {
+  if (typeof rawNumStr !== 'string' || !/^\d+$/.test(rawNumStr)) return false;
+  if (rawNumStr.length > 7) return false;
+  const n = Number(rawNumStr);
+  return Number.isInteger(n) && n >= 1 && n <= MAX_CHAT_LINK_LINE_NUMBER;
+}
+
+/**
+ * r352 M11: 在逐段解码完成后剥离末段合法冒号行号/列号区间，供 Markdown 链接与行内代码共享。
+ * 支持：`:line`、`:line:col`、`:start-end`、`:start-Lend`、`:start:col-end`、`:start:col-end:col`。
+ * 守卫：
+ * - 仅作用于末 `/` 或 `\` 之后；
+ * - 排除无斜杠 Windows 盘符开头 `^[A-Za-z]:`（如 `C:120` 绝不误剥成单字母文件 `C`）；
+ * - 剥离后的基础文件名必须非空（拒绝 `:120`、`src/:120`）；
+ * - 全部捕获的行号与列号均需在 `1..MAX_CHAT_LINK_LINE_NUMBER` 内，越界或非法不剥离，交由 validateDecodedLocalPath 拦截。
+ */
+export function stripTrailingColonLineRange(decodedPath) {
+  if (typeof decodedPath !== 'string' || !decodedPath) {
+    return { path: decodedPath || '', startLine: null, endLine: null, matched: false };
+  }
+  const lastSlash = Math.max(decodedPath.lastIndexOf('/'), decodedPath.lastIndexOf('\\'));
+  const prefix = decodedPath.slice(0, lastSlash + 1);
+  const tail = decodedPath.slice(lastSlash + 1);
+
+  if (prefix === '' && /^[A-Za-z]:/.test(tail)) {
+    return { path: decodedPath, startLine: null, endLine: null, matched: false };
+  }
+
+  const m = COLON_LINE_RANGE_RE.exec(tail);
+  if (!m) {
+    return { path: decodedPath, startLine: null, endLine: null, matched: false };
+  }
+
+  const baseTail = tail.slice(0, m.index);
+  if (!baseTail) {
+    return { path: decodedPath, startLine: null, endLine: null, matched: false };
+  }
+
+  const line1Str = m[1];
+  const col1Str = m[2];
+  const line2Str = m[3] !== undefined ? m[3] : m[5];
+  const col2Str = m[4] !== undefined ? m[4] : m[6];
+
+  if (!isValidLineOrColNumber(line1Str)) {
+    return { path: decodedPath, startLine: null, endLine: null, matched: false };
+  }
+  if (col1Str !== undefined && !isValidLineOrColNumber(col1Str)) {
+    return { path: decodedPath, startLine: null, endLine: null, matched: false };
+  }
+  if (line2Str !== undefined && !isValidLineOrColNumber(line2Str)) {
+    return { path: decodedPath, startLine: null, endLine: null, matched: false };
+  }
+  if (col2Str !== undefined && !isValidLineOrColNumber(col2Str)) {
+    return { path: decodedPath, startLine: null, endLine: null, matched: false };
+  }
+
+  const n1 = Number(line1Str);
+  const n2 = line2Str !== undefined ? Number(line2Str) : n1;
+  return {
+    path: prefix + baseTail,
+    startLine: Math.min(n1, n2),
+    endLine: Math.max(n1, n2),
+    matched: true,
   };
 }
 
@@ -284,6 +359,19 @@ export function classifyMarkdownHref(rawHref) {
       finalPath = `${finalPath.slice(1)}/`;
     }
 
+    let startLine = tail.startLine;
+    let endLine = tail.endLine;
+    let hasLineFragment = tail.hasLineFragment;
+    if (!hasLineFragment) {
+      const stripped = stripTrailingColonLineRange(finalPath);
+      if (stripped.matched) {
+        finalPath = stripped.path;
+        startLine = stripped.startLine;
+        endLine = stripped.endLine;
+        hasLineFragment = true;
+      }
+    }
+
     const check = validateDecodedLocalPath(finalPath);
     if (!check.ok) {
       return { kind: 'blocked', reason: check.reason };
@@ -295,16 +383,27 @@ export function classifyMarkdownHref(rawHref) {
       filePath: finalPath,
       isAbsolute: true,
       isFileUri: true,
-      startLine: tail.startLine,
-      endLine: tail.endLine,
-      hasLineFragment: tail.hasLineFragment,
+      startLine,
+      endLine,
+      hasLineFragment,
       docFragment: tail.docFragment,
     };
   }
 
-  // 5. 拒绝其他带协议前缀（且非单字母 Windows 盘符 X:/ 或 X:\）
+  // 5. 拒绝其他带协议前缀（非单字母 Windows 盘符 X:/ 或 X:\，且排除本地相对文件名带冒号后缀如 README.md:120 / C:120 交由第 7 步统一安全裁决）
   if (SCHEME_PREFIX_RE.test(trimmed) && !WIN_DRIVE_ABS_RE.test(trimmed)) {
-    return { kind: 'blocked', reason: 'forbidden-protocol' };
+    const colonIdx = trimmed.indexOf(':');
+    const schemePart = trimmed.slice(0, colonIdx);
+    const schemeLower = schemePart.toLowerCase();
+    const isExplicitProtocol = trimmed.includes('://') || FORBIDDEN_URI_SCHEMES.has(schemeLower);
+    const looksLikeBareDriveOrFileColon = !isExplicitProtocol && (
+      schemePart.length === 1
+      || schemePart.includes('.')
+      || stripTrailingColonLineRange(splitTailFragmentAndQuery(trimmed).pathPart).matched
+    );
+    if (!looksLikeBareDriveOrFileColon) {
+      return { kind: 'blocked', reason: 'forbidden-protocol' };
+    }
   }
 
   // 6. 拒绝协议相对 // 或 UNC \\ 或单反斜杠根相对/设备前缀
@@ -324,21 +423,34 @@ export function classifyMarkdownHref(rawHref) {
   if (!decoded.ok) {
     return { kind: 'blocked', reason: decoded.reason };
   }
-  const check = validateDecodedLocalPath(decoded.path);
+  let finalPath = decoded.path;
+  let startLine = tail.startLine;
+  let endLine = tail.endLine;
+  let hasLineFragment = tail.hasLineFragment;
+  if (!hasLineFragment) {
+    const stripped = stripTrailingColonLineRange(finalPath);
+    if (stripped.matched) {
+      finalPath = stripped.path;
+      startLine = stripped.startLine;
+      endLine = stripped.endLine;
+      hasLineFragment = true;
+    }
+  }
+  const check = validateDecodedLocalPath(finalPath);
   if (!check.ok) {
     return { kind: 'blocked', reason: check.reason };
   }
 
-  const isAbsolute = decoded.path.startsWith('/') || /^[A-Za-z]:\//.test(decoded.path);
+  const isAbsolute = finalPath.startsWith('/') || /^[A-Za-z]:\//.test(finalPath);
   return {
     kind: 'local-file',
     rawHref: trimmed,
-    filePath: decoded.path,
+    filePath: finalPath,
     isAbsolute,
     isFileUri: false,
-    startLine: tail.startLine,
-    endLine: tail.endLine,
-    hasLineFragment: tail.hasLineFragment,
+    startLine,
+    endLine,
+    hasLineFragment,
     docFragment: tail.docFragment,
   };
 }

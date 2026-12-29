@@ -2928,6 +2928,23 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 .cgui-local-file-link:hover .cgui-file-link-svg {
   opacity: 1;
 }
+/* r352 M11: 消息正文行内代码真实文件链接（等宽字体、强调色 + 柔和下划线，清晰区别于普通不可点行内代码） */
+.cgui-local-file-link.cgui-code-file-link {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.88em;
+  padding: 0.08em 0.34em;
+  margin: 0 0.04em;
+  border-radius: 5px;
+  background: var(--color-accent-subtle);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--color-accent) 42%, transparent);
+  text-underline-offset: 2px;
+}
+.cgui-local-file-link.cgui-code-file-link:hover,
+.cgui-local-file-link.cgui-code-file-link:focus-visible {
+  background: color-mix(in srgb, var(--color-accent) 16%, transparent);
+  text-decoration-color: var(--color-accent);
+}
 /* r158 引用块:不斜体,左竖线 + 淡底;文字 ink-soft(ink-muted 在 nord 上对比度不够) */
 .md-quote {
   margin: 12px 0; padding: 7px 15px;

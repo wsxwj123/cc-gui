@@ -924,29 +924,38 @@ export async function safePath(p) {
  * 有 git 时用 `git ls-files`(快且天然尊重 .gitignore);否则递归 readdir(限深/限量,
  * 应用 SKIP_DIRS)。全量清单按 cwd 缓存 15s,免得每敲一个字符扫一遍盘。
  */
-const _fileSearchCache = new Map(); // cacheKey -> { at, list }
+const _fileSearchCache = new Map(); // cacheKey -> { at, list, internalTruncated }
 async function listProjectFiles(cwd, { isLocal = true } = {}) {
   const cacheKey = `${isLocal ? 'L' : 'R'}:${cwd}`;
   const c = _fileSearchCache.get(cacheKey);
-  if (c && Date.now() - c.at < 15_000) return c.list;
+  if (c && Date.now() - c.at < 15_000) {
+    return { files: c.list, truncated: Boolean(c.internalTruncated) };
+  }
   const homeRealState = await ensureFilesHomeRealCached();
   const homeReal = homeRealState.real || null;
   let list = null;
+  let internalTruncated = false;
   // r249a:未信任的工作区不跑 git ls-files(会执行仓库配置里的 fsmonitor),直接走目录遍历。
   if (await isWorkspaceTrusted(cwd)) {
     try {
       const { stdout } = await gitIn(cwd, ['ls-files', '--cached', '--others', '--exclude-standard'], { timeout: 8000, maxBuffer: 16 * 1024 * 1024 });
       list = String(stdout).split('\n').map((s) => s.trim()).filter(Boolean);
-    } catch { /* 非 git 项目走递归 */ }
+    } catch { /* 非 git 项目或超大仓触发 maxBuffer 走递归 */ }
   }
   if (!list) {
     list = [];
     const walk = async (dir, rel, depth) => {
-      if (depth > 6 || list.length >= 5000) return;
+      if (depth > 6 || list.length >= 5000) {
+        internalTruncated = true;
+        return;
+      }
       let entries;
       try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
       for (const e of entries) {
-        if (list.length >= 5000) return;
+        if (list.length >= 5000) {
+          internalTruncated = true;
+          return;
+        }
         if (SKIP_EXACT.has(e.name)) continue;
         const full = join(dir, e.name);
         if (!isLocal) {
@@ -955,8 +964,15 @@ async function listProjectFiles(cwd, { isLocal = true } = {}) {
         }
         if (e.isDirectory() && (SKIP_DIRS.has(e.name) || e.name.startsWith('.'))) continue;
         const r = rel ? `${rel}/${e.name}` : e.name;
-        if (e.isDirectory()) await walk(full, r, depth + 1);
-        else list.push(r);
+        if (e.isDirectory()) {
+          if (depth + 1 > 6) {
+            internalTruncated = true;
+            continue;
+          }
+          await walk(full, r, depth + 1);
+        } else {
+          list.push(r);
+        }
       }
     };
     await walk(cwd, '', 0);
@@ -986,8 +1002,8 @@ async function listProjectFiles(cwd, { isLocal = true } = {}) {
     }
     filtered.push(relPath);
   }
-  _fileSearchCache.set(cacheKey, { at: Date.now(), list: filtered });
-  return filtered;
+  _fileSearchCache.set(cacheKey, { at: Date.now(), list: filtered, internalTruncated });
+  return { files: filtered, truncated: internalTruncated };
 }
 router.get('/files/search', async (req, res) => {
   try {
@@ -1007,9 +1023,19 @@ router.get('/files/search', async (req, res) => {
       return res.status(403).json({ error: '访问拒绝：受管浏览器隔离目录禁止经通用文件接口读写' });
     }
     const q = String(req.query.q || '').toLowerCase();
-    const all = await listProjectFiles(cwd, { isLocal });
-    const hits = (q ? all.filter((p) => p.toLowerCase().includes(q)) : all).slice(0, 50);
-    res.json({ files: hits });
+    const { files: all, truncated: internalTruncated } = await listProjectFiles(cwd, { isLocal });
+    const matched = q ? all.filter((p) => p.toLowerCase().includes(q)) : all;
+    const rawLimit = req.query.limit;
+    const hasValidLimit = typeof rawLimit === 'string' && /^[1-9]\d*$/.test(rawLimit);
+    if (!hasValidLimit) {
+      return res.json({ files: matched.slice(0, 50) });
+    }
+    const cap = Math.min(10000, Number(rawLimit));
+    const hits = matched.slice(0, cap);
+    res.json({
+      files: hits,
+      truncated: Boolean(internalTruncated || matched.length > cap),
+    });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
   }

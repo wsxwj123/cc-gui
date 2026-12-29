@@ -349,6 +349,7 @@ import {
   getWorktreeNamePrefix,
   buildAutoWorktreeName,
 } from './utils/worktreePrefs.js';
+import { refreshWorkspaceFileIndex, setActiveWorkspaceRoots } from './utils/chatFileRefs.js';
 import { escRoute, idleEscAction, escYieldCardId, isEditableTarget } from './utils/escAction.js';
 import { isImeKeydown, isImeReactKeydown } from './utils/imeGuard.js';
 import { waitingSessionKeys, countAttention, applyAttentionBadge } from './utils/attention.js';
@@ -5914,6 +5915,15 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     () => ({ workspaceRoot: sessionWorkspaceRoot, baseDir: '' }),
     [sessionWorkspaceRoot],
   );
+  // r352 M11: 保护 1–6 分屏当前活跃工作区不被 LRU 驱逐并预热本窗格文件索引
+  useEffect(() => {
+    const roots = (paneSessions || []).map((s) => s?.projectPath).filter(Boolean);
+    if (sessionWorkspaceRoot) roots.push(sessionWorkspaceRoot);
+    setActiveWorkspaceRoots(roots);
+    if (sessionWorkspaceRoot) {
+      void refreshWorkspaceFileIndex(sessionWorkspaceRoot);
+    }
+  }, [paneSessions, sessionWorkspaceRoot]);
   const [branchSummary, setBranchSummary] = useState(null);
   const paneRemoteAccessProfile = useStore((s) => s.remoteAccessProfile);
   const isPaneRestricted = window.__cguiRemoteAuth?.isLocal === false
