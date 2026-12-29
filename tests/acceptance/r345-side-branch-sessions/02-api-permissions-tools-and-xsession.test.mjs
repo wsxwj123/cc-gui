@@ -8,7 +8,6 @@ import {
   startIsolatedServer,
   uniq,
   waitFor,
-  sleep,
   assertPublicBranchMeta,
 } from './helpers/harness.mjs';
 
@@ -378,12 +377,23 @@ test('T24 [B24] 权限类别隔离与零工具降级、闭合标签注入中和�
   const pChain = srv.seedSession(ws, { title: 'B24连锁主会话' });
   assert.equal((await srv.api('PUT', '/api/prefs/session-sync', { kind: 'permissionMode', sessionId: pChain.sid, value: 'bypassPermissions' })).status, 200);
   await srv.sendAndWaitDone({ sessionId: pChain.sid, cwd: ws.cwd, prompt: 'B24连锁主会话建档', permissionMode: 'bypassPermissions' });
-  assert.equal((await srv.api('PUT', `/api/xsession/sessions/${pChain.sid}/inbound`, { mode: 'auto' })).status, 200);
 
-  const bChain = (await srv.api('POST', '/api/side-branches', { parentSessionId: pChain.sid, projectHash: ws.hash, notifyParent: true })).json.sessionId;
+  // 建档阶段先关闭 notifyParent，避免建档回合的延迟自动汇报串入后续 5 跳互发链
+  const bChainRes = await srv.api('POST', '/api/side-branches', { parentSessionId: pChain.sid, projectHash: ws.hash, notifyParent: false });
+  assert.equal(bChainRes.status, 200, `创建连锁支线应返 200: ${bChainRes.text}`);
+  const bChain = bChainRes.json.sessionId;
   await srv.sendAndWaitDone({ sessionId: bChain, cwd: ws.cwd, prompt: 'B24连锁支线建档', permissionMode: 'bypassPermissions' });
+  assert.equal((await xsMessages(pChain.sid)).length, 0, '前置隔离：建档完成后主会话收件箱须为空');
+  assert.equal((await xsMessages(bChain)).length, 0, '前置隔离：建档完成后支线收件箱须为空');
+
+  // 建档全部落稳后再开启支线自动通知并配置双方自动消费
+  const enableChainNotify = await srv.api('PATCH', `/api/side-branches/${bChain}`, { notifyParent: true });
+  assert.equal(enableChainNotify.status, 200, `开启连锁支线自动通知应返 200: ${enableChainNotify.text}`);
+  assert.equal(enableChainNotify.json?.branch?.notifyParent, true);
+  assert.equal((await srv.api('PUT', `/api/xsession/sessions/${pChain.sid}/inbound`, { mode: 'auto' })).status, 200);
   assert.equal((await srv.api('PUT', `/api/xsession/sessions/${bChain}/inbound`, { mode: 'auto' })).status, 200);
-  // 配置 2 轮互发（hop1 -> hop2 -> hop3 -> hop4），由第 4 跳后支线回合结束自动汇报触发第 5 跳 -> chain-limit
+
+  // 配置 2 轮互发（hop1 -> hop2 -> hop3 -> hop4），随后触发第 5 跳 -> chain-limit
   srv.setSessionRule(pChain.sid, [
     { steps: [{ mcpXsessionSend: { to: [bChain], message: `HOP1_${run}` } }, { say: 'P_1' }] },
     { steps: [{ mcpXsessionSend: { to: [bChain], message: `HOP3_${run}` } }, { say: 'P_3' }] },
@@ -398,8 +408,11 @@ test('T24 [B24] 权限类别隔离与零工具降级、闭合标签注入中和�
   const chainHeld = await waitFor(async () => {
     const all = [...(await xsMessages(pChain.sid)), ...(await xsMessages(bChain))];
     return all.find((m) => m.heldReason === 'chain-limit' && m.status === 'pending') || null;
-  }, 25_000);
+  }, 30_000);
   assert.ok(chainHeld, '连锁深度超过 4 跳时须强制降级为待处理卡片（chain-limit）');
+  assert.equal(chainHeld.status, 'pending', '超链限消息状态须为 pending');
+  assert.equal(chainHeld.heldReason, 'chain-limit', '超链限消息拦截原因须为 chain-limit');
+  assert.equal(chainHeld.hop, 5, `第 5 跳触发 chain-limit 时 hop 须精确为 5，实际 ${chainHeld.hop}`);
 
   // ④ 单支线 10s 冷却 & 按目标主会话维度 60s 最多 10 条扇入频控
   const pFan = srv.seedSession(ws, { title: 'B24扇入频控主会话' });
@@ -428,10 +441,16 @@ test('T24 [B24] 权限类别隔离与零工具降级、闭合标签注入中和�
   for (let i = 0; i < extraBranches.length; i += 1) {
     await srv.sendAndWaitDone({ sessionId: extraBranches[i], cwd: ws.cwd, prompt: `扇入汇报-${i + 1}`, permissionMode: 'default' });
   }
-  await sleep(500);
+  const settledBranches = await waitFor(async () => {
+    const r = await srv.api('GET', '/api/side-branches');
+    if (r.status !== 200) return null;
+    const map = r.json?.branches || {};
+    return extraBranches.every((id) => map[id]?.lastNotifyStatus != null) ? map : null;
+  }, 12_000);
+  assert.ok(settledBranches, '10 条扇入支线的异步自动通知须在 12 秒内全部完成结算');
   const fanMsgs = await xsMessages(pFan.sid);
   assert.equal(fanMsgs.length, 10, `60 秒窗口内同一主会话扇入自动汇报最多 10 条，实际 ${fanMsgs.length}`);
-  const lastMeta = await getBranchMeta(extraBranches[9]);
+  const lastMeta = settledBranches[extraBranches[9]];
   assert.equal(lastMeta?.lastNotifyStatus?.state, 'skipped', '第 11 条扇入须被频控跳过');
   assert.equal(lastMeta?.lastNotifyStatus?.reason, 'COOLDOWN', '扇入超限须记 COOLDOWN');
 });

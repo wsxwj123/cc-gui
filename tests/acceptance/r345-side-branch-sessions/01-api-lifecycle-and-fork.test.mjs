@@ -21,27 +21,64 @@ function countJsonlFiles(dir) {
   return fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).length;
 }
 
-/** 校验消息数组中不存在悬空未闭合的 tool_use。 */
+/** 校验消息数组中不存在悬空未闭合的 tool_use（同时覆盖原始 content 块与解析视图 toolCalls）。 */
 function assertZeroDanglingToolUse(messages, label) {
   const pending = new Set();
+  const danglingToolCalls = [];
   for (const msg of messages) {
     const content = msg?.message?.content ?? msg?.content;
-    if (!Array.isArray(content)) continue;
-    for (const blk of content) {
-      if (blk?.type === 'tool_use' && blk.id) pending.add(blk.id);
-      if (blk?.type === 'tool_result' && blk.tool_use_id) pending.delete(blk.tool_use_id);
+    if (Array.isArray(content)) {
+      for (const blk of content) {
+        if (blk?.type === 'tool_use' && blk.id) pending.add(blk.id);
+        if (blk?.type === 'tool_result' && blk.tool_use_id) pending.delete(blk.tool_use_id);
+      }
+    }
+    if (Array.isArray(msg?.toolCalls)) {
+      for (const tc of msg.toolCalls) {
+        if (!tc || tc.result === undefined || tc.result === null) {
+          danglingToolCalls.push(tc?.id || tc?.name || '<missing-tool-call>');
+        }
+      }
     }
   }
   assert.deepEqual([...pending], [], `${label}: 严禁残留悬空未闭合 tool_use`);
+  assert.deepEqual(danglingToolCalls, [], `${label}: 严禁 toolCalls 中残留缺失 result 的未闭合工具调用`);
+}
+
+function extractTextPiece(node) {
+  if (!node) return '';
+  if (typeof node === 'string') return node;
+  if (Array.isArray(node)) return node.map(extractTextPiece).filter(Boolean).join(' ');
+  if (typeof node === 'object') {
+    const segs = [];
+    if (typeof node.text === 'string') segs.push(node.text);
+    else if (Array.isArray(node.text)) segs.push(extractTextPiece(node.text));
+    if (typeof node.content === 'string') segs.push(node.content);
+    else if (Array.isArray(node.content)) segs.push(extractTextPiece(node.content));
+    return segs.filter(Boolean).join(' ');
+  }
+  return '';
 }
 
 function flattenText(messages) {
   return messages.map((m) => {
+    const parts = [];
+    if (typeof m?.text === 'string') {
+      parts.push(m.text);
+    } else if (Array.isArray(m?.text)) {
+      parts.push(extractTextPiece(m.text));
+    }
+    if (Array.isArray(m?.blocks)) {
+      parts.push(extractTextPiece(m.blocks));
+    }
     const c = m?.message?.content ?? m?.content;
-    if (typeof c === 'string') return c;
-    if (Array.isArray(c)) return c.map((b) => b?.text || b?.content || '').join(' ');
-    return '';
-  }).join('\n');
+    if (typeof c === 'string') {
+      parts.push(c);
+    } else if (Array.isArray(c)) {
+      parts.push(extractTextPiece(c));
+    }
+    return parts.filter(Boolean).join(' ');
+  }).filter(Boolean).join('\n');
 }
 
 test('T01 [B01] 基础创建与上下文及配置继承，主会话历史文件校验和在派生及支线多轮对话后 100% 不变', async () => {
