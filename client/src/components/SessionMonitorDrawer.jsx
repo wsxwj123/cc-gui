@@ -155,7 +155,7 @@ function BgCommandRow({ task, now, narrow = false }) {
     >
       <div className="flex items-center justify-between gap-2 min-w-0">
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5 text-[var(--fs-meta)] font-mono min-w-0">
+          <div className="flex items-center gap-1.5 text-[length:var(--fs-meta)] font-mono min-w-0">
             <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} />
             <span data-testid="monitor-bgtask-status" className={`shrink-0 font-medium ${statusToneCls}`}>{statusText}</span>
             <span className="truncate text-ink-soft min-w-0 flex-1" title={task.command || task.description}>
@@ -163,14 +163,14 @@ function BgCommandRow({ task, now, narrow = false }) {
             </span>
             <span data-testid="monitor-bgtask-elapsed" className="text-ink-faint shrink-0 tabular-nums">{formatElapsed(elapsed)}</span>
           </div>
-          {stopNote && <div data-testid="monitor-bgtask-note" className="text-[var(--fs-meta)] text-amber-700 mt-0.5 font-body">{stopNote}</div>}
+          {stopNote && <div data-testid="monitor-bgtask-note" className="text-[length:var(--fs-meta)] text-amber-700 mt-0.5 font-body">{stopNote}</div>}
         </div>
         <div className="flex items-center gap-1 shrink-0">
           {task.outputPath && (
             <button
               type="button"
               onClick={() => setLogOpen((v) => !v)}
-              className="h-6 px-2 rounded border border-canvas-deep text-[var(--fs-meta)] font-body text-ink-muted hover:text-ink hover:bg-canvas transition-colors flex items-center gap-1"
+              className="h-6 px-2 rounded border border-canvas-deep text-[length:var(--fs-meta)] font-body text-ink-muted hover:text-ink hover:bg-canvas transition-colors flex items-center gap-1"
               title="展开/收起命令输出日志"
             >
               <Terminal size={14} className="shrink-0" />
@@ -183,7 +183,7 @@ function BgCommandRow({ task, now, narrow = false }) {
               data-testid="monitor-bgtask-kill-btn"
               onClick={handleKill}
               disabled={stopping}
-              className="h-6 px-2 rounded border border-red-300 bg-canvas text-[var(--fs-meta)] font-body text-red-600 hover:bg-red-500/15 disabled:opacity-40 transition-colors flex items-center gap-1"
+              className="h-6 px-2 rounded border border-red-300 bg-canvas text-[length:var(--fs-meta)] font-body text-red-600 hover:bg-red-500/15 disabled:opacity-40 transition-colors flex items-center gap-1"
               title="终止此后台命令进程"
             >
               {stopping ? <Loader2 size={14} className="animate-spin" /> : <Square size={14} />}
@@ -195,7 +195,7 @@ function BgCommandRow({ task, now, narrow = false }) {
       {logOpen && (
         <pre
           ref={preRef}
-          className="max-h-36 overflow-auto rounded border border-canvas-deep bg-canvas px-2 py-1.5 text-[var(--fs-meta)] font-mono text-ink-soft whitespace-pre-wrap break-all leading-relaxed"
+          className="max-h-36 overflow-auto rounded border border-canvas-deep bg-canvas px-2 py-1.5 text-[length:var(--fs-meta)] font-mono text-ink-soft whitespace-pre-wrap break-all leading-relaxed"
         >
           {logText || '（暂无输出或等待写入…）'}
         </pre>
@@ -230,6 +230,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
   const backgroundSessions = useStore((s) => s.backgroundSessions);
   const [now, setNow] = useState(() => Date.now());
   const [stoppingAgentId, setStoppingAgentId] = useState(null);
+  const [branchDeleteError, setBranchDeleteError] = useState('');
   const drawerRef = useRef(null);
   const basePanelId = useId();
   const subagentsPanelId = `${basePanelId}-subagents`;
@@ -385,6 +386,10 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
     return () => clearInterval(id);
   }, [open, anyRunning]);
 
+  useEffect(() => {
+    setBranchDeleteError('');
+  }, [sessionId]);
+
   if (!open) return null;
 
   const handleStopAgent = async (agent) => {
@@ -513,7 +518,31 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
       return;
     }
     const title = resolveBranchTitle(branch);
-    const running = isBranchRunning(sid);
+    let running = isBranchRunning(sid);
+    // 多标签页或外部触发的运行中支线可能尚未进入本地轮询缓存，删除确认前按活跃进程表实时复核一次
+    if (!running) {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 1500);
+      try {
+        const r = await fetch('/api/agents/active', { cache: 'no-store', signal: ac.signal });
+        if (r.ok) {
+          const d = await r.json().catch(() => null);
+          const low = String(sid).toLowerCase();
+          const agents = Array.isArray(d?.agents) ? d.agents : [];
+          running = agents.some((a) => (
+            a
+            && a.kind === 'chat-process'
+            && typeof a.sessionId === 'string'
+            && a.sessionId.toLowerCase() === low
+            && a.stoppable === true
+          ));
+        }
+      } catch {
+        // 查询失败保持本地判定，不阻塞删除确认
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     const msg = [
       `确认永久删除支线会话「${title}」？`,
       '删除后不可恢复。',
@@ -526,6 +555,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
     });
     if (!confirmed) return;
 
+    setBranchDeleteError('');
     setDeletingBranchIds((prev) => {
       const next = new Set(prev);
       next.add(sid);
@@ -543,7 +573,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
         },
       );
       if (!res.ok) {
-        confirmDialog(`删除支线会话失败：${res.error || '未知错误'}`, { confirmText: '知道了' });
+        setBranchDeleteError(`删除支线会话失败：${res.error || '未知错误'}`);
       }
     } finally {
       setDeletingBranchIds((prev) => {
@@ -564,7 +594,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
       className="flex flex-col max-h-[calc(var(--app-h,100%)*0.45)] min-h-0 rounded-xl border border-canvas-deep bg-[var(--cgui-surface-opaque)] shadow-popover overflow-hidden overflow-x-hidden animate-fade-in"
     >
       <div className="shrink-0 px-3 py-1.5 border-b border-canvas-deep bg-canvas-warm flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 min-w-0 text-[var(--fs-ui)] font-medium text-ink font-body">
+        <div className="flex items-center gap-1.5 min-w-0 text-[length:var(--fs-ui)] font-medium text-ink font-body">
           <Activity size={14} className="text-[var(--cgui-brand)] shrink-0" />
           <span className="truncate">当前会话监控</span>
         </div>
@@ -591,7 +621,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
             aria-expanded={groupState.subagents.open}
             aria-controls={subagentsPanelId}
             onClick={() => toggleGroup('subagents')}
-            className="w-full px-3 py-2 bg-canvas-warm hover:bg-canvas-deep/50 flex items-center gap-2 text-left text-[var(--fs-ui)] font-body transition-colors"
+            className="w-full px-3 py-2 bg-canvas-warm hover:bg-canvas-deep/50 flex items-center gap-2 text-left text-[length:var(--fs-ui)] font-body transition-colors"
           >
             <ChevronRight
               size={14}
@@ -600,7 +630,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
             <span className="font-semibold text-ink">子智能体</span>
             <span
               data-testid="session-monitor-subagents-count"
-              className="ml-auto px-1.5 py-px rounded-full bg-canvas-deep text-ink-soft text-[var(--fs-meta)] font-mono tabular-nums"
+              className="ml-auto px-1.5 py-px rounded-full bg-canvas-deep text-ink-soft text-[length:var(--fs-meta)] font-mono tabular-nums"
             >
               {sessionAgents.length}
             </span>
@@ -612,7 +642,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
               className="p-2.5 space-y-1.5 border-t border-canvas-deep bg-[var(--cgui-surface-opaque)]"
             >
               {sessionAgents.length === 0 ? (
-                <div className="py-1.5 text-center text-[var(--fs-meta)] text-ink-faint font-body">
+                <div className="py-1.5 text-center text-[length:var(--fs-meta)] text-ink-faint font-body">
                   当前会话暂无子智能体
                 </div>
               ) : sessionAgents.map((agent) => {
@@ -628,7 +658,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                     className="rounded-md border border-canvas-deep bg-canvas-warm px-2.5 py-1.5 flex items-center justify-between gap-2 min-w-0"
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 flex-wrap text-[var(--fs-meta)] font-mono">
+                      <div className="flex items-center gap-1.5 flex-wrap text-[length:var(--fs-meta)] font-mono">
                         <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${st.dot}`} />
                         <span className={`font-medium ${st.tone}`}>{st.text}</span>
                         <span className="font-body font-medium text-ink truncate max-w-[180px]" title={displayName}>{displayName}</span>
@@ -639,7 +669,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                           </span>
                         )}
                       </div>
-                      <div className="text-[var(--fs-meta)] text-ink-muted truncate mt-0.5 font-body" title={summary}>
+                      <div className="text-[length:var(--fs-meta)] text-ink-muted truncate mt-0.5 font-body" title={summary}>
                         {summary}
                       </div>
                     </div>
@@ -647,7 +677,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                       <button
                         type="button"
                         onClick={() => handleOpenAgentDetail(agent)}
-                        className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-[var(--fs-meta)] font-body text-ink-muted hover:text-ink transition-colors"
+                        className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] font-body text-ink-muted hover:text-ink transition-colors"
                         title="展开子代理会话视图"
                       >
                         详情
@@ -656,7 +686,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                         type="button"
                         data-testid="monitor-subagent-open-split"
                         onClick={() => handleOpenAgentSplit(agent)}
-                        className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-[var(--fs-meta)] font-body text-ink-muted hover:text-accent transition-colors inline-flex items-center gap-1"
+                        className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] font-body text-ink-muted hover:text-accent transition-colors inline-flex items-center gap-1"
                         title="在独立分屏窗格打开子智能体"
                       >
                         <Columns2 size={14} />
@@ -667,7 +697,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                           type="button"
                           onClick={() => handleStopAgent(agent)}
                           disabled={stoppingAgentId === agent.id}
-                          className="h-6 px-2 rounded border border-red-300 bg-canvas text-[var(--fs-meta)] font-body text-red-600 hover:bg-red-500/15 disabled:opacity-40 transition-colors"
+                          className="h-6 px-2 rounded border border-red-300 bg-canvas text-[length:var(--fs-meta)] font-body text-red-600 hover:bg-red-500/15 disabled:opacity-40 transition-colors"
                           title="中断该子代理"
                         >
                           {stoppingAgentId === agent.id ? '…' : '停止'}
@@ -689,7 +719,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
             aria-expanded={groupState.bgtasks.open}
             aria-controls={bgtasksPanelId}
             onClick={() => toggleGroup('bgtasks')}
-            className="w-full px-3 py-2 bg-canvas-warm hover:bg-canvas-deep/50 flex items-center gap-2 text-left text-[var(--fs-ui)] font-body transition-colors"
+            className="w-full px-3 py-2 bg-canvas-warm hover:bg-canvas-deep/50 flex items-center gap-2 text-left text-[length:var(--fs-ui)] font-body transition-colors"
           >
             <ChevronRight
               size={14}
@@ -698,7 +728,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
             <span className="font-semibold text-ink">后台任务</span>
             <span
               data-testid="session-monitor-bgtasks-count"
-              className="ml-auto px-1.5 py-px rounded-full bg-canvas-deep text-ink-soft text-[var(--fs-meta)] font-mono tabular-nums"
+              className="ml-auto px-1.5 py-px rounded-full bg-canvas-deep text-ink-soft text-[length:var(--fs-meta)] font-mono tabular-nums"
             >
               {sessionBgTasks.length}
             </span>
@@ -710,7 +740,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
               className="p-2.5 space-y-1.5 border-t border-canvas-deep bg-[var(--cgui-surface-opaque)]"
             >
               {sessionBgTasks.length === 0 ? (
-                <div className="py-1.5 text-center text-[var(--fs-meta)] text-ink-faint font-body">
+                <div className="py-1.5 text-center text-[length:var(--fs-meta)] text-ink-faint font-body">
                   当前会话暂无后台任务
                 </div>
               ) : sessionBgTasks.map((task) => (
@@ -728,7 +758,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
             aria-expanded={Boolean(groupState.sideBranches?.open)}
             aria-controls={sideBranchesPanelId}
             onClick={() => toggleGroup('sideBranches')}
-            className="w-full px-3 py-2 bg-canvas-warm hover:bg-canvas-deep/50 flex items-center gap-2 text-left text-[var(--fs-ui)] font-body transition-colors"
+            className="w-full px-3 py-2 bg-canvas-warm hover:bg-canvas-deep/50 flex items-center gap-2 text-left text-[length:var(--fs-ui)] font-body transition-colors"
           >
             <ChevronRight
               size={14}
@@ -737,7 +767,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
             <span className="font-semibold text-ink">支线会话</span>
             <span
               data-testid="session-monitor-side-branches-count"
-              className="ml-auto px-1.5 py-px rounded-full bg-canvas-deep text-ink-soft text-[var(--fs-meta)] font-mono tabular-nums"
+              className="ml-auto px-1.5 py-px rounded-full bg-canvas-deep text-ink-soft text-[length:var(--fs-meta)] font-mono tabular-nums"
             >
               {sessionSideBranches.length}
             </span>
@@ -748,8 +778,26 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
               data-testid="session-monitor-side-branches-list"
               className="p-2.5 space-y-1.5 border-t border-canvas-deep bg-[var(--cgui-surface-opaque)]"
             >
+              {branchDeleteError && (
+                <div
+                  role="alert"
+                  data-testid="monitor-side-branch-error"
+                  className="rounded-md border cg-tone-err px-2.5 py-1.5 text-[length:var(--fs-meta)] font-body flex items-center justify-between gap-2 min-w-0"
+                >
+                  <span className="min-w-0 flex-1 break-words">{branchDeleteError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setBranchDeleteError('')}
+                    className="shrink-0 p-0.5 rounded hover:bg-canvas-deep/40 text-current"
+                    aria-label="关闭错误提示"
+                    title="关闭错误提示"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              )}
               {sessionSideBranches.length === 0 ? (
-                <div className="py-1.5 text-center text-[var(--fs-meta)] text-ink-faint font-body">
+                <div className="py-1.5 text-center text-[length:var(--fs-meta)] text-ink-faint font-body">
                   当前会话暂无支线会话
                 </div>
               ) : sessionSideBranches.map((branch) => {
@@ -773,17 +821,17 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                     }`}
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 text-[var(--fs-meta)] font-body min-w-0">
+                      <div className="flex items-center gap-1.5 text-[length:var(--fs-meta)] font-body min-w-0">
                         <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${stMeta.dot}`} />
-                        <span className={`shrink-0 text-[var(--fs-meta)] font-medium ${stMeta.tone}`}>{stMeta.text}</span>
+                        <span className={`shrink-0 text-[length:var(--fs-meta)] font-medium ${stMeta.tone}`}>{stMeta.text}</span>
                         <span className="truncate font-medium text-ink min-w-0" title={title}>{title}</span>
                         {isCurrent && (
-                          <span className="shrink-0 px-1.5 py-px rounded bg-accent text-white text-[var(--fs-meta)] font-medium">
+                          <span className="shrink-0 px-1.5 py-px rounded bg-accent text-white text-[length:var(--fs-meta)] font-medium">
                             当前
                           </span>
                         )}
                         {branch.noTools && (
-                          <span className="shrink-0 px-1 py-px rounded bg-canvas-deep text-ink-faint text-[var(--fs-meta)]">
+                          <span className="shrink-0 px-1 py-px rounded bg-canvas-deep text-ink-faint text-[length:var(--fs-meta)]">
                             零工具
                           </span>
                         )}
@@ -794,7 +842,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                         type="button"
                         data-testid="monitor-side-branch-open"
                         onClick={() => handleOpenBranchHere(branch)}
-                        className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-[var(--fs-meta)] font-body text-ink-muted hover:text-ink transition-colors"
+                        className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] font-body text-ink-muted hover:text-ink transition-colors"
                         title="在当前窗格切换至该支线"
                       >
                         打开
@@ -803,7 +851,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                         type="button"
                         data-testid="monitor-side-branch-open-split"
                         onClick={() => handleOpenBranchSplit(branch)}
-                        className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-[var(--fs-meta)] font-body text-ink-muted hover:text-accent transition-colors inline-flex items-center gap-1"
+                        className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] font-body text-ink-muted hover:text-accent transition-colors inline-flex items-center gap-1"
                         title="在独立分屏窗格打开该支线"
                       >
                         <Columns2 size={14} />
@@ -815,7 +863,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                           data-testid="monitor-side-branch-delete"
                           disabled={deletingBranchIds.has(branch.sessionId)}
                           onClick={() => { void handleDeleteBranch(branch); }}
-                          className="h-6 px-1.5 rounded border border-canvas-deep bg-canvas text-[var(--fs-meta)] font-body text-ink-muted hover:text-[var(--cg-err-ink)] hover:border-[var(--cg-err-border)] disabled:opacity-45 transition-colors inline-flex items-center justify-center"
+                          className="h-6 px-1.5 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] font-body text-ink-muted hover:text-[var(--cg-err-ink)] hover:border-[var(--cg-err-border)] disabled:opacity-45 transition-colors inline-flex items-center justify-center"
                           title="永久删除该支线会话"
                           aria-label={`删除支线 ${title}`}
                         >
@@ -834,7 +882,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                   data-testid="monitor-new-side-branch"
                   disabled={!sessionId || isCreatingBranch}
                   onClick={handleCreateNewBranch}
-                  className="h-6 px-2.5 rounded border border-accent bg-canvas text-accent hover:bg-canvas-warm disabled:opacity-45 text-[var(--fs-meta)] font-body transition-colors inline-flex items-center gap-1"
+                  className="h-6 px-2.5 rounded border border-accent bg-canvas text-accent hover:bg-canvas-warm disabled:opacity-45 text-[length:var(--fs-meta)] font-body transition-colors inline-flex items-center gap-1"
                 >
                   {isCreatingBranch ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />}
                   <span>新建支线</span>
@@ -847,7 +895,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
         {bothEmpty && (
           <div
             data-testid="session-monitor-empty-hint"
-            className="py-2 text-center text-[var(--fs-meta)] text-ink-faint font-body bg-[var(--cgui-surface-opaque)]"
+            className="py-2 text-center text-[length:var(--fs-meta)] text-ink-faint font-body bg-[var(--cgui-surface-opaque)]"
           >
             当前会话暂无子智能体、后台任务或支线会话
           </div>

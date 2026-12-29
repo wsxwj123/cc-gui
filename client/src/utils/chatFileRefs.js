@@ -379,6 +379,8 @@ export function refreshWorkspaceFileIndex(workspaceRoot, { force = false, fetchF
   const normRoot = normalizeWorkspaceRootForPrefix(workspaceRoot);
   const key = workspaceRootKey(normRoot);
   if (!key) return Promise.resolve(null);
+  // 公网受限模式下 $HOME 下路径脱敏为 ~/...，非绝对路径直接静默降级不发请求避免 400
+  if (!/^(?:\/|[A-Za-z]:[\\/])/.test(normRoot)) return Promise.resolve(null);
   installWsFileChangeListener();
 
   const existing = indexLru.get(key);

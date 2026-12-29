@@ -177,7 +177,7 @@ function ProjectRowMenu({
       >
         <MoreHorizontal size={13} className="text-ink-muted" />
       </button>
-      <AnchoredPopover anchorRef={btnRef} open={open} onRequestClose={() => setOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} className="w-52 py-1">
+      <AnchoredPopover anchorRef={btnRef} open={open} onRequestClose={() => setOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} role="menu" data-testid="project-menu-popover" className="w-52 py-1">
         {!project.virtual && (
           <button role="menuitem" onClick={run(onReveal)} className={item}>
             <FolderOpen size={12} className="text-ink-faint" />在文件夹中显示
@@ -297,6 +297,8 @@ function SidebarViewMenu() {
         align="right"
         gap={4}
         clampSelector=".sidebar-flank"
+        role="menu"
+        data-testid="sidebar-view-menu-popover"
         className="w-56 py-1 max-h-[calc(var(--app-h,100dvh)-6rem)] overflow-y-auto"
       >
         <div className={head}>分组方式</div>
@@ -2641,7 +2643,7 @@ export function UnifiedSidebar() {
                           onClick={() => togglePinnedProject(hash)}
                           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); togglePinnedProject(hash); } }}
                           title={`${formatPath(project.path)}${project.virtual ? '（未落盘）' : ''}`}
-                          className={`w-full text-left min-h-[var(--row-h)] pl-2 pr-[76px] py-1 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[var(--fs-prose)] font-normal text-ink font-body ${
+                          className={`w-full text-left min-h-[var(--row-h)] pl-2 pr-[76px] py-1 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[length:var(--fs-prose)] font-normal text-ink font-body ${
                             isSelProj ? 'bg-canvas-warm/50' : 'hover:bg-canvas-warm/35'
                           }`}
                           style={{ marginBottom: 'var(--row-gap)' }}
@@ -2938,7 +2940,7 @@ export function UnifiedSidebar() {
                     }
                   }}
                   title={`${formatPath(project.path)}${project.virtual ? '（未落盘）' : ''}`}
-                  className={`w-full text-left min-h-[var(--row-h)] pl-2 pr-[54px] py-1 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[var(--fs-prose)] font-normal text-ink font-body ${
+                  className={`w-full text-left min-h-[var(--row-h)] pl-2 pr-[54px] py-1 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[length:var(--fs-prose)] font-normal text-ink font-body ${
                     isSelProj ? 'bg-canvas-warm/50' : 'hover:bg-canvas-warm/35'
                   }`}
                   style={{ marginBottom: 'var(--row-gap)' }}

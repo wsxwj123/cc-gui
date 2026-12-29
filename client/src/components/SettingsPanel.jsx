@@ -267,8 +267,8 @@ function ShortcutsTab() {
           <div className="divide-y divide-canvas-deep/50">
             {items.map(([keys, desc]) => (
               <div key={keys} className="flex items-center justify-between gap-3 py-2">
-                <span className="text-[var(--fs-ui)] text-ink-soft font-body">{desc}</span>
-                <kbd className="shrink-0 px-2 py-0.5 rounded-md border border-canvas-deep bg-canvas-warm text-[var(--fs-meta)] font-mono text-ink whitespace-nowrap">
+                <span className="text-[length:var(--fs-ui)] text-ink-soft font-body">{desc}</span>
+                <kbd className="shrink-0 px-2 py-0.5 rounded-md border border-canvas-deep bg-canvas-warm text-[length:var(--fs-meta)] font-mono text-ink whitespace-nowrap">
                   {keys}
                 </kbd>
               </div>
@@ -283,7 +283,7 @@ function ShortcutsTab() {
 function ComputerControlTab({ isLocal, authPending = false, isRestricted = false }) {
   if (authPending) {
     return (
-      <div id="set-computer" data-testid="cu-auth-pending" className="settings-group-card flex items-center gap-2 text-[var(--fs-ui)] text-ink-faint font-body">
+      <div id="set-computer" data-testid="cu-auth-pending" className="settings-group-card flex items-center gap-2 text-[length:var(--fs-ui)] text-ink-faint font-body">
         <RefreshCw size={14} className="animate-spin shrink-0" />
         <span>正在校验连接环境…</span>
       </div>
@@ -291,11 +291,11 @@ function ComputerControlTab({ isLocal, authPending = false, isRestricted = false
   }
   if (!isLocal || isRestricted) {
     return (
-      <div id="set-computer" data-testid="cu-restricted-gate" className="settings-group-card flex items-start gap-2.5 cg-tone-warn border text-[var(--fs-ui)] font-body">
+      <div id="set-computer" data-testid="cu-restricted-gate" className="settings-group-card flex items-start gap-2.5 cg-tone-warn border text-[length:var(--fs-ui)] font-body">
         <Shield size={16} className="shrink-0 mt-0.5" />
         <div className="space-y-1">
           <div className="font-medium text-ink">电脑操控仅限在电脑本机操作</div>
-          <div className="text-[var(--fs-meta)] text-ink-muted leading-relaxed">
+          <div className="text-[length:var(--fs-meta)] text-ink-muted leading-relaxed">
             当前为远程或公网受限访问模式，已禁止桌面操控驱动安装、环境自检与权限授权修改（后端返回 403 LOCAL_ONLY）。
           </div>
         </div>
@@ -383,7 +383,7 @@ function ExtensionsTab({ subTab = 'mcp', onSubTabChange, isRestricted = false })
                 aria-selected={active}
                 data-testid={`extensions-subtab-${t.id}`}
                 onClick={() => onSubTabChange?.(t.id)}
-                className={`px-3 py-1 rounded-md text-[var(--fs-ui)] font-body transition-colors ${
+                className={`px-3 py-1 rounded-md text-[length:var(--fs-ui)] font-body transition-colors ${
                   active ? 'bg-canvas text-ink font-medium shadow-xs' : 'text-ink-muted hover:text-ink'
                 }`}
               >
@@ -393,7 +393,7 @@ function ExtensionsTab({ subTab = 'mcp', onSubTabChange, isRestricted = false })
           })}
         </div>
         {isRestricted && (
-          <div className="rounded-lg border cg-tone-warn px-2.5 py-1 text-[var(--fs-meta)] font-body flex items-center gap-1.5">
+          <div className="rounded-lg border cg-tone-warn px-2.5 py-1 text-[length:var(--fs-meta)] font-body flex items-center gap-1.5">
             <Shield size={14} className="shrink-0" />
             <span>公网受限模式只读，安装与修改已禁用</span>
           </div>
@@ -599,8 +599,11 @@ export function SettingsPanel({
   const savedTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(savedTimerRef.current), []);
 
-  const fetchSettings = async () => {
-    setLoading(true);
+  const hasSettingsRef = useRef(false);
+  hasSettingsRef.current = settings != null;
+
+  const fetchSettings = async ({ silent = false } = {}) => {
+    if (!silent && !hasSettingsRef.current) setLoading(true);
     try {
       const res = await fetch('/api/settings', { cache: 'no-store' });
       if (res.status === 403) {
@@ -623,7 +626,7 @@ export function SettingsPanel({
   const dirtyRef = useRef(false);
   dirtyRef.current = settings != null && !settings.redactedForTunnel && rawJson !== JSON.stringify(settings, null, 2);
   useEffect(() => {
-    const onExternalChange = () => { if (!dirtyRef.current) void fetchSettings(); };
+    const onExternalChange = () => { if (!dirtyRef.current) void fetchSettings({ silent: true }); };
     window.addEventListener('cgui:provider-change', onExternalChange);
     return () => window.removeEventListener('cgui:provider-change', onExternalChange);
   }, []);
@@ -770,9 +773,15 @@ export function SettingsPanel({
   };
 
   const activeTitle = TAB_LABELS[tab] || '常规';
+  // r352: 自带独立数据源的子页（provider/appearance/notifications/shortcuts/usage/agents/extensions/computer/automations/projects/about）
+  // 首次加载或后台静默刷新 settings 时均不阻塞卸载，防止丢失选中行/表单/滚动状态。
+  const SETTINGS_INDEPENDENT_TABS = new Set([
+    'provider', 'appearance', 'notifications', 'shortcuts', 'usage',
+    'agents', 'extensions', 'computer', 'automations', 'projects', 'about',
+  ]);
 
   const renderBody = () => {
-    if (loading) {
+    if (loading && !settings && !SETTINGS_INDEPENDENT_TABS.has(tab)) {
       return <div className="flex items-center justify-center py-16"><RefreshCw size={16} className="text-ink-faint animate-spin" /></div>;
     }
     switch (tab) {
@@ -811,7 +820,7 @@ export function SettingsPanel({
         return (
           <div id="set-provider" className="h-full flex flex-col min-h-0 overflow-hidden">
             {isRestrictedTunnel && (
-              <div className="shrink-0 mx-5 mt-3 rounded-lg border cg-tone-warn px-3 py-2 text-[var(--fs-meta)] font-body flex items-center gap-2">
+              <div className="shrink-0 mx-5 mt-3 rounded-lg border cg-tone-warn px-3 py-2 text-[length:var(--fs-meta)] font-body flex items-center gap-2">
                 <Shield size={14} className="shrink-0" />
                 <span>公网受限模式下仅展示脱敏 Provider 摘要（零明文密钥），增删改与切换已禁用。</span>
               </div>
@@ -825,7 +834,7 @@ export function SettingsPanel({
                     <RestrictedWriteFieldset restricted={isRestrictedTunnel}>
                       <div id="set-disable-response-compression"><DisableResponseCompressionToggle /></div>
                     </RestrictedWriteFieldset>
-                    <div className="settings-group-card text-[var(--fs-meta)] text-ink-muted font-body flex items-center justify-between gap-2 flex-wrap">
+                    <div className="settings-group-card text-[length:var(--fs-meta)] text-ink-muted font-body flex items-center justify-between gap-2 flex-wrap">
                       <span>本地代理响应头超时</span>
                       <span className="font-mono text-ink shrink-0">300s（CGUI_UPSTREAM_HEADERS_TIMEOUT_MS）</span>
                     </div>
@@ -891,8 +900,8 @@ export function SettingsPanel({
           <div className="max-w-[780px] space-y-4">
             <div id="set-automations" className="settings-group-card flex items-center justify-between gap-3 flex-wrap">
               <div className="min-w-0 flex-1 space-y-0.5">
-                <div className="text-[var(--fs-prose)] font-medium text-ink font-body">定时自动化与收件箱</div>
-                <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+                <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">定时自动化与收件箱</div>
+                <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">
                   在右侧并排工作区实时管理定时任务与执行结果。
                 </div>
               </div>
@@ -900,7 +909,7 @@ export function SettingsPanel({
                 type="button"
                 data-testid="settings-open-automations-canvas"
                 onClick={() => onOpenAutomationsCanvas?.()}
-                className="btn-accent h-8 px-3 text-[var(--fs-ui)] font-body inline-flex items-center gap-1.5 shrink-0"
+                className="btn-accent h-8 px-3 text-[length:var(--fs-ui)] font-body inline-flex items-center gap-1.5 shrink-0"
               >
                 <Clock size={14} />
                 <span>打开自动化画布</span>
@@ -1050,13 +1059,13 @@ export function SettingsPanel({
                 }
               }}
               placeholder="搜索 17 项设置…"
-              className="w-full bg-canvas border border-canvas-deep rounded-lg pl-8 pr-3 py-1.5 text-[var(--fs-ui)] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent/40"
+              className="w-full bg-canvas border border-canvas-deep rounded-lg pl-8 pr-3 py-1.5 text-[length:var(--fs-ui)] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent/40"
             />
           </div>
           {q && (
             <div className="mt-1.5 border border-canvas-deep rounded-lg overflow-hidden divide-y divide-canvas-deep/60 bg-canvas max-h-56 overflow-y-auto shadow-popover">
               {searchHits.length === 0 && (
-                <div className="px-3 py-2 text-[var(--fs-meta)] text-ink-faint font-body">没有匹配的设置项</div>
+                <div className="px-3 py-2 text-[length:var(--fs-meta)] text-ink-faint font-body">没有匹配的设置项</div>
               )}
               {searchHits.map((it) => (
                 <button
@@ -1072,8 +1081,8 @@ export function SettingsPanel({
                   }}
                   className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-canvas-warm transition-colors"
                 >
-                  <span className="flex-1 text-[var(--fs-ui)] text-ink font-body truncate">{it.title}</span>
-                  <span className="shrink-0 text-[var(--fs-meta)] text-ink-faint font-body">
+                  <span className="flex-1 text-[length:var(--fs-ui)] text-ink font-body truncate">{it.title}</span>
+                  <span className="shrink-0 text-[length:var(--fs-meta)] text-ink-faint font-body">
                     {it.action === 'update-popover' ? '更新' : (TAB_LABELS[it.tab] || it.tab)}
                   </span>
                 </button>
@@ -1093,7 +1102,7 @@ export function SettingsPanel({
           {SETTINGS_GROUPS.map((group) => (
             <div key={group.id} className={isMobile ? 'flex items-center gap-1 shrink-0' : 'flex flex-col gap-[var(--row-gap)]'}>
               {!isMobile && (
-                <div className="px-2.5 pt-1.5 pb-0.5 text-[var(--fs-meta)] font-semibold text-ink-faint tracking-wide font-body">
+                <div className="px-2.5 pt-1.5 pb-0.5 text-[length:var(--fs-meta)] font-semibold text-ink-faint tracking-wide font-body">
                   {group.label}
                 </div>
               )}
@@ -1109,7 +1118,7 @@ export function SettingsPanel({
                     data-active={active ? 'true' : undefined}
                     data-testid={`settings-tab-${item.id}`}
                     onClick={() => setTab(item.id)}
-                    className={`${isMobile ? 'px-2.5 py-1 whitespace-nowrap shrink-0' : 'w-full min-h-[var(--row-h)] px-2.5 py-1'} rounded-lg flex items-center gap-2.5 text-[var(--fs-prose)] font-body text-left cgui-cds-soft cgui-cds-soft-accent ${
+                    className={`${isMobile ? 'px-2.5 py-1 whitespace-nowrap shrink-0' : 'w-full min-h-[var(--row-h)] px-2.5 py-1'} rounded-lg flex items-center gap-2.5 text-[length:var(--fs-prose)] font-body text-left cgui-cds-soft cgui-cds-soft-accent ${
                       active ? 'text-ink' : 'text-ink-muted'
                     }`}
                   >
@@ -1138,9 +1147,9 @@ export function SettingsPanel({
       <section className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-canvas">
         <header className="shrink-0 h-[var(--hdr-h)] min-h-[var(--hdr-h)] px-6 pr-12 border-b border-canvas-deep flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
-            <h2 className="text-[var(--fs-title)] font-semibold text-ink font-body truncate">{activeTitle}</h2>
+            <h2 className="text-[length:var(--fs-title)] font-semibold text-ink font-body truncate">{activeTitle}</h2>
             {isRestrictedTunnel && (
-              <span className="shrink-0 text-[var(--fs-meta)] px-1.5 py-0.5 rounded border cg-tone-warn font-body">
+              <span className="shrink-0 text-[length:var(--fs-meta)] px-1.5 py-0.5 rounded border cg-tone-warn font-body">
                 公网受限只读
               </span>
             )}
@@ -1410,7 +1419,7 @@ function NetworkTab() {
       )}
 
       {lanOn && (
-        <div className="flex items-start gap-2 text-[var(--fs-meta)] text-ink-soft bg-canvas-warm rounded-lg p-2.5 font-body leading-relaxed">
+        <div className="flex items-start gap-2 text-[length:var(--fs-meta)] text-ink-soft bg-canvas-warm rounded-lg p-2.5 font-body leading-relaxed">
           <AlertCircle size={14} className="mt-0.5 shrink-0 text-accent" />
           <span>开启后可通过局域网访问本机，请设置强口令并优先走 Tailscale。</span>
         </div>
@@ -1428,7 +1437,7 @@ function NetworkTab() {
         {msg && <span className="text-[0.75rem] text-success font-body">{msg}</span>}
         {err && <span className="text-[0.75rem] text-error font-body">{err}</span>}
       </div>
-      <p className="text-[var(--fs-meta)] text-ink-faint font-body">
+      <p className="text-[length:var(--fs-meta)] text-ink-faint font-body">
         保存至 <span className="font-mono">~/.claude-gui/network.json</span>，重启后生效。
       </p>
     </div>
@@ -1586,7 +1595,7 @@ function StorageTab() {
 
   return (
     <div className="space-y-3">
-      <div data-testid="histbak-rules" className="text-[var(--fs-meta)] text-ink-faint font-body leading-relaxed settings-group-card space-y-1">
+      <div data-testid="histbak-rules" className="text-[length:var(--fs-meta)] text-ink-faint font-body leading-relaxed settings-group-card space-y-1">
         <p>{`改写历史前自动备份（保留 ${maxAgeDays} 天、每会话最多 ${maxPerSession} 份；`}<code className="font-mono">.jsonl.bak</code> 需手动删除）。</p>
         <p className="text-ink-muted"><b>删除后无法恢复本地记录，请先确认无需留档。</b></p>
       </div>
@@ -2021,8 +2030,8 @@ function DesktopNotifyToggle() {
   return (
     <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">桌面通知<EffectBadge level="immediate" /></div>
-        <div className="text-[var(--fs-meta)] text-ink-faint font-body">窗口在后台时发送系统提醒。</div>
+        <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">桌面通知<EffectBadge level="immediate" /></div>
+        <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">窗口在后台时发送系统提醒。</div>
       </div>
       <button onClick={toggle}
         className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${on ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -2190,8 +2199,8 @@ function ScreenshotHotkeyPicker() {
         </div>
       ) : (
         <>
-          {err && <div className="text-[var(--fs-meta)] text-red-500 font-body mt-1.5">{err}</div>}
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body mt-1.5 leading-snug">
+          {err && <div className="text-[length:var(--fs-meta)] text-red-500 font-body mt-1.5">{err}</div>}
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body mt-1.5 leading-snug">
             按下组合键截图并插入当前输入框，即时生效。
           </div>
         </>
@@ -2401,8 +2410,8 @@ function PersistentChatToggle() {
     <div className="settings-group-card space-y-2">
       <div className="flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">会话常驻进程<EffectBadge level="immediate" /></div>
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body">回合后复用 CLI 进程，免去每轮冷启动。</div>
+          <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">会话常驻进程<EffectBadge level="immediate" /></div>
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">回合后复用 CLI 进程，免去每轮冷启动。</div>
         </div>
         <button onClick={() => setOn(!on)}
           className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${on ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -2411,16 +2420,16 @@ function PersistentChatToggle() {
         </button>
       </div>
       <div className="flex items-center gap-2">
-        <span className="text-[var(--fs-meta)] text-ink font-body shrink-0">空闲回收</span>
+        <span className="text-[length:var(--fs-meta)] text-ink font-body shrink-0">空闲回收</span>
         <select data-testid="keep-alive-idle-select" value={shownIdle} onChange={changeIdle} disabled={savingIdle}
-          className="px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[var(--fs-meta)] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
+          className="px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[length:var(--fs-meta)] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
           {KEEP_ALIVE_IDLE_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
-        <span className="text-[var(--fs-meta)] text-ink-faint font-body min-w-0">
+        <span className="text-[length:var(--fs-meta)] text-ink-faint font-body min-w-0">
           {shownIdle === 'never' ? '不回收将持续占内存。' : `空闲超 ${keepAliveIdleLabel(shownIdle)} 自动回收。`}
         </span>
       </div>
-      {err && <div className="text-[var(--fs-meta)] text-error font-body">{err}</div>}
+      {err && <div className="text-[length:var(--fs-meta)] text-error font-body">{err}</div>}
     </div>
   );
 }
@@ -2461,15 +2470,15 @@ function StallTimeoutSelect() {
     <div className="settings-group-card space-y-1.5">
       <div className="flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">静默超时<EffectBadge level="immediate" /></div>
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body">上游长时间无输出时结束回合或仅提示。</div>
+          <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">静默超时<EffectBadge level="immediate" /></div>
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">上游长时间无输出时结束回合或仅提示。</div>
         </div>
         <select data-testid="stall-timeout-select" value={shown} onChange={change} disabled={saving}
-          className="shrink-0 px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[var(--fs-meta)] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
+          className="shrink-0 px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[length:var(--fs-meta)] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
           {STALL_TIMEOUT_OPTIONS.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
         </select>
       </div>
-      {err && <div className="text-[var(--fs-meta)] text-error font-body">{err}</div>}
+      {err && <div className="text-[length:var(--fs-meta)] text-error font-body">{err}</div>}
     </div>
   );
 }
@@ -2497,8 +2506,8 @@ function DisplayNameInput() {
   return (
     <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-[var(--fs-ui)] text-ink font-body font-medium">称呼</div>
-        <div className="text-[var(--fs-meta)] text-ink-faint font-body">首页问候显示的名称（最多 20 字）。</div>
+        <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium">称呼</div>
+        <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">首页问候显示的名称（最多 20 字）。</div>
       </div>
       <input
         type="text" maxLength={20} placeholder="未设置"
@@ -2520,8 +2529,8 @@ function MaxBudgetInput() {
   return (
     <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">对话花费上限<EffectBadge level="immediate" /></div>
-        <div className="text-[var(--fs-meta)] text-ink-faint font-body">累计达上限时停止进程（留空不限）。</div>
+        <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">对话花费上限<EffectBadge level="immediate" /></div>
+        <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">累计达上限时停止进程（留空不限）。</div>
       </div>
       <div className="shrink-0 flex items-center gap-1">
         <span className="text-[0.75rem] text-ink-faint font-mono">$</span>
@@ -2607,14 +2616,14 @@ function WorktreeVisibilityToggle() {
     <div data-testid="settings-worktree-strategy-card" className="settings-group-card space-y-3.5">
       <div className="flex items-center gap-2">
         <GitBranch size={16} className="text-accent shrink-0" />
-        <div className="text-[var(--fs-title)] text-ink font-body font-medium">独立分支（Git Worktree）策略</div>
+        <div className="text-[length:var(--fs-title)] text-ink font-body font-medium">独立分支（Git Worktree）策略</div>
       </div>
 
       {/* 1. 新建默认模式 */}
       <div className="cgui-set-row flex items-center justify-between gap-3 pt-1">
         <div className="min-w-0 flex-1">
-          <div className="text-[var(--fs-ui)] text-ink font-body font-medium">新建会话默认模式</div>
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body">非 Git 目录或已是隔离工作树时自动回退本地直改。</div>
+          <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium">新建会话默认模式</div>
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">非 Git 目录或已是隔离工作树时自动回退本地直改。</div>
         </div>
         <div className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-canvas-deep bg-canvas p-0.5">
           <button
@@ -2622,7 +2631,7 @@ function WorktreeVisibilityToggle() {
             data-testid="settings-wt-mode-local"
             aria-pressed={defaultMode === 'local'}
             onClick={() => pickDefaultMode('local')}
-            className={`px-2.5 py-1 rounded-md text-[var(--fs-meta)] font-body transition-colors ${
+            className={`px-2.5 py-1 rounded-md text-[length:var(--fs-meta)] font-body transition-colors ${
               defaultMode === 'local' ? 'bg-accent text-on-accent font-medium' : 'text-ink-muted hover:text-ink'
             }`}
           >
@@ -2633,7 +2642,7 @@ function WorktreeVisibilityToggle() {
             data-testid="settings-wt-mode-worktree"
             aria-pressed={defaultMode === 'worktree'}
             onClick={() => pickDefaultMode('worktree')}
-            className={`px-2.5 py-1 rounded-md text-[var(--fs-meta)] font-body transition-colors ${
+            className={`px-2.5 py-1 rounded-md text-[length:var(--fs-meta)] font-body transition-colors ${
               defaultMode === 'worktree' ? 'bg-accent text-on-accent font-medium' : 'text-ink-muted hover:text-ink'
             }`}
           >
@@ -2646,8 +2655,8 @@ function WorktreeVisibilityToggle() {
       <div className="cgui-set-row border-t border-canvas-deep/50 pt-3 space-y-1.5">
         <div className="flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <div className="text-[var(--fs-ui)] text-ink font-body font-medium">自动分支前缀</div>
-            <div className="text-[var(--fs-meta)] text-ink-faint font-body">一键新建未手填名称时自动拼接（末尾无连字符自动补 -）。</div>
+            <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium">自动分支前缀</div>
+            <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">一键新建未手填名称时自动拼接（末尾无连字符自动补 -）。</div>
           </div>
           <input
             type="text"
@@ -2667,17 +2676,17 @@ function WorktreeVisibilityToggle() {
             placeholder="如 feat（不含 /）"
             aria-label="自动分支前缀"
             aria-invalid={Boolean(prefixError)}
-            className={`w-48 shrink-0 text-[var(--fs-meta)] font-mono bg-canvas-base border rounded px-2.5 py-1 text-ink focus:outline-none ${
+            className={`w-48 shrink-0 text-[length:var(--fs-meta)] font-mono bg-canvas-base border rounded px-2.5 py-1 text-ink focus:outline-none ${
               prefixError ? 'border-[var(--cg-err-border)] focus:border-[var(--cg-err-border)]' : 'border-canvas-deep focus:border-accent'
             }`}
           />
         </div>
         {prefixError ? (
-          <div role="alert" data-testid="settings-wt-prefix-error" className="text-[var(--fs-meta)] text-[var(--cg-err-ink)] font-body">
+          <div role="alert" data-testid="settings-wt-prefix-error" className="text-[length:var(--fs-meta)] text-[var(--cg-err-ink)] font-body">
             {prefixError}
           </div>
         ) : samplePrefix ? (
-          <div className="text-[var(--fs-meta)] text-ink-faint font-mono">
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-mono">
             示例：{samplePrefix}
           </div>
         ) : null}
@@ -2686,13 +2695,14 @@ function WorktreeVisibilityToggle() {
       {/* 3. 清理后自动归档会话 */}
       <div className="cgui-set-row border-t border-canvas-deep/50 pt-3 flex items-center justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-[var(--fs-ui)] text-ink font-body font-medium">清理后自动归档会话</div>
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body">在独立分支收尾弹层清理工作树后自动归档对应会话。</div>
+          <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium">清理后自动归档会话</div>
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">在独立分支收尾弹层清理工作树后自动归档对应会话。</div>
         </div>
         <button
           type="button"
           role="switch"
           aria-checked={autoArchive}
+          aria-label="清理后自动归档会话"
           data-testid="settings-wt-auto-archive-toggle"
           onClick={toggleAutoArchive}
           className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${autoArchive ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -2705,13 +2715,14 @@ function WorktreeVisibilityToggle() {
       {/* 4. 在工作区列表显示隔离工作树目录 */}
       <div className="cgui-set-row border-t border-canvas-deep/50 pt-3 flex items-center justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-[var(--fs-ui)] text-ink font-body font-medium">在工作区列表显示隔离工作树目录</div>
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body">与侧栏视图菜单同步；也可随时从工作区 ⋯ 菜单管理隔离分支。</div>
+          <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium">在工作区列表显示隔离工作树目录</div>
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">与侧栏视图菜单同步；也可随时从工作区 ⋯ 菜单管理隔离分支。</div>
         </div>
         <button
           type="button"
           role="switch"
           aria-checked={showWorktrees}
+          aria-label="在工作区列表显示隔离工作树目录"
           data-testid="settings-wt-show-projects-toggle"
           onClick={toggleShowWorktrees}
           className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${showWorktrees ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -2727,7 +2738,7 @@ function WorktreeVisibilityToggle() {
           type="button"
           data-testid="settings-wt-jump-hooks"
           onClick={jumpToHooks}
-          className="text-[var(--fs-meta)] text-accent hover:underline font-body"
+          className="text-[length:var(--fs-meta)] text-accent hover:underline font-body"
         >
           需要工作树初始化脚本？点击定位上方 Hooks 配置
         </button>
@@ -2748,8 +2759,8 @@ function RestoreLastSessionToggle() {
   return (
     <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-[var(--fs-ui)] text-ink font-body font-medium">启动时恢复上次会话</div>
-        <div className="text-[var(--fs-meta)] text-ink-faint font-body">关闭时启动进入首页，开启后回到上次会话。</div>
+        <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium">启动时恢复上次会话</div>
+        <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">关闭时启动进入首页，开启后回到上次会话。</div>
       </div>
       <button onClick={toggle}
         className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${on ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -2771,8 +2782,8 @@ function PromptSuggestionsToggle() {
   return (
     <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">输入预测<EffectBadge level="immediate" /></div>
-        <div className="text-[var(--fs-meta)] text-ink-faint font-body">回合后预测下一步输入（「自动」仅官方开启）。</div>
+        <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">输入预测<EffectBadge level="immediate" /></div>
+        <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">回合后预测下一步输入（「自动」仅官方开启）。</div>
       </div>
       <div className="shrink-0 flex items-center gap-1">
         {[['auto', '自动'], [true, '开'], [false, '关']].map(([v, label]) => (
@@ -2841,8 +2852,8 @@ function GenuiSection() {
     <div data-testid="genui-settings-section" className="bg-canvas-warm border border-canvas-deep rounded-lg divide-y divide-canvas-deep">
       <div className="px-3 py-2.5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">生成式界面渲染<EffectBadge level="immediate" /></div>
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+          <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">生成式界面渲染<EffectBadge level="immediate" /></div>
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">
             将 <span className="font-mono">cgui-ui</span> 围栏渲染为交互组件。
           </div>
         </div>
@@ -2858,11 +2869,11 @@ function GenuiSection() {
       <div className="px-3 py-2.5">
         <div className="flex items-center gap-3">
           <div className="min-w-0 flex-1">
-            <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">界面输出技能<EffectBadge level="session" /></div>
-            <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+            <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">界面输出技能<EffectBadge level="session" /></div>
+            <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">
               可选安装完整组件规范以提升输出准确度。
             </div>
-            <div data-testid="genui-skill-scope-note" className="mt-0.5 text-[var(--fs-meta)] text-ink-muted font-body">
+            <div data-testid="genui-skill-scope-note" className="mt-0.5 text-[length:var(--fs-meta)] text-ink-muted font-body">
               写入 <span className="font-mono">~/.claude/skills</span>，仅对新会话生效。
             </div>
           </div>
@@ -2924,8 +2935,8 @@ function PromptCacheSnapshotToggle() {
   return (
     <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">缓存优化<EffectBadge level="session" /></div>
-        <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+        <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">缓存优化<EffectBadge level="session" /></div>
+        <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">
           稳定系统提示与工具前缀，提升第三方缓存命中率（「自动」仅第三方开启）。
           {state ? ` 当前：${state.on ? '已开启' : '未开启'}` : ''}
           {state && state.cliSnapshotSupported === false && (
@@ -2985,8 +2996,8 @@ function AutoCompactWindowSelect({ settings, onSave, saving }) {
   return (
     <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">自动压缩窗口<EffectBadge level="immediate" /></div>
-        <div className="text-[var(--fs-meta)] text-ink-faint font-body">上下文压缩上限，选「默认」按模型自动联动。</div>
+        <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">自动压缩窗口<EffectBadge level="immediate" /></div>
+        <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">上下文压缩上限，选「默认」按模型自动联动。</div>
       </div>
       <select
         value={current}
@@ -3015,8 +3026,8 @@ function SmallFastModelInput({ env, onEnvPatch, saving }) {
   return (
     <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">轻量快速模型<EffectBadge level="immediate" /></div>
-        <div className="text-[var(--fs-meta)] text-ink-faint font-body">用于标题与压缩摘要等后台任务，留空用默认。</div>
+        <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">轻量快速模型<EffectBadge level="immediate" /></div>
+        <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">用于标题与压缩摘要等后台任务，留空用默认。</div>
       </div>
       <input
         value={draft}
@@ -3101,8 +3112,8 @@ export function ChatBackgroundCard({ isLocal } = {}) {
   return (
     <div className="settings-group-card space-y-2.5">
       <div>
-        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">界面背景与不透明度<EffectBadge level="immediate" /></div>
-        <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+        <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">界面背景与不透明度<EffectBadge level="immediate" /></div>
+        <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">
           设置全局纯色、图片或视频背景（上限 50MB）。
         </div>
       </div>
@@ -3216,7 +3227,7 @@ function ChatWebLinkModePicker() {
             <span className="text-[0.8125rem] font-medium text-ink font-body">消息中网页链接打开方式</span>
             <EffectBadge level="immediate" />
           </div>
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body mt-0.5 leading-snug">
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body mt-0.5 leading-snug">
             控制点击正文中网页链接的默认打开方式。
           </div>
         </div>
@@ -3525,7 +3536,7 @@ function MediaLyricsSection() {
             <span>允许联网获取同步歌词（lrclib.net）</span>
             <EffectBadge level="immediate" />
           </div>
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">
             仅向 lrclib.net 发送曲目信息获取同步歌词，不落盘。
           </div>
         </div>
@@ -3543,7 +3554,7 @@ function MediaLyricsSection() {
         </button>
       </div>
       <div className="px-3 pb-3 space-y-2">
-        <div data-testid="media-lyrics-notice" className="text-[var(--fs-meta)] text-ink-muted font-body leading-relaxed space-y-0.5">
+        <div data-testid="media-lyrics-notice" className="text-[length:var(--fs-meta)] text-ink-muted font-body leading-relaxed space-y-0.5">
           <div>关闭后立即停止联网并清空内存缓存。</div>
         </div>
         {err && <div data-testid="media-lyrics-error" className="text-[0.75rem] text-error font-body">{err}</div>}
@@ -3611,7 +3622,7 @@ function DisableResponseCompressionToggle() {
             <span>禁用模型响应压缩</span>
             <EffectBadge level="immediate" />
           </div>
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">
             代理截断压缩响应流时开启（同时作用于 CLI 与本地代理）。
           </div>
         </div>
@@ -3696,7 +3707,7 @@ function SubagentSpawnApprovalSection() {
             <span>派子代理前先询问我</span>
             <EffectBadge level="immediate" />
           </div>
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">
             派出子代理前弹出审批卡确认任务与模型。
           </div>
         </div>
@@ -3770,7 +3781,7 @@ function ImageInlineSection() {
       <div className="px-3 py-2.5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
           <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5"><span>发送时直接带上图片</span><EffectBadge level="immediate" /></div>
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body">直接向模型内联图片（上限 20MB），关闭则仅传路径。</div>
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">直接向模型内联图片（上限 20MB），关闭则仅传路径。</div>
         </div>
         <button data-testid="image-inline-toggle" role="switch" aria-checked={enabled} onClick={toggle} aria-label="发送时直接带上图片"
           className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${enabled ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -3779,7 +3790,7 @@ function ImageInlineSection() {
         </button>
       </div>
       <div className="px-3 pb-2.5 space-y-1">
-        <div data-testid="image-inline-notice" className="text-[var(--fs-meta)] text-ink-muted font-body">
+        <div data-testid="image-inline-notice" className="text-[length:var(--fs-meta)] text-ink-muted font-body">
           关闭后超过 256KB 的图片仅传路径，即时生效。
         </div>
         {err && <div data-testid="image-inline-error" className="text-[0.75rem] text-error font-body">{err}</div>}
@@ -3854,8 +3865,8 @@ function ThirdPartyAutoSection() {
     <div data-testid="third-party-auto-section" className="bg-canvas-warm border border-canvas-deep rounded-lg">
       <div className="px-3 py-2.5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-[var(--fs-ui)] text-ink font-body font-medium">第三方 provider 的自动档</div>
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body">由审核模型逐项判定第三方 Provider 操作。</div>
+          <div className="text-[length:var(--fs-ui)] text-ink font-body font-medium">第三方 provider 的自动档</div>
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">由审核模型逐项判定第三方 Provider 操作。</div>
         </div>
         <button data-testid="third-party-auto-toggle" role="switch" aria-checked={enabled} onClick={toggle} disabled={official}
           className={`shrink-0 w-9 h-5 rounded-full transition-colors relative disabled:opacity-50 disabled:cursor-not-allowed ${enabled ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -3867,7 +3878,7 @@ function ThirdPartyAutoSection() {
         {official && (
           <div data-testid="third-party-auto-official" className="text-[0.75rem] text-ink-muted font-body">当前是官方端点：自动档不受此开关影响。</div>
         )}
-        <div data-testid="third-party-auto-notice" className="text-[var(--fs-meta)] text-ink-muted font-body leading-relaxed">
+        <div data-testid="third-party-auto-notice" className="text-[length:var(--fs-meta)] text-ink-muted font-body leading-relaxed">
           审核模型判错可能放行危险操作，且每次审核会增加额外请求消耗。
         </div>
         <div className="flex items-center gap-2">
@@ -3947,7 +3958,7 @@ function DefaultPermissionModeSection() {
           <span className="text-[0.8125rem] font-medium text-ink font-body">新建会话默认权限模式</span>
           <EffectBadge level="session" />
         </div>
-        <div className="text-[var(--fs-meta)] text-ink-faint font-body leading-snug">
+        <div className="text-[length:var(--fs-meta)] text-ink-faint font-body leading-snug">
           新开会话默认采用，不影响已有会话。
         </div>
       </div>
@@ -4416,7 +4427,7 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
           </section>
         );
       })}
-      <details className="text-[var(--fs-meta)] text-ink-faint settings-group-card font-body leading-relaxed">
+      <details className="text-[length:var(--fs-meta)] text-ink-faint settings-group-card font-body leading-relaxed">
         <summary className="text-ink-muted font-medium cursor-pointer select-none">规则语法速查</summary>
         <div className="mt-2 space-y-1">
           <div>格式：<code className="font-mono">Tool</code> 或 <code className="font-mono">Tool(specifier)</code>；Bash 支持 <code className="font-mono">*</code> 通配；Read/Edit 用 <code className="font-mono">//</code> 绝对路径或 <code className="font-mono">~/</code>。</div>

@@ -2686,17 +2686,9 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   mask-image: linear-gradient(to right, #000 88%, transparent);
 }
 .cgui-work-timeline {
-  position: relative;
-  padding-left: 14px;
-}
-.cgui-work-timeline::before {
-  content: '';
-  position: absolute;
-  left: 3px;
-  top: 4px;
-  bottom: 4px;
-  width: 1px;
-  background: var(--cg-line);
+  border-left: 1px solid var(--cg-line);
+  margin-left: 3px;
+  padding-left: 11px;
 }
 .cgui-thinking-clamp {
   display: -webkit-box;

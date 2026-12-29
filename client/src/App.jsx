@@ -843,7 +843,7 @@ function ThemeToggle() {
         data-tour="theme-toggle"
         aria-haspopup="dialog"
         aria-expanded={open}
-        className="min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[var(--fs-ui)] font-body"
+        className="min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[length:var(--fs-ui)] font-body"
         title="外观">
         <ToneIcon size={16} className="shrink-0" />
         <span className="ctrl-label whitespace-nowrap">外观</span>
@@ -939,8 +939,8 @@ function DensityPicker() {
     <div className="space-y-1.5">
       <div className="flex items-center gap-2">
         <SlidersHorizontal size={14} className="text-ink-muted shrink-0" />
-        <span className="text-[var(--fs-ui)] text-ink font-body font-medium">布局紧凑度</span>
-        <span className="ml-auto text-[var(--fs-meta)] text-ink-faint font-body">行高与留白</span>
+        <span className="text-[length:var(--fs-ui)] text-ink font-body font-medium">布局紧凑度</span>
+        <span className="ml-auto text-[length:var(--fs-meta)] text-ink-faint font-body">行高与留白</span>
       </div>
       <div
         aria-label="布局紧凑度"
@@ -2261,7 +2261,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                   data-tour="sidebar-new-session"
                   onClick={() => onNewChat?.()}
                   title={isMacPlatform ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
-                  className="w-full min-h-[calc(var(--row-h)+4px)] px-3 py-1.5 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[var(--fs-prose)] font-medium font-body flex items-center gap-2.5 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+                  className="w-full min-h-[calc(var(--row-h)+4px)] px-3 py-1.5 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[length:var(--fs-prose)] font-medium font-body flex items-center gap-2.5 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
                 >
                   <Plus size={16} className="shrink-0 text-ink-soft" />
                   <span className="truncate">新建对话</span>
@@ -3932,7 +3932,8 @@ function HomeState({ tabIndex = 0 }) {
     setWtMenuOpen(false);
     setWtError('');
     setWtNotice('');
-    if (!project?.path) {
+    // 公网受限模式可能将 $HOME 下工作区脱敏为 ~/...，非绝对路径不发本机 worktree 探测避免 400
+    if (!project?.path || !/^(?:\/|[A-Za-z]:[\\/])/.test(project.path)) {
       setHomeGitSummary(null);
       setHomeGitProbing(false);
       homeGitProbePromiseRef.current = null;
@@ -4659,7 +4660,7 @@ function HomeState({ tabIndex = 0 }) {
                         ? '公网受限模式仅允许本地直改'
                         : (effectiveIsolate ? '在独立分支工作树中隔离运行' : '在当前目录直接修改')
                   }
-                  className={`shrink-0 h-7 px-2 rounded-md border text-[var(--fs-meta)] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                  className={`shrink-0 h-7 px-2 rounded-md border text-[length:var(--fs-meta)] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                     effectiveIsolate
                       ? 'border-accent bg-accent/12 text-accent'
                       : 'border-canvas-deep/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
@@ -4680,7 +4681,7 @@ function HomeState({ tabIndex = 0 }) {
                   gap={6}
                   className="w-72 max-w-[calc(var(--app-w,100%)-1.5rem)] p-2 space-y-1.5"
                 >
-                  <div className="px-1.5 py-0.5 text-[var(--fs-meta)] font-body text-ink-faint">运行模式</div>
+                  <div className="px-1.5 py-0.5 text-[length:var(--fs-meta)] font-body text-ink-faint">运行模式</div>
                   <button
                     type="button"
                     data-testid="home-wt-mode-local"
@@ -4691,11 +4692,11 @@ function HomeState({ tabIndex = 0 }) {
                         : 'border-transparent hover:bg-canvas-warm text-ink-soft'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2 text-[var(--fs-ui)] font-medium font-body">
+                    <div className="flex items-center justify-between gap-2 text-[length:var(--fs-ui)] font-medium font-body">
                       <span>本地直改</span>
                       {!effectiveIsolate && <Check size={14} className="text-accent shrink-0" />}
                     </div>
-                    <div className="text-[var(--fs-meta)] text-ink-faint font-body mt-0.5 truncate">
+                    <div className="text-[length:var(--fs-meta)] text-ink-faint font-body mt-0.5 truncate">
                       当前目录直接修改{homeGitSummary?.branch ? `（${homeGitSummary.branch}）` : (homeGitProbing ? '（探测分支中…）' : '')}
                     </div>
                   </button>
@@ -4709,14 +4710,14 @@ function HomeState({ tabIndex = 0 }) {
                         : 'border-transparent hover:bg-canvas-warm text-ink-soft'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2 text-[var(--fs-ui)] font-medium font-body">
+                    <div className="flex items-center justify-between gap-2 text-[length:var(--fs-ui)] font-medium font-body">
                       <span className="inline-flex items-center gap-1.5">
                         <GitBranch size={14} className="text-accent shrink-0" />
                         <span>独立分支隔离运行</span>
                       </span>
                       {effectiveIsolate && <Check size={14} className="text-accent shrink-0" />}
                     </div>
-                    <div className="text-[var(--fs-meta)] text-ink-faint font-body mt-0.5">
+                    <div className="text-[length:var(--fs-meta)] text-ink-faint font-body mt-0.5">
                       自动命名，不改主目录
                     </div>
                   </button>
@@ -4729,7 +4730,7 @@ function HomeState({ tabIndex = 0 }) {
                         setIsolateWorktree(true);
                         setWtCustomOpen((v) => !v);
                       }}
-                      className="w-full flex items-center justify-between gap-2 px-1.5 py-1 text-[var(--fs-meta)] text-ink-muted hover:text-ink font-body rounded hover:bg-canvas-warm transition-colors"
+                      className="w-full flex items-center justify-between gap-2 px-1.5 py-1 text-[length:var(--fs-meta)] text-ink-muted hover:text-ink font-body rounded hover:bg-canvas-warm transition-colors"
                     >
                       <span>自定义分支名 / 起点分支</span>
                       <ChevronDown size={14} className={`shrink-0 transition-transform ${wtCustomOpen ? 'rotate-180' : ''}`} />
@@ -4747,7 +4748,7 @@ function HomeState({ tabIndex = 0 }) {
                           }}
                           placeholder="自定义分支名（留空自动命名）"
                           aria-label="自定义分支名"
-                          className="w-full rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[var(--fs-meta)] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
+                          className="w-full rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[length:var(--fs-meta)] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
                         />
                         <input
                           type="text"
@@ -4760,7 +4761,7 @@ function HomeState({ tabIndex = 0 }) {
                           }}
                           placeholder="起点分支（留空用当前分支）"
                           aria-label="起点分支"
-                          className="w-full rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[var(--fs-meta)] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
+                          className="w-full rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[length:var(--fs-meta)] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
                         />
                       </div>
                     )}
@@ -5084,7 +5085,8 @@ export function GitInitBanner({ cwd }) {
   const statusCwdRef = useRef(null);
   statusRef.current = status;
   useEffect(() => {
-    if (!cwd) return;
+    // 公网受限模式下 $HOME 内工作区路径会被脱敏为 ~/...，非绝对路径不发本机 git 探测避免 400
+    if (!cwd || !/^(?:\/|[A-Za-z]:[\\/])/.test(cwd)) return;
     // 用户操作的结果态不被重探测冲掉:init 成功后 setStatus('done'/'partial'),
     // 而本 effect 会立刻把它改回 'unknown'→'repo' → 绿条闪一下就没,用户只看到
     // 按钮回弹、以为没生效(实测反馈)。busy 期间同理不能被覆盖。
@@ -15779,7 +15781,7 @@ function ProviderManager({
                 setInspectMode('create');
               });
             }}
-            className={`flex-1 h-8 px-2.5 rounded-lg text-[var(--fs-ui)] font-medium font-body inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+            className={`flex-1 h-8 px-2.5 rounded-lg text-[length:var(--fs-ui)] font-medium font-body inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
               inspectMode === 'create'
                 ? 'bg-[var(--cgui-brand)] text-white'
                 : 'btn-accent'
@@ -15808,7 +15810,7 @@ function ProviderManager({
               }
             }}
             placeholder="筛选 Provider…"
-            className="w-full h-8 bg-canvas border border-canvas-deep rounded-lg pl-8 pr-2.5 text-[var(--fs-ui)] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent"
+            className="w-full h-8 bg-canvas border border-canvas-deep rounded-lg pl-8 pr-2.5 text-[length:var(--fs-ui)] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent"
           />
         </div>
       </div>
@@ -15816,7 +15818,7 @@ function ProviderManager({
       <ProviderListWarning warnings={listWarnings} className="mx-2.5 my-1.5 shrink-0" />
       {listError && (
         <div data-testid="provider-list-error"
-          className="mx-2.5 my-1.5 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[var(--fs-meta)] text-warning font-body flex items-center gap-2 shrink-0">
+          className="mx-2.5 my-1.5 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[length:var(--fs-meta)] text-warning font-body flex items-center gap-2 shrink-0">
           <span className="flex-1 min-w-0 truncate" title={listError}>
             列表加载失败：{listError}
           </span>
@@ -15844,7 +15846,7 @@ function ProviderManager({
       {/* 左栏中部独立滚动区 */}
       <div data-testid="provider-list-scroll" className="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-0.5">
         {filteredRows.length === 0 && (
-          <div className="px-3 py-6 text-center text-[var(--fs-meta)] text-ink-faint font-body">
+          <div className="px-3 py-6 text-center text-[length:var(--fs-meta)] text-ink-faint font-body">
             {searchQ.trim() ? '没有匹配的 Provider' : '暂无可用 Provider'}
           </div>
         )}
@@ -15885,13 +15887,13 @@ function ProviderManager({
                 className="flex-1 min-w-0 text-left flex items-center gap-2"
               >
                 <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={16} />
-                <span title={p.name} className={`flex-1 min-w-0 text-[var(--fs-ui)] font-body truncate ${selected || active ? 'text-ink font-medium' : 'text-ink-soft'}`}>
+                <span title={p.name} className={`flex-1 min-w-0 text-[length:var(--fs-ui)] font-body truncate ${selected || active ? 'text-ink font-medium' : 'text-ink-soft'}`}>
                   {p.name}
                 </span>
                 {active && (
                   <span
                     data-testid="provider-row-active-badge"
-                    className="shrink-0 px-1.5 py-0.5 rounded-full bg-[var(--cgui-brand)] text-white text-[var(--fs-meta)] leading-none font-body font-medium"
+                    className="shrink-0 px-1.5 py-0.5 rounded-full bg-[var(--cgui-brand)] text-white text-[length:var(--fs-meta)] leading-none font-body font-medium"
                   >
                     当前使用
                   </span>
@@ -15924,7 +15926,7 @@ function ProviderManager({
 
       {hiddenCount > 0 && (
         <button type="button" onClick={() => setShowHidden((v) => !v)}
-          className="w-full text-left px-3 py-1.5 text-[var(--fs-meta)] text-ink-faint hover:text-ink border-t border-canvas-deep font-body shrink-0">
+          className="w-full text-left px-3 py-1.5 text-[length:var(--fs-meta)] text-ink-faint hover:text-ink border-t border-canvas-deep font-body shrink-0">
           {showHidden ? '收起已隐藏' : `显示 ${hiddenCount} 个已隐藏项`}
         </button>
       )}
@@ -15932,7 +15934,7 @@ function ProviderManager({
         <div className="px-2.5 py-2 border-t border-canvas-deep shrink-0">
           <button type="button" onClick={importFromCCSwitch} disabled={importing || isRestricted}
             title={isRestricted ? '公网受限模式禁止导入 cc-switch 配置' : undefined}
-            className="w-full text-[var(--fs-meta)] px-2 py-1.5 rounded border border-canvas-deep hover:bg-canvas-warm text-ink-muted font-body disabled:opacity-50 disabled:cursor-not-allowed">
+            className="w-full text-[length:var(--fs-meta)] px-2 py-1.5 rounded border border-canvas-deep hover:bg-canvas-warm text-ink-muted font-body disabled:opacity-50 disabled:cursor-not-allowed">
             {importing
               ? '导入中…'
               : importStatus.imported
@@ -15951,10 +15953,10 @@ function ProviderManager({
         {inspectMode === 'create' ? (
           <>
             <div className="min-w-0 flex-1">
-              <div className="text-[var(--fs-title)] font-semibold text-ink font-body">
+              <div className="text-[length:var(--fs-title)] font-semibold text-ink font-body">
                 {cloneSeed ? `复制自「${cloneSeed.name}」` : '新建自定义 Provider'}
               </div>
-              <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+              <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">
                 保存后可在左侧选中并设为当前使用
               </div>
             </div>
@@ -15967,7 +15969,7 @@ function ProviderManager({
                   setInspectMode('detail');
                 });
               }}
-              className="h-8 px-3 rounded-lg border border-canvas-deep text-[var(--fs-ui)] text-ink-muted hover:text-ink hover:bg-canvas-warm font-body shrink-0"
+              className="h-8 px-3 rounded-lg border border-canvas-deep text-[length:var(--fs-ui)] text-ink-muted hover:text-ink hover:bg-canvas-warm font-body shrink-0"
             >
               取消返回
             </button>
@@ -15978,18 +15980,18 @@ function ProviderManager({
               <ProviderMark row={inspectedRow} name={inspectedRow.name} official={inspectedRow.source === 'official'} size={20} />
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-[var(--fs-title)] font-semibold text-ink font-body truncate">{inspectedRow.name}</span>
-                  <span className="px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas-warm text-[var(--fs-meta)] text-ink-muted font-body">
+                  <span className="text-[length:var(--fs-title)] font-semibold text-ink font-body truncate">{inspectedRow.name}</span>
+                  <span className="px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas-warm text-[length:var(--fs-meta)] text-ink-muted font-body">
                     {protocolLabelOf(inspectedRow)}
                   </span>
                   {formDirty && (
-                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 text-[var(--fs-meta)] font-body">
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 text-[length:var(--fs-meta)] font-body">
                       未保存修改
                     </span>
                   )}
                 </div>
                 {inspectedRow.baseURL && (
-                  <div className="text-[var(--fs-meta)] text-ink-faint font-mono truncate max-w-[420px]" title={inspectedRow.baseURL}>
+                  <div className="text-[length:var(--fs-meta)] text-ink-faint font-mono truncate max-w-[420px]" title={inspectedRow.baseURL}>
                     {inspectedRow.baseURL}
                   </div>
                 )}
@@ -16005,7 +16007,7 @@ function ProviderManager({
                     if (isRestricted) return;
                     void runWithDirtyGuard(() => runHeaderTest(inspectedRow), { resetFormOnDiscard: true });
                   }}
-                  className="h-8 px-3 rounded-lg border border-canvas-deep text-[var(--fs-ui)] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body disabled:opacity-45 disabled:cursor-not-allowed"
+                  className="h-8 px-3 rounded-lg border border-canvas-deep text-[length:var(--fs-ui)] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   {headerTestBusy ? '测试中…' : '测试连接'}
                 </button>
@@ -16019,7 +16021,7 @@ function ProviderManager({
                   if (isRestricted || inspectedIsActive) return;
                   void runWithDirtyGuard(() => switchTo(inspectedRow.id), { resetFormOnDiscard: true });
                 }}
-                className={`h-8 px-3 rounded-lg text-[var(--fs-ui)] font-medium font-body inline-flex items-center gap-1.5 transition-colors disabled:cursor-not-allowed ${
+                className={`h-8 px-3 rounded-lg text-[length:var(--fs-ui)] font-medium font-body inline-flex items-center gap-1.5 transition-colors disabled:cursor-not-allowed ${
                   inspectedIsActive
                     ? 'border border-canvas-deep bg-canvas-warm text-ink-muted opacity-80'
                     : 'btn-accent disabled:opacity-45'
@@ -16030,7 +16032,7 @@ function ProviderManager({
             </div>
           </>
         ) : (
-          <div className="text-[var(--fs-title)] font-semibold text-ink font-body">
+          <div className="text-[length:var(--fs-title)] font-semibold text-ink font-body">
             Provider 管理 · 当前：{capHint(currentProvider?.providerHint) || '—'}
           </div>
         )}
@@ -16039,7 +16041,7 @@ function ProviderManager({
       {/* 右栏主体独立滚动区 */}
       <div data-testid="provider-detail-scroll" className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
         {headerTestResult && inspectMode === 'detail' && (
-          <div className={`text-[var(--fs-meta)] font-body rounded-lg px-3 py-2 border ${headerTestResult.ok
+          <div className={`text-[length:var(--fs-meta)] font-body rounded-lg px-3 py-2 border ${headerTestResult.ok
             ? 'text-success border-success/30 bg-success/10'
             : headerTestResult.notice
               ? 'text-warning border-warning/30 bg-warning/10'
@@ -16099,7 +16101,7 @@ function ProviderManager({
           <div className="space-y-4 max-w-[760px]">
             <div className="settings-group-card space-y-2.5">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-[var(--fs-prose)] font-medium text-ink font-body">端点概要</span>
+                <span className="text-[length:var(--fs-prose)] font-medium text-ink font-body">端点概要</span>
                 {!isRestricted && (
                   <button
                     type="button"
@@ -16117,13 +16119,13 @@ function ProviderManager({
                         setInspectMode('create');
                       });
                     }}
-                    className="h-7 px-2.5 rounded-lg border border-canvas-deep text-[var(--fs-meta)] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body"
+                    className="h-7 px-2.5 rounded-lg border border-canvas-deep text-[length:var(--fs-meta)] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body"
                   >
                     复制为自定义 Provider
                   </button>
                 )}
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[var(--fs-meta)] font-body">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[length:var(--fs-meta)] font-body">
                 <div className="rounded-lg bg-canvas border border-canvas-deep px-3 py-2">
                   <div className="text-ink-faint">协议类型</div>
                   <div className="text-ink mt-0.5">{protocolLabelOf(inspectedRow)}</div>
@@ -16139,14 +16141,14 @@ function ProviderManager({
                   </div>
                 )}
               </div>
-              <p className="text-[var(--fs-meta)] text-ink-faint font-body">
+              <p className="text-[length:var(--fs-meta)] text-ink-faint font-body">
                 点击顶栏「设为当前使用」写入 <code className="font-mono">~/.claude/settings.json</code>（自动备份），对新发消息生效。
               </p>
             </div>
             {(inspectedRow.source === 'openai' || inspectedRow.source === 'ccswitch') && (
               <fieldset disabled={isRestricted} className={`min-w-0 border-0 p-0 m-0 ${isRestricted ? 'opacity-70' : ''}`}>
                 <div className="settings-group-card space-y-3">
-                  <div className="text-[var(--fs-prose)] font-medium text-ink font-body">模型与档位覆盖</div>
+                  <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">模型与档位覆盖</div>
                   {inspectedRow.source === 'openai' && <OpenAIModelManager provider={inspectedRow} onSaved={load} />}
                   <ProviderOverrideEditor provider={inspectedRow} override={overrides[inspectedRow.id]} onSaved={load} />
                 </div>
@@ -17755,7 +17757,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
     } catch (e) { confirmDialog('保存失败：' + e.message); }
     setBusy('');
   };
-  const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[var(--fs-ui)] text-ink focus:outline-none focus:border-accent';
+  const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[length:var(--fs-ui)] text-ink focus:outline-none focus:border-accent';
   const handleFormKeyDown = (e) => {
     if (isImeReactKeydown(e)) return;
     if (e.key === 'Escape' && e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')) {
@@ -18025,7 +18027,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
           {busy === 'test' ? '测试中…' : '测试连接'}
         </button>
         <button onClick={save} disabled={!!busy} data-testid="provider-save"
-          className="flex-1 px-3 py-2 text-[var(--fs-ui)] bg-accent text-on-accent rounded-lg disabled:opacity-50">
+          className="flex-1 px-3 py-2 text-[length:var(--fs-ui)] bg-accent text-on-accent rounded-lg disabled:opacity-50">
           {busy === 'save' ? '保存中…' : (isEdit ? '保存修改' : '保存')}
         </button>
       </div>
@@ -20722,7 +20724,7 @@ export default function App() {
             onClick={() => { setTourModal(true); setTourOpen(true); }}
             title="使用指引 — 分板块快速了解界面"
             aria-label="使用指引"
-            className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[var(--fs-ui)] font-body shrink-0"
+            className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[length:var(--fs-ui)] font-body shrink-0"
           >
             <HelpCircle size={16} className="shrink-0" />
             <span className="ctrl-label whitespace-nowrap">指引</span>
@@ -20737,7 +20739,7 @@ export default function App() {
               }}
               title="退出远程登录"
               aria-label="退出登录"
-              className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-error hover:bg-canvas-warm transition-colors flex items-center justify-center gap-1 text-[var(--fs-ui)] font-body shrink-0"
+              className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-error hover:bg-canvas-warm transition-colors flex items-center justify-center gap-1 text-[length:var(--fs-ui)] font-body shrink-0"
             >
               <LogOut size={16} className="shrink-0" />
               <span className="ctrl-label whitespace-nowrap">退出</span>

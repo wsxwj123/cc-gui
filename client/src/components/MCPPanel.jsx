@@ -162,6 +162,12 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
 
   // 读这个工作区的停用名单与连接状态(接口 2.1)。读失败:保留这个工作区上次读到的开合,列表上方显示原因。
   const readWsState = (cwd) => {
+    // 公网受限模式下 $HOME 内工作区路径会被脱敏折叠为 ~/...，非绝对路径跳过本机工作区探测避免 400
+    if (!cwd || !/^(?:\/|[A-Za-z]:[\\/])/.test(cwd)) {
+      wsReadSeq.current += 1;
+      setWsState(null);
+      return;
+    }
     const seq = ++wsReadSeq.current;
     const sid = wsSessionRef.current;
     const query = [`cwd=${encodeURIComponent(cwd)}`];

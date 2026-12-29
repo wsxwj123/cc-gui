@@ -412,7 +412,7 @@ export function SidebarQuickPanelsExpanded({
                   onClick={() => onTogglePanel(id)}
                   aria-pressed={active}
                   title={panelTooltip(id, isMac, statusInfo)}
-                  className={`cgui-nav-row-btn cgui-cds-soft cgui-cds-soft-accent flex-1 min-w-0 min-h-[var(--row-h)] px-2.5 py-0.5 rounded-[8px] flex items-center gap-2.5 text-left text-[var(--fs-prose)] font-body ${
+                  className={`cgui-nav-row-btn cgui-cds-soft cgui-cds-soft-accent flex-1 min-w-0 min-h-[var(--row-h)] px-2.5 py-0.5 rounded-[8px] flex items-center gap-2.5 text-left text-[length:var(--fs-prose)] font-body ${
                     active ? 'is-active text-ink font-medium' : 'text-ink-soft'
                   }`}
                 >
@@ -481,7 +481,7 @@ export function SidebarQuickPanelsExpanded({
             onClick={() => setMoreOpen((v) => !v)}
             aria-expanded={moreOpen}
             title={hiddenStatus ? `更多功能（${hiddenStatus.title}）` : '展开或收起更多快捷入口'}
-            className="flex-1 min-w-0 h-7 px-2 rounded-control text-[var(--fs-meta)] font-body text-ink-muted hover:text-ink cg-hover inline-flex items-center gap-1.5 transition-colors text-left"
+            className="flex-1 min-w-0 h-7 px-2 rounded-control text-[length:var(--fs-meta)] font-body text-ink-muted hover:text-ink cg-hover inline-flex items-center gap-1.5 transition-colors text-left"
           >
             <span className="truncate">{moreOpen ? '收起' : '更多'}</span>
             {!moreOpen && hiddenStatus && (
@@ -501,7 +501,7 @@ export function SidebarQuickPanelsExpanded({
           onClick={() => setCustomizing((v) => !v)}
           aria-expanded={customizing}
           title={customizing ? '完成自定义排序' : '自定义常驻入口与排序'}
-          className={`h-7 px-2 rounded-control text-[var(--fs-meta)] font-body shrink-0 transition-colors inline-flex items-center ${
+          className={`h-7 px-2 rounded-control text-[length:var(--fs-meta)] font-body shrink-0 transition-colors inline-flex items-center ${
             customizing ? 'text-accent font-medium cg-hover' : 'text-ink-muted hover:text-ink cg-hover'
           }`}
         >
@@ -524,7 +524,7 @@ export function SidebarQuickPanelsExpanded({
             return (
               <div
                 key={id}
-                data-testid={`more-panel-item-${id}`}
+                data-testid={`more-row-${id}`}
                 className="group/more relative flex items-center rounded-[8px] border border-canvas-deep/55 bg-canvas/40 min-w-0"
               >
                 <button
@@ -535,7 +535,7 @@ export function SidebarQuickPanelsExpanded({
                   onClick={() => onTogglePanel(id)}
                   aria-pressed={active}
                   title={panelTooltip(id, isMac, statusInfo)}
-                  className={`cgui-more-pill-btn cgui-cds-soft cgui-cds-soft-accent flex-1 min-w-0 h-[30px] pl-2.5 pr-1 rounded-[7px] flex items-center gap-1.5 text-left text-[var(--fs-ui)] font-body ${
+                  className={`cgui-more-pill-btn cgui-cds-soft cgui-cds-soft-accent flex-1 min-w-0 h-[30px] pl-2.5 pr-1 rounded-[7px] flex items-center gap-1.5 text-left text-[length:var(--fs-ui)] font-body ${
                     active ? 'is-active text-ink font-medium' : 'text-ink-soft'
                   }`}
                 >
@@ -570,7 +570,7 @@ export function SidebarQuickPanelsExpanded({
           data-testid="quick-panels-customize-add-list"
           className="pt-1.5 mt-1 border-t border-canvas-deep/40 space-y-1"
         >
-          <div className="px-1 text-[var(--fs-meta)] text-ink-faint font-body">可固定到常驻区</div>
+          <div className="px-1 text-[length:var(--fs-meta)] text-ink-faint font-body">可固定到常驻区</div>
           <div className="grid grid-cols-2 gap-1.5">
             {hiddenIds.map((id) => {
               const meta = PANEL_META[id];
@@ -592,7 +592,7 @@ export function SidebarQuickPanelsExpanded({
                     className="accent-accent shrink-0 cursor-pointer"
                   />
                   <Icon size={14} className="shrink-0 text-ink-muted" />
-                  <span className="text-[var(--fs-ui)] font-body text-ink-soft truncate">{meta.shortLabel}</span>
+                  <span className="text-[length:var(--fs-ui)] font-body text-ink-soft truncate">{meta.shortLabel}</span>
                 </div>
               );
             })}
@@ -607,7 +607,7 @@ export function SidebarQuickPanelsExpanded({
             data-cgui-dock-ctrl="1"
             data-testid="quick-panels-reset"
             onClick={handleReset}
-            className="h-6 px-2 rounded-control text-[var(--fs-meta)] text-ink-muted hover:text-ink cg-hover font-body inline-flex items-center gap-1 transition-colors"
+            className="h-6 px-2 rounded-control text-[length:var(--fs-meta)] text-ink-muted hover:text-ink cg-hover font-body inline-flex items-center gap-1 transition-colors"
           >
             <RotateCcw size={14} />
             <span>恢复默认</span>
@@ -645,7 +645,7 @@ export function SidebarFooter({
         aria-pressed={active}
         aria-label="设置"
         title={isMac ? '设置 (⌘,)' : '设置 (Ctrl+,)'}
-        className={`relative h-7 px-2 rounded-control transition-colors inline-flex items-center gap-1.5 text-[var(--fs-ui)] font-body shrink-0 ${
+        className={`relative h-7 px-2 rounded-control transition-colors inline-flex items-center gap-1.5 text-[length:var(--fs-ui)] font-body shrink-0 ${
           active
             ? 'bg-accent-subtle text-accent font-medium'
             : 'text-ink-muted hover:text-ink cg-hover'
@@ -802,7 +802,7 @@ export function SidebarCollapsedTopbarControls({
           closeToolsMenu(true);
         }}
         title={panelTooltip(id, isMac, statusInfo)}
-        className={`cgui-cds-soft cgui-cds-soft-accent w-full px-2.5 py-1.5 rounded-control flex items-center gap-2 text-left text-[var(--fs-ui)] font-body ${
+        className={`cgui-cds-soft cgui-cds-soft-accent w-full px-2.5 py-1.5 rounded-control flex items-center gap-2 text-left text-[length:var(--fs-ui)] font-body ${
           active ? 'text-ink font-medium' : 'text-ink-soft'
         }`}
       >
@@ -810,7 +810,7 @@ export function SidebarCollapsedTopbarControls({
         <span className="flex-1 min-w-0 truncate">{meta.navLabel}</span>
         <StatusDotBadge statusInfo={statusInfo} panelId={id} inlineBadge />
         {shortcut && (
-          <span className="text-[var(--fs-meta)] font-mono shrink-0 text-ink-faint">
+          <span className="text-[length:var(--fs-meta)] font-mono shrink-0 text-ink-faint">
             {shortcut}
           </span>
         )}
