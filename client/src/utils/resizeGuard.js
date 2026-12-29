@@ -86,6 +86,24 @@ function getDoc(doc) {
   return typeof document !== 'undefined' ? document : null;
 }
 
+/**
+ * r340: 判断当前是否挂载了第三方/自定义皮肤（需靠全局 CSSOM 槽位压过皮肤 !important）。
+ * 常规内置主题无 data-cgui-skin / [data-cgui-skin-style]，拖拽期直写目标节点内联样式，
+ * 避免每帧修改全局 <style> CSSStyleSheet 触发 WKWebView 全文档 Style Recalc。
+ */
+export function hasActiveCustomSkin(doc = null) {
+  const d = getDoc(doc);
+  if (!d) return false;
+  if (d.documentElement?.hasAttribute?.('data-cgui-skin')) return true;
+  const children = d.head?.children;
+  if (children) {
+    for (let i = 0; i < children.length; i += 1) {
+      if (children[i]?.hasAttribute?.('data-cgui-skin-style')) return true;
+    }
+  }
+  return false;
+}
+
 function getLiveStyleEl(doc) {
   const d = getDoc(doc);
   if (!d || !d.head) return null;

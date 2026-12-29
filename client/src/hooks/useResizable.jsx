@@ -1,6 +1,6 @@
 import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import { flushSync } from 'react-dom';
-import { beginResizeSession } from '../utils/resizeGuard.js';
+import { beginResizeSession, hasActiveCustomSkin } from '../utils/resizeGuard.js';
 
 function readUiZoom() {
   try {
@@ -96,16 +96,20 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
     let moved = false;
     let rafId = 0;
     let finished = false;
-    const useLiveSlot = liveSlot !== null && liveSlot !== undefined;
-    if (!useLiveSlot) setIsDragging(true);
+    const hasLiveSlot = liveSlot !== null && liveSlot !== undefined;
+    // r340: 仅存在第三方/自定义皮肤时走全局 CSSOM 槽位，常规内置主题直写目标节点内联样式（零全局 CSSStyleSheet 写入）
+    const useLiveSheet = hasLiveSlot && hasActiveCustomSkin();
+    const prevInlineVal = el ? el.style.getPropertyValue(prop) : '';
+    const prevInlinePrio = el ? el.style.getPropertyPriority(prop) : '';
+    if (!hasLiveSlot) setIsDragging(true);
     const resizeSession = beginResizeSession({ cursor: axis === 'x' ? 'col-resize' : 'row-resize' });
 
     const flushFrame = () => {
       rafId = 0;
-      if (liveSlot !== null && liveSlot !== undefined) {
+      if (useLiveSheet) {
         resizeSession.setLiveRule(liveSlot, prop, `${latest}px`, el);
       } else if (el) {
-        el.style[prop] = `${latest}px`;
+        el.style.setProperty(prop, `${latest}px`, 'important');
       } else {
         setSize(latest);
       }
@@ -118,10 +122,6 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
       if (next === latest) return;
       moved = true;
       latest = next;
-      if (useLiveSlot) {
-        resizeSession.setLiveRule(liveSlot, prop, `${next}px`, el);
-        return;
-      }
       if (!rafId) rafId = requestAnimationFrame(flushFrame);
     };
 
@@ -137,11 +137,12 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
       window.removeEventListener('blur', abortCleanup);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('keydown', onKeyDown, true);
-      if (restoreDom && el && (liveSlot === null || liveSlot === undefined)) {
-        el.style[prop] = `${startSize}px`;
+      if (restoreDom && el && !useLiveSheet) {
+        if (prevInlineVal) el.style.setProperty(prop, prevInlineVal, prevInlinePrio);
+        else el.style.removeProperty(prop);
       }
       resizeSession.release();
-      if (!useLiveSlot) setIsDragging(false);
+      if (!hasLiveSlot) setIsDragging(false);
       if (activeCleanupRef.current === abortCleanup) activeCleanupRef.current = null;
       try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
     };

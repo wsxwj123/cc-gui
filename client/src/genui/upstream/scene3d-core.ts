@@ -161,24 +161,30 @@ export async function mountScene(container: HTMLElement, scene: GenuiScene3D): P
   // Container-size sync: the panel is resizable and the window reflows, so a
   // fixed mount-time width drifts. Event-driven like the orbit — a resize
   // renders exactly once, an idle scene still costs nothing.
+  // Pause during panel drag and sync once on cgui:resize-end.
   let lastWidth = width
+  const syncSize = () => {
+    if (typeof document !== 'undefined' && document.documentElement?.hasAttribute('data-cgui-resizing')) return
+    const w = container.clientWidth
+    if (w <= 0 || container.clientHeight <= 0) return
+    if (w === lastWidth) return
+    lastWidth = w
+    renderer.setSize(w, height)
+    camera.aspect = w / height
+    camera.updateProjectionMatrix()
+    renderer.render(threeScene, camera)
+  }
   const observer = typeof ResizeObserver !== 'undefined'
-    ? new ResizeObserver(() => {
-      const w = container.clientWidth || 420
-      if (w === lastWidth) return
-      lastWidth = w
-      renderer.setSize(w, height)
-      camera.aspect = w / height
-      camera.updateProjectionMatrix()
-      renderer.render(threeScene, camera)
-    })
+    ? new ResizeObserver(syncSize)
     : null
   observer?.observe(container)
+  if (typeof window !== 'undefined') window.addEventListener('cgui:resize-end', syncSize)
 
   orbit() // initial render; afterwards only interactions re-render.
 
   return () => {
     observer?.disconnect()
+    if (typeof window !== 'undefined') window.removeEventListener('cgui:resize-end', syncSize)
     canvas.removeEventListener('pointerdown', onPointerDown)
     canvas.removeEventListener('pointermove', onPointerMove)
     canvas.removeEventListener('pointerup', onPointerEnd)

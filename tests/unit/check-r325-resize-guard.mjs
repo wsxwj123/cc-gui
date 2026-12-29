@@ -16,6 +16,7 @@ import {
   ensureResizeLiveStyle,
   ensureResizeStylesOnTop,
   beginResizeSession,
+  hasActiveCustomSkin,
   setLiveRule,
   setPersistentLiveRule,
   forceResetResizeSessions,
@@ -208,6 +209,18 @@ assert.match(guardCss, /artifact-dock.*canvas/);
     '800px !important',
     '拖拽结束 release() 不得清除常驻 SINGLE_CHAT_PANE_W 槽位',
   );
+
+  // 2c. r340: hasActiveCustomSkin 精确区分常规主题与自定义皮肤
+  const cleanDoc = createMockDoc();
+  assert.equal(hasActiveCustomSkin(cleanDoc), false, '无皮肤属性与皮肤样式节点时应判为常规内置主题');
+  cleanDoc.documentElement.setAttribute('data-cgui-skin', 'black-myth');
+  assert.equal(hasActiveCustomSkin(cleanDoc), true, '挂载 data-cgui-skin 时应走自定义皮肤 CSSOM 通道');
+  cleanDoc.documentElement.removeAttribute('data-cgui-skin');
+  assert.equal(hasActiveCustomSkin(cleanDoc), false);
+  const styleSkin = cleanDoc.createElement('style');
+  styleSkin.setAttribute('data-cgui-skin-style', 'custom');
+  cleanDoc.head.appendChild(styleSkin);
+  assert.equal(hasActiveCustomSkin(cleanDoc), true, '存在 data-cgui-skin-style 样式节点时应判为自定义皮肤');
 }
 
 // 3. 源码审计：4 条拖拽链路 + 左键防护(e.button !== 0) + 3 处宿主 RO 封堵 + skins.js + 5 套内置皮肤
@@ -234,6 +247,57 @@ assert.match(guardCss, /artifact-dock.*canvas/);
     const js = readFileSync(join(ROOT, `client/src/builtin-skins/${skin}/client.js`), 'utf8');
     assert.match(js, /data-cgui-resizing/, `${skin}/client.js 须包含拖拽期跳帧守卫`);
   }
+
+  // 4. r340 拖拽流畅根治守卫：4 条链路 rAF 合批 + 常规主题走内联、syncPaneW 与 6 处重型面板 RO 暂停 + 历史消息 content-visibility
+  for (const [label, src] of [
+    ['useResizable', resizable],
+    ['useLayoutBudget', layoutBudget],
+    ['ChatWidthResizeHandles', handles],
+    ['App(SplitMain)', app],
+  ]) {
+    assert.match(src, /hasActiveCustomSkin\(/, `${label} 须按 hasActiveCustomSkin 分流常规主题与第三方皮肤`);
+    assert.match(src, /requestAnimationFrame\(flushFrame\)/, `${label} 须恢复 rAF 单帧合批`);
+    assert.match(src, /cancelAnimationFrame\(rafId\)/, `${label} 清理阶段须 cancelAnimationFrame`);
+  }
+  assert.match(app, /const syncPaneW = \(\) => \{\s*(?:\/\/[^\n]*\n\s*)*if \(document\.documentElement\?\.hasAttribute\('data-cgui-resizing'\)\) return;/);
+  for (const rel of [
+    'client/src/components/ArtifactsPanel.jsx',
+    'client/src/components/TerminalPanel.jsx',
+    'client/src/components/HomeUsage.jsx',
+    'client/src/components/WebPreviewPanel.jsx',
+    'client/src/genui/upstream/EChartNode.tsx',
+    'client/src/genui/upstream/scene3d-core.ts',
+  ]) {
+    const src = readFileSync(join(ROOT, rel), 'utf8');
+    assert.match(src, /hasAttribute\('data-cgui-resizing'\)/, `${rel} RO 须在拖拽期早退暂停`);
+    assert.match(src, /addEventListener\('cgui:resize-end'/, `${rel} 须在松手后通过 cgui:resize-end 一次性同步`);
+  }
+  const msgList = readFileSync(join(ROOT, 'client/src/components/MessageList.jsx'), 'utf8');
+  const css = readFileSync(join(ROOT, 'client/src/index.css'), 'utf8');
+  const chatSearch = readFileSync(join(ROOT, 'client/src/components/ChatSearch.jsx'), 'utf8');
+  const echartSrc = readFileSync(join(ROOT, 'client/src/genui/upstream/EChartNode.tsx'), 'utf8');
+  const scene3dSrc = readFileSync(join(ROOT, 'client/src/genui/upstream/scene3d-core.ts'), 'utf8');
+
+  assert.match(msgList, /chat-turn-block/);
+  assert.match(
+    css,
+    /\.chat-turn-block\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-height:\s*180px;[^}]*contain-intrinsic-height:\s*auto 180px;/s,
+    '.chat-turn-block 须启用 content-visibility: auto 与仅约束垂直轴的 contain-intrinsic-height',
+  );
+  assert.doesNotMatch(
+    css.slice(css.indexOf('.chat-turn-block'), css.indexOf('}', css.indexOf('.chat-turn-block')) + 1),
+    /contain-intrinsic-size/,
+    '.chat-turn-block 不得使用单值简写 contain-intrinsic-size 以免误约束水平固有宽',
+  );
+  // R1 重要项守卫：GenUI 屏外跳过态 0×0 尺寸早退 + ChatSearch / cgui:jump-to-turn 二次收敛与清理 + 胶囊首帧预填
+  assert.match(echartSrc, /if \(el\.clientWidth <= 0 \|\| el\.clientHeight <= 0\) return/, 'EChartNode 须拦截屏外 0×0 重绘');
+  assert.match(scene3dSrc, /const w = container\.clientWidth\s*\n\s*if \(w <= 0 \|\| container\.clientHeight <= 0\) return/, 'scene3d-core syncSize 须拦截屏外 0×0，严禁回落 420');
+  assert.match(chatSearch, /cancelScrollRafs/, 'ChatSearch 须集中取消挂起 rAF 防竞态回拉');
+  assert.match(chatSearch, /settleRafRef\.current = requestAnimationFrame\(settle\)/, 'ChatSearch 须在跳过块滚入视口后安排二次收敛 rAF');
+  assert.match(chatSearch, /!scroller\.isConnected[\s\S]*!sc\.isConnected/, 'ChatSearch 二次收敛须校验节点与容器 isConnected');
+  assert.match(app, /if \(settleScrollRaf\) \{ cancelAnimationFrame\(settleScrollRaf\); settleScrollRaf = 0; \}/, 'cgui:jump-to-turn 须在 cancelPending 中清理二次收敛 rAF');
+  assert.match(app, /if \(!node\.isConnected \|\| !scrollEl\.isConnected\) return;[\s\S]*Math\.abs\(scrollEl\.scrollTop - settledTop\) >= 2/, 'cgui:jump-to-turn 须在解除 skipped 后复核偏移并校正 >= 2px 偏差');
+  assert.match(handles, /badgeEl\.textContent = `\$\{latestW\}px`;\s*\n\s*badgeEl\.classList\.add\('visible'\);/, 'ChatWidthResizeHandles 首帧显胶囊前须同步预填宽文本');
 }
 
 console.log('check-r325-resize-guard: all passed');

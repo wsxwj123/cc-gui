@@ -135,7 +135,7 @@ import { extractTurnReplySummary } from './utils/turnWave.js';
 import ChatWidthResizeHandles from './components/ChatWidthResizeHandles.jsx';
 import { STORAGE_KEY_CHAT_CONTENT_WIDTH, readChatContentWidth, applyChatContentWidth } from './utils/chatWidth.js';
 import { FONT_SCALES, applyFontScaleToDocument } from './utils/fontScale.js';
-import { beginResizeSession, clearLiveSlots, RESIZE_SLOTS, setPersistentLiveRule } from './utils/resizeGuard.js';
+import { beginResizeSession, clearLiveSlots, hasActiveCustomSkin, RESIZE_SLOTS, setPersistentLiveRule } from './utils/resizeGuard.js';
 import { LoadingMark } from './components/LoadingBits.jsx';
 import { LiveStatusLine } from './components/LiveStatusLine.jsx';
 import { liveStatusLabel, isLiveLineHostedByGroup, formatHookHeartbeatStatus, formatApiRetryStatus } from './utils/liveStatus.js';
@@ -2144,12 +2144,27 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     let latestWidths = startPaneWidths;
     const maxOverflowPanePx = Math.max(1200, Math.round(rowEl?.clientWidth || 1200));
     let moved = false;
+    let rafId = 0;
     const leftSlot = RESIZE_SLOTS.PANE_BASE + leftIdx;
     const rightSlot = RESIZE_SLOTS.PANE_BASE + rightIdx;
+    const useLiveSheet = hasActiveCustomSkin();
+    const prevLeftFlex = leftNode.style.getPropertyValue('flex-grow');
+    const prevLeftFlexPrio = leftNode.style.getPropertyPriority('flex-grow');
+    const prevRightFlex = rightNode.style.getPropertyValue('flex-grow');
+    const prevRightFlexPrio = rightNode.style.getPropertyPriority('flex-grow');
+    const prevLeftMinW = leftNode.style.getPropertyValue('min-width');
+    const prevLeftMinWPrio = leftNode.style.getPropertyPriority('min-width');
+    const prevRightMinW = rightNode.style.getPropertyValue('min-width');
+    const prevRightMinWPrio = rightNode.style.getPropertyPriority('min-width');
+    const restoreProp = (node, prop, val, prio) => {
+      if (val) node.style.setProperty(prop, val, prio);
+      else node.style.removeProperty(prop);
+    };
     const resizeSession = beginResizeSession({ cursor: 'col-resize' });
 
     const applyLiveFlexGrow = (arr, widthsArr = null) => {
-      if (Array.isArray(arr)) {
+      if (!Array.isArray(arr)) return;
+      if (useLiveSheet) {
         if (Number.isFinite(arr[leftIdx])) {
           resizeSession.setLiveRule(leftSlot, 'flex-grow', String(arr[leftIdx]), leftNode);
         }
@@ -2164,7 +2179,27 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
             resizeSession.setLiveRule(rightSlot, 'min-width', `${widthsArr[rightIdx]}px`, rightNode);
           }
         }
+        return;
       }
+      if (Number.isFinite(arr[leftIdx])) {
+        leftNode.style.setProperty('flex-grow', String(arr[leftIdx]), 'important');
+      }
+      if (Number.isFinite(arr[rightIdx])) {
+        rightNode.style.setProperty('flex-grow', String(arr[rightIdx]), 'important');
+      }
+      if (isOverflowDrag && Array.isArray(widthsArr)) {
+        if (Number.isFinite(widthsArr[leftIdx])) {
+          leftNode.style.setProperty('min-width', `${widthsArr[leftIdx]}px`, 'important');
+        }
+        if (Number.isFinite(widthsArr[rightIdx])) {
+          rightNode.style.setProperty('min-width', `${widthsArr[rightIdx]}px`, 'important');
+        }
+      }
+    };
+
+    const flushFrame = () => {
+      rafId = 0;
+      applyLiveFlexGrow(latestWeights, latestWidths);
     };
 
     const onMove = (ev) => {
@@ -2203,11 +2238,15 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
         next = base;
       }
       latestWeights = next;
-      applyLiveFlexGrow(next, latestWidths);
+      if (!rafId) rafId = requestAnimationFrame(flushFrame);
     };
 
     let finished = false;
-    const cleanup = () => {
+    const cleanup = (restoreDom = false) => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       document.removeEventListener('pointerup', onUp);
@@ -2215,6 +2254,14 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
       window.removeEventListener('blur', abortCleanup);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('keydown', onKeyDown, true);
+      if (restoreDom && !useLiveSheet) {
+        restoreProp(leftNode, 'flex-grow', prevLeftFlex, prevLeftFlexPrio);
+        restoreProp(rightNode, 'flex-grow', prevRightFlex, prevRightFlexPrio);
+        if (isOverflowDrag) {
+          restoreProp(leftNode, 'min-width', prevLeftMinW, prevLeftMinWPrio);
+          restoreProp(rightNode, 'min-width', prevRightMinW, prevRightMinWPrio);
+        }
+      }
       resizeSession.release();
       if (activeSplitDragCleanupRef.current === abortCleanup) activeSplitDragCleanupRef.current = null;
       try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
@@ -2223,7 +2270,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     const abortCleanup = () => {
       if (finished) return;
       finished = true;
-      cleanup();
+      cleanup(true);
     };
 
     const onVisibilityChange = () => {
@@ -2241,10 +2288,18 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
       if (finished) return;
       finished = true;
       if (!moved) {
-        cleanup();
+        cleanup(false);
         return;
       }
       const saved = writePaneWeightsForCount(paneCount, latestWeights);
+      if (!useLiveSheet) {
+        if (Number.isFinite(saved[leftIdx])) leftNode.style.setProperty('flex-grow', String(saved[leftIdx]));
+        if (Number.isFinite(saved[rightIdx])) rightNode.style.setProperty('flex-grow', String(saved[rightIdx]));
+        if (isOverflowDrag) {
+          restoreProp(leftNode, 'min-width', prevLeftMinW, prevLeftMinWPrio);
+          restoreProp(rightNode, 'min-width', prevRightMinW, prevRightMinWPrio);
+        }
+      }
       try {
         flushSync(() => {
           weightsRef.current = saved;
@@ -2254,7 +2309,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
         weightsRef.current = saved;
         setWeights(saved);
       }
-      cleanup();
+      cleanup(false);
     };
 
     activeSplitDragCleanupRef.current = abortCleanup;
@@ -5192,6 +5247,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const el = singleChatEl;
     let lastW = 0;
     const syncPaneW = () => {
+      // r340: 拖拽期间跳过 --cgui-pane-w 写入，避免拖 1px 引发长会话二次全树重排；松手由 cgui:resize-end 一次性同步。
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       const w = Math.round(el.clientWidth || 0);
       if (w > 0 && w !== lastW) {
         lastW = w;
@@ -12649,6 +12706,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   useEffect(() => {
     let waitVisibleRaf = 0;
     let waitMountRaf = 0;
+    let settleScrollRaf = 0;
     let highlightTimer = 0;
     let highlightCleanup = null;
 
@@ -12666,6 +12724,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const cancelPending = () => {
       if (waitVisibleRaf) { cancelAnimationFrame(waitVisibleRaf); waitVisibleRaf = 0; }
       if (waitMountRaf) { cancelAnimationFrame(waitMountRaf); waitMountRaf = 0; }
+      if (settleScrollRaf) { cancelAnimationFrame(settleScrollRaf); settleScrollRaf = 0; }
     };
 
     const applyHighlight = (node) => {
@@ -12791,6 +12850,24 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             const top = Math.max(0, relativeOffsetTop(node, scrollEl) - 16);
             scrollEl.scrollTop = top;
             applyHighlight(node);
+            // r340: 历史消息块启用 content-visibility: auto 时，滚入视口解除 skipped 后高度可能修正，
+            // 补 2 帧 rAF 复核真实偏移（偏差 >= 2px 时校正），并纳入 cancelPending 防止重入/卸载残留。
+            let settleFramesLeft = 2;
+            const settleScroll = () => {
+              settleScrollRaf = 0;
+              const curCtx = jumpTurnCtxRef.current;
+              if (!curCtx || curCtx.sessionId !== expectedSid) return;
+              if (!node.isConnected || !scrollEl.isConnected) return;
+              const settledTop = Math.max(0, relativeOffsetTop(node, scrollEl) - 16);
+              if (Math.abs(scrollEl.scrollTop - settledTop) >= 2) {
+                scrollEl.scrollTop = settledTop;
+              }
+              settleFramesLeft -= 1;
+              if (settleFramesLeft > 0) {
+                settleScrollRaf = requestAnimationFrame(settleScroll);
+              }
+            };
+            settleScrollRaf = requestAnimationFrame(settleScroll);
             return;
           }
           if (mountTries < 12) {

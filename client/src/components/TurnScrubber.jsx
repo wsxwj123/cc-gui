@@ -281,6 +281,8 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
       }
       if (t0 == null) t0 = ts;
       const p = Math.min(1, (ts - t0) / dur);
+      // r340: 历史消息块启用 content-visibility: auto 时，视口上方块实测高度可能在滚动过程中更新，
+      // 每帧重读 node.offsetTop 并在末尾对齐真实位置，确保跳转精准无偏差。
       const liveTarget = Math.max(0, node.offsetTop - 8);
       el.scrollTop = start + (liveTarget - start) * ease(p);
       if (p < 1) {

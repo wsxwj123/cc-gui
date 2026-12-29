@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { beginResizeSession, RESIZE_SLOTS } from '../utils/resizeGuard.js';
+import { beginResizeSession, hasActiveCustomSkin, RESIZE_SLOTS } from '../utils/resizeGuard.js';
 import {
   MIN_PANEL_WIDTH,
   MAX_PANEL_WIDTH,
@@ -229,7 +229,20 @@ export function useLayoutBudget({
     } catch {}
     let latestW = startW;
     let moved = false;
+    let rafId = 0;
+    const useLiveSheet = hasActiveCustomSkin();
+    const prevInlineW = shellEl ? shellEl.style.getPropertyValue('width') : '';
+    const prevInlinePrio = shellEl ? shellEl.style.getPropertyPriority('width') : '';
     const resizeSession = beginResizeSession({ cursor: 'col-resize' });
+
+    const flushFrame = () => {
+      rafId = 0;
+      if (useLiveSheet) {
+        resizeSession.setLiveRule(RESIZE_SLOTS.RIGHT_PANEL, 'width', `${latestW}px`, shellEl);
+      } else if (shellEl) {
+        shellEl.style.setProperty('width', `${latestW}px`, 'important');
+      }
+    };
 
     const onMove = (ev) => {
       const delta = (ev.clientX - startX) / zoom;
@@ -237,11 +250,15 @@ export function useLayoutBudget({
       if (nextW === latestW) return;
       moved = true;
       latestW = nextW;
-      resizeSession.setLiveRule(RESIZE_SLOTS.RIGHT_PANEL, 'width', `${nextW}px`, shellEl);
+      if (!rafId) rafId = requestAnimationFrame(flushFrame);
     };
 
     let finished = false;
-    const cleanupListeners = () => {
+    const cleanupListeners = (restoreDom = false) => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       document.removeEventListener('pointerup', onUp);
@@ -249,6 +266,10 @@ export function useLayoutBudget({
       window.removeEventListener('blur', abortCleanup);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('keydown', onKeyDown, true);
+      if (restoreDom && shellEl && !useLiveSheet) {
+        if (prevInlineW) shellEl.style.setProperty('width', prevInlineW, prevInlinePrio);
+        else shellEl.style.removeProperty('width');
+      }
       resizeSession.release();
       if (activeDragCleanupRef.current === abortCleanup) {
         activeDragCleanupRef.current = null;
@@ -259,7 +280,7 @@ export function useLayoutBudget({
     const abortCleanup = () => {
       if (finished) return;
       finished = true;
-      cleanupListeners();
+      cleanupListeners(true);
     };
 
     const onVisibilityChange = () => {
@@ -277,7 +298,7 @@ export function useLayoutBudget({
       if (finished) return;
       finished = true;
       if (!moved && latestW === startW) {
-        cleanupListeners();
+        cleanupListeners(false);
         return;
       }
       const commitW = Math.min(latestW, maxDragW);
@@ -293,7 +314,7 @@ export function useLayoutBudget({
         setRightWidth(saved);
       }
       if (shellEl) shellEl.style.setProperty('width', `${commitW}px`, 'important');
-      cleanupListeners();
+      cleanupListeners(false);
     };
 
     activeDragCleanupRef.current = abortCleanup;
@@ -315,6 +336,7 @@ export function useLayoutBudget({
     setRightWidth(saved);
     const shellEl = rightShellRef?.current;
     if (shellEl) shellEl.style.setProperty('width', `${saved}px`, 'important');
+    try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
   }, [rightShellRef]);
 
   return {

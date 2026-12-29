@@ -684,7 +684,10 @@ await check('前端 3 项筛选、计划文件隐藏文件树、4 处分隔条�
   // useResizable 四元组、零位移保护、先写最终 DOM 再派发 cgui:resize-end、resetSize、testId/ariaLabel
   assert.match(resizableSrc, /return \[size, onMouseDown, resetSize, isDragging\]/);
   assert.match(resizableSrc, /if \(!moved && latest === startSize\)/);
-  assert.match(resizableSrc, /if \(el\) el\.style\[prop\] = `\$\{latest\}px`;\s*\n\s*cleanup\(false\);/);
+  assert.match(
+    resizableSrc,
+    /if \(el\) el\.style(?:\[prop\] = `\$\{latest\}px`|\.setProperty\(prop, `\$\{latest\}px`, 'important'\));\s*\n\s*cleanup\(false\);/,
+  );
   assert.match(resizableSrc, /data-testid=\{testId\}/);
   assert.match(resizableSrc, /aria-label=\{ariaLabel\}/);
 

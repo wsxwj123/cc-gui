@@ -188,8 +188,16 @@ export const MessageList = React.memo(function MessageList({ messages, onRetryTu
     }
     return cb;
   };
-  return messages.map((msg, i) => (
-    <div key={msg.uuid || i} data-turn-uuid={msg.uuid} data-turn-role={msg.type}>
+  return messages.map((msg, i) => {
+    const isLive = Boolean((liveActiveUuid && msg.uuid === liveActiveUuid) || (liveHostUuid && msg.uuid === liveHostUuid));
+    return (
+    <div
+      key={msg.uuid || i}
+      data-turn-uuid={msg.uuid}
+      data-turn-role={msg.type}
+      data-cgui="turn-item"
+      className={!isLive ? 'chat-turn-block' : undefined}
+    >
       {msg.type === 'compact'
         ? <CompactDivider />
         : msg.type === 'goal'
@@ -227,5 +235,6 @@ export const MessageList = React.memo(function MessageList({ messages, onRetryTu
             onRollback={msg.type === 'user' ? onRollback : undefined}
             onFork={msg.type === 'user' && !msg.steered ? onFork : undefined} />}
     </div>
-  ));
+    );
+  });
 });
