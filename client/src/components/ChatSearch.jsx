@@ -272,7 +272,7 @@ export default function ChatSearch({ containerRef, onClose, scope = null }) {
           否则 300+ 条会话里搜不到旧消息时用户无从知道原因。 */}
       {scope && scope.total > scope.loaded && (
         <div data-cgui="chat-search-scope"
-          className="flex items-center gap-2 border-t border-black/5 mt-1 pt-1 pr-2 text-[0.6875rem] leading-snug font-body text-ink-faint min-w-0">
+          className="flex items-center gap-2 border-t border-black/5 mt-1 pt-1 pr-2 text-[0.75rem] leading-snug font-body text-ink-faint min-w-0">
           <span className="shrink-0" title="窗内检索只扫描已挂载的消息行;更早的消息尚未加载">
             搜索范围：已加载 {scope.loaded}/{scope.total} 条
           </span>

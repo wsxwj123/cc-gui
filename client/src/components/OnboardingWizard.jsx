@@ -763,7 +763,7 @@ export default function OnboardingWizard() {
                                   type="button"
                                   data-testid={`onboarding-proto-${g.key}-anthropic`}
                                   onClick={() => selectPreset(g.anthropic.id)}
-                                  className={`px-1.5 py-0.5 rounded text-[0.6875rem] font-body border ${
+                                  className={`px-1.5 py-0.5 rounded text-[0.75rem] font-body border ${
                                     isSelected && currentProto === 'anthropic'
                                       ? 'border-accent bg-accent text-on-accent'
                                       : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
@@ -775,7 +775,7 @@ export default function OnboardingWizard() {
                                   type="button"
                                   data-testid={`onboarding-proto-${g.key}-openai`}
                                   onClick={() => selectPreset(g.openai.id)}
-                                  className={`px-1.5 py-0.5 rounded text-[0.6875rem] font-body border ${
+                                  className={`px-1.5 py-0.5 rounded text-[0.75rem] font-body border ${
                                     isSelected && currentProto === 'openai'
                                       ? 'border-accent bg-accent text-on-accent'
                                       : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'

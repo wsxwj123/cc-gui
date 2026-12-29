@@ -225,7 +225,7 @@ function InlineMediaVideo({ streamUrl, fileName, path, workspaceRoot }) {
               e.stopPropagation();
               openInlineMediaInFilePanel({ path, workspaceRoot });
             }}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.7rem] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
             title="在右侧文件面板打开"
           >
             <FolderOpen size={11} />
@@ -307,7 +307,7 @@ function InlineMediaAudio({ streamUrl, fileName, path, workspaceRoot }) {
               e.stopPropagation();
               openInlineMediaInFilePanel({ path, workspaceRoot });
             }}
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.7rem] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
             title="在右侧文件面板打开"
           >
             <FolderOpen size={11} />
@@ -356,10 +356,10 @@ function RemoteMediaBlockedCard({ target, alt, onConfirmImage }) {
             </span>
             {alt && <span className="text-[0.75rem] text-ink-muted truncate max-w-[240px]">({alt})</span>}
           </span>
-          <span className="block text-[0.72rem] font-mono text-ink-muted truncate" title={`${target.displayOrigin}${target.displayPath}`}>
+          <span className="block text-[0.75rem] font-mono text-ink-muted truncate" title={`${target.displayOrigin}${target.displayPath}`}>
             来源：{target.displayOrigin}{target.displayPath}
           </span>
-          <span className="block text-[0.72rem] text-ink-faint">
+          <span className="block text-[0.75rem] text-ink-faint">
             {isAv
               ? '为防止外部媒体外带隐私或 Referer，外链音视频不在消息流内联播放，可复制链接或在外部浏览器打开。'
               : '默认阻断外链请求以防止提示词注入外带信息；确认来源可信后再加载（不携带 Referer）。'}
@@ -513,7 +513,7 @@ function LoadedLocalImageCard({
         />
       </span>
       {showOpenBtn && (
-        <span className="flex items-center justify-between gap-2 px-2 py-1 border-t border-canvas-deep/60 bg-canvas-warm/80 text-[0.7rem] text-ink-soft min-w-0">
+        <span className="flex items-center justify-between gap-2 px-2 py-1 border-t border-canvas-deep/60 bg-canvas-warm/80 text-[0.75rem] text-ink-soft min-w-0">
           <span className="truncate font-mono max-w-[180px]" title={path || fileName}>{fileName || alt || '图片'}</span>
           <button
             type="button"
@@ -524,7 +524,7 @@ function LoadedLocalImageCard({
             }}
             title="在右侧文件面板打开"
             aria-label="在右侧文件面板打开"
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.7rem] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
           >
             <FolderOpen size={11} />
             <span>打开</span>

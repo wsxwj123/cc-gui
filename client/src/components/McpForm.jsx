@@ -436,10 +436,10 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                             className="w-full text-left px-3 py-2 hover:bg-canvas-warm transition-colors">
                             <div className="flex items-center gap-2">
                               <span className="text-[0.8125rem] font-medium text-ink font-body truncate">{it.id || it.name}</span>
-                              <span className="shrink-0 text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
+                              <span className="shrink-0 text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
                                 {it.kind === 'remote' ? `远程 ${it.transport}` : it.kind}
                               </span>
-                              {it.version && <span className="shrink-0 text-[0.6875rem] text-ink-ghost font-mono">v{it.version}</span>}
+                              {it.version && <span className="shrink-0 text-[0.75rem] text-ink-ghost font-mono">v{it.version}</span>}
                             </div>
                             {it.description && <div className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5 line-clamp-2">{it.description}</div>}
                           </button>
@@ -600,7 +600,7 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                           <div className="flex items-center gap-1 min-w-0">
                             <span className={`text-[0.8125rem] font-mono truncate ${t.enabled === false ? 'text-ink-faint' : 'text-ink'}`}>{t.name}</span>
                             {toolAnnotationTags(t).map((tag) => (
-                              <span key={tag} className="shrink-0 text-[0.6875rem] px-1 py-px rounded bg-canvas-deep text-ink-faint font-body">{tag}</span>
+                              <span key={tag} className="shrink-0 text-[0.75rem] px-1 py-px rounded bg-canvas-deep text-ink-faint font-body">{tag}</span>
                             ))}
                           </div>
                           {t.description && <div className="text-[0.75rem] text-ink-faint leading-snug line-clamp-2">{t.description}</div>}

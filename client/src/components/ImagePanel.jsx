@@ -632,7 +632,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
                 className={`px-2 py-1 rounded-md border text-[0.75rem] font-body leading-tight ${form.size === r ? 'border-accent bg-accent/10 text-ink' : 'border-canvas-deep text-ink-soft hover:bg-canvas-deep/60'}`}
               >
                 <span className="block font-mono">{r}</span>
-                <span className="block text-[0.6875rem] text-ink-faint">{use}</span>
+                <span className="block text-[0.75rem] text-ink-faint">{use}</span>
               </button>
             ))}
           </div>
@@ -670,7 +670,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
                 className={`px-2 py-1 rounded-md border text-[0.75rem] font-body leading-tight ${form.size === r ? 'border-accent bg-accent/10 text-ink' : 'border-canvas-deep text-ink-soft hover:bg-canvas-deep/60'}`}
               >
                 <span className="block font-mono">{r}</span>
-                <span className="block text-[0.6875rem] text-ink-faint">{use}</span>
+                <span className="block text-[0.75rem] text-ink-faint">{use}</span>
               </button>
             ))}
           </div>
@@ -1544,7 +1544,7 @@ export default function ImagePanel() {
       ? fromButtons
       : (isProxyGrid ? mjActionsFor({ buttons: [], protocol: protocolOf(h), imageCount: MJ_GRID_POSITIONS.length }) : []);
     if (!acts.length) {
-      return <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">{MJ_NO_UPSCALE_NOTE}</div>;
+      return <div className="text-[0.75rem] text-ink-faint font-body leading-snug">{MJ_NO_UPSCALE_NOTE}</div>;
     }
     return (
       <div className="space-y-1">
@@ -1560,12 +1560,12 @@ export default function ImagePanel() {
                 : (act.kind === 'upscale'
                   ? `${act.label}：由上游按原图重绘出更大的图，结果记为新任务（要计费）`
                   : `${act.label}：结果记为新任务（要计费）`)}
-              className="px-1.5 py-0.5 rounded border border-canvas-deep text-[0.6875rem] text-ink-soft font-body hover:bg-accent hover:text-on-accent disabled:opacity-50"
+              className="px-1.5 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-soft font-body hover:bg-accent hover:text-on-accent disabled:opacity-50"
             >{act.label}{act.mode === 'index' ? ` ${MJ_ACTION_TAG[act.kind] || ''}${act.index}` : ''}</button>
           ))}
         </div>
         {!acts.some((a) => a.kind === 'upscale') && (
-          <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">{MJ_NO_UPSCALE_NOTE}</div>
+          <div className="text-[0.75rem] text-ink-faint font-body leading-snug">{MJ_NO_UPSCALE_NOTE}</div>
         )}
       </div>
     );
@@ -1613,7 +1613,7 @@ export default function ImagePanel() {
                     title={act.kind === 'pick'
                       ? `${act.label}：取出四宫格里的第 ${i + 1} 张（${MJ_GRID_POSITIONS[i] || ''}）。${MJ_PICK_NOTE}结果记为新任务`
                       : `${act.label}：以第 ${i + 1} 张（${MJ_GRID_POSITIONS[i] || ''}）为基础重新生成一组，结果记为新任务`}
-                    className="flex-1 py-0.5 bg-canvas-deep/85 text-[0.6875rem] text-ink font-body hover:bg-accent hover:text-on-accent disabled:opacity-50"
+                    className="flex-1 py-0.5 bg-canvas-deep/85 text-[0.75rem] text-ink font-body hover:bg-accent hover:text-on-accent disabled:opacity-50"
                   >{act.label}</button>
                 ))}
               </div>
@@ -2145,13 +2145,13 @@ export default function ImagePanel() {
                   ) : (
                     <>
                       <span className="text-[0.75rem] text-error font-body break-all line-clamp-5">{h.error || STATUS_LABEL[h.status] || h.status}</span>
-                      {h.status === 'cancelled' && <span className="text-[0.6875rem] text-ink-faint font-body leading-snug break-all">{CANCEL_NOTE}</span>}
+                      {h.status === 'cancelled' && <span className="text-[0.75rem] text-ink-faint font-body leading-snug break-all">{CANCEL_NOTE}</span>}
                     </>
                   )}
                 </div>
               )}
               <div className="px-1.5 py-1 space-y-1">
-                {h.speedNote ? <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">{h.speedNote}</div> : null}
+                {h.speedNote ? <div className="text-[0.75rem] text-ink-faint font-body leading-snug">{h.speedNote}</div> : null}
                 {imageStrip(h)}
                 {mjSoloBar(h)}
                 <div className="flex items-start gap-1">
@@ -2166,7 +2166,7 @@ export default function ImagePanel() {
                   )}
                   <div className="text-[0.75rem] text-ink font-body truncate flex-1" title={h.prompt}>{h.prompt}</div>
                 </div>
-                <div className="text-[0.6875rem] text-ink-faint font-body truncate">
+                <div className="text-[0.75rem] text-ink-faint font-body truncate">
                   {h.refs?.length ? <span className="mr-1 px-1 rounded bg-canvas-deep/60 text-ink-soft">图生图</span> : null}
                   {/* r82:一个任务可能出多张图,预览只显示第一张 —— 张数写出来,否则用户
                       不知道保存目录里还多了几个文件。 */}
@@ -2218,7 +2218,7 @@ export default function ImagePanel() {
                   {h.startedAt ? ` · ${shortTime(h.startedAt)}` : ''}
                 </div>
                 {errorDetail(h)}
-                {h.speedNote ? <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">{h.speedNote}</div> : null}
+                {h.speedNote ? <div className="text-[0.75rem] text-ink-faint font-body leading-snug">{h.speedNote}</div> : null}
                 {imageStrip(h)}
                 {mjSoloBar(h)}
               </div>
@@ -2292,7 +2292,7 @@ export default function ImagePanel() {
             style={{ width: 'var(--cgui-dim-sub-img-hist-w, 176px)' }}
             className="shrink-0 min-w-0 h-full overflow-y-auto border-l border-canvas-deep/60 bg-canvas-warm/25 p-2 space-y-2"
           >
-            <div className="text-[0.6875rem] font-body text-ink-faint px-1">历史画廊（{history.length}）</div>
+            <div className="text-[0.75rem] font-body text-ink-faint px-1">历史画廊（{history.length}）</div>
             {ordered.slice(0, 24).map((h) => (
               <button
                 key={h.id}
@@ -2305,11 +2305,11 @@ export default function ImagePanel() {
                 {h.status === 'done' && shotUrl(h) ? (
                   <img src={shotUrl(h)} alt={h.prompt} className="w-full aspect-square object-cover" />
                 ) : (
-                  <div className="w-full py-4 text-center text-[0.6875rem] text-ink-faint font-body">
+                  <div className="w-full py-4 text-center text-[0.75rem] text-ink-faint font-body">
                     {STATUS_LABEL[h.status] || h.status}
                   </div>
                 )}
-                <div className="px-1.5 py-1 text-[0.6875rem] text-ink-soft font-body truncate" title={h.prompt}>
+                <div className="px-1.5 py-1 text-[0.75rem] text-ink-soft font-body truncate" title={h.prompt}>
                   {h.prompt || '（无提示词）'}
                 </div>
               </button>

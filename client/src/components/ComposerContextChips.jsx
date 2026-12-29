@@ -149,7 +149,7 @@ export function ComposerContextChips({ permKey }) {
       {notice?.text && (
         <div
           role="status"
-          className="mb-1.5 px-2.5 py-1 rounded-lg text-[0.72rem] font-body flex items-center justify-between gap-2 bg-amber-500/12 border border-amber-500/30 text-ink"
+          className="mb-1.5 px-2.5 py-1 rounded-lg text-[0.75rem] font-body flex items-center justify-between gap-2 bg-amber-500/12 border border-amber-500/30 text-ink"
         >
           <span className="truncate">{notice.text}</span>
           <button
@@ -173,7 +173,7 @@ export function ComposerContextChips({ permKey }) {
         >
           <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-canvas-deep/70 bg-canvas-warm/70">
             <div className="flex items-center gap-1.5 min-w-0">
-              <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-accent text-on-accent text-[0.65rem] font-semibold shrink-0">
+              <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-accent text-on-accent text-[0.75rem] font-semibold shrink-0">
                 {activeChip.badgeIndex || <ChipKindIcon kind={activeChip.kind} size={10} />}
               </span>
               <span className="text-[0.75rem] font-medium text-ink truncate">将随本条消息发送</span>
@@ -202,15 +202,15 @@ export function ComposerContextChips({ permKey }) {
 
             {/* 元素标签 / 位置标识 */}
             <div className="flex items-center gap-1.5 flex-wrap text-[0.75rem]">
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-accent/10 text-accent font-medium text-[0.7rem]">
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-accent/10 text-accent font-medium text-[0.75rem]">
                 <ChipKindIcon kind={activeChip.kind} size={11} />
                 {CHIP_KIND_SPEC[activeChip.kind]?.label || '上下文'}
               </span>
-              <span className="font-mono text-[0.73rem] text-ink truncate max-w-[230px]" title={activeChip.elementLabel || activeChip.title}>
+              <span className="font-mono text-[0.75rem] text-ink truncate max-w-[230px]" title={activeChip.elementLabel || activeChip.title}>
                 {activeChip.elementLabel || activeChip.title}
               </span>
               {activeChip.lineLabel && (
-                <span className="font-mono text-[0.7rem] text-ink-muted bg-canvas-warm px-1.5 py-0.5 rounded">
+                <span className="font-mono text-[0.75rem] text-ink-muted bg-canvas-warm px-1.5 py-0.5 rounded">
                   {activeChip.lineLabel}
                 </span>
               )}
@@ -218,7 +218,7 @@ export function ComposerContextChips({ permKey }) {
 
             {/* 可编辑「你的批注」文本框（IME 安全） */}
             <div className="space-y-1">
-              <label className="block text-[0.7rem] text-ink-muted font-body">你的批注</label>
+              <label className="block text-[0.75rem] text-ink-muted font-body">你的批注</label>
               <div className="flex items-start gap-1.5">
                 <textarea
                   ref={noteInputRef}
@@ -254,38 +254,38 @@ export function ComposerContextChips({ permKey }) {
                   type="button"
                   data-testid="composer-chip-details-toggle"
                   onClick={() => setDetailsOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 text-[0.72rem] text-ink-muted hover:text-ink font-body"
+                  className="inline-flex items-center gap-1 text-[0.75rem] text-ink-muted hover:text-ink font-body"
                 >
                   {detailsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                   <span>{detailsOpen ? '隐藏详情' : `显示 ${detailCount} 项详情`}</span>
                 </button>
 
                 {detailsOpen && (
-                  <div className="mt-2 space-y-2 text-[0.72rem]">
+                  <div className="mt-2 space-y-2 text-[0.75rem]">
                     {activeChip.filePath && (
                       <div>
-                        <div className="text-[0.68rem] text-ink-faint mb-0.5">路径</div>
-                        <code className="block font-mono text-[0.7rem] bg-canvas-warm px-2 py-1 rounded border border-canvas-deep/60 break-all">
+                        <div className="text-[0.75rem] text-ink-faint mb-0.5">路径</div>
+                        <code className="block font-mono text-[0.75rem] bg-canvas-warm px-2 py-1 rounded border border-canvas-deep/60 break-all">
                           {activeChip.filePath}{activeChip.lineLabel ? ` (${activeChip.lineLabel})` : ''}
                         </code>
                       </div>
                     )}
                     {activeChip.selector && (
                       <div>
-                        <div className="text-[0.68rem] text-ink-faint mb-0.5">Selector</div>
-                        <code className="block font-mono text-[0.7rem] bg-canvas-warm px-2 py-1 rounded border border-canvas-deep/60 break-all">
+                        <div className="text-[0.75rem] text-ink-faint mb-0.5">Selector</div>
+                        <code className="block font-mono text-[0.75rem] bg-canvas-warm px-2 py-1 rounded border border-canvas-deep/60 break-all">
                           {activeChip.selector}
                         </code>
                       </div>
                     )}
                     {activeChip.computedStyles?.length > 0 && (
                       <div>
-                        <div className="text-[0.68rem] text-ink-faint mb-1">Computed styles</div>
+                        <div className="text-[0.75rem] text-ink-faint mb-1">Computed styles</div>
                         <div className="rounded border border-canvas-deep/60 bg-canvas-warm/50 divide-y divide-canvas-deep/40 max-h-40 overflow-y-auto">
                           {activeChip.computedStyles.map((st, idx) => {
                             const swatch = extractSafeColorSwatch(st.prop, st.value);
                             return (
-                              <div key={`${st.prop}-${idx}`} className="flex items-center justify-between gap-2 px-2 py-1 font-mono text-[0.68rem]">
+                              <div key={`${st.prop}-${idx}`} className="flex items-center justify-between gap-2 px-2 py-1 font-mono text-[0.75rem]">
                                 <span className="text-ink-muted shrink-0">{st.prop}</span>
                                 <span className="inline-flex items-center gap-1.5 min-w-0 text-ink truncate">
                                   {swatch && (
@@ -305,8 +305,8 @@ export function ComposerContextChips({ permKey }) {
                     )}
                     {activeChip.snippet && (
                       <div>
-                        <div className="text-[0.68rem] text-ink-faint mb-0.5">摘录</div>
-                        <pre className="font-mono text-[0.68rem] bg-canvas-warm px-2 py-1.5 rounded border border-canvas-deep/60 whitespace-pre-wrap break-words max-h-28 overflow-y-auto">
+                        <div className="text-[0.75rem] text-ink-faint mb-0.5">摘录</div>
+                        <pre className="font-mono text-[0.75rem] bg-canvas-warm px-2 py-1.5 rounded border border-canvas-deep/60 whitespace-pre-wrap break-words max-h-28 overflow-y-auto">
                           {activeChip.snippet}
                         </pre>
                       </div>
@@ -348,7 +348,7 @@ export function ComposerContextChips({ permKey }) {
                     setDetailsOpen(false);
                   }
                 }}
-                className={`group relative inline-flex items-center gap-1.5 max-w-[190px] pl-1.5 pr-5 py-1 rounded-lg border text-[0.72rem] font-body cursor-pointer select-none shrink-0 transition-colors ${
+                className={`group relative inline-flex items-center gap-1.5 max-w-[190px] pl-1.5 pr-5 py-1 rounded-lg border text-[0.75rem] font-body cursor-pointer select-none shrink-0 transition-colors ${
                   isOpen
                     ? 'border-accent bg-accent/10 text-ink shadow-sm'
                     : 'border-canvas-deep bg-canvas-warm/80 hover:border-accent/60 text-ink'
@@ -356,7 +356,7 @@ export function ComposerContextChips({ permKey }) {
                 title={chip.note ? `${shortTitle} · ${chip.note}` : shortTitle}
               >
                 {chip.badgeIndex ? (
-                  <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-accent text-on-accent text-[0.62rem] font-bold shrink-0">
+                  <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-accent text-on-accent text-[0.75rem] font-bold shrink-0">
                     {chip.badgeIndex}
                   </span>
                 ) : (
@@ -373,12 +373,12 @@ export function ComposerContextChips({ permKey }) {
                   />
                 )}
 
-                <span className="truncate font-medium text-[0.72rem] leading-tight">
+                <span className="truncate font-medium text-[0.75rem] leading-tight">
                   {shortTitle}
                 </span>
 
                 {chip.lineLabel && (
-                  <span className="text-[0.64rem] font-mono text-ink-faint shrink-0">
+                  <span className="text-[0.75rem] font-mono text-ink-faint shrink-0">
                     {chip.lineLabel}
                   </span>
                 )}

@@ -115,7 +115,7 @@ export const HomePoetryBar = React.memo(function HomePoetryBar({
         <span className={`cgui-poetry-line text-[0.78125rem] tracking-[0.06em] leading-relaxed transition-all duration-300 ${fading ? 'opacity-0 translate-y-[2px]' : 'opacity-100 translate-y-0'}`}>
           {current.text}
         </span>
-        <span className="cgui-poetry-source text-[0.6875rem] tracking-[0.04em] text-ink-ghost opacity-0 group-hover:opacity-90 group-focus-visible:opacity-90 translate-y-[2px] group-hover:translate-y-0 group-focus-visible:translate-y-0 transition-all duration-200 h-4 leading-4">
+        <span className="cgui-poetry-source text-[0.75rem] tracking-[0.04em] text-ink-ghost opacity-0 group-hover:opacity-90 group-focus-visible:opacity-90 translate-y-[2px] group-hover:translate-y-0 group-focus-visible:translate-y-0 transition-all duration-200 h-4 leading-4">
           —— {current.source}
         </span>
       </button>

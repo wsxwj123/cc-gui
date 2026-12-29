@@ -87,7 +87,7 @@ export function DragSizeBadgePortal() {
       {
         'data-testid': 'drag-size-badge',
         'aria-hidden': 'true',
-        className: 'fixed z-[10080] pointer-events-none select-none px-2 py-0.5 rounded-[5px] font-mono text-[11px] leading-snug bg-[#18181B] text-white shadow-lg tabular-nums whitespace-nowrap',
+        className: 'fixed z-[10080] pointer-events-none select-none px-2 py-0.5 rounded-[5px] font-mono text-[0.75rem] leading-snug bg-[#18181B] text-white shadow-lg tabular-nums whitespace-nowrap',
         style: { left, top },
       },
       badge.text,

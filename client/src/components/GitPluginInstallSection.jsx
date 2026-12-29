@@ -245,7 +245,7 @@ export function GitPluginInstallSection({ onInstalled, onReconcile, compact = fa
                     <div className="flex items-center gap-1.5">
                       <span className="text-xs font-medium text-ink font-body truncate">{row.name}</span>
                       {row.version && (
-                        <span className="shrink-0 text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
+                        <span className="shrink-0 text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
                           v{row.version}
                         </span>
                       )}

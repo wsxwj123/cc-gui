@@ -51,7 +51,7 @@ import { AnchoredPopover } from './SessionSelectors.jsx';
 const SidebarSearchBox = React.memo(function SidebarSearchBox({ value, onChange }) {
   return (
     <div className="relative">
-      <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-ghost" />
+      <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-ghost" />
       <input
         type="search"
         placeholder="搜索工作区 / 会话 / 消息 (≥2 字符)..."
@@ -260,7 +260,7 @@ function SidebarViewMenu() {
         {activeCount > 0 && (
           <span
             data-testid="sidebar-filter-count"
-            className="absolute -top-0.5 -right-0.5 min-w-[13px] h-[13px] px-0.5 rounded-full bg-[var(--cgui-brand)] text-on-accent text-[0.625rem] font-mono leading-[13px] tabular-nums inline-flex items-center justify-center pointer-events-none"
+            className="absolute -top-0.5 -right-0.5 min-w-[13px] h-[13px] px-0.5 rounded-full bg-[var(--cgui-brand)] text-on-accent text-[0.75rem] font-mono leading-[13px] tabular-nums inline-flex items-center justify-center pointer-events-none"
           >
             {activeCount}
           </span>
@@ -2683,17 +2683,18 @@ export function UnifiedSidebar() {
                           onClick={() => togglePinnedProject(hash)}
                           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); togglePinnedProject(hash); } }}
                           title={`${formatPath(project.path)}${project.virtual ? '（未落盘）' : ''}`}
-                          className={`w-full text-left pl-2 pr-[76px] py-1.5 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[0.875rem] font-normal text-ink font-body ${
+                          className={`w-full text-left min-h-[var(--row-h)] pl-2 pr-[76px] py-1 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[var(--fs-prose)] font-normal text-ink font-body ${
                             isSelProj ? 'bg-canvas-warm/50' : 'hover:bg-canvas-warm/35'
                           }`}
+                          style={{ marginBottom: 'var(--row-gap)' }}
                         >
-                          <ChevronRight size={12} className={`text-ink-faint shrink-0 transition-transform ${isPinOpen ? 'rotate-90' : ''}`} />
+                          <ChevronRight size={14} className={`text-ink-faint shrink-0 transition-transform ${isPinOpen ? 'rotate-90' : ''}`} />
                           <StatusDot running={runningCwds.has(project.path)} lastActivity={project.lastActivity} />
                           <span className="text-[0.875rem] font-normal text-ink truncate font-body min-w-0">
                             {formatPathShort(project.path) || project.name || project.hash}
                           </span>
                           {project.isWorktree && (
-                            <span className="text-[0.6875rem] px-1 py-0.5 bg-canvas-deep/60 text-ink-faint rounded font-mono shrink-0" title="Git worktree(独立工作树,非主仓目录)">⎇</span>
+                            <span className="text-[0.75rem] px-1 py-0.5 bg-canvas-deep/60 text-ink-faint rounded font-mono shrink-0" title="Git worktree(独立工作树,非主仓目录)">⎇</span>
                           )}
                           <Pin size={9} className="text-accent fill-accent shrink-0" />
                           {xsProjectCount > 0 && (
@@ -2979,17 +2980,18 @@ export function UnifiedSidebar() {
                     }
                   }}
                   title={`${formatPath(project.path)}${project.virtual ? '（未落盘）' : ''}`}
-                  className={`w-full text-left pl-2 pr-[54px] py-2 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[0.875rem] font-normal text-ink font-body ${
+                  className={`w-full text-left min-h-[var(--row-h)] pl-2 pr-[54px] py-1 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[var(--fs-prose)] font-normal text-ink font-body ${
                     isSelProj ? 'bg-canvas-warm/50' : 'hover:bg-canvas-warm/35'
                   }`}
+                  style={{ marginBottom: 'var(--row-gap)' }}
                 >
-                  <ChevronRight size={12} className={`text-ink-faint shrink-0 transition-transform ${isOpen ? 'rotate-90' : ''}`} />
+                  <ChevronRight size={14} className={`text-ink-faint shrink-0 transition-transform ${isOpen ? 'rotate-90' : ''}`} />
                   <StatusDot running={runningCwds.has(project.path)} lastActivity={project.lastActivity} />
                   <span className="text-[0.875rem] font-normal text-ink truncate font-body min-w-0">
                     {formatPathShort(project.path) || project.name || project.hash}
                   </span>
                   {project.isWorktree && (
-                    <span className="text-[0.6875rem] px-1 py-0.5 bg-canvas-deep/60 text-ink-faint rounded font-mono shrink-0" title="Git worktree(独立工作树,非主仓目录)">⎇</span>
+                    <span className="text-[0.75rem] px-1 py-0.5 bg-canvas-deep/60 text-ink-faint rounded font-mono shrink-0" title="Git worktree(独立工作树,非主仓目录)">⎇</span>
                   )}
                   {pinnedProjSet.has(hash) && <Pin size={9} className="text-accent fill-accent shrink-0" />}
                   {xsProjectCount > 0 && (
@@ -3349,20 +3351,20 @@ function WorktreePickerModal({
                       {t.branch || '(detached)'}
                     </span>
                     {t.isMain && (
-                      <span className="text-[0.6875rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-body">主</span>
+                      <span className="text-[0.75rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-body">主</span>
                     )}
                     {selProjPath === t.path && (
-                      <span className="text-[0.6875rem] px-1.5 py-0.5 bg-accent/15 text-accent rounded font-body">当前</span>
+                      <span className="text-[0.75rem] px-1.5 py-0.5 bg-accent/15 text-accent rounded font-body">当前</span>
                     )}
                     {t.prunable && (
-                      <span className="text-[0.6875rem] px-1.5 py-0.5 cg-tone-err rounded font-body">目录已丢失</span>
+                      <span className="text-[0.75rem] px-1.5 py-0.5 cg-tone-err rounded font-body">目录已丢失</span>
                     )}
                     {t.aheadCount > 0 && (
                       <button
                         type="button"
                         onClick={(e) => { e.stopPropagation(); toggleWtCommits(t); }}
                         title={`领先${wtBaseLabel(t)} ${t.aheadCount} 个提交,点击查看列表`}
-                        className={`text-[0.6875rem] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'cg-tone-info cg-tone-hover'}`}
+                        className={`text-[0.75rem] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'cg-tone-info cg-tone-hover'}`}
                       >
                         领先 <span className="font-mono tabular-nums">{t.aheadCount}</span> 提交
                       </button>
@@ -3370,7 +3372,7 @@ function WorktreePickerModal({
                     {t.behindCount > 0 && (
                       <span
                         title={`${wtBaseLabel(t)}有 ${t.behindCount} 个此树没有的提交`}
-                        className="text-[0.6875rem] px-1.5 py-0.5 rounded font-body cg-tone-warn"
+                        className="text-[0.75rem] px-1.5 py-0.5 rounded font-body cg-tone-warn"
                       >
                         落后 <span className="font-mono tabular-nums">{t.behindCount}</span>
                       </span>
@@ -3380,7 +3382,7 @@ function WorktreePickerModal({
                         type="button"
                         onClick={(e) => { e.stopPropagation(); toggleWtDirty(t); }}
                         title="未提交的文件,点击勾选提交"
-                        className={`text-[0.6875rem] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'dirty' ? 'bg-accent/20 text-accent' : 'bg-warning/15 text-warning hover:bg-warning/25'}`}
+                        className={`text-[0.75rem] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'dirty' ? 'bg-accent/20 text-accent' : 'bg-warning/15 text-warning hover:bg-warning/25'}`}
                       >
                         <span className="font-mono tabular-nums">{t.dirtyFileCount}</span> 未提交文件
                       </button>
@@ -3443,7 +3445,7 @@ function WorktreePickerModal({
                            <div key={c.sha} className="flex items-baseline gap-2 min-w-0">
                              <span className="text-[0.75rem] font-mono text-accent shrink-0">{c.sha.slice(0, 7)}</span>
                              <span className="text-[0.75rem] text-ink-soft font-body truncate min-w-0 flex-1">{c.subject}</span>
-                             <span className="text-[0.6875rem] text-ink-ghost font-mono shrink-0">
+                             <span className="text-[0.75rem] text-ink-ghost font-mono shrink-0">
                                {c.ts ? new Date(c.ts).toLocaleDateString('zh-CN') : ''}
                              </span>
                            </div>
@@ -3464,7 +3466,7 @@ function WorktreePickerModal({
                                  onChange={() => wtToggleFile(f.file)}
                                  className="shrink-0"
                                />
-                               <span className="text-[0.6875rem] font-mono text-amber-700 shrink-0 w-5">{f.status || '?'}</span>
+                               <span className="text-[0.75rem] font-mono text-amber-700 shrink-0 w-5">{f.status || '?'}</span>
                                <span className="text-[0.75rem] font-mono text-ink-soft truncate min-w-0">{f.file}</span>
                              </label>
                            ))}

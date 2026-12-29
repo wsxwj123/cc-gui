@@ -122,7 +122,7 @@ export function BrowserCommentPopover({
             {headerLabel}
           </div>
           {excerpt && (
-            <div className="text-[0.6875rem] font-body text-ink-muted truncate" title={excerpt}>
+            <div className="text-[0.75rem] font-body text-ink-muted truncate" title={excerpt}>
               {popover.element?.kind === 'selection' || popover.element?.selectedText ? '划选：' : '摘录：'}
               {excerpt}
             </div>
@@ -168,7 +168,7 @@ export function BrowserCommentPopover({
         }}
       />
 
-      <div className="flex items-center justify-between gap-1 text-[0.6875rem] font-mono text-ink-faint">
+      <div className="flex items-center justify-between gap-1 text-[0.75rem] font-mono text-ink-faint">
         <span>{draft.length}/{MAX_SINGLE_COMMENT_LEN}</span>
         <div className="flex items-center gap-1">
           {screenshotSupported && typeof onCaptureScreenshot === 'function' && (
@@ -204,7 +204,7 @@ export function BrowserCommentPopover({
               className="w-8 h-6 object-cover rounded border border-canvas-deep shrink-0"
             />
           )}
-          <span className="flex-1 min-w-0 truncate text-[0.6875rem] font-mono text-ink-muted">
+          <span className="flex-1 min-w-0 truncate text-[0.75rem] font-mono text-ink-muted">
             {attachment.name || '区域截图'}
           </span>
           {typeof onRemoveAttachment === 'function' && (
@@ -221,7 +221,7 @@ export function BrowserCommentPopover({
       )}
 
       {error && (
-        <div role="status" className="text-[0.6875rem] font-body text-error break-words">
+        <div role="status" className="text-[0.75rem] font-body text-error break-words">
           {error}
         </div>
       )}
@@ -299,7 +299,7 @@ export function BrowserCommentsSummaryBar({
           <button
             type="button"
             onClick={onClearAll}
-            className="px-2 py-0.5 rounded text-[0.6875rem] font-body text-ink-muted hover:text-error transition-colors"
+            className="px-2 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:text-error transition-colors"
           >
             清空
           </button>
@@ -332,12 +332,12 @@ export function BrowserCommentsSummaryBar({
                   className="flex-1 min-w-0 text-left space-y-0.5 hover:text-accent transition-colors"
                 >
                   <div className="flex items-center gap-1 min-w-0">
-                    <span className="px-1 py-0 rounded bg-accent/15 text-accent text-[0.625rem] font-mono shrink-0">
+                    <span className="px-1 py-0 rounded bg-accent/15 text-accent text-[0.75rem] font-mono shrink-0">
                       #{idx + 1}
                     </span>
-                    <span className="font-mono text-[0.6875rem] text-ink-muted truncate">{label}</span>
+                    <span className="font-mono text-[0.75rem] text-ink-muted truncate">{label}</span>
                     {item.fromPreviousPage && (
-                      <span className="text-[0.625rem] px-1 rounded bg-warning/15 text-warning shrink-0">先前页面</span>
+                      <span className="text-[0.75rem] px-1 rounded bg-warning/15 text-warning shrink-0">先前页面</span>
                     )}
                   </div>
                   <div className="text-ink truncate">{item.comment}</div>
@@ -348,7 +348,7 @@ export function BrowserCommentsSummaryBar({
                       type="button"
                       onClick={() => onFillSingleItem(item)}
                       title="单条直接填入输入框"
-                      className="px-1 py-0.5 text-[0.6875rem] text-accent hover:underline"
+                      className="px-1 py-0.5 text-[0.75rem] text-accent hover:underline"
                     >
                       填入
                     </button>

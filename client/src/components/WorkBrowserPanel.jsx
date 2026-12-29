@@ -1696,14 +1696,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
           <div className="flex items-center justify-between gap-2">
             <div>
               <div className="font-medium text-ink">独立受控 AI 桥接</div>
-              <div className="text-[0.6875rem] text-ink-muted">允许当前会话 AI 通过封闭工具操作受控浏览器</div>
+              <div className="text-[0.75rem] text-ink-muted">允许当前会话 AI 通过封闭工具操作受控浏览器</div>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={Boolean(settings.aiBridgeEnabled)}
               onClick={handleToggleAiBridge}
-              className={`px-2.5 py-1 rounded-md text-[0.6875rem] font-medium transition-colors ${
+              className={`px-2.5 py-1 rounded-md text-[0.75rem] font-medium transition-colors ${
                 settings.aiBridgeEnabled ? 'bg-accent text-on-accent' : 'bg-canvas border border-canvas-deep text-ink-muted'
               }`}
             >
@@ -1719,7 +1719,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   role="radio"
                   aria-checked={settings.keychainMode === 'mock'}
                   onClick={() => handleKeychainModeChange('mock')}
-                  className={`px-2.5 py-1 rounded-md text-[0.6875rem] border transition-colors ${
+                  className={`px-2.5 py-1 rounded-md text-[0.75rem] border transition-colors ${
                     settings.keychainMode === 'mock'
                       ? 'border-accent bg-accent/10 text-ink font-medium'
                       : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
@@ -1733,7 +1733,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                 role="radio"
                 aria-checked={settings.keychainMode === 'system'}
                 onClick={() => handleKeychainModeChange('system')}
-                className={`px-2.5 py-1 rounded-md text-[0.6875rem] border transition-colors ${
+                className={`px-2.5 py-1 rounded-md text-[0.75rem] border transition-colors ${
                   settings.keychainMode === 'system'
                     ? 'border-accent bg-accent/10 text-ink font-medium'
                     : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
@@ -1743,7 +1743,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               </button>
             </div>
             {settings.restartRequired && (
-              <div className="text-[0.6875rem] text-amber-600">策略已变更，重启工作浏览器后生效。</div>
+              <div className="text-[0.75rem] text-amber-600">策略已变更，重启工作浏览器后生效。</div>
             )}
           </div>
         </div>
@@ -1951,7 +1951,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                 </button>
               );
             })}
-            <span className="text-[0.6875rem] text-ink-faint ml-auto shrink-0">
+            <span className="text-[0.75rem] text-ink-faint ml-auto shrink-0">
               {isLocalDirect ? '本地直连' : isManagedCanvas ? '内嵌画布' : isManagedWindow ? '独立窗口' : '待打开'}
             </span>
           </div>
@@ -2115,7 +2115,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                         <div className="font-medium text-ink truncate">
                           {kernel?.available ? `${kernel.displayName} ${kernel.version || ''}`.trim() : '尚未检测到可用浏览器内核'}
                         </div>
-                        <div className="text-[0.6875rem] text-ink-muted flex items-center gap-1">
+                        <div className="text-[0.75rem] text-ink-muted flex items-center gap-1">
                           {kernel?.verified ? (
                             <span className="inline-flex items-center gap-1 text-emerald-600">
                               <ShieldCheck size={11} /> 系统权威验签通过
@@ -2144,14 +2144,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                     <div className="space-y-1.5 pt-1 border-t border-canvas-deep/60">
                       {dlActive ? (
                         <div className="space-y-1">
-                          <div className="flex items-center justify-between text-[0.6875rem] text-ink-soft">
+                          <div className="flex items-center justify-between text-[0.75rem] text-ink-soft">
                             <span>阶段：{progress?.phase || dlState}</span>
                             <span>{dlPct}%</span>
                           </div>
                           <div className="w-full h-1.5 rounded-full bg-canvas-deep overflow-hidden">
                             <div className="h-full bg-accent transition-all" style={{ width: `${dlPct}%` }} />
                           </div>
-                          <div className="flex items-center justify-between text-[0.6875rem] text-ink-muted">
+                          <div className="flex items-center justify-between text-[0.75rem] text-ink-muted">
                             <span>{formatBytes(progress?.downloadedBytes)} / {formatBytes(progress?.totalBytes)}</span>
                             <button type="button" onClick={handleCancelDownload} className="text-red-600 hover:underline">
                               取消下载
@@ -2169,7 +2169,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                             <Download size={12} />
                             <span>免 VPN 下载独立 Chromium</span>
                           </button>
-                          <span className="text-[0.6875rem] text-ink-muted">或安装 Google Chrome / Microsoft Edge</span>
+                          <span className="text-[0.75rem] text-ink-muted">或安装 Google Chrome / Microsoft Edge</span>
                         </div>
                       )}
                     </div>
@@ -2182,7 +2182,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                       <div className="space-y-1">
                         <div className="flex items-center justify-between">
                           <span className="font-medium text-ink">已导入常用站点 ({imported.topSites.length})</span>
-                          <button type="button" onClick={() => void handleClearImported('topSites')} className="text-[0.6875rem] text-ink-muted hover:text-red-600">清空</button>
+                          <button type="button" onClick={() => void handleClearImported('topSites')} className="text-[0.75rem] text-ink-muted hover:text-red-600">清空</button>
                         </div>
                         <div className="flex flex-wrap gap-1">
                           {imported.topSites.slice(0, 10).map((site) => (
@@ -2190,7 +2190,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                               key={site.url}
                               type="button"
                               onClick={() => void openUnifiedUrl(site.url, { mode: 'managed' })}
-                              className="max-w-full px-2 py-0.5 rounded border border-canvas-deep bg-canvas-warm/40 hover:bg-canvas-warm text-[0.6875rem] text-ink-soft truncate"
+                              className="max-w-full px-2 py-0.5 rounded border border-canvas-deep bg-canvas-warm/40 hover:bg-canvas-warm text-[0.75rem] text-ink-soft truncate"
                             >
                               {site.title}
                             </button>
@@ -2202,11 +2202,11 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                       <div className="space-y-1">
                         <div className="flex items-center justify-between">
                           <span className="font-medium text-ink">已装扩展官方商店指引 ({imported.extensions.length})</span>
-                          <button type="button" onClick={() => void handleClearImported('extensions')} className="text-[0.6875rem] text-ink-muted hover:text-red-600">清空</button>
+                          <button type="button" onClick={() => void handleClearImported('extensions')} className="text-[0.75rem] text-ink-muted hover:text-red-600">清空</button>
                         </div>
                         <div className="space-y-1">
                           {imported.extensions.slice(0, 6).map((ext) => (
-                            <div key={ext.id} className="flex items-center justify-between gap-2 text-[0.6875rem] px-2 py-1 rounded bg-canvas-warm/30 border border-canvas-deep">
+                            <div key={ext.id} className="flex items-center justify-between gap-2 text-[0.75rem] px-2 py-1 rounded bg-canvas-warm/30 border border-canvas-deep">
                               <span className="truncate text-ink">{ext.name}</span>
                               <button
                                 type="button"
@@ -2243,14 +2243,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                       type="button"
                       data-testid="visual-anno-refresh-btn"
                       onClick={(e) => { e.stopPropagation(); void handleConfirmLocalHotRefresh(); }}
-                      className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.6875rem] font-medium hover:bg-accent/90"
+                      className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90"
                     >
                       刷新并清空标注
                     </button>
                     <button
                       type="button"
                       onClick={(e) => { e.stopPropagation(); setLocalRefreshPending(false); }}
-                      className="px-1.5 py-0.5 rounded border border-canvas-deep text-[0.6875rem] text-ink-muted hover:text-ink"
+                      className="px-1.5 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-muted hover:text-ink"
                     >
                       忽略
                     </button>
@@ -2339,7 +2339,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                     {sidebarCommentOpen && (
                       <div className="rounded-lg border border-canvas-deep bg-canvas p-2.5 space-y-1.5">
                         {pendingCapture?.snippet && (
-                          <div className="flex items-center justify-between gap-1.5 rounded border border-canvas-deep bg-canvas-warm/70 px-2 py-1 text-[0.6875rem] text-ink-soft">
+                          <div className="flex items-center justify-between gap-1.5 rounded border border-canvas-deep bg-canvas-warm/70 px-2 py-1 text-[0.75rem] text-ink-soft">
                             <span className="truncate">已采集摘录：{pendingCapture.snippet}</span>
                             <button type="button" onClick={() => setPendingCapture(null)} aria-label="清除采集摘录">
                               <X size={11} />
@@ -2364,7 +2364,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                             placeholder="在安全侧栏输入评论意见（Enter 加入评论单）"
                             className="flex-1 min-w-0 px-2 py-1 rounded border border-canvas-deep bg-canvas text-ink text-xs focus:outline-none focus:border-accent"
                           />
-                          <button type="button" onClick={() => void submitSidebarComment()} className="px-2.5 py-1 rounded bg-accent text-on-accent text-[0.6875rem] shrink-0">
+                          <button type="button" onClick={() => void submitSidebarComment()} className="px-2.5 py-1 rounded bg-accent text-on-accent text-[0.75rem] shrink-0">
                             加入
                           </button>
                         </div>
@@ -2414,7 +2414,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                                   data-testid="mb-edit-comment-input"
                                   className="flex-1 min-w-0 px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-xs"
                                 />
-                                <button type="button" onClick={() => void submitEditAnnotation()} className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.6875rem]">保存</button>
+                                <button type="button" onClick={() => void submitEditAnnotation()} className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.75rem]">保存</button>
                               </div>
                             ) : (
                               <div className="text-xs text-ink break-words">{item.comment}</div>
@@ -2425,7 +2425,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                           <button
                             type="button"
                             onClick={async () => { await mbClearAnnotations(activeTabId, PROFILE_ID); await refreshWindowAnns(activeTabId); }}
-                            className="px-2 py-0.5 rounded text-[0.6875rem] text-ink-muted hover:text-red-600"
+                            className="px-2 py-0.5 rounded text-[0.75rem] text-ink-muted hover:text-red-600"
                           >
                             清空独立窗评论
                           </button>
@@ -2481,7 +2481,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               <span>本机已登录浏览器接管状态</span>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 text-[0.6875rem]">
+            <div className="grid grid-cols-2 gap-2 text-[0.75rem]">
               <div className="rounded border border-canvas-deep bg-canvas p-2">
                 <div className="text-ink-muted">电脑操控引擎</div>
                 <div className="font-medium text-ink mt-0.5">
@@ -2501,7 +2501,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
             </div>
 
             {takeover?.browserToolsDisabled && (
-              <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[0.6875rem] text-ink-soft">
+              <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[0.75rem] text-ink-soft">
                 当前已开启「禁用内置浏览器工具」，AI 接管通道处于停用状态。
               </div>
             )}
@@ -2534,12 +2534,12 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
           <div className="rounded-lg border border-canvas-deep bg-canvas-warm/30 p-3 space-y-2">
             <div className="flex items-center justify-between">
               <span className="font-medium text-ink">检测到的运行中外部浏览器</span>
-              <button type="button" onClick={() => void refreshAll({ preferKeepLocal: activeEngineRef.current === 'local-direct' })} className="text-[0.6875rem] text-accent hover:underline">
+              <button type="button" onClick={() => void refreshAll({ preferKeepLocal: activeEngineRef.current === 'local-direct' })} className="text-[0.75rem] text-accent hover:underline">
                 刷新列表
               </button>
             </div>
             {(!takeover?.runningBrowsers || takeover.runningBrowsers.length === 0) ? (
-              <div className="text-[0.6875rem] text-ink-muted py-2">
+              <div className="text-[0.75rem] text-ink-muted py-2">
                 未检测到运行中的个人 Chrome / Edge / Brave 进程（仅读取进程元数据，绝不读取页面内容）。
               </div>
             ) : (
@@ -2548,13 +2548,13 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   <div key={rb.pid} className="flex items-center justify-between gap-2 px-2.5 py-2 rounded border border-canvas-deep bg-canvas">
                     <div className="min-w-0">
                       <div className="font-medium text-ink truncate">{rb.displayName}</div>
-                      <div className="text-[0.6875rem] text-ink-muted">PID: {rb.pid} · 窗口数: {rb.windowCount}</div>
+                      <div className="text-[0.75rem] text-ink-muted">PID: {rb.pid} · 窗口数: {rb.windowCount}</div>
                     </div>
                     <button
                       type="button"
                       disabled={!takeover?.computerUseEnabled || !takeover?.takeoverGranted || takeover?.browserToolsDisabled}
                       onClick={() => void handleExistingHandoff(rb.pid)}
-                      className="px-2.5 py-1 rounded bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 text-[0.6875rem] shrink-0"
+                      className="px-2.5 py-1 rounded bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 text-[0.75rem] shrink-0"
                     >
                       交由 AI 接管
                     </button>

@@ -563,7 +563,7 @@ function CheckpointButton({ sessionId, cwd, projectHash, onRestore, openSignal =
                   {/* 提问前 80 字(服务端已压掉连续空白、截好),整段显示,不再单行截断 */}
                   <div className="text-[0.75rem] font-body text-ink-soft break-words">{e.label}</div>
                   {e.ts ? (
-                    <div className="text-[0.6875rem] text-ink-faint font-mono mt-0.5">{new Date(e.ts).toLocaleString('zh-CN')}</div>
+                    <div className="text-[0.75rem] text-ink-faint font-mono mt-0.5">{new Date(e.ts).toLocaleString('zh-CN')}</div>
                   ) : null}
                 </button>
               ))}
@@ -649,7 +649,7 @@ function FontPicker() {
       </div>
     );
   };
-  const label = (text) => <div key={`l-${text}`} className="px-2 pt-2 pb-0.5 text-[0.6875rem] uppercase tracking-wider text-ink-faint font-body">{text}</div>;
+  const label = (text) => <div key={`l-${text}`} className="px-2 pt-2 pb-0.5 text-[0.75rem] uppercase tracking-wider text-ink-faint font-body">{text}</div>;
 
   return (
     <div className="space-y-1.5">
@@ -761,7 +761,7 @@ function ThemeAppearanceBody({ inModal = false, isLocal = true, isRestricted = f
             <div className="flex items-center gap-2">
               <Palette size={12} className="text-ink-muted" />
               <span className="text-[0.75rem] text-ink font-body font-medium">配色外观</span>
-              <span className="ml-auto text-[0.6875rem] text-ink-faint font-body">当前 {toneKey === 'dark' ? '深色' : '浅色'}</span>
+              <span className="ml-auto text-[0.75rem] text-ink-faint font-body">当前 {toneKey === 'dark' ? '深色' : '浅色'}</span>
             </div>
             <div className={`grid grid-cols-2 gap-1.5 ${inModal ? 'max-h-[380px]' : 'max-h-[300px]'} overflow-y-auto pr-0.5`}>
               {(() => {
@@ -794,7 +794,7 @@ function ThemeAppearanceBody({ inModal = false, isLocal = true, isRestricted = f
           </div>
           )}
 
-      {/* 界面页:聊天模式 / 显示对话头像 / 简洁首页 / 首页动效 / 实时天气 / 空间呼吸密度 / 加载动画 / 对话区背景 / 重置列宽 */}
+      {/* 界面页:聊天模式 / 显示对话头像 / 简洁首页 / 首页动效 / 实时天气 / 布局紧凑度 / 加载动画 / 对话区背景 / 重置列宽 */}
       {tab === 'ui' && <ChatModeToggle />}
       {tab === 'ui' && <ShowChatAvatarToggle />}
       {tab === 'ui' && <HomeMinimalToggle />}
@@ -827,11 +827,11 @@ function ThemeToggle() {
         data-tour="theme-toggle"
         aria-haspopup="dialog"
         aria-expanded={open}
-        className="min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[0.75rem] font-body"
+        className="min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[var(--fs-ui)] font-body"
         title="外观">
-        <ToneIcon size={13} className="shrink-0" />
+        <ToneIcon size={16} className="shrink-0" />
         <span className="ctrl-label whitespace-nowrap">外观</span>
-        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
+        <ChevronDown size={14} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {/* Layout C:统一走 AnchoredPopover(portal 顶层 + 视口边界钳制),不再受顶栏 overflow-hidden 裁切;
           ignoreOutsideSelector 保住皮肤导入弹窗与确认弹窗(createPortal 到 body)内点击与 Esc 不误关主题弹层。 */}
@@ -857,7 +857,7 @@ function ShowChatAvatarToggle() {
     <div className="w-full flex items-center gap-2 py-1">
       <div className="flex-1 min-w-0">
         <div className="text-[0.75rem] text-ink font-body font-medium">显示对话头像</div>
-        <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">默认无头像极简排版，开启后显示消息头像</div>
+        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">默认无头像极简排版，开启后显示消息头像</div>
       </div>
       <button
         type="button"
@@ -897,11 +897,11 @@ function ChatModeToggle() {
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5 text-[0.75rem] text-ink font-body font-medium">
           <span>纯聊天模式</span>
-          <kbd className="px-1 py-0.25 rounded border border-canvas-deep bg-canvas-warm text-[0.625rem] font-mono text-ink-faint">
+          <kbd className="px-1 py-0.25 rounded border border-canvas-deep bg-canvas-warm text-[0.75rem] font-mono text-ink-faint">
             {isMac ? '⌘⇧C' : 'Ctrl+Shift+C'}
           </kbd>
         </div>
-        <div className="text-[0.6875rem] text-ink-faint font-body leading-tight">隐藏思考、工具、产物条与账单，只留纯净对话正文</div>
+        <div className="text-[0.75rem] text-ink-faint font-body leading-tight">隐藏思考、工具、产物条与账单，只留纯净对话正文</div>
       </div>
       <span className={`shrink-0 w-8 h-[18px] rounded-full transition-colors relative ${chatMode ? 'bg-accent' : 'bg-canvas-sunken'}`}>
         <span className={`absolute top-[2px] w-[14px] h-[14px] rounded-full bg-white shadow transition-all ${chatMode ? 'left-[16px]' : 'left-[2px]'}`} />
@@ -911,9 +911,9 @@ function ChatModeToggle() {
 }
 
 const UI_DENSITY_OPTIONS = [
-  { id: 'compact', label: '紧凑' },
+  { id: 'compact', label: '紧密' },
   { id: 'balanced', label: '标准' },
-  { id: 'relaxed', label: '疏朗' },
+  { id: 'relaxed', label: '宽松' },
 ];
 
 function DensityPicker() {
@@ -922,12 +922,12 @@ function DensityPicker() {
   return (
     <div className="space-y-1.5">
       <div className="flex items-center gap-2">
-        <SlidersHorizontal size={12} className="text-ink-muted shrink-0" />
-        <span className="text-[0.75rem] text-ink font-body font-medium">空间呼吸密度</span>
-        <span className="ml-auto text-[0.6875rem] text-ink-faint font-body">行高与留白</span>
+        <SlidersHorizontal size={14} className="text-ink-muted shrink-0" />
+        <span className="text-[var(--fs-ui)] text-ink font-body font-medium">布局紧凑度</span>
+        <span className="ml-auto text-[var(--fs-meta)] text-ink-faint font-body">行高与留白</span>
       </div>
       <div
-        aria-label="空间呼吸密度"
+        aria-label="布局紧凑度"
         data-testid="appearance-density-group"
         className="flex items-center gap-1 rounded-panel bg-canvas-warm p-0.5"
       >
@@ -985,7 +985,7 @@ function HomeMotionToggle() {
       <Sparkles size={12} className="text-ink-muted shrink-0" />
       <div className="flex-1 min-w-0">
         <div className="text-[0.75rem] text-ink font-body font-medium">首页动效</div>
-        <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">关闭后版画定格静帧、古诗词停止自动轮播</div>
+        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">关闭后版画定格静帧、古诗词停止自动轮播</div>
       </div>
       <button
         type="button"
@@ -1113,7 +1113,7 @@ function HomeWeatherControl({ isLocal = true }) {
         <Sun size={12} className="text-ink-muted shrink-0" />
         <div className="flex-1 min-w-0">
           <div className="text-[0.75rem] text-ink font-body font-medium">同步首页实时天气</div>
-          <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">
+          <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
             {isLocal
               ? '默认纯离线（零外部请求），开启并确认城市后按实时气象同步首页版画与古诗词'
               : (cityMasked
@@ -1182,7 +1182,7 @@ function HomeWeatherControl({ isLocal = true }) {
             )}
           </div>
           {error && (
-            <div role="alert" className="text-[0.6875rem] text-error font-body leading-snug">
+            <div role="alert" className="text-[0.75rem] text-error font-body leading-snug">
               {error}
             </div>
           )}
@@ -1206,7 +1206,7 @@ function ResetLayoutDimsRow() {
     <div className="pt-2 border-t border-canvas-deep/60 flex items-center justify-between gap-2">
       <div className="min-w-0">
         <div className="text-[0.75rem] text-ink font-body font-medium">布局与列宽</div>
-        <div className="text-[0.6875rem] text-ink-faint font-body leading-tight">恢复侧栏、分屏与设置窗默认尺寸</div>
+        <div className="text-[0.75rem] text-ink-faint font-body leading-tight">恢复侧栏、分屏与设置窗默认尺寸</div>
       </div>
       <button
         type="button"
@@ -1237,7 +1237,7 @@ function HomeMinimalToggle() {
       <EyeOff size={12} className="text-ink-muted shrink-0" />
       <div className="min-w-0 flex-1">
         <div className="text-[0.75rem] text-ink font-body font-medium">简洁首页</div>
-        <div className="text-[0.6875rem] text-ink-faint font-body leading-tight">隐藏首页热力图与用量概览，只保留问候语与输入框，避免遮挡皮肤背景形象</div>
+        <div className="text-[0.75rem] text-ink-faint font-body leading-tight">隐藏首页热力图与用量概览，只保留问候语与输入框，避免遮挡皮肤背景形象</div>
       </div>
       <span className={`shrink-0 w-8 h-[18px] rounded-full transition-colors relative ${hideHomeUsage ? 'bg-accent' : 'bg-canvas-sunken'}`}>
         <span className={`absolute top-[2px] w-[14px] h-[14px] rounded-full bg-white shadow transition-all ${hideHomeUsage ? 'left-[16px]' : 'left-[2px]'}`} />
@@ -1263,7 +1263,7 @@ function LoadingStylePicker() {
       <div className="flex items-center gap-2">
         <Loader2 size={12} className="text-ink-muted" />
         <span className="text-[0.75rem] text-ink font-body font-medium">加载动画</span>
-        <span className="ml-auto text-[0.6875rem] text-ink-faint font-body">AI 思考时的指示样式</span>
+        <span className="ml-auto text-[0.75rem] text-ink-faint font-body">AI 思考时的指示样式</span>
       </div>
       <div role="radiogroup" aria-label="加载动画样式" className="grid grid-cols-4 gap-1.5 max-h-[220px] overflow-y-auto pr-0.5">
         {LOADING_OPTIONS.map((opt) => {
@@ -1273,14 +1273,14 @@ function LoadingStylePicker() {
               role="radio" aria-checked={active ? 'true' : 'false'} data-loading-option={opt.id}
               className={`flex flex-col items-center gap-1 px-1 py-2 rounded-lg border transition-all hover:bg-canvas-warm ${active ? 'border-accent ring-1 ring-accent/40 bg-accent/8' : 'border-canvas-deep'}`}>
               <span className="h-6 flex items-center justify-center text-accent"><LoadingMark size={20} variant={opt.id} /></span>
-              <span className="text-[0.6875rem] text-ink-faint font-body leading-none truncate max-w-full">{opt.label}</span>
+              <span className="text-[0.75rem] text-ink-faint font-body leading-none truncate max-w-full">{opt.label}</span>
             </button>
           );
         })}
       </div>
       <div className="flex items-center gap-2 pt-1">
         <span className="text-[0.75rem] text-ink font-body font-medium">转速</span>
-        <span className="ml-auto text-[0.6875rem] text-ink-faint font-body">随机与旋转类动画的速度</span>
+        <span className="ml-auto text-[0.75rem] text-ink-faint font-body">随机与旋转类动画的速度</span>
       </div>
       <div role="radiogroup" aria-label="加载动画转速" className="grid grid-cols-3 gap-1.5">
         {LOADING_SPEED_OPTIONS.map((opt) => {
@@ -1836,9 +1836,9 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
           title={titleText}
           className="h-7 px-2 rounded-control cg-hover text-[0.8125rem] font-body text-ink flex items-center gap-1.5 min-w-0 transition-colors"
         >
-          <FolderOpen size={13} className="text-ink-muted shrink-0" />
+          <FolderOpen size={16} className="text-ink-muted shrink-0" />
           <span className="ctrl-label truncate max-w-[140px]">{label}</span>
-          <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
+          <ChevronDown size={14} className="ctrl-caret text-ink-faint shrink-0" />
         </button>
       )}
       <AnchoredPopover
@@ -1898,7 +1898,7 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
                 className={`w-full text-left px-3 py-1.5 text-[0.8125rem] font-body flex items-center justify-between gap-2 hover:bg-canvas-warm transition-colors ${active ? 'bg-accent/10 text-accent font-medium' : 'text-ink-soft'}`}
               >
                 <span className="min-w-0 flex-1 truncate font-body">{formatPathShort(p.path)}</span>
-                {p.isWorktree && <span className="shrink-0 text-[0.6875rem] px-1 py-px rounded bg-canvas-deep/60 text-ink-faint font-mono">WT</span>}
+                {p.isWorktree && <span className="shrink-0 text-[0.75rem] px-1 py-px rounded bg-canvas-deep/60 text-ink-faint font-mono">WT</span>}
                 {active && <Check size={12} className="shrink-0 text-accent" />}
               </button>
             );
@@ -2240,9 +2240,9 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                   data-tour="sidebar-new-session"
                   onClick={() => onNewChat?.()}
                   title={isMacPlatform ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
-                  className="w-full min-h-[36px] px-3 py-2 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[0.8125rem] font-medium font-body flex items-center gap-2 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+                  className="w-full min-h-[calc(var(--row-h)+4px)] px-3 py-1.5 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[var(--fs-prose)] font-medium font-body flex items-center gap-2.5 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
                 >
-                  <Plus size={15} className="shrink-0 text-ink-soft" />
+                  <Plus size={16} className="shrink-0 text-ink-soft" />
                   <span className="truncate">新建对话</span>
                 </button>
               </div>
@@ -2989,7 +2989,7 @@ function RightPanel({ panelId, onClose, width, isOverlay = false, isExpanded = f
         isExpanded={isExpanded}
         onToggleExpand={onToggleExpand}
       />
-      <div className="cgui-stage-body flex-1 min-h-0 overflow-hidden">
+      <div className="cgui-stage-body flex-1 min-h-0 flex flex-col overflow-hidden">
         <React.Suspense
           fallback={(
             <div className="h-full flex items-center justify-center gap-1.5 text-xs text-ink-faint font-body">
@@ -3290,11 +3290,12 @@ export const SessionItem = React.memo(function SessionItem({
             subagentCount: session.subagents?.length,
             timeText: formatDate(session.lastActivity),
           })}
-          className={`sidebar-item cgui-cds-soft relative w-full text-left pl-3 pr-2.5 py-2 rounded-lg mb-0.5 cursor-pointer flex items-center gap-1.5 min-w-0 ${
+          className={`sidebar-item cgui-cds-soft relative w-full text-left min-h-[var(--row-h)] pl-3 pr-2.5 py-1 rounded-lg cursor-pointer flex items-center gap-1.5 min-w-0 ${
             selMode
               ? (checked ? 'bg-accent/10' : '')
               : (isSelected ? 'active text-ink font-medium' : '')
           }`}
+          style={{ marginBottom: 'var(--row-gap)' }}
         >
           {/* r11-⑪:单行化——模型/消息数/子任务数/完整时间收进原生 title tooltip。
               r11-p3-2b(dsh 实拍对齐):行首=单一窄固定槽(10px 点位 + gap-1.5 = 16px 列),
@@ -3322,7 +3323,7 @@ export const SessionItem = React.memo(function SessionItem({
             <span
               data-testid="session-side-branch-badge"
               title={`包含 ${childSideBranches.length} 条支线会话`}
-              className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-accent/12 text-accent text-[0.6875rem] font-mono tabular-nums shrink-0"
+              className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-accent/12 text-accent text-[0.75rem] font-mono tabular-nums shrink-0"
             >
               {hasCollapsedBranchAlert && <span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse shrink-0" />}
               <span>{childSideBranches.length}</span>
@@ -3330,7 +3331,7 @@ export const SessionItem = React.memo(function SessionItem({
           )}
           {archivedParentBranch && (
             <span
-              className="inline-flex items-center px-1.5 py-px rounded bg-amber-500/12 text-amber-700 text-[0.6875rem] font-body shrink-0"
+              className="inline-flex items-center px-1.5 py-px rounded bg-amber-500/12 text-amber-700 text-[0.75rem] font-body shrink-0"
               title="所属主会话已归档，该活跃支线独立显示"
             >
               来自已归档主会话
@@ -3338,7 +3339,7 @@ export const SessionItem = React.memo(function SessionItem({
           )}
           {session.worktreeBranch && (
             <span
-              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-[10px] font-mono text-ink-muted max-w-[96px] truncate shrink-0"
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-[0.75rem] font-mono text-ink-muted max-w-[96px] truncate shrink-0"
               title={`Worktree 分支：${session.worktreeBranch}`}
             >
               <GitBranch size={9} className="text-accent shrink-0" />
@@ -4418,7 +4419,7 @@ function HomeState({ tabIndex = 0 }) {
             </div>
           )}
           {wtError && (
-            <div role="alert" aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-err px-2.5 py-1.5 text-[11.5px] font-body leading-snug flex items-start justify-between gap-2">
+            <div role="alert" aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-err px-2.5 py-1.5 text-[0.75rem] font-body leading-snug flex items-start justify-between gap-2">
               <span className="break-words">{wtError}</span>
               <button type="button" onClick={() => setWtError('')} aria-label="关闭错误提示" className="shrink-0 opacity-70 hover:opacity-100">
                 <X size={12} />
@@ -4426,7 +4427,7 @@ function HomeState({ tabIndex = 0 }) {
             </div>
           )}
           {wtNotice && (
-            <div aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-warn px-2.5 py-1.5 text-[11.5px] font-body leading-snug">
+            <div aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-warn px-2.5 py-1.5 text-[0.75rem] font-body leading-snug">
               {wtNotice}
             </div>
           )}
@@ -4548,7 +4549,7 @@ function HomeState({ tabIndex = 0 }) {
               disabled={isCurrentWorktree || !project || wtCreating}
               onClick={handleToggleWorktree}
               title={isCurrentWorktree ? '当前工作区已是独立 Worktree，无需重复隔离' : '发送首条消息时在独立 Git Worktree 中隔离启动会话'}
-              className={`shrink-0 h-7 px-2 rounded-md border text-[11.5px] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+              className={`shrink-0 h-7 px-2 rounded-md border text-[0.75rem] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                 isolateWorktree && !isCurrentWorktree
                   ? 'border-accent bg-accent/12 text-accent'
                   : 'border-canvas-deep/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
@@ -4586,7 +4587,7 @@ function HomeState({ tabIndex = 0 }) {
                   aria-label="可选 Worktree 名称"
                   className="flex-1 min-w-0 rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[12px] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
                 />
-                <span className="text-[10.5px] text-ink-faint font-body shrink-0 max-sm:hidden">将在独立分支中隔离运行</span>
+                <span className="text-[0.75rem] text-ink-faint font-body shrink-0 max-sm:hidden">将在独立分支中隔离运行</span>
               </div>
             )}
           </div>
@@ -5511,7 +5512,7 @@ const SessionArtifactsButton = React.memo(function SessionArtifactsButton({
       <Layers size={compact ? 11 : 13} className="shrink-0" />
       <span>产物</span>
       {badgeText && (
-        <span className="min-w-[16px] h-[15px] px-1 rounded-full bg-accent-subtle text-accent text-[0.6875rem] font-mono font-medium leading-none inline-flex items-center justify-center tabular-nums">
+        <span className="min-w-[16px] h-[15px] px-1 rounded-full bg-accent-subtle text-accent text-[0.75rem] font-mono font-medium leading-none inline-flex items-center justify-center tabular-nums">
           {badgeText}
         </span>
       )}
@@ -14645,7 +14646,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               估算依据(当前价目表)+ 已知偏差来源(跨生效日/分档/TTL 分项)+ 子代理口径差异。 */}
           {totalCostUsd > 0 && (
             <div data-cgui="mobile-cost-note"
-              className="shrink-0 px-3 pb-1 text-[0.6875rem] leading-snug text-ink-ghost font-body border-b border-canvas-deep/40 relative z-30">
+              className="shrink-0 px-3 pb-1 text-[0.75rem] leading-snug text-ink-ghost font-body border-b border-canvas-deep/40 relative z-30">
               {statsScopeLabel}。{!costByMessage && HISTORY_COST_ESTIMATE_NOTE}
             </div>
           )}
@@ -15407,7 +15408,7 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
                 >
                   <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={16} />
                   <span title={p.name} className={`flex-1 min-w-0 max-md:!basis-full text-xs font-body truncate ${active ? 'text-[var(--cgui-brand)] font-medium' : 'text-ink'}`}>{p.name}</span>
-                  {p.models?.length > 0 && <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.models.length}</span>}
+                  {p.models?.length > 0 && <span className="text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.models.length}</span>}
                   <ProviderSourceBadge p={p} />
                   {active && <Check size={12} className="text-[var(--cgui-brand)] shrink-0" />}
                 </button>
@@ -15729,10 +15730,10 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
         {/* r11-⑨:数据来源与口径标注 —— 本地估算 / 精确(SDK·CLI 实测,第三方经代理) + 新鲜度 + 耗时。
             r26-G3(契约 C-G3):服务端估算路径回 estimated:true → 标「估算」,
             估算不得冒充精确值展示。 */}
-        {data?.localOnly && !loading && <span className="text-[0.6875rem] text-ink-faint font-body">本地估算</span>}
-        {loading && <span className="text-[0.6875rem] text-ink-faint font-body">正在精确计算…</span>}
+        {data?.localOnly && !loading && <span className="text-[0.75rem] text-ink-faint font-body">本地估算</span>}
+        {loading && <span className="text-[0.75rem] text-ink-faint font-body">正在精确计算…</span>}
         {!loading && !data?.localOnly && data?.sampledAt && (
-          <span className="text-[0.6875rem] text-ink-faint font-body" title={data.sampledAt}>
+          <span className="text-[0.75rem] text-ink-faint font-body" title={data.sampledAt}>
             {data?.estimated ? '估算（约数）' : '精确'} · {data.source === 'sdk' ? 'SDK 实测' : 'CLI 实测'}{info?.providerHintLabel ? '（第三方经代理）' : ''} · {relativeAgeLabel(data.sampledAt)}
             {Number.isFinite(data._elapsedMs) ? ` · 耗时 ${(data._elapsedMs / 1000).toFixed(1)}s` : ''}
           </span>
@@ -15787,7 +15788,7 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
               <span className="text-ink-faint w-14 shrink-0">模型</span>
               <ModelBadge model={info.headerModel} compact />
               {(info.models || []).filter((m) => m !== info.headerModel).length > 0 && (
-                <span className="text-[0.6875rem] text-ink-ghost font-mono truncate"
+                <span className="text-[0.75rem] text-ink-ghost font-mono truncate"
                   title={`本会话历史用过: ${(info.models || []).join(', ')}`}>
                   曾用 {(info.models || []).filter((m) => m !== info.headerModel).length} 个其他
                 </span>
@@ -15830,7 +15831,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
           {/* r151l 判官修正:费用/工具数/模型与 token 同一统计范围,范围写在弹层里(全量/仅已加载)。 */}
           {info.statsScopeLabel && (
             <div data-cgui="badge-stats-scope"
-              className={`text-[0.6875rem] leading-snug font-body ${info.statsFull ? 'text-ink-ghost' : 'text-amber-700'}`}
+              className={`text-[0.75rem] leading-snug font-body ${info.statsFull ? 'text-ink-ghost' : 'text-amber-700'}`}
               title={info.statsScopeLabel}>
               {info.statsScopeLabel}
             </div>
@@ -15840,7 +15841,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
               r151q:全部已加载时费用按逐条计价(与气泡一致),这句说明不成立,不显示。 */}
           {info.totalCostUsd > 0 && !info.costByMessage && (
             <div data-cgui="badge-cost-scope"
-              className="text-[0.6875rem] leading-snug font-body text-ink-ghost"
+              className="text-[0.75rem] leading-snug font-body text-ink-ghost"
               title={HISTORY_COST_ESTIMATE_NOTE}>
               {HISTORY_COST_ESTIMATE_NOTE}
             </div>
@@ -15940,11 +15941,11 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
       {/* r11-⑨:静默降级小字(唯一的失败呈现,无弹窗无红字)+ 口径可视化脚注
           (分子/分母来源说明,防未来再盲修)。 */}
       {exactUnavailable && !loading && (
-        <div className="px-3 pt-1.5 text-[0.6875rem] text-ink-faint font-body">
+        <div className="px-3 pt-1.5 text-[0.75rem] text-ink-faint font-body">
           精确计算暂不可用 · 显示{data?.localOnly ? '估算（来源：本地估算）' : '上次精确结果'}
         </div>
       )}
-      <div className="px-3 pt-1.5 pb-0.5 text-[0.6875rem] text-ink-ghost font-body leading-relaxed border-t border-black/5 mt-2">
+      <div className="px-3 pt-1.5 pb-0.5 text-[0.75rem] text-ink-ghost font-body leading-relaxed border-t border-black/5 mt-2">
         口径：分子 = 单次请求实测（message_start/delta 事件，非整轮累加）；分母 = {info?.winSource || `${winLabel} 窗口`}
       </div>
     </div>
@@ -16234,7 +16235,7 @@ function MobileModelPage({ permKey }) {
             <button onClick={() => pick(m.id)} className="flex-1 min-w-0 text-left">
               <div className="text-[0.875rem] font-body text-ink truncate flex items-center gap-1.5">
                 {m.name}
-                <span className="text-[0.6875rem] px-1 py-px bg-accent-subtle text-accent rounded font-mono shrink-0">自定义</span>
+                <span className="text-[0.75rem] px-1 py-px bg-accent-subtle text-accent rounded font-mono shrink-0">自定义</span>
               </div>
               <div className="text-[0.75rem] text-ink-faint font-mono truncate">{m.id}</div>
             </button>
@@ -17373,7 +17374,7 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
                     <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={18} />
                     <span className={`flex-1 min-w-[64px] text-[0.875rem] font-body truncate ${cur ? 'text-accent font-medium' : 'text-ink'}`}>{p.name}</span>
                     {p.source === 'custom' && p.type && (
-                      <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>
+                      <span className="text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>
                     )}
                     <ProviderSourceBadge p={p} />
                     {cur && <Check size={16} className="text-accent shrink-0" />}
@@ -19820,11 +19821,11 @@ export default function App() {
             type="button"
             data-tour="help"
             onClick={() => { setTourModal(true); setTourOpen(true); }}
-            title="使用指引 — 逐个介绍界面功能"
+            title="使用指引 — 分板块快速了解界面"
             aria-label="使用指引"
-            className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[0.75rem] font-body shrink-0"
+            className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[var(--fs-ui)] font-body shrink-0"
           >
-            <HelpCircle size={13} className="shrink-0" />
+            <HelpCircle size={16} className="shrink-0" />
             <span className="ctrl-label whitespace-nowrap">指引</span>
           </button>
           {remoteAuthInfo.isLocal === false && (
@@ -19837,9 +19838,9 @@ export default function App() {
               }}
               title="退出远程登录"
               aria-label="退出登录"
-              className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-error hover:bg-canvas-warm transition-colors flex items-center justify-center gap-1 text-[11px] font-body shrink-0"
+              className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-error hover:bg-canvas-warm transition-colors flex items-center justify-center gap-1 text-[var(--fs-ui)] font-body shrink-0"
             >
-              <LogOut size={13} className="shrink-0" />
+              <LogOut size={16} className="shrink-0" />
               <span className="ctrl-label whitespace-nowrap">退出</span>
             </button>
           )}

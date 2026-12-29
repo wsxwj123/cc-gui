@@ -1600,7 +1600,7 @@ export function MCPPanel() {
                                 <div className="min-w-0 flex-1">
                                   <div className="flex items-center gap-2">
                                     <span className="text-xs font-medium text-ink font-body">{r.name}</span>
-                                    {r.marketplace && <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded shrink-0">{r.marketplace}</span>}
+                                    {r.marketplace && <span className="text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded shrink-0">{r.marketplace}</span>}
                                   </div>
                                   {r.description && <div className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5">{r.description}</div>}
                                 </div>
@@ -1640,7 +1640,7 @@ export function MCPPanel() {
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
                           <span className="text-xs font-medium text-ink font-body">{p.name}</span>
-                          {p.mcp && <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-faint rounded">MCP</span>}
+                          {p.mcp && <span className="text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded">MCP</span>}
                         </div>
                         {/* 不 truncate:关键说明(如 superpowers 的 skill 命名规则)被单行截断会看不到 */}
                         <div className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5">{p.desc}</div>

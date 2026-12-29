@@ -156,7 +156,7 @@ export function SettingsAboutTab({
               单用户桌面图形外壳，所有会话、配置与密钥均落盘于本机，不经第三方中转或统计服务
             </div>
           </div>
-          <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full border cg-tone-ok text-[0.6875rem] font-body">
+          <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full border cg-tone-ok text-[0.75rem] font-body">
             <ShieldCheck size={12} /> 100% 本地运行
           </span>
         </div>
@@ -248,7 +248,7 @@ export function SettingsAboutTab({
             <span className="text-[0.75rem] text-ink-soft font-body">
               Claude Code CLI 更新通道（与左下角软件更新浮层实时同步）
             </span>
-            <span className="text-[0.6875rem] font-mono text-ink-faint">
+            <span className="text-[0.75rem] font-mono text-ink-faint">
               当前生效：{channelState.channel}
             </span>
           </div>

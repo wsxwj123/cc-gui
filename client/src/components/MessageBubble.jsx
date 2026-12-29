@@ -601,14 +601,14 @@ function UsageDisplay({ message }) {
             title={`${costSourceLabel(cost)}\n${costTitle(cost)}`}
           >{formatCost(displayUsd(cost.totalUsd, cost.currency))}</span>
           {costUnknownNote(cost) && (
-            <span className="text-[0.6875rem] text-ink-ghost" title="金额是已知小计，不含被判定为未知的那部分费用">{costUnknownNote(cost)}</span>
+            <span className="text-[0.75rem] text-ink-ghost" title="金额是已知小计，不含被判定为未知的那部分费用">{costUnknownNote(cost)}</span>
           )}
         </>
       )}
       {showUnavailable && (
         <>
           <span className="text-ink-ghost" aria-hidden="true">·</span>
-          <span className="text-[0.6875rem] text-ink-ghost" title={`${unavailable.detail}（费用未知，不显示 0）`}>
+          <span className="text-[0.75rem] text-ink-ghost" title={`${unavailable.detail}（费用未知，不显示 0）`}>
             {COST_REASON_TEXT[unavailable.reason] || COST_REASON_TEXT.NO_PRICE}
           </span>
         </>

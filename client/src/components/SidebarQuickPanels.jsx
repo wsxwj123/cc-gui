@@ -102,7 +102,7 @@ function StatusDotBadge({
       <span
         data-testid={panelId ? `panel-badge-${panelId}` : undefined}
         data-status={statusInfo.kind || 'attention'}
-        className={`${posClass} min-w-[16px] h-[16px] px-1 rounded-full bg-red-500 text-white text-[0.6875rem] font-semibold font-mono leading-none inline-flex items-center justify-center tabular-nums pointer-events-none select-none`}
+        className={`${posClass} min-w-[16px] h-[16px] px-1 rounded-full bg-red-500 text-white text-[0.75rem] font-semibold font-mono leading-none inline-flex items-center justify-center tabular-nums pointer-events-none select-none`}
         title={statusInfo.title || ''}
       >
         {badgeText}
@@ -543,7 +543,7 @@ export function SidebarQuickPanelsExpanded({
           data-testid="quick-panels-customize-add-list"
           className="pt-1.5 mt-1 border-t border-canvas-deep/40 space-y-1"
         >
-          <div className="px-1 text-[0.6875rem] text-ink-faint font-body">可固定到常驻区</div>
+          <div className="px-1 text-[0.75rem] text-ink-faint font-body">可固定到常驻区</div>
           <div className="grid grid-cols-2 gap-1.5">
             {hiddenIds.map((id) => {
               const meta = PANEL_META[id];
@@ -779,7 +779,7 @@ export function SidebarCollapsedTopbarControls({
         <span className="flex-1 min-w-0 truncate">{meta.navLabel}</span>
         <StatusDotBadge statusInfo={statusInfo} panelId={id} inlineBadge />
         {shortcut && (
-          <span className="text-[0.6875rem] font-mono shrink-0 text-ink-faint">
+          <span className="text-[0.75rem] font-mono shrink-0 text-ink-faint">
             {shortcut}
           </span>
         )}
@@ -838,7 +838,7 @@ export function SidebarCollapsedTopbarControls({
           <StatusDotBadge
             statusInfo={allAttentionStatus}
             className="top-0.5 right-0.5"
-            badgeClassName="-top-1 -right-1.5 !min-w-[14px] !h-[14px] !px-[3px] !text-[0.6875rem]"
+            badgeClassName="-top-1 -right-1.5 !min-w-[14px] !h-[14px] !px-[3px] !text-[0.75rem]"
             activeOnAccent={anyToolActive || toolsOpen}
           />
         </button>

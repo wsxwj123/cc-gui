@@ -500,7 +500,7 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
             {currentSkipped && (
               <span
                 data-testid="ask-question-skipped-badge"
-                className="inline-flex items-center px-1.5 py-0.5 rounded border cg-tone-warn text-[0.6875rem] font-medium font-body"
+                className="inline-flex items-center px-1.5 py-0.5 rounded border cg-tone-warn text-[0.75rem] font-medium font-body"
               >
                 已跳过（重选或输入可覆盖）
               </span>
@@ -1283,7 +1283,7 @@ function SubagentSpawnRow({
           {runtimeTags.map((tag) => (
             <span
               key={tag}
-              className="px-1.5 py-0.5 rounded text-[0.6875rem] bg-canvas-deep/70 text-ink-muted font-body shrink-0"
+              className="px-1.5 py-0.5 rounded text-[0.75rem] bg-canvas-deep/70 text-ink-muted font-body shrink-0"
             >
               {tag}
             </span>
@@ -1321,7 +1321,7 @@ function SubagentSpawnRow({
               {promptText || '（无指令内容）'}
             </pre>
             {promptTruncated && (
-              <div className="text-[0.6875rem] text-ink-faint font-body">
+              <div className="text-[0.75rem] text-ink-faint font-body">
                 已截断展示前 32,768 字（共 {promptTotalChars} 字），实际执行将使用完整任务指令
               </div>
             )}

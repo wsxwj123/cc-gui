@@ -409,7 +409,7 @@ export function AgentsPanel() {
                   <FileText size={10} className="shrink-0 mr-1 text-ink-faint" />
                   <span className="truncate">{a.name}</span>
                 </div>
-                <div className="mt-0.5 flex flex-wrap gap-1 text-[0.6875rem] leading-tight">
+                <div className="mt-0.5 flex flex-wrap gap-1 text-[0.75rem] leading-tight">
                   <span className="px-1 py-px rounded bg-canvas-deep text-ink-faint">{agentSourceLabel(a)}</span>
                   {a.loaded === false && <span className="px-1 py-px rounded bg-amber-500/15 text-[var(--cg-warn-ink)]">命令行未加载</span>}
                   {a.shadowedBy === 'project' && <span className="px-1 py-px rounded bg-amber-500/15 text-[var(--cg-warn-ink)]">已被工作区同名子代理覆盖</span>}

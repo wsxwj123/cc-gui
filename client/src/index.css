@@ -298,11 +298,19 @@
      正文本身不到 4.8 的三个主题在下面单独覆写成与正文同色(tests/unit/check-r158-fold-contrast.mjs 锁) */
   --cg-fold-fg:       color-mix(in srgb, var(--color-ink-muted) 70%, var(--color-ink-soft));
   --cg-fold-fg-hover: var(--color-ink-soft);
-  /* r277 / r325b / r349: 共享顶高、语义暖陶点缀、无边框选态、卡片边界阴影、更新/重启高对比语义令牌与毛玻璃底 */
-  --row-h: 32px;
+  /* r352 M3: 全站四级语义字阶（自动联动四档 rem 缩放，默认 md 最小硬底线 12px） */
+  --fs-title: 0.9375rem;
+  --fs-prose: 0.875rem;
+  --fs-ui: 0.8125rem;
+  --fs-meta: 0.75rem;
+  /* r277 / r325b / r349 / r352: 布局紧凑度、共享顶高、语义暖陶点缀、无边框选态、卡片边界阴影、纯不透明垫底与毛玻璃底 */
+  --row-h: 31px;
+  --row-gap: 2px;
   --hdr-h: 44px;
-  --pad-y: 24px;
-  --gap-turn: 26px;
+  --pad-y: 20px;
+  --gap-turn: 22px;
+  --card-pad-y: 11px;
+  --card-pad-x: 14px;
   --lh-prose: 1.72;
   --cgui-topbar-h: var(--hdr-h, 44px);
   --cgui-brand: #D97757;
@@ -317,6 +325,8 @@
   --cgui-restart-btn-fg: #FFFFFF;
   --cgui-rail-bg: #EFEFF2;
   --cgui-surface-elevated: #FFFFFF;
+  --cgui-surface-opaque-base: #FFFFFF;
+  --cgui-surface-opaque: var(--cgui-surface-elevated, #FFFFFF);
   --cgui-user-bubble-bg: #F3F3F5;
   --cgui-sidebar-hover: rgba(0, 0, 0, 0.055);
   --cgui-sidebar-active: #E4E4E8;
@@ -389,6 +399,8 @@
   --cgui-restart-btn-fg: #18181A;
   --cgui-rail-bg: #151518;
   --cgui-surface-elevated: #232328;
+  --cgui-surface-opaque-base: #232328;
+  --cgui-surface-opaque: var(--cgui-surface-elevated, #232328);
   --cgui-user-bubble-bg: #2B2B32;
   --cgui-sidebar-hover: rgba(255, 255, 255, 0.075);
   --cgui-sidebar-active: #2C2C32;
@@ -2341,7 +2353,7 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   padding: 2px 8px;
   border-radius: 9999px;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--fs-meta);
   line-height: 1.4;
   color: var(--color-ink);
   background: color-mix(in srgb, var(--color-canvas-warm) 90%, transparent);
@@ -2383,8 +2395,10 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   padding-right: 6px !important;
 }
 
-/* Layout C 右侧功能舞台容器查询：220px 最小宽下 12 个功能面板自动降单列、零溢出、零压边 */
+/* Layout C 右侧功能舞台容器查询：220px 最小宽下 12 个功能面板自动降单列、零溢出、零压边；flex 锁高根治 WKWebView 百分比高度塌陷 */
 .cgui-stage-body {
+  display: flex;
+  flex-direction: column;
   container-type: inline-size;
   container-name: cgui-stage;
   overflow-x: hidden;
@@ -2571,18 +2585,35 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   }
 }
 
-/* r324/P1-3: 设置面板主要分区轻分组卡片，取代密集 border-t 横分割线，兼容 280px 窄宽 */
+/* r324/P1-3 & r352 M3/M8: 设置面板主要分区统一分组卡片，绑定布局紧凑度内边距，兼容 280px 窄宽 */
 .settings-group-card {
-  border-radius: var(--radius-panel);
-  background: color-mix(in srgb, var(--color-canvas-warm) 60%, transparent);
-  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid var(--cg-line);
+  background: var(--cgui-surface-elevated, var(--color-canvas));
+  padding: var(--card-pad-y, 11px) var(--card-pad-x, 14px);
   min-width: 0;
   overflow-wrap: anywhere;
 }
-@media (min-width: 640px) {
-  .settings-group-card {
-    padding: 12px;
-  }
+.cgui-set-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: var(--row-h, 31px);
+}
+.cgui-set-section-title {
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  color: var(--color-ink-faint);
+  letter-spacing: 0.02em;
+}
+/* r352 M3: 兜底设置中心壳层（含 r353 正交冻结的 UsagePanel / MarketPanel）运行期 17 页全 >=12px */
+.cgui-settings-body .text-\[0\.6875rem\],
+.cgui-settings-body .text-\[0\.625rem\],
+.cgui-settings-body .text-\[10px\],
+.cgui-settings-body .text-\[10\.5px\],
+.cgui-settings-body .text-\[11px\] {
+  font-size: var(--fs-meta);
 }
 /* r275/r277: 承接 r274 @layer base :focus-visible（textarea 点击零黑框），
  * 外层容器提供克制柔和的暖陶 :focus-within 边框提亮（无生硬黑框与重型阴影）。 */
@@ -2643,10 +2674,37 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 }
 
 /* ── Thinking block ──────────────────────────────────────────── */
-/* r162:去掉左侧 2px 灰条(及悬停变强调色的左边框),与折叠行去灰条一致、对齐 Claude 桌面版;底色渐变与圆角不动。 */
+/* r162/r352 M1: 去掉左边框与圆角渐变滚筒盒，时间线内以同正文字号淡色无框流式呈现，响应 --lh-prose */
 .thinking-block {
-  background: linear-gradient(135deg, var(--color-canvas-warm) 0%, transparent 100%);
-  border-radius: var(--radius-md);
+  background: transparent;
+  border-radius: 0;
+  font-size: var(--fs-prose);
+  line-height: var(--lh-prose, 1.72);
+}
+.cgui-fold-summary-fade {
+  -webkit-mask-image: linear-gradient(to right, #000 88%, transparent);
+  mask-image: linear-gradient(to right, #000 88%, transparent);
+}
+.cgui-work-timeline {
+  position: relative;
+  padding-left: 14px;
+}
+.cgui-work-timeline::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 4px;
+  bottom: 4px;
+  width: 1px;
+  background: var(--cg-line);
+}
+.cgui-thinking-clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 12;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 84%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 84%, transparent 100%);
 }
 
 /* ════════════════════════════════════════════════════════════════
@@ -2797,7 +2855,14 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 .stagger > *:nth-child(5) { animation-delay: 160ms; }
 
 /* ── Markdown content ────────────────────────────────────────── */
-.markdown-content { line-height: 1.65; color: var(--color-ink); }
+.markdown-content { line-height: var(--lh-prose, 1.72); color: var(--color-ink); }
+/* r352 M3: 布局紧凑度对话轮次间距与上下留白真实联动 */
+[data-cgui="message-list"] [data-cgui="turn-item"]:first-of-type {
+  margin-top: calc(var(--pad-y, 20px) * 0.45);
+}
+[data-cgui="message-list"] [data-cgui="turn-item"] + [data-cgui="turn-item"] {
+  margin-top: calc(var(--gap-turn, 22px) - 14px);
+}
 /* r158:行内代码淡底取主题派生色(深浅主题同一条规则,不再另写深色覆盖);文字色继承正文 */
 .markdown-content code {
   background: var(--cg-fill-2);
@@ -3772,7 +3837,49 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   color: var(--color-ink-soft); overflow: auto;
 }
 .tc-block-err { border-color: color-mix(in srgb, var(--color-error) 38%, var(--cg-line)); color: var(--color-error); }
-.tc-label { font-size: 0.6875rem; letter-spacing: .06em; color: var(--color-ink-muted); margin-bottom: 4px; }
+.tc-label { font-size: var(--fs-meta); letter-spacing: .06em; color: var(--color-ink-muted); margin-bottom: 4px; }
+
+/* r352 M1: 时间线内紧凑无外框单行工具步骤（主文字同正文 14px，元数据 12px，展开才出单层代码/差异框） */
+.tc-card-timeline {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  overflow: visible;
+}
+.tc-card-timeline[data-status="err"] { border-color: transparent; }
+.tc-card-timeline[data-status="stopped"] { border-style: none; opacity: .86; }
+.tc-card-timeline > .tc-head {
+  padding: 3px 6px;
+  margin-left: -6px;
+  width: calc(100% + 6px);
+  border-radius: 6px;
+  gap: 6px;
+}
+.tc-card-timeline > .tc-head .tc-name {
+  background: transparent;
+  padding: 0;
+  font-family: var(--font-ui);
+  font-size: var(--fs-prose);
+  font-weight: 400;
+  line-height: var(--lh-prose, 1.72);
+  color: inherit;
+}
+.tc-card-timeline > .tc-head .tc-title {
+  font-size: var(--fs-prose);
+  line-height: var(--lh-prose, 1.72);
+  color: inherit;
+}
+.tc-card-timeline > .tc-head .tc-title.tc-mono {
+  font-family: var(--font-ui);
+  font-size: var(--fs-prose);
+}
+.tc-card-timeline > .tc-head .tc-meta {
+  font-size: var(--fs-meta);
+  color: var(--color-ink-faint);
+}
+.tc-card-timeline > .tc-body {
+  padding: 4px 0 6px 2px;
+}
 
 /* 终端块(Bash) */
 .tc-term { border-radius: 9px; background: var(--cg-code-bg); border: 1px solid var(--cg-line); overflow: hidden; min-width: 0; }
@@ -4042,26 +4149,35 @@ textarea,
   box-shadow: 0 18px 42px -10px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.10);
 }
 
-/* ── r349: 空间呼吸密度、macOS 非全屏 44px 顶栏锁、纯聊天/减动效钩子、cds-soft 选态与拖拽流畅守卫 ── */
+/* ── r349/r352 M3: 布局紧凑度（紧密 / 标准 / 宽松）、macOS 非全屏 44px 顶栏锁、纯聊天/减动效钩子、cds-soft 选态与拖拽流畅守卫 ── */
 html[data-density="balanced"] {
-  --row-h: 32px;
+  --row-h: 31px;
+  --row-gap: 2px;
   --hdr-h: 44px;
-  --pad-y: 24px;
-  --gap-turn: 26px;
+  --pad-y: 20px;
+  --gap-turn: 22px;
+  --card-pad-y: 11px;
+  --card-pad-x: 14px;
   --lh-prose: 1.72;
 }
 html[data-density="relaxed"] {
   --row-h: 36px;
+  --row-gap: 4px;
   --hdr-h: 48px;
-  --pad-y: 36px;
-  --gap-turn: 36px;
+  --pad-y: 30px;
+  --gap-turn: 32px;
+  --card-pad-y: 14px;
+  --card-pad-x: 16px;
   --lh-prose: 1.84;
 }
 html[data-density="compact"] {
-  --row-h: 27px;
+  --row-h: 28px;
+  --row-gap: 1px;
   --hdr-h: 38px;
-  --pad-y: 14px;
-  --gap-turn: 16px;
+  --pad-y: 12px;
+  --gap-turn: 14px;
+  --card-pad-y: 8px;
+  --card-pad-x: 12px;
   --lh-prose: 1.58;
 }
 /* 仅非全屏 macOS 桌面窗在紧凑密度下锁定 44px 顶栏高度，保护左上红黄绿灯安全区；绝不误锁 Windows/Linux/全屏态 */
@@ -4251,12 +4367,20 @@ html[data-cgui-resizing="1"] [data-testid="settings-modal-overlay"] {
   flex-direction: column;
   gap: 8px;
   max-height: min(
-    340px,
-    max(0px, calc(var(--cgui-scroll-area-h, 300px) - 16px)),
-    max(120px, calc(var(--cgui-scroll-area-h, 300px) - 96px))
+    calc(var(--app-h, 100%) * 0.55),
+    max(120px, calc(var(--cgui-scroll-area-h, 360px) - 16px))
   );
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+/* r352 M7: 输入框上方全部向上面板双层纯实色垫底（物理隔绝任何透明皮肤透字，彻底禁 backdrop-filter） */
+.cgui-upward-drawer-stack > * {
+  isolation: isolate;
+  background-color: var(--cgui-surface-opaque-base);
+  background-image: linear-gradient(var(--cgui-surface-opaque), var(--cgui-surface-opaque));
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  opacity: 1 !important;
 }
 .cgui-todo-strike {
   position: relative;

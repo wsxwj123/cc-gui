@@ -58,7 +58,7 @@ const EFFECT_BADGE = {
 function EffectBadge({ level }) {
   const [label, cls] = EFFECT_BADGE[level] || EFFECT_BADGE.immediate;
   return (
-    <span className={`shrink-0 text-[0.6875rem] leading-none px-1 py-0.5 rounded border font-body ${cls}`} title="该设置的生效时机">
+    <span className={`shrink-0 text-[0.75rem] leading-none px-1 py-0.5 rounded border font-body ${cls}`} title="该设置的生效时机">
       {label}
     </span>
   );
@@ -944,7 +944,7 @@ export function SettingsPanel({
                   className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-canvas-warm transition-colors"
                 >
                   <span className="flex-1 text-[0.75rem] text-ink font-body truncate">{it.title}</span>
-                  <span className="shrink-0 text-[0.6875rem] text-ink-faint font-body">
+                  <span className="shrink-0 text-[0.75rem] text-ink-faint font-body">
                     {it.action === 'update-popover' ? '更新' : (TAB_LABELS[it.tab] || it.tab)}
                   </span>
                 </button>
@@ -964,7 +964,7 @@ export function SettingsPanel({
           {SETTINGS_GROUPS.map((group) => (
             <div key={group.id} className={isMobile ? 'flex items-center gap-1 shrink-0' : 'space-y-0.5'}>
               {!isMobile && (
-                <div className="px-2.5 pt-1.5 pb-0.5 text-[11px] font-semibold text-ink-faint tracking-wide font-body">
+                <div className="px-2.5 pt-1.5 pb-0.5 text-[0.75rem] font-semibold text-ink-faint tracking-wide font-body">
                   {group.label}
                 </div>
               )}
@@ -1011,7 +1011,7 @@ export function SettingsPanel({
           <div className="flex items-center gap-2 min-w-0">
             <h2 className="text-[0.9375rem] font-semibold text-ink font-body truncate">{activeTitle}</h2>
             {isRestrictedTunnel && (
-              <span className="shrink-0 text-[0.6875rem] px-1.5 py-0.5 rounded border cg-tone-warn font-body">
+              <span className="shrink-0 text-[0.75rem] px-1.5 py-0.5 rounded border cg-tone-warn font-body">
                 公网受限只读
               </span>
             )}
@@ -1085,11 +1085,11 @@ function NetworkSettingsContainer() {
             <Shield size={14} className="text-accent shrink-0" />
             <span>网络与远程主机设置仅限电脑本机操作</span>
           </div>
-          <p className="text-[11.5px] text-ink-muted font-body leading-relaxed">
+          <p className="text-[0.75rem] text-ink-muted font-body leading-relaxed">
             当前正通过{authState.viaTunnel ? '公网加密隧道' : '局域网'}远程访问。出于安全隔离策略，公网隧道启停、强口令管理、远程 SSH 主机与本机监听绑定均禁止在远端修改，请回到电脑本机操作。
           </p>
           {authState.accessProfile && (
-            <div className="text-[11px] text-ink-soft font-body">
+            <div className="text-[0.75rem] text-ink-soft font-body">
               当前公网访问模式：<span className="font-mono text-ink">{authState.accessProfile}</span>
             </div>
           )}
@@ -1119,7 +1119,7 @@ function NetworkSettingsContainer() {
         <RemoteHostsSection />
       </div>
       <div id="set-network" className="settings-group-card">
-        <div className="text-[10px] text-ink-faint uppercase tracking-wider font-body mb-2">局域网访问与端口</div>
+        <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">局域网访问与端口</div>
         <NetworkTab />
       </div>
     </div>
@@ -3702,7 +3702,7 @@ function DefaultPermissionModeSection() {
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-[0.8125rem] font-medium text-ink font-body">{meta.label}</span>
                   {isDanger && (
-                    <span className="text-[0.6875rem] leading-none px-1 py-0.5 rounded border border-error/30 bg-error-subtle text-error font-body">高风险</span>
+                    <span className="text-[0.75rem] leading-none px-1 py-0.5 rounded border border-error/30 bg-error-subtle text-error font-body">高风险</span>
                   )}
                 </div>
                 <div className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5">{meta.desc}</div>
@@ -4072,7 +4072,7 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
                 return (
                   <div key={`${rule}-${idx}`} className="flex items-center gap-1.5 group">
                     {badgeMeta && (
-                      <span className={`shrink-0 px-1.5 py-0.5 rounded border text-[0.6875rem] font-body leading-none ${badgeMeta[1]}`}>
+                      <span className={`shrink-0 px-1.5 py-0.5 rounded border text-[0.75rem] font-body leading-none ${badgeMeta[1]}`}>
                         {badgeMeta[0]}
                       </span>
                     )}

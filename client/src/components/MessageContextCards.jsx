@@ -65,7 +65,7 @@ function SingleContextCard({ card, onOpenImage }) {
     >
       {/* 默认收起一行：序号 + 局部缩略图 + 标题 + 一级展开开关 */}
       <div className="flex items-center gap-2 px-2.5 py-1.5 text-[0.75rem]">
-        <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-accent text-on-accent text-[0.64rem] font-bold shrink-0">
+        <span className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-accent text-on-accent text-[0.75rem] font-bold shrink-0">
           {card.badgeIndex}
         </span>
 
@@ -94,7 +94,7 @@ function SingleContextCard({ card, onOpenImage }) {
             {spec.shortLabel} · {titleText}
             {card.lineLabel ? ` (${card.lineLabel})` : ''}
           </span>
-          <span className="inline-flex items-center gap-0.5 text-[0.7rem] text-ink-faint shrink-0">
+          <span className="inline-flex items-center gap-0.5 text-[0.75rem] text-ink-faint shrink-0">
             <span>{spec.shortLabel}</span>
             {expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
           </span>
@@ -116,7 +116,7 @@ function SingleContextCard({ card, onOpenImage }) {
               </button>
             )}
             <div className="min-w-0 flex-1 space-y-1">
-              <div className="font-mono text-[0.72rem] text-ink-muted truncate">
+              <div className="font-mono text-[0.75rem] text-ink-muted truncate">
                 {card.tagName ? `<${card.tagName}> ` : ''}{titleText}
               </div>
               {(card.note || card.canvasLabel) && (
@@ -133,28 +133,28 @@ function SingleContextCard({ card, onOpenImage }) {
                 type="button"
                 data-testid="message-context-details-toggle"
                 onClick={() => setDetailsOpen((v) => !v)}
-                className="inline-flex items-center gap-1 text-[0.71rem] text-ink-muted hover:text-ink"
+                className="inline-flex items-center gap-1 text-[0.75rem] text-ink-muted hover:text-ink"
               >
                 {detailsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                 <span>{detailsOpen ? '隐藏详情' : `显示 ${detailCount} 项详情`}</span>
               </button>
 
               {detailsOpen && (
-                <div className="mt-2 space-y-2 text-[0.71rem]">
+                <div className="mt-2 space-y-2 text-[0.75rem]">
                   {card.filePath && (
                     <div>
-                      <div className="text-[0.67rem] text-ink-faint mb-0.5">文件位置</div>
-                      <code className="block font-mono text-[0.69rem] bg-canvas px-2 py-1 rounded border border-canvas-deep/60 break-all">
+                      <div className="text-[0.75rem] text-ink-faint mb-0.5">文件位置</div>
+                      <code className="block font-mono text-[0.75rem] bg-canvas px-2 py-1 rounded border border-canvas-deep/60 break-all">
                         {card.filePath}{card.lineLabel ? ` (${card.lineLabel})` : ''}
                       </code>
                     </div>
                   )}
                   {card.selector && (
                     <div>
-                      <div className="text-[0.67rem] text-ink-faint mb-0.5">Selector</div>
+                      <div className="text-[0.75rem] text-ink-faint mb-0.5">Selector</div>
                       <code
                         data-testid="message-context-selector"
-                        className="block font-mono text-[0.69rem] bg-canvas px-2 py-1 rounded border border-canvas-deep/60 break-all"
+                        className="block font-mono text-[0.75rem] bg-canvas px-2 py-1 rounded border border-canvas-deep/60 break-all"
                       >
                         {card.selector}
                       </code>
@@ -162,7 +162,7 @@ function SingleContextCard({ card, onOpenImage }) {
                   )}
                   {card.computedStyles?.length > 0 && (
                     <div>
-                      <div className="text-[0.67rem] text-ink-faint mb-1">Computed styles</div>
+                      <div className="text-[0.75rem] text-ink-faint mb-1">Computed styles</div>
                       <div
                         data-testid="message-context-styles"
                         className="rounded border border-canvas-deep/60 bg-canvas divide-y divide-canvas-deep/40 max-h-44 overflow-y-auto"
@@ -170,7 +170,7 @@ function SingleContextCard({ card, onOpenImage }) {
                         {card.computedStyles.map((st, idx) => {
                           const swatch = extractSafeColorSwatch(st.prop, st.value);
                           return (
-                            <div key={`${st.prop}-${idx}`} className="flex items-center justify-between gap-2 px-2 py-1 font-mono text-[0.68rem]">
+                            <div key={`${st.prop}-${idx}`} className="flex items-center justify-between gap-2 px-2 py-1 font-mono text-[0.75rem]">
                               <span className="text-ink-muted shrink-0">{st.prop}</span>
                               <span className="inline-flex items-center gap-1.5 min-w-0 text-ink truncate">
                                 {swatch && (
@@ -190,8 +190,8 @@ function SingleContextCard({ card, onOpenImage }) {
                   )}
                   {card.snippet && (
                     <div>
-                      <div className="text-[0.67rem] text-ink-faint mb-0.5">摘录</div>
-                      <pre className="font-mono text-[0.68rem] bg-canvas px-2 py-1.5 rounded border border-canvas-deep/60 whitespace-pre-wrap break-words max-h-32 overflow-y-auto">
+                      <div className="text-[0.75rem] text-ink-faint mb-0.5">摘录</div>
+                      <pre className="font-mono text-[0.75rem] bg-canvas px-2 py-1.5 rounded border border-canvas-deep/60 whitespace-pre-wrap break-words max-h-32 overflow-y-auto">
                         {card.snippet}
                       </pre>
                     </div>
@@ -231,7 +231,7 @@ export function MessageContextCards({ parsedEnvelope, onOpenImage }) {
                 type="button"
                 data-testid="message-context-composite-btn"
                 onClick={() => onOpenImage?.({ src, name: comp.attachment.name || label, path: comp.attachment.path })}
-                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border border-canvas-deep bg-canvas-warm/90 hover:border-accent text-[0.72rem] text-ink transition-colors shadow-xs"
+                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border border-canvas-deep bg-canvas-warm/90 hover:border-accent text-[0.75rem] text-ink transition-colors shadow-xs"
               >
                 <img
                   src={src}

@@ -578,7 +578,7 @@ export function ChatLinkPopoverHost() {
           className="fixed z-[9999] w-[216px] rounded-lg border border-canvas-deep bg-canvas shadow-popover p-1.5 space-y-1 font-body"
           onMouseDown={(e) => e.stopPropagation()}
         >
-          <div className="px-2 py-0.5 text-[0.6875rem] font-mono text-ink-faint truncate" title={popover.url}>
+          <div className="px-2 py-0.5 text-[0.75rem] font-mono text-ink-faint truncate" title={popover.url}>
             {popover.url}
           </div>
           <button

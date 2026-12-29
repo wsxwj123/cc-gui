@@ -141,7 +141,7 @@ function SideBranchRowItem({
       <span className="truncate font-body flex-1 min-w-0" title={title}>{title}</span>
       {pinned && <Pin size={9} className="text-accent fill-accent shrink-0" />}
       {branchMeta?.noTools && (
-        <span className="shrink-0 px-1 rounded bg-canvas-deep/60 text-ink-faint text-[0.625rem] font-body">
+        <span className="shrink-0 px-1 rounded bg-canvas-deep/60 text-ink-faint text-[0.75rem] font-body">
           零工具
         </span>
       )}
@@ -276,7 +276,7 @@ export function SideBranchExpandedChildren({
     <div className="ml-5 pl-2 border-l border-canvas-deep space-y-2 mb-1.5 mt-0.5">
       {hasBranches && (
         <div data-testid="sidebar-side-branches-group" className="space-y-0.5">
-          <div className="px-2 py-0.5 text-[0.6875rem] font-medium text-ink-faint font-body flex items-center justify-between">
+          <div className="px-2 py-0.5 text-[0.75rem] font-medium text-ink-faint font-body flex items-center justify-between">
             <span>支线会话</span>
             <span className="font-mono tabular-nums">{childSideBranches.length}</span>
           </div>
@@ -298,7 +298,7 @@ export function SideBranchExpandedChildren({
       )}
       {hasSubs && (
         <div data-testid="sidebar-subagents-group" className="space-y-0.5">
-          <div className="px-2 py-0.5 text-[0.6875rem] font-medium text-ink-faint font-body flex items-center justify-between">
+          <div className="px-2 py-0.5 text-[0.75rem] font-medium text-ink-faint font-body flex items-center justify-between">
             <span>子智能体</span>
             <span className="font-mono tabular-nums">{subagents.length}</span>
           </div>
@@ -330,10 +330,10 @@ export function SideBranchExpandedChildren({
                 <Bot size={10} className="text-violet-600/80 shrink-0" />
                 <span className="text-ink-muted font-body truncate flex-1 min-w-0" title={label}>{label}</span>
                 {sub.agentType && sub.agentType !== label && (
-                  <span className="text-[0.625rem] px-1 rounded bg-canvas-deep/60 text-ink-faint font-mono shrink-0 max-w-[84px] truncate">{sub.agentType}</span>
+                  <span className="text-[0.75rem] px-1 rounded bg-canvas-deep/60 text-ink-faint font-mono shrink-0 max-w-[84px] truncate">{sub.agentType}</span>
                 )}
                 {sub.messageCount != null && (
-                  <span className="text-[0.6875rem] text-ink-ghost font-mono shrink-0">{sub.messageCount}</span>
+                  <span className="text-[0.75rem] text-ink-ghost font-mono shrink-0">{sub.messageCount}</span>
                 )}
                 <button
                   type="button"
@@ -639,7 +639,7 @@ export function SideBranchControlBar({
       {(branch.notifyParent || branch.lastNotifyStatus || localWarning) && statusText && (
         <span
           data-testid="side-branch-notify-status"
-          className="text-[0.6875rem] text-ink-muted truncate max-w-[300px]"
+          className="text-[0.75rem] text-ink-muted truncate max-w-[300px]"
           title={statusText}
         >
           {statusText}
@@ -651,7 +651,7 @@ export function SideBranchControlBar({
           type="button"
           data-testid="side-branch-open-xs-settings"
           onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-settings', { detail: { section: 'set-xsession', tab: 'session' } }))}
-          className="h-5 px-1.5 rounded border border-accent/35 bg-accent/10 text-accent hover:bg-accent/15 text-[0.6875rem] inline-flex items-center gap-1 shrink-0 transition-colors"
+          className="h-5 px-1.5 rounded border border-accent/35 bg-accent/10 text-accent hover:bg-accent/15 text-[0.75rem] inline-flex items-center gap-1 shrink-0 transition-colors"
           title="打开设置中的「跨会话消息」总开关"
         >
           <Settings size={10} />

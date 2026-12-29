@@ -196,7 +196,7 @@ export default function RequestTraceSection({ compact = false }) {
 
   const traces = data.traces;
   const chipCls = (active) => (
-    `px-2 py-0.5 rounded border text-[10.5px] font-body transition-colors shrink-0 ${
+    `px-2 py-0.5 rounded border text-[0.75rem] font-body transition-colors shrink-0 ${
       active
         ? 'border-accent bg-accent/12 text-accent font-medium'
         : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink hover:bg-canvas-warm'
@@ -216,11 +216,11 @@ export default function RequestTraceSection({ compact = false }) {
             <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-ink font-body">
               <Activity size={13} className="text-accent shrink-0" />
               <span>模型 API 请求诊断追踪</span>
-              <span className="text-[10.5px] font-mono text-ink-faint">
+              <span className="text-[0.75rem] font-mono text-ink-faint">
                 ({data.filteredCount}/{data.totalStored} · 上限 {data.capacity})
               </span>
             </div>
-            <p className="text-[11px] text-ink-muted font-body mt-0.5">
+            <p className="text-[0.75rem] text-ink-muted font-body mt-0.5">
               纯内存有界脱敏记录（绝不落盘、重启清空），仅采集经本机代理发出的模型请求元数据与耗时。
             </p>
           </div>
@@ -262,7 +262,7 @@ export default function RequestTraceSection({ compact = false }) {
             type="button"
             onClick={() => loadTraces(protocol, status)}
             disabled={loading}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-[10.5px] text-ink-muted hover:text-ink font-body transition-colors disabled:opacity-50"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-[0.75rem] text-ink-muted hover:text-ink font-body transition-colors disabled:opacity-50"
             title="刷新请求追踪列表"
           >
             <RefreshCw size={10} className={loading ? 'animate-spin' : ''} />
@@ -272,7 +272,7 @@ export default function RequestTraceSection({ compact = false }) {
             type="button"
             onClick={handleExport}
             disabled={exporting}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-[10.5px] text-ink-muted hover:text-ink font-body transition-colors disabled:opacity-50"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-[0.75rem] text-ink-muted hover:text-ink font-body transition-colors disabled:opacity-50"
             title="下载脱敏后的 JSON 诊断记录"
           >
             <Download size={10} />
@@ -282,7 +282,7 @@ export default function RequestTraceSection({ compact = false }) {
             type="button"
             onClick={handleClear}
             disabled={clearing || data.totalStored === 0}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-[10.5px] text-ink-muted hover:text-error font-body transition-colors disabled:opacity-40"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-[0.75rem] text-ink-muted hover:text-error font-body transition-colors disabled:opacity-40"
             title="清空内存中的请求追踪缓存"
           >
             <Trash2 size={10} />
@@ -294,12 +294,12 @@ export default function RequestTraceSection({ compact = false }) {
       {/* 状态与错误实时播报区 */}
       <div aria-live="polite" className="space-y-1 min-w-0">
         {error && (
-          <div role="alert" className="rounded border cg-tone-err px-2.5 py-1.5 text-[11px] font-body break-words">
+          <div role="alert" className="rounded border cg-tone-err px-2.5 py-1.5 text-[0.75rem] font-body break-words">
             {error}
           </div>
         )}
         {notice && (
-          <div className="rounded border cg-tone-ok px-2.5 py-1 text-[11px] font-body break-words">
+          <div className="rounded border cg-tone-ok px-2.5 py-1 text-[0.75rem] font-body break-words">
             {notice}
           </div>
         )}
@@ -307,7 +307,7 @@ export default function RequestTraceSection({ compact = false }) {
 
       {/* 列表主体 */}
       {traces.length === 0 ? (
-        <div className="rounded border border-canvas-deep bg-canvas px-3 py-4 text-center text-[11px] text-ink-faint font-body">
+        <div className="rounded border border-canvas-deep bg-canvas px-3 py-4 text-center text-[0.75rem] text-ink-faint font-body">
           {loading
             ? '正在读取请求追踪…'
             : '暂无请求追踪记录。仅记录经本机代理发出的模型对话请求，纯内存保存并在重启后自动清空。'}
@@ -341,27 +341,27 @@ export default function RequestTraceSection({ compact = false }) {
                         {isExpanded
                           ? <ChevronDown size={11} className="text-ink-faint shrink-0" />
                           : <ChevronRight size={11} className="text-ink-faint shrink-0" />}
-                        <span className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[9.5px] font-body shrink-0 ${stMeta.cls}`}>
+                        <span className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[0.75rem] font-body shrink-0 ${stMeta.cls}`}>
                           <StIcon size={9} />
                           {stMeta.label}
                         </span>
-                        <span className="px-1 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-[9.5px] font-mono text-ink-muted shrink-0">
+                        <span className="px-1 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-[0.75rem] font-mono text-ink-muted shrink-0">
                           {PROTOCOL_LABEL[t.protocol] || t.protocol}
                         </span>
-                        <span className="text-[11px] font-body font-medium text-ink truncate min-w-0 flex-1">
+                        <span className="text-[0.75rem] font-body font-medium text-ink truncate min-w-0 flex-1">
                           {t.providerName || '本地代理'}
                         </span>
-                        <span className="text-[10px] font-mono text-ink-faint shrink-0">
+                        <span className="text-[0.75rem] font-mono text-ink-faint shrink-0">
                           {formatClock(t.startedAt)}
                         </span>
                       </div>
-                      <div className="flex items-center gap-1.5 pl-4 text-[10px] font-mono text-ink-muted min-w-0 flex-wrap">
+                      <div className="flex items-center gap-1.5 pl-4 text-[0.75rem] font-mono text-ink-muted min-w-0 flex-wrap">
                         <span className="truncate min-w-0 max-w-full">{modelText}</span>
                         {t.httpStatus !== null && <span className="shrink-0">HTTP {t.httpStatus}</span>}
                         <span className="shrink-0">首字 {formatMs(t.ttfbMs)}</span>
                         <span className="shrink-0">总 {formatMs(t.durationMs)}</span>
                         {t.keyFailover?.switchedCount > 0 && (
-                          <span className="px-1 rounded cg-tone-warn border text-[9.5px] shrink-0">
+                          <span className="px-1 rounded cg-tone-warn border text-[0.75rem] shrink-0">
                             切槽 ×{t.keyFailover.switchedCount}
                           </span>
                         )}
@@ -373,32 +373,32 @@ export default function RequestTraceSection({ compact = false }) {
                         {isExpanded
                           ? <ChevronDown size={12} className="text-ink-faint shrink-0" />
                           : <ChevronRight size={12} className="text-ink-faint shrink-0" />}
-                        <span className="text-[10.5px] font-mono text-ink-faint shrink-0">{formatClock(t.startedAt)}</span>
-                        <span className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[10px] font-body shrink-0 ${stMeta.cls}`}>
+                        <span className="text-[0.75rem] font-mono text-ink-faint shrink-0">{formatClock(t.startedAt)}</span>
+                        <span className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[0.75rem] font-body shrink-0 ${stMeta.cls}`}>
                           <StIcon size={10} />
                           {stMeta.label}
                         </span>
-                        <span className="px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-[10px] font-mono text-ink-muted shrink-0">
+                        <span className="px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-[0.75rem] font-mono text-ink-muted shrink-0">
                           {PROTOCOL_LABEL[t.protocol] || t.protocol}
                         </span>
-                        <span className="text-[11.5px] font-body font-medium text-ink truncate min-w-0">
+                        <span className="text-[0.75rem] font-body font-medium text-ink truncate min-w-0">
                           {t.providerName || '本地代理'}
                         </span>
-                        <span className="text-[11px] font-mono text-ink-muted truncate min-w-0">
+                        <span className="text-[0.75rem] font-mono text-ink-muted truncate min-w-0">
                           {modelText}
                         </span>
                         {t.keyFailover?.switchedCount > 0 && (
-                          <span className="px-1.5 py-0.5 rounded border cg-tone-warn text-[10px] font-mono shrink-0">
+                          <span className="px-1.5 py-0.5 rounded border cg-tone-warn text-[0.75rem] font-mono shrink-0">
                             切槽 ×{t.keyFailover.switchedCount}
                           </span>
                         )}
-                        <span className="ml-auto text-[10.5px] font-mono text-ink-faint shrink-0">
+                        <span className="ml-auto text-[0.75rem] font-mono text-ink-faint shrink-0">
                           {t.httpStatus !== null ? `HTTP ${t.httpStatus} · ` : ''}
                           TTFB {formatMs(t.ttfbMs)} / 总 {formatMs(t.durationMs)}
                         </span>
                       </div>
                       {tokenSummary && (
-                        <div className="pl-5 text-[10.5px] font-mono text-ink-faint truncate">
+                        <div className="pl-5 text-[0.75rem] font-mono text-ink-faint truncate">
                           {tokenSummary}
                         </div>
                       )}
@@ -409,35 +409,35 @@ export default function RequestTraceSection({ compact = false }) {
                 {isExpanded && (
                   <div
                     id={detailId}
-                    className="px-3 py-2.5 bg-canvas-warm/40 border-t border-canvas-deep/70 space-y-2 text-[11px] font-body min-w-0"
+                    className="px-3 py-2.5 bg-canvas-warm/40 border-t border-canvas-deep/70 space-y-2 text-[0.75rem] font-body min-w-0"
                   >
                     <div className="space-y-1 min-w-0">
-                      <div className="text-[10px] text-ink-faint">脱敏上游 URL（{TRANSPORT_LABEL[t.transport] || t.transport}）</div>
-                      <div className="font-mono text-[10.5px] text-ink break-all bg-canvas border border-canvas-deep rounded px-2 py-1">
+                      <div className="text-[0.75rem] text-ink-faint">脱敏上游 URL（{TRANSPORT_LABEL[t.transport] || t.transport}）</div>
+                      <div className="font-mono text-[0.75rem] text-ink break-all bg-canvas border border-canvas-deep rounded px-2 py-1">
                         {t.upstreamUrl}
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10.5px] font-mono">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[0.75rem] font-mono">
                       <div className="bg-canvas border border-canvas-deep rounded px-2 py-1">
-                        <span className="text-ink-faint block text-[9.5px] font-body">响应头耗时</span>
+                        <span className="text-ink-faint block text-[0.75rem] font-body">响应头耗时</span>
                         <span className="text-ink">{formatMs(t.headersMs)}</span>
                       </div>
                       <div className="bg-canvas border border-canvas-deep rounded px-2 py-1">
-                        <span className="text-ink-faint block text-[9.5px] font-body">首字 TTFB</span>
+                        <span className="text-ink-faint block text-[0.75rem] font-body">首字 TTFB</span>
                         <span className="text-ink">{formatMs(t.ttfbMs)}</span>
                       </div>
                       <div className="bg-canvas border border-canvas-deep rounded px-2 py-1">
-                        <span className="text-ink-faint block text-[9.5px] font-body">总耗时</span>
+                        <span className="text-ink-faint block text-[0.75rem] font-body">总耗时</span>
                         <span className="text-ink">{formatMs(t.durationMs)}</span>
                       </div>
                       <div className="bg-canvas border border-canvas-deep rounded px-2 py-1">
-                        <span className="text-ink-faint block text-[9.5px] font-body">停止原因</span>
+                        <span className="text-ink-faint block text-[0.75rem] font-body">停止原因</span>
                         <span className="text-ink break-all">{t.stopReason || '—'}</span>
                       </div>
                     </div>
 
-                    <div className="bg-canvas border border-canvas-deep rounded px-2 py-1.5 space-y-1 text-[10.5px] min-w-0">
+                    <div className="bg-canvas border border-canvas-deep rounded px-2 py-1.5 space-y-1 text-[0.75rem] min-w-0">
                       <div className="flex items-center gap-1 text-ink-muted font-medium">
                         <Shield size={10} className="shrink-0" />
                         <span>多 Key 槽位轨迹（仅掩码槽号）</span>
@@ -453,7 +453,7 @@ export default function RequestTraceSection({ compact = false }) {
                     </div>
 
                     {t.usage && (
-                      <div className="bg-canvas border border-canvas-deep rounded px-2 py-1.5 text-[10.5px] font-mono text-ink flex flex-wrap gap-x-3 gap-y-0.5">
+                      <div className="bg-canvas border border-canvas-deep rounded px-2 py-1.5 text-[0.75rem] font-mono text-ink flex flex-wrap gap-x-3 gap-y-0.5">
                         <span>非缓存输入: {t.usage.inputTokens ?? '—'}</span>
                         <span>输出: {t.usage.outputTokens ?? '—'}</span>
                         <span>缓存读取: {t.usage.cacheReadTokens ?? '—'}</span>
@@ -463,7 +463,7 @@ export default function RequestTraceSection({ compact = false }) {
                     )}
 
                     {t.requestSkeleton && (
-                      <div className="bg-canvas border border-canvas-deep rounded px-2 py-1.5 space-y-1 text-[10.5px] min-w-0">
+                      <div className="bg-canvas border border-canvas-deep rounded px-2 py-1.5 space-y-1 text-[0.75rem] min-w-0">
                         <div className="flex items-center gap-1 text-ink-muted font-medium">
                           <Layers size={10} className="shrink-0" />
                           <span>请求体结构骨架（零对话正文）</span>
@@ -483,12 +483,12 @@ export default function RequestTraceSection({ compact = false }) {
 
                     {t.status === 'error' && (t.errorCategory || t.errorSummary) && (
                       <div className="rounded border cg-tone-err px-2.5 py-1.5 space-y-0.5 min-w-0">
-                        <div className="font-mono text-[10.5px] font-medium break-all">
+                        <div className="font-mono text-[0.75rem] font-medium break-all">
                           错误分类：{t.errorCategory || 'unknown'}
                           {t.errorSubKind ? ` (${t.errorSubKind})` : ''}
                         </div>
                         {t.errorSummary && (
-                          <div className="font-mono text-[10.5px] break-all whitespace-pre-wrap">
+                          <div className="font-mono text-[0.75rem] break-all whitespace-pre-wrap">
                             {t.errorSummary}
                           </div>
                         )}

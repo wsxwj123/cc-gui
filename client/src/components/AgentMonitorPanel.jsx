@@ -460,17 +460,17 @@ function AgentCard({ agent }) {
           <Bot size={11} className="text-[var(--cg-violet-ink)] shrink-0" />
           <span className="text-xs font-semibold text-[var(--cg-violet-ink)] font-mono truncate">{displayName}</span>
           {agent.workflow && (
-            <span className="text-[0.6875rem] px-1 py-px cg-tone-warn rounded font-body shrink-0" title="Workflow 工具起的工作流(整体作为一个单元显示;内层 agent 详情见会话转写)">工作流</span>
+            <span className="text-[0.75rem] px-1 py-px cg-tone-warn rounded font-body shrink-0" title="Workflow 工具起的工作流(整体作为一个单元显示;内层 agent 详情见会话转写)">工作流</span>
           )}
           {displayModel && (
-            <span className="text-[0.6875rem] px-1 py-px cg-tone-violet rounded font-mono shrink-0" title="该子代理实际使用的模型">
+            <span className="text-[0.75rem] px-1 py-px cg-tone-violet rounded font-mono shrink-0" title="该子代理实际使用的模型">
               {displayModel}
             </span>
           )}
           <SubagentCostTag entry={costEntry} title="该子代理自己的费用（按它自己的模型与调用时刻计价；不含在主回合金额里）" />
           <div className="ml-auto flex items-center gap-1.5">
             {!inOpenPane && (
-              <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-muted rounded font-body shrink-0" title="该子代理归属的会话未打开在任何窗格,点放大自动跳转">
+              <span className="text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-muted rounded font-body shrink-0" title="该子代理归属的会话未打开在任何窗格,点放大自动跳转">
                 后台会话
               </span>
             )}
@@ -1384,7 +1384,7 @@ export function AgentMonitorPanel() {
                           {row.agentType || '子代理'}
                         </span>
                         {agentModelLabel(row) && (
-                          <span className="text-[0.6875rem] px-1 py-px cg-tone-violet rounded font-mono shrink-0">{agentModelLabel(row)}</span>
+                          <span className="text-[0.75rem] px-1 py-px cg-tone-violet rounded font-mono shrink-0">{agentModelLabel(row)}</span>
                         )}
                         {/* A 项:该子代理自己的费用。母会话没打开 = 根本没加载过它的消息 →
                             连小标都不画(costReadyFor 判的就是这个)。 */}
@@ -1393,7 +1393,7 @@ export function AgentMonitorPanel() {
                           showMissing={costReadyFor(row.parentSessionId)}
                           title="该子代理自己的费用（按它自己的模型与调用时刻计价；不含在主回合金额里）"
                         />
-                        <span className={`text-[0.6875rem] px-1 py-px rounded font-body shrink-0 ${
+                        <span className={`text-[0.75rem] px-1 py-px rounded font-body shrink-0 ${
                           row.running ? 'cg-tone-info border' : 'bg-canvas-deep text-ink-muted'
                         }`}>{row.running ? '实时' : '历史'}</span>
                       </div>
@@ -1405,7 +1405,7 @@ export function AgentMonitorPanel() {
                       {/* 身份行:工具身份 + 「查看」在同一格 —— 观测脚本按这段文本找行再点查看,
                           身份与动作必须落在同一个最小容器里。 */}
                       <div className="flex items-center gap-1.5 mt-0.5 pl-4 min-w-0">
-                        <span className="text-[0.6875rem] text-ink-faint font-mono truncate min-w-0 flex-1" title={row.toolUseId || row.agentSessionId || ''}>
+                        <span className="text-[0.75rem] text-ink-faint font-mono truncate min-w-0 flex-1" title={row.toolUseId || row.agentSessionId || ''}>
                           {row.toolUseId || `${row.agentSessionId || '未知身份'}（无工具身份）`}
                         </span>
                         <button
@@ -1455,7 +1455,7 @@ export function AgentMonitorPanel() {
                           data-testid="agent-monitor-side-branch-stop"
                           disabled={stoppingBranchSid === branch.sessionId}
                           onClick={() => void stopSideBranchFromMonitor(branch)}
-                          className="shrink-0 h-5 px-1.5 rounded border border-red-300/70 bg-red-500/10 hover:bg-red-500/20 disabled:opacity-45 text-[0.6875rem] text-red-600 inline-flex items-center gap-0.5 transition-colors"
+                          className="shrink-0 h-5 px-1.5 rounded border border-red-300/70 bg-red-500/10 hover:bg-red-500/20 disabled:opacity-45 text-[0.75rem] text-red-600 inline-flex items-center gap-0.5 transition-colors"
                           title="停止运行中的支线会话"
                         >
                           <Square size={9} />
@@ -1465,14 +1465,14 @@ export function AgentMonitorPanel() {
                       <button
                         type="button"
                         onClick={() => openSideBranchFromMonitor(branch, { split: true })}
-                        className="shrink-0 h-5 px-1.5 rounded border border-canvas-deep bg-canvas hover:bg-canvas-deep text-[0.6875rem] text-ink-muted hover:text-accent inline-flex items-center gap-0.5 transition-colors"
+                        className="shrink-0 h-5 px-1.5 rounded border border-canvas-deep bg-canvas hover:bg-canvas-deep text-[0.75rem] text-ink-muted hover:text-accent inline-flex items-center gap-0.5 transition-colors"
                         title="分屏打开此支线"
                       >
                         <Columns2 size={10} />
                         <span>分屏</span>
                       </button>
                     </div>
-                    <div className="mt-0.5 pl-3 flex items-center gap-1.5 text-[0.6875rem] text-ink-faint font-body min-w-0">
+                    <div className="mt-0.5 pl-3 flex items-center gap-1.5 text-[0.75rem] text-ink-faint font-body min-w-0">
                       <span className="truncate flex-1" title={`所属主会话：${parentTitle}`}>主会话：{parentTitle}</span>
                       {branch.noTools && <span className="shrink-0 px-1 rounded bg-canvas-deep/70">零工具</span>}
                       {running && <span className="shrink-0 text-accent">运行中</span>}

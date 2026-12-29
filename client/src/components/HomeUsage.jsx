@@ -307,25 +307,25 @@ export const HomeUsage = React.memo(function HomeUsage({
                   {/* 4 格精简 KPI */}
                   <div className={`grid gap-2 pt-3 ${compactPanel ? 'grid-cols-2' : 'grid-cols-4'}`}>
                     <div className="rounded-xl bg-canvas-warm/70 border border-canvas-deep/50 px-2.5 py-2 min-w-0">
-                      <div className="text-[0.6875rem] text-ink-faint font-body">30 天 Token</div>
+                      <div className="text-[0.75rem] text-ink-faint font-body">30 天 Token</div>
                       <div className="text-[0.875rem] font-mono font-semibold text-ink truncate tabular-nums">
                         {counts30d.tokens > 0 ? abbrevTokens(counts30d.tokens) : '0'}
                       </div>
                     </div>
                     <div className="rounded-xl bg-canvas-warm/70 border border-canvas-deep/50 px-2.5 py-2 min-w-0">
-                      <div className="text-[0.6875rem] text-ink-faint font-body">30 天会话</div>
+                      <div className="text-[0.75rem] text-ink-faint font-body">30 天会话</div>
                       <div className="text-[0.875rem] font-mono font-semibold text-ink truncate tabular-nums">
                         {Number.isFinite(counts30d.sessions) ? fmtInt(counts30d.sessions) : '0'}
                       </div>
                     </div>
                     <div className="rounded-xl bg-canvas-warm/70 border border-canvas-deep/50 px-2.5 py-2 min-w-0">
-                      <div className="text-[0.6875rem] text-ink-faint font-body">总会话</div>
+                      <div className="text-[0.75rem] text-ink-faint font-body">总会话</div>
                       <div className="text-[0.875rem] font-mono font-semibold text-ink truncate tabular-nums">
                         {Number.isFinite(countsAll.sessions) ? fmtInt(countsAll.sessions) : '0'}
                       </div>
                     </div>
                     <div className="rounded-xl bg-canvas-warm/70 border border-canvas-deep/50 px-2.5 py-2 min-w-0">
-                      <div className="text-[0.6875rem] text-ink-faint font-body">估算费用</div>
+                      <div className="text-[0.75rem] text-ink-faint font-body">估算费用</div>
                       <div className="text-[0.875rem] font-mono font-semibold text-ink truncate tabular-nums">
                         {estimated30dCost || '—'}
                       </div>
@@ -335,7 +335,7 @@ export const HomeUsage = React.memo(function HomeUsage({
                   {/* 30 天热力图 + 模型费用分布 */}
                   <div className={`grid gap-4 pt-3.5 items-start ${compactPanel ? 'grid-cols-1' : 'grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]'}`}>
                     <div className="min-w-0">
-                      <div className="flex items-center justify-between text-[0.6875rem] text-ink-faint font-body mb-2">
+                      <div className="flex items-center justify-between text-[0.75rem] text-ink-faint font-body mb-2">
                         <span>每日活跃度（框选为近 7 天）</span>
                         <span className="inline-flex items-center gap-1" aria-hidden="true">
                           <span>低</span>
@@ -365,14 +365,14 @@ export const HomeUsage = React.memo(function HomeUsage({
                           />
                         ))}
                       </div>
-                      <div className="mt-2 flex items-center justify-between text-[0.6875rem] text-ink-faint font-body tabular-nums">
+                      <div className="mt-2 flex items-center justify-between text-[0.75rem] text-ink-faint font-body tabular-nums">
                         <span>30 天前</span>
                         <span>今日活跃 {todayTokens > 0 ? `${abbrevTokens(todayTokens)} Tokens` : '0 Tokens'}</span>
                       </div>
                     </div>
 
                     <div className="min-w-0">
-                      <div className="flex items-center justify-between text-[0.6875rem] text-ink-faint font-body mb-2">
+                      <div className="flex items-center justify-between text-[0.75rem] text-ink-faint font-body mb-2">
                         <span>模型费用分布</span>
                         <span>近 30 天</span>
                       </div>
@@ -389,7 +389,7 @@ export const HomeUsage = React.memo(function HomeUsage({
                               <div key={m.model} className="flex flex-col gap-1 min-w-0">
                                 <div className="flex items-baseline justify-between gap-2 text-[0.75rem] font-body">
                                   <span className="text-ink font-medium truncate min-w-0" title={m.model}>{m.name}</span>
-                                  <span className="text-ink-muted shrink-0 tabular-nums font-mono text-[0.6875rem]">
+                                  <span className="text-ink-muted shrink-0 tabular-nums font-mono text-[0.75rem]">
                                     {costLabel} · {pct}%
                                   </span>
                                 </div>

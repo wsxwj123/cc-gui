@@ -1775,7 +1775,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               >
                 <MessagesSquare size={15} />
                 {btwUnread > 0 && (
-                  <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-accent text-on-accent text-[0.6875rem] leading-[15px] text-center font-mono">
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-accent text-on-accent text-[0.75rem] leading-[15px] text-center font-mono">
                     {btwUnread > 9 ? '9+' : btwUnread}
                   </span>
                 )}

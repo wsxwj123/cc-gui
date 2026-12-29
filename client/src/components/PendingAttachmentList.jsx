@@ -85,7 +85,7 @@ function PendingAttachmentCard({ attachment, duplicateBasenames, onRemove, onRet
               plainClassName="truncate"
               parentClassName="text-ink-faint"
             />
-            <div className={`text-[0.6875rem] font-body truncate ${attachment?.status === 'failed' ? 'text-error' : 'text-ink-faint'}`}>
+            <div className={`text-[0.75rem] font-body truncate ${attachment?.status === 'failed' ? 'text-error' : 'text-ink-faint'}`}>
               {attachment?.status === 'uploading' ? '上传中…'
                 : attachment?.status === 'failed' ? (attachment?.error || '上传失败')
                 : `${Math.ceil((attachment?.bytes || 0) / 1024)} KB`}
@@ -116,7 +116,7 @@ function PendingAttachmentCard({ attachment, duplicateBasenames, onRemove, onRet
           fullPathTitle={fullPathTitle}
           maxCols={14}
           as="span"
-          baseClassName="absolute bottom-0 left-0 right-0 text-[0.6875rem] text-white bg-black/60 px-1 py-px rounded-b-lg pointer-events-none"
+          baseClassName="absolute bottom-0 left-0 right-0 text-[0.75rem] text-white bg-black/60 px-1 py-px rounded-b-lg pointer-events-none"
           splitClassName="flex items-baseline justify-center overflow-hidden"
           plainClassName="block text-center truncate"
           parentClassName="opacity-80"

@@ -221,7 +221,7 @@ export function BrowserImportModal({ open, profileId = 'default', onClose, onImp
                       >
                         <div className="min-w-0">
                           <div className="font-medium truncate">{src.browserName} · {src.displayName}</div>
-                          <div className="text-[0.6875rem] text-ink-muted truncate">{src.profileName}</div>
+                          <div className="text-[0.75rem] text-ink-muted truncate">{src.profileName}</div>
                         </div>
                         {active && <CheckCircle2 size={14} className="text-accent shrink-0" />}
                       </button>
@@ -234,7 +234,7 @@ export function BrowserImportModal({ open, profileId = 'default', onClose, onImp
                 <div className="flex items-center justify-between">
                   <span className="text-[0.75rem] font-medium text-ink-soft">选择白名单项目</span>
                   {loadingPreview && (
-                    <span className="inline-flex items-center gap-1 text-[0.6875rem] text-ink-muted">
+                    <span className="inline-flex items-center gap-1 text-[0.75rem] text-ink-muted">
                       <Loader2 size={12} className="animate-spin" /> 统计中…
                     </span>
                   )}
@@ -249,7 +249,7 @@ export function BrowserImportModal({ open, profileId = 'default', onClose, onImp
                   />
                   <div className="min-w-0 flex-1">
                     <div className="font-medium text-ink">书签（增量归入独立导入文件夹）</div>
-                    <div className="text-[0.6875rem] text-ink-muted">
+                    <div className="text-[0.75rem] text-ink-muted">
                       {summary ? `共 ${summary.bookmarksCount} 条合法 http/https 书签，不覆盖既有书签` : '仅放行 http/https 链接'}
                     </div>
                   </div>
@@ -264,7 +264,7 @@ export function BrowserImportModal({ open, profileId = 'default', onClose, onImp
                   />
                   <div className="min-w-0 flex-1">
                     <div className="font-medium text-ink">外观与基础偏好（脱敏 7 项叶键）</div>
-                    <div className="text-[0.6875rem] text-ink-muted">
+                    <div className="text-[0.75rem] text-ink-muted">
                       {summary ? `可合并 ${summary.preferencesKeys?.length || 0} 项白名单偏好` : '仅提取语言、书签栏、主页按钮、主题与下载提示'}
                     </div>
                   </div>
@@ -279,7 +279,7 @@ export function BrowserImportModal({ open, profileId = 'default', onClose, onImp
                   />
                   <div className="min-w-0 flex-1">
                     <div className="font-medium text-ink">常用站点 Top 20（剥离查询参数与凭据）</div>
-                    <div className="text-[0.6875rem] text-ink-muted">
+                    <div className="text-[0.75rem] text-ink-muted">
                       {summary ? `${summary.topSitesCount} 条（${topSitesSourceLabel}）` : '可选导入，仅保留 origin 与路径'}
                     </div>
                   </div>
@@ -294,7 +294,7 @@ export function BrowserImportModal({ open, profileId = 'default', onClose, onImp
                   />
                   <div className="min-w-0 flex-1">
                     <div className="font-medium text-ink">已装扩展名称清单（官方商店安装指引）</div>
-                    <div className="text-[0.6875rem] text-ink-muted">
+                    <div className="text-[0.75rem] text-ink-muted">
                       {summary ? `共 ${summary.extensionsCount} 个扩展指引（不复制扩展源码）` : '仅记录名称、版本与官方商店链接'}
                     </div>
                   </div>
@@ -302,7 +302,7 @@ export function BrowserImportModal({ open, profileId = 'default', onClose, onImp
               </div>
 
               {skipped.length > 0 && (
-                <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-[0.6875rem] text-ink-soft">
+                <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-[0.75rem] text-ink-soft">
                   <div className="flex items-center gap-1 font-medium text-ink mb-0.5">
                     <AlertTriangle size={12} className="text-amber-600 shrink-0" />
                     <span>部分项目已跳过</span>

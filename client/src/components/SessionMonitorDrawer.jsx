@@ -577,7 +577,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
             <span className="font-semibold text-ink">子智能体</span>
             <span
               data-testid="session-monitor-subagents-count"
-              className="ml-auto px-1.5 py-px rounded-full bg-canvas-deep/70 text-ink-soft text-[0.6875rem] font-mono tabular-nums"
+              className="ml-auto px-1.5 py-px rounded-full bg-canvas-deep/70 text-ink-soft text-[0.75rem] font-mono tabular-nums"
             >
               {sessionAgents.length}
             </span>
@@ -690,7 +690,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
             <span className="font-semibold text-ink">后台任务</span>
             <span
               data-testid="session-monitor-bgtasks-count"
-              className="ml-auto px-1.5 py-px rounded-full bg-canvas-deep/70 text-ink-soft text-[0.6875rem] font-mono tabular-nums"
+              className="ml-auto px-1.5 py-px rounded-full bg-canvas-deep/70 text-ink-soft text-[0.75rem] font-mono tabular-nums"
             >
               {sessionBgTasks.length}
             </span>
@@ -729,7 +729,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
             <span className="font-semibold text-ink">支线会话</span>
             <span
               data-testid="session-monitor-side-branches-count"
-              className="ml-auto px-1.5 py-px rounded-full bg-canvas-deep/70 text-ink-soft text-[0.6875rem] font-mono tabular-nums"
+              className="ml-auto px-1.5 py-px rounded-full bg-canvas-deep/70 text-ink-soft text-[0.75rem] font-mono tabular-nums"
             >
               {sessionSideBranches.length}
             </span>
@@ -769,15 +769,15 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 text-[0.75rem] font-body min-w-0">
                         <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${stMeta.dot}`} />
-                        <span className={`shrink-0 text-[0.6875rem] font-medium ${stMeta.tone}`}>{stMeta.text}</span>
+                        <span className={`shrink-0 text-[0.75rem] font-medium ${stMeta.tone}`}>{stMeta.text}</span>
                         <span className="truncate font-medium text-ink min-w-0" title={title}>{title}</span>
                         {isCurrent && (
-                          <span className="shrink-0 px-1.5 py-px rounded bg-accent/15 text-accent text-[0.6875rem] font-medium">
+                          <span className="shrink-0 px-1.5 py-px rounded bg-accent/15 text-accent text-[0.75rem] font-medium">
                             当前
                           </span>
                         )}
                         {branch.noTools && (
-                          <span className="shrink-0 px-1 py-px rounded bg-canvas-deep/70 text-ink-faint text-[0.6875rem]">
+                          <span className="shrink-0 px-1 py-px rounded bg-canvas-deep/70 text-ink-faint text-[0.75rem]">
                             零工具
                           </span>
                         )}

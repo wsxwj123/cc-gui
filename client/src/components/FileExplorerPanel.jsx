@@ -1015,24 +1015,24 @@ function TreeNode({ path, name, depth, isDir, isRoot, parentPath, expanded, dirs
         // 同手势随后的 contextmenu 落在遮罩上被压掉。(曾归因"macOS WKWebView 对 select-none
         // 不派发 contextmenu",已被同版最小复现推翻——真因是自家手势时序 bug,f2f7a8b 已修。)
         onMouseDown={(e) => { if (e.button === 2 && onCtx) onCtx(e, { path, name, isDir, isRoot: !!isRoot, parentPath }); }}
-        className={`group flex items-center gap-1 px-2 py-0.5 rounded cursor-pointer text-[0.8125rem] font-body select-none ${
+        className={`group flex items-center gap-1.5 min-h-[var(--row-h)] px-2 py-0.5 rounded cursor-pointer text-[var(--fs-ui)] font-body select-none ${
           isChecked ? 'bg-accent/20 text-ink' : isSelected ? 'bg-accent/15 text-accent' : 'hover:bg-canvas-warm text-ink'
         }`}
-        style={{ paddingLeft: `${0.5 + depth * 0.9}rem` }}
+        style={{ paddingLeft: `${0.5 + depth * 0.9}rem`, marginBottom: 'var(--row-gap)' }}
         title={path}
       >
         {selMode && !isRoot && (
-          isChecked ? <CheckSquare size={12} className="shrink-0 text-accent" /> : <Square size={12} className="shrink-0 text-ink-faint" />
+          isChecked ? <CheckSquare size={14} className="shrink-0 text-accent" /> : <Square size={14} className="shrink-0 text-ink-faint" />
         )}
         {isDir ? (
           <>
-            {isOpen ? <ChevronDown size={11} className="shrink-0 text-ink-faint" /> : <ChevronRight size={11} className="shrink-0 text-ink-faint" />}
-            {isOpen ? <FolderOpen size={12} className="shrink-0 text-amber-600" /> : <Folder size={12} className="shrink-0 text-amber-600" />}
+            {isOpen ? <ChevronDown size={14} className="shrink-0 text-ink-faint" /> : <ChevronRight size={14} className="shrink-0 text-ink-faint" />}
+            {isOpen ? <FolderOpen size={14} className="shrink-0 text-amber-600" /> : <Folder size={14} className="shrink-0 text-amber-600" />}
           </>
         ) : (
           <>
-            <span className="w-[11px] shrink-0" />
-            <File size={12} className="shrink-0 text-ink-faint" />
+            <span className="w-[14px] shrink-0" />
+            <File size={14} className="shrink-0 text-ink-faint" />
           </>
         )}
         <span className="truncate flex-1">{name}</span>
@@ -1044,7 +1044,7 @@ function TreeNode({ path, name, depth, isDir, isRoot, parentPath, expanded, dirs
             onClick={(e) => { e.stopPropagation(); onCtx(e, { path, name, isDir, isRoot: !!isRoot, parentPath }); }}
             className="shrink-0 p-0.5 rounded text-ink-faint opacity-50 group-hover:opacity-100 hover:text-ink hover:bg-canvas-deep transition-opacity"
             title="操作菜单">
-            <MoreVertical size={11} />
+            <MoreVertical size={14} />
           </button>
         )}
       </div>

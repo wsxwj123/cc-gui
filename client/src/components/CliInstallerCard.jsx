@@ -188,7 +188,7 @@ export default function CliInstallerCard({
                 <span className="min-w-0 truncate text-[0.75rem] font-body flex items-center gap-1.5">
                   <span className="truncate">{opt.label}</span>
                   {isRec && (
-                    <span className="text-[0.6875rem] px-1 py-0.2 rounded cg-tone-ok border shrink-0">推荐</span>
+                    <span className="text-[0.75rem] px-1 py-0.2 rounded cg-tone-ok border shrink-0">推荐</span>
                   )}
                 </span>
                 <span className="text-[0.75rem] font-mono tabular-nums shrink-0 text-ink-faint">
