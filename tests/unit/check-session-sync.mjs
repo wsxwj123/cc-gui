@@ -2,7 +2,12 @@
 // 合并(mergeSyncedMap)。三张 map 的写入 / 收敛 / 后写胜出 / clear / draft 拒收 /
 // effort '' 合法值各至少一条断言。node tests/unit/check-session-sync.mjs
 import assert from 'node:assert/strict';
-import { applySessionSyncPut, normalizeSessionSync, SYNC_KINDS } from '../../server/session-sync.js';
+import {
+  applySessionSyncPut,
+  normalizeSessionSync,
+  SYNC_KINDS,
+  VALID_DEFAULT_PERMISSION_MODES,
+} from '../../server/session-sync.js';
 import { mergeSyncedMap, pushLocalOnlyKeys, syncableKey, createInFlightCounter, shouldMarkMigrated } from '../../client/src/utils/sessionSync.js';
 
 // ── 服务端:三张 map 各写入一条 ─────────────────────────────
@@ -110,5 +115,47 @@ assert.equal(shouldMarkMigrated([false]), false);
 assert.equal(shouldMarkMigrated([true]), true);
 // 兜底:undefined 视为空批成功
 assert.equal(shouldMarkMigrated(), true);
+
+// ── r346:defaultPermissionMode 默认值 / 6 档写入 / 幂等 / 非法值拒绝 / clear 隔离 ──
+assert.deepEqual(
+  VALID_DEFAULT_PERMISSION_MODES,
+  ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'],
+);
+assert.equal(normalizeSessionSync(null).defaultPermissionMode, 'default');
+assert.equal(normalizeSessionSync({ defaultPermissionMode: 'yolo' }).defaultPermissionMode, 'default');
+assert.equal(normalizeSessionSync({ defaultPermissionMode: 'Auto' }).defaultPermissionMode, 'default');
+assert.equal(normalizeSessionSync({ defaultPermissionMode: '__proto__' }).defaultPermissionMode, 'default');
+assert.equal(normalizeSessionSync({ defaultPermissionMode: 'auto' }).defaultPermissionMode, 'auto');
+
+let defState = normalizeSessionSync(null);
+for (const mode of ['acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions', 'default']) {
+  const res = applySessionSyncPut(defState, { defaultPermissionMode: mode });
+  assert.equal(res.error, null);
+  assert.equal(res.changed, true);
+  assert.equal(res.maps.defaultPermissionMode, mode);
+  // 幂等重放
+  const idem = applySessionSyncPut(res.maps, { defaultPermissionMode: mode });
+  assert.equal(idem.error, null);
+  assert.equal(idem.changed, false);
+  assert.equal(idem.maps.defaultPermissionMode, mode);
+  defState = res.maps;
+}
+
+// 非法值均拒绝且不破坏已有合法值
+defState = applySessionSyncPut(defState, { defaultPermissionMode: 'auto' }).maps;
+for (const bad of ['yolo', '', null, undefined, 123, {}, [], '__proto__', 'Auto', 'PLAN']) {
+  const res = applySessionSyncPut(defState, { defaultPermissionMode: bad });
+  assert.ok(res.error, `非法值 ${String(bad)} 必须报错`);
+  assert.equal(res.changed, false);
+  assert.equal(res.maps.defaultPermissionMode, 'auto');
+}
+
+// clear 与单键 kind 读写均不破坏 defaultPermissionMode
+defState = applySessionSyncPut(defState, { kind: 'modelPin', sessionId: 'sid-def', value: 'claude-opus-4-6' }).maps;
+assert.equal(defState.defaultPermissionMode, 'auto');
+assert.equal(defState.modelPins['sid-def'], 'claude-opus-4-6');
+defState = applySessionSyncPut(defState, { clear: 'modelPins' }).maps;
+assert.deepEqual(defState.modelPins, {});
+assert.equal(defState.defaultPermissionMode, 'auto');
 
 console.log('check-session-sync: all assertions passed');

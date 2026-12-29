@@ -3536,15 +3536,10 @@ function HomeState({ tabIndex = 0 }) {
     const _rawDraft = buildHomeDraft(targetProject, _did);
     if (!_rawDraft) return; // 项目缺 path 造不出 draft(旧代码会入队后清空窗格,键还匹配不上)
     const _homeDraft = createdWorktreeMeta ? { ..._rawDraft, ...createdWorktreeMeta } : _rawDraft;
-    // r80(A1):把顶栏在 Home 选的模型从「待发」键交接到这条真 draft 键上,后续由既有
-    // init 迁移(:4904 migrateSessionKey(draftKey, 真 sid))落到真 sessionId —— 交接链
-    // 全程复用同一个 store 原语。force=true:用户的显式选择压过 seed 的继承值。
-    // migrateSessionKey 搬完即删源键,所以下一次回到 Home 是干净的全局默认(新会话
-    // 不继承上一次的 Home 选择,与 seedNewSessionDefaults 原意一致)。
+    // r80(A1) / r346:把首页在 HOME_DRAFT_KEY 选的模型与单次权限覆写交接到这条真 draft 键上,
+    // 后续由既有 init 迁移落到真 sessionId。migrateSessionKey 搬完即删源键,下一次回到 Home
+    // 是干净的新建默认;若首页未单次切过权限,则保留 seedNewSessionDefaults 写入的 defaultPermissionMode。
     st.migrateSessionKey(HOME_DRAFT_KEY, queueKeyFor(_homeDraft), true);
-    // 首页权限模式选择器(无会话时操作的是全局 mode)落到这条新 draft 的 permKey 上。
-    const _homeMode = st.permissionMode || 'default';
-    st.setPermissionMode(_homeMode, queueKeyFor(_homeDraft));
     // 队列信封是首页与正常输入框共用的公开形态；先持久化成功，才能切换 pane。
     const homeDraftArgs = {
       store: st,
@@ -3748,7 +3743,7 @@ function HomeState({ tabIndex = 0 }) {
           />
           <div className="cgui-composer-tools flex items-center gap-1.5 px-2 pb-2">
             <ModelSelector compact permKey={HOME_DRAFT_KEY} effortPermKey={null} drop="up" variant="composer" />
-            <PermissionModeSelector />
+            <PermissionModeSelector permKey={HOME_DRAFT_KEY} />
             <button
               type="button"
               data-testid="home-attachment-add"
@@ -4071,7 +4066,7 @@ function StreamingStatusLine({ blocks = [], thinking, text, toolCalls, streamSta
 function PermissionModeHintBanner({ permKey }) {
   // banner 只在 plan 模式显示:解释模式特性 + 给快捷切走。默认已是 default
   // (见 store.permissionMode),所以这条只在用户主动切到 plan 时才出现,不再误导。
-  const permissionMode = useStore((s) => (permKey ? (s.permissionModeBySession[permKey] || s.permissionMode) : s.permissionMode));
+  const permissionMode = useStore((s) => (permKey ? (s.permissionModeBySession[permKey] || s.defaultPermissionMode) : s.defaultPermissionMode));
   const setPermissionMode = useStore((s) => s.setPermissionMode);
   const [dismissed, setDismissed] = useState(() => {
     try { return localStorage.getItem('cgui-perm-hint-dismissed') === '1'; }
@@ -16484,6 +16479,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
     const proj = st.selectedProject || (sel?.projectHash ? { hash: sel.projectHash, path: sel.projectPath } : null);
     if (!proj) { push('history'); return; }
     // r13-p2-8:统一进 Home(清会话 → homeView 判定为 home),项目由 selectedProject 预设。
+    st.clearPermissionModeOverride(HOME_DRAFT_KEY);
     if (st.selectedProject?.hash !== proj.hash && proj.path) st.setSelectedProject(proj);
     st.setSelectedSession(null);
     useStore.setState({ messages: [] });
@@ -17075,6 +17071,7 @@ export default function App() {
         if (!proj) return; // 没有项目 → 交给浏览器默认(本地无害)
         e.preventDefault();
         // r13-p2-8:Cmd+N 同样进 Home(与侧栏「+」/新会话按钮一致口径)。
+        st.clearPermissionModeOverride(HOME_DRAFT_KEY);
         if (st.selectedProject?.hash !== proj.hash && proj.path) st.setSelectedProject(proj);
         st.setPaneSession(idx, null);
         st.setPaneMessages(idx, []);
@@ -18474,6 +18471,7 @@ export default function App() {
       return;
     }
     if (st.selectedProject?.hash !== proj.hash && proj.path) st.setSelectedProject(proj);
+    st.clearPermissionModeOverride(HOME_DRAFT_KEY);
     st.setPaneSession(idx, null);
     st.setPaneMessages(idx, []);
     window.dispatchEvent(new CustomEvent('cgui:exit-panel-expand'));
