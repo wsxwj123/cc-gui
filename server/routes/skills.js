@@ -9,6 +9,9 @@ import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'no
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isAuthorized, isLocalReq } from '../services/auth.js';
+import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
+import { createMemorySwr } from '../utils/memory-swr.js';
+import { readPublicDiskCache, writePublicDiskCache } from '../utils/public-disk-cache.js';
 import {
   getCnCuratedCatalog,
   installBundledCuratedSkill,
@@ -308,15 +311,30 @@ const inRoot = (root, p) => (root ? p.startsWith(`${root}/`) : true);
 const relTo = (root, p) => (root ? p.slice(root.length + 1) : p);
 const repoNameOf = (repo) => String(repo || '').split('/').pop().replace(/\.git$/i, '');
 
-const repoCache = new Map();
+const repoSwr = createMemorySwr({
+  ttlMs: 60 * 60 * 1000,
+  maxEntries: 256,
+  failCooldownMs: 60_000,
+});
 const TTL = 60 * 60 * 1000;
+const OFFICIAL_SOURCE_TIMEOUT_MS = 8000; // r353: 单源超时上限 8 秒
+const SKILLS_DISK_NAMESPACE = 'skills-repos';
+const SKILLS_DISK_SCHEMA_VERSION = 1;
+const BUILTIN_OFFICIAL_REPOS = new Set(SOURCES.map((s) => s.repo));
 
-async function ghJson(url, hostLabel = 'GitHub') {
+function mergeAbortSignal(timeoutMs, outerSignal) {
+  const t = AbortSignal.timeout(timeoutMs);
+  if (!outerSignal) return t;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([t, outerSignal]);
+  return t;
+}
+
+async function ghJson(url, hostLabel = 'GitHub', { timeoutMs = REMOTE_FILE_TIMEOUT_MS, signal = null } = {}) {
   let r;
   try {
     r = await gfetch(url, {
       headers: GH_HEADERS,
-      signal: AbortSignal.timeout(REMOTE_FILE_TIMEOUT_MS),
+      signal: mergeAbortSignal(timeoutMs, signal),
       maxBytes: MAX_API_JSON_BYTES,
     });
   } catch (e) {
@@ -339,24 +357,25 @@ async function ghJson(url, hostLabel = 'GitHub') {
   }
 }
 
-async function ghDefaultBranch(repo, host = 'github') {
+async function ghDefaultBranch(repo, host = 'github', opts = {}) {
   const h = hostOf(host);
-  return (await ghJson(h.api(repo), h.label)).default_branch || 'main';
+  return (await ghJson(h.api(repo), h.label, opts)).default_branch || 'main';
 }
 
-async function loadRepo(repo, branchArg, force = false, host = 'github') {
+function isValidDiskSkillsSnap(data) {
+  return Boolean(data && typeof data === 'object' && Array.isArray(data.skills) && typeof data.branch === 'string');
+}
+
+async function fetchRepoFresh(repo, branchArg, host, { timeoutMs = REMOTE_FILE_TIMEOUT_MS, persistOfficial = false, outerSignal = null } = {}) {
   const h = hostOf(host);
-  const branch = (branchArg && String(branchArg).trim()) || await ghDefaultBranch(repo, host);
+  const sharedSignal = mergeAbortSignal(timeoutMs, outerSignal);
+  const branch = (branchArg && String(branchArg).trim()) || await ghDefaultBranch(repo, host, { timeoutMs, signal: sharedSignal });
   if (!isSafeBranchName(branch)) {
     const e = new Error('远端仓库默认分支名不合法');
     e.status = 502;
     throw e;
   }
-  const cacheKey = `${host}:${repo}@${branch}`;
-  const now = Date.now();
-  const c = repoCache.get(cacheKey);
-  if (!force && c && now - c.at < TTL) return c;
-  const treeRes = await ghJson(h.tree(repo, branch), h.label);
+  const treeRes = await ghJson(h.tree(repo, branch), h.label, { timeoutMs, signal: sharedSignal });
   const tree = treeRes.tree || [];
   const located = locateSkills(tree, repoNameOf(repo));
   located.sort((a, b) => a.id.localeCompare(b.id));
@@ -366,7 +385,7 @@ async function loadRepo(repo, branchArg, force = false, host = 'github') {
       let name = s.id, description = '', version = null;
       try {
         const raw = await gfetch(h.raw(repo, branch, mdPath(s.root)), {
-          signal: AbortSignal.timeout(REMOTE_FILE_TIMEOUT_MS),
+          signal: sharedSignal,
           maxBytes: MAX_SINGLE_FILE_BYTES,
         });
         if (raw.ok) {
@@ -387,9 +406,78 @@ async function loadRepo(repo, branchArg, force = false, host = 'github') {
   if (typeof treeRes.sha === 'string') dirShas[''] = treeRes.sha;
   const specialEntries = tree.filter((t) => t.mode === '120000' || t.mode === '160000' || t.type === 'commit');
   const files = tree.filter((t) => t.type === 'blob' && t.mode !== '120000' && t.mode !== '160000');
-  const entry = { skills, files, specialEntries, dirShas, branch, at: now, repo, host };
-  repoCache.set(cacheKey, entry);
+  const entry = { skills, files, specialEntries, dirShas, branch, at: Date.now(), repo, host };
+
+  if (persistOfficial) {
+    // 严格仅写公开目录元数据（绝不写 installed、私有仓库或本机路径）
+    const publicPayload = {
+      repo,
+      host,
+      branch,
+      skills: skills.map((s) => ({
+        id: s.id,
+        name: s.name,
+        description: s.description,
+        version: s.version || null,
+        root: s.root,
+      })),
+    };
+    await writePublicDiskCache(SKILLS_DISK_NAMESPACE, `${host}:${repo}`, publicPayload, {
+      schemaVersion: SKILLS_DISK_SCHEMA_VERSION,
+    }).catch(() => {});
+  }
   return entry;
+}
+
+async function loadRepo(repo, branchArg, force = false, host = 'github', {
+  timeoutMs = REMOTE_FILE_TIMEOUT_MS,
+  allowDiskCache = false,
+} = {}) {
+  const cleanBranch = branchArg && String(branchArg).trim() ? String(branchArg).trim() : '';
+  const isBuiltinOfficial = Boolean(
+    allowDiskCache
+    && host === 'github'
+    && !cleanBranch
+    && BUILTIN_OFFICIAL_REPOS.has(repo),
+  );
+  const cacheKey = `${host}:${repo}@${cleanBranch || '__default__'}`;
+  const fetcher = ({ signal }) => fetchRepoFresh(repo, cleanBranch, host, {
+    timeoutMs,
+    persistOfficial: isBuiltinOfficial,
+    outerSignal: signal,
+  });
+
+  if (isBuiltinOfficial && !force && !repoSwr.peek(cacheKey)) {
+    const snap = await readPublicDiskCache(SKILLS_DISK_NAMESPACE, `${host}:${repo}`, {
+      schemaVersion: SKILLS_DISK_SCHEMA_VERSION,
+    });
+    if (snap && isValidDiskSkillsSnap(snap.data)) {
+      const isExpired = (Date.now() - snap.savedAt) >= TTL;
+      const hydrated = {
+        skills: snap.data.skills,
+        files: [],
+        specialEntries: [],
+        dirShas: Object.create(null),
+        branch: snap.data.branch,
+        at: snap.savedAt,
+        repo,
+        host,
+        diskSnapshotOnly: true,
+      };
+      repoSwr.seed(cacheKey, hydrated, { updatedAt: snap.savedAt, onlyIfEmpty: true });
+      if (isExpired) {
+        // 过期磁盘快照先返回并走 memory-swr 后台静默刷新与 60s 冷却
+        await repoSwr.get(cacheKey, fetcher, { ttlMs: TTL });
+      }
+      return { ...hydrated, stale: isExpired };
+    }
+  }
+
+  // stage/update 等需要完整 files/dirShas 的调用方（allowDiskCache=false）遇仅有磁盘快照的条目须走实时树拉取
+  const existing = repoSwr.peek(cacheKey);
+  const needFullTree = !allowDiskCache && existing?.value?.diskSnapshotOnly === true;
+  const out = await repoSwr.get(cacheKey, fetcher, { force: force || needFullTree, ttlMs: TTL });
+  return { ...out.value, stale: Boolean(out.stale) };
 }
 
 async function rememberRepo(repo, branch, host = 'github') {
@@ -1113,6 +1201,13 @@ router.delete('/skills/github-token', async (_req, res) => {
 });
 
 router.get('/skills/official', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '该功能仅限电脑本机操作，公网受限访问已拦截',
+    });
+  }
   const repoParam = typeof req.query.repo === 'string' ? req.query.repo.trim() : '';
   const useCustom = isSafeRepoSlug(repoParam);
   const src = SOURCES.find((s) => s.id === req.query.source) || SOURCES[0];
@@ -1121,14 +1216,19 @@ router.get('/skills/official', async (req, res) => {
   if (repoParam && !useCustom) return res.json({ skills: [], error: 'repo 格式应为合法的 owner/repo' });
   const rawBranch = typeof req.query.branch === 'string' ? req.query.branch.trim() : '';
   if (rawBranch && !isSafeBranchName(rawBranch)) return res.json({ skills: [], error: 'branch 分支名称格式不合法' });
+  const fresh = typeof req.query?.fresh === 'string' && req.query.fresh === '1';
   try {
-    const { skills, branch } = await loadRepo(repo, rawBranch, false, host);
+    const { skills, branch, stale } = await loadRepo(repo, rawBranch, fresh, host, {
+      timeoutMs: OFFICIAL_SOURCE_TIMEOUT_MS,
+      allowDiskCache: !useCustom && !rawBranch && host === 'github',
+    });
     let installedLower = new Set();
     try { installedLower = new Set((await readdir(getSkillsDir())).map((n) => n.toLowerCase())); } catch { /* 无目录 */ }
     if (useCustom) { try { await rememberRepo(repo, rawBranch, host); } catch { /* 记住失败不影响拉取 */ } }
     res.json({
       source: useCustom ? repo : src.id, repo, branch, host, count: skills.length,
       truncatedDesc: skills.length > DESC_CAP,
+      stale: Boolean(stale),
       skills: skills.map((s) => ({ id: s.id, name: s.name, description: s.description, version: s.version || null, installed: installedLower.has(s.id.toLowerCase()) })),
     });
   } catch (e) {

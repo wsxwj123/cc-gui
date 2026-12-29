@@ -9,6 +9,7 @@ import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { TOOL_TABS, readToolTab, writeToolTab } from '../utils/toolTabs.js';
 import { isImeKeydown } from '../utils/imeGuard.js';
 import { makeFetchGate } from '../utils/fetchGate.js';
+import { fetchSwr, invalidateSwr, peekSwr } from '../utils/swrCache.js';
 import { useStore } from '../stores/sessionStore.js';
 import { notifyMcpjsonChanged, MCPJSON_STATE_LABEL, MCPJSON_VIA_LABEL, MCPJSON_DECISION_LABEL, mcpjsonDecisions, mcpjsonCommandLine } from '../utils/mcpjsonApproval.js'; // r249b
 import { usePanelScope } from './PanelScopeContext.jsx';
@@ -106,13 +107,19 @@ const omitKey = (obj, key) => {
   return next;
 };
 
+const MCP_SWR_KEY = 'mcp:list';
+const MCP_SWR_TTL_MS = 30_000;
+const MCP_SYNC_BACKOFF_MS = [2000, 4000, 8000];
+
 export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
   const remoteAuth = useStore((s) => s.remoteAuth);
   const effectiveRestricted = Boolean(isRestricted || !remoteAuth?.resolved || remoteAuth?.isLocal !== true);
-  const [servers, setServers] = useState([]);
-  const [plugins, setPlugins] = useState([]);
-  const [external, setExternal] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const initialMcpCache = peekSwr(MCP_SWR_KEY)?.data || null;
+  const [servers, setServers] = useState(() => (Array.isArray(initialMcpCache?.mcpServers) ? initialMcpCache.mcpServers : []));
+  const [plugins, setPlugins] = useState(() => (Array.isArray(initialMcpCache?.plugins) ? initialMcpCache.plugins : []));
+  const [external, setExternal] = useState(() => (Array.isArray(initialMcpCache?.external) ? initialMcpCache.external : []));
+  const [loading, setLoading] = useState(() => !initialMcpCache);
+  const [syncing, setSyncing] = useState(() => Boolean(initialMcpCache?.syncing && !effectiveRestricted));
   const [error, setError] = useState(null);
   const [toggling, setToggling] = useState(null);
   const [pluginActioning, setPluginActioning] = useState(null); // 更新/卸载进行中的 plugin.name
@@ -260,21 +267,85 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
   // 面板打开后 5 秒内点「刷新」,第 5 秒那次静默读取发起得更晚、回来得更早,「刷新」的结果反而被丢掉。
   const fetchGate = useRef(null);
   if (!fetchGate.current) fetchGate.current = makeFetchGate();
+  const mcpAbortRef = useRef(null);
+  const syncPollTimerRef = useRef(null);
+  const syncPollAttemptRef = useRef(0);
+  const restrictedRef = useRef(effectiveRestricted);
+  restrictedRef.current = effectiveRestricted;
+
+  const clearSyncFallbackPoll = () => {
+    if (syncPollTimerRef.current) {
+      clearTimeout(syncPollTimerRef.current);
+      syncPollTimerRef.current = null;
+    }
+    syncPollAttemptRef.current = 0;
+  };
+
+  const applyMcpPayload = (data) => {
+    if (!data || typeof data !== 'object') return;
+    setServers(data.mcpServers || []);
+    setPlugins(data.plugins || []);
+    setExternal(data.external || []);
+    const isSyncing = Boolean(data.syncing && !restrictedRef.current);
+    setSyncing(isSyncing);
+    if (!isSyncing) {
+      clearSyncFallbackPoll();
+    } else if (!syncPollTimerRef.current && syncPollAttemptRef.current < MCP_SYNC_BACKOFF_MS.length) {
+      const delay = MCP_SYNC_BACKOFF_MS[syncPollAttemptRef.current];
+      syncPollAttemptRef.current += 1;
+      syncPollTimerRef.current = setTimeout(() => {
+        syncPollTimerRef.current = null;
+        if (!mounted.current || restrictedRef.current) return;
+        invalidateSwr(MCP_SWR_KEY);
+        void fetchData(true, false);
+      }, delay);
+    }
+  };
+
   const fetchData = async (silent = false, force = false) => {
-    const ticket = fetchGate.current.begin({ fresh: force });
-    if (!silent) setLoading(true);
+    const effectiveForce = Boolean(force && !restrictedRef.current);
+    const ticket = fetchGate.current.begin({ fresh: effectiveForce });
+    if (effectiveForce) {
+      invalidateSwr(MCP_SWR_KEY);
+    }
+    const cached = !effectiveForce ? peekSwr(MCP_SWR_KEY)?.data : null;
+    if (cached && !silent) {
+      applyMcpPayload(cached);
+      setLoading(false);
+    } else if (!silent) {
+      setLoading(true);
+    }
     setError(null);
+    mcpAbortRef.current?.abort();
+    const ac = new AbortController();
+    mcpAbortRef.current = ac;
     try {
-      const res = await fetch(force ? '/api/mcp?fresh=1' : '/api/mcp');
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      if (!mounted.current) return;
+      const data = await fetchSwr(
+        MCP_SWR_KEY,
+        async ({ signal }) => {
+          const url = effectiveForce ? '/api/mcp?fresh=1' : '/api/mcp';
+          const res = await fetch(url, { signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json();
+        },
+        {
+          ttlMs: MCP_SWR_TTL_MS,
+          force: effectiveForce,
+          signal: ac.signal,
+          onBackgroundUpdate: (nextData) => {
+            if (!mounted.current || ac.signal.aborted) return;
+            if (fetchGate.current.accept(ticket)) {
+              applyMcpPayload(nextData);
+            }
+          },
+        },
+      );
+      if (!mounted.current || ac.signal.aborted) return;
       if (fetchGate.current.accept(ticket)) {
-        setServers(data.mcpServers || []);
-        setPlugins(data.plugins || []);
-        setExternal(data.external || []);
+        applyMcpPayload(data);
       }
     } catch (err) {
+      if (err?.name === 'AbortError' || ac.signal.aborted) return;
       if (mounted.current && !silent) setError(err.message);
     }
     if (mounted.current && !silent) setLoading(false);
@@ -287,6 +358,7 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
 
   const reloadAfterChange = (silent = false, force = false) => {
     fetchGate.current.invalidate();
+    invalidateSwr(MCP_SWR_KEY);
     return fetchData(silent, force);
   };
 
@@ -319,24 +391,32 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
 
   useEffect(() => {
     mounted.current = true;
-    fetchData();
-    // 冷加载首屏秒回但在线状态(连接/断开)由后端后台健康检查补;5s 后静默再拉一次
-    // 把状态点更新过来,无需用户手动刷新(慢机器仍可点刷新按钮)。
-    const t = setTimeout(() => { if (mounted.current) fetchData(true); }, 5000);
+    void fetchData(Boolean(peekSwr(MCP_SWR_KEY)?.data), false);
+    const onMcpSynced = () => {
+      if (!mounted.current || restrictedRef.current) return;
+      clearSyncFallbackPoll();
+      setSyncing(false);
+      invalidateSwr(MCP_SWR_KEY);
+      void fetchData(true, false);
+    };
     const onPluginsChanged = () => {
+      if (restrictedRef.current) return;
       if (pluginRefreshTimerRef.current) clearTimeout(pluginRefreshTimerRef.current);
       pluginRefreshTimerRef.current = setTimeout(() => {
         pluginRefreshTimerRef.current = null;
-        if (!mounted.current) return;
+        if (!mounted.current || restrictedRef.current) return;
         void reloadPluginsMergedRef.current({ silent: true, force: true, supersede: false });
       }, 250);
     };
+    window.addEventListener('cgui:mcp-synced', onMcpSynced);
     window.addEventListener('cgui:plugins-changed', onPluginsChanged);
     return () => {
       mounted.current = false;
-      clearTimeout(t);
+      mcpAbortRef.current?.abort();
+      clearSyncFallbackPoll();
       pluginRefreshPendingRef.current = false;
       if (pluginRefreshTimerRef.current) clearTimeout(pluginRefreshTimerRef.current);
+      window.removeEventListener('cgui:mcp-synced', onMcpSynced);
       window.removeEventListener('cgui:plugins-changed', onPluginsChanged);
     };
   }, []);
@@ -826,8 +906,13 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
           >
             <Shield size={14} />权限规则
           </button>
-          <button onClick={() => { fetchData(false, true); if (wsCwd) readWsState(wsCwd); }} title="刷新(重读配置，看到刚用 claude mcp add / plugin install 添加的项)"
-            className="flex items-center gap-1 px-2 py-1 rounded-md text-[0.75rem] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors">
+          <button
+            type="button"
+            disabled={effectiveRestricted}
+            onClick={() => { void fetchData(false, !effectiveRestricted); if (wsCwd && !effectiveRestricted) readWsState(wsCwd); }}
+            title={effectiveRestricted ? '公网受限模式禁用强制刷新' : '刷新(重读配置，看到刚用 claude mcp add / plugin install 添加的项)'}
+            className="flex items-center gap-1 px-2 py-1 rounded-md text-[0.75rem] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+          >
             <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />刷新
           </button>
         </div>
@@ -847,13 +932,24 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
         )}
         <button
           type="button"
-          onClick={() => { fetchData(false, true); if (wsCwd) readWsState(wsCwd); }}
-          title="重新读取配置"
-          className="flex items-center gap-1 px-2 py-1 rounded-md text-[0.75rem] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors"
+          disabled={effectiveRestricted}
+          onClick={() => { void fetchData(false, !effectiveRestricted); if (wsCwd && !effectiveRestricted) readWsState(wsCwd); }}
+          title={effectiveRestricted ? '公网受限模式禁用强制刷新' : '重新读取配置'}
+          className="flex items-center gap-1 px-2 py-1 rounded-md text-[0.75rem] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
         >
           <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />刷新
         </button>
       </div>
+      )}
+      {/* r353: 本机冷启动同步态非阻塞温和弱提示；受限态严格不展示 */}
+      {!effectiveRestricted && syncing && (
+        <div
+          data-testid="mcp-syncing-banner"
+          className="flex items-center gap-2 text-[length:var(--fs-meta)] text-ink-faint bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-1.5 font-body"
+        >
+          <RefreshCw size={12} className="animate-spin shrink-0" />
+          <span>正在后台同步插件与在线连接状态…</span>
+        </div>
       )}
       {/* ── r16-5 选项卡条(与主题弹层 App.jsx:432 逐字同款)──────────────── */}
       {restartHint && (

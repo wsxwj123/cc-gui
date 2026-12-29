@@ -16,10 +16,12 @@ import { shiftDayKey } from '../../../server/utils/usage-calendar.js';
 import { aggregateCost, displayUsd, formatCost } from '../utils/pricing.js';
 import { useStore } from '../stores/sessionStore.js';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
+import { fetchSwr, peekSwr } from '../utils/swrCache.js';
 import { ChevronRight, ExternalLink } from './Icon.jsx';
 
 const STALE_REFETCH_MS = 45_000;
-let lastStatsCache = null;
+const USAGE_SWR_KEY = 'usage:stats';
+const USAGE_SWR_TTL_MS = 30_000;
 
 /** 根据近 7 天真实每日 Token 走势生成 44×14px 迷你平滑折线与底面渐变路径。 */
 function buildSparklinePaths(values) {
@@ -52,13 +54,15 @@ export const HomeUsage = React.memo(function HomeUsage({
   drawerRef,
   onOpenUsageSettings,
 }) {
-  const [stats, setStats] = useState(() => (lastStatsCache ? lastStatsCache.data : null));
-  const [status, setStatus] = useState(() => (lastStatsCache ? 'ready' : 'loading'));
+  const initialHit = peekSwr(USAGE_SWR_KEY);
+  const [stats, setStats] = useState(() => (initialHit ? initialHit.data : null));
+  const [status, setStatus] = useState(() => (initialHit ? 'ready' : 'loading'));
   const [width, setWidth] = useState(0);
   const mountedRef = useRef(false);
   const bootedRef = useRef(false);
   const rootRef = useRef(null);
   const staleTimerRef = useRef(null);
+  const abortRef = useRef(null);
   const reactId = useId();
   const safeId = useMemo(() => `hu${String(reactId || '').replace(/[^a-zA-Z0-9_-]/g, '')}`, [reactId]);
   const drawerId = `${safeId}-drawer`;
@@ -67,19 +71,37 @@ export const HomeUsage = React.memo(function HomeUsage({
   const provider = useStore((s) => s.currentProvider);
   usePricingVersion();
 
-  const fetchStats = useCallback(async (silent) => {
+  const fetchStats = useCallback(async (silent, force = false) => {
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
     if (!silent) setStatus('loading');
     try {
-      const res = await fetch('/api/usage');
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      if (!mountedRef.current) return;
-      lastStatsCache = { data, at: Date.now() };
+      const data = await fetchSwr(
+        USAGE_SWR_KEY,
+        async ({ signal }) => {
+          const res = await fetch('/api/usage', { signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json();
+        },
+        {
+          ttlMs: USAGE_SWR_TTL_MS,
+          force,
+          signal: ac.signal,
+          onBackgroundUpdate: (nextData) => {
+            if (!mountedRef.current || ac.signal.aborted) return;
+            setStats(nextData);
+            setStatus('ready');
+          },
+        },
+      );
+      if (!mountedRef.current || ac.signal.aborted) return;
       setStats(data);
       setStatus('ready');
-    } catch {
-      if (!mountedRef.current) return;
-      const stale = !lastStatsCache || (Date.now() - lastStatsCache.at) > 5 * 60 * 1000;
+    } catch (err) {
+      if (err?.name === 'AbortError' || !mountedRef.current || ac.signal.aborted) return;
+      const hit = peekSwr(USAGE_SWR_KEY);
+      const stale = !hit || (Date.now() - hit.updatedAt) > 5 * 60 * 1000;
       if (!silent || stale) setStatus('error');
     }
   }, []);
@@ -88,13 +110,14 @@ export const HomeUsage = React.memo(function HomeUsage({
     mountedRef.current = true;
     if (!bootedRef.current) {
       bootedRef.current = true;
-      fetchStats(Boolean(lastStatsCache));
+      fetchStats(Boolean(peekSwr(USAGE_SWR_KEY)), false);
     }
-    const onRefresh = () => fetchStats(true);
+    const onRefresh = () => fetchStats(true, true);
     window.addEventListener('cgui:usage-updated', onRefresh);
     window.addEventListener('cgui:chat-done', onRefresh);
     return () => {
       mountedRef.current = false;
+      abortRef.current?.abort();
       window.removeEventListener('cgui:usage-updated', onRefresh);
       window.removeEventListener('cgui:chat-done', onRefresh);
       if (staleTimerRef.current) {
@@ -112,7 +135,7 @@ export const HomeUsage = React.memo(function HomeUsage({
     if (!stats?.meta?.stale) return;
     staleTimerRef.current = setTimeout(() => {
       staleTimerRef.current = null;
-      fetchStats(true);
+      fetchStats(true, true);
     }, STALE_REFETCH_MS);
   }, [stats, fetchStats]);
 

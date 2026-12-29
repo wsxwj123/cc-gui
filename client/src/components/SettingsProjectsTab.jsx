@@ -1,12 +1,16 @@
 // r349 M2: 设置中心「项目配置」子页：
 // 主从可拖边（<SplitPane dimKey="setMasterW" />）浏览已挂载工作区路径、Git/Worktree 状态、会话数与信任态；
 // 仅提供真实后端操作：切换信任态（/api/workspace-trust）、打开目录（/api/reveal-path）与跳转项目级 MCP/权限页，不伪造假表单。
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Folder, FolderOpen, GitBranch, RefreshCw, Search,
   ShieldCheck, ShieldAlert, Wrench, Shield, AlertCircle,
 } from './Icon.jsx';
 import { SplitPane } from '../hooks/useBoundaryDrag.js';
+import { fetchSwr, invalidateSwr, peekSwr } from '../utils/swrCache.js';
+
+const PROJECTS_SWR_KEY = 'projects:list';
+const PROJECTS_SWR_TTL_MS = 15_000;
 
 function basenameOfPath(p) {
   const s = String(p || '').replace(/[/\\]+$/, '');
@@ -20,34 +24,70 @@ export function SettingsProjectsTab({
   isRestricted = false,
   onJumpTab = null,
 }) {
-  const [projects, setProjects] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const initialCached = peekSwr(PROJECTS_SWR_KEY)?.data;
+  const [projects, setProjects] = useState(() => (Array.isArray(initialCached) ? initialCached : []));
+  const [loading, setLoading] = useState(() => !Array.isArray(initialCached));
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
-  const [selectedHash, setSelectedHash] = useState(null);
+  const [selectedHash, setSelectedHash] = useState(() => (Array.isArray(initialCached) ? (initialCached[0]?.hash || null) : null));
   const [trustMap, setTrustMap] = useState({});
   const [trustBusy, setTrustBusy] = useState(false);
   const [trustNotice, setTrustNotice] = useState('');
+  const abortRef = useRef(null);
 
-  const loadProjects = useCallback(async () => {
-    setLoading(true);
+  const loadProjects = useCallback(async (force = false) => {
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
+    if (force) invalidateSwr(PROJECTS_SWR_KEY);
+    const cached = !force ? peekSwr(PROJECTS_SWR_KEY)?.data : null;
+    if (Array.isArray(cached)) {
+      setProjects(cached);
+      setSelectedHash((cur) => (cur && cached.some((p) => p.hash === cur) ? cur : (cached[0]?.hash || null)));
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     setError('');
     try {
-      const res = await fetch('/api/projects');
-      if (!res.ok) throw new Error(`读取工作区列表失败 (HTTP ${res.status})`);
-      const list = await res.json();
-      const arr = Array.isArray(list) ? list : [];
-      setProjects(arr);
-      setSelectedHash((cur) => (cur && arr.some((p) => p.hash === cur) ? cur : (arr[0]?.hash || null)));
+      const arr = await fetchSwr(
+        PROJECTS_SWR_KEY,
+        async ({ signal }) => {
+          const res = await fetch('/api/projects', { signal });
+          if (!res.ok) throw new Error(`读取工作区列表失败 (HTTP ${res.status})`);
+          const list = await res.json();
+          return Array.isArray(list) ? list : [];
+        },
+        {
+          ttlMs: PROJECTS_SWR_TTL_MS,
+          force,
+          signal: ac.signal,
+          onBackgroundUpdate: (nextArr) => {
+            if (!ac.signal.aborted && Array.isArray(nextArr)) {
+              setProjects(nextArr);
+              setSelectedHash((cur) => (cur && nextArr.some((p) => p.hash === cur) ? cur : (nextArr[0]?.hash || null)));
+            }
+          },
+        },
+      );
+      if (!ac.signal.aborted) {
+        setProjects(arr);
+        setSelectedHash((cur) => (cur && arr.some((p) => p.hash === cur) ? cur : (arr[0]?.hash || null)));
+      }
     } catch (err) {
-      setError(err?.message || '读取工作区失败');
+      if (err?.name !== 'AbortError' && !ac.signal.aborted) {
+        setError(err?.message || '读取工作区失败');
+      }
     } finally {
-      setLoading(false);
+      if (abortRef.current === ac) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadProjects();
+    void loadProjects(false);
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [loadProjects]);
 
   const filtered = useMemo(() => {
@@ -133,7 +173,7 @@ export function SettingsProjectsTab({
         </div>
         <button
           type="button"
-          onClick={() => { void loadProjects(); }}
+          onClick={() => { void loadProjects(true); }}
           title="刷新工作区"
           className="w-7 h-7 rounded-control border border-canvas-deep inline-flex items-center justify-center text-ink-muted hover:text-ink cg-hover shrink-0"
         >

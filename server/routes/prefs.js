@@ -95,7 +95,8 @@ const HOME_WEATHER_CTRL_TRIMMED_RE = /[\u0000-\u001F\u007F]/;
 
 export function normalizeHomeWeatherPrefs(raw) {
   const hw = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
-  const enabled = hw?.enabled === true;
+  // r353: 默认开启实时天气（缺失/损坏/非布尔均自愈为 true，仅严格布尔 false 视作关闭）
+  const enabled = hw?.enabled !== false;
   let city = '';
   if (typeof hw?.city === 'string' && !HOME_WEATHER_CTRL_RAW_RE.test(hw.city)) {
     const t = hw.city.trim();
@@ -669,7 +670,7 @@ router.put('/prefs/subagent-spawn-approval', async (req, res) => {
   res.json({ ok: true, enabled });
 });
 
-// r349 M7: 首页可选实时天气偏好（默认纯离线关闭，公网受限档隐藏明文城市名）。
+// r349 M7 / r353 M1: 首页实时天气偏好（默认开启 + 自动定位，公网受限档隐藏明文城市名）。
 router.get('/prefs/home-weather', async (req, res) => {
   setNoStoreHeaders(res);
   const hw = await loadHomeWeatherPrefs();

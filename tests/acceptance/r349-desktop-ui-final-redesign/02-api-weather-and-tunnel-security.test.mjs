@@ -82,27 +82,30 @@ test('T30 [B30] 离线优先可选天气契约基线与公网托管隧道（stan
     models: ['r349-sec-model'],
   }).catch(() => {});
 
-  // ───────── 阶段 1：本机离线优先天气契约基线（§3.2 & §4） ─────────
-  await t.test('1) 本机天气偏好默认关闭、严格 400 INVALID_INPUT 校验、忽略 ?city=、断网静默回退与损坏自愈', async () => {
+  // ───────── 阶段 1：本机天气契约基线（对齐 r353 默认开启自动定位契约） ─────────
+  await t.test('1) 本机天气偏好默认开启、关闭态零外联、严格 400 INVALID_INPUT 校验、忽略 ?city=、断网静默回退与损坏自愈', async () => {
     const p0 = await srv.api('GET', '/api/prefs/home-weather');
     assert.equal(p0.status, 200, `默认 GET /api/prefs/home-weather 应返 200，实际 ${p0.status}: ${p0.text}`);
-    assert.equal(p0.json?.enabled, false, '实时天气默认必须关闭 (enabled=false)');
+    assert.equal(p0.json?.enabled, true, '实时天气默认开启自动定位 (enabled=true，r353 契约)');
     assert.equal(p0.json?.city, '', '实时天气默认城市必须为空字符串');
 
-    // 关闭态 GET /api/home-weather：0 外联恒返回 clear，且忽略任何 ?city= 查询参数
+    // 显式关闭态 GET /api/home-weather：0 外联恒返回 clear，且忽略任何 ?city= 查询参数
+    const pOff = await srv.api('PUT', '/api/prefs/home-weather', { enabled: false, city: '' });
+    assert.equal(pOff.status, 200);
     const wOff = await srv.api('GET', '/api/home-weather?city=Tokyo&lat=35.6&lon=139.7');
-    assert.equal(wOff.status, 200, `默认关闭态 GET /api/home-weather 应返 200，实际 ${wOff.status}: ${wOff.text}`);
+    assert.equal(wOff.status, 200, `显式关闭态 GET /api/home-weather 应返 200，实际 ${wOff.status}: ${wOff.text}`);
     assert.equal(wOff.json?.weather, 'clear', `关闭态天气枚举恒为 clear，实际 ${wOff.text}`);
     assertNoGeoOrCityLeak(wOff, 'Tokyo', 'GET /api/home-weather?city=Tokyo');
 
-    // 允许保存 { enabled: true, city: "" }，空城市仍 0 外联恒 clear
+    // 允许保存 { enabled: true, city: "" }（r353 自动定位态）：恒返 200 合法 6 枚举且不泄露坐标
     const pEmptyCity = await srv.api('PUT', '/api/prefs/home-weather', { enabled: true, city: '' });
     assert.equal(pEmptyCity.status, 200, `允许保存 {enabled:true, city:""}，实际 ${pEmptyCity.status}: ${pEmptyCity.text}`);
     assert.equal(pEmptyCity.json?.enabled, true);
     assert.equal(pEmptyCity.json?.city, '');
-    const wEmpty = await srv.api('GET', '/api/home-weather');
+    const wEmpty = await srv.api('GET', '/api/home-weather', undefined, { timeoutMs: 12_000 });
     assert.equal(wEmpty.status, 200);
-    assert.equal(wEmpty.json?.weather, 'clear');
+    assert.ok(ALLOWED_WEATHER_ENUMS.has(wEmpty.json?.weather), `自动定位态天气枚举须属于 6 类白名单，实际 ${wEmpty.text}`);
+    assertNoGeoOrCityLeak(wEmpty, '', '本机自动定位 GET /api/home-weather');
 
     // 首尾空白自动 trim、纯空白归 ""、40 字符边界放行
     const pTrim = await srv.api('PUT', '/api/prefs/home-weather', { enabled: true, city: `  ${WEATHER_CITY}  ` });
@@ -150,12 +153,12 @@ test('T30 [B30] 离线优先可选天气契约基线与公网托管隧道（stan
     assertNoGeoOrCityLeak(wOn, WEATHER_CITY, '本机 GET /api/home-weather');
     assertNoGeoOrCityLeak(wOn, 'OverrideShouldBeIgnored', '本机 GET /api/home-weather(忽略query)');
 
-    // 底层偏好文件写坏自愈：改坏 prefs.json -> 重启后 GET 静默回退 { enabled: false, city: "" }
+    // 底层偏好文件写坏自愈：改坏 prefs.json -> 重启后 GET 静默自愈默认 { enabled: true, city: "" }（r353 契约）
     fs.writeFileSync(srv.prefsPath, '{corrupted_json_r349_weather', 'utf8');
     await srv.restart();
     const pHealed = await srv.api('GET', '/api/prefs/home-weather');
     assert.equal(pHealed.status, 200, `偏好文件损坏后 GET 须静默自愈返 200，实际 ${pHealed.status}: ${pHealed.text}`);
-    assert.equal(pHealed.json?.enabled, false);
+    assert.equal(pHealed.json?.enabled, true);
     assert.equal(pHealed.json?.city, '');
 
     // 重新写回有效已开启城市供阶段 2 隧道受限检查

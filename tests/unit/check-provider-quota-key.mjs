@@ -126,9 +126,19 @@ for (const prefix of ['with-quota-key', 'no-quota-key']) {
 // 端口取 OS 临时口:写死会被同跑的用例抢,制造随机假红。
 const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
 const PORT = server.address().port;
+// r353 公网 SSRF(allowLoopback:false):假上游使用公网 IP 字面量 HTTPS 并仅在测试层转发到本地 mock
+const MOCK_PUB_ORIGIN = `https://1.1.1.1:${PORT}`;
+const origFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const u = typeof input === 'string' ? input : input?.url;
+  if (typeof u === 'string' && u.startsWith(MOCK_PUB_ORIGIN)) {
+    return origFetch(`http://127.0.0.1:${PORT}${u.slice(MOCK_PUB_ORIGIN.length)}`, init);
+  }
+  return origFetch(input, init);
+};
 
 const api = async (method, path, body) => {
-  const r = await fetch(`http://127.0.0.1:${PORT}/api${path}`, {
+  const r = await origFetch(`http://127.0.0.1:${PORT}/api${path}`, {
     method,
     ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   });
@@ -144,7 +154,7 @@ const assertNoPlaintext = (text, where) => {
 try {
   // ③-a 创建:填了 quotaKey(带前后空白)→ 落盘 trim 过,响应只给布尔
   const created = await api('POST', '/custom-providers', {
-    name: '带额度密钥的中转', type: 'openai', baseURL: `http://127.0.0.1:${PORT}/with-quota-key/v1`,
+    name: '带额度密钥的中转', type: 'openai', baseURL: `${MOCK_PUB_ORIGIN}/with-quota-key/v1`,
     apiKey: API_KEY, quotaKey: `  ${QUOTA_KEY}  `, models: ['gpt-x'],
   });
   assert.equal(created.status, 200, created.text);
@@ -154,7 +164,7 @@ try {
 
   // ③-b 没填 quotaKey → 压根不写这个键(缺该字段 = 未配置,存量条目零影响)
   const plain = await api('POST', '/custom-providers', {
-    name: '只有推理密钥的中转', type: 'openai', baseURL: `http://127.0.0.1:${PORT}/no-quota-key/v1`,
+    name: '只有推理密钥的中转', type: 'openai', baseURL: `${MOCK_PUB_ORIGIN}/no-quota-key/v1`,
     apiKey: API_KEY, models: ['gpt-x'],
   });
   assert.equal(plain.status, 200, plain.text);
@@ -176,7 +186,7 @@ try {
   assert.equal(merged.body.customProviders.find((p) => p.id === plainId).hasQuotaKey, false);
 
   // ③-d PUT 不传 quotaKey = 保留(表单留空 = 不修改,客户端从不持有明文)
-  const keepBody = { name: '改个名字', type: 'openai', baseURL: `http://127.0.0.1:${PORT}/with-quota-key/v1`, models: ['gpt-x'] };
+  const keepBody = { name: '改个名字', type: 'openai', baseURL: `${MOCK_PUB_ORIGIN}/with-quota-key/v1`, models: ['gpt-x'] };
   const kept = await api('PUT', `/custom-providers/${withKeyId}`, keepBody);
   assert.equal(kept.status, 200, kept.text);
   assertNoPlaintext(kept.text, 'PUT 响应');
@@ -220,6 +230,7 @@ try {
   assert.equal(seen['no-quota-key'], `Bearer ${API_KEY}`,
     '没配 quotaKey → 回落 apiKey,维持 r16-2 的现状');
 } finally {
+  globalThis.fetch = origFetch;
   await new Promise((resolve) => server.close(resolve));
   await rm(home, { recursive: true, force: true });
 }

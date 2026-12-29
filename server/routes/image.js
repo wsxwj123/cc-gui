@@ -5,7 +5,7 @@
 // 协议差异全在 utils/image-protocols.js 的纯函数里,本文件只做 fetch / 落盘 / 错误呈现。
 import { Router } from 'express';
 import { realpathSync } from 'node:fs';
-import { isPathInside } from '../utils/safe-path.js';
+import { isPathInside, isWindowsNetworkPath } from '../utils/safe-path.js';
 import { readFile, writeFile, mkdir, rename, unlink, stat, access } from 'fs/promises';
 import { constants } from 'fs';
 import { join, isAbsolute, basename } from 'path';
@@ -23,6 +23,8 @@ import {
   IMAGE_DIALECTS, IMAGE_RESOLUTIONS, IMAGE_QUALITIES, IMAGE_OUTPUT_FORMATS,
   IMAGE_BACKGROUNDS, IMAGE_MODERATIONS, IMAGE_N_MAX, imageDialect, estimateCredits, imageParams,
   classifyImageError, looksLikeHtml, normalizeImageBaseURL, detectTaskShape, extractGenericTaskState,
+  MAX_TASK_IMAGES, normalizeImagenModel, validateAndBuildImagenParameters,
+  validateDecodedImageBuffer, imageBaseUrlSecurityError,
 } from '../utils/image-protocols.js';
 import { classifyCustomId, MJ_RENDERED_KINDS } from '../utils/mj-actions.js';
 import { readCapped, readRegularFileCapped } from '../utils/read-capped.js';
@@ -40,8 +42,46 @@ import { resolveFetchTarget, KEY_URL_MISMATCH_MSG } from '../utils/fetch-target.
 import { fetchFollowSameOriginOnce, redirectRefusedMessage } from '../utils/probe-fetch.js';
 import { normalizeSavedImageBaseURL } from '../utils/image-url.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
+import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
 
 const router = Router();
+
+// r353: 路由级防御性双检（仅限定生图双前缀，不影响同挂于 /api 的其他路由）
+router.use(['/image-providers', '/image'], (req, res, next) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ code: 'LOCAL_ONLY', error: '公网受限模式禁止此操作' });
+  }
+  return next();
+});
+
+// r353: 流式限量二进制读取（避免无界 arrayBuffer() 吃满内存，超限立即 cancel）
+async function readBinaryCapped(res, maxBytes) {
+  const body = res?.body;
+  if (!body || typeof body.getReader !== 'function') {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > maxBytes) return { tooLarge: true, buf: null };
+    return { tooLarge: false, buf };
+  }
+  const reader = body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        return { tooLarge: true, buf: null };
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+    return { tooLarge: false, buf: Buffer.concat(chunks, total) };
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+}
 
 // 代理池:同一个 proxyUrl 复用一个 ProxyAgent(每次新建 = 每次新连接池,连接不复用)。
 // 上限 8 条,超了淘汰最久未用的那条并关掉它的连接池(Map 迭代序 = 插入序,命中时
@@ -402,15 +442,182 @@ function validateProxyUrl(raw) {
   return { proxyUrl: s };
 }
 
-// 保存目录:必须是绝对路径 + 存在 + 可写。人话错误,不抛栈。
-async function checkSavePath(savePath) {
-  if (typeof savePath !== 'string' || !savePath.trim()) return '保存路径必填，请选择一个保存目录';
-  if (!isAbsolute(savePath.trim())) return '保存路径必须是绝对路径';
+const SENSITIVE_HOME_SUBDIRS = ['.claude-gui', '.claude', '.ssh', '.gnupg', '.aws'];
+const UNIX_FORBIDDEN_DIRS = [
+  '/etc', '/private/etc', '/bin', '/sbin', '/usr', '/lib', '/lib64', '/run',
+  '/System', '/Library', '/proc', '/sys', '/dev', '/boot', '/root',
+];
+const UNIX_VAR_EXACT_DIRS = ['/var', '/private/var'];
+const UNIX_VAR_FORBIDDEN_SUBDIRS = [
+  '/var/log', '/var/db', '/var/run', '/var/root', '/var/spool',
+  '/private/var/log', '/private/var/db', '/private/var/run', '/private/var/root', '/private/var/spool',
+];
+
+function matchesSegmentPrefix(target, dir, sep) {
+  if (!dir) return false;
+  if (dir === sep) return target === sep;
+  return target === dir || target.startsWith(dir + sep);
+}
+
+function normalizeWinPath(p) {
+  const s = String(p || '').replace(/\//g, '\\').replace(/\\+$/, '');
+  if (/^[A-Za-z]:$/.test(s)) return `${s.toLowerCase()}\\`;
+  return s.toLowerCase();
+}
+
+function normalizeUnixPath(p) {
+  return String(p || '').replace(/\/+$/, '') || '/';
+}
+
+function getEnvCI(env, key) {
+  if (!env || typeof env !== 'object') return '';
+  if (typeof env[key] === 'string' && env[key].trim()) return env[key].trim();
+  const target = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === target && typeof v === 'string' && v.trim()) {
+      return v.trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * r353: 无例外 5 步保存路径安全守卫（绝不设任何基于 os.tmpdir()/TMPDIR 的豁免）：
+ * 1) 必填绝对路径 + 前置拦显式 UNC（\\server\share、//server/share）与设备命名空间路径（\\?\、\\.\、//?/、//./）；
+ * 2) realpathNative 解析真实路径；
+ * 3) 解析后二次拦 UNC（含 \\?\UNC\）与非常规盘符长路径的任意设备命名空间路径，并按平台归一；
+ * 4) 按段边界拦截敏感家目录（原值 + realpathNative 双集合，macOS 小写归一）与三平台系统目录（含 /run、/lib、/lib64、/var 本体及敏感子树、Windows 盘符根与剥尾斜杠后的系统环境变量目录）；
+ * 5) 末步校验 realTarget 为已存在目录且具备 W_OK 写权限。
+ */
+export async function checkSavePath(savePath, opts = {}) {
+  const platform = opts.platform || process.platform;
+  const home = opts.home !== undefined ? opts.home : homedir();
+  const env = opts.env || process.env;
+  const realpathNative = opts.realpathNative || ((p) => realpathSync.native(p));
+  const statFn = opts.statFn || stat;
+  const accessFn = opts.accessFn || access;
+
+  // 步骤 1：必填、绝对路径及解析前 UNC/设备路径拦截
+  if (typeof savePath !== 'string' || !savePath.trim()) {
+    return '保存路径必填，请选择一个保存目录';
+  }
+  const raw = savePath.trim();
+  if (/[\0\r\n]/.test(raw)) return '保存路径包含非法控制字符';
+  if (/^[\\/]{2}[?.](?:[\\/]|$)/.test(raw)) {
+    return '保存路径不允许指向设备命名空间路径，请选择常规本地文件夹';
+  }
+  if (isWindowsNetworkPath(raw, platform) || /^\\\\/.test(raw) || /^\/\/[^/]/.test(raw)) {
+    return '保存路径不允许指向网络共享（UNC）目录，请选择本地文件夹';
+  }
+  const isAbs = platform === 'win32' ? /^[A-Za-z]:[\\/]/.test(raw) : isAbsolute(raw);
+  if (!isAbs) return '保存路径必须是绝对路径';
+
+  // 步骤 2：解析真实路径
+  let realTarget;
   try {
-    const st = await stat(savePath.trim());
+    realTarget = realpathNative(raw);
+  } catch {
+    return '保存目录不存在或不可写，请重新选择';
+  }
+  if (typeof realTarget !== 'string' || !realTarget) {
+    return '保存目录不存在或不可写，请重新选择';
+  }
+
+  // 步骤 3：解析后二次拦截 UNC / 设备命名空间路径（防符号链接 / Junction 逃逸）
+  if (/^[\\/]{2}\?[\\/]UNC[\\/]/i.test(realTarget)) {
+    return '保存路径不允许指向网络共享（UNC）目录，请选择本地文件夹';
+  }
+  let cleanedReal = realTarget;
+  if (platform === 'win32' && /^[\\/]{2}\?[\\/][A-Za-z]:[\\/]/.test(cleanedReal)) {
+    cleanedReal = cleanedReal.slice(4);
+  }
+  if (/^[\\/]{2}[?.](?:[\\/]|$)/.test(cleanedReal)) {
+    return '保存路径不允许指向设备命名空间路径，请选择常规本地文件夹';
+  }
+  if (isWindowsNetworkPath(cleanedReal, platform) || /^\\\\/.test(cleanedReal) || /^\/\/[^/]/.test(cleanedReal)) {
+    return '保存路径不允许指向网络共享（UNC）目录，请选择本地文件夹';
+  }
+
+  // 步骤 4：无例外敏感家目录与三平台系统目录段边界拦截
+  const sep = platform === 'win32' ? '\\' : '/';
+  const norm = platform === 'win32' ? normalizeWinPath(cleanedReal) : normalizeUnixPath(cleanedReal);
+  const cmpTarget = platform === 'darwin' ? norm.toLowerCase() : norm;
+
+  // 4a) 敏感家目录（兼顾 homedir 原值与 realpathNative 解析后双集合）
+  const homeSet = new Set();
+  if (typeof home === 'string' && home.trim()) {
+    homeSet.add(home.trim());
+    try {
+      const rh = realpathNative(home.trim());
+      if (typeof rh === 'string' && rh) {
+        const cleanedHome = (platform === 'win32' && /^[\\/]{2}\?[\\/][A-Za-z]:[\\/]/.test(rh)) ? rh.slice(4) : rh;
+        homeSet.add(cleanedHome);
+      }
+    } catch { /* home 不可解析时仍保留原值比对 */ }
+  }
+  for (const h of homeSet) {
+    const hNorm = platform === 'win32' ? normalizeWinPath(h) : normalizeUnixPath(h);
+    const hBase = hNorm.endsWith(sep) ? hNorm.slice(0, -1) : hNorm;
+    if (!hBase) continue;
+    for (const sub of SENSITIVE_HOME_SUBDIRS) {
+      const fullSub = `${hBase}${sep}${sub}`;
+      const cmpSub = (platform === 'win32' || platform === 'darwin') ? fullSub.toLowerCase() : fullSub;
+      if (matchesSegmentPrefix(cmpTarget, cmpSub, sep)) {
+        return `保存路径不允许指向敏感配置目录（${sub}），请另选常规图片目录`;
+      }
+    }
+  }
+
+  // 4b) 三平台系统目录与根目录
+  if (platform === 'win32') {
+    if (/^[a-z]:\\?$/i.test(norm)) {
+      return '保存路径不允许直接指向磁盘根目录，请选择子目录';
+    }
+    const winSysRaw = [
+      getEnvCI(env, 'SystemRoot') || getEnvCI(env, 'WINDIR') || 'C:\\Windows',
+      getEnvCI(env, 'ProgramFiles') || 'C:\\Program Files',
+      getEnvCI(env, 'ProgramFiles(x86)') || 'C:\\Program Files (x86)',
+      getEnvCI(env, 'ProgramData') || 'C:\\ProgramData',
+    ];
+    for (const sysRaw of winSysRaw) {
+      if (typeof sysRaw !== 'string' || !sysRaw.trim()) continue;
+      const sysNorm = normalizeWinPath(sysRaw.trim());
+      if (matchesSegmentPrefix(norm, sysNorm, '\\')) {
+        return '保存路径不允许指向系统目录，请另选常规图片目录';
+      }
+    }
+  } else {
+    if (cmpTarget === '/') {
+      return '保存路径不允许指向系统根目录，请另选常规图片目录';
+    }
+    for (const d of UNIX_FORBIDDEN_DIRS) {
+      const cmpDir = platform === 'darwin' ? d.toLowerCase() : d;
+      if (matchesSegmentPrefix(cmpTarget, cmpDir, '/')) {
+        return '保存路径不允许指向系统目录，请另选常规图片目录';
+      }
+    }
+    for (const d of UNIX_VAR_EXACT_DIRS) {
+      const cmpDir = platform === 'darwin' ? d.toLowerCase() : d;
+      if (cmpTarget === cmpDir) {
+        return '保存路径不允许指向系统目录，请另选常规图片目录';
+      }
+    }
+    for (const d of UNIX_VAR_FORBIDDEN_SUBDIRS) {
+      const cmpDir = platform === 'darwin' ? d.toLowerCase() : d;
+      if (matchesSegmentPrefix(cmpTarget, cmpDir, '/')) {
+        return '保存路径不允许指向系统目录，请另选常规图片目录';
+      }
+    }
+  }
+
+  // 步骤 5：末步校验目录类型与可写权限
+  try {
+    const st = await statFn(cleanedReal);
     if (!st.isDirectory()) return '保存路径不是一个目录，请重新选择';
-    await access(savePath.trim(), constants.W_OK);
-  } catch { return '保存目录不存在或不可写，请重新选择'; }
+    await accessFn(cleanedReal, constants.W_OK);
+  } catch {
+    return '保存目录不存在或不可写，请重新选择';
+  }
   return null;
 }
 
@@ -425,8 +632,8 @@ async function validateBody(body) {
   const { name, protocol, baseURL, model, size, savePath } = body || {};
   if (!name || typeof name !== 'string' || !name.trim()) return { error: '名称必填' };
   if (!IMAGE_PROTOCOLS.includes(protocol)) return { error: `协议必须是 ${IMAGE_PROTOCOLS.join(' / ')}` };
-  let url; try { url = new URL(baseURL); } catch { return { error: 'baseURL 非法' }; }
-  if (!/^https?:$/.test(url.protocol)) return { error: 'baseURL 必须是 http(s)' };
+  const baseUrlErr = imageBaseUrlSecurityError(baseURL);
+  if (baseUrlErr) return { error: baseUrlErr };
   // SSRF 守卫(与文本 provider 同口径):server 会带存储的 apiKey 主动请求这个地址。
   try { await assertPublicBaseURL(baseURL); } catch (e) { return { error: e.message }; }
   if (!model || typeof model !== 'string' || !model.trim()) return { error: '模型必填' };
@@ -434,6 +641,13 @@ async function validateBody(body) {
   if (pathErr) return { error: pathErr };
   const extra = sanitizeExtra(body?.extra);
   if (extra === undefined) return { error: '附加参数必须是 JSON 对象' };
+  if (protocol === 'imagen') {
+    if (!normalizeImagenModel(model)) {
+      return { error: 'Imagen 模型名不合法（仅允许字母、数字、点、下划线、连字符）' };
+    }
+    const imgCheck = validateAndBuildImagenParameters({ n: body?.n, size: body?.size, extra });
+    if (!imgCheck.ok) return { error: imgCheck.error };
+  }
   // r52:模型白名单可选。不传 = 不改动已存值(与 apiKey 同语义:客户端没发就别动)。
   const mv = validateModels(body?.models);
   if (mv.error) return { error: mv.error };
@@ -609,7 +823,7 @@ function proxiedFetchFor(proxyUrl) {
 // gemini 的模型列表:GET {base}/models。认证头按端点形态选,401/403 换另一组重试一次
 // (与出图链路的 altHeaders 同口径)。**不按能力过滤** —— 响应里没有可靠的"能否生图"
 // 标记,过滤只会把可用模型误杀,全量返回由用户挑。
-async function fetchGeminiModels(baseURL, apiKey, proxyUrl) {
+async function fetchGeminiModels(baseURL, apiKey, proxyUrl, { preferImagen = false } = {}) {
   await assertPublicBaseURL(baseURL);
   const spec = geminiModelsRequest(baseURL, apiKey);
   // redirect:manual —— 请求带着 apiKey,跟随 3xx 会把密钥带到没验过的地址(同出图链路)。
@@ -667,15 +881,26 @@ async function fetchGeminiModels(baseURL, apiKey, proxyUrl) {
   let data = null;
   try { data = JSON.parse(raw); } catch { data = null; }
   const arr = Array.isArray(data?.models) ? data.models : (Array.isArray(data?.data) ? data.data : []);
-  const ids = [];
+  const seen = new Set();
+  const preferred = [];
+  const rest = [];
   for (const m of arr) {
     // 官方回 models/{id};中转站有回裸 id 或 openai 形态 {id} 的,一并认。
     const entry = typeof m === 'string' ? m : (m?.name || m?.id);
     if (typeof entry !== 'string' || !entry) continue;
     const id = entry.replace(/^models\//, '');
-    if (id && !ids.includes(id)) ids.push(id);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    if (preferImagen) {
+      const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+      const isImagen = methods.includes('predict') || /imagen/i.test(id);
+      if (isImagen) preferred.push(id);
+      else rest.push(id);
+    } else {
+      rest.push(id);
+    }
   }
-  return ids;
+  return preferImagen ? [...preferred, ...rest] : rest;
 }
 
 /**
@@ -721,24 +946,24 @@ router.post('/image-providers/fetch-models', async (req, res) => {
     }
     const apiKey = t.apiKey;
     const protocol = t.protocol;
-    // 借用那一支原样用 stored.baseURL(硬规则);地址取自请求的两支先按保存口径规范化。
-    const baseURL = t.borrowed ? t.baseURL
-      : (typeof t.baseURL === 'string' ? normalizeSavedImageBaseURL(protocol, t.baseURL) : t.baseURL);
     apiKeyForRedact = typeof apiKey === 'string' ? apiKey : '';
-    if (typeof baseURL !== 'string' || !baseURL.trim()) {
+    const rawTargetUrl = t.baseURL;
+    if (typeof rawTargetUrl !== 'string' || !rawTargetUrl.trim()) {
       return res.status(400).json({ ok: false, type: 'unsupported', message: '请先填写接口地址（baseURL）' });
     }
-    let u;
-    try { u = new URL(baseURL); } catch { return res.status(400).json({ ok: false, type: 'unsupported', message: 'baseURL 非法' }); }
-    if (!/^https?:$/.test(u.protocol)) {
-      return res.status(400).json({ ok: false, type: 'unsupported', message: 'baseURL 必须是 http(s)' });
+    const secErr = imageBaseUrlSecurityError(rawTargetUrl);
+    if (secErr) {
+      return res.status(400).json({ ok: false, type: 'unsupported', message: secErr });
     }
+    // 借用那一支原样用 stored.baseURL(硬规则);地址取自请求的两支先按保存口径规范化。
+    const baseURL = t.borrowed ? rawTargetUrl
+      : normalizeSavedImageBaseURL(protocol, rawTargetUrl);
     // openai / chat 的 baseURL 语义与文本 provider 相同 → 复用同一条探测链路(候选 URL、
-    // 双 header 轮询、SSRF 守卫都在里面);gemini 是另一套端点形态,单独走。
+    // 双 header 轮询、SSRF 守卫都在里面);gemini 与 imagen 是同一套 Google 模型列表端点形态。
     // r257(R181-2):配了 proxyUrl 时通过 fetchImpl 透传给 probeUpstreamModels 走代理
     // (与 gemini 拉模型、生图及下载同口径),未配代理仍走默认 fetch 不影响文本 provider。
-    const models = protocol === 'gemini'
-      ? await fetchGeminiModels(baseURL, apiKey, proxyUrl)
+    const models = (protocol === 'gemini' || protocol === 'imagen')
+      ? await fetchGeminiModels(baseURL, apiKey, proxyUrl, { preferImagen: protocol === 'imagen' })
       : ((await probeUpstreamModels(
         baseURL,
         apiKey,
@@ -1249,7 +1474,8 @@ async function runImageJob({ jobId, provider, prompt, spec, startedAt }) {
 
     const files = [];
     let totalBytes = 0;
-    for (const picked of pickedList) {
+    let lastRejectError = '';
+    for (const picked of pickedList.slice(0, MAX_TASK_IMAGES)) {
       let buf; let mime = picked.mime || '';
       if (picked.base64) {
         // 判官必修②:b64 分支同样要挡 —— base64 文本本身已进内存,再解一份 Buffer。
@@ -1262,6 +1488,17 @@ async function runImageJob({ jobId, provider, prompt, spec, startedAt }) {
         if (buf.length > MAX_IMAGE_BYTES) {
           return fail(`图片过大（解码后 ${Math.round(buf.length / 1048576)}MB，上限 ${MAX_IMAGE_BYTES / 1048576}MB）`);
         }
+        if (!buf.length) {
+          lastRejectError = '上游返回了空图片';
+          continue;
+        }
+        // r353: 全 6 协议 base64 强制校验解码后文件头字节魔数，落盘扩展名一律以实测魔数为准，彻底拒收伪报 SVG/HTML。
+        const magic = validateDecodedImageBuffer(provider.protocol, picked.mime, buf);
+        if (!magic.ok) {
+          lastRejectError = magic.error;
+          continue;
+        }
+        mime = magic.mime;
       } else {
         // 判官必修①(SSRF):这个 URL 是【上游回什么就是什么】,攻击者可控性最高的一处 ——
         // 而 baseURL 在上面刚过了 assertPublicBaseURL,这里原先一次都没过。实测能用
@@ -1325,11 +1562,24 @@ async function runImageJob({ jobId, provider, prompt, spec, startedAt }) {
         if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
           return fail(`图片过大（${Math.round(declared / 1048576)}MB，上限 ${MAX_IMAGE_BYTES / 1048576}MB）`);
         }
-        mime = ct;
-        buf = Buffer.from(await img.arrayBuffer());
-        if (buf.length > MAX_IMAGE_BYTES) {
+        const bin = await readBinaryCapped(img, MAX_IMAGE_BYTES);
+        if (bin.tooLarge) {
           return fail(`图片过大（上限 ${MAX_IMAGE_BYTES / 1048576}MB）`);
         }
+        buf = bin.buf;
+        if (!buf.length) return fail('上游返回了空图片');
+        // r353: URL 下载分支强制魔数校验，彻底阻断伪报 image/svg+xml 或 HTML 夹带落盘，扩展名以实测魔数为准
+        const magic = validateDecodedImageBuffer(provider.protocol, ct, buf);
+        if (!magic.ok) {
+          return failWith({
+            phase: 'download',
+            url: picked.url,
+            status: img.status,
+            contentType: ct,
+            message: magic.error,
+          });
+        }
+        mime = magic.mime;
       }
       if (!buf.length) return fail('上游返回了空图片');
 
@@ -1344,6 +1594,9 @@ async function runImageJob({ jobId, provider, prompt, spec, startedAt }) {
       }
       files.push(file);
       totalBytes += buf.length;
+    }
+    if (!files.length) {
+      return fail(lastRejectError || '上游返回的图片内容均未通过格式校验，已拒绝保存');
     }
     // 取消是终态:图恰好在 abort 前拿到也不把条目翻回 done(用户看到的必须是他点的那个结果)。
     if (!cancelledJobs.has(jobId)) {
@@ -1480,6 +1733,8 @@ router.post('/image/generate', async (req, res) => {
     const provider = all.find((p) => p.id === providerId);
     if (!provider) return res.status(404).json({ error: '未找到该生图 provider' });
     apiKeyForRedact = provider.apiKey || '';
+    const baseUrlErr = imageBaseUrlSecurityError(provider.baseURL);
+    if (baseUrlErr) return res.status(400).json({ error: baseUrlErr });
     const pathErr = await checkSavePath(provider.savePath);
     if (pathErr) return res.status(400).json({ error: pathErr });
 
@@ -1492,6 +1747,19 @@ router.post('/image/generate', async (req, res) => {
     }
     const mjParams = { ...pickMjParams(provider.mjParams), ...pickMjParams(rawMjParams) };
 
+    // r353: Google Imagen 协议不支持参考图（涵盖 refs / referenceImages / images 等入参形态），入口同步 400（不进异步任务）。
+    const hasAnyRefInput = (v) => (Array.isArray(v) ? v.length > 0 : Boolean(v));
+    if (
+      provider.protocol === 'imagen'
+      && (
+        hasAnyRefInput(req.body?.refs)
+        || hasAnyRefInput(req.body?.referenceImages)
+        || hasAnyRefInput(req.body?.images)
+        || hasAnyRefInput(req.body?.referenceImage)
+      )
+    ) {
+      return res.status(400).json({ error: 'Google Imagen 协议暂不支持参考图，请移除参考图后重试' });
+    }
     // 参考图(图生图):校验失败一律前置 400,不进后台任务。
     const resolved = await resolveRefs(req.body?.refs, all.map((p) => p.savePath),
       { protocol: provider.protocol, refMode: mjRefModeFor(provider) });
@@ -1501,6 +1769,26 @@ router.post('/image/generate', async (req, res) => {
     // 耗时却没差)。provider 文件与 GET 回显一律保持用户存的原值,见 publicView。
     const eff = mjEffectiveSpeed(provider.mjVersion, provider.mjSpeed);
     const outbound = { ...provider, mjSpeed: eff.speed, mjParams };
+    // r353: imagen 入口支持并同步校验单次请求覆盖的 size / n / extra（任意非法输入同步 400，不进异步任务）。
+    if (provider.protocol === 'imagen') {
+      const reqBody = req.body && typeof req.body === 'object' ? req.body : {};
+      if (Object.prototype.hasOwnProperty.call(reqBody, 'size')) outbound.size = reqBody.size;
+      if (Object.prototype.hasOwnProperty.call(reqBody, 'n')) outbound.n = reqBody.n;
+      if (Object.prototype.hasOwnProperty.call(reqBody, 'extra')) {
+        if (reqBody.extra !== undefined && reqBody.extra !== null && reqBody.extra !== ''
+          && (typeof reqBody.extra !== 'object' || Array.isArray(reqBody.extra))) {
+          return res.status(400).json({ error: '附加参数必须是 JSON 对象' });
+        }
+        if (reqBody.extra && typeof reqBody.extra === 'object') {
+          outbound.extra = {
+            ...(provider.extra && typeof provider.extra === 'object' && !Array.isArray(provider.extra) ? provider.extra : {}),
+            ...reqBody.extra,
+          };
+        } else {
+          outbound.extra = reqBody.extra;
+        }
+      }
+    }
 
     let spec;
     try { spec = buildImageRequest(outbound, prompt, resolved.refs); }
@@ -1577,6 +1865,8 @@ router.post('/image/actions', async (req, res) => {
     const provider = { ...stored, mjSpeed: eff.speed };
     if (!MJ_PROTOCOLS.includes(provider.protocol)) return res.status(400).json({ error: '该操作仅适用于 Midjourney 协议(mj / mj-proxy)的 provider' });
     apiKeyForRedact = provider.apiKey || '';
+    const baseUrlErr = imageBaseUrlSecurityError(provider.baseURL);
+    if (baseUrlErr) return res.status(400).json({ error: baseUrlErr });
     const pathErr = await checkSavePath(provider.savePath);
     if (pathErr) return res.status(400).json({ error: pathErr });
 

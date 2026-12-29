@@ -9,7 +9,7 @@ import { existsSync, readFileSync, mkdirSync, watch as fsWatch } from 'fs';
 import sessionRoutes, { projectsRoot } from './routes/sessions.js';
 import sessionHistoryRoutes from './routes/session-history.js';
 import fileRewindRoutes from './routes/file-rewind.js';
-import chatRoutes, { queueShutdownDeps } from './routes/chat.js';
+import chatRoutes, { queueShutdownDeps, getActiveChatProcesses } from './routes/chat.js';
 import { readCommands } from './services/native-catalog.js';
 import { releaseQueuedForShutdown, isQueueBodyPath, isChatBodyPath } from './routes/chat-queue.js';
 import { installShutdownSignals, registerShutdownTask, RELEASE_DEADLINE_MS, RESTART_EXIT_CODE } from './utils/shutdown.js';
@@ -22,7 +22,9 @@ import providerQuotaRoutes from './routes/provider-quota.js';
 import pricingRoutes, { bootPricingCatalog } from './routes/pricing.js';
 import memoryRoutes from './routes/memory.js';
 import promptTemplateRoutes from './routes/prompt-templates.js';
-import mcpRoutes from './routes/mcp.js';
+import mcpRoutes, { warmupMcpCache, warmupAvailablePlugins } from './routes/mcp.js';
+import { warmupMcpRegistryHome } from './services/mcp-registry.js';
+import { getUsageStats } from './services/usage-stats.js';
 import terminalRoutes, { handleTerminalMessage, handleTerminalClose, handleTerminalInvalidJson } from './routes/terminal.js';
 import computerUseRoutes from './routes/computer-use.js';
 import computerUseAccessRoutes, { installComputerUseAccess } from './routes/computer-use-access.js';
@@ -51,7 +53,7 @@ import mediaRoutes, { mediaBodyErrorHandler } from './routes/media.js';
 import cliCheckRoutes from './routes/cli-check.js';
 import diagnosticsRoutes from './routes/diagnostics.js';
 import permissionCheckRoutes from './routes/permission-check.js';
-import versionCheckRoutes from './routes/version-check.js';
+import versionCheckRoutes, { warmupEnvCheck } from './routes/version-check.js';
 import cliInstallerRoutes, {
   checkLocalSameOriginHeaders,
   cliInstallerBodyErrorHandler,
@@ -1813,6 +1815,58 @@ server.listen(PORT, HOST, () => {
   restoreAnthropicProvider().catch(() => {});
   // Same for the native Gemini translation proxy (port 8790).
   restoreGeminiProvider().catch(() => {});
+
+  // r353: 受控串行启动预热队列（envCheck → availablePlugins → mcpRegistryHome → mcpCache → usageStats）
+  // 禁用守卫：CGUI_DISABLE_STARTUP_WARMUP === '1' || NODE_ENV === 'test'；
+  // 活跃对话避让复用单个可重置 deferTimer（.unref?.()），每步独立 try/catch 互不拖垮。
+  if (process.env.CGUI_DISABLE_STARTUP_WARMUP !== '1' && process.env.NODE_ENV !== 'test') {
+    const warmupSteps = [
+      { name: 'envCheck', run: () => warmupEnvCheck({ timeoutMs: 7000 }) },
+      { name: 'availablePlugins', run: () => warmupAvailablePlugins({ timeoutMs: 8000 }) },
+      { name: 'mcpRegistryHome', run: () => warmupMcpRegistryHome({ timeoutMs: 6000 }) },
+      { name: 'mcpCache', run: () => warmupMcpCache({ timeoutMs: 8000 }) },
+      {
+        name: 'usageStats',
+        run: () => {
+          let timer = null;
+          return Promise.race([
+            Promise.resolve().then(() => getUsageStats()).catch(() => null),
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, 8000);
+              timer.unref?.();
+            }),
+          ]).finally(() => { if (timer) clearTimeout(timer); });
+        },
+      },
+    ];
+    let stepIdx = 0;
+    let deferTimer = null;
+    const scheduleWarmupNext = (delayMs) => {
+      if (deferTimer) clearTimeout(deferTimer);
+      deferTimer = setTimeout(() => {
+        deferTimer = null;
+        void runWarmupLoop();
+      }, delayMs);
+      deferTimer.unref?.();
+    };
+    const runWarmupLoop = async () => {
+      while (stepIdx < warmupSteps.length) {
+        if (getActiveChatProcesses().length > 0) {
+          scheduleWarmupNext(5000);
+          return;
+        }
+        const step = warmupSteps[stepIdx];
+        stepIdx += 1;
+        try {
+          await step.run();
+        } catch (err) {
+          console.warn(`[warmup] ${step.name} skipped:`, err?.code || err?.name || 'Error');
+        }
+      }
+    };
+    scheduleWarmupNext(1500);
+  }
+
   // First-run convenience: pop the default browser to the local URL. The launcher
   // (gui.command / gui.bat) sets CGUI_OPEN_BROWSER=1 for the initial start only —
   // it flips to 0 for watchdog restarts, and Tauri spawns us without it (Tauri has

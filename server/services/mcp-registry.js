@@ -4,14 +4,26 @@
 // GET /v0/servers?search=&version=latest&limit= 实测返回 { servers:[{ server:{name,description,
 // version,repository,packages[],remotes[]}, _meta }], metadata:{count,nextCursor} }。
 // 注册表返回的名称/描述/命令全部是外部数据:仅作为添加表单的预填初值展示,不自动执行安装。
+import { createMemorySwr } from '../utils/memory-swr.js';
+import { readPublicDiskCache, writePublicDiskCache } from '../utils/public-disk-cache.js';
+
 const REGISTRY_URL = 'https://registry.modelcontextprotocol.io/v0/servers';
 const CACHE_TTL_MS = 15 * 60_000;
-const CACHE_MAX = 50; // 只判 TTL 不清除会让去抖的中间关键词单调堆积;超上限删最早插入的
+const CACHE_MAX = 50; // 保持既有 50 项容量上限，防止去抖中间关键词单调堆积
+const UPSTREAM_TIMEOUT_MS = 6000; // r353: 上游单次超时上限 6 秒
 const LIMIT = 20;
 // r73 浏览页大小。实测 version=latest 深翻到第 10 页(约 1000 条)上游返回 HTTP 500,
 // 故只做 cursor 浅翻,不镜像全量;页大小取 50(50×10 仍在可翻范围内)。
 const BROWSE_LIMIT = 50;
-const cache = new Map(); // `${q}\0${cursor}` -> { at, data:{ items, nextCursor } }
+const DISK_NAMESPACE = 'mcp-registry-home';
+const DISK_KEY = 'home';
+const DISK_SCHEMA_VERSION = 1;
+
+const registrySwr = createMemorySwr({
+  ttlMs: CACHE_TTL_MS,
+  maxEntries: CACHE_MAX,
+  failCooldownMs: 60_000,
+});
 
 // 注册表条目 → GUI 添加表单可预填的结构。可预填的三类:
 //   remotes[0].url → http/sse 类型 URL;npm 包 → `npx -y <id>`;pypi 包 → `uvx <id>`。
@@ -76,24 +88,24 @@ export function normalizeRegistryEntry(entry) {
   return null;
 }
 
-// r73:拉一页注册表并归一,返回 { items, nextCursor }。q 为空 = **浏览**(不带 search 参数,
-// 即注册表首页);cursor 原样透传给上游做浅翻。15 分钟内存缓存 keyed by (q, cursor)。
-// 上游失败抛可读错误(不静默空列表):网络层失败提示"网络不可达,可重试",HTTP 错误透传状态与 body 片段
-// —— 浏览翻页失败时前端据此保留已加载条目并显示原因,而不是把列表变空。
-export async function browseRegistry({ q = '', cursor = '', fetchImpl = fetch, ttlMs = CACHE_TTL_MS } = {}) {
-  const term = String(q || '').trim();
-  const cur = String(cursor || '');
-  const key = `${term.toLowerCase()}\u0000${cur}`;
-  const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < ttlMs) return hit.data;
+function combinedSignal(timeoutMs, outerSignal) {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!outerSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([timeoutSignal, outerSignal]);
+  }
+  return timeoutSignal;
+}
+
+async function fetchRegistryPage({ term, cur, fetchImpl, signal, timeoutMs = UPSTREAM_TIMEOUT_MS, persistHome = false }) {
   const p = new URLSearchParams({ version: 'latest', limit: String(term ? LIMIT : BROWSE_LIMIT) });
   if (term) p.set('search', term);
   if (cur) p.set('cursor', cur);
   let r;
   try {
-    r = await fetchImpl(`${REGISTRY_URL}?${p}`, { signal: AbortSignal.timeout(10000) });
+    r = await fetchImpl(`${REGISTRY_URL}?${p}`, { signal: combinedSignal(timeoutMs, signal) });
   } catch (e) {
-    const why = e?.name === 'TimeoutError' ? '超时(10s)' : (e?.cause?.code || e?.message || String(e));
+    const why = e?.name === 'TimeoutError' ? '超时(6s)' : (e?.cause?.code || e?.message || String(e));
     throw new Error(`MCP 注册表网络不可达,可重试。(${why})`);
   }
   if (!r.ok) {
@@ -106,10 +118,80 @@ export async function browseRegistry({ q = '', cursor = '', fetchImpl = fetch, t
     items: (Array.isArray(raw?.servers) ? raw.servers : []).map(normalizeRegistryEntry).filter(Boolean),
     nextCursor: String(raw?.metadata?.nextCursor || ''),
   };
-  cache.set(key, { at: Date.now(), data });
-  // ponytail: FIFO 上限(Map 迭代序即插入序),命中率要求高再换 LRU
-  if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
+  if (persistHome && !term && !cur) {
+    await writePublicDiskCache(DISK_NAMESPACE, DISK_KEY, data, { schemaVersion: DISK_SCHEMA_VERSION }).catch(() => {});
+  }
   return data;
+}
+
+function isValidHomeSnapshot(data) {
+  return Boolean(data && typeof data === 'object' && Array.isArray(data.items) && typeof data.nextCursor === 'string');
+}
+
+// r73 / r353: 拉一页注册表并归一，返回 { items, nextCursor[, stale] }。
+// q 为空 = 浏览首页（空词无游标启用公开目录磁盘快照 + SWR）；带词或带游标仅走有容量上限的内存 SWR。
+export async function browseRegistry({
+  q = '',
+  cursor = '',
+  fetchImpl = fetch,
+  ttlMs = CACHE_TTL_MS,
+  force = false,
+  signal,
+  useDiskCache = (fetchImpl === fetch),
+} = {}) {
+  const term = String(q || '').trim();
+  const cur = String(cursor || '');
+  const key = `${term.toLowerCase()}\u0000${cur}`;
+  const isHome = !term && !cur;
+  const allowDisk = Boolean(isHome && useDiskCache);
+  const fetcher = ({ signal: reqSignal }) => fetchRegistryPage({
+    term,
+    cur,
+    fetchImpl,
+    signal: reqSignal || signal,
+    persistHome: allowDisk,
+  });
+
+  // 内存未命中且允许官方首页磁盘快照时，优先回放磁盘快照并视新鲜度触发后台刷新
+  if (allowDisk && !force && ttlMs > 0 && !registrySwr.peek(key, { ttlMs })) {
+    const snap = await readPublicDiskCache(DISK_NAMESPACE, DISK_KEY, { schemaVersion: DISK_SCHEMA_VERSION });
+    if (snap && isValidHomeSnapshot(snap.data)) {
+      const isExpired = (Date.now() - snap.savedAt) >= ttlMs;
+      registrySwr.seed(key, snap.data, { updatedAt: snap.savedAt, onlyIfEmpty: true });
+      if (isExpired) {
+        // 复用 memory-swr 后台静默刷新与 60s 失败冷却
+        await registrySwr.get(key, fetcher, { ttlMs });
+      }
+      return { ...snap.data, stale: isExpired };
+    }
+  }
+
+  const res = await registrySwr.get(key, fetcher, { force, ttlMs, signal });
+  if (isHome && res.stale) {
+    return { ...res.value, stale: true };
+  }
+  return res.value;
+}
+
+export async function warmupMcpRegistryHome({ timeoutMs = UPSTREAM_TIMEOUT_MS, fetchImpl = fetch } = {}) {
+  const key = '\u0000';
+  const allowDisk = fetchImpl === fetch;
+  if (allowDisk && !registrySwr.peek(key)) {
+    const snap = await readPublicDiskCache(DISK_NAMESPACE, DISK_KEY, { schemaVersion: DISK_SCHEMA_VERSION });
+    if (snap && isValidHomeSnapshot(snap.data) && (Date.now() - snap.savedAt) < CACHE_TTL_MS) {
+      registrySwr.seed(key, snap.data, { updatedAt: snap.savedAt, onlyIfEmpty: true });
+      return { status: 'disk-hit' };
+    }
+  }
+  return registrySwr.warmup(
+    key,
+    ({ signal }) => fetchRegistryPage({ term: '', cur: '', fetchImpl, signal, persistHome: allowDisk }),
+    { timeoutMs, ttlMs: CACHE_TTL_MS },
+  );
+}
+
+export function invalidateRegistryCache() {
+  registrySwr.invalidate();
 }
 
 // 搜索注册表(数组形状,McpForm 折叠搜索走这条)。空词返回空列表且不打上游 —— "空词浏览"

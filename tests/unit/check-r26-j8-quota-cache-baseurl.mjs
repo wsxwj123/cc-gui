@@ -43,6 +43,18 @@ const server = await new Promise((resolve, reject) => {
   s.once('error', reject);
 });
 
+const PORT = server.address().port;
+// r353 公网 SSRF(allowLoopback:false):假上游用公网 IP 字面量 HTTPS 并仅在测试层映射到本地 mock
+const MOCK_PUB_ORIGIN = `https://1.1.1.1:${PORT}`;
+const origFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const u = typeof input === 'string' ? input : input?.url;
+  if (typeof u === 'string' && u.startsWith(MOCK_PUB_ORIGIN)) {
+    return origFetch(`http://127.0.0.1:${PORT}${u.slice(MOCK_PUB_ORIGIN.length)}`, init);
+  }
+  return origFetch(input, init);
+};
+
 const setBaseURL = async (base) => {
   await writeFile(join(GUI, 'custom-providers.json'), JSON.stringify([
     { id: 'p1', name: '同 id 换端点', type: 'openai', baseURL: base, apiKey: 'dummy-j8', models: ['m'] },
@@ -50,15 +62,15 @@ const setBaseURL = async (base) => {
   await writeFile(join(GUI, 'active-provider.json'), JSON.stringify({ id: 'p1' }));
 };
 const get = async () => {
-  const r = await fetch(`http://127.0.0.1:${server.address().port}/api/provider-quota`);
+  const r = await origFetch(`http://127.0.0.1:${PORT}/api/provider-quota`);
   return r.json();
 };
 
 let n = 0;
 let failure = null;
 try {
-  const A = `http://127.0.0.1:${server.address().port}/relay-a/v1`;
-  const B = `http://127.0.0.1:${server.address().port}/relay-b/v1`;
+  const A = `${MOCK_PUB_ORIGIN}/relay-a/v1`;
+  const B = `${MOCK_PUB_ORIGIN}/relay-b/v1`;
 
   // 端点 A 首查:真探测(两条端点各一次)
   await setBaseURL(A);
@@ -85,6 +97,7 @@ try {
 } catch (e) {
   failure = e;
 } finally {
+  globalThis.fetch = origFetch;
   server.closeAllConnections?.();
   await new Promise((r) => server.close(r));
   rmSync(HOME, { recursive: true, force: true });

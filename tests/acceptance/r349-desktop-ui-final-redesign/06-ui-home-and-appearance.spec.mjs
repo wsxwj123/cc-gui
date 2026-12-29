@@ -297,13 +297,12 @@ test('T19 [B19] 同源外观四选项卡双向同步、26 套 52 变体对比度
   await modal.getByRole('tab', { name: '界面', exact: true }).first().click();
   await expect(modal.getByTestId('show-chat-avatar-toggle').first(), '居中设置「外观 → 界面」须与顶栏弹层实时双向同步').toHaveAttribute('aria-checked', avatarToggled);
 
-  // 3) 可选实时天气前后端闭环：默认关闭 -> 开启并确认有效城市 -> 精确拦截 PUT -> 断网回退 clear 零报错弹窗
+  // 3) 实时天气前后端闭环（对齐 r353 默认开启自动定位契约）：默认开启 -> 确认有效城市 -> 精确拦截 PUT -> 可关闭恢复离线
   const wToggle = modal.getByTestId('home-weather-toggle').first();
   await expect(wToggle, '外观 → 界面须含「同步首页实时天气」开关').toBeVisible();
-  await expect(wToggle, '实时天气默认必须关闭').toHaveAttribute('aria-checked', 'false');
+  await expect(wToggle, '实时天气默认开启（r353 契约）').toHaveAttribute('aria-checked', 'true');
 
-  // 开启开关并输入合法城市后按 Enter 提交
-  await wToggle.click();
+  // 默认已开启，直接显示城市输入框并输入合法城市后按 Enter 提交
   const cityInput = modal.getByTestId('home-weather-city-input').first();
   await expect(cityInput, '开启实时天气须显示城市输入框').toBeVisible({ timeout: 6_000 });
   await cityInput.fill('Suzhou');
@@ -326,8 +325,9 @@ test('T19 [B19] 同源外观四选项卡双向同步、26 套 52 变体对比度
   expect(qIgnored.status).toBe(200);
   expect(qIgnored.text).not.toContain('Tokyo');
 
-  // 关闭实时天气恢复默认关闭态
+  // 验证可手动关闭实时天气
   await wToggle.click();
+  await expect(wToggle).toHaveAttribute('aria-checked', 'false');
 
   // 4) 点击「重置列宽」清除 cgui-layout-dims-v1 与 3 个历史宽度键
   const resetBtn = modal.getByTestId('appearance-reset-dims-btn').first();

@@ -1,7 +1,11 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { RefreshCw, Check, X, Download, Terminal, ChevronDown, ChevronRight, AlertTriangle, Sparkles } from './Icon.jsx';
 import CliInstallerCard from './CliInstallerCard.jsx';
 import { useOnboardingStore } from '../stores/onboardingStore.js';
+import { fetchSwr, invalidateSwr, peekSwr } from '../utils/swrCache.js';
+
+const ENV_CHECK_SWR_KEY = 'env-check';
+const ENV_CHECK_SWR_TTL_MS = 60_000;
 
 // 统一环境检查面板:node(硬需求,app 能跑=必在)/ claude CLI(硬需求)/ python(可选,
 // 部分技能需要)。每项显示状态 + 缺失时一键在终端安装 + 重新检测。
@@ -21,26 +25,55 @@ const ROWS = [
 const MISSING_HINT = '检测范围包含 PATH、常见安装目录与各版本管理器。若已安装到自定义目录,需将该目录加入 PATH 后点「重新检测」。';
 
 export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) {
-  const [data, setData] = useState(null);
+  const [data, setData] = useState(() => peekSwr(ENV_CHECK_SWR_KEY)?.data || null);
   const [checking, setChecking] = useState(false);
   const [launched, setLaunched] = useState({}); // key → true(已开终端装)
   const [expanded, setExpanded] = useState({}); // key → true(展开全部安装清单)
+  const abortRef = useRef(null);
 
   const check = useCallback(async (force = false) => {
-    setChecking(true);
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
+    const cached = !force ? peekSwr(ENV_CHECK_SWR_KEY) : null;
+    if (cached?.data) {
+      setData(cached.data);
+    }
+    if (!cached?.data || force) setChecking(true);
     try {
-      // force(点「重新检测」)带 refresh=1 绕过 server 端全量扫描缓存;打开面板用缓存,秒回。
-      const r = await fetch(`/api/env-check${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
-      setData(await r.json());
+      const next = await fetchSwr(
+        ENV_CHECK_SWR_KEY,
+        async ({ signal }) => {
+          // force(点「重新检测」)带 refresh=1 绕过 server 端 60s SWR 与全量扫描缓存;打开面板用缓存,秒回。
+          const r = await fetch(`/api/env-check${force ? '?refresh=1' : ''}`, { cache: 'no-store', signal });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        },
+        {
+          ttlMs: ENV_CHECK_SWR_TTL_MS,
+          force,
+          signal: ac.signal,
+          onBackgroundUpdate: (freshData) => {
+            if (!ac.signal.aborted) setData(freshData);
+          },
+        },
+      );
+      if (ac.signal.aborted) return;
+      setData(next);
       // 重新检测=以最新结果为准,清掉"已开终端"的过渡态:安装失败(仍未装)时安装按钮
       // 得重新出现让用户重试,否则一直卡在"已开终端,装完点重新检测"再也点不了安装。
       setLaunched({});
-    } catch { /* server 挂了不弹,免得更晕 */ }
-    setChecking(false);
-    // 同步父组件触发态(claude 装好后父级 cliInstalled=true → 自动关弹窗)
-    onRecheck?.();
+    } catch { /* server 挂了或组件卸载中止不弹,免得更晕 */ }
+    if (abortRef.current === ac) {
+      setChecking(false);
+      // 同步父组件触发态(claude 装好后父级 cliInstalled=true → 自动关弹窗)
+      onRecheck?.();
+    }
   }, [onRecheck]);
-  useEffect(() => { check(); }, [check]);
+  useEffect(() => {
+    void check(false);
+    return () => { abortRef.current?.abort(); };
+  }, [check]);
 
   // R8-2:清除失效的手动指定路径(override)。PUT path:'' 幂等 —— override 文件不存在
   // 也返回 ok;清除后 resolver 回自动优先级,立即重检刷新显示。
@@ -63,6 +96,7 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
       setClearErr(e.message || '请求失败');
       return; // 没成功,不重检(状态未变,重检只会闪一下)
     }
+    invalidateSwr(ENV_CHECK_SWR_KEY);
     check(true);
   };
   const clearOverride = () => putClaudeActive({ path: '' });
@@ -76,7 +110,10 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
         body: JSON.stringify({ target: key, ...(method ? { method } : {}) }),
       });
       const d = await r.json();
-      if (d.ok) setLaunched((p) => ({ ...p, [key]: true }));
+      if (d.ok) {
+        invalidateSwr(ENV_CHECK_SWR_KEY);
+        setLaunched((p) => ({ ...p, [key]: true }));
+      }
     } catch {}
   };
 

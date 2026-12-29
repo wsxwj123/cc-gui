@@ -19,6 +19,11 @@ import { pluginInstallErrorMessage, formatPluginReloadNotice } from '../utils/bu
 import { GitPluginInstallSection } from './GitPluginInstallSection.jsx';
 import { ALL_KINDS, KIND_LABELS, countByKind, filterByKind, appendPage } from '../utils/mcpBrowse.js';
 import { openExternalUrl } from '../utils/openExternal.js';
+import { fetchSwr, invalidateSwr, peekSwr } from '../utils/swrCache.js';
+import { useStore } from '../stores/sessionStore.js';
+
+const PLUGINS_SWR_TTL_MS = 120_000;
+const MCP_REGISTRY_SWR_TTL_MS = 120_000;
 
 // 长列表沿用 r71 的零依赖方案:浏览器原生 content-visibility 跳过视口外条目的渲染开销。
 const ROW_CV = { contentVisibility: 'auto', containIntrinsicSize: 'auto 64px' };
@@ -40,31 +45,87 @@ export function MarketPanel() {
   const [q, setQ] = useState('');
 
   // ── 插件页:GET /api/plugins/available(服务端缓存 CLI 输出 + 过滤 + 按热度排序)──
-  const [pl, setPl] = useState(null);              // null | { total, items, cachedAt }
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isRestrictedTunnel = !remoteAuth?.resolved
+    || (remoteAuth.isLocal !== true && remoteAuth.accessProfile !== 'lan-parity');
+  const [pl, setPl] = useState(() => peekSwr('market:plugins:')?.data || null); // null | { total, items, cachedAt, stale }
   const [plLoading, setPlLoading] = useState(false);
   const [plErr, setPlErr] = useState('');
   const [plFresh, setPlFresh] = useState(0);       // 刷新按钮:递增即重拉(fresh=1 绕后端缓存)
+  const [plSilentTick, setPlSilentTick] = useState(0); // 后台合并完成静默重拉（不传 fresh=1，取最新服务端缓存）
   const [installing, setInstalling] = useState('');
   const [justInstalled, setJustInstalled] = useState(() => new Set()); // 本次会话内装成功的(后端列表有缓存,不会立刻翻态)
   const plReqSeqRef = useRef(0);
   const plInFlightRef = useRef(false);
   const plPendingRefreshRef = useRef(false);
   const plChangedTimerRef = useRef(null);
+  const plStaleFallbackTimerRef = useRef(null);
+  const plFreshConsumedRef = useRef(0);
+  const plSilentConsumedRef = useRef(0);
+  const plStaleFallbackCountRef = useRef(0);
+
   useEffect(() => {
-    if (tab !== 'plugins') return;
+    if (tab !== 'plugins' || isRestrictedTunnel) return undefined;
     let alive = true;
-    const t = setTimeout(async () => {
+    const ac = new AbortController();
+    const term = q.trim();
+    const isForce = plFresh > plFreshConsumedRef.current || plSilentTick > plSilentConsumedRef.current;
+    const swrKey = `market:plugins:${term.toLowerCase()}`;
+    const cached = !isForce ? peekSwr(swrKey) : null;
+    if (cached?.data) {
+      setPl(cached.data);
+    }
+    // r353: 空词浏览去抖归 0（立即请求或瞬显缓存）；非空关键词保留 350ms 防抖
+    const debounceMs = term ? 350 : 0;
+
+    const run = async () => {
+      if (!alive) return;
       const seq = ++plReqSeqRef.current;
+      const forceNow = plFresh > plFreshConsumedRef.current;
+      if (forceNow) plFreshConsumedRef.current = plFresh;
+      const silentNow = plSilentTick > plSilentConsumedRef.current;
+      if (silentNow) plSilentConsumedRef.current = plSilentTick;
       plInFlightRef.current = true;
-      setPlLoading(true); setPlErr('');
+      if (!cached?.data || forceNow) setPlLoading(true);
+      setPlErr('');
       try {
-        const r = await fetch(`/api/plugins/available?q=${encodeURIComponent(q.trim())}${plFresh ? '&fresh=1' : ''}`);
-        const d = await r.json();
+        const d = await fetchSwr(
+          swrKey,
+          async ({ signal }) => {
+            const r = await fetch(
+              `/api/plugins/available?q=${encodeURIComponent(term)}${forceNow ? '&fresh=1' : ''}`,
+              { signal },
+            );
+            const body = await r.json();
+            if (!r.ok) throw new Error(body.error || '获取插件列表失败');
+            return body;
+          },
+          {
+            ttlMs: PLUGINS_SWR_TTL_MS,
+            force: forceNow || silentNow,
+            signal: ac.signal,
+            onBackgroundUpdate: (next) => {
+              if (alive && seq === plReqSeqRef.current) setPl(next);
+            },
+          },
+        );
         if (!alive || seq !== plReqSeqRef.current) return;
-        if (!r.ok) throw new Error(d.error || '获取插件列表失败');
         setPl(d);
+        // WS 断开兜底：若服务端返回 stale: true，每挂载周期最多安排 1 次 2.5s 延迟补拉，防后台失败时 2.5s 轮询风暴
+        if (plStaleFallbackTimerRef.current) {
+          clearTimeout(plStaleFallbackTimerRef.current);
+          plStaleFallbackTimerRef.current = null;
+        }
+        if (d?.stale && !isRestrictedTunnel && plStaleFallbackCountRef.current < 1) {
+          plStaleFallbackCountRef.current += 1;
+          plStaleFallbackTimerRef.current = setTimeout(() => {
+            plStaleFallbackTimerRef.current = null;
+            if (alive) setPlSilentTick((v) => v + 1);
+          }, 2500);
+        }
       } catch (e) {
-        if (alive && seq === plReqSeqRef.current) setPlErr(e.message);
+        if (e?.name === 'AbortError' || !alive || seq !== plReqSeqRef.current) return;
+        setPlErr(e.message);
       } finally {
         if (seq === plReqSeqRef.current) {
           plInFlightRef.current = false;
@@ -78,16 +139,28 @@ export function MarketPanel() {
           }
         }
       }
-    }, 350);
-    return () => { alive = false; clearTimeout(t); };
-  }, [tab, q, plFresh]);
+    };
 
-  // r318: 收到 plugins-changed 时对插件页做 250ms 尾沿防抖 + in-flight 合并刷新，避免单次变更重复拉取；
-  // 请求在途期间收到新变更时置位 plPendingRefreshRef，在当前请求 finally 自动补拉一次。
+    const t = debounceMs > 0 ? setTimeout(run, debounceMs) : null;
+    if (debounceMs === 0) void run();
+
+    return () => {
+      alive = false;
+      ac.abort();
+      if (t) clearTimeout(t);
+      if (plStaleFallbackTimerRef.current) {
+        clearTimeout(plStaleFallbackTimerRef.current);
+        plStaleFallbackTimerRef.current = null;
+      }
+    };
+  }, [tab, q, plFresh, plSilentTick, isRestrictedTunnel]);
+
+  // r318 / r353: 收到 plugins-changed 时防抖强刷；收到 plugins-available-synced 时静默刷新（受限态忽略）。
   const schedulePlRefresh = () => {
     if (plChangedTimerRef.current) clearTimeout(plChangedTimerRef.current);
     plChangedTimerRef.current = setTimeout(() => {
       plChangedTimerRef.current = null;
+      invalidateSwr('market:plugins:', { prefix: true });
       if (plInFlightRef.current) {
         plPendingRefreshRef.current = true;
         return;
@@ -97,15 +170,26 @@ export function MarketPanel() {
     }, 250);
   };
   useEffect(() => {
-    if (tab !== 'plugins') return;
+    if (tab !== 'plugins') return undefined;
     const onPluginsChanged = () => schedulePlRefresh();
+    const onPluginsAvailableSynced = (e) => {
+      if (isRestrictedTunnel || e?.detail?.ok === false) return;
+      if (plStaleFallbackTimerRef.current) {
+        clearTimeout(plStaleFallbackTimerRef.current);
+        plStaleFallbackTimerRef.current = null;
+      }
+      invalidateSwr('market:plugins:', { prefix: true });
+      setPlSilentTick((v) => v + 1);
+    };
     window.addEventListener('cgui:plugins-changed', onPluginsChanged);
+    window.addEventListener('cgui:plugins-available-synced', onPluginsAvailableSynced);
     return () => {
       window.removeEventListener('cgui:plugins-changed', onPluginsChanged);
+      window.removeEventListener('cgui:plugins-available-synced', onPluginsAvailableSynced);
       plPendingRefreshRef.current = false;
       if (plChangedTimerRef.current) { clearTimeout(plChangedTimerRef.current); plChangedTimerRef.current = null; }
     };
-  }, [tab]);
+  }, [tab, isRestrictedTunnel]);
 
   const installPlugin = async (row) => {
     setInstalling(row.name); setPlErr('');
@@ -117,6 +201,7 @@ export function MarketPanel() {
       const d = await r.json();
       if (!r.ok) throw new Error(pluginInstallErrorMessage(d.error));
       setJustInstalled((p) => new Set(p).add(row.name));
+      invalidateSwr('market:plugins:', { prefix: true });
       setInstalling(''); // 先停 spinner 再弹窗
       const reloadLine = d.reload ? `\n${formatPluginReloadNotice(d.reload)}` : '(新会话生效)';
       await confirmDialog(`插件「${row.name}」已安装${reloadLine}`, { confirmText: '知道了' });
@@ -125,36 +210,74 @@ export function MarketPanel() {
   };
 
   // ── MCP 页:GET /api/mcp/registry-search(空词 = 浏览首页;cursor 浅翻)──────────
-  const [mcpItems, setMcpItems] = useState([]);
-  const [mcpCursor, setMcpCursor] = useState('');
+  const initialMcp = peekSwr('market:mcp:\u0000')?.data || null;
+  const [mcpItems, setMcpItems] = useState(() => (Array.isArray(initialMcp?.items) ? initialMcp.items : []));
+  const [mcpCursor, setMcpCursor] = useState(() => String(initialMcp?.nextCursor || ''));
   const [mcpLoading, setMcpLoading] = useState(false);
   const [mcpErr, setMcpErr] = useState('');
   const [kind, setKind] = useState(ALL_KINDS);
   const [seed, setSeed] = useState(null);          // 选中要预填进 McpForm 的注册表条目
   const mcpReq = useRef(0);                        // 竞态:只认最后一次发起的请求
-  const loadMcp = async (cursor = '') => {
+  const mcpAbortRef = useRef(null);
+  const loadMcp = async (cursor = '', { force = false } = {}) => {
+    if (isRestrictedTunnel) return;
+    mcpAbortRef.current?.abort();
+    const ac = new AbortController();
+    mcpAbortRef.current = ac;
     const my = ++mcpReq.current;
-    setMcpLoading(true); setMcpErr('');
+    const term = q.trim();
+    const swrKey = `market:mcp:${term.toLowerCase()}\u0000${cursor}`;
+    const cached = !force ? peekSwr(swrKey) : null;
+    if (!cursor && cached?.data) {
+      setMcpItems(cached.data.items || []);
+      setMcpCursor(String(cached.data.nextCursor || ''));
+    }
+    if (!cached?.data || force || cursor) setMcpLoading(true);
+    setMcpErr('');
     try {
-      const term = q.trim();
-      const r = await fetch(`/api/mcp/registry-search?q=${encodeURIComponent(term)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
-      const d = await r.json();
-      if (my !== mcpReq.current) return;
-      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      const d = await fetchSwr(
+        swrKey,
+        async ({ signal }) => {
+          const url = `/api/mcp/registry-search?q=${encodeURIComponent(term)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}${force ? '&fresh=1' : ''}`;
+          const r = await fetch(url, { signal });
+          const body = await r.json();
+          if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
+          return body;
+        },
+        {
+          ttlMs: MCP_REGISTRY_SWR_TTL_MS,
+          force,
+          signal: ac.signal,
+          onBackgroundUpdate: (next) => {
+            if (!cursor && my === mcpReq.current && !ac.signal.aborted) {
+              setMcpItems(next.items || []);
+              setMcpCursor(String(next.nextCursor || ''));
+            }
+          },
+        },
+      );
+      if (my !== mcpReq.current || ac.signal.aborted) return;
       // 翻页 = 追加;首页 = 替换。翻页失败时保留已加载条目(见下方 catch),不把列表清空。
       setMcpItems((prev) => (cursor ? appendPage(prev, d.items || []) : (d.items || [])));
       setMcpCursor(String(d.nextCursor || ''));
     } catch (e) {
+      if (e?.name === 'AbortError' || ac.signal.aborted) return;
       if (my === mcpReq.current) { setMcpErr(e.message); if (!cursor) { setMcpItems([]); setMcpCursor(''); } }
     }
     if (my === mcpReq.current) setMcpLoading(false);
   };
   useEffect(() => {
-    if (tab !== 'mcp') return;
-    const t = setTimeout(() => { loadMcp(''); }, 400); // 关键词去抖;空词即浏览首页
-    return () => clearTimeout(t);
+    if (tab !== 'mcp' || isRestrictedTunnel) return undefined;
+    const term = q.trim();
+    // r353: 空词浏览去抖归 0（立即请求或瞬显缓存）；非空关键词保留 400ms 去抖
+    if (!term) {
+      void loadMcp('');
+      return () => { mcpAbortRef.current?.abort(); };
+    }
+    const t = setTimeout(() => { void loadMcp(''); }, 400);
+    return () => { clearTimeout(t); mcpAbortRef.current?.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, q]);
+  }, [tab, q, isRestrictedTunnel]);
   const kindCounts = useMemo(() => countByKind(mcpItems), [mcpItems]);
   const mcpView = useMemo(() => filterByKind(mcpItems, kind), [mcpItems, kind]);
 
@@ -167,15 +290,15 @@ export function MarketPanel() {
       <div className="shrink-0 px-4 pt-4 pb-2 space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body">扩展市场</h2>
-          {tab === 'plugins' && (
+          {tab === 'plugins' && !isRestrictedTunnel && (
             <button onClick={() => setPlFresh((v) => v + 1)} disabled={plLoading}
               title="刷新插件目录(重跑 claude plugin list --available,绕过服务端缓存)"
               className="flex items-center gap-1 px-2 py-1 rounded-md text-[0.75rem] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors disabled:opacity-50">
               <RefreshCw size={12} className={plLoading ? 'animate-spin' : ''} />刷新
             </button>
           )}
-          {tab === 'mcp' && (
-            <button onClick={() => loadMcp('')} disabled={mcpLoading}
+          {tab === 'mcp' && !isRestrictedTunnel && (
+            <button onClick={() => loadMcp('', { force: true })} disabled={mcpLoading}
               title="重新拉取注册表当前页"
               className="flex items-center gap-1 px-2 py-1 rounded-md text-[0.75rem] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors disabled:opacity-50">
               <RefreshCw size={12} className={mcpLoading ? 'animate-spin' : ''} />刷新

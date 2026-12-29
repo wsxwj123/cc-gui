@@ -1,11 +1,14 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Activity, AlertCircle, AlertTriangle, CheckCircle2, ChevronDown, ChevronRight,
   Copy, RefreshCw, ShieldAlert, Terminal, Check,
 } from './Icon.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { useStore } from '../stores/sessionStore.js';
+import { fetchSwr, peekSwr } from '../utils/swrCache.js';
 import RequestTraceSection from './RequestTraceSection.jsx';
+
+const DIAG_LOCAL_SWR_TTL_MS = 15_000;
 
 const SOURCE_LABELS = {
   process_env: '进程环境变量',
@@ -68,11 +71,12 @@ export default function DiagnosticsSection() {
   const selectedProjectPath = useStore((s) => s.selectedProject?.path) || '';
   const [includeWorkspace, setIncludeWorkspace] = useState(false);
 
-  // 本地只读诊断（默认自动加载，零外网、不起 CLI）
+  // 本地只读诊断（默认自动加载，零外网、不起 CLI；r353 接 swrCache 二次切页瞬显）
   const [localLoading, setLocalLoading] = useState(false);
   const [localError, setLocalError] = useState(null);
-  const [localData, setLocalData] = useState(null);
+  const [localData, setLocalData] = useState(() => peekSwr('diagnostics:local:')?.data || null);
   const [copiedKey, setCopiedKey] = useState(null);
+  const localAbortRef = useRef(null);
 
   // 按需 claude doctor 诊断（绝不自动运行，仅由用户显式点击触发）
   const [doctorRunning, setDoctorRunning] = useState(false);
@@ -89,27 +93,52 @@ export default function DiagnosticsSection() {
     } catch {}
   };
 
-  const loadLocalDiagnostics = useCallback(async (withWs) => {
-    setLocalLoading(true);
+  const loadLocalDiagnostics = useCallback(async (withWs, force = false) => {
+    localAbortRef.current?.abort();
+    const ac = new AbortController();
+    localAbortRef.current = ac;
+    const useCwd = withWs && selectedProjectPath ? selectedProjectPath : '';
+    const swrKey = `diagnostics:local:${useCwd}`;
+    const cached = !force ? peekSwr(swrKey) : null;
+    if (cached?.data) {
+      setLocalData(cached.data);
+    }
+    if (!cached?.data || force) setLocalLoading(true);
     setLocalError(null);
     try {
-      const useCwd = withWs && selectedProjectPath ? selectedProjectPath : '';
-      const url = useCwd
-        ? `/api/diagnostics/local?cwd=${encodeURIComponent(useCwd)}`
-        : '/api/diagnostics/local';
-      const r = await fetch(url, { cache: 'no-store' });
-      const d = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(d.error || `加载本地诊断失败 (HTTP ${r.status})`);
-      setLocalData(d);
+      const d = await fetchSwr(
+        swrKey,
+        async ({ signal }) => {
+          const qs = [];
+          if (useCwd) qs.push(`cwd=${encodeURIComponent(useCwd)}`);
+          if (force) qs.push('refresh=1');
+          const url = qs.length ? `/api/diagnostics/local?${qs.join('&')}` : '/api/diagnostics/local';
+          const r = await fetch(url, { cache: 'no-store', signal });
+          const body = await r.json().catch(() => ({}));
+          if (!r.ok) throw new Error(body.error || `加载本地诊断失败 (HTTP ${r.status})`);
+          return body;
+        },
+        {
+          ttlMs: DIAG_LOCAL_SWR_TTL_MS,
+          force,
+          signal: ac.signal,
+          onBackgroundUpdate: (next) => {
+            if (!ac.signal.aborted) setLocalData(next);
+          },
+        },
+      );
+      if (!ac.signal.aborted) setLocalData(d);
     } catch (err) {
+      if (err?.name === 'AbortError' || ac.signal.aborted) return;
       setLocalError(err?.message || '本地诊断加载失败');
     } finally {
-      setLocalLoading(false);
+      if (localAbortRef.current === ac) setLocalLoading(false);
     }
   }, [selectedProjectPath]);
 
   useEffect(() => {
-    loadLocalDiagnostics(includeWorkspace);
+    void loadLocalDiagnostics(includeWorkspace, false);
+    return () => { localAbortRef.current?.abort(); };
   }, [includeWorkspace, loadLocalDiagnostics]);
 
   const runDoctor = async () => {
@@ -169,7 +198,7 @@ export default function DiagnosticsSection() {
           )}
           <button
             type="button"
-            onClick={() => loadLocalDiagnostics(includeWorkspace)}
+            onClick={() => loadLocalDiagnostics(includeWorkspace, true)}
             disabled={localLoading}
             className="flex items-center gap-1 px-2 py-1 rounded border border-canvas-deep text-[0.75rem] text-ink-muted hover:text-ink hover:bg-canvas-warm disabled:opacity-50 font-body"
           >

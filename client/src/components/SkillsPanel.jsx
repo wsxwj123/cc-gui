@@ -12,6 +12,7 @@ import { SkillSecurityAuditModal } from './SkillSecurityAuditModal.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
+import { fetchSwr, invalidateSwr, peekSwr } from '../utils/swrCache.js';
 import {
   CN_CURATED_SOURCE, ALL_SOURCES, ALL_CATEGORIES,
   marketKey, filterMarket, sortMarket, countBySource, countInstalled,
@@ -19,6 +20,9 @@ import {
 } from '../utils/skillMarket.js';
 
 const ROW_CV = { contentVisibility: 'auto', containIntrinsicSize: 'auto 64px' };
+const OVERSEAS_SKILLS_CONCURRENCY = 3;
+const SKILLS_SWR_TTL_MS = 120_000;
+const SKILLS_LOCAL_SWR_TTL_MS = 30_000;
 const MAX_ZIP_UPLOAD_BYTES = 15 * 1024 * 1024;
 const MAX_MD_UPLOAD_BYTES = 512 * 1024;
 const SKILL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -136,8 +140,11 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
   const customRepoComposingRef = useRef(false);
 
   // 海外源与自定义仓库
-  const [sources, setSources] = useState([]);
-  const sourcesRef = useRef([]);
+  const initialSources = peekSwr('skills:sources')?.data || [];
+  const [sources, setSources] = useState(initialSources);
+  const sourcesRef = useRef(initialSources);
+  const officialAbortRef = useRef(null);
+  const officialSeqRef = useRef(0);
   const [savedRepos, setSavedRepos] = useState([]);
   const [source, setSource] = useState(CN_CURATED_SOURCE);
   const [official, setOfficial] = useState([]);
@@ -171,33 +178,68 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
 
   const isCnCurated = !activeRepo && source === CN_CURATED_SOURCE;
 
-  const loadLocal = useCallback(async () => {
-    setLoadingLocal(true);
+  const loadLocal = useCallback(async (force = false) => {
+    const cached = !force ? peekSwr('skills:local') : null;
+    if (cached?.data) {
+      setLocal(cached.data.skills || []);
+      setAgentsSkills(cached.data.agentsSkills || []);
+      setProjectSkills(cached.data.projectSkills || []);
+      setSourcesMap(cached.data.sourcesMap || {});
+      setSourcesReadError(!!cached.data.sourcesReadError);
+    } else {
+      setLoadingLocal(true);
+    }
     try {
-      const d = await (await fetch('/api/skills')).json();
-      setLocal(d.skills || []);
-      setAgentsSkills(d.agentsSkills || []);
-      setProjectSkills(d.projectSkills || []);
-    } catch { /* 忽略 */ }
-    try {
-      const s = await (await fetch('/api/skills/sources-map')).json();
-      setSourcesMap(s.sources || {});
-      setSourcesReadError(!!s.readError);
+      const merged = await fetchSwr(
+        'skills:local',
+        async ({ signal }) => {
+          const [d, s] = await Promise.all([
+            fetch('/api/skills', { signal }).then((r) => r.json()).catch(() => ({})),
+            fetch('/api/skills/sources-map', { signal }).then((r) => r.json()).catch(() => ({})),
+          ]);
+          return {
+            skills: d.skills || [],
+            agentsSkills: d.agentsSkills || [],
+            projectSkills: d.projectSkills || [],
+            sourcesMap: s.sources || {},
+            sourcesReadError: !!s.readError,
+          };
+        },
+        { ttlMs: SKILLS_LOCAL_SWR_TTL_MS, force },
+      );
+      setLocal(merged.skills);
+      setAgentsSkills(merged.agentsSkills);
+      setProjectSkills(merged.projectSkills);
+      setSourcesMap(merged.sourcesMap);
+      setSourcesReadError(merged.sourcesReadError);
     } catch { /* 忽略 */ }
     setLoadingLocal(false);
   }, []);
 
   const loadCurated = useCallback(async (refresh = false) => {
-    setLoadingCurated(true);
+    const cached = !refresh ? peekSwr('skills:curated') : null;
+    if (cached?.data) {
+      setCuratedCategories(cached.data.categories || []);
+      setCuratedSkills(cached.data.skills || []);
+    } else {
+      setLoadingCurated(true);
+    }
     setCuratedErr('');
     try {
-      const r = await fetch(`/api/skills/cn-curated${refresh ? '?refresh=1' : ''}`);
-      const d = await r.json();
-      if (!r.ok || !d.ok) throw new Error(d.error || '加载国内精选失败');
+      const d = await fetchSwr(
+        'skills:curated',
+        async ({ signal }) => {
+          const r = await fetch(`/api/skills/cn-curated${refresh ? '?refresh=1' : ''}`, { signal });
+          const body = await r.json();
+          if (!r.ok || !body.ok) throw new Error(body.error || '加载国内精选失败');
+          return body;
+        },
+        { ttlMs: SKILLS_SWR_TTL_MS, force: refresh },
+      );
       setCuratedCategories(d.categories || []);
       setCuratedSkills(d.skills || []);
     } catch (e) {
-      setCuratedErr(e.message || '加载国内精选失败');
+      if (e?.name !== 'AbortError') setCuratedErr(e.message || '加载国内精选失败');
     }
     setLoadingCurated(false);
   }, []);
@@ -211,12 +253,16 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
 
   const tagSource = (list, src) => (list || []).map((s) => ({ ...s, source: src }));
 
-  const loadOfficial = useCallback(async (srcId, repo, branch, host) => {
+  const loadOfficial = useCallback(async (srcId, repo, branch, host, { force = false } = {}) => {
     if (!repo && srcId === CN_CURATED_SOURCE) {
-      await loadCurated(false);
+      await loadCurated(force);
       return;
     }
-    setLoadingOff(true);
+    officialAbortRef.current?.abort();
+    const ac = new AbortController();
+    officialAbortRef.current = ac;
+    const seq = ++officialSeqRef.current;
+
     setOffErr('');
     try {
       if (!repo && srcId === ALL_SOURCES) {
@@ -228,38 +274,141 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
           setLoadingOff(false);
           return;
         }
-        const results = await Promise.all(ids.map(async (id) => {
-          try {
-            const d = await (await fetch(`/api/skills/official?source=${encodeURIComponent(id)}`)).json();
-            return { id, skills: tagSource(d.skills, id), error: d.error || '' };
-          } catch (e) { return { id, skills: [], error: e.message }; }
+        // 先用已命中的 SWR 缓存即时预填（二次切回 < 100ms 瞬显）
+        const bySource = new Map();
+        const errorsBySource = new Map();
+        const countsDraft = {};
+        let anyCached = false;
+        if (!force) {
+          for (const id of ids) {
+            const hit = peekSwr(`skills:official:${id}`);
+            if (hit?.data && Array.isArray(hit.data.skills)) {
+              const tagged = tagSource(hit.data.skills, id);
+              bySource.set(id, tagged);
+              countsDraft[id] = tagged.length;
+              anyCached = true;
+            }
+          }
+        }
+        const flushMerged = () => {
+          if (seq !== officialSeqRef.current || ac.signal.aborted) return;
+          const merged = ids.flatMap((id) => bySource.get(id) || []);
+          setOfficial(merged);
+          setSrcCounts((prev) => ({ ...prev, ...countsDraft }));
+          setOfficialMeta({ count: merged.length, repo: '', branch: '', truncatedDesc: merged.some((s) => !s.description) });
+          const bad = ids.filter((id) => errorsBySource.get(id)).map((id) => `${id}(${errorsBySource.get(id)})`);
+          setOffErr(bad.length ? `${bad.length} 个源加载失败:${bad.join(';')}` : '');
+        };
+        if (anyCached) {
+          flushMerged();
+        } else {
+          setOfficial([]);
+        }
+        setLoadingOff(true);
+
+        // r353: 海外全部源前端严格限并发 CONCURRENCY = 3，逐源完成立即增量流式呈现
+        let cursor = 0;
+        const workerCount = Math.min(OVERSEAS_SKILLS_CONCURRENCY, ids.length);
+        await Promise.all(Array.from({ length: workerCount }, async () => {
+          while (cursor < ids.length) {
+            if (ac.signal.aborted || seq !== officialSeqRef.current) return;
+            const idx = cursor;
+            cursor += 1;
+            const id = ids[idx];
+            const swrKey = `skills:official:${id}`;
+            try {
+              const d = await fetchSwr(
+                swrKey,
+                async ({ signal }) => {
+                  const res = await fetch(`/api/skills/official?source=${encodeURIComponent(id)}${force ? '&fresh=1' : ''}`, { signal });
+                  return res.json();
+                },
+                {
+                  ttlMs: SKILLS_SWR_TTL_MS,
+                  force,
+                  signal: ac.signal,
+                  onBackgroundUpdate: (next) => {
+                    if (seq !== officialSeqRef.current || ac.signal.aborted) return;
+                    const tagged = tagSource(next?.skills, id);
+                    bySource.set(id, tagged);
+                    countsDraft[id] = tagged.length;
+                    if (next?.error) errorsBySource.set(id, next.error);
+                    else errorsBySource.delete(id);
+                    flushMerged();
+                  },
+                },
+              );
+              if (ac.signal.aborted || seq !== officialSeqRef.current) return;
+              const tagged = tagSource(d?.skills, id);
+              bySource.set(id, tagged);
+              countsDraft[id] = tagged.length;
+              if (d?.error) errorsBySource.set(id, d.error);
+              else errorsBySource.delete(id);
+              flushMerged();
+            } catch (e) {
+              if (e?.name === 'AbortError' || ac.signal.aborted) return;
+              bySource.set(id, []);
+              countsDraft[id] = 0;
+              errorsBySource.set(id, e.message || '加载失败');
+              flushMerged();
+            }
+          }
         }));
-        const merged = results.flatMap((r) => r.skills);
-        setOfficial(merged);
-        setSrcCounts(Object.fromEntries(results.map((r) => [r.id, r.skills.length])));
-        setOfficialMeta({ count: merged.length, repo: '', branch: '', truncatedDesc: merged.some((s) => !s.description) });
-        const bad = results.filter((r) => r.error);
-        setOffErr(bad.length ? `${bad.length} 个源加载失败:${bad.map((r) => `${r.id}(${r.error})`).join(';')}` : '');
-        setLoadingOff(false);
+        if (seq === officialSeqRef.current && !ac.signal.aborted) {
+          setLoadingOff(false);
+        }
         return;
       }
-      const url = repo
-        ? `/api/skills/official?repo=${encodeURIComponent(repo)}${branch ? `&branch=${encodeURIComponent(branch)}` : ''}${host && host !== 'github' ? `&host=${host}` : ''}`
-        : `/api/skills/official?source=${encodeURIComponent(srcId)}`;
-      const d = await (await fetch(url)).json();
+
+      const swrKey = repo
+        ? `skills:official:repo:${host || 'github'}:${repo}@${branch || ''}`
+        : `skills:official:${srcId}`;
       const tag = repo || srcId;
+      const cached = !force ? peekSwr(swrKey) : null;
+      if (cached?.data) {
+        const d = cached.data;
+        setOfficial(tagSource(d.skills, tag));
+        if (!repo) setSrcCounts((p) => ({ ...p, [srcId]: (d.skills || []).length }));
+        setOfficialMeta({ count: d.count, repo: d.repo, branch: d.branch, truncatedDesc: d.truncatedDesc });
+        if (d.error) setOffErr(d.error);
+      }
+      if (!cached?.data || force) setLoadingOff(true);
+
+      const url = repo
+        ? `/api/skills/official?repo=${encodeURIComponent(repo)}${branch ? `&branch=${encodeURIComponent(branch)}` : ''}${host && host !== 'github' ? `&host=${host}` : ''}${force ? '&fresh=1' : ''}`
+        : `/api/skills/official?source=${encodeURIComponent(srcId)}${force ? '&fresh=1' : ''}`;
+      const d = await fetchSwr(
+        swrKey,
+        async ({ signal }) => (await fetch(url, { signal })).json(),
+        {
+          ttlMs: SKILLS_SWR_TTL_MS,
+          force,
+          signal: ac.signal,
+          onBackgroundUpdate: (next) => {
+            if (seq !== officialSeqRef.current || ac.signal.aborted) return;
+            setOfficial(tagSource(next.skills, tag));
+            if (!repo) setSrcCounts((p) => ({ ...p, [srcId]: (next.skills || []).length }));
+            setOfficialMeta({ count: next.count, repo: next.repo, branch: next.branch, truncatedDesc: next.truncatedDesc });
+            if (next.error) setOffErr(next.error);
+          },
+        },
+      );
+      if (seq !== officialSeqRef.current || ac.signal.aborted) return;
       setOfficial(tagSource(d.skills, tag));
       if (!repo) setSrcCounts((p) => ({ ...p, [srcId]: (d.skills || []).length }));
       setOfficialMeta({ count: d.count, repo: d.repo, branch: d.branch, truncatedDesc: d.truncatedDesc });
       if (d.error) setOffErr(d.error);
-    } catch (e) { setOffErr(e.message); }
-    setLoadingOff(false);
+    } catch (e) {
+      if (e?.name !== 'AbortError' && seq === officialSeqRef.current) setOffErr(e.message);
+    }
+    if (seq === officialSeqRef.current && !ac.signal.aborted) setLoadingOff(false);
   }, [loadCurated]);
 
   const refreshAfterInstall = useCallback(async () => {
-    const tasks = [loadLocal(), loadCurated(false)];
-    if (activeRepo) tasks.push(loadOfficial(null, activeRepo, activeBranch, activeHost));
-    else if (source !== CN_CURATED_SOURCE) tasks.push(loadOfficial(source));
+    invalidateSwr('skills:', { prefix: true });
+    const tasks = [loadLocal(true), loadCurated(true)];
+    if (activeRepo) tasks.push(loadOfficial(null, activeRepo, activeBranch, activeHost, { force: true }));
+    else if (source !== CN_CURATED_SOURCE) tasks.push(loadOfficial(source, null, '', 'github', { force: true }));
     await Promise.all(tasks);
   }, [activeRepo, activeBranch, activeHost, source, loadLocal, loadCurated, loadOfficial]);
 
@@ -647,12 +796,13 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || '操作失败');
       setNotice({ archive: `已归档「${id}」—— 已停用,可在「已归档」区恢复`, delete: `已删除「${id}」`, restore: `已恢复「${id}」` }[action]);
-      await Promise.all([loadLocal(), loadArchived(), loadCurated(false)]);
+      invalidateSwr('skills:', { prefix: true });
+      await Promise.all([loadLocal(true), ...(marketOnly ? [] : [loadArchived()]), loadCurated(true)]);
       done = true;
     } catch (e) { setNotice(`错误: ${e.message}`); }
     setManageBusy(null);
     return done;
-  }, [loadLocal, loadArchived, loadCurated]);
+  }, [loadLocal, loadArchived, loadCurated, marketOnly]);
 
   const delOne = (id) => fetch('/api/skills/delete', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }),
@@ -662,7 +812,10 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
     const res = await ms.runDelete(delOne, { noun: '个技能', nameOf: (id) => local.find((s) => s.id === id)?.name || id });
     if (res) {
       setNotice(res.failed.length ? `已删 ${res.ok}/${res.total} 个,${res.failed.length} 个失败` : `已删除 ${res.ok} 个技能`);
-      loadLocal(); loadArchived(); loadCurated(false);
+      invalidateSwr('skills:', { prefix: true });
+      loadLocal(true);
+      if (!marketOnly) loadArchived();
+      loadCurated(true);
     }
   };
 
@@ -670,10 +823,11 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
     const res = await ms.runDelete(delOne, { noun: '个已装技能', nameOf: (id) => official.find((s) => s.id === id)?.name || id });
     if (res) {
       setNotice(res.failed.length ? `已删 ${res.ok}/${res.total} 个,${res.failed.length} 个失败` : `已删除 ${res.ok} 个技能`);
+      invalidateSwr('skills:', { prefix: true });
       await Promise.all([
-        activeRepo ? loadOfficial(null, activeRepo, activeBranch, activeHost) : loadOfficial(source),
-        loadLocal(),
-        loadArchived(),
+        activeRepo ? loadOfficial(null, activeRepo, activeBranch, activeHost, { force: true }) : loadOfficial(source, null, '', 'github', { force: true }),
+        loadLocal(true),
+        ...(marketOnly ? [] : [loadArchived()]),
       ]);
     }
   };
@@ -751,15 +905,31 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
     loadOfficial(null, repo, branch, host).then(() => loadSavedRepos());
   }, [customRepo, loadOfficial, loadSavedRepos]);
 
-  useEffect(() => { loadLocal(); loadArchived(); loadCurated(false); }, [loadLocal, loadArchived, loadCurated]);
+  // r353: marketOnly（扩展市场技能页）跳过 loadArchived()，减少无用请求
+  useEffect(() => {
+    loadLocal();
+    if (!marketOnly) loadArchived();
+    loadCurated(false);
+  }, [loadLocal, loadArchived, loadCurated, marketOnly]);
+  useEffect(() => () => { officialAbortRef.current?.abort(); }, []);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { ms.exit(); }, [tab, source, activeRepo, activeBranch, activeHost]);
   useEffect(() => {
-    fetch('/api/skills/sources').then((r) => r.json()).then((d) => {
-      sourcesRef.current = d.sources || [];
-      setSources(d.sources || []);
+    const ac = new AbortController();
+    fetchSwr(
+      'skills:sources',
+      async ({ signal }) => {
+        const d = await (await fetch('/api/skills/sources', { signal })).json();
+        return d.sources || [];
+      },
+      { ttlMs: 5 * 60_000, signal: ac.signal },
+    ).then((list) => {
+      if (ac.signal.aborted) return;
+      sourcesRef.current = list;
+      setSources(list);
     }).catch(() => {});
     loadSavedRepos();
+    return () => { ac.abort(); };
   }, [loadSavedRepos]);
   useEffect(() => {
     if (tab === 'import' && !activeRepo) {
@@ -826,10 +996,10 @@ export function SkillsPanel({ marketOnly = false, marketQuery }) {
         type="button"
         onClick={
           tab === 'local'
-            ? loadLocal
+            ? () => loadLocal(true)
             : tab === 'archived'
               ? loadArchived
-              : () => (isCnCurated ? loadCurated(true) : (activeRepo ? loadOfficial(null, activeRepo, activeBranch, activeHost) : loadOfficial(source)))
+              : () => (isCnCurated ? loadCurated(true) : (activeRepo ? loadOfficial(null, activeRepo, activeBranch, activeHost, { force: true }) : loadOfficial(source, null, '', 'github', { force: true })))
         }
         disabled={loadingLocal || loadingOff || loadingCurated}
         className="p-1.5 text-ink-faint hover:text-ink rounded disabled:opacity-40"

@@ -1,21 +1,79 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useCallback, useEffect, useState, useRef } from 'react';
 import { Activity, Cpu, MapPin, RefreshCw, Zap, Square, Loader2 } from './Icon.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
+import { fetchSwr, invalidateSwr, peekSwr } from '../utils/swrCache.js';
+import { useStore } from '../stores/sessionStore.js';
+
+const PROCESSES_SWR_KEY = 'processes:list';
+const PROCESSES_SWR_TTL_MS = 3_000;
 
 // embedded:同一组件内嵌进设置页(R44 入口搬家)时用 —— 去掉自己的 px-4/py-4 与
 // 滚动容器(padding 会被宿主设置页的行内距双写;h-full 在自动高度父级下本就不起作用),
 // 布局由宿主承担。面板坞里照旧不传 → 默认 false,行为一字不变。
 export function ProcessPanel({ embedded = false }) {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isRestricted = !remoteAuth?.resolved
+    || (remoteAuth.isLocal !== true && remoteAuth.accessProfile !== 'lan-parity');
+  const initialCached = !isRestricted ? (peekSwr(PROCESSES_SWR_KEY)?.data || null) : null;
+  const [data, setData] = useState(initialCached);
+  const [loading, setLoading] = useState(!isRestricted && !initialCached);
   const [killing, setKilling] = useState(null);
   const mountedRef = useRef(true);
+  const abortRef = useRef(null);
   // StrictMode 双挂载:useRef(true) 初值只在首挂载赋值,第二次挂载沿用已被 cleanup
   // 置 false 的同一 ref → 永久 false。effect 体内先置 true 再 return cleanup。
-  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  const fetchProcesses = useCallback(async ({ silent = false, force = false } = {}) => {
+    if (isRestricted) {
+      if (mountedRef.current) setLoading(false);
+      return;
+    }
+    abortRef.current?.abort();
+    const ac = new AbortController();
+    abortRef.current = ac;
+    const cached = !force ? peekSwr(PROCESSES_SWR_KEY)?.data : null;
+    if (cached && !silent) {
+      setData(cached);
+      setLoading(false);
+    } else if (!silent) {
+      setLoading(true);
+    }
+    try {
+      const json = await fetchSwr(
+        PROCESSES_SWR_KEY,
+        async ({ signal }) => {
+          const url = force ? '/api/processes?refresh=1' : '/api/processes';
+          const res = await fetch(url, { signal });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json();
+        },
+        {
+          ttlMs: PROCESSES_SWR_TTL_MS,
+          force,
+          signal: ac.signal,
+          onBackgroundUpdate: (nextData) => {
+            if (mountedRef.current && !ac.signal.aborted) setData(nextData);
+          },
+        },
+      );
+      if (mountedRef.current && !ac.signal.aborted) setData(json);
+    } catch (err) {
+      if (err?.name !== 'AbortError' && !ac.signal.aborted) {
+        console.error('Failed to fetch processes:', err);
+      }
+    }
+    if (mountedRef.current && abortRef.current === ac) setLoading(false);
+  }, [isRestricted]);
 
   const killProcess = async (pid) => {
-    if (!pid || !(await confirmDialog(`确定停止 PID ${pid}？claude CLI 会立即终止。`, { danger: true }))) return;
+    if (isRestricted || !pid || !(await confirmDialog(`确定停止 PID ${pid}？claude CLI 会立即终止。`, { danger: true }))) return;
     setKilling(pid);
     try {
       const r = await fetch(`/api/processes/${pid}/kill`, { method: 'POST' });
@@ -23,32 +81,24 @@ export function ProcessPanel({ embedded = false }) {
         const e = await r.json().catch(() => ({}));
         confirmDialog('停止失败：' + (e.error || r.status));
       }
+      invalidateSwr(PROCESSES_SWR_KEY);
       await new Promise((r) => setTimeout(r, 500));
       if (!mountedRef.current) return; // 卸载守卫:500ms 等待期间面板可能已关闭
-      await fetchProcesses();
+      await fetchProcesses({ silent: false, force: true });
     } catch (err) {
       confirmDialog('停止失败：' + err.message);
     }
     if (mountedRef.current) setKilling(null);
   };
 
-  const fetchProcesses = async () => {
-    setLoading(true);
-    try {
-      const res = await fetch('/api/processes');
-      const json = await res.json();
-      setData(json);
-    } catch (err) {
-      console.error('Failed to fetch processes:', err);
-    }
-    setLoading(false);
-  };
-
   useEffect(() => {
-    fetchProcesses();
-    const interval = setInterval(fetchProcesses, 10000); // refresh every 10s
+    if (isRestricted) return undefined;
+    void fetchProcesses({ silent: Boolean(peekSwr(PROCESSES_SWR_KEY)?.data), force: false });
+    const interval = setInterval(() => {
+      void fetchProcesses({ silent: true, force: true });
+    }, 10000); // refresh every 10s
     return () => clearInterval(interval);
-  }, []);
+  }, [fetchProcesses, isRestricted]);
 
   if (loading && !data) {
     return (
@@ -167,7 +217,10 @@ export function ProcessPanel({ embedded = false }) {
 
       {/* Refresh */}
       <button
-        onClick={fetchProcesses}
+        onClick={() => {
+          invalidateSwr(PROCESSES_SWR_KEY);
+          void fetchProcesses({ silent: false, force: true });
+        }}
         className="w-full flex items-center justify-center gap-1.5 py-2 text-xs text-ink-faint hover:text-ink-muted font-body transition-colors"
       >
         <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />

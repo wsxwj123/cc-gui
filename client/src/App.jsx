@@ -706,6 +706,17 @@ function ThemeAppearanceBody({ inModal = false, isLocal = true, isRestricted = f
   // r13-p2-19:版块改 Windows 属性页式选项卡,默认「字体」;选择记本设备。
   const [tab, setTabState] = useState(() => readThemeTab());
   const setTab = (id) => { setTabState(id); writeThemeTab(id); };
+  useEffect(() => {
+    const onSubTab = (e) => {
+      const next = e?.detail;
+      if (typeof next === 'string' && THEME_TABS.some((t) => t.id === next)) {
+        setTabState(next);
+        writeThemeTab(next);
+      }
+    };
+    window.addEventListener('cgui:appearance-subtab', onSubTab);
+    return () => window.removeEventListener('cgui:appearance-subtab', onSubTab);
+  }, []);
   const allowLocalWrite = isLocal && !isRestricted;
   return (
     <div className={inModal ? 'space-y-4 max-w-[540px]' : 'space-y-3'}>
@@ -1023,9 +1034,9 @@ function HomeMotionToggle() {
   );
 }
 
-// 首页可选实时天气设置控件：默认纯离线（0 外联），开启并填写城市经 Enter/确认/失焦提交持久化，绝不 onChange 逐键请求。
+// r353: 首页实时天气设置控件：默认开启并按本机网络粗定位自动同步，支持手填城市覆盖（Enter/确认/失焦提交，绝不逐键请求）或关闭进入纯离线模式。
 function HomeWeatherControl({ isLocal = true }) {
-  const [enabled, setEnabled] = useState(false);
+  const [enabled, setEnabled] = useState(true);
   const [savedCity, setSavedCity] = useState('');
   const [cityDraft, setCityDraft] = useState('');
   const [cityMasked, setCityMasked] = useState(false);
@@ -1043,7 +1054,7 @@ function HomeWeatherControl({ isLocal = true }) {
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
           if (!active || !d) return;
-          const en = d.enabled === true;
+          const en = d.enabled !== false;
           const c = typeof d.city === 'string' ? d.city : '';
           setEnabled(en);
           setSavedCity(c);
@@ -1085,7 +1096,7 @@ function HomeWeatherControl({ isLocal = true }) {
         setError(d?.error || `保存失败 (HTTP ${r.status})`);
         return false;
       }
-      const en = d.enabled === true;
+      const en = d.enabled !== false;
       const c = typeof d.city === 'string' ? d.city : '';
       setEnabled(en);
       setSavedCity(c);
@@ -1131,9 +1142,9 @@ function HomeWeatherControl({ isLocal = true }) {
           <div className="text-[0.75rem] text-ink font-body font-medium">同步首页实时天气</div>
           <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
             {isLocal
-              ? '默认纯离线（零外部请求），开启并确认城市后按实时气象同步首页版画与古诗词'
+              ? '默认开启并按本机网络粗定位自动同步实时天气；留空自动定位、填写城市可固定位置，关闭后纯离线（零外联）'
               : (cityMasked
-                ? '公网受限模式下仅同步本机已配置城市的气象态，禁止查看或修改城市配置'
+                ? '公网受限模式下仅读取本机已有天气缓存，禁止查看或修改城市配置'
                 : '公网受限模式下禁止修改首页实时天气配置')}
           </div>
         </div>
@@ -1181,7 +1192,7 @@ function HomeWeatherControl({ isLocal = true }) {
                   commitHomeWeatherCity();
                 }
               }}
-              placeholder={isLocal ? '输入城市名（如 北京 / Hangzhou），回车确认' : '公网受限模式已隐藏城市名'}
+              placeholder={isLocal ? '留空按网络自动定位；输入城市名（如 北京 / Hangzhou）回车固定' : '公网受限模式已隐藏城市名'}
               aria-label="首页实时天气城市名"
               className="flex-1 min-w-0 h-7 px-2 rounded-control border border-canvas-deep bg-canvas text-[0.75rem] font-body text-ink placeholder-ink-ghost focus:outline-none focus:border-accent disabled:opacity-50"
             />
@@ -3685,9 +3696,12 @@ function HomeState({ tabIndex = 0 }) {
   // 这里只负责触发渲染;无皮肤时 version 恒定零开销。
   useSyncExternalStore(subscribeSkin, getSkinVersion, getSkinVersion);
   const [chosenHash, setChosenHash] = useState(null);
-  // r349 M7: 单行折线热力图展开状态 + 首页实时天气（默认纯离线 clear，仅开启且配置城市时查 /api/home-weather）
+  const remoteAuthHome = useStore((s) => s.remoteAuth);
+  const isLocalHome = remoteAuthHome?.resolved === true && remoteAuthHome?.isLocal === true;
+  // r349 M7 / r353 M1: 单行折线热力图展开状态 + 首页实时天气（首屏初始晴天零阻塞，开启时自动定位或按手填城市异步同步 /api/home-weather）
   const [usageOpen, setUsageOpen] = useState(false);
   const [homeWeather, setHomeWeather] = useState('clear');
+  const [homeWeatherPref, setHomeWeatherPref] = useState(null);
   const [sceneClock, setSceneClock] = useState(() => detectLocalSeasonAndTod());
   // r349 M7: 全场景 Δy===0.0px 零位移锚定 ref 与方案 A 透明底垫状态
   const homeShellRef = useRef(null);
@@ -3719,7 +3733,7 @@ function HomeState({ tabIndex = 0 }) {
     getStartValue: () => homeStageRef.current?.offsetWidth || 680,
   });
 
-  // 同步本机季节/时段（每分钟刷新）与可选实时天气（默认关闭时 0 次 GET /api/home-weather）
+  // r353: 同步本机季节/时段（每分钟刷新）与实时天气（开启态含留空自动定位均异步查 /api/home-weather；关闭态 0 次请求直返晴天）
   useEffect(() => {
     const id = setInterval(() => setSceneClock(detectLocalSeasonAndTod()), 60_000);
     return () => clearInterval(id);
@@ -3738,8 +3752,13 @@ function HomeState({ tabIndex = 0 }) {
           }
           pref = await pr.json().catch(() => null);
         }
-        const shouldFetchLive = Boolean(pref?.enabled && (Boolean(pref?.city) || Boolean(pref?.cityMasked)));
-        if (!shouldFetchLive) {
+        const normalizedPref = {
+          enabled: pref?.enabled !== false,
+          city: typeof pref?.city === 'string' ? pref.city.trim() : '',
+          cityMasked: Boolean(pref?.cityMasked),
+        };
+        if (active) setHomeWeatherPref(normalizedPref);
+        if (!normalizedPref.enabled) {
           if (active) setHomeWeather('clear');
           return;
         }
@@ -4430,7 +4449,7 @@ function HomeState({ tabIndex = 0 }) {
       data-cgui="home"
       data-testid="home-focus-shell"
       onScroll={handleHomeShellScroll}
-      className="cgui-home-scroll-shell flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col items-center px-6"
+      className="cgui-home-scroll-shell flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col items-center px-6 pb-10"
     >
       <div
         ref={homeStageRef}
@@ -4825,6 +4844,28 @@ function HomeState({ tabIndex = 0 }) {
           weather={homeWeather}
           hidden={hideHomeUsage}
         />
+
+        {/* r353 M1: 本机处于自动定位（开启且未填城市）时展示轻量提示；使用零布局高度定位容器，避免异步挂载/切换城市改变 stage.offsetHeight 引发首页垂直 CLS 跳动 */}
+        <div className="relative w-full h-0 overflow-visible">
+          {isLocalHome && homeWeatherPref?.enabled === true && !homeWeatherPref?.city && !homeWeatherPref?.cityMasked && (
+            <div className="absolute left-1/2 -translate-x-1/2 top-2 max-w-full flex justify-center">
+              <button
+                type="button"
+                data-testid="home-weather-hint"
+                onClick={() => {
+                  writeThemeTab('ui');
+                  window.dispatchEvent(new CustomEvent('cgui:appearance-subtab', { detail: 'ui' }));
+                  window.dispatchEvent(new CustomEvent('cgui:open-settings', { detail: { tab: 'appearance' } }));
+                }}
+                className="inline-flex items-center justify-center gap-1.5 px-2 py-0.5 rounded-md text-[length:var(--fs-meta)] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm/70 font-body transition-colors whitespace-nowrap max-w-full"
+              >
+                <Sun size={12} className="shrink-0 opacity-75" />
+                <span className="truncate">天气已按网络自动定位同步</span>
+                <span className="text-ink-muted underline underline-offset-2 shrink-0">固定城市或关闭</span>
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* 方案 A 动态等高透明底垫：矮窗滚底收起热力图/Worktree 时保持 scrollTop 不回弹，上滚归零 */}

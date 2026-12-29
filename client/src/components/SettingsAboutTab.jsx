@@ -3,13 +3,19 @@
 // - 版本矩阵 + CLI 通道切换（GET/PUT /api/claude-update-channel，与左下角更新浮层双向同步）
 // - 4 项本地配置/数据目录一键复制（公网受限态由服务端与前端双侧掩码为 ~ 相对路径）
 // - 脱敏 .json 诊断包导出（GET /api/diagnostics/bundle，非本机禁用）与使用指引入口
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check, Copy, Download, HelpCircle, RefreshCw, ShieldCheck, AlertCircle,
   ExternalLink, GitBranch, BookOpen, History, MessageSquareWarning,
 } from './Icon.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { openExternalUrl } from '../utils/openExternal.js';
+import { fetchSwr, invalidateSwr, peekSwr } from '../utils/swrCache.js';
+
+const ABOUT_SWR_KEY = 'about:info';
+const ABOUT_SWR_TTL_MS = 15_000;
+const CHANNEL_SWR_KEY = 'about:channel';
+const CHANNEL_SWR_TTL_MS = 30_000;
 
 const PROJECT_LINKS = Object.freeze([
   {
@@ -69,44 +75,89 @@ export function SettingsAboutTab({
   isRestricted = false,
   onOpenGuide = null,
 }) {
-  const [about, setAbout] = useState(null);
-  const [channelState, setChannelState] = useState({ channel: 'native', explicit: null, installMethod: 'native' });
+  const initialAbout = peekSwr(ABOUT_SWR_KEY)?.data || null;
+  const initialChannel = peekSwr(CHANNEL_SWR_KEY)?.data || null;
+  const [about, setAbout] = useState(initialAbout);
+  const [channelState, setChannelState] = useState(() => (
+    initialChannel || { channel: 'native', explicit: null, installMethod: 'native' }
+  ));
   const [channelBusy, setChannelBusy] = useState(false);
   const [channelMsg, setChannelMsg] = useState('');
   const [exporting, setExporting] = useState(false);
   const [exportErr, setExportErr] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
+  const aboutAbortRef = useRef(null);
+  const channelAbortRef = useRef(null);
 
-  const loadAbout = useCallback(async () => {
+  const loadAbout = useCallback(async (force = false) => {
+    const canForceQuery = Boolean(force && isLocal && !isRestricted);
+    aboutAbortRef.current?.abort();
+    const ac = new AbortController();
+    aboutAbortRef.current = ac;
+    if (canForceQuery) invalidateSwr(ABOUT_SWR_KEY);
     try {
-      const r = await fetch('/api/about', { cache: 'no-store' });
-      if (r.ok) {
-        const d = await r.json();
-        setAbout(d);
-      }
+      const d = await fetchSwr(
+        ABOUT_SWR_KEY,
+        async ({ signal }) => {
+          const url = canForceQuery ? '/api/about?refresh=1' : '/api/about';
+          const r = await fetch(url, { cache: 'no-store', signal });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        },
+        {
+          ttlMs: ABOUT_SWR_TTL_MS,
+          force: canForceQuery,
+          signal: ac.signal,
+          onBackgroundUpdate: (nextData) => {
+            if (!ac.signal.aborted && nextData) setAbout(nextData);
+          },
+        },
+      );
+      if (!ac.signal.aborted && d) setAbout(d);
     } catch {}
-  }, []);
+  }, [isLocal, isRestricted]);
 
-  const loadChannel = useCallback(async () => {
+  const loadChannel = useCallback(async (force = false) => {
+    channelAbortRef.current?.abort();
+    const ac = new AbortController();
+    channelAbortRef.current = ac;
+    if (force) invalidateSwr(CHANNEL_SWR_KEY);
     try {
-      const r = await fetch('/api/claude-update-channel', { cache: 'no-store' });
-      if (r.ok) {
-        const d = await r.json();
-        setChannelState({
-          channel: d.channel || 'native',
-          explicit: d.explicit ?? null,
-          installMethod: d.installMethod || 'native',
-        });
-      }
+      const normalized = await fetchSwr(
+        CHANNEL_SWR_KEY,
+        async ({ signal }) => {
+          const r = await fetch('/api/claude-update-channel', { cache: 'no-store', signal });
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const d = await r.json();
+          return {
+            channel: d.channel || 'native',
+            explicit: d.explicit ?? null,
+            installMethod: d.installMethod || 'native',
+          };
+        },
+        {
+          ttlMs: CHANNEL_SWR_TTL_MS,
+          force,
+          signal: ac.signal,
+          onBackgroundUpdate: (nextData) => {
+            if (!ac.signal.aborted && nextData) setChannelState(nextData);
+          },
+        },
+      );
+      if (!ac.signal.aborted && normalized) setChannelState(normalized);
     } catch {}
   }, []);
 
   useEffect(() => {
-    void loadAbout();
-    void loadChannel();
-    const onChannelSync = () => { void loadChannel(); };
+    void loadAbout(false);
+    void loadChannel(false);
+    const onChannelSync = () => { void loadChannel(true); };
     window.addEventListener('cgui:claude-channel-changed', onChannelSync);
-    return () => window.removeEventListener('cgui:claude-channel-changed', onChannelSync);
+    return () => {
+      aboutAbortRef.current?.abort();
+      channelAbortRef.current?.abort();
+      window.removeEventListener('cgui:claude-channel-changed', onChannelSync);
+    };
   }, [loadAbout, loadChannel]);
 
   const handleChannelChange = async (nextId) => {
@@ -122,7 +173,8 @@ export function SettingsAboutTab({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `切换失败 (HTTP ${res.status})`);
-      await loadChannel();
+      invalidateSwr(CHANNEL_SWR_KEY);
+      await loadChannel(true);
       setChannelMsg(data.channelInstallMissing ? '通道已保存（尚未检测到该通道对应的本机安装）' : 'CLI 更新通道已同步');
       try { window.dispatchEvent(new CustomEvent('cgui:claude-channel-changed', { detail: { channel: nextId } })); } catch {}
     } catch (err) {
@@ -247,7 +299,7 @@ export function SettingsAboutTab({
           <div className="text-[0.8125rem] font-medium text-ink font-body">版本矩阵与 CLI 通道</div>
           <button
             type="button"
-            onClick={() => { void loadAbout(); void loadChannel(); }}
+            onClick={() => { void loadAbout(true); void loadChannel(true); }}
             className="p-1 rounded text-ink-faint hover:text-ink cg-hover"
             title="刷新版本信息"
           >

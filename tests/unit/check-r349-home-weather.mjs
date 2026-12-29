@@ -93,16 +93,17 @@ await check('1. mapOpenMeteoToWeather: 6 类映射优先级（雪 > 雨 > 雾 > 
   assert.equal(mapOpenMeteoToWeather(1, 0), 'clear');
 });
 
-await check('2. normalizeHomeWeatherPrefs: 损坏/非法输入自愈为 { enabled: false, city: "" }', () => {
-  assert.deepEqual(normalizeHomeWeatherPrefs(null), { enabled: false, city: '' });
-  assert.deepEqual(normalizeHomeWeatherPrefs({ enabled: 'true', city: 'Beijing' }), { enabled: false, city: 'Beijing' });
+await check('2. normalizeHomeWeatherPrefs: 损坏/非法输入自愈默认开启 { enabled: true, city: "" }，显式 false 关闭', () => {
+  assert.deepEqual(normalizeHomeWeatherPrefs(null), { enabled: true, city: '' });
+  assert.deepEqual(normalizeHomeWeatherPrefs({ enabled: 'true', city: 'Beijing' }), { enabled: true, city: 'Beijing' });
+  assert.deepEqual(normalizeHomeWeatherPrefs({ enabled: false, city: 'Beijing' }), { enabled: false, city: 'Beijing' });
   assert.deepEqual(normalizeHomeWeatherPrefs({ enabled: true, city: '  Hangzhou  ' }), { enabled: true, city: 'Hangzhou' });
   assert.deepEqual(normalizeHomeWeatherPrefs({ enabled: true, city: '   \t  ' }), { enabled: true, city: '' });
   assert.deepEqual(normalizeHomeWeatherPrefs({ enabled: true, city: 'Bad\nCity' }), { enabled: true, city: '' });
   assert.deepEqual(normalizeHomeWeatherPrefs({ enabled: true, city: '城'.repeat(41) }), { enabled: true, city: '' });
 });
 
-await check('3. 离线默认与空城市 0 外联，恒返 clear 且零地理字段', async () => {
+await check('3. 关闭态与受限冷未命中 0 外联，恒返 clear 且零地理字段', async () => {
   let fetchCalls = 0;
   let pref = { enabled: false, city: 'Hangzhou' };
   const svc = createHomeWeatherService({
@@ -110,12 +111,12 @@ await check('3. 离线默认与空城市 0 外联，恒返 clear 且零地理字
     fetchImpl: async () => { fetchCalls += 1; throw new Error('should not fetch'); },
   });
   const r1 = await svc.resolveWeather();
-  assert.deepEqual(r1, { ok: true, mode: 'offline', weather: 'clear' });
+  assert.deepEqual(r1, { ok: true, mode: 'offline', source: 'offline', weather: 'clear' });
   assert.equal(fetchCalls, 0);
 
   pref = { enabled: true, city: '' };
-  const r2 = await svc.resolveWeather();
-  assert.deepEqual(r2, { ok: true, mode: 'offline', weather: 'clear' });
+  const r2 = await svc.resolveWeather({ restricted: true });
+  assert.deepEqual(r2, { ok: true, mode: 'offline', source: 'offline', weather: 'clear' });
   assert.equal(fetchCalls, 0);
 });
 
@@ -193,7 +194,7 @@ await check('5. 64 KiB 流式截断、越界经纬度、失败 60s 短冷却与�
   });
 
   const rHuge = await svc.resolveWeather();
-  assert.deepEqual(rHuge, { ok: true, mode: 'offline', weather: 'clear', fallback: true });
+  assert.deepEqual(rHuge, { ok: true, mode: 'offline', source: 'offline', weather: 'clear', fallback: true });
   assert.equal(calls, 1);
 
   // 60s 短冷却内不重打上游

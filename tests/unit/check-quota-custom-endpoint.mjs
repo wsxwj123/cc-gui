@@ -191,10 +191,31 @@ app.get('/oneapi/v1/dashboard/billing/usage', (_req, res) => { bump('oneapiUse')
 const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
 const PORT = server.address().port;
 const BASE = `http://127.0.0.1:${PORT}`;
-const UP = (p) => `${BASE}/up/${p}`;
+// r353 公网 SSRF(allowLoopback:false):假上游使用公网 IP 字面量 HTTPS 并在测试层转发到本地 mock，不放松路由对回环的拦截
+const PUB_ORIGIN = `https://1.1.1.1:${PORT}`;
+const extraRoutes = new Map(); // pubOrigin -> localOrigin（供跨 host 测试）
+const origFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const u = typeof input === 'string' ? input : input?.url;
+  if (typeof u === 'string') {
+    if (u === `${PUB_ORIGIN}/up/netfail`) {
+      return Promise.reject(new TypeError('fetch failed'));
+    }
+    if (u.startsWith(PUB_ORIGIN)) {
+      return origFetch(`${BASE}${u.slice(PUB_ORIGIN.length)}`, init);
+    }
+    for (const [pubO, locO] of extraRoutes.entries()) {
+      if (u.startsWith(pubO)) {
+        return origFetch(`${locO}${u.slice(pubO.length)}`, init);
+      }
+    }
+  }
+  return origFetch(input, init);
+};
+const UP = (p) => `${PUB_ORIGIN}/up/${p}`;
 
 const api = async (method, path, body) => {
-  const r = await fetch(`${BASE}/api${path}`, {
+  const r = await origFetch(`${BASE}/api${path}`, {
     method,
     ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   });
@@ -207,7 +228,7 @@ const activate = (id) => writeFile(join(home, '.claude-gui', 'active-provider.js
 // 每例一个独立 provider id:路由的缓存/冷却按槽位分键,复用同 id 会互相干扰。
 const mk = async (id, extra = {}, type = 'openai') => {
   const r = await api('POST', '/custom-providers', {
-    name: id, type, baseURL: `${BASE}/oneapi/v1`, apiKey: API_KEY, models: ['m1'], ...extra,
+    name: id, type, baseURL: `${PUB_ORIGIN}/oneapi/v1`, apiKey: API_KEY, models: ['m1'], ...extra,
   });
   assert.equal(r.status, 200, `POST ${id}: ${r.text}`);
   return r.body.id;
@@ -288,7 +309,7 @@ try {
     assert.equal((await quota()).body.items[0].value, 11, '端点 A 读到 11');
     assert.equal(h('a'), 1);
     const put = await api('PUT', `/custom-providers/${id}`, {
-      name: 'p6', type: 'openai', baseURL: `${BASE}/oneapi/v1`, quotaURL: UP('b'), quotaPath: 'balance',
+      name: 'p6', type: 'openai', baseURL: `${PUB_ORIGIN}/oneapi/v1`, quotaURL: UP('b'), quotaPath: 'balance',
     });
     assert.equal(put.status, 200, put.text);
     const after = await quota();
@@ -330,14 +351,16 @@ try {
     ok('P8', '空路径取整个响应体(裸数字 42)');
   }
 
-  // ── P9 回环放行 ────────────────────────────────────────────────────────
+  // ── P9 r353 公网 SSRF(allowLoopback:false):保存放行，GET /api/provider-quota 拦截回环零出站 ──
   {
     const id = await mk('p9', { quotaURL: `http://127.0.0.1:${PORT}/up/bal`, quotaPath: 'data.balance' });
     await activate(id);
+    const beforeBal = h('bal');
     const r = await quota();
-    assert.equal(r.body.ok, true, `http 回环必须放行(本机中转是合法场景): ${r.text}`);
-    assert.equal(r.body.items[0].value, 42.5);
-    ok('P9', 'http://127.0.0.1 回环放行(保存成功 + 探测成功)');
+    assert.equal(r.body.ok, false, `r353: /api/provider-quota 出站必须拦截回环地址: ${r.text}`);
+    assert.equal(r.body.reason, 'blocked');
+    assert.equal(h('bal'), beforeBal, 'r353: 拦截回环时上游 0 请求');
+    ok('P9', 'http://127.0.0.1 保存放行、GET /api/provider-quota 按 r353 SSRF 拦截 blocked(0 请求)');
   }
 
   // ── N1/N2 路径取不到:如实说,绝不填 0 ───────────────────────────────────
@@ -409,7 +432,9 @@ try {
     const app2 = express();
     app2.get('/bal', (req, res) => { seen2.push(req.headers.authorization ?? null); res.json({ data: { balance: 7 } }); });
     const s2 = await new Promise((r) => { const s = app2.listen(0, '127.0.0.1', () => r(s)); });
-    const OTHER = `http://127.0.0.1:${s2.address().port}/bal`; // 与 BASE 不同端口 = 不同 host
+    const s2PubOrigin = `https://1.0.0.1:${s2.address().port}`;
+    extraRoutes.set(s2PubOrigin, `http://127.0.0.1:${s2.address().port}`);
+    const OTHER = `${s2PubOrigin}/bal`; // 与 PUB_ORIGIN 不同 host
     try {
       const id = await mk('xhost', { quotaURL: OTHER, quotaPath: 'data.balance' }); // 只带 apiKey,没 quotaKey
       await activate(id);
@@ -419,7 +444,7 @@ try {
       assert.equal(seen2[0], null, 'apiKey 不许跟到别的 host(推理密钥只同源)');
       // 用户为该端点单独配 quotaKey → 这是显式配对,才允许发过去
       const put = await api('PUT', `/custom-providers/${id}`, {
-        name: 'xhost', type: 'openai', baseURL: `${BASE}/oneapi/v1`, models: ['m1'],
+        name: 'xhost', type: 'openai', baseURL: `${PUB_ORIGIN}/oneapi/v1`, models: ['m1'],
         quotaURL: OTHER, quotaPath: 'data.balance', quotaKey: QUOTA_KEY,
       });
       assert.equal(put.status, 200, put.text);
@@ -428,6 +453,7 @@ try {
       assert.equal(r2.body.ok, true, r2.text);
       assert.equal(seen2[1], `Bearer ${QUOTA_KEY}`, '配了 quotaKey 才发密钥,发的是 quotaKey');
     } finally {
+      extraRoutes.delete(s2PubOrigin);
       s2.closeAllConnections?.();
       await new Promise((r) => s2.close(() => r()));
     }
@@ -452,7 +478,7 @@ try {
     const r = await quota();
     assert.equal(r.body.ok, false);
     assert.equal(r.body.reason, 'auth');
-    assert.equal(r.body.note, `自定义额度接口拒绝了当前密钥（HTTP 401/403）：127.0.0.1:${PORT}`);
+    assert.equal(r.body.note, `自定义额度接口拒绝了当前密钥（HTTP 401/403）：1.1.1.1:${PORT}`);
     assert.ok(r.body.note.includes('401'));
     ok('N4', '上游 401 → reason auth + §E.5 auth 文案');
   }
@@ -558,14 +584,14 @@ try {
   {
     const id = await mk('n11', { quotaURL: UP('bal'), quotaPath: 'data.balance', quotaAuth: 'raw', quotaCurrency: 'USD' });
     // 旧前端:不带四键 → 已存值保留
-    const keep = await api('PUT', `/custom-providers/${id}`, { name: 'n11', type: 'openai', baseURL: `${BASE}/oneapi/v1` });
+    const keep = await api('PUT', `/custom-providers/${id}`, { name: 'n11', type: 'openai', baseURL: `${PUB_ORIGIN}/oneapi/v1` });
     assert.equal(keep.status, 200, keep.text);
     let disk = await onDisk(id);
     assert.equal(disk.quotaURL, UP('bal'), '不带四键 = 保留');
     assert.equal(disk.quotaAuth, 'raw');
     // 显式空串 → 四键**全部**消失(不只是 quotaURL,否则留下孤儿路径)
     const clear = await api('PUT', `/custom-providers/${id}`, {
-      name: 'n11', type: 'openai', baseURL: `${BASE}/oneapi/v1`, quotaURL: '',
+      name: 'n11', type: 'openai', baseURL: `${PUB_ORIGIN}/oneapi/v1`, quotaURL: '',
     });
     assert.equal(clear.status, 200, clear.text);
     disk = await onDisk(id);
@@ -589,7 +615,7 @@ try {
   {
     const id = await mk('n13');
     const put = await api('PUT', `/custom-providers/${id}`, {
-      name: 'n13', type: 'openai', baseURL: `${BASE}/oneapi/v1`, models: ['m1'],
+      name: 'n13', type: 'openai', baseURL: `${PUB_ORIGIN}/oneapi/v1`, models: ['m1'],
       quotaURL: UP('bal'), quotaPath: 'data.balance', quotaAuth: 'raw', quotaCurrency: 'CNY', quotaKey: QUOTA_KEY,
     });
     assert.equal(put.status, 200, put.text);
@@ -627,7 +653,15 @@ try {
     assert.equal(empty.status, 400);
     const blocked = await api('POST', '/custom-providers/quota-test', { quotaURL: 'https://10.0.0.1/x' });
     assert.equal(blocked.status, 400);
-    assert.equal(blocked.body.error, '该地址指向内网，已拒绝（SSRF 防护）。仅允许公网地址与本机回环地址。');
+    assert.equal(blocked.body.error, '该地址指向内网或本机回环地址，已拒绝（SSRF 防护）。仅允许公网地址。');
+    const blockedLoHttp = await api('POST', '/custom-providers/quota-test', { quotaURL: 'http://127.0.0.1:1/x' });
+    assert.equal(blockedLoHttp.status, 400, 'r353: quota-test 同步禁止 http 回环地址');
+    const blockedLoHttps = await api('POST', '/custom-providers/quota-test', { quotaURL: 'https://127.0.0.1:1/x' });
+    assert.equal(blockedLoHttps.status, 400, 'r353: quota-test 同步禁止 https 回环地址（allowLoopback:false）');
+    assert.equal(blockedLoHttps.body.error, '该地址指向内网或本机回环地址，已拒绝（SSRF 防护）。仅允许公网地址。');
+    const blockedLocalhost = await api('POST', '/custom-providers/quota-test', { quotaURL: 'https://localhost/x' });
+    assert.equal(blockedLocalhost.status, 400, 'r353: quota-test 同步禁止 localhost 回环');
+    assert.equal(blockedLocalhost.body.error, '该地址指向内网或本机回环地址，已拒绝（SSRF 防护）。仅允许公网地址。');
     const nf = await api('POST', '/custom-providers/quota-test', { quotaURL: UP('404') });
     assert.equal(nf.status, 200, '业务失败仍是 HTTP 200(前端读 body.ok)');
     assert.equal(nf.body.ok, false);
@@ -639,7 +673,8 @@ try {
     assert.deepEqual(nopath.body.pathHints, ['code', 'message', 'data', 'data.other']);
     assert.ok(!JSON.stringify(nopath.body.pathHints).includes('1'), '骨架里没有值');
     assert.equal(nopath.body.httpStatus, undefined, '2xx 不给 httpStatus');
-    const netFail = await api('POST', '/custom-providers/quota-test', { quotaURL: `http://127.0.0.1:1/x` });
+    const netFail = await api('POST', '/custom-providers/quota-test', { quotaURL: UP('netfail') });
+    assert.equal(netFail.status, 200);
     assert.equal(netFail.body.ok, false);
     assert.equal(netFail.body.error, '请求失败（网络不可达或超时）。');
     assert.equal(netFail.body.httpStatus, undefined, '网络失败不给 httpStatus');
@@ -654,13 +689,14 @@ try {
     const id = await mk('back', { quotaURL: UP('bal'), quotaPath: 'data.balance' });
     await activate(id);
     assert.equal((await quota()).body.items[0].value, 42.5, '先走手填通道');
-    await api('PUT', `/custom-providers/${id}`, { name: 'back', type: 'openai', baseURL: `${BASE}/oneapi/v1`, quotaURL: '' });
+    await api('PUT', `/custom-providers/${id}`, { name: 'back', type: 'openai', baseURL: `${PUB_ORIGIN}/oneapi/v1`, quotaURL: '' });
     const r = await quota();
     assert.equal(r.body.ok, true, r.text);
     assert.equal(r.body.items[0].value, 75, '清空额度接口 = 回到按 provider 地址自动识别');
     ok('§4.4', '清空 quotaURL → 立即回自动识别通道(一步恢复默认)');
   }
 } finally {
+  globalThis.fetch = origFetch;
   // fetch 的 keep-alive 连接会让 server.close() 的回调迟迟不触发 → 先掐连接,再给 close 封顶 1s,
   // 保证失败路径也能干净退出(不把"测试红了"变成"测试挂着")。
   server.closeAllConnections?.();

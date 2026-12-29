@@ -51,7 +51,20 @@ import {
 } from '../utils/prompt-cache-env.js';
 import { resolveClaude, resolveSdkClaude } from '../utils/claude-resolver.js';
 import { readOfficialModels } from '../utils/cli-official.js';
-import { checkQuotaConfig, sameHostURL } from '../services/provider-quota.js';
+import { checkQuotaConfig, sameHostURL, classifyProviderQuota } from '../services/provider-quota.js';
+
+// r353: 自定义 Provider 变更通知钩子（依赖反转供 routes/provider-quota.js 注册清槽/清在途，避免循环导入）
+const customProviderChangedHooks = new Set();
+export function registerCustomProviderChangedHook(fn) {
+  if (typeof fn !== 'function') return () => {};
+  customProviderChangedHooks.add(fn);
+  return () => { customProviderChangedHooks.delete(fn); };
+}
+function notifyCustomProviderChanged(providerId) {
+  for (const hook of [...customProviderChangedHooks]) {
+    try { hook(providerId); } catch {}
+  }
+}
 // r126:GUI 配置 json 的守卫读写 —— 读不出(半写 / 损坏)就不许写、首读先备份、修好即恢复(BRIEF-r126)。
 import { readJsonGuarded, assertWritable, corruptWarning, isConfigGuardError, sendConfigGuardError } from '../utils/guarded-json.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
@@ -3193,16 +3206,21 @@ async function applyQuotaFields(entry, body) {
 router.get('/custom-providers', async (_req, res) => {
   const list = await readCustomProviders();
   res.json({
-    providers: list.map((p) => ({
-      id: p.id, name: p.name, type: p.type, baseURL: p.baseURL,
-      models: p.models || [], defaultModel: p.defaultModel || '',
-      tierModels: p.tierModels || null, hasKey: !!p.apiKey, hasQuotaKey: !!p.quotaKey,
-      contextWindow: p.contextWindow || null, modelPrices: p.modelPrices || null,
-      modelMeta: p.modelMeta || null, // r10-9:每模型思考能力声明
-      avatar: p.avatar || '', // r78:头像(两个下发口必须齐,漏一个 = 那个消费者看不到头像)
-      ...quotaFieldsOut(p), // 自定义额度端点四键(同上:两个下发口必须齐)
-      ...keyPoolFieldsOut(p), // r328:脱敏密钥池明细与策略
-    })),
+    providers: list.map((p) => {
+      const qMeta = classifyProviderQuota(p);
+      return {
+        id: p.id, name: p.name, type: p.type, baseURL: p.baseURL,
+        models: p.models || [], defaultModel: p.defaultModel || '',
+        tierModels: p.tierModels || null, hasKey: !!p.apiKey, hasQuotaKey: !!p.quotaKey,
+        contextWindow: p.contextWindow || null, modelPrices: p.modelPrices || null,
+        modelMeta: p.modelMeta || null, // r10-9:每模型思考能力声明
+        avatar: p.avatar || '', // r78:头像(两个下发口必须齐,漏一个 = 那个消费者看不到头像)
+        quotaCategory: qMeta.category,
+        consoleUrl: qMeta.consoleUrl || null,
+        ...quotaFieldsOut(p), // 自定义额度端点四键(同上:两个下发口必须齐)
+        ...keyPoolFieldsOut(p), // r328:脱敏密钥池明细与策略
+      };
+    }),
   });
 });
 
@@ -3328,6 +3346,7 @@ router.post('/custom-providers', async (req, res) => {
     list.push(entry);
     await writeCustomProviders(list);
     syncCustomPool(entry);
+    notifyCustomProviderChanged(entry.id);
     res.json({ ok: true, id: entry.id });
   } catch (err) { sendRouteError(res, err); }
 });
@@ -3490,6 +3509,7 @@ router.put('/custom-providers/:id', async (req, res) => {
     }
     await writeCustomProviders(list);
     syncCustomPool(list[idx]);
+    notifyCustomProviderChanged(prev.id);
     // r328b + R4 盲审建议：修改涉及 Gemini 时失效旧/新地址认证缓存；若切换协议且为当前活跃 Provider，
     // 停用旧代理槽位并清理旧 marker，随后的 reapplyIfActive 会重跑切换至新目标代理、更新 settings.json 与 providerFp。
     if (prev.type === 'gemini' || type === 'gemini') {
@@ -3531,6 +3551,7 @@ router.delete('/custom-providers/:id', (req, res) => serializeProviderOp(async (
     if (next.length === list.length) return res.status(404).json({ error: 'not found' });
     await writeCustomProviders(next);
     customKeyPools.delete(req.params.id);
+    notifyCustomProviderChanged(req.params.id);
     // r328: 若删除的是当前活跃代理 Provider，同步清空内存 upstream 与对应 active marker，防止已删密钥驻留内存
     try {
       const oaActive = JSON.parse(await readFile(OPENAI_ACTIVE_PATH, 'utf-8'));
@@ -3949,9 +3970,9 @@ export async function assertPublicBaseURL(baseURL, { allowLoopback = true } = {}
 // (环回放行 / 私网拒 / https 解析失败放行、http 公网拒 —— 口径一个字不改),只把它那两条
 // 通用文案换成额度接口专用文案(用户看到的得是"额度查询接口",不是"baseURL")。
 // 薄包装而非改函数本身:assertPublicBaseURL 有 6 处既有调用点。
-export async function assertQuotaPublicURL(quotaURL) {
+export async function assertQuotaPublicURL(quotaURL, opts) {
   try {
-    await assertPublicBaseURL(quotaURL);
+    await assertPublicBaseURL(quotaURL, opts);
   } catch (e) {
     const msg = String(e?.message || '');
     const https = msg.includes('必须使用 https');

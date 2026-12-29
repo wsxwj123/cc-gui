@@ -53,13 +53,42 @@ function matchPrefix(normPath, prefix) {
   return normPath === prefix || normPath.startsWith(`${prefix}/`);
 }
 
-function collapseRawReqPath(raw) {
+/** 门禁匹配前统一路径规范化：剥查询串、折叠重复斜杠、小写化、去尾斜杠（保留根 `/`）。 */
+export function normalizeGatePath(raw) {
   if (typeof raw !== 'string' || !raw) return '';
   const qIdx = raw.indexOf('?');
   const pathOnly = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
   let p = pathOnly.replace(/\/{2,}/g, '/').toLowerCase();
   if (p.length > 1) p = p.replace(/\/+$/, '') || '/';
   return p;
+}
+
+/** 统一非空查询参数判定（彻底封死 qs 解析器差异如 ?force[]=1 / ?fresh= / ?a）。 */
+export function hasAnyQueryParam(req) {
+  if (!req) return false;
+  const rawUrl = typeof req.originalUrl === 'string'
+    ? req.originalUrl
+    : (typeof req.url === 'string' ? req.url : '');
+  const qIdx = rawUrl.indexOf('?');
+  if (qIdx >= 0) {
+    const hashIdx = rawUrl.indexOf('#', qIdx + 1);
+    const rawQuery = hashIdx >= 0 ? rawUrl.slice(qIdx + 1, hashIdx) : rawUrl.slice(qIdx + 1);
+    if (rawQuery.length > 0) {
+      try {
+        if (new URLSearchParams(rawQuery).size > 0) return true;
+      } catch {
+        return true;
+      }
+    }
+  }
+  if (req.query && typeof req.query === 'object' && Object.keys(req.query).length > 0) {
+    return true;
+  }
+  return false;
+}
+
+function collapseRawReqPath(raw) {
+  return normalizeGatePath(raw);
 }
 
 /**
@@ -78,9 +107,11 @@ export function matchesApiPrefix(req, prefix = '/api') {
 }
 
 /** 判定 (method, normPath) 是否属于对全部非本机来源硬隔离的绝对 LOCAL_ONLY 端点。 */
-export function isAbsoluteLocalOnlyEndpoint(method, normPath) {
+export function isAbsoluteLocalOnlyEndpoint(method, rawPath) {
   const m = String(method || 'GET').toUpperCase();
   const isRead = m === 'GET' || m === 'HEAD';
+  const normPath = normalizeGatePath(rawPath);
+  if (!normPath) return false;
 
   for (const pref of LOCAL_ONLY_ANY_METHOD_PREFIXES) {
     if (matchPrefix(normPath, pref)) return true;
@@ -129,21 +160,53 @@ export function isAbsoluteLocalOnlyEndpoint(method, normPath) {
 
 const MCP_PING_RE = /^\/api\/mcp\/[^/]+\/ping$/;
 
+// r353: 公网受限态全方法 403 LOCAL_ONLY 前缀封口清单（段边界匹配）：
+// - 生图双前缀（/api/image-providers、/api/image）覆盖全部既有与未来读写/模型/出图/预览端点
+// - 归档聚合、市场目录、官方技能、环境检查、进程管理、本地诊断与请求追踪全部隔离至本机
+const TUNNEL_RESTRICTED_LOCAL_ONLY_PREFIXES = [
+  '/api/image-providers',
+  '/api/image',
+  '/api/sessions/archived',
+  '/api/mcp/registry-search',
+  '/api/plugins/available',
+  '/api/skills/official',
+  '/api/env-check',
+  '/api/processes',
+  '/api/diagnostics/local',
+  '/api/diagnostics/request-traces',
+  '/api/diagnostics/traces',
+  '/api/request-traces',
+];
+
+// r353: 公网受限态默认拒绝任意非空查询参数的 3 处只读端点（无参走受限脱敏/零外联路径，带参一律 403 LOCAL_ONLY）
+const TUNNEL_RESTRICTED_NO_QUERY_EXACT = new Set([
+  '/api/provider-quota',
+  '/api/mcp',
+  '/api/about',
+]);
+
+/**
+ * r353: 判定 (method, rawPath, { hasQuery }) 是否在公网受限访问态下强制拦截为 403 LOCAL_ONLY。
+ */
+export function isTunnelRestrictedLocalOnly(method, rawPath, { hasQuery = false } = {}) {
+  const p = normalizeGatePath(rawPath);
+  if (!p) return false;
+  for (const pref of TUNNEL_RESTRICTED_LOCAL_ONLY_PREFIXES) {
+    if (matchPrefix(p, pref)) return true;
+  }
+  if (MCP_PING_RE.test(p)) return true;
+  if (hasQuery && TUNNEL_RESTRICTED_NO_QUERY_EXACT.has(p)) return true;
+  return false;
+}
+
 /**
  * r349 M2: 判定 (method, normPath) 是否为公网受限态下强制锁定 403 LOCAL_ONLY 的只读敏感端点
- * （生图网关配置、请求追踪读接口与会直出未脱敏 CLI 详情并触发宿主机探测的 MCP ping）。
+ * （保留签名兼容既有单测，内部委托 isTunnelRestrictedLocalOnly）。
  */
 export function isTunnelRestrictedLocalOnlyRead(method, normPath) {
   const m = String(method || 'GET').toUpperCase();
   if (m !== 'GET' && m !== 'HEAD') return false;
-  return (
-    matchPrefix(normPath, '/api/image-providers')
-    || matchPrefix(normPath, '/api/image/providers')
-    || matchPrefix(normPath, '/api/diagnostics/request-traces')
-    || matchPrefix(normPath, '/api/diagnostics/traces')
-    || matchPrefix(normPath, '/api/request-traces')
-    || MCP_PING_RE.test(normPath)
-  );
+  return isTunnelRestrictedLocalOnly(m, normPath, { hasQuery: false });
 }
 
 /**
@@ -222,7 +285,8 @@ const PERM_RESPOND_RE = /^\/api\/permissions\/respond\/[^/]+$/;
 /**
  * 单路径策略判定内部实现。
  */
-function evaluateSingleManagedTunnelPath(profile, m, isRead, targetPath) {
+function evaluateSingleManagedTunnelPath(profile, m, isRead, rawTargetPath, { hasQuery = false } = {}) {
+  const targetPath = normalizeGatePath(rawTargetPath);
   // 基础认证与健康检查永远放行
   if (
     (isRead && (targetPath === '/api/health' || targetPath === '/api/auth-status'))
@@ -241,7 +305,7 @@ function evaluateSingleManagedTunnelPath(profile, m, isRead, targetPath) {
   }
 
   if (profile === 'standard') {
-    if (matchPrefix(targetPath, '/api/projects/probe-dir') || isTunnelRestrictedLocalOnlyRead(m, targetPath)) {
+    if (matchPrefix(targetPath, '/api/projects/probe-dir') || isTunnelRestrictedLocalOnly(m, targetPath, { hasQuery })) {
       return {
         allowed: false,
         code: 'LOCAL_ONLY',
@@ -268,7 +332,7 @@ function evaluateSingleManagedTunnelPath(profile, m, isRead, targetPath) {
   }
 
   if (profile === 'readonly-approve') {
-    if (matchPrefix(targetPath, '/api/projects/probe-dir') || isTunnelRestrictedLocalOnlyRead(m, targetPath)) {
+    if (matchPrefix(targetPath, '/api/projects/probe-dir') || isTunnelRestrictedLocalOnly(m, targetPath, { hasQuery })) {
       return {
         allowed: false,
         code: 'LOCAL_ONLY',
@@ -308,14 +372,16 @@ function evaluateSingleManagedTunnelPath(profile, m, isRead, targetPath) {
 export function evaluateManagedTunnelPolicy(
   accessProfile,
   method,
-  normPath,
-  literalPath = normPath,
-  { hasDotDotSegment = false } = {},
+  rawNormPath,
+  rawLiteralPath = rawNormPath,
+  { hasDotDotSegment = false, hasQuery = false } = {},
 ) {
   const m = String(method || 'GET').toUpperCase();
   const isRead = m === 'GET' || m === 'HEAD';
   const profile = accessProfile || 'lan-parity';
-  const lit = typeof literalPath === 'string' && literalPath ? literalPath : normPath;
+  const rawLit = typeof rawLiteralPath === 'string' && rawLiteralPath ? rawLiteralPath : rawNormPath;
+  const normPath = normalizeGatePath(rawNormPath);
+  const lit = normalizeGatePath(rawLit);
 
   if (profile === 'lan-parity') {
     return { allowed: true };
@@ -324,7 +390,7 @@ export function evaluateManagedTunnelPolicy(
   // 受限白名单档位严禁携带任何 '..' 相对路径段（无论上游标记、normPath 还是 literalPath）
   if (
     (matchPrefix(normPath, '/api') || matchPrefix(lit, '/api'))
-    && (hasDotDotSegment === true || pathHasDotDotSegment(normPath) || pathHasDotDotSegment(lit))
+    && (hasDotDotSegment === true || pathHasDotDotSegment(rawNormPath) || pathHasDotDotSegment(rawLit) || pathHasDotDotSegment(normPath) || pathHasDotDotSegment(lit))
   ) {
     return {
       allowed: false,
@@ -333,10 +399,10 @@ export function evaluateManagedTunnelPolicy(
     };
   }
 
-  const vNorm = evaluateSingleManagedTunnelPath(profile, m, isRead, normPath);
+  const vNorm = evaluateSingleManagedTunnelPath(profile, m, isRead, normPath, { hasQuery });
   if (!vNorm.allowed) return vNorm;
   if (lit !== normPath) {
-    const vLit = evaluateSingleManagedTunnelPath(profile, m, isRead, lit);
+    const vLit = evaluateSingleManagedTunnelPath(profile, m, isRead, lit, { hasQuery });
     if (!vLit.allowed) return vLit;
   }
   return { allowed: true };
@@ -690,7 +756,12 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
     normPath = normPath || parsed.normPath || '/';
     literalPath = literalPath || parsed.literalPath || normPath;
   }
+  const rawNormPath = normPath;
+  const rawLiteralPath = literalPath;
+  normPath = normalizeGatePath(rawNormPath) || '/';
+  literalPath = normalizeGatePath(rawLiteralPath) || normPath;
   const source = isAnyTunnelReq(req) ? 'tunnel' : 'lan';
+  const hasQuery = hasAnyQueryParam(req);
 
   // 黑名单 / 绝对 LOCAL_ONLY 路由：双轨 OR 拦截（normalizedPath 或 literalPath 任一命中即拒 403）
   if (
@@ -731,8 +802,8 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
   }
 
   if (isTunnelRestrictedRead(req) && (
-    isTunnelRestrictedLocalOnlyRead(req.method, normPath)
-    || (literalPath !== normPath && isTunnelRestrictedLocalOnlyRead(req.method, literalPath))
+    isTunnelRestrictedLocalOnly(req.method, normPath, { hasQuery })
+    || (literalPath !== normPath && isTunnelRestrictedLocalOnly(req.method, literalPath, { hasQuery }))
   )) {
     res.setHeader('Cache-Control', 'no-store');
     recordAuditEvent({
@@ -753,9 +824,9 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
     const verdict = evaluateManagedTunnelPolicy(
       mt?.accessProfile || 'lan-parity',
       req.method,
-      normPath,
-      literalPath,
-      { hasDotDotSegment: req.hasDotDotSegment === true },
+      rawNormPath,
+      rawLiteralPath,
+      { hasDotDotSegment: req.hasDotDotSegment === true, hasQuery },
     );
     if (!verdict.allowed) {
       res.setHeader('Cache-Control', 'no-store');
