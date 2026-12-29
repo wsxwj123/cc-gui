@@ -338,7 +338,8 @@ test('T27 [B27] 输入法组字态（isComposing / keyCode 229 / Process）零�
 
   await panel.getByRole('tab', { name: '界面', exact: true }).first().click();
   const wToggle = panel.getByTestId('home-weather-toggle').first();
-  await wToggle.click();
+  const weatherWasOn = (await wToggle.getAttribute('aria-checked')) === 'true';
+  if (!weatherWasOn) await wToggle.click();
   const cityInput = panel.getByTestId('home-weather-city-input').first();
   await expect(cityInput).toBeVisible({ timeout: 6_000 });
   weatherPuts.length = 0;
@@ -350,7 +351,7 @@ test('T27 [B27] 输入法组字态（isComposing / keyCode 229 / Process）零�
   await page.waitForTimeout(200);
   expect(weatherPuts, '首页天气城市输入框组字态按 Enter 严禁误发 PUT /api/prefs/home-weather').toEqual([]);
   await expect(panel, '天气输入框组字态按 Esc 严禁误关设置中心').toBeVisible();
-  await wToggle.click();
+  if (!weatherWasOn) await wToggle.click();
 
   // 5) 居中设置内多层 Esc 严格单层退场：打开设置内更高层高危确认框，按 1 次 Esc 仅关闭最顶层，设置面板保持打开
   await panel.getByRole('tab', { name: '皮肤', exact: true }).first().click();
