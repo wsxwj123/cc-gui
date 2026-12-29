@@ -93,7 +93,6 @@ import {
 import { removeInputHistory } from '../utils/inputHistory.js';
 import { dropRetained } from '../utils/retainedCopies.js';
 import { useXsProjectPendingMap, useXsStore, xsProjectPending } from '../utils/xsession.js';
-import { useAtomicIconGroup } from '../hooks/useAtomicIconGroup.js';
 
 const EMPTY_ARRAY = Object.freeze([]);
 const EMPTY_OBJECT = Object.freeze({});
@@ -250,19 +249,18 @@ function SidebarViewMenu() {
         data-testid="sidebar-view-menu-btn"
         onClick={() => setOpen((v) => !v)}
         aria-label="排序与分组及筛选"
-        title="排序、分组与筛选"
-        className={`cgui-atomic-btn h-7 px-1.5 rounded-control border border-transparent text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 ${
+        title={`排序、分组与筛选（当前${view.groupMode === 'single' ? '平铺' : '按工作区'}）`}
+        className={`relative w-[26px] h-[26px] rounded-control border border-transparent inline-flex items-center justify-center transition-colors shrink-0 ${
           activeCount > 0
-            ? 'bg-accent-subtle text-accent'
+            ? 'bg-[var(--cgui-sidebar-active)] text-[var(--cgui-brand)]'
             : (open ? 'bg-[var(--cg-hover)] text-ink' : 'bg-transparent text-ink-muted hover:text-ink cg-hover')
         }`}
       >
-        <SlidersHorizontal size={11} className="shrink-0" />
-        <span className="ctrl-label whitespace-nowrap">{view.groupMode === 'single' ? '平铺' : '分组'}</span>
+        <SlidersHorizontal size={13} className="shrink-0" />
         {activeCount > 0 && (
           <span
             data-testid="sidebar-filter-count"
-            className="px-1 rounded-full bg-accent text-on-accent text-[0.6875rem] font-mono leading-[14px] tabular-nums shrink-0"
+            className="absolute -top-0.5 -right-0.5 min-w-[13px] h-[13px] px-0.5 rounded-full bg-[var(--cgui-brand)] text-on-accent text-[0.625rem] font-mono leading-[13px] tabular-nums inline-flex items-center justify-center pointer-events-none"
           >
             {activeCount}
           </span>
@@ -2476,13 +2474,6 @@ export function UnifiedSidebar() {
     }
   };
 
-  const sidebarHeaderRef = useRef(null);
-  const sidebarToolsRef = useRef(null);
-  const sidebarToolsIconOnly = useAtomicIconGroup(
-    sidebarToolsRef,
-    [view.groupMode, showWorktreeProjects, ms.selMode],
-    { availRef: sidebarHeaderRef, reservePx: 56, hysteresis: 10 },
-  );
   const toggleWorktreeVisibility = () => {
     const next = !showWorktreeProjects;
     setShowWorktreeProjects(next);
@@ -2494,14 +2485,13 @@ export function UnifiedSidebar() {
   return (
     <div data-tour="sidebar-list" className="relative flex flex-col h-full" onKeyDown={onSidebarKeyDown}>
       <div className="px-3 pt-3 pb-2.5">
-        <div ref={sidebarHeaderRef} className="flex items-center justify-between gap-2 mb-2.5 overflow-hidden">
+        <div className="flex items-center justify-between gap-2 mb-2 overflow-hidden">
           <h2 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body truncate min-w-0">
             工作区
           </h2>
           <div
-            ref={sidebarToolsRef}
             data-cgui-group="sidebar-tools"
-            className={`flex items-center gap-1 shrink-0${sidebarToolsIconOnly ? ' group-icon-only' : ''}`}
+            className="flex items-center gap-0.5 shrink-0"
           >
             <SidebarViewMenu />
             <button
@@ -2512,14 +2502,13 @@ export function UnifiedSidebar() {
               aria-pressed={ms.selMode}
               aria-label={ms.selMode ? '退出批量删除' : '批量删除会话'}
               title={ms.selMode ? '退出批量删除' : '批量删除会话'}
-              className={`cgui-atomic-btn h-7 px-1.5 rounded-control border border-transparent text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+              className={`w-[26px] h-[26px] rounded-control border border-transparent inline-flex items-center justify-center transition-colors shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
                 ms.selMode
-                  ? 'bg-accent-subtle text-accent'
+                  ? 'bg-[var(--cgui-sidebar-active)] text-[var(--cgui-brand)]'
                   : 'bg-transparent text-ink-muted hover:text-ink cg-hover'
               }`}
             >
-              <CheckSquare size={11} className="shrink-0" />
-              <span className="ctrl-label whitespace-nowrap">多选</span>
+              <CheckSquare size={13} className="shrink-0" />
             </button>
             <button
               type="button"
@@ -2528,25 +2517,24 @@ export function UnifiedSidebar() {
               aria-pressed={showWorktreeProjects}
               aria-label={showWorktreeProjects ? '隐藏 Worktree 项目' : '显示 Worktree 项目'}
               title={showWorktreeProjects ? '隐藏 Worktree 工作区' : '显示 Worktree 工作区'}
-              className={`cgui-atomic-btn h-7 px-1.5 rounded-control border border-transparent text-[0.75rem] font-mono flex items-center gap-1 transition-colors shrink-0 ${
+              className={`w-[26px] h-[26px] rounded-control border border-transparent inline-flex items-center justify-center transition-colors shrink-0 ${
                 showWorktreeProjects
-                  ? 'bg-accent-subtle text-accent'
+                  ? 'bg-[var(--cgui-sidebar-active)] text-[var(--cgui-brand)]'
                   : 'bg-transparent text-ink-muted hover:text-ink cg-hover'
               }`}
             >
-              <GitBranch size={11} className="shrink-0" />
-              <span className="ctrl-label whitespace-nowrap">WT</span>
+              <GitBranch size={13} className="shrink-0" />
             </button>
             <button
+              type="button"
               onClick={openAddProject}
               data-cgui="add-project-btn"
               data-tour="add-project"
               aria-label="添加工作区"
-              className="cgui-atomic-btn h-7 px-1.5 rounded-control border border-transparent bg-transparent text-[0.75rem] font-body text-ink-muted hover:text-ink cg-hover flex items-center gap-1 transition-colors shrink-0"
+              className="w-[26px] h-[26px] rounded-control border border-transparent bg-transparent text-ink-muted hover:text-ink cg-hover inline-flex items-center justify-center transition-colors shrink-0"
               title="添加工作区（系统文件选择器）"
             >
-              <Plus size={11} className="shrink-0" />
-              <span className="ctrl-label whitespace-nowrap">新建</span>
+              <Plus size={14} className="shrink-0" />
             </button>
           </div>
         </div>

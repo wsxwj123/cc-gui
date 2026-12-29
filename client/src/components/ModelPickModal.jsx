@@ -23,7 +23,7 @@ export { JUNK_MODEL_RE, filterModels, mergeModelLines, replaceModelLines, select
 // 多选形态(onConfirm):existing = 打开时的初始勾选集(调用方给"当前已在列表里的模型")。
 // 其中不在 candidates 里的 id 没有对应行,留在勾选集里原样带回(头部小字提示数量),
 // 调用方据此保留用户手填的模型。
-export function ModelPickModal({ candidates = [], existing = [], onConfirm, onPick, onClose, title = '选择模型' }) {
+export function ModelPickModal({ candidates = [], existing = [], onConfirm, onPick, onClose, title = '选择模型', loading = false, emptyMessage = '' }) {
   const [query, setQuery] = useState('');
   // r125:初始勾选 = existing 全部(已选的显示为"选中且可取消",不再禁用、不再打「已添加」)。
   const [checked, setChecked] = useState(() => new Set((existing || []).filter((id) => typeof id === 'string' && id.trim())));
@@ -69,7 +69,7 @@ export function ModelPickModal({ candidates = [], existing = [], onConfirm, onPi
   return createPortal(
     // data-cgui-modelpick:宿主(Provider 管理弹窗 / 右侧面板 Esc 守卫)据此让行,与既有
     // data-cgui-confirm 同手法。z 值压过 AnchoredPopover 的内联 zIndex:9999(否则被弹层盖住)。
-    <div data-cgui-modelpick="1"
+    <div data-cgui-modelpick="1" data-cgui-model-pick="1"
       className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/40 backdrop-blur-soft animate-fade-in px-4"
       onClick={() => onClose?.()}>
       {/* data-testid="model-pick-modal":INTERFACE-r125 §B 公开锚点(弹窗根)。挂在面板节点而不是
@@ -78,7 +78,7 @@ export function ModelPickModal({ candidates = [], existing = [], onConfirm, onPi
           会让勾选行在入场期间持续位移,弹出即点(用户手快 / 自动化)会点到相邻一行;既有项现在可弃选,
           错点一行就是把别的模型勾掉。opacity 动画不改几何,首帧起坐标即稳定。 */}
       <div data-cgui-panel data-testid="model-pick-modal"
-        className="glass-popover w-[520px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[min(80vh,calc(var(--app-h,100dvh)-2rem))] flex flex-col overflow-hidden rounded-panel shadow-popover animate-fade-in"
+        className="glass-popover w-[520px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[calc(var(--app-h,100dvh)-2rem)] flex flex-col overflow-hidden rounded-panel shadow-popover animate-fade-in"
         onClick={(e) => e.stopPropagation()}>
         {/* 头:标题 + 已选中计数 + 搜索 */}
         <div className="shrink-0 px-4 py-3 border-b border-canvas-deep bg-canvas space-y-2">
@@ -103,8 +103,10 @@ export function ModelPickModal({ candidates = [], existing = [], onConfirm, onPi
         </div>
         {/* 正文:整行可点(label 包裹 checkbox) */}
         <div className="flex-1 min-h-0 overflow-y-auto">
-          {filtered.length === 0 && (
-            <div className="px-4 py-6 text-[0.8125rem] text-ink-faint font-body text-center">无匹配模型。</div>
+          {loading ? (
+            <div className="px-4 py-8 text-[0.8125rem] text-ink-faint font-body text-center">正在拉取模型列表…</div>
+          ) : filtered.length === 0 && (
+            <div className="px-4 py-6 text-[0.8125rem] text-ink-faint font-body text-center">{emptyMessage || '无匹配模型。'}</div>
           )}
           {filtered.map((id, i) => {
             const added = existingSet.has(id);

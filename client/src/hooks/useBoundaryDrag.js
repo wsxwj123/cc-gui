@@ -55,6 +55,22 @@ function setDragBadge(next) {
   }
 }
 
+export function showDragBadge(text, x, y) {
+  if (!text) {
+    setDragBadge(null);
+    return;
+  }
+  setDragBadge({
+    text: String(text),
+    x: Number.isFinite(x) ? x : 200,
+    y: Number.isFinite(y) ? y : 120,
+  });
+}
+
+export function hideDragBadge() {
+  setDragBadge(null);
+}
+
 export function DragSizeBadgePortal() {
   const [badge, setBadge] = useState(_badgeState);
   useEffect(() => {

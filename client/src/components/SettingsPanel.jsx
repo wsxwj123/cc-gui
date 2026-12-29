@@ -658,14 +658,14 @@ export function SettingsPanel({
         return <div className="max-w-[780px]"><ShortcutsTab /></div>;
       case 'provider':
         return (
-          <div id="set-provider" className="space-y-4 max-w-[880px]">
+          <div id="set-provider" className="space-y-4">
             {isRestrictedTunnel && (
               <div className="rounded-lg border cg-tone-warn px-3 py-2 text-[0.75rem] font-body flex items-center gap-2">
                 <Shield size={13} className="shrink-0" />
                 <span>公网受限模式下仅展示脱敏 Provider 摘要（零明文密钥），增删改与切换已禁用。</span>
               </div>
             )}
-            <div className="border border-canvas-deep rounded-xl bg-canvas p-3">
+            <div className="min-h-[400px]">
               {renderProvider ? renderProvider({ initialEditId: providerEditId }) : null}
             </div>
             <div id="set-disable-response-compression"><DisableResponseCompressionToggle /></div>

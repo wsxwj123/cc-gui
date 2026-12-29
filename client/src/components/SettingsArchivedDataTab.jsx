@@ -4,6 +4,7 @@
 // - 原始配置 settings.json 编辑（JsonTab；公网受限态整块屏蔽隐藏防泄密）
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { ArchiveRestore, RefreshCw, Search, Shield, AlertCircle, Folder } from './Icon.jsx';
+import { useStore } from '../stores/sessionStore.js';
 
 function basenameOfPath(p) {
   const s = String(p || '').replace(/[/\\]+$/, '');
@@ -96,6 +97,13 @@ export function SettingsArchivedDataTab({
       setArchivedItems((prev) => prev.filter((x) => x.sessionId !== item.sessionId));
       setNotice(`已恢复会话「${String(item.title || '').slice(0, 28)}」回原工作区`);
       try {
+        const st = useStore.getState();
+        if (item.projectHash && typeof st.fetchSessions === 'function') {
+          void st.fetchSessions(item.projectHash, { silent: true });
+        }
+        if (typeof st.fetchProjects === 'function') {
+          void st.fetchProjects({ silent: true });
+        }
         window.dispatchEvent(new CustomEvent('cgui:sessions-changed', { detail: { projectHash: item.projectHash } }));
       } catch {}
     } catch (err) {

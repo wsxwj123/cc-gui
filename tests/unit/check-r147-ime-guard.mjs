@@ -201,6 +201,7 @@ const K5_LISTENERS = [
   { file: 'client/src/components/ComposerContextChips.jsx', what: '上下文折叠芯片预览浮层 Esc 关闭(r347)', within: 'export function ComposerContextChips(', anchor: 'const onEsc = (e) =>', action: 'setOpenChipId(null)' },
   { file: 'client/src/components/MarkdownBlockComment.jsx', what: 'Markdown 块级评论卡 Esc 关闭(r347)', within: 'function MarkdownInlineCommentCard(', anchor: 'const onEsc = (e) =>', action: 'onCancelRef.current?.()' },
   { file: 'client/src/hooks/useVisualAnnotationSession.js', what: '可视化标注会话 5 级单层 Esc 退场(r347)', within: 'export function useVisualAnnotationSession(', anchor: 'const onKeyDown = (e) =>', action: 'setToolbarOpen(false)' },
+  { file: 'client/src/components/GuideTour.jsx', what: '功能指引浮层 Esc 关闭(r349)', within: 'export function GuideTour(', anchor: 'const onGuideEsc = (e) =>', action: 'onClose?.()' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
 for (const site of K5_LISTENERS) {

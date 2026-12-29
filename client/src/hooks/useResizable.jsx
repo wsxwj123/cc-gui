@@ -1,6 +1,8 @@
 import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import { flushSync } from 'react-dom';
 import { beginResizeSession, hasActiveCustomSkin } from '../utils/resizeGuard.js';
+import { getLayoutDim, setLayoutDim } from '../utils/layoutDims.js';
+import { showDragBadge, hideDragBadge } from './useBoundaryDrag.js';
 
 function readUiZoom() {
   try {
@@ -20,10 +22,15 @@ function readUiZoom() {
  * - 返回四元组 [size, onMouseDown, resetSize, isDragging]，向后兼容 [size, onMouseDown] 解构；
  * - 支持动态上下限、从当前实际渲染尺寸平滑起拖、零位移松手保护、单次幂等松手清理与双击复位。
  */
-export function useResizable({ initial, min, max, axis = 'x', storageKey, invert = false, targetRef = null, liveSlot = null }) {
+export function useResizable({ initial, min, max, axis = 'x', storageKey, dimKey = null, invert = false, targetRef = null, liveSlot = null }) {
+  const effectiveDimKey = dimKey || (storageKey === 'cgui-sidebar-width' ? 'leftW' : null);
   const [size, setSize] = useState(() => {
     const effMin = Number.isFinite(min) ? min : 0;
     const effMax = Number.isFinite(max) ? Math.max(effMin, max) : effMin;
+    if (effectiveDimKey) {
+      const fromV1 = getLayoutDim(effectiveDimKey, null);
+      if (Number.isFinite(fromV1)) return Math.max(effMin, Math.min(effMax, fromV1));
+    }
     if (storageKey) {
       try {
         const v = parseFloat(localStorage.getItem(storageKey));
@@ -34,6 +41,7 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
   });
   const [isDragging, setIsDragging] = useState(false);
   const userSizedRef = useRef((() => {
+    if (effectiveDimKey && Number.isFinite(getLayoutDim(effectiveDimKey, null))) return true;
     if (!storageKey) return false;
     try {
       return Number.isFinite(parseFloat(localStorage.getItem(storageKey)));
@@ -61,8 +69,25 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
     activeCleanupRef.current?.();
   }, []);
 
+  // 响应「重置列宽」一键恢复默认尺寸
+  useEffect(() => {
+    if (!effectiveDimKey) return undefined;
+    const onResetAll = () => {
+      const { initial: curInitial } = boundsRef.current;
+      const def = Number.isFinite(curInitial) ? curInitial : 248;
+      userSizedRef.current = false;
+      sizeRef.current = def;
+      setSize(def);
+      const el = targetRef?.current;
+      const prop = axis === 'x' ? 'width' : 'height';
+      if (el) el.style.setProperty(prop, `${def}px`, 'important');
+    };
+    window.addEventListener('cgui:layout-dims-reset', onResetAll);
+    return () => window.removeEventListener('cgui:layout-dims-reset', onResetAll);
+  }, [axis, effectiveDimKey, targetRef]);
+
   const onMouseDown = useCallback((e) => {
-    if (e.button !== 0 || e.ctrlKey) return;
+    if (e.pointerType !== 'touch' && (e.button !== 0 || e.ctrlKey)) return;
     e.preventDefault();
     activeCleanupRef.current?.();
 
@@ -70,6 +95,12 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
     const effMin = Number.isFinite(curMin) ? curMin : 0;
     const effMax = Number.isFinite(curMax) ? Math.max(effMin, curMax) : effMin;
     const clamp = (v) => Math.max(effMin, Math.min(effMax, v));
+
+    const handleEl = e.currentTarget;
+    const pointerId = typeof e.pointerId === 'number' ? e.pointerId : null;
+    if (pointerId !== null) {
+      try { handleEl?.setPointerCapture?.(pointerId); } catch {}
+    }
 
     const startCoord = axis === 'x' ? e.clientX : e.clientY;
     const zoom = readUiZoom();
@@ -93,6 +124,8 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
     }
 
     let latest = startSize;
+    let lastClientX = e.clientX;
+    let lastClientY = e.clientY;
     let moved = false;
     let rafId = 0;
     let finished = false;
@@ -113,9 +146,13 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
       } else {
         setSize(latest);
       }
+      showDragBadge(`${latest} px`, lastClientX, lastClientY);
     };
 
     const onMove = (ev) => {
+      if (pointerId !== null && typeof ev.pointerId === 'number' && ev.pointerId !== pointerId) return;
+      lastClientX = ev.clientX;
+      lastClientY = ev.clientY;
       const rawDelta = (axis === 'x' ? ev.clientX : ev.clientY) - startCoord;
       const delta = rawDelta / zoom;
       const next = clamp(Math.round(startSize + (invert ? -delta : delta)));
@@ -130,6 +167,7 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
+      document.removeEventListener('pointermove', onMove);
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       document.removeEventListener('pointerup', onUp);
@@ -137,10 +175,14 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
       window.removeEventListener('blur', abortCleanup);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('keydown', onKeyDown, true);
+      if (pointerId !== null) {
+        try { handleEl?.releasePointerCapture?.(pointerId); } catch {}
+      }
       if (restoreDom && el && !useLiveSheet) {
         if (prevInlineVal) el.style.setProperty(prop, prevInlineVal, prevInlinePrio);
         else el.style.removeProperty(prop);
       }
+      hideDragBadge();
       resizeSession.release();
       if (!hasLiveSlot) setIsDragging(false);
       if (activeCleanupRef.current === abortCleanup) activeCleanupRef.current = null;
@@ -183,6 +225,9 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
         sizeRef.current = latest;
         setSize(latest);
       }
+      if (effectiveDimKey) {
+        setLayoutDim(effectiveDimKey, latest);
+      }
       if (storageKey) {
         try { localStorage.setItem(storageKey, String(latest)); } catch {}
       }
@@ -191,6 +236,7 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
     };
 
     activeCleanupRef.current = abortCleanup;
+    document.addEventListener('pointermove', onMove);
     document.addEventListener('mousemove', onMove);
     document.addEventListener('mouseup', onUp);
     document.addEventListener('pointerup', onUp);
@@ -198,7 +244,7 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
     window.addEventListener('blur', abortCleanup);
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('keydown', onKeyDown, true);
-  }, [axis, invert, liveSlot, storageKey, targetRef]);
+  }, [axis, effectiveDimKey, invert, liveSlot, storageKey, targetRef]);
 
   const resetSize = useCallback(() => {
     const { min: curMin, max: curMax, initial: curInitial } = boundsRef.current;
@@ -212,17 +258,21 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, invert
     if (el) el.style.setProperty(prop, `${rendered}px`, 'important');
     sizeRef.current = rawInitial;
     setSize(rawInitial);
+    if (effectiveDimKey) {
+      setLayoutDim(effectiveDimKey, null);
+    }
     if (storageKey) {
       try { localStorage.setItem(storageKey, String(rawInitial)); } catch {}
     }
     try { window.dispatchEvent(new Event('cgui:resize-end')); } catch {}
-  }, [axis, storageKey, targetRef]);
+  }, [axis, effectiveDimKey, storageKey, targetRef]);
 
   return [size, onMouseDown, resetSize, isDragging];
 }
 
 export function Splitter({
   onMouseDown,
+  onPointerDown,
   onDoubleClick,
   axis = 'x',
   title,
@@ -240,7 +290,7 @@ export function Splitter({
   }, []);
 
   const handleDown = useCallback((e) => {
-    if (e.button !== 0 || e.ctrlKey) return;
+    if (e.pointerType !== 'touch' && (e.button !== 0 || e.ctrlKey)) return;
     dragCleanupRef.current?.();
     try { flushSync(() => setDragging(true)); } catch { setDragging(true); }
     const cleanup = () => {
@@ -269,15 +319,16 @@ export function Splitter({
     window.addEventListener('blur', onUp);
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('keydown', onEsc, true);
-    onMouseDown?.(e);
-  }, [onMouseDown]);
+    if (onPointerDown) onPointerDown(e);
+    else onMouseDown?.(e);
+  }, [onMouseDown, onPointerDown]);
   return (
     <div
       role="separator"
       aria-orientation={isVert ? 'vertical' : 'horizontal'}
       aria-label={ariaLabel}
       data-testid={testId}
-      onMouseDown={handleDown}
+      onPointerDown={handleDown}
       onDoubleClick={onDoubleClick}
       data-cgui-resizer={axis}
       style={style}

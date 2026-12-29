@@ -64,12 +64,12 @@ export function SettingsProjectsTab({
     [projects, filtered, selectedHash],
   );
 
-  // 加载当前所选工作区的信任态（本机态调用 /api/workspace-trust）
+  // 加载当前所选工作区的信任态（本机态调用 GET /api/workspace-trust?cwd=...）
   useEffect(() => {
     const dir = selected?.path;
     if (!dir || isRestricted || dir.startsWith('~')) return undefined;
     let alive = true;
-    fetch(`/api/workspace-trust?dir=${encodeURIComponent(dir)}`)
+    fetch(`/api/workspace-trust?cwd=${encodeURIComponent(dir)}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (alive && d) {
@@ -83,7 +83,7 @@ export function SettingsProjectsTab({
   const trustInfo = selected ? trustMap[selected.hash] : null;
 
   const handleToggleTrust = async () => {
-    if (!selected?.path || isRestricted || !isLocal) return;
+    if (!selected?.path || isRestricted || !isLocal || trustInfo?.trusted) return;
     setTrustBusy(true);
     setTrustNotice('');
     setError('');
@@ -92,8 +92,8 @@ export function SettingsProjectsTab({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          directory: selected.path,
-          root: trustInfo?.root || selected.path,
+          cwd: selected.path,
+          ...(trustInfo?.root ? { expectRoot: trustInfo.root } : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -247,23 +247,34 @@ export function SettingsProjectsTab({
           </div>
 
           <div className="settings-group-card space-y-2.5">
-            <div className="text-[0.8125rem] font-medium text-ink font-body">工作区操作</div>
-            <div className="text-[0.75rem] text-ink-faint font-body leading-relaxed">
-              信任态写入本机工作区信任记录并与 Claude Code 命令行共享；项目级 MCP 与权限规则可直达对应设置页查看与配置。
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[0.8125rem] font-medium text-ink font-body">工作区信任态</div>
+                <div className="text-[0.75rem] text-ink-faint font-body leading-relaxed mt-0.5">
+                  信任态写入本机工作区信任记录并与 Claude Code 命令行共享；项目级 MCP 与权限规则可直达对应设置页查看与配置。
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(trustInfo?.trusted)}
+                aria-label="信任此工作区"
+                data-testid="project-trust-toggle"
+                disabled={!isLocal || isRestricted || trustBusy || Boolean(trustInfo?.trusted)}
+                onClick={() => { void handleToggleTrust(); }}
+                title={isRestricted ? '公网受限模式禁止修改信任态' : (trustInfo?.trusted ? '该工作区已信任' : '点击信任此工作区')}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-55 disabled:cursor-not-allowed ${
+                  trustInfo?.trusted ? 'bg-accent border-accent' : 'bg-canvas-deep border-canvas-sunken cursor-pointer'
+                }`}
+              >
+                <span
+                  className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                    trustInfo?.trusted ? 'translate-x-4' : 'translate-x-0.5'
+                  }`}
+                />
+              </button>
             </div>
             <div className="flex items-center gap-2 flex-wrap">
-              {!trustInfo?.trusted && (
-                <button
-                  type="button"
-                  disabled={!isLocal || isRestricted || trustBusy}
-                  onClick={() => { void handleToggleTrust(); }}
-                  title={isRestricted ? '公网受限模式禁止修改信任态' : '信任此工作区'}
-                  className="btn-accent h-7 px-3 text-[0.75rem] font-body inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
-                >
-                  <ShieldCheck size={12} />
-                  {trustBusy ? '写入中…' : '信任此工作区'}
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => onJumpTab?.('mcp')}

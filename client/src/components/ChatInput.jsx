@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Loader2, Square, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff, Activity, Target, Clock, CornerLeftUp, FileText } from './Icon.jsx';
-import { useAtomicIconGroup } from '../hooks/useAtomicIconGroup.js';
+import { Send, Loader2, Square, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff, Activity, Target, Clock, CornerLeftUp, FileText, AlertTriangle } from './Icon.jsx';
+import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
+import { isImeKeydown } from '../utils/imeGuard.js';
 import { useXsEnabled, useXsInbox } from '../utils/xsession.js';
 import { visiblePlanItems } from '../utils/plan.js';
 import { fetchWorkspaceTrust, onWorkspaceTrustChange, ensureWorkspaceTrusted } from '../utils/workspaceTrust'; // r249a
@@ -339,18 +340,20 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   const [attachmentError, setAttachmentError] = useState('');
   const [dragging, setDragging] = useState(false);
   const [zoomImage, setZoomImage] = useState(null); // #7 单击放大的图片附件
-  // Layout C 输入框上方状态胶囊条：
-  // · 会话监控默认收起，点击原地向上展开；
-  // · 审批(PermissionPrompt)与跨会话(XsInbox)有待处理时默认展开，点击胶囊可一键收起/再展开；
-  //   当新增待处理条目到达时自动恢复展开，防止漏看阻塞性审批。
+  // Layout C / r349 M3 输入框上方状态胶囊条：
+  // · 非阻断研发抽屉（会话监控 / 目标 / 待办 / 计划 / 排队）默认收起，点击对应胶囊互斥向上展开，保持输入区零位移；
+  // · 阻断审批(PermissionPrompt)与跨会话(XsInbox)有待处理时默认展开，新增条目自动展开防遗漏。
   const [monitorOpen, setMonitorOpen] = useState(false);
   const monitorGroupsBySessionRef = useRef(new Map());
   const [permFolded, setPermFolded] = useState(false);
   const [xsFolded, setXsFolded] = useState(false);
-  const [goalFolded, setGoalFolded] = useState(false);
-  const [todoFolded, setTodoFolded] = useState(false);
-  const [queueFolded, setQueueFolded] = useState(false);
+  const [goalFolded, setGoalFolded] = useState(true);
+  const [todoFolded, setTodoFolded] = useState(true);
+  const [queueFolded, setQueueFolded] = useState(true);
+  const [userTaHeight, setUserTaHeight] = useState(() => getLayoutDim('compTaH', null));
+  const chatMode = useStore((s) => s.chatMode);
   const composerColRef = useRef(null);
+  const drawerStackRef = useRef(null);
   const pillsRef = useRef(null);
   const xsEnabled = useXsEnabled();
   const xsItems = useXsInbox(sessionId);
@@ -398,19 +401,54 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     setMonitorOpen(false);
     setPermFolded(false);
     setXsFolded(false);
-    setGoalFolded(false);
-    setTodoFolded(false);
-    setQueueFolded(false);
+    setGoalFolded(true);
+    setTodoFolded(true);
+    setQueueFolded(true);
   }, [permKey]);
   const visiblePlanCount = visiblePlanItems(plans, plan).length;
   const todoTotal = Array.isArray(todos) ? todos.length : 0;
   const todoDone = todoTotal > 0 ? todos.filter((t) => t.status === 'completed').length : 0;
   const visibleQueueCount = queueItems.filter((q) => !q.hidden && !isSteeringItem(q)).length;
-  const pillsIconOnly = useAtomicIconGroup(
-    pillsRef,
-    [sessionActiveAgentsCount, sessionActiveBgCount, sessionSideBranchCount, !!goal, visiblePlanCount, todoTotal, todoDone, xsCount, visibleQueueCount, pendingPermCount],
-    { availRef: composerColRef, hysteresis: 10 },
-  );
+  const isActiveGoal = Boolean(goal && goal.text && !goal.met);
+
+  // r349 M3: 监听一键重置列宽，同步恢复默认输入框高度
+  useEffect(() => {
+    const onResetDims = () => {
+      setUserTaHeight(null);
+      document.documentElement?.style?.removeProperty('--cgui-dim-comp-ta-h');
+    };
+    window.addEventListener('cgui:layout-dims-reset', onResetDims);
+    return () => window.removeEventListener('cgui:layout-dims-reset', onResetDims);
+  }, []);
+
+  // r349 M3: 顶缘 6px 调高柄（38–220px，向上拖动 scaleY=-1 增高，双击复位默认自适应高度）
+  const { handleProps: taResizerProps } = useBoundaryDrag({
+    axis: 'y',
+    dimKeyY: 'compTaH',
+    cssVarY: '--cgui-dim-comp-ta-h',
+    minY: 38,
+    maxY: 220,
+    defaultValueY: 46,
+    scaleY: -1,
+    cursor: 'ns-resize',
+    getStartValueY: () => {
+      if (Number.isFinite(userTaHeight)) return userTaHeight;
+      const cur = textareaRef.current?.offsetHeight || 46;
+      return Math.max(38, Math.min(220, Math.round(cur)));
+    },
+    onChange: (_x, nextH) => {
+      if (textareaRef.current && Number.isFinite(nextH)) {
+        textareaRef.current.style.height = `${nextH}px`;
+      }
+    },
+    onCommit: (_x, nextH) => {
+      if (Number.isFinite(nextH)) setUserTaHeight(nextH);
+    },
+    onReset: () => {
+      setUserTaHeight(null);
+      document.documentElement?.style?.removeProperty('--cgui-dim-comp-ta-h');
+    },
+  });
   const sessions = useStore((s) => s.sessions);
   // @ 引用面板的上下文:优先本窗格会话,回落全局选中项目(per-pane 不串扰)。
   // 两个选择器各自只返回字符串(不返回对象),避免 zustand 新引用重渲。
@@ -459,6 +497,34 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   const paneIsActive = useStore((s) => (s.paneCount || 1) === 1 || (s.activeTabIndex || 0) === (tabIndex ?? 0));
   const textareaRef = useRef(null);
   const fileInputRef = useRef(null);
+
+  // r349 M3: Cmd/Ctrl+4 路由开关当前焦点窗格的向上会话监控抽屉
+  useEffect(() => {
+    const onToggleMonitor = (e) => {
+      const targetTab = e?.detail?.tabIndex;
+      if (targetTab !== undefined && targetTab !== null) {
+        if (targetTab !== (tabIndex ?? 0)) return;
+      } else if (!paneIsActive) {
+        return;
+      }
+      setMonitorOpen((v) => !v);
+    };
+    window.addEventListener('cgui:toggle-session-monitor', onToggleMonitor);
+    return () => window.removeEventListener('cgui:toggle-session-monitor', onToggleMonitor);
+  }, [paneIsActive, tabIndex]);
+
+  // r349 M3: 会话监控向上抽屉打开时 Esc 单层退场（先过 IME 与高层弹窗/确认框/弹层/居中设置让行）
+  useEffect(() => {
+    if (!monitorOpen || !paneIsActive) return undefined;
+    const onDrawerEsc = (e) => {
+      if (e.key !== 'Escape' || e.repeat || isImeKeydown(e)) return;
+      if (document.querySelector('[data-cgui-settings-modal="1"], [data-cgui-confirm], [data-cgui-submodal="1"], [data-cgui-popover-open="1"], [data-cgui-modelpick], [data-cgui-skin-dialog]')) return;
+      e.stopPropagation();
+      setMonitorOpen(false);
+    };
+    document.addEventListener('keydown', onDrawerEsc, true);
+    return () => document.removeEventListener('keydown', onDrawerEsc, true);
+  }, [monitorOpen, paneIsActive]);
   // @ 引用选择器(Tutti 式上下文引用):光标前出现 `@xxx` 时弹出,文件 tab 插入
   // `@相对路径`(CLI 原生 @ 语法读文件),会话 tab 把该会话导出为精简 md 后插入 `@绝对路径`。
   // 状态机在 hooks/useAtRef.js,与首页输入框共用。
@@ -849,19 +915,47 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   const slashTyped = text.startsWith('/');
   useEffect(() => { if (slashTyped) loadCommandsRef.current?.(); }, [slashTyped]);
 
-  // Auto-resize textarea. When empty, pin to a single line: an empty textarea's
-  // scrollHeight still counts the (long, wrappable) placeholder, so in a narrow
-  // split pane the placeholder wraps to 2 lines and inflates the resting height.
-  // Only grow to fit real content.
+  // Auto-resize textarea. 若用户已通过上缘调高柄手调 compTaH，保持手调高（38–220px）；双击复位后恢复自动按内容增高。
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    if (Number.isFinite(userTaHeight)) {
+      el.style.height = `${Math.max(38, Math.min(220, userTaHeight))}px`;
+      return;
+    }
     el.style.height = 'auto';
-    // Use el.value (not React `text`) so mid-IME-composition content — which the
-    // DOM holds before onChange commits it to state — still sizes correctly and
-    // doesn't snap back to 24px under the caret.
-    el.style.height = (el.value ? Math.min(el.scrollHeight, 200) : 24) + 'px';
-  }, [text]);
+    el.style.height = (el.value ? Math.max(38, Math.min(el.scrollHeight, 220)) : 38) + 'px';
+  }, [text, userTaHeight]);
+
+  // r349 M3: 仅测量向上抽屉栈自身实测高度，将 --cgui-drawer-pad-b 写入窗格根壳供内部滚区消息列表底部留白，
+  // 绝不触碰外层滚区高度观测壳，从物理上彻底切断 ResizeObserver 震荡死循环。
+  const hasVisibleQueue = !queueFolded && visibleQueueCount > 0;
+  const hasVisiblePerm = !permFolded && pendingPermCount > 0;
+  const hasVisibleXs = !chatMode && !xsFolded && xsCount > 0;
+  const hasVisibleTodoOrPlan = !chatMode && !todoFolded && (todoTotal > 0 || visiblePlanCount > 0);
+  const hasVisibleGoal = (!chatMode && !goalFolded && !!goal) || (chatMode && isActiveGoal);
+  const hasVisibleMonitor = !chatMode && monitorOpen;
+  const hasAnyDrawerContent = hasVisiblePerm || hasVisibleXs || hasVisibleTodoOrPlan || hasVisibleGoal || hasVisibleMonitor || hasVisibleQueue;
+
+  useEffect(() => {
+    const shell = composerColRef.current?.closest?.('[data-cgui-pane-shell]');
+    if (!shell) return undefined;
+    const syncPad = () => {
+      const h = drawerStackRef.current ? Math.round(drawerStackRef.current.offsetHeight || 0) : 0;
+      shell.style.setProperty('--cgui-drawer-pad-b', h > 0 ? `${h + 12}px` : '0px');
+    };
+    syncPad();
+    const stackEl = drawerStackRef.current;
+    if (!stackEl || typeof ResizeObserver === 'undefined') {
+      return () => { shell.style.setProperty('--cgui-drawer-pad-b', '0px'); };
+    }
+    const ro = new ResizeObserver(syncPad);
+    ro.observe(stackEl);
+    return () => {
+      ro.disconnect();
+      shell.style.setProperty('--cgui-drawer-pad-b', '0px');
+    };
+  }, [hasAnyDrawerContent, monitorOpen, permFolded, xsFolded, goalFolded, todoFolded, queueFolded, chatMode]);
 
   // 大小写不敏感的整串前缀匹配 + 第三方端点下不兼容命令沉底(与首页同一份实现)。
   const filteredCommands = filterSlashCommands(commands, text, isAnthropic);
@@ -1196,29 +1290,9 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   filePickRef.current = handleFilePick;
 
   return (
-    <div>
-      {/* Permission popup — sits ABOVE the composer (Claude Desktop style),
-          filtered to the active session. No-op when no requests pending. */}
-      {/* 权限/计划确认卡片：有待审批时默认展开，点击胶囊「审批」可收起/再展开 */}
-      {!permFolded && (
-        <PermissionPrompt
-          sessionId={sessionId}
-          tabIndex={tabIndex}
-          onAutoContinue={onAutoContinue}
-          onExecutePlan={() => {
-            // 批准计划 → 只同步本会话 GUI 档位为 acceptEdits。SDK 引擎下模型在同一回合内
-            // 继续执行(approvePlan 已 allow ExitPlanMode + 切活跃 query 档位),无需另起回合。
-            // (旧裸 CLI 因 headless plan 无法原进程内续跑才 respawn,迁 SDK 后去掉。)
-            setPermissionMode('acceptEdits', permKey);
-          }}
-        />
-      )}
-      {/* r250 T5:电脑操控确认卡(模型申请新授权时弹在本会话对话区底部)。 */}
-      <CuAccessCard sessionId={sessionId} />
-      {/* r151b:跨会话消息卡片区(与权限卡同在输入框上方);有待处理时默认展开，点击胶囊「跨会话」可收起/再展开。 */}
-      {!xsFolded && <XsInbox sessionId={sessionId} onSend={onSend} />}
+    <div className="shrink-0">
       {editingResend && (
-        <div className="px-6 pt-3">
+        <div className="px-6 pt-2">
           <div className="max-w-[var(--content-max)] mx-auto flex items-center justify-between gap-3 rounded-lg border border-accent/30 bg-accent/8 px-3 py-2 text-[0.8125rem] text-accent font-body">
             <span className="flex items-center gap-1.5">
               <Pencil size={13} /> 正在编辑重发 · 发送后才会回退到此处，历史尚未改动
@@ -1228,7 +1302,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         </div>
       )}
       {rcLocked && (
-        <div className="px-6 pt-3">
+        <div className="px-6 pt-2">
           <div className="max-w-[var(--content-max)] mx-auto flex items-center justify-between gap-3 rounded-lg border cg-tone-ok px-3 py-2 text-[0.8125rem] font-body">
             <span className="flex items-center gap-1.5">
               <Smartphone size={14} /> 已交给手机远程控制 · 输入框已锁定以避免双写
@@ -1242,8 +1316,164 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           </div>
         </div>
       )}
-    <div className="chat-input-shell px-4 py-4">
-      <div ref={composerColRef} className="max-w-[var(--content-max)] mx-auto relative">
+    <div className="chat-input-shell px-4 pt-2 pb-3">
+      <div ref={composerColRef} data-cgui="composer" className="max-w-[var(--content-max)] mx-auto relative">
+        {/* r349 M3: 绝对定位硬天花板向上抽屉栈（锚定胶囊栏正上方，展开/收起零推挤 Δy === 0.0px，
+            React 条件渲染严格分离「必答阻断态」与「非阻断研发抽屉」保纯聊天零死锁） */}
+        <div
+          ref={drawerStackRef}
+          data-testid="upward-drawer-stack"
+          className={`cgui-upward-drawer-stack ${hasAnyDrawerContent ? '' : 'pointer-events-none'}`}
+        >
+          {/* 1) 必答阻断态与可控状态（纯聊天模式强制保留显露防死锁） */}
+          {!permFolded && (
+            <PermissionPrompt
+              sessionId={sessionId}
+              tabIndex={tabIndex}
+              onAutoContinue={onAutoContinue}
+              onExecutePlan={() => {
+                setPermissionMode('acceptEdits', permKey);
+              }}
+            />
+          )}
+          <CuAccessCard sessionId={sessionId} />
+
+          {/* 排队列表迁入向上抽屉栈：点击「排队」胶囊向上展开，不推挤输入框 */}
+          {!queueFolded && visibleQueueCount > 0 && (
+            <div data-testid="queue-bar" className="rounded-xl bg-[var(--cgui-surface-elevated)] border border-accent/25 shadow-popover text-[0.75rem] font-body overflow-hidden">
+              <div className="px-3 py-1.5 flex items-center gap-2 border-b border-accent/15 bg-accent/6">
+                <Send size={11} className="text-accent shrink-0" />
+                <span className="text-ink-soft flex-1" title={QUEUE_BAR_NOTE}>
+                  {queueItems.some((q) => q.steerState === 'needs-review' && q.holdReason)
+                    ? '自动发送没有完成，已暂停后续队列'
+                    : queueItems.some((q) => q.steerState === 'needs-review' || q.steerState === 'claiming')
+                    ? '并入结果无法确认，已暂停后续队列'
+                    : <><b data-testid="queue-count">{visibleQueueCount}</b> 条消息已排队 · 当前回复完成后自动发出</>}
+                </span>
+                {onAccelerate && (
+                  <button
+                    type="button"
+                    onClick={onAccelerate}
+                    disabled={!canSteer || firstSteerableIndex(queueItems) < 0}
+                    className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent-hover disabled:opacity-40 disabled:hover:bg-accent inline-flex items-center gap-1"
+                    title={steerBlockTitle(canSteer, queueItems)}
+                  >
+                    <Zap size={11} className="shrink-0" />
+                    <span>并入</span>
+                  </button>
+                )}
+              </div>
+              <ul className="divide-y divide-accent/10">
+                {queueItems.map((q, i) => {
+                  if (q.hidden) return null;
+                  const label = q.text || q.opts?.displayText || '';
+                  return (
+                  <li key={q.queueId || `${q.queuedAt}-${i}`} data-testid="queue-item" className="px-3 py-1.5 flex items-start gap-2 group hover:bg-accent/5">
+                    <span className="text-[0.75rem] text-ink-faint font-mono shrink-0 mt-0.5">#{i + 1}</span>
+                    <div className="flex-1 min-w-0">
+                      <span className={`block truncate leading-snug ${isSteeringItem(q) ? 'text-ink-faint' : 'text-ink-soft'}`} title={label}>{label}</span>
+                      {isSteeringItem(q) && (
+                        <span className="text-[0.75rem] text-ink-faint inline-flex items-baseline gap-1" title={STEER_WAIT_NOTE}>
+                          已并入当前回合，等待模型读到它
+                          <ElapsedTime startedAt={q.delivery.at ?? q.queuedAt} />
+                        </span>
+                      )}
+                      {isDelivered(q) && deliveryStatusText(q, reconcileBusyBy) && (
+                        <span className="block text-[0.75rem] text-amber-700 whitespace-normal">{deliveryStatusText(q, reconcileBusyBy)}</span>
+                      )}
+                      {q.steerState === 'claiming' && <span className="text-[0.75rem] text-amber-700">正在安全取回…</span>}
+                      {q.steerState === 'kept' && <span className="text-[0.75rem] text-ink-faint">已保留，不会自动发送</span>}
+                      {q.steerState === 'bg-sending' && <span className="text-[0.75rem] text-amber-700">正在自动发出…</span>}
+                      {q.steerState === 'needs-review' && q.holdReason && (
+                        <span className="block text-[0.75rem] text-amber-700 whitespace-normal">{holdReasonText(q.holdReason.code, q.holdReason.detail)}</span>
+                      )}
+                    </div>
+                    <div className="shrink-0 flex items-center gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity">
+                      {q.steerState === 'needs-review' && (
+                        <>
+                          <button
+                            onClick={() => claimQueueItem(q)}
+                            className="px-2 py-1 hover:bg-accent/15 rounded text-[0.75rem] text-accent"
+                            aria-label="取回为新消息"
+                          >
+                            取回为新消息
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => useStore.getState().settleSteer(permKey, q.queueId, 'kept')}
+                            className="px-2 py-1 hover:bg-accent/15 rounded text-[0.75rem] text-ink-faint"
+                            aria-label="保留不发"
+                          >
+                            保留不发
+                          </button>
+                        </>
+                      )}
+                      {onEditFromQueue && !isAutoContinueItem(q) && !isSteerBarrier(q) && (!isDelivered(q) || q.delivery.state === 'queued') && (
+                        <button
+                          onClick={() => onEditFromQueue(q.queueId)}
+                          className="p-1 hover:bg-accent/15 rounded"
+                          title="取出到输入框重新编辑"
+                        >
+                          <Pencil size={11} className="text-accent" />
+                        </button>
+                      )}
+                      {onRemoveFromQueue && (!isSteerBarrier(q) || q.steerState === 'needs-review')
+                        && (!isDelivered(q) || q.delivery.state === 'queued' || q.delivery.state === 'reconcile') && (
+                        <button
+                          data-testid="queue-item-delete"
+                          onClick={async () => {
+                            if (isDelivered(q) && q.delivery.state === 'reconcile') {
+                              const ok = await confirmDialog(QUEUE_NOTICE.reconcileDeleteConfirm, { danger: true, confirmText: '删除', cancelText: '取消' });
+                              if (!ok) return;
+                            } else if (q.steerState === 'needs-review' || q.steerState === 'kept') {
+                              const ok = await confirmDialog(
+                                '删除后不可恢复。若这条消息其实已被模型接收，删除不影响已进行的回合。确认删除？',
+                                { danger: true },
+                              );
+                              if (!ok) return;
+                            }
+                            onRemoveFromQueue(q.queueId);
+                          }}
+                          className="p-1 hover:bg-[var(--cg-err-bg)] rounded"
+                          title="从队列删除"
+                        >
+                          <X size={11} className="text-ink-faint hover:text-[var(--cg-err-ink)]" />
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+
+          {/* 纯聊天模式下若存在活跃 /goal 循环，保留最小可控停止入口防失控 */}
+          {chatMode && isActiveGoal && (
+            <GoalBar key={`goal-pure-${permKey || 'global'}`} permKey={permKey || 'global'} goal={goal} onSend={onSend} />
+          )}
+
+          {/* 2) 非阻断研发抽屉（纯聊天模式直接卸载，完整研发模式按胶囊状态展示） */}
+          {!chatMode && (
+            <>
+              {!xsFolded && <XsInbox sessionId={sessionId} onSend={onSend} />}
+              {!todoFolded && (
+                <TodoPanel key={`todo-${permKey || 'global'}`} planKey={permKey || 'global'} todos={todos} plan={plan} plans={plans} isStreaming={isStreaming || agentsWorking || bgWorking} defaultExpanded />
+              )}
+              {!goalFolded && (
+                <GoalBar key={`goal-${permKey || 'global'}`} permKey={permKey || 'global'} goal={goal} onSend={onSend} />
+              )}
+              <SessionMonitorDrawer
+                open={monitorOpen}
+                onClose={() => setMonitorOpen(false)}
+                sessionId={sessionId}
+                tabIndex={tabIndex ?? 0}
+                groupStateBySessionRef={monitorGroupsBySessionRef}
+              />
+            </>
+          )}
+        </div>
+
         {/* Slash command dropdown(外观在 SlashCommandMenu.jsx,与首页共用) */}
         {showCommands && (
           <SlashCommandMenu
@@ -1259,14 +1489,13 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         {/* @ 引用选择器:文件 / 会话 两个 tab(Tab 键切换),把选中项作为上下文引用插入输入框 */}
         <AtRefPanel {...at.panelProps} />
 
-
-        {/* CI-4/r63:无视觉模型下挂了图片 → 提前提示(后端会剥图,不至于 400,但用户该知道) */}
+        {/* CI-4/r63:无视觉模型下挂了图片 → 提前提示 */}
         {noVision && attachments.some((a) => a.kind === 'image') && (
-          <div className="mb-2 px-2 text-[0.75rem] text-amber-700 font-body leading-snug">
-            ⚠️ 当前模型不支持图片(无视觉能力),发送时图片会被忽略、只发文本/文件；需要识图请切换到支持视觉的模型。
+          <div className="mb-2 px-2 flex items-center gap-1.5 text-[0.75rem] text-amber-700 font-body leading-snug">
+            <AlertTriangle size={12} className="shrink-0" />
+            <span>当前模型不支持图片（无视觉能力），发送时图片会被忽略、只发文本或文件；需要识图请切换到支持视觉的模型。</span>
           </div>
         )}
-        {/* Attachments — sit above the composer when present */}
         <PendingAttachmentList
           attachments={attachments}
           onRemove={removeAttachment}
@@ -1288,18 +1517,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           </div>
         )}
 
-        {/* #7 图片附件单击放大 */}
         <ImageLightbox src={zoomImage?.src} name={zoomImage?.name} path={zoomImage?.path} onClose={() => setZoomImage(null)} />
 
-        {/* 任务清单 — 紧贴输入框上方(同一列内),作为输入框的附着条而非独立悬浮面板。
-            折叠/隐藏/全完成自动折叠见 TodoPanel。key=permKey:折叠/隐藏是组件本地态,按会话
-            重挂以免跨会话串扰(每个会话独立的折叠/隐藏状态)。 */}
-        {!todoFolded && (
-          <TodoPanel key={`todo-${permKey || 'global'}`} planKey={permKey || 'global'} todos={todos} plan={plan} plans={plans} isStreaming={isStreaming || agentsWorking || bgWorking} />
-        )}
-
-        {/* 输入预测(A):回合末模型预测的下一条输入。点击建议文本直接发送;
-            铅笔=填入输入框编辑;X=忽略。新回合开始/发送时上层自动清掉。 */}
         {suggestion && !isStreaming && !rcLocked && (
           <div className="mb-2 flex items-center gap-1 animate-fade-in">
             <button
@@ -1331,146 +1550,173 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           </div>
         )}
 
-        {/* r30:goal 常驻条 —— 有生效中的 /goal 时显示在 composer 正上方。与任务清单/
-            已批准计划同列叠加(顺序:计划 → 任务清单 → 目标条 → 输入框)。key=permKey:
-            分屏各窗格各挂各的,切会话即重置编辑态。 */}
-        {!goalFolded && (
-          <GoalBar key={`goal-${permKey || 'global'}`} permKey={permKey || 'global'} goal={goal} onSend={onSend} />
+        {/* r349 M3: 输入框上方统一状态胶囊条 —— 锁定单行不折行横向滚动（窄分屏零折行顶高）；
+            纯聊天模式仅留必答阻断/排队/活跃目标停止胶囊 */}
+        {(!chatMode || pendingPermCount > 0 || visibleQueueCount > 0 || isActiveGoal) && (
+          <div
+            ref={pillsRef}
+            data-cgui="composer-status-pills"
+            data-cgui-group="composer-pills"
+            className="cgui-composer-pills-scroll gap-1.5 mb-2"
+          >
+            {!chatMode && (
+              <button
+                type="button"
+                data-testid="session-monitor-toggle"
+                data-tour="session-monitor"
+                onClick={() => {
+                  setMonitorOpen((v) => {
+                    const next = !v;
+                    if (next) { setGoalFolded(true); setTodoFolded(true); setQueueFolded(true); }
+                    return next;
+                  });
+                }}
+                aria-expanded={monitorOpen}
+                title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子智能体 / ${sessionActiveBgCount} 个后台任务 / ${sessionSideBranchCount} 条支线会话）`}
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1.5 transition-colors shrink-0 whitespace-nowrap ${
+                  monitorOpen
+                    ? 'border-[var(--cgui-brand)] bg-[var(--cgui-brand-soft)] text-[var(--cgui-brand)] font-medium'
+                    : (sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0 || sessionSideBranchCount > 0)
+                      ? 'border-accent/50 bg-accent/10 text-accent font-medium hover:bg-accent/15'
+                      : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
+                }`}
+              >
+                <Activity size={11} className="shrink-0" />
+                <span className="whitespace-nowrap">
+                  {sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0 || sessionSideBranchCount > 0
+                    ? <>会话监控 · 子智能体 <span className="font-mono tabular-nums">{sessionActiveAgentsCount}</span> · 后台 <span className="font-mono tabular-nums">{sessionActiveBgCount}</span>{sessionSideBranchCount > 0 ? <> · 支线 <span className="font-mono tabular-nums">{sessionSideBranchCount}</span></> : null}</>
+                    : '会话监控'}
+                </span>
+              </button>
+            )}
+            {!chatMode && goal && (
+              <button
+                type="button"
+                onClick={() => {
+                  setGoalFolded((v) => {
+                    const nextFolded = !v;
+                    if (!nextFolded) { setMonitorOpen(false); setTodoFolded(true); setQueueFolded(true); }
+                    return nextFolded;
+                  });
+                }}
+                aria-pressed={!goalFolded}
+                title={goalFolded ? '展开目标条 (/goal)' : '收起目标条 (/goal)'}
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !goalFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+                }`}
+              >
+                <Target size={11} className="shrink-0" />
+                <span className="whitespace-nowrap">目标</span>
+              </button>
+            )}
+            {!chatMode && visiblePlanCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setTodoFolded((v) => {
+                    const nextFolded = !v;
+                    if (!nextFolded) { setMonitorOpen(false); setGoalFolded(true); setQueueFolded(true); }
+                    return nextFolded;
+                  });
+                }}
+                aria-pressed={!todoFolded}
+                title={`已批准计划 (${visiblePlanCount}) — 点击切换展开/收起`}
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+                }`}
+              >
+                <FileText size={11} className="shrink-0" />
+                <span className="whitespace-nowrap">计划{visiblePlanCount > 1 ? ` ${visiblePlanCount}` : ''}</span>
+              </button>
+            )}
+            {!chatMode && todoTotal > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setTodoFolded((v) => {
+                    const nextFolded = !v;
+                    if (!nextFolded) { setMonitorOpen(false); setGoalFolded(true); setQueueFolded(true); }
+                    return nextFolded;
+                  });
+                }}
+                aria-pressed={!todoFolded}
+                title={`待办任务 ${todoDone}/${todoTotal} — 点击切换展开/收起`}
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+                }`}
+              >
+                <ClipboardList size={11} className="shrink-0" />
+                <span className="whitespace-nowrap">待办 <span className="font-mono tabular-nums">{todoDone}/{todoTotal}</span></span>
+              </button>
+            )}
+            {!chatMode && xsCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setXsFolded((v) => !v)}
+                aria-pressed={!xsFolded}
+                title={`跨会话待处理消息 (${xsCount}) — 点击一键收起/展开`}
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !xsFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'cg-tone-warn'
+                }`}
+              >
+                <CornerLeftUp size={11} className="shrink-0" />
+                <span className="whitespace-nowrap">跨会话 <span className="font-mono tabular-nums">{xsCount}</span></span>
+              </button>
+            )}
+            {visibleQueueCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQueueFolded((v) => {
+                    const nextFolded = !v;
+                    if (!nextFolded) { setMonitorOpen(false); setGoalFolded(true); setTodoFolded(true); }
+                    return nextFolded;
+                  });
+                }}
+                aria-pressed={!queueFolded}
+                title={`排队消息 (${visibleQueueCount}) — 点击切换展开/收起`}
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !queueFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
+                }`}
+              >
+                <Clock size={11} className="shrink-0" />
+                <span className="whitespace-nowrap">排队 <span className="font-mono tabular-nums">{visibleQueueCount}</span></span>
+              </button>
+            )}
+            {pendingPermCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setPermFolded((v) => !v)}
+                aria-pressed={!permFolded}
+                title={`待审批权限请求 (${pendingPermCount}) — 点击一键收起/展开`}
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                  !permFolded ? 'border-amber-500/60 bg-amber-500/15 text-amber-700 font-medium' : 'border-amber-500 bg-amber-500 text-white font-medium animate-pulse'
+                }`}
+              >
+                <Shield size={11} className="shrink-0" />
+                <span className="whitespace-nowrap">审批 <span className="font-mono tabular-nums">{pendingPermCount}</span></span>
+              </button>
+            )}
+          </div>
         )}
 
-        {/* Layout C 会话监控抽屉：双独立折叠分组（子智能体 / 后台任务），按会话持久化折展偏好 */}
-        <SessionMonitorDrawer
-          open={monitorOpen}
-          onClose={() => setMonitorOpen(false)}
-          sessionId={sessionId}
-          tabIndex={tabIndex ?? 0}
-          groupStateBySessionRef={monitorGroupsBySessionRef}
-        />
-
-        {/* Layout C 输入框上方统一状态胶囊组：最左侧固定为「会话监控」，整组接入 useAtomicIconGroup 原子退化 */}
+        {/* r349 M3: cds-card 16px 圆角悬浮一体笺 + 顶缘 6px 调高柄（38–220px，双击复位） */}
         <div
-          ref={pillsRef}
-          data-cgui-group="composer-pills"
-          className={`flex items-center gap-1.5 mb-2 overflow-hidden${pillsIconOnly ? ' group-icon-only' : ''}`}
-        >
-          <button
-            type="button"
-            data-testid="session-monitor-toggle"
-            data-tour="session-monitor"
-            onClick={() => setMonitorOpen((v) => !v)}
-            aria-expanded={monitorOpen}
-            title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子智能体 / ${sessionActiveBgCount} 个后台任务 / ${sessionSideBranchCount} 条支线会话）`}
-            className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-body flex items-center gap-1.5 transition-colors shrink-0 ${
-              monitorOpen
-                ? 'border-accent bg-accent text-on-accent font-medium'
-                : (sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0 || sessionSideBranchCount > 0)
-                  ? 'border-accent/50 bg-accent/10 text-accent font-medium hover:bg-accent/15'
-                  : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
-            }`}
-          >
-            <Activity size={11} className="shrink-0" />
-            <span className="ctrl-label whitespace-nowrap">
-              {sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0 || sessionSideBranchCount > 0
-                ? <>会话监控 · 子智能体 <span className="font-mono tabular-nums">{sessionActiveAgentsCount}</span> · 后台 <span className="font-mono tabular-nums">{sessionActiveBgCount}</span>{sessionSideBranchCount > 0 ? <> · 支线 <span className="font-mono tabular-nums">{sessionSideBranchCount}</span></> : null}</>
-                : '会话监控'}
-            </span>
-          </button>
-          {goal && (
-            <button
-              type="button"
-              onClick={() => setGoalFolded((v) => !v)}
-              aria-pressed={!goalFolded}
-              title={goalFolded ? '展开目标条 (/goal)' : '收起目标条 (/goal)'}
-              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 ${
-                !goalFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
-              }`}
-            >
-              <Target size={11} className="shrink-0" />
-              <span className="ctrl-label whitespace-nowrap">目标</span>
-            </button>
-          )}
-          {visiblePlanCount > 0 && (
-            <button
-              type="button"
-              onClick={() => setTodoFolded((v) => !v)}
-              aria-pressed={!todoFolded}
-              title={`已批准计划 (${visiblePlanCount}) — 点击切换展开/收起`}
-              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 ${
-                !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
-              }`}
-            >
-              <FileText size={11} className="shrink-0" />
-              <span className="ctrl-label whitespace-nowrap">计划{visiblePlanCount > 1 ? ` ${visiblePlanCount}` : ''}</span>
-            </button>
-          )}
-          {todoTotal > 0 && (
-            <button
-              type="button"
-              onClick={() => setTodoFolded((v) => !v)}
-              aria-pressed={!todoFolded}
-              title={`待办任务 ${todoDone}/${todoTotal} — 点击切换展开/收起`}
-              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 ${
-                !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
-              }`}
-            >
-              <ClipboardList size={11} className="shrink-0" />
-              <span className="ctrl-label whitespace-nowrap">待办 <span className="font-mono tabular-nums">{todoDone}/{todoTotal}</span></span>
-            </button>
-          )}
-          {xsCount > 0 && (
-            <button
-              type="button"
-              onClick={() => setXsFolded((v) => !v)}
-              aria-pressed={!xsFolded}
-              title={`跨会话待处理消息 (${xsCount}) — 点击一键收起/展开`}
-              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 ${
-                !xsFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'cg-tone-warn'
-              }`}
-            >
-              <CornerLeftUp size={11} className="shrink-0" />
-              <span className="ctrl-label whitespace-nowrap">跨会话 <span className="font-mono tabular-nums">{xsCount}</span></span>
-            </button>
-          )}
-          {visibleQueueCount > 0 && (
-            <button
-              type="button"
-              onClick={() => setQueueFolded((v) => !v)}
-              aria-pressed={!queueFolded}
-              title={`排队消息 (${visibleQueueCount}) — 点击切换展开/收起`}
-              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 ${
-                !queueFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
-              }`}
-            >
-              <Clock size={11} className="shrink-0" />
-              <span className="ctrl-label whitespace-nowrap">排队 <span className="font-mono tabular-nums">{visibleQueueCount}</span></span>
-            </button>
-          )}
-          {pendingPermCount > 0 && (
-            <button
-              type="button"
-              onClick={() => setPermFolded((v) => !v)}
-              aria-pressed={!permFolded}
-              title={`待审批权限请求 (${pendingPermCount}) — 点击一键收起/展开`}
-              className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 ${
-                !permFolded ? 'border-amber-500/60 bg-amber-500/15 text-amber-700 font-medium' : 'border-amber-500 bg-amber-500 text-white font-medium animate-pulse'
-              }`}
-            >
-              <Shield size={11} className="shrink-0" />
-              <span className="ctrl-label whitespace-nowrap">审批 <span className="font-mono tabular-nums">{pendingPermCount}</span></span>
-            </button>
-          )}
-        </div>
-
-        {/* 修正批#1b 两行 composer:上行整宽输入框,下行工具行
-            [权限模式▾][+附件][旁问⊙] … [发送 | 入队/转后台/停止](桌面/手机同一套)。
-            Provider/模型/力度/远程在顶栏;权限按钮文案窄容器自动缩为图标(container query)。 */}
-        <div
-          data-cgui="composer"
-          className={`chat-composer glass-capsule px-4 pt-2.5 pb-2 ${dragging ? 'ring-2 ring-accent/60' : ''}`}
+          data-cgui="composer-card"
+          className={`chat-composer cgui-cds-card px-4 pt-1 pb-2.5 ${dragging ? 'ring-2 ring-accent/60' : ''}`}
           onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
           onDragLeave={() => setDragging(false)}
           onDrop={handleDrop}
         >
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="拖动调节输入框高度（双击恢复默认）"
+            data-testid="composer-height-resizer"
+            title="拖动调节输入框高度（38–220px，双击恢复默认）"
+            className="cgui-composer-resizer -mx-2 mb-0.5"
+            {...taResizerProps}
+          />
           <ComposerFileInput inputRef={fileInputRef} onPickRef={filePickRef} />
           {!claimMode && <ComposerContextChips permKey={attKey} />}
           <textarea
@@ -1484,10 +1730,10 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             placeholder={rcLocked ? '已交给手机远程控制 · 点上方「收回控制」解锁' : (dragging ? '松开以添加图片、PDF、Office 或文本…' : '输入消息... (/ 打开命令)')}
             disabled={disabled || rcLocked}
             rows={1}
-            className="w-full bg-transparent text-[0.875rem] text-ink placeholder-ink-faint resize-none focus:outline-none font-body leading-relaxed py-1 min-h-[28px] max-h-[200px]"
+            style={Number.isFinite(userTaHeight) ? { height: `${userTaHeight}px` } : undefined}
+            className="w-full bg-transparent text-[0.875rem] text-ink placeholder-ink-faint resize-none focus:outline-none font-body leading-relaxed py-1 min-h-[38px] max-h-[220px]"
           />
-          {/* r251/r277/r325:工具行从左到右 [复合模型+思考强度][权限模式][附件][旁问](Provider/分屏/远程在顶栏)。
-              cgui-composer-tools = container query 容器:窄了逐级收窄/隐藏文字只留图标(桌面窄分屏与手机同一套自适应,见 index.css)。 */}
+          {/* r251/r277/r325:工具行从左到右 [复合模型+思考强度][权限模式][附件][旁问] */}
           <div className="cgui-composer-tools flex items-center gap-0.5 mt-1">
             <ModelSelector compact permKey={permKey} tourAnchor={paneIsActive} drop="up" variant="composer" />
             <PermissionModeSelector permKey={permKey} drop="up" tourAnchor={paneIsActive} />
@@ -1502,7 +1748,6 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             >
               <Paperclip size={15} />
             </button>
-            {/* 旁问入口:纯图标(全平台,P2.1 去文字);未读角标显示在此。 */}
             {onBtwOpen && (
               <button
                 type="button"
@@ -1521,7 +1766,6 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               </button>
             )}
             <div className="cgui-composer-spacer flex-1 min-w-[8px]" />
-            {/* 主流式中:入队(当前消息发送完后自动发出)+ 转后台。仅前台流有意义,故仍看 isStreaming。 */}
             {isStreaming && (
               <>
                 <button
@@ -1544,10 +1788,6 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 )}
               </>
             )}
-            {/* 部件②总闸:回合已结束(!working)且本会话仍有非终态后台子代理/teammate 时,
-                与发送键【并列】的独立按钮。刻意不进 working 二态(那是死锁根源):它的显隐不
-                影响发送键(仍按有文本可点),空框也绝不"既无停止又灰发送"。主流式期间 working
-                为真、本按钮不显,避免把主回合前台子代理算进 N 而误停。 */}
             {!working && bgSubagentCount > 0 && onStopBackground && (
               <button
                 data-cgui="stop-background-btn"
@@ -1559,8 +1799,6 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 <span className="cgui-action-label max-md:hidden">停止后台 {bgSubagentCount}</span>
               </button>
             )}
-            {/* 停止按钮按「工作中」显示(主流式 / 活跃子代理 / 后台任务 / 待处理授权卡),恒表明仍在
-                工作 —— 修复「等子代理或弹权限卡时停止按钮消失」。onStop 实现(停止链路)不动。 */}
             {working ? (
               <button
                 data-cgui="stop-btn"
@@ -1595,9 +1833,6 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           </div>
         </div>
 
-        {/* Background-streaming indicator. Shows when this session has a
-            CLI process still working in the background (user came back to a
-            session they had left mid-stream). */}
         {backgroundWorking && (
           <div className="mt-2 px-3 py-1.5 rounded-lg cg-tone-warn border flex items-center gap-2 text-[0.75rem] font-body">
             <Loader2 size={11} className="animate-spin shrink-0" />
@@ -1607,143 +1842,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           </div>
         )}
 
-        {/* Queue indicator + per-item preview + edit/delete + accelerate.
-            Q5: 计数排除 hidden 项(计划执行等系统续跑消息)——全是 hidden 时整个指示器不渲染,
-            体验对齐 Claude Desktop(批准计划后看不到任何"排队提示")。
-            R7-3: 已经落盘(进了对话流)的并入条目也不在这里显示 —— 它已经是对话的一部分,
-            改由对话流里的用户气泡呈现(Desktop 形态)。
-            r116: 但"已送进回合、还没被模型读到(accepted)"的条目必须显示 —— 它是队首时
-            「⚡ 并入」恒为灰,原来它在这里零痕迹,用户只看到按钮点不动(详见行内状态行)。 */}
-        {!queueFolded && queueItems.filter((q) => !q.hidden && !isSteeringItem(q)).length > 0 && (
-          <div data-testid="queue-bar" className="mt-2 rounded-lg bg-accent/8 border border-accent/20 text-[0.75rem] font-body overflow-hidden">
-            <div className="px-3 py-1.5 flex items-center gap-2 border-b border-accent/15">
-              <Send size={11} className="text-accent shrink-0" />
-              <span className="text-ink-soft flex-1" title={QUEUE_BAR_NOTE}>
-                {/* r196:后台自动发送没有完成(复核条目带 holdReason)与 ⚡ 并入结果无法确认分开说 */}
-                {queueItems.some((q) => q.steerState === 'needs-review' && q.holdReason)
-                  ? '自动发送没有完成，已暂停后续队列'
-                  : queueItems.some((q) => q.steerState === 'needs-review' || q.steerState === 'claiming')
-                  ? '并入结果无法确认，已暂停后续队列'
-                  : <><b data-testid="queue-count">{queueItems.filter((q) => !q.hidden && !isSteeringItem(q)).length}</b> 条消息已排队 · 当前回复完成后自动发出</>}
-              </span>
-              {onAccelerate && (
-                <button
-                  onClick={onAccelerate}
-                  disabled={!canSteer || firstSteerableIndex(queueItems) < 0}
-                  className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent-hover disabled:opacity-40 disabled:hover:bg-accent"
-                  title={steerBlockTitle(canSteer, queueItems)}
-                >
-                  ⚡ 并入
-                </button>
-              )}
-            </div>
-            <ul className="divide-y divide-accent/10">
-              {queueItems.map((q, i) => {
-                // 隐藏续跑消息(如计划执行)不在队列里显示(#5)。返回 null 而不是过滤数组 ——
-                // 编辑/删除回调按下标操作 store,索引必须与 store 对齐。
-                // 已并入、等模型读到的条目(r223 起是已交给命令行的 steering 条目;读到要等下一个工具调用,实测几秒~几分钟)
-                // 照常画出,状态行写清它在等什么:队首卡在它身上时「⚡ 并入」是灰的,r116 起如实画出来,不让按钮灰得没头没脑。
-                if (q.hidden) return null;
-                const label = q.text || q.opts?.displayText || '';
-                return (
-                <li key={q.queueId || `${q.queuedAt}-${i}`} data-testid="queue-item" className="px-3 py-1.5 flex items-start gap-2 group hover:bg-accent/5">
-                  <span className="text-[0.75rem] text-ink-faint font-mono shrink-0 mt-0.5">#{i + 1}</span>
-                  <div className="flex-1 min-w-0">
-                    {/* 排队条目永远只占一行(r106):`block` 与 `line-clamp-2` 都写
-                        display,产物 CSS 里 .block 在后、同权重把它覆盖掉,line-clamp 完全
-                        空转 —— 60 行的消息会把排队条撑到 650px。truncate = nowrap + 省略号,
-                        一行高度与消息长短无关;全文仍走 title 悬停。 */}
-                    <span className={`block truncate leading-snug ${isSteeringItem(q) ? 'text-ink-faint' : 'text-ink-soft'}`} title={label}>{label}</span>
-                    {/* r116:在途并入的可见形态 —— 它在等模型读到它(落盘要等下一个工具调用),
-                        秒表如实告诉用户"等了多久"(没有秒表就看不出是卡住还是在等)。
-                        它没有按钮:结果未定,不给撤回/删除(那会与对账竞态)。
-                        r223:改由已交付的 steering 条目呈现(Cmd/Ctrl+Enter、⚡ 被命令行收下后),秒表从交付时刻起算。 */}
-                    {isSteeringItem(q) && (
-                      <span className="text-[0.75rem] text-ink-faint inline-flex items-baseline gap-1" title={STEER_WAIT_NOTE}>
-                        已并入当前回合，等待模型读到它
-                        <ElapsedTime startedAt={q.delivery.at ?? q.queuedAt} />
-                      </span>
-                    )}
-                    {/* r223(接口 3.9.3):已交给命令行的条目在途 / 待核对时的状态行 */}
-                    {isDelivered(q) && deliveryStatusText(q, reconcileBusyBy) && (
-                      <span className="block text-[0.75rem] text-amber-700 whitespace-normal">{deliveryStatusText(q, reconcileBusyBy)}</span>
-                    )}
-                    {q.steerState === 'claiming' && <span className="text-[0.75rem] text-amber-700">正在安全取回…</span>}
-                    {q.steerState === 'kept' && <span className="text-[0.75rem] text-ink-faint">已保留，不会自动发送</span>}
-                    {/* r196:后台排空正在发这一条(没有编辑 / 删除按钮、不参与 ⚡ 与 ↑ 召回,由 barrier 判据挡住);复核条目写明原因 */}
-                    {q.steerState === 'bg-sending' && <span className="text-[0.75rem] text-amber-700">正在自动发出…</span>}
-                    {q.steerState === 'needs-review' && q.holdReason && (
-                      <span className="block text-[0.75rem] text-amber-700 whitespace-normal">{holdReasonText(q.holdReason.code, q.holdReason.detail)}</span>
-                    )}
-                  </div>
-                  <div className="shrink-0 flex items-center gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity">
-                    {q.steerState === 'needs-review' && (
-                      <>
-                        <button
-                          onClick={() => claimQueueItem(q)}
-                          className="px-2 py-1 hover:bg-accent/15 rounded text-[0.75rem] text-accent"
-                          aria-label="取回为新消息"
-                        >
-                          取回为新消息
-                        </button>
-                        <button
-                          type="button"
-                          // ①判官必修-1:此前是无 onClick 的假按钮。置 'kept'(resolved 非 barrier):
-                          // 解除队首 barrier、不自动发送,chip 显示"已保留"。
-                          onClick={() => useStore.getState().settleSteer(permKey, q.queueId, 'kept')}
-                          className="px-2 py-1 hover:bg-accent/15 rounded text-[0.75rem] text-ink-faint"
-                          aria-label="保留不发"
-                        >
-                          保留不发
-                        </button>
-                      </>
-                    )}
-                    {/* r223:已交给命令行的条目只有 queued 可取出(先撤回,确认后回填); r316:自动续跑条目跳过编辑以防丢失 denialId */}
-                    {onEditFromQueue && !isAutoContinueItem(q) && !isSteerBarrier(q) && (!isDelivered(q) || q.delivery.state === 'queued') && (
-                      <button
-                        onClick={() => onEditFromQueue(q.queueId)}
-                        className="p-1 hover:bg-accent/15 rounded"
-                        title="取出到输入框重新编辑"
-                      >
-                        <Pencil size={11} className="text-accent" />
-                      </button>
-                    )}
-                    {/* ①删除出口:needs-review 也可删(取回失败/附件丢失时唯一出路),带确认;
-                        kept 非 barrier 本就放行,同样确认(消息可能其实已送达)。unknown/accepted/
-                        claiming 仍不可删(结果在途,删了与对账竞态)。 */}
-                    {/* r223(接口 3.9.3 / 3.9.4):已交给命令行的条目 queued 可删(先撤回,不弹确认框);reconcile 可删,先弹确认框 */}
-                    {onRemoveFromQueue && (!isSteerBarrier(q) || q.steerState === 'needs-review')
-                      && (!isDelivered(q) || q.delivery.state === 'queued' || q.delivery.state === 'reconcile') && (
-                      <button
-                        data-testid="queue-item-delete"
-                        onClick={async () => {
-                          if (isDelivered(q) && q.delivery.state === 'reconcile') {
-                            const ok = await confirmDialog(QUEUE_NOTICE.reconcileDeleteConfirm, { danger: true, confirmText: '删除', cancelText: '取消' });
-                            if (!ok) return;
-                          } else if (q.steerState === 'needs-review' || q.steerState === 'kept') {
-                            const ok = await confirmDialog(
-                              '删除后不可恢复。若这条消息其实已被模型接收，删除不影响已进行的回合。确认删除？',
-                              { danger: true },
-                            );
-                            if (!ok) return;
-                          }
-                          onRemoveFromQueue(q.queueId);
-                        }}
-                        className="p-1 hover:bg-[var(--cg-err-bg)] rounded"
-                        title="从队列删除"
-                      >
-                        <X size={11} className="text-ink-faint hover:text-[var(--cg-err-ink)]" />
-                      </button>
-                    )}
-                  </div>
-                </li>
-                );
-              })}
-            </ul>
-          </div>
-        )}
-
-        <p className="text-[0.75rem] text-ink-faint mt-2.5 text-center font-body tracking-wide">
+        <p className="text-[0.75rem] text-ink-faint mt-2 text-center font-body tracking-wide">
           本地运行 · 数据不离开设备
         </p>
       </div>

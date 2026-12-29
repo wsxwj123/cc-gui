@@ -319,7 +319,7 @@
   --cgui-surface-elevated: #FFFFFF;
   --cgui-user-bubble-bg: #F3F3F5;
   --cgui-sidebar-hover: rgba(0, 0, 0, 0.055);
-  --cgui-sidebar-active: rgba(0, 0, 0, 0.085);
+  --cgui-sidebar-active: #E4E4E8;
   --cgui-card-border: rgba(24, 24, 27, 0.085);
   --cgui-card-shadow: 0 6px 24px rgba(0, 0, 0, 0.048), 0 1px 3px rgba(0, 0, 0, 0.028);
   --cgui-glass-pop-bg: rgba(255, 255, 255, 0.80);
@@ -391,7 +391,7 @@
   --cgui-surface-elevated: #232328;
   --cgui-user-bubble-bg: #2B2B32;
   --cgui-sidebar-hover: rgba(255, 255, 255, 0.075);
-  --cgui-sidebar-active: rgba(255, 255, 255, 0.125);
+  --cgui-sidebar-active: #2C2C32;
   --cgui-card-border: rgba(255, 255, 255, 0.095);
   --cgui-card-shadow: 0 8px 28px rgba(0, 0, 0, 0.34), 0 1px 3px rgba(0, 0, 0, 0.22);
   --cgui-glass-pop-bg: rgba(35, 35, 40, 0.78);
@@ -446,7 +446,7 @@
   --cgui-surface-elevated: var(--color-canvas);
   --cgui-user-bubble-bg: color-mix(in srgb, var(--color-ink) 5%, var(--color-canvas));
   --cgui-sidebar-hover: color-mix(in srgb, var(--color-ink) 5.5%, transparent);
-  --cgui-sidebar-active: color-mix(in srgb, var(--color-ink) 9%, transparent);
+  --cgui-sidebar-active: color-mix(in srgb, var(--color-ink) 9%, var(--cgui-rail-bg));
   --cgui-card-border: color-mix(in srgb, var(--color-ink) 9%, transparent);
   --cgui-glass-pop-bg: color-mix(in srgb, var(--cgui-surface-elevated) 84%, transparent);
 }
@@ -2211,11 +2211,11 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
 :root[data-cgui-mac-overlay="1"][data-cgui-sidebar-collapsed="1"] [data-cgui="topbar"]:not([data-cgui-topbar-displaced="1"]) {
   padding-left: calc(78px / var(--ui-zoom, 1));
 }
-/* r324/r325b: macOS 桌面壳双通顶等高保持恒定 44pt 视觉高（底限 36px 避免大字号缩放裁切 28px 控件），原生全屏进出零高度跳变与左右零台阶 */
-:root[data-cgui-mac-shell="1"] [data-cgui="sidebar-header"]:not([data-cgui-topbar-displaced="1"]),
-:root[data-cgui-mac-shell="1"] [data-cgui="topbar"]:not([data-cgui-topbar-displaced="1"]) {
-  height: max(36px, calc(44px / var(--ui-zoom, 1)));
-  min-height: max(36px, calc(44px / var(--ui-zoom, 1)));
+/* r324/r325b/r349: 仅非全屏 macOS 桌面窗（data-cgui-mac-overlay="1"）遵循 --cgui-topbar-h 保护 44pt 交通灯安全区；macOS 原生全屏与 Windows/Linux 正常跟随紧凑密度 --hdr-h (38px) */
+:root[data-cgui-mac-overlay="1"] [data-cgui="sidebar-header"]:not([data-cgui-topbar-displaced="1"]),
+:root[data-cgui-mac-overlay="1"] [data-cgui="topbar"]:not([data-cgui-topbar-displaced="1"]) {
+  height: max(36px, calc(var(--cgui-topbar-h, 44px) / var(--ui-zoom, 1)));
+  min-height: max(36px, calc(var(--cgui-topbar-h, 44px) / var(--ui-zoom, 1)));
 }
 
 /* r13-p2-17 / r275:右侧面板通栏(单线分隔统一由 .cgui-resizer 承担,无双边框) */
@@ -4078,7 +4078,9 @@ html[data-cgui-mac-overlay="1"][data-density="compact"] {
   color: var(--color-ink);
 }
 .cgui-cds-soft[data-active="true"],
-.cgui-cds-soft[aria-selected="true"] {
+.cgui-cds-soft[aria-selected="true"],
+.cgui-cds-soft[aria-pressed="true"],
+.cgui-cds-soft.active {
   background-color: var(--cgui-sidebar-active);
   color: var(--color-ink);
   font-weight: 600;
@@ -4087,7 +4089,8 @@ html[data-cgui-mac-overlay="1"][data-density="compact"] {
   position: relative;
 }
 .cgui-cds-soft-accent[data-active="true"]::before,
-.cgui-cds-soft-accent[aria-selected="true"]::before {
+.cgui-cds-soft-accent[aria-selected="true"]::before,
+.cgui-cds-soft-accent[aria-pressed="true"]::before {
   content: '';
   position: absolute;
   left: 2px;
@@ -4186,4 +4189,102 @@ html[data-cgui-resizing="1"] [data-testid="settings-modal-overlay"] {
   .cgui-settings-fade-in {
     animation: none;
   }
+}
+
+/* r349 M3: cds-card 悬浮一体笺输入区 + 单行胶囊横向滚区 + 硬天花板向上抽屉栈 + 待办划除微动效 */
+.cgui-cds-card {
+  border-radius: 16px;
+  background: var(--cgui-surface-elevated);
+  border: 1px solid var(--cgui-card-border);
+  box-shadow: var(--cgui-card-shadow);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.cgui-cds-card:focus-within {
+  border-color: color-mix(in srgb, var(--cgui-brand) 42%, var(--cgui-card-border));
+}
+.cgui-composer-resizer {
+  height: 6px;
+  cursor: ns-resize;
+  user-select: none;
+  touch-action: none;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.cgui-composer-resizer::after {
+  content: '';
+  width: 34px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: transparent;
+  transition: background-color 140ms ease, width 140ms ease;
+}
+.cgui-composer-resizer:hover::after,
+.cgui-composer-resizer[data-dragging="true"]::after {
+  width: 48px;
+  background: color-mix(in srgb, var(--cgui-brand) 65%, transparent);
+}
+.cgui-composer-pills-scroll {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.cgui-composer-pills-scroll::-webkit-scrollbar {
+  display: none;
+}
+.cgui-pill-btn {
+  border-radius: var(--radius-control);
+}
+.cgui-upward-drawer-stack {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  margin-bottom: 6px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: min(
+    340px,
+    max(0px, calc(var(--cgui-scroll-area-h, 300px) - 16px)),
+    max(120px, calc(var(--cgui-scroll-area-h, 300px) - 96px))
+  );
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.cgui-todo-strike {
+  position: relative;
+  display: inline-block;
+  color: var(--color-ink-faint);
+}
+.cgui-todo-strike::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 52%;
+  height: 1px;
+  background: currentColor;
+  transform-origin: left center;
+  animation: cgui-todo-strike-draw 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+@keyframes cgui-todo-strike-draw {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cgui-todo-strike::after {
+    animation: none;
+    transform: scaleX(1);
+  }
+}
+html[data-home-motion="reduced"] .cgui-todo-strike::after {
+  animation: none;
+  transform: scaleX(1);
 }

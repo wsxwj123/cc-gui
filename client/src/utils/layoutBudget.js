@@ -12,7 +12,7 @@ export const MIN_OVERLAY_W = 260;
 export const MIN_PANEL_WIDTH = 260;
 export const MAX_PANEL_WIDTH = 840;
 export const DEFAULT_RIGHT_PANEL_WIDTH = 360;
-export const MAX_PINNED_PANELS = 15;
+export const MAX_PINNED_PANELS = 6;
 
 export const STORAGE_KEY_PINNED_PANELS = 'cgui-pinned-panels';
 export const STORAGE_KEY_PANEL_WIDTHS = 'cgui-panel-widths';
@@ -39,10 +39,21 @@ export const PANEL_MAP_ORDER = Object.freeze([
   'settings',
 ]);
 
-// 15 个功能面板白名单（硬排除独立底栏入口 settings）
-export const TOOL_PANEL_IDS = Object.freeze(PANEL_MAP_ORDER.filter((id) => id !== 'settings'));
+// r349 M4: 左栏严格收敛为 6 项实时并排工作画布（默认常驻前 4 项 + 展开区后 2 项），其余管理项已迁入居中设置中心/向上抽屉
+export const LIVE_CANVAS_IDS = Object.freeze([
+  'files',
+  'term',
+  'changes',
+  'browser',
+  'artifacts',
+  'image',
+]);
 
-export const DEFAULT_PINNED_PANELS = Object.freeze(['files', 'mcp', 'skills', 'market']);
+// 6 项实时画布白名单（向后保留 TOOL_PANEL_IDS 导出名）
+export const TOOL_PANEL_IDS = LIVE_CANVAS_IDS;
+
+export const DEFAULT_PINNED_CANVASES = Object.freeze(['files', 'term', 'changes', 'browser']);
+export const DEFAULT_PINNED_PANELS = DEFAULT_PINNED_CANVASES;
 
 export const EXPANDABLE_PANEL_IDS = Object.freeze(['term', 'changes', 'artifacts', 'browser']);
 
@@ -50,7 +61,7 @@ export const PANEL_META = Object.freeze({
   files: Object.freeze({
     id: 'files',
     shortcutKey: '1',
-    navLabel: '文件浏览器',
+    navLabel: '文件',
     shortLabel: '文件',
     label: '文件浏览器',
     scope: 'project',
@@ -60,7 +71,7 @@ export const PANEL_META = Object.freeze({
   term: Object.freeze({
     id: 'term',
     shortcutKey: '2',
-    navLabel: '内置终端',
+    navLabel: '终端',
     shortLabel: '终端',
     label: '内置终端',
     scope: 'project',
@@ -70,7 +81,7 @@ export const PANEL_META = Object.freeze({
   changes: Object.freeze({
     id: 'changes',
     shortcutKey: '3',
-    navLabel: '文件审查',
+    navLabel: '审查',
     shortLabel: '审查',
     label: '文件审查',
     scope: 'project',
@@ -80,9 +91,9 @@ export const PANEL_META = Object.freeze({
   monitor: Object.freeze({
     id: 'monitor',
     shortcutKey: '4',
-    navLabel: '子代理监控',
+    navLabel: '会话监控',
     shortLabel: '监控',
-    label: 'Subagent 监控',
+    label: '会话监控',
     scope: 'project',
     defaultWidth: 340,
     expandable: false,
@@ -100,7 +111,7 @@ export const PANEL_META = Object.freeze({
   usage: Object.freeze({
     id: 'usage',
     shortcutKey: '6',
-    navLabel: '用量统计',
+    navLabel: '用量',
     shortLabel: '用量',
     label: '用量统计',
     scope: 'global',
@@ -110,7 +121,7 @@ export const PANEL_META = Object.freeze({
   processes: Object.freeze({
     id: 'processes',
     shortcutKey: '7',
-    navLabel: '进程管理',
+    navLabel: '环境与进程',
     shortLabel: '进程',
     label: '进程管理 / 停止',
     scope: 'global',
@@ -120,8 +131,8 @@ export const PANEL_META = Object.freeze({
   mcp: Object.freeze({
     id: 'mcp',
     shortcutKey: '8',
-    navLabel: '工具 MCP',
-    shortLabel: '工具',
+    navLabel: 'MCP',
+    shortLabel: 'MCP',
     label: '工具（MCP 服务器 · 插件）',
     scope: 'project',
     defaultWidth: 340,
@@ -130,9 +141,9 @@ export const PANEL_META = Object.freeze({
   skills: Object.freeze({
     id: 'skills',
     shortcutKey: '9',
-    navLabel: '技能管理',
+    navLabel: '插件与技能',
     shortLabel: '技能',
-    label: 'Skill 市场（导入官方技能）',
+    label: '插件与技能',
     scope: 'global',
     defaultWidth: 330,
     expandable: false,
@@ -140,7 +151,7 @@ export const PANEL_META = Object.freeze({
   memory: Object.freeze({
     id: 'memory',
     shortcutKey: null,
-    navLabel: '记忆指令',
+    navLabel: '会话与记忆',
     shortLabel: '记忆',
     label: 'CLAUDE.md 指令',
     scope: 'project',
@@ -150,7 +161,7 @@ export const PANEL_META = Object.freeze({
   image: Object.freeze({
     id: 'image',
     shortcutKey: null,
-    navLabel: '生图工具',
+    navLabel: '生图',
     shortLabel: '生图',
     label: '生图（自定义生图 provider）',
     scope: 'global',
@@ -170,7 +181,7 @@ export const PANEL_META = Object.freeze({
   automations: Object.freeze({
     id: 'automations',
     shortcutKey: null,
-    navLabel: '定时自动化',
+    navLabel: '自动化与远程',
     shortLabel: '自动化',
     label: '定时自动化与收件箱',
     scope: 'global',
@@ -180,7 +191,7 @@ export const PANEL_META = Object.freeze({
   artifacts: Object.freeze({
     id: 'artifacts',
     shortcutKey: null,
-    navLabel: '会话产物',
+    navLabel: '产物',
     shortLabel: '产物',
     label: '会话产物（Artifacts）',
     scope: 'project',
@@ -199,10 +210,10 @@ export const PANEL_META = Object.freeze({
   }),
   settings: Object.freeze({
     id: 'settings',
-    shortcutKey: '0',
+    shortcutKey: ',',
     navLabel: '设置',
     shortLabel: '设置',
-    label: '通用',
+    label: '设置',
     scope: 'global',
     defaultWidth: 350,
     expandable: false,
@@ -421,12 +432,16 @@ function isPlainObject(val) {
 }
 
 /**
- * 强校验 cgui-pinned-panels：
- * 仅接受数组 → 将历史 'preview' 自动映射为 'browser' → 按 15 个功能面板白名单 TOOL_PANEL_IDS 过滤（硬排除 settings/未知值）→ 按首次出现顺序去重 → 最多保留全部 15 项。
- * 异常（非数组）回退 DEFAULT_PINNED_PANELS；合法空数组 [] 原样保留（0 格模式）。
+ * r349 M4 纯无状态幂等过滤自愈 cgui-pinned-panels：
+ * - 非数组 → 回退默认 4 项画布 ['files', 'term', 'changes', 'browser']；
+ * - 显式空数组 [] → 原样保留 []（0 格空态）；
+ * - 非空数组 → 归一化 'preview' -> 'browser' 后按 6 项实时画布白名单 LIVE_CANVAS_IDS 过滤并去重：
+ *   - 过滤结果非空（如 ['files', 'mcp']）→ 返回过滤子集 ['files']；
+ *   - 原非空数组过滤后变空（如 ['mcp', 'skills'] 全是已迁入设置的旧管理项）→ 自动回落默认 4 项。
  */
 export function sanitizePinnedPanels(raw) {
   if (!Array.isArray(raw)) return [...DEFAULT_PINNED_PANELS];
+  if (raw.length === 0) return [];
   const seen = new Set();
   const out = [];
   for (const item of raw) {
@@ -437,7 +452,7 @@ export function sanitizePinnedPanels(raw) {
     out.push(norm);
     if (out.length >= MAX_PINNED_PANELS) break;
   }
-  return out;
+  return out.length > 0 ? out : [...DEFAULT_PINNED_PANELS];
 }
 
 export function readPinnedPanels(storage) {
@@ -448,20 +463,23 @@ export function readPinnedPanels(storage) {
     if (rawStr == null) return [...DEFAULT_PINNED_PANELS];
     const parsed = JSON.parse(rawStr);
     const clean = sanitizePinnedPanels(parsed);
-    // r338: 历史含 'preview' 或重复项时自动原位迁移并回写持久化，确保刷新后无旧键残留
-    if (Array.isArray(parsed)) {
-      const serialized = JSON.stringify(clean);
-      if (serialized !== rawStr) {
-        try {
-          store.setItem(STORAGE_KEY_PINNED_PANELS, serialized);
-        } catch {
-          // 忽略无痕/配额异常
-        }
+    const serialized = JSON.stringify(clean);
+    if (serialized !== rawStr) {
+      try {
+        store.setItem(STORAGE_KEY_PINNED_PANELS, serialized);
+      } catch {
+        // 忽略无痕/配额异常
       }
     }
     return clean;
   } catch {
-    return [...DEFAULT_PINNED_PANELS];
+    const fallback = [...DEFAULT_PINNED_PANELS];
+    try {
+      store.setItem(STORAGE_KEY_PINNED_PANELS, JSON.stringify(fallback));
+    } catch {
+      // 忽略无痕/配额异常
+    }
+    return fallback;
   }
 }
 

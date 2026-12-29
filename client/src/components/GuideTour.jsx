@@ -11,6 +11,7 @@
 // enter 先派发再找锚点（draft 是异步渲染，给 3×150ms 重试），仍找不到才顺延跳过。
 import { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import { X, ArrowRight, ArrowLeft } from './Icon.jsx';
+import { isImeKeydown } from '../utils/imeGuard.js';
 
 function buildSteps(hasProject) {
   // r325b 双纵列通顶空间导览动线：严格遵循「从上到下、从左到右、分块分组」——
@@ -21,7 +22,7 @@ function buildSteps(hasProject) {
   //   五、中央主会话区与输入区（融合顶栏/窗格头 → 状态胶囊与监控 → 输入框与工具行）
   const steps = [
     // ── ① 双纵列通顶 · 侧栏控制与工作区（从左到右）──────────────────
-    ['sidebar-toggle', '双纵列通顶 · 侧栏开关', '展开 / 收起左侧栏', '切换左侧栏展开与完全收起释放全宽：展开态开关位于左栏顶区右端，收起态移至主区顶栏最左端，紧邻新建对话、工具菜单、通用设置与更新入口。'],
+    ['sidebar-toggle', '双纵列通顶 · 工作台导览', '展开 / 收起左侧栏', '切换左侧栏展开与完全收起释放全宽：展开态开关位于左栏顶区右端，收起态移至主区顶栏最左端，紧邻新建对话、画布入口、设置与更新入口。\n· 顶栏「外观 ⌄ → 界面」或快捷键 ⌘⇧C（Windows Ctrl+Shift+C）可随时切换「纯聊天」模式；左下角入口直达居中设置中心。'],
     ['workspace-picker', '主区融合顶栏 · 工作区', '工作区 / Worktree 切换', '下拉快速切换当前工作区或 Git Worktree（自动隐藏已折叠目录），也可直接点底部「+ 浏览新文件夹…」导入本地目录；单窗格有会话时集成在顶栏面包屑父级。'],
 
     // ── ② 顶栏 · 模型与布局组（从左到右）────────────────────────
@@ -35,8 +36,8 @@ function buildSteps(hasProject) {
 
     // ── ④ 左侧栏 / 收起态顶栏 · 新建对话与快捷导航（从上到下）────────────────
     ['sidebar-new-session', '左侧栏 · 新建对话', '快速新建对话', '随时在当前聚焦窗格新建草稿会话（快捷键 Cmd/Ctrl+N）；展开态位于左栏顶区下方通栏，收起态自动切换为主区顶栏左端紧凑新建按钮。'],
-    ['panel-dock', '左侧栏 · 快捷导航', '明文直列导航与收起态工具菜单', '展开态以左图标+右完整中文名直列展示常用工具；收起左栏后在主区顶栏左端化为紧凑「工具」下拉菜单，1 步直达全部 14 项工具面板。\n· 快捷键 Cmd/Ctrl+1..9 保持原始映射不随自定义顺序错位；右面板终端/审查/产物支持扩大主区。'],
-    ['quick-panels-more', '左侧栏 · 直列快捷导航', '展开其余工具与自定义排序', '点击「展开其余工具」原地呈现双列胶囊网格；点右侧常驻「自定义」可自由固定、拖拽/键盘重排或恢复默认。'],
+    ['panel-dock', '左侧栏 · 快捷导航', '6 项实时并排画布导航', '展开态以左图标+右简洁中文名直列展示 6 项实时并排画布（默认常驻文件 / 终端 / 审查 / 浏览器，展开区含产物 / 生图）；收起左栏后在主区顶栏左端化为紧凑回退入口组。\n· 快捷键 Cmd/Ctrl+1..3 开关文件/终端/审查，Cmd/Ctrl+4 开关向上会话监控抽屉，Cmd/Ctrl+5..9 直达设置对应页。'],
+    ['quick-panels-more', '左侧栏 · 实时画布导航', '展开其余画布与自定义固定', '点击「展开其余画布」原地呈现双列胶囊；点右侧常驻「自定义」可自由勾选固定 0..6 项、拖拽/键盘重排或恢复默认（全 6 项常驻时自动隐藏折叠行）。'],
 
     // ── ⑤ 左侧栏 · 工作区折叠树（从左到右、从上到下）────────────
     ['sidebar-view', '左侧栏 · 工作区树', '分组与排序', '切换会话列表组织方式：按工作区折叠树或全工作区单列表平铺，支持按最近更新或桌面端拖拽手动排序。'],
@@ -100,6 +101,19 @@ export function GuideTour({ open, onClose, hasProject, modal = true }) {
     if (open) setI(0);
     else { setRect(null); setPos(null); }
   }, [open]);
+
+  // Esc 单层关闭使用指引（组字态放行，不穿透底层快捷键）
+  useEffect(() => {
+    if (!open) return undefined;
+    const onGuideEsc = (e) => {
+      if (e.key !== 'Escape' || isImeKeydown(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose?.();
+    };
+    window.addEventListener('keydown', onGuideEsc, true);
+    return () => window.removeEventListener('keydown', onGuideEsc, true);
+  }, [open, onClose]);
 
   // 定位当前步骤目标。P2.6:先派发 enter(建 draft/开菜单/开 rail 都是异步渲染),
   // 给 3×150ms 重试等锚点出现;仍找不到才顺延到下一个有效步骤,全部找不到则结束。

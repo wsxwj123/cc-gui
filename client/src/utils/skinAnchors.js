@@ -33,6 +33,8 @@ export const SKIN_ANCHORS = [
   { id: 'new-worktree-btn', desc: '新建 worktree 按钮' },
   // ── 输入区 ──
   { id: 'composer', desc: '输入区容器' },
+  { id: 'composer-status-pills', desc: '输入框上方单行横向滚动状态胶囊条' },
+  { id: 'composer-card', desc: '底部悬浮圆角一体笺输入卡片' },
   { id: 'composer-input', desc: '消息输入框(textarea)' },
   { id: 'send-btn', desc: '发送按钮' },
   { id: 'stop-btn', desc: '停止生成按钮' },
