@@ -102,7 +102,7 @@ export function ComposerContextChips({ permKey }) {
       const shouldHandle = shouldChipPopoverHandleEsc({
         hasModalDialog: Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')),
         hasCanvasBubbleOrText: Boolean(
-          document.querySelector('[data-testid="visual-anno-bubble"], [data-testid="visual-anno-text-input"]'),
+          document.querySelector('[data-testid="visual-anno-bubble"], [data-testid="visual-anno-text-input"], [data-testid="md-inline-comment-card"], [data-inline-comment-ui="1"]'),
         ),
         hasActiveChip: true,
       });

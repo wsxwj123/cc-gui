@@ -481,6 +481,7 @@ try{
   var getCurrentScript=getterOf(Document.prototype,'currentScript');
 
   var callGetAttribute=uncurry(Element.prototype.getAttribute);
+  var callGetAttributeNames=(typeof Element!=='undefined'&&Element.prototype&&typeof Element.prototype.getAttributeNames==='function')?uncurry(Element.prototype.getAttributeNames):null;
   var callGetBoundingClientRect=uncurry(Element.prototype.getBoundingClientRect);
   var callElQuerySelectorAll=uncurry(Element.prototype.querySelectorAll);
   var getTagName=getterOf(Element.prototype,'tagName');
@@ -519,7 +520,8 @@ try{
   var STYLE_WHITELIST=${safeInlineJson(COMPUTED_STYLE_WHITELIST)};
   var SVG_ALLOWED_TAGS={'svg':1,'g':1,'path':1,'rect':1,'circle':1,'ellipse':1,'line':1,'polyline':1,'polygon':1,'text':1,'tspan':1,'defs':1,'lineargradient':1,'radialgradient':1,'stop':1,'clippath':1,'mask':1,'pattern':1,'symbol':1,'use':1,'a':1,'title':1,'desc':1,'style':1,'image':1,'filter':1,'fegaussianblur':1,'feoffset':1,'feblend':1,'fecolormatrix':1,'femerge':1,'femergenode':1,'feflood':1,'fecomposite':1,'feimage':1};
   var SVG_SAFE_ATTRS=['id','class','viewBox','width','height','x','y','x1','y1','x2','y2','cx','cy','r','rx','ry','d','points','fill','fill-opacity','fill-rule','stroke','stroke-width','stroke-opacity','stroke-linecap','stroke-linejoin','stroke-dasharray','stroke-dashoffset','opacity','transform','font-family','font-size','font-weight','text-anchor','dominant-baseline','letter-spacing','dx','dy','offset','stop-color','stop-opacity','gradientUnits','gradientTransform','clip-path','mask','filter','preserveAspectRatio','xmlns','href','xlink:href','style','stdDeviation','in','in2','result','mode','type','values','operator','flood-color','flood-opacity'];
-  var RE_URL_FUNC=/url\\s*\\(\\s*(['"]?)([^)'"]*)\\1\\s*\\)/i;
+  var RE_URL_OPEN=/url\\s*\\(/i;
+  var RE_UNSAFE_HASH_CHARS=/[\\s'"()\\\\]/;
   var RE_CSS_IMPORT=/@import\\b/i;
   var RE_DATA_IMG_BITMAP=/^\\s*data:image\\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+\\/=\\s]+$/i;
   var RE_DATA_SVG=/data\\s*:\\s*image\\/svg/i;
@@ -990,26 +992,66 @@ try{
     return out;
   }
 
+  function measureUtf8Bytes(str){
+    if(typeof str!=='string'||!str) return 0;
+    var total=0;
+    for(var i=0;i<str.length;i+=1){
+      var c=callStrCharCodeAt(str,i);
+      if(c<=0x7f) total+=1;
+      else if(c<=0x7ff) total+=2;
+      else if(c>=0xd800&&c<=0xdbff){
+        total+=4;
+        if(i+1<str.length){
+          var n=callStrCharCodeAt(str,i+1);
+          if(n>=0xdc00&&n<=0xdfff) i+=1;
+        }
+      }else{
+        total+=3;
+      }
+    }
+    return total;
+  }
+
+  function isSafeLocalHashRef(rawVal){
+    if(typeof rawVal!=='string') return false;
+    var t=callStrTrim(rawVal);
+    if(t.length<2||callStrCharCodeAt(t,0)!==35) return false;
+    if(origRegExpExec(RE_UNSAFE_HASH_CHARS,t)!==null) return false;
+    return true;
+  }
+
   function hasUnsafeExternalUrl(val){
     if(typeof val!=='string'||!val) return false;
+    if(callStrIndexOf(val,'\\\\')>=0) return true;
+    if(origRegExpExec(RE_DATA_SVG,val)!==null) return true;
     var rest=val;
     var guard=0;
-    while(rest&&guard<32){
-      guard+=1;
-      var m=origRegExpExec(RE_URL_FUNC,rest);
+    while(rest){
+      var m=origRegExpExec(RE_URL_OPEN,rest);
       if(!m) break;
-      var target=callStrTrim(m[2]||'');
-      if(!target||callStrCharCodeAt(target,0)!==35) return true;
-      var nextPos=m.index+m[0].length;
-      rest=callStrSlice(rest,nextPos,rest.length);
+      guard+=1;
+      if(guard>32) return true;
+      var afterOpen=callStrSlice(rest,m.index+m[0].length,rest.length);
+      var closeIdx=callStrIndexOf(afterOpen,')');
+      if(closeIdx<0) return true;
+      var inner=callStrTrim(callStrSlice(afterOpen,0,closeIdx));
+      if(inner.length>=2){
+        var c0=callStrCharCodeAt(inner,0);
+        var cEnd=callStrCharCodeAt(inner,inner.length-1);
+        if((c0===34&&cEnd===34)||(c0===39&&cEnd===39)){
+          inner=callStrTrim(callStrSlice(inner,1,inner.length-1));
+        }
+      }
+      if(!isSafeLocalHashRef(inner)) return true;
+      rest=callStrSlice(afterOpen,closeIdx+1,afterOpen.length);
     }
-    if(origRegExpExec(RE_DATA_SVG,val)!==null) return true;
     return false;
   }
 
   function sanitizeSvgStyleText(cssText){
     if(typeof cssText!=='string'||!cssText) return '';
-    // 若含 @import 或非 #id 外部 url(...) 则整段清空该规则，零外连
+    // 拒绝任何 CSS 反斜杠转义（如 \\75 rl / @\\69 mport）、@import 及非 #id 外部 url(...)
+    if(callStrIndexOf(cssText,'\\\\')>=0) return '';
     if(origRegExpExec(RE_CSS_IMPORT,cssText)!==null) return '';
     if(hasUnsafeExternalUrl(cssText)) return '';
     return cssText;
@@ -1028,9 +1070,10 @@ try{
 
   function buildSanitizedSvgXml(svgEl){
     if(!svgEl) return null;
-    // 1) 先统计原 SVG 子树字符体积（含注释与文本），超 512 KiB 立即拒绝返回 null
+    // 1) 前序预扫描原 SVG 子树：真实 UTF-8 字节计数（含全部属性值与文本/注释）+ 仅限本 svg 子树的局部 svgIdMap（按文档首现，绝不查全局 document.getElementById）
     var rawBytes=0;
     var rawNodes=0;
+    var svgIdMap=objCreate(null);
     var rawStack=[svgEl];
     while(rawStack.length>0){
       var rn=rawStack.pop();
@@ -1040,14 +1083,46 @@ try{
       var rnt=getNodeType?getNodeType(rn):0;
       if(rnt===3||rnt===8||rnt===7){
         var rv=getNodeValue?getNodeValue(rn):'';
-        if(typeof rv==='string') rawBytes+=rv.length*2;
+        if(typeof rv==='string') rawBytes+=measureUtf8Bytes(rv);
         if(rawBytes>${MAX_SVG_XML_BYTES}) return null;
       }else if(rnt===1){
         rawBytes+=32;
+        var nodeId=safeAttr(rn,'id');
+        if(nodeId){
+          var trimId=callStrTrim(nodeId);
+          if(trimId&&!callHasOwn(svgIdMap,trimId)) svgIdMap[trimId]=rn;
+        }
+        var attrNames=null;
+        if(callGetAttributeNames){
+          try{attrNames=callGetAttributeNames(rn);}catch(_e){attrNames=null;}
+        }
+        if(attrNames&&typeof attrNames.length==='number'){
+          for(var ai=0;ai<attrNames.length;ai+=1){
+            var aname=attrNames[ai];
+            var aval=safeAttr(rn,aname);
+            if(aval!==null){
+              rawBytes+=measureUtf8Bytes(aname)+measureUtf8Bytes(aval)+4;
+              if(rawBytes>${MAX_SVG_XML_BYTES}) return null;
+            }
+          }
+        }else{
+          for(var si=0;si<SVG_SAFE_ATTRS.length;si+=1){
+            var sname=SVG_SAFE_ATTRS[si];
+            var sval=safeAttr(rn,sname);
+            if(sval!==null){
+              rawBytes+=measureUtf8Bytes(sname)+measureUtf8Bytes(sval)+4;
+              if(rawBytes>${MAX_SVG_XML_BYTES}) return null;
+            }
+          }
+        }
+        var kids=[];
         var rc=getFirstChild?getFirstChild(rn):null;
         while(rc){
-          callArrPush(rawStack,rc);
+          callArrPush(kids,rc);
           rc=getNextSibling?getNextSibling(rc):null;
+        }
+        for(var ki=kids.length-1;ki>=0;ki-=1){
+          callArrPush(rawStack,kids[ki]);
         }
       }
     }
@@ -1058,12 +1133,28 @@ try{
     var expandedNodes=0;
     var aborted=false;
 
+    function validateUseAttrs(useNode){
+      var h1=safeAttr(useNode,'href');
+      var h2=safeAttr(useNode,'xlink:href');
+      var ids=[];
+      if(h1!==null){
+        if(!isSafeLocalHashRef(h1)) return null;
+        var t1=callStrTrim(h1);
+        callArrPush(ids,callStrSlice(t1,1,t1.length));
+      }
+      if(h2!==null){
+        if(!isSafeLocalHashRef(h2)) return null;
+        var t2=callStrTrim(h2);
+        var id2=callStrSlice(t2,1,t2.length);
+        if(ids.length===0||ids[0]!==id2) callArrPush(ids,id2);
+      }
+      return ids.length>0?ids:null;
+    }
+
     function countUseGraph(targetId,depth,visited){
       if(depth>2||expandedNodes>2000) return false;
       if(callHasOwn(visited,targetId)) return false;
-      if(!callGetElementById) return true;
-      var refEl=null;
-      try{refEl=callGetElementById(doc,targetId);}catch(_e){refEl=null;}
+      var refEl=callHasOwn(svgIdMap,targetId)?svgIdMap[targetId]:null;
       if(!refEl) return true;
       var nextVis=objCreate(null);
       for(var k in visited){if(callHasOwn(visited,k)) nextVis[k]=1;}
@@ -1077,11 +1168,11 @@ try{
         if((getNodeType?getNodeType(cur):0)!==1) continue;
         var ct=getLowerTag(cur);
         if(ct==='use'){
-          var uh=safeAttr(cur,'href')||safeAttr(cur,'xlink:href')||'';
-          var uTrim=callStrTrim(uh);
-          if(!uTrim||callStrCharCodeAt(uTrim,0)!==35) return false;
-          var subId=callStrSlice(uTrim,1,uTrim.length);
-          if(!subId||!countUseGraph(subId,depth+1,nextVis)) return false;
+          var subIds=validateUseAttrs(cur);
+          if(!subIds) return false;
+          for(var ui=0;ui<subIds.length;ui+=1){
+            if(!countUseGraph(subIds[ui],depth+1,nextVis)) return false;
+          }
         }
         var ch=getFirstChild?getFirstChild(cur):null;
         while(ch){callArrPush(st,ch);ch=getNextSibling?getNextSibling(ch):null;}
@@ -1118,23 +1209,36 @@ try{
         return;
       }
 
+      var resolvedUseHref='';
       if(tag==='use'){
         if(useTotal>=32) return;
-        var rawUseHref=safeAttr(node,'href')||safeAttr(node,'xlink:href')||'';
-        var useHref=callStrTrim(rawUseHref);
-        if(!useHref||callStrCharCodeAt(useHref,0)!==35) return;
-        var targetId=callStrSlice(useHref,1,useHref.length);
-        if(!targetId) return;
-        var vis=objCreate(null);
-        if(!countUseGraph(targetId,1,vis)) return;
+        var useIds=validateUseAttrs(node);
+        if(!useIds) return;
+        for(var ui=0;ui<useIds.length;ui+=1){
+          var vis=objCreate(null);
+          if(!countUseGraph(useIds[ui],1,vis)) return;
+        }
+        resolvedUseHref='#'+useIds[0];
         useTotal+=1;
       }
 
+      var resolvedBitmapHref='';
       if(tag==='image'||tag==='feimage'){
-        var imgHref=callStrTrim(safeAttr(node,'href')||safeAttr(node,'xlink:href')||'');
-        if(!imgHref||origRegExpExec(RE_DATA_SVG,imgHref)!==null||origRegExpExec(RE_DATA_IMG_BITMAP,imgHref)===null){
-          return;
+        var ih1=safeAttr(node,'href');
+        var ih2=safeAttr(node,'xlink:href');
+        var checkedBitmap='';
+        if(ih1!==null){
+          var tIh1=callStrTrim(ih1);
+          if(!tIh1||origRegExpExec(RE_DATA_SVG,tIh1)!==null||origRegExpExec(RE_DATA_IMG_BITMAP,tIh1)===null) return;
+          checkedBitmap=tIh1;
         }
+        if(ih2!==null){
+          var tIh2=callStrTrim(ih2);
+          if(!tIh2||origRegExpExec(RE_DATA_SVG,tIh2)!==null||origRegExpExec(RE_DATA_IMG_BITMAP,tIh2)===null) return;
+          if(!checkedBitmap) checkedBitmap=tIh2;
+        }
+        if(!checkedBitmap) return;
+        resolvedBitmapHref=checkedBitmap;
       }
 
       var open='<'+tag;
@@ -1143,28 +1247,27 @@ try{
       }
       for(var i=0;i<SVG_SAFE_ATTRS.length;i+=1){
         var an=SVG_SAFE_ATTRS[i];
+        if((an==='href'||an==='xlink:href')&&(tag==='use'||tag==='image'||tag==='feimage')) continue;
         var av=safeAttr(node,an);
         if(av===null) continue;
         var val=callStrTrim(av);
         if(an==='href'||an==='xlink:href'){
-          if(tag==='use'){
-            if(!val||callStrCharCodeAt(val,0)!==35) continue;
-          }else if(tag==='image'||tag==='feimage'){
-            if(origRegExpExec(RE_DATA_SVG,val)!==null||origRegExpExec(RE_DATA_IMG_BITMAP,val)===null) continue;
-          }else{
-            // 非 <use> 元素禁止一切外部 href（仅放行 #localId）
-            if(!val||callStrCharCodeAt(val,0)!==35) continue;
-          }
+          if(!isSafeLocalHashRef(val)) continue;
         }
         if(an==='style'){
           val=sanitizeSvgStyleText(val);
           if(!val) continue;
         }
-        if(origRegExpExec(RE_DANGEROUS_SCHEME,val)!==null&&!(tag==='image'||tag==='feimage')){
+        if(origRegExpExec(RE_DANGEROUS_SCHEME,val)!==null){
           continue;
         }
         if(hasUnsafeExternalUrl(val)) continue;
         open+=' '+an+'="'+escapeHtml(val,true)+'"';
+      }
+      if(tag==='use'&&resolvedUseHref){
+        open+=' href="'+escapeHtml(resolvedUseHref,true)+'"';
+      }else if((tag==='image'||tag==='feimage')&&resolvedBitmapHref){
+        open+=' href="'+escapeHtml(resolvedBitmapHref,true)+'"';
       }
       open+='>';
       callArrPush(parts,open);
@@ -1179,7 +1282,7 @@ try{
     emitNode(svgEl,0);
     if(aborted) return null;
     var xml=callArrJoin(parts,'');
-    if(!xml||xml.length>${MAX_SVG_XML_BYTES}) return null;
+    if(!xml||measureUtf8Bytes(xml)>${MAX_SVG_XML_BYTES}) return null;
     return xml;
   }
 

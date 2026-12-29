@@ -225,6 +225,9 @@ function validateRelativePathSegments(segs, { checkFinalFile = false } = {}) {
       return { ok: false, error: '禁止访问敏感隐藏目录' };
     }
     const winTrimmed = seg.replace(/[. ]+$/g, '');
+    if (SENSITIVE_HIDDEN_DIRS.has(winTrimmed.toLowerCase())) {
+      return { ok: false, error: '禁止访问敏感隐藏目录' };
+    }
     const winBase = winTrimmed.split('.')[0].replace(/[. ]+$/g, '');
     if (!winTrimmed || WIN_RESERVED_BASE_RE.test(winBase)) {
       return { ok: false, error: '禁止访问保留设备名' };
@@ -326,6 +329,8 @@ async function evictLruIfFull(skipSessionId = null) {
 }
 
 let createSessionQueue = Promise.resolve();
+let createQueueDepth = 0;
+const MAX_CREATE_QUEUE_DEPTH = 32;
 
 async function handleStaticRequest(rec, req, res) {
   setSecurityHeaders(res);
@@ -550,13 +555,24 @@ async function handleStaticRequest(rec, req, res) {
 }
 
 /**
- * 启动已登记工作区内本地 .html/.htm 的只读隔离预览静态服务会话（串行化建连队列，严守 4 会话池硬上限）。
+ * 启动已登记工作区内本地 .html/.htm 的只读隔离预览静态服务会话（串行化建连队列，严守 4 会话池硬上限与最大 32 排队深度）。
  */
 export function createLocalFilePreviewSession(opts = {}) {
+  if (createQueueDepth >= MAX_CREATE_QUEUE_DEPTH) {
+    return Promise.resolve({
+      ok: false,
+      status: 429,
+      code: 'TOO_MANY_REQUESTS',
+      error: '本地预览建连排队请求过多，请稍后重试',
+    });
+  }
+  createQueueDepth += 1;
   const task = createSessionQueue.then(
     () => createLocalFilePreviewSessionImpl(opts),
     () => createLocalFilePreviewSessionImpl(opts),
-  );
+  ).finally(() => {
+    createQueueDepth = Math.max(0, createQueueDepth - 1);
+  });
   createSessionQueue = task.then(() => {}, () => {});
   return task;
 }
@@ -630,6 +646,20 @@ async function createLocalFilePreviewSessionImpl({ filePath, workspaceRoot } = {
 
   const wsReal = plat === 'win32' ? stripWin32LongPrefix(regGate.real) : regGate.real;
 
+  // 3.5) 逻辑路径前置校验：拦截直接传入工作区内敏感隐藏目录（如 <ws>/.claude/preview.html、<ws>/.git/a.html）
+  const rawWsResolved = pMod.resolve(rawWs);
+  const rawFileResolved = pMod.resolve(rawFile);
+  if (isPathInsideWith(pMod, rawFileResolved, rawWsResolved)) {
+    const rawRel = pMod.relative(rawWsResolved, rawFileResolved);
+    const rawRelSegs = String(rawRel || '').split(/[/\\]+/).filter(Boolean);
+    if (rawRelSegs.length > 0) {
+      const rawSegCheck = validateRelativePathSegments(rawRelSegs, { checkFinalFile: false });
+      if (!rawSegCheck.ok) {
+        return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: rawSegCheck.error };
+      }
+    }
+  }
+
   // 4) 目标文件落界、软链防逃逸与敏感目录全量校验
   const fileGate = await resolveFilesReadWithWithin(rawFile, wsReal, {
     isLocal: true,
@@ -662,6 +692,14 @@ async function createLocalFilePreviewSessionImpl({ filePath, workspaceRoot } = {
   const rootDirReal = pMod.dirname(fileReal);
   if (!isPathInsideWith(pMod, rootDirReal, wsReal)) {
     return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '目标文件目录超出已登记工作区边界' };
+  }
+
+  // 解引用后二次复检：禁止将静态预览根目录钉在工作区内的敏感隐藏目录（如 .claude / .git / .ssh 等）或保留名路径下
+  const realRelFromWs = pMod.relative(wsReal, fileReal);
+  const realRelSegs = String(realRelFromWs || '').split(/[/\\]+/).filter(Boolean);
+  const realWsSegCheck = validateRelativePathSegments(realRelSegs, { checkFinalFile: false });
+  if (!realWsSegCheck.ok) {
+    return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: realWsSegCheck.error };
   }
 
   // 5) 淘汰最久未用会话以维持 4 会话有界池

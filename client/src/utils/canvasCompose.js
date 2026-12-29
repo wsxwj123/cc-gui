@@ -1,5 +1,70 @@
-// r347: 可视化画布脱敏遮蔽、局部裁图、整页合成高清大图与 multipart 上传工具
+// r347: 可视化画布脱敏遮蔽、局部裁图、整页合成高清大图、单调代次防竞态与 multipart 上传工具
 import { CONTEXT_CHIP_LIMITS } from './contextChips.js';
+
+const canvasRecomposeGenMap = new Map(); // "${key}\0${groupKey}" -> number
+
+function recomposeGenKey(key, groupKey) {
+  return `${String(key || '')}\0${String(groupKey || '')}`;
+}
+
+/** 递增并返回指定 (key, groupKey) 的单调重合成代次号，供异步重合成结果提交前校验防旧图覆写残影。 */
+export function bumpCanvasRecomposeGen(key, groupKey) {
+  if (!key || !groupKey) return 0;
+  const k = recomposeGenKey(key, groupKey);
+  const next = (canvasRecomposeGenMap.get(k) || 0) + 1;
+  canvasRecomposeGenMap.set(k, next);
+  return next;
+}
+
+/** 校验给定代次号是否仍为该 (key, groupKey) 的最新有效代次。 */
+export function isLatestCanvasRecomposeGen(key, groupKey, gen) {
+  if (!key || !groupKey || !Number.isInteger(gen) || gen <= 0) return false;
+  return canvasRecomposeGenMap.get(recomposeGenKey(key, groupKey)) === gen;
+}
+
+/** 清理单个组或整个会话键下的代次记录（删除组或清空会话时同步令全部在途旧任务失效并防 Map 泄漏）。 */
+export function clearCanvasRecomposeGen(key, groupKey = null) {
+  if (!key) return;
+  if (groupKey) {
+    canvasRecomposeGenMap.delete(recomposeGenKey(key, groupKey));
+    return;
+  }
+  const prefix = `${String(key)}\0`;
+  for (const k of [...canvasRecomposeGenMap.keys()]) {
+    if (k.startsWith(prefix)) canvasRecomposeGenMap.delete(k);
+  }
+}
+
+/**
+ * 带单调代次校验的异步画布重合成调度器（供 sessionStore 与 useVisualAnnotationSession 共用及单测直测）：
+ * 连续删卡/更新导致旧重合成任务晚于新任务完成时，自动 revoke 过期 objectUrl 并拒绝覆写最新快照。
+ */
+export function runGuardedCanvasRecompose({
+  key,
+  groupKey,
+  cleanBaseBlob,
+  nextItems,
+  composeFn = composeAnnotatedImage,
+  isStillValid = () => true,
+  onApply,
+  revokeUrl = (url) => {
+    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
+  },
+}) {
+  const gen = bumpCanvasRecomposeGen(key, groupKey);
+  return Promise.resolve()
+    .then(() => composeFn(cleanBaseBlob, nextItems))
+    .then((composed) => {
+      if (!composed) return { applied: false, stale: false, gen };
+      if (!isLatestCanvasRecomposeGen(key, groupKey, gen) || !isStillValid()) {
+        if (composed.objectUrl) revokeUrl(composed.objectUrl);
+        return { applied: false, stale: true, gen };
+      }
+      onApply?.(composed, gen);
+      return { applied: true, stale: false, gen };
+    })
+    .catch(() => ({ applied: false, stale: false, gen }));
+}
 
 const MASK_FILL_COLOR = '#1e293b';
 const MASK_LABEL_TEXT = '[敏感区域已遮蔽]';

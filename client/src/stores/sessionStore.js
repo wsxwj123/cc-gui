@@ -53,7 +53,15 @@ import {
   serializeDraftChipsMirror,
 } from '../utils/contextChips.js';
 import { removeChipWithRestoredGroupSync } from '../utils/contextChipEnvelope.js';
-import { composeAnnotatedImage } from '../utils/canvasCompose.js';
+import {
+  bumpCanvasRecomposeGen,
+  clearCanvasRecomposeGen,
+  composeAnnotatedImage,
+  isLatestCanvasRecomposeGen,
+  runGuardedCanvasRecompose,
+} from '../utils/canvasCompose.js';
+
+export { bumpCanvasRecomposeGen, isLatestCanvasRecomposeGen, clearCanvasRecomposeGen };
 
 export const EMPTY_CONTEXT_CHIPS = Object.freeze([]);
 const pendingCanvasRecomposes = new Map(); // key -> Set<Promise>
@@ -1872,23 +1880,29 @@ export const useStore = create((set, get) => ({
         if (nextItems.length === 0) {
           get().removeDraftCanvasSnapshot(key, gk);
         } else {
-          // 同步更新 itemsSnapshot 并触发后台无残影重合成（登记 pending promise 供发送前等待）
-          const recomposePromise = composeAnnotatedImage(snap.cleanBaseBlob, nextItems).then((composed) => {
-            const latestSnap = get().draftCanvasSnapshots?.[key]?.[gk];
-            if (!latestSnap) {
-              if (composed?.objectUrl) { try { URL.revokeObjectURL(composed.objectUrl); } catch {} }
-              return;
-            }
-            if (composed) {
+          // 同步更新 itemsSnapshot 并经单调代次校验触发后台无残影重合成（登记 pending promise 供发送前等待）
+          const recomposePromise = runGuardedCanvasRecompose({
+            key,
+            groupKey: gk,
+            cleanBaseBlob: snap.cleanBaseBlob,
+            nextItems,
+            composeFn: composeAnnotatedImage,
+            isStillValid: () => Boolean(get().draftCanvasSnapshots?.[key]?.[gk]),
+            onApply: (composed, gen) => {
+              const latestSnap = get().draftCanvasSnapshots?.[key]?.[gk];
+              if (!latestSnap) {
+                if (composed.objectUrl) { try { URL.revokeObjectURL(composed.objectUrl); } catch { /* ignore */ } }
+                return;
+              }
               get().setDraftCanvasSnapshot(key, gk, {
                 ...latestSnap,
                 itemsSnapshot: nextItems,
                 compositeBlob: composed.blob,
                 compositeObjectUrl: composed.objectUrl,
                 updatedAt: Date.now(),
-              });
-            }
-          }).catch(() => {});
+              }, { expectedGen: gen });
+            },
+          });
           registerPendingCanvasRecompose(key, recomposePromise);
         }
       }
@@ -1919,11 +1933,21 @@ export const useStore = create((set, get) => ({
     get().clearDraftCanvasSnapshotsForKey(key);
     dispatchWindowEventSafe('cgui:context-chips-cleared', { key });
   },
-  setDraftCanvasSnapshot: (key, groupKey, snap) => {
+  setDraftCanvasSnapshot: (key, groupKey, snap, opts = null) => {
     if (!key || !groupKey) return;
     if (!snap) {
       get().removeDraftCanvasSnapshot(key, groupKey);
       return;
+    }
+    if (opts && Number.isInteger(opts.expectedGen)) {
+      if (!isLatestCanvasRecomposeGen(key, groupKey, opts.expectedGen)) {
+        if (snap.compositeObjectUrl) {
+          try { URL.revokeObjectURL(snap.compositeObjectUrl); } catch { /* ignore */ }
+        }
+        return;
+      }
+    } else {
+      bumpCanvasRecomposeGen(key, groupKey);
     }
     const all = get().draftCanvasSnapshots || {};
     const prevKeyMap = all[key] || {};
@@ -1958,6 +1982,7 @@ export const useStore = create((set, get) => ({
         if (victim.entry?.compositeObjectUrl) {
           try { URL.revokeObjectURL(victim.entry.compositeObjectUrl); } catch { /* ignore */ }
         }
+        clearCanvasRecomposeGen(victim.k, victim.gk);
         const cloneKm = { ...(nextAll[victim.k] || {}) };
         delete cloneKm[victim.gk];
         if (Object.keys(cloneKm).length === 0) delete nextAll[victim.k];
@@ -1968,6 +1993,7 @@ export const useStore = create((set, get) => ({
   },
   removeDraftCanvasSnapshot: (key, groupKey) => {
     if (!key || !groupKey) return;
+    clearCanvasRecomposeGen(key, groupKey);
     const all = get().draftCanvasSnapshots || {};
     const prevKeyMap = all[key];
     if (!prevKeyMap || !prevKeyMap[groupKey]) return;
@@ -1984,6 +2010,7 @@ export const useStore = create((set, get) => ({
   },
   clearDraftCanvasSnapshotsForKey: (key) => {
     if (!key) return;
+    clearCanvasRecomposeGen(key);
     const all = get().draftCanvasSnapshots || {};
     const prevKeyMap = all[key];
     if (!prevKeyMap) return;

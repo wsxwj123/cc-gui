@@ -20,7 +20,17 @@ import {
   truncateByEscapedUtf8Bytes,
   utf8ByteLength,
 } from '../../client/src/utils/contextChips.js';
-import { sanitizePickerSvgCrop } from '../../client/src/utils/htmlPreviewBridge.js';
+import {
+  LOCAL_HTML_PICKER_CHANNEL,
+  buildLocalHtmlPickerScript,
+  sanitizePickerSvgCrop,
+} from '../../client/src/utils/htmlPreviewBridge.js';
+import {
+  clearCanvasRecomposeGen,
+  computeVisualToBitmapTransform,
+  mapVisualRectToBitmap,
+  runGuardedCanvasRecompose,
+} from '../../client/src/utils/canvasCompose.js';
 import { buildPickerBridgeScript } from '../../server/services/web-preview-proxy.js';
 import { PREVIEW_CHANNEL } from '../../server/utils/web-preview-guard.js';
 import {
@@ -34,10 +44,6 @@ import {
   stripGuardLeadingZwsp,
   unpackMessageForComposerEdit,
 } from '../../client/src/utils/contextChipEnvelope.js';
-import {
-  computeVisualToBitmapTransform,
-  mapVisualRectToBitmap,
-} from '../../client/src/utils/canvasCompose.js';
 import { readBlockSnippet } from '../../client/src/utils/markdownBlockSnippet.js';
 import {
   LOCAL_PREVIEW_STRICT_CSP,
@@ -786,9 +792,9 @@ await check('16. [R3 重要 #2] Host 3 buildPickerBridgeScript 纯 <svg> 深度�
   ]);
   idMap.set('evil-svg', evilSvg);
 
-  // 超 512 KiB 巨型 SVG
+  // 超 512 KiB 巨型 SVG（真实 UTF-8 字节 > 512 KiB）
   const hugeSvg = makeFakeNode('svg', { id: 'huge-svg', viewBox: '0 0 160 80' }, [
-    makeFakeNode('text', {}, [makeTextNode('A'.repeat(300 * 1024))]),
+    makeFakeNode('text', {}, [makeTextNode('A'.repeat(520 * 1024))]),
   ]);
   idMap.set('huge-svg', hugeSvg);
 
@@ -1045,6 +1051,468 @@ await check('18. [R3 重要 #4] CDP 阶段 2 attrs.type 大小写归一与 DOM.g
   };
   const resNoBox = await instNoBox._captureAnnotatedBaseImpl('t2', { dpr: 1 });
   assert.equal(resNoBox.failClosedAll, false, '无渲染盒协议错误应安全跳过并允许正常截帧');
+});
+
+await check('19. [R4 重要 #1 & 建议 #1] 建连入口拦截 .claude/.git 隐藏目录与软链，静态服前置拦截 .git./missing.js', async () => {
+  await withIsolatedRegisteredWorkspace(async ({ wsReal }) => {
+    fs.mkdirSync(path.join(wsReal, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(wsReal, '.git'), { recursive: true });
+    const claudeHtml = path.join(wsReal, '.claude', 'preview.html');
+    const gitHtml = path.join(wsReal, '.git', 'a.html');
+    const okHtml = path.join(wsReal, 'ok.html');
+    const linkToClaude = path.join(wsReal, 'sneaky-link.html');
+    fs.writeFileSync(claudeHtml, '<!doctype html><html><body>secret</body></html>', 'utf8');
+    fs.writeFileSync(gitHtml, '<!doctype html><html><body>git</body></html>', 'utf8');
+    fs.writeFileSync(okHtml, '<!doctype html><html><body>ok</body></html>', 'utf8');
+    fs.symlinkSync(claudeHtml, linkToClaude);
+
+    for (const [label, targetPath] of [
+      ['.claude/preview.html', claudeHtml],
+      ['.git/a.html', gitHtml],
+      ['软链指向 .claude/preview.html', linkToClaude],
+    ]) {
+      const res = await createLocalFilePreviewSession({ filePath: targetPath, workspaceRoot: wsReal });
+      assert.equal(res.ok, false, `${label} 必须拒绝建连`);
+      assert.equal(res.status, 403, `${label} 必须返 403，实得 ${res.status}`);
+      assert.equal(res.code, 'FILE_READ_FORBIDDEN', `${label} code 须为 FILE_READ_FORBIDDEN`);
+    }
+
+    // 合法 HTML 建连后，请求 .git./missing.js（Windows 尾点变体）须在逻辑前置直接返 403
+    const okSess = await createLocalFilePreviewSession({ filePath: okHtml, workspaceRoot: wsReal });
+    assert.equal(okSess.ok, true);
+    const baseDirUrl = okSess.previewUrl.slice(0, okSess.previewUrl.lastIndexOf('/') + 1);
+    const dotGitRes = await httpGetRaw(`${baseDirUrl}.git./missing.js`);
+    assert.equal(dotGitRes.status, 403, `.git./missing.js 必须前置返 403 消除存在性差异，实得 ${dotGitRes.status}`);
+    const spaceSshRes = await httpGetRaw(`${baseDirUrl}.ssh%20/missing.js`);
+    assert.equal(spaceSshRes.status, 403, `.ssh /missing.js 必须前置返 403，实得 ${spaceSshRes.status}`);
+  });
+});
+
+await check('20. [R4 重要 #2] Host 3 与 Host 4 SVG 净化全面防绕过（33次url/混合引号/CSS反斜杠/外部同名ID遮蔽/双href/超512KiB属性值）', () => {
+  const fakePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  function makeSvgTestEnv() {
+    function makeNode(tag, attrs = {}, children = []) {
+      const node = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        isConnected: true,
+        parentElement: null,
+        parentNode: null,
+        firstChild: null,
+        nextSibling: null,
+        childNodes: [],
+        children: [],
+        style: {},
+        clientWidth: 160,
+        clientHeight: 80,
+        _attrs: { ...attrs },
+        getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; },
+        getAttributeNames() { return Object.keys(this._attrs); },
+        setAttribute(k, v) { this._attrs[k] = String(v); },
+        contains(o) { return o === this; },
+        getBoundingClientRect() { return { left: 10, top: 20, right: 170, bottom: 100, width: 160, height: 80 }; },
+        querySelectorAll() { return []; },
+        attachShadow() { return makeNode('shadow-root'); },
+        appendChild(ch) {
+          if (this.childNodes.length > 0) this.childNodes[this.childNodes.length - 1].nextSibling = ch;
+          else this.firstChild = ch;
+          ch.parentElement = this;
+          ch.parentNode = this;
+          this.childNodes.push(ch);
+          if (ch.nodeType === 1) this.children.push(ch);
+          return ch;
+        },
+        removeChild(ch) { return ch; },
+      };
+      for (const c of children) node.appendChild(c);
+      return node;
+    }
+    const makeText = (t) => ({ nodeType: 3, nodeValue: t, textContent: t, parentElement: null, parentNode: null, nextSibling: null });
+
+    const docRoot = makeNode('html');
+    const bodyEl = makeNode('body');
+    docRoot.appendChild(bodyEl);
+
+    // 外部同名 <div id="bomb"> 企图遮蔽 <svg> 内部自环 <g id="bomb">
+    const decoyDiv = makeNode('div', { id: 'bomb' }, [makeText('decoy')]);
+    bodyEl.appendChild(decoyDiv);
+
+    // 绕过合集 SVG：33 个 url(#a) + 第 33+1 外链、混合引号 url("https://evil/a'b")、CSS 反斜杠 \75 rl / @\69 mport、双属性 use、外部同名 ID 遮蔽的自环 use
+    const thirtyThreeUrls = `${'url(#a) '.repeat(33)}url(https://evil.example/34)`;
+    const bombGroup = makeNode('g', { id: 'bomb' }, [makeNode('use', { href: '#bomb' })]);
+    const okRect = makeNode('rect', { id: 'ok', width: '10', height: '10', fill: '#111' });
+    const bypassSvg = makeNode('svg', { id: 'bypass-svg', viewBox: '0 0 160 80' }, [
+      okRect,
+      bombGroup,
+      makeNode('use', { href: '#bomb' }),
+      makeNode('use', { href: '#ok', 'xlink:href': 'https://evil.example/x.svg#a' }),
+      makeNode('rect', { width: '10', height: '10', fill: thirtyThreeUrls }),
+      makeNode('rect', { width: '10', height: '10', fill: 'url("https://evil.example/a\'b")' }),
+      makeNode('rect', { width: '10', height: '10', style: 'fill:\\75 rl(https://evil.example/esc)' }),
+      makeNode('style', {}, [makeText('@\\69 mport url(https://evil.example/css); rect{fill:\\75 rl(https://evil.example/s)}')]),
+    ]);
+    bodyEl.appendChild(bypassSvg);
+
+    // 超 512 KiB 属性值（单靠属性超过 512 KiB UTF-8 字节）
+    const hugeAttrSvg = makeNode('svg', { id: 'huge-attr-svg', viewBox: '0 0 160 80' }, [
+      makeNode('path', { d: `M0 0 ${'L1 1 '.repeat(110000)}` }),
+    ]);
+    bodyEl.appendChild(hugeAttrSvg);
+
+    const idMap = new Map([
+      ['bomb', decoyDiv], // 模拟 document.getElementById('bomb') 命中外部无害 <div>！
+      ['ok', okRect],
+      ['bypass-svg', bypassSvg],
+      ['huge-attr-svg', hugeAttrSvg],
+    ]);
+
+    return { docRoot, bodyEl, bypassSvg, hugeAttrSvg, idMap, makeNode };
+  }
+
+  // 20a) 验证 Host 3 (web-preview-proxy.js buildPickerBridgeScript)
+  {
+    const env = makeSvgTestEnv();
+    const capturedBlobs = [];
+    const winL = new Map();
+    const docL = new Map();
+    const portL = new Map();
+    const addL = (m, t, fn) => { if (!m.has(t)) m.set(t, []); m.get(t).push(fn); };
+
+    function EventTargetCtor() {}
+    EventTargetCtor.prototype.addEventListener = function (t, fn) {
+      if (this === sandboxDoc) addL(docL, t, fn);
+      else if (this === fakePort) addL(portL, t, fn);
+      else addL(winL, t, fn);
+    };
+    EventTargetCtor.prototype.removeEventListener = function () {};
+    function EventCtor() {}
+    EventCtor.prototype.stopImmediatePropagation = function () {};
+    EventCtor.prototype.stopPropagation = function () {};
+    EventCtor.prototype.preventDefault = function () {};
+    Object.defineProperty(EventCtor.prototype, 'isTrusted', { get() { return true; } });
+    function MessageEventCtor() {}
+    function MessagePortCtor() {}
+    MessagePortCtor.prototype.start = function () {};
+    MessagePortCtor.prototype.close = function () {};
+    MessagePortCtor.prototype.postMessage = function () {};
+    function NodeCtor() {}
+    NodeCtor.prototype.appendChild = function (c) { return this.appendChild ? this.appendChild(c) : c; };
+    NodeCtor.prototype.removeChild = function (c) { return c; };
+    function ElementCtor() {}
+    ElementCtor.prototype.attachShadow = function () { return env.makeNode('shadow-root'); };
+    ElementCtor.prototype.getAttribute = function (k) { return this.getAttribute(k); };
+    ElementCtor.prototype.getAttributeNames = function () { return this.getAttributeNames(); };
+    function DocumentCtor() {}
+    DocumentCtor.prototype.createElement = function (tag) {
+      if (tag === 'canvas') return { width: 0, height: 0, getContext: () => ({ drawImage() {} }), toDataURL: () => fakePng };
+      return env.makeNode(tag);
+    };
+    DocumentCtor.prototype.getElementById = function (id) { return env.idMap.get(id) || null; };
+    function HistoryCtor() {}
+    HistoryCtor.prototype.pushState = function () {};
+    HistoryCtor.prototype.replaceState = function () {};
+
+    const fakePort = Object.create(MessagePortCtor.prototype);
+    const parentWin = { postMessage() {} };
+    const sandboxDoc = Object.assign(Object.create(DocumentCtor.prototype), {
+      documentElement: env.docRoot,
+      body: env.bodyEl,
+      currentScript: null,
+      activeElement: null,
+      querySelectorAll(sel) {
+        const k = sel.startsWith('#') ? sel.slice(1).replace(/\\/g, '') : '';
+        return env.idMap.has(k) ? [env.idMap.get(k)] : [];
+      },
+      querySelector: () => null,
+      getElementById: (id) => env.idMap.get(id) || null,
+      createElement: DocumentCtor.prototype.createElement,
+    });
+    function FakeBlob(parts) { capturedBlobs.push(parts.join('')); }
+    function FakeImage() { this.onload = null; }
+    Object.defineProperty(FakeImage.prototype, 'src', { set() { this.onload?.(); } });
+
+    const sandboxWin = Object.assign(Object.create(EventTargetCtor.prototype), {
+      parent: parentWin,
+      top: parentWin,
+      location: { pathname: '/', search: '', hash: '' },
+      innerWidth: 800,
+      innerHeight: 600,
+      getComputedStyle: () => ({ getPropertyValue: () => '' }),
+      getSelection: () => null,
+      requestAnimationFrame: (cb) => { cb(); return 1; },
+      cancelAnimationFrame() {},
+      setTimeout: () => 1,
+      clearTimeout() {},
+      Blob: FakeBlob,
+      Image: FakeImage,
+      URL: { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} },
+      EventTarget: EventTargetCtor,
+      Event: EventCtor,
+      MessageEvent: MessageEventCtor,
+      MessagePort: MessagePortCtor,
+      Node: NodeCtor,
+      Element: ElementCtor,
+      Document: DocumentCtor,
+      History: HistoryCtor,
+      document: sandboxDoc,
+      history: Object.create(HistoryCtor.prototype),
+    });
+    sandboxWin.window = sandboxWin;
+    const src3 = buildPickerBridgeScript({ parentOrigin: 'http://127.0.0.1:6750', pickerNonce: 'u', controlNonce: 'd' });
+    vm.runInContext(src3, vm.createContext(sandboxWin));
+
+    winL.get('message')[0](Object.assign(Object.create(EventCtor.prototype), {
+      source: parentWin,
+      origin: 'http://127.0.0.1:6750',
+      data: { channel: PREVIEW_CHANNEL, nonce: 'd', type: 'picker:bind-port' },
+      ports: [fakePort],
+    }));
+    portL.get('message')[0](Object.assign(Object.create(EventCtor.prototype), {
+      data: { channel: PREVIEW_CHANNEL, type: 'picker:set-mode', enabled: true },
+    }));
+
+    const clickHost3 = (el) => {
+      for (const fn of (docL.get('click') || [])) {
+        fn(Object.assign(Object.create(EventCtor.prototype), { target: el, clientX: 50, clientY: 50, composedPath: () => [el] }));
+      }
+    };
+    clickHost3(env.bypassSvg);
+    assert.equal(capturedBlobs.length, 1, 'Host 3 应净化产出安全 SVG');
+    const xml3 = capturedBlobs[0];
+    assert.equal(/evil\.example|xlink:href|\\75|\\69|<use\b|<style\b/i.test(xml3), false, `Host 3 净化结果不得残留任何绕过向量，实测: ${xml3}`);
+
+    clickHost3(env.hugeAttrSvg);
+    assert.equal(capturedBlobs.length, 1, 'Host 3 超 512 KiB 属性值必须直接拒图');
+  }
+
+  // 20b) 验证 Host 4 (htmlPreviewBridge.js buildLocalHtmlPickerScript)
+  {
+    const env = makeSvgTestEnv();
+    const capturedBlobs = [];
+    const winL = new Map();
+    const docL = new Map();
+    const portMessages = [];
+    let port2Handler = null;
+    const addL = (m, t, fn) => { if (!m.has(t)) m.set(t, []); m.get(t).push(fn); };
+
+    function EventTargetCtor() {}
+    EventTargetCtor.prototype.addEventListener = function (t, fn) {
+      if (this === sandboxDoc) addL(docL, t, fn);
+      else if (this && this._isPort2) port2Handler = fn;
+      else addL(winL, t, fn);
+    };
+    EventTargetCtor.prototype.removeEventListener = function () {};
+    function EventCtor() {
+      Object.defineProperty(this, 'isTrusted', { value: true, configurable: false, enumerable: true });
+    }
+    EventCtor.prototype.stopImmediatePropagation = function () {};
+    EventCtor.prototype.stopPropagation = function () {};
+    EventCtor.prototype.preventDefault = function () {};
+    Object.defineProperty(EventCtor.prototype, 'target', { get() { return this._target; } });
+    function MouseEventCtor() {}
+    Object.defineProperty(MouseEventCtor.prototype, 'clientX', { get() { return 50; } });
+    Object.defineProperty(MouseEventCtor.prototype, 'clientY', { get() { return 50; } });
+    function KeyboardEventCtor() {}
+    Object.defineProperty(KeyboardEventCtor.prototype, 'key', { get() { return ''; } });
+    function MessageEventCtor() {}
+    Object.defineProperty(MessageEventCtor.prototype, 'data', { get() { return this._data; } });
+    function MessagePortCtor() {}
+    MessagePortCtor.prototype.start = function () {};
+    MessagePortCtor.prototype.close = function () {};
+    MessagePortCtor.prototype.postMessage = function (m) { portMessages.push(m); };
+    function MessageChannelCtor() {
+      this.port1 = Object.assign(Object.create(MessagePortCtor.prototype), { _isPort1: true });
+      this.port2 = Object.assign(Object.create(MessagePortCtor.prototype), { _isPort2: true });
+    }
+    function NodeCtor() {}
+    NodeCtor.prototype.removeChild = function (c) { return c; };
+    for (const prop of ['nodeType', 'nodeValue', 'firstChild', 'nextSibling', 'parentNode', 'parentElement', 'isConnected']) {
+      Object.defineProperty(NodeCtor.prototype, prop, { get() { return this[`_${prop}`]; }, set(v) { this[`_${prop}`] = v; } });
+    }
+    function ElementCtor() {}
+    ElementCtor.prototype = Object.create(NodeCtor.prototype);
+    ElementCtor.prototype.getAttribute = function (k) { return Object.prototype.hasOwnProperty.call(this._attrs || {}, k) ? this._attrs[k] : null; };
+    ElementCtor.prototype.getAttributeNames = function () { return Object.keys(this._attrs || {}); };
+    ElementCtor.prototype.getBoundingClientRect = function () { return { left: 10, top: 20, right: 170, bottom: 100, width: 160, height: 80 }; };
+    ElementCtor.prototype.querySelectorAll = function () { const a = []; a.item = () => null; return a; };
+    Object.defineProperty(ElementCtor.prototype, 'tagName', { get() { return this._tagName; }, set(v) { this._tagName = v; } });
+    function NodeListCtor() {}
+    NodeListCtor.prototype.item = function (i) { return this[i] || null; };
+    Object.defineProperty(NodeListCtor.prototype, 'length', { get() { return this.length; } });
+    function HTMLInputCtor() {}
+    function HTMLTextareaCtor() {}
+    function DocumentCtor() {}
+    DocumentCtor.prototype.elementFromPoint = () => null;
+    DocumentCtor.prototype.querySelector = function (sel) {
+      const k = sel.startsWith('#') ? sel.slice(1).replace(/\\/g, '') : '';
+      return env.idMap.get(k) || null;
+    };
+    DocumentCtor.prototype.querySelectorAll = function (sel) {
+      const k = sel.startsWith('#') ? sel.slice(1).replace(/\\/g, '') : '';
+      const arr = env.idMap.has(k) ? [env.idMap.get(k)] : [];
+      arr.item = (i) => arr[i] || null;
+      return arr;
+    };
+    DocumentCtor.prototype.getElementById = function (id) { return env.idMap.get(id) || null; };
+    DocumentCtor.prototype.createElement = function (tag) {
+      if (tag === 'canvas') return { width: 0, height: 0, getContext: () => ({ drawImage() {} }), toDataURL: () => fakePng };
+      return env.makeNode(tag);
+    };
+    for (const prop of ['documentElement', 'body', 'currentScript']) {
+      Object.defineProperty(DocumentCtor.prototype, prop, { get() { return this[`_${prop}`]; }, set(v) { this[`_${prop}`] = v; } });
+    }
+
+    // 为 env 树上的所有节点挂上 _nodeType/_tagName 等私有背字段以配合原型 getter 读取
+    const hydrateNode = (n) => {
+      if (!n) return;
+      n._nodeType = n.nodeType;
+      n._nodeValue = n.nodeValue;
+      n._firstChild = n.firstChild;
+      n._nextSibling = n.nextSibling;
+      n._parentNode = n.parentNode;
+      n._parentElement = n.parentElement;
+      n._isConnected = n.isConnected !== false;
+      n._tagName = n.tagName;
+      if (Array.isArray(n.childNodes)) {
+        for (const c of n.childNodes) hydrateNode(c);
+      }
+    };
+    hydrateNode(env.docRoot);
+
+    const parentWin = { postMessage() {} };
+    const sandboxDoc = Object.assign(Object.create(DocumentCtor.prototype), {
+      _documentElement: env.docRoot,
+      _body: env.bodyEl,
+      _currentScript: null,
+    });
+    function FakeBlob(parts) { capturedBlobs.push(parts.join('')); }
+    function FakeImage() { this.onload = null; }
+    Object.defineProperty(FakeImage.prototype, 'src', { set() { this.onload?.(); } });
+
+    const sandboxWin = Object.assign(Object.create(EventTargetCtor.prototype), {
+      parent: parentWin,
+      top: parentWin,
+      innerWidth: 800,
+      innerHeight: 600,
+      getComputedStyle: () => ({ getPropertyValue: () => '' }),
+      requestAnimationFrame: (cb) => { cb(); return 1; },
+      cancelAnimationFrame() {},
+      Blob: FakeBlob,
+      Image: FakeImage,
+      URL: { createObjectURL: () => 'blob:mock4', revokeObjectURL: () => {} },
+      EventTarget: EventTargetCtor,
+      Event: EventCtor,
+      MouseEvent: MouseEventCtor,
+      KeyboardEvent: KeyboardEventCtor,
+      MessageEvent: MessageEventCtor,
+      MessagePort: MessagePortCtor,
+      MessageChannel: MessageChannelCtor,
+      Node: NodeCtor,
+      Element: ElementCtor,
+      NodeList: NodeListCtor,
+      HTMLInputElement: HTMLInputCtor,
+      HTMLTextAreaElement: HTMLTextareaCtor,
+      Document: DocumentCtor,
+      document: sandboxDoc,
+    });
+    sandboxWin.window = sandboxWin;
+
+    const rawScript4 = buildLocalHtmlPickerScript({ upNonce: 'u4', downNonce: 'd4' })
+      .replace(/^<script>/, '')
+      .replace(/<\/script>$/, '');
+    vm.runInContext(rawScript4, vm.createContext(sandboxWin));
+    assert.equal(typeof port2Handler, 'function', 'Host 4 沙箱脚本须在 port2 注册下行监听');
+
+    // 打开 picker 模式
+    port2Handler(Object.assign(Object.create(MessageEventCtor.prototype), {
+      _data: { channel: LOCAL_HTML_PICKER_CHANNEL, nonce: 'd4', type: 'html-picker:set-mode', enabled: true },
+    }));
+
+    const clickHost4 = (el) => {
+      for (const fn of (winL.get('click') || [])) {
+        const ev = new EventCtor();
+        ev._target = el;
+        fn(ev);
+      }
+    };
+    clickHost4(env.bypassSvg);
+    assert.equal(capturedBlobs.length, 1, 'Host 4 应净化产出安全 SVG');
+    const xml4 = capturedBlobs[0];
+    assert.equal(/evil\.example|xlink:href|\\75|\\69|<use\b|<style\b/i.test(xml4), false, `Host 4 净化结果不得残留任何绕过向量，实测: ${xml4}`);
+    assert.ok(portMessages.some((m) => m?.type === 'html-picker:svg-crop'), 'Host 4 净化后合法部分须产出 svg-crop');
+
+    clickHost4(env.hugeAttrSvg);
+    assert.equal(capturedBlobs.length, 1, 'Host 4 超 512 KiB 属性值必须直接拒图');
+  }
+});
+
+await check('21. [R4 重要 #3] 画布异步重合成单调代次校验：连续删卡乱序完成不覆盖最新快照且精确 revoke 旧 objectUrl', async () => {
+  const key = 'sess-r4-recompose';
+  const groupKey = 'managed-canvas:tab-1';
+  clearCanvasRecomposeGen(key);
+
+  let latestSnapshot = {
+    itemsSnapshot: [{ id: 'a' }, { id: 'b' }, { id: 'c' }],
+    compositeObjectUrl: 'blob:initial',
+  };
+  const revokedUrls = [];
+  let resolveFirst;
+  let resolveSecond;
+  let callIdx = 0;
+
+  const mockCompose = (_base, items) => {
+    callIdx += 1;
+    const seq = callIdx;
+    return new Promise((resolve) => {
+      if (seq === 1) resolveFirst = () => resolve({ blob: { seq: 1 }, objectUrl: 'blob:stale-gen1', items });
+      else resolveSecond = () => resolve({ blob: { seq: 2 }, objectUrl: 'blob:fresh-gen2', items });
+    });
+  };
+
+  // 第 1 次删卡（剩余 b, c）与第 2 次快速连删（仅剩 c）并发在途
+  const p1 = runGuardedCanvasRecompose({
+    key,
+    groupKey,
+    cleanBaseBlob: { fake: true },
+    nextItems: [{ id: 'b' }, { id: 'c' }],
+    composeFn: mockCompose,
+    onApply: (composed) => {
+      if (latestSnapshot.compositeObjectUrl) revokedUrls.push(latestSnapshot.compositeObjectUrl);
+      latestSnapshot = { itemsSnapshot: composed.items, compositeObjectUrl: composed.objectUrl };
+    },
+    revokeUrl: (u) => revokedUrls.push(u),
+  });
+  const p2 = runGuardedCanvasRecompose({
+    key,
+    groupKey,
+    cleanBaseBlob: { fake: true },
+    nextItems: [{ id: 'c' }],
+    composeFn: mockCompose,
+    onApply: (composed) => {
+      if (latestSnapshot.compositeObjectUrl) revokedUrls.push(latestSnapshot.compositeObjectUrl);
+      latestSnapshot = { itemsSnapshot: composed.items, compositeObjectUrl: composed.objectUrl };
+    },
+    revokeUrl: (u) => revokedUrls.push(u),
+  });
+
+  // 等待两个 composeFn 回调注册完毕，故意让第 2 次先完成、第 1 次后完成（乱序）
+  await new Promise((r) => setTimeout(r, 10));
+  resolveSecond();
+  const r2 = await p2;
+  assert.equal(r2.applied, true, '最新第 2 次任务必须正常写入快照');
+  assert.equal(latestSnapshot.compositeObjectUrl, 'blob:fresh-gen2');
+  assert.deepEqual(latestSnapshot.itemsSnapshot, [{ id: 'c' }]);
+
+  resolveFirst();
+  const r1 = await p1;
+  assert.equal(r1.applied, false, '晚到的第 1 次旧代次任务必须被丢弃');
+  assert.equal(r1.stale, true, '第 1 次任务应标记为 stale');
+  assert.equal(latestSnapshot.compositeObjectUrl, 'blob:fresh-gen2', '旧任务绝不得覆盖最新快照');
+  assert.deepEqual(latestSnapshot.itemsSnapshot, [{ id: 'c' }], '旧 itemsSnapshot 绝不得产生残影');
+  assert.ok(revokedUrls.includes('blob:stale-gen1'), '过时 objectUrl 必须被精确 revokeObjectURL');
+
+  clearCanvasRecomposeGen(key);
 });
 
 console.log(`\ncheck-r347-visual-annotations: ${passed} passed, ${failed} failed`);

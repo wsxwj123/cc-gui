@@ -40,6 +40,7 @@ import {
 import { useVisualAnnotationSession } from '../hooks/useVisualAnnotationSession.js';
 import { VisualAnnotationCanvas } from './VisualAnnotationCanvas.jsx';
 import { FloatingAnnotationToolbar } from './FloatingAnnotationToolbar.jsx';
+import { resolveCanvasEscAction } from '../utils/contextChips.js';
 
 // BH-1b: 桌面端把"全屏"升级成右侧 dock,移动端无横向空间仍走全屏遮罩。
 function isMobileViewport() {
@@ -722,12 +723,23 @@ export function PreviewIframe({
 
           if (msg.type === 'html-picker:escape') {
             lastSelectRef.current = { selector: '', ts: 0 };
-            if (visualSessionRef.current?.activeItemId) {
-              visualSessionRef.current.setActiveItemId(null);
-            } else if (visualSessionRef.current?.activeTool !== null) {
-              visualSessionRef.current.setActiveTool(null);
-            } else if (visualSessionRef.current?.toolbarOpen) {
-              visualSessionRef.current.closeToolbar();
+            const vs = visualSessionRef.current;
+            const action = resolveCanvasEscAction({
+              hasModalDialog: Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')),
+              hasPendingText: Boolean(vs?.pendingTextAnchor),
+              hasActiveBubble: Boolean(vs?.activeItemId),
+              hasChipPopover: Boolean(document.querySelector('[data-cgui-chip-popover="1"]')),
+              hasActiveTool: vs ? vs.activeTool !== null : false,
+              toolbarOpen: Boolean(vs?.toolbarOpen),
+            });
+            if (action === 'close-text') {
+              vs?.setPendingTextAnchor(null);
+            } else if (action === 'close-bubble') {
+              vs?.setActiveItemId(null);
+            } else if (action === 'deactivate-tool') {
+              vs?.setActiveTool(null);
+            } else if (action === 'close-toolbar') {
+              vs?.closeToolbar();
             }
             sendToFrame({ type: 'html-picker:set-active', selector: '' });
           }

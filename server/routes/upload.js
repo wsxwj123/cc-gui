@@ -193,7 +193,7 @@ router.post('/upload', async (req, res) => {
       if (tooBig && !res.headersSent) {
         res.setHeader('Connection', 'close');
       }
-      return res.status(tooBig ? 413 : 500).json({ error: err.message || '上传失败' });
+      return res.status(tooBig ? 413 : 500).json({ error: tooBig ? 'file too large (>25MB)' : '上传失败' });
     }
   }
   if (!ct.includes('application/json')) {

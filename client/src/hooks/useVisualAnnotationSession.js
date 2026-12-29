@@ -12,6 +12,7 @@ import {
 import {
   composeAnnotatedImage,
   cropRegionFromBaseBlob,
+  runGuardedCanvasRecompose,
 } from '../utils/canvasCompose.js';
 import { isImeKeydown } from '../utils/imeGuard.js';
 
@@ -126,24 +127,29 @@ export function useVisualAnnotationSession({
         canvasLabel: it.canvasLabel || '',
         note: it.note || '',
       }));
-      const recomposeP = composeAnnotatedImage(base.cleanBaseBlob, snapshotItems).then((composed) => {
-        if (!composed) return;
-        const curStore = useStore.getState();
-        const curChips = curStore.draftContextChips?.[permKey] || [];
-        if (!curChips.some((c) => c?.groupKey === gk)) {
-          try { URL.revokeObjectURL(composed.objectUrl); } catch { /* ignore */ }
-          return;
-        }
-        curStore.setDraftCanvasSnapshot(permKey, gk, {
-          cleanBaseBlob: base.cleanBaseBlob,
-          cleanBaseWidth: base.cleanBaseWidth,
-          cleanBaseHeight: base.cleanBaseHeight,
-          itemsSnapshot: snapshotItems,
-          compositeBlob: composed.blob,
-          compositeObjectUrl: composed.objectUrl,
-          updatedAt: Date.now(),
-        });
-      }).catch(() => {});
+      const recomposeP = runGuardedCanvasRecompose({
+        key: permKey,
+        groupKey: gk,
+        cleanBaseBlob: base.cleanBaseBlob,
+        nextItems: snapshotItems,
+        composeFn: composeAnnotatedImage,
+        isStillValid: () => {
+          if (!mountedRef.current) return false;
+          const curChips = useStore.getState().draftContextChips?.[permKey] || [];
+          return curChips.some((c) => c?.groupKey === gk);
+        },
+        onApply: (composed, gen) => {
+          useStore.getState().setDraftCanvasSnapshot(permKey, gk, {
+            cleanBaseBlob: base.cleanBaseBlob,
+            cleanBaseWidth: base.cleanBaseWidth,
+            cleanBaseHeight: base.cleanBaseHeight,
+            itemsSnapshot: snapshotItems,
+            compositeBlob: composed.blob,
+            compositeObjectUrl: composed.objectUrl,
+            updatedAt: Date.now(),
+          }, { expectedGen: gen });
+        },
+      });
       registerPendingCanvasRecompose(permKey, recomposeP);
     }
   }, [filePath, pageUrl, pageTitle, getPermKey]);
