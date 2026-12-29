@@ -3,6 +3,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, ChevronRight, MessageSquare, Plus, Send, Trash2, X } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
+import { focusedComposerKey } from '../utils/steerQueue.js';
+import { basenameCrossPlatform } from '../utils/contextChips.js';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 import {
   INLINE_COMMENTS_SYNC_EVENT,
@@ -163,6 +165,45 @@ export function useInlineComments({
     return { ok: true };
   }, [sessionId, activeSession, isLocked, lockedProjectPath, lockedProjectHash]);
 
+  // 监听左侧芯片被删事件，反向清理关联行内评论
+  useEffect(() => {
+    const onChipRemoved = (e) => {
+      const cid = e?.detail?.sourceCommentId;
+      if (!cid) return;
+      setByStorageKey((prev) => {
+        const current = Object.prototype.hasOwnProperty.call(prev, storageKey)
+          ? prev[storageKey]
+          : loadStoredComments(storageKey);
+        if (!current.some((it) => it.id === cid)) return prev;
+        const nextList = current.filter((it) => it.id !== cid);
+        saveStoredComments(storageKey, nextList);
+        const nextMap = Object.assign(Object.create(null), prev);
+        nextMap[storageKey] = nextList;
+        return nextMap;
+      });
+    };
+    window.addEventListener('cgui:context-chip-removed', onChipRemoved);
+    return () => window.removeEventListener('cgui:context-chip-removed', onChipRemoved);
+  }, [storageKey]);
+
+  const resolveChipTargetKey = useCallback(() => {
+    const state = useStore.getState();
+    const route = resolveInlineComposerTarget({
+      sessionId,
+      activeSession,
+      isLocked,
+      lockedProjectPath,
+      lockedProjectHash,
+      paneSessions: state.paneSessions,
+      paneCount: state.paneCount,
+      activeTabIndex: state.activeTabIndex,
+      selectedSession: state.selectedSession,
+      selectedProject: state.selectedProject,
+    });
+    if (route.matched && route.targetKey) return route.targetKey;
+    return focusedComposerKey(state);
+  }, [sessionId, activeSession, isLocked, lockedProjectPath, lockedProjectHash]);
+
   const addComment = useCallback((payload) => {
     const entry = normalizeInlineComment({
       ...payload,
@@ -170,6 +211,31 @@ export function useInlineComments({
       createdAt: Date.now(),
     });
     if (!entry) return false;
+
+    // r347: 同步作为结构化折叠芯片（code-comment / doc-comment）挂载至左侧输入框芯片轨道，不污染文本框
+    const targetKey = resolveChipTargetKey();
+    const isCodeComment = payload?.kind === 'code-comment'
+      || (Number.isInteger(entry.startLine) && entry.startLine > 0 && !payload?.blockId && payload?.kind !== 'doc-comment');
+    const chipKind = payload?.kind === 'doc-comment'
+      ? 'doc-comment'
+      : (isCodeComment ? 'code-comment' : 'doc-comment');
+    const chipRes = useStore.getState().addDraftContextChip(targetKey, {
+      kind: chipKind,
+      title: entry.displayName || basenameCrossPlatform(entry.filePath || '') || (chipKind === 'code-comment' ? '代码评论' : '文档评论'),
+      subtitle: entry.lineLabel || '',
+      note: entry.comment || '',
+      snippet: entry.snippet || entry.quote || '',
+      filePath: entry.filePath || '',
+      lineLabel: entry.lineLabel || '',
+      startLine: entry.startLine || null,
+      endLine: entry.endLine || null,
+      blockId: payload?.blockId || '',
+      sourceCommentId: entry.id,
+    });
+    if (!chipRes.ok && chipRes.reason === 'quota') {
+      return false;
+    }
+
     setByStorageKey((prev) => {
       const current = Object.prototype.hasOwnProperty.call(prev, storageKey)
         ? prev[storageKey]
@@ -181,7 +247,7 @@ export function useInlineComments({
       return nextMap;
     });
     return true;
-  }, [storageKey]);
+  }, [storageKey, resolveChipTargetKey]);
 
   const deleteComment = useCallback((commentId) => {
     if (!commentId) return;
@@ -195,7 +261,13 @@ export function useInlineComments({
       nextMap[storageKey] = nextList;
       return nextMap;
     });
-  }, [storageKey]);
+    // 同步移除左侧对应芯片
+    const state = useStore.getState();
+    const targetKey = resolveChipTargetKey();
+    const list = state.draftContextChips?.[targetKey] || [];
+    const hit = list.find((c) => c?.sourceCommentId === commentId);
+    if (hit) state.removeDraftContextChip(targetKey, hit.id);
+  }, [storageKey, resolveChipTargetKey]);
 
   const clearComments = useCallback(() => {
     saveStoredComments(storageKey, []);
@@ -338,11 +410,12 @@ export function InlineCommentComposer({
       <div className="flex flex-wrap items-center gap-1.5">
         <button
           type="button"
+          data-testid="inline-comment-submit-btn"
           onClick={submitAdd}
           disabled={!draft.trim()}
-          className="px-2 py-0.5 rounded text-[0.75rem] font-body bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 transition-colors shrink-0 whitespace-nowrap"
+          className="px-2.5 py-0.5 rounded text-[0.75rem] font-body bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 transition-colors shrink-0 whitespace-nowrap"
         >
-          加入批注
+          添加评论
         </button>
         <button
           type="button"
@@ -763,29 +836,32 @@ export function CommentableCodeLines({
                   }`}
                 >
                   {canComment && (
-                    <button
-                      type="button"
-                      data-testid="code-line-comment-btn"
-                      aria-label="添加评论"
-                      title="点击添加该行评论（Shift+点击选择多行）"
-                      onMouseDown={(e) => {
-                        if (e.shiftKey) e.preventDefault();
-                      }}
-                      onClick={(e) => {
-                        if (e.shiftKey) e.preventDefault();
-                        e.stopPropagation();
-                        openLineComment(lineNum, e.shiftKey);
-                      }}
-                      className={`w-[22px] h-[22px] rounded-md inline-flex items-center justify-center bg-accent text-on-accent shadow-sm ring-1 ring-accent/40 hover:brightness-110 hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 transition-all shrink-0 ${
-                        isSelected
-                          ? 'opacity-100 ring-2 ring-accent/50'
-                          : 'opacity-0 max-md:opacity-85 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100'
-                      }`}
-                    >
-                      <Plus size={13} strokeWidth={2.5} />
-                    </button>
+                    <span className="w-[22px] h-[22px] inline-flex items-center justify-center shrink-0">
+                      <button
+                        type="button"
+                        data-testid="code-line-comment-btn"
+                        aria-label="添加评论"
+                        title="点击添加该行评论（Shift+点击选择多行）"
+                        onMouseDown={(e) => {
+                          if (e.shiftKey) e.preventDefault();
+                        }}
+                        onClick={(e) => {
+                          if (e.shiftKey) e.preventDefault();
+                          e.stopPropagation();
+                          openLineComment(lineNum, e.shiftKey);
+                        }}
+                        className={`w-5 h-5 rounded-full inline-flex items-center justify-center bg-accent text-on-accent shadow-sm ring-1 ring-accent/40 hover:brightness-110 hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 transition-all shrink-0 ${
+                          isSelected
+                            ? 'opacity-100 ring-2 ring-accent/50'
+                            : 'opacity-0 max-md:opacity-85 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100'
+                        }`}
+                      >
+                        <Plus size={12} strokeWidth={2.5} />
+                      </button>
+                    </span>
                   )}
                   <span
+                    data-testid="code-line-number"
                     style={{ minWidth: `${gutterChars}ch` }}
                     onMouseDown={canComment ? (e) => {
                       if (e.shiftKey) e.preventDefault();
@@ -796,7 +872,7 @@ export function CommentableCodeLines({
                         openLineComment(lineNum, true);
                       }
                     } : undefined}
-                    className="text-right text-ink-faint tabular-nums leading-[22px]"
+                    className="text-right text-ink-faint tabular-nums leading-[22px] shrink-0"
                   >
                     {lineNum}
                   </span>

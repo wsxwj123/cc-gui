@@ -42,6 +42,10 @@ import {
   dispatchComposerFillWithReceipt,
   getFocusedSessionSnapshot,
 } from './BrowserAnnotationOverlay.jsx';
+import { useVisualAnnotationSession } from '../hooks/useVisualAnnotationSession.js';
+import { VisualAnnotationCanvas } from './VisualAnnotationCanvas.jsx';
+import { FloatingAnnotationToolbar } from './FloatingAnnotationToolbar.jsx';
+import { sanitizePickerSvgCrop } from '../utils/htmlPreviewBridge.js';
 
 const VIEWPORT_WIDTHS = Object.freeze({
   auto: null,
@@ -75,6 +79,7 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
   onUrlSync = null,
   onNavStateChange = null,
   onPickQuickUrl = null,
+  onSwitchToManagedCanvas = null,
   showEmptyGuide = true,
   commentInputRef: externalCommentInputRef = null,
   popoverBoxRef: externalPopoverBoxRef = null,
@@ -107,6 +112,22 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
   const [copiedSingle, setCopiedSingle] = useState(false);
 
   const screenshotSupported = useMemo(() => detectScreenshotSupported(), []);
+
+  // r347: Host 3 本地直连预览统一接入零打扰可视化标注会话（支持选元素，笔/框/T 诚实引导一键切画布模式）
+  const visualSession = useVisualAnnotationSession({
+    groupKey: `local-direct:${session?.targetOrigin || 'default'}`,
+    hostType: 'local-direct',
+    pageTitle: session?.targetOrigin || '本地直连预览',
+    pageUrl: inputUrl || '',
+    onSwitchToCanvas: typeof onSwitchToManagedCanvas === 'function'
+      ? () => onSwitchToManagedCanvas(sharedRef.current.inputUrl || `${sharedRef.current.session?.targetOrigin || ''}${sharedRef.current.currentPath || '/'}`)
+      : null,
+  });
+  const visualSessionRef = useRef(visualSession);
+  visualSessionRef.current = visualSession;
+  const selectToolActive = Boolean(session && visualSession.toolbarOpen && visualSession.activeTool === 'select');
+  const selectToolActiveRef = useRef(selectToolActive);
+  selectToolActiveRef.current = selectToolActive;
 
   const stageRef = useRef(null);
   const iframeWrapRef = useRef(null);
@@ -156,10 +177,10 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
       hasSession: Boolean(session),
       canGoBack,
       canGoForward,
-      pickerEnabled: Boolean(pickerEnabled),
-      annotationCount: annotations.length,
+      pickerEnabled: Boolean(visualSession.toolbarOpen),
+      annotationCount: visualSession.items.length + annotations.length,
     });
-  }, [session, canGoBack, canGoForward, pickerEnabled, annotations.length, onNavStateChange]);
+  }, [session, canGoBack, canGoForward, visualSession.toolbarOpen, visualSession.items.length, annotations.length, onNavStateChange]);
 
   // 挂载/切回时核验会话是否存活
   useEffect(() => {
@@ -228,9 +249,9 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
   }, [postToControlPort]);
 
   useEffect(() => {
-    postToControlPort({ type: 'picker:set-mode', enabled: Boolean(pickerEnabled) });
-    if (!pickerEnabled) setHoverInfo(null);
-  }, [pickerEnabled, postToControlPort]);
+    postToControlPort({ type: 'picker:set-mode', enabled: selectToolActive });
+    if (!selectToolActive) setHoverInfo(null);
+  }, [selectToolActive, postToControlPort]);
 
   useEffect(() => {
     syncAnnotationsToIframe(annotations, currentPath);
@@ -262,6 +283,18 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
     try { port1Ref.current?.close?.(); } catch {}
     const ch = new MessageChannel();
     port1Ref.current = ch.port1;
+    // 接收来自受控 MessageChannel 私有端口的纯 SVG 深度净化局部裁图（仅消费已握手 port1 且经严格校验）
+    ch.port1.onmessage = (evt) => {
+      if (port1Ref.current !== ch.port1) return;
+      const d = evt?.data;
+      if (!d || typeof d !== 'object' || d.channel !== PREVIEW_CHANNEL) return;
+      if (d.type === 'picker:svg-crop') {
+        const crop = sanitizePickerSvgCrop(d);
+        if (crop) {
+          visualSessionRef.current?.attachSvgCropBySelector(crop.selector, crop.dataUrl);
+        }
+      }
+    };
     if (typeof ch.port1.start === 'function') ch.port1.start();
     try {
       iframeRef.current.contentWindow.postMessage(
@@ -320,7 +353,7 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
       ch.port1.postMessage({
         channel: PREVIEW_CHANNEL,
         type: 'picker:set-mode',
-        enabled: Boolean(cur.pickerEnabled),
+        enabled: selectToolActiveRef.current,
       });
       const items = [];
       for (let i = 0; i < nextAnnotations.length; i += 1) {
@@ -419,26 +452,34 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
       }
 
       if (msg.type === 'picker:hover') {
-        if (!cur.pickerEnabled) return;
+        if (!selectToolActiveRef.current) return;
         if (msg.cleared || !msg.label) setHoverInfo(null);
         else setHoverInfo({ label: msg.label, width: msg.width, height: msg.height });
         return;
       }
 
       if (msg.type === 'picker:selected') {
-        if (!cur.pickerEnabled) return;
-        setPopover({
-          instanceId: ++popoverSeqRef.current,
-          mode: 'create',
-          element: msg.element,
-          anchorRect: msg.anchorRect || msg.element.rect || null,
-          offscreen: false,
-          opener: 'iframe',
-        });
-        setPopoverDraft('');
-        setPopoverAttachment(null);
-        setPopoverError('');
-        setCopiedSingle(false);
+        if (!selectToolActiveRef.current) return;
+        const el = msg.element || {};
+        const r = msg.anchorRect || el.rect || null;
+        const wr = iframeWrapRef.current?.getBoundingClientRect();
+        const w = Math.max(1, wr?.width || 600);
+        const h = Math.max(1, wr?.height || 400);
+        const normRect = r ? {
+          x: Math.max(0, Math.min(1, (r.left || 0) / w)),
+          y: Math.max(0, Math.min(1, (r.top || 0) / h)),
+          w: Math.max(0.01, Math.min(1, (r.width || 40) / w)),
+          h: Math.max(0.01, Math.min(1, (r.height || 24) / h)),
+        } : { x: 0.45, y: 0.45, w: 0.1, h: 0.08 };
+        void visualSessionRef.current?.addElementItem({
+          selector: el.selector || el.tagName || 'element',
+          tagName: el.tagName || 'element',
+          elementLabel: el.label || el.selector || el.tagName || '元素',
+          snippet: el.text || el.snippet || '',
+          computedStyles: Array.isArray(el.computedStyles) ? el.computedStyles : [],
+          sensitive: Boolean(el.sensitive),
+          url: sharedRef.current.inputUrl || '',
+        }, { normRect });
         return;
       }
 
@@ -472,7 +513,7 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
       }
 
       if (msg.type === 'picker:cancelled') {
-        updateWebPreviewState({ pickerEnabled: false });
+        visualSessionRef.current?.setActiveTool(null);
         setHoverInfo(null);
       }
     };
@@ -834,9 +875,8 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
   }, [closePopover]);
 
   const togglePicker = useCallback(() => {
-    const next = !sharedRef.current.pickerEnabled;
-    updateWebPreviewState({ pickerEnabled: next });
-    if (!next) setHoverInfo(null);
+    visualSessionRef.current?.toggleToolbar();
+    setHoverInfo(null);
   }, []);
 
   useImperativeHandle(ref, () => ({
@@ -1055,7 +1095,14 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
                     }
                 }
               />
+              <VisualAnnotationCanvas
+                session={visualSession}
+                passthroughSelect={true}
+                switchCanvasLabel="切至画布模式"
+              />
             </div>
+
+            <FloatingAnnotationToolbar session={visualSession} />
 
             <BrowserCommentPopover
               popover={popover}

@@ -29,6 +29,7 @@ import {
   rewriteRedirectLocation,
   sniffUtf8CompatibleHtmlBytes,
 } from '../utils/web-preview-guard.js';
+import { isActiveLocalFilePreviewOrigin } from './local-file-preview.js';
 
 const SCRIPT_ENDPOINT_PATH = '/__cgui_picker_bridge.js';
 const SCRIPT_TOKEN_TTL_MS = 15_000;
@@ -312,6 +313,7 @@ export function buildPickerBridgeScript(session) {
   var callArrPush = uncurry(Array.prototype.push);
   var callArrJoin = uncurry(Array.prototype.join);
   var callRegExpTest = uncurry(RegExp.prototype.test);
+  var callRegExpExec = uncurry(RegExp.prototype.exec);
 
   var callWeakMapGet = uncurry(WeakMap.prototype.get);
   var callWeakMapSet = uncurry(WeakMap.prototype.set);
@@ -320,8 +322,26 @@ export function buildPickerBridgeScript(session) {
   var callEtRemoveListener = uncurry(EventTarget.prototype.removeEventListener);
   var callAttachShadow = uncurry(Element.prototype.attachShadow);
   var callCreateElement = uncurry(Document.prototype.createElement);
+  var callGetElementById = typeof Document !== 'undefined' && Document.prototype && typeof Document.prototype.getElementById === 'function'
+    ? uncurry(Document.prototype.getElementById)
+    : null;
+  var callGetAttribute = typeof Element !== 'undefined' && Element.prototype && typeof Element.prototype.getAttribute === 'function'
+    ? uncurry(Element.prototype.getAttribute)
+    : null;
+  var callGetAttributeNames = typeof Element !== 'undefined' && Element.prototype && typeof Element.prototype.getAttributeNames === 'function'
+    ? uncurry(Element.prototype.getAttributeNames)
+    : null;
   var callAppendChild = uncurry(Node.prototype.appendChild);
   var callRemoveChild = uncurry(Node.prototype.removeChild);
+  var OrigBlob = typeof window.Blob === 'function' ? window.Blob : null;
+  var OrigURL = window.URL || window.webkitURL || null;
+  var OrigImage = typeof window.Image === 'function' ? window.Image : null;
+  var callCreateObjectUrl = OrigURL && typeof OrigURL.createObjectURL === 'function'
+    ? fnBind.call(OrigURL.createObjectURL, OrigURL)
+    : null;
+  var callRevokeObjectUrl = OrigURL && typeof OrigURL.revokeObjectURL === 'function'
+    ? fnBind.call(OrigURL.revokeObjectURL, OrigURL)
+    : null;
 
   var callStopImmediate = uncurry(Event.prototype.stopImmediatePropagation);
   var callStopProp = uncurry(Event.prototype.stopPropagation);
@@ -350,6 +370,15 @@ export function buildPickerBridgeScript(session) {
   var callPortClose = typeof MessagePort !== 'undefined' && MessagePort.prototype && typeof MessagePort.prototype.close === 'function'
     ? uncurry(MessagePort.prototype.close)
     : null;
+  var callPortPostMessage = typeof MessagePort !== 'undefined' && MessagePort.prototype && typeof MessagePort.prototype.postMessage === 'function'
+    ? uncurry(MessagePort.prototype.postMessage)
+    : null;
+  var callGetNodeType = cacheProtoGetter(Node.prototype, 'nodeType');
+  var callGetNodeValue = cacheProtoGetter(Node.prototype, 'nodeValue');
+  var callGetFirstChild = cacheProtoGetter(Node.prototype, 'firstChild');
+  var callGetNextSibling = cacheProtoGetter(Node.prototype, 'nextSibling');
+  var callGetParentElement = cacheProtoGetter(Node.prototype, 'parentElement');
+  var callGetTagName = cacheProtoGetter(Element.prototype, 'tagName');
 
   var callParentPostMessage = (function () {
     try {
@@ -436,6 +465,412 @@ export function buildPickerBridgeScript(session) {
   var KEYBOARD_NAV_KEYS = makeNullSet([
     'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown',
   ]);
+
+  // ── 纯 <svg> 深度净化与受控 MessageChannel 局部裁图（与沙箱预览同等安全底线）──
+  var SVG_MAX_XML_BYTES = 512 * 1024;
+  var SVG_MAX_CANVAS_EDGE = 640;
+  var SVG_MAX_CROP_LONG_EDGE = 320;
+  var SVG_MAX_CROP_DATAURL_BYTES = 165 * 1024;
+  var SVG_ALLOWED_TAGS = makeNullSet([
+    'svg', 'g', 'path', 'rect', 'circle', 'ellipse', 'line', 'polyline', 'polygon',
+    'text', 'tspan', 'defs', 'lineargradient', 'radialgradient', 'stop', 'clippath',
+    'mask', 'pattern', 'symbol', 'use', 'a', 'title', 'desc', 'style', 'image',
+    'filter', 'fegaussianblur', 'feoffset', 'feblend', 'fecolormatrix', 'femerge',
+    'femergenode', 'feflood', 'fecomposite', 'feimage',
+  ]);
+  var SVG_SAFE_ATTRS = [
+    'id', 'class', 'viewBox', 'width', 'height', 'x', 'y', 'x1', 'y1', 'x2', 'y2',
+    'cx', 'cy', 'r', 'rx', 'ry', 'd', 'points', 'fill', 'fill-opacity', 'fill-rule',
+    'stroke', 'stroke-width', 'stroke-opacity', 'stroke-linecap', 'stroke-linejoin',
+    'stroke-dasharray', 'stroke-dashoffset', 'opacity', 'transform', 'font-family',
+    'font-size', 'font-weight', 'text-anchor', 'dominant-baseline', 'letter-spacing',
+    'dx', 'dy', 'offset', 'stop-color', 'stop-opacity', 'gradientUnits',
+    'gradientTransform', 'clip-path', 'mask', 'filter', 'preserveAspectRatio',
+    'xmlns', 'href', 'xlink:href', 'style', 'stdDeviation', 'in', 'in2', 'result',
+    'mode', 'type', 'values', 'operator', 'flood-color', 'flood-opacity',
+  ];
+  var RE_SVG_URL_OPEN = /url\\s*\\(/i;
+  var RE_SVG_UNSAFE_HASH_CHARS = /[\\s'"()\\\\]/;
+  var RE_SVG_CSS_IMPORT = /@import\\b/i;
+  var RE_SVG_DATA_IMG_BITMAP = /^\\s*data:image\\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+\\/=\\s]+$/i;
+  var RE_SVG_DATA_SVG = /data\\s*:\\s*image\\/svg/i;
+  var RE_SVG_DANGEROUS_SCHEME = /^\\s*(?:javascript|vbscript|data):/i;
+
+  function readLowerTag(node) {
+    try {
+      var raw = callGetTagName ? callGetTagName(node) : (node && node.tagName);
+      return raw ? callStrToLowerCase(strCtor(raw)) : '';
+    } catch (_e) {
+      return '';
+    }
+  }
+
+  function readSafeAttr(node, name) {
+    try {
+      var val = callGetAttribute ? callGetAttribute(node, name) : (node && node.getAttribute ? node.getAttribute(name) : null);
+      return typeof val === 'string' ? val : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function measureSvgUtf8Bytes(str) {
+    if (typeof str !== 'string' || !str) return 0;
+    var total = 0;
+    for (var i = 0; i < str.length; i += 1) {
+      var c = callStrCharCodeAt(str, i);
+      if (c <= 0x7f) total += 1;
+      else if (c <= 0x7ff) total += 2;
+      else if (c >= 0xd800 && c <= 0xdbff) {
+        total += 4;
+        if (i + 1 < str.length) {
+          var n = callStrCharCodeAt(str, i + 1);
+          if (n >= 0xdc00 && n <= 0xdfff) i += 1;
+        }
+      } else {
+        total += 3;
+      }
+    }
+    return total;
+  }
+
+  function isSafeSvgLocalHashRef(rawVal) {
+    if (typeof rawVal !== 'string') return false;
+    var t = callStrTrim(rawVal);
+    if (t.length < 2 || callStrCharCodeAt(t, 0) !== 35) return false;
+    if (callRegExpExec(RE_SVG_UNSAFE_HASH_CHARS, t) !== null) return false;
+    return true;
+  }
+
+  function hasUnsafeSvgExternalUrl(val) {
+    if (typeof val !== 'string' || !val) return false;
+    if (callStrIndexOf(val, '\\\\') >= 0) return true;
+    if (callRegExpExec(RE_SVG_DATA_SVG, val) !== null) return true;
+    var rest = val;
+    var guard = 0;
+    while (rest) {
+      var m = callRegExpExec(RE_SVG_URL_OPEN, rest);
+      if (!m) break;
+      guard += 1;
+      if (guard > 32) return true;
+      var afterOpen = callStrSlice(rest, m.index + m[0].length, rest.length);
+      var closeIdx = callStrIndexOf(afterOpen, ')');
+      if (closeIdx < 0) return true;
+      var inner = callStrTrim(callStrSlice(afterOpen, 0, closeIdx));
+      if (inner.length >= 2) {
+        var c0 = callStrCharCodeAt(inner, 0);
+        var cEnd = callStrCharCodeAt(inner, inner.length - 1);
+        if ((c0 === 34 && cEnd === 34) || (c0 === 39 && cEnd === 39)) {
+          inner = callStrTrim(callStrSlice(inner, 1, inner.length - 1));
+        }
+      }
+      if (!isSafeSvgLocalHashRef(inner)) return true;
+      rest = callStrSlice(afterOpen, closeIdx + 1, afterOpen.length);
+    }
+    return false;
+  }
+
+  function sanitizeSvgStyleText(cssText) {
+    if (typeof cssText !== 'string' || !cssText) return '';
+    if (callStrIndexOf(cssText, '\\\\') >= 0) return '';
+    if (callRegExpExec(RE_SVG_CSS_IMPORT, cssText) !== null) return '';
+    if (hasUnsafeSvgExternalUrl(cssText)) return '';
+    return cssText;
+  }
+
+  function findNearestSvgAncestor(el) {
+    var cur = el;
+    var depth = 0;
+    while (cur && depth < 64) {
+      if (readLowerTag(cur) === 'svg') return cur;
+      try {
+        cur = callGetParentElement ? callGetParentElement(cur) : (cur.parentElement || null);
+      } catch (_e) {
+        cur = null;
+      }
+      depth += 1;
+    }
+    return null;
+  }
+
+  function buildSanitizedSvgXml(svgEl) {
+    if (!svgEl) return null;
+    // 1) 前序预扫描原 SVG 子树：真实 UTF-8 字节计数（含全部属性值与文本/注释）+ 仅限本 svg 子树的局部 svgIdMap
+    var rawBytes = 0;
+    var rawNodes = 0;
+    var svgIdMap = objCreate(null);
+    var rawStack = [svgEl];
+    while (rawStack.length > 0) {
+      var rn = rawStack.pop();
+      if (!rn) continue;
+      rawNodes += 1;
+      if (rawNodes > 4000 || rawBytes > SVG_MAX_XML_BYTES) return null;
+      var rnt = callGetNodeType ? callGetNodeType(rn) : (rn.nodeType || 0);
+      if (rnt === 3 || rnt === 8 || rnt === 7) {
+        var rv = callGetNodeValue ? callGetNodeValue(rn) : (rn.nodeValue || '');
+        if (typeof rv === 'string') rawBytes += measureSvgUtf8Bytes(rv);
+        if (rawBytes > SVG_MAX_XML_BYTES) return null;
+      } else if (rnt === 1) {
+        rawBytes += 32;
+        var nodeId = readSafeAttr(rn, 'id');
+        if (nodeId) {
+          var trimId = callStrTrim(nodeId);
+          if (trimId && !callHasOwn(svgIdMap, trimId)) svgIdMap[trimId] = rn;
+        }
+        var attrNames = null;
+        if (callGetAttributeNames) {
+          try { attrNames = callGetAttributeNames(rn); } catch (_e) { attrNames = null; }
+        }
+        if (attrNames && typeof attrNames.length === 'number') {
+          for (var ai = 0; ai < attrNames.length; ai += 1) {
+            var aname = attrNames[ai];
+            var aval = readSafeAttr(rn, aname);
+            if (aval !== null) {
+              rawBytes += measureSvgUtf8Bytes(aname) + measureSvgUtf8Bytes(aval) + 4;
+              if (rawBytes > SVG_MAX_XML_BYTES) return null;
+            }
+          }
+        } else {
+          for (var si = 0; si < SVG_SAFE_ATTRS.length; si += 1) {
+            var sname = SVG_SAFE_ATTRS[si];
+            var sval = readSafeAttr(rn, sname);
+            if (sval !== null) {
+              rawBytes += measureSvgUtf8Bytes(sname) + measureSvgUtf8Bytes(sval) + 4;
+              if (rawBytes > SVG_MAX_XML_BYTES) return null;
+            }
+          }
+        }
+        var kids = [];
+        var rc = callGetFirstChild ? callGetFirstChild(rn) : (rn.firstChild || null);
+        while (rc) {
+          callArrPush(kids, rc);
+          rc = callGetNextSibling ? callGetNextSibling(rc) : (rc.nextSibling || null);
+        }
+        for (var ki = kids.length - 1; ki >= 0; ki -= 1) {
+          callArrPush(rawStack, kids[ki]);
+        }
+      }
+    }
+
+    // 2) 白名单安全序列化（剥离 PI/注释/foreignObject/script/6 类 SMIL/外部 image&feImage/非 #id 外链/环与超限 use）
+    var parts = [];
+    var useTotal = 0;
+    var expandedNodes = 0;
+    var aborted = false;
+
+    function validateUseAttrs(useNode) {
+      var h1 = readSafeAttr(useNode, 'href');
+      var h2 = readSafeAttr(useNode, 'xlink:href');
+      var ids = [];
+      if (h1 !== null) {
+        if (!isSafeSvgLocalHashRef(h1)) return null;
+        var t1 = callStrTrim(h1);
+        callArrPush(ids, callStrSlice(t1, 1, t1.length));
+      }
+      if (h2 !== null) {
+        if (!isSafeSvgLocalHashRef(h2)) return null;
+        var t2 = callStrTrim(h2);
+        var id2 = callStrSlice(t2, 1, t2.length);
+        if (ids.length === 0 || ids[0] !== id2) callArrPush(ids, id2);
+      }
+      return ids.length > 0 ? ids : null;
+    }
+
+    function countUseGraph(targetId, depth, visited) {
+      if (depth > 2 || expandedNodes > 2000) return false;
+      if (callHasOwn(visited, targetId)) return false;
+      var refEl = callHasOwn(svgIdMap, targetId) ? svgIdMap[targetId] : null;
+      if (!refEl) return true;
+      var nextVis = objCreate(null);
+      for (var k in visited) { if (callHasOwn(visited, k)) nextVis[k] = 1; }
+      nextVis[targetId] = 1;
+      var st = [refEl];
+      while (st.length > 0) {
+        var cur = st.pop();
+        if (!cur) continue;
+        expandedNodes += 1;
+        if (expandedNodes > 2000) return false;
+        var cnt = callGetNodeType ? callGetNodeType(cur) : (cur.nodeType || 0);
+        if (cnt !== 1) continue;
+        if (readLowerTag(cur) === 'use') {
+          var subIds = validateUseAttrs(cur);
+          if (!subIds) return false;
+          for (var ui = 0; ui < subIds.length; ui += 1) {
+            if (!countUseGraph(subIds[ui], depth + 1, nextVis)) return false;
+          }
+        }
+        var ch = callGetFirstChild ? callGetFirstChild(cur) : (cur.firstChild || null);
+        while (ch) {
+          callArrPush(st, ch);
+          ch = callGetNextSibling ? callGetNextSibling(ch) : (ch.nextSibling || null);
+        }
+      }
+      return true;
+    }
+
+    function emitNode(node, depth) {
+      if (aborted || !node || depth > 24) return;
+      expandedNodes += 1;
+      if (expandedNodes > 2000) { aborted = true; return; }
+      var nt = callGetNodeType ? callGetNodeType(node) : (node.nodeType || 0);
+      if (nt === 3) {
+        var tv = callGetNodeValue ? callGetNodeValue(node) : (node.nodeValue || '');
+        if (typeof tv === 'string' && tv) callArrPush(parts, escapeTextNode(tv));
+        return;
+      }
+      if (nt !== 1) return;
+      var tag = readLowerTag(node);
+      if (!tag || !callHasOwn(SVG_ALLOWED_TAGS, tag)) return;
+
+      if (tag === 'style') {
+        var stParts = [];
+        var sc = callGetFirstChild ? callGetFirstChild(node) : (node.firstChild || null);
+        while (sc) {
+          var snt = callGetNodeType ? callGetNodeType(sc) : (sc.nodeType || 0);
+          if (snt === 3) {
+            var sv = callGetNodeValue ? callGetNodeValue(sc) : (sc.nodeValue || '');
+            if (typeof sv === 'string') callArrPush(stParts, sv);
+          }
+          sc = callGetNextSibling ? callGetNextSibling(sc) : (sc.nextSibling || null);
+        }
+        var cleanCss = sanitizeSvgStyleText(callArrJoin(stParts, ''));
+        if (cleanCss) callArrPush(parts, '<style>' + escapeTextNode(cleanCss) + '</style>');
+        return;
+      }
+
+      var resolvedUseHref = '';
+      if (tag === 'use') {
+        if (useTotal >= 32) return;
+        var useIds = validateUseAttrs(node);
+        if (!useIds) return;
+        for (var ui = 0; ui < useIds.length; ui += 1) {
+          var vis = objCreate(null);
+          if (!countUseGraph(useIds[ui], 1, vis)) return;
+        }
+        resolvedUseHref = '#' + useIds[0];
+        useTotal += 1;
+      }
+
+      var resolvedBitmapHref = '';
+      if (tag === 'image' || tag === 'feimage') {
+        var ih1 = readSafeAttr(node, 'href');
+        var ih2 = readSafeAttr(node, 'xlink:href');
+        var checkedBitmap = '';
+        if (ih1 !== null) {
+          var tIh1 = callStrTrim(ih1);
+          if (!tIh1 || callRegExpExec(RE_SVG_DATA_SVG, tIh1) !== null || callRegExpExec(RE_SVG_DATA_IMG_BITMAP, tIh1) === null) return;
+          checkedBitmap = tIh1;
+        }
+        if (ih2 !== null) {
+          var tIh2 = callStrTrim(ih2);
+          if (!tIh2 || callRegExpExec(RE_SVG_DATA_SVG, tIh2) !== null || callRegExpExec(RE_SVG_DATA_IMG_BITMAP, tIh2) === null) return;
+          if (!checkedBitmap) checkedBitmap = tIh2;
+        }
+        if (!checkedBitmap) return;
+        resolvedBitmapHref = checkedBitmap;
+      }
+
+      var open = '<' + tag;
+      if (depth === 0 && tag === 'svg' && !readSafeAttr(node, 'xmlns')) {
+        open += ' xmlns="http://www.w3.org/2000/svg"';
+      }
+      for (var i = 0; i < SVG_SAFE_ATTRS.length; i += 1) {
+        var an = SVG_SAFE_ATTRS[i];
+        if ((an === 'href' || an === 'xlink:href') && (tag === 'use' || tag === 'image' || tag === 'feimage')) continue;
+        var av = readSafeAttr(node, an);
+        if (av === null) continue;
+        var val = callStrTrim(av);
+        if (an === 'href' || an === 'xlink:href') {
+          if (!isSafeSvgLocalHashRef(val)) continue;
+        }
+        if (an === 'style') {
+          val = sanitizeSvgStyleText(val);
+          if (!val) continue;
+        }
+        if (callRegExpExec(RE_SVG_DANGEROUS_SCHEME, val) !== null) {
+          continue;
+        }
+        if (hasUnsafeSvgExternalUrl(val)) continue;
+        open += ' ' + an + '="' + escapeAttrVal(val) + '"';
+      }
+      if (tag === 'use' && resolvedUseHref) {
+        open += ' href="' + escapeAttrVal(resolvedUseHref) + '"';
+      } else if ((tag === 'image' || tag === 'feimage') && resolvedBitmapHref) {
+        open += ' href="' + escapeAttrVal(resolvedBitmapHref) + '"';
+      }
+      open += '>';
+      callArrPush(parts, open);
+      var ch = callGetFirstChild ? callGetFirstChild(node) : (node.firstChild || null);
+      while (ch && !aborted) {
+        emitNode(ch, depth + 1);
+        ch = callGetNextSibling ? callGetNextSibling(ch) : (ch.nextSibling || null);
+      }
+      callArrPush(parts, '</' + tag + '>');
+    }
+
+    emitNode(svgEl, 0);
+    if (aborted) return null;
+    var xml = callArrJoin(parts, '');
+    if (!xml || measureSvgUtf8Bytes(xml) > SVG_MAX_XML_BYTES) return null;
+    return xml;
+  }
+
+  function postSvgCropToControlPort(selector, dataUrl) {
+    if (!controlPort || !selector || !dataUrl) return;
+    try {
+      var msg = objCreate(null);
+      msg.channel = CHANNEL;
+      msg.type = 'picker:svg-crop';
+      msg.selector = selector;
+      msg.dataUrl = dataUrl;
+      if (callPortPostMessage) callPortPostMessage(controlPort, msg);
+      else controlPort.postMessage(msg);
+    } catch (_e) {}
+  }
+
+  function tryRasterizeSvgElement(el, selector) {
+    var svgEl = findNearestSvgAncestor(el);
+    if (!svgEl || !controlPort || !OrigBlob || !OrigImage || !callCreateObjectUrl || !callRevokeObjectUrl) return;
+    var cleanXml = buildSanitizedSvgXml(svgEl);
+    if (!cleanXml) return;
+    var r = null;
+    try { r = svgEl.getBoundingClientRect(); } catch (_e) { r = null; }
+    var rawW = r && typeof r.width === 'number' && r.width > 0 ? Math.round(r.width) : 240;
+    var rawH = r && typeof r.height === 'number' && r.height > 0 ? Math.round(r.height) : 160;
+    var srcW = Math.max(1, Math.min(SVG_MAX_CANVAS_EDGE, rawW));
+    var srcH = Math.max(1, Math.min(SVG_MAX_CANVAS_EDGE, rawH));
+    var maxEdge = Math.max(srcW, srcH);
+    var scale = maxEdge > SVG_MAX_CROP_LONG_EDGE ? (SVG_MAX_CROP_LONG_EDGE / maxEdge) : 1;
+    var dstW = Math.max(1, Math.round(srcW * scale));
+    var dstH = Math.max(1, Math.round(srcH * scale));
+    try {
+      var blobOpts = objCreate(null);
+      blobOpts.type = 'image/svg+xml;charset=utf-8';
+      var blob = new OrigBlob([cleanXml], blobOpts);
+      var objUrl = callCreateObjectUrl(blob);
+      var img = new OrigImage();
+      img.onload = function () {
+        try {
+          var cvs = callCreateElement(document, 'canvas');
+          cvs.width = dstW;
+          cvs.height = dstH;
+          var ctx2d = cvs.getContext('2d');
+          if (ctx2d) {
+            ctx2d.drawImage(img, 0, 0, dstW, dstH);
+            var png = cvs.toDataURL('image/png');
+            if (typeof png === 'string' && callStrIndexOf(png, 'data:image/png;base64,') === 0 && png.length <= SVG_MAX_CROP_DATAURL_BYTES) {
+              postSvgCropToControlPort(selector, png);
+            }
+          }
+        } catch (_e) {}
+        try { callRevokeObjectUrl(objUrl); } catch (_e) {}
+      };
+      img.onerror = function () {
+        try { callRevokeObjectUrl(objUrl); } catch (_e) {}
+      };
+      img.src = objUrl;
+    } catch (_e) {}
+  }
 
   function cloneNullProto(val, depth) {
     if (val === null || val === undefined) return val;
@@ -907,12 +1342,37 @@ export function buildPickerBridgeScript(session) {
     return '';
   }
 
+  function extractComputedStyles17(el) {
+    var out = [];
+    if (!el || isSensitiveEl(el)) return out;
+    try {
+      var cs = window.getComputedStyle(el);
+      if (!cs) return out;
+      var whitelist = [
+        'display', 'position', 'width', 'height', 'color', 'background-color',
+        'font-family', 'font-size', 'font-weight', 'line-height', 'padding',
+        'margin', 'border', 'border-radius', 'opacity', 'fill', 'stroke',
+      ];
+      for (var i = 0; i < whitelist.length && out.length < 17; i += 1) {
+        var prop = whitelist[i];
+        var val = String(cs.getPropertyValue(prop) || '').trim();
+        if (!val) continue;
+        if ((prop === 'margin' || prop === 'padding' || prop === 'border-radius') && val === '0px') continue;
+        if (prop === 'opacity' && val === '1') continue;
+        if (prop === 'border' && val.indexOf('0px ') === 0) continue;
+        callArrPush(out, { prop: prop, value: val.slice(0, 80) });
+      }
+    } catch (_e) {}
+    return out;
+  }
+
   function describeShortLabel(el) {
     if (!el || el.nodeType !== 1) return '';
     var tag = el.tagName.toLowerCase();
     var id = el.getAttribute('id');
     if (id && id.trim()) return tag + '#' + id.trim().slice(0, 40);
-    var cls = typeof el.className === 'string' ? el.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2) : [];
+    var rawCls = el.getAttribute('class') || '';
+    var cls = typeof rawCls === 'string' && rawCls.trim() ? rawCls.trim().split(/\\s+/).filter(Boolean).slice(0, 2) : [];
     if (cls.length) return tag + '.' + cls.join('.').slice(0, 40);
     return tag;
   }
@@ -920,16 +1380,20 @@ export function buildPickerBridgeScript(session) {
   function buildElementPayload(el, selectedText) {
     var r = el.getBoundingClientRect();
     var rect = { left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
+    var sens = isSensitiveEl(el) || isInsideSensitiveForm(el);
+    var tagName = el.tagName.toLowerCase();
     return {
-      tagName: el.tagName.toLowerCase(),
-      selector: buildCssSelector(el),
-      label: describeShortLabel(el),
+      tagName: tagName,
+      selector: sens ? tagName : buildCssSelector(el),
+      label: sens ? tagName : describeShortLabel(el),
       text: extractSafeText(el),
       selectedText: selectedText || '',
       outerHTML: extractSafeOuterHtml(el, 0),
       rect: rect,
-      styles: extractKeyStyles(el),
-      componentHint: extractComponentHint(el),
+      styles: sens ? objCreate(null) : extractKeyStyles(el),
+      computedStyles: sens ? [] : extractComputedStyles17(el),
+      sensitive: sens,
+      componentHint: sens ? '' : extractComponentHint(el),
       pagePath: currentFullPath(),
     };
   }
@@ -1128,6 +1592,9 @@ export function buildPickerBridgeScript(session) {
           anchorRect: selInfo.rect,
           selectionKind: 'text',
         });
+        if (!payload.sensitive) {
+          tryRasterizeSvgElement(selInfo.element, payload.selector);
+        }
         lockedSelection = null;
         return;
       }
@@ -1210,12 +1677,16 @@ export function buildPickerBridgeScript(session) {
     var r = el.getBoundingClientRect();
     var rect = { left: r.left, top: r.top, width: r.width, height: r.height };
     activeAnchorRectFallback = rect;
+    var payload = buildElementPayload(el, '');
     postUp({
       type: 'picker:selected',
-      element: buildElementPayload(el, ''),
+      element: payload,
       anchorRect: rect,
       selectionKind: 'element',
     });
+    if (!payload.sensitive) {
+      tryRasterizeSvgElement(el, payload.selector);
+    }
   }
 
   function bindBadgeHandlers(badgeBtn) {
@@ -2356,6 +2827,7 @@ export function getPreviewProxyPort() {
  */
 export function isActivePreviewProxyOrigin(origin) {
   if (!origin || typeof origin !== 'string') return false;
+  if (isActiveLocalFilePreviewOrigin(origin)) return true;
   if (!activeSession || activeSession.closed) return false;
   return origin.trim().toLowerCase() === activeSession.proxyOrigin.toLowerCase();
 }

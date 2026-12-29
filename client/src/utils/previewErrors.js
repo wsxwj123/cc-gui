@@ -48,8 +48,8 @@ export const ERROR_COLLECTOR = `<script>
   var K=${JSON.stringify(PREVIEW_ERR_KEY)};
   var E=0;
   function send(o){try{if(o&&o.type!=='blank')E++;var m={};m[K]=o;parent.postMessage(m,'*');}catch(e){}}
-  window.addEventListener('error',function(e){try{send({type:'error',msg:(e&&e.message)||'脚本错误',line:e&&e.lineno,col:e&&e.colno,file:e&&e.filename?String(e.filename).slice(0,200):''});}catch(x){}});
-  window.addEventListener('unhandledrejection',function(e){try{var r=e&&e.reason;send({type:'reject',msg:''+((r&&(r.message||r.toString&&r.toString()))||r)});}catch(x){}});
+  window.addEventListener('error',function(e){try{if(e&&typeof e.preventDefault==='function')e.preventDefault();send({type:'error',msg:(e&&e.message)||'脚本错误',line:e&&e.lineno,col:e&&e.colno,file:e&&e.filename?String(e.filename).slice(0,200):''});}catch(x){}});
+  window.addEventListener('unhandledrejection',function(e){try{if(e&&typeof e.preventDefault==='function')e.preventDefault();var r=e&&e.reason;send({type:'reject',msg:''+((r&&(r.message||r.toString&&r.toString()))||r)});}catch(x){}});
   try{var _e=console.error;console.error=function(){try{send({type:'console',msg:Array.prototype.map.call(arguments,String).join(' ')});}catch(x){}return _e.apply(console,arguments);};}catch(x){}
   try{if(window.fetch){var _f=window.fetch;window.fetch=function(){var a=arguments;var u=(a[0]&&a[0].url)||a[0];return _f.apply(window,a).then(function(r){if(r&&!r.ok)send({type:'net',url:u,status:r.status});return r;}).catch(function(err){send({type:'net',url:u,err:''+err});throw err;});};}}catch(x){}
   // 空白探测(保守版):load 后再延时给异步建 DOM 留时间;仅在无任何其它报错、body 存在但既无

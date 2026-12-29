@@ -15,6 +15,10 @@ export function promoteDraftArtifacts(draftKey, sid) {
   } catch {}
   // 留言(r193 F1):留给草稿键的(leaveSessionNotice)改挂到正式编号,切回这个会话时取得到。
   migrateSessionNotice(draftKey, sid);
+  // r347: 草稿键下的结构化上下文芯片与画布快照随同迁到正式编号。
+  try {
+    useStore.getState().migrateDraftContextChips?.(draftKey, sid);
+  } catch {}
   // 输入历史:草稿期写在草稿键下,不迁则首条历史滞留旧键、且污染该工作区下一个草稿的历史列表。旧键已删 / 为空 → no-op。
   try {
     const hv = localStorage.getItem(`cgui-input-history:${draftKey}`);

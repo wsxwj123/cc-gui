@@ -13,6 +13,15 @@ import { isGenuiLang } from './GenuiFence.jsx';
 import { GenuiFenceGate } from './GenuiFenceGate.jsx';
 import { MarkdownLink } from './ChatLinkPopover.jsx';
 import { ChatInlineMediaContext, MarkdownInlineMedia } from './ChatInlineMedia.jsx';
+import {
+  CommentableMarkdownBlock,
+  InsideCommentableBlockContext,
+  MarkdownBlockCommentContext,
+  MarkdownBlockPlusButton,
+  MarkdownInlineCommentCard,
+  makeMarkdownBlockId,
+  readBlockSnippet,
+} from './MarkdownBlockComment.jsx';
 import { dockKeyFor } from '../utils/artifactDock.js';
 
 // 围栏代码渲染。抽成函数以便注入 dockKeyPrefix(#3 稳定停靠身份的前缀);node 由
@@ -41,7 +50,11 @@ function renderCode({ children, className, node, dockKeyPrefix, isStreaming, ...
       const dockKey = dockKeyFor(dockKeyPrefix, node?.position?.start?.offset);
       return <ArtifactPreview lang={lang} code={codeStr} dockKey={dockKey} />;
     }
-    return <CodeBlock lang={lang} code={codeStr} />;
+    return (
+      <CommentableMarkdownBlock tagName="pre" node={node}>
+        <CodeBlock lang={lang} code={codeStr} />
+      </CommentableMarkdownBlock>
+    );
   }
 
   return (
@@ -56,39 +69,107 @@ function renderCode({ children, className, node, dockKeyPrefix, isStreaming, ...
 
 const DEFAULT_REHYPE_PLUGINS = [rehypeKatex];
 
+function MdListItem({ children, node }) {
+  const ctx = useContext(MarkdownBlockCommentContext);
+  const inside = useContext(InsideCommentableBlockContext);
+  const liRef = React.useRef(null);
+  if (!ctx?.enabled || inside) {
+    return <li className="leading-relaxed">{children}</li>;
+  }
+  const blockId = makeMarkdownBlockId('li', node);
+  const isActive = ctx.activeBlockId === blockId;
+  const isHovered = ctx.hoveredBlockId === blockId;
+  const isTapped = ctx.tappedBlockId === blockId;
+  const isCommented = ctx.commentedBlockIds?.has(blockId);
+  const showBtn = isHovered || isTapped || isActive;
+  const blockInfo = () => ({ blockId, tagName: 'li', snippet: readBlockSnippet(liRef.current) });
+
+  return (
+    <li
+      ref={liRef}
+      data-md-block-id={blockId}
+      data-commented={isCommented ? '1' : undefined}
+      onMouseEnter={() => ctx.setHoveredBlock(blockInfo())}
+      onMouseLeave={() => ctx.setHoveredBlock((cur) => (cur?.blockId === blockId ? null : cur))}
+      onClick={(e) => {
+        const t = String(e.target?.tagName || '').toLowerCase();
+        if (t === 'a' || t === 'button' || t === 'input' || t === 'textarea') return;
+        const sel = window.getSelection?.();
+        if (sel && sel.toString().trim().length > 0) return;
+        ctx.setTappedBlockId((cur) => (cur === blockId ? null : blockId));
+      }}
+      className={`leading-relaxed relative pr-8 max-md:pr-6 rounded-lg transition-colors ${
+        isActive
+          ? 'bg-accent/[0.08] ring-1 ring-accent/25 px-1.5 -mx-1.5'
+          : isCommented
+            ? 'bg-accent/[0.05] ring-1 ring-accent/15 px-1.5 -mx-1.5'
+            : ''
+      }`}
+    >
+      <InsideCommentableBlockContext.Provider value={true}>
+        {children}
+      </InsideCommentableBlockContext.Provider>
+      <MarkdownBlockPlusButton visible={showBtn} onClick={() => ctx.openBlock(blockInfo())} />
+      {isActive && (
+        <MarkdownInlineCommentCard
+          blockLabel="列表项"
+          snippet={ctx.activeBlockSnippet || readBlockSnippet(liRef.current)}
+          onSubmit={(text) => ctx.submitComment(
+            { blockId, tagName: 'li', snippet: ctx.activeBlockSnippet || readBlockSnippet(liRef.current) },
+            text,
+          )}
+          onCancel={ctx.closeBlock}
+        />
+      )}
+    </li>
+  );
+}
+
 const markdownComponents = {
   // ── Headings ──────────────────────────────────────────────────
   // 未启用 headingIdPrefix 时 rehypeTocAnchors 不挂载，id / data-toc-id 均为 undefined，
   // React 不输出空属性，保证聊天区既有渲染 0 字节变化。
-  h1: ({ children, id, 'data-toc-id': tocId }) => (
-    <h1 id={id} data-toc-id={tocId} className="text-[1.5em] font-display font-semibold text-ink mt-6 mb-3 pb-2 border-b border-canvas-deep">
-      {children}
-    </h1>
+  h1: ({ children, id, 'data-toc-id': tocId, node }) => (
+    <CommentableMarkdownBlock tagName="h1" node={node}>
+      <h1 id={id} data-toc-id={tocId} className="text-[1.5em] font-display font-semibold text-ink mt-6 mb-3 pb-2 border-b border-canvas-deep">
+        {children}
+      </h1>
+    </CommentableMarkdownBlock>
   ),
-  h2: ({ children, id, 'data-toc-id': tocId }) => (
-    <h2 id={id} data-toc-id={tocId} className="text-[1.3em] font-display font-semibold text-ink mt-5 mb-2.5 pb-1.5 border-b border-canvas-deep/60">
-      {children}
-    </h2>
+  h2: ({ children, id, 'data-toc-id': tocId, node }) => (
+    <CommentableMarkdownBlock tagName="h2" node={node}>
+      <h2 id={id} data-toc-id={tocId} className="text-[1.3em] font-display font-semibold text-ink mt-5 mb-2.5 pb-1.5 border-b border-canvas-deep/60">
+        {children}
+      </h2>
+    </CommentableMarkdownBlock>
   ),
-  h3: ({ children, id, 'data-toc-id': tocId }) => (
-    <h3 id={id} data-toc-id={tocId} className="text-[1.12em] font-display font-medium text-ink-soft mt-4 mb-2">
-      {children}
-    </h3>
+  h3: ({ children, id, 'data-toc-id': tocId, node }) => (
+    <CommentableMarkdownBlock tagName="h3" node={node}>
+      <h3 id={id} data-toc-id={tocId} className="text-[1.12em] font-display font-medium text-ink-soft mt-4 mb-2">
+        {children}
+      </h3>
+    </CommentableMarkdownBlock>
   ),
-  h4: ({ children, id, 'data-toc-id': tocId }) => (
-    <h4 id={id} data-toc-id={tocId} className="text-[1em] font-display font-medium text-ink-soft mt-3 mb-1.5">
-      {children}
-    </h4>
+  h4: ({ children, id, 'data-toc-id': tocId, node }) => (
+    <CommentableMarkdownBlock tagName="h4" node={node}>
+      <h4 id={id} data-toc-id={tocId} className="text-[1em] font-display font-medium text-ink-soft mt-3 mb-1.5">
+        {children}
+      </h4>
+    </CommentableMarkdownBlock>
   ),
-  h5: ({ children }) => (
-    <h5 className="text-[0.92em] font-display font-medium text-ink-muted mt-3 mb-1 uppercase tracking-wide">
-      {children}
-    </h5>
+  h5: ({ children, node }) => (
+    <CommentableMarkdownBlock tagName="h5" node={node}>
+      <h5 className="text-[0.92em] font-display font-medium text-ink-muted mt-3 mb-1 uppercase tracking-wide">
+        {children}
+      </h5>
+    </CommentableMarkdownBlock>
   ),
-  h6: ({ children }) => (
-    <h6 className="text-[0.88em] font-display font-medium text-ink-faint mt-3 mb-1 uppercase tracking-wide">
-      {children}
-    </h6>
+  h6: ({ children, node }) => (
+    <CommentableMarkdownBlock tagName="h6" node={node}>
+      <h6 className="text-[0.88em] font-display font-medium text-ink-faint mt-3 mb-1 uppercase tracking-wide">
+        {children}
+      </h6>
+    </CommentableMarkdownBlock>
   ),
 
   // ── Code ──────────────────────────────────────────────────────
@@ -99,15 +180,17 @@ const markdownComponents = {
   pre: ({ children }) => <>{children}</>,
 
   // ── Paragraph ─────────────────────────────────────────────────
-  p: ({ children }) => (
-    <p className="my-3 leading-[1.65]">{children}</p>
+  p: ({ children, node }) => (
+    <CommentableMarkdownBlock tagName="p" node={node}>
+      <p className="my-3 leading-[1.65]">{children}</p>
+    </CommentableMarkdownBlock>
   ),
 
   // ── Blockquote ────────────────────────────────────────────────
-  blockquote: ({ children }) => (
-    <blockquote className="md-quote">
+  blockquote: ({ children, node }) => (
+    <CommentableMarkdownBlock tagName="blockquote" node={node} asTag="blockquote" className="md-quote">
       {children}
-    </blockquote>
+    </CommentableMarkdownBlock>
   ),
 
   // ── Lists ─────────────────────────────────────────────────────
@@ -121,15 +204,17 @@ const markdownComponents = {
       {children}
     </ol>
   ),
-  li: ({ children }) => (
-    <li className="leading-relaxed">{children}</li>
+  li: ({ children, node }) => (
+    <MdListItem node={node}>{children}</MdListItem>
   ),
 
   // ── Table ─────────────────────────────────────────────────────
-  table: ({ children }) => (
-    <div className="md-table-wrap">
-      <table className="md-table">{children}</table>
-    </div>
+  table: ({ children, node }) => (
+    <CommentableMarkdownBlock tagName="table" node={node} isTableWrap>
+      <div className="md-table-wrap">
+        <table className="md-table">{children}</table>
+      </div>
+    </CommentableMarkdownBlock>
   ),
   thead: ({ children }) => (
     <thead>{children}</thead>
