@@ -52,6 +52,12 @@ import {
   validateInboundBridgeMessage,
   validatePreviewUrl,
 } from '../../../server/utils/web-preview-guard.js';
+import {
+  clearMatchingPendingBrowserOpen,
+  isValidHttpWebUrl,
+  markBrowserOpenHandled,
+  readPendingBrowserOpen,
+} from '../utils/chatLinks.js';
 
 const VIEWPORT_PRESETS = Object.freeze([
   Object.freeze({ id: 'auto', label: '自适应', width: null, icon: AppWindow }),
@@ -669,6 +675,38 @@ export function WebPreviewPanel({ isExpanded = false, onToggleExpand = null }) {
   const submitUrlInput = useCallback(() => {
     void loadTargetUrl(draftUrl);
   }, [draftUrl, loadTargetUrl]);
+
+  // r339: 响应公开事件 cgui:open-in-browser 与 15s TTL 暂存槽（仅消费本地回环地址，非回环只读不删槽）
+  useEffect(() => {
+    const isOwnLoopbackUrl = (rawUrl) => {
+      if (!isValidHttpWebUrl(rawUrl)) return false;
+      const dynamicPorts = [
+        ...getBrowserDynamicProtectedPorts(),
+        ...(sharedRef.current.session?.proxyOrigin ? [Number(new URL(sharedRef.current.session.proxyOrigin).port) || 0] : []),
+      ].filter((p) => p > 0);
+      return validatePreviewUrl(rawUrl.trim(), { dynamicProtectedPorts: dynamicPorts }).ok;
+    };
+
+    const onOpenInBrowser = (ev) => {
+      const detail = ev?.detail;
+      const url = typeof detail?.url === 'string' ? detail.url.trim() : '';
+      if (!isOwnLoopbackUrl(url)) return;
+      markBrowserOpenHandled(ev);
+      clearMatchingPendingBrowserOpen({ nonce: detail?.nonce || '', url });
+      setDraftUrl(url);
+      void loadTargetUrl(url);
+    };
+
+    window.addEventListener('cgui:open-in-browser', onOpenInBrowser);
+    const pending = readPendingBrowserOpen();
+    if (pending && isOwnLoopbackUrl(pending.url)) {
+      const url = pending.url.trim();
+      clearMatchingPendingBrowserOpen({ nonce: pending.nonce || '', url });
+      setDraftUrl(url);
+      void loadTargetUrl(url);
+    }
+    return () => window.removeEventListener('cgui:open-in-browser', onOpenInBrowser);
+  }, [loadTargetUrl]);
 
   const canGoBack = Boolean(session && historyIndex > 0);
   const canGoForward = Boolean(session && historyIndex >= 0 && historyIndex < history.length - 1);

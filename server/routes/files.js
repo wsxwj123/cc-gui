@@ -367,6 +367,470 @@ function fileReadErrorCode(status) {
   return 'FILE_READ_FAILED';
 }
 
+const FILES_READ_CTRL_RE = /[\x00-\x1f\x7f]/;
+const EXPLICIT_UNC_OR_DEVICE_PREFIX_RE = /^(?:\/\/|\\\\|\\\\\.\\|\\\\\?\\|\\\?\?\\|\\Device\\)/i;
+const MAX_WITHIN_SYMLINK_HOPS = 40;
+
+function sendFileReadError(req, res, status, code, error) {
+  res.setHeader('X-CGUI-Error-Code', code);
+  if (req.method === 'HEAD') {
+    return res.status(status).end();
+  }
+  return res.status(status).json({ ok: false, code, error });
+}
+
+function isExplicitUncOrDevicePrefix(rawPath) {
+  return typeof rawPath === 'string' && EXPLICIT_UNC_OR_DEVICE_PREFIX_RE.test(rawPath);
+}
+
+function hasTrailingDirIntent(rawPath, isWin) {
+  if (typeof rawPath !== 'string' || !rawPath) return false;
+  if (isWin) {
+    // 排除单纯盘符根 C:\ 或 C:/
+    if (/^[A-Za-z]:[\\/]+$/.test(rawPath)) return false;
+    return /[\\/](?:\.[\\/]*)*$/.test(rawPath);
+  }
+  if (/^\/+$/.test(rawPath)) return false;
+  return /\/(?:\.\/*)*$/.test(rawPath);
+}
+
+function splitRawPreservingDotDot(p, isWin) {
+  if (isWin) {
+    const drive = p.slice(0, 2);
+    const rest = p.slice(2);
+    const rawSegs = rest.split(/[\\/]+/);
+    const segs = [];
+    for (const s of rawSegs) {
+      if (!s || s === '.') continue;
+      segs.push(s);
+    }
+    return { root: `${drive}\\`, driveLower: drive.toLowerCase(), segs };
+  }
+  const rawSegs = p.split(/\/+/);
+  const segs = [];
+  for (const s of rawSegs) {
+    if (!s || s === '.') continue;
+    segs.push(s);
+  }
+  return { root: '/', driveLower: '', segs };
+}
+
+function matchLeadingNoDotDotPrefix(pathParts, baseParts, isWin) {
+  if (!baseParts || baseParts.segs.includes('..')) return null;
+  if (isWin && pathParts.driveLower !== baseParts.driveLower) return null;
+  if (pathParts.segs.length < baseParts.segs.length) return null;
+  for (let i = 0; i < baseParts.segs.length; i += 1) {
+    const ps = pathParts.segs[i];
+    const bs = baseParts.segs[i];
+    if (ps === '..') return null;
+    const same = isWin ? ps.toLowerCase() === bs.toLowerCase() : ps === bs;
+    if (!same) return null;
+  }
+  return pathParts.segs.slice(baseParts.segs.length);
+}
+
+async function readlinkWithin(readlinkOf, targetPath, timeoutMs) {
+  if (!(timeoutMs > 0)) return { timedOut: true };
+  let timer;
+  const timedOut = new Promise((done) => { timer = setTimeout(done, timeoutMs, REALPATH_TIMED_OUT); });
+  try {
+    const r = await Promise.race([
+      Promise.resolve().then(() => readlinkOf(targetPath)).then((target) => ({ target }), (error) => ({ error })),
+      timedOut,
+    ]);
+    if (r === REALPATH_TIMED_OUT) return { timedOut: true };
+    return r;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function isPathInsideWithMod(pathMod, child, parent, isWin) {
+  const base = pathMod.resolve(parent);
+  const target = pathMod.resolve(child);
+  const rel = pathMod.relative(base, target);
+  if (rel === '') return true;
+  if (isWin) {
+    return !rel.startsWith('..') && !pathMod.isAbsolute(rel);
+  }
+  return !rel.startsWith('..') && !pathMod.isAbsolute(rel);
+}
+
+/**
+ * r339: `/api/files/read` 携带 `within` 参数时的 5 级安全门禁与逐段迭代展开解析器。
+ * 支持注入文件系统与平台依赖，便于白盒单测同时全量覆盖 POSIX 与 Win32 4 形态软链规则。
+ */
+export async function resolveFilesReadWithWithin(rawPath, rawWithin, options = {}) {
+  const plat = options.platform || process.platform;
+  const isWin = plat === 'win32';
+  const pathMod = isWin ? win32 : posix;
+  const isLocal = options.isLocal !== undefined ? Boolean(options.isLocal) : true;
+  const home = typeof options.home === 'string' && options.home ? options.home : HOME;
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? options.timeoutMs
+    : PATH_GATE_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+  const leftMs = () => Math.max(0, deadline - Date.now());
+
+  const lstatFn = options.lstatFn || lstat;
+  const statFn = options.statFn || stat;
+  const readlinkFn = options.readlinkFn || readlink;
+  const checkWithinDirFn = options.checkWithinDirFn
+    || ((p) => checkWorkspacePath(p, { mustExist: true, allowUploadDir: true }));
+  const ensureHomeRealFn = options.ensureHomeRealFn || ensureFilesHomeRealCached;
+  const isProtectedHomePathFn = options.isProtectedHomePathFn
+    || ((rawP, realP) => isProtectedHomePath(rawP, realP, { home, isWin }));
+  const isRemoteSensitiveFn = options.isRemoteSensitiveFn
+    || ((rawP, realP) => isRemoteSensitiveHomePath(rawP, realP, { home }));
+
+  // ── 第 1 级：基础类型检、UNC/设备优先拦截、平台绝对路径格式与 within 目录门禁 ──
+  if (
+    typeof rawPath !== 'string' || !rawPath || FILES_READ_CTRL_RE.test(rawPath)
+    || typeof rawWithin !== 'string' || !rawWithin || FILES_READ_CTRL_RE.test(rawWithin)
+  ) {
+    return { ok: false, status: 400, code: 'FILE_READ_INVALID_PATH', error: '路径或工作区范围参数无效' };
+  }
+
+  // 先于绝对路径正则校验拦截显式 UNC 与设备/卷前缀 → 403 FILE_READ_FORBIDDEN
+  if (isExplicitUncOrDevicePrefix(rawPath) || isExplicitUncOrDevicePrefix(rawWithin)) {
+    return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '不支持访问网络共享或设备路径' };
+  }
+
+  if (!isStrictAbsoluteOfficePath(rawPath, plat) || !isStrictAbsoluteOfficePath(rawWithin, plat)) {
+    return { ok: false, status: 400, code: 'FILE_READ_INVALID_PATH', error: '必须提供合法的平台绝对路径' };
+  }
+
+  const homeRealState = await ensureHomeRealFn(home);
+  if (homeRealState?.timedOut) {
+    return { ok: false, status: 504, code: 'FILE_READ_TIMEOUT', error: '解析用户家目录超时，请稍后重试' };
+  }
+  const homeReal = homeRealState?.real || null;
+
+  const isLexicalProtectedTarget = (rawCandidate) => {
+    if (typeof rawCandidate !== 'string' || !rawCandidate) return false;
+    if (isExplicitUncOrDevicePrefix(rawCandidate)) return true;
+    if (hasWindowsReservedOrAds(rawCandidate)) return true;
+    if (isProtectedCoreHomeFile(rawCandidate, { home, homeReal, platform: plat })) return true;
+    const stripped = stripLocalWinLongPrefix(rawCandidate);
+    if (stripped.isUnsafeNetworkOrDevice || isWindowsNetworkPath(stripped.path, isWin ? 'win32' : 'posix')) {
+      return true;
+    }
+    const basePath = isWin ? stripWin32LongPrefix(stripped.path) : stripped.path;
+    if (isRuntimeDirPath(basePath, { isWin })) return true;
+    if (!isLocal && isRemoteSensitiveHomePathLexical(basePath, { home, homeReal })) return true;
+    const homeLex = pathMod.resolve(isWin ? stripWin32LongPrefix(home) : home);
+    const homeRoots = [homeLex];
+    if (homeReal) {
+      const hr = pathMod.resolve(isWin ? stripWin32LongPrefix(homeReal) : homeReal);
+      const same = isWin ? hr.toLowerCase() === homeLex.toLowerCase() : hr === homeLex;
+      if (!same) homeRoots.push(hr);
+    }
+    const candLex = pathMod.resolve(basePath);
+    for (const root of homeRoots) {
+      const lexRel = pathMod.relative(root, candLex);
+      if (!pathMod.isAbsolute(lexRel) && matchProtectedHomeRel(lexRel)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isTargetProtected = async (candidateRaw, candidateReal = null) => {
+    const cands = [candidateRaw, candidateReal].filter((v) => typeof v === 'string' && v);
+    for (const c of cands) {
+      if (isLexicalProtectedTarget(c)) return true;
+      if (precheckProtectedLexical(c, { home, isWin })) return true;
+      if (isCuaRuntimePath(c) || isManagedBrowserProtectedPath(c, { home, platform: plat })) return true;
+    }
+    if (!isLocal && await isRemoteSensitiveFn(candidateRaw, candidateReal)) return true;
+    if (await isProtectedHomePathFn(candidateRaw, candidateReal)) return true;
+    return false;
+  };
+
+  // within 静态与真实目录门禁
+  if (isLexicalProtectedTarget(rawWithin)) {
+    return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '工作区范围命中受保护目录，拒绝访问' };
+  }
+
+  const withinGate = await checkWithinDirFn(rawWithin);
+  if (!withinGate || !withinGate.ok) {
+    if (withinGate?.code === 'TIMEOUT') {
+      return { ok: false, status: 504, code: 'FILE_READ_TIMEOUT', error: '解析工作区目录超时，请稍后重试' };
+    }
+    if (withinGate?.status === 403) {
+      return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '工作区目录受安全策略限制，拒绝访问' };
+    }
+    return { ok: false, status: 400, code: 'FILE_READ_INVALID_PATH', error: '工作区目录无效或不存在' };
+  }
+
+  const withinReal = isWin ? stripWin32LongPrefix(withinGate.real) : withinGate.real;
+  if (await isTargetProtected(rawWithin, withinReal)) {
+    return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '工作区范围命中受保护目录，拒绝访问' };
+  }
+
+  const withinStRes = await statWithin(withinReal, {
+    statOf: statFn,
+    timeoutMs: leftMs(),
+    platform: plat,
+    stuckKind: 'gate',
+  });
+  if (withinStRes.timedOut) {
+    return { ok: false, status: 504, code: 'FILE_READ_TIMEOUT', error: '检查工作区目录超时，请稍后重试' };
+  }
+  if (withinStRes.error || !withinStRes.stat || !withinStRes.stat.isDirectory()) {
+    return { ok: false, status: 400, code: 'FILE_READ_INVALID_PATH', error: 'within 参数必须指向有效目录' };
+  }
+
+  // ── 第 2 级：目标纯静态安全黑名单（不跟随软链、不碰磁盘，避免软链环/慢盘抢跑第 3 级） ──
+  if (isLexicalProtectedTarget(rawPath)) {
+    return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '该路径命中安全策略黑名单，禁止读取' };
+  }
+
+  // ── 第 3 级：统一逐段迭代展开校验 within 与终点全量复核 ──
+  let trailingDirHint = hasTrailingDirIntent(rawPath, isWin);
+  const pathParts = splitRawPreservingDotDot(rawPath, isWin);
+  const withinRawParts = splitRawPreservingDotDot(rawWithin, isWin);
+  const withinRealParts = splitRawPreservingDotDot(withinReal, isWin);
+
+  let matchedSuffix = null;
+  if (!withinRawParts.segs.includes('..')) {
+    matchedSuffix = matchLeadingNoDotDotPrefix(pathParts, withinRawParts, isWin);
+  }
+  if (matchedSuffix === null) {
+    matchedSuffix = matchLeadingNoDotDotPrefix(pathParts, withinRealParts, isWin);
+  }
+
+  let cur = matchedSuffix !== null ? withinReal : pathParts.root;
+  const queue = matchedSuffix !== null ? matchedSuffix.slice() : pathParts.segs.slice();
+  let hops = 0;
+  let lastStat = null;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (!seg || seg === '.') continue;
+
+    if (seg === '..') {
+      if (!isPathInsideWithMod(pathMod, cur, withinReal, isWin)) {
+        return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '目标路径超出当前工作区范围' };
+      }
+      const parent = pathMod.dirname(cur);
+      if (!isPathInsideWithMod(pathMod, parent, withinReal, isWin)) {
+        return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '目标路径超出当前工作区范围' };
+      }
+      cur = parent;
+      lastStat = null;
+      continue;
+    }
+
+    const next = pathMod.join(cur, seg);
+    const lstRes = await statWithin(next, {
+      statOf: lstatFn,
+      timeoutMs: leftMs(),
+      platform: plat,
+      stuckKind: 'gate',
+    });
+    if (lstRes.timedOut) {
+      return { ok: false, status: 504, code: 'FILE_READ_TIMEOUT', error: '解析目标路径超时，请稍后重试' };
+    }
+
+    if (lstRes.error || !lstRes.stat) {
+      const code = lstRes.error?.code;
+      if (code === 'ENOTDIR') {
+        if (!isPathInsideWithMod(pathMod, cur, withinReal, isWin) || !isPathInsideWithMod(pathMod, next, withinReal, isWin)) {
+          return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '目标路径超出当前工作区范围' };
+        }
+        return { ok: false, status: 400, code: 'FILE_READ_INVALID_PATH', error: '目标路径无效' };
+      }
+
+      if (code === 'ENOENT') {
+        // 先核查悬空终点是否命中受保护目录/核心凭据/保留名/ADS（优先返 403 FILE_READ_FORBIDDEN）
+        if (isLexicalProtectedTarget(next)) {
+          return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '目标路径命中安全策略黑名单，禁止读取' };
+        }
+        // 检查 cur 与 next 是否已落入非 withinReal 的独立外部分支
+        const curOnTrack = isPathInsideWithMod(pathMod, cur, withinReal, isWin)
+          || isPathInsideWithMod(pathMod, withinReal, cur, isWin);
+        const nextOnTrack = isPathInsideWithMod(pathMod, next, withinReal, isWin)
+          || isPathInsideWithMod(pathMod, withinReal, next, isWin);
+        if (!curOnTrack || !nextOnTrack) {
+          return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '目标路径超出当前工作区范围' };
+        }
+
+        // 以 next 为基准栈式折叠剩余 queue，每步 `..` 前后均验界
+        let foldCur = next;
+        for (const remSeg of queue) {
+          if (!remSeg || remSeg === '.') continue;
+          if (remSeg === '..') {
+            if (!isPathInsideWithMod(pathMod, foldCur, withinReal, isWin)) {
+              return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '目标路径超出当前工作区范围' };
+            }
+            const foldParent = pathMod.dirname(foldCur);
+            if (!isPathInsideWithMod(pathMod, foldParent, withinReal, isWin)) {
+              return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '目标路径超出当前工作区范围' };
+            }
+            foldCur = foldParent;
+          } else {
+            foldCur = pathMod.join(foldCur, remSeg);
+          }
+        }
+
+        // 先做黑名单全量复核（防指向受保护目录/核心凭据/ADS/保留名的悬空软链被判 404 或越界）
+        if (await isTargetProtected(foldCur, foldCur)) {
+          return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '目标路径命中安全策略黑名单，禁止读取' };
+        }
+
+        if (!isPathInsideWithMod(pathMod, foldCur, withinReal, isWin)) {
+          return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '目标路径超出当前工作区范围' };
+        }
+
+        return { ok: false, status: 404, code: 'FILE_READ_NOT_FOUND', error: '目标文件不存在' };
+      }
+
+      // EACCES / EPERM / ELOOP 等其余错误 fail-closed 返 403 FILE_OUTSIDE_WORKSPACE
+      return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '无法安全访问目标路径，已拒绝' };
+    }
+
+    const st = lstRes.stat;
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > MAX_WITHIN_SYMLINK_HOPS) {
+        return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '符号链接层级过深，已拒绝' };
+      }
+      const rlRes = await readlinkWithin(readlinkFn, next, leftMs());
+      if (rlRes.timedOut) {
+        return { ok: false, status: 504, code: 'FILE_READ_TIMEOUT', error: '解析符号链接超时，请稍后重试' };
+      }
+      if (rlRes.error || typeof rlRes.target !== 'string' || !rlRes.target) {
+        return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '无法解析符号链接目标，已拒绝' };
+      }
+      const linkTarget = rlRes.target;
+
+      // 尾跳软链目标自身带尾斜杠时同步合并目录意图
+      if (queue.length === 0 && (isWin ? /[\\/]$/.test(linkTarget) : linkTarget.endsWith('/'))) {
+        trailingDirHint = true;
+      }
+
+      if (isWin) {
+        if (FILES_READ_CTRL_RE.test(linkTarget)) {
+          return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '符号链接目标包含非法控制字符' };
+        }
+        // 形态 ① 优先判定（严格限定 \\?\X:\... 或 \??\X:\...，不会误放 \\?\UNC\ 或 \\host\share）
+        const m1 = /^(?:\\\\\?|\\\?\?)\\([A-Za-z]):([\\/][\s\S]*)$/.exec(linkTarget);
+        if (m1) {
+          const rest = m1[2] || '';
+          if (rest.includes(':')) {
+            return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '符号链接目标包含非法冒号或数据流' };
+          }
+          cur = `${m1[1]}:\\`;
+          const segs = rest.split(/[\\/]+/).filter(Boolean);
+          queue.unshift(...segs);
+        } else if (/^(?:\\\\\?\\UNC\\|\\\?\?\\UNC\\|\\\\|\/\/|\\\\\?\\|\\\?\?\\|\\\\\.\\|\\Device\\)/i.test(linkTarget)) {
+          return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '禁止跟随网络共享、设备或卷路径符号链接' };
+        } else {
+          const m2 = /^([A-Za-z]):[\\/]([\s\S]*)$/.exec(linkTarget);
+          if (m2) {
+            const rest = m2[2] || '';
+            if (rest.includes(':')) {
+              return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '符号链接目标包含非法冒号或数据流' };
+            }
+            cur = `${m2[1]}:\\`;
+            const segs = rest.split(/[\\/]+/).filter(Boolean);
+            queue.unshift(...segs);
+          } else if (/^[\\/](?![\\/])/.test(linkTarget)) {
+            if (linkTarget.includes(':')) {
+              return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '符号链接目标包含非法冒号或数据流' };
+            }
+            const dm = /^([A-Za-z]):/.exec(cur);
+            if (!dm) {
+              return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '无法确定符号链接所在盘符' };
+            }
+            cur = `${dm[1]}:\\`;
+            const segs = linkTarget.slice(1).split(/[\\/]+/).filter(Boolean);
+            queue.unshift(...segs);
+          } else {
+            // 形态 ④：常规相对路径（严禁冒号，拦 D:foo 与 ADS）
+            if (linkTarget.includes(':')) {
+              return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '符号链接目标包含非法盘符相对路径或数据流' };
+            }
+            const segs = linkTarget.split(/[\\/]+/).filter(Boolean);
+            queue.unshift(...segs);
+          }
+        }
+      } else {
+        // POSIX：对称拦截控制字符
+        if (FILES_READ_CTRL_RE.test(linkTarget)) {
+          return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '符号链接目标包含非法控制字符' };
+        }
+        if (linkTarget.startsWith('/')) {
+          cur = '/';
+          const segs = linkTarget.slice(1).split(/\/+/).filter(Boolean);
+          queue.unshift(...segs);
+        } else {
+          const segs = linkTarget.split(/\/+/).filter(Boolean);
+          queue.unshift(...segs);
+        }
+      }
+      lastStat = null;
+      continue;
+    }
+
+    // 存在且非软链
+    if (queue.length > 0 && !st.isDirectory()) {
+      if (!isPathInsideWithMod(pathMod, next, withinReal, isWin)) {
+        return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '目标路径超出当前工作区范围' };
+      }
+      return { ok: false, status: 400, code: 'FILE_READ_INVALID_PATH', error: '目标路径包含非目录中间段' };
+    }
+
+    cur = next;
+    lastStat = st;
+  }
+
+  // 若终点尚未取到 stat（如请求恰好指向 within 根目录），补做限时 lstat
+  if (!lastStat) {
+    const endRes = await statWithin(cur, {
+      statOf: lstatFn,
+      timeoutMs: leftMs(),
+      platform: plat,
+      stuckKind: 'gate',
+    });
+    if (endRes.timedOut) {
+      return { ok: false, status: 504, code: 'FILE_READ_TIMEOUT', error: '检查目标文件超时，请稍后重试' };
+    }
+    if (endRes.error || !endRes.stat) {
+      if (!isPathInsideWithMod(pathMod, cur, withinReal, isWin)) {
+        return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '目标路径超出当前工作区范围' };
+      }
+      if (endRes.error?.code === 'ENOENT') {
+        if (await isTargetProtected(cur, cur)) {
+          return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '目标路径命中安全策略黑名单，禁止读取' };
+        }
+        return { ok: false, status: 404, code: 'FILE_READ_NOT_FOUND', error: '目标文件不存在' };
+      }
+      return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '无法安全访问目标路径，已拒绝' };
+    }
+    lastStat = endRes.stat;
+  }
+
+  // 展开终点安全复核：命中核心凭据/受保护目录/ADS/保留设备名优先返 403 FILE_READ_FORBIDDEN，再判越界返 403 FILE_OUTSIDE_WORKSPACE
+  if (await isTargetProtected(cur, cur)) {
+    return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '该文件受安全策略保护，不提供读取' };
+  }
+  if (!isPathInsideWithMod(pathMod, cur, withinReal, isWin)) {
+    return { ok: false, status: 403, code: 'FILE_OUTSIDE_WORKSPACE', error: '目标路径超出当前工作区范围' };
+  }
+
+  // ── 第 5 级：目录与特殊文件细分 ──
+  if (lastStat.isDirectory()) {
+    return { ok: false, status: 400, code: 'FILE_IS_DIRECTORY', error: 'not a file' };
+  }
+  if (!lastStat.isFile() || trailingDirHint) {
+    return { ok: false, status: 400, code: 'FILE_READ_INVALID_PATH', error: 'not a file' };
+  }
+
+  return { ok: true, real: cur };
+}
+
 // Extension → MIME for the raw byte endpoint (image/video/audio/pdf/office preview).
 const MIME = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
@@ -602,53 +1066,66 @@ async function handleFilesRead(req, res) {
   try {
     await ensureHomeRealCached();
     const rawQueryPath = req.query.path;
+    const hasWithin = Object.prototype.hasOwnProperty.call(req.query, 'within');
     const isLocal = isLocalReq(req);
-    if (!isLocal && typeof rawQueryPath === 'string' && await isRemoteSensitiveHomePath(rawQueryPath, null, { home: HOME })) {
-      return sendSensitiveLocalOnly(req, res, 'GET /api/files/read (sensitive dir)');
-    }
-    // 异步预热 $HOME 真实路径缓存（覆盖软链 $HOME、macOS /var↔/private/var、Windows 短名）；
-    // 瞬态超时 fail-closed 返 504，防止软链 $HOME 在超时窗口漏检核心凭据。
-    const homeRealState = await ensureFilesHomeRealCached();
-    if (homeRealState.timedOut) {
-      return res.status(504).json({ ok: false, code: 'FILE_READ_TIMEOUT', error: '解析用户家目录超时，请稍后重试' });
-    }
-    if (typeof rawQueryPath === 'string') {
-      let prePath = rawQueryPath;
-      let canPrecheck = true;
-      if (process.platform === 'win32') {
-        const strippedPre = stripLocalWinLongPrefix(rawQueryPath);
-        if (strippedPre.isUnsafeNetworkOrDevice) canPrecheck = false;
-        else prePath = strippedPre.path;
-      } else {
-        prePath = rawQueryPath.replace(/^\/+/, '/');
+    let real;
+
+    if (hasWithin) {
+      const withinRes = await resolveFilesReadWithWithin(rawQueryPath, req.query.within, { isLocal });
+      if (!withinRes.ok) {
+        return sendFileReadError(req, res, withinRes.status, withinRes.code, withinRes.error);
       }
+      real = withinRes.real;
+    } else {
+      if (!isLocal && typeof rawQueryPath === 'string' && await isRemoteSensitiveHomePath(rawQueryPath, null, { home: HOME })) {
+        res.setHeader('X-CGUI-Error-Code', 'FILE_READ_FORBIDDEN');
+        return sendSensitiveLocalOnly(req, res, 'GET /api/files/read (sensitive dir)');
+      }
+      // 异步预热 $HOME 真实路径缓存（覆盖软链 $HOME、macOS /var↔/private/var、Windows 短名）；
+      // 瞬态超时 fail-closed 返 504，防止软链 $HOME 在超时窗口漏检核心凭据。
+      const homeRealState = await ensureFilesHomeRealCached();
+      if (homeRealState.timedOut) {
+        return sendFileReadError(req, res, 504, 'FILE_READ_TIMEOUT', '解析用户家目录超时，请稍后重试');
+      }
+      if (typeof rawQueryPath === 'string') {
+        let prePath = rawQueryPath;
+        let canPrecheck = true;
+        if (process.platform === 'win32') {
+          const strippedPre = stripLocalWinLongPrefix(rawQueryPath);
+          if (strippedPre.isUnsafeNetworkOrDevice) canPrecheck = false;
+          else prePath = strippedPre.path;
+        } else {
+          prePath = rawQueryPath.replace(/^\/+/, '/');
+        }
+        if (
+          canPrecheck
+          && isStrictAbsoluteOfficePath(prePath)
+          && isProtectedCoreHomeFile(prePath)
+        ) {
+          return sendFileReadError(req, res, 403, 'FILE_READ_FORBIDDEN', '该文件含敏感凭据,不提供预览');
+        }
+      }
+      const lexBlocked = precheckProtectedLexical(rawQueryPath);
+      if (lexBlocked) {
+        return sendFileReadError(req, res, lexBlocked.status, lexBlocked.code, lexBlocked.error);
+      }
+      real = await safePath(rawQueryPath);
+      if (!isLocal && await isRemoteSensitiveHomePath(rawQueryPath, real, { home: HOME })) {
+        res.setHeader('X-CGUI-Error-Code', 'FILE_READ_FORBIDDEN');
+        return sendSensitiveLocalOnly(req, res, 'GET /api/files/read (sensitive dir)');
+      }
+      // 凭据/鉴权配置不经通用读端点吐明文:write/delete 早有 PROTECTED_WRITE_RELPATHS 拦,read
+      // 之前没有 → authed 客户端/文件树预览能读出 .credentials.json(OAuth token)、network.json
+      // (passwordHash)、custom-providers.json(明文 apiKey)。这些各有专用端点,通用读一律 403；
+      // 按 §1.6 严格仅拦截核心凭据集合 + 受保护家目录（.ssh/.gnupg/.aws/cu-runtime），
+      // 不拦截工作区内的 .env / secrets.yaml / *.key 等普通项目文件。
       if (
-        canPrecheck
-        && isStrictAbsoluteOfficePath(prePath)
-        && isProtectedCoreHomeFile(prePath)
+        PROTECTED_WRITE_RELPATHS.has(relative(HOME, real))
+        || isProtectedCoreHomeFile(real)
+        || await isProtectedHomePath(rawQueryPath, real)
       ) {
-        return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
+        return sendFileReadError(req, res, 403, 'FILE_READ_FORBIDDEN', '该文件含敏感凭据,不提供预览');
       }
-    }
-    const lexBlocked = precheckProtectedLexical(rawQueryPath);
-    if (lexBlocked) {
-      return res.status(lexBlocked.status).json({ ok: false, code: lexBlocked.code, error: lexBlocked.error });
-    }
-    const real = await safePath(rawQueryPath);
-    if (!isLocal && await isRemoteSensitiveHomePath(rawQueryPath, real, { home: HOME })) {
-      return sendSensitiveLocalOnly(req, res, 'GET /api/files/read (sensitive dir)');
-    }
-    // 凭据/鉴权配置不经通用读端点吐明文:write/delete 早有 PROTECTED_WRITE_RELPATHS 拦,read
-    // 之前没有 → authed 客户端/文件树预览能读出 .credentials.json(OAuth token)、network.json
-    // (passwordHash)、custom-providers.json(明文 apiKey)。这些各有专用端点,通用读一律 403；
-    // 按 §1.6 严格仅拦截核心凭据集合 + 受保护家目录（.ssh/.gnupg/.aws/cu-runtime），
-    // 不拦截工作区内的 .env / secrets.yaml / *.key 等普通项目文件。
-    if (
-      PROTECTED_WRITE_RELPATHS.has(relative(HOME, real))
-      || isProtectedCoreHomeFile(real)
-      || await isProtectedHomePath(rawQueryPath, real)
-    ) {
-      return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该文件含敏感凭据,不提供预览' });
     }
 
     // raw=1 → stream the actual bytes (images/video/audio/pdf/office preview), not JSON.
@@ -656,15 +1133,21 @@ async function handleFilesRead(req, res) {
       const opened = await openRegularFileHandle(real);
       if (!opened.ok) {
         if (opened.kind === 'forbidden') {
-          return res.status(403).json({ ok: false, code: 'FILE_READ_FORBIDDEN', error: '该路径受安全策略保护，禁止读取' });
+          return sendFileReadError(req, res, 403, 'FILE_READ_FORBIDDEN', '该路径受安全策略保护，禁止读取');
         }
         if (opened.kind === 'not_found') {
-          return res.status(404).json({ ok: false, code: 'FILE_READ_NOT_FOUND', error: '目标文件不存在' });
+          return sendFileReadError(req, res, 404, 'FILE_READ_NOT_FOUND', '目标文件不存在');
         }
         if (opened.kind === 'not_regular') {
-          return res.status(400).json({ ok: false, code: 'FILE_READ_INVALID_PATH', error: 'not a file' });
+          if (hasWithin) {
+            const stCheck = await stat(real).catch(() => null);
+            if (stCheck?.isDirectory()) {
+              return sendFileReadError(req, res, 400, 'FILE_IS_DIRECTORY', 'not a file');
+            }
+          }
+          return sendFileReadError(req, res, 400, 'FILE_READ_INVALID_PATH', 'not a file');
         }
-        return res.status(500).json({ ok: false, code: 'FILE_READ_FAILED', error: '读取失败' });
+        return sendFileReadError(req, res, 500, 'FILE_READ_FAILED', '读取失败');
       }
 
       const { fh, stat: stBig } = opened;
@@ -693,52 +1176,53 @@ async function handleFilesRead(req, res) {
         : { kind: 'none' };
 
       if (rangeRes.kind === 'unsatisfiable') {
-        await fh.close().catch(() => {});
-        res.setHeader('Content-Range', `bytes */${totalSize}`);
-        res.setHeader('Accept-Ranges', 'bytes');
-        if (req.method === 'HEAD') {
-          return res.status(416).end();
+        try {
+          res.setHeader('Content-Range', `bytes */${totalSize}`);
+          res.setHeader('Accept-Ranges', 'bytes');
+          return sendFileReadError(req, res, 416, 'FILE_RANGE_NOT_SATISFIABLE', '请求的字节范围超出文件大小');
+        } finally {
+          await fh.close().catch(() => {});
         }
-        return res.status(416).json({
-          ok: false,
-          code: 'FILE_RANGE_NOT_SATISFIABLE',
-          error: '请求的字节范围超出文件大小',
-        });
       }
 
       const isPartial = rangeRes.kind === 'partial';
       const expectedBytes = isPartial ? rangeRes.length : totalSize;
 
-      // HEAD 短路：不创建流、不占任何并发桶，返回与 GET 一致的状态码与响应头
+      // HEAD 短路：不创建流、不占任何并发桶，严格 try/finally 释放句柄
       if (req.method === 'HEAD') {
-        await fh.close().catch(() => {});
-        applyCommonHeaders();
-        res.setHeader('Content-Length', expectedBytes);
-        if (isPartial) {
-          res.setHeader('Content-Range', `bytes ${rangeRes.start}-${rangeRes.end}/${totalSize}`);
-          return res.status(206).end();
+        try {
+          applyCommonHeaders();
+          res.setHeader('Content-Length', expectedBytes);
+          if (isPartial) {
+            res.setHeader('Content-Range', `bytes ${rangeRes.start}-${rangeRes.end}/${totalSize}`);
+            return res.status(206).end();
+          }
+          return res.status(200).end();
+        } finally {
+          await fh.close().catch(() => {});
         }
-        return res.status(200).end();
       }
 
       // 并发槽位分桶：合法单区间 206 -> 8 槽位分片桶；无 Range / 多区间 / 畸形 / If-Range 不匹配回退 200 -> 4 槽位普通桶
       const bucket = isPartial ? activeRangeReads : activeRawReads;
       const maxParallel = isPartial ? MAX_PARALLEL_RANGE_READS : MAX_PARALLEL_RAW_READS;
       if (bucket.size >= maxParallel) {
-        await fh.close().catch(() => {});
-        return res.status(429).json({
-          ok: false,
-          code: 'FILE_READ_BUSY',
-          error: '并发文件读取已达上限，请稍后重试',
-        });
+        try {
+          return sendFileReadError(req, res, 429, 'FILE_READ_BUSY', '并发文件读取已达上限，请稍后重试');
+        } finally {
+          await fh.close().catch(() => {});
+        }
       }
 
       // 0 字节 200 全量快路径：直接收尾释放句柄，不建流
       if (!isPartial && totalSize === 0) {
-        await fh.close().catch(() => {});
-        applyCommonHeaders();
-        res.setHeader('Content-Length', 0);
-        return res.status(200).end();
+        try {
+          applyCommonHeaders();
+          res.setHeader('Content-Length', 0);
+          return res.status(200).end();
+        } finally {
+          await fh.close().catch(() => {});
+        }
       }
 
       const ticket = Symbol(isPartial ? 'range-read' : 'raw-read');
@@ -808,7 +1292,20 @@ async function handleFilesRead(req, res) {
     }
 
     const st = await stat(real);
-    if (st.isDirectory()) return res.status(400).json({ ok: false, code: 'FILE_READ_INVALID_PATH', error: 'not a file' });
+    if (st.isDirectory()) {
+      return sendFileReadError(
+        req,
+        res,
+        400,
+        hasWithin ? 'FILE_IS_DIRECTORY' : 'FILE_READ_INVALID_PATH',
+        'not a file',
+      );
+    }
+
+    if (req.method === 'HEAD') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.status(200).end();
+    }
 
     if (st.size === 0) {
       return res.json({ path: real, size: 0, content: '', truncated: false, binary: false });
@@ -839,7 +1336,7 @@ async function handleFilesRead(req, res) {
     });
   } catch (err) {
     const status = err.status || 500;
-    res.status(status).json({ ok: false, code: fileReadErrorCode(status), error: err.message });
+    sendFileReadError(req, res, status, fileReadErrorCode(status), err.message);
   }
 }
 router.get('/files/read', handleFilesRead);

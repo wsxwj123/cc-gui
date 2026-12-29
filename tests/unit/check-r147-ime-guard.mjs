@@ -184,6 +184,8 @@ const K5_LISTENERS = [
   { file: 'client/src/components/DiffViewer.jsx', what: 'Diff 行内批注编辑器 Esc 取消(r329)', anchor: 'const onEsc = (e) =>', action: 'setSelection(null)' },
   { file: 'client/src/components/OnboardingWizard.jsx', what: '首启开箱向导 Esc 关闭(r327)', anchor: 'const onEsc = (e) =>', action: 'closeRef.current?.()' },
   { file: 'client/src/components/InlineCommentLayer.jsx', what: '文件与产物行内评论框 Esc 取消(r329b)', within: 'function InlineCommentComposer(', anchor: 'const onEsc = (e) =>', action: 'onCancelRef.current?.()' },
+  { file: 'client/src/components/InlineCommentLayer.jsx', what: '划选浮动评论按钮 Esc 收起(r339)', within: 'export function SelectionCommentZone(', anchor: 'const onTriggerEsc = (e) =>', action: 'setTrigger(null)' },
+  { file: 'client/src/components/ChatLinkPopover.jsx', what: '网页链接二选一气泡 Esc 关闭(r339)', within: 'export function ChatLinkPopoverHost(', anchor: 'const onChatLinkPopoverEsc = (e) =>', action: 'closePopover({ restoreFocus: true })' },
   { file: 'client/src/components/SkillSecurityAuditModal.jsx', what: '技能安全体检报告弹窗 Esc 关闭(r332)', anchor: 'const onEsc = (e) =>', action: 'handleCancelRef.current?.()' },
   { file: 'client/src/components/SkillPreviewModal.jsx', what: '内置精选中文技能预览弹窗 Esc 关闭(r332)', anchor: 'const onEsc = (e) =>', action: 'onCloseRef.current?.()' },
   { file: 'client/src/components/SidebarUpdateControl.jsx', what: '移动端更新毛玻璃模态 Esc 关闭(r325b)', within: 'export function MobileUpdateModalHost(', anchor: 'const onEsc = (e) =>', action: 'closeModal()' },

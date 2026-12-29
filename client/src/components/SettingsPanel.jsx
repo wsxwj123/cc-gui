@@ -1,5 +1,10 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState, useRef, useSyncExternalStore } from 'react';
 import { Settings, Save, RefreshCw, AlertCircle, AlertTriangle, Check, Plus, Trash2, Pencil, X, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, ExternalLink, Eye, EyeOff, Search, FolderOpen, LogOut, Shield } from './Icon.jsx';
+import {
+  getChatWebLinkMode,
+  setChatWebLinkMode,
+  subscribeChatWebLinkMode,
+} from '../utils/chatLinks.js';
 import { isTauri } from '../utils/pickDirectory.js';
 import { CLOSE_BEHAVIOR_OPTIONS, fetchCloseBehavior, getCloseBehaviorHint, isMacPlatform, saveCloseBehavior, invokeQuitApp } from '../utils/closeBehavior.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
@@ -52,6 +57,7 @@ const SETTINGS_INDEX = [
   { id: 'gui-update', action: 'update-popover', title: 'GUI 版本与更新', keys: 'update 升级 版本 检查更新 下载 软件更新' },
   { id: 'cc-update', action: 'update-popover', title: 'Claude Code CLI 更新 / 切换', keys: 'cli claude npm 原生 安装 版本 路径 软件更新' },
   { id: 'set-display-name', tab: 'general', title: '称呼', keys: '称呼 名字 昵称 问候 首页 name greeting' },
+  { id: 'set-chat-web-link-mode', tab: 'general', title: '消息中网页链接打开方式', keys: '链接 网页 浏览器 内置 外部 询问 url link browser open' },
   { id: 'set-close-behavior', tab: 'general', title: '关闭窗口行为', keys: '关闭 最小化 退出 窗口 托盘 tray 通知区 菜单栏' },
   { id: 'set-desktop-notify', tab: 'general', title: '桌面通知', keys: '通知 提醒 系统通知 notification 后台 等待' },
   { id: 'set-screenshot-hotkey', tab: 'general', title: '全局截图热键', keys: '截图 热键 快捷键 screenshot hotkey 屏幕录制' },
@@ -2278,6 +2284,60 @@ function ChatAvatarSettingsCard() {
   );
 }
 
+const CHAT_WEB_LINK_MODE_OPTIONS = [
+  { id: 'ask', testId: 'chat-link-mode-ask', label: '每次询问', desc: '点击链接时在旁弹出轻量气泡，自由选择内置或外部浏览器' },
+  { id: 'builtin', testId: 'chat-link-mode-builtin', label: '默认内置浏览器', desc: '点击网页链接直接于右侧内置浏览器面板打开' },
+  { id: 'external', testId: 'chat-link-mode-external', label: '默认外部浏览器', desc: '点击网页链接直接调用系统默认浏览器打开' },
+];
+
+function ChatWebLinkModePicker() {
+  const mode = useSyncExternalStore(
+    subscribeChatWebLinkMode,
+    getChatWebLinkMode,
+    () => 'ask',
+  );
+  const currentOpt = CHAT_WEB_LINK_MODE_OPTIONS.find((o) => o.id === mode) || CHAT_WEB_LINK_MODE_OPTIONS[0];
+  return (
+    <div className="settings-group-card space-y-2.5">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-[0.8125rem] font-medium text-ink font-body">消息中网页链接打开方式</span>
+            <EffectBadge level="immediate" />
+          </div>
+          <div className="text-[0.75rem] text-ink-faint font-body mt-0.5 leading-snug">
+            控制点击 AI 回复正文中的 http / https 网页链接时的打开行为（mailto 邮件与本地文件链接不受影响）
+          </div>
+        </div>
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5" role="group" aria-label="消息中网页链接打开方式">
+        {CHAT_WEB_LINK_MODE_OPTIONS.map((opt) => {
+          const active = mode === opt.id;
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              data-testid={opt.testId}
+              aria-pressed={active}
+              onClick={() => setChatWebLinkMode(opt.id)}
+              className={`px-2.5 py-1.5 rounded-control text-xs font-body border transition-colors text-center ${
+                active
+                  ? 'bg-accent-subtle text-accent border-accent/50 font-medium'
+                  : 'bg-canvas text-ink-muted border-canvas-deep hover:text-ink hover:bg-canvas-warm'
+              }`}
+            >
+              {opt.label}
+            </button>
+          );
+        })}
+      </div>
+      <div className="text-[0.75rem] text-ink-muted font-body leading-snug">
+        {currentOpt.desc}
+      </div>
+    </div>
+  );
+}
+
 // r325b: 常规页按「个人与窗口 / 系统集成 / 桌面增强」三组呈现，不再重复承载更新与回滚点占用。
 function GeneralTab({ settings }) {
   const rows = [];
@@ -2289,6 +2349,7 @@ function GeneralTab({ settings }) {
       <section className="space-y-2.5">
         <SettingsGroupHeading>个人与窗口</SettingsGroupHeading>
         <div id="set-display-name"><DisplayNameInput /></div>
+        <div id="set-chat-web-link-mode"><ChatWebLinkModePicker /></div>
         <div id="set-close-behavior"><CloseBehaviorPicker /></div>
       </section>
 

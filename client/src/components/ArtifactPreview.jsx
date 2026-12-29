@@ -1,8 +1,8 @@
-import React, { useState, useEffect, useId, useRef, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useId, useRef, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Copy, Check, Code2, Eye, AlertTriangle, Maximize2, X, PanelRight,
-  RefreshCw, Layers, Play, Loader2, ShieldAlert, Square,
+  RefreshCw, Layers, Play, Loader2, ShieldAlert, Square, Target,
 } from './Icon.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { ThemedCopyButton } from './ThemedCopyButton.jsx';
@@ -18,6 +18,23 @@ import {
 } from '../../../server/utils/artifact-id.js';
 import { makeModePersist } from '../utils/previewMode.js';
 import { createOffscreenHost } from '../genui/host/host-zoom.ts';
+import {
+  LOCAL_HTML_PICKER_CHANNEL,
+  PING_PROBE_TIMEOUT_MS,
+  buildLocalHtmlPickerScript,
+  generateBridgeNonce,
+  injectHtmlPreviewPrefix,
+  sanitizeAccentColor,
+  sanitizePickerAnchorRect,
+  sanitizePickerHover,
+  sanitizePickerSelection,
+} from '../utils/htmlPreviewBridge.js';
+import { normalizeCommentTargetKey, normalizeDisplayPath } from '../utils/inlineComments.js';
+import {
+  InlineCommentComposer,
+  InlineCommentSummaryBar,
+  useInlineComments,
+} from './InlineCommentLayer.jsx';
 
 // BH-1b: 桌面端把"全屏"升级成右侧 dock,移动端无横向空间仍走全屏遮罩。
 function isMobileViewport() {
@@ -309,47 +326,477 @@ export function CollapsibleCode({ code, className = '', collapseAt = 5, header =
   );
 }
 
-// F2 preview 开发者模式:承载沙箱 iframe + 采集其运行时报错 + 有错时右下角徽章/弹层。
-// 采集脚本由 withShim() 注入进 srcDoc,经 postMessage 穿透 sandbox。父页只收自己 iframe
-// (event.source 比对)的消息。srcDoc/iframeKey 变(流式新内容或手动刷新)即清空 buffer 重计
-// —— 规避流式半截 HTML 产生的伪错误(只有渲染稳定态的报错会留存)。
-export function PreviewIframe({ srcDoc, source, fullscreen, iframeKey, strictSandbox = false }) {
+// r339: 本地 HTML 预览挂载记录幂等派生表（模块级 WeakMap + 单调序号，声明式渲染根除 about:blank 假 load）。
+let nextHtmlMountSeq = 1;
+const htmlMountRecordCache = new WeakMap();
+
+function isHtmlPreviewLang(lang) {
+  const n = normLang(lang);
+  return n === 'html' || n === 'htm';
+}
+
+function readThemeAccentColor() {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') {
+    return '#2563eb';
+  }
+  try {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue('--color-accent').trim();
+    return sanitizeAccentColor(raw);
+  } catch {
+    return '#2563eb';
+  }
+}
+
+// F2 preview 开发者模式 + r339 本地 HTML 沙箱悬停框选 `+` 统一行内评论：
+// - 严禁添加 allow-same-origin（沙箱隔离纹丝不动）；
+// - useMemo + WeakMap 幂等派生 { mountKey, upNonce, downNonce, finalSrcDoc, beforeLines, effectiveLineOffset }；
+// - 切换 annotateEnabled 不改变 mountKey、绝不重载 iframe；
+// - 两阶段 1200ms ping-pong 探活（首绑即探活防慢外链阻塞、首载复检、未验态直接丢弃非 pong 业务消息、二次 load 同步熔断）。
+export function PreviewIframe({
+  srcDoc,
+  source,
+  fullscreen,
+  iframeKey,
+  strictSandbox = false,
+  enableHtmlPicker = false,
+  annotateEnabled = false,
+  inlineComments = null,
+  commentMeta = null,
+}) {
   const frameRef = useRef(null);
   const [errors, setErrors] = useState([]);
   const sigs = useRef(new Set());
+  const [selectedElement, setSelectedElement] = useState(null);
+  const [hoverInfo, setHoverInfo] = useState(null);
 
-  // 内容变更/刷新 → 清空,规避流式半截 HTML 的伪错误累积。
-  useEffect(() => { setErrors([]); sigs.current = new Set(); }, [srcDoc, iframeKey]);
+  const canAnnotate = Boolean(enableHtmlPicker && inlineComments);
 
-  useEffect(() => {
-    const onMsg = (e) => {
-      // sandbox opaque origin 下无法比对 origin,只能确认消息来自本 iframe 的 window。
-      if (!frameRef.current || e.source !== frameRef.current.contentWindow) return;
-      let rec = e.data && e.data[PREVIEW_ERR_KEY];
-      if (!rec) return;
-      // 还原 iframe 行号到用户源码行(仅 inline 脚本减 shim 偏移,外部脚本删 line 防错行误导)。
-      rec = resolvePreviewErrLine(rec, SHIM_LINE_OFFSET);
-      const n = normalizePreviewErr(rec);
-      if (!n || sigs.current.has(n.sig)) return;
-      if (sigs.current.size >= MAX_PREVIEW_ERRORS) return;
-      sigs.current.add(n.sig);
-      setErrors((prev) => (prev.length >= MAX_PREVIEW_ERRORS ? prev : [...prev, n]));
-    };
-    window.addEventListener('message', onMsg);
-    return () => window.removeEventListener('message', onMsg);
+  // 挂载身份令牌：仅内容/沙箱模式/刷新键变化时新建；切换 annotateEnabled 不重建 iframe
+  const mountToken = useMemo(
+    () => ({}),
+    [source, srcDoc, strictSandbox, enableHtmlPicker, iframeKey],
+  );
+
+  const mountRecord = useMemo(() => {
+    const cached = htmlMountRecordCache.get(mountToken);
+    if (cached) return cached;
+
+    const mountKey = `cgui-html-frame-${nextHtmlMountSeq++}`;
+    const rawSource = typeof source === 'string' ? source : '';
+    let rec;
+    if (!enableHtmlPicker || !rawSource.trim()) {
+      const fallbackSrcDoc = srcDoc !== undefined
+        ? srcDoc
+        : (strictSandbox ? withStrictDrawerShim(rawSource) : withShim(rawSource));
+      rec = {
+        mountKey,
+        upNonce: null,
+        downNonce: null,
+        finalSrcDoc: fallbackSrcDoc,
+        beforeLines: 0,
+        effectiveLineOffset: SHIM_LINE_OFFSET,
+      };
+    } else {
+      const upNonce = generateBridgeNonce();
+      const downNonce = generateBridgeNonce();
+      const accentColor = readThemeAccentColor();
+      const pickerScript = buildLocalHtmlPickerScript({ upNonce, downNonce, accentColor });
+      const cspMeta = strictSandbox
+        ? `<meta http-equiv="Content-Security-Policy" content="${DRAWER_STRICT_CSP}">`
+        : '';
+      const injectedPrefix = cspMeta + STORAGE_SHIM + ERROR_COLLECTOR + pickerScript;
+      const injected = injectHtmlPreviewPrefix(rawSource, injectedPrefix);
+      rec = {
+        mountKey,
+        upNonce,
+        downNonce,
+        finalSrcDoc: injected.html,
+        beforeLines: injected.beforeLines,
+        effectiveLineOffset: injected.lineOffset,
+      };
+    }
+    htmlMountRecordCache.set(mountToken, rec);
+    return rec;
+  }, [mountToken, srcDoc, source, strictSandbox, enableHtmlPicker]);
+
+  const normalizedTargetKey = useMemo(() => {
+    if (!commentMeta) return '';
+    return normalizeCommentTargetKey(
+      commentMeta.targetId || commentMeta.filePath || commentMeta.displayName || '',
+      commentMeta.sourceType || 'file',
+    );
+  }, [commentMeta]);
+
+  const targetBadgeItems = useMemo(() => {
+    const list = inlineComments?.comments;
+    if (!Array.isArray(list) || list.length === 0 || !normalizedTargetKey) return [];
+    const items = [];
+    let idx = 0;
+    for (const c of list) {
+      if (!c || !c.elementSelector) continue;
+      const itemKey = normalizeCommentTargetKey(c.targetId || c.filePath || '', c.sourceType || commentMeta?.sourceType || 'file');
+      if (itemKey !== normalizedTargetKey) continue;
+      idx += 1;
+      items.push({ selector: c.elementSelector, index: idx });
+    }
+    return items;
+  }, [inlineComments?.comments, normalizedTargetKey, commentMeta?.sourceType]);
+
+  // 桥接安全状态机 Refs（同步读写，杜绝闭包陈旧与跨挂载串扰）
+  const mountRecordRef = useRef(mountRecord);
+  mountRecordRef.current = mountRecord;
+  const enableHtmlPickerRef = useRef(enableHtmlPicker);
+  enableHtmlPickerRef.current = enableHtmlPicker;
+  const annotateEnabledRef = useRef(Boolean(canAnnotate && annotateEnabled));
+  annotateEnabledRef.current = Boolean(canAnnotate && annotateEnabled);
+  const targetBadgeItemsRef = useRef(targetBadgeItems);
+  targetBadgeItemsRef.current = targetBadgeItems;
+
+  const expectedUpNonceRef = useRef(null);
+  const expectedDownNonceRef = useRef(null);
+  const hasBoundOnceRef = useRef(false);
+  const fuseTrippedRef = useRef(false);
+  const boundRef = useRef(false);
+  const pongVerifiedRef = useRef(false);
+  const preBindLoadSeenRef = useRef(false);
+  const boundLoadCountRef = useRef(0);
+  const port1Ref = useRef(null);
+  const pingTimerRef = useRef(null);
+  const activePingTokenRef = useRef(null);
+  const lastSelectRef = useRef({ selector: '', ts: 0 });
+
+  const clearPingTimer = useCallback(() => {
+    if (pingTimerRef.current) {
+      clearTimeout(pingTimerRef.current);
+      pingTimerRef.current = null;
+    }
   }, []);
+
+  const closeActivePort = useCallback(() => {
+    const port = port1Ref.current;
+    port1Ref.current = null;
+    if (port) {
+      try { port.onmessage = null; } catch {}
+      try { port.close(); } catch {}
+    }
+  }, []);
+
+  const tripFuse = useCallback(() => {
+    fuseTrippedRef.current = true;
+    expectedUpNonceRef.current = null;
+    expectedDownNonceRef.current = null;
+    activePingTokenRef.current = null;
+    clearPingTimer();
+    closeActivePort();
+    boundRef.current = false;
+    pongVerifiedRef.current = false;
+    lastSelectRef.current = { selector: '', ts: 0 };
+    setSelectedElement(null);
+    setHoverInfo(null);
+  }, [clearPingTimer, closeActivePort]);
+
+  const sendToFrame = useCallback((msg) => {
+    if (fuseTrippedRef.current || !boundRef.current || !port1Ref.current || !expectedDownNonceRef.current) {
+      return false;
+    }
+    try {
+      port1Ref.current.postMessage({
+        ...msg,
+        channel: LOCAL_HTML_PICKER_CHANNEL,
+        nonce: expectedDownNonceRef.current,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const startPingProbe = useCallback(() => {
+    if (fuseTrippedRef.current || !boundRef.current || !port1Ref.current || !expectedDownNonceRef.current) {
+      return;
+    }
+    const token = generateBridgeNonce();
+    activePingTokenRef.current = token;
+    pongVerifiedRef.current = false;
+    clearPingTimer();
+    sendToFrame({ type: 'html-picker:ping', token });
+    pingTimerRef.current = setTimeout(() => {
+      if (activePingTokenRef.current === token && !pongVerifiedRef.current) {
+        tripFuse();
+      }
+    }, PING_PROBE_TIMEOUT_MS);
+  }, [clearPingTimer, sendToFrame, tripFuse]);
+
+  // 常驻单次 window message 监听（挂载即注册，卸载显式清理全部状态与 port1）
+  useLayoutEffect(() => {
+    const onMsg = (e) => {
+      if (!frameRef.current || e.source !== frameRef.current.contentWindow) return;
+      const data = e.data;
+      if (!data || typeof data !== 'object') return;
+
+      // 1. 既有运行时报错采集（按精确注入行偏移还原源码行）
+      if (data[PREVIEW_ERR_KEY]) {
+        const rec = data[PREVIEW_ERR_KEY];
+        const mr = mountRecordRef.current;
+        let adjusted = rec;
+        if (rec && rec.type === 'error' && typeof rec.line === 'number') {
+          const isInline = !rec.file || rec.file === 'about:srcdoc';
+          if (isInline && mr.beforeLines > 0 && rec.line <= mr.beforeLines) {
+            adjusted = rec;
+          } else {
+            adjusted = resolvePreviewErrLine(rec, mr.effectiveLineOffset);
+          }
+        } else {
+          adjusted = resolvePreviewErrLine(rec, mr.effectiveLineOffset);
+        }
+        const n = normalizePreviewErr(adjusted);
+        if (!n || sigs.current.has(n.sig)) return;
+        if (sigs.current.size >= MAX_PREVIEW_ERRORS) return;
+        sigs.current.add(n.sig);
+        setErrors((prev) => (prev.length >= MAX_PREVIEW_ERRORS ? prev : [...prev, n]));
+        return;
+      }
+
+      // 2. 子帧倒置建连：强检单次绑定 + 非熔断 + opaque origin 'null' + 上行 upNonce + MessagePort
+      if (
+        enableHtmlPickerRef.current
+        && !hasBoundOnceRef.current
+        && !fuseTrippedRef.current
+        && e.origin === 'null'
+        && data.channel === LOCAL_HTML_PICKER_CHANNEL
+        && data.type === 'html-picker:bind-port'
+        && expectedUpNonceRef.current
+        && data.nonce === expectedUpNonceRef.current
+        && e.ports
+        && e.ports[0]
+      ) {
+        const port = e.ports[0];
+        hasBoundOnceRef.current = true;
+        boundRef.current = true;
+        port1Ref.current = port;
+
+        port.onmessage = (pe) => {
+          if (fuseTrippedRef.current) return;
+          const msg = pe?.data;
+          if (
+            !msg
+            || typeof msg !== 'object'
+            || msg.channel !== LOCAL_HTML_PICKER_CHANNEL
+            || !expectedUpNonceRef.current
+            || msg.nonce !== expectedUpNonceRef.current
+          ) {
+            return;
+          }
+
+          if (msg.type === 'html-picker:pong') {
+            if (activePingTokenRef.current && msg.token === activePingTokenRef.current) {
+              clearPingTimer();
+              activePingTokenRef.current = null;
+              pongVerifiedRef.current = true;
+            }
+            return;
+          }
+
+          // 未完成探活验证前直接丢弃所有非 pong 业务消息（绝不入队重放）
+          if (!pongVerifiedRef.current) return;
+
+          if (msg.type === 'html-picker:hover') {
+            setHoverInfo(sanitizePickerHover(msg.payload));
+            return;
+          }
+
+          if (msg.type === 'html-picker:selected') {
+            const clean = sanitizePickerSelection(msg.payload);
+            if (!clean) return;
+            const now = Date.now();
+            if (lastSelectRef.current.selector === clean.selector && now - lastSelectRef.current.ts < 60) {
+              return;
+            }
+            lastSelectRef.current = { selector: clean.selector, ts: now };
+            setSelectedElement(clean);
+            return;
+          }
+
+          if (msg.type === 'html-picker:anchor-rect') {
+            const clean = sanitizePickerAnchorRect(msg.payload);
+            if (!clean) return;
+            setSelectedElement((prev) => (prev && prev.selector === clean.selector ? { ...prev, rect: clean.rect } : prev));
+            return;
+          }
+
+          if (msg.type === 'html-picker:escape') {
+            lastSelectRef.current = { selector: '', ts: 0 };
+            setSelectedElement(null);
+            sendToFrame({ type: 'html-picker:set-active', selector: '' });
+          }
+        };
+
+        try { port.start(); } catch {}
+
+        // 同步下发主题色、当前标注开关与既有 #N 徽标
+        sendToFrame({ type: 'html-picker:set-theme', accentColor: readThemeAccentColor() });
+        sendToFrame({ type: 'html-picker:set-mode', enabled: annotateEnabledRef.current });
+        sendToFrame({ type: 'html-picker:sync-badges', items: targetBadgeItemsRef.current });
+
+        // 阶段 1：首绑即启动 1200ms ping-pong 探活（慢外链资源绝不阻塞首屏标注）
+        if (preBindLoadSeenRef.current) {
+          boundLoadCountRef.current = 1;
+        }
+        startPingProbe();
+      }
+    };
+
+    window.addEventListener('message', onMsg);
+    return () => {
+      window.removeEventListener('message', onMsg);
+      clearPingTimer();
+      closeActivePort();
+      expectedUpNonceRef.current = null;
+      expectedDownNonceRef.current = null;
+      activePingTokenRef.current = null;
+      boundRef.current = false;
+      pongVerifiedRef.current = false;
+    };
+  }, [clearPingTimer, closeActivePort, sendToFrame, startPingProbe]);
+
+  // 每次新 iframe 挂载前同步复位状态机并锁定新一对 nonce
+  useLayoutEffect(() => {
+    clearPingTimer();
+    closeActivePort();
+    hasBoundOnceRef.current = false;
+    fuseTrippedRef.current = false;
+    boundRef.current = false;
+    pongVerifiedRef.current = false;
+    preBindLoadSeenRef.current = false;
+    boundLoadCountRef.current = 0;
+    activePingTokenRef.current = null;
+    expectedUpNonceRef.current = mountRecord.upNonce;
+    expectedDownNonceRef.current = mountRecord.downNonce;
+    setErrors([]);
+    sigs.current = new Set();
+    setSelectedElement(null);
+    setHoverInfo(null);
+
+    return () => {
+      clearPingTimer();
+      closeActivePort();
+      expectedUpNonceRef.current = null;
+      expectedDownNonceRef.current = null;
+      activePingTokenRef.current = null;
+      boundRef.current = false;
+      pongVerifiedRef.current = false;
+    };
+  }, [mountRecord.mountKey, mountRecord.upNonce, mountRecord.downNonce, clearPingTimer, closeActivePort]);
+
+  // 切换标注开关仅走 port1 的 set-mode，绝不重建 iframe
+  useEffect(() => {
+    const active = Boolean(canAnnotate && annotateEnabled);
+    sendToFrame({ type: 'html-picker:set-mode', enabled: active });
+    if (!active) {
+      lastSelectRef.current = { selector: '', ts: 0 };
+      setSelectedElement(null);
+      setHoverInfo(null);
+      sendToFrame({ type: 'html-picker:set-active', selector: '' });
+    }
+  }, [canAnnotate, annotateEnabled, sendToFrame]);
+
+  // 同步当前目标 #N 徽标至子帧 Closed Shadow DOM
+  useEffect(() => {
+    if (!canAnnotate) return;
+    sendToFrame({ type: 'html-picker:sync-badges', items: targetBadgeItems });
+  }, [canAnnotate, targetBadgeItems, sendToFrame]);
+
+  // 阶段 2：首载复检（防解析期隐蔽跳转）+ 二次 load 同步不可逆熔断
+  const handleIframeLoad = useCallback(() => {
+    if (!enableHtmlPickerRef.current || fuseTrippedRef.current) return;
+    if (!boundRef.current) {
+      preBindLoadSeenRef.current = true;
+      return;
+    }
+    if (boundLoadCountRef.current === 0) {
+      boundLoadCountRef.current = 1;
+      startPingProbe();
+      return;
+    }
+    tripFuse();
+  }, [startPingProbe, tripFuse]);
+
+  const closeElementComposer = useCallback(() => {
+    lastSelectRef.current = { selector: '', ts: 0 };
+    setSelectedElement(null);
+    sendToFrame({ type: 'html-picker:set-active', selector: '' });
+  }, [sendToFrame]);
+
+  const buildElementCommentPayload = useCallback((commentText) => {
+    if (!selectedElement) return null;
+    const excerptParts = [];
+    if (selectedElement.text) excerptParts.push(`文本：${selectedElement.text}`);
+    if (selectedElement.outerHTML) excerptParts.push(selectedElement.outerHTML);
+    return {
+      sourceType: commentMeta?.sourceType || 'file',
+      targetId: normalizedTargetKey || commentMeta?.targetId || '',
+      filePath: commentMeta?.filePath || '',
+      displayName: commentMeta?.displayName || 'HTML 预览',
+      startLine: null,
+      endLine: null,
+      lineLabel: selectedElement.label || selectedElement.tagName || '元素',
+      elementSelector: selectedElement.selector,
+      elementTag: selectedElement.tagName,
+      snippet: excerptParts.join('\n'),
+      comment: commentText,
+    };
+  }, [selectedElement, commentMeta, normalizedTargetKey]);
+
+  const composerStyle = useMemo(() => {
+    if (!selectedElement?.rect) return { top: '12px', left: '12px' };
+    const r = selectedElement.rect;
+    const top = Math.max(8, Math.min(r.top + r.height + 8, 220));
+    const left = Math.max(8, Math.min(r.left, 140));
+    return { top: `${Math.round(top)}px`, left: `${Math.round(left)}px` };
+  }, [selectedElement]);
 
   return (
     <div className={`relative w-full ${fullscreen ? 'h-full' : 'h-[400px]'}`}>
       <iframe
         ref={frameRef}
-        // iframeKey 自增 → 重新挂载 iframe 实现 dock 的"刷新"。
-        key={iframeKey}
+        key={mountRecord.mountKey}
         title="预览"
         sandbox={strictSandbox ? DRAWER_STRICT_SANDBOX_FLAGS : SANDBOX_FLAGS}
-        srcDoc={srcDoc}
+        srcDoc={mountRecord.finalSrcDoc}
+        onLoad={handleIframeLoad}
         className="w-full h-full bg-white border-0 block"
       />
+      {canAnnotate && annotateEnabled && hoverInfo && (
+        <div
+          data-testid="html-annotate-hover-info"
+          className="pointer-events-none absolute left-2 bottom-2 z-10 px-2 py-0.5 rounded bg-[#231f1b]/90 border border-[#3a342b] text-[0.6875rem] font-mono text-[#f5efe4] shadow-popover max-w-[calc(100%-1rem)] truncate"
+        >
+          {hoverInfo.label} · {hoverInfo.width}×{hoverInfo.height}
+        </div>
+      )}
+      {canAnnotate && selectedElement && (
+        <div
+          data-testid="html-preview-comment-popover"
+          data-inline-comment-ui="1"
+          style={composerStyle}
+          className="absolute right-2 z-20 max-w-[360px] shadow-popover rounded-md"
+        >
+          <InlineCommentComposer
+            locationLabel={selectedElement.label || selectedElement.tagName || '元素'}
+            quoteSummary={selectedElement.text || selectedElement.selector}
+            onAdd={(text) => {
+              const payload = buildElementCommentPayload(text);
+              return payload ? inlineComments.addComment(payload) : false;
+            }}
+            onDirectFill={(text) => {
+              const payload = buildElementCommentPayload(text);
+              return payload ? inlineComments.directFillComment(payload) : { ok: false };
+            }}
+            onCancel={closeElementComposer}
+            fillWarning={inlineComments?.fillWarning || ''}
+          />
+        </div>
+      )}
       <PreviewErrorBadge errors={errors} source={source} />
     </div>
   );
@@ -979,6 +1426,9 @@ export function PreviewBody({
   strictDrawerSandbox = false,
   isStreaming = false,
   onRequestCodeMode = null,
+  annotateEnabled = false,
+  inlineComments = null,
+  commentMeta = null,
 }) {
   const norm = normLang(language);
   const effectiveCode = debounced !== undefined ? debounced : code;
@@ -1013,19 +1463,42 @@ export function PreviewBody({
       />
     );
   }
+  const htmlPicker = isHtmlPreviewLang(norm);
   return (
     <PreviewIframe
-      srcDoc={strictDrawerSandbox ? withStrictDrawerShim(effectiveCode) : withShim(effectiveCode)}
+      srcDoc={htmlPicker ? undefined : (strictDrawerSandbox ? withStrictDrawerShim(effectiveCode) : withShim(effectiveCode))}
       source={effectiveCode}
       fullscreen={fullscreen}
       iframeKey={iframeKey}
       strictSandbox={strictDrawerSandbox}
+      enableHtmlPicker={htmlPicker}
+      annotateEnabled={htmlPicker ? annotateEnabled : false}
+      inlineComments={htmlPicker ? inlineComments : null}
+      commentMeta={htmlPicker ? commentMeta : null}
     />
   );
 }
 
-export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath = null, sessionId = null, projectHash = null, isStreaming = false }) {
+export function ArtifactPreview({
+  lang,
+  code,
+  coexist = false,
+  dockKey,
+  filePath = null,
+  rootPath = '',
+  sessionId = null,
+  projectHash = null,
+  isStreaming = false,
+  inlineComments: externalInlineComments = null,
+  commentScope = null,
+  commentTargetId = null,
+  commentDisplayName = null,
+  commentIsLocked = false,
+  commentLockedProjectPath = '',
+  commentLockedProjectHash = '',
+}) {
   const language = normLang(lang);
+  const isHtml = isHtmlPreviewLang(language);
   // #3 稳定身份:标识"这个内联块"是否正被停靠(dock 单例带回同一 artifactId)。
   // 优先用调用链透传的 dockKey(消息/turn 稳定前缀 + 代码块偏移):流式全程不变、组件重挂载
   // 也不变 → 消除"重挂 useId 变→断链回弹→dock 冻结"。dockKey 缺失(coexist/文件预览等非流式
@@ -1054,8 +1527,32 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
     prevStreamingJsxRef.current = streamingJsxDefaultCode;
   }, [streamingJsxDefaultCode]);
   const [fullscreen, setFullscreen] = useState(false);
+  const [annotateEnabled, setAnnotateEnabled] = useState(false);
   const debounced = useDebounced(code, 300);
   const isDocked = useStore((s) => s.artifactDock?.artifactId === artifactId);
+  const paneSessions = useStore((s) => s.paneSessions);
+  const activeTabIndex = useStore((s) => s.activeTabIndex);
+  const selectedSession = useStore((s) => s.selectedSession);
+  const focusedSession = (paneSessions && paneSessions[activeTabIndex || 0]) || selectedSession || null;
+  const effectiveCommentScope = commentScope || externalInlineComments?.scope || 'html-preview';
+  const internalInlineComments = useInlineComments({
+    scope: effectiveCommentScope,
+    sessionId: sessionId || focusedSession?.sessionId || null,
+    activeSession: focusedSession,
+    isLocked: commentIsLocked,
+    lockedProjectPath: commentLockedProjectPath,
+    lockedProjectHash: commentLockedProjectHash,
+  });
+  const activeInlineComments = externalInlineComments || internalInlineComments;
+  const resolvedCommentTargetId = commentTargetId || filePath || artifactId;
+  const resolvedDisplayFilePath = filePath ? normalizeDisplayPath(filePath, rootPath) : '';
+  const resolvedDisplayName = commentDisplayName || (filePath ? filePath.split(/[/\\]+/).filter(Boolean).pop() : '') || 'HTML 预览';
+  const htmlCommentMeta = useMemo(() => ({
+    sourceType: effectiveCommentScope === 'artifact' ? 'artifact' : (effectiveCommentScope === 'file' ? 'file' : 'html-preview'),
+    targetId: resolvedCommentTargetId,
+    filePath: resolvedDisplayFilePath,
+    displayName: resolvedDisplayName,
+  }), [effectiveCommentScope, resolvedCommentTargetId, resolvedDisplayFilePath, resolvedDisplayName]);
   const foldInline = isDocked && !coexist; // 会话内代码块停靠才折叠;文件浏览器停靠(coexist)不折叠
 
   // BH-1b: 桌面端点"停靠"开右侧 dock(全局单 dock);移动端无横向空间走全屏遮罩。
@@ -1075,6 +1572,13 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
       contentHash: contentHashOf(code),
       langFamily: normalizeFenceLangFamily(language) || language,
       filePath: filePath || null,
+      rootPath: rootPath || '',
+      commentScope: effectiveCommentScope,
+      commentTargetId: resolvedCommentTargetId,
+      commentDisplayName: resolvedDisplayName,
+      commentIsLocked,
+      commentLockedProjectPath,
+      commentLockedProjectHash,
     });
   };
 
@@ -1110,9 +1614,9 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
     }`;
 
   const toolbar = (inModal) => (
-    <div className="flex items-center justify-between px-3.5 py-1.5 bg-[#2b2722] border-b border-[#3a342b] shrink-0">
+    <div className="flex items-center justify-between gap-2 px-3.5 py-1.5 bg-[#2b2722] border-b border-[#3a342b] shrink-0">
       <span className="text-[0.75rem] font-mono text-[#9a8e78]">{language}</span>
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2 flex-wrap justify-end">
         <div className="flex items-center gap-0.5 rounded-md bg-[#211e19] border border-[#3a342b] p-0.5">
           <button onClick={() => setMode('preview')} className={tabBtn(mode === 'preview')}>
             <Eye size={10} /> 预览
@@ -1121,6 +1625,22 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
             <Code2 size={10} /> 代码
           </button>
         </div>
+        {isHtml && mode === 'preview' && (
+          <button
+            type="button"
+            data-testid="html-preview-annotate-toggle"
+            aria-pressed={annotateEnabled}
+            onClick={() => setAnnotateEnabled((v) => !v)}
+            title={annotateEnabled ? '退出标注元素（恢复页面正常点击）' : '开启标注元素（悬停高亮并点击添加评论）'}
+            className={`flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body transition-colors ${
+              annotateEnabled
+                ? 'bg-accent text-on-accent shadow-sm'
+                : 'text-[#cabba0] hover:text-[#e8e2d6] hover:bg-[#3a342b]'
+            }`}
+          >
+            <Target size={11} /> 标注元素
+          </button>
+        )}
         <CopyButton text={code} />
         {inModal ? (
           <button
@@ -1155,6 +1675,16 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
     <>
       <div className="my-3 rounded-lg border border-[#3a342b] overflow-hidden">
         {toolbar(false)}
+        {isHtml && !externalInlineComments && (
+          <InlineCommentSummaryBar
+            comments={activeInlineComments.comments}
+            onFillAll={activeInlineComments.fillAllComments}
+            onClearAll={activeInlineComments.clearComments}
+            onDeleteComment={activeInlineComments.deleteComment}
+            filledFlash={activeInlineComments.filledFlash}
+            fillWarning={activeInlineComments.fillWarning}
+          />
+        )}
         {foldInline && mode === 'code' ? (
           // #3 已停靠且当前为代码档:主体折叠成紧凑代码块 + 提示(实时内容看右侧 dock);toolbar 三按钮保留。
           // 点"预览"(mode='preview')则落到 else 分支的 PreviewBody,内联显示预览 → toggle 生效。
@@ -1176,6 +1706,9 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
             quotaExempt={false}
             isStreaming={isStreaming}
             onRequestCodeMode={() => setMode('code')}
+            annotateEnabled={annotateEnabled}
+            inlineComments={isHtml ? activeInlineComments : null}
+            commentMeta={isHtml ? htmlCommentMeta : null}
           />
         )}
       </div>
@@ -1199,6 +1732,16 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
             onClick={(e) => e.stopPropagation()}
           >
             {toolbar(true)}
+            {isHtml && (
+              <InlineCommentSummaryBar
+                comments={activeInlineComments.comments}
+                onFillAll={activeInlineComments.fillAllComments}
+                onClearAll={activeInlineComments.clearComments}
+                onDeleteComment={activeInlineComments.deleteComment}
+                filledFlash={activeInlineComments.filledFlash}
+                fillWarning={activeInlineComments.fillWarning}
+              />
+            )}
             <div className="flex-1 min-h-0 bg-[#1a1714]">
               <PreviewBody
                 language={language}
@@ -1209,6 +1752,9 @@ export function ArtifactPreview({ lang, code, coexist = false, dockKey, filePath
                 quotaExempt={true}
                 isStreaming={isStreaming}
                 onRequestCodeMode={() => setMode('code')}
+                annotateEnabled={annotateEnabled}
+                inlineComments={isHtml ? activeInlineComments : null}
+                commentMeta={isHtml ? htmlCommentMeta : null}
               />
             </div>
           </div>
@@ -1261,6 +1807,7 @@ export function ArtifactDock() {
   const selectedSession = useStore((s) => s.selectedSession);
   const [mode, setMode] = useState('preview');
   const [fullscreen, setFullscreen] = useState(false);
+  const [annotateEnabled, setAnnotateEnabled] = useState(false);
   const [iframeKey, setIframeKey] = useState(0);
   const [sessionArtifactsCache, setSessionArtifactsCache] = useState({ key: '', list: null });
   const [width, onDrag] = useResizable({
@@ -1268,6 +1815,7 @@ export function ArtifactDock() {
   });
   const code = artifactDock?.code || '';
   const language = normLang(artifactDock?.lang);
+  const isHtml = isHtmlPreviewLang(language);
   const debounced = useDebounced(code, 300);
 
   const focusedSession = (paneSessions && paneSessions[activeTabIndex || 0]) || selectedSession || null;
@@ -1277,6 +1825,26 @@ export function ArtifactDock() {
     || focusedSession?.projectHash
     || null;
   const dockFilePath = artifactDock?.filePath || null;
+  const dockRootPath = artifactDock?.rootPath || '';
+  const dockCommentScope = artifactDock?.commentScope || (dockFilePath ? 'file' : 'html-preview');
+  const dockInlineComments = useInlineComments({
+    scope: dockCommentScope,
+    sessionId: dockSessionId,
+    activeSession: focusedSession,
+    isLocked: Boolean(artifactDock?.commentIsLocked),
+    lockedProjectPath: artifactDock?.commentLockedProjectPath || '',
+    lockedProjectHash: artifactDock?.commentLockedProjectHash || '',
+  });
+  const dockCommentMeta = useMemo(() => ({
+    sourceType: dockCommentScope === 'artifact' ? 'artifact' : (dockCommentScope === 'file' ? 'file' : 'html-preview'),
+    targetId: artifactDock?.commentTargetId || dockFilePath || artifactDock?.artifactId || '',
+    filePath: dockFilePath ? normalizeDisplayPath(dockFilePath, dockRootPath) : '',
+    displayName: artifactDock?.commentDisplayName || (dockFilePath ? dockFilePath.split(/[/\\]+/).filter(Boolean).pop() : '') || 'HTML 预览',
+  }), [dockCommentScope, artifactDock?.commentTargetId, artifactDock?.artifactId, artifactDock?.commentDisplayName, dockFilePath, dockRootPath]);
+
+  useEffect(() => {
+    setAnnotateEnabled(false);
+  }, [artifactDock?.artifactId, artifactDock?.filePath]);
   const dockLangFamily = artifactDock?.langFamily || normalizeFenceLangFamily(language) || null;
   const dockContentHash = useMemo(
     () => (artifactDock && artifactDock.code === debounced && artifactDock.contentHash
@@ -1386,6 +1954,22 @@ export function ArtifactDock() {
             <Code2 size={10} /> 代码
           </button>
         </div>
+        {isHtml && mode === 'preview' && (
+          <button
+            type="button"
+            data-testid="html-preview-annotate-toggle"
+            aria-pressed={annotateEnabled}
+            onClick={() => setAnnotateEnabled((v) => !v)}
+            title={annotateEnabled ? '退出标注元素（恢复页面正常点击）' : '开启标注元素（悬停高亮并点击添加评论）'}
+            className={`flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body transition-colors whitespace-nowrap ${
+              annotateEnabled
+                ? 'bg-accent text-on-accent shadow-sm'
+                : 'text-[#cabba0] hover:text-[#e8e2d6] hover:bg-[#3a342b]'
+            }`}
+          >
+            <Target size={11} /> 标注元素
+          </button>
+        )}
         {matchedArtifact && !inModal && (
           <button
             type="button"
@@ -1436,6 +2020,16 @@ export function ArtifactDock() {
         className="shrink-0 flex flex-col overflow-hidden bg-[#1a1714]"  /* Layout C:左缘单线分隔由左侧 Splitter 唯一承担,去双边框 */
       >
         {toolbar(false)}
+        {isHtml && (
+          <InlineCommentSummaryBar
+            comments={dockInlineComments.comments}
+            onFillAll={dockInlineComments.fillAllComments}
+            onClearAll={dockInlineComments.clearComments}
+            onDeleteComment={dockInlineComments.deleteComment}
+            filledFlash={dockInlineComments.filledFlash}
+            fillWarning={dockInlineComments.fillWarning}
+          />
+        )}
         <div className="flex-1 min-h-0 bg-[#1a1714]">
           <PreviewBody
             language={language}
@@ -1446,6 +2040,9 @@ export function ArtifactDock() {
             iframeKey={iframeKey}
             quotaExempt={true}
             onRequestCodeMode={() => setMode('code')}
+            annotateEnabled={annotateEnabled}
+            inlineComments={isHtml ? dockInlineComments : null}
+            commentMeta={isHtml ? dockCommentMeta : null}
           />
         </div>
       </div>
@@ -1468,6 +2065,16 @@ export function ArtifactDock() {
             onClick={(e) => e.stopPropagation()}
           >
             {toolbar(true)}
+            {isHtml && (
+              <InlineCommentSummaryBar
+                comments={dockInlineComments.comments}
+                onFillAll={dockInlineComments.fillAllComments}
+                onClearAll={dockInlineComments.clearComments}
+                onDeleteComment={dockInlineComments.deleteComment}
+                filledFlash={dockInlineComments.filledFlash}
+                fillWarning={dockInlineComments.fillWarning}
+              />
+            )}
             <div className="flex-1 min-h-0 bg-[#1a1714]">
               <PreviewBody
                 language={language}
@@ -1478,6 +2085,9 @@ export function ArtifactDock() {
                 iframeKey={iframeKey}
                 quotaExempt={true}
                 onRequestCodeMode={() => setMode('code')}
+                annotateEnabled={annotateEnabled}
+                inlineComments={isHtml ? dockInlineComments : null}
+                commentMeta={isHtml ? dockCommentMeta : null}
               />
             </div>
           </div>

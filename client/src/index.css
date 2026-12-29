@@ -2787,6 +2787,64 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   padding: .14em .4em;
   font-size: 0.88em;
 }
+/* r339: AI 回复正文本地文件链接 —— 风格 1 · 无底原生微标（普通 inline 折行、无底无框、主题联动、零脏字符复制） */
+.cgui-local-file-link {
+  display: inline;
+  color: var(--color-accent);
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  padding: 0 2px;
+  margin: 0 -2px;
+  text-decoration: none;
+  text-underline-offset: 2px;
+  transition: background-color 140ms ease, color 140ms ease, text-decoration-color 140ms ease;
+  cursor: pointer;
+}
+.cgui-local-file-link:hover,
+.cgui-local-file-link:focus-visible {
+  color: var(--color-accent-hover, var(--color-accent));
+  background: var(--color-accent-subtle);
+  text-decoration: underline;
+  text-decoration-color: var(--color-accent);
+}
+.cgui-local-file-link:focus-visible {
+  outline: 1.5px solid var(--color-accent);
+  outline-offset: 1px;
+}
+.cgui-file-link-badge {
+  display: inline;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.cgui-file-link-badge::before {
+  content: attr(data-file-badge);
+  display: inline-block;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.68em;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  vertical-align: 0.06em;
+  margin-right: 0.34em;
+  opacity: 0.88;
+  color: currentColor;
+}
+.cgui-file-link-svg {
+  display: inline-block;
+  width: 0.92em;
+  height: 0.92em;
+  vertical-align: -0.15em;
+  margin-right: 0.3em;
+  opacity: 0.86;
+  color: currentColor;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.cgui-local-file-link:hover .cgui-file-link-badge::before,
+.cgui-local-file-link:hover .cgui-file-link-svg {
+  opacity: 1;
+}
 /* r158 引用块:不斜体,左竖线 + 淡底;文字 ink-soft(ink-muted 在 nord 上对比度不够) */
 .md-quote {
   margin: 12px 0; padding: 7px 15px;

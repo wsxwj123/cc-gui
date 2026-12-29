@@ -182,6 +182,32 @@ import {
 } from './components/SidebarQuickPanels.jsx';
 import { useLayoutBudget } from './hooks/useLayoutBudget.js';
 import { PanelScopeProvider, RightPanelHeader } from './components/PanelScopeContext.jsx';
+import { ChatLinkPopoverHost, ChatWorkspaceContext } from './components/ChatLinkPopover.jsx';
+import {
+  createLinkEventNonce,
+  isBrowserOpenHandled,
+  isValidHttpWebUrl,
+} from './utils/chatLinks.js';
+import { validatePreviewUrl } from '../../server/utils/web-preview-guard.js';
+import { getBrowserDynamicProtectedPorts } from './utils/webPreviewStorage.js';
+
+// r339: 模块顶层加载期预注册唯一 cgui:open-in-browser 代理监听器（恒早于一切 React 组件 useEffect），
+// 配合 typeof window 守卫与 Vite HMR dispose 清理，杜绝同批挂载注册序竞态与 HMR 重复挂监听。
+let activeAppOpenInBrowserHandler = null;
+function proxyAppOpenInBrowserEvent(ev) {
+  if (typeof activeAppOpenInBrowserHandler === 'function') {
+    activeAppOpenInBrowserHandler(ev);
+  }
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('cgui:open-in-browser', proxyAppOpenInBrowserEvent);
+  if (import.meta.hot && typeof import.meta.hot.dispose === 'function') {
+    import.meta.hot.dispose(() => {
+      window.removeEventListener('cgui:open-in-browser', proxyAppOpenInBrowserEvent);
+      activeAppOpenInBrowserHandler = null;
+    });
+  }
+}
 import { NarrowPaneTabBar } from './components/NarrowPaneTabBar.jsx';
 import {
   canExpandPanelToMain,
@@ -4859,6 +4885,19 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const paneMessages = useStore((s) => s.paneMessages);
   const paneMessagesSid = useStore((s) => s.paneMessagesSid);
   const selectedSession = (paneSessions && paneSessions[tabIndex]) || null;
+  const sessionWorkspaceRoot = useStore((s) => {
+    const sess = (s.paneSessions && s.paneSessions[tabIndex]) || null;
+    if (!sess) {
+      return s.selectedProject && s.selectedProject.exists !== false ? (s.selectedProject.path || '') : '';
+    }
+    const proj = (s.projects || []).find((p) => p.hash === sess.projectHash);
+    if (proj && (!proj.path || proj.exists === false)) return '';
+    return sess.projectPath || proj?.path || '';
+  });
+  const paneChatWorkspaceValue = useMemo(
+    () => ({ workspaceRoot: sessionWorkspaceRoot, baseDir: '' }),
+    [sessionWorkspaceRoot],
+  );
   const paneId = useStore((s) => s.paneIds?.[tabIndex] || `pane-${tabIndex}`);
   // R13:本窗格当前 owner 绑定代际 —— 与窗格根上的 data-generation 同源,发布在流动内容
   // 容器上(合同:窗格给 pane-id/owner-key,流动内容容器给 generation/run-id)。
@@ -13299,7 +13338,7 @@ ${statsScopeLabel}`;
   ) : null;
 
   return (
-    <>
+    <ChatWorkspaceContext.Provider value={paneChatWorkspaceValue}>
     {splitPaneHeader}
     <div
       ref={setSingleChatEl}
@@ -13952,7 +13991,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         coveredBySubagent={showAgentView}
       />
     </div>
-    </>
+    </ChatWorkspaceContext.Provider>
   );
 });
 
@@ -16799,6 +16838,10 @@ export default function App() {
   const sidebarCollapsed = useStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useStore((s) => s.toggleSidebar);
   const selectedProject = useStore((s) => s.selectedProject);
+  const appChatWorkspaceValue = useMemo(
+    () => ({ workspaceRoot: selectedProject && selectedProject.exists !== false ? (selectedProject.path || '') : '', baseDir: '' }),
+    [selectedProject],
+  );
   const selectedSession = useStore((s) => s.selectedSession);
   // r202/r277:顶栏选择器(Provider/远程)只作用于聚焦窗格的会话,聚焦窗格为空时取 null,不退回 selectedSession。
   // 模型/权限/思考强度均已迁入每个会话窗格与首页输入框工具行内(首页模型绑 HOME_DRAFT_KEY)。
@@ -17121,6 +17164,48 @@ export default function App() {
     const onOpenMgr = (e) => { setProviderMgrEditId(e?.detail?.editId || null); setProviderMgrOpen(true); };
     window.addEventListener('cgui:open-provider-manager', onOpenMgr);
     return () => window.removeEventListener('cgui:open-provider-manager', onOpenMgr);
+  }, []);
+
+  // r339: 模块顶层加载期预注册唯一 cgui:open-in-browser 代理监听器（恒早于一切组件 useEffect，
+  // 含 typeof window 守卫与 Vite HMR dispose 清理），彻底消除同批挂载事件注册序竞态。
+  const appOpenInBrowserHandlerRef = useRef(null);
+  appOpenInBrowserHandlerRef.current = (ev) => {
+    const detail = ev?.detail || {};
+    const url = typeof detail.url === 'string' ? detail.url.trim() : '';
+    if (!isValidHttpWebUrl(url)) return;
+
+    const st = useStore.getState();
+    if (st.artifactDock && !st.artifactDock.coexist) {
+      st.closeArtifactDock();
+    }
+
+    if (!isBrowserOpenHandled(ev)) {
+      const existing = window.__cguiPendingBrowserOpen;
+      const incomingNonce = typeof detail.nonce === 'string' ? detail.nonce : '';
+      if (!existing || (incomingNonce && existing.nonce !== incomingNonce) || existing.url !== url) {
+        window.__cguiPendingBrowserOpen = {
+          url,
+          focus: detail.focus !== false,
+          source: detail.source || 'external-event',
+          nonce: incomingNonce || createLinkEventNonce(),
+          ts: Date.now(),
+        };
+      }
+    }
+
+    const hasSplitPreviewAndBrowser = Object.hasOwn(PANEL_MAP, 'preview') && Object.hasOwn(PANEL_MAP, 'browser');
+    if (hasSplitPreviewAndBrowser) {
+      const verdict = validatePreviewUrl(url, { dynamicProtectedPorts: getBrowserDynamicProtectedPorts() });
+      setRightPanel(verdict.ok ? 'preview' : 'browser');
+    } else if (Object.hasOwn(PANEL_MAP, 'browser')) {
+      setRightPanel('browser');
+    } else if (Object.hasOwn(PANEL_MAP, 'preview')) {
+      setRightPanel('preview');
+    }
+  };
+  useEffect(() => {
+    activeAppOpenInBrowserHandler = (ev) => appOpenInBrowserHandlerRef.current?.(ev);
+    return () => { activeAppOpenInBrowserHandler = null; };
   }, []);
 
   // r16-2 / r303: 任意组件经此事件打开/切换/关闭右侧面板，兼容 detail.id 与 detail.panel，支持 forceOpen / toggle / close。
@@ -18451,6 +18536,7 @@ export default function App() {
   );
 
   return (
+    <ChatWorkspaceContext.Provider value={appChatWorkspaceValue}>
     <TopbarSessionSlotContext.Provider value={singleHeaderSlotEl}>
     <div data-cgui-app-root className="flex flex-row overflow-hidden relative isolate" style={{ width: 'var(--app-w, 100vw)', height: 'var(--app-h, 100dvh)' }}>
       {/* r11-③ 皮肤背景层(-z-20 最底);既有全局背景(-z-10)与 pane 背景在其上共存。 */}
@@ -18473,6 +18559,7 @@ export default function App() {
       />
       {LocalWidgets()}
       <GuideTour open={tourOpen} onClose={closeTour} hasProject={!!selectedProject} modal={tourModal} />
+      <ChatLinkPopoverHost />
       <ShortcutsPanel open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
       {/* 修正批#7:Provider 管理独立弹窗(桌面;手机走合并入口页内的导航流全屏页) */}
       <ProviderManagerModal open={providerMgrOpen} editId={providerMgrEditId} onClose={() => { setProviderMgrOpen(false); setProviderMgrEditId(null); }} />
@@ -18569,5 +18656,6 @@ export default function App() {
       )}
     </div>
     </TopbarSessionSlotContext.Provider>
+    </ChatWorkspaceContext.Provider>
   );
 }

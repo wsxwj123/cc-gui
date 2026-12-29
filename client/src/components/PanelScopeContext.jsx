@@ -99,6 +99,12 @@ const DEFAULT_SCOPE_VALUE = Object.freeze({
 
 const PanelScopeContext = createContext(DEFAULT_SCOPE_VALUE);
 
+// r339: 只读模块快照，供聊天正文链接点击侧无视右侧面板折叠/切换状态精准判定锁定冲突。
+let latestLockedPanelScope = null;
+export function getLockedPanelScope() {
+  return latestLockedPanelScope;
+}
+
 /**
  * r275 右侧面板作用域上下文：
  * - 纯内存态锁定 { projectHash, projectPath }（绝不持久化，刷新自动恢复跟随）；
@@ -118,6 +124,15 @@ export function PanelScopeProvider({ rightPanel, children }) {
   // 纯内存态锁定：仅存 { projectHash, projectPath }
   const [lockedScope, setLockedScope] = useState(null);
   const [branchState, setBranchState] = useState({ pathKey: '', branch: null });
+
+  // 同步只读模块快照（卸载清空）
+  latestLockedPanelScope = lockedScope;
+  useEffect(() => {
+    latestLockedPanelScope = lockedScope;
+  }, [lockedScope]);
+  useEffect(() => () => {
+    latestLockedPanelScope = null;
+  }, []);
 
   // 关闭右侧面板时清空锁定
   useEffect(() => {
