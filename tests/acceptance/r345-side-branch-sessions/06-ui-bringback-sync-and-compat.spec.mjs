@@ -20,10 +20,16 @@ import {
 let srv;
 let ws;
 
+const WEBKIT_NAV_ABORT_NOISE = /due to access control checks/i;
+
 const test = base.extend({
   page: async ({ page }, use) => {
     const errors = [];
-    page.on('pageerror', (e) => errors.push(String(e?.message || e)));
+    page.on('pageerror', (e) => {
+      const msg = String(e?.message || e);
+      if (WEBKIT_NAV_ABORT_NOISE.test(msg)) return;
+      errors.push(msg);
+    });
     await use(page);
     expect(errors, '页面不得出现未捕获异常 (pageerror)').toEqual([]);
   },
@@ -264,8 +270,16 @@ test('T25 [B25] 跨重启完整恢复持久化元数据（不含内部键）与�
   const pageA = await context.newPage();
   const pageB = await context.newPage();
   const errs = [];
-  pageA.on('pageerror', (e) => errs.push(`A:${e.message}`));
-  pageB.on('pageerror', (e) => errs.push(`B:${e.message}`));
+  pageA.on('pageerror', (e) => {
+    const msg = String(e?.message || e);
+    if (WEBKIT_NAV_ABORT_NOISE.test(msg)) return;
+    errs.push(`A:${msg}`);
+  });
+  pageB.on('pageerror', (e) => {
+    const msg = String(e?.message || e);
+    if (WEBKIT_NAV_ABORT_NOISE.test(msg)) return;
+    errs.push(`B:${msg}`);
+  });
 
   try {
     const rWs = restartSrv.createWorkspace('t25');

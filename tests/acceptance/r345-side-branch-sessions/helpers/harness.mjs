@@ -523,6 +523,9 @@ export async function startIsolatedServer({
         uuids.push({ uId, aId });
         parentUuid = aId;
       });
+      if (typeof title === 'string' && title.trim()) {
+        lines.push({ type: 'custom-title', customTitle: title, sessionId: sid });
+      }
       const file = path.join(proj.pDir, `${sid}.jsonl`);
       fs.writeFileSync(file, `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`);
       if (archived) {
@@ -551,7 +554,7 @@ export async function startIsolatedServer({
       // 追加对应 tool_use / tool_result 到父会话末尾，使历史子智能体完整可见
       const file = path.join(proj.pDir, `${parentSid}.jsonl`);
       const existing = fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
-      let lastUuid = existing.at(-1)?.uuid || null;
+      let lastUuid = [...existing].reverse().find((l) => typeof l?.uuid === 'string' && l.uuid)?.uuid || null;
       const bMain = { sessionId: parentSid, cwd: proj.cwd, version: '2.1.358', userType: 'external', isSidechain: false, gitBranch: '' };
       const uAsk = newUuid();
       const aTool = newUuid();
