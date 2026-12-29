@@ -49,6 +49,7 @@ import {
   verifyManagedBrowserMcpToken,
 } from '../services/managed-browser-controller.js';
 import { issueCanvasTicket } from '../services/managed-browser-canvas-ws.js';
+import { isActivePreviewProxyOrigin } from '../services/web-preview-proxy.js';
 
 const DEFAULT_BODY_LIMIT = 8 * 1024;           // 8 KiB
 const ANNOTATIONS_POST_LIMIT = 12 * 1024;      // 12 KiB
@@ -110,6 +111,15 @@ export function managedBrowserPreGate(req, res, next) {
   if (!matchesApiPrefix(req, '/api/managed-browser')) return next();
 
   res.setHeader('Cache-Control', 'no-store');
+
+  // 0) 严禁活跃本地预览隔离代理源访问任意受管浏览器接口（阻断 proxied-same-origin 豁免）
+  if (req.headers?.origin && isActivePreviewProxyOrigin(req.headers.origin)) {
+    return res.status(403).json({
+      ok: false,
+      code: 'MB_LOCAL_ONLY',
+      error: '受管工作浏览器接口拒绝来自本地预览隔离代理源的访问',
+    });
+  }
 
   // 1) Sec-Fetch-Site 跨站防护（存在时仅允许 same-origin 或 none）
   const rawSfs = req.headers?.['sec-fetch-site'];
@@ -598,6 +608,7 @@ managedBrowserInternalMcpRouter.post('/internal/managed-browser-mcp/:tool', (req
   const profileId = assertProfileId(body.profileId);
 
   if (tool === 'mb_status') {
+    assertProfileNotInTransition(profileId);
     const running = isProfileRunning(profileId);
     const inst = running ? getActiveInstanceForProfile(profileId) : null;
     return res.json({

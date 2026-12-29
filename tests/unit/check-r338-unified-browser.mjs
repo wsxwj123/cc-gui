@@ -31,6 +31,7 @@ import {
   issueCanvasTicket,
   clearAllCanvasTickets,
 } from '../../server/services/managed-browser-canvas-ws.js';
+import { collectDynamicProtectedPorts } from '../../server/services/managed-browser-controller.js';
 import {
   PANEL_MAP_ORDER,
   TOOL_PANEL_IDS,
@@ -120,13 +121,14 @@ await check('2. 含空格路径与兄弟目录前缀零误杀（POSIX args + Lin
     '带 --type= 的子进程不得视作主浏览器进程',
   );
 
-  // Windows 双引号命令行词法解析
+  // Windows 双引号命令行词法解析（含大小写不敏感匹配）
   const winCmd = `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" "--user-data-dir=C:\\Users\\Alice Smith\\profile" --headless=new`;
   const tokens = parseQuotedCommandLine(winCmd);
   assert.equal(tokens.length, 3);
-  assert.equal(matchesProfileDirInArgv(tokens, 'C:\\Users\\Alice Smith\\profile', { caseInsensitive: true }), true);
-  assert.equal(matchesProfileDirInArgv(tokens, 'C:\\Users\\Alice Smith\\profile-other', { caseInsensitive: true }), false);
-  assert.equal(matchesProfileDirInArgv(['chrome', '--type=gpu-process', '--user-data-dir=C:\\p'], 'C:\\p', { caseInsensitive: true }), false);
+  assert.equal(matchesProfileDirInArgv(tokens, 'C:\\Users\\Alice Smith\\profile', { platform: 'win32' }), true);
+  assert.equal(matchesProfileDirInArgv(tokens, 'c:\\users\\alice smith\\PROFILE', { platform: 'win32' }), true);
+  assert.equal(matchesProfileDirInArgv(tokens, 'C:\\Users\\Alice Smith\\profile-other', { platform: 'win32' }), false);
+  assert.equal(matchesProfileDirInArgv(['chrome', '--type=gpu-process', '--user-data-dir=C:\\p'], 'C:\\p', { platform: 'win32' }), false);
 });
 
 await check('3. Linux /proc/<pid>/stat（含空格与右括号进程名）与 /proc/net/tcp + tcp6 解析', () => {
@@ -314,14 +316,25 @@ await check('7. 统一面板 17→16 合并、normalizePanelId、pinned/widths �
   assert.equal(JSON.parse(st3.getItem(STORAGE_KEY_PANEL_WIDTHS)).preview, undefined);
   assert.equal(sanitizePanelWidths({ preview: 420, browser: 640 }).browser, 640);
 
-  // 前端 URL 路由与安全拦截
+  // 前端 URL 路由与安全拦截（含裸写带端口域名与非法协议隔离）
   assert.equal(isValidOpenBrowserMode('auto'), true);
   assert.equal(isValidOpenBrowserMode('bogus'), false);
   assert.equal(normalizeUnifiedBrowserInput('localhost:5173/a'), 'http://localhost:5173/a');
+  assert.equal(normalizeUnifiedBrowserInput('app.localhost:3000/home'), 'http://app.localhost:3000/home');
+  assert.equal(normalizeUnifiedBrowserInput('example.com:8080/api'), 'http://example.com:8080/api');
+  assert.equal(normalizeUnifiedBrowserInput('localhost.:3000/test'), 'http://localhost.:3000/test');
   assert.equal(normalizeUnifiedBrowserInput('example.com'), 'https://example.com');
   assert.equal(normalizeUnifiedBrowserInput('javascript:alert(1)'), 'javascript:alert(1)');
+  assert.equal(normalizeUnifiedBrowserInput('file:///etc/passwd'), 'file:///etc/passwd');
+  assert.equal(normalizeUnifiedBrowserInput('data:text/html,hi'), 'data:text/html,hi');
+  assert.equal(normalizeUnifiedBrowserInput('chrome://settings'), 'chrome://settings');
+  assert.equal(normalizeUnifiedBrowserInput('ftp://example.com/a'), 'ftp://example.com/a');
 
   assert.equal(classifyBrowserUrl('http://127.0.0.1:5173/').engine, 'local-direct');
+  assert.equal(classifyBrowserUrl(normalizeUnifiedBrowserInput('app.localhost:3000')).engine, 'managed-canvas');
+  assert.equal(classifyBrowserUrl(normalizeUnifiedBrowserInput('example.com:8080')).engine, 'managed-canvas');
+  assert.equal(classifyBrowserUrl(normalizeUnifiedBrowserInput('localhost.:3000')).engine, 'managed-canvas');
+  assert.equal(classifyBrowserUrl(normalizeUnifiedBrowserInput('localhost.:22')).code, 'MB_TARGET_FORBIDDEN');
   assert.equal(classifyBrowserUrl('http://app.localhost:5173/').engine, 'managed-canvas');
   assert.equal(classifyBrowserUrl('https://example.com/').engine, 'managed-canvas');
   assert.equal(classifyBrowserUrl('http://127.0.0.1:5173/', { mode: 'window' }).engine, 'managed-window');
@@ -341,6 +354,56 @@ await check('7. 统一面板 17→16 合并、normalizePanelId、pinned/widths �
   assert.equal(hasAnyPendingBrowserAnnotations(), true);
   setManagedCanvasPendingAnnotationsCount(0);
   assert.equal(hasAnyPendingBrowserAnnotations(), false);
+});
+
+await check('8. R1 裁判与安全审计全量修复守卫（HTTP/WS 门禁、双向端口、mb_status、容器文本过滤、32KiB/413/围栏、existing 挂起槽、PS UTF-8）', () => {
+  const root = process.cwd();
+  const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
+
+  // 安全重要-1 & 安全建议-2：HTTP 层前置拦截活跃预览代理源 Origin、web-preview 补 Sec-Fetch-Site、WS 拒 // 前缀 + cf-visitor/cf-ipcountry + 4408 terminate
+  const indexSrc = read('server/index.js');
+  assert.ok(indexSrc.includes('if (origin && isActivePreviewProxyOrigin(origin))'), 'server/index.js CORS 门禁须前置拦截活跃预览代理源 Origin');
+  assert.ok(indexSrc.includes("rawUrl.startsWith('//')"), 'server/index.js WS Upgrade 须拒收 // 前缀');
+
+  const mbRouteSrc = read('server/routes/managed-browser.js');
+  assert.ok(mbRouteSrc.includes('isActivePreviewProxyOrigin(req.headers.origin)'), 'managedBrowserPreGate 须前置拦截活跃预览代理源 Origin');
+  assert.ok(/if \(tool === 'mb_status'\) \{\s*assertProfileNotInTransition\(profileId\);/.test(mbRouteSrc), '内部 MCP mb_status 须首行调用 assertProfileNotInTransition');
+
+  const wpRouteSrc = read('server/routes/web-preview.js');
+  assert.ok(wpRouteSrc.includes('isActivePreviewProxyOrigin(req.headers.origin)'), 'requireLocalAndParentOrigin 须前置拦截活跃预览代理源 Origin');
+  assert.ok(wpRouteSrc.includes("req.headers?.['sec-fetch-site']") && wpRouteSrc.includes("sfs !== 'same-origin' && sfs !== 'none'"), 'web-preview 路由须校验 Sec-Fetch-Site 白名单');
+
+  const wsSrc = read('server/services/managed-browser-canvas-ws.js');
+  assert.ok(wsSrc.includes("headers['cf-visitor']") && wsSrc.includes("headers['cf-ipcountry']"), 'WS Upgrade 边缘代理头须含 cf-visitor 与 cf-ipcountry');
+  assert.ok(wsSrc.includes('deadWs.terminate()'), '4408 断链须带兜底 terminate()');
+
+  // 安全重要-3 & 4：inspectElementAt 跳过表单/脚本子树 + 双向动态隔离端口合并 previewProxyPort
+  const ctrlSrc = read('server/services/managed-browser-controller.js');
+  assert.ok(ctrlSrc.includes('getPreviewProxyPort') && ctrlSrc.includes('collectDynamicProtectedPorts'), 'managed-browser-controller 须将活跃 previewProxyPort 纳入双向动态封堵');
+  assert.deepEqual(collectDynamicProtectedPorts(9333), [9333]);
+  assert.ok(
+    ctrlSrc.includes("new Set(['script', 'style', 'noscript', 'template', 'input', 'textarea', 'select', 'iframe'])")
+    && ctrlSrc.includes('collectSafeVisibleText'),
+    'inspectElementAt 容器文本收集须跳过表单控件与脚本/样式子树',
+  );
+
+  // 安全建议-1：Windows PowerShell 进程采集强制 UTF-8
+  const lockSrc = read('server/services/managed-browser-lock.js');
+  const utf8Matches = lockSrc.match(/\[Console\]::OutputEncoding = \[System\.Text\.Encoding\]::UTF8/g) || [];
+  assert.equal(utf8Matches.length, 3, 'managed-browser-lock.js 三处 PowerShell 采集脚本均须强制 UTF-8 输出编码');
+
+  // 裁判重要-2 & 3 + 安全重要-2：32 KiB 限制、4xx 不静默降级、动态围栏 + BiDi 清洗、existing 视图挂起槽
+  const wbSrc = read('client/src/components/WorkBrowserPanel.jsx');
+  assert.ok(wbSrc.includes('MAX_MANAGED_ANNOTATIONS_BYTES = 32 * 1024'), 'WorkBrowserPanel 须定义 32 KiB 评论单总上限');
+  assert.ok(wbSrc.includes('estimateManagedAnnotationsPayloadBytes'), 'submitCanvasPopoverPrimary 须校验 32 KiB 总字节上限');
+  assert.ok(wbSrc.includes('makeDynamicBacktickFence') && wbSrc.includes('BIDI_AND_CTRL_SINGLE_RE'), '降级格式化须带动态反引号围栏与 BiDi/控制符清洗');
+  assert.ok(wbSrc.includes('st >= 400 && st < 500'), 'formatManagedItems 遇到 400/413 等 4xx 错误须原样抛出绝不静默降级');
+  assert.ok(wbSrc.includes('pendingLocalUrlRef'), '非 browser 子视图下消费本地直连事件须通过 pendingLocalUrlRef 挂起待挂载后加载');
+
+  // 安全建议-3：ManagedCanvasStage 卸载清 trailing inspect 与 pendingInspectKind，建连依赖不含 stageSize/viewportPreset
+  const canvasSrc = read('client/src/components/ManagedCanvasStage.jsx');
+  assert.ok(canvasSrc.includes('clearTrailingInspectRef.current?.()') && canvasSrc.includes('pendingInspectKindRef.current.clear()'), 'ManagedCanvasStage 卸载/断连须清理 trailing inspect 与 pendingInspectKind');
+  assert.ok(canvasSrc.includes('}, [shouldConnect, statusState, profileId, sendWsJson]);'), '建连 useEffect 依赖须收敛以防 resize 作废在途票据');
 });
 
 console.log(`\ncheck-r338-unified-browser: ${pass} passed, ${fail} failed`);

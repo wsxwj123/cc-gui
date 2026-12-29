@@ -329,13 +329,25 @@ function handleScreencastFrame(inst, cdpSessionId, params) {
     return;
   }
 
-  // 慢消费端缓冲超过 2 MiB：4408 断开保护内存
+  // 慢消费端缓冲超过 2 MiB：4408 断开保护内存，并附 1000ms 兜底 terminate 与状态复位
   if (ws.bufferedAmount > CANVAS_BACKPRESSURE_CLOSE_BYTES) {
     void stopActiveScreencast(inst);
     const deadWs = activeCanvasWs;
     activeCanvasWs = null;
     activeCanvasProfileId = null;
+    paused = false;
+    pendingInspectReq = null;
+    pendingViewportReq = null;
+    clearInFlightAndDelayedAcks(inst, { flushAcks: true });
     try { deadWs?.close(4408, 'Canvas slow consumer backpressure limit exceeded'); } catch { /* ignore */ }
+    if (deadWs) {
+      const killTimer = setTimeout(() => {
+        try {
+          if (deadWs.readyState !== WebSocket.CLOSED) deadWs.terminate();
+        } catch { /* ignore */ }
+      }, 1000);
+      killTimer.unref?.();
+    }
     return;
   }
 
@@ -953,6 +965,8 @@ export function handleManagedBrowserCanvasUpgrade(req, socket, head, {
     || headers.forwarded !== undefined
     || headers['cf-connecting-ip'] !== undefined
     || headers['cf-ray'] !== undefined
+    || headers['cf-visitor'] !== undefined
+    || headers['cf-ipcountry'] !== undefined
   ) {
     rejectUpgrade(socket, 403, 'Forbidden');
     return;

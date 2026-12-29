@@ -129,6 +129,10 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
   const [hoverBoxCss, setHoverBoxCss] = useState(null);
   const hoverHitRef = useRef(null);
   hoverHitRef.current = hoverHit;
+  const viewportPresetRef = useRef(viewportPreset);
+  viewportPresetRef.current = viewportPreset;
+  const stageSizeRef = useRef(stageSize);
+  stageSizeRef.current = stageSize;
 
   const sendWsJson = useCallback((obj) => {
     const ws = wsRef.current;
@@ -421,6 +425,17 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
     return () => document.removeEventListener('visibilitychange', syncPauseState);
   }, [isVisible, displayMode, connected, sendWsJson]);
 
+  const computeTargetViewportRef = useRef(computeTargetViewport);
+  computeTargetViewportRef.current = computeTargetViewport;
+  const syncViewportToServerRef = useRef(syncViewportToServer);
+  syncViewportToServerRef.current = syncViewportToServer;
+  const mapLogicRectToStageCssRef = useRef(mapLogicRectToStageCss);
+  mapLogicRectToStageCssRef.current = mapLogicRectToStageCss;
+  const drainPendingFrameRef = useRef(drainPendingFrame);
+  drainPendingFrameRef.current = drainPendingFrame;
+  const clearTrailingInspectRef = useRef(clearTrailingInspect);
+  clearTrailingInspectRef.current = clearTrailingInspect;
+
   // 建立与维护 /ws/managed-browser 连接（仅当 statusState === 'running' 或 'switching' 时保活）
   const shouldConnect = statusState === 'running' || statusState === 'switching';
   useEffect(() => {
@@ -428,6 +443,8 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
     return () => {
       mountedRef.current = false;
       wsGenRef.current += 1;
+      clearTrailingInspectRef.current?.();
+      pendingInspectKindRef.current.clear();
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (viewportResizeTimerRef.current) clearTimeout(viewportResizeTimerRef.current);
       pendingFrameRef.current = null;
@@ -441,6 +458,8 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
   useEffect(() => {
     if (!shouldConnect) {
       wsGenRef.current += 1;
+      clearTrailingInspectRef.current?.();
+      pendingInspectKindRef.current.clear();
       if (reconnectTimerRef.current) {
         clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
@@ -493,7 +512,7 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
               sendWsJson({ type: 'frame_ack', seq: pendingFrameRef.current.seq });
             }
             pendingFrameRef.current = parsed;
-            drainPendingFrame();
+            drainPendingFrameRef.current?.();
             return;
           }
           let msg = null;
@@ -504,9 +523,13 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
             wsReadyRef.current = true;
             setConnected(true);
             const sr = stageRef.current?.getBoundingClientRect();
-            const vp = computeTargetViewport(viewportPreset, sr?.width || stageSize.width, sr?.height || stageSize.height);
+            const vp = computeTargetViewportRef.current(
+              viewportPresetRef.current,
+              sr?.width || stageSizeRef.current.width,
+              sr?.height || stageSizeRef.current.height,
+            );
             if (msg.mode === 'embedded' && isVisibleRef.current && !document.hidden) {
-              syncViewportToServer(vp);
+              syncViewportToServerRef.current?.(vp);
             } else if (!isVisibleRef.current || document.hidden) {
               sendWsJson({ type: 'pause' });
             }
@@ -527,7 +550,7 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
               }
               return;
             }
-            const css = mapLogicRectToStageCss(msg.hit.rect);
+            const css = mapLogicRectToStageCssRef.current?.(msg.hit.rect);
             if (css) {
               setHoverHit({ ...msg.hit, kind: msg.kind });
               setHoverBoxCss(css);
@@ -542,9 +565,13 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
             }
             if (msg.type === 'mode_switched' && msg.mode === 'embedded' && isVisibleRef.current && !document.hidden) {
               const sr = stageRef.current?.getBoundingClientRect();
-              const vp = computeTargetViewport(viewportPreset, sr?.width || stageSize.width, sr?.height || stageSize.height);
+              const vp = computeTargetViewportRef.current(
+                viewportPresetRef.current,
+                sr?.width || stageSizeRef.current.width,
+                sr?.height || stageSizeRef.current.height,
+              );
               setTimeout(() => {
-                if (mountedRef.current && wsReadyRef.current) syncViewportToServer(vp);
+                if (mountedRef.current && wsReadyRef.current) syncViewportToServerRef.current?.(vp);
               }, 80);
             }
             onWsEventRef.current?.(msg);
@@ -563,6 +590,7 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
             wsRef.current = null;
             wsReadyRef.current = false;
             pendingFrameRef.current = null;
+            pendingInspectKindRef.current.clear();
             setConnected(false);
           }
           if (!mountedRef.current || wsGenRef.current !== myGen) return;
@@ -593,7 +621,7 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
     return () => {
       cancelled = true;
     };
-  }, [shouldConnect, statusState, profileId, computeTargetViewport, drainPendingFrame, mapLogicRectToStageCss, sendWsJson, syncViewportToServer, viewportPreset, stageSize.width, stageSize.height]);
+  }, [shouldConnect, statusState, profileId, sendWsJson]);
 
   useImperativeHandle(ref, () => ({
     focusInput: () => imeInputRef.current?.focus({ preventScroll: true }),

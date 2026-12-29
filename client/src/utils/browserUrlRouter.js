@@ -157,11 +157,22 @@ export function normalizeUnifiedBrowserInput(rawInput) {
   const s = String(rawInput || '').trim();
   if (!s) return '';
   if (s === 'about:blank') return 'about:blank';
-  // 裸写 localhost:<port> / 127.0.0.1:<port> / [::1]:<port> 自动补 http://（优先于 scheme 正则，避免把 localhost:5173 误判成 scheme）
-  if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?:[/?#]|$)/i.test(s)) {
+  // 1) 已有显式 scheme:// 前缀（含 http://、https://、file://、chrome://、ftp:// 等）原样交由安全校验器判定
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s)) {
+    return s;
+  }
+  // 2) 显式危险或非白名单伪协议（javascript:、data:、file:、chrome: 等）原样交由安全校验器拦截
+  if (/^(?:javascript|data|vbscript|blob|about|mailto|tel|chrome|edge|view-source|file|ws|wss|ftp):/i.test(s)) {
+    return s;
+  }
+  // 3) 裸写本地回环（含 localhost. / *.localhost / 127.0.0.1 / [::1]）或含点域名+端口（如 app.localhost:3000、example.com:8080）补全 http://
+  if (/^(?:(?:[a-zA-Z0-9-]+\.)*localhost\.?|127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?:[/?#]|$)/i.test(s)) {
     return `http://${s}`;
   }
-  // 已有显式协议前缀原样交由安全校验器判定
+  if (/^(?:[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+\.?|\[[0-9a-fA-F:]+\]):\d{1,5}(?:[/?#]|$)/.test(s)) {
+    return `http://${s}`;
+  }
+  // 4) 其他未知 scheme: 形态原样交由安全校验器拦截，避免误把未知协议改写为 https://
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
     return s;
   }

@@ -461,6 +461,13 @@ app.use((req, res, next) => {
 // 被拒 → 403 JSON(/api 与非 /api 路径同形,见下方两个错误处理器),路由不执行。
 app.use(cors((req, cb) => cb(null, {
   origin: (origin, originCb) => {
+    if (origin && isActivePreviewProxyOrigin(origin)) {
+      console.warn(`[cors] blocked active-preview-proxy origin=${logValue(origin)} host=${logValue(requestHostname(req))} path=${logValue(req.originalUrl)}`);
+      const err = new Error(CROSS_ORIGIN_BLOCKED);
+      err.status = 403;
+      err.cguiOriginBlocked = true;
+      return originCb(err);
+    }
     const verdict = checkOriginSafe(origin, req);
     if (verdict.ok) return originCb(null, true);
     // 拒了要留痕:曾因 403 不记来源,把 7 月的旧拦截噪音误当成隧道故障排查半天。
@@ -1303,7 +1310,13 @@ server.on('upgrade', (req, socket, head) => {
   let parsedUrl;
   try {
     const rawUrl = req.url;
-    if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/') || rawUrl.includes('\\') || /[\x00-\x1f\x7f]/.test(rawUrl)) {
+    if (
+      typeof rawUrl !== 'string'
+      || !rawUrl.startsWith('/')
+      || rawUrl.startsWith('//')
+      || rawUrl.includes('\\')
+      || /[\x00-\x1f\x7f]/.test(rawUrl)
+    ) {
       writeUpgradeReject(socket, 400, 'Bad Request');
       return;
     }

@@ -365,6 +365,8 @@ export async function inspectProcessIdentity(pid, { platform = process.platform 
 
   if (platform === 'win32') {
     const ps = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+      '$OutputEncoding = [System.Text.Encoding]::UTF8',
       '$ErrorActionPreference = "Stop"',
       '$curSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
       `$proc = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}"`,
@@ -532,6 +534,8 @@ export async function scanManagedProfileProcesses(profileDir, {
 
   if (platform === 'win32') {
     const ps = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+      '$OutputEncoding = [System.Text.Encoding]::UTF8',
       '$ErrorActionPreference = "Stop"',
       '$curSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
       '$procs = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -match "--user-data-dir" -and $_.CommandLine -notmatch "--type=" })',
@@ -1109,6 +1113,8 @@ export async function verifyListeningPortOwnership(port, ownerPid, spawnStartMs 
 
   if (process.platform === 'win32') {
     const ps = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+      '$OutputEncoding = [System.Text.Encoding]::UTF8',
       '$ErrorActionPreference = "Stop"',
       `$conns = @(Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction Stop)`,
       'if ($conns.Count -eq 0) { "EMPTY"; exit 0 }',

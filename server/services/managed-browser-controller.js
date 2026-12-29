@@ -29,6 +29,7 @@ import {
   validateUrlSyntax,
 } from '../utils/managed-browser-guard.js';
 import { powershellExePath, taskkillExePath } from '../utils/win-cmd.js';
+import { getPreviewProxyPort } from './web-preview-proxy.js';
 import {
   FORCE_KILL_WAIT_MS,
   GRACEFUL_CLOSE_TIMEOUT_MS,
@@ -152,6 +153,24 @@ export function getActiveManagedBrowserDebugPorts() {
     ports.push(activeInstance.debugPort);
   }
   return ports;
+}
+
+/** 合并受管调试端口与当前活跃本地预览隔离代理端口，形成双向动态隔离端口清单。 */
+export function collectDynamicProtectedPorts(extraDebugPort = null) {
+  const ports = new Set();
+  if (Number.isInteger(extraDebugPort) && extraDebugPort >= 1 && extraDebugPort <= 65535) {
+    ports.add(extraDebugPort);
+  }
+  for (const p of getActiveManagedBrowserDebugPorts()) {
+    ports.add(p);
+  }
+  try {
+    const previewPort = getPreviewProxyPort();
+    if (Number.isInteger(previewPort) && previewPort >= 1 && previewPort <= 65535) {
+      ports.add(previewPort);
+    }
+  } catch { /* ignore */ }
+  return [...ports];
 }
 
 export function getProfileOpSnapshot() {
@@ -1480,7 +1499,7 @@ class ManagedBrowserInstance {
             }
             const verdict = await checkTargetUrl(resolvedNext, {
               appPort: appServerPort,
-              extraProtectedPorts: [this.debugPort],
+              extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
             });
             if (!verdict.ok) {
               if (isMainDoc) {
@@ -1516,7 +1535,7 @@ class ManagedBrowserInstance {
         if (!verdict) {
           verdict = await checkTargetUrl(reqUrl, {
             appPort: appServerPort,
-            extraProtectedPorts: [this.debugPort],
+            extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
             allowWs: true,
           });
           if (verdict.code !== 'MB_URL_FORBIDDEN') {
@@ -1537,7 +1556,7 @@ class ManagedBrowserInstance {
 
       const verdict = await checkTargetUrl(reqUrl, {
         appPort: appServerPort,
-        extraProtectedPorts: [this.debugPort],
+        extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
       });
       if (!verdict.ok) {
         if (isMainDoc) {
@@ -1605,7 +1624,7 @@ class ManagedBrowserInstance {
     const tab = this.resolveTab(tabId);
     const check = await checkTargetUrl(rawUrl, {
       appPort: appServerPort,
-      extraProtectedPorts: [this.debugPort],
+      extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
     });
     if (!check.ok) {
       throw new ManagedBrowserError(check.status, check.code, check.error);
@@ -1687,7 +1706,7 @@ class ManagedBrowserInstance {
   async openNewTab(rawUrl = 'about:blank') {
     const check = await checkTargetUrl(rawUrl || 'about:blank', {
       appPort: appServerPort,
-      extraProtectedPorts: [this.debugPort],
+      extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
     });
     if (!check.ok) {
       throw new ManagedBrowserError(check.status, check.code, check.error);
@@ -1795,7 +1814,7 @@ class ManagedBrowserInstance {
     }
     const check = await checkTargetUrl(entry.url || 'about:blank', {
       appPort: appServerPort,
-      extraProtectedPorts: [this.debugPort],
+      extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
     });
     if (!check.ok) {
       throw new ManagedBrowserError(check.status, check.code, check.error);
@@ -2663,8 +2682,39 @@ class ManagedBrowserInstance {
       const getShadowHost = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'host')?.get;
       const getChildren = Object.getOwnPropertyDescriptor(Element.prototype, 'children')?.get;
       const getFragChildren = Object.getOwnPropertyDescriptor(DocumentFragment.prototype, 'children')?.get;
-      const getTextContent = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent')?.get;
+      const getChildNodes = Object.getOwnPropertyDescriptor(Node.prototype, 'childNodes')?.get;
+      const getNodeValue = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeValue')?.get;
       const getDocTitle = Object.getOwnPropertyDescriptor(Document.prototype, 'title')?.get;
+      const SKIP_TEXT_TAGS = new Set(['script', 'style', 'noscript', 'template', 'input', 'textarea', 'select', 'iframe']);
+      const collectSafeVisibleText = (root, maxChars) => {
+        const parts = [];
+        let charCount = 0;
+        let steps = 0;
+        const stack = [root];
+        while (stack.length > 0 && charCount < maxChars && steps < MAX_WALK) {
+          const cur = stack.pop();
+          if (!cur) continue;
+          steps += 1;
+          const nt = nodeTypeOf(cur);
+          if (nt === 3) {
+            const raw = String((getNodeValue ? callFn.call(getNodeValue, cur) : cur.nodeValue) || '');
+            const clean = raw.replace(/\\s+/g, ' ').trim();
+            if (clean) {
+              parts.push(clean);
+              charCount += clean.length + 1;
+            }
+            continue;
+          }
+          if (nt !== 1) continue;
+          const curTag = tagOf(cur);
+          if (SKIP_TEXT_TAGS.has(curTag)) continue;
+          const nodes = getChildNodes ? callFn.call(getChildNodes, cur) : cur.childNodes;
+          if (nodes) {
+            for (let i = nodes.length - 1; i >= 0; i -= 1) stack.push(nodes[i]);
+          }
+        }
+        return parts.join(' ').replace(/\\s+/g, ' ').trim().slice(0, maxChars);
+      };
       const cssEscape = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
         ? CSS.escape
         : (s) => String(s || '').replace(/[^A-Za-z0-9_-]/g, '\\\\$&');
@@ -2763,11 +2813,10 @@ class ManagedBrowserInstance {
       }
       const selector = buildSel(target);
       let snippet = '';
-      if (tag === 'iframe' || tag === 'input' || tag === 'textarea' || tag === 'select') {
+      if (SKIP_TEXT_TAGS.has(tag)) {
         snippet = '';
       } else {
-        const rawText = String((getTextContent ? callFn.call(getTextContent, target) : target.textContent) || '');
-        snippet = rawText.replace(/\\s+/g, ' ').trim().slice(0, 300);
+        snippet = collectSafeVisibleText(target, 300);
       }
       return {
         tagName: tag,
@@ -3295,7 +3344,7 @@ async function spawnAndAttachBrowser({
     try { fs.chmodSync(profileDir, 0o700); } catch { /* ignore */ }
   }
 
-  const protectedPorts = buildProtectedPortSet({ appPort: appServerPort, extraPorts: getActiveManagedBrowserDebugPorts() });
+  const protectedPorts = buildProtectedPortSet({ appPort: appServerPort, extraPorts: collectDynamicProtectedPorts() });
   let lastErr = null;
 
   for (let attempt = 1; attempt <= LAUNCH_MAX_RETRIES; attempt += 1) {
@@ -3397,7 +3446,7 @@ async function auditAndCleanTabs(inst) {
     const url = tab.url || 'about:blank';
     const check = await checkTargetUrl(url, {
       appPort: appServerPort,
-      extraProtectedPorts: [inst.debugPort],
+      extraProtectedPorts: collectDynamicProtectedPorts(inst.debugPort),
       allowAboutBlank: true,
     });
     if (!check.ok) {
@@ -3433,7 +3482,7 @@ async function snapshotValidTabsForMigration(inst) {
     const url = tab.url || 'about:blank';
     const check = await checkTargetUrl(url, {
       appPort: appServerPort,
-      extraProtectedPorts: [inst.debugPort],
+      extraProtectedPorts: collectDynamicProtectedPorts(inst.debugPort),
       allowAboutBlank: true,
     });
     if (check.ok) {
@@ -3504,7 +3553,7 @@ async function prepareOrTakeOverAndLaunch({ profileId, desiredMode, kernel, dete
     if (lockState.processes.length === 1 && lockState.devToolsPort) {
       const proc = lockState.processes[0];
       const dtPort = lockState.devToolsPort;
-      const protectedPorts = buildProtectedPortSet({ appPort: appServerPort });
+      const protectedPorts = buildProtectedPortSet({ appPort: appServerPort, extraPorts: collectDynamicProtectedPorts() });
       if (dtPort.port !== 9222 && !protectedPorts.has(dtPort.port)) {
         const portOwn = await verifyListeningPortOwnership(dtPort.port, proc.pid, 0);
         if (portOwn?.ok) {
@@ -3621,7 +3670,7 @@ export async function launchManagedBrowser(body = {}) {
   if (body.url !== undefined && body.url !== null && body.url !== '') {
     const check = await checkTargetUrl(body.url, {
       appPort: appServerPort,
-      extraProtectedPorts: getActiveManagedBrowserDebugPorts(),
+      extraProtectedPorts: collectDynamicProtectedPorts(),
     });
     if (!check.ok) {
       throw new ManagedBrowserError(check.status, check.code, check.error);
