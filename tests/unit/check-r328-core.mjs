@@ -24,11 +24,14 @@ import {
 import {
   UPSTREAM_ERROR_CATEGORIES,
   parseRetryAfterMs,
+  classifyUpstreamError,
   diagnoseUpstreamError,
   isMeaningfulStructuredError,
   reasonFromBodyText,
+  sendOkBodyError,
   SLOW_ERROR_MS,
 } from '../../server/utils/upstream-errors.js';
+import { requestTraceStore } from '../../server/utils/request-trace.js';
 import {
   setOpenAIUpstream, startOpenAIProxy, stopOpenAIProxy, streamOpenAIToAnthropic, streamOllamaToAnthropic,
 } from '../../server/services/openai-proxy.js';
@@ -562,6 +565,33 @@ ok('r350 HTTP 500 归 gateway_transient、10000 vs 10001ms 边界、15s 额度 5
   assert.equal(dCreditSvc200.failoverable, false);
   assert.equal(dCreditSvc200.noRetry, true);
 
+  // R2: classifyUpstreamError 与 diagnoseUpstreamError / sendOkBodyError 在 400/500 额度桶上完全一致
+  assert.deepEqual(
+    classifyUpstreamError({ status: 500, message: 'Internal error while querying credit balance service', startedAt: now - 200, now }),
+    { status: 500, noRetry: false },
+  );
+  assert.deepEqual(
+    classifyUpstreamError({ status: 500, message: 'insufficient_balance', startedAt: now - 200, now }),
+    { status: 429, noRetry: true },
+  );
+  for (const qm of ['credit_balance_too_low', 'quota exhausted', 'credits depleted']) {
+    assert.deepEqual(classifyUpstreamError({ status: 500, message: qm, startedAt: now - 200, now }), { status: 429, noRetry: true }, qm);
+  }
+  const fakeOkRes = {
+    statusCode: 0, headers: {}, headersSent: false, body: '',
+    writeHead(s, h) { this.statusCode = s; this.headers = h || {}; this.headersSent = true; },
+    end(c) { if (c) this.body += String(c); },
+  };
+  sendOkBodyError(fakeOkRes, { error: { code: 500, message: 'Internal error while querying credit balance service' } }, { secrets: [], startedAt: Date.now() });
+  assert.equal(fakeOkRes.statusCode, 500);
+  assert.equal(fakeOkRes.headers['x-cgui-error-category'], 'gateway_transient');
+  assert.equal(fakeOkRes.headers['x-should-retry'], undefined);
+
+  assert.equal(isMeaningfulStructuredError({ format: 'openai', message: '{"status":500}', codes: [] }, { error: { status: 500 } }), true);
+  assert.equal(isMeaningfulStructuredError({ format: 'openai', message: '{"status":500}', codes: [] }), true);
+  assert.equal(isMeaningfulStructuredError({ format: 'openai', message: '{"code":1}', codes: [] }, { error: { code: 1 } }), false);
+  assert.equal(isMeaningfulStructuredError({ format: 'openai', message: '{"code":500}', codes: [] }, { error: { code: 500 } }), true);
+
   for (const bad of ['{}', '{"foo":"bar"}', '{"error":""}', '{"error":"   "}', '{"error":null}', '{"error":{}}', '{"error":{"message":"   "}}', '{"detail":""}', '{"detail":"   "}']) {
     const r = reasonFromBodyText(bad, []);
     assert.equal(r.format, 'text', `退化 JSON 应降回 text: ${bad}`);
@@ -628,6 +658,29 @@ await runAsync('r350 gemini-proxy preStreamError 200+code:500 与无码 200+erro
     r = await post();
     assert.equal(r.status, 500);
     assert.equal(r.headers.get('x-cgui-error-category'), 'gateway_transient');
+
+    // R2: 流中途 parsed.error（started === true）与 preStreamError 统一口径
+    up.set((_q, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n\n');
+      res.end('data: {"error":{"message":"no code mid"}}\n\n');
+    });
+    r = await post();
+    await r.text();
+    let lastTrace = requestTraceStore.query({ limit: 1 }).traces[0];
+    assert.equal(lastTrace.httpStatus, 502);
+    assert.equal(lastTrace.errorCategory, 'unknown');
+
+    up.set((_q, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: {"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}\n\n');
+      res.end('data: {"error":{"code":500,"message":"mid boom"}}\n\n');
+    });
+    r = await post();
+    await r.text();
+    lastTrace = requestTraceStore.query({ limit: 1 }).traces[0];
+    assert.equal(lastTrace.httpStatus, 500);
+    assert.equal(lastTrace.errorCategory, 'gateway_transient');
   } finally {
     await stopGeminiProxy();
     await up.close();

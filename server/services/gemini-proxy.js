@@ -1164,8 +1164,8 @@ async function respondGeminiStream({
       const pe = extractGeminiUpstreamError(parsed, null);
       const errMsg = pe.message || '上游流式返回错误';
       const diag = diagnoseUpstreamError({
-        status: pe.effectiveStatus || 502,
-        codeStatus: pe.hasStructuredError ? pe.effectiveStatus : null,
+        status: 200,
+        codeStatus: pe.embeddedCode === null ? null : pe.effectiveStatus,
         message: errMsg,
         codes: pe.codes,
         contentType: 'application/json',

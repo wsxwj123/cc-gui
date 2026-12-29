@@ -1308,7 +1308,9 @@ export function isMeaningfulStructuredError(reason, obj = null) {
   if (format === 'anthropic' || format === 'openai') {
     if (isPlainObject(obj) && isPlainObject(obj.error)) {
       const e = obj.error;
-      const hasCode = nonEmptyString(e.code) || (typeof e.code === 'number' && Number.isFinite(e.code));
+      const hasCode = nonEmptyString(e.code)
+        || httpCodeOf(e.code) !== null
+        || (format === 'openai' && httpCodeOf(e.status) !== null);
       return nonEmptyString(e.message) || nonEmptyString(e.type) || hasCode;
     }
     const msg = typeof reason.message === 'string' ? reason.message.trim() : '';
@@ -1337,7 +1339,7 @@ const QUOTA_CODES = new Set([
   'insufficient_funds', 'arrearage',
 ]);
 const QUOTA_TEXT_RE = /余额不足|余额已耗尽|欠费|额度不足|额度已用尽|\binsufficient(?:\s+account)?[\s_]+balance\b|\bcredit\s+balance\b|\binsufficient[\s_]+funds\b/i;
-const QUOTA_400_TEXT_RE = /\b(?:insufficient[\s_]+(?:account[\s_]+)?balance|insufficient[\s_]+(?:quota|funds)|credit[\s_]+balance\s+is\s+too\s+low)\b|账户余额不足|账户欠费|余额已耗尽|额度已用尽/i;
+const QUOTA_400_TEXT_RE = /\b(?:insufficient[\s_]+(?:account[\s_]+)?balance|insufficient[\s_]+(?:quota|funds)|credit[\s_]+balance[\s_]+(?:is[\s_]+)?too[\s_]+low|quota[\s_]+(?:exhausted|exceeded)|credits?[\s_]+(?:exhausted|depleted))\b|账户余额不足|账户欠费|已欠费|余额已耗尽|额度已用尽/i;
 
 export const UPSTREAM_ERROR_CATEGORIES = Object.freeze([
   'headers_timeout',
@@ -1565,9 +1567,10 @@ export function diagnoseUpstreamError({
 // 返回 { status, noRetry }:noRetry 为 true 时代理回 x-should-retry:false。
 export function classifyUpstreamError({ status, message = '', codes = [], notReply = false, startedAt, now = Date.now() }) {
   if (status === 401 || status === 403) return { status, noRetry: true };
+  const quotaRe = (status === 400 || status === 500) ? QUOTA_400_TEXT_RE : QUOTA_TEXT_RE;
   const quota = status === 402
     || codes.some((c) => QUOTA_CODES.has(String(c).toLowerCase()))
-    || QUOTA_TEXT_RE.test(String(message ?? ''));
+    || quotaRe.test(String(message ?? ''));
   if (quota) return { status: 429, noRetry: true };
   if (notReply) return { status: 502, noRetry: true };
   // 其余 429、其余 4xx、408/409/5xx/529:原状态,不加;等了 10 秒以上才回的改为加(网关超时类重试只会把等待乘上次数)
