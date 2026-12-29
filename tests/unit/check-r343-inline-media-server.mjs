@@ -433,6 +433,81 @@ await test('resolveInlineMediaRequest 惰性短路与慢盘 savePath 跳过/504 
     assert.ok(!fnBody.includes('isCuaRuntimePath('), 'resolveInlineMediaRequest 热路径不得调用同步 isCuaRuntimePath');
     assert.ok(!fnBody.includes('isManagedBrowserProtectedPath('), 'resolveInlineMediaRequest 热路径不得调用同步 isManagedBrowserProtectedPath');
     assert.ok(!/\b(?:statSync|lstatSync|realpathSync|readlinkSync)\b/.test(fnBody), 'resolveInlineMediaRequest 不得包含同步 FS syscall');
+
+    // 目录嵌套深度 >= 65 层时 checkProtectedRuntimeDevInoAsync 必须 Fail-Closed 返 403 MEDIA_FORBIDDEN，且传 { bigint: true }
+    const deepSegs = Array.from({ length: 66 }, (_, i) => `d${i}`);
+    const deepRoot = path.join(tmpDir, 'deep-ws');
+    const deepFile = path.join(deepRoot, ...deepSegs, 'pic.png');
+    const runtimeDir = path.join(tmpDir, '.claude-gui', 'cu-runtime');
+    let sawBigintOpt = false;
+    const rDeep = await resolveInlineMediaRequest(deepFile, {
+      hasWithin: true,
+      rawWithin: deepRoot,
+      home: tmpDir,
+      uploadDir: '',
+      checkRegisteredWorkspaceRootFn: async () => ({ ok: true, real: deepRoot, lexical: deepRoot, workspaceReal: deepRoot }),
+      ensureHomeRealFn: async () => ({ real: tmpDir, timedOut: false }),
+      lstatFn: async (p) => {
+        if (p === deepFile) {
+          return { isSymbolicLink: () => false, isDirectory: () => false, isFile: () => true };
+        }
+        return { isSymbolicLink: () => false, isDirectory: () => true, isFile: () => false };
+      },
+      statFn: async (p, opts) => {
+        if (opts && opts.bigint === true) sawBigintOpt = true;
+        if (p === runtimeDir) {
+          return { dev: 77n, ino: 9007199254740995n, isDirectory: () => true };
+        }
+        return { dev: 1n, ino: 100n, isDirectory: () => true };
+      },
+    });
+    assert.equal(sawBigintOpt, true, 'checkProtectedRuntimeDevInoAsync 必须以 { bigint: true } 调用 statFn');
+    assert.equal(rDeep.ok, false, '深度 >= 65 层必须 Fail-Closed 拒绝');
+    assert.equal(rDeep.status, 403);
+    assert.equal(rDeep.code, 'MEDIA_FORBIDDEN');
+
+    // !isLocal 下：C:\ws\CON.png、C:\ws\a.png:hidden 与相对路径 .ssh/a.png 必须零调用 isRemoteSensitiveFn 且按契约返 403/400
+    let remoteSensitiveCalls = 0;
+    const countingRemoteSensitive = async () => {
+      remoteSensitiveCalls += 1;
+      return true;
+    };
+    const rRemoteCon = await resolveInlineMediaRequest('C:\\ws\\CON.png', {
+      isLocal: false,
+      platform: 'win32',
+      home: 'C:\\Users\\alice',
+      uploadDir: '',
+      ensureHomeRealFn: async () => ({ real: 'C:\\Users\\alice', timedOut: false }),
+      isRemoteSensitiveFn: countingRemoteSensitive,
+    });
+    assert.equal(rRemoteCon.ok, false);
+    assert.equal(rRemoteCon.status, 403);
+    assert.equal(rRemoteCon.code, 'MEDIA_FORBIDDEN');
+
+    const rRemoteAds = await resolveInlineMediaRequest('C:\\ws\\a.png:hidden', {
+      isLocal: false,
+      platform: 'win32',
+      home: 'C:\\Users\\alice',
+      uploadDir: '',
+      ensureHomeRealFn: async () => ({ real: 'C:\\Users\\alice', timedOut: false }),
+      isRemoteSensitiveFn: countingRemoteSensitive,
+    });
+    assert.equal(rRemoteAds.ok, false);
+    assert.equal(rRemoteAds.status, 403);
+    assert.equal(rRemoteAds.code, 'MEDIA_FORBIDDEN');
+
+    const rRemoteRelSsh = await resolveInlineMediaRequest('.ssh/a.png', {
+      isLocal: false,
+      platform: 'darwin',
+      home: '/Users/alice',
+      uploadDir: '',
+      ensureHomeRealFn: async () => ({ real: '/Users/alice', timedOut: false }),
+      isRemoteSensitiveFn: countingRemoteSensitive,
+    });
+    assert.equal(rRemoteRelSsh.ok, false);
+    assert.equal(rRemoteRelSsh.status, 400);
+    assert.equal(rRemoteRelSsh.code, 'MEDIA_INVALID_PATH');
+    assert.equal(remoteSensitiveCalls, 0, '非法保留名/ADS/相对路径不得提前触发 isRemoteSensitiveFn 触盘');
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }

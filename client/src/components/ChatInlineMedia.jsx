@@ -596,34 +596,41 @@ function MarkdownChatInlineMediaInner({ src, alt, title, basePath, isStreaming, 
     : `${instanceKeyRef.current}:${target.kind}`;
 
   const isLocal = target.kind === 'local';
-  const cachedProbe = isLocal ? peekProbeInlineMediaCache(target.streamUrl) : null;
+  const currentStreamUrl = isLocal ? target.streamUrl : '';
+  const cachedProbe = isLocal ? peekProbeInlineMediaCache(currentStreamUrl) : null;
   const { sentinelRef, revealed } = useTurnViewportReveal(isStreaming, isLocal && !cachedProbe);
-  const [probeState, setProbeState] = useState(() => (
-    cachedProbe ? (cachedProbe.ok ? 'ok' : 'failed') : 'idle'
-  ));
+  const [probeState, setProbeState] = useState(() => ({
+    url: currentStreamUrl,
+    status: cachedProbe ? (cachedProbe.ok ? 'ok' : 'failed') : 'idle',
+  }));
+  const effectiveProbeStatus = !isLocal
+    ? 'idle'
+    : (cachedProbe
+      ? (cachedProbe.ok ? 'ok' : 'failed')
+      : (probeState.url === currentStreamUrl ? probeState.status : 'idle'));
 
   useEffect(() => {
     if (!isLocal) return undefined;
-    const hit = peekProbeInlineMediaCache(target.streamUrl);
+    const hit = peekProbeInlineMediaCache(currentStreamUrl);
     if (hit) {
-      setProbeState(hit.ok ? 'ok' : 'failed');
+      setProbeState({ url: currentStreamUrl, status: hit.ok ? 'ok' : 'failed' });
       return undefined;
     }
-    setProbeState('idle');
+    setProbeState({ url: currentStreamUrl, status: 'idle' });
     if (!revealed) {
       return undefined;
     }
     let cancelled = false;
     const ac = new AbortController();
-    probeInlineMedia(target.streamUrl, { signal: ac.signal }).then((res) => {
+    probeInlineMedia(currentStreamUrl, { signal: ac.signal }).then((res) => {
       if (cancelled || res?.aborted) return;
-      setProbeState(res?.ok ? 'ok' : 'failed');
+      setProbeState({ url: currentStreamUrl, status: res?.ok ? 'ok' : 'failed' });
     });
     return () => {
       cancelled = true;
       ac.abort();
     };
-  }, [isLocal, isLocal ? target.streamUrl : '', revealed]);
+  }, [isLocal, currentStreamUrl, revealed]);
 
   // 卸载时从本回合灯箱序列注销
   useEffect(() => () => {
@@ -729,10 +736,10 @@ function MarkdownChatInlineMediaInner({ src, alt, title, basePath, isStreaming, 
   }
 
   // 本地媒体：未进入视口先挂零高哨兵；探测失败静默返回 null
-  if (!revealed && probeState === 'idle') {
+  if (!revealed && effectiveProbeStatus === 'idle') {
     return <span ref={sentinelRef} className="block h-0 overflow-hidden" aria-hidden="true" />;
   }
-  if (probeState !== 'ok') {
+  if (effectiveProbeStatus !== 'ok') {
     return null;
   }
 

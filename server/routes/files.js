@@ -1640,27 +1640,35 @@ export async function resolveInlineMediaRequest(rawPath, {
     return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '不支持访问网络共享或设备路径' };
   }
 
-  // 预热 $HOME 真实路径缓存（超时返 504）
+  // 预热 $HOME 真实路径缓存（仅平台与 home 同宿主时回退宿主缓存；超时返 504）
+  const useHostHomeCache = plat === process.platform && home === HOME;
   const [homeStateA, homeStateB] = await Promise.all([
-    ensureHomeRealCached().catch(() => null),
+    useHostHomeCache ? ensureHomeRealCached().catch(() => null) : Promise.resolve(null),
     ensureHomeRealFn(home),
   ]);
   if (homeStateB?.timedOut) {
     return { ok: false, status: 504, code: 'MEDIA_TIMEOUT', error: '解析用户家目录超时，请稍后重试' };
   }
-  const homeReal = homeStateB?.real || (typeof homeStateA === 'string' ? homeStateA : null);
+  const homeReal = homeStateB?.real || (useHostHomeCache && typeof homeStateA === 'string' ? homeStateA : null);
 
-  // 非本机敏感目录最先返回 403 LOCAL_ONLY（先于 MEDIA_FORBIDDEN 与其他路径校验）
+  // ① 非本机敏感目录零磁盘 I/O 词法快速拦截（仅对平台绝对路径，避免相对路径 .ssh/a.png 误归 403 而非 400）
   if (!isLocal) {
-    if (await isRemoteSensitiveFn(rawPath, null, { home, platform: plat })) {
+    if (
+      isStrictAbsoluteOfficePath(rawPath, plat)
+      && isRemoteSensitiveHomePathLexical(rawPath, { home, homeReal, platform: plat })
+    ) {
       return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
     }
-    if (hasWithin && await isRemoteSensitiveFn(rawWithin, null, { home, platform: plat })) {
+    if (
+      hasWithin
+      && isStrictAbsoluteOfficePath(rawWithin, plat)
+      && isRemoteSensitiveHomePathLexical(rawWithin, { home, homeReal, platform: plat })
+    ) {
       return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
     }
   }
 
-  // 跨平台安全拦截优先于平台绝对路径格式检查：避免 POSIX 上收到 C:\ws\CON\a.png 或 C:\ws\a.png:hidden 被误判为 400
+  // ② 跨平台安全拦截（编码分隔符 / 5 步保留名 / ADS）与严格绝对路径检查（纯词法、零磁盘 I/O，先于异步触盘）
   if (
     hasEncodedPathSeparator(rawPath)
     || hasReservedWindowsDeviceName(rawPath)
@@ -1677,12 +1685,22 @@ export async function resolveInlineMediaRequest(rawPath, {
   if (!isStrictAbsoluteOfficePath(rawPath, plat)) {
     return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '必须提供合法的平台绝对路径' };
   }
+  if (hasWithin && !isStrictAbsoluteOfficePath(rawWithin, plat)) {
+    return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '工作区范围必须为合法的平台绝对路径' };
+  }
+
+  // ③ 对已通过格式与黑名单校验的合法绝对路径，异步复核软链是否指向四大敏感目录 → 403 LOCAL_ONLY
+  if (!isLocal) {
+    if (await isRemoteSensitiveFn(rawPath, null, { home, platform: plat })) {
+      return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
+    }
+    if (hasWithin && await isRemoteSensitiveFn(rawWithin, null, { home, platform: plat })) {
+      return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
+    }
+  }
 
   let withinRoot = null;
   if (hasWithin) {
-    if (!isStrictAbsoluteOfficePath(rawWithin, plat)) {
-      return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '工作区范围必须为合法的平台绝对路径' };
-    }
     if (
       hasEncodedPathSeparator(rawWithin)
       || hasReservedWindowsDeviceName(rawWithin)
@@ -1754,13 +1772,14 @@ export async function resolveInlineMediaRequest(rawPath, {
   }
 
   // ── 阶段 3：按序惰性逐段软链校验 + ENOENT 立即短路 + 黑名单与 19 类扩展名双复核 ──
+  const statBigintFn = (p) => statFn(p, { bigint: true });
   const checkProtectedRuntimeDevInoAsync = async (resolvedReal) => {
     const protectedDirs = collectProtectedRuntimeDirs({ home, homeReal, platform: plat });
     if (protectedDirs.length === 0) return null;
     const perStatMs = Math.min(timeoutMs, 1000);
     const ids = new Set();
     const statResults = await Promise.all(
-      protectedDirs.map((d) => statWithin(d, { statOf: statFn, timeoutMs: perStatMs, platform: plat, stuckKind: 'probe' })),
+      protectedDirs.map((d) => statWithin(d, { statOf: statBigintFn, timeoutMs: perStatMs, platform: plat, stuckKind: 'probe' })),
     );
     for (const r of statResults) {
       if (r?.timedOut) {
@@ -1774,8 +1793,9 @@ export async function resolveInlineMediaRequest(rawPath, {
     if (ids.size === 0) return null;
 
     let cur = pathMod.resolve(resolvedReal);
+    let reachedRoot = false;
     for (let i = 0; i < 64; i += 1) {
-      const r = await statWithin(cur, { statOf: statFn, timeoutMs: perStatMs, platform: plat, stuckKind: 'probe' });
+      const r = await statWithin(cur, { statOf: statBigintFn, timeoutMs: perStatMs, platform: plat, stuckKind: 'probe' });
       if (r?.timedOut) {
         return { ok: false, status: 504, code: 'MEDIA_TIMEOUT', error: '复核目标目录身份超时，请稍后重试' };
       }
@@ -1787,8 +1807,14 @@ export async function resolveInlineMediaRequest(rawPath, {
         return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标路径命中受保护运行时目录，拒绝访问' };
       }
       const parent = pathMod.dirname(cur);
-      if (parent === cur) break;
+      if (parent === cur) {
+        reachedRoot = true;
+        break;
+      }
       cur = parent;
+    }
+    if (!reachedRoot) {
+      return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标路径超出安全目录深度限制，拒绝访问' };
     }
     return null;
   };
@@ -1896,6 +1922,12 @@ export async function resolveInlineMediaRequest(rawPath, {
       const spReal = isWin ? stripWin32LongPrefix(spRealRes.real) : spRealRes.real;
       if (!isSafeRegisteredRoot(spReal, { home, homeReal, platform: plat })) continue;
       if (!isLocal && await isRemoteSensitiveFn(sp, spReal, { home, platform: plat })) continue;
+      // 对已解析的允许根同步做异步限时 dev:ino 复核，消除受保护运行时目录经硬链/别名挂载后的 404/403 差分
+      const spDevInoErr = await checkProtectedRuntimeDevInoAsync(spReal);
+      if (spDevInoErr) {
+        if (spDevInoErr.status === 504) hadTimeout = true;
+        continue;
+      }
 
       const verdict = await tryAllowRoot({ raw: sp, real: spReal });
       if (verdict) return verdict;

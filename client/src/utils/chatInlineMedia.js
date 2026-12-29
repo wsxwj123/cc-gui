@@ -121,8 +121,28 @@ export function hasDisallowedAdsOrColon(rawPath, isWinPath = false) {
 
 function hasTrailingDirIntent(rawPath) {
   if (typeof rawPath !== 'string' || !rawPath) return false;
-  if (/^\/+$/.test(rawPath) || /^[A-Za-z]:[\\/]+$/.test(rawPath)) return true;
-  return /[\\/](?:\.[\\/]*)*$/.test(rawPath);
+  let i = rawPath.length - 1;
+  const last = rawPath[i];
+  if (last !== '/' && last !== '\\' && last !== '.') return false;
+  let sawSlash = false;
+  while (i >= 0) {
+    const ch = rawPath[i];
+    if (ch === '/' || ch === '\\') {
+      sawSlash = true;
+      i -= 1;
+      continue;
+    }
+    if (ch === '.') {
+      if (i > 0 && (rawPath[i - 1] === '/' || rawPath[i - 1] === '\\')) {
+        sawSlash = true;
+        i -= 1;
+        continue;
+      }
+      return sawSlash;
+    }
+    break;
+  }
+  return sawSlash;
 }
 
 /** 精确段界路径折叠（保护 `..foo.png`，不越过根或盘符根）。返回 `{ ok, path, escaped }`。 */
@@ -218,7 +238,7 @@ function isLoopbackHost(hostname) {
   if (h === 'localhost' || h.endsWith('.localhost')) return true;
   if (h === '::1' || h === '::' || h === '0.0.0.0' || h === '0:0:0:0:0:0:0:0' || h === '0:0:0:0:0:0:0:1') return true;
   if (/^127(?:\.\d+){3}$/.test(h)) return true;
-  if (/^::ffff:(?:127\.|7f[0-9a-f]{2}:)/i.test(h)) return true;
+  if (/^::ffff:(?:127\.|7f[0-9a-f]{2}:|0\.0\.0\.0$|0:0$)/i.test(h)) return true;
   return false;
 }
 
@@ -1120,10 +1140,36 @@ const GENERATE_SEMANTIC_PREFIX_RE = /(?:saved(?:\s+(?:[A-Za-z0-9_-]+\s+){0,3}(?:
 
 const MEDIA_EXT_PATTERN = '(?:png|jpe?g|webp|gif|bmp|avif|svg|mp4|webm|mov|m4v|ogv|mp3|wav|m4a|ogg|flac|aac)';
 const QUOTED_MEDIA_PATH_RE = new RegExp(`["'\`]([^"'\\\`\\n\\r]{1,512}\\.${MEDIA_EXT_PATTERN})["'\`]`, 'gi');
-const TOKEN_MEDIA_PATH_RE = new RegExp(`((?:file:\\/\\/|\\/|\\.\\.?\\/|[A-Za-z]:[\\\\/]|[^\\s"'\\\`()<>\\[\\]]+[/\\\\])[^\\s"'\\\`()<>\\[\\]]*\\.${MEDIA_EXT_PATTERN}|[A-Za-z0-9_.-]+\\.${MEDIA_EXT_PATTERN})`, 'i');
+
+const TRAILING_PUNCT_CHARS = new Set(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
 
 function stripTrailingPunct(s) {
-  return String(s || '').replace(/[.,;:!?)\]}]+$/, '');
+  const str = String(s || '');
+  let end = str.length;
+  while (end > 0 && TRAILING_PUNCT_CHARS.has(str[end - 1])) {
+    end -= 1;
+  }
+  return end === str.length ? str : str.slice(0, end);
+}
+
+/** 严格 O(N) 线性提取 rest 开头首个非空白/定界符路径 token（限长 <= INLINE_MEDIA_MAX_PATH_LEN）。 */
+function extractLeadingMediaToken(rest) {
+  const maxScan = Math.min(rest.length, INLINE_MEDIA_MAX_PATH_LEN + 16);
+  let end = 0;
+  while (end < maxScan) {
+    const ch = rest[end];
+    if (
+      ch <= ' '
+      || ch === '"' || ch === "'" || ch === '`'
+      || ch === '(' || ch === ')' || ch === '<' || ch === '>'
+      || ch === '[' || ch === ']'
+    ) {
+      break;
+    }
+    end += 1;
+  }
+  if (end === 0 || end > INLINE_MEDIA_MAX_PATH_LEN) return '';
+  return stripTrailingPunct(rest.slice(0, end));
 }
 
 function extractPathsFromOutputText(rawText) {
@@ -1132,7 +1178,7 @@ function extractPathsFromOutputText(rawText) {
   const p4 = [];
   const p5 = [];
 
-  // P4：紧跟生成语义词后的媒体路径（支持引号含空格与裸路径）
+  // P4：紧跟生成语义词后的媒体路径（支持引号含空格与裸路径，严格线性扫描防 ReDoS）
   const lines = text.split('\n');
   for (const line of lines) {
     if (!line) continue;
@@ -1144,16 +1190,13 @@ function extractPathsFromOutputText(rawText) {
       if (rest[0] === '"' || rest[0] === "'" || rest[0] === '`') {
         const q = rest[0];
         const end = rest.indexOf(q, 1);
-        if (end > 1) {
+        if (end > 1 && end - 1 <= INLINE_MEDIA_MAX_PATH_LEN) {
           const cand = rest.slice(1, end).trim();
           if (mediaKindOfPath(cand)) p4.push(cand);
         }
       } else {
-        const tm = TOKEN_MEDIA_PATH_RE.exec(rest);
-        if (tm && tm.index === 0) {
-          const cand = stripTrailingPunct(tm[1]);
-          if (mediaKindOfPath(cand)) p4.push(cand);
-        }
+        const cand = extractLeadingMediaToken(rest);
+        if (cand && mediaKindOfPath(cand)) p4.push(cand);
       }
     }
 
@@ -1387,11 +1430,12 @@ export function extractTurnGalleryItems(turn, {
     a.priority !== b.priority ? a.priority - b.priority : a.order - b.order
   ));
 
-  // 统一 12 项上限：保留全部独立内存图（已受 12 项约束），剩余名额按 P1→P5 分配给本地探测候选
+  // 统一 12 项上限：先保留高置信确定性本地候选（P1–P3），紧随独立内存图（避免被低置信候选挤掉），
+  // 剩余名额再分配给低置信本地候选（P4–P5）。
+  const highConfidenceLocal = sortedLocal.filter((item) => item.priority <= 3);
+  const lowConfidenceLocal = sortedLocal.filter((item) => item.priority > 3);
+  const combined = [...highConfidenceLocal, ...memoryCandidates, ...lowConfidenceLocal];
   const merged = [];
-  // 先按原始顺序整合：优先放已排序本地候选（受 MAX_GALLERY_ITEMS 截断）与未绑定的内存图
-  const combined = [...sortedLocal, ...memoryCandidates];
-  // 保证联合条目与独立内存图不超 MAX_GALLERY_ITEMS，同时确保高置信 P1→P5 优先占坑
   for (const item of combined) {
     if (merged.length >= MAX_GALLERY_ITEMS) break;
     merged.push(item);

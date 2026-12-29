@@ -71,6 +71,7 @@ await test('parseChatMediaTarget: 精准拦截站内 /api/...（含折叠与回�
     'http://[::1]:6677/api/files/read?path=/a.png&raw=1',
     'http://[::]:6677/api/files/read?path=/a.png&raw=1',
     'http://[::ffff:127.0.0.1]:6677/api/files/read?path=/a.png&raw=1',
+    'http://[::ffff:0.0.0.0]:6677/api/files/read?path=/a.png&raw=1',
   ]) {
     const r = parseChatMediaTarget(blockedApi, opts);
     assert.equal(r.kind, 'blocked', `should block ${blockedApi}`);
@@ -279,6 +280,39 @@ await test('extractTurnGalleryItems: 三源去重、同工具绑定、只读/失
   };
   const manyItems = extractTurnGalleryItems(manyTurn, { workspaceRoot: ws });
   assert.equal(manyItems.length, MAX_GALLERY_ITEMS);
+
+  // 独立内存图优先级高于低置信 P4/P5 本地候选，不被 12 项低置信候选挤掉
+  const lowConfLines = Array.from({ length: 14 }, (_, i) => `saved: /ws/low-${i}.png`).join('\n');
+  const mixedMemLowTurn = {
+    toolCalls: [
+      { id: 't-low', name: 'Bash', input: { command: 'python3 gen.py' }, result: { content: lowConfLines, isError: false } },
+      { id: 't-mem', name: 'mcp__img__only', input: {}, result: { content: 'done', images: [{ mime: 'image/png', data: `${head}${'9'.repeat(200)}${tail}` }], isError: false } },
+    ],
+  };
+  const mixedItems = extractTurnGalleryItems(mixedMemLowTurn, { workspaceRoot: ws });
+  assert.equal(mixedItems.length, MAX_GALLERY_ITEMS);
+  assert.equal(mixedItems[0].itemType, 'memory-image', '独立内存图必须排在低置信本地候选之前');
+
+  // ReDoS 线性耗时断言：对抗性 2000 段重复路径与超长点号串必须真实穿透文本解析并在 50ms 内完成
+  const adversarialTurn = {
+    toolCalls: [
+      {
+        id: 't-redos',
+        name: 'Bash',
+        input: { command: 'python3 render.py' },
+        result: {
+          content: `saved: ${'a/'.repeat(2000)}x\nsaved: ${'x'.repeat(200)}${'.'.repeat(2000)}\nsaved: /ws/real-ok.png.`,
+          isError: false,
+        },
+      },
+    ],
+  };
+  const t0 = performance.now();
+  const redosItems = extractTurnGalleryItems(adversarialTurn, { workspaceRoot: ws });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(redosItems.length, 1, '合法行 /ws/real-ok.png 应被准确提取以证明文本解析真实执行');
+  assert.equal(redosItems[0].path, '/ws/real-ok.png');
+  assert.ok(elapsedMs < 50, `extractTurnGalleryItems ReDoS 防护耗时 ${elapsedMs.toFixed(2)}ms 超过 50ms 阈值`);
 });
 
 await test('probeInlineMedia & loadInlineMediaBlob: 4 槽并发池、429 退避重试与 SVG LRU 不建 blob:', async () => {

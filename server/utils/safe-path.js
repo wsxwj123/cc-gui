@@ -1138,7 +1138,10 @@ export async function checkRegisteredWorkspaceRoot(input, {
   const isAncestorOrSameOf = (descendant, candidate) => {
     const norm = (s) => {
       const u = pathModule.resolve(realOf(s)).replace(/\\/g, '/').replace(/\/+$/, '') || '/';
-      return platform === 'linux' ? u : u.toLowerCase();
+      const cleaned = platform === 'win32'
+        ? u.split('/').map((seg, i) => (i === 0 && /^[A-Za-z]:$/.test(seg) ? seg : seg.replace(/[. ]+$/g, ''))).join('/')
+        : u;
+      return platform === 'linux' ? cleaned : cleaned.toLowerCase();
     };
     const descs = expandDarwinRootAliases(norm(descendant), platform);
     const cands = expandDarwinRootAliases(norm(candidate), platform);
@@ -1324,8 +1327,12 @@ export async function checkRegisteredWorkspaceRoot(input, {
   // 单条慢盘超时仅记录并继续检查其余根，避免单条断连盘拖垮其余合法工作区。
   let hadActiveTimeout = false;
   if (!matchedWorkspaceReal && Array.isArray(activeWorkspaces) && activeWorkspaces.length > 0) {
-    const perItemBudget = Math.max(500, Math.floor(timeoutMs / Math.max(1, activeWorkspaces.length)));
+    const perItemBudget = Math.max(50, Math.min(2000, Math.floor(timeoutMs / Math.max(1, activeWorkspaces.length))));
     for (const rawWs of activeWorkspaces) {
+      if (left() <= 0) {
+        hadActiveTimeout = true;
+        break;
+      }
       if (typeof rawWs !== 'string' || !rawWs || !pathModule.isAbsolute(rawWs) || isWindowsNetworkPath(rawWs, platform)) {
         continue;
       }
