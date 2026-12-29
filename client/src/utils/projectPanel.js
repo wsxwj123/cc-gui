@@ -845,6 +845,7 @@ export function nestSideBranches({
   query = '',
   titleOf = () => '',
   showArchived = false,
+  basePredicate = null,
   predicate = null,
   prevChildrenCache = null,
 } = {}) {
@@ -852,6 +853,7 @@ export function nestSideBranches({
   const branchesMap = sideBranchesById && typeof sideBranchesById === 'object' ? sideBranchesById : null;
   const pinnedSet = pinned instanceof Set ? pinned : new Set(pinned || []);
   const q = String(query || '').trim().toLowerCase();
+  // basePredicate（如隐藏自动化会话）属于基础前置过滤，不触发 hasFilter / forceExpandIds 自动展开
   const hasFilter = Boolean(q) || typeof predicate === 'function';
   const matchesSelf = (s) => {
     if (q && !String(titleOf(s) || '').toLowerCase().includes(q)) return false;
@@ -859,9 +861,11 @@ export function nestSideBranches({
     return true;
   };
 
-  // O(N) 索引全部会话（按小写 sessionId 映射原对象，不区分大小写兼容 UUID）
+  // O(N) 索引全部通过基础前置过滤的会话（父会话被 basePredicate 隐藏时，其可见子支线顶层独立露出绝不隐身）
   const byId = new Map();
   for (const s of list) {
+    if (!s || !s.sessionId) continue;
+    if (typeof basePredicate === 'function' && !basePredicate(s)) continue;
     const id = typeof s?.sessionId === 'string' ? s.sessionId.toLowerCase() : '';
     if (id && !byId.has(id)) byId.set(id, s);
   }
@@ -877,6 +881,7 @@ export function nestSideBranches({
 
   for (const s of list) {
     if (!s || !s.sessionId) continue;
+    if (typeof basePredicate === 'function' && !basePredicate(s)) continue;
     if (!!s.archived !== !!showArchived) continue;
     const sidLow = s.sessionId.toLowerCase();
     const meta = branchMetaOf(sidLow);

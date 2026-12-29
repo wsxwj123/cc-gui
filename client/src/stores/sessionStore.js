@@ -5692,11 +5692,13 @@ export const useStore = create((set, get) => ({
       const data = await res.json();
       if (!data?.ok || !data.branches || typeof data.branches !== 'object') return null;
       const map = {};
+      const poisonKeys = new Set(['__proto__', 'constructor', 'prototype']);
       for (const [k, v] of Object.entries(data.branches)) {
-        if (!v || typeof v !== 'object') continue;
+        if (poisonKeys.has(k) || !v || typeof v !== 'object') continue;
         const sid = String(v.sessionId || k || '').toLowerCase();
-        if (!sid) continue;
-        map[sid] = { ...v, sessionId: sid, parentSessionId: String(v.parentSessionId || '').toLowerCase() };
+        if (!sid || poisonKeys.has(sid)) continue;
+        const pid = String(v.parentSessionId || '').toLowerCase();
+        map[sid] = { ...v, sessionId: sid, parentSessionId: poisonKeys.has(pid) ? '' : pid };
       }
       set({ sideBranchesById: map });
       return map;
@@ -5707,12 +5709,15 @@ export const useStore = create((set, get) => ({
 
   applySideBranchDelta: (ev) => {
     if (!ev || typeof ev !== 'object') return;
+    const poisonKeys = new Set(['__proto__', 'constructor', 'prototype']);
     if (ev.op === 'upsert' && ev.branch?.sessionId) {
       const sid = String(ev.branch.sessionId).toLowerCase();
+      if (!sid || poisonKeys.has(sid)) return;
+      const pid = String(ev.branch.parentSessionId || '').toLowerCase();
       const norm = {
         ...ev.branch,
         sessionId: sid,
-        parentSessionId: String(ev.branch.parentSessionId || '').toLowerCase(),
+        parentSessionId: poisonKeys.has(pid) ? '' : pid,
       };
       set((s) => ({
         sideBranchesById: { ...s.sideBranchesById, [sid]: norm },
@@ -5721,6 +5726,7 @@ export const useStore = create((set, get) => ({
     }
     if (ev.op === 'remove' && ev.sessionId) {
       const sid = String(ev.sessionId).toLowerCase();
+      if (!sid || poisonKeys.has(sid)) return;
       set((s) => {
         if (!Object.prototype.hasOwnProperty.call(s.sideBranchesById, sid)) return s;
         const next = { ...s.sideBranchesById };
@@ -5730,8 +5736,11 @@ export const useStore = create((set, get) => ({
       return;
     }
     if (ev.op === 'detach') {
-      const ids = Array.isArray(ev.detachedIds) ? ev.detachedIds.map((x) => String(x).toLowerCase()) : [];
-      const pid = typeof ev.parentSessionId === 'string' ? ev.parentSessionId.toLowerCase() : '';
+      const ids = Array.isArray(ev.detachedIds)
+        ? ev.detachedIds.map((x) => String(x).toLowerCase()).filter((id) => id && !poisonKeys.has(id))
+        : [];
+      const rawPid = typeof ev.parentSessionId === 'string' ? ev.parentSessionId.toLowerCase() : '';
+      const pid = rawPid && !poisonKeys.has(rawPid) ? rawPid : '';
       set((s) => {
         let changed = false;
         const next = { ...s.sideBranchesById };
@@ -5743,6 +5752,7 @@ export const useStore = create((set, get) => ({
         }
         if (pid) {
           for (const [k, v] of Object.entries(next)) {
+            if (poisonKeys.has(k)) continue;
             if (v?.parentSessionId === pid) {
               delete next[k];
               changed = true;
@@ -6128,8 +6138,14 @@ export const useStore = create((set, get) => ({
         fetch(`/api/projects/${encodeURIComponent(branch.projectHash)}/sessions`, { cache: 'no-store' }),
         fetch(`/api/side-branches?parentSessionId=${encodeURIComponent(branch.parentSessionId)}&projectHash=${encodeURIComponent(branch.projectHash)}`, { cache: 'no-store' }),
       ]);
-      const sessData = sessRes.ok ? await sessRes.json().catch(() => null) : null;
-      const list = Array.isArray(sessData) ? sessData : (Array.isArray(sessData?.sessions) ? sessData.sessions : []);
+      if (!sessRes.ok) {
+        return { ok: false, reason: 'error' };
+      }
+      const sessData = await sessRes.json().catch(() => null);
+      const list = Array.isArray(sessData) ? sessData : (Array.isArray(sessData?.sessions) ? sessData.sessions : null);
+      if (!list) {
+        return { ok: false, reason: 'error' };
+      }
       const parentRow = list.find((s) => s?.sessionId?.toLowerCase() === parentLow) || null;
 
       if (!parentRow) {
@@ -6146,7 +6162,13 @@ export const useStore = create((set, get) => ({
       // 若服务端已经把该支线映射解绑，同样立即收敛本地态
       if (brRes.ok) {
         const brData = await brRes.json().catch(() => null);
-        if (brData?.ok && brData.branches && !brData.branches[branch.sessionId.toLowerCase()]) {
+        if (
+          brData?.ok
+          && brData.branches
+          && typeof brData.branches === 'object'
+          && !Array.isArray(brData.branches)
+          && !Object.prototype.hasOwnProperty.call(brData.branches, branch.sessionId.toLowerCase())
+        ) {
           get().applySideBranchDelta({ op: 'remove', sessionId: branch.sessionId });
           return { ok: false, reason: 'deleted' };
         }

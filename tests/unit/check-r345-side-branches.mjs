@@ -9,6 +9,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import http from 'node:http';
+import express from 'express';
 import {
   SideBranchStorageError,
   findSafeBranchAnchor,
@@ -28,13 +30,18 @@ import {
   onSideBranchTurnStart,
   _resetSideBranchesCacheForTest,
 } from '../../server/services/side-branches.js';
-import {
+import sideBranchesRouter, {
   checkCreateRateLimit,
   resolveCreateRateBucket,
+  isPathWithinRoot,
   probeSessionFileStrict,
   _getCreateRateBucketCountForTest,
   _resetCreateRateLimitForTest,
 } from '../../server/routes/side-branches.js';
+import {
+  setActiveManagedTunnel,
+  clearActiveManagedTunnel,
+} from '../../server/services/auth.js';
 import { checkActiveSlotSideBranchCompat } from '../../server/routes/chat.js';
 import { sendSideBranchReport } from '../../server/services/xsession.js';
 import { listXsMessages } from '../../server/services/xsession-store.js';
@@ -656,4 +663,300 @@ test('R1回归：父会话经 turnStart 直接降档触发支线收紧联动 + �
     getSideBranchStatusMeta({ sessionId: bActive, running: false, isUnread: false, pendingPermissions: [] }).key,
     'done',
   );
+});
+
+async function startTestRouterServer() {
+  const app = express();
+  app.use(express.json());
+  app.use('/api', sideBranchesRouter);
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return { server, port };
+}
+
+function sendJsonRequest(port, { method, reqPath, headers = {}, body = null }) {
+  const payload = body === null ? null : JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      method,
+      path: reqPath,
+      headers: {
+        ...(payload !== null ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+        ...headers,
+      },
+    }, (res) => {
+      let data = '';
+      res.on('data', (chunk) => { data += chunk; });
+      res.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(data); } catch {}
+        resolve({ status: res.statusCode, json, raw: data });
+      });
+    });
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+test('R2回归：PATCH 锁内 standard 隧道并发 TOCTOU 拒绝放宽 noTools', async () => {
+  const prevHome = process.env.HOME;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r2-toctou-'));
+  process.env.HOME = tmpHome;
+  _resetSideBranchesCacheForTest();
+  const { server, port } = await startTestRouterServer();
+  const tunnelHost = 'r345-r2-std.example.test';
+  setActiveManagedTunnel({ hostname: tunnelHost, accessProfile: 'standard' });
+
+  try {
+    const parentId = randomUUID();
+    const branchId = randomUUID();
+    await registerSideBranch({
+      sessionId: branchId,
+      parentSessionId: parentId,
+      forkedFromSessionId: parentId,
+      projectHash: 'p-toctou',
+      parentPermissionMode: 'default',
+      maxPermissionClass: 'guarded',
+      notifyParent: false,
+      noTools: false,
+    });
+
+    // 连续并发发起「本地收紧 noTools:true」与「standard 隧道尝试放宽 noTools:false」
+    // 锁内串行复核必须保证：收紧生效后，任何隧道放宽请求均被 403 TUNNEL_SCOPE_RESTRICTED 拒绝且绝不把 noTools 改回 false
+    for (let round = 0; round < 5; round += 1) {
+      await updateSideBranch(branchId, { noTools: false });
+      const [localTighten, tunnelRelax] = await Promise.all([
+        sendJsonRequest(port, {
+          method: 'PATCH',
+          reqPath: `/api/side-branches/${branchId}`,
+          headers: { Host: `127.0.0.1:${port}` },
+          body: { noTools: true },
+        }),
+        sendJsonRequest(port, {
+          method: 'PATCH',
+          reqPath: `/api/side-branches/${branchId}`,
+          headers: { Host: tunnelHost },
+          body: { noTools: false },
+        }),
+      ]);
+      assert.equal(localTighten.status, 200, `第 ${round} 轮本地收紧须成功`);
+      const finalRec = await getSideBranchAsync(branchId);
+      assert.equal(finalRec.noTools, true, `第 ${round} 轮最终状态必须维持 noTools:true`);
+      if (tunnelRelax.status !== 200) {
+        assert.equal(tunnelRelax.status, 403);
+        assert.equal(tunnelRelax.json?.code, 'TUNNEL_SCOPE_RESTRICTED');
+      }
+    }
+
+    // 已为 noTools:true 时 standard 隧道请求放宽必返 403 且保持落盘不变
+    const blocked = await sendJsonRequest(port, {
+      method: 'PATCH',
+      reqPath: `/api/side-branches/${branchId}`,
+      headers: { Host: tunnelHost },
+      body: { noTools: false },
+    });
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.json?.code, 'TUNNEL_SCOPE_RESTRICTED');
+    assert.equal((await getSideBranchAsync(branchId)).noTools, true);
+  } finally {
+    clearActiveManagedTunnel();
+    await new Promise((resolve) => server.close(resolve));
+    process.env.HOME = prevHome;
+    _resetSideBranchesCacheForTest();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('R2回归：POST 归平跨 projectHash 拒绝并返回 404，绝不误解绑原工作区支线', async () => {
+  const prevHome = process.env.HOME;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r2-cross-proj-'));
+  process.env.HOME = tmpHome;
+  _resetSideBranchesCacheForTest();
+  const { server, port } = await startTestRouterServer();
+
+  try {
+    const projectsDir = path.join(tmpHome, '.claude', 'projects');
+    const dirA = path.join(projectsDir, 'proj-a');
+    const dirB = path.join(projectsDir, 'proj-b');
+    fs.mkdirSync(dirA, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(dirB, { recursive: true, mode: 0o700 });
+
+    const rootId = randomUUID();
+    const branchId = randomUUID();
+    const u1 = randomUUID();
+    const a1 = randomUUID();
+    const validLines = [
+      JSON.stringify(mkUser(u1, null, 'Hello')),
+      JSON.stringify(mkAsstText(a1, u1, 'World')),
+    ].join('\n') + '\n';
+
+    fs.writeFileSync(path.join(dirA, `${rootId}.jsonl`), validLines);
+    fs.writeFileSync(path.join(dirA, `${branchId}.jsonl`), validLines);
+    // proj-b 中仅伪造 branchId 文件、不含 rootId 文件，验证不会误触发 detachChildrenOf(rootId)
+    fs.writeFileSync(path.join(dirB, `${branchId}.jsonl`), validLines);
+
+    await registerSideBranch({
+      sessionId: branchId,
+      parentSessionId: rootId,
+      forkedFromSessionId: rootId,
+      projectHash: 'proj-a',
+      parentPermissionMode: 'default',
+      maxPermissionClass: 'guarded',
+      notifyParent: false,
+      noTools: false,
+    });
+
+    const resp = await sendJsonRequest(port, {
+      method: 'POST',
+      reqPath: '/api/side-branches',
+      headers: { Host: `127.0.0.1:${port}` },
+      body: { parentSessionId: branchId, projectHash: 'proj-b' },
+    });
+    assert.equal(resp.status, 404);
+    assert.equal(resp.json?.code, 'SESSION_NOT_FOUND');
+
+    const preserved = await getSideBranchAsync(branchId);
+    assert.ok(preserved, '跨 projectHash 请求被拒后原支线映射须完好保留');
+    assert.equal(preserved.parentSessionId, rootId);
+    assert.equal(preserved.projectHash, 'proj-a');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    process.env.HOME = prevHome;
+    _resetSideBranchesCacheForTest();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('R2回归：verifyParentTargetBeforeBringBack 非 2xx 或非法响应体返回 error 且不本地解绑', async () => {
+  const prevStorage = globalThis.localStorage;
+  if (!prevStorage) {
+    const mem = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => mem.get(k) ?? null,
+      setItem: (k, v) => { mem.set(k, String(v)); },
+      removeItem: (k) => { mem.delete(k); },
+    };
+  }
+  const { useStore } = await import('../../client/src/stores/sessionStore.js');
+  const prevFetch = globalThis.fetch;
+  const pid = randomUUID();
+  const bid = randomUUID();
+  const branch = { sessionId: bid, parentSessionId: pid, projectHash: 'proj-verify' };
+  const origMap = useStore.getState().sideBranchesById;
+
+  try {
+    useStore.setState({ sideBranchesById: { [bid]: branch } });
+
+    // 1) 500 响应
+    globalThis.fetch = async () => ({ ok: false, status: 500, json: async () => ({ error: 'boom' }) });
+    const r500 = await useStore.getState().verifyParentTargetBeforeBringBack(branch);
+    assert.deepEqual(r500, { ok: false, reason: 'error' });
+    assert.ok(useStore.getState().sideBranchesById[bid], '500 错误不得本地解绑');
+
+    // 2) 401 响应
+    globalThis.fetch = async () => ({ ok: false, status: 401, json: async () => ({ error: 'unauth' }) });
+    const r401 = await useStore.getState().verifyParentTargetBeforeBringBack(branch);
+    assert.deepEqual(r401, { ok: false, reason: 'error' });
+    assert.ok(useStore.getState().sideBranchesById[bid], '401 错误不得本地解绑');
+
+    // 3) 200 但响应体非合法数组
+    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ invalid: true }) });
+    const rBad = await useStore.getState().verifyParentTargetBeforeBringBack(branch);
+    assert.deepEqual(rBad, { ok: false, reason: 'error' });
+    assert.ok(useStore.getState().sideBranchesById[bid], '非法响应体不得本地解绑');
+
+    // 4) 200 合法空数组（确认已删除）才执行本地解绑
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('/sessions')) {
+        return { ok: true, status: 200, json: async () => ({ sessions: [] }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, branches: {} }) };
+    };
+    const rDel = await useStore.getState().verifyParentTargetBeforeBringBack(branch);
+    assert.deepEqual(rDel, { ok: false, reason: 'deleted' });
+    assert.equal(useStore.getState().sideBranchesById[bid], undefined, '确认父已删除时才本地解绑');
+  } finally {
+    globalThis.fetch = prevFetch;
+    useStore.setState({ sideBranchesById: origMap });
+    if (!prevStorage) delete globalThis.localStorage;
+  }
+});
+
+test('R2回归：nestSideBranches 仅关闭自动化会话时不产生 forceExpandIds，显式筛选才自动展开', () => {
+  const pNorm = { sessionId: 'p-norm', firstPrompt: '普通主会话', archived: false, isAutomation: false };
+  const bNorm = { sessionId: 'b-norm', firstPrompt: '普通子支线', archived: false, isAutomation: false };
+  const pAuto = { sessionId: 'p-auto', firstPrompt: '自动化主会话', archived: false, isAutomation: true };
+  const bAutoChild = { sessionId: 'b-auto-child', firstPrompt: '自动化父下的普通支线', archived: false, isAutomation: false };
+  const bAutoBoth = { sessionId: 'b-auto-both', firstPrompt: '自动化支线', archived: false, isAutomation: true };
+
+  const sideBranchesById = {
+    'b-norm': { sessionId: 'b-norm', parentSessionId: 'p-norm' },
+    'b-auto-child': { sessionId: 'b-auto-child', parentSessionId: 'p-auto' },
+    'b-auto-both': { sessionId: 'b-auto-both', parentSessionId: 'p-auto' },
+  };
+  const allSessions = [pNorm, bNorm, pAuto, bAutoChild, bAutoBoth];
+  const hideAuto = (s) => s?.accessDenied === true || s?.isAutomation !== true;
+
+  // 仅关闭自动化会话、无搜索词、无显式筛选谓词 -> forceExpandIds 必须为空，普通父维持收起态
+  const res = nestSideBranches({
+    allSessions,
+    sideBranchesById,
+    titleOf: (s) => s.firstPrompt,
+    showArchived: false,
+    basePredicate: hideAuto,
+    predicate: null,
+  });
+  assert.equal(res.forceExpandIds.size, 0, '仅隐藏自动化会话不得强行展开含支线父会话');
+  assert.deepEqual(res.topSessions, [pNorm, bAutoChild], '自动化父被隐藏时其非自动化支线须在顶层独立露出');
+  assert.deepEqual(res.childrenByParent.get('p-norm'), [bNorm]);
+
+  // 传入显式筛选谓词仅命中子支线 b-norm -> 自动将父 p-norm 加入 forceExpandIds
+  const filtered = nestSideBranches({
+    allSessions,
+    sideBranchesById,
+    titleOf: (s) => s.firstPrompt,
+    showArchived: false,
+    basePredicate: hideAuto,
+    predicate: (s) => s.sessionId === 'b-norm',
+  });
+  assert.deepEqual(filtered.topSessions, [pNorm]);
+  assert.equal(filtered.forceExpandIds.has('p-norm'), true);
+});
+
+test('R2回归：isPathWithinRoot Windows 长路径前缀归一化与限流桶优先淘汰未满额桶', () => {
+  // Windows \\?\ 与 \\?\UNC\ 前缀归一化
+  assert.equal(isPathWithinRoot('\\\\?\\C:\\Users\\a\\.claude\\projects', 'c:\\users\\a\\.claude\\projects\\p1', 'win32'), true);
+  assert.equal(isPathWithinRoot('C:\\Users\\a\\.claude\\projects', '\\\\?\\C:\\Users\\a\\.claude\\projects\\p1', 'win32'), true);
+  assert.equal(isPathWithinRoot('\\\\?\\UNC\\server\\share\\projects', '\\\\server\\share\\projects\\p1', 'win32'), true);
+  assert.equal(isPathWithinRoot('\\\\?\\C:\\Users\\a\\proj', '\\\\?\\C:\\Users\\a\\proj2', 'win32'), false);
+  assert.equal(isPathWithinRoot('\\\\?\\C:\\Users\\a\\proj', '\\\\?\\D:\\Users\\a\\proj\\sub', 'win32'), false);
+
+  // 限流桶淘汰策略：1 个满额攻击桶 + 511 个未满额桶，再引入第 513 个桶时须优先淘汰未满额桶，保留满额攻击桶
+  _resetCreateRateLimitForTest();
+  const baseNow = 1_800_000_000_000;
+  const attacker = { socket: { remoteAddress: '203.0.113.200' }, headers: {} };
+  for (let i = 0; i < 15; i += 1) {
+    assert.equal(checkCreateRateLimit(attacker, baseNow + i), true);
+  }
+  assert.equal(checkCreateRateLimit(attacker, baseNow + 20), false);
+
+  for (let i = 0; i < 511; i += 1) {
+    const lowFreq = {
+      socket: { remoteAddress: `198.51.${Math.floor(i / 256)}.${i % 256}` },
+      headers: {},
+    };
+    assert.equal(checkCreateRateLimit(lowFreq, baseNow + 100 + i), true);
+  }
+  assert.equal(_getCreateRateBucketCountForTest(), 512);
+
+  // 插入第 513 个新桶触发淘汰
+  const extraReq = { socket: { remoteAddress: '192.0.2.99' }, headers: {} };
+  assert.equal(checkCreateRateLimit(extraReq, baseNow + 1000), true);
+  assert.ok(_getCreateRateBucketCountForTest() <= 512);
+  assert.equal(checkCreateRateLimit(attacker, baseNow + 1001), false, '优先淘汰未满额桶后，已满额攻击桶须仍处于限流状态');
+  _resetCreateRateLimitForTest();
 });

@@ -1214,14 +1214,24 @@ export async function sendAiMessages({ sender, to, message } = {}, rows) {
 // ── r345: 支线会话回合完成自动汇报（严格复用跨会话门禁、去向表、连锁深度、防注入信封与父会话维度扇入频控） ──
 const SIDE_BRANCH_FANIN_WINDOW_MS = 60_000;
 const SIDE_BRANCH_FANIN_LIMIT = 10;
+const SIDE_BRANCH_FANIN_MAX_BUCKETS = 512;
 const sideBranchFanInByParent = new Map(); // parentIdLower -> number[]
 
 function pruneFanInStamps(parentKey, now = Date.now()) {
   const arr = sideBranchFanInByParent.get(parentKey);
-  if (!arr) return [];
-  const kept = arr.filter((t) => now - t < SIDE_BRANCH_FANIN_WINDOW_MS);
-  if (kept.length) sideBranchFanInByParent.set(parentKey, kept);
-  else sideBranchFanInByParent.delete(parentKey);
+  let kept = [];
+  if (arr) {
+    kept = arr.filter((t) => now - t < SIDE_BRANCH_FANIN_WINDOW_MS);
+    if (kept.length) sideBranchFanInByParent.set(parentKey, kept);
+    else sideBranchFanInByParent.delete(parentKey);
+  }
+  if (sideBranchFanInByParent.size > SIDE_BRANCH_FANIN_MAX_BUCKETS) {
+    for (const [k, stamps] of sideBranchFanInByParent) {
+      if (!stamps.some((t) => now - t < SIDE_BRANCH_FANIN_WINDOW_MS)) {
+        sideBranchFanInByParent.delete(k);
+      }
+    }
+  }
   return kept;
 }
 
@@ -1306,7 +1316,7 @@ export async function sendSideBranchReport({
     kind: 'session',
     sessionId: fromSid,
     title: branchTitle || '支线会话',
-    project: parentProjectDir ? basename(parentProjectDir) : null,
+    project: parentProjectDir ? (String(parentProjectDir).replace(/[/\\]+$/, '').split(/[/\\]/).pop() || null) : null,
     mode: senderMode,
   };
 

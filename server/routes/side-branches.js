@@ -140,8 +140,29 @@ export function checkCreateRateLimit(req, now = Date.now()) {
     for (const [k, arr] of createRateBuckets) {
       if (!arr.some((t) => now - t < CREATE_RATE_WINDOW_MS)) createRateBuckets.delete(k);
     }
+    // 仍超限时优先淘汰未满额桶（跳过当前刚写入的 bucketKey），防止海量低频桶挤掉已满额桶
+    if (createRateBuckets.size > CREATE_RATE_MAX_BUCKETS) {
+      for (const [k, arr] of createRateBuckets) {
+        if (createRateBuckets.size <= CREATE_RATE_MAX_BUCKETS) break;
+        if (k === bucketKey) continue;
+        const limitOfKey = k === 'local-loopback' ? CREATE_RATE_LIMIT_LOCAL : CREATE_RATE_LIMIT_REMOTE;
+        if (arr.length < limitOfKey) createRateBuckets.delete(k);
+      }
+    }
+    // 全部桶均已满额时，再按最旧时间戳淘汰
     while (createRateBuckets.size > CREATE_RATE_MAX_BUCKETS) {
-      const oldestKey = createRateBuckets.keys().next().value;
+      let oldestKey;
+      let oldestTs = Infinity;
+      for (const [k, arr] of createRateBuckets) {
+        let kOldest = Infinity;
+        for (const t of arr) {
+          if (t < kOldest) kOldest = t;
+        }
+        if (kOldest < oldestTs) {
+          oldestTs = kOldest;
+          oldestKey = k;
+        }
+      }
       if (oldestKey === undefined) break;
       createRateBuckets.delete(oldestKey);
     }
@@ -157,12 +178,24 @@ export function _resetCreateRateLimitForTest() {
   createRateBuckets.clear();
 }
 
-function isPathWithinRoot(realRoot, realTarget) {
-  const rootNorm = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
-  const targetNorm = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+function stripWinExtendedPrefix(p) {
+  if (p.startsWith('\\\\?\\UNC\\') || p.startsWith('\\\\?\\unc\\')) {
+    return `\\\\${p.slice(8)}`;
+  }
+  if (p.startsWith('\\\\?\\')) {
+    return p.slice(4);
+  }
+  return p;
+}
+
+export function isPathWithinRoot(realRoot, realTarget, platform = process.platform) {
+  const isWin = platform === 'win32';
+  const rootNorm = isWin ? stripWinExtendedPrefix(String(realRoot)).toLowerCase() : String(realRoot);
+  const targetNorm = isWin ? stripWinExtendedPrefix(String(realTarget)).toLowerCase() : String(realTarget);
   if (rootNorm === targetNorm) return true;
-  const rel = path.relative(rootNorm, targetNorm);
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  const pathMod = isWin ? path.win32 : path;
+  const rel = pathMod.relative(rootNorm, targetNorm);
+  return rel !== '' && !rel.startsWith('..') && !pathMod.isAbsolute(rel);
 }
 
 async function hasArchivedSidecarStrict(filePath) {
@@ -423,7 +456,7 @@ router.post('/side-branches', async (req, res) => {
 
   let records;
   try {
-    records = await parseJsonl(srcFile);
+    records = await parseJsonl(srcFile, { regularOnly: true });
   } catch {
     return res.status(500).json({ ok: false, code: 'FORK_READ_FAILED', error: '读取来源会话记录失败' });
   }
@@ -447,6 +480,9 @@ router.post('/side-branches', async (req, res) => {
   // 防套娃单层扁平上溯 + 根父存活性/归档核验
   const snapshot = getBranchesSnapshotSync();
   const directSourceBranch = snapshot[directSourceSid] || null;
+  if (directSourceBranch && directSourceBranch.projectHash !== projectHash) {
+    return res.status(404).json({ ok: false, code: 'SESSION_NOT_FOUND', error: '来源会话与工作区不匹配' });
+  }
   const rootInfo = resolveRootParent(directSourceSid, snapshot);
   let effectiveParentId = directSourceSid;
   let flattenedToRoot = false;
@@ -664,36 +700,27 @@ router.patch('/side-branches/:sessionId', async (req, res) => {
     return invalidInput(res, 'noTools 必须为布尔值');
   }
 
-  let currentBranch;
-  try {
-    currentBranch = await getSideBranchAsync(sidParam);
-  } catch {
-    return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '支线元数据读取失败' });
-  }
-  if (!currentBranch) {
-    return res.status(404).json({ ok: false, code: 'SIDE_BRANCH_NOT_FOUND', error: '目标支线会话不存在' });
-  }
-
-  const tunnelVerdict = enforceSideBranchTunnelPolicy(req, { currentBranch, patchBody: req.body });
-  if (!tunnelVerdict.allowed) {
-    return res.status(tunnelVerdict.status).json({ ok: false, code: tunnelVerdict.code, error: tunnelVerdict.error });
-  }
-
-  const patch = {};
-  if (hasNotify) patch.notifyParent = req.body.notifyParent;
-  if (hasNoTools) patch.noTools = req.body.noTools;
-
+  // 锁内复核隧道放宽策略与写入（避免锁外旧快照 TOCTOU 绕过 standard 禁放宽 noTools 约束）
+  let tunnelVerdict = null;
   let updated;
   try {
-    updated = await updateSideBranch(sidParam, patch);
+    updated = await updateSideBranch(sidParam, (draft) => {
+      tunnelVerdict = enforceSideBranchTunnelPolicy(req, { currentBranch: draft, patchBody: req.body });
+      if (!tunnelVerdict.allowed) return false;
+      if (hasNotify) draft.notifyParent = req.body.notifyParent;
+      if (hasNoTools) draft.noTools = req.body.noTools;
+    });
   } catch {
     return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '支线元数据写入失败' });
+  }
+  if (tunnelVerdict && !tunnelVerdict.allowed) {
+    return res.status(tunnelVerdict.status).json({ ok: false, code: tunnelVerdict.code, error: tunnelVerdict.error });
   }
   if (!updated) {
     return res.status(404).json({ ok: false, code: 'SIDE_BRANCH_NOT_FOUND', error: '目标支线会话不存在' });
   }
 
-  if (patch.noTools === true) {
+  if (hasNoTools && req.body.noTools === true) {
     try { closeIdleSessionSlots(updated.sessionId); } catch {}
     try { retireRunningToolSlots(updated.sessionId); } catch {}
   }
@@ -781,7 +808,7 @@ router.post('/side-branches/:sessionId/summarize', async (req, res) => {
 
   let records;
   try {
-    records = await parseJsonl(branchFile);
+    records = await parseJsonl(branchFile, { regularOnly: true });
   } catch {
     return res.status(500).json({ ok: false, code: 'SIDE_BRANCH_SUMMARY_FAILED', error: '读取支线对话记录失败' });
   }

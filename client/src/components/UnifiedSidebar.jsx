@@ -1568,6 +1568,30 @@ export function UnifiedSidebar() {
     if (view.groupMode !== 'single' || showAutomationSessions) return 0;
     return flatRawSessions.filter((s) => s.isAutomation === true).length;
   }, [view.groupMode, showAutomationSessions, flatRawSessions]);
+  // 拆分为基础前置过滤（隐藏自动化会话，不触发 forceExpandIds 自动展开）与显式筛选谓词（搜索/时间/状态筛选）
+  const branchBasePredicate = useMemo(() => (
+    !showAutomationSessions
+      ? (sess) => sess?.accessDenied === true || sess?.isAutomation !== true
+      : null
+  ), [showAutomationSessions]);
+  const branchCriteriaPredicate = useMemo(() => {
+    const hasCriteriaFilter = Boolean(sidebarFilters.timeRange && sidebarFilters.timeRange !== 'all')
+      || Boolean(sidebarFilters.statusFilter && sidebarFilters.statusFilter !== 'all');
+    if (!hasCriteriaFilter) return null;
+    return (sess) => filterSessionsByCriteria([sess], {
+      filters: sidebarFilters,
+      showAutomationSessions,
+      runningSessionIds,
+      pendingPermissionSessionIds,
+      unreadSessionIds,
+      xsPendingBySession,
+      skipArchivedFilter: true,
+    }).length > 0;
+  }, [
+    sidebarFilters, showAutomationSessions, runningSessionIds,
+    pendingPermissionSessionIds, unreadSessionIds, xsPendingBySession,
+  ]);
+
   const flatNested = useMemo(() => {
     if (view.groupMode !== 'single') {
       return {
@@ -1587,22 +1611,6 @@ export function UnifiedSidebar() {
       }
     }
     combined.sort((a, b) => (Date.parse(b.lastActivity || '') || 0) - (Date.parse(a.lastActivity || '') || 0));
-    const hasCriteriaFilter = !showAutomationSessions
-      || sidebarFilters.runningOnly
-      || sidebarFilters.pendingOnly
-      || sidebarFilters.unreadOnly
-      || sidebarFilters.xsOnly;
-    const itemPredicate = hasCriteriaFilter
-      ? (sess) => filterSessionsByCriteria([sess], {
-        filters: sidebarFilters,
-        showAutomationSessions,
-        runningSessionIds,
-        pendingPermissionSessionIds,
-        unreadSessionIds,
-        xsPendingBySession,
-        skipArchivedFilter: true,
-      }).length > 0
-      : null;
     return nestSideBranches({
       allSessions: combined,
       sideBranchesById,
@@ -1610,13 +1618,13 @@ export function UnifiedSidebar() {
       query: q,
       titleOf,
       showArchived: sidebarFilters.archivedOnly,
-      predicate: itemPredicate,
+      basePredicate: branchBasePredicate,
+      predicate: branchCriteriaPredicate,
       prevChildrenCache: flatBranchChildrenCacheRef.current,
     });
   }, [
     view.groupMode, singleCandidateHashes, sessionsByProject, pendingIds, sideBranchesById,
-    q, titleOf, sidebarFilters, showAutomationSessions, runningSessionIds,
-    pendingPermissionSessionIds, unreadSessionIds, xsPendingBySession,
+    q, titleOf, sidebarFilters.archivedOnly, branchBasePredicate, branchCriteriaPredicate,
   ]);
   const flatSessions = flatNested.topSessions;
 
@@ -1642,6 +1650,8 @@ export function UnifiedSidebar() {
         query: q,
         titleOf,
         showArchived: sidebarFilters.archivedOnly,
+        basePredicate: branchBasePredicate,
+        predicate: branchCriteriaPredicate,
         prevChildrenCache: pinnedSingleBranchChildrenCacheRef.current,
       });
       for (const [pid, kids] of nested.childrenByParent) childrenBySid.set(pid, kids);
@@ -1651,7 +1661,7 @@ export function UnifiedSidebar() {
     return { childrenBySid, archivedParentBranchIds, forceExpandIds };
   }, [
     pinnedSectionCollapsed, pinnedView.sessions, sessionsByProject, pendingIds,
-    sideBranchesById, q, titleOf, sidebarFilters.archivedOnly,
+    sideBranchesById, q, titleOf, sidebarFilters.archivedOnly, branchBasePredicate, branchCriteriaPredicate,
   ]);
 
   const computeGroupSessions = useCallback((projectList, openSet, cacheMap) => {
@@ -1660,22 +1670,6 @@ export function UnifiedSidebar() {
     const childrenByHash = new Map();
     const archivedParentIdsByHash = new Map();
     const forceExpandByHash = new Map();
-    const hasCriteriaFilter = !showAutomationSessions
-      || sidebarFilters.runningOnly
-      || sidebarFilters.pendingOnly
-      || sidebarFilters.unreadOnly
-      || sidebarFilters.xsOnly;
-    const itemPredicate = hasCriteriaFilter
-      ? (sess) => filterSessionsByCriteria([sess], {
-        filters: sidebarFilters,
-        showAutomationSessions,
-        runningSessionIds,
-        pendingPermissionSessionIds,
-        unreadSessionIds,
-        xsPendingBySession,
-        skipArchivedFilter: true,
-      }).length > 0
-      : null;
 
     for (const project of projectList) {
       const hash = project.hash;
@@ -1694,7 +1688,8 @@ export function UnifiedSidebar() {
         query: q,
         titleOf,
         showArchived: effectiveArchived,
-        predicate: itemPredicate,
+        basePredicate: branchBasePredicate,
+        predicate: branchCriteriaPredicate,
         prevChildrenCache: cacheMap,
       });
       map.set(hash, nested.topSessions);
@@ -1705,9 +1700,8 @@ export function UnifiedSidebar() {
     }
     return { map, hiddenAutoMap, childrenByHash, archivedParentIdsByHash, forceExpandByHash };
   }, [
-    sessionsByProject, sideBranchesById, sidebarFilters, archivedOpen, q, titleOf, pendingIds,
-    showAutomationSessions, runningSessionIds, pendingPermissionSessionIds,
-    unreadSessionIds, xsPendingBySession,
+    sessionsByProject, sideBranchesById, sidebarFilters.archivedOnly, archivedOpen, q, titleOf, pendingIds,
+    showAutomationSessions, branchBasePredicate, branchCriteriaPredicate,
   ]);
 
   const {

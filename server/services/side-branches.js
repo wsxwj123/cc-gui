@@ -779,8 +779,14 @@ export async function sweepMissingSideBranches({ force = false } = {}) {
   const worker = async () => {
     while (cursor < snapshot.length) {
       const item = snapshot[cursor++];
-      const file = path.join(projectsDir, item.projectHash, `${item.sessionId}.jsonl`);
+      const projDir = path.join(projectsDir, item.projectHash);
+      const file = path.join(projDir, `${item.sessionId}.jsonl`);
       try {
+        const dirSt = await lstat(projDir);
+        if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+          // 软链或非常规父目录绝不穿透探测，也不标记缺失或清除既有标记
+          continue;
+        }
         const st = await lstat(file);
         if (st.isSymbolicLink() || !st.isFile()) {
           // 软链或非常规文件绝不标记删除，也不清除既有缺失标记
@@ -1011,7 +1017,7 @@ async function onSideBranchTurnEnd(info) {
       });
       if (branchFile) {
         try {
-          const recs = await parseJsonl(branchFile);
+          const recs = await parseJsonl(branchFile, { regularOnly: true });
           replyText = extractLastTurnAssistantTextFromRecords(recs, REPORT_MAX_BYTES);
         } catch {
           replyText = '';

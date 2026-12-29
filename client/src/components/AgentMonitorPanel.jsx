@@ -15,6 +15,7 @@ import {
 import ErrorPlainText from './ErrorPlainText.jsx';
 import { usePanelScope } from './PanelScopeContext.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
+import { buildArchivedSessionIdSet } from '../utils/sessionMonitorState.js';
 import { stopNoOwnerNotice } from './tools/TaskCard.jsx';
 
 function fmtElapsed(ms) {
@@ -811,6 +812,8 @@ export function AgentMonitorPanel() {
   const provider = useStore((s) => s.currentProvider);
   const liveSubUsage = useStore((s) => s.liveSubUsage); // 直播补齐:完成即推来的子代理金额条目
   const sideBranchesById = useStore((s) => s.sideBranchesById);
+  const sessions = useStore((s) => s.sessions);
+  const selectedSession = useStore((s) => s.selectedSession);
   const customTitles = useStore((s) => s.customTitles);
   const autoTitles = useStore((s) => s.autoTitles);
   const runningSessionIds = useStore((s) => s.runningSessionIds);
@@ -818,11 +821,20 @@ export function AgentMonitorPanel() {
 
   const [stoppingBranchSid, setStoppingBranchSid] = useState(null);
 
+  const archivedSessionIds = useMemo(() => buildArchivedSessionIdSet({
+    sessions,
+    sessionsByProject,
+    paneSessions,
+    selectedSession,
+  }), [sessions, sessionsByProject, paneSessions, selectedSession]);
+
   const sideBranchList = useMemo(() => {
-    const arr = Object.values(sideBranchesById || {}).filter((b) => b && b.sessionId);
+    const arr = Object.values(sideBranchesById || {}).filter((b) => (
+      b && b.sessionId && !archivedSessionIds.has(String(b.sessionId).toLowerCase())
+    ));
     arr.sort((a, b) => (Date.parse(b.updatedAt || b.createdAt || '') || 0) - (Date.parse(a.updatedAt || a.createdAt || '') || 0));
     return arr;
-  }, [sideBranchesById]);
+  }, [sideBranchesById, archivedSessionIds]);
 
   const titleOfSessionId = (sid, projectHash) => {
     if (!sid) return '会话';
@@ -861,15 +873,29 @@ export function AgentMonitorPanel() {
         .filter((a) => a && typeof a.sessionId === 'string' && a.sessionId.toLowerCase() === low && a.pid)
         .map((a) => a.pid);
       if (pids.length === 0) {
-        const fresh = await fetchAgentsActiveFresh().catch(() => null);
+        const fresh = await fetchAgentsActiveFresh();
         pids = (fresh?.agents || [])
           .filter((a) => a && typeof a.sessionId === 'string' && a.sessionId.toLowerCase() === low && a.pid)
           .map((a) => a.pid);
       }
       const uniquePids = [...new Set(pids)];
-      for (const pid of uniquePids) {
-        await stop(pid, sid);
+      if (uniquePids.length === 0) {
+        useStore.getState().showSideBranchNotice({ tone: 'warn', text: '未找到运行中的支线进程，请刷新后重试' });
+        return;
       }
+      const failedErrors = [];
+      for (const pid of uniquePids) {
+        const res = await stop(pid, sid);
+        if (!res?.ok) failedErrors.push(res?.error || `停止进程 #${pid} 失败`);
+      }
+      if (failedErrors.length > 0) {
+        useStore.getState().showSideBranchNotice({ tone: 'error', text: `停止支线会话失败：${failedErrors.join('；')}` });
+      }
+    } catch (err) {
+      useStore.getState().showSideBranchNotice({
+        tone: 'error',
+        text: `停止支线会话失败：${err?.message || '请稍后重试'}`,
+      });
     } finally {
       if (mountedRef.current) setStoppingBranchSid(null);
     }
@@ -1134,15 +1160,24 @@ export function AgentMonitorPanel() {
   //                              sessions registry (covers cli-session agents)
   // Try chat-stop first; on 404 fall back to processes-kill.
   const stop = async (pid, sessionId) => {
-    if (!pid) return;
+    if (!pid) return { ok: false, error: '缺少进程标识' };
     setStoppingPid(pid);
+    let killed = false;
+    let errorMsg = '';
     try {
       // 进程管理区停止=全杀(hard):用户点名停这个进程,后台 shell 任务一并停。
       const r = await fetch(`/api/chat/${pid}/stop`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hard: true }) });
-      let killed = r.ok;
+      killed = r.ok;
       if (r.status === 404) {
         const kr = await fetch(`/api/processes/${pid}/kill`, { method: 'POST' });
         killed = kr.ok;
+        if (!kr.ok) {
+          const kd = await kr.json().catch(() => null);
+          errorMsg = kd?.error || `HTTP ${kr.status}`;
+        }
+      } else if (!r.ok) {
+        const rd = await r.json().catch(() => null);
+        errorMsg = rd?.error || `HTTP ${r.status}`;
       }
       // 停止链路 #2:从监控面板杀进程 = 流外杀点。本会话的 SSE 以 reader done 正常
       // 结束(finally turnAborted=false),taskManaged 子代理条目没有任何收尾路径 →
@@ -1153,10 +1188,14 @@ export function AgentMonitorPanel() {
         window.dispatchEvent(new CustomEvent('cgui:session-procs-killed', { detail: { sessionId } }));
       }
       await new Promise((r) => setTimeout(r, 400));
-      if (!mountedRef.current) return; // 卸载守卫:400ms 等待期间面板可能已关闭
+      if (!mountedRef.current) return { ok: killed, error: errorMsg }; // 卸载守卫:400ms 等待期间面板可能已关闭
       await fetchActive(true);
-    } catch {}
-    setStoppingPid(null);
+      return { ok: killed, error: errorMsg };
+    } catch (err) {
+      return { ok: false, error: err?.message || '网络异常' };
+    } finally {
+      if (mountedRef.current) setStoppingPid(null);
+    }
   };
 
   // Merge local + remote — local agents come from current stream's Task

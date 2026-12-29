@@ -4454,6 +4454,7 @@ async function handleChatPostInner(req, res, contCtx) {
   const disableResponseCompression = childEnv.CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION === '1';
   // r320:预计算工作区异步 FS 后经私有 Symbol 交给 chatCompatKey(保留 `const reuseKey = chatCompatKey({... genui, ...})` 形态以兼容既有单测源码锁)。
   const wsPre = await precomputeCompatWorkspaceFs(workingDir);
+  const initialReuseNoTools = effectiveNoTools;
   const reuseKey = chatCompatKey({
     workingDir, appendSystemPrompt: effectiveAppendSystemPrompt, promptSuggestions,
     mjOff: mcpjsonOff, mjNone: mcpjsonNoMcp,
@@ -5050,6 +5051,24 @@ async function handleChatPostInner(req, res, contCtx) {
       }
     }
   }
+  // r345: 若冷启等待阶段并发收紧为 noTools:true（含热复用转冷启路径），同步重算 compatKey，避免槽键缺失 noTools:1 导致后续切回 false 时误复用零工具槽。
+  const coldCompatKey = effectiveNoTools !== initialReuseNoTools
+    ? chatCompatKey({
+      workingDir, appendSystemPrompt: effectiveAppendSystemPrompt, promptSuggestions,
+      mjOff: mcpjsonOff, mjNone: mcpjsonNoMcp,
+      globalRead, dirs: [...dirSet].sort(),
+      maxBudgetUsd: budget,
+      acw: compatKeyAcwFingerprint(acwSettings, linkedWin),
+      ams: childEnv.CLAUDE_CODE_AUTO_MODE_SERVER ?? null,
+      amm: childEnv.CLAUDE_CODE_AUTO_MODE_MODEL ?? null,
+      genui,
+      headless: internal?.headless === true,
+      denyInsteadOfPrompting,
+      disableResponseCompression,
+      noTools: effectiveNoTools,
+      [COMPAT_WS_PRE]: wsPre,
+    })
+    : reuseKey;
   // r316: 冷启提交点核销续跑票据并强锁定 chosenMode === 'auto'（此前所有 409 busy 均不会焚票）。
   if (!commitContinuationTicketOrReject()) {
     abortPreparedSession();
@@ -5121,7 +5140,7 @@ async function handleChatPostInner(req, res, contCtx) {
     idle: false,             // 回合间保活等待下一条消息
     closing: false,          // 收尾中(stop/删除/配置变化),finalize 不得转 idle
     sdkMode: sdkPermMode,    // SDK 层权限模式(plan 热切时同步)
-    compatKey: reuseKey,     // 复用兼容键(含 settings.json mtime)
+    compatKey: coldCompatKey, // 复用兼容键(含 settings.json mtime 及冷启提交点最新 noTools)
     keepAlive: wantKeepAlive,
     turnSubagentSeen: false, // 本回合是否起过子代理(关流去抖判据,回合级重置)
     revived: false,          // 本回合是否经复活守卫从 idle 翻回活跃(看门狗判据,回合级重置)
@@ -6819,7 +6838,11 @@ export function retireRunningPermissiveSlots(sessionId) {
   for (const s of activeProcesses.values()) {
     if (!s || String(s.sessionId || '').toLowerCase() !== target) continue;
     if (s.closing || s.pumpEnded || s.exitCode !== null || s.idle) continue;
-    if (permissionClass(s.guiMode) === 'permissive' || permissionClass(s.permissionMode) === 'permissive') {
+    if (
+      permissionClass(s.guiMode) === 'permissive'
+      || permissionClass(s.permissionMode) === 'permissive'
+      || permissionClass(s.effectiveMode) === 'permissive'
+    ) {
       s.retireAfterTurn = true;
     }
   }
