@@ -70,7 +70,7 @@ export const SETTINGS_GROUPS = Object.freeze([
     items: [
       { id: 'general', label: '常规', icon: SlidersHorizontal },
       { id: 'appearance', label: '外观', icon: Palette },
-      { id: 'notifications', label: '通知与媒体', icon: BellOff },
+      { id: 'notifications', label: '通知', icon: BellOff },
       { id: 'shortcuts', label: '快捷键', icon: HelpCircle },
     ],
   },

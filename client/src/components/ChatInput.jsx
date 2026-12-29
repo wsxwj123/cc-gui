@@ -1609,11 +1609,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               <button
                 type="button"
                 onClick={() => {
-                  setGoalFolded((v) => {
-                    const nextFolded = !v;
-                    if (!nextFolded) { setMonitorOpen(false); setTodoFolded(true); setQueueFolded(true); }
-                    return nextFolded;
-                  });
+                  setGoalFolded((v) => !v);
                 }}
                 aria-pressed={!goalFolded}
                 title={goalFolded ? '展开目标条 (/goal)' : '收起目标条 (/goal)'}
@@ -1629,11 +1625,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               <button
                 type="button"
                 onClick={() => {
-                  setTodoFolded((v) => {
-                    const nextFolded = !v;
-                    if (!nextFolded) { setMonitorOpen(false); setGoalFolded(true); setQueueFolded(true); }
-                    return nextFolded;
-                  });
+                  setTodoFolded((v) => !v);
                 }}
                 aria-pressed={!todoFolded}
                 title={`已批准计划 (${visiblePlanCount}) — 点击切换展开/收起`}
@@ -1649,11 +1641,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               <button
                 type="button"
                 onClick={() => {
-                  setTodoFolded((v) => {
-                    const nextFolded = !v;
-                    if (!nextFolded) { setMonitorOpen(false); setGoalFolded(true); setQueueFolded(true); }
-                    return nextFolded;
-                  });
+                  setTodoFolded((v) => !v);
                 }}
                 aria-pressed={!todoFolded}
                 title={`待办任务 ${todoDone}/${todoTotal} — 点击切换展开/收起`}
@@ -1683,11 +1671,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               <button
                 type="button"
                 onClick={() => {
-                  setQueueFolded((v) => {
-                    const nextFolded = !v;
-                    if (!nextFolded) { setMonitorOpen(false); setGoalFolded(true); setTodoFolded(true); }
-                    return nextFolded;
-                  });
+                  setQueueFolded((v) => !v);
                 }}
                 aria-pressed={!queueFolded}
                 title={`排队消息 (${visibleQueueCount}) — 点击切换展开/收起`}

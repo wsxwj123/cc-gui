@@ -385,7 +385,7 @@ export function SidebarQuickPanelsExpanded({
             return (
               <li
                 key={id}
-                data-testid={`quick-panel-row-${id}`}
+                data-testid={`pinned-panel-row-${id}`}
                 data-panel-row-id={id}
                 className={`flex items-center gap-1 min-w-0 rounded-[8px] ${
                   isDragging ? 'ring-1 ring-accent bg-accent-subtle/30' : ''
