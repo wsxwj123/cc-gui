@@ -194,7 +194,7 @@ export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up
       )}
       <AnchoredPopover anchorRef={wrapRef} open={open}
         onRequestClose={(reason) => closeListbox(reason === 'escape')} drop={drop}
-        className="w-64 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] overflow-y-auto">
+        className="w-64 max-w-[calc(var(--app-w,100%)-1.5rem)] py-1 max-h-[calc(var(--app-h,100%)-6rem)] overflow-y-auto">
         <div className="px-3 py-1.5 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">权限模式 (--permission-mode)</div>
         <div role="listbox" aria-label="权限模式" onKeyDown={onListboxKeyDown}>
           {visibleModes.map((m, index) => {
@@ -1333,7 +1333,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         </div>
       )}
     <div className="chat-input-shell px-4 pt-2 pb-3">
-      <div ref={composerColRef} data-cgui="composer" className="max-w-[var(--content-max)] mx-auto relative">
+      <div ref={composerColRef} data-cgui="composer" data-tour={paneIsActive ? 'section-composer' : undefined} className="max-w-[var(--content-max)] mx-auto relative">
         {/* r349 M3: 绝对定位硬天花板向上抽屉栈（锚定胶囊栏正上方，展开/收起零推挤 Δy === 0.0px，
             React 条件渲染严格分离「必答阻断态」与「非阻断研发抽屉」保纯聊天零死锁） */}
         <div
@@ -1356,8 +1356,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
 
           {/* 排队列表迁入向上抽屉栈：点击「排队」胶囊向上展开，不推挤输入框 */}
           {!queueFolded && visibleQueueCount > 0 && (
-            <div data-testid="queue-bar" className="rounded-xl bg-[var(--cgui-surface-elevated)] border border-accent/25 shadow-popover text-[0.75rem] font-body overflow-hidden">
-              <div className="px-3 py-1.5 flex items-center gap-2 border-b border-accent/15 bg-accent/6">
+            <div data-testid="queue-bar" className="rounded-xl bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover text-[0.75rem] font-body overflow-hidden">
+              <div className="px-3 py-1.5 flex items-center gap-2 border-b border-canvas-deep bg-canvas-warm">
                 <Send size={11} className="text-accent shrink-0" />
                 <span className="text-ink-soft flex-1" title={QUEUE_BAR_NOTE}>
                   {queueItems.some((q) => q.steerState === 'needs-review' && q.holdReason)

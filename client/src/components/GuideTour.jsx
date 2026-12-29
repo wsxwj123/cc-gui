@@ -1,253 +1,276 @@
-// CK-3 / r275: 使用指引。逐个高亮界面功能按钮，下方浮出说明文字。
-// 目标元素通过 data-tour="<id>" 定位；找不到的步骤自动跳过（如无项目态 composer 不在 DOM）。
-// 顺序严格按双纵列通顶骨架从上到下、从左到右：
-//   一、双纵列通顶顶栏（侧栏开关与工作区 → 模型与布局组 → 系统组）
-//   二、左侧明文直列导航与「展开其余工具」（收起态切为主区顶栏左端 14 项工具菜单与独立设置/更新钮）
-//   三、左侧工作区折叠树（视图/Worktree/添加工作区/会话树/新建会话）
-//   四、左侧底栏（通用设置独立入口 → 版本号与双链路软件更新浮层）
-//   五、中央主会话区与输入区（融合顶栏/窗格头 → 状态胶囊与监控 → 输入框/权限/推理力度/附件/旁问）
-// 机制：步骤可带 enter（进入该步骤时 dispatch 的 window 事件，支持数组）——
-//  · cgui:tour-ensure-draft：无会话时在活跃窗格自动建 draft（App 监听；无项目则不建，步骤自动跳过）
-// enter 先派发再找锚点（draft 是异步渲染，给 3×150ms 重试），仍找不到才顺延跳过。
-import { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+// r352 M9: 5 大板块清晰导览。
+// 1. 不再逐个高亮细小图标按钮，不派发 cgui:tour-ensure-draft 强行篡改空首页状态；
+// 2. 5 大板块顺序固定，支持左栏收起态回退与右侧画布未开回退；
+// 3. 大板块防溢安全区定位 + resize/ResizeObserver 合批进单帧 rAF；
+// 4. Esc（preventDefault+stopPropagation+stopImmediatePropagation）与左右方向键翻页均过 isImeKeydown(e)。
+import { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { X, ArrowRight, ArrowLeft } from './Icon.jsx';
 import { isImeKeydown } from '../utils/imeGuard.js';
 
-function buildSteps(hasProject) {
-  // r325b 双纵列通顶空间导览动线：严格遵循「从上到下、从左到右、分块分组」——
-  //   一、双纵列通顶顶栏（侧栏开关与工作区 → 模型与布局组 → 系统组，自左向右）
-  //   二、左侧明文直列导航与「展开其余工具」（收起态切为主区顶栏左端 14 项工具菜单）
-  //   三、左侧工作区折叠树（头部工具组 → 会话树 → 新建会话）
-  //   四、左侧底栏（独立通用设置入口 → 版本号与统一软件更新浮层；收起态由顶栏左端独立设置/更新钮承接）
-  //   五、中央主会话区与输入区（融合顶栏/窗格头 → 状态胶囊与监控 → 输入框与工具行）
-  const steps = [
-    // ── ① 双纵列通顶 · 侧栏控制与工作区（从左到右）──────────────────
-    ['sidebar-toggle', '双纵列通顶 · 工作台导览', '展开 / 收起左侧栏', '切换左侧栏展开与完全收起释放全宽：展开态开关位于左栏顶区右端，收起态移至主区顶栏最左端，紧邻新建对话、画布入口、设置与更新入口。\n· 顶栏「外观 ⌄ → 界面」或快捷键 ⌘⇧C（Windows Ctrl+Shift+C）可随时切换「纯聊天」模式；左下角入口直达居中设置中心。'],
-    ['workspace-picker', '主区融合顶栏 · 工作区', '工作区 / Worktree 切换', '下拉快速切换当前工作区或 Git Worktree（自动隐藏已折叠目录），也可直接点底部「+ 浏览新文件夹…」导入本地目录；单窗格有会话时集成在顶栏面包屑父级。'],
+export const GUIDE_TOUR_STEPS = Object.freeze([
+  {
+    id: 'sidebar',
+    sels: ['section-sidebar', 'section-sidebar-collapsed'],
+    group: '板块 1 / 5',
+    title: '左侧栏 · 工作区与快捷工具',
+    desc: '新建对话（⌘N / Ctrl+N）、默认常驻「文件 / 自动化 / 浏览器」与「更多」9 项快捷入口（支持「自定义」增减排序）、工作区搜索与独立分支会话管理，以及底栏居中设置中心与软件更新。',
+  },
+  {
+    id: 'topbar',
+    sels: ['section-topbar'],
+    group: '板块 2 / 5',
+    title: '顶部工具栏 · 布局与外观',
+    desc: '切换工作区与 Provider、调节 1–6 分屏、远程控制与「外观」弹层（字体、配色、布局紧凑度、纯聊天模式 ⌘⇧C / Ctrl+Shift+C）；随时按 ⌘/ / Ctrl+/ 查看全部快捷键。',
+  },
+  {
+    id: 'main-chat',
+    sels: ['section-main-chat'],
+    group: '板块 3 / 5',
+    title: '主对话区 · 过程折叠与任务监控',
+    desc: '对话正文纯净呈现，思考与工具调用合并为同字号一行折叠组（展开呈 1px 细线时间线）；顶部查看上下文占用与检查点回滚；输入框上方胶囊向上展开纯不透明的会话监控、待办、计划与审批卡。',
+  },
+  {
+    id: 'composer',
+    sels: ['section-composer'],
+    group: '板块 4 / 5',
+    title: '输入区 · 模型、权限与附件',
+    desc: 'Enter 发送、Shift+Enter 换行；/ 呼出命令、@ 引用文件或会话，支持拖拽附件；底栏集中切换模型与思考强度、6 档权限模式与不写历史的旁问（/btw）。',
+  },
+  {
+    id: 'right-panel',
+    sels: ['section-right-panel', 'panel-settings'],
+    group: '板块 5 / 5',
+    title: '协作画布与设置中心',
+    desc: '文件、自动化、浏览器、终端、审查、产物、生图在右侧并排实时协作；扩展（MCP / 技能 / 插件）、Provider、电脑操控、用量、Agent、权限等 17 项配置集中收在居中设置中心（⌘, / Ctrl+,），支持跨组实时搜索。',
+  },
+]);
 
-    // ── ② 顶栏 · 模型与布局组（从左到右）────────────────────────
-    ['provider-selector', '顶栏 · 模型与布局', 'Provider 切换', '切换 API 服务来源：官方 Anthropic 与第三方中转一键切换，对新发的消息生效。\n· 增删改 / 测试 / 隐藏 / 导入在下拉底部「管理 Provider」弹窗。'],
-    ['dock-pane', '顶栏 · 模型与布局', '分屏数量（1–6）', '点击顶栏「分屏」按钮展开下拉自由切换 1–6 屏；按分屏数独立记忆比例，双击分隔线仅均分相邻两屏。\n· 窄窗自动先将右面板退让为浮动层，仍不足时无损收纳非活动分屏为顶部标签条。'],
+const TIP_W = 340;
+const EDGE_MARGIN = 16;
 
-    // ── ③ 顶栏 · 系统组（从左到右）──────────────────────────────
-    ['remote-control', '顶栏 · 系统组', '远程控制', '用手机 Claude App 同账号接管当前会话（需先发送一条消息创建会话，且仅官方 Anthropic 端点可用）。\n· 激活后输入框锁定防双写，再点一次收回控制。'],
-    ['theme-toggle', '顶栏 · 系统组', '外观与纯聊天', '顶部切换浅色/深色/跟随系统，下方「字体 / 配色 / 界面 / 皮肤」四选项卡与设置中心完全同源。\n· 切换「纯聊天」模式请通过「外观 ⌄ → 界面 → 聊天模式（纯聊天）」或按 ⌘⇧C（Windows Ctrl+Shift+C）；同时支持空间呼吸密度、头像、简洁首页、加载动画与重置列宽。'],
-    ['help', '顶栏 · 系统组', '使用指引 & 快捷键', '随时点击这里从头按分区重看指引；按 Cmd/Ctrl+/ 打开快捷键速查表（支持切会话、切窗格、面板直达）。'],
-
-    // ── ④ 左侧栏 / 收起态顶栏 · 新建对话与快捷导航（从上到下）────────────────
-    ['sidebar-new-session', '左侧栏 · 新建对话', '快速新建对话', '随时在当前聚焦窗格新建草稿会话（快捷键 Cmd/Ctrl+N）；展开态位于左栏顶区下方通栏，收起态自动切换为主区顶栏左端紧凑新建按钮。'],
-    ['panel-dock', '左侧栏 · 快捷导航', '6 项实时并排画布导航', '展开态以左图标+右简洁中文名直列展示 6 项实时并排画布（默认常驻文件 / 终端 / 审查 / 浏览器，展开区含产物 / 生图）；收起左栏后在主区顶栏左端化为紧凑回退入口组。\n· 快捷键 Cmd/Ctrl+1..3 开关文件/终端/审查，Cmd/Ctrl+4 开关向上会话监控抽屉，Cmd/Ctrl+5..9 直达设置对应页。'],
-    ['quick-panels-more', '左侧栏 · 实时画布导航', '展开其余画布与自定义固定', '点击「展开其余画布」原地呈现双列胶囊；点右侧常驻「自定义」可自由勾选固定 0..6 项、拖拽/键盘重排或恢复默认（全 6 项常驻时自动隐藏折叠行）。'],
-
-    // ── ⑤ 左侧栏 · 工作区折叠树（从左到右、从上到下）────────────
-    ['sidebar-view', '左侧栏 · 工作区树', '分组与排序', '切换会话列表组织方式：按工作区折叠树或全工作区单列表平铺，支持按最近更新或桌面端拖拽手动排序。'],
-    ['sidebar-wt', '左侧栏 · 工作区树', 'Worktree 显示开关', '一键显示或隐藏 Git Worktree 衍生工作区，避免主列表过于冗长。'],
-    ['add-project', '左侧栏 · 工作区树', '添加工作区（+ 新建）', '把本地文件夹加入侧栏作为新工作区；侧栏拖窄时头部三个按钮会整组原子退化为纯图标。'],
-    ['sidebar-list', '左侧栏 · 工作区树', '工作区与会话树', '顶部搜索框同时搜工作区、会话标题与消息全文；点击工作区行展开/折叠会话，点击具体会话载入当前聚焦窗格。\n· 悬停工作区行或会话行可使用「+」新建与「⋯」置顶 / 重命名 / 分支 / 归档 / 删除。'],
-  ];
-
-  if (hasProject) {
-    steps.push(
-      ['new-session', '左侧栏 · 工作区树', '工作区内新建会话', '点击工作区行的「+」（或按 Cmd/Ctrl+N）新建草稿会话；也可在「⋯」里创建隔离的 Git Worktree 会话。'],
-    );
+function findVisibleEl(sels) {
+  const list = Array.isArray(sels) ? sels : [sels];
+  for (const sel of list) {
+    const nodes = document.querySelectorAll(`[data-tour="${sel}"]`);
+    for (const el of nodes) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) return el;
+    }
   }
-
-  // ── ⑥ 左侧栏底栏 / 收起态顶栏（通用设置 → 软件更新浮层）───
-  steps.push(
-    ['panel-settings', '左侧栏 · 底栏', '居中设置中心', '点击打开居中悬浮设置中心（快捷键 ⌘, / Ctrl+,）：按「偏好 / 智能体 / 集成 / 系统 / 数据与项目 / 关于」6 组 18 项归类，支持跨组实时搜索、主从分栏与窗口自由缩放；收起左栏时顶栏左端同步保留设置入口。'],
-    ['version-update', '左侧栏 · 底栏', '版本号与统一软件更新', '常驻展示当前版本号与更新状态，点击弹出毛玻璃「软件更新」浮层（并列桌面客户端与 Claude Code CLI 更新、直达「关于」与安装通道切换）；收起左栏时由主区顶栏左端兜底触发。\n· 关闭浮层或切换面板不中断后台下载；更新就绪时若有运行中会话会先做二次确认保护。'],
-
-    // ── ⑦ 中央主会话区与输入区（从上到下）────────────────────────
-    ['ctx-badge', '主会话区 · 会话头', '上下文占用徽章', '显示当前上下文占用与窗口占比，点击查看 /context 分项组成、曾用模型史与会话累计费用口径。'],
-    ['session-menu', '主会话区 · 会话头', '会话更多菜单（⋮）', '导出 Markdown、Checkpoint 检查点时间线回滚（先预演变更文件再还原）、兼容体检清理与跨会话接收设置。'],
-    ['session-monitor', '主会话区 · 状态胶囊', '会话监控与状态条', '点击最左侧「会话监控」原地向上展开当前会话绑定的子代理与后台命令行列表（支持看详情、看日志、单卡停止与终止）。\n· 同排按需显示目标 / 计划 / 待办 / 跨会话 / 排队 / 审批胶囊：待审批与跨会话消息默认展开，点胶囊可一键收起或恢复。', 'cgui:tour-ensure-draft'],
-    ['composer', '主会话区 · 输入框', '消息输入框', 'Enter 发送、Shift+Enter 换行；输入 / 打开斜杠命令，输入 @ 引用文件或其他会话；支持拖放图片、PDF 与 Office 文件。\n· 回复生成中发送会自动入队；每条回复底部会显示输入/输出 Token、平均输出速率（tok/s）与费用。', 'cgui:tour-ensure-draft'],
-    ['model-selector', '主会话区 · 输入框', '模型与思考强度', '单入口点击后在轻菜单中选择模型、1M 上下文与思考强度（低 / 中 / 高 / 极高 / 极限），按模型能力自动过滤支持档位，分屏时各窗格独立记忆。\n· 支持搜索、手填自定义模型 ID 与「拉取最新」勾选目录。', 'cgui:tour-ensure-draft'],
-    ['mode-selector', '主会话区 · 输入框', '权限模式（6 档）', '控制 AI 执行动作前是否询问你（按会话独立记忆）：\n· 逐步确认 / 接受编辑 / 规划 / 自动 / 不打扰 / 放任 6 档完整保留。\n· 「自动」由审核模型逐动作判定；「放任」跳过全部确认卡（仅建议隔离环境）。', 'cgui:tour-ensure-draft'],
-    ['attach', '主会话区 · 输入框', '附件导入', '添加图片、PDF、Office 文档或代码文件到本条消息；图片附件可单击灯箱放大查看。', 'cgui:tour-ensure-draft'],
-    ['aside', '主会话区 · 输入框', '旁问（/btw）', '不打断当前主线工作、不写入主会话历史的临时提问浮窗，适合在 AI 运行长任务时顺手查资料。', 'cgui:tour-ensure-draft'],
-  );
-
-  return steps.map(([sel, group, title, desc, enter]) => ({ sel, group, title, desc, enter }));
+  return null;
 }
 
-const TIP_W = 300;
-const findEl = (sel) => {
-  const el = document.querySelector(`[data-tour="${sel}"]`);
-  return (el && el.getBoundingClientRect().width > 0) ? el : null;
-};
-const fireEnter = (step) => {
-  if (!step?.enter) return false;
-  for (const ev of [].concat(step.enter)) window.dispatchEvent(new CustomEvent(ev));
-  return true;
-};
-
-// modal=false:非模态引导(自动弹出的首启导览用)—— 不渲染全屏暗区拦截层,
-// 顶栏等控件保持可点(黑盒合同:顶栏「终端」等入口必须始终可操作);
-// 说明卡/高亮框照常展示。modal=true(默认):手动打开,点暗区跳过,模态教学。
-export function GuideTour({ open, onClose, hasProject, modal = true }) {
-  const steps = useMemo(() => buildSteps(hasProject), [hasProject]);
+export function GuideTour({ open, onClose, modal = true }) {
+  const steps = GUIDE_TOUR_STEPS;
   const [i, setI] = useState(0);
   const [rect, setRect] = useState(null);
-  const [pos, setPos] = useState(null);     // 说明卡定位 {top,left},经实测夹取后才显
+  const [pos, setPos] = useState(null);
   const overlayRef = useRef(null);
   const tipRef = useRef(null);
-  // 问号导引 = 纯逐步(下一步/上一步),高亮【不随鼠标动】,逐个介绍界面功能。
 
-  // 开:回到第 1 步(rect 由下面的定位 effect 设)。关:清残留 rect/pos —— 否则下次重开
-  // 的首帧会用到上一轮的旧 i/rect,而 steps 长度随 hasProject 变,旧 i 越界 →
-  // steps[i] 为 undefined → 渲染抛错整页白屏(用户报:返回初始界面再点指引白屏)。
   useEffect(() => {
     if (open) setI(0);
     else { setRect(null); setPos(null); }
   }, [open]);
 
-  // Esc 单层关闭使用指引（组字态放行，不穿透底层快捷键）
+  // Esc 单层关闭（不穿透底层弹窗）+ ArrowRight / ArrowLeft 翻页，均经 isImeKeydown 放行组字态
   useEffect(() => {
     if (!open) return undefined;
-    const onGuideEsc = (e) => {
-      if (e.key !== 'Escape' || isImeKeydown(e)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      onClose?.();
-    };
-    window.addEventListener('keydown', onGuideEsc, true);
-    return () => window.removeEventListener('keydown', onGuideEsc, true);
-  }, [open, onClose]);
-
-  // 定位当前步骤目标。P2.6:先派发 enter(建 draft/开菜单/开 rail 都是异步渲染),
-  // 给 3×150ms 重试等锚点出现;仍找不到才顺延到下一个有效步骤,全部找不到则结束。
-  useLayoutEffect(() => {
-    if (!open) return;
-    const step = steps[i];
-    if (!step) { onClose(); return; }
-    fireEnter(step);
-    let cancelled = false;
-    let tries = 0;
-    let retryTimer = null;
-    const resolve = () => {
-      if (cancelled) return;
-      const el = findEl(step.sel);
-      if (!el) {
-        if (tries < 3) { tries++; retryTimer = setTimeout(resolve, 150); return; }
-        // 锚点确实不在(如无项目态的 composer 系步骤)→ 顺延到下一个存在的步骤。
-        let idx = i + 1;
-        while (idx < steps.length && !findEl(steps[idx].sel) && !steps[idx].enter) idx++;
-        if (idx >= steps.length) { onClose(); return; }
-        setI(idx);
+    const onGuideKeydown = (e) => {
+      if (isImeKeydown(e)) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation?.();
+        onClose?.();
         return;
       }
-      el.scrollIntoView({ block: 'nearest' });
-      setRect(el.getBoundingClientRect());
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        e.stopPropagation();
+        setI((cur) => {
+          if (cur >= steps.length - 1) {
+            onClose?.();
+            return cur;
+          }
+          return cur + 1;
+        });
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        e.stopPropagation();
+        setI((cur) => Math.max(0, cur - 1));
+      }
     };
-    resolve();
-    const update = () => { const el = findEl(step.sel); if (el) setRect(el.getBoundingClientRect()); };
-    // enter 引发的展开动画落定后补量一次高亮框。
-    const remeasure = step.enter ? setTimeout(update, 320) : null;
-    window.addEventListener('resize', update);
+    window.addEventListener('keydown', onGuideKeydown, true);
+    return () => window.removeEventListener('keydown', onGuideKeydown, true);
+  }, [open, onClose, steps.length]);
+
+  // 定位当前板块元素：resize 与 ResizeObserver 合批进单帧 rAF，卸载时 cancelAnimationFrame
+  useLayoutEffect(() => {
+    if (!open) return undefined;
+    const step = steps[i];
+    if (!step) { onClose?.(); return undefined; }
+
+    let rafId = 0;
+    let targetEl = null;
+    let ro = null;
+
+    const measure = () => {
+      const el = findVisibleEl(step.sels);
+      if (!el) {
+        let nextIdx = i + 1;
+        while (nextIdx < steps.length && !findVisibleEl(steps[nextIdx].sels)) nextIdx++;
+        if (nextIdx >= steps.length) { onClose?.(); return; }
+        setI(nextIdx);
+        return;
+      }
+      targetEl = el;
+      const r = el.getBoundingClientRect();
+      setRect({ top: r.top, left: r.left, right: r.right, bottom: r.bottom, width: r.width, height: r.height });
+    };
+
+    const scheduleMeasure = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        measure();
+      });
+    };
+
+    measure();
+    window.addEventListener('resize', scheduleMeasure);
+    if (typeof ResizeObserver !== 'undefined' && targetEl) {
+      ro = new ResizeObserver(scheduleMeasure);
+      ro.observe(targetEl);
+    }
     return () => {
-      cancelled = true;
-      window.removeEventListener('resize', update);
-      if (retryTimer) clearTimeout(retryTimer);
-      if (remeasure) clearTimeout(remeasure);
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', scheduleMeasure);
+      ro?.disconnect();
     };
   }, [open, i, steps, onClose]);
 
-  // 说明卡定位。关键:<html> 有 font-scale `zoom`(如 1.2),getBoundingClientRect 返回
-  // 的是缩放后的实际像素,而写进 style 的 top/left 会被浏览器再 ×zoom 渲染 —— 直接拿
-  // rect 值当 style 用会二次放大、大坐标处溢出。所以:先在「实际像素」空间夹取(目标下方/
-  // 上方/贴边),最后把结果 ÷zoom 还原成 style 值。测完才显(避免闪现)。
+  // 大板块防溢定位算法：外侧放得下贴外侧，大容器占满中段时稳妥落在内侧安全区（距四边 >= 16px，÷ zoom 校正）
   useLayoutEffect(() => {
     if (!open || !rect || !overlayRef.current || !tipRef.current) return;
-    const vp = overlayRef.current.getBoundingClientRect(); // 视口(实际像素)
+    const vp = overlayRef.current.getBoundingClientRect();
     const zoom = vp.width / (overlayRef.current.offsetWidth || vp.width) || 1;
-    const tip = tipRef.current.getBoundingClientRect();    // 卡片实际尺寸
-    const M = 10;
-    const left = Math.max(vp.left + M, Math.min(rect.left, vp.right - tip.width - M));
+    const tip = tipRef.current.getBoundingClientRect();
+    const M = EDGE_MARGIN;
+    const clampLeft = (x) => Math.max(vp.left + M, Math.min(x, vp.right - tip.width - M));
+    const clampTop = (y) => Math.max(vp.top + M, Math.min(y, vp.bottom - tip.height - M));
+
+    let left = clampLeft(rect.left);
     let top;
-    if (rect.bottom + M + tip.height <= vp.bottom - M) top = rect.bottom + M;
-    else if (rect.top - M - tip.height >= vp.top + M) top = rect.top - M - tip.height;
-    else top = Math.max(vp.top + M, vp.bottom - tip.height - M);
+    if (rect.bottom + M + tip.height <= vp.bottom - M) {
+      top = rect.bottom + M;
+    } else if (rect.top - M - tip.height >= vp.top + M) {
+      top = rect.top - M - tip.height;
+    } else if (rect.right + M + tip.width <= vp.right - M) {
+      left = clampLeft(rect.right + M);
+      top = clampTop(rect.top + 20);
+    } else if (rect.left - M - tip.width >= vp.left + M) {
+      left = clampLeft(rect.left - M - tip.width);
+      top = clampTop(rect.top + 20);
+    } else {
+      // 目标板块占满屏幕中段（如主对话区）：落在板块内侧右上安全区或下方居中安全区
+      left = clampLeft(rect.right - tip.width - M);
+      top = clampTop(rect.top + M + 8);
+    }
     setPos({ top: top / zoom, left: left / zoom, zoom });
   }, [open, rect, i]);
 
-  // 兜底看门狗:目标元素中途消失(rail 被点收起 / 布局变化)时 rect/pos 残留,全屏遮罩
-  // 会把整页锁死(preview 实测过"顶栏全点不动")。定期验证当前目标仍在且可见:
-  //  · 失效且该步带 enter → 先重派 enter(重开 rail/菜单)给两轮机会,不立即跳过;
-  //  · 仍失效 / 无 enter → 顺延到下一个有效步骤,全部无效直接结束 tour。
-  // 失败方向 = 宁可结束指引也不能锁死界面。
-  const missRef = useRef(0);
-  useEffect(() => { missRef.current = 0; }, [i, open]);
-  useEffect(() => {
-    if (!open) return;
-    const timer = setInterval(() => {
-      const step = steps[i];
-      if (!step) { onClose(); return; }
-      if (findEl(step.sel)) { missRef.current = 0; return; }
-      missRef.current++;
-      if (missRef.current <= 2 && fireEnter(step)) return; // 重开展开态,下一轮再验
-      let idx = i + 1;
-      while (idx < steps.length && !findEl(steps[idx].sel) && !steps[idx].enter) idx++;
-      if (idx >= steps.length) onClose();
-      else setI(idx);
-    }, 600);
-    return () => clearInterval(timer);
-  }, [open, i, steps, onClose]);
-
   const step = steps[i];
-  // !step 兜底:tour 开着时 hasProject 变化使 steps 变短、i 越界 → 不渲染(定位 effect 会纠正 i)。
   if (!open || !rect || !step) return null;
   const last = i === steps.length - 1;
-  const pad = 6;
-  // 高亮框同样要 ÷zoom(style 值会被 ×zoom 渲染),否则下方/右侧元素的圈会整体偏移。
+  const pad = 4;
   const z = pos?.zoom || 1;
-  const spot = { top: (rect.top - pad) / z, left: (rect.left - pad) / z, width: (rect.width + pad * 2) / z, height: (rect.height + pad * 2) / z };
+  const spot = {
+    top: Math.max(2, (rect.top - pad) / z),
+    left: Math.max(2, (rect.left - pad) / z),
+    width: Math.max(16, (rect.width + pad * 2) / z),
+    height: Math.max(16, (rect.height + pad * 2) / z),
+  };
 
   return (
-    // 根容器 pointer-events-none:遮罩是否拦截由下面的点击层单独控制,
-    // 说明卡未定位完成(pos 为空 = 卡片不可见)时不拦任何点击,防锁死。
-    <div ref={overlayRef} className="fixed inset-0 z-[400] pointer-events-none">
-      {/* 高亮框 + 四周压暗(box-shadow 撑满屏) */}
-      <div style={{ position: 'fixed', ...spot, borderRadius: 10, boxShadow: '0 0 0 9999px rgba(0,0,0,0.55)', transition: 'top .15s, left .15s, width .15s, height .15s' }}
-        className="ring-2 ring-accent pointer-events-none" />
-      {/* 点暗区跳过 —— 只在说明卡真实可见时才拦截整页点击;非模态(auto)不拦截 */}
+    <div ref={overlayRef} data-testid="guide-tour" className="fixed inset-0 z-[400] pointer-events-none">
+      <div
+        style={{
+          position: 'fixed',
+          ...spot,
+          borderRadius: 10,
+          boxShadow: '0 0 0 9999px rgba(0,0,0,0.48)',
+          transition: 'top .15s, left .15s, width .15s, height .15s',
+        }}
+        className="ring-2 ring-accent pointer-events-none"
+      />
       {modal && pos && <div className="absolute inset-0 pointer-events-auto" onClick={onClose} />}
-      {/* 说明卡 */}
       <div
         ref={tipRef}
         role="dialog"
         aria-label="使用指引"
-        style={{ position: 'fixed', width: TIP_W, top: pos?.top ?? 0, left: pos?.left ?? 0, visibility: pos ? 'visible' : 'hidden', zIndex: 5 }}
-        className="bg-canvas border border-canvas-deep rounded-panel shadow-popover p-4 animate-glass-rise pointer-events-auto"
+        data-testid="guide-tour-card"
+        style={{
+          position: 'fixed',
+          width: TIP_W,
+          top: pos?.top ?? 0,
+          left: pos?.left ?? 0,
+          visibility: pos ? 'visible' : 'hidden',
+          zIndex: 5,
+        }}
+        className="bg-[var(--cgui-surface-opaque)] border border-canvas-deep rounded-panel shadow-popover p-4 animate-fade-in pointer-events-auto"
       >
-        {step.group && (
-          <div className="mb-1">
-            <span className="inline-block px-1.5 py-0.5 rounded bg-accent/10 text-accent text-[0.75rem] font-mono">
-              {step.group}
+        <div className="flex items-center justify-between gap-2 mb-1.5">
+          <span className="inline-block px-1.5 py-0.5 rounded bg-accent/10 text-accent text-[var(--fs-meta)] font-mono">
+            {step.group}
+          </span>
+          <div className="flex items-center gap-2">
+            <span data-testid="guide-tour-progress" className="text-[var(--fs-meta)] text-ink-faint font-mono">
+              {i + 1}/{steps.length}
             </span>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-0.5 text-ink-faint hover:text-ink shrink-0"
+              title="关闭指引 (Esc)"
+              aria-label="关闭指引"
+            >
+              <X size={14} />
+            </button>
           </div>
-        )}
-        <div className="flex items-center gap-2 mb-1.5">
-          <span className="text-[0.8125rem] font-display font-semibold text-ink flex-1">{step.title}</span>
-          <span className="text-[0.75rem] text-ink-faint font-mono shrink-0">{i + 1}/{steps.length}</span>
-          <button onClick={onClose} className="text-ink-faint hover:text-ink shrink-0" title="关闭指引"><X size={14} /></button>
         </div>
-        <div className="text-[0.8125rem] text-ink-muted font-body leading-relaxed mb-3 whitespace-pre-line">{step.desc}</div>
+        <div className="text-[var(--fs-title)] font-display font-semibold text-ink mb-2">
+          {step.title}
+        </div>
+        <div className="text-[var(--fs-ui)] text-ink-muted font-body leading-relaxed mb-4 whitespace-pre-line">
+          {step.desc}
+        </div>
         <div className="flex items-center gap-2">
-          <button onClick={onClose} className="text-[0.75rem] text-ink-faint hover:text-ink mr-auto">跳过</button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-[var(--fs-meta)] text-ink-faint hover:text-ink mr-auto font-body"
+          >
+            跳过
+          </button>
           {i > 0 && (
-            <button onClick={() => {
-                let prev = i - 1;
-                while (prev > 0 && !findEl(steps[prev].sel) && !steps[prev].enter) prev--;
-                setI(prev);
-              }}
-              className="px-2 py-1 text-[0.75rem] rounded border border-canvas-deep text-ink-soft hover:bg-canvas-deep flex items-center gap-1">
-              <ArrowLeft size={11} />上一步
+            <button
+              type="button"
+              onClick={() => setI((cur) => Math.max(0, cur - 1))}
+              className="h-7 px-2.5 text-[var(--fs-meta)] rounded-md border border-canvas-deep text-ink-soft hover:bg-canvas-warm flex items-center gap-1 font-body"
+            >
+              <ArrowLeft size={14} />
+              <span>上一步</span>
             </button>
           )}
-          <button onClick={() => (last ? onClose() : setI(i + 1))}
-            className="px-2.5 py-1 text-[0.75rem] rounded bg-accent text-on-accent hover:bg-accent/90 flex items-center gap-1">
-            {last ? '完成' : <>下一步<ArrowRight size={11} /></>}
+          <button
+            type="button"
+            onClick={() => (last ? onClose?.() : setI((cur) => Math.min(steps.length - 1, cur + 1)))}
+            className="h-7 px-3 text-[var(--fs-meta)] rounded-md bg-accent text-on-accent hover:bg-accent/90 flex items-center gap-1 font-body"
+          >
+            {last ? '完成' : <><span>下一步</span><ArrowRight size={14} /></>}
           </button>
         </div>
       </div>

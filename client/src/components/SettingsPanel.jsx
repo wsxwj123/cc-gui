@@ -842,7 +842,7 @@ export function SettingsPanel({
           <RestrictedWriteFieldset
             restricted={isRestrictedTunnel}
             notice="公网受限模式下禁止修改会话同步策略与记忆文件。"
-            className="max-w-[880px]"
+            className="max-w-[780px]"
           >
             <div className="space-y-4">
               <SessionTab settings={settings} onSave={save} onEnvPatch={envPatch} saving={saving} />
@@ -906,7 +906,7 @@ export function SettingsPanel({
           <RestrictedWriteFieldset
             restricted={isRestrictedTunnel}
             notice="公网受限模式下禁止修改默认权限模式、权限规则与审批策略。"
-            className="max-w-[820px]"
+            className="max-w-[780px]"
           >
             <div className="space-y-4">
               <div id="set-permissions"><PermissionsTab settings={settings} onPermissionsUpdated={handlePermissionsUpdated} saving={saving} saved={saved} /></div>
@@ -919,7 +919,7 @@ export function SettingsPanel({
           <RestrictedWriteFieldset
             restricted={isRestrictedTunnel}
             notice="公网受限模式下禁止修改 Hooks 脚本与 Git 偏好配置。"
-            className="max-w-[820px]"
+            className="max-w-[780px]"
           >
             <div className="space-y-4">
               <div id="set-hooks"><HooksTab settings={settings} onSave={save} saving={saving} saved={saved} /></div>
@@ -929,7 +929,7 @@ export function SettingsPanel({
         );
       case 'runtime':
         return (
-          <div className="space-y-4 max-w-[860px]">
+          <div className="space-y-4 max-w-[780px]">
             <RestrictedWriteFieldset
               restricted={isRestrictedTunnel}
               notice="公网受限模式下禁止执行本机环境安装、医生体检与终止进程操作。"
@@ -965,7 +965,7 @@ export function SettingsPanel({
         );
       case 'data':
         return (
-          <div className="max-w-[860px]">
+          <div className="max-w-[780px]">
             <SettingsArchivedDataTab
               isRestricted={isRestrictedTunnel}
               redactedForTunnel={redactedForTunnel}
@@ -996,7 +996,7 @@ export function SettingsPanel({
         );
       case 'about':
         return (
-          <div className="max-w-[820px]">
+          <div className="max-w-[780px]">
             <SettingsAboutTab
               isLocal={isLocal}
               isRestricted={isRestrictedTunnel}
@@ -1397,9 +1397,9 @@ function NetworkTab() {
       )}
 
       {lanOn && (
-        <div className="flex items-start gap-2 text-[0.75rem] text-ink-soft bg-canvas-warm rounded-lg p-2.5 font-body leading-relaxed">
+        <div className="flex items-start gap-2 text-[var(--fs-meta)] text-ink-soft bg-canvas-warm rounded-lg p-2.5 font-body leading-relaxed">
           <AlertCircle size={14} className="mt-0.5 shrink-0 text-accent" />
-          <span>外部访问需密码登录；本机 127.0.0.1 始终免密。注意裸局域网 HTTP 下密码为明文传输——<b>优先走 Tailscale（已加密），勿暴露到公网或公共 WiFi</b>。</span>
+          <span>开启后可通过局域网访问本机，请设置强口令并优先走 Tailscale。</span>
         </div>
       )}
 
@@ -1415,11 +1415,8 @@ function NetworkTab() {
         {msg && <span className="text-[0.75rem] text-success font-body">{msg}</span>}
         {err && <span className="text-[0.75rem] text-error font-body">{err}</span>}
       </div>
-      <p className="text-[0.75rem] text-ink-faint font-body">
-        配置写入 <span className="font-mono">~/.claude-gui/network.json</span>。
-        {cfg.canRestart
-          ? '点「重启 / 应用绑定」即可生效：GUI 双击启动走运行时切换（不重启进程，页面会自动刷新重连），命令行守护脚本走整进程重启。注：GUI 双击启动下改「端口」需重装应用才生效（只切换局域网开关可即时生效）。'
-          : '当前未用守护脚本或 GUI 启动，「重启」不可用——请用项目根目录的 gui.command 启动 GUI。'}
+      <p className="text-[var(--fs-meta)] text-ink-faint font-body">
+        保存至 <span className="font-mono">~/.claude-gui/network.json</span>，重启后生效。
       </p>
     </div>
   );
@@ -1576,10 +1573,9 @@ function StorageTab() {
 
   return (
     <div className="space-y-3">
-      <div data-testid="histbak-rules" className="text-[0.75rem] text-ink-faint font-body leading-relaxed bg-canvas-warm border border-canvas-deep rounded-lg p-2.5 space-y-1">
-        <p><b>这是什么:</b>回退、压缩片段、体检与清理、去掉思考块等操作改写会话记录之前,会把整份会话记录复制一份,放在会话记录所在的目录里(文件名含 <code className="font-mono">.histbak-</code> 或 <code className="font-mono">.bak</code>)。</p>
-        <p><b>自动清理:</b>{`只保留 ${maxAgeDays} 天内的,每个会话最多保留最近 ${maxPerSession} 份;会话记录已不在的,它的备份也会删除;删除会话时,它的备份一并删除。应用启动后清理一次,运行期间定时检查。文件名以 `}<code className="font-mono">.jsonl.bak</code> 结尾的不自动清理,只能在这里手动删除。</p>
-        <p><b>这里的删除是直接删除,不进废纸篓,删了找不回;</b>不影响会话记录本身。</p>
+      <div data-testid="histbak-rules" className="text-[var(--fs-meta)] text-ink-faint font-body leading-relaxed settings-group-card space-y-1">
+        <p>{`改写历史前自动备份（保留 ${maxAgeDays} 天、每会话最多 ${maxPerSession} 份；`}<code className="font-mono">.jsonl.bak</code> 需手动删除）。</p>
+        <p className="text-ink-muted"><b>删除后无法恢复本地记录，请先确认无需留档。</b></p>
       </div>
 
       <div className="flex items-center justify-between gap-3">
@@ -2010,10 +2006,10 @@ function DesktopNotifyToggle() {
     try { localStorage.setItem(NOTIFY_PREF_KEY, v ? '1' : '0'); } catch {}
   };
   return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
+    <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">桌面通知<EffectBadge level="immediate" /></div>
-        <div className="text-[0.75rem] text-ink-faint font-body">后台代理或权限请求等待处理、且窗口不在前台时,发送系统通知。同一件事 60 秒内只发一次,60 秒内超过 3 条时其余合并为一条。窗口在前台不发。若系统设置里关闭了本应用的通知权限,此开关无效。</div>
+        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">桌面通知<EffectBadge level="immediate" /></div>
+        <div className="text-[var(--fs-meta)] text-ink-faint font-body">窗口在后台时发送系统提醒。</div>
       </div>
       <button onClick={toggle}
         className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${on ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -2181,11 +2177,9 @@ function ScreenshotHotkeyPicker() {
         </div>
       ) : (
         <>
-          {err && <div className="text-[0.75rem] text-red-500 font-body mt-1.5">{err}</div>}
-          <div className="text-[0.75rem] text-ink-faint font-body mt-1.5 leading-snug">
-            按下热键触发截图（macOS 框选区域或点击窗口，Windows 抓取主屏），截图自动加入当前会话输入框，完成后 GUI 回到前台。
-            触发时不会抢占前台，避免盖住要截的目标窗口。修改后立即生效，无需重启。修改快捷键需按含 Cmd/Ctrl/Alt/Shift 的组合键，Esc 取消录制。
-            macOS 首次截图需在 系统设置 → 隐私与安全性 → 屏幕录制 勾选当前桌面应用。
+          {err && <div className="text-[var(--fs-meta)] text-red-500 font-body mt-1.5">{err}</div>}
+          <div className="text-[var(--fs-meta)] text-ink-faint font-body mt-1.5 leading-snug">
+            按下组合键截图并插入当前输入框，即时生效。
           </div>
         </>
       )}
@@ -2391,11 +2385,11 @@ function PersistentChatToggle() {
   };
   const shownIdle = idle || '1h';
   return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg">
-      <div className="px-3 py-2.5 flex items-center gap-3">
+    <div className="settings-group-card space-y-2">
+      <div className="flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">会话常驻进程<EffectBadge level="immediate" /></div>
-          <div className="text-[0.75rem] text-ink-faint font-body">回合结束后保留 CLI 进程,同一会话的下一条消息直接复用,省掉每回合的进程冷启动与 MCP 重启(约 5 秒),响应更快、第三方缓存更稳。切换模型/思考强度/provider 时自动重开进程。{shownIdle === 'never' ? '空闲时不自动回收进程。' : `空闲超过 ${keepAliveIdleLabel(shownIdle)} 自动回收。`}</div>
+          <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">会话常驻进程<EffectBadge level="immediate" /></div>
+          <div className="text-[var(--fs-meta)] text-ink-faint font-body">回合后复用 CLI 进程，免去每轮冷启动。</div>
         </div>
         <button onClick={() => setOn(!on)}
           className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${on ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -2403,15 +2397,17 @@ function PersistentChatToggle() {
           <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${on ? 'left-[18px]' : 'left-0.5'}`} />
         </button>
       </div>
-      <div className="px-3 pb-2.5 flex items-center gap-2">
-        <span className="text-[0.75rem] text-ink font-body shrink-0">空闲回收</span>
+      <div className="flex items-center gap-2">
+        <span className="text-[var(--fs-meta)] text-ink font-body shrink-0">空闲回收</span>
         <select data-testid="keep-alive-idle-select" value={shownIdle} onChange={changeIdle} disabled={savingIdle}
-          className="px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[0.75rem] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
+          className="px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[var(--fs-meta)] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
           {KEEP_ALIVE_IDLE_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
-        <span className="text-[0.75rem] text-ink-faint font-body min-w-0">不回收时进程会一直常驻，每个会话约占 100–300MB（含 MCP），内存占用会上升。</span>
+        <span className="text-[var(--fs-meta)] text-ink-faint font-body min-w-0">
+          {shownIdle === 'never' ? '不回收将持续占内存。' : `空闲超 ${keepAliveIdleLabel(shownIdle)} 自动回收。`}
+        </span>
       </div>
-      {err && <div className="px-3 pb-2 text-[0.75rem] text-error font-body">{err}</div>}
+      {err && <div className="text-[var(--fs-meta)] text-error font-body">{err}</div>}
     </div>
   );
 }
@@ -2449,18 +2445,18 @@ function StallTimeoutSelect() {
     } finally { setSaving(false); }
   };
   return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg">
-      <div className="px-3 py-2.5 flex items-center gap-3">
+    <div className="settings-group-card space-y-1.5">
+      <div className="flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">静默超时<EffectBadge level="immediate" /></div>
-          <div className="text-[0.75rem] text-ink-faint font-body">起过子代理或续跑的回合，上游超过设定时长没有任何输出时触发；有后台任务在跑、或有卡片等你回答时不触发。{shown === 'never' ? '到点（5 分钟）只发一条提示、不结束回合，卡住的回合需要手动点停止。' : '到点结束本回合并重置连接，已有内容保留。'}</div>
+          <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">静默超时<EffectBadge level="immediate" /></div>
+          <div className="text-[var(--fs-meta)] text-ink-faint font-body">上游长时间无输出时结束回合或仅提示。</div>
         </div>
         <select data-testid="stall-timeout-select" value={shown} onChange={change} disabled={saving}
-          className="shrink-0 px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[0.75rem] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
+          className="shrink-0 px-1.5 py-0.5 rounded-md bg-canvas border border-canvas-deep text-[var(--fs-meta)] text-ink font-body disabled:opacity-50 disabled:cursor-not-allowed">
           {STALL_TIMEOUT_OPTIONS.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
         </select>
       </div>
-      {err && <div className="px-3 pb-2 text-[0.75rem] text-error font-body">{err}</div>}
+      {err && <div className="text-[var(--fs-meta)] text-error font-body">{err}</div>}
     </div>
   );
 }
@@ -2486,10 +2482,10 @@ function DisplayNameInput() {
   // 提交比较同样按码点口径,避免 emoji 称呼每次 blur 都误判「有变化」多发一次 PUT。
   const commit = () => { if (truncateByCodePoints(draft.trim(), 20) !== (val || '')) putDisplayName(draft); };
   return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
+    <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-xs text-ink font-body font-medium">称呼</div>
-        <div className="text-[0.75rem] text-ink-faint font-body">首页问候使用的名字（如「下午好，{'{称呼}'}」）。最多 20 字符，置空则显示默认文案；所有设备共享。</div>
+        <div className="text-[var(--fs-ui)] text-ink font-body font-medium">称呼</div>
+        <div className="text-[var(--fs-meta)] text-ink-faint font-body">首页问候显示的名称（最多 20 字）。</div>
       </div>
       <input
         type="text" maxLength={20} placeholder="未设置"
@@ -2509,10 +2505,10 @@ function MaxBudgetInput() {
   useEffect(() => { setDraft(val != null ? String(val) : ''); }, [val]);
   const commit = () => setVal(draft.trim());
   return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
+    <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">对话花费上限<EffectBadge level="immediate" /></div>
-        <div className="text-[0.75rem] text-ink-faint font-body">若设置(单位美元),对话进程的累计花费达到该值时立即停止并提示。开启会话常驻时按同一常驻进程的多个回合累计,进程重开后重新计。置空 = 不限制</div>
+        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">对话花费上限<EffectBadge level="immediate" /></div>
+        <div className="text-[var(--fs-meta)] text-ink-faint font-body">累计达上限时停止进程（留空不限）。</div>
       </div>
       <div className="shrink-0 flex items-center gap-1">
         <span className="text-[0.75rem] text-ink-faint font-mono">$</span>
@@ -2562,10 +2558,10 @@ function RestoreLastSessionToggle() {
     try { localStorage.setItem('cgui-restore-last-session', v ? '1' : '0'); } catch {}
   };
   return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
+    <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-xs text-ink font-body font-medium">启动时恢复上次会话</div>
-        <div className="text-[0.75rem] text-ink-faint font-body">关闭(默认)时,启动/刷新进入 Home 首页(选择工作区直接开新会话);打开后恢复旧行为,启动时回到上次打开的会话。下次启动生效。</div>
+        <div className="text-[var(--fs-ui)] text-ink font-body font-medium">启动时恢复上次会话</div>
+        <div className="text-[var(--fs-meta)] text-ink-faint font-body">关闭时启动进入首页，开启后回到上次会话。</div>
       </div>
       <button onClick={toggle}
         className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${on ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -2585,10 +2581,10 @@ function PromptSuggestionsToggle() {
   const val = useStore((s) => s.promptSuggestions); // 'auto' | true | false
   const setVal = useStore((s) => s.setPromptSuggestions);
   return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
+    <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">输入预测<EffectBadge level="immediate" /></div>
-        <div className="text-[0.75rem] text-ink-faint font-body">回合结束后由模型预测下一条可能的输入,在输入框上方显示为建议,点击即发送、也可填入编辑。首轮、规划模式、以及本回合出现过 API 错误时不产生建议。代价是每个回合多打一次主模型:整段上下文按缓存命中价重读一遍,加约 450 token 未命中与少量输出。「自动」= 官方渠道开启、第三方 provider 关闭(第三方按 token 计费,长会话下这笔开销可观);手动选过「开」或「关」后一直按所选执行,不再随 provider 变</div>
+        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">输入预测<EffectBadge level="immediate" /></div>
+        <div className="text-[var(--fs-meta)] text-ink-faint font-body">回合后预测下一步输入（「自动」仅官方开启）。</div>
       </div>
       <div className="shrink-0 flex items-center gap-1">
         {[['auto', '自动'], [true, '开'], [false, '关']].map(([v, label]) => (
@@ -2657,10 +2653,9 @@ function GenuiSection() {
     <div data-testid="genui-settings-section" className="bg-canvas-warm border border-canvas-deep rounded-lg divide-y divide-canvas-deep">
       <div className="px-3 py-2.5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">生成式界面渲染<EffectBadge level="immediate" /></div>
-          <div className="text-[0.75rem] text-ink-faint font-body">
-            开启后，回复里的 <span className="font-mono">cgui-ui</span> 围栏渲染成可交互组件（表格、图表、表单、流程图等）。
-            关闭后这类围栏按普通代码块显示，JSON 原文可见可复制。此项只改变本设备的显示方式，不改变模型的输出，也不影响 html / svg / mermaid 围栏的预览。
+          <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">生成式界面渲染<EffectBadge level="immediate" /></div>
+          <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+            将 <span className="font-mono">cgui-ui</span> 围栏渲染为交互组件。
           </div>
         </div>
         {/* role=switch 而不是 input[type=checkbox]:面板的 Esc 关闭逻辑把焦点落在 INPUT 上的
@@ -2675,12 +2670,12 @@ function GenuiSection() {
       <div className="px-3 py-2.5">
         <div className="flex items-center gap-3">
           <div className="min-w-0 flex-1">
-            <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">界面输出技能<EffectBadge level="session" /></div>
-            <div className="text-[0.75rem] text-ink-faint font-body">
-              应用已内置基础教学（围栏语法与常用字段速查），未安装此技能时模型也会主动输出界面；关闭上方渲染开关则不再注入这段教学，模型不再输出围栏。此技能是可选的完整字段规范：安装后模型可查阅每个组件的全部字段与取值，复杂组件更少出现「字段不合规被整节点忽略」。
+            <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">界面输出技能<EffectBadge level="session" /></div>
+            <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+              可选安装完整组件规范以提升输出准确度。
             </div>
-            <div data-testid="genui-skill-scope-note" className="mt-1 text-[0.75rem] text-ink-muted font-body">
-              安装与归档写的是 <span className="font-mono">~/.claude/skills</span> 目录，影响所有 claude CLI 会话（含终端里直接运行的 claude），不限于本应用；改动仅对新会话生效。
+            <div data-testid="genui-skill-scope-note" className="mt-0.5 text-[var(--fs-meta)] text-ink-muted font-body">
+              写入 <span className="font-mono">~/.claude/skills</span>，仅对新会话生效。
             </div>
           </div>
           <div className="shrink-0 flex items-center gap-2">
@@ -2739,27 +2734,14 @@ function PromptCacheSnapshotToggle() {
   };
   const val = state?.mode || 'auto';
   return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
+    <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">缓存优化<EffectBadge level="session" /></div>
-        <div className="text-[0.75rem] text-ink-faint font-body">
-          让系统提示与工具列表在多轮之间保持稳定,以命中第三方模型的前缀缓存,降低费用与首字延迟。
-          「自动」= 第三方 provider 开启、官方渠道关闭。开启后做三件事:
-          ① 系统提示在会话首次建立时记录一次并逐字复用,git 状态等变化改以追加块补在请求末尾,进程冷启后前缀不再从头失配
-          (真机对照:冷启动且 git 状态变化时,第 2 轮命中 0.0% → 99.0%);
-          ② 写入 ENABLE_TOOL_SEARCH=false,避免 ToolSearch 中途加载工具重排工具列表打断前缀,代价是 MCP 工具全部前置加载、长工具列表占用上下文;
-          ③ 写入 MCP_CONNECTION_NONBLOCKING=false,避免启动慢的 MCP server 让工具列表在会话开头变动两次(每次冷启前两个请求都不命中),代价是首条消息会等最慢的 MCP 连上。
-          这三项经环境变量写入 ~/.claude/settings.json,与终端 claude 及 bot 共用;
-          静态快照是 CLI 的灰度开关,行为可能随 CLI 版本变化,可随时关闭。
-          此前独立的「缓存优化」开关(把动态段移出系统提示)已并入本项:真机对照(DeepSeek,冷启动 + git 状态变化)
-          只开本项第 2 轮命中 99.0%,只开旧开关 0.0%,两者同开 99.0%,旧开关无额外收益。
-          {state ? `　当前:${state.on ? '已开启' : '未开启'}(${state.thirdParty ? '第三方 provider' : '官方渠道'})` : ''}
+        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">缓存优化<EffectBadge level="session" /></div>
+        <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+          稳定系统提示与工具前缀，提升第三方缓存命中率（「自动」仅第三方开启）。
+          {state ? ` 当前：${state.on ? '已开启' : '未开启'}` : ''}
           {state && state.cliSnapshotSupported === false && (
-            <span className="text-amber-700">　当前不启用系统提示快照:所装的 claude 版本不支持(需 2.1.25x 及以上),或当前经 SDK 自带的 claude 运行(Windows 上用 npm 安装时会走这条路)。本项仅关闭 ToolSearch 与 MCP 阻塞连接生效。
-              {state.platform === 'win32' && (
-                <>{'　npm 安装的真二进制位于 %APPDATA%\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe:若该文件缺失或仍是文本占位(postinstall 未落地),用 GUI 的 npm 安装器重装,或改用官方原生安装器。'}</>
-              )}
-            </span>
+            <span className="text-amber-700">（当前 CLI 不支持系统提示快照，仅关闭 ToolSearch 与非阻塞 MCP）。</span>
           )}
         </div>
         {state?.actual && (
@@ -2813,10 +2795,10 @@ function AutoCompactWindowSelect({ settings, onSave, saving }) {
     ? AUTO_COMPACT_OPTIONS
     : [{ value: current, label: `${current} token(自定义)` }, ...AUTO_COMPACT_OPTIONS];
   return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
+    <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">自动压缩窗口<EffectBadge level="immediate" /></div>
-        <div className="text-[0.75rem] text-ink-faint font-body">此值是上下文窗口大小,不是触发点。CLI 在该窗口基础上扣掉输出与摘要预留(最多 33K)得到触发线,占用达到触发线即压缩会话历史 —— 填 1M 时约在 96.7 万处触发。调大则更晚触发、保留更多上下文,调小则更早压缩。<span className="text-ink-muted">选「默认」时自动联动:官方模型由 CLI 按模型决定;第三方 provider 按模型真实窗口下发,窗口来源依次取模型名 [1m] 后缀、获取模型时实抓的窗口、Provider 表单手填的「上下文窗口」、内置模型规则表。规则表按模型名推断,若中转服务商以某个模型名提供的窗口与该模型的官方窗口不符,须在 Provider 表单手填窗口,手填值优先于规则表。</span>此处显式选择任一数值或设置了环境变量 CLAUDE_CODE_AUTO_COMPACT_WINDOW 时,以该值作为压缩窗口上限(第三方非 claude- 模型仍会自动注入模型真实物理窗口并按两者取小生效);仅显式设置 CLAUDE_CODE_MAX_CONTEXT_TOKENS 时关闭物理窗口注入。</div>
+        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">自动压缩窗口<EffectBadge level="immediate" /></div>
+        <div className="text-[var(--fs-meta)] text-ink-faint font-body">上下文压缩上限，选「默认」按模型自动联动。</div>
       </div>
       <select
         value={current}
@@ -2843,10 +2825,10 @@ function SmallFastModelInput({ env, onEnvPatch, saving }) {
     onEnvPatch?.(v ? { set: { ANTHROPIC_SMALL_FAST_MODEL: v } } : { del: ['ANTHROPIC_SMALL_FAST_MODEL'] });
   };
   return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
+    <div className="settings-group-card flex items-center gap-3">
       <div className="min-w-0 flex-1">
-        <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">轻量快速模型<EffectBadge level="immediate" /></div>
-        <div className="text-[0.75rem] text-ink-faint font-body">CLI 用它跑非核心小任务(生成会话标题、后台压缩摘要等),不影响正式对话。设成更便宜或更快的模型可省钱提速。置空恢复 CLI 默认。第三方 provider 需填该中转支持的模型 id。</div>
+        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">轻量快速模型<EffectBadge level="immediate" /></div>
+        <div className="text-[var(--fs-meta)] text-ink-faint font-body">用于标题与压缩摘要等后台任务，留空用默认。</div>
       </div>
       <input
         value={draft}
@@ -2929,14 +2911,11 @@ export function ChatBackgroundCard({ isLocal } = {}) {
   const KIND_LABEL = { color: '纯色', image: '图片', video: '视频' };
 
   return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 space-y-2.5">
+    <div className="settings-group-card space-y-2.5">
       <div>
-        <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">界面背景与不透明度<EffectBadge level="immediate" /></div>
-        <div className="text-[0.75rem] text-ink-faint font-body">
-          设置全局背景:纯色、本地图片(png/jpg/gif/webp)或本地视频(mp4/webm),文件不超过 50MB,
-          对所有主题生效并透出到侧栏、顶栏、会话区与输入框(下拉弹层保持不透底)。
-          遮罩不透明度控制主题底色覆盖在背景上的比例,数值越高文字越易读;界面不透明度控制各面板的透明程度,
-          越低背景越明显。默认状态不修改现有外观。
+        <div className="text-[var(--fs-ui)] text-ink font-body font-medium flex items-center gap-1.5">界面背景与不透明度<EffectBadge level="immediate" /></div>
+        <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+          设置全局纯色、图片或视频背景（上限 50MB）。
         </div>
       </div>
       <div className="flex items-center gap-2">
@@ -3049,8 +3028,8 @@ function ChatWebLinkModePicker() {
             <span className="text-[0.8125rem] font-medium text-ink font-body">消息中网页链接打开方式</span>
             <EffectBadge level="immediate" />
           </div>
-          <div className="text-[0.75rem] text-ink-faint font-body mt-0.5 leading-snug">
-            控制点击 AI 回复正文中的 http / https 网页链接时的打开行为（mailto 邮件与本地文件链接不受影响）
+          <div className="text-[var(--fs-meta)] text-ink-faint font-body mt-0.5 leading-snug">
+            控制点击正文中网页链接的默认打开方式。
           </div>
         </div>
       </div>
@@ -3119,13 +3098,9 @@ function GeneralTab({ settings }) {
 // r151b 跨会话消息:总开关、说明、原生 SendMessage 引导失效提示;没有连锁上限输入框(固定 4 次)。
 // 本块不受总开关门控(关着也要能看见、能打开)。开关的状态与接口调用都在 utils/xsession.js。
 // r151c 二期:说明换二期文案;开着时多一行自动处理计数(暂停时为"自动处理已暂停"与【恢复自动处理】),块可见期间每 60 秒重取 config。
-const XSESSION_NOTICE = '开启后，会话里的 AI 可以给本机其他会话发消息，你也可以把回复转发给其他会话。收到的消息按会话的接收方式处理：卡片方式在你确认后才处理；自动处理方式会自行开始回合并消耗额度。没有单独设置的会话使用默认接收方式；首次开启本功能时，默认接收方式是自动处理。AI 列出可发送的会话时，会话标题与目录名会随请求发给当前 provider。';
-// r151d:本机回环请求免鉴权是既有设计 —— 本机其它程序,以及能执行命令的会话(「放任」档等),都能经本地接口改跨会话设置、
-// 各会话的接收方式、暂停状态与同步的全局设置。总开关开着时写明(接口 r151d 行为清单第 6 条,文案逐字)。
-const XSESSION_LOCAL_API_NOTE = '本机其它程序，以及「放任」档会话里的 AI，都能通过本地接口修改这里的设置和各会话的接收方式。';
-// r151q:挂跨会话工具的会话进程会整体关闭工具搜索(r151c:CLI 2.1.306 默认把 MCP 工具藏进工具搜索,
-// 不关就看不到跨会话工具)。代价写在开关旁、开关前就能看到:所有 MCP 工具的说明都进上下文,提示变长。
-const XSESSION_TOOLSEARCH_NOTE = '开启后，挂着跨会话工具的会话进程会关闭工具搜索：所有 MCP 工具的说明都会放进上下文，提示会变长。';
+const XSESSION_NOTICE = '允许本机不同会话间互发或转发消息。';
+const XSESSION_LOCAL_API_NOTE = '本机其它程序及「放任」档会话可通过本地接口修改此项设置。';
+const XSESSION_TOOLSEARCH_NOTE = '开启时会关闭工具搜索以暴露跨会话工具。';
 const XSESSION_CONFIG_REFRESH_MS = 60_000;
 function fmtXsGuardTime(iso) {
   const t = Date.parse(iso);
@@ -3362,8 +3337,8 @@ function MediaLyricsSection() {
             <span>允许联网获取同步歌词（lrclib.net）</span>
             <EffectBadge level="immediate" />
           </div>
-          <div className="text-[0.75rem] text-ink-faint font-body">
-            仅向开源歌词库 lrclib.net 发送当前曲目的歌名、歌手、专辑名与时长，不上传任何账号、Cookie 或聊天内容，歌词仅内存缓存不落盘。
+          <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+            仅向 lrclib.net 发送曲目信息获取同步歌词，不落盘。
           </div>
         </div>
         <button
@@ -3380,8 +3355,8 @@ function MediaLyricsSection() {
         </button>
       </div>
       <div className="px-3 pb-3 space-y-2">
-        <div data-testid="media-lyrics-notice" className="text-[0.75rem] text-ink-muted font-body leading-relaxed space-y-0.5">
-          <div>关闭后立即生效，不向外部歌词服务发起任何网络请求，同时清空当前页面的歌词内存缓存；本机系统媒体状态与播放控制不受影响。</div>
+        <div data-testid="media-lyrics-notice" className="text-[var(--fs-meta)] text-ink-muted font-body leading-relaxed space-y-0.5">
+          <div>关闭后立即停止联网并清空内存缓存。</div>
         </div>
         {err && <div data-testid="media-lyrics-error" className="text-[0.75rem] text-error font-body">{err}</div>}
       </div>
@@ -3448,8 +3423,8 @@ function DisableResponseCompressionToggle() {
             <span>禁用模型响应压缩</span>
             <EffectBadge level="immediate" />
           </div>
-          <div className="text-[0.75rem] text-ink-faint font-body">
-            遇到代理或中转站截断压缩响应流时开启，同时作用于 CLI 环境变量（CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION=1）与本地代理上游请求头（Accept-Encoding: identity）。默认关闭。
+          <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+            代理截断压缩响应流时开启（同时作用于 CLI 与本地代理）。
           </div>
         </div>
         <button
@@ -3533,8 +3508,8 @@ function SubagentSpawnApprovalSection() {
             <span>派子代理前先询问我</span>
             <EffectBadge level="immediate" />
           </div>
-          <div className="text-[0.75rem] text-ink-faint font-body">
-            开启后，AI 每次派出原生子代理前均弹出专属审批卡片，可在批准前查看任务指令、切换模型或附意见拒绝（不打扰模式与显式拒绝规则始终保持拒绝）。默认开启。
+          <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+            派出子代理前弹出审批卡确认任务与模型。
           </div>
         </div>
         <button
@@ -3607,7 +3582,7 @@ function ImageInlineSection() {
       <div className="px-3 py-2.5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
           <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5"><span>发送时直接带上图片</span><EffectBadge level="immediate" /></div>
-          <div className="text-[0.75rem] text-ink-faint font-body">开启时（默认），发送带图片的消息，应用把图片本身直接交给 Claude Code，模型能不能看到图片不再取决于图片大小（单张或一条消息合计上限 20MB）。</div>
+          <div className="text-[var(--fs-meta)] text-ink-faint font-body">直接向模型内联图片（上限 20MB），关闭则仅传路径。</div>
         </div>
         <button data-testid="image-inline-toggle" role="switch" aria-checked={enabled} onClick={toggle} aria-label="发送时直接带上图片"
           className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${enabled ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -3615,10 +3590,9 @@ function ImageInlineSection() {
           <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${enabled ? 'left-[18px]' : 'left-0.5'}`} />
         </button>
       </div>
-      <div className="px-3 pb-3 space-y-2">
-        <div data-testid="image-inline-notice" className="text-[0.75rem] text-ink-muted font-body leading-relaxed space-y-0.5">
-          <div>关闭后回到原来的做法：只把图片的文件路径交给 Claude Code，超过 256KB 的图片它不会直接交给模型。改动立即生效，不用重启。</div>
-          <div>已经发出的图片会留在所在的会话里。会话因为图片太多或某张图片而每次发送都报错时，回退到带图的那条消息之前，或者新开一个会话。</div>
+      <div className="px-3 pb-2.5 space-y-1">
+        <div data-testid="image-inline-notice" className="text-[var(--fs-meta)] text-ink-muted font-body">
+          关闭后超过 256KB 的图片仅传路径，即时生效。
         </div>
         {err && <div data-testid="image-inline-error" className="text-[0.75rem] text-error font-body">{err}</div>}
       </div>
@@ -3692,8 +3666,8 @@ function ThirdPartyAutoSection() {
     <div data-testid="third-party-auto-section" className="bg-canvas-warm border border-canvas-deep rounded-lg">
       <div className="px-3 py-2.5 flex items-center gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-xs text-ink font-body font-medium">第三方 provider 的自动档</div>
-          <div className="text-[0.75rem] text-ink-faint font-body">开启后，第三方 provider 下的权限档选择器里出现「自动」档：由你设置的审核模型逐个操作判定是否执行。默认关闭。</div>
+          <div className="text-[var(--fs-ui)] text-ink font-body font-medium">第三方 provider 的自动档</div>
+          <div className="text-[var(--fs-meta)] text-ink-faint font-body">由审核模型逐项判定第三方 Provider 操作。</div>
         </div>
         <button data-testid="third-party-auto-toggle" role="switch" aria-checked={enabled} onClick={toggle} disabled={official}
           className={`shrink-0 w-9 h-5 rounded-full transition-colors relative disabled:opacity-50 disabled:cursor-not-allowed ${enabled ? 'bg-accent' : 'bg-ink-faint/30'}`}
@@ -3705,10 +3679,8 @@ function ThirdPartyAutoSection() {
         {official && (
           <div data-testid="third-party-auto-official" className="text-[0.75rem] text-ink-muted font-body">当前是官方端点：自动档不受此开关影响。</div>
         )}
-        <div data-testid="third-party-auto-notice" className="text-[0.75rem] text-ink-muted font-body leading-relaxed space-y-0.5">
-          <div>审核由你设置的模型完成，判错会放行危险操作；较弱的模型判错更多。</div>
-          <div>每个需要审核的操作会向当前 provider 额外发 1–2 次请求，每次约 3 万输入 token（2026-10 实测，随对话变长而增加）。</div>
-          <div>审核请求包含待执行的命令、文件路径和部分对话内容，会发给当前 provider。</div>
+        <div data-testid="third-party-auto-notice" className="text-[var(--fs-meta)] text-ink-muted font-body leading-relaxed">
+          审核模型判错可能放行危险操作，且每次审核会增加额外请求消耗。
         </div>
         <div className="flex items-center gap-2">
           <span className="text-[0.75rem] text-ink font-body shrink-0">审核模型</span>
@@ -3787,8 +3759,8 @@ function DefaultPermissionModeSection() {
           <span className="text-[0.8125rem] font-medium text-ink font-body">新建会话默认权限模式</span>
           <EffectBadge level="session" />
         </div>
-        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
-          新开会话自动使用此权限档；在单个草稿或已有会话里切换权限不影响此设置，也不覆盖已有会话各自记住的模式。
+        <div className="text-[var(--fs-meta)] text-ink-faint font-body leading-snug">
+          新开会话默认采用，不影响已有会话。
         </div>
       </div>
 
@@ -3847,7 +3819,7 @@ function DefaultPermissionModeSection() {
           className="flex items-start gap-2 rounded-lg border border-error/30 bg-error-subtle px-2.5 py-2 text-[0.75rem] text-error font-body leading-relaxed"
         >
           <AlertTriangle size={13} className="shrink-0 mt-0.5" />
-          <span className="min-w-0">高风险提示：新建会话将默认跳过权限确认卡，工具调用会直接执行（含文件修改与命令执行）。建议仅在隔离环境或受控沙盒中使用。</span>
+          <span className="min-w-0">跳过全部执行确认，仅建议在隔离环境使用。</span>
         </div>
       )}
 
@@ -4256,15 +4228,13 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
           </section>
         );
       })}
-      <div className="text-[0.75rem] text-ink-faint bg-canvas-warm/60 border border-canvas-deep rounded-lg p-2.5 font-body leading-relaxed space-y-1">
-        <div className="text-ink-muted font-medium">规则语法</div>
-        <div>格式为 <code className="font-mono">Tool</code> 或 <code className="font-mono">Tool(specifier)</code>。裸工具名匹配该工具的全部调用。</div>
-        <div>Bash 支持 <code className="font-mono">*</code> 通配，如 <code className="font-mono">Bash(npm run *)</code>；<code className="font-mono">Bash(ls:*)</code> 等价于 <code className="font-mono">Bash(ls *)</code>。复合命令须每段子命令各自命中规则。</div>
-        <div>Read/Edit 用 gitignore 风格路径：<code className="font-mono">//</code> 开头为绝对路径（<code className="font-mono">Read(//Users/x/**)</code>），<code className="font-mono">~/</code> 为家目录，单个 <code className="font-mono">/</code> 开头相对设置文件所在目录。</div>
-        <div>WebFetch 用 <code className="font-mono">domain:</code> 前缀；MCP 工具用 <code className="font-mono">mcp__server</code>、<code className="font-mono">mcp__server__tool</code> 或 <code className="font-mono">mcp__server__*</code>。</div>
-        <div>MCP 参数级规则（仅限 <code className="font-mono">deny</code> / <code className="font-mono">ask</code> 单个精确工具）：<code className="font-mono">mcp__github__create_pull_request(repo:acme*)</code>。仅 <code className="font-mono">*</code> 为通配符，严格单参数（逗号与 <code className="font-mono">?</code> / <code className="font-mono">\</code> 按字面量匹配）；<code className="font-mono">allow</code> 不支持参数级规则或对服务器名使用 <code className="font-mono">*</code>。</div>
-        <div>权限卡片选「始终允许」生成的规则会出现在此处的允许列表。</div>
-      </div>
+      <details className="text-[var(--fs-meta)] text-ink-faint settings-group-card font-body leading-relaxed">
+        <summary className="text-ink-muted font-medium cursor-pointer select-none">规则语法速查</summary>
+        <div className="mt-2 space-y-1">
+          <div>格式：<code className="font-mono">Tool</code> 或 <code className="font-mono">Tool(specifier)</code>；Bash 支持 <code className="font-mono">*</code> 通配；Read/Edit 用 <code className="font-mono">//</code> 绝对路径或 <code className="font-mono">~/</code>。</div>
+          <div>MCP 参数级规则（仅 <code className="font-mono">deny</code> / <code className="font-mono">ask</code>）：<code className="font-mono">mcp__server__tool(param:pattern*)</code>。</div>
+        </div>
+      </details>
     </div>
   );
 }

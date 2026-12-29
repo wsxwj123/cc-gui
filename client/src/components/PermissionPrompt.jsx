@@ -243,7 +243,7 @@ function PlanReviewCard({ req, onResolve, onApprove, processing, position, hydra
   return (
     // 审计批E1:卡壳 bg-white→bg-canvas、头带固定浅色 X-50/60→半透明 X-500/10 —— 深色
     // 主题下 text-ink 是浅色,压在固定浅底上不可读;半透明染色叠在主题 canvas 上明暗都成立。
-    <div data-cgui="permission-card" onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
+    <div data-cgui="permission-card" onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[calc(var(--app-h,100%)*0.42)] rounded-panel bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
       <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-blue-500/10">
         <div className="w-6 h-6 rounded-md cg-tone-info flex items-center justify-center shrink-0">
           <ClipboardList size={13} />
@@ -259,7 +259,7 @@ function PlanReviewCard({ req, onResolve, onApprove, processing, position, hydra
           )}
         </CardHeadTail>
       </div>
-      <CardBody collapsed={collapsed} className="bg-canvas-warm/40">
+      <CardBody collapsed={collapsed} className="bg-canvas-warm">
         {/* B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):权限确认弹层是只读面 —— 这里
             渲染的是**待批准的计划正文**,不是用户的操作面。带 action 的控件呈禁用态。 */}
         <GenuiActionProvider value={null}>
@@ -307,7 +307,7 @@ function PlanReviewCard({ req, onResolve, onApprove, processing, position, hydra
         </div>
       )}
       {!showRefine && (
-        <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
+        <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm border-t border-canvas-deep">
           <button
             disabled={processing}
             onClick={() => setShowRefine(true)}
@@ -459,7 +459,7 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
   const summary = total ? `第 ${qi + 1}/${total} 题：${q.question || ''}` : '';
 
   return (
-    <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
+    <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[calc(var(--app-h,100%)*0.42)] rounded-panel bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
       <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-violet-500/10">
         <div className="w-6 h-6 rounded-md cg-tone-violet flex items-center justify-center shrink-0">
           <AlertCircle size={13} />
@@ -520,7 +520,7 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
                 disabled={processing}
                 onClick={() => choose(label, multi)}
                 className={`text-left px-3 py-2 rounded-lg border text-[0.8125rem] transition-colors disabled:opacity-50 ${
-                  sel ? 'border-violet-400 bg-violet-500/15 text-ink' : 'border-canvas-deep bg-canvas-warm/40 text-ink-soft hover:bg-canvas-deep'
+                  sel ? 'border-violet-400 bg-violet-500/15 text-ink' : 'border-canvas-deep bg-canvas-warm text-ink-soft hover:bg-canvas-deep'
                 }`}
               >
                 <span className="font-medium">{label}</span>
@@ -551,7 +551,7 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
           />
         </div>
       </CardBody>
-      <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
+      <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm border-t border-canvas-deep">
         <button
           disabled={processing}
           onClick={skipCurrent}
@@ -624,7 +624,7 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
   }, [hydrate, position, tabIndex, req, permanent, onResolve, onAuthorizeDir, dirRefused, isForced]);
 
   return (
-    <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
+    <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[calc(var(--app-h,100%)*0.42)] rounded-panel bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
       <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-rose-500/10">
         <div className="w-6 h-6 rounded-md cg-tone-err flex items-center justify-center shrink-0">
           <ShieldAlert size={13} />
@@ -657,7 +657,7 @@ function BoundaryCard({ req, onResolve, onAuthorizeDir, processing, position, hy
         )}
         {renderInput(req.toolName, req.toolInput)}
       </CardBody>
-      <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
+      <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm border-t border-canvas-deep">
         <label className="flex items-center gap-1.5 text-[0.75rem] text-ink-muted mr-auto cursor-pointer select-none" title="写入 ~/.claude/settings.json 的 permissions.additionalDirectories，终端 CLI 同样生效">
           <input
             type="checkbox"
@@ -735,7 +735,7 @@ function ElicitCard({ req, onSubmit, onDecline, processing, position, hydrate, t
   }, [hydrate, position, tabIndex, req, values, processing, onSubmit, onDecline]);
 
   return (
-    <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
+    <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[calc(var(--app-h,100%)*0.42)] rounded-panel bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
       <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-cyan-500/10">
         <div className="w-6 h-6 rounded-md cg-tone-info flex items-center justify-center shrink-0">
           <FormInput size={13} />
@@ -770,7 +770,7 @@ function ElicitCard({ req, onSubmit, onDecline, processing, position, hydrate, t
                     disabled={processing}
                     onClick={() => setVal(f.key, values[f.key] === o.value ? undefined : o.value)}
                     className={`text-left px-3 py-1.5 rounded-lg border text-[0.8125rem] transition-colors disabled:opacity-50 ${
-                      values[f.key] === o.value ? 'border-cyan-400 bg-cyan-500/15 text-ink' : 'border-canvas-deep bg-canvas-warm/40 text-ink-soft hover:bg-canvas-deep'
+                      values[f.key] === o.value ? 'border-cyan-400 bg-cyan-500/15 text-ink' : 'border-canvas-deep bg-canvas-warm text-ink-soft hover:bg-canvas-deep'
                     }`}
                   >{o.label}</button>
                 ))}
@@ -803,7 +803,7 @@ function ElicitCard({ req, onSubmit, onDecline, processing, position, hydrate, t
           </div>
         ))}
       </CardBody>
-      <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
+      <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm border-t border-canvas-deep">
         <button
           disabled={processing}
           onClick={() => onDecline(req)}
@@ -852,7 +852,7 @@ function RefusalDialogCard({ req, onChoose, onCancel, processing, position, hydr
   }, [hydrate, position, tabIndex, req, onChoose, onCancel]);
 
   return (
-    <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
+    <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[calc(var(--app-h,100%)*0.42)] rounded-panel bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
       <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-orange-500/10">
         <div className="w-6 h-6 rounded-md cg-tone-warn flex items-center justify-center shrink-0">
           <MessageSquareWarning size={13} />
@@ -888,7 +888,7 @@ function RefusalDialogCard({ req, onChoose, onCancel, processing, position, hydr
           </div>
         )}
       </CardBody>
-      <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
+      <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm border-t border-canvas-deep">
         <button
           disabled={processing}
           onClick={() => onChoose(req, 'edit_prompt')}
@@ -970,7 +970,7 @@ function AutoModeCard({ req, onResolve, onResolveAutoDenial, processing, errorMs
     <div
       data-testid={isAutoDenial ? 'auto-denial-card' : 'auto-unchecked-card'}
       onKeyDown={exitControlOnEsc}
-      className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative"
+      className="flex flex-col max-h-[calc(var(--app-h,100%)*0.42)] rounded-panel bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative"
     >
       <div className={`px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep ${isAutoDenial ? 'bg-rose-500/10' : 'bg-amber-500/10'}`}>
         <div className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${isAutoDenial ? 'cg-tone-err' : 'cg-tone-warn'}`}>
@@ -1011,7 +1011,7 @@ function AutoModeCard({ req, onResolve, onResolveAutoDenial, processing, errorMs
           {errorMsg}
         </div>
       )}
-      <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
+      <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm border-t border-canvas-deep">
         <button
           type="button"
           autoFocus
@@ -1109,7 +1109,7 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
   }, [hydrate, position, tabIndex, req, remember, dangerous, onResolve, onWhitelistAndAllow, onAlwaysAllow]);
 
   return (
-    <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
+    <div onKeyDown={exitControlOnEsc} className="flex flex-col max-h-[calc(var(--app-h,100%)*0.42)] rounded-panel bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative">
       <div className="px-4 py-2.5 flex items-center gap-2 border-b border-canvas-deep bg-amber-500/10">
         <div className="w-6 h-6 rounded-md cg-tone-warn flex items-center justify-center shrink-0">
           <AlertCircle size={13} />
@@ -1162,7 +1162,7 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
           {req.noAlwaysReason}
         </div>
       )}
-      <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
+      <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm border-t border-canvas-deep">
         <label className="flex items-center gap-1.5 text-[0.75rem] text-ink-muted mr-auto select-none">
           记住
           <select
@@ -1721,7 +1721,7 @@ function SubagentSpawnCardGroup({ items, onRemove, position, hydrate, tabIndex }
       data-testid="subagent-spawn-card"
       data-cgui="permission-card"
       onKeyDown={exitControlOnEsc}
-      className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative min-w-0 max-w-full"
+      className="flex flex-col max-h-[calc(var(--app-h,100%)*0.42)] rounded-panel bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative min-w-0 max-w-full"
     >
       <div className="shrink-0 px-3 sm:px-4 py-2 flex items-center gap-2 border-b border-canvas-deep bg-violet-500/10 min-w-0">
         <div className="w-6 h-6 rounded-md cg-tone-violet flex items-center justify-center shrink-0">
@@ -1759,7 +1759,7 @@ function SubagentSpawnCardGroup({ items, onRemove, position, hydrate, tabIndex }
       </div>
 
       {showFooter && (
-        <div className="shrink-0 px-3 sm:px-4 py-2 flex items-center flex-wrap gap-2 bg-canvas-warm/70 border-t border-canvas-deep min-w-0">
+        <div className="shrink-0 px-3 sm:px-4 py-2 flex items-center flex-wrap gap-2 bg-canvas-warm border-t border-canvas-deep min-w-0">
           {canShowSessionBypass && (
             <button
               type="button"
@@ -1801,7 +1801,7 @@ function PendingPill({ req, position }) {
           ? '子代理'
           : req.toolName;
   return (
-    <div className="rounded-lg bg-canvas/60 border border-canvas-deep px-3 py-1.5 flex items-center gap-2 opacity-70">
+    <div className="rounded-lg bg-[var(--cgui-surface-opaque)] border border-canvas-deep px-3 py-1.5 flex items-center gap-2">
       <span className="text-[0.75rem] font-mono text-ink-faint shrink-0">{position + 1}</span>
       <span className="text-[0.8125rem] text-ink shrink-0">
         <span className={`px-1.5 py-0.5 rounded font-mono text-[0.75rem] ${req.kind === 'subagent_spawn' ? 'cg-tone-violet' : toolBadgeClass(req.toolName)}`}>{label}</span>

@@ -4443,7 +4443,7 @@ function HomeState({ tabIndex = 0 }) {
           )}
         </div>
 
-        <div className="cgui-home-composer cgui-cds-card w-full relative transition-colors">
+        <div data-tour="section-composer" className="cgui-home-composer cgui-cds-card w-full relative transition-colors">
           <div className="px-3 pt-2">
             <ComposerContextChips permKey={HOME_DRAFT_KEY} />
           </div>
