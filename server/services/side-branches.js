@@ -62,6 +62,7 @@ function storeFilePath(homeKey = currentHomeKey()) {
 const cacheByHome = new Map(); // homeKey -> { loaded: boolean, branches: Object.create(null), lastSweepAt: number }
 const queuesByHome = new Map(); // homeKey -> Promise
 const inFlightNotifyTurnKeys = new Set();
+const sideBranchCooldownInFlight = new Set(); // branchIdLower
 // 记录支线 notifyParent 从 false 切为 true 的时刻：防止在已产出 result 的 4s 去抖窗口内打开开关时追溯补发上一回合。
 const notifyEnabledAtBySid = new Map();
 
@@ -222,20 +223,64 @@ const SUMMARY_INVISIBLE = '\\u00ad\\u034f\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u
   + '\\u064b-\\u065f\\u0670\\u06d6-\\u06dc\\u06df-\\u06e4\\u06e7\\u06e8\\u06ea-\\u06ed\\u1ab0-\\u1aff\\u1dc0-\\u1dff\\u20d0-\\u20ff'
   + '\\u3099\\u309a\\ufe20-\\ufe2f\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f\\u2028\\u2029';
 const SUMMARY_FILL = `[\\s${SUMMARY_INVISIBLE}\\p{Cf}\\p{M}]*`;
-const SUMMARY_LT_CLASS = '[\\u003c\\uff1c\\ufe64\\u2329\\u27e8\\u3008\\u2039\\u02c2\\u1438\\u276c\\u276e\\u2770\\u29fc\\u226e\\u227a\\u22d6]';
-const SUMMARY_GT_CLASS = '[\\u003e\\uff1e\\ufe65\\u232a\\u27e9\\u3009\\u203a\\u02c3\\u1433\\u276d\\u276f\\u2771\\u29fd\\u226f\\u227b\\u22d7]';
-const SUMMARY_SLASH_CLASS = '[\\u002f\\uff0f\\u2215\\u2044]';
-const SUMMARY_END_TAG_RE = new RegExp(
-  `(${SUMMARY_LT_CLASS})(${SUMMARY_FILL}${SUMMARY_SLASH_CLASS}${SUMMARY_FILL}支${SUMMARY_FILL}线${SUMMARY_FILL}对${SUMMARY_FILL}话${SUMMARY_FILL}${SUMMARY_GT_CLASS})`,
-  'giu',
+// 固定汉字锚点（锚点字符与 SUMMARY_FILL 互斥），避免前置类小于号 + 贪婪空白造成的 O(n^2) ReDoS 回溯。
+const SUMMARY_TAG_NAME_RE = new RegExp(
+  `支${SUMMARY_FILL}线${SUMMARY_FILL}对${SUMMARY_FILL}话`,
+  'gu',
+);
+const SUMMARY_LT_CPS = new Set([0x003c, 0xff1c, 0xfe64, 0x2329, 0x27e8, 0x3008, 0x2039, 0x02c2, 0x1438, 0x276c, 0x276e, 0x2770, 0x29fc, 0x226e, 0x227a, 0x22d6]);
+const SUMMARY_GT_CPS = new Set([0x003e, 0xff1e, 0xfe65, 0x232a, 0x27e9, 0x3009, 0x203a, 0x02c3, 0x1433, 0x276d, 0x276f, 0x2771, 0x29fd, 0x226f, 0x227b, 0x22d7]);
+
+const isAsciiWordCp = (cp) => (
+  (cp >= 0x41 && cp <= 0x5a)
+  || (cp >= 0x61 && cp <= 0x7a)
+  || (cp >= 0x30 && cp <= 0x39)
+  || cp === 0x5f
+  || cp === 0x2d
+  || cp === 0x017f
+  || cp === 0x212a
 );
 
 const safeErrorCode = (e) => String(e?.cause?.code || e?.code || e?.name || 'ERR');
 
-/** 中和支线转写中的 `</支线对话>` 及其空白/全角/同形/零宽/格式字符变体（严格幂等）。 */
+/**
+ * 线性 O(n) 单次扫描中和支线转写中的 `<支线对话>` 与 `</支线对话>` 及其空白/全角/同形/零宽/格式字符变体（严格幂等）。
+ * 维护单调推进的 cursor 与 lastLtEnd，每个码点最多检查一次，彻底消除 ReDoS。
+ */
 export function neutralizeSummaryTranscript(text) {
   const src = String(text ?? '');
-  return src.replace(SUMMARY_END_TAG_RE, (_m, lt, rest) => `${lt}\\${rest}`);
+  if (!src) return '';
+  const insertAfter = new Set();
+  let cursor = 0;
+  let lastLtEnd = -1;
+
+  for (const m of src.matchAll(SUMMARY_TAG_NAME_RE)) {
+    const nameStart = m.index;
+    while (cursor < nameStart) {
+      const cp = src.codePointAt(cursor);
+      const step = cp > 0xffff ? 2 : 1;
+      if (SUMMARY_LT_CPS.has(cp)) {
+        lastLtEnd = cursor + step;
+      } else if (SUMMARY_GT_CPS.has(cp) || isAsciiWordCp(cp)) {
+        lastLtEnd = -1;
+      }
+      cursor += step;
+    }
+    if (lastLtEnd >= 0 && src[lastLtEnd] !== '\\') {
+      insertAfter.add(lastLtEnd);
+    }
+    cursor = nameStart + m[0].length;
+  }
+
+  if (insertAfter.size === 0) return src;
+  const cuts = [...insertAfter].sort((a, b) => a - b);
+  let out = '';
+  let from = 0;
+  for (const at of cuts) {
+    out += `${src.slice(from, at)}\\`;
+    from = at;
+  }
+  return out + src.slice(from);
 }
 
 const isConvRecord = (r) => (
@@ -472,7 +517,7 @@ function parseBranchesJsonStrict(rawText) {
   return map;
 }
 
-async function quarantineCorruptFile(filePath, rawBytes) {
+async function quarantineCorruptFile(filePath, rawBuf) {
   const dir = path.dirname(filePath);
   const backupPath = path.join(dir, `side-branches.json.corrupt-${Date.now()}`);
   let quarantined = false;
@@ -481,7 +526,8 @@ async function quarantineCorruptFile(filePath, rawBytes) {
     quarantined = true;
   } catch {
     try {
-      await atomicWriteText(backupPath, rawBytes, { mode: 0o600, dirMode: 0o700 });
+      const payload = Buffer.isBuffer(rawBuf) ? rawBuf : await readFile(filePath).catch(() => Buffer.from(String(rawBuf ?? ''), 'utf8'));
+      await atomicWriteText(backupPath, payload, { mode: 0o600, dirMode: 0o700 });
       quarantined = true;
     } catch (e) {
       console.warn(`[side-branches] 损坏文件隔离失败 code=${e?.code || e?.name || 'ERR'}`);
@@ -501,9 +547,9 @@ async function loadUnlocked(homeKey) {
   const filePath = storeFilePath(homeKey);
   await cleanupOldCorruptBackups(dir).catch(() => {});
 
-  let rawText;
+  let rawBuf;
   try {
-    rawText = await readFile(filePath, 'utf8');
+    rawBuf = await readFile(filePath);
   } catch (err) {
     if (err?.code === 'ENOENT') {
       entry.branches = Object.create(null);
@@ -514,15 +560,15 @@ async function loadUnlocked(homeKey) {
   }
 
   try {
-    entry.branches = parseBranchesJsonStrict(rawText);
+    entry.branches = parseBranchesJsonStrict(rawBuf.toString('utf8'));
     entry.loaded = true;
     return entry;
   } catch {
     // 锁内 100ms 二次重读确认，避免瞬时外部半写误判
     await sleep(100);
-    let secondText;
+    let secondBuf;
     try {
-      secondText = await readFile(filePath, 'utf8');
+      secondBuf = await readFile(filePath);
     } catch (err2) {
       if (err2?.code === 'ENOENT') {
         entry.branches = Object.create(null);
@@ -532,11 +578,11 @@ async function loadUnlocked(homeKey) {
       throw new SideBranchStorageError('支线元数据二次读取失败', err2);
     }
     try {
-      entry.branches = parseBranchesJsonStrict(secondText);
+      entry.branches = parseBranchesJsonStrict(secondBuf.toString('utf8'));
       entry.loaded = true;
       return entry;
     } catch {
-      const quarantined = await quarantineCorruptFile(filePath, secondText);
+      const quarantined = await quarantineCorruptFile(filePath, secondBuf);
       if (!quarantined) {
         throw new SideBranchStorageError('损坏的支线元数据隔离失败，已中止重建以保护现场');
       }
@@ -925,7 +971,7 @@ export function onSideBranchTurnStart(info) {
   return undefined;
 }
 
-async function onSideBranchTurnEnd(info) {
+export async function onSideBranchTurnEnd(info) {
   // 闸 4 & 闸 9：排除自动化回合，仅有效完成（completed）触发
   if (!info || info.tag?.automationRunId) return;
   if (info.outcome !== 'completed') return;
@@ -1029,35 +1075,43 @@ async function onSideBranchTurnEnd(info) {
       return;
     }
 
-    // 闸 8：单支线 10s 冷却（放在所有跳过态校验之后，避免跳过态误碰冷却）
+    // 闸 8：单支线 10s 冷却 + 同步在途预占（放在所有跳过态校验之后，避免跳过态误碰冷却与并发双发）
+    if (sideBranchCooldownInFlight.has(branch.sessionId)) {
+      await recordNotifyOutcome({ state: 'skipped', reason: 'COOLDOWN', messageId: null, deliveredSuccess: false });
+      return;
+    }
     if (typeof branch.lastNotifiedAt === 'number' && Date.now() - branch.lastNotifiedAt < SINGLE_BRANCH_COOLDOWN_MS) {
       await recordNotifyOutcome({ state: 'skipped', reason: 'COOLDOWN', messageId: null, deliveredSuccess: false });
       return;
     }
+    sideBranchCooldownInFlight.add(branch.sessionId);
+    try {
+      const [branchTitle, parentTitle] = await Promise.all([
+        resolveSessionDisplayTitle(branch.sessionId, branch.projectHash),
+        resolveSessionDisplayTitle(branch.parentSessionId, branch.projectHash),
+      ]);
 
-    const [branchTitle, parentTitle] = await Promise.all([
-      resolveSessionDisplayTitle(branch.sessionId, branch.projectHash),
-      resolveSessionDisplayTitle(branch.parentSessionId, branch.projectHash),
-    ]);
+      const reportRes = await sendSideBranchReport({
+        branch,
+        runId: info.runId || null,
+        pid: info.pid || null,
+        turnEpoch: info.turnEpoch | 0,
+        text: replyText,
+        branchTitle: branchTitle || '支线会话',
+        parentTitle: parentTitle || null,
+        parentProjectDir: info.cwd || null,
+      });
 
-    const reportRes = await sendSideBranchReport({
-      branch,
-      runId: info.runId || null,
-      pid: info.pid || null,
-      turnEpoch: info.turnEpoch | 0,
-      text: replyText,
-      branchTitle: branchTitle || '支线会话',
-      parentTitle: parentTitle || null,
-      parentProjectDir: info.cwd || null,
-    });
-
-    const deliveredSuccess = reportRes.state === 'delivered' || reportRes.state === 'queued' || reportRes.state === 'card';
-    await recordNotifyOutcome({
-      state: reportRes.state,
-      reason: reportRes.reason ?? null,
-      messageId: reportRes.messageId ?? null,
-      deliveredSuccess,
-    });
+      const deliveredSuccess = reportRes.state === 'delivered' || reportRes.state === 'queued' || reportRes.state === 'card';
+      await recordNotifyOutcome({
+        state: reportRes.state,
+        reason: reportRes.reason ?? null,
+        messageId: reportRes.messageId ?? null,
+        deliveredSuccess,
+      });
+    } finally {
+      sideBranchCooldownInFlight.delete(branch.sessionId);
+    }
   } catch (e) {
     console.warn(`[side-branches] 自动汇报处理异常 sid=${String(info?.sessionId || '').slice(0, 12)}: ${safeErrorCode(e)}`);
   } finally {
@@ -1091,4 +1145,5 @@ export function _resetSideBranchesCacheForTest() {
   queuesByHome.clear();
   inFlightNotifyTurnKeys.clear();
   notifyEnabledAtBySid.clear();
+  sideBranchCooldownInFlight.clear();
 }

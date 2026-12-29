@@ -6502,7 +6502,7 @@ async function withControlTimeout(promise, ms, what) {
 // (会话 id 小写 → 队尾)。否则先发的请求晚完成时,会把进程档位与最近一次切档改回旧请求的档位。不跳过被后来请求取代的请求:
 // 每个都如实执行、如实应答;没回应的进程会被中止,排在后面的不会再等它。fn 在锁内跑完(含它的中止)才轮到下一个。
 const modeSwitchQueues = new Map();
-async function withSessionModeLock(sessionId, fn) {
+export async function withSessionModeLock(sessionId, fn) {
   const key = String(sessionId).toLowerCase();
   const prev = modeSwitchQueues.get(key) || Promise.resolve();
   let release;
@@ -6831,18 +6831,18 @@ export function closeIdleSessionSlots(sessionId) {
   }
 }
 
+function slotModesOf(slot) {
+  return [slot?.guiMode, slot?.permissionMode, slot?.effectiveMode, slot?.sdkMode];
+}
+
 /** r345: 标记运行中的放任权限槽在当前回合自然结束后退休（绝不中断在跑回合，下回合冷启生效新上限）。 */
-export function retireRunningPermissiveSlots(sessionId) {
+export function retireRunningPermissiveSlots(sessionId, procs = activeProcesses) {
   if (!sessionId) return;
   const target = String(sessionId).toLowerCase();
-  for (const s of activeProcesses.values()) {
+  for (const s of procs.values()) {
     if (!s || String(s.sessionId || '').toLowerCase() !== target) continue;
     if (s.closing || s.pumpEnded || s.exitCode !== null || s.idle) continue;
-    if (
-      permissionClass(s.guiMode) === 'permissive'
-      || permissionClass(s.permissionMode) === 'permissive'
-      || permissionClass(s.effectiveMode) === 'permissive'
-    ) {
+    if (slotModesOf(s).some((m) => permissionClass(m) === 'permissive')) {
       s.retireAfterTurn = true;
     }
   }
@@ -6893,11 +6893,13 @@ export async function checkActiveSlotSideBranchCompat(_req, res, slot) {
     });
     return false;
   }
-  const slotMode = slot.guiMode || slot.permissionMode || 'default';
-  const ceil = checkBranchPermissionCeiling(branch, slotMode);
-  if (!ceil.ok) {
-    res.status(ceil.status).json({ ok: false, code: ceil.code, error: ceil.error });
-    return false;
+  for (const m of slotModesOf(slot)) {
+    if (typeof m !== 'string' || !m) continue;
+    const ceil = checkBranchPermissionCeiling(branch, m);
+    if (!ceil.ok) {
+      res.status(ceil.status).json({ ok: false, code: ceil.code, error: ceil.error });
+      return false;
+    }
   }
   return true;
 }
@@ -7253,6 +7255,23 @@ router.post('/chat/permission-mode', async (req, res) => {
 });
 
 async function respondPermissionModeSwitch(res, sessionId, mode, switchKey) {
+  // r345: 锁内二次复核最新支线权限上限（消除等锁期间父会话收紧导致的放宽 TOCTOU 窗口）
+  let latestBranchInLock = null;
+  try {
+    latestBranchInLock = isSideBranchesLoadedSync()
+      ? getSideBranchSync(sessionId)
+      : await getSideBranchAsync(sessionId);
+  } catch {
+    finishSessionModeSwitch(sessionId, switchKey, null);
+    return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '支线元数据读取失败' });
+  }
+  if (latestBranchInLock) {
+    const ceilInLock = checkBranchPermissionCeiling(latestBranchInLock, mode);
+    if (!ceilInLock.ok) {
+      finishSessionModeSwitch(sessionId, switchKey, null);
+      return res.status(ceilInLock.status).json({ ok: false, code: ceilInLock.code, error: ceilInLock.error });
+    }
+  }
   // r151g 项2:进锁后、开始前快照"此刻界面档位"(能接新消息的进程的 guiMode,取最后一个)。409 = 界面回滚到
   // 这个旧档位,确认档位就记它;快照为 null(切档时没有能接新消息的进程)时不覆盖已有确认档位。
   const beforeMode = sessionLiveGuiMode(sessionId);

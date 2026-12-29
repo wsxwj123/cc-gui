@@ -872,7 +872,10 @@ export function nestSideBranches({
 
   const branchMetaOf = (sid) => {
     if (!branchesMap || typeof sid !== 'string' || !sid) return null;
-    return branchesMap[sid] || branchesMap[sid.toLowerCase()] || null;
+    if (Object.prototype.hasOwnProperty.call(branchesMap, sid)) return branchesMap[sid];
+    const low = sid.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(branchesMap, low)) return branchesMap[low];
+    return null;
   };
 
   const rawChildren = new Map(); // parentSidLower -> session[]

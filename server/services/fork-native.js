@@ -114,7 +114,7 @@ function* jsonlLines(entries) {
 export async function forkCore({ srcFile, sessionId, upToUuid = null, exactCutoff = false, title, sentinelDir, tmpPath }, { sdk = defaultSdk } = {}) {
   let records;
   try {
-    records = (await parseJsonl(srcFile)).filter((r) => r && typeof r === 'object' && !Array.isArray(r));
+    records = (await parseJsonl(srcFile, { regularOnly: true })).filter((r) => r && typeof r === 'object' && !Array.isArray(r));
   } catch (e) {
     throw forkError('FORK_READ_FAILED', e);
   }

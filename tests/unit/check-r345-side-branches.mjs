@@ -9,6 +9,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import http from 'node:http';
 import express from 'express';
 import {
@@ -42,7 +44,11 @@ import {
   setActiveManagedTunnel,
   clearActiveManagedTunnel,
 } from '../../server/services/auth.js';
-import { checkActiveSlotSideBranchCompat } from '../../server/routes/chat.js';
+import chatRouter, {
+  checkActiveSlotSideBranchCompat,
+  retireRunningPermissiveSlots,
+  withSessionModeLock,
+} from '../../server/routes/chat.js';
 import { sendSideBranchReport } from '../../server/services/xsession.js';
 import { listXsMessages } from '../../server/services/xsession-store.js';
 import {
@@ -959,4 +965,262 @@ test('R2回归：isPathWithinRoot Windows 长路径前缀归一化与限流桶�
   assert.ok(_getCreateRateBucketCountForTest() <= 512);
   assert.equal(checkCreateRateLimit(attacker, baseNow + 1001), false, '优先淘汰未满额桶后，已满额攻击桶须仍处于限流状态');
   _resetCreateRateLimitForTest();
+});
+
+test('R3回归：neutralizeSummaryTranscript 线性 O(n) 抗 ReDoS 且同时中和开/闭标签变体', () => {
+  // 120 KB 恶意 < + 空白序列必须在 < 50ms 内完成
+  const evilSpaces = '<   '.repeat(30_000);
+  const t0 = performance.now();
+  const outSpaces = neutralizeSummaryTranscript(evilSpaces);
+  const dtSpaces = performance.now() - t0;
+  assert.ok(dtSpaces < 50, `120KB 恶意空白串耗时须 < 50ms，实测 ${dtSpaces.toFixed(2)}ms`);
+  assert.equal(outSpaces, evilSpaces);
+
+  // 120 KB 前置 < + 大量空白 + 重复标签锚点同样必须线性完成
+  const evilMixed = `<${' '.repeat(100_000)}${'支线对话'.repeat(2_000)}`;
+  const t1 = performance.now();
+  const outMixed = neutralizeSummaryTranscript(evilMixed);
+  const dtMixed = performance.now() - t1;
+  assert.ok(dtMixed < 50, `120KB 复合恶意串耗时须 < 50ms，实测 ${dtMixed.toFixed(2)}ms`);
+  assert.equal(neutralizeSummaryTranscript(outMixed), outMixed);
+
+  // 开标签与闭合标签（含零宽/全角/同形字符）全部被中和且严格幂等
+  const tagVariants = [
+    '<支线对话>',
+    '</支线对话>',
+    '＜支线对话＞',
+    '＜／支线对话＞',
+    '<\u200B支\u200B线对话>',
+    '<\u2060 ／ 支\u0301线\uFEFF对\u200D话 \u200B>',
+    '⟨支线对话⟩',
+    '⟨/支线对话⟩',
+    '˂\u200B∕支线对话˃',
+    '≮⁄支线对话≯',
+  ];
+  for (const v of tagVariants) {
+    const once = neutralizeSummaryTranscript(v);
+    assert.notEqual(once, v, `开/闭标签变体须被中和: ${JSON.stringify(v)}`);
+    assert.equal(once.includes('\\'), true, `中和结果须插入反斜杠: ${JSON.stringify(v)}`);
+    assert.equal(neutralizeSummaryTranscript(once), once, `中和须严格幂等: ${JSON.stringify(v)}`);
+  }
+});
+
+test('R3回归：并发 15 次 sendSideBranchReport 严格 <=10 条、跳过不扣配额且并发 onSideBranchTurnEnd 防双发', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r3-fanin-'));
+  try {
+    const guiDir = path.join(tmpHome, '.claude-gui');
+    fs.mkdirSync(guiDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(guiDir, 'prefs.json'),
+      JSON.stringify({ xsEnabled: true }),
+      { mode: 0o600 },
+    );
+
+    const parentId = randomUUID();
+    const parentId2 = randomUUID();
+    const branchId2 = randomUUID();
+    const projectHash = 'proj-r3-fanin';
+    const projDir = path.join(tmpHome, '.claude', 'projects', projectHash);
+    fs.mkdirSync(projDir, { recursive: true, mode: 0o700 });
+    const u1 = randomUUID();
+    const a1 = randomUUID();
+    const validLines = `${JSON.stringify(mkUser(u1, null, 'Q1'))}\n${JSON.stringify(mkAsstText(a1, u1, 'A1'))}\n`;
+    fs.writeFileSync(path.join(projDir, `${parentId}.jsonl`), validLines);
+    fs.writeFileSync(path.join(projDir, `${parentId2}.jsonl`), validLines);
+    fs.writeFileSync(path.join(projDir, `${branchId2}.jsonl`), validLines);
+
+    // prefs.js 与 session-reader.js 均在模块加载时固化 HOME 路径，故在隔离 HOME 子进程内运行完整真实调用
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const sbModuleUrl = pathToFileURL(path.join(repoRoot, 'server/services/side-branches.js')).href;
+    const xsModuleUrl = pathToFileURL(path.join(repoRoot, 'server/services/xsession.js')).href;
+    const xsStoreUrl = pathToFileURL(path.join(repoRoot, 'server/services/xsession-store.js')).href;
+    const childScript = `
+      import { randomUUID } from 'node:crypto';
+      import { registerSideBranch, onSideBranchTurnEnd, getSideBranchAsync } from ${JSON.stringify(sbModuleUrl)};
+      import { sendSideBranchReport, _resetSideBranchFanInForTest } from ${JSON.stringify(xsModuleUrl)};
+      import { listXsMessages } from ${JSON.stringify(xsStoreUrl)};
+
+      const parentId = ${JSON.stringify(parentId)};
+      const parentId2 = ${JSON.stringify(parentId2)};
+      const branchId2 = ${JSON.stringify(branchId2)};
+      const projectHash = ${JSON.stringify(projectHash)};
+      const cwd = ${JSON.stringify(tmpHome)};
+
+      _resetSideBranchFanInForTest();
+      const emptyRes = [];
+      for (let i = 0; i < 5; i += 1) {
+        emptyRes.push(await sendSideBranchReport({
+          branch: { sessionId: randomUUID(), parentSessionId: parentId, projectHash, maxPermissionClass: 'guarded', noTools: false },
+          text: '   ',
+          branchTitle: '空支线-' + i,
+          parentTitle: '主会话',
+          parentProjectDir: cwd,
+        }));
+      }
+
+      const fanResults = await Promise.all(Array.from({ length: 15 }, (_, i) => sendSideBranchReport({
+        branch: { sessionId: randomUUID(), parentSessionId: parentId, projectHash, maxPermissionClass: 'guarded', noTools: false },
+        text: '并发汇报内容-' + i,
+        branchTitle: '支线-' + i,
+        parentTitle: '主会话',
+        parentProjectDir: cwd,
+      })));
+
+      await registerSideBranch({
+        sessionId: branchId2,
+        parentSessionId: parentId2,
+        forkedFromSessionId: parentId2,
+        projectHash,
+        parentPermissionMode: 'default',
+        maxPermissionClass: 'guarded',
+        notifyParent: true,
+        noTools: false,
+      });
+
+      await Promise.all([
+        onSideBranchTurnEnd({ sessionId: branchId2, outcome: 'completed', runId: 'run-' + randomUUID(), turnEpoch: 1, cwd }),
+        onSideBranchTurnEnd({ sessionId: branchId2, outcome: 'completed', runId: 'run-' + randomUUID(), turnEpoch: 1, cwd }),
+      ]);
+
+      const inbox = await listXsMessages();
+      const toParent1 = inbox.filter((m) => m.to?.sessionId?.toLowerCase() === parentId.toLowerCase()).length;
+      const toParent2 = inbox.filter((m) => m.to?.sessionId?.toLowerCase() === parentId2.toLowerCase()).length;
+      const br2 = await getSideBranchAsync(branchId2);
+      console.log(JSON.stringify({
+        emptyOk: emptyRes.every((r) => r.state === 'skipped' && r.reason === 'EMPTY_REPLY'),
+        accepted: fanResults.filter((r) => r.state === 'delivered' || r.state === 'queued' || r.state === 'card').length,
+        cooldowns: fanResults.filter((r) => r.state === 'skipped' && r.reason === 'COOLDOWN').length,
+        toParent1,
+        toParent2,
+        status2: br2?.lastNotifyStatus || null,
+      }));
+    `;
+    const childOut = execFileSync(process.execPath, ['--input-type=module', '-e', childScript], {
+      env: { ...process.env, HOME: tmpHome },
+      encoding: 'utf8',
+    }).trim().split('\n').pop();
+    const res = JSON.parse(childOut);
+    assert.equal(res.emptyOk, true, `空回复须全部跳过且不扣配额: ${childOut}`);
+    assert.equal(res.accepted, 10, `并发 15 次实际入箱须严格为 10: ${childOut}`);
+    assert.equal(res.cooldowns, 5, `其余 5 次须为 COOLDOWN: ${childOut}`);
+    assert.equal(res.toParent1, 10, `收件箱落盘数须严格为 10: ${childOut}`);
+    assert.equal(res.toParent2, 1, `同一支线并发 2 次 turnEnd 须严格仅入箱 1 条: ${childOut}`);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('R3回归：活跃槽四字段统一拦截与 POST /api/chat/permission-mode 等锁期收紧锁内二次复核', async () => {
+  const prevHome = process.env.HOME;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r3-perm-'));
+  process.env.HOME = tmpHome;
+  _resetSideBranchesCacheForTest();
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api', chatRouter);
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const makeMockRes = () => {
+    const out = { statusCode: 200, body: null };
+    return {
+      out,
+      status(code) { out.statusCode = code; return this; },
+      json(payload) { out.body = payload; return this; },
+    };
+  };
+
+  try {
+    const parentId = randomUUID();
+    const guardedBranchId = randomUUID();
+    await registerSideBranch({
+      sessionId: guardedBranchId,
+      parentSessionId: parentId,
+      forkedFromSessionId: parentId,
+      projectHash: 'p-r3-perm',
+      parentPermissionMode: 'default',
+      maxPermissionClass: 'guarded',
+      notifyParent: false,
+      noTools: false,
+    });
+
+    // 1) 四字段逐一验证 checkActiveSlotSideBranchCompat 与 retireRunningPermissiveSlots
+    const fieldCases = [
+      { guiMode: 'bypassPermissions', permissionMode: 'default', effectiveMode: 'default', sdkMode: 'default' },
+      { guiMode: 'default', permissionMode: 'bypassPermissions', effectiveMode: 'default', sdkMode: 'default' },
+      { guiMode: 'default', permissionMode: 'default', effectiveMode: 'bypassPermissions', sdkMode: 'default' },
+      { guiMode: 'default', permissionMode: 'default', effectiveMode: 'default', sdkMode: 'bypassPermissions' },
+    ];
+    for (const [idx, modes] of fieldCases.entries()) {
+      const res = makeMockRes();
+      const ok = await checkActiveSlotSideBranchCompat({}, res, {
+        sessionId: guardedBranchId,
+        retireAfterTurn: false,
+        noTools: false,
+        ...modes,
+      });
+      assert.equal(ok, false, `第 ${idx} 组模式字段组合须被 checkActiveSlotSideBranchCompat 拦截`);
+      assert.equal(res.out.statusCode, 403);
+      assert.equal(res.out.body?.code, 'SIDE_BRANCH_PERMISSION_EXCEEDED');
+
+      const slot = {
+        sessionId: guardedBranchId,
+        closing: false,
+        pumpEnded: false,
+        exitCode: null,
+        idle: false,
+        retireAfterTurn: false,
+        ...modes,
+      };
+      retireRunningPermissiveSlots(guardedBranchId, new Map([['p1', slot]]));
+      assert.equal(slot.retireAfterTurn, true, `第 ${idx} 组模式字段组合须被 retireRunningPermissiveSlots 打标退休`);
+    }
+
+    // 2) POST /api/chat/permission-mode 等锁期间支线收紧为 guarded -> 锁内二次复核返 403
+    const raceBranchId = randomUUID();
+    await registerSideBranch({
+      sessionId: raceBranchId,
+      parentSessionId: parentId,
+      forkedFromSessionId: parentId,
+      projectHash: 'p-r3-perm',
+      parentPermissionMode: 'bypassPermissions',
+      maxPermissionClass: 'permissive',
+      notifyParent: false,
+      noTools: false,
+    });
+
+    let releaseLock;
+    let lockEntered;
+    const lockEnteredPromise = new Promise((resolve) => { lockEntered = resolve; });
+    const lockGate = new Promise((resolve) => { releaseLock = resolve; });
+    const holder = withSessionModeLock(raceBranchId, async () => {
+      lockEntered();
+      await lockGate;
+    });
+    await lockEnteredPromise;
+
+    const reqPromise = sendJsonRequest(port, {
+      method: 'POST',
+      reqPath: '/api/chat/permission-mode',
+      headers: { Host: `127.0.0.1:${port}` },
+      body: { sessionId: raceBranchId, mode: 'bypassPermissions' },
+    });
+    // 给 HTTP 请求留出通过锁外预检并排队等锁的时间窗口
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    // 等锁期间收紧支线权限上限
+    await updateSideBranch(raceBranchId, { maxPermissionClass: 'guarded', parentPermissionMode: 'default' });
+    releaseLock();
+    await holder;
+
+    const switchResp = await reqPromise;
+    assert.equal(switchResp.status, 403, `等锁期间收紧后须在锁内返 403，实测 ${switchResp.status} ${switchResp.raw}`);
+    assert.equal(switchResp.json?.code, 'SIDE_BRANCH_PERMISSION_EXCEEDED');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    process.env.HOME = prevHome;
+    _resetSideBranchesCacheForTest();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

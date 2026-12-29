@@ -1216,6 +1216,12 @@ const SIDE_BRANCH_FANIN_WINDOW_MS = 60_000;
 const SIDE_BRANCH_FANIN_LIMIT = 10;
 const SIDE_BRANCH_FANIN_MAX_BUCKETS = 512;
 const sideBranchFanInByParent = new Map(); // parentIdLower -> number[]
+const sideBranchFanInInFlight = new Map(); // parentIdLower -> number
+
+export function _resetSideBranchFanInForTest() {
+  sideBranchFanInByParent.clear();
+  sideBranchFanInInFlight.clear();
+}
 
 function pruneFanInStamps(parentKey, now = Date.now()) {
   const arr = sideBranchFanInByParent.get(parentKey);
@@ -1230,6 +1236,22 @@ function pruneFanInStamps(parentKey, now = Date.now()) {
       if (!stamps.some((t) => now - t < SIDE_BRANCH_FANIN_WINDOW_MS)) {
         sideBranchFanInByParent.delete(k);
       }
+    }
+    while (sideBranchFanInByParent.size > SIDE_BRANCH_FANIN_MAX_BUCKETS) {
+      let oldestKey;
+      let oldestTs = Infinity;
+      for (const [k, stamps] of sideBranchFanInByParent) {
+        let kOldest = Infinity;
+        for (const t of stamps) {
+          if (t < kOldest) kOldest = t;
+        }
+        if (kOldest < oldestTs) {
+          oldestTs = kOldest;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey === undefined) break;
+      sideBranchFanInByParent.delete(oldestKey);
     }
   }
   return kept;
@@ -1265,10 +1287,11 @@ export async function sendSideBranchReport({
     return { state: 'skipped', reason: 'SAME_TURN_ALREADY_SENT', messageId: null };
   }
 
-  // 按目标父会话维度 60s/10 条扇入频控预检（仅在下面实际入箱成功时才记录戳扣配额）
+  // 按目标父会话维度 60s/10 条扇入频控同步预占（防止并发支线同时 await 突破上限；仅实际入箱成功时才落正式戳扣配额）
   const now = Date.now();
   const fanStamps = pruneFanInStamps(targetKey, now);
-  if (fanStamps.length >= SIDE_BRANCH_FANIN_LIMIT) {
+  const inFlight = sideBranchFanInInFlight.get(targetKey) || 0;
+  if (fanStamps.length + inFlight >= SIDE_BRANCH_FANIN_LIMIT) {
     return { state: 'skipped', reason: 'COOLDOWN', messageId: null };
   }
 
@@ -1277,122 +1300,131 @@ export async function sendSideBranchReport({
     return { state: 'skipped', reason: 'EMPTY_REPLY', messageId: null };
   }
 
-  const header = `【支线会话自动汇报】来源支线：${normalizeXsSourceName(branchTitle)}\n\n`;
-  const maxBodyBytes = Math.min(XS_LIMITS.bodyBytes, 16 * 1024);
-  const headerBytes = Buffer.byteLength(header, 'utf8');
-  const availBytes = Math.max(256, maxBodyBytes - headerBytes);
-  let bodyContent = trimmed;
-  if (Buffer.byteLength(bodyContent, 'utf8') > availBytes) {
-    let acc = '';
-    let used = 0;
-    for (const ch of bodyContent) {
-      const b = Buffer.byteLength(ch, 'utf8');
-      if (used + b > availBytes) break;
-      acc += ch;
-      used += b;
-    }
-    bodyContent = acc;
-  }
-  const message = `${header}${bodyContent}`;
-  const bodyBytes = Buffer.byteLength(message, 'utf8');
-
-  const rec = runId ? turnChains.get(`${runId}:${turnEpoch | 0}`) : null;
-  const chainId = rec?.chain?.chainId ?? randomUUID();
-  const hop = (rec?.chain?.hop ?? 0) + 1;
-
-  // 闸 5：零工具支线强降 guarded（'plan'），否则取实时权威档位回落支线记录档位；若支线上限已收紧为 guarded，同步钳制防沿用旧 permissive 档
-  let senderMode = branch.noTools === true
-    ? 'plan'
-    : (getAuthoritativeSessionMode(fromSid) ?? branch.parentPermissionMode ?? 'default');
-  if (branch.maxPermissionClass === 'guarded' && permissionClass(senderMode) === 'permissive') {
-    senderMode = 'default';
-  }
-
-  const prefs = readXsPrefsSync();
-  const profiles = await readProfilesQuietly();
-  const fp = profiles ? fingerprintOrNull(profiles.salt) : null;
-  const createdAt = new Date().toISOString();
-  const from = {
-    kind: 'session',
-    sessionId: fromSid,
-    title: branchTitle || '支线会话',
-    project: parentProjectDir ? (String(parentProjectDir).replace(/[/\\]+$/, '').split(/[/\\]/).pop() || null) : null,
-    mode: senderMode,
-  };
-
-  let outcome;
+  sideBranchFanInInFlight.set(targetKey, inFlight + 1);
   try {
-    outcome = await mutateXsInbox((messages, tx) => {
-      let openCount = 0;
-      for (const m of messages) {
-        if ((m.status === 'pending' || m.status === 'queued') && sameId(m.to?.sessionId, targetSid)) {
-          openCount += 1;
+    const header = `【支线会话自动汇报】来源支线：${normalizeXsSourceName(branchTitle)}\n\n`;
+    const maxBodyBytes = Math.min(XS_LIMITS.bodyBytes, 16 * 1024);
+    const headerBytes = Buffer.byteLength(header, 'utf8');
+    const availBytes = Math.max(256, maxBodyBytes - headerBytes);
+    let bodyContent = trimmed;
+    if (Buffer.byteLength(bodyContent, 'utf8') > availBytes) {
+      let acc = '';
+      let used = 0;
+      for (const ch of bodyContent) {
+        const b = Buffer.byteLength(ch, 'utf8');
+        if (used + b > availBytes) break;
+        acc += ch;
+        used += b;
+      }
+      bodyContent = acc;
+    }
+    const message = `${header}${bodyContent}`;
+    const bodyBytes = Buffer.byteLength(message, 'utf8');
+
+    const rec = runId ? turnChains.get(`${runId}:${turnEpoch | 0}`) : null;
+    const chainId = rec?.chain?.chainId ?? randomUUID();
+    const hop = (rec?.chain?.hop ?? 0) + 1;
+
+    // 闸 5：零工具支线强降 guarded（'plan'），否则取实时权威档位回落支线记录档位；若支线上限已收紧为 guarded，同步钳制防沿用旧 permissive 档
+    let senderMode = branch.noTools === true
+      ? 'plan'
+      : (getAuthoritativeSessionMode(fromSid) ?? branch.parentPermissionMode ?? 'default');
+    if (branch.maxPermissionClass === 'guarded' && permissionClass(senderMode) === 'permissive') {
+      senderMode = 'default';
+    }
+
+    const prefs = readXsPrefsSync();
+    const profiles = await readProfilesQuietly();
+    const fp = profiles ? fingerprintOrNull(profiles.salt) : null;
+    const createdAt = new Date().toISOString();
+    const from = {
+      kind: 'session',
+      sessionId: fromSid,
+      title: branchTitle || '支线会话',
+      project: parentProjectDir ? (String(parentProjectDir).replace(/[/\\]+$/, '').split(/[/\\]/).pop() || null) : null,
+      mode: senderMode,
+    };
+
+    let outcome;
+    try {
+      outcome = await mutateXsInbox((messages, tx) => {
+        let openCount = 0;
+        for (const m of messages) {
+          if ((m.status === 'pending' || m.status === 'queued') && sameId(m.to?.sessionId, targetSid)) {
+            openCount += 1;
+          }
         }
-      }
-      if (openCount >= XS_LIMITS.pendingPerSession) {
-        return { full: true };
-      }
-      const f = targetFacts(targetSid, prefs, profiles, fp);
-      const route = decideRoute({
-        manual: false,
-        inbound: f.inbound,
-        hop,
-        paused: isAutoPaused(prefs),
-        hasProfile: f.hasProfile,
-        profileFresh: f.profileFresh,
-        senderMode,
-        targetMode: f.targetMode,
-        stuck: targetStuck(targetSid),
-        busy: targetBusy(targetSid, false),
+        if (openCount >= XS_LIMITS.pendingPerSession) {
+          return { full: true };
+        }
+        const f = targetFacts(targetSid, prefs, profiles, fp);
+        const route = decideRoute({
+          manual: false,
+          inbound: f.inbound,
+          hop,
+          paused: isAutoPaused(prefs),
+          hasProfile: f.hasProfile,
+          profileFresh: f.profileFresh,
+          senderMode,
+          targetMode: f.targetMode,
+          stuck: targetStuck(targetSid),
+          busy: targetBusy(targetSid, false),
+        });
+        const m = {
+          id: randomUUID(),
+          createdAt,
+          status: route.status === 'pending' ? 'pending' : 'queued',
+          chainId,
+          hop,
+          from,
+          to: { sessionId: targetSid, title: parentTitle ?? null, projectPath: parentProjectDir ?? null },
+          bodyBytes,
+          via: null,
+          heldReason: route.status === 'pending' ? route.heldReason : null,
+        };
+        messages.push(m);
+        tx.putBody(m.id, message);
+        return {
+          full: false,
+          m: structuredClone(m),
+          route,
+        };
       });
-      const m = {
-        id: randomUUID(),
-        createdAt,
-        status: route.status === 'pending' ? 'pending' : 'queued',
-        chainId,
-        hop,
-        from,
-        to: { sessionId: targetSid, title: parentTitle ?? null, projectPath: parentProjectDir ?? null },
-        bodyBytes,
-        via: null,
-        heldReason: route.status === 'pending' ? route.heldReason : null,
-      };
-      messages.push(m);
-      tx.putBody(m.id, message);
-      return {
-        full: false,
-        m: structuredClone(m),
-        route,
-      };
-    });
-  } catch (e) {
-    console.warn(`[xsession] 支线自动汇报写盘失败 sid=${fromSid}: ${e?.cause?.code || e?.code || e?.message || e}`);
-    return { state: 'failed', reason: 'STORAGE_WRITE_FAILED', messageId: null };
-  }
+    } catch (e) {
+      console.warn(`[xsession] 支线自动汇报写盘失败 sid=${fromSid}: ${e?.cause?.code || e?.code || e?.message || e}`);
+      return { state: 'failed', reason: 'STORAGE_WRITE_FAILED', messageId: null };
+    }
 
-  if (outcome.full) {
-    return { state: 'skipped', reason: 'INBOX_FULL', messageId: null };
-  }
+    if (outcome.full) {
+      return { state: 'skipped', reason: 'INBOX_FULL', messageId: null };
+    }
 
-  // 仅实际投递入箱成功时才扣减父会话 60s 扇入配额
-  const stampsNow = pruneFanInStamps(targetKey, Date.now());
-  stampsNow.push(Date.now());
-  sideBranchFanInByParent.set(targetKey, stampsNow);
+    // 仅实际投递入箱成功时才转记正式戳扣减父会话 60s 扇入配额
+    const doneNow = Date.now();
+    const stampsNow = pruneFanInStamps(targetKey, doneNow);
+    stampsNow.push(doneNow);
+    sideBranchFanInByParent.set(targetKey, stampsNow);
+    pruneFanInStamps(targetKey, doneNow);
 
-  const m = outcome.m;
-  await announce([m]);
-  if (m.status === 'queued') {
-    queuedHint.add(targetKey);
-    scheduler.kick(targetSid);
-  }
+    const m = outcome.m;
+    await announce([m]);
+    if (m.status === 'queued') {
+      queuedHint.add(targetKey);
+      scheduler.kick(targetSid);
+    }
 
-  if (outcome.route.status === 'pending') {
-    return { state: 'card', reason: outcome.route.heldReason ?? null, messageId: m.id };
+    if (outcome.route.status === 'pending') {
+      return { state: 'card', reason: outcome.route.heldReason ?? null, messageId: m.id };
+    }
+    if (outcome.route.status === 'queued') {
+      return { state: 'queued', reason: null, messageId: m.id };
+    }
+    return { state: 'delivered', reason: null, messageId: m.id };
+  } finally {
+    const left = (sideBranchFanInInFlight.get(targetKey) || 1) - 1;
+    if (left <= 0) sideBranchFanInInFlight.delete(targetKey);
+    else sideBranchFanInInFlight.set(targetKey, left);
   }
-  if (outcome.route.status === 'queued') {
-    return { state: 'queued', reason: null, messageId: m.id };
-  }
-  return { state: 'delivered', reason: null, messageId: m.id };
 }
 
 // ── 调度器的评估(每会话串行;见 xsession-scheduler.js)──────────────────────────────────────────────────────────

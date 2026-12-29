@@ -146,7 +146,8 @@ export function checkCreateRateLimit(req, now = Date.now()) {
         if (createRateBuckets.size <= CREATE_RATE_MAX_BUCKETS) break;
         if (k === bucketKey) continue;
         const limitOfKey = k === 'local-loopback' ? CREATE_RATE_LIMIT_LOCAL : CREATE_RATE_LIMIT_REMOTE;
-        if (arr.length < limitOfKey) createRateBuckets.delete(k);
+        const activeCount = arr.reduce((n, t) => (now - t < CREATE_RATE_WINDOW_MS ? n + 1 : n), 0);
+        if (activeCount < limitOfKey) createRateBuckets.delete(k);
       }
     }
     // 全部桶均已满额时，再按最旧时间戳淘汰
@@ -698,6 +699,16 @@ router.patch('/side-branches/:sessionId', async (req, res) => {
   }
   if (hasNoTools && typeof req.body.noTools !== 'boolean') {
     return invalidInput(res, 'noTools 必须为布尔值');
+  }
+
+  // 先行拦截 readonly-approve 写请求（避免无谓排队写锁）；锁内继续复核 standard 禁放宽 noTools 约束
+  const preTunnelVerdict = enforceSideBranchTunnelPolicy(req);
+  if (!preTunnelVerdict.allowed) {
+    return res.status(preTunnelVerdict.status).json({
+      ok: false,
+      code: preTunnelVerdict.code,
+      error: preTunnelVerdict.error,
+    });
   }
 
   // 锁内复核隧道放宽策略与写入（避免锁外旧快照 TOCTOU 绕过 standard 禁放宽 noTools 约束）
