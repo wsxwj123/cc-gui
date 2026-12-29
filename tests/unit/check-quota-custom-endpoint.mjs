@@ -198,6 +198,9 @@ const origFetch = globalThis.fetch;
 globalThis.fetch = (input, init) => {
   const u = typeof input === 'string' ? input : input?.url;
   if (typeof u === 'string') {
+    if (u === `${PUB_ORIGIN}/up/netfail`) {
+      return Promise.reject(new TypeError('fetch failed'));
+    }
     if (u.startsWith(PUB_ORIGIN)) {
       return origFetch(`${BASE}${u.slice(PUB_ORIGIN.length)}`, init);
     }
@@ -650,7 +653,15 @@ try {
     assert.equal(empty.status, 400);
     const blocked = await api('POST', '/custom-providers/quota-test', { quotaURL: 'https://10.0.0.1/x' });
     assert.equal(blocked.status, 400);
-    assert.equal(blocked.body.error, '该地址指向内网，已拒绝（SSRF 防护）。仅允许公网地址与本机回环地址。');
+    assert.equal(blocked.body.error, '该地址指向内网或本机回环地址，已拒绝（SSRF 防护）。仅允许公网地址。');
+    const blockedLoHttp = await api('POST', '/custom-providers/quota-test', { quotaURL: 'http://127.0.0.1:1/x' });
+    assert.equal(blockedLoHttp.status, 400, 'r353: quota-test 同步禁止 http 回环地址');
+    const blockedLoHttps = await api('POST', '/custom-providers/quota-test', { quotaURL: 'https://127.0.0.1:1/x' });
+    assert.equal(blockedLoHttps.status, 400, 'r353: quota-test 同步禁止 https 回环地址（allowLoopback:false）');
+    assert.equal(blockedLoHttps.body.error, '该地址指向内网或本机回环地址，已拒绝（SSRF 防护）。仅允许公网地址。');
+    const blockedLocalhost = await api('POST', '/custom-providers/quota-test', { quotaURL: 'https://localhost/x' });
+    assert.equal(blockedLocalhost.status, 400, 'r353: quota-test 同步禁止 localhost 回环');
+    assert.equal(blockedLocalhost.body.error, '该地址指向内网或本机回环地址，已拒绝（SSRF 防护）。仅允许公网地址。');
     const nf = await api('POST', '/custom-providers/quota-test', { quotaURL: UP('404') });
     assert.equal(nf.status, 200, '业务失败仍是 HTTP 200(前端读 body.ok)');
     assert.equal(nf.body.ok, false);
@@ -662,7 +673,8 @@ try {
     assert.deepEqual(nopath.body.pathHints, ['code', 'message', 'data', 'data.other']);
     assert.ok(!JSON.stringify(nopath.body.pathHints).includes('1'), '骨架里没有值');
     assert.equal(nopath.body.httpStatus, undefined, '2xx 不给 httpStatus');
-    const netFail = await api('POST', '/custom-providers/quota-test', { quotaURL: `http://127.0.0.1:1/x` });
+    const netFail = await api('POST', '/custom-providers/quota-test', { quotaURL: UP('netfail') });
+    assert.equal(netFail.status, 200);
     assert.equal(netFail.body.ok, false);
     assert.equal(netFail.body.error, '请求失败（网络不可达或超时）。');
     assert.equal(netFail.body.httpStatus, undefined, '网络失败不给 httpStatus');

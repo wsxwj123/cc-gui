@@ -34,6 +34,7 @@ import { sanitizeAvailablePluginsForDisk } from '../../server/routes/mcp.js';
 import {
   clearSwrCache,
   createSwrCache,
+  deriveScopeFromState,
   fetchSwr,
   getSwrScope,
   peekSwr,
@@ -240,6 +241,15 @@ await test('2. public-disk-cache: 白名单、schemaVersion、双向 4MiB、软�
     symlinkSync(cacheDir, symDir);
     assert.equal(await writePublicDiskCache('skills-repos', 'k1', { ok: true }, { baseDir: symDir }), false, '缓存目录为符号链接必须拒写');
     assert.equal(await readPublicDiskCache('mcp-registry-home', 'home', { baseDir: symDir }), null, '缓存目录为符号链接必须拒读');
+
+    // 父目录（如 ~/.claude-gui）为符号链接时同样拒读/拒写
+    const realParent = join(work, 'real-parent');
+    mkdirSync(realParent, { recursive: true, mode: 0o700 });
+    const symParent = join(work, 'sym-parent');
+    symlinkSync(realParent, symParent);
+    const childUnderSymParent = join(symParent, 'cache');
+    assert.equal(await writePublicDiskCache('skills-repos', 'k-parent', { ok: true }, { baseDir: childUnderSymParent }), false, '父目录为符号链接必须拒写');
+    assert.equal(await readPublicDiskCache('skills-repos', 'k-parent', { baseDir: childUnderSymParent }), null, '父目录为符号链接必须拒读');
 
     // 32 文件按最旧 mtime 淘汰 + >5min .tmp-* 清扫（且跳过软链）
     const pruneDir = join(work, 'prune-cache');
@@ -457,34 +467,56 @@ await test('6.2 swrCache: 每订阅者独立 Promise、refCount 归零才 abort�
   assert.equal(swr.peek('race')?.data, 'new-force-val', '旧普通响应绝不得覆写强刷结果');
 });
 
-await test('6.3 swrCache: useStore.subscribe 仅在 remoteAccessProfile 作用域变更时隔离清空并中止旧域在途', async () => {
-  clearSwrCache();
-  useStore.setState({ remoteAccessProfile: null });
-  assert.equal(getSwrScope(), 'local');
+await test('6.3 swrCache: useStore.subscribe 按全量 remoteAuth 派生存域（pending -> local -> tunnel:restricted）隔离并中止旧域在途', async () => {
+  assert.equal(deriveScopeFromState({ remoteAuth: { resolved: false, isLocal: false, viaTunnel: false, accessProfile: null } }), 'pending');
+  assert.equal(deriveScopeFromState({ remoteAuth: { resolved: true, isLocal: true, viaTunnel: false, accessProfile: null } }), 'local');
+  assert.equal(deriveScopeFromState({ remoteAuth: { resolved: true, isLocal: false, viaTunnel: true, accessProfile: null } }), 'tunnel:restricted');
+  assert.equal(deriveScopeFromState({ remoteAuth: { resolved: true, isLocal: false, viaTunnel: true, accessProfile: 'standard' } }), 'tunnel:standard');
+  assert.equal(deriveScopeFromState({ remoteAuth: { resolved: true, isLocal: false, viaTunnel: false, accessProfile: 'lan-parity' } }), 'remote:lan-parity');
 
+  clearSwrCache();
+  // 1) 未解析态 pending -> 本机 local：首帧落定立即清域并中止 pending 在途
+  useStore.setState({ remoteAuth: { resolved: false, isLocal: false, viaTunnel: false, accessProfile: null } });
+  assert.equal(getSwrScope(), 'pending');
+  setSwrValue('pending-key', { p: 1 });
+  const dPending = deferred();
+  let pendingAborted = false;
+  const reqPending = fetchSwr('pending-inflight', ({ signal }) => {
+    signal.addEventListener('abort', () => { pendingAborted = true; });
+    return dPending.promise;
+  });
+
+  useStore.setState({ remoteAuth: { resolved: true, isLocal: true, viaTunnel: false, accessProfile: null } });
+  assert.equal(getSwrScope(), 'local');
+  assert.equal(pendingAborted, true, 'pending -> local 须中止旧域在途');
+  assert.equal(peekSwr('pending-key'), null, 'pending -> local 须清空旧域缓存');
+  dPending.resolve('late-pending');
+  await reqPending;
+  assert.equal(peekSwr('pending-inflight'), null, 'pending 晚到响应绝不得写入 local 域');
+
+  // 2) 无关 store 字段更新不得清空缓存
   setSwrValue('scope-key', { v: 1 });
-  // 无关 store 字段更新不得清空缓存
   useStore.setState({ providerRows: [] });
   assert.deepEqual(peekSwr('scope-key')?.data, { v: 1 }, '无关 store 更新不得清空 SWR 缓存');
 
-  // 发起一个在途请求后切换到受限态，旧在途应立即被 abort 且缓存清空
+  // 3) local -> tunnel:restricted：发起在途请求后切隧道受限态，立即 abort 并清空
   const d = deferred();
   let abortedOnScope = false;
   const pending = fetchSwr('in-flight-scope', ({ signal }) => {
     signal.addEventListener('abort', () => { abortedOnScope = true; });
     return d.promise;
   });
-  useStore.setState({ remoteAccessProfile: 'standard' });
-  assert.equal(getSwrScope(), 'standard');
-  assert.equal(abortedOnScope, true, '切访问态须立即中止旧域在途请求');
-  assert.equal(peekSwr('scope-key'), null, '切访问态须清空旧域缓存');
+  useStore.setState({ remoteAuth: { resolved: true, isLocal: false, viaTunnel: true, accessProfile: null } });
+  assert.equal(getSwrScope(), 'tunnel:restricted');
+  assert.equal(abortedOnScope, true, 'local -> tunnel:restricted 须立即中止旧域在途请求');
+  assert.equal(peekSwr('scope-key'), null, 'local -> tunnel:restricted 须清空旧域缓存');
 
   d.resolve('late-from-old-scope');
   await pending;
   assert.equal(peekSwr('in-flight-scope'), null, '旧域晚到响应绝不得写入新域缓存');
 
   // 还原 store
-  useStore.setState({ remoteAccessProfile: null });
+  useStore.setState({ remoteAuth: { resolved: false, isLocal: false, viaTunnel: false, accessProfile: null }, remoteAccessProfile: null });
   clearSwrCache();
 });
 

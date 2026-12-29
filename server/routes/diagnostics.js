@@ -164,6 +164,9 @@ function formatLocalExportTimestamp(d = new Date()) {
 }
 
 router.get('/diagnostics/local', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ code: 'LOCAL_ONLY', error: '公网受限模式禁止此操作' });
+  }
   try {
     const hasCwd = Object.hasOwn(req.query || {}, 'cwd');
     const rawCwd = hasCwd ? req.query.cwd : undefined;

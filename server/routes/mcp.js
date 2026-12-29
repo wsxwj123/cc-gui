@@ -710,25 +710,29 @@ const MCP_STAMP_FILE = join(GUI_DIR, 'mcp-config.stamp');
 // 无需换进程;touch 戳会让聊天中途勾选"自动执行"白白冷启动 ~5s)。
 // 全市场可装插件列表缓存（r353 收敛至统一 memory-swr + 安全公开目录磁盘快照）
 const AVAILABLE_PLUGINS_TTL_MS = 5 * 60_000;
+const AVAILABLE_PLUGINS_BG_FAIL_COOLDOWN_MS = 60_000;
 const AVAILABLE_PLUGINS_DISK_NAMESPACE = 'plugins-available';
 const AVAILABLE_PLUGINS_DISK_KEY = 'official';
 const AVAILABLE_PLUGINS_DISK_SCHEMA_VERSION = 1;
 const availablePluginsSwr = createMemorySwr({
   ttlMs: AVAILABLE_PLUGINS_TTL_MS,
   maxEntries: 8,
-  failCooldownMs: 60_000,
+  failCooldownMs: AVAILABLE_PLUGINS_BG_FAIL_COOLDOWN_MS,
 });
 let availablePluginsBgMergeTask = null;
+const availablePluginsBgFailUntil = new Map(); // key -> timestamp
 
-// 按 scope（local / restricted）缓存已脱敏与原始的 MCP 列表，避免跨访问态串缓存
-let mcpRestrictedCache = null; // { at, value }
+// 按 homedir() 隔离缓存已脱敏的受限态 MCP 列表，避免跨 HOME / 跨访问态串缓存
+const MCP_RESTRICTED_CACHE_MAX = 8;
+const mcpRestrictedCache = new Map(); // homedir -> { at, value }
 let activeSyncTask = null;     // 当前活跃后台完整同步任务引用（防并发互相覆盖 syncing 状态）
 let mcpSyncing = false;
 
 function invalidateMcpListCache() {
   mcpListCache.invalidate();
-  mcpRestrictedCache = null;
+  mcpRestrictedCache.clear();
   availablePluginsSwr.invalidate(); // 装/卸插件后 installed 标记会变,一并失效
+  availablePluginsBgFailUntil.clear();
   try { invalidateDetailsCache(); } catch {}
 }
 setPluginCacheInvalidator(invalidateMcpListCache);
@@ -956,7 +960,7 @@ function refreshMcpCache({ isWarmup = false } = {}) {
       const result = await buildMcpList({ liveStatus: true, signal: myTask.controller.signal });
       if (!myTask.detachedByWarmup) {
         mcpListCache.commit(token, result);
-        mcpRestrictedCache = null;
+        mcpRestrictedCache.clear();
         ok = true;
       }
     } catch {
@@ -968,7 +972,7 @@ function refreshMcpCache({ isWarmup = false } = {}) {
         mcpSyncing = false;
       }
       if (!myTask.detachedByWarmup) {
-        try { broadcast({ type: 'mcp-synced', ok, updatedAt: Date.now() }); } catch {}
+        try { broadcastLocalOnly({ type: 'mcp-synced', ok, updatedAt: Date.now() }); } catch {}
       }
     }
     return ok;
@@ -1029,15 +1033,23 @@ router.get('/mcp', async (req, res) => {
       if (liveHit) {
         return sendBody(liveHit.value, false);
       }
-      if (mcpRestrictedCache && Date.now() - mcpRestrictedCache.at < MCP_CACHE_TTL_MS) {
-        return res.json({ ...mcpRestrictedCache.value, syncing: false });
+      const homeKey = homedir();
+      const cachedRestricted = mcpRestrictedCache.get(homeKey);
+      if (cachedRestricted && Date.now() - cachedRestricted.at < MCP_CACHE_TTL_MS) {
+        return res.json({ ...cachedRestricted.value, syncing: false });
       }
       const fast = await buildMcpList({ liveStatus: false });
       const redacted = redactMcpPayloadForTunnel(fast);
-      mcpRestrictedCache = { at: Date.now(), value: redacted };
+      mcpRestrictedCache.delete(homeKey);
+      mcpRestrictedCache.set(homeKey, { at: Date.now(), value: redacted });
+      while (mcpRestrictedCache.size > MCP_RESTRICTED_CACHE_MAX) {
+        const oldestKey = mcpRestrictedCache.keys().next().value;
+        mcpRestrictedCache.delete(oldestKey);
+      }
       return res.json({ ...redacted, syncing: false });
     } catch (err) {
-      return res.status(500).json({ error: err.message });
+      console.warn('[mcp] restricted list error:', err?.code || err?.name || 'Error');
+      return res.status(500).json({ error: '读取 MCP 服务列表失败' });
     }
   }
 
@@ -1053,14 +1065,15 @@ router.get('/mcp', async (req, res) => {
       const token = mcpListCache.begin();
       const result = await buildMcpList({ liveStatus: true });
       mcpListCache.commit(token, result);
-      mcpRestrictedCache = null;
+      mcpRestrictedCache.clear();
       return sendBody(result, false);
     }
     const fast = await buildMcpList({ liveStatus: false });
     refreshMcpCache({ isWarmup: false });
     return sendBody(fast, true);
   } catch (err) {
-    return res.status(500).json({ error: err.message });
+    console.warn('[mcp] list error:', err?.code || err?.name || 'Error');
+    return res.status(500).json({ error: '读取 MCP 服务列表失败' });
   }
 });
 
@@ -2653,15 +2666,21 @@ async function fetchAvailablePluginsLive({ signal } = {}) {
   return { items, fetchedAt: Date.now() };
 }
 
-function triggerAvailablePluginsBgSync() {
+function triggerAvailablePluginsBgSync({ bypassCooldown = false } = {}) {
   if (availablePluginsBgMergeTask) return availablePluginsBgMergeTask;
   const key = `all:${homedir()}`;
+  const nowMs = Date.now();
+  if (!bypassCooldown && (availablePluginsBgFailUntil.get(key) || 0) > nowMs) {
+    return null;
+  }
   availablePluginsBgMergeTask = (async () => {
     let ok = false;
     try {
       await availablePluginsSwr.get(key, fetchAvailablePluginsLive, { force: true });
+      availablePluginsBgFailUntil.delete(key);
       ok = true;
     } catch {
+      availablePluginsBgFailUntil.set(key, Date.now() + AVAILABLE_PLUGINS_BG_FAIL_COOLDOWN_MS);
       ok = false;
     } finally {
       availablePluginsBgMergeTask = null;
@@ -2743,8 +2762,13 @@ router.get('/plugins/available', async (req, res) => {
       }
     }
 
+    if (fresh) {
+      availablePluginsBgFailUntil.delete(key);
+    }
+
     if (!items) {
       const out = await availablePluginsSwr.get(key, fetchAvailablePluginsLive, { force: fresh });
+      availablePluginsBgFailUntil.delete(key);
       const installed = await readInstalledPluginBareNames();
       items = hydrateAvailablePlugins(out.value?.items, installed);
       cachedAt = out.updatedAt;

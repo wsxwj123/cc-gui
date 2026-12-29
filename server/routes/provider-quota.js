@@ -520,14 +520,14 @@ router.get('/provider-quota', async (req, res) => {
   return res.json({ ...head, ok: false, reason: out.reason, note });
 });
 
-const CUSTOM_TEST_BLOCKED = '该地址指向内网，已拒绝（SSRF 防护）。仅允许公网地址与本机回环地址。';
+const CUSTOM_TEST_BLOCKED = '该地址指向内网或本机回环地址，已拒绝（SSRF 防护）。仅允许公网地址。';
 const CUSTOM_TEST_KEY_ORIGIN = '地址与已保存的额度地址不同：已保存的密钥只用于已保存的地址，不会发往新地址。请填写额度查询密钥后测试。';
 
 router.post('/custom-providers/quota-test', async (req, res) => {
   const cfg = checkQuotaConfig(req.body);
   if (cfg.error) return res.status(400).json({ ok: false, error: cfg.error });
   try {
-    await assertQuotaPublicURL(cfg.url);
+    await assertQuotaPublicURL(cfg.url, { allowLoopback: false });
   } catch (e) {
     return res.status(400).json({ ok: false, error: e.kind === 'blocked' ? CUSTOM_TEST_BLOCKED : e.message });
   }

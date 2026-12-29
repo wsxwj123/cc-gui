@@ -15,7 +15,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 export const ALLOWED_DISK_CACHE_NAMESPACES = Object.freeze(new Set([
   'plugins-available',
@@ -44,7 +44,20 @@ export function publicDiskCacheFileName(namespace, key) {
   return `${namespace}-${digest}.json`;
 }
 
+async function isExistingNonSymlinkDirOrMissing(dirPath) {
+  try {
+    const st = await lstat(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch (err) {
+    return err?.code === 'ENOENT';
+  }
+}
+
 async function ensureSafeCacheDir(dir, { create = false } = {}) {
+  const parent = dirname(dir);
+  if (parent && parent !== dir && !(await isExistingNonSymlinkDirOrMissing(parent))) {
+    return false;
+  }
   try {
     const st = await lstat(dir);
     if (st.isSymbolicLink() || !st.isDirectory()) return false;
@@ -54,6 +67,9 @@ async function ensureSafeCacheDir(dir, { create = false } = {}) {
   }
   try {
     await mkdir(dir, { recursive: true, mode: 0o700 });
+    if (parent && parent !== dir && !(await isExistingNonSymlinkDirOrMissing(parent))) {
+      return false;
+    }
     const st = await lstat(dir);
     if (st.isSymbolicLink() || !st.isDirectory()) return false;
     if (process.platform !== 'win32') {

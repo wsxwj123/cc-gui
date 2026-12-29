@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState, useRef } from 'react';
 import { Activity, Cpu, MapPin, RefreshCw, Zap, Square, Loader2 } from './Icon.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { fetchSwr, invalidateSwr, peekSwr } from '../utils/swrCache.js';
+import { useStore } from '../stores/sessionStore.js';
 
 const PROCESSES_SWR_KEY = 'processes:list';
 const PROCESSES_SWR_TTL_MS = 3_000;
@@ -10,9 +11,12 @@ const PROCESSES_SWR_TTL_MS = 3_000;
 // 滚动容器(padding 会被宿主设置页的行内距双写;h-full 在自动高度父级下本就不起作用),
 // 布局由宿主承担。面板坞里照旧不传 → 默认 false,行为一字不变。
 export function ProcessPanel({ embedded = false }) {
-  const initialCached = peekSwr(PROCESSES_SWR_KEY)?.data || null;
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isRestricted = !remoteAuth?.resolved
+    || (remoteAuth.isLocal !== true && remoteAuth.accessProfile !== 'lan-parity');
+  const initialCached = !isRestricted ? (peekSwr(PROCESSES_SWR_KEY)?.data || null) : null;
   const [data, setData] = useState(initialCached);
-  const [loading, setLoading] = useState(!initialCached);
+  const [loading, setLoading] = useState(!isRestricted && !initialCached);
   const [killing, setKilling] = useState(null);
   const mountedRef = useRef(true);
   const abortRef = useRef(null);
@@ -27,6 +31,10 @@ export function ProcessPanel({ embedded = false }) {
   }, []);
 
   const fetchProcesses = useCallback(async ({ silent = false, force = false } = {}) => {
+    if (isRestricted) {
+      if (mountedRef.current) setLoading(false);
+      return;
+    }
     abortRef.current?.abort();
     const ac = new AbortController();
     abortRef.current = ac;
@@ -41,7 +49,8 @@ export function ProcessPanel({ embedded = false }) {
       const json = await fetchSwr(
         PROCESSES_SWR_KEY,
         async ({ signal }) => {
-          const res = await fetch('/api/processes', { signal });
+          const url = force ? '/api/processes?refresh=1' : '/api/processes';
+          const res = await fetch(url, { signal });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           return res.json();
         },
@@ -61,10 +70,10 @@ export function ProcessPanel({ embedded = false }) {
       }
     }
     if (mountedRef.current && abortRef.current === ac) setLoading(false);
-  }, []);
+  }, [isRestricted]);
 
   const killProcess = async (pid) => {
-    if (!pid || !(await confirmDialog(`确定停止 PID ${pid}？claude CLI 会立即终止。`, { danger: true }))) return;
+    if (isRestricted || !pid || !(await confirmDialog(`确定停止 PID ${pid}？claude CLI 会立即终止。`, { danger: true }))) return;
     setKilling(pid);
     try {
       const r = await fetch(`/api/processes/${pid}/kill`, { method: 'POST' });
@@ -83,12 +92,13 @@ export function ProcessPanel({ embedded = false }) {
   };
 
   useEffect(() => {
+    if (isRestricted) return undefined;
     void fetchProcesses({ silent: Boolean(peekSwr(PROCESSES_SWR_KEY)?.data), force: false });
     const interval = setInterval(() => {
       void fetchProcesses({ silent: true, force: true });
     }, 10000); // refresh every 10s
     return () => clearInterval(interval);
-  }, [fetchProcesses]);
+  }, [fetchProcesses, isRestricted]);
 
   if (loading && !data) {
     return (

@@ -283,12 +283,9 @@ function ProviderQuotaCard() {
   // 不能 catch 后 data 留 null 整卡消失 —— 用户会以为这张卡本来就不存在。
   const [loadFailed, setLoadFailed] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const remoteAccessProfile = useStore((s) => s.remoteAccessProfile);
   const remoteAuth = useStore((s) => s.remoteAuth);
-  const isRestricted = Boolean(
-    (remoteAccessProfile && remoteAccessProfile !== 'lan-parity')
-    || (remoteAuth?.resolved && remoteAuth?.isLocal !== true && remoteAuth?.accessProfile !== 'lan-parity'),
-  );
+  const isRestricted = !remoteAuth?.resolved
+    || (remoteAuth.isLocal !== true && remoteAuth.accessProfile !== 'lan-parity');
   const load = () => fetch('/api/provider-quota')
     .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
     .then((d) => { setSwrValue(PROVIDER_QUOTA_SWR_KEY, d); setData(d); setLoadFailed(false); })
@@ -342,7 +339,7 @@ function ProviderQuotaCard() {
       <div className="flex items-center gap-2 min-w-0">
         <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body truncate">{heading}</h3>
         {data.debounced && (
-          <span className="text-[0.6875rem] text-ink-ghost font-body shrink-0">刚刚已刷新</span>
+          <span className="text-[length:var(--fs-meta)] text-ink-ghost font-body shrink-0">刚刚已刷新</span>
         )}
       </div>
       {!isRestricted && (
@@ -434,12 +431,9 @@ function ConfiguredProviderQuotaList() {
   const [loadingList, setLoadingList] = useState(false);
   const [listError, setListError] = useState('');
   const [rowStates, setRowStates] = useState({});
-  const remoteAccessProfile = useStore((s) => s.remoteAccessProfile);
   const remoteAuth = useStore((s) => s.remoteAuth);
-  const isRestricted = Boolean(
-    (remoteAccessProfile && remoteAccessProfile !== 'lan-parity')
-    || (remoteAuth?.resolved && remoteAuth?.isLocal !== true && remoteAuth?.accessProfile !== 'lan-parity'),
-  );
+  const isRestricted = !remoteAuth?.resolved
+    || (remoteAuth.isLocal !== true && remoteAuth.accessProfile !== 'lan-parity');
 
   const fetchList = async () => {
     setLoadingList(true);
@@ -498,7 +492,7 @@ function ConfiguredProviderQuotaList() {
           {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
           已配置 Provider 额度
         </span>
-        <span className="text-[0.6875rem] normal-case tracking-normal text-ink-ghost">
+        <span className="text-[length:var(--fs-meta)] normal-case tracking-normal text-ink-ghost">
           {open ? '点击收起' : '点击展开'}
         </span>
       </button>
@@ -551,7 +545,7 @@ function ConfiguredProviderQuotaList() {
                         <span className="text-xs font-medium text-ink font-body truncate" title={p.name || p.id}>
                           {p.name || p.id}
                         </span>
-                        <span className="text-[0.6875rem] px-1.5 py-0.5 rounded bg-canvas-deep/70 text-ink-faint font-body shrink-0">
+                        <span className="text-[length:var(--fs-meta)] px-1.5 py-0.5 rounded bg-canvas-deep/70 text-ink-faint font-body shrink-0">
                           {catLabel}
                         </span>
                       </div>
@@ -588,7 +582,7 @@ function ConfiguredProviderQuotaList() {
                     {res && !st?.error && (
                       <div className="pl-2 border-l border-canvas-deep space-y-1">
                         {res.debounced && (
-                          <div className="text-[0.6875rem] text-ink-ghost font-body">刚刚已刷新</div>
+                          <div className="text-[length:var(--fs-meta)] text-ink-ghost font-body">刚刚已刷新</div>
                         )}
                         {items.length > 0 ? (
                           <>

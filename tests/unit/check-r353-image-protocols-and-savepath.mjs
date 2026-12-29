@@ -404,6 +404,17 @@ await runTest('无例外 5 步 checkSavePath：Unix / macOS / Linux / Windows �
   });
   assert.equal(winLongOk, null, `Windows 常规盘符长路径应放行: ${winLongOk}`);
 
+  // Windows env 大小写无关查找（如小写 systemroot / programfiles / programdata）
+  const winLowerEnvErr = await checkSavePath('D:\\CustomWin\\System32', {
+    platform: 'win32',
+    home: 'C:\\Users\\bob',
+    env: { systemroot: 'D:\\CustomWin\\', programfiles: 'D:\\CustomApps\\' },
+    realpathNative: (p) => p,
+    statFn: async () => ({ isDirectory: () => true }),
+    accessFn: async () => {},
+  });
+  assert.ok(winLowerEnvErr, 'Windows 小写环境变量 systemroot 须被大小写无关匹配并拒收');
+
   // 真实文件系统测试：普通文件与指向敏感目录的软链均拒收，合法空目录放行
   const scratch = await mkdtemp(join(tmpdir(), 'cgui-r353-w4-path-'));
   try {

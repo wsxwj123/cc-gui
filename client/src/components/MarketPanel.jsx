@@ -45,8 +45,9 @@ export function MarketPanel() {
   const [q, setQ] = useState('');
 
   // ── 插件页:GET /api/plugins/available(服务端缓存 CLI 输出 + 过滤 + 按热度排序)──
-  const remoteAccessProfile = useStore((s) => s.remoteAccessProfile);
-  const isRestrictedTunnel = Boolean(remoteAccessProfile && remoteAccessProfile !== 'lan-parity');
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isRestrictedTunnel = !remoteAuth?.resolved
+    || (remoteAuth.isLocal !== true && remoteAuth.accessProfile !== 'lan-parity');
   const [pl, setPl] = useState(() => peekSwr('market:plugins:')?.data || null); // null | { total, items, cachedAt, stale }
   const [plLoading, setPlLoading] = useState(false);
   const [plErr, setPlErr] = useState('');
@@ -60,13 +61,15 @@ export function MarketPanel() {
   const plChangedTimerRef = useRef(null);
   const plStaleFallbackTimerRef = useRef(null);
   const plFreshConsumedRef = useRef(0);
+  const plSilentConsumedRef = useRef(0);
+  const plStaleFallbackCountRef = useRef(0);
 
   useEffect(() => {
-    if (tab !== 'plugins') return undefined;
+    if (tab !== 'plugins' || isRestrictedTunnel) return undefined;
     let alive = true;
     const ac = new AbortController();
     const term = q.trim();
-    const isForce = plFresh > plFreshConsumedRef.current;
+    const isForce = plFresh > plFreshConsumedRef.current || plSilentTick > plSilentConsumedRef.current;
     const swrKey = `market:plugins:${term.toLowerCase()}`;
     const cached = !isForce ? peekSwr(swrKey) : null;
     if (cached?.data) {
@@ -80,6 +83,8 @@ export function MarketPanel() {
       const seq = ++plReqSeqRef.current;
       const forceNow = plFresh > plFreshConsumedRef.current;
       if (forceNow) plFreshConsumedRef.current = plFresh;
+      const silentNow = plSilentTick > plSilentConsumedRef.current;
+      if (silentNow) plSilentConsumedRef.current = plSilentTick;
       plInFlightRef.current = true;
       if (!cached?.data || forceNow) setPlLoading(true);
       setPlErr('');
@@ -97,7 +102,7 @@ export function MarketPanel() {
           },
           {
             ttlMs: PLUGINS_SWR_TTL_MS,
-            force: forceNow || plSilentTick > 0,
+            force: forceNow || silentNow,
             signal: ac.signal,
             onBackgroundUpdate: (next) => {
               if (alive && seq === plReqSeqRef.current) setPl(next);
@@ -106,12 +111,13 @@ export function MarketPanel() {
         );
         if (!alive || seq !== plReqSeqRef.current) return;
         setPl(d);
-        // WS 断开兜底：若服务端返回 stale: true，安排一次 2.5s 延迟补拉
+        // WS 断开兜底：若服务端返回 stale: true，每挂载周期最多安排 1 次 2.5s 延迟补拉，防后台失败时 2.5s 轮询风暴
         if (plStaleFallbackTimerRef.current) {
           clearTimeout(plStaleFallbackTimerRef.current);
           plStaleFallbackTimerRef.current = null;
         }
-        if (d?.stale && !isRestrictedTunnel) {
+        if (d?.stale && !isRestrictedTunnel && plStaleFallbackCountRef.current < 1) {
+          plStaleFallbackCountRef.current += 1;
           plStaleFallbackTimerRef.current = setTimeout(() => {
             plStaleFallbackTimerRef.current = null;
             if (alive) setPlSilentTick((v) => v + 1);
@@ -166,8 +172,8 @@ export function MarketPanel() {
   useEffect(() => {
     if (tab !== 'plugins') return undefined;
     const onPluginsChanged = () => schedulePlRefresh();
-    const onPluginsAvailableSynced = () => {
-      if (isRestrictedTunnel) return;
+    const onPluginsAvailableSynced = (e) => {
+      if (isRestrictedTunnel || e?.detail?.ok === false) return;
       if (plStaleFallbackTimerRef.current) {
         clearTimeout(plStaleFallbackTimerRef.current);
         plStaleFallbackTimerRef.current = null;
@@ -214,6 +220,7 @@ export function MarketPanel() {
   const mcpReq = useRef(0);                        // 竞态:只认最后一次发起的请求
   const mcpAbortRef = useRef(null);
   const loadMcp = async (cursor = '', { force = false } = {}) => {
+    if (isRestrictedTunnel) return;
     mcpAbortRef.current?.abort();
     const ac = new AbortController();
     mcpAbortRef.current = ac;
@@ -260,7 +267,7 @@ export function MarketPanel() {
     if (my === mcpReq.current) setMcpLoading(false);
   };
   useEffect(() => {
-    if (tab !== 'mcp') return undefined;
+    if (tab !== 'mcp' || isRestrictedTunnel) return undefined;
     const term = q.trim();
     // r353: 空词浏览去抖归 0（立即请求或瞬显缓存）；非空关键词保留 400ms 去抖
     if (!term) {
@@ -270,7 +277,7 @@ export function MarketPanel() {
     const t = setTimeout(() => { void loadMcp(''); }, 400);
     return () => { clearTimeout(t); mcpAbortRef.current?.abort(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, q]);
+  }, [tab, q, isRestrictedTunnel]);
   const kindCounts = useMemo(() => countByKind(mcpItems), [mcpItems]);
   const mcpView = useMemo(() => filterByKind(mcpItems, kind), [mcpItems, kind]);
 
@@ -283,14 +290,14 @@ export function MarketPanel() {
       <div className="shrink-0 px-4 pt-4 pb-2 space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body">扩展市场</h2>
-          {tab === 'plugins' && (
+          {tab === 'plugins' && !isRestrictedTunnel && (
             <button onClick={() => setPlFresh((v) => v + 1)} disabled={plLoading}
               title="刷新插件目录(重跑 claude plugin list --available,绕过服务端缓存)"
               className="flex items-center gap-1 px-2 py-1 rounded-md text-[0.75rem] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors disabled:opacity-50">
               <RefreshCw size={12} className={plLoading ? 'animate-spin' : ''} />刷新
             </button>
           )}
-          {tab === 'mcp' && (
+          {tab === 'mcp' && !isRestrictedTunnel && (
             <button onClick={() => loadMcp('', { force: true })} disabled={mcpLoading}
               title="重新拉取注册表当前页"
               className="flex items-center gap-1 px-2 py-1 rounded-md text-[0.75rem] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm font-body transition-colors disabled:opacity-50">

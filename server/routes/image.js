@@ -42,8 +42,46 @@ import { resolveFetchTarget, KEY_URL_MISMATCH_MSG } from '../utils/fetch-target.
 import { fetchFollowSameOriginOnce, redirectRefusedMessage } from '../utils/probe-fetch.js';
 import { normalizeSavedImageBaseURL } from '../utils/image-url.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
+import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
 
 const router = Router();
+
+// r353: 路由级防御性双检（仅限定生图双前缀，不影响同挂于 /api 的其他路由）
+router.use(['/image-providers', '/image'], (req, res, next) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ code: 'LOCAL_ONLY', error: '公网受限模式禁止此操作' });
+  }
+  return next();
+});
+
+// r353: 流式限量二进制读取（避免无界 arrayBuffer() 吃满内存，超限立即 cancel）
+async function readBinaryCapped(res, maxBytes) {
+  const body = res?.body;
+  if (!body || typeof body.getReader !== 'function') {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > maxBytes) return { tooLarge: true, buf: null };
+    return { tooLarge: false, buf };
+  }
+  const reader = body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || !value.byteLength) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        return { tooLarge: true, buf: null };
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+    return { tooLarge: false, buf: Buffer.concat(chunks, total) };
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+}
 
 // 代理池:同一个 proxyUrl 复用一个 ProxyAgent(每次新建 = 每次新连接池,连接不复用)。
 // 上限 8 条,超了淘汰最久未用的那条并关掉它的连接池(Map 迭代序 = 插入序,命中时
@@ -431,6 +469,18 @@ function normalizeUnixPath(p) {
   return String(p || '').replace(/\/+$/, '') || '/';
 }
 
+function getEnvCI(env, key) {
+  if (!env || typeof env !== 'object') return '';
+  if (typeof env[key] === 'string' && env[key].trim()) return env[key].trim();
+  const target = key.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === target && typeof v === 'string' && v.trim()) {
+      return v.trim();
+    }
+  }
+  return '';
+}
+
 /**
  * r353: 无例外 5 步保存路径安全守卫（绝不设任何基于 os.tmpdir()/TMPDIR 的豁免）：
  * 1) 必填绝对路径 + 前置拦显式 UNC（\\server\share、//server/share）与设备命名空间路径（\\?\、\\.\、//?/、//./）；
@@ -524,10 +574,10 @@ export async function checkSavePath(savePath, opts = {}) {
       return '保存路径不允许直接指向磁盘根目录，请选择子目录';
     }
     const winSysRaw = [
-      env.SystemRoot || env.WINDIR || 'C:\\Windows',
-      env.ProgramFiles || 'C:\\Program Files',
-      env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
-      env.ProgramData || 'C:\\ProgramData',
+      getEnvCI(env, 'SystemRoot') || getEnvCI(env, 'WINDIR') || 'C:\\Windows',
+      getEnvCI(env, 'ProgramFiles') || 'C:\\Program Files',
+      getEnvCI(env, 'ProgramFiles(x86)') || 'C:\\Program Files (x86)',
+      getEnvCI(env, 'ProgramData') || 'C:\\ProgramData',
     ];
     for (const sysRaw of winSysRaw) {
       if (typeof sysRaw !== 'string' || !sysRaw.trim()) continue;
@@ -1512,11 +1562,24 @@ async function runImageJob({ jobId, provider, prompt, spec, startedAt }) {
         if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
           return fail(`图片过大（${Math.round(declared / 1048576)}MB，上限 ${MAX_IMAGE_BYTES / 1048576}MB）`);
         }
-        mime = ct;
-        buf = Buffer.from(await img.arrayBuffer());
-        if (buf.length > MAX_IMAGE_BYTES) {
+        const bin = await readBinaryCapped(img, MAX_IMAGE_BYTES);
+        if (bin.tooLarge) {
           return fail(`图片过大（上限 ${MAX_IMAGE_BYTES / 1048576}MB）`);
         }
+        buf = bin.buf;
+        if (!buf.length) return fail('上游返回了空图片');
+        // r353: URL 下载分支强制魔数校验，彻底阻断伪报 image/svg+xml 或 HTML 夹带落盘，扩展名以实测魔数为准
+        const magic = validateDecodedImageBuffer(provider.protocol, ct, buf);
+        if (!magic.ok) {
+          return failWith({
+            phase: 'download',
+            url: picked.url,
+            status: img.status,
+            contentType: ct,
+            message: magic.error,
+          });
+        }
+        mime = magic.mime;
       }
       if (!buf.length) return fail('上游返回了空图片');
 
@@ -1670,6 +1733,8 @@ router.post('/image/generate', async (req, res) => {
     const provider = all.find((p) => p.id === providerId);
     if (!provider) return res.status(404).json({ error: '未找到该生图 provider' });
     apiKeyForRedact = provider.apiKey || '';
+    const baseUrlErr = imageBaseUrlSecurityError(provider.baseURL);
+    if (baseUrlErr) return res.status(400).json({ error: baseUrlErr });
     const pathErr = await checkSavePath(provider.savePath);
     if (pathErr) return res.status(400).json({ error: pathErr });
 
@@ -1800,6 +1865,8 @@ router.post('/image/actions', async (req, res) => {
     const provider = { ...stored, mjSpeed: eff.speed };
     if (!MJ_PROTOCOLS.includes(provider.protocol)) return res.status(400).json({ error: '该操作仅适用于 Midjourney 协议(mj / mj-proxy)的 provider' });
     apiKeyForRedact = provider.apiKey || '';
+    const baseUrlErr = imageBaseUrlSecurityError(provider.baseURL);
+    if (baseUrlErr) return res.status(400).json({ error: baseUrlErr });
     const pathErr = await checkSavePath(provider.savePath);
     if (pathErr) return res.status(400).json({ error: pathErr });
 

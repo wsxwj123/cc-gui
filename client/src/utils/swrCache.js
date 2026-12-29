@@ -24,6 +24,14 @@ export function normalizeSwrScope(profile) {
   return profile.trim();
 }
 
+export function deriveScopeFromState(state) {
+  const ra = state?.remoteAuth;
+  if (!ra?.resolved) return 'pending';
+  if (ra.isLocal === true) return 'local';
+  if (ra.viaTunnel) return `tunnel:${ra.accessProfile || 'restricted'}`;
+  return `remote:${ra.accessProfile || 'lan'}`;
+}
+
 export function createSwrCache({
   maxEntries = DEFAULT_SWR_MAX_ENTRIES,
   now = Date.now,
@@ -338,19 +346,19 @@ export function createSwrCache({
   };
 }
 
-// 默认全局单例：先通过 useStore.getState() 读取初始访问态，再通过 subscribe 仅在 scope 变更时同步隔离（零碰 App.jsx）
-const initialProfile = typeof useStore?.getState === 'function'
-  ? useStore.getState()?.remoteAccessProfile
-  : null;
+// 默认全局单例：先通过 useStore.getState() 读取全量 remoteAuth 派生存域，再通过 subscribe 仅在 scope 变更时同步隔离（Fail-Closed）
+const initialScope = typeof useStore?.getState === 'function'
+  ? deriveScopeFromState(useStore.getState())
+  : 'pending';
 
 const defaultSwr = createSwrCache({
   maxEntries: DEFAULT_SWR_MAX_ENTRIES,
-  initialScope: normalizeSwrScope(initialProfile),
+  initialScope,
 });
 
 if (typeof useStore?.subscribe === 'function') {
   useStore.subscribe((state) => {
-    const nextScope = normalizeSwrScope(state?.remoteAccessProfile);
+    const nextScope = deriveScopeFromState(state);
     if (nextScope !== defaultSwr.getScope()) {
       defaultSwr.setScope(nextScope);
     }

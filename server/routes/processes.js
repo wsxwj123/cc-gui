@@ -6,6 +6,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { getActiveChatProcesses } from './chat.js';
 import { createMemorySwr } from '../utils/memory-swr.js';
+import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
@@ -105,7 +106,7 @@ async function winQueryProcesses(filter = null) {
   const ps = `Get-CimInstance Win32_Process ${where} | Select-Object ProcessId,ParentProcessId,CommandLine,@{N='CreationDate';E={ if($_.CreationDate){$_.CreationDate.ToString('yyyyMMddHHmmss')}else{''} }} | ConvertTo-Json -Compress`;
   try {
     const { stdout } = await execFileP('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps],
-      { encoding: 'utf-8', maxBuffer: 32 * 1024 * 1024, timeout: 15000 });
+      { encoding: 'utf-8', maxBuffer: 32 * 1024 * 1024, timeout: 15000, windowsHide: true });
     const t = stdout.trim();
     if (!t) return [];
     const parsed = JSON.parse(t);
@@ -121,7 +122,7 @@ async function winQueryProcesses(filter = null) {
       const args = filter != null
         ? ['process', 'where', `ProcessId=${Number(filter)}`, 'get', 'ProcessId,ParentProcessId,CommandLine,CreationDate', '/format:csv']
         : ['process', 'get', 'ProcessId,ParentProcessId,CommandLine,CreationDate', '/format:csv'];
-      const { stdout } = await execFileP('wmic', args, { encoding: 'utf-8', maxBuffer: 32 * 1024 * 1024, timeout: 15000 });
+      const { stdout } = await execFileP('wmic', args, { encoding: 'utf-8', maxBuffer: 32 * 1024 * 1024, timeout: 15000, windowsHide: true });
       return parseWmicCsv(stdout);
     } catch { return []; }
   }
@@ -291,6 +292,13 @@ async function collectProcessesPayload(sessionsDir) {
 
 // GET /api/processes — 单次系统进程快照 + 3 秒 SWR 缓存
 router.get('/processes', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '该功能仅限电脑本机操作，公网受限访问已拦截',
+    });
+  }
   try {
     const sessionsDir = getSessionsDir();
     const force = typeof req.query?.refresh === 'string' && req.query.refresh === '1';
@@ -301,7 +309,8 @@ router.get('/processes', async (req, res) => {
     );
     res.json(value);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.warn('[processes] list error:', err?.code || err?.name || 'Error');
+    res.status(500).json({ error: '读取进程列表失败' });
   }
 });
 
@@ -310,6 +319,13 @@ router.get('/processes', async (req, res) => {
 // claude/node children — refuses arbitrary PIDs to avoid being a kill-anything
 // service when bound to 0.0.0.0.
 router.post('/processes/:pid/kill', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '该功能仅限电脑本机操作，公网受限访问已拦截',
+    });
+  }
   const pid = Number(req.params.pid);
   if (!Number.isInteger(pid) || pid <= 0) {
     return res.status(400).json({ error: 'invalid pid' });
