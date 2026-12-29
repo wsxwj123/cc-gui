@@ -7,6 +7,18 @@ import { isDangerousCommand, respondPermission, respondPermissionDetailed } from
 import { isActivatableTarget, isEditableTarget } from '../utils/escAction.js';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { elicitFields, elicitMissing, buildElicitContent, initialElicitValues } from '../utils/elicitSchema.js';
+import {
+  isHandled,
+  questionStatus,
+  allHandled,
+  firstUnhandled,
+  othersHandled,
+  clearSkippedQuestion,
+  applyChoice,
+  applyCustomInput,
+  buildAskSubmission,
+  resolveSkipAction,
+} from '../utils/askQuestionState.js';
 import { isAuditStreakReason } from '../../../server/utils/cli-strings.js';
 import { SUBAGENT_MODEL_TIERS, sanitizeSubagentDisplayText } from '../../../server/utils/perm-shared.js';
 import { sessionWhitelistAllows, batchWhitelistTargets } from '../utils/sessionAllow.js';
@@ -337,34 +349,13 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
   const [collapsed, setCollapsed] = useState(false);   // r92 折叠态:只属于这张卡,见 CardBody
   const [picks, setPicks] = useState({});    // qi -> string | string[]
   const [customs, setCustoms] = useState({}); // qi -> free text
+  const [skipped, setSkipped] = useState({}); // qi -> boolean (r351 单题跳过态)
   const [qi, setQi] = useState(0);           // 当前显示第几题
   const total = questions.length;
   const isLast = qi >= total - 1;
 
-  // 组装第 i 题答案;pOv/cOv 允许用"刚点选还没进 state 的值"直接提交(单题点选即交,
-  // setState 异步,读 state 会拿到旧值)。
-  const answerWith = (i, pOv, cOv) => {
-    const c = ((cOv || customs)[i] || '').trim();
-    const p = (pOv || picks)[i];
-    const sel = Array.isArray(p) ? p.join('、') : (p || '');
-    return [sel, c].filter(Boolean).join('；');
-  };
-  const answerOf = (i) => answerWith(i);
-  const allAnswered = total > 0 && questions.every((_, i) => answerOf(i));
-  const firstUnanswered = questions.findIndex((_, i) => !answerOf(i));
-
-  const submit = (pOv, cOv) => {
-    cancelAutoSubmit(); // 手动提交(Enter/按钮)抢先时取消在途的 120ms 自动提交,防同一 req 双发
-    if (!questions.every((_, i) => answerWith(i, pOv, cOv))) { if (firstUnanswered >= 0) setQi(firstUnanswered); return; }
-    const text = questions
-      .map((q, i) => `【${q.header || '问题' + (i + 1)}】${q.question}\n→ ${answerWith(i, pOv, cOv)}`)
-      .join('\n\n');
-    // 结构化 answers:key=问题原文,value=所选 label(多选用"、"拼)。SDK canUseTool 据此
-    // 返回 {behavior:'allow', updatedInput:{questions, answers}},模型干净收到。
-    const answers = {};
-    questions.forEach((q, i) => { answers[q.question] = answerWith(i, pOv, cOv); });
-    onAnswer(req, text, { questions, answers });
-  };
+  const readyToSubmit = allHandled(questions, picks, customs, skipped);
+  const nextUnhandledIndex = firstUnhandled(questions, picks, customs, skipped);
 
   // 单题自动提交的延迟 timer 存 ref:120ms 窗口内改选/取消选中/点跳过时先取消旧 timer,
   // 否则先到的 timer 会提交"不是用户最后所见"的选择(fable 审查项)。
@@ -372,23 +363,68 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
   const cancelAutoSubmit = () => { if (autoSubmitRef.current) { clearTimeout(autoSubmitRef.current); autoSubmitRef.current = null; } };
   useEffect(() => cancelAutoSubmit, []); // 卸载兜底
   const advanceRef = useRef(null); // 选中即跳下一题的 150ms 延迟,卸载兜底
-  useEffect(() => () => clearTimeout(advanceRef.current), []);
-  const choose = (label, multi) => {
-    const wasSelected = !multi && picks[qi] === label;
+  const cancelAdvance = () => { if (advanceRef.current) { clearTimeout(advanceRef.current); advanceRef.current = null; } };
+  useEffect(() => cancelAdvance, []);
+
+  const goTo = (nextIndex) => {
     cancelAutoSubmit();
-    clearTimeout(advanceRef.current); // 连点选项:旧跳转 timer 一并清,不与新选择竞态
-    setPicks((prev) => {
-      if (!multi) return { ...prev, [qi]: prev[qi] === label ? undefined : label };
-      const cur = Array.isArray(prev[qi]) ? prev[qi] : [];
-      return { ...prev, [qi]: cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label] };
-    });
+    cancelAdvance();
+    setQi(nextIndex);
+  };
+
+  const dispatchSubmission = (submission) => {
+    if (submission.mode === 'allow') {
+      onAnswer(req, submission.text, submission.structured);
+    } else {
+      onAnswer(req, submission.text);
+    }
+  };
+
+  // pOv/cOv/sOv 允许用"刚点选还没进 state 的值"直接提交(单题点选即交,
+  // setState 异步,读 state 会拿到旧值)。
+  const submit = (pOv, cOv, sOv) => {
+    cancelAutoSubmit(); // 手动提交(Enter/按钮)抢先时取消在途的 120ms 自动提交,防同一 req 双发
+    cancelAdvance();
+    if (processing) return;
+    const curPicks = pOv ?? picks;
+    const curCustoms = cOv ?? customs;
+    const curSkipped = sOv ?? skipped;
+    if (!allHandled(questions, curPicks, curCustoms, curSkipped)) {
+      const missing = firstUnhandled(questions, curPicks, curCustoms, curSkipped);
+      if (missing >= 0) setQi(missing);
+      return;
+    }
+    dispatchSubmission(buildAskSubmission(questions, curPicks, curCustoms, curSkipped));
+  };
+
+  const skipCurrent = () => {
+    cancelAutoSubmit();
+    cancelAdvance();
+    if (processing) return;
+    const outcome = resolveSkipAction(questions, qi, picks, customs, skipped);
+    setPicks(outcome.picks);
+    setCustoms(outcome.customs);
+    setSkipped(outcome.skipped);
+    if (outcome.action === 'submit') {
+      dispatchSubmission(outcome.submission);
+    } else if (outcome.action === 'advance' || outcome.action === 'jump') {
+      setQi(outcome.nextIndex);
+    }
+  };
+
+  const choose = (label, multi) => {
+    cancelAutoSubmit();
+    cancelAdvance(); // 连点选项:旧跳转 timer 一并清,不与新选择竞态
+    const { picks: nextPicks, skipped: nextSkipped, wasSelected } = applyChoice(qi, label, multi, picks, skipped);
+    setPicks((prev) => applyChoice(qi, label, multi, prev, skipped).picks);
+    setSkipped((prev) => clearSkippedQuestion(qi, prev));
     // 单选点选项即提交(免再点"提交"按钮),稍延迟让选中态可见。触发条件:
-    //  · 单题;或 · 多题走到最后一题、且其它题都已答完(othersAnswered)——「看最后一题的选择即交」。
+    //  · 单题;或 · 多题走到最后一题、且其它题都已处理(已回答或已跳过)——「看最后一题的选择即交」。
     // 多选不适用(要连选多个);取消选中不提交;已有自定义文本时一并带上。
-    // 前面有空题时 othersAnswered=false → 不自动提交,停在末题,提交按钮因 !allAnswered 保持灰色提示。
-    const othersAnswered = questions.every((_, i) => i === qi || answerOf(i));
-    if (!multi && !wasSelected && (total === 1 || (isLast && othersAnswered))) {
-      autoSubmitRef.current = setTimeout(() => submit({ ...picks, [qi]: label }, customs), 120);
+    // 前面有未处理题时 othersDone=false → 不自动提交,停在末题,提交按钮因 !readyToSubmit 保持灰色提示。
+    const othersDone = othersHandled(questions, qi, nextPicks, customs, nextSkipped);
+    if (!multi && !wasSelected && (total === 1 || (isLast && othersDone))) {
+      autoSubmitRef.current = setTimeout(() => submit(nextPicks, customs, nextSkipped), 120);
       return;
     }
     // 单选选中即跳下一题(取消选中/多选/末题不跳),稍延迟让选中态可见
@@ -404,20 +440,21 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
       if (isEditableTarget(t)) return; // 口径统一在 utils/escAction.js
       if (e.key === 'Enter') {
         e.preventDefault();
-        // 非末题:当前题已答 → 下一题;末题:全答完 → 提交(submit 内部自带守门,
-        // 未答完会跳到第一个未答题,Enter 永不沉默)。
-        if (!isLast && answerOf(qi)) setQi((i) => i + 1);
+        // 非末题:当前题已处理(已回答或已跳过) → 下一题;末题:全处理完 → 提交(submit 内部自带守门,
+        // 未处理完会跳到第一个未处理题,Enter 永不沉默)。
+        if (!isLast && isHandled(qi, picks, customs, skipped)) goTo(qi + 1);
         else if (isLast) submit();
-      } else if (e.key === 'ArrowLeft' && qi > 0) { e.preventDefault(); setQi((i) => i - 1); }
-      else if (e.key === 'ArrowRight' && !isLast) { e.preventDefault(); setQi((i) => i + 1); }
+      } else if (e.key === 'ArrowLeft' && qi > 0) { e.preventDefault(); goTo(qi - 1); }
+      else if (e.key === 'ArrowRight' && !isLast) { e.preventDefault(); goTo(qi + 1); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [hydrate, position, tabIndex, qi, isLast, allAnswered, picks, customs]);
+  }, [hydrate, position, tabIndex, qi, isLast, readyToSubmit, processing, picks, customs, skipped]);
 
   const q = questions[qi] || {};
   const multi = !!q.multiSelect;
   const opts = Array.isArray(q.options) ? q.options : [];
+  const currentSkipped = questionStatus(qi, picks, customs, skipped) === 'skipped';
   // 折叠态摘要:选项被藏起来时,标题行至少要说清现在在问第几题、问的是什么。
   const summary = total ? `第 ${qi + 1}/${total} 题：${q.question || ''}` : '';
 
@@ -430,18 +467,46 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
         <div className="text-[0.8125rem] font-medium text-ink flex-1">Claude 需要你的选择</div>
         <CardHeadTail collapsed={collapsed} onToggle={() => setCollapsed((v) => !v)} summary={summary}>
           {total > 1 && (
-            <div className="flex items-center gap-1" title="已回答的题为实心点">
-              {questions.map((_, i) => (
-                <button key={i} onClick={() => setQi(i)}
-                  className={`w-1.5 h-1.5 rounded-full transition-colors ${i === qi ? 'bg-violet-600' : answerOf(i) ? 'bg-violet-300' : 'bg-canvas-deep'}`}
-                  aria-label={`第 ${i + 1} 题`} />
-              ))}
+            <div className="flex items-center gap-1" title="深紫为当前题，浅紫为已回答，琥珀色为已跳过，灰色为未处理">
+              {questions.map((_, i) => {
+                const st = questionStatus(i, picks, customs, skipped);
+                const stLabel = st === 'answered' ? '已回答' : st === 'skipped' ? '已跳过' : '未处理';
+                const dotCls = i === qi
+                  ? (st === 'skipped' ? 'bg-violet-600 ring-1 ring-offset-1 ring-amber-500/80' : 'bg-violet-600')
+                  : st === 'answered'
+                    ? 'bg-violet-300'
+                    : st === 'skipped'
+                      ? 'bg-amber-400'
+                      : 'bg-canvas-deep';
+                return (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() => goTo(i)}
+                    className={`w-1.5 h-1.5 rounded-full transition-colors ${dotCls}`}
+                    title={`第 ${i + 1} 题（${i === qi ? '当前，' : ''}${stLabel}）`}
+                    aria-label={`第 ${i + 1} 题（${i === qi ? '当前，' : ''}${stLabel}）`}
+                  />
+                );
+              })}
             </div>
           )}
         </CardHeadTail>
       </div>
       <CardBody collapsed={collapsed} className="space-y-2">
-        {q.header && <div className="text-[0.75rem] uppercase tracking-wide text-ink-faint">{q.header}</div>}
+        {(q.header || currentSkipped) && (
+          <div className="flex items-center gap-2 flex-wrap">
+            {q.header && <div className="text-[0.75rem] uppercase tracking-wide text-ink-faint">{q.header}</div>}
+            {currentSkipped && (
+              <span
+                data-testid="ask-question-skipped-badge"
+                className="inline-flex items-center px-1.5 py-0.5 rounded border cg-tone-warn text-[0.6875rem] font-medium font-body"
+              >
+                已跳过（重选或输入可覆盖）
+              </span>
+            )}
+          </div>
+        )}
         <div className="text-[0.8125rem] text-ink font-medium">{q.question}{multi && <span className="text-ink-faint font-normal">（可多选）</span>}</div>
         <div className="grid gap-1.5">
           {opts.map((o, oi) => {
@@ -466,15 +531,20 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
           <input
             type="text"
             value={customs[qi] || ''}
-            onChange={(e) => setCustoms((prev) => ({ ...prev, [qi]: e.target.value }))}
+            onChange={(e) => {
+              const val = e.target.value;
+              cancelAutoSubmit();
+              setCustoms((prev) => applyCustomInput(qi, val, prev, skipped).customs);
+              if (val.trim()) setSkipped((prev) => clearSkippedQuestion(qi, prev));
+            }}
             onKeyDown={(e) => {
-              // 输入框内 Enter:末题(含单题)直接提交,非末题已答则下一题 —— 与窗口级
+              // 输入框内 Enter:末题(含单题)直接提交,非末题已处理则下一题 —— 与窗口级
               // Enter 语义一致(窗口级 handler 刻意忽略 INPUT,这里补上)。
               // 输入法上屏的那一下 Enter(WebKit 上 keyCode 229)不是提交(r147 K2)。
               if (e.key !== 'Enter' || processing || isImeReactKeydown(e)) return;
               e.preventDefault();
               if (isLast) submit();
-              else if (answerOf(qi)) setQi((i) => i + 1);
+              else if (isHandled(qi, picks, customs, skipped)) goTo(qi + 1);
             }}
             placeholder={total === 1 ? '或自定义回答,回车提交…' : '或自定义回答…'}
             className="mt-0.5 text-[0.8125rem] font-body px-2.5 py-1.5 rounded-md border border-canvas-deep bg-canvas text-ink"
@@ -484,15 +554,16 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
       <div className="px-4 py-2.5 flex items-center flex-wrap gap-2 bg-canvas-warm/60 border-t border-canvas-deep">
         <button
           disabled={processing}
-          onClick={() => { cancelAutoSubmit(); onAnswer(req, '[用户跳过了此问题，请自行用合理默认值继续]'); }}
+          onClick={skipCurrent}
           className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
+          title={total > 1 ? '跳过当前这一题（保留其他题回答）' : '跳过此问题'}
         >跳过</button>
         {total > 1 && (
           <>
             <span className="ml-auto text-[0.75rem] text-ink-faint font-body">{qi + 1} / {total}</span>
             <button
               disabled={processing || qi === 0}
-              onClick={() => setQi((i) => i - 1)}
+              onClick={() => goTo(qi - 1)}
               className="px-2.5 py-1.5 rounded-md text-[0.8125rem] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-40"
               title="上一题（←）"
             >← 上一题</button>
@@ -501,16 +572,16 @@ function AskQuestionCard({ req, onAnswer, processing, position, hydrate, tabInde
         {!isLast ? (
           <button
             disabled={processing}
-            onClick={() => setQi((i) => i + 1)}
+            onClick={() => goTo(qi + 1)}
             className="px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-white bg-violet-600 hover:bg-violet-700 disabled:opacity-50"
             title="下一题（→ / Enter）"
           >下一题 →</button>
         ) : (
           <button
-            disabled={processing || !allAnswered}
+            disabled={processing || !readyToSubmit}
             onClick={() => submit()}
             className={`${total > 1 ? '' : 'ml-auto '}px-3 py-1.5 rounded-md text-[0.8125rem] font-medium text-white bg-violet-600 hover:bg-violet-700 disabled:opacity-50 inline-flex items-center gap-1.5`}
-            title={allAnswered ? 'Enter' : `第 ${firstUnanswered + 1} 题还未回答`}
+            title={readyToSubmit ? 'Enter' : (nextUnhandledIndex >= 0 ? `第 ${nextUnhandledIndex + 1} 题还未处理` : '暂无可提交的问题')}
           >
             {processing && <Loader2 size={11} className="animate-spin" />}
             提交 ↵
