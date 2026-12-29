@@ -202,9 +202,20 @@ function sendError(ws, code, error) {
   sendJson(ws, { type: 'error', code, error });
 }
 
-function clearInFlightAndDelayedAcks() {
+let screencastOpChain = Promise.resolve();
+
+function enqueueScreencastOp(fn) {
+  const next = screencastOpChain.then(() => fn(), () => fn());
+  screencastOpChain = next.catch(() => {});
+  return next;
+}
+
+function clearInFlightAndDelayedAcks(inst = null, { flushAcks = false } = {}) {
   for (const rec of inFlightMap.values()) {
     if (rec.ackTimer) clearTimeout(rec.ackTimer);
+    if (flushAcks && inst && !inst.closed && rec.cdpSessionId && typeof rec.frameSessionId === 'number') {
+      void inst.sendCdp('Page.screencastFrameAck', { sessionId: rec.frameSessionId }, rec.cdpSessionId, 2000).catch(() => {});
+    }
   }
   inFlightMap.clear();
   for (const t of delayedAckTimers) {
@@ -223,14 +234,16 @@ function scheduleDelayedAck(inst, cdpSessionId, frameSessionId) {
   delayedAckTimers.add(timer);
 }
 
-async function stopActiveScreencast(inst) {
-  const sid = screencastSessionId;
-  screencastTabId = null;
-  screencastSessionId = null;
-  clearInFlightAndDelayedAcks();
-  if (inst && !inst.closed && sid) {
-    await inst.sendCdp('Page.stopScreencast', {}, sid, 2000).catch(() => {});
-  }
+function stopActiveScreencast(inst) {
+  return enqueueScreencastOp(async () => {
+    const sid = screencastSessionId;
+    screencastTabId = null;
+    screencastSessionId = null;
+    clearInFlightAndDelayedAcks(inst, { flushAcks: true });
+    if (inst && !inst.closed && sid) {
+      await inst.sendCdp('Page.stopScreencast', {}, sid, 2000).catch(() => {});
+    }
+  });
 }
 
 async function applyViewportToTab(inst, tab, vp) {
@@ -245,37 +258,48 @@ async function applyViewportToTab(inst, tab, vp) {
   }, tab.sessionId, 3000).catch(() => {});
 }
 
-async function startScreencastOnActiveTab(inst, { applyViewport = true } = {}) {
-  if (!inst || inst.closed || inst.displayMode !== 'embedded' || paused) return;
-  if (!activeCanvasWs || activeCanvasWs.readyState !== WebSocket.OPEN) return;
-  let tab;
-  try {
-    tab = inst.resolveTab(null);
-  } catch {
-    return;
-  }
-  if (!tab?.sessionId) return;
+function startScreencastOnActiveTab(inst, { applyViewport = true, forceRestart = true } = {}) {
+  return enqueueScreencastOp(async () => {
+    if (!inst || inst.closed || inst.displayMode !== 'embedded' || paused) return;
+    if (!activeCanvasWs || activeCanvasWs.readyState !== WebSocket.OPEN) return;
+    let tab;
+    try {
+      tab = inst.resolveTab(null);
+    } catch {
+      return;
+    }
+    if (!tab?.sessionId) return;
 
-  if (screencastSessionId && screencastSessionId !== tab.sessionId) {
-    await inst.sendCdp('Page.stopScreencast', {}, screencastSessionId, 2000).catch(() => {});
-  }
-  clearInFlightAndDelayedAcks();
+    const prevSid = screencastSessionId;
+    clearInFlightAndDelayedAcks(inst, { flushAcks: true });
 
-  if (applyViewport) {
-    await applyViewportToTab(inst, tab, currentViewport);
-  }
+    // 同 session 顶替/重连或恢复时也须先 stopScreencast，避免 Chrome 沿用旧未 ack 状态或静止帧缓存而不推送首帧
+    if (prevSid && (prevSid !== tab.sessionId || forceRestart)) {
+      screencastTabId = null;
+      screencastSessionId = null;
+      await inst.sendCdp('Page.stopScreencast', {}, prevSid, 2000).catch(() => {});
+    }
 
-  screencastTabId = tab.tabId;
-  screencastSessionId = tab.sessionId;
-  const maxWidth = Math.min(CANVAS_MAX_WIDTH, Math.max(CANVAS_MIN_WIDTH, Math.round(currentViewport.width * currentViewport.dpr)));
-  const maxHeight = Math.min(CANVAS_MAX_HEIGHT, Math.max(CANVAS_MIN_HEIGHT, Math.round(currentViewport.height * currentViewport.dpr)));
-  await inst.sendCdp('Page.startScreencast', {
-    format: 'jpeg',
-    quality: currentQuality,
-    maxWidth,
-    maxHeight,
-    everyNthFrame: 1,
-  }, tab.sessionId, 3000).catch(() => {});
+    // 二次状态复核：stop 期间可能已 pause / 关闭 / 切走
+    if (!inst || inst.closed || inst.displayMode !== 'embedded' || paused) return;
+    if (!activeCanvasWs || activeCanvasWs.readyState !== WebSocket.OPEN) return;
+
+    if (applyViewport) {
+      await applyViewportToTab(inst, tab, currentViewport);
+    }
+
+    screencastTabId = tab.tabId;
+    screencastSessionId = tab.sessionId;
+    const maxWidth = Math.min(CANVAS_MAX_WIDTH, Math.max(CANVAS_MIN_WIDTH, Math.round(currentViewport.width * currentViewport.dpr)));
+    const maxHeight = Math.min(CANVAS_MAX_HEIGHT, Math.max(CANVAS_MIN_HEIGHT, Math.round(currentViewport.height * currentViewport.dpr)));
+    await inst.sendCdp('Page.startScreencast', {
+      format: 'jpeg',
+      quality: currentQuality,
+      maxWidth,
+      maxHeight,
+      everyNthFrame: 1,
+    }, tab.sessionId, 3000).catch(() => {});
+  });
 }
 
 // ── 下行 Screencast 帧推送与背压 / 降质防重入 ───────────────────────────────────
@@ -835,7 +859,7 @@ mbCanvasWss.on('connection', (ws, req) => {
     pendingInspectReq = null;
     pendingViewportReq = null;
     resetLimiters();
-    clearInFlightAndDelayedAcks();
+    clearInFlightAndDelayedAcks(inst, { flushAcks: true });
     if (wsOld && wsOld !== ws) {
       try { wsOld.close(4409, 'Replaced by new canvas session'); } catch { /* ignore */ }
     }

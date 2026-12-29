@@ -271,6 +271,12 @@ await check('6. CGBF 24 字节小端二进制帧头编码与 12 项 key.commands
     '未启动受管实例时严禁签发画布票据',
   );
   clearAllCanvasTickets();
+
+  // Bug 1 回归守卫：Screencast 启停串行化、清旧在途补发 frameAck、同 session 顶替/恢复强制先 stopScreencast
+  const canvasWsSrc = fs.readFileSync(path.join(process.cwd(), 'server/services/managed-browser-canvas-ws.js'), 'utf8');
+  assert.ok(canvasWsSrc.includes('enqueueScreencastOp'), 'Screencast 启停须串行化防 pause/resume/4409 竞态');
+  assert.ok(canvasWsSrc.includes('flushAcks: true'), '切换连接/重启推流清旧在途时须补发 Page.screencastFrameAck');
+  assert.ok(canvasWsSrc.includes('forceRestart'), '同 session 顶替/重连须支持 forceRestart 先 stopScreencast 再重启');
 });
 
 await check('7. 统一面板 17→16 合并、normalizePanelId、pinned/widths 无损迁移与前端双引擎路由', () => {
@@ -287,8 +293,16 @@ await check('7. 统一面板 17→16 合并、normalizePanelId、pinned/widths �
   assert.deepEqual(readPinnedPanels(st1), ['files', 'browser', 'changes']);
   assert.deepEqual(JSON.parse(st1.getItem(STORAGE_KEY_PINNED_PANELS)), ['files', 'browser', 'changes']);
 
-  // 同时含 preview 与 browser 按首次出现去重
+  // 同时含 preview 与 browser 按首次出现顺序去重并回写持久化，且宽度保留 browser 原值不被 preview 覆盖
   assert.deepEqual(sanitizePinnedPanels(['preview', 'files', 'browser', 'changes']), ['browser', 'files', 'changes']);
+  const stDup = makeMemoryStorage({
+    [STORAGE_KEY_PINNED_PANELS]: JSON.stringify(['preview', 'files', 'browser', 'changes']),
+    [STORAGE_KEY_PANEL_WIDTHS]: JSON.stringify({ preview: 420, browser: 640 }),
+  });
+  assert.deepEqual(readPinnedPanels(stDup), ['browser', 'files', 'changes']);
+  assert.deepEqual(JSON.parse(stDup.getItem(STORAGE_KEY_PINNED_PANELS)), ['browser', 'files', 'changes']);
+  assert.equal(readUnifiedRightPanelWidth(stDup), 640);
+  assert.deepEqual(JSON.parse(stDup.getItem(STORAGE_KEY_PANEL_WIDTHS)), { browser: 640 });
 
   // widths 仅 preview 时继承至 browser；两者并存时保留 browser 不被 preview 覆盖
   const st2 = makeMemoryStorage({ [STORAGE_KEY_PANEL_WIDTHS]: JSON.stringify({ preview: 560 }) });
