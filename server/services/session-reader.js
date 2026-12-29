@@ -37,7 +37,12 @@ import {
 } from '../utils/safe-path.js';
 import { aggregateTurnMetrics } from './turn-metrics.js';
 import { loadTurnMetrics } from './turn-metrics-store.js';
-import { hasSideBranchSync } from './side-branches.js';
+
+// r345: 依赖反转注册器（由 services/side-branches.js 顶层注入），避免 session-reader.js → side-branches.js → prefs.js/chat.js 循环导入。
+let sideBranchPresenceChecker = null;
+export function setSideBranchPresenceChecker(fn) {
+  sideBranchPresenceChecker = typeof fn === 'function' ? fn : null;
+}
 
 // r114:Workflow 工具的 tool_result 上附一份 workflowRun —— 前端拉磁盘快照(重建历史
 // 工作流视图)的唯一依据。两个来源:
@@ -1293,7 +1298,7 @@ export async function listSessions(projectHash) {
       // — the user's #1 complaint was new sessions never appearing in history.
       // r345: 已登记支线会话豁免 totalLines < 3 过滤（仍受前置 firstPrompt 非空与 !isSidechain 约束），
       // 保障第 1 轮在途截断后的支线在任意 SDK 版本下可见。
-      if (totalLines < 3 && !hasSideBranchSync(sessionId)) continue;
+      if (totalLines < 3 && !(sideBranchPresenceChecker?.(sessionId))) continue;
 
       const s = st0; // r13-p2-6:复用缓存判据用的 stat,免第二次系统调用
 

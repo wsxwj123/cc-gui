@@ -9,15 +9,16 @@ import { parseJsonl } from '../utils/jsonl-parser.js';
 import { SESSION_UUID_RE } from '../utils/safe-path.js';
 import { permissionClass } from './xsession-policy.js';
 import { isRealUserQuestion } from './fork-native.js';
-import { readXsEnabledSync, loadPrefs } from '../routes/prefs.js';
+import { readXsEnabledSync, loadPrefs, setSessionSyncPermissionBridge } from '../routes/prefs.js';
 import {
   closeIdleSessionSlots,
   getConfirmedSessionMode,
   readLastTurnAssistantText,
+  recordConfirmedSessionMode,
   registerSessionRuntimeHooks,
   retireRunningPermissiveSlots,
 } from '../routes/chat.js';
-import { findSessionFile, readSessionTitles } from './session-reader.js';
+import { findSessionFile, readSessionTitles, setSideBranchPresenceChecker } from './session-reader.js';
 import {
   hasSentTargetInTurn,
   sendSideBranchReport,
@@ -1321,3 +1322,13 @@ export function _resetSideBranchesCacheForTest() {
   tightenedBranchBarrierByHome.clear();
   pendingNotifyStatusByHome.clear();
 }
+
+// 顶层自动向 prefs.js 与 session-reader.js 注入支线能力（两者均保持零反向依赖，根除 ESM 循环导入 TDZ）。
+setSideBranchPresenceChecker(hasSideBranchSync);
+setSessionSyncPermissionBridge({
+  checkBranchPermissionCeiling,
+  getSideBranchAsync,
+  listSideBranches,
+  onSideBranchModeChange,
+  recordConfirmedSessionMode,
+});

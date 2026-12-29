@@ -13,8 +13,6 @@ import {
 } from '../services/session-reader.js';
 import { applySessionSyncPut, normalizeSessionSync, SYNC_KINDS } from '../session-sync.js';
 import { SESSION_UUID_RE } from '../utils/safe-path.js';
-import { recordConfirmedSessionMode } from './chat.js';
-import { checkBranchPermissionCeiling, getSideBranchAsync, listSideBranches, onSideBranchModeChange } from '../services/side-branches.js';
 import { permissionClass } from '../services/xsession-policy.js';
 import { ensureBackup } from '../utils/guarded-json.js';
 import { parsePrefsJson, readDisableResponseCompressionSync } from '../utils/prefs-json.js';
@@ -79,6 +77,12 @@ export function registerSubagentApprovalChangedHook(fn) {
   if (typeof fn !== 'function') return () => {};
   subagentApprovalChangedHooks.add(fn);
   return () => { subagentApprovalChangedHooks.delete(fn); };
+}
+
+// r345: 依赖反转桥接（由 services/side-branches.js 顶层注入），避免 prefs.js ↔ chat.js/side-branches.js 循环导入触发 TDZ。
+let sessionSyncPermBridge = null;
+export function setSessionSyncPermissionBridge(bridge) {
+  sessionSyncPermBridge = bridge && typeof bridge === 'object' ? bridge : null;
 }
 let subagentApprovalCache = null; // { sig, value }
 let subagentApprovalLastGood = null; // 最近一次成功读取或写入的值，null 表示尚未成功读过（Fail-Closed 回退 true）
@@ -978,15 +982,16 @@ router.put('/prefs/session-sync', async (req, res) => {
       && SESSION_UUID_RE.test(req.body.sessionId);
     const isPermSet = isPermPut && typeof req.body.value === 'string' && req.body.value !== '';
     const isPermClearOne = isPermPut && (req.body.value == null || req.body.value === '');
-    if (isPermSet && permissionClass(req.body.value)) {
+    const permBridge = sessionSyncPermBridge;
+    if (isPermSet && permissionClass(req.body.value) && permBridge?.getSideBranchAsync) {
       let targetBranch = null;
       try {
-        targetBranch = await getSideBranchAsync(req.body.sessionId);
+        targetBranch = await permBridge.getSideBranchAsync(req.body.sessionId);
       } catch {
         return res.status(500).json({ error: '支线元数据读取失败', code: 'STORAGE_WRITE_FAILED' });
       }
-      if (targetBranch) {
-        const ceil = checkBranchPermissionCeiling(targetBranch, req.body.value);
+      if (targetBranch && permBridge.checkBranchPermissionCeiling) {
+        const ceil = permBridge.checkBranchPermissionCeiling(targetBranch, req.body.value);
         if (!ceil.ok) {
           return res.status(ceil.status).json({ error: ceil.error, code: ceil.code });
         }
@@ -1014,24 +1019,26 @@ router.put('/prefs/session-sync', async (req, res) => {
       for (const id of out.clearedIds || []) {
         if (typeof id === 'string' && SESSION_UUID_RE.test(id)) affected.add(id.toLowerCase());
       }
-      try {
-        const allBranches = await listSideBranches();
-        for (const br of Object.values(allBranches || {})) {
-          if (br?.parentSessionId && SESSION_UUID_RE.test(br.parentSessionId)) {
-            affected.add(br.parentSessionId.toLowerCase());
+      if (permBridge?.listSideBranches) {
+        try {
+          const allBranches = await permBridge.listSideBranches();
+          for (const br of Object.values(allBranches || {})) {
+            if (br?.parentSessionId && SESSION_UUID_RE.test(br.parentSessionId)) {
+              affected.add(br.parentSessionId.toLowerCase());
+            }
           }
-        }
-      } catch { /* 读取失败不阻断已清表的会话复位 */ }
+        } catch { /* 读取失败不阻断已清表的会话复位 */ }
+      }
       for (const sid of affected) {
-        recordConfirmedSessionMode(sid, 'default');
-        await onSideBranchModeChange({ sessionId: sid, mode: 'default' });
+        permBridge?.recordConfirmedSessionMode?.(sid, 'default');
+        await permBridge?.onSideBranchModeChange?.({ sessionId: sid, mode: 'default' });
       }
     } else if (isPermSet && permissionClass(req.body.value)) {
-      recordConfirmedSessionMode(req.body.sessionId, req.body.value);
-      await onSideBranchModeChange({ sessionId: req.body.sessionId, mode: req.body.value });
+      permBridge?.recordConfirmedSessionMode?.(req.body.sessionId, req.body.value);
+      await permBridge?.onSideBranchModeChange?.({ sessionId: req.body.sessionId, mode: req.body.value });
     } else if (isPermClearOne) {
-      recordConfirmedSessionMode(req.body.sessionId, 'default');
-      await onSideBranchModeChange({ sessionId: req.body.sessionId, mode: 'default' });
+      permBridge?.recordConfirmedSessionMode?.(req.body.sessionId, 'default');
+      await permBridge?.onSideBranchModeChange?.({ sessionId: req.body.sessionId, mode: 'default' });
     }
     res.json({ ok: true, ...out.maps });
   } catch (e) {
