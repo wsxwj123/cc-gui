@@ -70,6 +70,7 @@ const SETTINGS_INDEX = [
   { id: 'set-worktree-visibility', tab: 'session', title: '显示 worktree 工作区', keys: 'worktree 工作树 项目 列表 隐藏 显示 分支' },
   { id: 'set-prompt-suggestions', tab: 'session', title: '输入预测', keys: '预测 建议 suggestion 输入 自动 第三方 费用' },
   { id: 'set-image-inline', tab: 'session', title: '发送时直接带上图片', keys: '图片 附件 看不到图 没有图片 截图 上传 发送 256KB image attachment inline' },
+  { id: 'set-subagent-spawn-approval', tab: 'session', title: '派子代理前先询问我', keys: '子代理 审批 派出 确认 agent task subagent approval 模型 切换' },
   { id: 'set-xsession', tab: 'session', title: '跨会话消息', keys: '跨会话 消息 转发 卡片 其它会话 sendmessage 原生 引导 xsession' },
   { id: 'set-auto-compact', tab: 'session', title: '自动压缩窗口', keys: '压缩 compact token 上下文 窗口' },
   { id: 'set-max-budget', tab: 'session', title: '对话花费上限', keys: '花费 预算 budget 成本 上限 美元' },
@@ -2505,6 +2506,7 @@ function SessionTab({ settings, onSave, onEnvPatch, saving }) {
         <div id="set-worktree-visibility"><WorktreeVisibilityToggle /></div>
         <div id="set-prompt-suggestions"><PromptSuggestionsToggle /></div>
         <div id="set-image-inline"><ImageInlineSection /></div>
+        <div id="set-subagent-spawn-approval"><SubagentSpawnApprovalSection /></div>
         <div id="set-xsession"><XsessionSettingsSection /></div>
       </section>
 
@@ -2718,6 +2720,91 @@ function DisableResponseCompressionToggle() {
       {err && (
         <div className="px-3 pb-2.5">
           <div data-testid="disable-response-compression-error" className="text-[0.75rem] text-error font-body">{err}</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// r344:「派子代理前先询问我」全局总开关（默认开启 true）。
+// 实时生效，无需重启常驻会话；改动后跨标签页经 WS cgui:subagent-spawn-approval 实时同步。
+function SubagentSpawnApprovalSection() {
+  const [enabled, setEnabled] = useState(true);
+  const [pending, setPending] = useState(false);
+  const [err, setErr] = useState('');
+  const touchedRef = useRef(false);
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const r = await fetch('/api/prefs/subagent-spawn-approval', { cache: 'no-store' });
+        const body = await r.json().catch(() => null);
+        if (alive && !touchedRef.current && r.ok && typeof body?.enabled === 'boolean') {
+          setEnabled(body.enabled);
+        }
+      } catch {}
+    })();
+    const onChange = (e) => {
+      const v = e?.detail?.enabled;
+      if (typeof v !== 'boolean') return;
+      touchedRef.current = true;
+      setEnabled(v);
+    };
+    window.addEventListener('cgui:subagent-spawn-approval', onChange);
+    return () => { alive = false; window.removeEventListener('cgui:subagent-spawn-approval', onChange); };
+  }, []);
+  const toggle = async () => {
+    if (pending) return;
+    const prev = enabled;
+    const next = !prev;
+    touchedRef.current = true;
+    setErr('');
+    setEnabled(next);
+    setPending(true);
+    try {
+      const r = await fetch('/api/prefs/subagent-spawn-approval', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: next }),
+      });
+      const body = await r.json().catch(() => null);
+      if (!r.ok || !body?.ok) throw new Error(body?.error || '保存失败，请重试');
+      setEnabled(body.enabled === true);
+    } catch (e) {
+      setEnabled(prev);
+      setErr(`未能保存，开关已恢复原状：${e?.message || '保存失败，请重试'}`);
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <div data-testid="subagent-spawn-approval-section" className="bg-canvas-warm border border-canvas-deep rounded-lg">
+      <div className="px-3 py-2.5 flex items-center gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-xs text-ink font-body font-medium flex items-center gap-1.5">
+            <span>派子代理前先询问我</span>
+            <EffectBadge level="immediate" />
+          </div>
+          <div className="text-[0.75rem] text-ink-faint font-body">
+            开启后，AI 每次派出原生子代理前均弹出专属审批卡片，可在批准前查看任务指令、切换模型或附意见拒绝（不打扰模式与显式拒绝规则始终保持拒绝）。默认开启。
+          </div>
+        </div>
+        <button
+          type="button"
+          data-testid="subagent-spawn-approval-toggle"
+          role="switch"
+          aria-checked={enabled}
+          onClick={toggle}
+          aria-label="派子代理前先询问我"
+          className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${enabled ? 'bg-accent' : 'bg-ink-faint/30'}`}
+          title={enabled ? '已开启' : '已关闭'}
+        >
+          <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${enabled ? 'left-[18px]' : 'left-0.5'}`} />
+        </button>
+      </div>
+      {err && (
+        <div className="px-3 pb-2.5">
+          <div data-testid="subagent-spawn-approval-error" className="text-[0.75rem] text-error font-body">{err}</div>
         </div>
       )}
     </div>

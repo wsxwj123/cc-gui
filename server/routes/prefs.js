@@ -65,6 +65,50 @@ export function registerMediaLyricsDisabledHook(fn) {
   return () => { mediaLyricsDisabledHooks.delete(fn); };
 }
 
+// r344:「派子代理前先询问我」全局总开关（subagentSpawnApproval，默认开启 true）。
+// 同步读取供 PreToolUse / canUseTool 直接判：
+//   - ENOENT → 重置签名缓存为 'missing' 且重置 lastGood = true，返回默认 true；
+//   - 存在且解析为纯对象 → 仅盘上显式为布尔 false 时返 false，其余（缺失或非布尔）返默认 true；
+//   - 非 ENOENT 读失败或损坏 JSON → 不缓存本次异常，回退 lastGood ?? true（Fail-Closed 偏严）。
+const subagentApprovalChangedHooks = new Set();
+export function registerSubagentApprovalChangedHook(fn) {
+  if (typeof fn !== 'function') return () => {};
+  subagentApprovalChangedHooks.add(fn);
+  return () => { subagentApprovalChangedHooks.delete(fn); };
+}
+let subagentApprovalCache = null; // { sig, value }
+let subagentApprovalLastGood = null; // 最近一次成功读取或写入的值，null 表示尚未成功读过（Fail-Closed 回退 true）
+export function readSubagentSpawnApprovalSync() {
+  try {
+    const st = statSync(PREFS_PATH, { throwIfNoEntry: false });
+    if (!st) {
+      subagentApprovalLastGood = true;
+      subagentApprovalCache = { sig: 'missing', value: true };
+      return true;
+    }
+    const sig = `${st.mtimeMs}:${st.size}:${st.ino}`;
+    if (subagentApprovalCache?.sig === sig) return subagentApprovalCache.value;
+    const raw = readFileSync(PREFS_PATH, 'utf-8');
+    const parsed = parsePrefsJson(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      subagentApprovalCache = null;
+      return subagentApprovalLastGood ?? true;
+    }
+    const value = parsed.subagentSpawnApproval !== false;
+    subagentApprovalLastGood = value;
+    subagentApprovalCache = { sig, value };
+    return value;
+  } catch (e) {
+    if (e?.code === 'ENOENT') {
+      subagentApprovalLastGood = true;
+      subagentApprovalCache = { sig: 'missing', value: true };
+      return true;
+    }
+    subagentApprovalCache = null;
+    return subagentApprovalLastGood ?? true;
+  }
+}
+
 // r151b:跨会话消息总开关 xsEnabled(默认关,接口 X.3.5)的同步读取,同 readThirdPartyAutoSync 的口径:
 // 文件不存在、损坏、键缺失或值不是布尔 true(含手写的 "true"、1)→ false;只读,不报错、不改写文件。
 // 同步是因为 /api/xsession/* 的开关闸门与 /chat 入口钩子都在请求路径上直接判。
@@ -260,6 +304,7 @@ async function savePrefs(obj) {
     await writeFile(tmp, JSON.stringify(obj, null, 2));
     await rename(tmp, PREFS_PATH);
     stallTimeoutCache = null; // r151s:自己刚写过,不靠修改时间判断(时间精度粗的文件系统上同大小的连续两次写会被当成没变)
+    subagentApprovalCache = null; // r344:同步清子代理审批开关缓存
   } catch (e) {
     // r151e 判官建议 1:最后一步覆盖原文件失败(Windows 上原文件被其它程序占用时 rename 抛 EPERM / EBUSY)或临时文件没写完 → 先删掉
     // 本次的临时文件再把原错误抛回;否则恢复定时器每次重试都留下一个 prefs.json.tmp.*。删不掉(例如根本没建成)只忽略,不掩盖原错误。
@@ -550,6 +595,37 @@ router.put('/prefs/disable-response-compression', async (req, res) => {
     return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '保存失败，请重试' });
   }
   broadcast({ type: 'disable-response-compression', enabled });
+  res.json({ ok: true, enabled });
+});
+
+// r344:「派子代理前先询问我」全局总开关（默认开启 true）。
+// 写入后同步更新 lastGood 并清缓存，无条件触发变更钩子（清空各会话纯内存免询问态并推进代数）与 WS 广播。
+router.get('/prefs/subagent-spawn-approval', (_req, res) => {
+  setNoStoreHeaders(res);
+  res.json({ enabled: readSubagentSpawnApprovalSync() });
+});
+router.put('/prefs/subagent-spawn-approval', async (req, res) => {
+  setNoStoreHeaders(res);
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.enabled !== 'boolean') {
+    return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: 'enabled 必须是布尔值' });
+  }
+  const { enabled } = body;
+  try {
+    await withPrefsQueue(async () => {
+      const prefs = await loadPrefsForWrite();
+      prefs.subagentSpawnApproval = enabled;
+      await savePrefs(prefs);
+      subagentApprovalLastGood = enabled;
+      subagentApprovalCache = null;
+    });
+  } catch {
+    return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '保存失败，请重试' });
+  }
+  for (const hook of [...subagentApprovalChangedHooks]) {
+    try { hook(enabled); } catch {}
+  }
+  broadcast({ type: 'subagent-spawn-approval', enabled });
   res.json({ ok: true, enabled });
 });
 

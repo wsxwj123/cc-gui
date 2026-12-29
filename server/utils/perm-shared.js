@@ -4411,3 +4411,137 @@ export function bashCommandUnclear(cmd) {
   if (typeof cmd !== 'string') return true;
   try { return commandUnclear(cmd, 0); } catch { return true; }
 }
+
+// ── r344: 原生子代理派出审批共用纯函数（零 Node 依赖，前后端共用） ─────────────────
+export const SUBAGENT_SPAWN_TOOLS = new Set(['Agent', 'Task']);
+export function isSubagentSpawnTool(toolName) {
+  return typeof toolName === 'string' && SUBAGENT_SPAWN_TOOLS.has(toolName);
+}
+
+export const SUBAGENT_MODEL_TIERS = Object.freeze(['sonnet', 'opus', 'haiku', 'fable']);
+export const SUBAGENT_MODEL_TIER_SET = new Set(SUBAGENT_MODEL_TIERS);
+export const SUBAGENT_EFFORT_SET = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+export const SUBAGENT_ISOLATION_SET = new Set(['worktree', 'remote']);
+
+export const HOOK_REASON_SUBAGENT_SPAWN = '派子代理前先询问我：需用户确认后再派出子代理';
+export const HOOK_REASON_SUBAGENT_DONT_ASK = '当前为不打扰模式，已禁止派出子代理';
+
+/**
+ * 规范化子代理模型覆写参数：
+ * - undefined → 沿用原入参 model（keep）
+ * - null / "" → 删除 model 键跟随默认（inherit）
+ * - 封闭四档枚举 sonnet / opus / haiku / fable → 覆写为对应档位（tier）
+ * - 其余任意值 → 非法（ok: false）
+ */
+export function normalizeSubagentModelChoice(val) {
+  if (val === undefined) return { ok: true, mode: 'keep' };
+  if (val === null || val === '') return { ok: true, mode: 'inherit' };
+  if (typeof val === 'string' && SUBAGENT_MODEL_TIER_SET.has(val)) {
+    return { ok: true, mode: 'tier', tier: val };
+  }
+  return { ok: false };
+}
+
+function matchGlobNoBacktrack(pattern, text) {
+  if (pattern === '*') return true;
+  const parts = pattern.split('*');
+  if (parts.length === 1) return text === pattern;
+  const first = parts[0];
+  const last = parts[parts.length - 1];
+  if (first && !text.startsWith(first)) return false;
+  if (last && (!text.endsWith(last) || text.length < first.length + last.length)) return false;
+  let pos = first.length;
+  const endLimit = text.length - last.length;
+  for (let i = 1; i < parts.length - 1; i += 1) {
+    const seg = parts[i];
+    if (!seg) continue;
+    const idx = text.indexOf(seg, pos);
+    if (idx < 0 || idx + seg.length > endLimit) return false;
+    pos = idx + seg.length;
+  }
+  return true;
+}
+
+/**
+ * 校验 permissions.ask 规则数组是否命中本次子代理派出调用。
+ * 支持粗粒度（Agent / Task / Agent(*) / Agent(*:*) / Agent(:*)）与细粒度：
+ *   - 尾随 `:*` 同时匹配 `target === stem` 与 `target.startsWith(`${stem}:`)`（如 Agent(my-plugin:*) 命中 my-plugin:reviewer）；
+ *   - 尾随 ` *` 同时匹配 `target === stem` 与 `target.startsWith(`${stem} `)`（如 Agent(Explore *)）；
+ *   - 任意位置 `*` 采用无回溯线性分段 `indexOf` 匹配（杜绝 ReDoS）。
+ */
+export function matchesSubagentAskRule(askRules, toolName, subagentType) {
+  if (!Array.isArray(askRules) || !isSubagentSpawnTool(toolName)) return false;
+  const target = String(subagentType || '').trim().toLowerCase();
+  for (const raw of askRules) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (trimmed === 'Agent' || trimmed === 'Task') return true;
+    const m = trimmed.match(/^(?:Agent|Task)\(([^)]+)\)$/);
+    if (!m) continue;
+    const rawInner = m[1].trim().toLowerCase();
+    if (rawInner === '' || rawInner === '*' || rawInner === ':*' || rawInner === '*:*') return true;
+    if (rawInner.endsWith(':*')) {
+      const stem = rawInner.slice(0, -2);
+      if (stem === '' || stem === '*') return true;
+      if (target === stem || target.startsWith(`${stem}:`)) return true;
+      if (stem.includes('*') && (matchGlobNoBacktrack(stem, target) || matchGlobNoBacktrack(`${stem}:*`, target))) return true;
+      continue;
+    }
+    if (rawInner.endsWith(' *')) {
+      const stem = rawInner.slice(0, -2);
+      if (stem === '' || stem === '*') return true;
+      if (target === stem || target.startsWith(`${stem} `)) return true;
+      if (stem.includes('*') && (matchGlobNoBacktrack(stem, target) || matchGlobNoBacktrack(`${stem} *`, target))) return true;
+      continue;
+    }
+    if (rawInner.includes('*')) {
+      if (matchGlobNoBacktrack(rawInner, target)) return true;
+      continue;
+    }
+    if (rawInner === target) return true;
+  }
+  return false;
+}
+
+const SUBAGENT_ESC = String.fromCharCode(27);
+const SUBAGENT_BEL = String.fromCharCode(7);
+const SUBAGENT_ANSI_OSC_RE = new RegExp(`${SUBAGENT_ESC}\\][^${SUBAGENT_BEL}${SUBAGENT_ESC}]*(?:${SUBAGENT_BEL}|${SUBAGENT_ESC}\\\\)`, 'g');
+const SUBAGENT_ANSI_OSC_UNTERM_RE = new RegExp(`${SUBAGENT_ESC}\\][^${SUBAGENT_BEL}${SUBAGENT_ESC}]*$`, 'g');
+const SUBAGENT_ANSI_CSI_RE = new RegExp(`${SUBAGENT_ESC}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
+const SUBAGENT_ANSI_OTHER_ESC_RE = new RegExp(`${SUBAGENT_ESC}[@-Z\\\\-_]`, 'g');
+const SUBAGENT_BARE_ESC_RE = new RegExp(SUBAGENT_ESC, 'g');
+const SUBAGENT_BIDI_RE = new RegExp(
+  `[${String.fromCharCode(0x202A)}-${String.fromCharCode(0x202E)}${String.fromCharCode(0x2066)}-${String.fromCharCode(0x2069)}${String.fromCharCode(0x200E)}${String.fromCharCode(0x200F)}${String.fromCharCode(0x061C)}]`,
+  'g',
+);
+const SUBAGENT_CTRL_KEEP_NL_TAB_RE = new RegExp(
+  `[${String.fromCharCode(0)}-${String.fromCharCode(8)}${String.fromCharCode(11)}-${String.fromCharCode(31)}${String.fromCharCode(127)}-${String.fromCharCode(159)}]`,
+  'g',
+);
+
+/**
+ * 清洗子代理展示文本与拒绝理由：剥除 ANSI 序列、不可见 C0/C1 控制符与 Unicode BiDi 方向覆盖字符。
+ * preserveNewlines=true 时统一换行符为 \n 并保留 \n / \t；false 时折叠空白为单空格并 trim。
+ */
+export function sanitizeSubagentDisplayText(raw, { preserveNewlines = false, maxChars = 500 } = {}) {
+  const input = typeof raw === 'string' ? raw : (raw == null ? '' : String(raw));
+  let cleaned = input
+    .replace(SUBAGENT_ANSI_OSC_RE, '')
+    .replace(SUBAGENT_ANSI_OSC_UNTERM_RE, '')
+    .replace(SUBAGENT_ANSI_CSI_RE, '')
+    .replace(SUBAGENT_ANSI_OTHER_ESC_RE, '')
+    .replace(SUBAGENT_BARE_ESC_RE, '')
+    .replace(SUBAGENT_BIDI_RE, '');
+  if (preserveNewlines) {
+    cleaned = cleaned.replace(/\r\n?/g, '\n').replace(SUBAGENT_CTRL_KEEP_NL_TAB_RE, '');
+  } else {
+    cleaned = cleaned.replace(SUBAGENT_CTRL_KEEP_NL_TAB_RE, '').replace(/\s+/g, ' ').trim();
+  }
+  const totalChars = cleaned.length;
+  const limit = Number.isInteger(maxChars) && maxChars > 0 ? maxChars : 0;
+  if (limit > 0 && totalChars > limit) {
+    return { text: cleaned.slice(0, limit), truncated: true, totalChars };
+  }
+  return { text: cleaned, truncated: false, totalChars };
+}

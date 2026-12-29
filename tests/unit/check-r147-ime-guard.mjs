@@ -159,6 +159,7 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/BrowserAnnotationOverlay.jsx', what: '统一浏览器 1A 就地评论输入框(r338)', anchor: 'data-testid="browser-comment-input"', action: 'onSubmitPrimary?.()' },
   { file: 'client/src/components/WorkBrowserPanel.jsx', what: '工作浏览器侧栏安全评论输入框(r331b)', anchor: 'data-testid="mb-sidebar-comment-input"', action: 'submitSidebarComment()' },
   { file: 'client/src/components/WorkBrowserPanel.jsx', what: '工作浏览器评论行内编辑输入框(r331b)', anchor: 'data-testid="mb-edit-comment-input"', action: 'submitEditAnnotation()' },
+  { file: 'client/src/components/PermissionPrompt.jsx', what: '子代理审批拒绝修改意见输入框(r344)', anchor: 'data-testid="subagent-reject-reason"', action: 'submitRejectWithReason()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';

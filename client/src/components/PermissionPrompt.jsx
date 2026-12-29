@@ -1,5 +1,5 @@
-import React, { useEffect, useState, useRef } from 'react';
-import { AlertCircle, Loader2, ClipboardList, ShieldAlert, FormInput, MessageSquareWarning, ChevronDown, ChevronRight } from './Icon.jsx';
+import React, { useEffect, useState, useRef, useMemo, useCallback } from 'react';
+import { AlertCircle, Bot, Loader2, ClipboardList, ShieldAlert, FormInput, MessageSquareWarning, ChevronDown, ChevronRight } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
@@ -8,6 +8,7 @@ import { isActivatableTarget, isEditableTarget } from '../utils/escAction.js';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { elicitFields, elicitMissing, buildElicitContent, initialElicitValues } from '../utils/elicitSchema.js';
 import { isAuditStreakReason } from '../../../server/utils/cli-strings.js';
+import { SUBAGENT_MODEL_TIERS, sanitizeSubagentDisplayText } from '../../../server/utils/perm-shared.js';
 import { sessionWhitelistAllows, batchWhitelistTargets } from '../utils/sessionAllow.js';
 
 // plan 档不写持久规则的工具集(与服务端 chat.js WRITE_CLASS 对齐)。
@@ -1127,6 +1128,596 @@ function PermissionCard({ req, onResolve, onWhitelistAndAllow, onAlwaysAllow, on
   );
 }
 
+function buildSubagentRuntimeTags(meta) {
+  const tags = [];
+  if (meta?.runInBackground === true) tags.push('后台运行');
+  else if (meta?.runInBackground === false) tags.push('前台阻塞');
+  else tags.push('后台运行（默认）');
+  if (meta?.isolation === 'worktree') tags.push('隔离工作树');
+  else if (meta?.isolation === 'remote') tags.push('云端隔离');
+  if (typeof meta?.effort === 'string' && meta.effort) tags.push(`推理：${meta.effort}`);
+  if (typeof meta?.nestedParentAgentId === 'string' && meta.nestedParentAgentId) tags.push('嵌套子代理');
+  return tags;
+}
+
+// r344: 单条子代理审批子行（局部 UI 态：指令展开与拒绝意见框；模型选值与提交状态由父分组统一托管）。
+function SubagentSpawnRow({
+  item,
+  index,
+  isParallel,
+  selectedModel,
+  onModelChange,
+  onApprove,
+  onReject,
+  onRejectOpenChange,
+  busy,
+  errorMsg,
+  isReadonlyTunnel,
+}) {
+  const meta = item.subagentMeta || {};
+  const subagentType = sanitizeSubagentDisplayText(meta.subagentType || 'general-purpose', { maxChars: 100 }).text || 'general-purpose';
+  const description = sanitizeSubagentDisplayText(meta.description || '', { maxChars: 500 }).text;
+  const promptText = sanitizeSubagentDisplayText(meta.prompt || '', { preserveNewlines: true, maxChars: 32768 }).text;
+  const promptTruncated = meta.promptTruncated === true;
+  const promptTotalChars = Number.isFinite(meta.promptTotalChars) ? meta.promptTotalChars : promptText.length;
+  const modelEditable = meta.modelEditable !== false;
+  const parentModel = sanitizeSubagentDisplayText(meta.parentModel || '', { maxChars: 128 }).text;
+  const tierModels = meta.tierModels && typeof meta.tierModels === 'object' ? meta.tierModels : {};
+  const runtimeTags = buildSubagentRuntimeTags(meta);
+
+  const [promptOpen, setPromptOpen] = useState(false);
+  const [rejectOpen, setRejectOpen] = useState(false);
+  const [rejectReason, setRejectReason] = useState('');
+
+  const setRejectVisible = (nextOpen) => {
+    setRejectOpen(nextOpen);
+    onRejectOpenChange?.(item.id, nextOpen);
+  };
+
+  useEffect(() => {
+    if (isReadonlyTunnel && rejectOpen) {
+      setRejectOpen(false);
+      setRejectReason('');
+      onRejectOpenChange?.(item.id, false);
+    }
+  }, [isReadonlyTunnel, rejectOpen, item.id, onRejectOpenChange]);
+
+  useEffect(() => () => onRejectOpenChange?.(item.id, false), [item.id, onRejectOpenChange]);
+
+  const submitRejectWithReason = () => {
+    if (busy) return;
+    const trimmed = rejectReason.trim();
+    onReject(item, trimmed || undefined);
+  };
+
+  return (
+    <div
+      data-testid="subagent-spawn-item"
+      className="px-3 sm:px-4 py-2.5 space-y-2 border-b border-canvas-deep last:border-b-0 min-w-0"
+    >
+      <div className="flex items-start gap-2 flex-wrap min-w-0">
+        {isParallel && (
+          <span className="text-[0.75rem] font-mono text-ink-faint shrink-0 pt-0.5">#{index + 1}</span>
+        )}
+        <span
+          data-testid="subagent-type-badge"
+          className="px-1.5 py-0.5 rounded font-mono text-[0.75rem] font-medium cg-tone-violet shrink-0 max-w-full truncate"
+        >
+          {subagentType}
+        </span>
+        <div
+          data-testid="subagent-runtime-tags"
+          className="flex items-center flex-wrap gap-1 min-w-0"
+        >
+          {runtimeTags.map((tag) => (
+            <span
+              key={tag}
+              className="px-1.5 py-0.5 rounded text-[0.6875rem] bg-canvas-deep/70 text-ink-muted font-body shrink-0"
+            >
+              {tag}
+            </span>
+          ))}
+        </div>
+      </div>
+
+      <div
+        data-testid="subagent-description"
+        className="text-[0.8125rem] text-ink font-body leading-snug break-words [overflow-wrap:anywhere] min-w-0"
+      >
+        {description || '（无任务简述）'}
+      </div>
+
+      <div className="space-y-1.5 min-w-0">
+        <button
+          type="button"
+          data-testid="subagent-prompt-toggle"
+          onClick={() => setPromptOpen((v) => !v)}
+          aria-expanded={promptOpen}
+          className="inline-flex items-center gap-1 text-[0.75rem] text-ink-muted hover:text-ink font-body select-none"
+        >
+          {promptOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          <span>{promptOpen ? '收起完整任务指令' : '展开完整任务指令'}</span>
+          {promptTruncated && (
+            <span className="text-ink-faint">（共 {promptTotalChars} 字）</span>
+          )}
+        </button>
+        {promptOpen && (
+          <div className="space-y-1 min-w-0">
+            <pre
+              data-testid="subagent-prompt-full"
+              className="font-mono text-[0.75rem] bg-canvas-warm border border-canvas-deep rounded px-2.5 py-2 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-ink max-h-40 overflow-y-auto min-w-0"
+            >
+              {promptText || '（无指令内容）'}
+            </pre>
+            {promptTruncated && (
+              <div className="text-[0.6875rem] text-ink-faint font-body">
+                已截断展示前 32,768 字（共 {promptTotalChars} 字），实际执行将使用完整任务指令
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="flex items-center flex-wrap gap-2 min-w-0">
+        <label className="text-[0.75rem] text-ink-faint font-body shrink-0">模型</label>
+        <select
+          data-testid="subagent-model-select"
+          aria-label="子代理模型"
+          value={selectedModel}
+          disabled={busy || !modelEditable || isReadonlyTunnel}
+          onChange={(e) => onModelChange(item.id, e.target.value)}
+          className="text-[0.75rem] font-mono bg-canvas-warm border border-canvas-deep rounded px-2 py-1 text-ink disabled:opacity-50 min-w-0 max-w-full flex-1 sm:flex-initial sm:max-w-[16rem]"
+        >
+          <option value="">
+            跟随默认{parentModel ? ` (${parentModel})` : ''}
+          </option>
+          {SUBAGENT_MODEL_TIERS.map((tier) => (
+            <option key={tier} value={tier}>
+              {tier}{tierModels[tier] ? ` (${tierModels[tier]})` : ''}
+            </option>
+          ))}
+        </select>
+        {!modelEditable && (
+          <span
+            data-testid="subagent-model-locked-note"
+            className="text-[0.75rem] text-ink-faint font-body min-w-0 break-words"
+          >
+            Fork 子代理固定继承主会话模型
+          </span>
+        )}
+      </div>
+
+      {errorMsg && (
+        <div
+          data-testid="subagent-card-error"
+          className="text-[0.75rem] text-error font-body break-words [overflow-wrap:anywhere]"
+        >
+          {errorMsg}
+        </div>
+      )}
+
+      {rejectOpen && !isReadonlyTunnel ? (
+        <div className="space-y-2 pt-1 min-w-0">
+          <textarea
+            data-testid="subagent-reject-reason"
+            value={rejectReason}
+            onChange={(e) => setRejectReason(e.target.value)}
+            onKeyDown={(e) => {
+              if (isImeReactKeydown(e)) return;
+              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                e.preventDefault();
+                e.stopPropagation();
+                submitRejectWithReason();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                setRejectVisible(false);
+                setRejectReason('');
+              }
+            }}
+            placeholder="输入给主会话的修改意见（⌘/Ctrl+Enter 提交，Esc 收起）…"
+            rows={2}
+            autoFocus
+            className="w-full text-[0.8125rem] font-body px-2.5 py-1.5 rounded border border-canvas-deep bg-canvas-warm text-ink resize-none min-w-0"
+          />
+          <div className="flex items-center flex-wrap gap-1.5">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => { setRejectVisible(false); setRejectReason(''); }}
+              className="px-2.5 py-1 rounded-md text-[0.75rem] text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              data-testid="subagent-reject-submit"
+              disabled={busy}
+              onClick={submitRejectWithReason}
+              className="ml-auto px-3 py-1 rounded-md text-[0.75rem] font-medium text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-50 inline-flex items-center gap-1"
+            >
+              {busy && <Loader2 size={11} className="animate-spin" />}
+              拒绝并发送意见
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex items-center flex-wrap gap-1.5 pt-0.5">
+          <button
+            type="button"
+            data-testid="subagent-reject"
+            disabled={busy}
+            onClick={() => onReject(item, undefined)}
+            className="px-2.5 py-1 rounded-md text-[0.75rem] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
+            title={isParallel ? '拒绝该子代理' : 'Esc'}
+          >
+            拒绝
+          </button>
+          {!isReadonlyTunnel && (
+            <button
+              type="button"
+              data-testid="subagent-reject-with-reason-toggle"
+              disabled={busy}
+              onClick={() => setRejectVisible(true)}
+              className="px-2.5 py-1 rounded-md text-[0.75rem] font-medium text-ink-muted hover:bg-canvas-deep disabled:opacity-50"
+            >
+              附意见拒绝
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="subagent-approve"
+            disabled={busy}
+            onClick={() => onApprove(item)}
+            className="ml-auto px-3 py-1 rounded-md text-[0.75rem] font-medium text-white bg-accent hover:bg-accent/90 disabled:opacity-50 inline-flex items-center gap-1"
+            title={isParallel ? '批准派出该子代理' : 'Enter'}
+          >
+            {busy && <Loader2 size={11} className="animate-spin" />}
+            {isParallel ? '批准派出' : '批准派出 ↵'}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// r344: 原生子代理派出专属审批分组卡（单卡与多并行共用外层固定顶底栏 + 中间独立滚动列表）。
+function SubagentSpawnCardGroup({ items, onRemove, position, hydrate, tabIndex }) {
+  const remoteAccessProfile = useStore((s) => s.remoteAccessProfile);
+  const isReadonlyTunnel = remoteAccessProfile === 'readonly-approve';
+  const isStandardTunnel = remoteAccessProfile === 'standard';
+  const isParallel = items.length >= 2;
+  const itemIdsKey = items.map((it) => it.id).join(',');
+
+  const [selectedModelsById, setSelectedModelsById] = useState(() => {
+    const init = {};
+    for (const it of items) init[it.id] = it.subagentMeta?.requestedModel || '';
+    return init;
+  });
+  const [busyIds, setBusyIds] = useState(() => new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
+  const busyIdsRef = useRef(new Set());
+  const batchBusyRef = useRef(false);
+  const [errorsById, setErrorsById] = useState({});
+  const rejectOpenIdsRef = useRef(new Set());
+
+  useEffect(() => {
+    if (isReadonlyTunnel) rejectOpenIdsRef.current.clear();
+  }, [isReadonlyTunnel]);
+
+  // 仅初始化新条目选值并清理已撤除条目，保留用户正在编辑的模型选择。
+  useEffect(() => {
+    const alive = new Set(items.map((it) => it.id));
+    setSelectedModelsById((prev) => {
+      const next = {};
+      let changed = false;
+      for (const it of items) {
+        if (Object.prototype.hasOwnProperty.call(prev, it.id)) {
+          next[it.id] = prev[it.id];
+        } else {
+          next[it.id] = it.subagentMeta?.requestedModel || '';
+          changed = true;
+        }
+      }
+      if (!changed && Object.keys(prev).length === Object.keys(next).length) return prev;
+      return next;
+    });
+    setErrorsById((prev) => {
+      const keys = Object.keys(prev);
+      if (!keys.some((k) => !alive.has(k))) return prev;
+      const next = {};
+      for (const k of keys) if (alive.has(k)) next[k] = prev[k];
+      return next;
+    });
+  }, [itemIdsKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleModelChange = useCallback((id, val) => {
+    setSelectedModelsById((prev) => ({ ...prev, [id]: val }));
+  }, []);
+
+  const handleRejectOpenChange = useCallback((id, open) => {
+    if (open) rejectOpenIdsRef.current.add(id);
+    else rejectOpenIdsRef.current.delete(id);
+  }, []);
+
+  const markBusy = useCallback((ids, on) => {
+    const nextRef = new Set(busyIdsRef.current);
+    for (const id of ids) {
+      if (on) nextRef.add(id);
+      else nextRef.delete(id);
+    }
+    busyIdsRef.current = nextRef;
+    setBusyIds(nextRef);
+  }, []);
+
+  const setBatchLock = useCallback((on) => {
+    batchBusyRef.current = on;
+    setBatchBusy(on);
+  }, []);
+
+  const clearErrors = useCallback((ids) => {
+    setErrorsById((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of ids) {
+        if (id in next) { delete next[id]; changed = true; }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const setRowError = useCallback((id, msg) => {
+    setErrorsById((prev) => ({ ...prev, [id]: msg }));
+  }, []);
+
+  const computeSubagentModelField = useCallback((it) => {
+    if (isReadonlyTunnel || it.subagentMeta?.modelEditable === false) return undefined;
+    const orig = it.subagentMeta?.requestedModel || '';
+    const sel = Object.prototype.hasOwnProperty.call(selectedModelsById, it.id)
+      ? selectedModelsById[it.id]
+      : orig;
+    if (sel === orig) return undefined;
+    return sel === '' ? null : sel;
+  }, [isReadonlyTunnel, selectedModelsById]);
+
+  const submitApproveRequest = useCallback(async (it, { sessionBypassSubagent = false } = {}) => {
+    const modelOverride = computeSubagentModelField(it);
+    const body = {
+      decision: 'allow',
+      nonce: it.nonce,
+      userConfirmed: true,
+      ...(modelOverride !== undefined ? { subagentModel: modelOverride } : {}),
+      ...(sessionBypassSubagent ? { sessionBypassSubagent: true } : {}),
+    };
+    return respondPermissionDetailed(it.id, body);
+  }, [computeSubagentModelField]);
+
+  const handleApproveOne = useCallback(async (it) => {
+    if (batchBusyRef.current || busyIdsRef.current.has(it.id)) return;
+    markBusy([it.id], true);
+    clearErrors([it.id]);
+    try {
+      const res = await submitApproveRequest(it);
+      if (res.ok) {
+        onRemove(it.id);
+      } else if (!res.terminal) {
+        setRowError(it.id, res.error || res.body?.error || '批准失败，请重试');
+      }
+    } finally {
+      markBusy([it.id], false);
+    }
+  }, [markBusy, clearErrors, submitApproveRequest, onRemove, setRowError]);
+
+  const handleRejectOne = useCallback(async (it, reasonText) => {
+    if (batchBusyRef.current || busyIdsRef.current.has(it.id)) return;
+    markBusy([it.id], true);
+    clearErrors([it.id]);
+    try {
+      const cleanReason = (!isReadonlyTunnel && typeof reasonText === 'string' && reasonText.trim())
+        ? reasonText.trim()
+        : undefined;
+      const res = await respondPermissionDetailed(it.id, {
+        decision: 'deny',
+        nonce: it.nonce,
+        userConfirmed: true,
+        ...(cleanReason ? { reason: cleanReason } : {}),
+      });
+      if (res.ok) {
+        onRemove(it.id);
+      } else if (!res.terminal) {
+        setRowError(it.id, res.error || res.body?.error || '拒绝失败，请重试');
+      }
+    } finally {
+      markBusy([it.id], false);
+    }
+  }, [isReadonlyTunnel, markBusy, clearErrors, onRemove, setRowError]);
+
+  const handleApproveAll = useCallback(async () => {
+    if (batchBusyRef.current || busyIdsRef.current.size > 0) return;
+    const targets = items.filter((it) => !busyIdsRef.current.has(it.id));
+    if (!targets.length) return;
+    const targetIds = targets.map((it) => it.id);
+    setBatchLock(true);
+    markBusy(targetIds, true);
+    clearErrors(targetIds);
+    try {
+      const settled = await Promise.allSettled(targets.map((it) => submitApproveRequest(it)));
+      for (let i = 0; i < targets.length; i += 1) {
+        const it = targets[i];
+        const r = settled[i];
+        if (r.status === 'fulfilled' && r.value?.ok) {
+          onRemove(it.id);
+        } else if (r.status === 'fulfilled' && !r.value?.terminal) {
+          setRowError(it.id, r.value?.error || r.value?.body?.error || '批准失败，请重试');
+        } else if (r.status === 'rejected') {
+          setRowError(it.id, '网络异常，请重试');
+        }
+      }
+    } finally {
+      markBusy(targetIds, false);
+      setBatchLock(false);
+    }
+  }, [items, setBatchLock, markBusy, clearErrors, submitApproveRequest, onRemove, setRowError]);
+
+  const handleSessionBypass = useCallback(async () => {
+    if (isReadonlyTunnel || isStandardTunnel || batchBusyRef.current || busyIdsRef.current.size > 0) return;
+    const eligible = items.filter((it) => !busyIdsRef.current.has(it.id) && it.allowSessionBypass === true);
+    if (!eligible.length) return;
+    // 优先选择未改模型的条目作为最终提交免询问的 primaryItem，确保全部改模条目在发出 sessionBypassSubagent 前独立提交并校验成功。
+    const unmodified = eligible.find((it) => computeSubagentModelField(it) === undefined);
+    const primaryItem = unmodified || eligible[0];
+    const modifiedOthers = eligible.filter(
+      (it) => it.id !== primaryItem.id && computeSubagentModelField(it) !== undefined,
+    );
+    const lockIds = [primaryItem.id, ...modifiedOthers.map((it) => it.id)];
+    setBatchLock(true);
+    markBusy(lockIds, true);
+    clearErrors(lockIds);
+    try {
+      if (modifiedOthers.length > 0) {
+        const preResults = await Promise.allSettled(modifiedOthers.map((it) => submitApproveRequest(it)));
+        let anyPreFailed = false;
+        for (let i = 0; i < modifiedOthers.length; i += 1) {
+          const it = modifiedOthers[i];
+          const r = preResults[i];
+          if (r.status === 'fulfilled' && r.value?.ok) {
+            onRemove(it.id);
+          } else {
+            anyPreFailed = true;
+            if (r.status === 'fulfilled' && !r.value?.terminal) {
+              setRowError(it.id, r.value?.error || r.value?.body?.error || '改模批准失败，已中止免询问');
+            } else if (r.status === 'rejected') {
+              setRowError(it.id, '改模批准失败，已中止免询问');
+            }
+          }
+        }
+        if (anyPreFailed) return;
+      }
+      const primaryRes = await submitApproveRequest(primaryItem, { sessionBypassSubagent: true });
+      if (primaryRes.ok) {
+        onRemove(primaryItem.id);
+      } else if (!primaryRes.terminal) {
+        setRowError(primaryItem.id, primaryRes.error || primaryRes.body?.error || '操作失败，请重试');
+      }
+    } finally {
+      markBusy(lockIds, false);
+      setBatchLock(false);
+    }
+  }, [
+    isReadonlyTunnel,
+    isStandardTunnel,
+    items,
+    computeSubagentModelField,
+    setBatchLock,
+    markBusy,
+    clearErrors,
+    submitApproveRequest,
+    onRemove,
+    setRowError,
+  ]);
+
+  // 键盘快捷键：仅单卡态允许非输入焦点 Enter 批准 / Esc 直接拒绝；多并行态禁用裸 Enter 防止误批全部子代理。
+  useEffect(() => {
+    if (!hydrate || position !== 0 || items.length !== 1) return undefined;
+    const single = items[0];
+    const onKey = (e) => {
+      if (!paneHasKeyboard(tabIndex)) return;
+      if (batchBusyRef.current || busyIdsRef.current.has(single.id) || rejectOpenIdsRef.current.has(single.id)) return;
+      const t = e.target;
+      if (isEditableTarget(t)) return;
+      if (e.key === 'Enter') {
+        if (isActivatableTarget(t)) return;
+        e.preventDefault();
+        handleApproveOne(single);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        handleRejectOne(single, undefined);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [hydrate, position, tabIndex, items, batchBusy, busyIds, handleApproveOne, handleRejectOne]);
+
+  const canShowSessionBypass = useMemo(
+    () => !isReadonlyTunnel && !isStandardTunnel && items.some((it) => it.allowSessionBypass === true),
+    [isReadonlyTunnel, isStandardTunnel, items],
+  );
+  const footerBusy = batchBusy || busyIds.size > 0;
+  const showFooter = canShowSessionBypass || isParallel;
+
+  return (
+    <div
+      data-testid="subagent-spawn-card"
+      data-cgui="permission-card"
+      onKeyDown={exitControlOnEsc}
+      className="flex flex-col max-h-[min(42vh,calc(var(--app-h,100dvh)*0.42))] rounded-panel bg-canvas border border-canvas-deep shadow-popover overflow-hidden animate-fade-up relative min-w-0 max-w-full"
+    >
+      <div className="shrink-0 px-3 sm:px-4 py-2 flex items-center gap-2 border-b border-canvas-deep bg-violet-500/10 min-w-0">
+        <div className="w-6 h-6 rounded-md cg-tone-violet flex items-center justify-center shrink-0">
+          <Bot size={13} />
+        </div>
+        <div className="text-[0.8125rem] font-medium text-ink flex-1 min-w-0 truncate">
+          {isParallel ? `等待批准派出 ${items.length} 个子代理` : '批准派出子代理'}
+        </div>
+        {items[0]?.cwd && (
+          <div className="hidden sm:block text-[0.75rem] text-ink-faint font-mono truncate max-w-[38%]" title={items[0].cwd}>
+            {items[0].cwd}
+          </div>
+        )}
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
+        {items.map((item, idx) => (
+          <SubagentSpawnRow
+            key={item.id}
+            item={item}
+            index={idx}
+            isParallel={isParallel}
+            selectedModel={Object.prototype.hasOwnProperty.call(selectedModelsById, item.id)
+              ? selectedModelsById[item.id]
+              : (item.subagentMeta?.requestedModel || '')}
+            onModelChange={handleModelChange}
+            onApprove={handleApproveOne}
+            onReject={handleRejectOne}
+            onRejectOpenChange={handleRejectOpenChange}
+            busy={batchBusy || busyIds.has(item.id)}
+            errorMsg={errorsById[item.id] || ''}
+            isReadonlyTunnel={isReadonlyTunnel}
+          />
+        ))}
+      </div>
+
+      {showFooter && (
+        <div className="shrink-0 px-3 sm:px-4 py-2 flex items-center flex-wrap gap-2 bg-canvas-warm/70 border-t border-canvas-deep min-w-0">
+          {canShowSessionBypass && (
+            <button
+              type="button"
+              data-testid="subagent-session-bypass"
+              disabled={footerBusy}
+              onClick={handleSessionBypass}
+              className="px-2.5 py-1 rounded-md text-[0.75rem] font-medium text-ink-muted hover:text-ink hover:bg-canvas-deep disabled:opacity-50"
+            >
+              本会话不再询问
+            </button>
+          )}
+          {isParallel && (
+            <button
+              type="button"
+              data-testid="subagent-approve-all"
+              disabled={footerBusy}
+              onClick={handleApproveAll}
+              className="ml-auto px-3 py-1 rounded-md text-[0.75rem] font-medium text-white bg-accent hover:bg-accent/90 disabled:opacity-50 inline-flex items-center gap-1"
+            >
+              {batchBusy && <Loader2 size={11} className="animate-spin" />}
+              全部批准（{items.length} 个子代理）
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function PendingPill({ req, position }) {
   // kind 卡没有 toolName(它们不是工具授权),按类型给个标签,否则排队里是一枚空徽章。
   const label = req.kind === 'elicitation'
@@ -1135,19 +1726,23 @@ function PendingPill({ req, position }) {
       ? '拒答处理'
       : req.kind === 'auto_denial'
         ? '自动拦截'
-        : req.toolName;
+        : req.kind === 'subagent_spawn'
+          ? '子代理'
+          : req.toolName;
   return (
     <div className="rounded-lg bg-canvas/60 border border-canvas-deep px-3 py-1.5 flex items-center gap-2 opacity-70">
       <span className="text-[0.75rem] font-mono text-ink-faint shrink-0">{position + 1}</span>
       <span className="text-[0.8125rem] text-ink shrink-0">
-        <span className={`px-1.5 py-0.5 rounded font-mono text-[0.75rem] ${toolBadgeClass(req.toolName)}`}>{label}</span>
+        <span className={`px-1.5 py-0.5 rounded font-mono text-[0.75rem] ${req.kind === 'subagent_spawn' ? 'cg-tone-violet' : toolBadgeClass(req.toolName)}`}>{label}</span>
       </span>
       <span className="font-mono text-[0.75rem] text-ink-faint truncate flex-1">
-        {req.kind === 'auto_denial'
-          ? (inputSummary(req) || String(req.decisionReason || req.toolName || ''))
-          : req.kind
-            ? String(req.message || req.serverName || '')
-            : inputSummary(req)}
+        {req.kind === 'subagent_spawn'
+          ? `${req.subagentMeta?.subagentType || 'general-purpose'}${req.subagentMeta?.description ? ` · ${req.subagentMeta.description}` : ''}`
+          : req.kind === 'auto_denial'
+            ? (inputSummary(req) || String(req.decisionReason || req.toolName || ''))
+            : req.kind
+              ? String(req.message || req.serverName || '')
+              : inputSummary(req)}
       </span>
     </div>
   );
@@ -1421,9 +2016,13 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, onAut
     await Promise.all([req, ...others].map((r) => resolve(r, decision)));
   };
 
+  const isSubagentLead = mine[0].kind === 'subagent_spawn';
+  const subagentItems = isSubagentLead ? mine.filter((r) => r.kind === 'subagent_spawn') : [];
+  const restItems = isSubagentLead ? mine.filter((r) => r.kind !== 'subagent_spawn') : mine.slice(1);
+
   return (
-    <div className="px-6 pb-2 space-y-2 max-w-[var(--content-max)] mx-auto w-full">
-      {mine.length > 1 && (
+    <div className="px-3 sm:px-6 pb-2 space-y-2 max-w-[var(--content-max)] mx-auto w-full min-w-0">
+      {((!isSubagentLead && mine.length > 1) || (isSubagentLead && restItems.length > 0)) && (
         <div className="text-[0.75rem] text-ink-muted px-1">
           {mine.length} 个待处理请求 · 上面的先处理
         </div>
@@ -1432,7 +2031,16 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, onAut
           提问、连续两张越界卡),不给 key 的话 React 会把上一张卡的实例复用给下一个请求,
           上一张的本地 state —— 计划修改意见、问题选择、权限「记住」选项、目录永久授权勾选
           —— 连同 <details> 的展开态(非受控 DOM 态)会原样带进新卡并被提交。 */}
-      {mine[0].kind === 'elicitation' ? (
+      {isSubagentLead ? (
+        <SubagentSpawnCardGroup
+          key={selectedSid || 'draft'}
+          items={subagentItems}
+          onRemove={removePendingPermission}
+          position={0}
+          hydrate={hydrate}
+          tabIndex={tabIndex}
+        />
+      ) : mine[0].kind === 'elicitation' ? (
         <ElicitCard
           key={mine[0].id}
           req={mine[0]}
@@ -1513,8 +2121,8 @@ export function PermissionPrompt({ sessionId = null, onExecutePlan = null, onAut
           tabIndex={tabIndex}
         />
       )}
-      {mine.slice(1).map((req, i) => (
-        <PendingPill key={req.id} req={req} position={i + 1} />
+      {restItems.map((req, i) => (
+        <PendingPill key={req.id} req={req} position={(isSubagentLead ? subagentItems.length : 1) + i} />
       ))}
     </div>
   );

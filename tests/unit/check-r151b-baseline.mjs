@@ -42,7 +42,7 @@ const { default: express } = await import('express');
 const chat = await import('../../server/routes/chat.js');
 await pretrustInProcess([WORK, WORK2]); // r249a:夹具工作区预先信任(起命令行要求工作区已信任)
 const { chatCompatKey, cleanChildEnv, makePreToolUseHook, getActiveChatProcesses, closeAllPersistentProcesses } = chat;
-const { HOOK_REASON_CONFIRM_DELETE } = await import('../../server/utils/perm-shared.js');
+const { HOOK_REASON_CONFIRM_DELETE, HOOK_REASON_SUBAGENT_DONT_ASK, HOOK_REASON_SUBAGENT_SPAWN } = await import('../../server/utils/perm-shared.js');
 
 const sha = (s) => createHash('sha256').update(s).digest('hex').slice(0, 16);
 const norm = (v) => JSON.parse(JSON.stringify(v, (_k, x) => (typeof x === 'string' ? x.split(TMP).join('<TMP>') : x)));
@@ -253,10 +253,15 @@ try {
     for (const [where, hook] of hooksSeen) {
       for (const [i, input] of INPUTS.entries()) {
         const out = await hook(input, 'toolu_r151b', { signal: new AbortController().signal });
+        if (input?.tool_name === 'Agent') { // r344 规则域:「派子代理前先询问我」默认开启(true),未显式设 false 时按规则询问
+          assert.deepEqual(out, { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: HOOK_REASON_SUBAGENT_SPAWN } },
+            `${label} · ${where} · 输入 #${i}:r344 默认开启时 Agent 应返回 ask`);
+          continue;
+        }
         assert.deepEqual(out, CONTINUE, `${label} · ${where} · 输入 #${i}:总开关关时 PreToolUse 一律放行`);
       }
     }
-    // makePreToolUseHook 直调:官方会话六档全放行;第三方会话五个非 auto 档全放行;第三方 auto 档非 Bash 放行;接受编辑档的删除命令询问
+    // makePreToolUseHook 直调:官方会话六档全放行;第三方会话五个非 auto 档全放行;第三方 auto 档非 Bash 放行;接受编辑档的删除命令询问;r344 默认开启时 Agent 按档位裁决
     const MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'];
     for (const mode of MODES) {
       for (const thirdPartyProvider of [false, true]) {
@@ -264,6 +269,17 @@ try {
         const hook = makePreToolUseHook(slot);
         for (const [i, input] of INPUTS.entries()) {
           if (thirdPartyProvider && mode === 'auto' && input?.tool_name === 'Bash') continue; // r151a 的规则域
+          if (input?.tool_name === 'Agent') { // r344 的规则域(默认开启:dontAsk 拒绝,其余五档询问)
+            const out = await hook(input, 'toolu_r151b', { signal: new AbortController().signal });
+            assert.deepEqual(out, {
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                permissionDecision: mode === 'dontAsk' ? 'deny' : 'ask',
+                permissionDecisionReason: mode === 'dontAsk' ? HOOK_REASON_SUBAGENT_DONT_ASK : HOOK_REASON_SUBAGENT_SPAWN,
+              },
+            }, `${label} · makePreToolUseHook(${mode}, 第三方=${thirdPartyProvider}) · 输入 #${i}:r344 默认开启时 Agent 裁决`);
+            continue;
+          }
           if (mode === 'acceptEdits' && input?.tool_name === 'Bash' && /\brm\b/.test(input?.tool_input?.command || '')) { // r225 的规则域(接受编辑档删除命令询问,见 check-r225-native-hook)
             const out = await hook(input, 'toolu_r151b', { signal: new AbortController().signal });
             assert.deepEqual(out, { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: HOOK_REASON_CONFIRM_DELETE } },

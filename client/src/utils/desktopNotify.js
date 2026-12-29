@@ -131,6 +131,15 @@ export function permissionNotice(req) {
   if (req.kind === 'dialog') {
     return { key: `${sid}:dialog`, title: 'Claude 需要你的选择', body: `模型拒答,等待选择重试方式${suffix}` };
   }
+  if (req.kind === 'subagent_spawn') {
+    const subType = req.subagentMeta?.subagentType || 'general-purpose';
+    const desc = req.subagentMeta?.description ? `：${String(req.subagentMeta.description).slice(0, 60)}` : '';
+    return {
+      key: `${sid}:subagent_spawn`,
+      title: '子代理派出等待审批',
+      body: `申请派出 ${subType} 子代理${desc}${suffix}`,
+    };
+  }
   if (req.toolName === 'AskUserQuestion') {
     return { key: `${sid}:ask`, title: 'Claude 需要你的选择', body: `会话中有待回答的问题${suffix}` };
   }

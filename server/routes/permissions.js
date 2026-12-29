@@ -2,8 +2,8 @@ import { Router } from 'express';
 import { randomUUID } from 'node:crypto';
 import { broadcast } from '../broadcast.js';
 import { isLocalReq } from '../services/auth.js';
-import { checkPermissionRespondScopeBody, shouldClampPlanExitToDefault } from '../services/local-only-gate.js';
-import { isNarrowConfirmCommand } from '../utils/perm-shared.js';
+import { checkPermissionRespondScopeBody, checkSubagentReadonlyReasonScope, shouldClampPlanExitToDefault } from '../services/local-only-gate.js';
+import { isNarrowConfirmCommand, normalizeSubagentModelChoice, sanitizeSubagentDisplayText } from '../utils/perm-shared.js';
 import { getAutoDenialSessionGen, normalizeSessionKey } from '../services/auto-denial.js';
 
 const router = Router();
@@ -159,12 +159,17 @@ export function requestPermission({
   toolName, toolInput, sessionId, cwd, blockedPath, insideWorkspace, decisionReason, toolUseID, procId,
   mustPrompt, forcedConfirm, noAlways, noAlwaysReason, noSession, decisionReasonType, authDirs, authDirRefused, alwaysRules,
   suppressAlwaysAllowRule, autoModeUnchecked, defaultToNo, nonBlocking, decisionReasonCode, requireUserConfirmed,
+  kind, allowSessionBypass, subagentMeta, signal,
 }) {
+  if (signal?.aborted) {
+    return Promise.resolve({ decision: 'deny', reason: '请求已被发起方取消' });
+  }
   return new Promise((resolve) => {
     const id = randomUUID();
     const effectiveNoAlways = noAlways === true || forcedConfirm === true || suppressAlwaysAllowRule === true || autoModeUnchecked === true;
     const request = {
       id,
+      ...(typeof kind === 'string' && kind ? { kind } : {}),
       toolName: toolName || 'unknown',
       toolInput: toolInput || {},
       sessionId: sessionId || null,
@@ -194,15 +199,40 @@ export function requestPermission({
       ...(nonBlocking === true ? { nonBlocking: true } : {}),
       ...(typeof decisionReasonCode === 'string' && decisionReasonCode ? { decisionReasonCode } : {}),
       ...(requireUserConfirmed === true ? { requireUserConfirmed: true } : {}),
+      ...(typeof allowSessionBypass === 'boolean' ? { allowSessionBypass } : {}),
+      ...(subagentMeta && typeof subagentMeta === 'object' ? { subagentMeta } : {}),
       // r225 安全修复三:工作区外路径卡上「授权此目录」实际要授权的目录(服务端算好,前端只显示);authDirRefused=根目录或家目录,不允许整体授权。
       ...(Array.isArray(authDirs) && authDirs.length ? { authDirs: [...authDirs] } : {}),
       ...(authDirRefused === true ? { authDirRefused: true } : {}),
       // r225 第 20c 条:「始终允许」将写入的规则(服务端算好的显示写法;「记住」下拉选中「始终允许」时卡片显示)。
       ...(Array.isArray(alwaysRules) && alwaysRules.length && !effectiveNoAlways ? { alwaysRules: alwaysRules.filter((r) => typeof r === 'string' && r) } : {}),
     };
+    let cleanupSignal = null;
+    const onAbort = () => {
+      const slot = pending.get(id);
+      if (!slot) return;
+      pending.delete(id);
+      if (settle(slot, { decision: 'timeout', reason: '请求已被发起方取消' })) {
+        broadcast({ type: 'permission:resolved', id, decision: 'timeout' });
+      }
+    };
+    const wrappedResolve = (payload) => {
+      if (cleanupSignal) {
+        cleanupSignal();
+        cleanupSignal = null;
+      }
+      resolve(payload);
+    };
+    if (signal && typeof signal.addEventListener === 'function') {
+      try {
+        signal.addEventListener('abort', onAbort, { once: true });
+        cleanupSignal = () => { try { signal.removeEventListener('abort', onAbort); } catch {} };
+      } catch {}
+    }
     const nonce = mintNonce();
-    pending.set(id, { request, nonce, resolve });
+    pending.set(id, { request, nonce, resolve: wrappedResolve });
     broadcast({ type: 'permission:request', request: { ...request, nonce } });
+    if (signal?.aborted) onAbort();
   });
 }
 
@@ -293,8 +323,8 @@ setInterval(() => {
       continue;
     }
     // 其余 kind 卡(elicitation/dialog)同属「等人回来做决定」:撤单权在上游(MCP 服务器 /
-    // CLI park deadline),经 signal 到达,本地不再叠一层 15 分钟。
-    if (slot.request.kind || NO_TTL_TOOLS.has(slot.request.toolName)) continue;
+    // CLI park deadline),经 signal 到达,本地不再叠一层 15 分钟。subagent_spawn 显式纳入 15 分钟 TTL。
+    if ((slot.request.kind && slot.request.kind !== 'subagent_spawn') || NO_TTL_TOOLS.has(slot.request.toolName)) continue;
     if (now - slot.request.createdAt > PENDING_TTL_MS) {
       pending.delete(id);
       settle(slot, { decision: 'deny', reason: '权限请求超时（15 分钟未响应）' });
@@ -390,17 +420,93 @@ router.post('/permissions/respond/:id', async (req, res) => {
   if (typeof presented !== 'string' || presented !== slot.nonce) {
     return res.status(403).json({ error: 'nonce 无效或请求已过期' });
   }
+  const isSubagentSpawn = slot.request?.kind === 'subagent_spawn';
+  // r344: 子代理审批卡在 nonce 校验通过后拦截公网 readonly-approve 非空/非字符串 reason，零影响其他类型卡片。
+  if (isSubagentSpawn && !checkSubagentReadonlyReasonScope(req, res)) return;
   const decision = req.body?.decision === 'allow' ? 'allow' : 'deny';
   const isAutoDenial = slot.request?.kind === 'auto_denial';
   const sidKey = isAutoDenial ? normalizeSessionKey(slot.request?.sessionId) : null;
   // ② 处理中互斥锁（409）：阻止同卡并发重入及同会话多张事后拦截卡并发放行。
   if (slot.resolving === true || (isAutoDenial && decision === 'allow' && sidKey && resolvingAutoDenialSessions.has(sidKey))) {
-    return res.status(409).json({ ok: false, code: 'DENIAL_RESOLVING', error: '该会话已有拦截操作正在处理中，请稍候' });
+    return res.status(409).json({ ok: false, code: 'DENIAL_RESOLVING', error: isSubagentSpawn ? '该审批操作正在处理中，请稍候' : '该会话已有拦截操作正在处理中，请稍候' });
   }
-  // ③ 人工点击确认（409）：强制确认卡、未检查回退卡、连拦卡及事后拦截卡必须带 userConfirmed: true。
-  if ((slot.request?.forcedConfirm === true || slot.request?.requireUserConfirmed === true || isAutoDenial) && req.body?.userConfirmed !== true) {
+  // ③ 人工点击确认（409）：强制确认卡、未检查回退卡、连拦卡、子代理审批卡及事后拦截卡必须带 userConfirmed: true。
+  if ((slot.request?.forcedConfirm === true || slot.request?.requireUserConfirmed === true || isAutoDenial || isSubagentSpawn) && req.body?.userConfirmed !== true) {
     console.warn(`[r225] 强制确认卡收到不带 userConfirmed 的应答,已拒收(${slot.request.toolName})`);
     return res.status(409).json({ ok: false, code: 'USER_CONFIRM_REQUIRED', error: '这条请求需要在界面上点卡片确认' });
+  }
+
+  if (isSubagentSpawn) {
+    const rawDecision = req.body?.decision;
+    if (rawDecision !== 'allow' && rawDecision !== 'deny') {
+      return res.status(400).json({ ok: false, code: 'INVALID_DECISION', error: 'decision 必须是 allow 或 deny' });
+    }
+    if (rawDecision === 'allow') {
+      const modelChoice = normalizeSubagentModelChoice(req.body?.subagentModel);
+      if (!modelChoice.ok) {
+        return res.status(400).json({
+          ok: false,
+          code: 'INVALID_SUBAGENT_MODEL',
+          error: '无效的子代理模型选项，仅支持跟随默认或 sonnet / opus / haiku / fable',
+        });
+      }
+      const wantBypass = req.body?.sessionBypassSubagent === true;
+      if (wantBypass && slot.request.allowSessionBypass !== true) {
+        return res.status(409).json({
+          ok: false,
+          code: 'SESSION_BYPASS_NOT_ALLOWED',
+          error: '当前请求受权限规则约束，不支持本会话免询问',
+        });
+      }
+      pending.delete(id);
+      if (settle(slot, {
+        decision: 'allow',
+        subagentModelChoice: modelChoice,
+        sessionBypassSubagent: wantBypass,
+        byUser: true,
+      })) {
+        broadcast({ type: 'permission:resolved', id, decision: 'allow' });
+      }
+      if (wantBypass) {
+        const rawSid = typeof slot.request.sessionId === 'string' ? slot.request.sessionId.trim() : '';
+        const bypassSidKey = rawSid ? normalizeSessionKey(rawSid) : null;
+        const bypassProcId = (!bypassSidKey && typeof slot.request.procId === 'string' && slot.request.procId.trim())
+          ? slot.request.procId.trim()
+          : null;
+        if (bypassSidKey || bypassProcId) {
+          for (const [otherId, otherSlot] of [...pending.entries()]) {
+            if (otherId === id || otherSlot.resolving || otherSlot.settled) continue;
+            if (otherSlot.request?.kind !== 'subagent_spawn' || otherSlot.request?.allowSessionBypass !== true) continue;
+            const matched = bypassSidKey
+              ? (typeof otherSlot.request.sessionId === 'string'
+                && otherSlot.request.sessionId.trim().length > 0
+                && normalizeSessionKey(otherSlot.request.sessionId.trim()) === bypassSidKey)
+              : (typeof otherSlot.request.procId === 'string' && otherSlot.request.procId.trim() === bypassProcId);
+            if (!matched) continue;
+            pending.delete(otherId);
+            if (settle(otherSlot, {
+              decision: 'allow',
+              subagentModelChoice: { ok: true, mode: 'keep' },
+              sessionBypassSubagent: false,
+              byUser: true,
+            })) {
+              broadcast({ type: 'permission:resolved', id: otherId, decision: 'allow' });
+            }
+          }
+        }
+      }
+      return res.json({ ok: true });
+    }
+    let cleanReason;
+    if (typeof req.body?.reason === 'string') {
+      const trimmed = sanitizeSubagentDisplayText(req.body.reason, { preserveNewlines: true, maxChars: 2000 }).text.trim();
+      if (trimmed) cleanReason = trimmed;
+    }
+    pending.delete(id);
+    if (settle(slot, { decision: 'deny', ...(cleanReason ? { reason: cleanReason } : {}), byUser: true })) {
+      broadcast({ type: 'permission:resolved', id, decision: 'deny' });
+    }
+    return res.json({ ok: true });
   }
 
   if (isAutoDenial) {
@@ -515,9 +621,8 @@ export function resolvePendingForSession(sessionId, decide, { allowedProcIds = n
     const match = sidKey ? normalizeSessionKey(slotSid) === sidKey : slotSid === sessionId;
     if (!match) continue;
     if (procFilter && slot.request.procId && !procFilter.has(slot.request.procId)) continue;
-    // 切档只重裁工具授权。kind 卡(MCP 表单 / CLI 对话框)不是权限请求,decide(autoDecide)
-    // 对它无意义:toolName 为空会落进「其余 → 按档位裁决」,把用户正在填的表单静默判掉。
-    if (slot.request.kind) continue;
+    // 切档只重裁工具授权与子代理审批卡。其余 kind 卡(MCP 表单 / CLI 对话框 / auto_denial)不经 decide。
+    if (slot.request.kind && slot.request.kind !== 'subagent_spawn') continue;
     let verdict = null;
     try { verdict = decide(slot.request); } catch { verdict = null; }
     if (!verdict || !verdict.decision) continue;

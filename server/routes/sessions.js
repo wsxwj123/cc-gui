@@ -4,7 +4,7 @@ import { join, dirname, isAbsolute, resolve } from 'path';
 import { isLocalReq } from '../services/auth.js';
 import { homedir } from 'os';
 import { randomUUID } from 'crypto';
-import { closePersistentForSession, sessionCliPids } from './chat.js';
+import { clearSubagentSessionBypass, closePersistentForSession, sessionCliPids } from './chat.js';
 import { processAlive } from '../services/cli-session-registry.js';
 import { removeNativeBackupDir } from '../services/file-history-restore.js';
 import { abortSideRewindsForSession } from '../services/native-file-rewind.js';
@@ -743,6 +743,7 @@ router.delete('/sessions/:sessionId', async (req, res) => {
       }
       // Best-effort prefs GC(1M 标记/双份标题/置顶),失败不阻断删除响应。
       try { await removeSessionFromPrefs(sid); } catch {}
+      try { clearSubagentSessionBypass(sid); } catch {}
       // r151b:以它为目标、还没结束的跨会话消息连同正文一并删除并广播(否则 Dock 角标留下没处可清的数字)。
       // best-effort:清理失败只记日志,不阻断删除(消息留在收件箱,不丢别的数据)。
       try { await dropXsMessagesForSession(sid); } catch (e) {

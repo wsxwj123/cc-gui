@@ -108,7 +108,10 @@ export async function respondPermission(id, body, { detailed = false } = {}) {
         if (detailed) {
           const data = await r.json().catch(() => ({}));
           if (r.ok) return { ok: true, status: r.status, body: data };
-          if (r.status === 403) {
+          if (r.status === 403 && data?.code === 'TUNNEL_SCOPE_RESTRICTED') {
+            return { ok: false, status: 403, body: data, terminal: false, error: data?.error || '当前公网访问模式禁止此操作' };
+          }
+          if (r.status === 403 && data?.code !== 'TUNNEL_SCOPE_RESTRICTED') {
             try { console.warn('[cgui-perm] respond 403(nonce 无效,终态):', id); } catch {}
             if (hadCard) useStore.getState().removePendingPermission(id);
             return { ok: false, status: 403, body: data, terminal: true, error: data?.error || '请求凭证已过期' };
@@ -123,8 +126,14 @@ export async function respondPermission(id, body, { detailed = false } = {}) {
         // 收敛,期间 CLI 挂起;有卡路径卡片转圈卡死。终态处理:console 留痕 + 撤卡
         // (组件侧无现成失败展示路径,不新造 UI;25s 对账会把服务端仍 pending 的卡
         // 补回来,用户可重试,不会静默丢请求),return false 不进重试通道。
-        // (此端点 403 只有 nonce 一种;CORS/Host 门 403 同为终态,一并收敛。)
+        // r344: 公网受限模式返回的 403 TUNNEL_SCOPE_RESTRICTED 服务端仍保留挂起卡,
+        // 不撤卡且直接 return false 终止重试。
         if (r.status === 403) {
+          const data = await r.json().catch(() => ({}));
+          if (data?.code === 'TUNNEL_SCOPE_RESTRICTED') {
+            try { console.warn('[cgui-perm] respond 403(公网受限禁止,卡保留且不重试):', id); } catch {}
+            return false;
+          }
           try { console.warn('[cgui-perm] respond 403(nonce 无效,终态不再重试):', id); } catch {}
           if (hadCard) useStore.getState().removePendingPermission(id);
           return false;
@@ -414,6 +423,10 @@ export function useWebSocket() {
             // r312:「禁用模型响应压缩」开关多窗口实时同步。
             case 'disable-response-compression':
               if (typeof data.enabled === 'boolean') window.dispatchEvent(new CustomEvent('cgui:disable-response-compression', { detail: { enabled: data.enabled } }));
+              break;
+            // r344:「派子代理前先询问我」开关多窗口实时同步。
+            case 'subagent-spawn-approval':
+              if (typeof data.enabled === 'boolean') window.dispatchEvent(new CustomEvent('cgui:subagent-spawn-approval', { detail: { enabled: data.enabled } }));
               break;
             // r298:「允许联网获取同步歌词（lrclib.net）」开关经模块私有通道跨窗口实时同步（防皮肤伪造全局事件）。
             case 'media-lyrics':
