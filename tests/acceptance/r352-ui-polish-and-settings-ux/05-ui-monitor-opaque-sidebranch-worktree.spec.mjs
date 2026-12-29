@@ -381,14 +381,14 @@ test('T19 [B35 / B36] 独立分支收尾弹层直达与白话异常态、设置 
 
   const wtGone = await srv.api('POST', '/api/worktree', { cwd: gitWs.cwd, name: 't19-gone-branch' });
   expect(wtGone.status).toBe(200);
-  const wtGoneProj = srv.registerExistingDir(wtGone.json.path);
+  const wtGoneDir = wtGone.json.path;
+  const wtGoneProj = srv.registerExistingDir(wtGoneDir);
   const wtGoneSess = srv.seedSession(wtGoneProj, {
     title: 'T19已移除目录会话',
     gitBranch: wtGone.json.branch || 'gui/t19-gone-branch',
     turns: [{ q: '目录将被移除', a: 'T19_WT_GONE_READY' }],
   });
-  // 手动移除物理目录模拟目录已移除白话态
-  fs.rmSync(wtGone.json.path, { recursive: true, force: true });
+  // 注意：先保留 wtGoneDir 物理目录以便侧栏正常展示工作区并打开会话，打开后再移除物理目录验证「目录已移除」白话态
 
   await bootApp(page, srv.base, { cleanStorage: true });
 
@@ -443,18 +443,20 @@ test('T19 [B35 / B36] 独立分支收尾弹层直达与白话异常态、设置 
   await reviewBtn.click();
   await expect(page.locator('[data-testid="right-panel-shell"], [data-cgui="right-panel"]').first(), '点击「查看改动」须直接展开右侧改动审查画布').toBeVisible({ timeout: 10_000 });
 
-  // 3) 校验目录已移除会话的收尾弹层白话状态文案（不出现生涩英文 detached/missing）
-  await openSessionByTitle(page, wtGoneSess.title, { workspaceName: path.basename(wtGone.json.path), waitText: 'T19_WT_GONE_READY' });
-  const goneCapsule = page.locator('[data-cgui="topbar"] button[aria-haspopup="dialog"]').first();
-  if (await goneCapsule.isVisible().catch(() => false)) {
-    await goneCapsule.click();
-    const goneDlg = page.getByRole('dialog').first();
-    await expect(goneDlg).toBeVisible({ timeout: 8_000 });
-    await expect(goneDlg, '目录被移除时弹层须显示白话中文「目录已移除」').toContainText(/目录已移除/);
-    await page.keyboard.press('Escape');
-  }
+  // 3) 校验目录已移除会话的收尾弹层白话状态文案：先正常打开会话，再移除物理目录，随后点顶栏独立分支胶囊验证「目录已移除」且不含英文 prunable
+  await openSessionByTitle(page, wtGoneSess.title, { workspaceName: path.basename(wtGoneDir), waitText: 'T19_WT_GONE_READY' });
+  const goneCapsule = page.locator('[data-cgui="topbar"] button[aria-haspopup="dialog"]').filter({ hasText: /t19-gone-branch/ }).first();
+  await expect(goneCapsule, '独立分支会话 t19-gone-branch 顶栏须展示分支胶囊').toBeVisible({ timeout: 10_000 });
+  fs.rmSync(wtGoneDir, { recursive: true, force: true });
+  await goneCapsule.click();
+  const goneDlg = page.getByRole('dialog').first();
+  await expect(goneDlg, '点击胶囊须打开收尾弹层').toBeVisible({ timeout: 8_000 });
+  await expect(goneDlg, '目录被移除时弹层须显示白话中文「目录已移除」').toContainText(/目录已移除/, { timeout: 8_000 });
+  await expect(goneDlg, '异常状态文案严禁出现生涩英文 prunable').not.toContainText(/\bprunable\b/i);
+  await page.keyboard.press('Escape');
 
   // 清理测试 worktree
   try { runGit(gitWs.cwd, ['worktree', 'remove', '--force', wtActive.json.path]); } catch { /* 忽略 */ }
+  try { fs.rmSync(wtGoneDir, { recursive: true, force: true }); } catch { /* 忽略 */ }
   try { runGit(gitWs.cwd, ['worktree', 'prune']); } catch { /* 忽略 */ }
 });

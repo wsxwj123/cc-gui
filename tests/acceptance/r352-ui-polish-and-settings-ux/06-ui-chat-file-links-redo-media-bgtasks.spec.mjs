@@ -201,9 +201,27 @@ test('T21 [B46 / B47 / B48] 回复「重做」自动跳过打断标记定位真�
     await route.continue();
   });
 
-  const redoBtn = page.locator('button[aria-label*="重做"], button[title*="重做"]').first()
-    .or(page.getByRole('button', { name: /重做|重新生成/ }).first());
-  await expect(redoBtn, 'AI 回复操作栏须存在「重做」按钮').toBeVisible({ timeout: 10_000 });
+  // 精准定位主对话区 AI 回复气泡内的「重做」按钮（绝不误命中右侧文件编辑器工具条的「重做」）
+  const findAssistantRedoBtn = async (replyMarker) => {
+    const assistantBubble = page.locator('[data-cgui="message-assistant"]')
+      .filter({ hasText: replyMarker })
+      .last();
+    let scope = assistantBubble;
+    if ((await assistantBubble.count()) === 0) {
+      scope = page.locator('main [data-message-id], main article, main')
+        .filter({ hasText: replyMarker })
+        .last();
+    }
+    await expect(scope, `主对话区须定位到包含「${replyMarker}」的 AI 回复气泡`).toBeVisible({ timeout: 10_000 });
+    await scope.hover().catch(() => {});
+    const btn = scope.locator('button[title*="重新生成"], button[aria-label*="重新生成"], button[title*="重做"], button[aria-label*="重做"]')
+      .or(scope.locator('button').filter({ hasText: /^\s*(重做|重新生成)\s*$/ }))
+      .first();
+    await expect(btn, 'AI 回复气泡操作栏须存在「重做」按钮').toBeVisible({ timeout: 10_000 });
+    return btn;
+  };
+
+  const redoBtn = await findAssistantRedoBtn('R352_INTERRUPTED_REPLY_BODY');
   await redoBtn.click();
   // 若有二次确认框则确认
   const redoConfirm = page.locator('[data-cgui-confirm="1"], [role="alertdialog"], [role="dialog"]').filter({ hasText: /重做|重新生成|回退/ }).first();
@@ -229,8 +247,7 @@ test('T21 [B46 / B47 / B48] 回复「重做」自动跳过打断标记定位真�
     }));
     await page.reload({ waitUntil: 'domcontentloaded' });
     await openSessionByTitle(page, s.title, { workspaceName: ws.name, waitText: `回复_${label}` });
-    const btn = page.locator('button[aria-label*="重做"], button[title*="重做"]').first()
-      .or(page.getByRole('button', { name: /重做|重新生成/ }).first());
+    const btn = await findAssistantRedoBtn(`回复_${label}`);
     await btn.click();
     const dlg = page.locator('[data-cgui-confirm="1"], [role="alertdialog"], [role="dialog"]').filter({ hasText: /重做|重新生成|回退/ }).first();
     if (await dlg.isVisible({ timeout: 1500 }).catch(() => false)) {
@@ -576,12 +593,19 @@ test('T24 [B54 / B55 / B56] 后台任务自然完成/失败自动收口冻结计
   if ((await bgGroup.getAttribute('aria-expanded')) !== 'true') await bgGroup.click();
 
   // 1) 自然完成任务收口为「已完成」且无「终止」按钮，失败任务收口为「已失败」且无「终止」按钮，耗时冻结不再跳秒
-  // 精准定位包含任务标题、状态与操作区的完整单行容器（排除列表外层容器与仅含标题的最内层 div）
-  const bgTaskRow = (title, otherRe) => drawer.locator('li, div')
-    .filter({ hasText: title })
-    .filter({ hasNotText: otherRe })
-    .filter({ hasText: /已完成|已失败|已停|已结束|后台|运行|空闲|终止|日志/ })
-    .last();
+  // 优先按 [data-testid="monitor-bgtask-row"] 定位完整任务行；回退时匹配排除其他任务的整行容器（避免落入仅含左侧文本的子 div）
+  await expect(drawer.getByText('R352构建任务(将自然完成)').first(), '后台任务区须渲染任务条目').toBeVisible({ timeout: 10_000 });
+  const hasBgTaskTestId = (await drawer.locator('[data-testid="monitor-bgtask-row"]').count()) > 0;
+  const bgTaskRow = (title, otherRe) => {
+    if (hasBgTaskTestId) {
+      return drawer.locator('[data-testid="monitor-bgtask-row"]').filter({ hasText: title }).first();
+    }
+    return drawer.locator('li, div')
+      .filter({ hasText: title })
+      .filter({ hasNotText: otherRe })
+      .filter({ hasText: /已完成|已失败|已停|已结束|后台|运行|空闲|终止|日志/ })
+      .first();
+  };
 
   const doneRow = bgTaskRow('R352构建任务(将自然完成)', /R352单测任务|R352已退出幽灵任务/);
   const failRow = bgTaskRow('R352单测任务(将失败退出)', /R352构建任务|R352已退出幽灵任务/);

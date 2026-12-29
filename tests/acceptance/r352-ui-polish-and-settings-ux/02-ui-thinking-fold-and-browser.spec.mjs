@@ -137,9 +137,12 @@ test('T04 [B01 / B02] 混合思考与工具合并为唯一一行折叠头、左 
   });
   expect(timelineStyle.foundLeftLine, '展开态时间线须具备无外框左侧 1px 细竖线').toBe(true);
 
-  // 点击工具步骤行才展开单层命令输出
-  const bashRow = page.locator('button, [role="button"]').filter({ hasText: /echo step_cmd_01|Bash|运行/ }).first();
-  await expect(bashRow, '时间线内须可见 Bash 单行工具步骤').toBeVisible({ timeout: 6_000 });
+  // 点击工具步骤行才展开单层命令输出（精准匹配单条命令步骤，排除外层混合折叠头）
+  const bashRow = page.locator('button, [role="button"]')
+    .filter({ hasText: /echo step_cmd_01/ })
+    .filter({ hasNotText: head1.text })
+    .first();
+  await expect(bashRow, '时间线内须可见包含 echo step_cmd_01 的 Bash 单行工具步骤').toBeVisible({ timeout: 6_000 });
   await bashRow.click();
   await expect(page.getByText('r352_timeline_output_ok').first(), '点击单条工具后须展开命令输出明细').toBeVisible({ timeout: 6_000 });
 
@@ -169,8 +172,14 @@ test('T04 [B01 / B02] 混合思考与工具合并为唯一一行折叠头、左 
 
     expect(await waitFor(() => srv.hasCtl(startedFlag), 15_000), '假 CLI 须进入流式等待点').toBeTruthy();
 
-    // 在流式期间点击展开最新一条折叠头
-    const liveFoldBtn = page.locator('button').filter({ hasText: /思考|读取|summary\.md|步骤|过程/ }).last();
+    // 在流式期间点击展开第 3 轮最新过程折叠头（限定在对话流助手区，排除前两轮历史与底部输入区思考按钮）
+    const liveFoldBtn = page.locator('[data-cgui="message-assistant"]')
+      .filter({ hasNotText: 'R352_T04_MIXED_FINAL_ANSWER' })
+      .filter({ hasNotText: 'R352_T04_PURE_THINKING_ANSWER' })
+      .locator('button')
+      .filter({ hasText: /思考|读取|summary\.md|步骤|过程/ })
+      .first()
+      .or(page.locator('button').filter({ hasText: /读取|summary\.md/ }).last());
     await expect(liveFoldBtn, '流式运行期间须呈现过程折叠头').toBeVisible({ timeout: 8_000 });
     await liveFoldBtn.click();
     await expect(page.getByText('R352_LIVE_STREAM_THINKING').first(), '流式期间点击须展开思考正文').toBeVisible({ timeout: 6_000 });
@@ -330,6 +339,8 @@ test('T06 [B04 / B05] 内置浏览器首次打开、启动中/失败崩溃、新
   await page.unroute(launchRoute);
 
   // 4) 模拟受管浏览器处于运行中 + 空白标签页（about:blank）与外置独立窗口态 -> 均展示清晰引导/状态卡而非空白
+  // 仅限本模拟运行段：真实受管浏览器未启动，常驻画布请求 POST /api/managed-browser/canvas-token 会收到预期 409 Conflict
+  allowExpectedConsoleError(page, /\b409\b|Conflict|canvas-token/i);
   let simState = {
     ok: true,
     chrome: { found: true, path: '/fake/chrome', version: '132.0' },
@@ -345,6 +356,11 @@ test('T06 [B04 / B05] 内置浏览器首次打开、启动中/失败崩溃、新
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({ ok: true, tabs: simState.tabs }),
+  }));
+  await page.route((u) => urlMatchesPath(u.toString(), '/api/managed-browser/canvas-token'), (route) => route.fulfill({
+    status: 409,
+    contentType: 'application/json',
+    body: JSON.stringify({ ok: false, code: 'BROWSER_NOT_RUNNING', error: 'simulated embedded browser without live canvas' }),
   }));
 
   await page.reload({ waitUntil: 'domcontentloaded' });

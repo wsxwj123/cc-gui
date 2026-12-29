@@ -281,6 +281,7 @@ test('T13 [B19 / B20 / B21] Provider 双栏锁高独立滚动、左置顶添加�
   await expect(panel.getByText(/当前使用中|当前生效/).first(), '切换后右侧顶部须更新为「当前使用中」状态').toBeVisible({ timeout: 8_000 });
 
   // 5) 点击左侧置顶「+ 添加 Provider」-> 右侧立即切换新建表单且隐藏「设为当前使用」
+  const switchedBeforeAdd = switchedCount;
   await addBtn.click();
   await expect(panel.getByRole('button', { name: /设为当前使用/ }), '新建空表单态顶栏须隐藏「设为当前使用」按钮').toHaveCount(0);
   const nameInput = panel.locator('input[placeholder*="名称"], input[name="name"]').first();
@@ -290,14 +291,40 @@ test('T13 [B19 / B20 / B21] Provider 双栏锁高独立滚动、左置顶添加�
   if (await urlInput.isVisible().catch(() => false)) await urlInput.fill('http://127.0.0.1:6739/v1');
   const keyInput = panel.locator('input[type="password"], input[placeholder*="Key"], input[placeholder*="sk-"]').first();
   if (await keyInput.isVisible().catch(() => false)) await keyInput.fill('sk-r352-gamma-9999');
+  // OpenAI 兼容协议新建时必填模型 ID
+  const modelInput = panel.locator(
+    'input[placeholder*="模型"], input[placeholder*="model" i], input[placeholder*="gpt-" i], input[placeholder*="deepseek" i], input[placeholder*="qwen" i], input[name*="model" i], textarea[placeholder*="模型"], textarea[placeholder*="model" i], textarea[name*="model" i]',
+  ).first();
+  if (await modelInput.isVisible().catch(() => false)) {
+    await modelInput.fill('gamma-m1');
+  } else {
+    const modelByLabel = panel.locator('label, div')
+      .filter({ hasText: /模型|Model/i })
+      .locator('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="password"]):not([data-testid="settings-search"]), textarea')
+      .last();
+    await expect(modelByLabel, 'OpenAI 兼容新建表单须提供必填「模型」输入框').toBeVisible({ timeout: 6_000 });
+    await modelByLabel.fill('gamma-m1');
+  }
 
+  const createRespP = page.waitForResponse((r) => r.request().method() === 'POST' && urlMatchesPath(r.url(), '/api/custom-providers'));
   const submitBtn = panel.getByRole('button', { name: /保存|创建|添加$/ }).last();
   await submitBtn.click();
-  await expect(panel.getByText('R352-Prov-Gamma').first(), '提交新 Provider 后须立即出现在左侧列表并选中展示').toBeVisible({ timeout: 10_000 });
+  const createResp = await createRespP;
+  expect([200, 201], `新建 R352-Prov-Gamma 须返回成功状态码，实测 ${createResp.status()}`).toContain(createResp.status());
+  await expect(providerListItem(panel, 'R352-Prov-Gamma'), '提交新 Provider 后须立即出现在左侧列表').toBeVisible({ timeout: 10_000 });
+  await findInputWithValue(panel, 'R352-Prov-Gamma', { timeout: 8_000, message: '新建完成后右侧须选中展示 R352-Prov-Gamma' });
+  expect(switchedCount, '新建 Provider 严禁静默替换当前生效项').toBe(switchedBeforeAdd);
+  await expect(panel.getByRole('button', { name: /设为当前使用/ }).first(), '新建项展示在右侧时顶部须显示「设为当前使用」（未静默替换原生效项）').toBeVisible({ timeout: 6_000 });
   await closeSettingsModal(page);
 });
 
 test('T14 [B22 / §2.2] Provider 未保存表单全路径确认框、取消保留/放弃复位、未改不误弹、密钥留空保留、删项回落与公网只读', async ({ page }) => {
+  // 确保前置基线确定：Alpha 为当前全局生效项、Beta 为非当前生效项（独立于 T13 执行顺序）
+  if (provAId) {
+    const resetResp = await srv.api('POST', '/api/provider/switch', { id: provAId });
+    expect(resetResp.status, '前置切换 Alpha 为当前生效项须成功').toBe(200);
+  }
+
   await bootApp(page, srv.base, { cleanStorage: true });
   const panel = await openSettingsModal(page, 'Provider');
 
@@ -309,49 +336,113 @@ test('T14 [B22 / §2.2] Provider 未保存表单全路径确认框、取消保�
   const confirmDlg = page.locator('[data-cgui-confirm="1"], [role="alertdialog"], [role="dialog"]:not([data-testid="settings-modal-panel"]):not([data-testid="settings-modal-overlay"])')
     .filter({ hasText: /未保存|放弃/ }).first();
 
-  // 1) 未修改字段直接切换 Provider -> 严禁误弹确认框
+  // 1) 未修改字段直接切换 Provider -> 严禁误弹确认框（切换后停在非当前生效项 R352-Prov-Beta）
   await alphaRow.click();
   await betaRow.click();
   await expect(confirmDlg, '未修改任何字段时切换条目严禁误弹未保存确认框').toHaveCount(0);
 
-  // 2) 编辑 R352-Prov-Alpha 字段制造未保存脏态，验证全路径离开确认框（取消保留 / 放弃继续）
-  await alphaRow.click();
-  const nameField = await findInputWithValue(panel, 'R352-Prov-Alpha', { timeout: 8_000, message: '选中 Alpha 后表单须显示名称输入框' });
-  await expect(nameField, '选中 Alpha 后表单须显示名称输入框').toBeVisible({ timeout: 8_000 });
-  await nameField.fill('R352-Prov-Alpha-DIRTY');
+  // 2) 编辑非当前生效项 R352-Prov-Beta 字段制造未保存脏态，验证全路径离开确认框（取消保留 / 放弃复位）
+  const nameField = await findInputWithValue(panel, 'R352-Prov-Beta', { timeout: 8_000, message: '选中非当前生效项 Beta 后表单须显示名称输入框' });
+  await expect(nameField, '选中 Beta 后表单须显示名称输入框').toBeVisible({ timeout: 8_000 });
+  await nameField.fill('R352-Prov-Beta-DIRTY');
 
-  // 路径 A：点左侧另一 Provider -> 弹确认框 -> 点「取消」保留脏输入
-  await betaRow.click();
+  // 路径 A：点左侧另一 Provider（Alpha）-> 弹确认框 -> 点「取消」保留脏输入
+  await alphaRow.click();
   await expect(confirmDlg, '脏态点击左侧另一 Provider 须先弹出未保存确认框').toBeVisible({ timeout: 6_000 });
   await expect(confirmDlg.getByRole('button', { name: /放弃未保存修改并继续|放弃/ }).first()).toBeVisible();
   await confirmDlg.getByRole('button', { name: /^取消$/ }).first().click();
   await expect(confirmDlg).toBeHidden({ timeout: 5_000 });
-  await expect(nameField, '选「取消」后必须保留当前未保存输入').toHaveValue('R352-Prov-Alpha-DIRTY');
+  await expect(nameField, '选「取消」后必须保留当前未保存输入').toHaveValue('R352-Prov-Beta-DIRTY');
 
-  // 路径 B：点右侧顶部「设为当前使用」-> 弹确认框 -> 选「放弃未保存修改并继续」-> 表单复位为已保存名称再激活
+  // 路径 B：对非当前生效项 Beta 点击右侧顶部可点击的「设为当前使用」-> 必弹确认框 -> 选「放弃未保存修改并继续」-> 表单立即复位为 R352-Prov-Beta 且激活成功
   const activateBtn = panel.getByRole('button', { name: /设为当前使用/ }).first();
-  if (await activateBtn.isVisible().catch(() => false)) {
-    await activateBtn.click();
-    await expect(confirmDlg, '脏态点击「设为当前使用」须先弹出未保存确认框').toBeVisible({ timeout: 6_000 });
-    await confirmDlg.getByRole('button', { name: /放弃未保存修改并继续|放弃/ }).first().click();
-    await expect(confirmDlg).toBeHidden({ timeout: 6_000 });
-    await findInputWithValue(panel, 'R352-Prov-Alpha', { timeout: 6_000, message: '放弃修改后表单必须立即还原为已保存内容' });
-  }
+  await expect(activateBtn, '非当前生效项 Beta 顶栏须真实展示可点击的「设为当前使用」按钮').toBeVisible({ timeout: 6_000 });
+  await expect(activateBtn, '非当前生效项 Beta 的「设为当前使用」按钮须处于可用状态').toBeEnabled();
+  const switchRespP = page.waitForResponse((r) => r.request().method() === 'POST' && urlMatchesPath(r.url(), '/api/provider/switch'));
+  await activateBtn.click();
+  await expect(confirmDlg, '脏态点击「设为当前使用」须先弹出未保存确认框').toBeVisible({ timeout: 6_000 });
+  await confirmDlg.getByRole('button', { name: /放弃未保存修改并继续|放弃/ }).first().click();
+  await expect(confirmDlg).toBeHidden({ timeout: 6_000 });
+  const switchResp = await switchRespP;
+  expect(switchResp.status(), '放弃修改后继续激活 Beta 须成功调用 /api/provider/switch').toBe(200);
+  await findInputWithValue(panel, 'R352-Prov-Beta', { timeout: 6_000, message: '放弃修改后表单必须立即复位为已保存名称 R352-Prov-Beta' });
+  await expect(panel.getByText(/当前使用中|当前生效/).first(), '激活成功后右侧顶部须更新为「当前使用中」状态').toBeVisible({ timeout: 6_000 });
 
-  // 路径 C：再次制造脏态 -> 点击设置左侧导航其他分类 / 按 Esc 关闭 -> 均弹出确认框，选取消保留，选放弃切走
-  const nameField2 = await findInputWithValue(panel, 'R352-Prov-Alpha', { timeout: 6_000, message: '须定位已复位为 R352-Prov-Alpha 的名称输入框' });
-  await nameField2.fill('R352-Prov-Alpha-DIRTY-2');
+  // 路径 C：再次制造脏态 -> 切换设置左侧导航其他分类 / 按 Esc 关闭 -> 均弹出确认框，选取消保留，选放弃关闭
+  const nameField2 = await findInputWithValue(panel, 'R352-Prov-Beta', { timeout: 6_000, message: '须定位已复位为 R352-Prov-Beta 的名称输入框' });
+  await nameField2.fill('R352-Prov-Beta-DIRTY-2');
   await openSettingsCategory(panel, '常规');
   await expect(confirmDlg, '脏态切换设置左导航分类须先弹出未保存确认框').toBeVisible({ timeout: 6_000 });
   await confirmDlg.getByRole('button', { name: /^取消$/ }).first().click();
-  await findInputWithValue(panel, 'R352-Prov-Alpha-DIRTY-2', { timeout: 6_000, message: '选「取消」后必须保留当前未保存输入' });
+  await findInputWithValue(panel, 'R352-Prov-Beta-DIRTY-2', { timeout: 6_000, message: '选「取消」后必须保留当前未保存输入' });
 
   await page.keyboard.press('Escape');
   await expect(confirmDlg, '脏态按 Esc 关闭设置须先弹出未保存确认框').toBeVisible({ timeout: 6_000 });
   await confirmDlg.getByRole('button', { name: /放弃未保存修改并继续|放弃/ }).first().click();
   await expect(panel, '确认放弃修改后设置弹窗须正常关闭').toBeHidden({ timeout: 6_000 });
 
-  // 3) 公网受限态：Provider 页可点击左侧只读查看脱敏概要（零明文密钥），写/激活/删除/添加按钮全禁用
+  // 3) 验证留空密钥编辑保存与删除当前查看项后自动安全回落（使用临时专用 Provider，避免影响 Alpha/Beta）
+  const tempRes = await srv.api('POST', '/api/custom-providers', {
+    name: 'R352-Prov-TempDel',
+    type: 'openai',
+    baseURL: 'http://127.0.0.1:6739/v1',
+    apiKey: 'sk-r352-tempdel-KEEP4433',
+    models: ['temp-m1'],
+  });
+  expect([200, 201]).toContain(tempRes.status);
+  const tempId = tempRes.json?.provider?.id || tempRes.json?.id;
+  expect(tempId).toBeTruthy();
+
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  const panel2 = await openSettingsModal(page, 'Provider');
+  const tempRow = providerListItem(panel2, 'R352-Prov-TempDel');
+  await expect(tempRow, '左侧列表须列出临时 Provider R352-Prov-TempDel').toBeVisible({ timeout: 8_000 });
+  await tempRow.click();
+
+  const tempNameInput = await findInputWithValue(panel2, 'R352-Prov-TempDel', { timeout: 8_000, message: '选中临时项后须显示名称输入框' });
+  await tempNameInput.fill('R352-Prov-TempDel-Renamed');
+  const savePutP = page.waitForResponse((r) => r.request().method() === 'PUT' && urlMatchesPath(r.url(), `/api/custom-providers/${tempId}`));
+  await panel2.getByRole('button', { name: /^保存$|保存修改/ }).first().click();
+  const savePutResp = await savePutP;
+  expect(savePutResp.status(), '编辑自定义 Provider 留空密钥字段保存须成功返回 200').toBe(200);
+  await expect(providerListItem(panel2, 'R352-Prov-TempDel-Renamed'), '留空密钥重命名保存后左侧列表须更新名称').toBeVisible({ timeout: 8_000 });
+
+  // 删除当前正在查看的自定义项 -> 消失且右侧自动回落选中仍存活项不留悬空表单
+  const delResponses = [];
+  const onDelResp = (res) => {
+    if (res.request().method() === 'DELETE') delResponses.push({ url: res.url(), status: res.status() });
+  };
+  page.on('response', onDelResp);
+  const delBtn = panel2.getByRole('button', { name: /^删除$|删除配置|删除\s*Provider|删除此/i }).last();
+  await expect(delBtn, '编辑既有自定义 Provider 须提供删除按钮').toBeVisible({ timeout: 6_000 });
+  await delBtn.scrollIntoViewIfNeeded();
+  await delBtn.click();
+  const delConfirmDlg = page.locator('[data-cgui-confirm="1"], [role="alertdialog"], [role="dialog"]:not([data-testid="settings-modal-panel"]):not([data-testid="settings-modal-overlay"])')
+    .filter({ hasText: /删除|移除/ }).first();
+  const inlineDelConfirm = panel2.getByRole('button', { name: /确认删除|确定删除|确认移除|再点确认|再次点击|^确认$|^确定$/ }).last();
+  if (await delConfirmDlg.isVisible({ timeout: 1_500 }).catch(() => false)) {
+    await delConfirmDlg.getByRole('button', { name: /确认删除|确定删除|^确认$|^确定$|^删除$/ }).last().click();
+  } else if (await inlineDelConfirm.isVisible({ timeout: 1_500 }).catch(() => false)) {
+    await inlineDelConfirm.click();
+  }
+  await expect.poll(
+    () => delResponses.some((r) => urlMatchesPath(r.url, `/api/custom-providers/${encodeURIComponent(tempId)}`) && r.status === 200),
+    {
+      timeout: 6_000,
+      message: `删除当前查看项须触发 DELETE /api/custom-providers/${tempId} 返回 200，实测 ${JSON.stringify(delResponses)}`,
+    },
+  ).toBe(true);
+  page.off('response', onDelResp);
+  await expect(panel2.getByText('R352-Prov-TempDel-Renamed'), '删除后该条目须从左侧列表移除').toHaveCount(0, { timeout: 8_000 });
+  await expect(providerListItem(panel2, 'R352-Prov-Alpha'), '删项后其余存活 Provider 仍须展示并可安全回落').toBeVisible({ timeout: 6_000 });
+  await closeSettingsModal(page);
+
+  // 恢复 Alpha 为当前生效项，保持后续基线干净
+  if (provAId) {
+    await srv.api('POST', '/api/provider/switch', { id: provAId });
+  }
+
+  // 4) 公网受限态：Provider 页可点击左侧只读查看脱敏概要（零明文密钥），写/激活/删除/添加按钮全禁用
   allowExpectedConsoleError(page, /403|LOCAL_ONLY|TUNNEL_SCOPE_RESTRICTED/i);
   const tun = await srv.startTunnelAndLogin('standard', 'r352-t14-remote', 'R352!T14Remote#2026', '203.0.113.64');
   const edge = await startTunnelEdgeProxy(srv.port, tun.hostname, { cfIp: tun.cfIp, cookie: tun.cookie });
