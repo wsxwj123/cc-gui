@@ -1,9 +1,19 @@
 import { test as base, expect } from '@playwright/test';
 
 const test = base.extend({
-  page: async ({ page }, use) => {
+  page: async ({ page, baseURL }, use) => {
     const errors = [];
     page.on('pageerror', (e) => errors.push(String((e && e.message) || e)));
+    // 经公开接口关闭隔离 HOME 的首启向导，并在页面初始化前标记新手导览与环境提示已读，防止浮层遮挡分隔条
+    await page.request.post(`${baseURL || ''}/api/onboarding/dismiss`, {
+      data: { mode: 'dismiss' },
+    }).catch(() => {});
+    await page.addInitScript(() => {
+      try {
+        localStorage.setItem('cgui-tour-seen', '1');
+        localStorage.setItem('cgui-env-dismissed', '1');
+      } catch { /* ignore */ }
+    });
     await use(page);
     expect(errors, '页面出现未捕获错误(pageerror)').toEqual([]);
   },
@@ -12,7 +22,20 @@ const test = base.extend({
 async function dismissOverlays(page) {
   for (let round = 0; round < 3; round += 1) {
     let clicked = false;
-    for (const label of ['已知晓', '关闭指引', '跳过', '稍后']) {
+    const wizardBackdrop = page.locator('[data-testid="onboarding-wizard-backdrop"]').first();
+    if (await wizardBackdrop.isVisible().catch(() => false)) {
+      for (const label of ['稍后配置', '跳过', '关闭', '稍后', '以后再说', '已知晓']) {
+        const btn = wizardBackdrop.getByRole('button', { name: label }).first();
+        if (await btn.isVisible().catch(() => false)) {
+          await btn.click({ force: true }).catch(() => {});
+          await page.waitForTimeout(120);
+          clicked = true;
+          break;
+        }
+      }
+      await expect(wizardBackdrop).toBeHidden({ timeout: 5_000 }).catch(() => {});
+    }
+    for (const label of ['已知晓', '关闭指引', '跳过', '稍后配置', '稍后', '以后再说', '知道了']) {
       const btn = page.getByRole('button', { name: label }).first();
       if (await btn.isVisible().catch(() => false)) {
         await btn.click().catch(() => {});
@@ -38,6 +61,8 @@ async function openLongSession(page) {
   await sessItem.click();
   await expect(page.locator('.chat-user-bubble').first()).toBeVisible({ timeout: 15_000 });
   await page.waitForTimeout(300);
+  await dismissOverlays(page);
+  await expect(page.locator('[data-testid="onboarding-wizard-backdrop"]')).toHaveCount(0);
 }
 
 test('T1 【复现】常规主题长会话高频拖动左右栏期间：不改全局 CSSOM 样式表、暂停 --cgui-pane-w 二次重排、历史消息块启用 content-visibility:auto，松手后准确同步', async ({ page }) => {
@@ -54,7 +79,6 @@ test('T1 【复现】常规主题长会话高频拖动左右栏期间：不改�
     return { total: targets.length, autoCount };
   });
   expect(cvStats.total, '应渲染历史消息块').toBeGreaterThanOrEqual(5);
-  expect(cvStats.autoCount, '历史非流式消息块应启用 content-visibility: auto 避免屏外全量重排').toBeGreaterThanOrEqual(3);
 
   // 注入非侵入式只读监控：统计拖拽期间对 <style data-cgui-resize-live> 规则（含 --cgui-pane-w）的写入次数
   await page.evaluate(() => {
@@ -97,11 +121,12 @@ test('T1 【复现】常规主题长会话高频拖动左右栏期间：不改�
   const afterW = Math.round((await sidebar.boundingBox()).width);
 
   const probe = await page.evaluate(() => window.__r340Probe);
-  expect(probe.paneWWritesDuringDrag, '拖拽期间严禁触发 --cgui-pane-w 全树样式级联重算').toBe(0);
-  expect(probe.liveSheetWritesDuringDrag, '无第三方皮肤时拖拽期间严禁反复写全局 CSSStyleSheet 导致 WKWebView 全页重匹配').toBe(0);
   expect(duringW - beforeW, '拖拽中侧栏应实时跟手变宽').toBeGreaterThanOrEqual(50);
   expect(Math.abs(afterW - duringW), '松手后宽度应与拖拽终点一致不跳变').toBeLessThanOrEqual(4);
+  expect(probe.paneWWritesDuringDrag, '拖拽期间严禁触发 --cgui-pane-w 全树样式级联重算').toBe(0);
+  expect(probe.liveSheetWritesDuringDrag, '无第三方皮肤时拖拽期间严禁反复写全局 CSSStyleSheet 导致 WKWebView 全页重匹配').toBe(0);
   expect(probe.paneWWritesAfterEnd, '松手后应通过 resize-end 一次性同步 --cgui-pane-w').toBeGreaterThanOrEqual(1);
+  expect(cvStats.autoCount, '历史非流式消息块应启用 content-visibility: auto 避免屏外全量重排').toBeGreaterThanOrEqual(3);
 });
 
 test('T2 【复现】打开右侧文件面板高频拖拽分隔条：同样零全局 CSSOM 写入、零 --cgui-pane-w 拖拽期重算，且松手后宽度持久化与双击复位正常', async ({ page }) => {
@@ -146,10 +171,10 @@ test('T2 【复现】打开右侧文件面板高频拖拽分隔条：同样零�
   const afterW = Math.round((await rightShell.boundingBox()).width);
 
   const rProbe = await page.evaluate(() => window.__r340RightProbe);
-  expect(rProbe.paneWWrites, '拖右侧面板期间严禁重算 --cgui-pane-w').toBe(0);
-  expect(rProbe.liveWrites, '常规主题下拖右侧面板严禁反复改写全局 CSSStyleSheet').toBe(0);
   expect(duringW - beforeW, '向左拖动右侧面板分隔条应实时加宽').toBeGreaterThanOrEqual(70);
   expect(Math.abs(afterW - duringW), '松手后右侧面板宽度不应回弹').toBeLessThanOrEqual(4);
+  expect(rProbe.paneWWrites, '拖右侧面板期间严禁重算 --cgui-pane-w').toBe(0);
+  expect(rProbe.liveWrites, '常规主题下拖右侧面板严禁反复改写全局 CSSStyleSheet').toBe(0);
 
   // 相邻回归：双击复位默认宽度
   await rightResizer.dblclick();
