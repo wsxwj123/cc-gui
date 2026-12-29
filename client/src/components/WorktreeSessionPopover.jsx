@@ -178,7 +178,7 @@ export default function WorktreeSessionPopover({
           body: JSON.stringify({ cwd: summary?.root || cwd, path: summary?.worktreePath || cwd }),
         });
       } else {
-        r = await fetch('/api/files/reveal', {
+        r = await fetch('/api/reveal-path', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ path: summary?.root || cwd }),
@@ -476,8 +476,8 @@ export default function WorktreeSessionPopover({
                 </div>
                 <div className="flex items-center justify-between gap-2 min-w-0">
                   <span className="text-ink-faint shrink-0">目录</span>
-                  <span className="font-mono text-ink-soft truncate min-w-0" title={summary.root || cwd}>
-                    {dirShortName || summary.root || cwd}
+                  <span className="font-mono text-ink-soft truncate min-w-0" title={isRestricted ? (dirShortName || '当前目录') : (summary.root || cwd)}>
+                    {dirShortName || (isRestricted ? '当前目录' : (summary.root || cwd))}
                   </span>
                 </div>
               </div>

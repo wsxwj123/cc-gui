@@ -924,13 +924,20 @@ export async function safePath(p) {
  * 有 git 时用 `git ls-files`(快且天然尊重 .gitignore);否则递归 readdir(限深/限量,
  * 应用 SKIP_DIRS)。全量清单按 cwd 缓存 15s,免得每敲一个字符扫一遍盘。
  */
+const FILE_SEARCH_CACHE_TTL_MS = 15_000;
+const FILE_SEARCH_CACHE_MAX = 32;
 const _fileSearchCache = new Map(); // cacheKey -> { at, list, internalTruncated }
 async function listProjectFiles(cwd, { isLocal = true } = {}) {
   const cacheKey = `${isLocal ? 'L' : 'R'}:${cwd}`;
+  const now = Date.now();
   const c = _fileSearchCache.get(cacheKey);
-  if (c && Date.now() - c.at < 15_000) {
+  if (c && now - c.at < FILE_SEARCH_CACHE_TTL_MS) {
+    // LRU 命中保鲜
+    _fileSearchCache.delete(cacheKey);
+    _fileSearchCache.set(cacheKey, c);
     return { files: c.list, truncated: Boolean(c.internalTruncated) };
   }
+  if (c) _fileSearchCache.delete(cacheKey);
   const homeRealState = await ensureFilesHomeRealCached();
   const homeReal = homeRealState.real || null;
   let list = null;
@@ -1002,7 +1009,20 @@ async function listProjectFiles(cwd, { isLocal = true } = {}) {
     }
     filtered.push(relPath);
   }
-  _fileSearchCache.set(cacheKey, { at: Date.now(), list: filtered, internalTruncated });
+  const writeAt = Date.now();
+  // 写入前清理过期项并执行 32 项 LRU 上限，防长驻内存缓慢增长
+  for (const [k, entry] of _fileSearchCache.entries()) {
+    if (!entry || writeAt - entry.at >= FILE_SEARCH_CACHE_TTL_MS) {
+      _fileSearchCache.delete(k);
+    }
+  }
+  if (_fileSearchCache.has(cacheKey)) _fileSearchCache.delete(cacheKey);
+  while (_fileSearchCache.size >= FILE_SEARCH_CACHE_MAX) {
+    const oldestKey = _fileSearchCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    _fileSearchCache.delete(oldestKey);
+  }
+  _fileSearchCache.set(cacheKey, { at: writeAt, list: filtered, internalTruncated });
   return { files: filtered, truncated: internalTruncated };
 }
 router.get('/files/search', async (req, res) => {

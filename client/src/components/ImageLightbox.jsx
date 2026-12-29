@@ -158,7 +158,10 @@ export function copyImageToClipboardSync({ src, isSvg = false, isRemote = false,
         let raw = '';
         if (src.startsWith('data:image/svg+xml')) raw = decodeDataUrlText(src);
         else {
-          const resp = await fetch(src);
+          const resp = await fetch(
+            src,
+            isRemote ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined,
+          );
           if (resp.ok) raw = await resp.text();
         }
         const cleanUrl = buildStaticSvgDataUrl(raw);

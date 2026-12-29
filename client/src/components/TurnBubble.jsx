@@ -74,20 +74,29 @@ const WORKFLOW_TOOL = 'Workflow';
 // 下方 skilldoc 渲染分支与摘要(stripSummary)的分组共用那一份唯一实现,
 // 不在这里另留一份(两份实现会慢慢跑偏:摘要多算一步、渲染一个段都没有)。
 
-// hoverOnly:Skill 横幅 / 子代理卡片直接铺在回复流里,重做按钮常显会破坏版面 —
-// 悬停(移动端弱化常显)才浮现,功能与折叠组内一致。
+// hoverOnly:时间线工具步骤 / Skill 横幅 / 子代理卡片悬停才浮现「重做此工具」，绝对定位悬浮于右上角零占纵向高度，
+// 避免在左 1px 细竖线时间线内撑出空白断层。
 function ToolCallWithRetry({ toolCall, onRetryTool, hoverOnly = false, children }) {
   return (
-    <div className={`space-y-1 ${hoverOnly ? 'group/tcretry' : ''}`}>
+    <div className={hoverOnly ? 'relative group/tcretry' : 'space-y-1'}>
       {/* B4 显式只读退出(PLAN §1.3.2):工具结果卡片是模型输出的**回显**,不是用户的
           操作面。所有 tools/* 富卡片都经这里,一处退出全覆盖;不靠"碰巧拿不到 Provider"
           —— 卡片就在窗格里,Provider 挂窗格根之后它们反而会变成可交互。 */}
       <GenuiActionProvider value={null}>{children}</GenuiActionProvider>
       {onRetryTool && (
-        <div className={`flex justify-end ${hoverOnly ? 'opacity-0 group-hover/tcretry:opacity-100 max-md:opacity-60 transition-opacity' : ''}`}>
+        <div
+          className={
+            hoverOnly
+              ? 'absolute right-1 top-1 z-10 opacity-0 pointer-events-none group-hover/tcretry:opacity-100 group-hover/tcretry:pointer-events-auto group-focus-within/tcretry:opacity-100 group-focus-within/tcretry:pointer-events-auto transition-opacity'
+              : 'flex justify-end'
+          }
+        >
           <button
+            type="button"
             onClick={() => onRetryTool(toolCall)}
-            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-accent-muted bg-accent-subtle/40 text-[0.75rem] font-medium text-accent hover:bg-accent-subtle hover:border-accent transition-colors font-body"
+            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-accent-muted text-[0.75rem] font-medium text-accent hover:bg-accent-subtle hover:border-accent transition-colors font-body ${
+              hoverOnly ? 'bg-[var(--cgui-surface-opaque)] shadow-sm' : 'py-1 bg-accent-subtle/40'
+            }`}
             title="回退到这个工具调用之前，让 AI 从这一步重新执行"
           >
             <RotateCcw size={12} />

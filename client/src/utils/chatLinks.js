@@ -351,12 +351,12 @@ export function classifyMarkdownHref(rawHref) {
     if (WIN_DOUBLE_SEP_RE.test(finalPath)) {
       return { kind: 'blocked', reason: 'network-or-device' };
     }
-    // Windows file:///C:/... 剥离前导 /
+    // Windows file:///C:/... 剥离前导 /；裸盘符 file:///C: 直接拒绝
     const winDriveMatch = /^\/([A-Za-z]:\/[\s\S]*)$/.exec(finalPath);
     if (winDriveMatch) {
       finalPath = winDriveMatch[1];
     } else if (/^\/([A-Za-z]:)$/.test(finalPath)) {
-      finalPath = `${finalPath.slice(1)}/`;
+      return { kind: 'blocked', reason: 'ads-or-colon' };
     }
 
     let startLine = tail.startLine;
@@ -388,6 +388,11 @@ export function classifyMarkdownHref(rawHref) {
       hasLineFragment,
       docFragment: tail.docFragment,
     };
+  }
+
+  // 4.5 拒绝裸盘符 C:（无路径分隔符）
+  if (/^[A-Za-z]:$/.test(trimmed)) {
+    return { kind: 'blocked', reason: 'ads-or-colon' };
   }
 
   // 5. 拒绝其他带协议前缀（非单字母 Windows 盘符 X:/ 或 X:\，且排除本地相对文件名带冒号后缀如 README.md:120 / C:120 交由第 7 步统一安全裁决）
