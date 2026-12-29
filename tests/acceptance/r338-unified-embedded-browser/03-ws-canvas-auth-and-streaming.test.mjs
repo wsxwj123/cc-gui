@@ -463,12 +463,18 @@ test('T13 [画布探测·inspect/inspect_selection 坐标/旋转/缩放/原型�
     assert.ok(rSel.hit, '划选普通段落后 inspect_selection 应返回有效 hit');
     assert.ok(String(rSel.hit.snippet || '').includes('INSPECT_SELECTION'), `选区摘录应含划选文本，实际 ${JSON.stringify(rSel.hit.snippet)}`);
 
-    // 9) 移动端模式（mobile: true）下仍能准确探测坐标
+    // 9) 移动端模式（mobile: true）下仍能准确探测坐标与非 1 缩放系数反算精度
+    // /inspect-lab 未设 <meta name="viewport">，375×667 mobile 模式按 980px 视口缩放（pageScaleFactor ≈ 375/980），
+    // #btn-normal (40,40,160×48) 对应的画布设备视口中心坐标为 (46,24)
     ws.sendJson({ type: 'viewport', width: 375, height: 667, dpr: 2, mobile: true });
     await ws.nextFrame((b) => parseCgbfFrame(b).deviceWidth === 375, 10_000);
     await sleep(200);
-    const rMob = await inspectAt(120, 64);
+    const rMob = await inspectAt(46, 24);
     assert.ok(rMob.hit && rMob.hit.tagName === 'button', `移动端模式下应正常探测按钮，实际 ${JSON.stringify(rMob.hit)}`);
+    assert.ok(
+      Math.abs(rMob.hit.docX - 40) <= 2 && Math.abs(rMob.hit.docY - 40) <= 2,
+      `移动端非 1 缩放系数下 docX/docY 反算应贴合 (40,40)，实际 (${rMob.hit.docX}, ${rMob.hit.docY})`,
+    );
   } finally {
     if (ws) ws.terminate();
     await srv.api('POST', '/api/managed-browser/close', { profileId: 'default' }).catch(() => {});

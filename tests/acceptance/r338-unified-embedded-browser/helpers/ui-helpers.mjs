@@ -79,9 +79,12 @@ export async function bootApp(page, srv, { seedStorage = {} } = {}) {
     try {
       localStorage.setItem('cgui-tour-seen', '1');
       localStorage.setItem('cgui-env-dismissed', '1');
-      for (const [k, v] of Object.entries(entries || {})) {
-        if (v === null) localStorage.removeItem(k);
-        else localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v));
+      if (!sessionStorage.getItem('__r338_seed_applied')) {
+        sessionStorage.setItem('__r338_seed_applied', '1');
+        for (const [k, v] of Object.entries(entries || {})) {
+          if (v === null) localStorage.removeItem(k);
+          else localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v));
+        }
       }
     } catch { /* ignore */ }
   }, seedStorage);
