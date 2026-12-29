@@ -40,9 +40,10 @@ const inside = (child, parent) => {
 // · native-catalog:自有空目录 ownEmptyDir()(不带工作区的命令行调用、开发包会话没给 cwd 时);原生清单的中立目录
 //   (native-catalog.js 的 prepareNeutralDir)也是它;
 // · compact:整理摘要,每次调用在它下面建 <pid>-<uuid> 子目录再起命令行(routes/session-history.js);
-// · official-query:官方能力查询(utils/cli-official.js)。
+// · official-query:官方能力查询(utils/cli-official.js);
+// · side-branch-summary:支线会话一次性安全摘要(routes/side-branches.js),每次调用在它下面建 sum-<uuid> 空子目录再起命令行。
 // 新加的自有目录要同步列进来;没列进来的按未信任处理(拒绝,方向安全)。
-const OWN_DIR_NAMES = ['native-catalog', 'compact', 'official-query'];
+const OWN_DIR_NAMES = ['native-catalog', 'compact', 'official-query', 'side-branch-summary'];
 /**
  * 属 CC-GUI 自有目录:OWN_DIR_NAMES 里的目录本身或其子目录(整理摘要的每次调用目录在 compact 之下),按真实路径比较。
  * ~/.claude-gui 本身与其下别的目录不算:皮肤包 skins/<名> 是第三方压缩包解出来的,里面的 .claude/settings.json 钩子不能

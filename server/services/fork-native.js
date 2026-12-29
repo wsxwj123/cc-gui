@@ -111,7 +111,7 @@ function* jsonlLines(entries) {
  * → 契约断言 → 把开发包 append 的记录写进 tmpPath(wx、0600)。失败抛带 forkCode 的错误,不留 tmpPath。
  * sdk 参数只为让单测模拟「开发包忽略 sessionStore」,产品调用不传。
  */
-export async function forkCore({ srcFile, sessionId, upToUuid = null, title, sentinelDir, tmpPath }, { sdk = defaultSdk } = {}) {
+export async function forkCore({ srcFile, sessionId, upToUuid = null, exactCutoff = false, title, sentinelDir, tmpPath }, { sdk = defaultSdk } = {}) {
   let records;
   try {
     records = (await parseJsonl(srcFile)).filter((r) => r && typeof r === 'object' && !Array.isArray(r));
@@ -135,19 +135,26 @@ export async function forkCore({ srcFile, sessionId, upToUuid = null, title, sen
 
   let cutoff;
   if (upToUuid) {
-    const from = loads.length;
-    let branch;
-    try {
-      branch = await sdk.getSessionMessages(sessionId, { sessionStore, dir: sentinelDir, includeSystemMessages: true });
-    } catch (e) {
+    if (exactCutoff === true) {
+      // r345: 精确截断模式（调用方已通过前缀平衡扫描确定合法平衡节点），直接透传 upToMessageId，不向轮末延伸。
+      const exists = records.some((r) => r && typeof r.uuid === 'string' && r.uuid === upToUuid);
+      if (!exists) throw forkError('ANCHOR_NOT_FOUND', 'exact cutoff anchor absent');
+      cutoff = upToUuid;
+    } else {
+      const from = loads.length;
+      let branch;
+      try {
+        branch = await sdk.getSessionMessages(sessionId, { sessionStore, dir: sentinelDir, includeSystemMessages: true });
+      } catch (e) {
+        assertLoadedFromStore(from, 'getSessionMessages');
+        throw forkError('FORK_SDK_ERROR', e);
+      }
       assertLoadedFromStore(from, 'getSessionMessages');
-      throw forkError('FORK_SDK_ERROR', e);
+      if (!Array.isArray(branch)) throw forkError('FORK_SDK_CONTRACT', 'getSessionMessages returned a non-array');
+      const cut = forkCutoff(records, branch, upToUuid);
+      if (cut.notFound) throw forkError(cut.via === 'absent' ? 'ANCHOR_NOT_FOUND' : 'FORK_ANCHOR_OFF_BRANCH', `anchor ${cut.via}`);
+      cutoff = cut.cutoff;
     }
-    assertLoadedFromStore(from, 'getSessionMessages');
-    if (!Array.isArray(branch)) throw forkError('FORK_SDK_CONTRACT', 'getSessionMessages returned a non-array');
-    const cut = forkCutoff(records, branch, upToUuid);
-    if (cut.notFound) throw forkError(cut.via === 'absent' ? 'ANCHOR_NOT_FOUND' : 'FORK_ANCHOR_OFF_BRANCH', `anchor ${cut.via}`);
-    cutoff = cut.cutoff;
   }
 
   const from = loads.length;
@@ -247,6 +254,10 @@ export function forkInChild(params, { maxOldSpaceMb = FORK_MAX_OLD_SPACE_MB, tim
 
 // 同一时间只跑一个分叉:后到的排队(一条 Promise 链)。
 let queueTail = Promise.resolve();
+let forkQueueDepth = 0;
+export function getForkQueueDepth() {
+  return forkQueueDepth;
+}
 export function serial(job) {
   const run = queueTail.then(job, job);
   queueTail = run.catch(() => {});
@@ -322,32 +333,37 @@ async function moveIntoPlace(tmpPath, finalPath) {
  * 返回 { ok: true, newSessionId } 或 { ok: false, code, detail, oom? };任何失败都不留新文件与临时文件。
  * opts({ maxOldSpaceMb, timeoutMs })只供单测压低堆上限,路由不传。
  */
-export function runFork({ projectDir, srcFile, sessionId, upToUuid = null, title }, opts = {}) {
+export function runFork({ projectDir, srcFile, sessionId, upToUuid = null, exactCutoff = false, title }, opts = {}) {
+  forkQueueDepth += 1;
   return serial(async () => {
-    await removeStaleForkTmpFiles(projectDir);
-    let sentinelDir;
     try {
-      sentinelDir = await forkSentinelDir();
-    } catch (e) {
-      return { ok: false, code: 'FORK_WRITE_FAILED', detail: 'sentinel: ' + e.message };
+      await removeStaleForkTmpFiles(projectDir);
+      let sentinelDir;
+      try {
+        sentinelDir = await forkSentinelDir();
+      } catch (e) {
+        return { ok: false, code: 'FORK_WRITE_FAILED', detail: 'sentinel: ' + e.message };
+      }
+      const tmpPath = join(projectDir, `.${randomUUID()}${FORK_TMP_SUFFIX}`);
+      const reply = await forkInChild({ srcFile, sessionId, upToUuid, exactCutoff: Boolean(exactCutoff), title, sentinelDir, tmpPath }, opts);
+      if (!reply?.ok) {
+        await unlink(tmpPath).catch(() => {});
+        return reply?.code ? reply : { ok: false, code: 'FORK_CHILD_EXIT', detail: 'malformed child reply' };
+      }
+      const newId = String(reply.newId || '');
+      if (!SESSION_UUID_RE.test(newId) || newId.toLowerCase() === String(sessionId).toLowerCase()) {
+        await unlink(tmpPath).catch(() => {});
+        return { ok: false, code: 'FORK_SDK_CONTRACT', detail: 'child returned a malformed session id' };
+      }
+      try {
+        await moveIntoPlace(tmpPath, join(projectDir, `${newId}.jsonl`));
+      } catch (e) {
+        await unlink(tmpPath).catch(() => {});
+        return { ok: false, code: 'FORK_WRITE_FAILED', detail: e?.message || String(e) };
+      }
+      return { ok: true, newSessionId: newId, rows: reply.rows };
+    } finally {
+      forkQueueDepth = Math.max(0, forkQueueDepth - 1);
     }
-    const tmpPath = join(projectDir, `.${randomUUID()}${FORK_TMP_SUFFIX}`);
-    const reply = await forkInChild({ srcFile, sessionId, upToUuid, title, sentinelDir, tmpPath }, opts);
-    if (!reply?.ok) {
-      await unlink(tmpPath).catch(() => {});
-      return reply?.code ? reply : { ok: false, code: 'FORK_CHILD_EXIT', detail: 'malformed child reply' };
-    }
-    const newId = String(reply.newId || '');
-    if (!SESSION_UUID_RE.test(newId) || newId.toLowerCase() === String(sessionId).toLowerCase()) {
-      await unlink(tmpPath).catch(() => {});
-      return { ok: false, code: 'FORK_SDK_CONTRACT', detail: 'child returned a malformed session id' };
-    }
-    try {
-      await moveIntoPlace(tmpPath, join(projectDir, `${newId}.jsonl`));
-    } catch (e) {
-      await unlink(tmpPath).catch(() => {});
-      return { ok: false, code: 'FORK_WRITE_FAILED', detail: e?.message || String(e) };
-    }
-    return { ok: true, newSessionId: newId, rows: reply.rows };
   });
 }

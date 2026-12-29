@@ -129,6 +129,7 @@ const STANDARD_ALLOWED_NON_READ_EXACT = new Set([
   'POST:/api/chat/queue/status',
   'POST:/api/chat/title',
   'POST:/api/chat/btw',
+  'POST:/api/side-branches',
   'POST:/api/subagents/followup',
   'POST:/api/upload',
   'POST:/api/upload/check',
@@ -138,6 +139,8 @@ const STANDARD_ALLOWED_NON_READ_EXACT = new Set([
 
 const CHAT_STOP_RE = /^\/api\/chat\/[^/]+\/(?:stop|stop-task|stop-workflow-agent)$/;
 const SESSION_ATTACHMENTS_RE = /^\/api\/sessions\/[^/]+\/attachments$/;
+const SIDE_BRANCH_PATCH_RE = /^\/api\/side-branches\/[^/]+$/;
+const SIDE_BRANCH_SUMMARIZE_RE = /^\/api\/side-branches\/[^/]+\/summarize$/;
 
 const READONLY_APPROVE_READ_EXACT = new Set([
   '/api/health',
@@ -156,6 +159,7 @@ const READONLY_APPROVE_READ_EXACT = new Set([
 
 const READONLY_APPROVE_READ_PREFIXES = [
   '/api/sessions',
+  '/api/side-branches',
   '/api/projects',
   '/api/search',
   '/api/file-changes',
@@ -203,8 +207,8 @@ function evaluateSingleManagedTunnelPath(profile, m, isRead, targetPath) {
       return { allowed: true };
     }
     if (
-      m === 'POST'
-      && (PERM_RESPOND_RE.test(targetPath) || CHAT_STOP_RE.test(targetPath) || SESSION_ATTACHMENTS_RE.test(targetPath))
+      (m === 'POST' && (PERM_RESPOND_RE.test(targetPath) || CHAT_STOP_RE.test(targetPath) || SESSION_ATTACHMENTS_RE.test(targetPath) || SIDE_BRANCH_SUMMARIZE_RE.test(targetPath)))
+      || (m === 'PATCH' && SIDE_BRANCH_PATCH_RE.test(targetPath))
     ) {
       return { allowed: true };
     }
@@ -403,6 +407,58 @@ export function pruneLoginFailsMap(map, {
     if (earliestKey === undefined) break;
     map.delete(earliestKey);
   }
+}
+
+/**
+ * r345: 集中执行公网托管隧道对支线会话写操作的分级策略：
+ * - lan-parity：与本机一致；
+ * - readonly-approve：仅放行 GET /api/side-branches，其余写接口一律 403 TUNNEL_SCOPE_RESTRICTED；
+ * - standard：允许创建/摘要/收紧，但禁止将支线 noTools 由 true 放宽为 false（403 TUNNEL_SCOPE_RESTRICTED）。
+ */
+export function enforceSideBranchTunnelPolicy(req, { currentBranch = null, patchBody = null } = {}) {
+  if (!isManagedTunnelReq(req)) return { allowed: true };
+  const mt = getActiveManagedTunnel();
+  const profile = mt?.accessProfile || 'lan-parity';
+  if (profile === 'lan-parity') return { allowed: true };
+  const m = String(req?.method || 'GET').toUpperCase();
+  if (profile === 'readonly-approve') {
+    if (m === 'GET' || m === 'HEAD') return { allowed: true };
+    recordAuditEvent({
+      event: 'scope_restricted',
+      source: 'tunnel',
+      req,
+      detail: `readonly-approve 禁止支线写操作 ${m} ${req?.normalizedPath || req?.originalUrl || ''}`,
+    });
+    return {
+      allowed: false,
+      status: 403,
+      code: 'TUNNEL_SCOPE_RESTRICTED',
+      error: '当前公网访问模式（仅只读观摩 + 审批）不允许执行支线修改操作',
+    };
+  }
+  if (profile === 'standard') {
+    if (currentBranch?.noTools === true && patchBody?.noTools === false) {
+      recordAuditEvent({
+        event: 'scope_restricted',
+        source: 'tunnel',
+        req,
+        detail: `standard 模式禁止将支线 ${String(currentBranch.sessionId || '').slice(0, 12)} 的 noTools 由 true 放宽为 false`,
+      });
+      return {
+        allowed: false,
+        status: 403,
+        code: 'TUNNEL_SCOPE_RESTRICTED',
+        error: '当前公网访问模式（standard）禁止将支线从「仅对话（零工具）」放宽为完整工具',
+      };
+    }
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    status: 403,
+    code: 'TUNNEL_SCOPE_RESTRICTED',
+    error: '当前公网访问模式禁止此操作',
+  };
 }
 
 /** 检查 POST /api/chat、/chat/queue、/chat/queue/promote、/chat/steer、/subagents/followup 的 permissionMode 提权。 */

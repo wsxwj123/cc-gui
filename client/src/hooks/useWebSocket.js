@@ -375,6 +375,7 @@ export function useWebSocket() {
           void useAutomationStore.getState().reconcileOnReconnect();
           void useStore.getState().hydratePinned?.({ includeMeta: true });
           void useStore.getState().hydrateSidebarView?.();
+          void useStore.getState().hydrateSideBranches?.();
         }
         hadConnected = true;
       };
@@ -395,6 +396,37 @@ export function useWebSocket() {
             case 'xs:inbound':
               handleXsWsEvent(data);
               break;
+            case 'side-branches:delta': {
+              const st = useStore.getState();
+              st.applySideBranchDelta?.(data);
+              // 已展开项目出现本地尚未知晓的新支线或发生解绑升格时，300ms 防抖静默刷新该项目会话列表
+              const ph = data.branch?.projectHash || null;
+              if (ph && Array.isArray(st.expandedProjects) && st.expandedProjects.includes(ph)) {
+                const known = data.branch?.sessionId
+                  ? (st.sessionsByProject?.[ph] || []).some((s) => s?.sessionId?.toLowerCase() === String(data.branch.sessionId).toLowerCase())
+                  : false;
+                if (!known || data.op === 'detach' || data.op === 'remove') {
+                  if (!window.__cguiSbRefreshTimers) window.__cguiSbRefreshTimers = new Map();
+                  const prevT = window.__cguiSbRefreshTimers.get(ph);
+                  if (prevT) clearTimeout(prevT);
+                  window.__cguiSbRefreshTimers.set(ph, setTimeout(() => {
+                    window.__cguiSbRefreshTimers?.delete(ph);
+                    void useStore.getState().fetchSessionsForPanel?.(ph);
+                  }, 300));
+                }
+              } else if (data.op === 'detach' && Array.isArray(st.expandedProjects)) {
+                for (const h of st.expandedProjects) {
+                  if (!window.__cguiSbRefreshTimers) window.__cguiSbRefreshTimers = new Map();
+                  const prevT = window.__cguiSbRefreshTimers.get(h);
+                  if (prevT) clearTimeout(prevT);
+                  window.__cguiSbRefreshTimers.set(h, setTimeout(() => {
+                    window.__cguiSbRefreshTimers?.delete(h);
+                    void useStore.getState().fetchSessionsForPanel?.(h);
+                  }, 300));
+                }
+              }
+              break;
+            }
             case 'automation:task-changed':
             case 'automation:run-updated':
             case 'automation:summary':

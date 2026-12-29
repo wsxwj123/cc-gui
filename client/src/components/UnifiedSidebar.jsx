@@ -19,7 +19,7 @@ import { forkTitleFor, beginFork, endFork } from '../utils/forkTitle.js';
 import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import {
   composePanelProjects,
-  composePanelSessions,
+  nestSideBranches,
   sessionQueryMatchHashes,
   sortProjectRows,
   flattenSessionRows,
@@ -426,6 +426,8 @@ export function UnifiedSidebar() {
   const resetSidebarFilters = useStore((s) => s.resetSidebarFilters);
   const customTitles = useStore((s) => s.customTitles);
   const autoTitles = useStore((s) => s.autoTitles);
+  const sideBranchesById = useStore((s) => s.sideBranchesById);
+  const creatingBranchByParent = useStore((s) => s.creatingBranchByParent);
   const focusSession = (paneSessions && paneSessions[activeTabIndex]) || null;
 
   const pinnedProjSet = useMemo(() => new Set(pinnedProjects || EMPTY_ARRAY), [pinnedProjects]);
@@ -1478,11 +1480,47 @@ export function UnifiedSidebar() {
     }
   };
 
+  const handleCreateSideBranch = async (session, project) => {
+    const sid = session?.sessionId;
+    const hash = session?.projectHash || project?.hash || '';
+    if (!sid || !hash) return;
+    const st = useStore.getState();
+    const res = await st.createSideBranch({ parentSessionId: sid, projectHash: hash });
+    if (!res?.ok) {
+      if (!res?.busy) st.showSideBranchNotice({ tone: 'error', text: res?.error || '创建支线会话失败' });
+      return;
+    }
+    st.openSessionInSplit(
+      { sessionId: res.sessionId, projectHash: hash, projectPath: session?.projectPath || project?.path || '', firstPrompt: res.title },
+      { projectHash: hash },
+    );
+  };
+
+  const handleOpenBranchSplit = (branchSession, project) => {
+    if (!branchSession?.sessionId) return;
+    const st = useStore.getState();
+    st.openSessionInSplit(branchSession, {
+      projectHash: branchSession.projectHash || project?.hash || '',
+      projectPath: branchSession.projectPath || project?.path || '',
+    });
+  };
+
+  const handleOpenSubagentSplit = (parentSession, subagent) => {
+    if (!parentSession?.sessionId || !subagent) return;
+    useStore.getState().openSubagentInSplit(parentSession, subagent);
+  };
+
   // ── r13-p2-1:SessionItem 的稳定回调(memo 前提)────────────────────────────
   const cbRef = useRef({});
-  cbRef.current = { handleSelect, handleFork, handleArchive, handleDelete, handleToggleUnread, handleOpenSplit, togglePinSession, toggleSessionSelect };
+  cbRef.current = {
+    handleSelect, handleFork, handleArchive, handleDelete, handleToggleUnread,
+    handleOpenSplit, togglePinSession, toggleSessionSelect,
+    handleCreateSideBranch, handleOpenBranchSplit, handleOpenSubagentSplit,
+  };
   const projRef = useRef(new Map());
   const boundRef = useRef(new Map());
+  const branchChildrenCacheRef = useRef(new Map());
+  const pinnedBranchChildrenCacheRef = useRef(new Map());
   // 项目行元素 ref(按 hash 缓存,身份稳定):⋯ 菜单顶对齐 + r285 定位滚动只绑主工作区行。
   const projRowRefs = useRef(new Map());
   const projectRowRef = useCallback((hash) => {
@@ -1511,6 +1549,9 @@ export function UnifiedSidebar() {
         onOpenSplit: (sess) => cbRef.current.handleOpenSplit(sess, projRef.current.get(hash)),
         onTogglePin: (sessOrSid) => cbRef.current.togglePinSession(sessOrSid),
         onToggleSelect: (sess) => cbRef.current.toggleSessionSelect(sess),
+        onCreateSideBranch: (sess) => cbRef.current.handleCreateSideBranch(sess, projRef.current.get(hash)),
+        onOpenBranchSplit: (sess) => cbRef.current.handleOpenBranchSplit(sess, projRef.current.get(hash)),
+        onOpenSubagentSplit: (parentSess, sub) => cbRef.current.handleOpenSubagentSplit(parentSess, sub),
       };
       boundRef.current.set(hash, b);
     }
@@ -1540,26 +1581,19 @@ export function UnifiedSidebar() {
     runningSessionIds, pendingPermissionSessionIds, unreadSessionIds, xsPendingBySession,
   ]);
 
-  const computeGroupSessions = useCallback((projectList, openSet) => {
+  const computeGroupSessions = useCallback((projectList, openSet, cacheMap) => {
     const map = new Map();
     const hiddenAutoMap = new Map();
-    for (const project of projectList) {
-      const hash = project.hash;
-      if (!openSet.has(hash)) continue;
-      const rawSessions = sessionsByProject[hash];
-      if (!Array.isArray(rawSessions)) continue;
-      const effectiveArchived = sidebarFilters.archivedOnly || archivedOpen.has(hash);
-      const baseList = composePanelSessions({
-        sessions: rawSessions,
-        pinned: EMPTY_SET,
-        query: q,
-        titleOf,
-        showArchived: effectiveArchived,
-      }).filter((s) => !pendingIds.has(s.sessionId));
-      const hiddenAuto = !showAutomationSessions
-        ? baseList.filter((s) => s.isAutomation === true).length
-        : 0;
-      const filtered = filterSessionsByCriteria(baseList, {
+    const childrenByHash = new Map();
+    const archivedParentIdsByHash = new Map();
+    const forceExpandByHash = new Map();
+    const hasCriteriaFilter = !showAutomationSessions
+      || sidebarFilters.runningOnly
+      || sidebarFilters.pendingOnly
+      || sidebarFilters.unreadOnly
+      || sidebarFilters.xsOnly;
+    const itemPredicate = hasCriteriaFilter
+      ? (sess) => filterSessionsByCriteria([sess], {
         filters: sidebarFilters,
         showAutomationSessions,
         runningSessionIds,
@@ -1567,27 +1601,64 @@ export function UnifiedSidebar() {
         unreadSessionIds,
         xsPendingBySession,
         skipArchivedFilter: true,
+      }).length > 0
+      : null;
+
+    for (const project of projectList) {
+      const hash = project.hash;
+      if (!openSet.has(hash)) continue;
+      const rawSessions = sessionsByProject[hash];
+      if (!Array.isArray(rawSessions)) continue;
+      const effectiveArchived = sidebarFilters.archivedOnly || archivedOpen.has(hash);
+      const nonPending = rawSessions.filter((s) => s && !pendingIds.has(s.sessionId));
+      const hiddenAuto = !showAutomationSessions
+        ? nonPending.filter((s) => !!s.archived === !!effectiveArchived && s.isAutomation === true).length
+        : 0;
+      const nested = nestSideBranches({
+        allSessions: nonPending,
+        sideBranchesById,
+        pinned: EMPTY_SET,
+        query: q,
+        titleOf,
+        showArchived: effectiveArchived,
+        predicate: itemPredicate,
+        prevChildrenCache: cacheMap,
       });
-      map.set(hash, filtered);
+      map.set(hash, nested.topSessions);
       hiddenAutoMap.set(hash, hiddenAuto);
+      childrenByHash.set(hash, nested.childrenByParent);
+      archivedParentIdsByHash.set(hash, nested.archivedParentBranchIds);
+      forceExpandByHash.set(hash, nested.forceExpandIds);
     }
-    return { map, hiddenAutoMap };
+    return { map, hiddenAutoMap, childrenByHash, archivedParentIdsByHash, forceExpandByHash };
   }, [
-    sessionsByProject, sidebarFilters, archivedOpen, q, titleOf, pendingIds,
+    sessionsByProject, sideBranchesById, sidebarFilters, archivedOpen, q, titleOf, pendingIds,
     showAutomationSessions, runningSessionIds, pendingPermissionSessionIds,
     unreadSessionIds, xsPendingBySession,
   ]);
 
-  const { map: groupSessionsByHash, hiddenAutoMap: groupHiddenAutoByHash } = useMemo(
+  const {
+    map: groupSessionsByHash,
+    hiddenAutoMap: groupHiddenAutoByHash,
+    childrenByHash: groupBranchChildrenByHash,
+    archivedParentIdsByHash: groupArchivedParentBranchByHash,
+    forceExpandByHash: groupForceExpandByHash,
+  } = useMemo(
     () => (view.groupMode === 'single'
-      ? { map: new Map(), hiddenAutoMap: new Map() }
-      : computeGroupSessions(sortedRows, expandedSet)),
+      ? { map: new Map(), hiddenAutoMap: new Map(), childrenByHash: new Map(), archivedParentIdsByHash: new Map(), forceExpandByHash: new Map() }
+      : computeGroupSessions(sortedRows, expandedSet, branchChildrenCacheRef.current)),
     [view.groupMode, computeGroupSessions, sortedRows, expandedSet],
   );
-  const { map: pinnedGroupSessionsByHash, hiddenAutoMap: pinnedGroupHiddenAutoByHash } = useMemo(
+  const {
+    map: pinnedGroupSessionsByHash,
+    hiddenAutoMap: pinnedGroupHiddenAutoByHash,
+    childrenByHash: pinnedBranchChildrenByHash,
+    archivedParentIdsByHash: pinnedArchivedParentBranchByHash,
+    forceExpandByHash: pinnedForceExpandByHash,
+  } = useMemo(
     () => (pinnedSectionCollapsed
-      ? { map: new Map(), hiddenAutoMap: new Map() }
-      : computeGroupSessions(pinnedView.projects, pinnedExpandedSet)),
+      ? { map: new Map(), hiddenAutoMap: new Map(), childrenByHash: new Map(), archivedParentIdsByHash: new Map(), forceExpandByHash: new Map() }
+      : computeGroupSessions(pinnedView.projects, pinnedExpandedSet, pinnedBranchChildrenCacheRef.current)),
     [pinnedSectionCollapsed, computeGroupSessions, pinnedView.projects, pinnedExpandedSet],
   );
 
@@ -2627,19 +2698,30 @@ export function UnifiedSidebar() {
                             <div className="px-3 py-2.5 text-[0.75rem] text-ink-faint font-body">
                               {emptyHint(showArchived ? '没有已归档的会话' : '暂无会话,点行尾「+」新建', errByProject[hash], { hiddenAutoCount })}
                             </div>
-                          ) : groupSessions.map((session) => (
-                            <SessionItem
-                              key={`pin-proj-${hash}:${session.sessionId}`}
-                              session={session}
-                              isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
-                              {...bindRow(project)}
-                              forking={forking === session.sessionId}
-                              running={runningSessionIds.has(session.sessionId)}
-                              pinned={pinnedSessSet.has(session.sessionId)}
-                              selMode={ms.selMode}
-                              checked={ms.selMode && ms.selected.has(sessKey(session))}
-                            />
-                          ))}
+                          ) : groupSessions.map((session) => {
+                            const sidLow = session.sessionId?.toLowerCase() || '';
+                            const childBranches = pinnedBranchChildrenByHash.get(hash)?.get(sidLow) || EMPTY_ARRAY;
+                            const isArchivedParentBranch = Boolean(pinnedArchivedParentBranchByHash.get(hash)?.has(sidLow));
+                            const forceExpand = Boolean(pinnedForceExpandByHash.get(hash)?.has(sidLow));
+                            return (
+                              <SessionItem
+                                key={`pin-proj-${hash}:${session.sessionId}`}
+                                session={session}
+                                isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
+                                focusSessionId={focusSession?.sessionId || null}
+                                {...bindRow(project)}
+                                forking={forking === session.sessionId}
+                                creatingBranch={Boolean(sidLow && creatingBranchByParent?.[sidLow])}
+                                childSideBranches={childBranches}
+                                archivedParentBranch={isArchivedParentBranch}
+                                forceExpandSideBranches={forceExpand}
+                                running={runningSessionIds.has(session.sessionId)}
+                                pinned={pinnedSessSet.has(session.sessionId)}
+                                selMode={ms.selMode}
+                                checked={ms.selMode && ms.selected.has(sessKey(session))}
+                              />
+                            );
+                          })}
                           {!sidebarFilters.archivedOnly && archivedCount > 0 && (
                             <button
                               type="button"
@@ -2895,19 +2977,30 @@ export function UnifiedSidebar() {
                     <div className="px-3 py-2.5 text-[0.75rem] text-ink-faint font-body">
                       {emptyHint(showArchived ? '没有已归档的会话' : '暂无会话,点行尾「+」新建', errByProject[hash], { hiddenAutoCount })}
                     </div>
-                  ) : groupSessions.map((session) => (
-                    <SessionItem
-                      key={session.sessionId}
-                      session={session}
-                      isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
-                      {...bindRow(project)}
-                      forking={forking === session.sessionId}
-                      running={runningSessionIds.has(session.sessionId)}
-                      pinned={pinnedSessSet.has(session.sessionId)}
-                      selMode={ms.selMode}
-                      checked={ms.selMode && ms.selected.has(sessKey(session))}
-                    />
-                  ))}
+                  ) : groupSessions.map((session) => {
+                    const sidLow = session.sessionId?.toLowerCase() || '';
+                    const childBranches = groupBranchChildrenByHash.get(hash)?.get(sidLow) || EMPTY_ARRAY;
+                    const isArchivedParentBranch = Boolean(groupArchivedParentBranchByHash.get(hash)?.has(sidLow));
+                    const forceExpand = Boolean(groupForceExpandByHash.get(hash)?.has(sidLow));
+                    return (
+                      <SessionItem
+                        key={session.sessionId}
+                        session={session}
+                        isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
+                        focusSessionId={focusSession?.sessionId || null}
+                        {...bindRow(project)}
+                        forking={forking === session.sessionId}
+                        creatingBranch={Boolean(sidLow && creatingBranchByParent?.[sidLow])}
+                        childSideBranches={childBranches}
+                        archivedParentBranch={isArchivedParentBranch}
+                        forceExpandSideBranches={forceExpand}
+                        running={runningSessionIds.has(session.sessionId)}
+                        pinned={pinnedSessSet.has(session.sessionId)}
+                        selMode={ms.selMode}
+                        checked={ms.selMode && ms.selected.has(sessKey(session))}
+                      />
+                    );
+                  })}
                   {!sidebarFilters.archivedOnly && archivedCount > 0 && (
                     <button
                       type="button"

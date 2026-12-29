@@ -1,0 +1,1039 @@
+// r345: 支线会话（Side Branch Sessions）持久化存储、前缀平衡扫描、权限上限、防套娃归平与跨会话自动汇报核心服务。
+// 所有持久化写盘走 atomicWriteJson/atomicWriteText（0600 原子写 + 0700 目录），满足 check-q8-atomic-write 守卫。
+import { chmod, lstat, mkdir, readdir, readFile, rename, stat, unlink } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { broadcast } from '../broadcast.js';
+import { atomicWriteJson, atomicWriteText } from '../utils/atomic-json.js';
+import { parseJsonl } from '../utils/jsonl-parser.js';
+import { SESSION_UUID_RE } from '../utils/safe-path.js';
+import { permissionClass } from './xsession-policy.js';
+import { isRealUserQuestion } from './fork-native.js';
+import { readXsEnabledSync, loadPrefs } from '../routes/prefs.js';
+import {
+  closeIdleSessionSlots,
+  readLastTurnAssistantText,
+  registerSessionRuntimeHooks,
+  retireRunningPermissiveSlots,
+} from '../routes/chat.js';
+import { findSessionFile, readSessionTitles } from './session-reader.js';
+import {
+  hasSentTargetInTurn,
+  sendSideBranchReport,
+} from './xsession.js';
+
+export const SIDE_BRANCH_LIMIT_PER_PARENT = 20;
+export const SIDE_BRANCH_LIMIT_TOTAL = 2000;
+const STORE_VERSION = 1;
+const CORRUPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const MISSING_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+const SWEEP_MIN_INTERVAL_MS = 10 * 60 * 1000;
+const SINGLE_BRANCH_COOLDOWN_MS = 10_000;
+const FALLBACK_JSONL_DELAY_MS = 150;
+const REPORT_MAX_BYTES = 16 * 1024;
+const POISON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const FORKABLE_TYPES = new Set(['user', 'assistant', 'attachment', 'system', 'progress']);
+const PROJECT_HASH_RE = /^(?!\.+$)[A-Za-z0-9._-]{1,300}$/;
+
+const PUBLIC_NOTIFY_STATES = new Set(['delivered', 'queued', 'card', 'skipped', 'failed']);
+
+export class SideBranchStorageError extends Error {
+  constructor(message, cause = null) {
+    super(message);
+    this.name = 'SideBranchStorageError';
+    this.code = 'STORAGE_WRITE_FAILED';
+    this.status = 500;
+    this.cause = cause;
+  }
+}
+
+function currentHomeKey() {
+  return path.resolve(homedir());
+}
+
+function guiDataDir(homeKey = currentHomeKey()) {
+  return path.join(homeKey, '.claude-gui');
+}
+
+function storeFilePath(homeKey = currentHomeKey()) {
+  return path.join(guiDataDir(homeKey), 'side-branches.json');
+}
+
+const cacheByHome = new Map(); // homeKey -> { loaded: boolean, branches: Object.create(null), lastSweepAt: number }
+const queuesByHome = new Map(); // homeKey -> Promise
+const inFlightNotifyTurnKeys = new Set();
+// 记录支线 notifyParent 从 false 切为 true 的时刻：防止在已产出 result 的 4s 去抖窗口内打开开关时追溯补发上一回合。
+const notifyEnabledAtBySid = new Map();
+
+function getCacheEntry(homeKey = currentHomeKey()) {
+  let entry = cacheByHome.get(homeKey);
+  if (!entry) {
+    entry = { loaded: false, branches: Object.create(null), lastSweepAt: 0 };
+    cacheByHome.set(homeKey, entry);
+  }
+  return entry;
+}
+
+function withSideBranchesQueue(fn, homeKey = currentHomeKey()) {
+  const prev = queuesByHome.get(homeKey) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  queuesByHome.set(homeKey, next.catch(() => {}));
+  return next;
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function cleanNotifyStatus(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!PUBLIC_NOTIFY_STATES.has(raw.state)) return null;
+  const at = typeof raw.at === 'string' && !Number.isNaN(Date.parse(raw.at)) ? raw.at : new Date().toISOString();
+  return {
+    state: raw.state,
+    reason: typeof raw.reason === 'string' ? raw.reason : null,
+    messageId: typeof raw.messageId === 'string' && raw.messageId ? raw.messageId : null,
+    at,
+  };
+}
+
+function normalizeStoredRecord(rawKey, raw) {
+  if (POISON_KEYS.has(rawKey)) return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const sid = typeof raw.sessionId === 'string' ? raw.sessionId.toLowerCase() : '';
+  const pid = typeof raw.parentSessionId === 'string' ? raw.parentSessionId.toLowerCase() : '';
+  const fsid = typeof raw.forkedFromSessionId === 'string' ? raw.forkedFromSessionId.toLowerCase() : pid;
+  const ph = typeof raw.projectHash === 'string' ? raw.projectHash : '';
+  if (!SESSION_UUID_RE.test(sid) || !SESSION_UUID_RE.test(pid) || !SESSION_UUID_RE.test(fsid)) return null;
+  if (!PROJECT_HASH_RE.test(ph)) return null;
+  const forkedAtUuid = typeof raw.forkedAtUuid === 'string' && SESSION_UUID_RE.test(raw.forkedAtUuid)
+    ? raw.forkedAtUuid
+    : null;
+  const parentPermissionMode = typeof raw.parentPermissionMode === 'string' && permissionClass(raw.parentPermissionMode)
+    ? raw.parentPermissionMode
+    : 'default';
+  const maxPermissionClass = raw.maxPermissionClass === 'permissive' ? 'permissive' : 'guarded';
+  const nowIso = new Date().toISOString();
+  const createdAt = typeof raw.createdAt === 'string' && !Number.isNaN(Date.parse(raw.createdAt)) ? raw.createdAt : nowIso;
+  const updatedAt = typeof raw.updatedAt === 'string' && !Number.isNaN(Date.parse(raw.updatedAt)) ? raw.updatedAt : createdAt;
+  const missingSince = typeof raw.missingSince === 'number' && Number.isFinite(raw.missingSince) ? raw.missingSince : null;
+  const lastNotifiedAt = typeof raw.lastNotifiedAt === 'number' && Number.isFinite(raw.lastNotifiedAt) ? raw.lastNotifiedAt : null;
+  const lastNotifiedTurnKey = typeof raw.lastNotifiedTurnKey === 'string' && raw.lastNotifiedTurnKey ? raw.lastNotifiedTurnKey : null;
+  return {
+    sessionId: sid,
+    parentSessionId: pid,
+    forkedFromSessionId: fsid,
+    projectHash: ph,
+    forkedAtUuid,
+    parentPermissionMode,
+    maxPermissionClass,
+    notifyParent: raw.notifyParent === true,
+    noTools: raw.noTools === true,
+    createdAt,
+    updatedAt,
+    lastNotifyStatus: cleanNotifyStatus(raw.lastNotifyStatus),
+    lastNotifiedTurnKey,
+    lastNotifiedAt,
+    missingSince,
+  };
+}
+
+/** 严格公开投影白名单：仅导出对外契约的 12 个字段，剔除内部幂等/冷却/缺失清理记账字段。 */
+export function publicBranchMeta(rec) {
+  if (!rec || typeof rec !== 'object') return null;
+  return {
+    sessionId: rec.sessionId,
+    parentSessionId: rec.parentSessionId,
+    forkedFromSessionId: rec.forkedFromSessionId,
+    projectHash: rec.projectHash,
+    forkedAtUuid: rec.forkedAtUuid ?? null,
+    parentPermissionMode: rec.parentPermissionMode || 'default',
+    maxPermissionClass: rec.maxPermissionClass === 'permissive' ? 'permissive' : 'guarded',
+    notifyParent: rec.notifyParent === true,
+    noTools: rec.noTools === true,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+    lastNotifyStatus: cleanNotifyStatus(rec.lastNotifyStatus),
+  };
+}
+
+/**
+ * 标题校验与清洗（严格顺序）：
+ * 1. null / undefined 视作省略（title: null，回退默认命名）；
+ * 2. 非字符串或原始码点长度 > 200 立即返回 { ok: false }（路由返 400）；
+ * 3. 清洗控制字符与行/段分隔符后 trim()，空串回退 title: null。
+ */
+export function sanitizeBranchTitle(raw) {
+  if (raw === undefined || raw === null) return { ok: true, title: null };
+  if (typeof raw !== 'string') return { ok: false, title: null };
+  let cpCount = 0;
+  for (const _ of raw) { // eslint-disable-line no-unused-vars
+    cpCount += 1;
+    if (cpCount > 200) return { ok: false, title: null };
+  }
+  const cleaned = raw.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ').trim();
+  return { ok: true, title: cleaned || null };
+}
+
+/** 权限上限校验：非放任档（guarded）支线禁止提升至放任档（permissive）。 */
+export function checkBranchPermissionCeiling(branch, effectiveMode) {
+  if (!branch) return { ok: true };
+  if (branch.maxPermissionClass === 'guarded' && permissionClass(effectiveMode) === 'permissive') {
+    return {
+      ok: false,
+      status: 403,
+      code: 'SIDE_BRANCH_PERMISSION_EXCEEDED',
+      error: '支线会话的权限档位不能超越所属主会话的权限类别',
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * 防套娃单层扁平上溯并检测环路：
+ * 返回 { rootId, hops, cycle, chain }（全部小写）。
+ */
+export function resolveRootParent(sourceSid, branchesMap) {
+  const start = String(sourceSid || '').toLowerCase();
+  if (!start) return { rootId: '', hops: 0, cycle: false, chain: [] };
+  const visited = new Set([start]);
+  const chain = [start];
+  let cur = start;
+  let hops = 0;
+  while (branchesMap && Object.prototype.hasOwnProperty.call(branchesMap, cur)) {
+    const rec = branchesMap[cur];
+    const nextParent = typeof rec?.parentSessionId === 'string' ? rec.parentSessionId.toLowerCase() : '';
+    if (!nextParent) break;
+    if (visited.has(nextParent)) {
+      return { rootId: cur, hops, cycle: true, chain };
+    }
+    visited.add(nextParent);
+    chain.push(nextParent);
+    cur = nextParent;
+    hops += 1;
+  }
+  return { rootId: cur, hops, cycle: false, chain };
+}
+
+const SUMMARY_END_TAG_RE = /([<＜﹤‹\u2329\u27e8\u3008\u2039\ufe64])(\s*[\/／∕⁄]\s*[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]*支[\s\u200B-\u200F\u2060\uFEFF]*线[\s\u200B-\u200F\u2060\uFEFF]*对[\s\u200B-\u200F\u2060\uFEFF]*话\s*[>＞﹥›\u232a\u27e9\u3009\u203a\ufe65])/giu;
+
+/** 中和支线转写中的 `</支线对话>` 及其空白/全角/零宽变体（幂等）。 */
+export function neutralizeSummaryTranscript(text) {
+  const src = String(text ?? '');
+  return src.replace(SUMMARY_END_TAG_RE, (_m, lt, rest) => `${lt}\\${rest}`);
+}
+
+const isConvRecord = (r) => (
+  Boolean(r)
+  && (r.type === 'user' || r.type === 'assistant')
+  && r.isSidechain !== true
+  && r.isMeta !== true
+  && !r.teamName
+);
+
+/**
+ * 统一前缀平衡安全截断扫描算法：
+ * 1. 沿活跃叶节点的 parentUuid/logicalParentUuid 构建唯一活跃消息链 chain（跳过废弃旧分支与侧链）；
+ * 2. 若传 explicitUpToUuid：全文件缺失返 ANCHOR_NOT_FOUND，不在活跃链返 FORK_ANCHOR_OFF_BRANCH；
+ * 3. 从 0..limitIdx 维护未闭合 tool_use 集合 openToolUses，记录最靠后满足 openToolUses.size === 0 的可分叉节点；
+ * 4. 末端闭合则精确采用（未传锚点走整份，传了走 exactCutoff:true）；未闭合则回退至 lastBalancedUuid（exactCutoff:true, trimmedInFlightTurn:true）。
+ */
+export function findSafeBranchAnchor(records, explicitUpToUuid = null) {
+  const list = Array.isArray(records) ? records.filter((r) => r && typeof r === 'object' && !Array.isArray(r)) : [];
+  if (list.length === 0) return { ok: false, errorCode: 'SESSION_EMPTY' };
+
+  const byUuid = new Map();
+  const byUuidLower = new Map();
+  let activeLeaf = null;
+
+  for (const r of list) {
+    if (typeof r.uuid === 'string' && r.uuid) {
+      if (!byUuid.has(r.uuid)) byUuid.set(r.uuid, r);
+      const low = r.uuid.toLowerCase();
+      if (!byUuidLower.has(low)) byUuidLower.set(low, r);
+    }
+    if (isConvRecord(r) && typeof r.uuid === 'string' && r.uuid) {
+      activeLeaf = r;
+    }
+  }
+
+  if (!activeLeaf) return { ok: false, errorCode: 'SESSION_EMPTY' };
+
+  // 沿活跃叶节点向上回溯唯一活跃链（支持 compact_boundary 的 logicalParentUuid）
+  const revChain = [];
+  const seen = new Set();
+  for (let cur = activeLeaf; cur && typeof cur.uuid === 'string' && !seen.has(cur.uuid); ) {
+    seen.add(cur.uuid);
+    revChain.push(cur);
+    const nextId = typeof cur.parentUuid === 'string' && cur.parentUuid
+      ? cur.parentUuid
+      : (typeof cur.logicalParentUuid === 'string' && cur.logicalParentUuid ? cur.logicalParentUuid : null);
+    if (!nextId) break;
+    cur = byUuid.get(nextId) || byUuidLower.get(nextId.toLowerCase()) || null;
+  }
+  const chain = revChain.reverse();
+
+  let limitIdx = chain.length - 1;
+  if (explicitUpToUuid !== null && explicitUpToUuid !== undefined) {
+    const targetRaw = String(explicitUpToUuid);
+    const targetLow = targetRaw.toLowerCase();
+    const targetRec = byUuid.get(targetRaw) || byUuidLower.get(targetLow) || null;
+    if (!targetRec) {
+      return { ok: false, errorCode: 'ANCHOR_NOT_FOUND' };
+    }
+    const idx = chain.findIndex((r) => typeof r.uuid === 'string' && r.uuid.toLowerCase() === targetLow);
+    if (idx < 0) {
+      return { ok: false, errorCode: 'FORK_ANCHOR_OFF_BRANCH' };
+    }
+    limitIdx = idx;
+  }
+
+  const openToolUses = new Set();
+  let lastBalancedUuid = null;
+  let hasConvMessage = false;
+
+  for (let i = 0; i <= limitIdx; i += 1) {
+    const r = chain[i];
+    if (r.type === 'assistant') {
+      hasConvMessage = true;
+      const content = r.message?.content;
+      if (Array.isArray(content)) {
+        for (const blk of content) {
+          if (blk && blk.type === 'tool_use' && typeof blk.id === 'string' && blk.id) {
+            openToolUses.add(blk.id);
+          }
+        }
+      }
+    } else if (r.type === 'user') {
+      hasConvMessage = true;
+      const content = r.message?.content;
+      if (Array.isArray(content)) {
+        for (const blk of content) {
+          if (blk && blk.type === 'tool_result' && typeof blk.tool_use_id === 'string' && blk.tool_use_id) {
+            openToolUses.delete(blk.tool_use_id);
+          }
+        }
+      }
+    }
+    if (openToolUses.size === 0 && hasConvMessage && FORKABLE_TYPES.has(r.type) && typeof r.uuid === 'string' && r.uuid) {
+      lastBalancedUuid = r.uuid;
+    }
+  }
+
+  if (!hasConvMessage) return { ok: false, errorCode: 'SESSION_EMPTY' };
+
+  if (openToolUses.size === 0) {
+    if (explicitUpToUuid !== null && explicitUpToUuid !== undefined) {
+      return {
+        ok: true,
+        upToUuid: chain[limitIdx].uuid,
+        exactCutoff: true,
+        trimmedInFlightTurn: false,
+      };
+    }
+    return {
+      ok: true,
+      upToUuid: null,
+      exactCutoff: false,
+      trimmedInFlightTurn: false,
+    };
+  }
+
+  if (!lastBalancedUuid) {
+    return { ok: false, errorCode: 'SESSION_EMPTY' };
+  }
+  return {
+    ok: true,
+    upToUuid: lastBalancedUuid,
+    exactCutoff: true,
+    trimmedInFlightTurn: true,
+  };
+}
+
+/**
+ * 槽已回收时的回退提取：仅在最后一条真实用户输入记录（isRealUserQuestion）之后提取末条助手文本，
+ * 若无有效文本则返回空串，绝不跨回合捞取上一轮旧助手回复。
+ */
+export function extractLastTurnAssistantTextFromRecords(records, maxBytes = REPORT_MAX_BYTES) {
+  const list = Array.isArray(records) ? records.filter((r) => r && typeof r === 'object') : [];
+  let lastUserIdx = -1;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (isRealUserQuestion(list[i]) && list[i].isSidechain !== true) {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx < 0) return '';
+  for (let i = list.length - 1; i > lastUserIdx; i -= 1) {
+    const r = list[i];
+    if (r.type !== 'assistant' || r.isSidechain === true) continue;
+    const content = r.message?.content;
+    let text = '';
+    if (typeof content === 'string') {
+      text = content.trim();
+    } else if (Array.isArray(content)) {
+      text = content
+        .filter((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.trim())
+        .map((b) => b.text)
+        .join('\n')
+        .trim();
+    }
+    if (text) return truncateUtf8ByCodePoints(text, maxBytes);
+  }
+  return '';
+}
+
+export function truncateUtf8ByCodePoints(text, maxBytes) {
+  const s = String(text ?? '');
+  if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+  let bytes = 0;
+  let out = '';
+  for (const ch of s) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (bytes + b > maxBytes) break;
+    out += ch;
+    bytes += b;
+  }
+  return out;
+}
+
+/** 确保 ~/.claude-gui/empty-mcp.json（0600 静态空 MCP 配置文件）存在，返回绝对路径。 */
+export async function ensureEmptyMcpConfigFile() {
+  const homeKey = currentHomeKey();
+  const target = path.join(guiDataDir(homeKey), 'empty-mcp.json');
+  const expected = '{"mcpServers":{}}\n';
+  try {
+    const cur = await readFile(target, 'utf8');
+    if (cur === expected) return target;
+  } catch { /* 不存在或需重建 */ }
+  await atomicWriteText(target, expected, { mode: 0o600, dirMode: 0o700 });
+  return target;
+}
+
+async function cleanupOldCorruptBackups(dir) {
+  let names;
+  try { names = await readdir(dir); } catch { return; }
+  const cutoff = Date.now() - CORRUPT_RETENTION_MS;
+  for (const name of names) {
+    if (!name.startsWith('side-branches.json.corrupt-')) continue;
+    const full = path.join(dir, name);
+    try {
+      const st = await lstat(full);
+      if (st.isFile() && st.mtimeMs < cutoff) await unlink(full);
+    } catch { /* best-effort */ }
+  }
+}
+
+async function persistBranchesUnlocked(branches, homeKey) {
+  const filePath = storeFilePath(homeKey);
+  const plain = {};
+  for (const k of Object.keys(branches)) {
+    if (POISON_KEYS.has(k)) continue;
+    plain[k] = branches[k];
+  }
+  try {
+    await atomicWriteJson(filePath, { version: STORE_VERSION, branches: plain }, { mode: 0o600, dirMode: 0o700 });
+  } catch (err) {
+    throw new SideBranchStorageError('支线元数据写入失败', err);
+  }
+}
+
+function parseBranchesJsonStrict(rawText) {
+  const cleaned = rawText.replace(/^\uFEFF/, '');
+  const parsed = JSON.parse(cleaned);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new SyntaxError('root is not object');
+  }
+  if (parsed.branches !== undefined && (!parsed.branches || typeof parsed.branches !== 'object' || Array.isArray(parsed.branches))) {
+    throw new SyntaxError('branches field is not object');
+  }
+  const map = Object.create(null);
+  const rawBranches = parsed.branches || {};
+  for (const key of Object.keys(rawBranches)) {
+    if (POISON_KEYS.has(key)) continue;
+    const norm = normalizeStoredRecord(key, rawBranches[key]);
+    if (norm) map[norm.sessionId] = norm;
+  }
+  return map;
+}
+
+async function quarantineCorruptFile(filePath, rawBytes) {
+  const dir = path.dirname(filePath);
+  const backupPath = path.join(dir, `side-branches.json.corrupt-${Date.now()}`);
+  let quarantined = false;
+  try {
+    await rename(filePath, backupPath);
+    quarantined = true;
+  } catch {
+    try {
+      await atomicWriteText(backupPath, rawBytes, { mode: 0o600, dirMode: 0o700 });
+      quarantined = true;
+    } catch (e) {
+      console.warn(`[side-branches] 损坏文件隔离失败 code=${e?.code || e?.name || 'ERR'}`);
+    }
+  }
+  if (quarantined && process.platform !== 'win32') {
+    await chmod(backupPath, 0o600).catch(() => {});
+  }
+  return quarantined ? backupPath : null;
+}
+
+async function loadUnlocked(homeKey) {
+  const entry = getCacheEntry(homeKey);
+  if (entry.loaded) return entry;
+
+  const dir = guiDataDir(homeKey);
+  const filePath = storeFilePath(homeKey);
+  await cleanupOldCorruptBackups(dir).catch(() => {});
+
+  let rawText;
+  try {
+    rawText = await readFile(filePath, 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      entry.branches = Object.create(null);
+      entry.loaded = true;
+      return entry;
+    }
+    throw new SideBranchStorageError('支线元数据读取失败', err);
+  }
+
+  try {
+    entry.branches = parseBranchesJsonStrict(rawText);
+    entry.loaded = true;
+    return entry;
+  } catch {
+    // 锁内 100ms 二次重读确认，避免瞬时外部半写误判
+    await sleep(100);
+    let secondText;
+    try {
+      secondText = await readFile(filePath, 'utf8');
+    } catch (err2) {
+      if (err2?.code === 'ENOENT') {
+        entry.branches = Object.create(null);
+        entry.loaded = true;
+        return entry;
+      }
+      throw new SideBranchStorageError('支线元数据二次读取失败', err2);
+    }
+    try {
+      entry.branches = parseBranchesJsonStrict(secondText);
+      entry.loaded = true;
+      return entry;
+    } catch {
+      await quarantineCorruptFile(filePath, secondText);
+      const empty = Object.create(null);
+      await persistBranchesUnlocked(empty, homeKey);
+      entry.branches = empty;
+      entry.loaded = true;
+      console.warn('[side-branches] 检测到损坏的持久化文件，已按 0600 隔离留存并重建空表');
+      return entry;
+    }
+  }
+}
+
+/** 启动预热加载（可指定 swallowReadError: true 避免不可读文件阻断服务启动）。 */
+export async function loadSideBranches({ swallowReadError = false } = {}) {
+  const homeKey = currentHomeKey();
+  try {
+    return await withSideBranchesQueue(() => loadUnlocked(homeKey), homeKey);
+  } catch (err) {
+    if (swallowReadError) {
+      console.warn(`[side-branches] 启动预热读取失败（将在请求时重试，绝不覆写原文件）: ${err?.cause?.code || err?.code || err?.message}`);
+      return null;
+    }
+    throw err;
+  }
+}
+
+/** 业务路径兜底加载：已加载时零磁盘 I/O，未加载时进串行队列加载；不可读时抛 500 STORAGE_WRITE_FAILED。 */
+export async function ensureSideBranchesLoaded() {
+  const homeKey = currentHomeKey();
+  const entry = getCacheEntry(homeKey);
+  if (entry.loaded) return entry;
+  return withSideBranchesQueue(() => loadUnlocked(homeKey), homeKey);
+}
+
+/** 同步热路径判定（供 session-reader listSessions 零 I/O 豁免 < 3 行过滤）。 */
+export function hasSideBranchSync(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return false;
+  const entry = cacheByHome.get(currentHomeKey());
+  if (!entry || !entry.loaded) return false;
+  return Object.prototype.hasOwnProperty.call(entry.branches, sessionId.toLowerCase());
+}
+
+/** 同步读取当前 HOME 缓存的指定父会话已登记支线数（须在 ensureSideBranchesLoaded 之后调用）。 */
+export function countBranchesForParentSync(parentSessionId) {
+  const pid = String(parentSessionId || '').toLowerCase();
+  const entry = getCacheEntry(currentHomeKey());
+  let count = 0;
+  for (const k of Object.keys(entry.branches)) {
+    if (entry.branches[k]?.parentSessionId === pid) count += 1;
+  }
+  return count;
+}
+
+/** 同步读取当前 HOME 缓存的全机已登记支线总数（须在 ensureSideBranchesLoaded 之后调用）。 */
+export function totalBranchCountSync() {
+  const entry = getCacheEntry(currentHomeKey());
+  return Object.keys(entry.branches).length;
+}
+
+/** 同步获取内存只读快照（须在 ensureSideBranchesLoaded 之后调用）。 */
+export function getBranchesSnapshotSync() {
+  const entry = getCacheEntry(currentHomeKey());
+  return entry.branches;
+}
+
+export async function getSideBranchAsync(sessionId) {
+  if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return null;
+  const entry = await ensureSideBranchesLoaded();
+  const rec = entry.branches[sessionId.toLowerCase()];
+  return rec ? { ...rec, lastNotifyStatus: rec.lastNotifyStatus ? { ...rec.lastNotifyStatus } : null } : null;
+}
+
+export async function listSideBranches({ projectHash = null, parentSessionId = null } = {}) {
+  const entry = await ensureSideBranchesLoaded();
+  const targetParent = parentSessionId ? String(parentSessionId).toLowerCase() : null;
+  const out = {};
+  for (const sid of Object.keys(entry.branches)) {
+    const rec = entry.branches[sid];
+    if (!rec) continue;
+    if (projectHash && rec.projectHash !== projectHash) continue;
+    if (targetParent && rec.parentSessionId !== targetParent) continue;
+    out[sid] = publicBranchMeta(rec);
+  }
+  return out;
+}
+
+export async function registerSideBranch(record) {
+  const homeKey = currentHomeKey();
+  const created = await withSideBranchesQueue(async () => {
+    const entry = await loadUnlocked(homeKey);
+    const norm = normalizeStoredRecord(record?.sessionId, record);
+    if (!norm) throw new Error('invalid side branch record');
+    const nextBranches = Object.assign(Object.create(null), entry.branches);
+    nextBranches[norm.sessionId] = norm;
+    await persistBranchesUnlocked(nextBranches, homeKey);
+    entry.branches = nextBranches;
+    return norm;
+  }, homeKey);
+  const pub = publicBranchMeta(created);
+  broadcast({ type: 'side-branches:delta', op: 'upsert', branch: pub });
+  return pub;
+}
+
+export async function updateSideBranch(sessionId, mutatorOrPatch, { broadcastDelta = true } = {}) {
+  if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return null;
+  const sid = sessionId.toLowerCase();
+  const homeKey = currentHomeKey();
+  const updated = await withSideBranchesQueue(async () => {
+    const entry = await loadUnlocked(homeKey);
+    const cur = entry.branches[sid];
+    if (!cur) return null;
+    const draft = { ...cur, lastNotifyStatus: cur.lastNotifyStatus ? { ...cur.lastNotifyStatus } : null };
+    if (typeof mutatorOrPatch === 'function') {
+      const res = mutatorOrPatch(draft);
+      if (res === false) return { unchanged: true, rec: cur };
+    } else if (mutatorOrPatch && typeof mutatorOrPatch === 'object') {
+      if (typeof mutatorOrPatch.notifyParent === 'boolean') draft.notifyParent = mutatorOrPatch.notifyParent;
+      if (typeof mutatorOrPatch.noTools === 'boolean') draft.noTools = mutatorOrPatch.noTools;
+      if (typeof mutatorOrPatch.parentPermissionMode === 'string') draft.parentPermissionMode = mutatorOrPatch.parentPermissionMode;
+      if (mutatorOrPatch.maxPermissionClass === 'guarded' || mutatorOrPatch.maxPermissionClass === 'permissive') {
+        draft.maxPermissionClass = mutatorOrPatch.maxPermissionClass;
+      }
+      if ('lastNotifyStatus' in mutatorOrPatch) draft.lastNotifyStatus = cleanNotifyStatus(mutatorOrPatch.lastNotifyStatus);
+      if ('lastNotifiedTurnKey' in mutatorOrPatch) draft.lastNotifiedTurnKey = mutatorOrPatch.lastNotifiedTurnKey;
+      if ('lastNotifiedAt' in mutatorOrPatch) draft.lastNotifiedAt = mutatorOrPatch.lastNotifiedAt;
+      if ('missingSince' in mutatorOrPatch) draft.missingSince = mutatorOrPatch.missingSince;
+    }
+    draft.updatedAt = new Date().toISOString();
+    const norm = normalizeStoredRecord(sid, draft);
+    const nextBranches = Object.assign(Object.create(null), entry.branches);
+    nextBranches[sid] = norm;
+    await persistBranchesUnlocked(nextBranches, homeKey);
+    entry.branches = nextBranches;
+    if (cur.notifyParent !== true && norm.notifyParent === true) {
+      notifyEnabledAtBySid.set(sid, Date.now());
+    } else if (norm.notifyParent !== true) {
+      notifyEnabledAtBySid.delete(sid);
+    }
+    return { unchanged: false, rec: norm };
+  }, homeKey);
+
+  if (!updated) return null;
+  const pub = publicBranchMeta(updated.rec);
+  if (!updated.unchanged && broadcastDelta) {
+    broadcast({ type: 'side-branches:delta', op: 'upsert', branch: pub });
+  }
+  return pub;
+}
+
+export async function removeSideBranch(sessionId) {
+  if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return false;
+  const sid = sessionId.toLowerCase();
+  const homeKey = currentHomeKey();
+  const removed = await withSideBranchesQueue(async () => {
+    const entry = await loadUnlocked(homeKey);
+    if (!Object.prototype.hasOwnProperty.call(entry.branches, sid)) return false;
+    const nextBranches = Object.assign(Object.create(null), entry.branches);
+    delete nextBranches[sid];
+    await persistBranchesUnlocked(nextBranches, homeKey);
+    entry.branches = nextBranches;
+    return true;
+  }, homeKey);
+  if (removed) {
+    notifyEnabledAtBySid.delete(sid);
+    broadcast({ type: 'side-branches:delta', op: 'remove', sessionId: sid });
+  }
+  return removed;
+}
+
+/**
+ * 统一解绑语义：彻底移除全部 parentSessionId === parentSid 的映射条目（支线历史 .jsonl 完好保留，升格为普通独立顶层会话），
+ * 并广播 side-branches:delta detach 事件。
+ */
+export async function detachChildrenOf(parentSessionId) {
+  if (typeof parentSessionId !== 'string' || !SESSION_UUID_RE.test(parentSessionId)) return [];
+  const pid = parentSessionId.toLowerCase();
+  const homeKey = currentHomeKey();
+  const detachedIds = await withSideBranchesQueue(async () => {
+    const entry = await loadUnlocked(homeKey);
+    const ids = [];
+    for (const sid of Object.keys(entry.branches)) {
+      if (entry.branches[sid]?.parentSessionId === pid) ids.push(sid);
+    }
+    if (ids.length === 0) return [];
+    const nextBranches = Object.assign(Object.create(null), entry.branches);
+    for (const sid of ids) delete nextBranches[sid];
+    await persistBranchesUnlocked(nextBranches, homeKey);
+    entry.branches = nextBranches;
+    return ids;
+  }, homeKey);
+  if (detachedIds.length > 0) {
+    for (const sid of detachedIds) notifyEnabledAtBySid.delete(sid);
+    broadcast({ type: 'side-branches:delta', op: 'detach', parentSessionId: pid, detachedIds });
+  }
+  return detachedIds;
+}
+
+/** 后台惰性巡检：仅 ENOENT 记 missingSince，满 7 天清理，复现清零（并发 <= 3，>= 10 分钟限流）。 */
+export async function sweepMissingSideBranches({ force = false } = {}) {
+  const homeKey = currentHomeKey();
+  const entry = getCacheEntry(homeKey);
+  const now = Date.now();
+  if (!force && now - entry.lastSweepAt < SWEEP_MIN_INTERVAL_MS) return;
+  entry.lastSweepAt = now;
+
+  let snapshot;
+  try {
+    await ensureSideBranchesLoaded();
+    snapshot = Object.values(entry.branches).map((r) => ({
+      sessionId: r.sessionId,
+      projectHash: r.projectHash,
+      missingSince: r.missingSince,
+    }));
+  } catch {
+    return;
+  }
+  if (snapshot.length === 0) return;
+
+  const projectsDir = path.join(homeKey, '.claude', 'projects');
+  const results = [];
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < snapshot.length) {
+      const item = snapshot[cursor++];
+      const file = path.join(projectsDir, item.projectHash, `${item.sessionId}.jsonl`);
+      try {
+        await stat(file);
+        if (item.missingSince !== null) results.push({ sid: item.sessionId, op: 'clear' });
+      } catch (e) {
+        if (e?.code === 'ENOENT') {
+          if (item.missingSince === null) {
+            results.push({ sid: item.sessionId, op: 'mark', at: now });
+          } else if (now - item.missingSince >= MISSING_RETENTION_MS) {
+            results.push({ sid: item.sessionId, op: 'delete' });
+          }
+        }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(3, snapshot.length) }, worker));
+  if (results.length === 0) return;
+
+  const removedIds = [];
+  await withSideBranchesQueue(async () => {
+    const curEntry = await loadUnlocked(homeKey);
+    const nextBranches = Object.assign(Object.create(null), curEntry.branches);
+    let dirty = false;
+    for (const r of results) {
+      const cur = nextBranches[r.sid];
+      if (!cur) continue;
+      if (r.op === 'delete') {
+        delete nextBranches[r.sid];
+        removedIds.push(r.sid);
+        dirty = true;
+      } else if (r.op === 'mark' && cur.missingSince === null) {
+        nextBranches[r.sid] = { ...cur, missingSince: r.at };
+        dirty = true;
+      } else if (r.op === 'clear' && cur.missingSince !== null) {
+        nextBranches[r.sid] = { ...cur, missingSince: null };
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      await persistBranchesUnlocked(nextBranches, homeKey);
+      curEntry.branches = nextBranches;
+    }
+  }, homeKey).catch(() => {});
+
+  for (const sid of removedIds) {
+    broadcast({ type: 'side-branches:delta', op: 'remove', sessionId: sid });
+  }
+}
+
+async function hasArchivedSidecar(jsonlFile) {
+  if (!jsonlFile) return false;
+  try {
+    const st = await lstat(`${jsonlFile}.archived`);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function resolveSessionDisplayTitle(sessionId, projectHash) {
+  try {
+    const prefs = await loadPrefs();
+    const custom = prefs?.customTitles?.[sessionId] || prefs?.customTitles?.[sessionId.toLowerCase()];
+    if (typeof custom === 'string' && custom.trim()) return custom.trim();
+    const autoT = prefs?.autoTitles?.[sessionId] || prefs?.autoTitles?.[sessionId.toLowerCase()];
+    if (typeof autoT === 'string' && autoT.trim()) return autoT.trim();
+  } catch { /* 忽略 */ }
+  try {
+    const file = await findSessionFile(sessionId, { projectHash, strictProjectHash: true, rejectSymlink: true });
+    if (file) {
+      const t = await readSessionTitles(file);
+      if (t.customTitle) return t.customTitle;
+      if (t.aiTitle) return t.aiTitle;
+    }
+  } catch { /* 忽略 */ }
+  return null;
+}
+
+// ── M3 运行时钩子：父会话收紧联动 + 回合完成跨会话自动汇报（9 重安全铁闸） ─────────
+
+async function onSideBranchModeChange({ sessionId, mode } = {}) {
+  if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return;
+  const newClass = permissionClass(mode);
+  if (newClass !== 'guarded') return;
+  const pid = sessionId.toLowerCase();
+  const homeKey = currentHomeKey();
+
+  let tightenedChildren = [];
+  try {
+    tightenedChildren = await withSideBranchesQueue(async () => {
+      const entry = await loadUnlocked(homeKey);
+      const changed = [];
+      const nextBranches = Object.assign(Object.create(null), entry.branches);
+      const nowIso = new Date().toISOString();
+      for (const sid of Object.keys(nextBranches)) {
+        const rec = nextBranches[sid];
+        if (!rec || rec.parentSessionId !== pid) continue;
+        if (rec.maxPermissionClass === 'permissive' || rec.parentPermissionMode !== mode) {
+          const nextRec = {
+            ...rec,
+            parentPermissionMode: mode,
+            maxPermissionClass: 'guarded',
+            updatedAt: nowIso,
+          };
+          nextBranches[sid] = nextRec;
+          changed.push(nextRec);
+        }
+      }
+      if (changed.length > 0) {
+        await persistBranchesUnlocked(nextBranches, homeKey);
+        entry.branches = nextBranches;
+      }
+      return changed;
+    }, homeKey);
+  } catch (e) {
+    console.warn(`[side-branches] 父会话收紧联动更新支线失败: ${e?.code || e?.message || e}`);
+    return;
+  }
+
+  for (const child of tightenedChildren) {
+    // 仅关闭空闲宽权限槽，对运行中宽权限槽打标 retireAfterTurn（回合自然结束后不再复用，绝不中断运行中回合）
+    try { closeIdleSessionSlots(child.sessionId); } catch {}
+    try { retireRunningPermissiveSlots(child.sessionId); } catch {}
+    broadcast({ type: 'side-branches:delta', op: 'upsert', branch: publicBranchMeta(child) });
+  }
+}
+
+async function onSideBranchTurnEnd(info) {
+  // 闸 4 & 闸 9：排除自动化回合，仅有效完成（completed）触发
+  if (!info || info.tag?.automationRunId) return;
+  if (info.outcome !== 'completed') return;
+  if (typeof info.sessionId !== 'string' || !SESSION_UUID_RE.test(info.sessionId)) return;
+
+  // 闸 4：幂等键构造（无可靠标识时保守跳过，杜绝 undefined:0 碰撞）
+  const turnKey = info.runId
+    ? `${info.runId}:${info.turnEpoch | 0}`
+    : (info.pid && info.startedAt ? `pid:${info.pid}:${info.turnEpoch | 0}:${info.startedAt}` : null);
+  if (!turnKey) return;
+
+  const dedupKey = `${info.sessionId.toLowerCase()}|${turnKey}`;
+  if (inFlightNotifyTurnKeys.has(dedupKey)) return;
+  inFlightNotifyTurnKeys.add(dedupKey);
+
+  try {
+    let branch;
+    try {
+      branch = await getSideBranchAsync(info.sessionId);
+    } catch {
+      return;
+    }
+    if (!branch || branch.notifyParent !== true) return;
+    if (branch.lastNotifiedTurnKey === turnKey) return;
+    // 防追溯补发：若本回合 CLI 产出 result 时 notifyParent 仍为关、在 4s 空闲去抖窗口内才被开启，则跳过本回合，仅对之后新回合生效
+    const enabledAt = notifyEnabledAtBySid.get(branch.sessionId);
+    if (typeof enabledAt === 'number' && typeof info.resultAt === 'number' && enabledAt > info.resultAt) {
+      return;
+    }
+
+    const recordNotifyOutcome = async ({ state, reason, messageId, deliveredSuccess }) => {
+      const at = new Date().toISOString();
+      await updateSideBranch(branch.sessionId, (draft) => {
+        draft.lastNotifiedTurnKey = turnKey;
+        draft.lastNotifyStatus = { state, reason: reason ?? null, messageId: messageId ?? null, at };
+        // 闸 8：仅实际投递入箱成功时更新冷却戳，所有跳过/失败态绝不刷冷却戳
+        if (deliveredSuccess) draft.lastNotifiedAt = Date.now();
+      }).catch(() => {});
+    };
+
+    // 闸 1：跨会话总开关关闭时立即跳过（不扣扇入配额、不刷冷却戳）
+    if (!readXsEnabledSync()) {
+      await recordNotifyOutcome({ state: 'skipped', reason: 'XS_DISABLED', messageId: null, deliveredSuccess: false });
+      return;
+    }
+
+    // 闸 2：二次复核最新支线偏好与父会话存在/归档态（防 TOCTOU）
+    const fresh = await getSideBranchAsync(info.sessionId);
+    if (!fresh || fresh.notifyParent !== true) return;
+    if (fresh.lastNotifiedTurnKey === turnKey) return;
+    branch = fresh;
+
+    const parentFile = await findSessionFile(branch.parentSessionId, {
+      projectHash: branch.projectHash,
+      strictProjectHash: true,
+      rejectSymlink: true,
+    });
+    if (!parentFile) {
+      await recordNotifyOutcome({ state: 'skipped', reason: 'PARENT_DELETED', messageId: null, deliveredSuccess: false });
+      return;
+    }
+    if (await hasArchivedSidecar(parentFile)) {
+      await recordNotifyOutcome({ state: 'skipped', reason: 'PARENT_ARCHIVED', messageId: null, deliveredSuccess: false });
+      return;
+    }
+
+    // 闸 3：同回合内已主动通过跨会话工具向同一父会话发送过消息 -> 跳过防双发（不扣冷却/配额）
+    if (info.runId && hasSentTargetInTurn(info.runId, info.turnEpoch, branch.parentSessionId)) {
+      await recordNotifyOutcome({ state: 'skipped', reason: 'SAME_TURN_ALREADY_SENT', messageId: null, deliveredSuccess: false });
+      return;
+    }
+
+    // 闸 7：正文提取（优先本回合事件窗；槽命中空回复绝不回退 .jsonl；槽已回收才延迟 150ms 仅读末条真实 user 后助手文本）
+    const slotRead = readLastTurnAssistantText({
+      pid: info.pid,
+      runId: info.runId,
+      turnEpoch: info.turnEpoch,
+      maxBytes: REPORT_MAX_BYTES,
+    });
+    let replyText = '';
+    if (slotRead.foundSlot) {
+      replyText = String(slotRead.text || '').trim();
+    } else {
+      await sleep(FALLBACK_JSONL_DELAY_MS);
+      const branchFile = await findSessionFile(branch.sessionId, {
+        projectHash: branch.projectHash,
+        strictProjectHash: true,
+        rejectSymlink: true,
+      });
+      if (branchFile) {
+        try {
+          const recs = await parseJsonl(branchFile);
+          replyText = extractLastTurnAssistantTextFromRecords(recs, REPORT_MAX_BYTES);
+        } catch {
+          replyText = '';
+        }
+      }
+    }
+    if (!replyText) {
+      await recordNotifyOutcome({ state: 'skipped', reason: 'EMPTY_REPLY', messageId: null, deliveredSuccess: false });
+      return;
+    }
+
+    // 闸 8：单支线 10s 冷却（放在所有跳过态校验之后，避免跳过态误碰冷却）
+    if (typeof branch.lastNotifiedAt === 'number' && Date.now() - branch.lastNotifiedAt < SINGLE_BRANCH_COOLDOWN_MS) {
+      await recordNotifyOutcome({ state: 'skipped', reason: 'COOLDOWN', messageId: null, deliveredSuccess: false });
+      return;
+    }
+
+    const [branchTitle, parentTitle] = await Promise.all([
+      resolveSessionDisplayTitle(branch.sessionId, branch.projectHash),
+      resolveSessionDisplayTitle(branch.parentSessionId, branch.projectHash),
+    ]);
+
+    const reportRes = await sendSideBranchReport({
+      branch,
+      runId: info.runId || null,
+      pid: info.pid || null,
+      turnEpoch: info.turnEpoch | 0,
+      text: replyText,
+      branchTitle: branchTitle || '支线会话',
+      parentTitle: parentTitle || null,
+      parentProjectDir: info.cwd || null,
+    });
+
+    const deliveredSuccess = reportRes.state === 'delivered' || reportRes.state === 'queued' || reportRes.state === 'card';
+    await recordNotifyOutcome({
+      state: reportRes.state,
+      reason: reportRes.reason ?? null,
+      messageId: reportRes.messageId ?? null,
+      deliveredSuccess,
+    });
+  } catch (e) {
+    console.warn(`[side-branches] 自动汇报处理异常 sid=${String(info?.sessionId || '').slice(0, 12)}: ${e?.code || e?.message || e}`);
+  } finally {
+    inFlightNotifyTurnKeys.delete(dedupKey);
+  }
+}
+
+let unhookRuntime = null;
+let sweepTimer = null;
+
+/** 启动时挂载支线运行时钩子（turnEnd + modeChange）与低频惰性巡检。 */
+export function installSideBranchRuntime() {
+  if (!unhookRuntime) {
+    unhookRuntime = registerSessionRuntimeHooks({
+      turnEnd: (info) => { void onSideBranchTurnEnd(info); },
+      modeChange: (payload) => onSideBranchModeChange(payload),
+    });
+  }
+  if (!sweepTimer) {
+    sweepMissingSideBranches({ force: true }).catch(() => {});
+    sweepTimer = setInterval(() => {
+      sweepMissingSideBranches().catch(() => {});
+    }, SWEEP_MIN_INTERVAL_MS);
+    sweepTimer.unref?.();
+  }
+}
+
+export function _resetSideBranchesCacheForTest() {
+  cacheByHome.clear();
+  queuesByHome.clear();
+  inFlightNotifyTurnKeys.clear();
+  notifyEnabledAtBySid.clear();
+}

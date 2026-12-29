@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { MessageSquare, Minus, Send, Trash2, Loader2 } from './Icon.jsx';
+import { GitBranch, MessageSquare, Minus, Send, Trash2, Loader2 } from './Icon.jsx';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
@@ -22,13 +22,15 @@ const BTW_W = 360;
 const BTW_DOCK_W = 400;
 
 export default function BtwWindow({
-  thread, onSend, onClearThread,
+  thread, onSend, onClearThread, onPromoteToSideBranch,
   sessionKey, paneIsActive = true, suppressed = false, mobile = false, openSignal = 0, toggleSignal = 0, onUnreadChange,
 }) {
   const [collapsed, setCollapsed] = useState(true);
   const [pos, setPos] = useState(null);       // {left,top} pane-local px;null=默认右下角
   const [input, setInput] = useState('');
   const [lastSeen, setLastSeen] = useState(0);
+  const [promoting, setPromoting] = useState(false);
+  const [promoteError, setPromoteError] = useState('');
   const rootRef = useRef(null);
   const bodyRef = useRef(null);
   const dragRef = useRef(null);
@@ -53,6 +55,8 @@ export default function BtwWindow({
   useLayoutEffect(() => {
     setPos(null);
     setLastSeen(thread.filter((m) => !m.pending && !m.error).length);
+    setPromoteError('');
+    setPromoting(false);
     if (thread.length === 0) setCollapsed(true);
     atBottomRef.current = true; // 新会话展开时贴底跟随(#4)
     // 只在会话键变时跑;thread 每次渲染新引用,不入依赖(仅取初值)。
@@ -160,8 +164,28 @@ export default function BtwWindow({
     const q = input.trim();
     if (!q) return;
     setInput('');
+    setPromoteError('');
     setCollapsed(false);
     onSend(q);
+  };
+
+  const handlePromote = async () => {
+    if (pending || answered === 0 || promoting || typeof onPromoteToSideBranch !== 'function') return;
+    setPromoting(true);
+    setPromoteError('');
+    try {
+      const res = await onPromoteToSideBranch(thread);
+      if (res?.ok) {
+        // 严格顺序：仅当支线创建成功且承接草稿已写入后，才收起原旁问浮窗
+        setCollapsed(true);
+      } else {
+        setPromoteError(res?.error || '创建支线会话失败，请稍后重试');
+      }
+    } catch {
+      setPromoteError('创建支线会话失败，请稍后重试');
+    } finally {
+      setPromoting(false);
+    }
   };
 
   // 拖动:pointer 事件 + setPointerCapture(webview 惯例)。限制在 pane 内(clamp)。
@@ -232,6 +256,18 @@ export default function BtwWindow({
         <MessageSquare size={13} className="text-accent shrink-0" />
         <span className="text-[0.8125rem] font-body text-ink flex-1">旁问</span>
         <button
+          type="button"
+          data-testid="btw-promote-to-side-branch"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={handlePromote}
+          disabled={pending || answered === 0 || promoting || !onPromoteToSideBranch}
+          title={pending ? '旁问回答进行中，完成后可转为支线会话' : (answered === 0 ? '至少完成一条有效旁问后可转为支线会话' : '将本次旁问升级为持久化支线会话并承接问答草稿')}
+          className="shrink-0 h-6 px-2 rounded border border-accent/40 bg-accent/10 text-accent hover:bg-accent/15 disabled:opacity-40 disabled:cursor-not-allowed text-[0.75rem] font-body inline-flex items-center gap-1 transition-colors"
+        >
+          {promoting ? <Loader2 size={11} className="animate-spin" /> : <GitBranch size={11} />}
+          <span>转为支线会话</span>
+        </button>
+        <button
           onPointerDown={(e) => e.stopPropagation()}
           onClick={async () => {
             if (thread.length === 0) return;
@@ -270,6 +306,11 @@ export default function BtwWindow({
         ))}
       </div>
 
+      {promoteError && (
+        <div role="alert" className="shrink-0 mx-3 mb-1.5 px-2.5 py-1.5 rounded-md border border-red-300/80 bg-red-500/10 text-red-700 text-[0.75rem] font-body">
+          {promoteError}
+        </div>
+      )}
       {/* 输入框 */}
       <div className="shrink-0 flex items-end gap-2 px-3 py-2 border-t border-canvas-deep">
         <textarea

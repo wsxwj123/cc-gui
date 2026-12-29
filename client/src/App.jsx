@@ -123,6 +123,10 @@ import { MessageBubble } from './components/MessageBubble.jsx';
 import { MarkdownRenderer } from './components/MarkdownRenderer.jsx';
 import { GenuiActionProvider, useGenuiActionCapability } from './genui/host/action-context.jsx';
 import { TurnBubble, StripRoundContext, LiveHostContext } from './components/TurnBubble.jsx';
+import { SideBranchExpandedChildren, hasActiveOrUnreadChildBranch, SideBranchControlBar, SideBranchNoticeBanner } from './components/SideBranchUi.jsx';
+
+// r345: /side <首句> 创建支线并打开目标窗格后，新窗格挂载时自动发送首句的瞬态映射（sidLower -> prompt）。
+const pendingSideBranchInitialPrompt = new Map();
 import { MessageList, CompactDivider, DenialNotice, AutoDenialCircuitOpenNotice, TaskNoticeRow } from './components/MessageList.jsx';
 import { makeReattachTail, tailMarkBlockDone, tailAssignUuid, tailMarkSnapshot, tailMarkEnded, tailMarkSettled, tailReadBack, visibleTailBlocks, lastPromptTs } from './utils/reattachTail.js';
 import { stripSummary, tailBlockInfo, latestToolTitles } from './utils/streamStatus.js';
@@ -2749,11 +2753,17 @@ export function DeleteButton({ onConfirm, onArmedChange }) {
 // r13-p2-1:memo 化 —— 侧栏一次刷新会重渲全部会话行(展开多组时上百个),流式期间
 // 持续发生 = 按钮迟滞与点击丢失。props 全是 primitive + 身份稳定的 session/回调
 // (回调由 UnifiedSidebar 经 ref 绑定成跨渲染稳定身份,否则 memo 恒失效)。
-export const SessionItem = React.memo(function SessionItem({ session, isSelected, onSelect, onFork, onArchive, onDelete, onToggleUnread, onOpenSplit, forking, running, pinned, onTogglePin, selMode = false, checked = false, onToggleSelect = null, projectLabel = '' }) {
+export const SessionItem = React.memo(function SessionItem({
+  session, isSelected, onSelect, onFork, onArchive, onDelete, onToggleUnread, onOpenSplit,
+  forking, running, pinned, onTogglePin, selMode = false, checked = false, onToggleSelect = null, projectLabel = '',
+  childSideBranches = EMPTY_ARRAY, archivedParentBranch = false, forceExpandSideBranches = false,
+  focusSessionId = null, creatingBranch = false, onCreateSideBranch = null, onOpenBranchSplit = null, onOpenSubagentSplit = null,
+}) {
   const [expanded, setExpanded] = useState(false);
   const customTitle = useStore((s) => s.customTitles[session.sessionId]);
   const autoTitle = useStore((s) => s.autoTitles[session.sessionId]);
   const setCustomTitle = useStore((s) => s.setCustomTitle);
+  const runningSessionIds = useStore((s) => s.runningSessionIds);
   // 会话列表 model 徽章:优先当前 pin(用户在该会话切了 model/provider 即时生效),回落 session.model
   // (后端已取 jsonl 最后一条 assistant 的 model 非首条;但「切了还没发新消息」时它仍是旧值)。
   // primitive selector 只订阅本条 pin,不因 setModelFor 换整个 map 引用而触发全列表重渲。
@@ -2779,13 +2789,22 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
     }
   }, [selMode]);
   useEffect(() => {
+    if (forceExpandSideBranches) setExpanded(true);
+  }, [forceExpandSideBranches]);
+  useEffect(() => {
     if (session.sessionId && session.projectHash) {
       completionTracker.rememberProject?.(session.sessionId, session.projectHash);
     }
   }, [session.sessionId, session.projectHash]);
   const hasSubagents = session.subagents?.length > 0;
+  const hasSideBranches = Array.isArray(childSideBranches) && childSideBranches.length > 0;
+  const hasNestedChildren = hasSubagents || hasSideBranches;
+  const hasCollapsedBranchAlert = !expanded && hasSideBranches && hasActiveOrUnreadChildBranch(childSideBranches, runningSessionIds);
   const isArchived = !!session.archived;
   const isDraft = !!session.draft || !session.sessionId;
+  const deleteDetailText = hasSideBranches
+    ? `该会话包含 ${childSideBranches.length} 条支线会话；删除仅移除本主会话，不会连带删除支线历史（支线将自动升格为独立顶层会话）。\n该会话的会话记录备份(.histbak 等)也会一并删除,删了找不回。\n子代理的对话记录和另存的工具输出也会一并删除。`
+    : '该会话的会话记录备份(.histbak 等)也会一并删除,删了找不回。\n子代理的对话记录和另存的工具输出也会一并删除。';
 
   const startRename = (e) => {
     e?.stopPropagation();
@@ -2862,11 +2881,12 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
               r11-p3-2b(dsh 实拍对齐):行首=单一窄固定槽(10px 点位 + gap-1.5 = 16px 列),
               有无标记全部标题同一左缘对齐;子代理三角为 absolute 覆盖在槽位上
               (触屏常显/桌面 hover 现身/展开态常显,带底色,运行点被覆盖仅在三角可见时)。 */}
-          {!selMode && hasSubagents && (
+          {!selMode && hasNestedChildren && (
             <button
+              aria-expanded={expanded}
               onClick={(e) => { e.stopPropagation(); setExpanded(!expanded); }}
               className={`absolute left-2 top-1/2 -translate-y-1/2 z-10 p-0.5 rounded bg-canvas-warm flex items-center justify-center transition-opacity ${expanded ? '' : 'md:opacity-0 md:group-hover:opacity-100'}`}
-              title={expanded ? '收起子任务' : '展开子任务'}
+              title={expanded ? '收起支线与子任务' : '展开支线与子任务'}
             >
               <ChevronRight size={12} className={`text-ink-faint transition-transform ${expanded ? 'rotate-90' : ''}`} />
             </button>
@@ -2879,6 +2899,24 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
           <span className={`text-[0.8125rem] truncate font-body min-w-0 ${isSelected ? 'font-medium text-ink' : 'font-normal text-ink-muted'}`}>
             {resolveSessionTitle(session, customTitle, autoTitle) || '(空会话)'}
           </span>
+          {hasSideBranches && (
+            <span
+              data-testid="session-side-branch-badge"
+              title={`包含 ${childSideBranches.length} 条支线会话`}
+              className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-accent/12 text-accent text-[0.6875rem] font-mono tabular-nums shrink-0"
+            >
+              {hasCollapsedBranchAlert && <span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse shrink-0" />}
+              <span>{childSideBranches.length}</span>
+            </span>
+          )}
+          {archivedParentBranch && (
+            <span
+              className="inline-flex items-center px-1.5 py-px rounded bg-amber-500/12 text-amber-700 text-[0.6875rem] font-body shrink-0"
+              title="所属主会话已归档，该活跃支线独立显示"
+            >
+              来自已归档主会话
+            </span>
+          )}
           {session.worktreeBranch && (
             <span
               className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-[10px] font-mono text-ink-muted max-w-[96px] truncate shrink-0"
@@ -2959,7 +2997,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
                 const ok = await confirmDialog('删除该会话的本地历史记录？操作不可恢复。', {
                   danger: true,
                   confirmText: '删除',
-                  detail: '该会话的会话记录备份(.histbak 等)也会一并删除,删了找不回。\n子代理的对话记录和另存的工具输出也会一并删除。',
+                  detail: deleteDetailText,
                 });
                 if (ok) onDelete(session);
               }}
@@ -3003,6 +3041,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
                   },
                 },
                 { act: 'split', icon: <Columns2 size={12} className="text-ink-faint" />, label: '分屏打开', disabled: isDraft, vis: 'hidden md:flex', run: () => onOpenSplit?.(session) },
+                { act: 'side-branch', icon: <GitBranch size={12} className={creatingBranch ? 'text-accent animate-spin' : 'text-accent/80'} />, label: '新建支线会话', disabled: isDraft || creatingBranch, run: () => onCreateSideBranch?.(session) },
                 { act: 'fork', icon: <GitBranch size={12} className={forking ? 'text-accent animate-spin' : 'text-ink-faint'} />, label: '分支会话', disabled: forking, run: () => onFork(session) },
                 { act: 'archive', icon: isArchived ? <ArchiveRestore size={12} className="text-accent" /> : <ArchiveBoxDown size={12} className="text-ink-faint" />, label: isArchived ? '取消归档' : '收纳到归档页', vis: 'flex md:hidden', run: () => onArchive(session) },
               ].map((it) => (
@@ -3025,7 +3064,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
                 onClick={async (e) => {
                   e.stopPropagation();
                   setMenuOpen(false);
-                  const ok = await confirmDialog('删除该会话的本地历史记录？操作不可恢复。', { danger: true, confirmText: '删除', detail: '该会话的会话记录备份(.histbak 等)也会一并删除,删了找不回。\n子代理的对话记录和另存的工具输出也会一并删除。' });
+                  const ok = await confirmDialog('删除该会话的本地历史记录？操作不可恢复。', { danger: true, confirmText: '删除', detail: deleteDetailText });
                   if (ok) onDelete(session);
                 }}
                 className="w-full flex md:hidden items-center gap-2 px-2.5 py-1.5 text-left text-[0.8125rem] text-error font-body hover:bg-error-subtle/60 border-t border-canvas-deep/40 mt-1 pt-1.5 transition-colors"
@@ -3037,31 +3076,17 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
           )}
         </div>
       )}
-      {!selMode && expanded && hasSubagents && (
-        <div className="ml-5 pl-2 border-l border-canvas-deep space-y-0.5 mb-1">
-          {session.subagents.map((sub) => (
-            <button
-              key={sub.sessionId}
-              onClick={() => onSelect({
-                ...sub,
-                isSubagent: true,
-                parentSessionId: session.sessionId,
-                parentTitle: resolveSessionTitle(session, customTitle, autoTitle),
-                projectPath: sub.projectPath || session.projectPath,
-                projectHash: sub.projectHash || session.projectHash,
-              })}
-              className={`w-full text-left px-2.5 py-2 rounded-md transition-colors text-[0.75rem] ${
-                isSelected ? 'bg-accent-subtle/30' : 'hover:bg-canvas-warm/40'
-              }`}
-            >
-              <div className="flex items-center gap-1.5">
-                <Wrench size={10} className="text-ink-ghost shrink-0" />
-                <span className="text-ink-muted font-body truncate flex-1">{sub.firstPrompt || '子任务'}</span>
-                <span className="text-[0.6875rem] text-ink-ghost font-mono shrink-0">{sub.messageCount}</span>
-              </div>
-            </button>
-          ))}
-        </div>
+      {!selMode && expanded && hasNestedChildren && (
+        <SideBranchExpandedChildren
+          parentSession={session}
+          parentTitle={resolveSessionTitle(session, customTitle, autoTitle)}
+          childSideBranches={childSideBranches}
+          subagents={session.subagents || EMPTY_ARRAY}
+          focusSessionId={focusSessionId}
+          onSelectSession={onSelect}
+          onOpenBranchSplit={onOpenBranchSplit}
+          onOpenSubagentSplit={onOpenSubagentSplit}
+        />
       )}
     </div>
   );
@@ -7228,6 +7253,32 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         sendBtw(q);
         return;
       }
+      // r345: /side 最前端拦截（早于 streamingRef/backgroundPidRef 排队检查），不进当前主会话排队队列。
+      if (cmd === '/side' || cmd.startsWith('/side ')) {
+        const sel = getLocalSession();
+        if (!sel?.sessionId || sel?.draft) {
+          useStore.getState().showSideBranchNotice({ tone: 'warn', text: '请先在当前会话发送至少一条消息，再使用 /side 开启支线会话。' });
+          return;
+        }
+        const q = String(prompt || '').trim().replace(/^\/side\s*/i, '').trim();
+        const st = useStore.getState();
+        const projectHash = sel.projectHash || selectedProject?.hash || '';
+        const res = await st.createSideBranch({ parentSessionId: sel.sessionId, projectHash });
+        if (!res?.ok) {
+          if (!res?.busy) st.showSideBranchNotice({ tone: 'error', text: res?.error || '创建支线会话失败' });
+          return;
+        }
+        if (q) pendingSideBranchInitialPrompt.set(res.sessionId.toLowerCase(), q);
+        const branchObj = {
+          sessionId: res.sessionId,
+          projectHash,
+          projectPath: sel.projectPath || selectedProject?.path || '',
+          firstPrompt: res.title || q || '',
+        };
+        const opened = st.openSessionInSplit(branchObj, { sourcePaneIndex: paneIndexNow(), projectHash });
+        if (!opened?.ok && q) pendingSideBranchInitialPrompt.delete(res.sessionId.toLowerCase());
+        return;
+      }
       // Defense-in-depth: ChatInput already locks the composer when the session
       // is under remote control, but handleSend can be reached by other paths.
       // A new `-p` turn here would double-write the RC pty's session jsonl.
@@ -7905,22 +7956,42 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       });
       sentModel = _chatReq.model; // r146 R6:见声明处
       markSelfWrite(sid || selectedSession?.sessionId);
+      const activeSidLow = (sid || selectedSession?.sessionId || '').toLowerCase();
+      const activeBranchMeta = activeSidLow ? useStore.getState().sideBranchesById?.[activeSidLow] : null;
+      const chatPostBody = {
+        ..._chatReq.body,
+        ...(activeBranchMeta?.noTools === true ? { noTools: true } : {}),
+        // r151b:点卡片【处理】发出的这条带跨会话消息 id 与一次性凭据(服务端兑换后把 prompt 换成信封);
+        // 其它发送 xsFields 为 null,请求体与改动前逐字相同。
+        ...(xsFields || {}),
+      };
+      const chatRetryBody = {
+        ..._chatReq.body,
+        ...(activeBranchMeta?.noTools === true ? { noTools: true } : {}),
+      };
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ..._chatReq.body,
-          // r151b:点卡片【处理】发出的这条带跨会话消息 id 与一次性凭据(服务端兑换后把 prompt 换成信封);
-          // 其它发送 xsFields 为 null,请求体与改动前逐字相同。
-          ...(xsFields || {}),
-        }),
+        body: JSON.stringify(chatPostBody),
         // r249a:工作区未信任(403)→ 弹框;点「信任」后用同一请求体(同一 clientTurnId)重发,下面读的是重发的应答。普通发送不带
         // 跨会话凭据,重发的请求体 JSON.stringify(_chatReq.body) 与上面逐字相同;点卡片发出的那条带一次性凭据,不重发,按下面
         // 「点卡片的被拒」既有处理收尾。
       }).then((first) => resendAfterWorkspaceTrust(first, _chatReq.body?.cwd, opts.xsProcess ? null : () => fetch('/api/chat', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(_chatReq.body),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(chatRetryBody),
       })));
       const respJson = await res.json();
+      if (res.status === 403 && respJson?.code === 'SIDE_BRANCH_PERMISSION_EXCEEDED') {
+        if (userMsgUuid) {
+          setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
+          dropStashedUserBubble(sessionQueueKey, userMsgUuid);
+        }
+        useStore.getState().showSideBranchNotice({
+          tone: 'warn',
+          text: respJson.error || '支线会话的权限档位不能超越所属主会话的权限类别',
+        });
+        window.dispatchEvent(new CustomEvent('cgui:restore-input', { detail: { text: prompt, sessionId: sid || null } }));
+        return;
+      }
       // r216 / r265(R216-4):这条消息已被一次回退判定为「本来就不在会话记录里」并登记撤回,服务端没交给命令行 ——
       // 清理本页乐观气泡与暂存气泡;若非本页主动撤回(另一设备或另一页面回退所致)给出轻提示。
       if (res.status === 409 && respJson.code === 'CHAT_MESSAGE_WITHDRAWN') {
@@ -12392,6 +12463,184 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const stableRetryTool = useCallback((turn, toolCall) => handleRetryToolRef.current?.(turn, toolCall), []);
   const stableRollback = useCallback((msg, opts) => handleRollbackRef.current?.(msg, opts), []);
 
+  // r345: 当前窗格支线元数据、所属主会话面包屑、自动首句发送、从此开支线、引用到主输入框与 /btw 升级桥
+  const currentSideBranch = useStore((s) => (
+    selectedSession?.sessionId ? (s.sideBranchesById?.[selectedSession.sessionId.toLowerCase()] || null) : null
+  ));
+  const sideBranchParentCustomTitle = useStore((s) => (
+    currentSideBranch?.parentSessionId ? s.customTitles?.[currentSideBranch.parentSessionId] : undefined
+  ));
+  const sideBranchParentAutoTitle = useStore((s) => (
+    currentSideBranch?.parentSessionId ? s.autoTitles?.[currentSideBranch.parentSessionId] : undefined
+  ));
+  const sideBranchParentTitle = useMemo(() => {
+    if (!currentSideBranch?.parentSessionId) return '';
+    const loaded = useStore.getState().findSessionObject(currentSideBranch.parentSessionId, currentSideBranch.projectHash);
+    return (
+      sideBranchParentCustomTitle
+      || loaded?.customTitle
+      || sideBranchParentAutoTitle
+      || loaded?.aiTitle
+      || loaded?.firstPrompt
+      || `主会话 ${currentSideBranch.parentSessionId.slice(0, 8)}`
+    );
+  }, [currentSideBranch?.parentSessionId, currentSideBranch?.projectHash, sideBranchParentCustomTitle, sideBranchParentAutoTitle]);
+
+  // /side <问题> 切至新支线后自动触发首句发送
+  useEffect(() => {
+    const sidLow = selectedSession?.sessionId?.toLowerCase();
+    if (!sidLow || !pendingSideBranchInitialPrompt.has(sidLow)) return;
+    const initialQ = pendingSideBranchInitialPrompt.get(sidLow);
+    pendingSideBranchInitialPrompt.delete(sidLow);
+    if (!initialQ) return undefined;
+    const timer = setTimeout(() => { handleSendRef.current?.(initialQ); }, 60);
+    return () => clearTimeout(timer);
+  }, [selectedSession?.sessionId]);
+
+  const returnToSideBranchParent = useCallback(() => {
+    if (!currentSideBranch?.parentSessionId) return;
+    const st = useStore.getState();
+    const parentSid = currentSideBranch.parentSessionId;
+    const parentLow = parentSid.toLowerCase();
+    const curCount = Math.max(1, Math.min(6, st.paneCount | 0));
+    const existingIdx = st.paneSessions.slice(0, curCount).findIndex((p) => p?.sessionId?.toLowerCase() === parentLow);
+    if (existingIdx >= 0) {
+      st.setViewingAgent(existingIdx, null);
+      st.setActiveTabIndex(existingIdx);
+      return;
+    }
+    const loaded = st.findSessionObject(parentSid, currentSideBranch.projectHash) || {
+      sessionId: parentSid,
+      projectHash: currentSideBranch.projectHash,
+      projectPath: selectedSession?.projectPath || selectedProject?.path || '',
+    };
+    const idx = paneIndexNow();
+    if (idx < 0) return;
+    st.setPaneSession(idx, loaded);
+    st.setViewingAgent(idx, null);
+    st.setActiveTabIndex(idx);
+  }, [currentSideBranch?.parentSessionId, currentSideBranch?.projectHash, selectedSession?.projectPath, selectedProject?.path, paneIndexNow]);
+
+  const openSideBranchAtTurn = useCallback(async (upToUuid) => {
+    const st = useStore.getState();
+    const sess = st.paneSessions?.[paneIndexNow()];
+    if (!sess?.sessionId || sess?.draft) {
+      st.showSideBranchNotice({ tone: 'warn', text: '草稿会话尚未开始，无法派生支线会话。' });
+      return;
+    }
+    const anchor = (typeof upToUuid === 'string' && !upToUuid.startsWith('chat-') && upToUuid !== 'streaming') ? upToUuid : null;
+    const projectHash = sess.projectHash || selectedProject?.hash || '';
+    const res = await st.createSideBranch({
+      parentSessionId: sess.sessionId,
+      projectHash,
+      ...(anchor ? { upToUuid: anchor } : {}),
+    });
+    if (!res?.ok) {
+      if (!res?.busy) st.showSideBranchNotice({ tone: 'error', text: res?.error || '创建支线会话失败' });
+      return;
+    }
+    st.openSessionInSplit(
+      { sessionId: res.sessionId, projectHash, projectPath: sess.projectPath || selectedProject?.path || '', firstPrompt: res.title },
+      { sourcePaneIndex: paneIndexNow(), projectHash },
+    );
+  }, [paneIndexNow, selectedProject?.hash, selectedProject?.path]);
+
+  const quoteToParent = useCallback(async (rawText) => {
+    const content = String(rawText || '').trim();
+    if (!content || !currentSideBranch?.parentSessionId) return;
+    const st = useStore.getState();
+    const check = await st.verifyParentTargetBeforeBringBack(currentSideBranch);
+    if (!check.ok) {
+      const msg = check.reason === 'archived'
+        ? '所属主会话已归档，暂不可用，无法直接引用到主输入框。可复制到剪贴板保存。'
+        : (check.reason === 'deleted'
+          ? '所属主会话已删除或不存在，当前支线已自动解绑。可复制到剪贴板保存。'
+          : '核验所属主会话状态失败，请稍后重试。');
+      st.showSideBranchNotice({ tone: 'warn', text: msg, copyText: content });
+      return;
+    }
+    const branchTitle = sessionTitle || '支线会话';
+    const quoted = `【引用自支线「${branchTitle}」】\n${content}`;
+    await st.fillSessionComposer(currentSideBranch.parentSessionId, {
+      text: quoted,
+      append: true,
+      projectHash: currentSideBranch.projectHash,
+      focusSession: true,
+      fallbackSession: check.parent || null,
+    });
+  }, [currentSideBranch, sessionTitle]);
+
+  const promoteBtwToSideBranch = useCallback(async (thread) => {
+    const st = useStore.getState();
+    const sess = st.paneSessions?.[paneIndexNow()];
+    if (!sess?.sessionId || sess?.draft) {
+      return { ok: false, error: '当前会话尚未落盘，无法转为支线会话' };
+    }
+    const validPairs = (Array.isArray(thread) ? thread : []).filter((m) => m && !m.pending && !m.error && (m.question || m.text));
+    if (validPairs.length === 0) {
+      return { ok: false, error: '暂无完整的旁问问答可转为支线' };
+    }
+    const projectHash = sess.projectHash || selectedProject?.hash || '';
+    const firstQ = String(validPairs[0].question || '').trim();
+    const draftTitle = firstQ ? `${firstQ.slice(0, 48)} · 支线` : undefined;
+    const res = await st.createSideBranch({
+      parentSessionId: sess.sessionId,
+      projectHash,
+      ...(draftTitle ? { title: draftTitle } : {}),
+    });
+    if (!res?.ok) {
+      return { ok: false, error: res?.error || '创建支线会话失败，请稍后重试' };
+    }
+    const draftBody = validPairs
+      .map((m) => `【原旁问】${String(m.question || '').trim()}\n【旁问回复】${String(m.text || '').trim()}`)
+      .join('\n\n')
+      + '\n\n请基于以上旁问继续深入分析：';
+    const newBranchObj = {
+      sessionId: res.sessionId,
+      projectHash,
+      projectPath: sess.projectPath || selectedProject?.path || '',
+      firstPrompt: res.title || firstQ,
+    };
+    const idx = paneIndexNow();
+    if (idx < 0) return { ok: false, error: '目标窗格已关闭' };
+    // 先预写新支线草稿键，确保 ChatInput 切换到新 draftKey 首帧即可从 localStorage 同步装载，杜绝 effect 竞态清零
+    try { localStorage.setItem(`cgui-draft:${res.sessionId}`, draftBody); } catch {}
+    // 先切入新支线并确认写入承接草稿，全部成功后返回 ok:true 再由 BtwWindow 收起浮窗
+    st.setPaneSession(idx, newBranchObj);
+    st.setViewingAgent(idx, null);
+    st.setActiveTabIndex(idx);
+    await st.fillSessionComposer(res.sessionId, {
+      text: draftBody,
+      append: false,
+      projectHash,
+      focusSession: false,
+      fallbackSession: newBranchObj,
+    });
+    return { ok: true, sessionId: res.sessionId };
+  }, [paneIndexNow, selectedProject?.hash, selectedProject?.path]);
+
+  const lastAssistantTextForBranch = useMemo(() => {
+    const extractFromTurn = (m) => {
+      if (!m || m.type !== 'turn') return '';
+      if (Array.isArray(m.text) && m.text.length > 0) return m.text.join('\n').trim();
+      if (Array.isArray(m.blocks)) {
+        return m.blocks.filter((b) => b?.type === 'text' && b.content).map((b) => b.content).join('\n').trim();
+      }
+      return '';
+    };
+    const liveList = Array.isArray(renderChat) ? renderChat : [];
+    for (let i = liveList.length - 1; i >= 0; i -= 1) {
+      const t = extractFromTurn(liveList[i]);
+      if (t) return t;
+    }
+    const histList = Array.isArray(peerPlacement?.list) ? peerPlacement.list : [];
+    for (let i = histList.length - 1; i >= 0; i -= 1) {
+      const t = extractFromTurn(histList[i]);
+      if (t) return t;
+    }
+    return '';
+  }, [renderChat, peerPlacement]);
+
   // r119 流式气泡元素记忆化。**必须挂在 hook 区**(下面有早 return,放后面会被判"条件调用 hook")。
   // 理由:停止反馈之类的状态变化与正文无关,若每次都重建 <TurnBubble> 元素,React 会把整份
   // 累积正文重新渲染一遍(整份 markdown 重解析 = 实测 1.4MB 约 320ms 解析 + 等量 React 协调),
@@ -13340,6 +13589,24 @@ ${statsScopeLabel}`;
               /
             </span>
           </>
+        ) : currentSideBranch ? (
+          <>
+            <button
+              type="button"
+              data-testid="side-branch-parent-breadcrumb"
+              onClick={returnToSideBranchParent}
+              className="cgui-breadcrumb-parent text-[0.8125rem] font-medium font-body text-accent hover:underline transition-colors truncate max-w-[180px] shrink min-w-0"
+              title={`返回所属主会话：${sideBranchParentTitle}`}
+            >
+              {sideBranchParentTitle}
+            </button>
+            <span
+              className="cgui-breadcrumb-sep text-[0.8125rem] text-ink-ghost select-none shrink-0"
+              aria-hidden="true"
+            >
+              /
+            </span>
+          </>
         ) : parentName ? (
           <>
             <TopbarWorkspacePicker
@@ -13399,7 +13666,7 @@ ${statsScopeLabel}`;
           #{tabIndex + 1}
         </span>
         <div data-testid="session-breadcrumb" className="min-w-0 flex-1 flex items-center gap-1 overflow-hidden">
-          {isSubagentSession && (
+          {isSubagentSession ? (
             <>
               <button
                 type="button"
@@ -13412,7 +13679,20 @@ ${statsScopeLabel}`;
               </button>
               <span className="cgui-breadcrumb-sep text-[0.75rem] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
             </>
-          )}
+          ) : currentSideBranch ? (
+            <>
+              <button
+                type="button"
+                data-testid="side-branch-parent-breadcrumb"
+                onClick={returnToSideBranchParent}
+                className="cgui-breadcrumb-parent text-[0.75rem] font-medium font-body text-accent hover:underline transition-colors truncate max-w-[140px] shrink min-w-0"
+                title={`返回所属主会话：${sideBranchParentTitle}`}
+              >
+                {sideBranchParentTitle}
+              </button>
+              <span className="cgui-breadcrumb-sep text-[0.75rem] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
+            </>
+          ) : null}
           <div className="min-w-[48px] flex-1">
             <EditableSessionTitle session={selectedSession} />
           </div>
@@ -13480,6 +13760,7 @@ ${statsScopeLabel}`;
         thread={visibleChat.filter((m) => m.type === 'btw')}
         onSend={sendBtw}
         onClearThread={() => setChatMessages((prev) => prev.filter((m) => !(m.type === 'btw' && m.ownerKey === sessionQueueKey)))}
+        onPromoteToSideBranch={promoteBtwToSideBranch}
         sessionKey={sessionQueueKey}
         paneIsActive={paneIsActive}
         suppressed={hasPendingInteraction}
@@ -13490,6 +13771,15 @@ ${statsScopeLabel}`;
       />
       {/* r325b: 单窗格桌面经 Portal 原地投递进主区融合顶栏（零 .cgui-session-header）；多分屏收敛为唯一单层 32px 轻薄窗格头 */}
       {useTopbarPortal && createPortal(portalSessionHeader, topbarSlotEl)}
+      {/* r345: 支线会话顶部控制条（工具模式、完成后通知主会话、总结带回主输入框） */}
+      {!showAgentView && currentSideBranch && (
+        <SideBranchControlBar
+          branch={currentSideBranch}
+          model={currentModel}
+          lastAssistantText={lastAssistantTextForBranch}
+          onQuoteLastReply={quoteToParent}
+        />
+      )}
 
       {/* Mobile: compact stats strip (model · context · cost). The desktop title
           block above is skipped on phones (!mobileChrome), so surface the key
@@ -13851,6 +14141,8 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 onRetryTool={stableRetryTool}
                 onRollback={stableRollback}
                 onFork={forkCurrentSession}
+                onOpenSideBranch={openSideBranchAtTurn}
+                onQuoteToParent={currentSideBranch ? quoteToParent : null}
                 retryActiveUuid={retryActiveUuid}
                 hiddenSendIds={sendNoticeSeen.perTurn}
                 liveHostUuid={reattachHostUuid}
@@ -13885,7 +14177,9 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                     ? <>
                         {/* r186:同 MessageList —— Provider 恒在,只有重接时那一轮的回合拿到宿主值 */}
                         <LiveHostContext.Provider value={reattachHostUuid && msg.uuid === reattachHostUuid ? reattachHostValue : null}>
-                          <TurnBubble turn={msg} onRetry={handleRetryTurn} onRetryTool={(toolCall) => handleRetryTool(msg, toolCall)} retryActive={retryActiveUuid === msg.uuid}
+                          <TurnBubble turn={msg} onRetry={handleRetryTurn} onRetryTool={(toolCall) => handleRetryTool(msg, toolCall)}
+                            onOpenSideBranch={openSideBranchAtTurn} onQuoteToParent={currentSideBranch ? quoteToParent : null}
+                            retryActive={retryActiveUuid === msg.uuid}
                             hiddenSendNotices={liveSendHidden.get(msg.uuid) || null} isLiveTurn={Boolean(reattachActiveUuid && msg.uuid === reattachActiveUuid)} />
                         </LiveHostContext.Provider>
                         {/* r176:动作区与历史回合共用 ApiErrorActions(三种动作的处理函数不变)。 */}
@@ -17664,7 +17958,7 @@ export default function App() {
   // 审计批A6:ws-reconnected 时重跑 —— 断线期间的 custom/auto-titles、context-1m
   // 广播已永久丢失,重连补拉一次收敛(与权限卡/列表对账同构;hydrate 均幂等)。
   useEffect(() => {
-    const hydrate = () => { useStore.getState().hydrateCustomTitles(); useStore.getState().hydrateAutoTitles(); useStore.getState().hydrateContext1m(); useStore.getState().hydrateDisplayName(); useStore.getState().hydrateSidebarView(); };
+    const hydrate = () => { useStore.getState().hydrateCustomTitles(); useStore.getState().hydrateAutoTitles(); useStore.getState().hydrateContext1m(); useStore.getState().hydrateDisplayName(); useStore.getState().hydrateSidebarView(); useStore.getState().hydrateSideBranches(); };
     hydrate();
     window.addEventListener('cgui:ws-reconnected', hydrate);
     return () => window.removeEventListener('cgui:ws-reconnected', hydrate);
@@ -18578,6 +18872,7 @@ export default function App() {
         {oauthMissingBanner}
         <CompletionToasts />
         <AttachmentRecoveryNotice />
+        <SideBranchNoticeBanner />
         <OnboardingWizard />
         <WorktreeNoticeBanner />
         <MobileUpdateModalHost
@@ -18694,6 +18989,7 @@ export default function App() {
       {oauthMissingBanner}
       <CompletionToasts />
       <AttachmentRecoveryNotice />
+      <SideBranchNoticeBanner />
       <WorktreeNoticeBanner />
       {/* F1: 截图热键状态提示(截图中/成功/失败)。取消不显示。 */}
       {shotStatus && (

@@ -1,14 +1,16 @@
-// r325: 输入框上方会话监控抽屉双独立折叠分组纯状态机（按会话隔离、智能默认、手折记忆、0->1 自展）
+// r325 / r345: 输入框上方会话监控抽屉三独立折叠分组纯状态机（子智能体 / 后台任务 / 支线会话）
+// 按会话隔离、智能默认、手折记忆、0->1 自展；向后兼容 2 参数调用。
 
 export function createDefaultGroupState(count) {
   const n = Number.isFinite(Number(count)) ? Math.max(0, Number(count)) : 0;
   return { open: n > 0, userToggled: false };
 }
 
-export function createSessionMonitorState(subagentCount = 0, bgTaskCount = 0) {
+export function createSessionMonitorState(subagentCount = 0, bgTaskCount = 0, sideBranchCount = 0) {
   return {
     subagents: createDefaultGroupState(subagentCount),
     bgtasks: createDefaultGroupState(bgTaskCount),
+    sideBranches: createDefaultGroupState(sideBranchCount),
   };
 }
 
@@ -31,10 +33,11 @@ export function toggleGroupState(prev) {
   return { open: !(prev?.open), userToggled: true };
 }
 
-export function reconcileSessionMonitorState(prev, subagentCount, bgTaskCount) {
-  if (!prev) return createSessionMonitorState(subagentCount, bgTaskCount);
+export function reconcileSessionMonitorState(prev, subagentCount, bgTaskCount, sideBranchCount = 0) {
+  if (!prev) return createSessionMonitorState(subagentCount, bgTaskCount, sideBranchCount);
   const nextSub = reconcileGroupState(prev.subagents, subagentCount);
   const nextBg = reconcileGroupState(prev.bgtasks, bgTaskCount);
-  if (nextSub === prev.subagents && nextBg === prev.bgtasks) return prev;
-  return { subagents: nextSub, bgtasks: nextBg };
+  const nextSb = reconcileGroupState(prev.sideBranches, sideBranchCount);
+  if (nextSub === prev.subagents && nextBg === prev.bgtasks && nextSb === prev.sideBranches) return prev;
+  return { subagents: nextSub, bgtasks: nextBg, sideBranches: nextSb };
 }

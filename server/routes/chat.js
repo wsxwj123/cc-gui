@@ -87,6 +87,12 @@ import { normalizeRewindResult, outcomeOfRejection, rewindFailure } from '../ser
 import { setSessionOpChecks, withSessionOp } from '../services/session-op-lock.js';
 import { TurnMetricsTracker } from '../services/turn-metrics.js';
 import { appendTurnMetrics } from '../services/turn-metrics-store.js';
+import {
+  checkBranchPermissionCeiling,
+  ensureEmptyMcpConfigFile,
+  getSideBranchAsync,
+} from '../services/side-branches.js';
+import { permissionClass } from '../services/xsession-policy.js';
 
 const MANUAL_COMPACT_PROMPT_RE = /^\/compact(?:\s|$)/i;
 function isManualCompactPrompt(prompt) {
@@ -2026,6 +2032,7 @@ function callRuntimeHook(name, arg) {
 const runtimeTurnInfo = (slot, pid) => ({
   pid, runId: slot.runId || pid, sessionId: slot.sessionId || null, draftId: slot.draftId || null,
   cwd: slot.cwd || null, turnEpoch: slot.turnEpoch | 0, tag: slot.runtimeTurn?.tag,
+  startedAt: slot.startedAt ?? null,
 });
 // 冷启路径里开始过的回合 → 发起它的那次请求(进程没起来时由 /chat 路由层补报结束,见 settleTurnStartedByRequest)。
 const turnStartedByRequest = new WeakMap();
@@ -2197,7 +2204,7 @@ function notifyTurnEnd(slot, pid) {
   const errorSummary = outcome === 'failed' && rt.tag !== undefined ? runtimeTurnErrorSummary(slot, rt.startSeq | 0, summaryMax) : null;
   const resultSummary = rt.tag !== undefined ? runtimeTurnResultSummary(slot, rt.startSeq | 0, 400) : null;
   const headlessDenyCount = slot.headlessDenyCount | 0;
-  callRuntimeHook('turnEnd', { ...runtimeTurnInfo(slot, pid), outcome, errorSummary, resultSummary, headlessDenyCount });
+  callRuntimeHook('turnEnd', { ...runtimeTurnInfo(slot, pid), outcome, resultAt: slot.lastResultAt ?? null, errorSummary, resultSummary, headlessDenyCount });
 }
 
 // turnEnd 的 errorSummary:本回合投递过的事件里最后一条错误(错误终态的 result、或 error 行),脱敏、压成一行、截短;
@@ -2246,6 +2253,66 @@ function runtimeTurnResultSummary(slot, startSeq, maxLen = 400) {
     }
   }
   return null;
+}
+
+/**
+ * r345: 只读提取指定运行槽本回合（seq > startSeq）的末条助手有效文字输出。
+ * 槽仍存在且回合匹配时返回 { foundSlot: true, text }（若本回合无有效文本则 text 为空串，调用方绝不回退读 .jsonl 防捞旧回复）；
+ * 槽已回收或回合已推进时返回 { foundSlot: false, text: '' }。
+ */
+export function readLastTurnAssistantText({ pid, runId, turnEpoch, maxBytes = 16384 } = {}) {
+  const slot = (runId != null ? activeProcesses.get(runId) : null)
+    || (pid != null ? activeProcesses.get(pid) : null)
+    || null;
+  if (!slot) return { foundSlot: false, text: '' };
+  if (turnEpoch != null && (slot.turnEpoch | 0) !== (turnEpoch | 0)) {
+    return { foundSlot: false, text: '' };
+  }
+  const startSeq = slot.runtimeTurn && (slot.runtimeTurn.epoch | 0) === (slot.turnEpoch | 0)
+    ? (slot.runtimeTurn.startSeq | 0)
+    : 0;
+  const log = Array.isArray(slot.eventLog) ? slot.eventLog : [];
+  let text = '';
+  for (let i = log.length - 1; i >= 0 && log[i].seq > startSeq; i -= 1) {
+    const line = log[i].line;
+    if (typeof line !== 'string' || !line.startsWith('{"type":"assistant"')) continue;
+    let ev;
+    try { ev = JSON.parse(line); } catch { continue; }
+    const blocks = Array.isArray(ev?.message?.content) ? ev.message.content : [];
+    const joined = blocks
+      .filter((b) => b && b.type === 'text' && typeof b.text === 'string' && b.text.trim())
+      .map((b) => b.text)
+      .join('\n')
+      .trim();
+    if (joined) {
+      text = joined;
+      break;
+    }
+  }
+  if (!text) {
+    for (let i = log.length - 1; i >= 0 && log[i].seq > startSeq; i -= 1) {
+      const line = log[i].line;
+      if (typeof line !== 'string' || !line.startsWith('{"type":"result"')) continue;
+      let ev;
+      try { ev = JSON.parse(line); } catch { continue; }
+      if (ev?.is_error !== true && typeof ev?.result === 'string' && ev.result.trim()) {
+        text = ev.result.trim();
+        break;
+      }
+    }
+  }
+  if (text && Buffer.byteLength(text, 'utf8') > maxBytes) {
+    let out = '';
+    let used = 0;
+    for (const ch of text) {
+      const b = Buffer.byteLength(ch, 'utf8');
+      if (used + b > maxBytes) break;
+      out += ch;
+      used += b;
+    }
+    text = out;
+  }
+  return { foundSlot: true, text };
 }
 
 const TURN_ERROR_SUMMARY_MAX = 200;
@@ -2536,6 +2603,12 @@ export function makePreToolUseHook(slot) {
           return hookOutput('deny', denyReason);
         }
         return { continue: true };
+      }
+      // r345: 支线「仅对话（零工具）」模式兜底硬拒绝，防止任何模型/子代理调用工具。
+      if (slot?.noTools === true) {
+        const denyReason = '当前支线处于「仅对话（零工具）」模式，禁止调用任何工具';
+        deliverHookDenial(slot, input?.tool_name, input?.tool_use_id || toolUseID, denyReason);
+        return hookOutput('deny', denyReason);
       }
       // 提问工具一律不表态(9.10 第 2 条):不打扰档由原生拒绝,另两档原生照常调 canUseTool 弹提问卡。
       if (input?.tool_name === 'AskUserQuestion') return { continue: true };
@@ -3233,7 +3306,7 @@ export async function chatCompatKeyAsync(params, { timeoutMs, statOf, realpathOf
   return chatCompatKey({ ...params, [COMPAT_WS_PRE]: wsPre });
 }
 
-export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone, cuDisableBrowserTools, headless, denyInsteadOfPrompting, disableResponseCompression, [COMPAT_WS_PRE]: pre }) { // export 仅为可单测
+export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestions, globalRead, dirs, maxBudgetUsd, acw, genui, ams, amm, mjOff, mjNone, cuDisableBrowserTools, headless, denyInsteadOfPrompting, disableResponseCompression, noTools, [COMPAT_WS_PRE]: pre }) { // export 仅为可单测
   const { nonPerm, perm, pluginsFp } = readSettingsSplit();
   const pluginStamp = readPluginStamp();
   if (lastPermFp === null) lastPermFp = perm;              // 首次调用建基线,不推进代数
@@ -3315,6 +3388,8 @@ export function chatCompatKey({ workingDir, appendSystemPrompt, promptSuggestion
     // r318: 插件配置指纹与插件换代戳；默认为空时省略(与基线逐字一致)，热重载成功仅同步这两键(见 withPluginStateSynced)。
     ...(pluginsFp ? { pluginsFp } : {}),
     ...(pluginStamp ? { pluginStamp } : {}),
+    // r345: 支线「仅对话（零工具）」模式隔离键；false/未设时省略，保持与 r151b 基线逐字一致。
+    ...(noTools ? { noTools: 1 } : {}),
     // r230:这个工作区的 MCP 代数(按工作区停用 / 启用 MCP 服务器后加一);必须排在最后,为 0 时不出现(见 withMcpWsEpoch)。
     ...(mcpWs ? { mcpWs } : {}),
   });
@@ -4038,6 +4113,17 @@ async function handleChatPostInner(req, res, contCtx) {
   const permissionMode = autoGate.mode;
   let downgradeFields = autoGate.downgraded ? { permissionModeDowngraded: autoGate.downgraded } : {};
 
+  // r345: 支线会话服务端权威查询：锁定 noTools 并执行权限上限「只收紧、不放宽」硬门禁。
+  const sideBranch = sessionId ? await getSideBranchAsync(sessionId).catch(() => null) : null;
+  const effectiveNoTools = Boolean(sideBranch?.noTools === true || req.body?.noTools === true);
+  if (sideBranch) {
+    const initialMode = (permissionMode && VALID_PERMISSION_MODES.has(permissionMode)) ? permissionMode : 'default';
+    const permCeiling = checkBranchPermissionCeiling(sideBranch, initialMode);
+    if (!permCeiling.ok) {
+      return res.status(permCeiling.status).json({ ok: false, code: permCeiling.code, error: permCeiling.error });
+    }
+  }
+
   const model = requestedModel || await getDefaultModel();
   // DO NOT normalize cwd here. Claude CLI hashes the EXACT cwd string to
   // locate the session jsonl under ~/.claude/projects/<hash>/. Sessions
@@ -4371,6 +4457,7 @@ async function handleChatPostInner(req, res, contCtx) {
     headless: internal?.headless === true,
     denyInsteadOfPrompting,
     disableResponseCompression,
+    noTools: effectiveNoTools,
     [COMPAT_WS_PRE]: wsPre,
   });
   // r199:复用块包成闭包(块体原样不动,只此一份),由冷启前等待段之后的主流程调用,最多调两遍。返回 'handled' = 已回过应答
@@ -4379,6 +4466,12 @@ async function handleChatPostInner(req, res, contCtx) {
     for (const [alivePid, s] of activeProcesses) {
       if (s.reservedBy) continue; // r151g 项3:已被别的请求选中、正在派发 —— 占位期间既不算空闲,也不许再选
       if (!s.idle || s.closing || s.pumpEnded || s.exitCode !== null || s.sessionId !== sessionId) continue;
+      if (s.retireAfterTurn === true) {
+        s.replacingForRebuild = true;
+        s.closing = true;
+        try { s.input.close(); } catch {}
+        continue;
+      }
       // r214:键与常驻开关都没变的 'defer'(常驻关、为后台任务留着)和收尾宽限里的 'close' 按照常复用,见 reuseModeWithoutDeferral。
       const reuseMode = reuseModeWithoutDeferral(
         decideIdleSlotReuse({ slotCompatKey: s.compatKey, reuseKey, wantKeepAlive, liveTasks: s.liveTasks }),
@@ -4503,6 +4596,15 @@ async function handleChatPostInner(req, res, contCtx) {
           // r151g 项2:锁内、热切之前比对切档代数 —— 排队 / 换模型期间完成的那次切档在这里生效
           // (用它的确认档位重算两层档位,并跳过本条请求的 auto 降级)。
           applyModeGeneration();
+          // r345: 最终生效权限档位再次执行支线权限上限校验。
+          if (sideBranch) {
+            const ceilAfterGen = checkBranchPermissionCeiling(sideBranch, chosenMode);
+            if (!ceilAfterGen.ok) {
+              dropTurnRecord(turnRecord);
+              res.status(ceilAfterGen.status).json({ ok: false, code: ceilAfterGen.code, error: ceilAfterGen.error });
+              return 'handled';
+            }
+          }
           // 排队期间被切档请求中止 / 置关闭中:不复用(下面冷启前会等它退出)。原先这条判据只在要
           // 热切时看;现在整段都在锁内,档位已经一致时也必须看 —— 否则会复用刚被切档超时中止的进程。
           if (!slotUsable(s)) return 'stale';
@@ -4884,6 +4986,16 @@ async function handleChatPostInner(req, res, contCtx) {
   // activeProcesses.set 之间没有 await)。代数变了且拿到确认档位 → 用"那次切档之后界面所示的档位"起
   // 回合(并跳过本条请求的 auto 降级);拿不到确认档位就保持请求档位,不覆盖。
   applyModeGeneration();
+  // r345: 冷启最终生效档位再次校验支线权限上限。
+  if (sideBranch) {
+    const ceilCold = checkBranchPermissionCeiling(sideBranch, chosenMode);
+    if (!ceilCold.ok) {
+      abortPreparedSession();
+      releaseInternalColdStart(req);
+      dropTurnRecord(turnRecord);
+      return res.status(ceilCold.status).json({ ok: false, code: ceilCold.code, error: ceilCold.error });
+    }
+  }
   // r316: 冷启提交点核销续跑票据并强锁定 chosenMode === 'auto'（此前所有 409 busy 均不会焚票）。
   if (!commitContinuationTicketOrReject()) {
     abortPreparedSession();
@@ -5018,6 +5130,8 @@ async function handleChatPostInner(req, res, contCtx) {
     // 跨会话回合里有没有用户消息被 409 过(收尾时据此给"用户在等"续期,见 settleSlotTurn);冷启占位期被拒的,开回合时标记还没到期。
     userWaitedDuringTurn: !!internal && userWaitingOnSession(sessionId),
     headless: internal?.headless === true,
+    noTools: effectiveNoTools,
+    retireAfterTurn: false,
     headlessDenyCount: 0,
     internalGuard: internal?.guard
       ? { ...internal.guard, allowedToolUseId: internal.guard.allowedToolUseId ?? null }
@@ -5234,7 +5348,21 @@ async function handleChatPostInner(req, res, contCtx) {
     }));
   }
 
-  applySessionOptions(slot, options); // r151c:按会话挂工具(没挂接 = 跳过)
+  if (effectiveNoTools) {
+    // r345: 支线「仅对话（零工具）」服务端权威隔离：清空内置工具、严格空 MCP 配置、禁用技能与跳过进程内 MCP 挂接。
+    const emptyMcpPath = await ensureEmptyMcpConfigFile();
+    options.tools = [];
+    options.strictMcpConfig = true;
+    options.mcpServers = {};
+    options.extraArgs = {
+      ...(options.extraArgs || {}),
+      'mcp-config': emptyMcpPath,
+      'disable-slash-commands': null,
+    };
+    delete options.allowedTools;
+  } else {
+    applySessionOptions(slot, options); // r151c:按会话挂工具(没挂接 = 跳过)
+  }
   const hasExternalMcp = Boolean(
     options.mcpServers && Object.values(options.mcpServers).some((s) => s && s.type !== 'sdk'),
   );
@@ -5429,7 +5557,7 @@ async function handleChatPostInner(req, res, contCtx) {
     // 会自己开始它们(经复活守卫记新的一段、另起接流);关了输入它会先跑完再退,那一轮的输出接不上流。编号都有终态后,
     // 那一轮自己的收尾(或下面挂上的检查,见 closeIdleWithoutBgTasks)照常关。
     const holdForQueued = !slot.keepAlive && pendingHandoffs({ procId }).length > 0;
-    if ((slot.keepAlive || holdForBgTasks || holdForQueued) && slot.sessionId && !slot.closing && !slot.pumpEnded) {
+    if ((slot.keepAlive || holdForBgTasks || holdForQueued) && slot.sessionId && !slot.closing && !slot.pumpEnded && !slot.retireAfterTurn) {
       slot.idle = true;
       slot.finishedAt = Date.now();
       deliverLine(slot, JSON.stringify({ type: 'done', exitCode: 0, keepAlive: true, procExited: false, turnEpoch: (slot.turnEpoch | 0) + 1 }));
@@ -6618,12 +6746,28 @@ function findUsableSessionSlot(sessionId) {
 
 // r217(接口 3.3):会话有有效回退点时发送不复用常驻进程 —— 关掉本会话的常驻空闲进程。挑法同复用块(没被别的请求选中、空闲、
 // 没在关闭、泵没结束、没退出),关法同复用块的 'close'(置 closing、关输入);随后由冷启前的等待段等它退出。
-function closeIdleSessionSlots(sessionId) {
+export function closeIdleSessionSlots(sessionId) {
+  if (!sessionId) return;
+  const target = String(sessionId).toLowerCase();
   for (const s of activeProcesses.values()) {
     if (s.reservedBy) continue;
-    if (!s.idle || s.closing || s.pumpEnded || s.exitCode !== null || s.sessionId !== sessionId) continue;
+    if (!s.idle || s.closing || s.pumpEnded || s.exitCode !== null) continue;
+    if (String(s.sessionId || '').toLowerCase() !== target) continue;
     s.closing = true;
     try { s.input.close(); } catch {}
+  }
+}
+
+/** r345: 标记运行中的放任权限槽在当前回合自然结束后退休（绝不中断在跑回合，下回合冷启生效新上限）。 */
+export function retireRunningPermissiveSlots(sessionId) {
+  if (!sessionId) return;
+  const target = String(sessionId).toLowerCase();
+  for (const s of activeProcesses.values()) {
+    if (!s || String(s.sessionId || '').toLowerCase() !== target) continue;
+    if (s.closing || s.pumpEnded || s.exitCode !== null || s.idle) continue;
+    if (permissionClass(s.guiMode) === 'permissive' || permissionClass(s.permissionMode) === 'permissive') {
+      s.retireAfterTurn = true;
+    }
   }
 }
 
@@ -6951,6 +7095,14 @@ router.post('/chat/permission-mode', async (req, res) => {
   const { sessionId, mode } = req.body || {};
   if (!sessionId || !mode || !VALID_PERMISSION_MODES.has(mode)) {
     return res.status(400).json({ error: 'sessionId 与合法 mode 必填' });
+  }
+  // r345: 支线会话权限上限硬门禁：非放任档支线禁止切至放任档。
+  const sideBranch = await getSideBranchAsync(sessionId).catch(() => null);
+  if (sideBranch) {
+    const permCeiling = checkBranchPermissionCeiling(sideBranch, mode);
+    if (!permCeiling.ok) {
+      return res.status(permCeiling.status).json({ ok: false, code: permCeiling.code, error: permCeiling.error });
+    }
   }
   // r151a:服务端对 auto 的门控(INTERFACE Y.3.1 末):第三方 + 总开关没开 → 409,不切任何进程的档位。
   if (mode === 'auto' && gateAutoPermissionMode('auto', { official: settingsProviderIsOfficial(), enabled: readThirdPartyAutoSync() }).downgraded) {

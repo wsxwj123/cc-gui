@@ -814,3 +814,141 @@ export function parentDirectoryOfPath(rawPath) {
   if (/^[a-zA-Z]:$/.test(parent)) return `${parent}\\`;
   return parent || '/';
 }
+
+// ── r345: 支线会话 O(N) 单层嵌套与引用稳定缓存 ─────────────────────────────
+const EMPTY_BRANCH_CHILDREN = Object.freeze([]);
+
+function reuseStableBranchArray(prevCache, parentKey, nextArr) {
+  if (!nextArr || nextArr.length === 0) return EMPTY_BRANCH_CHILDREN;
+  const prev = prevCache && typeof prevCache.get === 'function' ? prevCache.get(parentKey) : null;
+  if (prev && prev.length === nextArr.length && prev.every((item, idx) => item === nextArr[idx])) {
+    return prev;
+  }
+  if (prevCache && typeof prevCache.set === 'function') prevCache.set(parentKey, nextArr);
+  return nextArr;
+}
+
+/**
+ * r345: O(N) 支线嵌套归并纯函数：
+ * - 单层嵌套：根据 sideBranchesById 将支线挂接到所属父会话下；
+ * - 归档父会话保护（B18）：
+ *   - 默认活跃视图（showArchived=false）：父已归档而支线未归档时，支线在顶层独立露出并记入 archivedParentBranchIds（绝不隐身）；
+ *   - 已归档视图（showArchived=true）：父与支线均已归档时，支线仍归属在已归档父下方；
+ * - 搜索/筛选自动带出父会话（B16）：仅支线命中 query 或 predicate 时，保留其父会话并记入 forceExpandIds；
+ * - 引用稳定（M4）：按 parentSessionId 字符串键复用 prevChildrenCache 中的子数组引用，避免击穿 SessionItem React.memo；
+ *   不浅拷贝任何 session 对象，保持原对象身份稳定。
+ */
+export function nestSideBranches({
+  allSessions = [],
+  sideBranchesById = null,
+  pinned = null,
+  query = '',
+  titleOf = () => '',
+  showArchived = false,
+  predicate = null,
+  prevChildrenCache = null,
+} = {}) {
+  const list = Array.isArray(allSessions) ? allSessions : [];
+  const branchesMap = sideBranchesById && typeof sideBranchesById === 'object' ? sideBranchesById : null;
+  const pinnedSet = pinned instanceof Set ? pinned : new Set(pinned || []);
+  const q = String(query || '').trim().toLowerCase();
+  const hasFilter = Boolean(q) || typeof predicate === 'function';
+  const matchesSelf = (s) => {
+    if (q && !String(titleOf(s) || '').toLowerCase().includes(q)) return false;
+    if (typeof predicate === 'function' && !predicate(s)) return false;
+    return true;
+  };
+
+  // O(N) 索引全部会话（按小写 sessionId 映射原对象，不区分大小写兼容 UUID）
+  const byId = new Map();
+  for (const s of list) {
+    const id = typeof s?.sessionId === 'string' ? s.sessionId.toLowerCase() : '';
+    if (id && !byId.has(id)) byId.set(id, s);
+  }
+
+  const branchMetaOf = (sid) => {
+    if (!branchesMap || typeof sid !== 'string' || !sid) return null;
+    return branchesMap[sid] || branchesMap[sid.toLowerCase()] || null;
+  };
+
+  const rawChildren = new Map(); // parentSidLower -> session[]
+  const archivedParentBranchIds = new Set(); // sessionId (原值与小写)
+  const topCandidates = [];
+
+  for (const s of list) {
+    if (!s || !s.sessionId) continue;
+    if (!!s.archived !== !!showArchived) continue;
+    const sidLow = s.sessionId.toLowerCase();
+    const meta = branchMetaOf(sidLow);
+    if (!meta || typeof meta.parentSessionId !== 'string' || !meta.parentSessionId) {
+      topCandidates.push(s);
+      continue;
+    }
+    const parentLow = meta.parentSessionId.toLowerCase();
+    const parentObj = byId.get(parentLow) || null;
+    if (!showArchived) {
+      if (parentObj && !parentObj.archived) {
+        let bucket = rawChildren.get(parentLow);
+        if (!bucket) { bucket = []; rawChildren.set(parentLow, bucket); }
+        bucket.push(s);
+      } else {
+        // 父已归档（或磁盘暂未见父）且支线活跃 -> 顶层独立露出绝不隐身
+        if (parentObj && parentObj.archived) {
+          archivedParentBranchIds.add(s.sessionId);
+          archivedParentBranchIds.add(sidLow);
+        }
+        topCandidates.push(s);
+      }
+    } else {
+      // 已归档视图：仅当父也在已归档列表中时嵌套在其下，否则作为独立已归档行展示
+      if (parentObj && parentObj.archived) {
+        let bucket = rawChildren.get(parentLow);
+        if (!bucket) { bucket = []; rawChildren.set(parentLow, bucket); }
+        bucket.push(s);
+      } else {
+        topCandidates.push(s);
+      }
+    }
+  }
+
+  const childrenByParent = new Map(); // parentSidLower -> stable session[]
+  const forceExpandIds = new Set(); // parentSidLower
+  const topSessions = [];
+
+  for (const s of topCandidates) {
+    const sidLow = s.sessionId.toLowerCase();
+    const allKids = rawChildren.get(sidLow) || EMPTY_BRANCH_CHILDREN;
+    if (!hasFilter) {
+      topSessions.push(s);
+      if (allKids.length > 0) {
+        childrenByParent.set(sidLow, reuseStableBranchArray(prevChildrenCache, sidLow, allKids));
+      }
+      continue;
+    }
+    const selfHit = matchesSelf(s);
+    const hitKids = allKids.length > 0 ? allKids.filter((k) => matchesSelf(k)) : EMPTY_BRANCH_CHILDREN;
+    if (selfHit) {
+      topSessions.push(s);
+      if (allKids.length > 0) {
+        const shownKids = hitKids.length > 0 ? hitKids : allKids;
+        childrenByParent.set(sidLow, reuseStableBranchArray(prevChildrenCache, sidLow, shownKids));
+        if (hitKids.length > 0) forceExpandIds.add(sidLow);
+      }
+    } else if (hitKids.length > 0) {
+      topSessions.push(s);
+      childrenByParent.set(sidLow, reuseStableBranchArray(prevChildrenCache, sidLow, hitKids));
+      forceExpandIds.add(sidLow);
+    }
+  }
+
+  // 稳定排序：置顶会话前置，其余保持服务端原序
+  topSessions.sort((a, b) => (pinnedSet.has(b.sessionId) ? 1 : 0) - (pinnedSet.has(a.sessionId) ? 1 : 0));
+
+  return {
+    topSessions,
+    childrenByParent,
+    archivedParentBranchIds,
+    forceExpandIds,
+    emptyChildren: EMPTY_BRANCH_CHILDREN,
+  };
+}

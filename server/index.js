@@ -29,6 +29,8 @@ import computerUseAccessRoutes, { installComputerUseAccess } from './routes/comp
 import { getGrantToken, isTauriHost, publishGrantTokenFile, removeGrantTokenFile } from './computer-use/grant-token.js';
 import { installWindowGate, windowCredentialOk, windowLoginCookieOk } from './computer-use/window-gate.js';
 import forkRoutes from './routes/fork.js';
+import sideBranchRoutes, { sideBranchBodyErrorHandler } from './routes/side-branches.js'; // r345 支线会话
+import { installSideBranchRuntime, loadSideBranches } from './services/side-branches.js';
 import fileChangesRoutes from './routes/file-changes.js';
 import searchRoutes from './routes/search.js';
 import checkpointsRoutes from './routes/checkpoints.js';
@@ -803,6 +805,8 @@ app.use('/api', terminalRoutes);
 app.use('/api', computerUseRoutes);
 app.use('/api', computerUseAccessRoutes);
 app.use('/api', forkRoutes);
+app.use('/api', sideBranchRoutes);
+app.use('/api', sideBranchBodyErrorHandler);
 app.use('/api', fileChangesRoutes);
 app.use('/api', searchRoutes);
 app.use('/api', checkpointsRoutes);
@@ -849,6 +853,9 @@ configureTunnelRuntime({ port: PORT, broadcastLocal: broadcastLocalOnly });
 // r151b:向 chat.js 挂跨会话钩子 —— /chat 入口钩子常驻(请求没带两个新字段时立即放行),回合开始 / 结束钩子只在总开关开着时挂。
 // 在 server.listen 之前做,保证第一个 /chat 请求到来时入口钩子已在位。
 installXsessionRuntime();
+// r345: 启动预热支线持久化映射表并挂载 turnEnd/modeChange 运行时钩子（在 server.listen 之前完成，消除冷启动竞态）。
+await loadSideBranches({ swallowReadError: true });
+installSideBranchRuntime();
 // r250:向 chat.js 挂电脑操控会话注入钩子(冷启前建运行时、按会话注入两个 MCP、工具名单、令牌登记)。
 installComputerUseSession({ port: PORT });
 // r331b (选项 A): 独立注册受管工作浏览器 MCP 会话注入钩子（服从 headless/disableBrowserTools/aiBridgeEnabled）。
@@ -1065,6 +1072,7 @@ const BUILTIN_COMMANDS = [
   // CLI 的 /btw 是交互式专属(stream-json 里发送被拒),GUI 前端拦截后走 /api/chat/btw
   // (headless fork,不污染主会话),故对用户可用,不标 interactiveOnly。
   { name: '/btw',             desc: '旁问一个问题（参数：<question>），不打断当前工作、不写入会话历史' },
+  { name: '/side',            desc: '新建支线会话（可选参数：<问题>），完整继承上下文并在独立窗格并行运行' },
   // CLI 内置 skill。描述里必须写清存活边界：调度器跑在本回合的 CLI 子进程内，
   // 进程被回收或 GUI 关闭即停（server/routes/chat.js 的 cron 保活豁免只把回收推迟到 2 小时）。
   { name: '/loop',            desc: '按间隔重复执行一个提示或斜杠命令（如 /loop 5m /foo）；省略间隔则由模型自行掌握节奏。循环由本地 CLI 进程驱动，关闭 GUI 或进程被回收后停止' },
@@ -1112,6 +1120,7 @@ function applyBuiltinNotes(nativeCommands) {
     return { ...c, ...builtinNoteEntry(n), ...(c.argumentHint ? { argumentHint: c.argumentHint } : {}), ...(c.aliases ? { aliases: c.aliases } : {}) };
   });
   if (!out.some((c) => c.name === '/btw')) out.push(builtinNoteEntry(BUILTIN_NOTES.get('/btw')));
+  if (!out.some((c) => c.name === '/side')) out.push(builtinNoteEntry(BUILTIN_NOTES.get('/side')));
   return out;
 }
 

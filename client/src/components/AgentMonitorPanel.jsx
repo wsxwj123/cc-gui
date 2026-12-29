@@ -1,5 +1,5 @@
 import React, { useContext, useEffect, useMemo, useState, useRef } from 'react';
-import { Bot, Loader2, Square, Clock, RefreshCw, Terminal, ChevronDown, ChevronRight, Maximize2, PlayCircle, Activity } from './Icon.jsx';
+import { Bot, Columns2, GitBranch, Loader2, Square, Clock, RefreshCw, Terminal, ChevronDown, ChevronRight, Maximize2, PlayCircle, Activity } from './Icon.jsx';
 import RequestTraceSection from './RequestTraceSection.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
@@ -810,6 +810,61 @@ export function AgentMonitorPanel() {
   const paneMessagesSid = useStore((s) => s.paneMessagesSid);
   const provider = useStore((s) => s.currentProvider);
   const liveSubUsage = useStore((s) => s.liveSubUsage); // 直播补齐:完成即推来的子代理金额条目
+  const sideBranchesById = useStore((s) => s.sideBranchesById);
+  const customTitles = useStore((s) => s.customTitles);
+  const autoTitles = useStore((s) => s.autoTitles);
+  const runningSessionIds = useStore((s) => s.runningSessionIds);
+  const backgroundSessions = useStore((s) => s.backgroundSessions);
+
+  const sideBranchList = useMemo(() => {
+    const arr = Object.values(sideBranchesById || {}).filter((b) => b && b.sessionId);
+    arr.sort((a, b) => (Date.parse(b.updatedAt || b.createdAt || '') || 0) - (Date.parse(a.updatedAt || a.createdAt || '') || 0));
+    return arr;
+  }, [sideBranchesById]);
+
+  const titleOfSessionId = (sid, projectHash) => {
+    if (!sid) return '会话';
+    const loaded = useStore.getState().findSessionObject(sid, projectHash);
+    return (
+      customTitles?.[sid]
+      || loaded?.customTitle
+      || autoTitles?.[sid]
+      || loaded?.aiTitle
+      || loaded?.firstPrompt
+      || `${String(sid).slice(0, 8)}`
+    );
+  };
+
+  const isSideBranchRunning = (sid) => {
+    if (!sid) return false;
+    const low = String(sid).toLowerCase();
+    if (runningSessionIds instanceof Set) {
+      for (const id of runningSessionIds) {
+        if (typeof id === 'string' && id.toLowerCase() === low) return true;
+      }
+    }
+    for (const [k, v] of Object.entries(backgroundSessions || {})) {
+      if (v && k.toLowerCase() === low) return true;
+    }
+    return false;
+  };
+
+  const openSideBranchFromMonitor = (branch, { split = false } = {}) => {
+    const st = useStore.getState();
+    const target = st.findSessionObject(branch.sessionId, branch.projectHash) || {
+      sessionId: branch.sessionId,
+      projectHash: branch.projectHash,
+      projectPath: (st.projects || []).find((p) => p?.hash === branch.projectHash)?.path || '',
+    };
+    if (split) {
+      st.openSessionInSplit(target, { projectHash: branch.projectHash });
+      return;
+    }
+    const idx = st.activeTabIndex ?? 0;
+    st.setPaneSession(idx, target);
+    st.setViewingAgent(idx, null);
+    st.setActiveTabIndex(idx);
+  };
 
   // A 项:子代理花费索引。源 = 已打开窗格消息里的 subUsage.agents[](服务端按归属挂好的),
   // 与 buildAgentRows 同一条归属守卫(只认 paneMessagesSid 对得上的那批),避免把上一个
@@ -1304,6 +1359,52 @@ export function AgentMonitorPanel() {
             </div>
           </FoldableSection>
         )}
+
+        {/* r345: 支线会话全局同步区块（可折叠，点击切入或一键分屏） */}
+        <FoldableSection id="side-branches" icon={<GitBranch size={10} />} title={`支线会话 (${sideBranchList.length})`} defaultOpen={sideBranchList.length > 0}>
+          {sideBranchList.length === 0 ? (
+            <div className="text-[0.75rem] text-ink-faint font-body py-3 text-center bg-canvas-warm border border-canvas-deep rounded-lg">
+              暂无支线会话
+            </div>
+          ) : (
+            <div className="space-y-1.5 min-w-0">
+              {sideBranchList.map((branch) => {
+                const running = isSideBranchRunning(branch.sessionId);
+                const title = titleOfSessionId(branch.sessionId, branch.projectHash);
+                const parentTitle = titleOfSessionId(branch.parentSessionId, branch.projectHash);
+                return (
+                  <div key={branch.sessionId} className="bg-canvas-warm border border-canvas-deep rounded-lg px-2.5 py-1.5">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${running ? 'bg-accent animate-pulse' : 'bg-emerald-500'}`} />
+                      <button
+                        type="button"
+                        onClick={() => openSideBranchFromMonitor(branch, { split: false })}
+                        className="text-[0.75rem] font-body font-medium text-ink hover:text-accent truncate text-left min-w-0 flex-1 transition-colors"
+                        title={`打开支线：${title}`}
+                      >
+                        {title}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openSideBranchFromMonitor(branch, { split: true })}
+                        className="shrink-0 h-5 px-1.5 rounded border border-canvas-deep bg-canvas hover:bg-canvas-deep text-[0.6875rem] text-ink-muted hover:text-accent inline-flex items-center gap-0.5 transition-colors"
+                        title="分屏打开此支线"
+                      >
+                        <Columns2 size={10} />
+                        <span>分屏</span>
+                      </button>
+                    </div>
+                    <div className="mt-0.5 pl-3 flex items-center gap-1.5 text-[0.6875rem] text-ink-faint font-body min-w-0">
+                      <span className="truncate flex-1" title={`所属主会话：${parentTitle}`}>主会话：{parentTitle}</span>
+                      {branch.noTools && <span className="shrink-0 px-1 rounded bg-canvas-deep/70">零工具</span>}
+                      {running && <span className="shrink-0 text-accent">运行中</span>}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </FoldableSection>
 
         {/* 后台任务(Bash run_in_background / python 后台)— 实时 tail .output 文件 */}
         {bgList.length > 0 && (
