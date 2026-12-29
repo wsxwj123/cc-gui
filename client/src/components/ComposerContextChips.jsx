@@ -169,7 +169,7 @@ export function ComposerContextChips({ permKey }) {
           ref={popoverRef}
           data-testid="composer-chip-popover"
           data-cgui-chip-popover="1"
-          className="absolute left-0 bottom-full mb-2 z-[90] w-[min(380px,calc(100vw-32px))] rounded-xl border border-canvas-deep bg-canvas shadow-xl overflow-hidden text-ink"
+          className="absolute left-0 bottom-full mb-2 z-[90] w-[min(380px,calc(var(--app-w,100vw)-32px))] rounded-xl border border-canvas-deep bg-canvas shadow-xl overflow-hidden text-ink"
         >
           <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-canvas-deep/70 bg-canvas-warm/70">
             <div className="flex items-center gap-1.5 min-w-0">
@@ -188,7 +188,7 @@ export function ComposerContextChips({ permKey }) {
             </button>
           </div>
 
-          <div className="p-3 space-y-2.5 max-h-[60vh] overflow-y-auto">
+          <div className="p-3 space-y-2.5 max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] overflow-y-auto">
             {/* 局部裁切缩略图（仅非敏感项展示） */}
             {!activeChip.sensitive && activeChip.cropPreviewUrl && (
               <div className="rounded-lg border border-canvas-deep bg-canvas-warm/50 p-1.5 flex items-center justify-center overflow-hidden">

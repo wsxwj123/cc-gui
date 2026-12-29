@@ -1026,6 +1026,7 @@ router.post('/side-branches/:sessionId/summarize', async (req, res) => {
           env: cleanChildEnv({ workspaceCwd: tmpWorkDir }),
           detached: process.platform !== 'win32',
           stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
         });
       } catch (e) {
         resolve({ kind: 'failed', reason: e?.message || 'spawn failed' });

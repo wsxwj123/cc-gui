@@ -281,10 +281,10 @@ await check('6. CGBF 24 字节小端二进制帧头编码与 12 项 key.commands
   assert.ok(canvasWsSrc.includes('forceRestart'), '同 session 顶替/重连须支持 forceRestart 先 stopScreencast 再重启');
 });
 
-await check('7. 统一面板 17→16 合并、normalizePanelId、pinned/widths 无损迁移与前端双引擎路由', () => {
+await check('7. 统一面板 17→16 合并、r349 收敛为 6 项实时画布、normalizePanelId、pinned/widths 无损迁移与前端双引擎路由', () => {
   assert.equal(PANEL_MAP_ORDER.length, 16);
-  assert.equal(TOOL_PANEL_IDS.length, 15);
-  assert.equal(MAX_PINNED_PANELS, 15);
+  assert.equal(TOOL_PANEL_IDS.length, 6);
+  assert.equal(MAX_PINNED_PANELS, 6);
   assert.equal(PANEL_MAP_ORDER.includes('preview'), false);
   assert.equal(canExpandPanelToMain('browser'), true);
   assert.equal(normalizePanelId('preview'), 'browser');

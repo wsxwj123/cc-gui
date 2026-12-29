@@ -148,6 +148,8 @@ async function readImageProviders() {
   try { return (await readImageProvidersDetailed()).list; } catch { return []; }
 }
 
+let lastSavePathsWarnAt = 0;
+
 /**
  * r343: 纯只读、零写入副作用地提取已登记生图配置的 `savePath` 字符串数组。
  * 绝不返回 apiKey / baseURL 等敏感字段；配置文件不存在、非普通文件、超限或损坏一律返回空数组，绝不触发备份写盘。
@@ -155,7 +157,7 @@ async function readImageProviders() {
 export async function readRegisteredImageSavePaths(providersFilePath = imageProvidersPath()) {
   try {
     const raw = await readRegularFileCapped(providersFilePath, 1024 * 1024);
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
     if (!Array.isArray(parsed)) return [];
     const out = [];
     const seen = new Set();
@@ -166,7 +168,14 @@ export async function readRegisteredImageSavePaths(providersFilePath = imageProv
       out.push(sp);
     }
     return out;
-  } catch {
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      const now = Date.now();
+      if (now - lastSavePathsWarnAt >= 60_000) {
+        lastSavePathsWarnAt = now;
+        console.warn('[image] 只读解析 image-providers.json 的 savePath 失败:', err?.code || err?.name || 'unknown');
+      }
+    }
     return [];
   }
 }

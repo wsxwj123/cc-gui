@@ -77,6 +77,19 @@ async function captureWindows(outPath) {
 }
 
 /**
+ * GET /api/screenshot/capabilities
+ * 0.2.509 D-2: 由宿主服务端统一下发截图能力，替代前端 navigator.platform 自判。
+ */
+router.get('/screenshot/capabilities', (_req, res) => {
+  const platform = process.platform;
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json({
+    supported: platform === 'darwin' || platform === 'win32',
+    platform,
+  });
+});
+
+/**
  * POST /api/screenshot
  * 触发系统截图,成功返回 { path, kind:'image', bytes, preview }。
  * 用户取消(mac/win Esc、win 超时)返回 { canceled: true }。

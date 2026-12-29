@@ -28,6 +28,7 @@ import {
   UPLOAD_DIR,
 } from '../../server/utils/safe-path.js';
 import { resolveInlineMediaRequest } from '../../server/routes/files.js';
+import { readRegisteredImageSavePaths } from '../../server/routes/image.js';
 
 let passed = 0;
 async function test(name, fn) {
@@ -748,6 +749,19 @@ try {
       headers: { 'Sec-Fetch-Site': 'cross-site' },
     });
     assert.equal(rCross.status, 403);
+  });
+
+  await test('0.2.509 G-3 & D-2: readRegisteredImageSavePaths 剥 UTF-8 BOM 且 /api/screenshot/capabilities 下发宿主能力', async () => {
+    const bomFile = path.join(isoHome, 'bom-image-providers.json');
+    writeFileSync(bomFile, `\uFEFF${JSON.stringify([{ name: 'p1', savePath: wsDir }, { name: 'p2', savePath: '  ' }])}`, 'utf8');
+    const paths = await readRegisteredImageSavePaths(bomFile);
+    assert.deepEqual(paths, [wsDir]);
+
+    const cap = await httpRequest({ port, reqPath: '/api/screenshot/capabilities' });
+    assert.equal(cap.status, 200);
+    const parsedCap = JSON.parse(cap.body.toString('utf8'));
+    assert.equal(parsedCap.platform, process.platform);
+    assert.equal(parsedCap.supported, process.platform === 'darwin' || process.platform === 'win32');
   });
 } finally {
   if (srvProc && !srvProc.killed) {

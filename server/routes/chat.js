@@ -725,6 +725,8 @@ export function resolveCompactWindowSettings(model) {
 // --settings inline JSON 落临时文件传路径(避开 cmd.exe 对 JSON 引号的破坏)。
 export function claudeSpawn(args, opts) {
   opts = cliSpawnOptions(opts); // r249a:工作目录须已信任或属 CC-GUI 自有目录;没给工作目录的放到 CC-GUI 自有空目录
+  // 0.2.509 W-A8: 所有经 claudeSpawn 拉起的后台 CLI 子进程在 Windows 无控制台装机版默认隐藏黑窗（调用方显式指定时尊重）。
+  if (opts.windowsHide === undefined) opts.windowsHide = true;
   const resolved = resolveClaude()?.path || null;
   if (process.platform === 'win32') {
     if (spawnViaCmdExe(resolved)) {

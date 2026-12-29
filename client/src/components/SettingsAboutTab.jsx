@@ -128,7 +128,7 @@ export function SettingsAboutTab({
       document.body.appendChild(a);
       a.click();
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setTimeout(() => URL.revokeObjectURL(url), 30_000);
     } catch (err) {
       setExportErr(err?.message || '导出脱敏诊断包失败');
     } finally {

@@ -247,10 +247,10 @@ if (!renderer) {
   // 自动折叠口径不变:仍由 shouldAutoCollapse 去重,不因本次改动被顺手改掉。
   assert.match(todoPanel, /shouldAutoCollapse\(allComplete, sig, collapsedForSigRef\.current\)/,
     '"全部完成自动折叠一次"仍按签名去重(本次只动隐藏,不动折叠)');
-  // 会话键必须传进来才可能按会话隔离。
-  assert.match(todoPanel, /<TodoChecklist todos=\{todos\} isStreaming=\{isStreaming\} planKey=\{planKey\} \/>/,
+  // 会话键必须传进来才可能按会话隔离（允许追加 defaultExpanded 等可选展示 prop）。
+  assert.match(todoPanel, /<TodoChecklist todos=\{todos\} isStreaming=\{isStreaming\} planKey=\{planKey\}(?:\s+defaultExpanded=\{[^}]+\})?\s*\/>/,
     'TodoPanel 必须把 planKey 交给 TodoChecklist');
-  assert.match(todoPanel, /function TodoChecklist\(\{ todos, isStreaming = false, planKey = 'global' \}\)/,
+  assert.match(todoPanel, /function TodoChecklist\(\{ todos, isStreaming = false, planKey = 'global'(?:,\s*defaultExpanded = false)? \}\)/,
     'TodoChecklist 必须绑定 planKey 形参(只写类型注解不绑定 = 引用即崩)');
   // 恢复入口仍在,文案不变。
   assert.match(todoPanel, /label="显示任务清单"/, '恢复入口文案保持"显示任务清单"');

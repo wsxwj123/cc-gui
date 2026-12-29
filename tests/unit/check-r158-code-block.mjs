@@ -60,11 +60,13 @@ for (const sel of whiteSel) {
 ok('强制白字的选区规则排除 pre[data-code-tone="theme"],仍管 .cgui-dark-select 与深色块');
 
 // ── 5. Markdown:行内代码不用强调色、引用块不斜体 ──────────────────────
-const rc = md.slice(md.indexOf('function renderCode('), md.indexOf('const markdownComponents'));
+const rc = md.slice(md.indexOf('function renderCode('), md.indexOf('const DEFAULT_REHYPE_PLUGINS'));
 const inline = rc.slice(rc.lastIndexOf('return ('));
 assert.ok(/<code\b/.test(inline), '找不到行内代码分支');
 assert.ok(!/text-accent/.test(inline), '行内代码分支不再含 text-accent(文字色与正文一致)');
-const bq = md.slice(md.indexOf('blockquote: ('), md.indexOf('</blockquote>'));
+const bqStart = md.indexOf('blockquote: (');
+const bqEnd = md.indexOf('// ── Lists', bqStart);
+const bq = md.slice(bqStart, bqEnd);
 assert.ok(bq.length > 0, '找不到 blockquote 映射');
 assert.ok(!/italic/.test(bq), '引用块不再斜体');
 assert.match(css, /\.md-quote\s*\{[^}]*border-left:\s*3px solid var\(--cg-line-2\)/, '引用块左竖线取 --cg-line-2');

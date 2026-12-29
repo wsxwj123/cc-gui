@@ -614,7 +614,7 @@ export function ChatLinkPopoverHost() {
         <div
           role="status"
           data-testid="chat-link-notice"
-          className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-[9998] max-w-[min(480px,calc(100vw-2rem))] flex items-center gap-2 px-3.5 py-2 rounded-lg border shadow-popover text-[0.8125rem] font-body ${
+          className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-[9998] max-w-[min(480px,calc(var(--app-w,100vw)-2rem))] flex items-center gap-2 px-3.5 py-2 rounded-lg border shadow-popover text-[0.8125rem] font-body ${
             notice.tone === 'error'
               ? 'bg-canvas border-error/45 text-error'
               : 'bg-canvas border-warning/45 text-ink'

@@ -61,10 +61,29 @@ const VIEWPORT_LABELS = Object.freeze({
   mobile: '手机',
 });
 
-function detectScreenshotSupported() {
-  if (typeof navigator === 'undefined') return false;
-  const plat = String(navigator.platform || navigator.userAgent || '');
-  return /Mac|Win/i.test(plat);
+// 0.2.509 D-2: 截图能力由宿主服务端下发，进程内缓存避免面板重复探测。
+let cachedScreenshotSupported = null;
+let screenshotCapabilitiesPromise = null;
+function fetchScreenshotSupported() {
+  if (typeof cachedScreenshotSupported === 'boolean') {
+    return Promise.resolve(cachedScreenshotSupported);
+  }
+  if (!screenshotCapabilitiesPromise) {
+    screenshotCapabilitiesPromise = fetch('/api/screenshot/capabilities', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (typeof data?.supported === 'boolean') {
+          cachedScreenshotSupported = data.supported;
+          return data.supported;
+        }
+        return false;
+      })
+      .catch(() => false)
+      .finally(() => {
+        screenshotCapabilitiesPromise = null;
+      });
+  }
+  return screenshotCapabilitiesPromise;
 }
 
 function createAnnotationId() {
@@ -111,7 +130,17 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
   const [screenshotBusy, setScreenshotBusy] = useState(false);
   const [copiedSingle, setCopiedSingle] = useState(false);
 
-  const screenshotSupported = useMemo(() => detectScreenshotSupported(), []);
+  const [screenshotSupported, setScreenshotSupported] = useState(
+    () => (typeof cachedScreenshotSupported === 'boolean' ? cachedScreenshotSupported : false),
+  );
+
+  useEffect(() => {
+    let active = true;
+    fetchScreenshotSupported().then((supported) => {
+      if (active) setScreenshotSupported(Boolean(supported));
+    });
+    return () => { active = false; };
+  }, []);
 
   // r347: Host 3 本地直连预览统一接入零打扰可视化标注会话（支持选元素，笔/框/T 诚实引导一键切画布模式）
   const visualSession = useVisualAnnotationSession({

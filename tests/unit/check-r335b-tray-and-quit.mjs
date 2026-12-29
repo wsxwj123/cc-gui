@@ -451,7 +451,7 @@ await check('CLOSE_BEHAVIOR_OPTIONS 与按平台说明文案准确区分', async
 
   const winHint = getCloseBehaviorHint(false);
   assert.match(winHint, /系统托盘图标/);
-  assert.match(winHint, /完全退出 CC-GUI/);
+  assert.match(winHint, /完全退出桌面客户端/);
   assert.match(winHint, /任务栏/);
   assert.match(winHint, /后台服务/);
 });

@@ -2086,3 +2086,11 @@ test('R8回归：session-sync clear/kind 互斥 400 零污染 + NDJSON 数组错
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('0.2.509 W-A8: side-branches 摘要与 claudeSpawn 统一默认启用 windowsHide: true 防 Windows 弹黑窗', () => {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const sideBranchesRoute = fs.readFileSync(path.join(rootDir, 'server/routes/side-branches.js'), 'utf8');
+  const chatRoute = fs.readFileSync(path.join(rootDir, 'server/routes/chat.js'), 'utf8');
+  assert.match(sideBranchesRoute, /claudeSpawn\(args,\s*\{[\s\S]{0,240}windowsHide:\s*true/);
+  assert.match(chatRoute, /export function claudeSpawn\(args, opts\)[\s\S]{0,300}opts\.windowsHide\s*=\s*true/);
+});
