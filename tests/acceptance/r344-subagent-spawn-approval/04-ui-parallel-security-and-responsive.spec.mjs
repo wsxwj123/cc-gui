@@ -507,7 +507,7 @@ test('T19 [B19·公网托管分级隔离（含 null 改模与意见注入）] st
     proxyMeta = { hostname: roHost, cfIp: '203.0.113.194', scheme: 'https' };
     await page.goto(edgeProxy.baseURL, { waitUntil: 'domcontentloaded' });
     const passIn = page.locator('input[type="password"]').first();
-    if (await passIn.isVisible({ timeout: 6_000 }).catch(() => false)) {
+    if (await passIn.waitFor({ state: 'visible', timeout: 10_000 }).then(() => true).catch(() => false)) {
       await passIn.fill(pwd);
       await page.getByRole('button', { name: /登录|解锁|进入/ }).first().click();
       await expect(passIn).toBeHidden({ timeout: 15_000 });

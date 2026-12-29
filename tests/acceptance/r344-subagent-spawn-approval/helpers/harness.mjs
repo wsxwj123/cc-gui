@@ -206,6 +206,7 @@ export async function startMockUpstream() {
 function generateFakeCliSource() {
   return `
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import readline from 'node:readline';
@@ -234,6 +235,21 @@ const argOf = (flag) => {
 const cfg = () => readJson(CFG_FILE, {});
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const out = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+const getClaudeConfigDir = () => {
+  const explicit = typeof process.env.CLAUDE_CONFIG_DIR === 'string' ? process.env.CLAUDE_CONFIG_DIR.trim() : '';
+  return explicit || path.join(os.homedir(), '.claude');
+};
+const loadSettingsEnv = () => {
+  const obj = readJson(path.join(getClaudeConfigDir(), 'settings.json'), null);
+  return (obj && typeof obj === 'object' && obj.env && typeof obj.env === 'object') ? obj.env : {};
+};
+const getEffectiveEnv = (key) => {
+  const direct = process.env[key];
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+  const fromSettings = loadSettingsEnv()[key];
+  if (typeof fromSettings === 'string' && fromSettings.trim()) return fromSettings.trim();
+  return '';
+};
 
 // 1. workspace-trust 子命令
 if (argv[0] === 'workspace-trust') {
@@ -275,7 +291,7 @@ const interactive = argv.includes('--input-format');
 const initSidArg = argOf('--session-id') || argOf('--resume') || crypto.randomUUID();
 let sid = initSidArg;
 let curMode = argOf('--permission-mode') || 'default';
-const MODEL = argOf('--model') || process.env.ANTHROPIC_MODEL || 'claude-sonnet-4-6';
+const MODEL = argOf('--model') || getEffectiveEnv('ANTHROPIC_MODEL') || 'claude-sonnet-4-6';
 const ALLOWED_TOOLS = argOf('--allowedTools') || argOf('--allowed-tools') || null;
 const DISALLOWED_TOOLS = argOf('--disallowedTools') || argOf('--disallowed-tools') || null;
 const TOOLS_ARG = argOf('--tools') ?? null;
@@ -292,12 +308,12 @@ appendLog({
   allowedTools: ALLOWED_TOOLS,
   disallowedTools: DISALLOWED_TOOLS,
   envTiers: {
-    baseURL: process.env.ANTHROPIC_BASE_URL || null,
-    model: process.env.ANTHROPIC_MODEL || null,
-    opus: process.env.ANTHROPIC_DEFAULT_OPUS_MODEL || null,
-    sonnet: process.env.ANTHROPIC_DEFAULT_SONNET_MODEL || null,
-    haiku: process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL || null,
-    fable: process.env.ANTHROPIC_DEFAULT_FABLE_MODEL || null,
+    baseURL: getEffectiveEnv('ANTHROPIC_BASE_URL') || null,
+    model: getEffectiveEnv('ANTHROPIC_MODEL') || null,
+    opus: getEffectiveEnv('ANTHROPIC_DEFAULT_OPUS_MODEL') || null,
+    sonnet: getEffectiveEnv('ANTHROPIC_DEFAULT_SONNET_MODEL') || null,
+    haiku: getEffectiveEnv('ANTHROPIC_DEFAULT_HAIKU_MODEL') || null,
+    fable: getEffectiveEnv('ANTHROPIC_DEFAULT_FABLE_MODEL') || null,
   },
 });
 
@@ -313,7 +329,7 @@ if (!interactive) {
 const homeDir = process.env.HOME || process.env.USERPROFILE || '.';
 function loadSettingsRules() {
   const files = [
-    path.join(homeDir, '.claude', 'settings.json'),
+    path.join(getClaudeConfigDir(), 'settings.json'),
     path.join(process.cwd(), '.claude', 'settings.json'),
     path.join(process.cwd(), '.claude', 'settings.local.json'),
   ];
@@ -402,15 +418,15 @@ function resolveSubagentModel(effectiveInput) {
   if (!reqModel) return MODEL;
   if (reqModel === 'opus' || reqModel === 'sonnet' || reqModel === 'haiku' || reqModel === 'fable') {
     const envKey = 'ANTHROPIC_DEFAULT_' + reqModel.toUpperCase() + '_MODEL';
-    const envVal = process.env[envKey];
-    if (typeof envVal === 'string' && envVal.trim()) return envVal.trim();
+    const envVal = getEffectiveEnv(envKey);
+    if (envVal) return envVal;
     return DEFAULT_TIER_MODELS[reqModel];
   }
   return effectiveInput.model;
 }
 
 function postUpstreamSubagentCall(resolvedModel, effectiveInput) {
-  const baseUrl = process.env.ANTHROPIC_BASE_URL || cfg().upstreamBaseURL || '';
+  const baseUrl = getEffectiveEnv('ANTHROPIC_BASE_URL') || cfg().upstreamBaseURL || '';
   if (!baseUrl || !/^http:\\/\\/(127\\.0\\.0\\.1|localhost):\\d+/i.test(baseUrl)) {
     return Promise.resolve({ skipped: true });
   }
@@ -430,7 +446,7 @@ function postUpstreamSubagentCall(resolvedModel, effectiveInput) {
         headers: {
           'Content-Type': 'application/json',
           'Content-Length': Buffer.byteLength(body),
-          'x-api-key': process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_API_KEY || 'r344-dummy-key',
+          'x-api-key': getEffectiveEnv('ANTHROPIC_AUTH_TOKEN') || getEffectiveEnv('ANTHROPIC_API_KEY') || 'r344-dummy-key',
           'anthropic-version': '2023-06-01',
           'x-r344-role': 'subagent',
         },
@@ -1300,10 +1316,20 @@ export async function createIsolatedServer(tag, {
     },
 
     /** 在隔离 HOME 中预置工作区会话（便于 UI 测试在侧栏直接定位和切分屏会话）。 */
-    seedSession(sid, title, { cwd = ws, replyText = `历史消息 ${title}` } = {}) {
+    seedSession(sid, title, { cwd = ws, replyText = `历史消息 ${title}`, model } = {}) {
       const projDir = path.join(home, '.claude', 'projects', encodeProjectDir(cwd));
       fs.mkdirSync(projDir, { recursive: true });
       fs.writeFileSync(path.join(projDir, '.cgui-meta.json'), JSON.stringify({ cwd, addedAt: Date.now() }) + '\n');
+      let sessionModel = typeof model === 'string' && model.trim() ? model.trim() : '';
+      if (!sessionModel && fs.existsSync(settingsPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+          if (typeof parsed?.model === 'string' && parsed.model.trim()) {
+            sessionModel = parsed.model.trim();
+          }
+        } catch { /* settings.json 不可读或损坏时回退默认模型 */ }
+      }
+      if (!sessionModel) sessionModel = 'claude-sonnet-4-6';
       const uId = `u-${sid}`;
       const aId = `a-${sid}`;
       const baseRec = { sessionId: sid, cwd, version: '2.1.358', userType: 'external', isSidechain: false };
@@ -1327,7 +1353,7 @@ export async function createIsolatedServer(tag, {
             id: `msg-${sid}`,
             type: 'message',
             role: 'assistant',
-            model: 'claude-sonnet-4-6',
+            model: sessionModel,
             stop_reason: 'end_turn',
             content: [{ type: 'text', text: replyText }],
             usage: { input_tokens: 10, output_tokens: 5 },
@@ -1335,7 +1361,7 @@ export async function createIsolatedServer(tag, {
         },
       ];
       fs.writeFileSync(path.join(projDir, `${sid}.jsonl`), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
-      return { sid, title, cwd, projDir };
+      return { sid, title, cwd, projDir, model: sessionModel };
     },
 
     api(method, reqPath, body, { headers = {}, timeoutMs = 25_000 } = {}) {
