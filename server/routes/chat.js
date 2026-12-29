@@ -5438,18 +5438,24 @@ async function handleChatPostInner(req, res, contCtx) {
     }));
   }
 
+  let emptyMcpError = null;
   if (effectiveNoTools) {
     // r345: 支线「仅对话（零工具）」服务端权威隔离：清空内置工具、严格空 MCP 配置、禁用技能与跳过进程内 MCP 挂接。
-    const emptyMcpPath = await ensureEmptyMcpConfigFile();
-    options.tools = [];
-    options.strictMcpConfig = true;
-    options.mcpServers = {};
-    options.extraArgs = {
-      ...(options.extraArgs || {}),
-      'mcp-config': emptyMcpPath,
-      'disable-slash-commands': null,
-    };
-    delete options.allowedTools;
+    // 若 empty-mcp.json 写盘失败，交由下方启动 try/catch 统一清理槽位、账本与定时器。
+    try {
+      const emptyMcpPath = await ensureEmptyMcpConfigFile();
+      options.tools = [];
+      options.strictMcpConfig = true;
+      options.mcpServers = {};
+      options.extraArgs = {
+        ...(options.extraArgs || {}),
+        'mcp-config': emptyMcpPath,
+        'disable-slash-commands': null,
+      };
+      delete options.allowedTools;
+    } catch (err) {
+      emptyMcpError = err;
+    }
   } else {
     applySessionOptions(slot, options); // r151c:按会话挂工具(没挂接 = 跳过)
   }
@@ -5523,6 +5529,7 @@ async function handleChatPostInner(req, res, contCtx) {
     return qq;
   };
   try {
+    if (emptyMcpError) throw emptyMcpError; // r345 R7: 零工具空 MCP 配置写盘失败，统一清理槽位与计时器
     if (sessionSettings.error) throw sessionSettings.error; // r249b:带拦截名单的设置文件没写出,不起命令行
     q = startQuery();
     slot.query = q;

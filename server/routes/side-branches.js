@@ -376,8 +376,10 @@ export function parseSummaryStdout(stdout) {
   let sawJsonFrame = false;
   let lastValidText = '';
   for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    const looksLikeJson = line.startsWith('{') || line.startsWith('[');
     try {
-      const obj = JSON.parse(lines[i]);
+      const obj = JSON.parse(line);
       if (obj && typeof obj === 'object') {
         sawJsonFrame = true;
         if (isSummaryErrorFrame(obj)) return '';
@@ -392,7 +394,10 @@ export function parseSummaryStdout(stdout) {
           if (t) lastValidText = t;
         }
       }
-    } catch { /* 非 JSON 行 */ }
+    } catch {
+      // 半行损坏/截断 JSON（如被截断的 {"type":"result","is_error":true,... 或损坏数组）一律判失败，绝不回落 raw
+      if (looksLikeJson) return '';
+    }
   }
   if (sawJsonFrame) return lastValidText;
   return raw;
@@ -1029,6 +1034,7 @@ router.post('/side-branches/:sessionId/summarize', async (req, res) => {
 
       let settled = false;
       let stdout = '';
+      let stdoutOverflow = false;
       let timedOut = false;
       const finish = (val) => {
         if (settled) return;
@@ -1060,18 +1066,25 @@ router.post('/side-branches/:sessionId/summarize', async (req, res) => {
       }, SUMMARY_TIMEOUT_MS);
       timer.unref?.();
 
+      proc.stdin?.on('error', () => {});
       proc.stdout?.setEncoding('utf8');
       proc.stdout?.on('data', (chunk) => {
-        if (stdout.length < 512 * 1024) stdout += chunk;
+        if (stdoutOverflow) return;
+        if (stdout.length + chunk.length > 512 * 1024) {
+          stdoutOverflow = true;
+          stdout = '';
+          return;
+        }
+        stdout += chunk;
       });
       proc.stderr?.on('data', () => { /* 丢弃非结构化 stderr，避免泄露路径 */ });
       proc.on('error', () => finish({ kind: 'failed' }));
-      proc.on('exit', (code) => {
+      proc.on('close', (code) => {
         if (timedOut) {
           finish({ kind: 'timeout' });
           return;
         }
-        if (code !== 0) {
+        if (code !== 0 || stdoutOverflow) {
           finish({ kind: 'failed' });
           return;
         }

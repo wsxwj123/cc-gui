@@ -1751,3 +1751,232 @@ test('T24因果一致性回归：pendingNotifyStatus 在持久化完成前即对
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
 });
+
+test('R7回归：session-sync 删除/清表联动收紧子支线且拒绝越权写 guarded 支线', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r7-sync-'));
+  try {
+    const guiDir = path.join(tmpHome, '.claude-gui');
+    fs.mkdirSync(guiDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(guiDir, 'prefs.json'), JSON.stringify({ xsEnabled: false }), { mode: 0o600 });
+
+    const pA = randomUUID();
+    const bA = randomUUID();
+    const pB = randomUUID();
+    const bB = randomUUID();
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const chatUrl = pathToFileURL(path.join(repoRoot, 'server/routes/chat.js')).href;
+    const prefsUrl = pathToFileURL(path.join(repoRoot, 'server/routes/prefs.js')).href;
+    const sbUrl = pathToFileURL(path.join(repoRoot, 'server/services/side-branches.js')).href;
+    const sbRouteUrl = pathToFileURL(path.join(repoRoot, 'server/routes/side-branches.js')).href;
+
+    const script = `
+      import http from 'node:http';
+      import express from 'express';
+      import { recordConfirmedSessionMode, getConfirmedSessionMode } from ${JSON.stringify(chatUrl)};
+      import prefsRouter from ${JSON.stringify(prefsUrl)};
+      import { registerSideBranch, getSideBranchAsync, getResidentAuthoritativeMode } from ${JSON.stringify(sbUrl)};
+      import { resolveEffectiveBranchPermissions } from ${JSON.stringify(sbRouteUrl)};
+
+      const app = express();
+      app.use(express.json());
+      app.use('/api', prefsRouter);
+      const server = http.createServer(app);
+      await new Promise((r) => server.listen(0, '127.0.0.1', r));
+      const { port } = server.address();
+
+      const put = (body) => new Promise((resolve, reject) => {
+        const data = JSON.stringify(body);
+        const req = http.request({
+          hostname: '127.0.0.1', port, method: 'PUT', path: '/api/prefs/session-sync',
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data), Host: '127.0.0.1:' + port },
+        }, (res) => {
+          let buf = '';
+          res.on('data', (c) => { buf += c; });
+          res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(buf) }));
+        });
+        req.on('error', reject);
+        req.write(data);
+        req.end();
+      });
+
+      const [pA, bA, pB, bB] = ${JSON.stringify([pA, bA, pB, bB])};
+
+      // 场景 1：pA 为 bypassPermissions + permissive 子支线 bA -> value:null 回退默认
+      await put({ kind: 'permissionMode', sessionId: pA, value: 'bypassPermissions' });
+      recordConfirmedSessionMode(pA, 'bypassPermissions');
+      await registerSideBranch({
+        sessionId: bA, parentSessionId: pA, forkedFromSessionId: pA,
+        projectHash: 'p-r7', parentPermissionMode: 'bypassPermissions', maxPermissionClass: 'permissive',
+        notifyParent: false, noTools: false,
+      });
+      const rNull = await put({ kind: 'permissionMode', sessionId: pA, value: null });
+      const bAAfter = await getSideBranchAsync(bA);
+      const pAMode = getResidentAuthoritativeMode(pA);
+      const newFromPA = resolveEffectiveBranchPermissions({ flattenedToRoot: false, rootMode: pAMode, srcMode: pAMode });
+
+      // 场景 2：pB 为 bypassPermissions + permissive 子支线 bB -> clear:'permissionModes'
+      await put({ kind: 'permissionMode', sessionId: pB, value: 'bypassPermissions' });
+      recordConfirmedSessionMode(pB, 'bypassPermissions');
+      await registerSideBranch({
+        sessionId: bB, parentSessionId: pB, forkedFromSessionId: pB,
+        projectHash: 'p-r7', parentPermissionMode: 'bypassPermissions', maxPermissionClass: 'permissive',
+        notifyParent: false, noTools: false,
+      });
+      const rClear = await put({ clear: 'permissionModes' });
+      const bBAfter = await getSideBranchAsync(bB);
+      const pBMode = getResidentAuthoritativeMode(pB);
+      const newFromPB = resolveEffectiveBranchPermissions({ flattenedToRoot: false, rootMode: pBMode, srcMode: pBMode });
+
+      // 场景 3：向已收紧 guarded 的支线 bA 写入 bypassPermissions -> 403 且不污染常驻缓存与 prefs
+      const rReject = await put({ kind: 'permissionMode', sessionId: bA, value: 'bypassPermissions' });
+      const bAConfirmed = getConfirmedSessionMode(bA);
+      const bAPersisted = rClear.json?.permissionModes?.[bA] ?? null;
+
+      await new Promise((r) => server.close(r));
+      console.log(JSON.stringify({
+        rNullStatus: rNull.status,
+        pAMode,
+        bAClass: bAAfter?.maxPermissionClass,
+        newFromPAClass: newFromPA.maxPermissionClass,
+        rClearStatus: rClear.status,
+        pBMode,
+        bBClass: bBAfter?.maxPermissionClass,
+        newFromPBClass: newFromPB.maxPermissionClass,
+        rRejectStatus: rReject.status,
+        rRejectCode: rReject.json?.code ?? null,
+        bAConfirmed,
+        bAPersisted,
+      }));
+    `;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      env: { ...process.env, HOME: tmpHome },
+      encoding: 'utf8',
+    }).trim().split('\n').pop();
+    const res = JSON.parse(out);
+    assert.equal(res.rNullStatus, 200);
+    assert.equal(res.pAMode, 'default');
+    assert.equal(res.bAClass, 'guarded');
+    assert.equal(res.newFromPAClass, 'guarded');
+    assert.equal(res.rClearStatus, 200);
+    assert.equal(res.pBMode, 'default');
+    assert.equal(res.bBClass, 'guarded');
+    assert.equal(res.newFromPBClass, 'guarded');
+    assert.equal(res.rRejectStatus, 403);
+    assert.equal(res.rRejectCode, 'SIDE_BRANCH_PERMISSION_EXCEEDED');
+    assert.notEqual(res.bAConfirmed, 'bypassPermissions');
+    assert.equal(res.bAPersisted, null);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('R7回归：parseSummaryStdout 拦截截断/损坏 JSON 且 summarize 子进程抗 EPIPE 并按 close 收齐尾段输出', () => {
+  const brokenPayloads = [
+    '{"type":"result","is_error":true,"result":"boom',
+    '[broken array',
+    '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}\n{"type":"result","is_error":true',
+    '正常文本摘要\n{半截JSON',
+  ];
+  for (const p of brokenPayloads) {
+    assert.equal(parseSummaryStdout(p), '', `截断/损坏 JSON 必须返回空串: ${p}`);
+  }
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r7-sum-'));
+  const binDir = path.join(tmpHome, 'bin');
+  try {
+    const projectHash = 'proj-r7-sum';
+    const projDir = path.join(tmpHome, '.claude', 'projects', projectHash);
+    fs.mkdirSync(projDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(binDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(path.join(tmpHome, '.claude-gui'), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(tmpHome, '.claude-gui', 'prefs.json'), JSON.stringify({}), { mode: 0o600 });
+
+    const parentId = randomUUID();
+    const branchId = randomUUID();
+    const u1 = randomUUID();
+    const a1 = randomUUID();
+    const bigText = '中文摘要压测数据'.repeat(8000);
+    const lines = [
+      JSON.stringify(mkUser(u1, null, bigText)),
+      JSON.stringify(mkAsstText(a1, u1, '这是支线的回复结论。')),
+    ].join('\n') + '\n';
+    fs.writeFileSync(path.join(projDir, `${parentId}.jsonl`), lines);
+    fs.writeFileSync(path.join(projDir, `${branchId}.jsonl`), lines);
+
+    const claudeScript = path.join(binDir, 'claude');
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const sbRouteUrl = pathToFileURL(path.join(repoRoot, 'server/routes/side-branches.js')).href;
+    const sbUrl = pathToFileURL(path.join(repoRoot, 'server/services/side-branches.js')).href;
+
+    const runSummarizeCase = (cliBody) => {
+      fs.writeFileSync(claudeScript, `#!/usr/bin/env node\n${cliBody}\n`, { mode: 0o755 });
+      const driver = `
+        import http from 'node:http';
+        import express from 'express';
+        import sbRouter from ${JSON.stringify(sbRouteUrl)};
+        import { registerSideBranch } from ${JSON.stringify(sbUrl)};
+
+        let uncaught = null;
+        process.on('uncaughtException', (err) => { uncaught = String(err?.code || err?.message || err); });
+
+        await registerSideBranch({
+          sessionId: ${JSON.stringify(branchId)},
+          parentSessionId: ${JSON.stringify(parentId)},
+          forkedFromSessionId: ${JSON.stringify(parentId)},
+          projectHash: ${JSON.stringify(projectHash)},
+          parentPermissionMode: 'default',
+          maxPermissionClass: 'guarded',
+          notifyParent: false,
+          noTools: false,
+        });
+
+        const app = express();
+        app.use(express.json());
+        app.use('/api', sbRouter);
+        const server = http.createServer(app);
+        await new Promise((r) => server.listen(0, '127.0.0.1', r));
+        const { port } = server.address();
+
+        const resp = await new Promise((resolve, reject) => {
+          const body = JSON.stringify({ projectHash: ${JSON.stringify(projectHash)} });
+          const req = http.request({
+            hostname: '127.0.0.1', port, method: 'POST',
+            path: '/api/side-branches/' + ${JSON.stringify(branchId)} + '/summarize',
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), Host: '127.0.0.1:' + port },
+          }, (res) => {
+            let buf = '';
+            res.on('data', (c) => { buf += c; });
+            res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(buf) }));
+          });
+          req.on('error', reject);
+          req.write(body);
+          req.end();
+        });
+        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => server.close(r));
+        console.log(JSON.stringify({ status: resp.status, json: resp.json, uncaught }));
+      `;
+      const out = execFileSync(process.execPath, ['--input-type=module', '-e', driver], {
+        env: { ...process.env, HOME: tmpHome, PATH: `${binDir}:${process.env.PATH || ''}` },
+        encoding: 'utf8',
+      }).trim().split('\n').pop();
+      return JSON.parse(out);
+    };
+
+    // Case 1: 子进程秒退（不读大 stdin），验证不触发未捕获 EPIPE 且返回 500 失败码
+    const epipeRes = runSummarizeCase('process.exit(0);');
+    assert.equal(epipeRes.uncaught, null, `秒退不得触发未捕获异常: ${JSON.stringify(epipeRes)}`);
+    assert.equal(epipeRes.status, 500);
+    assert.equal(epipeRes.json?.code, 'SIDE_BRANCH_SUMMARY_FAILED');
+
+    // Case 2: 子进程输出完整 JSON（分片写入末尾），验证按 close 收齐完整摘要
+    const okRes = runSummarizeCase(
+      'process.stdout.write(JSON.stringify({ type: "result", is_error: false, result: "完整尾段摘要" })); process.stdout.end(() => process.exit(0));',
+    );
+    assert.equal(okRes.uncaught, null);
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.json?.summary, '完整尾段摘要');
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
