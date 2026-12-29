@@ -13,7 +13,7 @@ import { basename, dirname, join, resolve, posix as posixPath, win32 as win32Pat
 import { homedir } from 'os';
 import { broadcast } from '../broadcast.js';
 import { XS_PROFILE_WRITE_FAILED_MAX, inboundModeOf, normalizeXsProfileWriteFailed, readXsEnabledSync, readXsPrefsSync, readXsPrefsDetailedSync, readXsProfileWriteFailedSync, updatePrefs, updatePrefsStrict } from '../routes/prefs.js';
-import { registerSessionRuntimeHooks, deliverRunEvent, getActiveChatProcesses, permissionModeSwitchPending, preToolUseGuardTimeoutAt, startInternalTurn, summarizeTurnError, userWaitingOnSession } from '../routes/chat.js';
+import { registerSessionRuntimeHooks, deliverRunEvent, getActiveChatProcesses, getConfirmedSessionMode, permissionModeSwitchPending, preToolUseGuardTimeoutAt, startInternalTurn, summarizeTurnError, userWaitingOnSession } from '../routes/chat.js';
 import { findSessionFile, isSessionIdShape } from './session-reader.js';
 import { XS_LIMITS, XS_STATUSES, XsStorageError, clearXsInbox, isOpenStatus, listXsMessages, mutateXsInbox, readXsBody } from './xsession-store.js';
 import { XS_PROFILE_MODES, XS_PROFILE_REPLAY_KEYS, dropXsProfile, mutateXsProfiles, readXsProfiles } from './xsession-store.js';
@@ -1026,10 +1026,10 @@ export function hasSentTargetInTurn(runId, turnEpoch, targetSessionId) {
   return Boolean(rec?.sentTargets?.has(targetSessionId.toLowerCase()));
 }
 
-/** r345: 获取指定会话当前服务端权威权限档位（存活可用槽 > 最近一次切档/回合开始；均无返 null）。 */
+/** r345: 获取指定会话当前服务端权威权限档位（存活可用槽 > chat 常驻确认档位 > xsession 最近记录；均无返 null）。 */
 export function getAuthoritativeSessionMode(sessionId) {
   if (!isIdString(sessionId)) return null;
-  return liveGuiMode(sessionId) ?? latestGuiMode.get(sessionId.toLowerCase()) ?? null;
+  return getConfirmedSessionMode(sessionId) ?? latestGuiMode.get(sessionId.toLowerCase()) ?? null;
 }
 
 // ── 会话里的 AI 发消息(mcp__ccgui-sessions__send_message 的业务;接口 §4 错误总表的 ①④–⑧ 与单项失败)──────────────

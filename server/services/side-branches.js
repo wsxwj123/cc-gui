@@ -12,6 +12,7 @@ import { isRealUserQuestion } from './fork-native.js';
 import { readXsEnabledSync, loadPrefs } from '../routes/prefs.js';
 import {
   closeIdleSessionSlots,
+  getConfirmedSessionMode,
   readLastTurnAssistantText,
   registerSessionRuntimeHooks,
   retireRunningPermissiveSlots,
@@ -63,6 +64,11 @@ const cacheByHome = new Map(); // homeKey -> { loaded: boolean, branches: Object
 const queuesByHome = new Map(); // homeKey -> Promise
 const inFlightNotifyTurnKeys = new Set();
 const sideBranchCooldownInFlight = new Set(); // branchIdLower
+// r345 R6: 常驻权威档位记录（不依赖 xsEnabled），以及父会话收紧的零 await 同步内存屏障
+const RESIDENT_MODE_MAX = 2048;
+const residentConfirmedModeBySid = new Map(); // sidLower -> mode
+const pendingTightenByParentByHome = new Map(); // homeKey -> Map<parentIdLower, { count, mode }>
+const tightenedBranchBarrierByHome = new Map(); // homeKey -> Map<branchIdLower, mode>
 // 记录支线 notifyParent 从 false 切为 true 的时刻：防止在已产出 result 的 4s 去抖窗口内打开开关时追溯补发上一回合。
 const notifyEnabledAtBySid = new Map();
 
@@ -176,10 +182,61 @@ export function sanitizeBranchTitle(raw) {
   return { ok: true, title: cleaned || null };
 }
 
-/** 权限上限校验：非放任档（guarded）支线禁止提升至放任档（permissive）。 */
+function getHomeMap(store, homeKey) {
+  let m = store.get(homeKey);
+  if (!m) {
+    m = new Map();
+    store.set(homeKey, m);
+  }
+  return m;
+}
+
+function recordResidentMode(sessionId, mode) {
+  if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return;
+  if (typeof mode !== 'string' || !permissionClass(mode)) return;
+  const key = sessionId.toLowerCase();
+  residentConfirmedModeBySid.delete(key);
+  if (residentConfirmedModeBySid.size >= RESIDENT_MODE_MAX) {
+    const oldest = residentConfirmedModeBySid.keys().next().value;
+    if (oldest !== undefined) residentConfirmedModeBySid.delete(oldest);
+  }
+  residentConfirmedModeBySid.set(key, mode);
+}
+
+/** r345 R6: 不依赖 xsEnabled 的常驻权威档位（chat 活槽/确认切档 > 常驻 turnStart/modeChange 记录）。 */
+export function getResidentAuthoritativeMode(sessionId) {
+  if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return null;
+  return getConfirmedSessionMode(sessionId) ?? residentConfirmedModeBySid.get(sessionId.toLowerCase()) ?? null;
+}
+
+function applyBarrierToRecord(rec, homeKey = currentHomeKey()) {
+  if (!rec) return null;
+  const sid = typeof rec.sessionId === 'string' ? rec.sessionId.toLowerCase() : '';
+  const pid = typeof rec.parentSessionId === 'string' ? rec.parentSessionId.toLowerCase() : '';
+  const brBarriers = tightenedBranchBarrierByHome.get(homeKey);
+  const parentPending = pendingTightenByParentByHome.get(homeKey);
+  const brMode = sid ? brBarriers?.get(sid) : undefined;
+  const pEntry = pid ? parentPending?.get(pid) : undefined;
+  const pAuthMode = pid ? getResidentAuthoritativeMode(pid) : null;
+  const tightMode = brMode
+    || (pEntry && pEntry.count > 0 ? pEntry.mode : null)
+    || (pAuthMode && permissionClass(pAuthMode) === 'guarded' ? pAuthMode : null);
+  const out = { ...rec, lastNotifyStatus: rec.lastNotifyStatus ? { ...rec.lastNotifyStatus } : null };
+  if (tightMode) {
+    out.maxPermissionClass = 'guarded';
+    if (permissionClass(out.parentPermissionMode) === 'permissive') {
+      out.parentPermissionMode = tightMode;
+    }
+  }
+  return out;
+}
+
+/** 权限上限校验：非放任档（guarded）支线（含同步收紧内存屏障与父会话常驻权威档位）禁止提升至放任档（permissive）。 */
 export function checkBranchPermissionCeiling(branch, effectiveMode) {
   if (!branch) return { ok: true };
-  if (branch.maxPermissionClass === 'guarded' && permissionClass(effectiveMode) === 'permissive') {
+  if (permissionClass(effectiveMode) !== 'permissive') return { ok: true };
+  const effectiveBranch = applyBarrierToRecord(branch);
+  if (effectiveBranch?.maxPermissionClass === 'guarded') {
     return {
       ok: false,
       status: 403,
@@ -627,12 +684,13 @@ export function isSideBranchesLoadedSync() {
 /** 同步读取当前 HOME 内存缓存的单条支线快照（未加载时抛 SideBranchStorageError 保证 Fail-Closed）。 */
 export function getSideBranchSync(sessionId) {
   if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return null;
-  const entry = cacheByHome.get(currentHomeKey());
+  const homeKey = currentHomeKey();
+  const entry = cacheByHome.get(homeKey);
   if (!entry || !entry.loaded) {
     throw new SideBranchStorageError('支线元数据尚未就绪');
   }
   const rec = entry.branches[sessionId.toLowerCase()];
-  return rec ? { ...rec, lastNotifyStatus: rec.lastNotifyStatus ? { ...rec.lastNotifyStatus } : null } : null;
+  return rec ? applyBarrierToRecord(rec, homeKey) : null;
 }
 
 /** 同步热路径判定（供 session-reader listSessions 零 I/O 豁免 < 3 行过滤）。 */
@@ -668,12 +726,14 @@ export function getBranchesSnapshotSync() {
 
 export async function getSideBranchAsync(sessionId) {
   if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return null;
+  const homeKey = currentHomeKey();
   const entry = await ensureSideBranchesLoaded();
   const rec = entry.branches[sessionId.toLowerCase()];
-  return rec ? { ...rec, lastNotifyStatus: rec.lastNotifyStatus ? { ...rec.lastNotifyStatus } : null } : null;
+  return rec ? applyBarrierToRecord(rec, homeKey) : null;
 }
 
 export async function listSideBranches({ projectHash = null, parentSessionId = null } = {}) {
+  const homeKey = currentHomeKey();
   const entry = await ensureSideBranchesLoaded();
   const targetParent = parentSessionId ? String(parentSessionId).toLowerCase() : null;
   const out = {};
@@ -682,24 +742,45 @@ export async function listSideBranches({ projectHash = null, parentSessionId = n
     if (!rec) continue;
     if (projectHash && rec.projectHash !== projectHash) continue;
     if (targetParent && rec.parentSessionId !== targetParent) continue;
-    out[sid] = publicBranchMeta(rec);
+    out[sid] = publicBranchMeta(applyBarrierToRecord(rec, homeKey));
   }
   return out;
 }
 
-export async function registerSideBranch(record) {
+export async function registerSideBranch(record, { prepare } = {}) {
   const homeKey = currentHomeKey();
-  const created = await withSideBranchesQueue(async () => {
+  const outcome = await withSideBranchesQueue(async () => {
     const entry = await loadUnlocked(homeKey);
-    const norm = normalizeStoredRecord(record?.sessionId, record);
+    let candidate = record;
+    if (typeof prepare === 'function') {
+      const prep = await prepare({
+        draft: { ...record },
+        branches: entry.branches,
+        pendingTightenByParent: pendingTightenByParentByHome.get(homeKey) || null,
+        tightenedBranchBarriers: tightenedBranchBarrierByHome.get(homeKey) || null,
+      });
+      if (prep?.reject) {
+        return {
+          rejected: true,
+          status: prep.status || 500,
+          code: prep.code || 'STORAGE_WRITE_FAILED',
+          error: prep.error || '支线元数据校验未通过',
+        };
+      }
+      if (prep?.patch && typeof prep.patch === 'object') {
+        candidate = { ...record, ...prep.patch };
+      }
+    }
+    const norm = normalizeStoredRecord(candidate?.sessionId, candidate);
     if (!norm) throw new Error('invalid side branch record');
     const nextBranches = Object.assign(Object.create(null), entry.branches);
     nextBranches[norm.sessionId] = norm;
     await persistBranchesUnlocked(nextBranches, homeKey);
     entry.branches = nextBranches;
-    return norm;
+    return { rejected: false, norm };
   }, homeKey);
-  const pub = publicBranchMeta(created);
+  if (outcome?.rejected) return outcome;
+  const pub = publicBranchMeta(outcome.norm);
   broadcast({ type: 'side-branches:delta', op: 'upsert', branch: pub });
   return pub;
 }
@@ -919,11 +1000,36 @@ async function resolveSessionDisplayTitle(sessionId, projectHash) {
 export async function onSideBranchModeChange({ sessionId, mode } = {}) {
   if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return;
   const newClass = permissionClass(mode);
+  if (!newClass) return;
+  recordResidentMode(sessionId, mode);
   if (newClass !== 'guarded') return;
+
   const pid = sessionId.toLowerCase();
   const homeKey = currentHomeKey();
 
+  // r345 R6: 零 await 同步阶段立即挂上内存收紧屏障，并立刻关闭/退休已知宽权限槽，阻断磁盘 I/O 窗口内越权竞态
+  const parentPendingMap = getHomeMap(pendingTightenByParentByHome, homeKey);
+  const prevPending = parentPendingMap.get(pid);
+  parentPendingMap.set(pid, { count: (prevPending?.count || 0) + 1, mode });
+
+  const brBarriers = getHomeMap(tightenedBranchBarrierByHome, homeKey);
+  const cachedEntry = cacheByHome.get(homeKey);
+  const syncBarrieredIds = [];
+  if (cachedEntry?.loaded) {
+    for (const sid of Object.keys(cachedEntry.branches)) {
+      const rec = cachedEntry.branches[sid];
+      if (!rec || rec.parentSessionId !== pid) continue;
+      if (rec.maxPermissionClass === 'permissive' || rec.parentPermissionMode !== mode) {
+        brBarriers.set(sid, mode);
+        syncBarrieredIds.push(sid);
+        try { closeIdleSessionSlots(rec.sessionId); } catch {}
+        try { retireRunningPermissiveSlots(rec.sessionId); } catch {}
+      }
+    }
+  }
+
   let tightenedChildren = [];
+  let persistedOk = false;
   try {
     tightenedChildren = await withSideBranchesQueue(async () => {
       const entry = await loadUnlocked(homeKey);
@@ -934,6 +1040,7 @@ export async function onSideBranchModeChange({ sessionId, mode } = {}) {
         const rec = nextBranches[sid];
         if (!rec || rec.parentSessionId !== pid) continue;
         if (rec.maxPermissionClass === 'permissive' || rec.parentPermissionMode !== mode) {
+          brBarriers.set(sid, mode);
           const nextRec = {
             ...rec,
             parentPermissionMode: mode,
@@ -950,13 +1057,29 @@ export async function onSideBranchModeChange({ sessionId, mode } = {}) {
       }
       return changed;
     }, homeKey);
+    persistedOk = true;
   } catch (e) {
+    // 持久化失败时保留 tightenedBranchBarrier 保守收紧态，防止异常放开越权窗口
     console.warn(`[side-branches] 父会话收紧联动更新支线失败: ${safeErrorCode(e)}`);
     return;
+  } finally {
+    const curPending = parentPendingMap.get(pid);
+    if (curPending) {
+      if (curPending.count <= 1) parentPendingMap.delete(pid);
+      else parentPendingMap.set(pid, { ...curPending, count: curPending.count - 1 });
+    }
+    if (persistedOk) {
+      const curLoaded = cacheByHome.get(homeKey);
+      for (const sid of syncBarrieredIds) {
+        if (curLoaded?.branches?.[sid]?.maxPermissionClass === 'guarded') brBarriers.delete(sid);
+      }
+      for (const child of tightenedChildren) {
+        if (curLoaded?.branches?.[child.sessionId]?.maxPermissionClass === 'guarded') brBarriers.delete(child.sessionId);
+      }
+    }
   }
 
   for (const child of tightenedChildren) {
-    // 仅关闭空闲宽权限槽，对运行中宽权限槽打标 retireAfterTurn（回合自然结束后不再复用，绝不中断运行中回合）
     try { closeIdleSessionSlots(child.sessionId); } catch {}
     try { retireRunningPermissiveSlots(child.sessionId); } catch {}
     broadcast({ type: 'side-branches:delta', op: 'upsert', branch: publicBranchMeta(child) });
@@ -965,8 +1088,11 @@ export async function onSideBranchModeChange({ sessionId, mode } = {}) {
 
 export function onSideBranchTurnStart(info) {
   const mode = info?.params?.guiMode;
-  if (typeof info?.sessionId === 'string' && typeof mode === 'string' && permissionClass(mode) === 'guarded') {
-    return onSideBranchModeChange({ sessionId: info.sessionId, mode });
+  if (typeof info?.sessionId === 'string' && typeof mode === 'string' && permissionClass(mode)) {
+    recordResidentMode(info.sessionId, mode);
+    if (permissionClass(mode) === 'guarded') {
+      return onSideBranchModeChange({ sessionId: info.sessionId, mode });
+    }
   }
   return undefined;
 }
@@ -1075,16 +1201,25 @@ export async function onSideBranchTurnEnd(info) {
       return;
     }
 
-    // 闸 8：单支线 10s 冷却 + 同步在途预占（放在所有跳过态校验之后，避免跳过态误碰冷却与并发双发）
-    if (sideBranchCooldownInFlight.has(branch.sessionId)) {
+    // 闸 8：跨过异步读取/等待后，在零 await 同步临界区内复查最新 notifyParent、turnKey、在途集合与 10s 冷却窗
+    let latest;
+    try {
+      latest = getSideBranchSync(branch.sessionId);
+    } catch {
+      return;
+    }
+    if (!latest || latest.notifyParent !== true) return;
+    if (latest.lastNotifiedTurnKey === turnKey) return;
+    if (sideBranchCooldownInFlight.has(latest.sessionId)) {
       await recordNotifyOutcome({ state: 'skipped', reason: 'COOLDOWN', messageId: null, deliveredSuccess: false });
       return;
     }
-    if (typeof branch.lastNotifiedAt === 'number' && Date.now() - branch.lastNotifiedAt < SINGLE_BRANCH_COOLDOWN_MS) {
+    if (typeof latest.lastNotifiedAt === 'number' && Date.now() - latest.lastNotifiedAt < SINGLE_BRANCH_COOLDOWN_MS) {
       await recordNotifyOutcome({ state: 'skipped', reason: 'COOLDOWN', messageId: null, deliveredSuccess: false });
       return;
     }
-    sideBranchCooldownInFlight.add(branch.sessionId);
+    branch = latest;
+    sideBranchCooldownInFlight.add(latest.sessionId);
     try {
       const [branchTitle, parentTitle] = await Promise.all([
         resolveSessionDisplayTitle(branch.sessionId, branch.projectHash),
@@ -1146,4 +1281,7 @@ export function _resetSideBranchesCacheForTest() {
   inFlightNotifyTurnKeys.clear();
   notifyEnabledAtBySid.clear();
   sideBranchCooldownInFlight.clear();
+  residentConfirmedModeBySid.clear();
+  pendingTightenByParentByHome.clear();
+  tightenedBranchBarrierByHome.clear();
 }

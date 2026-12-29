@@ -1050,3 +1050,25 @@ export function isSessionUuid(s) {
 export async function registeredCwdOnDisk(projectDir) {
   return (await registeredRecordOnDisk(projectDir, lstatPromise)).cwd;
 }
+
+/** 剥离 Windows 扩展长路径前缀（`\\?\UNC\` / `\\?\`），供跨平台根包含校验共用。 */
+export function stripWinExtendedPrefix(p) {
+  if (p.startsWith('\\\\?\\UNC\\') || p.startsWith('\\\\?\\unc\\')) {
+    return `\\\\${p.slice(8)}`;
+  }
+  if (p.startsWith('\\\\?\\')) {
+    return p.slice(4);
+  }
+  return p;
+}
+
+/** 跨平台校验 `realTarget` 是否位于 `realRoot` 之下（允许相等），Windows 下先剥离长路径前缀并忽略大小写。 */
+export function isPathWithinRoot(realRoot, realTarget, platform = process.platform) {
+  const isWin = platform === 'win32';
+  const rootNorm = isWin ? stripWinExtendedPrefix(String(realRoot)).toLowerCase() : String(realRoot);
+  const targetNorm = isWin ? stripWinExtendedPrefix(String(realTarget)).toLowerCase() : String(realTarget);
+  if (rootNorm === targetNorm) return true;
+  const pathMod = isWin ? nodePath.win32 : nodePath;
+  const rel = pathMod.relative(rootNorm, targetNorm);
+  return rel !== '' && !rel.startsWith('..') && !pathMod.isAbsolute(rel);
+}

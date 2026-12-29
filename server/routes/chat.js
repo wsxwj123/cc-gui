@@ -4680,7 +4680,24 @@ async function handleChatPostInner(req, res, contCtx) {
                 chosenMode = receipt.mode;
                 sdkPermMode = receipt.mode;
                 reuseModeMismatch = { requested: requestedForMismatch, effective: chosenMode };
-                if (latestBranchInLock && !checkBranchPermissionCeiling(latestBranchInLock, chosenMode).ok) {
+              }
+              // r345 R6: 无论回执是否等于请求值，热切等待返回后均对称重读最新支线记录（含实时父收紧屏障）复核权限与 noTools
+              if (sessionId) {
+                let latestBranchAfterSwitch = null;
+                try {
+                  latestBranchAfterSwitch = isSideBranchesLoadedSync()
+                    ? getSideBranchSync(sessionId)
+                    : await getSideBranchAsync(sessionId);
+                } catch {
+                  abortUnswitchedSlot(s);
+                  return 'stale';
+                }
+                if (shouldRejectReuseAfterHotSwitch(latestBranchAfterSwitch, {
+                  chosenMode,
+                  receiptMode: receipt.mode,
+                  slotNoTools: s.noTools,
+                })) {
+                  if (latestBranchAfterSwitch?.noTools === true) effectiveNoTools = true;
                   abortUnswitchedSlot(s);
                   return 'stale';
                 }
@@ -6761,6 +6778,40 @@ function sessionLiveGuiMode(sessionId) {
   return mode;
 }
 
+/** r345 R6: 复用空闲槽热切后对称复核（无论回执是否等于请求值，均拦截越权与 noTools 收紧）。 */
+export function shouldRejectReuseAfterHotSwitch(latestBranch, { chosenMode, receiptMode, slotNoTools } = {}) {
+  if (!latestBranch) return false;
+  if (typeof chosenMode === 'string' && !checkBranchPermissionCeiling(latestBranch, chosenMode).ok) return true;
+  if (typeof receiptMode === 'string' && !checkBranchPermissionCeiling(latestBranch, receiptMode).ok) return true;
+  if (latestBranch.noTools === true && slotNoTools !== true) return true;
+  return false;
+}
+
+/** r345 R6: 不依赖 xsEnabled 的常驻权威档位查询（存活可用槽 > 最近确认切档）。 */
+export function getConfirmedSessionMode(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return null;
+  const live = sessionLiveGuiMode(sessionId);
+  if (live) return live;
+  const st = sessionModeGenerations.get(sessionModeStateKey(sessionId));
+  return (st && typeof st.confirmedMode === 'string' && VALID_PERMISSION_MODES.has(st.confirmedMode))
+    ? st.confirmedMode
+    : null;
+}
+
+/** r345 R6: 供 prefs session-sync 等入口同步写入常驻确认档位（不触碰 permissionModeSwitching 计数）。 */
+export function recordConfirmedSessionMode(sessionId, mode) {
+  if (typeof sessionId !== 'string' || !isSessionIdShape(sessionId)) return;
+  if (typeof mode !== 'string' || !VALID_PERMISSION_MODES.has(mode)) return;
+  const key = sessionModeStateKey(sessionId);
+  const st = sessionModeGenerations.get(key) || { gen: 0, confirmedMode: null };
+  st.confirmedMode = mode;
+  sessionModeGenerations.delete(key);
+  if (sessionModeGenerations.size >= SESSION_MODE_GEN_MAX) {
+    sessionModeGenerations.delete(sessionModeGenerations.keys().next().value);
+  }
+  sessionModeGenerations.set(key, st);
+}
+
 /**
  * 一次切档请求完成:清"切档进行中"标记;形状合法的会话再代数 +1、记确认档位。之间没有 await(调用方保证
  * 同步调用),所以排在后面的消息不会读到"代数变了但确认档位还是旧的"这类中间态。
@@ -7290,6 +7341,7 @@ export async function respondPermissionModeSwitch(res, sessionId, mode, switchKe
   const resolvedMode = effectiveMode || mode;
   // r345 R4: applyPermissionModeToSlots 等待期间父会话可能收紧为 guarded；返回后立即复核，越权则中止全部存活槽并拒绝返回 200
   const abortSurvivingSlots = (reason) => {
+    const sessionKeyLow = String(sessionId || '').toLowerCase();
     for (const pid of survivingProcIds || []) {
       const s = procs.get(pid);
       if (s) {
@@ -7298,7 +7350,7 @@ export async function respondPermissionModeSwitch(res, sessionId, mode, switchKe
       try { dropPendingForProc(pid, reason); } catch {}
     }
     for (const s of procs.values()) {
-      if (s && s.sessionId === sessionId && survivingProcIds?.has(s.runId)) {
+      if (s && String(s.sessionId || '').toLowerCase() === sessionKeyLow && survivingProcIds?.has(s.runId)) {
         try { abortUnswitchedSlot(s); } catch {}
       }
     }

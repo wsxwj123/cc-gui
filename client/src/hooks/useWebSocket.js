@@ -18,6 +18,7 @@ import { completionTracker } from '../utils/sessionDots.js';
 // 找不到(所在工作区在侧栏里收起、这次打开页面后没展开过,列表没加载)时先拉一次该工作区的列表,
 // 限时等它回来再找;仍找不到才退回偏好。等待期间不推浮条;等完重新判断是不是正在看的会话(正在看就不推)。
 const TOAST_LIST_WAIT_MS = 3000;
+const sbRefreshTimers = new Map();
 function waitAtMost(promise, ms) {
   let timer = null;
   return Promise.race([
@@ -406,21 +407,19 @@ export function useWebSocket() {
                   ? (st.sessionsByProject?.[ph] || []).some((s) => s?.sessionId?.toLowerCase() === String(data.branch.sessionId).toLowerCase())
                   : false;
                 if (!known || data.op === 'detach' || data.op === 'remove') {
-                  if (!window.__cguiSbRefreshTimers) window.__cguiSbRefreshTimers = new Map();
-                  const prevT = window.__cguiSbRefreshTimers.get(ph);
+                  const prevT = sbRefreshTimers.get(ph);
                   if (prevT) clearTimeout(prevT);
-                  window.__cguiSbRefreshTimers.set(ph, setTimeout(() => {
-                    window.__cguiSbRefreshTimers?.delete(ph);
+                  sbRefreshTimers.set(ph, setTimeout(() => {
+                    sbRefreshTimers.delete(ph);
                     void useStore.getState().fetchSessionsForPanel?.(ph);
                   }, 300));
                 }
               } else if (data.op === 'detach' && Array.isArray(st.expandedProjects)) {
                 for (const h of st.expandedProjects) {
-                  if (!window.__cguiSbRefreshTimers) window.__cguiSbRefreshTimers = new Map();
-                  const prevT = window.__cguiSbRefreshTimers.get(h);
+                  const prevT = sbRefreshTimers.get(h);
                   if (prevT) clearTimeout(prevT);
-                  window.__cguiSbRefreshTimers.set(h, setTimeout(() => {
-                    window.__cguiSbRefreshTimers?.delete(h);
+                  sbRefreshTimers.set(h, setTimeout(() => {
+                    sbRefreshTimers.delete(h);
                     void useStore.getState().fetchSessionsForPanel?.(h);
                   }, 300));
                 }
@@ -739,6 +738,8 @@ export function useWebSocket() {
         clearTimeout(reconnectRef.current);
         reconnectRef.current = null;
       }
+      for (const t of sbRefreshTimers.values()) clearTimeout(t);
+      sbRefreshTimers.clear();
       if (wsRef.current) {
         if (activeWsForFocus === wsRef.current) {
           activeWsForFocus = null;

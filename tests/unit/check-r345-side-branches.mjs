@@ -29,6 +29,8 @@ import {
   updateSideBranch,
   detachChildrenOf,
   sweepMissingSideBranches,
+  getResidentAuthoritativeMode,
+  onSideBranchModeChange,
   onSideBranchTurnStart,
   _resetSideBranchesCacheForTest,
 } from '../../server/services/side-branches.js';
@@ -37,6 +39,7 @@ import sideBranchesRouter, {
   resolveCreateRateBucket,
   isPathWithinRoot,
   parseSummaryStdout,
+  sliceTailUtf8Clean,
   resolveEffectiveBranchPermissions,
   probeSessionFileStrict,
   _getCreateRateBucketCountForTest,
@@ -51,6 +54,7 @@ import chatRouter, {
   retireRunningPermissiveSlots,
   withSessionModeLock,
   respondPermissionModeSwitch,
+  shouldRejectReuseAfterHotSwitch,
 } from '../../server/routes/chat.js';
 import {
   buildArchivedSessionIdSet,
@@ -1360,4 +1364,339 @@ test('R4回归：resolveEffectiveBranchPermissions 分叉期收紧只收紧不�
     parseSummaryStdout(JSON.stringify({ type: 'result', is_error: false, result: '  核心结论摘要  ' })),
     '核心结论摘要',
   );
+});
+
+test('R6回归：xsEnabled=false 下空闲父会话经 permission-mode / session-sync 收紧后权威档位立生效且同步收紧子支线', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r6-xsoff-'));
+  try {
+    const guiDir = path.join(tmpHome, '.claude-gui');
+    fs.mkdirSync(guiDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(guiDir, 'prefs.json'), JSON.stringify({ xsEnabled: false }), { mode: 0o600 });
+
+    const parent1 = randomUUID();
+    const branch1 = randomUUID();
+    const parent2 = randomUUID();
+    const branch2 = randomUUID();
+
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const chatUrl = pathToFileURL(path.join(repoRoot, 'server/routes/chat.js')).href;
+    const prefsUrl = pathToFileURL(path.join(repoRoot, 'server/routes/prefs.js')).href;
+    const sbUrl = pathToFileURL(path.join(repoRoot, 'server/services/side-branches.js')).href;
+    const sbRouteUrl = pathToFileURL(path.join(repoRoot, 'server/routes/side-branches.js')).href;
+    const xsUrl = pathToFileURL(path.join(repoRoot, 'server/services/xsession.js')).href;
+
+    const script = `
+      import http from 'node:http';
+      import express from 'express';
+      import chatRouter, { recordConfirmedSessionMode, getConfirmedSessionMode } from ${JSON.stringify(chatUrl)};
+      import prefsRouter from ${JSON.stringify(prefsUrl)};
+      import { registerSideBranch, getSideBranchAsync, getResidentAuthoritativeMode, installSideBranchRuntime } from ${JSON.stringify(sbUrl)};
+      import { resolveEffectiveBranchPermissions } from ${JSON.stringify(sbRouteUrl)};
+      import { getAuthoritativeSessionMode } from ${JSON.stringify(xsUrl)};
+
+      installSideBranchRuntime();
+      const app = express();
+      app.use(express.json());
+      app.use('/api', chatRouter);
+      app.use('/api', prefsRouter);
+      const server = http.createServer(app);
+      await new Promise((r) => server.listen(0, '127.0.0.1', r));
+      const { port } = server.address();
+
+      const post = (method, p, body) => new Promise((resolve, reject) => {
+        const data = JSON.stringify(body);
+        const req = http.request({
+          hostname: '127.0.0.1', port, method, path: p,
+          headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data), Host: '127.0.0.1:' + port },
+        }, (res) => {
+          let buf = '';
+          res.on('data', (c) => { buf += c; });
+          res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(buf) }));
+        });
+        req.on('error', reject);
+        req.write(data);
+        req.end();
+      });
+
+      const parent1 = ${JSON.stringify(parent1)};
+      const branch1 = ${JSON.stringify(branch1)};
+      const parent2 = ${JSON.stringify(parent2)};
+      const branch2 = ${JSON.stringify(branch2)};
+
+      // 场景 1：xsEnabled=false，空闲父1先为 bypassPermissions，再经 POST /api/chat/permission-mode 收紧为 default
+      recordConfirmedSessionMode(parent1, 'bypassPermissions');
+      await registerSideBranch({
+        sessionId: branch1, parentSessionId: parent1, forkedFromSessionId: parent1,
+        projectHash: 'p-r6', parentPermissionMode: 'bypassPermissions', maxPermissionClass: 'permissive',
+        notifyParent: false, noTools: false,
+      });
+      const r1 = await post('POST', '/api/chat/permission-mode', { sessionId: parent1, mode: 'default' });
+      const p1Modes = {
+        confirmed: getConfirmedSessionMode(parent1),
+        resident: getResidentAuthoritativeMode(parent1),
+        xsAuth: getAuthoritativeSessionMode(parent1),
+      };
+      const b1After = await getSideBranchAsync(branch1);
+      const b1NewPerm = resolveEffectiveBranchPermissions({ flattenedToRoot: false, rootMode: p1Modes.resident, srcMode: p1Modes.resident });
+
+      // 场景 2：xsEnabled=false，空闲父2先为 bypassPermissions，再经 PUT /api/prefs/session-sync 收紧为 plan
+      recordConfirmedSessionMode(parent2, 'bypassPermissions');
+      await registerSideBranch({
+        sessionId: branch2, parentSessionId: parent2, forkedFromSessionId: parent2,
+        projectHash: 'p-r6', parentPermissionMode: 'bypassPermissions', maxPermissionClass: 'permissive',
+        notifyParent: false, noTools: false,
+      });
+      const r2 = await post('PUT', '/api/prefs/session-sync', { kind: 'permissionMode', sessionId: parent2, value: 'plan' });
+      const p2Modes = {
+        confirmed: getConfirmedSessionMode(parent2),
+        resident: getResidentAuthoritativeMode(parent2),
+        xsAuth: getAuthoritativeSessionMode(parent2),
+      };
+      const b2After = await getSideBranchAsync(branch2);
+      const b2NewPerm = resolveEffectiveBranchPermissions({ flattenedToRoot: false, rootMode: p2Modes.resident, srcMode: p2Modes.resident });
+
+      await new Promise((r) => server.close(r));
+      console.log(JSON.stringify({ r1Status: r1.status, p1Modes, b1Class: b1After?.maxPermissionClass, b1NewClass: b1NewPerm.maxPermissionClass, r2Status: r2.status, p2Modes, b2Class: b2After?.maxPermissionClass, b2NewClass: b2NewPerm.maxPermissionClass }));
+    `;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      env: { ...process.env, HOME: tmpHome },
+      encoding: 'utf8',
+    }).trim().split('\n').pop();
+    const res = JSON.parse(out);
+    assert.equal(res.r1Status, 200);
+    assert.deepEqual(res.p1Modes, { confirmed: 'default', resident: 'default', xsAuth: 'default' });
+    assert.equal(res.b1Class, 'guarded');
+    assert.equal(res.b1NewClass, 'guarded');
+    assert.equal(res.r2Status, 200);
+    assert.deepEqual(res.p2Modes, { confirmed: 'plan', resident: 'plan', xsAuth: 'plan' });
+    assert.equal(res.b2Class, 'guarded');
+    assert.equal(res.b2NewClass, 'guarded');
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('R6回归：onSideBranchModeChange 零 await 同步屏障与 registerSideBranch 锁内串行互斥', async () => {
+  const prevHome = process.env.HOME;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r6-barrier-'));
+  process.env.HOME = tmpHome;
+  _resetSideBranchesCacheForTest();
+
+  try {
+    const parentId = randomUUID();
+    const branchId = randomUUID();
+    await registerSideBranch({
+      sessionId: branchId,
+      parentSessionId: parentId,
+      forkedFromSessionId: parentId,
+      projectHash: 'p-r6-bar',
+      parentPermissionMode: 'bypassPermissions',
+      maxPermissionClass: 'permissive',
+      notifyParent: false,
+      noTools: false,
+    });
+
+    // 1) 调用 onSideBranchModeChange 但不 await：同一 tick 内必须立刻生效内存屏障
+    const tightenPromise = onSideBranchModeChange({ sessionId: parentId, mode: 'default' });
+    const syncView = getSideBranchSync(branchId);
+    assert.equal(syncView.maxPermissionClass, 'guarded', '零 await 同 tick 内 getSideBranchSync 必须感知收紧屏障');
+    const ceilCheck = checkBranchPermissionCeiling({
+      sessionId: branchId,
+      parentSessionId: parentId,
+      maxPermissionClass: 'permissive',
+    }, 'bypassPermissions');
+    assert.equal(ceilCheck.ok, false, '零 await 同 tick 内 checkBranchPermissionCeiling 必须拦截放任档');
+    assert.equal(ceilCheck.code, 'SIDE_BRANCH_PERMISSION_EXCEEDED');
+    await tightenPromise;
+    assert.equal((await getSideBranchAsync(branchId)).maxPermissionClass, 'guarded');
+
+    // 2) registerSideBranch 锁内 prepare 与并发 onSideBranchModeChange / detachChildrenOf 严格串行互斥
+    const parent2 = randomUUID();
+    const branch2a = randomUUID();
+    const branch2b = randomUUID();
+    const order = [];
+    let releasePrep;
+    const prepGate = new Promise((r) => { releasePrep = r; });
+
+    const regPromise = registerSideBranch({
+      sessionId: branch2a,
+      parentSessionId: parent2,
+      forkedFromSessionId: parent2,
+      projectHash: 'p-r6-bar',
+      parentPermissionMode: 'bypassPermissions',
+      maxPermissionClass: 'permissive',
+      notifyParent: false,
+      noTools: false,
+    }, {
+      prepare: async () => {
+        order.push('reg-enter');
+        await prepGate;
+        order.push('reg-exit');
+        return { patch: { maxPermissionClass: 'guarded', parentPermissionMode: 'default' } };
+      },
+    });
+    const tighten2 = onSideBranchModeChange({ sessionId: parent2, mode: 'default' }).then(() => { order.push('tighten-done'); });
+    const detach2 = detachChildrenOf(parent2).then((ids) => { order.push(`detach-done:${ids.length}`); });
+    await new Promise((r) => setTimeout(r, 20));
+    releasePrep();
+    const [regRes] = await Promise.all([regPromise, tighten2, detach2]);
+    assert.equal(regRes.maxPermissionClass, 'guarded');
+    assert.deepEqual(order.slice(0, 2), ['reg-enter', 'reg-exit'], `锁内 prepare 完成前不得被并发写打断: ${JSON.stringify(order)}`);
+    assert.ok(order.includes('detach-done:1'), `detach 须看到已串行落盘的支线并完成解绑: ${JSON.stringify(order)}`);
+
+    // 3) prepare 返回 reject 时不落盘不广播
+    const rejRes = await registerSideBranch({
+      sessionId: branch2b,
+      parentSessionId: parent2,
+      forkedFromSessionId: parent2,
+      projectHash: 'p-r6-bar',
+      parentPermissionMode: 'default',
+      maxPermissionClass: 'guarded',
+      notifyParent: false,
+      noTools: false,
+    }, {
+      prepare: async () => ({ reject: true, status: 404, code: 'SESSION_NOT_FOUND', error: '父已删' }),
+    });
+    assert.equal(rejRes.rejected, true);
+    assert.equal(rejRes.status, 404);
+    assert.equal(await getSideBranchAsync(branch2b), null);
+  } finally {
+    process.env.HOME = prevHome;
+    _resetSideBranchesCacheForTest();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('R6回归：onSideBranchTurnEnd 异步让出后复查最新 notifyParent 与 lastNotifiedAt 冷却', () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r6-turnend-'));
+  try {
+    const guiDir = path.join(tmpHome, '.claude-gui');
+    const projectHash = 'proj-r6-te';
+    const projDir = path.join(tmpHome, '.claude', 'projects', projectHash);
+    fs.mkdirSync(guiDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(projDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(guiDir, 'prefs.json'), JSON.stringify({ xsEnabled: true }), { mode: 0o600 });
+
+    const u1 = randomUUID();
+    const a1 = randomUUID();
+    const validLines = `${JSON.stringify(mkUser(u1, null, 'Q1'))}\n${JSON.stringify(mkAsstText(a1, u1, 'A1'))}\n`;
+    const pA = randomUUID();
+    const bA = randomUUID();
+    const pB = randomUUID();
+    const bB = randomUUID();
+    fs.writeFileSync(path.join(projDir, `${pA}.jsonl`), validLines);
+    fs.writeFileSync(path.join(projDir, `${bA}.jsonl`), validLines);
+    fs.writeFileSync(path.join(projDir, `${pB}.jsonl`), validLines);
+    fs.writeFileSync(path.join(projDir, `${bB}.jsonl`), validLines);
+
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const sbUrl = pathToFileURL(path.join(repoRoot, 'server/services/side-branches.js')).href;
+    const xsStoreUrl = pathToFileURL(path.join(repoRoot, 'server/services/xsession-store.js')).href;
+    const script = `
+      import { randomUUID } from 'node:crypto';
+      import { registerSideBranch, updateSideBranch, onSideBranchTurnEnd, getSideBranchAsync } from ${JSON.stringify(sbUrl)};
+      import { listXsMessages } from ${JSON.stringify(xsStoreUrl)};
+
+      const projectHash = ${JSON.stringify(projectHash)};
+      const cwd = ${JSON.stringify(tmpHome)};
+      const [pA, bA, pB, bB] = ${JSON.stringify([pA, bA, pB, bB])};
+
+      await registerSideBranch({
+        sessionId: bA, parentSessionId: pA, forkedFromSessionId: pA, projectHash,
+        parentPermissionMode: 'default', maxPermissionClass: 'guarded', notifyParent: true, noTools: false,
+      });
+      await registerSideBranch({
+        sessionId: bB, parentSessionId: pB, forkedFromSessionId: pB, projectHash,
+        parentPermissionMode: 'default', maxPermissionClass: 'guarded', notifyParent: true, noTools: false,
+      });
+
+      // Case A: 在 150ms fallback jsonl 等待窗口内关闭 notifyParent -> 复查须放弃发送
+      const tA = onSideBranchTurnEnd({ sessionId: bA, outcome: 'completed', runId: 'run-' + randomUUID(), turnEpoch: 1, cwd });
+      await new Promise((r) => setTimeout(r, 30));
+      await updateSideBranch(bA, { notifyParent: false });
+      await tA;
+
+      // Case B: 在 150ms fallback jsonl 等待窗口内写入最新 lastNotifiedAt -> 复查须守住 10s 冷却
+      const tB = onSideBranchTurnEnd({ sessionId: bB, outcome: 'completed', runId: 'run-' + randomUUID(), turnEpoch: 1, cwd });
+      await new Promise((r) => setTimeout(r, 30));
+      await updateSideBranch(bB, { lastNotifiedAt: Date.now() });
+      await tB;
+
+      const inbox = await listXsMessages();
+      const hitsA = inbox.filter((m) => m.to?.sessionId?.toLowerCase() === pA.toLowerCase()).length;
+      const hitsB = inbox.filter((m) => m.to?.sessionId?.toLowerCase() === pB.toLowerCase()).length;
+      const recB = await getSideBranchAsync(bB);
+      console.log(JSON.stringify({ hitsA, hitsB, reasonB: recB?.lastNotifyStatus?.reason ?? null }));
+    `;
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      env: { ...process.env, HOME: tmpHome },
+      encoding: 'utf8',
+    }).trim().split('\n').pop();
+    const res = JSON.parse(out);
+    assert.equal(res.hitsA, 0, `异步让出后关闭 notifyParent 不得误发: ${out}`);
+    assert.equal(res.hitsB, 0, `异步让出后命中 10s 冷却不得误发: ${out}`);
+    assert.equal(res.reasonB, 'COOLDOWN', `Case B 须记为 COOLDOWN: ${out}`);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('R6回归：parseSummaryStdout 拦截全部异常 JSON / 错误帧，sliceTailUtf8Clean 零 U+FFFD，热切后对称复核', () => {
+  // 1) 异常 JSON / 错误对象绝不穿透回落 raw，前序 assistant + 末尾 error 整体判失败
+  const failPayloads = [
+    JSON.stringify({ type: 'error', is_error: true }),
+    JSON.stringify({ type: 'result', subtype: 'error_during_execution', result: 'should not leak' }),
+    JSON.stringify({ type: 'system', subtype: 'init', session_id: 'abc' }),
+    JSON.stringify({ foo: 'bar' }),
+    JSON.stringify([{ type: 'assistant', message: { content: [{ type: 'text', text: 'partial' }] } }, { type: 'error', is_error: true }]),
+    [
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: '前序中途回答' }] } }),
+      JSON.stringify({ type: 'error', error: '末尾异常' }),
+    ].join('\n'),
+  ];
+  for (const p of failPayloads) {
+    assert.equal(parseSummaryStdout(p), '', `异常/无正文 JSON 必须返回空串: ${p}`);
+  }
+  assert.equal(parseSummaryStdout('这是一段纯文本摘要'), '这是一段纯文本摘要');
+
+  // 2) 多字节中文尾部截断跳过续字节，绝无 U+FFFD
+  const longZh = '你好世界测试中文截断😀'.repeat(20);
+  for (const maxBytes of [5, 10, 11, 13, 17, 25]) {
+    const sliced = sliceTailUtf8Clean(longZh, maxBytes);
+    assert.ok(Buffer.byteLength(sliced, 'utf8') <= maxBytes, `截断字节数须 <= ${maxBytes}`);
+    assert.equal(sliced.includes('\uFFFD'), false, `maxBytes=${maxBytes} 截断不得产生 U+FFFD`);
+  }
+
+  // 3) tryReuseIdleSlot 热切后对称复核：即使 chosenMode === receiptMode 也拦截越权与 noTools 收紧
+  const prevHome = process.env.HOME;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r6-reuse-'));
+  process.env.HOME = tmpHome;
+  _resetSideBranchesCacheForTest();
+  try {
+    const pid = randomUUID();
+    const bid = randomUUID();
+    assert.equal(shouldRejectReuseAfterHotSwitch(
+      { sessionId: bid, parentSessionId: pid, maxPermissionClass: 'guarded', noTools: false },
+      { chosenMode: 'bypassPermissions', receiptMode: 'bypassPermissions', slotNoTools: false },
+    ), true);
+    assert.equal(shouldRejectReuseAfterHotSwitch(
+      { sessionId: bid, parentSessionId: pid, maxPermissionClass: 'permissive', noTools: true },
+      { chosenMode: 'default', receiptMode: 'default', slotNoTools: false },
+    ), true);
+    assert.equal(shouldRejectReuseAfterHotSwitch(
+      { sessionId: bid, parentSessionId: pid, maxPermissionClass: 'permissive', noTools: false },
+      { chosenMode: 'default', receiptMode: 'default', slotNoTools: false },
+    ), false);
+
+    // 内存收紧屏障生效时，即使记录本身仍是 permissive 也拒走复用
+    void onSideBranchModeChange({ sessionId: pid, mode: 'default' });
+    assert.equal(shouldRejectReuseAfterHotSwitch(
+      { sessionId: bid, parentSessionId: pid, maxPermissionClass: 'permissive', noTools: false },
+      { chosenMode: 'bypassPermissions', receiptMode: 'bypassPermissions', slotNoTools: false },
+    ), true);
+  } finally {
+    process.env.HOME = prevHome;
+    _resetSideBranchesCacheForTest();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

@@ -12,6 +12,10 @@ import {
   resolvePinnedSessionItems,
 } from '../services/session-reader.js';
 import { applySessionSyncPut, normalizeSessionSync, SYNC_KINDS } from '../session-sync.js';
+import { SESSION_UUID_RE } from '../utils/safe-path.js';
+import { recordConfirmedSessionMode } from './chat.js';
+import { onSideBranchModeChange } from '../services/side-branches.js';
+import { permissionClass } from '../services/xsession-policy.js';
 import { ensureBackup } from '../utils/guarded-json.js';
 import { parsePrefsJson, readDisableResponseCompressionSync } from '../utils/prefs-json.js';
 import { atomicWriteJson } from '../utils/atomic-json.js';
@@ -903,6 +907,17 @@ router.put('/prefs/session-sync', async (req, res) => {
     });
     if (out.error) return res.status(400).json({ error: out.error });
     if (out.changed) broadcast({ type: 'session-sync', ...out.maps });
+    // r345 R6: 通过 session-sync 写入合法会话权限档位时同步更新常驻权威档位；若收紧为 guarded，联动收紧既有子支线
+    if (
+      req.body?.kind === 'permissionMode'
+      && typeof req.body.sessionId === 'string'
+      && SESSION_UUID_RE.test(req.body.sessionId)
+      && typeof req.body.value === 'string'
+      && permissionClass(req.body.value)
+    ) {
+      recordConfirmedSessionMode(req.body.sessionId, req.body.value);
+      await onSideBranchModeChange({ sessionId: req.body.sessionId, mode: req.body.value });
+    }
     res.json({ ok: true, ...out.maps });
   } catch (e) {
     res.status(500).json({ error: '写入会话偏好失败：' + e.message });
