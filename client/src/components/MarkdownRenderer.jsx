@@ -4,7 +4,6 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css'; // CJ-3:KaTeX 样式(katex 本体经 mermaid 已在依赖里)
-import { openExternalUrl } from '../utils/openExternal.js';
 import {
   resolveImageSrc, preprocessImages, oversizedImageDataNote,
 } from '../utils/markdownImages.js';
@@ -13,6 +12,7 @@ import { ArtifactPreview, isPreviewable } from './ArtifactPreview.jsx';
 import { CodeBlock } from './CodeBlock.jsx';
 import { isGenuiLang } from './GenuiFence.jsx';
 import { GenuiFenceGate } from './GenuiFenceGate.jsx';
+import { MarkdownLink } from './ChatLinkPopover.jsx';
 import { dockKeyFor } from '../utils/artifactDock.js';
 
 // 围栏代码渲染。抽成函数以便注入 dockKeyPrefix(#3 稳定停靠身份的前缀);node 由
@@ -151,26 +151,8 @@ const markdownComponents = {
   ),
 
   // ── Links ─────────────────────────────────────────────────────
-  // Only allow http/https/mailto hrefs. Claude's markdown output is trusted-ish,
-  // but a `javascript:`/`data:` URL in a link would execute on click — neutralize
-  // it by dropping the href so the text still renders inert.
-  a: ({ href, children }) => {
-    const safe = typeof href === 'string' && /^(https?:|mailto:)/i.test(href.trim());
-    return (
-      <a
-        href={safe ? href : undefined}
-        target="_blank"
-        rel="noopener noreferrer"
-        // Tauri 壳(WKWebView/WebView2)拦截 target=_blank 跳转 → 点击无反应(#10)。
-        // 改为走 openExternalUrl(经 /api/open-url 用 OS shell 开默认浏览器);浏览器
-        // 模式下该 helper 自动 fallback 到 window.open,两端都能正常打开。
-        onClick={safe ? (e) => { e.preventDefault(); openExternalUrl(href.trim()); } : undefined}
-        className="text-accent hover:text-accent-hover underline underline-offset-2 decoration-accent-muted hover:decoration-accent transition-colors"
-      >
-        {children}
-      </a>
-    );
-  },
+  // r339: 统一经 MarkdownLink 执行协议白名单分类、本地文件无底原生微标及网页三态路由。
+  a: ({ href, children }) => <MarkdownLink href={href}>{children}</MarkdownLink>,
 
   // ── Strong / Em ───────────────────────────────────────────────
   strong: ({ children }) => (
@@ -205,6 +187,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
     ...markdownComponents,
     // #3 注入 dockKeyPrefix,让可预览代码块拿到稳定停靠身份。
     code: (props) => renderCode({ ...props, dockKeyPrefix, isStreaming }),
+    a: ({ href, children }) => <MarkdownLink href={href} basePath={basePath}>{children}</MarkdownLink>,
     img: ({ src, alt, title, width, height }) => {
       const resolved = resolveImageSrc(src, basePath);
       const oversized = oversizedImageDataNote(resolved);

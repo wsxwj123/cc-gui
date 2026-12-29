@@ -21,14 +21,20 @@ import {
   Layers,
   Loader2,
   RefreshCw,
+  Target,
   X,
 } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
+import { ChatWorkspaceContext } from './ChatLinkPopover.jsx';
 import { DiffViewer } from './DiffViewer.jsx';
 import { PreviewBody } from './ArtifactPreview.jsx';
-import { normalizeDisplayPath } from '../utils/inlineComments.js';
+import {
+  doesArtifactDockOwnCommentBar,
+  inlineCommentSessionKey,
+  normalizeDisplayPath,
+} from '../utils/inlineComments.js';
 import {
   useInlineComments,
   InlineCommentSummaryBar,
@@ -443,14 +449,28 @@ export function ArtifactsPanel() {
   const effectiveProjectHash = activeSession?.projectHash || null;
   const effectiveProjectPath = activeSession?.projectPath || '';
   const sessionKey = effectiveSid && effectiveProjectHash ? `${effectiveProjectHash}::${effectiveSid}` : '';
+  const artifactLockedProjectPath = isLocked ? (lockedScope?.projectPath || '') : '';
+  const artifactLockedProjectHash = isLocked ? (lockedScope?.projectHash || '') : '';
+  const artifactCommentSessionKey = inlineCommentSessionKey({
+    sessionId: effectiveSid,
+    activeSession,
+    isLocked,
+    lockedProjectPath: artifactLockedProjectPath,
+    lockedProjectHash: artifactLockedProjectHash,
+  });
+  const dockOwnsCommentBar = useStore((s) => doesArtifactDockOwnCommentBar(s.artifactDock, {
+    panelScope: 'artifact',
+    panelSessionKey: artifactCommentSessionKey,
+    focusedSession: (s.paneSessions && s.paneSessions[s.activeTabIndex || 0]) || s.selectedSession || null,
+  }));
 
   const inlineComments = useInlineComments({
     scope: 'artifact',
     sessionId: effectiveSid,
     activeSession,
     isLocked,
-    lockedProjectPath: isLocked ? (lockedScope?.projectPath || '') : '',
-    lockedProjectHash: isLocked ? (lockedScope?.projectHash || '') : '',
+    lockedProjectPath: artifactLockedProjectPath,
+    lockedProjectHash: artifactLockedProjectHash,
   });
 
   // 找到当前生效会话对应的窗格消息（严格校验归属 paneMessagesSid）
@@ -506,6 +526,7 @@ export function ArtifactsPanel() {
   selectedArtifactIdRef.current = selectedArtifactId;
   const [selectedVersion, setSelectedVersion] = useState(null);
   const [viewMode, setViewMode] = useState('preview'); // 'preview' | 'code' | 'diff'
+  const [htmlAnnotateEnabled, setHtmlAnnotateEnabled] = useState(false);
   const userPickedViewModeRef = useRef(false);
   const [listLoadedTag, setListLoadedTag] = useState('');
 
@@ -1476,7 +1497,12 @@ export function ArtifactsPanel() {
   const handleSwitchMode = useCallback((nextMode) => {
     userPickedViewModeRef.current = true;
     setViewMode(nextMode);
+    if (nextMode !== 'preview') setHtmlAnnotateEnabled(false);
   }, []);
+
+  useEffect(() => {
+    setHtmlAnnotateEnabled(false);
+  }, [selectedArtifactId, selectedVersion]);
 
   const handleCopy = useCallback(async () => {
     const payload = isPatchOnly
@@ -2107,6 +2133,24 @@ export function ArtifactsPanel() {
                 {/* 第二行：动作按钮组（复制 / 导出 / 落盘文件联动 / 回合定位） */}
                 <div className="flex items-center justify-between gap-1.5 flex-wrap">
                   <div className="flex items-center gap-1 flex-wrap">
+                    {viewMode === 'preview' && activeArtifact.renderKind === 'html' && !activeArtifact.streaming && (
+                      <button
+                        type="button"
+                        data-testid="html-preview-annotate-toggle"
+                        aria-pressed={htmlAnnotateEnabled}
+                        onClick={() => setHtmlAnnotateEnabled((v) => !v)}
+                        title={htmlAnnotateEnabled ? '退出标注元素（恢复页面正常点击）' : '开启标注元素（悬停高亮并点击添加评论）'}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body transition-colors ${
+                          htmlAnnotateEnabled
+                            ? 'bg-accent text-on-accent shadow-sm'
+                            : 'text-ink-muted hover:text-ink hover:bg-canvas-warm border border-transparent hover:border-canvas-deep'
+                        }`}
+                      >
+                        <Target size={11} />
+                        <span>标注元素</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       data-testid="artifact-action-copy"
@@ -2259,15 +2303,17 @@ export function ArtifactsPanel() {
                 </div>
               )}
 
-              {/* r329b 攒批评论顶部汇总栏 */}
-              <InlineCommentSummaryBar
-                comments={inlineComments.comments}
-                onFillAll={inlineComments.fillAllComments}
-                onClearAll={inlineComments.clearComments}
-                onDeleteComment={inlineComments.deleteComment}
-                filledFlash={inlineComments.filledFlash}
-                fillWarning={inlineComments.fillWarning}
-              />
+              {/* r329b 攒批评论顶部汇总栏（HTML 停靠大图展开时由停靠面板展示，避免双份重复） */}
+              {!dockOwnsCommentBar && (
+                <InlineCommentSummaryBar
+                  comments={inlineComments.comments}
+                  onFillAll={inlineComments.fillAllComments}
+                  onClearAll={inlineComments.clearComments}
+                  onDeleteComment={inlineComments.deleteComment}
+                  filledFlash={inlineComments.filledFlash}
+                  fillWarning={inlineComments.fillWarning}
+                />
+              )}
 
               {/* 主阅读/预览区域（承载侧栏或顶部 TOC + artifact-body-scroll） */}
               <div ref={readingAreaRef} className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
@@ -2440,11 +2486,13 @@ export function ArtifactsPanel() {
                           onDeleteComment={inlineComments.deleteComment}
                           fillWarning={inlineComments.fillWarning}
                         >
-                          <MarkdownRenderer
-                            content={displayContent}
-                            basePath={fileDir}
-                            headingIdPrefix={headingIdPrefix}
-                          />
+                          <ChatWorkspaceContext.Provider value={{ workspaceRoot: effectiveProjectPath, baseDir: fileDir }}>
+                            <MarkdownRenderer
+                              content={displayContent}
+                              basePath={fileDir}
+                              headingIdPrefix={headingIdPrefix}
+                            />
+                          </ChatWorkspaceContext.Provider>
                         </SelectionCommentZone>
                       </div>
                     ) : activeArtifact.renderKind === 'text' ? (
@@ -2482,6 +2530,14 @@ export function ArtifactsPanel() {
                           strictDrawerSandbox={true}
                           isStreaming={Boolean(activeArtifact.streaming)}
                           onRequestCodeMode={() => handleSwitchMode('code')}
+                          annotateEnabled={activeArtifact.renderKind === 'html' ? htmlAnnotateEnabled : false}
+                          inlineComments={activeArtifact.renderKind === 'html' ? inlineComments : null}
+                          commentMeta={activeArtifact.renderKind === 'html' ? {
+                            sourceType: 'artifact',
+                            targetId: artifactCommentTargetId,
+                            filePath: artifactDisplayPath,
+                            displayName: activeArtifact.title,
+                          } : null}
                         />
                       </div>
                     ) : (

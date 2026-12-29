@@ -1,9 +1,11 @@
-// r329b: 文件浏览器与产物抽屉共用 1A 行内评论交互层（代码行评论 + 划选文字评论 + 攒批汇总栏）。
+// r329b / r339: 文件浏览器、产物抽屉与本地 HTML 预览共用 1A 行内评论交互层（代码行评论 + 划选文字评论 + HTML 元素评论 + 攒批汇总栏）。
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, ChevronDown, ChevronRight, MessageSquare, Plus, Send, Trash2, X } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 import {
+  INLINE_COMMENTS_SYNC_EVENT,
   MAX_COMMENTABLE_CODE_LINES,
   MAX_INLINE_COMMENT_LEN,
   clampInlineComments,
@@ -35,12 +37,17 @@ function loadStoredComments(storageKey) {
   }
 }
 
-function saveStoredComments(storageKey, list) {
+function saveStoredComments(storageKey, list, { broadcast = true } = {}) {
   if (!storageKey) return;
   try {
     const safeList = sanitizeStoredInlineComments(list);
     if (safeList.length === 0) sessionStorage.removeItem(storageKey);
     else sessionStorage.setItem(storageKey, JSON.stringify(safeList));
+    if (broadcast && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(INLINE_COMMENTS_SYNC_EVENT, {
+        detail: { storageKey, list: safeList },
+      }));
+    }
   } catch {}
 }
 
@@ -78,6 +85,26 @@ export function useInlineComments({
       next[storageKey] = loadStoredComments(storageKey);
       return next;
     });
+  }, [storageKey]);
+
+  // 同页签实时队列同步：使来源面板、ArtifactDock 与全屏模态共享同一会话评论队列与 #N 徽标
+  useEffect(() => {
+    const onSync = (e) => {
+      const detail = e?.detail;
+      if (!detail || detail.storageKey !== storageKey) return;
+      const synced = sanitizeStoredInlineComments(detail.list);
+      setByStorageKey((prev) => {
+        const cur = prev[storageKey];
+        if (cur && cur.length === synced.length && cur.every((it, idx) => it.id === synced[idx]?.id)) {
+          return prev;
+        }
+        const next = Object.assign(Object.create(null), prev);
+        next[storageKey] = synced;
+        return next;
+      });
+    };
+    window.addEventListener(INLINE_COMMENTS_SYNC_EVENT, onSync);
+    return () => window.removeEventListener(INLINE_COMMENTS_SYNC_EVENT, onSync);
   }, [storageKey]);
 
   const comments = useMemo(() => {
@@ -192,6 +219,8 @@ export function useInlineComments({
   }, [comments, dispatchComposerFill]);
 
   return {
+    scope,
+    storageKey,
     sessionKey,
     comments,
     addComment,
@@ -210,7 +239,7 @@ export function useInlineComments({
  * - 旁配按钮「直接填入」立即将单条格式化回填聊天输入框，不进入攒批队列；
  * - window 捕获阶段监听 Escape（经 isImeKeydown 避让输入法取消候选），取消评论框不穿透关面板。
  */
-function InlineCommentComposer({
+export function InlineCommentComposer({
   locationLabel,
   quoteSummary = '',
   onAdd,
@@ -495,6 +524,7 @@ export function CommentableCodeLines({
   onDirectFill = null,
   onDeleteComment = null,
   fillWarning = '',
+  highlightRange = null,
   variant = 'explorer',
 }) {
   const lines = useMemo(
@@ -504,6 +534,60 @@ export function CommentableCodeLines({
   const lineCount = lines.length;
   const isOversized = lineCount > MAX_COMMENTABLE_CODE_LINES;
   const canComment = !isOversized && (typeof onAddComment === 'function' || typeof onDirectFill === 'function');
+  const rootRef = useRef(null);
+
+  const resolvedHighlight = useMemo(() => {
+    const rawStart = Number(highlightRange?.startLine);
+    if (!Number.isInteger(rawStart) || rawStart < 1 || lineCount <= 0) return null;
+    const rawEnd = Number.isInteger(Number(highlightRange?.endLine)) && Number(highlightRange?.endLine) >= 1
+      ? Number(highlightRange.endLine)
+      : rawStart;
+    const lo = Math.min(rawStart, rawEnd);
+    const hi = Math.max(rawStart, rawEnd);
+    const clamped = lo > lineCount || hi > lineCount;
+    const start = Math.min(Math.max(1, lo), lineCount);
+    const end = Math.min(Math.max(start, hi), lineCount);
+    return {
+      start,
+      end,
+      clamped,
+      requestedStart: lo,
+      requestedEnd: hi,
+      nonce: highlightRange?.nonce || `${lo}-${hi}`,
+    };
+  }, [highlightRange, lineCount]);
+
+  useEffect(() => {
+    if (!resolvedHighlight || !rootRef.current) return undefined;
+    let rafId = 0;
+    rafId = window.requestAnimationFrame(() => {
+      const container = rootRef.current;
+      if (!container) return;
+      if (isOversized) {
+        let scroller = container.parentElement;
+        while (scroller && scroller !== document.body) {
+          const st = getComputedStyle(scroller);
+          if (/(auto|scroll|overlay)/.test(st.overflowY) && scroller.scrollHeight > scroller.clientHeight) {
+            break;
+          }
+          scroller = scroller.parentElement;
+        }
+        if (scroller && scroller.scrollHeight > scroller.clientHeight) {
+          const ratio = (resolvedHighlight.start - 1) / Math.max(1, lineCount);
+          const targetTop = Math.max(0, Math.round(ratio * scroller.scrollHeight - scroller.clientHeight * 0.3));
+          scroller.scrollTop = targetTop;
+        }
+        return;
+      }
+      const row = container.querySelector(`[data-comment-line="${resolvedHighlight.start}"]`);
+      if (row && typeof row.scrollIntoView === 'function') {
+        row.scrollIntoView({ block: 'center', behavior: 'auto' });
+      }
+    });
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [resolvedHighlight, isOversized, lineCount]);
 
   const oversizedText = useMemo(() => {
     if (!isOversized) return null;
@@ -556,9 +640,15 @@ export function CommentableCodeLines({
 
   if (isOversized && oversizedText) {
     return (
-      <div className="min-w-0 max-w-full">
-        <div className="px-3 py-1 text-[0.75rem] font-body text-ink-faint border-b border-canvas-deep bg-canvas-warm/40">
-          文件共 {lineCount} 行（超过 {MAX_COMMENTABLE_CODE_LINES} 行），已降级为轻量只读视图。
+      <div ref={rootRef} className="min-w-0 max-w-full">
+        <div
+          data-testid="oversized-code-notice"
+          role="status"
+          className="px-3 py-1 text-[0.75rem] font-body text-ink-muted border-b border-canvas-deep bg-canvas-warm/60"
+        >
+          {resolvedHighlight
+            ? `文件共 ${lineCount} 行（超过 ${MAX_COMMENTABLE_CODE_LINES} 行），已降级为轻量只读视图并滚动至第 ${resolvedHighlight.start} 行附近。`
+            : `文件共 ${lineCount} 行（超过 ${MAX_COMMENTABLE_CODE_LINES} 行），已降级为轻量只读视图。`}
         </div>
         <div className={`flex min-w-0 font-mono overflow-x-auto ${
           isArtifact
@@ -618,17 +708,30 @@ export function CommentableCodeLines({
 
   return (
     <div
+      ref={rootRef}
       style={{ containerType: 'inline-size' }}
       className={`min-w-0 max-w-full overflow-x-auto font-mono ${
         isArtifact
           ? 'rounded-md border border-canvas-deep bg-canvas-warm/50 text-[0.8125rem] leading-[1.6] py-1.5'
-          : 'text-[0.75rem] leading-5 py-1'
+          : 'text-[0.75rem] leading-6 py-1'
       }`}
     >
+      {resolvedHighlight?.clamped && (
+        <div
+          data-testid="line-jump-clamped-notice"
+          role="status"
+          className="sticky left-0 z-[2] px-3 py-1 mb-1 text-[0.75rem] font-body text-warning bg-warning/10 border-b border-warning/25"
+        >
+          目标行号 L{resolvedHighlight.requestedStart} 超出文件总行数（共 {lineCount} 行），已钳位定位至末行 L{lineCount}。
+        </div>
+      )}
       <div className="min-w-full w-max">
         {lines.map((lineText, idx) => {
           const lineNum = idx + 1;
           const isSelected = selection && lineNum >= selLo && lineNum <= selHi;
+          const isJumpHighlighted = Boolean(
+            resolvedHighlight && lineNum >= resolvedHighlight.start && lineNum <= resolvedHighlight.end,
+          );
           const isCommented = !isSelected && commentedLines.has(lineNum);
           const rowComments = commentsByEndLine.get(lineNum);
           const showComposer = canComment && selection && selHi === lineNum;
@@ -639,17 +742,20 @@ export function CommentableCodeLines({
                 data-comment-line={String(lineNum)}
                 data-comment-selected={isSelected ? '1' : undefined}
                 data-comment-annotated={isCommented ? '1' : undefined}
-                className={`group flex items-stretch min-w-full transition-colors ${
+                data-jump-highlight={isJumpHighlighted ? '1' : undefined}
+                className={`group flex items-stretch min-h-[24px] min-w-full transition-colors ${
                   isSelected
                     ? 'bg-accent-subtle/75'
-                    : isCommented
-                      ? 'bg-accent-subtle/30 hover:bg-accent-subtle/45'
-                      : 'hover:bg-canvas-warm/70'
+                    : isJumpHighlighted
+                      ? 'bg-accent-subtle/85 shadow-[inset_3px_0_0_var(--color-accent)]'
+                      : isCommented
+                        ? 'bg-accent-subtle/30 hover:bg-accent-subtle/45'
+                        : 'hover:bg-canvas-warm/70'
                 }`}
               >
                 <div
-                  className={`sticky left-0 z-[1] flex items-center justify-end gap-0.5 select-none shrink-0 border-r border-canvas-deep/70 pl-1 pr-2 ${
-                    isSelected
+                  className={`sticky left-0 z-[1] flex items-center justify-end gap-1 select-none shrink-0 border-r border-canvas-deep/70 pl-1 pr-2 ${
+                    isSelected || isJumpHighlighted
                       ? 'bg-accent-subtle'
                       : isArtifact
                         ? 'bg-canvas-warm'
@@ -659,6 +765,7 @@ export function CommentableCodeLines({
                   {canComment && (
                     <button
                       type="button"
+                      data-testid="code-line-comment-btn"
                       aria-label="添加评论"
                       title="点击添加该行评论（Shift+点击选择多行）"
                       onMouseDown={(e) => {
@@ -669,13 +776,13 @@ export function CommentableCodeLines({
                         e.stopPropagation();
                         openLineComment(lineNum, e.shiftKey);
                       }}
-                      className={`w-4 h-4 rounded inline-flex items-center justify-center text-accent hover:bg-accent hover:text-on-accent transition-opacity shrink-0 ${
+                      className={`w-[22px] h-[22px] rounded-md inline-flex items-center justify-center bg-accent text-on-accent shadow-sm ring-1 ring-accent/40 hover:brightness-110 hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/70 transition-all shrink-0 ${
                         isSelected
-                          ? 'opacity-100 bg-accent/15'
-                          : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100'
+                          ? 'opacity-100 ring-2 ring-accent/50'
+                          : 'opacity-0 max-md:opacity-85 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100'
                       }`}
                     >
-                      <Plus size={10} />
+                      <Plus size={13} strokeWidth={2.5} />
                     </button>
                   )}
                   <span
@@ -689,12 +796,12 @@ export function CommentableCodeLines({
                         openLineComment(lineNum, true);
                       }
                     } : undefined}
-                    className="text-right text-ink-faint tabular-nums"
+                    className="text-right text-ink-faint tabular-nums leading-[22px]"
                   >
                     {lineNum}
                   </span>
                 </div>
-                <span className="px-3 text-ink whitespace-pre flex-1">
+                <span className="px-3 text-ink whitespace-pre flex-1 flex items-center">
                   {lineText.length > 0 ? lineText : ' '}
                 </span>
               </div>
@@ -754,7 +861,8 @@ export function SelectionCommentZone({
 }) {
   const canComment = typeof onAddComment === 'function' || typeof onDirectFill === 'function';
   const zoneRef = useRef(null);
-  const [trigger, setTrigger] = useState(null); // { text, top, left } | null
+  const triggerBtnRef = useRef(null);
+  const [trigger, setTrigger] = useState(null); // { text, fixedTop, fixedLeft, zoneTop } | null
   const [activeSelection, setActiveSelection] = useState(null); // { text, top } | null
   const activeSelectionRef = useRef(null);
   activeSelectionRef.current = activeSelection;
@@ -775,7 +883,7 @@ export function SelectionCommentZone({
   const targetSelectionComments = useMemo(() => {
     if (!Array.isArray(comments) || comments.length === 0 || !normalizedTargetKey) return EMPTY_COMMENTS;
     return comments.filter((c) => {
-      if (!c || c.startLine) return false;
+      if (!c || c.startLine || c.elementSelector) return false;
       const itemKey = normalizeCommentTargetKey(c.targetId || c.filePath, c.sourceType || sourceType);
       return itemKey === normalizedTargetKey;
     });
@@ -824,13 +932,68 @@ export function SelectionCommentZone({
       ? rawRect
       : (range.getClientRects?.()[0] || zoneRect);
 
-    const relTopAbove = (box.top - zoneRect.top) / z - 30;
-    const relTopBelow = (box.bottom - zoneRect.top) / z + 6;
-    const top = relTopAbove >= 4 ? relTopAbove : Math.max(4, relTopBelow);
-    const maxLeft = Math.max(4, (zoneRect.width / z) - 96);
-    const left = Math.max(4, Math.min((box.left - zoneRect.left) / z, maxLeft));
+    // 计算视口与全部可滚动/裁剪祖先的交集可视框，防止浮动按钮溢出视口或面板
+    let visTop = 0;
+    let visLeft = 0;
+    let visRight = window.innerWidth;
+    let visBottom = window.innerHeight;
+    let cur = root.parentElement;
+    while (cur && cur !== document.documentElement) {
+      const cs = getComputedStyle(cur);
+      const oy = cs.overflowY;
+      const ox = cs.overflowX;
+      if (/(auto|scroll|hidden|clip|overlay)/.test(oy) || /(auto|scroll|hidden|clip|overlay)/.test(ox)) {
+        const cr = cur.getBoundingClientRect();
+        if (cr.width > 0 && cr.height > 0) {
+          if (/(auto|scroll|hidden|clip|overlay)/.test(oy)) {
+            visTop = Math.max(visTop, cr.top);
+            visBottom = Math.min(visBottom, cr.bottom);
+          }
+          if (/(auto|scroll|hidden|clip|overlay)/.test(ox)) {
+            visLeft = Math.max(visLeft, cr.left);
+            visRight = Math.min(visRight, cr.right);
+          }
+        }
+      }
+      cur = cur.parentElement;
+    }
 
-    setTrigger({ text: selectedText, top, left });
+    // 选区完全滚出可视区域时自动隐藏
+    if (
+      visBottom <= visTop
+      || visRight <= visLeft
+      || box.bottom < visTop + 2
+      || box.top > visBottom - 2
+      || box.right < visLeft + 2
+      || box.left > visRight - 2
+    ) {
+      setTrigger(null);
+      return;
+    }
+
+    const btnW = 86 * z;
+    const btnH = 34 * z;
+    const gap = 8 * z;
+    const pad = 6 * z;
+
+    const topAbove = box.top - btnH - gap;
+    const topBelow = box.bottom + gap;
+    let fixedTopPx = topAbove >= visTop + pad ? topAbove : topBelow;
+    fixedTopPx = Math.max(visTop + pad, Math.min(fixedTopPx, Math.max(visTop + pad, visBottom - btnH - pad)));
+
+    const centerLeft = box.left + (box.width - btnW) / 2;
+    const fixedLeftPx = Math.max(visLeft + pad, Math.min(centerLeft, Math.max(visLeft + pad, visRight - btnW - pad)));
+
+    const relTopAbove = (box.top - zoneRect.top) / z - 36;
+    const relTopBelow = (box.bottom - zoneRect.top) / z + 6;
+    const zoneTop = relTopAbove >= 4 ? relTopAbove : Math.max(4, relTopBelow);
+
+    setTrigger({
+      text: selectedText,
+      fixedTop: fixedTopPx / z,
+      fixedLeft: fixedLeftPx / z,
+      zoneTop,
+    });
   }, [canComment]);
 
   useEffect(() => {
@@ -843,9 +1006,56 @@ export function SelectionCommentZone({
     return () => document.removeEventListener('selectionchange', onSelChange);
   }, [canComment, updateSelectionTrigger]);
 
+  // 按需挂载全局滚动/缩放/外部点击/失焦/Esc 监听：仅浮钮可见且未打开评论框时激活，关闭或卸载即全量解绑
+  const triggerVisible = Boolean(canComment && trigger && !activeSelection);
+  useEffect(() => {
+    if (!triggerVisible) return undefined;
+    let rafId = 0;
+    const scheduleUpdate = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        if (!activeSelectionRef.current) updateSelectionTrigger();
+      });
+    };
+    const onOutsideMouseDown = (e) => {
+      const target = e.target;
+      if (triggerBtnRef.current && target && triggerBtnRef.current.contains(target)) return;
+      if (target?.closest?.('[data-inline-comment-ui="1"]')) return;
+      setTrigger(null);
+    };
+    const onWindowBlur = () => {
+      setTrigger(null);
+    };
+    const onTriggerEsc = (e) => {
+      if (e.key !== 'Escape' || isImeKeydown(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      setTrigger(null);
+      try {
+        window.getSelection?.()?.removeAllRanges?.();
+      } catch {}
+    };
+
+    window.addEventListener('scroll', scheduleUpdate, { capture: true, passive: true });
+    window.addEventListener('resize', scheduleUpdate, { passive: true });
+    window.addEventListener('mousedown', onOutsideMouseDown, true);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('keydown', onTriggerEsc, true);
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener('scroll', scheduleUpdate, true);
+      window.removeEventListener('resize', scheduleUpdate);
+      window.removeEventListener('mousedown', onOutsideMouseDown, true);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('keydown', onTriggerEsc, true);
+    };
+  }, [triggerVisible, updateSelectionTrigger]);
+
   const openSelectionComposer = () => {
     if (!canComment || !trigger) return;
-    setActiveSelection({ text: trigger.text, top: trigger.top });
+    setActiveSelection({ text: trigger.text, top: trigger.zoneTop });
     setTrigger(null);
   };
 
@@ -890,12 +1100,13 @@ export function SelectionCommentZone({
 
       {children}
 
-      {canComment && trigger && !activeSelection && (
+      {triggerVisible && typeof document !== 'undefined' && createPortal(
         <button
+          ref={triggerBtnRef}
           type="button"
           data-testid="selection-comment-trigger"
           data-inline-comment-ui="1"
-          style={{ top: `${trigger.top}px`, left: `${trigger.left}px` }}
+          style={{ top: `${trigger.fixedTop}px`, left: `${trigger.fixedLeft}px` }}
           onMouseDown={(e) => {
             // 阻止 mousedown 先清掉浏览器原生选区导致 selectionchange 提前卸载按钮
             e.preventDefault();
@@ -905,11 +1116,12 @@ export function SelectionCommentZone({
             e.stopPropagation();
             openSelectionComposer();
           }}
-          className="absolute z-20 inline-flex items-center gap-1 px-2 py-1 rounded-md border border-accent/40 bg-canvas text-[0.75rem] font-body text-accent hover:bg-accent hover:text-on-accent shadow-popover transition-colors whitespace-nowrap"
+          className="fixed z-[9990] inline-flex items-center gap-1 min-h-[30px] px-3 py-1.5 rounded-full bg-accent text-on-accent text-[0.8125rem] font-medium font-body shadow-popover ring-1 ring-white/25 hover:brightness-110 active:scale-95 transition-all whitespace-nowrap"
         >
-          <Plus size={11} />
+          <Plus size={14} strokeWidth={2.5} />
           <span>评论</span>
-        </button>
+        </button>,
+        document.body,
       )}
 
       {canComment && activeSelection && (

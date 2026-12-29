@@ -885,8 +885,10 @@ export async function listProjects(projectsDir = PROJECTS_DIR) {
       }
 
       // isWorktree 循环后统一打:r31 的判据要对照【全部已列项目路径】(见 isInternalWorktreePath)。
+      const displayName = String(realPath || '').split(/[/\\]+/).filter(Boolean).pop() || entry.name;
       projects.push({
         hash: entry.name,
+        name: displayName,
         path: realPath,
         sessionCount,
         archivedCount,

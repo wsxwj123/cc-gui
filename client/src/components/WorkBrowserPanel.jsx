@@ -29,6 +29,14 @@ import { focusedComposerKey } from '../utils/steerQueue.js';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { BrowserImportModal } from './BrowserImportModal.jsx';
+import { validatePreviewUrl } from '../../../server/utils/web-preview-guard.js';
+import { getBrowserDynamicProtectedPorts } from '../utils/webPreviewStorage.js';
+import {
+  clearMatchingPendingBrowserOpen,
+  isValidHttpWebUrl,
+  markBrowserOpenHandled,
+  readPendingBrowserOpen,
+} from '../utils/chatLinks.js';
 import {
   mbActivateTab,
   mbAddAnnotation,
@@ -359,6 +367,59 @@ export function WorkBrowserPanel() {
   }, [annotations.items]);
 
   const navSeqRef = useRef(0);
+  const statusRef = useRef(status);
+  statusRef.current = status;
+
+  const navigateExternalUrl = useCallback(async (rawUrl) => {
+    const normalized = normalizeAddressBarUrl(rawUrl);
+    if (!normalized) return;
+    setAddressInput(normalized);
+    if (!statusRef.current?.instance?.running) return;
+    const seq = ++navSeqRef.current;
+    setBusyAction('navigate');
+    setErrorMsg('');
+    try {
+      await mbNavigate(normalized, activeTabIdRef.current, PROFILE_ID);
+      if (seq === navSeqRef.current) {
+        await refreshAll({ withScreenshot: true });
+      }
+    } catch (err) {
+      if (seq === navSeqRef.current && err?.code !== 'MB_CAPTURE_CANCELLED') {
+        setErrorMsg(err?.message || '页面导航失败');
+      }
+    } finally {
+      if (seq === navSeqRef.current) {
+        setBusyAction('');
+      }
+    }
+  }, [refreshAll]);
+
+  // r339: 响应公开事件 cgui:open-in-browser 与 15s TTL 暂存槽（仅消费非本地回环 URL，回环只读不删槽）
+  useEffect(() => {
+    const isOwnExternalUrl = (rawUrl) => {
+      if (!isValidHttpWebUrl(rawUrl)) return false;
+      const verdict = validatePreviewUrl(rawUrl.trim(), { dynamicProtectedPorts: getBrowserDynamicProtectedPorts() });
+      return !verdict.ok;
+    };
+
+    const onOpenInBrowser = (ev) => {
+      const detail = ev?.detail;
+      const url = typeof detail?.url === 'string' ? detail.url.trim() : '';
+      if (!isOwnExternalUrl(url)) return;
+      markBrowserOpenHandled(ev);
+      clearMatchingPendingBrowserOpen({ nonce: detail?.nonce || '', url });
+      void navigateExternalUrl(url);
+    };
+
+    window.addEventListener('cgui:open-in-browser', onOpenInBrowser);
+    const pending = readPendingBrowserOpen();
+    if (pending && isOwnExternalUrl(pending.url)) {
+      const url = pending.url.trim();
+      clearMatchingPendingBrowserOpen({ nonce: pending.nonce || '', url });
+      void navigateExternalUrl(url);
+    }
+    return () => window.removeEventListener('cgui:open-in-browser', onOpenInBrowser);
+  }, [navigateExternalUrl]);
 
   const submitAddressNavigation = useCallback(async () => {
     const normalized = normalizeAddressBarUrl(addressInput);

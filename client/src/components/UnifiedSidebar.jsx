@@ -2501,7 +2501,7 @@ export function UnifiedSidebar() {
                           <ChevronRight size={12} className={`text-ink-faint shrink-0 transition-transform ${isPinOpen ? 'rotate-90' : ''}`} />
                           <StatusDot running={runningCwds.has(project.path)} lastActivity={project.lastActivity} />
                           <span className="text-[0.875rem] font-normal text-ink truncate font-body min-w-0">
-                            {formatPathShort(project.path)}
+                            {formatPathShort(project.path) || project.name || project.hash}
                           </span>
                           {project.isWorktree && (
                             <span className="text-[0.6875rem] px-1 py-0.5 bg-canvas-deep/60 text-ink-faint rounded font-mono shrink-0" title="Git worktree(独立工作树,非主仓目录)">⎇</span>
@@ -2765,7 +2765,7 @@ export function UnifiedSidebar() {
                   <ChevronRight size={12} className={`text-ink-faint shrink-0 transition-transform ${isOpen ? 'rotate-90' : ''}`} />
                   <StatusDot running={runningCwds.has(project.path)} lastActivity={project.lastActivity} />
                   <span className="text-[0.875rem] font-normal text-ink truncate font-body min-w-0">
-                    {formatPathShort(project.path)}
+                    {formatPathShort(project.path) || project.name || project.hash}
                   </span>
                   {project.isWorktree && (
                     <span className="text-[0.6875rem] px-1 py-0.5 bg-canvas-deep/60 text-ink-faint rounded font-mono shrink-0" title="Git worktree(独立工作树,非主仓目录)">⎇</span>

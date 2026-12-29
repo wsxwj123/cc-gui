@@ -1,8 +1,9 @@
-import React, { Suspense, lazy, useEffect, useState, useCallback, useRef } from 'react';
+import React, { Suspense, lazy, useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Folder, FolderOpen, File, RefreshCw, AlertCircle, ChevronRight, ChevronDown, FileSpreadsheet, FileText, Image as ImageIcon, ExternalLink, Film, Music, Pencil, Save, Undo2, Redo2, X, Check, Trash2, AtSign, MoreVertical, ListChecks, Square, CheckSquare, Eye, EyeOff, ClipboardCopy, Loader2 } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
+import { ChatWorkspaceContext } from './ChatLinkPopover.jsx';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { ArtifactPreview } from './ArtifactPreview.jsx';
 import { useResizable, Splitter } from '../hooks/useResizable.jsx';
@@ -11,7 +12,16 @@ import { copyButtonKind, pickCopySource, canCopyImageBitmap, copyImageBitmap, CO
 import { officeMediaKind } from '../utils/officeMedia.js';
 import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
-import { normalizeDisplayPath } from '../utils/inlineComments.js';
+import {
+  doesArtifactDockOwnCommentBar,
+  inlineCommentSessionKey,
+  normalizeDisplayPath,
+} from '../utils/inlineComments.js';
+import {
+  createLinkEventNonce,
+  parentDirOfPath,
+  readPendingFileSelect,
+} from '../utils/chatLinks.js';
 import {
   useInlineComments,
   InlineCommentSummaryBar,
@@ -177,15 +187,45 @@ export function FileExplorerPanel() {
   const previewProjectHash = previewSession?.projectHash
     || (isLocked ? effectiveProject?.hash : selectedProject?.hash)
     || null;
-  const rootPath = isLocked
+  const followRootPath = isLocked
     ? (effectiveProject?.path || '')
     : (activeSession?.projectPath || selectedProject?.path || '');
+
+  // r339: 独立视图根（跨项目正文链接跳转时允许临时切根；仅当 followRootPath 真正变化、进入锁定态或面板卸载时复位）
+  const [overrideRootPath, setOverrideRootPath] = useState('');
+  const prevFollowRootRef = useRef(followRootPath);
+  useEffect(() => {
+    if (isLocked) {
+      setOverrideRootPath('');
+    }
+  }, [isLocked]);
+  useEffect(() => {
+    if (followRootPath !== prevFollowRootRef.current) {
+      prevFollowRootRef.current = followRootPath;
+      setOverrideRootPath('');
+    }
+  }, [followRootPath]);
+  const effectiveRootPath = isLocked ? followRootPath : (overrideRootPath || followRootPath);
+  const rootPath = effectiveRootPath;
+  const skipNextRootResetRef = useRef(null);
 
   // r329b: 行内评论严禁在锁定无历史会话工作区时回退至其他项目的 activeSession，杜绝跨项目串库与错填。
   const commentSession = isLocked ? effectiveSession : activeSession;
   const commentSessionId = commentSession?.sessionId || null;
   const lockedProjectPath = isLocked ? (effectiveProject?.path || '') : '';
   const lockedProjectHash = isLocked ? (effectiveProject?.hash || '') : '';
+  const fileCommentSessionKey = inlineCommentSessionKey({
+    sessionId: commentSessionId,
+    activeSession: commentSession,
+    isLocked,
+    lockedProjectPath,
+    lockedProjectHash,
+  });
+  const dockOwnsCommentBar = useStore((s) => doesArtifactDockOwnCommentBar(s.artifactDock, {
+    panelScope: 'file',
+    panelSessionKey: fileCommentSessionKey,
+    focusedSession: (s.paneSessions && s.paneSessions[s.activeTabIndex || 0]) || s.selectedSession || null,
+  }));
   const inlineComments = useInlineComments({
     scope: 'file',
     sessionId: commentSessionId,
@@ -200,7 +240,18 @@ export function FileExplorerPanel() {
   const [expanded, setExpanded] = useState(() => new Set([rootPath].filter(Boolean)));
   const [selectedFile, setSelectedFile] = useState(null);
   const [preview, setPreview] = useState(null); // { path, content, size, binary, truncated, loading, error }
+  const previewRef = useRef(null);
+  previewRef.current = preview;
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    window.__cguiActiveFilePreviewPath = preview && !preview.loading && !preview.error ? preview.path : '';
+    return () => {
+      window.__cguiActiveFilePreviewPath = '';
+    };
+  }, [preview]);
   const [previewEditing, setPreviewEditing] = useState(false);
+  const [jumpHighlight, setJumpHighlight] = useState(null); // { path, startLine, endLine, nonce } | null
+  const [forceCodeView, setForceCodeView] = useState(false);
   // Top tree pane height (px). Bottom preview takes the remainder. Dragable
   // splitter sits between them. Persists across sessions.
   const [treeHeight, onSplitDrag] = useResizable({
@@ -212,16 +263,17 @@ export function FileExplorerPanel() {
   const showHiddenRef = useRef(showHidden);
   showHiddenRef.current = showHidden;
 
-  const fetchDir = useCallback(async (path) => {
+  const fetchDir = useCallback(async (path, { signal } = {}) => {
     setDirs((prev) => ({ ...prev, [path]: { ...(prev[path] || {}), loading: true, error: null } }));
     try {
-      const r = await fetch(`/api/files/list?path=${encodeURIComponent(path)}${showHiddenRef.current ? '&all=1' : ''}`);
+      const r = await fetch(`/api/files/list?path=${encodeURIComponent(path)}${showHiddenRef.current ? '&all=1' : ''}`, { signal });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || `${r.status}`);
       const entries = d.entries || [];
       setDirs((prev) => ({ ...prev, [path]: { entries, loading: false, error: null } }));
       return entries;
     } catch (e) {
+      if (e?.name === 'AbortError') return [];
       setDirs((prev) => ({ ...prev, [path]: { entries: [], loading: false, error: e.message } }));
       return [];
     }
@@ -230,10 +282,19 @@ export function FileExplorerPanel() {
   // Load root + reset when project changes.
   useEffect(() => {
     if (!rootPath) return;
+    if (skipNextRootResetRef.current && normalizeFsPathCompare(skipNextRootResetRef.current) === normalizeFsPathCompare(rootPath)) {
+      skipNextRootResetRef.current = null;
+      setRootGone(false);
+      setSelMode(false);
+      setSelected(new Set());
+      return;
+    }
     setDirs({});
     setExpanded(new Set([rootPath]));
     setSelectedFile(null);
     setPreview(null);
+    setJumpHighlight(null);
+    setForceCodeView(false);
     // 面板是常驻单实例,切项目必须复位跨项目危险状态(fable 审查 P1/P2):
     // rootGone 不复位=新项目永远"项目已删除"空态;多选集不复位=在 B 项目树下批量删掉 A 的文件。
     setRootGone(false);
@@ -310,8 +371,10 @@ export function FileExplorerPanel() {
     });
   };
 
-  const openFile = useCallback(async (entry) => {
+  const openFile = useCallback(async (entry, { signal, highlight = null, forceCode = false, prefetched = null } = {}) => {
     setSelectedFile(entry.path);
+    setJumpHighlight(highlight);
+    setForceCodeView(Boolean(forceCode));
     // r330: 办公文档与音视频直接进入纯本地离线只读预览组件，跳过 /api/files/read 文本探测
     const kind = officeMediaKind(entry.name || entry.path);
     if (kind) {
@@ -325,50 +388,122 @@ export function FileExplorerPanel() {
       });
       return;
     }
+    // 复用单次预检已拉回的正文（零二次 GET /api/files/read 往返，消除跨步请求尾巴与闪烁）
+    if (prefetched && typeof prefetched === 'object' && typeof prefetched.path === 'string') {
+      setPreview({ ...prefetched, name: entry.name, loading: false });
+      return;
+    }
+    // 若同一文件已在预览区无错加载完成，直接切行号/模式，不闪烁重载
+    const cur = previewRef.current;
+    if (
+      cur && !cur.loading && !cur.error
+      && normalizeFsPathCompare(cur.path) === normalizeFsPathCompare(entry.path)
+    ) {
+      return;
+    }
     setPreview({ path: entry.path, loading: true, name: entry.name, size: entry.size });
     try {
-      const r = await fetch(`/api/files/read?path=${encodeURIComponent(entry.path)}`);
+      const r = await fetch(`/api/files/read?path=${encodeURIComponent(entry.path)}`, { signal });
       const d = await r.json();
+      if (signal?.aborted) return;
       if (!r.ok) throw new Error(d.error || `${r.status}`);
       setPreview({ ...d, name: entry.name, loading: false });
     } catch (e) {
+      if (e?.name === 'AbortError' || signal?.aborted) return;
       setPreview({ path: entry.path, name: entry.name, loading: false, error: e.message });
     }
   }, []);
 
-  // r303: 跨面板文件树定位（消费 window.__cguiPendingFileSelect 与 cgui:files-select）
+  // r303 / r339: 跨面板文件树定位（消费 15s TTL window.__cguiPendingFileSelect 与 cgui:files-select，
+  // 支持跨项目独立视图根切换、AbortController 防竞态、#L 行号滚动定位与 .md/.html 自动切源码）
   const selectSeqRef = useRef(0);
-  const selectFileInTree = useCallback(async (targetPath) => {
-    if (typeof targetPath !== 'string' || !targetPath.trim()) return;
+  const selectAbortRef = useRef(null);
+  useEffect(() => () => {
+    selectAbortRef.current?.abort();
+  }, []);
+
+  const selectFileInTree = useCallback(async (input) => {
+    const req = typeof input === 'string' ? { path: input } : (input || {});
+    const targetPath = typeof req.path === 'string' ? req.path.trim() : '';
+    if (!targetPath) return;
+
     const seq = ++selectSeqRef.current;
-    const cleanTarget = targetPath.trim();
-    const fallbackName = cleanTarget.split(/[/\\]+/).filter(Boolean).pop() || cleanTarget;
+    selectAbortRef.current?.abort();
+    const ac = new AbortController();
+    selectAbortRef.current = ac;
 
-    if (!rootPath) {
-      await openFile({ path: cleanTarget, name: fallbackName, size: 0 });
+    const fallbackName = targetPath.split(/[/\\]+/).filter(Boolean).pop() || targetPath;
+    const requestedRoot = typeof req.projectPath === 'string' ? req.projectPath.trim() : '';
+
+    // 锁定态下绝不切至他项目根
+    if (isLocked && requestedRoot && rootPath && normalizeFsPathCompare(requestedRoot) !== normalizeFsPathCompare(rootPath)) {
       return;
     }
 
-    const segments = splitRelativeSegments(cleanTarget, rootPath);
+    let activeRoot = rootPath;
+    if (!isLocked && requestedRoot && normalizeFsPathCompare(requestedRoot) !== normalizeFsPathCompare(rootPath)) {
+      skipNextRootResetRef.current = requestedRoot;
+      setOverrideRootPath(requestedRoot);
+      setDirs({});
+      activeRoot = requestedRoot;
+    }
+
+    const startLine = Number.isInteger(req.startLine) && req.startLine > 0 ? req.startLine : null;
+    const endLine = Number.isInteger(req.endLine) && req.endLine > 0 ? req.endLine : startLine;
+    const hasLineTarget = Boolean(startLine && req.hasLineFragment !== false);
+    const fileExt = ext(fallbackName);
+    const shouldForceCode = Boolean(hasLineTarget && (fileExt === 'md' || fileExt === 'markdown' || fileExt === 'html' || fileExt === 'htm'));
+    const nextHighlight = hasLineTarget
+      ? { path: targetPath, startLine, endLine, nonce: req.nonce || createLinkEventNonce() }
+      : null;
+
+    if (!activeRoot) {
+      await openFile({ path: targetPath, name: fallbackName, size: 0 }, {
+        signal: ac.signal,
+        highlight: nextHighlight,
+        forceCode: shouldForceCode,
+        prefetched: req.prefetchedPreview || null,
+      });
+      return;
+    }
+
+    const segments = splitRelativeSegments(targetPath, activeRoot);
     if (!segments || segments.length === 0) {
-      await openFile({ path: cleanTarget, name: fallbackName, size: 0 });
+      await openFile({ path: targetPath, name: fallbackName, size: 0 }, {
+        signal: ac.signal,
+        highlight: nextHighlight,
+        forceCode: shouldForceCode,
+        prefetched: req.prefetchedPreview || null,
+      });
       return;
     }
 
-    const sep = rootPath.includes('\\') ? '\\' : '/';
-    let curDir = rootPath;
-    const toExpand = [rootPath];
+    // 若已携带 prefetchedPreview，立即渲染新文件与行号高亮，同步在后台展开目录树（零等待）
+    if (req.prefetchedPreview) {
+      const prefPath = req.prefetchedPreview.path || targetPath;
+      const immediateHighlight = nextHighlight ? { ...nextHighlight, path: prefPath } : null;
+      await openFile({ path: prefPath, name: fallbackName, size: req.prefetchedPreview.size || 0 }, {
+        signal: ac.signal,
+        highlight: immediateHighlight,
+        forceCode: shouldForceCode,
+        prefetched: req.prefetchedPreview,
+      });
+    }
+
+    const sep = activeRoot.includes('\\') ? '\\' : '/';
+    let curDir = activeRoot;
+    const toExpand = [activeRoot];
     let resolvedEntry = null;
 
     for (let i = 0; i < segments.length; i += 1) {
-      if (seq !== selectSeqRef.current) return;
+      if (seq !== selectSeqRef.current || ac.signal.aborted) return;
       const seg = segments[i];
       const isLast = i === segments.length - 1;
       const cached = dirsRef.current[curDir];
       const entries = cached && !cached.loading && Array.isArray(cached.entries)
         ? cached.entries
-        : await fetchDir(curDir);
-      if (seq !== selectSeqRef.current) return;
+        : await fetchDir(curDir, { signal: ac.signal });
+      if (seq !== selectSeqRef.current || ac.signal.aborted) return;
 
       const segLower = seg.toLowerCase();
       const matched = entries.find((item) => item && item.name === seg)
@@ -390,34 +525,60 @@ export function FileExplorerPanel() {
       }
     }
 
-    if (seq !== selectSeqRef.current) return;
+    if (seq !== selectSeqRef.current || ac.signal.aborted) return;
     setExpanded((prev) => {
       const next = new Set(prev);
       for (const p of toExpand) next.add(p);
       return next;
     });
 
-    if (resolvedEntry) {
-      await openFile(resolvedEntry);
-    } else {
-      await openFile({ path: cleanTarget, name: fallbackName, size: 0 });
+    const targetEntry = resolvedEntry || { path: targetPath, name: fallbackName, size: 0 };
+    if (req.prefetchedPreview) {
+      setSelectedFile(targetEntry.path);
+      return;
     }
-  }, [rootPath, fetchDir, openFile]);
+    const finalHighlight = nextHighlight ? { ...nextHighlight, path: targetEntry.path } : null;
+    await openFile(targetEntry, {
+      signal: ac.signal,
+      highlight: finalHighlight,
+      forceCode: shouldForceCode,
+    });
+  }, [isLocked, rootPath, fetchDir, openFile]);
+
+  useEffect(() => {
+    const onJumpLine = (e) => {
+      const detail = e?.detail;
+      const cur = previewRef.current;
+      if (!detail?.path || !cur || cur.loading || cur.error) return;
+      if (normalizeFsPathCompare(cur.path) !== normalizeFsPathCompare(detail.path)) return;
+      const s = Number.isInteger(detail.startLine) && detail.startLine > 0 ? detail.startLine : null;
+      const end = Number.isInteger(detail.endLine) && detail.endLine > 0 ? detail.endLine : s;
+      if (!s) return;
+      const fileExt = ext(cur.name || cur.path);
+      if (fileExt === 'md' || fileExt === 'markdown' || fileExt === 'html' || fileExt === 'htm') {
+        setForceCodeView(true);
+      }
+      setJumpHighlight({ path: cur.path, startLine: s, endLine: end, nonce: detail.nonce || createLinkEventNonce() });
+    };
+    window.addEventListener('cgui:files-jump-line', onJumpLine);
+    return () => window.removeEventListener('cgui:files-jump-line', onJumpLine);
+  }, []);
 
   useEffect(() => {
     const onSelect = (e) => {
-      const p = e?.detail?.path;
-      if (!p) return;
-      if (window.__cguiPendingFileSelect?.path === p) {
+      const detail = e?.detail;
+      if (!detail || !detail.path) return;
+      const pending = window.__cguiPendingFileSelect;
+      if (pending && ((detail.nonce && pending.nonce === detail.nonce) || pending.path === detail.path)) {
         delete window.__cguiPendingFileSelect;
       }
-      void selectFileInTree(p);
+      void selectFileInTree(detail);
     };
     window.addEventListener('cgui:files-select', onSelect);
-    const pending = window.__cguiPendingFileSelect;
+    const pending = readPendingFileSelect();
     if (pending && pending.path) {
       delete window.__cguiPendingFileSelect;
-      void selectFileInTree(pending.path);
+      void selectFileInTree(pending);
     }
     return () => window.removeEventListener('cgui:files-select', onSelect);
   }, [selectFileInTree]);
@@ -570,8 +731,8 @@ export function FileExplorerPanel() {
 
   return (
     <div className="flex flex-col h-full min-w-0 max-w-full overflow-x-hidden">
-      {/* r329b: 攒批汇总栏提升至面板顶层（编辑态隐藏），关闭预览或加载中仍可查看/回填/清空 */}
-      {!previewEditing && (
+      {/* r329b: 攒批汇总栏提升至面板顶层（编辑态或 HTML 停靠大图已接管汇总栏时隐藏，避免双份重复），关闭预览或加载中仍可查看/回填/清空 */}
+      {!previewEditing && !dockOwnsCommentBar && (
         <InlineCommentSummaryBar
           comments={inlineComments.comments}
           onFillAll={inlineComments.fillAllComments}
@@ -728,10 +889,20 @@ export function FileExplorerPanel() {
               sessionId={previewSessionId}
               projectHash={previewProjectHash}
               inlineComments={inlineComments}
+              isLocked={isLocked}
+              lockedProjectPath={lockedProjectPath}
+              lockedProjectHash={lockedProjectHash}
+              highlightRange={
+                jumpHighlight && normalizeFsPathCompare(jumpHighlight.path) === normalizeFsPathCompare(preview.path)
+                  ? jumpHighlight
+                  : null
+              }
+              forceCodeView={forceCodeView}
+              onExitForceCodeView={() => setForceCodeView(false)}
               onEditingChange={setPreviewEditing}
               onAddToContext={addPathToContext}
               onDelete={deletePath}
-              onClose={() => { setPreviewEditing(false); setPreview(null); }}
+              onClose={() => { setPreviewEditing(false); setPreview(null); setJumpHighlight(null); setForceCodeView(false); }}
             />
           </div>
         </>
@@ -827,7 +998,23 @@ function TreeNode({ path, name, depth, isDir, isRoot, parentPath, expanded, dirs
   );
 }
 
-function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = null, inlineComments = null, onEditingChange = null, onAddToContext, onDelete, onClose }) {
+function PreviewBody({
+  preview,
+  rootPath = '',
+  sessionId = null,
+  projectHash = null,
+  inlineComments = null,
+  isLocked = false,
+  lockedProjectPath = '',
+  lockedProjectHash = '',
+  highlightRange = null,
+  forceCodeView = false,
+  onExitForceCodeView = null,
+  onEditingChange = null,
+  onAddToContext,
+  onDelete,
+  onClose,
+}) {
   const e = ext(preview.name || '');
   const kind = preview.officeMediaKind || officeMediaKind(preview.name || preview.path);
   const isImage = IMAGE_EXT.has(e);
@@ -956,6 +1143,11 @@ function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = n
     }
   }, [preview.path, value]);
 
+  const markdownCtxValue = useMemo(
+    () => ({ workspaceRoot: rootPath, baseDir: parentDirOfPath(preview?.path || '') }),
+    [rootPath, preview?.path],
+  );
+
   // 读取中/失败态也给关闭入口(否则出错的预览只能靠点别的文件顶掉,关不掉)。
   const closeBtn = onClose ? (
     <button onClick={onClose} aria-label="关闭预览" title="关闭预览"
@@ -987,6 +1179,8 @@ function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = n
           ? ImageIcon
           : FileText;
 
+  const canReturnToRender = Boolean(forceCodeView && (isMarkdown || artifactLang));
+
   return (
     <div className="flex-1 flex flex-col min-h-0 min-w-0 max-w-full overflow-hidden">
       {/* flex-wrap:面板拖窄时按钮整行下折,不再溢出右缘被裁(宽面板单行无变化)。 */}
@@ -995,6 +1189,17 @@ function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = n
         <span className="text-[0.75rem] font-mono text-ink truncate flex-1 min-w-0" title={preview.path}>
           {preview.name}{dirty ? ' ·' : ''}
         </span>
+        {canReturnToRender && !editing && (
+          <button
+            type="button"
+            data-testid="file-preview-return-render"
+            onClick={() => onExitForceCodeView?.()}
+            className="flex items-center gap-1 text-[0.75rem] px-1.5 py-0.5 rounded bg-accent-subtle text-accent hover:bg-accent/15 transition-colors shrink-0"
+            title="返回渲染预览"
+          >
+            <Eye size={10} /><span>返回渲染预览</span>
+          </button>
+        )}
         <span className="text-[0.75rem] text-ink-faint font-mono shrink-0">
           {fmtSize(preview.size || 0)}{preview.truncated ? ' · 已截断' : ''}
         </span>
@@ -1130,7 +1335,7 @@ function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = n
           <div className="px-3 py-4 text-[0.75rem] text-ink-faint">
             二进制文件 · 不渲染预览（点上方「用默认App打开」查看）
           </div>
-        ) : isMarkdown ? (
+        ) : isMarkdown && !forceCodeView ? (
           <div className="px-3 py-2">
             <SelectionCommentZone
               filePath={normalizeDisplayPath(preview.path, rootPath)}
@@ -1146,19 +1351,29 @@ function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = n
             >
               {/* B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):文件预览是只读面。 */}
               <GenuiActionProvider value={null}>
-                <MarkdownRenderer content={preview.content || ''} basePath={preview.path} />
+                <ChatWorkspaceContext.Provider value={markdownCtxValue}>
+                  <MarkdownRenderer content={preview.content || ''} basePath={preview.path} />
+                </ChatWorkspaceContext.Provider>
               </GenuiActionProvider>
             </SelectionCommentZone>
           </div>
-        ) : artifactLang ? (
+        ) : artifactLang && !forceCodeView ? (
           <div className="px-3 py-2">
             <ArtifactPreview
               lang={artifactLang}
               code={preview.content || ''}
               coexist
               filePath={preview.path}
+              rootPath={rootPath}
               sessionId={sessionId}
               projectHash={projectHash}
+              inlineComments={inlineComments}
+              commentScope="file"
+              commentTargetId={preview.path}
+              commentDisplayName={preview.name}
+              commentIsLocked={isLocked}
+              commentLockedProjectPath={lockedProjectPath}
+              commentLockedProjectHash={lockedProjectHash}
             />
           </div>
         ) : (
@@ -1174,6 +1389,7 @@ function PreviewBody({ preview, rootPath = '', sessionId = null, projectHash = n
             onDirectFill={inlineComments?.directFillComment}
             onDeleteComment={inlineComments?.deleteComment}
             fillWarning={inlineComments?.fillWarning}
+            highlightRange={highlightRange}
             variant="explorer"
           />
         )}
