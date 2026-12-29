@@ -169,6 +169,8 @@ export const K2_CALL_SITES = [
   { file: 'client/src/App.jsx', what: '外观→界面首页实时天气城市输入框(r349)', anchor: 'data-testid="home-weather-city-input"', action: 'commitHomeWeatherCity()' },
   { file: 'client/src/App.jsx', what: 'Provider 左侧搜索过滤框(r352 M6)', anchor: 'data-testid="provider-search-input"', action: "setSearchQ('')", keyToken: 'Escape' },
   { file: 'client/src/App.jsx', what: 'Provider 自定义编辑表单 Esc 退出输入框(r352 M6)', within: 'function CustomProviderForm(', anchor: 'const handleFormKeyDown = (e) =>', mode: 'fn', action: 'blur?.()', keyToken: 'Escape' },
+  { file: 'client/src/App.jsx', what: '新建会话首页起点分支输入框(r352 M10)', anchor: 'data-testid="home-worktree-base-input"', action: 'submit()' },
+  { file: 'client/src/components/SettingsPanel.jsx', what: '设置页独立分支自动前缀输入框(r352 M10)', anchor: 'data-testid="settings-wt-prefix-input"', action: 'commitPrefix()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';

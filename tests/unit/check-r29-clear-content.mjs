@@ -106,7 +106,7 @@ import { isResetBindingOrigin, isCliNoContentPlaceholder, isInitBindingOrigin } 
   assert.ok(okAt > strip, 't5: 归空之后有 ✅ 分支判定(归空在前)');
   const okLineEnd = app.indexOf('\n', okAt);
   const okLine = app.slice(app.lastIndexOf('\n', okAt) + 1, okLineEnd === -1 ? app.length : okLineEnd);
-  assert.match(okLine, /isClear \? '✅ 会话已清空，请发送新的消息。'/, 't5: ✅「会话已清空」分支仍在(归空后才能到达)');
+  assert.match(okLine, /isClear \? '会话已清空，请发送新的消息。'/, 't5: 「会话已清空」分支仍在(归空后才能到达且零 Emoji)');
   assert.ok(!app.slice(strip, okAt).includes('} catch ('), 't5: 归空与 ✅ 分支在同一段收尾代码里');
   // 归空必须先于「有内容」判定,否则占位串被当正常回复画气泡
   assert.ok(strip < app.indexOf("const okText = isClear"), 't5: 归空在 ✅ 分支判定之前');

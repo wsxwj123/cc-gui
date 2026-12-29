@@ -129,8 +129,10 @@ export function quickPrecheckInlineFileRef(rawText, workspaceRoot = '') {
   }
 
   // 剥离可选前导 `./`
+  let hadDotSlash = false;
   if (cleanPath.startsWith('./')) {
     cleanPath = cleanPath.slice(2);
+    hadDotSlash = true;
   }
   if (!cleanPath || cleanPath.endsWith('/') || DOT_ONLY_RE.test(cleanPath)) return null;
 
@@ -151,6 +153,7 @@ export function quickPrecheckInlineFileRef(rawText, workspaceRoot = '') {
     candidatePath: cleanPath,
     isAbsolute,
     matchedWorkspacePrefix,
+    hadDotSlash,
     hasSlash: cleanPath.includes('/'),
     hasDot: cleanPath.includes('.'),
     startLine,
@@ -238,24 +241,26 @@ export function resolveInlineFileRef(prechecked, indexEntry = null, turnTouchedF
     tier,
   });
 
-  // ① 精确路径匹配（工作区索引或本轮工具触达文件）
-  if (indexEntry?.status === 'ready') {
-    const exact = indexEntry.relPathExactMap.get(cand);
-    if (exact) return pack(exact, 1);
-    if (winFold) {
-      const folded = indexEntry.relPathLowerMap.get(candLower);
-      if (folded) return pack(folded, 1);
-    }
-  }
-  if (touched.length > 0) {
-    const exactTouched = touched.find((t) => (
-      t?.relPath === cand || (winFold && t?.relPath?.toLowerCase() === candLower)
-    ));
-    if (exactTouched) return pack(exactTouched.relPath, 1);
-  }
+  const hasExplicitPath = Boolean(prechecked.hasSlash || prechecked.hadDotSlash || prechecked.matchedWorkspacePrefix);
 
-  // 以下仅处理无斜杠短名
-  if (prechecked.hasSlash) return null;
+  // ① 精确路径匹配（仅当带显式路径分隔符、./ 或工作区绝对前缀；无斜杠短名严格进入 ②→③ 消歧防根目录同名抢占或截断误判）
+  if (hasExplicitPath) {
+    if (indexEntry?.status === 'ready') {
+      const exact = indexEntry.relPathExactMap.get(cand);
+      if (exact) return pack(exact, 1);
+      if (winFold) {
+        const folded = indexEntry.relPathLowerMap.get(candLower);
+        if (folded) return pack(folded, 1);
+      }
+    }
+    if (touched.length > 0) {
+      const exactTouched = touched.find((t) => (
+        t?.relPath === cand || (winFold && t?.relPath?.toLowerCase() === candLower)
+      ));
+      if (exactTouched) return pack(exactTouched.relPath, 1);
+    }
+    return null;
+  }
 
   // ② 无斜杠短名 → 本轮工具触达文件（改过优先于读过）
   if (touched.length > 0) {

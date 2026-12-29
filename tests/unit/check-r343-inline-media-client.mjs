@@ -214,8 +214,10 @@ await test('extractTurnGalleryItems: 三源去重、同工具绑定、只读/失
 
   const turn = {
     blocks: [
-      // Read 工具：跳过
-      { type: 'tool_use', toolCall: { id: 't-read', name: 'Read', input: { file_path: '/ws/old.png' }, result: { content: '', images: [{ mime: 'image/png', data: 'iVBORw0KGgoAAA' }], isError: false } } },
+      // r352 M14: Read 读取用户本轮上传原图（通过 userAttachmentPaths 排除）→ 跳过不重复回贴
+      { type: 'tool_use', toolCall: { id: 't-read-user', name: 'Read', input: { file_path: '/ws/user-upload.png' }, result: { content: '', images: [{ mime: 'image/png', data: 'iVBORw0KGgoAAA' }], isError: false } } },
+      // r352 M14: Agent/Task/Skill 日志散落旧路径（P5 禁止）→ 跳过
+      { type: 'tool_use', toolCall: { id: 't-agent-noise', name: 'Agent', input: { prompt: 'check' }, result: { content: 'see "/ws/noise-log.png"\n/ws/raw-line.png', isError: false } } },
       // 失败工具：跳过
       { type: 'tool_use', toolCall: { id: 't-err', name: 'Bash', input: { command: 'echo x > /ws/fail.svg' }, result: { content: 'error', isError: true } } },
       // 中断工具：跳过
@@ -263,11 +265,37 @@ await test('extractTurnGalleryItems: 三源去重、同工具绑定、只读/失
     ],
   };
 
-  const items = extractTurnGalleryItems(turn, { workspaceRoot: ws, bodyMediaKeys: bodyKeys });
+  const items = extractTurnGalleryItems(turn, {
+    workspaceRoot: ws,
+    bodyMediaKeys: bodyKeys,
+    userAttachmentPaths: new Set(['/ws/user-upload.png']),
+  });
   const paths = items.filter((i) => i.itemType === 'local').map((i) => i.path);
   assert.deepEqual(paths, ['/ws/out/gen.png', '/ws/out new.mp4']);
   assert.equal(items.length, 2, '正文已展示的联合条目与内存图不得重复出现');
   assert.ok(items[0].fallbackImage, '同工具落盘与内存图应绑定 fallbackImage');
+
+  // r352 M14: Read 读非上传图片纳入 P3.5 候选，并由 15 分钟新鲜窗口门控
+  const readFreshTurn = {
+    timestamp: '2026-12-30T10:00:00.000Z',
+    blocks: [
+      {
+        type: 'tool_use',
+        toolCall: {
+          id: 't-read-fresh',
+          name: 'Read',
+          input: { file_path: '/ws/new-chart.png' },
+          result: { content: '', images: [{ mime: 'image/png', data: `${head}${'3'.repeat(200)}${tail}` }], isError: false },
+        },
+      },
+    ],
+  };
+  const readItems = extractTurnGalleryItems(readFreshTurn, { workspaceRoot: ws });
+  assert.equal(readItems.length, 1);
+  assert.equal(readItems[0].path, '/ws/new-chart.png');
+  assert.equal(readItems[0].fromReadTool, true);
+  assert.equal(readItems[0].priority, 3.5);
+  assert.ok(readItems[0].fallbackImage, 'Read 应绑定 fallbackImage 以支持 403 白名单外回退');
 
   // 14 张图截断至 MAX_GALLERY_ITEMS = 12
   const manyTurn = {

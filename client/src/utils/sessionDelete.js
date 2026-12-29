@@ -5,7 +5,7 @@
 // 3. 200 后执行全量本地收尾，并将占格窗格安全清出（回退父会话前检查父会话是否已在其他活跃分屏打开，避免双开冲突）。
 import { useStore } from '../stores/sessionStore.js';
 import { removeInputHistory } from './inputHistory.js';
-import { dropRetained } from './retainedSessions.js';
+import { dropRetained } from './retainedCopies.js';
 import { completionTracker } from './sessionDots.js';
 
 export const RECENTLY_DELETED_TTL_MS = 10_000;
