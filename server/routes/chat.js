@@ -614,6 +614,17 @@ function killProcessTree(proc) {
 // surface the live list to the GUI's Subagent monitor panel.
 const activeProcesses = new Map();
 
+/** r343: 纯只读无副作用返回当前进程活跃对话槽的合法工作区 cwd 列表（覆盖新会话首轮尚未落盘到 ~/.claude/projects 的极短窗口）。 */
+export function getActiveSessionWorkspaces() {
+  const cwds = new Set();
+  for (const slot of activeProcesses.values()) {
+    if (typeof slot?.cwd === 'string' && slot.cwd.trim()) {
+      cwds.add(slot.cwd.trim());
+    }
+  }
+  return [...cwds];
+}
+
 // r229(方案 1.4 第 1 步、1.6):把「按会话号或工作区找活会话进程的查询对象」注入取数层(取数层不导入本文件,避免循环导入)。
 // 能用 = slotUsable(存活、不在关闭中、输入没关),空闲或回合中都行(实测回合中调只读控制请求毫秒返回、回合照常结束,E13)。
 // 判断在 pickLiveQueries(安全审计修复四):只取工作区与请求的规范化后相同、能用的进程,会话号匹配的排第一;请求不带工作区不取。

@@ -215,7 +215,7 @@ export function isPathInsideWith(pathModule, child, parent) {
   const base = pathModule.resolve(parent);
   const target = pathModule.resolve(child);
   const rel = pathModule.relative(base, target);
-  return rel === '' || (!rel.startsWith('..') && !pathModule.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\') && !pathModule.isAbsolute(rel));
 }
 
 // r193:上传附件目录(与 upload.js / screenshot.js 同一个)。
@@ -1049,4 +1049,286 @@ export function isSessionUuid(s) {
 /** r249a 信任快照用:projects/<目录名> 登记的工作目录(.cgui-meta.json 优先,否则最新会话记录开头的 cwd);取不到 null。 */
 export async function registeredCwdOnDisk(projectDir) {
   return (await registeredRecordOnDisk(projectDir, lstatPromise)).cwd;
+}
+
+function expandDarwinRootAliases(normPath, platform) {
+  if (!normPath) return [];
+  const out = [normPath];
+  if (platform !== 'darwin') return out;
+  const low = normPath.toLowerCase();
+  if (low === '/private/var' || low.startsWith('/private/var/')) out.push(normPath.slice('/private'.length));
+  else if (low === '/var' || low.startsWith('/var/')) out.push(`/private${normPath}`);
+  else if (low === '/private/tmp' || low.startsWith('/private/tmp/')) out.push(normPath.slice('/private'.length));
+  else if (low === '/tmp' || low.startsWith('/tmp/')) out.push(`/private${normPath}`);
+  return out;
+}
+
+function isSameRootAlias(a, b, platform) {
+  if (!a || !b) return false;
+  const norm = (p) => {
+    const s = p.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+    return platform === 'linux' ? s : s.toLowerCase();
+  };
+  const na = expandDarwinRootAliases(norm(a), platform);
+  const nb = new Set(expandDarwinRootAliases(norm(b), platform));
+  return na.some((x) => nb.has(x));
+}
+
+/**
+ * r343: 严格核验 `input` 是否属于 `~/.claude/projects` 已登记工作区或当前进程活跃会话工作区（`activeWorkspaces`）。
+ * - 绝不走 `$HOME` 宽放行；
+ * - 硬拒文件系统根（`/`、`X:\`）与 `$HOME`/`homeReal` 本身（返 403 FORBIDDEN）；
+ * - 优先判定是否命中已登记/活跃工作区（未命中一律返 403 FORBIDDEN，不以 400 泄露未登记目录存在性）；
+ * - 仅已命中已知工作区但磁盘目录已删除或非目录时返 400 INVALID；超时返 504 TIMEOUT。
+ * 返回 `{ ok: true, real, lexical, workspaceReal }` | `{ ok: false, status, code, message }`。
+ */
+export async function checkRegisteredWorkspaceRoot(input, {
+  activeWorkspaces = [],
+  timeoutMs = PATH_GATE_TIMEOUT_MS,
+  platform = process.platform,
+  realpathOf = realpathPromise,
+  lstatOf = lstatPromise,
+  statOf = statPromise,
+  home = homedir(),
+  projectsDir = join(home, '.claude', 'projects'),
+} = {}) {
+  const pathModule = platform === 'win32' ? nodePath.win32 : nodePath.posix;
+  const deny = (code, status, message) => ({ ok: false, status, code, message });
+  if (typeof input !== 'string' || !input || input.includes('\0') || !pathModule.isAbsolute(input)) {
+    return deny('INVALID', 400, 'invalid within');
+  }
+  if (isWindowsNetworkPath(input, platform)) {
+    return deny('FORBIDDEN', 403, PATH_GATE_MESSAGES.network);
+  }
+  const lexical = pathModule.resolve(input);
+  if (isWindowsNetworkPath(lexical, platform)) {
+    return deny('FORBIDDEN', 403, PATH_GATE_MESSAGES.network);
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  const left = () => deadline - Date.now();
+  const realOf = (r) => (platform === 'win32' ? stripWin32LongPrefix(r) : r);
+  const inside = (child, parent) => isPathInsideWith(pathModule, child, parent);
+  const isFsRoot = (p) => pathModule.dirname(pathModule.resolve(p)) === pathModule.resolve(p);
+
+  const homeLex = pathModule.resolve(realOf(home));
+  const homeRealRes = await realpathOutcome(homeLex, { timeoutMs: left(), platform, realpathOf, stuckKind: 'gate' });
+  if (homeRealRes.timedOut) return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+  const homeReal = homeRealRes.real ? pathModule.resolve(realOf(homeRealRes.real)) : null;
+
+  const isDisallowedRoot = (p) => {
+    const resolved = pathModule.resolve(realOf(p));
+    if (isFsRoot(resolved)) return true;
+    if (isSameRootAlias(resolved, homeLex, platform)) return true;
+    if (homeReal && isSameRootAlias(resolved, homeReal, platform)) return true;
+    return false;
+  };
+
+  if (isDisallowedRoot(lexical)) {
+    return deny('FORBIDDEN', 403, PATH_GATE_MESSAGES.unregistered);
+  }
+
+  const exactForm = (p) => pathModule.resolve(realOf(p));
+  const foldForm = (s) => (platform === 'darwin' ? s.normalize('NFC') : s);
+  const entryIdOf = (st) => (st && st.dev != null && st.ino != null && String(st.ino) !== '0' ? `${st.dev}:${st.ino}` : null);
+  const sameRegisteredPath = async (registered, cur) => {
+    const a = exactForm(registered);
+    const b = exactForm(cur);
+    if (a === b) return true;
+    if (isSameRootAlias(a, b, platform)) return true;
+    if (!samePathText(foldForm(a), foldForm(b), platform)) return false;
+    const sa = await settleWithin(() => lstatOf(a, { bigint: true }), left());
+    if (sa === REALPATH_TIMED_OUT) return 'TIMEOUT';
+    const sb = await settleWithin(() => lstatOf(b, { bigint: true }), left());
+    if (sb === REALPATH_TIMED_OUT) return 'TIMEOUT';
+    const id = entryIdOf(sa);
+    return id !== null && id === entryIdOf(sb);
+  };
+
+  // 先解析当前目标的真实路径（不立即暴露不存在给未登记目录）
+  const targetRealRes = await realpathOutcome(lexical, { timeoutMs: left(), platform, realpathOf, stuckKind: 'gate' });
+  if (targetRealRes.timedOut) return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+  const targetReal = targetRealRes.real ? pathModule.resolve(realOf(targetRealRes.real)) : null;
+
+  if (targetReal && isDisallowedRoot(targetReal)) {
+    return deny('FORBIDDEN', 403, PATH_GATE_MESSAGES.unregistered);
+  }
+
+  const known = await registeredNames(projectsDir, platform);
+
+  // 1) 校验活跃会话工作区（覆盖新会话首轮尚未落盘到 ~/.claude/projects 的极短窗口）
+  const matchActiveWorkspaces = async () => {
+    if (!Array.isArray(activeWorkspaces) || activeWorkspaces.length === 0) return { hit: false };
+    for (const rawWs of activeWorkspaces) {
+      if (typeof rawWs !== 'string' || !rawWs || !pathModule.isAbsolute(rawWs) || isWindowsNetworkPath(rawWs, platform)) {
+        continue;
+      }
+      const wsLex = pathModule.resolve(rawWs);
+      if (isDisallowedRoot(wsLex)) continue;
+      const wsRealRes = await realpathOutcome(wsLex, { timeoutMs: left(), platform, realpathOf, stuckKind: 'gate' });
+      if (wsRealRes.timedOut) return { timeout: true };
+      const wsReal = wsRealRes.real ? pathModule.resolve(realOf(wsRealRes.real)) : null;
+      if (wsReal && isDisallowedRoot(wsReal)) continue;
+      if (targetReal && wsReal && inside(targetReal, wsReal)) {
+        return { hit: true, workspaceReal: wsReal };
+      }
+      if (!targetReal && inside(lexical, wsLex)) {
+        return { hit: true, workspaceReal: wsReal || wsLex };
+      }
+    }
+    return { hit: false };
+  };
+
+  let matchedWorkspaceReal = null;
+  const activeMatch = await matchActiveWorkspaces();
+  if (activeMatch.timeout) return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+  if (activeMatch.hit) {
+    matchedWorkspaceReal = activeMatch.workspaceReal;
+  }
+
+  // 2) 校验 ~/.claude/projects 已登记工作区（真实路径祖先链 + macOS /var↔/private/var & /tmp↔/private/tmp 别名 + 链接根工作区链）
+  const lookupKnownNames = (curPath) => {
+    const aliases = expandDarwinRootAliases(curPath, platform);
+    const out = [];
+    const seen = new Set();
+    for (const cand of aliases) {
+      const hit = known.get(projectDirNameKey(projectDirNameOf(cand, platform), platform));
+      if (!hit) continue;
+      for (const n of hit) {
+        if (!seen.has(n)) {
+          seen.add(n);
+          out.push(n);
+        }
+      }
+    }
+    return out;
+  };
+
+  if (!matchedWorkspaceReal && known.size > 0) {
+    if (targetReal) {
+      // 2a) targetReal 及其祖先匹配已登记记录
+      for (let cur = targetReal; ;) {
+        const parent = pathModule.dirname(cur);
+        if (parent === cur) break;
+        if (!isDisallowedRoot(cur)) {
+          const hit = lookupKnownNames(cur);
+          if (hit.length > 0) {
+            for (const name of hit) {
+              const rec = await settleWithin(() => registeredRecordOnDisk(join(projectsDir, name), lstatOf), left());
+              if (rec === REALPATH_TIMED_OUT) return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+              if (typeof rec?.cwd !== 'string' || !pathModule.isAbsolute(rec.cwd)) continue;
+              if (isDisallowedRoot(rec.cwd)) continue;
+              const same = await sameRegisteredPath(rec.cwd, cur);
+              if (same === 'TIMEOUT') return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+              if (same) {
+                matchedWorkspaceReal = cur;
+                break;
+              }
+            }
+          }
+        }
+        if (matchedWorkspaceReal) break;
+        cur = parent;
+      }
+
+      // 2b) 链接为根的已登记工作区（完整复用 checkWorkspacePath 的 4 条防伪规则）
+      if (!matchedWorkspaceReal) {
+        let projectsReal;
+        for (let cur = lexical; ;) {
+          const parent = pathModule.dirname(cur);
+          if (parent === cur) break;
+          const names = lookupKnownNames(cur);
+          if (names.length > 0) {
+            const own = await lstatWithin(lstatOf, cur, left());
+            if (own === REALPATH_TIMED_OUT) return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+            if (own?.isSymbolicLink?.()) {
+              const r = await realpathOutcome(cur, { timeoutMs: left(), platform, realpathOf, stuckKind: 'gate' });
+              if (r.timedOut) return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+              if (r.real) {
+                const rootReal = pathModule.resolve(realOf(r.real));
+                const rootAllowed = inside(targetReal, rootReal)
+                  && !isDisallowedRoot(rootReal)
+                  && !inside(homeLex, rootReal)
+                  && !(homeReal && inside(homeReal, rootReal))
+                  && !inside(projectsDir, rootReal);
+                let projectsOk = rootAllowed;
+                if (projectsOk) {
+                  if (projectsReal === undefined) {
+                    const pr = await realpathOutcome(pathModule.resolve(projectsDir), { timeoutMs: left(), platform, realpathOf, stuckKind: 'gate' });
+                    if (pr.timedOut) return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+                    projectsReal = pr.real ? pathModule.resolve(realOf(pr.real)) : null;
+                  }
+                  if (projectsReal && inside(projectsReal, rootReal)) projectsOk = false;
+                }
+                const linkCreatedAt = projectsOk ? createdAtMs(own) : null;
+                if (projectsOk && linkCreatedAt !== null) {
+                  for (const name of names) {
+                    const rec = await settleWithin(() => registeredRecordOnDisk(join(projectsDir, name), lstatOf), left());
+                    if (rec === REALPATH_TIMED_OUT) return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+                    if (typeof rec?.cwd !== 'string' || !pathModule.isAbsolute(rec.cwd)) continue;
+                    if (isDisallowedRoot(rec.cwd)) continue;
+                    const same = await sameRegisteredPath(rec.cwd, cur);
+                    if (same === 'TIMEOUT') return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+                    if (same && Number.isFinite(rec.registeredAtMs) && Math.floor(linkCreatedAt) <= Math.floor(rec.registeredAtMs)) {
+                      matchedWorkspaceReal = rootReal;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (matchedWorkspaceReal) break;
+          cur = parent;
+        }
+      }
+    } else {
+      // 磁盘不存在目标：仅按词法祖先核验是否属于已登记工作区，未命中一律 403 防存在性探测
+      for (let cur = lexical; ;) {
+        const parent = pathModule.dirname(cur);
+        if (parent === cur) break;
+        if (!isDisallowedRoot(cur)) {
+          const hit = lookupKnownNames(cur);
+          if (hit.length > 0) {
+            for (const name of hit) {
+              const rec = await settleWithin(() => registeredRecordOnDisk(join(projectsDir, name), lstatOf), left());
+              if (rec === REALPATH_TIMED_OUT) return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+              if (typeof rec?.cwd !== 'string' || !pathModule.isAbsolute(rec.cwd)) continue;
+              if (isDisallowedRoot(rec.cwd)) continue;
+              const same = await sameRegisteredPath(rec.cwd, cur);
+              if (same === 'TIMEOUT') return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+              if (same) {
+                matchedWorkspaceReal = cur;
+                break;
+              }
+            }
+          }
+        }
+        if (matchedWorkspaceReal) break;
+        cur = parent;
+      }
+    }
+  }
+
+  // 未命中任何已知工作区 → 统一 403 FORBIDDEN（不泄存在性）
+  if (!matchedWorkspaceReal) {
+    return deny('FORBIDDEN', 403, PATH_GATE_MESSAGES.unregistered);
+  }
+
+  // 已命中已知工作区，但磁盘上不存在或不是目录 → 400 INVALID
+  if (!targetReal) {
+    return deny('INVALID', 400, 'within directory not found');
+  }
+  const stRes = await statWithin(targetReal, {
+    statOf,
+    timeoutMs: left(),
+    platform,
+    stuckKind: 'gate',
+  });
+  if (stRes.timedOut) return deny('TIMEOUT', 504, PATH_GATE_MESSAGES.timeout);
+  if (stRes.error || !stRes.stat || !stRes.stat.isDirectory()) {
+    return deny('INVALID', 400, 'within must be an existing directory');
+  }
+
+  return { ok: true, real: targetReal, lexical, workspaceReal: matchedWorkspaceReal };
 }

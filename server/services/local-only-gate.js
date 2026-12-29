@@ -148,6 +148,7 @@ const READONLY_APPROVE_READ_EXACT = new Set([
   '/api/provider-quota',
   '/api/files/list',
   '/api/files/read',
+  '/api/files/inline-media',
   '/api/files/search',
   '/api/permissions/pending',
   '/api/agents/active',
@@ -748,12 +749,18 @@ export function isRemoteSensitiveHomePathLexical(rawPath, { home = os.homedir(),
 /** 统一输出非本机访问敏感目录的 403 LOCAL_ONLY 响应并写审计。 */
 export function sendSensitiveLocalOnly(req, res, detail = '敏感目录访问拦截') {
   res.setHeader('Cache-Control', 'no-store');
+  if (!res.getHeader('X-CGUI-Error-Code')) {
+    res.setHeader('X-CGUI-Error-Code', 'LOCAL_ONLY');
+  }
   recordAuditEvent({
     event: 'local_only_blocked',
     source: isAnyTunnelReq(req) ? 'tunnel' : 'lan',
     req,
     detail,
   });
+  if (req?.method === 'HEAD') {
+    return res.status(403).end();
+  }
   return res.status(403).json({
     ok: false,
     code: 'LOCAL_ONLY',

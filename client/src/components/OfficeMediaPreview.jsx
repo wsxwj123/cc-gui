@@ -822,7 +822,7 @@ export function XlsxPreview({ path: filePath, name, onOpenDefaultApp }) {
 }
 
 // ── 音视频只读流式预览组件（Range 拖动、preload=metadata、纯音频 WebM 适配、防假报错清理）──
-export function MediaPreview({ path: filePath, name, kind, onOpenDefaultApp }) {
+export function MediaPreview({ path: filePath, name, kind, srcOverride = '', onOpenDefaultApp }) {
   const mediaRef = useRef(null);
   const disposedRef = useRef(false);
   const [retryKey, setRetryKey] = useState(0);
@@ -831,7 +831,7 @@ export function MediaPreview({ path: filePath, name, kind, onOpenDefaultApp }) {
 
   const ext = fileExtLower(name || filePath);
   const displayName = name || fileBaseName(filePath);
-  const src = useMemo(() => buildRawFileUrl(filePath), [filePath]);
+  const src = useMemo(() => srcOverride || buildRawFileUrl(filePath), [srcOverride, filePath]);
   const isAudio = kind === 'audio';
   const openDefault = onOpenDefaultApp || (() => defaultOpenInSystemApp(filePath));
 
@@ -941,7 +941,7 @@ export function MediaPreview({ path: filePath, name, kind, onOpenDefaultApp }) {
 }
 
 /** 统一分发入口（支持 .docx / .xlsx / 音频 / 视频，供 FileExplorerPanel 与 ArtifactsPanel 复用）。 */
-export function OfficeMediaPreview({ path: filePath, name, kind: explicitKind, onOpenDefaultApp }) {
+export function OfficeMediaPreview({ path: filePath, name, kind: explicitKind, srcOverride = '', onOpenDefaultApp }) {
   const kind = explicitKind || officeMediaKind(name || filePath);
   if (kind === 'docx') {
     return <DocxPreview path={filePath} name={name} onOpenDefaultApp={onOpenDefaultApp} />;
@@ -950,7 +950,7 @@ export function OfficeMediaPreview({ path: filePath, name, kind: explicitKind, o
     return <XlsxPreview path={filePath} name={name} onOpenDefaultApp={onOpenDefaultApp} />;
   }
   if (kind === 'audio' || kind === 'video') {
-    return <MediaPreview path={filePath} name={name} kind={kind} onOpenDefaultApp={onOpenDefaultApp} />;
+    return <MediaPreview path={filePath} name={name} kind={kind} srcOverride={srcOverride} onOpenDefaultApp={onOpenDefaultApp} />;
   }
   return (
     <ErrorFallbackCard
