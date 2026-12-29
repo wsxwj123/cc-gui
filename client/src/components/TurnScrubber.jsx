@@ -1,62 +1,106 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from 'react';
-import { turnWaveWidth, layoutCompactPositions, distortPositions, buildTurnIndex, nearestTurnIndex, normalizePointerY, pointerLocalY, calibrateFromProbes } from '../utils/turnWave.js';
+import {
+  buildLayeredScrubberItems,
+  resolveBandTargetIndex,
+  formatTurnTime,
+  formatBandMeta,
+  clampPopoverTop,
+} from '../utils/turnWave.js';
 
-// 右侧竖向回合进度条(Claude Code/Codex 式线性波形 + macOS Dock 放大)。
-// hover 线条向左拉长 + 浮窗显示该回合消息摘要,点击平滑滚动到该回合。
-//
-// r11-④(鱼眼版,对齐 dsh 效果):
-//  · 布局:全部回合**等距紧凑**(不再按消息滚动位置比例分布),整簇垂直居中、永不
-//    溢出容器(回合数×间距超高时整体压缩间距),所有回合始终全部渲染(无抽稀);
-//  · 鱼眼:pointermove 时指针附近间距局部拉开(中心×3,高斯衰减 ±3 根内明显),
-//    全簇重归一化 —— 总高/簇边界不变(distortPositions 纯函数,单测钉不变量);
-//  · 命中:tooltip/点击/键盘步进全部在**变形后坐标**上二分解最近回合(所见即所得:
-//    指针下那根 = 命中那根);波形宽度同样用变形后坐标距离;
-//  · 工程:rAF 节流;线条 transform 过渡 ≤80ms 跟手;pointerleave 回弹等距;
-//    卸载清理;role=slider + 上下键步进。
-//
-// 定位:作为 SessionDetail 根(position:relative)的 absolute 子元素,贴 right;
-// 高度/纵向起点用 containerRef.offsetTop / offsetHeight(布局 px,与 CSS zoom 无关)
-// —— 不用 fixed / getBoundingClientRect / window.innerWidth / --ui-zoom 换算,
-// 因此在 GUI app 的缩放下也精确贴右缘,不会跑到中间挡文本。
+// 右侧竖向分层折叠回合刻度条（Antigravity 风格）。
+// · 短会话（<= 18 轮）：全部渲染为独立实心圆点，不折叠；
+// · 长会话（> 18 轮）：围绕当前视口焦点展开近邻独立圆点（边界自动补足约 15 轮），
+//   更远的历史/后续回合自适应聚合成竖向圆角短线条带（band），首尾柔和淡出并呈微箭头；
+// · 悬停圆点：弹出单回合预览浮卡（提问标题 + 助手回复摘要 + 序号/总轮数）；
+// · 悬停短线条带：弹出可移入滚动的回合组清单浮卡（时间范围 · N turns + 逐轮时间/提问，
+//   支持鼠标直接移入精准点击单轮跳转）；
+// · 点击短线条带本身：立刻跳转至该回合组并将其展开为独立圆点、自动收拢原焦点区；
+// · 保持 role="slider" + 键盘上下键步进 + scope 补加载更早入口 + data-cgui-resizing 期间暂停。
 
-const SHOW_DELAY = 220;
-const HIDE_DELAY = 120;
-const FISHEYE = { factor: 3 }; // sigma 缺省 = 3×平均间距(distortPositions 内部)
+const SHOW_DELAY = 90;
+const SWITCH_DELAY = 45;
+const HIDE_DELAY = 220;
+const PROGRAMMATIC_SCROLL_LOCK_MS = 520;
+
+function bandEdgeOpacity(item, isHovered) {
+  if (isHovered) return 1;
+  const total = item.sideTotal || 1;
+  if (total <= 1) return 0.72;
+  // 顶部最靠外（sidePos = 0）最淡，越靠圆点区越实；底部镜像相反。
+  const distFromOuter = item.side === 'top' ? item.sidePos : (total - 1 - item.sidePos);
+  const t = distFromOuter / (total - 1);
+  return 0.36 + t * 0.44;
+}
+
 export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpToTurn, scope = null }) {
-  const rootRef = useRef(null);                // 本组件根,取其 offsetParent 作定位基准
-  const [box, setBox] = useState(null);        // { top, height } 相对根
-  const [pointerY, setPointerY] = useState(null);
-  const [activeIdx, setActiveIdx] = useState(null); // 解算出的最近回合索引(hover/键盘共用)
-  const activeIdxRef = useRef(null);                // rAF 回调里的同步判重(不吃 setState 时序)
-  const [tipIdx, setTipIdx] = useState(null);
+  const rootRef = useRef(null);
+  const cardRef = useRef(null);
+  const turnsRef = useRef(turns);
+  turnsRef.current = turns;
+
+  const [box, setBox] = useState(null); // { top, height } 相对 offsetParent（布局 px）
+  const [focusIndex, setFocusIndex] = useState(() => Math.max(0, turns.length - 1));
+  const focusUuidRef = useRef(turns[turns.length - 1]?.uuid || null);
+  const [hovered, setHovered] = useState(null); // { kind: 'dot', index, anchorY } | { kind: 'band', key, startIndex, endIndex, anchorY }
+  const hoveredRef = useRef(null);
+  hoveredRef.current = hovered;
+  const [cardHeight, setCardHeight] = useState(0);
   const [olderLoading, setOlderLoading] = useState(false);
-  const showTimer = useRef(0);
-  const hideTimer = useRef(0);
-  const pointerFrame = useRef(0);
-  const pendingPointerY = useRef(null);
-  const committedPointerY = useRef(null);
-  // r13-p2-14:两点标定探针(与刻度同样的 translateY 定位),测布局px→client px 实际映射。
-  const probe0Ref = useRef(null);
-  const probeNRef = useRef(null);
-  const PROBE_SPAN = 100;
-  const readCalib = () => calibrateFromProbes(
-    probe0Ref.current?.getBoundingClientRect(),
-    probeNRef.current?.getBoundingClientRect(),
-    PROBE_SPAN,
-    parseFloat(document.documentElement.style.zoom) || 1, // r14-3:指针是视觉像素,需按 zoom 折回布局空间
-  );
+
+  const showTimerRef = useRef(0);
+  const hideTimerRef = useRef(0);
+  const scrollFrameRef = useRef(0);
+  const scrollAnimRef = useRef(0);
+  const mountPollRef = useRef(0);
+  const programmaticLockUntilRef = useRef(0);
+
+  const firstUuid = turns[0]?.uuid || '';
+  const lastUuid = turns[turns.length - 1]?.uuid || '';
+  const prevEdgesRef = useRef({ firstUuid, lastUuid, len: turns.length });
+
+  // 会话切换 / 顶部补加载更早回合 / 新回合追加时保持 focusIndex 合法且不乱跳。
+  useEffect(() => {
+    const prev = prevEdgesRef.current;
+    prevEdgesRef.current = { firstUuid, lastUuid, len: turns.length };
+    if (turns.length === 0) {
+      focusUuidRef.current = null;
+      setFocusIndex(0);
+      setHovered(null);
+      return;
+    }
+    const targetUuid = focusUuidRef.current;
+    const isSessionReset = prev.firstUuid !== firstUuid && prev.lastUuid !== lastUuid;
+    if (isSessionReset) {
+      const next = turns.length - 1;
+      focusUuidRef.current = turns[next]?.uuid || null;
+      setFocusIndex(next);
+      setHovered(null);
+      return;
+    }
+    if (targetUuid) {
+      const relocated = turns.findIndex((t) => t.uuid === targetUuid);
+      if (relocated >= 0) {
+        setFocusIndex((cur) => (cur === relocated ? cur : relocated));
+        return;
+      }
+    }
+    setFocusIndex((cur) => {
+      const clamped = Math.max(0, Math.min(turns.length - 1, cur));
+      focusUuidRef.current = turns[clamped]?.uuid || null;
+      return clamped;
+    });
+  }, [firstUuid, lastUuid, turns.length]);
 
   const measure = useCallback(() => {
     const el = containerRef.current;
     if (!el) return;
-    // box.top 必须是 containerRef 相对【本 scrubber 的 offsetParent】的偏移。此前直接用
-    // el.offsetTop,但 containerRef 的 offsetParent(消息滚动列)与 scrubber 的 offsetParent
-    // (面板根)不是同一个 → 差了标题栏高度(实测 79px),整条进度轨上移(#7)。累加 offsetTop
-    // 到 scrubber 的定位基准(布局 px,与 zoom 无关)。rootRef 首帧未挂载时回落
-    // el.offsetParent(旧行为),ResizeObserver 首个回调会带正确基准重算修正。
     const base = rootRef.current?.offsetParent || el.offsetParent;
-    let top = 0, node = el;
-    while (node && node !== base) { top += node.offsetTop; node = node.offsetParent; }
+    let top = 0;
+    let node = el;
+    while (node && node !== base) {
+      top += node.offsetTop;
+      node = node.offsetParent;
+    }
     setBox((prev) => (prev && prev.top === top && prev.height === el.offsetHeight)
       ? prev : { top, height: el.offsetHeight });
   }, [containerRef]);
@@ -80,143 +124,247 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
     };
   }, [containerRef, measure]);
 
+  // 视口滚动自动追踪当前所在用户回合（rAF 节流；窗口宽度拖拽与程序化跳转动画期间暂停）。
+  const syncFocusFromScroll = useCallback(() => {
+    const el = containerRef.current;
+    const list = turnsRef.current;
+    if (!el || list.length === 0) return;
+    if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+    if (performance.now() < programmaticLockUntilRef.current) return;
+
+    const nearBottom = el.scrollHeight - (el.scrollTop + el.clientHeight) <= 24;
+    if (nearBottom) {
+      const last = list.length - 1;
+      focusUuidRef.current = list[last]?.uuid || null;
+      setFocusIndex((cur) => (cur === last ? cur : last));
+      return;
+    }
+
+    const indexByUuid = new Map();
+    for (let i = 0; i < list.length; i += 1) {
+      if (list[i]?.uuid) indexByUuid.set(list[i].uuid, i);
+    }
+    const nodes = el.querySelectorAll('[data-turn-uuid]');
+    const refY = el.scrollTop + Math.min(el.clientHeight * 0.35, 180);
+    let bestIdx = -1;
+    let firstMountedIdx = -1;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const n = nodes[i];
+      const idx = indexByUuid.get(n.getAttribute('data-turn-uuid'));
+      if (idx == null) continue;
+      if (firstMountedIdx < 0) firstMountedIdx = idx;
+      if (n.offsetTop <= refY) {
+        bestIdx = idx;
+      } else {
+        break;
+      }
+    }
+    const resolved = bestIdx >= 0 ? bestIdx : firstMountedIdx;
+    if (resolved >= 0) {
+      focusUuidRef.current = list[resolved]?.uuid || null;
+      setFocusIndex((cur) => (cur === resolved ? cur : resolved));
+    }
+  }, [containerRef]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      if (performance.now() < programmaticLockUntilRef.current) return;
+      if (scrollFrameRef.current) return;
+      scrollFrameRef.current = requestAnimationFrame(() => {
+        scrollFrameRef.current = 0;
+        syncFocusFromScroll();
+      });
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    const initRaf = requestAnimationFrame(() => syncFocusFromScroll());
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      cancelAnimationFrame(initRaf);
+      if (scrollFrameRef.current) {
+        cancelAnimationFrame(scrollFrameRef.current);
+        scrollFrameRef.current = 0;
+      }
+    };
+  }, [containerRef, syncFocusFromScroll, firstUuid, lastUuid]);
+
+  // 卸载清理所有定时器与 rAF。
   useEffect(() => () => {
-    clearTimeout(showTimer.current);
-    clearTimeout(hideTimer.current);
-    cancelAnimationFrame(pointerFrame.current);
+    clearTimeout(showTimerRef.current);
+    clearTimeout(hideTimerRef.current);
+    cancelAnimationFrame(scrollFrameRef.current);
+    cancelAnimationFrame(scrollAnimRef.current);
+    cancelAnimationFrame(mountPollRef.current);
   }, []);
 
-  // 等距紧凑基线(px)与当前(可能变形后)坐标。渲染/命中/波形全用同一份 positions,
-  // 保证所见即所得;无指针时 positions === base(等距原样)。
-  const base = useMemo(
-    () => layoutCompactPositions(turns.length, box?.height || 0),
-    [turns.length, box?.height],
-  );
-  const positions = useMemo(
-    () => (pointerY == null ? base : distortPositions(base, pointerY, FISHEYE)),
-    [base, pointerY],
-  );
+  // 浮卡渲染后读取真实高度用于精准上下边界夹紧。
+  useLayoutEffect(() => {
+    if (!hovered || !cardRef.current) {
+      setCardHeight(0);
+      return;
+    }
+    setCardHeight(cardRef.current.offsetHeight || 0);
+  }, [hovered]);
 
-  // 平滑滚动到回合。不用 scrollIntoView/scrollTo 的 behavior:'smooth' —— 实测某些
-  // webview(含本 app 的 WKWebView)对程序化平滑滚动不响应。用 rAF 手动缓动,处处可用。
+  // 平滑滚动到目标回合。保持 onNavigate?.() 严格早于 requestAnimationFrame(step) 启动。
   const scrollToTurn = (uuid) => {
     const el = containerRef.current;
     const node = el?.querySelector(`[data-turn-uuid="${uuid}"]`);
     if (!el || !node) return;
-    const target = Math.max(0, node.offsetTop - 8);
+    cancelAnimationFrame(scrollAnimRef.current);
     const start = el.scrollTop;
-    const dist = target - start;
+    const initialTarget = Math.max(0, node.offsetTop - 8);
     onNavigate?.();
-    if (Math.abs(dist) < 2) return;
+    if (Math.abs(initialTarget - start) < 2) return;
     const dur = 320;
     let t0 = null;
     const ease = (p) => 1 - Math.pow(1 - p, 3);
     const step = (ts) => {
       if (t0 == null) t0 = ts;
       const p = Math.min(1, (ts - t0) / dur);
-      el.scrollTop = start + dist * ease(p);
-      if (p < 1) requestAnimationFrame(step);
+      const liveTarget = Math.max(0, node.offsetTop - 8);
+      el.scrollTop = start + (liveTarget - start) * ease(p);
+      if (p < 1) {
+        scrollAnimRef.current = requestAnimationFrame(step);
+      } else {
+        scrollAnimRef.current = 0;
+      }
     };
-    requestAnimationFrame(step);
+    scrollAnimRef.current = requestAnimationFrame(step);
   };
 
-  // 跳远:渐进挂载下很旧的轮**不在 DOM 里**(被裁掉了),既有 querySelector 会静默落空。
-  // 先请宿主把挂载集合扩到目标行(onJumpToTurn 返回 true = 宿主接手),补齐要等下一帧才提交,
-  // 所以轮询几帧再走上面的 DOM 滚动;宿主不接手(裁剪未启用 / 目标不在定稿列表里)则原样走。
-  const jumpToTurn = (uuid) => {
-    if (!onJumpToTurn || !onJumpToTurn(uuid)) return scrollToTurn(uuid);
+  // 跳转到指定回合索引：立刻切换 focusIndex（触发分层窗口即时展开）并滚动至该回合。
+  const jumpToIndex = (idx) => {
+    const list = turnsRef.current;
+    if (!list.length) return;
+    const clamped = Math.max(0, Math.min(list.length - 1, idx));
+    const target = list[clamped];
+    if (!target) return;
+
+    focusUuidRef.current = target.uuid;
+    setFocusIndex(clamped);
+    programmaticLockUntilRef.current = performance.now() + PROGRAMMATIC_SCROLL_LOCK_MS;
+    cancelAnimationFrame(mountPollRef.current);
+
+    if (!onJumpToTurn || !onJumpToTurn(target.uuid)) {
+      scrollToTurn(target.uuid);
+      return;
+    }
     let tries = 0;
     const tryScroll = () => {
-      if (containerRef.current?.querySelector(`[data-turn-uuid="${uuid}"]`)) return scrollToTurn(uuid);
-      if (tries++ < 12) requestAnimationFrame(tryScroll);
+      if (containerRef.current?.querySelector(`[data-turn-uuid="${target.uuid}"]`)) {
+        mountPollRef.current = 0;
+        scrollToTurn(target.uuid);
+        return;
+      }
+      if (tries < 20) {
+        tries += 1;
+        mountPollRef.current = requestAnimationFrame(tryScroll);
+      } else {
+        mountPollRef.current = 0;
+      }
     };
-    requestAnimationFrame(tryScroll);
+    mountPollRef.current = requestAnimationFrame(tryScroll);
   };
 
-  // r151l 判官修正:进度条的 turns 只是**已加载**的回合;范围提示里可一键补加载更早消息,
-  // 加载后 turns 变长、进度条自动覆盖更早回合(先加载再点即可跳旧回合)。
   const loadOlder = async (e) => {
     e?.stopPropagation?.();
     if (olderLoading || !scope?.hasMore || typeof scope.onLoadOlder !== 'function') return;
     setOlderLoading(true);
-    try { await scope.onLoadOlder(); } catch { /* 失败保持原范围,按钮恢复可点 */ } finally { setOlderLoading(false); }
+    try { await scope.onLoadOlder(); } catch { /* 失败保持原范围，按钮恢复可点 */ } finally { setOlderLoading(false); }
   };
 
-  // 索引变化 → 武装 tooltip(首次入场延迟 SHOW_DELAY;tooltip 已可见则即时跟随)。
-  const armTip = (i) => {
-    clearTimeout(hideTimer.current);
-    clearTimeout(showTimer.current);
-    if (tipIdx != null) { setTipIdx(i); return; }
-    showTimer.current = setTimeout(() => setTipIdx(i), SHOW_DELAY);
+  const getAnchorY = (el) => {
+    const root = rootRef.current;
+    if (!el || !root) return (box?.height || 0) / 2;
+    let y = el.offsetHeight / 2;
+    let node = el;
+    while (node && node !== root) {
+      y += node.offsetTop;
+      node = node.offsetParent;
+    }
+    return y;
   };
-  const leaveBar = () => {
-    cancelAnimationFrame(pointerFrame.current);
-    pointerFrame.current = 0;
-    pendingPointerY.current = null;
-    committedPointerY.current = null;
-    setPointerY(null); // 回弹等距(positions 回落 base,transform 过渡自然收拢)
-    activeIdxRef.current = null;
-    setActiveIdx(null);
-    clearTimeout(showTimer.current);
-    clearTimeout(hideTimer.current);
-    hideTimer.current = setTimeout(() => setTipIdx(null), HIDE_DELAY);
+
+  const cancelHoverTimers = () => {
+    clearTimeout(showTimerRef.current);
+    clearTimeout(hideTimerRef.current);
   };
-  const moveBar = (e) => {
-    // r13-p2-14:两点标定换算(探针实测布局px↔client px 映射),见 pointerLocalY 注释。
-    pendingPointerY.current = pointerLocalY(e, box.height, readCalib());
-    if (pointerFrame.current) return;
-    pointerFrame.current = requestAnimationFrame(() => {
-      pointerFrame.current = 0;
-      const next = pendingPointerY.current;
-      if (next == null) return;
-      if (committedPointerY.current != null && Math.abs(next - committedPointerY.current) < 1) return;
-      committedPointerY.current = next;
-      setPointerY(next);
-      // 单容器解算:在【变形后坐标】上二分最近回合(与本帧渲染同一 distort 输入,
-      // 所见即所得),tooltip/点击/波形放大统一用该索引。
-      const distorted = distortPositions(base, next, FISHEYE);
-      const idx = nearestTurnIndex(buildTurnIndex(distorted), next);
-      if (idx >= 0 && idx !== activeIdxRef.current) {
-        activeIdxRef.current = idx;
-        setActiveIdx(idx);
-        armTip(idx);
-      }
-    });
+
+  const scheduleHover = (nextHover) => {
+    clearTimeout(hideTimerRef.current);
+    clearTimeout(showTimerRef.current);
+    const cur = hoveredRef.current;
+    const sameTarget = cur && cur.kind === nextHover.kind && (
+      nextHover.kind === 'dot' ? cur.index === nextHover.index : cur.key === nextHover.key
+    );
+    if (sameTarget) {
+      setHovered(nextHover);
+      return;
+    }
+    const delay = cur ? SWITCH_DELAY : SHOW_DELAY;
+    showTimerRef.current = setTimeout(() => {
+      setHovered(nextHover);
+    }, delay);
   };
-  // 容器级 click:按当前渲染帧的变形坐标解算(指针下那根=点中那根)。
-  const clickBar = (e) => {
-    // r13-p2-14:与 moveBar 同一标定口径,点击命中与悬停恒一致。
-    const y = pointerLocalY(e, box.height, readCalib());
-    const anchor = committedPointerY.current ?? y;
-    const idx = nearestTurnIndex(buildTurnIndex(distortPositions(base, anchor, FISHEYE)), y);
-    const t = turns[idx];
-    if (idx >= 0 && t) jumpToTurn(t.uuid);
+
+  const scheduleHide = () => {
+    clearTimeout(showTimerRef.current);
+    clearTimeout(hideTimerRef.current);
+    hideTimerRef.current = setTimeout(() => {
+      setHovered(null);
+    }, HIDE_DELAY);
   };
-  // 键盘步进(role=slider):上下键逐回合移动并滚动到该回合。
+
+  const safeFocus = Math.max(0, Math.min(Math.max(0, turns.length - 1), focusIndex));
+
+  // 容器极矮时适度收敛窗口半径与单侧条带上限，避免溢出。
+  const layoutConfig = useMemo(() => {
+    const h = box?.height || 600;
+    if (h < 260) return { nearRadius: 4, maxBandsPerSide: 3, dotSlot: 9, bandSlot: 16 };
+    if (h < 340) return { nearRadius: 5, maxBandsPerSide: 4, dotSlot: 10, bandSlot: 17 };
+    return { nearRadius: 7, maxBandsPerSide: 6, dotSlot: 11, bandSlot: 18 };
+  }, [box?.height]);
+
+  const layered = useMemo(
+    () => buildLayeredScrubberItems({
+      total: turns.length,
+      focusIndex: safeFocus,
+      nearRadius: layoutConfig.nearRadius,
+      maxBandsPerSide: layoutConfig.maxBandsPerSide,
+    }),
+    [turns.length, safeFocus, layoutConfig.nearRadius, layoutConfig.maxBandsPerSide],
+  );
+
+  // 键盘步进（role=slider）：ArrowUp / ArrowDown / Home / End。
   const keyBar = (e) => {
-    const dir = e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : 0;
-    if (!dir || turns.length === 0) return;
+    if (turns.length === 0) return;
+    let nextIdx = null;
+    if (e.key === 'ArrowDown') nextIdx = Math.min(turns.length - 1, safeFocus + 1);
+    else if (e.key === 'ArrowUp') nextIdx = Math.max(0, safeFocus - 1);
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = turns.length - 1;
+    if (nextIdx == null) return;
     e.preventDefault();
-    const cur = activeIdx ?? tipIdx;
-    const idx = cur == null
-      ? (dir > 0 ? 0 : turns.length - 1)
-      : Math.max(0, Math.min(turns.length - 1, cur + dir));
-    activeIdxRef.current = idx;
-    setActiveIdx(idx);
-    setTipIdx(idx);
-    const t = turns[idx];
-    if (t) jumpToTurn(t.uuid);
+    jumpToIndex(nextIdx);
   };
 
   if (!box || turns.length < 2) return null;
 
+  const estimatedCardH = hovered?.kind === 'band' ? 240 : 112;
+  const popoverTop = hovered
+    ? clampPopoverTop(hovered.anchorY, cardHeight || estimatedCardH, box.height, 8)
+    : 0;
+  const groupMaxH = Math.min(320, Math.max(168, box.height - 24));
+
   return (
     <div
       data-cgui="turn-scrubber"
+      data-testid="turn-scrubber"
       ref={rootRef}
-      onPointerMove={moveBar}
-      onMouseLeave={leaveBar}
-      onClick={clickBar}
+      onMouseLeave={scheduleHide}
       onKeyDown={keyBar}
       tabIndex={0}
       role="slider"
@@ -224,71 +372,243 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
       aria-label="回合导航"
       aria-valuemin={1}
       aria-valuemax={turns.length}
-      aria-valuenow={(activeIdx ?? 0) + 1}
-      aria-valuetext={`第 ${(activeIdx ?? 0) + 1} 回合`}
-      style={{ position: 'absolute', right: 4, top: box.top, height: box.height, width: 18, zIndex: 45 }}
-      className="max-md:hidden pointer-events-auto cursor-pointer focus:outline-none focus-visible:ring-1 focus-visible:ring-accent/50 rounded"
+      aria-valuenow={safeFocus + 1}
+      aria-valuetext={`第 ${safeFocus + 1} 回合`}
+      style={{ position: 'absolute', right: 4, top: box.top, height: box.height, width: 22, zIndex: 45 }}
+      className="max-md:hidden pointer-events-auto select-none flex flex-col items-center justify-center focus:outline-none focus-visible:ring-1 focus-visible:ring-accent/50 rounded"
     >
-      {/* r13-p2-14 标定探针:与刻度同一定位通道(translateY 布局px),零视觉、零事件 */}
-      <i ref={probe0Ref} aria-hidden="true" style={{ position: 'absolute', top: 0, right: 0, width: 1, height: 1, transform: 'translateY(0px)', pointerEvents: 'none', opacity: 0 }} />
-      <i ref={probeNRef} aria-hidden="true" style={{ position: 'absolute', top: 0, right: 0, width: 1, height: 1, transform: `translateY(${PROBE_SPAN}px)`, pointerEvents: 'none', opacity: 0 }} />
-      {/* r151l 判官修正:进度条只覆盖已加载窗口,范围必须可见;点这里补加载更早消息,
-          加载后 turns 变长,旧回合也能点了。capped(2000 条上限)时只标范围不给按钮。 */}
+      {/* r151l 范围提示：已加载窗口与磁盘总量不一致时显示，点此补加载更早消息。 */}
       {scope && scope.total > scope.loaded && (
         <button
           type="button"
           data-cgui="scrubber-scope"
           onClick={loadOlder}
           disabled={!scope.hasMore || olderLoading}
-          style={{ position: 'absolute', right: 24, top: 0, width: 'max-content', maxWidth: 220 }}
+          style={{ position: 'absolute', right: 26, top: 0, width: 'max-content', maxWidth: 220 }}
           className="glass-popover rounded px-1.5 py-0.5 text-[0.6875rem] leading-snug font-mono text-ink-faint whitespace-nowrap cursor-pointer hover:text-ink disabled:cursor-default"
           title={`右侧进度条只包含已加载的 ${scope.loaded}/${scope.total} 条消息（更早回合尚未加载）。${scope.hasMore ? '点此补加载一页更早消息；加载后进度条会覆盖更早的回合。' : '已达到加载上限。'}`}
         >
           进度范围 {scope.loaded}/{scope.total}{olderLoading ? ' · 加载中…' : (scope.hasMore ? ' · 加载更早' : ' · 已到上限')}
         </button>
       )}
-      {positions.map((n, i) => {
-        const t = turns[i];
-        // positions 与 turns 同帧派生(turns.length),但守卫保留:极端时序下 turns[i]
-        // 为 undefined 则跳过,避免 .uuid 抛错整页白屏。
-        if (n == null || !t) return null;
-        return (
+
+      {/* 顶部远端折叠柔和微箭头 */}
+      {layered.hasTopFold && (
         <div
-          key={t.uuid || i}
-          style={{
-            position: 'absolute', top: 0, right: 0,
-            // 鱼眼间距变化走 transform 过渡(≤80ms,跟手不粘滞);离开回弹同一通道。
-            transform: `translateY(${n}px) translateY(-50%)`,
-            transition: 'transform 70ms ease-out',
+          aria-hidden="true"
+          data-scrubber-arrow="up"
+          onClick={(e) => {
+            e.stopPropagation();
+            cancelHoverTimers();
+            setHovered(null);
+            jumpToIndex(0);
           }}
-          className="w-[18px] flex items-center justify-end pointer-events-none"
+          className="w-[20px] h-[14px] flex items-center justify-center text-ink-faint/55 hover:text-ink transition-colors cursor-pointer"
         >
-          <span
-            data-turn-wave
-            style={{
-              // 波形距离用【变形后坐标】(鱼眼拉开后放大更明显)。
-              width: pointerY == null ? 6 : turnWaveWidth(Math.abs(pointerY - n)),
-              height: 2,
-            }}
-            className={`block transition-[width,background-color,opacity] duration-75 ease-out ${
-              activeIdx === i ? 'bg-accent opacity-100' : 'bg-ink-faint/55 opacity-80'
-            }`}
-          />
+          <svg width="9" height="6" viewBox="0 0 9 6" fill="none">
+            <path d="M1.25 4.5L4.5 1.25L7.75 4.5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
         </div>
+      )}
+
+      {/* 分层刻度节点列表：远端短线条带 + 近焦点圆点 */}
+      {layered.items.map((item) => {
+        if (item.kind === 'band') {
+          const isHov = hovered?.kind === 'band' && hovered.key === item.key;
+          return (
+            <div
+              key={item.key}
+              data-scrubber-kind="band"
+              data-band-start={item.startIndex}
+              data-band-end={item.endIndex}
+              data-band-count={item.count}
+              onMouseEnter={(e) => scheduleHover({
+                kind: 'band',
+                key: item.key,
+                startIndex: item.startIndex,
+                endIndex: item.endIndex,
+                anchorY: getAnchorY(e.currentTarget),
+              })}
+              onClick={(e) => {
+                e.stopPropagation();
+                cancelHoverTimers();
+                setHovered(null);
+                jumpToIndex(resolveBandTargetIndex(item, turns.length));
+              }}
+              style={{ height: layoutConfig.bandSlot }}
+              className="w-[20px] flex items-center justify-center cursor-pointer group"
+            >
+              <span
+                style={{
+                  width: 4,
+                  height: 14,
+                  borderRadius: 999,
+                  opacity: bandEdgeOpacity(item, isHov),
+                  transform: isHov ? 'scaleY(1.08)' : 'scaleY(1)',
+                }}
+                className={`block transition-[background-color,opacity,transform] duration-150 ease-out ${
+                  isHov ? 'bg-ink/85' : 'bg-ink-faint/60 group-hover:bg-ink/75'
+                }`}
+              />
+            </div>
+          );
+        }
+
+        const isHov = hovered?.kind === 'dot' && hovered.index === item.index;
+        const size = item.isActive ? 6 : (isHov ? 6.5 : 5);
+        return (
+          <div
+            key={item.key}
+            data-scrubber-kind="dot"
+            data-turn-index={item.index}
+            data-scrubber-active={item.isActive ? '1' : undefined}
+            onMouseEnter={(e) => scheduleHover({
+              kind: 'dot',
+              index: item.index,
+              anchorY: getAnchorY(e.currentTarget),
+            })}
+            onClick={(e) => {
+              e.stopPropagation();
+              cancelHoverTimers();
+              jumpToIndex(item.index);
+            }}
+            style={{ height: layoutConfig.dotSlot }}
+            className="w-[20px] flex items-center justify-center cursor-pointer group"
+          >
+            <span
+              style={{
+                width: size,
+                height: size,
+                borderRadius: 999,
+              }}
+              className={`block transition-[width,height,background-color,opacity,box-shadow] duration-150 ease-out ${
+                item.isActive
+                  ? 'bg-ink opacity-100 ring-2 ring-ink/15'
+                  : (isHov
+                    ? 'bg-ink/80 opacity-100'
+                    : 'bg-ink-faint/45 opacity-85 group-hover:bg-ink/70')
+              }`}
+            />
+          </div>
         );
       })}
-      {tipIdx != null && positions[tipIdx] != null && turns[tipIdx] && (
+
+      {/* 底部远端折叠柔和微箭头 */}
+      {layered.hasBottomFold && (
         <div
-          style={{ position: 'absolute', top: positions[tipIdx], right: '100%', marginRight: 8, transform: 'translateY(-50%)', maxWidth: 260, width: 'max-content' }}
-          className="glass-popover rounded-lg px-3 py-2 shadow-popover pointer-events-none animate-fade-in"
+          aria-hidden="true"
+          data-scrubber-arrow="down"
+          onClick={(e) => {
+            e.stopPropagation();
+            cancelHoverTimers();
+            setHovered(null);
+            jumpToIndex(turns.length - 1);
+          }}
+          className="w-[20px] h-[14px] flex items-center justify-center text-ink-faint/55 hover:text-ink transition-colors cursor-pointer"
         >
-          <div className="text-[0.75rem] text-ink-faint font-mono mb-0.5 flex items-center gap-1.5">
-            <span>回合 {tipIdx + 1}</span>
-            {scope && scope.total > scope.loaded && <span className="text-ink-ghost">· 进度范围 {scope.loaded}/{scope.total} 条</span>}
-          </div>
-          <div className="text-[0.8125rem] text-ink leading-snug font-body" style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
-            {(turns[tipIdx].text || '(空消息)').slice(0, 200)}
-          </div>
+          <svg width="9" height="6" viewBox="0 0 9 6" fill="none">
+            <path d="M1.25 1.5L4.5 4.75L7.75 1.5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </div>
+      )}
+
+      {/* 双形态智能悬停浮卡：外包透明右侧桥接层，确保鼠标从刻度条平稳移入浮卡内部而不消失 */}
+      {hovered && (
+        <div
+          onMouseEnter={cancelHoverTimers}
+          onMouseLeave={scheduleHide}
+          style={{ position: 'absolute', top: popoverTop, right: '100%', paddingRight: 10, zIndex: 50 }}
+          className="pointer-events-auto"
+        >
+          {hovered.kind === 'dot' && turns[hovered.index] && (() => {
+            const turn = turns[hovered.index];
+            const timeStr = formatTurnTime(turn.ts);
+            const question = (turn.text || '(空消息)').replace(/\s+/g, ' ').trim();
+            const reply = (turn.reply || '').trim();
+            return (
+              <div
+                ref={cardRef}
+                data-testid="scrubber-preview-card"
+                className="glass-popover cgui-pop-surface rounded-xl px-3.5 py-2.5 w-[272px] max-w-[min(280px,calc(100vw-4rem))] text-left"
+              >
+                <div
+                  className="text-[0.8125rem] font-medium text-ink leading-snug font-body break-words"
+                  style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}
+                >
+                  {question.slice(0, 200)}
+                </div>
+                {reply && (
+                  <div
+                    className="mt-1.5 text-[0.75rem] text-ink-muted leading-relaxed font-body break-words"
+                    style={{ display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}
+                  >
+                    {reply}
+                  </div>
+                )}
+                <div className="mt-2 pt-1.5 border-t border-canvas-deep/50 flex items-center justify-between gap-2 text-[0.6875rem] text-ink-faint font-mono tabular-nums">
+                  <span className="truncate">
+                    {timeStr || (scope && scope.total > scope.loaded ? `已加载 ${scope.loaded}/${scope.total}` : '')}
+                  </span>
+                  <span className="shrink-0">{hovered.index + 1}/{turns.length}</span>
+                </div>
+              </div>
+            );
+          })()}
+
+          {hovered.kind === 'band' && (() => {
+            const start = Math.max(0, Math.min(turns.length - 1, hovered.startIndex));
+            const end = Math.max(start, Math.min(turns.length - 1, hovered.endIndex));
+            const headTurn = turns[start];
+            const headTitle = ((headTurn?.text || '').replace(/\s+/g, ' ').trim()) || `第 ${start + 1}–${end + 1} 回合`;
+            const metaText = formatBandMeta(turns, start, end);
+            const slice = turns.slice(start, end + 1);
+            return (
+              <div
+                ref={cardRef}
+                data-testid="scrubber-group-card"
+                style={{ maxHeight: groupMaxH }}
+                className="glass-popover cgui-pop-surface rounded-xl w-[304px] max-w-[min(320px,calc(100vw-4rem))] overflow-hidden flex flex-col text-left"
+              >
+                <div className="px-3.5 pt-2.5 pb-2 border-b border-canvas-deep/50 shrink-0">
+                  <div className="text-[0.8125rem] font-medium text-ink leading-snug font-body truncate">
+                    {headTitle}
+                  </div>
+                  <div className="mt-0.5 text-[0.6875rem] text-ink-faint font-mono tabular-nums truncate">
+                    {metaText}
+                  </div>
+                </div>
+                <div className="py-1 overflow-y-auto flex-1 min-h-0">
+                  {slice.map((t, offset) => {
+                    const turnIdx = start + offset;
+                    const tStr = formatTurnTime(t.ts) || `#${turnIdx + 1}`;
+                    const label = ((t.text || '(空消息)').replace(/\s+/g, ' ').trim());
+                    return (
+                      <button
+                        key={t.uuid || turnIdx}
+                        type="button"
+                        data-testid="scrubber-group-turn"
+                        data-turn-index={turnIdx}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          cancelHoverTimers();
+                          setHovered(null);
+                          jumpToIndex(turnIdx);
+                        }}
+                        className="w-full px-3.5 py-1.5 flex items-center gap-2.5 text-left hover:bg-canvas-warm/80 transition-colors cursor-pointer"
+                      >
+                        <span className="text-[0.6875rem] font-mono tabular-nums text-ink-faint shrink-0 w-[38px]">
+                          {tStr}
+                        </span>
+                        <span className="text-[0.75rem] text-ink font-body truncate flex-1 min-w-0">
+                          {label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
     </div>

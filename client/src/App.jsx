@@ -131,6 +131,7 @@ import { HISTORY_COST_ESTIMATE_NOTE, hasFullHistoryStats, historyStatsScopeLabel
 import { ReleaseNotesModal } from './components/ReleaseNotesModal.jsx';
 import { shouldShow as shouldShowReleaseNotes, hasReleaseNotes, loadVersionNotes, fetchLastSeen, markSeen } from './utils/releaseNotes.js';
 import TurnScrubber from './components/TurnScrubber.jsx';
+import { extractTurnReplySummary } from './utils/turnWave.js';
 import ChatWidthResizeHandles from './components/ChatWidthResizeHandles.jsx';
 import { STORAGE_KEY_CHAT_CONTENT_WIDTH, readChatContentWidth, applyChatContentWidth } from './utils/chatWidth.js';
 import { FONT_SCALES, applyFontScaleToDocument } from './utils/fontScale.js';
@@ -12888,14 +12889,34 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 不带键的照旧(窗格级瞬时提示)。原来一律显示,回到 A 不关、再切到 C,A 的提示就挂在了 C 上。
   const shownNotice = providerSwitchNotice && (!providerSwitchNotice.ownerKey || providerSwitchNotice.ownerKey === sessionQueueKey)
     ? providerSwitchNotice : null;
-  // 右侧回合进度条数据:每个用户回合一个点(摘要取去附件后的显示文本)。
+  // 右侧回合进度条数据:每个用户回合一个点(摘要取去附件后的显示文本 + 紧随其后的首条助手回复摘要)。
   // 注意:必须是普通计算,不能用 useMemo —— 这里在 SessionDetail 的早返回
   // (if loading && tabIndex===0 return)之后,加 hook 会导致切换会话(loading 切换)时
-  // "Rendered fewer hooks than expected" 崩溃白屏。TurnScrubber 的 measure 已用 turnsRef
-  // 稳定,不依赖 userTurns 引用,所以这里每帧新建数组无性能问题。
-  const userTurns = allMessages
-    .filter((m) => m.type === 'user' && m.uuid)
-    .map((m) => ({ uuid: m.uuid, text: m.displayText || m.text || '', ts: m.timestamp }));
+  // "Rendered fewer hooks than expected" 崩溃白屏。TurnScrubber 内部按 uuid/len 稳定追踪,
+  // 不依赖 userTurns 引用,所以这里每帧新建数组无性能问题。
+  const userTurns = [];
+  for (let i = 0; i < allMessages.length; i += 1) {
+    const m = allMessages[i];
+    if (m.type !== 'user' || !m.uuid) continue;
+    let reply = '';
+    for (let j = i + 1; j < allMessages.length; j += 1) {
+      const next = allMessages[j];
+      if (next.type === 'user' && next.uuid) break;
+      if (next.type === 'turn' || next.type === 'assistant') {
+        const summary = extractTurnReplySummary(next, 180);
+        if (summary) {
+          reply = summary;
+          break;
+        }
+      }
+    }
+    userTurns.push({
+      uuid: m.uuid,
+      text: m.displayText || m.text || '',
+      ts: m.timestamp,
+      reply,
+    });
+  }
   // 渐进挂载:进度条跳远。被裁掉的行**没有 DOM 节点**,既有 scrollToTurn 的
   // querySelector+offsetTop 会静默落空(点了没反应)—— 所以先补齐到目标行再滚。
   // 下标必须在 userTurns 上算(与进度条同源);目标在定稿列表里找不到(本地/流式气泡)
