@@ -773,3 +773,18 @@ export function readPendingFileSelect(now = Date.now()) {
   }
   return pending;
 }
+
+/**
+ * 归一化路径比较键（对齐 FileExplorerPanel.normalizeFsPathCompare）：
+ * - 仅对 Windows 风格路径（盘符 / UNC / 含反斜杠）转小写；
+ * - POSIX 路径保留原有大小写，避免在区分大小写文件系统误判同文件。
+ */
+export function normalizePathKeyForCompare(p) {
+  if (typeof p !== 'string' || !p.trim()) return '';
+  const trimmed = p.trim();
+  const unified = trimmed.replace(/\\/g, '/').replace(/\/+$/, '');
+  const isWin = /^[A-Za-z]:/.test(unified) || /^[/\\]{2}[^/\\]/.test(trimmed) || trimmed.includes('\\');
+  const key = isWin ? unified.toLowerCase() : unified;
+  if (/^[a-z]:$/.test(key)) return `${key}/`;
+  return key || '/';
+}

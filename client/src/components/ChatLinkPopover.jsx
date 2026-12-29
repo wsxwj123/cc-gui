@@ -14,6 +14,7 @@ import {
   dispatchOpenInBrowser,
   fileLinkIconSpec,
   getChatWebLinkMode,
+  normalizePathKeyForCompare,
   parentDirOfPath,
   resolveWorkspaceFileLink,
 } from '../utils/chatLinks.js';
@@ -50,11 +51,6 @@ export function showChatLinkNotice(message, tone = 'warn') {
   if (typeof noticeSubscriber === 'function') {
     noticeSubscriber({ id: createLinkEventNonce(), message: String(message || ''), tone });
   }
-}
-
-function normalizePathKeyForCompare(p) {
-  if (typeof p !== 'string' || !p.trim()) return '';
-  return p.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }
 
 // 区分「危险协议/协议相对（严格不可点击惰性文本）」与「被安全拦截的本地路径/畸形 file://（点击弹拒绝提示、不打开面板不发请求）」

@@ -834,19 +834,25 @@ export function PreviewIframe({
   const hoverGeometry = useMemo(() => {
     if (!canAnnotate || !annotateEnabled || !hoverInfo || !hoverInfo.rect) return null;
     const r = hoverInfo.rect;
-    const right = r.left + r.width;
-    const bottom = r.top + r.height;
-    const pillTop = r.top - 24 >= 4 ? r.top - 24 : Math.min(overlayH - 24, bottom + 4);
-    const pillLeft = Math.max(4, Math.min(r.left, overlayW - 180));
+    const visLeft = Math.max(0, r.left);
+    const visTop = Math.max(0, r.top);
+    const visRight = Math.min(overlayW, r.left + r.width);
+    const visBottom = Math.min(overlayH, r.top + r.height);
+    const visW = visRight - visLeft;
+    const visH = visBottom - visTop;
+    if (visW <= 0 || visH <= 0) return null;
+    const rawPillTop = visTop - 24 >= 4 ? visTop - 24 : visBottom + 4;
+    const pillTop = Math.max(4, Math.min(rawPillTop, Math.max(4, overlayH - 24)));
+    const pillLeft = Math.max(4, Math.min(visLeft, Math.max(4, overlayW - 180)));
     const btnSize = 24;
-    let plusLeft = right - btnSize + 4;
+    let plusLeft = visRight - btnSize + 4;
     if (plusLeft + btnSize > overlayW - 4) plusLeft = overlayW - btnSize - 4;
     if (plusLeft < 4) plusLeft = 4;
-    let plusTop = r.top - 10;
-    if (plusTop < 4) plusTop = Math.max(4, r.top + 2);
+    let plusTop = visTop - 10;
+    if (plusTop < 4) plusTop = Math.max(4, visTop + 2);
     if (plusTop + btnSize > overlayH - 4) plusTop = Math.max(4, overlayH - btnSize - 4);
     return {
-      box: { top: r.top, left: r.left, width: r.width, height: r.height },
+      box: { top: visTop, left: visLeft, width: visW, height: visH },
       pill: { top: pillTop, left: pillLeft },
       plus: { top: plusTop, left: plusLeft },
     };

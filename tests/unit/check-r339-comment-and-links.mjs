@@ -580,8 +580,21 @@ await check('buildLocalHtmlPickerScript 在原型 setter/once/Boolean/正则/Nod
   fakeWin.document = fakeDoc;
   fakeWin.window = fakeWin;
   fakeWin.getComputedStyle = () => ({});
-  fakeWin.requestAnimationFrame = (fn) => { fn(); return 1; };
-  fakeWin.cancelAnimationFrame = () => {};
+  let rafModeImmediate = true;
+  const queuedRafs = new Map();
+  let nextRafId = 1;
+  fakeWin.requestAnimationFrame = (fn) => {
+    if (rafModeImmediate) { fn(); return nextRafId++; }
+    const id = nextRafId++;
+    queuedRafs.set(id, fn);
+    return id;
+  };
+  fakeWin.cancelAnimationFrame = (id) => { queuedRafs.delete(id); };
+  const flushRafs = () => {
+    const entries = [...queuedRafs.entries()];
+    queuedRafs.clear();
+    for (const [, fn] of entries) fn();
+  };
   fakeWin.CSS = { escape: (s) => s };
 
   const ctx = vm.createContext(fakeWin);
@@ -679,13 +692,48 @@ await check('buildLocalHtmlPickerScript 在原型 setter/once/Boolean/正则/Nod
   assert.ok(!selMsgs5[4].payload.outerHTML.includes('REACTIVATED_SECRET_999'));
   assert.ok(selMsgs5[4].payload.text.includes('READONLY_SAFE_COPY'), '整表单采集须保留显式只读子块文案');
 
-  // 9) 验证 Object.prototype.once=true 未销毁 pointermove 监听（连续两次 pointermove 仍能持续触发）
+  // 8c) 三层 true -> false -> true 直点内层重激活元素本身：不受中间 false 阻断，直接整块脱敏
+  fakeWin.dispatch('click', new FakeMouseEvent('click', reactivatedCe, true));
+  const selMsgs6 = hostReceived.filter((m) => m.type === 'html-picker:selected');
+  assert.equal(selMsgs6.length, 6);
+  assert.equal(selMsgs6[5].payload.text, '[已隐藏敏感输入]', '三层 true->false->true 直点内层重激活节点须整块脱敏');
+  assert.ok(!selMsgs6[5].payload.outerHTML.includes('REACTIVATED_SECRET_999'));
+
+  // 9) 不可信合成 PointerEvent（pointermove/pointerleave）必须被拒绝；高频 scroll 经 rAF 合帧且断连元素清理幽灵框
+  const beforeUntrustedHover = hostReceived.filter((m) => m.type === 'html-picker:hover').length;
+  fakeWin.dispatch('pointermove', new FakeMouseEvent('pointermove', readonlyBox, false));
+  fakeDoc.dispatch('pointerleave', new FakeMouseEvent('pointerleave', fakeDoc, false));
+  assert.equal(
+    hostReceived.filter((m) => m.type === 'html-picker:hover').length,
+    beforeUntrustedHover,
+    '不可信合成 pointermove/pointerleave 不得触发悬停上报或清屏',
+  );
+
+  // 可信 pointermove + 验证 Object.prototype.once=true 未销毁监听 + scroll rAF 合帧节流
   fakeWin.dispatch('pointermove', new FakeMouseEvent('pointermove', readonlyBox, true));
   fakeWin.dispatch('pointermove', new FakeMouseEvent('pointermove', readonlyBox, true));
+  rafModeImmediate = false;
+  const beforeScrollHover = hostReceived.filter((m) => m.type === 'html-picker:hover').length;
+  for (let s = 0; s < 10; s += 1) {
+    fakeWin.dispatch('scroll', new FakeEvent('scroll', true, fakeWin));
+  }
+  assert.equal(hostReceived.filter((m) => m.type === 'html-picker:hover').length, beforeScrollHover, 'scroll 期间须延迟至 rAF 合帧，不得同步泛洪');
+  flushRafs();
+  assert.equal(hostReceived.filter((m) => m.type === 'html-picker:hover').length, beforeScrollHover + 1, '10 次高频 scroll 合并为单次 rAF hover 上报');
+
+  // hoveredEl 断连后 scroll 须自动发出 hover(null) 清理幽灵框
+  readonlyBox._connected = false;
+  fakeWin.dispatch('scroll', new FakeEvent('scroll', true, fakeWin));
+  flushRafs();
+  const hoverAfterDetach = hostReceived.filter((m) => m.type === 'html-picker:hover');
+  assert.equal(hoverAfterDetach[hoverAfterDetach.length - 1].payload, null, '断连悬停元素滚动后须发 hover(null) 防幽灵框');
+  readonlyBox._connected = true;
+  rafModeImmediate = true;
+
   assert.equal(vm.runInContext('window.__stolenProps.length', ctx), 0, '全链路绝不得触发 Object.prototype setter 窃取 nonce 或消息字段');
 });
 
-await check('sanitizePickerSelection / sanitizePickerHover / sanitizePickerBadgesRects 清洗（含单引号与无引号 data: URI）', () => {
+await check('sanitizePickerSelection / sanitizePickerHover / sanitizePickerBadgesRects 清洗（含单引号/无引号 data: URI 与 1e7 坐标硬钳位）', () => {
   const huge = { selector: '#a', text: 'x'.repeat(20 * 1024), outerHTML: '' };
   assert.equal(bridge.sanitizePickerSelection(huge), null);
   const longA = 'A'.repeat(200);
@@ -730,6 +778,31 @@ await check('sanitizePickerSelection / sanitizePickerHover / sanitizePickerBadge
   assert.equal(badges.length, 1);
   assert.equal(badges[0].index, 1);
   assert.equal(badges[0].selector, '#a');
+
+  // 1e7 / -1e7 超大坐标硬钳位至 [-100000, 100000] / [0, 100000]
+  const clampedHv = bridge.sanitizePickerHover({
+    label: 'div#huge',
+    tagName: 'div',
+    selector: '#huge',
+    width: 1e7,
+    height: 2e7,
+    rect: { top: -1e7, left: 1e7, width: 1e7, height: 2e7 },
+  });
+  assert.deepEqual(clampedHv.rect, { top: -100000, left: 100000, width: 100000, height: 100000 });
+  assert.equal(clampedHv.width, 100000);
+  assert.equal(clampedHv.height, 100000);
+
+  // POSIX 大小写区分路径与 Windows 大小写不敏感路径比较键
+  assert.notEqual(
+    chatLinks.normalizePathKeyForCompare('/ws/Readme.md'),
+    chatLinks.normalizePathKeyForCompare('/ws/README.md'),
+    'POSIX 路径比较键须区分大小写',
+  );
+  assert.equal(
+    chatLinks.normalizePathKeyForCompare('C:\\Repo\\Readme.md'),
+    chatLinks.normalizePathKeyForCompare('c:/repo/README.md'),
+    'Windows 路径比较键须大小写不敏感且统一分隔符',
+  );
 });
 
 console.log('\n3. inlineComments.js HTML 元素评论扩展与 dockOwnsCommentBar 作用域判定');

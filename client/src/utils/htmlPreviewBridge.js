@@ -1,6 +1,6 @@
 // r339: 本地 .html / .htm 沙箱预览元素标注注入与双向安全桥接（零 React 依赖，裸 node 可直接单测）。
 // 绝不放宽 sandbox（严禁 allow-same-origin）：子帧倒置新建 MessageChannel，顶层反柯里化缓存全部
-// WebIDL 原语，Closed Shadow DOM 挂 document.documentElement，两阶段 1200ms ping/pong 探活与不可逆熔断。
+// WebIDL 原语，宿主物理隔离 React 覆盖层呈现标注浮层，两阶段 1200ms ping/pong 探活与不可逆熔断。
 
 export const LOCAL_HTML_PICKER_CHANNEL = 'cgui-local-html-picker-v1';
 export const SENSITIVE_PLACEHOLDER = '[已隐藏敏感输入]';
@@ -231,6 +231,8 @@ function cleanMultiline(str, maxLen) {
   return redacted.length > maxLen ? `${redacted.slice(0, maxLen)}…` : redacted;
 }
 
+const MAX_RECT_COORD = 100000;
+
 function sanitizeRect(rawRect) {
   if (!rawRect || typeof rawRect !== 'object' || Array.isArray(rawRect)) return null;
   const top = Number(rawRect.top);
@@ -244,10 +246,10 @@ function sanitizeRect(rawRect) {
     return null;
   }
   return {
-    top,
-    left,
-    width: Math.max(0, width),
-    height: Math.max(0, height),
+    top: Math.max(-MAX_RECT_COORD, Math.min(MAX_RECT_COORD, top)),
+    left: Math.max(-MAX_RECT_COORD, Math.min(MAX_RECT_COORD, left)),
+    width: Math.max(0, Math.min(MAX_RECT_COORD, width)),
+    height: Math.max(0, Math.min(MAX_RECT_COORD, height)),
   };
 }
 
@@ -294,11 +296,11 @@ export function sanitizePickerHover(payload) {
   const selector = cleanSingleLine(payload.selector || '', MAX_SELECTOR_LEN);
   const rect = sanitizeRect(payload.rect);
   const width = Number.isFinite(payload.width) && payload.width >= 0
-    ? Math.round(payload.width)
-    : (rect ? Math.round(rect.width) : null);
+    ? Math.min(MAX_RECT_COORD, Math.round(payload.width))
+    : (rect ? Math.min(MAX_RECT_COORD, Math.round(rect.width)) : null);
   const height = Number.isFinite(payload.height) && payload.height >= 0
-    ? Math.round(payload.height)
-    : (rect ? Math.round(rect.height) : null);
+    ? Math.min(MAX_RECT_COORD, Math.round(payload.height))
+    : (rect ? Math.min(MAX_RECT_COORD, Math.round(rect.height)) : null);
   if ((!label && !tagName) || width === null || height === null) return null;
   return { label: label || tagName, tagName, selector, width, height, rect };
 }
@@ -660,10 +662,18 @@ try{
     return callStrToLower(callStrTrim(ce))==='false';
   }
 
-  function collectNodeTextLimited(rootEl,maxNodes,maxChars){
-    var parts=[];
+  function collectEditableTextSegments(rootEl,maxNodes,maxChars){
+    var segs=[];
+    var curParts=[];
     var chars=0;
     var visited=0;
+    function flushSeg(){
+      if(curParts.length>0){
+        var joined=callStrTrim(callArrJoin(curParts,''));
+        if(joined) callArrPush(segs,joined);
+        curParts=[];
+      }
+    }
     function walk(node,editable){
       if(!node||visited>=maxNodes||chars>=maxChars) return;
       visited+=1;
@@ -674,7 +684,7 @@ try{
         if(typeof nv==='string'&&nv){
           var left=maxChars-chars;
           var piece=nv.length>left?callStrSlice(nv,0,left):nv;
-          callArrPush(parts,piece);
+          callArrPush(curParts,piece);
           chars+=piece.length;
         }
         return;
@@ -684,8 +694,10 @@ try{
         if(origRegExpExec(RE_SKIP_TAG,t)!==null) return;
         var nextEditable=editable;
         if(isExplicitNonEditable(node)){
+          if(editable) flushSeg();
           nextEditable=false;
         }else if(isActiveContentEditable(node)){
+          if(!editable) flushSeg();
           nextEditable=true;
         }
         var child=getFirstChild?getFirstChild(node):null;
@@ -693,6 +705,7 @@ try{
           walk(child,nextEditable);
           child=getNextSibling?getNextSibling(child):null;
         }
+        if(nextEditable!==editable) flushSeg();
       }
     }
     var c=getFirstChild?getFirstChild(rootEl):null;
@@ -700,7 +713,8 @@ try{
       walk(c,true);
       c=getNextSibling?getNextSibling(c):null;
     }
-    return callArrJoin(parts,'');
+    flushSeg();
+    return segs;
   }
 
   function scrubValues(raw,secrets){
@@ -797,7 +811,11 @@ try{
       }else if(tag==='textarea'){
         try{addVal(getTextareaValue?getTextareaValue(item):'');}catch(_e){}
       }else{
-        addVal(collectNodeTextLimited(item,200,1024));
+        var ceSegs=collectEditableTextSegments(item,200,1024);
+        for(var sIdx=0;sIdx<ceSegs.length;sIdx+=1){
+          addVal(ceSegs[sIdx]);
+        }
+        if(ceSegs.length>1) addVal(callArrJoin(ceSegs,' '));
       }
     }
     return out;
@@ -896,8 +914,9 @@ try{
     var label=buildElementLabel(el);
     var rect=readRect(el);
 
-    // 1. 目标自身检查 + 深层多层 [contenteditable] 祖先回溯（上限 4096；遇 false 仅置 ceStopped=true，绝不提前 break）
+    // 1. 目标自身检查 + 深层多层 [contenteditable] 祖先回溯（上限 4096；纯只读块遇 false 置 ceStopped=true，但已激活内层可编辑区不受中间 false 阻断）
     var ceStopped=false;
+    var sawActiveCe=isActiveContentEditable(el);
     var selfCe=safeAttr(el,'contenteditable');
     if(selfCe!==null&&callStrToLower(callStrTrim(selfCe))==='false'){
       ceStopped=true;
@@ -918,8 +937,9 @@ try{
         if(ancCe!==null){
           var ancCeLow=callStrToLower(callStrTrim(ancCe));
           if(ancCeLow==='false'){
-            ceStopped=true;
+            if(!sawActiveCe) ceStopped=true;
           }else if(ancCeLow===''||ancCeLow==='true'||ancCeLow==='plaintext-only'){
+            sawActiveCe=true;
             if(isSensitiveFormEl(anc)){
               return makeSelectionObj(tagName,selector,label,PLACEHOLDER,'<'+tagName+'>'+PLACEHOLDER+'</'+tagName+'>',rect);
             }
@@ -1067,6 +1087,7 @@ try{
   var activeSelector='';
   var badgeSelectors=[];
   var hoverRafId=0;
+  var hoverScrollRafId=0;
   var pendingHoverPoint=null;
   var anchorRafId=0;
   var badgeRafId=0;
@@ -1153,6 +1174,7 @@ try{
   }
 
   function onPointerMove(ev){
+    if(!isEventTrusted(ev)) return;
     if(!annotateEnabled) return;
     var x=getMouseClientX?getMouseClientX(ev):0;
     var y=getMouseClientY?getMouseClientY(ev):0;
@@ -1182,6 +1204,7 @@ try{
   }
 
   function onPointerLeave(ev){
+    if(!isEventTrusted(ev)) return;
     if(!annotateEnabled) return;
     var t=getEventTarget?getEventTarget(ev):null;
     var docEl=getDocElement?getDocElement(doc):null;
@@ -1234,10 +1257,18 @@ try{
 
   function onScrollOrResize(){
     if(badgeSelectors&&badgeSelectors.length>0) scheduleBadgesReport();
-    if(annotateEnabled&&hoveredEl){
-      var connected=true;
-      try{if(getIsConnected) connected=!!getIsConnected(hoveredEl);}catch(_e){}
-      if(connected) reportHoverFor(hoveredEl);
+    if(annotateEnabled&&hoveredEl&&!hoverScrollRafId){
+      hoverScrollRafId=callRaf(function(){
+        hoverScrollRafId=0;
+        if(!annotateEnabled||!hoveredEl) return;
+        var connected=true;
+        try{if(getIsConnected) connected=!!getIsConnected(hoveredEl);}catch(_e){}
+        if(connected){
+          reportHoverFor(hoveredEl);
+        }else{
+          clearHoverReport('blank');
+        }
+      });
     }
     if(!activeSelector) return;
     if(anchorRafId) return;
@@ -1271,6 +1302,7 @@ try{
       callRemoveEventListener(window,'resize',onScrollOrResize,false);
       if(anchorRafId){callCancelRaf(anchorRafId);anchorRafId=0;}
       if(badgeRafId){callCancelRaf(badgeRafId);badgeRafId=0;}
+      if(hoverScrollRafId){callCancelRaf(hoverScrollRafId);hoverScrollRafId=0;}
     }
   }
 
@@ -1300,6 +1332,7 @@ try{
         callRemoveEventListener(window,'keydown',onKeyDownCapture,true);
       }
       if(hoverRafId){callCancelRaf(hoverRafId);hoverRafId=0;}
+      if(hoverScrollRafId){callCancelRaf(hoverScrollRafId);hoverScrollRafId=0;}
       pendingHoverPoint=null;
       clearHoverReport('mode-off');
       syncScrollListeners();
