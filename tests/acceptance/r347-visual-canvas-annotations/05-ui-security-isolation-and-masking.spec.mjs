@@ -397,12 +397,6 @@ test('T20 [B20·敏感探测超时/超限/尺寸非法 Fail-Closed] >30k 节点�
     }
 
     // 2) UI 端到端验证：在 >30,000 节点页选元素与尝试发送 → 严禁上传任何局部图/合成图，自动降级纯文本脱敏定位并给出隐私跳过提示
-    await prepareApp(page, inst.baseURL, {
-      seedStorage: { 'cgui-panel-widths': JSON.stringify({ browser: 580 }) },
-    });
-    await openSeededSession(page, title, { workspaceName: inst.workspaceName });
-    const netRec = attachNetworkRecorder(page);
-
     // 在打开内置浏览器建连之前预注册 /ws/managed-browser 路由，默认 passthrough 原样透传全部消息，供第 3 部分按模式切入异常回包注入
     let wsInjectMode = 'passthrough';
     const wsInjectHits = { 'invalid-size': 0, timeout: 0 };
@@ -445,6 +439,12 @@ test('T20 [B20·敏感探测超时/超限/尺寸非法 Fail-Closed] >30k 节点�
         });
       });
     }
+
+    await prepareApp(page, inst.baseURL, {
+      seedStorage: { 'cgui-panel-widths': JSON.stringify({ browser: 580 }) },
+    });
+    await openSeededSession(page, title, { workspaceName: inst.workspaceName });
+    const netRec = attachNetworkRecorder(page);
 
     const panel = await openUnifiedBrowserPanel(page);
     await panel.locator('[data-testid="browser-address-input"]').first().fill(`${target.appLocalhostURL}/huge-dom-31k`);
