@@ -39,6 +39,11 @@ import { copyText } from '../utils/clipboard.js';
 import { BrowserImportModal } from './BrowserImportModal.jsx';
 import { LocalDirectPreviewStage } from './LocalDirectPreviewStage.jsx';
 import { ManagedCanvasStage } from './ManagedCanvasStage.jsx';
+import { useVisualAnnotationSession } from '../hooks/useVisualAnnotationSession.js';
+import { VisualAnnotationCanvas } from './VisualAnnotationCanvas.jsx';
+import { FloatingAnnotationToolbar } from './FloatingAnnotationToolbar.jsx';
+import { buildMaskedBaseFromCapture } from '../utils/canvasCompose.js';
+import { dirnameCrossPlatform, normalizePathForCompare } from '../utils/contextChips.js';
 import {
   BrowserCommentPopover,
   BrowserCommentsSummaryBar,
@@ -273,6 +278,118 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
   const localCommentInputRef = useRef(null);
   const popoverSeqRef = useRef(0);
   const queueDrainingRef = useRef(false);
+  const localSessionByTabRef = useRef(new Map()); // tabId -> { sessionId, filePath, dirPath, displayName }
+  const engineIntentGenRef = useRef(0);
+  const localRefreshTimerRef = useRef(null);
+  const [localRefreshPending, setLocalRefreshPending] = useState(false);
+
+  const releaseLocalFileSession = useCallback((sessionId) => {
+    if (!sessionId) return;
+    fetch('/api/web-preview/local-file', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId }),
+    }).catch(() => {});
+  }, []);
+
+  const releaseAllLocalFileSessions = useCallback(() => {
+    for (const entry of localSessionByTabRef.current.values()) {
+      if (entry?.sessionId) releaseLocalFileSession(entry.sessionId);
+    }
+    localSessionByTabRef.current.clear();
+  }, [releaseLocalFileSession]);
+
+  const watchLocalFileDirectory = useCallback((dirPath) => {
+    if (!dirPath) return Promise.resolve(null);
+    return fetch('/api/files/watch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: dirPath }),
+    }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  }, []);
+
+  // Host 1: 受控 Chrome 实时互动画布可视化标注会话（支持全套 4 工具 + 原子同帧脱敏合成）
+  const captureManagedBase = useCallback(async () => {
+    const raw = await canvasStageRef.current?.captureAnnotatedBase?.();
+    if (!raw || raw.failClosedAll || !raw.imageBase64) {
+      return { failClosed: true };
+    }
+    const masked = await buildMaskedBaseFromCapture(raw);
+    if (!masked || masked.failClosed || !masked.cleanBaseBlob) {
+      return { failClosed: true };
+    }
+    return { cleanBaseBlob: masked.cleanBaseBlob };
+  }, []);
+
+  const currentTabInfo = useMemo(
+    () => tabs.find((t) => t.tabId === activeTabId) || tabs[0] || null,
+    [tabs, activeTabId],
+  );
+  const activeLocalMeta = activeTabId ? (localSessionByTabRef.current.get(activeTabId) || null) : null;
+  const managedVisualSession = useVisualAnnotationSession({
+    groupKey: `managed-canvas:${activeTabId || 'default'}`,
+    hostType: 'managed-canvas',
+    pageTitle: activeLocalMeta?.displayName || currentTabInfo?.title || '内置浏览器',
+    pageUrl: currentTabInfo?.url || loadedUrl || '',
+    filePath: activeLocalMeta?.filePath || '',
+    captureBaseFn: captureManagedBase,
+  });
+  const managedVisualSessionRef = useRef(managedVisualSession);
+  managedVisualSessionRef.current = managedVisualSession;
+
+  const handleManagedCanvasSelectClick = useCallback(async (_normX, _normY, clientX, clientY) => {
+    const res = await canvasStageRef.current?.inspectAtClientPoint?.(clientX, clientY);
+    if (!res?.hit) return;
+    await managedVisualSessionRef.current?.addElementItem(res.hit, { normRect: res.normRect });
+  }, []);
+
+  // 监听磁盘变更实现本地 HTML 预览页与同目录静态资源（.css/.js/.mjs/.svg）热刷新提示条
+  useEffect(() => {
+    const stripPrivate = (p) => String(p || '').replace(/^\/private(?=\/(?:var|tmp)\/)/i, '');
+    const onProjectFileChange = (ev) => {
+      if (activeEngineRef.current !== 'managed-canvas') return;
+      const tid = activeTabIdRef.current;
+      if (!tid) return;
+      const meta = localSessionByTabRef.current.get(tid);
+      if (!meta || !meta.filePath) return;
+
+      const detail = ev?.detail || {};
+      const paths = [];
+      if (typeof detail.path === 'string') paths.push(detail.path);
+      if (Array.isArray(detail.paths)) paths.push(...detail.paths);
+      if (paths.length === 0) return;
+
+      const targetFileNorm = stripPrivate(normalizePathForCompare(meta.filePath));
+      const targetDirNorm = stripPrivate(normalizePathForCompare(meta.dirPath || dirnameCrossPlatform(meta.filePath)));
+      const targetRealDirNorm = meta.realDirPath ? stripPrivate(normalizePathForCompare(meta.realDirPath)) : '';
+      const matched = paths.some((rawP) => {
+        if (typeof rawP !== 'string' || !rawP) return false;
+        const normP = stripPrivate(normalizePathForCompare(rawP));
+        if (normP === targetFileNorm) return true;
+        const inDir = (targetDirNorm && normP.startsWith(`${targetDirNorm}/`))
+          || (targetRealDirNorm && normP.startsWith(`${targetRealDirNorm}/`));
+        if (inDir && /\.(css|js|mjs|svg|html?)$/i.test(normP)) {
+          return true;
+        }
+        return false;
+      });
+      if (!matched) return;
+
+      if (managedVisualSessionRef.current.items.length > 0) {
+        setLocalRefreshPending(true);
+      } else {
+        clearTimeout(localRefreshTimerRef.current);
+        localRefreshTimerRef.current = setTimeout(() => {
+          void mbReloadTab(tid, PROFILE_ID).catch(() => {});
+        }, 350);
+      }
+    };
+    window.addEventListener('cgui:project-file-change', onProjectFileChange);
+    return () => {
+      window.removeEventListener('cgui:project-file-change', onProjectFileChange);
+      clearTimeout(localRefreshTimerRef.current);
+    };
+  }, []);
 
   const loadedUrlRef = useRef(loadedUrl);
   loadedUrlRef.current = loadedUrl;
@@ -352,9 +469,11 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
       const tRes = await mbGetTabs(PROFILE_ID);
       if (!mountedRef.current) return null;
       const list = Array.isArray(tRes?.tabs) ? tRes.tabs : [];
-      setTabs(list);
       const cur = list.find((t) => t.active) || list[0] || null;
       const nextTabId = cur?.tabId || null;
+      tabsRef.current = list;
+      activeTabIdRef.current = nextTabId;
+      setTabs(list);
       setActiveTabId(nextTabId);
       if (syncAddress && cur?.url && activeEngineRef.current !== 'local-direct') {
         setAddressInput(cur.url);
@@ -367,6 +486,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
   }, []);
 
   const refreshAll = useCallback(async ({ preferKeepLocal = false } = {}) => {
+    const intentGenAtStart = engineIntentGenRef.current;
     try {
       const [st, cfg, imp] = await Promise.all([
         mbGetStatus(PROFILE_ID),
@@ -383,19 +503,26 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
 
       const inst = st?.instance;
       const isManagedLive = Boolean(inst && (inst.state === 'running' || inst.state === 'switching'));
+      const intentChangedDuringFetch = intentGenAtStart !== engineIntentGenRef.current;
+      const keepLocal = preferKeepLocal
+        || intentChangedDuringFetch
+        || (activeEngineRef.current === 'local-direct' && Boolean(getWebPreviewState().session));
       if (isManagedLive) {
         if (inst.state === 'running') {
-          await refreshManagedTabs({ syncAddress: !preferKeepLocal });
+          await refreshManagedTabs({ syncAddress: !keepLocal });
         }
-        if (!preferKeepLocal || activeEngineRef.current !== 'local-direct') {
+        if (!keepLocal && intentGenAtStart === engineIntentGenRef.current) {
           const nextEng = inst.mode === 'window' ? 'managed-window' : 'managed-canvas';
+          activeEngineRef.current = nextEng;
           setActiveEngine(nextEng);
         }
       } else {
         setTabs([]);
         setActiveTabId(null);
-        if (activeEngineRef.current === 'managed-canvas' || activeEngineRef.current === 'managed-window') {
-          setActiveEngine(getWebPreviewState().session ? 'local-direct' : 'idle');
+        if (!intentChangedDuringFetch && (activeEngineRef.current === 'managed-canvas' || activeEngineRef.current === 'managed-window')) {
+          const fallbackEng = getWebPreviewState().session ? 'local-direct' : 'idle';
+          activeEngineRef.current = fallbackEng;
+          setActiveEngine(fallbackEng);
         }
       }
 
@@ -450,7 +577,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
     return st;
   }, []);
 
-  const openViaManagedEngine = useCallback(async (url, { targetMode = 'managed', newTab = false } = {}) => {
+  const openViaManagedEngine = useCallback(async (url, { targetMode = 'managed', newTab = false, localFileSession = null } = {}) => {
     setBusyAction('navigate');
     setErrorMsg('');
     try {
@@ -459,34 +586,62 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
       const inst = st?.instance;
       const isRunning = inst?.state === 'running';
       const curMode = inst?.mode || null;
+      let openedTabId = null;
 
       if (targetMode === 'window') {
         if (!isRunning) {
-          await mbLaunch({ profileId: PROFILE_ID, mode: 'window', url });
+          const r = await mbLaunch({ profileId: PROFILE_ID, mode: 'window', url });
+          openedTabId = r?.activeTabId || r?.tabId || null;
         } else if (curMode === 'embedded') {
           const sw = await mbSwitchMode('window', PROFILE_ID);
           if (sw?.tabIdMap) remapManagedAnnotationsByTabIdMap(sw.tabIdMap);
-          if (newTab) await mbNewTab(url, PROFILE_ID);
-          else await mbNavigate(url, sw?.activeTabId || undefined, PROFILE_ID);
+          if (newTab) {
+            const r = await mbNewTab(url, PROFILE_ID);
+            openedTabId = r?.tabId || r?.activeTabId || null;
+          } else {
+            await mbNavigate(url, sw?.activeTabId || undefined, PROFILE_ID);
+            openedTabId = sw?.activeTabId || null;
+          }
         } else {
-          if (newTab) await mbNewTab(url, PROFILE_ID);
-          else await mbNavigate(url, activeTabIdRef.current || undefined, PROFILE_ID);
+          if (newTab) {
+            const r = await mbNewTab(url, PROFILE_ID);
+            openedTabId = r?.tabId || r?.activeTabId || null;
+          } else {
+            await mbNavigate(url, activeTabIdRef.current || undefined, PROFILE_ID);
+            openedTabId = activeTabIdRef.current || null;
+          }
           void mbFocus(PROFILE_ID).catch(() => {});
         }
         setActiveEngine('managed-window');
       } else {
         // targetMode === 'managed' | 'auto'（非本地直连）
         if (!isRunning) {
-          await mbLaunch({ profileId: PROFILE_ID, mode: 'embedded', url });
+          const r = await mbLaunch({ profileId: PROFILE_ID, mode: 'embedded', url });
+          openedTabId = r?.activeTabId || r?.tabId || r?.instance?.activeTabId || r?.tabs?.[0]?.tabId || null;
           setActiveEngine('managed-canvas');
         } else if (curMode === 'window') {
           // 独立窗口态直接复用现独立窗口按 newTab 打开，绝不强抢切回、不报 MB_MODE_MISMATCH
-          if (newTab) await mbNewTab(url, PROFILE_ID);
-          else await mbNavigate(url, activeTabIdRef.current || undefined, PROFILE_ID);
+          if (newTab) {
+            const r = await mbNewTab(url, PROFILE_ID);
+            openedTabId = r?.tabId || r?.activeTabId || null;
+          } else {
+            await mbNavigate(url, activeTabIdRef.current || undefined, PROFILE_ID);
+            openedTabId = activeTabIdRef.current || null;
+          }
           setActiveEngine('managed-window');
         } else {
-          if (newTab) await mbNewTab(url, PROFILE_ID);
-          else await mbNavigate(url, activeTabIdRef.current || undefined, PROFILE_ID);
+          if (newTab) {
+            const r = await mbNewTab(url, PROFILE_ID);
+            openedTabId = r?.tabId || r?.activeTabId || null;
+          } else {
+            const prevLocal = activeTabIdRef.current ? localSessionByTabRef.current.get(activeTabIdRef.current) : null;
+            if (prevLocal && (!localFileSession || prevLocal.sessionId !== localFileSession.sessionId)) {
+              localSessionByTabRef.current.delete(activeTabIdRef.current);
+              releaseLocalFileSession(prevLocal.sessionId);
+            }
+            await mbNavigate(url, activeTabIdRef.current || undefined, PROFILE_ID);
+            openedTabId = activeTabIdRef.current || null;
+          }
           setActiveEngine('managed-canvas');
         }
       }
@@ -494,6 +649,31 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
       setAddressInput(url);
       setLoadedUrl(url);
       await refreshAll({ preferKeepLocal: false });
+      if (localFileSession?.sessionId) {
+        const boundTab = openedTabId
+          || tabsRef.current.find((t) => t.url === url)?.tabId
+          || activeTabIdRef.current
+          || tabsRef.current[0]?.tabId;
+        if (boundTab) {
+          const dirPath = dirnameCrossPlatform(localFileSession.filePath || '');
+          const metaEntry = {
+            sessionId: localFileSession.sessionId,
+            filePath: localFileSession.filePath || '',
+            dirPath,
+            realDirPath: '',
+            displayName: localFileSession.displayName || '',
+          };
+          localSessionByTabRef.current.set(boundTab, metaEntry);
+          setLocalRefreshPending(false);
+          if (dirPath) {
+            void watchLocalFileDirectory(dirPath).then((res) => {
+              if (res?.root && localSessionByTabRef.current.get(boundTab) === metaEntry) {
+                metaEntry.realDirPath = res.root;
+              }
+            });
+          }
+        }
+      }
       return { ok: true };
     } catch (err) {
       if (mountedRef.current && err?.code !== 'MB_CAPTURE_CANCELLED') {
@@ -503,9 +683,9 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
     } finally {
       if (mountedRef.current) setBusyAction('');
     }
-  }, [refreshAll, remapManagedAnnotationsByTabIdMap, waitUntilManagedStable]);
+  }, [refreshAll, releaseLocalFileSession, remapManagedAnnotationsByTabIdMap, waitUntilManagedStable, watchLocalFileDirectory]);
 
-  const openUnifiedUrl = useCallback(async (rawUrl, { mode = 'auto', newTab = false, allowAboutBlank = true } = {}) => {
+  const openUnifiedUrl = useCallback(async (rawUrl, { mode = 'auto', newTab = false, allowAboutBlank = true, localFileSession = null } = {}) => {
     const normalized = mode === 'auto' ? normalizeUnifiedBrowserInput(rawUrl) : String(rawUrl || '').trim();
     if (!normalized) return;
 
@@ -519,11 +699,13 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
     setErrorMsg('');
     setAddressInput(route.normalizedUrl);
 
-    if (route.engine === 'local-direct') {
+    if (route.engine === 'local-direct' && !localFileSession) {
       // 本地直连：绝不启动受管 Chrome；后端 403 当场报错绝不回落至受管浏览器！
+      engineIntentGenRef.current += 1;
       if (!localStageRef.current) {
         // 当前处于接管已登录浏览器 / 设置等非主舞台子视图时，先缓存目标 URL 待主舞台挂载后确定性消费，绝不静默丢事件
         pendingLocalUrlRef.current = route.normalizedUrl;
+        activeEngineRef.current = 'local-direct';
         setActiveEngine('local-direct');
         return;
       }
@@ -532,6 +714,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
         const res = await localStageRef.current.loadUrl(route.normalizedUrl);
         if (!mountedRef.current) return;
         if (res?.ok) {
+          activeEngineRef.current = 'local-direct';
           setActiveEngine('local-direct');
           setAddressInput(res.data?.targetUrl || route.normalizedUrl);
           setLoadedUrl(res.data?.targetUrl || route.normalizedUrl);
@@ -542,9 +725,11 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
       return;
     }
 
+    engineIntentGenRef.current += 1;
     await openViaManagedEngine(route.normalizedUrl, {
       targetMode: route.engine === 'managed-window' ? 'window' : 'managed',
       newTab,
+      localFileSession,
     });
   }, [openViaManagedEngine]);
 
@@ -590,7 +775,8 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
         const mode = req.mode || 'auto';
         const url = req.url || '';
         const newTab = req.newTab !== false;
-        await openUnifiedUrl(url, { mode, newTab, allowAboutBlank: false });
+        const localFileSession = req.localFileSession || null;
+        await openUnifiedUrl(url, { mode, newTab, allowAboutBlank: false, localFileSession });
         req = shiftBrowserOpenRequest();
       }
     } finally {
@@ -697,6 +883,8 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
     setBusyAction('close');
     setErrorMsg('');
     try {
+      releaseAllLocalFileSessions();
+      setLocalRefreshPending(false);
       await mbClose(PROFILE_ID);
       setCanvasPopover(null);
       setManagedAnnsByTab({});
@@ -778,6 +966,11 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
   const handleCloseTab = async (tabId) => {
     setErrorMsg('');
     try {
+      const prevLocal = localSessionByTabRef.current.get(tabId);
+      if (prevLocal?.sessionId) {
+        localSessionByTabRef.current.delete(tabId);
+        releaseLocalFileSession(prevLocal.sessionId);
+      }
       await mbCloseTab(tabId, PROFILE_ID);
       setManagedAnnsByTab((prev) => {
         if (!prev[tabId]) return prev;
@@ -786,9 +979,19 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
         return next;
       });
       setCanvasPopover(null);
+      setLocalRefreshPending(false);
       await refreshManagedTabs({ syncAddress: true });
     } catch (err) {
       setErrorMsg(err?.message || '关闭标签页失败');
+    }
+  };
+
+  const handleConfirmLocalHotRefresh = async () => {
+    setLocalRefreshPending(false);
+    managedVisualSessionRef.current?.clearAll();
+    const tid = activeTabIdRef.current;
+    if (tid) {
+      await handleManagedNavStep(() => mbReloadTab(tid, PROFILE_ID));
     }
   };
 
@@ -1368,7 +1571,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
     ? Math.min(100, Math.round((progress.downloadedBytes / progress.totalBytes) * 100))
     : 0;
 
-  const annotationToggleActive = isLocalDirect ? localNavState.pickerEnabled : canvasAnnotationMode;
+  const annotationToggleActive = isLocalDirect ? localNavState.pickerEnabled : managedVisualSession.toolbarOpen;
   const annotationToggleDisabled = isLocalDirect
     ? !localNavState.hasSession
     : !(isManagedRunning && instMode === 'embedded' && isManagedCanvas);
@@ -1582,7 +1785,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                 if (isLocalDirect) {
                   localStageRef.current?.togglePicker();
                 } else {
-                  setCanvasAnnotationMode((v) => !v);
+                  managedVisualSession.toggleToolbar();
                 }
               }}
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] border transition-colors shrink-0 whitespace-nowrap disabled:opacity-40 ${
@@ -1829,6 +2032,10 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               }}
               onNavStateChange={setLocalNavState}
               onPickQuickUrl={(url) => void openUnifiedUrl(url, { mode: 'auto' })}
+              onSwitchToManagedCanvas={(url) => {
+                if (!url) return;
+                void openViaManagedEngine(url, { targetMode: 'managed', newTab: false });
+              }}
               showEmptyGuide={activeEngine === 'idle'}
               commentInputRef={localCommentInputRef}
             />
@@ -1957,7 +2164,34 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
 
           {/* 受管 Chrome 实时互动画布与独立窗口状态卡（保持 WS 挂载，切本地时仅隐藏并自动 pause） */}
           {isManagedRunning && (
-            <div className={!isLocalDirect ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
+            <div className={!isLocalDirect ? 'flex-1 min-h-0 flex flex-col overflow-hidden relative' : 'hidden'}>
+              {localRefreshPending && (
+                <div
+                  data-testid="visual-anno-refresh-notice"
+                  role="status"
+                  onClick={() => void handleConfirmLocalHotRefresh()}
+                  className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 bg-amber-500/12 border-b border-amber-500/35 text-[0.75rem] text-ink font-body cursor-pointer"
+                >
+                  <span className="min-w-0 truncate">检测到本地页面或样式/脚本文件已更新，点击刷新将清空失配的未发标注</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      data-testid="visual-anno-refresh-btn"
+                      onClick={(e) => { e.stopPropagation(); void handleConfirmLocalHotRefresh(); }}
+                      className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.6875rem] font-medium hover:bg-accent/90"
+                    >
+                      刷新并清空标注
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); setLocalRefreshPending(false); }}
+                      className="px-1.5 py-0.5 rounded border border-canvas-deep text-[0.6875rem] text-ink-muted hover:text-ink"
+                    >
+                      忽略
+                    </button>
+                  </div>
+                </div>
+              )}
               <ManagedCanvasStage
                 ref={canvasStageRef}
                 profileId={PROFILE_ID}
@@ -1966,9 +2200,24 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                 displayMode={instMode || 'embedded'}
                 viewportPreset={viewportPreset}
                 isVisible={!isLocalDirect}
-                annotationMode={canvasAnnotationMode}
+                annotationMode={false}
+                visualAnnotationActive={true}
+                visualCanvasOverlay={
+                  instMode === 'embedded' ? (
+                    <VisualAnnotationCanvas
+                      session={managedVisualSession}
+                      onSelectClick={handleManagedCanvasSelectClick}
+                    />
+                  ) : null
+                }
+                visualToolbar={
+                  instMode === 'embedded' ? (
+                    <FloatingAnnotationToolbar session={managedVisualSession} />
+                  ) : null
+                }
                 annotations={currentManagedAnns}
                 onWsEvent={handleCanvasWsEvent}
+                onViewportDrifted={() => managedVisualSessionRef.current?.markViewportDrifted?.()}
                 onOpenCommentForHit={handleOpenCommentForHit}
                 onEditAnnotation={handleEditCanvasAnnotation}
                 onError={showError}

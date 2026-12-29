@@ -74,8 +74,12 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
   viewportPreset = 'auto',
   isVisible = true,
   annotationMode = false,
+  visualAnnotationActive = false,
+  visualCanvasOverlay = null,
+  visualToolbar = null,
   annotations = [],
   onWsEvent = null,
+  onViewportDrifted = null,
   onOpenCommentForHit = null,
   onEditAnnotation = null,
   onError = null,
@@ -105,8 +109,15 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
   const trailingInspectTimerRef = useRef(null);
   const pendingInspectPointRef = useRef(null);
   const pendingInspectKindRef = useRef(new Map());
+  const pendingInspectResolveRef = useRef(new Map());
+  const captureReqSeqRef = useRef(0);
+  const pendingCaptureRef = useRef(new Map());
   const composingRef = useRef(false);
   const lastCompEndAtRef = useRef(0);
+  const onViewportDriftedRef = useRef(onViewportDrifted);
+  onViewportDriftedRef.current = onViewportDrifted;
+  const visualAnnotationActiveRef = useRef(visualAnnotationActive);
+  visualAnnotationActiveRef.current = visualAnnotationActive;
 
   const annotationsRef = useRef(annotations);
   annotationsRef.current = annotations;
@@ -320,6 +331,17 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
         || prevHdr.scrollOffsetX !== next.scrollOffsetX
         || prevHdr.scrollOffsetY !== next.scrollOffsetY
         || prevHdr.pageScaleFactor !== next.pageScaleFactor;
+      if (prevHdr) {
+        const scrollDelta = Math.abs((next.scrollOffsetX || 0) - (prevHdr.scrollOffsetX || 0))
+          + Math.abs((next.scrollOffsetY || 0) - (prevHdr.scrollOffsetY || 0));
+        const widthRatioDelta = prevHdr.deviceWidth > 0
+          ? Math.abs(next.deviceWidth - prevHdr.deviceWidth) / prevHdr.deviceWidth
+          : 0;
+        const scaleChanged = Math.abs((next.pageScaleFactor || 1) - (prevHdr.pageScaleFactor || 1)) > 0.02;
+        if (scrollDelta > 2 || widthRatioDelta > 0.15 || scaleChanged) {
+          onViewportDriftedRef.current?.();
+        }
+      }
       lastFrameHeaderRef.current = {
         seq: next.seq,
         deviceWidth: next.deviceWidth,
@@ -445,6 +467,16 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
       wsGenRef.current += 1;
       clearTrailingInspectRef.current?.();
       pendingInspectKindRef.current.clear();
+      for (const [, p] of pendingInspectResolveRef.current) {
+        clearTimeout(p.timer);
+        p.resolve(null);
+      }
+      pendingInspectResolveRef.current.clear();
+      for (const [, p] of pendingCaptureRef.current) {
+        clearTimeout(p.timer);
+        p.resolve({ ok: false, failClosedAll: true, code: 'WS_UNMOUNTED' });
+      }
+      pendingCaptureRef.current.clear();
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (viewportResizeTimerRef.current) clearTimeout(viewportResizeTimerRef.current);
       pendingFrameRef.current = null;
@@ -537,8 +569,27 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
             return;
           }
 
+          if (msg.type === 'capture_annotated_base_result') {
+            const seqKey = msg.seq;
+            const pending = pendingCaptureRef.current.get(seqKey);
+            if (pending) {
+              clearTimeout(pending.timer);
+              pendingCaptureRef.current.delete(seqKey);
+              pending.resolve(msg);
+            }
+            return;
+          }
+
           if (msg.type === 'inspect_result') {
             pendingInspectKindRef.current.delete(msg.seq);
+            const promiseEntry = pendingInspectResolveRef.current.get(msg.seq);
+            if (promiseEntry) {
+              clearTimeout(promiseEntry.timer);
+              pendingInspectResolveRef.current.delete(msg.seq);
+              promiseEntry.resolve(msg.hit || null);
+              return;
+            }
+            if (visualAnnotationActiveRef.current) return;
             if (!annotationModeRef.current && msg.kind === 'element') return;
             if (msg.kind === 'element' && typeof msg.seq === 'number' && msg.seq < latestElementInspectSeqRef.current) {
               return;
@@ -559,6 +610,9 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
           }
 
           if (msg.type === 'tab_switched' || msg.type === 'navigation' || msg.type === 'mode_switching' || msg.type === 'mode_switched' || msg.type === 'mode_switch_failed') {
+            if (msg.type === 'tab_switched' || msg.type === 'navigation') {
+              onViewportDriftedRef.current?.();
+            }
             if (msg.type === 'tab_switched' || msg.type === 'mode_switching') {
               setHoverHit(null);
               setHoverBoxCss(null);
@@ -628,7 +682,62 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
     pause: () => sendWsJson({ type: 'pause' }),
     resume: () => sendWsJson({ type: 'resume' }),
     clearHover: () => { setHoverHit(null); setHoverBoxCss(null); },
-  }), [sendWsJson]);
+    getFrameHeader: () => lastFrameHeaderRef.current,
+    captureAnnotatedBase: () => new Promise((resolve) => {
+      if (!wsReadyRef.current || displayModeRef.current !== 'embedded') {
+        resolve({ failClosedAll: true, code: 'WS_NOT_READY' });
+        return;
+      }
+      const seq = ++captureReqSeqRef.current;
+      const timer = setTimeout(() => {
+        pendingCaptureRef.current.delete(seq);
+        resolve({ failClosedAll: true, code: 'CAPTURE_CLIENT_TIMEOUT' });
+      }, 1800);
+      pendingCaptureRef.current.set(seq, { resolve, timer });
+      const sent = sendWsJson({ type: 'capture_annotated_base', seq });
+      if (!sent) {
+        clearTimeout(timer);
+        pendingCaptureRef.current.delete(seq);
+        resolve({ failClosedAll: true, code: 'WS_SEND_FAILED' });
+      }
+    }),
+    inspectAtClientPoint: (clientX, clientY) => new Promise((resolve) => {
+      if (!wsReadyRef.current || displayModeRef.current !== 'embedded') {
+        resolve(null);
+        return;
+      }
+      const pt = clientToLogic(clientX, clientY);
+      if (!pt) { resolve(null); return; }
+      const seq = ++inspectSeqRef.current;
+      const hdr = lastFrameHeaderRef.current;
+      const devW = hdr?.deviceWidth || sentViewportRef.current.width || 800;
+      const devH = hdr?.deviceHeight || sentViewportRef.current.height || 600;
+      const timer = setTimeout(() => {
+        pendingInspectResolveRef.current.delete(seq);
+        resolve(null);
+      }, 1200);
+      pendingInspectResolveRef.current.set(seq, {
+        timer,
+        resolve: (hit) => {
+          if (!hit) { resolve(null); return; }
+          const r = hit.rect;
+          const normRect = r && devW > 0 && devH > 0 ? {
+            x: Math.max(0, Math.min(1, r.left / devW)),
+            y: Math.max(0, Math.min(1, r.top / devH)),
+            w: Math.max(0.01, Math.min(1, r.width / devW)),
+            h: Math.max(0.01, Math.min(1, r.height / devH)),
+          } : null;
+          resolve({ hit, normRect });
+        },
+      });
+      const sent = sendWsJson({ type: 'inspect', seq, x: pt.x, y: pt.y });
+      if (!sent) {
+        clearTimeout(timer);
+        pendingInspectResolveRef.current.delete(seq);
+        resolve(null);
+      }
+    }),
+  }), [sendWsJson, clientToLogic]);
 
   // ── 画布键鼠、滚轮、拖拽划选与透明 textarea 中文 IME/粘贴代理 ────────────────
 
@@ -726,13 +835,18 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
     if (!pt) return;
     e.preventDefault();
     const clampDelta = (v) => Math.max(-2000, Math.min(2000, Number(v) || 0));
+    const dx = clampDelta(e.deltaX);
+    const dy = clampDelta(e.deltaY);
+    if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
+      onViewportDriftedRef.current?.();
+    }
     sendWsJson({
       type: 'mouse',
       action: 'wheel',
       x: pt.x,
       y: pt.y,
-      deltaX: clampDelta(e.deltaX),
-      deltaY: clampDelta(e.deltaY),
+      deltaX: dx,
+      deltaY: dy,
       modifiers: modifiersBitmask(e),
     });
   }, [clientToLogic, displayMode, sendWsJson]);
@@ -886,21 +1000,28 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
 
       {displayMode === 'embedded' && (
         <>
-          <canvas
-            ref={canvasRef}
-            data-testid="mb-live-canvas"
-            onMouseDown={handleCanvasMouseDown}
-            onMouseMove={handleCanvasMouseMove}
-            onMouseUp={handleCanvasMouseUp}
+          <div
+            className="relative"
             onWheel={handleCanvasWheel}
-            onContextMenu={(e) => e.preventDefault()}
             style={
               canvasCssSize.width > 0 && canvasCssSize.height > 0
-                ? { width: canvasCssSize.width, height: canvasCssSize.height, display: 'block' }
-                : { width: '100%', height: '100%', display: 'block' }
+                ? { width: canvasCssSize.width, height: canvasCssSize.height }
+                : { width: '100%', height: '100%' }
             }
-            className="bg-white shadow-sm cursor-default"
-          />
+          >
+            <canvas
+              ref={canvasRef}
+              data-testid="mb-live-canvas"
+              onMouseDown={handleCanvasMouseDown}
+              onMouseMove={handleCanvasMouseMove}
+              onMouseUp={handleCanvasMouseUp}
+              onContextMenu={(e) => e.preventDefault()}
+              style={{ width: '100%', height: '100%', display: 'block' }}
+              className="bg-white shadow-sm cursor-default"
+            />
+            {visualCanvasOverlay}
+          </div>
+          {visualToolbar}
 
           {(!connected || !hasFirstFrame) && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-canvas/75 text-xs text-ink-muted pointer-events-none">
@@ -909,8 +1030,8 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
             </div>
           )}
 
-          {/* 1A 悬停/划选高亮框与醒目 24×24px 主题色圆角 + 按钮 */}
-          {annotationMode && hoverHit && hoverBoxCss && (
+          {/* 1A 悬停/划选高亮框与醒目 24×24px 主题色圆角 + 按钮（仅旧非可视化态保留） */}
+          {!visualAnnotationActive && annotationMode && hoverHit && hoverBoxCss && (
             <>
               <div
                 data-testid="mb-canvas-hover-box"

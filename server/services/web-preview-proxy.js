@@ -29,6 +29,7 @@ import {
   rewriteRedirectLocation,
   sniffUtf8CompatibleHtmlBytes,
 } from '../utils/web-preview-guard.js';
+import { isActiveLocalFilePreviewOrigin } from './local-file-preview.js';
 
 const SCRIPT_ENDPOINT_PATH = '/__cgui_picker_bridge.js';
 const SCRIPT_TOKEN_TTL_MS = 15_000;
@@ -907,12 +908,37 @@ export function buildPickerBridgeScript(session) {
     return '';
   }
 
+  function extractComputedStyles17(el) {
+    var out = [];
+    if (!el || isSensitiveEl(el)) return out;
+    try {
+      var cs = window.getComputedStyle(el);
+      if (!cs) return out;
+      var whitelist = [
+        'display', 'position', 'width', 'height', 'color', 'background-color',
+        'font-family', 'font-size', 'font-weight', 'line-height', 'padding',
+        'margin', 'border', 'border-radius', 'opacity', 'fill', 'stroke',
+      ];
+      for (var i = 0; i < whitelist.length && out.length < 17; i += 1) {
+        var prop = whitelist[i];
+        var val = String(cs.getPropertyValue(prop) || '').trim();
+        if (!val) continue;
+        if ((prop === 'margin' || prop === 'padding' || prop === 'border-radius') && val === '0px') continue;
+        if (prop === 'opacity' && val === '1') continue;
+        if (prop === 'border' && val.indexOf('0px ') === 0) continue;
+        callArrPush(out, { prop: prop, value: val.slice(0, 80) });
+      }
+    } catch (_e) {}
+    return out;
+  }
+
   function describeShortLabel(el) {
     if (!el || el.nodeType !== 1) return '';
     var tag = el.tagName.toLowerCase();
     var id = el.getAttribute('id');
     if (id && id.trim()) return tag + '#' + id.trim().slice(0, 40);
-    var cls = typeof el.className === 'string' ? el.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2) : [];
+    var rawCls = el.getAttribute('class') || '';
+    var cls = typeof rawCls === 'string' && rawCls.trim() ? rawCls.trim().split(/\\s+/).filter(Boolean).slice(0, 2) : [];
     if (cls.length) return tag + '.' + cls.join('.').slice(0, 40);
     return tag;
   }
@@ -920,16 +946,20 @@ export function buildPickerBridgeScript(session) {
   function buildElementPayload(el, selectedText) {
     var r = el.getBoundingClientRect();
     var rect = { left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) };
+    var sens = isSensitiveEl(el) || isInsideSensitiveForm(el);
+    var tagName = el.tagName.toLowerCase();
     return {
-      tagName: el.tagName.toLowerCase(),
-      selector: buildCssSelector(el),
-      label: describeShortLabel(el),
+      tagName: tagName,
+      selector: sens ? tagName : buildCssSelector(el),
+      label: sens ? tagName : describeShortLabel(el),
       text: extractSafeText(el),
       selectedText: selectedText || '',
       outerHTML: extractSafeOuterHtml(el, 0),
       rect: rect,
-      styles: extractKeyStyles(el),
-      componentHint: extractComponentHint(el),
+      styles: sens ? objCreate(null) : extractKeyStyles(el),
+      computedStyles: sens ? [] : extractComputedStyles17(el),
+      sensitive: sens,
+      componentHint: sens ? '' : extractComponentHint(el),
       pagePath: currentFullPath(),
     };
   }
@@ -2356,6 +2386,7 @@ export function getPreviewProxyPort() {
  */
 export function isActivePreviewProxyOrigin(origin) {
   if (!origin || typeof origin !== 'string') return false;
+  if (isActiveLocalFilePreviewOrigin(origin)) return true;
   if (!activeSession || activeSession.closed) return false;
   return origin.trim().toLowerCase() === activeSession.proxyOrigin.toLowerCase();
 }

@@ -20,6 +20,8 @@ import { Linkify } from '../utils/linkify.jsx';
 import { imageAttachmentSrc, imageAttachmentSequence } from '../utils/attachments.js';
 import { useAttachmentImageSrc } from '../hooks/useAttachmentImageSrc.js';
 import { TurnInlineMediaHost } from './ChatInlineMedia.jsx';
+import { MessageContextCards } from './MessageContextCards.jsx';
+import { parseContextEnvelope, stripGuardLeadingZwsp } from '../utils/contextChipEnvelope.js';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
 import {
   detectDuplicateBasenames,
@@ -623,6 +625,7 @@ export function MessageBubble({ message, onRollback, onFork }) {
   // 首尾边界都由这一个 state 算出来。序列口径与普通/并入消息一致(两者同一渲染点),
   // 只数能显示出来的图片(非图片附件与「图片不可用」的跳过),顺序就是附件原顺序。
   const [zoomIndex, setZoomIndex] = useState(null);
+  const [contextZoomImage, setContextZoomImage] = useState(null);
   // 每张图片的加载结局(卡片上报):failed 的必须退出灯箱序列 —— 元数据说有来源、实际
   // 403/404/解码失败的图如果留在序列里,计数就与卡片矛盾(卡上 2 张、灯箱写 1/3),还能
   // 翻到破图上。同时把解析好的 src(blob URL)留给灯箱复用,点开不再重打一次原图请求。
@@ -636,14 +639,32 @@ export function MessageBubble({ message, onRollback, onFork }) {
       return next;
     });
   }, []);
+  const rawUserDisplayText = isUser
+    ? ((message.attachments?.length && message.displayText !== undefined) ? message.displayText : (message.text || ''))
+    : '';
+  // r347: 严格仅对 role === 'user' 在偏移 0 解析 CGUI_CTX_V1 结构化上下文信封，助手消息绝不解析（防伪造）。
+  const parsedContext = useMemo(
+    () => (isUser ? parseContextEnvelope(rawUserDisplayText, message.attachments, { role: 'user' }) : null),
+    [isUser, rawUserDisplayText, message.attachments],
+  );
+  // r347: 从普通附件列表剔除已被上下文信封认领的合成大图与局部裁图，防止重复展示。
+  const visibleUserAttachments = useMemo(() => {
+    if (!Array.isArray(message.attachments) || message.attachments.length === 0) return [];
+    if (!parsedContext || !parsedContext.consumedAttachmentIndices || parsedContext.consumedAttachmentIndices.size === 0) {
+      return message.attachments;
+    }
+    return message.attachments.filter((_, idx) => !parsedContext.consumedAttachmentIndices.has(idx));
+  }, [message.attachments, parsedContext]);
+  const visibleUserAttachmentSet = useMemo(() => new Set(visibleUserAttachments), [visibleUserAttachments]);
   const attachmentDuplicates = useMemo(
     () => detectDuplicateBasenames(
-      Array.isArray(message.attachments) ? message.attachments.map((a) => resolveAttachmentLabelSource(a)) : [],
+      visibleUserAttachments.map((a) => resolveAttachmentLabelSource(a)),
     ),
-    [message.attachments],
+    [visibleUserAttachments],
   );
   const messageImages = (isUser ? imageAttachmentSequence(message.attachments) : [])
-    .filter((attachment) => imageStates.get(attachment)?.state !== 'failed');
+    .filter((attachment) => imageStates.get(attachment)?.state !== 'failed')
+    .filter((attachment) => visibleUserAttachmentSet.has(attachment));
   const zoomImage = zoomIndex === null || !messageImages[zoomIndex]
     ? null
     : {
@@ -653,6 +674,9 @@ export function MessageBubble({ message, onRollback, onFork }) {
       name: messageImages[zoomIndex].name,
       path: messageImages[zoomIndex].path,
     };
+  const visibleUserText = parsedContext
+    ? parsedContext.cleanText
+    : stripGuardLeadingZwsp(rawUserDisplayText);
 
   if (isUser) {
     // r317:系统代发受控动作消息（工作流续跑 / 子代理追问）默认折叠为单行紧凑条，点击展开原文。
@@ -688,6 +712,17 @@ export function MessageBubble({ message, onRollback, onFork }) {
               )}
               <span className="cgui-user-actions inline-flex items-center gap-1">
                 {onRollback && <RollbackMenu message={message} onAction={(a) => onRollback(message, a)} />}
+                {onRollback && (
+                  <button
+                    type="button"
+                    onClick={() => onRollback(message, { mode: 'edit' })}
+                    title="重新编辑"
+                    aria-label="重新编辑"
+                    className="flex items-center gap-1 px-1.5 py-0.5 rounded-control text-[0.75rem] text-ink-faint hover:text-accent hover:bg-[var(--cg-hover)] transition-colors"
+                  >
+                    <Pencil size={11} /><span className="cgui-action-label hidden md:inline">重新编辑</span>
+                  </button>
+                )}
                 {onFork && (
                   <button onClick={() => onFork(message.uuid)} title="从这条消息分叉出一条新线(只保留到此为止的上下文,丢弃其后对话,原会话不动)"
                     className="flex items-center gap-1 px-1.5 py-0.5 rounded-control text-[0.75rem] text-ink-faint hover:text-accent hover:bg-[var(--cg-hover)] transition-colors">
@@ -700,23 +735,39 @@ export function MessageBubble({ message, onRollback, onFork }) {
               {showChatAvatar && <span className="text-[0.8125rem] font-medium text-ink font-body">你</span>}
             </div>
             <div className="chat-user-bubble max-w-[85%] bg-canvas-warm border border-canvas-deep rounded-[12px_12px_4px_12px] px-4 py-2.5">
-              {/* L3: 附件在文本上方,符合"附件→说明"的自然阅读顺序;CLI 仍收带 @path 的完整 outbound */}
-              {Array.isArray(message.attachments) && message.attachments.length > 0 && (
+              {/* r347: 结构化上下文折叠卡片组（默认收起，支持两级展开与合成图灯箱入口） */}
+              {parsedContext && (
+                <MessageContextCards
+                  parsedEnvelope={parsedContext}
+                  onOpenImage={(img) => {
+                    if (!img?.src) return;
+                    setZoomIndex(null);
+                    setContextZoomImage({
+                      src: img.src,
+                      name: img.name || '标注预览图',
+                      path: img.path || '',
+                    });
+                  }}
+                />
+              )}
+              {/* L3: 附件在文本上方,符合"附件→说明"的自然阅读顺序;CLI 仍收带 @path 的完整 outbound; 已消费上下文图已去重 */}
+              {visibleUserAttachments.length > 0 && (
                 <div className="mb-2 flex flex-wrap gap-2">
-                  {message.attachments.map((a, i) => (
+                  {visibleUserAttachments.map((a, i) => (
                     <UserAttachmentCard key={i} attachment={a}
                       duplicateBasenames={attachmentDuplicates}
                       onImageState={reportImageState}
                       // 打开灯箱时按本消息图片序列定位(不可用/非图片/加载失败的都不在序列里 →
                       // 不打开)。
                       onOpenImage={() => {
+                        setContextZoomImage(null);
                         const index = messageImages.indexOf(a);
                         if (index >= 0) setZoomIndex(index);
                       }} />
                   ))}
                 </div>
               )}
-              <CollapsibleUserText text={(message.attachments?.length && message.displayText !== undefined) ? message.displayText : message.text} />
+              {visibleUserText && <CollapsibleUserText text={visibleUserText} />}
             </div>
           </div>
         </div>
@@ -732,6 +783,15 @@ export function MessageBubble({ message, onRollback, onFork }) {
           onPrev={zoomImage && zoomIndex > 0 ? () => setZoomIndex(zoomIndex - 1) : null}
           onNext={zoomImage && zoomIndex < messageImages.length - 1 ? () => setZoomIndex(zoomIndex + 1) : null}
           onClose={() => setZoomIndex(null)}
+        />
+        <ImageLightbox
+          src={contextZoomImage?.src}
+          name={contextZoomImage?.name}
+          path={contextZoomImage?.path}
+          counter=""
+          onPrev={null}
+          onNext={null}
+          onClose={() => setContextZoomImage(null)}
         />
       </div>
     );

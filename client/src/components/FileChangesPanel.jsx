@@ -9,6 +9,7 @@ import {
 } from '../utils/historyOps.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
 import { detectDuplicateBasenames, formatSmartFileParts } from '../utils/fileLabel.js';
+import { basenameCrossPlatform } from '../utils/contextChips.js';
 import {
   formatAnnotationsForPrompt,
   clampSessionAnnotations,
@@ -347,6 +348,18 @@ export function FileChangesPanel({ sessionId, projectHash }) {
     clearTimeout(warningTimerRef.current);
   }, [sessionId]);
 
+  const resolveDiffChipTargetKey = useCallback(() => {
+    const state = useStore.getState();
+    const route = resolveComposerTargetKey({
+      sessionId,
+      paneSessions: state.paneSessions,
+      paneCount: state.paneCount,
+      activeTabIndex: state.activeTabIndex,
+      selectedSession: state.selectedSession,
+    });
+    return route.matched && route.targetKey ? route.targetKey : null;
+  }, [sessionId]);
+
   const addAnnotation = useCallback((changeKey, fallbackFilePath, payload) => {
     if (!sessionId) return;
     const entry = normalizeAnnotationEntry({
@@ -370,7 +383,24 @@ export function FileChangesPanel({ sessionId, projectHash }) {
       persistSessionAnnotations(sessionId, next);
       return { ...prev, [sessionId]: next };
     });
-  }, [sessionId]);
+    // r347: Diff 批注实时同步至左侧输入框折叠芯片
+    const tk = resolveDiffChipTargetKey();
+    if (tk) {
+      const base = basenameCrossPlatform(entry.filePath) || 'Diff';
+      const title = entry.lineLabel ? `${base} ${entry.lineLabel}` : base;
+      useStore.getState().addDraftContextChip(tk, {
+        kind: 'code-comment',
+        title,
+        subtitle: entry.filePath,
+        filePath: entry.filePath,
+        lineLabel: entry.lineLabel || '',
+        startLine: entry.startLine || null,
+        note: entry.comment || '',
+        snippet: entry.snippet || '',
+        sourceCommentId: entry.id,
+      });
+    }
+  }, [sessionId, resolveDiffChipTargetKey]);
 
   const deleteAnnotation = useCallback((annotationId) => {
     if (!sessionId || !annotationId) return;
@@ -382,20 +412,55 @@ export function FileChangesPanel({ sessionId, projectHash }) {
       persistSessionAnnotations(sessionId, next);
       return { ...prev, [sessionId]: next };
     });
+    const tk = resolveDiffChipTargetKey();
+    if (tk) {
+      const chips = useStore.getState().draftContextChips?.[tk] || [];
+      for (const ch of chips) {
+        if (ch?.sourceCommentId === annotationId) {
+          useStore.getState().removeDraftContextChip(tk, ch.id);
+        }
+      }
+    }
+  }, [sessionId, resolveDiffChipTargetKey]);
+
+  // 反向同步：芯片删除时同步删除对应 Diff 批注
+  useEffect(() => {
+    if (!sessionId) return undefined;
+    const onChipRemoved = (e) => {
+      const srcId = e?.detail?.sourceCommentId;
+      if (!srcId) return;
+      setAnnotationsBySession((prev) => {
+        const current = Object.prototype.hasOwnProperty.call(prev, sessionId)
+          ? prev[sessionId]
+          : loadSessionAnnotations(sessionId);
+        if (!current.some((a) => a.id === srcId)) return prev;
+        const next = current.filter((a) => a.id !== srcId);
+        persistSessionAnnotations(sessionId, next);
+        return { ...prev, [sessionId]: next };
+      });
+    };
+    window.addEventListener('cgui:context-chip-removed', onChipRemoved);
+    return () => window.removeEventListener('cgui:context-chip-removed', onChipRemoved);
   }, [sessionId]);
 
   const clearAnnotations = useCallback(() => {
     if (!sessionId) return;
+    const prevIds = new Set(sessionAnnotations.map((a) => a.id));
     persistSessionAnnotations(sessionId, []);
     setAnnotationsBySession((prev) => ({ ...prev, [sessionId]: [] }));
-  }, [sessionId]);
+    const tk = resolveDiffChipTargetKey();
+    if (tk && prevIds.size > 0) {
+      const chips = useStore.getState().draftContextChips?.[tk] || [];
+      for (const ch of chips) {
+        if (ch?.sourceCommentId && prevIds.has(ch.sourceCommentId)) {
+          useStore.getState().removeDraftContextChip(tk, ch.id);
+        }
+      }
+    }
+  }, [sessionId, sessionAnnotations, resolveDiffChipTargetKey]);
 
   const fillAnnotationsToComposer = useCallback(() => {
-    const text = formatAnnotationsForPrompt(sessionAnnotations);
-    if (!text) return;
-    // 与 FileExplorerPanel.jsx:463 及 ChatInput.jsx permKey 严格同口径计算 targetKey：
-    // 仅看前 paneCount 个活跃窗格，优先命中聚焦窗格同会话，再回落首个同会话窗格；
-    // 若面板锁定在未于主区打开的会话，严禁跨会话错填进其他窗格，改为给出清晰内联提示。
+    if (!sessionAnnotations.length) return;
     const state = useStore.getState();
     const route = resolveComposerTargetKey({
       sessionId,
@@ -412,7 +477,28 @@ export function FileChangesPanel({ sessionId, projectHash }) {
     }
     setFillWarning('');
     clearTimeout(warningTimerRef.current);
-    window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail: { text, append: true, targetKey: route.targetKey } }));
+    // r347: 统一将尚未入栏的批注以折叠芯片加入目标会话，绝不向输入框倾倒大段 Markdown 文本
+    const existing = state.draftContextChips?.[route.targetKey] || [];
+    const existingSrcIds = new Set(existing.map((c) => c?.sourceCommentId).filter(Boolean));
+    for (const entry of sessionAnnotations) {
+      if (existingSrcIds.has(entry.id)) continue;
+      const base = basenameCrossPlatform(entry.filePath) || 'Diff';
+      const title = entry.lineLabel ? `${base} ${entry.lineLabel}` : base;
+      state.addDraftContextChip(route.targetKey, {
+        kind: 'code-comment',
+        title,
+        subtitle: entry.filePath,
+        filePath: entry.filePath,
+        lineLabel: entry.lineLabel || '',
+        startLine: entry.startLine || null,
+        note: entry.comment || '',
+        snippet: entry.snippet || '',
+        sourceCommentId: entry.id,
+      });
+    }
+    try {
+      window.dispatchEvent(new CustomEvent('cgui:focus-composer', { detail: { key: route.targetKey } }));
+    } catch { /* ignore */ }
     setFilledFlash(true);
     clearTimeout(filledTimerRef.current);
     filledTimerRef.current = setTimeout(() => setFilledFlash(false), 1500);

@@ -304,6 +304,11 @@ import { subscribeSkin, getSkinVersion, getSkinState, reconcileSkinOnBoot, watch
 import { resolveSessionDot, completionTracker, subscribeDots, getDotsVersion, RUN_MATRIX_CELLS, runCellDelayMs } from './utils/sessionDots.js';
 import { seedNewSessionDefaults } from './components/UnifiedSidebar.jsx';
 import { PendingAttachmentList } from './components/PendingAttachmentList.jsx';
+import { ComposerContextChips } from './components/ComposerContextChips.jsx';
+import { EMPTY_CONTEXT_CHIPS, waitForPendingCanvasRecompose } from './stores/sessionStore.js';
+import { buildContextAwareMessage, guardPlainTextAgainstEnvelope, unpackMessageForComposerEdit } from './utils/contextChipEnvelope.js';
+import { canSendAnnotatedMessage } from './utils/contextChips.js';
+import { uploadAnnotatedBlob } from './utils/canvasCompose.js';
 import { attachmentBlockReason, attachmentMetaForPersistence, attachmentSidecarNotice, bindDraftAttachmentSidecarsOnInit, buildAttachmentMessage, draftAttachmentRestoreNotice, pendingAttachment, persistAttachmentSidecar, resendPayloadForMessage, retryAttachmentSidecars, uploadAttachmentFile } from './utils/attachments.js';
 import {
   FolderOpen, MessageSquare, ChevronLeft, ChevronRight, ChevronDown,
@@ -1808,7 +1813,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
           )}
 
           {rightPanel && (
-            <div className="fixed inset-0 z-50 bg-canvas animate-glass-rise flex">
+            <div data-testid="right-panel-shell" data-panel-mode="mobile" className="fixed inset-0 z-50 bg-canvas animate-glass-rise flex">
               <ErrorBoundary key={rightPanel} label="面板"><RightPanel panelId={rightPanel} onClose={() => setRightPanel(null)} width="100%" isMobile /></ErrorBoundary>
             </div>
           )}
@@ -3202,6 +3207,10 @@ function HomeState({ tabIndex = 0 }) {
   });
   const keyedAttachments = useStore((s) => s.draftAttachments?.[HOME_DRAFT_KEY]);
   const attachments = keyedAttachments || EMPTY_ARRAY;
+  const keyedHomeChips = useStore((s) => s.draftContextChips?.[HOME_DRAFT_KEY]);
+  const homeChips = keyedHomeChips || EMPTY_CONTEXT_CHIPS;
+  const [homeSendingCtx, setHomeSendingCtx] = useState(false);
+  const homeSendingCtxRef = useRef(false);
   const setAttachments = useCallback((updater) => {
     useStore.getState().setDraftAttachments(HOME_DRAFT_KEY, updater);
   }, []);
@@ -3228,6 +3237,7 @@ function HomeState({ tabIndex = 0 }) {
       const lost = useStore.getState().takeDraftAttachmentRestoreNotice(HOME_DRAFT_KEY);
       if (lost > 0) setAttachmentError(draftAttachmentRestoreNotice(lost));
     });
+    useStore.getState().restoreDraftContextChips(HOME_DRAFT_KEY);
     return () => { active = false; };
   }, []);
   // r203:截图快捷键、文件浏览器「添加到上下文」、预览报错「发给 AI」在聚焦窗格是首页时发 HOME_DRAFT_KEY
@@ -3239,7 +3249,8 @@ function HomeState({ tabIndex = 0 }) {
       if (detail.targetKey !== HOME_DRAFT_KEY) return;
       const fillText = detail.text || '';
       const fillAttach = Array.isArray(detail.attachments) ? detail.attachments : null;
-      if (!fillText && !fillAttach) return;
+      const fillChips = Array.isArray(detail.chips) ? detail.chips : null;
+      if (!fillText && !fillAttach && !fillChips) return;
       const hasExpectedSession = Object.hasOwn(detail, 'expectedSessionId') && detail.expectedSessionId !== undefined;
       if (hasExpectedSession && detail.expectedSessionId !== null) {
         detail.onHandled?.({ ok: false, reason: 'session-mismatch' });
@@ -3256,6 +3267,13 @@ function HomeState({ tabIndex = 0 }) {
           });
         } else {
           setAttachments(withIds);
+        }
+      }
+      if (fillChips) {
+        if (detail.appendChips) {
+          for (const ch of fillChips) useStore.getState().addDraftContextChip(HOME_DRAFT_KEY, ch);
+        } else {
+          useStore.getState().setDraftContextChips(HOME_DRAFT_KEY, fillChips);
         }
       }
       requestAnimationFrame(() => homeInputRef.current?.focus());
@@ -3385,8 +3403,10 @@ function HomeState({ tabIndex = 0 }) {
   const fillOrphan = (queueKey, item) => {
     // 复制到 Home 编辑态但保留持久孤儿；新队列成功落盘后才删旧副本。
     const restored = homeDraftFromOrphan(item);
-    setText(restored.text);
-    setAttachments(restored.attachments);
+    const unpacked = unpackMessageForComposerEdit({ text: restored.text, attachments: restored.attachments, role: 'user' });
+    setText(unpacked.cleanText);
+    setAttachments(unpacked.normalAttachments);
+    useStore.getState().setDraftContextChips(HOME_DRAFT_KEY, unpacked.chips);
     setAttachmentError('');
     setRestoredOrphan({ queueKey, queueId: item?.queueId });
   };
@@ -3479,10 +3499,58 @@ function HomeState({ tabIndex = 0 }) {
     if (at.keyDown(e)) return;
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
   };
+  const homeCanSendNow = Boolean(
+    text.trim()
+    || attachments.length > 0
+    || (homeChips.length > 0 && canSendAnnotatedMessage({ text, chips: homeChips })),
+  );
   const submit = async () => {
-    if (wtCreating) return;
-    const built = buildAttachmentMessage(text, attachments);
-    if (!built || !project) return;
+    if (wtCreating || homeSendingCtxRef.current) return;
+    if (!project || attachmentBlockReason(attachments)) return;
+    const currentHomeChips = useStore.getState().draftContextChips?.[HOME_DRAFT_KEY] || EMPTY_CONTEXT_CHIPS;
+    if (currentHomeChips.length > 0 && useStore.getState().remoteAccessProfile === 'readonly-approve') {
+      const msg = '当前为公网只读模式（readonly-approve），禁止标注上传与发送';
+      setAttachmentError(msg);
+      useStore.getState().setContextChipNotice({ level: 'warning', text: msg });
+      return;
+    }
+    if (currentHomeChips.length > 0 && !text.trim() && attachments.length === 0 && !canSendAnnotatedMessage({ text, chips: currentHomeChips })) {
+      useStore.getState().setContextChipNotice({
+        level: 'info',
+        text: '请先补充批注、画布文字或左侧修改指令后再发送',
+      });
+      homeInputRef.current?.focus();
+      return;
+    }
+
+    let built = null;
+    if (currentHomeChips.length > 0) {
+      homeSendingCtxRef.current = true;
+      setHomeSendingCtx(true);
+      try {
+        await waitForPendingCanvasRecompose(HOME_DRAFT_KEY);
+        const stNow = useStore.getState();
+        const latestChips = stNow.draftContextChips?.[HOME_DRAFT_KEY] || EMPTY_CONTEXT_CHIPS;
+        const canvasSnapshots = stNow.draftCanvasSnapshots?.[HOME_DRAFT_KEY] || {};
+        const packed = await buildContextAwareMessage({
+          text,
+          chips: latestChips,
+          normalAttachments: attachments,
+          canvasSnapshots,
+          uploadBlobFn: uploadAnnotatedBlob,
+        });
+        built = buildAttachmentMessage(packed.text, packed.attachments);
+      } catch (err) {
+        setAttachmentError(`上下文打包失败：${err?.message || '未知错误'}`);
+        return;
+      } finally {
+        homeSendingCtxRef.current = false;
+        setHomeSendingCtx(false);
+      }
+    } else {
+      built = buildAttachmentMessage(guardPlainTextAgainstEnvelope(text), attachments);
+    }
+    if (!built) return;
     setWtError('');
     setWtNotice('');
 
@@ -3571,8 +3639,29 @@ function HomeState({ tabIndex = 0 }) {
     try { localStorage.removeItem(HOME_DRAFT_STORAGE_KEY); } catch {}
     setText(() => '');
     useStore.getState().setDraftAttachments(HOME_DRAFT_KEY, []);
+    useStore.getState().clearDraftContextChips(HOME_DRAFT_KEY);
     setRestoredOrphan(null);
   };
+  const submitRef = useRef(submit);
+  submitRef.current = submit;
+  useEffect(() => {
+    const onFocusComposer = (e) => {
+      const targetKey = e?.detail?.key || e?.detail?.targetKey;
+      if (targetKey && targetKey !== HOME_DRAFT_KEY) return;
+      homeInputRef.current?.focus();
+    };
+    const onSendComposer = (e) => {
+      const targetKey = e?.detail?.key || e?.detail?.targetKey;
+      if (targetKey && targetKey !== HOME_DRAFT_KEY) return;
+      void submitRef.current?.();
+    };
+    window.addEventListener('cgui:focus-composer', onFocusComposer);
+    window.addEventListener('cgui:send-composer', onSendComposer);
+    return () => {
+      window.removeEventListener('cgui:focus-composer', onFocusComposer);
+      window.removeEventListener('cgui:send-composer', onSendComposer);
+    };
+  }, []);
   const browse = () => {
     setProjOpen(false);
     setChosenHash(null); // 新加的项目会成为 selectedProject,选择器自动跟随它
@@ -3692,6 +3781,9 @@ function HomeState({ tabIndex = 0 }) {
           </div>
         )}
         <div className="cgui-home-composer w-full relative border border-canvas-deep/70 bg-canvas-warm/60 transition-colors focus-within:border-accent/45">
+          <div className="px-3 pt-2">
+            <ComposerContextChips permKey={HOME_DRAFT_KEY} />
+          </div>
           <input
             ref={homeFileInputRef}
             type="file"
@@ -3833,12 +3925,12 @@ function HomeState({ tabIndex = 0 }) {
               type="button"
               data-testid="home-send"
               onClick={submit}
-              disabled={wtCreating || !!attachmentBlockReason(attachments) || (!text.trim() && attachments.length === 0) || !project}
+              disabled={wtCreating || homeSendingCtx || !!attachmentBlockReason(attachments) || !homeCanSendNow || !project}
               className="ml-auto btn-accent shrink-0 h-8 px-3.5 max-md:w-8 max-md:px-0 rounded-control text-[0.8125rem] font-medium whitespace-nowrap inline-flex items-center justify-center gap-1.5 max-md:gap-0"
               title="发送"
               aria-label="发送"
             >
-              <span className="cgui-action-label max-md:hidden whitespace-nowrap">{wtCreating ? '创建中' : '发送'}</span>
+              <span className="cgui-action-label max-md:hidden whitespace-nowrap">{wtCreating ? '创建中' : (homeSendingCtx ? '发送中' : '发送')}</span>
               <Send size={13} className="shrink-0" />
             </button>
           </div>
@@ -8480,6 +8572,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 // r247:输入框里还没发出的附件随文字草稿一起迁到正式编号下(状态库内存那份与本地存储镜像);
                 // 迁移时还在上传的,上传完成时按附件编号找到迁移后的那一份写回。
                 useStore.getState().migrateDraftAttachments(_dk0, event.session_id);
+                useStore.getState().migrateDraftContextChips(_dk0, event.session_id);
                 // 输入历史同迁:draft 期 saveHistoryEntry 写的是 cgui-input-history:draft-<hash> 旧键,
                 // 不迁则首条历史滞留旧键、且会污染该项目下一个 draft 的历史列表。幂等(旧键空则不动)。
                 try {
@@ -11458,8 +11551,17 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       if (!stillHere()) { placeBackForOwner(); return; }
       const meta = resendText?.options?.meta;
       const atts = Array.isArray(meta?.attachments) && meta.attachments.length ? meta.attachments : null;
-      const text = atts ? (meta.displayText || '') : (resendText?.prompt || '');
-      window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail: { text, targetKey: rbKey, editMode: true, ...(atts ? { attachments: atts } : {}) } }));
+      const rawText = atts ? (meta.displayText || '') : (resendText?.prompt || '');
+      const unpacked = unpackMessageForComposerEdit({ text: rawText, attachments: atts || [], role: 'user' });
+      window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
+        detail: {
+          text: unpacked.cleanText,
+          targetKey: rbKey,
+          editMode: true,
+          ...(unpacked.normalAttachments.length ? { attachments: unpacked.normalAttachments } : {}),
+          ...(unpacked.chips.length ? { chips: unpacked.chips } : {}),
+        },
+      }));
       setPendingEditRollback({ msg, targetKey: rbKey });
     };
 
@@ -11556,7 +11658,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // Target THIS pane's composer only (key == its sessionQueueKey). The old
       // untargeted store write + broadcast filled EVERY split pane's input box.
       const targetKey = queueKeyFor(sel);
-      window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail: { text: composerText, targetKey, editMode: true, attachments: hasAttach ? msg.attachments : undefined } }));
+      const unpacked = unpackMessageForComposerEdit({ text: composerText, attachments: hasAttach ? msg.attachments : [], role: 'user' });
+      window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
+        detail: {
+          text: unpacked.cleanText,
+          targetKey,
+          editMode: true,
+          attachments: unpacked.normalAttachments.length ? unpacked.normalAttachments : undefined,
+          chips: unpacked.chips.length ? unpacked.chips : undefined,
+        },
+      }));
       // 非破坏式(#4):只回填输入框 + 记录待回滚目标,绝不在此刻 trim/截断/还原文件。
       // 等用户真正点发送时(handleSend 拦截)才回退;按 Esc 取消则历史毫发无损。
       setPendingEditRollback({ msg, targetKey });
@@ -12623,10 +12734,15 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // r192:附件还原成卡片(不再是文字里的「@路径」),追加在输入框已挂的附件后面。函数声明会提升,上面撤回的回调也用它。
     function fillComposer(item) {
       const restored = homeDraftFromOrphan(item);
-      const detail = { text: restored.text, targetKey: key };
-      if (restored.attachments.length) {
-        detail.attachments = restored.attachments;
+      const unpacked = unpackMessageForComposerEdit({ text: restored.text, attachments: restored.attachments, role: 'user' });
+      const detail = { text: unpacked.cleanText, targetKey: key };
+      if (unpacked.normalAttachments.length) {
+        detail.attachments = unpacked.normalAttachments;
         detail.appendAttachments = true;
+      }
+      if (unpacked.chips.length) {
+        detail.chips = unpacked.chips;
+        detail.appendChips = true;
       }
       window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail }));
     }
@@ -17322,6 +17438,7 @@ export default function App() {
       mode: rawMode,
       newTab: detail.newTab !== false,
       source: typeof detail.source === 'string' ? detail.source : '',
+      localFileSession: detail.localFileSession && typeof detail.localFileSession === 'object' ? detail.localFileSession : null,
     });
     setRightPanel('browser');
   };

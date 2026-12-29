@@ -2,7 +2,7 @@ import React, { useState, useEffect, useLayoutEffect, useId, useRef, useMemo, us
 import { createPortal } from 'react-dom';
 import {
   Copy, Check, Code2, Eye, AlertTriangle, Maximize2, X, PanelRight,
-  RefreshCw, Layers, Play, Loader2, ShieldAlert, Square, Target,
+  RefreshCw, Layers, Play, Loader2, ShieldAlert, Square, Target, ExternalLink,
 } from './Icon.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { ThemedCopyButton } from './ThemedCopyButton.jsx';
@@ -29,13 +29,17 @@ import {
   sanitizePickerBadgesRects,
   sanitizePickerHover,
   sanitizePickerSelection,
+  sanitizePickerSvgCrop,
 } from '../utils/htmlPreviewBridge.js';
 import { normalizeCommentTargetKey, normalizeDisplayPath } from '../utils/inlineComments.js';
 import {
-  InlineCommentComposer,
+  CommentableCodeLines,
   InlineCommentSummaryBar,
   useInlineComments,
 } from './InlineCommentLayer.jsx';
+import { useVisualAnnotationSession } from '../hooks/useVisualAnnotationSession.js';
+import { VisualAnnotationCanvas } from './VisualAnnotationCanvas.jsx';
+import { FloatingAnnotationToolbar } from './FloatingAnnotationToolbar.jsx';
 
 // BH-1b: 桌面端把"全屏"升级成右侧 dock,移动端无横向空间仍走全屏遮罩。
 function isMobileViewport() {
@@ -174,10 +178,17 @@ export function PreviewErrorBadge({ errors, source }) {
   const sendToAI = () => {
     const text = formatPreviewErrors(errors, source);
     if (!text) return;
-    // r203:原来退回 selectedSession(最左一格)、草稿键缺 draftId 段(与输入框的键对不上,点了没反应);
-    // 改用统一的聚焦窗格键,聚焦窗格为空(新会话首页)时落 HOME_DRAFT_KEY 由首页输入框接收。
+    // r347: 预览报错统一升级为左侧输入框顶部折叠芯片，绝不向文本框倾倒大段堆栈
     const targetKey = focusedComposerKey(useStore.getState());
-    window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail: { text, append: true, targetKey } }));
+    useStore.getState().addDraftContextChip(targetKey, {
+      kind: 'preview-error',
+      title: `预览报错 (${errors.length})`,
+      subtitle: `${errors.length} 条运行时报错`,
+      snippet: text.slice(0, 4000),
+    });
+    try {
+      window.dispatchEvent(new CustomEvent('cgui:focus-composer', { detail: { key: targetKey } }));
+    } catch { /* ignore */ }
     setOpen(false);
   };
   return (
@@ -361,6 +372,8 @@ export function PreviewIframe({
   strictSandbox = false,
   enableHtmlPicker = false,
   annotateEnabled = false,
+  onAnnotateEnabledChange = null,
+  onOpenInBrowser = null,
   inlineComments = null,
   commentMeta = null,
 }) {
@@ -368,14 +381,11 @@ export function PreviewIframe({
   const frameRef = useRef(null);
   const [errors, setErrors] = useState([]);
   const sigs = useRef(new Set());
-  const [selectedElement, setSelectedElement] = useState(null);
   const [hoverInfo, setHoverInfo] = useState(null);
-  const [badgeRects, setBadgeRects] = useState([]);
   const [vpSize, setVpSize] = useState({ w: 600, h: 400 });
-  const plusHoveredRef = useRef(false);
   const hoverClearTimerRef = useRef(null);
 
-  const canAnnotate = Boolean(enableHtmlPicker && inlineComments);
+  const canAnnotate = Boolean(enableHtmlPicker);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -449,30 +459,46 @@ export function PreviewIframe({
     );
   }, [commentMeta]);
 
-  const targetBadgeItems = useMemo(() => {
-    const list = inlineComments?.comments;
-    if (!Array.isArray(list) || list.length === 0 || !normalizedTargetKey) return [];
-    const items = [];
-    let idx = 0;
-    for (const c of list) {
-      if (!c || !c.elementSelector) continue;
-      const itemKey = normalizeCommentTargetKey(c.targetId || c.filePath || '', c.sourceType || commentMeta?.sourceType || 'file');
-      if (itemKey !== normalizedTargetKey) continue;
-      idx += 1;
-      items.push({ selector: c.elementSelector, index: idx });
+  const visualSession = useVisualAnnotationSession({
+    groupKey: `sandbox-html:${normalizedTargetKey || mountRecord.mountKey}`,
+    hostType: 'sandbox-html',
+    pageTitle: commentMeta?.displayName || 'HTML 预览',
+    filePath: commentMeta?.filePath || '',
+    pageUrl: '',
+    onSwitchToCanvas: onOpenInBrowser || null,
+  });
+  const visualSessionRef = useRef(visualSession);
+  visualSessionRef.current = visualSession;
+  const vpSizeRef = useRef(vpSize);
+  vpSizeRef.current = vpSize;
+
+  // 外层顶栏开关（annotateEnabled）与底部悬浮标注条双向同步（默认收起零打扰）
+  useEffect(() => {
+    if (!canAnnotate) return;
+    if (annotateEnabled && !visualSession.toolbarOpen) {
+      visualSession.openToolbar();
+    } else if (!annotateEnabled && visualSession.toolbarOpen) {
+      visualSession.closeToolbar();
     }
-    return items;
-  }, [inlineComments?.comments, normalizedTargetKey, commentMeta?.sourceType]);
+  }, [canAnnotate, annotateEnabled]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const prevVisualOpenRef = useRef(visualSession.toolbarOpen);
+  useEffect(() => {
+    if (prevVisualOpenRef.current && !visualSession.toolbarOpen) {
+      onAnnotateEnabledChange?.(false);
+    }
+    prevVisualOpenRef.current = visualSession.toolbarOpen;
+  }, [visualSession.toolbarOpen, onAnnotateEnabledChange]);
+
+  const selectToolActive = Boolean(canAnnotate && visualSession.toolbarOpen && visualSession.activeTool === 'select');
 
   // 桥接安全状态机 Refs（同步读写，杜绝闭包陈旧与跨挂载串扰）
   const mountRecordRef = useRef(mountRecord);
   mountRecordRef.current = mountRecord;
   const enableHtmlPickerRef = useRef(enableHtmlPicker);
   enableHtmlPickerRef.current = enableHtmlPicker;
-  const annotateEnabledRef = useRef(Boolean(canAnnotate && annotateEnabled));
-  annotateEnabledRef.current = Boolean(canAnnotate && annotateEnabled);
-  const targetBadgeItemsRef = useRef(targetBadgeItems);
-  targetBadgeItemsRef.current = targetBadgeItems;
+  const selectToolActiveRef = useRef(selectToolActive);
+  selectToolActiveRef.current = selectToolActive;
 
   const expectedUpNonceRef = useRef(null);
   const expectedDownNonceRef = useRef(null);
@@ -505,9 +531,7 @@ export function PreviewIframe({
     clearHoverClearTimer();
     hoverClearTimerRef.current = setTimeout(() => {
       hoverClearTimerRef.current = null;
-      if (!plusHoveredRef.current) {
-        setHoverInfo(null);
-      }
+      setHoverInfo(null);
     }, delayMs);
   }, [clearHoverClearTimer]);
 
@@ -530,11 +554,8 @@ export function PreviewIframe({
     boundRef.current = false;
     pongVerifiedRef.current = false;
     lastSelectRef.current = { selector: '', ts: 0 };
-    plusHoveredRef.current = false;
     clearHoverClearTimer();
-    setSelectedElement(null);
     setHoverInfo(null);
-    setBadgeRects([]);
   }, [clearPingTimer, clearHoverClearTimer, closeActivePort]);
 
   const sendToFrame = useCallback((msg) => {
@@ -635,9 +656,6 @@ export function PreviewIframe({
               clearPingTimer();
               activePingTokenRef.current = null;
               pongVerifiedRef.current = true;
-              if (targetBadgeItemsRef.current.length > 0) {
-                sendToFrame({ type: 'html-picker:sync-badges', items: targetBadgeItemsRef.current });
-              }
             }
             return;
           }
@@ -646,10 +664,14 @@ export function PreviewIframe({
           if (!pongVerifiedRef.current) return;
 
           if (msg.type === 'html-picker:hover') {
+            if (!selectToolActiveRef.current) {
+              setHoverInfo(null);
+              return;
+            }
             if (msg.payload == null) {
               if (msg.reason === 'leave') {
-                if (!plusHoveredRef.current) scheduleHoverClear(160);
-              } else if (!plusHoveredRef.current) {
+                scheduleHoverClear(120);
+              } else {
                 clearHoverClearTimer();
                 setHoverInfo(null);
               }
@@ -660,42 +682,61 @@ export function PreviewIframe({
             return;
           }
 
-          if (msg.type === 'html-picker:badges-rects') {
-            setBadgeRects(sanitizePickerBadgesRects(msg.payload));
-            return;
-          }
-
           if (msg.type === 'html-picker:selected') {
+            if (!selectToolActiveRef.current) return;
             const clean = sanitizePickerSelection(msg.payload);
             if (!clean) return;
             const now = Date.now();
-            if (lastSelectRef.current.selector === clean.selector && now - lastSelectRef.current.ts < 60) {
+            if (lastSelectRef.current.selector === clean.selector && now - lastSelectRef.current.ts < 80) {
               return;
             }
             lastSelectRef.current = { selector: clean.selector, ts: now };
-            setSelectedElement(clean);
+            const curVp = vpSizeRef.current;
+            const w = Math.max(1, curVp.w || 600);
+            const h = Math.max(1, curVp.h || 400);
+            const r = clean.rect;
+            const normRect = r ? {
+              x: Math.max(0, Math.min(1, r.left / w)),
+              y: Math.max(0, Math.min(1, r.top / h)),
+              w: Math.max(0.01, Math.min(1, r.width / w)),
+              h: Math.max(0.01, Math.min(1, r.height / h)),
+            } : { x: 0.45, y: 0.45, w: 0.1, h: 0.08 };
+            void visualSessionRef.current?.addElementItem({
+              selector: clean.selector,
+              tagName: clean.tagName,
+              elementLabel: clean.label || clean.selector,
+              snippet: clean.text || clean.outerHTML || '',
+              computedStyles: clean.computedStyles || [],
+              sensitive: Boolean(clean.sensitive),
+            }, { normRect });
             return;
           }
 
-          if (msg.type === 'html-picker:anchor-rect') {
-            const clean = sanitizePickerAnchorRect(msg.payload);
-            if (!clean) return;
-            setSelectedElement((prev) => (prev && prev.selector === clean.selector ? { ...prev, rect: clean.rect } : prev));
+          if (msg.type === 'html-picker:svg-crop') {
+            const cleanCrop = sanitizePickerSvgCrop(msg.payload);
+            if (cleanCrop) {
+              visualSessionRef.current?.attachSvgCropBySelector(cleanCrop.selector, cleanCrop.dataUrl);
+            }
             return;
           }
 
           if (msg.type === 'html-picker:escape') {
             lastSelectRef.current = { selector: '', ts: 0 };
-            setSelectedElement(null);
+            if (visualSessionRef.current?.activeItemId) {
+              visualSessionRef.current.setActiveItemId(null);
+            } else if (visualSessionRef.current?.activeTool !== null) {
+              visualSessionRef.current.setActiveTool(null);
+            } else if (visualSessionRef.current?.toolbarOpen) {
+              visualSessionRef.current.closeToolbar();
+            }
             sendToFrame({ type: 'html-picker:set-active', selector: '' });
           }
         };
 
         try { port.start(); } catch {}
 
-        // 同步下发当前标注开关与既有 #N 徽标请求（全部可视化浮层在宿主物理隔离层渲染）
-        sendToFrame({ type: 'html-picker:set-mode', enabled: annotateEnabledRef.current });
-        sendToFrame({ type: 'html-picker:sync-badges', items: targetBadgeItemsRef.current });
+        // 仅在激活选元素工具时向沙箱开启 picker，纯浏览默认 false 零打扰
+        sendToFrame({ type: 'html-picker:set-mode', enabled: selectToolActiveRef.current });
 
         // 阶段 1：首绑即启动 1200ms ping-pong 探活（慢外链资源绝不阻塞首屏标注）
         if (preBindLoadSeenRef.current) {
@@ -731,14 +772,11 @@ export function PreviewIframe({
     preBindLoadSeenRef.current = false;
     boundLoadCountRef.current = 0;
     activePingTokenRef.current = null;
-    plusHoveredRef.current = false;
     expectedUpNonceRef.current = mountRecord.upNonce;
     expectedDownNonceRef.current = mountRecord.downNonce;
     setErrors([]);
     sigs.current = new Set();
-    setSelectedElement(null);
     setHoverInfo(null);
-    setBadgeRects([]);
 
     return () => {
       clearPingTimer();
@@ -752,31 +790,16 @@ export function PreviewIframe({
     };
   }, [mountRecord.mountKey, mountRecord.upNonce, mountRecord.downNonce, clearPingTimer, clearHoverClearTimer, closeActivePort]);
 
-  // 切换标注开关仅走 port1 的 set-mode，绝不重建 iframe
+  // 仅当选元素工具激活时才开启沙箱 picker；切工具或关工具条立即关闭，绝不重建 iframe
   useEffect(() => {
-    const active = Boolean(canAnnotate && annotateEnabled);
-    sendToFrame({ type: 'html-picker:set-mode', enabled: active });
-    if (!active) {
+    sendToFrame({ type: 'html-picker:set-mode', enabled: selectToolActive });
+    if (!selectToolActive) {
       lastSelectRef.current = { selector: '', ts: 0 };
-      plusHoveredRef.current = false;
       clearHoverClearTimer();
-      setSelectedElement(null);
       setHoverInfo(null);
       sendToFrame({ type: 'html-picker:set-active', selector: '' });
     }
-  }, [canAnnotate, annotateEnabled, clearHoverClearTimer, sendToFrame]);
-
-  // 同步当前目标 #N 徽标查询至子帧，由子帧回传纯数值坐标交宿主物理隔离覆盖层渲染
-  useEffect(() => {
-    if (!canAnnotate) {
-      setBadgeRects([]);
-      return;
-    }
-    if (targetBadgeItems.length === 0) {
-      setBadgeRects([]);
-    }
-    sendToFrame({ type: 'html-picker:sync-badges', items: targetBadgeItems });
-  }, [canAnnotate, targetBadgeItems, sendToFrame]);
+  }, [selectToolActive, clearHoverClearTimer, sendToFrame]);
 
   // 阶段 2：首载复检（防解析期隐蔽跳转）+ 二次 load 同步不可逆熔断
   const handleIframeLoad = useCallback(() => {
@@ -793,46 +816,12 @@ export function PreviewIframe({
     tripFuse();
   }, [startPingProbe, tripFuse]);
 
-  const closeElementComposer = useCallback(() => {
-    lastSelectRef.current = { selector: '', ts: 0 };
-    setSelectedElement(null);
-    sendToFrame({ type: 'html-picker:set-active', selector: '' });
-  }, [sendToFrame]);
-
-  const buildElementCommentPayload = useCallback((commentText) => {
-    if (!selectedElement) return null;
-    const excerptParts = [];
-    if (selectedElement.text) excerptParts.push(`文本：${selectedElement.text}`);
-    if (selectedElement.outerHTML) excerptParts.push(selectedElement.outerHTML);
-    return {
-      sourceType: commentMeta?.sourceType || 'file',
-      targetId: normalizedTargetKey || commentMeta?.targetId || '',
-      filePath: commentMeta?.filePath || '',
-      displayName: commentMeta?.displayName || 'HTML 预览',
-      startLine: null,
-      endLine: null,
-      lineLabel: selectedElement.label || selectedElement.tagName || '元素',
-      elementSelector: selectedElement.selector,
-      elementTag: selectedElement.tagName,
-      snippet: excerptParts.join('\n'),
-      comment: commentText,
-    };
-  }, [selectedElement, commentMeta, normalizedTargetKey]);
-
-  const composerStyle = useMemo(() => {
-    if (!selectedElement?.rect) return { top: '12px', left: '12px' };
-    const r = selectedElement.rect;
-    const top = Math.max(8, Math.min(r.top + r.height + 8, 220));
-    const left = Math.max(8, Math.min(r.left, 140));
-    return { top: `${Math.round(top)}px`, left: `${Math.round(left)}px` };
-  }, [selectedElement]);
-
   const accentColor = canAnnotate ? readThemeAccentColor() : '#2563eb';
   const overlayW = Math.max(120, vpSize.w || 600);
   const overlayH = Math.max(120, vpSize.h || 400);
 
   const hoverGeometry = useMemo(() => {
-    if (!canAnnotate || !annotateEnabled || !hoverInfo || !hoverInfo.rect) return null;
+    if (!selectToolActive || !hoverInfo || !hoverInfo.rect) return null;
     const r = hoverInfo.rect;
     const visLeft = Math.max(0, r.left);
     const visTop = Math.max(0, r.top);
@@ -844,35 +833,16 @@ export function PreviewIframe({
     const rawPillTop = visTop - 24 >= 4 ? visTop - 24 : visBottom + 4;
     const pillTop = Math.max(4, Math.min(rawPillTop, Math.max(4, overlayH - 24)));
     const pillLeft = Math.max(4, Math.min(visLeft, Math.max(4, overlayW - 180)));
-    const btnSize = 24;
-    let plusLeft = visRight - btnSize + 4;
-    if (plusLeft + btnSize > overlayW - 4) plusLeft = overlayW - btnSize - 4;
-    if (plusLeft < 4) plusLeft = 4;
-    let plusTop = visTop - 10;
-    if (plusTop < 4) plusTop = Math.max(4, visTop + 2);
-    if (plusTop + btnSize > overlayH - 4) plusTop = Math.max(4, overlayH - btnSize - 4);
     return {
       box: { top: visTop, left: visLeft, width: visW, height: visH },
       pill: { top: pillTop, left: pillLeft },
-      plus: { top: plusTop, left: plusLeft },
     };
-  }, [canAnnotate, annotateEnabled, hoverInfo, overlayW, overlayH]);
+  }, [selectToolActive, hoverInfo, overlayW, overlayH]);
 
   const handleContainerPointerLeave = useCallback(() => {
-    plusHoveredRef.current = false;
     clearHoverClearTimer();
     setHoverInfo(null);
   }, [clearHoverClearTimer]);
-
-  const handlePlusClick = useCallback((e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (!hoverInfo) return;
-    sendToFrame({
-      type: 'html-picker:select-hovered',
-      selector: hoverInfo.selector || '',
-    });
-  }, [hoverInfo, sendToFrame]);
 
   return (
     <div
@@ -889,105 +859,45 @@ export function PreviewIframe({
         onLoad={handleIframeLoad}
         className="w-full h-full bg-white border-0 block"
       />
-      {canAnnotate && (badgeRects.length > 0 || hoverGeometry) && (
+      {selectToolActive && hoverGeometry && hoverInfo && (
         <div
           data-testid="html-annotate-overlay"
           className="pointer-events-none absolute inset-0 z-10 overflow-hidden"
         >
-          {badgeRects.map((b) => {
-            const top = Math.max(2, Math.min(overlayH - 22, b.rect.top - 8));
-            const left = Math.max(2, Math.min(overlayW - 30, b.rect.left - 8));
-            return (
-              <div
-                key={`${b.index}:${b.selector}`}
-                data-testid="html-annotate-badge"
-                style={{ top: `${Math.round(top)}px`, left: `${Math.round(left)}px`, backgroundColor: accentColor }}
-                className="pointer-events-none absolute min-w-[20px] h-[18px] px-[5px] rounded-full text-white border-[1.5px] border-white font-mono text-[11px] font-bold leading-[15px] text-center shadow-sm"
-              >
-                #{b.index}
-              </div>
-            );
-          })}
-          {hoverGeometry && hoverInfo && (
-            <>
-              <div
-                data-testid="html-annotate-box"
-                style={{
-                  top: `${Math.round(hoverGeometry.box.top)}px`,
-                  left: `${Math.round(hoverGeometry.box.left)}px`,
-                  width: `${Math.round(hoverGeometry.box.width)}px`,
-                  height: `${Math.round(hoverGeometry.box.height)}px`,
-                  borderColor: accentColor,
-                  backgroundColor: 'rgba(37, 99, 235, 0.08)',
-                }}
-                className="pointer-events-none absolute box-border border-2 rounded"
-              />
-              <div
-                data-testid="html-annotate-label"
-                style={{
-                  top: `${Math.round(hoverGeometry.pill.top)}px`,
-                  left: `${Math.round(hoverGeometry.pill.left)}px`,
-                  backgroundColor: accentColor,
-                }}
-                className="pointer-events-none absolute px-1.5 py-0.5 rounded text-white font-mono text-[11px] font-semibold leading-[1.3] whitespace-nowrap max-w-[260px] truncate shadow-popover"
-              >
-                {hoverInfo.label} · {hoverInfo.width}×{hoverInfo.height}
-              </div>
-              <button
-                type="button"
-                data-testid="html-annotate-plus"
-                aria-label="添加元素评论"
-                title="添加元素评论"
-                onPointerEnter={() => {
-                  plusHoveredRef.current = true;
-                  clearHoverClearTimer();
-                }}
-                onPointerLeave={() => {
-                  plusHoveredRef.current = false;
-                  scheduleHoverClear(160);
-                }}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                }}
-                onClick={handlePlusClick}
-                style={{
-                  top: `${Math.round(hoverGeometry.plus.top)}px`,
-                  left: `${Math.round(hoverGeometry.plus.left)}px`,
-                  width: '24px',
-                  height: '24px',
-                  backgroundColor: accentColor,
-                }}
-                className="pointer-events-auto absolute inline-flex items-center justify-center box-border rounded-md border-[1.5px] border-white text-white font-sans text-[16px] font-bold leading-none cursor-pointer shadow-popover p-0 m-0"
-              >
-                +
-              </button>
-            </>
-          )}
+          <div
+            data-testid="html-annotate-box"
+            style={{
+              top: `${Math.round(hoverGeometry.box.top)}px`,
+              left: `${Math.round(hoverGeometry.box.left)}px`,
+              width: `${Math.round(hoverGeometry.box.width)}px`,
+              height: `${Math.round(hoverGeometry.box.height)}px`,
+              borderColor: accentColor,
+              backgroundColor: 'rgba(37, 99, 235, 0.08)',
+            }}
+            className="pointer-events-none absolute box-border border-2 rounded"
+          />
+          <div
+            data-testid="html-annotate-label"
+            style={{
+              top: `${Math.round(hoverGeometry.pill.top)}px`,
+              left: `${Math.round(hoverGeometry.pill.left)}px`,
+              backgroundColor: accentColor,
+            }}
+            className="pointer-events-none absolute px-1.5 py-0.5 rounded text-white font-mono text-[11px] font-semibold leading-[1.3] whitespace-nowrap max-w-[260px] truncate shadow-popover"
+          >
+            {hoverInfo.label} · {hoverInfo.width}×{hoverInfo.height}
+          </div>
         </div>
       )}
-      {canAnnotate && selectedElement && (
-        <div
-          data-testid="html-preview-comment-popover"
-          data-inline-comment-ui="1"
-          style={composerStyle}
-          className="absolute right-2 z-20 max-w-[360px] shadow-popover rounded-md"
-        >
-          <InlineCommentComposer
-            locationLabel={selectedElement.label || selectedElement.tagName || '元素'}
-            quoteSummary={selectedElement.text || selectedElement.selector}
-            onAdd={(text) => {
-              const payload = buildElementCommentPayload(text);
-              return payload ? inlineComments.addComment(payload) : false;
-            }}
-            onDirectFill={(text) => {
-              const payload = buildElementCommentPayload(text);
-              return payload ? inlineComments.directFillComment(payload) : { ok: false };
-            }}
-            onCancel={closeElementComposer}
-            fillWarning={inlineComments?.fillWarning || ''}
+      {canAnnotate && (
+        <>
+          <VisualAnnotationCanvas
+            session={visualSession}
+            passthroughSelect={true}
+            switchCanvasLabel="在浏览器中打开"
           />
-        </div>
+          <FloatingAnnotationToolbar session={visualSession} />
+        </>
       )}
       <PreviewErrorBadge errors={errors} source={source} />
     </div>
@@ -1619,6 +1529,8 @@ export function PreviewBody({
   isStreaming = false,
   onRequestCodeMode = null,
   annotateEnabled = false,
+  onAnnotateEnabledChange = null,
+  onOpenInBrowser = null,
   inlineComments = null,
   commentMeta = null,
 }) {
@@ -1626,6 +1538,27 @@ export function PreviewBody({
   const effectiveCode = debounced !== undefined ? debounced : code;
 
   if (mode === 'code') {
+    // r347: HTML/源码视图在具备 inlineComments 时提供与代码预览一致的左侧独立 + 槽与右对齐行号评论体验
+    if (inlineComments && commentMeta) {
+      return (
+        <div className={fullscreen ? 'h-full overflow-auto bg-canvas' : 'max-h-[420px] overflow-auto bg-canvas'}>
+          <CommentableCodeLines
+            code={code}
+            filePath={commentMeta.filePath || commentMeta.displayName || `preview.${norm || 'html'}`}
+            displayName={commentMeta.displayName || `preview.${norm || 'html'}`}
+            sourceType={commentMeta.sourceType || 'file'}
+            targetId={commentMeta.targetId || commentMeta.filePath || 'preview'}
+            sessionKey={inlineComments.sessionKey || ''}
+            comments={inlineComments.comments}
+            onAddComment={inlineComments.addComment}
+            onDirectFill={inlineComments.directFillComment}
+            onDeleteComment={inlineComments.deleteComment}
+            fillWarning={inlineComments.fillWarning}
+            variant="explorer"
+          />
+        </div>
+      );
+    }
     // 全屏有纵向空间,保持 h-full 滚动;内联(会话内)长代码折叠首 5 行,复用 CollapsibleCode。
     if (fullscreen) {
       return (
@@ -1656,15 +1589,18 @@ export function PreviewBody({
     );
   }
   const htmlPicker = isHtmlPreviewLang(norm);
+  const effectiveStrictSandbox = Boolean(strictDrawerSandbox || (htmlPicker && commentMeta?.sourceType === 'file'));
   return (
     <PreviewIframe
-      srcDoc={htmlPicker ? undefined : (strictDrawerSandbox ? withStrictDrawerShim(effectiveCode) : withShim(effectiveCode))}
+      srcDoc={htmlPicker ? undefined : (effectiveStrictSandbox ? withStrictDrawerShim(effectiveCode) : withShim(effectiveCode))}
       source={effectiveCode}
       fullscreen={fullscreen}
       iframeKey={iframeKey}
-      strictSandbox={strictDrawerSandbox}
+      strictSandbox={effectiveStrictSandbox}
       enableHtmlPicker={htmlPicker}
       annotateEnabled={htmlPicker ? annotateEnabled : false}
+      onAnnotateEnabledChange={htmlPicker ? onAnnotateEnabledChange : null}
+      onOpenInBrowser={htmlPicker ? onOpenInBrowser : null}
       inlineComments={htmlPicker ? inlineComments : null}
       commentMeta={htmlPicker ? commentMeta : null}
     />
@@ -1720,6 +1656,8 @@ export function ArtifactPreview({
   }, [streamingJsxDefaultCode]);
   const [fullscreen, setFullscreen] = useState(false);
   const [annotateEnabled, setAnnotateEnabled] = useState(false);
+  const [openingBrowser, setOpeningBrowser] = useState(false);
+  const [openBrowserError, setOpenBrowserError] = useState('');
   const debounced = useDebounced(code, 300);
   const isDocked = useStore((s) => s.artifactDock?.artifactId === artifactId);
   const paneSessions = useStore((s) => s.paneSessions);
@@ -1745,6 +1683,41 @@ export function ArtifactPreview({
     filePath: resolvedDisplayFilePath,
     displayName: resolvedDisplayName,
   }), [effectiveCommentScope, resolvedCommentTargetId, resolvedDisplayFilePath, resolvedDisplayName]);
+  const canOpenLocalInBrowser = Boolean(isHtml && filePath && /\.html?$/i.test(filePath));
+  const handleOpenLocalInBrowser = useCallback(async () => {
+    if (!canOpenLocalInBrowser || openingBrowser) return;
+    setOpeningBrowser(true);
+    setOpenBrowserError('');
+    try {
+      const res = await fetch('/api/web-preview/local-file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filePath, workspaceRoot: rootPath || undefined }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok || !data.previewUrl) {
+        setOpenBrowserError(data.error || `无法在浏览器中打开（HTTP ${res.status}）`);
+        return;
+      }
+      window.dispatchEvent(new CustomEvent('cgui:open-in-browser', {
+        detail: {
+          url: data.previewUrl,
+          mode: 'managed',
+          newTab: true,
+          source: 'html-preview',
+          localFileSession: {
+            sessionId: data.sessionId,
+            filePath: data.filePath || filePath,
+            displayName: data.displayName || resolvedDisplayName,
+          },
+        },
+      }));
+    } catch (err) {
+      setOpenBrowserError(`无法在浏览器中打开：${err?.message || '网络异常'}`);
+    } finally {
+      setOpeningBrowser(false);
+    }
+  }, [canOpenLocalInBrowser, openingBrowser, filePath, rootPath, resolvedDisplayName]);
   const foldInline = isDocked && !coexist; // 会话内代码块停靠才折叠;文件浏览器停靠(coexist)不折叠
 
   // BH-1b: 桌面端点"停靠"开右侧 dock(全局单 dock);移动端无横向空间走全屏遮罩。
@@ -1833,6 +1806,19 @@ export function ArtifactPreview({
             <Target size={11} /> 标注元素
           </button>
         )}
+        {canOpenLocalInBrowser && (
+          <button
+            type="button"
+            data-testid="html-open-in-browser-btn"
+            disabled={openingBrowser}
+            onClick={() => void handleOpenLocalInBrowser()}
+            title="在受控浏览器实时画布中打开（支持完整画笔/矩形/文字标注与脱敏整页截图）"
+            className="flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-[#cabba0] hover:text-[#e8e2d6] hover:bg-[#3a342b] transition-colors disabled:opacity-50"
+          >
+            {openingBrowser ? <Loader2 size={11} className="animate-spin" /> : <ExternalLink size={11} />}
+            <span>在浏览器中打开</span>
+          </button>
+        )}
         <CopyButton text={code} />
         {inModal ? (
           <button
@@ -1867,6 +1853,11 @@ export function ArtifactPreview({
     <>
       <div className="my-3 rounded-lg border border-[#3a342b] overflow-hidden">
         {toolbar(false)}
+        {openBrowserError && (
+          <div role="alert" className="px-3 py-1 bg-amber-950/70 border-b border-amber-500/40 text-[0.75rem] text-amber-200 font-body">
+            {openBrowserError}
+          </div>
+        )}
         {isHtml && !externalInlineComments && (
           <InlineCommentSummaryBar
             comments={activeInlineComments.comments}
@@ -1899,6 +1890,8 @@ export function ArtifactPreview({
             isStreaming={isStreaming}
             onRequestCodeMode={() => setMode('code')}
             annotateEnabled={annotateEnabled}
+            onAnnotateEnabledChange={setAnnotateEnabled}
+            onOpenInBrowser={canOpenLocalInBrowser ? handleOpenLocalInBrowser : null}
             inlineComments={isHtml ? activeInlineComments : null}
             commentMeta={isHtml ? htmlCommentMeta : null}
           />
@@ -2000,6 +1993,7 @@ export function ArtifactDock() {
   const [mode, setMode] = useState('preview');
   const [fullscreen, setFullscreen] = useState(false);
   const [annotateEnabled, setAnnotateEnabled] = useState(false);
+  const [openingBrowser, setOpeningBrowser] = useState(false);
   const [iframeKey, setIframeKey] = useState(0);
   const [sessionArtifactsCache, setSessionArtifactsCache] = useState({ key: '', list: null });
   const [width, onDrag] = useResizable({
@@ -2033,6 +2027,35 @@ export function ArtifactDock() {
     filePath: dockFilePath ? normalizeDisplayPath(dockFilePath, dockRootPath) : '',
     displayName: artifactDock?.commentDisplayName || (dockFilePath ? dockFilePath.split(/[/\\]+/).filter(Boolean).pop() : '') || 'HTML 预览',
   }), [dockCommentScope, artifactDock?.commentTargetId, artifactDock?.artifactId, artifactDock?.commentDisplayName, dockFilePath, dockRootPath]);
+  const canOpenDockInBrowser = Boolean(isHtml && dockFilePath && /\.html?$/i.test(dockFilePath));
+  const handleOpenDockInBrowser = useCallback(async () => {
+    if (!canOpenDockInBrowser || openingBrowser) return;
+    setOpeningBrowser(true);
+    try {
+      const res = await fetch('/api/web-preview/local-file', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filePath: dockFilePath, workspaceRoot: dockRootPath || undefined }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok || !data.previewUrl) return;
+      window.dispatchEvent(new CustomEvent('cgui:open-in-browser', {
+        detail: {
+          url: data.previewUrl,
+          mode: 'managed',
+          newTab: true,
+          source: 'html-preview-dock',
+          localFileSession: {
+            sessionId: data.sessionId,
+            filePath: data.filePath || dockFilePath,
+            displayName: data.displayName || dockCommentMeta.displayName,
+          },
+        },
+      }));
+    } catch { /* ignore */ } finally {
+      setOpeningBrowser(false);
+    }
+  }, [canOpenDockInBrowser, openingBrowser, dockFilePath, dockRootPath, dockCommentMeta.displayName]);
 
   useEffect(() => {
     setAnnotateEnabled(false);
@@ -2162,6 +2185,19 @@ export function ArtifactDock() {
             <Target size={11} /> 标注元素
           </button>
         )}
+        {canOpenDockInBrowser && (
+          <button
+            type="button"
+            data-testid="html-open-in-browser-btn"
+            disabled={openingBrowser}
+            onClick={() => void handleOpenDockInBrowser()}
+            title="在受控浏览器实时画布中打开"
+            className="flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] font-body text-[#cabba0] hover:text-[#e8e2d6] hover:bg-[#3a342b] transition-colors whitespace-nowrap disabled:opacity-50"
+          >
+            {openingBrowser ? <Loader2 size={11} className="animate-spin" /> : <ExternalLink size={11} />}
+            <span>在浏览器中打开</span>
+          </button>
+        )}
         {matchedArtifact && !inModal && (
           <button
             type="button"
@@ -2233,6 +2269,8 @@ export function ArtifactDock() {
             quotaExempt={true}
             onRequestCodeMode={() => setMode('code')}
             annotateEnabled={annotateEnabled}
+            onAnnotateEnabledChange={setAnnotateEnabled}
+            onOpenInBrowser={canOpenDockInBrowser ? handleOpenDockInBrowser : null}
             inlineComments={isHtml ? dockInlineComments : null}
             commentMeta={isHtml ? dockCommentMeta : null}
           />

@@ -34,7 +34,7 @@ import {
   resolveAndMigrateFontScale,
   applyFontScaleToDocument,
 } from '../utils/fontScale.js';
-import { createQueueId, firstDrainableIndex, isSteerBarrier, reclaimClaimItem, stripSteerState, queueKeyFor, HOME_DRAFT_KEY, isDraftQueueKey, draftQueueProjectHash, withoutBgSendFields, isDelivered, firstDeliverableIndex, firstSteerableIndex, orderQueue, placeLocal, DELIVERY_UNCONFIRMED } from '../utils/steerQueue.js';
+import { createQueueId, firstDrainableIndex, isSteerBarrier, reclaimClaimItem, stripSteerState, queueKeyFor, HOME_DRAFT_KEY, focusedComposerKey, isDraftQueueKey, draftQueueProjectHash, withoutBgSendFields, isDelivered, firstDeliverableIndex, firstSteerableIndex, orderQueue, placeLocal, DELIVERY_UNCONFIRMED } from '../utils/steerQueue.js';
 import { newDeliveryUuid, deliveryUuids, requestDeliver, requestSteer, requestWithdraw, requestPromote, requestStatus, withdrawResultOf, decideAfterDeliver, decideAfterSteer, decideAfterPromote, decideAfterWithdraw, decideAfterStatus, decideRecheck, RECONCILE_RETRY_MS, RECONCILE_HOLD_LIMIT, RECONCILE_MAX_WAIT_MS, QUEUE_UUIDS_MAX } from '../utils/nativeQueue.js';
 import { isValidContextResponse, shouldReplaceContextCache } from '../utils/contextCache.js';
 import { reducePinned, initialExpandedProjects, toggleExpanded, mergeSessionList, mergeHiddenOrder, DEFAULT_SIDEBAR_FILTERS } from '../utils/projectPanel.js';
@@ -47,6 +47,40 @@ import {
 import { invalidateWorkflowSnapshotCache } from '../utils/workflowView.js';
 import { fetchProviderList } from '../utils/providerListFetch.js';
 import { attachmentMetaForPersistence, attachmentSidecarNotice, draftSidecarBindingsForSessions, recoverAttachmentSidecarBindings, writeDraftAttachmentsMirror, readDraftAttachmentsMirror, moveDraftAttachmentsMirror, findMissingUploads, newDraftAttachmentId } from '../utils/attachments.js';
+import {
+  CONTEXT_CHIP_LIMITS,
+  normalizeContextChip,
+  serializeDraftChipsMirror,
+} from '../utils/contextChips.js';
+import { removeChipWithRestoredGroupSync } from '../utils/contextChipEnvelope.js';
+import { composeAnnotatedImage } from '../utils/canvasCompose.js';
+
+export const EMPTY_CONTEXT_CHIPS = Object.freeze([]);
+const pendingCanvasRecomposes = new Map(); // key -> Set<Promise>
+
+export function registerPendingCanvasRecompose(key, promise) {
+  if (!key || !promise) return;
+  let setForKey = pendingCanvasRecomposes.get(key);
+  if (!setForKey) {
+    setForKey = new Set();
+    pendingCanvasRecomposes.set(key, setForKey);
+  }
+  setForKey.add(promise);
+  promise.finally(() => {
+    setForKey.delete(promise);
+    if (setForKey.size === 0) pendingCanvasRecomposes.delete(key);
+  });
+}
+
+export async function waitForPendingCanvasRecompose(key) {
+  let rounds = 0;
+  while (rounds < 16) {
+    const setForKey = pendingCanvasRecomposes.get(key);
+    if (!setForKey || setForKey.size === 0) return;
+    await Promise.allSettled([...setForKey]);
+    rounds += 1;
+  }
+}
 import { rotatedPaneGenerations } from '../utils/sessionFlowIdentity.js';
 import { createStreamCommit } from '../utils/streamCommit.js';
 import { freeInputHistoryAndRetry } from '../utils/inputHistory.js';
@@ -1715,6 +1749,276 @@ export const useStore = create((set, get) => ({
   // 分屏各格共用这份映射、按各自的键取)。只在内存,含上传中 / 失败项、原始文件对象与预览;
   // 每次改动按键同步写本地存储镜像(utils/attachments.js writeDraftAttachmentsMirror,不含预览与文件内容)。
   draftAttachments: {},
+  // r347: 全站结构化折叠上下文芯片队列（按 permKey 分槽，全局每条消息上限 20 张）
+  draftContextChips: {},
+  // r347: 可视化画布预合成快照缓存（permKey -> { [groupKey]: { cleanBaseBlob, cleanBaseWidth, cleanBaseHeight, itemsSnapshot, compositeBlob, compositeObjectUrl, updatedAt } }，跨会话全局 LRU 上限 6 组）
+  draftCanvasSnapshots: {},
+  // r347: 上下文芯片/配额/只读模式即时提示（{ text, level, at } | null）
+  contextChipNotice: null,
+  setContextChipNotice: (notice) => set({ contextChipNotice: notice ? { ...notice, at: Date.now() } : null }),
+  setDraftContextChips: (key, updater) => {
+    if (!key) return;
+    const all = get().draftContextChips || {};
+    const current = Array.isArray(all[key]) ? all[key] : [];
+    const rawNext = typeof updater === 'function' ? updater(current) : updater;
+    const list = (Array.isArray(rawNext) ? rawNext : [])
+      .map((c) => (c && c.id && c.kind ? c : normalizeContextChip(c)))
+      .filter(Boolean)
+      .slice(0, CONTEXT_CHIP_LIMITS.MAX_CHIPS_PER_MESSAGE);
+    const map = { ...all };
+    if (list.length) map[key] = list;
+    else delete map[key];
+    set({ draftContextChips: map });
+    try {
+      const storageKey = `cgui-draft-context-chips:${key}`;
+      if (list.length) localStorage.setItem(storageKey, serializeDraftChipsMirror(list));
+      else localStorage.removeItem(storageKey);
+    } catch { /* ignore quota */ }
+  },
+  addDraftContextChip: (key, rawChip) => {
+    const targetKey = key || focusedComposerKey(get());
+    if (!targetKey) return { ok: false, reason: 'no-key' };
+    const normalized = normalizeContextChip(rawChip);
+    if (!normalized) return { ok: false, reason: 'invalid' };
+    const all = get().draftContextChips || {};
+    const current = Array.isArray(all[targetKey]) ? all[targetKey] : [];
+    if (current.length >= CONTEXT_CHIP_LIMITS.MAX_CHIPS_PER_MESSAGE) {
+      get().setContextChipNotice({
+        level: 'warning',
+        text: `上下文芯片已达上限（最多 ${CONTEXT_CHIP_LIMITS.MAX_CHIPS_PER_MESSAGE} 张），请先删除已有芯片后再添加`,
+      });
+      return { ok: false, reason: 'quota' };
+    }
+    get().setDraftContextChips(targetKey, [...current, normalized]);
+    return { ok: true, chip: normalized, key: targetKey };
+  },
+  replaceDraftContextChipGroup: (key, groupKey, rawChips) => {
+    const targetKey = key || focusedComposerKey(get());
+    if (!targetKey || !groupKey) return { ok: false, reason: 'no-key' };
+    const all = get().draftContextChips || {};
+    const current = Array.isArray(all[targetKey]) ? all[targetKey] : [];
+    const others = current.filter((c) => c?.groupKey !== groupKey);
+    const quota = Math.max(0, CONTEXT_CHIP_LIMITS.MAX_CHIPS_PER_MESSAGE - others.length);
+    const incoming = (Array.isArray(rawChips) ? rawChips : [])
+      .map((c) => normalizeContextChip({ ...c, groupKey }))
+      .filter(Boolean);
+    const exceeded = incoming.length > quota;
+    const keptIncoming = incoming.slice(0, quota);
+    if (exceeded) {
+      get().setContextChipNotice({
+        level: 'warning',
+        text: `上下文芯片已达上限（最多 ${CONTEXT_CHIP_LIMITS.MAX_CHIPS_PER_MESSAGE} 张），超出部分已跳过`,
+      });
+    }
+    // 保持原组内卡片相对插入位置或追加在末尾
+    const next = [...others, ...keptIncoming];
+    get().setDraftContextChips(targetKey, next);
+    if (keptIncoming.length === 0) {
+      get().removeDraftCanvasSnapshot(targetKey, groupKey);
+    }
+    return { ok: !exceeded, count: keptIncoming.length, quota };
+  },
+  updateDraftContextChip: (key, chipId, patch) => {
+    if (!key || !chipId) return;
+    const all = get().draftContextChips || {};
+    const current = Array.isArray(all[key]) ? all[key] : [];
+    if (!current.some((c) => c?.id === chipId)) return;
+    const next = current.map((c) => {
+      if (c?.id !== chipId) return c;
+      const merged = typeof patch === 'function' ? patch(c) : { ...c, ...patch };
+      return normalizeContextChip(merged) || c;
+    });
+    get().setDraftContextChips(key, next);
+  },
+  removeDraftContextChip: (key, chipId) => {
+    if (!key || !chipId) return null;
+    const all = get().draftContextChips || {};
+    const current = Array.isArray(all[key]) ? all[key] : [];
+    const { nextChips, removed } = removeChipWithRestoredGroupSync(current, chipId);
+    if (!removed) return null;
+    if (removed.cropPreviewUrl && removed.cropPreviewUrl.startsWith('blob:')) {
+      try { URL.revokeObjectURL(removed.cropPreviewUrl); } catch { /* ignore */ }
+    }
+    get().setDraftContextChips(key, nextChips);
+
+    // 若属于某个活跃画布组（groupKey），关画布后在左侧删单张子芯片仍需无残影重合成最新大图
+    if (removed.groupKey) {
+      const gk = removed.groupKey;
+      const remainingGroupChips = nextChips.filter((c) => c?.groupKey === gk);
+      const snap = get().draftCanvasSnapshots?.[key]?.[gk];
+      if (remainingGroupChips.length === 0) {
+        get().removeDraftCanvasSnapshot(key, gk);
+      } else if (snap?.cleanBaseBlob && Array.isArray(snap.itemsSnapshot)) {
+        const remainingIds = new Set(remainingGroupChips.map((c) => c.id));
+        const nextItems = snap.itemsSnapshot.filter((it) => remainingIds.has(it.chipId || it.id));
+        if (nextItems.length === 0) {
+          get().removeDraftCanvasSnapshot(key, gk);
+        } else {
+          // 同步更新 itemsSnapshot 并触发后台无残影重合成（登记 pending promise 供发送前等待）
+          const recomposePromise = composeAnnotatedImage(snap.cleanBaseBlob, nextItems).then((composed) => {
+            const latestSnap = get().draftCanvasSnapshots?.[key]?.[gk];
+            if (!latestSnap) {
+              if (composed?.objectUrl) { try { URL.revokeObjectURL(composed.objectUrl); } catch {} }
+              return;
+            }
+            if (composed) {
+              get().setDraftCanvasSnapshot(key, gk, {
+                ...latestSnap,
+                itemsSnapshot: nextItems,
+                compositeBlob: composed.blob,
+                compositeObjectUrl: composed.objectUrl,
+                updatedAt: Date.now(),
+              });
+            }
+          }).catch(() => {});
+          registerPendingCanvasRecompose(key, recomposePromise);
+        }
+      }
+      // 通知当前仍挂载的画布同步删除该项
+      try {
+        window.dispatchEvent(new CustomEvent('cgui:context-chip-removed', {
+          detail: { key, chipId, groupKey: gk, sourceCommentId: removed.sourceCommentId || null },
+        }));
+      } catch { /* ignore */ }
+    } else if (removed.sourceCommentId) {
+      try {
+        window.dispatchEvent(new CustomEvent('cgui:context-chip-removed', {
+          detail: { key, chipId, groupKey: null, sourceCommentId: removed.sourceCommentId },
+        }));
+      } catch { /* ignore */ }
+    }
+    return removed;
+  },
+  clearDraftContextChips: (key) => {
+    if (!key) return;
+    const current = get().draftContextChips?.[key] || [];
+    for (const c of current) {
+      if (c?.cropPreviewUrl && c.cropPreviewUrl.startsWith('blob:')) {
+        try { URL.revokeObjectURL(c.cropPreviewUrl); } catch { /* ignore */ }
+      }
+    }
+    get().setDraftContextChips(key, []);
+    get().clearDraftCanvasSnapshotsForKey(key);
+    dispatchWindowEventSafe('cgui:context-chips-cleared', { key });
+  },
+  setDraftCanvasSnapshot: (key, groupKey, snap) => {
+    if (!key || !groupKey) return;
+    if (!snap) {
+      get().removeDraftCanvasSnapshot(key, groupKey);
+      return;
+    }
+    const all = get().draftCanvasSnapshots || {};
+    const prevKeyMap = all[key] || {};
+    const prevSnap = prevKeyMap[groupKey];
+    if (prevSnap?.compositeObjectUrl && prevSnap.compositeObjectUrl !== snap.compositeObjectUrl) {
+      try { URL.revokeObjectURL(prevSnap.compositeObjectUrl); } catch { /* ignore */ }
+    }
+    const nextEntry = {
+      ...snap,
+      updatedAt: Number.isFinite(snap.updatedAt) ? snap.updatedAt : Date.now(),
+    };
+    const nextAll = {
+      ...all,
+      [key]: { ...prevKeyMap, [groupKey]: nextEntry },
+    };
+
+    // 跨会话全局 LRU 上限 6 组：超限时淘汰最久未用组并严格 revokeObjectURL
+    const flat = [];
+    for (const [k, gm] of Object.entries(nextAll)) {
+      if (!gm || typeof gm !== 'object') continue;
+      for (const [gk, entry] of Object.entries(gm)) {
+        if (!entry) continue;
+        flat.push({ k, gk, updatedAt: entry.updatedAt || 0, entry });
+      }
+    }
+    if (flat.length > CONTEXT_CHIP_LIMITS.MAX_CANVAS_SNAPSHOT_LRU) {
+      flat.sort((a, b) => a.updatedAt - b.updatedAt);
+      const excess = flat.length - CONTEXT_CHIP_LIMITS.MAX_CANVAS_SNAPSHOT_LRU;
+      for (let i = 0; i < excess; i += 1) {
+        const victim = flat[i];
+        if (victim.k === key && victim.gk === groupKey) continue;
+        if (victim.entry?.compositeObjectUrl) {
+          try { URL.revokeObjectURL(victim.entry.compositeObjectUrl); } catch { /* ignore */ }
+        }
+        const cloneKm = { ...(nextAll[victim.k] || {}) };
+        delete cloneKm[victim.gk];
+        if (Object.keys(cloneKm).length === 0) delete nextAll[victim.k];
+        else nextAll[victim.k] = cloneKm;
+      }
+    }
+    set({ draftCanvasSnapshots: nextAll });
+  },
+  removeDraftCanvasSnapshot: (key, groupKey) => {
+    if (!key || !groupKey) return;
+    const all = get().draftCanvasSnapshots || {};
+    const prevKeyMap = all[key];
+    if (!prevKeyMap || !prevKeyMap[groupKey]) return;
+    const oldSnap = prevKeyMap[groupKey];
+    if (oldSnap?.compositeObjectUrl) {
+      try { URL.revokeObjectURL(oldSnap.compositeObjectUrl); } catch { /* ignore */ }
+    }
+    const nextKeyMap = { ...prevKeyMap };
+    delete nextKeyMap[groupKey];
+    const nextAll = { ...all };
+    if (Object.keys(nextKeyMap).length === 0) delete nextAll[key];
+    else nextAll[key] = nextKeyMap;
+    set({ draftCanvasSnapshots: nextAll });
+  },
+  clearDraftCanvasSnapshotsForKey: (key) => {
+    if (!key) return;
+    const all = get().draftCanvasSnapshots || {};
+    const prevKeyMap = all[key];
+    if (!prevKeyMap) return;
+    for (const snap of Object.values(prevKeyMap)) {
+      if (snap?.compositeObjectUrl) {
+        try { URL.revokeObjectURL(snap.compositeObjectUrl); } catch { /* ignore */ }
+      }
+    }
+    const nextAll = { ...all };
+    delete nextAll[key];
+    set({ draftCanvasSnapshots: nextAll });
+  },
+  migrateDraftContextChips: (fromKey, toKey) => {
+    if (!fromKey || !toKey || fromKey === toKey) return;
+    const allChips = get().draftContextChips || {};
+    const moving = Array.isArray(allChips[fromKey]) ? allChips[fromKey] : [];
+    if (moving.length > 0) {
+      const existing = Array.isArray(allChips[toKey]) ? allChips[toKey] : [];
+      const seen = new Set(existing.map((c) => c?.id));
+      const merged = [...moving.filter((c) => !seen.has(c?.id)), ...existing].slice(0, CONTEXT_CHIP_LIMITS.MAX_CHIPS_PER_MESSAGE);
+      const nextChips = { ...allChips, [toKey]: merged };
+      delete nextChips[fromKey];
+      set({ draftContextChips: nextChips });
+      try {
+        localStorage.setItem(`cgui-draft-context-chips:${toKey}`, serializeDraftChipsMirror(merged));
+        localStorage.removeItem(`cgui-draft-context-chips:${fromKey}`);
+      } catch { /* ignore */ }
+    }
+    const allSnaps = get().draftCanvasSnapshots || {};
+    if (allSnaps[fromKey]) {
+      const nextSnaps = {
+        ...allSnaps,
+        [toKey]: { ...(allSnaps[toKey] || {}), ...allSnaps[fromKey] },
+      };
+      delete nextSnaps[fromKey];
+      set({ draftCanvasSnapshots: nextSnaps });
+    }
+  },
+  restoreDraftContextChips: (key) => {
+    if (!key) return;
+    const existing = get().draftContextChips?.[key];
+    if (Array.isArray(existing) && existing.length > 0) return;
+    try {
+      const raw = localStorage.getItem(`cgui-draft-context-chips:${key}`);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed) || parsed.length === 0) return;
+      const restored = parsed.map((c) => normalizeContextChip(c)).filter(Boolean);
+      if (restored.length > 0) {
+        get().setDraftContextChips(key, restored);
+      }
+    } catch { /* ignore */ }
+  },
   // 整份改写某个会话键下的附件:输入框添加、移除、回填、发送后清空都走这里,键由调用方显式给出。
   setDraftAttachments: (key, updater) => {
     if (!key) return;

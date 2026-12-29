@@ -97,9 +97,71 @@ function resolveUploadType(mime, name) {
 // base64 膨胀 ~33%,撞上全局 `express.json({limit:'25mb'})`(且全量进内存)。修:非 JSON 请求
 // 走**原始字节流式上传**——前端直接把 File 当 body 发(Content-Type 非 json),express.json 不解析、
 // 不受 25mb 限,这里流式写盘(低内存),仅设一个宽松硬上限防撑爆磁盘。JSON dataUrl 老路保留兼容粘贴。
+function parseMultipartSingleFile(rawBuf, contentTypeHeader) {
+  const m = String(contentTypeHeader || '').match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  if (!m) return null;
+  const boundary = `--${m[1] || m[2]}`;
+  const bBuf = Buffer.from(boundary, 'latin1');
+  const sepBuf = Buffer.from('\r\n\r\n', 'latin1');
+  let offset = rawBuf.indexOf(bBuf);
+  while (offset >= 0) {
+    const partStart = offset + bBuf.length;
+    if (rawBuf.subarray(partStart, partStart + 2).toString('latin1') === '--') break;
+    const next = rawBuf.indexOf(bBuf, partStart);
+    if (next < 0) break;
+    const part = rawBuf.subarray(partStart + 2, next - 2);
+    const hEnd = part.indexOf(sepBuf);
+    if (hEnd >= 0) {
+      const head = part.subarray(0, hEnd).toString('utf8');
+      const fnMatch = head.match(/filename="([^"]+)"/i);
+      if (fnMatch) {
+        const ctMatch = head.match(/content-type:\s*([^\r\n;]+)/i);
+        return {
+          filename: fnMatch[1],
+          mime: (ctMatch ? ctMatch[1] : 'application/octet-stream').trim().toLowerCase(),
+          data: part.subarray(hEnd + 4),
+        };
+      }
+    }
+    offset = next;
+  }
+  return null;
+}
+
 const RAW_MAX = 500 * 1024 * 1024; // 500MB 硬上限
+const MULTIPART_MAX = 25 * 1024 * 1024; // 25MB multipart 单文件上限
 router.post('/upload', async (req, res) => {
   const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (ct.startsWith('multipart/form-data')) {
+    try {
+      const chunks = [];
+      let bytes = 0;
+      await new Promise((resolveP, rejectP) => {
+        req.on('data', (c) => {
+          bytes += c.length;
+          if (bytes > MULTIPART_MAX) {
+            req.destroy(new Error('file too large (>25MB)'));
+            return;
+          }
+          chunks.push(c);
+        });
+        req.on('end', resolveP);
+        req.on('error', rejectP);
+      });
+      const parsed = parseMultipartSingleFile(Buffer.concat(chunks), req.headers['content-type']);
+      if (!parsed) return res.status(400).json({ error: 'multipart file field required' });
+      const uploadType = resolveUploadType(parsed.mime, parsed.filename);
+      if (!uploadType) return res.status(415).json({ error: `unsupported mime: ${parsed.mime || '(none)'}` });
+      await mkdir(UPLOAD_DIR, { recursive: true });
+      const filename = `${randomUUID()}.${uploadType.ext}`;
+      const fullPath = join(UPLOAD_DIR, filename);
+      await writeFile(fullPath, parsed.data);
+      return res.json({ path: fullPath, url: fullPath, bytes: parsed.data.length, mime: parsed.mime, kind: uploadType.kind });
+    } catch (err) {
+      const tooBig = /too large/i.test(err.message || '');
+      return res.status(tooBig ? 413 : 500).json({ error: err.message || '上传失败' });
+    }
+  }
   if (!ct.includes('application/json')) {
     try {
       const name = decodeURIComponent(String(req.headers['x-upload-name'] || 'file'));

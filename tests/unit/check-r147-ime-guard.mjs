@@ -160,6 +160,10 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/WorkBrowserPanel.jsx', what: '工作浏览器侧栏安全评论输入框(r331b)', anchor: 'data-testid="mb-sidebar-comment-input"', action: 'submitSidebarComment()' },
   { file: 'client/src/components/WorkBrowserPanel.jsx', what: '工作浏览器评论行内编辑输入框(r331b)', anchor: 'data-testid="mb-edit-comment-input"', action: 'submitEditAnnotation()' },
   { file: 'client/src/components/PermissionPrompt.jsx', what: '子代理审批拒绝修改意见输入框(r344)', anchor: 'data-testid="subagent-reject-reason"', action: 'submitRejectWithReason()' },
+  { file: 'client/src/components/ComposerContextChips.jsx', what: '输入框上下文折叠芯片说明编辑框(r347)', anchor: 'data-testid="composer-chip-note-input"', action: 'commitNoteAndClose()' },
+  { file: 'client/src/components/VisualAnnotationCanvas.jsx', what: '可视化画布文字工具输入框(r347)', anchor: 'data-testid="visual-anno-text-input"', action: 'commitTextAnnotation()' },
+  { file: 'client/src/components/VisualAnnotationCanvas.jsx', what: '可视化画布就地批注气泡输入框(r347)', anchor: 'data-testid="visual-anno-bubble-input"', action: 'commitBubbleNote()' },
+  { file: 'client/src/components/MarkdownBlockComment.jsx', what: 'Markdown 块级内嵌评论卡输入框(r347)', anchor: 'data-testid="inline-comment-input"', action: 'submitBlockComment()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
@@ -192,6 +196,9 @@ const K5_LISTENERS = [
   { file: 'client/src/components/BrowserAnnotationOverlay.jsx', what: '统一浏览器 1A 就地评论浮层 Esc 取消(r338)', within: 'export function BrowserCommentPopover(', anchor: 'const onEsc = (e) =>', action: 'onCloseRef.current?.()' },
   { file: 'client/src/components/WorkBrowserPanel.jsx', what: '统一浏览器地址栏 Esc 还原(r338)', within: 'export function WorkBrowserPanel(', anchor: 'const onUrlEsc = (e) =>', action: 'setAddressInput(' },
   { file: 'client/src/components/BrowserImportModal.jsx', what: '工作浏览器本机资料导入对话框 Esc 关闭(r331b)', anchor: 'const onEsc = (e) =>', action: 'onCloseRef.current?.()' },
+  { file: 'client/src/components/ComposerContextChips.jsx', what: '上下文折叠芯片预览浮层 Esc 关闭(r347)', within: 'export function ComposerContextChips(', anchor: 'const onEsc = (e) =>', action: 'setOpenChipId(null)' },
+  { file: 'client/src/components/MarkdownBlockComment.jsx', what: 'Markdown 块级评论卡 Esc 关闭(r347)', within: 'function MarkdownInlineCommentCard(', anchor: 'const onEsc = (e) =>', action: 'onCancelRef.current?.()' },
+  { file: 'client/src/hooks/useVisualAnnotationSession.js', what: '可视化标注会话 5 级单层 Esc 退场(r347)', within: 'export function useVisualAnnotationSession(', anchor: 'const onKeyDown = (e) =>', action: 'setToolbarOpen(false)' },
 ];
 const GUARD_NATIVE = 'isImeKeydown(e)';
 for (const site of K5_LISTENERS) {
