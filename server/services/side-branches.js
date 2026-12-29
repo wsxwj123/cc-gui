@@ -69,6 +69,8 @@ const RESIDENT_MODE_MAX = 2048;
 const residentConfirmedModeBySid = new Map(); // sidLower -> mode
 const pendingTightenByParentByHome = new Map(); // homeKey -> Map<parentIdLower, { count, mode }>
 const tightenedBranchBarrierByHome = new Map(); // homeKey -> Map<branchIdLower, mode>
+// r345: 跨文件因果一致性临时叠加（messages.json 原子落盘前同步置入，recordNotifyOutcome 落盘或异常退出时按 token 清除）
+const pendingNotifyStatusByHome = new Map(); // homeKey -> Map<branchSidLower, { token, status }>
 // 记录支线 notifyParent 从 false 切为 true 的时刻：防止在已产出 result 的 4s 去抖窗口内打开开关时追溯补发上一回合。
 const notifyEnabledAtBySid = new Map();
 
@@ -209,6 +211,23 @@ export function getResidentAuthoritativeMode(sessionId) {
   return getConfirmedSessionMode(sessionId) ?? residentConfirmedModeBySid.get(sessionId.toLowerCase()) ?? null;
 }
 
+export function setPendingNotifyStatus(sessionId, status, token, homeKey = currentHomeKey()) {
+  if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return;
+  const cleaned = cleanNotifyStatus(status);
+  if (!cleaned) return;
+  const map = getHomeMap(pendingNotifyStatusByHome, homeKey);
+  map.set(sessionId.toLowerCase(), { token, status: cleaned });
+}
+
+export function clearPendingNotifyStatus(sessionId, token, homeKey = currentHomeKey()) {
+  if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return;
+  const map = pendingNotifyStatusByHome.get(homeKey);
+  if (!map) return;
+  const key = sessionId.toLowerCase();
+  if (map.get(key)?.token === token) map.delete(key);
+  if (map.size === 0) pendingNotifyStatusByHome.delete(homeKey);
+}
+
 function applyBarrierToRecord(rec, homeKey = currentHomeKey()) {
   if (!rec) return null;
   const sid = typeof rec.sessionId === 'string' ? rec.sessionId.toLowerCase() : '';
@@ -221,7 +240,11 @@ function applyBarrierToRecord(rec, homeKey = currentHomeKey()) {
   const tightMode = brMode
     || (pEntry && pEntry.count > 0 ? pEntry.mode : null)
     || (pAuthMode && permissionClass(pAuthMode) === 'guarded' ? pAuthMode : null);
-  const out = { ...rec, lastNotifyStatus: rec.lastNotifyStatus ? { ...rec.lastNotifyStatus } : null };
+  const pendingNotify = sid ? pendingNotifyStatusByHome.get(homeKey)?.get(sid)?.status : null;
+  const out = {
+    ...rec,
+    lastNotifyStatus: pendingNotify ? { ...pendingNotify } : (rec.lastNotifyStatus ? { ...rec.lastNotifyStatus } : null),
+  };
   if (tightMode) {
     out.maxPermissionClass = 'guarded';
     if (permissionClass(out.parentPermissionMode) === 'permissive') {
@@ -1219,6 +1242,8 @@ export async function onSideBranchTurnEnd(info) {
       return;
     }
     branch = latest;
+    const pendingToken = Symbol('notify-status');
+    const homeKeyForTurn = currentHomeKey();
     sideBranchCooldownInFlight.add(latest.sessionId);
     try {
       const [branchTitle, parentTitle] = await Promise.all([
@@ -1235,9 +1260,18 @@ export async function onSideBranchTurnEnd(info) {
         branchTitle: branchTitle || '支线会话',
         parentTitle: parentTitle || null,
         parentProjectDir: info.cwd || null,
+        onPreparedOutcome: (prepared) => {
+          setPendingNotifyStatus(branch.sessionId, prepared, pendingToken, homeKeyForTurn);
+        },
+        onPreparedRollback: () => {
+          clearPendingNotifyStatus(branch.sessionId, pendingToken, homeKeyForTurn);
+        },
       });
 
       const deliveredSuccess = reportRes.state === 'delivered' || reportRes.state === 'queued' || reportRes.state === 'card';
+      if (!deliveredSuccess) {
+        clearPendingNotifyStatus(branch.sessionId, pendingToken, homeKeyForTurn);
+      }
       await recordNotifyOutcome({
         state: reportRes.state,
         reason: reportRes.reason ?? null,
@@ -1245,6 +1279,7 @@ export async function onSideBranchTurnEnd(info) {
         deliveredSuccess,
       });
     } finally {
+      clearPendingNotifyStatus(branch.sessionId, pendingToken, homeKeyForTurn);
       sideBranchCooldownInFlight.delete(branch.sessionId);
     }
   } catch (e) {
@@ -1284,4 +1319,5 @@ export function _resetSideBranchesCacheForTest() {
   residentConfirmedModeBySid.clear();
   pendingTightenByParentByHome.clear();
   tightenedBranchBarrierByHome.clear();
+  pendingNotifyStatusByHome.clear();
 }

@@ -1270,6 +1270,8 @@ export async function sendSideBranchReport({
   branchTitle = '支线会话',
   parentTitle = null,
   parentProjectDir = null,
+  onPreparedOutcome = null,
+  onPreparedRollback = null,
 } = {}) {
   if (!readXsEnabledSync()) {
     return { state: 'skipped', reason: 'XS_DISABLED', messageId: null };
@@ -1387,6 +1389,14 @@ export async function sendSideBranchReport({
         };
         messages.push(m);
         tx.putBody(m.id, message);
+        // 纯内存同步回调（零 await、禁入写锁）：确保 messages.json rename 可见前，侧栏/GET 即可读到一致的 lastNotifyStatus
+        if (typeof onPreparedOutcome === 'function') {
+          const preparedState = route.status === 'pending'
+            ? 'card'
+            : (route.status === 'queued' ? 'queued' : 'delivered');
+          const preparedReason = route.status === 'pending' ? (route.heldReason ?? null) : null;
+          onPreparedOutcome({ state: preparedState, reason: preparedReason, messageId: m.id, at: createdAt });
+        }
         return {
           full: false,
           disabled: false,
@@ -1395,6 +1405,9 @@ export async function sendSideBranchReport({
         };
       });
     } catch (e) {
+      if (typeof onPreparedRollback === 'function') {
+        try { onPreparedRollback(); } catch {}
+      }
       console.warn(`[xsession] 支线自动汇报写盘失败 sid=${fromSid}: ${e?.cause?.code || e?.code || e?.name || 'ERR'}`);
       return { state: 'failed', reason: 'STORAGE_WRITE_FAILED', messageId: null };
     }

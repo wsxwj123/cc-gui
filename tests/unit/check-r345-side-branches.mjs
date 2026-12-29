@@ -30,6 +30,9 @@ import {
   detachChildrenOf,
   sweepMissingSideBranches,
   getResidentAuthoritativeMode,
+  listSideBranches,
+  setPendingNotifyStatus,
+  clearPendingNotifyStatus,
   onSideBranchModeChange,
   onSideBranchTurnStart,
   _resetSideBranchesCacheForTest,
@@ -1694,6 +1697,54 @@ test('R6回归：parseSummaryStdout 拦截全部异常 JSON / 错误帧，sliceT
       { sessionId: bid, parentSessionId: pid, maxPermissionClass: 'permissive', noTools: false },
       { chosenMode: 'bypassPermissions', receiptMode: 'bypassPermissions', slotNoTools: false },
     ), true);
+  } finally {
+    process.env.HOME = prevHome;
+    _resetSideBranchesCacheForTest();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('T24因果一致性回归：pendingNotifyStatus 在持久化完成前即对同步/列表查询可见且按 token 精准清理', async () => {
+  const prevHome = process.env.HOME;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-t24-causal-'));
+  process.env.HOME = tmpHome;
+  _resetSideBranchesCacheForTest();
+
+  try {
+    const parentId = randomUUID();
+    const branchId = randomUUID();
+    await registerSideBranch({
+      sessionId: branchId,
+      parentSessionId: parentId,
+      forkedFromSessionId: parentId,
+      projectHash: 'p-t24',
+      parentPermissionMode: 'default',
+      maxPermissionClass: 'guarded',
+      notifyParent: true,
+      noTools: false,
+    });
+    assert.equal(getSideBranchSync(branchId).lastNotifyStatus, null);
+
+    // 1) 在持久化完成前同步写入 pendingNotifyStatus -> getSideBranchSync 与 listSideBranches 立即一致可见
+    const tok1 = Symbol('turn-1');
+    const st1 = { state: 'card', reason: 'class-mismatch', messageId: randomUUID(), at: new Date().toISOString() };
+    setPendingNotifyStatus(branchId, st1, tok1);
+    assert.deepEqual(getSideBranchSync(branchId).lastNotifyStatus, st1);
+    const listed = await listSideBranches({ projectHash: 'p-t24', parentSessionId: parentId });
+    assert.deepEqual(listed[branchId]?.lastNotifyStatus, st1);
+
+    // 2) 后发回合覆盖 token 后，前发回合的清理不得误清后发回合状态
+    const tok2 = Symbol('turn-2');
+    const st2 = { state: 'queued', reason: null, messageId: randomUUID(), at: new Date().toISOString() };
+    setPendingNotifyStatus(branchId, st2, tok2);
+    clearPendingNotifyStatus(branchId, tok1);
+    assert.deepEqual(getSideBranchSync(branchId).lastNotifyStatus, st2);
+
+    // 3) 异常回滚/持久化完成后以正确 token 精准清理，不留脏态
+    clearPendingNotifyStatus(branchId, tok2);
+    assert.equal(getSideBranchSync(branchId).lastNotifyStatus, null);
+    const listedAfter = await listSideBranches({ projectHash: 'p-t24', parentSessionId: parentId });
+    assert.equal(listedAfter[branchId]?.lastNotifyStatus, null);
   } finally {
     process.env.HOME = prevHome;
     _resetSideBranchesCacheForTest();
