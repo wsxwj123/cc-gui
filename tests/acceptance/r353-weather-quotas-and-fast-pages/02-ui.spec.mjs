@@ -170,7 +170,16 @@ test('U02 [M2-用量页多 Provider 刷新、2s 防抖不弹错、官方控制�
         });
         return;
       }
-      // 第二次强刷模拟后端 500，验证错误卡与重试按钮
+      // 第二次强刷进入后端 500 故障态，验证错误卡与重试按钮
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ ok: false, error: '模拟接口异常' }),
+      });
+      return;
+    }
+
+    if (forceClickCount >= 2) {
       await route.fulfill({
         status: 500,
         contentType: 'application/json',
@@ -258,12 +267,20 @@ test('U03 [M3-数据与归档页单请求聚合 GET /api/sessions/archived] 仅�
   expect(archivedReqs.length, `本机打开「数据与归档」须仅发 1 次 GET /api/sessions/archived，实测 ${archivedReqs.length} 次`).toBe(1);
   expect(perProjectSessionReqs.length, '不得再按工作区逐个扇出旧归档查询').toBe(0);
 
-  // 点击一键恢复 1 条归档会话后该条自归档列表移除
-  const row = panel.locator('div, li, tr').filter({ hasText: arch1.title }).first();
+  // 点击一键恢复 1 条归档会话后该条自归档列表移除（精准定位最内层含 arch1 标题与恢复按钮的归档行，避免命中外层设置容器）
+  const row = panel
+    .locator('div, li, tr')
+    .filter({ hasText: arch1.title })
+    .filter({ has: page.getByRole('button', { name: /恢复|取消归档/ }) })
+    .filter({ hasNotText: arch2.title })
+    .filter({ hasNotText: arch3.title })
+    .last();
   const restoreBtn = row.getByRole('button', { name: /恢复|取消归档/ }).first();
   await expect(restoreBtn, '归档会话行须含恢复按钮').toBeVisible({ timeout: 6_000 });
   await restoreBtn.click();
-  await expect(panel.getByText(arch1.title), '恢复后该条目须从归档列表消失').toBeHidden({ timeout: 8_000 });
+  await expect(row, '恢复后该条目须从归档列表消失').toHaveCount(0, { timeout: 8_000 });
+  await expect(panel.getByText(arch2.title).first(), '恢复 arch1 后 arch2 须仍在归档列表中').toBeVisible({ timeout: 6_000 });
+  await expect(panel.getByText(arch3.title).first(), '恢复 arch1 后 arch3 须仍在归档列表中').toBeVisible({ timeout: 6_000 });
 
   await closeSettingsModal(page);
 });
@@ -376,33 +393,47 @@ test('U06 [M3-扩展市场零人为延迟、海外技能并发上限 ≤3 与快
   });
 
   await bootApp(page, srv.base, { cleanStorage: true });
-  const panel = await openSettingsModal(page, 'plugins');
+  const panel = await openSettingsModal(page, 'extensions');
 
-  // 1) 空词浏览扩展市场「插件」页：点击后首请求在 <300ms 内发出（消除 350–400ms 人为防抖等待）
-  const tPlugin = Date.now();
-  const marketTab = panel.getByRole('tab', { name: /市场|浏览|发现|插件/ }).first()
-    .or(panel.getByRole('button', { name: /扩展市场|插件市场|发现/ }).first());
-  if (await marketTab.count() > 0 && await marketTab.isVisible()) {
+  // 1) 进入「扩展 → 插件」市场并切至内部「插件」页签：空词浏览首请求须 <320ms 发出（消除 350–400ms 人为防抖等待）
+  const pluginButtons = panel
+    .getByRole('tab', { name: '插件', exact: true })
+    .or(panel.getByRole('button', { name: '插件', exact: true }));
+  await expect(pluginButtons.first(), '「扩展」页签顶部须展示「插件」子页签').toBeVisible({ timeout: 6_000 });
+  let tPlugin = Date.now();
+  await pluginButtons.first().click();
+
+  // 扩展 → 插件视图内嵌扩展市场（默认落点可能在其内部「技能」子页签），若存在内层「插件」/「市场」入口则点选触发 /api/plugins/available
+  const innerPluginTab = pluginButtons.nth(1);
+  const marketTab = panel.getByRole('tab', { name: /扩展市场|插件市场|市场|浏览|发现/ }).first()
+    .or(panel.getByRole('button', { name: /扩展市场|插件市场|市场|浏览|发现/ }).first());
+  if (pluginReqAt === null && await innerPluginTab.isVisible({ timeout: 1_500 }).catch(() => false)) {
+    tPlugin = Date.now();
+    await innerPluginTab.click();
+  } else if (pluginReqAt === null && await marketTab.isVisible({ timeout: 250 }).catch(() => false)) {
+    tPlugin = Date.now();
     await marketTab.click();
   }
   await expect.poll(() => pluginReqAt !== null, { timeout: 3_000, message: '打开插件市场应立即发起空词请求 /api/plugins/available' }).toBe(true);
   expect(pluginReqAt - tPlugin, `插件市场空词请求不得有 350–400ms 人为防抖等待，实测延迟 ${pluginReqAt - tPlugin}ms`).toBeLessThan(320);
 
-  // 2) 切至技能源（若存在全部海外源入口）检验最大在途并发严格 ≤ 3
-  const skillsTab = panel.getByRole('tab', { name: /技能|Skills/i }).first()
-    .or(panel.getByRole('button', { name: /技能|Skills/i }).first());
-  if (await skillsTab.count() > 0 && await skillsTab.isVisible()) {
-    await skillsTab.click();
-    const allOverseas = panel.getByRole('button', { name: /全部海外源|全部官方源|海外/ }).first();
-    if (await allOverseas.count() > 0 && await allOverseas.isVisible()) {
-      await allOverseas.click();
-    }
-    await sleep(600);
-    expect(maxInFlightSkills, `海外技能前端最大并发请求数必须严格 ≤ 3，实测 ${maxInFlightSkills}`).toBeLessThanOrEqual(3);
+  // 2) 切至扩展市场内部「技能」子页签并点击「海外全部源」，检验最大在途并发严格 ≤ 3
+  const skillButtons = panel
+    .getByRole('tab', { name: '技能', exact: true })
+    .or(panel.getByRole('button', { name: '技能', exact: true }));
+  const targetSkillsTab = (await skillButtons.count()) >= 2 ? skillButtons.nth(1) : skillButtons.first();
+  await expect(targetSkillsTab, '扩展市场须展示「技能」子页签').toBeVisible({ timeout: 6_000 });
+  await targetSkillsTab.click();
+  const allOverseas = panel.getByRole('button', { name: /海外全部源|全部海外源|全部官方源|海外/ }).first();
+  if (await allOverseas.isVisible({ timeout: 1_500 }).catch(() => false)) {
+    await allOverseas.click();
   }
+  await expect.poll(() => totalSkillsReqs > 0, { timeout: 3_000, message: '切换「海外全部源」须发起 /api/skills/official 请求' }).toBe(true);
+  await sleep(600);
+  expect(maxInFlightSkills, `海外技能前端最大并发请求数必须严格 ≤ 3，实测 ${maxInFlightSkills}`).toBeLessThanOrEqual(3);
 
-  // 3) 慢请求在途时连续快速切换 5 个设置页签并立即关闭，验证订阅取消隔离且零报错
-  for (const tabId of ['mcp', 'usage', 'runtime', 'data', 'about', 'plugins']) {
+  // 3) 慢请求在途时连续快速切换 6 个一级设置页签并立即关闭，验证订阅取消隔离且零报错
+  for (const tabId of ['extensions', 'usage', 'runtime', 'data', 'about', 'extensions']) {
     await panel.getByTestId(`settings-tab-${tabId}`).first().click();
     await sleep(30);
   }
