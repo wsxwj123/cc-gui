@@ -462,9 +462,13 @@ export async function startIsolatedServer({
       cj.projects[dir] = { ...(cj.projects[dir] || {}), hasTrustDialogAccepted: true };
       fs.writeFileSync(claudeJsonFile, `${JSON.stringify(cj, null, 2)}\n`);
       const trustFile = path.join(home, '.claude-gui', 'workspace-trust.json');
-      let tObj = { trusted: [] };
-      try { tObj = JSON.parse(fs.readFileSync(trustFile, 'utf8')); } catch { /* 忽略 */ }
-      if (!tObj.trusted.includes(dir)) tObj.trusted.push(dir);
+      let tObj = {};
+      try {
+        const parsed = JSON.parse(fs.readFileSync(trustFile, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) tObj = parsed;
+      } catch { /* 忽略 */ }
+      if (!Array.isArray(tObj.ccGui)) tObj.ccGui = [];
+      if (!tObj.ccGui.includes(dir)) tObj.ccGui.push(dir);
       fs.writeFileSync(trustFile, `${JSON.stringify(tObj, null, 2)}\n`);
       return { cwd: dir, hash, pDir, name: path.basename(dir) };
     },

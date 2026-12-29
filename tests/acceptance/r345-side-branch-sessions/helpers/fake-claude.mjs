@@ -365,7 +365,119 @@ function emitAssistantBlocks(content, { stopReason = 'end_turn', writeToDisk = t
   return msgUuid;
 }
 
-/** 经公开标准 MCP JSON-RPC 2.0 协议调用注入到 --mcp-config 的 ccgui-sessions MCP 工具。 */
+const pendingControlRequests = new Map();
+const initializedSdkMcpServers = new Set();
+const sdkMcpServersFromInit = new Set();
+let controlReqSeq = 0;
+let jsonRpcSeq = 0;
+
+function rejectAllPendingControlRequests(reason) {
+  for (const [reqId, entry] of pendingControlRequests.entries()) {
+    clearTimeout(entry.timer);
+    pendingControlRequests.delete(reqId);
+    entry.reject(new Error(reason));
+  }
+}
+
+function sendControlRequest(request, timeoutMs = 15_000) {
+  return new Promise((resolve, reject) => {
+    controlReqSeq += 1;
+    const requestId = `fake_cli_req_${controlReqSeq}_${crypto.randomBytes(4).toString('hex')}`;
+    const timer = setTimeout(() => {
+      if (!pendingControlRequests.has(requestId)) return;
+      pendingControlRequests.delete(requestId);
+      reject(new Error(`Control request timeout (${request?.subtype || 'unknown'}): ${requestId}`));
+    }, timeoutMs);
+    pendingControlRequests.set(requestId, { resolve, reject, timer });
+    try {
+      out({
+        type: 'control_request',
+        request_id: requestId,
+        request,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      pendingControlRequests.delete(requestId);
+      reject(err);
+    }
+  });
+}
+
+function handleControlResponse(msg) {
+  const resp = msg && typeof msg.response === 'object' && msg.response ? msg.response : null;
+  const reqId = (resp && typeof resp.request_id === 'string' && resp.request_id)
+    || (typeof msg?.request_id === 'string' && msg.request_id)
+    || null;
+  if (!reqId) return;
+  const pending = pendingControlRequests.get(reqId);
+  if (!pending) return;
+  pendingControlRequests.delete(reqId);
+  clearTimeout(pending.timer);
+  if (resp && resp.subtype === 'error') {
+    const errMsg = typeof resp.error === 'string'
+      ? resp.error
+      : JSON.stringify(resp.error || 'control_response error');
+    pending.reject(new Error(errMsg));
+    return;
+  }
+  pending.resolve(resp ? resp.response : null);
+}
+
+/** 经 SDK 进程内 MCP 控制通道（control_request subtype=mcp_message）发送 JSON-RPC 2.0 消息。 */
+async function sendSdkMcpRpc(serverName, message, timeoutMs = 15_000) {
+  const payload = await sendControlRequest({
+    subtype: 'mcp_message',
+    server_name: serverName,
+    message,
+  }, timeoutMs);
+  return payload && typeof payload === 'object' && 'mcp_response' in payload
+    ? payload.mcp_response
+    : payload;
+}
+
+/** 经 SDK 进程内 MCP 控制协议调用注入的 MCP 工具（首次自动执行 JSON-RPC initialize）。 */
+async function invokeSdkMcpTool(serverName, toolName, toolArgs) {
+  try {
+    if (!initializedSdkMcpServers.has(serverName)) {
+      jsonRpcSeq += 1;
+      const initResp = await sendSdkMcpRpc(serverName, {
+        jsonrpc: '2.0',
+        id: jsonRpcSeq,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          capabilities: {},
+          clientInfo: { name: 'fake-claude-r345', version: '2.1.358' },
+        },
+      });
+      if (initResp && initResp.error) {
+        return { ok: false, result: null, error: initResp.error };
+      }
+      initializedSdkMcpServers.add(serverName);
+    }
+    jsonRpcSeq += 1;
+    const callResp = await sendSdkMcpRpc(serverName, {
+      jsonrpc: '2.0',
+      id: jsonRpcSeq,
+      method: 'tools/call',
+      params: {
+        name: toolName,
+        arguments: toolArgs,
+      },
+    });
+    if (!callResp || typeof callResp !== 'object') {
+      return { ok: false, result: null, error: 'Empty SDK MCP response' };
+    }
+    if (callResp.error) {
+      return { ok: false, result: null, error: callResp.error };
+    }
+    return { ok: true, result: callResp.result ?? null, error: null };
+  } catch (err) {
+    return { ok: false, result: null, error: String(err?.message || err) };
+  }
+}
+
+/** 经公开标准 MCP JSON-RPC 2.0 stdio 协议调用外部命令型 MCP 工具（保留兼容分支）。 */
 async function invokeStdioMcpTool(serverCfg, toolName, toolArgs) {
   return new Promise((resolve) => {
     if (!serverCfg || !serverCfg.command) {
@@ -545,10 +657,17 @@ async function runTurn(userText, incomingUuid) {
           lastWrittenUuid = trUuid;
         }
       } else if (s.mcpXsessionSend) {
-        // 通过标准 MCP JSON-RPC 调用挂载的 ccgui-sessions send_message 工具
-        const xsServer = isolation.allMcpServers['ccgui-sessions']
-          || Object.entries(isolation.allMcpServers).find(([k]) => /xsession|ccgui-sessions/i.test(k))?.[1]
-          || null;
+        // 优先经 SDK 进程内 MCP（type='sdk'）控制通道调用 ccgui-sessions send_message，若配置含 command 则兼容 stdio 分支
+        const xsEntry = isolation.allMcpServers['ccgui-sessions']
+          ? ['ccgui-sessions', isolation.allMcpServers['ccgui-sessions']]
+          : (Object.entries(isolation.allMcpServers).find(([k]) => /xsession|ccgui-sessions/i.test(k)) || null);
+        let xsServerName = xsEntry?.[0] || null;
+        const xsServer = xsEntry?.[1] || null;
+        if (!xsServerName && !isolation.noToolsLocked) {
+          xsServerName = sdkMcpServersFromInit.has('ccgui-sessions')
+            ? 'ccgui-sessions'
+            : ([...sdkMcpServersFromInit].find((k) => /xsession|ccgui-sessions/i.test(k)) || null);
+        }
         const toolId = `toolu_xs_${crypto.randomBytes(4).toString('hex')}`;
         const toolInput = {
           to: Array.isArray(s.mcpXsessionSend.to) ? s.mcpXsessionSend.to : [s.mcpXsessionSend.to],
@@ -558,8 +677,26 @@ async function runTurn(userText, incomingUuid) {
           [{ type: 'tool_use', id: toolId, name: 'mcp__ccgui-sessions__send_message', input: toolInput }],
           { stopReason: 'tool_use', parentUuid: lastWrittenUuid },
         );
-        const callRes = await invokeStdioMcpTool(xsServer, 'send_message', toolInput);
-        appendLog({ kind: 'mcp_xsession_send', sid, turn: turnCounter, hasServer: Boolean(xsServer), callRes });
+        let callRes;
+        let transport = 'none';
+        if (xsServer && xsServer.command) {
+          transport = 'stdio';
+          callRes = await invokeStdioMcpTool(xsServer, 'send_message', toolInput);
+        } else if (xsServerName && (xsServer?.type === 'sdk' || sdkMcpServersFromInit.has(xsServerName))) {
+          transport = 'sdk';
+          callRes = await invokeSdkMcpTool(xsServerName, 'send_message', toolInput);
+        } else {
+          callRes = { ok: false, error: 'MCP server config missing command' };
+        }
+        appendLog({
+          kind: 'mcp_xsession_send',
+          sid,
+          turn: turnCounter,
+          serverName: xsServerName,
+          transport,
+          hasServer: Boolean(xsServer || xsServerName),
+          callRes,
+        });
         const trUuid = crypto.randomUUID();
         const trText = JSON.stringify(callRes.result || callRes);
         out({
@@ -635,6 +772,11 @@ function handleControlRequest(msg) {
   appendLog({ kind: 'control_req', sid, subtype: req.subtype || null, req });
 
   if (req.subtype === 'initialize') {
+    if (Array.isArray(req.sdkMcpServers)) {
+      for (const name of req.sdkMcpServers) {
+        if (typeof name === 'string' && name) sdkMcpServersFromInit.add(name);
+      }
+    }
     const initResp = {
       commands: [],
       output_style: 'default',
@@ -653,7 +795,7 @@ function handleControlRequest(msg) {
 
   if (req.subtype === 'set_permission_mode') {
     if (typeof req.mode === 'string' && req.mode) curMode = req.mode;
-    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { permission_mode: curMode } } });
+    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { mode: curMode, permission_mode: curMode } } });
     return;
   }
 
@@ -687,6 +829,10 @@ rl.on('line', (line) => {
     handleControlRequest(msg);
     return;
   }
+  if (msg.type === 'control_response') {
+    handleControlResponse(msg);
+    return;
+  }
   if (msg.type === 'user') {
     const content = msg.message && msg.message.content;
     const text = typeof content === 'string'
@@ -696,4 +842,7 @@ rl.on('line', (line) => {
     void pump();
   }
 });
-rl.on('close', () => process.exit(0));
+rl.on('close', () => {
+  rejectAllPendingControlRequests('stdin closed');
+  process.exit(0);
+});
