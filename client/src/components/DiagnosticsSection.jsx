@@ -43,14 +43,14 @@ function BrokenGroup({ title, items }) {
         {items.map((item, idx) => (
           <div key={`${item.displayPath}-${item.reasonCode}-${idx}`} className="px-2.5 py-2 space-y-0.5 bg-canvas">
             <div className="flex items-center gap-1.5 flex-wrap">
-              <span className={`px-1.5 py-0.5 rounded text-[0.6875rem] font-mono border ${
+              <span className={`px-1.5 py-0.5 rounded text-[0.75rem] font-mono border ${
                 item.severity === 'error'
                   ? 'cg-tone-err'
                   : 'cg-tone-warn'
               }`}>
                 {item.severity === 'error' ? '错误' : '警告'}
               </span>
-              <span className="px-1.5 py-0.5 rounded text-[0.6875rem] font-body bg-canvas-warm text-ink-faint border border-canvas-deep">
+              <span className="px-1.5 py-0.5 rounded text-[0.75rem] font-body bg-canvas-warm text-ink-faint border border-canvas-deep">
                 {item.scope === 'project' ? '工作区' : '用户级'}
               </span>
               <span className="text-[0.75rem] font-mono text-ink-faint">{item.reasonCode}</span>

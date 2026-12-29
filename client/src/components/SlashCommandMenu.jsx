@@ -94,21 +94,21 @@ export function SlashCommandMenu({
             </span>
             <span className="text-[0.75rem] text-ink-faint font-body truncate flex-1">{c.desc}</span>
             {interactiveOnly && (
-              <span className="text-[0.6875rem] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono shrink-0" title="仅交互式终端可用">
+              <span className="text-[0.75rem] px-1 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono shrink-0" title="仅交互式终端可用">
                 TUI
               </span>
             )}
             {partial && (
-              <span className="text-[0.6875rem] px-1 py-0.5 bg-warning/10 text-warning rounded font-mono shrink-0">
+              <span className="text-[0.75rem] px-1 py-0.5 bg-warning/10 text-warning rounded font-mono shrink-0">
                 partial
               </span>
             )}
             {blocked && (
-              <span className="text-[0.6875rem] px-1 py-0.5 bg-error/10 text-error rounded font-mono shrink-0">
+              <span className="text-[0.75rem] px-1 py-0.5 bg-error/10 text-error rounded font-mono shrink-0">
                 仅订阅
               </span>
             )}
-            <span className="text-[0.6875rem] px-1 py-0.5 bg-canvas-deep text-ink-ghost rounded font-mono shrink-0">
+            <span className="text-[0.75rem] px-1 py-0.5 bg-canvas-deep text-ink-ghost rounded font-mono shrink-0">
               {c.source === 'mcp' && c.mcpKind === 'skill' ? 'MCP 技能' : (TYPE_LABELS[c.source] || TYPE_LABELS.other)}
             </span>
           </button>

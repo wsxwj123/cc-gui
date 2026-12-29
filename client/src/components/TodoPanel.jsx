@@ -92,7 +92,7 @@ function TodoChecklist({ todos, isStreaming = false, planKey = 'global', default
   );
 
   return (
-    <div data-cgui="todo-panel" className="mb-2 rounded-panel border border-canvas-deep bg-canvas-warm/60 backdrop-blur-soft overflow-hidden">
+    <div data-cgui="todo-panel" className="mb-2 rounded-panel border border-canvas-deep bg-[var(--cgui-surface-opaque)] overflow-hidden">
       {/* Header:折叠切换(整段可点)+ 右侧独立隐藏按钮(button 不可嵌套,故并列)。
           折叠时不画下边框,折叠后只剩"标题行 + 下一条"两行。 */}
       <div className={`w-full flex items-center gap-2 px-3 py-2 ${collapsed ? '' : 'border-b border-canvas-deep/60'}`}>
@@ -133,7 +133,7 @@ function TodoChecklist({ todos, isStreaming = false, planKey = 'global', default
           )}
         </div>
       ) : (
-        <div className="max-h-[calc(var(--app-h,100dvh)*0.4)] overflow-y-auto py-1.5">
+        <div className="max-h-[calc(var(--app-h,100%)*0.4)] overflow-y-auto py-1.5">
           {todos.map((t, i) => {
             const k = t.id ?? t.taskId ?? t.content ?? i;
             return (
@@ -199,7 +199,7 @@ function PlanBlock({ plan, signature = normalizePlanText(plan), approved = true,
   // 已隐藏:留一条可点"显示"小条恢复;批准新计划(plan 变)仍自动恢复完整卡。
   if (hiddenPlan === signature) return <ShowBar label="显示计划" onClick={showPlan} />;
   return (
-    <div data-cgui="todo-panel" data-testid="plan-card" className="mb-2 rounded-panel border border-canvas-deep bg-canvas-warm/60 backdrop-blur-soft overflow-hidden">
+    <div data-cgui="todo-panel" data-testid="plan-card" className="mb-2 rounded-panel border border-canvas-deep bg-[var(--cgui-surface-opaque)] overflow-hidden">
       <div className="w-full flex items-center gap-2 px-3 py-2">
         <button
           onClick={() => setOpen((o) => !o)}
@@ -232,7 +232,7 @@ function PlanBlock({ plan, signature = normalizePlanText(plan), approved = true,
       {open && (
         // MarkdownRenderer 顶层自带 text-[0.9375rem] 基准(标题用 em 相对字号),这里是输入框
         // 上方的小面板,用后代选择器把基准压到 12.5px,整套排版等比缩小。
-        <div className="px-3 pb-2.5 max-h-[calc(var(--app-h,100dvh)*0.4)] overflow-y-auto [&_.markdown-content]:text-[0.8125rem]">
+        <div className="px-3 pb-2.5 max-h-[calc(var(--app-h,100%)*0.4)] overflow-y-auto [&_.markdown-content]:text-[0.8125rem]">
           {/* B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):任务清单面板是只读面。 */}
           <GenuiActionProvider value={null}>
             <MarkdownRenderer content={plan} />

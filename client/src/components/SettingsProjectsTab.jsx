@@ -161,10 +161,10 @@ export function SettingsProjectsTab({
                 <Folder size={13} className="mt-0.5 shrink-0 text-ink-muted" />
                 <div className="min-w-0 flex-1">
                   <div className="text-[0.8125rem] font-body truncate">{name}</div>
-                  <div className="text-[0.6875rem] text-ink-faint font-mono truncate">{p.displayPath || p.path}</div>
+                  <div className="text-[0.75rem] text-ink-faint font-mono truncate">{p.displayPath || p.path}</div>
                 </div>
                 {typeof p.sessionCount === 'number' && (
-                  <span className="shrink-0 text-[0.6875rem] font-mono text-ink-faint tabular-nums">
+                  <span className="shrink-0 text-[0.75rem] font-mono text-ink-faint tabular-nums">
                     {p.sessionCount}
                   </span>
                 )}
@@ -216,7 +216,7 @@ export function SettingsProjectsTab({
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             <div className="rounded-lg border border-canvas-deep bg-canvas-warm/70 px-3 py-2.5">
-              <div className="text-[0.6875rem] text-ink-faint font-body">Git / Worktree</div>
+              <div className="text-[0.75rem] text-ink-faint font-body">Git / Worktree</div>
               <div className="text-[0.8125rem] text-ink font-body mt-1 flex items-center gap-1.5 truncate">
                 <GitBranch size={13} className="shrink-0 text-ink-muted" />
                 <span className="truncate">
@@ -227,13 +227,13 @@ export function SettingsProjectsTab({
               </div>
             </div>
             <div className="rounded-lg border border-canvas-deep bg-canvas-warm/70 px-3 py-2.5">
-              <div className="text-[0.6875rem] text-ink-faint font-body">会话数</div>
+              <div className="text-[0.75rem] text-ink-faint font-body">会话数</div>
               <div className="text-[0.8125rem] text-ink font-mono mt-1 tabular-nums">
                 {typeof selected.sessionCount === 'number' ? selected.sessionCount : '—'}
               </div>
             </div>
             <div className="rounded-lg border border-canvas-deep bg-canvas-warm/70 px-3 py-2.5">
-              <div className="text-[0.6875rem] text-ink-faint font-body">工作区信任态</div>
+              <div className="text-[0.75rem] text-ink-faint font-body">工作区信任态</div>
               <div className="text-[0.8125rem] mt-1 flex items-center gap-1.5 font-body">
                 {isRestricted ? (
                   <span className="text-ink-muted">公网只读</span>
@@ -277,7 +277,7 @@ export function SettingsProjectsTab({
             <div className="flex items-center gap-2 flex-wrap">
               <button
                 type="button"
-                onClick={() => onJumpTab?.('mcp')}
+                onClick={() => onJumpTab?.('extensions', 'mcp')}
                 className="h-7 px-2.5 rounded-control border border-canvas-deep text-[0.75rem] font-body text-ink-soft hover:text-ink cg-hover inline-flex items-center gap-1.5"
               >
                 <Wrench size={12} />

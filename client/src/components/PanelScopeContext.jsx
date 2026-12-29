@@ -234,6 +234,11 @@ export function PanelScopeProvider({ rightPanel, children }) {
     };
 
     const loadBranch = () => {
+      // 公网受限模式下 $HOME 内工作区路径脱敏为 ~/...，非绝对路径跳过本机 git 探测避免 400
+      if (!effectivePath || !/^(?:\/|[A-Za-z]:[\\/])/.test(effectivePath)) {
+        commitBranch({ pathKey, branch: null });
+        return;
+      }
       if (ctrl) ctrl.abort();
       ctrl = new AbortController();
       fetch(`/api/git/status?cwd=${encodeURIComponent(effectivePath)}`, { signal: ctrl.signal })

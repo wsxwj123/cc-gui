@@ -330,3 +330,122 @@ export function extractTurnArtifacts(turn, cwd = '', excludedKeys = null) {
 
   return order;
 }
+
+const READ_TOOL_NAMES = new Set(['Read', 'Glob', 'Grep']);
+
+function extractResultTextLines(result) {
+  if (!result) return [];
+  const raw = typeof result === 'string'
+    ? result
+    : (typeof result.content === 'string'
+      ? result.content
+      : (Array.isArray(result.content)
+        ? result.content.map((b) => (typeof b === 'string' ? b : (b?.text || ''))).join('\n')
+        : ''));
+  if (!raw) return [];
+  return raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(0, 400);
+}
+
+/**
+ * r352 M11: 提取单轮对话中工具触达的文件集合（写优先于读），供正文反引号短名消歧使用。
+ * - Edit / MultiEdit / Write → kind: 'written'
+ * - Read / Glob / Grep → kind: 'read'
+ * 返回按工作区相对路径规范化后的数组：[{ key, relPath, filePath, basename, basenameLower, kind }]
+ */
+export function extractTurnTouchedFiles(turn, cwd = '') {
+  const calls = collectTurnToolCalls(turn);
+  if (calls.length === 0) return [];
+
+  const byKey = new Map();
+  const order = [];
+  const normCwd = normalizeSinglePosixPath(cwd);
+
+  const addCandidate = (rawPath, kind) => {
+    if (typeof rawPath !== 'string') return;
+    const trimmed = rawPath.trim();
+    if (!trimmed || trimmed.length > 512) return;
+    // 跳过明显目录尾斜杠
+    if (trimmed.endsWith('/') || trimmed.endsWith('\\')) return;
+    const norm = normalizeSinglePosixPath(trimmed);
+    if (!norm) return;
+    // 若给出了 cwd，且 rawPath 是绝对路径但不在 cwd 内，则忽略
+    const isAbs = norm.startsWith('/') || WIN_DRIVE_RE.test(norm) || norm.startsWith('//');
+    let relPath = normalizeWorkspaceRelPath(trimmed, cwd);
+    if (normCwd && isAbs) {
+      const prefix = normCwd.endsWith('/') ? normCwd : `${normCwd}/`;
+      const ignoreCase = isWindowsStylePath(trimmed) || isWindowsStylePath(cwd);
+      const inside = ignoreCase
+        ? norm.toLowerCase().startsWith(prefix.toLowerCase())
+        : norm.startsWith(prefix);
+      if (!inside) return;
+    }
+    relPath = relPath.replace(/^\.\//, '');
+    if (!relPath || relPath === '.' || relPath === '..') return;
+    const key = pathDedupeKey(relPath, '');
+    if (!key) return;
+    const existing = byKey.get(key);
+    if (existing) {
+      if (kind === 'written') existing.kind = 'written';
+      return;
+    }
+    const { fileName } = splitFileDisplayParts(relPath);
+    if (!fileName) return;
+    const rec = {
+      key,
+      relPath,
+      filePath: trimmed,
+      basename: fileName,
+      basenameLower: fileName.toLowerCase(),
+      kind,
+    };
+    byKey.set(key, rec);
+    order.push(rec);
+  };
+
+  for (const tc of calls) {
+    if (!tc || !tc.name) continue;
+    const isWrite = WRITE_TOOL_NAMES.has(tc.name);
+    const isRead = READ_TOOL_NAMES.has(tc.name);
+    if (!isWrite && !isRead) continue;
+    if (tc.result?.isError === true || tc.result?.interrupted === true) continue;
+    const inp = tc.input && typeof tc.input === 'object' ? tc.input : {};
+
+    if (isWrite) {
+      const p = inp.file_path || inp.path;
+      if (typeof p === 'string' && p.trim()) addCandidate(p, 'written');
+      continue;
+    }
+
+    if (tc.name === 'Read') {
+      const p = inp.file_path || inp.path;
+      if (typeof p === 'string' && p.trim()) addCandidate(p, 'read');
+      continue;
+    }
+
+    if (tc.name === 'Glob') {
+      for (const line of extractResultTextLines(tc.result)) {
+        if (/\s/.test(line) && !line.startsWith(normCwd)) continue;
+        if (/^(?:No files|Found\s+\d+|Error)/i.test(line)) continue;
+        addCandidate(line, 'read');
+      }
+      continue;
+    }
+
+    if (tc.name === 'Grep') {
+      const p = inp.path;
+      if (typeof p === 'string' && p.trim() && /\.[A-Za-z0-9_-]{1,12}$/.test(p.trim())) {
+        addCandidate(p, 'read');
+      }
+      for (const line of extractResultTextLines(tc.result)) {
+        if (/^(?:No matches|Found\s+\d+|Error)/i.test(line)) continue;
+        // Grep 常见格式：file/path.js:123:code 或纯 file/path.js
+        const m = /^([^:\s][^:]*?)(?::\d+:[\s\S]*)?$/.exec(line);
+        if (m && m[1] && !m[1].endsWith('/')) {
+          addCandidate(m[1], 'read');
+        }
+      }
+    }
+  }
+
+  return order;
+}

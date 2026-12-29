@@ -121,7 +121,7 @@ export function FloatingAnnotationToolbar({
             aria-label="发送标注"
             title="发送标注给 AI"
             onClick={() => onSend?.()}
-            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-accent text-on-accent hover:bg-accent/90 text-[0.72rem] font-medium transition-colors shrink-0"
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-accent text-on-accent hover:bg-accent/90 text-[0.75rem] font-medium transition-colors shrink-0"
           >
             <Send size={12} />
             <span>Send</span>

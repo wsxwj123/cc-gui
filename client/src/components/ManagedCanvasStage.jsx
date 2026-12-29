@@ -1120,7 +1120,7 @@ export const ManagedCanvasStage = forwardRef(function ManagedCanvasStage({
                 display: 'none',
                 zIndex: 18,
               }}
-              className="min-w-[22px] h-[22px] px-1 rounded-full bg-accent text-on-accent text-[0.6875rem] font-mono font-semibold shadow-md items-center justify-center hover:scale-110 transition-transform"
+              className="min-w-[22px] h-[22px] px-1 rounded-full bg-accent text-on-accent text-[0.75rem] font-mono font-semibold shadow-md items-center justify-center hover:scale-110 transition-transform"
             >
               #{idx + 1}
             </button>

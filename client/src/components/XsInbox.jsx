@@ -120,10 +120,10 @@ export const XsInbox = React.memo(function XsInbox({ sessionId = null, onSend })
   if (!enabled || !sessionId || messages.length === 0) return null;
   const { onProcess, onRelease, onDismiss } = handlersRef.current;
   return (
-    <div data-testid="xs-inbox" data-cgui="xs-inbox" className="px-6 pb-2 space-y-1 max-w-[var(--content-max)] mx-auto w-full">
+    <div data-testid="xs-inbox" data-cgui="xs-inbox" className="rounded-xl border border-canvas-deep bg-[var(--cgui-surface-opaque)] shadow-popover px-3 py-2 space-y-1 max-w-[var(--content-max)] mx-auto w-full">
       {error && <div className="text-[0.75rem] text-amber-700 font-body px-1">{error}</div>}
       {/* r152d:上限 20% 视口高(原 42% 实测把消息区挤到 28%),超出内部滚动 */}
-      <div className="space-y-1 max-h-[min(20vh,calc(var(--app-h,100dvh)*0.20))] overflow-y-auto">
+      <div className="space-y-1 max-h-[calc(var(--app-h,100%)*0.20)] overflow-y-auto">
         {messages.map((m) => (
           <XsCard key={m.id} message={m} onProcess={onProcess} onRelease={onRelease} onDismiss={onDismiss} />
         ))}

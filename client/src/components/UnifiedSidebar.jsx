@@ -47,14 +47,26 @@ import {
 import { pickDirectory, isTauri } from '../utils/pickDirectory.js';
 import { completionTracker, subscribeDots, getDotsVersion } from '../utils/sessionDots.js';
 import { AnchoredPopover } from './SessionSelectors.jsx';
+import {
+  WT_VISIBILITY_EVENT,
+  buildAutoWorktreeName,
+  getWorktreeNamePrefix,
+  getShowWorktreeProjects,
+  setShowWorktreeProjects,
+} from '../utils/worktreePrefs.js';
+import {
+  deleteSessionPermanently,
+  registerPendingUndoCanceller,
+  cancelPendingUndo,
+} from '../utils/sessionDelete.js';
 
 const SidebarSearchBox = React.memo(function SidebarSearchBox({ value, onChange }) {
   return (
     <div className="relative">
-      <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-ghost" />
+      <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-ghost" />
       <input
         type="search"
-        placeholder="搜索工作区 / 会话 / 消息 (≥2 字符)..."
+        placeholder="搜索工作区 / 会话 / 消息…"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
@@ -148,6 +160,7 @@ function ProjectRowMenu({
   onWorktree,
   onQuickWorktree = null,
   onToggleArchived,
+  isRestricted = false,
 }) {
   const [open, setOpen] = useState(false);
   const btnRef = useRef(null);
@@ -165,8 +178,8 @@ function ProjectRowMenu({
       >
         <MoreHorizontal size={13} className="text-ink-muted" />
       </button>
-      <AnchoredPopover anchorRef={btnRef} open={open} onRequestClose={() => setOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} className="w-52 py-1">
-        {!project.virtual && (
+      <AnchoredPopover anchorRef={btnRef} open={open} onRequestClose={() => setOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} role="menu" data-testid="project-menu-popover" className="w-52 py-1">
+        {!isRestricted && !project.virtual && (
           <button role="menuitem" onClick={run(onReveal)} className={item}>
             <FolderOpen size={12} className="text-ink-faint" />在文件夹中显示
           </button>
@@ -175,26 +188,30 @@ function ProjectRowMenu({
           <Pin size={12} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />
           {pinned ? '取消置顶' : '置顶到列表最前'}
         </button>
-        {!isWorktreeProject && onQuickWorktree && (
+        {!isRestricted && !isWorktreeProject && onQuickWorktree && (
           <button
             role="menuitem"
+            data-testid="project-menu-quick-worktree"
             onClick={run(onQuickWorktree)}
             className={item}
-            title="自动命名派生独立 Worktree 并直接新建会话（防套娃）"
+            title="在独立分支自动创建隔离工作树并新建会话"
           >
-            <GitBranch size={12} className="text-accent" />一键新建隔离 Worktree 会话
+            <GitBranch size={14} className="text-accent" />在独立分支新建会话
           </button>
         )}
-        <button
-          role="menuitem"
-          data-cgui="new-worktree-btn"
-          data-tour="new-worktree"
-          onClick={run(onWorktree)}
-          className={item}
-          title="在新 git worktree 中开会话（隔离工作树）"
-        >
-          <GitBranch size={12} className="text-ink-faint" />新建 worktree 会话
-        </button>
+        {!isRestricted && (
+          <button
+            role="menuitem"
+            data-cgui="new-worktree-btn"
+            data-tour="new-worktree"
+            data-testid="project-menu-manage-worktrees"
+            onClick={run(onWorktree)}
+            className={item}
+            title="查看或新建该仓库的隔离工作树与分支"
+          >
+            <GitBranch size={14} className="text-ink-faint" />管理隔离分支…
+          </button>
+        )}
         {globalArchivedOnly ? (
           <button role="menuitem" onClick={run(onExitGlobalArchived)} className={item}>
             <Archive size={12} className="text-accent" />
@@ -239,6 +256,15 @@ function SidebarViewMenu() {
     }
   };
   const showAuto = view.showAutomationSessions !== false;
+  const [showWorktrees, setShowWorktrees] = useState(() => getShowWorktreeProjects());
+  useEffect(() => {
+    const sync = () => setShowWorktrees(getShowWorktreeProjects());
+    window.addEventListener(WT_VISIBILITY_EVENT, sync);
+    return () => window.removeEventListener(WT_VISIBILITY_EVENT, sync);
+  }, []);
+  const toggleShowWorktrees = () => {
+    setShowWorktrees(setShowWorktreeProjects(!showWorktrees));
+  };
 
   return (
     <>
@@ -260,7 +286,7 @@ function SidebarViewMenu() {
         {activeCount > 0 && (
           <span
             data-testid="sidebar-filter-count"
-            className="absolute -top-0.5 -right-0.5 min-w-[13px] h-[13px] px-0.5 rounded-full bg-[var(--cgui-brand)] text-on-accent text-[0.625rem] font-mono leading-[13px] tabular-nums inline-flex items-center justify-center pointer-events-none"
+            className="absolute -top-0.5 -right-0.5 min-w-[13px] h-[13px] px-0.5 rounded-full bg-[var(--cgui-brand)] text-on-accent text-[0.75rem] font-mono leading-[13px] tabular-nums inline-flex items-center justify-center pointer-events-none"
           >
             {activeCount}
           </span>
@@ -274,6 +300,8 @@ function SidebarViewMenu() {
         align="right"
         gap={4}
         clampSelector=".sidebar-flank"
+        role="menu"
+        data-testid="sidebar-view-menu-popover"
         className="w-56 py-1 max-h-[calc(var(--app-h,100dvh)-6rem)] overflow-y-auto"
       >
         <div className={head}>分组方式</div>
@@ -367,6 +395,16 @@ function SidebarViewMenu() {
           {showAuto ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}
           显示自动化会话
         </button>
+        <button
+          type="button"
+          data-tour="sidebar-wt"
+          data-testid="sidebar-worktree-visibility-toggle"
+          onClick={toggleShowWorktrees}
+          className={item(showWorktrees)}
+        >
+          {showWorktrees ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}
+          显示隔离工作树目录
+        </button>
       </AnchoredPopover>
     </>
   );
@@ -455,6 +493,8 @@ export function UnifiedSidebar() {
   );
 
   // ── 挂载拉取:项目列表 / 置顶(含元数据速查)/ 隐藏列表 ───────────────────────
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isSidebarRestricted = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
   const storeHiddenProjects = useStore((s) => s.hiddenProjects);
   const [hidden, setHidden] = useState(() => new Set(storeHiddenProjects || EMPTY_ARRAY));
   const [hiddenLoaded, setHiddenLoaded] = useState(() => storeHiddenProjects !== null);
@@ -1115,59 +1155,15 @@ export function UnifiedSidebar() {
   const pendingDeletesRef = useRef([]);
   pendingDeletesRef.current = pendingDeletes;
 
-  const stopSessionProcs = async (sessionId) => {
-    try {
-      const list = async () => {
-        const d = await fetch('/api/agents/active').then((r) => r.json());
-        return (d.agents || []).filter((a) => a.kind === 'chat-process' && a.sessionId === sessionId && a.stoppable === true);
-      };
-      const procs = await list();
-      if (!procs.length) return;
-      await Promise.allSettled(procs.map((a) => fetch(`/api/chat/${a.pid}/stop`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hard: true }) })));
-      for (let i = 0; i < 12; i++) {
-        await new Promise((r) => setTimeout(r, 500));
-        if ((await list().catch(() => [])).length === 0) break;
-      }
-      finalizeSessionAgents(sessionId);
-    } catch {}
-  };
   const reallyDelete = async (session) => {
-    try {
-      await stopSessionProcs(session.sessionId);
-      const r = await fetch(
-        `/api/sessions/${session.sessionId}?projectHash=${encodeURIComponent(session.projectHash)}`,
-        { method: 'DELETE' },
-      );
-      if (!r.ok) { const e = await r.json().catch(() => ({})); confirmDialog('删除失败：' + (e.error || r.status)); return; }
-      useStore.getState().clearSessionStopped?.(session.sessionId);
-      useStore.getState().clearQueue?.(session.sessionId);
-      // r149 S5:会话删了,它的输入历史键一并删(原来留着不清,只增不减,是本地存储被占满的来源之一)。
-      removeInputHistory(localStorage, session.sessionId);
-      // 条带折叠:该会话的异常标记(roundStrip)一起清 —— 与上面两条同款"会话没了不留
-      // per-session 态"。放在 DELETE 成功之后(而不是 handleDelete 当下):撤销窗口里会话
-      // 还活着,提前清会把它那轮的撑开态抹掉。撤回/重做等路径**不清**(INTERFACE §B.2:
-      // 判据是时间窗,旧轮时间戳永远早于 since,不需要清理)。
-      useStore.getState().clearRoundAbnormal?.(session.sessionId);
-      // r182:会话删了,它的留存副本一并删(放在 DELETE 成功之后:撤销窗口里会话还活着,副本要留着)。
-      dropRetained(session.sessionId);
-      const curSt = useStore.getState();
-      curSt.removePinnedSessionMeta?.([session.sessionId]);
-      const loadedList = curSt.sessionsByProject?.[session.projectHash];
-      if (Array.isArray(loadedList)) {
-        const updated = loadedList.filter((s) => s?.sessionId !== session.sessionId);
-        useStore.setState((s) => ({
-          sessionsByProject: { ...s.sessionsByProject, [session.projectHash]: updated },
-        }));
-        useStore.getState().syncProjectArchivedCount(session.projectHash, updated);
-        refreshProjectSessions(session.projectHash);
-      } else if (session.archived === true) {
-        curSt.adjustProjectArchivedCount?.(session.projectHash, -1);
-      }
-    } catch (err) {
-      confirmDialog('删除失败：' + err.message);
+    const res = await deleteSessionPermanently(session, {
+      finalizeSessionAgentsFn: finalizeSessionAgents,
+      refreshProjectSessions,
+      fallbackToParent: false,
+    });
+    if (!res.ok) {
+      confirmDialog('删除失败：' + (res.error || '未知错误'));
     }
-    // r196:删成了(队列已清)或删失败(会话还在),都撤掉「正在删除」标记
-    finally { useStore.getState().unmarkSessionDeleting?.(session.sessionId); }
   };
   const handleDelete = (session) => {
     const sid = session.sessionId;
@@ -1196,11 +1192,17 @@ export function UnifiedSidebar() {
         setPendingDeletes((arr) => arr.map((p) => (p.session.sessionId === sid ? { ...p, secondsLeft: left } : p)));
       }
     }, 200);
+    // r352 M12: 向共享删除模块登记撤销取消钩子，监控抽屉立即删除时可自动撤掉侧栏倒计时避免双删撞 404
+    registerPendingUndoCanceller(sid, () => {
+      clearInterval(timer);
+      setPendingDeletes((arr) => arr.filter((p) => p.session.sessionId !== sid));
+    });
     setPendingDeletes((arr) => [...arr, { session, panes: panes2, timer, deadline, secondsLeft: 5 }]);
   };
   const undoDelete = (sid) => {
     const p = pendingDeletesRef.current.find((x) => x.session.sessionId === sid);
     if (!p) return;
+    cancelPendingUndo(sid);
     clearInterval(p.timer);
     setPendingDeletes((arr) => arr.filter((x) => x.session.sessionId !== sid));
     useStore.getState().unmarkSessionDeleting?.(sid); // r196
@@ -1340,35 +1342,17 @@ export function UnifiedSidebar() {
         clearInterval(pending.timer);
         setPendingDeletes((arr) => arr.filter((p) => p.session.sessionId !== sid));
       }
-      const st = useStore.getState();
-      st.markSessionDeleting?.(sid);
-      try {
-        completionTracker.forget(sid);
-        (st.paneSessions || []).forEach((p, i) => {
-          if (p?.sessionId && p.sessionId === sid) {
-            st.setPaneSession(i, null);
-            st.setPaneMessages(i, []);
-          }
-        });
-        await stopSessionProcs(sid);
-        const r = await fetch(
-          `/api/sessions/${encodeURIComponent(sid)}?projectHash=${encodeURIComponent(projectHash)}`,
-          { method: 'DELETE' },
-        );
-        if (!r.ok) {
-          const e = await r.json().catch(() => ({}));
-          throw new Error(e.error || `HTTP ${r.status}`);
-        }
-        const cur = useStore.getState();
-        cur.clearSessionStopped?.(sid);
-        cur.clearQueue?.(sid);
-        removeInputHistory(localStorage, sid);
-        cur.clearRoundAbnormal?.(sid);
-        dropRetained(sid);
-        deletedEntries.push({ sid, projectHash, archived: wasArchived });
-      } finally {
-        useStore.getState().unmarkSessionDeleting?.(sid);
+      const delRes = await deleteSessionPermanently(
+        { sessionId: sid, projectHash, archived: wasArchived },
+        {
+          finalizeSessionAgentsFn: finalizeSessionAgents,
+          fallbackToParent: false,
+        },
+      );
+      if (!delRes.ok) {
+        throw new Error(delRes.error || '删除失败');
       }
+      deletedEntries.push({ sid, projectHash, archived: wasArchived });
     };
     const res = await ms.runDelete(deleteOne, { noun: '个会话', nameOf, sequential: true });
     if (!res) return;
@@ -2168,7 +2152,7 @@ export function UnifiedSidebar() {
   //    虚拟行(未落盘 draft)无实体目录保证,不显示该按钮)──────────────────────────
   const revealProject = async (project, e) => {
     e?.stopPropagation();
-    if (!project?.path || project.virtual) return;
+    if (isSidebarRestricted || !project?.path || project.virtual) return;
     try {
       const r = await fetch('/api/reveal-path', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -2204,8 +2188,15 @@ export function UnifiedSidebar() {
   const [wtExpand, setWtExpand] = useState(null);
   const [wtAgentOpen, setWtAgentOpen] = useState(false);
 
+  useEffect(() => {
+    if (!isSidebarRestricted) return;
+    setWtProject(null);
+    setWtExpand(null);
+    setWtBaseOpen(false);
+  }, [isSidebarRestricted]);
+
   const openWorktreePicker = async (project = wtProject) => {
-    if (!project) return;
+    if (isSidebarRestricted || !project) return;
     setWtProject(project);
     setWorktreeList(null);
     setWtExpand(null);
@@ -2263,18 +2254,20 @@ export function UnifiedSidebar() {
     setWtProject(null);
   };
   const quickNewWorktreeSession = async (project) => {
-    if (!project?.path) return;
+    if (isSidebarRestricted || !project?.path) return;
     if (project.isWorktree || WORKTREE_PATH_RE.test(project.path)) return;
     if (!(await ensureWorkspaceTrusted(project.path))) return;
     try {
+      const autoName = buildAutoWorktreeName(getWorktreeNamePrefix());
+      const payload = autoName ? { cwd: project.path, name: autoName } : { cwd: project.path };
       const r = await fetch('/api/worktree', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cwd: project.path }),
+        body: JSON.stringify(payload),
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
-        return confirmDialog('一键创建隔离 Worktree 失败：' + (d.error || r.status), { confirmText: '知道了' });
+        return confirmDialog('在独立分支新建会话失败：' + (d.error || r.status), { confirmText: '知道了' });
       }
       const wtHash = d.projectHash;
       if (!wtHash) return;
@@ -2307,32 +2300,33 @@ export function UnifiedSidebar() {
         st.setPaneMessages(0, []);
       }
     } catch (err) {
-      confirmDialog('一键创建隔离 Worktree 失败：' + (err?.message || '网络错误'), { confirmText: '知道了' });
+      confirmDialog('在独立分支新建会话失败：' + (err?.message || '网络错误'), { confirmText: '知道了' });
     }
   };
   const createWorktree = async () => {
-    if (!wtProject) return;
-    const name = (newWorktreeName || '').trim() || `session-${Date.now()}`;
+    if (isSidebarRestricted || !wtProject) return;
+    const autoName = buildAutoWorktreeName(getWorktreeNamePrefix());
+    const name = (newWorktreeName || '').trim() || autoName || `session-${Date.now()}`;
     try {
       const r = await fetch('/api/worktree', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cwd: wtProject.path, name, ...(newWorktreeBase ? { base: newWorktreeBase } : {}) }),
       });
       const d = await r.json();
-      if (!r.ok) return confirmDialog('创建 worktree 失败：' + d.error);
+      if (!r.ok) return confirmDialog('创建隔离工作树失败：' + d.error);
       if (d.reusedBranch) {
-        confirmDialog(`已复用同名的已有分支 ${d.branch}(可能不是最新代码——是之前删 worktree 时保留下来的)。如需从最新开始,请换一个分支名。`, { confirmText: '知道了' });
+        confirmDialog(`已复用同名的已有分支 ${d.branch}（可能不是最新代码——是之前清理工作树时保留下来的）。如需从最新开始，请换一个分支名。`, { confirmText: '知道了' });
       }
       enterWorktree({ path: d.path, branch: d.branch, projectHash: d.projectHash });
       setNewWorktreeName('');
       setNewWorktreeBase('');
     } catch (err) {
-      confirmDialog('创建 worktree 失败：' + err.message);
+      confirmDialog('创建隔离工作树失败：' + err.message);
     }
   };
   const revealWorktree = async (tree, e) => {
     e?.stopPropagation();
-    if (!tree?.path || !wtProject) return;
+    if (isSidebarRestricted || !tree?.path || !wtProject) return;
     try {
       const r = await fetch('/api/worktree/reveal', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -2349,9 +2343,10 @@ export function UnifiedSidebar() {
   const wtBaseLabel = (t) => (t.aheadBase === 'upstream' ? '上游' : (t.aheadBase || '主分支'));
   const mergeWorktree = async (tree, e) => {
     e?.stopPropagation();
-    if (!tree?.path || !wtProject || tree.isMain) return;
+    if (isSidebarRestricted || !tree?.path || !wtProject || tree.isMain) return;
     const mainTree = Array.isArray(worktreeList) ? worktreeList.find((t) => t.isMain) : null;
-    const msg = `把分支 ${tree.branch || '(detached)'} 合并到 ${mainTree?.branch || '主工作树当前分支'}？\n\n` +
+    const branchDisplay = (!tree.branch || tree.branch === '(detached)') ? '游离提交（未挂分支）' : tree.branch;
+    const msg = `把分支 ${branchDisplay} 合并到 ${mainTree?.branch || '主工作树当前分支'}？\n\n` +
       `该分支相对${wtBaseLabel(tree)}领先 ${tree.aheadCount || 0} 个提交。合并在主工作树执行；若有冲突会自动取消,不留半合并状态。`;
     if (!(await confirmDialog(msg))) return;
     try {
@@ -2379,7 +2374,7 @@ export function UnifiedSidebar() {
   };
   const deleteWorktree = async (tree, e) => {
     e?.stopPropagation();
-    if (!tree?.path || !wtProject || tree.isMain) return;
+    if (isSidebarRestricted || !tree?.path || !wtProject || tree.isMain) return;
     const dirty = tree.dirtyFileCount > 0;
     const hasBranch = tree.branch && tree.branch !== '(detached)';
     const aheadNote = tree.aheadCount > 0 ? `该工作树领先 ${tree.aheadCount} 个提交，删除后分支保留、提交不丢。\n` : '';
@@ -2451,6 +2446,7 @@ export function UnifiedSidebar() {
     return { ...s, checked };
   });
   const wtCommit = async (t) => {
+    if (isSidebarRestricted) return;
     const s = wtExpand;
     if (!s || s.path !== t.path) return;
     const files = [...(s.checked || [])];
@@ -2472,13 +2468,6 @@ export function UnifiedSidebar() {
       setWtExpand((x) => x && x.path === t.path ? { ...x, committing: false } : x);
       confirmDialog('提交失败：' + err.message);
     }
-  };
-
-  const toggleWorktreeVisibility = () => {
-    const next = !showWorktreeProjects;
-    setShowWorktreeProjects(next);
-    try { localStorage.setItem('cgui-show-worktree-projects', next ? '1' : '0'); } catch {}
-    window.dispatchEvent(new CustomEvent('cgui:worktree-visibility'));
   };
 
   // ── 渲染 ───────────────────────────────────────────────────────────────────
@@ -2509,21 +2498,6 @@ export function UnifiedSidebar() {
               }`}
             >
               <CheckSquare size={13} className="shrink-0" />
-            </button>
-            <button
-              type="button"
-              data-tour="sidebar-wt"
-              onClick={toggleWorktreeVisibility}
-              aria-pressed={showWorktreeProjects}
-              aria-label={showWorktreeProjects ? '隐藏 Worktree 项目' : '显示 Worktree 项目'}
-              title={showWorktreeProjects ? '隐藏 Worktree 工作区' : '显示 Worktree 工作区'}
-              className={`w-[26px] h-[26px] rounded-control border border-transparent inline-flex items-center justify-center transition-colors shrink-0 ${
-                showWorktreeProjects
-                  ? 'bg-[var(--cgui-sidebar-active)] text-[var(--cgui-brand)]'
-                  : 'bg-transparent text-ink-muted hover:text-ink cg-hover'
-              }`}
-            >
-              <GitBranch size={13} className="shrink-0" />
             </button>
             <button
               type="button"
@@ -2683,17 +2657,18 @@ export function UnifiedSidebar() {
                           onClick={() => togglePinnedProject(hash)}
                           onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); togglePinnedProject(hash); } }}
                           title={`${formatPath(project.path)}${project.virtual ? '（未落盘）' : ''}`}
-                          className={`w-full text-left pl-2 pr-[76px] py-1.5 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[0.875rem] font-normal text-ink font-body ${
+                          className={`w-full text-left min-h-[var(--row-h)] pl-2 pr-[76px] py-1 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[length:var(--fs-prose)] font-normal text-ink font-body ${
                             isSelProj ? 'bg-canvas-warm/50' : 'hover:bg-canvas-warm/35'
                           }`}
+                          style={{ marginBottom: 'var(--row-gap)' }}
                         >
-                          <ChevronRight size={12} className={`text-ink-faint shrink-0 transition-transform ${isPinOpen ? 'rotate-90' : ''}`} />
+                          <ChevronRight size={14} className={`text-ink-faint shrink-0 transition-transform ${isPinOpen ? 'rotate-90' : ''}`} />
                           <StatusDot running={runningCwds.has(project.path)} lastActivity={project.lastActivity} />
                           <span className="text-[0.875rem] font-normal text-ink truncate font-body min-w-0">
                             {formatPathShort(project.path) || project.name || project.hash}
                           </span>
                           {project.isWorktree && (
-                            <span className="text-[0.6875rem] px-1 py-0.5 bg-canvas-deep/60 text-ink-faint rounded font-mono shrink-0" title="Git worktree(独立工作树,非主仓目录)">⎇</span>
+                            <span className="inline-flex items-center px-1 py-0.5 bg-canvas-deep/60 text-accent rounded shrink-0" title="独立分支（隔离工作树，非主仓目录）"><GitBranch size={12} /></span>
                           )}
                           <Pin size={9} className="text-accent fill-accent shrink-0" />
                           {xsProjectCount > 0 && (
@@ -2739,6 +2714,7 @@ export function UnifiedSidebar() {
                             onWorktree={() => openWorktreePicker(project)}
                             onQuickWorktree={() => quickNewWorktreeSession(project)}
                             onToggleArchived={() => { if (!pinnedExpandedSet.has(hash)) togglePinnedProject(hash); toggleArchivedView(hash); }}
+                            isRestricted={isSidebarRestricted}
                           />
                         </div>
                       </div>
@@ -2979,17 +2955,18 @@ export function UnifiedSidebar() {
                     }
                   }}
                   title={`${formatPath(project.path)}${project.virtual ? '（未落盘）' : ''}`}
-                  className={`w-full text-left pl-2 pr-[54px] py-2 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[0.875rem] font-normal text-ink font-body ${
+                  className={`w-full text-left min-h-[var(--row-h)] pl-2 pr-[54px] py-1 rounded-md cursor-pointer transition-colors flex items-center gap-1.5 min-w-0 text-[length:var(--fs-prose)] font-normal text-ink font-body ${
                     isSelProj ? 'bg-canvas-warm/50' : 'hover:bg-canvas-warm/35'
                   }`}
+                  style={{ marginBottom: 'var(--row-gap)' }}
                 >
-                  <ChevronRight size={12} className={`text-ink-faint shrink-0 transition-transform ${isOpen ? 'rotate-90' : ''}`} />
+                  <ChevronRight size={14} className={`text-ink-faint shrink-0 transition-transform ${isOpen ? 'rotate-90' : ''}`} />
                   <StatusDot running={runningCwds.has(project.path)} lastActivity={project.lastActivity} />
                   <span className="text-[0.875rem] font-normal text-ink truncate font-body min-w-0">
                     {formatPathShort(project.path) || project.name || project.hash}
                   </span>
                   {project.isWorktree && (
-                    <span className="text-[0.6875rem] px-1 py-0.5 bg-canvas-deep/60 text-ink-faint rounded font-mono shrink-0" title="Git worktree(独立工作树,非主仓目录)">⎇</span>
+                    <span className="inline-flex items-center px-1 py-0.5 bg-canvas-deep/60 text-accent rounded shrink-0" title="独立分支（隔离工作树，非主仓目录）"><GitBranch size={12} /></span>
                   )}
                   {pinnedProjSet.has(hash) && <Pin size={9} className="text-accent fill-accent shrink-0" />}
                   {xsProjectCount > 0 && (
@@ -3039,6 +3016,7 @@ export function UnifiedSidebar() {
                     onWorktree={() => openWorktreePicker(project)}
                     onQuickWorktree={() => quickNewWorktreeSession(project)}
                     onToggleArchived={() => { if (!expandedSet.has(hash)) toggleProject(hash); toggleArchivedView(hash); }}
+                    isRestricted={isSidebarRestricted}
                   />
                 </div>
               </div>
@@ -3238,7 +3216,7 @@ export function UnifiedSidebar() {
         </div>,
         document.body,
       )}
-      {wtProject && createPortal((
+      {!isSidebarRestricted && wtProject && createPortal((
         <WorktreePickerModal
           wtProject={wtProject}
           worktreeList={worktreeList}
@@ -3308,7 +3286,7 @@ function WorktreePickerModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-4 py-2.5 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body flex items-center justify-between border-b border-canvas-deep shrink-0">
-          <span>选择 / 新建 Git Worktree · {formatPathShort(wtProject.path)}</span>
+          <span>管理隔离分支 · {formatPathShort(wtProject.path)}</span>
           <div className="flex items-center gap-1">
             <button onClick={onRefresh} title="刷新列表"
               className="p-1 hover:bg-canvas-warm rounded" disabled={worktreeList === null}>
@@ -3346,23 +3324,23 @@ function WorktreePickerModal({
                   <div className="flex items-center gap-2 mb-0.5 min-w-0 flex-wrap">
                     <GitBranch size={12} className="text-accent shrink-0" />
                     <span className="text-xs font-medium font-mono text-ink truncate min-w-0">
-                      {t.branch || '(detached)'}
+                      {(!t.branch || t.branch === '(detached)') ? '游离提交（未挂分支）' : t.branch}
                     </span>
                     {t.isMain && (
-                      <span className="text-[0.6875rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-body">主</span>
+                      <span className="text-[0.75rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-body">主</span>
                     )}
                     {selProjPath === t.path && (
-                      <span className="text-[0.6875rem] px-1.5 py-0.5 bg-accent/15 text-accent rounded font-body">当前</span>
+                      <span className="text-[0.75rem] px-1.5 py-0.5 bg-accent/15 text-accent rounded font-body">当前</span>
                     )}
                     {t.prunable && (
-                      <span className="text-[0.6875rem] px-1.5 py-0.5 cg-tone-err rounded font-body">目录已丢失</span>
+                      <span className="text-[0.75rem] px-1.5 py-0.5 cg-tone-err rounded font-body">目录已丢失</span>
                     )}
                     {t.aheadCount > 0 && (
                       <button
                         type="button"
                         onClick={(e) => { e.stopPropagation(); toggleWtCommits(t); }}
                         title={`领先${wtBaseLabel(t)} ${t.aheadCount} 个提交,点击查看列表`}
-                        className={`text-[0.6875rem] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'cg-tone-info cg-tone-hover'}`}
+                        className={`text-[0.75rem] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'commits' ? 'bg-accent/20 text-accent' : 'cg-tone-info cg-tone-hover'}`}
                       >
                         领先 <span className="font-mono tabular-nums">{t.aheadCount}</span> 提交
                       </button>
@@ -3370,7 +3348,7 @@ function WorktreePickerModal({
                     {t.behindCount > 0 && (
                       <span
                         title={`${wtBaseLabel(t)}有 ${t.behindCount} 个此树没有的提交`}
-                        className="text-[0.6875rem] px-1.5 py-0.5 rounded font-body cg-tone-warn"
+                        className="text-[0.75rem] px-1.5 py-0.5 rounded font-body cg-tone-warn"
                       >
                         落后 <span className="font-mono tabular-nums">{t.behindCount}</span>
                       </span>
@@ -3380,7 +3358,7 @@ function WorktreePickerModal({
                         type="button"
                         onClick={(e) => { e.stopPropagation(); toggleWtDirty(t); }}
                         title="未提交的文件,点击勾选提交"
-                        className={`text-[0.6875rem] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'dirty' ? 'bg-accent/20 text-accent' : 'bg-warning/15 text-warning hover:bg-warning/25'}`}
+                        className={`text-[0.75rem] px-1.5 py-0.5 rounded font-body transition-colors ${wtExpand?.path === t.path && wtExpand.mode === 'dirty' ? 'bg-accent/20 text-accent' : 'bg-warning/15 text-warning hover:bg-warning/25'}`}
                       >
                         <span className="font-mono tabular-nums">{t.dirtyFileCount}</span> 未提交文件
                       </button>
@@ -3443,7 +3421,7 @@ function WorktreePickerModal({
                            <div key={c.sha} className="flex items-baseline gap-2 min-w-0">
                              <span className="text-[0.75rem] font-mono text-accent shrink-0">{c.sha.slice(0, 7)}</span>
                              <span className="text-[0.75rem] text-ink-soft font-body truncate min-w-0 flex-1">{c.subject}</span>
-                             <span className="text-[0.6875rem] text-ink-ghost font-mono shrink-0">
+                             <span className="text-[0.75rem] text-ink-ghost font-mono shrink-0">
                                {c.ts ? new Date(c.ts).toLocaleDateString('zh-CN') : ''}
                              </span>
                            </div>
@@ -3464,7 +3442,7 @@ function WorktreePickerModal({
                                  onChange={() => wtToggleFile(f.file)}
                                  className="shrink-0"
                                />
-                               <span className="text-[0.6875rem] font-mono text-amber-700 shrink-0 w-5">{f.status || '?'}</span>
+                               <span className="text-[0.75rem] font-mono text-amber-700 shrink-0 w-5">{f.status || '?'}</span>
                                <span className="text-[0.75rem] font-mono text-ink-soft truncate min-w-0">{f.file}</span>
                              </label>
                            ))}

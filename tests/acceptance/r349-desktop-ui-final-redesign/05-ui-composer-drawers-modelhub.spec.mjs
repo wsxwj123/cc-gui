@@ -174,8 +174,8 @@ test('T15 [B15] 向上抽屉 Δy = 0.0px 零位移、极矮窗（1280×540 + 220
   const p0 = page.getByTestId('pane').first();
   const p0Toggle = p0.getByTestId('session-monitor-toggle').first();
   await expect(p0Toggle).toBeVisible({ timeout: 8_000 });
-  await p0Toggle.click();
   const p0Drawer = p0.getByTestId('session-monitor-drawer').first();
+  if (!(await p0Drawer.isVisible().catch(() => false))) await p0Toggle.click();
   await expect(p0Drawer).toBeVisible({ timeout: 8_000 });
   const drawerOverflow = await p0Drawer.evaluate((el) => el.scrollWidth - el.clientWidth);
   expect(drawerOverflow, `2 屏窄窗监控抽屉不得横向溢出，超出 ${drawerOverflow}px`).toBeLessThanOrEqual(4);

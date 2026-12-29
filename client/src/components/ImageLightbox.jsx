@@ -1,12 +1,197 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X, ExternalLink, ChevronLeft, ChevronRight, Download, Plus, Minus, RotateCcw } from './Icon.jsx';
+import { X, ExternalLink, ChevronLeft, ChevronRight, Download, Plus, Minus, RotateCcw, Copy, Check, CornerLeftUp } from './Icon.jsx';
 import { openExternalUrl } from '../utils/openExternal.js';
+import { copyText } from '../utils/clipboard.js';
+import { buildStaticSvgDataUrl } from '../utils/svgSanitize.js';
 
 const ZOOM_MIN = 0.5;
 const ZOOM_MAX = 3.0;
 const ZOOM_STEP = 0.25;
 const DOWNLOAD_REVOKE_DELAY_MS = 30_000;
+const MAX_COPY_IMAGE_EDGE = 4096;
+const DEFAULT_SVG_RASTER_EDGE = 1024;
+
+function decodeDataUrlText(dataUrl) {
+  const comma = String(dataUrl || '').indexOf(',');
+  if (comma < 0) return '';
+  const header = dataUrl.slice(5, comma);
+  const payload = dataUrl.slice(comma + 1);
+  if (/;base64\b/i.test(header)) {
+    try {
+      const bin = atob(payload.replace(/\s+/g, ''));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      return new TextDecoder('utf-8').decode(bytes);
+    } catch { return ''; }
+  }
+  try { return decodeURIComponent(payload); } catch { return ''; }
+}
+
+function isCrossOriginUrl(src) {
+  if (!src || typeof src !== 'string') return false;
+  const trimmed = src.trim();
+  if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return false;
+  if (typeof window === 'undefined' || !window.location?.href) return true;
+  try {
+    const resolved = new URL(trimmed, window.location.href);
+    return resolved.origin !== window.location.origin;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * r352 M14: 将图片（含超大 8K 位图与先经 buildStaticSvgDataUrl 清洗防外联 taint 的 SVG）
+ * 统一限制在最大边长 4096px 等比离屏 Canvas 转 PNG Blob，并在导出后立即归零释放显存。
+ */
+export async function renderImageToSafePngBlob(src, { isSvg = false, isRemote = false } = {}) {
+  const useRemoteSafe = Boolean(isRemote || isCrossOriginUrl(src));
+  let loadSrc = src;
+  let ownedBlobUrl = '';
+  let sanitizedSvgText = '';
+
+  try {
+    if (isSvg) {
+      let rawSvg = '';
+      if (typeof src === 'string' && src.startsWith('data:image/svg+xml')) {
+        rawSvg = decodeDataUrlText(src);
+      } else if (typeof src === 'string' && src) {
+        const resp = await fetch(src, useRemoteSafe ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        rawSvg = await resp.text();
+      }
+      const cleanDataUrl = buildStaticSvgDataUrl(rawSvg);
+      if (!cleanDataUrl) throw new Error('svg-sanitize-failed');
+      sanitizedSvgText = decodeDataUrlText(cleanDataUrl);
+      loadSrc = cleanDataUrl;
+    } else if (typeof src === 'string' && !src.startsWith('data:') && !src.startsWith('blob:')) {
+      const resp = await fetch(src, useRemoteSafe ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const fetchedBlob = await resp.blob();
+      ownedBlobUrl = URL.createObjectURL(fetchedBlob);
+      loadSrc = ownedBlobUrl;
+    }
+
+    const img = await new Promise((resolve, reject) => {
+      const el = new Image();
+      el.decoding = 'async';
+      if (useRemoteSafe && !ownedBlobUrl && !String(loadSrc).startsWith('data:')) {
+        el.crossOrigin = 'anonymous';
+        el.referrerPolicy = 'no-referrer';
+      }
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('image-load-failed'));
+      // 0x0 SVG 载入前预限最大尺寸防渲染爆显存
+      if (isSvg) {
+        el.width = DEFAULT_SVG_RASTER_EDGE;
+        el.height = DEFAULT_SVG_RASTER_EDGE;
+      }
+      el.src = loadSrc;
+    });
+
+    let w = img.naturalWidth || img.width || 0;
+    let h = img.naturalHeight || img.height || 0;
+    if (isSvg && (w <= 0 || h <= 0)) {
+      w = DEFAULT_SVG_RASTER_EDGE;
+      h = DEFAULT_SVG_RASTER_EDGE;
+    }
+    if (w <= 0 || h <= 0) throw new Error('empty-dimensions');
+
+    const maxSide = Math.max(w, h);
+    const scale = maxSide > MAX_COPY_IMAGE_EDGE ? (MAX_COPY_IMAGE_EDGE / maxSide) : 1;
+    const outW = Math.max(1, Math.round(w * scale));
+    const outH = Math.max(1, Math.round(h * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    try {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('no-canvas-ctx');
+      ctx.drawImage(img, 0, 0, outW, outH);
+      const pngBlob = await new Promise((resolve, reject) => {
+        canvas.toBlob((b) => (b && b.size > 0 ? resolve(b) : reject(new Error('toBlob-empty'))), 'image/png');
+      });
+      return { blob: pngBlob, sanitizedSvgText };
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } finally {
+    if (ownedBlobUrl) {
+      try { URL.revokeObjectURL(ownedBlobUrl); } catch {}
+    }
+  }
+}
+
+/**
+ * WebKit 同步手势栈复制图片：必须在 click 事件同步调用栈内直接调 navigator.clipboard.write([new ClipboardItem(...)])。
+ */
+export function copyImageToClipboardSync({ src, isSvg = false, isRemote = false, onSuccess, onFallbackSvg, onError }) {
+  if (!src) {
+    onError?.('无可用图片');
+    return;
+  }
+  const canClipboardItem = typeof navigator !== 'undefined'
+    && navigator.clipboard
+    && typeof navigator.clipboard.write === 'function'
+    && typeof ClipboardItem === 'function';
+
+  if (canClipboardItem) {
+    let fallbackSvgText = '';
+    const pngPromise = renderImageToSafePngBlob(src, { isSvg, isRemote }).then((res) => {
+      fallbackSvgText = res.sanitizedSvgText || '';
+      return res.blob;
+    });
+    try {
+      const item = new ClipboardItem({ 'image/png': pngPromise });
+      navigator.clipboard.write([item]).then(
+        () => onSuccess?.(),
+        async () => {
+          if (isSvg) {
+            const svgTxt = fallbackSvgText || (src.startsWith('data:image/svg+xml') ? decodeDataUrlText(buildStaticSvgDataUrl(decodeDataUrlText(src)) || '') : '');
+            if (svgTxt && await copyText(svgTxt)) {
+              onFallbackSvg?.();
+              return;
+            }
+          }
+          onError?.('复制图片失败');
+        },
+      );
+      return;
+    } catch {
+      // 某些 WebView 构造 ClipboardItem 失败时降级
+    }
+  }
+
+  // 降级：SVG 复制静态清洗后的源码
+  if (isSvg) {
+    void (async () => {
+      try {
+        let raw = '';
+        if (src.startsWith('data:image/svg+xml')) raw = decodeDataUrlText(src);
+        else {
+          const useRemoteSafe = Boolean(isRemote || isCrossOriginUrl(src));
+          const resp = await fetch(
+            src,
+            useRemoteSafe ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined,
+          );
+          if (resp.ok) raw = await resp.text();
+        }
+        const cleanUrl = buildStaticSvgDataUrl(raw);
+        const cleanTxt = cleanUrl ? decodeDataUrlText(cleanUrl) : '';
+        if (cleanTxt && await copyText(cleanTxt)) {
+          onFallbackSvg?.();
+          return;
+        }
+      } catch {}
+      onError?.('当前环境不支持复制图片');
+    })();
+  } else {
+    onError?.('当前环境不支持复制图片');
+  }
+}
 
 function clampZoom(v) {
   return Math.round(Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, v)) * 100) / 100;
@@ -68,16 +253,6 @@ function triggerBlobDownload(blob, fileName) {
   }
 }
 
-function isRemoteHttpUrl(src) {
-  if (typeof src !== 'string' || !/^https?:\/\//i.test(src)) return false;
-  try {
-    const u = new URL(src);
-    return typeof window === 'undefined' || u.origin !== window.location.origin;
-  } catch {
-    return false;
-  }
-}
-
 // #7 全屏图片放大预览。portal 到 body(逃 transform 包含块,同 ArtifactPreview 全屏范式)。
 // src 为空 → 不渲染。Esc 关闭(capture + stopImmediatePropagation,防误触上层 Esc:
 // 中断会话/关面板);点背景关闭;锁 body 滚动。内置"用默认 App 打开"按钮(有 path 时)。
@@ -98,16 +273,28 @@ export function ImageLightbox({
   onToggleActualSize,
   isSvg = false,
   isRemote = false,
+  onQuoteToComposer = null,
+  canQuote = true,
+  isRestricted = false,
 }) {
   const open = !!src;
   const nav = !!(onPrev || onNext); // 这个调用方接了导航吗 —— 方向键是否归本模态所有的唯一判据
   const [zoomScale, setZoomScale] = useState(1);
+  const [localActualSize, setLocalActualSize] = useState(false);
+  const [naturalDim, setNaturalDim] = useState(null);
+  const [copiedImg, setCopiedImg] = useState(false);
   const [downloadNotice, setDownloadNotice] = useState('');
   const noticeTimerRef = useRef(0);
 
-  // 切图或关闭时自动复位缩放比例与轻提示
+  const effectiveActualSize = actualSize !== undefined ? Boolean(actualSize) : localActualSize;
+  const toggleActualSize = onToggleActualSize || (() => setLocalActualSize((v) => !v));
+
+  // 切图或关闭时自动复位缩放比例、像素尺寸与轻提示
   useEffect(() => {
     setZoomScale(1);
+    setLocalActualSize(false);
+    setNaturalDim(null);
+    setCopiedImg(false);
     setDownloadNotice('');
   }, [src, open]);
 
@@ -151,7 +338,7 @@ export function ImageLightbox({
     e.stopPropagation();
     if (!src) return;
     const fileName = sanitizeDownloadFileName(name, path, src, isSvg);
-    const remote = isRemote || isRemoteHttpUrl(src);
+    const remote = Boolean(isRemote || isCrossOriginUrl(src));
 
     try {
       if (src.startsWith('data:')) {
@@ -180,8 +367,15 @@ export function ImageLightbox({
       triggerBlobDownload(blob, fileName);
     } catch {
       if (remote) {
-        openExternalUrl(src);
-        flashNotice('受跨域限制，已改为在外部浏览器打开保存');
+        let opened = false;
+        try {
+          const u = new URL(String(src).trim(), window.location.href);
+          if (u.protocol === 'http:' || u.protocol === 'https:') {
+            openExternalUrl(u.href);
+            opened = true;
+          }
+        } catch {}
+        flashNotice(opened ? '受跨域限制，已改为在外部浏览器打开保存' : '下载图片失败，请稍后重试');
       } else {
         flashNotice('下载图片失败，请稍后重试');
       }
@@ -204,6 +398,27 @@ export function ImageLightbox({
   if (!src) return null;
   const navBtnCls = 'absolute top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors';
   const zoomPct = `${Math.round(zoomScale * 100)}%`;
+  const effectiveMeta = meta || (naturalDim ? `${naturalDim.w} × ${naturalDim.h}` : '');
+
+  const handleCopyImage = (e) => {
+    e.stopPropagation();
+    copyImageToClipboardSync({
+      src,
+      isSvg,
+      isRemote: Boolean(isRemote || isCrossOriginUrl(src)),
+      onSuccess: () => {
+        setCopiedImg(true);
+        flashNotice('已复制图片到剪贴板');
+        setTimeout(() => setCopiedImg(false), 1800);
+      },
+      onFallbackSvg: () => {
+        setCopiedImg(true);
+        flashNotice('已复制清洗后的 SVG 源码');
+        setTimeout(() => setCopiedImg(false), 1800);
+      },
+      onError: (msg) => flashNotice(msg || '复制图片失败'),
+    });
+  };
 
   return createPortal(
     <div
@@ -212,7 +427,7 @@ export function ImageLightbox({
       role="dialog"
       aria-modal="true"
       aria-label={name ? `图片预览 ${name}` : '图片预览'}
-      className={`fixed inset-0 z-[200] flex bg-black/80 p-6 ${(actualSize || zoomScale > 1) ? 'overflow-auto' : 'items-center justify-center'}`}
+      className={`fixed inset-0 z-[200] flex bg-black/80 p-6 ${(effectiveActualSize || zoomScale > 1) ? 'overflow-auto' : 'items-center justify-center'}`}
       onClick={onClose}
       onWheel={handleWheel}
     >
@@ -223,8 +438,8 @@ export function ImageLightbox({
         {counter && (
           <div className="px-2.5 py-1.5 rounded-lg bg-white/10 text-white text-[0.8125rem] font-body">{counter}</div>
         )}
-        {meta && (
-          <div className="px-2.5 py-1.5 rounded-lg bg-white/10 text-white text-[0.8125rem] font-mono" title="图片实际像素">{meta}</div>
+        {effectiveMeta && (
+          <div data-testid="lightbox-pixel-meta" className="px-2.5 py-1.5 rounded-lg bg-white/10 text-white text-[0.8125rem] font-mono" title="图片原始像素尺寸">{effectiveMeta}</div>
         )}
         <div className="inline-flex items-center rounded-lg bg-white/10 text-white overflow-hidden">
           <button
@@ -243,7 +458,7 @@ export function ImageLightbox({
             data-testid="lightbox-zoom-reset"
             onClick={() => {
               setZoomScale(1);
-              if (actualSize && onToggleActualSize) onToggleActualSize();
+              if (effectiveActualSize) toggleActualSize();
             }}
             className="px-2 py-1.5 hover:bg-white/20 text-[0.75rem] font-mono min-w-[46px] text-center transition-colors inline-flex items-center justify-center gap-1"
             title="重置缩放至 100%"
@@ -262,16 +477,19 @@ export function ImageLightbox({
             <Plus size={14} />
           </button>
         </div>
-        {onToggleActualSize && (
-          <button
-            type="button"
-            onClick={() => onToggleActualSize()}
-            className={`px-2.5 py-1.5 rounded-lg text-[0.8125rem] font-body transition-colors ${actualSize ? 'bg-white/30 text-white' : 'bg-white/10 hover:bg-white/20 text-white'}`}
-            title={actualSize ? '恢复自适应缩放' : '按原始像素显示（超出部分可滚动）'}
-          >
-            {actualSize ? '自适应' : '1:1'}
-          </button>
-        )}
+        <button
+          type="button"
+          data-testid="lightbox-actual-size-btn"
+          aria-pressed={effectiveActualSize}
+          onClick={() => {
+            setZoomScale(1);
+            toggleActualSize();
+          }}
+          className={`px-2.5 py-1.5 rounded-lg text-[0.8125rem] font-body transition-colors ${effectiveActualSize ? 'bg-white/30 text-white' : 'bg-white/10 hover:bg-white/20 text-white'}`}
+          title={effectiveActualSize ? '恢复自适应缩放' : '按 1:1 原始像素显示（超出部分可滚动）'}
+        >
+          {effectiveActualSize ? '自适应' : '1:1'}
+        </button>
       </div>
 
       <div
@@ -280,15 +498,43 @@ export function ImageLightbox({
       >
         <button
           type="button"
+          data-testid="lightbox-copy-image-btn"
+          onClick={handleCopyImage}
+          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[0.8125rem] font-body transition-colors"
+          title="复制图片到剪贴板"
+        >
+          {copiedImg ? <Check size={14} /> : <Copy size={14} />}
+          <span>{copiedImg ? '已复制' : '复制图片'}</span>
+        </button>
+        {onQuoteToComposer && (
+          <button
+            type="button"
+            data-testid="lightbox-quote-btn"
+            disabled={!canQuote || isRestricted}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (!canQuote || isRestricted) return;
+              onQuoteToComposer({ src, name, path, isSvg, isRemote });
+              flashNotice('已引用到输入框');
+            }}
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 disabled:cursor-not-allowed text-white text-[0.8125rem] font-body transition-colors"
+            title={!canQuote || isRestricted ? '当前会话只读或已归档，不可引用' : '引用到输入框（不自动发送）'}
+          >
+            <CornerLeftUp size={14} />
+            <span>引用到输入框</span>
+          </button>
+        )}
+        <button
+          type="button"
           data-testid="lightbox-download-btn"
           onClick={handleDownload}
           className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[0.8125rem] font-body transition-colors"
           title="下载图片"
         >
-          <Download size={13} />
+          <Download size={14} />
           <span>下载</span>
         </button>
-        {path && (
+        {path && !isRestricted && (
           <button
             type="button"
             onClick={() => {
@@ -297,7 +543,7 @@ export function ImageLightbox({
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-[0.8125rem] font-body transition-colors"
             title="用默认 App 打开"
           >
-            <ExternalLink size={13} /> 用默认 App 打开
+            <ExternalLink size={14} /> 用默认 App 打开
           </button>
         )}
         <button
@@ -352,13 +598,19 @@ export function ImageLightbox({
         alt={name || ''}
         referrerPolicy="no-referrer"
         data-zoom-scale={String(zoomScale)}
+        data-actual-size={effectiveActualSize ? '1' : '0'}
+        onLoad={(e) => {
+          const nw = e.currentTarget.naturalWidth;
+          const nh = e.currentTarget.naturalHeight;
+          if (nw > 0 && nh > 0) setNaturalDim({ w: nw, h: nh });
+        }}
         onClick={(e) => e.stopPropagation()}
         onDoubleClick={handleDoubleClick}
         style={zoomScale !== 1 ? { transform: `scale(${zoomScale})`, transformOrigin: 'center center' } : undefined}
         className={`transition-transform duration-150 rounded-lg shadow-popover ${
-          actualSize
+          effectiveActualSize
             ? 'shrink-0 max-w-none max-h-none m-auto'
-            : 'max-w-[min(92vw,calc(var(--app-w,100vw)-1rem))] max-h-[min(92vh,calc(var(--app-h,100dvh)-1rem))] object-contain m-auto'
+            : 'max-w-[calc(var(--app-w,100%)*0.92)] max-h-[calc(var(--app-h,100%)*0.92)] object-contain m-auto'
         }`}
       />
     </div>,

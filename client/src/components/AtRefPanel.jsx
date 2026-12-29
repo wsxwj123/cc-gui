@@ -69,7 +69,7 @@ export function AtRefPanel({
           className={`w-full text-left px-3 py-2 flex items-center gap-2 transition-colors ${i === index ? 'bg-accent/12' : 'cg-hover'}`}>
           <MessagesSquare size={12} className="text-accent shrink-0" />
           <span className="text-[0.75rem] font-body text-ink-soft truncate flex-1">{s.firstPrompt || s.sessionId}</span>
-          <span className="text-[0.6875rem] text-ink-ghost font-mono shrink-0">{(s.lastActivity || '').slice(5, 16).replace('T', ' ')}</span>
+          <span className="text-[0.75rem] text-ink-ghost font-mono shrink-0">{(s.lastActivity || '').slice(5, 16).replace('T', ' ')}</span>
         </button>
       ))}
     </div>

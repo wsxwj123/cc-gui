@@ -1381,7 +1381,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
             <History size={12} />
             <span>收件箱</span>
             {summary.unreadCount > 0 && (
-              <span className="px-1 min-w-[16px] h-[15px] rounded-full bg-red-500 text-white text-[0.6875rem] font-mono inline-flex items-center justify-center tabular-nums">
+              <span className="px-1 min-w-[16px] h-[15px] rounded-full bg-red-500 text-white text-[0.75rem] font-mono inline-flex items-center justify-center tabular-nums">
                 {summary.unreadCount > 99 ? '99+' : summary.unreadCount}
               </span>
             )}

@@ -61,6 +61,69 @@ export function resetWebPreviewMemoryState({ preserveInputUrl = false } = {}) {
 }
 
 /**
+ * r352 M2: 判断给定 URL 是否属于空白/新标签页占位 URL（统一大小写归一化，兼容 about:blank、chrome://newtab*、edge://newtab*）。
+ */
+export function isBlankUrl(rawUrl) {
+  if (rawUrl == null) return true;
+  const s = String(rawUrl).trim().toLowerCase();
+  if (!s) return true;
+  if (s === 'about:blank' || s.startsWith('about:blank#') || s.startsWith('about:blank?')) return true;
+  if (s.startsWith('chrome://newtab')) return true;
+  if (s.startsWith('edge://newtab')) return true;
+  return false;
+}
+
+/**
+ * r352 M2: 内置浏览器舞台状态单一真源纯函数（裸 node 可直接单测）。
+ * 返回值 { stage, mountManagedCanvas, overlay } 严格按以下 6 层优先级唯一决定舞台呈现，彻底消除逻辑真空与空白卡死：
+ *   1. activeEngine === 'local-direct'                       -> local-direct
+ *   2. busyAction === 'launch'                               -> starting
+ *   3. (launchError || crashed) && !isManagedRunning         -> launch-error
+ *   4. isManagedRunning && instMode === 'window'             -> managed-window
+ *   5. isManagedRunning (embedded 或未初始化过渡态)          -> managed-canvas (常驻挂载 WS + overlay 优先级: start-guide > navigating > nav-error > blank start-guide > null)
+ *   6. 兜底空闲态                                             -> idle (展示统一非空白起始引导页)
+ */
+export function deriveBrowserStageState({
+  activeEngine = 'idle',
+  isManagedRunning = false,
+  instMode = null,
+  busyAction = '',
+  launchError = '',
+  crashed = false,
+  isNavigating = false,
+  navError = '',
+  currentTabUrl = '',
+  forceStartGuide = false,
+} = {}) {
+  if (activeEngine === 'local-direct') {
+    return { stage: 'local-direct', mountManagedCanvas: false, overlay: null };
+  }
+  if (busyAction === 'launch') {
+    return { stage: 'starting', mountManagedCanvas: false, overlay: null };
+  }
+  if ((Boolean(launchError) || Boolean(crashed)) && !isManagedRunning) {
+    return { stage: 'launch-error', mountManagedCanvas: false, overlay: null };
+  }
+  if (isManagedRunning === true && instMode === 'window') {
+    return { stage: 'managed-window', mountManagedCanvas: false, overlay: null };
+  }
+  if (isManagedRunning === true) {
+    let overlay = null;
+    if (forceStartGuide === true) {
+      overlay = 'start-guide';
+    } else if (isNavigating === true) {
+      overlay = 'navigating';
+    } else if (Boolean(navError)) {
+      overlay = 'nav-error';
+    } else if (isBlankUrl(currentTabUrl)) {
+      overlay = 'start-guide';
+    }
+    return { stage: 'managed-canvas', mountManagedCanvas: true, overlay };
+  }
+  return { stage: 'idle', mountManagedCanvas: false, overlay: null };
+}
+
+/**
  * 携带当前所持 sessionId 销毁后端预览代理并清空纯内存状态（不误杀其他标签页的新会话）。
  */
 export async function destroyActivePreviewSession({ keepalive = false, clearMemory = true } = {}) {

@@ -23,7 +23,7 @@ import { WorkflowCard } from './tools/WorkflowCard.jsx';
 import { GrepGlobCard } from './tools/GrepGlobCard.jsx';
 import { WebCard } from './tools/WebCard.jsx';
 import { SkillCard } from './tools/SkillCard.jsx';
-import { ToolCardShell } from './tools/ToolCardShell.jsx';
+import { ToolCardShell, ToolTimelineVariantContext } from './tools/ToolCardShell.jsx';
 import {
   computeCostForMessage, costUnavailableReason, costSourceLabel, costUnknownNote, COST_REASON_TEXT,
   formatCost, displayUsd, isPlanBilling, costTitle,
@@ -35,6 +35,9 @@ import { TASK_TOOL_NAMES, rebuildTodosFromTaskCalls } from '../utils/todos.js';
 import {
   formatInputPreview, thinkingLabel, groupCoworkBlocks, activeGroupKey,
   stripSummary, getSkillDocReadName, toolTitle, cleanTailText,
+  summarizeWorkGroup, estimateThinkingCjkWeightedLen,
+  getLiveWorkGroupExpanded, setLiveWorkGroupExpanded,
+  getWorkGroupExpanded, setWorkGroupExpanded,
 } from '../utils/streamStatus.js';
 import { isLiveLineHostedByGroup, liveLabelFromBlocks } from '../utils/liveStatus.js';
 import { LiveStatusLine } from './LiveStatusLine.jsx';
@@ -43,10 +46,10 @@ import ErrorPlainText from './ErrorPlainText.jsx';
 import { errorTextIndexes, markErrorTextBlocks } from '../utils/apiErrorActions.js';
 import { ToolResultImages } from './tools/ToolResultImages.jsx';
 import { TurnInlineMediaHost } from './ChatInlineMedia.jsx';
-import { ChatWorkspaceContext } from './ChatLinkPopover.jsx';
+import { ChatWorkspaceContext, TurnFileRefsContext } from './ChatLinkPopover.jsx';
 import { TurnArtifactsBar } from './TurnArtifactsBar.jsx';
 import { TurnChangedFilesCard } from './TurnChangedFilesCard.jsx';
-import { extractTurnArtifacts, extractTurnChangedFiles } from '../utils/turnChangedFiles.js';
+import { extractTurnArtifacts, extractTurnChangedFiles, extractTurnTouchedFiles } from '../utils/turnChangedFiles.js';
 import { collectMarkdownInlineMediaKeys, extractTurnGalleryItems } from '../utils/chatInlineMedia.js';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
 import { XsForwardButton } from './XsForwardDialog.jsx';
@@ -71,20 +74,29 @@ const WORKFLOW_TOOL = 'Workflow';
 // 下方 skilldoc 渲染分支与摘要(stripSummary)的分组共用那一份唯一实现,
 // 不在这里另留一份(两份实现会慢慢跑偏:摘要多算一步、渲染一个段都没有)。
 
-// hoverOnly:Skill 横幅 / 子代理卡片直接铺在回复流里,重做按钮常显会破坏版面 —
-// 悬停(移动端弱化常显)才浮现,功能与折叠组内一致。
+// hoverOnly:时间线工具步骤 / Skill 横幅 / 子代理卡片悬停才浮现「重做此工具」，绝对定位悬浮于右上角零占纵向高度，
+// 避免在左 1px 细竖线时间线内撑出空白断层。
 function ToolCallWithRetry({ toolCall, onRetryTool, hoverOnly = false, children }) {
   return (
-    <div className={`space-y-1 ${hoverOnly ? 'group/tcretry' : ''}`}>
+    <div className={hoverOnly ? 'relative group/tcretry' : 'space-y-1'}>
       {/* B4 显式只读退出(PLAN §1.3.2):工具结果卡片是模型输出的**回显**,不是用户的
           操作面。所有 tools/* 富卡片都经这里,一处退出全覆盖;不靠"碰巧拿不到 Provider"
           —— 卡片就在窗格里,Provider 挂窗格根之后它们反而会变成可交互。 */}
       <GenuiActionProvider value={null}>{children}</GenuiActionProvider>
       {onRetryTool && (
-        <div className={`flex justify-end ${hoverOnly ? 'opacity-0 group-hover/tcretry:opacity-100 max-md:opacity-60 transition-opacity' : ''}`}>
+        <div
+          className={
+            hoverOnly
+              ? 'absolute right-1 top-1 z-10 opacity-0 pointer-events-none group-hover/tcretry:opacity-100 group-hover/tcretry:pointer-events-auto group-focus-within/tcretry:opacity-100 group-focus-within/tcretry:pointer-events-auto transition-opacity'
+              : 'flex justify-end'
+          }
+        >
           <button
+            type="button"
             onClick={() => onRetryTool(toolCall)}
-            className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-accent-muted bg-accent-subtle/40 text-[0.75rem] font-medium text-accent hover:bg-accent-subtle hover:border-accent transition-colors font-body"
+            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-accent-muted text-[0.75rem] font-medium text-accent hover:bg-accent-subtle hover:border-accent transition-colors font-body ${
+              hoverOnly ? 'bg-[var(--cgui-surface-opaque)] shadow-sm' : 'py-1 bg-accent-subtle/40'
+            }`}
             title="回退到这个工具调用之前，让 AI 从这一步重新执行"
           >
             <RotateCcw size={12} />
@@ -367,7 +379,7 @@ function entryStateOf(toolCall) {
 }
 
 // ─── Single Tool Call Row ──────────────────────────────────────
-function ToolCallRow({ toolCall, onRetryTool }) {
+function ToolCallRow({ toolCall, onRetryTool, hoverOnly = false }) {
   const [expanded, setExpanded] = useState(false);
   const Icon = getToolIcon(toolCall.name);
   const askAnswered = isAskAnswered(toolCall);
@@ -383,14 +395,14 @@ function ToolCallRow({ toolCall, onRetryTool }) {
     if (hasError) meta = <span className="text-error">错误</span>;
     // 停止补的合成终态:未回执工具被掐断,显示"已停止"而非绿勾冒充完成
     else if (toolCall.result.interrupted) meta = <span>已停止</span>;
-    else if (planApproved) meta = <span className="text-success">✅ 计划已批准</span>;
+    else if (planApproved) meta = <span className="text-success inline-flex items-center gap-1"><Check size={14} className="shrink-0" /><span>计划已批准</span></span>;
     else if (planDeny === 'refining') meta = <span className="text-accent">准备修改</span>;
     else if (planDeny === 'cancelled') meta = <span>已取消</span>;
     else if (askAnswered) meta = <span className="text-success">已答</span>;
   }
 
   return (
-    <ToolCallWithRetry toolCall={toolCall} onRetryTool={onRetryTool}>
+    <ToolCallWithRetry toolCall={toolCall} onRetryTool={onRetryTool} hoverOnly={hoverOnly}>
       <ToolCardShell
         toolName={toolCall.name}
         status={status}
@@ -469,7 +481,7 @@ function ToolCallsGroup({ toolCalls, onRetryTool }) {
       <button
         onClick={() => setExpanded(!expanded)}
         aria-expanded={expanded ? 'true' : 'false'}
-        className="cg-fold w-[calc(100%+0.375rem)] flex items-center gap-2 -ml-1.5 pl-1.5 pr-3 py-1.5 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer text-[0.8125rem] font-body"
+        className="cg-fold w-[calc(100%+0.375rem)] flex items-center gap-2 -ml-1.5 pl-1.5 pr-3 py-1.5 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body"
       >
         <span>
           {totalCalls} 次工具调用
@@ -526,42 +538,75 @@ function ToolCallsGroup({ toolCalls, onRetryTool }) {
   );
 }
 
-// ─── Cowork WorkGroup (一段正文之前的思考+工具打包折叠)──────────
-// 折叠内部按时序混排:思考段折成一行(ThinkingFold,与工具行同规则默认收起),工具卡
-// 复用 renderRichToolCard/ToolCallRow。活跃段默认展开随流刷新,正文落地后收起。
-// liveBlock = 生成中整轮 blocks 的最后一块(否则 null):只有它是思考时,那块思考才标"进行中"。
-// r157:liveLabel 非空 = 这一组的头行承载实时状态行(由 isLiveLineHostedByGroup 判定,见 CoworkBlocks),
-// 头行只剩 LiveStatusLine(r158 起折叠行没有展开箭头,靠淡色区分);startedAt = 回合起始时刻(与改动前底部行同一口径)。
-// r186:liveExtra = 承载时跟在状态行后面的附加内容(重接时的「上次更新 N 秒前」),其余情形为 null。
+// r352 M1: 时间线内无框思考正文块（与正文严格同字号 14px，line-clamp-12 + CJK 双宽估算 + rAF scrollHeight 校准）
+function TimelineThinkingBlock({ content, live = false }) {
+  const text = typeof content === 'string' ? content : JSON.stringify(content);
+  const { weightedLen, lines } = useMemo(() => estimateThinkingCjkWeightedLen(text), [text]);
+  const [fullOpen, setFullOpen] = useState(false);
+  const [needsExpand, setNeedsExpand] = useState(() => weightedLen > 300 || lines > 12);
+  const textRef = useRef(null);
+
+  useEffect(() => {
+    const el = textRef.current;
+    if (!el || fullOpen) return undefined;
+    let rafId = null;
+    const measure = () => {
+      rafId = null;
+      if (!textRef.current) return;
+      const overflowing = textRef.current.scrollHeight > textRef.current.clientHeight + 1;
+      setNeedsExpand((prev) => (prev === overflowing ? prev : overflowing));
+    };
+    const schedule = () => {
+      if (rafId != null) return;
+      rafId = requestAnimationFrame(measure);
+    };
+    schedule();
+    let ro = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(schedule);
+      ro.observe(el);
+    }
+    return () => {
+      if (rafId != null) cancelAnimationFrame(rafId);
+      ro?.disconnect();
+    };
+  }, [text, fullOpen]);
+
+  return (
+    <div data-entry-live={live ? 'true' : undefined} className="min-w-0">
+      <div
+        ref={textRef}
+        className={`thinking-block text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal text-ink-muted whitespace-pre-wrap break-words font-body ${
+          !fullOpen ? 'cgui-thinking-clamp' : ''
+        }`}
+      >
+        {text}
+      </div>
+      {(needsExpand || fullOpen) && (
+        <button
+          type="button"
+          onClick={() => setFullOpen((v) => !v)}
+          className="mt-1 text-[length:var(--fs-meta)] text-ink-faint hover:text-ink font-body transition-colors cursor-pointer"
+        >
+          {fullOpen ? '收起' : '展开全部'}
+        </button>
+      )}
+    </div>
+  );
+}
+
+// ─── Cowork WorkGroup (一段正文之前的思考+工具唯一合并折叠组)──────────
+// r352 M1: 合并折叠 + 动作化聚合摘要 + 正文同字号(14px) + 零图标零箭头 + 展开左 1px 细竖线时间线。
 function WorkGroup({ items, expanded, onToggle, onRetryTool, movedIds = null, liveBlock = null, liveLabel = null, liveExtra = null, startedAt = null }) {
-  const toolN = items.reduce((n, b) => n + (b.type === 'tool_use' ? 1 : 0), 0);
-  // 出错计数与展开后条目的 data-entry-state 同一口径(entryStateOf):已答的提问、已批准的计划、
-  // 计划被拒(修改 / 取消)都不算错 —— 头行红点和展开后看到的条目状态不会对不上。
   const errorCount = items.reduce((n, b) => (
     n + (b.type === 'tool_use' && b.toolCall && entryStateOf(b.toolCall) === 'error' ? 1 : 0)
   ), 0);
-  const hasThinking = items.some((b) => b.type === 'thinking');
-  // ui-live-line-v2 折叠行文案:
-  //   含工具 →「<本组最后一次工具调用的标题> · N 次工具调用」(标题取不到只写「N 次工具调用」);
-  //   只有思考 →「思考 · <一行预览>」(取不到只写「思考」);都没有 →「工作过程」。
-  // 标题与末句预览都取 r152a / 折叠条同一套函数,不另写一套文案。
-  let summary = '工作过程';
-  if (toolN > 0) {
-    const lastTool = [...items].reverse().find((b) => b.type === 'tool_use')?.toolCall;
-    const title = toolTitle(lastTool);
-    summary = title ? `${title} · ${toolN} 次工具调用` : `${toolN} 次工具调用`;
-  } else if (hasThinking) {
-    const lastThinking = [...items].reverse().find((b) => b.type === 'thinking' && b.content)?.content;
-    const preview = cleanTailText(lastThinking);
-    summary = preview ? `思考 · ${preview}` : '思考';
-  }
+  const groupSummary = useMemo(() => summarizeWorkGroup(items), [items]);
   const hosting = !!liveLabel;
-  // r198:收起时卡片看不见,组里仍在前台运行的 Bash 命令的「移到后台」按钮挂在头行;展开后由命令卡片自己挂(同一时刻只有一个)。
   const ownerSid = useContext(TaskOwnerContext);
   const fgTasks = useStore((s) => s.fgTasks);
   const moveTarget = expanded ? null : foregroundMoveTarget(items, fgTasks, ownerSid, movedIds);
-  // r162:去掉左侧灰条(对齐 Claude 桌面版:折叠行直接贴着正文左缘,点一下展开);头行用 -ml-1.5 + pl-1.5
-  // 把悬停底色向左多伸 6px,图标与正文左缘仍对齐。展开后的条目保留 pl-3 缩进,层级靠缩进表达。
+  const showDiffStat = !hosting && (groupSummary.additions > 0 || groupSummary.deletions > 0);
   return (
     <div
       data-work-group=""
@@ -573,17 +618,27 @@ function WorkGroup({ items, expanded, onToggle, onRetryTool, movedIds = null, li
         data-work-group-head=""
         aria-expanded={expanded ? 'true' : 'false'}
         onClick={onToggle}
-        className="cg-fold w-[calc(100%+0.375rem)] min-w-0 flex items-center gap-2 -ml-1.5 pl-1.5 pr-3 py-1.5 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer text-[0.8125rem] font-body"
+        className="cg-fold w-[calc(100%+0.375rem)] min-w-0 flex items-center gap-2 -ml-1.5 pl-1.5 pr-3 py-1 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body"
       >
         {hosting
           ? (liveExtra
             ? <><LiveStatusLine label={liveLabel} startedAt={startedAt} className="min-w-0" />{liveExtra}<span className="flex-1" /></>
             : <LiveStatusLine label={liveLabel} startedAt={startedAt} className="flex-1" />)
           : (
-            <span className="min-w-0 truncate text-[0.8125rem] font-body">{summary}</span>
+            <>
+              <span className="min-w-0 flex-1 overflow-hidden whitespace-nowrap cgui-fold-summary-fade text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body">
+                {groupSummary.text}
+              </span>
+              {showDiffStat && (
+                <span data-work-group-diff="" className="shrink-0 inline-flex items-center gap-1.5 font-mono text-[length:var(--fs-meta)] tabular-nums">
+                  {groupSummary.additions > 0 && <span className="text-emerald-600 dark:text-emerald-400">+{groupSummary.additions}</span>}
+                  {groupSummary.deletions > 0 && <span className="text-red-500 dark:text-red-400">-{groupSummary.deletions}</span>}
+                </span>
+              )}
+            </>
           )}
         {moveTarget && <MoveToBgButton toolCall={moveTarget.toolCall} sessionId={moveTarget.sessionId} />}
-        {/* 出错标记:只有红点、不带文字(头行可见文字保持「标题 · N 次工具调用」),数目在悬停提示里 */}
+        {/* 出错标记:只有红点、不带文字,数目在悬停提示里 */}
         {errorCount > 0 && (
           <span
             data-work-group-error=""
@@ -595,47 +650,34 @@ function WorkGroup({ items, expanded, onToggle, onRetryTool, movedIds = null, li
         )}
       </button>
       {expanded && (
-        <div className="pl-3 pr-2 pt-1 pb-2 space-y-2 animate-fade-in">
-          {items.map((b, i) => {
-            // 纯思考组只有 1 块思考时直接展开正文，避免二次点击折叠
-            if (b.type === 'thinking') {
-              if (toolN === 0 && items.length === 1) {
-                const thText = typeof b.content === 'string' ? b.content : JSON.stringify(b.content);
+        <div className="pl-3 pr-2 pt-1 pb-2 animate-fade-in">
+          <ToolTimelineVariantContext.Provider value="timeline">
+            <div className="cgui-work-timeline space-y-2" data-work-timeline="">
+              {items.map((b, i) => {
+                if (b.type === 'thinking') {
+                  return <TimelineThinkingBlock key={`th-${i}`} content={b.content} live={b === liveBlock} />;
+                }
+                const tc = b.toolCall;
+                const rich = renderRichToolCard(tc);
                 return (
-                  <div key={`th-${i}`} className="thinking-block p-4 rounded-lg text-xs text-ink-muted whitespace-pre-wrap max-h-64 overflow-y-auto font-body leading-relaxed">
-                    {thText}
+                  <div key={tc.id || `t-${i}`} data-entry-state={entryStateOf(tc)}>
+                    {rich
+                      ? <ToolCallWithRetry toolCall={tc} onRetryTool={onRetryTool} hoverOnly>{rich}</ToolCallWithRetry>
+                      : <ToolCallRow toolCall={tc} onRetryTool={onRetryTool} hoverOnly />}
                   </div>
                 );
-              }
-              return <ThinkingFold key={`th-${i}`} content={b.content} live={b === liveBlock} />;
-            }
-            const tc = b.toolCall;
-            const rich = renderRichToolCard(tc);
-            // r154:每个工具条目包一层带 data-entry-state 的真实元素(运行中的小圆环在它里面)
-            return (
-              <div key={tc.id || `t-${i}`} data-entry-state={entryStateOf(tc)}>
-                {rich
-                  ? <ToolCallWithRetry toolCall={tc} onRetryTool={onRetryTool}>{rich}</ToolCallWithRetry>
-                  : <ToolCallRow toolCall={tc} onRetryTool={onRetryTool} />}
-              </div>
-            );
-          })}
+              })}
+            </div>
+          </ToolTimelineVariantContext.Provider>
         </div>
       )}
     </div>
   );
 }
 
-// 思考链折叠(自管展开态,WKWebView <summary> 坑规避)。与工具行同规则:默认折叠成
-// 一行(Brain + 首句截断,没有展开箭头),点击展开/收起,展开态 max-h-64 内滚。流式在飞的
-// 思考走的也是这里(streamingBlocks → CoworkBlocks),同样默认折叠,折叠头 label 随内容更新。
-// 展开态放在这个叶子组件内部而非父级:父级不因某块展开而整树重渲,也不会给上层
-// React.memo(MessageList / TurnBubble) 传新身份 prop 打穿记忆化。
-// live:生成中、且这块思考是整轮最后一块(后面还没出现正文 / 工具)→ 脑图标缓慢呼吸。
+// 思考链折叠(自管展开态,WKWebView <summary> 坑规避,供遗留无 blocks 路径与外部引用兼容)。
 function ThinkingFold({ content, live = false }) {
   const [open, setOpen] = useState(false);
-  // 第三方 provider 落盘非标准 thinking 块时 content 可能是对象,直接渲染会白屏(判官 B#5)。
-  // 守卫收在组件内 = 两个渲染点(WorkGroup / 聊天模式)一次覆盖。
   const text = typeof content === 'string' ? content : JSON.stringify(content);
   return (
     <div className="mb-1" data-entry-live={live ? 'true' : undefined}>
@@ -643,13 +685,15 @@ function ThinkingFold({ content, live = false }) {
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open ? 'true' : 'false'}
-        className={`cg-fold flex items-center gap-1.5 text-[0.8125rem] cursor-pointer font-body w-full text-left py-1 ${live ? 'entry-live' : ''}`}
+        className={`cg-fold flex items-center gap-1.5 text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal cursor-pointer font-body w-full text-left py-1 ${live ? 'entry-live' : ''}`}
       >
         <span className="truncate">{thinkingLabel(text)}</span>
       </button>
       {open && (
-        <div className="thinking-block mt-2 p-4 rounded-lg text-xs text-ink-muted whitespace-pre-wrap max-h-64 overflow-y-auto font-body leading-relaxed">
-          {text}
+        <div className="pl-3 pr-2 pt-1 pb-2">
+          <div className="cgui-work-timeline">
+            <TimelineThinkingBlock content={text} live={live} />
+          </div>
         </div>
       )}
     </div>
@@ -682,6 +726,8 @@ export const LiveHostContext = React.createContext(null);
 // (主会话页面不变)。子代理页面给子代理自己的标识 —— 子代理转写里每条记录带的是母会话编号,不覆盖就会读到母会话的
 // 异常收尾记录。只管这一类状态:卡片归属(TaskOwnerContext)与转发仍用回合自己的 sessionId。
 export const TurnStateSessionContext = React.createContext(null);
+// r352 M1: 旁路传递当前回合展开态桥接上下文（不改 CoworkBlocks 既有 props 签名）
+export const WorkGroupExpandMetaContext = React.createContext({ bucketKey: null, turnUuid: null });
 
 // ─── CoworkBlocks:母会话 + 子代理共用的有序 blocks 渲染(单一渲染路径)──
 // 非聊天模式 → cowork 分组折叠(WorkGroup);聊天模式 → 维持现状(思考小折叠 +
@@ -702,6 +748,7 @@ export function CoworkBlocks({
   const usageCalls = useContext(StripUsageCallsContext);
   const liveHost = useContext(LiveHostContext);
   const roundStartedAt = useContext(StripStartedAtContext);
+  const expandMeta = useContext(WorkGroupExpandMetaContext);
   // 点开工作流内层助手:卡片只负责水合并回调,落到哪个窗格由这里定(与 TaskCard 的
   // openAgentView 同款,取渲染所在/焦点 pane)——卡片自己读 activeTabIndex 会分屏串扰。
   const openWfAgent = (key) => { const st = useStore.getState(); st.setViewingAgent(st.activeTabIndex, key); };
@@ -785,41 +832,26 @@ export function CoworkBlocks({
         case 'group': {
           // r198:组里有被转到后台的命令时默认展开(直播与回看一致):它还在后台跑,「已移到后台运行 · 任务 …」要看得见。
           const autoOpen = hasMovedCommand(seg.items, movedIds) || (hostMode ? false : (seg.key === activeKey));
-          const wantOpen = override.has(seg.key) ? override.get(seg.key) : autoOpen;
+          const persisted = hostLive
+            ? getLiveWorkGroupExpanded(expandMeta?.bucketKey, seg.key)
+            : getWorkGroupExpanded(expandMeta?.turnUuid, seg.key);
+          const wantOpen = override.has(seg.key)
+            ? override.get(seg.key)
+            : (persisted !== undefined ? persisted : autoOpen);
           const expanded = wantOpen;
           const isHostingThis = Boolean(hostLabel && seg.key === activeKey);
-          const thinkingItems = !isHostingThis ? seg.items.filter((b) => b.type === 'thinking' && b.content) : [];
-          const toolItems = !isHostingThis ? seg.items.filter((b) => b.type === 'tool_use') : [];
-          // r349 M6: 当本组同时包含思考与工具且处于非直播态时，将思考行拆出独立呈现为 13px 无图标折叠行，
-          // 点击一次即可直接展开/收起思考正文，工具组保持独立 13px 无图标折叠行。
-          if (!isHostingThis && thinkingItems.length > 0 && toolItems.length > 0) {
-            return (
-              <div className="space-y-1">
-                {thinkingItems.map((th, idx) => (
-                  <ThinkingFold key={`th-split-${idx}`} content={th.content} live={th === (isLive ? list[list.length - 1] : null)} />
-                ))}
-                <WorkGroup
-                  items={toolItems}
-                  expanded={expanded}
-                  onToggle={() => {
-                    setOverride((p) => { const n = new Map(p); n.set(seg.key, !expanded); return n; });
-                  }}
-                  onRetryTool={onRetryTool}
-                  movedIds={movedIds}
-                  liveBlock={isLive ? list[list.length - 1] || null : null}
-                  liveLabel={null}
-                  liveExtra={null}
-                  startedAt={liveHost?.startedAt ?? roundStartedAt}
-                />
-              </div>
-            );
-          }
           return (
             <WorkGroup
               items={seg.items}
               expanded={expanded}
               onToggle={() => {
-                setOverride((p) => { const n = new Map(p); n.set(seg.key, !expanded); return n; });
+                const nextVal = !expanded;
+                if (hostLive && expandMeta?.bucketKey) {
+                  setLiveWorkGroupExpanded(expandMeta.bucketKey, seg.key, nextVal);
+                } else if (!hostLive && expandMeta?.turnUuid) {
+                  setWorkGroupExpanded(expandMeta.turnUuid, seg.key, nextVal);
+                }
+                setOverride((p) => { const n = new Map(p); n.set(seg.key, nextVal); return n; });
               }}
               onRetryTool={onRetryTool}
               movedIds={movedIds}
@@ -946,7 +978,7 @@ function UsageDisplay({ message, hideCost = false }) {
             {formatCost(authoritative ? costUsd : displayUsd(cost.totalUsd, cost.currency))}
           </span>
           {cost && costUnknownNote(cost) && (
-            <span className="text-[0.6875rem] text-ink-ghost" title="上面金额是已知小计，不含被判定为未知的那部分费用">
+            <span className="text-[0.75rem] text-ink-ghost" title="上面金额是已知小计，不含被判定为未知的那部分费用">
               {costUnknownNote(cost)}
             </span>
           )}
@@ -955,7 +987,7 @@ function UsageDisplay({ message, hideCost = false }) {
       {showUnavailable && (
         <>
           <span className="text-ink-ghost" aria-hidden="true">·</span>
-          <span className="text-[0.6875rem] text-ink-ghost" title={`${unavailable.detail}（费用未知，不显示 0）`}>
+          <span className="text-[0.75rem] text-ink-ghost" title={`${unavailable.detail}（费用未知，不显示 0）`}>
             {COST_REASON_TEXT[unavailable.reason] || COST_REASON_TEXT.NO_PRICE}
           </span>
         </>
@@ -971,7 +1003,7 @@ function UsageDisplay({ message, hideCost = false }) {
 // making the whole UI (provider & model menus included) feel laggy. `turn` comes
 // from the persisted `messages` array which is referentially stable while a NEW
 // turn streams into separate state, so memo lets the old turns skip re-render.
-function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch, onQuoteToParent, retryActive, hiddenSendNotices = null, isLiveTurn = false, hideCost = false }) {
+function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch, onQuoteToParent, retryActive, hiddenSendNotices = null, isLiveTurn = false, isLiveOrRecent = false, userAttachmentPaths = null, isReadOnly = false, hideCost = false }) {
   const [showThinking, setShowThinking] = useState(false);
   const chatMode = useStore((s) => s.chatMode);
   const showChatAvatar = useStore((s) => s.showChatAvatar);
@@ -1130,7 +1162,11 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
       if (mdKeys) {
         for (const k of mdKeys) excluded.push(k);
       }
-      const galleryItems = extractTurnGalleryItems(turn, { fullText, workspaceRoot: cwd });
+      const galleryItems = extractTurnGalleryItems(turn, {
+        workspaceRoot: cwd,
+        bodyMediaKeys: mdKeys,
+        userAttachmentPaths,
+      });
       if (Array.isArray(galleryItems)) {
         for (const it of galleryItems) {
           if (it?.path) excluded.push(it.path);
@@ -1139,7 +1175,18 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
       }
     } catch {}
     return extractTurnArtifacts(turn, cwd, excluded);
-  }, [turn, fullText, cwd, isTurnActive, chatMode]);
+  }, [turn, fullText, cwd, isTurnActive, chatMode, userAttachmentPaths]);
+
+  const expandMetaValue = useMemo(() => ({
+    bucketKey: turn.ownerKey || stateSessionId || null,
+    turnUuid: turn.uuid || null,
+  }), [turn.ownerKey, stateSessionId, turn.uuid]);
+
+  // r352 M11: 本轮工具触达文件集合（写优先于读），供正文反引号短文件名消歧
+  const turnTouchedFiles = useMemo(
+    () => extractTurnTouchedFiles(turn, cwd),
+    [turn, cwd],
+  );
 
   return (
     // 本回合的会话归属(session-reader 给每条历史 turn 打的 record.sessionId)供给
@@ -1148,11 +1195,13 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
     // sessionId 字段 → null → 完全走原逻辑。
     <TaskOwnerContext.Provider value={turn.sessionId || null}>
     <SubagentCostContext.Provider value={subagentCostValue}>
+    <WorkGroupExpandMetaContext.Provider value={expandMetaValue}>
+    <TurnFileRefsContext.Provider value={turnTouchedFiles}>
     {/* 入场动画只给"正在流式"的临时 turn 播放。回复完成后这条会从 streaming(key=
         'streaming') 切到 chatMessages(key='chat-assistant-…') 再切到 jsonl(真 uuid),
         三次换 key → React 反复卸载重挂 TurnBubble。若固化后的 turn 仍带 animate-fade-up,
         每次重挂都会重放淡入 → 用户看到"回复完成后闪烁一下再显示"。固化 turn 去掉动画即可。 */}
-    <div ref={bubbleRef} className={`group px-6 py-4 ${isLiveStream ? 'animate-fade-up' : ''}`} style={isLiveStream ? { animationDuration: '0.25s' } : undefined}>
+    <div ref={bubbleRef} className={`group px-6 py-2.5 ${isLiveStream ? 'animate-fade-up' : ''}`} style={isLiveStream ? { animationDuration: '0.25s' } : undefined}>
       <div className="max-w-[var(--content-max)] mx-auto">
       <div data-cgui="message-assistant" className={`flex items-start ${showChatAvatar ? 'gap-4' : ''}`}>
         {showChatAvatar && <ProviderAvatar model={turn.model} size={34} thinking={isLiveStream} />}
@@ -1162,12 +1211,19 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
           {showChatAvatar && (
             <div className="flex items-center gap-2 mb-1.5 min-h-[34px]">
               <AssistantName model={turn.model} />
-              <span className="text-[0.75rem] text-ink-faint font-mono">{formatTime(turn.timestamp)}</span>
+              <span className="text-[0.75rem] text-ink-faint font-mono">{formatTime(turn.timestamp || turn.startedAt)}</span>
             </div>
           )}
 
-          {/* r349 M6: AI 回复彻底无气泡底色外框（纯净文档流），纯聊天模式亦不套气泡底色 */}
-          <TurnInlineMediaHost turn={turn} fullText={fullText} isLive={isLiveStream}>
+          {/* r349 M6 / r352 M14: AI 回复彻底无气泡底色外框（纯净文档流）+ 媒体作用域透传 */}
+          <TurnInlineMediaHost
+            turn={turn}
+            fullText={fullText}
+            isLive={isLiveStream}
+            isLiveOrRecent={Boolean(isLiveOrRecent || isLiveStream)}
+            userAttachmentPaths={userAttachmentPaths}
+            isReadOnly={Boolean(isReadOnly)}
+          >
           {({ gallery }) => (
           <>
           <div className="contents">
@@ -1225,13 +1281,15 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
                     type="button"
                     onClick={() => setShowThinking(!showThinking)}
                     aria-expanded={showThinking ? 'true' : 'false'}
-                    className="cg-fold flex items-center gap-1.5 text-[0.8125rem] cursor-pointer font-body py-1"
+                    className="cg-fold flex items-center gap-1.5 text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal cursor-pointer font-body py-1"
                   >
                     <span className="truncate">{thinkingLabel(fullThinking)}</span>
                   </button>
                   {showThinking && (
-                    <div className="thinking-block mt-2 p-4 rounded-lg text-xs text-ink-muted whitespace-pre-wrap max-h-64 overflow-y-auto font-body leading-relaxed">
-                      {fullThinking}
+                    <div className="pl-3 pr-2 pt-1 pb-2">
+                      <div className="cgui-work-timeline">
+                        <TimelineThinkingBlock content={fullThinking} />
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1392,6 +1450,8 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
         </div>
       )}
     </div>
+    </TurnFileRefsContext.Provider>
+    </WorkGroupExpandMetaContext.Provider>
     </SubagentCostContext.Provider>
     </TaskOwnerContext.Provider>
   );

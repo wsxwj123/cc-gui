@@ -1,4 +1,7 @@
-import React from 'react';
+import React, { useContext } from 'react';
+
+// r352 M1: 时间线内紧凑无外框单行模式上下文（避免逐一修改 7 张专用工具卡签名）
+export const ToolTimelineVariantContext = React.createContext('card');
 
 // r158:展开后工具卡的统一骨架(设计稿 v8 ②)。
 // 卡头 = [状态图标] [工具名小标签] [标题] [右侧信息];没有展开箭头(2026-11-07 用户要求),
@@ -23,13 +26,18 @@ export function ToolCardShell({
   expanded,
   onToggle,
   headExtra = null,
+  variant = undefined,
   className = '',
   children,
 }) {
+  const ctxVariant = useContext(ToolTimelineVariantContext);
+  const resolvedVariant = variant ?? ctxVariant ?? 'card';
+  const isTimeline = resolvedVariant === 'timeline';
   return (
     <div
-      className={`tc-card animate-fade-up ${className}`}
+      className={`tc-card ${isTimeline ? 'tc-card-timeline' : 'animate-fade-up'} ${className}`}
       data-tool-card=""
+      data-tool-variant={resolvedVariant}
       data-tool-name={toolName || ''}
       data-status={status}
     >
@@ -43,7 +51,7 @@ export function ToolCardShell({
         <span className="tc-icon" data-tool-card-icon="">
           {status === 'run'
             ? <span className="mini-spin" aria-hidden="true" />
-            : (Icon ? <Icon size={12} /> : null)}
+            : (Icon ? <Icon size={isTimeline ? 14 : 12} /> : null)}
         </span>
         <span className="tc-name" data-tool-card-name="">{label ?? toolName}</span>
         <span

@@ -34,8 +34,8 @@ ok(!!wrap && wrap[1] === EXACT, '文字容器内只有这两段(换行/缩进不
 
 // ── 2. App.jsx:空结果分支只在 /clear 时追加本地提示;/compact 不再生成本地助手条目 ──
 ok(!APP.includes("'✅ 上下文已压缩，可继续对话。'") && !APP.includes("'上下文已压缩，可继续对话。'"), 'App.jsx 不再有压缩完成提示的本地助手文案');
-const okLine = "const okText = isClear ? '✅ 会话已清空，请发送新的消息。' : '';";
-ok(APP.includes(okLine), '空结果分支只为 /clear 生成提示文本');
+const okLine = "const okText = isClear ? '会话已清空，请发送新的消息。' : '';";
+ok(APP.includes(okLine), '空结果分支只为 /clear 生成提示文本（零 Emoji）');
 const i = APP.indexOf(okLine);
 const seg = APP.slice(i, i + 900);
 ok(/if \(okText\) \{\s*setChatMessages\(\(prev\) => \[\.\.\.prev, \{\s*uuid: 'chat-cleared-' \+ Date\.now\(\),/.test(seg), 'chat-cleared- 本地提示只在 okText 非空(/clear)时追加');

@@ -232,7 +232,7 @@ export function TaskCard({ toolCall }) {
               {subagentType}
             </span>
             {agentModel && (
-              <span className="text-[0.6875rem] font-mono truncate" title="该子代理实际使用的模型">
+              <span className="text-[0.75rem] font-mono truncate" title="该子代理实际使用的模型">
                 {agentModel}
               </span>
             )}

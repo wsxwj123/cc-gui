@@ -87,7 +87,7 @@ export function GoalBar({ goal, onSend, permKey = 'global' }) {
   };
 
   return (
-    <div data-cgui="goal-bar" data-testid="goal-bar" className="mb-2 rounded-full border border-canvas-deep bg-canvas-warm/60 backdrop-blur-soft px-3 py-1.5 flex items-center gap-2">
+    <div data-cgui="goal-bar" data-testid="goal-bar" className="mb-2 rounded-full border border-canvas-deep bg-[var(--cgui-surface-opaque)] px-3 py-1.5 flex items-center gap-2">
       {editing && isActive ? (
         <>
           <Target size={13} className="text-accent shrink-0" />

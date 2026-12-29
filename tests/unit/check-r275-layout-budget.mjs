@@ -8,7 +8,10 @@ import { fileURLToPath } from 'node:url';
 import {
   PANEL_MAP_ORDER,
   TOOL_PANEL_IDS,
+  CANVAS_PANEL_IDS,
+  SETTINGS_SHORTCUT_IDS,
   DEFAULT_PINNED_PANELS,
+  MAX_PINNED_PANELS,
   PANEL_META,
   PANE_MIN_WIDTH_PX,
   MIN_COMFORTABLE_PANE_PX,
@@ -19,6 +22,8 @@ import {
   MAX_PANEL_WIDTH,
   DEFAULT_RIGHT_PANEL_WIDTH,
   STORAGE_KEY_PINNED_PANELS,
+  STORAGE_KEY_PINNED_PANELS_SCHEMA,
+  PINNED_PANELS_SCHEMA_VERSION,
   STORAGE_KEY_PANEL_WIDTHS,
   STORAGE_KEY_LEGACY_RIGHT_WIDTH,
   STORAGE_KEY_PANE_WEIGHTS,
@@ -67,14 +72,17 @@ function makeMemoryStorage(initial = {}) {
   };
 }
 
-check('1. 16 面板元数据静态表与 App.jsx PANEL_MAP 键序、6 画布白名单及快捷键完全一致', () => {
-  assert.equal(PANEL_MAP_ORDER.length, 16);
-  assert.equal(TOOL_PANEL_IDS.length, 6);
-  assert.deepEqual([...TOOL_PANEL_IDS], ['files', 'term', 'changes', 'browser', 'artifacts', 'image']);
+check('1. 17 面板元数据静态表与 App.jsx PANEL_MAP 键序、12 项(7画布+5设置)白名单及默认 3 项完全一致', () => {
+  assert.equal(PANEL_MAP_ORDER.length, 17);
+  assert.equal(TOOL_PANEL_IDS.length, 12);
+  assert.equal(MAX_PINNED_PANELS, 12);
+  assert.deepEqual([...CANVAS_PANEL_IDS], ['files', 'automations', 'browser', 'term', 'changes', 'artifacts', 'image']);
+  assert.deepEqual([...SETTINGS_SHORTCUT_IDS], ['extensions', 'usage', 'agents', 'memory', 'processes']);
+  assert.deepEqual([...TOOL_PANEL_IDS], [...CANVAS_PANEL_IDS, ...SETTINGS_SHORTCUT_IDS]);
   assert.ok(!TOOL_PANEL_IDS.includes('settings'), 'TOOL_PANEL_IDS 不得包含 settings');
-  assert.ok(!TOOL_PANEL_IDS.includes('mcp'), 'r349 M4: 管理类面板已迁入居中设置中心，不得出现在左栏 6 画布白名单');
+  assert.ok(!TOOL_PANEL_IDS.includes('mcp'), 'r352 M4: mcp/skills/market 已合并入 extensions');
   assert.ok(!TOOL_PANEL_IDS.includes('preview'), 'r338 已将独立 preview 合并入统一 browser');
-  assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'term', 'changes', 'browser']);
+  assert.deepEqual([...DEFAULT_PINNED_PANELS], ['files', 'automations', 'browser']);
 
   const appSrc = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
   const m = appSrc.match(/const PANEL_MAP = \{([\s\S]*?)\n\};/);
@@ -85,7 +93,7 @@ check('1. 16 面板元数据静态表与 App.jsx PANEL_MAP 键序、6 画布白�
   const projectPanels = PANEL_MAP_ORDER.filter((id) => isProjectScopedPanel(id));
   const globalPanels = PANEL_MAP_ORDER.filter((id) => !isProjectScopedPanel(id));
   assert.deepEqual(projectPanels, ['files', 'term', 'changes', 'monitor', 'mcp', 'memory', 'artifacts']);
-  assert.deepEqual(globalPanels, ['agents', 'usage', 'processes', 'skills', 'image', 'market', 'automations', 'browser', 'settings']);
+  assert.deepEqual(globalPanels, ['agents', 'usage', 'processes', 'skills', 'image', 'market', 'automations', 'browser', 'extensions', 'settings']);
 
   assert.equal(getDefaultPanelWidth('files'), 300);
   assert.equal(getDefaultPanelWidth('term'), 410);
@@ -109,12 +117,14 @@ check('1. 16 面板元数据静态表与 App.jsx PANEL_MAP 键序、6 画布白�
   assert.equal(formatPanelShortcut('artifacts', true), '');
   assert.equal(formatPanelShortcut('browser', true), '');
   assert.equal(PANEL_META.files.navLabel, '文件');
+  assert.equal(PANEL_META.automations.navLabel, '自动化');
   assert.equal(PANEL_META.term.navLabel, '终端');
   assert.equal(PANEL_META.changes.navLabel, '审查');
   assert.equal(PANEL_META.browser.navLabel, '浏览器');
   assert.equal(PANEL_META.artifacts.navLabel, '产物');
   assert.equal(PANEL_META.artifacts.shortLabel, '产物');
   assert.equal(PANEL_META.image.navLabel, '生图');
+  assert.equal(PANEL_META.extensions.navLabel, '扩展');
   assert.equal(PANEL_META.settings.shortLabel, '设置');
   for (const id of TOOL_PANEL_IDS) {
     assert.ok(PANEL_META[id]?.navLabel && typeof PANEL_META[id].navLabel === 'string', `${id} 须配置完整 navLabel`);
@@ -319,8 +329,8 @@ check('7. equalizeAdjacentPaneWeights 仅均分相邻两屏，第 3+ 屏纹丝�
   assert.deepEqual(equalizeAdjacentPaneWeights([1, 2, 3], -1), [1, 2, 3]);
 });
 
-check('8. cgui-pinned-panels 纯无状态自愈过滤：6 画布白名单、3 态迁移、去重、支持 0–6 全部固定、允许合法 []', () => {
-  // 缺失与畸形 JSON/非数组 -> 回退默认 4 格
+check('8. cgui-pinned-panels 12 项白名单、去重归一、r352-v1 schema 迁移、支持 0–12 全部固定、允许合法 []', () => {
+  // 缺失与畸形 JSON/非数组 -> 回退默认 3 项
   assert.deepEqual(readPinnedPanels(makeMemoryStorage()), [...DEFAULT_PINNED_PANELS]);
   assert.deepEqual(readPinnedPanels(makeMemoryStorage({ [STORAGE_KEY_PINNED_PANELS]: '{bad' })), [...DEFAULT_PINNED_PANELS]);
   assert.deepEqual(readPinnedPanels(makeMemoryStorage({ [STORAGE_KEY_PINNED_PANELS]: '{"a":1}' })), [...DEFAULT_PINNED_PANELS]);
@@ -328,18 +338,30 @@ check('8. cgui-pinned-panels 纯无状态自愈过滤：6 画布白名单、3 �
   // 合法 0 格 [] 不得被回退覆盖
   assert.deepEqual(readPinnedPanels(makeMemoryStorage({ [STORAGE_KEY_PINNED_PANELS]: '[]' })), []);
 
-  // 老用户 3 态无状态迁移：① 全旧管理项 -> 默认 4 格；② 混合列表 -> 保留有效画布；③ preview -> browser
-  const legacyOnly = makeMemoryStorage({ [STORAGE_KEY_PINNED_PANELS]: '["mcp","skills"]' });
-  assert.deepEqual(readPinnedPanels(legacyOnly), ['files', 'term', 'changes', 'browser']);
-  assert.equal(legacyOnly.getItem(STORAGE_KEY_PINNED_PANELS), JSON.stringify(['files', 'term', 'changes', 'browser']));
+  // 老偏好迁移：mcp/skills/market -> extensions 去重，preview -> browser，r349 默认 4 项迁至 r352 默认 3 项
+  const legacyExt = makeMemoryStorage({ [STORAGE_KEY_PINNED_PANELS]: '["mcp","skills","market"]' });
+  assert.deepEqual(readPinnedPanels(legacyExt), ['extensions']);
+  assert.equal(legacyExt.getItem(STORAGE_KEY_PINNED_PANELS), JSON.stringify(['extensions']));
+  assert.equal(legacyExt.getItem(STORAGE_KEY_PINNED_PANELS_SCHEMA), PINNED_PANELS_SCHEMA_VERSION);
+
+  const legacyR349Default = makeMemoryStorage({ [STORAGE_KEY_PINNED_PANELS]: '["files","term","changes","browser"]' });
+  assert.deepEqual(readPinnedPanels(legacyR349Default), ['files', 'automations', 'browser']);
+  assert.equal(legacyR349Default.getItem(STORAGE_KEY_PINNED_PANELS_SCHEMA), PINNED_PANELS_SCHEMA_VERSION);
+
+  // 已写 schema 后，用户主动固定 4 项不再被覆盖
+  const explicit4 = makeMemoryStorage({
+    [STORAGE_KEY_PINNED_PANELS]: '["files","term","changes","browser"]',
+    [STORAGE_KEY_PINNED_PANELS_SCHEMA]: PINNED_PANELS_SCHEMA_VERSION,
+  });
+  assert.deepEqual(readPinnedPanels(explicit4), ['files', 'term', 'changes', 'browser']);
 
   const mixed = makeMemoryStorage({ [STORAGE_KEY_PINNED_PANELS]: '["files","mcp"]' });
-  assert.deepEqual(readPinnedPanels(mixed), ['files']);
-  assert.equal(mixed.getItem(STORAGE_KEY_PINNED_PANELS), JSON.stringify(['files']));
+  assert.deepEqual(readPinnedPanels(mixed), ['files', 'extensions']);
+  assert.equal(mixed.getItem(STORAGE_KEY_PINNED_PANELS), JSON.stringify(['files', 'extensions']));
 
   assert.deepEqual(
     sanitizePinnedPanels(['settings', 'files', 'unknown', 123, 'files', 'term', 'changes', 'usage', 'mcp', 'preview']),
-    ['files', 'term', 'changes', 'browser'],
+    ['files', 'term', 'changes', 'usage', 'extensions', 'browser'],
   );
   assert.deepEqual(
     sanitizePinnedPanels([...TOOL_PANEL_IDS, 'settings', 'files']),
@@ -348,7 +370,7 @@ check('8. cgui-pinned-panels 纯无状态自愈过滤：6 画布白名单、3 �
 
   const st = makeMemoryStorage();
   writePinnedPanels(['term', 'settings', 'term', 'changes', 'files', 'mcp', 'image'], st);
-  assert.deepEqual(readPinnedPanels(st), ['term', 'changes', 'files', 'image']);
+  assert.deepEqual(readPinnedPanels(st), ['term', 'changes', 'files', 'extensions', 'image']);
 });
 
 check('9. cgui-panel-widths 强校验：防原型污染、白名单、clamp [260, 840] 与首次回落旧键', () => {

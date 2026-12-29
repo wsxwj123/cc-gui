@@ -99,6 +99,7 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
   onNavStateChange = null,
   onPickQuickUrl = null,
   onSwitchToManagedCanvas = null,
+  onReturnToStartGuide = null,
   showEmptyGuide = true,
   commentInputRef: externalCommentInputRef = null,
   popoverBoxRef: externalPopoverBoxRef = null,
@@ -985,6 +986,16 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
           >
             重新连接
           </button>
+          {typeof onReturnToStartGuide === 'function' && (
+            <button
+              type="button"
+              data-testid="browser-return-start-btn"
+              onClick={() => onReturnToStartGuide()}
+              className="px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-ink-soft hover:text-ink text-[0.75rem] font-body shrink-0 whitespace-nowrap"
+            >
+              返回起始页
+            </button>
+          )}
         </div>
       )}
 
@@ -1012,7 +1023,7 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
       >
         {!session ? (
           showEmptyGuide ? (
-            <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 min-w-0">
+            <div data-testid="browser-start-guide" className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 min-w-0">
               <div className="rounded-panel border border-canvas-deep bg-canvas p-3 space-y-2">
                 <div className="flex items-center gap-1.5 text-[0.8125rem] font-medium font-body text-ink">
                   <Shield size={14} className="text-accent shrink-0" />

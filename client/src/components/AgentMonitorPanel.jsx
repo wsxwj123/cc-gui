@@ -2,6 +2,7 @@ import React, { useContext, useEffect, useMemo, useState, useRef } from 'react';
 import { Bot, Columns2, GitBranch, Loader2, Square, Clock, RefreshCw, Terminal, ChevronDown, ChevronRight, Maximize2, PlayCircle, Activity } from './Icon.jsx';
 import RequestTraceSection from './RequestTraceSection.jsx';
 import { useStore } from '../stores/sessionStore.js';
+import { BG_TASK_TERMINAL_STATUSES } from '../utils/bgTaskState.js';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { WorkflowCard } from './tools/WorkflowCard.jsx';
 import { SubagentMonitorTimeline } from './tools/WorkflowSwimlane.jsx';
@@ -460,17 +461,17 @@ function AgentCard({ agent }) {
           <Bot size={11} className="text-[var(--cg-violet-ink)] shrink-0" />
           <span className="text-xs font-semibold text-[var(--cg-violet-ink)] font-mono truncate">{displayName}</span>
           {agent.workflow && (
-            <span className="text-[0.6875rem] px-1 py-px cg-tone-warn rounded font-body shrink-0" title="Workflow 工具起的工作流(整体作为一个单元显示;内层 agent 详情见会话转写)">工作流</span>
+            <span className="text-[0.75rem] px-1 py-px cg-tone-warn rounded font-body shrink-0" title="Workflow 工具起的工作流(整体作为一个单元显示;内层 agent 详情见会话转写)">工作流</span>
           )}
           {displayModel && (
-            <span className="text-[0.6875rem] px-1 py-px cg-tone-violet rounded font-mono shrink-0" title="该子代理实际使用的模型">
+            <span className="text-[0.75rem] px-1 py-px cg-tone-violet rounded font-mono shrink-0" title="该子代理实际使用的模型">
               {displayModel}
             </span>
           )}
           <SubagentCostTag entry={costEntry} title="该子代理自己的费用（按它自己的模型与调用时刻计价；不含在主回合金额里）" />
           <div className="ml-auto flex items-center gap-1.5">
             {!inOpenPane && (
-              <span className="text-[0.6875rem] px-1 py-px bg-canvas-deep text-ink-muted rounded font-body shrink-0" title="该子代理归属的会话未打开在任何窗格,点放大自动跳转">
+              <span className="text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-muted rounded font-body shrink-0" title="该子代理归属的会话未打开在任何窗格,点放大自动跳转">
                 后台会话
               </span>
             )}
@@ -653,18 +654,24 @@ function StatusBadge({ status, waitingFor = null, needs = '' }) {
 function BgTaskCard({ task }) {
   const [expanded, setExpanded] = useState(true);
   const [output, setOutput] = useState('');
-  // 'running'=输出在增长;'idle'=一段时间无新输出(**无法确知是否已结束**,故不谎称"完成")。
-  // 没有显式退出码事件,只能据"输出是否增长"启发式判断,所以最多到"空闲",不到"完成"。
-  const [phase, setPhase] = useState('running'); // running | idle | stopped
+  const isStoreTerminal = BG_TASK_TERMINAL_STATUSES.has(task.status);
+  // 'running'=输出在增长;'idle'=一段时间无新输出;'stopped'=已终止或终态
+  const [phase, setPhase] = useState(() => (isStoreTerminal ? 'stopped' : 'running'));
   const [now, setNow] = useState(() => Date.now());
   const [stopping, setStopping] = useState(false);
   const [stopNote, setStopNote] = useState('');
   const offsetRef = useRef(0);
   const staleRef = useRef(0);
-  const stoppedRef = useRef(false);
+  const stoppedRef = useRef(isStoreTerminal);
   const preRef = useRef(null);
-  // D7:子代理内部起的后台任务带 agentId —— 显示归属,免得进程管理区冒出一条来路不明的命令。
-  // 选择器只返回字符串(基元),不会因新引用触发 React #185。
+
+  useEffect(() => {
+    if (isStoreTerminal) {
+      stoppedRef.current = true;
+      setPhase('stopped');
+    }
+  }, [isStoreTerminal]);
+
   const ownerAgentName = useStore((s) => {
     if (!task.agentId) return '';
     const ag = s.activeAgents[task.agentId];
@@ -675,44 +682,44 @@ function BgTaskCard({ task }) {
     if (!task.outputPath) return;
     let cancelled = false;
     const poll = async () => {
-      if (stoppedRef.current) return; // 已手动停止 → 不再轮询
+      if (stoppedRef.current) return;
       try {
         const r = await fetch(`/api/bgtask/output?path=${encodeURIComponent(task.outputPath)}&offset=${offsetRef.current}`);
         const d = await r.json();
         if (cancelled || stoppedRef.current || !d.exists) return;
         if (d.content) {
-          setOutput((prev) => (prev + d.content).slice(-40000)); // 只留尾部 40KB,防超长撑爆
+          setOutput((prev) => (prev + d.content).slice(-40000));
           offsetRef.current = d.size;
           staleRef.current = 0;
           setPhase('running');
         } else {
           staleRef.current += 1;
-          if (staleRef.current >= 6) setPhase('idle'); // ~9s 无增长 → 标"空闲"(不等于"完成")
+          if (staleRef.current >= 6) setPhase('idle');
         }
       } catch {}
     };
     poll();
+    if (isStoreTerminal) return () => { cancelled = true; };
     const id = setInterval(poll, 1500);
     return () => { cancelled = true; clearInterval(id); };
-  }, [task.outputPath]);
+  }, [task.outputPath, isStoreTerminal]);
 
-  // 1s tick 驱动"已运行时长"跳动(只在运行中跳;空闲后停更省渲染)
+  // 1s tick 驱动"已运行时长"跳动（终态或空闲停表，零空转重渲染）
   useEffect(() => {
-    if (phase !== 'running') return;
+    if (isStoreTerminal || phase !== 'running') return undefined;
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, [phase]);
+  }, [phase, isStoreTerminal]);
 
   // 输出增长时自动滚到底部
   useEffect(() => {
     if (expanded && preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight;
   }, [output, expanded]);
 
-  // 手动中断后台任务(用户怕它损坏文件时随时停)。服务端按 .output 句柄/命令行精确
-  // 定位进程再杀;定位不到(可能已结束)如实提示,不乱杀。
+  // 手动中断后台任务：防连点 + located:false 自动收口同步终态
   const onStop = async (e) => {
     e.stopPropagation();
-    if (stopping || phase === 'stopped' || !task.outputPath) return;
+    if (stopping || isStoreTerminal || phase === 'stopped' || !task.outputPath) return;
     setStopping(true); setStopNote('');
     try {
       const r = await fetch('/api/bgtask/kill', {
@@ -720,55 +727,90 @@ function BgTaskCard({ task }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: task.outputPath }),
       });
-      const d = await r.json();
-      if (d.ok && d.located) {
-        stoppedRef.current = true; setPhase('stopped');
-        // #12:写回 store 终态——否则 status 永远停在创建时的 'running',任务清单转圈
-        // (ChatInput bgWorking)与其他消费方拿到的都是死状态(判官抓的核心缺陷)。
-        useStore.getState().upsertBgTask(task.id, { status: 'stopped' });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && d?.ok && d?.located === true) {
+        stoppedRef.current = true;
+        setPhase('stopped');
+        useStore.getState().finalizeBgTask?.({
+          toolUseId: task.id,
+          status: 'stopped',
+          finishedAt: Date.now(),
+          sessionId: task.sessionId || null,
+        });
+      } else if (r.ok && d?.ok && d?.located === false) {
+        stoppedRef.current = true;
+        setPhase('stopped');
+        useStore.getState().finalizeBgTask?.({
+          toolUseId: task.id,
+          status: 'stopped',
+          finishedAt: Date.now(),
+          sessionId: task.sessionId || null,
+        });
+        setStopNote('进程已结束，已同步状态');
+      } else {
+        setStopNote('终止失败，请重试');
       }
-      else setStopNote('未定位到进程(可能已结束)。若仍在运行,请在系统任务管理器手动结束');
-    } catch { setStopNote('停止失败,请重试或手动结束'); }
-    setStopping(false);
+    } catch {
+      setStopNote('终止失败，请重试');
+    } finally {
+      setStopping(false);
+    }
   };
 
-  const elapsed = task.startedAt ? now - task.startedAt : 0;
+  const isTerminal = isStoreTerminal || phase === 'stopped';
+  const badgeStatus = task.status === 'done'
+    ? 'done'
+    : (task.status === 'failed' || task.status === 'error'
+      ? 'error'
+      : (isTerminal ? 'stopped' : (phase === 'running' ? 'streaming' : 'idle')));
+  const elapsed = task.startedAt
+    ? Math.max(0, (isTerminal ? (task.finishedAt || now) : now) - task.startedAt)
+    : 0;
   return (
     <div className="bg-canvas-warm border border-[var(--cg-warn-border)] rounded-lg overflow-hidden">
-      <button onClick={() => setExpanded(!expanded)} className="w-full p-2.5 text-left">
+      <div className="p-2.5">
         <div className="flex items-center gap-2 mb-1">
-          {expanded ? <ChevronDown size={11} className="text-[var(--cg-warn-ink)] shrink-0" /> : <ChevronRight size={11} className="text-[var(--cg-warn-ink)] shrink-0" />}
-          <PlayCircle size={11} className="text-[var(--cg-warn-ink)] shrink-0" />
-          <span className="text-xs font-medium text-ink font-mono truncate" title={task.command}>
-            {task.description || task.command || '后台命令'}
-          </span>
-          <div className="ml-auto flex items-center gap-1.5">
-            <StatusBadge status={phase === 'stopped' ? 'stopped' : (phase === 'running' ? 'streaming' : 'idle')} />
-            {phase !== 'stopped' && task.outputPath && (
-              <span
-                role="button"
-                tabIndex={0}
+          <button
+            type="button"
+            onClick={() => setExpanded(!expanded)}
+            aria-expanded={expanded}
+            className="flex items-center gap-2 min-w-0 flex-1 text-left"
+          >
+            {expanded ? <ChevronDown size={14} className="text-[var(--cg-warn-ink)] shrink-0" /> : <ChevronRight size={14} className="text-[var(--cg-warn-ink)] shrink-0" />}
+            <PlayCircle size={14} className="text-[var(--cg-warn-ink)] shrink-0" />
+            <span className="text-[length:var(--fs-meta)] font-medium text-ink font-mono truncate" title={task.command}>
+              {task.description || task.command || '后台命令'}
+            </span>
+          </button>
+          <div className="ml-auto flex items-center gap-1.5 shrink-0">
+            <StatusBadge status={badgeStatus} />
+            {!isTerminal && task.outputPath && (
+              <button
+                type="button"
+                data-testid="agent-panel-bgtask-kill-btn"
+                disabled={stopping}
                 onClick={onStop}
-                className="flex items-center gap-1 text-[0.75rem] px-1.5 py-0.5 rounded cg-tone-err cg-tone-hover border cursor-pointer disabled:opacity-50"
+                className="flex items-center gap-1 text-[length:var(--fs-meta)] px-1.5 py-0.5 rounded cg-tone-err cg-tone-hover border cursor-pointer disabled:opacity-50"
                 title="中断这个后台任务(杀掉其进程)"
               >
-                {stopping ? <Loader2 size={10} className="animate-spin" /> : <Square size={10} />}停止
-              </span>
+                {stopping ? <Loader2 size={14} className="animate-spin" /> : <Square size={14} />}
+                <span>终止</span>
+              </button>
             )}
           </div>
         </div>
         {task.command && (
-          <div className="text-[0.75rem] text-ink-muted font-mono truncate pl-5" title={task.command}>$ {task.command}</div>
+          <div className="text-[length:var(--fs-meta)] text-ink-muted font-mono truncate pl-5" title={task.command}>$ {task.command}</div>
         )}
-        <div className="flex items-center gap-3 mt-1.5 pl-5 text-[0.75rem] text-ink-faint font-mono">
-          {task.startedAt && <span className="flex items-center gap-1"><Clock size={9} />{fmtElapsed(elapsed)}</span>}
+        <div className="flex items-center gap-3 mt-1.5 pl-5 text-[length:var(--fs-meta)] text-ink-faint font-mono">
+          {task.startedAt && <span className="flex items-center gap-1"><Clock size={12} />{fmtElapsed(elapsed)}</span>}
           {task.shellId && <span className="truncate opacity-70" title={task.shellId}>{task.shellId}</span>}
           {ownerAgentName && (
             <span className="truncate opacity-70 font-body" title={`由子代理 ${ownerAgentName} 启动`}>子代理 {ownerAgentName}</span>
           )}
         </div>
-        {stopNote && <div className="mt-1.5 pl-5 text-[0.75rem] text-[var(--cg-warn-ink)] font-body leading-snug">{stopNote}</div>}
-      </button>
+        {stopNote && <div className="mt-1.5 pl-5 text-[length:var(--fs-meta)] text-[var(--cg-warn-ink)] font-body leading-snug">{stopNote}</div>}
+      </div>
       {expanded && (
         <div className="border-t border-[var(--cg-warn-border)] bg-canvas">
           {output ? (
@@ -1384,7 +1426,7 @@ export function AgentMonitorPanel() {
                           {row.agentType || '子代理'}
                         </span>
                         {agentModelLabel(row) && (
-                          <span className="text-[0.6875rem] px-1 py-px cg-tone-violet rounded font-mono shrink-0">{agentModelLabel(row)}</span>
+                          <span className="text-[0.75rem] px-1 py-px cg-tone-violet rounded font-mono shrink-0">{agentModelLabel(row)}</span>
                         )}
                         {/* A 项:该子代理自己的费用。母会话没打开 = 根本没加载过它的消息 →
                             连小标都不画(costReadyFor 判的就是这个)。 */}
@@ -1393,7 +1435,7 @@ export function AgentMonitorPanel() {
                           showMissing={costReadyFor(row.parentSessionId)}
                           title="该子代理自己的费用（按它自己的模型与调用时刻计价；不含在主回合金额里）"
                         />
-                        <span className={`text-[0.6875rem] px-1 py-px rounded font-body shrink-0 ${
+                        <span className={`text-[0.75rem] px-1 py-px rounded font-body shrink-0 ${
                           row.running ? 'cg-tone-info border' : 'bg-canvas-deep text-ink-muted'
                         }`}>{row.running ? '实时' : '历史'}</span>
                       </div>
@@ -1405,7 +1447,7 @@ export function AgentMonitorPanel() {
                       {/* 身份行:工具身份 + 「查看」在同一格 —— 观测脚本按这段文本找行再点查看,
                           身份与动作必须落在同一个最小容器里。 */}
                       <div className="flex items-center gap-1.5 mt-0.5 pl-4 min-w-0">
-                        <span className="text-[0.6875rem] text-ink-faint font-mono truncate min-w-0 flex-1" title={row.toolUseId || row.agentSessionId || ''}>
+                        <span className="text-[0.75rem] text-ink-faint font-mono truncate min-w-0 flex-1" title={row.toolUseId || row.agentSessionId || ''}>
                           {row.toolUseId || `${row.agentSessionId || '未知身份'}（无工具身份）`}
                         </span>
                         <button
@@ -1455,7 +1497,7 @@ export function AgentMonitorPanel() {
                           data-testid="agent-monitor-side-branch-stop"
                           disabled={stoppingBranchSid === branch.sessionId}
                           onClick={() => void stopSideBranchFromMonitor(branch)}
-                          className="shrink-0 h-5 px-1.5 rounded border border-red-300/70 bg-red-500/10 hover:bg-red-500/20 disabled:opacity-45 text-[0.6875rem] text-red-600 inline-flex items-center gap-0.5 transition-colors"
+                          className="shrink-0 h-5 px-1.5 rounded border border-red-300/70 bg-red-500/10 hover:bg-red-500/20 disabled:opacity-45 text-[0.75rem] text-red-600 inline-flex items-center gap-0.5 transition-colors"
                           title="停止运行中的支线会话"
                         >
                           <Square size={9} />
@@ -1465,14 +1507,14 @@ export function AgentMonitorPanel() {
                       <button
                         type="button"
                         onClick={() => openSideBranchFromMonitor(branch, { split: true })}
-                        className="shrink-0 h-5 px-1.5 rounded border border-canvas-deep bg-canvas hover:bg-canvas-deep text-[0.6875rem] text-ink-muted hover:text-accent inline-flex items-center gap-0.5 transition-colors"
+                        className="shrink-0 h-5 px-1.5 rounded border border-canvas-deep bg-canvas hover:bg-canvas-deep text-[0.75rem] text-ink-muted hover:text-accent inline-flex items-center gap-0.5 transition-colors"
                         title="分屏打开此支线"
                       >
                         <Columns2 size={10} />
                         <span>分屏</span>
                       </button>
                     </div>
-                    <div className="mt-0.5 pl-3 flex items-center gap-1.5 text-[0.6875rem] text-ink-faint font-body min-w-0">
+                    <div className="mt-0.5 pl-3 flex items-center gap-1.5 text-[0.75rem] text-ink-faint font-body min-w-0">
                       <span className="truncate flex-1" title={`所属主会话：${parentTitle}`}>主会话：{parentTitle}</span>
                       {branch.noTools && <span className="shrink-0 px-1 rounded bg-canvas-deep/70">零工具</span>}
                       {running && <span className="shrink-0 text-accent">运行中</span>}

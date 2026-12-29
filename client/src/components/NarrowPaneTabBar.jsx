@@ -129,7 +129,7 @@ export function NarrowPaneTabBar({
               <span className="truncate">{label}</span>
               {hasDraft && (
                 <span
-                  className="inline-flex items-center gap-0.5 text-[0.6875rem] text-accent shrink-0"
+                  className="inline-flex items-center gap-0.5 text-[0.75rem] text-accent shrink-0"
                   title="含未发送草稿"
                 >
                   <Edit3 size={9} />

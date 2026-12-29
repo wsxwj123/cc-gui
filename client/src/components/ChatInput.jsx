@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Loader2, Square, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff, Activity, Target, Clock, CornerLeftUp, FileText, AlertTriangle } from './Icon.jsx';
+import { Send, Loader2, Square, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff, Activity, Target, Clock, CornerLeftUp, FileText, AlertTriangle, GitBranch, FolderOpen } from './Icon.jsx';
+import { basenameFromPath } from '../utils/worktreePrefs.js';
 import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import { isImeKeydown } from '../utils/imeGuard.js';
 import { useXsEnabled, useXsInbox } from '../utils/xsession.js';
@@ -194,7 +195,7 @@ export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up
       )}
       <AnchoredPopover anchorRef={wrapRef} open={open}
         onRequestClose={(reason) => closeListbox(reason === 'escape')} drop={drop}
-        className="w-64 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] overflow-y-auto">
+        className="w-64 max-w-[calc(var(--app-w,100%)-1.5rem)] py-1 max-h-[calc(var(--app-h,100%)-6rem)] overflow-y-auto">
         <div className="px-3 py-1.5 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">权限模式 (--permission-mode)</div>
         <div role="listbox" aria-label="权限模式" onKeyDown={onListboxKeyDown}>
           {visibleModes.map((m, index) => {
@@ -307,7 +308,7 @@ function chatInputPropsEqual(prev, next) {
 }
 const NO_ATTACHMENTS = Object.freeze([]);
 
-export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, onAutoContinue = null, coveredBySubagent = false }) {
+export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, onAutoContinue = null, coveredBySubagent = false, cwd = '', gitBranch = '', isWorktreeSession = false }) {
   const [text, setText] = useState('');
   // 编辑重发态(#4):点击「重新编辑并发送」后进入。此时历史消息尚未被破坏,
   // 按 Esc 可整条取消(清空输入+通知上层撤销待回滚),给用户反悔余地。
@@ -749,6 +750,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           for (const ch of fillChips) useStore.getState().addDraftContextChip(attKey, ch);
         } else {
           useStore.getState().setDraftContextChips(attKey, fillChips);
+        }
+      }
+      if (Array.isArray(detail.uploadFiles) && detail.uploadFiles.length > 0) {
+        for (const f of detail.uploadFiles) {
+          if (f) void uploadAttachment(f);
         }
       }
       if (detail.editMode) setEditingResend(true);
@@ -1333,7 +1339,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         </div>
       )}
     <div className="chat-input-shell px-4 pt-2 pb-3">
-      <div ref={composerColRef} data-cgui="composer" className="max-w-[var(--content-max)] mx-auto relative">
+      <div ref={composerColRef} data-cgui="composer" data-tour={paneIsActive ? 'section-composer' : undefined} className="max-w-[var(--content-max)] mx-auto relative">
         {/* r349 M3: 绝对定位硬天花板向上抽屉栈（锚定胶囊栏正上方，展开/收起零推挤 Δy === 0.0px，
             React 条件渲染严格分离「必答阻断态」与「非阻断研发抽屉」保纯聊天零死锁） */}
         <div
@@ -1356,8 +1362,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
 
           {/* 排队列表迁入向上抽屉栈：点击「排队」胶囊向上展开，不推挤输入框 */}
           {!queueFolded && visibleQueueCount > 0 && (
-            <div data-testid="queue-bar" className="rounded-xl bg-[var(--cgui-surface-elevated)] border border-accent/25 shadow-popover text-[0.75rem] font-body overflow-hidden">
-              <div className="px-3 py-1.5 flex items-center gap-2 border-b border-accent/15 bg-accent/6">
+            <div data-testid="queue-bar" className="rounded-xl bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover text-[0.75rem] font-body overflow-hidden">
+              <div className="px-3 py-1.5 flex items-center gap-2 border-b border-canvas-deep bg-canvas-warm">
                 <Send size={11} className="text-accent shrink-0" />
                 <span className="text-ink-soft flex-1" title={QUEUE_BAR_NOTE}>
                   {queueItems.some((q) => q.steerState === 'needs-review' && q.holdReason)
@@ -1609,11 +1615,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               <button
                 type="button"
                 onClick={() => {
-                  setGoalFolded((v) => {
-                    const nextFolded = !v;
-                    if (!nextFolded) { setMonitorOpen(false); setTodoFolded(true); setQueueFolded(true); }
-                    return nextFolded;
-                  });
+                  setGoalFolded((v) => !v);
                 }}
                 aria-pressed={!goalFolded}
                 title={goalFolded ? '展开目标条 (/goal)' : '收起目标条 (/goal)'}
@@ -1629,11 +1631,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               <button
                 type="button"
                 onClick={() => {
-                  setTodoFolded((v) => {
-                    const nextFolded = !v;
-                    if (!nextFolded) { setMonitorOpen(false); setGoalFolded(true); setQueueFolded(true); }
-                    return nextFolded;
-                  });
+                  setTodoFolded((v) => !v);
                 }}
                 aria-pressed={!todoFolded}
                 title={`已批准计划 (${visiblePlanCount}) — 点击切换展开/收起`}
@@ -1649,11 +1647,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               <button
                 type="button"
                 onClick={() => {
-                  setTodoFolded((v) => {
-                    const nextFolded = !v;
-                    if (!nextFolded) { setMonitorOpen(false); setGoalFolded(true); setQueueFolded(true); }
-                    return nextFolded;
-                  });
+                  setTodoFolded((v) => !v);
                 }}
                 aria-pressed={!todoFolded}
                 title={`待办任务 ${todoDone}/${todoTotal} — 点击切换展开/收起`}
@@ -1683,11 +1677,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               <button
                 type="button"
                 onClick={() => {
-                  setQueueFolded((v) => {
-                    const nextFolded = !v;
-                    if (!nextFolded) { setMonitorOpen(false); setGoalFolded(true); setTodoFolded(true); }
-                    return nextFolded;
-                  });
+                  setQueueFolded((v) => !v);
                 }}
                 aria-pressed={!queueFolded}
                 title={`排队消息 (${visibleQueueCount}) — 点击切换展开/收起`}
@@ -1775,7 +1765,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               >
                 <MessagesSquare size={15} />
                 {btwUnread > 0 && (
-                  <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-accent text-on-accent text-[0.6875rem] leading-[15px] text-center font-mono">
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-accent text-on-accent text-[0.75rem] leading-[15px] text-center font-mono">
                     {btwUnread > 9 ? '9+' : btwUnread}
                   </span>
                 )}
@@ -1858,9 +1848,33 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           </div>
         )}
 
-        <p className="text-[0.75rem] text-ink-faint mt-2 text-center font-body tracking-wide">
-          本地运行 · 数据不离开设备
-        </p>
+        <div className="mt-2 flex items-center justify-between gap-2 text-[length:var(--fs-meta)] text-ink-faint font-body min-w-0">
+          {cwd ? (
+            <div
+              data-testid="composer-branch-bar"
+              className={`inline-flex items-center gap-1.5 min-w-0 truncate ${
+                isWorktreeSession ? 'text-accent font-medium' : 'text-ink-faint'
+              }`}
+              title={gitBranch ? `${cwd} (${gitBranch})` : cwd}
+            >
+              {gitBranch || isWorktreeSession ? (
+                <GitBranch size={14} className="shrink-0" />
+              ) : (
+                <FolderOpen size={14} className="shrink-0" />
+              )}
+              <span className="truncate font-mono">
+                {isWorktreeSession
+                  ? `独立分支${gitBranch ? ` · ${gitBranch}` : ''}`
+                  : (gitBranch ? `${basenameFromPath(cwd)} · ${gitBranch}` : basenameFromPath(cwd))}
+              </span>
+            </div>
+          ) : (
+            <span />
+          )}
+          <span className="shrink-0 tracking-wide">
+            本地运行 · 数据不离开设备
+          </span>
+        </div>
       </div>
     </div>
     </div>

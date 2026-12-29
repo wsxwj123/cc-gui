@@ -712,7 +712,7 @@ export function TerminalPanel() {
               disabled={!alive}
               onClick={() => setSshMenuOpen((v) => !v)}
               title="新建托管 SSH 终端"
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-body text-ink-muted hover:bg-canvas-warm hover:text-ink disabled:opacity-40"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:bg-canvas-warm hover:text-ink disabled:opacity-40"
             >
               <Server size={11} />
               <span>SSH</span>
@@ -724,7 +724,7 @@ export function TerminalPanel() {
                     key={h.id}
                     type="button"
                     onClick={() => addSshTab({ hostId: h.id, alias: h.alias, enterWorkdir: Boolean(h.remoteWorkdir) })}
-                    className="w-full px-2.5 py-1.5 text-left text-[11px] font-body text-ink hover:bg-canvas-warm truncate"
+                    className="w-full px-2.5 py-1.5 text-left text-[0.75rem] font-body text-ink hover:bg-canvas-warm truncate"
                   >
                     SSH · {h.alias}
                   </button>
@@ -772,7 +772,7 @@ export function TerminalPanel() {
               style={{ width: 'var(--cgui-dim-sub-term-w, 148px)' }}
               className="shrink-0 min-w-0 overflow-y-auto border-r border-canvas-deep/60 bg-canvas-warm/30 p-1.5 space-y-1"
             >
-              <div className="px-1.5 py-0.5 text-[0.6875rem] font-body text-ink-faint">终端实例（{tabs.length}）</div>
+              <div className="px-1.5 py-0.5 text-[0.75rem] font-body text-ink-faint">终端实例（{tabs.length}）</div>
               {tabs.map((t, i) => (
                 <button
                   key={t.id}

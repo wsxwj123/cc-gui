@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { ChevronUp, ChevronDown, X } from './Icon.jsx';
+import { ChevronUp, ChevronDown, X, AlertTriangle } from './Icon.jsx';
 import { searchScrollDelta } from '../utils/searchScroll.js';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
 
@@ -266,13 +266,13 @@ export default function ChatSearch({ containerRef, onClose, scope = null }) {
         <button onClick={() => go(-1)} disabled={!count} className="p-1 rounded hover:bg-canvas-deep/50 disabled:opacity-30 text-ink-soft" title="上一个 (Shift+Enter)"><ChevronUp size={15} /></button>
         <button onClick={() => go(1)} disabled={!count} className="p-1 rounded hover:bg-canvas-deep/50 disabled:opacity-30 text-ink-soft" title="下一个 (Enter)"><ChevronDown size={15} /></button>
         <button onClick={handleClose} className="p-1 rounded hover:bg-canvas-deep/50 text-ink-soft" title="关闭 (Esc)"><X size={15} /></button>
-        {!supportsHighlight && <span className="text-[0.75rem] text-warning ml-1" title="当前 webview 不支持高亮,仅滚动定位">⚠</span>}
+        {!supportsHighlight && <span className="inline-flex items-center text-warning ml-1" title="当前 webview 不支持高亮，仅滚动定位"><AlertTriangle size={14} /></span>}
       </div>
       {/* r151l 判官修正:检索只覆盖已加载的 DOM;范围与补加载入口必须可见,
           否则 300+ 条会话里搜不到旧消息时用户无从知道原因。 */}
       {scope && scope.total > scope.loaded && (
         <div data-cgui="chat-search-scope"
-          className="flex items-center gap-2 border-t border-black/5 mt-1 pt-1 pr-2 text-[0.6875rem] leading-snug font-body text-ink-faint min-w-0">
+          className="flex items-center gap-2 border-t border-black/5 mt-1 pt-1 pr-2 text-[0.75rem] leading-snug font-body text-ink-faint min-w-0">
           <span className="shrink-0" title="窗内检索只扫描已挂载的消息行;更早的消息尚未加载">
             搜索范围：已加载 {scope.loaded}/{scope.total} 条
           </span>

@@ -10,8 +10,9 @@ import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { copyText } from '../utils/clipboard.js';
 import {
   activateSkin, deactivateSkin, getSkinState, subscribeSkin, getSkinVersion,
-  devSkinsEnabled, setDevSkinsEnabled, isRemoteSkinSession, SKIN_TOKENS_CLIENT, SKIN_TOKENS_REJECTED_CLIENT,
+  devSkinsEnabled, setDevSkinsEnabled, SKIN_TOKENS_CLIENT, SKIN_TOKENS_REJECTED_CLIENT,
 } from '../utils/skins.js';
+import { useStore } from '../stores/sessionStore.js';
 // r28:内置 gallery(注册表自注册进 BUILTIN_SKINS;面板直接读 BUILTIN_GALLERY 渲染)。
 import { BUILTIN_GALLERY } from '../builtin-skins/registry.js';
 import { ICON_SEMANTICS } from '../utils/iconOverrides.js';
@@ -396,9 +397,11 @@ function SkinManagerDialog({ onClose, onChanged }) {
 // ── 主题弹层「皮肤」段 ─────────────────────────────────────────
 export function SkinSection() {
   useSyncExternalStore(subscribeSkin, getSkinVersion, getSkinVersion);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isRemote = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
+  const showRemoteNotice = remoteAuth?.resolved === true && remoteAuth?.isLocal !== true;
   const [installed, setInstalled] = useState([]);
   const [managerOpen, setManagerOpen] = useState(false);
-  const [isRemote, setIsRemote] = useState(() => isRemoteSkinSession());
   const [devOn, setDevOn] = useState(() => devSkinsEnabled());
   const activeId = getSkinState().id;
 
@@ -415,24 +418,11 @@ export function SkinSection() {
   };
   useEffect(() => {
     void refresh();
-    let alive = true;
-    fetch('/api/auth-status', { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (!alive || !d) return;
-        const remote = d.isLocal === false;
-        window.__cguiRemoteAuth = {
-          ...(window.__cguiRemoteAuth || {}),
-          isLocal: d.isLocal !== false,
-          viaTunnel: d.viaTunnel === true,
-          accessProfile: d.accessProfile || null,
-        };
-        setIsRemote(remote);
-        setDevOn(devSkinsEnabled());
-      })
-      .catch(() => {});
-    return () => { alive = false; };
   }, []);
+  useEffect(() => {
+    setDevOn(devSkinsEnabled());
+    if (isRemote) setManagerOpen(false);
+  }, [isRemote]);
 
   const toggleDev = async () => {
     if (isRemote) return;
@@ -454,13 +444,13 @@ export function SkinSection() {
           type="button"
           disabled={isRemote}
           title={isRemote ? '远程/公网访问禁止向服务端导入皮肤' : '导入 / AI 生成皮肤'}
-          onClick={() => setManagerOpen(true)}
+          onClick={() => { if (!isRemote) setManagerOpen(true); }}
           className="text-[0.75rem] text-accent font-body disabled:opacity-40 disabled:cursor-not-allowed"
         >
           导入 / AI 生成…
         </button>
       </div>
-      {isRemote && (
+      {showRemoteNotice && (
         <div data-testid="skin-remote-disabled-notice" className="text-[0.75rem] rounded-md border cg-tone-warn px-2.5 py-1.5 font-body leading-snug">
           远程/公网访问已强制禁用开发者皮肤脚本（T2）与服务端皮肤安装/删除操作，仅可在本浏览器切换纯配色外观。
         </div>

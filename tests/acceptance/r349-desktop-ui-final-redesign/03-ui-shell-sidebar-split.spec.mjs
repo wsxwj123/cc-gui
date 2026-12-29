@@ -72,14 +72,14 @@ test('T01 [B01] 双纵列等高对齐、紧凑密度安全区防误锁、零旧�
   await expect(topbar.getByRole('button', { name: /外观/ }).first()).toBeVisible();
   await expect(topbar.getByRole('button', { name: /指引/ }).first()).toBeVisible();
 
-  // 2) 紧凑密度：浏览器/非 macOS 非全屏窗允许顶栏紧凑切换（不被误锁为 44px）
+  // 2) 紧密密度（r352 更名为布局紧凑度：紧密 / 标准 / 宽松）：浏览器/非 macOS 非全屏窗允许顶栏紧凑切换
   const pop = await openAppearancePopover(page, '界面');
   const densityGroup = pop.getByTestId('appearance-density-group').first();
-  await expect(densityGroup, '外观 → 界面须显示空间呼吸密度控件').toBeVisible({ timeout: 8_000 });
-  await densityGroup.getByRole('button', { name: /紧凑/ }).first().click();
+  await expect(densityGroup, '外观 → 界面须显示布局紧凑度控件').toBeVisible({ timeout: 8_000 });
+  await densityGroup.getByRole('button', { name: /紧密/ }).first().click();
   await expect(page.locator('html')).toHaveAttribute('data-density', 'compact');
-  const compactTopBox = await measureBox(topbar, '紧凑密度顶栏');
-  expect(compactTopBox.height, '浏览器非桌面交通灯环境下紧凑密度应允许顶栏高度 ≤ 44px').toBeLessThanOrEqual(44);
+  const compactTopBox = await measureBox(topbar, '紧密密度顶栏');
+  expect(compactTopBox.height, '浏览器非桌面交通灯环境下紧密密度应允许顶栏高度 ≤ 44px').toBeLessThanOrEqual(44);
 
   // 复位为标准密度
   await densityGroup.getByRole('button', { name: /标准/ }).first().click();
@@ -109,7 +109,7 @@ test('T01 [B01] 双纵列等高对齐、紧凑密度安全区防误锁、零旧�
   });
   expect(guideNonCodeText, '功能指引说明文案不得残留旧品牌名 CC-GUI').not.toMatch(OLD_BRAND_RE);
   expect(guideText, '功能指引不得再提示点击顶栏纯聊天按钮').not.toMatch(/点击顶栏.{0,8}纯聊天/);
-  expect(guideText, '功能指引须指向外观→界面中的纯聊天入口或快捷键').toMatch(/外观|纯聊天|⌘⇧C|Ctrl\+Shift\+C/);
+  expect(guideText, '功能指引须收敛为 5 大板块分块导览').toMatch(/1\s*\/\s*5|左侧栏|工具栏|外观/);
   await page.keyboard.press('Escape');
 
   // 检查左下角版本更新浮层零旧品牌名
@@ -151,7 +151,7 @@ test('T01 [B01] 双纵列等高对齐、紧凑密度安全区防误锁、零旧�
   expect(emojiViolations, `界面导航与控件严禁出现 Emoji，命中: ${JSON.stringify(emojiViolations)}`).toEqual([]);
 
   const svgCount = await page.locator('[data-testid="sidebar-quick-panels"] svg').count();
-  expect(svgCount, '左栏画布控件须使用细线矢量 SVG 图标').toBeGreaterThanOrEqual(4);
+  expect(svgCount, '左栏快捷控件须使用细线矢量 SVG 图标').toBeGreaterThanOrEqual(3);
 });
 
 test('T02 [B02] 收起左侧栏释放全宽，顶栏左端呈现紧凑回退入口组且各项操作均正常响应', async ({ page }) => {
@@ -200,99 +200,88 @@ test('T02 [B02] 收起左侧栏释放全宽，顶栏左端呈现紧凑回退入�
   await expect(fallbackControls).toBeHidden({ timeout: 8_000 });
 });
 
-test('T03 [B03] 左栏 6 项实时并排画布单一入口、简洁文案、展开折叠、自定义固定至 6 项上限态与跨刷新持久化', async ({ page }) => {
+test('T03 [B03] 左栏 12 项快捷工具（默认常驻 3 项 + 「更多」9 项）、简洁文案、展开折叠、全常驻 12 项上限态与跨刷新持久化', async ({ page }) => {
   await bootApp(page, srv.base, { cleanStorage: true });
 
   const quickZone = page.getByTestId('sidebar-quick-panels').first();
-  await expect(quickZone, '左栏 6 画布区 [data-testid="sidebar-quick-panels"] 须可见').toBeVisible({ timeout: 12_000 });
+  await expect(quickZone, '左栏快捷工具区 [data-testid="sidebar-quick-panels"] 须可见').toBeVisible({ timeout: 12_000 });
 
-  // 默认常驻 4 项严格按序：文件(files)、终端(term)、审查(changes)、浏览器(browser)
-  const expectedDefault = [
-    ['files', '文件'],
-    ['term', '终端'],
-    ['changes', '审查'],
-    ['browser', '浏览器'],
-  ];
+  // r352 契约：默认常驻 3 项严格按序：文件(files)、自动化(automations)、浏览器(browser)
+  const expectedDefault = ['文件', '自动化', '浏览器'];
+  const defaultBtns = quickZone.locator('[data-testid^="quick-panel-"]');
+  await expect(defaultBtns, '默认常驻快捷工具须精确为 3 项').toHaveCount(3, { timeout: 8_000 });
   const ys = [];
-  for (const [id, label] of expectedDefault) {
-    const item = quickZone.getByTestId(`quick-panel-${id}`).first();
-    await expect(item, `默认常驻画布须包含 quick-panel-${id}（「${label}」）`).toBeVisible();
-    await expect(item).toContainText(label);
-    ys.push((await measureBox(item, `quick-panel-${id}`)).y);
+  for (let i = 0; i < expectedDefault.length; i += 1) {
+    const label = expectedDefault[i];
+    const item = defaultBtns.nth(i);
+    await expect(item, `默认常驻第 ${i + 1} 项须为「${label}」`).toContainText(label);
+    ys.push((await measureBox(item, `quick-panel-${label}`)).y);
   }
   for (let i = 1; i < ys.length; i += 1) {
-    expect(ys[i], '默认常驻 4 项须严格按 文件→终端→审查→浏览器 从上到下排列').toBeGreaterThan(ys[i - 1]);
+    expect(ys[i], '默认常驻 3 项须严格按 文件→自动化→浏览器 从上到下排列').toBeGreaterThan(ys[i - 1]);
   }
 
-  // 展开其余画布：仅其余 2 项「产物」(artifacts) 与「生图」(image)，严禁「制品」与已迁入设置的管理项
+  // 展开「更多」：收纳其余 9 项（终端 / 审查 / 产物 / 生图 / 扩展 / 用量 / Agent / 记忆 / 进程），严禁旧词「制品」
   const moreToggle = page.getByTestId('quick-panels-more').first();
-  await expect(moreToggle, '未全常驻时须显示展开其余画布按钮').toBeVisible();
+  await expect(moreToggle, '未全常驻时须显示「更多」按钮').toBeVisible();
   await moreToggle.click();
 
-  const moreArt = page.getByTestId('more-panel-artifacts').first();
-  const moreImg = page.getByTestId('more-panel-image').first();
-  await expect(moreArt, '展开区须含「产物」(more-panel-artifacts)').toBeVisible({ timeout: 6_000 });
-  await expect(moreArt).toContainText('产物');
-  await expect(moreImg, '展开区须含「生图」(more-panel-image)').toBeVisible({ timeout: 6_000 });
-  await expect(moreImg).toContainText('生图');
+  for (const label of ['终端', '审查', '产物', '生图', '扩展', '用量', 'Agent', '记忆', '进程']) {
+    const labelRe = new RegExp(`^\\s*${label}(?=$|[^A-Za-z\\u4e00-\\u9fff])`);
+    const item = quickZone.locator('button').filter({ hasText: labelRe }).first()
+      .or(page.locator('[data-testid^="more-panel-"]').filter({ hasText: labelRe }).first());
+    await expect(item, `展开「更多」区须含「${label}」`).toBeVisible({ timeout: 6_000 });
+  }
 
   const sidebarZoneText = await quickZone.innerText();
   expect(sidebarZoneText, '左栏严禁残留旧词「制品」').not.toContain('制品');
-  expect(sidebarZoneText, '左栏画布区不得混入已迁入设置的 MCP/技能/用量/进程管理项').not.toMatch(/工具 MCP|技能管理|用量统计|进程管理/);
 
-  // 点击「自定义」将「产物」与「生图」也固定为常驻（共 6 项上限态）
+  // 点击「自定义」将全部其余 9 项固定为常驻（共 12 项上限态）
   const customBtn = page.getByTestId('quick-panels-customize-toggle').first();
   await expect(customBtn, '须可见「自定义」按钮').toBeVisible();
   await customBtn.click();
 
-  for (const id of ['artifacts', 'image']) {
-    const row = page.locator(`[data-testid="more-panel-${id}"], [data-testid="quick-panel-${id}"], [data-testid="customize-panel-${id}"]`).first();
-    await expect(row, `自定义模式下须可见 ${id} 画布行`).toBeVisible({ timeout: 6_000 });
-    const pinBtn = row.locator('input[type="checkbox"], button').first();
-    if (await pinBtn.count() > 0) {
-      await pinBtn.click();
-    } else {
-      await row.click();
-    }
+  for (const label of ['终端', '审查', '产物', '生图', '扩展', '用量', 'Agent', '记忆', '进程']) {
+    const row = quickZone.locator('[data-testid^="customize-panel-"], [data-testid^="more-panel-"], [data-testid^="quick-panel-"], li, div')
+      .filter({ hasText: new RegExp(`^\\s*${label}(?=$|[^A-Za-z\\u4e00-\\u9fff])`) }).first();
+    await expect(row, `自定义模式下须可见「${label}」行`).toBeVisible({ timeout: 6_000 });
+    const pinBtn = row.locator('input[type="checkbox"], button[role="switch"], button[aria-pressed]').first();
+    if (await pinBtn.count() > 0) await pinBtn.click();
+    else await row.click();
   }
-  // 退出自定义模式
   await customBtn.click();
 
-  // 全部 6 项常驻时：全部 quick-panel-<id> 可见，自动隐藏 quick-panels-more，仍保留 quick-panels-customize-toggle
-  for (const id of ['files', 'term', 'changes', 'browser', 'artifacts', 'image']) {
-    await expect(page.getByTestId(`quick-panel-${id}`).first(), `全常驻态下 quick-panel-${id} 须可见`).toBeVisible({ timeout: 8_000 });
-  }
-  await expect(page.getByTestId('quick-panels-more'), '6 项全常驻时须自动隐藏「展开其余画布」行').toHaveCount(0);
-  await expect(page.getByTestId('quick-panels-customize-toggle').first(), '6 项全常驻时须保留「自定义」按钮以便取消固定').toBeVisible();
+  // 全部 12 项常驻时：全部渲染在常驻区，自动隐藏 quick-panels-more，仍保留 quick-panels-customize-toggle
+  await expect(quickZone.locator('[data-testid^="quick-panel-"]'), '全常驻态下须渲染全部 12 项').toHaveCount(12, { timeout: 8_000 });
+  await expect(page.getByTestId('quick-panels-more'), '12 项全常驻时须自动隐藏「更多」行').toHaveCount(0);
+  await expect(page.getByTestId('quick-panels-customize-toggle').first(), '12 项全常驻时须保留「自定义」按钮以便取消固定').toBeVisible();
 
   // 刷新页面持久生效
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await expect(page.getByTestId('quick-panel-artifacts').first(), '刷新后 6 项全常驻配置须持久化保留').toBeVisible({ timeout: 15_000 });
-  await expect(page.getByTestId('quick-panel-image').first()).toBeVisible();
+  await expect(page.getByTestId('sidebar-quick-panels').locator('[data-testid^="quick-panel-"]'), '刷新后 12 项全常驻配置须持久化保留').toHaveCount(12, { timeout: 15_000 });
   await expect(page.getByTestId('quick-panels-more')).toHaveCount(0);
 });
 
-test('T04 [B04] 老用户固定项 cgui-pinned-panels 3 态无状态迁移与损坏 JSON 自愈', async ({ page }) => {
-  // 态 ①：仅含已迁入设置的旧管理项 ["mcp","skills"] -> 回落默认 4 项
+test('T04 [B04] 老用户固定项 cgui-pinned-panels 迁移（mcp/skills 合并为扩展、空态保留）与损坏 JSON 自愈', async ({ page }) => {
+  // 态 ①：仅含旧管理项 ["mcp","skills"] -> r352 平滑去重合并映射为单个「扩展」项
   await bootApp(page, srv.base, {
     cleanStorage: true,
     initStorage: { 'cgui-pinned-panels': JSON.stringify(['mcp', 'skills']) },
   });
-  await expect(page.getByTestId('quick-panel-files').first()).toBeVisible({ timeout: 12_000 });
-  const migrated1 = await page.evaluate(() => JSON.parse(localStorage.getItem('cgui-pinned-panels') || 'null'));
-  expect(migrated1, '纯旧管理项列表须回落默认 4 项').toEqual(['files', 'term', 'changes', 'browser']);
+  const pinned1 = page.getByTestId('sidebar-quick-panels').locator('[data-testid^="quick-panel-"]');
+  await expect(pinned1, '旧 ["mcp","skills"] 须合并去重映射为 1 个「扩展」项').toHaveCount(1, { timeout: 12_000 });
+  await expect(pinned1.first()).toContainText('扩展');
 
-  // 态 ②：混合列表 ["files","mcp"] -> 过滤仅保留 ["files"]
+  // 态 ②：混合列表 ["files","mcp"] -> 保留「文件」与映射后的「扩展」共 2 项
   await bootApp(page, srv.base, {
     cleanStorage: true,
     initStorage: { 'cgui-pinned-panels': JSON.stringify(['files', 'mcp']) },
   });
-  await expect(page.getByTestId('quick-panel-files').first()).toBeVisible({ timeout: 12_000 });
-  await expect(page.getByTestId('quick-panel-term')).toHaveCount(0);
-  const migrated2 = await page.evaluate(() => JSON.parse(localStorage.getItem('cgui-pinned-panels') || 'null'));
-  expect(migrated2, '混合列表须过滤保留有效画布 ["files"]').toEqual(['files']);
+  const pinned2 = page.getByTestId('sidebar-quick-panels').locator('[data-testid^="quick-panel-"]');
+  await expect(pinned2, '混合列表 ["files","mcp"] 须映射保留 2 项（文件 + 扩展）').toHaveCount(2, { timeout: 12_000 });
+  await expect(page.getByTestId('quick-panel-files').first()).toBeVisible();
 
-  // 态 ③：显式空数组 [] -> 保持 0 格空态不被覆盖回默认 4 项
+  // 态 ③：显式空数组 [] -> 保持 0 格空态不被覆盖回默认 3 项
   await bootApp(page, srv.base, {
     cleanStorage: true,
     initStorage: { 'cgui-pinned-panels': '[]' },
@@ -303,14 +292,15 @@ test('T04 [B04] 老用户固定项 cgui-pinned-panels 3 态无状态迁移与损
   const migrated3 = await page.evaluate(() => JSON.parse(localStorage.getItem('cgui-pinned-panels') || 'null'));
   expect(migrated3, '显式空数组 [] 须保持 []（0 格模式）').toEqual([]);
 
-  // 态 ④：损坏 JSON -> 静默自愈回落默认 4 项，零报错
+  // 态 ④：损坏 JSON -> 静默自愈回落 r352 默认 3 项（文件 / 自动化 / 浏览器），零报错
   await bootApp(page, srv.base, {
     cleanStorage: true,
     initStorage: { 'cgui-pinned-panels': '{bad_json_r349' },
   });
-  await expect(page.getByTestId('quick-panel-files').first()).toBeVisible({ timeout: 12_000 });
-  const healed = await page.evaluate(() => JSON.parse(localStorage.getItem('cgui-pinned-panels') || 'null'));
-  expect(healed, '损坏 JSON 须自愈回落默认 4 项').toEqual(['files', 'term', 'changes', 'browser']);
+  const healedBtns = page.getByTestId('sidebar-quick-panels').locator('[data-testid^="quick-panel-"]');
+  await expect(healedBtns, '损坏 JSON 须自愈回落默认 3 项').toHaveCount(3, { timeout: 12_000 });
+  const healedLabels = (await healedBtns.allInnerTexts()).map((t) => t.trim().split(/\s+/)[0]);
+  expect(healedLabels, '自愈默认 3 项须为 文件 / 自动化 / 浏览器').toEqual(['文件', '自动化', '浏览器']);
 });
 
 test('T05 [B05] 柔和中性灰选态（无纯黑重块）、工作区 4 纯图标头行与会话行桌面悬停三钮无重复项', async ({ page }) => {
