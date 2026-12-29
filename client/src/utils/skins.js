@@ -122,10 +122,20 @@ export const getSkinState = () => state;
 
 export function isRemoteSkinSession() {
   try {
-    if (typeof window !== 'undefined' && window.__cguiRemoteAuth && window.__cguiRemoteAuth.isLocal === false) {
+    if (typeof window === 'undefined') return false;
+    const auth = window.__cguiRemoteAuth;
+    if (auth && typeof auth === 'object') {
+      return auth.isLocal !== true;
+    }
+    // 真实浏览器 / Tauri WebView 在 /api/auth-status 落定前默认 Fail-Closed（阻断 T2 脚本抢跑）；
+    // 纯 Node DOM shim 单测环境无 window.location.protocol，保持本地测试态。
+    const proto = typeof window.location?.protocol === 'string' ? window.location.protocol : '';
+    if (/^(?:https?|tauri):$/i.test(proto)) {
       return true;
     }
-  } catch {}
+  } catch {
+    return true;
+  }
   return false;
 }
 

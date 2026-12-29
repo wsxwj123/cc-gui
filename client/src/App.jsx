@@ -309,7 +309,7 @@ import { classifyRepairOutcome, classifyCheckOutcome, upsertRepairHint, removeRe
 import { autoCompactTransition } from './utils/compactStatus.js';
 import { THEME_TABS, readThemeTab, writeThemeTab } from './utils/themeTabs.js';
 import { homeView, pickHomeProject, buildHomeDraft, enqueueHomeDraft, enqueueRestoredHomeDraft, homeDraftFromOrphan, homeGreetingParts, readHomeCustom, readHiddenHashes, visibleHomeProjects, paneMountsSessionDetail, shouldSendHomeFirstNow, equalPaneWeights, dragAdjacentPaneWeights, computeOverflowPaneMinWidths, dragOverflowPaneWeights, PANE_MIN_WIDTH_PX } from './utils/home.js';
-import { subscribeSkin, getSkinVersion, getSkinState, reconcileSkinOnBoot, watchThemeForSkin } from './utils/skins.js';
+import { subscribeSkin, getSkinVersion, getSkinState, reconcileSkinOnBoot, watchThemeForSkin, disposeT2 } from './utils/skins.js';
 import { resolveSessionDot, completionTracker, subscribeDots, getDotsVersion, RUN_MATRIX_CELLS, runCellDelayMs } from './utils/sessionDots.js';
 import { seedNewSessionDefaults } from './components/UnifiedSidebar.jsx';
 import { PendingAttachmentList } from './components/PendingAttachmentList.jsx';
@@ -15206,7 +15206,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
 // 一项不少;点行仍可切换。顶栏 ProviderSwitcher 瘦身为纯切换列表(见下),底部链到本页。
 // Switching overwrites ~/.claude/settings.json with the chosen provider snapshot
 // (server backs it up first); the file-watcher then broadcasts provider-change.
-function ProviderManager({ initialEditId = null }) {
+function ProviderManager({ initialEditId = null, isRestricted = false }) {
   const ms = useMultiSelect();
   // r125:首帧用最近一次成功的列表(模块级缓存),加载失败时保留它(P3-1)。
   const [providers, setProviders] = useState(() => (Array.isArray(getCachedProviderList()?.providers) ? getCachedProviderList().providers : []));
@@ -15351,9 +15351,9 @@ function ProviderManager({ initialEditId = null }) {
     <div className="h-full flex flex-col min-h-0 bg-canvas-warm/25">
       <div className="px-3 py-2 border-b border-canvas-deep flex items-center gap-1 shrink-0">
         <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body flex-1 truncate">
-          全部 Provider <span className="text-ink-ghost normal-case tracking-normal">· 点击切换</span>
+          全部 Provider <span className="text-ink-ghost normal-case tracking-normal">{isRestricted ? '· 公网只读' : '· 点击切换'}</span>
         </div>
-        {hasCustom && <SelModeToggle selMode={ms.selMode} onToggle={() => (ms.selMode ? ms.exit() : ms.enter())} size={12} />}
+        {hasCustom && !isRestricted && <SelModeToggle selMode={ms.selMode} onToggle={() => (ms.selMode ? ms.exit() : ms.enter())} size={12} />}
       </div>
       <ProviderListWarning warnings={listWarnings} className="mx-2.5 my-1.5" />
       {listError && (
@@ -15392,8 +15392,10 @@ function ProviderManager({ initialEditId = null }) {
                 )}
                 <button
                   type="button"
-                  disabled={switching}
+                  disabled={switching || isRestricted}
+                  title={isRestricted ? '公网受限模式禁止切换 Provider' : undefined}
                   onClick={() => {
+                    if (isRestricted) return;
                     setSelectedRowId(p.id);
                     if (ms.selMode && p.source === 'custom') {
                       ms.toggle(p.id);
@@ -15401,7 +15403,7 @@ function ProviderManager({ initialEditId = null }) {
                       switchTo(p.id);
                     }
                   }}
-                  className={`flex-1 min-w-0 text-left flex items-center gap-2 max-md:flex-wrap ${switching ? 'opacity-50' : ''}`}
+                  className={`flex-1 min-w-0 text-left flex items-center gap-2 max-md:flex-wrap disabled:cursor-not-allowed ${switching || isRestricted ? 'opacity-65' : ''}`}
                 >
                   <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={16} />
                   <span title={p.name} className={`flex-1 min-w-0 max-md:!basis-full text-xs font-body truncate ${active ? 'text-[var(--cgui-brand)] font-medium' : 'text-ink'}`}>{p.name}</span>
@@ -15411,13 +15413,13 @@ function ProviderManager({ initialEditId = null }) {
                 </button>
                 {!ms.selMode && p.source === 'custom' && (
                   <span className="flex items-center gap-0.5 opacity-0 group-hover/prov:opacity-100 group-focus-within/prov:opacity-100 max-md:opacity-100 transition-opacity shrink-0">
-                    <button type="button" onClick={() => { setSelectedRowId(p.id); setEditingProvider(p); }} title="编辑" className="p-0.5 text-ink-faint hover:text-accent"><Pencil size={12} /></button>
-                    <button type="button" onClick={() => removeCustom(p.id, p.name)} title="删除" className="p-0.5 text-ink-faint hover:text-error"><Trash2 size={12} /></button>
+                    <button type="button" disabled={isRestricted} onClick={() => { if (isRestricted) return; setSelectedRowId(p.id); setEditingProvider(p); }} title={isRestricted ? '公网受限模式禁止编辑' : '编辑'} className="p-0.5 text-ink-faint hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"><Pencil size={12} /></button>
+                    <button type="button" disabled={isRestricted} onClick={() => { if (isRestricted) return; removeCustom(p.id, p.name); }} title={isRestricted ? '公网受限模式禁止删除' : '删除'} className="p-0.5 text-ink-faint hover:text-error disabled:opacity-40 disabled:cursor-not-allowed"><Trash2 size={12} /></button>
                   </span>
                 )}
                 {(p.source === 'ccswitch' || p.source === 'openai') && (
-                  <button type="button" onClick={() => toggleHideProvider(p.id)} title={hiddenProviders.has(p.id) ? '取消隐藏' : '从列表隐藏'}
-                    className="p-0.5 text-ink-faint hover:text-ink-muted shrink-0 opacity-0 group-hover/prov:opacity-100 group-focus-within/prov:opacity-100 max-md:opacity-100 transition-opacity">
+                  <button type="button" disabled={isRestricted} onClick={() => { if (isRestricted) return; toggleHideProvider(p.id); }} title={isRestricted ? '公网受限模式禁止隐藏/恢复' : (hiddenProviders.has(p.id) ? '取消隐藏' : '从列表隐藏')}
+                    className="p-0.5 text-ink-faint hover:text-ink-muted shrink-0 opacity-0 group-hover/prov:opacity-100 group-focus-within/prov:opacity-100 max-md:opacity-100 transition-opacity disabled:opacity-40 disabled:cursor-not-allowed">
                     {hiddenProviders.has(p.id) ? <ArchiveRestore size={12} /> : <EyeOff size={12} />}
                   </button>
                 )}
@@ -15434,8 +15436,9 @@ function ProviderManager({ initialEditId = null }) {
       )}
       {importStatus.ccSwitchAvailable && (
         <div className="px-2.5 py-2 border-t border-canvas-deep shrink-0">
-          <button type="button" onClick={importFromCCSwitch} disabled={importing}
-            className="w-full text-[0.75rem] px-2 py-1.5 rounded border border-canvas-deep hover:bg-canvas-warm text-ink-muted font-body disabled:opacity-50">
+          <button type="button" onClick={importFromCCSwitch} disabled={importing || isRestricted}
+            title={isRestricted ? '公网受限模式禁止导入 cc-switch 配置' : undefined}
+            className="w-full text-[0.75rem] px-2 py-1.5 rounded border border-canvas-deep hover:bg-canvas-warm text-ink-muted font-body disabled:opacity-50 disabled:cursor-not-allowed">
             {importing
               ? '导入中…'
               : importStatus.imported
@@ -15457,22 +15460,24 @@ function ProviderManager({ initialEditId = null }) {
           切换会改写 <code className="font-mono">~/.claude/settings.json</code>（自动备份），<b>对新发的消息生效</b>。OpenAI 走本地代理 <code className="font-mono">:8788</code>、Anthropic 走 <code className="font-mono">:8789</code>（默认 300s 响应头超时，支持多 Key 池与档位覆盖）。
         </p>
       </div>
-      <CustomProviderForm
-        editing={editingProvider}
-        customCount={customProviders.length}
-        onCancel={() => setEditingProvider(null)}
-        onSaved={() => { setEditingProvider(null); load(); }}
-        onDirtyChange={(d) => { window.__cguiProviderFormDirty = d; }}
-      />
-      {inspectedRow && (inspectedRow.source === 'openai' || inspectedRow.source === 'ccswitch') && (
-        <div className="px-3.5 py-2.5 border-t border-canvas-deep space-y-2">
-          <div className="text-[0.75rem] font-medium text-ink font-body">
-            当前项高级配置：{inspectedRow.name}
+      <fieldset disabled={isRestricted} className={`min-w-0 border-0 p-0 m-0 ${isRestricted ? 'opacity-70' : ''}`}>
+        <CustomProviderForm
+          editing={editingProvider}
+          customCount={customProviders.length}
+          onCancel={() => setEditingProvider(null)}
+          onSaved={() => { setEditingProvider(null); load(); }}
+          onDirtyChange={(d) => { window.__cguiProviderFormDirty = d; }}
+        />
+        {inspectedRow && (inspectedRow.source === 'openai' || inspectedRow.source === 'ccswitch') && (
+          <div className="px-3.5 py-2.5 border-t border-canvas-deep space-y-2">
+            <div className="text-[0.75rem] font-medium text-ink font-body">
+              当前项高级配置：{inspectedRow.name}
+            </div>
+            {inspectedRow.source === 'openai' && <OpenAIModelManager provider={inspectedRow} onSaved={load} />}
+            <ProviderOverrideEditor provider={inspectedRow} override={overrides[inspectedRow.id]} onSaved={load} />
           </div>
-          {inspectedRow.source === 'openai' && <OpenAIModelManager provider={inspectedRow} onSaved={load} />}
-          <ProviderOverrideEditor provider={inspectedRow} override={overrides[inspectedRow.id]} onSaved={load} />
-        </div>
-      )}
+        )}
+      </fieldset>
     </div>
   );
 
@@ -18114,15 +18119,39 @@ export default function App() {
   const [authNotice, setAuthNotice] = useState('');
   const [remoteAuthInfo, setRemoteAuthInfo] = useState({ isLocal: true, viaTunnel: false, required: false });
   useEffect(() => {
-    fetch('/api/auth-status', { cache: 'no-store' }).then((r) => r.json())
+    let alive = true;
+    fetch('/api/auth-status', { cache: 'no-store' })
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d) => {
-        const info = { isLocal: d.isLocal !== false, viaTunnel: Boolean(d.viaTunnel), required: Boolean(d.required), accessProfile: d.accessProfile || null };
+        if (!alive) return;
+        const info = {
+          isLocal: d?.isLocal === true,
+          viaTunnel: Boolean(d?.viaTunnel),
+          required: Boolean(d?.required),
+          accessProfile: d?.accessProfile || null,
+          resolved: true,
+        };
         window.__cguiRemoteAuth = info;
         setRemoteAuthInfo(info);
         useStore.getState().setRemoteAccessProfile(info.accessProfile);
-        setAuthLocked(!!(d.required && !d.authed));
+        setAuthLocked(!!(d?.required && !d?.authed));
+        if (!info.isLocal) {
+          disposeT2();
+        }
+        // r349 R2: 串行在 /api/auth-status 落定后再执行皮肤对账，杜绝远端访问抢跑加载 T2 脚本。
+        reconcileSkinOnBoot();
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!alive) return;
+        const fallback = { isLocal: false, viaTunnel: true, required: false, accessProfile: null, resolved: true };
+        window.__cguiRemoteAuth = fallback;
+        setRemoteAuthInfo(fallback);
+        disposeT2();
+      });
+    return () => { alive = false; };
   }, []);
   useEffect(() => {
     const onRevoked = () => {
@@ -18804,11 +18833,9 @@ export default function App() {
     return () => window.removeEventListener('cgui:ws-reconnected', onReconn);
   }, []);
 
-  // r11-③:皮肤启动对账(main.jsx 已同步重放缓存防 FOUC;此处拉 GET /api/skins 校对:
-  // id 失效静默清、manifest 有变以服务端为准)+ 明暗切换重跑应用循环的观察器。
+  // r11-③ / r349 R2: 皮肤明暗联动观察器（启动对账 reconcileSkinOnBoot 已串行收口于 /api/auth-status 落定后执行）
   useEffect(() => {
     watchThemeForSkin();
-    reconcileSkinOnBoot();
   }, []);
 
   // 停止链路 #3:回合间到达的子代理权威终态通知(server 无活跃 SSE 时经全局 WS

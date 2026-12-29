@@ -15,17 +15,21 @@ export const MAX_DOCTOR_TEXT_BYTES = 16 * 1024;
 // 结构化递归键名脱敏正则：覆盖 apiKey/token/secret/password/auth/cookie/credential 等敏感键
 export const SENSITIVE_KEY_RE = /key|token|secret|passw|auth|cookie|credential/i;
 
-// 显式豁免的非敏感统计与已脱敏元数据键（绝不误抹合法 Token 统计或已脱敏摘要）
+// 显式豁免的非敏感统计与已脱敏元数据键（绝不误抹合法 Token 统计或已脱敏摘要；严禁豁免泛化键 tokens）
 export const SENSITIVE_KEY_EXEMPT = Object.freeze(new Set([
   'inputTokens',
   'outputTokens',
   'cacheReadTokens',
   'cacheCreationTokens',
   'totalTokens',
+  'input_tokens',
+  'output_tokens',
+  'cache_read_input_tokens',
+  'cache_creation_input_tokens',
+  'total_tokens',
   'keyPoolCount',
   'maskedKeys',
   'envKeyNames',
-  'tokens',
   'maxTokens',
   'contextTokens',
   'tokenCount',
@@ -80,21 +84,21 @@ const TEXT_KV_KEY_PATTERN = [
 ].join('|');
 
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
-const COOKIE_LINE_RE = /(^|[\r\n])([ \t]*(?:set-)?cookie[ \t]*:[ \t]*)([^\r\n]+)/gim;
-const COOKIE_QUOTED_KV_RE = /(["'](?:set-)?cookie["'][ \t]*:[ \t]*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi;
+const COOKIE_LINE_RE = /\b((?:set-)?cookie[ \t]*:[ \t]*)([^\r\n]+)/gi;
+const COOKIE_QUOTED_KV_RE = /(["'](?:set-)?cookie["'][ \t]*[:=][ \t]*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi;
 const COOKIE_SINGLE_QUOTED_KV_RE = /(["'](?:set-)?cookie["'][ \t]*[:=][ \t]*')([^'\\]*(?:\\.[^'\\]*)*)(')/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g;
 const AUTH_SCHEME_RE = /\b(Bearer|Basic|Token|OAuth)[ \t]+[A-Za-z0-9._~+/=-]{4,}/gi;
 const QUOTED_DOUBLE_KV_RE = new RegExp(
-  `(["'](?:${TEXT_KV_KEY_PATTERN})["'][ \\t]*:[ \\t]*")([^"\\\\]*(?:\\\\.[^"\\\\]*)*)(")`,
+  `((?:["'](?:${TEXT_KV_KEY_PATTERN})["']|\\b(?:${TEXT_KV_KEY_PATTERN}))[ \\t]*[:=][ \\t]*")([^"\\\\]*(?:\\\\.[^"\\\\]*)*)(")`,
   'gi',
 );
 const QUOTED_SINGLE_KV_RE = new RegExp(
-  `(["']?(?:${TEXT_KV_KEY_PATTERN})["']?[ \\t]*[:=][ \\t]*')([^'\\\\]*(?:\\\\.[^'\\\\]*)*)(')`,
+  `((?:["'](?:${TEXT_KV_KEY_PATTERN})["']|\\b(?:${TEXT_KV_KEY_PATTERN}))[ \\t]*[:=][ \\t]*')([^'\\\\]*(?:\\\\.[^'\\\\]*)*)(')`,
   'gi',
 );
 const BARE_KV_RE = new RegExp(
-  `(["']?(?:${TEXT_KV_KEY_PATTERN})["']?[ \\t]*[:=][ \\t]*)(?!")([^\\s"',;}\\]\\r\\n]+)`,
+  `((?:["'](?:${TEXT_KV_KEY_PATTERN})["']|\\b(?:${TEXT_KV_KEY_PATTERN}))[ \\t]*[:=][ \\t]*)(?!["'])([^\\s"',;}\\]\\r\\n]+)`,
   'gi',
 );
 
@@ -113,10 +117,10 @@ export function sanitizeDiagnosticText(input, { home = homedir(), platform = pro
   let s = sanitizeDoctorText(input);
   // 1. 多行 PEM 私钥块
   s = s.replace(PEM_PRIVATE_KEY_RE, '[REDACTED_PRIVATE_KEY]');
-  // 2. Cookie / Set-Cookie（JSON 引号形态与整行 HTTP Header 形态）
+  // 2. Cookie / Set-Cookie（JSON 引号形态与整行/带日志前缀的 HTTP Header 形态）
   s = s.replace(COOKIE_QUOTED_KV_RE, '$1[REDACTED]$3');
   s = s.replace(COOKIE_SINGLE_QUOTED_KV_RE, '$1[REDACTED]$3');
-  s = s.replace(COOKIE_LINE_RE, '$1$2[REDACTED]');
+  s = s.replace(COOKIE_LINE_RE, '$1[REDACTED]');
   // 3. 独立 JWT
   s = s.replace(JWT_RE, '[REDACTED_JWT]');
   // 4. URL 内嵌账密与查询参数凭证
@@ -285,8 +289,16 @@ export function maskProjectsForTunnel(projects, { home = homedir(), platform = p
   });
 }
 
+/**
+ * 脱敏诊断包唯一序列化入口：enforceBundleSizeCap 与路由响应发送统一使用此函数，
+ * 确保 2 空格美化缩进后的实际下发 UTF-8 字节数严格 <= 256 KiB。
+ */
+export function serializeDiagnosticBundle(payload) {
+  return JSON.stringify(payload, null, 2);
+}
+
 function byteLen(obj) {
-  return Buffer.byteLength(JSON.stringify(obj), 'utf8');
+  return Buffer.byteLength(serializeDiagnosticBundle(obj), 'utf8');
 }
 
 function trimDoctorObject(docObj, maxTextBytes = MAX_DOCTOR_TEXT_BYTES) {

@@ -16,6 +16,7 @@ import {
   redactSettingsForTunnel,
   redactMcpPayloadForTunnel,
   maskProjectsForTunnel,
+  serializeDiagnosticBundle,
   enforceBundleSizeCap,
   buildDiagnosticBundlePayload,
 } from '../../server/utils/diagnostic-bundle.js';
@@ -183,9 +184,9 @@ await check('4. enforceBundleSizeCap 对 >512 KiB 极端负载执行 6 级结构
     platform: 'darwin',
   });
 
-  const serialized = JSON.stringify(bundle);
+  const serialized = serializeDiagnosticBundle(bundle);
   const bytes = Buffer.byteLength(serialized, 'utf8');
-  assert.ok(bytes <= MAX_BUNDLE_BYTES, `裁剪后体积 ${bytes} 不得超过 ${MAX_BUNDLE_BYTES}`);
+  assert.ok(bytes <= MAX_BUNDLE_BYTES, `裁剪后（含 2 空格缩进）体积 ${bytes} 不得超过 ${MAX_BUNDLE_BYTES}`);
   const reparsed = JSON.parse(serialized);
   assert.equal(reparsed.schemaVersion, 1);
   assert.equal(reparsed.redacted, true);
@@ -196,7 +197,43 @@ await check('4. enforceBundleSizeCap 对 >512 KiB 极端负载执行 6 级结构
   assert.equal(Array.isArray(reparsed.providerSummary), true, 'providerSummary 必须保持数组类型');
   assert.equal(serialized.includes('/Users/alice'), false, '家目录必须被掩码');
 
-  // 第 6 级硬底线：哪怕传入极小 maxBytes（如 1024 字节）或超巨型 proxyHealth，也能回退最小合法骨架
+  // R2 重要 #1 回归：紧凑 JSON ~220-240 KiB 但 2 空格美化缩进超 256 KiB 的结构化临界样本
+  const borderlineInput = {
+    schemaVersion: 1,
+    exportedAt: '2026-12-29T00:00:00.000Z',
+    redacted: true,
+    truncated: false,
+    truncationSummary: null,
+    versions: { app: '0.3.349', node: 'v25.9.0' },
+    paths: { configDir: '~/.claude' },
+    toolchain: null,
+    providerSummary: [],
+    envKeyNames: Array.from({ length: 12000 }, (_, i) => `V${String(i).padStart(5, '0')}`),
+    proxyHealth: {},
+    recentTraces: Array.from({ length: 25 }, (_, i) => ({
+      id: `t-${i}`,
+      ts: 1700000000000 + i * 1000,
+      protocol: 'anthropic',
+      status: 'ok',
+      inputTokens: 100 + i,
+      outputTokens: 50 + i,
+      steps: Array.from({ length: 100 }, (_, j) => ({ k: j, ok: true })),
+    })),
+    lastDoctor: null,
+  };
+  const compactBorderBytes = Buffer.byteLength(JSON.stringify(borderlineInput), 'utf8');
+  const prettyBorderBytes = Buffer.byteLength(serializeDiagnosticBundle(borderlineInput), 'utf8');
+  assert.ok(compactBorderBytes < MAX_BUNDLE_BYTES, `构造样本紧凑体积应 < 256 KiB，实测 ${compactBorderBytes}`);
+  assert.ok(prettyBorderBytes > MAX_BUNDLE_BYTES, `构造样本缩进后应 > 256 KiB，实测 ${prettyBorderBytes}`);
+  const cappedBorder = enforceBundleSizeCap(borderlineInput, MAX_BUNDLE_BYTES);
+  const cappedBorderStr = serializeDiagnosticBundle(cappedBorder);
+  const cappedBorderBytes = Buffer.byteLength(cappedBorderStr, 'utf8');
+  assert.ok(cappedBorderBytes <= MAX_BUNDLE_BYTES, `缩进序列化后仍须 <= 256 KiB，实测 ${cappedBorderBytes}`);
+  const cappedBorderParsed = JSON.parse(cappedBorderStr);
+  assert.equal(cappedBorderParsed.truncated, true, '缩进超界临界样本裁剪后须标记 truncated: true');
+  assert.ok(cappedBorderParsed.truncationSummary && Object.keys(cappedBorderParsed.truncationSummary).length > 0);
+
+  // 第 6 级硬底线：哪怕传入极小 maxBytes 或超巨型 proxyHealth，也能回退最小合法骨架
   const extreme = enforceBundleSizeCap({
     exportedAt: '2026-12-29T00:00:00.000Z',
     versions: { app: '0.2.508' },
@@ -207,8 +244,8 @@ await check('4. enforceBundleSizeCap 对 >512 KiB 极端负载执行 6 级结构
     recentTraces: hugeTraces,
     lastDoctor: 'D'.repeat(300 * 1024),
   }, MAX_BUNDLE_BYTES);
-  const extremeJson = JSON.stringify(extreme);
-  assert.ok(Buffer.byteLength(extremeJson, 'utf8') <= MAX_BUNDLE_BYTES, '第 6 级骨架体积必 <= 256 KiB');
+  const extremeJson = serializeDiagnosticBundle(extreme);
+  assert.ok(Buffer.byteLength(extremeJson, 'utf8') <= MAX_BUNDLE_BYTES, '第 6 级骨架缩进体积必 <= 256 KiB');
   assert.equal(extreme.schemaVersion, 1);
   assert.equal(extreme.redacted, true);
   assert.equal(extreme.truncated, true);
@@ -385,6 +422,131 @@ await check('9. SettingsPanel 6 大分组 18 项分类与表 2 旧 7 键映射�
   ]) {
     assert.ok(src.includes(`${oldKey}: '${newKey}'`), `缺少表 2 旧键映射: ${oldKey} -> ${newKey}`);
   }
+});
+
+// 10. R2 安全审计回归：无引号键="双引号值"、带日志前缀 Cookie/Set-Cookie、移除宽泛 tokens 豁免
+await check('10. R2 安全回归：无引号=双引号密钥、带日志前缀 Cookie/Set-Cookie 与 tokens 泛化键脱敏', () => {
+  const textRaw = [
+    'api_key="custom_secret_value_12345"',
+    'client_secret="mySuperSecret98765"',
+    'password="Hunter2!Pass"',
+    'refresh_token="rt_custom_99887766"',
+    '2026-12-29 [warn] Set-Cookie: session_id=SECRET_COOKIE_VAL; HttpOnly; Path=/',
+    'HTTP Header Cookie: sid=SECRET_SID_456; role=admin',
+  ].join('\n');
+  const cleanText = sanitizeDiagnosticText(textRaw, { home: '/Users/alice', platform: 'darwin' });
+  for (const leak of [
+    'custom_secret_value_12345',
+    'mySuperSecret98765',
+    'Hunter2!Pass',
+    'rt_custom_99887766',
+    'SECRET_COOKIE_VAL',
+    'SECRET_SID_456',
+    'role=admin',
+  ]) {
+    assert.equal(cleanText.includes(leak), false, `R2 文本脱敏不应残留: ${leak}\n输出:\n${cleanText}`);
+  }
+
+  const structOut = redactStructuredSecrets({
+    tokens: ['raw_oauth_token_plaintext'],
+    input_tokens: 1200,
+    output_tokens: 450,
+    total_tokens: 1650,
+    cache_read_input_tokens: 800,
+    cache_creation_input_tokens: 200,
+    inputTokens: 1200,
+    outputTokens: 450,
+  }, { home: '/Users/alice', platform: 'darwin' });
+  assert.equal(structOut.tokens, '[REDACTED]', '泛化键 tokens 必须被脱敏，不得豁免');
+  assert.equal(JSON.stringify(structOut).includes('raw_oauth_token_plaintext'), false);
+  assert.equal(structOut.input_tokens, 1200);
+  assert.equal(structOut.output_tokens, 450);
+  assert.equal(structOut.total_tokens, 1650);
+  assert.equal(structOut.cache_read_input_tokens, 800);
+  assert.equal(structOut.cache_creation_input_tokens, 200);
+  assert.equal(structOut.inputTokens, 1200);
+  assert.equal(structOut.outputTokens, 450);
+});
+
+// 11. R2 安全回归：GET /api/mcp/:name/ping 公网受限 403 LOCAL_ONLY + 路由双保险 + 诊断序列化与 providers warning 掩码
+await check('11. R2 安全回归：GET /api/mcp/:name/ping 403 LOCAL_ONLY、路由双保险与序列化/掩码接线', () => {
+  assert.equal(isTunnelRestrictedLocalOnlyRead('GET', '/api/mcp/demo-server/ping'), true);
+  assert.equal(isTunnelRestrictedLocalOnlyRead('HEAD', '/api/mcp/demo-server/ping'), true);
+  for (const prof of ['standard', 'readonly-approve']) {
+    const v = evaluateManagedTunnelPolicy(prof, 'GET', '/api/mcp/demo-server/ping');
+    assert.equal(v.allowed, false, `${prof} 档下 GET /api/mcp/:name/ping 必须拒绝`);
+    assert.equal(v.code, 'LOCAL_ONLY', `${prof} 档下 GET /api/mcp/:name/ping 须返回 LOCAL_ONLY`);
+  }
+  const mcpRoute = readFileSync(join(ROOT, 'server/routes/mcp.js'), 'utf8');
+  assert.match(mcpRoute, /router\.get\('\/mcp\/:name\/ping'[\s\S]{0,220}isTunnelRestrictedRead\(req\)[\s\S]{0,160}LOCAL_ONLY/);
+  const diagRoute = readFileSync(join(ROOT, 'server/routes/diagnostics.js'), 'utf8');
+  assert.match(diagRoute, /serializeDiagnosticBundle\(payload\)/);
+  const settingsRoute = readFileSync(join(ROOT, 'server/routes/settings.js'), 'utf8');
+  assert.match(settingsRoute, /router\.get\('\/providers'[\s\S]{0,800}isTunnelRestrictedRead\(req\)[\s\S]{0,400}maskHomeInMessage/);
+});
+
+// 12. R2 安全回归：远端/公网 T2 皮肤脚本 Fail-Closed、启动串行化与设置受限写控件守卫
+await check('12. R2 安全回归：T2 皮肤 Fail-Closed 门控与 App.jsx 启动串行化 + SettingsPanel 受限写封装', async () => {
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevLs = globalThis.localStorage;
+  try {
+    const lsMap = new Map();
+    const fakeLs = {
+      getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+      setItem: (k, v) => lsMap.set(k, String(v)),
+      removeItem: (k) => lsMap.delete(k),
+    };
+    const fakeWin = {
+      location: { protocol: 'https:' },
+      localStorage: fakeLs,
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {},
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    };
+    globalThis.localStorage = fakeLs;
+    globalThis.window = fakeWin;
+    globalThis.document = {
+      head: { children: [], appendChild() {}, querySelector: () => null },
+      documentElement: {
+        getAttributeNames: () => [],
+        getAttribute: () => null,
+        setAttribute() {},
+        removeAttribute() {},
+        style: { setProperty() {}, removeProperty() {} },
+      },
+      querySelectorAll: () => [],
+    };
+    const { isRemoteSkinSession, loadT2 } = await import('../../client/src/utils/skins.js');
+    // 1) /api/auth-status 未落定时（window.__cguiRemoteAuth 未定义）必须 Fail-Closed 阻断 T2
+    assert.equal(isRemoteSkinSession(), true, 'auth-status 未落定前浏览器运行期须 Fail-Closed');
+    const rPending = await loadT2('test-skin', { tier: 2 }, { 'skin.css': '', 'client.js': '' });
+    assert.deepEqual(rPending, { loaded: false, reason: 'remote_disabled' });
+    // 2) isLocal: false 时必须阻断 T2
+    fakeWin.__cguiRemoteAuth = { isLocal: false, resolved: true };
+    assert.equal(isRemoteSkinSession(), true);
+    const rRemote = await loadT2('test-skin', { tier: 2 }, { 'skin.css': '', 'client.js': '' });
+    assert.deepEqual(rRemote, { loaded: false, reason: 'remote_disabled' });
+    // 3) 明确落定 isLocal: true 后才放行本机态判定
+    fakeWin.__cguiRemoteAuth = { isLocal: true, resolved: true };
+    assert.equal(isRemoteSkinSession(), false);
+  } finally {
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevLs === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevLs;
+  }
+
+  const appSrc = readFileSync(join(ROOT, 'client/src/App.jsx'), 'utf8');
+  assert.match(appSrc, /fetch\('\/api\/auth-status'[\s\S]{0,900}disposeT2\(\)[\s\S]{0,300}reconcileSkinOnBoot\(\);/);
+  const settingsSrc = readFileSync(join(ROOT, 'client/src/components/SettingsPanel.jsx'), 'utf8');
+  assert.match(settingsSrc, /function RestrictedWriteFieldset\(/);
+  assert.match(settingsSrc, /export function ChatBackgroundCard\(\{ isLocal \} = \{\}\)/);
+  const sceneSrc = readFileSync(join(ROOT, 'client/src/components/HomeSeasonalScene.jsx'), 'utf8');
+  assert.match(sceneSrc, /VALID_SEASONS[\s\S]{0,200}VALID_TODS[\s\S]{0,200}VALID_WEATHERS/);
 });
 
 console.log(`\ncheck-r349-diagnostics-bundle: ${pass} passed, ${fail} failed`);

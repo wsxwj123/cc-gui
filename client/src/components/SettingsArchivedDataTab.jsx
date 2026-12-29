@@ -194,16 +194,36 @@ export function SettingsArchivedDataTab({
       </div>
 
       {storageSlot && (
-        <div id="set-storage" className="settings-group-card">
-          <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">存储清理</div>
-          {storageSlot}
+        <div id="set-storage" className="settings-group-card space-y-2">
+          <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">存储清理</div>
+          {isRestricted ? (
+            <>
+              <div className="rounded-lg border cg-tone-warn px-2.5 py-1.5 text-[0.75rem] font-body flex items-center gap-1.5">
+                <Shield size={12} className="shrink-0" />
+                <span>公网受限模式仅支持查看存储占用，清理操作已禁用。</span>
+              </div>
+              <fieldset disabled className="min-w-0 border-0 p-0 m-0 opacity-75">
+                {storageSlot}
+              </fieldset>
+            </>
+          ) : storageSlot}
         </div>
       )}
 
       {checkpointsSlot && (
-        <div id="set-checkpoints" className="settings-group-card">
-          <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">回滚点占用</div>
-          {checkpointsSlot}
+        <div id="set-checkpoints" className="settings-group-card space-y-2">
+          <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">回滚点占用</div>
+          {isRestricted ? (
+            <>
+              <div className="rounded-lg border cg-tone-warn px-2.5 py-1.5 text-[0.75rem] font-body flex items-center gap-1.5">
+                <Shield size={12} className="shrink-0" />
+                <span>公网受限模式仅支持查看回滚点统计，清理操作已禁用。</span>
+              </div>
+              <fieldset disabled className="min-w-0 border-0 p-0 m-0 opacity-75">
+                {checkpointsSlot}
+              </fieldset>
+            </>
+          ) : checkpointsSlot}
         </div>
       )}
 

@@ -626,6 +626,10 @@ function buildSceneInnerMarkup(sceneKey, isDark, weather, uid) {
   };
 }
 
+const VALID_SEASONS = new Set(['spring', 'summer', 'autumn', 'winter']);
+const VALID_TODS = new Set(['morning', 'noon', 'evening']);
+const VALID_WEATHERS = new Set(['clear', 'cloudy', 'rain', 'snow', 'fog', 'wind']);
+
 export const HomeSeasonalScene = React.memo(function HomeSeasonalScene({
   season = 'autumn',
   tod = 'morning',
@@ -635,16 +639,19 @@ export const HomeSeasonalScene = React.memo(function HomeSeasonalScene({
   customIcon = null,
   compact = false,
 }) {
+  const safeSeason = VALID_SEASONS.has(season) ? season : 'autumn';
+  const safeTod = VALID_TODS.has(tod) ? tod : 'morning';
+  const safeWeather = VALID_WEATHERS.has(weather) ? weather : 'clear';
   const reactId = useId();
   const safePrefix = useMemo(() => `sc${String(reactId || '').replace(/[^a-zA-Z0-9_-]/g, '')}`, [reactId]);
-  const sceneKey = `${season}-${tod}`;
+  const sceneKey = `${safeSeason}-${safeTod}`;
   const variant = hideHomeUsage ? 'none' : (customIcon ? 'skin' : 'default');
 
   const scene = useMemo(() => {
     if (variant !== 'default') return null;
-    const uid = `${safePrefix}-${sceneKey}-${isDark ? 'd' : 'l'}-${weather}`;
-    return buildSceneInnerMarkup(sceneKey, isDark, weather, uid);
-  }, [variant, safePrefix, sceneKey, isDark, weather]);
+    const uid = `${safePrefix}-${sceneKey}-${isDark ? 'd' : 'l'}-${safeWeather}`;
+    return buildSceneInnerMarkup(sceneKey, isDark, safeWeather, uid);
+  }, [variant, safePrefix, sceneKey, isDark, safeWeather]);
 
   // 简洁首页（none）优先级高于第三方皮肤：零高 hidden 保留锚点，不引入任何 flex gap 或高度占位
   if (variant === 'none') {
@@ -652,9 +659,9 @@ export const HomeSeasonalScene = React.memo(function HomeSeasonalScene({
       <div
         data-testid="home-emblem"
         data-emblem-variant="none"
-        data-season={season}
-        data-tod={tod}
-        data-weather={weather}
+        data-season={safeSeason}
+        data-tod={safeTod}
+        data-weather={safeWeather}
         hidden
         aria-hidden="true"
       />
@@ -666,9 +673,9 @@ export const HomeSeasonalScene = React.memo(function HomeSeasonalScene({
       <div
         data-testid="home-emblem"
         data-emblem-variant="skin"
-        data-season={season}
-        data-tod={tod}
-        data-weather={weather}
+        data-season={safeSeason}
+        data-tod={safeTod}
+        data-weather={safeWeather}
         className="mb-3 flex items-center justify-center select-none"
       >
         <img src={customIcon} alt="" className="w-12 h-12 rounded-lg object-cover" />
@@ -680,9 +687,9 @@ export const HomeSeasonalScene = React.memo(function HomeSeasonalScene({
     <div
       data-testid="home-emblem"
       data-emblem-variant="default"
-      data-season={season}
-      data-tod={tod}
-      data-weather={weather}
+      data-season={safeSeason}
+      data-tod={safeTod}
+      data-weather={safeWeather}
       className={`cgui-home-emblem w-full ${compact ? 'max-w-[340px] mb-2' : 'max-w-[440px] mb-2.5'} aspect-[460/156] flex items-center justify-center relative select-none shrink-0`}
     >
       <svg

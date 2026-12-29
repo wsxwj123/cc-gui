@@ -20,6 +20,7 @@ import {
 } from '../utils/request-trace.js';
 import {
   buildDiagnosticBundlePayload,
+  serializeDiagnosticBundle,
   maskShortSecret,
   MAX_BUNDLE_TRACES,
 } from '../utils/diagnostic-bundle.js';
@@ -329,7 +330,7 @@ router.get('/diagnostics/bundle', async (_req, res) => {
     const filename = `diagnostics-sanitized-${formatLocalExportTimestamp(new Date())}.json`;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    return res.status(200).send(JSON.stringify(payload, null, 2));
+    return res.status(200).send(serializeDiagnosticBundle(payload));
   } catch (err) {
     console.warn('[diagnostics] bundle error:', err?.code || err?.name || 'Error');
     return res.status(500).json({ code: 'DIAGNOSTICS_BUNDLE_ERROR', error: '生成脱敏诊断包失败' });

@@ -1356,6 +1356,9 @@ export async function probeHttpJsonRpcError(url, {
  * a HEAD request to the URL.
  */
 router.get('/mcp/:name/ping', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ error: '仅本机允许执行 MCP 连通探测', code: 'LOCAL_ONLY' });
+  }
   try {
     const { name } = req.params;
     assertSafeName(name);

@@ -127,9 +127,11 @@ export function isAbsoluteLocalOnlyEndpoint(method, normPath) {
   return false;
 }
 
+const MCP_PING_RE = /^\/api\/mcp\/[^/]+\/ping$/;
+
 /**
  * r349 M2: 判定 (method, normPath) 是否为公网受限态下强制锁定 403 LOCAL_ONLY 的只读敏感端点
- * （生图网关配置与请求追踪读接口）。
+ * （生图网关配置、请求追踪读接口与会直出未脱敏 CLI 详情并触发宿主机探测的 MCP ping）。
  */
 export function isTunnelRestrictedLocalOnlyRead(method, normPath) {
   const m = String(method || 'GET').toUpperCase();
@@ -140,6 +142,7 @@ export function isTunnelRestrictedLocalOnlyRead(method, normPath) {
     || matchPrefix(normPath, '/api/diagnostics/request-traces')
     || matchPrefix(normPath, '/api/diagnostics/traces')
     || matchPrefix(normPath, '/api/request-traces')
+    || MCP_PING_RE.test(normPath)
   );
 }
 

@@ -309,7 +309,24 @@ function ComputerControlTab({ isLocal, isRestricted }) {
   );
 }
 
-function PluginsAndSkillsTab({ initialSub = 'skills' }) {
+function RestrictedWriteFieldset({ restricted, notice = '', children, className = '' }) {
+  if (!restricted) return children;
+  return (
+    <div className={`space-y-2.5 ${className}`} data-cgui-restricted-writes="1">
+      {notice && (
+        <div className="rounded-lg border cg-tone-warn px-3 py-2 text-[0.75rem] font-body flex items-center gap-2">
+          <Shield size={13} className="shrink-0" />
+          <span>{notice}</span>
+        </div>
+      )}
+      <fieldset disabled className="min-w-0 border-0 p-0 m-0 space-y-3 opacity-75">
+        {children}
+      </fieldset>
+    </div>
+  );
+}
+
+function PluginsAndSkillsTab({ initialSub = 'skills', isRestricted = false }) {
   const [sub, setSub] = useState(initialSub === 'market' ? 'market' : 'skills');
   useEffect(() => {
     if (initialSub === 'market' || initialSub === 'skills') setSub(initialSub);
@@ -333,8 +350,16 @@ function PluginsAndSkillsTab({ initialSub = 'skills' }) {
           </button>
         ))}
       </div>
+      {isRestricted && (
+        <div className="shrink-0 rounded-lg border cg-tone-warn px-3 py-2 text-[0.75rem] font-body flex items-center gap-2">
+          <Shield size={13} className="shrink-0" />
+          <span>公网受限模式下仅支持只读查看技能与插件目录，安装、卸载、导入与修改已禁用。</span>
+        </div>
+      )}
       <div className="flex-1 min-h-0 overflow-y-auto border border-canvas-deep rounded-xl bg-canvas">
-        {sub === 'skills' ? <SkillsPanel /> : <MarketPanel />}
+        <RestrictedWriteFieldset restricted={isRestricted}>
+          {sub === 'skills' ? <SkillsPanel /> : <MarketPanel />}
+        </RestrictedWriteFieldset>
       </div>
     </div>
   );
@@ -639,7 +664,14 @@ export function SettingsPanel({
     }
     switch (tab) {
       case 'general':
-        return <GeneralTab settings={settings} />;
+        return (
+          <RestrictedWriteFieldset
+            restricted={isRestrictedTunnel}
+            notice="公网受限模式下仅支持只读浏览常规配置，服务端写入与偏好修改已禁用。"
+          >
+            <GeneralTab settings={settings} />
+          </RestrictedWriteFieldset>
+        );
       case 'appearance':
         return (
           <div id="set-appearance" className="max-w-[680px] space-y-3">
@@ -648,11 +680,17 @@ export function SettingsPanel({
         );
       case 'notifications':
         return (
-          <div className="space-y-3 max-w-[760px]">
-            <div id="set-desktop-notify"><DesktopNotifyToggle /></div>
-            <div id="set-screenshot-hotkey"><ScreenshotHotkeyPicker /></div>
-            <div id="set-media-lyrics"><MediaLyricsSection /></div>
-          </div>
+          <RestrictedWriteFieldset
+            restricted={isRestrictedTunnel}
+            notice="公网受限模式下仅支持只读查看通知与本机媒体设置，修改已禁用。"
+            className="max-w-[760px]"
+          >
+            <div className="space-y-3">
+              <div id="set-desktop-notify"><DesktopNotifyToggle /></div>
+              <div id="set-screenshot-hotkey"><ScreenshotHotkeyPicker /></div>
+              <div id="set-media-lyrics"><MediaLyricsSection /></div>
+            </div>
+          </RestrictedWriteFieldset>
         );
       case 'shortcuts':
         return <div className="max-w-[780px]"><ShortcutsTab /></div>;
@@ -666,9 +704,11 @@ export function SettingsPanel({
               </div>
             )}
             <div className="min-h-[400px]">
-              {renderProvider ? renderProvider({ initialEditId: providerEditId }) : null}
+              {renderProvider ? renderProvider({ initialEditId: providerEditId, isRestricted: isRestrictedTunnel }) : null}
             </div>
-            <div id="set-disable-response-compression"><DisableResponseCompressionToggle /></div>
+            <RestrictedWriteFieldset restricted={isRestrictedTunnel}>
+              <div id="set-disable-response-compression"><DisableResponseCompressionToggle /></div>
+            </RestrictedWriteFieldset>
             <div className="settings-group-card text-[0.75rem] text-ink-muted font-body flex items-center justify-between gap-2">
               <span>本地双路兼容代理（OpenAI :8788 / Anthropic :8789）上游响应头超时</span>
               <span className="font-mono text-ink shrink-0">300s 默认（CGUI_UPSTREAM_HEADERS_TIMEOUT_MS）</span>
@@ -681,64 +721,108 @@ export function SettingsPanel({
             <div className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas">
               <UsagePanel />
             </div>
-            <div id="set-max-budget" className="max-w-[680px]"><MaxBudgetInput /></div>
+            <RestrictedWriteFieldset
+              restricted={isRestrictedTunnel}
+              notice="公网受限模式下禁止修改单次预算上限。"
+              className="max-w-[680px]"
+            >
+              <div id="set-max-budget"><MaxBudgetInput /></div>
+            </RestrictedWriteFieldset>
           </div>
         );
       case 'memory':
         return (
-          <div className="space-y-4 max-w-[880px]">
-            <SessionTab settings={settings} onSave={save} onEnvPatch={envPatch} saving={saving} />
-            <div id="set-memory" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[340px]">
-              <MemoryPanel />
+          <RestrictedWriteFieldset
+            restricted={isRestrictedTunnel}
+            notice="公网受限模式下禁止修改会话同步策略与记忆文件。"
+            className="max-w-[880px]"
+          >
+            <div className="space-y-4">
+              <SessionTab settings={settings} onSave={save} onEnvPatch={envPatch} saving={saving} />
+              <div id="set-memory" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[340px]">
+                <MemoryPanel />
+              </div>
             </div>
-          </div>
+          </RestrictedWriteFieldset>
         );
       case 'agents':
         return (
-          <div id="set-agents" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[420px]">
-            <AgentsPanel />
-          </div>
+          <RestrictedWriteFieldset
+            restricted={isRestrictedTunnel}
+            notice="公网受限模式下仅支持只读查看自定义 Agent，新建、编辑与删除已禁用。"
+          >
+            <div id="set-agents" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[420px]">
+              <AgentsPanel />
+            </div>
+          </RestrictedWriteFieldset>
         );
       case 'mcp':
         return (
-          <div id="set-mcp" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[420px]">
-            <MCPPanel />
-          </div>
+          <RestrictedWriteFieldset
+            restricted={isRestrictedTunnel}
+            notice="公网受限模式下仅展示脱敏 MCP 摘要（env 与 headers 值已掩码），增删改与连通探测已禁用。"
+          >
+            <div id="set-mcp" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[420px]">
+              <MCPPanel />
+            </div>
+          </RestrictedWriteFieldset>
         );
       case 'plugins':
-        return <PluginsAndSkillsTab initialSub={pluginsSubTab} />;
+        return <PluginsAndSkillsTab initialSub={pluginsSubTab} isRestricted={isRestrictedTunnel} />;
       case 'computer':
         return <ComputerControlTab isLocal={isLocal} isRestricted={isRestrictedTunnel} />;
       case 'automations':
         return (
-          <div className="space-y-4">
-            <div id="set-automations" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[300px]">
-              <AutomationsPanel onOpenSession={onOpenAutomationSession} />
+          <RestrictedWriteFieldset
+            restricted={isRestrictedTunnel}
+            notice="公网受限模式下禁止修改自动化任务、公网隧道与远程主机配置。"
+          >
+            <div className="space-y-4">
+              <div id="set-automations" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[300px]">
+                <AutomationsPanel onOpenSession={onOpenAutomationSession} />
+              </div>
+              <NetworkSettingsContainer />
             </div>
-            <NetworkSettingsContainer />
-          </div>
+          </RestrictedWriteFieldset>
         );
       case 'permissions':
         return (
-          <div className="space-y-4 max-w-[820px]">
-            <div id="set-permissions"><PermissionsTab settings={settings} onPermissionsUpdated={handlePermissionsUpdated} saving={saving} saved={saved} /></div>
-            <div id="set-third-party-auto"><ThirdPartyAutoSection /></div>
-          </div>
+          <RestrictedWriteFieldset
+            restricted={isRestrictedTunnel}
+            notice="公网受限模式下禁止修改默认权限模式、权限规则与审批策略。"
+            className="max-w-[820px]"
+          >
+            <div className="space-y-4">
+              <div id="set-permissions"><PermissionsTab settings={settings} onPermissionsUpdated={handlePermissionsUpdated} saving={saving} saved={saved} /></div>
+              <div id="set-third-party-auto"><ThirdPartyAutoSection /></div>
+            </div>
+          </RestrictedWriteFieldset>
         );
       case 'hooks_git':
         return (
-          <div className="space-y-4 max-w-[820px]">
-            <div id="set-hooks"><HooksTab settings={settings} onSave={save} saving={saving} saved={saved} /></div>
-            <div id="set-worktree-visibility"><WorktreeVisibilityToggle /></div>
-          </div>
+          <RestrictedWriteFieldset
+            restricted={isRestrictedTunnel}
+            notice="公网受限模式下禁止修改 Hooks 脚本与 Git 偏好配置。"
+            className="max-w-[820px]"
+          >
+            <div className="space-y-4">
+              <div id="set-hooks"><HooksTab settings={settings} onSave={save} saving={saving} saved={saved} /></div>
+              <div id="set-worktree-visibility"><WorktreeVisibilityToggle /></div>
+            </div>
+          </RestrictedWriteFieldset>
         );
       case 'runtime':
         return (
           <div className="space-y-4 max-w-[860px]">
-            <div id="set-env-check"><EnvCheckPanel asModal={false} /></div>
-            <div id="set-diagnostics" className="settings-group-card">
-              <DiagnosticsSection />
-            </div>
+            <RestrictedWriteFieldset
+              restricted={isRestrictedTunnel}
+              notice="公网受限模式下禁止执行本机环境安装、医生体检与终止进程操作。"
+            >
+              <div id="set-env-check"><EnvCheckPanel asModal={false} /></div>
+              <div id="set-diagnostics" className="settings-group-card">
+                <DiagnosticsSection />
+              </div>
+            </RestrictedWriteFieldset>
             <div id="set-request-traces" className="settings-group-card">
               {(!isLocal || isRestrictedTunnel) ? (
                 <div className="flex items-center gap-2 text-[0.75rem] cg-tone-warn border rounded-lg px-3 py-2 font-body">
@@ -751,7 +835,9 @@ export function SettingsPanel({
             </div>
             <div id="set-processes" className="settings-group-card">
               <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">进程管理 / 按记录 PID 单停</div>
-              <ProcessPanel embedded />
+              <RestrictedWriteFieldset restricted={isRestrictedTunnel}>
+                <ProcessPanel embedded />
+              </RestrictedWriteFieldset>
             </div>
             <EnvVarsSection
               settings={settings}
@@ -2659,14 +2745,17 @@ function SmallFastModelInput({ env, onEnvPatch, saving }) {
 // 对话区背景设置(③):纯色 / 本地图片 / 本地视频,附遮罩不透明度滑杆。
 // 状态存 store.chatBackground(localStorage 全局持久化);文件经 POST /api/backgrounds
 // 上传到 ~/.claude-gui/backgrounds/,客户端只持有服务端生成的文件名。
-export function ChatBackgroundCard() {
+export function ChatBackgroundCard({ isLocal } = {}) {
   const bg = useStore((s) => s.chatBackground);
   const setBg = useStore((s) => s.setChatBackground);
   const surfaceAlpha = useStore((s) => s.surfaceAlpha);
   const setSurfaceAlpha = useStore((s) => s.setSurfaceAlpha);
   const [uploading, setUploading] = useState(false);
   const [err, setErr] = useState('');
-  const isRemote = typeof window !== 'undefined' && window.__cguiRemoteAuth?.isLocal === false;
+  const effectiveIsLocal = typeof isLocal === 'boolean'
+    ? isLocal
+    : (typeof window !== 'undefined' ? window.__cguiRemoteAuth?.isLocal !== false : true);
+  const isRemote = !effectiveIsLocal;
 
   const mask = Math.min(100, Math.max(0, Number(bg?.maskOpacity ?? 40)));
 

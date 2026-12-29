@@ -12,6 +12,7 @@ import { computeProviderFingerprint, normalizeProviderBase } from '../utils/prov
 import { checkWorkspacePath, checkFileInsideDir, isPathInside, resolveProjectDirName, statWithin, isWindowsNetworkPath, stripWin32LongPrefix, realpathNative, realpathWithinLimit } from '../utils/safe-path.js';
 import { isLocalReq } from '../services/auth.js';
 import { isRemoteSensitiveHomePath, isTunnelRestrictedRead } from '../services/local-only-gate.js';
+import { maskHomePath, maskHomeInMessage } from '../services/diagnostics.js';
 import { redactSettingsForTunnel } from '../utils/diagnostic-bundle.js';
 import { classifyGitInitError } from './git.js';
 import { parseAvatar, sanitizeAvatar, AVATAR_FILE_RE } from '../utils/avatar.js';
@@ -2276,10 +2277,22 @@ function parseOpenAIProvider(settingsConfig) {
 // `claude` providers are Anthropic-native; `openai` providers (codex/opencode
 // app_type) are OpenAI-compatible and routed through the embedded translation
 // proxy on switch. NEVER returns settings_config / API keys.
-router.get('/providers', async (_req, res) => {
+router.get('/providers', async (req, res) => {
   // r125(P3-3):逐段兜底,局部失败降级而不是整体 500 —— cc-switch 库读不到 / 某份 json 半写或损坏时,
   // 仍返回内置官方 + 读得到的部分,并在 warning 里说明哪部分没读到(前端只记日志,不当成加载失败)。
   // 只有内置官方行都拼不出来(下面 try 里真正抛出)才 500;500 体里也带上已收集的 warning。
+  const restricted = isTunnelRestrictedRead(req);
+  const home = homedir();
+  const maskWarningText = (s) => (restricted && typeof s === 'string' ? maskHomeInMessage(s, home) : s);
+  const maskWarningItem = (it) => {
+    if (!restricted || !it || typeof it !== 'object') return it;
+    return {
+      ...it,
+      ...(typeof it.file === 'string' ? { file: maskHomePath(it.file, home) } : {}),
+      ...(typeof it.message === 'string' ? { message: maskHomeInMessage(it.message, home) } : {}),
+      ...(typeof it.backup === 'string' ? { backup: maskHomePath(it.backup, home) } : {}),
+    };
+  };
   const warnings = [];
   // r126:结构化警告 warnings[](INTERFACE-r126 §B1):{ kind, file, message, backup },kind ∈
   // config-corrupt(某份 GUI 配置 json 损坏,首读已备份)| ccswitch-error(cc-switch 库读取出错 / 损坏)|
@@ -2382,6 +2395,8 @@ router.get('/providers', async (_req, res) => {
       };
     });
     const overrides = await guard('override 存储读取失败', () => readProviderOverrides(), {});
+    const safeWarningItems = warningItems.map(maskWarningItem);
+    const safeWarnings = warnings.map(maskWarningText);
     const payload = {
       // rows 含合成的内置官方行 → available 恒 true(官方订阅任何时候都可切回),口径与列表一致。
       available: rows.length > 0 || openai.length > 0 || customProviders.length > 0,
@@ -2391,13 +2406,15 @@ router.get('/providers', async (_req, res) => {
       // 回显所有 override(前端编辑器初始化用);无文件 = {}。
       overrides,
       // r126:结构化警告,恒为数组(全部正常时为 [])。
-      warnings: warningItems,
+      warnings: safeWarningItems,
     };
     // 有任一来源没读到才带 warning(字符串,多条用「；」连接);全部正常不带该字段,响应形状与此前一致。
-    if (warnings.length) payload.warning = warnings.join('；');
+    if (safeWarnings.length) payload.warning = safeWarnings.join('；');
     res.json(payload);
   } catch (err) {
-    res.status(500).json({ error: err.message, warnings: warningItems, ...(warnings.length ? { warning: warnings.join('；') } : {}) });
+    const safeWarningItems = warningItems.map(maskWarningItem);
+    const safeWarnings = warnings.map(maskWarningText);
+    res.status(500).json({ error: maskWarningText(err.message), warnings: safeWarningItems, ...(safeWarnings.length ? { warning: safeWarnings.join('；') } : {}) });
   }
 });
 
