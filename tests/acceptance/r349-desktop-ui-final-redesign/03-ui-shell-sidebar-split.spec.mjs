@@ -227,8 +227,9 @@ test('T03 [B03] 左栏 12 项快捷工具（默认常驻 3 项 + 「更多」9 �
   await moreToggle.click();
 
   for (const label of ['终端', '审查', '产物', '生图', '扩展', '用量', 'Agent', '记忆', '进程']) {
-    const item = quickZone.locator('button').filter({ hasText: new RegExp(`^\\s*${label}\\b`) }).first()
-      .or(page.locator('[data-testid^="more-panel-"]').filter({ hasText: new RegExp(`^\\s*${label}\\b`) }).first());
+    const labelRe = new RegExp(`^\\s*${label}(?=$|[^A-Za-z\\u4e00-\\u9fff])`);
+    const item = quickZone.locator('button').filter({ hasText: labelRe }).first()
+      .or(page.locator('[data-testid^="more-panel-"]').filter({ hasText: labelRe }).first());
     await expect(item, `展开「更多」区须含「${label}」`).toBeVisible({ timeout: 6_000 });
   }
 
@@ -242,7 +243,7 @@ test('T03 [B03] 左栏 12 项快捷工具（默认常驻 3 项 + 「更多」9 �
 
   for (const label of ['终端', '审查', '产物', '生图', '扩展', '用量', 'Agent', '记忆', '进程']) {
     const row = quickZone.locator('[data-testid^="customize-panel-"], [data-testid^="more-panel-"], [data-testid^="quick-panel-"], li, div')
-      .filter({ hasText: new RegExp(`^\\s*${label}\\b`) }).first();
+      .filter({ hasText: new RegExp(`^\\s*${label}(?=$|[^A-Za-z\\u4e00-\\u9fff])`) }).first();
     await expect(row, `自定义模式下须可见「${label}」行`).toBeVisible({ timeout: 6_000 });
     const pinBtn = row.locator('input[type="checkbox"], button[role="switch"], button[aria-pressed]').first();
     if (await pinBtn.count() > 0) await pinBtn.click();
