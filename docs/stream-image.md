@@ -13,7 +13,7 @@
 
 绝对路径统一改写成 `/api/files/read?path=...&raw=1`（此前聊天气泡的 `<img src="/Users/...">` 相对页面 origin 解析 → 404 死图）。同源 `/api/` 路径仅按只读白名单直通（`/api/files/read` 且 `raw=1`、`/api/files/inline-media`、`/api/image/preview`、`/api/backgrounds/`、`/api/provider-avatars/`、`/api/skins/*/asset/*`），并拦截单/双重编码 `..`、`\` 与控制字符；`<img>` 保留 `loading="lazy"`，并配合非贴底阅读时的滚动锚点保护防止视口上方图片异步加载导致内容跳动。
 
-> **2026-12-29 `r343` 扩展说明**：除上述 Markdown 图片直出外，消息流同时支持从正文、工具内容块与折叠工具结果中自动提取 19 类本地图片/视频/音频组成内联画廊与全屏灯箱（走三类白名单惰性短路流式端点 `GET /api/files/inline-media`，支持 `Range 206`、SVG 双重隔离与远程外链确认防外带；源码见 `client/src/utils/chatInlineMedia.js`、`client/src/components/ChatInlineMedia.jsx` 与 `server/utils/inline-media-policy.js`）。
+> **2026-12-29 `r343` / `2026-12-30` `r352`–`r353` 扩展说明**：除上述 Markdown 图片直出外，消息流同时支持从正文、`SendUserFile`、工具内容块与折叠工具结果（`Read` 仅纳入 15 分钟新鲜窗避免回贴老图）中自动提取 19 类本地图片/视频/音频组成内联画廊与全屏灯箱（走三类白名单惰性短路流式端点 `GET /api/files/inline-media`，支持 `Range 206`、SVG 双重隔离、工作区外只读/公网脱敏兜底卡与跨源 `new URL(...).origin` `no-referrer` 保护；源码见 `client/src/utils/chatInlineMedia.js`、`client/src/components/ChatInlineMedia.jsx` 与 `server/utils/inline-media-policy.js`）。生图模块现已支持 6 类协议（含 Google Imagen `:predict`、硅基流动官方域 `image_size`、CogView、Grok）与 9 项一键官方预设（`server/utils/image-presets.js`），全 6 协议 base64 与 URL 下载均执行魔数强校验与 64 MiB 流式限量读取，并启用无例外 5 步 `checkSavePath` 安全守卫。
 
 **大小上限**：data URL / 裸 base64 超过 30 万字符（≈225KB 二进制）只显示占位框，不进 DOM（防几 MB 字符串拖垮渲染）。
 

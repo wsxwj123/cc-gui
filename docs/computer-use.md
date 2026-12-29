@@ -40,7 +40,7 @@ CC-GUI 的电脑操控由内置的 [cua-driver](https://github.com/trycua/cua) �
 
 ## 启动、启用与卸载
 
-- **安装**：居中悬浮设置中心（左下角「设置」或 `⌘,`）→ 「集成 → 电脑操控与浏览器」（或原 MCP 面板入口）→ 「桌面操控(computer use)」内置卡片 → 「安装」（`POST /api/computer-use/enable {enabled:true}`）。启用只对**之后启动**的命令行进程生效：已打开的会话不注入电脑操控、也不被重启；新会话立即加载，旧会话需重开或该会话重新启动命令行后加载。单实例锁被另一个存活后端占有时（`CU_RUNTIME_LOCKED`），安装返回 409，卡片显示占用进程号。
+- **安装**：居中悬浮设置中心（左下角「设置」或 `⌘,`）→ 「集成 → 电脑操控」独立选项卡（`r352` 起已从 MCP 面板彻底分离）→ 「桌面操控(computer use)」内置卡片 → 「安装」（`POST /api/computer-use/enable {enabled:true}`）。启用只对**之后启动**的命令行进程生效：已打开的会话不注入电脑操控、也不被重启；新会话立即加载，旧会话需重开或该会话重新启动命令行后加载。单实例锁被另一个存活后端占有时（`CU_RUNTIME_LOCKED`），安装返回 409，卡片显示占用进程号。
 - **卸载**：卡片 → 「卸载」（确认后 `POST /api/computer-use/enable {enabled:false}`）。顺序为：写 `state.json` 为 `enabled:false` → 清空「只这个会话」授权、全部未决申请按 `cancelled` 收尾 → 此后申请一律 409 `CU_ACCESS_DISABLED` → 结束全部守护进程并删除套接字、pid、manifest、policy 文件（**保留 `grants.json`** 供重装恢复）→ 不再向任何会话注入两个 MCP。已注入的 `ccgui-computer-use` 代理进程保持存活，但随后任何 `tools/call` 在 1 毫秒内返回 JSON-RPC 错误 `-32603`、不执行（E9 实测）。
 - 单实例：同一用户只有一个后端持有 `~/.claude-gui/cu-runtime/lock`；后启动的后端不创建运行时，状态 `reason:"CU_RUNTIME_LOCKED"`，`runtimeLock` 给出锁主 `{pid, port, startedAt}`。已死锁主的陈旧锁可被下一后端接管。
 - 运行时的重启在授权变化（面板、确认卡、前台到期、重新检测有变化）时发生：同一会话串行、100 毫秒窗口内多次触发合并为一次、全局重启逐个会话执行不并发；重启后对该会话所有在用命令行进程重连 `ccgui-computer-use`。命令行侧不自动重连，重启期间进行中的调用不会被重放。
