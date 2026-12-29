@@ -18,6 +18,7 @@ import { completionTracker } from '../utils/sessionDots.js';
 // 找不到(所在工作区在侧栏里收起、这次打开页面后没展开过,列表没加载)时先拉一次该工作区的列表,
 // 限时等它回来再找;仍找不到才退回偏好。等待期间不推浮条;等完重新判断是不是正在看的会话(正在看就不推)。
 const TOAST_LIST_WAIT_MS = 3000;
+const sbRefreshTimers = new Map();
 function waitAtMost(promise, ms) {
   let timer = null;
   return Promise.race([
@@ -384,6 +385,7 @@ export function useWebSocket() {
           void useAutomationStore.getState().reconcileOnReconnect();
           void useStore.getState().hydratePinned?.({ includeMeta: true });
           void useStore.getState().hydrateSidebarView?.();
+          void useStore.getState().hydrateSideBranches?.();
         }
         hadConnected = true;
       };
@@ -404,6 +406,35 @@ export function useWebSocket() {
             case 'xs:inbound':
               handleXsWsEvent(data);
               break;
+            case 'side-branches:delta': {
+              const st = useStore.getState();
+              st.applySideBranchDelta?.(data);
+              // 已展开项目出现本地尚未知晓的新支线或发生解绑升格时，300ms 防抖静默刷新该项目会话列表
+              const ph = data.branch?.projectHash || null;
+              if (ph && Array.isArray(st.expandedProjects) && st.expandedProjects.includes(ph)) {
+                const known = data.branch?.sessionId
+                  ? (st.sessionsByProject?.[ph] || []).some((s) => s?.sessionId?.toLowerCase() === String(data.branch.sessionId).toLowerCase())
+                  : false;
+                if (!known || data.op === 'detach' || data.op === 'remove') {
+                  const prevT = sbRefreshTimers.get(ph);
+                  if (prevT) clearTimeout(prevT);
+                  sbRefreshTimers.set(ph, setTimeout(() => {
+                    sbRefreshTimers.delete(ph);
+                    void useStore.getState().fetchSessionsForPanel?.(ph);
+                  }, 300));
+                }
+              } else if (data.op === 'detach' && Array.isArray(st.expandedProjects)) {
+                for (const h of st.expandedProjects) {
+                  const prevT = sbRefreshTimers.get(h);
+                  if (prevT) clearTimeout(prevT);
+                  sbRefreshTimers.set(h, setTimeout(() => {
+                    sbRefreshTimers.delete(h);
+                    void useStore.getState().fetchSessionsForPanel?.(h);
+                  }, 300));
+                }
+              }
+              break;
+            }
             case 'automation:task-changed':
             case 'automation:run-updated':
             case 'automation:summary':
@@ -720,6 +751,8 @@ export function useWebSocket() {
         clearTimeout(reconnectRef.current);
         reconnectRef.current = null;
       }
+      for (const t of sbRefreshTimers.values()) clearTimeout(t);
+      sbRefreshTimers.clear();
       if (wsRef.current) {
         if (activeWsForFocus === wsRef.current) {
           activeWsForFocus = null;

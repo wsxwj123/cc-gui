@@ -14,6 +14,7 @@ import { accessDeniedHint, canOpenAccessSettings, isAccessDenied } from '../util
 import { removeSessionFromPrefs } from './prefs.js';
 import { dropSessionCheckpoints } from '../utils/checkpoint-paths.js';
 import { dropXsMessagesForSession, forgetXsSession } from '../services/xsession.js';
+import { detachChildrenOf, removeSideBranch } from '../services/side-branches.js';
 import { deleteRewindPoint } from '../services/rewind-points.js';
 import { deleteTurnMetrics } from '../services/turn-metrics-store.js';
 
@@ -752,6 +753,13 @@ router.delete('/sessions/:sessionId', async (req, res) => {
       // r151c:同时删它的发送档案(接收设置已随上面的 prefs GC 清掉)。best-effort,失败只记日志。
       try { await forgetXsSession(sid); } catch (e) {
         console.warn(`[xsession] 删除会话时未能清理它的发送档案:${String(e?.cause?.code || e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+      }
+      // r345: 清理支线元数据映射（删支线时移除自身映射，删父会话时彻底移除其下全部支线映射并广播 detach）。
+      try { await removeSideBranch(sid); } catch (e) {
+        console.warn(`[side-branches] 删除会话时清理支线映射失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
+      }
+      try { await detachChildrenOf(sid); } catch (e) {
+        console.warn(`[side-branches] 删除父会话时解绑子支线失败:${String(e?.code || e?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?')}`);
       }
       // R4:回滚检查点连带清理 —— 会话没了,它的快照目录(可能几十 G)必须一并清掉,
       // 否则空间永远只涨不跌。best-effort:清理失败只记日志,绝不阻断会话删除。

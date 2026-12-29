@@ -638,12 +638,18 @@ async function postPermissionMode(sessionId, mode, prevMode) {
         // 启动),这是终态:重试自愈不了,回滚档位并把 CLI 原文透给用户。
         let body = null;
         try { body = await r.json(); } catch {}
-        if (r.status === 409 || (r.ok && body && body.ok === false)) {
-          // 判官r49b:409 在途期间用户又切了新档(latestMode 已变)→ 回滚会覆盖用户第二次意图。
-          // 有更新的目标就转而补发它,只有目标未变时才回滚收场。
+        if (r.status === 409 || r.status === 403 || (r.ok && body && body.ok === false)) {
+          // 判官r49b / r345: 409 与 403(如支线越权 SIDE_BRANCH_PERMISSION_EXCEEDED)均为终态,不重试;
+          // 在途期间用户又切了新档(latestMode 已变)→ 补发新意图,目标未变则回滚并展示提示。
           if (flight.latestMode !== target) { attempt = 0; continue; }
           useStore.getState().rollbackPermissionMode(sessionId, flight.prevMode,
             body?.error || body?.failed?.[0]?.error || '权限档位切换被拒绝');
+          if (r.status === 403 && body?.code === 'SIDE_BRANCH_PERMISSION_EXCEEDED') {
+            useStore.getState().showSideBranchNotice({
+              tone: 'warn',
+              text: body?.error || '支线会话权限档位不能超越所属主会话类别',
+            });
+          }
           return;
         }
         // r313:200 且 CLI 回执生效档位与请求目标不同 → 仅在无更新用户选择时静默校正选择器,绝不触发二次 POST。
@@ -1711,6 +1717,11 @@ export const useStore = create((set, get) => ({
   // While set, the GUI must NOT spawn `-p` turns for that session (both would
   // write the same jsonl). The composer locks and shows a reclaim banner.
   remoteControlled: {},
+
+  // r345: 支线会话权威元数据缓存（key 为小写 sessionId）、创建中防连点状态与非阻塞全局提示条。
+  sideBranchesById: {},
+  creatingBranchByParent: {},
+  sideBranchNotice: null,
   // r247:输入框里还没发出的附件,按会话键分份(会话键 = 输入框的 permKey,与文字草稿 cgui-draft:<键> 同一个键;
   // 分屏各格共用这份映射、按各自的键取)。只在内存,含上传中 / 失败项、原始文件对象与预览;
   // 每次改动按键同步写本地存储镜像(utils/attachments.js writeDraftAttachmentsMirror,不含预览与文件内容)。
@@ -5660,6 +5671,519 @@ export const useStore = create((set, get) => ({
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: modelId }),
     }).catch(() => {});
+  },
+
+  // ── r345: 支线会话（Side Branch Sessions）状态管理、统一分屏与带回核验 ────────
+  showSideBranchNotice: (notice) => {
+    if (!notice || !notice.text) return;
+    set({
+      sideBranchNotice: {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        tone: notice.tone || 'warn',
+        text: String(notice.text),
+        copyText: typeof notice.copyText === 'string' ? notice.copyText : null,
+        actions: Array.isArray(notice.actions) ? notice.actions : [],
+      },
+    });
+  },
+  dismissSideBranchNotice: () => set({ sideBranchNotice: null }),
+
+  hydrateSideBranches: async () => {
+    try {
+      const res = await fetch('/api/side-branches', { cache: 'no-store' });
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (!data?.ok || !data.branches || typeof data.branches !== 'object') return null;
+      const map = {};
+      const poisonKeys = new Set(['__proto__', 'constructor', 'prototype']);
+      for (const [k, v] of Object.entries(data.branches)) {
+        if (poisonKeys.has(k) || !v || typeof v !== 'object') continue;
+        const sid = String(v.sessionId || k || '').toLowerCase();
+        if (!sid || poisonKeys.has(sid)) continue;
+        const pid = String(v.parentSessionId || '').toLowerCase();
+        map[sid] = { ...v, sessionId: sid, parentSessionId: poisonKeys.has(pid) ? '' : pid };
+      }
+      set({ sideBranchesById: map });
+      return map;
+    } catch {
+      return null;
+    }
+  },
+
+  applySideBranchDelta: (ev) => {
+    if (!ev || typeof ev !== 'object') return;
+    const poisonKeys = new Set(['__proto__', 'constructor', 'prototype']);
+    if (ev.op === 'upsert' && ev.branch?.sessionId) {
+      const sid = String(ev.branch.sessionId).toLowerCase();
+      if (!sid || poisonKeys.has(sid)) return;
+      const pid = String(ev.branch.parentSessionId || '').toLowerCase();
+      const norm = {
+        ...ev.branch,
+        sessionId: sid,
+        parentSessionId: poisonKeys.has(pid) ? '' : pid,
+      };
+      set((s) => ({
+        sideBranchesById: { ...s.sideBranchesById, [sid]: norm },
+      }));
+      return;
+    }
+    if (ev.op === 'remove' && ev.sessionId) {
+      const sid = String(ev.sessionId).toLowerCase();
+      if (!sid || poisonKeys.has(sid)) return;
+      set((s) => {
+        if (!Object.prototype.hasOwnProperty.call(s.sideBranchesById, sid)) return s;
+        const next = { ...s.sideBranchesById };
+        delete next[sid];
+        return { sideBranchesById: next };
+      });
+      return;
+    }
+    if (ev.op === 'detach') {
+      const ids = Array.isArray(ev.detachedIds)
+        ? ev.detachedIds.map((x) => String(x).toLowerCase()).filter((id) => id && !poisonKeys.has(id))
+        : [];
+      const rawPid = typeof ev.parentSessionId === 'string' ? ev.parentSessionId.toLowerCase() : '';
+      const pid = rawPid && !poisonKeys.has(rawPid) ? rawPid : '';
+      set((s) => {
+        let changed = false;
+        const next = { ...s.sideBranchesById };
+        for (const id of ids) {
+          if (Object.prototype.hasOwnProperty.call(next, id)) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        if (pid) {
+          for (const [k, v] of Object.entries(next)) {
+            if (poisonKeys.has(k)) continue;
+            if (v?.parentSessionId === pid) {
+              delete next[k];
+              changed = true;
+            }
+          }
+        }
+        return changed ? { sideBranchesById: next } : s;
+      });
+    }
+  },
+
+  createSideBranch: async ({
+    parentSessionId,
+    projectHash,
+    upToUuid,
+    title,
+    notifyParent,
+    noTools,
+  } = {}) => {
+    const srcKey = String(parentSessionId || '').toLowerCase();
+    if (!srcKey || !projectHash) {
+      return { ok: false, code: 'SIDE_BRANCH_INVALID_INPUT', error: '缺少来源会话或工作区标识' };
+    }
+    if (get().creatingBranchByParent?.[srcKey]) {
+      return { ok: false, busy: true, code: 'SIDE_BRANCH_CREATING', error: '正在创建支线会话，请稍候' };
+    }
+    set((s) => ({
+      creatingBranchByParent: { ...s.creatingBranchByParent, [srcKey]: true },
+    }));
+    try {
+      const payload = { parentSessionId: srcKey, projectHash };
+      if (upToUuid !== undefined && upToUuid !== null && upToUuid !== '') payload.upToUuid = upToUuid;
+      if (typeof title === 'string' && title.trim()) payload.title = title.trim();
+      if (typeof notifyParent === 'boolean') payload.notifyParent = notifyParent;
+      if (typeof noTools === 'boolean') payload.noTools = noTools;
+
+      const res = await fetch('/api/side-branches', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          code: data?.code || 'SIDE_BRANCH_CREATE_FAILED',
+          error: data?.error || '创建支线会话失败，请稍后重试',
+        };
+      }
+      if (data.branch) {
+        get().applySideBranchDelta({ op: 'upsert', branch: data.branch });
+      }
+      // 预热同步权限与标题缓存，并异步刷新侧栏列表以确保新支线对象立即可见
+      const newSid = String(data.sessionId).toLowerCase();
+      if (data.title) {
+        set((s) => ({
+          autoTitles: s.autoTitles[newSid] ? s.autoTitles : { ...s.autoTitles, [newSid]: data.title },
+        }));
+      }
+      void get().fetchSessionsForPanel(projectHash).catch(() => {});
+      return { ok: true, ...data, sessionId: newSid };
+    } catch {
+      return { ok: false, status: 0, code: 'NETWORK_ERROR', error: '创建支线请求失败，请检查本地服务连接' };
+    } finally {
+      set((s) => {
+        if (!s.creatingBranchByParent?.[srcKey]) return s;
+        const next = { ...s.creatingBranchByParent };
+        delete next[srcKey];
+        return { creatingBranchByParent: next };
+      });
+    }
+  },
+
+  updateSideBranchPrefs: async (sessionId, patch) => {
+    const sid = String(sessionId || '').toLowerCase();
+    if (!sid || !patch || typeof patch !== 'object') {
+      return { ok: false, code: 'SIDE_BRANCH_INVALID_INPUT', error: '参数无效' };
+    }
+    try {
+      const res = await fetch(`/api/side-branches/${encodeURIComponent(sid)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          code: data?.code || 'SIDE_BRANCH_UPDATE_FAILED',
+          error: data?.error || '更新支线设置失败',
+        };
+      }
+      if (data.branch) {
+        get().applySideBranchDelta({ op: 'upsert', branch: data.branch });
+      }
+      return { ok: true, ...data };
+    } catch {
+      return { ok: false, status: 0, code: 'NETWORK_ERROR', error: '更新支线设置请求失败' };
+    }
+  },
+
+  isSessionLiveRunning: (sessionId) => {
+    if (!sessionId) return false;
+    const st = get();
+    const sidLow = String(sessionId).toLowerCase();
+    if (st.runningSessionIds instanceof Set) {
+      if (st.runningSessionIds.has(sessionId) || st.runningSessionIds.has(sidLow)) return true;
+      for (const id of st.runningSessionIds) {
+        if (typeof id === 'string' && id.toLowerCase() === sidLow) return true;
+      }
+    }
+    for (const [k, v] of Object.entries(st.backgroundSessions || {})) {
+      if (v && k.toLowerCase() === sidLow) return true;
+    }
+    const TERMINAL = new Set(['done', 'stopped', 'error']);
+    for (const a of Object.values(st.activeAgents || {})) {
+      if (a && typeof a.sessionId === 'string' && a.sessionId.toLowerCase() === sidLow && !TERMINAL.has(a.status)) {
+        return true;
+      }
+    }
+    return false;
+  },
+
+  findSessionObject: (sessionId, projectHash = null) => {
+    if (!sessionId) return null;
+    const sidLow = String(sessionId).toLowerCase();
+    const st = get();
+    if (projectHash && Array.isArray(st.sessionsByProject?.[projectHash])) {
+      const hit = st.sessionsByProject[projectHash].find((s) => s?.sessionId?.toLowerCase() === sidLow);
+      if (hit) return hit;
+    }
+    for (const list of Object.values(st.sessionsByProject || {})) {
+      if (!Array.isArray(list)) continue;
+      const hit = list.find((s) => s?.sessionId?.toLowerCase() === sidLow);
+      if (hit) return hit;
+    }
+    if (Array.isArray(st.sessions)) {
+      const hit = st.sessions.find((s) => s?.sessionId?.toLowerCase() === sidLow);
+      if (hit) return hit;
+    }
+    for (const ps of (st.paneSessions || [])) {
+      if (ps?.sessionId?.toLowerCase() === sidLow) return ps;
+    }
+    return null;
+  },
+
+  openSessionInSplit: (sessionOrId, { sourcePaneIndex = null, projectHash = null, projectPath = null, title = null } = {}) => {
+    const st = get();
+    const sid = typeof sessionOrId === 'string' ? sessionOrId : sessionOrId?.sessionId;
+    if (!sid) return { ok: false, code: 'INVALID_SESSION' };
+    const sidLow = String(sid).toLowerCase();
+    const loaded = st.findSessionObject(sid, projectHash || (typeof sessionOrId === 'object' ? sessionOrId?.projectHash : null));
+    const projHash = loaded?.projectHash || (typeof sessionOrId === 'object' ? sessionOrId?.projectHash : null) || projectHash || '';
+    const proj = projHash ? (st.projects || []).find((p) => p?.hash === projHash) : null;
+    const targetSession = loaded || {
+      ...(typeof sessionOrId === 'object' && sessionOrId ? sessionOrId : {}),
+      sessionId: sid,
+      projectHash: projHash,
+      projectPath: (typeof sessionOrId === 'object' ? sessionOrId?.projectPath : null) || projectPath || proj?.path || '',
+      firstPrompt: (typeof sessionOrId === 'object' ? sessionOrId?.firstPrompt : null) || title || '',
+    };
+
+    const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
+    if (isMobile) {
+      // 移动端窄屏：直接单窗格切换，绝不写入隐藏分屏槽，绝不中止原主会话后台流
+      st.setPaneSession(0, targetSession);
+      st.setViewingAgent(0, null);
+      st.setActiveTabIndex(0);
+      return { ok: true, paneIndex: 0, mobile: true };
+    }
+
+    const curCount = Math.max(1, Math.min(6, st.paneCount | 0));
+    const visible = st.paneSessions.slice(0, curCount);
+
+    // 1) 已在可见窗格打开 -> 直接聚焦且清除子代理遮罩，不重复开格
+    const existingIdx = visible.findIndex((p) => p?.sessionId?.toLowerCase() === sidLow);
+    if (existingIdx >= 0) {
+      st.setViewingAgent(existingIdx, null);
+      st.setActiveTabIndex(existingIdx);
+      return { ok: true, paneIndex: existingIdx, reused: true };
+    }
+
+    const srcIdx = Number.isInteger(sourcePaneIndex) ? sourcePaneIndex : st.activeTabIndex;
+
+    // 2) 单窗格 -> 扩至双分屏，主会话稳留 pane 0，新会话放 pane 1
+    if (curCount === 1) {
+      st.setPaneCount(2);
+      st.setPaneSession(1, targetSession);
+      st.setViewingAgent(1, null);
+      st.setActiveTabIndex(1);
+      return { ok: true, paneIndex: 1 };
+    }
+
+    // 3) 2..5 窗格 -> 优先找非源空窗格，无空格则新增 1 窗格
+    if (curCount < 6) {
+      const emptyIdx = visible.findIndex((p, i) => i !== srcIdx && !p);
+      if (emptyIdx >= 0) {
+        st.setPaneSession(emptyIdx, targetSession);
+        st.setViewingAgent(emptyIdx, null);
+        st.setActiveTabIndex(emptyIdx);
+        return { ok: true, paneIndex: emptyIdx };
+      }
+      const nextIdx = curCount;
+      st.setPaneCount(curCount + 1);
+      st.setPaneSession(nextIdx, targetSession);
+      st.setViewingAgent(nextIdx, null);
+      st.setActiveTabIndex(nextIdx);
+      return { ok: true, paneIndex: nextIdx };
+    }
+
+    // 4) 已满 6 窗格 -> 优先非源空窗格；其次非源且未运行中窗格；全忙拒绝覆盖
+    const emptyIdx = visible.findIndex((p, i) => i !== srcIdx && !p);
+    if (emptyIdx >= 0) {
+      st.setPaneSession(emptyIdx, targetSession);
+      st.setViewingAgent(emptyIdx, null);
+      st.setActiveTabIndex(emptyIdx);
+      return { ok: true, paneIndex: emptyIdx };
+    }
+    const idleIdx = visible.findIndex((p, i) => i !== srcIdx && p && !st.isSessionLiveRunning(p.sessionId));
+    if (idleIdx >= 0) {
+      st.setPaneSession(idleIdx, targetSession);
+      st.setViewingAgent(idleIdx, null);
+      st.setActiveTabIndex(idleIdx);
+      return { ok: true, paneIndex: idleIdx };
+    }
+    const fallbackIdle = visible.findIndex((p) => p && !st.isSessionLiveRunning(p.sessionId));
+    if (fallbackIdle >= 0) {
+      st.setPaneSession(fallbackIdle, targetSession);
+      st.setViewingAgent(fallbackIdle, null);
+      st.setActiveTabIndex(fallbackIdle);
+      return { ok: true, paneIndex: fallbackIdle };
+    }
+
+    st.showSideBranchNotice({
+      tone: 'warn',
+      text: '全部 6 个分屏窗格均在运行中，已达分屏上限，无法覆盖运行中窗格',
+    });
+    return { ok: false, code: 'ALL_PANES_BUSY' };
+  },
+
+  openSubagentInSplit: (parentSession, agentOrSub, { sourcePaneIndex = null } = {}) => {
+    const st = get();
+    if (!parentSession?.sessionId || !agentOrSub) return { ok: false, code: 'INVALID_SUBAGENT' };
+    const agentId = agentOrSub.id || agentOrSub.toolUseId || agentOrSub.sessionId;
+    if (!agentId) return { ok: false, code: 'INVALID_SUBAGENT' };
+
+    if (!st.activeAgents?.[agentId]) {
+      const subSid = agentOrSub.agentSessionId || agentOrSub.sessionId || null;
+      st.upsertAgent(agentId, {
+        sessionId: parentSession.sessionId,
+        agentSessionId: subSid,
+        agentProjectHash: agentOrSub.agentProjectHash || parentSession.projectHash || null,
+        agentTaskId: agentOrSub.agentTaskId || (typeof subSid === 'string' && subSid.startsWith('agent-') ? subSid.slice('agent-'.length) : null),
+        name: agentOrSub.name || agentOrSub.agentType || '子代理',
+        description: agentOrSub.description || agentOrSub.firstPrompt || '',
+        model: agentOrSub.model || null,
+        status: agentOrSub.status || 'done',
+        hydrated: false,
+      });
+    }
+
+    const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
+    if (isMobile) {
+      if (st.paneSessions?.[0]?.sessionId !== parentSession.sessionId) {
+        st.setPaneSession(0, parentSession);
+      }
+      st.setViewingAgent(0, agentId);
+      st.setActiveTabIndex(0);
+      return { ok: true, paneIndex: 0, mobile: true };
+    }
+
+    const curCount = Math.max(1, Math.min(6, st.paneCount | 0));
+    // 1) 该子智能体已在某可见窗格展开 -> 直接聚焦，绝不重复新开
+    for (let i = 0; i < curCount; i += 1) {
+      if (st.viewingAgentByTab?.[i] === agentId) {
+        st.setActiveTabIndex(i);
+        return { ok: true, paneIndex: i, reused: true };
+      }
+    }
+
+    const srcIdx = Number.isInteger(sourcePaneIndex) ? sourcePaneIndex : st.activeTabIndex;
+    const visible = st.paneSessions.slice(0, curCount);
+    let targetIdx = -1;
+
+    if (curCount === 1) {
+      st.setPaneCount(2);
+      targetIdx = 1;
+    } else if (curCount < 6) {
+      const emptyIdx = visible.findIndex((p, i) => i !== srcIdx && !p);
+      if (emptyIdx >= 0) {
+        targetIdx = emptyIdx;
+      } else {
+        targetIdx = curCount;
+        st.setPaneCount(curCount + 1);
+      }
+    } else {
+      const emptyIdx = visible.findIndex((p, i) => i !== srcIdx && !p);
+      if (emptyIdx >= 0) targetIdx = emptyIdx;
+      else {
+        const idleIdx = visible.findIndex((p, i) => i !== srcIdx && p && !st.isSessionLiveRunning(p.sessionId));
+        if (idleIdx >= 0) targetIdx = idleIdx;
+      }
+    }
+
+    if (targetIdx < 0) {
+      st.showSideBranchNotice({
+        tone: 'warn',
+        text: '全部 6 个分屏窗格均在运行中，已达分屏上限，无法覆盖运行中窗格',
+      });
+      return { ok: false, code: 'ALL_PANES_BUSY' };
+    }
+
+    st.setPaneSession(targetIdx, parentSession);
+    st.setViewingAgent(targetIdx, agentId);
+    st.setActiveTabIndex(targetIdx);
+    return { ok: true, paneIndex: targetIdx };
+  },
+
+  fillSessionComposer: async (targetSessionId, { text, append = true, projectHash = null, focusSession = true, fallbackSession = null } = {}) => {
+    const sid = String(targetSessionId || '');
+    const content = String(text || '');
+    if (!sid || !content) return { ok: false };
+    const st = get();
+    const sidLow = sid.toLowerCase();
+    const curCount = Math.max(1, Math.min(6, st.paneCount | 0));
+    const existingIdx = st.paneSessions.slice(0, curCount).findIndex((p) => p?.sessionId?.toLowerCase() === sidLow);
+
+    if (existingIdx >= 0) {
+      st.setViewingAgent(existingIdx, null);
+      st.setActiveTabIndex(existingIdx);
+    } else if (focusSession) {
+      const loaded = st.findSessionObject(sid, projectHash) || fallbackSession || {
+        sessionId: sid,
+        projectHash: projectHash || '',
+        projectPath: (projectHash ? (st.projects || []).find((p) => p?.hash === projectHash)?.path : '') || '',
+      };
+      const idx = Math.max(0, Math.min(curCount - 1, st.activeTabIndex | 0));
+      st.setPaneSession(idx, loaded);
+      st.setViewingAgent(idx, null);
+      st.setActiveTabIndex(idx);
+    }
+
+    const dispatchOnce = () => new Promise((resolve) => {
+      let handled = null;
+      window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
+        detail: {
+          targetKey: sid,
+          expectedSessionId: sid,
+          text: content,
+          append,
+          requireEditable: true,
+          onHandled: (r) => { handled = r; },
+        },
+      }));
+      resolve(handled);
+    });
+
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const res = await dispatchOnce();
+      if (res?.ok) return { ok: true };
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    // 极端兜底：目标输入框暂未就绪时写入 localStorage 草稿，避免内容丢失
+    try {
+      const key = `cgui-draft:${sid}`;
+      const prev = append ? (localStorage.getItem(key) || '') : '';
+      const next = prev ? `${prev}${/\s$/.test(prev) ? '' : '\n\n'}${content}` : content;
+      localStorage.setItem(key, next);
+    } catch {}
+    return { ok: true, persistedOnly: true };
+  },
+
+  verifyParentTargetBeforeBringBack: async (branch) => {
+    if (!branch?.parentSessionId || !branch?.projectHash) {
+      return { ok: false, reason: 'deleted' };
+    }
+    const parentLow = String(branch.parentSessionId).toLowerCase();
+    try {
+      const [sessRes, brRes] = await Promise.all([
+        fetch(`/api/projects/${encodeURIComponent(branch.projectHash)}/sessions`, { cache: 'no-store' }),
+        fetch(`/api/side-branches?parentSessionId=${encodeURIComponent(branch.parentSessionId)}&projectHash=${encodeURIComponent(branch.projectHash)}`, { cache: 'no-store' }),
+      ]);
+      if (!sessRes.ok) {
+        return { ok: false, reason: 'error' };
+      }
+      const sessData = await sessRes.json().catch(() => null);
+      const list = Array.isArray(sessData) ? sessData : (Array.isArray(sessData?.sessions) ? sessData.sessions : null);
+      if (!list) {
+        return { ok: false, reason: 'error' };
+      }
+      const parentRow = list.find((s) => s?.sessionId?.toLowerCase() === parentLow) || null;
+
+      if (!parentRow) {
+        // 原主会话已从磁盘删除：立即同步收敛本地解绑态（服务端 GET /api/side-branches 保持纯只读），不再发起无意义摘要请求
+        get().applySideBranchDelta({
+          op: 'detach',
+          parentSessionId: branch.parentSessionId,
+          detachedIds: [branch.sessionId],
+        });
+        void get().fetchSessionsForPanel(branch.projectHash).catch(() => {});
+        return { ok: false, reason: 'deleted' };
+      }
+
+      // 若服务端已经把该支线映射解绑，同样立即收敛本地态
+      if (brRes.ok) {
+        const brData = await brRes.json().catch(() => null);
+        if (
+          brData?.ok
+          && brData.branches
+          && typeof brData.branches === 'object'
+          && !Array.isArray(brData.branches)
+          && !Object.prototype.hasOwnProperty.call(brData.branches, branch.sessionId.toLowerCase())
+        ) {
+          get().applySideBranchDelta({ op: 'remove', sessionId: branch.sessionId });
+          return { ok: false, reason: 'deleted' };
+        }
+      }
+
+      if (parentRow.archived) {
+        return { ok: false, reason: 'archived', parent: parentRow };
+      }
+      return { ok: true, parent: parentRow };
+    } catch {
+      return { ok: false, reason: 'error' };
+    }
   },
 }));
 

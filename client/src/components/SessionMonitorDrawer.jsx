@@ -1,9 +1,13 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Activity, ChevronRight, Square, Terminal, X, Loader2, ExternalLink } from './Icon.jsx';
+import React, { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Activity, ChevronRight, Columns2, Plus, Square, Terminal, X, Loader2, ExternalLink } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { computeTokenRate, formatTokenRate } from '../utils/tokenRate.js';
+import { completionTracker, getDotsVersion, subscribeDots } from '../utils/sessionDots.js';
 import {
+  buildArchivedSessionIdSet,
   createSessionMonitorState,
+  filterActiveSideBranchesForFamily,
+  getSideBranchStatusMeta,
   reconcileSessionMonitorState,
   toggleGroupState,
 } from '../utils/sessionMonitorState.js';
@@ -185,11 +189,18 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
   const sessionsByProject = useStore((s) => s.sessionsByProject);
   const paneSessions = useStore((s) => s.paneSessions);
   const selectedSession = useStore((s) => s.selectedSession);
+  const sideBranchesById = useStore((s) => s.sideBranchesById);
+  const creatingBranchByParent = useStore((s) => s.creatingBranchByParent);
+  const customTitles = useStore((s) => s.customTitles);
+  const autoTitles = useStore((s) => s.autoTitles);
+  const runningSessionIds = useStore((s) => s.runningSessionIds);
+  const backgroundSessions = useStore((s) => s.backgroundSessions);
   const [now, setNow] = useState(() => Date.now());
   const [stoppingAgentId, setStoppingAgentId] = useState(null);
   const basePanelId = useId();
   const subagentsPanelId = `${basePanelId}-subagents`;
   const bgtasksPanelId = `${basePanelId}-bgtasks`;
+  const sideBranchesPanelId = `${basePanelId}-sidebranches`;
   const fallbackStoreRef = useRef(new Map());
   const mapRef = groupStateBySessionRef || fallbackStoreRef;
 
@@ -232,7 +243,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
           status: 'done',
           startedAt: sub.startedAt || src.lastActivity || 0,
           finishedAt: sub.lastActivity || src.lastActivity || 0,
-          hydrated: true,
+          hydrated: false,
           _fromSessionMeta: true,
         });
       }
@@ -254,12 +265,43 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
       .slice(0, 8);
   }, [bgTasks, sessionId]);
 
+  const currentSidLow = sessionId ? String(sessionId).toLowerCase() : '';
+  const selfBranchMeta = currentSidLow ? (sideBranchesById?.[currentSidLow] || null) : null;
+  const dotsVersion = useSyncExternalStore(subscribeDots, getDotsVersion, getDotsVersion);
+
+  const archivedSessionIds = useMemo(() => buildArchivedSessionIdSet({
+    sessions,
+    sessionsByProject,
+    paneSessions,
+    selectedSession,
+  }), [sessions, sessionsByProject, paneSessions, selectedSession]);
+
+  const sessionSideBranches = useMemo(
+    () => filterActiveSideBranchesForFamily(sideBranchesById, sessionId, archivedSessionIds),
+    [sideBranchesById, sessionId, archivedSessionIds],
+  );
+
+  const isCreatingBranch = Boolean(currentSidLow && creatingBranchByParent?.[currentSidLow]);
+
+  const currentSessionObj = useMemo(() => {
+    if (!sessionId) return null;
+    const ps = Array.isArray(paneSessions) ? paneSessions[tabIndex ?? 0] : null;
+    if (ps?.sessionId === sessionId) return ps;
+    if (selectedSession?.sessionId === sessionId) return selectedSession;
+    for (const list of Object.values(sessionsByProject || {})) {
+      if (!Array.isArray(list)) continue;
+      const hit = list.find((s) => s?.sessionId === sessionId);
+      if (hit) return hit;
+    }
+    return (sessions || []).find((s) => s?.sessionId === sessionId) || null;
+  }, [sessionId, paneSessions, tabIndex, selectedSession, sessionsByProject, sessions]);
+
   const scopeKey = sessionId || '__empty__';
   const [groupState, setGroupState] = useState(() => {
     const existing = mapRef.current.get(scopeKey);
     const initial = existing
-      ? reconcileSessionMonitorState(existing, sessionAgents.length, sessionBgTasks.length)
-      : createSessionMonitorState(sessionAgents.length, sessionBgTasks.length);
+      ? reconcileSessionMonitorState(existing, sessionAgents.length, sessionBgTasks.length, sessionSideBranches.length)
+      : createSessionMonitorState(sessionAgents.length, sessionBgTasks.length, sessionSideBranches.length);
     mapRef.current.set(scopeKey, initial);
     return initial;
   });
@@ -268,18 +310,20 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
   useEffect(() => {
     const existing = mapRef.current.get(scopeKey);
     const next = existing
-      ? reconcileSessionMonitorState(existing, sessionAgents.length, sessionBgTasks.length)
-      : createSessionMonitorState(sessionAgents.length, sessionBgTasks.length);
+      ? reconcileSessionMonitorState(existing, sessionAgents.length, sessionBgTasks.length, sessionSideBranches.length)
+      : createSessionMonitorState(sessionAgents.length, sessionBgTasks.length, sessionSideBranches.length);
     mapRef.current.set(scopeKey, next);
     setGroupState((prev) => (
       prev.subagents.open === next.subagents.open
       && prev.subagents.userToggled === next.subagents.userToggled
       && prev.bgtasks.open === next.bgtasks.open
       && prev.bgtasks.userToggled === next.bgtasks.userToggled
+      && (prev.sideBranches?.open ?? false) === (next.sideBranches?.open ?? false)
+      && (prev.sideBranches?.userToggled ?? false) === (next.sideBranches?.userToggled ?? false)
         ? prev
         : next
     ));
-  }, [scopeKey, sessionAgents.length, sessionBgTasks.length, mapRef]);
+  }, [scopeKey, sessionAgents.length, sessionBgTasks.length, sessionSideBranches.length, mapRef]);
 
   const toggleGroup = (key) => {
     setGroupState((prev) => {
@@ -337,14 +381,91 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
         description: agent.description || '',
         model: agent.model || null,
         status: agent.status || 'done',
-        hydrated: true,
+        hydrated: false,
       });
     }
     st.setViewingAgent(tabIndex ?? 0, agentId);
     onClose?.();
   };
 
-  const bothEmpty = sessionAgents.length === 0 && sessionBgTasks.length === 0;
+  const handleOpenAgentSplit = (agent) => {
+    const parentSess = currentSessionObj || (sessionId ? { sessionId, projectHash: agent?.agentProjectHash || '' } : null);
+    if (!parentSess) return;
+    useStore.getState().openSubagentInSplit(parentSess, agent, { sourcePaneIndex: tabIndex ?? 0 });
+    onClose?.();
+  };
+
+  const resolveBranchTitle = (branch) => {
+    const sid = branch?.sessionId;
+    if (!sid) return '支线会话';
+    const loaded = useStore.getState().findSessionObject(sid, branch.projectHash);
+    return (
+      customTitles?.[sid]
+      || loaded?.customTitle
+      || autoTitles?.[sid]
+      || loaded?.aiTitle
+      || loaded?.firstPrompt
+      || `支线 ${sid.slice(0, 8)}`
+    );
+  };
+
+  const isBranchRunning = (sid) => {
+    if (!sid) return false;
+    const low = String(sid).toLowerCase();
+    if (runningSessionIds instanceof Set) {
+      for (const id of runningSessionIds) {
+        if (typeof id === 'string' && id.toLowerCase() === low) return true;
+      }
+    }
+    for (const [k, v] of Object.entries(backgroundSessions || {})) {
+      if (v && k.toLowerCase() === low) return true;
+    }
+    return false;
+  };
+
+  const handleOpenBranchHere = (branch) => {
+    const st = useStore.getState();
+    const target = st.findSessionObject(branch.sessionId, branch.projectHash) || {
+      sessionId: branch.sessionId,
+      projectHash: branch.projectHash,
+      projectPath: (st.projects || []).find((p) => p?.hash === branch.projectHash)?.path || '',
+    };
+    const idx = tabIndex ?? st.activeTabIndex ?? 0;
+    st.setPaneSession(idx, target);
+    st.setViewingAgent(idx, null);
+    st.setActiveTabIndex(idx);
+    onClose?.();
+  };
+
+  const handleOpenBranchSplit = (branch) => {
+    useStore.getState().openSessionInSplit(
+      { sessionId: branch.sessionId, projectHash: branch.projectHash },
+      { sourcePaneIndex: tabIndex ?? 0, projectHash: branch.projectHash },
+    );
+    onClose?.();
+  };
+
+  const handleCreateNewBranch = async () => {
+    if (!sessionId || isCreatingBranch) return;
+    const st = useStore.getState();
+    const projectHash = currentSessionObj?.projectHash || selfBranchMeta?.projectHash || '';
+    if (!projectHash) {
+      st.showSideBranchNotice({ tone: 'error', text: '无法识别当前会话所属工作区，无法创建支线' });
+      return;
+    }
+    const res = await st.createSideBranch({ parentSessionId: sessionId, projectHash });
+    if (!res?.ok) {
+      if (!res?.busy) st.showSideBranchNotice({ tone: 'error', text: res?.error || '创建支线会话失败' });
+      return;
+    }
+    st.openSessionInSplit(
+      { sessionId: res.sessionId, projectHash, projectPath: currentSessionObj?.projectPath || '', firstPrompt: res.title },
+      { sourcePaneIndex: tabIndex ?? 0, projectHash },
+    );
+    onClose?.();
+  };
+
+  const bothEmpty = sessionAgents.length === 0 && sessionBgTasks.length === 0 && sessionSideBranches.length === 0;
 
   return (
     <div
@@ -448,6 +569,16 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                       >
                         详情
                       </button>
+                      <button
+                        type="button"
+                        data-testid="monitor-subagent-open-split"
+                        onClick={() => handleOpenAgentSplit(agent)}
+                        className="h-6 px-2 rounded border border-canvas-deep text-[0.75rem] font-body text-ink-muted hover:text-accent hover:bg-canvas transition-colors inline-flex items-center gap-1"
+                        title="在独立分屏窗格打开子智能体"
+                      >
+                        <Columns2 size={10} />
+                        <span>分屏</span>
+                      </button>
                       {isLive && (
                         <button
                           type="button"
@@ -506,12 +637,121 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
           )}
         </div>
 
+        {/* 分组 3：支线会话（无前置小图标风格，按钮内仅保留折叠箭头 svg） */}
+        <div className="rounded-md border border-canvas-deep/60 overflow-hidden">
+          <button
+            type="button"
+            data-testid="session-monitor-group-side-branches"
+            aria-expanded={Boolean(groupState.sideBranches?.open)}
+            aria-controls={sideBranchesPanelId}
+            onClick={() => toggleGroup('sideBranches')}
+            className="w-full px-2.5 py-1.5 bg-canvas-warm/50 hover:bg-canvas-warm flex items-center gap-1.5 text-left text-[0.75rem] font-body transition-colors"
+          >
+            <ChevronRight
+              size={12}
+              className={`text-ink-faint shrink-0 transition-transform ${groupState.sideBranches?.open ? 'rotate-90' : ''}`}
+            />
+            <span className="font-semibold text-ink">支线会话</span>
+            <span
+              data-testid="session-monitor-side-branches-count"
+              className="ml-auto px-1.5 py-px rounded-full bg-canvas-deep/70 text-ink-soft text-[0.6875rem] font-mono tabular-nums"
+            >
+              {sessionSideBranches.length}
+            </span>
+          </button>
+          {groupState.sideBranches?.open && (
+            <div
+              id={sideBranchesPanelId}
+              data-testid="session-monitor-side-branches-list"
+              className="p-2 space-y-1.5 border-t border-canvas-deep/45 bg-canvas"
+            >
+              {sessionSideBranches.length === 0 ? (
+                <div className="py-1.5 text-center text-[0.75rem] text-ink-faint font-body">
+                  当前会话暂无支线会话
+                </div>
+              ) : sessionSideBranches.map((branch) => {
+                const isCurrent = branch.sessionId === currentSidLow;
+                const running = isBranchRunning(branch.sessionId);
+                const isUnread = dotsVersion >= 0 && completionTracker.has(branch.sessionId);
+                const stMeta = getSideBranchStatusMeta({
+                  sessionId: branch.sessionId,
+                  running,
+                  pendingPermissions,
+                  isUnread,
+                });
+                const title = resolveBranchTitle(branch);
+                return (
+                  <div
+                    key={branch.sessionId}
+                    data-testid="monitor-side-branch-row"
+                    data-branch-status={stMeta.key}
+                    className={`rounded-md border px-2.5 py-1.5 flex items-center justify-between gap-2 min-w-0 ${
+                      isCurrent ? 'border-accent/50 bg-accent/5' : 'border-canvas-deep/70 bg-canvas-warm/60'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 text-[0.75rem] font-body min-w-0">
+                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${stMeta.dot}`} />
+                        <span className={`shrink-0 text-[0.6875rem] font-medium ${stMeta.tone}`}>{stMeta.text}</span>
+                        <span className="truncate font-medium text-ink min-w-0" title={title}>{title}</span>
+                        {isCurrent && (
+                          <span className="shrink-0 px-1.5 py-px rounded bg-accent/15 text-accent text-[0.6875rem] font-medium">
+                            当前
+                          </span>
+                        )}
+                        {branch.noTools && (
+                          <span className="shrink-0 px-1 py-px rounded bg-canvas-deep/70 text-ink-faint text-[0.6875rem]">
+                            零工具
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="monitor-side-branch-open"
+                        onClick={() => handleOpenBranchHere(branch)}
+                        className="h-6 px-2 rounded border border-canvas-deep text-[0.75rem] font-body text-ink-muted hover:text-ink hover:bg-canvas transition-colors"
+                        title="在当前窗格切换至该支线"
+                      >
+                        打开
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="monitor-side-branch-open-split"
+                        onClick={() => handleOpenBranchSplit(branch)}
+                        className="h-6 px-2 rounded border border-canvas-deep text-[0.75rem] font-body text-ink-muted hover:text-accent hover:bg-canvas transition-colors inline-flex items-center gap-1"
+                        title="在独立分屏窗格打开该支线"
+                      >
+                        <Columns2 size={10} />
+                        <span>分屏</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+              <div className="pt-1 flex justify-end">
+                <button
+                  type="button"
+                  data-testid="monitor-new-side-branch"
+                  disabled={!sessionId || isCreatingBranch}
+                  onClick={handleCreateNewBranch}
+                  className="h-6 px-2.5 rounded border border-accent/40 bg-accent/10 text-accent hover:bg-accent/15 disabled:opacity-45 text-[0.75rem] font-body transition-colors inline-flex items-center gap-1"
+                >
+                  {isCreatingBranch ? <Loader2 size={10} className="animate-spin" /> : <Plus size={11} />}
+                  <span>新建支线</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
         {bothEmpty && (
           <div
             data-testid="session-monitor-empty-hint"
             className="pt-0.5 text-center text-[0.75rem] text-ink-faint font-body"
           >
-            当前会话暂无子智能体或后台任务
+            当前会话暂无子智能体、后台任务或支线会话
           </div>
         )}
       </div>

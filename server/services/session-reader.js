@@ -3,6 +3,7 @@ import { accumulateUsage } from '../utils/usage-normalize.js';
 import { attachUsageIssues } from './usage-issue-log.js';
 import { existsSync } from 'fs';
 import { join, basename, dirname, posix as posixPath, win32 as win32Path } from 'path';
+import { isPathWithinRoot } from '../utils/safe-path.js';
 import { homedir } from 'os';
 import { createHash } from 'crypto';
 import { getKnownAutomationSessionIds } from './automations-store.js';
@@ -36,6 +37,7 @@ import {
 } from '../utils/safe-path.js';
 import { aggregateTurnMetrics } from './turn-metrics.js';
 import { loadTurnMetrics } from './turn-metrics-store.js';
+import { hasSideBranchSync } from './side-branches.js';
 
 // r114:Workflow 工具的 tool_result 上附一份 workflowRun —— 前端拉磁盘快照(重建历史
 // 工作流视图)的唯一依据。两个来源:
@@ -695,7 +697,10 @@ async function resolveSessionFileInProject(dirName, sessionId, { rejectSymlink =
   let dirStat;
   try { dirStat = await lstat(dirPath); } catch { return null; }
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
-  const filePath = join(dirPath, `${sessionId}.jsonl`);
+  let realDir;
+  try { realDir = await realpath(dirPath); } catch { return null; }
+  if (!isPathWithinRoot(baseRoot, realDir) || realDir === baseRoot) return null;
+  const filePath = join(realDir, `${sessionId}.jsonl`);
   let fileStat;
   try { fileStat = await lstat(filePath); } catch { return null; }
   if (fileStat.isSymbolicLink() || !fileStat.isFile()) return null;
@@ -1286,7 +1291,9 @@ export async function listSessions(projectHash) {
       // reply) is ~3-8 lines, which we want to show. The old `< 20 && !meaningful`
       // filter swallowed every new chat whose prompt didn't pass isMeaningfulPrompt
       // — the user's #1 complaint was new sessions never appearing in history.
-      if (totalLines < 3) continue;
+      // r345: 已登记支线会话豁免 totalLines < 3 过滤（仍受前置 firstPrompt 非空与 !isSidechain 约束），
+      // 保障第 1 轮在途截断后的支线在任意 SDK 版本下可见。
+      if (totalLines < 3 && !hasSideBranchSync(sessionId)) continue;
 
       const s = st0; // r13-p2-6:复用缓存判据用的 stat,免第二次系统调用
 
@@ -1324,6 +1331,7 @@ export async function listSessions(projectHash) {
           ...agentModelFields(agentProfile, agent),
           toolUseId: agentMeta.toolUseId || null,
           agentType: agentMeta.agentType || null,
+          description: typeof agentMeta.description === 'string' && agentMeta.description.trim() ? agentMeta.description.trim() : null,
           contextTokens: agent.ctxTokens,
           cwd: agent.cwd,
           gitBranch: agent.gitBranch,

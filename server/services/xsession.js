@@ -9,15 +9,15 @@
 import { randomUUID, timingSafeEqual } from 'crypto';
 import { access, readdir, readFile } from 'fs/promises';
 import { constants as fsConstants, readFileSync, realpathSync, statSync } from 'fs';
-import { dirname, join, resolve, posix as posixPath, win32 as win32Path } from 'path';
+import { basename, dirname, join, resolve, posix as posixPath, win32 as win32Path } from 'path';
 import { homedir } from 'os';
 import { broadcast } from '../broadcast.js';
 import { XS_PROFILE_WRITE_FAILED_MAX, inboundModeOf, normalizeXsProfileWriteFailed, readXsEnabledSync, readXsPrefsSync, readXsPrefsDetailedSync, readXsProfileWriteFailedSync, updatePrefs, updatePrefsStrict } from '../routes/prefs.js';
-import { registerSessionRuntimeHooks, deliverRunEvent, getActiveChatProcesses, permissionModeSwitchPending, preToolUseGuardTimeoutAt, startInternalTurn, summarizeTurnError, userWaitingOnSession } from '../routes/chat.js';
+import { registerSessionRuntimeHooks, deliverRunEvent, getActiveChatProcesses, getConfirmedSessionMode, permissionModeSwitchPending, preToolUseGuardTimeoutAt, startInternalTurn, summarizeTurnError, userWaitingOnSession } from '../routes/chat.js';
 import { findSessionFile, isSessionIdShape } from './session-reader.js';
 import { XS_LIMITS, XS_STATUSES, XsStorageError, clearXsInbox, isOpenStatus, listXsMessages, mutateXsInbox, readXsBody } from './xsession-store.js';
 import { XS_PROFILE_MODES, XS_PROFILE_REPLAY_KEYS, dropXsProfile, mutateXsProfiles, readXsProfiles } from './xsession-store.js';
-import { chainForNewTurn, decideRoute, providerFingerprint } from './xsession-policy.js';
+import { chainForNewTurn, decideRoute, permissionClass, providerFingerprint } from './xsession-policy.js';
 import { createAutoBudget, createXsScheduler } from './xsession-scheduler.js';
 import { assignShortIds, resolveTarget, selectXsSessions } from './xsession-resolve.js';
 import { buildXsEnvelope, neutralizeXsBody, normalizeXsSourceName } from './xsession-envelope.js';
@@ -989,7 +989,7 @@ async function readProfilesQuietly() {
 
 // ── 连锁标记与单回合发送计数:记进回合记录(键 runId:turnEpoch;回合结束后保留,回合结束后才发消息的后台任务读的仍是它)──
 const TURN_CHAINS_MAX = 1024;
-const turnChains = new Map(); // key → { sessionId, chain: { chainId, hop } | null, sends }
+const turnChains = new Map(); // key → { sessionId, chain: { chainId, hop } | null, sends, sentTargets: Set<string> }
 function rememberTurnChain(key, rec) {
   turnChains.delete(key);
   if (turnChains.size >= TURN_CHAINS_MAX) turnChains.delete(turnChains.keys().next().value);
@@ -1002,7 +1002,13 @@ function noteTurnStartChain(info, hit) {
   const plain = !hit && info.tag === undefined;
   const liveTasks = plain ? (getActiveChatProcesses().find((p) => p.pid === info.pid)?.liveTasks | 0) : 0;
   const previous = liveTasks > 0 ? (turnChains.get(`${info.runId}:${epoch - 1}`)?.chain ?? null) : null;
-  rememberTurnChain(`${info.runId}:${epoch}`, { sessionId: info.sessionId || null, chain: chainForNewTurn({ redeemed: hit?.f ?? null, liveTasks, previous }), sends: 0 });
+  // r345: 每次新回合新建独立 sentTargets 集合，严格按回合隔离不跨回合继承。
+  rememberTurnChain(`${info.runId}:${epoch}`, {
+    sessionId: info.sessionId || null,
+    chain: chainForNewTurn({ redeemed: hit?.f ?? null, liveTasks, previous }),
+    sends: 0,
+    sentTargets: new Set(),
+  });
 }
 function noteTurnEndChain(info) {
   const rec = info?.runId ? turnChains.get(`${info.runId}:${info.turnEpoch | 0}`) : null;
@@ -1010,7 +1016,20 @@ function noteTurnEndChain(info) {
 }
 function senderTurnRecord({ runId, turnEpoch, sessionId }) {
   const key = `${runId}:${turnEpoch | 0}`;
-  return turnChains.get(key) || rememberTurnChain(key, { sessionId: sessionId || null, chain: null, sends: 0 });
+  return turnChains.get(key) || rememberTurnChain(key, { sessionId: sessionId || null, chain: null, sends: 0, sentTargets: new Set() });
+}
+
+/** r345: 查询某回合内发送方是否已主动通过跨会话工具向指定目标发过消息（按精确 runId:turnEpoch 隔离）。 */
+export function hasSentTargetInTurn(runId, turnEpoch, targetSessionId) {
+  if (!runId || !isIdString(targetSessionId)) return false;
+  const rec = turnChains.get(`${runId}:${turnEpoch | 0}`);
+  return Boolean(rec?.sentTargets?.has(targetSessionId.toLowerCase()));
+}
+
+/** r345: 获取指定会话当前服务端权威权限档位（存活可用槽 > chat 常驻确认档位 > xsession 最近记录；均无返 null）。 */
+export function getAuthoritativeSessionMode(sessionId) {
+  if (!isIdString(sessionId)) return null;
+  return getConfirmedSessionMode(sessionId) ?? latestGuiMode.get(sessionId.toLowerCase()) ?? null;
 }
 
 // ── 会话里的 AI 发消息(mcp__ccgui-sessions__send_message 的业务;接口 §4 错误总表的 ①④–⑧ 与单项失败)──────────────
@@ -1166,6 +1185,11 @@ export async function sendAiMessages({ sender, to, message } = {}, rows) {
     }
     const created = [...outcome.values()].filter((x) => x.m).map((x) => x.m);
     rec.sends -= targets.length - created.length; // 失败的目标不计入 16
+    if (rec.sentTargets instanceof Set) {
+      for (const m of created) {
+        if (m?.to?.sessionId) rec.sentTargets.add(m.to.sessionId.toLowerCase());
+      }
+    }
     if (created.length) await announce(created);
     for (const m of created) {
       if (m.status !== 'queued') continue;
@@ -1185,6 +1209,242 @@ export async function sendAiMessages({ sender, to, message } = {}, rows) {
     return { to: it.to, ok: true, id: t.shortId, name: t.name, delivery: x.delivery, note: it.merged ? SEND_NOTE.merged : noteOf(x) };
   });
   return { results, notice: XS_SEND_NOTICE };
+}
+
+// ── r345: 支线会话回合完成自动汇报（严格复用跨会话门禁、去向表、连锁深度、防注入信封与父会话维度扇入频控） ──
+const SIDE_BRANCH_FANIN_WINDOW_MS = 60_000;
+const SIDE_BRANCH_FANIN_LIMIT = 10;
+const SIDE_BRANCH_FANIN_MAX_BUCKETS = 512;
+const sideBranchFanInByParent = new Map(); // parentIdLower -> number[]
+const sideBranchFanInInFlight = new Map(); // parentIdLower -> number
+
+export function _resetSideBranchFanInForTest() {
+  sideBranchFanInByParent.clear();
+  sideBranchFanInInFlight.clear();
+}
+
+function pruneFanInStamps(parentKey, now = Date.now()) {
+  const arr = sideBranchFanInByParent.get(parentKey);
+  let kept = [];
+  if (arr) {
+    kept = arr.filter((t) => now - t < SIDE_BRANCH_FANIN_WINDOW_MS);
+    if (kept.length) sideBranchFanInByParent.set(parentKey, kept);
+    else sideBranchFanInByParent.delete(parentKey);
+  }
+  if (sideBranchFanInByParent.size > SIDE_BRANCH_FANIN_MAX_BUCKETS) {
+    for (const [k, stamps] of sideBranchFanInByParent) {
+      if (!stamps.some((t) => now - t < SIDE_BRANCH_FANIN_WINDOW_MS)) {
+        sideBranchFanInByParent.delete(k);
+      }
+    }
+    while (sideBranchFanInByParent.size > SIDE_BRANCH_FANIN_MAX_BUCKETS) {
+      let oldestKey;
+      let oldestTs = Infinity;
+      for (const [k, stamps] of sideBranchFanInByParent) {
+        let kOldest = Infinity;
+        for (const t of stamps) {
+          if (t < kOldest) kOldest = t;
+        }
+        if (kOldest < oldestTs) {
+          oldestTs = kOldest;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey === undefined) break;
+      sideBranchFanInByParent.delete(oldestKey);
+    }
+  }
+  return kept;
+}
+
+/**
+ * 支线自动汇报统一入口（由 services/side-branches.js 的 turnEnd 钩子调用）。
+ * 严格遵守：总开关、防自发自收、同回合防双发、零工具强降 guarded、按父会话 60s/10 条扇入频控（仅实际入箱成功扣减）、
+ * 连锁深度上限、待处理 50 条上限、decideRoute 与调度排队。
+ */
+export async function sendSideBranchReport({
+  branch,
+  runId = null,
+  turnEpoch = 0,
+  text = '',
+  branchTitle = '支线会话',
+  parentTitle = null,
+  parentProjectDir = null,
+  onPreparedOutcome = null,
+  onPreparedRollback = null,
+} = {}) {
+  if (!readXsEnabledSync()) {
+    return { state: 'skipped', reason: 'XS_DISABLED', messageId: null };
+  }
+  const fromSid = branch?.sessionId;
+  const targetSid = branch?.parentSessionId;
+  if (!isIdString(fromSid) || !isIdString(targetSid)) {
+    return { state: 'failed', reason: 'INVALID_BRANCH', messageId: null };
+  }
+  if (sameId(fromSid, targetSid)) {
+    return { state: 'skipped', reason: 'SELF_TARGET', messageId: null };
+  }
+  const targetKey = targetSid.toLowerCase();
+  if (runId && hasSentTargetInTurn(runId, turnEpoch, targetSid)) {
+    return { state: 'skipped', reason: 'SAME_TURN_ALREADY_SENT', messageId: null };
+  }
+
+  // 按目标父会话维度 60s/10 条扇入频控同步预占（防止并发支线同时 await 突破上限；仅实际入箱成功时才落正式戳扣配额）
+  const now = Date.now();
+  const fanStamps = pruneFanInStamps(targetKey, now);
+  const inFlight = sideBranchFanInInFlight.get(targetKey) || 0;
+  if (fanStamps.length + inFlight >= SIDE_BRANCH_FANIN_LIMIT) {
+    return { state: 'skipped', reason: 'COOLDOWN', messageId: null };
+  }
+
+  const trimmed = String(text ?? '').trim();
+  if (!trimmed) {
+    return { state: 'skipped', reason: 'EMPTY_REPLY', messageId: null };
+  }
+
+  sideBranchFanInInFlight.set(targetKey, inFlight + 1);
+  try {
+    const header = `【支线会话自动汇报】来源支线：${normalizeXsSourceName(branchTitle)}\n\n`;
+    const maxBodyBytes = Math.min(XS_LIMITS.bodyBytes, 16 * 1024);
+    const headerBytes = Buffer.byteLength(header, 'utf8');
+    const availBytes = Math.max(256, maxBodyBytes - headerBytes);
+    let bodyContent = trimmed;
+    if (Buffer.byteLength(bodyContent, 'utf8') > availBytes) {
+      let acc = '';
+      let used = 0;
+      for (const ch of bodyContent) {
+        const b = Buffer.byteLength(ch, 'utf8');
+        if (used + b > availBytes) break;
+        acc += ch;
+        used += b;
+      }
+      bodyContent = acc;
+    }
+    const message = `${header}${bodyContent}`;
+    const bodyBytes = Buffer.byteLength(message, 'utf8');
+
+    const rec = runId ? turnChains.get(`${runId}:${turnEpoch | 0}`) : null;
+    const chainId = rec?.chain?.chainId ?? randomUUID();
+    const hop = (rec?.chain?.hop ?? 0) + 1;
+
+    // 闸 5：零工具支线强降 guarded（'plan'），否则取实时权威档位回落支线记录档位；若支线上限已收紧为 guarded，同步钳制防沿用旧 permissive 档
+    let senderMode = branch.noTools === true
+      ? 'plan'
+      : (getAuthoritativeSessionMode(fromSid) ?? branch.parentPermissionMode ?? 'default');
+    if (branch.maxPermissionClass === 'guarded' && permissionClass(senderMode) === 'permissive') {
+      senderMode = 'default';
+    }
+
+    const prefs = readXsPrefsSync();
+    const profiles = await readProfilesQuietly();
+    const fp = profiles ? fingerprintOrNull(profiles.salt) : null;
+    const createdAt = new Date().toISOString();
+    const from = {
+      kind: 'session',
+      sessionId: fromSid,
+      title: branchTitle || '支线会话',
+      project: parentProjectDir ? (String(parentProjectDir).replace(/[/\\]+$/, '').split(/[/\\]/).pop() || null) : null,
+      mode: senderMode,
+    };
+
+    let outcome;
+    try {
+      outcome = await mutateXsInbox((messages, tx) => {
+        if (!readXsEnabledSync()) {
+          return { disabled: true };
+        }
+        let openCount = 0;
+        for (const m of messages) {
+          if ((m.status === 'pending' || m.status === 'queued') && sameId(m.to?.sessionId, targetSid)) {
+            openCount += 1;
+          }
+        }
+        if (openCount >= XS_LIMITS.pendingPerSession) {
+          return { full: true };
+        }
+        const f = targetFacts(targetSid, prefs, profiles, fp);
+        const route = decideRoute({
+          manual: false,
+          inbound: f.inbound,
+          hop,
+          paused: isAutoPaused(prefs),
+          hasProfile: f.hasProfile,
+          profileFresh: f.profileFresh,
+          senderMode,
+          targetMode: f.targetMode,
+          stuck: targetStuck(targetSid),
+          busy: targetBusy(targetSid, false),
+        });
+        const m = {
+          id: randomUUID(),
+          createdAt,
+          status: route.status === 'pending' ? 'pending' : 'queued',
+          chainId,
+          hop,
+          from,
+          to: { sessionId: targetSid, title: parentTitle ?? null, projectPath: parentProjectDir ?? null },
+          bodyBytes,
+          via: null,
+          heldReason: route.status === 'pending' ? route.heldReason : null,
+        };
+        messages.push(m);
+        tx.putBody(m.id, message);
+        // 纯内存同步回调（零 await、禁入写锁）：确保 messages.json rename 可见前，侧栏/GET 即可读到一致的 lastNotifyStatus
+        if (typeof onPreparedOutcome === 'function') {
+          const preparedState = route.status === 'pending'
+            ? 'card'
+            : (route.status === 'queued' ? 'queued' : 'delivered');
+          const preparedReason = route.status === 'pending' ? (route.heldReason ?? null) : null;
+          onPreparedOutcome({ state: preparedState, reason: preparedReason, messageId: m.id, at: createdAt });
+        }
+        return {
+          full: false,
+          disabled: false,
+          m: structuredClone(m),
+          route,
+        };
+      });
+    } catch (e) {
+      if (typeof onPreparedRollback === 'function') {
+        try { onPreparedRollback(); } catch {}
+      }
+      console.warn(`[xsession] 支线自动汇报写盘失败 sid=${fromSid}: ${e?.cause?.code || e?.code || e?.name || 'ERR'}`);
+      return { state: 'failed', reason: 'STORAGE_WRITE_FAILED', messageId: null };
+    }
+
+    if (outcome.disabled) {
+      return { state: 'skipped', reason: 'XS_DISABLED', messageId: null };
+    }
+    if (outcome.full) {
+      return { state: 'skipped', reason: 'INBOX_FULL', messageId: null };
+    }
+
+    // 仅实际投递入箱成功时才转记正式戳扣减父会话 60s 扇入配额
+    const doneNow = Date.now();
+    const stampsNow = pruneFanInStamps(targetKey, doneNow);
+    stampsNow.push(doneNow);
+    sideBranchFanInByParent.set(targetKey, stampsNow);
+    pruneFanInStamps(targetKey, doneNow);
+
+    const m = outcome.m;
+    await announce([m]);
+    if (m.status === 'queued') {
+      queuedHint.add(targetKey);
+      scheduler.kick(targetSid);
+    }
+
+    if (outcome.route.status === 'pending') {
+      return { state: 'card', reason: outcome.route.heldReason ?? null, messageId: m.id };
+    }
+    if (outcome.route.status === 'queued') {
+      return { state: 'queued', reason: null, messageId: m.id };
+    }
+    return { state: 'delivered', reason: null, messageId: m.id };
+  } finally {
+    const left = (sideBranchFanInInFlight.get(targetKey) || 1) - 1;
+    if (left <= 0) sideBranchFanInInFlight.delete(targetKey);
+    else sideBranchFanInInFlight.set(targetKey, left);
+  }
 }
 
 // ── 调度器的评估(每会话串行;见 xsession-scheduler.js)──────────────────────────────────────────────────────────

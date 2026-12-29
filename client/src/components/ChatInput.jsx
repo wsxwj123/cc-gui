@@ -14,6 +14,7 @@ import { TodoPanel } from './TodoPanel.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { GoalBar } from './GoalBar.jsx';
 import { SessionMonitorDrawer } from './SessionMonitorDrawer.jsx';
+import { buildArchivedSessionIdSet, countActiveSideBranchesForFamily } from '../utils/sessionMonitorState.js';
 import { ImageLightbox } from './ImageLightbox.jsx';
 import { AnchoredPopover, ModelSelector } from './SessionSelectors.jsx';
 import { isAutoContinueItem, isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
@@ -363,6 +364,16 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       && !TODO_BG_TERMINAL.includes(t.status) && t.livePhase !== 'idle'
     )).length;
   });
+  const sessionSideBranchCount = useStore((s) => {
+    if (!sessionId) return 0;
+    const archivedIds = buildArchivedSessionIdSet({
+      sessions: s.sessions,
+      sessionsByProject: s.sessionsByProject,
+      paneSessions: s.paneSessions,
+      selectedSession: s.selectedSession,
+    });
+    return countActiveSideBranchesForFamily(s.sideBranchesById, sessionId, archivedIds);
+  });
   const prevPermCountRef = useRef(pendingPermCount);
   useEffect(() => {
     if (pendingPermCount > prevPermCountRef.current) setPermFolded(false);
@@ -389,7 +400,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   const visibleQueueCount = queueItems.filter((q) => !q.hidden && !isSteeringItem(q)).length;
   const pillsIconOnly = useAtomicIconGroup(
     pillsRef,
-    [sessionActiveAgentsCount, sessionActiveBgCount, !!goal, visiblePlanCount, todoTotal, todoDone, xsCount, visibleQueueCount, pendingPermCount],
+    [sessionActiveAgentsCount, sessionActiveBgCount, sessionSideBranchCount, !!goal, visiblePlanCount, todoTotal, todoDone, xsCount, visibleQueueCount, pendingPermCount],
     { availRef: composerColRef, hysteresis: 10 },
   );
   const sessions = useStore((s) => s.sessions);
@@ -628,6 +639,10 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       const currentSid = sessionId ?? null;
       if (hasExpectedSession && detail.expectedSessionId !== currentSid) {
         detail.onHandled?.({ ok: false, reason: 'session-mismatch' });
+        return;
+      }
+      if (prevDraftKeyRef.current !== draftKey) {
+        detail.onHandled?.({ ok: false, reason: 'draft-hydrating' });
         return;
       }
       if (detail.requireEditable && (coveredBySubagent || disabled || rcLocked)) {
@@ -1243,19 +1258,19 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             data-tour="session-monitor"
             onClick={() => setMonitorOpen((v) => !v)}
             aria-expanded={monitorOpen}
-            title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子智能体 / ${sessionActiveBgCount} 个后台任务）`}
+            title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子智能体 / ${sessionActiveBgCount} 个后台任务 / ${sessionSideBranchCount} 条支线会话）`}
             className={`cgui-atomic-btn md:h-7 h-6 px-2 rounded-control border text-[0.75rem] font-body flex items-center gap-1.5 transition-colors shrink-0 ${
               monitorOpen
                 ? 'border-accent bg-accent text-on-accent font-medium'
-                : (sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0)
+                : (sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0 || sessionSideBranchCount > 0)
                   ? 'border-accent/50 bg-accent/10 text-accent font-medium hover:bg-accent/15'
                   : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
             }`}
           >
             <Activity size={11} className="shrink-0" />
             <span className="ctrl-label whitespace-nowrap">
-              {sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0
-                ? <>会话监控 · 子智能体 <span className="font-mono tabular-nums">{sessionActiveAgentsCount}</span> · 后台 <span className="font-mono tabular-nums">{sessionActiveBgCount}</span></>
+              {sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0 || sessionSideBranchCount > 0
+                ? <>会话监控 · 子智能体 <span className="font-mono tabular-nums">{sessionActiveAgentsCount}</span> · 后台 <span className="font-mono tabular-nums">{sessionActiveBgCount}</span>{sessionSideBranchCount > 0 ? <> · 支线 <span className="font-mono tabular-nums">{sessionSideBranchCount}</span></> : null}</>
                 : '会话监控'}
             </span>
           </button>

@@ -12,6 +12,10 @@ import {
   resolvePinnedSessionItems,
 } from '../services/session-reader.js';
 import { applySessionSyncPut, normalizeSessionSync, SYNC_KINDS } from '../session-sync.js';
+import { SESSION_UUID_RE } from '../utils/safe-path.js';
+import { recordConfirmedSessionMode } from './chat.js';
+import { checkBranchPermissionCeiling, getSideBranchAsync, listSideBranches, onSideBranchModeChange } from '../services/side-branches.js';
+import { permissionClass } from '../services/xsession-policy.js';
 import { ensureBackup } from '../utils/guarded-json.js';
 import { parsePrefsJson, readDisableResponseCompressionSync } from '../utils/prefs-json.js';
 import { atomicWriteJson } from '../utils/atomic-json.js';
@@ -967,18 +971,68 @@ router.get('/prefs/session-sync', async (_req, res) => {
 // 幂等:同 body 重放结果一致;无变化时不写盘不广播。
 router.put('/prefs/session-sync', async (req, res) => {
   try {
+    // r345 R7/R8: 仅 clear 未传时才判定单键 permissionMode 写入/清除（互斥校验由 applySessionSyncPut 统一兜底返 400）
+    const isPermPut = req.body?.clear == null
+      && req.body?.kind === 'permissionMode'
+      && typeof req.body.sessionId === 'string'
+      && SESSION_UUID_RE.test(req.body.sessionId);
+    const isPermSet = isPermPut && typeof req.body.value === 'string' && req.body.value !== '';
+    const isPermClearOne = isPermPut && (req.body.value == null || req.body.value === '');
+    if (isPermSet && permissionClass(req.body.value)) {
+      let targetBranch = null;
+      try {
+        targetBranch = await getSideBranchAsync(req.body.sessionId);
+      } catch {
+        return res.status(500).json({ error: '支线元数据读取失败', code: 'STORAGE_WRITE_FAILED' });
+      }
+      if (targetBranch) {
+        const ceil = checkBranchPermissionCeiling(targetBranch, req.body.value);
+        if (!ceil.ok) {
+          return res.status(ceil.status).json({ error: ceil.error, code: ceil.code });
+        }
+      }
+    }
+
     const out = await withPrefsQueue(async () => {
       const prefs = await loadPrefsForWrite();
+      const clearedIds = req.body?.clear === 'permissionModes'
+        ? Object.keys(normalizeSessionSync(prefs.sessionSync).permissionModes)
+        : [];
       const r = applySessionSyncPut(prefs.sessionSync, req.body);
       if (r.error) return r;
       if (r.changed) {
         prefs.sessionSync = r.maps;
         await savePrefs(prefs);
       }
-      return r;
+      return { ...r, clearedIds };
     });
     if (out.error) return res.status(400).json({ error: out.error });
     if (out.changed) broadcast({ type: 'session-sync', ...out.maps });
+    // r345 R6/R7/R8: clear 整表清空优先处理；同步更新常驻权威档位并联动收紧既有子支线
+    if (req.body?.clear === 'permissionModes') {
+      const affected = new Set();
+      for (const id of out.clearedIds || []) {
+        if (typeof id === 'string' && SESSION_UUID_RE.test(id)) affected.add(id.toLowerCase());
+      }
+      try {
+        const allBranches = await listSideBranches();
+        for (const br of Object.values(allBranches || {})) {
+          if (br?.parentSessionId && SESSION_UUID_RE.test(br.parentSessionId)) {
+            affected.add(br.parentSessionId.toLowerCase());
+          }
+        }
+      } catch { /* 读取失败不阻断已清表的会话复位 */ }
+      for (const sid of affected) {
+        recordConfirmedSessionMode(sid, 'default');
+        await onSideBranchModeChange({ sessionId: sid, mode: 'default' });
+      }
+    } else if (isPermSet && permissionClass(req.body.value)) {
+      recordConfirmedSessionMode(req.body.sessionId, req.body.value);
+      await onSideBranchModeChange({ sessionId: req.body.sessionId, mode: req.body.value });
+    } else if (isPermClearOne) {
+      recordConfirmedSessionMode(req.body.sessionId, 'default');
+      await onSideBranchModeChange({ sessionId: req.body.sessionId, mode: 'default' });
+    }
     res.json({ ok: true, ...out.maps });
   } catch (e) {
     res.status(500).json({ error: '写入会话偏好失败：' + e.message });

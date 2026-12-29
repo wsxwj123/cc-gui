@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useContext, useMemo } from 'react';
 import {
-  Brain, Copy, Check,
+  Brain, Copy, Check, CornerLeftUp,
   Wrench, BookOpen, Pencil, Terminal, FileText, Search,
   Globe, Edit3, Loader2, RotateCcw, Bot, GitBranch, Send, ShieldAlert
 } from './Icon.jsx';
@@ -984,7 +984,7 @@ function UsageDisplay({ message, hideCost = false }) {
 // making the whole UI (provider & model menus included) feel laggy. `turn` comes
 // from the persisted `messages` array which is referentially stable while a NEW
 // turn streams into separate state, so memo lets the old turns skip re-render.
-function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hiddenSendNotices = null, isLiveTurn = false, hideCost = false }) {
+function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch, onQuoteToParent, retryActive, hiddenSendNotices = null, isLiveTurn = false, hideCost = false }) {
   const [showThinking, setShowThinking] = useState(false);
   const chatMode = useStore((s) => s.chatMode);
   const showChatAvatar = useStore((s) => s.showChatAvatar);
@@ -1306,6 +1306,30 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
                   >
                     <GitBranch size={11} />
                     <span className="cgui-action-label">分叉</span>
+                  </button>
+                )}
+                {onOpenSideBranch && turn.uuid && (
+                  <button
+                    type="button"
+                    data-testid="turn-open-side-branch"
+                    onClick={() => onOpenSideBranch(turn.uuid)}
+                    className="h-7 px-2.5 rounded-[7px] border border-[var(--cg-border-subtle)] bg-[var(--cgui-surface-elevated)] text-[0.75rem] font-body text-ink-muted hover:text-accent transition-colors inline-flex items-center gap-1"
+                    title="从此回合派生一条独立支线会话并在分屏打开（原会话不受影响）"
+                  >
+                    <GitBranch size={11} />
+                    <span className="cgui-action-label">从此开支线</span>
+                  </button>
+                )}
+                {onQuoteToParent && fullText && (
+                  <button
+                    type="button"
+                    data-testid="turn-quote-to-parent"
+                    onClick={() => onQuoteToParent(fullText, turn)}
+                    className="h-7 px-2.5 rounded-[7px] border border-accent/35 bg-accent/10 text-[0.75rem] font-body text-accent hover:bg-accent/15 transition-colors inline-flex items-center gap-1"
+                    title="将本条回复引用到所属主会话输入框（不自动发送）"
+                  >
+                    <CornerLeftUp size={11} />
+                    <span className="cgui-action-label">引用到主输入框</span>
                   </button>
                 )}
                 <XsForwardButton text={fullText} sessionId={turn.sessionId} bubbleRef={bubbleRef} />
