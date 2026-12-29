@@ -395,7 +395,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   );
 
   return (
-    <div className="markdown-content text-[var(--fs-prose)] font-reading leading-[var(--lh-prose)]">
+    <div className="markdown-content text-[length:var(--fs-prose)] font-reading leading-[var(--lh-prose)]">
       {/* remarkGfm: GitHub-flavored markdown — tables, strikethrough, task
           lists, autolinks. Without it Claude's `| col | col |` tables come
           out as a single run-on text line (which is what was happening). */}

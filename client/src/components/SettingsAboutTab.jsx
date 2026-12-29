@@ -320,7 +320,7 @@ export function SettingsAboutTab({
         data-testid="settings-about-links"
         className="settings-group-card space-y-2.5"
       >
-        <div className="text-[var(--fs-prose)] font-medium text-ink font-body">项目与文档</div>
+        <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">项目与文档</div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           {PROJECT_LINKS.map((item) => {
             const LinkIcon = item.icon;
@@ -343,10 +343,10 @@ export function SettingsAboutTab({
                   <LinkIcon size={16} />
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="block text-[var(--fs-ui)] font-medium text-ink font-body truncate">
+                  <span className="block text-[length:var(--fs-ui)] font-medium text-ink font-body truncate">
                     {item.title}
                   </span>
-                  <span className="block text-[var(--fs-meta)] text-ink-faint font-body truncate mt-0.5">
+                  <span className="block text-[length:var(--fs-meta)] text-ink-faint font-body truncate mt-0.5">
                     {item.desc}
                   </span>
                 </span>
@@ -392,12 +392,12 @@ export function SettingsAboutTab({
       {/* 4. 脱敏诊断包导出与使用指引 */}
       <div className="settings-group-card flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <div className="text-[var(--fs-prose)] font-medium text-ink font-body">脱敏诊断包与使用指引</div>
-          <div className="text-[var(--fs-meta)] text-ink-faint font-body mt-0.5">
+          <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">脱敏诊断包与使用指引</div>
+          <div className="text-[length:var(--fs-meta)] text-ink-faint font-body mt-0.5">
             导出不含密钥、Cookie 或会话正文的 .json 诊断快照（上限 256 KiB）
           </div>
           {exportErr && (
-            <div className="mt-1.5 flex items-center gap-1.5 text-[var(--fs-meta)] text-error font-body">
+            <div className="mt-1.5 flex items-center gap-1.5 text-[length:var(--fs-meta)] text-error font-body">
               <AlertCircle size={14} className="shrink-0" />
               <span>{exportErr}</span>
             </div>
@@ -410,7 +410,7 @@ export function SettingsAboutTab({
             disabled={!isLocal || isRestricted || exporting}
             title={!isLocal || isRestricted ? '诊断包导出仅限电脑本机操作' : '导出脱敏 .json 诊断包'}
             onClick={() => { void handleExportBundle(); }}
-            className="btn-accent h-8 px-3 text-[var(--fs-ui)] font-body inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+            className="btn-accent h-8 px-3 text-[length:var(--fs-ui)] font-body inline-flex items-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <Download size={14} />
             {exporting ? '正在导出…' : '导出诊断包 (.json)'}
@@ -418,7 +418,7 @@ export function SettingsAboutTab({
           <button
             type="button"
             onClick={() => onOpenGuide?.()}
-            className="h-8 px-3 rounded-control border border-canvas-deep text-[var(--fs-ui)] font-body text-ink-soft hover:text-ink cg-hover inline-flex items-center gap-1.5"
+            className="h-8 px-3 rounded-control border border-canvas-deep text-[length:var(--fs-ui)] font-body text-ink-soft hover:text-ink cg-hover inline-flex items-center gap-1.5"
           >
             <HelpCircle size={14} />
             查看指引

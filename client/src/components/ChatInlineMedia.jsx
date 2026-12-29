@@ -159,7 +159,7 @@ function OutOfWorkspaceMediaCard({ path, mediaKind = 'image', isRestricted = fal
     <div
       data-testid="out-of-workspace-media-card"
       data-restricted={isRestricted ? '1' : '0'}
-      className="rounded-lg border border-canvas-deep bg-canvas-warm/80 px-3 py-2 text-[var(--fs-meta)] font-body text-ink-soft flex items-center justify-between gap-2.5 max-w-full min-w-0"
+      className="rounded-lg border border-canvas-deep bg-canvas-warm/80 px-3 py-2 text-[length:var(--fs-meta)] font-body text-ink-soft flex items-center justify-between gap-2.5 max-w-full min-w-0"
     >
       <div className="flex items-center gap-2 min-w-0 flex-1">
         <KindIcon size={14} className="text-accent shrink-0" />
@@ -170,7 +170,7 @@ function OutOfWorkspaceMediaCard({ path, mediaKind = 'image', isRestricted = fal
           >
             {displayName}
           </div>
-          <div className="text-[var(--fs-meta)] text-ink-faint truncate">
+          <div className="text-[length:var(--fs-meta)] text-ink-faint truncate">
             {isRestricted ? '工作区外媒体产物（远程受限模式已脱敏）' : '工作区外媒体产物（不在预览白名单目录）'}
           </div>
         </div>
@@ -182,7 +182,7 @@ function OutOfWorkspaceMediaCard({ path, mediaKind = 'image', isRestricted = fal
             data-testid="oow-media-reveal-btn"
             disabled={revealing}
             onClick={handleReveal}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft hover:text-ink text-[var(--fs-meta)] transition-colors disabled:opacity-45"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft hover:text-ink text-[length:var(--fs-meta)] transition-colors disabled:opacity-45"
           >
             <FolderOpen size={14} />
             <span>在文件夹中显示</span>
@@ -191,7 +191,7 @@ function OutOfWorkspaceMediaCard({ path, mediaKind = 'image', isRestricted = fal
             type="button"
             data-testid="oow-media-copy-path-btn"
             onClick={handleCopyPath}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft hover:text-ink text-[var(--fs-meta)] transition-colors"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft hover:text-ink text-[length:var(--fs-meta)] transition-colors"
           >
             {copied ? <Check size={14} className="text-success" /> : <Copy size={14} />}
             <span>{copied ? '已复制' : '复制路径'}</span>
@@ -716,7 +716,7 @@ function LoadedLocalImageCard({
           }
         />
       </span>
-      <span className="flex items-center justify-between gap-1.5 px-2 py-1 border-t border-canvas-deep/60 bg-canvas-warm/80 text-[var(--fs-meta)] text-ink-soft min-w-0">
+      <span className="flex items-center justify-between gap-1.5 px-2 py-1 border-t border-canvas-deep/60 bg-canvas-warm/80 text-[length:var(--fs-meta)] text-ink-soft min-w-0">
         <span className="truncate font-mono max-w-[140px]" title={isRestricted ? (fileName || alt || '图片') : (path || fileName)}>
           {fileName || alt || '图片'}
         </span>
@@ -727,7 +727,7 @@ function LoadedLocalImageCard({
             onClick={handleCardCopy}
             title="复制图片"
             aria-label="复制图片"
-            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[var(--fs-meta)] text-ink-muted hover:text-ink hover:bg-canvas-deep/60 transition-colors shrink-0"
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[length:var(--fs-meta)] text-ink-muted hover:text-ink hover:bg-canvas-deep/60 transition-colors shrink-0"
           >
             {copiedImg ? <Check size={14} className="text-success" /> : <Copy size={14} />}
           </button>
@@ -749,7 +749,7 @@ function LoadedLocalImageCard({
               }}
               title={!canQuote || isRestricted ? '当前会话只读或已归档，不可引用' : '引用到输入框'}
               aria-label="引用到输入框"
-              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[var(--fs-meta)] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[length:var(--fs-meta)] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
             >
               <CornerLeftUp size={14} />
             </button>
@@ -764,7 +764,7 @@ function LoadedLocalImageCard({
               }}
               title="在右侧文件面板打开"
               aria-label="在右侧文件面板打开"
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[var(--fs-meta)] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[length:var(--fs-meta)] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
             >
               <FolderOpen size={14} />
               <span>打开</span>
@@ -1358,7 +1358,7 @@ export function ChatInlineMediaGallery({
                       : 'block w-full h-44 object-contain bg-canvas-warm/60 cursor-zoom-in'
                   }
                 />
-                <div className="flex items-center justify-between gap-1.5 px-2 py-1 border-t border-canvas-deep/60 bg-canvas-warm/80 text-[var(--fs-meta)] text-ink-soft min-w-0">
+                <div className="flex items-center justify-between gap-1.5 px-2 py-1 border-t border-canvas-deep/60 bg-canvas-warm/80 text-[length:var(--fs-meta)] text-ink-soft min-w-0">
                   <span className="truncate font-mono max-w-[140px]">{item.name}</span>
                   <span className="inline-flex items-center gap-1 shrink-0">
                     <button
@@ -1460,7 +1460,7 @@ export function ChatInlineMediaGallery({
             type="button"
             data-testid="chat-inline-media-expand"
             onClick={() => setExpanded((v) => !v)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas-warm hover:bg-canvas-deep/50 text-[var(--fs-meta)] text-ink-soft hover:text-ink font-body transition-colors"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas-warm hover:bg-canvas-deep/50 text-[length:var(--fs-meta)] text-ink-soft hover:text-ink font-body transition-colors"
           >
             {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
             <span>{expanded ? '收起多余媒体' : `展开其余 ${hiddenCount} 个媒体`}</span>

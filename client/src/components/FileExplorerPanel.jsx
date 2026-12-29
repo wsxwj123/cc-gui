@@ -1015,7 +1015,7 @@ function TreeNode({ path, name, depth, isDir, isRoot, parentPath, expanded, dirs
         // 同手势随后的 contextmenu 落在遮罩上被压掉。(曾归因"macOS WKWebView 对 select-none
         // 不派发 contextmenu",已被同版最小复现推翻——真因是自家手势时序 bug,f2f7a8b 已修。)
         onMouseDown={(e) => { if (e.button === 2 && onCtx) onCtx(e, { path, name, isDir, isRoot: !!isRoot, parentPath }); }}
-        className={`group flex items-center gap-1.5 min-h-[var(--row-h)] px-2 py-0.5 rounded cursor-pointer text-[var(--fs-ui)] font-body select-none ${
+        className={`group flex items-center gap-1.5 min-h-[var(--row-h)] px-2 py-0.5 rounded cursor-pointer text-[length:var(--fs-ui)] font-body select-none ${
           isChecked ? 'bg-accent/20 text-ink' : isSelected ? 'bg-accent/15 text-accent' : 'hover:bg-canvas-warm text-ink'
         }`}
         style={{ paddingLeft: `${0.5 + depth * 0.9}rem`, marginBottom: 'var(--row-gap)' }}

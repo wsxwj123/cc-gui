@@ -778,7 +778,7 @@ function BgTaskCard({ task }) {
           >
             {expanded ? <ChevronDown size={14} className="text-[var(--cg-warn-ink)] shrink-0" /> : <ChevronRight size={14} className="text-[var(--cg-warn-ink)] shrink-0" />}
             <PlayCircle size={14} className="text-[var(--cg-warn-ink)] shrink-0" />
-            <span className="text-[var(--fs-meta)] font-medium text-ink font-mono truncate" title={task.command}>
+            <span className="text-[length:var(--fs-meta)] font-medium text-ink font-mono truncate" title={task.command}>
               {task.description || task.command || '后台命令'}
             </span>
           </button>
@@ -790,7 +790,7 @@ function BgTaskCard({ task }) {
                 data-testid="agent-panel-bgtask-kill-btn"
                 disabled={stopping}
                 onClick={onStop}
-                className="flex items-center gap-1 text-[var(--fs-meta)] px-1.5 py-0.5 rounded cg-tone-err cg-tone-hover border cursor-pointer disabled:opacity-50"
+                className="flex items-center gap-1 text-[length:var(--fs-meta)] px-1.5 py-0.5 rounded cg-tone-err cg-tone-hover border cursor-pointer disabled:opacity-50"
                 title="中断这个后台任务(杀掉其进程)"
               >
                 {stopping ? <Loader2 size={14} className="animate-spin" /> : <Square size={14} />}
@@ -800,16 +800,16 @@ function BgTaskCard({ task }) {
           </div>
         </div>
         {task.command && (
-          <div className="text-[var(--fs-meta)] text-ink-muted font-mono truncate pl-5" title={task.command}>$ {task.command}</div>
+          <div className="text-[length:var(--fs-meta)] text-ink-muted font-mono truncate pl-5" title={task.command}>$ {task.command}</div>
         )}
-        <div className="flex items-center gap-3 mt-1.5 pl-5 text-[var(--fs-meta)] text-ink-faint font-mono">
+        <div className="flex items-center gap-3 mt-1.5 pl-5 text-[length:var(--fs-meta)] text-ink-faint font-mono">
           {task.startedAt && <span className="flex items-center gap-1"><Clock size={12} />{fmtElapsed(elapsed)}</span>}
           {task.shellId && <span className="truncate opacity-70" title={task.shellId}>{task.shellId}</span>}
           {ownerAgentName && (
             <span className="truncate opacity-70 font-body" title={`由子代理 ${ownerAgentName} 启动`}>子代理 {ownerAgentName}</span>
           )}
         </div>
-        {stopNote && <div className="mt-1.5 pl-5 text-[var(--fs-meta)] text-[var(--cg-warn-ink)] font-body leading-snug">{stopNote}</div>}
+        {stopNote && <div className="mt-1.5 pl-5 text-[length:var(--fs-meta)] text-[var(--cg-warn-ink)] font-body leading-snug">{stopNote}</div>}
       </div>
       {expanded && (
         <div className="border-t border-[var(--cg-warn-border)] bg-canvas">

@@ -363,7 +363,7 @@ export function RemoteControlButton({ session, stacked }) {
       {busy
         ? <Loader2 size={stacked ? 16 : 16} className="shrink-0 animate-spin" />
         : <Smartphone size={stacked ? 16 : 16} className="shrink-0" />}
-      <span className={`ctrl-label cgui-stable-btn border-0 ${stacked ? 'text-[var(--fs-meta)] leading-none font-body' : 'whitespace-nowrap'}`}>
+      <span className={`ctrl-label cgui-stable-btn border-0 ${stacked ? 'text-[length:var(--fs-meta)] leading-none font-body' : 'whitespace-nowrap'}`}>
         {REMOTE_STABLE_LABELS.map((slot) => (
           <span key={slot} className="cgui-stable-slot" aria-hidden="true">
             <span className="cgui-stable-ghost-text" data-label={slot} />
@@ -812,7 +812,7 @@ export function ProviderSwitcher({ hideLabel = false, tourAnchor = false, respon
         className="flex items-center gap-1 md:h-7 max-md:min-h-7 max-md:py-1 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors"
         title={`Provider: ${label} — 点击切换;增删改/测试在弹层底部「管理 Provider」`}>
         <Server size={16} className="text-ink-muted shrink-0" />
-        {!hideLabel && <span className="ctrl-label text-[var(--fs-ui)] font-body text-ink-muted whitespace-nowrap max-w-[96px] truncate">{label}</span>}
+        {!hideLabel && <span className="ctrl-label text-[length:var(--fs-ui)] font-body text-ink-muted whitespace-nowrap max-w-[96px] truncate">{label}</span>}
         <ChevronDown size={14} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {/* r16-2:低额度红点(按钮的兄弟节点,不嵌套在 button 里) */}

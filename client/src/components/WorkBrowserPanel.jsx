@@ -2343,13 +2343,13 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               className="flex-1 min-h-0 flex flex-col items-center justify-center p-6 text-center bg-canvas gap-3"
             >
               <Loader2 size={24} className="animate-spin text-accent" />
-              <div className="text-[var(--fs-prose)] font-medium text-ink font-body">正在启动内置浏览器…</div>
-              <div className="text-[var(--fs-meta)] text-ink-muted font-body">首次拉起可能需要数秒，完成后将自动就绪</div>
+              <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">正在启动内置浏览器…</div>
+              <div className="text-[length:var(--fs-meta)] text-ink-muted font-body">首次拉起可能需要数秒，完成后将自动就绪</div>
               <button
                 type="button"
                 data-testid="browser-return-start-btn"
                 onClick={returnToStartGuide}
-                className="mt-1 px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas-warm/60 hover:bg-canvas-warm text-[var(--fs-ui)] text-ink-soft hover:text-ink font-body"
+                className="mt-1 px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas-warm/60 hover:bg-canvas-warm text-[length:var(--fs-ui)] text-ink-soft hover:text-ink font-body"
               >
                 返回起始页
               </button>
@@ -2363,10 +2363,10 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               className="flex-1 min-h-0 flex flex-col items-center justify-center p-6 text-center bg-canvas gap-3"
             >
               <AlertTriangle size={24} className="text-error" />
-              <div className="text-[var(--fs-prose)] font-medium text-ink font-body">
+              <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">
                 {crashed ? '内置浏览器进程已意外退出' : '内置浏览器启动失败'}
               </div>
-              <div className="text-[var(--fs-meta)] text-ink-muted font-body max-w-sm break-words">
+              <div className="text-[length:var(--fs-meta)] text-ink-muted font-body max-w-sm break-words">
                 {launchError || '未能连接到浏览器内核，请重试启动或返回起始页检查内核状态。'}
               </div>
               <div className="flex items-center gap-2 pt-1">
@@ -2374,7 +2374,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   type="button"
                   data-testid="browser-retry-launch-btn"
                   onClick={() => void handleLaunchManaged(undefined, 'embedded')}
-                  className="px-3 py-1.5 rounded-control bg-accent text-on-accent hover:bg-accent/90 text-[var(--fs-ui)] font-body font-medium"
+                  className="px-3 py-1.5 rounded-control bg-accent text-on-accent hover:bg-accent/90 text-[length:var(--fs-ui)] font-body font-medium"
                 >
                   重试启动
                 </button>
@@ -2382,7 +2382,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   type="button"
                   data-testid="browser-return-start-btn"
                   onClick={returnToStartGuide}
-                  className="px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[var(--fs-ui)] text-ink-soft hover:text-ink font-body"
+                  className="px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] text-ink-soft hover:text-ink font-body"
                 >
                   返回起始页
                 </button>
@@ -2399,24 +2399,24 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   className="absolute inset-0 z-20 bg-canvas overflow-y-auto p-3 space-y-3 min-w-0"
                 >
                   <div className="rounded-panel border border-canvas-deep bg-canvas-warm/30 p-3 space-y-1.5">
-                    <div className="flex items-center gap-1.5 text-[var(--fs-prose)] font-medium font-body text-ink">
+                    <div className="flex items-center gap-1.5 text-[length:var(--fs-prose)] font-medium font-body text-ink">
                       <Globe size={16} className="text-accent shrink-0" />
                       <span>内置浏览器已就绪</span>
                     </div>
-                    <p className="text-[var(--fs-meta)] font-body text-ink-muted leading-relaxed">
+                    <p className="text-[length:var(--fs-meta)] font-body text-ink-muted leading-relaxed">
                       在顶部地址栏输入本地端口（<span className="font-mono">localhost:5173</span>）极速直连预览，或输入任意 <span className="font-mono">https://</span> 外网地址直接打开。
                     </p>
                   </div>
 
                   <div className="space-y-1.5">
-                    <div className="text-[var(--fs-meta)] font-medium font-body text-ink-muted">常见本机开发端口</div>
+                    <div className="text-[length:var(--fs-meta)] font-medium font-body text-ink-muted">常见本机开发端口</div>
                     <div className="flex flex-wrap gap-1.5">
                       {COMMON_DEV_PORTS.map((item) => (
                         <button
                           key={item.url}
                           type="button"
                           onClick={() => void openUnifiedUrl(item.url, { mode: 'auto' })}
-                          className="px-2.5 py-1 rounded border border-canvas-deep bg-canvas text-[var(--fs-meta)] font-mono text-ink hover:bg-canvas-warm transition-colors"
+                          className="px-2.5 py-1 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] font-mono text-ink hover:bg-canvas-warm transition-colors"
                         >
                           {item.label}
                         </button>
@@ -2426,14 +2426,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
 
                   {recentStartUrls.length > 0 && (
                     <div className="space-y-1.5">
-                      <div className="text-[var(--fs-meta)] font-medium font-body text-ink-muted">最近访问</div>
+                      <div className="text-[length:var(--fs-meta)] font-medium font-body text-ink-muted">最近访问</div>
                       <div className="space-y-1">
                         {recentStartUrls.map((url) => (
                           <div key={url} className="flex items-center gap-1 rounded border border-canvas-deep bg-canvas px-2 py-1 min-w-0">
                             <button
                               type="button"
                               onClick={() => void openUnifiedUrl(url, { mode: 'auto' })}
-                              className="flex-1 min-w-0 text-left text-[var(--fs-meta)] font-mono text-ink hover:text-accent truncate"
+                              className="flex-1 min-w-0 text-left text-[length:var(--fs-meta)] font-mono text-ink hover:text-accent truncate"
                               title={url}
                             >
                               {url}
@@ -2454,14 +2454,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
 
                   {imported.topSites.length > 0 && (
                     <div className="space-y-1.5">
-                      <div className="text-[var(--fs-meta)] font-medium font-body text-ink-muted">已导入常用站点</div>
+                      <div className="text-[length:var(--fs-meta)] font-medium font-body text-ink-muted">已导入常用站点</div>
                       <div className="flex flex-wrap gap-1.5">
                         {imported.topSites.slice(0, 12).map((site) => (
                           <button
                             key={site.url}
                             type="button"
                             onClick={() => void openUnifiedUrl(site.url, { mode: 'managed' })}
-                            className="max-w-full px-2.5 py-1 rounded border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[var(--fs-meta)] text-ink-soft truncate"
+                            className="max-w-full px-2.5 py-1 rounded border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-meta)] text-ink-soft truncate"
                           >
                             {site.title}
                           </button>
@@ -2478,15 +2478,15 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   className="absolute inset-0 z-20 bg-canvas flex flex-col items-center justify-center p-6 text-center gap-3"
                 >
                   <Loader2 size={22} className="animate-spin text-accent" />
-                  <div className="text-[var(--fs-prose)] font-medium text-ink font-body">正在加载页面…</div>
+                  <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">正在加载页面…</div>
                   {lastAttemptedNavUrl && (
-                    <div className="text-[var(--fs-meta)] font-mono text-ink-faint max-w-sm truncate">{lastAttemptedNavUrl}</div>
+                    <div className="text-[length:var(--fs-meta)] font-mono text-ink-faint max-w-sm truncate">{lastAttemptedNavUrl}</div>
                   )}
                   <button
                     type="button"
                     data-testid="browser-return-start-btn"
                     onClick={returnToStartGuide}
-                    className="mt-1 px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas-warm/60 hover:bg-canvas-warm text-[var(--fs-ui)] text-ink-soft hover:text-ink font-body"
+                    className="mt-1 px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas-warm/60 hover:bg-canvas-warm text-[length:var(--fs-ui)] text-ink-soft hover:text-ink font-body"
                   >
                     返回起始页
                   </button>
@@ -2499,15 +2499,15 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   className="absolute inset-0 z-20 bg-canvas flex flex-col items-center justify-center p-6 text-center gap-3"
                 >
                   <AlertTriangle size={22} className="text-error" />
-                  <div className="text-[var(--fs-prose)] font-medium text-ink font-body">页面加载失败</div>
-                  <div className="text-[var(--fs-meta)] text-ink-muted font-body max-w-sm break-words">{navError}</div>
+                  <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">页面加载失败</div>
+                  <div className="text-[length:var(--fs-meta)] text-ink-muted font-body max-w-sm break-words">{navError}</div>
                   <div className="flex items-center gap-2 pt-1">
                     {lastAttemptedNavUrl && (
                       <button
                         type="button"
                         data-testid="browser-retry-nav-btn"
                         onClick={() => void openViaManagedEngine(lastAttemptedNavUrl, { targetMode: 'managed', newTab: false })}
-                        className="px-3 py-1.5 rounded-control bg-accent text-on-accent hover:bg-accent/90 text-[var(--fs-ui)] font-body font-medium"
+                        className="px-3 py-1.5 rounded-control bg-accent text-on-accent hover:bg-accent/90 text-[length:var(--fs-ui)] font-body font-medium"
                       >
                         重试
                       </button>
@@ -2516,7 +2516,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                       type="button"
                       data-testid="browser-return-start-btn"
                       onClick={returnToStartGuide}
-                      className="px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[var(--fs-ui)] text-ink-soft hover:text-ink font-body"
+                      className="px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] text-ink-soft hover:text-ink font-body"
                     >
                       返回起始页
                     </button>

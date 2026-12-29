@@ -48,7 +48,7 @@ export function TurnArtifactsBar({ artifacts = [], sessionId = null }) {
           className="w-full flex items-center gap-2 px-3 py-1.5 rounded-[10px] border border-[var(--cgui-card-border)] bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm/80 transition-colors text-left"
         >
           <ArtifactKindIcon ext={item.ext} />
-          <span className="text-[var(--fs-prose)] font-body font-medium text-ink truncate">
+          <span className="text-[length:var(--fs-prose)] font-body font-medium text-ink truncate">
             {item.fileName}
           </span>
           {item.dirPath && (
@@ -76,7 +76,7 @@ export function TurnArtifactsBar({ artifacts = [], sessionId = null }) {
         className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-canvas-warm/70 transition-colors text-left"
       >
         <Layers size={14} className="text-[var(--cgui-brand)] shrink-0" />
-        <span className="text-[var(--fs-prose)] font-body font-medium text-ink">
+        <span className="text-[length:var(--fs-prose)] font-body font-medium text-ink">
           已生成 {artifacts.length} 个产物
         </span>
         {expanded

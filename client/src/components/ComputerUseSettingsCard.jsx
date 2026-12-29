@@ -78,7 +78,7 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
     if (loadFailed) {
       return (
         <div data-testid="cu-card" className="settings-group-card space-y-2">
-          <div className="flex items-center gap-2 text-[var(--fs-ui)] text-ink font-body font-medium">
+          <div className="flex items-center gap-2 text-[length:var(--fs-ui)] text-ink font-body font-medium">
             <AlertTriangle size={14} className="text-amber-600 shrink-0" />
             <span>无法读取电脑操控驱动状态</span>
           </div>
@@ -86,7 +86,7 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
             type="button"
             data-testid="cu-retry-btn"
             onClick={() => void load()}
-            className="px-2.5 py-1 rounded-control border border-canvas-deep text-[var(--fs-meta)] text-ink-soft hover:text-ink cg-hover font-body"
+            className="px-2.5 py-1 rounded-control border border-canvas-deep text-[length:var(--fs-meta)] text-ink-soft hover:text-ink cg-hover font-body"
           >
             重试检测
           </button>
@@ -94,7 +94,7 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
       );
     }
     return (
-      <div data-testid="cu-card" className="settings-group-card text-[var(--fs-ui)] text-ink-faint font-body">
+      <div data-testid="cu-card" className="settings-group-card text-[length:var(--fs-ui)] text-ink-faint font-body">
         正在检测电脑操控驱动状态…
       </div>
     );
@@ -103,11 +103,11 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
   if (!st.supported) {
     return (
       <div data-testid="cu-card" className="settings-group-card space-y-1">
-        <div className="text-[var(--fs-prose)] text-ink font-body font-medium flex items-center gap-2">
+        <div className="text-[length:var(--fs-prose)] text-ink font-body font-medium flex items-center gap-2">
           <Monitor size={16} className="text-ink-muted shrink-0" />
           <span>电脑操控</span>
         </div>
-        <div data-testid="cu-card-subtitle" className="text-[var(--fs-meta)] text-ink-faint font-body leading-snug">
+        <div data-testid="cu-card-subtitle" className="text-[length:var(--fs-meta)] text-ink-faint font-body leading-snug">
           当前平台（{st.platform}）暂不支持桌面操控执行层。
         </div>
       </div>
@@ -193,9 +193,9 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
     } catch {}
   };
 
-  const toneWarn = 'text-[var(--fs-meta)] font-body leading-snug border rounded-lg px-3 py-2 cg-tone-warn';
-  const toneErr = 'text-[var(--fs-meta)] font-body leading-snug border rounded-lg px-3 py-2 cg-tone-err';
-  const toneMuted = 'text-[var(--fs-meta)] font-body leading-snug border rounded-lg px-3 py-2 text-ink-muted border-canvas-deep bg-canvas';
+  const toneWarn = 'text-[length:var(--fs-meta)] font-body leading-snug border rounded-lg px-3 py-2 cg-tone-warn';
+  const toneErr = 'text-[length:var(--fs-meta)] font-body leading-snug border rounded-lg px-3 py-2 cg-tone-err';
+  const toneMuted = 'text-[length:var(--fs-meta)] font-body leading-snug border rounded-lg px-3 py-2 text-ink-muted border-canvas-deep bg-canvas';
 
   return (
     <div data-testid="cu-card" className="space-y-4">
@@ -203,19 +203,19 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
       <div className="settings-group-card space-y-3">
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
-            <div className="text-[var(--fs-prose)] text-ink font-body font-medium flex items-center gap-2 flex-wrap">
+            <div className="text-[length:var(--fs-prose)] text-ink font-body font-medium flex items-center gap-2 flex-wrap">
               <Monitor size={16} className="text-ink-muted shrink-0" />
               <span>桌面操控驱动</span>
               <span
                 data-testid="cu-status-badge"
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[var(--fs-meta)] font-body ${
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[length:var(--fs-meta)] font-body ${
                   enabled ? 'cg-tone-ok' : 'border-canvas-deep text-ink-faint bg-canvas'
                 }`}
               >
                 {enabled ? <><ShieldCheck size={14} /> 已启用</> : '未启用'}
               </span>
             </div>
-            <div data-testid="cu-card-subtitle" className="text-[var(--fs-meta)] text-ink-faint font-body leading-snug">
+            <div data-testid="cu-card-subtitle" className="text-[length:var(--fs-meta)] text-ink-faint font-body leading-snug">
               {CU_ENGINE_SUBTITLE}
             </div>
           </div>
@@ -228,7 +228,7 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
                   data-testid="cu-check-btn"
                   onClick={runDoctor}
                   disabled={!!busy}
-                  className="px-2.5 py-1 rounded-control text-[var(--fs-meta)] text-ink-soft hover:text-ink hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50"
+                  className="px-2.5 py-1 rounded-control text-[length:var(--fs-meta)] text-ink-soft hover:text-ink hover:bg-canvas border border-canvas-deep font-body transition-colors disabled:opacity-50"
                 >
                   {busy === 'doctor' ? '检测中…' : '环境自检'}
                 </button>
@@ -237,7 +237,7 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
                   data-testid="cu-uninstall-btn"
                   onClick={uninstall}
                   disabled={!!busy}
-                  className="px-2.5 py-1 rounded-control text-[var(--fs-meta)] text-error hover:bg-error/10 font-body transition-colors disabled:opacity-50"
+                  className="px-2.5 py-1 rounded-control text-[length:var(--fs-meta)] text-error hover:bg-error/10 font-body transition-colors disabled:opacity-50"
                 >
                   卸载
                 </button>
@@ -248,7 +248,7 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
                 data-testid="cu-install-btn"
                 onClick={install}
                 disabled={!!busy}
-                className="px-3 py-1 rounded-control bg-accent text-on-accent text-[var(--fs-meta)] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50"
+                className="px-3 py-1 rounded-control bg-accent text-on-accent text-[length:var(--fs-meta)] font-medium hover:bg-accent/90 transition-colors disabled:opacity-50"
               >
                 {busy === 'install' ? '安装中…' : '安装'}
               </button>
@@ -284,11 +284,11 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
         )}
         {enabled && <div data-testid="cu-enable-note" className={toneMuted}>{CU_ENABLE_NOTE}</div>}
         {enabled && <div data-testid="cu-mode-note" className={toneMuted}>{CU_MODE_NOTE}</div>}
-        {err && <div className="text-[var(--fs-meta)] text-error font-body">{err}</div>}
+        {err && <div className="text-[length:var(--fs-meta)] text-error font-body">{err}</div>}
         {doctor && (
           <pre
             data-testid="cu-install-log"
-            className="text-[var(--fs-meta)] font-mono whitespace-pre-wrap break-all leading-snug max-h-48 overflow-auto text-ink-soft border border-canvas-deep rounded-lg p-2.5 bg-canvas"
+            className="text-[length:var(--fs-meta)] font-mono whitespace-pre-wrap break-all leading-snug max-h-48 overflow-auto text-ink-soft border border-canvas-deep rounded-lg p-2.5 bg-canvas"
           >
             {JSON.stringify(doctor, null, 1)}
           </pre>
@@ -306,7 +306,7 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
               type="button"
               data-testid="cu-open-settings"
               onClick={() => openSystemSettings(perm.pane)}
-              className="px-2.5 py-1 rounded-control text-[var(--fs-meta)] text-ink hover:bg-canvas border border-canvas-deep bg-canvas font-body transition-colors"
+              className="px-2.5 py-1 rounded-control text-[length:var(--fs-meta)] text-ink hover:bg-canvas border border-canvas-deep bg-canvas font-body transition-colors"
             >
               {CU_PERM_OPEN}
             </button>
@@ -315,7 +315,7 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
               data-testid="cu-recheck"
               onClick={runDoctor}
               disabled={!!busy}
-              className="px-2.5 py-1 rounded-control text-[var(--fs-meta)] text-ink hover:bg-canvas border border-canvas-deep bg-canvas font-body transition-colors disabled:opacity-50"
+              className="px-2.5 py-1 rounded-control text-[length:var(--fs-meta)] text-ink hover:bg-canvas border border-canvas-deep bg-canvas font-body transition-colors disabled:opacity-50"
             >
               {CU_RECHECK}
             </button>
@@ -327,10 +327,10 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
       <div className="settings-group-card">
         <div className="cgui-set-row">
           <div className="min-w-0 flex-1 space-y-0.5">
-            <div data-testid="cu-thirdparty-label" className="text-[var(--fs-ui)] text-ink font-body font-medium">
+            <div data-testid="cu-thirdparty-label" className="text-[length:var(--fs-ui)] text-ink font-body font-medium">
               {CU_THIRD_PARTY_LABEL}
             </div>
-            <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+            <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">
               允许第三方模型操控本机界面，高危动作会逐项提示。
             </div>
           </div>
@@ -350,7 +350,7 @@ export function ComputerUseSettingsCard({ onChanged = null }) {
 
       {/* 区块 D：会话级与应用级授权管理 */}
       <div className="settings-group-card space-y-2">
-        <div className="flex items-center gap-1.5 text-[var(--fs-ui)] font-medium text-ink font-body">
+        <div className="flex items-center gap-1.5 text-[length:var(--fs-ui)] font-medium text-ink font-body">
           <Shield size={14} className="text-ink-muted shrink-0" />
           <span>应用与会话授权管理</span>
         </div>

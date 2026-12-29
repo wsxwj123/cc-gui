@@ -170,5 +170,22 @@ check('7. 本轮新建/重构关键组件零裸 vw/vh/dvh', () => {
   assert.deepEqual(hits, [], `发现裸视口单位:\n${hits.join('\n')}`);
 });
 
+check('8. 全站源码严禁不带 length: 的 text-[var(--fs-*) 写法（防止 Tailwind v3 误编译为 color）', () => {
+  const BAD_FS_RE = /\btext-\[var\(--fs-/g;
+  const hits = [];
+  for (const file of allSrcFiles) {
+    const lines = fs.readFileSync(file, 'utf8').split('\n');
+    lines.forEach((line, idx) => {
+      const t = line.trim();
+      if (t.startsWith('//') || t.startsWith('*') || t.startsWith('/*')) return;
+      if (BAD_FS_RE.test(line)) {
+        hits.push(`${path.relative(root, file)}:${idx + 1}: ${t.slice(0, 90)}`);
+      }
+      BAD_FS_RE.lastIndex = 0;
+    });
+  }
+  assert.deepEqual(hits, [], `发现会被 Tailwind v3 误编译成 color 的裸 text-[var(--fs-*)]:\n${hits.join('\n')}`);
+});
+
 console.log(`\ncheck-r352-ui-tokens-and-hygiene: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

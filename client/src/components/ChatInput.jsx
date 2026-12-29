@@ -1848,7 +1848,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           </div>
         )}
 
-        <div className="mt-2 flex items-center justify-between gap-2 text-[var(--fs-meta)] text-ink-faint font-body min-w-0">
+        <div className="mt-2 flex items-center justify-between gap-2 text-[length:var(--fs-meta)] text-ink-faint font-body min-w-0">
           {cwd ? (
             <div
               data-testid="composer-branch-bar"

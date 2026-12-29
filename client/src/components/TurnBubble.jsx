@@ -472,7 +472,7 @@ function ToolCallsGroup({ toolCalls, onRetryTool }) {
       <button
         onClick={() => setExpanded(!expanded)}
         aria-expanded={expanded ? 'true' : 'false'}
-        className="cg-fold w-[calc(100%+0.375rem)] flex items-center gap-2 -ml-1.5 pl-1.5 pr-3 py-1.5 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer text-[var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body"
+        className="cg-fold w-[calc(100%+0.375rem)] flex items-center gap-2 -ml-1.5 pl-1.5 pr-3 py-1.5 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body"
       >
         <span>
           {totalCalls} 次工具调用
@@ -567,7 +567,7 @@ function TimelineThinkingBlock({ content, live = false }) {
     <div data-entry-live={live ? 'true' : undefined} className="min-w-0">
       <div
         ref={textRef}
-        className={`thinking-block text-[var(--fs-prose)] leading-[var(--lh-prose)] font-normal text-ink-muted whitespace-pre-wrap break-words font-body ${
+        className={`thinking-block text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal text-ink-muted whitespace-pre-wrap break-words font-body ${
           !fullOpen ? 'cgui-thinking-clamp' : ''
         }`}
       >
@@ -577,7 +577,7 @@ function TimelineThinkingBlock({ content, live = false }) {
         <button
           type="button"
           onClick={() => setFullOpen((v) => !v)}
-          className="mt-1 text-[var(--fs-meta)] text-ink-faint hover:text-ink font-body transition-colors cursor-pointer"
+          className="mt-1 text-[length:var(--fs-meta)] text-ink-faint hover:text-ink font-body transition-colors cursor-pointer"
         >
           {fullOpen ? '收起' : '展开全部'}
         </button>
@@ -609,7 +609,7 @@ function WorkGroup({ items, expanded, onToggle, onRetryTool, movedIds = null, li
         data-work-group-head=""
         aria-expanded={expanded ? 'true' : 'false'}
         onClick={onToggle}
-        className="cg-fold w-[calc(100%+0.375rem)] min-w-0 flex items-center gap-2 -ml-1.5 pl-1.5 pr-3 py-1 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer text-[var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body"
+        className="cg-fold w-[calc(100%+0.375rem)] min-w-0 flex items-center gap-2 -ml-1.5 pl-1.5 pr-3 py-1 hover:bg-canvas-warm/40 rounded-md transition-colors text-left cursor-pointer text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body"
       >
         {hosting
           ? (liveExtra
@@ -617,11 +617,11 @@ function WorkGroup({ items, expanded, onToggle, onRetryTool, movedIds = null, li
             : <LiveStatusLine label={liveLabel} startedAt={startedAt} className="flex-1" />)
           : (
             <>
-              <span className="min-w-0 flex-1 overflow-hidden whitespace-nowrap cgui-fold-summary-fade text-[var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body">
+              <span className="min-w-0 flex-1 overflow-hidden whitespace-nowrap cgui-fold-summary-fade text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body">
                 {groupSummary.text}
               </span>
               {showDiffStat && (
-                <span data-work-group-diff="" className="shrink-0 inline-flex items-center gap-1.5 font-mono text-[var(--fs-meta)] tabular-nums">
+                <span data-work-group-diff="" className="shrink-0 inline-flex items-center gap-1.5 font-mono text-[length:var(--fs-meta)] tabular-nums">
                   {groupSummary.additions > 0 && <span className="text-emerald-600 dark:text-emerald-400">+{groupSummary.additions}</span>}
                   {groupSummary.deletions > 0 && <span className="text-red-500 dark:text-red-400">-{groupSummary.deletions}</span>}
                 </span>
@@ -676,7 +676,7 @@ function ThinkingFold({ content, live = false }) {
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open ? 'true' : 'false'}
-        className={`cg-fold flex items-center gap-1.5 text-[var(--fs-prose)] leading-[var(--lh-prose)] font-normal cursor-pointer font-body w-full text-left py-1 ${live ? 'entry-live' : ''}`}
+        className={`cg-fold flex items-center gap-1.5 text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal cursor-pointer font-body w-full text-left py-1 ${live ? 'entry-live' : ''}`}
       >
         <span className="truncate">{thinkingLabel(text)}</span>
       </button>
@@ -1272,7 +1272,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
                     type="button"
                     onClick={() => setShowThinking(!showThinking)}
                     aria-expanded={showThinking ? 'true' : 'false'}
-                    className="cg-fold flex items-center gap-1.5 text-[var(--fs-prose)] leading-[var(--lh-prose)] font-normal cursor-pointer font-body py-1"
+                    className="cg-fold flex items-center gap-1.5 text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-normal cursor-pointer font-body py-1"
                   >
                     <span className="truncate">{thinkingLabel(fullThinking)}</span>
                   </button>

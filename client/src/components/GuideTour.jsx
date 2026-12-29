@@ -223,11 +223,11 @@ export function GuideTour({ open, onClose, modal = true }) {
         className="bg-[var(--cgui-surface-opaque)] border border-canvas-deep rounded-panel shadow-popover p-4 animate-fade-in pointer-events-auto"
       >
         <div className="flex items-center justify-between gap-2 mb-1.5">
-          <span className="inline-block px-1.5 py-0.5 rounded bg-accent/10 text-accent text-[var(--fs-meta)] font-mono">
+          <span className="inline-block px-1.5 py-0.5 rounded bg-accent/10 text-accent text-[length:var(--fs-meta)] font-mono">
             {step.group}
           </span>
           <div className="flex items-center gap-2">
-            <span data-testid="guide-tour-progress" className="text-[var(--fs-meta)] text-ink-faint font-mono">
+            <span data-testid="guide-tour-progress" className="text-[length:var(--fs-meta)] text-ink-faint font-mono">
               {i + 1}/{steps.length}
             </span>
             <button
@@ -241,17 +241,17 @@ export function GuideTour({ open, onClose, modal = true }) {
             </button>
           </div>
         </div>
-        <div className="text-[var(--fs-title)] font-display font-semibold text-ink mb-2">
+        <div className="text-[length:var(--fs-title)] font-display font-semibold text-ink mb-2">
           {step.title}
         </div>
-        <div className="text-[var(--fs-ui)] text-ink-muted font-body leading-relaxed mb-4 whitespace-pre-line">
+        <div className="text-[length:var(--fs-ui)] text-ink-muted font-body leading-relaxed mb-4 whitespace-pre-line">
           {step.desc}
         </div>
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={onClose}
-            className="text-[var(--fs-meta)] text-ink-faint hover:text-ink mr-auto font-body"
+            className="text-[length:var(--fs-meta)] text-ink-faint hover:text-ink mr-auto font-body"
           >
             跳过
           </button>
@@ -259,7 +259,7 @@ export function GuideTour({ open, onClose, modal = true }) {
             <button
               type="button"
               onClick={() => setI((cur) => Math.max(0, cur - 1))}
-              className="h-7 px-2.5 text-[var(--fs-meta)] rounded-md border border-canvas-deep text-ink-soft hover:bg-canvas-warm flex items-center gap-1 font-body"
+              className="h-7 px-2.5 text-[length:var(--fs-meta)] rounded-md border border-canvas-deep text-ink-soft hover:bg-canvas-warm flex items-center gap-1 font-body"
             >
               <ArrowLeft size={14} />
               <span>上一步</span>
@@ -268,7 +268,7 @@ export function GuideTour({ open, onClose, modal = true }) {
           <button
             type="button"
             onClick={() => (last ? onClose?.() : setI((cur) => Math.min(steps.length - 1, cur + 1)))}
-            className="h-7 px-3 text-[var(--fs-meta)] rounded-md bg-accent text-on-accent hover:bg-accent/90 flex items-center gap-1 font-body"
+            className="h-7 px-3 text-[length:var(--fs-meta)] rounded-md bg-accent text-on-accent hover:bg-accent/90 flex items-center gap-1 font-body"
           >
             {last ? '完成' : <><span>下一步</span><ArrowRight size={14} /></>}
           </button>
