@@ -4,6 +4,14 @@ import { test as base, expect } from '@playwright/test';
 
 export const BASE_URL = process.env.R339_BASE_URL || 'http://127.0.0.1:6771';
 const PROTECTED_PORTS = new Set([6677, 6689, 6710, 8788, 8789, 8798, 8799]);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+
+function isAllowedLoopbackPreviewUrl(parsed) {
+  const host = parsed.hostname.toLowerCase();
+  if (!LOOPBACK_HOSTS.has(host)) return false;
+  const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+  return !PROTECTED_PORTS.has(port);
+}
 
 export function assertIsolatedRuntime() {
   const u = new URL(BASE_URL);
@@ -61,8 +69,12 @@ export const test = base.extend({
       const url = req.url();
       if (/^https?:\/\//i.test(url)) {
         try {
-          const origin = new URL(url).origin;
-          if (origin !== baseOrigin && !url.startsWith('https://slow.r339.invalid/')) {
+          const parsed = new URL(url);
+          if (
+            parsed.origin !== baseOrigin
+            && !url.startsWith('https://slow.r339.invalid/')
+            && !isAllowedLoopbackPreviewUrl(parsed)
+          ) {
             unexpectedExternal.push(`${req.method()} ${url}`);
           }
         } catch { /* ignore */ }

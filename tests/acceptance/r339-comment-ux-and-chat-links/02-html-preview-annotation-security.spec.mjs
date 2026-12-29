@@ -53,17 +53,18 @@ async function locateHoverPlusButton(scope, frame) {
   return inFrame;
 }
 
-async function openCommentOnHtmlElement(page, scope, frame, selector) {
+async function openCommentOnHtmlElement(page, scope, frame, selector, { position } = {}) {
   const el = frame.locator(selector).first();
   await expect(el, `HTML 预览内元素 ${selector} 须可见`).toBeVisible({ timeout: 10_000 });
   await el.scrollIntoViewIfNeeded();
-  await el.hover();
+  const actionOpts = position ? { position } : undefined;
+  await el.hover(actionOpts);
   await page.waitForTimeout(160);
   const plus = await locateHoverPlusButton(scope, frame);
   if (await plus.isVisible().catch(() => false)) {
     await plus.click();
   } else {
-    await el.click();
+    await el.click(actionOpts);
   }
   const input = page.locator('[data-testid="inline-comment-input"]').first();
   await expect(input, `点击 ${selector} 或其 + 按钮后须弹出统一行内评论框 [data-testid="inline-comment-input"]`).toBeVisible({ timeout: 8_000 });
@@ -302,12 +303,21 @@ test('T08 [B08] 产物抽屉 HTML 预览同套元素标注：提交批注、#1 �
   await expect(ta).toHaveValue(/B08_产物抽屉HTML标题批注/);
   expect(await page.locator('.chat-user-bubble').count(), '产物回填绝不得自动发送').toBe(initialUserBubbles);
 
-  // 删除或清空该批注后汇总栏归零
+  // 删除或清空该批注后，产物面板与评论汇总栏归零且汇总栏隐藏（不误清空聊天输入框中已回填的草稿）
   const delBtn = artPanel.getByRole('button', { name: /删除|清空评论|清空/ }).first()
     .or(page.getByRole('button', { name: /清空评论|清空/ }).first());
   if (await delBtn.isVisible().catch(() => false)) {
     await delBtn.click();
-    await expect(page.getByText('B08_产物抽屉HTML标题批注')).toHaveCount(0);
+    await expect(artPanel.getByText('B08_产物抽屉HTML标题批注'), '清空后产物抽屉中不应残留该批注').toHaveCount(0);
+    await expect(
+      page.locator('[data-testid="inline-comments-summary"]').getByText('B08_产物抽屉HTML标题批注'),
+      '清空后评论汇总栏中不应残留该批注',
+    ).toHaveCount(0);
+    await expect(
+      page.locator('[data-testid="inline-comments-summary"]:visible'),
+      '清空全部批注后评论汇总栏 [data-testid="inline-comments-summary"] 须隐藏或消失',
+    ).toHaveCount(0, { timeout: 6_000 });
+    await expect(ta, '清空产物批注队列不应清空已回填的聊天输入框草稿').toHaveValue(/B08_产物抽屉HTML标题批注/);
   }
 });
 
@@ -415,8 +425,9 @@ test('T11 [B11] 恶意 HTML 防 XSS、非白名单自定义属性/超长 data: �
   expect(out1).toContain('B11_XSS与非白名单属性检查');
 
   // 2) 混合敏感表单（特殊字符密码、恰为 "敏感输入" 的密码防套娃、大小写混合敏感属性 + 显式只读子块）
+  // 精准悬停/点击在 #mixed-form 自身 10px padding 边框内边距区域，避免几何中心命中内部 <input> 而漏掉外层容器及 #ro-safe
   await ta.fill('');
-  const input2 = await openCommentOnHtmlElement(page, panel, frame, '#mixed-form');
+  const input2 = await openCommentOnHtmlElement(page, panel, frame, '#mixed-form', { position: { x: 4, y: 4 } });
   await input2.fill('B11_敏感表单与只读子块检查');
   await page.getByRole('button', { name: /直接填入/ }).first().click();
   await expect(input2).toBeHidden();
