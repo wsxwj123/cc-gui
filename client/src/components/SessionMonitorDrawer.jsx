@@ -121,7 +121,7 @@ function BgCommandRow({ task, now, narrow = false }) {
           finishedAt: Date.now(),
           sessionId: task.sessionId || null,
         });
-      } else if (r.ok && d?.ok && d?.located === false) {
+      } else if ((r.ok && d?.ok && d?.located === false) || (r.status === 404 && d?.code === 'TASK_NOT_FOUND')) {
         useStore.getState().finalizeBgTask?.({
           toolUseId: task.id,
           status: 'stopped',

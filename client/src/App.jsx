@@ -9756,6 +9756,23 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // completed|failed|stopped}(实测恒在子代理真正结束那刻、带我们的卡片键 tool_use_id)。
           // 据此精确标 done,不再靠 tool_result(124ms 提前回执,竞态)也不靠 5s 猜时长。
           // task_started 建立 task_id↔tool_use_id 映射,供只带 task_id 的 task_updated 兜底。
+          // r352 M15: 独立 local_bash 后台任务允许无 tool_use_id，按 task_id 作键登记 bgTasks，避免后台列表漏登。
+          if (event.type === 'system' && event.subtype === 'task_started' && event.task_id && !event.tool_use_id && event.task_type === 'local_bash') {
+            const _s0 = useStore.getState();
+            const _ownerSid = streamOwnerSid();
+            const bgKey = event.task_id;
+            taskIdToToolUse[event.task_id] = bgKey;
+            const _prevBg = _s0.bgTasks?.[bgKey];
+            _s0.upsertBgTask(bgKey, {
+              command: _prevBg?.command || '',
+              description: event.description || _prevBg?.description || '',
+              status: 'running',
+              startedAt: _prevBg?.startedAt || Date.now(),
+              shellId: event.task_id || _prevBg?.shellId,
+              ...(event.output_file ? { outputPath: event.output_file } : {}),
+              sessionId: _prevBg?.sessionId || _ownerSid,
+            });
+          }
           if (event.type === 'system' && event.subtype === 'task_started' && event.task_id && event.tool_use_id) {
             const _s0 = useStore.getState();
             const _ownerSid = streamOwnerSid();

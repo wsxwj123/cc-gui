@@ -1554,7 +1554,20 @@ async function consumeBackgroundTurnStream(pid, sessionId, turnEpoch, myToken, g
             wasTakenOver = true;
             break;
           }
-          if (ev?.type === 'system' && ev.subtype === 'task_started' && ev.task_id && ev.tool_use_id) {
+          if (ev?.type === 'system' && ev.subtype === 'task_started' && ev.task_id && !ev.tool_use_id && ev.task_type === 'local_bash') {
+            const st = getState();
+            const ownerSid = ev.session_id || sessionId || null;
+            const prevBg = st.bgTasks?.[ev.task_id];
+            st.upsertBgTask(ev.task_id, {
+              command: prevBg?.command || '',
+              description: ev.description || prevBg?.description || '',
+              status: 'running',
+              startedAt: prevBg?.startedAt || Date.now(),
+              shellId: ev.task_id || prevBg?.shellId,
+              ...(ev.output_file ? { outputPath: ev.output_file } : {}),
+              sessionId: prevBg?.sessionId || ownerSid,
+            });
+          } else if (ev?.type === 'system' && ev.subtype === 'task_started' && ev.task_id && ev.tool_use_id) {
             const st = getState();
             const ownerSid = ev.session_id || sessionId || null;
             if (ev.task_type === 'local_agent') {

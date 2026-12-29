@@ -201,7 +201,12 @@ export function trimFailureReason(failure) {
   const code = typeof failure.code === 'string' ? failure.code : '';
   const error = typeof failure.error === 'string' ? failure.error.trim() : '';
   // r352 M13: 精确区分「会话记录文件缺失」与「会话文件存在但找不到该条消息锚点」
-  if (code === 'SESSION_NOT_FOUND' && error === '会话不存在') {
+  const reason = typeof failure.reason === 'string' ? failure.reason.trim() : '';
+  if (
+    code === 'SESSION_FILE_NOT_FOUND'
+    || reason === 'session_file_missing'
+    || (code === 'SESSION_NOT_FOUND' && error === '会话不存在')
+  ) {
     return '原因：找不到该会话的记录文件（可能目录已变化或文件已移除）。';
   }
   if (code && Object.prototype.hasOwnProperty.call(TRIM_FAILURE_REASONS, code)) return TRIM_FAILURE_REASONS[code];

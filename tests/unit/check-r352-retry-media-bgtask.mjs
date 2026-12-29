@@ -71,6 +71,10 @@ await check('trimFailureReason 与后端「会话不存在」前后端共享契�
     '原因：找不到该会话的记录文件（可能目录已变化或文件已移除）。',
   );
   assert.equal(
+    trimFailureReason({ code: 'SESSION_FILE_NOT_FOUND', reason: 'session_file_missing', error: 'session file not found' }),
+    '原因：找不到该会话的记录文件（可能目录已变化或文件已移除）。',
+  );
+  assert.equal(
     trimFailureReason({ code: 'SESSION_NOT_FOUND', error: '会话里找不到该锚点' }),
     '原因：会话记录里找不到这条消息。',
   );
@@ -85,6 +89,8 @@ await check('P1 SendUserFile/present_files、Agent/Task/Skill 禁 P5 与 Read �
       { type: 'tool_use', toolCall: { id: 's1', name: 'SendUserFile', input: { files: ['/ws/deliver.png'] }, result: { content: 'sent', isError: false } } },
       { type: 'tool_use', toolCall: { id: 'p1', name: 'present_files', input: { paths: ['/ws/report.svg'] }, result: { content: 'ok', isError: false } } },
       { type: 'tool_use', toolCall: { id: 'ag1', name: 'Agent', input: {}, result: { content: 'saved to /ws/agent-good.png\n"/ws/agent-noise-p5.png"\n/ws/raw-p5.png', isError: false } } },
+      { type: 'tool_use', toolCall: { id: 'ag2', name: 'Agent', input: {}, result: { content: '无关日志提及 /ws/工作区 R352/noise.png，最终图片已保存至 /ws/工作区 R352/subagent-result.png', isError: false } } },
+      { type: 'tool_use', toolCall: { id: 'w1', name: 'Write', input: { file_path: '/ext/exported-diagram.svg' }, result: { content: 'Saved /ext/exported-diagram.svg', isError: false } } },
     ],
   };
   const items = media.extractTurnGalleryItems(turn, { workspaceRoot: '/ws' });
@@ -92,6 +98,9 @@ await check('P1 SendUserFile/present_files、Agent/Task/Skill 禁 P5 与 Read �
   assert.ok(paths.includes('/ws/deliver.png'), 'SendUserFile P1 必须收录');
   assert.ok(paths.includes('/ws/report.svg'), 'present_files P1 必须收录');
   assert.ok(paths.includes('/ws/agent-good.png'), 'Agent P4 明确保存语义必须收录');
+  assert.ok(paths.includes('/ws/工作区 R352/subagent-result.png'), 'Agent P4 含空格中文路径必须完整提取');
+  assert.equal(paths.includes('/ws/工作区 R352/noise.png'), false, 'Agent 同行前段噪音路径不得误捞');
+  assert.equal(paths.some((p) => p && p.endsWith('/-diagram.svg')), false, 'exported-diagram.svg 不得被动词正则误拆出 -diagram.svg');
   assert.equal(paths.includes('/ws/agent-noise-p5.png'), false, 'Agent 严禁 P5 扫日志');
   assert.equal(paths.includes('/ws/raw-p5.png'), false, 'Agent 严禁 P5 裸行噪音');
 

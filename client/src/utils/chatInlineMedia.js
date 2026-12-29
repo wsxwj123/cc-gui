@@ -1265,9 +1265,12 @@ function extractPathsFromStructuredJson(text) {
   return found;
 }
 
-const GENERATE_SEMANTIC_PREFIX_RE = /(?:saved(?:\s+(?:[A-Za-z0-9_-]+\s+){0,3}(?:to|as))?|wrote(?:\s+(?:[A-Za-z0-9_-]+\s+){0,2}to)?|written\s+to|generated(?:\s+(?:[A-Za-z0-9_-]+\s+){0,2}(?:at|to))?|exported(?:\s+(?:[A-Za-z0-9_-]+\s+){0,2}to)?|rendered(?:\s+(?:[A-Za-z0-9_-]+\s+){0,2}to)?|created(?:\s+(?:[A-Za-z0-9_-]+\s+){0,2}at)?|output(?:\s+to)?\s*:?|已保存(?:至|到)?|保存(?:至|到)|生成(?:至|到)|输出(?:至|到)|写入(?:至|到)?|导出(?:至|到))\s*[:：]?\s*/gi;
+// 英文动词要求前非路径/标识符边界且后接冒号或空白（避免把 exported-diagram.svg 等文件名拆成 -diagram.svg）；
+// 中文动词允许后接可选冒号或空白（如「已保存至/path/a.png」「已保存至 /path/a.png」）。
+const GENERATE_SEMANTIC_PREFIX_RE = /(?:(?:^|(?<=[\s,;:!?()[\]{}<>"'`，。；！？]))(?:saved(?:\s+(?:[A-Za-z0-9_-]+\s+){0,3}(?:to|as))?|wrote(?:\s+(?:[A-Za-z0-9_-]+\s+){0,2}to)?|written\s+to|generated(?:\s+(?:[A-Za-z0-9_-]+\s+){0,2}(?:at|to))?|exported(?:\s+(?:[A-Za-z0-9_-]+\s+){0,2}to)?|rendered(?:\s+(?:[A-Za-z0-9_-]+\s+){0,2}to)?|created(?:\s+(?:[A-Za-z0-9_-]+\s+){0,2}at)?|output(?:\s+to)?)(?:\s*[:：]\s*|\s+)|(?:已保存(?:至|到)?|保存(?:至|到)|生成(?:至|到)|输出(?:至|到)|写入(?:至|到)?|导出(?:至|到))\s*[:：]?\s*)/gi;
 
 const MEDIA_EXT_PATTERN = '(?:png|jpe?g|webp|gif|bmp|avif|svg|mp4|webm|mov|m4v|ogv|mp3|wav|m4a|ogg|flac|aac)';
+const MEDIA_EXT_BOUNDARY_RE = new RegExp(`\\.${MEDIA_EXT_PATTERN}(?=$|[\\s,.;:!?\\)\\]\\}>，。；！？])`, 'i');
 const QUOTED_MEDIA_PATH_RE = new RegExp(`["'\`]([^"'\\\`\\n\\r]{1,512}\\.${MEDIA_EXT_PATTERN})["'\`]`, 'gi');
 
 const TRAILING_PUNCT_CHARS = new Set(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
@@ -1281,7 +1284,7 @@ function stripTrailingPunct(s) {
   return end === str.length ? str : str.slice(0, end);
 }
 
-/** 严格 O(N) 线性提取 rest 开头首个非空白/定界符路径 token（限长 <= INLINE_MEDIA_MAX_PATH_LEN）。 */
+/** 严格 O(N) 线性提取 rest 开头媒体路径（优先无空格 token，若含空格中文/UNIX/Windows 路径则在首个句段边界内截到媒体扩展名，限长 <= INLINE_MEDIA_MAX_PATH_LEN）。 */
 function extractLeadingMediaToken(rest) {
   const maxScan = Math.min(rest.length, INLINE_MEDIA_MAX_PATH_LEN + 16);
   let end = 0;
@@ -1292,13 +1295,45 @@ function extractLeadingMediaToken(rest) {
       || ch === '"' || ch === "'" || ch === '`'
       || ch === '(' || ch === ')' || ch === '<' || ch === '>'
       || ch === '[' || ch === ']'
+      || ch === '，' || ch === '。' || ch === '；' || ch === '！' || ch === '？'
     ) {
       break;
     }
     end += 1;
   }
-  if (end === 0 || end > INLINE_MEDIA_MAX_PATH_LEN) return '';
-  return stripTrailingPunct(rest.slice(0, end));
+  if (end > 0 && end <= INLINE_MEDIA_MAX_PATH_LEN) {
+    const firstTok = stripTrailingPunct(rest.slice(0, end));
+    if (firstTok && mediaKindOfPath(firstTok)) return firstTok;
+  }
+
+  // 支持无引号的含空格路径（如 /tmp/.../工作区 R352 链路/media/out.png 或 C:\My Dir\out.png）
+  let segEnd = 0;
+  while (segEnd < maxScan) {
+    const ch = rest[segEnd];
+    if (
+      ch === '\n' || ch === '\r'
+      || ch === '"' || ch === "'" || ch === '`'
+      || ch === '(' || ch === ')' || ch === '<' || ch === '>'
+      || ch === '[' || ch === ']'
+      || ch === '，' || ch === '。' || ch === '；' || ch === '！' || ch === '？'
+      || ch === ';'
+    ) {
+      break;
+    }
+    if (ch === ',' && segEnd + 1 < maxScan && rest[segEnd + 1] === ' ') break;
+    segEnd += 1;
+  }
+  if (segEnd === 0 || segEnd > INLINE_MEDIA_MAX_PATH_LEN) return '';
+  const seg = rest.slice(0, segEnd);
+  const extMatch = MEDIA_EXT_BOUNDARY_RE.exec(seg);
+  if (!extMatch) return '';
+  const cand = stripTrailingPunct(seg.slice(0, extMatch.index + extMatch[0].length).trim());
+  if (!cand || cand.length > INLINE_MEDIA_MAX_PATH_LEN) return '';
+  // 含空格路径要求显式路径特征（绝对路径 / 盘符 / 相对 ./ 或含斜杠）
+  if (/\s/.test(cand) && !cand.startsWith('/') && !WIN_DRIVE_ABS_RE.test(cand) && !cand.includes('/') && !cand.includes('\\')) {
+    return '';
+  }
+  return mediaKindOfPath(cand) ? cand : '';
 }
 
 function extractPathsFromOutputText(rawText) {
@@ -1547,6 +1582,8 @@ export function extractTurnGalleryItems(turn, {
         addCand(jp, 2);
       }
     } else if (name === 'Write' || name === 'Edit' || name === 'MultiEdit') {
+      skipStdout = true;
+      allowP5 = false;
       const fp = tc.input?.file_path || tc.input?.path;
       if (typeof fp === 'string' && mediaKindOfPath(fp)) {
         addCand(fp, 1);
