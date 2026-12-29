@@ -394,9 +394,9 @@ const DEFAULT_PERM_REJECT_FALLBACK = '无法修改新建会话默认权限模式
 
 // r346: 单槽串行发送队列 —— 同一时刻最多 1 个 defaultPermissionMode PUT 在途，
 // 防止快速连点（如 bypassPermissions -> default）时迟到旧请求反超覆盖高风险档。
-let defaultPermFlight = null; // { latestMode, latestSeq, promise }
+let defaultPermFlight = null; // { latestMode, latestSeq, prevMode, promise }
 
-async function syncServerDefaultPermissionModeAfterReject(errorText) {
+async function syncServerDefaultPermissionModeAfterReject(errorText, sentSeq, prevMode) {
   let rollbackMode = null;
   try {
     const r = await fetch('/api/prefs/session-sync');
@@ -407,23 +407,19 @@ async function syncServerDefaultPermissionModeAfterReject(errorText) {
       }
     }
   } catch {}
-  // 若回滚拉取期间用户又发起了新的写入，不覆盖新意图
-  if (defaultPermFlight) return;
-  if (rollbackMode) {
-    writeLs('cgui-default-permission-mode', rollbackMode);
-    useStore.setState({
-      defaultPermissionMode: rollbackMode,
-      permissionMode: rollbackMode,
-      defaultPermissionModeError: errorText || DEFAULT_PERM_REJECT_FALLBACK,
-    });
-  } else {
-    useStore.setState({
-      defaultPermissionModeError: errorText || DEFAULT_PERM_REJECT_FALLBACK,
-    });
-  }
+  // 消除 ABA 竞态：若回滚拉取期间启动了新 flight 或 seq 已推进（例如后续新写入已 200 完成），
+  // 绝不用旧 GET 或旧错误覆写新状态。
+  if (defaultPermFlight || pendingSeq.get(DEFAULT_PERM_FLIGHT_TAG) !== sentSeq) return;
+  const targetMode = rollbackMode || normalizeDefaultPermissionMode(prevMode);
+  writeLs('cgui-default-permission-mode', targetMode);
+  useStore.setState({
+    defaultPermissionMode: targetMode,
+    permissionMode: targetMode,
+    defaultPermissionModeError: errorText || DEFAULT_PERM_REJECT_FALLBACK,
+  });
 }
 
-const putDefaultPermissionMode = (mode, { untracked = false } = {}) => {
+const putDefaultPermissionMode = (mode, { untracked = false, prevMode } = {}) => {
   const tag = DEFAULT_PERM_FLIGHT_TAG;
   const seq = untracked ? pendingSeq.get(tag) : trackPending(DEFAULT_PERM_SYNC_KIND, DEFAULT_PERM_SYNC_KEY, mode);
   if (defaultPermFlight) {
@@ -431,7 +427,10 @@ const putDefaultPermissionMode = (mode, { untracked = false } = {}) => {
     defaultPermFlight.latestSeq = seq;
     return defaultPermFlight.promise;
   }
-  const flight = { latestMode: mode, latestSeq: seq, promise: null };
+  const fallbackPrev = normalizeDefaultPermissionMode(
+    prevMode !== undefined ? prevMode : useStore.getState().defaultPermissionMode,
+  );
+  const flight = { latestMode: mode, latestSeq: seq, prevMode: fallbackPrev, promise: null };
   defaultPermFlight = flight;
   syncInFlight.acquire(tag);
 
@@ -454,6 +453,7 @@ const putDefaultPermissionMode = (mode, { untracked = false } = {}) => {
 
         if (res && res.ok) {
           clearPending(DEFAULT_PERM_SYNC_KIND, DEFAULT_PERM_SYNC_KEY, sentSeq);
+          flight.prevMode = sentMode;
           lastOk = true;
           if (flight.latestMode === sentMode && flight.latestSeq === sentSeq) {
             useStore.setState({ defaultPermissionModeError: null });
@@ -469,9 +469,10 @@ const putDefaultPermissionMode = (mode, { untracked = false } = {}) => {
           clearPending(DEFAULT_PERM_SYNC_KIND, DEFAULT_PERM_SYNC_KEY, sentSeq);
           lastOk = false;
           if (flight.latestMode === sentMode && flight.latestSeq === sentSeq) {
+            const rollbackPrev = flight.prevMode;
             defaultPermFlight = null;
             syncInFlight.release(tag);
-            await syncServerDefaultPermissionModeAfterReject(msg);
+            await syncServerDefaultPermissionModeAfterReject(msg, sentSeq, rollbackPrev);
             return false;
           }
         } else {
@@ -549,7 +550,7 @@ async function replayPendingSync() {
         ok = r.ok;
       } else if (kind === DEFAULT_PERM_SYNC_KIND) {
         ok = PERMISSION_MODES.includes(value)
-          ? await putDefaultPermissionMode(value, { untracked: true })
+          ? await putDefaultPermissionMode(value, { untracked: true, prevMode: 'default' })
           : true;
       } else {
         ok = await putSessionSync(kind, sessionId, value, { untracked: true });
@@ -2169,9 +2170,10 @@ export const useStore = create((set, get) => ({
   // r346:设置新建会话默认权限模式(严格 6 档白名单 + 本地持久化 + 单槽串行 session-sync 跨端同步)。
   setDefaultPermissionMode: (m) => {
     if (typeof m !== 'string' || !PERMISSION_MODES.includes(m)) return;
+    const prevMode = normalizeDefaultPermissionMode(get().defaultPermissionMode);
     writeLs('cgui-default-permission-mode', m);
     set({ defaultPermissionMode: m, permissionMode: m, defaultPermissionModeError: null });
-    putDefaultPermissionMode(m);
+    putDefaultPermissionMode(m, { prevMode });
   },
   clearDefaultPermissionModeError: () => set({ defaultPermissionModeError: null }),
   // r346:清除指定会话/草稿键的单次权限覆写(如点「新建对话」清空 HOME_DRAFT_KEY 残留),
@@ -2491,6 +2493,11 @@ export const useStore = create((set, get) => ({
       const p = { ...pms, [toKey]: effectiveMode };
       writeLs('cgui-perm-mode-by-session', p); patch.permissionModeBySession = p;
       putSessionSync('permissionMode', toKey, effectiveMode);
+    } else if (syncableKey(fromKey) && isDraftQueueKey(toKey) && pms[fromKey] == null && (force || pms[toKey] == null)) {
+      // r346 R2: 无显式记录的老会话因失效/首条回滚转回草稿时，原有效档恒为 'default'；
+      // 显式写入目标草稿键，防止自动重发读到全局高风险 defaultPermissionMode 造成静默提权。
+      const p = { ...pms, [toKey]: 'default' };
+      writeLs('cgui-perm-mode-by-session', p); patch.permissionModeBySession = p;
     }
     // effort 也按会话隔离,draft→真 sessionId 时一并迁移,否则草稿里设的力度会丢。
     const ebs = sanitizeEffortBySession(get().effortBySession);

@@ -290,7 +290,61 @@ if (existsSync(join(ROOT, 'client', 'node_modules', 'zustand', 'package.json')))
   assert.match(useStore.getState().defaultPermissionModeError || '', /禁止修改默认权限/);
   assert.deepEqual(JSON.parse(lsData.get('cgui-sync-pending') || '{}'), {}, '403 确定性拒绝必须清掉 pending outbox');
 
-  // 3) migrateSessionKey 兜底固化 + rollbackPermissionMode(prev=undefined) 传 null 删同步键
+  // 3) r346 R2 重要-1a: PUT 403 且 GET 同 403/失败时，必须回滚至切换前快照 prevMode 并同步落盘
+  useStore.setState({ defaultPermissionMode: 'acceptEdits', permissionMode: 'acceptEdits', defaultPermissionModeError: null });
+  lsData.set('cgui-default-permission-mode', JSON.stringify('acceptEdits'));
+  globalThis.fetch = async (url, opts = {}) => {
+    if (String(url) === '/api/prefs/session-sync' && opts.method === 'PUT') {
+      return { ok: false, status: 403, json: async () => ({ error: '托管只读模式禁止修改默认权限' }) };
+    }
+    if (String(url) === '/api/prefs/session-sync' && (!opts.method || opts.method === 'GET')) {
+      return { ok: false, status: 403, json: async () => ({ error: 'readonly-approve' }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  useStore.getState().setDefaultPermissionMode('bypassPermissions');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(useStore.getState().defaultPermissionMode, 'acceptEdits', 'PUT 403 + GET 403 时必须回滚到 prevMode');
+  assert.equal(useStore.getState().permissionMode, 'acceptEdits', '镜像 permissionMode 必须同步回滚');
+  assert.equal(JSON.parse(lsData.get('cgui-default-permission-mode')), 'acceptEdits');
+  assert.match(useStore.getState().defaultPermissionModeError || '', /禁止修改默认权限/);
+  assert.deepEqual(JSON.parse(lsData.get('cgui-sync-pending') || '{}'), {});
+
+  // 4) r346 R2 重要-1b: 慢 GET ABA 竞态防护 —— 旧 403 触发的慢 GET 绝不覆盖后续 200 新写入与清空后的错误态
+  let releaseSlowGet;
+  const slowGetGate = new Promise((r) => { releaseSlowGet = r; });
+  let putCountAba = 0;
+  globalThis.fetch = async (url, opts = {}) => {
+    if (String(url) === '/api/prefs/session-sync' && opts.method === 'PUT') {
+      putCountAba += 1;
+      const body = JSON.parse(opts.body);
+      if (putCountAba === 1) {
+        return { ok: false, status: 403, json: async () => ({ error: '旧 403 错误' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, defaultPermissionMode: body.defaultPermissionMode }) };
+    }
+    if (String(url) === '/api/prefs/session-sync' && (!opts.method || opts.method === 'GET')) {
+      await slowGetGate;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ permissionModes: {}, modelPins: {}, effortPins: {}, defaultPermissionMode: 'plan' }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  useStore.getState().setDefaultPermissionMode('bypassPermissions'); // 触发 403 + 慢 GET
+  await new Promise((r) => setTimeout(r, 20));
+  useStore.getState().setDefaultPermissionMode('auto'); // 后续新写入 200 成功
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(useStore.getState().defaultPermissionMode, 'auto');
+  assert.equal(useStore.getState().defaultPermissionModeError, null);
+  releaseSlowGet(); // 此时旧慢 GET 才返回 'plan'
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(useStore.getState().defaultPermissionMode, 'auto', '慢 GET 绝不得覆盖后续 200 成功的新值');
+  assert.equal(useStore.getState().defaultPermissionModeError, null, '慢 GET 绝不得重挂旧 403 错误');
+
+  // 5) migrateSessionKey 双向固化（草稿→真会话固化默认；无记录老会话→草稿固化 'default' 防提权）+ rollbackPermissionMode 传 null 删同步键
   const syncPuts = [];
   globalThis.fetch = async (url, opts = {}) => {
     if (String(url) === '/api/prefs/session-sync' && opts.method === 'PUT') {
@@ -305,6 +359,14 @@ if (existsSync(join(ROOT, 'client', 'node_modules', 'zustand', 'package.json')))
     syncPuts.some((b) => b.kind === 'permissionMode' && b.sessionId === 'sid-promoted-1' && b.value === 'auto'),
     '未覆写草稿升格真 sessionId 时必须固化并同步当前 defaultPermissionMode',
   );
+  // r346 R2 重要-2: 无记录老会话因失效/首条回滚转回草稿时，目标草稿键必须固化为 'default'（绝不继承 bypassPermissions）
+  syncPuts.length = 0;
+  useStore.setState({ defaultPermissionMode: 'bypassPermissions', permissionMode: 'bypassPermissions', permissionModeBySession: {} });
+  useStore.getState().migrateSessionKey('sid-legacy-reset', 'draft-p1-d10-1', true);
+  assert.equal(useStore.getState().permissionModeBySession['draft-p1-d10-1'], 'default');
+  assert.equal(useStore.getState().getPermissionModeFor('draft-p1-d10-1'), 'default', '无记录老会话转草稿不得静默提权');
+  assert.equal(syncPuts.length, 0, '转回草稿键不应向服务端推送同步表');
+
   // 老会话无记录时回滚须向服务端发 value:null 删除，不写 defaultPermissionMode
   syncPuts.length = 0;
   useStore.setState({ permissionModeBySession: { 'sid-legacy-rb': 'auto' } });

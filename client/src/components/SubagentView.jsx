@@ -2,7 +2,7 @@ import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } 
 import { createPortal } from 'react-dom';
 import { Bot, ChevronDown, GitBranch, Loader2, Send, Square, X } from './Icon.jsx';
 import { TopbarSessionSlotContext } from '../utils/topbarSlot.js';
-import { useStore } from '../stores/sessionStore.js';
+import { useStore, resolvePermissionModeFor } from '../stores/sessionStore.js';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { MessageList } from './MessageList.jsx';
 import { TurnStateSessionContext } from './TurnBubble.jsx';
@@ -136,8 +136,9 @@ export function SubagentView({ agentId, paneId, tabIndex = 0, active = false, pa
   const followupDraft = useStore((s) => (draftKey ? (s.subagentDrafts?.[draftKey] || '') : ''));
   const parentBusy = useStore((s) => Boolean(effParentSid && s.runningSessionIds?.has(effParentSid)));
   const explicitParentPermMode = useStore((s) => (effParentSid ? s.permissionModeBySession?.[effParentSid] : null) || null);
-  const globalPermMode = useStore((s) => s.permissionMode);
-  const parentPermMode = explicitParentPermMode || globalPermMode || 'default';
+  const parentPermMode = useStore((s) => (
+    effParentSid ? resolvePermissionModeFor(s.permissionModeBySession, s.defaultPermissionMode, effParentSid) : 'default'
+  ));
   const stoppingWf = useStore((s) => Boolean(agent?.wfAgentId && s.stoppingWfAgents?.[agent.wfAgentId]));
   const [sendingFollowup, setSendingFollowup] = useState(false);
   const hasAgent = !!agent;

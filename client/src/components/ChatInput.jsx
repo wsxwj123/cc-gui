@@ -118,7 +118,7 @@ export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up
   const descOf = (m) => (m === 'auto' && thirdPartyView ? THIRD_PARTY_AUTO_DESC : (MODE_META[m] || MODE_META.default).desc);
   // r49b①:切档被 CLI 拒绝时,档位已回滚,这里把原因说出来(6s 自清,形态同思考力度回落 toast)。
   const modeNotice = useStore((s) => s.permissionModeNotice);
-  const myNotice = modeNotice && modeNotice.key === permKey ? modeNotice : null;
+  const myNotice = modeNotice && (modeNotice.key === permKey || modeNotice.key === effectiveKey) ? modeNotice : null;
   useEffect(() => {
     if (!myNotice) return;
     const id = setTimeout(() => useStore.getState().clearPermissionModeNotice(), 6000);

@@ -2917,8 +2917,11 @@ function DefaultPermissionModeSection() {
   const defaultPermissionMode = useStore((s) => s.defaultPermissionMode);
   const defaultPermissionModeError = useStore((s) => s.defaultPermissionModeError);
   const setDefaultPermissionMode = useStore((s) => s.setDefaultPermissionMode);
+  const clearDefaultPermissionModeError = useStore((s) => s.clearDefaultPermissionModeError);
   const radioRefs = useRef([]);
   const activeIdx = Math.max(0, PERMISSION_MODES.indexOf(defaultPermissionMode));
+
+  useEffect(() => () => clearDefaultPermissionModeError(), [clearDefaultPermissionModeError]);
 
   const onRadioKeyDown = (e, index) => {
     let nextIdx = -1;
@@ -3020,7 +3023,16 @@ function DefaultPermissionModeSection() {
           className="flex items-start gap-2 rounded-lg border border-error/25 bg-error-subtle px-2.5 py-2 text-[0.75rem] text-error font-body leading-relaxed"
         >
           <AlertCircle size={13} className="shrink-0 mt-0.5" />
-          <span className="min-w-0">{defaultPermissionModeError}</span>
+          <span className="min-w-0 flex-1">{defaultPermissionModeError}</span>
+          <button
+            type="button"
+            onClick={clearDefaultPermissionModeError}
+            className="shrink-0 p-0.5 rounded hover:bg-error/15 text-error/80 hover:text-error"
+            title="关闭提示"
+            aria-label="关闭提示"
+          >
+            <X size={12} />
+          </button>
         </div>
       )}
     </section>
