@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Cpu, Calendar, RefreshCw, FolderOpen, Download, FileText } from './Icon.jsx';
+import { Cpu, Calendar, RefreshCw, FolderOpen, Download, FileText, ExternalLink, ChevronDown, ChevronRight } from './Icon.jsx';
 import { ModelBadge, modelProvider } from './ModelBadge.jsx';
 import { ArtifactPreview } from './ArtifactPreview.jsx';
 import { aggregateCost, displayUsd, formatCost, hasPeriodQuote } from '../utils/pricing.js';
@@ -7,6 +7,7 @@ import { aggregateCost, displayUsd, formatCost, hasPeriodQuote } from '../utils/
 // 自写一套时段判断迟早与历史回看、服务端分桶分叉。
 import { periodFor, PERIOD_SCHEDULES, DEFAULT_SCHEDULE_KEY } from '../../../server/utils/pricing-rules.js';
 import { quotaItemText, quotaUsedPercent, quotaTone, resetTooltip } from '../utils/quotaFormat.js';
+import { openExternalUrl } from '../utils/openExternal.js';
 import { useStore } from '../stores/sessionStore.js';
 import { addCacheUsage, formatHitPct, formatHitPctOrDash, EMPTY_CACHE_USAGE } from '../utils/cacheStats.js';
 import { getPricingCatalogCached, loadPricingCatalog, setPricingCatalog } from '../utils/pricingCatalog.js';
@@ -258,28 +259,55 @@ function SubscriptionUsageCard() {
 // official:true → 本卡不渲染,那张卡接管;第三方则反过来)。数据来自 /api/provider-quota
 // (服务端探测候选端点 + 60s 缓存)。刷新节奏抄订阅卡:120s 轮询 + chat-done 事件,另加
 // provider-change(切了 provider 额度当然要重查)。
+function isSafeHttpsUrl(url) {
+  return typeof url === 'string' && /^https:\/\//i.test(url.trim());
+}
+
+const QUOTA_CATEGORY_LABEL = {
+  live: '支持实时查额',
+  local: '本地模型',
+  'console-only': '官方控制台查看',
+  relay: '中转兼容探测',
+  custom: '自定义查额',
+};
+
 // 查不到额度时**明写原因**(note),不留空白 —— 留空用户会以为查询坏了。
 function ProviderQuotaCard() {
   const [data, setData] = useState(null);
   // r26-J9:自家 /api/provider-quota 失败(网络异常/非 2xx)要显示错误卡 + 重试,
   // 不能 catch 后 data 留 null 整卡消失 —— 用户会以为这张卡本来就不存在。
   const [loadFailed, setLoadFailed] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const remoteAccessProfile = useStore((s) => s.remoteAccessProfile);
+  const isRestricted = Boolean(remoteAccessProfile && remoteAccessProfile !== 'lan-parity');
   const load = () => fetch('/api/provider-quota')
     .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
     .then((d) => { setData(d); setLoadFailed(false); })
     .catch(() => setLoadFailed(true));
+  const forceLoad = () => {
+    if (isRestricted) return load();
+    setRefreshing(true);
+    return fetch('/api/provider-quota?force=1')
+      .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+      .then((d) => { setData(d); setLoadFailed(false); })
+      .catch(() => setLoadFailed(true))
+      .finally(() => setRefreshing(false));
+  };
   useEffect(() => {
     load();
     const onRefresh = () => load();
+    const onForceRefresh = () => forceLoad();
     window.addEventListener('cgui:chat-done', onRefresh);
     window.addEventListener('cgui:provider-change', onRefresh);
+    window.addEventListener('cgui:provider-quota-refresh', onForceRefresh);
     const id = setInterval(load, 120_000);
     return () => {
       window.removeEventListener('cgui:chat-done', onRefresh);
       window.removeEventListener('cgui:provider-change', onRefresh);
+      window.removeEventListener('cgui:provider-quota-refresh', onForceRefresh);
       clearInterval(id);
     };
-  }, []);
+  }, [isRestricted]);
   // 失败卡只在【确实失败】时显示;官方 provider(official:true)照旧整卡不渲染。
   if (loadFailed && (!data || !data.official)) {
     return (
@@ -301,15 +329,46 @@ function ProviderQuotaCard() {
   if (!data || data.official) return null;
   const heading = `额度 · ${data.providerName || '当前 Provider'}`;
   const title = (
-    <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body mb-3">{heading}</h3>
+    <div className="flex items-center justify-between gap-2 mb-3">
+      <div className="flex items-center gap-2 min-w-0">
+        <h3 className="text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint font-body truncate">{heading}</h3>
+        {data.debounced && (
+          <span className="text-[0.6875rem] text-ink-ghost font-body shrink-0">刚刚已刷新</span>
+        )}
+      </div>
+      {!isRestricted && (
+        <button
+          type="button"
+          data-testid="provider-quota-refresh-btn"
+          onClick={forceLoad}
+          disabled={refreshing}
+          title="绕过 60 秒缓存重新查询当前 Provider 额度"
+          className="shrink-0 px-2 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-soft hover:bg-canvas-deep/60 font-body flex items-center gap-1 disabled:opacity-50"
+        >
+          <RefreshCw size={11} className={refreshing ? 'animate-spin' : ''} />
+          {refreshing ? '刷新中' : '刷新额度'}
+        </button>
+      )}
+    </div>
   );
   const items = data.ok && Array.isArray(data.items) ? data.items : [];
+  const safeConsoleUrl = isSafeHttpsUrl(data.consoleUrl) ? data.consoleUrl : null;
   if (!items.length) {
     return (
       <div>
         {title}
-        <div className="text-[0.75rem] text-ink-faint font-body bg-canvas-warm border border-canvas-deep rounded-lg p-3">
-          {data.note || '暂时查不到该 provider 的额度'}
+        <div className="text-[0.75rem] text-ink-faint font-body bg-canvas-warm border border-canvas-deep rounded-lg p-3 space-y-2">
+          <div>{data.note || '暂时查不到该 provider 的额度'}</div>
+          {safeConsoleUrl && (
+            <button
+              type="button"
+              onClick={() => openExternalUrl(safeConsoleUrl)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-canvas-deep text-[0.75rem] text-accent hover:bg-canvas-deep/60 font-body"
+            >
+              <ExternalLink size={11} />
+              {data.consoleLabel || '前往官方控制台查看余额'}
+            </button>
+          )}
         </div>
       </div>
     );
@@ -339,7 +398,211 @@ function ProviderQuotaCard() {
             </div>
           );
         })}
+        {safeConsoleUrl && (
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => openExternalUrl(safeConsoleUrl)}
+              className="inline-flex items-center gap-1 text-[0.75rem] text-ink-faint hover:text-accent font-body"
+            >
+              <ExternalLink size={11} />
+              {data.consoleLabel || '官方控制台'}
+            </button>
+          </div>
+        )}
       </div>
+    </div>
+  );
+}
+
+function ConfiguredProviderQuotaList() {
+  const [open, setOpen] = useState(false);
+  const [providers, setProviders] = useState([]);
+  const [loadingList, setLoadingList] = useState(false);
+  const [listError, setListError] = useState('');
+  const [rowStates, setRowStates] = useState({});
+  const remoteAccessProfile = useStore((s) => s.remoteAccessProfile);
+  const isRestricted = Boolean(remoteAccessProfile && remoteAccessProfile !== 'lan-parity');
+
+  const fetchList = async () => {
+    setLoadingList(true);
+    setListError('');
+    try {
+      const r = await fetch('/api/custom-providers');
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = await r.json();
+      setProviders(Array.isArray(d?.providers) ? d.providers : []);
+    } catch (e) {
+      setListError(`读取 Provider 列表失败：${e.message || '网络异常'}`);
+    } finally {
+      setLoadingList(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!open) return undefined;
+    fetchList();
+    const onProviderChange = () => fetchList();
+    window.addEventListener('cgui:provider-change', onProviderChange);
+    return () => window.removeEventListener('cgui:provider-change', onProviderChange);
+  }, [open]);
+
+  const queryRow = async (id) => {
+    if (isRestricted || !id) return;
+    setRowStates((prev) => ({
+      ...prev,
+      [id]: { ...(prev[id] || {}), loading: true, error: '' },
+    }));
+    try {
+      const r = await fetch(`/api/provider-quota?providerId=${encodeURIComponent(id)}&force=1`);
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      setRowStates((prev) => ({
+        ...prev,
+        [id]: { loading: false, error: '', data: d },
+      }));
+    } catch (e) {
+      setRowStates((prev) => ({
+        ...prev,
+        [id]: { ...(prev[id] || {}), loading: false, error: e.message || '额度查询失败' },
+      }));
+    }
+  };
+
+  return (
+    <div data-testid="provider-quota-list">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="w-full flex items-center justify-between gap-2 text-[0.75rem] font-medium uppercase tracking-widest text-ink-faint hover:text-ink font-body mb-2"
+      >
+        <span className="flex items-center gap-1">
+          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          已配置 Provider 额度
+        </span>
+        <span className="text-[0.6875rem] normal-case tracking-normal text-ink-ghost">
+          {open ? '点击收起' : '展开按需查询'}
+        </span>
+      </button>
+      {open && (
+        <div className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 space-y-2.5">
+          {isRestricted && (
+            <div className="text-[0.75rem] text-ink-faint font-body">
+              公网受限模式下仅展示只读列表，单个 Provider 余额查询仅在本机可用。
+            </div>
+          )}
+          {loadingList && !providers.length && (
+            <div className="text-[0.75rem] text-ink-faint font-body flex items-center gap-1.5">
+              <RefreshCw size={11} className="animate-spin" />正在加载已配置 Provider…
+            </div>
+          )}
+          {listError && (
+            <div className="text-[0.75rem] text-error font-body flex items-center justify-between gap-2">
+              <span>{listError}</span>
+              <button
+                type="button"
+                onClick={fetchList}
+                className="shrink-0 px-2 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-soft hover:bg-canvas-deep/60"
+              >重试</button>
+            </div>
+          )}
+          {!loadingList && !listError && !providers.length && (
+            <div className="text-[0.75rem] text-ink-faint font-body">
+              暂无已保存的自定义 Provider。
+            </div>
+          )}
+          {providers.map((p) => {
+            const st = rowStates[p.id];
+            const res = st?.data || null;
+            const cat = res?.category || p.quotaCategory || 'relay';
+            const catLabel = QUOTA_CATEGORY_LABEL[cat] || cat;
+            const rowConsoleUrl = isSafeHttpsUrl(res?.consoleUrl)
+              ? res.consoleUrl
+              : (isSafeHttpsUrl(p.consoleUrl) ? p.consoleUrl : null);
+            const items = res?.ok && Array.isArray(res.items) ? res.items : [];
+            return (
+              <div
+                key={p.id}
+                data-provider-id={p.id}
+                className="border-t border-canvas-deep first:border-t-0 first:pt-0 pt-2.5 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex items-center gap-1.5">
+                    <span className="text-xs font-medium text-ink font-body truncate" title={p.name || p.id}>
+                      {p.name || p.id}
+                    </span>
+                    <span className="text-[0.6875rem] px-1.5 py-0.5 rounded bg-canvas-deep/70 text-ink-faint font-body shrink-0">
+                      {catLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {rowConsoleUrl && (
+                      <button
+                        type="button"
+                        onClick={() => openExternalUrl(rowConsoleUrl)}
+                        title="在浏览器中打开官方余额控制台"
+                        className="px-2 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-soft hover:text-accent hover:bg-canvas-deep/60 font-body inline-flex items-center gap-1"
+                      >
+                        <ExternalLink size={11} />控制台
+                      </button>
+                    )}
+                    {!isRestricted && (
+                      <button
+                        type="button"
+                        data-testid={`provider-quota-row-btn-${p.id}`}
+                        onClick={() => queryRow(p.id)}
+                        disabled={st?.loading}
+                        className="px-2 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-soft hover:bg-canvas-deep/60 font-body inline-flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <RefreshCw size={11} className={st?.loading ? 'animate-spin' : ''} />
+                        {st?.loading ? '查询中' : (res ? '刷新' : '查额度')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {st?.error && (
+                  <div className="text-[0.75rem] text-error font-body">额度查询失败：{st.error}</div>
+                )}
+                {res && !st?.error && (
+                  <div className="pl-2 border-l border-canvas-deep space-y-1">
+                    {res.debounced && (
+                      <div className="text-[0.6875rem] text-ink-ghost font-body">刚刚已刷新</div>
+                    )}
+                    {items.length > 0 ? (
+                      <>
+                        {res.note && (
+                          <div className="text-[0.75rem] font-body leading-snug" style={{ color: '#d97706' }}>{res.note}</div>
+                        )}
+                        {items.map((it, i) => {
+                          const used = quotaUsedPercent(it);
+                          return (
+                            <div key={`${p.id}-${it.label}-${i}`}>
+                              <div className="text-xs text-ink-muted font-body">{quotaItemText(it, res.currency)}</div>
+                              {used !== null && (
+                                <div className="h-1.5 w-full rounded-full bg-canvas-deep overflow-hidden mt-0.5">
+                                  <div
+                                    className="h-full rounded-full transition-all duration-500"
+                                    style={{ width: `${Math.min(100, Math.max(used, 1))}%`, background: quotaTone(used) }}
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </>
+                    ) : (
+                      <div className="text-[0.75rem] text-ink-faint font-body">
+                        {res.note || (res.official ? '当前为官方订阅模式，请在上方官方订阅卡查看' : '暂无实时余额数据')}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
@@ -799,7 +1062,11 @@ export function UsagePanel() {
       {/* R24:价格与来源区(逐家状态 + 「刷新价格」)放最前,刷新入口一眼可见。 */}
       <PricingCard />
       <div className="flex gap-2">
-        <button onClick={fetchStats}
+        <button
+          onClick={() => {
+            fetchStats();
+            window.dispatchEvent(new CustomEvent('cgui:provider-quota-refresh'));
+          }}
           className="flex-1 flex items-center justify-center gap-1.5 py-2 text-xs text-ink-muted hover:text-ink font-body transition-colors bg-canvas-warm border border-canvas-deep rounded-lg">
           <RefreshCw size={12} />刷新
         </button>
@@ -814,6 +1081,8 @@ export function UsagePanel() {
       <SubscriptionUsageCard />
       {/* r16-2:第三方 provider 额度/余额(官方 provider 自动隐藏,与上面那张互斥) */}
       <ProviderQuotaCard />
+      {/* r353:可折叠已配置 Provider 额度列表(默认折叠,展开后按需逐行查询) */}
+      <ConfiguredProviderQuotaList />
       {/* 使用报告(/insights)——按需生成 HTML 报告 */}
       <InsightsReportCard />
       {/* Total summary */}

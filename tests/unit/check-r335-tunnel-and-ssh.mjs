@@ -624,6 +624,8 @@ await test('绝对 LOCAL_ONLY 清单与三档动态托管策略（lan-parity / s
   ]) {
     assert.equal(isAbsoluteLocalOnlyEndpoint(m, p), true, `应属绝对 LOCAL_ONLY: ${m} ${p}`);
   }
+  assert.equal(evaluateManagedTunnelPolicy('standard', 'POST', '/api/processes/999/kill').code, 'LOCAL_ONLY');
+  assert.equal(evaluateManagedTunnelPolicy('readonly-approve', 'POST', '/api/processes/999/kill').code, 'LOCAL_ONLY');
 
   // lan-parity 允许普通业务读写
   assert.equal(evaluateManagedTunnelPolicy('lan-parity', 'PUT', '/api/files/write').allowed, true);
@@ -678,7 +680,6 @@ await test('绝对 LOCAL_ONLY 清单与三档动态托管策略（lan-parity / s
     ['POST', '/api/sessions/s1/restore-file'],
     ['DELETE', '/api/native-file-backups/s1'],
     ['PUT', '/api/memory'],
-    ['POST', '/api/processes/999/kill'],
     ['POST', '/api/workflow-run/resume'],
     ['POST', '/api/bgtask/kill'],
     ['PUT', '/api/prefs/third-party-auto'],
