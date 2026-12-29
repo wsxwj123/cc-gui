@@ -113,8 +113,11 @@ function MdListItem({ children, node }) {
       {isActive && (
         <MarkdownInlineCommentCard
           blockLabel="列表项"
-          snippet={readBlockSnippet(liRef.current)}
-          onSubmit={(text) => ctx.submitComment(blockInfo(), text)}
+          snippet={ctx.activeBlockSnippet || readBlockSnippet(liRef.current)}
+          onSubmit={(text) => ctx.submitComment(
+            { blockId, tagName: 'li', snippet: ctx.activeBlockSnippet || readBlockSnippet(liRef.current) },
+            text,
+          )}
           onCancel={ctx.closeBlock}
         />
       )}

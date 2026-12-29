@@ -7,6 +7,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import vm from 'node:vm';
+import { EventEmitter } from 'node:events';
 import {
   CONTEXT_CHIP_LIMITS,
   basenameCrossPlatform,
@@ -31,13 +33,22 @@ import {
   computeVisualToBitmapTransform,
   mapVisualRectToBitmap,
 } from '../../client/src/utils/canvasCompose.js';
+import { readBlockSnippet } from '../../client/src/utils/markdownBlockSnippet.js';
 import {
   LOCAL_PREVIEW_STRICT_CSP,
   STATIC_ALLOWED_EXT_MIME,
   createLocalFilePreviewSession,
   destroyLocalFilePreviewSession,
+  getActiveLocalFilePreviewPorts,
   shutdownLocalFilePreviews,
 } from '../../server/services/local-file-preview.js';
+import {
+  LOCK_CAGE_FREEZE_SCRIPT,
+  ManagedBrowserInstance,
+  collectCdpFallbackSensitiveBoxIds,
+  collectDynamicProtectedPorts,
+} from '../../server/services/managed-browser-controller.js';
+import { projectDirNameOf } from '../../server/utils/safe-path.js';
 
 let passed = 0;
 let failed = 0;
@@ -310,6 +321,282 @@ await check('8. local-file-preview 24 项静态白名单、严格 CSP、根目�
     await shutdownLocalFilePreviews();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+function createMockBrowserInstance() {
+  const fakeWs = new EventEmitter();
+  fakeWs.readyState = 1;
+  fakeWs.send = () => {};
+  fakeWs.close = () => {};
+  fakeWs.terminate = () => {};
+  const inst = new ManagedBrowserInstance({
+    profileId: 'unit-test',
+    kernelKind: 'chrome',
+    ws: fakeWs,
+    debugPort: 0,
+    displayMode: 'embedded',
+  });
+  return inst;
+}
+
+function withIsolatedRegisteredWorkspace(fn) {
+  const prevHome = process.env.HOME;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r347-home-'));
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r347-ws-'));
+  const wsReal = fs.realpathSync(wsDir);
+  const encodedName = projectDirNameOf(wsReal);
+  const projDir = path.join(tmpHome, '.claude', 'projects', encodedName);
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(projDir, '.cgui-meta.json'),
+    JSON.stringify({ cwd: wsReal, addedAt: Date.now() }),
+    'utf8',
+  );
+  process.env.HOME = tmpHome;
+  return Promise.resolve()
+    .then(() => fn({ tmpHome, wsDir, wsReal }))
+    .finally(async () => {
+      await shutdownLocalFilePreviews();
+      process.env.HOME = prevHome;
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+      fs.rmSync(wsDir, { recursive: true, force: true });
+    });
+}
+
+await check('9. [M1] 阶段 2 剩余 <=150ms 强制 Fail-Closed 与同源子帧敏感/闭合 Shadow 整框遮蔽兜底', async () => {
+  // 9a) 子帧遍历兜底：命中闭合 Shadow / 跨源嵌套 / 高敏控件时压入外层 iframe backendNodeId，无法定位外层 iframe 时 Fail-Closed
+  const treeWithChildClosedAndPwd = {
+    nodeType: 9,
+    children: [{
+      nodeType: 1,
+      localName: 'iframe',
+      backendNodeId: 777,
+      contentDocument: {
+        nodeType: 9,
+        children: [
+          { nodeType: 1, localName: 'div', backendNodeId: 801, shadowRoots: [{ shadowRootType: 'closed' }] },
+          { nodeType: 1, localName: 'input', backendNodeId: 802, attributes: ['type', 'password'] },
+          { nodeType: 1, localName: 'iframe', backendNodeId: 803 },
+        ],
+      },
+    }],
+  };
+  const scanOk = collectCdpFallbackSensitiveBoxIds(treeWithChildClosedAndPwd);
+  assert.equal(scanOk.failClosed, false);
+  assert.deepEqual([...new Set(scanOk.extraBoxIds)], [777], '子帧命中敏感/闭 Shadow/跨源嵌套时必须压入外层 iframe backendNodeId');
+
+  // 无法定位外层 iframe backendNodeId 时强制 Fail-Closed
+  const treeMissingOuterId = {
+    nodeType: 9,
+    children: [{
+      nodeType: 1,
+      localName: 'iframe',
+      contentDocument: {
+        nodeType: 9,
+        children: [{ nodeType: 1, localName: 'input', backendNodeId: 901, attributes: ['type', 'password'] }],
+      },
+    }],
+  };
+  const scanMissing = collectCdpFallbackSensitiveBoxIds(treeMissingOuterId);
+  assert.equal(scanMissing.failClosed, true, '子帧命中敏感但缺失外层 iframe backendNodeId 时必须 Fail-Closed');
+
+  // 9b) 阶段 2 剩余 <=150ms 时绝不 Fail-Open 跳过截帧（不得调用 Page.captureScreenshot）
+  const inst = createMockBrowserInstance();
+  inst.tabs.set('t1', { tabId: 't1', sessionId: 's1', title: 'Test', url: 'http://localhost:3000/' });
+  inst.sessions.set('s1', { sessionId: 's1', targetId: 't1', type: 'page', domEnabled: true });
+  let screenshotCalled = false;
+  let getDocCalled = false;
+  inst.sendCdp = async (method) => {
+    if (method === 'Runtime.evaluate') {
+      // 消耗超过 1380ms，使 1500ms 预算剩余 <=150ms
+      await new Promise((r) => setTimeout(r, 1390));
+      return { result: { value: { failClosed: false, totalNodes: 10, candCount: 0, layoutRects: [] } } };
+    }
+    if (method === 'DOM.getDocument') {
+      getDocCalled = true;
+      return { root: { nodeType: 9, children: [] } };
+    }
+    if (method === 'Page.captureScreenshot') {
+      screenshotCalled = true;
+      return { data: '' };
+    }
+    return {};
+  };
+  const res = await inst._captureAnnotatedBaseImpl('t1', { dpr: 1 });
+  assert.equal(res.failClosedAll, true, '阶段 2 剩余 <=150ms 时必须强制 failClosedAll=true');
+  assert.equal(getDocCalled, false, '剩余 <=150ms 时不应继续调用 DOM.getDocument');
+  assert.equal(screenshotCalled, false, '阶段 2 未通过时严禁进入阶段 3 截图');
+});
+
+await check('10. [M2] collectDynamicProtectedPorts() 自动包含活跃本地 HTML 预览端口并在销毁后释放', async () => {
+  await withIsolatedRegisteredWorkspace(async ({ wsReal }) => {
+    const htmlPath = path.join(wsReal, 'demo.html');
+    fs.writeFileSync(htmlPath, '<!doctype html><html><body>Demo</body></html>', 'utf8');
+    const created = await createLocalFilePreviewSession({ filePath: htmlPath, workspaceRoot: wsReal });
+    assert.equal(created.ok, true, `预期创建成功，实得: ${JSON.stringify(created)}`);
+    const previewPort = Number(new URL(created.previewUrl).port);
+    assert.ok(previewPort > 0);
+
+    const protectedNow = collectDynamicProtectedPorts();
+    assert.ok(protectedNow.includes(previewPort), `collectDynamicProtectedPorts 必须包含活跃预览端口 ${previewPort}`);
+
+    await destroyLocalFilePreviewSession(created.sessionId);
+    const protectedAfter = collectDynamicProtectedPorts();
+    assert.equal(protectedAfter.includes(previewPort), false, '销毁本地预览会话后端口应从动态受保护列表移除');
+  });
+});
+
+await check('11. [M3] _handleTabDestroyed 自动释放非预期关闭锁定标签的映射/静态端口/独立上下文，detachedFromTarget 清理 closedShadowEvents', async () => {
+  await withIsolatedRegisteredWorkspace(async ({ wsReal }) => {
+    const htmlPath = path.join(wsReal, 'cage.html');
+    fs.writeFileSync(htmlPath, '<!doctype html><html><body>Cage</body></html>', 'utf8');
+    const created = await createLocalFilePreviewSession({ filePath: htmlPath, workspaceRoot: wsReal });
+    assert.equal(created.ok, true);
+    const previewPort = Number(new URL(created.previewUrl).port);
+
+    const inst = createMockBrowserInstance();
+    const cdpCalls = [];
+    inst.sendCdp = async (method, params) => {
+      cdpCalls.push({ method, params });
+      return {};
+    };
+    const lockEntry = {
+      browserContextId: 'ctx-locked-1',
+      tabId: 'tab-locked-1',
+      sessionId: 'sess-locked-1',
+      allowedOrigin: new URL(created.previewUrl).origin,
+      localSessionId: created.sessionId,
+      detaching: false,
+    };
+    inst.tabs.set('tab-locked-1', { tabId: 'tab-locked-1', sessionId: 'sess-locked-1', browserContextId: 'ctx-locked-1', url: created.previewUrl });
+    inst.sessions.set('sess-locked-1', { sessionId: 'sess-locked-1', targetId: 'tab-locked-1', type: 'page', browserContextId: 'ctx-locked-1' });
+    inst.lockedTabs.set('tab-locked-1', lockEntry);
+    inst.lockedContexts.set('ctx-locked-1', lockEntry);
+    inst.closedShadowEvents.set('sess-locked-1', '__cgui_csh_test');
+
+    await inst._handleEvent('Target.detachedFromTarget', { sessionId: 'sess-locked-1' }, null);
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.equal(inst.closedShadowEvents.has('sess-locked-1'), false, 'detachedFromTarget 必须同步删除 closedShadowEvents');
+    assert.equal(inst.lockedTabs.has('tab-locked-1'), false, '_handleTabDestroyed 必须清理 lockedTabs');
+    assert.equal(inst.lockedContexts.has('ctx-locked-1'), false, '_handleTabDestroyed 必须清理 lockedContexts');
+    assert.ok(
+      cdpCalls.some((c) => c.method === 'Target.disposeBrowserContext' && c.params?.browserContextId === 'ctx-locked-1'),
+      '_handleTabDestroyed 必须调用 Target.disposeBrowserContext 释放独立上下文',
+    );
+    assert.equal(getActiveLocalFilePreviewPorts().includes(previewPort), false, '_handleTabDestroyed 必须关闭对应本地静态预览端口');
+  });
+});
+
+await check('12. [M4] shared_worker Target 挂载 Fetch.enable 且 LOCK_CAGE_FREEZE_SCRIPT 不可配置冻结 SharedWorker', async () => {
+  const inst = createMockBrowserInstance();
+  const cdpCalls = [];
+  inst.sendCdp = async (method, params, sessionId) => {
+    cdpCalls.push({ method, params, sessionId });
+    return {};
+  };
+  await inst._setupAttachedSession('sess-sw-1', {
+    targetId: 'target-sw-1',
+    type: 'shared_worker',
+    url: 'http://127.0.0.1:8080/sw.js',
+  }, true);
+
+  assert.ok(
+    cdpCalls.some((c) => c.method === 'Fetch.enable' && c.sessionId === 'sess-sw-1'),
+    'shared_worker Target 必须启用 Fetch.enable 拦截',
+  );
+  assert.ok(
+    cdpCalls.some((c) => c.method === 'Runtime.runIfWaitingForDebugger' && c.sessionId === 'sess-sw-1'),
+    'waitingForDebugger 的 shared_worker 必须释放暂停',
+  );
+
+  // 在隔离 VM 上下文执行 LOCK_CAGE_FREEZE_SCRIPT，核验 SharedWorker 被不可配置冻结为 undefined
+  const win = {
+    RTCPeerConnection: function FakeRTC() {},
+    SharedWorker: function FakeSW() {},
+    open: () => ({}),
+  };
+  const nav = { serviceWorker: { register: () => {} } };
+  vm.runInNewContext(LOCK_CAGE_FREEZE_SCRIPT, { window: win, navigator: nav });
+  assert.equal(win.SharedWorker, undefined, 'SharedWorker 必须被冻结为 undefined');
+  const desc = Object.getOwnPropertyDescriptor(win, 'SharedWorker');
+  assert.equal(desc?.configurable, false, 'SharedWorker 描述符必须不可配置');
+  assert.equal(desc?.writable, false, 'SharedWorker 描述符必须不可写');
+  assert.equal(nav.serviceWorker, undefined, 'navigator.serviceWorker 必须被冻结为 undefined');
+});
+
+await check('13. [S1-① & S1-②] 并发创建 6 个本地预览会话严格 <=4 且外链中间目录软链统一返 403', async () => {
+  await withIsolatedRegisteredWorkspace(async ({ wsReal }) => {
+    const htmlPath = path.join(wsReal, 'index.html');
+    fs.writeFileSync(htmlPath, '<!doctype html><html><body>OK</body></html>', 'utf8');
+
+    // S1-①: 并发创建 6 个会话，最终活跃池严格 <= 4
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () => createLocalFilePreviewSession({ filePath: htmlPath, workspaceRoot: wsReal })),
+    );
+    assert.equal(results.every((r) => r.ok), true, '6 个合法并发请求均应成功完成');
+    const activePorts = getActiveLocalFilePreviewPorts();
+    assert.ok(activePorts.length <= 4, `并发创建 6 会话后活跃池不得超过 4，实测 ${activePorts.length}`);
+
+    // S1-②: 外链中间目录软链（指向工作区外部）无论访问存在文件还是不存在文件一律 403，消除 403/404 存在性差异
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r347-outside-'));
+    const linkDir = path.join(wsReal, 'escaped-dir');
+    try {
+      fs.writeFileSync(path.join(outsideDir, 'exists.js'), 'console.log(1);', 'utf8');
+      fs.symlinkSync(outsideDir, linkDir);
+      const latest = results[results.length - 1];
+      const baseDirUrl = latest.previewUrl.slice(0, latest.previewUrl.lastIndexOf('/') + 1);
+
+      const resExist = await httpGetRaw(`${baseDirUrl}escaped-dir/exists.js`);
+      const resMissing = await httpGetRaw(`${baseDirUrl}escaped-dir/does-not-exist.js`);
+      assert.equal(resExist.status, 403, `外链软链子目录存在文件应返 403，实得 ${resExist.status}`);
+      assert.equal(resMissing.status, 403, `外链软链子目录不存在文件也必须返 403 消存在性差异，实得 ${resMissing.status}`);
+    } finally {
+      try { fs.unlinkSync(linkDir); } catch { /* ignore */ }
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+});
+
+await check('14. [S2-②] readBlockSnippet 排除内嵌评论卡 UI 与触发按钮文案', () => {
+  // 场景 A：支持 cloneNode + querySelectorAll 的标准 DOM 节点
+  let removedCount = 0;
+  const fakeDom = {
+    cloneNode() {
+      let text = '正文第一段核心说明';
+      const uiCard = {
+        remove() { removedCount += 1; },
+      };
+      return {
+        querySelectorAll(sel) {
+          assert.ok(sel.includes('data-inline-comment-ui="1"'));
+          return [uiCard];
+        },
+        get textContent() { return removedCount > 0 ? text : `${text} 取消 添加评论`; },
+      };
+    },
+  };
+  assert.equal(readBlockSnippet(fakeDom), '正文第一段核心说明');
+  assert.equal(removedCount, 1);
+
+  // 场景 B：遍历 childNodes 路径，过滤 data-inline-comment-ui="1" 与 md-block-comment-btn
+  const fakeTree = {
+    nodeType: 1,
+    childNodes: [
+      { nodeType: 3, textContent: '列表项原始正文' },
+      {
+        nodeType: 1,
+        getAttribute: (k) => (k === 'data-testid' ? 'md-block-comment-btn' : null),
+        textContent: '+',
+      },
+      {
+        nodeType: 1,
+        getAttribute: (k) => (k === 'data-inline-comment-ui' ? '1' : null),
+        childNodes: [{ nodeType: 3, textContent: '列表项 取消 添加评论' }],
+      },
+    ],
+  };
+  assert.equal(readBlockSnippet(fakeTree), '列表项原始正文');
 });
 
 console.log(`\ncheck-r347-visual-annotations: ${passed} passed, ${failed} failed`);

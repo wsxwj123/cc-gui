@@ -3,26 +3,14 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { Plus, X } from './Icon.jsx';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 import { MAX_INLINE_COMMENT_LEN } from '../utils/inlineComments.js';
+import { makeMarkdownBlockId, readBlockSnippet } from '../utils/markdownBlockSnippet.js';
+
+export { makeMarkdownBlockId, readBlockSnippet };
 
 // 默认 null：聊天消息流与 SSR 路径零开销、严格 0 字节输出变化
 export const MarkdownBlockCommentContext = createContext(null);
 // 嵌套抑制 Context：外层可评论块（如 <li>/<blockquote>/<table>）置 true，彻底抑制 li > p / blockquote > p / td > p 双 +
 export const InsideCommentableBlockContext = createContext(false);
-
-export function makeMarkdownBlockId(tagName, node) {
-  const startOff = node?.position?.start?.offset;
-  const endOff = node?.position?.end?.offset;
-  const tag = String(tagName || 'block').toLowerCase();
-  if (Number.isInteger(startOff) && Number.isInteger(endOff)) {
-    return `md-${tag}-${startOff}-${endOff}`;
-  }
-  const line = node?.position?.start?.line;
-  const col = node?.position?.start?.column;
-  if (Number.isInteger(line)) {
-    return `md-${tag}-L${line}C${col || 1}`;
-  }
-  return `md-${tag}`;
-}
 
 /** 原地内嵌白色圆角评论卡（li 内嵌末尾、table 外包独立容器） */
 export function MarkdownInlineCommentCard({ blockLabel, snippet, onSubmit, onCancel }) {
@@ -228,6 +216,7 @@ export function MarkdownBlockCommentProvider({
   const ctxValue = useMemo(() => ({
     enabled: true,
     activeBlockId: activeBlock?.blockId || null,
+    activeBlockSnippet: activeBlock?.snippet || '',
     hoveredBlockId: hoveredBlock?.blockId || null,
     tappedBlockId,
     commentedBlockIds,
@@ -236,7 +225,7 @@ export function MarkdownBlockCommentProvider({
     openBlock,
     closeBlock,
     submitComment,
-  }), [activeBlock?.blockId, hoveredBlock?.blockId, tappedBlockId, commentedBlockIds, openBlock, closeBlock, submitComment]);
+  }), [activeBlock?.blockId, activeBlock?.snippet, hoveredBlock?.blockId, tappedBlockId, commentedBlockIds, openBlock, closeBlock, submitComment]);
 
   return (
     <MarkdownBlockCommentContext.Provider value={ctxValue}>
@@ -264,15 +253,6 @@ export function MarkdownBlockPlusButton({ visible, onClick }) {
       <Plus size={13} strokeWidth={2.5} />
     </button>
   );
-}
-
-/** 提取渲染元素内纯文本摘要（用于评论卡预览与芯片 snippet）。 */
-export function readBlockSnippet(el) {
-  try {
-    return String(el?.innerText || el?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 220);
-  } catch {
-    return '';
-  }
 }
 
 /**
@@ -341,8 +321,11 @@ export function CommentableMarkdownBlock({ tagName, node, children, className = 
       {isActive && (
         <MarkdownInlineCommentCard
           blockLabel={isTableWrap ? '表格' : tagName}
-          snippet={readBlockSnippet(wrapRef.current)}
-          onSubmit={(text) => ctx.submitComment(blockInfo(), text)}
+          snippet={ctx.activeBlockSnippet || readBlockSnippet(wrapRef.current)}
+          onSubmit={(text) => ctx.submitComment(
+            { blockId, tagName, snippet: ctx.activeBlockSnippet || readBlockSnippet(wrapRef.current) },
+            text,
+          )}
           onCancel={ctx.closeBlock}
         />
       )}

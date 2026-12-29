@@ -252,10 +252,12 @@ async function teardownSessionRecord(rec) {
   return true;
 }
 
-async function evictLruIfFull() {
-  while (sessions.size >= MAX_LOCAL_FILE_SESSIONS) {
+async function evictLruIfFull(skipSessionId = null) {
+  const maxAllowed = skipSessionId ? MAX_LOCAL_FILE_SESSIONS : (MAX_LOCAL_FILE_SESSIONS - 1);
+  while (sessions.size > maxAllowed) {
     let oldest = null;
     for (const rec of sessions.values()) {
+      if (skipSessionId && rec.sessionId === skipSessionId) continue;
       if (!oldest || rec.lastAccessAt < oldest.lastAccessAt) {
         oldest = rec;
       }
@@ -264,6 +266,8 @@ async function evictLruIfFull() {
     await teardownSessionRecord(oldest);
   }
 }
+
+let createSessionQueue = Promise.resolve();
 
 async function handleStaticRequest(rec, req, res) {
   setSecurityHeaders(res);
@@ -395,7 +399,36 @@ async function handleStaticRequest(rec, req, res) {
   }
   const contentType = STATIC_ALLOWED_EXT_MIME[ext];
 
-  // 8) 最后触盘核实：lstat → realpath 严落 rootDirReal（防软链逃逸）→ stat.isFile() + 16 MiB 上限
+  // 8) 先逐级 lstat 中间目录段（遇软链立即 realpath 判界，越界/悬空统一 403 消除外链子目录 403/404 存在性差异），再核实目标文件
+  const pMod = process.platform === 'win32' ? path.win32 : path.posix;
+  let walkDir = rec.rootDirReal;
+  for (let i = 0; i < decodedSegs.length - 1; i += 1) {
+    walkDir = path.join(walkDir, decodedSegs[i]);
+    let segLst;
+    try {
+      segLst = await lstat(walkDir);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        return sendStaticError(res, 404, 'FILE_NOT_FOUND', '请求的静态资源不存在');
+      }
+      return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '无法访问目标资源');
+    }
+    if (segLst.isSymbolicLink()) {
+      let segReal;
+      try {
+        segReal = await realpath(walkDir);
+      } catch {
+        return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '禁止通过符号链接访问目录外资源');
+      }
+      const cleanSegReal = process.platform === 'win32' ? stripWin32LongPrefix(segReal) : segReal;
+      if (!isPathInsideWith(pMod, cleanSegReal, rec.rootDirReal)) {
+        return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '禁止通过符号链接访问目录外资源');
+      }
+    } else if (!segLst.isDirectory()) {
+      return sendStaticError(res, 404, 'FILE_NOT_FOUND', '请求的静态资源不存在');
+    }
+  }
+
   const candidate = path.join(rec.rootDirReal, ...decodedSegs);
   let lst;
   try {
@@ -422,7 +455,6 @@ async function handleStaticRequest(rec, req, res) {
   }
 
   const cleanRealTarget = process.platform === 'win32' ? stripWin32LongPrefix(realTarget) : realTarget;
-  const pMod = process.platform === 'win32' ? path.win32 : path.posix;
   if (!isPathInsideWith(pMod, cleanRealTarget, rec.rootDirReal)) {
     return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '禁止通过符号链接访问目录外资源');
   }
@@ -473,9 +505,18 @@ async function handleStaticRequest(rec, req, res) {
 }
 
 /**
- * 启动已登记工作区内本地 .html/.htm 的只读隔离预览静态服务会话。
+ * 启动已登记工作区内本地 .html/.htm 的只读隔离预览静态服务会话（串行化建连队列，严守 4 会话池硬上限）。
  */
-export async function createLocalFilePreviewSession({ filePath, workspaceRoot } = {}) {
+export function createLocalFilePreviewSession(opts = {}) {
+  const task = createSessionQueue.then(
+    () => createLocalFilePreviewSessionImpl(opts),
+    () => createLocalFilePreviewSessionImpl(opts),
+  );
+  createSessionQueue = task.then(() => {}, () => {});
+  return task;
+}
+
+async function createLocalFilePreviewSessionImpl({ filePath, workspaceRoot } = {}) {
   const plat = process.platform;
   const pMod = plat === 'win32' ? path.win32 : path.posix;
 
@@ -651,6 +692,7 @@ export async function createLocalFilePreviewSession({ filePath, workspaceRoot } 
 
   sessions.set(sessionId, rec);
   sessionsByOrigin.set(rec.origin, sessionId);
+  await evictLruIfFull(sessionId);
 
   return {
     ok: true,

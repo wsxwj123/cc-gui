@@ -597,18 +597,18 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
           if (sw?.tabIdMap) remapManagedAnnotationsByTabIdMap(sw.tabIdMap);
           if (newTab) {
             const r = await mbNewTab(url, PROFILE_ID);
-            openedTabId = r?.tabId || r?.activeTabId || null;
+            openedTabId = r?.tab?.tabId || r?.tabId || r?.activeTabId || null;
           } else {
-            await mbNavigate(url, sw?.activeTabId || undefined, PROFILE_ID);
-            openedTabId = sw?.activeTabId || null;
+            const navRes = await mbNavigate(url, sw?.activeTabId || undefined, PROFILE_ID);
+            openedTabId = navRes?.tabId || navRes?.tab?.tabId || sw?.activeTabId || null;
           }
         } else {
           if (newTab) {
             const r = await mbNewTab(url, PROFILE_ID);
-            openedTabId = r?.tabId || r?.activeTabId || null;
+            openedTabId = r?.tab?.tabId || r?.tabId || r?.activeTabId || null;
           } else {
-            await mbNavigate(url, activeTabIdRef.current || undefined, PROFILE_ID);
-            openedTabId = activeTabIdRef.current || null;
+            const navRes = await mbNavigate(url, activeTabIdRef.current || undefined, PROFILE_ID);
+            openedTabId = navRes?.tabId || navRes?.tab?.tabId || activeTabIdRef.current || null;
           }
           void mbFocus(PROFILE_ID).catch(() => {});
         }
@@ -623,24 +623,25 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
           // 独立窗口态直接复用现独立窗口按 newTab 打开，绝不强抢切回、不报 MB_MODE_MISMATCH
           if (newTab) {
             const r = await mbNewTab(url, PROFILE_ID);
-            openedTabId = r?.tabId || r?.activeTabId || null;
+            openedTabId = r?.tab?.tabId || r?.tabId || r?.activeTabId || null;
           } else {
-            await mbNavigate(url, activeTabIdRef.current || undefined, PROFILE_ID);
-            openedTabId = activeTabIdRef.current || null;
+            const navRes = await mbNavigate(url, activeTabIdRef.current || undefined, PROFILE_ID);
+            openedTabId = navRes?.tabId || navRes?.tab?.tabId || activeTabIdRef.current || null;
           }
           setActiveEngine('managed-window');
         } else {
           if (newTab) {
             const r = await mbNewTab(url, PROFILE_ID);
-            openedTabId = r?.tabId || r?.activeTabId || null;
+            openedTabId = r?.tab?.tabId || r?.tabId || r?.activeTabId || null;
           } else {
-            const prevLocal = activeTabIdRef.current ? localSessionByTabRef.current.get(activeTabIdRef.current) : null;
+            const prevTabId = activeTabIdRef.current || null;
+            const prevLocal = prevTabId ? localSessionByTabRef.current.get(prevTabId) : null;
+            const navRes = await mbNavigate(url, prevTabId || undefined, PROFILE_ID);
+            openedTabId = navRes?.tabId || navRes?.tab?.tabId || prevTabId || null;
             if (prevLocal && (!localFileSession || prevLocal.sessionId !== localFileSession.sessionId)) {
-              localSessionByTabRef.current.delete(activeTabIdRef.current);
+              localSessionByTabRef.current.delete(prevTabId);
               releaseLocalFileSession(prevLocal.sessionId);
             }
-            await mbNavigate(url, activeTabIdRef.current || undefined, PROFILE_ID);
-            openedTabId = activeTabIdRef.current || null;
           }
           setActiveEngine('managed-canvas');
         }

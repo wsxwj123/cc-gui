@@ -1797,6 +1797,7 @@ export const useStore = create((set, get) => ({
     if (!targetKey || !groupKey) return { ok: false, reason: 'no-key' };
     const all = get().draftContextChips || {};
     const current = Array.isArray(all[targetKey]) ? all[targetKey] : [];
+    const prevGroup = current.filter((c) => c?.groupKey === groupKey);
     const others = current.filter((c) => c?.groupKey !== groupKey);
     const quota = Math.max(0, CONTEXT_CHIP_LIMITS.MAX_CHIPS_PER_MESSAGE - others.length);
     const incoming = (Array.isArray(rawChips) ? rawChips : [])
@@ -1804,7 +1805,24 @@ export const useStore = create((set, get) => ({
       .filter(Boolean);
     const exceeded = incoming.length > quota;
     const keptIncoming = incoming.slice(0, quota);
+    const keptBlobUrls = new Set(
+      keptIncoming
+        .map((c) => c?.cropPreviewUrl)
+        .filter((u) => typeof u === 'string' && u.startsWith('blob:')),
+    );
+    for (const oldChip of prevGroup) {
+      const u = oldChip?.cropPreviewUrl;
+      if (typeof u === 'string' && u.startsWith('blob:') && !keptBlobUrls.has(u)) {
+        try { URL.revokeObjectURL(u); } catch { /* ignore */ }
+      }
+    }
     if (exceeded) {
+      for (const dropped of incoming.slice(quota)) {
+        const u = dropped?.cropPreviewUrl;
+        if (typeof u === 'string' && u.startsWith('blob:') && !keptBlobUrls.has(u)) {
+          try { URL.revokeObjectURL(u); } catch { /* ignore */ }
+        }
+      }
       get().setContextChipNotice({
         level: 'warning',
         text: `上下文芯片已达上限（最多 ${CONTEXT_CHIP_LIMITS.MAX_CHIPS_PER_MESSAGE} 张），超出部分已跳过`,

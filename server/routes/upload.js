@@ -136,17 +136,47 @@ router.post('/upload', async (req, res) => {
     try {
       const chunks = [];
       let bytes = 0;
+      let tooLarge = false;
       await new Promise((resolveP, rejectP) => {
-        req.on('data', (c) => {
+        let settled = false;
+        const finish = (err) => {
+          if (settled) return;
+          settled = true;
+          req.removeListener('data', onData);
+          req.removeListener('end', onEnd);
+          req.removeListener('error', onError);
+          req.removeListener('aborted', onAborted);
+          req.removeListener('close', onClose);
+          if (err) {
+            chunks.length = 0;
+            rejectP(err);
+          } else {
+            resolveP();
+          }
+        };
+        const onData = (c) => {
+          if (tooLarge) return;
           bytes += c.length;
           if (bytes > MULTIPART_MAX) {
-            req.destroy(new Error('file too large (>25MB)'));
+            tooLarge = true;
+            chunks.length = 0;
+            req.pause();
+            finish(Object.assign(new Error('file too large (>25MB)'), { statusCode: 413 }));
             return;
           }
           chunks.push(c);
-        });
-        req.on('end', resolveP);
-        req.on('error', rejectP);
+        };
+        const onEnd = () => finish(null);
+        const onError = (err) => finish(err);
+        const onAborted = () => finish(Object.assign(new Error('upload aborted'), { aborted: true }));
+        const onClose = () => {
+          if (!req.complete) finish(Object.assign(new Error('upload closed prematurely'), { aborted: true }));
+        };
+        req.on('data', onData);
+        req.once('end', onEnd);
+        req.once('error', onError);
+        req.once('aborted', onAborted);
+        req.once('close', onClose);
       });
       const parsed = parseMultipartSingleFile(Buffer.concat(chunks), req.headers['content-type']);
       if (!parsed) return res.status(400).json({ error: 'multipart file field required' });
@@ -158,7 +188,11 @@ router.post('/upload', async (req, res) => {
       await writeFile(fullPath, parsed.data);
       return res.json({ path: fullPath, url: fullPath, bytes: parsed.data.length, mime: parsed.mime, kind: uploadType.kind });
     } catch (err) {
-      const tooBig = /too large/i.test(err.message || '');
+      if (err?.aborted || res.destroyed || res.writableEnded) return undefined;
+      const tooBig = err?.statusCode === 413 || /too large/i.test(err.message || '');
+      if (tooBig && !res.headersSent) {
+        res.setHeader('Connection', 'close');
+      }
       return res.status(tooBig ? 413 : 500).json({ error: err.message || '上传失败' });
     }
   }

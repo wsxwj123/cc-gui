@@ -33,6 +33,7 @@ import { getPreviewProxyPort } from './web-preview-proxy.js';
 import {
   destroyLocalFilePreviewSession,
   findLocalFilePreviewSessionByUrl,
+  getActiveLocalFilePreviewPorts,
 } from './local-file-preview.js';
 import {
   FORCE_KILL_WAIT_MS,
@@ -130,11 +131,11 @@ const COMPUTED_STYLE_WHITELIST = Object.freeze([
   'stroke',
 ]);
 
-// 本地 HTML 零外连牢笼：文档加载前不可配置地冻结 WebRTC / ServiceWorker / window.open
-const LOCK_CAGE_FREEZE_SCRIPT = `(function(){
+// 本地 HTML 零外连牢笼：文档加载前不可配置地冻结 WebRTC / ServiceWorker / SharedWorker / window.open
+export const LOCK_CAGE_FREEZE_SCRIPT = `(function(){
   'use strict';
   try {
-    for (var k of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection']) {
+    for (var k of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection', 'SharedWorker']) {
       try {
         Object.defineProperty(window, k, { value: undefined, writable: false, configurable: false, enumerable: false });
       } catch (_e) {}
@@ -328,7 +329,7 @@ export function getActiveManagedBrowserDebugPorts() {
   return ports;
 }
 
-/** 合并受管调试端口与当前活跃本地预览隔离代理端口，形成双向动态隔离端口清单。 */
+/** 合并受管调试端口、当前活跃本地预览隔离代理端口及活跃本地 HTML 预览静态端口，形成双向动态隔离端口清单。 */
 export function collectDynamicProtectedPorts(extraDebugPort = null) {
   const ports = new Set();
   if (Number.isInteger(extraDebugPort) && extraDebugPort >= 1 && extraDebugPort <= 65535) {
@@ -341,6 +342,13 @@ export function collectDynamicProtectedPorts(extraDebugPort = null) {
     const previewPort = getPreviewProxyPort();
     if (Number.isInteger(previewPort) && previewPort >= 1 && previewPort <= 65535) {
       ports.add(previewPort);
+    }
+  } catch { /* ignore */ }
+  try {
+    for (const lp of getActiveLocalFilePreviewPorts()) {
+      if (Number.isInteger(lp) && lp >= 1 && lp <= 65535) {
+        ports.add(lp);
+      }
     }
   } catch { /* ignore */ }
   return [...ports];
@@ -1175,9 +1183,121 @@ export function deriveScreenshotDprFromMetrics(metrics) {
   return Math.min(4, ratio);
 }
 
+const CDP_FALLBACK_SENS_KW_RE = /(?:password|passwd|pwd|secret|token|apikey|api_key|api-key|otp|cvv|cvc|pin|auth|credential|cookie|session|密码|口令|验证码|密钥|令牌)/i;
+const CDP_FALLBACK_SENS_AC_RE = /(?:current-password|new-password|one-time-code|cc-[a-z-]+)/i;
+
+/**
+ * 阶段 2 CDP DOM.getDocument 抗原型篡改兜底遍历：
+ * - 覆盖主帧及任意深度同源子帧内的闭合 Shadow 宿主、跨源/不可访问嵌套、以及高敏表单/可编辑控件；
+ * - 子帧内命中敏感或闭合 Shadow 时将外层 iframe 的 backendNodeId 压入整框遮蔽清单，无法定位外层 iframe 时直接 Fail-Closed。
+ */
+export function collectCdpFallbackSensitiveBoxIds(rootNode, {
+  maxNodes = CAPTURE_BASE_MAX_DOM_NODES,
+  maxCandidates = CAPTURE_BASE_MAX_SENSITIVE_CANDIDATES,
+} = {}) {
+  if (!rootNode || typeof rootNode !== 'object') {
+    return { failClosed: true, extraBoxIds: [], cdpNodeCount: 0 };
+  }
+  const extraBoxIds = [];
+  let cdpNodeCount = 0;
+
+  const attrMapOf = (node) => {
+    const out = Object.create(null);
+    const arr = Array.isArray(node?.attributes) ? node.attributes : [];
+    for (let i = 0; i + 1 < arr.length; i += 2) {
+      out[String(arr[i]).toLowerCase()] = String(arr[i + 1]);
+    }
+    return out;
+  };
+
+  const stack = [{ node: rootNode, inChildFrame: false, outerIframeBackendId: null }];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    const n = item?.node;
+    if (!n) continue;
+    cdpNodeCount += 1;
+    if (cdpNodeCount > maxNodes) {
+      return { failClosed: true, extraBoxIds: [], cdpNodeCount };
+    }
+
+    if (n.nodeType === 1) {
+      const lname = String(n.localName || n.nodeName || '').toLowerCase();
+      const hasClosedShadow = Array.isArray(n.shadowRoots)
+        && n.shadowRoots.some((sr) => sr?.shadowRootType === 'closed');
+      const isOpaqueEmbed = (lname === 'iframe' && !n.contentDocument)
+        || lname === 'object'
+        || lname === 'embed';
+
+      let isSensForm = false;
+      if (!hasClosedShadow && !isOpaqueEmbed) {
+        const hasAttrs = Array.isArray(n.attributes) && n.attributes.length > 0;
+        if (lname === 'select') {
+          isSensForm = true;
+        } else if (lname === 'input' || lname === 'textarea' || hasAttrs) {
+          const attrs = hasAttrs ? attrMapOf(n) : Object.create(null);
+          const isContentEditable = Object.prototype.hasOwnProperty.call(attrs, 'contenteditable')
+            && String(attrs.contenteditable).toLowerCase() !== 'false';
+          if (lname === 'input' && (attrs.type === 'password' || attrs.type === 'hidden')) {
+            isSensForm = true;
+          } else if (lname === 'input' || lname === 'textarea' || isContentEditable) {
+            isSensForm = Boolean(
+              (attrs.autocomplete && CDP_FALLBACK_SENS_AC_RE.test(attrs.autocomplete))
+              || CDP_FALLBACK_SENS_KW_RE.test(
+                [attrs.id, attrs.name, attrs['aria-label'], attrs.placeholder, attrs['data-testid']].filter(Boolean).join(' '),
+              ),
+            );
+          }
+        }
+      }
+
+      if (hasClosedShadow || isOpaqueEmbed || isSensForm) {
+        const targetBackendId = item.inChildFrame ? item.outerIframeBackendId : n.backendNodeId;
+        if (!targetBackendId) {
+          return { failClosed: true, extraBoxIds: [], cdpNodeCount };
+        }
+        extraBoxIds.push(targetBackendId);
+      }
+    }
+
+    if (extraBoxIds.length > maxCandidates) {
+      return { failClosed: true, extraBoxIds: [], cdpNodeCount };
+    }
+
+    if (Array.isArray(n.shadowRoots)) {
+      for (const sr of n.shadowRoots) {
+        if (sr?.shadowRootType !== 'closed') {
+          stack.push({
+            node: sr,
+            inChildFrame: item.inChildFrame,
+            outerIframeBackendId: item.outerIframeBackendId,
+          });
+        }
+      }
+    }
+    if (n.contentDocument) {
+      stack.push({
+        node: n.contentDocument,
+        inChildFrame: true,
+        outerIframeBackendId: item.outerIframeBackendId || n.backendNodeId || null,
+      });
+    }
+    if (Array.isArray(n.children)) {
+      for (let i = n.children.length - 1; i >= 0; i -= 1) {
+        stack.push({
+          node: n.children[i],
+          inChildFrame: item.inChildFrame,
+          outerIframeBackendId: item.outerIframeBackendId,
+        });
+      }
+    }
+  }
+
+  return { failClosed: false, extraBoxIds, cdpNodeCount };
+}
+
 // ── 受管浏览器实例类（封装 CDP 会话、全 Target 拦截、截图与 1A 评论内存控制器）──
 
-class ManagedBrowserInstance {
+export class ManagedBrowserInstance {
   constructor({
     profileId,
     kernelKind,
@@ -1473,7 +1593,7 @@ class ManagedBrowserInstance {
           const frameTree = await this.sendCdp('Page.getFrameTree', {}, sessionId, 3000).catch(() => null);
           if (frameTree?.frame?.id) sess.mainFrameId = frameTree.frame.id;
         }
-        if (type === 'page' || type === 'iframe' || type === 'worker' || type === 'service_worker') {
+        if (type === 'page' || type === 'iframe' || type === 'worker' || type === 'service_worker' || type === 'shared_worker') {
           await this.sendCdp('Fetch.enable', { patterns: FETCH_PATTERNS }, sessionId, 4000).catch(() => {});
         }
       } finally {
@@ -1557,6 +1677,7 @@ class ManagedBrowserInstance {
       const sid = params.sessionId;
       const sess = this.sessions.get(sid);
       this.sessions.delete(sid);
+      this.closedShadowEvents.delete(sid);
       if (sess?.type === 'page' && this.tabs.get(sess.targetId)?.sessionId === sid) {
         this._handleTabDestroyed(sess.targetId);
       }
@@ -1659,6 +1780,21 @@ class ManagedBrowserInstance {
   }
 
   _handleTabDestroyed(tabId) {
+    const lockEntry = this.lockedTabs.get(tabId);
+    if (lockEntry && !lockEntry.detaching) {
+      this.lockedTabs.delete(tabId);
+      if (lockEntry.browserContextId && this.lockedContexts.get(lockEntry.browserContextId) === lockEntry) {
+        this.lockedContexts.delete(lockEntry.browserContextId);
+      }
+      if (lockEntry.localSessionId) {
+        void destroyLocalFilePreviewSession(lockEntry.localSessionId).catch(() => {});
+      }
+      if (lockEntry.browserContextId && !this.closed) {
+        void this.sendCdp('Target.disposeBrowserContext', {
+          browserContextId: lockEntry.browserContextId,
+        }, null, 3000).catch(() => {});
+      }
+    }
     this.tabs.delete(tabId);
     this.invalidateScreenshotCache(tabId);
     this.annotationsByTab.delete(tabId);
@@ -2276,12 +2412,25 @@ class ManagedBrowserInstance {
     if (direction === 'back' && targetIdx === 0 && tab.placeholderEntryId !== undefined && tab.placeholderEntryId !== null && entry?.id === tab.placeholderEntryId) {
       return { ok: true, tabId: tab.tabId, navigated: false, reason: 'no-history' };
     }
-    const check = await checkTargetUrl(entry.url || 'about:blank', {
-      appPort: appServerPort,
-      extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
-    });
-    if (!check.ok) {
-      throw new ManagedBrowserError(check.status, check.code, check.error);
+    const entryUrl = entry.url || 'about:blank';
+    const currentLock = this.lockedTabs.get(tab.tabId) || null;
+    let allowedInLock = false;
+    if (currentLock && entryUrl !== 'about:blank') {
+      try {
+        const parsed = new URL(entryUrl);
+        allowedInLock = parsed.protocol === 'http:' && parsed.origin === currentLock.allowedOrigin;
+      } catch {
+        allowedInLock = false;
+      }
+    }
+    if (!allowedInLock) {
+      const check = await checkTargetUrl(entryUrl, {
+        appPort: appServerPort,
+        extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
+      });
+      if (!check.ok) {
+        throw new ManagedBrowserError(check.status, check.code, check.error);
+      }
     }
     this.invalidateScreenshotCache(tab.tabId);
     await this.sendCdp('Page.navigateToHistoryEntry', { entryId: entry.id }, tab.sessionId, NAVIGATE_TIMEOUT_MS);
@@ -3594,104 +3743,47 @@ class ManagedBrowserInstance {
       const layoutRects = Array.isArray(scanned.layoutRects) ? [...scanned.layoutRects] : [];
       let totalCandCount = Number(scanned.candCount) || 0;
 
-      // 阶段 2：有界 CDP DOM.getDocument({ depth: -1, pierce: true }) 兜底（捕获闭合 Shadow 宿主与绕过 JS 的隐藏/跨源节点）
-      if (scanned.totalNodes <= CAPTURE_BASE_MAX_DOM_NODES && leftMs() > 150) {
-        const docRes = await this.sendCdp('DOM.getDocument', {
-          depth: -1,
-          pierce: true,
-        }, tab.sessionId, Math.max(100, Math.min(leftMs(), 900)));
+      // 阶段 2：强制有界 CDP DOM.getDocument({ depth: -1, pierce: true }) 兜底（硬性 Fail-Closed，抗 JS 原型篡改并覆盖子帧闭合 Shadow/跨源/高敏控件）
+      if (scanned.totalNodes > CAPTURE_BASE_MAX_DOM_NODES || leftMs() <= 150) {
+        return failClosed();
+      }
+      const docRes = await this.sendCdp('DOM.getDocument', {
+        depth: -1,
+        pierce: true,
+      }, tab.sessionId, Math.max(100, Math.min(leftMs(), 900)));
 
-        if (leftMs() <= 0) return failClosed();
+      if (!docRes?.root || leftMs() <= 0) return failClosed();
 
-        const extraBoxIds = [];
-        const SENS_KW_RE = /(?:password|passwd|pwd|secret|token|apikey|api_key|api-key|otp|cvv|cvc|pin|auth|credential|cookie|session|密码|口令|验证码|密钥|令牌)/i;
-        const SENS_AC_RE = /(?:current-password|new-password|one-time-code|cc-[a-z-]+)/i;
-        let cdpNodeCount = 0;
+      const cdpScan = collectCdpFallbackSensitiveBoxIds(docRes.root, {
+        maxNodes: CAPTURE_BASE_MAX_DOM_NODES,
+        maxCandidates: CAPTURE_BASE_MAX_SENSITIVE_CANDIDATES,
+      });
+      if (cdpScan.failClosed) return failClosed();
+      const extraBoxIds = cdpScan.extraBoxIds;
 
-        const attrMapOf = (node) => {
-          const out = Object.create(null);
-          const arr = Array.isArray(node?.attributes) ? node.attributes : [];
-          for (let i = 0; i + 1 < arr.length; i += 2) {
-            out[String(arr[i]).toLowerCase()] = String(arr[i + 1]);
-          }
-          return out;
-        };
+      if (Math.max(totalCandCount, extraBoxIds.length) > CAPTURE_BASE_MAX_SENSITIVE_CANDIDATES) {
+        return failClosed();
+      }
 
-        const stack = docRes?.root ? [{ node: docRes.root, inChildFrame: false }] : [];
-        while (stack.length > 0) {
-          const item = stack.pop();
-          const n = item?.node;
-          if (!n) continue;
-          cdpNodeCount += 1;
-          if (cdpNodeCount > CAPTURE_BASE_MAX_DOM_NODES) {
-            return failClosed();
-          }
-
-          if (n.nodeType === 1) {
-            const lname = String(n.localName || n.nodeName || '').toLowerCase();
-            const hasClosedShadow = Array.isArray(n.shadowRoots)
-              && n.shadowRoots.some((sr) => sr?.shadowRootType === 'closed');
-            if (hasClosedShadow && n.backendNodeId && !item.inChildFrame) {
-              extraBoxIds.push(n.backendNodeId);
-            } else if (lname === 'iframe' && !n.contentDocument && n.backendNodeId && !item.inChildFrame) {
-              extraBoxIds.push(n.backendNodeId);
-            } else if (!item.inChildFrame && (lname === 'input' || lname === 'textarea' || lname === 'select')) {
-              const attrs = attrMapOf(n);
-              const isSens = lname === 'select'
-                || (lname === 'input' && (attrs.type === 'password' || attrs.type === 'hidden'))
-                || (attrs.autocomplete && SENS_AC_RE.test(attrs.autocomplete))
-                || SENS_KW_RE.test([attrs.id, attrs.name, attrs['aria-label'], attrs.placeholder, attrs['data-testid']].filter(Boolean).join(' '));
-              if (isSens && n.backendNodeId) {
-                extraBoxIds.push(n.backendNodeId);
-              }
-            }
-          }
-
-          if (extraBoxIds.length > CAPTURE_BASE_MAX_SENSITIVE_CANDIDATES) {
-            return failClosed();
-          }
-
-          if (Array.isArray(n.shadowRoots)) {
-            for (const sr of n.shadowRoots) {
-              if (sr?.shadowRootType !== 'closed') {
-                stack.push({ node: sr, inChildFrame: item.inChildFrame });
-              }
-            }
-          }
-          if (n.contentDocument) {
-            stack.push({ node: n.contentDocument, inChildFrame: true });
-          }
-          if (Array.isArray(n.children)) {
-            for (let i = n.children.length - 1; i >= 0; i -= 1) {
-              stack.push({ node: n.children[i], inChildFrame: item.inChildFrame });
-            }
-          }
-        }
-
-        if (Math.max(totalCandCount, extraBoxIds.length) > CAPTURE_BASE_MAX_SENSITIVE_CANDIDATES) {
-          return failClosed();
-        }
-
-        // 仅对主帧闭合 Shadow 宿主、跨源 iframe 等候选分批并发拉取 DOM.getBoxModel（与 getBoundingClientRect 同属 layout-viewport 坐标）
-        const uniqBoxIds = [...new Set(extraBoxIds)];
-        const BATCH_SIZE = 16;
-        for (let i = 0; i < uniqBoxIds.length; i += BATCH_SIZE) {
-          if (leftMs() <= 80) return failClosed();
-          const batch = uniqBoxIds.slice(i, i + BATCH_SIZE);
-          const timeoutMs = Math.max(50, Math.min(leftMs(), 300));
-          const models = await Promise.all(
-            batch.map((bid) => this.sendCdp('DOM.getBoxModel', { backendNodeId: bid }, tab.sessionId, timeoutMs).catch(() => null)),
-          );
-          for (const bm of models) {
-            const q = bm?.model?.border || bm?.model?.content;
-            if (Array.isArray(q) && q.length >= 8) {
-              const minX = Math.min(q[0], q[2], q[4], q[6]);
-              const maxX = Math.max(q[0], q[2], q[4], q[6]);
-              const minY = Math.min(q[1], q[3], q[5], q[7]);
-              const maxY = Math.max(q[1], q[3], q[5], q[7]);
-              if (maxX > minX && maxY > minY) {
-                layoutRects.push({ left: minX, top: minY, width: maxX - minX, height: maxY - minY });
-              }
+      // 对主帧闭合 Shadow 宿主、跨源 iframe 及子帧敏感兜底对应的外层 iframe 分批并发拉取 DOM.getBoxModel（与 getBoundingClientRect 同属 layout-viewport 坐标）
+      const uniqBoxIds = [...new Set(extraBoxIds)];
+      const BATCH_SIZE = 16;
+      for (let i = 0; i < uniqBoxIds.length; i += BATCH_SIZE) {
+        if (leftMs() <= 80) return failClosed();
+        const batch = uniqBoxIds.slice(i, i + BATCH_SIZE);
+        const timeoutMs = Math.max(50, Math.min(leftMs(), 300));
+        const models = await Promise.all(
+          batch.map((bid) => this.sendCdp('DOM.getBoxModel', { backendNodeId: bid }, tab.sessionId, timeoutMs).catch(() => null)),
+        );
+        for (const bm of models) {
+          const q = bm?.model?.border || bm?.model?.content;
+          if (Array.isArray(q) && q.length >= 8) {
+            const minX = Math.min(q[0], q[2], q[4], q[6]);
+            const maxX = Math.max(q[0], q[2], q[4], q[6]);
+            const minY = Math.min(q[1], q[3], q[5], q[7]);
+            const maxY = Math.max(q[1], q[3], q[5], q[7]);
+            if (maxX > minX && maxY > minY) {
+              layoutRects.push({ left: minX, top: minY, width: maxX - minX, height: maxY - minY });
             }
           }
         }

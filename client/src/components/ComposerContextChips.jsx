@@ -92,11 +92,15 @@ export function ComposerContextChips({ permKey }) {
     return () => window.removeEventListener('pointerdown', onPointerDown, true);
   }, [activeChip]);
 
-  // 5 级单层 Esc 第 3 级：浮层打开态按非组字 Esc 仅关芯片浮层，绝不穿透退出画布工具或关面板
+  // 5 级单层 Esc 第 3 级：浮层打开态按非组字 Esc 仅关芯片浮层，绝不穿透退出画布工具或关面板；
+  // 若更高优先级（第 1/2 级）画布就地批注气泡或 T 文字输入框可见，主动避让由画布层先消费
   useEffect(() => {
     if (!activeChip) return undefined;
     const onEsc = (e) => {
       if (e.key !== 'Escape' || isImeKeydown(e)) return;
+      if (document.querySelector('[data-testid="visual-anno-bubble"], [data-testid="visual-anno-text-input"]')) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation?.();
