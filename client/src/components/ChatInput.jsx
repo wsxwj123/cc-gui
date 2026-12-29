@@ -14,6 +14,7 @@ import { TodoPanel } from './TodoPanel.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { GoalBar } from './GoalBar.jsx';
 import { SessionMonitorDrawer } from './SessionMonitorDrawer.jsx';
+import { buildArchivedSessionIdSet, countActiveSideBranchesForFamily } from '../utils/sessionMonitorState.js';
 import { ImageLightbox } from './ImageLightbox.jsx';
 import { AnchoredPopover, ModelSelector } from './SessionSelectors.jsx';
 import { isAutoContinueItem, isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
@@ -365,15 +366,13 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   });
   const sessionSideBranchCount = useStore((s) => {
     if (!sessionId) return 0;
-    const low = String(sessionId).toLowerCase();
-    const map = s.sideBranchesById;
-    if (!map) return 0;
-    const familyParent = map[low]?.parentSessionId || low;
-    let count = 0;
-    for (const b of Object.values(map)) {
-      if (b && b.parentSessionId === familyParent) count += 1;
-    }
-    return count;
+    const archivedIds = buildArchivedSessionIdSet({
+      sessions: s.sessions,
+      sessionsByProject: s.sessionsByProject,
+      paneSessions: s.paneSessions,
+      selectedSession: s.selectedSession,
+    });
+    return countActiveSideBranchesForFamily(s.sideBranchesById, sessionId, archivedIds);
   });
   const prevPermCountRef = useRef(pendingPermCount);
   useEffect(() => {

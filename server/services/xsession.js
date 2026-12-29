@@ -17,7 +17,7 @@ import { registerSessionRuntimeHooks, deliverRunEvent, getActiveChatProcesses, p
 import { findSessionFile, isSessionIdShape } from './session-reader.js';
 import { XS_LIMITS, XS_STATUSES, XsStorageError, clearXsInbox, isOpenStatus, listXsMessages, mutateXsInbox, readXsBody } from './xsession-store.js';
 import { XS_PROFILE_MODES, XS_PROFILE_REPLAY_KEYS, dropXsProfile, mutateXsProfiles, readXsProfiles } from './xsession-store.js';
-import { chainForNewTurn, decideRoute, providerFingerprint } from './xsession-policy.js';
+import { chainForNewTurn, decideRoute, permissionClass, providerFingerprint } from './xsession-policy.js';
 import { createAutoBudget, createXsScheduler } from './xsession-scheduler.js';
 import { assignShortIds, resolveTarget, selectXsSessions } from './xsession-resolve.js';
 import { buildXsEnvelope, neutralizeXsBody, normalizeXsSourceName } from './xsession-envelope.js';
@@ -1290,10 +1290,13 @@ export async function sendSideBranchReport({
   const chainId = rec?.chain?.chainId ?? randomUUID();
   const hop = (rec?.chain?.hop ?? 0) + 1;
 
-  // 闸 5：零工具支线强降 guarded（'plan'），否则取实时权威档位回落支线记录档位
-  const senderMode = branch.noTools === true
+  // 闸 5：零工具支线强降 guarded（'plan'），否则取实时权威档位回落支线记录档位；若支线上限已收紧为 guarded，同步钳制防沿用旧 permissive 档
+  let senderMode = branch.noTools === true
     ? 'plan'
     : (getAuthoritativeSessionMode(fromSid) ?? branch.parentPermissionMode ?? 'default');
+  if (branch.maxPermissionClass === 'guarded' && permissionClass(senderMode) === 'permissive') {
+    senderMode = 'default';
+  }
 
   const prefs = readXsPrefsSync();
   const profiles = await readProfilesQuietly();

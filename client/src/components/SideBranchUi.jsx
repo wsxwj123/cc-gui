@@ -2,10 +2,12 @@
 // 独立于 App.jsx 的 SessionItem 区域，保持侧栏行静态守卫整洁且所有图标统一经 Icon.jsx。
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  BellOff, Bot, Check, Columns2, Copy, CornerLeftUp, GitBranch,
-  Loader2, MoreVertical, Pencil, Sparkles, Wrench, X,
+  ArchiveBoxDown, ArchiveRestore, BellOff, Bot, Check, Columns2, Copy, CornerLeftUp, GitBranch,
+  Loader2, MoreVertical, Pencil, Pin, Settings, Sparkles, Trash2, Wrench, X,
 } from './Icon.jsx';
+import { AnchoredPopover } from './SessionSelectors.jsx';
 import { useStore } from '../stores/sessionStore.js';
+import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { useXsEnabled } from '../utils/xsession.js';
 import { resolveSessionTitle } from '../utils/sessionTitle.js';
@@ -15,8 +17,12 @@ function SideBranchRowItem({
   branchSession,
   isSelected,
   running,
+  pinned = false,
   onSelect,
   onOpenSplit,
+  onTogglePin = null,
+  onArchive = null,
+  onDelete = null,
 }) {
   const sid = branchSession.sessionId;
   const customTitle = useStore((s) => s.customTitles[sid]);
@@ -27,8 +33,12 @@ function SideBranchRowItem({
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
+  const [updatingNotify, setUpdatingNotify] = useState(false);
   const renameSettledRef = useRef(false);
+  const menuBtnRef = useRef(null);
+  const rowRef = useRef(null);
 
+  const isArchived = !!branchSession.archived;
   const title = resolveSessionTitle(branchSession, customTitle, autoTitle) || `支线 ${String(sid || '').slice(0, 8)}`;
 
   const startRename = (e) => {
@@ -48,6 +58,33 @@ function SideBranchRowItem({
     if (renameSettledRef.current) return;
     renameSettledRef.current = true;
     setRenaming(false);
+  };
+  const handleToggleNotify = async (e) => {
+    e?.stopPropagation();
+    setMenuOpen(false);
+    if (updatingNotify || !sid) return;
+    setUpdatingNotify(true);
+    try {
+      const nextVal = !branchMeta?.notifyParent;
+      const res = await useStore.getState().updateSideBranchPrefs(sid, { notifyParent: nextVal });
+      if (!res?.ok) {
+        useStore.getState().showSideBranchNotice({ tone: 'error', text: res?.error || '切换自动通知失败' });
+      } else if (res.warning) {
+        useStore.getState().showSideBranchNotice({ tone: 'warn', text: res.warning });
+      }
+    } finally {
+      setUpdatingNotify(false);
+    }
+  };
+  const handleDeleteBranch = async (e) => {
+    e?.stopPropagation();
+    setMenuOpen(false);
+    const ok = await confirmDialog('删除该支线会话的本地历史记录？操作不可恢复。', {
+      danger: true,
+      confirmText: '删除',
+      detail: '仅删除该支线会话，不会影响所属主会话或其他支线。',
+    });
+    if (ok) onDelete?.(branchSession);
   };
 
   if (renaming) {
@@ -80,6 +117,7 @@ function SideBranchRowItem({
 
   return (
     <div
+      ref={rowRef}
       data-testid="sidebar-side-branch-row"
       role="button"
       tabIndex={0}
@@ -101,15 +139,21 @@ function SideBranchRowItem({
       <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${running ? 'bg-accent animate-pulse' : 'bg-emerald-500/70'}`} />
       <GitBranch size={10} className="text-accent/80 shrink-0" />
       <span className="truncate font-body flex-1 min-w-0" title={title}>{title}</span>
+      {pinned && <Pin size={9} className="text-accent fill-accent shrink-0" />}
       {branchMeta?.noTools && (
         <span className="shrink-0 px-1 rounded bg-canvas-deep/60 text-ink-faint text-[0.625rem] font-body">
           零工具
         </span>
       )}
       <div
+        onPointerDown={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
         onDoubleClick={(e) => e.stopPropagation()}
-        className="flex items-center gap-0.5 shrink-0 opacity-100 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/sb:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/sb:opacity-100 transition-opacity"
+        className={`flex items-center gap-0.5 shrink-0 transition-opacity ${
+          menuOpen
+            ? 'opacity-100'
+            : 'opacity-100 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/sb:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/sb:opacity-100'
+        }`}
       >
         <button
           type="button"
@@ -124,30 +168,80 @@ function SideBranchRowItem({
         <div className="relative">
           <button
             type="button"
+            ref={menuBtnRef}
             data-testid="session-actions-btn"
+            aria-expanded={menuOpen}
             onClick={(e) => { e.stopPropagation(); setMenuOpen((v) => !v); }}
             title="支线操作"
             aria-label="支线操作"
-            className="w-5 h-5 rounded inline-flex items-center justify-center text-ink-faint hover:text-ink hover:bg-canvas-deep/60 transition-colors"
+            className={`w-5 h-5 rounded inline-flex items-center justify-center text-ink-faint hover:text-ink hover:bg-canvas-deep/60 transition-colors ${menuOpen ? 'bg-canvas-deep/60 text-ink' : ''}`}
           >
             <MoreVertical size={11} />
           </button>
-          {menuOpen && (
-            <div
-              data-testid="session-actions-menu"
-              className="absolute right-0 top-full mt-1 z-50 w-32 rounded-md border border-canvas-deep bg-canvas shadow-popover py-1"
+          <AnchoredPopover
+            anchorRef={menuBtnRef}
+            open={menuOpen}
+            onRequestClose={() => setMenuOpen(false)}
+            drop="down"
+            align="right"
+            gap={4}
+            clampSelector=".sidebar-flank"
+            topAlignRef={rowRef}
+            className="w-44 py-1"
+            data-testid="session-actions-menu"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="session-actions-pin"
+              onClick={(e) => { e.stopPropagation(); setMenuOpen(false); onTogglePin?.(branchSession); }}
+              className="w-full px-2.5 py-1.5 text-left text-[0.75rem] font-body text-ink-soft hover:bg-canvas-warm flex items-center gap-2 transition-colors"
             >
-              <button
-                type="button"
-                data-testid="session-actions-rename"
-                onClick={startRename}
-                className="w-full px-2.5 py-1 text-left text-[0.75rem] font-body text-ink-soft hover:bg-canvas-warm flex items-center gap-1.5"
-              >
-                <Pencil size={11} className="text-ink-faint" />
-                <span>重命名</span>
-              </button>
-            </div>
-          )}
+              <Pin size={11} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />
+              <span>{pinned ? '取消置顶' : '置顶到列表最前'}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="session-actions-rename"
+              onClick={startRename}
+              className="w-full px-2.5 py-1.5 text-left text-[0.75rem] font-body text-ink-soft hover:bg-canvas-warm flex items-center gap-2 transition-colors"
+            >
+              <Pencil size={11} className="text-ink-faint" />
+              <span>重命名</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="session-actions-notify-parent"
+              disabled={updatingNotify}
+              onClick={handleToggleNotify}
+              className="w-full px-2.5 py-1.5 text-left text-[0.75rem] font-body text-ink-soft hover:bg-canvas-warm disabled:opacity-45 flex items-center gap-2 transition-colors"
+            >
+              {branchMeta?.notifyParent ? <Check size={11} className="text-accent" /> : <BellOff size={11} className="text-ink-faint" />}
+              <span>{branchMeta?.notifyParent ? '关闭完成后通知主会话' : '开启完成后通知主会话'}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="session-actions-archive"
+              onClick={(e) => { e.stopPropagation(); setMenuOpen(false); onArchive?.(branchSession); }}
+              className="w-full px-2.5 py-1.5 text-left text-[0.75rem] font-body text-ink-soft hover:bg-canvas-warm flex items-center gap-2 transition-colors"
+            >
+              {isArchived ? <ArchiveRestore size={11} className="text-accent" /> : <ArchiveBoxDown size={11} className="text-ink-faint" />}
+              <span>{isArchived ? '取消归档' : '收纳到归档页'}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="session-actions-delete"
+              onClick={handleDeleteBranch}
+              className="w-full px-2.5 py-1.5 text-left text-[0.75rem] font-body text-error hover:bg-error-subtle/60 border-t border-canvas-deep/40 mt-1 pt-1.5 flex items-center gap-2 transition-colors"
+            >
+              <Trash2 size={11} />
+              <span>删除支线</span>
+            </button>
+          </AnchoredPopover>
         </div>
       </div>
     </div>
@@ -165,9 +259,13 @@ export function SideBranchExpandedChildren({
   childSideBranches = [],
   subagents = [],
   focusSessionId = null,
+  pinnedSessSet = null,
   onSelectSession,
   onOpenBranchSplit,
   onOpenSubagentSplit,
+  onTogglePin = null,
+  onArchive = null,
+  onDelete = null,
 }) {
   const runningSessionIds = useStore((s) => s.runningSessionIds);
   const hasBranches = Array.isArray(childSideBranches) && childSideBranches.length > 0;
@@ -188,8 +286,12 @@ export function SideBranchExpandedChildren({
               branchSession={sb}
               isSelected={!!sb.sessionId && focusSessionId === sb.sessionId}
               running={runningSessionIds instanceof Set && runningSessionIds.has(sb.sessionId)}
+              pinned={pinnedSessSet instanceof Set && pinnedSessSet.has(sb.sessionId)}
               onSelect={onSelectSession}
               onOpenSplit={onOpenBranchSplit}
+              onTogglePin={onTogglePin}
+              onArchive={onArchive}
+              onDelete={onDelete}
             />
           ))}
         </div>
@@ -312,14 +414,25 @@ export function SideBranchControlBar({
   const [updatingNotify, setUpdatingNotify] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
   const [localWarning, setLocalWarning] = useState('');
+  const summarizeAbortRef = useRef(null);
+  const userCancelledRef = useRef(false);
 
   useEffect(() => {
     setLocalWarning('');
+    userCancelledRef.current = false;
+    summarizeAbortRef.current?.abort();
+    summarizeAbortRef.current = null;
+    setSummarizing(false);
+    return () => {
+      summarizeAbortRef.current?.abort();
+      summarizeAbortRef.current = null;
+    };
   }, [branch?.sessionId]);
 
   if (!branch?.sessionId) return null;
 
   const statusText = formatNotifyStatusText(branch, xsEnabled, localWarning);
+  const showOpenXsSettings = Boolean(branch.notifyParent && !xsEnabled);
 
   const toggleTools = async () => {
     if (updatingTools) return;
@@ -350,36 +463,48 @@ export function SideBranchControlBar({
     }
   };
 
+  const handleCancelSummarize = () => {
+    userCancelledRef.current = true;
+    summarizeAbortRef.current?.abort();
+  };
+
   const handleSummarizeToParent = async () => {
     if (summarizing) return;
     setSummarizing(true);
     const st = useStore.getState();
+    const ctrl = new AbortController();
+    userCancelledRef.current = false;
+    summarizeAbortRef.current = ctrl;
+    const fallbackCopyText = String(lastAssistantText || '').trim() || '（当前支线暂无末条回复可复制）';
     try {
       // B21 前置真实核验所属主会话是否已归档或已被删（避免发无意义摘要模型请求）
+      // 注意：verifyParentTargetBeforeBringBack 检测到父会话已删时会立即 applySideBranchDelta 卸载本控制条，
+      // 卸载会触发 ctrl.abort()，故此处仅按 userCancelledRef 判定主动取消，确保仍能弹出删除与复制兜底提示。
       const check = await st.verifyParentTargetBeforeBringBack(branch);
+      if (userCancelledRef.current) return;
       if (!check.ok) {
-        const fallbackCopy = String(lastAssistantText || '').trim();
         if (check.reason === 'archived') {
           st.showSideBranchNotice({
             tone: 'warn',
             text: '所属主会话已归档，暂不可用，无法直接带回主输入框。可复制到剪贴板保存。',
-            copyText: fallbackCopy || '（当前支线暂无末条回复可复制）',
+            copyText: fallbackCopyText,
           });
         } else if (check.reason === 'deleted') {
           st.showSideBranchNotice({
             tone: 'warn',
             text: '所属主会话已删除或不存在，当前支线已自动解绑。可复制到剪贴板保存。',
-            copyText: fallbackCopy || '（当前支线暂无末条回复可复制）',
+            copyText: fallbackCopyText,
           });
         } else {
           st.showSideBranchNotice({
             tone: 'error',
             text: '核验所属主会话状态失败，请稍后重试',
-            copyText: fallbackCopy || null,
+            copyText: String(lastAssistantText || '').trim() || null,
           });
         }
         return;
       }
+      if (ctrl.signal.aborted) return;
 
       const payload = { projectHash: branch.projectHash };
       if (typeof model === 'string' && model.trim()) payload.model = model.trim();
@@ -387,6 +512,7 @@ export function SideBranchControlBar({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: ctrl.signal,
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
@@ -419,11 +545,20 @@ export function SideBranchControlBar({
             text: '当前摘要请求繁忙，请稍后重试或直接引用末条回复。',
             actions: fallbackActions,
           });
-        } else if (res.status === 409 && data?.code === 'PARENT_ARCHIVED') {
+        } else if (res.status === 404 && data?.code === 'SIDE_BRANCH_NOT_FOUND') {
+          st.applySideBranchDelta({ op: 'remove', sessionId: branch.sessionId });
+          void st.hydrateSideBranches();
           st.showSideBranchNotice({
             tone: 'warn',
-            text: '所属主会话已归档，不可用。',
-            copyText: String(lastAssistantText || '').trim() || null,
+            text: data?.error || '所属主会话已不存在，当前支线已自动解绑。可复制到剪贴板保存。',
+            copyText: fallbackCopyText,
+          });
+        } else if (res.status === 409 && data?.code === 'PARENT_ARCHIVED') {
+          void st.hydrateSideBranches();
+          st.showSideBranchNotice({
+            tone: 'warn',
+            text: '所属主会话已归档，不可用。可复制到剪贴板保存。',
+            copyText: fallbackCopyText,
           });
         } else {
           st.showSideBranchNotice({
@@ -444,12 +579,16 @@ export function SideBranchControlBar({
         focusSession: true,
         fallbackSession: check.parent || null,
       });
-    } catch {
+    } catch (err) {
+      if (err?.name === 'AbortError' || ctrl.signal.aborted) {
+        return;
+      }
       st.showSideBranchNotice({
         tone: 'error',
         text: '支线摘要请求异常，请重试或直接引用末条回复。',
       });
     } finally {
+      if (summarizeAbortRef.current === ctrl) summarizeAbortRef.current = null;
       setSummarizing(false);
     }
   };
@@ -507,7 +646,32 @@ export function SideBranchControlBar({
         </span>
       )}
 
+      {showOpenXsSettings && (
+        <button
+          type="button"
+          data-testid="side-branch-open-xs-settings"
+          onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-settings', { detail: { section: 'set-xsession', tab: 'session' } }))}
+          className="h-5 px-1.5 rounded border border-accent/35 bg-accent/10 text-accent hover:bg-accent/15 text-[0.6875rem] inline-flex items-center gap-1 shrink-0 transition-colors"
+          title="打开设置中的「跨会话消息」总开关"
+        >
+          <Settings size={10} />
+          <span>前往设置</span>
+        </button>
+      )}
+
       <div className="ml-auto flex items-center gap-1.5 shrink-0">
+        {summarizing && (
+          <button
+            type="button"
+            data-testid="side-branch-summarize-cancel"
+            onClick={handleCancelSummarize}
+            title="取消当前摘要生成并终止后台摘要进程"
+            className="h-6 px-2 rounded-md border border-canvas-deep bg-canvas text-ink-muted hover:text-ink hover:bg-canvas-warm text-[0.75rem] inline-flex items-center gap-1 transition-colors"
+          >
+            <X size={11} />
+            <span>取消</span>
+          </button>
+        )}
         <button
           type="button"
           data-testid="side-branch-summarize-to-parent"

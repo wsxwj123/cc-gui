@@ -816,6 +816,8 @@ export function AgentMonitorPanel() {
   const runningSessionIds = useStore((s) => s.runningSessionIds);
   const backgroundSessions = useStore((s) => s.backgroundSessions);
 
+  const [stoppingBranchSid, setStoppingBranchSid] = useState(null);
+
   const sideBranchList = useMemo(() => {
     const arr = Object.values(sideBranchesById || {}).filter((b) => b && b.sessionId);
     arr.sort((a, b) => (Date.parse(b.updatedAt || b.createdAt || '') || 0) - (Date.parse(a.updatedAt || a.createdAt || '') || 0));
@@ -847,6 +849,30 @@ export function AgentMonitorPanel() {
       if (v && k.toLowerCase() === low) return true;
     }
     return false;
+  };
+
+  const stopSideBranchFromMonitor = async (branch) => {
+    const sid = branch?.sessionId;
+    if (!sid || stoppingBranchSid) return;
+    setStoppingBranchSid(sid);
+    try {
+      const low = sid.toLowerCase();
+      let pids = (remote?.agents || [])
+        .filter((a) => a && typeof a.sessionId === 'string' && a.sessionId.toLowerCase() === low && a.pid)
+        .map((a) => a.pid);
+      if (pids.length === 0) {
+        const fresh = await fetchAgentsActiveFresh().catch(() => null);
+        pids = (fresh?.agents || [])
+          .filter((a) => a && typeof a.sessionId === 'string' && a.sessionId.toLowerCase() === low && a.pid)
+          .map((a) => a.pid);
+      }
+      const uniquePids = [...new Set(pids)];
+      for (const pid of uniquePids) {
+        await stop(pid, sid);
+      }
+    } finally {
+      if (mountedRef.current) setStoppingBranchSid(null);
+    }
   };
 
   const openSideBranchFromMonitor = (branch, { split = false } = {}) => {
@@ -1384,6 +1410,19 @@ export function AgentMonitorPanel() {
                       >
                         {title}
                       </button>
+                      {running && (
+                        <button
+                          type="button"
+                          data-testid="agent-monitor-side-branch-stop"
+                          disabled={stoppingBranchSid === branch.sessionId}
+                          onClick={() => void stopSideBranchFromMonitor(branch)}
+                          className="shrink-0 h-5 px-1.5 rounded border border-red-300/70 bg-red-500/10 hover:bg-red-500/20 disabled:opacity-45 text-[0.6875rem] text-red-600 inline-flex items-center gap-0.5 transition-colors"
+                          title="停止运行中的支线会话"
+                        >
+                          <Square size={9} />
+                          <span>{stoppingBranchSid === branch.sessionId ? '停止中…' : '停止'}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => openSideBranchFromMonitor(branch, { split: true })}

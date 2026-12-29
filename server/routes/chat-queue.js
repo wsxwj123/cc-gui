@@ -180,7 +180,10 @@ export function createQueueHandlers(deps) {
       if (!request) return res.status(400).json(invalidBody('排队请求参数无效'));
       if (beforePushSlot) {
         const preSlot = findBusySlotInProcs(request.sessionId);
-        if (preSlot && beforePushSlot(req, res, preSlot) === false) return;
+        if (preSlot) {
+          const check = beforePushSlot(req, res, preSlot);
+          if ((isThenable(check) ? await check : check) === false) return;
+        }
       }
       const ready = contentOf(request, req.body);
       const { pushContent, imageAttachFields } = prepared(isThenable(ready) ? await ready : ready);
@@ -190,7 +193,10 @@ export function createQueueHandlers(deps) {
       }
       if (beforePushSlot) {
         const finalSlot = findBusySlotInProcs(request.sessionId);
-        if (finalSlot && beforePushSlot(req, res, finalSlot) === false) return;
+        if (finalSlot) {
+          const check = beforePushSlot(req, res, finalSlot);
+          if ((isThenable(check) ? await check : check) === false) return;
+        }
       }
       const result = pushToBusySlot(procs, { ...request, pushContent: pushContent ?? request.content }, { priority: 'later' });
       res.status(result.status).json(result.status === 200 ? { ...result.body, ...imageAttachFields } : result.body);
@@ -220,7 +226,10 @@ export function createQueueHandlers(deps) {
       if (!request) return res.status(400).json(invalidBody('并入请求参数无效'));
       if (beforePushSlot) {
         const preSlot = findBusySlotInProcs(request.sessionId);
-        if (preSlot && beforePushSlot(req, res, preSlot) === false) return;
+        if (preSlot) {
+          const check = beforePushSlot(req, res, preSlot);
+          if ((isThenable(check) ? await check : check) === false) return;
+        }
       }
       const ready = contentOf(request, req.body);
       const { pushContent, imageAttachFields } = prepared(isThenable(ready) ? await ready : ready);
@@ -240,7 +249,10 @@ export function createQueueHandlers(deps) {
       }
       if (beforePushSlot) {
         const finalSlot = findBusySlotInProcs(request.sessionId);
-        if (finalSlot && beforePushSlot(req, res, finalSlot) === false) return;
+        if (finalSlot) {
+          const check = beforePushSlot(req, res, finalSlot);
+          if ((isThenable(check) ? await check : check) === false) return;
+        }
       }
       const result = pushToBusySlot(procs, {
         sessionId: request.sessionId, uuid: request.newUuid, content: request.content, pushContent: pushContent ?? request.content,

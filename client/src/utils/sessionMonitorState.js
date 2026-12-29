@@ -41,3 +41,93 @@ export function reconcileSessionMonitorState(prev, subagentCount, bgTaskCount, s
   if (nextSub === prev.subagents && nextBg === prev.bgtasks && nextSb === prev.sideBranches) return prev;
   return { subagents: nextSub, bgtasks: nextBg, sideBranches: nextSb };
 }
+
+/** 汇总所有已知会话元数据中已归档（archived === true）的 sessionId 小写集合。 */
+export function buildArchivedSessionIdSet({
+  sessions = null,
+  sessionsByProject = null,
+  paneSessions = null,
+  selectedSession = null,
+} = {}) {
+  const archived = new Set();
+  const collect = (s) => {
+    if (s && s.archived === true && typeof s.sessionId === 'string' && s.sessionId) {
+      archived.add(s.sessionId.toLowerCase());
+    }
+  };
+  collect(selectedSession);
+  if (Array.isArray(paneSessions)) {
+    for (const s of paneSessions) collect(s);
+  }
+  if (Array.isArray(sessions)) {
+    for (const s of sessions) collect(s);
+  }
+  if (sessionsByProject && typeof sessionsByProject === 'object') {
+    for (const list of Object.values(sessionsByProject)) {
+      if (!Array.isArray(list)) continue;
+      for (const s of list) collect(s);
+    }
+  }
+  return archived;
+}
+
+/** 过滤当前会话同族未归档支线列表（按 updatedAt / createdAt 降序）。 */
+export function filterActiveSideBranchesForFamily(sideBranchesById, sessionId, archivedIds = null) {
+  if (!sessionId || !sideBranchesById || typeof sideBranchesById !== 'object') return [];
+  const low = String(sessionId).toLowerCase();
+  const selfBranch = sideBranchesById[low] || null;
+  const familyParent = String(selfBranch?.parentSessionId || low).toLowerCase();
+  if (!familyParent) return [];
+  const out = [];
+  for (const b of Object.values(sideBranchesById)) {
+    if (!b || !b.sessionId) continue;
+    const bSidLow = String(b.sessionId).toLowerCase();
+    if (String(b.parentSessionId || '').toLowerCase() !== familyParent) continue;
+    if (archivedIds && archivedIds.has(bSidLow)) continue;
+    out.push(b);
+  }
+  out.sort((a, b) => {
+    const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+    const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+    return tb - ta;
+  });
+  return out;
+}
+
+/** 统计当前会话同族未归档支线数量（供输入框监控胶囊纯数字 selector 使用）。 */
+export function countActiveSideBranchesForFamily(sideBranchesById, sessionId, archivedIds = null) {
+  if (!sessionId || !sideBranchesById || typeof sideBranchesById !== 'object') return 0;
+  const low = String(sessionId).toLowerCase();
+  const selfBranch = sideBranchesById[low] || null;
+  const familyParent = String(selfBranch?.parentSessionId || low).toLowerCase();
+  if (!familyParent) return 0;
+  let count = 0;
+  for (const b of Object.values(sideBranchesById)) {
+    if (!b || !b.sessionId) continue;
+    const bSidLow = String(b.sessionId).toLowerCase();
+    if (String(b.parentSessionId || '').toLowerCase() !== familyParent) continue;
+    if (archivedIds && archivedIds.has(bSidLow)) continue;
+    count += 1;
+  }
+  return count;
+}
+
+/** 支线四态元数据（优先级：待授权 > 运行中 > 未读 > 已完成）。 */
+export function getSideBranchStatusMeta({ sessionId, running = false, pendingPermissions = null, isUnread = false } = {}) {
+  const low = typeof sessionId === 'string' ? sessionId.toLowerCase() : '';
+  const hasPending = Boolean(
+    low
+    && Array.isArray(pendingPermissions)
+    && pendingPermissions.some((p) => typeof p?.sessionId === 'string' && p.sessionId.toLowerCase() === low),
+  );
+  if (hasPending) {
+    return { key: 'pending', dot: 'bg-amber-500', text: '待授权', tone: 'text-amber-700' };
+  }
+  if (running) {
+    return { key: 'running', dot: 'bg-accent animate-pulse', text: '运行中', tone: 'text-accent' };
+  }
+  if (isUnread) {
+    return { key: 'unread', dot: 'bg-sky-500', text: '未读', tone: 'text-sky-700' };
+  }
+  return { key: 'done', dot: 'bg-emerald-500', text: '已完成', tone: 'text-emerald-700' };
+}

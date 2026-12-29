@@ -91,6 +91,8 @@ import {
   checkBranchPermissionCeiling,
   ensureEmptyMcpConfigFile,
   getSideBranchAsync,
+  getSideBranchSync,
+  isSideBranchesLoadedSync,
 } from '../services/side-branches.js';
 import { permissionClass } from '../services/xsession-policy.js';
 
@@ -4113,9 +4115,16 @@ async function handleChatPostInner(req, res, contCtx) {
   const permissionMode = autoGate.mode;
   let downgradeFields = autoGate.downgraded ? { permissionModeDowngraded: autoGate.downgraded } : {};
 
-  // r345: 支线会话服务端权威查询：锁定 noTools 并执行权限上限「只收紧、不放宽」硬门禁。
-  const sideBranch = sessionId ? await getSideBranchAsync(sessionId).catch(() => null) : null;
-  const effectiveNoTools = Boolean(sideBranch?.noTools === true || req.body?.noTools === true);
+  // r345: 支线会话服务端权威查询：遇存储不可读立即 Fail-Closed 500，绝不放行绕过 noTools 与权限上限。
+  let sideBranch = null;
+  if (sessionId) {
+    try {
+      sideBranch = await getSideBranchAsync(sessionId);
+    } catch {
+      return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '支线元数据读取失败' });
+    }
+  }
+  let effectiveNoTools = Boolean(sideBranch?.noTools === true || req.body?.noTools === true);
   if (sideBranch) {
     const initialMode = (permissionMode && VALID_PERMISSION_MODES.has(permissionMode)) ? permissionMode : 'default';
     const permCeiling = checkBranchPermissionCeiling(sideBranch, initialMode);
@@ -4596,14 +4605,43 @@ async function handleChatPostInner(req, res, contCtx) {
           // r151g 项2:锁内、热切之前比对切档代数 —— 排队 / 换模型期间完成的那次切档在这里生效
           // (用它的确认档位重算两层档位,并跳过本条请求的 auto 降级)。
           applyModeGeneration();
-          // r345: 最终生效权限档位再次执行支线权限上限校验。
-          if (sideBranch) {
-            const ceilAfterGen = checkBranchPermissionCeiling(sideBranch, chosenMode);
+          // r345: 锁内重读最新支线内存记录，消除排队等锁期间父会话刚触发收紧联动或 PATCH noTools 的 TOCTOU 窗口。
+          let latestBranchInLock = null;
+          if (sessionId) {
+            try {
+              latestBranchInLock = getSideBranchSync(sessionId);
+            } catch {
+              s.closing = true;
+              try { s.input.close(); } catch {}
+              dropTurnRecord(turnRecord);
+              res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '支线元数据读取失败' });
+              return 'handled';
+            }
+          }
+          if (latestBranchInLock) {
+            const ceilAfterGen = checkBranchPermissionCeiling(latestBranchInLock, chosenMode);
             if (!ceilAfterGen.ok) {
+              s.closing = true;
+              try { s.input.close(); } catch {}
               dropTurnRecord(turnRecord);
               res.status(ceilAfterGen.status).json({ ok: false, code: ceilAfterGen.code, error: ceilAfterGen.error });
               return 'handled';
             }
+            if (latestBranchInLock.noTools === true) {
+              effectiveNoTools = true;
+              if (s.noTools !== true) {
+                s.replacingForRebuild = true;
+                s.closing = true;
+                try { s.input.close(); } catch {}
+                return 'stale';
+              }
+            }
+          }
+          if (s.retireAfterTurn === true) {
+            s.replacingForRebuild = true;
+            s.closing = true;
+            try { s.input.close(); } catch {}
+            return 'stale';
           }
           // 排队期间被切档请求中止 / 置关闭中:不复用(下面冷启前会等它退出)。原先这条判据只在要
           // 热切时看;现在整段都在锁内,档位已经一致时也必须看 —— 否则会复用刚被切档超时中止的进程。
@@ -4641,6 +4679,10 @@ async function handleChatPostInner(req, res, contCtx) {
                 chosenMode = receipt.mode;
                 sdkPermMode = receipt.mode;
                 reuseModeMismatch = { requested: requestedForMismatch, effective: chosenMode };
+                if (latestBranchInLock && !checkBranchPermissionCeiling(latestBranchInLock, chosenMode).ok) {
+                  abortUnswitchedSlot(s);
+                  return 'stale';
+                }
               }
               s.sdkMode = sdkPermMode;
             } catch (e) {
@@ -4986,14 +5028,26 @@ async function handleChatPostInner(req, res, contCtx) {
   // activeProcesses.set 之间没有 await)。代数变了且拿到确认档位 → 用"那次切档之后界面所示的档位"起
   // 回合(并跳过本条请求的 auto 降级);拿不到确认档位就保持请求档位,不覆盖。
   applyModeGeneration();
-  // r345: 冷启最终生效档位再次校验支线权限上限。
-  if (sideBranch) {
-    const ceilCold = checkBranchPermissionCeiling(sideBranch, chosenMode);
-    if (!ceilCold.ok) {
+  // r345: 冷启提交点重读最新支线内存记录，锁定最新 noTools 与最终生效权限档位上限（不可读 Fail-Closed 500）。
+  if (sessionId) {
+    let latestBranchCold = null;
+    try {
+      latestBranchCold = getSideBranchSync(sessionId);
+    } catch {
       abortPreparedSession();
       releaseInternalColdStart(req);
       dropTurnRecord(turnRecord);
-      return res.status(ceilCold.status).json({ ok: false, code: ceilCold.code, error: ceilCold.error });
+      return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '支线元数据读取失败' });
+    }
+    if (latestBranchCold) {
+      if (latestBranchCold.noTools === true) effectiveNoTools = true;
+      const ceilCold = checkBranchPermissionCeiling(latestBranchCold, chosenMode);
+      if (!ceilCold.ok) {
+        abortPreparedSession();
+        releaseInternalColdStart(req);
+        dropTurnRecord(turnRecord);
+        return res.status(ceilCold.status).json({ ok: false, code: ceilCold.code, error: ceilCold.error });
+      }
     }
   }
   // r316: 冷启提交点核销续跑票据并强锁定 chosenMode === 'auto'（此前所有 409 busy 均不会焚票）。
@@ -6771,6 +6825,60 @@ export function retireRunningPermissiveSlots(sessionId) {
   }
 }
 
+/** r345: PATCH { noTools: true } 时对运行中的非零工具槽标记 retireAfterTurn，阻止续用/队列/并入绕过。 */
+export function retireRunningToolSlots(sessionId) {
+  if (!sessionId) return;
+  const target = String(sessionId).toLowerCase();
+  for (const s of activeProcesses.values()) {
+    if (!s || String(s.sessionId || '').toLowerCase() !== target) continue;
+    if (s.closing || s.pumpEnded || s.exitCode !== null || s.idle) continue;
+    if (s.noTools !== true) {
+      s.retireAfterTurn = true;
+    }
+  }
+}
+
+/**
+ * r345: 活跃槽支线兼容性校验（用于 /api/chat/steer 与 /api/chat/queue / promote）。
+ * 拦截已打标 retireAfterTurn、与最新 noTools 或 maxPermissionClass 不兼容的活跃槽；存储不可读时 Fail-Closed 500。
+ */
+export async function checkActiveSlotSideBranchCompat(_req, res, slot) {
+  if (!slot || !slot.sessionId) return true;
+  if (slot.retireAfterTurn === true) {
+    res.status(409).json({
+      ok: false,
+      code: 'SIDE_BRANCH_SLOT_RETIRED',
+      error: '支线工具或权限设置已收紧，当前回合结束后将重建进程，请稍后重试',
+    });
+    return false;
+  }
+  let branch = null;
+  try {
+    branch = isSideBranchesLoadedSync()
+      ? getSideBranchSync(slot.sessionId)
+      : await getSideBranchAsync(slot.sessionId);
+  } catch {
+    res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '支线元数据读取失败' });
+    return false;
+  }
+  if (!branch) return true;
+  if (branch.noTools === true && slot.noTools !== true) {
+    res.status(409).json({
+      ok: false,
+      code: 'SIDE_BRANCH_SLOT_RETIRED',
+      error: '支线已切换为仅对话（零工具），请等待当前回合结束后重试',
+    });
+    return false;
+  }
+  const slotMode = slot.guiMode || slot.permissionMode || 'default';
+  const ceil = checkBranchPermissionCeiling(branch, slotMode);
+  if (!ceil.ok) {
+    res.status(ceil.status).json({ ok: false, code: ceil.code, error: ceil.error });
+    return false;
+  }
+  return true;
+}
+
 // r217(接口 3.3 / 3.0.6):发送前判这个会话的回退点是否有效(文件级 + 记录级);找不到会话文件或判定出错按无效。
 // 会话记录按回退点里记的 projectHash 定位(rewindPointSessionFile):同一编号在多个项目目录各有一份时,不按 readdir 的第一份判。
 async function liveRewindPointForSend(sessionId) {
@@ -7096,8 +7204,13 @@ router.post('/chat/permission-mode', async (req, res) => {
   if (!sessionId || !mode || !VALID_PERMISSION_MODES.has(mode)) {
     return res.status(400).json({ error: 'sessionId 与合法 mode 必填' });
   }
-  // r345: 支线会话权限上限硬门禁：非放任档支线禁止切至放任档。
-  const sideBranch = await getSideBranchAsync(sessionId).catch(() => null);
+  // r345: 支线会话权限上限硬门禁：存储不可读立即 Fail-Closed 500；非放任档支线禁止切至放任档。
+  let sideBranch = null;
+  try {
+    sideBranch = await getSideBranchAsync(sessionId);
+  } catch {
+    return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '支线元数据读取失败' });
+  }
   if (sideBranch) {
     const permCeiling = checkBranchPermissionCeiling(sideBranch, mode);
     if (!permCeiling.ok) {
@@ -7385,6 +7498,7 @@ export async function handleSteerPost(req, res, procs = activeProcesses) {
     }
     const preHit = findBusySlot(procs, request.sessionId);
     if (preHit && !checkActiveSlotStandardScope(req, res, preHit.slot)) return;
+    if (preHit && !(await checkActiveSlotSideBranchCompat(req, res, preHit.slot))) return;
     const plan = planTurnContent(request.content, () => steerModelFor(req.body, request.sessionId, procs));
     const { content, imageAttachFields } = plan.read ? await readTurnImages(plan.text) : plan;
     if (request.effort && canPrecheckEffortForSteer(procs, request)) {
@@ -7393,6 +7507,7 @@ export async function handleSteerPost(req, res, procs = activeProcesses) {
     }
     const finalHit = findBusySlot(procs, request.sessionId);
     if (finalHit && !checkActiveSlotStandardScope(req, res, finalHit.slot)) return;
+    if (finalHit && !(await checkActiveSlotSideBranchCompat(req, res, finalHit.slot))) return;
     const result = acceptSteer(procs, { ...request, pushContent: content });
     res.status(result.status).json(result.status === 200 ? { ...result.body, ...imageAttachFields } : result.body);
   } catch {
@@ -7445,8 +7560,11 @@ const queueHandlers = createQueueHandlers({
   },
   // r237-2:排队交付与并入推入前热切思考强度(与 /api/chat/steer 同口径)。
   applyEffort: (sessionId, effort) => applyEffortForBusySlot(activeProcesses, sessionId, effort),
-  // r335:公网 standard 档禁止向高权限活跃会话注入排队/并入消息。
-  beforePushSlot: (req, res, slot) => checkActiveSlotStandardScope(req, res, slot),
+  // r335 & r345:公网 standard 档与支线收紧槽位禁止向不兼容活跃槽注入排队/并入消息。
+  beforePushSlot: (req, res, slot) => {
+    if (!checkActiveSlotStandardScope(req, res, slot)) return false;
+    return checkActiveSlotSideBranchCompat(req, res, slot);
+  },
 });
 router.post('/chat/queue', (req, res) => {
   if (!checkChatScopeBody(req, res)) return;

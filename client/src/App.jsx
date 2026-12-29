@@ -2757,7 +2757,7 @@ export const SessionItem = React.memo(function SessionItem({
   session, isSelected, onSelect, onFork, onArchive, onDelete, onToggleUnread, onOpenSplit,
   forking, running, pinned, onTogglePin, selMode = false, checked = false, onToggleSelect = null, projectLabel = '',
   childSideBranches = EMPTY_ARRAY, archivedParentBranch = false, forceExpandSideBranches = false,
-  focusSessionId = null, creatingBranch = false, onCreateSideBranch = null, onOpenBranchSplit = null, onOpenSubagentSplit = null,
+  focusSessionId = null, pinnedSessSet = null, creatingBranch = false, onCreateSideBranch = null, onOpenBranchSplit = null, onOpenSubagentSplit = null,
 }) {
   const [expanded, setExpanded] = useState(false);
   const customTitle = useStore((s) => s.customTitles[session.sessionId]);
@@ -3083,9 +3083,13 @@ export const SessionItem = React.memo(function SessionItem({
           childSideBranches={childSideBranches}
           subagents={session.subagents || EMPTY_ARRAY}
           focusSessionId={focusSessionId}
+          pinnedSessSet={pinnedSessSet}
           onSelectSession={onSelect}
           onOpenBranchSplit={onOpenBranchSplit}
           onOpenSubagentSplit={onOpenSubagentSplit}
+          onTogglePin={onTogglePin}
+          onArchive={onArchive}
+          onDelete={onDelete}
         />
       )}
     </div>

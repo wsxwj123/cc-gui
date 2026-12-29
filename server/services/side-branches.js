@@ -215,9 +215,24 @@ export function resolveRootParent(sourceSid, branchesMap) {
   return { rootId: cur, hops, cycle: false, chain };
 }
 
-const SUMMARY_END_TAG_RE = /([<＜﹤‹\u2329\u27e8\u3008\u2039\ufe64])(\s*[\/／∕⁄]\s*[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]*支[\s\u200B-\u200F\u2060\uFEFF]*线[\s\u200B-\u200F\u2060\uFEFF]*对[\s\u200B-\u200F\u2060\uFEFF]*话\s*[>＞﹥›\u232a\u27e9\u3009\u203a\ufe65])/giu;
+const SUMMARY_INVISIBLE = '\\u00ad\\u034f\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890\\u0891\\u08e2\\u115f\\u1160\\u17b4\\u17b5'
+  + '\\u180b-\\u180f\\u200b-\\u200f\\u202a-\\u202e\\u2060-\\u206f\\u3164\\ufe00-\\ufe0f\\ufeff\\uffa0\\ufff0-\\ufffb'
+  + '\\u{110bd}\\u{110cd}\\u{13430}-\\u{1343f}\\u{1bca0}-\\u{1bca3}\\u{1d173}-\\u{1d17a}\\u{16fe4}\\u{e0000}-\\u{e0fff}'
+  + '\\u0300-\\u0344\\u0346-\\u036f\\u0483-\\u0489\\u0591-\\u05bd\\u05bf\\u05c1\\u05c2\\u05c4\\u05c5\\u05c7\\u0610-\\u061a'
+  + '\\u064b-\\u065f\\u0670\\u06d6-\\u06dc\\u06df-\\u06e4\\u06e7\\u06e8\\u06ea-\\u06ed\\u1ab0-\\u1aff\\u1dc0-\\u1dff\\u20d0-\\u20ff'
+  + '\\u3099\\u309a\\ufe20-\\ufe2f\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f-\\x9f\\u2028\\u2029';
+const SUMMARY_FILL = `[\\s${SUMMARY_INVISIBLE}\\p{Cf}\\p{M}]*`;
+const SUMMARY_LT_CLASS = '[\\u003c\\uff1c\\ufe64\\u2329\\u27e8\\u3008\\u2039\\u02c2\\u1438\\u276c\\u276e\\u2770\\u29fc\\u226e\\u227a\\u22d6]';
+const SUMMARY_GT_CLASS = '[\\u003e\\uff1e\\ufe65\\u232a\\u27e9\\u3009\\u203a\\u02c3\\u1433\\u276d\\u276f\\u2771\\u29fd\\u226f\\u227b\\u22d7]';
+const SUMMARY_SLASH_CLASS = '[\\u002f\\uff0f\\u2215\\u2044]';
+const SUMMARY_END_TAG_RE = new RegExp(
+  `(${SUMMARY_LT_CLASS})(${SUMMARY_FILL}${SUMMARY_SLASH_CLASS}${SUMMARY_FILL}支${SUMMARY_FILL}线${SUMMARY_FILL}对${SUMMARY_FILL}话${SUMMARY_FILL}${SUMMARY_GT_CLASS})`,
+  'giu',
+);
 
-/** 中和支线转写中的 `</支线对话>` 及其空白/全角/零宽变体（幂等）。 */
+const safeErrorCode = (e) => String(e?.cause?.code || e?.code || e?.name || 'ERR');
+
+/** 中和支线转写中的 `</支线对话>` 及其空白/全角/同形/零宽/格式字符变体（严格幂等）。 */
 export function neutralizeSummaryTranscript(text) {
   const src = String(text ?? '');
   return src.replace(SUMMARY_END_TAG_RE, (_m, lt, rest) => `${lt}\\${rest}`);
@@ -521,7 +536,10 @@ async function loadUnlocked(homeKey) {
       entry.loaded = true;
       return entry;
     } catch {
-      await quarantineCorruptFile(filePath, secondText);
+      const quarantined = await quarantineCorruptFile(filePath, secondText);
+      if (!quarantined) {
+        throw new SideBranchStorageError('损坏的支线元数据隔离失败，已中止重建以保护现场');
+      }
       const empty = Object.create(null);
       await persistBranchesUnlocked(empty, homeKey);
       entry.branches = empty;
@@ -539,7 +557,7 @@ export async function loadSideBranches({ swallowReadError = false } = {}) {
     return await withSideBranchesQueue(() => loadUnlocked(homeKey), homeKey);
   } catch (err) {
     if (swallowReadError) {
-      console.warn(`[side-branches] 启动预热读取失败（将在请求时重试，绝不覆写原文件）: ${err?.cause?.code || err?.code || err?.message}`);
+      console.warn(`[side-branches] 启动预热读取失败（将在请求时重试，绝不覆写原文件）: ${safeErrorCode(err)}`);
       return null;
     }
     throw err;
@@ -552,6 +570,23 @@ export async function ensureSideBranchesLoaded() {
   const entry = getCacheEntry(homeKey);
   if (entry.loaded) return entry;
   return withSideBranchesQueue(() => loadUnlocked(homeKey), homeKey);
+}
+
+/** 当前 HOME 支线缓存是否已加载完成。 */
+export function isSideBranchesLoadedSync() {
+  const entry = cacheByHome.get(currentHomeKey());
+  return Boolean(entry && entry.loaded);
+}
+
+/** 同步读取当前 HOME 内存缓存的单条支线快照（未加载时抛 SideBranchStorageError 保证 Fail-Closed）。 */
+export function getSideBranchSync(sessionId) {
+  if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return null;
+  const entry = cacheByHome.get(currentHomeKey());
+  if (!entry || !entry.loaded) {
+    throw new SideBranchStorageError('支线元数据尚未就绪');
+  }
+  const rec = entry.branches[sessionId.toLowerCase()];
+  return rec ? { ...rec, lastNotifyStatus: rec.lastNotifyStatus ? { ...rec.lastNotifyStatus } : null } : null;
 }
 
 /** 同步热路径判定（供 session-reader listSessions 零 I/O 豁免 < 3 行过滤）。 */
@@ -746,7 +781,11 @@ export async function sweepMissingSideBranches({ force = false } = {}) {
       const item = snapshot[cursor++];
       const file = path.join(projectsDir, item.projectHash, `${item.sessionId}.jsonl`);
       try {
-        await stat(file);
+        const st = await lstat(file);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          // 软链或非常规文件绝不标记删除，也不清除既有缺失标记
+          continue;
+        }
         if (item.missingSince !== null) results.push({ sid: item.sessionId, op: 'clear' });
       } catch (e) {
         if (e?.code === 'ENOENT') {
@@ -756,6 +795,7 @@ export async function sweepMissingSideBranches({ force = false } = {}) {
             results.push({ sid: item.sessionId, op: 'delete' });
           }
         }
+        // EACCES / EBUSY 等非 ENOENT I/O 错误一律跳过，绝不标记缺失或删除映射
       }
     }
   };
@@ -824,7 +864,7 @@ async function resolveSessionDisplayTitle(sessionId, projectHash) {
 
 // ── M3 运行时钩子：父会话收紧联动 + 回合完成跨会话自动汇报（9 重安全铁闸） ─────────
 
-async function onSideBranchModeChange({ sessionId, mode } = {}) {
+export async function onSideBranchModeChange({ sessionId, mode } = {}) {
   if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) return;
   const newClass = permissionClass(mode);
   if (newClass !== 'guarded') return;
@@ -859,7 +899,7 @@ async function onSideBranchModeChange({ sessionId, mode } = {}) {
       return changed;
     }, homeKey);
   } catch (e) {
-    console.warn(`[side-branches] 父会话收紧联动更新支线失败: ${e?.code || e?.message || e}`);
+    console.warn(`[side-branches] 父会话收紧联动更新支线失败: ${safeErrorCode(e)}`);
     return;
   }
 
@@ -869,6 +909,14 @@ async function onSideBranchModeChange({ sessionId, mode } = {}) {
     try { retireRunningPermissiveSlots(child.sessionId); } catch {}
     broadcast({ type: 'side-branches:delta', op: 'upsert', branch: publicBranchMeta(child) });
   }
+}
+
+export function onSideBranchTurnStart(info) {
+  const mode = info?.params?.guiMode;
+  if (typeof info?.sessionId === 'string' && typeof mode === 'string' && permissionClass(mode) === 'guarded') {
+    return onSideBranchModeChange({ sessionId: info.sessionId, mode });
+  }
+  return undefined;
 }
 
 async function onSideBranchTurnEnd(info) {
@@ -1005,7 +1053,7 @@ async function onSideBranchTurnEnd(info) {
       deliveredSuccess,
     });
   } catch (e) {
-    console.warn(`[side-branches] 自动汇报处理异常 sid=${String(info?.sessionId || '').slice(0, 12)}: ${e?.code || e?.message || e}`);
+    console.warn(`[side-branches] 自动汇报处理异常 sid=${String(info?.sessionId || '').slice(0, 12)}: ${safeErrorCode(e)}`);
   } finally {
     inFlightNotifyTurnKeys.delete(dedupKey);
   }
@@ -1014,10 +1062,11 @@ async function onSideBranchTurnEnd(info) {
 let unhookRuntime = null;
 let sweepTimer = null;
 
-/** 启动时挂载支线运行时钩子（turnEnd + modeChange）与低频惰性巡检。 */
+/** 启动时挂载支线运行时钩子（turnStart + turnEnd + modeChange）与低频惰性巡检。 */
 export function installSideBranchRuntime() {
   if (!unhookRuntime) {
     unhookRuntime = registerSessionRuntimeHooks({
+      turnStart: (info) => { void onSideBranchTurnStart(info); },
       turnEnd: (info) => { void onSideBranchTurnEnd(info); },
       modeChange: (payload) => onSideBranchModeChange(payload),
     });

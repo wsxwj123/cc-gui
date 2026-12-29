@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
+  SideBranchStorageError,
   findSafeBranchAnchor,
   resolveRootParent,
   checkBranchPermissionCeiling,
@@ -18,13 +19,31 @@ import {
   extractLastTurnAssistantTextFromRecords,
   publicBranchMeta,
   loadSideBranches,
+  getSideBranchAsync,
+  getSideBranchSync,
   registerSideBranch,
   updateSideBranch,
   detachChildrenOf,
+  sweepMissingSideBranches,
+  onSideBranchTurnStart,
   _resetSideBranchesCacheForTest,
 } from '../../server/services/side-branches.js';
 import {
+  checkCreateRateLimit,
+  resolveCreateRateBucket,
+  probeSessionFileStrict,
+  _getCreateRateBucketCountForTest,
+  _resetCreateRateLimitForTest,
+} from '../../server/routes/side-branches.js';
+import { checkActiveSlotSideBranchCompat } from '../../server/routes/chat.js';
+import { sendSideBranchReport } from '../../server/services/xsession.js';
+import { listXsMessages } from '../../server/services/xsession-store.js';
+import {
+  buildArchivedSessionIdSet,
+  countActiveSideBranchesForFamily,
   createSessionMonitorState,
+  filterActiveSideBranchesForFamily,
+  getSideBranchStatusMeta,
   reconcileSessionMonitorState,
   toggleGroupState,
 } from '../../client/src/utils/sessionMonitorState.js';
@@ -320,4 +339,321 @@ test('nestSideBranches O(N) 单层嵌套、父归档活跃露出、搜索自动�
   });
   assert.deepEqual(archived.topSessions, [pArch]);
   assert.deepEqual(archived.childrenByParent.get('p-arch'), [b3]);
+});
+
+test('R1回归：摘要闭合标签中和覆盖零宽/全角/同形字符且严格幂等', () => {
+  const variants = [
+    '</支线对话>',
+    '<\u200B/支线对话>',
+    '</支线对话\u200B>',
+    '<\u2060 ／ 支\u0301线\uFEFF对\u200D话 \u200B>',
+    '＜／支线对话＞',
+    '⟨/支线对话⟩',
+    '˂\u200B∕支线对话˃',
+    '≮⁄支线对话≯',
+  ];
+  for (const v of variants) {
+    const once = neutralizeSummaryTranscript(v);
+    assert.notEqual(once, v, `变体须被中和: ${JSON.stringify(v)}`);
+    assert.equal(once.includes('\\'), true, `中和结果须插入反斜杠: ${JSON.stringify(v)}`);
+    assert.equal(neutralizeSummaryTranscript(once), once, `中和须严格幂等: ${JSON.stringify(v)}`);
+  }
+});
+
+test('R1回归：Fail-Closed 存储不可读抛错不吞错、lstat 区分 ENOENT/EACCES/symlink、巡检不误删', async () => {
+  const prevHome = process.env.HOME;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r1-io-'));
+  process.env.HOME = tmpHome;
+  _resetSideBranchesCacheForTest();
+
+  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+  const projectHash = 'proj-r1';
+  const projectsDir = path.join(tmpHome, '.claude', 'projects');
+  const projDir = path.join(projectsDir, projectHash);
+  const guiDir = path.join(tmpHome, '.claude-gui');
+  fs.mkdirSync(projDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(guiDir, { recursive: true, mode: 0o700 });
+
+  try {
+    // 1) 未加载态同步读取 Fail-Closed
+    assert.throws(() => getSideBranchSync(randomUUID()), SideBranchStorageError);
+
+    // 2) probeSessionFileStrict 严格区分 exists / enoent / symlink / io-error
+    const sidOk = randomUUID();
+    const sidMiss = randomUUID();
+    const sidSym = randomUUID();
+    const okFile = path.join(projDir, `${sidOk}.jsonl`);
+    fs.writeFileSync(okFile, '{"type":"user"}\n');
+    assert.equal((await probeSessionFileStrict(sidOk, projectHash)).status, 'exists');
+    assert.equal((await probeSessionFileStrict(sidMiss, projectHash)).status, 'enoent');
+
+    if (process.platform !== 'win32') {
+      const symFile = path.join(projDir, `${sidSym}.jsonl`);
+      fs.symlinkSync(okFile, symFile);
+      assert.equal((await probeSessionFileStrict(sidSym, projectHash)).status, 'symlink');
+    }
+
+    // 3) EACCES 下 probeSessionFileStrict 返回 io-error，且 sweepMissingSideBranches 绝不标记 missingSince 或删除
+    const parentId = randomUUID();
+    await registerSideBranch({
+      sessionId: sidOk,
+      parentSessionId: parentId,
+      forkedFromSessionId: parentId,
+      projectHash,
+      parentPermissionMode: 'default',
+      maxPermissionClass: 'guarded',
+      notifyParent: false,
+      noTools: false,
+    });
+
+    if (process.platform !== 'win32' && !isRoot) {
+      fs.chmodSync(projDir, 0o000);
+      try {
+        const probeDenied = await probeSessionFileStrict(sidOk, projectHash);
+        assert.equal(probeDenied.status, 'io-error');
+        await sweepMissingSideBranches({ force: true });
+        const stillThere = await getSideBranchAsync(sidOk);
+        assert.ok(stillThere, 'EACCES 时巡检绝不得删除支线映射');
+        assert.equal(stillThere.missingSince, null, 'EACCES 时巡检绝不得标记 missingSince');
+      } finally {
+        fs.chmodSync(projDir, 0o700);
+      }
+
+      // 4) side-branches.json 不可读（0000）时 getSideBranchAsync 抛 SideBranchStorageError（Fail-Closed）且绝不覆写
+      const storeFile = path.join(guiDir, 'side-branches.json');
+      const beforeRaw = fs.readFileSync(storeFile, 'utf8');
+      _resetSideBranchesCacheForTest();
+      fs.chmodSync(storeFile, 0o000);
+      try {
+        await assert.rejects(() => getSideBranchAsync(sidOk), SideBranchStorageError);
+      } finally {
+        fs.chmodSync(storeFile, 0o600);
+      }
+      assert.equal(fs.readFileSync(storeFile, 'utf8'), beforeRaw, '不可读时绝不覆写原存储文件');
+    }
+  } finally {
+    process.env.HOME = prevHome;
+    _resetSideBranchesCacheForTest();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('R1回归：checkActiveSlotSideBranchCompat 拦截 retireAfterTurn、noTools 切换、权限越界与存储读错', async () => {
+  const prevHome = process.env.HOME;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r1-compat-'));
+  process.env.HOME = tmpHome;
+  _resetSideBranchesCacheForTest();
+
+  const makeMockRes = () => {
+    const out = { statusCode: 200, body: null };
+    return {
+      out,
+      status(code) { out.statusCode = code; return this; },
+      json(payload) { out.body = payload; return this; },
+    };
+  };
+
+  try {
+    const parentId = randomUUID();
+    const branchId = randomUUID();
+    await registerSideBranch({
+      sessionId: branchId,
+      parentSessionId: parentId,
+      forkedFromSessionId: parentId,
+      projectHash: 'p-compat',
+      parentPermissionMode: 'default',
+      maxPermissionClass: 'guarded',
+      notifyParent: false,
+      noTools: true,
+    });
+
+    // 1) retireAfterTurn === true -> 409
+    {
+      const res = makeMockRes();
+      const ok = await checkActiveSlotSideBranchCompat({}, res, {
+        sessionId: branchId,
+        retireAfterTurn: true,
+        noTools: true,
+        guiMode: 'default',
+      });
+      assert.equal(ok, false);
+      assert.equal(res.out.statusCode, 409);
+      assert.equal(res.out.body?.code, 'SIDE_BRANCH_SLOT_RETIRED');
+    }
+
+    // 2) 支线已切 noTools: true 但活跃槽为非零工具槽 -> 409
+    {
+      const res = makeMockRes();
+      const ok = await checkActiveSlotSideBranchCompat({}, res, {
+        sessionId: branchId,
+        retireAfterTurn: false,
+        noTools: false,
+        guiMode: 'default',
+      });
+      assert.equal(ok, false);
+      assert.equal(res.out.statusCode, 409);
+      assert.equal(res.out.body?.code, 'SIDE_BRANCH_SLOT_RETIRED');
+    }
+
+    // 3) 支线已收紧 guarded 但活跃槽仍在放任档 -> 403
+    {
+      const res = makeMockRes();
+      const ok = await checkActiveSlotSideBranchCompat({}, res, {
+        sessionId: branchId,
+        retireAfterTurn: false,
+        noTools: true,
+        guiMode: 'bypassPermissions',
+      });
+      assert.equal(ok, false);
+      assert.equal(res.out.statusCode, 403);
+      assert.equal(res.out.body?.code, 'SIDE_BRANCH_PERMISSION_EXCEEDED');
+    }
+
+    // 4) 兼容槽放行
+    {
+      const res = makeMockRes();
+      const ok = await checkActiveSlotSideBranchCompat({}, res, {
+        sessionId: branchId,
+        retireAfterTurn: false,
+        noTools: true,
+        guiMode: 'default',
+      });
+      assert.equal(ok, true);
+    }
+  } finally {
+    process.env.HOME = prevHome;
+    _resetSideBranchesCacheForTest();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('R1回归：checkCreateRateLimit 防伪造 CF-Connecting-IP 绕过与 512 桶 LRU 上限', () => {
+  _resetCreateRateLimitForTest();
+  const baseNow = 1_700_000_000_000;
+
+  // 非回环远端请求伪造不同 cf-connecting-ip 仍归同一 remoteAddress 桶，第 16 次必被限流
+  for (let i = 0; i < 15; i += 1) {
+    const req = {
+      socket: { remoteAddress: '203.0.113.9' },
+      headers: { 'cf-connecting-ip': `198.51.100.${i}`, 'cf-ray': 'fake-ray' },
+    };
+    assert.equal(resolveCreateRateBucket(req).key, 'remote:203.0.113.9');
+    assert.equal(checkCreateRateLimit(req, baseNow + i), true);
+  }
+  const blockedReq = {
+    socket: { remoteAddress: '203.0.113.9' },
+    headers: { 'cf-connecting-ip': '198.51.100.99', 'cf-ray': 'fake-ray' },
+  };
+  assert.equal(checkCreateRateLimit(blockedReq, baseNow + 20), false, '伪造 CF-Connecting-IP 不可绕过 15/min 限流');
+
+  // 灌入 600 个不同远端地址，桶数严格封顶 512
+  _resetCreateRateLimitForTest();
+  for (let i = 0; i < 600; i += 1) {
+    const req = {
+      socket: { remoteAddress: `198.51.${Math.floor(i / 256)}.${i % 256}` },
+      headers: {},
+    };
+    assert.equal(checkCreateRateLimit(req, baseNow + i), true);
+  }
+  assert.ok(_getCreateRateBucketCountForTest() <= 512, `桶数须受 512 硬上限约束，实测 ${_getCreateRateBucketCountForTest()}`);
+  _resetCreateRateLimitForTest();
+});
+
+test('R1回归：父会话经 turnStart 直接降档触发支线收紧联动 + 监控过滤已归档支线与四态优先级', async () => {
+  const prevHome = process.env.HOME;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r1-turnstart-'));
+  process.env.HOME = tmpHome;
+  _resetSideBranchesCacheForTest();
+
+  try {
+    const parentId = randomUUID();
+    const branchId = randomUUID();
+    await registerSideBranch({
+      sessionId: branchId,
+      parentSessionId: parentId,
+      forkedFromSessionId: parentId,
+      projectHash: 'p-ts',
+      parentPermissionMode: 'bypassPermissions',
+      maxPermissionClass: 'permissive',
+      notifyParent: false,
+      noTools: false,
+    });
+    assert.equal((await getSideBranchAsync(branchId)).maxPermissionClass, 'permissive');
+
+    // 父会话经 POST /api/chat 以 default 档启动回合 -> 触发收紧联动
+    await onSideBranchTurnStart({ sessionId: parentId, params: { guiMode: 'default' } });
+    const tightened = await getSideBranchAsync(branchId);
+    assert.equal(tightened.maxPermissionClass, 'guarded');
+    assert.equal(tightened.parentPermissionMode, 'default');
+
+    // sendSideBranchReport：即使遗留 parentPermissionMode='bypassPermissions'，只要 maxPermissionClass==='guarded' 即强制钳制 senderMode='default'
+    const guiDir = path.join(tmpHome, '.claude-gui');
+    fs.mkdirSync(guiDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      path.join(guiDir, 'prefs.json'),
+      JSON.stringify({ xsession: { enabled: true } }),
+      { mode: 0o600 },
+    );
+    const reportRes = await sendSideBranchReport({
+      branch: {
+        ...tightened,
+        parentPermissionMode: 'bypassPermissions',
+        maxPermissionClass: 'guarded',
+        noTools: false,
+      },
+      runId: null,
+      pid: null,
+      turnEpoch: 0,
+      text: '支线完成汇报内容',
+      branchTitle: '测试支线',
+      parentTitle: '测试主会话',
+      parentProjectDir: tmpHome,
+    });
+    assert.ok(reportRes.messageId, `应成功入箱，实测 ${JSON.stringify(reportRes)}`);
+    const inbox = await listXsMessages();
+    const sent = inbox.find((m) => m.id === reportRes.messageId);
+    assert.ok(sent, '入箱记录应存在');
+    assert.equal(sent.from?.mode, 'default', 'maxPermissionClass=guarded 时 senderMode 须被钳制为 default，绝不保持 bypassPermissions');
+  } finally {
+    process.env.HOME = prevHome;
+    _resetSideBranchesCacheForTest();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+
+  // 监控抽屉与胶囊过滤已归档支线 + 四态优先级（待授权 > 运行中 > 未读 > 已完成）
+  const pSid = 'p-mon';
+  const bActive = 'b-active';
+  const bArchived = 'b-archived';
+  const sideBranchesById = {
+    [bActive]: { sessionId: bActive, parentSessionId: pSid, updatedAt: '2026-01-02T00:00:00Z' },
+    [bArchived]: { sessionId: bArchived, parentSessionId: pSid, updatedAt: '2026-01-03T00:00:00Z' },
+  };
+  const archivedSet = buildArchivedSessionIdSet({
+    sessionsByProject: {
+      proj1: [
+        { sessionId: bActive, archived: false },
+        { sessionId: bArchived, archived: true },
+      ],
+    },
+  });
+  const list = filterActiveSideBranchesForFamily(sideBranchesById, pSid, archivedSet);
+  assert.deepEqual(list.map((b) => b.sessionId), [bActive]);
+  assert.equal(countActiveSideBranchesForFamily(sideBranchesById, pSid, archivedSet), 1);
+
+  assert.equal(
+    getSideBranchStatusMeta({ sessionId: bActive, running: true, isUnread: true, pendingPermissions: [{ sessionId: bActive }] }).key,
+    'pending',
+  );
+  assert.equal(
+    getSideBranchStatusMeta({ sessionId: bActive, running: true, isUnread: true, pendingPermissions: [] }).key,
+    'running',
+  );
+  assert.equal(
+    getSideBranchStatusMeta({ sessionId: bActive, running: false, isUnread: true, pendingPermissions: [] }).key,
+    'unread',
+  );
+  assert.equal(
+    getSideBranchStatusMeta({ sessionId: bActive, running: false, isUnread: false, pendingPermissions: [] }).key,
+    'done',
+  );
 });

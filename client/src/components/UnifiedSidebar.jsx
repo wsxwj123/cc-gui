@@ -1521,6 +1521,8 @@ export function UnifiedSidebar() {
   const boundRef = useRef(new Map());
   const branchChildrenCacheRef = useRef(new Map());
   const pinnedBranchChildrenCacheRef = useRef(new Map());
+  const flatBranchChildrenCacheRef = useRef(new Map());
+  const pinnedSingleBranchChildrenCacheRef = useRef(new Map());
   // 项目行元素 ref(按 hash 缓存,身份稳定):⋯ 菜单顶对齐 + r285 定位滚动只绑主工作区行。
   const projRowRefs = useRef(new Map());
   const projectRowRef = useCallback((hash) => {
@@ -1566,19 +1568,90 @@ export function UnifiedSidebar() {
     if (view.groupMode !== 'single' || showAutomationSessions) return 0;
     return flatRawSessions.filter((s) => s.isAutomation === true).length;
   }, [view.groupMode, showAutomationSessions, flatRawSessions]);
-  const flatSessions = useMemo(() => (view.groupMode === 'single'
-    ? filterSessionsByCriteria(flatRawSessions, {
-      filters: sidebarFilters,
-      showAutomationSessions,
-      runningSessionIds,
-      pendingPermissionSessionIds,
-      unreadSessionIds,
-      xsPendingBySession,
-      skipArchivedFilter: true,
-    })
-    : EMPTY_ARRAY), [
-    view.groupMode, flatRawSessions, sidebarFilters, showAutomationSessions,
-    runningSessionIds, pendingPermissionSessionIds, unreadSessionIds, xsPendingBySession,
+  const flatNested = useMemo(() => {
+    if (view.groupMode !== 'single') {
+      return {
+        topSessions: EMPTY_ARRAY,
+        childrenByParent: new Map(),
+        archivedParentBranchIds: new Set(),
+        forceExpandIds: new Set(),
+      };
+    }
+    const combined = [];
+    for (const h of singleCandidateHashes) {
+      const list = sessionsByProject[h];
+      if (!Array.isArray(list)) continue;
+      for (const s of list) {
+        if (!s || pendingIds.has(s.sessionId)) continue;
+        combined.push(s.projectHash ? s : { ...s, projectHash: h });
+      }
+    }
+    combined.sort((a, b) => (Date.parse(b.lastActivity || '') || 0) - (Date.parse(a.lastActivity || '') || 0));
+    const hasCriteriaFilter = !showAutomationSessions
+      || sidebarFilters.runningOnly
+      || sidebarFilters.pendingOnly
+      || sidebarFilters.unreadOnly
+      || sidebarFilters.xsOnly;
+    const itemPredicate = hasCriteriaFilter
+      ? (sess) => filterSessionsByCriteria([sess], {
+        filters: sidebarFilters,
+        showAutomationSessions,
+        runningSessionIds,
+        pendingPermissionSessionIds,
+        unreadSessionIds,
+        xsPendingBySession,
+        skipArchivedFilter: true,
+      }).length > 0
+      : null;
+    return nestSideBranches({
+      allSessions: combined,
+      sideBranchesById,
+      pinned: EMPTY_SET,
+      query: q,
+      titleOf,
+      showArchived: sidebarFilters.archivedOnly,
+      predicate: itemPredicate,
+      prevChildrenCache: flatBranchChildrenCacheRef.current,
+    });
+  }, [
+    view.groupMode, singleCandidateHashes, sessionsByProject, pendingIds, sideBranchesById,
+    q, titleOf, sidebarFilters, showAutomationSessions, runningSessionIds,
+    pendingPermissionSessionIds, unreadSessionIds, xsPendingBySession,
+  ]);
+  const flatSessions = flatNested.topSessions;
+
+  const pinnedSingleBranchMeta = useMemo(() => {
+    const childrenBySid = new Map();
+    const archivedParentBranchIds = new Set();
+    const forceExpandIds = new Set();
+    if (pinnedSectionCollapsed || !Array.isArray(pinnedView.sessions) || pinnedView.sessions.length === 0) {
+      return { childrenBySid, archivedParentBranchIds, forceExpandIds };
+    }
+    const hashes = new Set();
+    for (const s of pinnedView.sessions) {
+      if (s?.projectHash && !s.accessDenied && !pendingIds.has(s.sessionId)) hashes.add(s.projectHash);
+    }
+    for (const hash of hashes) {
+      const raw = sessionsByProject[hash];
+      if (!Array.isArray(raw)) continue;
+      const nonPending = raw.filter((s) => s && !pendingIds.has(s.sessionId));
+      const nested = nestSideBranches({
+        allSessions: nonPending,
+        sideBranchesById,
+        pinned: EMPTY_SET,
+        query: q,
+        titleOf,
+        showArchived: sidebarFilters.archivedOnly,
+        prevChildrenCache: pinnedSingleBranchChildrenCacheRef.current,
+      });
+      for (const [pid, kids] of nested.childrenByParent) childrenBySid.set(pid, kids);
+      for (const bid of nested.archivedParentBranchIds) archivedParentBranchIds.add(bid);
+      for (const fid of nested.forceExpandIds) forceExpandIds.add(fid);
+    }
+    return { childrenBySid, archivedParentBranchIds, forceExpandIds };
+  }, [
+    pinnedSectionCollapsed, pinnedView.sessions, sessionsByProject, pendingIds,
+    sideBranchesById, q, titleOf, sidebarFilters.archivedOnly,
   ]);
 
   const computeGroupSessions = useCallback((projectList, openSet, cacheMap) => {
@@ -2709,6 +2782,7 @@ export function UnifiedSidebar() {
                                 session={session}
                                 isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
                                 focusSessionId={focusSession?.sessionId || null}
+                                pinnedSessSet={pinnedSessSet}
                                 {...bindRow(project)}
                                 forking={forking === session.sessionId}
                                 creatingBranch={Boolean(sidLow && creatingBranchByParent?.[sidLow])}
@@ -2809,6 +2883,10 @@ export function UnifiedSidebar() {
                       </div>
                     );
                   }
+                  const sidLow = session.sessionId?.toLowerCase() || '';
+                  const childBranches = pinnedSingleBranchMeta.childrenBySid.get(sidLow) || EMPTY_ARRAY;
+                  const isArchivedParentBranch = pinnedSingleBranchMeta.archivedParentBranchIds.has(sidLow);
+                  const forceExpand = pinnedSingleBranchMeta.forceExpandIds.has(sidLow);
                   return (
                     <div
                       key={`pin-sess:${session.sessionId}`}
@@ -2819,8 +2897,14 @@ export function UnifiedSidebar() {
                           session={session}
                           projectLabel={projLabel}
                           isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
+                          focusSessionId={focusSession?.sessionId || null}
+                          pinnedSessSet={pinnedSessSet}
                           {...bindRow(proj)}
                           forking={forking === session.sessionId}
+                          creatingBranch={Boolean(sidLow && creatingBranchByParent?.[sidLow])}
+                          childSideBranches={childBranches}
+                          archivedParentBranch={isArchivedParentBranch}
+                          forceExpandSideBranches={forceExpand}
                           running={runningSessionIds.has(session.sessionId)}
                           pinned={pinnedSessSet.has(session.sessionId)}
                           selMode={ms.selMode}
@@ -2850,13 +2934,23 @@ export function UnifiedSidebar() {
         {/* r13-② 单列表模式:项目行隐藏,全部会话跨项目平铺按时间(会话行样式不变)。 */}
         {hiddenLoaded && view.groupMode === 'single' && flatSessions.map((session) => {
           const proj = projByHash.get(session.projectHash) || { hash: session.projectHash, path: session.projectPath || '' };
+          const sidLow = session.sessionId?.toLowerCase() || '';
+          const childBranches = flatNested.childrenByParent.get(sidLow) || EMPTY_ARRAY;
+          const isArchivedParentBranch = flatNested.archivedParentBranchIds.has(sidLow);
+          const forceExpand = flatNested.forceExpandIds.has(sidLow);
           return (
             <SessionItem
               key={session.sessionId}
               session={session}
               isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
+              focusSessionId={focusSession?.sessionId || null}
+              pinnedSessSet={pinnedSessSet}
               {...bindRow(proj)}
               forking={forking === session.sessionId}
+              creatingBranch={Boolean(sidLow && creatingBranchByParent?.[sidLow])}
+              childSideBranches={childBranches}
+              archivedParentBranch={isArchivedParentBranch}
+              forceExpandSideBranches={forceExpand}
               running={runningSessionIds.has(session.sessionId)}
               pinned={pinnedSessSet.has(session.sessionId)}
               selMode={ms.selMode}
@@ -2988,6 +3082,7 @@ export function UnifiedSidebar() {
                         session={session}
                         isSelected={!!session.sessionId && focusSession?.sessionId === session.sessionId}
                         focusSessionId={focusSession?.sessionId || null}
+                        pinnedSessSet={pinnedSessSet}
                         {...bindRow(project)}
                         forking={forking === session.sessionId}
                         creatingBranch={Boolean(sidLow && creatingBranchByParent?.[sidLow])}

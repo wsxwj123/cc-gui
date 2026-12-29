@@ -1,9 +1,13 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Activity, ChevronRight, Columns2, Plus, Square, Terminal, X, Loader2, ExternalLink } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { computeTokenRate, formatTokenRate } from '../utils/tokenRate.js';
+import { completionTracker, getDotsVersion, subscribeDots } from '../utils/sessionDots.js';
 import {
+  buildArchivedSessionIdSet,
   createSessionMonitorState,
+  filterActiveSideBranchesForFamily,
+  getSideBranchStatusMeta,
   reconcileSessionMonitorState,
   toggleGroupState,
 } from '../utils/sessionMonitorState.js';
@@ -263,23 +267,19 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
 
   const currentSidLow = sessionId ? String(sessionId).toLowerCase() : '';
   const selfBranchMeta = currentSidLow ? (sideBranchesById?.[currentSidLow] || null) : null;
-  const familyParentId = selfBranchMeta?.parentSessionId || currentSidLow;
+  const dotsVersion = useSyncExternalStore(subscribeDots, getDotsVersion, getDotsVersion);
 
-  const sessionSideBranches = useMemo(() => {
-    if (!familyParentId) return [];
-    const list = [];
-    for (const b of Object.values(sideBranchesById || {})) {
-      if (!b || !b.sessionId) continue;
-      if (String(b.parentSessionId || '').toLowerCase() !== familyParentId) continue;
-      list.push(b);
-    }
-    list.sort((a, b) => {
-      const ta = Date.parse(b.updatedAt || b.createdAt || '') || 0;
-      const tb = Date.parse(a.updatedAt || a.createdAt || '') || 0;
-      return ta - tb;
-    });
-    return list;
-  }, [sideBranchesById, familyParentId]);
+  const archivedSessionIds = useMemo(() => buildArchivedSessionIdSet({
+    sessions,
+    sessionsByProject,
+    paneSessions,
+    selectedSession,
+  }), [sessions, sessionsByProject, paneSessions, selectedSession]);
+
+  const sessionSideBranches = useMemo(
+    () => filterActiveSideBranchesForFamily(sideBranchesById, sessionId, archivedSessionIds),
+    [sideBranchesById, sessionId, archivedSessionIds],
+  );
 
   const isCreatingBranch = Boolean(currentSidLow && creatingBranchByParent?.[currentSidLow]);
 
@@ -672,18 +672,27 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
               ) : sessionSideBranches.map((branch) => {
                 const isCurrent = branch.sessionId === currentSidLow;
                 const running = isBranchRunning(branch.sessionId);
+                const isUnread = dotsVersion >= 0 && completionTracker.has(branch.sessionId);
+                const stMeta = getSideBranchStatusMeta({
+                  sessionId: branch.sessionId,
+                  running,
+                  pendingPermissions,
+                  isUnread,
+                });
                 const title = resolveBranchTitle(branch);
                 return (
                   <div
                     key={branch.sessionId}
                     data-testid="monitor-side-branch-row"
+                    data-branch-status={stMeta.key}
                     className={`rounded-md border px-2.5 py-1.5 flex items-center justify-between gap-2 min-w-0 ${
                       isCurrent ? 'border-accent/50 bg-accent/5' : 'border-canvas-deep/70 bg-canvas-warm/60'
                     }`}
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 text-[0.75rem] font-body min-w-0">
-                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${running ? 'bg-accent animate-pulse' : 'bg-emerald-500'}`} />
+                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${stMeta.dot}`} />
+                        <span className={`shrink-0 text-[0.6875rem] font-medium ${stMeta.tone}`}>{stMeta.text}</span>
                         <span className="truncate font-medium text-ink min-w-0" title={title}>{title}</span>
                         {isCurrent && (
                           <span className="shrink-0 px-1.5 py-px rounded bg-accent/15 text-accent text-[0.6875rem] font-medium">
