@@ -18,6 +18,8 @@ import {
 } from '../utils/imageSizeCaps.js';
 // r123:最终请求地址预览 / 「/v数字」段判定 —— 与服务端 buildImageRequest 同一份规则(server/utils/image-url.js)。
 import { previewImageRequestURL, hasVersionSegment, stripBaseURL } from '../utils/imageRequestUrl.js';
+// r353: 9 项官方/常用生图一键预设模板（唯一权威定义在 server/utils/image-presets.js）
+import { IMAGE_PRESET_GROUPS, IMAGE_PRESETS, applyImagePreset } from '../utils/imagePresets.js';
 import { copyText } from '../utils/clipboard.js';
 // r94 MJ 参数编译层与动作语汇(utils/mjParams.js 再导出服务端的唯一副本)。控件显隐、
 // 「将要发送」预览、动作按钮全部由它派生 —— 界面自己再写一份版本表就会与下发口径漂移。
@@ -42,6 +44,7 @@ const labelCls = 'text-[0.75rem] text-ink-faint font-body';
 const PROTOCOLS = [
   { id: 'openai', label: 'OpenAI 系（/images/generations）' },
   { id: 'gemini', label: 'Gemini 系（:generateContent）' },
+  { id: 'imagen', label: 'Google Imagen（:predict）' },
   { id: 'chat', label: '对话接口出图（/chat/completions）' },
   // r82:任务制上游 —— 提交只返回任务号，服务端轮询到出图为止（见下方协议说明）。
   { id: 'mj', label: 'Midjourney（/midjourney/generations，任务制轮询）' },
@@ -49,6 +52,14 @@ const PROTOCOLS = [
   // 的路径与请求体与上面那种完全不同，故单列一个协议而不是塞进 mj 里做分支。
   { id: 'mj-proxy', label: 'Midjourney（midjourney-proxy，/mj/submit/imagine）' },
 ];
+const IMAGEN_RATIOS = [
+  ['1:1', '方图'],
+  ['3:4', '竖图'],
+  ['4:3', '横图'],
+  ['9:16', '手机竖屏'],
+  ['16:9', '宽屏横图'],
+];
+const IMAGEN_RATIO_VALUES = IMAGEN_RATIOS.map(([r]) => r);
 // r94:两种 Midjourney 形态共用同一套参数控件、动作入口与「将要发送」预览。
 const isMjProtocol = (p) => p === 'mj' || p === 'mj-proxy';
 
@@ -378,6 +389,9 @@ function ProviderForm({ initial, onDone, onCancel }) {
   // r94:两种 MJ 形态共用同一套版本 / 速度 / 参数控件;能力(哪些字段有、哪些被上游禁)全部
   // 由 mjCapsFor 派生,面板不自己维护第二张版本表。
   const mjProto = isMjProtocol(form.protocol);
+  const imagenProto = form.protocol === 'imagen';
+  const [selectedPresetId, setSelectedPresetId] = useState('');
+  const selectedPreset = IMAGE_PRESETS.find((p) => p.presetId === selectedPresetId) || null;
   const mjCaps = mjCapsFor(form.mjVersion);
   const mjParams = form.mjParams || {};
   // 空值 = 不发送该键(编译层的口径),所以清空一个格子就是把它从默认值里删掉。
@@ -485,7 +499,9 @@ function ProviderForm({ initial, onDone, onCancel }) {
         outputFormat: keep('outputFormat', form.outputFormat),
         background: keep('background', form.background),
         moderation: keep('moderation', form.moderation),
-        n: keep('n', form.n) === '' ? '' : Number(form.n),
+        n: imagenProto
+          ? (form.n === '' || form.n === null || form.n === undefined ? '' : Number(form.n))
+          : (keep('n', form.n) === '' ? '' : Number(form.n)),
         nsfwCheck: has('nsfwCheck') && form.nsfwCheck === true,
       };
       // apiKey 留空 = 保留服务端已存的 key(前端从不持有 key,不能被空字段抹掉)。
@@ -511,16 +527,87 @@ function ProviderForm({ initial, onDone, onCancel }) {
         <span className="text-[0.8125rem] text-ink font-body flex-1">{form.id ? '编辑生图 provider' : '新增生图 provider'}</span>
         <button type="button" onClick={onCancel} className="p-1 rounded hover:bg-canvas-deep/60"><X size={13} className="text-ink-faint" /></button>
       </div>
+      {/* r353 M4: 分组一键官方/常用生图预设（点选自动回填名称/协议/基址/模型/尺寸等，完整保留已填密钥与保存目录） */}
+      {!form.id && (
+        <div
+          data-testid="image-preset-picker"
+          className="rounded-md border border-canvas-deep bg-canvas p-2.5 space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[length:var(--fs-meta)] font-medium text-ink font-body">一键常用预设（保留已填密钥与保存目录）</span>
+            <span className="text-[length:var(--fs-meta)] text-ink-faint font-body">{IMAGE_PRESETS.length} 项预设</span>
+          </div>
+          <div className="space-y-2">
+            {IMAGE_PRESET_GROUPS.map((grp) => {
+              const items = IMAGE_PRESETS.filter((p) => p.group === grp.id);
+              return (
+                <div key={grp.id} className="space-y-1">
+                  <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">{grp.label}</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {items.map((preset) => {
+                      const active = selectedPresetId === preset.presetId;
+                      return (
+                        <button
+                          key={preset.presetId}
+                          type="button"
+                          data-testid="image-preset-btn"
+                          data-preset-id={preset.presetId}
+                          title={preset.note}
+                          onClick={() => {
+                            setSelectedPresetId(preset.presetId);
+                            setDialectTouched(true);
+                            setForm((prev) => applyImagePreset(prev, preset));
+                          }}
+                          className={`px-2 py-1 rounded-md border text-[length:var(--fs-meta)] font-body transition-colors ${
+                            active
+                              ? 'border-accent bg-accent/10 text-ink font-medium'
+                              : 'border-canvas-deep bg-canvas-warm text-ink-soft hover:text-ink hover:bg-canvas-deep/50'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          {selectedPreset?.note && (
+            <div className="text-[length:var(--fs-meta)] text-ink-faint font-body leading-snug pt-0.5 border-t border-canvas-deep/60">
+              {selectedPreset.note}
+            </div>
+          )}
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-2">
         <label className="space-y-1"><span className={labelCls}>名称</span>
-          <input className={inputCls} value={form.name} onChange={set('name')} placeholder="我的 gpt-image" />
+          <input className={inputCls} name="name" value={form.name} onChange={set('name')} placeholder="如 OpenAI 生图 / 火山 Seedream" />
         </label>
         <label className="space-y-1"><span className={labelCls}>协议</span>
-          <select className={inputCls} value={form.protocol} onChange={set('protocol')}>
+          <select
+            className={inputCls}
+            value={form.protocol}
+            onChange={(e) => {
+              const nextProto = e.target.value;
+              setForm((f) => {
+                const next = { ...f, protocol: nextProto };
+                if (nextProto === 'imagen' && !IMAGEN_RATIO_VALUES.includes(String(f.size || '').trim())) {
+                  next.size = '1:1';
+                }
+                return next;
+              });
+            }}
+          >
             {PROTOCOLS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
           </select>
         </label>
       </div>
+      {form.protocol === 'imagen' && (
+        <div className="text-[length:var(--fs-meta)] text-ink-faint font-body leading-snug">
+          Google Imagen 官方 :predict 接口（默认基址 https://generativelanguage.googleapis.com/v1beta）。尺寸映射为 aspectRatio（仅支持 1:1 / 3:4 / 4:3 / 9:16 / 16:9），图像数量映射为 sampleCount（1–4 张）；当前仅支持纯文生图，不支持参考图。
+        </div>
+      )}
       {/* r82:任务制协议与三种同步协议的下发内容不同，选中时把差异写清楚（不写的话
           用户会按同步协议的直觉去填尺寸与参考图，然后得到一个"填了没生效"的结果）。 */}
       {form.protocol === 'mj' && (
@@ -553,7 +640,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
       {form.baseURL.trim() && (
         <div className="text-[0.75rem] text-ink-faint font-body leading-snug flex flex-wrap items-center gap-x-1.5 gap-y-1">
           <span className="shrink-0">最终请求地址：</span>
-          {form.protocol === 'gemini' && !form.model.trim() ? (
+          {(form.protocol === 'gemini' || form.protocol === 'imagen') && !form.model.trim() ? (
             <span>填写模型后显示</span>
           ) : (
             <span data-testid="image-final-url" className="font-mono break-all text-ink-soft">
@@ -572,7 +659,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
         </div>
       )}
       <label className="space-y-1 block"><span className={labelCls}>密钥{form.id ? '（留空保留原密钥）' : ''}</span>
-        <input className={inputCls} type="password" value={form.apiKey} onChange={set('apiKey')} placeholder="sk-…" autoComplete="off" />
+        <input className={inputCls} name="apiKey" type="password" value={form.apiKey} onChange={set('apiKey')} placeholder="sk-…" autoComplete="off" />
       </label>
       {/* r94:「模型」独占一整行。与密钥挤在两栏里时，右半栏被「浏览」「拉取模型」两枚按钮
           吃掉，输入框只剩十几像素宽，中转站常见的长模型名（openai/gpt-image-2-vip-…）
@@ -580,7 +667,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
           输入框拒绝收缩，两枚按钮反被挤出容器。 */}
       <div className="space-y-1"><span className={labelCls}>模型</span>
         <div className="flex gap-1.5">
-          <input className={`${inputCls} min-w-0`} list="cgui-image-model-options" value={form.model} onChange={set('model')} placeholder="gpt-image-2" />
+          <input className={`${inputCls} min-w-0`} name="model" list="cgui-image-model-options" value={form.model} onChange={set('model')} placeholder="gpt-image-2" />
           <datalist id="cgui-image-model-options">
             {(form.models || []).map((m) => <option key={m} value={m} />)}
           </datalist>
@@ -659,6 +746,34 @@ function ProviderForm({ initial, onDone, onCancel }) {
             该上游的 size 是比例不是像素{has('resolution') ? '，实际输出像素由比例与「分辨率档」共同决定' : '，该模型没有分辨率档，输出像素由上游按比例决定'}。也可直接填像素串（如 1881x836），该上游同时接受这种形态。候选按 {sizeCap.family} 的文档范围列出，手动输入不受限制。
           </span>
         </div>
+      ) : imagenProto ? (
+        <div className="space-y-2">
+          <div className="space-y-1"><span className={labelCls}>宽高比（Imagen aspectRatio）</span>
+            <div className="flex flex-wrap gap-1">
+              {IMAGEN_RATIOS.map(([r, use]) => (
+                <button
+                  type="button"
+                  key={r}
+                  onClick={() => setForm((f) => ({ ...f, size: r }))}
+                  className={`px-2 py-1 rounded-md border text-[length:var(--fs-meta)] font-body leading-tight ${(form.size || '1:1') === r ? 'border-accent bg-accent/10 text-ink' : 'border-canvas-deep text-ink-soft hover:bg-canvas-deep/60'}`}
+                >
+                  <span className="block font-mono">{r}</span>
+                  <span className="block text-[length:var(--fs-meta)] text-ink-faint">{use}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <label className="space-y-1 block"><span className={labelCls}>图像数量（sampleCount，1–4 张）</span>
+            <select
+              className={inputCls}
+              value={form.n === '' || form.n === null || form.n === undefined ? '' : String(form.n)}
+              onChange={(e) => setForm((f) => ({ ...f, n: e.target.value === '' ? '' : Number(e.target.value) }))}
+            >
+              <option value="">默认（1 张）</option>
+              {IMG_COUNTS.map((c) => <option key={c} value={c}>{c} 张</option>)}
+            </select>
+          </label>
+        </div>
       ) : mjProto ? (
         <div className="space-y-1"><span className={labelCls}>宽高比（对应 Midjourney 的 --ar）</span>
           <div className="flex flex-wrap gap-1">
@@ -705,7 +820,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
         </div>
       ) : (
         <label className="space-y-1 block"><span className={labelCls}>尺寸 / 分辨率</span>
-          <input className={inputCls} list="cgui-image-size-options" value={form.size} onChange={set('size')} placeholder="1024x1024" />
+          <input className={inputCls} name="size" list="cgui-image-size-options" value={form.size} onChange={set('size')} placeholder="1024x1024" />
           {/* r56:候选随「模型」输入实时收窄 —— 命中已知家族用其官方支持范围,未知模型回落全量。
               只影响候选显示,手输的值一律照发(发送逻辑零改动)。 */}
           <datalist id="cgui-image-size-options">
@@ -919,7 +1034,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
       <div className="space-y-1">
         <span className={labelCls}>保存路径（必填，出图后自动落盘到此目录）</span>
         <div className="flex gap-1.5">
-          <input className={inputCls} value={form.savePath} onChange={set('savePath')} placeholder="/Users/you/Pictures/ai" />
+          <input className={inputCls} name="savePath" value={form.savePath} onChange={set('savePath')} placeholder="/Users/you/Pictures/ai" />
           <button type="button" onClick={choosePath} className="shrink-0 px-2 rounded-md border border-canvas-deep text-[0.75rem] text-ink-soft font-body hover:bg-canvas-deep/60 flex items-center gap-1">
             <FolderOpen size={12} />选择
           </button>

@@ -458,6 +458,9 @@ function SettingsGroupHeading({ children }) {
   );
 }
 
+// r353: 非阻塞页签在全局 /api/settings 首包尚未返回时使用的稳定空快照（防卸载重挂与空引用报错）
+const EMPTY_SETTINGS = Object.freeze({});
+
 // r349/r352: 居中悬浮 6 组 17 项设置中心主体（支持全高双栏、受控扩展三页签、跨组搜索与脏态切页守卫）
 export function SettingsPanel({
   initialTab,
@@ -792,12 +795,14 @@ export function SettingsPanel({
   };
 
   const activeTitle = TAB_LABELS[tab] || '常规';
-  // r352: 自带独立数据源的子页（provider/appearance/notifications/shortcuts/usage/agents/extensions/computer/automations/projects/about）
-  // 首次加载或后台静默刷新 settings 时均不阻塞卸载，防止丢失选中行/表单/滚动状态。
+  // r352 / r353: 自带独立数据源或可局部渐进加载的子页（含 data 归档区与 runtime 环境/诊断/进程区），
+  // 首次加载或后台静默刷新 /api/settings 时均不阻塞主区交互，非阻塞页签统一传 settings ?? EMPTY_SETTINGS。
   const SETTINGS_INDEPENDENT_TABS = new Set([
     'provider', 'appearance', 'notifications', 'shortcuts', 'usage',
     'agents', 'extensions', 'computer', 'automations', 'projects', 'about',
+    'data', 'runtime',
   ]);
+  const safeSettings = settings ?? EMPTY_SETTINGS;
 
   const renderBody = () => {
     if (loading && !settings && !SETTINGS_INDEPENDENT_TABS.has(tab)) {
@@ -1004,7 +1009,7 @@ export function SettingsPanel({
               </RestrictedWriteFieldset>
             </div>
             <EnvVarsSection
-              settings={settings}
+              settings={safeSettings}
               onEnvPatch={envPatch}
               saving={saving}
               redactedOnly={redactedForTunnel || isRestrictedTunnel}
@@ -1019,12 +1024,17 @@ export function SettingsPanel({
               redactedForTunnel={redactedForTunnel}
               storageSlot={<StorageTab />}
               checkpointsSlot={<CheckpointsTab />}
-              jsonSlot={(
+              jsonSlot={settings == null && loading ? (
+                <div className="flex items-center gap-2 py-4 text-[length:var(--fs-meta)] text-ink-faint font-body">
+                  <RefreshCw size={13} className="animate-spin shrink-0" />
+                  <span>正在加载 settings.json…</span>
+                </div>
+              ) : (
                 <JsonTab
                   rawJson={rawJson}
                   setRawJson={setRawJson}
                   onSave={() => save()}
-                  onReset={() => { setRawJson(JSON.stringify(settings, null, 2)); setError(null); }}
+                  onReset={() => { setRawJson(JSON.stringify(safeSettings, null, 2)); setError(null); }}
                   saving={saving}
                   saved={saved}
                 />
@@ -1053,7 +1063,7 @@ export function SettingsPanel({
           </div>
         );
       default:
-        return <GeneralTab settings={settings} />;
+        return <GeneralTab settings={safeSettings} />;
     }
   };
 
