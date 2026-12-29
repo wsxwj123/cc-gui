@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Trash2, X } from './Icon.jsx';
+import { Plus, Trash2, X } from './Icon.jsx';
 import { buildWordDiffMap } from '../utils/wordDiff.js';
 import {
   splitDiffLines,
@@ -280,10 +280,51 @@ export function DiffViewer({ diff, maxHeight = 'max-h-72', annotations = null, o
             const isAnnotated = !isSelected && annotatedRows.has(i);
             const rowNotes = annotationsByEndRow.get(i);
             const showEditor = hasActiveEditor && selectionSnapshot.endRowIndex === i;
+            const displayLineNum = row.newLine ?? row.oldLine ?? row.hunkLineIndex ?? row.codeIndex;
+
+            const annotatableGutter = canSelect ? (
+              <span className="inline-flex items-center gap-1 pl-1 pr-1.5 select-none shrink-0 border-r border-canvas-deep/50">
+                <span className="w-[22px] h-[20px] inline-flex items-center justify-center shrink-0">
+                  <button
+                    type="button"
+                    data-testid="code-line-comment-btn"
+                    aria-label="添加评论"
+                    title="添加该行评论"
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
+                      if (e.shiftKey) e.preventDefault();
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setIsDragging(false);
+                      if (e.shiftKey) {
+                        setSelection((prev) => (prev ? { anchor: prev.anchor, end: i } : { anchor: i, end: i }));
+                      } else {
+                        setSelection({ anchor: i, end: i });
+                      }
+                    }}
+                    className={`w-5 h-5 rounded-full inline-flex items-center justify-center bg-accent text-on-accent shadow-xs hover:brightness-110 transition-all shrink-0 ${
+                      isSelected
+                        ? 'opacity-100'
+                        : 'opacity-0 max-md:opacity-85 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100'
+                    }`}
+                  >
+                    <Plus size={12} strokeWidth={2.5} />
+                  </button>
+                </span>
+                <span
+                  data-testid="code-line-number"
+                  className="min-w-[3ch] text-right font-mono text-[0.72rem] text-ink-faint tabular-nums shrink-0"
+                >
+                  {displayLineNum ?? ''}
+                </span>
+              </span>
+            ) : null;
 
             const lineEl = canSelect ? (
               <div
-                className="tc-dl tc-dl-annotatable"
+                className="group tc-dl tc-dl-annotatable"
+                data-comment-line={displayLineNum != null ? String(displayLineNum) : undefined}
                 data-diff-line={row.type}
                 data-diff-selected={isSelected ? '1' : undefined}
                 data-diff-annotated={isAnnotated ? '1' : undefined}
@@ -291,6 +332,7 @@ export function DiffViewer({ diff, maxHeight = 'max-h-72', annotations = null, o
                 onMouseEnter={() => handleLineMouseEnter(i)}
                 onClick={(e) => handleLineClick(i, e)}
               >
+                {annotatableGutter}
                 {codeBody}
               </div>
             ) : (
@@ -352,6 +394,7 @@ export function DiffViewer({ diff, maxHeight = 'max-h-72', annotations = null, o
                       </span>
                       <input
                         ref={inputRef}
+                        data-testid="inline-comment-input"
                         type="text"
                         maxLength={MAX_ANNOTATION_COMMENT_LEN}
                         value={draft}
@@ -373,11 +416,12 @@ export function DiffViewer({ diff, maxHeight = 'max-h-72', annotations = null, o
                       />
                       <button
                         type="button"
+                        data-testid="inline-comment-submit-btn"
                         onClick={saveAnnotation}
                         disabled={!draft.trim()}
-                        className="px-2 py-1 rounded text-[0.75rem] font-body bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 transition-colors shrink-0 whitespace-nowrap"
+                        className="px-2.5 py-1 rounded text-[0.75rem] font-body bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 transition-colors shrink-0 whitespace-nowrap"
                       >
-                        保存
+                        添加评论
                       </button>
                       <button
                         type="button"

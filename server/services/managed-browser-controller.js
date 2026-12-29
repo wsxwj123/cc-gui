@@ -31,6 +31,11 @@ import {
 import { powershellExePath, taskkillExePath } from '../utils/win-cmd.js';
 import { getPreviewProxyPort } from './web-preview-proxy.js';
 import {
+  destroyLocalFilePreviewSession,
+  findLocalFilePreviewSessionByUrl,
+  getActiveLocalFilePreviewPorts,
+} from './local-file-preview.js';
+import {
   FORCE_KILL_WAIT_MS,
   GRACEFUL_CLOSE_TIMEOUT_MS,
   assertSafeProfileDirectory,
@@ -101,6 +106,175 @@ const FETCH_PATTERNS = [
 ];
 const SUBRESOURCE_DNS_CACHE_TTL_MS = 1_500;
 const SUBRESOURCE_DNS_CACHE_MAX = 256;
+const CAPTURE_BASE_TIMEOUT_MS = 1_500;
+const CAPTURE_BASE_MAX_DOM_NODES = 30_000;
+const CAPTURE_BASE_MAX_SENSITIVE_CANDIDATES = 2_000;
+const LOCKED_DETACH_TIMEOUT_MS = 1_500;
+
+const COMPUTED_STYLE_WHITELIST = Object.freeze([
+  'display',
+  'position',
+  'width',
+  'height',
+  'color',
+  'background-color',
+  'font-family',
+  'font-size',
+  'font-weight',
+  'line-height',
+  'padding',
+  'margin',
+  'border',
+  'border-radius',
+  'opacity',
+  'fill',
+  'stroke',
+]);
+
+// 本地 HTML 零外连牢笼：文档加载前不可配置地冻结 WebRTC / ServiceWorker / SharedWorker / window.open
+export const LOCK_CAGE_FREEZE_SCRIPT = `(function(){
+  'use strict';
+  try {
+    for (var k of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection', 'SharedWorker']) {
+      try {
+        Object.defineProperty(window, k, { value: undefined, writable: false, configurable: false, enumerable: false });
+      } catch (_e) {}
+    }
+    try {
+      Object.defineProperty(window, 'open', {
+        value: function() { return null; },
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+    } catch (_e) {}
+    try {
+      if (typeof navigator !== 'undefined' && navigator) {
+        Object.defineProperty(navigator, 'serviceWorker', {
+          value: undefined,
+          writable: false,
+          configurable: false,
+          enumerable: false,
+        });
+      }
+    } catch (_e) {}
+  } catch (_e) {}
+})();`;
+
+// 闭包私有 Set<WeakRef<Element>> Closed Shadow DOM 追踪脚本（绝不挂任何 window 全局属性）
+function buildClosedShadowTrackerScript(evName) {
+  return `(function(){
+  'use strict';
+  try {
+    var closedRefs = new Set();
+    var origAttach = Element.prototype.attachShadow;
+    var WeakRefCtor = typeof WeakRef === 'function' ? WeakRef : null;
+    var MAX_CLOSED = ${CAPTURE_BASE_MAX_SENSITIVE_CANDIDATES};
+    var overflowed = false;
+    var hooked = function attachShadow(init) {
+      var res = origAttach.apply(this, arguments);
+      try {
+        if (init && init.mode === 'closed' && WeakRefCtor) {
+          if (closedRefs.size >= MAX_CLOSED) {
+            for (var ref of Array.from(closedRefs)) {
+              var el = ref.deref();
+              if (!el || !el.isConnected) closedRefs.delete(ref);
+            }
+          }
+          if (closedRefs.size >= MAX_CLOSED) {
+            overflowed = true;
+          } else {
+            closedRefs.add(new WeakRefCtor(this));
+          }
+        }
+      } catch (_e) {}
+      return res;
+    };
+    try {
+      Object.defineProperty(Element.prototype, 'attachShadow', {
+        value: hooked,
+        writable: false,
+        configurable: false,
+        enumerable: false,
+      });
+    } catch (_e) {}
+    var EV_NAME = ${JSON.stringify(evName)};
+    var origAdd = EventTarget.prototype.addEventListener;
+    origAdd.call(window, EV_NAME, function(ev) {
+      var d = ev && ev.detail;
+      if (!d || typeof d !== 'object') return;
+      var rects = [];
+      for (var ref of Array.from(closedRefs)) {
+        var el = ref.deref();
+        if (!el || !el.isConnected) {
+          closedRefs.delete(ref);
+          continue;
+        }
+        try {
+          var r = el.getBoundingClientRect();
+          if (r && r.width > 0 && r.height > 0) {
+            rects.push({ left: r.left, top: r.top, width: r.width, height: r.height });
+          }
+        } catch (_e) {}
+      }
+      d.overflowed = overflowed;
+      d.count = closedRefs.size;
+      d.rects = rects;
+    }, true);
+  } catch (_e) {}
+})();`;
+}
+
+function parseJpegDimensions(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+    return null;
+  }
+  let offset = 2;
+  while (offset + 4 < buf.length) {
+    if (buf[offset] !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    while (offset < buf.length && buf[offset] === 0xff) offset += 1;
+    if (offset >= buf.length) break;
+    const marker = buf[offset];
+    offset += 1;
+    if (marker === 0xd9 || marker === 0xda) break; // EOI / SOS
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 2 > buf.length) break;
+    const segLen = buf.readUInt16BE(offset);
+    if (segLen < 2 || offset + segLen > buf.length) break;
+    if (
+      marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3
+      || marker === 0xc5 || marker === 0xc6 || marker === 0xc7
+      || marker === 0xc9 || marker === 0xca || marker === 0xcb
+      || marker === 0xcd || marker === 0xce || marker === 0xcf
+    ) {
+      if (offset + 7 <= buf.length) {
+        const height = buf.readUInt16BE(offset + 3);
+        const width = buf.readUInt16BE(offset + 5);
+        if (width > 0 && height > 0) return { width, height };
+      }
+      break;
+    }
+    offset += segLen;
+  }
+  return null;
+}
+
+function truncateUtf8ByCodePoints(str, maxBytes) {
+  const s = String(str || '');
+  if (Buffer.byteLength(s, 'utf8') <= maxBytes) return s;
+  let out = '';
+  let used = 0;
+  for (const ch of s) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (used + b > maxBytes) break;
+    out += ch;
+    used += b;
+  }
+  return out;
+}
 
 export function resolveSubresourceCacheKey(reqUrl) {
   const syntax = validateUrlSyntax(reqUrl, { allowAboutBlank: false, allowWs: true });
@@ -155,7 +329,7 @@ export function getActiveManagedBrowserDebugPorts() {
   return ports;
 }
 
-/** 合并受管调试端口与当前活跃本地预览隔离代理端口，形成双向动态隔离端口清单。 */
+/** 合并受管调试端口、当前活跃本地预览隔离代理端口及活跃本地 HTML 预览静态端口，形成双向动态隔离端口清单。 */
 export function collectDynamicProtectedPorts(extraDebugPort = null) {
   const ports = new Set();
   if (Number.isInteger(extraDebugPort) && extraDebugPort >= 1 && extraDebugPort <= 65535) {
@@ -168,6 +342,13 @@ export function collectDynamicProtectedPorts(extraDebugPort = null) {
     const previewPort = getPreviewProxyPort();
     if (Number.isInteger(previewPort) && previewPort >= 1 && previewPort <= 65535) {
       ports.add(previewPort);
+    }
+  } catch { /* ignore */ }
+  try {
+    for (const lp of getActiveLocalFilePreviewPorts()) {
+      if (Number.isInteger(lp) && lp >= 1 && lp <= 65535) {
+        ports.add(lp);
+      }
     }
   } catch { /* ignore */ }
   return [...ports];
@@ -1002,9 +1183,122 @@ export function deriveScreenshotDprFromMetrics(metrics) {
   return Math.min(4, ratio);
 }
 
+const CDP_FALLBACK_SENS_KW_RE = /(?:password|passwd|pwd|secret|token|apikey|api_key|api-key|otp|cvv|cvc|pin|auth|credential|cookie|session|密码|口令|验证码|密钥|令牌)/i;
+const CDP_FALLBACK_SENS_AC_RE = /(?:current-password|new-password|one-time-code|cc-[a-z-]+)/i;
+
+/**
+ * 阶段 2 CDP DOM.getDocument 抗原型篡改兜底遍历：
+ * - 覆盖主帧及任意深度同源子帧内的闭合 Shadow 宿主、跨源/不可访问嵌套、以及高敏表单/可编辑控件；
+ * - 子帧内命中敏感或闭合 Shadow 时将外层 iframe 的 backendNodeId 压入整框遮蔽清单，无法定位外层 iframe 时直接 Fail-Closed。
+ */
+export function collectCdpFallbackSensitiveBoxIds(rootNode, {
+  maxNodes = CAPTURE_BASE_MAX_DOM_NODES,
+  maxCandidates = CAPTURE_BASE_MAX_SENSITIVE_CANDIDATES,
+} = {}) {
+  if (!rootNode || typeof rootNode !== 'object') {
+    return { failClosed: true, extraBoxIds: [], cdpNodeCount: 0 };
+  }
+  const extraBoxIds = [];
+  let cdpNodeCount = 0;
+
+  const attrMapOf = (node) => {
+    const out = Object.create(null);
+    const arr = Array.isArray(node?.attributes) ? node.attributes : [];
+    for (let i = 0; i + 1 < arr.length; i += 2) {
+      out[String(arr[i]).toLowerCase()] = String(arr[i + 1]);
+    }
+    return out;
+  };
+
+  const stack = [{ node: rootNode, inChildFrame: false, outerIframeBackendId: null }];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    const n = item?.node;
+    if (!n) continue;
+    cdpNodeCount += 1;
+    if (cdpNodeCount > maxNodes) {
+      return { failClosed: true, extraBoxIds: [], cdpNodeCount };
+    }
+
+    if (n.nodeType === 1) {
+      const lname = String(n.localName || n.nodeName || '').toLowerCase();
+      const hasClosedShadow = Array.isArray(n.shadowRoots)
+        && n.shadowRoots.some((sr) => sr?.shadowRootType === 'closed');
+      const isOpaqueEmbed = (lname === 'iframe' && !n.contentDocument)
+        || lname === 'object'
+        || lname === 'embed';
+
+      let isSensForm = false;
+      if (!hasClosedShadow && !isOpaqueEmbed) {
+        const hasAttrs = Array.isArray(n.attributes) && n.attributes.length > 0;
+        if (lname === 'select') {
+          isSensForm = true;
+        } else if (lname === 'input' || lname === 'textarea' || hasAttrs) {
+          const attrs = hasAttrs ? attrMapOf(n) : Object.create(null);
+          const isContentEditable = Object.prototype.hasOwnProperty.call(attrs, 'contenteditable')
+            && String(attrs.contenteditable).toLowerCase() !== 'false';
+          const inputType = lname === 'input' ? String(attrs.type || '').trim().toLowerCase() : '';
+          if (lname === 'input' && (inputType === 'password' || inputType === 'hidden')) {
+            isSensForm = true;
+          } else if (lname === 'input' || lname === 'textarea' || isContentEditable) {
+            isSensForm = Boolean(
+              (attrs.autocomplete && CDP_FALLBACK_SENS_AC_RE.test(attrs.autocomplete))
+              || CDP_FALLBACK_SENS_KW_RE.test(
+                [attrs.id, attrs.name, attrs['aria-label'], attrs.placeholder, attrs['data-testid']].filter(Boolean).join(' '),
+              ),
+            );
+          }
+        }
+      }
+
+      if (hasClosedShadow || isOpaqueEmbed || isSensForm) {
+        const targetBackendId = item.inChildFrame ? item.outerIframeBackendId : n.backendNodeId;
+        if (!targetBackendId) {
+          return { failClosed: true, extraBoxIds: [], cdpNodeCount };
+        }
+        extraBoxIds.push(targetBackendId);
+      }
+    }
+
+    if (extraBoxIds.length > maxCandidates) {
+      return { failClosed: true, extraBoxIds: [], cdpNodeCount };
+    }
+
+    if (Array.isArray(n.shadowRoots)) {
+      for (const sr of n.shadowRoots) {
+        if (sr?.shadowRootType !== 'closed') {
+          stack.push({
+            node: sr,
+            inChildFrame: item.inChildFrame,
+            outerIframeBackendId: item.outerIframeBackendId,
+          });
+        }
+      }
+    }
+    if (n.contentDocument) {
+      stack.push({
+        node: n.contentDocument,
+        inChildFrame: true,
+        outerIframeBackendId: item.outerIframeBackendId || n.backendNodeId || null,
+      });
+    }
+    if (Array.isArray(n.children)) {
+      for (let i = n.children.length - 1; i >= 0; i -= 1) {
+        stack.push({
+          node: n.children[i],
+          inChildFrame: item.inChildFrame,
+          outerIframeBackendId: item.outerIframeBackendId,
+        });
+      }
+    }
+  }
+
+  return { failClosed: false, extraBoxIds, cdpNodeCount };
+}
+
 // ── 受管浏览器实例类（封装 CDP 会话、全 Target 拦截、截图与 1A 评论内存控制器）──
 
-class ManagedBrowserInstance {
+export class ManagedBrowserInstance {
   constructor({
     profileId,
     kernelKind,
@@ -1056,6 +1350,12 @@ class ManagedBrowserInstance {
     this.screenshotCache = new Map(); // `${tabId}:${maxWidth}` -> { buf, at }
     this.screenshotInFlight = new Map();
     this.subresourceVerdictCache = new Map(); // `origin` -> { verdict, at }
+
+    // r347: 本地 HTML 独立 BrowserContext 零外连牢笼与同帧截帧串行队列
+    this.lockedContexts = new Map();  // browserContextId -> { browserContextId, tabId, sessionId, allowedOrigin, localSessionId, lockScriptId, detaching, allowBlankOnce, blankNavResolve }
+    this.lockedTabs = new Map();      // tabId -> lockEntry
+    this.closedShadowEvents = new Map(); // sessionId -> evName
+    this.captureBaseChain = Promise.resolve();
 
     // 1A 统一评论内存态（按 tabId 归属）
     this.annotationsByTab = new Map(); // tabId -> { items: [], modeActive: false, staleUrl: false, baseUrl: null }
@@ -1111,6 +1411,14 @@ class ManagedBrowserInstance {
     this.annotationStreams.clear();
     this.screenshotCache.clear();
     this.annotationsByTab.clear();
+    for (const entry of [...this.lockedContexts.values()]) {
+      if (entry.localSessionId) {
+        void destroyLocalFilePreviewSession(entry.localSessionId).catch(() => {});
+      }
+    }
+    this.lockedContexts.clear();
+    this.lockedTabs.clear();
+    this.closedShadowEvents.clear();
     for (const fn of this.firstTabReadyWaiters.splice(0)) {
       try { fn(); } catch { /* ignore */ }
     }
@@ -1237,10 +1545,20 @@ class ManagedBrowserInstance {
     const run = (async () => {
       const type = targetInfo?.type || 'other';
       const targetId = targetInfo?.targetId || sessionId;
+      const browserContextId = targetInfo?.browserContextId || null;
+
+      // r347: 锁定本地 HTML 独立 BrowserContext 派生的任意新弹窗 / _blank 页面（含 rel="noopener noreferrer" 与 _blank 表单）：发包前直接截杀
+      const lockEntry = browserContextId ? this.lockedContexts.get(browserContextId) : null;
+      if (lockEntry && type === 'page' && lockEntry.tabId && targetId !== lockEntry.tabId) {
+        await this.sendCdp('Target.closeTarget', { targetId }, null, 2000).catch(() => {});
+        return;
+      }
+
       const sess = {
         sessionId,
         targetId,
         type,
+        browserContextId,
         mainFrameId: type === 'page' ? targetId : null,
         worldName: null,
         worldId: null,
@@ -1262,10 +1580,21 @@ class ManagedBrowserInstance {
         if (type === 'page') {
           await this.sendCdp('Page.enable', {}, sessionId, 4000).catch(() => {});
           await this.sendCdp('Runtime.enable', {}, sessionId, 4000).catch(() => {});
+          const evName = `__cgui_csh_${crypto.randomBytes(16).toString('hex')}`;
+          this.closedShadowEvents.set(sessionId, evName);
+          await this.sendCdp('Page.addScriptToEvaluateOnNewDocument', {
+            source: buildClosedShadowTrackerScript(evName),
+          }, sessionId, 3000).catch(() => {});
+          if (lockEntry && !lockEntry.lockScriptId) {
+            const added = await this.sendCdp('Page.addScriptToEvaluateOnNewDocument', {
+              source: LOCK_CAGE_FREEZE_SCRIPT,
+            }, sessionId, 3000).catch(() => null);
+            if (added?.identifier) lockEntry.lockScriptId = added.identifier;
+          }
           const frameTree = await this.sendCdp('Page.getFrameTree', {}, sessionId, 3000).catch(() => null);
           if (frameTree?.frame?.id) sess.mainFrameId = frameTree.frame.id;
         }
-        if (type === 'page' || type === 'iframe' || type === 'worker' || type === 'service_worker') {
+        if (type === 'page' || type === 'iframe' || type === 'worker' || type === 'service_worker' || type === 'shared_worker') {
           await this.sendCdp('Fetch.enable', { patterns: FETCH_PATTERNS }, sessionId, 4000).catch(() => {});
         }
       } finally {
@@ -1280,11 +1609,18 @@ class ManagedBrowserInstance {
         const tab = existing || {
           tabId: targetId,
           sessionId,
+          browserContextId,
           title: sanitizeSingleLine(targetInfo.title || '', 200),
           url: targetInfo.url || 'about:blank',
         };
         tab.sessionId = sessionId;
+        if (browserContextId) tab.browserContextId = browserContextId;
         this.tabs.set(targetId, tab);
+        if (lockEntry && (!lockEntry.tabId || lockEntry.tabId === targetId)) {
+          lockEntry.tabId = targetId;
+          lockEntry.sessionId = sessionId;
+          this.lockedTabs.set(targetId, lockEntry);
+        }
         if (!this.activeTabId) {
           this.activeTabId = targetId;
         } else if (isNewPage && this.autoAttachInitialized && !this._pendingOpenTabIds.has(targetId) && !this.suppressTabEvents) {
@@ -1342,6 +1678,7 @@ class ManagedBrowserInstance {
       const sid = params.sessionId;
       const sess = this.sessions.get(sid);
       this.sessions.delete(sid);
+      this.closedShadowEvents.delete(sid);
       if (sess?.type === 'page' && this.tabs.get(sess.targetId)?.sessionId === sid) {
         this._handleTabDestroyed(sess.targetId);
       }
@@ -1350,6 +1687,15 @@ class ManagedBrowserInstance {
 
     if (method === 'Fetch.requestPaused' && sessionId) {
       await this._handleFetchPaused(sessionId, params);
+      return;
+    }
+
+    if (method === 'Page.javascriptDialogOpening' && sessionId) {
+      const sess = this.sessions.get(sessionId);
+      const lockEntry = sess?.browserContextId ? this.lockedContexts.get(sess.browserContextId) : null;
+      if (lockEntry?.detaching) {
+        await this.sendCdp('Page.handleJavaScriptDialog', { accept: true }, sessionId, 2000).catch(() => {});
+      }
       return;
     }
 
@@ -1405,6 +1751,12 @@ class ManagedBrowserInstance {
           this.pendingNavs.delete(sess.targetId);
           nav.resolve({ url: 'about:blank' });
         }
+        const lockEntry = sess.browserContextId ? this.lockedContexts.get(sess.browserContextId) : null;
+        if (lockEntry && lockEntry.detaching && newUrl === 'about:blank' && typeof lockEntry.blankNavResolve === 'function') {
+          const fn = lockEntry.blankNavResolve;
+          lockEntry.blankNavResolve = null;
+          fn();
+        }
       }
       return;
     }
@@ -1429,6 +1781,21 @@ class ManagedBrowserInstance {
   }
 
   _handleTabDestroyed(tabId) {
+    const lockEntry = this.lockedTabs.get(tabId);
+    if (lockEntry && !lockEntry.detaching) {
+      this.lockedTabs.delete(tabId);
+      if (lockEntry.browserContextId && this.lockedContexts.get(lockEntry.browserContextId) === lockEntry) {
+        this.lockedContexts.delete(lockEntry.browserContextId);
+      }
+      if (lockEntry.localSessionId) {
+        void destroyLocalFilePreviewSession(lockEntry.localSessionId).catch(() => {});
+      }
+      if (lockEntry.browserContextId && !this.closed) {
+        void this.sendCdp('Target.disposeBrowserContext', {
+          browserContextId: lockEntry.browserContextId,
+        }, null, 3000).catch(() => {});
+      }
+    }
     this.tabs.delete(tabId);
     this.invalidateScreenshotCache(tabId);
     this.annotationsByTab.delete(tabId);
@@ -1485,6 +1852,45 @@ class ManagedBrowserInstance {
     };
 
     try {
+      // r347: 本地 HTML 独立 BrowserContext 纯粹零外连牢笼（优先级高于普通 SSRF 规则，彻底封死非同源 HTTP/WS/重定向）
+      const lockEntry = sess?.browserContextId ? this.lockedContexts.get(sess.browserContextId) : null;
+      if (lockEntry) {
+        const isAllowedInCage = (candidateUrl) => {
+          if (!candidateUrl) return false;
+          if (candidateUrl === 'about:blank') return Boolean(lockEntry.allowBlankOnce);
+          if (/^(?:data:|blob:)/i.test(candidateUrl)) return true;
+          try {
+            const parsed = new URL(candidateUrl);
+            return parsed.protocol === 'http:' && parsed.origin === lockEntry.allowedOrigin;
+          } catch {
+            return false;
+          }
+        };
+        if (isResponseStage) {
+          const status = params.responseStatusCode;
+          if (status >= 300 && status < 400) {
+            const hdrs = Array.isArray(params.responseHeaders) ? params.responseHeaders : [];
+            const locHdr = hdrs.find((h) => String(h.name || '').toLowerCase() === 'location');
+            if (locHdr && typeof locHdr.value === 'string' && locHdr.value.trim()) {
+              let resolvedNext = locHdr.value.trim();
+              try { resolvedNext = new URL(resolvedNext, reqUrl).href; } catch { /* ignore */ }
+              if (!isAllowedInCage(resolvedNext)) {
+                await this.sendCdp('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, sessionId, 3000).catch(() => {});
+                return;
+              }
+            }
+          }
+          await this.sendCdp('Fetch.continueResponse', { requestId }, sessionId, 3000).catch(() => {});
+          return;
+        }
+        if (!isAllowedInCage(reqUrl)) {
+          await this.sendCdp('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, sessionId, 3000).catch(() => {});
+          return;
+        }
+        await this.sendCdp('Fetch.continueRequest', { requestId }, sessionId, 3000).catch(() => {});
+        return;
+      }
+
       if (isResponseStage) {
         const status = params.responseStatusCode;
         if (status >= 300 && status < 400) {
@@ -1620,19 +2026,141 @@ class ManagedBrowserInstance {
     return out;
   }
 
-  async navigateTab(tabId, rawUrl) {
-    const tab = this.resolveTab(tabId);
-    const check = await checkTargetUrl(rawUrl, {
-      appPort: appServerPort,
-      extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
-    });
-    if (!check.ok) {
-      throw new ManagedBrowserError(check.status, check.code, check.error);
+  /** r347: 在独立隔离 BrowserContext 中新建锁定本地 HTML 标签（零外连牢笼）。 */
+  async _openLockedLocalTab(localSess) {
+    let browserContextId = null;
+    try {
+      const ctxRes = await this.sendCdp('Target.createBrowserContext', { disposeOnDetach: true }, null, 4000)
+        .catch(() => this.sendCdp('Target.createBrowserContext', {}, null, 4000));
+      browserContextId = ctxRes?.browserContextId || null;
+    } catch {
+      browserContextId = null;
     }
-    this.invalidateScreenshotCache(tab.tabId);
+    if (!browserContextId) {
+      throw new ManagedBrowserError(502, 'MB_LAUNCH_FAILED', '无法创建独立隔离浏览器上下文');
+    }
 
-    const expectAboutBlank = check.isAboutBlank;
-    const targetUrl = check.normalized;
+    const lockEntry = {
+      browserContextId,
+      tabId: null,
+      sessionId: null,
+      allowedOrigin: localSess.origin,
+      localSessionId: localSess.sessionId,
+      lockScriptId: null,
+      detaching: false,
+      allowBlankOnce: true,
+      blankNavResolve: null,
+    };
+    this.lockedContexts.set(browserContextId, lockEntry);
+
+    let newId = null;
+    try {
+      const created = await this.sendCdp('Target.createTarget', {
+        url: 'about:blank',
+        browserContextId,
+      }, null, 5000);
+      newId = created?.targetId;
+      if (!newId) throw new ManagedBrowserError(502, 'MB_LAUNCH_FAILED', '无法在隔离上下文创建本地预览标签页');
+
+      lockEntry.tabId = newId;
+      this.lockedTabs.set(newId, lockEntry);
+      this._pendingOpenTabIds.add(newId);
+
+      const deadline = Date.now() + 4000;
+      while (!this.tabs.has(newId) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      if (!this.tabs.has(newId)) {
+        const att = await this.sendCdp('Target.attachToTarget', { targetId: newId, flatten: true });
+        await this._setupAttachedSession(att.sessionId, {
+          targetId: newId,
+          type: 'page',
+          browserContextId,
+          url: 'about:blank',
+          title: '',
+        }, false);
+      }
+
+      const tab = this.tabs.get(newId);
+      lockEntry.sessionId = tab.sessionId;
+      if (!lockEntry.lockScriptId) {
+        const added = await this.sendCdp('Page.addScriptToEvaluateOnNewDocument', {
+          source: LOCK_CAGE_FREEZE_SCRIPT,
+        }, tab.sessionId, 3000).catch(() => null);
+        if (added?.identifier) lockEntry.lockScriptId = added.identifier;
+      }
+
+      this.activeTabId = newId;
+      await this.sendCdp('Target.activateTarget', { targetId: newId }).catch(() => {});
+      await this.markInitialBlankPlaceholder(newId);
+
+      // 锁定后立即收紧 about:blank 仅允许本地预览源
+      lockEntry.allowBlankOnce = false;
+      await this._navigateAlreadyValidatedTab(tab, localSess.previewUrl, false);
+      await this.refreshTabMetadata(tab);
+      this._notifyActiveTabChanged();
+      return tab;
+    } catch (err) {
+      this.lockedContexts.delete(browserContextId);
+      if (newId) {
+        this.lockedTabs.delete(newId);
+        this.tabs.delete(newId);
+      }
+      await this.sendCdp('Target.disposeBrowserContext', { browserContextId }, null, 3000).catch(() => {});
+      throw err;
+    } finally {
+      if (newId) this._pendingOpenTabIds.delete(newId);
+    }
+  }
+
+  /** r347: 抗 beforeunload 两段式原子切离并销毁隔离 BrowserContext + 释放本地静态端口。 */
+  async _detachLockedTab(lockEntry) {
+    if (!lockEntry) return;
+    lockEntry.detaching = true;
+    lockEntry.allowBlankOnce = true;
+
+    // 阶段 1：保持零外连拦截不变，导航 about:blank 触发旧文档销毁并自动接管 beforeunload 弹窗（1500ms 硬超时）
+    if (lockEntry.sessionId && !this.closed) {
+      await new Promise((resolve) => {
+        let done = false;
+        const fin = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          lockEntry.blankNavResolve = null;
+          resolve();
+        };
+        lockEntry.blankNavResolve = fin;
+        const timer = setTimeout(fin, LOCKED_DETACH_TIMEOUT_MS);
+        timer.unref?.();
+        void this.sendCdp('Page.navigate', { url: 'about:blank' }, lockEntry.sessionId, LOCKED_DETACH_TIMEOUT_MS)
+          .catch(() => fin());
+      });
+    }
+
+    // 阶段 2：无论阶段 1 正常完成或超时，清理冻结脚本、释放本地静态端口并销毁独立 BrowserContext
+    if (lockEntry.sessionId && lockEntry.lockScriptId && !this.closed) {
+      await this.sendCdp('Page.removeScriptToEvaluateOnNewDocument', {
+        identifier: lockEntry.lockScriptId,
+      }, lockEntry.sessionId, 1500).catch(() => {});
+    }
+    if (lockEntry.localSessionId) {
+      await destroyLocalFilePreviewSession(lockEntry.localSessionId).catch(() => {});
+    }
+    this.lockedContexts.delete(lockEntry.browserContextId);
+    if (lockEntry.tabId) {
+      this.lockedTabs.delete(lockEntry.tabId);
+      this._handleTabDestroyed(lockEntry.tabId);
+    }
+    if (!this.closed) {
+      await this.sendCdp('Target.disposeBrowserContext', {
+        browserContextId: lockEntry.browserContextId,
+      }, null, 3000).catch(() => {});
+    }
+  }
+
+  async _navigateAlreadyValidatedTab(tab, targetUrl, expectAboutBlank) {
+    this.invalidateScreenshotCache(tab.tabId);
 
     // 取消该 tab 上任何旧挂起导航
     const prevNav = this.pendingNavs.get(tab.tabId);
@@ -1665,13 +2193,11 @@ class ManagedBrowserInstance {
       };
       this.pendingNavs.set(tab.tabId, navObj);
     });
-    // 防止 waitNav 在 Promise.race 接管前先 reject 触发 unhandledRejection
     waitNav.catch(() => {});
 
     const navCall = this.sendCdp('Page.navigate', { url: targetUrl }, tab.sessionId, NAVIGATE_TIMEOUT_MS + 3000)
       .then((navRes) => {
         if (navRes?.errorText) {
-          // 若是被 Fetch 拦截触发的 BlockedByClient，让 waitNav 抛出权威 403/400 错误
           if (this.pendingNavs.get(tab.tabId) === navObj && !navObj.settled && !navObj.blocked && navRes.errorText !== 'net::ERR_BLOCKED_BY_CLIENT') {
             navObj.settled = true;
             clearTimeout(navObj.timer);
@@ -1703,7 +2229,77 @@ class ManagedBrowserInstance {
     };
   }
 
+  async navigateTab(tabId, rawUrl) {
+    const tab = this.resolveTab(tabId);
+    const currentLock = this.lockedTabs.get(tab.tabId) || null;
+    const targetLocalSess = findLocalFilePreviewSessionByUrl(rawUrl);
+
+    // 情况 1：当前位于本地 HTML 锁定态，显式导航切离至新网址 → 执行两段式原子切离并销毁隔离上下文
+    if (currentLock) {
+      if (targetLocalSess && targetLocalSess.sessionId === currentLock.localSessionId) {
+        return await this._navigateAlreadyValidatedTab(tab, targetLocalSess.previewUrl, false);
+      }
+      if (!targetLocalSess) {
+        const check = await checkTargetUrl(rawUrl, {
+          appPort: appServerPort,
+          extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
+        });
+        if (!check.ok) {
+          throw new ManagedBrowserError(check.status, check.code, check.error);
+        }
+        await this._detachLockedTab(currentLock);
+        const opened = await this.openNewTab(check.normalized);
+        return {
+          ok: true,
+          tabId: opened.tab.tabId,
+          url: opened.tab.url || check.normalized,
+        };
+      }
+      await this._detachLockedTab(currentLock);
+      const lockedTab = await this._openLockedLocalTab(targetLocalSess);
+      return {
+        ok: true,
+        tabId: lockedTab.tabId,
+        url: lockedTab.url || targetLocalSess.previewUrl,
+      };
+    }
+
+    // 情况 2：当前在默认上下文普通标签，但导航目标为本地 HTML 预览地址 → 强制新建独立隔离上下文（绝不复用默认上下文）
+    if (targetLocalSess) {
+      const lockedTab = await this._openLockedLocalTab(targetLocalSess);
+      return {
+        ok: true,
+        tabId: lockedTab.tabId,
+        url: lockedTab.url || targetLocalSess.previewUrl,
+      };
+    }
+
+    // 情况 3：常规外网 / 本地开发服务导航
+    const check = await checkTargetUrl(rawUrl, {
+      appPort: appServerPort,
+      extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
+    });
+    if (!check.ok) {
+      throw new ManagedBrowserError(check.status, check.code, check.error);
+    }
+    return await this._navigateAlreadyValidatedTab(tab, check.normalized, check.isAboutBlank);
+  }
+
   async openNewTab(rawUrl = 'about:blank') {
+    const targetLocalSess = findLocalFilePreviewSessionByUrl(rawUrl);
+    if (targetLocalSess) {
+      const lockedTab = await this._openLockedLocalTab(targetLocalSess);
+      return {
+        ok: true,
+        tab: {
+          tabId: lockedTab.tabId,
+          title: sanitizeSingleLine(lockedTab.title || '', 200),
+          url: lockedTab.url || targetLocalSess.previewUrl,
+          active: true,
+        },
+      };
+    }
+
     const check = await checkTargetUrl(rawUrl || 'about:blank', {
       appPort: appServerPort,
       extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
@@ -1763,6 +2359,7 @@ class ManagedBrowserInstance {
 
   async closeTab(tabId) {
     const tab = this.resolveTab(tabId);
+    const lockEntry = this.lockedTabs.get(tab.tabId) || null;
     let replacementTabId = null;
     // 关末页自动补空白页，保持专属浏览器窗口与会话存活
     if (this.tabs.size <= 1) {
@@ -1770,8 +2367,12 @@ class ManagedBrowserInstance {
       replacementTabId = repl.tab.tabId;
     }
     const prevActive = this.activeTabId;
-    await this.sendCdp('Target.closeTarget', { targetId: tab.tabId });
-    this._handleTabDestroyed(tab.tabId);
+    if (lockEntry) {
+      await this._detachLockedTab(lockEntry);
+    } else {
+      await this.sendCdp('Target.closeTarget', { targetId: tab.tabId });
+      this._handleTabDestroyed(tab.tabId);
+    }
     if (replacementTabId && this.tabs.has(replacementTabId)) {
       this.activeTabId = replacementTabId;
       await this.sendCdp('Target.activateTarget', { targetId: replacementTabId }).catch(() => {});
@@ -1812,12 +2413,25 @@ class ManagedBrowserInstance {
     if (direction === 'back' && targetIdx === 0 && tab.placeholderEntryId !== undefined && tab.placeholderEntryId !== null && entry?.id === tab.placeholderEntryId) {
       return { ok: true, tabId: tab.tabId, navigated: false, reason: 'no-history' };
     }
-    const check = await checkTargetUrl(entry.url || 'about:blank', {
-      appPort: appServerPort,
-      extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
-    });
-    if (!check.ok) {
-      throw new ManagedBrowserError(check.status, check.code, check.error);
+    const entryUrl = entry.url || 'about:blank';
+    const currentLock = this.lockedTabs.get(tab.tabId) || null;
+    let allowedInLock = false;
+    if (currentLock && entryUrl !== 'about:blank') {
+      try {
+        const parsed = new URL(entryUrl);
+        allowedInLock = parsed.protocol === 'http:' && parsed.origin === currentLock.allowedOrigin;
+      } catch {
+        allowedInLock = false;
+      }
+    }
+    if (!allowedInLock) {
+      const check = await checkTargetUrl(entryUrl, {
+        appPort: appServerPort,
+        extraProtectedPorts: collectDynamicProtectedPorts(this.debugPort),
+      });
+      if (!check.ok) {
+        throw new ManagedBrowserError(check.status, check.code, check.error);
+      }
     }
     this.invalidateScreenshotCache(tab.tabId);
     await this.sendCdp('Page.navigateToHistoryEntry', { entryId: entry.id }, tab.sessionId, NAVIGATE_TIMEOUT_MS);
@@ -2737,9 +3351,12 @@ class ManagedBrowserInstance {
         const type = attrOf(el, 'type').toLowerCase();
         if (tag === 'select' || type === 'password' || type === 'hidden') return true;
         if (SENS_AC_RE.test(attrOf(el, 'autocomplete').toLowerCase())) return true;
-        const idVal = String((getId ? callFn.call(getId, el) : el.id) || '');
-        const bag = [idVal, attrOf(el, 'name'), attrOf(el, 'aria-label'), attrOf(el, 'placeholder'), attrOf(el, 'data-testid')].filter(Boolean).join(' ');
-        return SENS_KW_RE.test(bag);
+        if (tag === 'input' || tag === 'textarea' || el.hasAttribute('contenteditable')) {
+          const idVal = String((getId ? callFn.call(getId, el) : el.id) || '');
+          const bag = [idVal, attrOf(el, 'name'), attrOf(el, 'aria-label'), attrOf(el, 'placeholder'), attrOf(el, 'data-testid')].filter(Boolean).join(' ');
+          return SENS_KW_RE.test(bag);
+        }
+        return false;
       };
       const isSensTree = (root) => {
         if (!root || nodeTypeOf(root) !== 1) return false;
@@ -2782,13 +3399,54 @@ class ManagedBrowserInstance {
         }
         return false;
       };
-      const buildSel = (el) => {
+      const buildSingleSeg = (el) => {
         const tag = tagOf(el) || 'div';
-        const idVal = String((getId ? callFn.call(getId, el) : el.id) || '').trim();
+        const idVal = attrOf(el, 'id').trim();
         if (idVal) return tag + '#' + cssEscape(idVal);
-        const rawCls = getClassName ? callFn.call(getClassName, el) : el.className;
-        const cls = typeof rawCls === 'string' ? rawCls.trim().split(/\\s+/).filter(Boolean).slice(0, 2) : [];
+        const dtVal = attrOf(el, 'data-testid').trim();
+        if (dtVal) return tag + '[data-testid="' + dtVal.replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"') + '"]';
+        // r347: 修复 SVG el.className 为 SVGAnimatedString 的既有 Bug，统一走 attrOf(el, 'class')
+        const rawCls = attrOf(el, 'class');
+        const cls = rawCls ? rawCls.trim().split(/\\s+/).filter(Boolean).slice(0, 2) : [];
         return cls.length ? tag + '.' + cls.map((c) => cssEscape(c)).join('.') : tag;
+      };
+      const buildSel = (el) => {
+        const segs = [];
+        let cur = el;
+        for (let depth = 0; cur && nodeTypeOf(cur) === 1 && depth < 4; depth += 1) {
+          const t = tagOf(cur);
+          if (t === 'html' || t === 'body') {
+            if (segs.length === 0) segs.unshift(t);
+            break;
+          }
+          const seg = buildSingleSeg(cur);
+          segs.unshift(seg);
+          if (attrOf(cur, 'id').trim() || attrOf(cur, 'data-testid').trim()) break;
+          cur = parentAcrossShadow(cur);
+        }
+        return segs.join(' > ') || (tagOf(el) || 'div');
+      };
+      const STYLE_PROPS = ${JSON.stringify(COMPUTED_STYLE_WHITELIST)};
+      const extractComputedStyles = (el) => {
+        const out = [];
+        try {
+          const st = getStyle(el);
+          if (!st) return out;
+          for (let i = 0; i < STYLE_PROPS.length && out.length < 17; i += 1) {
+            const prop = STYLE_PROPS[i];
+            let val = '';
+            try { val = String(st.getPropertyValue(prop) || '').trim(); } catch {}
+            if (!val) continue;
+            if ((prop === 'fill' || prop === 'stroke') && (val === 'none' || val === 'rgb(0, 0, 0)') && tagOf(el) !== 'svg' && !(el instanceof SVGElement)) continue;
+            if (prop === 'margin' && val === '0px') continue;
+            if (prop === 'padding' && val === '0px') continue;
+            if (prop === 'border-radius' && val === '0px') continue;
+            if (prop === 'opacity' && val === '1') continue;
+            if (prop === 'border' && /^0px\\b/.test(val)) continue;
+            out.push({ prop, value: val.slice(0, 80) });
+          }
+        } catch {}
+        return out;
       };
 
       const target = nodeTypeOf(this) === 1 ? this : parentAcrossShadow(this);
@@ -2805,6 +3463,7 @@ class ManagedBrowserInstance {
           selector: tag,
           elementLabel: tag,
           snippet: MASK,
+          computedStyles: [],
           sensitive: true,
           isFixed,
           title,
@@ -2812,6 +3471,7 @@ class ManagedBrowserInstance {
         };
       }
       const selector = buildSel(target);
+      const computedStyles = extractComputedStyles(target);
       let snippet = '';
       if (SKIP_TEXT_TAGS.has(tag)) {
         snippet = '';
@@ -2821,8 +3481,9 @@ class ManagedBrowserInstance {
       return {
         tagName: tag,
         selector,
-        elementLabel: selector,
+        elementLabel: buildSingleSeg(target),
         snippet,
+        computedStyles,
         sensitive: false,
         isFixed,
         title,
@@ -2857,9 +3518,19 @@ class ManagedBrowserInstance {
     const docY = isFixed ? aabb.top : (aabb.top + (pageY - offsetY));
     const sensitive = Boolean(val.sensitive);
     const tagName = sanitizeSingleLine(String(val.tagName || 'div'), 32).toLowerCase() || 'div';
-    const selector = sensitive ? tagName : sanitizeSingleLine(String(val.selector || tagName), 200);
+    const rawSel = sensitive ? tagName : sanitizeSingleLine(String(val.selector || tagName), 160);
+    const selector = sensitive ? tagName : truncateUtf8ByCodePoints(rawSel, 160);
     const elementLabel = sensitive ? tagName : sanitizeSingleLine(String(val.elementLabel || selector), 100);
     const snippet = sensitive ? MASKED_SENSITIVE_TEXT : sanitizeMultiline(String(val.snippet || ''), 300);
+    const computedStyles = sensitive || !Array.isArray(val.computedStyles)
+      ? []
+      : val.computedStyles
+        .filter((item) => item && typeof item.prop === 'string' && typeof item.value === 'string' && COMPUTED_STYLE_WHITELIST.includes(item.prop))
+        .slice(0, 17)
+        .map((item) => ({
+          prop: item.prop,
+          value: sanitizeSingleLine(item.value, 80),
+        }));
 
     return {
       kind: 'element',
@@ -2872,11 +3543,341 @@ class ManagedBrowserInstance {
         selector,
         elementLabel,
         snippet,
+        computedStyles,
         sensitive,
         url: sanitizeSingleLine(String(val.url || tab.url || 'about:blank'), 2048),
         title: sanitizeSingleLine(String(val.title || tab.title || ''), 200),
       },
     };
+  }
+
+  /**
+   * r347: 同帧原子截帧命令（capture_annotated_base）
+   * 在单次串行批次中完成：
+   * 1) O(1) 全树节点上限预检（> 30,000 直接 failClosedAll）+ 主帧/同源嵌套 iframe（累加 clientLeft/clientTop）/Open Shadow/闭包 Set<WeakRef> Closed Shadow/跨源 iframe 扫描（敏感候选 > 2,000 直接 failClosedAll）；
+   * 2) 有界 CDP DOM.getDocument({ depth: -1, pierce: true }) 真兜底（防原型篡改与遗漏 Closed Shadow 宿主/跨源 iframe）；
+   * 3) 统一视觉视口 DIP 量纲（viewport = clientSize * scale, vis = (layout - offset) * scale，绝不减 pageX/pageY）外扩 4px 裁剪至视口边界，并与 Page.captureScreenshot 当帧真实像素宽高绑定返回。
+   */
+  captureAnnotatedBase(tabId = null, { dpr: fallbackDpr = 1 } = {}) {
+    const task = this.captureBaseChain.then(
+      () => this._captureAnnotatedBaseImpl(tabId, { dpr: fallbackDpr }),
+      () => this._captureAnnotatedBaseImpl(tabId, { dpr: fallbackDpr }),
+    );
+    this.captureBaseChain = task.catch(() => {});
+    return task;
+  }
+
+  async _captureAnnotatedBaseImpl(tabId = null, { dpr: fallbackDpr = 1 } = {}) {
+    const failClosed = () => ({
+      failClosedAll: true,
+      mimeType: '',
+      imageBase64: '',
+      viewportWidth: 0,
+      viewportHeight: 0,
+      dpr: Number.isFinite(Number(fallbackDpr)) && Number(fallbackDpr) > 0 ? Number(fallbackDpr) : 1,
+      bitmapWidth: 0,
+      bitmapHeight: 0,
+      sensitiveRects: [],
+    });
+
+    const deadline = Date.now() + CAPTURE_BASE_TIMEOUT_MS;
+    const leftMs = () => deadline - Date.now();
+
+    let tab;
+    try {
+      tab = this.resolveTab(tabId);
+    } catch {
+      return failClosed();
+    }
+    const sess = this.sessions.get(tab.sessionId);
+    if (!sess) return failClosed();
+
+    try {
+      await this._ensureDomEnabled(tab);
+      if (leftMs() <= 0) return failClosed();
+
+      const closedEvName = this.closedShadowEvents.get(tab.sessionId) || '';
+
+      // 阶段 1：主帧 + 递归同源子帧 + Open Shadow + 闭包 Set<WeakRef> Closed Shadow + 跨源 iframe 扫描（含 30,000 O(1) 节点预检与 2,000 候选预算）
+      const scanExpr = `(() => {
+        const MAX_NODES = ${CAPTURE_BASE_MAX_DOM_NODES};
+        const MAX_CAND = ${CAPTURE_BASE_MAX_SENSITIVE_CANDIDATES};
+        const CLOSED_EV = ${JSON.stringify(closedEvName)};
+        const SENS_KW_RE = /(?:password|passwd|pwd|secret|token|apikey|api_key|api-key|otp|cvv|cvc|pin|auth|credential|cookie|session|密码|口令|验证码|密钥|令牌)/i;
+        const SENS_AC_RE = /(?:current-password|new-password|one-time-code|cc-[a-z-]+)/i;
+
+        let totalNodes = 0;
+        let candCount = 0;
+        let failClosed = false;
+        const layoutRects = [];
+
+        const isSensEl = (el) => {
+          if (!el || el.nodeType !== 1) return false;
+          const tag = String(el.tagName || '').toLowerCase();
+          if (tag === 'select') return true;
+          if (tag === 'input') {
+            const tp = String(el.getAttribute('type') || '').toLowerCase();
+            if (tp === 'password' || tp === 'hidden') return true;
+          }
+          if (tag === 'input' || tag === 'textarea' || el.hasAttribute('contenteditable')) {
+            const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+            if (ac && SENS_AC_RE.test(ac)) return true;
+            const bag = [
+              el.getAttribute('id') || '',
+              el.getAttribute('name') || '',
+              el.getAttribute('aria-label') || '',
+              el.getAttribute('placeholder') || '',
+              el.getAttribute('data-testid') || '',
+            ].filter(Boolean).join(' ');
+            if (bag && SENS_KW_RE.test(bag)) return true;
+          }
+          return false;
+        };
+
+        const pushRect = (r, offX, offY) => {
+          if (!r || !(r.width > 0 && r.height > 0)) return;
+          layoutRects.push({
+            left: r.left + offX,
+            top: r.top + offY,
+            width: r.width,
+            height: r.height,
+          });
+        };
+
+        const scanDoc = (doc, win, offX, offY, depth) => {
+          if (failClosed || !doc || depth > 8) return;
+          const all = doc.getElementsByTagName('*');
+          totalNodes += all.length;
+          if (totalNodes > MAX_NODES) {
+            failClosed = true;
+            return;
+          }
+
+          // 读取闭包 Set<WeakRef<Element>> 追踪到的闭合 Shadow 宿主
+          if (CLOSED_EV && win) {
+            try {
+              const detail = { overflowed: false, count: 0, rects: [] };
+              win.dispatchEvent(new CustomEvent(CLOSED_EV, { detail }));
+              if (detail.overflowed) {
+                failClosed = true;
+                return;
+              }
+              candCount += Number(detail.count) || 0;
+              if (candCount > MAX_CAND) {
+                failClosed = true;
+                return;
+              }
+              if (Array.isArray(detail.rects)) {
+                for (let i = 0; i < detail.rects.length; i += 1) {
+                  pushRect(detail.rects[i], offX, offY);
+                }
+              }
+            } catch {}
+          }
+
+          const scanRoot = (root) => {
+            if (failClosed || !root) return;
+            const els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+            if (root !== doc) {
+              totalNodes += els.length;
+              if (totalNodes > MAX_NODES) {
+                failClosed = true;
+                return;
+              }
+            }
+            for (let i = 0; i < els.length; i += 1) {
+              const el = els[i];
+              const tag = String(el.tagName || '').toLowerCase();
+              if (tag === 'iframe' || tag === 'object' || tag === 'embed') {
+                candCount += 1;
+                if (candCount > MAX_CAND) { failClosed = true; return; }
+                let childDoc = null;
+                let childWin = null;
+                if (tag === 'iframe') {
+                  try {
+                    childDoc = el.contentDocument;
+                    childWin = el.contentWindow;
+                  } catch {
+                    childDoc = null;
+                  }
+                }
+                if (childDoc && childDoc.documentElement) {
+                  // 同源子帧：递归累加外层 iframe 的 left + clientLeft 与 top + clientTop
+                  const ir = el.getBoundingClientRect();
+                  const nextOffX = offX + ir.left + (el.clientLeft || 0);
+                  const nextOffY = offY + ir.top + (el.clientTop || 0);
+                  scanDoc(childDoc, childWin, nextOffX, nextOffY, depth + 1);
+                  if (failClosed) return;
+                } else {
+                  // 跨源 iframe 或不可访问嵌套对象：整框标敏遮蔽
+                  try { pushRect(el.getBoundingClientRect(), offX, offY); } catch {}
+                }
+              } else if (isSensEl(el)) {
+                candCount += 1;
+                if (candCount > MAX_CAND) { failClosed = true; return; }
+                try { pushRect(el.getBoundingClientRect(), offX, offY); } catch {}
+              }
+              if (el.shadowRoot) {
+                scanRoot(el.shadowRoot);
+                if (failClosed) return;
+              }
+            }
+          };
+
+          scanRoot(doc);
+        };
+
+        scanDoc(document, window, 0, 0, 0);
+        return { failClosed, totalNodes, candCount, layoutRects };
+      })()`;
+
+      const scanRes = await this.sendCdp('Runtime.evaluate', {
+        expression: scanExpr,
+        returnByValue: true,
+      }, tab.sessionId, Math.max(100, leftMs()));
+
+      const scanned = scanRes?.result?.value;
+      if (!scanned || scanned.failClosed || leftMs() <= 0) {
+        return failClosed();
+      }
+
+      const layoutRects = Array.isArray(scanned.layoutRects) ? [...scanned.layoutRects] : [];
+      let totalCandCount = Number(scanned.candCount) || 0;
+
+      // 阶段 2：强制有界 CDP DOM.getDocument({ depth: -1, pierce: true }) 兜底（硬性 Fail-Closed，抗 JS 原型篡改并覆盖子帧闭合 Shadow/跨源/高敏控件）
+      if (scanned.totalNodes > CAPTURE_BASE_MAX_DOM_NODES || leftMs() <= 150) {
+        return failClosed();
+      }
+      const docRes = await this.sendCdp('DOM.getDocument', {
+        depth: -1,
+        pierce: true,
+      }, tab.sessionId, Math.max(100, Math.min(leftMs(), 900)));
+
+      if (!docRes?.root || leftMs() <= 0) return failClosed();
+
+      const cdpScan = collectCdpFallbackSensitiveBoxIds(docRes.root, {
+        maxNodes: CAPTURE_BASE_MAX_DOM_NODES,
+        maxCandidates: CAPTURE_BASE_MAX_SENSITIVE_CANDIDATES,
+      });
+      if (cdpScan.failClosed) return failClosed();
+      const extraBoxIds = cdpScan.extraBoxIds;
+
+      if (Math.max(totalCandCount, extraBoxIds.length) > CAPTURE_BASE_MAX_SENSITIVE_CANDIDATES) {
+        return failClosed();
+      }
+
+      // 对主帧闭合 Shadow 宿主、跨源 iframe 及子帧敏感兜底对应的外层 iframe 分批并发拉取 DOM.getBoxModel（与 getBoundingClientRect 同属 layout-viewport 坐标）
+      // 仅对明确无渲染盒的 CDP 协议错误安全跳过；任何超时或 CDP/传输异常强制 Fail-Closed
+      const NO_LAYOUT_BOX_RE = /Could not compute box model|Node does not have a layout object/i;
+      const uniqBoxIds = [...new Set(extraBoxIds)];
+      const BATCH_SIZE = 16;
+      for (let i = 0; i < uniqBoxIds.length; i += BATCH_SIZE) {
+        if (leftMs() <= 80) return failClosed();
+        const batch = uniqBoxIds.slice(i, i + BATCH_SIZE);
+        const timeoutMs = Math.max(50, Math.min(leftMs(), 300));
+        let batchFailed = false;
+        const models = await Promise.all(
+          batch.map((bid) => this.sendCdp('DOM.getBoxModel', { backendNodeId: bid }, tab.sessionId, timeoutMs).catch((err) => {
+            const msg = String(err?.message || err || '');
+            if (NO_LAYOUT_BOX_RE.test(msg)) return null;
+            batchFailed = true;
+            return null;
+          })),
+        );
+        if (batchFailed) return failClosed();
+        for (const bm of models) {
+          const q = bm?.model?.border || bm?.model?.content;
+          if (Array.isArray(q) && q.length >= 8) {
+            const minX = Math.min(q[0], q[2], q[4], q[6]);
+            const maxX = Math.max(q[0], q[2], q[4], q[6]);
+            const minY = Math.min(q[1], q[3], q[5], q[7]);
+            const maxY = Math.max(q[1], q[3], q[5], q[7]);
+            if (maxX > minX && maxY > minY) {
+              layoutRects.push({ left: minX, top: minY, width: maxX - minX, height: maxY - minY });
+            }
+          }
+        }
+      }
+
+      if (leftMs() <= 0) return failClosed();
+
+      // 阶段 3：同帧原子读取视觉视口量纲并捕获当前帧位图
+      const [metrics, shot] = await Promise.all([
+        this.sendCdp('Page.getLayoutMetrics', {}, tab.sessionId, Math.max(80, leftMs())),
+        this.sendCdp('Page.captureScreenshot', {
+          format: 'jpeg',
+          quality: 85,
+          fromSurface: true,
+        }, tab.sessionId, Math.max(80, leftMs())),
+      ]);
+
+      if (leftMs() <= 0) return failClosed();
+
+      const imageBase64 = typeof shot?.data === 'string' ? shot.data : '';
+      if (!imageBase64) return failClosed();
+      const jpegBuf = Buffer.from(imageBase64, 'base64');
+      const dims = parseJpegDimensions(jpegBuf);
+      if (!dims || !(dims.width > 0 && dims.height > 0)) return failClosed();
+
+      const vv = metrics?.cssVisualViewport || metrics?.visualViewport || {};
+      const scale = Number(vv.scale) > 0 && Number.isFinite(Number(vv.scale)) ? Number(vv.scale) : 1;
+      const offsetX = Number.isFinite(Number(vv.offsetX)) ? Number(vv.offsetX) : 0;
+      const offsetY = Number.isFinite(Number(vv.offsetY)) ? Number(vv.offsetY) : 0;
+      const clientW = Number(vv.clientWidth);
+      const clientH = Number(vv.clientHeight);
+
+      // 锁定同一视觉视口 DIP 量纲：viewport = clientSize * scale, vis = (layout - offset) * scale（绝不减 pageX/pageY）
+      const viewportWidth = Number.isFinite(clientW) && clientW > 0 ? clientW * scale : 0;
+      const viewportHeight = Number.isFinite(clientH) && clientH > 0 ? clientH * scale : 0;
+      if (!(viewportWidth > 0 && viewportHeight > 0)) return failClosed();
+
+      // 将所有敏感框统一转换至视觉视口 DIP、外扩 4px 裁剪至视口并仅去重高度重合项（不合并不同独立区域）
+      const rawSensitive = [];
+      for (const r of layoutRects) {
+        const x1 = Math.max(0, Math.floor((r.left - offsetX) * scale - 4));
+        const y1 = Math.max(0, Math.floor((r.top - offsetY) * scale - 4));
+        const x2 = Math.min(viewportWidth, Math.ceil((r.left + r.width - offsetX) * scale + 4));
+        const y2 = Math.min(viewportHeight, Math.ceil((r.top + r.height - offsetY) * scale + 4));
+        if (x2 > x1 && y2 > y1) {
+          rawSensitive.push({ left: x1, top: y1, width: x2 - x1, height: y2 - y1 });
+        }
+      }
+
+      const sensitiveRects = [];
+      for (const r of rawSensitive) {
+        const dup = sensitiveRects.some((ex) => {
+          const ix1 = Math.max(ex.left, r.left);
+          const iy1 = Math.max(ex.top, r.top);
+          const ix2 = Math.min(ex.left + ex.width, r.left + r.width);
+          const iy2 = Math.min(ex.top + ex.height, r.top + r.height);
+          if (ix2 <= ix1 || iy2 <= iy1) return false;
+          const inter = (ix2 - ix1) * (iy2 - iy1);
+          const areaA = ex.width * ex.height;
+          const areaB = r.width * r.height;
+          const union = areaA + areaB - inter;
+          return union > 0 && (inter / union) >= 0.85;
+        });
+        if (!dup) sensitiveRects.push(r);
+      }
+
+      const derivedDpr = Number.isFinite(Number(fallbackDpr)) && Number(fallbackDpr) > 0
+        ? Number(fallbackDpr)
+        : Math.max(1, Math.round((dims.width / viewportWidth) * 100) / 100);
+
+      return {
+        failClosedAll: false,
+        mimeType: 'image/jpeg',
+        imageBase64,
+        viewportWidth,
+        viewportHeight,
+        dpr: derivedDpr,
+        bitmapWidth: dims.width,
+        bitmapHeight: dims.height,
+        sensitiveRects,
+      };
+    } catch {
+      return failClosed();
+    }
   }
 
   /**
@@ -2962,9 +3963,12 @@ class ManagedBrowserInstance {
         const type = attrOf(el, 'type').toLowerCase();
         if (tag === 'select' || type === 'password' || type === 'hidden') return true;
         if (SENS_AC_RE.test(attrOf(el, 'autocomplete').toLowerCase())) return true;
-        const idVal = String((getId ? callFn.call(getId, el) : el.id) || '');
-        const bag = [idVal, attrOf(el, 'name'), attrOf(el, 'aria-label'), attrOf(el, 'placeholder'), attrOf(el, 'data-testid')].filter(Boolean).join(' ');
-        return SENS_KW_RE.test(bag);
+        if (tag === 'input' || tag === 'textarea' || el.hasAttribute('contenteditable')) {
+          const idVal = String((getId ? callFn.call(getId, el) : el.id) || '');
+          const bag = [idVal, attrOf(el, 'name'), attrOf(el, 'aria-label'), attrOf(el, 'placeholder'), attrOf(el, 'data-testid')].filter(Boolean).join(' ');
+          return SENS_KW_RE.test(bag);
+        }
+        return false;
       };
       const isSensAncestors = (node) => {
         let cur = asElement(node);
@@ -3358,6 +4362,7 @@ async function spawnAndAttachBrowser({
       '--no-default-browser-check',
       '--disable-sync',
       '--no-service-autorun',
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     ];
     if (mode === 'embedded') {
       args.push('--headless=new');
@@ -3668,14 +4673,19 @@ export async function launchManagedBrowser(body = {}) {
 
   let normalizedUrl = null;
   if (body.url !== undefined && body.url !== null && body.url !== '') {
-    const check = await checkTargetUrl(body.url, {
-      appPort: appServerPort,
-      extraProtectedPorts: collectDynamicProtectedPorts(),
-    });
-    if (!check.ok) {
-      throw new ManagedBrowserError(check.status, check.code, check.error);
+    const localSess = findLocalFilePreviewSessionByUrl(body.url);
+    if (localSess) {
+      normalizedUrl = localSess.previewUrl;
+    } else {
+      const check = await checkTargetUrl(body.url, {
+        appPort: appServerPort,
+        extraProtectedPorts: collectDynamicProtectedPorts(),
+      });
+      if (!check.ok) {
+        throw new ManagedBrowserError(check.status, check.code, check.error);
+      }
+      normalizedUrl = check.normalized;
     }
-    normalizedUrl = check.normalized;
   }
 
   // closing 态循环等待收束后重抢槽位

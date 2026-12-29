@@ -462,14 +462,18 @@ export function TerminalPanel() {
       clearTimeout(injectNoticeTimerRef.current);
       injectNoticeTimerRef.current = null;
     }
-    window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
-      detail: {
-        text,
-        append: true,
-        mode: 'append',
-        targetKey: route.targetKey,
-      },
-    }));
+    // r347: 终端注入上下文统一升级为输入框折叠芯片，绝不向文本框倾倒大段终端原始日志
+    const cwdValue = tabMeta?.kind === 'ssh' ? '' : (tabMeta?.cwd || scopeCwdRef.current || '');
+    useStore.getState().addDraftContextChip(route.targetKey, {
+      kind: 'terminal',
+      title: tabLabel,
+      subtitle: ctx.source === 'selection' ? '选中终端输出' : '最近终端输出',
+      filePath: cwdValue,
+      snippet: String(ctx.content || '').slice(0, 4000),
+    });
+    try {
+      window.dispatchEvent(new CustomEvent('cgui:focus-composer', { detail: { key: route.targetKey } }));
+    } catch { /* ignore */ }
     setInjectedFlash(true);
     if (injectFlashTimerRef.current) clearTimeout(injectFlashTimerRef.current);
     injectFlashTimerRef.current = setTimeout(() => {

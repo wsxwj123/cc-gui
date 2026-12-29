@@ -80,6 +80,7 @@ import tunnelRoutes from './routes/tunnel.js'; // r335 加密公网隧道控制�
 import remoteHostsRoutes from './routes/remote-hosts.js'; // r335 远程主机 SSH 管理
 import webPreviewRoutes from './routes/web-preview.js'; // r331 本地网页预览控制路由
 import { isActivePreviewProxyOrigin, shutdownWebPreviewProxy } from './services/web-preview-proxy.js';
+import { shutdownLocalFilePreviews } from './services/local-file-preview.js';
 import managedBrowserRoutes, {
   managedBrowserInternalMcpRouter,
   managedBrowserPreGate,
@@ -1644,6 +1645,7 @@ registerShutdownTask('queued-release', () => releaseQueuedForShutdown(queueShutd
 registerShutdownTask('automations-scheduler', stopAutomationsScheduler, { phase: 'kill' });
 registerShutdownTask('gemini-proxy', () => stopGeminiProxy(), { phase: 'release' });
 registerShutdownTask('web-preview-proxy', () => shutdownWebPreviewProxy(), { phase: 'release' });
+registerShutdownTask('local-file-preview', () => shutdownLocalFilePreviews(), { phase: 'release' });
 registerShutdownTask('cli-installer', shutdownCliInstaller, { phase: 'kill' });
 registerShutdownTask('skills-stage-cleanup', cleanupAllSkillStagesSync, { phase: 'kill' });
 registerShutdownTask('managed-browser-canvas-ws', shutdownManagedBrowserCanvasWs, { phase: 'release' });

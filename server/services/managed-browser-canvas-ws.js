@@ -762,6 +762,45 @@ async function handleAuthenticatedMessage(ws, rawData, isBinary) {
     return;
   }
 
+  if (type === 'capture_annotated_base') {
+    if (!Number.isInteger(msg.seq) || msg.seq <= 0) {
+      sendError(ws, 'MB_INVALID_INPUT', 'capture_annotated_base.seq 必须为正整数');
+      return;
+    }
+    if (!inspectLimiter.allow()) {
+      sendError(ws, 'MB_RATE_LIMITED', '同帧截帧请求频率超限 (20/s)');
+      return;
+    }
+    const seq = msg.seq;
+    const reqDpr = currentViewport?.dpr || 1;
+    void inst.captureAnnotatedBase(null, { dpr: reqDpr }).then((result) => {
+      if (activeCanvasWs === ws && ws.readyState === WebSocket.OPEN) {
+        sendJson(ws, {
+          type: 'capture_annotated_base_result',
+          seq,
+          ...result,
+        });
+      }
+    }).catch(() => {
+      if (activeCanvasWs === ws && ws.readyState === WebSocket.OPEN) {
+        sendJson(ws, {
+          type: 'capture_annotated_base_result',
+          seq,
+          failClosedAll: true,
+          mimeType: '',
+          imageBase64: '',
+          viewportWidth: 0,
+          viewportHeight: 0,
+          dpr: reqDpr,
+          bitmapWidth: 0,
+          bitmapHeight: 0,
+          sensitiveRects: [],
+        });
+      }
+    });
+    return;
+  }
+
   sendError(ws, 'MB_INVALID_INPUT', `不支持的画布消息类型: ${type}`);
 }
 

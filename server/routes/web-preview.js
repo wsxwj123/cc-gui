@@ -27,6 +27,12 @@ import {
   isActivePreviewProxyOrigin,
   resolveAndVerifyTargetLoopback,
 } from '../services/web-preview-proxy.js';
+import {
+  createLocalFilePreviewSession,
+  destroyLocalFilePreviewSession,
+  getActiveLocalFilePreviewPorts,
+  isActiveLocalFilePreviewOrigin,
+} from '../services/local-file-preview.js';
 
 const router = Router();
 const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true });
@@ -64,6 +70,9 @@ function collectDynamicProtectedPorts(req, parentPort) {
   try { pushPort(getGeminiProxyPort()); } catch {}
   try { pushPort(getPreviewProxyPort()); } catch {}
   try {
+    for (const lfPort of getActiveLocalFilePreviewPorts()) pushPort(lfPort);
+  } catch {}
+  try {
     for (const mbPort of getActiveManagedBrowserDebugPorts()) pushPort(mbPort);
   } catch {}
   return ports;
@@ -72,7 +81,7 @@ function collectDynamicProtectedPorts(req, parentPort) {
 function sendJsonError(res, status, code, error) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  if (status === 413 || status === 415) {
+  if (status === 413 || status === 415 || status === 429) {
     res.setHeader('Connection', 'close');
   }
   return res.status(status).json({ ok: false, code, error });
@@ -98,7 +107,7 @@ function hasEdgeProxyMarkerHeaders(req) {
  */
 function requireLocalAndParentOrigin(req, res, next) {
   res.setHeader('Cache-Control', 'no-store');
-  if (req.headers?.origin && isActivePreviewProxyOrigin(req.headers.origin)) {
+  if (req.headers?.origin && (isActivePreviewProxyOrigin(req.headers.origin) || isActiveLocalFilePreviewOrigin(req.headers.origin))) {
     return sendJsonError(res, 403, 'PREVIEW_LOCAL_ONLY', '本地网页预览接口拒绝来自预览隔离代理源的嵌套访问');
   }
   const rawSfs = req.headers?.['sec-fetch-site'];
@@ -289,5 +298,41 @@ router.get('/web-preview/status', requireLocalAndParentOrigin, (req, res) => {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   return res.status(200).json(statusPayload);
 });
+
+// r347: POST /api/web-preview/local-file — 启动已登记工作区本地 HTML 只读隔离预览会话
+router.post(
+  '/web-preview/local-file',
+  requireLocalAndParentOrigin,
+  readStrictPreviewJsonBody({ allowEmpty: false }),
+  async (req, res) => {
+    const created = await createLocalFilePreviewSession({
+      filePath: req.body?.filePath,
+      workspaceRoot: req.body?.workspaceRoot,
+    });
+    if (!created.ok) {
+      return sendJsonError(res, created.status, created.code, created.error);
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    return res.status(200).json(created);
+  },
+);
+
+// r347: DELETE /api/web-preview/local-file — 按显式 sessionId 精准释放本地 HTML 隔离预览会话
+router.delete(
+  '/web-preview/local-file',
+  requireLocalAndParentOrigin,
+  readStrictPreviewJsonBody({ allowEmpty: false }),
+  async (req, res) => {
+    const rawId = req.body?.sessionId;
+    if (typeof rawId !== 'string' || rawId.trim() === '') {
+      return sendJsonError(res, 400, 'PREVIEW_INVALID_INPUT', 'DELETE /api/web-preview/local-file 必须提供非空字符串 sessionId');
+    }
+    const result = await destroyLocalFilePreviewSession(rawId.trim());
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    return res.status(200).json(result);
+  },
+);
 
 export default router;

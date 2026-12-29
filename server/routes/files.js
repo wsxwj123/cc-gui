@@ -1342,8 +1342,10 @@ async function handleFilesRead(req, res) {
       return res.json({ path: real, size: 0, content: '', truncated: false, binary: false });
     }
 
-    // Read first MAX_PREVIEW_BYTES; sniff for binary by NUL byte.
-    const buf = Buffer.alloc(Math.min(st.size, MAX_PREVIEW_BYTES));
+    // Read first preview cap; sniff for binary by NUL byte.
+    // r347: 本地 .html/.htm 沙箱预览放宽至 1 MiB，避免 512 KiB+ 内联 SVG 在注释中段被腰斩为半截伪小图。
+    const previewCap = /\.html?$/i.test(real) ? (1024 * 1024) : MAX_PREVIEW_BYTES;
+    const buf = Buffer.alloc(Math.min(st.size, previewCap));
     const fd = await (await import('node:fs/promises')).open(real, 'r');
     let bytesRead = 0;
     try {

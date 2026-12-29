@@ -12,6 +12,31 @@ export const MAX_LABEL_LEN = 80;
 export const MAX_TEXT_LEN = 300;
 export const MAX_OUTER_HTML_LEN = 1500;
 export const MAX_DATA_URI_LEN = 128;
+export const MAX_SVG_XML_BYTES = 512 * 1024;
+export const MAX_SVG_CANVAS_EDGE = 640;
+export const MAX_SVG_CROP_LONG_EDGE = 320;
+export const MAX_SVG_CROP_DATAURL_BYTES = 165 * 1024;
+export const MAX_COMPUTED_STYLES_COUNT = 17;
+
+export const COMPUTED_STYLE_WHITELIST = Object.freeze([
+  'display',
+  'position',
+  'width',
+  'height',
+  'color',
+  'background-color',
+  'font-family',
+  'font-size',
+  'font-weight',
+  'line-height',
+  'padding',
+  'margin',
+  'border',
+  'border-radius',
+  'opacity',
+  'fill',
+  'stroke',
+]);
 
 const DEFAULT_ACCENT = '#2563eb';
 const SAFE_ACCENT_RE = /^(?:#[0-9A-Fa-f]{3}|#[0-9A-Fa-f]{6}|rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*\)|rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*(?:0|1|0?\.\d+)\s*\))$/;
@@ -268,15 +293,43 @@ export function sanitizePickerSelection(payload) {
   const text = cleanMultiline(payload.text || '', MAX_TEXT_LEN);
   const outerHTML = cleanMultiline(payload.outerHTML || '', MAX_OUTER_HTML_LEN);
   const rect = sanitizeRect(payload.rect);
+  const sensitive = payload.sensitive === true;
+
+  let computedStyles = [];
+  if (!sensitive && Array.isArray(payload.computedStyles)) {
+    const allowed = new Set(COMPUTED_STYLE_WHITELIST);
+    for (let i = 0; i < payload.computedStyles.length && computedStyles.length < MAX_COMPUTED_STYLES_COUNT; i += 1) {
+      const it = payload.computedStyles[i];
+      if (!it || typeof it !== 'object') continue;
+      const prop = cleanSingleLine(it.prop || '', 40).toLowerCase();
+      const value = cleanSingleLine(it.value || '', 80);
+      if (prop && value && allowed.has(prop)) {
+        computedStyles.push({ prop, value });
+      }
+    }
+  }
 
   return {
     tagName: tagName || 'element',
-    selector,
-    label: label || selector,
+    selector: sensitive ? (tagName || 'element') : selector,
+    label: sensitive ? (tagName || 'element') : (label || selector),
     text,
     outerHTML,
     rect,
+    sensitive,
+    computedStyles,
   };
+}
+
+/** 宿主侧校验来自沙箱的纯 SVG 局部裁图消息（仅放行合法 PNG dataUrl 且 <= 165 KiB）。 */
+export function sanitizePickerSvgCrop(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const selector = cleanSingleLine(payload.selector || '', MAX_SELECTOR_LEN);
+  const dataUrl = typeof payload.dataUrl === 'string' ? payload.dataUrl.trim() : '';
+  if (!selector || !dataUrl) return null;
+  if (dataUrl.length > MAX_SVG_CROP_DATAURL_BYTES) return null;
+  if (!/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(dataUrl)) return null;
+  return { selector, dataUrl };
 }
 
 export function sanitizePickerAnchorRect(payload) {
@@ -428,6 +481,7 @@ try{
   var getCurrentScript=getterOf(Document.prototype,'currentScript');
 
   var callGetAttribute=uncurry(Element.prototype.getAttribute);
+  var callGetAttributeNames=(typeof Element!=='undefined'&&Element.prototype&&typeof Element.prototype.getAttributeNames==='function')?uncurry(Element.prototype.getAttributeNames):null;
   var callGetBoundingClientRect=uncurry(Element.prototype.getBoundingClientRect);
   var callElQuerySelectorAll=uncurry(Element.prototype.querySelectorAll);
   var getTagName=getterOf(Element.prototype,'tagName');
@@ -454,6 +508,24 @@ try{
 
   var getInputValue=getterOf(HTMLInputElement.prototype,'value');
   var getTextareaValue=getterOf(HTMLTextAreaElement.prototype,'value');
+  var callGetComputedStyle=typeof window.getComputedStyle==='function'?fnBind.call(window.getComputedStyle,window):null;
+  var callStyleGetProp=(typeof CSSStyleDeclaration!=='undefined'&&CSSStyleDeclaration.prototype&&typeof CSSStyleDeclaration.prototype.getPropertyValue==='function')?uncurry(CSSStyleDeclaration.prototype.getPropertyValue):null;
+  var callGetElementById=(typeof Document!=='undefined'&&Document.prototype&&typeof Document.prototype.getElementById==='function')?uncurry(Document.prototype.getElementById):null;
+  var callCreateElement=(typeof Document!=='undefined'&&Document.prototype&&typeof Document.prototype.createElement==='function')?uncurry(Document.prototype.createElement):null;
+  var OrigBlob=typeof window.Blob==='function'?window.Blob:null;
+  var OrigURL=window.URL||window.webkitURL||null;
+  var OrigImage=typeof window.Image==='function'?window.Image:null;
+  var callCreateObjectUrl=(OrigURL&&typeof OrigURL.createObjectURL==='function')?fnBind.call(OrigURL.createObjectURL,OrigURL):null;
+  var callRevokeObjectUrl=(OrigURL&&typeof OrigURL.revokeObjectURL==='function')?fnBind.call(OrigURL.revokeObjectURL,OrigURL):null;
+  var STYLE_WHITELIST=${safeInlineJson(COMPUTED_STYLE_WHITELIST)};
+  var SVG_ALLOWED_TAGS={'svg':1,'g':1,'path':1,'rect':1,'circle':1,'ellipse':1,'line':1,'polyline':1,'polygon':1,'text':1,'tspan':1,'defs':1,'lineargradient':1,'radialgradient':1,'stop':1,'clippath':1,'mask':1,'pattern':1,'symbol':1,'use':1,'a':1,'title':1,'desc':1,'style':1,'image':1,'filter':1,'fegaussianblur':1,'feoffset':1,'feblend':1,'fecolormatrix':1,'femerge':1,'femergenode':1,'feflood':1,'fecomposite':1,'feimage':1};
+  var SVG_SAFE_ATTRS=['id','class','viewBox','width','height','x','y','x1','y1','x2','y2','cx','cy','r','rx','ry','d','points','fill','fill-opacity','fill-rule','stroke','stroke-width','stroke-opacity','stroke-linecap','stroke-linejoin','stroke-dasharray','stroke-dashoffset','opacity','transform','font-family','font-size','font-weight','text-anchor','dominant-baseline','letter-spacing','dx','dy','offset','stop-color','stop-opacity','gradientUnits','gradientTransform','clip-path','mask','filter','preserveAspectRatio','xmlns','href','xlink:href','style','stdDeviation','in','in2','result','mode','type','values','operator','flood-color','flood-opacity'];
+  var RE_URL_OPEN=/url\\s*\\(/i;
+  var RE_UNSAFE_HASH_CHARS=/[\\s'"()\\\\]/;
+  var RE_CSS_IMPORT=/@import\\b/i;
+  var RE_DATA_IMG_BITMAP=/^\\s*data:image\\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+\\/=\\s]+$/i;
+  var RE_DATA_SVG=/data\\s*:\\s*image\\/svg/i;
+  var RE_DANGEROUS_SCHEME=/^\\s*(?:javascript|vbscript|data):/i;
 
   // 立即获取自身 script 引用，建连后同步自毁
   var ownScript=null;
@@ -897,14 +969,378 @@ try{
     return tag;
   }
 
-  function makeSelectionObj(tagName,selector,label,text,outerHtmlStr,rect){
+  function extractComputedStyles17(el){
+    var out=[];
+    if(!el||!callGetComputedStyle||!callStyleGetProp) return out;
+    try{
+      var cs=callGetComputedStyle(el);
+      if(!cs) return out;
+      for(var i=0;i<STYLE_WHITELIST.length&&out.length<17;i+=1){
+        var prop=STYLE_WHITELIST[i];
+        var val='';
+        try{val=callStrTrim(String(callStyleGetProp(cs,prop)||''));}catch(_e){val='';}
+        if(!val) continue;
+        if((prop==='margin'||prop==='padding'||prop==='border-radius')&&val==='0px') continue;
+        if(prop==='opacity'&&val==='1') continue;
+        if(prop==='border'&&callStrIndexOf(val,'0px ')===0) continue;
+        var item=objCreate(null);
+        item.prop=prop;
+        item.value=val.length>80?callStrSlice(val,0,80):val;
+        callArrPush(out,item);
+      }
+    }catch(_e){}
+    return out;
+  }
+
+  function measureUtf8Bytes(str){
+    if(typeof str!=='string'||!str) return 0;
+    var total=0;
+    for(var i=0;i<str.length;i+=1){
+      var c=callStrCharCodeAt(str,i);
+      if(c<=0x7f) total+=1;
+      else if(c<=0x7ff) total+=2;
+      else if(c>=0xd800&&c<=0xdbff){
+        total+=4;
+        if(i+1<str.length){
+          var n=callStrCharCodeAt(str,i+1);
+          if(n>=0xdc00&&n<=0xdfff) i+=1;
+        }
+      }else{
+        total+=3;
+      }
+    }
+    return total;
+  }
+
+  function isSafeLocalHashRef(rawVal){
+    if(typeof rawVal!=='string') return false;
+    var t=callStrTrim(rawVal);
+    if(t.length<2||callStrCharCodeAt(t,0)!==35) return false;
+    if(origRegExpExec(RE_UNSAFE_HASH_CHARS,t)!==null) return false;
+    return true;
+  }
+
+  function hasUnsafeExternalUrl(val){
+    if(typeof val!=='string'||!val) return false;
+    if(callStrIndexOf(val,'\\\\')>=0) return true;
+    if(origRegExpExec(RE_DATA_SVG,val)!==null) return true;
+    var rest=val;
+    var guard=0;
+    while(rest){
+      var m=origRegExpExec(RE_URL_OPEN,rest);
+      if(!m) break;
+      guard+=1;
+      if(guard>32) return true;
+      var afterOpen=callStrSlice(rest,m.index+m[0].length,rest.length);
+      var closeIdx=callStrIndexOf(afterOpen,')');
+      if(closeIdx<0) return true;
+      var inner=callStrTrim(callStrSlice(afterOpen,0,closeIdx));
+      if(inner.length>=2){
+        var c0=callStrCharCodeAt(inner,0);
+        var cEnd=callStrCharCodeAt(inner,inner.length-1);
+        if((c0===34&&cEnd===34)||(c0===39&&cEnd===39)){
+          inner=callStrTrim(callStrSlice(inner,1,inner.length-1));
+        }
+      }
+      if(!isSafeLocalHashRef(inner)) return true;
+      rest=callStrSlice(afterOpen,closeIdx+1,afterOpen.length);
+    }
+    return false;
+  }
+
+  function sanitizeSvgStyleText(cssText){
+    if(typeof cssText!=='string'||!cssText) return '';
+    // 拒绝任何 CSS 反斜杠转义（如 \\75 rl / @\\69 mport）、@import 及非 #id 外部 url(...)
+    if(callStrIndexOf(cssText,'\\\\')>=0) return '';
+    if(origRegExpExec(RE_CSS_IMPORT,cssText)!==null) return '';
+    if(hasUnsafeExternalUrl(cssText)) return '';
+    return cssText;
+  }
+
+  function findNearestSvgAncestor(el){
+    var cur=el;
+    var depth=0;
+    while(cur&&depth<64){
+      if(getLowerTag(cur)==='svg') return cur;
+      cur=getParentElement?getParentElement(cur):null;
+      depth+=1;
+    }
+    return null;
+  }
+
+  function buildSanitizedSvgXml(svgEl){
+    if(!svgEl) return null;
+    // 1) 前序预扫描原 SVG 子树：真实 UTF-8 字节计数（含全部属性值与文本/注释）+ 仅限本 svg 子树的局部 svgIdMap（按文档首现，绝不查全局 document.getElementById）
+    var rawBytes=0;
+    var rawNodes=0;
+    var svgIdMap=objCreate(null);
+    var rawStack=[svgEl];
+    while(rawStack.length>0){
+      var rn=rawStack.pop();
+      if(!rn) continue;
+      rawNodes+=1;
+      if(rawNodes>4000||rawBytes>${MAX_SVG_XML_BYTES}) return null;
+      var rnt=getNodeType?getNodeType(rn):0;
+      if(rnt===3||rnt===8||rnt===7){
+        var rv=getNodeValue?getNodeValue(rn):'';
+        if(typeof rv==='string') rawBytes+=measureUtf8Bytes(rv);
+        if(rawBytes>${MAX_SVG_XML_BYTES}) return null;
+      }else if(rnt===1){
+        rawBytes+=32;
+        var nodeId=safeAttr(rn,'id');
+        if(nodeId){
+          var trimId=callStrTrim(nodeId);
+          if(trimId&&!callHasOwn(svgIdMap,trimId)) svgIdMap[trimId]=rn;
+        }
+        var attrNames=null;
+        if(callGetAttributeNames){
+          try{attrNames=callGetAttributeNames(rn);}catch(_e){attrNames=null;}
+        }
+        if(attrNames&&typeof attrNames.length==='number'){
+          for(var ai=0;ai<attrNames.length;ai+=1){
+            var aname=attrNames[ai];
+            var aval=safeAttr(rn,aname);
+            if(aval!==null){
+              rawBytes+=measureUtf8Bytes(aname)+measureUtf8Bytes(aval)+4;
+              if(rawBytes>${MAX_SVG_XML_BYTES}) return null;
+            }
+          }
+        }else{
+          for(var si=0;si<SVG_SAFE_ATTRS.length;si+=1){
+            var sname=SVG_SAFE_ATTRS[si];
+            var sval=safeAttr(rn,sname);
+            if(sval!==null){
+              rawBytes+=measureUtf8Bytes(sname)+measureUtf8Bytes(sval)+4;
+              if(rawBytes>${MAX_SVG_XML_BYTES}) return null;
+            }
+          }
+        }
+        var kids=[];
+        var rc=getFirstChild?getFirstChild(rn):null;
+        while(rc){
+          callArrPush(kids,rc);
+          rc=getNextSibling?getNextSibling(rc):null;
+        }
+        for(var ki=kids.length-1;ki>=0;ki-=1){
+          callArrPush(rawStack,kids[ki]);
+        }
+      }
+    }
+
+    // 2) 安全序列化纯 SVG（剥离 PI/注释/foreignObject/script/6类SMIL/外部image&feImage/非#id外链/环与超限use）
+    var parts=[];
+    var useTotal=0;
+    var expandedNodes=0;
+    var aborted=false;
+
+    function validateUseAttrs(useNode){
+      var h1=safeAttr(useNode,'href');
+      var h2=safeAttr(useNode,'xlink:href');
+      var ids=[];
+      if(h1!==null){
+        if(!isSafeLocalHashRef(h1)) return null;
+        var t1=callStrTrim(h1);
+        callArrPush(ids,callStrSlice(t1,1,t1.length));
+      }
+      if(h2!==null){
+        if(!isSafeLocalHashRef(h2)) return null;
+        var t2=callStrTrim(h2);
+        var id2=callStrSlice(t2,1,t2.length);
+        if(ids.length===0||ids[0]!==id2) callArrPush(ids,id2);
+      }
+      return ids.length>0?ids:null;
+    }
+
+    function countUseGraph(targetId,depth,visited){
+      if(depth>2||expandedNodes>2000) return false;
+      if(callHasOwn(visited,targetId)) return false;
+      var refEl=callHasOwn(svgIdMap,targetId)?svgIdMap[targetId]:null;
+      if(!refEl) return true;
+      var nextVis=objCreate(null);
+      for(var k in visited){if(callHasOwn(visited,k)) nextVis[k]=1;}
+      nextVis[targetId]=1;
+      var st=[refEl];
+      while(st.length>0){
+        var cur=st.pop();
+        if(!cur) continue;
+        expandedNodes+=1;
+        if(expandedNodes>2000) return false;
+        if((getNodeType?getNodeType(cur):0)!==1) continue;
+        var ct=getLowerTag(cur);
+        if(ct==='use'){
+          var subIds=validateUseAttrs(cur);
+          if(!subIds) return false;
+          for(var ui=0;ui<subIds.length;ui+=1){
+            if(!countUseGraph(subIds[ui],depth+1,nextVis)) return false;
+          }
+        }
+        var ch=getFirstChild?getFirstChild(cur):null;
+        while(ch){callArrPush(st,ch);ch=getNextSibling?getNextSibling(ch):null;}
+      }
+      return true;
+    }
+
+    function emitNode(node,depth){
+      if(aborted||!node||depth>24) return;
+      expandedNodes+=1;
+      if(expandedNodes>2000){aborted=true;return;}
+      var nt=getNodeType?getNodeType(node):0;
+      if(nt===3){
+        var tv=getNodeValue?getNodeValue(node):'';
+        if(typeof tv==='string'&&tv) callArrPush(parts,escapeHtml(tv,false));
+        return;
+      }
+      if(nt!==1) return;
+      var tag=getLowerTag(node);
+      if(!tag||!callHasOwn(SVG_ALLOWED_TAGS,tag)) return;
+
+      if(tag==='style'){
+        var stParts=[];
+        var sc=getFirstChild?getFirstChild(node):null;
+        while(sc){
+          if((getNodeType?getNodeType(sc):0)===3){
+            var sv=getNodeValue?getNodeValue(sc):'';
+            if(typeof sv==='string') callArrPush(stParts,sv);
+          }
+          sc=getNextSibling?getNextSibling(sc):null;
+        }
+        var cleanCss=sanitizeSvgStyleText(callArrJoin(stParts,''));
+        if(cleanCss) callArrPush(parts,'<style>'+escapeHtml(cleanCss,false)+'</style>');
+        return;
+      }
+
+      var resolvedUseHref='';
+      if(tag==='use'){
+        if(useTotal>=32) return;
+        var useIds=validateUseAttrs(node);
+        if(!useIds) return;
+        for(var ui=0;ui<useIds.length;ui+=1){
+          var vis=objCreate(null);
+          if(!countUseGraph(useIds[ui],1,vis)) return;
+        }
+        resolvedUseHref='#'+useIds[0];
+        useTotal+=1;
+      }
+
+      var resolvedBitmapHref='';
+      if(tag==='image'||tag==='feimage'){
+        var ih1=safeAttr(node,'href');
+        var ih2=safeAttr(node,'xlink:href');
+        var checkedBitmap='';
+        if(ih1!==null){
+          var tIh1=callStrTrim(ih1);
+          if(!tIh1||origRegExpExec(RE_DATA_SVG,tIh1)!==null||origRegExpExec(RE_DATA_IMG_BITMAP,tIh1)===null) return;
+          checkedBitmap=tIh1;
+        }
+        if(ih2!==null){
+          var tIh2=callStrTrim(ih2);
+          if(!tIh2||origRegExpExec(RE_DATA_SVG,tIh2)!==null||origRegExpExec(RE_DATA_IMG_BITMAP,tIh2)===null) return;
+          if(!checkedBitmap) checkedBitmap=tIh2;
+        }
+        if(!checkedBitmap) return;
+        resolvedBitmapHref=checkedBitmap;
+      }
+
+      var open='<'+tag;
+      if(depth===0&&tag==='svg'&&!safeAttr(node,'xmlns')){
+        open+=' xmlns="http://www.w3.org/2000/svg"';
+      }
+      for(var i=0;i<SVG_SAFE_ATTRS.length;i+=1){
+        var an=SVG_SAFE_ATTRS[i];
+        if((an==='href'||an==='xlink:href')&&(tag==='use'||tag==='image'||tag==='feimage')) continue;
+        var av=safeAttr(node,an);
+        if(av===null) continue;
+        var val=callStrTrim(av);
+        if(an==='href'||an==='xlink:href'){
+          if(!isSafeLocalHashRef(val)) continue;
+        }
+        if(an==='style'){
+          val=sanitizeSvgStyleText(val);
+          if(!val) continue;
+        }
+        if(origRegExpExec(RE_DANGEROUS_SCHEME,val)!==null){
+          continue;
+        }
+        if(hasUnsafeExternalUrl(val)) continue;
+        open+=' '+an+'="'+escapeHtml(val,true)+'"';
+      }
+      if(tag==='use'&&resolvedUseHref){
+        open+=' href="'+escapeHtml(resolvedUseHref,true)+'"';
+      }else if((tag==='image'||tag==='feimage')&&resolvedBitmapHref){
+        open+=' href="'+escapeHtml(resolvedBitmapHref,true)+'"';
+      }
+      open+='>';
+      callArrPush(parts,open);
+      var ch=getFirstChild?getFirstChild(node):null;
+      while(ch&&!aborted){
+        emitNode(ch,depth+1);
+        ch=getNextSibling?getNextSibling(ch):null;
+      }
+      callArrPush(parts,'</'+tag+'>');
+    }
+
+    emitNode(svgEl,0);
+    if(aborted) return null;
+    var xml=callArrJoin(parts,'');
+    if(!xml||measureUtf8Bytes(xml)>${MAX_SVG_XML_BYTES}) return null;
+    return xml;
+  }
+
+  function tryRasterizeSvgElement(el,selector){
+    var svgEl=findNearestSvgAncestor(el);
+    if(!svgEl||!OrigBlob||!OrigImage||!callCreateObjectUrl||!callRevokeObjectUrl||!callCreateElement) return;
+    var cleanXml=buildSanitizedSvgXml(svgEl);
+    if(!cleanXml) return;
+    var r=readRect(svgEl);
+    var srcW=numMax(1,numMin(${MAX_SVG_CANVAS_EDGE},numRound(r.width)||240));
+    var srcH=numMax(1,numMin(${MAX_SVG_CANVAS_EDGE},numRound(r.height)||160));
+    var scale=1;
+    var maxEdge=numMax(srcW,srcH);
+    if(maxEdge>${MAX_SVG_CROP_LONG_EDGE}) scale=${MAX_SVG_CROP_LONG_EDGE}/maxEdge;
+    var dstW=numMax(1,numRound(srcW*scale));
+    var dstH=numMax(1,numRound(srcH*scale));
+    try{
+      var blobOpts=objCreate(null);
+      blobOpts.type='image/svg+xml;charset=utf-8';
+      var blob=new OrigBlob([cleanXml],blobOpts);
+      var objUrl=callCreateObjectUrl(blob);
+      var img=new OrigImage();
+      img.onload=function(){
+        try{
+          var cvs=callCreateElement(doc,'canvas');
+          cvs.width=dstW;
+          cvs.height=dstH;
+          var ctx2d=cvs.getContext('2d');
+          if(ctx2d){
+            ctx2d.drawImage(img,0,0,dstW,dstH);
+            var png=cvs.toDataURL('image/png');
+            if(typeof png==='string'&&callStrIndexOf(png,'data:image/png;base64,')===0&&png.length<=${MAX_SVG_CROP_DATAURL_BYTES}){
+              var payload=objCreate(null);
+              payload.selector=selector;
+              payload.dataUrl=png;
+              postToHost('html-picker:svg-crop',payload);
+            }
+          }
+        }catch(_e){}
+        try{callRevokeObjectUrl(objUrl);}catch(_e){}
+      };
+      img.onerror=function(){
+        try{callRevokeObjectUrl(objUrl);}catch(_e){}
+      };
+      img.src=objUrl;
+    }catch(_e){}
+  }
+
+  function makeSelectionObj(tagName,selector,label,text,outerHtmlStr,rect,sensitive,computedStyles){
     var o=objCreate(null);
     o.tagName=tagName.length>32?callStrSlice(tagName,0,32):tagName;
-    o.selector=selector;
-    o.label=label;
+    o.selector=sensitive?o.tagName:selector;
+    o.label=sensitive?o.tagName:label;
     o.text=text;
     o['outerHTML']=outerHtmlStr;
     o.rect=makeRectObj(rect);
+    o.sensitive=!!sensitive;
+    o.computedStyles=sensitive?[]:(computedStyles||[]);
     return o;
   }
 
@@ -922,7 +1358,7 @@ try{
       ceStopped=true;
     }
     if(isSensitiveFormEl(el)){
-      return makeSelectionObj(tagName,selector,label,PLACEHOLDER,'<'+tagName+'>'+PLACEHOLDER+'</'+tagName+'>',rect);
+      return makeSelectionObj(tagName,selector,label,PLACEHOLDER,'<'+tagName+'>'+PLACEHOLDER+'</'+tagName+'>',rect,true,[]);
     }
 
     var nearestForm=tagName==='form'?el:null;
@@ -941,7 +1377,7 @@ try{
           }else if(ancCeLow===''||ancCeLow==='true'||ancCeLow==='plaintext-only'){
             sawActiveCe=true;
             if(isSensitiveFormEl(anc)){
-              return makeSelectionObj(tagName,selector,label,PLACEHOLDER,'<'+tagName+'>'+PLACEHOLDER+'</'+tagName+'>',rect);
+              return makeSelectionObj(tagName,selector,label,PLACEHOLDER,'<'+tagName+'>'+PLACEHOLDER+'</'+tagName+'>',rect,true,[]);
             }
           }
         }
@@ -1077,7 +1513,7 @@ try{
     var finalHtml=scrubValues(rawHtml,secrets);
     if(finalHtml.length>1500) finalHtml=callStrSlice(finalHtml,0,1500);
 
-    return makeSelectionObj(tagName,selector,label,finalText,finalHtml,rect);
+    return makeSelectionObj(tagName,selector,label,finalText,finalHtml,rect,false,extractComputedStyles17(el));
   }
 
   // ── 纯事件采集与宿主物理隔离覆盖层坐标回传（子帧零浮层 DOM / 零 Shadow DOM）─────────
@@ -1171,6 +1607,9 @@ try{
     activeSelector=info.selector;
     syncScrollListeners();
     postToHost('html-picker:selected',info);
+    if(!info.sensitive){
+      tryRasterizeSvgElement(el,info.selector);
+    }
   }
 
   function onPointerMove(ev){

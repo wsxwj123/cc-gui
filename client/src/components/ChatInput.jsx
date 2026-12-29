@@ -6,7 +6,11 @@ import { visiblePlanItems } from '../utils/plan.js';
 import { fetchWorkspaceTrust, onWorkspaceTrustChange, ensureWorkspaceTrusted } from '../utils/workspaceTrust'; // r249a
 import { fetchMcpjsonHint, onMcpjsonChange } from '../utils/mcpjsonApproval.js'; // r249b
 import { repairMojibake, insertTextAtCaret } from '../utils/mojibake.js';
-import { useStore, PERMISSION_MODES, openPaneSessionKeys, resolvePermissionModeFor } from '../stores/sessionStore.js';
+import { useStore, PERMISSION_MODES, openPaneSessionKeys, resolvePermissionModeFor, EMPTY_CONTEXT_CHIPS, waitForPendingCanvasRecompose } from '../stores/sessionStore.js';
+import { ComposerContextChips } from './ComposerContextChips.jsx';
+import { buildContextAwareMessage, guardPlainTextAgainstEnvelope } from '../utils/contextChipEnvelope.js';
+import { canSendAnnotatedMessage } from '../utils/contextChips.js';
+import { uploadAnnotatedBlob } from '../utils/canvasCompose.js';
 import { PermissionPrompt } from './PermissionPrompt.jsx';
 import { CuAccessCard } from './CuAccessCard.jsx';
 import { XsInbox } from './XsInbox.jsx';
@@ -321,6 +325,10 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   const [claimAttachments, setClaimAttachments] = useState(NO_ATTACHMENTS);
   const keyedAttachments = useStore((s) => s.draftAttachments?.[attKey]);
   const attachments = claimMode ? claimAttachments : (keyedAttachments || NO_ATTACHMENTS);
+  const keyedContextChips = useStore((s) => s.draftContextChips?.[attKey]);
+  const draftContextChips = claimMode ? EMPTY_CONTEXT_CHIPS : (keyedContextChips || EMPTY_CONTEXT_CHIPS);
+  const [sendingContext, setSendingContext] = useState(false);
+  const sendingContextRef = useRef(false);
   const attachmentTargetRef = useRef(null);
   attachmentTargetRef.current = { claim: claimMode, key: attKey };
   // 写附件。target 缺省为本窗格此刻显示的会话;上传完成 / 失败按上传开始时记下的 target 写回(见 uploadAttachment)。
@@ -583,6 +591,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         const lost = useStore.getState().takeDraftAttachmentRestoreNotice(restoringKey);
         if (lost > 0) setAttachmentError(draftAttachmentRestoreNotice(lost));
       });
+      useStore.getState().restoreDraftContextChips(restoringKey);
     }
   }, [draftKey, claimDraft?.claimId, claimDraft?.sendable]);
 
@@ -632,7 +641,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       const detail = e?.detail || {};
       const t = detail.text || '';
       const fillAttach = Array.isArray(detail.attachments) ? detail.attachments : null;
-      if (!t && !fillAttach) return;
+      const fillChips = Array.isArray(detail.chips) ? detail.chips : null;
+      if (!t && !fillAttach && !fillChips) return;
       const targetKey = detail.targetKey;
       if (targetKey && targetKey !== permKey) return;
       const hasExpectedSession = Object.hasOwn(detail, 'expectedSessionId') && detail.expectedSessionId !== undefined;
@@ -655,7 +665,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       // append 模式(文件浏览器右键"添加到上下文"):在现有草稿末尾追加,不覆盖。
       // 纯附件回填(t 为空,如截图热键)不动文本框 —— 否则 setText('') 会清掉用户已写的草稿。
       if (detail.append) setText((prev) => (prev && !/\s$/.test(prev) ? prev + ' ' : prev) + t);
-      else if (t) setText(t);
+      else if (t || (detail.editMode && fillChips)) setText(t);
       // 编辑重发:恢复原附件为卡片(缩略图/文件名),可删除、可继续新增,不再是裸 @path 文本。
       // append 模式(如截图热键):在现有附件末尾追加,不覆盖用户已挂的图/文件(按 path 去重)。
       if (fillAttach) {
@@ -666,6 +676,13 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           });
         } else {
           setAttachments(fillAttach);
+        }
+      }
+      if (fillChips) {
+        if (detail.appendChips) {
+          for (const ch of fillChips) useStore.getState().addDraftContextChip(attKey, ch);
+        } else {
+          useStore.getState().setDraftContextChips(attKey, fillChips);
         }
       }
       if (detail.editMode) setEditingResend(true);
@@ -856,11 +873,15 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     // 已输入 / 的情况下列表永远空。count 由 commands/isAnthropic 派生,变化即触发更新。
   }, [text, filteredCommands.length]);
 
-  const handleSend = (submitOpts = {}) => {
-    const built = buildAttachmentMessage(text, attachments);
-    if (!built) return;
-    if (disabled || rcLocked) return;
-    if (built.displayText) saveHistoryEntry(built.displayText);
+  const canSendNow = Boolean(
+    text.trim()
+    || attachments.length > 0
+    || (!claimMode && draftContextChips.length > 0 && canSendAnnotatedMessage({ text, chips: draftContextChips })),
+  );
+
+  const dispatchBuiltMessage = (built, submitOpts, hadContextChips) => {
+    if (built.displayText && !hadContextChips) saveHistoryEntry(built.displayText);
+    else if (text.trim()) saveHistoryEntry(text.trim());
     let enqueueFailure = '';
     onSend(built.prompt, {
       ...submitOpts,
@@ -871,6 +892,9 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     });
     if (enqueueFailure) return;
     if (claimDraft?.sendable) useStore.getState().clearClaimDraft(paneId, claimDraft.claimId);
+    if (hadContextChips && !claimMode) {
+      useStore.getState().clearDraftContextChips(attKey);
+    }
     setText('');
     setEditingResend(false);
     setHistoryCursor(-1);
@@ -882,6 +906,83 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     try { localStorage.removeItem(draftKey); } catch {}
     textareaRef.current?.focus();
   };
+
+  const handleSend = async (submitOpts = {}) => {
+    if (disabled || rcLocked || sendingContextRef.current) return;
+    if (attachmentBlockReason(attachments)) return;
+    const currentChips = claimMode ? EMPTY_CONTEXT_CHIPS : (useStore.getState().draftContextChips?.[attKey] || EMPTY_CONTEXT_CHIPS);
+    if (currentChips.length === 0) {
+      const safeText = guardPlainTextAgainstEnvelope(text);
+      const built = buildAttachmentMessage(safeText, attachments);
+      if (!built) return;
+      dispatchBuiltMessage(built, submitOpts, false);
+      return;
+    }
+
+    // 公网只读访问模式硬拦截，严禁上传标注图与发送
+    if (useStore.getState().remoteAccessProfile === 'readonly-approve') {
+      const msg = '当前为公网只读模式（readonly-approve），禁止标注上传与发送';
+      setAttachmentError(msg);
+      useStore.getState().setContextChipNotice({ level: 'warning', text: msg });
+      return;
+    }
+    // 防空发校验：仅含无文字说明的画笔/矩形且输入框为空时拒绝发送并提示补充说明
+    if (!text.trim() && attachments.length === 0 && !canSendAnnotatedMessage({ text, chips: currentChips })) {
+      useStore.getState().setContextChipNotice({
+        level: 'info',
+        text: '请先补充批注、画布文字或左侧修改指令后再发送',
+      });
+      textareaRef.current?.focus();
+      return;
+    }
+
+    sendingContextRef.current = true;
+    setSendingContext(true);
+    try {
+      await waitForPendingCanvasRecompose(attKey);
+      const stNow = useStore.getState();
+      const latestChips = stNow.draftContextChips?.[attKey] || EMPTY_CONTEXT_CHIPS;
+      const canvasSnapshots = stNow.draftCanvasSnapshots?.[attKey] || {};
+      const packed = await buildContextAwareMessage({
+        text,
+        chips: latestChips,
+        normalAttachments: attachments,
+        canvasSnapshots,
+        uploadBlobFn: uploadAnnotatedBlob,
+      });
+      const built = buildAttachmentMessage(packed.text, packed.attachments);
+      if (!built) return;
+      dispatchBuiltMessage(built, submitOpts, latestChips.length > 0);
+    } catch (err) {
+      setAttachmentError(`上下文打包失败：${err?.message || '未知错误'}`);
+    } finally {
+      sendingContextRef.current = false;
+      if (mountedRef.current) setSendingContext(false);
+    }
+  };
+
+  const handleSendRef = useRef(handleSend);
+  handleSendRef.current = handleSend;
+  useEffect(() => {
+    const onFocusComposer = (e) => {
+      const targetKey = e?.detail?.key || e?.detail?.targetKey;
+      if (targetKey && targetKey !== attKey && targetKey !== permKey) return;
+      if (!targetKey && !paneIsActive) return;
+      textareaRef.current?.focus();
+    };
+    const onSendComposer = (e) => {
+      const targetKey = e?.detail?.key || e?.detail?.targetKey;
+      if (targetKey && targetKey !== attKey && targetKey !== permKey) return;
+      if (!targetKey && !paneIsActive) return;
+      void handleSendRef.current?.();
+    };
+    window.addEventListener('cgui:focus-composer', onFocusComposer);
+    window.addEventListener('cgui:send-composer', onSendComposer);
+    return () => {
+      window.removeEventListener('cgui:focus-composer', onFocusComposer);
+      window.removeEventListener('cgui:send-composer', onSendComposer);
+    };
+  }, [attKey, permKey, paneIsActive]);
 
   const claimQueueItem = async (item) => {
     if (!item?.queueId || item.steerState !== 'needs-review' || !paneId || !permKey) return;
@@ -1371,6 +1472,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           onDrop={handleDrop}
         >
           <ComposerFileInput inputRef={fileInputRef} onPickRef={filePickRef} />
+          {!claimMode && <ComposerContextChips permKey={attKey} />}
           <textarea
             data-cgui="composer-input"
             data-tour={paneIsActive ? 'composer' : undefined}
@@ -1425,7 +1527,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 <button
                   data-cgui="queue-btn"
                   onClick={() => handleSend()}
-                  disabled={!!attachmentBlockReason(attachments) || (!text.trim() && attachments.length === 0)}
+                  disabled={sendingContext || !!attachmentBlockReason(attachments) || !canSendNow}
                   className="shrink-0 h-8 px-3 max-md:px-2.5 rounded-full bg-accent/10 hover:bg-accent/20 text-accent flex items-center justify-center gap-1 transition-colors disabled:opacity-50 text-[0.75rem] font-medium"
                   title="入队（当前消息发送完后自动发出）"
                 >
@@ -1477,13 +1579,13 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 type="button"
                 data-cgui="send-btn"
                 onClick={() => handleSend()}
-                disabled={!!attachmentBlockReason(attachments) || (!text.trim() && attachments.length === 0) || disabled || rcLocked}
+                disabled={sendingContext || !!attachmentBlockReason(attachments) || !canSendNow || disabled || rcLocked}
                 className="btn-accent shrink-0 h-8 px-3.5 max-md:w-8 max-md:px-0 rounded-control text-[0.8125rem] font-medium whitespace-nowrap inline-flex items-center justify-center gap-1.5 max-md:gap-0"
                 title="发送"
                 aria-label="发送"
               >
-                <span className="cgui-action-label max-md:hidden whitespace-nowrap">发送</span>
-                {disabled ? (
+                <span className="cgui-action-label max-md:hidden whitespace-nowrap">{sendingContext ? '发送中' : '发送'}</span>
+                {(disabled || sendingContext) ? (
                   <Loader2 size={13} className="animate-spin shrink-0" />
                 ) : (
                   <Send size={13} className="shrink-0" />

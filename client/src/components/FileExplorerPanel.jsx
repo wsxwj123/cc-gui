@@ -6,6 +6,9 @@ import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { ChatWorkspaceContext } from './ChatLinkPopover.jsx';
 import { GenuiActionProvider } from '../genui/host/action-context.jsx';
 import { ArtifactPreview } from './ArtifactPreview.jsx';
+import { ImageAnnotatablePreview } from './ImageAnnotatablePreview.jsx';
+import { MarkdownBlockCommentProvider } from './MarkdownBlockComment.jsx';
+import { basenameCrossPlatform } from '../utils/contextChips.js';
 import { useResizable, Splitter } from '../hooks/useResizable.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { copyButtonKind, pickCopySource, canCopyImageBitmap, copyImageBitmap, COPY_TEXT_MAX_BYTES } from '../utils/fileCopy.js';
@@ -708,15 +711,14 @@ export function FileExplorerPanel() {
   const addPathToContext = useCallback((path) => {
     let rel = rootPath && path.startsWith(rootPath) ? path.slice(rootPath.length).replace(/^[/\\]+/, '') : path;
     rel = rel.replace(/\\/g, '/');
-    // targetKey 与 SessionDetail 的 permKey 同构(r26-B5 起统一走 queueKeyFor):
-    //   真会话 → sessionId;draft → `draft-<projectHash>-<draftId>`。
-    // 修前手写 `draft-${projectHash}`(无 draftId 段)——同项目两个 draft 窗格共享一个键,
-    // 且与该 pane 的 permKey(draft-<hash>-<draftId>)不相等 → ChatInput onFill 的
-    // `targetKey !== permKey` 守门把它挡掉,draft 窗格「添加到上下文」点了没反应。
-    // queueKeyFor 对真会话返回 sessionId,行为不变。
-    // r203:聚焦窗格为空(新会话首页)时落 HOME_DRAFT_KEY 由首页输入框接收(同 steerQueue.focusedComposerKey)。
     const targetKey = activeSession ? queueKeyFor(activeSession) : HOME_DRAFT_KEY;
-    window.dispatchEvent(new CustomEvent('cgui:composer-fill', { detail: { text: `@${rel} `, append: true, targetKey } }));
+    // r347: 统一生成结构化 file-ref 折叠芯片，不再污染输入框文本区
+    useStore.getState().addDraftContextChip(targetKey, {
+      kind: 'file-ref',
+      title: basenameCrossPlatform(path) || rel,
+      subtitle: rel,
+      filePath: path,
+    });
     setCtxMenu(null);
   }, [rootPath, activeSession?.sessionId, activeSession?.projectHash, activeSession?.draftId]);
 
@@ -1012,7 +1014,7 @@ function TreeNode({ path, name, depth, isDir, isRoot, parentPath, expanded, dirs
           <button
             onClick={(e) => { e.stopPropagation(); onCtx(e, { path, name, isDir, isRoot: !!isRoot, parentPath }); }}
             className="shrink-0 p-0.5 rounded text-ink-faint opacity-50 group-hover:opacity-100 hover:text-ink hover:bg-canvas-deep transition-opacity"
-            title="操作菜单(添加到上下文 / 打开 / 删除)">
+            title="操作菜单">
             <MoreVertical size={11} />
           </button>
         )}
@@ -1154,6 +1156,7 @@ function PreviewBody({
   const artifactLang = Object.hasOwn(ARTIFACT_PREVIEW_LANG, e) ? ARTIFACT_PREVIEW_LANG[e] : null;
 
   const [editing, setEditing] = useState(false);
+  const [imageAnnotateOpen, setImageAnnotateOpen] = useState(false);
   // Undo/redo history of the textarea value. Bursts within 400ms collapse into
   // one entry so a word's worth of typing isn't 20 undo steps.
   const [hist, setHist] = useState({ stack: [''], ptr: 0 });
@@ -1169,6 +1172,7 @@ function PreviewBody({
   useEffect(() => {
     const c = preview.content || '';
     setEditing(false);
+    setImageAnnotateOpen(false);
     setHist({ stack: [c], ptr: 0 });
     setSavedValue(c);
     setSaveErr(null);
@@ -1355,6 +1359,22 @@ function PreviewBody({
             {/* 预览栏标准左键按钮:任何 webview 都工作的兜底入口(与右键菜单同功能)。 */}
             {/* 手机断点(≤767px)按钮图标化(max-md:hidden 藏文字,title/aria-label 保留语义):
                 四个文字按钮固定横排不换行,375px 下「删除」溢出屏幕右缘被裁。桌面空间充裕保留文字。 */}
+            {isImage && !editing && (
+              <button
+                type="button"
+                data-testid="image-preview-annotate-toggle"
+                aria-pressed={imageAnnotateOpen ? 'true' : 'false'}
+                onClick={() => setImageAnnotateOpen((v) => !v)}
+                className={`flex items-center gap-1 text-[0.75rem] px-1.5 py-0.5 rounded transition-colors shrink-0 ${
+                  imageAnnotateOpen
+                    ? 'bg-accent text-on-accent'
+                    : 'text-accent hover:bg-accent/10'
+                }`}
+                title="开启或收起图片标注工具条"
+              >
+                <Pencil size={10} /><span>标注</span>
+              </button>
+            )}
             {onAddToContext && (
               <button onClick={() => onAddToContext(preview.path)} aria-label="在输入框 @ 引用此文件"
                 className="flex items-center gap-1 text-[0.75rem] px-1.5 py-0.5 rounded text-accent hover:bg-accent/10 transition-colors shrink-0"
@@ -1431,17 +1451,15 @@ function PreviewBody({
             className="w-full h-full min-h-[200px] px-3 py-2 text-[0.75rem] font-mono leading-5 text-ink bg-canvas resize-none focus:outline-none"
           />
         ) : isImage ? (
-          isInlineMedia ? (
-            <InlineMediaImagePreview url={inlineMediaUrl} isSvg={e === 'svg'} name={preview.name} />
-          ) : (
-            <div className="p-3 flex items-center justify-center">
-              <img
-                src={rawUrl(preview.path)}
-                alt={preview.name}
-                className="max-w-full max-h-[400px] object-contain rounded border border-canvas-deep"
-              />
-            </div>
-          )
+          <ImageAnnotatablePreview
+            src={isInlineMedia ? inlineMediaUrl : rawUrl(preview.path)}
+            filePath={preview.path}
+            name={preview.name}
+            isSvg={e === 'svg'}
+            isInlineMedia={isInlineMedia}
+            annotateOpen={imageAnnotateOpen}
+            onAnnotateOpenChange={setImageAnnotateOpen}
+          />
         ) : isOfficeMedia ? (
           <Suspense
             fallback={(
@@ -1487,7 +1505,15 @@ function PreviewBody({
               {/* B4 显式只读退出(PLAN §1.3.2 / INTERFACE §3.4):文件预览是只读面。 */}
               <GenuiActionProvider value={null}>
                 <ChatWorkspaceContext.Provider value={markdownCtxValue}>
-                  <MarkdownRenderer content={preview.content || ''} basePath={preview.path} />
+                  <MarkdownBlockCommentProvider
+                    filePath={normalizeDisplayPath(preview.path, rootPath)}
+                    displayName={preview.name}
+                    targetId={preview.path}
+                    comments={inlineComments?.comments}
+                    onAddComment={inlineComments?.addComment}
+                  >
+                    <MarkdownRenderer content={preview.content || ''} basePath={preview.path} />
+                  </MarkdownBlockCommentProvider>
                 </ChatWorkspaceContext.Provider>
               </GenuiActionProvider>
             </SelectionCommentZone>
