@@ -392,3 +392,287 @@ export function latestThinkingPreview(content) {
   if (!last) return null;
   return Array.from(last).length < 6 && prevSeg ? prevSeg : last;
 }
+
+// ── r352 M1: 合并折叠组动作化聚合摘要 + 增删行数聚合（纯函数，零 DOM）──────────
+function countTextLinesSimple(str) {
+  if (str == null || str === '') return 0;
+  const s = String(str);
+  const parts = s.split('\n');
+  return parts.length > 1 && parts[parts.length - 1] === '' ? parts.length - 1 : parts.length;
+}
+
+function diffLinesCount(oldStr, newStr) {
+  const oldLines = oldStr == null || oldStr === '' ? [] : String(oldStr).split('\n');
+  const newLines = newStr == null || newStr === '' ? [] : String(newStr).split('\n');
+  let start = 0;
+  while (start < oldLines.length && start < newLines.length && oldLines[start] === newLines[start]) {
+    start += 1;
+  }
+  let endOld = oldLines.length - 1;
+  let endNew = newLines.length - 1;
+  while (endOld >= start && endNew >= start && oldLines[endOld] === newLines[endNew]) {
+    endOld -= 1;
+    endNew -= 1;
+  }
+  return {
+    additions: Math.max(0, endNew - start + 1),
+    deletions: Math.max(0, endOld - start + 1),
+  };
+}
+
+function calcToolDiffDelta(toolCall) {
+  if (!toolCall || typeof toolCall !== 'object') return { additions: 0, deletions: 0 };
+  const name = typeof toolCall.name === 'string' ? toolCall.name : '';
+  const input = toolCall.input && typeof toolCall.input === 'object' ? toolCall.input : null;
+  if (!input) return { additions: 0, deletions: 0 };
+  if (name === 'Write') {
+    return { additions: countTextLinesSimple(input.content), deletions: 0 };
+  }
+  if (name === 'Edit') {
+    return diffLinesCount(input.old_string, input.new_string);
+  }
+  if (name === 'MultiEdit' && Array.isArray(input.edits)) {
+    let additions = 0;
+    let deletions = 0;
+    for (const ed of input.edits) {
+      if (!ed || typeof ed !== 'object') continue;
+      const d = diffLinesCount(ed.old_string, ed.new_string);
+      additions += d.additions;
+      deletions += d.deletions;
+    }
+    return { additions, deletions };
+  }
+  return { additions: 0, deletions: 0 };
+}
+
+/**
+ * 为合并折叠组（思考 + 通用工具）生成自然动作聚合摘要与累计增删统计。
+ * 优先级：含文件编辑 > 按动作归类（读取/搜索/命令/网页） > 最新工具标题回落 > 纯思考预览 > 工作过程。
+ */
+export function summarizeWorkGroup(items) {
+  const list = Array.isArray(items) ? items : [];
+  let toolCount = 0;
+  let thinkingCount = 0;
+  let additions = 0;
+  let deletions = 0;
+  const editedFiles = [];
+  const editedFileSet = new Set();
+  const readFiles = new Set();
+  let readCalls = 0;
+  let bashCount = 0;
+  let searchCount = 0;
+  let webCount = 0;
+  let otherCount = 0;
+  let lastTool = null;
+  let lastThinking = null;
+
+  for (const b of list) {
+    if (!b || typeof b !== 'object') continue;
+    if (b.type === 'thinking' && b.content != null && b.content !== '') {
+      thinkingCount += 1;
+      lastThinking = b.content;
+      continue;
+    }
+    if (b.type === 'tool_use' && b.toolCall && typeof b.toolCall === 'object') {
+      const tc = b.toolCall;
+      toolCount += 1;
+      lastTool = tc;
+      const name = typeof tc.name === 'string' ? tc.name : '';
+      const input = tc.input && typeof tc.input === 'object' ? tc.input : {};
+      if (name === 'Edit' || name === 'MultiEdit' || name === 'Write') {
+        const base = pathBaseName(input.file_path || input.path);
+        if (base && !editedFileSet.has(base)) {
+          editedFileSet.add(base);
+          editedFiles.push(base);
+        }
+        const delta = calcToolDiffDelta(tc);
+        additions += delta.additions;
+        deletions += delta.deletions;
+      } else if (name === 'Bash') {
+        bashCount += 1;
+      } else if (name === 'Read') {
+        readCalls += 1;
+        const base = pathBaseName(input.file_path || input.path);
+        if (base) readFiles.add(base);
+      } else if (name === 'Grep' || name === 'Glob') {
+        searchCount += 1;
+      } else if (name === 'WebSearch' || name === 'WebFetch') {
+        webCount += 1;
+      } else {
+        otherCount += 1;
+      }
+    }
+  }
+
+  const editCount = editedFiles.length;
+  const isPureThinking = toolCount === 0 && thinkingCount > 0;
+
+  if (toolCount > 0) {
+    const parts = [];
+    if (editCount > 0) {
+      const firstFile = cleanLiteralText(editedFiles[0], 32) || editedFiles[0];
+      parts.push(editCount === 1 ? `编辑 ${firstFile}` : `编辑 ${firstFile} 等 ${editCount} 个文件`);
+    }
+    const readN = readFiles.size > 0 ? readFiles.size : readCalls;
+    if (readN > 0) {
+      if (editCount === 0 && readN === 1 && readFiles.size === 1 && bashCount === 0 && searchCount === 0 && webCount === 0 && otherCount === 0) {
+        const onlyRead = cleanLiteralText([...readFiles][0], 32) || [...readFiles][0];
+        parts.push(`读取 ${onlyRead}`);
+      } else {
+        parts.push(`读取 ${readN} 个文件`);
+      }
+    }
+    if (searchCount > 0) parts.push(`搜索 ${searchCount} 次`);
+    if (bashCount > 0) parts.push(`运行 ${bashCount} 条命令`);
+    if (webCount > 0) parts.push(`检索网页 ${webCount} 次`);
+    if (otherCount > 0 && parts.length > 0) parts.push(`${otherCount} 项调用`);
+
+    let text;
+    if (parts.length > 0) {
+      text = parts.join('、');
+    } else {
+      const title = toolTitle(lastTool);
+      text = title ? `${title} · ${toolCount} 次工具调用` : `${toolCount} 次工具调用`;
+    }
+    return {
+      text,
+      additions,
+      deletions,
+      hasEdits: editCount > 0,
+      editCount,
+      toolCount,
+      thinkingCount,
+      isPureThinking: false,
+    };
+  }
+
+  if (thinkingCount > 0) {
+    const preview = cleanTailText(lastThinking);
+    return {
+      text: preview ? `思考 · ${preview}` : '思考',
+      additions: 0,
+      deletions: 0,
+      hasEdits: false,
+      editCount: 0,
+      toolCount: 0,
+      thinkingCount,
+      isPureThinking: true,
+    };
+  }
+
+  return {
+    text: '工作过程',
+    additions: 0,
+    deletions: 0,
+    hasEdits: false,
+    editCount: 0,
+    toolCount: 0,
+    thinkingCount: 0,
+    isPureThinking: false,
+  };
+}
+
+// r352 M1: CJK 双宽加权长度估算（用于思考正文 line-clamp-12 首帧初判）
+const CJK_CHAR_RE = /[\u2E80-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF\u3000-\u303F]/;
+export function estimateThinkingCjkWeightedLen(text) {
+  if (typeof text !== 'string' || !text) return { weightedLen: 0, lines: 0 };
+  let weightedLen = 0;
+  let lines = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '\n') {
+      lines += 1;
+      continue;
+    }
+    weightedLen += CJK_CHAR_RE.test(ch) ? 2 : 1;
+  }
+  return { weightedLen, lines };
+}
+
+// ── r352 M1: 过程折叠组展开态分桶桥接（按 sessionId 分桶 + 200 项 LRU 持久化表）──
+const WORK_GROUP_EXPANDED_LRU_MAX = 200;
+const liveWorkExpandedBuckets = new Map(); // bucketKey (sessionId | draftKey) -> Map<segKey, boolean>
+const workGroupExpandedMap = new Map();    // `${turnUuid}:${segKey}` -> boolean (200 LRU)
+
+function lruSetWorkGroupExpanded(compositeKey, val) {
+  if (workGroupExpandedMap.has(compositeKey)) {
+    workGroupExpandedMap.delete(compositeKey);
+  }
+  workGroupExpandedMap.set(compositeKey, Boolean(val));
+  while (workGroupExpandedMap.size > WORK_GROUP_EXPANDED_LRU_MAX) {
+    const oldest = workGroupExpandedMap.keys().next().value;
+    if (oldest === undefined) break;
+    workGroupExpandedMap.delete(oldest);
+  }
+}
+
+export function setLiveWorkGroupExpanded(bucketKey, segKey, expanded) {
+  if (!bucketKey || segKey == null) return;
+  let bucket = liveWorkExpandedBuckets.get(bucketKey);
+  if (!bucket) {
+    bucket = new Map();
+    liveWorkExpandedBuckets.set(bucketKey, bucket);
+  }
+  bucket.set(String(segKey), Boolean(expanded));
+}
+
+export function getLiveWorkGroupExpanded(bucketKey, segKey) {
+  if (!bucketKey || segKey == null) return undefined;
+  const bucket = liveWorkExpandedBuckets.get(bucketKey);
+  if (!bucket) return undefined;
+  const k = String(segKey);
+  return bucket.has(k) ? bucket.get(k) : undefined;
+}
+
+export function promoteLiveWorkGroupBucket(fromKey, toKey) {
+  if (!fromKey || !toKey || fromKey === toKey) return;
+  const fromBucket = liveWorkExpandedBuckets.get(fromKey);
+  if (!fromBucket) return;
+  let toBucket = liveWorkExpandedBuckets.get(toKey);
+  if (!toBucket) {
+    toBucket = new Map();
+    liveWorkExpandedBuckets.set(toKey, toBucket);
+  }
+  for (const [k, v] of fromBucket.entries()) {
+    toBucket.set(k, v);
+  }
+  liveWorkExpandedBuckets.delete(fromKey);
+}
+
+export function clearLiveWorkGroupBucket(bucketKey) {
+  if (!bucketKey) return;
+  liveWorkExpandedBuckets.delete(bucketKey);
+}
+
+export function commitLiveWorkGroupBucketToTurns(bucketKey, turnUuids) {
+  if (!bucketKey) return;
+  const bucket = liveWorkExpandedBuckets.get(bucketKey);
+  if (!bucket || bucket.size === 0) {
+    liveWorkExpandedBuckets.delete(bucketKey);
+    return;
+  }
+  const uuids = Array.isArray(turnUuids) ? turnUuids : [turnUuids];
+  for (const uuid of uuids) {
+    if (typeof uuid !== 'string' || !uuid) continue;
+    for (const [segKey, val] of bucket.entries()) {
+      lruSetWorkGroupExpanded(`${uuid}:${segKey}`, val);
+    }
+  }
+  liveWorkExpandedBuckets.delete(bucketKey);
+}
+
+export function getWorkGroupExpanded(turnUuid, segKey) {
+  if (!turnUuid || segKey == null) return undefined;
+  const k = `${turnUuid}:${segKey}`;
+  if (!workGroupExpandedMap.has(k)) return undefined;
+  const v = workGroupExpandedMap.get(k);
+  // 命中刷新 LRU 顺序
+  workGroupExpandedMap.delete(k);
+  workGroupExpandedMap.set(k, v);
+  return v;
+}
+
+export function setWorkGroupExpanded(turnUuid, segKey, expanded) {
+  if (!turnUuid || segKey == null) return;
+  lruSetWorkGroupExpanded(`${turnUuid}:${segKey}`, expanded);
+}

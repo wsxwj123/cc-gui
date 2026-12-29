@@ -14,7 +14,7 @@ export function LiveStatusLine({ label, startedAt, className = '' }) {
       data-live-line=""
       data-live-phase={phase}
       {...(phase === 'stopping' ? { role: 'status' } : {})}
-      className={`flex items-center gap-2 min-w-0 text-[0.8125rem] font-body ${className}`}
+      className={`flex items-center gap-2 min-w-0 text-[var(--fs-prose)] leading-[var(--lh-prose)] font-normal font-body ${className}`}
     >
       <span className="shrink-0 inline-flex items-center text-accent">
         <LoadingMark size={LIVE_INDICATOR_PX} phase={phase} rollKey={rollKey} rollScope={startedAt || null} markProps={{ 'data-live-indicator': '' }} />

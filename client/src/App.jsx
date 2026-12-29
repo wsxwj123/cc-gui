@@ -129,7 +129,10 @@ import { SideBranchExpandedChildren, hasActiveOrUnreadChildBranch, SideBranchCon
 const pendingSideBranchInitialPrompt = new Map();
 import { MessageList, CompactDivider, DenialNotice, AutoDenialCircuitOpenNotice, TaskNoticeRow } from './components/MessageList.jsx';
 import { makeReattachTail, tailMarkBlockDone, tailAssignUuid, tailMarkSnapshot, tailMarkEnded, tailMarkSettled, tailReadBack, visibleTailBlocks, lastPromptTs } from './utils/reattachTail.js';
-import { stripSummary, tailBlockInfo, latestToolTitles } from './utils/streamStatus.js';
+import {
+  stripSummary, tailBlockInfo, latestToolTitles,
+  promoteLiveWorkGroupBucket, clearLiveWorkGroupBucket, commitLiveWorkGroupBucketToTurns,
+} from './utils/streamStatus.js';
 import { initialSpan, extendUp, needsExtend, sliceRows, resolveAutoFrom } from './utils/mountWindow.js';
 import { historyMessageKey, HISTORY_PAGE_SIZE, pagingHasOlder, persistedTurnCount } from './utils/historyPaging.js';
 import { HISTORY_COST_ESTIMATE_NOTE, hasFullHistoryStats, historyStatsScopeLabel } from './utils/historyStatsScope.js';
@@ -8506,6 +8509,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // 本次流真正归属的 sessionId:发起于真会话=闭包 sid;发起于 draft=init 事件里的新 sid。
     // result 后的标题兜底等"归属敏感"逻辑一律用它,绝不摸 getLocalSession()(用户可能已切走)。
     let streamSid = selectedSession?.sessionId || null;
+    const initialWorkBucketKey = streamSid || sessionQueueKey;
+    clearLiveWorkGroupBucket(initialWorkBucketKey);
     // r146 R2:本流是否真的接上过服务端的流(attach 2xx)。POST 窗口里就切走的流(下面
     // 「孤儿流复判」直接 return)一个字都没收过,不代表任何直播内容 —— 它不能写直播快照。
     let streamAttached = false;
@@ -9223,7 +9228,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           // leaves localStorage with the old draft (sessionId=null), so a
           // page refresh forgets the session even though it exists on disk.
           if (event.type === 'system' && event.subtype === 'init' && event.session_id) {
+            const prevBucketKey = streamSid || initialWorkBucketKey;
             streamSid = event.session_id; // 本次流归属的真 sid(draft 发起时在此确定)
+            promoteLiveWorkGroupBucket(prevBucketKey, event.session_id);
             if (isCurrentTurn() && streamingRef.current && myPaneStreamKey !== event.session_id) {
               bindPaneStream(event.session_id);
             }
@@ -10752,6 +10759,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           ...(sawApiErrorMessage && apiErrorUi?.hints?.length ? { errorHints: apiErrorUi.hints } : {}),
         };
         const finalTurnUuid = 'chat-assistant-' + Date.now();
+        // r352 M1: 在触发历史/chatMessages 状态更新之前同步迁入 200 LRU 展开态表，确保首帧无损继承
+        commitLiveWorkGroupBucketToTurns(streamSid || initialWorkBucketKey, [
+          finalTurnUuid,
+          ...streamOwnUuids,
+          ...resultAssistantUuids,
+        ]);
         const finalDurationMs = resultDurationMs || (firstOutputAt ? (Date.now() - firstOutputAt) : (turnStreamStart ? (Date.now() - turnStreamStart) : 0));
         const finalOutputTok = resultUsage?.output_tokens || liveOutputTokens || 0;
         const finalTokensPerSec = computeTokenRate(finalOutputTok, finalDurationMs);
@@ -10882,6 +10895,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // 真错误(sawError 分支之外的非网络错)另有错误 turn,不在这里重复提示。
       if (isNetworkDrop) setStreamConnNotice('interrupted');
       if (err.name === 'AbortError') {
+        clearLiveWorkGroupBucket(streamSid || initialWorkBucketKey);
         // 仅【真杀进程】(POST /stop:停止/加速/编辑重发)才让 finally 收后台化子代理为 stopped;
         // 后台化(backgroundify)与切会话(detach)只 abort 客户端流、进程继续跑 → killedRef=false →
         // taskManaged 子代理留 working 等它自己的 task_notification(fable 复审 P1 根治)。
@@ -10942,6 +10956,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           }
         } else {
         console.error('Chat error:', err);
+        clearLiveWorkGroupBucket(streamSid || initialWorkBucketKey);
         // Render the failure as a visible turn so the user isn't left staring at
         // a frozen "connecting" with no explanation (e.g. invalid project dir).
         setChatMessages((prev) => [...prev, {
@@ -11718,6 +11733,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 记下「这一轮已被要求停止」并立即进入「停止中」;拿到进程号后由发送流程调 stopCurrentTurn(false) 停下
   // (见 handleSend 里 killedRef 重置之后)。只认本窗格当前这一代流、发起后没切过会话的那次发送。
   const handleStop = useCallback(() => {
+    clearLiveWorkGroupBucket(streamOwnerKeyRef.current || selectedSession?.sessionId || sessionQueueKey);
     // r249-20:发送后正等用户在「信任此工作区？」框里选择(尚无命令行进程在跑):点停止等同取消这次发送并收起信任框。
     // 正在写入信任记录时吞掉这次停止(不关框、不记延迟停止记号,等写入结果);有真实进程时一律走原停止链路。
     const _trust = (!activeProcRef.current && !backgroundPid) ? cancelWorkspaceTrustPrompt() : 'none';
@@ -13490,6 +13506,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 // isLive)。新内容只会追加到【最后一段】,所以哨兵给它;切口之前的
                 // 段已经定型,拿到 streaming-<i> 就不再转圈。
                 uuid: si === segs.length - 1 ? 'streaming' : `streaming-${si}`, type: 'turn', timestamp: new Date().toISOString(), model: streamingModel,
+                ownerKey: streamOwnerKeyRef.current || sessionQueueKey,
                 // legacy 三件套只属于第一段:不发 partial stream_event 的 provider
                 // 没有 blocks 可切,内容全在这里,复制到每段就是重复渲染。
                 text: first && streamingText ? [streamingText] : [],
