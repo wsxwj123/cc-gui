@@ -5,6 +5,7 @@ import {
   ChevronUp,
   Copy,
   Check,
+  CornerLeftUp,
   ExternalLink,
   Film,
   FolderOpen,
@@ -12,9 +13,11 @@ import {
   Music,
   ShieldAlert,
 } from './Icon.jsx';
-import { ImageLightbox } from './ImageLightbox.jsx';
+import { ImageLightbox, copyImageToClipboardSync } from './ImageLightbox.jsx';
 import { ChatWorkspaceContext, showChatLinkNotice } from './ChatLinkPopover.jsx';
 import { getLockedPanelScope } from './PanelScopeContext.jsx';
+import { useStore } from '../stores/sessionStore.js';
+import { focusedComposerKey } from '../utils/steerQueue.js';
 import {
   createLinkEventNonce,
   normalizePathKeyForCompare,
@@ -26,14 +29,178 @@ import { resolveImageSrc, oversizedImageDataNote } from '../utils/markdownImages
 import { buildStaticSvgDataUrl } from '../utils/svgSanitize.js';
 import {
   DEFAULT_VISIBLE_GALLERY_ITEMS,
+  appendMediaVersionParam,
   collectMarkdownInlineMediaKeys,
   extractTurnGalleryItems,
+  invalidateInlineMediaCache,
   isPathStrictlyInside,
   loadInlineMediaBlob,
   peekProbeInlineMediaCache,
   probeInlineMedia,
   parseChatMediaTarget,
+  safeMediaBasename,
+  shouldDisplayReadMediaCandidate,
+  shouldTriggerLiveMediaInvalidation,
+  subscribeInlineMediaKey,
 } from '../utils/chatInlineMedia.js';
+
+// r352 M14 通道 ②：监听 WS /api/files/watch 项目文件变动，定向失效对应媒体缓存
+let mediaWatchListenerInstalled = false;
+function ensureMediaWatchListener() {
+  if (mediaWatchListenerInstalled || typeof window === 'undefined') return;
+  mediaWatchListenerInstalled = true;
+  window.addEventListener('cgui:project-file-change', (ev) => {
+    const root = ev?.detail?.root || '';
+    const paths = Array.isArray(ev?.detail?.paths) ? ev.detail.paths : [];
+    if (paths.length > 0) {
+      invalidateInlineMediaCache(paths, root);
+    }
+  });
+}
+
+function dataUrlToFile(dataUrl, fileName) {
+  try {
+    const comma = String(dataUrl || '').indexOf(',');
+    if (comma < 0) return null;
+    const header = dataUrl.slice(5, comma);
+    const payload = dataUrl.slice(comma + 1);
+    const mime = (header.split(';')[0] || 'image/png').trim();
+    let bytes;
+    if (/;base64\b/i.test(header)) {
+      const bin = atob(payload.replace(/\s+/g, ''));
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    } else {
+      bytes = new TextEncoder().encode(decodeURIComponent(payload));
+    }
+    const ext = mime.includes('svg') ? 'svg' : (mime.includes('jpeg') ? 'jpg' : (mime.split('/')[1] || 'png'));
+    const safeName = fileName && /\.[A-Za-z0-9]{1,6}$/.test(fileName) ? fileName : `${fileName || 'image'}.${ext}`;
+    return new File([bytes], safeName, { type: mime });
+  } catch {
+    return null;
+  }
+}
+
+async function quoteMediaToActiveComposer({ src, name, path, isSvg = false }) {
+  const st = useStore.getState();
+  const targetKey = focusedComposerKey(st);
+  if (!targetKey) return;
+  if (path) {
+    const label = safeMediaBasename(path) || name || '图片';
+    st.addDraftContextChip(targetKey, {
+      kind: 'file-ref',
+      filePath: path,
+      title: label,
+      label,
+    });
+    return;
+  }
+  if (!src) return;
+  let file = null;
+  if (src.startsWith('data:')) {
+    file = dataUrlToFile(src, name || (isSvg ? 'image.svg' : 'image.png'));
+  } else {
+    try {
+      const resp = await fetch(src);
+      if (resp.ok) {
+        const blob = await resp.blob();
+        const ext = (blob.type || '').includes('svg') ? 'svg' : ((blob.type || '').split('/')[1] || 'png');
+        const fname = name && /\.[A-Za-z0-9]{1,6}$/.test(name) ? name : `${name || 'image'}.${ext}`;
+        file = new File([blob], fname, { type: blob.type || 'image/png' });
+      }
+    } catch {}
+  }
+  if (file) {
+    window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
+      detail: { targetKey, uploadFiles: [file] },
+    }));
+  }
+}
+
+// ── r352 M14: 工作区外 P1–P3 确定性媒体安全兜底卡（仅安全只读 reveal/复制路径；公网受限脱敏 basename） ──
+function OutOfWorkspaceMediaCard({ path, mediaKind = 'image', isRestricted = false }) {
+  const displayName = safeMediaBasename(path) || '媒体文件';
+  const [copied, setCopied] = useState(false);
+  const [revealing, setRevealing] = useState(false);
+
+  const handleReveal = async (e) => {
+    e.stopPropagation();
+    if (isRestricted || revealing || !path) return;
+    setRevealing(true);
+    try {
+      const r = await fetch('/api/files/reveal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path }),
+      });
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        showChatLinkNotice(d.error || `无法打开文件所在目录 (HTTP ${r.status})`, 'warn');
+      }
+    } catch {
+      showChatLinkNotice('无法连接本地服务打开文件夹', 'error');
+    } finally {
+      setRevealing(false);
+    }
+  };
+
+  const handleCopyPath = async (e) => {
+    e.stopPropagation();
+    if (isRestricted || !path) return;
+    if (await copyText(path)) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    }
+  };
+
+  const KindIcon = mediaKind === 'video' ? Film : (mediaKind === 'audio' ? Music : ImageIcon);
+
+  return (
+    <div
+      data-testid="out-of-workspace-media-card"
+      data-restricted={isRestricted ? '1' : '0'}
+      className="rounded-lg border border-canvas-deep bg-canvas-warm/80 px-3 py-2 text-[var(--fs-meta)] font-body text-ink-soft flex items-center justify-between gap-2.5 max-w-full min-w-0"
+    >
+      <div className="flex items-center gap-2 min-w-0 flex-1">
+        <KindIcon size={14} className="text-accent shrink-0" />
+        <div className="min-w-0 flex-1">
+          <div
+            className="font-mono text-ink truncate"
+            title={isRestricted ? displayName : path}
+          >
+            {displayName}
+          </div>
+          <div className="text-[var(--fs-meta)] text-ink-faint truncate">
+            {isRestricted ? '工作区外媒体产物（远程受限模式已脱敏）' : '工作区外媒体产物（不在预览白名单目录）'}
+          </div>
+        </div>
+      </div>
+      {!isRestricted && (
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            data-testid="oow-media-reveal-btn"
+            disabled={revealing}
+            onClick={handleReveal}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft hover:text-ink text-[var(--fs-meta)] transition-colors disabled:opacity-45"
+          >
+            <FolderOpen size={14} />
+            <span>在文件夹中显示</span>
+          </button>
+          <button
+            type="button"
+            data-testid="oow-media-copy-path-btn"
+            onClick={handleCopyPath}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink-soft hover:text-ink text-[var(--fs-meta)] transition-colors"
+          >
+            {copied ? <Check size={14} className="text-success" /> : <Copy size={14} />}
+            <span>{copied ? '已复制' : '复制路径'}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 
 const DEFAULT_CHAT_INLINE_MEDIA_CTX = Object.freeze({
   enabled: false,
@@ -406,9 +573,11 @@ function RemoteMediaBlockedCard({ target, alt, onConfirmImage }) {
   );
 }
 
-// ── 本地/内存图片卡片（走 4 槽 loadInlineMediaBlob，防 429 丢图 + SVG 安全清洗） ────────
+// ── 本地/内存图片卡片（走 4 槽 loadInlineMediaBlob，防 429 丢图 + SVG 安全清洗 + 同名覆写刷新） ──
 function LoadedLocalImageCard({
   streamUrl,
+  dedupeKey = '',
+  probeVer = '',
   isSvg,
   fileName,
   path,
@@ -420,16 +589,39 @@ function LoadedLocalImageCard({
   lightboxKey,
   onSrcReady,
   onOpenLightbox,
+  canQuote = true,
+  isRestricted = false,
+  onQuoteToComposer = null,
 }) {
   const [state, setState] = useState({ status: 'loading', src: '', usedFallback: false });
+  const [verNonce, setVerNonce] = useState(probeVer || '');
+  const [copiedImg, setCopiedImg] = useState(false);
+
+  useEffect(() => {
+    if (probeVer) setVerNonce(probeVer);
+  }, [probeVer]);
+
+  // 订阅该 dedupeKey 的定向缓存失效通知，重探拿最新 ver 驱动 <img> 立显新帧
+  useEffect(() => {
+    if (!dedupeKey) return undefined;
+    let alive = true;
+    return subscribeInlineMediaKey(dedupeKey, () => {
+      probeInlineMedia(streamUrl).then((res) => {
+        if (!alive || res?.aborted) return;
+        if (res?.ok) setVerNonce(res.ver || String(Date.now()));
+      });
+    });
+  }, [dedupeKey, streamUrl]);
+
+  const effectiveUrl = verNonce ? appendMediaVersionParam(streamUrl, verNonce) : streamUrl;
 
   useEffect(() => {
     let cancelled = false;
     let ownedObjectUrl = '';
     const ac = new AbortController();
 
-    setState({ status: 'loading', src: '', usedFallback: false });
-    loadInlineMediaBlob(streamUrl, { isSvg, signal: ac.signal }).then((res) => {
+    setState((prev) => (prev.status === 'ok' ? prev : { status: 'loading', src: '', usedFallback: false }));
+    loadInlineMediaBlob(effectiveUrl, { isSvg, signal: ac.signal }).then((res) => {
       if (cancelled) {
         if (res?.isObjectUrl && res.src) {
           try { URL.revokeObjectURL(res.src); } catch {}
@@ -469,7 +661,7 @@ function LoadedLocalImageCard({
       }
       onSrcReady?.(lightboxKey, null);
     };
-  }, [streamUrl, isSvg, fallbackSrc, fileName, alt, path, lightboxKey, onSrcReady]);
+  }, [effectiveUrl, isSvg, fallbackSrc, fileName, alt, path, lightboxKey, onSrcReady]);
 
   if (state.status === 'failed') return null;
   if (state.status === 'loading') {
@@ -484,11 +676,23 @@ function LoadedLocalImageCard({
   }
 
   const showOpenBtn = Boolean(path && !state.usedFallback);
+  const handleCardCopy = (e) => {
+    e.stopPropagation();
+    copyImageToClipboardSync({
+      src: state.src,
+      isSvg,
+      isRemote: false,
+      onSuccess: () => { setCopiedImg(true); setTimeout(() => setCopiedImg(false), 1600); },
+      onFallbackSvg: () => { setCopiedImg(true); setTimeout(() => setCopiedImg(false), 1600); },
+      onError: (msg) => showChatLinkNotice(msg || '复制图片失败', 'warn'),
+    });
+  };
 
   return (
     <span
       data-testid="inline-media-image"
       data-media-name={fileName || alt || undefined}
+      data-media-ver={verNonce || undefined}
       className={`group/media overflow-hidden rounded-lg border border-canvas-deep bg-canvas-warm/40 ${
         single ? 'inline-flex flex-col max-w-full my-2 align-top' : 'flex flex-col w-full'
       }`}
@@ -512,25 +716,62 @@ function LoadedLocalImageCard({
           }
         />
       </span>
-      {showOpenBtn && (
-        <span className="flex items-center justify-between gap-2 px-2 py-1 border-t border-canvas-deep/60 bg-canvas-warm/80 text-[0.75rem] text-ink-soft min-w-0">
-          <span className="truncate font-mono max-w-[180px]" title={path || fileName}>{fileName || alt || '图片'}</span>
+      <span className="flex items-center justify-between gap-1.5 px-2 py-1 border-t border-canvas-deep/60 bg-canvas-warm/80 text-[var(--fs-meta)] text-ink-soft min-w-0">
+        <span className="truncate font-mono max-w-[140px]" title={isRestricted ? (fileName || alt || '图片') : (path || fileName)}>
+          {fileName || alt || '图片'}
+        </span>
+        <span className="inline-flex items-center gap-1 shrink-0">
           <button
             type="button"
-            data-testid="inline-media-open-file"
-            onClick={(e) => {
-              e.stopPropagation();
-              openInlineMediaInFilePanel({ path, workspaceRoot });
-            }}
-            title="在右侧文件面板打开"
-            aria-label="在右侧文件面板打开"
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
+            data-testid="inline-media-copy-btn"
+            onClick={handleCardCopy}
+            title="复制图片"
+            aria-label="复制图片"
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[var(--fs-meta)] text-ink-muted hover:text-ink hover:bg-canvas-deep/60 transition-colors shrink-0"
           >
-            <FolderOpen size={11} />
-            <span>打开</span>
+            {copiedImg ? <Check size={14} className="text-success" /> : <Copy size={14} />}
           </button>
+          {onQuoteToComposer && (
+            <button
+              type="button"
+              data-testid="inline-media-quote-btn"
+              disabled={!canQuote || isRestricted}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (!canQuote || isRestricted) return;
+                onQuoteToComposer({
+                  src: state.src,
+                  name: fileName || alt || '图片',
+                  path: state.usedFallback ? '' : path,
+                  isSvg,
+                  isRemote: false,
+                });
+              }}
+              title={!canQuote || isRestricted ? '当前会话只读或已归档，不可引用' : '引用到输入框'}
+              aria-label="引用到输入框"
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[var(--fs-meta)] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors shrink-0"
+            >
+              <CornerLeftUp size={14} />
+            </button>
+          )}
+          {showOpenBtn && (
+            <button
+              type="button"
+              data-testid="inline-media-open-file"
+              onClick={(e) => {
+                e.stopPropagation();
+                openInlineMediaInFilePanel({ path, workspaceRoot });
+              }}
+              title="在右侧文件面板打开"
+              aria-label="在右侧文件面板打开"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[var(--fs-meta)] text-ink-muted hover:text-accent hover:bg-canvas-deep/60 transition-colors shrink-0"
+            >
+              <FolderOpen size={14} />
+              <span>打开</span>
+            </button>
+          )}
         </span>
-      )}
+      </span>
     </span>
   );
 }
@@ -749,6 +990,8 @@ function MarkdownChatInlineMediaInner({ src, alt, title, basePath, isStreaming, 
     return (
       <LoadedLocalImageCard
         streamUrl={target.streamUrl}
+        dedupeKey={target.dedupeKey}
+        probeVer={cachedProbe?.ver || ''}
         isSvg={target.isSvg}
         fileName={target.fileName}
         path={target.path}
@@ -759,6 +1002,9 @@ function MarkdownChatInlineMediaInner({ src, alt, title, basePath, isStreaming, 
         lightboxKey={lightboxKey}
         onSrcReady={handleSrcReady}
         onOpenLightbox={ctx.openLightboxByKey}
+        canQuote={ctx.canQuote !== false}
+        isRestricted={Boolean(ctx.isRestricted)}
+        onQuoteToComposer={ctx.onQuoteToComposer}
       />
     );
   }
@@ -789,13 +1035,30 @@ function MarkdownChatInlineMediaInner({ src, alt, title, basePath, isStreaming, 
 }
 
 // ── 来源 2 + 来源 3：底部「内联媒体画廊」 ────────────────────────────────────────────
+function toProbeEntry(res) {
+  if (!res) return null;
+  return {
+    status: res.ok ? 'ok' : 'failed',
+    code: res.code || '',
+    lastModifiedMs: res.lastModifiedMs ?? null,
+    clockOffsetMs: res.clockOffsetMs ?? 0,
+    ver: res.ver || '',
+  };
+}
+
 export function ChatInlineMediaGallery({
   turn,
   fullText = '',
   isLive = false,
+  isLiveOrRecent = false,
+  userAttachmentPaths = null,
+  canQuote = true,
+  isRestricted = false,
+  onQuoteToComposer = null,
   onGalleryImagesChange,
   onOpenLightbox,
 }) {
+  ensureMediaWatchListener();
   const wsCtx = useContext(ChatWorkspaceContext);
   const workspaceRoot = wsCtx?.workspaceRoot || '';
 
@@ -804,8 +1067,8 @@ export function ChatInlineMediaGallery({
     [fullText, workspaceRoot],
   );
   const candidates = useMemo(
-    () => extractTurnGalleryItems(turn, { workspaceRoot, bodyMediaKeys }),
-    [turn, workspaceRoot, bodyMediaKeys],
+    () => extractTurnGalleryItems(turn, { workspaceRoot, bodyMediaKeys, userAttachmentPaths }),
+    [turn, workspaceRoot, bodyMediaKeys, userAttachmentPaths],
   );
 
   const localCandidates = useMemo(
@@ -813,9 +1076,24 @@ export function ChatInlineMediaGallery({
     [candidates],
   );
   const localSignature = useMemo(
-    () => localCandidates.map((c) => c.streamUrl).join('\n'),
+    () => localCandidates.map((c) => `${c.streamUrl}|${c.toolCallId || ''}`).join('\n'),
     [localCandidates],
   );
+
+  // 通道 ③：仅对 SSE/WS 增量写入回合（isLiveOrRecent === true），按 (turnUuid, toolUseId, dedupeKey) 500 LRU 去重触发一次定向失效重探
+  useEffect(() => {
+    if (!isLiveOrRecent || localCandidates.length === 0) return;
+    const toInvalidate = [];
+    for (const c of localCandidates) {
+      if (c.fromReadTool || c.priority > 3) continue;
+      if (shouldTriggerLiveMediaInvalidation(turn?.uuid || '', c.toolCallId || '', c.dedupeKey)) {
+        toInvalidate.push(c.dedupeKey);
+      }
+    }
+    if (toInvalidate.length > 0) {
+      invalidateInlineMediaCache(toInvalidate, workspaceRoot);
+    }
+  }, [isLiveOrRecent, localSignature, turn?.uuid, workspaceRoot, localCandidates]);
 
   const hasUnprobedLocal = useMemo(
     () => localCandidates.some((c) => !peekProbeInlineMediaCache(c.streamUrl)),
@@ -825,28 +1103,49 @@ export function ChatInlineMediaGallery({
   // 持久化 revealed 标志：防流式首工具探测全败卸载哨兵后，后续工具新出图死锁不探测
   const { sentinelRef, revealed } = useTurnViewportReveal(isLive, hasUnprobedLocal);
 
-  // streamUrl -> 'ok' | 'failed'
+  // streamUrl -> { status: 'ok' | 'failed', code, lastModifiedMs, clockOffsetMs, ver }
   const [probeMap, setProbeMap] = useState(() => {
     const init = {};
     for (const c of localCandidates) {
       const hit = peekProbeInlineMediaCache(c.streamUrl);
-      if (hit) init[c.streamUrl] = hit.ok ? 'ok' : 'failed';
+      if (hit) init[c.streamUrl] = toProbeEntry(hit);
     }
     return init;
   });
 
+  // 订阅各候选 dedupeKey 的定向缓存失效，精准重探对应项
   useEffect(() => {
     if (localCandidates.length === 0) return undefined;
-    // 先同步补齐已命中 LRU 缓存的条目
+    let alive = true;
+    const unsubs = [];
+    for (const c of localCandidates) {
+      if (!c.dedupeKey) continue;
+      unsubs.push(subscribeInlineMediaKey(c.dedupeKey, () => {
+        probeInlineMedia(c.streamUrl).then((res) => {
+          if (!alive || res?.aborted) return;
+          const entry = toProbeEntry(res);
+          setProbeMap((prev) => ({ ...prev, [c.streamUrl]: entry }));
+        });
+      }));
+    }
+    return () => {
+      alive = false;
+      for (const u of unsubs) u();
+    };
+  }, [localSignature, localCandidates]);
+
+  useEffect(() => {
+    if (localCandidates.length === 0) return undefined;
     const cachedUpdates = {};
     let hasCachedUpdate = false;
     const toProbe = [];
     for (const c of localCandidates) {
       const hit = peekProbeInlineMediaCache(c.streamUrl);
       if (hit) {
-        const st = hit.ok ? 'ok' : 'failed';
-        if (probeMap[c.streamUrl] !== st) {
-          cachedUpdates[c.streamUrl] = st;
+        const entry = toProbeEntry(hit);
+        const cur = probeMap[c.streamUrl];
+        if (!cur || cur.status !== entry.status || cur.ver !== entry.ver || cur.code !== entry.code) {
+          cachedUpdates[c.streamUrl] = entry;
           hasCachedUpdate = true;
         }
       } else {
@@ -866,8 +1165,12 @@ export function ChatInlineMediaGallery({
       for (const c of toProbe) {
         probeInlineMedia(c.streamUrl, { signal: ac.signal }).then((res) => {
           if (cancelled || res?.aborted) return;
-          const st = res?.ok ? 'ok' : 'failed';
-          setProbeMap((prev) => (prev[c.streamUrl] === st ? prev : { ...prev, [c.streamUrl]: st }));
+          const entry = toProbeEntry(res);
+          setProbeMap((prev) => {
+            const cur = prev[c.streamUrl];
+            if (cur && cur.status === entry.status && cur.ver === entry.ver && cur.code === entry.code) return prev;
+            return { ...prev, [c.streamUrl]: entry };
+          });
         });
       }
     };
@@ -886,7 +1189,7 @@ export function ChatInlineMediaGallery({
 
   const [expanded, setExpanded] = useState(false);
 
-  // 收敛有效展示条目（含同工具落盘失败回退内存图）
+  // 收敛有效展示条目（修复首帧失败缓存读取 + Read 15min 新鲜窗 + P1–P3 MEDIA_FORBIDDEN 安全兜底卡）
   const resolvedItems = useMemo(() => {
     const out = [];
     for (let i = 0; i < candidates.length; i += 1) {
@@ -904,8 +1207,18 @@ export function ChatInlineMediaGallery({
         });
         continue;
       }
-      const st = probeMap[c.streamUrl] || (peekProbeInlineMediaCache(c.streamUrl)?.ok ? 'ok' : null);
-      if (st === 'ok') {
+      const cached = peekProbeInlineMediaCache(c.streamUrl);
+      const probe = probeMap[c.streamUrl] || (cached ? toProbeEntry(cached) : null);
+      if (probe?.status === 'ok') {
+        if (c.fromReadTool) {
+          const okFresh = shouldDisplayReadMediaCandidate({
+            probeResult: { ok: true, lastModifiedMs: probe.lastModifiedMs, clockOffsetMs: probe.clockOffsetMs },
+            turnStartedAtMs: c.turnStartedAtMs,
+            turnStartedSource: c.turnStartedSource,
+            turnHasWriteOrGenTool: c.turnHasWriteOrGenTool,
+          });
+          if (!okFresh) continue;
+        }
         const fbSrc = c.fallbackImage
           ? (c.fallbackImage.src || (c.fallbackImage.isSvg && c.fallbackImage.rawSvg ? buildStaticSvgDataUrl(c.fallbackImage.rawSvg) : ''))
           : '';
@@ -915,12 +1228,14 @@ export function ChatInlineMediaGallery({
           mediaKind: c.mediaKind,
           isSvg: c.isSvg,
           streamUrl: c.streamUrl,
+          dedupeKey: c.dedupeKey,
+          probeVer: probe.ver || '',
           path: c.path,
           fileName: c.fileName,
           workspaceRoot: c.workspaceRoot,
           fallbackSrc: fbSrc || '',
         });
-      } else if (st === 'failed' && c.fallbackImage) {
+      } else if (probe?.status === 'failed' && c.fallbackImage) {
         const fb = c.fallbackImage;
         const src = fb.src || (fb.isSvg && fb.rawSvg ? buildStaticSvgDataUrl(fb.rawSvg) : null);
         if (src) {
@@ -930,9 +1245,16 @@ export function ChatInlineMediaGallery({
             mediaKind: 'image',
             src,
             isSvg: Boolean(fb.isSvg),
-            name: c.fileName || `生成图片 ${i + 1}`,
+            name: safeMediaBasename(c.path) || c.fileName || `生成图片 ${i + 1}`,
           });
         }
+      } else if (probe?.status === 'failed' && !c.fallbackImage && !c.fromReadTool && c.priority <= 3 && probe.code === 'MEDIA_FORBIDDEN') {
+        out.push({
+          key: `gal-oow:${c.dedupeKey}`,
+          kind: 'oow-card',
+          mediaKind: c.mediaKind,
+          path: c.path,
+        });
       }
     }
     return out;
@@ -964,7 +1286,7 @@ export function ChatInlineMediaGallery({
   useEffect(() => {
     const imgs = [];
     for (const item of visibleItems) {
-      if (item.mediaKind !== 'image') continue;
+      if (item.kind === 'oow-card' || item.mediaKind !== 'image') continue;
       if (item.kind === 'memory-image') {
         imgs.push({
           key: item.key,
@@ -998,8 +1320,9 @@ export function ChatInlineMediaGallery({
   if (resolvedItems.length === 0) return null;
 
   const hiddenCount = Math.max(0, resolvedItems.length - DEFAULT_VISIBLE_GALLERY_ITEMS);
-  const imageItems = visibleItems.filter((it) => it.mediaKind === 'image');
-  const avItems = visibleItems.filter((it) => it.mediaKind !== 'image');
+  const imageItems = visibleItems.filter((it) => it.kind !== 'oow-card' && it.mediaKind === 'image');
+  const avItems = visibleItems.filter((it) => it.kind !== 'oow-card' && it.mediaKind !== 'image');
+  const oowItems = visibleItems.filter((it) => it.kind === 'oow-card');
   const singleImage = imageItems.length === 1;
 
   return (
@@ -1021,8 +1344,8 @@ export function ChatInlineMediaGallery({
               <div
                 key={item.key}
                 data-testid="inline-media-image"
-                className={`relative overflow-hidden rounded-lg border border-canvas-deep bg-canvas-warm/40 ${
-                  singleImage ? 'inline-block max-w-full' : 'w-full'
+                className={`relative overflow-hidden rounded-lg border border-canvas-deep bg-canvas-warm/40 flex flex-col ${
+                  singleImage ? 'inline-flex max-w-full' : 'w-full'
                 }`}
               >
                 <img
@@ -1035,11 +1358,55 @@ export function ChatInlineMediaGallery({
                       : 'block w-full h-44 object-contain bg-canvas-warm/60 cursor-zoom-in'
                   }
                 />
+                <div className="flex items-center justify-between gap-1.5 px-2 py-1 border-t border-canvas-deep/60 bg-canvas-warm/80 text-[var(--fs-meta)] text-ink-soft min-w-0">
+                  <span className="truncate font-mono max-w-[140px]">{item.name}</span>
+                  <span className="inline-flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      data-testid="inline-media-copy-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        copyImageToClipboardSync({
+                          src: item.src,
+                          isSvg: item.isSvg,
+                          isRemote: false,
+                          onSuccess: () => showChatLinkNotice('已复制图片到剪贴板', 'info'),
+                          onFallbackSvg: () => showChatLinkNotice('已复制清洗后的 SVG 源码', 'info'),
+                          onError: (msg) => showChatLinkNotice(msg || '复制图片失败', 'warn'),
+                        });
+                      }}
+                      title="复制图片"
+                      aria-label="复制图片"
+                      className="inline-flex items-center px-1.5 py-0.5 rounded text-ink-muted hover:text-ink hover:bg-canvas-deep/60 transition-colors"
+                    >
+                      <Copy size={14} />
+                    </button>
+                    {onQuoteToComposer && (
+                      <button
+                        type="button"
+                        data-testid="inline-media-quote-btn"
+                        disabled={!canQuote || isRestricted}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (!canQuote || isRestricted) return;
+                          onQuoteToComposer({ src: item.src, name: item.name, path: '', isSvg: item.isSvg, isRemote: false });
+                        }}
+                        title={!canQuote || isRestricted ? '当前会话只读或已归档，不可引用' : '引用到输入框'}
+                        aria-label="引用到输入框"
+                        className="inline-flex items-center px-1.5 py-0.5 rounded text-ink-muted hover:text-accent hover:bg-canvas-deep/60 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                      >
+                        <CornerLeftUp size={14} />
+                      </button>
+                    )}
+                  </span>
+                </div>
               </div>
             ) : (
               <LoadedLocalImageCard
                 key={item.key}
                 streamUrl={item.streamUrl}
+                dedupeKey={item.dedupeKey}
+                probeVer={item.probeVer}
                 isSvg={item.isSvg}
                 fileName={item.fileName}
                 path={item.path}
@@ -1049,6 +1416,9 @@ export function ChatInlineMediaGallery({
                 lightboxKey={item.key}
                 onSrcReady={handleLocalSrcReady}
                 onOpenLightbox={onOpenLightbox}
+                canQuote={canQuote}
+                isRestricted={isRestricted}
+                onQuoteToComposer={onQuoteToComposer}
               />
             )
           ))}
@@ -1075,15 +1445,24 @@ export function ChatInlineMediaGallery({
         )
       ))}
 
+      {oowItems.map((item) => (
+        <OutOfWorkspaceMediaCard
+          key={item.key}
+          path={item.path}
+          mediaKind={item.mediaKind}
+          isRestricted={isRestricted}
+        />
+      ))}
+
       {hiddenCount > 0 && (
         <div>
           <button
             type="button"
             data-testid="chat-inline-media-expand"
             onClick={() => setExpanded((v) => !v)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas-warm hover:bg-canvas-deep/50 text-[0.75rem] text-ink-soft hover:text-ink font-body transition-colors"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas-warm hover:bg-canvas-deep/50 text-[var(--fs-meta)] text-ink-soft hover:text-ink font-body transition-colors"
           >
-            {expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+            {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
             <span>{expanded ? '收起多余媒体' : `展开其余 ${hiddenCount} 个媒体`}</span>
           </button>
         </div>
@@ -1093,13 +1472,31 @@ export function ChatInlineMediaGallery({
 }
 
 // ── 同回合统一媒体作用域与全屏灯箱宿主（供 TurnBubble 与 MessageBubble 助手回复共用） ──
-export function TurnInlineMediaHost({ turn, fullText = '', isLive = false, children }) {
+export function TurnInlineMediaHost({
+  turn,
+  fullText = '',
+  isLive = false,
+  isLiveOrRecent = false,
+  userAttachmentPaths = null,
+  isReadOnly = false,
+  children,
+}) {
   const wsCtx = useContext(ChatWorkspaceContext);
   const workspaceRoot = wsCtx?.workspaceRoot || '';
+  const remoteAccessProfile = useStore((s) => s.remoteAccessProfile);
+  const isRestricted = typeof window !== 'undefined'
+    && (window.__cguiRemoteAuth?.isLocal !== true
+      || (window.__cguiRemoteAuth?.isLocal === false && (window.__cguiRemoteAuth?.viaTunnel === true || (remoteAccessProfile && remoteAccessProfile !== 'lan-parity'))));
+  const canQuote = !isReadOnly && !isRestricted;
 
   const [bodyImages, setBodyImages] = useState([]);
   const [galleryImages, setGalleryImages] = useState([]);
   const [activeLightboxKey, setActiveLightboxKey] = useState(null);
+
+  const handleQuoteToComposer = useCallback((info) => {
+    if (!canQuote) return;
+    void quoteMediaToActiveComposer(info);
+  }, [canQuote]);
 
   const registerBodyImage = useCallback((key, info) => {
     setBodyImages((prev) => {
@@ -1147,11 +1544,14 @@ export function TurnInlineMediaHost({ turn, fullText = '', isLive = false, child
     () => ({
       enabled: true,
       workspaceRoot,
+      canQuote,
+      isRestricted,
+      onQuoteToComposer: handleQuoteToComposer,
       registerBodyImage,
       unregisterBodyImage,
       openLightboxByKey,
     }),
-    [workspaceRoot, registerBodyImage, unregisterBodyImage, openLightboxByKey],
+    [workspaceRoot, canQuote, isRestricted, handleQuoteToComposer, registerBodyImage, unregisterBodyImage, openLightboxByKey],
   );
 
   const activeIdx = activeLightboxKey
@@ -1160,30 +1560,29 @@ export function TurnInlineMediaHost({ turn, fullText = '', isLive = false, child
   const activeImg = activeIdx >= 0 ? allLightboxImages[activeIdx] : null;
   const hasMultiple = allLightboxImages.length > 1;
 
+  const galleryEl = (
+    <ChatInlineMediaGallery
+      turn={turn}
+      fullText={fullText}
+      isLive={isLive}
+      isLiveOrRecent={isLiveOrRecent}
+      userAttachmentPaths={userAttachmentPaths}
+      canQuote={canQuote}
+      isRestricted={isRestricted}
+      onQuoteToComposer={handleQuoteToComposer}
+      onGalleryImagesChange={setGalleryImages}
+      onOpenLightbox={openLightboxByKey}
+    />
+  );
+
   return (
     <ChatInlineMediaContext.Provider value={ctxValue}>
       {typeof children === 'function'
-        ? children({
-          gallery: (
-            <ChatInlineMediaGallery
-              turn={turn}
-              fullText={fullText}
-              isLive={isLive}
-              onGalleryImagesChange={setGalleryImages}
-              onOpenLightbox={openLightboxByKey}
-            />
-          ),
-        })
+        ? children({ gallery: galleryEl })
         : (
           <>
             {children}
-            <ChatInlineMediaGallery
-              turn={turn}
-              fullText={fullText}
-              isLive={isLive}
-              onGalleryImagesChange={setGalleryImages}
-              onOpenLightbox={openLightboxByKey}
-            />
+            {galleryEl}
           </>
         )}
       <ImageLightbox
@@ -1192,6 +1591,9 @@ export function TurnInlineMediaHost({ turn, fullText = '', isLive = false, child
         path={activeImg?.path || ''}
         isSvg={Boolean(activeImg?.isSvg)}
         isRemote={Boolean(activeImg?.isRemote)}
+        canQuote={canQuote}
+        isRestricted={isRestricted}
+        onQuoteToComposer={handleQuoteToComposer}
         counter={activeImg ? `${activeIdx + 1} / ${allLightboxImages.length}` : ''}
         onPrev={activeImg && hasMultiple && activeIdx > 0 ? () => setActiveLightboxKey(allLightboxImages[activeIdx - 1].key) : null}
         onNext={activeImg && hasMultiple && activeIdx < allLightboxImages.length - 1 ? () => setActiveLightboxKey(allLightboxImages[activeIdx + 1].key) : null}

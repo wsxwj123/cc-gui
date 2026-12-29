@@ -994,7 +994,7 @@ function UsageDisplay({ message, hideCost = false }) {
 // making the whole UI (provider & model menus included) feel laggy. `turn` comes
 // from the persisted `messages` array which is referentially stable while a NEW
 // turn streams into separate state, so memo lets the old turns skip re-render.
-function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch, onQuoteToParent, retryActive, hiddenSendNotices = null, isLiveTurn = false, hideCost = false }) {
+function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch, onQuoteToParent, retryActive, hiddenSendNotices = null, isLiveTurn = false, isLiveOrRecent = false, userAttachmentPaths = null, isReadOnly = false, hideCost = false }) {
   const [showThinking, setShowThinking] = useState(false);
   const chatMode = useStore((s) => s.chatMode);
   const showChatAvatar = useStore((s) => s.showChatAvatar);
@@ -1153,7 +1153,11 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
       if (mdKeys) {
         for (const k of mdKeys) excluded.push(k);
       }
-      const galleryItems = extractTurnGalleryItems(turn, { fullText, workspaceRoot: cwd });
+      const galleryItems = extractTurnGalleryItems(turn, {
+        workspaceRoot: cwd,
+        bodyMediaKeys: mdKeys,
+        userAttachmentPaths,
+      });
       if (Array.isArray(galleryItems)) {
         for (const it of galleryItems) {
           if (it?.path) excluded.push(it.path);
@@ -1162,7 +1166,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
       }
     } catch {}
     return extractTurnArtifacts(turn, cwd, excluded);
-  }, [turn, fullText, cwd, isTurnActive, chatMode]);
+  }, [turn, fullText, cwd, isTurnActive, chatMode, userAttachmentPaths]);
 
   const expandMetaValue = useMemo(() => ({
     bucketKey: turn.ownerKey || stateSessionId || null,
@@ -1198,12 +1202,19 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
           {showChatAvatar && (
             <div className="flex items-center gap-2 mb-1.5 min-h-[34px]">
               <AssistantName model={turn.model} />
-              <span className="text-[0.75rem] text-ink-faint font-mono">{formatTime(turn.timestamp)}</span>
+              <span className="text-[0.75rem] text-ink-faint font-mono">{formatTime(turn.timestamp || turn.startedAt)}</span>
             </div>
           )}
 
-          {/* r349 M6: AI 回复彻底无气泡底色外框（纯净文档流），纯聊天模式亦不套气泡底色 */}
-          <TurnInlineMediaHost turn={turn} fullText={fullText} isLive={isLiveStream}>
+          {/* r349 M6 / r352 M14: AI 回复彻底无气泡底色外框（纯净文档流）+ 媒体作用域透传 */}
+          <TurnInlineMediaHost
+            turn={turn}
+            fullText={fullText}
+            isLive={isLiveStream}
+            isLiveOrRecent={Boolean(isLiveOrRecent || isLiveStream)}
+            userAttachmentPaths={userAttachmentPaths}
+            isReadOnly={Boolean(isReadOnly)}
+          >
           {({ gallery }) => (
           <>
           <div className="contents">

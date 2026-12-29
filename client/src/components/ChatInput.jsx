@@ -752,6 +752,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           useStore.getState().setDraftContextChips(attKey, fillChips);
         }
       }
+      if (Array.isArray(detail.uploadFiles) && detail.uploadFiles.length > 0) {
+        for (const f of detail.uploadFiles) {
+          if (f) void uploadAttachment(f);
+        }
+      }
       if (detail.editMode) setEditingResend(true);
       const ta = textareaRef.current;
       if (ta) {

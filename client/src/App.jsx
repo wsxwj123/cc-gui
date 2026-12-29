@@ -350,6 +350,11 @@ import {
   buildAutoWorktreeName,
 } from './utils/worktreePrefs.js';
 import { refreshWorkspaceFileIndex, setActiveWorkspaceRoots } from './utils/chatFileRefs.js';
+import {
+  buildTurnUserAttachmentsMap,
+  invalidateInlineMediaCache,
+  mediaKindOfPath,
+} from './utils/chatInlineMedia.js';
 import { escRoute, idleEscAction, escYieldCardId, isEditableTarget } from './utils/escAction.js';
 import { isImeKeydown, isImeReactKeydown } from './utils/imeGuard.js';
 import { waitingSessionKeys, countAttention, applyAttentionBadge } from './utils/attention.js';
@@ -10498,6 +10503,16 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 // r226:结果对象与子代理分支同一个出口;同一个块只算一次,下面 blocks 与 toolCalls 两处各展开成独立对象。
                 const blockResult = toolResultFromBlock(block);
                 const resultPayload = { ...blockResult, ...movedFields };
+                // r352 M14 通道 ①：本回合写盘媒体文件完成时定向失效该路径缓存，确保同名覆写图立显新帧
+                if (!block.is_error) {
+                  const _doneTc = currentToolCalls.find((tc) => tc.id === block.tool_use_id);
+                  if (_doneTc && (_doneTc.name === 'Write' || _doneTc.name === 'Edit' || _doneTc.name === 'MultiEdit')) {
+                    const _fp = _doneTc.input?.file_path || _doneTc.input?.path;
+                    if (typeof _fp === 'string' && mediaKindOfPath(_fp)) {
+                      invalidateInlineMediaCache([_fp], sessionWorkspaceRoot);
+                    }
+                  }
+                }
                 orderedBlocks = orderedBlocks.map((b) =>
                   b.type === 'tool_use' && b.toolCall?.id === block.tool_use_id
                     ? { ...b, toolCall: { ...b.toolCall, result: resultPayload } }
@@ -13673,6 +13688,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       </div>
     );
   }, [reattachTail, streamingBlocks, messages, sessionQueueKey, streamingModel]);
+  const isSessionReadOnly = Boolean(selectedSession?.archived || isPaneRestricted);
+  const liveTurnUserAttachments = useMemo(
+    () => buildTurnUserAttachmentsMap([...peerPlacement.list, ...renderChat], sessionWorkspaceRoot).latestActivePaths,
+    [peerPlacement.list, renderChat, sessionWorkspaceRoot],
+  );
   const liveStreamBubble = useMemo(
     () => (liveSteerSegments || [{ blocks: streamingBlocks, steer: null }]).map((seg, si, segs) => {
       const first = si === 0;
@@ -13688,11 +13708,13 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               // 不强制展开就会在切口在途时画成收起(口径 3 要求整轮展开)。
               ? { forceOpen: true, headless: si > 0, summary: liveSteerSummary }
               : { forceOpen: false, headless: false, summary: null }}>
-              <TurnBubble turn={{
+              <TurnBubble
+                turn={{
                 // 'streaming' 是 TurnBubble 的"这条还在产出"哨兵(头像转、入场动画、
                 // isLive)。新内容只会追加到【最后一段】,所以哨兵给它;切口之前的
                 // 段已经定型,拿到 streaming-<i> 就不再转圈。
-                uuid: si === segs.length - 1 ? 'streaming' : `streaming-${si}`, type: 'turn', timestamp: new Date().toISOString(), model: streamingModel,
+                // r352 M14: 直播态不写伪服务端 timestamp，由已固化的 startedAt 严格代表客户端时钟域
+                uuid: si === segs.length - 1 ? 'streaming' : `streaming-${si}`, type: 'turn', timestamp: null, model: streamingModel,
                 ownerKey: streamOwnerKeyRef.current || sessionQueueKey,
                 // legacy 三件套只属于第一段:不发 partial stream_event 的 provider
                 // 没有 blocks 可切,内容全在这里,复制到每段就是重复渲染。
@@ -13706,14 +13728,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 usage: null,
                 // 已完成的子代理各自那条金额(键 = toolUseId,见 liveSubUsageTurn)。
                 subUsage: liveSubUsageTurn,
-              }} />
+              }}
+                isLiveOrRecent
+                userAttachmentPaths={liveTurnUserAttachments}
+                isReadOnly={isSessionReadOnly}
+              />
             </StripRoundContext.Provider>
           )}
           {seg.steer && renderSteerBubbleRef.current(seg.steer)}
         </React.Fragment>
       );
     }),
-    [streamingBlocks, streamingText, streamingThinking, streamingToolCalls, liveSteerSegments, streamingModel, liveSubUsageTurn],
+    [streamingBlocks, streamingText, streamingThinking, streamingToolCalls, liveSteerSegments, streamingModel, liveSubUsageTurn, liveTurnUserAttachments, isSessionReadOnly],
   );
   // r157:流式气泡外的「实时状态行宿主」context(值变了只重渲订阅它的 CoworkBlocks,不打穿上面的记忆化)。
   // 是否由工作组头行承载走唯一判定 isLiveLineHostedByGroup;blocks 取最后一段(新内容只追加到它,
@@ -15173,6 +15199,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 liveHostUuid={reattachHostUuid}
                 liveHostValue={reattachHostValue}
                 liveActiveUuid={reattachActiveUuid}
+                isReadOnly={isSessionReadOnly}
               />
               {historyApiErrorUi && (
                 <div key={`api-error-actions-${historyApiErrorUi.uuid || ''}`}>
@@ -15205,7 +15232,11 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                           <TurnBubble turn={msg} onRetry={handleRetryTurn} onRetryTool={(toolCall) => handleRetryTool(msg, toolCall)}
                             onOpenSideBranch={openSideBranchAtTurn} onQuoteToParent={currentSideBranch ? quoteToParent : null}
                             retryActive={retryActiveUuid === msg.uuid}
-                            hiddenSendNotices={liveSendHidden.get(msg.uuid) || null} isLiveTurn={Boolean(reattachActiveUuid && msg.uuid === reattachActiveUuid)} />
+                            hiddenSendNotices={liveSendHidden.get(msg.uuid) || null}
+                            isLiveTurn={Boolean(reattachActiveUuid && msg.uuid === reattachActiveUuid)}
+                            isLiveOrRecent
+                            userAttachmentPaths={liveTurnUserAttachments}
+                            isReadOnly={isSessionReadOnly} />
                         </LiveHostContext.Provider>
                         {/* r176:动作区与历史回合共用 ApiErrorActions(三种动作的处理函数不变)。 */}
                         {(msg.errorAction || msg.errorHints) && (

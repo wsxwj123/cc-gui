@@ -10,6 +10,7 @@ import {
 } from './markdownImages.js';
 import { buildStaticSvgDataUrl } from './svgSanitize.js';
 import { extractToolResultImages } from './toolResult.js';
+import { isValidRetryUserMessage } from './messageAnchor.js';
 
 export const IMAGE_MEDIA_EXTS = Object.freeze(new Set([
   'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', 'svg',
@@ -33,13 +34,26 @@ export const MAX_TOOL_IMAGE_TOTAL_CHARS = 24_000_000;
 export const MAX_TOOL_TEXT_SCAN_CHARS = 64_000;
 export const SVG_MAX_BYTES = 2 * 1024 * 1024;
 export const INLINE_MEDIA_MAX_PATH_LEN = 4096;
+export const READ_MEDIA_FRESH_WINDOW_MS = 15 * 60 * 1000;
+export const MAX_READ_MEMORY_IMAGES_PER_TURN = 4;
 
+// r352 M14: 保留纯搜索/规划/待办类工具忽略；Read 走 P3.5 新鲜窗口，Agent/Task/Skill 走高置信（禁 P5）
 export const NON_GENERATING_TOOLS = Object.freeze(new Set([
-  'Read', 'Grep', 'Glob', 'LS', 'WebSearch', 'WebFetch',
+  'Grep', 'Glob', 'LS', 'WebSearch', 'WebFetch',
   'AskUserQuestion', 'ExitPlanMode', 'TodoWrite',
   'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet',
-  'Task', 'Agent', 'Workflow', 'Skill',
+  'Workflow',
 ]));
+
+export const EXPLICIT_DELIVERY_TOOLS = Object.freeze(new Set([
+  'SendUserFile', 'present_files',
+]));
+
+export const HIGH_CONFIDENCE_ONLY_TOOLS = Object.freeze(new Set([
+  'Agent', 'Task', 'Skill',
+]));
+
+const UPLOAD_DIR_SEGMENT_RE = /(?:^|\/)\.claude-gui\/uploads(?:\/|$)/i;
 
 const ALLOWED_TOOL_IMAGE_MIMES = new Set([
   'image/png',
@@ -90,6 +104,121 @@ export function fileBaseName(filePath) {
   if (typeof filePath !== 'string' || !filePath) return '';
   const parts = filePath.split(/[/\\]+/).filter(Boolean);
   return parts[parts.length - 1] || filePath;
+}
+
+/** 跨平台安全脱敏文件名（绝不泄露父目录绝对路径，绝不 mutate 原对象）。 */
+export function safeMediaBasename(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath) return '';
+  const parts = rawPath.split(/[/\\]/).filter(Boolean);
+  return parts[parts.length - 1] || '';
+}
+
+/** 判断路径是否属于用户上传目录（/.claude-gui/uploads/）或本轮用户上传原图集合。 */
+export function isUserUploadedMediaPath(rawOrAbsPath, userAttachmentKeys = null, workspaceRoot = '') {
+  if (typeof rawOrAbsPath !== 'string' || !rawOrAbsPath.trim()) return false;
+  const posix = rawOrAbsPath.trim().replace(/\\/g, '/');
+  if (UPLOAD_DIR_SEGMENT_RE.test(posix)) return true;
+  if (userAttachmentKeys && userAttachmentKeys.size > 0) {
+    const k = normalizeMediaDedupeKey(rawOrAbsPath, { workspaceRoot });
+    if (k && userAttachmentKeys.has(k)) return true;
+    const rawKey = normalizeMediaDedupeKey(rawOrAbsPath);
+    if (rawKey && userAttachmentKeys.has(rawKey)) return true;
+  }
+  return false;
+}
+
+/**
+ * r352 M14: 单趟 O(N) 预计算每个助手回合关联的用户附件路径集合（兼容主提问 + 中途 steered 并入 + 流式态）。
+ */
+export function buildTurnUserAttachmentsMap(messages, workspaceRoot = '') {
+  const byTurnUuid = new Map();
+  let activePaths = new Set();
+
+  const collectFromMsg = (msg, targetSet) => {
+    const atts = Array.isArray(msg?.attachments) ? msg.attachments : [];
+    for (const att of atts) {
+      const p = typeof att === 'string' ? att : (att?.path || att?.filePath || '');
+      if (typeof p === 'string' && p.trim()) {
+        const k = normalizeMediaDedupeKey(p, { workspaceRoot });
+        if (k) targetSet.add(k);
+        targetSet.add(p.trim());
+      }
+    }
+  };
+
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!m || typeof m !== 'object') continue;
+    if (isValidRetryUserMessage(m)) {
+      if (m.steered === true) {
+        collectFromMsg(m, activePaths);
+      } else {
+        activePaths = new Set();
+        collectFromMsg(m, activePaths);
+      }
+      continue;
+    }
+    if (m.type === 'turn' && typeof m.uuid === 'string' && m.uuid) {
+      byTurnUuid.set(m.uuid, new Set(activePaths));
+    }
+  }
+
+  return {
+    byTurnUuid,
+    latestActivePaths: new Set(activePaths),
+  };
+}
+
+function parseTimestampMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    const ms = Date.parse(raw.trim());
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return null;
+}
+
+/**
+ * r352 M14: 严格隔离宿主机服务端时钟域（'server'）与直播客户端固化时钟域（'client'）。
+ * 严禁在此处调用动态 Date.now()，避免长时间停留后重渲导致新鲜窗口漂移。
+ */
+export function resolveTurnTimeAnchor(turn) {
+  if (!turn || typeof turn !== 'object') {
+    return { turnStartedAtMs: null, turnStartedSource: null };
+  }
+  const serverMs = parseTimestampMs(turn.timestamp);
+  if (serverMs !== null) {
+    return { turnStartedAtMs: serverMs, turnStartedSource: 'server' };
+  }
+  const clientMs = parseTimestampMs(turn.startedAt);
+  if (clientMs !== null) {
+    return { turnStartedAtMs: clientMs, turnStartedSource: 'client' };
+  }
+  return { turnStartedAtMs: null, turnStartedSource: null };
+}
+
+/**
+ * r352 M14: Read 读媒体 15 分钟新鲜窗口判定（严格隔离 server / client 时钟域）：
+ * - server 时钟域直接比对 Last-Modified >= turnStartedAtMs - 15min，绝不叠加 clockOffsetMs；
+ * - client 时钟域对齐 alignedTurnStartMs = turnStartedAtMs + clockOffsetMs；
+ * - 200 OK 缺 Last-Modified（或回合缺有效时间锚）时，仅当同回合含写盘/生图工具保守展示，否则隐藏防旧图刷屏。
+ */
+export function shouldDisplayReadMediaCandidate({
+  probeResult,
+  turnStartedAtMs = null,
+  turnStartedSource = null,
+  turnHasWriteOrGenTool = false,
+} = {}) {
+  if (!probeResult || !probeResult.ok) return false;
+  const lastModMs = probeResult.lastModifiedMs;
+  if (Number.isFinite(lastModMs) && Number.isFinite(turnStartedAtMs)) {
+    if (turnStartedSource === 'server') {
+      return lastModMs >= turnStartedAtMs - READ_MEDIA_FRESH_WINDOW_MS;
+    }
+    const offset = Number.isFinite(probeResult.clockOffsetMs) ? probeResult.clockOffsetMs : 0;
+    const alignedStart = turnStartedAtMs + offset;
+    return lastModMs >= alignedStart - READ_MEDIA_FRESH_WINDOW_MS;
+  }
+  return Boolean(turnHasWriteOrGenTool);
 }
 
 /** 5 步逐段 Windows 保留设备名检测（双平台一致，与后端 inline-media-policy 同源）。 */
@@ -1261,17 +1390,57 @@ function collectTurnToolCalls(turn) {
 export function extractTurnGalleryItems(turn, {
   workspaceRoot = '',
   bodyMediaKeys = null,
+  userAttachmentPaths = null,
+  turnStartedAtMs = undefined,
+  turnStartedSource = undefined,
   sanitizeSvg = buildStaticSvgDataUrl,
 } = {}) {
   const toolCalls = collectTurnToolCalls(turn);
   if (toolCalls.length === 0) return [];
 
   const bodyKeys = bodyMediaKeys instanceof Set ? bodyMediaKeys : new Set();
+  const userAttachmentKeys = new Set();
+  if (userAttachmentPaths) {
+    for (const raw of userAttachmentPaths) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const k = normalizeMediaDedupeKey(raw, { workspaceRoot });
+      if (k) userAttachmentKeys.add(k);
+      const rawK = normalizeMediaDedupeKey(raw);
+      if (rawK) userAttachmentKeys.add(rawK);
+    }
+  }
+
+  const timeAnchor = (turnStartedAtMs !== undefined || turnStartedSource !== undefined)
+    ? {
+      turnStartedAtMs: Number.isFinite(turnStartedAtMs) ? turnStartedAtMs : null,
+      turnStartedSource: turnStartedSource || null,
+    }
+    : resolveTurnTimeAnchor(turn);
+
+  // 检测本回合是否包含真实写盘/生图/投递工具（用于 Read 缺 Last-Modified 头的保守展示策略）
+  let turnHasWriteOrGenTool = false;
+  for (const tc of toolCalls) {
+    const n = String(tc?.name || '');
+    if (!n || NON_GENERATING_TOOLS.has(n) || n === 'Read') continue;
+    if (!tc.result || tc.result.isError === true || tc.result.interrupted === true) continue;
+    if (n === 'Bash') {
+      const analyzed = analyzeBashCommand(typeof tc.input?.command === 'string' ? tc.input.command : '');
+      if (!analyzed.skipAll) {
+        turnHasWriteOrGenTool = true;
+        break;
+      }
+    } else {
+      turnHasWriteOrGenTool = true;
+      break;
+    }
+  }
+
   const localCandidates = [];
   const memoryCandidates = [];
 
   let totalToolImageChars = 0;
   let totalToolImages = 0;
+  let readMemoryImagesCount = 0;
   const seenImageFingerprints = new Set();
 
   for (let tcIdx = 0; tcIdx < toolCalls.length; tcIdx += 1) {
@@ -1282,6 +1451,18 @@ export function extractTurnGalleryItems(turn, {
     if (!res || res.isError === true || res.interrupted === true) continue;
     const toolCallId = tc.id || `tc-${tcIdx}`;
 
+    const isReadTool = name === 'Read';
+    const isExplicitDelivery = EXPLICIT_DELIVERY_TOOLS.has(name);
+    const isHighConfOnly = HIGH_CONFIDENCE_ONLY_TOOLS.has(name);
+
+    // Read 工具先检查是否读取了用户本轮上传原图或 UPLOAD_DIR，命中则整条跳过防重复回贴
+    if (isReadTool) {
+      const readFp = tc.input?.file_path || tc.input?.path || '';
+      if (typeof readFp === 'string' && readFp.trim() && isUserUploadedMediaPath(readFp, userAttachmentKeys, workspaceRoot)) {
+        continue;
+      }
+    }
+
     // 1) 提取来源 2（图像块）
     const rawImages = Array.isArray(res.images) && res.images.length > 0
       ? res.images
@@ -1289,6 +1470,7 @@ export function extractTurnGalleryItems(turn, {
     const tcMemoryImages = [];
     for (const img of rawImages || []) {
       if (totalToolImages >= MAX_GALLERY_ITEMS) break;
+      if (isReadTool && readMemoryImagesCount >= MAX_READ_MEMORY_IMAGES_PER_TURN) break;
       const norm = normalizeToolImageBlock(img, sanitizeSvg);
       if (!norm) continue;
       if (seenImageFingerprints.has(norm.fingerprint)) continue;
@@ -1296,6 +1478,7 @@ export function extractTurnGalleryItems(turn, {
       seenImageFingerprints.add(norm.fingerprint);
       totalToolImageChars += norm.charSize;
       totalToolImages += 1;
+      if (isReadTool) readMemoryImagesCount += 1;
       tcMemoryImages.push({
         itemType: 'memory-image',
         mediaKind: 'image',
@@ -1305,6 +1488,7 @@ export function extractTurnGalleryItems(turn, {
         rawSvg: norm.rawSvg,
         fingerprint: norm.fingerprint,
         toolCallId,
+        fromReadTool: isReadTool,
         order: tcIdx,
       });
     }
@@ -1313,13 +1497,56 @@ export function extractTurnGalleryItems(turn, {
     const tcRawPaths = []; // { raw, priority }
     const inputExcludeKeys = new Set();
     let skipStdout = false;
+    let allowP5 = true;
 
     const addCand = (raw, priority) => {
       if (typeof raw !== 'string' || !raw.trim()) return;
       tcRawPaths.push({ raw: raw.trim(), priority });
     };
 
-    if (name === 'Write' || name === 'Edit' || name === 'MultiEdit') {
+    if (isExplicitDelivery) {
+      // P1: 显式文件投递工具（SendUserFile / present_files）
+      skipStdout = true;
+      allowP5 = false;
+      const inp = tc.input && typeof tc.input === 'object' ? tc.input : {};
+      const pushAny = (val) => {
+        if (typeof val === 'string' && mediaKindOfPath(val)) addCand(val, 1);
+        else if (Array.isArray(val)) {
+          for (const it of val) {
+            if (typeof it === 'string' && mediaKindOfPath(it)) addCand(it, 1);
+            else if (it && typeof it === 'object') {
+              const p = it.path || it.file_path || it.file;
+              if (typeof p === 'string' && mediaKindOfPath(p)) addCand(p, 1);
+            }
+          }
+        }
+      };
+      pushAny(inp.files);
+      pushAny(inp.paths);
+      pushAny(inp.file);
+      pushAny(inp.path);
+      pushAny(inp.file_path);
+      if (typeof res.content === 'string' && res.content) {
+        for (const jp of extractPathsFromStructuredJson(res.content)) {
+          addCand(jp, 1);
+        }
+      }
+    } else if (isReadTool) {
+      // P3.5: Read 读媒体（受 15 分钟新鲜窗口与排除用户上传原图约束，不扫 stdout）
+      skipStdout = true;
+      allowP5 = false;
+      const fp = tc.input?.file_path || tc.input?.path;
+      if (typeof fp === 'string' && mediaKindOfPath(fp)) {
+        addCand(fp, 3.5);
+      }
+    } else if (isHighConfOnly) {
+      // Agent / Task / Skill：仅 P2 结构化 JSON + P4 明确生成语义词，严禁 P5 散落日志路径弱匹配
+      allowP5 = false;
+      const resText = typeof res.content === 'string' ? res.content : '';
+      for (const jp of extractPathsFromStructuredJson(resText)) {
+        addCand(jp, 2);
+      }
+    } else if (name === 'Write' || name === 'Edit' || name === 'MultiEdit') {
       const fp = tc.input?.file_path || tc.input?.path;
       if (typeof fp === 'string' && mediaKindOfPath(fp)) {
         addCand(fp, 1);
@@ -1366,7 +1593,9 @@ export function extractTurnGalleryItems(turn, {
       }
       const { p4, p5 } = extractPathsFromOutputText(res.content);
       for (const p of p4) addCand(p, 4);
-      for (const p of p5) addCand(p, 5);
+      if (allowP5) {
+        for (const p of p5) addCand(p, 5);
+      }
     }
 
     // 解析并按本工具内部去重（保留最高置信度）
@@ -1375,6 +1604,7 @@ export function extractTurnGalleryItems(turn, {
       const parsed = parseChatMediaTarget(raw, { workspaceRoot });
       if (parsed.kind !== 'local') continue;
       if (inputExcludeKeys.has(parsed.dedupeKey)) continue;
+      if (isReadTool && isUserUploadedMediaPath(parsed.path, userAttachmentKeys, workspaceRoot)) continue;
       const prev = tcLocalByKey.get(parsed.dedupeKey);
       if (!prev || priority < prev.priority) {
         tcLocalByKey.set(parsed.dedupeKey, {
@@ -1387,6 +1617,10 @@ export function extractTurnGalleryItems(turn, {
           streamUrl: parsed.streamUrl,
           dedupeKey: parsed.dedupeKey,
           priority,
+          fromReadTool: isReadTool,
+          turnHasWriteOrGenTool,
+          turnStartedAtMs: timeAnchor.turnStartedAtMs,
+          turnStartedSource: timeAnchor.turnStartedSource,
           toolCallId,
           order: tcIdx,
           fallbackImage: null,
@@ -1430,10 +1664,9 @@ export function extractTurnGalleryItems(turn, {
     a.priority !== b.priority ? a.priority - b.priority : a.order - b.order
   ));
 
-  // 统一 12 项上限：先保留高置信确定性本地候选（P1–P3），紧随独立内存图（避免被低置信候选挤掉），
-  // 剩余名额再分配给低置信本地候选（P4–P5）。
-  const highConfidenceLocal = sortedLocal.filter((item) => item.priority <= 3);
-  const lowConfidenceLocal = sortedLocal.filter((item) => item.priority > 3);
+  // 统一 12 项上限：先保留高置信确定性本地候选（P1–P3.5），紧随独立内存图，剩余名额分配给 P4–P5
+  const highConfidenceLocal = sortedLocal.filter((item) => item.priority <= 3.5);
+  const lowConfidenceLocal = sortedLocal.filter((item) => item.priority > 3.5);
   const combined = [...highConfidenceLocal, ...memoryCandidates, ...lowConfidenceLocal];
   const merged = [];
   for (const item of combined) {
@@ -1443,20 +1676,119 @@ export function extractTurnGalleryItems(turn, {
   return merged;
 }
 
-// ── 前端 4 槽 HEAD 探测队列（256 项 30s LRU）与 4 槽 GET 并发加载池（防 429 丢图） ────
+// ── 前端 4 槽 HEAD 探测队列（200 项 30s LRU + 按 dedupeKey 精准订阅失效）与 4 槽 GET 并发加载池 ──
 
 const PROBE_CONCURRENCY = 4;
-const PROBE_CACHE_MAX = 256;
+export const PROBE_CACHE_MAX = 200;
 const PROBE_CACHE_TTL_MS = 30_000;
 
 const BLOB_CONCURRENCY = 4;
-const SVG_CACHE_MAX = 32;
+export const SVG_CACHE_MAX = 200;
+export const LIVE_INVALIDATE_DEDUPE_MAX = 500;
 const RETRY_DELAYS_MS = [250, 700, 1500];
 const MAX_RETRY_AFTER_MS = 3000;
 
 const probeCache = new Map(); // streamUrl -> { at, result }
 let probeInFlightByFetch = new WeakMap(); // fetchFn -> Map<streamUrl, { controller, promise, subscribers, settled }>
 const svgDataUrlCache = new Map(); // streamUrl -> dataUrl
+const keyListeners = new Map(); // dedupeKey -> Set<fn>
+const keyVersionMap = new Map(); // dedupeKey -> number
+const liveInvalidateSeen = new Map(); // `${turnUuid}\0${toolUseId}\0${dedupeKey}` -> true (500 LRU)
+
+export function appendMediaVersionParam(streamUrl, ver) {
+  if (typeof streamUrl !== 'string' || !streamUrl || !ver) return streamUrl || '';
+  const sep = streamUrl.includes('?') ? '&' : '?';
+  return `${streamUrl}${sep}_v=${encodeURIComponent(String(ver))}`;
+}
+
+function dedupeKeyFromStreamUrl(streamUrl) {
+  if (typeof streamUrl !== 'string' || !streamUrl) return '';
+  const qIdx = streamUrl.indexOf('?');
+  if (qIdx < 0) return normalizeMediaDedupeKey(streamUrl);
+  try {
+    const params = new URLSearchParams(streamUrl.slice(qIdx + 1));
+    const p = params.get('path');
+    if (p) return normalizeMediaDedupeKey(p);
+  } catch {}
+  return '';
+}
+
+export function subscribeInlineMediaKey(dedupeKey, listener) {
+  if (!dedupeKey || typeof listener !== 'function') return () => {};
+  let subs = keyListeners.get(dedupeKey);
+  if (!subs) {
+    subs = new Set();
+    keyListeners.set(dedupeKey, subs);
+  }
+  subs.add(listener);
+  return () => {
+    const cur = keyListeners.get(dedupeKey);
+    if (!cur) return;
+    cur.delete(listener);
+    if (cur.size === 0) keyListeners.delete(dedupeKey);
+  };
+}
+
+export function getInlineMediaKeyVersion(dedupeKey) {
+  return keyVersionMap.get(dedupeKey) || 0;
+}
+
+/**
+ * r352 M14: 按路径 / dedupeKey / streamUrl 定向失效 probeCache 与 svgDataUrlCache，
+ * 仅通知订阅该 dedupeKey 的卡片重探与刷新（零整屏重渲）。
+ */
+export function invalidateInlineMediaCache(keysOrPaths = [], workspaceRoot = '') {
+  const targetKeys = new Set();
+  const list = Array.isArray(keysOrPaths) ? keysOrPaths : [keysOrPaths];
+  for (const item of list) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    const trimmed = item.trim();
+    const kFromUrl = trimmed.includes('/api/files/inline-media')
+      ? dedupeKeyFromStreamUrl(trimmed)
+      : normalizeMediaDedupeKey(trimmed, { workspaceRoot });
+    if (kFromUrl) targetKeys.add(kFromUrl);
+    const kRaw = normalizeMediaDedupeKey(trimmed);
+    if (kRaw) targetKeys.add(kRaw);
+  }
+  if (targetKeys.size === 0) return 0;
+
+  for (const url of Array.from(probeCache.keys())) {
+    const k = dedupeKeyFromStreamUrl(url);
+    if (k && targetKeys.has(k)) probeCache.delete(url);
+  }
+  for (const url of Array.from(svgDataUrlCache.keys())) {
+    const k = dedupeKeyFromStreamUrl(url);
+    if (k && targetKeys.has(k)) svgDataUrlCache.delete(url);
+  }
+
+  let notified = 0;
+  for (const k of targetKeys) {
+    const nextVer = (keyVersionMap.get(k) || 0) + 1;
+    keyVersionMap.set(k, nextVer);
+    const subs = keyListeners.get(k);
+    if (subs && subs.size > 0) {
+      for (const fn of Array.from(subs)) {
+        try { fn(nextVer); notified += 1; } catch {}
+      }
+    }
+  }
+  return notified;
+}
+
+/**
+ * 通道 ③ 增量回合去重门控（仅限 isLiveOrRecent === true 回合调用）：
+ * 按 (turnUuid, toolUseId, dedupeKey) 做 500 项 LRU 去重，支持同回合连续覆写同名图且免疫历史水合风暴。
+ */
+export function shouldTriggerLiveMediaInvalidation(turnUuid, toolUseId, dedupeKey) {
+  if (!dedupeKey) return false;
+  const sig = `${turnUuid || ''}\0${toolUseId || ''}\0${dedupeKey}`;
+  if (liveInvalidateSeen.has(sig)) return false;
+  liveInvalidateSeen.set(sig, true);
+  while (liveInvalidateSeen.size > LIVE_INVALIDATE_DEDUPE_MAX) {
+    liveInvalidateSeen.delete(liveInvalidateSeen.keys().next().value);
+  }
+  return true;
+}
 
 function getProbeInFlightMap(fetchFn) {
   let m = probeInFlightByFetch.get(fetchFn);
@@ -1584,12 +1916,26 @@ export async function probeInlineMedia(streamUrl, { signal, fetchFn = globalThis
           await waitWithAbort(delayMs, innerSignal);
           continue;
         }
+        const receivedAtClientMs = Date.now();
+        const etag = resp.headers?.get?.('ETag') || '';
+        const lastModified = resp.headers?.get?.('Last-Modified') || '';
+        const dateHeader = resp.headers?.get?.('Date') || '';
+        const parsedLastMod = lastModified ? Date.parse(lastModified) : NaN;
+        const parsedDate = dateHeader ? Date.parse(dateHeader) : NaN;
+        const lastModifiedMs = Number.isFinite(parsedLastMod) ? parsedLastMod : null;
+        const clockOffsetMs = Number.isFinite(parsedDate) ? (parsedDate - receivedAtClientMs) : 0;
+        const ver = etag || lastModified || String(receivedAtClientMs);
         const result = resp.ok
           ? {
             ok: true,
             status: resp.status,
             mediaKind: resp.headers?.get?.('X-CGUI-Media-Kind') || '',
             contentType: resp.headers?.get?.('Content-Type') || '',
+            etag,
+            lastModified,
+            lastModifiedMs,
+            clockOffsetMs,
+            ver,
           }
           : {
             ok: false,
@@ -1756,4 +2102,7 @@ export function clearInlineMediaCaches() {
   probeCache.clear();
   probeInFlightByFetch = new WeakMap();
   svgDataUrlCache.clear();
+  keyListeners.clear();
+  keyVersionMap.clear();
+  liveInvalidateSeen.clear();
 }
