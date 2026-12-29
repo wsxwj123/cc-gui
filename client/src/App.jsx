@@ -4435,7 +4435,7 @@ function HomeState({ tabIndex = 0 }) {
           marginRight: 'auto',
           marginBottom: 0,
           paddingBottom: '12px',
-          maxWidth: 'var(--cgui-dim-home-col-w, 680px)',
+          maxWidth: 'var(--cgui-dim-home-col-w, 720px)',
         }}
         className="w-full relative flex flex-col items-center shrink-0"
       >
@@ -4584,9 +4584,11 @@ function HomeState({ tabIndex = 0 }) {
             aria-label={project ? '输入消息，开始一个新会话… (/ 打开命令)' : '先选择一个工作区'}
             className="w-full bg-transparent px-4 pt-2.5 pb-1 text-[0.875rem] text-ink font-body resize-none focus:outline-none placeholder-ink-ghost"
           />
-          <div className="cgui-composer-tools flex items-center gap-1.5 px-2.5 pb-2.5 pt-1">
+          <div className="cgui-composer-tools flex items-center gap-1 px-2 pb-2 pt-1">
             <ModelSelector compact permKey={HOME_DRAFT_KEY} effortPermKey={null} drop="up" variant="composer" />
-            <PermissionModeSelector permKey={HOME_DRAFT_KEY} />
+            <div className="shrink-0">
+              <PermissionModeSelector permKey={HOME_DRAFT_KEY} />
+            </div>
             <button
               type="button"
               data-testid="home-attachment-add"
@@ -4610,11 +4612,11 @@ function HomeState({ tabIndex = 0 }) {
                     openProjectListbox(event.key);
                   }
                 }}
-                className="flex w-full items-center gap-1.5 px-2 py-1 rounded-md border border-canvas-deep/70 hover:bg-canvas-warm text-[0.8125rem] text-ink-soft font-body min-w-0 max-w-full overflow-hidden transition-colors"
+                className="flex w-full items-center gap-1 px-1.5 py-1 rounded-md border border-canvas-deep/70 hover:bg-canvas-warm text-[0.8125rem] text-ink-soft font-body min-w-0 max-w-full overflow-hidden transition-colors"
                 title={project ? formatPath(project.path) : '选择工作区'}
               >
                 <FolderOpen size={12} className="text-ink-faint shrink-0" />
-                <span className="truncate min-w-0 max-w-[200px]">{project ? formatPathShort(project.path) : '选择工作区'}</span>
+                <span className="truncate min-w-0 max-w-[148px]">{project ? formatPathShort(project.path) : '选择工作区'}</span>
                 <ChevronDown size={11} className="ctrl-caret text-ink-faint shrink-0" />
               </button>
               <AnchoredPopover anchorRef={projBtnRef} open={projOpen}
@@ -4660,7 +4662,7 @@ function HomeState({ tabIndex = 0 }) {
                         ? '公网受限模式仅允许本地直改'
                         : (effectiveIsolate ? '在独立分支工作树中隔离运行' : '在当前目录直接修改')
                   }
-                  className={`shrink-0 h-7 px-2 rounded-md border text-[length:var(--fs-meta)] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                  className={`shrink-0 h-7 px-1.5 rounded-md border text-[length:var(--fs-meta)] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                     effectiveIsolate
                       ? 'border-accent bg-accent/12 text-accent'
                       : 'border-canvas-deep/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
@@ -15629,10 +15631,24 @@ function ProviderManager({
     });
   };
 
-  const isCur = useCallback((p) => rowIsCurrent(p, activeId), [activeId]);
   const rows = useMemo(
     () => mergeProviderLists({ providers, openaiProviders, customProviders, hidden: showHidden ? null : hiddenProviders }),
     [providers, openaiProviders, customProviders, showHidden, hiddenProviders],
+  );
+  const hasExplicitCurrent = useMemo(
+    () => rows.some((r) => rowIsCurrent(r, activeId)),
+    [rows, activeId],
+  );
+  // r352: 后端合成的 builtin-official 行在未显式 switch 前 is_current=0；
+  // 当全表无显式 current 且全局 provider 未指向自定义中转（无 baseURL）时，官方 Anthropic 即为当前使用。
+  const isOfficialFallbackActive = Boolean(
+    activeId == null
+    && !hasExplicitCurrent
+    && (!currentProvider || currentProvider.isOfficial || !currentProvider.baseURL),
+  );
+  const isCur = useCallback(
+    (p) => (rowIsCurrent(p, activeId) || (isOfficialFallbackActive && p?.source === 'official')),
+    [activeId, isOfficialFallbackActive],
   );
   const filteredRows = useMemo(() => {
     const q = searchQ.trim().toLowerCase();

@@ -370,7 +370,7 @@ function entryStateOf(toolCall) {
 }
 
 // ─── Single Tool Call Row ──────────────────────────────────────
-function ToolCallRow({ toolCall, onRetryTool }) {
+function ToolCallRow({ toolCall, onRetryTool, hoverOnly = false }) {
   const [expanded, setExpanded] = useState(false);
   const Icon = getToolIcon(toolCall.name);
   const askAnswered = isAskAnswered(toolCall);
@@ -393,7 +393,7 @@ function ToolCallRow({ toolCall, onRetryTool }) {
   }
 
   return (
-    <ToolCallWithRetry toolCall={toolCall} onRetryTool={onRetryTool}>
+    <ToolCallWithRetry toolCall={toolCall} onRetryTool={onRetryTool} hoverOnly={hoverOnly}>
       <ToolCardShell
         toolName={toolCall.name}
         status={status}
@@ -653,8 +653,8 @@ function WorkGroup({ items, expanded, onToggle, onRetryTool, movedIds = null, li
                 return (
                   <div key={tc.id || `t-${i}`} data-entry-state={entryStateOf(tc)}>
                     {rich
-                      ? <ToolCallWithRetry toolCall={tc} onRetryTool={onRetryTool}>{rich}</ToolCallWithRetry>
-                      : <ToolCallRow toolCall={tc} onRetryTool={onRetryTool} />}
+                      ? <ToolCallWithRetry toolCall={tc} onRetryTool={onRetryTool} hoverOnly>{rich}</ToolCallWithRetry>
+                      : <ToolCallRow toolCall={tc} onRetryTool={onRetryTool} hoverOnly />}
                   </div>
                 );
               })}

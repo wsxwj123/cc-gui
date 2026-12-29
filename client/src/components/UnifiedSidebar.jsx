@@ -66,7 +66,7 @@ const SidebarSearchBox = React.memo(function SidebarSearchBox({ value, onChange 
       <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-ghost" />
       <input
         type="search"
-        placeholder="搜索工作区 / 会话 / 消息 (≥2 字符)..."
+        placeholder="搜索工作区 / 会话 / 消息…"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {

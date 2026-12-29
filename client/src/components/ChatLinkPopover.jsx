@@ -201,7 +201,23 @@ export function FileLinkBadge({ spec }) {
         data-file-badge={spec.badge}
         data-file-tone={spec.tone}
         className="cgui-file-link-badge"
-      />
+      >
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 16 16"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.5}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className="cgui-file-link-svg"
+        >
+          <path d="M4 2.5h5.2L12.5 5.8V13.5H4V2.5Z" />
+          <path d="M9 2.5v3.5h3.5" />
+          <path d="M6.4 8.4 5.2 9.6l1.2 1.2" />
+          <path d="M9.6 8.4 10.8 9.6l-1.2 1.2" />
+        </svg>
+      </span>
     );
   }
   return <FileLinkSvgIcon icon={spec.icon} tone={spec.tone} />;

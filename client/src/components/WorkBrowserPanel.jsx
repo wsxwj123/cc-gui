@@ -1927,7 +1927,8 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
             </button>
           </div>
 
-          {/* 引擎状态与动作行 */}
+          {/* 引擎状态与动作行（空闲起始引导态不展示全灰不可用的点选/标注行，让起始引导页更舒展） */}
+          {stageInfo.stage !== 'idle' && stageInfo.overlay !== 'start-guide' && (
           <div className="flex flex-wrap items-center gap-1 min-w-0">
             <button
               type="button"
@@ -2029,6 +2030,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               </button>
             )}
           </div>
+          )}
 
           {/* 四档视口预设（双模式统一） */}
           <div className="flex flex-wrap items-center gap-1 min-w-0">

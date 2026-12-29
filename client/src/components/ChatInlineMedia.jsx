@@ -694,7 +694,7 @@ function LoadedLocalImageCard({
       data-media-name={fileName || alt || undefined}
       data-media-ver={verNonce || undefined}
       className={`group/media overflow-hidden rounded-lg border border-canvas-deep bg-canvas-warm/40 ${
-        single ? 'inline-flex flex-col max-w-full my-2 align-top' : 'flex flex-col w-full'
+        single ? 'inline-flex flex-col min-w-[200px] max-w-full my-2 align-top' : 'flex flex-col w-full'
       }`}
     >
       <span

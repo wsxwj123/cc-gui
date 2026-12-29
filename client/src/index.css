@@ -327,6 +327,7 @@
   --cgui-surface-elevated: #FFFFFF;
   --cgui-surface-opaque-base: #FFFFFF;
   --cgui-surface-opaque: var(--cgui-surface-elevated, #FFFFFF);
+  --cgui-upward-drawer-shadow: 0 -10px 30px rgba(0, 0, 0, 0.10);
   --cgui-user-bubble-bg: #F3F3F5;
   --cgui-sidebar-hover: rgba(0, 0, 0, 0.055);
   --cgui-sidebar-active: #E4E4E8;
@@ -401,6 +402,7 @@
   --cgui-surface-elevated: #232328;
   --cgui-surface-opaque-base: #232328;
   --cgui-surface-opaque: var(--cgui-surface-elevated, #232328);
+  --cgui-upward-drawer-shadow: 0 -10px 30px rgba(0, 0, 0, 0.35);
   --cgui-user-bubble-bg: #2B2B32;
   --cgui-sidebar-hover: rgba(255, 255, 255, 0.075);
   --cgui-sidebar-active: #2C2C32;
@@ -2888,53 +2890,42 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   outline-offset: 1px;
 }
 .cgui-file-link-badge {
-  display: inline;
+  display: inline-flex;
+  align-items: center;
+  vertical-align: baseline;
   user-select: none;
   -webkit-user-select: none;
-}
-.cgui-file-link-badge::before {
-  content: attr(data-file-badge);
-  display: inline-block;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 0.68em;
-  font-weight: 700;
-  letter-spacing: 0.02em;
-  line-height: 1;
-  vertical-align: 0.06em;
-  margin-right: 0.34em;
-  opacity: 0.88;
-  color: currentColor;
 }
 .cgui-file-link-svg {
   display: inline-block;
-  width: 0.92em;
-  height: 0.92em;
-  vertical-align: -0.15em;
-  margin-right: 0.3em;
-  opacity: 0.86;
+  width: 14px;
+  height: 14px;
+  vertical-align: -0.18em;
+  margin-right: 0.28em;
+  opacity: 0.88;
   color: currentColor;
   user-select: none;
   -webkit-user-select: none;
 }
-.cgui-local-file-link:hover .cgui-file-link-badge::before,
 .cgui-local-file-link:hover .cgui-file-link-svg {
   opacity: 1;
 }
-/* r352 M11: 消息正文行内代码真实文件链接（等宽字体、强调色 + 柔和下划线，清晰区别于普通不可点行内代码） */
+/* r352 M11: 消息正文行内代码真实文件链接（与 Markdown 文件链接统一为风格 1 无底无框品牌色微下划线） */
 .cgui-local-file-link.cgui-code-file-link {
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 0.88em;
-  padding: 0.08em 0.34em;
-  margin: 0 0.04em;
-  border-radius: 5px;
-  background: var(--color-accent-subtle);
+  font-size: 0.9em;
+  padding: 0 2px;
+  margin: 0 -2px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
   text-decoration: underline;
   text-decoration-color: color-mix(in srgb, var(--color-accent) 42%, transparent);
   text-underline-offset: 2px;
 }
 .cgui-local-file-link.cgui-code-file-link:hover,
 .cgui-local-file-link.cgui-code-file-link:focus-visible {
-  background: color-mix(in srgb, var(--color-accent) 16%, transparent);
+  background: var(--color-accent-subtle);
   text-decoration-color: var(--color-accent);
 }
 /* r158 引用块:不斜体,左竖线 + 淡底;文字 ink-soft(ink-muted 在 nord 上对比度不够) */
@@ -4382,11 +4373,12 @@ html[data-cgui-resizing="1"] [data-testid="settings-modal-overlay"] {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-/* r352 M7: 输入框上方全部向上面板双层纯实色垫底（物理隔绝任何透明皮肤透字，彻底禁 backdrop-filter） */
+/* r352 M7: 输入框上方全部向上面板双层纯实色垫底（物理隔绝任何透明皮肤透字，彻底禁 backdrop-filter）+ 顶部浮层投影防黏连 */
 .cgui-upward-drawer-stack > * {
   isolation: isolate;
   background-color: var(--cgui-surface-opaque-base);
   background-image: linear-gradient(var(--cgui-surface-opaque), var(--cgui-surface-opaque));
+  box-shadow: var(--cgui-upward-drawer-shadow, 0 -10px 30px rgba(0, 0, 0, 0.10));
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
   opacity: 1 !important;

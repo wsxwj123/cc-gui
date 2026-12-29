@@ -119,7 +119,13 @@ const EXPECTED = {
   //   ③ M10: UnifiedSidebar 顶栏独立 data-tour="sidebar-wt" 按钮迁入 SidebarViewMenu 菜单,
   //      项目行隔离标识去生僻字符 ⎇ 改 <GitBranch />,sidebar 14883→14396、sidebar-collapsed 8672→8083;
   //      所有场景 testid 与 cgui 集合完全不变且零 xs-*/xsession-* 标识。
-  'turn-text': { testids: ['turn-actions'], cgui: ['message-assistant'], len: 2998, sha: '1d2864af3006131a' },
+  // r352 视觉精修同步(只读渲染,总开关关时零 xs-*/xsession-* 测试标识守卫照旧生效):
+  //   ① Tailwind v3 `text-[var(--fs-*)]` 迁 `text-[length:var(--fs-*)]`（每处 +7 字节）：
+  //      turn-text 2998→3005(+7)、turn-tool 3769→3790(+21)、tool-group 362→369(+7)、
+  //      input-idle 5101→5108(+7)、input-streaming 5717→5724(+7)；
+  //   ② UnifiedSidebar 2 处 `length:`(+14) 与搜索框占位符精简为「搜索工作区 / 会话 / 消息…」（-10），净 +4：
+  //      sidebar 14396→14400、sidebar-collapsed 8083→8087；testid 与 cgui 集合完全不变。
+  'turn-text': { testids: ['turn-actions'], cgui: ['message-assistant'], len: 3005, sha: '9cd5d8e2a8e70788' },
   // r152c 重录:折叠条头行改版——可见文字只剩标题、计数挪进 title、去掉左侧 chevron 与左边线、
   // 新增 data-strip-title / data-strip-caret(实心三角 svg);testid/cgui 不变,r152c 验收 C1–C11 覆盖真实渲染。
   // ui-live-line-v2 重录:过程组折叠行文案改版——含工具的组由「N 次工具调用」改为「<本组最后一次工具调用的标题> · N 次工具调用」;
@@ -150,9 +156,9 @@ const EXPECTED = {
   //      (composer-status-pills) + 向上抽屉栈锚点(upward-drawer-stack),input-idle 4587→4982(+395)、input-streaming 5203→5598(+395);
   //   ③ M4: UnifiedSidebar 「工作区」标题与 4 枚纯 SVG 图标头行置搜索框上方、激活行迁 .cgui-cds-soft,
   //      sidebar 15212→14883、sidebar-collapsed 8921→8672,testid/cgui 集合完全不变。
-  'turn-tool': { testids: ['turn-actions'], cgui: ['message-assistant'], len: 3769, sha: 'abbbe800dc57e4b0' },
+  'turn-tool': { testids: ['turn-actions'], cgui: ['message-assistant'], len: 3790, sha: 'da4fa902755d7467' },
   // r162 新增场景(没有旧基线可对照):工具分组 ToolCallsGroup 直接渲染一条通用工具调用;结构断言见场景代码(头行文字 / 无灰条 / 头行 class)。
-  'tool-group': { testids: [], cgui: [], len: 362, sha: 'ba50d81b812878b7' },
+  'tool-group': { testids: [], cgui: [], len: 369, sha: 'f7f24a2635bd17d7' },
   // 版式 C 重录(0.2.479;只读渲染,三个场景 turn-text / turn-tool / tool-group 的长度与指纹逐字不变):
   //   ① 输入框上方新增「会话监控」开关(测试标识 session-monitor-toggle);权限模式选择器移到顶栏,只有手机端
   //      (mobileChrome)才留在输入框,故 input-idle / input-streaming 少了 mode-selector 挂点与 permission-mode-selector
@@ -196,10 +202,10 @@ const EXPECTED = {
   // r342 同步(只读渲染,除 sidebar 外其余 6 场景长度与指纹逐字不变,总开关关时零 xs-*/xsession-* 守卫照旧生效):
   //   会话行快捷归档钮改用细线梯形盒带向下箭头图标 ArchiveBoxDown(含 data-icon="archive-box-down" 与 4 个线框元素)
   //   且 aria-label/title 改为「归档对话」,每行 +87 字节 × 2 = +174 字节:sidebar 15038→15212,testid/cgui 集合不变。
-  'input-idle': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'send-btn'], len: 5101, sha: '660a52b850afefca' },
-  'input-streaming': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'queue-btn', 'stop-btn'], len: 5717, sha: '30d0d241487601b8' },
-  sidebar: { testids: ['session-actions-btn', 'session-quick-archive-btn', 'session-quick-delete-btn', 'session-row-time', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 14396, sha: '5cd55a704db0e1e6' },
-  'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8083, sha: 'e38b5ef8855ea9c5' },
+  'input-idle': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'send-btn'], len: 5108, sha: '43806d7d8626584a' },
+  'input-streaming': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'queue-btn', 'stop-btn'], len: 5724, sha: 'd69406979ff50eaf' },
+  sidebar: { testids: ['session-actions-btn', 'session-quick-archive-btn', 'session-quick-delete-btn', 'session-row-time', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 14400, sha: '7871c8abd03f8a85' },
+  'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8087, sha: 'f42a7215beb0d6aa' },
 };
 
 const renderer = await loadRenderer();
