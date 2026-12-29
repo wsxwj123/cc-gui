@@ -1841,16 +1841,18 @@ server.listen(PORT, HOST, () => {
     ];
     let stepIdx = 0;
     let deferTimer = null;
+    let warmupStopped = false;
     const scheduleWarmupNext = (delayMs) => {
+      if (warmupStopped) return;
       if (deferTimer) clearTimeout(deferTimer);
       deferTimer = setTimeout(() => {
         deferTimer = null;
-        void runWarmupLoop();
+        if (!warmupStopped) void runWarmupLoop();
       }, delayMs);
       deferTimer.unref?.();
     };
     const runWarmupLoop = async () => {
-      while (stepIdx < warmupSteps.length) {
+      while (!warmupStopped && stepIdx < warmupSteps.length) {
         if (getActiveChatProcesses().length > 0) {
           scheduleWarmupNext(5000);
           return;
@@ -1864,6 +1866,13 @@ server.listen(PORT, HOST, () => {
         }
       }
     };
+    registerShutdownTask('startup-warmup', () => {
+      warmupStopped = true;
+      if (deferTimer) {
+        clearTimeout(deferTimer);
+        deferTimer = null;
+      }
+    }, { phase: 'kill' });
     scheduleWarmupNext(1500);
   }
 
