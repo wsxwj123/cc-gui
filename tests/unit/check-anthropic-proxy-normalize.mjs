@@ -85,6 +85,51 @@ const run = (messages) => {
   ]);
   assert.equal(keep.filter((x) => x.role === 'assistant').length, 2, 't4: 带 text 的 assistant 不得被合并');
 }
+// t4b 相邻无 text 的 tool_use assistant 合并保留 thinking / redacted_thinking 与其他非 text 块、跳过 null/非对象、不去重
+{
+  const dupThought = { type: 'thinking', thinking: 'same', signature: '' };
+  const red = { type: 'redacted_thinking', data: 'abc' };
+  const other1 = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } };
+  const other2 = { type: 'server_tool_use', id: 's1', name: 'x', input: {} };
+  const m = run([
+    {
+      role: 'assistant',
+      content: [
+        null,
+        'str-ignored',
+        dupThought,
+        other1,
+        red,
+        { type: 'tool_use', id: 'A1', name: 't1', input: { k: 1 } },
+      ],
+    },
+    {
+      role: 'assistant',
+      content: [
+        42,
+        dupThought,
+        other2,
+        { type: 'tool_use', id: 'B1', name: 't2', input: { k: 2 } },
+      ],
+    },
+    {
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'A1', content: 'ok1' },
+        { type: 'tool_result', tool_use_id: 'B1', content: 'ok2' },
+      ],
+    },
+  ]);
+  const assistants = m.filter((x) => x.role === 'assistant');
+  assert.equal(assistants.length, 1, 't4b: 相邻无 text 的 tool_use assistant 应合并');
+  assert.deepEqual(
+    assistants[0].content.map((b) => b.type),
+    ['thinking', 'redacted_thinking', 'thinking', 'image', 'server_tool_use', 'tool_use', 'tool_use'],
+    't4b: 块顺序须为 [...thoughts, ...others, ...tools]，且跳过 null/非对象、不去重',
+  );
+  assert.equal(assistants[0].content[0].signature, '', 't4b: 空串 signature 字段不得被删减');
+  assert.equal(assistants[0].content[1].data, 'abc', 't4b: redacted_thinking 字段须完整保留');
+}
 // t5 夹在 tool_use 与其 result 间的 string 式纯文本 user 后移到 result 之后
 // (数组式文本 user 走不到这一则:第 3 则已把它与相邻 result-user 合并,见 t5b)
 {

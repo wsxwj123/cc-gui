@@ -2272,8 +2272,8 @@ async function handle(req, clientRes) {
       if (outcome?.preStreamError) {
         const pe = extractGeminiUpstreamError(outcome.preStreamError, null);
         const diag = diagnoseUpstreamError({
-          status: pe.effectiveStatus === 502 && !pe.hasStructuredError ? 200 : pe.effectiveStatus,
-          codeStatus: pe.effectiveStatus === 502 && !pe.hasStructuredError ? null : pe.effectiveStatus,
+          status: 200,
+          codeStatus: pe.embeddedCode,
           message: pe.message,
           codes: pe.codes,
           contentType: 'application/json',
