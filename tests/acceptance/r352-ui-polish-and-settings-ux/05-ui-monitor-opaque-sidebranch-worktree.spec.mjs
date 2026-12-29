@@ -216,6 +216,8 @@ test('T17 [B42 / B43 / B44 / B45] 监控抽屉直接删除支线：二次确认/
     await pane0.getByTestId('session-monitor-toggle').first().click();
     await expect(p0Drawer).toBeVisible({ timeout: 8_000 });
   }
+  const p0SbGroup = p0Drawer.locator('[data-testid="session-monitor-group-side-branches"]').first();
+  if ((await p0SbGroup.getAttribute('aria-expanded')) !== 'true') await p0SbGroup.click();
   const p0SbRow = p0Drawer.locator('[data-testid="monitor-side-branch-row"]').filter({ hasText: 'T17分屏占格支线' }).first();
   await findDelBtn(p0SbRow).click();
   await expect(confirmDlg).toBeVisible({ timeout: 6_000 });
@@ -226,14 +228,18 @@ test('T17 [B42 / B43 / B44 / B45] 监控抽屉直接删除支线：二次确认/
 
   // 3) 模拟后端删除失败（500）-> 清晰中文错误提示 + 零假删 + 按钮恢复可重试
   allowExpectedConsoleError(page, /500|delete|sessions/i);
-  await page.route((u) => u.toString().includes(brFail), (route) => {
+  const brFailRoute = (u) => u.toString().includes(brFail);
+  await page.route(brFailRoute, (route) => {
     if (route.request().method() === 'DELETE') {
       return route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ ok: false, error: '模拟删除异常' }) });
     }
     return route.continue();
   });
-  await page.getByTestId('session-monitor-toggle').first().click();
+  if (!(await drawer.isVisible().catch(() => false))) {
+    await page.getByTestId('session-monitor-toggle').first().click();
+  }
   await expect(drawer).toBeVisible({ timeout: 8_000 });
+  if ((await sbGroup.getAttribute('aria-expanded')) !== 'true') await sbGroup.click();
   const failRow = findRow('T17失败保留支线');
   await expect(failRow).toBeVisible({ timeout: 8_000 });
   await findDelBtn(failRow).click();
@@ -242,7 +248,7 @@ test('T17 [B42 / B43 / B44 / B45] 监控抽屉直接删除支线：二次确认/
   await expect(page.getByText(/失败|异常|无法删除|模拟删除异常/).first(), '删除接口失败须展示清晰中文错误提示').toBeVisible({ timeout: 8_000 });
   await expect(failRow, '删除接口失败绝不得发生假删，支线须仍留在列表').toBeVisible();
   await expect(findDelBtn(failRow), '失败后删除按钮须恢复可用以支持重试').toBeEnabled();
-  await page.unroute((u) => u.toString().includes(brFail));
+  await page.unroute(brFailRoute);
 
   // 4) 运行中支线：确认框额外提示「该支线正在运行，删除将一并停止当前任务」并中止删除
   if (!WIN_SDK_FAKE_CLI_SKIP) {
@@ -305,9 +311,11 @@ test('T18 [B32 / B33 / B34] 首页运行模式轻选单 Δy=0 零高度跳动、
 
   // 3) 左侧项目「⋯」菜单收拢为「在独立分支新建会话」「管理隔离分支…」；隔离工作树开关迁入侧栏视图筛选菜单
   const projRow = await ensureProjectExpanded(page, gitWs.name);
-  await projRow.hover();
-  const projMore = projRow.locator('button[aria-label*="更多"], button[title*="更多"], button[data-testid*="project-menu"]').first()
-    .or(projRow.locator('button').last());
+  const projRowWrapper = projRow.locator('xpath=..');
+  await projRowWrapper.hover();
+  const projMore = projRowWrapper.getByRole('button', { name: /工作区操作/ }).first()
+    .or(projRowWrapper.locator('button[aria-label="工作区操作"], button[aria-label*="工作区操作"], button[title*="工作区操作"]').first());
+  await expect(projMore, '项目行父容器须存在同级「工作区操作」按钮').toBeVisible({ timeout: 6_000 });
   await projMore.click();
   const projMenu = page.locator('[role="menu"], [data-testid*="project-menu"]').first();
   await expect(projMenu, '点击项目菜单须弹出操作列表').toBeVisible({ timeout: 6_000 });
@@ -404,8 +412,15 @@ test('T19 [B35 / B36] 独立分支收尾弹层直达与白话异常态、设置 
   await page.waitForTimeout(150);
 
   // 开启「在左侧栏显示隔离工作树目录」开关以便验证双向联动并打开独立分支会话
-  const showWtSwitch = panel.locator('label, div').filter({ hasText: /显示隔离|隔离工作树|独立分支目录/ })
-    .locator('button[role="switch"], input[type="checkbox"]').first();
+  const switchSel = 'button[role="switch"], input[type="checkbox"]';
+  const showWtByAria = panel.locator('button[role="switch"][aria-label*="显示隔离"], button[role="switch"][aria-label*="显示工作树"], button[role="switch"][aria-label*="显示独立分支"], input[type="checkbox"][aria-label*="显示隔离"]');
+  const showWtRow = panel.locator('label, div, li')
+    .filter({ hasText: /显示隔离工作树|显示隔离|隔离工作树目录|独立分支目录/ })
+    .filter({ has: panel.locator(switchSel) })
+    .last();
+  const showWtSwitch = (await showWtByAria.count()) > 0
+    ? showWtByAria.first()
+    : showWtRow.locator(switchSel).first();
   await expect(showWtSwitch, '策略卡须包含「左侧栏显示隔离工作树目录」开关').toBeVisible({ timeout: 8_000 });
   const checked = await showWtSwitch.evaluate((el) => el.matches('input') ? el.checked : el.getAttribute('aria-checked') === 'true');
   if (!checked) await showWtSwitch.click();

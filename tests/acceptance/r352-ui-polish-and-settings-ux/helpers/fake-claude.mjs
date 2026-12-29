@@ -75,13 +75,14 @@ if (argv.includes('--help') || argv.includes('-h')) {
   process.exit(0);
 }
 
-if (['plugin', 'mcp', 'config', 'doctor', 'update', 'auth', 'setup-token'].includes(argv[0]) && !argv.includes('--input-format')) {
+if (['plugin', 'mcp', 'config', 'doctor', 'update', 'auth', 'setup-token'].includes(argv[0]) && !argOf('--input-format')) {
   appendLog({ kind: 'subcmd', argv });
   if (argv[0] === 'doctor') process.stdout.write('Claude Code doctor OK\n');
   process.exit(0);
 }
 
-const interactive = argv.includes('--input-format');
+const hasPrintFlag = argv.includes('-p') || argv.includes('--print') || argv.some((a) => a.startsWith('-p=') || a.startsWith('--print='));
+const interactive = Boolean(argOf('--input-format')) || !hasPrintFlag;
 const sid = argOf('--session-id') || argOf('--resume') || crypto.randomUUID();
 let curMode = argOf('--permission-mode') || 'default';
 let curModel = argOf('--model') || 'claude-sonnet-4-6';
@@ -416,6 +417,34 @@ function handleControlRequest(msg) {
   if (req.subtype === 'apply_flag_settings') {
     if (req.settings && typeof req.settings.effortLevel === 'string') curEffort = req.settings.effortLevel;
     out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
+    return;
+  }
+  if (req.subtype === 'rewind_files') {
+    appendLog({ kind: 'control_rewind_files', sid, userMessageId: req.user_message_id || null, dryRun: Boolean(req.dry_run) });
+    out({
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: msg.request_id,
+        response: {
+          canRewind: true,
+          filesChanged: [],
+          insertions: 0,
+          deletions: 0,
+        },
+      },
+    });
+    return;
+  }
+  if (req.subtype === 'cancel_async_message') {
+    const idx = queue.findIndex((item) => item.uuid && item.uuid === req.message_uuid);
+    let cancelled = false;
+    if (idx >= 0) {
+      const [removed] = queue.splice(idx, 1);
+      emitLifecycle(removed.uuid, 'cancelled');
+      cancelled = true;
+    }
+    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { cancelled } } });
     return;
   }
   if (req.subtype === 'interrupt') {

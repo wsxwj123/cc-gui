@@ -61,7 +61,7 @@ test('T04 [B01 / B02] 混合思考与工具合并为唯一一行折叠头、左 
           {
             id: 'toolu_t04_bash',
             name: 'Bash',
-            input: { command: 'echo r352_timeline_output_ok' },
+            input: { command: 'echo step_cmd_01' },
             result: 'r352_timeline_output_ok',
           },
         ],
@@ -138,7 +138,7 @@ test('T04 [B01 / B02] 混合思考与工具合并为唯一一行折叠头、左 
   expect(timelineStyle.foundLeftLine, '展开态时间线须具备无外框左侧 1px 细竖线').toBe(true);
 
   // 点击工具步骤行才展开单层命令输出
-  const bashRow = page.locator('button, [role="button"]').filter({ hasText: /echo r352_timeline_output_ok|Bash|运行/ }).first();
+  const bashRow = page.locator('button, [role="button"]').filter({ hasText: /echo step_cmd_01|Bash|运行/ }).first();
   await expect(bashRow, '时间线内须可见 Bash 单行工具步骤').toBeVisible({ timeout: 6_000 });
   await bashRow.click();
   await expect(page.getByText('r352_timeline_output_ok').first(), '点击单条工具后须展开命令输出明细').toBeVisible({ timeout: 6_000 });
@@ -220,8 +220,16 @@ test('T05 [B03] 思考与工具字号与消息正文严格一致（默认 ~14px�
     return { bodyFs, thinkFs, bodyColor, thinkColor };
   });
 
-  // 定位合并折叠头并先测收起态字号与颜色，再展开测思考正文字号
-  const foldHead = page.locator('button').filter({ hasText: /b03-note\.md|app\.js|编辑|写入/ }).first();
+  // 限定在助手回复区定位合并折叠头并排除上方用户气泡「重新编辑」按钮，先测收起态字号与颜色，再展开测思考正文字号
+  const assistantBubble = page.locator('main [data-message-id], main article, main > div').filter({
+    hasText: 'R352_B03_BODY_PARAGRAPH_SAMPLE',
+    hasNotText: '检验过程折叠区',
+  }).last();
+  const foldHeadScope = (await assistantBubble.count()) > 0 ? assistantBubble : page.locator('main');
+  const foldHead = foldHeadScope.locator('button:not([title*="重新编辑"]):not([aria-label*="重新编辑"])')
+    .filter({ hasText: /b03-note\.md|app\.js|编辑|写入/ })
+    .filter({ hasNotText: /重新编辑/ })
+    .first();
   await expect(foldHead, '须显示合并折叠头').toBeVisible({ timeout: 10_000 });
   const headFsDefault = await foldHead.evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
   const headColorDefault = await foldHead.evaluate((el) => getComputedStyle(el).color);
@@ -301,7 +309,8 @@ test('T06 [B04 / B05] 内置浏览器首次打开、启动中/失败崩溃、新
   await page.setViewportSize({ width: 1440, height: 900 });
 
   // 3) 模拟「启动内嵌画布」启动失败 -> 立即展示错误卡（含重试启动与返回起始页），绝不永久卡在「正在启动…」
-  await page.route((u) => urlMatchesPath(u.toString(), '/api/managed-browser/launch'), (route) => route.fulfill({
+  const launchRoute = (u) => urlMatchesPath(u.toString(), '/api/managed-browser/launch');
+  await page.route(launchRoute, (route) => route.fulfill({
     status: 500,
     contentType: 'application/json',
     body: JSON.stringify({ ok: false, code: 'LAUNCH_FAILED', error: 'R352_SIMULATED_CHROME_CRASH' }),
@@ -318,7 +327,7 @@ test('T06 [B04 / B05] 内置浏览器首次打开、启动中/失败崩溃、新
       await expect(panel).toContainText(/localhost|3000|5173|8080|起始/);
     }
   }
-  await page.unroute((u) => urlMatchesPath(u.toString(), '/api/managed-browser/launch'));
+  await page.unroute(launchRoute);
 
   // 4) 模拟受管浏览器处于运行中 + 空白标签页（about:blank）与外置独立窗口态 -> 均展示清晰引导/状态卡而非空白
   let simState = {
@@ -380,7 +389,8 @@ test('T07 [B06] 起始页导航本地页面无缝切换、导航失败显错、�
     await expect(panel.frameLocator('iframe').first().locator('#r352-target-title'), 'iframe 须展示目标本地网页内容').toContainText('R352_LOCAL_TARGET_OK', { timeout: 12_000 });
 
     // 2) 触发导航失败（模拟后端 web-preview 返回 502 不可达）-> 清晰显示错误提示（含重试/返回起始页），不被起始页遮挡吞错
-    await page.route((u) => urlMatchesPath(u.toString(), '/api/web-preview/session'), (route) => route.fulfill({
+    const previewSessionRoute = (u) => urlMatchesPath(u.toString(), '/api/web-preview/session');
+    await page.route(previewSessionRoute, (route) => route.fulfill({
       status: 502,
       contentType: 'application/json',
       body: JSON.stringify({ ok: false, code: 'UPSTREAM_UNREACHABLE', error: '目标端口不可达' }),
@@ -396,7 +406,7 @@ test('T07 [B06] 起始页导航本地页面无缝切换、导航失败显错、�
       await page.waitForTimeout(250);
       await expect(panel, '点击返回起始页须稳定呈现起始引导内容').toContainText(/localhost|3000|5173|8080|起始/);
     }
-    await page.unroute((u) => urlMatchesPath(u.toString(), '/api/web-preview/session'));
+    await page.unroute(previewSessionRoute);
 
     // 4) 从起始页再次导航回有效本地页 -> 引导页自动收起并重新显示目标页
     await addrInput.fill(`${target.base}/second-page`);

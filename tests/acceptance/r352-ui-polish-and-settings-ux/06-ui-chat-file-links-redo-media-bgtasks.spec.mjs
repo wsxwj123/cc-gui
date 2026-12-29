@@ -194,7 +194,8 @@ test('T21 [B46 / B47 / B48] 回复「重做」自动跳过打断标记定位真�
 
   // 1) 拦截 /api/sessions/:sid/trim 请求，先检验「重做」携带的锚点精确为 realUserUuid（已跳过打断标记与合成记录）
   let capturedTrimReq = null;
-  await page.route((u) => /\/api\/sessions\/[^/]+\/trim/.test(u.toString()), async (route) => {
+  const trimRoute = (u) => /\/api\/sessions\/[^/]+\/trim(?:\?|$)/.test(u.toString());
+  await page.route(trimRoute, async (route) => {
     const req = route.request();
     capturedTrimReq = req.postDataJSON?.() || null;
     await route.continue();
@@ -207,7 +208,7 @@ test('T21 [B46 / B47 / B48] 回复「重做」自动跳过打断标记定位真�
   // 若有二次确认框则确认
   const redoConfirm = page.locator('[data-cgui-confirm="1"], [role="alertdialog"], [role="dialog"]').filter({ hasText: /重做|重新生成|回退/ }).first();
   if (await redoConfirm.isVisible({ timeout: 1500 }).catch(() => false)) {
-    await redoConfirm.getByRole('button', { name: /确认|重做|继续/ }).first().click();
+    await redoConfirm.getByRole('button', { name: /确认|重做|重新生成|继续|只回退对话|回退/ }).first().click();
   }
 
   await expect.poll(() => Boolean(capturedTrimReq), { timeout: 10_000, message: '点击重做须触发 /trim 回退裁剪请求' }).toBe(true);
@@ -220,8 +221,8 @@ test('T21 [B46 / B47 / B48] 回复「重做」自动跳过打断标记定位真�
       title: `T21原因测试_${label}`,
       turns: [{ q: `提问_${label}`, a: `回复_${label}` }],
     });
-    await page.unroute((u) => /\/api\/sessions\/[^/]+\/trim/.test(u.toString()));
-    await page.route((u) => /\/api\/sessions\/[^/]+\/trim/.test(u.toString()), (route) => route.fulfill({
+    await page.unroute(trimRoute);
+    await page.route(trimRoute, (route) => route.fulfill({
       status: 404,
       contentType: 'application/json',
       body: JSON.stringify(mockBody),
@@ -233,7 +234,7 @@ test('T21 [B46 / B47 / B48] 回复「重做」自动跳过打断标记定位真�
     await btn.click();
     const dlg = page.locator('[data-cgui-confirm="1"], [role="alertdialog"], [role="dialog"]').filter({ hasText: /重做|重新生成|回退/ }).first();
     if (await dlg.isVisible({ timeout: 1500 }).catch(() => false)) {
-      await dlg.getByRole('button', { name: /确认|重做|继续/ }).first().click();
+      await dlg.getByRole('button', { name: /确认|重做|重新生成|继续|只回退对话|回退/ }).first().click();
     }
     const toastOrBanner = page.getByText(expectedText, { exact: false }).first();
     await expect(toastOrBanner, `${label} 须精准展示「${expectedText}」`).toBeVisible({ timeout: 8_000 });
@@ -254,6 +255,8 @@ test('T21 [B46 / B47 / B48] 回复「重做」自动跳过打断标记定位真�
 });
 
 test('T22 [B49 / B50 / B51] 内联媒体 SendUserFile、15 分钟 Read 新鲜窗、老图拦截、用户原图不回贴与子代理产出防噪音', async ({ page }) => {
+  // 故意访问工作区外禁止直读图片以验证 403 安全门禁与工具直出预览图回退，提前放行预期 403 资源请求控制台日志
+  allowExpectedConsoleError(page, /403|Forbidden|inline-media|MEDIA_FORBIDDEN/i);
   const mediaDir = path.join(ws.cwd, 'media-t22');
   fs.mkdirSync(mediaDir, { recursive: true });
   const deliverPng = path.join(mediaDir, 'delivered.png');
@@ -362,6 +365,8 @@ test('T22 [B49 / B50 / B51] 内联媒体 SendUserFile、15 分钟 Read 新鲜窗
 });
 
 test('T23 [B52 / B53] 同名覆写立显最新画面、工作区外安全兜底卡（本机只读 vs 公网脱敏）与灯箱 1:1/分辨率/复制/引用', async ({ page }) => {
+  // 故意访问工作区外图片以验证本机与公网受限态的 403 安全门禁与兜底卡，触发前放行预期 403 资源控制台报错
+  allowExpectedConsoleError(page, /403|Forbidden|LOCAL_ONLY|TUNNEL_SCOPE_RESTRICTED|MEDIA_FORBIDDEN|inline-media/i);
   // 1) 工作区内同名覆写图片（v1 红色 40×30 -> v2 绿色 96×64）
   const liveDir = path.join(ws.cwd, 'overwrite-t23');
   fs.mkdirSync(liveDir, { recursive: true });
@@ -460,7 +465,6 @@ test('T23 [B52 / B53] 同名覆写立显最新画面、工作区外安全兜底�
   await expect(page.locator('[data-cgui="composer"]').first(), '引用后输入区须出现该图片文件引用芯片').toContainText(/live-chart\.png/);
 
   // 3) 公网受限态：工作区外安全兜底卡仅显示脱敏文件名（文本与 title 均零父目录绝对路径泄露）且禁用全部操作按钮
-  allowExpectedConsoleError(page, /403|LOCAL_ONLY|TUNNEL_SCOPE_RESTRICTED|MEDIA_FORBIDDEN/i);
   const tun = await srv.startTunnelAndLogin('standard', 'r352-t23-remote', 'R352!T23Remote#2026', '203.0.113.73');
   const edge = await startTunnelEdgeProxy(srv.port, tun.hostname, { cfIp: tun.cfIp, cookie: tun.cookie });
   try {
@@ -493,7 +497,7 @@ test('T23 [B52 / B53] 同名覆写立显最新画面、工作区外安全兜底�
 
 test('T24 [B54 / B55 / B56] 后台任务自然完成/失败自动收口冻结计时、「终止」进程已结束同步终态隐藏按钮、接口真失败保留重试', async ({ page }) => {
   test.skip(Boolean(WIN_SDK_FAKE_CLI_SKIP), String(WIN_SDK_FAKE_CLI_SKIP || ''));
-  allowExpectedConsoleError(page, /404|409|500|stop-task/i);
+  allowExpectedConsoleError(page, /404|409|500|bgtask\/kill/i);
 
   const sess = srv.seedSession(ws, {
     title: 'T24后台任务终态收口会话',
@@ -501,7 +505,10 @@ test('T24 [B54 / B55 / B56] 后台任务自然完成/失败自动收口冻结计
   });
 
   // 脚本：启动 3 条后台任务：task_done 自然完成、task_fail 失败退出、task_ghost 假装运行中用于测试「终止」遇已退出同步终态与真失败重试
-  const logFile = path.join(ws.cwd, 'bg-ghost.log');
+  // logFile 置于测试隔离的 os.tmpdir()（即隔离后端 TMPDIR = srv.runDir/tmp）下且符合 tasks/*.output 安全契约
+  const uidNum = typeof process.getuid === 'function' ? process.getuid() : 0;
+  const logFile = path.join(srv.runDir, 'tmp', `claude-${uidNum}`, ws.hash, sess.sid, 'tasks', 'bg_ghost_r352.output');
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
   fs.writeFileSync(logFile, 'R352_BG_GHOST_LOG_CONTENT\n');
 
   srv.writeScript('t24-bgtasks', [
@@ -569,24 +576,32 @@ test('T24 [B54 / B55 / B56] 后台任务自然完成/失败自动收口冻结计
   if ((await bgGroup.getAttribute('aria-expanded')) !== 'true') await bgGroup.click();
 
   // 1) 自然完成任务收口为「已完成」且无「终止」按钮，失败任务收口为「已失败」且无「终止」按钮，耗时冻结不再跳秒
-  const doneRow = drawer.locator('div, li').filter({ hasText: 'R352构建任务(将自然完成)' }).last();
-  const failRow = drawer.locator('div, li').filter({ hasText: 'R352单测任务(将失败退出)' }).last();
+  // 精准定位包含任务标题、状态与操作区的完整单行容器（排除列表外层容器与仅含标题的最内层 div）
+  const bgTaskRow = (title, otherRe) => drawer.locator('li, div')
+    .filter({ hasText: title })
+    .filter({ hasNotText: otherRe })
+    .filter({ hasText: /已完成|已失败|已停|已结束|后台|运行|空闲|终止|日志/ })
+    .last();
+
+  const doneRow = bgTaskRow('R352构建任务(将自然完成)', /R352单测任务|R352已退出幽灵任务/);
+  const failRow = bgTaskRow('R352单测任务(将失败退出)', /R352构建任务|R352已退出幽灵任务/);
   await expect(doneRow, '已完成后台任务须收敛至「已完成」标签').toContainText(/已完成/, { timeout: 10_000 });
-  await expect(doneRow.getByRole('button', { name: /终止/ }), '已完成后台任务红色「终止」按钮须自动消失').toHaveCount(0);
+  await expect(doneRow.locator('button, [role="button"]').filter({ hasText: /终止/ }), '已完成后台任务红色「终止」按钮须自动消失').toHaveCount(0);
   await expect(failRow, '失败后台任务须收敛至「已失败」标签').toContainText(/已失败/, { timeout: 10_000 });
-  await expect(failRow.getByRole('button', { name: /终止/ }), '失败后台任务红色「终止」按钮须自动消失').toHaveCount(0);
+  await expect(failRow.locator('button, [role="button"]').filter({ hasText: /终止/ }), '失败后台任务红色「终止」按钮须自动消失').toHaveCount(0);
 
   const doneTextT0 = await doneRow.innerText();
   await page.waitForTimeout(1300);
   const doneTextT1 = await doneRow.innerText();
   expect(doneTextT1, '终态后台任务耗时计数须严格冻结不再跳秒').toBe(doneTextT0);
 
-  // 2) 对仍在列的幽灵任务先模拟终止接口真失败（500）-> 清晰重试提示，不误标已停，按钮恢复可用
-  const ghostRow = drawer.locator('div, li').filter({ hasText: 'R352已退出幽灵任务' }).last();
-  const ghostStopBtn = ghostRow.getByRole('button', { name: /终止/ }).first();
+  // 2) 对仍在列的幽灵任务先模拟 POST /api/bgtask/kill 真失败（500）-> 清晰重试提示，不误标已停，按钮恢复可用
+  const ghostRow = bgTaskRow('R352已退出幽灵任务', /R352构建任务|R352单测任务/);
+  const ghostStopBtn = ghostRow.locator('button, [role="button"]').filter({ hasText: /终止/ }).first();
   await expect(ghostStopBtn, '运行态后台任务须提供「终止」按钮').toBeVisible({ timeout: 8_000 });
 
-  await page.route((u) => /\/api\/chat\/[^/]+\/stop-task/.test(u.toString()), (route) => route.fulfill({
+  const killRoute = (u) => urlMatchesPath(u.toString(), '/api/bgtask/kill');
+  await page.route(killRoute, (route) => route.fulfill({
     status: 500,
     contentType: 'application/json',
     body: JSON.stringify({ ok: false, error: '网络连接中断，请重试' }),
@@ -596,16 +611,16 @@ test('T24 [B54 / B55 / B56] 后台任务自然完成/失败自动收口冻结计
   await expect(ghostStopBtn, '终止接口真失败不得误标已停，按钮须恢复可重试').toBeVisible();
   await expect(ghostStopBtn).toBeEnabled();
 
-  // 3) 切换模拟进程已不存在（404 / already exited）-> 立即同步收口至「已停」、隐藏终止按钮并温和提示「进程已结束，已同步状态」
-  await page.unroute((u) => /\/api\/chat\/[^/]+\/stop-task/.test(u.toString()));
-  await page.route((u) => /\/api\/chat\/[^/]+\/stop-task/.test(u.toString()), (route) => route.fulfill({
-    status: 404,
+  // 3) 切换模拟进程已结束（POST /api/bgtask/kill 返回 { ok: true, located: false }）-> 立即同步收口至「已停」、隐藏终止按钮并温和提示「进程已结束，已同步状态」
+  await page.unroute(killRoute);
+  await page.route(killRoute, (route) => route.fulfill({
+    status: 200,
     contentType: 'application/json',
-    body: JSON.stringify({ ok: false, code: 'TASK_NOT_FOUND', error: '进程已结束或未找到' }),
+    body: JSON.stringify({ ok: true, located: false, killed: [], via: 'process' }),
   }));
   await ghostStopBtn.click();
   await expect(ghostRow, '遇进程已结束须立即同步收敛至「已停」终态').toContainText(/已停|已结束/, { timeout: 8_000 });
-  await expect(ghostRow.getByRole('button', { name: /终止/ }), '同步终态后红色「终止」按钮须立即消失').toHaveCount(0, { timeout: 8_000 });
+  await expect(ghostRow.locator('button, [role="button"]').filter({ hasText: /终止/ }), '同步终态后红色「终止」按钮须立即消失').toHaveCount(0, { timeout: 8_000 });
   await expect(page.getByText(/进程已结束|已同步状态/).first(), '须给出温和的「进程已结束，已同步状态」提示').toBeVisible({ timeout: 8_000 });
 
   srv.touchCtl('t24-bg-release.flag');

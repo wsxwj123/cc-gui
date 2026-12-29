@@ -82,6 +82,59 @@ test.afterAll(async () => {
   if (srv) await srv.stop();
 });
 
+/** 提取设置弹窗右侧内容区可见文本（排除左侧 17 项分类导航栏，避免误扫导航分类名）。 */
+async function getSettingsContentText(panel) {
+  return panel.evaluate((root) => {
+    const clone = root.cloneNode(true);
+    const tabs = [...clone.querySelectorAll('[data-testid^="settings-tab-"]')];
+    if (tabs.length >= 2) {
+      let navRoot = tabs[0].parentElement;
+      while (navRoot && navRoot !== clone && !tabs.every((t) => navRoot.contains(t))) {
+        navRoot = navRoot.parentElement;
+      }
+      if (navRoot && navRoot !== clone) {
+        navRoot.remove();
+      } else {
+        tabs.forEach((t) => t.remove());
+      }
+    } else {
+      tabs.forEach((t) => t.remove());
+    }
+    return clone.innerText || clone.textContent || '';
+  });
+}
+
+/** 精准定位 Provider 页左侧列表中的真实条目按钮/行元素（不匹配外层大 div 容器）。 */
+function providerListItem(panel, name) {
+  const interactive = panel
+    .locator('button, [role="option"], [role="button"], [role="listitem"], li')
+    .filter({ hasText: name })
+    .filter({ hasNotText: /添加\s*Provider/i })
+    .first();
+  return interactive.or(panel.getByText(name, { exact: true }).first()).first();
+}
+
+/** 使用合法 Playwright API 按实时 inputValue() 定位设置表单内指定值的可见输入框。 */
+async function findInputWithValue(panel, expectedValue, { timeout = 8_000, message } = {}) {
+  const inputs = panel.locator('input:not([data-testid="settings-search"]):not([type="hidden"]):not([type="checkbox"]):not([type="radio"])');
+  let matchedIdx = -1;
+  await expect.poll(async () => {
+    const count = await inputs.count();
+    for (let i = 0; i < count; i += 1) {
+      const el = inputs.nth(i);
+      if (!(await el.isVisible().catch(() => false))) continue;
+      const val = await el.inputValue().catch(() => null);
+      if (val === expectedValue) {
+        matchedIdx = i;
+        return true;
+      }
+    }
+    matchedIdx = -1;
+    return false;
+  }, { timeout, message: message || `表单中须存在值为「${expectedValue}」的可见输入框` }).toBe(true);
+  return inputs.nth(matchedIdx);
+}
+
 test('T12 [B15 / B16 / B17 / B18] 设置 6 组 17 项「扩展」三合一与旧路由兼容、电脑操控独立归口且 MCP 零残留及公网只读拦截', async ({ page }) => {
   await bootApp(page, srv.base, { cleanStorage: true });
   await openSessionByTitle(page, mainSess.title, { workspaceName: ws.name, waitText: 'R352_SETTINGS_MAIN_READY' });
@@ -111,7 +164,8 @@ test('T12 [B15 / B16 / B17 / B18] 设置 6 组 17 项「扩展」三合一与旧
     .or(panel.getByRole('button', { name: 'MCP', exact: true }).first());
   await mcpTab.click();
   await page.waitForTimeout(100);
-  const mcpPaneText = await panel.innerText();
+  const mcpPaneText = await getSettingsContentText(panel);
+  expect(mcpPaneText.trim().length, '右侧「扩展 → MCP」内容区不得为空').toBeGreaterThan(0);
   expect(mcpPaneText, '扩展 → MCP 页签内严禁残留电脑操控卡片或授权开关').not.toMatch(/电脑操控|cua-driver|允许前台操控|屏幕录制/);
 
   // 3) 全局搜索与旧快捷键向后兼容直达「扩展」对应子页签
@@ -130,7 +184,7 @@ test('T12 [B15 / B16 / B17 / B18] 设置 6 组 17 项「扩展」三合一与旧
   // 4) 本机打开「电脑操控」独立选项卡：驱动安装/卸载、自检、权限引导、第三方开关、会话授权完备且零旧品牌名
   await openSettingsCategory(panel, '电脑操控');
   await page.waitForTimeout(150);
-  const cuText = await panel.innerText();
+  const cuText = await getSettingsContentText(panel);
   expect(cuText, '设置「电脑操控」须完整整合驱动/权限/第三方开关/授权管理').toMatch(/电脑操控|驱动|权限|第三方|授权|安装|启用/);
   expect(cuText, '设置「电脑操控」可见文本不得含旧品牌名').not.toMatch(OLD_BRAND_RE);
 
@@ -177,8 +231,8 @@ test('T13 [B19 / B20 / B21] Provider 双栏锁高独立滚动、左置顶添加�
   // 1) 「+ 添加 Provider」固定置顶在左侧列表顶部，紧贴其下是 Provider 列表项
   const addBtn = panel.getByRole('button', { name: /\+?\s*添加\s*Provider/i }).first();
   await expect(addBtn, '左栏顶部须固定置顶「+ 添加 Provider」按钮').toBeVisible({ timeout: 8_000 });
-  const alphaRow = panel.locator('button, [role="option"], [role="listitem"], div').filter({ hasText: 'R352-Prov-Alpha' }).first();
-  const betaRow = panel.locator('button, [role="option"], [role="listitem"], div').filter({ hasText: 'R352-Prov-Beta' }).first();
+  const alphaRow = providerListItem(panel, 'R352-Prov-Alpha');
+  const betaRow = providerListItem(panel, 'R352-Prov-Beta');
   await expect(alphaRow, '左侧列表须列出 R352-Prov-Alpha').toBeVisible({ timeout: 8_000 });
   await expect(betaRow, '左侧列表须列出 R352-Prov-Beta').toBeVisible({ timeout: 8_000 });
 
@@ -199,8 +253,8 @@ test('T13 [B19 / B20 / B21] Provider 双栏锁高独立滚动、左置顶添加�
   // 右侧须展示 Beta 的名称编辑表单与顶部「设为当前使用」按钮
   const setActiveBtn = panel.getByRole('button', { name: /设为当前使用/ }).first();
   await expect(setActiveBtn, '查看非当前生效 Provider 时右侧顶部须显示「设为当前使用」按钮').toBeVisible({ timeout: 8_000 });
-  await expect(panel.locator('input').filter({ hasValue: 'R352-Prov-Beta' }).first()
-    .or(panel.getByDisplayValue('R352-Prov-Beta').first()), '右侧编辑表单须载入 R352-Prov-Beta 配置').toBeVisible({ timeout: 6_000 });
+  const betaNameInput = await findInputWithValue(panel, 'R352-Prov-Beta', { timeout: 6_000, message: '右侧编辑表单须载入 R352-Prov-Beta 配置' });
+  await expect(betaNameInput).toBeVisible();
 
   // 3) 右侧长表单大幅向下滚到底部时，左栏「+ 添加 Provider」按钮 top 坐标纹丝不动（独立滚动）
   const scrolledRight = await panel.evaluate((root) => {
@@ -247,8 +301,8 @@ test('T14 [B22 / §2.2] Provider 未保存表单全路径确认框、取消保�
   await bootApp(page, srv.base, { cleanStorage: true });
   const panel = await openSettingsModal(page, 'Provider');
 
-  const alphaRow = panel.locator('button, [role="option"], [role="listitem"], div').filter({ hasText: 'R352-Prov-Alpha' }).first();
-  const betaRow = panel.locator('button, [role="option"], [role="listitem"], div').filter({ hasText: 'R352-Prov-Beta' }).first();
+  const alphaRow = providerListItem(panel, 'R352-Prov-Alpha');
+  const betaRow = providerListItem(panel, 'R352-Prov-Beta');
   await expect(alphaRow).toBeVisible({ timeout: 8_000 });
   await expect(betaRow).toBeVisible({ timeout: 8_000 });
 
@@ -262,7 +316,7 @@ test('T14 [B22 / §2.2] Provider 未保存表单全路径确认框、取消保�
 
   // 2) 编辑 R352-Prov-Alpha 字段制造未保存脏态，验证全路径离开确认框（取消保留 / 放弃继续）
   await alphaRow.click();
-  const nameField = panel.getByDisplayValue('R352-Prov-Alpha').first();
+  const nameField = await findInputWithValue(panel, 'R352-Prov-Alpha', { timeout: 8_000, message: '选中 Alpha 后表单须显示名称输入框' });
   await expect(nameField, '选中 Alpha 后表单须显示名称输入框').toBeVisible({ timeout: 8_000 });
   await nameField.fill('R352-Prov-Alpha-DIRTY');
 
@@ -281,15 +335,16 @@ test('T14 [B22 / §2.2] Provider 未保存表单全路径确认框、取消保�
     await expect(confirmDlg, '脏态点击「设为当前使用」须先弹出未保存确认框').toBeVisible({ timeout: 6_000 });
     await confirmDlg.getByRole('button', { name: /放弃未保存修改并继续|放弃/ }).first().click();
     await expect(confirmDlg).toBeHidden({ timeout: 6_000 });
-    await expect(panel.getByDisplayValue('R352-Prov-Alpha').first(), '放弃修改后表单必须立即还原为已保存内容').toBeVisible({ timeout: 6_000 });
+    await findInputWithValue(panel, 'R352-Prov-Alpha', { timeout: 6_000, message: '放弃修改后表单必须立即还原为已保存内容' });
   }
 
   // 路径 C：再次制造脏态 -> 点击设置左侧导航其他分类 / 按 Esc 关闭 -> 均弹出确认框，选取消保留，选放弃切走
-  await panel.getByDisplayValue('R352-Prov-Alpha').first().fill('R352-Prov-Alpha-DIRTY-2');
+  const nameField2 = await findInputWithValue(panel, 'R352-Prov-Alpha', { timeout: 6_000, message: '须定位已复位为 R352-Prov-Alpha 的名称输入框' });
+  await nameField2.fill('R352-Prov-Alpha-DIRTY-2');
   await openSettingsCategory(panel, '常规');
   await expect(confirmDlg, '脏态切换设置左导航分类须先弹出未保存确认框').toBeVisible({ timeout: 6_000 });
   await confirmDlg.getByRole('button', { name: /^取消$/ }).first().click();
-  await expect(panel.getByDisplayValue('R352-Prov-Alpha-DIRTY-2').first()).toBeVisible();
+  await findInputWithValue(panel, 'R352-Prov-Alpha-DIRTY-2', { timeout: 6_000, message: '选「取消」后必须保留当前未保存输入' });
 
   await page.keyboard.press('Escape');
   await expect(confirmDlg, '脏态按 Esc 关闭设置须先弹出未保存确认框').toBeVisible({ timeout: 6_000 });
@@ -303,7 +358,7 @@ test('T14 [B22 / §2.2] Provider 未保存表单全路径确认框、取消保�
   try {
     await bootApp(page, edge.base, { cleanStorage: true, skipDismissApi: true });
     const rPanel = await openSettingsModal(page, 'Provider');
-    const rAlpha = rPanel.locator('button, [role="option"], div').filter({ hasText: 'R352-Prov-Alpha' }).first();
+    const rAlpha = providerListItem(rPanel, 'R352-Prov-Alpha');
     await expect(rAlpha).toBeVisible({ timeout: 8_000 });
     await rAlpha.click();
     await page.waitForTimeout(150);

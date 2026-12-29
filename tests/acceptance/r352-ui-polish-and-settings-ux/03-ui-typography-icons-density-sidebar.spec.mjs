@@ -225,8 +225,9 @@ test('T10 [B11 / B12] 左栏默认常驻 3 项（文件/自动化/浏览器）+ 
 
   const expectedMore = ['终端', '审查', '产物', '生图', '扩展', '用量', 'Agent', '记忆', '进程'];
   for (const name of expectedMore) {
-    const item = quickZone.locator('button').filter({ hasText: new RegExp(`^\\s*${name}\\b`) }).first()
-      .or(page.locator('[data-testid^="more-panel-"]').filter({ hasText: new RegExp(`^\\s*${name}\\b`) }).first());
+    const nameRe = new RegExp(`^\\s*${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^A-Za-z\\u4e00-\\u9fff])`);
+    const item = quickZone.locator('button').filter({ hasText: nameRe }).first()
+      .or(page.locator('[data-testid^="more-panel-"]').filter({ hasText: nameRe }).first());
     await expect(item, `展开「更多」须包含「${name}」`).toBeVisible({ timeout: 6_000 });
   }
   await expect(moreBtn, '展开态按钮文案须变为「收起」').toContainText(/收起/);
@@ -276,11 +277,20 @@ test('T11 [B13 / B14] 自定义增减排序/12 项上限隐藏更多/恢复默�
 
   // 将其余 9 项全部固定为常驻（共 12 项上限）
   const togglePinRow = async (label) => {
-    const row = quickZone.locator('[data-testid^="customize-panel-"], [data-testid^="more-panel-"], [data-testid^="quick-panel-"], li, div')
-      .filter({ hasText: new RegExp(`^\\s*${label}\\b`) })
+    const labelRe = new RegExp(`^\\s*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^A-Za-z\\u4e00-\\u9fff])`);
+    const byTid = quickZone.locator('[data-testid^="customize-panel-"], [data-testid^="more-panel-"], [data-testid^="quick-panel-"]')
+      .filter({ hasText: labelRe })
       .first();
+    const ctrlSel = 'input[type="checkbox"], button[role="switch"], button[aria-pressed]';
+    const row = (await byTid.count()) > 0
+      ? byTid
+      : quickZone.locator('li, label, button, div')
+        .filter({ hasText: labelRe })
+        .filter({ has: quickZone.locator(ctrlSel) })
+        .last()
+        .or(quickZone.locator('li, label, button').filter({ hasText: labelRe }).first());
     await expect(row, `自定义面板中须可见「${label}」`).toBeVisible({ timeout: 6_000 });
-    const ctrl = row.locator('input[type="checkbox"], button[role="switch"], button[aria-pressed]').first();
+    const ctrl = row.locator(ctrlSel).first();
     if (await ctrl.count() > 0) await ctrl.click();
     else await row.click();
   };

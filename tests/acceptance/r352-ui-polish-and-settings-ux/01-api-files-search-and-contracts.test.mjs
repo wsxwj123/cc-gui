@@ -165,15 +165,17 @@ test('T02 [B18 / B22 / B45 / B46 / B47 / §2.1 / §2.2 / §2.10] 公网受限写
   const missingFileSid = newUuid();
   const rMissingFile = await srv.api('POST', `/api/sessions/${encodeURIComponent(missingFileSid)}/trim`, {
     projectHash: wsMany.hash,
-    messageUuid: newUuid(),
+    fromTimestamp: '2099-01-01T00:00:00Z',
+    dryRun: true,
   });
-  assert.ok([400, 404].includes(rMissingFile.status), `缺失会话文件裁剪应返 404/400，实际 ${rMissingFile.status}: ${rMissingFile.text}`);
+  assert.equal(rMissingFile.status, 404, `缺失会话文件裁剪应返 404，实际 ${rMissingFile.status}: ${rMissingFile.text}`);
 
   const rMissingMsg = await srv.api('POST', `/api/sessions/${encodeURIComponent(validSess.sid)}/trim`, {
     projectHash: wsMany.hash,
-    messageUuid: newUuid(),
+    fromTimestamp: '2099-01-01T00:00:00Z',
+    dryRun: true,
   });
-  assert.ok([400, 404].includes(rMissingMsg.status), `缺失消息锚点裁剪应返 404/400，实际 ${rMissingMsg.status}: ${rMissingMsg.text}`);
+  assert.equal(rMissingMsg.status, 404, `缺失消息锚点裁剪应返 404，实际 ${rMissingMsg.status}: ${rMissingMsg.text}`);
 
   // 两类错误在响应 code/reason/error 上须可严格区分，不可混为一谈
   const sigFile = `${rMissingFile.json?.code || ''}|${rMissingFile.json?.reason || ''}|${rMissingFile.json?.error || rMissingFile.text}`;
@@ -268,13 +270,15 @@ test('T03 [B36 / B49 / B52 / B54 / B55 / §2.11–2.12] Worktree 非法名拦截
     );
   }
 
-  // 4) 后台任务停止幂等契约：对已退出/不存在的后台任务调用停止不崩溃（500），返回明确已结束/未找到态供前端收敛终态
-  const rStopGhost = await srv.api('POST', '/api/chat/999999/stop-task', { taskId: 'task_already_exited_r352' });
-  assert.ok(rStopGhost.status < 500, `停止已退出后台任务不得 500 崩溃，实际 ${rStopGhost.status}: ${rStopGhost.text}`);
-  assert.ok(
-    rStopGhost.status === 200 || rStopGhost.status === 404 || rStopGhost.status === 409,
-    `停止已退出后台任务应返回 200/404/409 状态信号，实际 ${rStopGhost.status}`,
-  );
+  // 4) 后台任务停止幂等契约：对已退出/无活跃进程持有的后台任务调用 POST /api/bgtask/kill 不崩溃，返回幂等已结束态（ok:true, located:false）
+  const uidNum = typeof process.getuid === 'function' ? process.getuid() : 0;
+  const ghostTaskOutput = path.join(srv.runDir, 'tmp', `claude-${uidNum}`, wsMany.hash, newUuid(), 'tasks', 'task_already_exited_r352.output');
+  fs.mkdirSync(path.dirname(ghostTaskOutput), { recursive: true });
+  fs.writeFileSync(ghostTaskOutput, 'R352_EXITED_BGTASK_LOG\n');
+  const rStopGhost = await srv.api('POST', '/api/bgtask/kill', { path: ghostTaskOutput });
+  assert.equal(rStopGhost.status, 200, `停止已退出后台任务应返 200 幂等信号，实际 ${rStopGhost.status}: ${rStopGhost.text}`);
+  assert.equal(rStopGhost.json?.ok, true, `停止已退出后台任务须返回 ok: true: ${rStopGhost.text}`);
+  assert.equal(rStopGhost.json?.located, false, `已退出后台任务须返回 located: false 供前端同步收敛终态: ${rStopGhost.text}`);
 
   // 清理本次测试创建的 worktree
   try { runGit(wsMany.cwd, ['worktree', 'remove', '--force', rGoodWt.json.path]); } catch { /* 忽略 */ }

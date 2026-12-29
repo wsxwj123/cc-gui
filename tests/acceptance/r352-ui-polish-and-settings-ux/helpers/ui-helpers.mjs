@@ -255,7 +255,7 @@ export async function openAppearancePopover(page, tabName = null) {
 export async function clickQuickTool(page, label) {
   const zone = page.getByTestId('sidebar-quick-panels').first();
   await expect(zone, '左侧栏快捷工具区须可见').toBeVisible({ timeout: 10_000 });
-  const exactRe = new RegExp(`^\\s*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+  const exactRe = new RegExp(`^\\s*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=$|[^A-Za-z\\u4e00-\\u9fff])`);
   let btn = zone.locator('button').filter({ hasText: exactRe }).first();
   if (!(await btn.isVisible().catch(() => false))) {
     const moreBtn = page.getByTestId('quick-panels-more').first()
