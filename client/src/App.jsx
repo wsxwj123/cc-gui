@@ -4217,10 +4217,12 @@ function HomeState({ tabIndex = 0 }) {
   // r131:招呼的分段渲染(称呼段走 accent 渐变)抽成节点变量 —— 单屏分支把它放进图区的居中内层,
   // 分屏分支照旧放在外层;两处内容必须逐字一致,所以只有一份定义。
   // r349 M7: 锁定顶部居中锚距 —— 仅响应外层视口高度、简洁首页显隐、密度与分屏数，严禁订阅 isolateWorktree / usageOpen
+  // 居中留白经 marginTop 施加于 homeStageRef，绝不计入 stage.offsetHeight，确保 recompute 任意次调用均严格幂等。
   useLayoutEffect(() => {
     const shell = homeShellRef.current;
     const stage = homeStageRef.current;
     if (!shell || !stage) return undefined;
+    let rafId = 0;
     const recompute = () => {
       if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       const shellH = shell.clientHeight || 0;
@@ -4236,12 +4238,21 @@ function HomeState({ tabIndex = 0 }) {
         setFloorSpacerPx(0);
       }
     };
+    const scheduleRecompute = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        recompute();
+      });
+    };
     recompute();
     if (typeof ResizeObserver === 'undefined') return undefined;
-    const ro = new ResizeObserver(recompute);
+    const ro = new ResizeObserver(scheduleRecompute);
     ro.observe(shell);
     window.addEventListener('cgui:resize-end', recompute);
     return () => {
+      if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
       window.removeEventListener('cgui:resize-end', recompute);
     };
@@ -4261,7 +4272,7 @@ function HomeState({ tabIndex = 0 }) {
     const stage = homeStageRef.current;
     if (!shell || !stage) return;
     if (shell.scrollTop <= 0) return;
-    const predictedTotal = lockedTopPad + Math.max(0, stage.offsetHeight - collapsingHeight) + 12;
+    const predictedTotal = lockedTopPad + Math.max(0, stage.offsetHeight - collapsingHeight);
     const needFloor = Math.max(0, Math.ceil(shell.scrollTop + shell.clientHeight - predictedTotal));
     if (needFloor > floorSpacerRef.current) {
       setFloorSpacerPx(needFloor);
@@ -4290,7 +4301,7 @@ function HomeState({ tabIndex = 0 }) {
     const shell = homeShellRef.current;
     const stage = homeStageRef.current;
     if (!shell || !stage) return;
-    const naturalTotal = lockedTopPad + stage.offsetHeight + 12;
+    const naturalTotal = lockedTopPad + stage.offsetHeight;
     const needed = Math.max(0, Math.ceil(shell.scrollTop + shell.clientHeight - naturalTotal));
     if (needed < floorSpacerRef.current) {
       setFloorSpacerPx(needed);
@@ -4317,7 +4328,10 @@ function HomeState({ tabIndex = 0 }) {
       <div
         ref={homeStageRef}
         style={{
-          paddingTop: `${lockedTopPad}px`,
+          marginTop: `${lockedTopPad}px`,
+          marginLeft: 'auto',
+          marginRight: 'auto',
+          marginBottom: 0,
           paddingBottom: '12px',
           maxWidth: 'var(--cgui-dim-home-col-w, 680px)',
         }}
