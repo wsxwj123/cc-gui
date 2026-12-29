@@ -23,9 +23,10 @@ export function createCompletionTracker(onChange) {
   const prevRunning = new Map();
   const unread = new Set();
   // r342: 当前已选中会话手标未读时的选中态保护集合；仅在持续选中且未运行期间保留，
-  // 切走(isSelected===false)后释放保护但保留 unread，再次切回时自动清除。
+  // 切走(isSelected===false 或全局焦点切离)后释放保护但保留 unread，再次切回时自动清除。
   const manualHoldWhileSelected = new Set();
   const projectBySession = new Map();
+  let lastFocusedSessionId = null;
   const emit = () => { try { onChange?.(); } catch {} };
   return {
     observe(sessionId, running, isSelected, projectHash) {
@@ -54,6 +55,21 @@ export function createCompletionTracker(onChange) {
         emit();
       }
     },
+    /** 全局聚焦会话同步(由常驻根组件调用,脱离列表项挂载生命周期):切离时释放选中保护并保留 unread,切回非运行且无保护会话时自动清 unread。 */
+    syncFocusedSession(focusedSessionId) {
+      const nextFocus = typeof focusedSessionId === 'string' && focusedSessionId ? focusedSessionId : null;
+      const prevFocus = lastFocusedSessionId;
+      lastFocusedSessionId = nextFocus;
+      if (prevFocus && prevFocus !== nextFocus) {
+        manualHoldWhileSelected.delete(prevFocus);
+      }
+      for (const heldSid of [...manualHoldWhileSelected]) {
+        if (heldSid !== nextFocus) manualHoldWhileSelected.delete(heldSid);
+      }
+      if (nextFocus && prevRunning.get(nextFocus) !== true && !manualHoldWhileSelected.has(nextFocus)) {
+        if (unread.delete(nextFocus)) emit();
+      }
+    },
     rememberProject(sessionId, projectHash) {
       if (!sessionId || typeof projectHash !== 'string' || !projectHash) return;
       const prev = projectBySession.get(sessionId);
@@ -74,6 +90,7 @@ export function createCompletionTracker(onChange) {
     },
     markManualUnread(sessionId, projectHash, { isSelected = false } = {}) {
       if (!sessionId) return;
+      if (prevRunning.get(sessionId) === true) return;
       let changed = false;
       if (typeof projectHash === 'string' && projectHash) {
         if (projectBySession.get(sessionId) !== projectHash) {
@@ -83,6 +100,7 @@ export function createCompletionTracker(onChange) {
       }
       if (isSelected) {
         manualHoldWhileSelected.add(sessionId);
+        lastFocusedSessionId = sessionId;
       } else {
         manualHoldWhileSelected.delete(sessionId);
       }
@@ -109,6 +127,7 @@ export function createCompletionTracker(onChange) {
       manualHoldWhileSelected.delete(sessionId);
       prevRunning.delete(sessionId);
       projectBySession.delete(sessionId);
+      if (lastFocusedSessionId === sessionId) lastFocusedSessionId = null;
       if (had) emit();
     },
     _size: () => unread.size,

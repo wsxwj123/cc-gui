@@ -1426,6 +1426,7 @@ export function UnifiedSidebar() {
       return;
     }
     const st = useStore.getState();
+    if (st.runningSessionIds?.has(sid)) return;
     const activeSess = st.paneSessions?.[st.activeTabIndex] || null;
     const isCurrentlySelected = activeSess?.sessionId === sid;
     const hash = session.projectHash
@@ -1446,6 +1447,7 @@ export function UnifiedSidebar() {
     if (existingIdx >= 0) {
       if (project?.hash) selectProjectIfNeeded(project);
       st.setActiveTabIndex(existingIdx);
+      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('cgui:exit-panel-expand'));
       return;
     }
     const fullSess = {
@@ -1455,10 +1457,12 @@ export function UnifiedSidebar() {
     };
     const emptyIdx = panes.slice(0, paneCount).findIndex((p) => !p);
     let targetIdx;
+    let expandedPane = false;
     if (emptyIdx >= 0) {
       targetIdx = emptyIdx;
     } else if (paneCount < 6) {
       targetIdx = paneCount;
+      expandedPane = true;
       st.setPaneCount(paneCount + 1);
     } else {
       targetIdx = Math.max(0, Math.min(paneCount - 1, st.activeTabIndex ?? (paneCount - 1)));
@@ -1466,7 +1470,12 @@ export function UnifiedSidebar() {
     if (project?.hash) selectProjectIfNeeded(project);
     st.setPaneSession(targetIdx, fullSess);
     st.setActiveTabIndex(targetIdx);
-    st.fetchMessages(fullSess.sessionId, fullSess.projectHash, { tab: targetIdx });
+    if (fullSess.projectHash) {
+      st.fetchMessages(fullSess.sessionId, fullSess.projectHash, { tab: targetIdx });
+    }
+    if (!expandedPane && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('cgui:exit-panel-expand'));
+    }
   };
 
   // ── r13-p2-1:SessionItem 的稳定回调(memo 前提)────────────────────────────

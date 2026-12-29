@@ -159,11 +159,75 @@ check('T5 forget 移除会话同时清理 unread、选中保护、projectHash �
   assert.equal(changes, before);
 });
 
-// ── 6. 图标、菜单与分屏稳定回调源码守卫 ───────────────────────────────────
-check('T6 Icon.jsx 导出 ArchiveBoxDown（保留 Archive）、SessionItem 5 项菜单零重复、UnifiedSidebar 稳定绑定', () => {
+// ── 6. 运行中会话拒绝手动标记未读 ─────────────────────────────────────────
+check('T6 运行中会话拒绝 markManualUnread（不写入 unread 且不触发通知）', () => {
+  let changes = 0;
+  const t = createCompletionTracker(() => { changes += 1; });
+
+  t.observe('sess-busy', true, false, 'proj-1');
+  t.markManualUnread('sess-busy', 'proj-1', { isSelected: false });
+  assert.equal(t.has('sess-busy'), false, '未选中但运行中的会话拒绝手标未读');
+  assert.equal(changes, 0);
+
+  t.observe('sess-busy-sel', true, true, 'proj-1');
+  t.markManualUnread('sess-busy-sel', 'proj-1', { isSelected: true });
+  assert.equal(t.has('sess-busy-sel'), false, '已选中且运行中的会话拒绝手标未读');
+  assert.equal(changes, 0);
+
+  // 运行结束后（未选中）正常自动边沿标未读，后续可正常手标/已读
+  t.observe('sess-busy', false, false);
+  assert.equal(t.has('sess-busy'), true);
+  t.markRead('sess-busy');
+  assert.equal(t.has('sess-busy'), false);
+  t.markManualUnread('sess-busy', 'proj-1', { isSelected: false });
+  assert.equal(t.has('sess-busy'), true);
+});
+
+// ── 7. 脱离列表项挂载生命周期：syncFocusedSession 切走释放保护、切回清未读 ──
+check('T7 无 observe 挂载调用下，经 syncFocusedSession 切走再切回自动清除手标未读', () => {
+  let changes = 0;
+  const t = createCompletionTracker(() => { changes += 1; });
+
+  // 初始聚焦 sess-a，并对其手标未读（随后假设侧栏折叠/卸载，不再有任何 observe 调用）
+  t.syncFocusedSession('sess-a');
+  t.markManualUnread('sess-a', 'proj-1', { isSelected: true });
+  assert.equal(t.has('sess-a'), true);
+  assert.equal(changes, 1);
+
+  // 同聚焦重复同步不误清
+  t.syncFocusedSession('sess-a');
+  assert.equal(t.has('sess-a'), true);
+  assert.equal(changes, 1);
+
+  // 全局焦点切离到 sess-b：释放 sess-a 的选中保护但保留 unread
+  t.syncFocusedSession('sess-b');
+  assert.equal(t.has('sess-a'), true, '切离后未读状态保留');
+  assert.equal(changes, 1);
+
+  // 再次切回 sess-a（仍无任何 observe 调用）：自动清除 unread 并通知订阅者
+  t.syncFocusedSession('sess-a');
+  assert.equal(t.has('sess-a'), false, '切回后须自动清除未读');
+  assert.equal(changes, 2);
+
+  // 切到空焦点(null)同样释放选中保护，再切回清未读
+  t.markManualUnread('sess-a', 'proj-1', { isSelected: true });
+  assert.equal(t.has('sess-a'), true);
+  t.syncFocusedSession(null);
+  assert.equal(t.has('sess-a'), true);
+  t.syncFocusedSession('sess-a');
+  assert.equal(t.has('sess-a'), false);
+
+  // forget 同步清理 lastFocusedSessionId 与保护
+  t.markManualUnread('sess-c', 'proj-2', { isSelected: true });
+  t.forget('sess-c');
+  assert.equal(t.has('sess-c'), false);
+});
+
+// ── 8. 图标、菜单与分屏稳定回调源码守卫 ───────────────────────────────────
+check('T8 Icon.jsx 导出 ArchiveBoxDown（共享 archive 语义）、SessionItem 5 项菜单零重复、UnifiedSidebar 稳定绑定', () => {
   const iconSrc = read('client/src/components/Icon.jsx');
   assert.match(iconSrc, /export const Archive = wrap\("archive", L_Archive\);/, '保留既有 Archive 导出');
-  assert.match(iconSrc, /export const ArchiveBoxDown = wrap\(null, L_ArchiveBoxDown\);/, '经 wrap 导出 ArchiveBoxDown');
+  assert.match(iconSrc, /export const ArchiveBoxDown = wrap\("archive", L_ArchiveBoxDown\);/, '经 wrap("archive", ...) 导出 ArchiveBoxDown 支持皮肤替换');
   assert.match(iconSrc, /data-icon="archive-box-down"/, '图标根节点带 data-icon="archive-box-down"');
 
   const appSrc = read('client/src/App.jsx');
@@ -173,14 +237,19 @@ check('T6 Icon.jsx 导出 ArchiveBoxDown（保留 Archive）、SessionItem 5 项
   const item = appSrc.slice(start, end);
   assert.match(item, /<ArchiveBoxDown size=\{13\} \/>/, '行末快捷归档使用 ArchiveBoxDown');
   assert.match(item, /aria-label=\{isArchived \? '取消归档' : '归档对话'\}/, '快捷归档 aria-label 为归档对话');
-  assert.match(item, /act: 'unread'/, '菜单包含标记未读/已读');
+  assert.match(item, /act: 'unread'[\s\S]*?disabled: isDraft \|\| \(running && !isUnread\)/, '菜单包含标记未读/已读且运行中禁用标未读');
   assert.match(item, /act: 'split'[\s\S]*?vis: 'hidden md:flex'/, '分屏打开仅桌面端可见');
   assert.match(item, /act: 'archive'[\s\S]*?vis: 'flex md:hidden'/, '桌面端三点菜单隐藏归档项');
   assert.match(item, /data-testid="session-actions-delete"[\s\S]*?flex md:hidden/, '桌面端三点菜单隐藏删除项');
+  assert.match(item, /type="button"\s+role="menuitem"/, '三点菜单按钮带 type="button"');
+  assert.match(appSrc, /completionTracker\.syncFocusedSession\(focusedSessionId\)/, '根组件常驻同步 focusedSessionId');
 
   const sbSrc = read('client/src/components/UnifiedSidebar.jsx');
   assert.match(sbSrc, /const handleToggleUnread = \(session\) =>/, 'UnifiedSidebar 定义 handleToggleUnread');
+  assert.match(sbSrc, /if \(st\.runningSessionIds\?\.has\(sid\)\) return;/, 'handleToggleUnread 实时校验运行态防误标');
   assert.match(sbSrc, /const handleOpenSplit = \(session, project\) =>/, 'UnifiedSidebar 定义 handleOpenSplit');
+  assert.match(sbSrc, /if \(fullSess\.projectHash\)\s*\{\s*st\.fetchMessages/, 'handleOpenSplit 对 projectHash 判空');
+  assert.match(sbSrc, /cgui:exit-panel-expand/, 'handleOpenSplit 退出面板展开遮挡');
   assert.match(sbSrc, /onToggleUnread:\s*\(sess\) => cbRef\.current\.handleToggleUnread\(sess\)/, 'bindRow 稳定绑定 onToggleUnread');
   assert.match(sbSrc, /onOpenSplit:\s*\(sess\) => cbRef\.current\.handleOpenSplit\(sess, projRef\.current\.get\(hash\)\)/, 'bindRow 稳定绑定 onOpenSplit');
 });

@@ -2761,10 +2761,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
   const xsUnread = useXsSessionPending(session.sessionId);
   const isUnread = useSyncExternalStore(
     subscribeDots,
-    () => {
-      void getDotsVersion();
-      return !!session.sessionId && completionTracker.has(session.sessionId);
-    },
+    () => !!session.sessionId && completionTracker.has(session.sessionId),
     () => false,
   );
   const [renaming, setRenaming] = useState(false);
@@ -2993,7 +2990,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
                   act: 'unread',
                   icon: isUnread ? <CheckCircle2 size={12} className="text-accent" /> : <Circle size={12} className="text-ink-faint" />,
                   label: isUnread ? '标记为已读' : '标记为未读',
-                  disabled: isDraft,
+                  disabled: isDraft || (running && !isUnread),
                   run: () => {
                     if (onToggleUnread) {
                       onToggleUnread(session);
@@ -3010,6 +3007,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
               ].map((it) => (
                 <button
                   key={it.act}
+                  type="button"
                   role="menuitem"
                   data-testid={`session-actions-${it.act}`}
                   disabled={it.disabled}
@@ -3020,6 +3018,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
                 </button>
               ))}
               <button
+                type="button"
                 role="menuitem"
                 data-testid="session-actions-delete"
                 onClick={async (e) => {
@@ -17950,6 +17949,10 @@ export default function App() {
   // 【另一个项目】→ 左侧列表莫名跳走(用户实报)。窗格空(null)时 activeProjectHash
   // 为 undefined,effect 早退,selectedProject 留在原项目不动。非分屏仍用 selectedSession。
   const syncActiveSession = paneCount > 1 ? ((paneSessions && paneSessions[activeTabIndex]) || null) : ((paneSessions && paneSessions[activeTabIndex]) || selectedSession);
+  const focusedSessionId = syncActiveSession?.sessionId || null;
+  useEffect(() => {
+    completionTracker.syncFocusedSession(focusedSessionId);
+  }, [focusedSessionId]);
   const activeProjectHash = syncActiveSession?.projectHash;
   useEffect(() => {
     if (!activeProjectHash) return;
