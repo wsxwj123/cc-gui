@@ -14,6 +14,8 @@ import {
 const SECRETS = {
   apiKey: 'sk-ant-api03-R349SecretApiKeyAlpha0123456789ABCDEF',
   openaiKey: 'sk-proj-R349OpenAiSecretKey9876543210ZYXWVU',
+  unquotedApiKey: 'r349_unquoted_key_quoted_apikey_77553311',
+  unquotedClientSecret: 'r349_unquoted_key_quoted_csec_88664422',
   jsonApiKey: 'r349_quoted_json_apikey_99887766',
   clientSecret: 'r349_client_secret_value_55443322',
   xApiKey: 'r349_x_api_key_header_11223344',
@@ -23,7 +25,9 @@ const SECRETS = {
   bearer: 'r349_bearer_oauth_secret_token_999888',
   cookieVal1: 'r349_cookie_sess_secret_alpha',
   cookieVal2: 'r349_cookie_csrf_secret_beta',
+  prefixedCookieVal: 'r349_prefixed_cookie_token_664422',
   setCookieVal: 'r349_set_cookie_auth_secret_gamma',
+  prefixedSetCookieVal: 'r349_prefixed_set_cookie_sess_997755',
   urlPass: 'SuperSecretUrlPass88',
   pemBody: 'MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDR349PEMSECRET',
   shortKey1: 'sk-tiny88',
@@ -90,18 +94,24 @@ test('T23 [B23] 脱敏诊断包 .json 双层脱敏、256 KiB 压测裁剪、合�
   // 构造超过 512 KiB 且混杂全部 10+ 类敏感凭证与合法 Token 统计行的体检压力输出
   const sensitiveSpecimen = [
     `api_key=${SECRETS.apiKey}`,
+    `api_key=${SECRETS.shortKey2}`,
+    `api_key="${SECRETS.unquotedApiKey}"`,
+    `client_secret="${SECRETS.unquotedClientSecret}"`,
     JSON.stringify({
       api_key: SECRETS.jsonApiKey,
       client_secret: SECRETS.clientSecret,
       'x-api-key': SECRETS.xApiKey,
       refresh_token: SECRETS.refreshToken,
       session_token: SECRETS.sessionToken,
-      short_key: SECRETS.shortKey2,
+      secret_key: SECRETS.shortKey2,
     }),
     `Authorization: Bearer ${SECRETS.bearer}`,
+    `Authorization: Bearer ${SECRETS.shortKey1}`,
     `JWT=${SECRETS.jwt}`,
     `Cookie: sid=${SECRETS.cookieVal1}; csrf=${SECRETS.cookieVal2}`,
+    `2026-12-29 [info] Cookie: auth_sid=${SECRETS.prefixedCookieVal}; csrf_tok=${SECRETS.cookieVal2}`,
     `Set-Cookie: auth=${SECRETS.setCookieVal}; Path=/; HttpOnly`,
+    `2026-12-29 [warn] Set-Cookie: session_id=${SECRETS.prefixedSetCookieVal}; Path=/; HttpOnly`,
     `proxy=https://r349admin:${SECRETS.urlPass}@proxy.r349.local:8443/v1`,
     PEM_BLOCK,
     'valid_token_metrics: input_tokens=43210 output_tokens=9876 total_tokens=53086',
@@ -112,7 +122,15 @@ test('T23 [B23] 脱敏诊断包 .json 双层脱敏、256 KiB 压测裁剪、合�
   assert.ok(Buffer.byteLength(hugeDoctorOutput, 'utf8') > 512 * 1024, '压测前置体检样本须 > 512 KiB');
   srv.setCliConfig({ doctorOutput: hugeDoctorOutput });
 
-  await t.test('1) 本机 GET /api/diagnostics/bundle 返回合法 ≤256 KiB JSON、强制 no-store 与双层零泄密', async () => {
+  await t.test('1) 先触发 POST /api/diagnostics/doctor，再校验本机 GET /api/diagnostics/bundle 合法 ≤256 KiB JSON、lastDoctor 非空、no-store 与双层零泄密', async () => {
+    // 必须先真实调用公开端点 POST /api/diagnostics/doctor，避免 lastDoctor 为 null 导致空跑
+    const doctorRes = await srv.api('POST', '/api/diagnostics/doctor', {}, { timeoutMs: 30_000 });
+    assert.equal(
+      doctorRes.status,
+      200,
+      `本机 POST /api/diagnostics/doctor 应返 200，实际 ${doctorRes.status}: ${doctorRes.text.slice(0, 300)}`,
+    );
+
     const res = await srv.api('GET', '/api/diagnostics/bundle');
     assert.equal(res.status, 200, `本机 GET /api/diagnostics/bundle 应返 200，实际 ${res.status}: ${res.text.slice(0, 300)}`);
 
@@ -125,13 +143,29 @@ test('T23 [B23] 脱敏诊断包 .json 双层脱敏、256 KiB 压测裁剪、合�
 
     const byteLen = res.buf.byteLength;
     assert.ok(byteLen > 0 && byteLen <= 256 * 1024, `诊断包 UTF-8 字节大小须严格 ≤ 256 KiB，实际 ${byteLen} bytes`);
+    assert.ok(
+      byteLen < Buffer.byteLength(hugeDoctorOutput, 'utf8'),
+      `>512 KiB 体检样本须被裁剪收敛至远小于原体积（实际 ${byteLen} bytes）`,
+    );
 
     assert.ok(res.json && typeof res.json === 'object' && !Array.isArray(res.json), '诊断包须严格可解析为顶层 JSON 对象');
 
-    // 全文零泄露扫描：全部敏感凭证、短密钥明文、环境变量值、PEM、JWT、Cookie、URL 账密与会话正文均严禁出现
+    // 硬断言 lastDoctor 非空，确保体检原文真正进入脱敏与裁剪链路
+    assert.ok(
+      res.json.lastDoctor !== null && res.json.lastDoctor !== undefined,
+      '触发 POST /api/diagnostics/doctor 后，诊断包 lastDoctor 必须非空（禁止为 null）',
+    );
+    const lastDoctorText = typeof res.json.lastDoctor === 'string'
+      ? res.json.lastDoctor
+      : JSON.stringify(res.json.lastDoctor);
+    assert.ok(lastDoctorText.length > 0, 'lastDoctor 必须携带非空脱敏体检内容');
+
+    // 全文零泄露扫描：全部敏感凭证（含无引号键+双引号值 KV、带日志前缀 Cookie/Set-Cookie、短密钥及前后缀片段、环境变量值、PEM、JWT、URL 账密与会话正文）均严禁出现
     assertNoSecrets(res.text, [
       SECRETS.apiKey,
       SECRETS.openaiKey,
+      SECRETS.unquotedApiKey,
+      SECRETS.unquotedClientSecret,
       SECRETS.jsonApiKey,
       SECRETS.clientSecret,
       SECRETS.xApiKey,
@@ -141,12 +175,18 @@ test('T23 [B23] 脱敏诊断包 .json 双层脱敏、256 KiB 压测裁剪、合�
       SECRETS.bearer,
       SECRETS.cookieVal1,
       SECRETS.cookieVal2,
+      SECRETS.prefixedCookieVal,
       SECRETS.setCookieVal,
+      SECRETS.prefixedSetCookieVal,
       SECRETS.urlPass,
       SECRETS.pemBody,
       '-----BEGIN PRIVATE KEY-----',
       SECRETS.shortKey1,
+      'sk-tiny',
+      'tiny88',
       SECRETS.shortKey2,
+      'tok987',
+      '87654',
       SECRETS.envVal,
       SECRETS.providerKey,
       SECRETS.chatBody,
@@ -165,26 +205,44 @@ test('T23 [B23] 脱敏诊断包 .json 双层脱敏、256 KiB 压测裁剪、合�
       '诊断包环境变量键名列表应保留已配置的键名 R349_DIAG_SENSITIVE_ENV（仅键名、零值）',
     );
 
-    // 校验结构化字段与数组类型保持
+    // 校验结构化字段与数组类型保持（避免正则不匹配导致空跑）
+    let checkedArrayFields = 0;
     const walkArraysAndTokens = (obj) => {
       if (!obj || typeof obj !== 'object') return;
       for (const [k, v] of Object.entries(obj)) {
-        if (/^(envKeys|providers|requestTraces|traces)$/i.test(k) && v !== undefined && v !== null) {
+        if (
+          /^(envKeys|envKeyNames|providers|providerSummary|requestTraces|recentTraces|traces|warnings|ruleWarnings|invalidSettings)$/i.test(k)
+          && v !== undefined
+          && v !== null
+        ) {
+          checkedArrayFields += 1;
           assert.ok(Array.isArray(v), `诊断包裁剪后字段 ${k} 须保持数组类型，实际 ${typeof v}`);
         }
         if (v && typeof v === 'object') walkArraysAndTokens(v);
       }
     };
     walkArraysAndTokens(res.json);
+    assert.ok(checkedArrayFields > 0, '诊断包须至少命中并校验 1 个结构化数组字段');
 
-    // 若触发了 >256 KiB 裁剪，必须显式标记 truncated: true 与 truncationSummary
+    // 硬断言 lastDoctor 真实携带脱敏后的体检片段且合法 Token 统计数字未被误脱敏（杜绝条件空跑）
+    assert.ok(
+      lastDoctorText.includes('input_tokens') && lastDoctorText.includes('output_tokens'),
+      `lastDoctor 必须携带体检原文中的合法 Token 统计行，实际: ${lastDoctorText.slice(0, 400)}`,
+    );
+    assert.ok(
+      lastDoctorText.includes('43210') && lastDoctorText.includes('9876'),
+      `合法 Token 统计数字（43210 / 9876）不得被脱敏规则误抹除，实际: ${lastDoctorText.slice(0, 500)}`,
+    );
+
+    // 若触发了 >256 KiB 裁剪，必须显式标记 truncated: true 且 truncationSummary 为非空对象
     if (res.json.truncated === true) {
-      assert.ok(res.json.truncationSummary, '发生裁剪时须提供 truncationSummary 说明');
-    }
-
-    // 若包含体检原文，确认合法 Token 统计计数未被误抹除
-    if (res.text.includes('input_tokens') || res.text.includes('output_tokens')) {
-      assert.match(res.text, /43210|1280/, '合法 Token 统计数字不应被脱敏规则误抹除');
+      assert.ok(
+        res.json.truncationSummary
+          && typeof res.json.truncationSummary === 'object'
+          && !Array.isArray(res.json.truncationSummary)
+          && Object.keys(res.json.truncationSummary).length > 0,
+        `发生裁剪（truncated=true）时 truncationSummary 须为非空对象，实际 ${JSON.stringify(res.json.truncationSummary)}`,
+      );
     }
   });
 

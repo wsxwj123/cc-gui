@@ -18,6 +18,7 @@ import {
 const SECRET_ENV_VAL = 'R349_SUPER_SECRET_ENV_VALUE_9911';
 const SECRET_MCP_ENV = 'R349_MCP_SECRET_ENV_TOKEN_8822';
 const SECRET_MCP_HDR = 'Bearer R349_MCP_SECRET_HEADER_7733';
+const TEST_MCP_NAME = 'r349-sec-mcp';
 const SECRET_PROVIDER_KEY = 'sk-r349-tunnel-provider-secret-key-664455';
 const WEATHER_CITY = 'Hangzhou';
 
@@ -55,7 +56,7 @@ const srv = await startIsolatedServer({
     },
   },
   initialMcpServers: {
-    'r349-sec-mcp': {
+    [TEST_MCP_NAME]: {
       type: 'http',
       url: 'http://127.0.0.1:6739/mcp',
       env: { MCP_API_SECRET: SECRET_MCP_ENV },
@@ -208,11 +209,30 @@ test('T30 [B30] 离线优先可选天气契约基线与公网托管隧道（stan
       assert.equal(rSetPut.json?.code, 'TUNNEL_SCOPE_RESTRICTED');
       assert.equal(fs.readFileSync(srv.settingsFile, 'utf8'), settingsDiskBefore, '受限写被拒后本地 settings.json 绝不可被回写覆盖');
 
-      // ② GET /api/mcp：env 与 headers 全部脱敏保留键名、零明文凭证
+      // ② GET /api/mcp：env 与 headers 全部脱敏保留键名、零明文凭证；GET /api/mcp/<name>/ping 须返 403 LOCAL_ONLY 且零泄密
       const rMcp = await httpRaw(srv.port, { method: 'GET', path: '/api/mcp', headers: std.headers() });
       assert.equal(rMcp.status, 200, `standard GET /api/mcp 应返 200，实际 ${rMcp.status}: ${rMcp.text}`);
       assertNoSecrets(rMcp.text, [SECRET_MCP_ENV, SECRET_MCP_HDR], 'standard GET /api/mcp');
-      assert.ok(rMcp.text.includes('MCP_API_SECRET') || rMcp.text.includes('r349-sec-mcp'), 'MCP 脱敏后应保留服务名/键名结构');
+      assert.ok(rMcp.text.includes('MCP_API_SECRET') || rMcp.text.includes(TEST_MCP_NAME), 'MCP 脱敏后应保留服务名/键名结构');
+
+      const rMcpPing = await httpRaw(srv.port, {
+        method: 'GET',
+        path: `/api/mcp/${encodeURIComponent(TEST_MCP_NAME)}/ping`,
+        headers: std.headers(),
+      });
+      assert.equal(
+        rMcpPing.status,
+        403,
+        `standard GET /api/mcp/${TEST_MCP_NAME}/ping 必须返 403 LOCAL_ONLY，实际 ${rMcpPing.status}: ${rMcpPing.text}`,
+      );
+      assert.equal(
+        rMcpPing.json?.code,
+        'LOCAL_ONLY',
+        `standard GET /api/mcp/${TEST_MCP_NAME}/ping code 须为 LOCAL_ONLY，实际 ${rMcpPing.text}`,
+      );
+      assert.match(String(rMcpPing.headers['cache-control'] || ''), /no-store/i);
+      assertNoSecrets(rMcpPing.text, [SECRET_MCP_ENV, SECRET_MCP_HDR], `standard GET /api/mcp/${TEST_MCP_NAME}/ping`);
+      assertSanitizedError(rMcpPing, srv.home, `standard GET /api/mcp/${TEST_MCP_NAME}/ping`);
 
       // ③ 生图网关配置与请求追踪读取接口直接返 403 LOCAL_ONLY
       for (const p of ['/api/image-providers', '/api/diagnostics/request-traces', '/api/diagnostics/request-traces/export']) {
