@@ -274,8 +274,30 @@ assert.match(guardCss, /artifact-dock.*canvas/);
   }
   const msgList = readFileSync(join(ROOT, 'client/src/components/MessageList.jsx'), 'utf8');
   const css = readFileSync(join(ROOT, 'client/src/index.css'), 'utf8');
+  const chatSearch = readFileSync(join(ROOT, 'client/src/components/ChatSearch.jsx'), 'utf8');
+  const echartSrc = readFileSync(join(ROOT, 'client/src/genui/upstream/EChartNode.tsx'), 'utf8');
+  const scene3dSrc = readFileSync(join(ROOT, 'client/src/genui/upstream/scene3d-core.ts'), 'utf8');
+
   assert.match(msgList, /chat-turn-block/);
-  assert.match(css, /\.chat-turn-block\s*\{[^}]*content-visibility:\s*auto;/s);
+  assert.match(
+    css,
+    /\.chat-turn-block\s*\{[^}]*content-visibility:\s*auto;[^}]*contain-intrinsic-height:\s*180px;[^}]*contain-intrinsic-height:\s*auto 180px;/s,
+    '.chat-turn-block 须启用 content-visibility: auto 与仅约束垂直轴的 contain-intrinsic-height',
+  );
+  assert.doesNotMatch(
+    css.slice(css.indexOf('.chat-turn-block'), css.indexOf('}', css.indexOf('.chat-turn-block')) + 1),
+    /contain-intrinsic-size/,
+    '.chat-turn-block 不得使用单值简写 contain-intrinsic-size 以免误约束水平固有宽',
+  );
+  // R1 重要项守卫：GenUI 屏外跳过态 0×0 尺寸早退 + ChatSearch / cgui:jump-to-turn 二次收敛与清理 + 胶囊首帧预填
+  assert.match(echartSrc, /if \(el\.clientWidth <= 0 \|\| el\.clientHeight <= 0\) return/, 'EChartNode 须拦截屏外 0×0 重绘');
+  assert.match(scene3dSrc, /const w = container\.clientWidth\s*\n\s*if \(w <= 0 \|\| container\.clientHeight <= 0\) return/, 'scene3d-core syncSize 须拦截屏外 0×0，严禁回落 420');
+  assert.match(chatSearch, /cancelScrollRafs/, 'ChatSearch 须集中取消挂起 rAF 防竞态回拉');
+  assert.match(chatSearch, /settleRafRef\.current = requestAnimationFrame\(settle\)/, 'ChatSearch 须在跳过块滚入视口后安排二次收敛 rAF');
+  assert.match(chatSearch, /!scroller\.isConnected[\s\S]*!sc\.isConnected/, 'ChatSearch 二次收敛须校验节点与容器 isConnected');
+  assert.match(app, /if \(settleScrollRaf\) \{ cancelAnimationFrame\(settleScrollRaf\); settleScrollRaf = 0; \}/, 'cgui:jump-to-turn 须在 cancelPending 中清理二次收敛 rAF');
+  assert.match(app, /if \(!node\.isConnected \|\| !scrollEl\.isConnected\) return;[\s\S]*Math\.abs\(scrollEl\.scrollTop - settledTop\) >= 2/, 'cgui:jump-to-turn 须在解除 skipped 后复核偏移并校正 >= 2px 偏差');
+  assert.match(handles, /badgeEl\.textContent = `\$\{latestW\}px`;\s*\n\s*badgeEl\.classList\.add\('visible'\);/, 'ChatWidthResizeHandles 首帧显胶囊前须同步预填宽文本');
 }
 
 console.log('check-r325-resize-guard: all passed');

@@ -245,6 +245,7 @@ export function EChartNode({ node }: { node: GenuiEChart }) {
     if (el === null) return
     const onResize = () => {
       if (typeof document !== 'undefined' && document.documentElement?.hasAttribute('data-cgui-resizing')) return
+      if (el.clientWidth <= 0 || el.clientHeight <= 0) return
       instanceRef.current?.resize()
     }
     const ro = new ResizeObserver(onResize)

@@ -168,6 +168,7 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
       if (useLiveSheet) {
         resizeSession.setLiveRule(RESIZE_SLOTS.CHAT_WIDTH_BADGE, 'opacity', '1');
       } else if (badgeEl) {
+        badgeEl.textContent = `${latestW}px`;
         badgeEl.classList.add('visible');
       }
     };
@@ -198,8 +199,8 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
         hasScrubber,
       });
       if (nextW === null) return;
-      enterDrag();
       latestW = nextW;
+      enterDrag();
       if (!rafId) rafId = requestAnimationFrame(flushFrame);
     };
 

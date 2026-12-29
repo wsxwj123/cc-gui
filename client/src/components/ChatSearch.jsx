@@ -21,12 +21,26 @@ export default function ChatSearch({ containerRef, onClose, scope = null }) {
   const activeRef = useRef(0);              // 与 active 同步,供 go() 计算下一项(不在 setState updater 里做副作用)
   const inputRef = useRef(null);
   const rangesRef = useRef([]);
+  const settleRafRef = useRef(0);
+  const expandRafRef = useRef(0);
+
+  const cancelScrollRafs = useCallback(() => {
+    if (settleRafRef.current) {
+      cancelAnimationFrame(settleRafRef.current);
+      settleRafRef.current = 0;
+    }
+    if (expandRafRef.current) {
+      cancelAnimationFrame(expandRafRef.current);
+      expandRafRef.current = 0;
+    }
+  }, []);
 
   const clearHighlights = useCallback(() => {
+    cancelScrollRafs();
     if (!supportsHighlight) return;
     CSS.highlights.delete(HL);
     CSS.highlights.delete(HL_ACTIVE);
-  }, []);
+  }, [cancelScrollRafs]);
 
   // 收集匹配 Range
   const buildRanges = useCallback((q) => {
@@ -68,25 +82,57 @@ export default function ChatSearch({ containerRef, onClose, scope = null }) {
   //   ② 回落到"哪一轮"(`[data-turn-uuid]` 祖先)的矩形 —— 跳到那一轮,而不是跳一个幻影偏移;
   //   ③ 输入触发时目标只要与可视带相交就一个像素都不动(每敲字符视图就跳的根治)。
   const scrollRangeIntoView = useCallback((range, { center = false } = {}) => {
+    cancelScrollRafs();
     const el = containerRef.current;
-    if (!el) return;
-    try {
-      const cr = el.getBoundingClientRect();
-      let rect = range.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) {
-        const row = range.startContainer?.parentElement?.closest?.('[data-turn-uuid]');
-        if (!row) return;                       // ② 连轮都找不到 → 不动,绝不跳到幻影位置
-        rect = row.getBoundingClientRect();
-        if (rect.width === 0 && rect.height === 0) return;
+    if (!el || !el.isConnected) return;
+    const applyOnce = (scroller) => {
+      try {
+        const cr = scroller.getBoundingClientRect();
+        let rect = range.getBoundingClientRect();
+        let usedFallback = false;
+        if (rect.width === 0 && rect.height === 0) {
+          const row = range.startContainer?.parentElement?.closest?.('[data-turn-uuid]');
+          if (!row) return { moved: false, usedFallback: false }; // ② 连轮都找不到 → 不动,绝不跳到幻影位置
+          rect = row.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) return { moved: false, usedFallback: false };
+          usedFallback = true;
+        }
+        // 口径:`cr`/`rect` 是 zoom 之后的**视觉 px**,scrollTop 是**布局 px** —— 把 UI 缩放
+        // (字号「大/超大」)喂给决策函数折算一次,否则位移按 zoom 倍过冲(实测 1.45 时冲过头)。
+        // 与 App.jsx 挂载锚点补偿改取 offsetTop 是同一条判据;读法与仓内其它几处一致。
+        const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom')) || 1;
+        const d = searchScrollDelta(rect, cr, { center, zoom: z });
+        if (d != null) {
+          scroller.scrollTop += d;
+          return { moved: true, usedFallback };
+        }
+        return { moved: false, usedFallback };
+      } catch {
+        /* 量不到就不动 */
+        return { moved: false, usedFallback: false };
       }
-      // 口径:`cr`/`rect` 是 zoom 之后的**视觉 px**,scrollTop 是**布局 px** —— 把 UI 缩放
-      // (字号「大/超大」)喂给决策函数折算一次,否则位移按 zoom 倍过冲(实测 1.45 时冲过头)。
-      // 与 App.jsx 挂载锚点补偿改取 offsetTop 是同一条判据;读法与仓内其它几处一致。
-      const z = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom')) || 1;
-      const d = searchScrollDelta(rect, cr, { center, zoom: z });
-      if (d != null) el.scrollTop += d;
-    } catch { /* 量不到就不动 */ }
-  }, [containerRef]);
+    };
+
+    const first = applyOnce(el);
+    // r340: 历史消息块启用 content-visibility: auto 时，被跳过的块（range 为 0×0 回退到 row）
+    // 滚入视口解除 skipped 后会恢复真实布局高度；安排最多 2 帧 rAF 重测真实 range 矩形二次收敛对齐。
+    if (first.moved || first.usedFallback) {
+      let framesLeft = 2;
+      const settle = () => {
+        settleRafRef.current = 0;
+        const scroller = containerRef.current;
+        if (!scroller || !scroller.isConnected) return;
+        const sc = range.startContainer;
+        if (!sc || !sc.isConnected) return;
+        const res = applyOnce(scroller);
+        framesLeft -= 1;
+        if (framesLeft > 0 && (res.moved || res.usedFallback)) {
+          settleRafRef.current = requestAnimationFrame(settle);
+        }
+      };
+      settleRafRef.current = requestAnimationFrame(settle);
+    }
+  }, [containerRef, cancelScrollRafs]);
 
   // 高亮当前激活项 + 滚动到视图。center=true 只由用户导航(go)传 —— 输入触发走默认的
   // "不盲跳",用户按了上一条/下一条才恢复既有的居中归位。
@@ -104,13 +150,17 @@ export default function ChatSearch({ containerRef, onClose, scope = null }) {
     if (allowExpand) {
       const folded = a.startContainer?.parentElement?.closest?.('[data-strip-item][hidden]');
       if (folded) {
+        cancelScrollRafs();
         folded.closest('[data-strip-root]')?.querySelector('[data-strip="head"]')?.click();
-        requestAnimationFrame(() => paintActiveRef.current?.(ranges, activeIdx, { allowExpand: false, center }));
+        expandRafRef.current = requestAnimationFrame(() => {
+          expandRafRef.current = 0;
+          paintActiveRef.current?.(ranges, activeIdx, { allowExpand: false, center });
+        });
         return;
       }
     }
     scrollRangeIntoView(a, { center });
-  }, [scrollRangeIntoView]);
+  }, [scrollRangeIntoView, cancelScrollRafs]);
   paintActiveRef.current = paintActive;
 
   // 重算命中。keepActive=true 用于「补加载更早消息后」:尽量留在原来的第 N 条命中,
@@ -175,16 +225,21 @@ export default function ChatSearch({ containerRef, onClose, scope = null }) {
   // R1:原来挂 document 冒泡,晚于右侧面板监听的 document 捕获 → 面板开着时这一击先关面板、
   // 检索框留着(层级颠倒)。改与灯箱/预览等浮层同款的 window 捕获,stopPropagation 一样
   // 挡得住后面所有相位(含会话级停止监听)。
+  const handleClose = useCallback(() => {
+    cancelScrollRafs();
+    onClose();
+  }, [cancelScrollRafs, onClose]);
+
   useEffect(() => {
     const onKey = (e) => {
       if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       e.stopPropagation();
-      onClose();
+      handleClose();
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose]);
+  }, [handleClose]);
 
   const onKeyDown = (e) => {
     if (e.key === 'Enter' && !isImeReactKeydown(e)) { e.preventDefault(); go(e.shiftKey ? -1 : 1); }
@@ -210,7 +265,7 @@ export default function ChatSearch({ containerRef, onClose, scope = null }) {
         </span>
         <button onClick={() => go(-1)} disabled={!count} className="p-1 rounded hover:bg-canvas-deep/50 disabled:opacity-30 text-ink-soft" title="上一个 (Shift+Enter)"><ChevronUp size={15} /></button>
         <button onClick={() => go(1)} disabled={!count} className="p-1 rounded hover:bg-canvas-deep/50 disabled:opacity-30 text-ink-soft" title="下一个 (Enter)"><ChevronDown size={15} /></button>
-        <button onClick={onClose} className="p-1 rounded hover:bg-canvas-deep/50 text-ink-soft" title="关闭 (Esc)"><X size={15} /></button>
+        <button onClick={handleClose} className="p-1 rounded hover:bg-canvas-deep/50 text-ink-soft" title="关闭 (Esc)"><X size={15} /></button>
         {!supportsHighlight && <span className="text-[0.75rem] text-warning ml-1" title="当前 webview 不支持高亮,仅滚动定位">⚠</span>}
       </div>
       {/* r151l 判官修正:检索只覆盖已加载的 DOM;范围与补加载入口必须可见,

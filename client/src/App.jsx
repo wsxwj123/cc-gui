@@ -12675,6 +12675,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   useEffect(() => {
     let waitVisibleRaf = 0;
     let waitMountRaf = 0;
+    let settleScrollRaf = 0;
     let highlightTimer = 0;
     let highlightCleanup = null;
 
@@ -12692,6 +12693,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     const cancelPending = () => {
       if (waitVisibleRaf) { cancelAnimationFrame(waitVisibleRaf); waitVisibleRaf = 0; }
       if (waitMountRaf) { cancelAnimationFrame(waitMountRaf); waitMountRaf = 0; }
+      if (settleScrollRaf) { cancelAnimationFrame(settleScrollRaf); settleScrollRaf = 0; }
     };
 
     const applyHighlight = (node) => {
@@ -12817,6 +12819,24 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             const top = Math.max(0, relativeOffsetTop(node, scrollEl) - 16);
             scrollEl.scrollTop = top;
             applyHighlight(node);
+            // r340: 历史消息块启用 content-visibility: auto 时，滚入视口解除 skipped 后高度可能修正，
+            // 补 2 帧 rAF 复核真实偏移（偏差 >= 2px 时校正），并纳入 cancelPending 防止重入/卸载残留。
+            let settleFramesLeft = 2;
+            const settleScroll = () => {
+              settleScrollRaf = 0;
+              const curCtx = jumpTurnCtxRef.current;
+              if (!curCtx || curCtx.sessionId !== expectedSid) return;
+              if (!node.isConnected || !scrollEl.isConnected) return;
+              const settledTop = Math.max(0, relativeOffsetTop(node, scrollEl) - 16);
+              if (Math.abs(scrollEl.scrollTop - settledTop) >= 2) {
+                scrollEl.scrollTop = settledTop;
+              }
+              settleFramesLeft -= 1;
+              if (settleFramesLeft > 0) {
+                settleScrollRaf = requestAnimationFrame(settleScroll);
+              }
+            };
+            settleScrollRaf = requestAnimationFrame(settleScroll);
             return;
           }
           if (mountTries < 12) {

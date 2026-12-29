@@ -165,7 +165,8 @@ export async function mountScene(container: HTMLElement, scene: GenuiScene3D): P
   let lastWidth = width
   const syncSize = () => {
     if (typeof document !== 'undefined' && document.documentElement?.hasAttribute('data-cgui-resizing')) return
-    const w = container.clientWidth || 420
+    const w = container.clientWidth
+    if (w <= 0 || container.clientHeight <= 0) return
     if (w === lastWidth) return
     lastWidth = w
     renderer.setSize(w, height)
