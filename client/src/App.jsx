@@ -343,6 +343,12 @@ import { ProviderThinkingEditor } from './components/ProviderThinkingEditor.jsx'
 import { UnifiedSidebar } from './components/UnifiedSidebar.jsx';
 import WorktreeSessionPopover from './components/WorktreeSessionPopover.jsx';
 import { WORKTREE_PATH_RE } from './utils/projectPanel.js';
+import {
+  WT_PREFS_EVENT,
+  getWorktreeDefaultMode,
+  getWorktreeNamePrefix,
+  buildAutoWorktreeName,
+} from './utils/worktreePrefs.js';
 import { escRoute, idleEscAction, escYieldCardId, isEditableTarget } from './utils/escAction.js';
 import { isImeKeydown, isImeReactKeydown } from './utils/imeGuard.js';
 import { waitingSessionKeys, countAttention, applyAttentionBadge } from './utils/attention.js';
@@ -3679,10 +3685,8 @@ function HomeState({ tabIndex = 0 }) {
   // r349 M7: 全场景 Δy===0.0px 零位移锚定 ref 与方案 A 透明底垫状态
   const homeShellRef = useRef(null);
   const homeStageRef = useRef(null);
-  const wtRowWrapRef = useRef(null);
   const attachWrapRef = useRef(null);
   const usageDrawerRef = useRef(null);
-  const wtDeltaHRef = useRef(0);
   const [lockedTopPad, setLockedTopPad] = useState(48);
   const [floorSpacerPx, setFloorSpacerPx] = useState(0);
   const floorSpacerRef = useRef(0);
@@ -3772,14 +3776,37 @@ function HomeState({ tabIndex = 0 }) {
   }, []);
   const [attachmentError, setAttachmentError] = useState('');
   const [restoredOrphan, setRestoredOrphan] = useState(null);
-  // r333: 新建会话首页一键隔离 Git Worktree 状态（对已是 Worktree 的项目自动禁用防套娃）
-  const [isolateWorktree, setIsolateWorktree] = useState(false);
+  // r352 M10: 新建会话首页紧凑运行模式轻选单（零高度跳动 + 默认模式竞态兜底）
+  const remoteAccessProfile = useStore((s) => s.remoteAccessProfile);
+  const isHomeRestricted = window.__cguiRemoteAuth?.isLocal === false
+    && (window.__cguiRemoteAuth?.viaTunnel === true || (remoteAccessProfile && remoteAccessProfile !== 'lan-parity'));
+  const [isolateWorktree, setIsolateWorktree] = useState(() => !isHomeRestricted && getWorktreeDefaultMode() === 'worktree');
+  const [wtMenuOpen, setWtMenuOpen] = useState(false);
+  const [wtCustomOpen, setWtCustomOpen] = useState(false);
   const [wtCustomName, setWtCustomName] = useState('');
+  const [wtCustomBase, setWtCustomBase] = useState('');
   const [wtCreating, setWtCreating] = useState(false);
   const [wtError, setWtError] = useState('');
   const [wtNotice, setWtNotice] = useState('');
+  const [homeGitSummary, setHomeGitSummary] = useState(null);
+  const [homeGitProbing, setHomeGitProbing] = useState(false);
+  const wtMenuBtnRef = useRef(null);
+  const cwdEpochRef = useRef(0);
+  const homeGitProbePromiseRef = useRef(null);
+  const homeSendingRef = useRef(false);
   const homeFileInputRef = useRef(null);
   const homeInputRef = useRef(null);
+  useEffect(() => {
+    const syncPrefs = () => {
+      if (isHomeRestricted) {
+        setIsolateWorktree(false);
+        return;
+      }
+      setIsolateWorktree(getWorktreeDefaultMode() === 'worktree');
+    };
+    window.addEventListener(WT_PREFS_EVENT, syncPrefs);
+    return () => window.removeEventListener(WT_PREFS_EVENT, syncPrefs);
+  }, [isHomeRestricted]);
   useEffect(() => {
     try {
       if (text) localStorage.setItem(HOME_DRAFT_STORAGE_KEY, text);
@@ -3888,12 +3915,52 @@ function HomeState({ tabIndex = 0 }) {
     [projects, hiddenHashes, focusedProjectHash]);
   // selectedProject 仍按原样传:用户显式打开的隐藏项目(侧栏窗格豁免同理)不该被踢掉。
   const project = pickHomeProject({ chosenHash, focusedProjectHash, projects: visibleProjects, selectedProject });
-  const isCurrentWorktree = Boolean(project?.isWorktree || WORKTREE_PATH_RE.test(project?.path || ''));
+  const isCurrentWorktree = Boolean(
+    project?.isWorktree
+    || WORKTREE_PATH_RE.test(project?.path || '')
+    || homeGitSummary?.isWorktree,
+  );
   useEffect(() => {
-    if (isCurrentWorktree && isolateWorktree) setIsolateWorktree(false);
+    const epoch = ++cwdEpochRef.current;
+    setWtMenuOpen(false);
     setWtError('');
     setWtNotice('');
-  }, [isCurrentWorktree, project?.hash]);
+    if (!project?.path) {
+      setHomeGitSummary(null);
+      setHomeGitProbing(false);
+      homeGitProbePromiseRef.current = null;
+      return undefined;
+    }
+    const ac = new AbortController();
+    setHomeGitSummary(null);
+    setHomeGitProbing(true);
+    const probePromise = fetch(`/api/worktree/session-summary?cwd=${encodeURIComponent(project.path)}`, {
+      cache: 'no-store',
+      signal: ac.signal,
+    })
+      .then((r) => (r.ok ? r.json().catch(() => null) : null))
+      .then((d) => {
+        if (cwdEpochRef.current !== epoch || ac.signal.aborted) return null;
+        const normalized = d && typeof d === 'object' ? d : { isGitRepo: false, isWorktree: false };
+        setHomeGitSummary(normalized);
+        setHomeGitProbing(false);
+        return normalized;
+      })
+      .catch(() => {
+        if (cwdEpochRef.current !== epoch || ac.signal.aborted) return null;
+        const fallback = { isGitRepo: false, isWorktree: false };
+        setHomeGitSummary(fallback);
+        setHomeGitProbing(false);
+        return fallback;
+      });
+    homeGitProbePromiseRef.current = { epoch, promise: probePromise };
+    return () => {
+      ac.abort();
+    };
+  }, [project?.hash, project?.path]);
+  useEffect(() => {
+    if ((isCurrentWorktree || isHomeRestricted) && isolateWorktree) setIsolateWorktree(false);
+  }, [isCurrentWorktree, isHomeRestricted, isolateWorktree]);
   // ── 斜杠命令(与会话内同一套) ──────────────────────────────
   // cwd = 所选项目路径(它就是新会话的 cwd),项目级命令随项目切换重取;
   // focus 重取:切走再切回 / 终端 cc switch 换了 provider 后,列表与置灰状态跟着变。
@@ -4061,142 +4128,171 @@ function HomeState({ tabIndex = 0 }) {
     || (homeChips.length > 0 && canSendAnnotatedMessage({ text, chips: homeChips })),
   );
   const submit = async () => {
-    if (wtCreating || homeSendingCtxRef.current) return;
+    if (homeSendingRef.current || wtCreating || homeSendingCtxRef.current) return;
     if (!project || attachmentBlockReason(attachments)) return;
-    const currentHomeChips = useStore.getState().draftContextChips?.[HOME_DRAFT_KEY] || EMPTY_CONTEXT_CHIPS;
-    if (currentHomeChips.length > 0 && useStore.getState().remoteAccessProfile === 'readonly-approve') {
-      const msg = '当前为公网只读模式（readonly-approve），禁止标注上传与发送';
-      setAttachmentError(msg);
-      useStore.getState().setContextChipNotice({ level: 'warning', text: msg });
-      return;
-    }
-    if (currentHomeChips.length > 0 && !text.trim() && attachments.length === 0 && !canSendAnnotatedMessage({ text, chips: currentHomeChips })) {
-      useStore.getState().setContextChipNotice({
-        level: 'info',
-        text: '请先补充批注、画布文字或左侧修改指令后再发送',
-      });
-      homeInputRef.current?.focus();
-      return;
-    }
-
-    let built = null;
-    if (currentHomeChips.length > 0) {
-      homeSendingCtxRef.current = true;
-      setHomeSendingCtx(true);
-      try {
-        await waitForPendingCanvasRecompose(HOME_DRAFT_KEY);
-        const stNow = useStore.getState();
-        const latestChips = stNow.draftContextChips?.[HOME_DRAFT_KEY] || EMPTY_CONTEXT_CHIPS;
-        const canvasSnapshots = stNow.draftCanvasSnapshots?.[HOME_DRAFT_KEY] || {};
-        const packed = await buildContextAwareMessage({
-          text,
-          chips: latestChips,
-          normalAttachments: attachments,
-          canvasSnapshots,
-          uploadBlobFn: uploadAnnotatedBlob,
-        });
-        built = buildAttachmentMessage(packed.text, packed.attachments);
-      } catch (err) {
-        setAttachmentError(`上下文打包失败：${err?.message || '未知错误'}`);
+    const capturedCwdEpoch = cwdEpochRef.current;
+    homeSendingRef.current = true;
+    try {
+      const currentHomeChips = useStore.getState().draftContextChips?.[HOME_DRAFT_KEY] || EMPTY_CONTEXT_CHIPS;
+      if (currentHomeChips.length > 0 && useStore.getState().remoteAccessProfile === 'readonly-approve') {
+        const msg = '当前为公网只读模式（readonly-approve），禁止标注上传与发送';
+        setAttachmentError(msg);
+        useStore.getState().setContextChipNotice({ level: 'warning', text: msg });
         return;
-      } finally {
-        homeSendingCtxRef.current = false;
-        setHomeSendingCtx(false);
       }
-    } else {
-      built = buildAttachmentMessage(guardPlainTextAgainstEnvelope(text), attachments);
-    }
-    if (!built) return;
-    setWtError('');
-    setWtNotice('');
-
-    let targetProject = project;
-    let createdWorktreeMeta = null;
-    if (isolateWorktree && !isCurrentWorktree) {
-      if (!(await ensureWorkspaceTrusted(project.path))) return;
-      setWtCreating(true);
-      try {
-        const payload = { cwd: project.path };
-        if (wtCustomName !== '') payload.name = wtCustomName;
-        const r = await fetch('/api/worktree', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
+      if (currentHomeChips.length > 0 && !text.trim() && attachments.length === 0 && !canSendAnnotatedMessage({ text, chips: currentHomeChips })) {
+        useStore.getState().setContextChipNotice({
+          level: 'info',
+          text: '请先补充批注、画布文字或左侧修改指令后再发送',
         });
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok) {
-          setWtError(d.error || `创建隔离 Worktree 失败 (HTTP ${r.status})`);
+        homeInputRef.current?.focus();
+        return;
+      }
+
+      let built = null;
+      if (currentHomeChips.length > 0) {
+        homeSendingCtxRef.current = true;
+        setHomeSendingCtx(true);
+        try {
+          await waitForPendingCanvasRecompose(HOME_DRAFT_KEY);
+          const stNow = useStore.getState();
+          const latestChips = stNow.draftContextChips?.[HOME_DRAFT_KEY] || EMPTY_CONTEXT_CHIPS;
+          const canvasSnapshots = stNow.draftCanvasSnapshots?.[HOME_DRAFT_KEY] || {};
+          const packed = await buildContextAwareMessage({
+            text,
+            chips: latestChips,
+            normalAttachments: attachments,
+            canvasSnapshots,
+            uploadBlobFn: uploadAnnotatedBlob,
+          });
+          built = buildAttachmentMessage(packed.text, packed.attachments);
+        } catch (err) {
+          setAttachmentError(`上下文打包失败：${err?.message || '未知错误'}`);
           return;
+        } finally {
+          homeSendingCtxRef.current = false;
+          setHomeSendingCtx(false);
         }
-        if (d.reusedBranch) {
-          const msg = `已复用已有本地分支 ${d.branch}（保留其既有提交历史）。`;
-          setWtNotice(msg);
-          useStore.getState().showWorktreeNotice(msg);
-        }
-        targetProject = {
-          hash: d.projectHash,
-          path: d.path,
-          isWorktree: true,
-          sessionCount: 0,
-          lastActivity: new Date().toISOString(),
-        };
-        createdWorktreeMeta = { isWorktree: true, worktreeBranch: d.branch || null };
-      } catch (err) {
-        setWtError(`创建隔离 Worktree 失败：${err?.message || '网络异常'}`);
-        return;
-      } finally {
-        setWtCreating(false);
+      } else {
+        built = buildAttachmentMessage(guardPlainTextAgainstEnvelope(text), attachments);
       }
-    }
+      if (!built) return;
+      if (cwdEpochRef.current !== capturedCwdEpoch) return;
+      setWtError('');
+      setWtNotice('');
 
-    const st = useStore.getState();
-    if (createdWorktreeMeta) {
-      st.setSelectedProject(targetProject);
-      st.ensureProjectExpanded(targetProject.hash);
-      st.fetchProjects();
+      // r352 M10: 默认 worktree 模式竞态兜底（最多等 2000ms 让当前目录 Git 探测落定；切目录立即取消；非 Git/超时安全回落本地直改）
+      let resolvedGit = homeGitSummary;
+      if (isolateWorktree && !isHomeRestricted && !isCurrentWorktree && !resolvedGit) {
+        const activeProbe = homeGitProbePromiseRef.current;
+        if (activeProbe && activeProbe.epoch === capturedCwdEpoch && activeProbe.promise) {
+          resolvedGit = await Promise.race([
+            activeProbe.promise,
+            new Promise((resolve) => setTimeout(() => resolve(null), 2000)),
+          ]);
+        }
+        if (cwdEpochRef.current !== capturedCwdEpoch) return;
+      }
+
+      const canCreateWorktree = Boolean(
+        isolateWorktree
+        && !isHomeRestricted
+        && !isCurrentWorktree
+        && resolvedGit?.isGitRepo === true
+        && !resolvedGit?.isWorktree,
+      );
+
+      let targetProject = project;
+      let createdWorktreeMeta = null;
+      if (canCreateWorktree) {
+        if (!(await ensureWorkspaceTrusted(project.path))) return;
+        if (cwdEpochRef.current !== capturedCwdEpoch) return;
+        setWtCreating(true);
+        try {
+          const payload = { cwd: project.path };
+          const trimmedName = wtCustomName.trim();
+          const trimmedBase = wtCustomBase.trim();
+          if (trimmedName) {
+            payload.name = trimmedName;
+          } else {
+            const autoName = buildAutoWorktreeName(getWorktreeNamePrefix());
+            if (autoName) payload.name = autoName;
+          }
+          if (trimmedBase) payload.base = trimmedBase;
+          const r = await fetch('/api/worktree', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const d = await r.json().catch(() => ({}));
+          if (cwdEpochRef.current !== capturedCwdEpoch) return;
+          if (!r.ok) {
+            setWtError(d.error || `创建独立分支工作树失败 (HTTP ${r.status})`);
+            return;
+          }
+          if (d.reusedBranch) {
+            const msg = `已复用已有本地分支 ${d.branch}（保留其既有提交历史）。`;
+            setWtNotice(msg);
+            useStore.getState().showWorktreeNotice(msg);
+          }
+          targetProject = {
+            hash: d.projectHash,
+            path: d.path,
+            isWorktree: true,
+            sessionCount: 0,
+            lastActivity: new Date().toISOString(),
+          };
+          createdWorktreeMeta = { isWorktree: true, worktreeBranch: d.branch || null };
+        } catch (err) {
+          setWtError(`创建独立分支工作树失败：${err?.message || '网络异常'}`);
+          return;
+        } finally {
+          setWtCreating(false);
+        }
+      }
+
+      const st = useStore.getState();
+      if (createdWorktreeMeta) {
+        st.setSelectedProject(targetProject);
+        st.ensureProjectExpanded(targetProject.hash);
+        st.fetchProjects();
+      }
+      const _did = newDraftId();
+      seedNewSessionDefaults(targetProject.hash, _did);
+      const _rawDraft = buildHomeDraft(targetProject, _did);
+      if (!_rawDraft) return;
+      const _homeDraft = createdWorktreeMeta ? { ..._rawDraft, ...createdWorktreeMeta } : _rawDraft;
+      st.migrateSessionKey(HOME_DRAFT_KEY, queueKeyFor(_homeDraft), true);
+      const homeDraftArgs = {
+        store: st,
+        sessionKey: queueKeyFor(_homeDraft),
+        envelope: {
+          text: built.prompt,
+          queuedAt: Date.now(),
+          opts: { meta: attachmentMetaForPersistence(built.meta) },
+        },
+        tabIndex,
+        draft: _homeDraft,
+      };
+      const queued = restoredOrphan
+        ? enqueueRestoredHomeDraft({
+          ...homeDraftArgs,
+          orphanQueueKey: restoredOrphan.queueKey,
+          orphanQueueId: restoredOrphan.queueId,
+        })
+        : enqueueHomeDraft(homeDraftArgs);
+      if (!queued) {
+        setAttachmentError(queueSaveFailedNotice({ hasAttachments: attachments.length > 0, fromComposer: true }));
+        return;
+      }
+      try { localStorage.removeItem(HOME_DRAFT_STORAGE_KEY); } catch {}
+      setText(() => '');
+      useStore.getState().setDraftAttachments(HOME_DRAFT_KEY, []);
+      useStore.getState().clearDraftContextChips(HOME_DRAFT_KEY);
+      setRestoredOrphan(null);
+    } finally {
+      homeSendingRef.current = false;
     }
-    // r31:先领 draftId 再 seed —— seed 要写到 `draft-<hash>-<draftId>`(窗格 permKey)才被
-    // 读到,否则落到旧形态 `draft-<hash>` 孤儿键,新建会话不继承思考强度。
-    const _did = newDraftId();
-    seedNewSessionDefaults(targetProject.hash, _did); // 与侧栏新建同一 seed(力度继承/权限 default)
-    // r26-B5:先造 draft 再入队 —— 队列键带 draftId,与同项目其他 draft 窗格隔离。
-    const _rawDraft = buildHomeDraft(targetProject, _did);
-    if (!_rawDraft) return; // 项目缺 path 造不出 draft(旧代码会入队后清空窗格,键还匹配不上)
-    const _homeDraft = createdWorktreeMeta ? { ..._rawDraft, ...createdWorktreeMeta } : _rawDraft;
-    // r80(A1) / r346:把首页在 HOME_DRAFT_KEY 选的模型与单次权限覆写交接到这条真 draft 键上,
-    // 后续由既有 init 迁移落到真 sessionId。migrateSessionKey 搬完即删源键,下一次回到 Home
-    // 是干净的新建默认;若首页未单次切过权限,则保留 seedNewSessionDefaults 写入的 defaultPermissionMode。
-    st.migrateSessionKey(HOME_DRAFT_KEY, queueKeyFor(_homeDraft), true);
-    // 队列信封是首页与正常输入框共用的公开形态；先持久化成功，才能切换 pane。
-    const homeDraftArgs = {
-      store: st,
-      sessionKey: queueKeyFor(_homeDraft),
-      envelope: {
-        text: built.prompt,
-        queuedAt: Date.now(),
-        opts: { meta: attachmentMetaForPersistence(built.meta) },
-      },
-      tabIndex,
-      draft: _homeDraft,
-    };
-    const queued = restoredOrphan
-      ? enqueueRestoredHomeDraft({
-        ...homeDraftArgs,
-        orphanQueueKey: restoredOrphan.queueKey,
-        orphanQueueId: restoredOrphan.queueId,
-      })
-      : enqueueHomeDraft(homeDraftArgs);
-    if (!queued) {
-      // r149 S6:走到这里 = 落盘失败且自动腾空间重试后仍失败(见 persistQueueSnapshot)。没带附件时不提附件。
-      setAttachmentError(queueSaveFailedNotice({ hasAttachments: attachments.length > 0, fromComposer: true }));
-      return;
-    }
-    // r265(R247-2):提交成功后同步清空首页文字草稿与持久化附件(窗格随即切至新草稿卸载 HomeState),防止下次回到首页残留已发内容。
-    try { localStorage.removeItem(HOME_DRAFT_STORAGE_KEY); } catch {}
-    setText(() => '');
-    useStore.getState().setDraftAttachments(HOME_DRAFT_KEY, []);
-    useStore.getState().clearDraftContextChips(HOME_DRAFT_KEY);
-    setRestoredOrphan(null);
   };
   const submitRef = useRef(submit);
   submitRef.current = submit;
@@ -4240,10 +4336,9 @@ function HomeState({ tabIndex = 0 }) {
       if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       const shellH = shell.clientHeight || 0;
       if (shellH <= 0) return;
-      const wtH = wtRowWrapRef.current?.offsetHeight || 0;
       const attachH = attachWrapRef.current?.offsetHeight || 0;
       const drawerH = usageDrawerRef.current?.offsetHeight || 0;
-      const baseH = Math.max(120, stage.offsetHeight - wtH - attachH - drawerH);
+      const baseH = Math.max(120, stage.offsetHeight - attachH - drawerH);
       const free = Math.max(0, shellH - baseH - 16);
       const nextPad = Math.max(18, Math.min(Math.round(free * 0.42), Math.max(18, shellH - baseH - 20)));
       setLockedTopPad((prev) => (Math.abs(prev - nextPad) <= 1 ? prev : nextPad));
@@ -4271,15 +4366,7 @@ function HomeState({ tabIndex = 0 }) {
     };
   }, [hideHomeUsage, uiDensity, paneCount]);
 
-  // 缓存首次展开 Worktree 输入行的增量高度
-  useLayoutEffect(() => {
-    if (isolateWorktree && !isCurrentWorktree) {
-      const h = wtRowWrapRef.current?.offsetHeight || 0;
-      if (h > 0) wtDeltaHRef.current = h;
-    }
-  }, [isolateWorktree, isCurrentWorktree]);
-
-  // 方案 A 透明底垫：收起热力图或关闭 Worktree 且处于已滚动态时，瞬间托住 scrollHeight >= scrollTop + clientHeight 防弹回
+  // 方案 A 透明底垫：收起热力图且处于已滚动态时，瞬间托住 scrollHeight >= scrollTop + clientHeight 防弹回
   const stabilizeBeforeCollapse = useCallback((collapsingHeight) => {
     const shell = homeShellRef.current;
     const stage = homeStageRef.current;
@@ -4300,14 +4387,8 @@ function HomeState({ tabIndex = 0 }) {
     setUsageOpen(Boolean(nextOpen));
   }, [usageOpen, stabilizeBeforeCollapse]);
 
-  const handleToggleWorktree = useCallback(() => {
-    setWtError('');
-    if (isolateWorktree && !isCurrentWorktree) {
-      const wh = wtRowWrapRef.current?.offsetHeight || wtDeltaHRef.current || 0;
-      stabilizeBeforeCollapse(wh);
-    }
-    setIsolateWorktree((v) => !v);
-  }, [isolateWorktree, isCurrentWorktree, stabilizeBeforeCollapse]);
+  const isHomeNotGit = Boolean(homeGitSummary && homeGitSummary.isGitRepo === false && !isCurrentWorktree);
+  const effectiveIsolate = Boolean(isolateWorktree && !isCurrentWorktree && !isHomeRestricted && !isHomeNotGit);
 
   const handleHomeShellScroll = useCallback(() => {
     if (floorSpacerRef.current <= 0) return;
@@ -4554,22 +4635,132 @@ function HomeState({ tabIndex = 0 }) {
                 </button>
               </AnchoredPopover>
             </div>
-            <button
-              type="button"
-              data-testid="home-worktree-toggle"
-              aria-pressed={isolateWorktree && !isCurrentWorktree}
-              disabled={isCurrentWorktree || !project || wtCreating}
-              onClick={handleToggleWorktree}
-              title={isCurrentWorktree ? '当前工作区已是独立 Worktree，无需重复隔离' : '发送首条消息时在独立 Git Worktree 中隔离启动会话'}
-              className={`shrink-0 h-7 px-2 rounded-md border text-[0.75rem] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-                isolateWorktree && !isCurrentWorktree
-                  ? 'border-accent bg-accent/12 text-accent'
-                  : 'border-canvas-deep/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
-              }`}
-            >
-              <GitBranch size={12} className="shrink-0" />
-              <span className="whitespace-nowrap">隔离 Worktree</span>
-            </button>
+            {project && !isHomeNotGit && (
+              <div ref={wtMenuBtnRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  data-testid="home-worktree-toggle"
+                  aria-haspopup="dialog"
+                  aria-expanded={wtMenuOpen}
+                  aria-pressed={effectiveIsolate}
+                  disabled={isCurrentWorktree || isHomeRestricted || wtCreating}
+                  onClick={() => { setWtError(''); setWtMenuOpen((v) => !v); }}
+                  title={
+                    isCurrentWorktree
+                      ? '当前目录已在独立分支工作树中，无需重复隔离'
+                      : isHomeRestricted
+                        ? '公网受限模式仅允许本地直改'
+                        : (effectiveIsolate ? '在独立分支工作树中隔离运行' : '在当前目录直接修改')
+                  }
+                  className={`shrink-0 h-7 px-2 rounded-md border text-[var(--fs-meta)] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                    effectiveIsolate
+                      ? 'border-accent bg-accent/12 text-accent'
+                      : 'border-canvas-deep/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
+                  }`}
+                >
+                  <GitBranch size={14} className="shrink-0" />
+                  <span className="whitespace-nowrap">
+                    {isCurrentWorktree ? '已在独立分支' : (effectiveIsolate ? '独立分支' : '本地直改')}
+                  </span>
+                  {!isCurrentWorktree && <ChevronDown size={11} className="ctrl-caret opacity-70 shrink-0" />}
+                </button>
+                <AnchoredPopover
+                  anchorRef={wtMenuBtnRef}
+                  open={wtMenuOpen && !isCurrentWorktree && !isHomeRestricted}
+                  onRequestClose={() => setWtMenuOpen(false)}
+                  drop="up"
+                  align="left"
+                  gap={6}
+                  className="w-72 max-w-[calc(var(--app-w,100%)-1.5rem)] p-2 space-y-1.5"
+                >
+                  <div className="px-1.5 py-0.5 text-[var(--fs-meta)] font-body text-ink-faint">运行模式</div>
+                  <button
+                    type="button"
+                    data-testid="home-wt-mode-local"
+                    onClick={() => { setIsolateWorktree(false); setWtMenuOpen(false); }}
+                    className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors ${
+                      !effectiveIsolate
+                        ? 'border-accent bg-accent/10 text-ink'
+                        : 'border-transparent hover:bg-canvas-warm text-ink-soft'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[var(--fs-ui)] font-medium font-body">
+                      <span>本地直改</span>
+                      {!effectiveIsolate && <Check size={14} className="text-accent shrink-0" />}
+                    </div>
+                    <div className="text-[var(--fs-meta)] text-ink-faint font-body mt-0.5 truncate">
+                      当前目录直接修改{homeGitSummary?.branch ? `（${homeGitSummary.branch}）` : (homeGitProbing ? '（探测分支中…）' : '')}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="home-wt-mode-worktree"
+                    onClick={() => { setIsolateWorktree(true); }}
+                    className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors ${
+                      effectiveIsolate
+                        ? 'border-accent bg-accent/10 text-ink'
+                        : 'border-transparent hover:bg-canvas-warm text-ink-soft'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[var(--fs-ui)] font-medium font-body">
+                      <span className="inline-flex items-center gap-1.5">
+                        <GitBranch size={14} className="text-accent shrink-0" />
+                        <span>独立分支隔离运行</span>
+                      </span>
+                      {effectiveIsolate && <Check size={14} className="text-accent shrink-0" />}
+                    </div>
+                    <div className="text-[var(--fs-meta)] text-ink-faint font-body mt-0.5">
+                      自动命名，不改主目录
+                    </div>
+                  </button>
+                  <div className="border-t border-canvas-deep/50 pt-1.5">
+                    <button
+                      type="button"
+                      data-testid="home-wt-custom-toggle"
+                      aria-expanded={wtCustomOpen}
+                      onClick={() => {
+                        setIsolateWorktree(true);
+                        setWtCustomOpen((v) => !v);
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-1.5 py-1 text-[var(--fs-meta)] text-ink-muted hover:text-ink font-body rounded hover:bg-canvas-warm transition-colors"
+                    >
+                      <span>自定义分支名 / 起点分支</span>
+                      <ChevronDown size={14} className={`shrink-0 transition-transform ${wtCustomOpen ? 'rotate-180' : ''}`} />
+                    </button>
+                    {wtCustomOpen && (
+                      <div className="mt-1.5 px-1 space-y-1.5">
+                        <input
+                          type="text"
+                          data-testid="home-worktree-name-input"
+                          value={wtCustomName}
+                          onChange={(e) => { setWtCustomName(e.target.value); setIsolateWorktree(true); if (wtError) setWtError(''); }}
+                          onKeyDown={(e) => {
+                            if (isImeReactKeydown(e)) return;
+                            if (e.key === 'Enter') { e.preventDefault(); setWtMenuOpen(false); submit(); }
+                          }}
+                          placeholder="自定义分支名（留空自动命名）"
+                          aria-label="自定义分支名"
+                          className="w-full rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[var(--fs-meta)] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
+                        />
+                        <input
+                          type="text"
+                          data-testid="home-worktree-base-input"
+                          value={wtCustomBase}
+                          onChange={(e) => { setWtCustomBase(e.target.value); setIsolateWorktree(true); if (wtError) setWtError(''); }}
+                          onKeyDown={(e) => {
+                            if (isImeReactKeydown(e)) return;
+                            if (e.key === 'Enter') { e.preventDefault(); setWtMenuOpen(false); submit(); }
+                          }}
+                          placeholder="起点分支（留空用当前分支）"
+                          aria-label="起点分支"
+                          className="w-full rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[var(--fs-meta)] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
+                        />
+                      </div>
+                    )}
+                  </div>
+                </AnchoredPopover>
+              </div>
+            )}
             <button
               type="button"
               data-testid="home-send"
@@ -4582,26 +4773,6 @@ function HomeState({ tabIndex = 0 }) {
               <span className="cgui-action-label max-md:hidden whitespace-nowrap">{wtCreating ? '创建中' : (homeSendingCtx ? '发送中' : '发送')}</span>
               <Send size={13} className="shrink-0" />
             </button>
-          </div>
-          <div ref={wtRowWrapRef}>
-            {isolateWorktree && !isCurrentWorktree && (
-              <div className="px-3 pb-2.5 flex items-center gap-2 min-w-0">
-                <input
-                  type="text"
-                  data-testid="home-worktree-name-input"
-                  value={wtCustomName}
-                  onChange={(e) => { setWtCustomName(e.target.value); if (wtError) setWtError(''); }}
-                  onKeyDown={(e) => {
-                    if (isImeReactKeydown(e)) return;
-                    if (e.key === 'Enter') { e.preventDefault(); submit(); }
-                  }}
-                  placeholder="可选 Worktree 名称（留空自动命名）"
-                  aria-label="可选 Worktree 名称"
-                  className="flex-1 min-w-0 rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[12px] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
-                />
-                <span className="text-[0.75rem] text-ink-faint font-body shrink-0 max-sm:hidden">将在独立分支中隔离运行</span>
-              </div>
-            )}
           </div>
           {showCmds && (
             <SlashCommandMenu
@@ -5743,6 +5914,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     () => ({ workspaceRoot: sessionWorkspaceRoot, baseDir: '' }),
     [sessionWorkspaceRoot],
   );
+  const [branchSummary, setBranchSummary] = useState(null);
+  const paneRemoteAccessProfile = useStore((s) => s.remoteAccessProfile);
+  const isPaneRestricted = window.__cguiRemoteAuth?.isLocal === false
+    && (window.__cguiRemoteAuth?.viaTunnel === true || (paneRemoteAccessProfile && paneRemoteAccessProfile !== 'lan-parity'));
   const paneId = useStore((s) => s.paneIds?.[tabIndex] || `pane-${tabIndex}`);
   // R13:本窗格当前 owner 绑定代际 —— 与窗格根上的 data-generation 同源,发布在流动内容
   // 容器上(合同:窗格给 pane-id/owner-key,流动内容容器给 generation/run-id)。
@@ -14344,6 +14519,11 @@ ${statsScopeLabel}`;
         cwd={parentPath}
         branchHint={selectedSession?.worktreeBranch || null}
         isStreaming={liveVisible && isStreaming}
+        tabIndex={tabIndex}
+        sessionId={selectedSession?.sessionId || null}
+        projectHash={selectedSession?.projectHash || null}
+        isRestricted={isPaneRestricted}
+        onSummaryChange={setBranchSummary}
         onCleaned={(info) => {
           const st = useStore.getState();
           st.fetchProjects();
@@ -14654,6 +14834,11 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               cwd={selectedSession?.projectPath || selectedProject?.path || ''}
               branchHint={selectedSession?.worktreeBranch || null}
               isStreaming={liveVisible && isStreaming}
+              tabIndex={tabIndex}
+              sessionId={selectedSession?.sessionId || null}
+              projectHash={selectedSession?.projectHash || null}
+              isRestricted={isPaneRestricted}
+              onSummaryChange={setBranchSummary}
               onCleaned={(info) => {
                 const st = useStore.getState();
                 st.fetchProjects();
@@ -15219,6 +15404,9 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         mobileChrome={mobileChrome}
         onAutoContinue={handleAutoContinue}
         coveredBySubagent={showAgentView}
+        cwd={parentPath}
+        gitBranch={branchSummary?.branch || selectedSession?.worktreeBranch || ''}
+        isWorktreeSession={Boolean(branchSummary?.isWorktree || selectedSession?.isWorktree)}
       />
     </div>
     </ChatWorkspaceContext.Provider>

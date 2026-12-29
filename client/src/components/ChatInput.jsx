@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Send, Loader2, Square, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff, Activity, Target, Clock, CornerLeftUp, FileText, AlertTriangle } from './Icon.jsx';
+import { Send, Loader2, Square, ChevronDown, X, Paperclip, Shield, ShieldOff, ClipboardList, Check, Pencil, Smartphone, MessagesSquare, Sparkles, ArrowDownToLine, Zap, BellOff, Activity, Target, Clock, CornerLeftUp, FileText, AlertTriangle, GitBranch, FolderOpen } from './Icon.jsx';
+import { basenameFromPath } from '../utils/worktreePrefs.js';
 import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import { isImeKeydown } from '../utils/imeGuard.js';
 import { useXsEnabled, useXsInbox } from '../utils/xsession.js';
@@ -307,7 +308,7 @@ function chatInputPropsEqual(prev, next) {
 }
 const NO_ATTACHMENTS = Object.freeze([]);
 
-export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, onAutoContinue = null, coveredBySubagent = false }) {
+export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, onAutoContinue = null, coveredBySubagent = false, cwd = '', gitBranch = '', isWorktreeSession = false }) {
   const [text, setText] = useState('');
   // 编辑重发态(#4):点击「重新编辑并发送」后进入。此时历史消息尚未被破坏,
   // 按 Esc 可整条取消(清空输入+通知上层撤销待回滚),给用户反悔余地。
@@ -1842,9 +1843,33 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           </div>
         )}
 
-        <p className="text-[0.75rem] text-ink-faint mt-2 text-center font-body tracking-wide">
-          本地运行 · 数据不离开设备
-        </p>
+        <div className="mt-2 flex items-center justify-between gap-2 text-[var(--fs-meta)] text-ink-faint font-body min-w-0">
+          {cwd ? (
+            <div
+              data-testid="composer-branch-bar"
+              className={`inline-flex items-center gap-1.5 min-w-0 truncate ${
+                isWorktreeSession ? 'text-accent font-medium' : 'text-ink-faint'
+              }`}
+              title={gitBranch ? `${cwd} (${gitBranch})` : cwd}
+            >
+              {gitBranch || isWorktreeSession ? (
+                <GitBranch size={14} className="shrink-0" />
+              ) : (
+                <FolderOpen size={14} className="shrink-0" />
+              )}
+              <span className="truncate font-mono">
+                {isWorktreeSession
+                  ? `独立分支${gitBranch ? ` · ${gitBranch}` : ''}`
+                  : (gitBranch ? `${basenameFromPath(cwd)} · ${gitBranch}` : basenameFromPath(cwd))}
+              </span>
+            </div>
+          ) : (
+            <span />
+          )}
+          <span className="shrink-0 tracking-wide">
+            本地运行 · 数据不离开设备
+          </span>
+        </div>
       </div>
     </div>
     </div>

@@ -47,6 +47,13 @@ import {
 import { pickDirectory, isTauri } from '../utils/pickDirectory.js';
 import { completionTracker, subscribeDots, getDotsVersion } from '../utils/sessionDots.js';
 import { AnchoredPopover } from './SessionSelectors.jsx';
+import {
+  WT_VISIBILITY_EVENT,
+  buildAutoWorktreeName,
+  getWorktreeNamePrefix,
+  getShowWorktreeProjects,
+  setShowWorktreeProjects,
+} from '../utils/worktreePrefs.js';
 
 const SidebarSearchBox = React.memo(function SidebarSearchBox({ value, onChange }) {
   return (
@@ -178,22 +185,24 @@ function ProjectRowMenu({
         {!isWorktreeProject && onQuickWorktree && (
           <button
             role="menuitem"
+            data-testid="project-menu-quick-worktree"
             onClick={run(onQuickWorktree)}
             className={item}
-            title="自动命名派生独立 Worktree 并直接新建会话（防套娃）"
+            title="在独立分支自动创建隔离工作树并新建会话"
           >
-            <GitBranch size={12} className="text-accent" />一键新建隔离 Worktree 会话
+            <GitBranch size={14} className="text-accent" />在独立分支新建会话
           </button>
         )}
         <button
           role="menuitem"
           data-cgui="new-worktree-btn"
           data-tour="new-worktree"
+          data-testid="project-menu-manage-worktrees"
           onClick={run(onWorktree)}
           className={item}
-          title="在新 git worktree 中开会话（隔离工作树）"
+          title="查看或新建该仓库的隔离工作树与分支"
         >
-          <GitBranch size={12} className="text-ink-faint" />新建 worktree 会话
+          <GitBranch size={14} className="text-ink-faint" />管理隔离分支…
         </button>
         {globalArchivedOnly ? (
           <button role="menuitem" onClick={run(onExitGlobalArchived)} className={item}>
@@ -239,6 +248,15 @@ function SidebarViewMenu() {
     }
   };
   const showAuto = view.showAutomationSessions !== false;
+  const [showWorktrees, setShowWorktrees] = useState(() => getShowWorktreeProjects());
+  useEffect(() => {
+    const sync = () => setShowWorktrees(getShowWorktreeProjects());
+    window.addEventListener(WT_VISIBILITY_EVENT, sync);
+    return () => window.removeEventListener(WT_VISIBILITY_EVENT, sync);
+  }, []);
+  const toggleShowWorktrees = () => {
+    setShowWorktrees(setShowWorktreeProjects(!showWorktrees));
+  };
 
   return (
     <>
@@ -366,6 +384,16 @@ function SidebarViewMenu() {
         >
           {showAuto ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}
           显示自动化会话
+        </button>
+        <button
+          type="button"
+          data-tour="sidebar-wt"
+          data-testid="sidebar-worktree-visibility-toggle"
+          onClick={toggleShowWorktrees}
+          className={item(showWorktrees)}
+        >
+          {showWorktrees ? <Check size={12} className="shrink-0" /> : <span className="w-3 shrink-0" />}
+          显示隔离工作树目录
         </button>
       </AnchoredPopover>
     </>
@@ -2267,14 +2295,16 @@ export function UnifiedSidebar() {
     if (project.isWorktree || WORKTREE_PATH_RE.test(project.path)) return;
     if (!(await ensureWorkspaceTrusted(project.path))) return;
     try {
+      const autoName = buildAutoWorktreeName(getWorktreeNamePrefix());
+      const payload = autoName ? { cwd: project.path, name: autoName } : { cwd: project.path };
       const r = await fetch('/api/worktree', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cwd: project.path }),
+        body: JSON.stringify(payload),
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
-        return confirmDialog('一键创建隔离 Worktree 失败：' + (d.error || r.status), { confirmText: '知道了' });
+        return confirmDialog('在独立分支新建会话失败：' + (d.error || r.status), { confirmText: '知道了' });
       }
       const wtHash = d.projectHash;
       if (!wtHash) return;
@@ -2307,27 +2337,28 @@ export function UnifiedSidebar() {
         st.setPaneMessages(0, []);
       }
     } catch (err) {
-      confirmDialog('一键创建隔离 Worktree 失败：' + (err?.message || '网络错误'), { confirmText: '知道了' });
+      confirmDialog('在独立分支新建会话失败：' + (err?.message || '网络错误'), { confirmText: '知道了' });
     }
   };
   const createWorktree = async () => {
     if (!wtProject) return;
-    const name = (newWorktreeName || '').trim() || `session-${Date.now()}`;
+    const autoName = buildAutoWorktreeName(getWorktreeNamePrefix());
+    const name = (newWorktreeName || '').trim() || autoName || `session-${Date.now()}`;
     try {
       const r = await fetch('/api/worktree', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cwd: wtProject.path, name, ...(newWorktreeBase ? { base: newWorktreeBase } : {}) }),
       });
       const d = await r.json();
-      if (!r.ok) return confirmDialog('创建 worktree 失败：' + d.error);
+      if (!r.ok) return confirmDialog('创建隔离工作树失败：' + d.error);
       if (d.reusedBranch) {
-        confirmDialog(`已复用同名的已有分支 ${d.branch}(可能不是最新代码——是之前删 worktree 时保留下来的)。如需从最新开始,请换一个分支名。`, { confirmText: '知道了' });
+        confirmDialog(`已复用同名的已有分支 ${d.branch}（可能不是最新代码——是之前清理工作树时保留下来的）。如需从最新开始，请换一个分支名。`, { confirmText: '知道了' });
       }
       enterWorktree({ path: d.path, branch: d.branch, projectHash: d.projectHash });
       setNewWorktreeName('');
       setNewWorktreeBase('');
     } catch (err) {
-      confirmDialog('创建 worktree 失败：' + err.message);
+      confirmDialog('创建隔离工作树失败：' + err.message);
     }
   };
   const revealWorktree = async (tree, e) => {
@@ -2474,13 +2505,6 @@ export function UnifiedSidebar() {
     }
   };
 
-  const toggleWorktreeVisibility = () => {
-    const next = !showWorktreeProjects;
-    setShowWorktreeProjects(next);
-    try { localStorage.setItem('cgui-show-worktree-projects', next ? '1' : '0'); } catch {}
-    window.dispatchEvent(new CustomEvent('cgui:worktree-visibility'));
-  };
-
   // ── 渲染 ───────────────────────────────────────────────────────────────────
   return (
     <div data-tour="sidebar-list" className="relative flex flex-col h-full" onKeyDown={onSidebarKeyDown}>
@@ -2509,21 +2533,6 @@ export function UnifiedSidebar() {
               }`}
             >
               <CheckSquare size={13} className="shrink-0" />
-            </button>
-            <button
-              type="button"
-              data-tour="sidebar-wt"
-              onClick={toggleWorktreeVisibility}
-              aria-pressed={showWorktreeProjects}
-              aria-label={showWorktreeProjects ? '隐藏 Worktree 项目' : '显示 Worktree 项目'}
-              title={showWorktreeProjects ? '隐藏 Worktree 工作区' : '显示 Worktree 工作区'}
-              className={`w-[26px] h-[26px] rounded-control border border-transparent inline-flex items-center justify-center transition-colors shrink-0 ${
-                showWorktreeProjects
-                  ? 'bg-[var(--cgui-sidebar-active)] text-[var(--cgui-brand)]'
-                  : 'bg-transparent text-ink-muted hover:text-ink cg-hover'
-              }`}
-            >
-              <GitBranch size={13} className="shrink-0" />
             </button>
             <button
               type="button"
@@ -2694,7 +2703,7 @@ export function UnifiedSidebar() {
                             {formatPathShort(project.path) || project.name || project.hash}
                           </span>
                           {project.isWorktree && (
-                            <span className="text-[0.75rem] px-1 py-0.5 bg-canvas-deep/60 text-ink-faint rounded font-mono shrink-0" title="Git worktree(独立工作树,非主仓目录)">⎇</span>
+                            <span className="inline-flex items-center px-1 py-0.5 bg-canvas-deep/60 text-accent rounded shrink-0" title="独立分支（隔离工作树，非主仓目录）"><GitBranch size={12} /></span>
                           )}
                           <Pin size={9} className="text-accent fill-accent shrink-0" />
                           {xsProjectCount > 0 && (
@@ -2991,7 +3000,7 @@ export function UnifiedSidebar() {
                     {formatPathShort(project.path) || project.name || project.hash}
                   </span>
                   {project.isWorktree && (
-                    <span className="text-[0.75rem] px-1 py-0.5 bg-canvas-deep/60 text-ink-faint rounded font-mono shrink-0" title="Git worktree(独立工作树,非主仓目录)">⎇</span>
+                    <span className="inline-flex items-center px-1 py-0.5 bg-canvas-deep/60 text-accent rounded shrink-0" title="独立分支（隔离工作树，非主仓目录）"><GitBranch size={12} /></span>
                   )}
                   {pinnedProjSet.has(hash) && <Pin size={9} className="text-accent fill-accent shrink-0" />}
                   {xsProjectCount > 0 && (
@@ -3310,7 +3319,7 @@ function WorktreePickerModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-4 py-2.5 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body flex items-center justify-between border-b border-canvas-deep shrink-0">
-          <span>选择 / 新建 Git Worktree · {formatPathShort(wtProject.path)}</span>
+          <span>管理隔离分支 · {formatPathShort(wtProject.path)}</span>
           <div className="flex items-center gap-1">
             <button onClick={onRefresh} title="刷新列表"
               className="p-1 hover:bg-canvas-warm rounded" disabled={worktreeList === null}>

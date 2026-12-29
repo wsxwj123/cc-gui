@@ -33,6 +33,19 @@ import { MarketPanel } from './MarketPanel.jsx';
 import { ComputerUseSettingsCard } from './ComputerUseSettingsCard.jsx';
 import { SettingsArchivedDataTab } from './SettingsArchivedDataTab.jsx';
 import { SettingsProjectsTab } from './SettingsProjectsTab.jsx';
+import {
+  WT_PREFS_EVENT,
+  WT_VISIBILITY_EVENT,
+  getWorktreeDefaultMode,
+  setWorktreeDefaultMode,
+  getWorktreeNamePrefix,
+  setWorktreeNamePrefix,
+  validateWorktreePrefix,
+  getWorktreeAutoArchive,
+  setWorktreeAutoArchive,
+  getShowWorktreeProjects,
+  setShowWorktreeProjects,
+} from '../utils/worktreePrefs.js';
 import { SettingsAboutTab } from './SettingsAboutTab.jsx';
 import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
@@ -2525,25 +2538,200 @@ function MaxBudgetInput() {
 }
 
 function WorktreeVisibilityToggle() {
-  // 纯前端偏好(localStorage),不进 settings.json。改动广播事件,左侧项目列表(App.jsx)监听同步。
-  const [on, setOn] = useState(() => { try { return localStorage.getItem('cgui-show-worktree-projects') === '1'; } catch { return false; } });
-  const toggle = () => {
-    const v = !on;
-    setOn(v);
-    try { localStorage.setItem('cgui-show-worktree-projects', v ? '1' : '0'); } catch {}
-    window.dispatchEvent(new Event('cgui:worktree-visibility'));
+  // r352 M10: 4 项 100% 真实生效的独立分支（Git Worktree）策略偏好
+  const [defaultMode, setDefaultModeState] = useState(() => getWorktreeDefaultMode());
+  const [prefixDraft, setPrefixDraft] = useState(() => getWorktreeNamePrefix());
+  const [prefixSaved, setPrefixSaved] = useState(() => getWorktreeNamePrefix());
+  const [prefixError, setPrefixError] = useState('');
+  const [autoArchive, setAutoArchiveState] = useState(() => getWorktreeAutoArchive());
+  const [showWorktrees, setShowWorktreesState] = useState(() => getShowWorktreeProjects());
+
+  useEffect(() => {
+    const sync = () => {
+      setDefaultModeState(getWorktreeDefaultMode());
+      const latestPrefix = getWorktreeNamePrefix();
+      setPrefixSaved(latestPrefix);
+      setPrefixDraft(latestPrefix);
+      setPrefixError('');
+      setAutoArchiveState(getWorktreeAutoArchive());
+      setShowWorktreesState(getShowWorktreeProjects());
+    };
+    window.addEventListener(WT_PREFS_EVENT, sync);
+    window.addEventListener(WT_VISIBILITY_EVENT, sync);
+    return () => {
+      window.removeEventListener(WT_PREFS_EVENT, sync);
+      window.removeEventListener(WT_VISIBILITY_EVENT, sync);
+    };
+  }, []);
+
+  const pickDefaultMode = (mode) => {
+    setDefaultModeState(setWorktreeDefaultMode(mode));
   };
+
+  const handlePrefixChange = (e) => {
+    const val = e.target.value;
+    setPrefixDraft(val);
+    const checked = validateWorktreePrefix(val);
+    setPrefixError(checked.ok ? '' : checked.error);
+  };
+
+  const commitPrefix = () => {
+    const res = setWorktreeNamePrefix(prefixDraft);
+    if (!res.ok) {
+      setPrefixError(res.error);
+      return;
+    }
+    setPrefixError('');
+    setPrefixSaved(res.value);
+    setPrefixDraft(res.value);
+  };
+
+  const toggleAutoArchive = () => {
+    setAutoArchiveState(setWorktreeAutoArchive(!autoArchive));
+  };
+
+  const toggleShowWorktrees = () => {
+    setShowWorktreesState(setShowWorktreeProjects(!showWorktrees));
+  };
+
+  const jumpToHooks = () => {
+    const target = document.getElementById('set-hooks');
+    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  const samplePrefix = prefixSaved
+    ? `${prefixSaved}${/[-_]$/.test(prefixSaved) ? '' : '-'}20260401-120000-a1b2`
+    : '';
+
   return (
-    <div className="bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2.5 flex items-center gap-3">
-      <div className="min-w-0 flex-1">
-        <div className="text-xs text-ink font-body font-medium">在工作区列表显示 worktree 工作区</div>
-        <div className="text-[0.75rem] text-ink-faint font-body">worktree 是隔离工作树。跑过会话的 worktree 默认不进左侧工作区列表,以免与主工作区平级混排造成干扰;需要时打开此项显示。无论开关状态,worktree 都可从顶栏「文件」的 worktree 弹窗进入。</div>
+    <div data-testid="settings-worktree-strategy-card" className="settings-group-card space-y-3.5">
+      <div className="flex items-center gap-2">
+        <GitBranch size={16} className="text-accent shrink-0" />
+        <div className="text-[var(--fs-title)] text-ink font-body font-medium">独立分支（Git Worktree）策略</div>
       </div>
-      <button onClick={toggle}
-        className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${on ? 'bg-accent' : 'bg-ink-faint/30'}`}
-        title={on ? '已开启' : '已关闭'}>
-        <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${on ? 'left-[18px]' : 'left-0.5'}`} />
-      </button>
+
+      {/* 1. 新建默认模式 */}
+      <div className="cgui-set-row flex items-center justify-between gap-3 pt-1">
+        <div className="min-w-0 flex-1">
+          <div className="text-[var(--fs-ui)] text-ink font-body font-medium">新建会话默认模式</div>
+          <div className="text-[var(--fs-meta)] text-ink-faint font-body">非 Git 目录或已是隔离工作树时自动回退本地直改。</div>
+        </div>
+        <div className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-canvas-deep bg-canvas p-0.5">
+          <button
+            type="button"
+            data-testid="settings-wt-mode-local"
+            aria-pressed={defaultMode === 'local'}
+            onClick={() => pickDefaultMode('local')}
+            className={`px-2.5 py-1 rounded-md text-[var(--fs-meta)] font-body transition-colors ${
+              defaultMode === 'local' ? 'bg-accent text-on-accent font-medium' : 'text-ink-muted hover:text-ink'
+            }`}
+          >
+            本地直改
+          </button>
+          <button
+            type="button"
+            data-testid="settings-wt-mode-worktree"
+            aria-pressed={defaultMode === 'worktree'}
+            onClick={() => pickDefaultMode('worktree')}
+            className={`px-2.5 py-1 rounded-md text-[var(--fs-meta)] font-body transition-colors ${
+              defaultMode === 'worktree' ? 'bg-accent text-on-accent font-medium' : 'text-ink-muted hover:text-ink'
+            }`}
+          >
+            独立分支
+          </button>
+        </div>
+      </div>
+
+      {/* 2. 自动分支前缀 */}
+      <div className="cgui-set-row border-t border-canvas-deep/50 pt-3 space-y-1.5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="text-[var(--fs-ui)] text-ink font-body font-medium">自动分支前缀</div>
+            <div className="text-[var(--fs-meta)] text-ink-faint font-body">一键新建未手填名称时自动拼接（末尾无连字符自动补 -）。</div>
+          </div>
+          <input
+            type="text"
+            data-testid="settings-wt-prefix-input"
+            value={prefixDraft}
+            onChange={handlePrefixChange}
+            onBlur={commitPrefix}
+            onKeyDown={(e) => {
+              if (isImeReactKeydown(e)) return;
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitPrefix();
+                e.currentTarget.blur();
+              }
+            }}
+            maxLength={32}
+            placeholder="如 feat（不含 /）"
+            aria-label="自动分支前缀"
+            aria-invalid={Boolean(prefixError)}
+            className={`w-48 shrink-0 text-[var(--fs-meta)] font-mono bg-canvas-base border rounded px-2.5 py-1 text-ink focus:outline-none ${
+              prefixError ? 'border-[var(--cg-err-border)] focus:border-[var(--cg-err-border)]' : 'border-canvas-deep focus:border-accent'
+            }`}
+          />
+        </div>
+        {prefixError ? (
+          <div role="alert" data-testid="settings-wt-prefix-error" className="text-[var(--fs-meta)] text-[var(--cg-err-ink)] font-body">
+            {prefixError}
+          </div>
+        ) : samplePrefix ? (
+          <div className="text-[var(--fs-meta)] text-ink-faint font-mono">
+            示例：{samplePrefix}
+          </div>
+        ) : null}
+      </div>
+
+      {/* 3. 清理后自动归档会话 */}
+      <div className="cgui-set-row border-t border-canvas-deep/50 pt-3 flex items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-[var(--fs-ui)] text-ink font-body font-medium">清理后自动归档会话</div>
+          <div className="text-[var(--fs-meta)] text-ink-faint font-body">在独立分支收尾弹层清理工作树后自动归档对应会话。</div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={autoArchive}
+          data-testid="settings-wt-auto-archive-toggle"
+          onClick={toggleAutoArchive}
+          className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${autoArchive ? 'bg-accent' : 'bg-ink-faint/30'}`}
+          title={autoArchive ? '已开启' : '已关闭'}
+        >
+          <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${autoArchive ? 'left-[18px]' : 'left-0.5'}`} />
+        </button>
+      </div>
+
+      {/* 4. 在工作区列表显示隔离工作树目录 */}
+      <div className="cgui-set-row border-t border-canvas-deep/50 pt-3 flex items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <div className="text-[var(--fs-ui)] text-ink font-body font-medium">在工作区列表显示隔离工作树目录</div>
+          <div className="text-[var(--fs-meta)] text-ink-faint font-body">与侧栏视图菜单同步；也可随时从工作区 ⋯ 菜单管理隔离分支。</div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={showWorktrees}
+          data-testid="settings-wt-show-projects-toggle"
+          onClick={toggleShowWorktrees}
+          className={`shrink-0 w-9 h-5 rounded-full transition-colors relative ${showWorktrees ? 'bg-accent' : 'bg-ink-faint/30'}`}
+          title={showWorktrees ? '已开启' : '已关闭'}
+        >
+          <span className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${showWorktrees ? 'left-[18px]' : 'left-0.5'}`} />
+        </button>
+      </div>
+
+      {/* 底部轻引导：平滑定位同页 Hooks 配置 */}
+      <div className="border-t border-canvas-deep/50 pt-2.5 flex items-center justify-between gap-2">
+        <button
+          type="button"
+          data-testid="settings-wt-jump-hooks"
+          onClick={jumpToHooks}
+          className="text-[var(--fs-meta)] text-accent hover:underline font-body"
+        >
+          需要工作树初始化脚本？点击定位上方 Hooks 配置
+        </button>
+      </div>
     </div>
   );
 }
