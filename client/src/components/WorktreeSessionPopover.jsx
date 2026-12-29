@@ -11,6 +11,17 @@ import { copyText } from '../utils/clipboard.js';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { getWorktreeAutoArchive, basenameFromPath } from '../utils/worktreePrefs.js';
 
+/** r352 M10: 将后端合并指引中的 Git 术语（prunable / detached HEAD）转为直白中文，避免生涩英文外露。 */
+function humanizeWorktreeText(raw) {
+  if (typeof raw !== 'string' || !raw) return '';
+  return raw
+    .replace(/该工作树目录已被外部删除（处于\s*prunable\s*状态），请先执行安全清理移除残留元数据记录。/gi, '该隔离工作树目录已被外部移除，请先执行安全清理移除残留记录。')
+    .replace(/[（(]\s*处于\s*prunable\s*状态\s*[）)]/gi, '')
+    .replace(/\bprunable\b/gi, '目录已移除')
+    .replace(/分离头指针\s*[（(]\s*detached\s+HEAD\s*[）)]/gi, '游离提交（未挂分支）')
+    .replace(/\bdetached\s+HEAD\b/gi, '游离提交（未挂分支）');
+}
+
 export default function WorktreeSessionPopover({
   cwd = '',
   branchHint = null,
@@ -444,12 +455,12 @@ export default function WorktreeSessionPopover({
           <div aria-live="polite" className="space-y-1 min-w-0">
             {error && (
               <div role="alert" className="rounded border cg-tone-err px-2 py-1.5 text-[length:var(--fs-meta)] break-words">
-                {error}
+                {humanizeWorktreeText(error)}
               </div>
             )}
             {notice && (
               <div className="rounded border cg-tone-ok px-2 py-1.5 text-[length:var(--fs-meta)] break-words">
-                {notice}
+                {humanizeWorktreeText(notice)}
               </div>
             )}
           </div>
@@ -640,7 +651,7 @@ export default function WorktreeSessionPopover({
                   )}
                   <ul className="space-y-1 text-[length:var(--fs-meta)] text-ink-muted list-disc pl-4 break-words">
                     {(mg.steps || []).map((step, i) => (
-                      <li key={i} className="break-words">{step}</li>
+                      <li key={i} className="break-words">{humanizeWorktreeText(step)}</li>
                     ))}
                   </ul>
                   {Array.isArray(mg.commands) && mg.commands.length > 0 && (
