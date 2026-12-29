@@ -375,8 +375,8 @@ function ProviderForm({ initial, onDone, onCancel }) {
   // apimart 方言下 size 是宽高比 → 换成芯片网格(与 r84 的 mj 同款写法);官方方言仍是像素输入框。
   const ratioMode = form.protocol === 'openai' && dialect === 'apimart';
   const has = (f) => !!sizeCap?.fields?.includes(f);
-  // 保存时用:能力表没放开的字段一律存空串(= 不下发)。见下面 body 里的注释。
-  const keep = (f, v) => (has(f) && v !== null && v !== undefined ? v : '');
+  // 保存时用:能力表没放开的字段一律存空串(= 不下发)；imagen 协议额外保留张数 n(sampleCount)。见下面 body 里的注释。
+  const keep = (f, v) => (has(f) || (form.protocol === 'imagen' && f === 'n') ? (v ?? '') : '');
   // 透明背景与 jpeg 互斥(官方与 apimart 文档都写明);只提示不硬拦 —— 上游枚举将来可能放宽。
   // 冲突提示只在【两个控件都真的渲染出来】时才有意义:该模型没放开这两个键时,这两个值
   // 根本不会下发(imageParams 门掉),界面上也没有控件可改 —— 再弹一条红字就是让用户看着
@@ -499,9 +499,7 @@ function ProviderForm({ initial, onDone, onCancel }) {
         outputFormat: keep('outputFormat', form.outputFormat),
         background: keep('background', form.background),
         moderation: keep('moderation', form.moderation),
-        n: imagenProto
-          ? (form.n === '' || form.n === null || form.n === undefined ? '' : Number(form.n))
-          : (keep('n', form.n) === '' ? '' : Number(form.n)),
+        n: keep('n', form.n) === '' ? '' : Number(form.n),
         nsfwCheck: has('nsfwCheck') && form.nsfwCheck === true,
       };
       // apiKey 留空 = 保留服务端已存的 key(前端从不持有 key,不能被空字段抹掉)。
