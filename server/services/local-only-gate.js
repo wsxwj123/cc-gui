@@ -462,7 +462,7 @@ export function isReadonlySafeUpdatedInput(val) {
   return true;
 }
 
-/** 检查 POST /api/permissions/respond/:id 的审批持久化规则写入与只读档入参篡改。 */
+/** 检查 POST /api/permissions/respond/:id 的审批持久化规则写入、子代理越权字段与只读档入参篡改。 */
 export function checkPermissionRespondScopeBody(req, res) {
   if (!isManagedTunnelReq(req)) return true;
   const mt = getActiveManagedTunnel();
@@ -471,29 +471,37 @@ export function checkPermissionRespondScopeBody(req, res) {
   if (mt.accessProfile === 'standard') {
     const blocked = body.always === true
       || body.authorizeDir === 'permanent'
-      || hasNonEmptyUpdatedPermissions(body.updatedPermissions);
+      || hasNonEmptyUpdatedPermissions(body.updatedPermissions)
+      || body.sessionBypassSubagent === true;
     if (blocked) {
       res.setHeader('Cache-Control', 'no-store');
       recordAuditEvent({
         event: 'scope_restricted',
         source: 'tunnel',
         req,
-        detail: '禁止在 standard 模式下经公网写入永久审批规则',
+        detail: body.sessionBypassSubagent === true
+          ? '禁止在 standard 模式下启用子代理本会话免询问'
+          : '禁止在 standard 模式下经公网写入永久审批规则',
       });
       res.status(403).json({
         ok: false,
         code: 'TUNNEL_SCOPE_RESTRICTED',
-        error: '当前公网访问模式（standard）仅允许单次审批，禁止持久化写入权限规则',
+        error: body.sessionBypassSubagent === true
+          ? '当前公网访问模式（standard）仅允许单次审批，禁止启用子代理本会话免询问'
+          : '当前公网访问模式（standard）仅允许单次审批，禁止持久化写入权限规则',
       });
       return false;
     }
   } else if (mt.accessProfile === 'readonly-approve') {
     const hasAuthDir = body.authorizeDir !== undefined && body.authorizeDir !== null && body.authorizeDir !== '';
     const unsafeUpdatedInput = !isReadonlySafeUpdatedInput(body.updatedInput);
+    const hasSubagentModelOverride = body.subagentModel !== undefined;
     const blocked = body.always === true
       || hasAuthDir
       || hasNonEmptyUpdatedPermissions(body.updatedPermissions)
-      || unsafeUpdatedInput;
+      || unsafeUpdatedInput
+      || body.sessionBypassSubagent === true
+      || hasSubagentModelOverride;
     if (blocked) {
       res.setHeader('Cache-Control', 'no-store');
       recordAuditEvent({
@@ -502,17 +510,51 @@ export function checkPermissionRespondScopeBody(req, res) {
         req,
         detail: unsafeUpdatedInput
           ? '禁止在 readonly-approve 模式下经 updatedInput 修改工具入参'
-          : '禁止在 readonly-approve 模式下持久化审批或扩展目录授权',
+          : (hasSubagentModelOverride || body.sessionBypassSubagent === true
+            ? '禁止在 readonly-approve 模式下修改子代理模型或开启免询问'
+            : '禁止在 readonly-approve 模式下持久化审批或扩展目录授权'),
       });
       res.status(403).json({
         ok: false,
         code: 'TUNNEL_SCOPE_RESTRICTED',
         error: unsafeUpdatedInput
           ? '当前公网访问模式（只读观摩 + 审批）禁止篡改工具执行入参，仅允许单次放行/拒绝或问答回复'
-          : '当前公网访问模式（只读观摩 + 审批）仅允许单次放行/拒绝，禁止持久化规则或授权目录',
+          : (hasSubagentModelOverride || body.sessionBypassSubagent === true
+            ? '当前公网访问模式（只读观摩 + 审批）仅允许单次批准或无意见拒绝，禁止修改子代理模型或开启免询问'
+            : '当前公网访问模式（只读观摩 + 审批）仅允许单次放行/拒绝，禁止持久化规则或授权目录'),
       });
       return false;
     }
+  }
+  return true;
+}
+
+/**
+ * r344: 仅对 kind === 'subagent_spawn' 卡片在 nonce 校验通过后调用。
+ * 动态托管隧道 readonly-approve 模式下禁止携带非空或非字符串 reason（防向主会话注入指令），
+ * 零影响 PlanReviewCard 取消与 AskQuestionCard 跳过等既有卡片的默认 reason。
+ */
+export function checkSubagentReadonlyReasonScope(req, res) {
+  if (!isManagedTunnelReq(req)) return true;
+  const mt = getActiveManagedTunnel();
+  if (!mt || mt.accessProfile !== 'readonly-approve') return true;
+  const reason = req.body?.reason;
+  const forbidden = (typeof reason === 'string' && reason.trim().length > 0)
+    || (reason !== undefined && reason !== null && typeof reason !== 'string');
+  if (forbidden) {
+    res.setHeader('Cache-Control', 'no-store');
+    recordAuditEvent({
+      event: 'scope_restricted',
+      source: 'tunnel',
+      req,
+      detail: '禁止在 readonly-approve 模式下经子代理审批 reason 注入拒绝修改意见',
+    });
+    res.status(403).json({
+      ok: false,
+      code: 'TUNNEL_SCOPE_RESTRICTED',
+      error: '当前公网访问模式（只读观摩 + 审批）禁止在子代理审批中附带拒绝修改意见',
+    });
+    return false;
   }
   return true;
 }

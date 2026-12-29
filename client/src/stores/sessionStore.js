@@ -1492,6 +1492,9 @@ export const useStore = create((set, get) => ({
   // r151a:GET /api/auto-audit/status 的应答(第三方 auto 审计:official / enabled / providerId / 审核模型…);
   // null = 还没取到(此时"是不是第三方"沿用 providerHint、总开关按关)。WS auto-audit / third-party-auto 广播刷新。
   autoAuditStatus: null,
+  // r344: 公网托管隧道受限访问档位（纯内存，由 App.jsx 同步 /api/auth-status 的 accessProfile，登出/吊销清零）。
+  remoteAccessProfile: null,
+  setRemoteAccessProfile: (profile) => set({ remoteAccessProfile: typeof profile === 'string' && profile ? profile : null }),
   // r76:已配置 provider 行(mergeProviderLists 的输出,含 name + models[])。
   // 助手气泡头按消息的 model id 在这里找归属 provider。恒为数组(选择器直取,
   // 不许写 `|| []` —— 新引用会触发 React #185 白屏)。

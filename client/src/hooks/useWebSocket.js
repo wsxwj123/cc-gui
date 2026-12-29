@@ -415,6 +415,10 @@ export function useWebSocket() {
             case 'disable-response-compression':
               if (typeof data.enabled === 'boolean') window.dispatchEvent(new CustomEvent('cgui:disable-response-compression', { detail: { enabled: data.enabled } }));
               break;
+            // r344:「派子代理前先询问我」开关多窗口实时同步。
+            case 'subagent-spawn-approval':
+              if (typeof data.enabled === 'boolean') window.dispatchEvent(new CustomEvent('cgui:subagent-spawn-approval', { detail: { enabled: data.enabled } }));
+              break;
             // r298:「允许联网获取同步歌词（lrclib.net）」开关经模块私有通道跨窗口实时同步（防皮肤伪造全局事件）。
             case 'media-lyrics':
               if (typeof data.enabled === 'boolean') syncMediaLyricsEnabled(data.enabled);

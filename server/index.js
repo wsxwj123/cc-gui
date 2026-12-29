@@ -1172,6 +1172,13 @@ app.use((err, req, res, next) => {
       return res.status(400).json({ ok: false, code: 'CHAT_INVALID_INPUT', error: '请求 JSON 格式错误' });
     }
   }
+  if (matchesApiPrefix(req, '/api/prefs/subagent-spawn-approval')) {
+    if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err?.status === 400)) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: 'enabled 必须是布尔值' });
+    }
+  }
   if (err?.cguiOriginBlocked && isCliInstallerOrOnboardingReq(req)) {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });

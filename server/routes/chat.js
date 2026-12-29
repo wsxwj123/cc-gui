@@ -67,7 +67,14 @@ import { cliSupportsSnapshotFlag, snapshotFlagOn, primeHelpCache } from '../util
 import {
   gateAutoPermissionMode, thirdPartyAutoPreToolUse, thirdPartyAutoAskOutput, thirdPartyAutoMustPrompt,
 } from '../services/auto-audit.js';
-import { readKeepAliveIdleSync, readStallTimeoutSync, readThirdPartyAutoSync, readImageInlineSync } from './prefs.js';
+import {
+  readKeepAliveIdleSync,
+  readStallTimeoutSync,
+  readThirdPartyAutoSync,
+  readImageInlineSync,
+  readSubagentSpawnApprovalSync,
+  registerSubagentApprovalChangedHook,
+} from './prefs.js';
 import { inlineImageAttachments, imageInlineAllowed, promptHasImageCandidates, IMAGE_INLINE_ERROR } from '../utils/image-attach-inline.js';
 import { upstreamNoVision } from '../services/openai-proxy.js';
 import { isGiven, isMessageUuid, isMessageWithdrawn, isRefId, markMessageWithdrawn, messageWithdrawnBody, userTurnMessage, MESSAGE_UUID_FORMAT_ERROR } from '../utils/message-anchor.js';
@@ -80,7 +87,25 @@ import { setLiveQueryLookup, pickLiveQueries, cliConfigDir as resolveCliConfigDi
 import { setPluginReloader } from '../services/plugin-reload.js';
 import { sanitizePluginErrorText } from '../utils/plugin-git-url.js';
 import { createQueueHandlers, queueErrorBody } from './chat-queue.js';
-import { NATIVE_GUI_MODES, isCliModeWider, isConfirmCommand, isDangerousCommand, isNarrowConfirmCommand, modeBreadth, nativeModeHookDecision, strictestPermissionMode } from '../utils/perm-shared.js';
+import {
+  NATIVE_GUI_MODES,
+  SUBAGENT_EFFORT_SET,
+  SUBAGENT_ISOLATION_SET,
+  SUBAGENT_MODEL_TIERS,
+  SUBAGENT_MODEL_TIER_SET,
+  HOOK_REASON_SUBAGENT_DONT_ASK,
+  HOOK_REASON_SUBAGENT_SPAWN,
+  isCliModeWider,
+  isConfirmCommand,
+  isDangerousCommand,
+  isNarrowConfirmCommand,
+  isSubagentSpawnTool,
+  matchesSubagentAskRule,
+  modeBreadth,
+  nativeModeHookDecision,
+  sanitizeSubagentDisplayText,
+  strictestPermissionMode,
+} from '../utils/perm-shared.js';
 import { DONT_ASK_DENY_TEXT, denialKind } from '../utils/cli-strings.js';
 import { deleteRewindPoint, rewindPointPath } from '../services/rewind-points.js';
 import { normalizeRewindResult, outcomeOfRejection, rewindFailure } from '../services/native-file-rewind.js';
@@ -381,9 +406,160 @@ function readActiveProviderEntry() {
 // init/联动让位口径对齐,避免首帧拿被让位的 provider 窗口造成发消息后跳变;
 // 若用户显式设置了正数压缩窗口且模型允许注入物理窗口,则按 min(显式压缩窗, 模型真实物理窗)
 // 对齐;官方(无 BASE_URL)返回 null —— 前端本地表对官方是准的,且避免显示层与 CLI 自身口径打架。
-function readUserSettingsJsonSync() {
-  return JSON.parse(readFileSync(pathJoin(homedir(), '.claude', 'settings.json'), 'utf8').replace(/^\uFEFF/, ''));
+export function resolveUserClaudeConfigDir() {
+  const custom = typeof process.env.CLAUDE_CONFIG_DIR === 'string' ? process.env.CLAUDE_CONFIG_DIR.trim() : '';
+  return custom || pathJoin(homedir(), '.claude');
 }
+
+function readUserSettingsJsonSync() {
+  return JSON.parse(readFileSync(pathJoin(resolveUserClaudeConfigDir(), 'settings.json'), 'utf8').replace(/^\uFEFF/, ''));
+}
+
+// r344: 三层 settings 的 permissions.ask 独立容错双保险检查（不复用吞错 helper）：
+// 仅 ENOENT 跳过；任何非 ENOENT 读错、损坏 JSON 或非法 permissions/ask 结构均 Fail-Closed 返回 true。
+export function hasExplicitSubagentAskRuleSync(cwd, toolName, subagentType) {
+  if (!isSubagentSpawnTool(toolName)) return false;
+  const files = [pathJoin(resolveUserClaudeConfigDir(), 'settings.json')];
+  if (typeof cwd === 'string' && cwd.trim() && isAbsolute(cwd.trim())) {
+    const cleanCwd = cwd.trim();
+    files.push(
+      pathJoin(cleanCwd, '.claude', 'settings.json'),
+      pathJoin(cleanCwd, '.claude', 'settings.local.json'),
+    );
+  }
+  for (const file of files) {
+    let raw;
+    try {
+      raw = readFileSync(file, 'utf8');
+    } catch (e) {
+      if (e?.code === 'ENOENT') continue;
+      return true;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    } catch {
+      return true;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true;
+    if (parsed.permissions !== undefined) {
+      if (!parsed.permissions || typeof parsed.permissions !== 'object' || Array.isArray(parsed.permissions)) {
+        return true;
+      }
+      if (parsed.permissions.ask !== undefined && !Array.isArray(parsed.permissions.ask)) {
+        return true;
+      }
+      if (matchesSubagentAskRule(parsed.permissions.ask, toolName, subagentType)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// r344: 实时解析四档子代理模型映射（优先级：用户级 settings.json env > 激活自定义 provider tierModels > null）。
+export function readTierModelsSync() {
+  const out = { sonnet: null, opus: null, haiku: null, fable: null };
+  let settingsEnv = null;
+  try {
+    const raw = readFileSync(pathJoin(resolveUserClaudeConfigDir(), 'settings.json'), 'utf8');
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.env && typeof parsed.env === 'object') {
+      settingsEnv = parsed.env;
+    }
+  } catch {}
+  const activeEntry = readActiveProviderEntry();
+  const providerTiers = (activeEntry?.tierModels && typeof activeEntry.tierModels === 'object')
+    ? activeEntry.tierModels
+    : null;
+  const envKeyMap = {
+    sonnet: 'ANTHROPIC_DEFAULT_SONNET_MODEL',
+    opus: 'ANTHROPIC_DEFAULT_OPUS_MODEL',
+    haiku: 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+    fable: 'ANTHROPIC_DEFAULT_FABLE_MODEL',
+  };
+  for (const tier of SUBAGENT_MODEL_TIERS) {
+    const fromEnv = settingsEnv?.[envKeyMap[tier]];
+    if (typeof fromEnv === 'string' && fromEnv.trim()) {
+      const clean = sanitizeSubagentDisplayText(fromEnv, { maxChars: 128 }).text;
+      if (clean) {
+        out[tier] = clean;
+        continue;
+      }
+    }
+    const fromProvider = providerTiers?.[tier];
+    if (typeof fromProvider === 'string' && fromProvider.trim()) {
+      const clean = sanitizeSubagentDisplayText(fromProvider, { maxChars: 128 }).text;
+      if (clean) out[tier] = clean;
+    }
+  }
+  return out;
+}
+
+// r344: 纯内存代数隔离「本会话不再询问」豁免表（绝不落盘，开关翻转清表并推进代数，彻底根除跨翻转残留）。
+const SUBAGENT_BYPASS_MAX = 512;
+const subagentSessionBypass = new Map();
+let subagentBypassEpoch = 0;
+
+function setSubagentBypassKey(sidKey) {
+  if (!sidKey) return;
+  if (subagentSessionBypass.has(sidKey)) subagentSessionBypass.delete(sidKey);
+  subagentSessionBypass.set(sidKey, true);
+  while (subagentSessionBypass.size > SUBAGENT_BYPASS_MAX) {
+    const oldest = subagentSessionBypass.keys().next().value;
+    if (oldest === undefined) break;
+    subagentSessionBypass.delete(oldest);
+  }
+}
+
+export function getSubagentBypassEpoch() {
+  return subagentBypassEpoch;
+}
+
+export function clearAllSubagentSessionBypass() {
+  subagentSessionBypass.clear();
+  subagentBypassEpoch += 1;
+}
+
+export function clearSubagentSessionBypass(sessionId) {
+  const key = normalizeSessionKey(sessionId);
+  if (key) subagentSessionBypass.delete(key);
+}
+
+export function grantSubagentSessionBypass(slot) {
+  if (!slot) return;
+  const key = normalizeSessionKey(slot.sessionId);
+  if (key) {
+    setSubagentBypassKey(key);
+    delete slot.subagentSpawnBypassEpoch;
+  } else {
+    slot.subagentSpawnBypassEpoch = subagentBypassEpoch;
+  }
+}
+
+export function migrateDraftSubagentBypass(slot, boundSessionId) {
+  if (!slot) return;
+  const key = normalizeSessionKey(boundSessionId);
+  if (key && slot.subagentSpawnBypassEpoch === subagentBypassEpoch) {
+    setSubagentBypassKey(key);
+  }
+  delete slot.subagentSpawnBypassEpoch;
+}
+
+export function isSubagentBypassed(slot) {
+  if (!slot) return false;
+  const key = normalizeSessionKey(slot.sessionId);
+  if (key) {
+    if (!subagentSessionBypass.has(key)) return false;
+    setSubagentBypassKey(key);
+    return true;
+  }
+  return slot.subagentSpawnBypassEpoch === subagentBypassEpoch;
+}
+
+registerSubagentApprovalChangedHook(() => {
+  clearAllSubagentSessionBypass();
+});
 
 export function resolveDisplayWindowInfo(model) {
   try {
@@ -2493,6 +2669,27 @@ async function preToolUseDecision(slot, input, toolUseID) {
       return hookOutput('allow', '用户已批准仅本次放行此前被自动模式拦截的操作');
     }
   }
+  // r344:「派子代理前先询问我」执行前门控：仅拦截非定时自动化、非受控内部回合的原生 Agent / Task 调用；
+  // dontAsk 绝不返回 ask（直接 deny 保持只收紧不放宽）；命中显式 permissions.ask 时免询问失效；
+  // 命中免询问且无显式 ask 规则时不提前 return，自然落入后续 thirdPartyAutoPreToolUse 与 nativeModeHookDecision。
+  if (
+    isSubagentSpawnTool(toolName)
+    && slot.headless !== true
+    && !slot.internalGuard
+    && readSubagentSpawnApprovalSync() === true
+  ) {
+    if (mode === 'dontAsk') {
+      return hookDeny(slot, mode, toolName, toolUseID, HOOK_REASON_SUBAGENT_DONT_ASK);
+    }
+    const subagentType = sanitizeSubagentDisplayText(
+      input?.tool_input?.subagent_type || 'general-purpose',
+      { maxChars: 100 },
+    ).text || 'general-purpose';
+    const mustAskByRule = hasExplicitSubagentAskRuleSync(slot.cwd, toolName, subagentType);
+    if (!isSubagentBypassed(slot) || mustAskByRule) {
+      return hookOutput('ask', HOOK_REASON_SUBAGENT_SPAWN);
+    }
+  }
   const thirdParty = thirdPartyAutoPreToolUse({
     thirdParty: slot.thirdPartyProvider === true,
     mode,
@@ -2677,7 +2874,7 @@ export function makeCanUseTool(slot) {
     const isRuleAsk = decisionReasonType === 'rule';
     // r151c 槽级放行:本槽冷启时经 sessionOptions 挂上的工具里声明免确认的那几个,且挂上它们的挂接点仍在位(见 applySessionOptions)。
     // 先于下面一切判定;不按名字认(没经它挂上工具的槽、挂接点撤了之后,同名工具照既有规则走)。命中 permissions.ask(isRuleAsk)时绝不放行。
-    if (!isRuleAsk && isSessionAutoAllowed(slot.sessionAutoAllow, toolName)) {
+    if (!isRuleAsk && !isSubagentSpawnTool(toolName) && isSessionAutoAllowed(slot.sessionAutoAllow, toolName)) {
       return { behavior: 'allow', updatedInput: input };
     }
     // r316: 消费 SDK 0.3.358 Auto Mode 新增字段（suppressAlwaysAllowRule / autoModeUnchecked / defaultToNo / requiresUserInteraction / nonBlocking / protectedFile / decisionReasonCode）。
@@ -2888,6 +3085,114 @@ export function makeCanUseTool(slot) {
       // 重新提交计划】,不要直接开始执行——否则模型常把 deny 当"放行去做"而在规划模式下直接动手。
       const refineReason = r.reason || '用户要求修改计划';
       return { behavior: 'deny', message: `${refineReason}\n\n请根据以上反馈修订计划,然后再次调用 ExitPlanMode 重新提交修订后的计划等待用户确认。在计划获批前不要开始执行实际改动。` };
+    }
+    // r344: 原生子代理派出专属审批分流（早于 NATIVE_GUI_MODES 与 autoDecide，确保 plan/bypassPermissions/auto 等全档均走专属审批卡）。
+    if (
+      isSubagentSpawnTool(toolName)
+      && !slot.internalGuard
+      && !autoModeUnchecked
+      && decisionReasonType !== 'classifier'
+      && (readSubagentSpawnApprovalSync() === true || decisionReasonType === 'hook' || isRuleAsk === true)
+    ) {
+      if (slot.headless === true) {
+        const denied = headlessDeny(HEADLESS_DENY_REASON);
+        return { behavior: 'deny', message: denied.reason };
+      }
+      if (slot.guiMode === 'dontAsk') {
+        deliverLine(slot, JSON.stringify({
+          type: 'system',
+          subtype: 'permission_denied',
+          tool_name: toolName,
+          tool_use_id: opts?.toolUseID || '',
+          decision_reason_type: isRuleAsk ? 'rule' : 'hook',
+          message: DONT_ASK_DENY_REASON,
+          session_id: slot.sessionId || '',
+          uuid: randomUUID(),
+        }));
+        return { behavior: 'deny', message: DONT_ASK_DENY_REASON };
+      }
+      const subagentType = sanitizeSubagentDisplayText(
+        input?.subagent_type || 'general-purpose',
+        { maxChars: 100 },
+      ).text || 'general-purpose';
+      const description = sanitizeSubagentDisplayText(input?.description || '', { maxChars: 500 }).text;
+      const promptInfo = sanitizeSubagentDisplayText(input?.prompt || '', { preserveNewlines: true, maxChars: 32768 });
+      const requestedModel = (typeof input?.model === 'string' && SUBAGENT_MODEL_TIER_SET.has(input.model))
+        ? input.model
+        : null;
+      const parentModel = sanitizeSubagentDisplayText(slot.currentModel || slot.model || '', { maxChars: 128 }).text;
+      const tierModels = readTierModelsSync();
+      const modelEditable = subagentType.toLowerCase() !== 'fork';
+      const runInBackground = typeof input?.run_in_background === 'boolean' ? input.run_in_background : null;
+      const isolation = (typeof input?.isolation === 'string' && SUBAGENT_ISOLATION_SET.has(input.isolation))
+        ? input.isolation
+        : null;
+      const effort = (typeof input?.effort === 'string' && SUBAGENT_EFFORT_SET.has(input.effort))
+        ? input.effort
+        : null;
+      const nestedParentAgentId = (typeof opts?.agentID === 'string' && opts.agentID.trim())
+        ? opts.agentID.trim().slice(0, 128)
+        : null;
+      const subagentMeta = {
+        subagentType,
+        description,
+        prompt: promptInfo.text,
+        promptTruncated: promptInfo.truncated,
+        promptTotalChars: promptInfo.totalChars,
+        requestedModel,
+        parentModel,
+        tierModels,
+        modelEditable,
+        runInBackground,
+        isolation,
+        effort,
+        nestedParentAgentId,
+      };
+      const allowSessionBypass = !isRuleAsk
+        && !hasExplicitSubagentAskRuleSync(slot.cwd, toolName, subagentType)
+        && slot.guiMode !== 'dontAsk';
+      const displayToolInput = (input && typeof input === 'object' && !Array.isArray(input)) ? { ...input } : {};
+      delete displayToolInput.prompt;
+      const r = await requestPermission({
+        kind: 'subagent_spawn',
+        toolName,
+        toolInput: displayToolInput,
+        sessionId: slot.sessionId,
+        cwd: slot.cwd,
+        procId: slot.runId || null,
+        toolUseID: opts?.toolUseID || null,
+        decisionReason: decisionReasonText,
+        decisionReasonType,
+        mustPrompt: true,
+        requireUserConfirmed: true,
+        noAlways: true,
+        noAlwaysReason: '子代理派出不支持写入永久放行规则，可使用「本会话不再询问」',
+        noSession: true,
+        allowSessionBypass,
+        subagentMeta,
+        signal: opts?.signal,
+      });
+      if (r.decision === 'allow') {
+        if (r.sessionBypassSubagent === true && allowSessionBypass) {
+          grantSubagentSessionBypass(slot);
+        }
+        const nextInput = (input && typeof input === 'object' && !Array.isArray(input)) ? { ...input } : {};
+        if (modelEditable && r.subagentModelChoice && r.subagentModelChoice.mode !== 'keep') {
+          if (r.subagentModelChoice.mode === 'inherit') {
+            delete nextInput.model;
+          } else if (r.subagentModelChoice.mode === 'tier') {
+            nextInput.model = r.subagentModelChoice.tier;
+          }
+        }
+        return { behavior: 'allow', updatedInput: nextInput };
+      }
+      if (typeof r.reason === 'string' && r.reason.trim()) {
+        return { behavior: 'deny', message: `用户拒绝派出该子代理。修改意见：${r.reason.trim()}` };
+      }
+      return {
+        behavior: 'deny',
+        message: '用户拒绝派出该子代理。请勿重复自动派出相同子代理，可根据需要调整方案或在主会话继续处理。',
+      };
     }
     const mode = slot.guiMode;
     // r225:原生三档(接受编辑 / 不打扰 / 放任)的放行与拒绝由命令行和执行前检查裁决;能走到这里的都要问人(命令行询问,
@@ -5649,6 +5954,7 @@ async function handleChatPostInner(req, res, contCtx) {
         if (m.type === 'result' && !rewindStartPending && slot.sessionId) void recheckRewindPointAfterResult(slot.sessionId);
         if (!slot.sessionId && m.type === 'system' && m.subtype === 'init' && m.session_id) {
           slot.sessionId = m.session_id;
+          migrateDraftSubagentBypass(slot, m.session_id);
           registerLedgerSlot(procId, slot); // r217:新会话拿到编号,账本里本进程的记录据此归到这个会话
           adoptTurnSession(slot, m.session_id); // R13:draft 回合的 owner 换成真实 sid(同一回合)
           notifyTurnSessionBound(slot, procId); // r151c:拿到会话 id 即通知(跨会话的发送档案不等回合结束)
@@ -6921,6 +7227,9 @@ function deliverModeMismatch(slot, payload) {
 const UNKNOWN_ASK_BOUNDARY = '(命令行询问原因未知,按越界处理)';
 export function rejudgePendingForMode(mode, r, { thirdParty = false } = {}) {
   const toolName = r?.toolName;
+  if (r?.kind === 'subagent_spawn') {
+    return mode === 'dontAsk' ? { decision: 'deny', reason: DONT_ASK_DENY_REASON } : null;
+  }
   if (toolName === 'AskUserQuestion') return null;
   if (r?.autoModeUnchecked === true || r?.requireUserConfirmed === true) return null;
   if (toolName === 'ExitPlanMode') return autoDecide(mode, toolName, r.toolInput, null);

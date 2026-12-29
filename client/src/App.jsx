@@ -17018,16 +17018,19 @@ export default function App() {
         const info = { isLocal: d.isLocal !== false, viaTunnel: Boolean(d.viaTunnel), required: Boolean(d.required), accessProfile: d.accessProfile || null };
         window.__cguiRemoteAuth = info;
         setRemoteAuthInfo(info);
+        useStore.getState().setRemoteAccessProfile(info.accessProfile);
         setAuthLocked(!!(d.required && !d.authed));
       })
       .catch(() => {});
   }, []);
   useEffect(() => {
     const onRevoked = () => {
+      useStore.getState().setRemoteAccessProfile(null);
       setAuthNotice('当前远程会话已被关闭、踢下线或已过期，请重新输入访问密码登录。');
       setAuthLocked(true);
     };
     const onLogout = () => {
+      useStore.getState().setRemoteAccessProfile(null);
       setAuthNotice('已退出登录，请重新输入访问密码进入。');
       setAuthLocked(true);
     };
