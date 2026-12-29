@@ -261,6 +261,7 @@ export function useLayoutBudget({
     const prevInlineW = shellEl ? shellEl.style.getPropertyValue('width') : '';
     const prevInlinePrio = shellEl ? shellEl.style.getPropertyPriority('width') : '';
     const resizeSession = beginResizeSession({ cursor: 'col-resize' });
+    showDragBadge(`${latestW} px`, lastClientX, lastClientY);
 
     const flushFrame = () => {
       rafId = 0;
@@ -278,7 +279,10 @@ export function useLayoutBudget({
       lastClientY = ev.clientY;
       const delta = (ev.clientX - startX) / zoom;
       const nextW = Math.max(MIN_PANEL_WIDTH, Math.min(maxDragW, Math.round(startW - delta)));
-      if (nextW === latestW) return;
+      if (nextW === latestW) {
+        showDragBadge(`${latestW} px`, lastClientX, lastClientY);
+        return;
+      }
       moved = true;
       latestW = nextW;
       if (!rafId) rafId = requestAnimationFrame(flushFrame);

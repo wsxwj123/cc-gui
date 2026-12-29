@@ -6,6 +6,7 @@
 // 模态红线:删除走 confirmDialog(Tauri 禁原生 confirm)。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Image, Plus, Trash2, Pencil, FolderOpen, Loader2, Sparkles, ExternalLink, X, Check, RefreshCw, RotateCcw, Maximize2 } from './Icon.jsx';
+import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { pickDirectory, isTauri } from '../utils/pickDirectory.js';
 import { ImageLightbox } from './ImageLightbox.jsx';
@@ -1715,8 +1716,58 @@ export default function ImagePanel() {
     </>
   );
 
+  // r349 M8: 宽态右侧快捷历史侧栏可拖拽调宽（subImgHistW，120–360px，双击复位 176px）
+  const imgRootRef = useRef(null);
+  const [imgPanelW, setImgPanelW] = useState(0);
+  const [imgHistW, setImgHistW] = useState(() => getLayoutDim('subImgHistW', 176));
+  useEffect(() => {
+    const el = imgRootRef.current;
+    if (!el) return undefined;
+    const measure = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      const w = Math.round(el.clientWidth || 0);
+      if (w > 0) setImgPanelW((prev) => (prev === w ? prev : w));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    window.addEventListener('cgui:resize-end', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', measure);
+    };
+  }, []);
+  useEffect(() => {
+    const onReset = () => {
+      setImgHistW(176);
+      imgRootRef.current?.style?.setProperty('--cgui-dim-sub-img-hist-w', '176px');
+    };
+    window.addEventListener('cgui:layout-dims-reset', onReset);
+    return () => window.removeEventListener('cgui:layout-dims-reset', onReset);
+  }, []);
+  const imgHistDrag = useBoundaryDrag({
+    axis: 'x',
+    dimKey: 'subImgHistW',
+    cssVar: '--cgui-dim-sub-img-hist-w',
+    targetRef: imgRootRef,
+    min: 120,
+    max: 360,
+    defaultValue: 176,
+    scaleX: -1,
+    getStartValue: () => imgHistW,
+    onCommit: (nextW) => setImgHistW(nextW),
+    onReset: (defW) => setImgHistW(defW),
+  });
+  const showSideHistory = imgPanelW >= 540 && tab === 'gen' && history.length > 0;
+
   return (
-    <div className="h-full overflow-y-auto px-4 py-4 space-y-4">
+    <div
+      ref={imgRootRef}
+      style={{ '--cgui-dim-sub-img-hist-w': `${imgHistW}px` }}
+      className={showSideHistory ? 'h-full flex min-w-0 overflow-hidden' : 'h-full overflow-y-auto px-4 py-4 space-y-4'}
+    >
+      <div className={showSideHistory ? 'flex-1 min-w-0 h-full overflow-y-auto px-4 py-4 space-y-4' : 'space-y-4'}>
       {/* 选项卡:生图 / 任务列表(切换只是前端局部态,轮询与后台任务都不受影响) */}
       <div className="flex items-center gap-1 p-0.5 rounded-panel bg-canvas-warm text-[0.75rem] font-body">
         {[['gen', '生图'], ['jobs', `任务列表${hasRunning ? ` ·${running.length}` : ''}`]].map(([id, label]) => (
@@ -2226,6 +2277,46 @@ export default function ImagePanel() {
           </div>
         ))}
       </div>
+      </div>
+      {showSideHistory && (
+        <>
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            data-testid="sub-panel-resizer"
+            title="拖动调整生图历史栏宽度（双击复位）"
+            className="cgui-sub-resizer-v"
+            {...imgHistDrag.handleProps}
+          />
+          <div
+            style={{ width: 'var(--cgui-dim-sub-img-hist-w, 176px)' }}
+            className="shrink-0 min-w-0 h-full overflow-y-auto border-l border-canvas-deep/60 bg-canvas-warm/25 p-2 space-y-2"
+          >
+            <div className="text-[0.6875rem] font-body text-ink-faint px-1">历史画廊（{history.length}）</div>
+            {ordered.slice(0, 24).map((h) => (
+              <button
+                key={h.id}
+                type="button"
+                onClick={() => { setCurrentId(h.id); dismissPreview(''); }}
+                className={`w-full text-left rounded-lg border overflow-hidden transition-colors ${
+                  h.id === currentId ? 'border-accent bg-accent/8' : 'border-canvas-deep/70 hover:bg-canvas-warm'
+                }`}
+              >
+                {h.status === 'done' && shotUrl(h) ? (
+                  <img src={shotUrl(h)} alt={h.prompt} className="w-full aspect-square object-cover" />
+                ) : (
+                  <div className="w-full py-4 text-center text-[0.6875rem] text-ink-faint font-body">
+                    {STATUS_LABEL[h.status] || h.status}
+                  </div>
+                )}
+                <div className="px-1.5 py-1 text-[0.6875rem] text-ink-soft font-body truncate" title={h.prompt}>
+                  {h.prompt || '（无提示词）'}
+                </div>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
     </div>
   );
 }

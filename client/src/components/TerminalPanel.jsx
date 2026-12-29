@@ -10,6 +10,7 @@ import {
 import { ArrowDownToLine, Check, Plus, Server, X } from './Icon.jsx';
 import { usePanelScope } from './PanelScopeContext.jsx';
 import { useStore } from '../stores/sessionStore.js';
+import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import {
   stripTerminalAnsi,
   extractTerminalLines,
@@ -624,9 +625,56 @@ export function TerminalPanel() {
   }, [connect, send]);
 
   const alive = state === 'live';
+  // r349 M8: 宽屏多终端实例时支持左侧实例清单栏可拖拽调节宽度（subTermW，110–300px，双击复位 148px）
+  const termRootRef = useRef(null);
+  const [termPanelW, setTermPanelW] = useState(0);
+  const [termListW, setTermListW] = useState(() => getLayoutDim('subTermW', 148));
+  useEffect(() => {
+    const el = termRootRef.current;
+    if (!el) return undefined;
+    const measure = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      const w = Math.round(el.clientWidth || 0);
+      if (w > 0) setTermPanelW((prev) => (prev === w ? prev : w));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    window.addEventListener('cgui:resize-end', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', measure);
+    };
+  }, []);
+  useEffect(() => {
+    const onReset = () => {
+      setTermListW(148);
+      termRootRef.current?.style?.setProperty('--cgui-dim-sub-term-w', '148px');
+    };
+    window.addEventListener('cgui:layout-dims-reset', onReset);
+    return () => window.removeEventListener('cgui:layout-dims-reset', onReset);
+  }, []);
+  const termSplitDrag = useBoundaryDrag({
+    axis: 'x',
+    dimKey: 'subTermW',
+    cssVar: '--cgui-dim-sub-term-w',
+    targetRef: termRootRef,
+    min: 110,
+    max: 300,
+    defaultValue: 148,
+    getStartValue: () => termListW,
+    onCommit: (nextW) => setTermListW(nextW),
+    onReset: (defW) => setTermListW(defW),
+  });
+  const showSideInstanceList = tabs.length > 1 && termPanelW >= 500;
 
   return (
-    <div className="flex flex-col h-full min-h-0">
+    <div
+      ref={termRootRef}
+      style={{ '--cgui-dim-sub-term-w': `${termListW}px` }}
+      className="flex flex-col h-full min-h-0"
+    >
       {/* 标签条:与编辑器同款(标签 + ✕ + 尾部 +);连接级状态在条右侧 */}
       <div className="flex items-center gap-1 px-2 py-1 border-b border-canvas-deep shrink-0 overflow-x-auto">
         {tabs.map((t, i) => (
@@ -717,15 +765,48 @@ export function TerminalPanel() {
         </div>
       )}
       {/* 每个 tab 常驻 DOM(隐藏而非卸载,滚回/状态不丢);fit 只在显示时做 */}
-      <div ref={stageRef} className="flex-1 min-h-0 relative">
-        {tabs.map((t) => (
-          <div
-            key={t.id}
-            ref={(el) => { hostRefs.current.set(t.id, el); }}
-            className="absolute inset-0 px-1.5 py-1 overflow-hidden"
-            style={{ display: t.id === activeId && state !== 'unavailable' ? 'block' : 'none' }}
-          />
-        ))}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        {showSideInstanceList && (
+          <>
+            <div
+              style={{ width: 'var(--cgui-dim-sub-term-w, 148px)' }}
+              className="shrink-0 min-w-0 overflow-y-auto border-r border-canvas-deep/60 bg-canvas-warm/30 p-1.5 space-y-1"
+            >
+              <div className="px-1.5 py-0.5 text-[0.6875rem] font-body text-ink-faint">终端实例（{tabs.length}）</div>
+              {tabs.map((t, i) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => goActive(t.id)}
+                  className={`w-full flex items-center gap-1.5 px-2 py-1 rounded-md text-left text-[0.75rem] font-body truncate transition-colors ${
+                    t.id === activeId ? 'cgui-cds-soft bg-[var(--cgui-sidebar-active)] text-ink font-medium' : 'text-ink-muted hover:bg-canvas-warm'
+                  }`}
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${t.exited ? 'bg-ink-ghost' : 'bg-green-500'}`} />
+                  <span className="truncate flex-1">{t.sshLabel || `终端 ${i + 1}`}</span>
+                </button>
+              ))}
+            </div>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              data-testid="sub-panel-resizer"
+              title="拖动调整终端实例栏宽度（双击复位）"
+              className="cgui-sub-resizer-v"
+              {...termSplitDrag.handleProps}
+            />
+          </>
+        )}
+        <div ref={stageRef} className="flex-1 min-w-0 min-h-0 relative">
+          {tabs.map((t) => (
+            <div
+              key={t.id}
+              ref={(el) => { hostRefs.current.set(t.id, el); }}
+              className="absolute inset-0 px-1.5 py-1 overflow-hidden"
+              style={{ display: t.id === activeId && state !== 'unavailable' ? 'block' : 'none' }}
+            />
+          ))}
+        </div>
       </div>
       {/* 终端上下文注入提示（无可用会话/无输出时内联提示，绝不跨会话错填） */}
       {state !== 'unavailable' && injectNotice && (

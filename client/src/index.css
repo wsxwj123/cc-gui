@@ -4288,3 +4288,293 @@ html[data-home-motion="reduced"] .cgui-todo-strike::after {
   animation: none;
   transform: scaleX(1);
 }
+
+/* ── r349 M7: 72 态活态四季气象版画首页 & 单行折线点展 30 天热力图 ─────────── */
+:root {
+  --hatch-cut: #383838;
+  --hatch-cut-soft: #5C5C5C;
+  --heat-0: color-mix(in srgb, var(--color-ink) 6%, transparent);
+  --heat-1: color-mix(in srgb, var(--cgui-brand) 22%, transparent);
+  --heat-2: color-mix(in srgb, var(--cgui-brand) 44%, transparent);
+  --heat-3: color-mix(in srgb, var(--cgui-brand) 70%, transparent);
+  --heat-4: color-mix(in srgb, var(--cgui-brand) 94%, transparent);
+}
+:root[data-cgui-theme$="-dark"] {
+  --hatch-cut: #3C3C3C;
+  --hatch-cut-soft: #585858;
+  --heat-0: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  --heat-1: color-mix(in srgb, var(--cgui-brand) 24%, transparent);
+  --heat-2: color-mix(in srgb, var(--cgui-brand) 46%, transparent);
+  --heat-3: color-mix(in srgb, var(--cgui-brand) 72%, transparent);
+  --heat-4: color-mix(in srgb, var(--cgui-brand) 95%, transparent);
+}
+
+/* 首页滚动容器：稳定滚动条槽位防 Windows/经典滚动条切换抖动 */
+.cgui-home-scroll-shell {
+  scrollbar-gutter: stable;
+}
+
+/* 首页单行折线点展热力图：外层 drawer 自身零 margin-top，顶距内收于 inner padding-top */
+.cgui-home-usage-drawer {
+  width: 100%;
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  margin-top: 0;
+  transition: grid-template-rows 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
+}
+.cgui-home-usage-drawer[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.cgui-home-usage-drawer-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+.cgui-home-heat-cell {
+  aspect-ratio: 1 / 1;
+  border-radius: 4px;
+  background: var(--heat-0);
+  transition: transform 140ms ease;
+}
+.cgui-home-heat-cell[data-level="1"] { background: var(--heat-1); }
+.cgui-home-heat-cell[data-level="2"] { background: var(--heat-2); }
+.cgui-home-heat-cell[data-level="3"] { background: var(--heat-3); }
+.cgui-home-heat-cell[data-level="4"] { background: var(--heat-4); }
+.cgui-home-heat-cell[data-recent="true"] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cgui-brand) 42%, transparent);
+}
+.cgui-home-heat-cell:hover {
+  transform: scale(1.14);
+}
+
+/* 12 景 × 6 天气活态微动效（纯 transform + opacity，互质慢周期） */
+@keyframes scGlowBreath {
+  0%, 100% { opacity: 0.84; transform: scale(0.975); }
+  50% { opacity: 1; transform: scale(1.04); }
+}
+@keyframes scCloudDriftA {
+  0%, 100% { transform: translateX(-3.5px); }
+  50% { transform: translateX(4.8px); }
+}
+@keyframes scCloudDriftB {
+  0%, 100% { transform: translateX(3.8px); }
+  50% { transform: translateX(-4.2px); }
+}
+@keyframes scCutDriftA {
+  0%, 100% { transform: translateX(-2.6px); }
+  50% { transform: translateX(3.4px); }
+}
+@keyframes scCutDriftB {
+  0%, 100% { transform: translateX(2.4px); }
+  50% { transform: translateX(-3.0px); }
+}
+@keyframes scMistDrift {
+  0%, 100% { transform: translateX(-3.2px); opacity: 0.82; }
+  50% { transform: translateX(3.8px); opacity: 1; }
+}
+@keyframes scRippleA {
+  0%, 100% { transform: translateX(-2.2px); opacity: 0.62; }
+  50% { transform: translateX(2.6px); opacity: 1; }
+}
+@keyframes scRippleB {
+  0%, 100% { transform: translateX(2.4px); opacity: 0.96; }
+  50% { transform: translateX(-2.2px); opacity: 0.56; }
+}
+@keyframes scBirdGlideA {
+  0%, 100% { transform: translate(-2.6px, 0.8px); }
+  50% { transform: translate(3.0px, -1.8px); }
+}
+@keyframes scBirdGlideB {
+  0%, 100% { transform: translate(2.2px, -1.0px); }
+  50% { transform: translate(-2.4px, 1.4px); }
+}
+@keyframes scBirdWing {
+  0%, 100% { transform: scaleY(1); }
+  46% { transform: scaleY(0.84); }
+  72% { transform: scaleY(1.04); }
+}
+@keyframes scGeeseFlight {
+  0%, 100% { transform: translate(-4.2px, 1.4px); }
+  50% { transform: translate(4.8px, -1.8px); }
+}
+@keyframes scPetalFallA {
+  0%   { opacity: 0; transform: translate(3px, -9px) rotate(-8deg); }
+  16%  { opacity: 0.92; }
+  52%  { opacity: 0.88; transform: translate(-4.5px, 1px) rotate(12deg); }
+  84%  { opacity: 0.72; }
+  100% { opacity: 0; transform: translate(2.5px, 12px) rotate(-6deg); }
+}
+@keyframes scPetalFallB {
+  0%   { opacity: 0; transform: translate(-3px, -8px) rotate(10deg); }
+  18%  { opacity: 0.86; }
+  55%  { opacity: 0.82; transform: translate(4.5px, 2px) rotate(-14deg); }
+  85%  { opacity: 0.65; }
+  100% { opacity: 0; transform: translate(-2px, 11px) rotate(8deg); }
+}
+@keyframes scPetalWind {
+  0%   { opacity: 0; transform: translate(-12px, -6px) rotate(-18deg); }
+  16%  { opacity: 0.92; }
+  55%  { opacity: 0.88; transform: translate(8px, 1px) rotate(20deg); }
+  86%  { opacity: 0.68; }
+  100% { opacity: 0; transform: translate(24px, 7px) rotate(36deg); }
+}
+@keyframes scSnowFallA {
+  0%   { opacity: 0; transform: translate(1.8px, -11px); }
+  18%  { opacity: 0.92; }
+  54%  { opacity: 0.86; transform: translate(-2.8px, 2px); }
+  84%  { opacity: 0.76; }
+  100% { opacity: 0; transform: translate(1.4px, 15px); }
+}
+@keyframes scSnowFallB {
+  0%   { opacity: 0; transform: translate(-2.2px, -12px); }
+  20%  { opacity: 0.88; }
+  58%  { opacity: 0.82; transform: translate(3.0px, 1px); }
+  86%  { opacity: 0.70; }
+  100% { opacity: 0; transform: translate(-1.8px, 14px); }
+}
+@keyframes scBranchSway {
+  0%, 100% { transform: rotate(-1.15deg); }
+  50% { transform: rotate(1.1deg); }
+}
+@keyframes scBranchWind {
+  0%, 100% { transform: rotate(-2.4deg); }
+  50% { transform: rotate(2.6deg); }
+}
+@keyframes scPineSway {
+  0%, 100% { transform: rotate(-0.95deg); }
+  50% { transform: rotate(1.05deg); }
+}
+@keyframes scPineWind {
+  0%, 100% { transform: rotate(-2.0deg); }
+  50% { transform: rotate(2.6deg); }
+}
+@keyframes scStarTwinkle {
+  0%, 100% { opacity: 0.28; transform: scale(0.88); }
+  50% { opacity: 0.98; transform: scale(1.10); }
+}
+@keyframes scFireflyPathA {
+  0%, 100% { opacity: 0.16; transform: translate(0px, 0px) scale(0.86); }
+  28% { opacity: 0.96; transform: translate(4.2px, -3.6px) scale(1.12); }
+  62% { opacity: 0.34; transform: translate(1.6px, -6.2px) scale(0.94); }
+  82% { opacity: 0.88; transform: translate(-2.8px, -2.4px) scale(1.06); }
+}
+@keyframes scFireflyPathB {
+  0%, 100% { opacity: 0.20; transform: translate(0px, 0px) scale(0.88); }
+  34% { opacity: 0.92; transform: translate(-4.6px, -3.0px) scale(1.10); }
+  68% { opacity: 0.26; transform: translate(-1.4px, -5.8px) scale(0.92); }
+  86% { opacity: 0.86; transform: translate(2.6px, -1.8px) scale(1.05); }
+}
+@keyframes scFireflyPathC {
+  0%, 100% { opacity: 0.14; transform: translate(0px, 0px) scale(0.85); }
+  40% { opacity: 0.98; transform: translate(3.0px, -4.8px) scale(1.14); }
+  74% { opacity: 0.30; transform: translate(-3.4px, -3.4px) scale(0.94); }
+}
+@keyframes scLampHalo {
+  0%, 100% { opacity: 0.68; transform: scale(0.90); }
+  45% { opacity: 1; transform: scale(1.16); }
+  72% { opacity: 0.82; transform: scale(1.02); }
+}
+@keyframes scLampCore {
+  0%, 100% { opacity: 0.84; transform: scale(0.94); }
+  38% { opacity: 1; transform: scale(1.08); }
+  68% { opacity: 0.90; transform: scale(0.98); }
+}
+@keyframes scWeatherCloudA {
+  0%, 100% { transform: translateX(-8px); opacity: 0.86; }
+  50% { transform: translateX(10px); opacity: 1; }
+}
+@keyframes scWeatherCloudB {
+  0%, 100% { transform: translateX(9px); opacity: 0.96; }
+  50% { transform: translateX(-9px); opacity: 0.78; }
+}
+@keyframes scRainStreak {
+  0%   { opacity: 0; transform: translate(7px, -15px); }
+  18%  { opacity: 0.82; }
+  74%  { opacity: 0.68; }
+  100% { opacity: 0; transform: translate(-11px, 24px); }
+}
+@keyframes scRainRipple {
+  0%   { opacity: 0; transform: scale(0.38); }
+  24%  { opacity: 0.72; }
+  100% { opacity: 0; transform: scale(1.75); }
+}
+@keyframes scFogBandA {
+  0%, 100% { transform: translateX(-11px); opacity: 0.78; }
+  50% { transform: translateX(13px); opacity: 0.98; }
+}
+@keyframes scFogBandB {
+  0%, 100% { transform: translateX(12px); opacity: 0.92; }
+  50% { transform: translateX(-10px); opacity: 0.72; }
+}
+@keyframes scWindStream {
+  0%   { opacity: 0; transform: translateX(-22px); stroke-dashoffset: 72; }
+  20%  { opacity: 0.85; }
+  68%  { opacity: 0.72; }
+  100% { opacity: 0; transform: translateX(28px); stroke-dashoffset: -72; }
+}
+
+.cgui-home-emblem .sc-anim-glow { transform-box: fill-box; transform-origin: center; animation: scGlowBreath 10.7s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-cloud-a { animation: scCloudDriftA 16.7s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-cloud-b { animation: scCloudDriftB 19.3s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-cut-a { animation: scCutDriftA 15.7s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-cut-b { animation: scCutDriftB 21.1s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-mist-a { animation: scMistDrift 17.9s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-mist-b { animation: scMistDrift 21.7s ease-in-out infinite reverse; }
+.cgui-home-emblem .sc-anim-ripple-a { animation: scRippleA 7.3s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-ripple-b { animation: scRippleB 9.7s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-ripple-c { animation: scRippleA 11.3s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-bird-a { animation: scBirdGlideA 9.7s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-bird-b { animation: scBirdGlideB 11.3s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-wing { transform-box: fill-box; transform-origin: center; animation: scBirdWing 6.7s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-geese { animation: scGeeseFlight 15.7s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-petal-a { transform-box: fill-box; transform-origin: center; animation: scPetalFallA 12.7s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-petal-b { transform-box: fill-box; transform-origin: center; animation: scPetalFallB 15.1s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-snow-a { animation: scSnowFallA 10.9s linear infinite; }
+.cgui-home-emblem .sc-anim-snow-b { animation: scSnowFallB 13.7s linear infinite; }
+.cgui-home-emblem .sc-anim-branch { transform-box: fill-box; transform-origin: 100% 62%; animation: scBranchSway 13.1s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-pine { transform-box: fill-box; transform-origin: 50% 100%; animation: scPineSway 11.7s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-twinkle { transform-box: fill-box; transform-origin: center; animation: scStarTwinkle 7.9s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-ff-a { transform-box: fill-box; transform-origin: center; animation: scFireflyPathA 7.9s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-ff-b { transform-box: fill-box; transform-origin: center; animation: scFireflyPathB 9.7s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-ff-c { transform-box: fill-box; transform-origin: center; animation: scFireflyPathC 11.3s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-lamp-halo { transform-box: fill-box; transform-origin: center; animation: scLampHalo 9.1s ease-in-out infinite; }
+.cgui-home-emblem .sc-anim-lamp-core { transform-box: fill-box; transform-origin: center; animation: scLampCore 6.3s ease-in-out infinite; }
+.cgui-home-emblem .sc-w-cloud-a { animation: scWeatherCloudA 18.7s ease-in-out infinite; }
+.cgui-home-emblem .sc-w-cloud-b { animation: scWeatherCloudB 23.3s ease-in-out infinite; }
+.cgui-home-emblem .sc-w-rain { animation: scRainStreak 2.4s linear infinite; }
+.cgui-home-emblem .sc-w-ripple { transform-box: fill-box; transform-origin: center; animation: scRainRipple 4.1s ease-out infinite; }
+.cgui-home-emblem .sc-w-fog-a { animation: scFogBandA 19.7s ease-in-out infinite; }
+.cgui-home-emblem .sc-w-fog-b { animation: scFogBandB 24.1s ease-in-out infinite; }
+.cgui-home-emblem .sc-w-wind { animation: scWindStream 5.9s ease-in-out infinite; }
+
+/* 风态加速选择器严格限定于 [data-testid="home-emblem"][data-weather="wind"]，不污染全局 */
+[data-testid="home-emblem"][data-weather="wind"] .sc-anim-cloud-a { animation-duration: 9.7s !important; }
+[data-testid="home-emblem"][data-weather="wind"] .sc-anim-cloud-b { animation-duration: 11.3s !important; }
+[data-testid="home-emblem"][data-weather="wind"] .sc-anim-petal-a,
+[data-testid="home-emblem"][data-weather="wind"] .sc-anim-petal-b {
+  animation-name: scPetalWind !important;
+  animation-duration: 7.9s !important;
+}
+[data-testid="home-emblem"][data-weather="wind"] .sc-anim-branch {
+  animation-name: scBranchWind !important;
+  animation-duration: 6.7s !important;
+}
+[data-testid="home-emblem"][data-weather="wind"] .sc-anim-pine {
+  animation-name: scPineWind !important;
+  animation-duration: 6.3s !important;
+}
+
+/* 静默定格开关 & 系统减弱动效：版画与古诗词同步静帧 */
+html[data-home-motion="reduced"] [data-testid="home-emblem"] *,
+html[data-home-motion="reduced"] .cgui-poetry-line {
+  animation: none !important;
+  transition-duration: 0.001s !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-testid="home-emblem"] *,
+  .cgui-poetry-line {
+    animation: none !important;
+    transition-duration: 0.001s !important;
+  }
+}

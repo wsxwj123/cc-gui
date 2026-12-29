@@ -138,10 +138,12 @@ export function GoalBar({ goal, onSend, permKey = 'global' }) {
                 className="shrink-0 p-1 rounded hover:bg-canvas-deep/40 text-ink-muted hover:text-accent transition-colors">
                 <Pencil size={11} />
               </button>
-              <button onClick={handleClear} title="清除目标（发送 /goal clear）"
+              <button onClick={handleClear} title="停止目标（发送 /goal clear）"
+                aria-label="停止目标"
                 data-cgui="goal-clear"
-                className="shrink-0 p-1 rounded hover:bg-canvas-deep/40 text-ink-muted hover:text-red-500 transition-colors">
+                className="shrink-0 px-1.5 py-0.5 rounded hover:bg-canvas-deep/40 text-ink-muted hover:text-red-500 transition-colors inline-flex items-center gap-1 text-[0.75rem] font-body">
                 <Trash2 size={11} />
+                <span>停止</span>
               </button>
             </>
           )}

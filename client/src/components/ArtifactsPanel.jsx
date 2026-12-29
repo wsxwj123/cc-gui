@@ -42,6 +42,7 @@ import {
   SelectionCommentZone,
 } from './InlineCommentLayer.jsx';
 import { Splitter, useResizable } from '../hooks/useResizable.jsx';
+import { getLayoutDim, setLayoutDim } from '../hooks/useBoundaryDrag.js';
 import { copyText } from '../utils/clipboard.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
@@ -605,7 +606,7 @@ export function ArtifactsPanel() {
   // 读取可能由外部事件在面板挂载前写入的待定位目标与实时流快照
   useEffect(() => {
     const pending = window.__cguiPendingArtifactSelect;
-    if (pending && pending.artifactId) {
+    if (pending && (pending.artifactId || pending.filePath || pending.relPath || pending.title)) {
       pendingSelectRef.current = { ...pending };
       delete window.__cguiPendingArtifactSelect;
     }
@@ -696,10 +697,13 @@ export function ArtifactsPanel() {
   useEffect(() => {
     const onSelect = (e) => {
       const d = e?.detail;
-      if (!d || !d.artifactId) return;
+      if (!d || (!d.artifactId && !d.filePath && !d.relPath && !d.title)) return;
       pendingSelectRef.current = {
         sessionId: d.sessionId || null,
-        artifactId: d.artifactId,
+        artifactId: d.artifactId || null,
+        filePath: d.filePath || '',
+        relPath: d.relPath || '',
+        title: d.title || '',
         version: Number.isInteger(d.version) && d.version >= 1 ? d.version : null,
       };
       delete window.__cguiPendingArtifactSelect;
@@ -851,19 +855,36 @@ export function ArtifactsPanel() {
     return [...extraDrafts, ...serverArtifacts];
   }, [serverArtifacts, streamDrafts]);
 
-  // ── 消费待定位 cgui:artifacts-select 目标 ───────────────────────────────
+  // ── 消费待定位 cgui:artifacts-select 目标（支持 artifactId 与 filePath/relPath/title 精准定位）──
   useEffect(() => {
     const pending = pendingSelectRef.current;
-    if (!pending || !pending.artifactId) return;
+    if (!pending || (!pending.artifactId && !pending.filePath && !pending.relPath && !pending.title)) return;
     if (pending.sessionId && effectiveSid && pending.sessionId !== effectiveSid) return;
 
-    const hit = mergedArtifacts.find((a) => a.id === pending.artifactId);
+    const normPath = (p) => String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const targetFp = normPath(pending.filePath);
+    const targetRel = normPath(pending.relPath);
+    const targetTitle = String(pending.title || '').trim().toLowerCase();
+
+    const hit = pending.artifactId
+      ? mergedArtifacts.find((a) => a.id === pending.artifactId)
+      : mergedArtifacts.find((a) => {
+        const aFp = normPath(a.filePath);
+        const aRel = normPath(a.relPath || a.relativePath || '');
+        const aTitle = String(a.title || a.name || '').trim().toLowerCase();
+        if (targetFp && aFp && (aFp === targetFp || (targetRel && aFp.endsWith(`/${targetRel}`)) || (aRel && targetFp.endsWith(`/${aRel}`)))) return true;
+        if (targetRel && (aRel === targetRel || (aFp && aFp.endsWith(`/${targetRel}`)))) return true;
+        if (targetTitle && aTitle && aTitle === targetTitle) return true;
+        return false;
+      });
+
     if (hit) {
       pendingSelectRef.current = null;
       if (!matchesFilter(hit, activeFilter)) {
         setActiveFilter('all');
       }
       userPickedViewModeRef.current = false;
+      selectedArtifactIdRef.current = hit.id;
       setSelectedArtifactId(hit.id);
       const targetV = pending.version
         && Array.isArray(hit.versions)
@@ -887,20 +908,23 @@ export function ArtifactsPanel() {
     [mergedArtifacts, activeFilter],
   );
 
-  // 确保选中态有效（仅在无 pendingSelect 时自动选中可见首项）
+  // 确保选中态有效（仅在无 pendingSelect 时自动选中可见首项；用 ref 感知同帧刚完成的 pendingSelect）
   useEffect(() => {
     if (pendingSelectRef.current) return;
     if (filteredArtifacts.length === 0) {
       if (selectedArtifactId !== null) {
+        selectedArtifactIdRef.current = null;
         setSelectedArtifactId(null);
         setSelectedVersion(null);
       }
       return;
     }
-    const stillVisible = filteredArtifacts.find((a) => a.id === selectedArtifactId);
+    const effectiveSelectedId = selectedArtifactIdRef.current ?? selectedArtifactId;
+    const stillVisible = filteredArtifacts.find((a) => a.id === effectiveSelectedId);
     if (!stillVisible) {
       const first = filteredArtifacts[0];
       userPickedViewModeRef.current = false;
+      selectedArtifactIdRef.current = first.id;
       setSelectedArtifactId(first.id);
       setSelectedVersion(first.latestVersion || 1);
       const vMeta = Array.isArray(first.versions)
@@ -1246,7 +1270,7 @@ export function ArtifactsPanel() {
     : MAX_LIST_HEIGHT;
 
   const [listWidth, onListWidthDrag, resetListWidth, isListWidthDragging] = useResizable({
-    initial: DEFAULT_LIST_WIDTH,
+    initial: getLayoutDim('subArtListW', DEFAULT_LIST_WIDTH),
     min: MIN_LIST_WIDTH,
     max: dynamicMaxListWidth,
     axis: 'x',
@@ -1254,7 +1278,7 @@ export function ArtifactsPanel() {
     targetRef: listPaneRef,
   });
   const [tocWidth, onTocWidthDrag, resetTocWidth, isTocWidthDragging] = useResizable({
-    initial: DEFAULT_TOC_WIDTH,
+    initial: getLayoutDim('subArtTocW', DEFAULT_TOC_WIDTH),
     min: MIN_TOC_WIDTH,
     max: dynamicMaxTocWidth,
     axis: 'x',
@@ -1269,6 +1293,23 @@ export function ArtifactsPanel() {
     storageKey: LIST_HEIGHT_STORAGE_KEY,
     targetRef: listPaneRef,
   });
+
+  // r349 M8: 同步持久化至 cgui-layout-dims-v1（subArtListW / subArtTocW）并响应一键重置列宽
+  useEffect(() => {
+    setLayoutDim('subArtListW', listWidth);
+  }, [listWidth]);
+  useEffect(() => {
+    setLayoutDim('subArtTocW', tocWidth);
+  }, [tocWidth]);
+  useEffect(() => {
+    const onResetAll = () => {
+      resetListWidth();
+      resetTocWidth();
+      resetListHeight();
+    };
+    window.addEventListener('cgui:layout-dims-reset', onResetAll);
+    return () => window.removeEventListener('cgui:layout-dims-reset', onResetAll);
+  }, [resetListWidth, resetTocWidth, resetListHeight]);
 
   const effectiveListWidth = Math.max(MIN_LIST_WIDTH, Math.min(dynamicMaxListWidth, listWidth));
   const effectiveTocWidth = Math.max(MIN_TOC_WIDTH, Math.min(dynamicMaxTocWidth, tocWidth));

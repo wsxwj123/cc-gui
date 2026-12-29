@@ -193,6 +193,21 @@ function migrateLegacyDims(storage) {
   return migrated;
 }
 
+function serializeCleanDims(clean) {
+  const plain = {};
+  for (const key of SCALAR_DIM_KEYS) {
+    if (Object.hasOwn(clean, key)) plain[key] = clean[key];
+  }
+  if (Object.hasOwn(clean, 'paneWeights') && clean.paneWeights) {
+    const pwPlain = {};
+    for (const k of PANE_WEIGHT_COUNTS) {
+      if (Object.hasOwn(clean.paneWeights, k)) pwPlain[k] = clean.paneWeights[k];
+    }
+    if (Object.keys(pwPlain).length > 0) plain.paneWeights = pwPlain;
+  }
+  return JSON.stringify(plain);
+}
+
 export function readLayoutDims(storage = defaultStorage()) {
   if (!storage) return Object.create(null);
   try {
@@ -201,8 +216,14 @@ export function readLayoutDims(storage = defaultStorage()) {
       return migrateLegacyDims(storage);
     }
     const parsed = JSON.parse(raw);
-    return sanitizeLayoutDims(parsed);
+    const clean = sanitizeLayoutDims(parsed);
+    const serialized = serializeCleanDims(clean);
+    if (serialized !== raw) {
+      try { storage.setItem(STORAGE_KEY_LAYOUT_DIMS, serialized); } catch {}
+    }
+    return clean;
   } catch {
+    try { storage.setItem(STORAGE_KEY_LAYOUT_DIMS, '{}'); } catch {}
     return Object.create(null);
   }
 }
@@ -211,18 +232,7 @@ export function writeLayoutDims(dims, storage = defaultStorage()) {
   const clean = sanitizeLayoutDims(dims);
   if (!storage) return clean;
   try {
-    const plain = {};
-    for (const key of SCALAR_DIM_KEYS) {
-      if (Object.hasOwn(clean, key)) plain[key] = clean[key];
-    }
-    if (Object.hasOwn(clean, 'paneWeights') && clean.paneWeights) {
-      const pwPlain = {};
-      for (const k of PANE_WEIGHT_COUNTS) {
-        if (Object.hasOwn(clean.paneWeights, k)) pwPlain[k] = clean.paneWeights[k];
-      }
-      if (Object.keys(pwPlain).length > 0) plain.paneWeights = pwPlain;
-    }
-    storage.setItem(STORAGE_KEY_LAYOUT_DIMS, JSON.stringify(plain));
+    storage.setItem(STORAGE_KEY_LAYOUT_DIMS, serializeCleanDims(clean));
   } catch {}
   return clean;
 }

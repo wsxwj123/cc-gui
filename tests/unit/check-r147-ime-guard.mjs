@@ -166,6 +166,7 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/VisualAnnotationCanvas.jsx', what: '可视化画布就地批注气泡输入框(r347)', anchor: 'data-testid="visual-anno-bubble-input"', action: 'commitBubbleNote()' },
   { file: 'client/src/components/MarkdownBlockComment.jsx', what: 'Markdown 块级内嵌评论卡输入框(r347)', anchor: 'data-testid="inline-comment-input"', action: 'submitBlockComment()' },
   { file: 'client/src/components/SettingsPanel.jsx', what: '居中悬浮设置中心跨 6 组 18 项搜索输入框(r349)', anchor: 'data-testid="settings-search"', action: 'jumpFirstSearchHit()' },
+  { file: 'client/src/App.jsx', what: '外观→界面首页实时天气城市输入框(r349)', anchor: 'data-testid="home-weather-city-input"', action: 'commitHomeWeatherCity()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';

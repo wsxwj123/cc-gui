@@ -409,7 +409,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   const todoTotal = Array.isArray(todos) ? todos.length : 0;
   const todoDone = todoTotal > 0 ? todos.filter((t) => t.status === 'completed').length : 0;
   const visibleQueueCount = queueItems.filter((q) => !q.hidden && !isSteeringItem(q)).length;
-  const isActiveGoal = Boolean(goal && goal.text && !goal.met);
+  const isActiveGoal = Boolean(goal && !goal.met);
 
   // r349 M3: 监听一键重置列宽，同步恢复默认输入框高度
   useEffect(() => {
@@ -933,7 +933,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   const hasVisiblePerm = !permFolded && pendingPermCount > 0;
   const hasVisibleXs = !chatMode && !xsFolded && xsCount > 0;
   const hasVisibleTodoOrPlan = !chatMode && !todoFolded && (todoTotal > 0 || visiblePlanCount > 0);
-  const hasVisibleGoal = (!chatMode && !goalFolded && !!goal) || (chatMode && isActiveGoal);
+  const hasVisibleGoal = ((!chatMode && !!goal) || (chatMode && isActiveGoal)) && !goalFolded;
   const hasVisibleMonitor = !chatMode && monitorOpen;
   const hasAnyDrawerContent = hasVisiblePerm || hasVisibleXs || hasVisibleTodoOrPlan || hasVisibleGoal || hasVisibleMonitor || hasVisibleQueue;
 
@@ -1448,8 +1448,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
             </div>
           )}
 
-          {/* 纯聊天模式下若存在活跃 /goal 循环，保留最小可控停止入口防失控 */}
-          {chatMode && isActiveGoal && (
+          {/* 纯聊天模式下若存在活跃 /goal 循环，点击「目标」胶囊后在向上抽屉中显露停止入口防失控 */}
+          {chatMode && isActiveGoal && !goalFolded && (
             <GoalBar key={`goal-pure-${permKey || 'global'}`} permKey={permKey || 'global'} goal={goal} onSend={onSend} />
           )}
 
@@ -1589,7 +1589,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 </span>
               </button>
             )}
-            {!chatMode && goal && (
+            {((!chatMode && goal) || (chatMode && isActiveGoal)) && (
               <button
                 type="button"
                 onClick={() => {

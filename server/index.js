@@ -46,6 +46,7 @@ import remoteControlRoutes from './routes/remote-control.js';
 import workspaceTrustRoutes from './routes/workspace-trust.js';
 import { ensureTrustInit } from './services/workspace-trust.js';
 import prefsRoutes, { readXsEnabledSync } from './routes/prefs.js';
+import homeWeatherRoutes from './routes/home-weather.js';
 import mediaRoutes, { mediaBodyErrorHandler } from './routes/media.js';
 import cliCheckRoutes from './routes/cli-check.js';
 import diagnosticsRoutes from './routes/diagnostics.js';
@@ -821,6 +822,7 @@ app.use('/api', filesRoutes);
 app.use('/api', remoteControlRoutes);
 app.use('/api', workspaceTrustRoutes); // r249a 信任此工作区
 app.use('/api', prefsRoutes);
+app.use('/api', homeWeatherRoutes);
 app.use('/api', mediaRoutes);
 app.use('/api', cliCheckRoutes);
 app.use('/api', diagnosticsRoutes);
@@ -1187,6 +1189,13 @@ app.use((err, req, res, next) => {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.setHeader('Pragma', 'no-cache');
       return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: 'enabled 必须是布尔值' });
+    }
+  }
+  if (matchesApiPrefix(req, '/api/prefs/home-weather')) {
+    if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err?.status === 400)) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: '请求体必须为合法 JSON 对象' });
     }
   }
   if (err?.cguiOriginBlocked && isCliInstallerOrOnboardingReq(req)) {

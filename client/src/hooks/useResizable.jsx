@@ -136,6 +136,7 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, dimKey
     const prevInlinePrio = el ? el.style.getPropertyPriority(prop) : '';
     if (!hasLiveSlot) setIsDragging(true);
     const resizeSession = beginResizeSession({ cursor: axis === 'x' ? 'col-resize' : 'row-resize' });
+    showDragBadge(`${latest} px`, lastClientX, lastClientY);
 
     const flushFrame = () => {
       rafId = 0;
@@ -156,7 +157,10 @@ export function useResizable({ initial, min, max, axis = 'x', storageKey, dimKey
       const rawDelta = (axis === 'x' ? ev.clientX : ev.clientY) - startCoord;
       const delta = rawDelta / zoom;
       const next = clamp(Math.round(startSize + (invert ? -delta : delta)));
-      if (next === latest) return;
+      if (next === latest) {
+        showDragBadge(`${latest} px`, lastClientX, lastClientY);
+        return;
+      }
       moved = true;
       latest = next;
       if (!rafId) rafId = requestAnimationFrame(flushFrame);

@@ -234,12 +234,14 @@ assert.match(guardCss, /artifact-dock.*canvas/);
 
   assert.match(app, /testId="sidebar-resizer"/);
   assert.match(app, /testId="pane-split-resizer"/);
-  assert.match(app, /const startResize = \(leftIdx, rightIdx\) => \(e\) => \{\s*if \(e\.button !== 0 \|\| e\.ctrlKey\) return;/);
-  assert.match(resizable, /const onMouseDown = useCallback\(\(e\) => \{\s*if \(e\.button !== 0 \|\| e\.ctrlKey\) return;/);
-  assert.match(resizable, /const handleDown = useCallback\(\(e\) => \{\s*if \(e\.button !== 0 \|\| e\.ctrlKey\) return;/);
-  assert.match(layoutBudget, /const onRightPanelDrag = useCallback\(\(e\) => \{\s*if \(e\.button !== 0 \|\| e\.ctrlKey\) return;/);
+  assert.match(app, /const startResize = \(leftIdx, rightIdx\) => \(e\) => \{\s*if \(e\.pointerType !== 'touch' && \(e\.button !== 0 \|\| e\.ctrlKey\)\) return;/);
+  assert.match(resizable, /const onMouseDown = useCallback\(\(e\) => \{\s*if \(e\.pointerType !== 'touch' && \(e\.button !== 0 \|\| e\.ctrlKey\)\) return;/);
+  assert.match(resizable, /const handleDown = useCallback\(\(e\) => \{\s*if \(e\.pointerType !== 'touch' && \(e\.button !== 0 \|\| e\.ctrlKey\)\) return;/);
+  assert.match(layoutBudget, /const onRightPanelDrag = useCallback\(\(e\) => \{\s*if \(e\.pointerType !== 'touch' && \(e\.button !== 0 \|\| e\.ctrlKey\)\) return;/);
   assert.match(handles, /if \(e\.pointerType !== 'touch' && \(e\.button !== 0 \|\| e\.ctrlKey\)\) return;/);
   assert.match(quickPanels, /if \(e\.pointerType !== 'touch' && \(e\.button !== 0 \|\| e\.ctrlKey\)\) return;/);
+  const boundaryDrag = readFileSync(join(ROOT, 'client/src/hooks/useBoundaryDrag.js'), 'utf8');
+  assert.match(boundaryDrag, /if \(e\.pointerType !== 'touch' && \(e\.button !== 0 \|\| e\.ctrlKey\)\) return;/);
   assert.match(skins, /ensureResizeStylesOnTop\(\)/);
   assert.match(skins, /'data-cgui-resizing'/);
   assert.match(handles, /hasAttribute\('data-cgui-resizing'\)/);
@@ -264,7 +266,7 @@ assert.match(guardCss, /artifact-dock.*canvas/);
     'client/src/components/ArtifactsPanel.jsx',
     'client/src/components/TerminalPanel.jsx',
     'client/src/components/HomeUsage.jsx',
-    'client/src/components/WebPreviewPanel.jsx',
+    'client/src/components/WorkBrowserPanel.jsx',
     'client/src/genui/upstream/EChartNode.tsx',
     'client/src/genui/upstream/scene3d-core.ts',
   ]) {

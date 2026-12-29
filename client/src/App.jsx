@@ -175,10 +175,13 @@ import {
 import { mergeProviderLists, rowIsCurrent, parseAvatar, searchMarks } from './utils/providerList.js';
 import { UsagePanel } from './components/UsagePanel.jsx';
 import { HomeUsage } from './components/HomeUsage.jsx';
+import { HomeSeasonalScene } from './components/HomeSeasonalScene.jsx';
+import { HomePoetryBar } from './components/HomePoetryBar.jsx';
+import { detectLocalSeasonAndTod } from './data/homePoetry.js';
 import { ProcessPanel } from './components/ProcessPanel.jsx';
 import { SettingsPanel, ChatBackgroundCard, normalizeSettingsTab } from './components/SettingsPanel.jsx';
 import { SettingsModalShell } from './components/SettingsModalShell.jsx';
-import { resetAllLayoutDims, getPaneWeightsDim, setPaneWeightsDim, showDragBadge, hideDragBadge, SplitPane } from './hooks/useBoundaryDrag.js';
+import { useBoundaryDrag, resetAllLayoutDims, getPaneWeightsDim, setPaneWeightsDim, showDragBadge, hideDragBadge, SplitPane } from './hooks/useBoundaryDrag.js';
 import { SidebarUpdateControl, MobileUpdateModalHost } from './components/SidebarUpdateControl.jsx';
 import { PaneCountPicker } from './components/PaneCountPicker.jsx';
 import {
@@ -959,12 +962,23 @@ function HomeMotionToggle() {
       return 'normal';
     }
   });
+  useEffect(() => {
+    const onSync = () => {
+      try {
+        const saved = localStorage.getItem('cgui-home-motion');
+        setMotion(saved === 'reduced' ? 'reduced' : 'normal');
+      } catch {}
+    };
+    window.addEventListener('cgui:home-motion-changed', onSync);
+    return () => window.removeEventListener('cgui:home-motion-changed', onSync);
+  }, []);
   const enabled = motion !== 'reduced';
   const toggle = () => {
     const next = enabled ? 'reduced' : 'normal';
     setMotion(next);
     try { localStorage.setItem('cgui-home-motion', next); } catch {}
     try { document.documentElement.dataset.homeMotion = next; } catch {}
+    try { window.dispatchEvent(new CustomEvent('cgui:home-motion-changed', { detail: { motion: next } })); } catch {}
   };
   return (
     <div className="w-full flex items-center gap-2 py-1">
@@ -993,35 +1007,187 @@ function HomeMotionToggle() {
   );
 }
 
+// 首页可选实时天气设置控件：默认纯离线（0 外联），开启并填写城市经 Enter/确认/失焦提交持久化，绝不 onChange 逐键请求。
 function HomeWeatherControl({ isLocal = true }) {
   const [enabled, setEnabled] = useState(false);
+  const [savedCity, setSavedCity] = useState('');
+  const [cityDraft, setCityDraft] = useState('');
+  const [cityMasked, setCityMasked] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [savedTip, setSavedTip] = useState(false);
+  const savedTipTimerRef = useRef(0);
+
+  useEffect(() => () => clearTimeout(savedTipTimerRef.current), []);
+
+  useEffect(() => {
+    let active = true;
+    const load = () => {
+      fetch('/api/prefs/home-weather')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (!active || !d) return;
+          const en = d.enabled === true;
+          const c = typeof d.city === 'string' ? d.city : '';
+          setEnabled(en);
+          setSavedCity(c);
+          setCityDraft(c);
+          setCityMasked(Boolean(d.cityMasked));
+        })
+        .catch(() => {});
+    };
+    load();
+    const onUpdated = (e) => {
+      const d = e?.detail;
+      if (!d) return;
+      if (typeof d.enabled === 'boolean') setEnabled(d.enabled);
+      if (typeof d.city === 'string') {
+        setSavedCity(d.city);
+        setCityDraft(d.city);
+      }
+      if (typeof d.cityMasked === 'boolean') setCityMasked(d.cityMasked);
+    };
+    window.addEventListener('cgui:home-weather-updated', onUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener('cgui:home-weather-updated', onUpdated);
+    };
+  }, []);
+
+  const persistWeatherPref = useCallback(async (nextEnabled, nextCity) => {
+    if (!isLocal) return false;
+    setSaving(true);
+    setError('');
+    try {
+      const r = await fetch('/api/prefs/home-weather', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: Boolean(nextEnabled), city: String(nextCity ?? '') }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setError(d?.error || `保存失败 (HTTP ${r.status})`);
+        return false;
+      }
+      const en = d.enabled === true;
+      const c = typeof d.city === 'string' ? d.city : '';
+      setEnabled(en);
+      setSavedCity(c);
+      setCityDraft(c);
+      setCityMasked(false);
+      setSavedTip(true);
+      clearTimeout(savedTipTimerRef.current);
+      savedTipTimerRef.current = setTimeout(() => setSavedTip(false), 1600);
+      window.dispatchEvent(new CustomEvent('cgui:home-weather-updated', {
+        detail: { enabled: en, city: c, cityMasked: false },
+      }));
+      return true;
+    } catch {
+      setError('保存首页实时天气配置失败');
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }, [isLocal]);
+
+  const commitHomeWeatherCity = useCallback(() => {
+    if (!isLocal || saving) return;
+    const trimmed = String(cityDraft || '').trim();
+    if (/[\u0000-\u001F\u007F]/.test(trimmed) || trimmed.length > 40) {
+      setError('城市名不可含控制字符且最多 40 个字符');
+      return;
+    }
+    void persistWeatherPref(enabled, trimmed);
+  }, [isLocal, saving, cityDraft, enabled, persistWeatherPref]);
+
+  const handleToggle = () => {
+    if (!isLocal || saving) return;
+    const nextEn = !enabled;
+    setEnabled(nextEn);
+    void persistWeatherPref(nextEn, savedCity);
+  };
+
   return (
-    <div className="w-full flex items-center gap-2 py-1">
-      <Sun size={12} className="text-ink-muted shrink-0" />
-      <div className="flex-1 min-w-0">
-        <div className="text-[0.75rem] text-ink font-body font-medium">同步首页实时天气</div>
-        <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">
-          {isLocal ? '默认纯离线（零外部请求），开启后按所填城市同步首页气象' : '公网受限模式下禁止修改首页实时天气配置'}
+    <div className="w-full space-y-1.5 py-1">
+      <div className="w-full flex items-center gap-2">
+        <Sun size={12} className="text-ink-muted shrink-0" />
+        <div className="flex-1 min-w-0">
+          <div className="text-[0.75rem] text-ink font-body font-medium">同步首页实时天气</div>
+          <div className="text-[0.6875rem] text-ink-faint font-body leading-snug">
+            {isLocal
+              ? '默认纯离线（零外部请求），开启并确认城市后按实时气象同步首页版画与古诗词'
+              : (cityMasked
+                ? '公网受限模式下仅同步本机已配置城市的气象态，禁止查看或修改城市配置'
+                : '公网受限模式下禁止修改首页实时天气配置')}
+          </div>
         </div>
-      </div>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={enabled}
-        disabled={!isLocal}
-        data-testid="home-weather-toggle"
-        onClick={() => { if (isLocal) setEnabled((v) => !v); }}
-        title={isLocal ? '切换首页实时天气同步' : '公网受限模式禁止修改实时天气配置'}
-        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-          enabled ? 'bg-accent border-accent' : 'bg-canvas-deep border-canvas-sunken cursor-pointer'
-        }`}
-      >
-        <span
-          className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-            enabled ? 'translate-x-4' : 'translate-x-0.5'
+        <button
+          type="button"
+          role="switch"
+          aria-checked={enabled}
+          disabled={!isLocal || saving}
+          data-testid="home-weather-toggle"
+          onClick={handleToggle}
+          title={isLocal ? '切换首页实时天气同步' : '公网受限模式禁止修改实时天气配置'}
+          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+            enabled ? 'bg-accent border-accent' : 'bg-canvas-deep border-canvas-sunken cursor-pointer'
           }`}
-        />
-      </button>
+        >
+          <span
+            className={`pointer-events-none inline-block h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+              enabled ? 'translate-x-4' : 'translate-x-0.5'
+            }`}
+          />
+        </button>
+      </div>
+      {enabled && (
+        <div className="pl-5 space-y-1">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <input
+              type="text"
+              data-testid="home-weather-city-input"
+              maxLength={40}
+              disabled={!isLocal || saving}
+              value={isLocal ? cityDraft : ''}
+              onChange={(e) => {
+                setCityDraft(e.target.value);
+                if (error) setError('');
+              }}
+              onKeyDown={(e) => {
+                if (isImeReactKeydown(e)) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitHomeWeatherCity();
+                }
+              }}
+              onBlur={() => {
+                if (isLocal && cityDraft.trim() !== savedCity) {
+                  commitHomeWeatherCity();
+                }
+              }}
+              placeholder={isLocal ? '输入城市名（如 北京 / Hangzhou），回车确认' : '公网受限模式已隐藏城市名'}
+              aria-label="首页实时天气城市名"
+              className="flex-1 min-w-0 h-7 px-2 rounded-control border border-canvas-deep bg-canvas text-[0.75rem] font-body text-ink placeholder-ink-ghost focus:outline-none focus:border-accent disabled:opacity-50"
+            />
+            {isLocal && (
+              <button
+                type="button"
+                data-testid="home-weather-city-confirm"
+                disabled={saving}
+                onClick={commitHomeWeatherCity}
+                className="shrink-0 h-7 px-2.5 rounded-control border border-canvas-deep bg-canvas-warm hover:bg-canvas-deep/50 text-[0.75rem] font-body text-ink-soft hover:text-ink transition-colors disabled:opacity-50"
+              >
+                {savedTip ? '已保存' : '确认'}
+              </button>
+            )}
+          </div>
+          {error && (
+            <div role="alert" className="text-[0.6875rem] text-error font-body leading-snug">
+              {error}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -3462,11 +3628,101 @@ function HomeState({ tabIndex = 0 }) {
   // 切分屏 ↔ 单屏时 HomeUsage 卸载 / 挂载,不需刷新。dock 单显(panes 1 但 paneCount>1)按 paneCount 算分屏。
   const paneCount = useStore((s) => s.paneCount);
   const hideHomeUsage = useStore((s) => s.hideHomeUsage);
-  const showUsage = paneCount === 1 && !hideHomeUsage;
+  const uiDensity = useStore((s) => s.uiDensity) || 'balanced';
+  const themeId = useStore((s) => s.theme);
+  const themeTone = useStore((s) => s.themeTone);
+  const isDarkTheme = themeTone === 'dark'
+    || (themeTone === 'system' && systemPrefersDark())
+    || String(themeId || '').endsWith('-dark');
+  const showUsage = !hideHomeUsage;
   // r11-③:皮肤切换(home.icon/greeting 接管)时重渲——readHomeCustom 每次渲染重读,
   // 这里只负责触发渲染;无皮肤时 version 恒定零开销。
   useSyncExternalStore(subscribeSkin, getSkinVersion, getSkinVersion);
   const [chosenHash, setChosenHash] = useState(null);
+  // r349 M7: 单行折线热力图展开状态 + 首页实时天气（默认纯离线 clear，仅开启且配置城市时查 /api/home-weather）
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [homeWeather, setHomeWeather] = useState('clear');
+  const [sceneClock, setSceneClock] = useState(() => detectLocalSeasonAndTod());
+  // r349 M7: 全场景 Δy===0.0px 零位移锚定 ref 与方案 A 透明底垫状态
+  const homeShellRef = useRef(null);
+  const homeStageRef = useRef(null);
+  const wtRowWrapRef = useRef(null);
+  const attachWrapRef = useRef(null);
+  const usageDrawerRef = useRef(null);
+  const wtDeltaHRef = useRef(0);
+  const [lockedTopPad, setLockedTopPad] = useState(48);
+  const [floorSpacerPx, setFloorSpacerPx] = useState(0);
+  const floorSpacerRef = useRef(0);
+  floorSpacerRef.current = floorSpacerPx;
+
+  // r349 M7: 左右对称拖轨调节首页列宽（480–1040px，双击复位 680px，持久化 cgui-layout-dims-v1.homeColW）
+  const homeColDragLeft = useBoundaryDrag({
+    axis: 'x',
+    dimKey: 'homeColW',
+    min: 480,
+    max: 1040,
+    defaultValue: 680,
+    scaleX: -2,
+    getStartValue: () => homeStageRef.current?.offsetWidth || 680,
+  });
+  const homeColDragRight = useBoundaryDrag({
+    axis: 'x',
+    dimKey: 'homeColW',
+    min: 480,
+    max: 1040,
+    defaultValue: 680,
+    scaleX: 2,
+    getStartValue: () => homeStageRef.current?.offsetWidth || 680,
+  });
+
+  // 同步本机季节/时段（每分钟刷新）与可选实时天气（默认关闭时 0 次 GET /api/home-weather）
+  useEffect(() => {
+    const id = setInterval(() => setSceneClock(detectLocalSeasonAndTod()), 60_000);
+    return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const syncWeatherFromPrefs = async (prefHint = null) => {
+      try {
+        let pref = prefHint;
+        if (!pref) {
+          const pr = await fetch('/api/prefs/home-weather');
+          if (!pr.ok) {
+            if (active) setHomeWeather('clear');
+            return;
+          }
+          pref = await pr.json().catch(() => null);
+        }
+        const shouldFetchLive = Boolean(pref?.enabled && (Boolean(pref?.city) || Boolean(pref?.cityMasked)));
+        if (!shouldFetchLive) {
+          if (active) setHomeWeather('clear');
+          return;
+        }
+        const wr = await fetch('/api/home-weather');
+        if (!wr.ok) {
+          if (active) setHomeWeather('clear');
+          return;
+        }
+        const wd = await wr.json().catch(() => null);
+        const w = wd?.weather;
+        if (active && ['clear', 'cloudy', 'rain', 'snow', 'fog', 'wind'].includes(w)) {
+          setHomeWeather(w);
+        } else if (active) {
+          setHomeWeather('clear');
+        }
+      } catch {
+        if (active) setHomeWeather('clear');
+      }
+    };
+    void syncWeatherFromPrefs();
+    const onWeatherUpdated = (e) => { void syncWeatherFromPrefs(e?.detail || null); };
+    window.addEventListener('cgui:home-weather-updated', onWeatherUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener('cgui:home-weather-updated', onWeatherUpdated);
+    };
+  }, []);
   // r265(R247-2):新会话首页文字草稿持久化到 localStorage,附件复用 sessionStore.draftAttachments[HOME_DRAFT_KEY]。
   const HOME_DRAFT_STORAGE_KEY = `cgui-draft:${HOME_DRAFT_KEY}`;
   const [text, setText] = useState(() => {
@@ -3940,6 +4196,87 @@ function HomeState({ tabIndex = 0 }) {
   // overflow-hidden 给了确定高度(见 T5 commit);分屏两层 className 逐字维持旧样(验收 C2b 锁定字面量)。
   // r131:招呼的分段渲染(称呼段走 accent 渐变)抽成节点变量 —— 单屏分支把它放进图区的居中内层,
   // 分屏分支照旧放在外层;两处内容必须逐字一致,所以只有一份定义。
+  // r349 M7: 锁定顶部居中锚距 —— 仅响应外层视口高度、简洁首页显隐、密度与分屏数，严禁订阅 isolateWorktree / usageOpen
+  useLayoutEffect(() => {
+    const shell = homeShellRef.current;
+    const stage = homeStageRef.current;
+    if (!shell || !stage) return undefined;
+    const recompute = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      const shellH = shell.clientHeight || 0;
+      if (shellH <= 0) return;
+      const wtH = wtRowWrapRef.current?.offsetHeight || 0;
+      const attachH = attachWrapRef.current?.offsetHeight || 0;
+      const drawerH = usageDrawerRef.current?.offsetHeight || 0;
+      const baseH = Math.max(120, stage.offsetHeight - wtH - attachH - drawerH);
+      const free = Math.max(0, shellH - baseH - 16);
+      const nextPad = Math.max(18, Math.min(Math.round(free * 0.42), Math.max(18, shellH - baseH - 20)));
+      setLockedTopPad((prev) => (Math.abs(prev - nextPad) <= 1 ? prev : nextPad));
+      if (shell.scrollTop === 0 && floorSpacerRef.current > 0) {
+        setFloorSpacerPx(0);
+      }
+    };
+    recompute();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const ro = new ResizeObserver(recompute);
+    ro.observe(shell);
+    window.addEventListener('cgui:resize-end', recompute);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('cgui:resize-end', recompute);
+    };
+  }, [hideHomeUsage, uiDensity, paneCount]);
+
+  // 缓存首次展开 Worktree 输入行的增量高度
+  useLayoutEffect(() => {
+    if (isolateWorktree && !isCurrentWorktree) {
+      const h = wtRowWrapRef.current?.offsetHeight || 0;
+      if (h > 0) wtDeltaHRef.current = h;
+    }
+  }, [isolateWorktree, isCurrentWorktree]);
+
+  // 方案 A 透明底垫：收起热力图或关闭 Worktree 且处于已滚动态时，瞬间托住 scrollHeight >= scrollTop + clientHeight 防弹回
+  const stabilizeBeforeCollapse = useCallback((collapsingHeight) => {
+    const shell = homeShellRef.current;
+    const stage = homeStageRef.current;
+    if (!shell || !stage) return;
+    if (shell.scrollTop <= 0) return;
+    const predictedTotal = lockedTopPad + Math.max(0, stage.offsetHeight - collapsingHeight) + 12;
+    const needFloor = Math.max(0, Math.ceil(shell.scrollTop + shell.clientHeight - predictedTotal));
+    if (needFloor > floorSpacerRef.current) {
+      setFloorSpacerPx(needFloor);
+    }
+  }, [lockedTopPad]);
+
+  const handleUsageToggle = useCallback((nextOpen) => {
+    if (!nextOpen && usageOpen) {
+      const dh = usageDrawerRef.current?.offsetHeight || 0;
+      stabilizeBeforeCollapse(dh);
+    }
+    setUsageOpen(Boolean(nextOpen));
+  }, [usageOpen, stabilizeBeforeCollapse]);
+
+  const handleToggleWorktree = useCallback(() => {
+    setWtError('');
+    if (isolateWorktree && !isCurrentWorktree) {
+      const wh = wtRowWrapRef.current?.offsetHeight || wtDeltaHRef.current || 0;
+      stabilizeBeforeCollapse(wh);
+    }
+    setIsolateWorktree((v) => !v);
+  }, [isolateWorktree, isCurrentWorktree, stabilizeBeforeCollapse]);
+
+  const handleHomeShellScroll = useCallback(() => {
+    if (floorSpacerRef.current <= 0) return;
+    const shell = homeShellRef.current;
+    const stage = homeStageRef.current;
+    if (!shell || !stage) return;
+    const naturalTotal = lockedTopPad + stage.offsetHeight + 12;
+    const needed = Math.max(0, Math.ceil(shell.scrollTop + shell.clientHeight - naturalTotal));
+    if (needed < floorSpacerRef.current) {
+      setFloorSpacerPx(needed);
+    }
+  }, [lockedTopPad]);
+
   const greetingNode = homeGreetingParts(hour, custom?.greeting, displayName).map((p, i) => p.name ? (
     <span
       key={i}
@@ -3948,54 +4285,65 @@ function HomeState({ tabIndex = 0 }) {
   ) : (
     <span key={i}>{p.text}</span>
   ));
+
   return (
-    <div data-cgui="home" data-testid="home-focus-shell" className={showUsage ? 'flex-1 flex flex-col min-h-0 px-6' : 'flex-1 flex items-center justify-center px-6'}>
-      <div className={showUsage ? 'w-full max-w-[600px] mx-auto flex-1 min-h-0 flex flex-col items-center pt-6 pb-4' : 'w-full max-w-[560px] flex flex-col items-center'}>
-        {/* r131:单屏(showUsage)时**图标 + 招呼 + 用量块是一个整体**,一起在 home-usage-slot 里垂直居中
-            (r130 把用量块单独居中,招呼留在外层顶部 → 招呼顶在页面上沿、中间一大片空白)。
-            DOM 顺序仍是 招呼 → home-usage → home-input(验收 C1a/C1b 钉着),孤儿提示块仍在输入框上方;
-            分屏分支一个字不动。 */}
-        {!showUsage && (
-          <>
-            {custom?.icon ? (
-              <img src={custom.icon} alt="" className="w-12 h-12 rounded-lg object-cover mb-4" />
-            ) : (
-              <div className="w-12 h-12 rounded-lg border border-canvas-deep/70 flex items-center justify-center mb-4">
-                <Sparkles size={22} className="text-accent" />
-              </div>
-            )}
-            <h2 data-cgui="home-greeting" className="text-[1.375rem] font-display font-medium text-ink mb-5 tracking-tight">{greetingNode}</h2>
-          </>
-        )}
-        {/* r130:用量总览 + 热力图(组件与算法在 components/HomeUsage.jsx / utils/homeUsage.js,不进本文件:
-            四个单测按 HomeState 切片计数)。图区 flex-1 + min-h-0 + overflow-y-auto:溢出时在图区内部滚,
-            composer 始终在视口内;min-h-full 让内容撑满可滚高度、组的居中交给子元素的 my-auto。
-            **为什么是 my-auto 而不是父级 justify-center**:内容比图区高时(title + 图表 + 图例在 375px
-            / 上百根柱子的场景下会超)父级 justify-center 会把溢出的部分顶到滚动区**上方**、滚不回去,
-            顶部招呼就会被裁掉半个字。margin:auto 的居中在空间不够时自动退化成 0,内容从头铺到尾。 */}
-        {showUsage && (
-          <div data-testid="home-usage-slot" className="w-full flex-1 min-h-0 overflow-y-auto py-4">
-            <div className="min-h-full flex flex-col">
-              <div className="my-auto w-full">
-                {/* r134:图标与招呼语**水平居中**(用户实报"招呼文本仍然在左侧" —— 块本身是居中的,
-                    但块里的文字/图标贴着左缘)。分屏分支一个字不动。 */}
-                {custom?.icon ? (
-                  <img src={custom.icon} alt="" className="w-12 h-12 rounded-lg object-cover mb-4 mx-auto" />
-                ) : (
-                  <div className="w-12 h-12 rounded-lg border border-canvas-deep/70 flex items-center justify-center mb-4 mx-auto">
-                    <Sparkles size={22} className="text-accent" />
-                  </div>
-                )}
-                {/* r11-⑫:问候分段渲染——称呼段用主题 accent 细渐变(token,不硬编码色值),
-                    皮肤模板 {name} 占位符同路径;无称呼时占位符整段降级(homeGreetingParts)。 */}
-                <h2 data-cgui="home-greeting" className="text-[1.375rem] font-display font-medium text-ink mb-3 tracking-tight text-center">{greetingNode}</h2>
-                <ErrorBoundary label="用量总览"><HomeUsage /></ErrorBoundary>
-              </div>
-            </div>
-          </div>
-        )}
-        {/* r26-B1:上次没发出去的排队消息(孤儿 draft 队列)。填入=进当前 Home
-            输入框(本地 setText,不回流 messageQueue);丢弃=从孤儿表摘除。 */}
+    <div
+      ref={homeShellRef}
+      data-cgui="home"
+      data-testid="home-focus-shell"
+      onScroll={handleHomeShellScroll}
+      className="cgui-home-scroll-shell flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col items-center px-6"
+    >
+      <div
+        ref={homeStageRef}
+        style={{
+          paddingTop: `${lockedTopPad}px`,
+          paddingBottom: '12px',
+          maxWidth: 'var(--cgui-dim-home-col-w, 680px)',
+        }}
+        className="w-full relative flex flex-col items-center shrink-0"
+      >
+        {/* 左右对称列宽拖拽轨道（480–1040px，双击复位 680px） */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          data-testid="home-col-resizer-left"
+          title="拖动调节首页列宽（双击复位）"
+          {...homeColDragLeft.handleProps}
+          className="hidden md:block absolute top-8 bottom-8 -left-3 w-3 cursor-col-resize select-none touch-none opacity-0 hover:opacity-100 transition-opacity"
+        >
+          <span className="block mx-auto h-full w-[2px] rounded-full bg-accent/40" />
+        </div>
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          data-testid="home-col-resizer-right"
+          title="拖动调节首页列宽（双击复位）"
+          {...homeColDragRight.handleProps}
+          className="hidden md:block absolute top-8 bottom-8 -right-3 w-3 cursor-col-resize select-none touch-none opacity-0 hover:opacity-100 transition-opacity"
+        >
+          <span className="block mx-auto h-full w-[2px] rounded-full bg-accent/40" />
+        </div>
+
+        {/* 72 态活态四季气象版画（简洁首页优先于皮肤，以零高 hidden 保留 home-emblem 锚点） */}
+        <HomeSeasonalScene
+          season={sceneClock.season}
+          tod={sceneClock.tod}
+          weather={homeWeather}
+          isDark={isDarkTheme}
+          hideHomeUsage={hideHomeUsage}
+          customIcon={custom?.icon || null}
+          compact={paneCount > 1}
+        />
+
+        <h2
+          data-cgui="home-greeting"
+          className="text-[1.5rem] font-display font-medium text-ink mb-5 tracking-tight text-center leading-snug"
+        >
+          {greetingNode}
+        </h2>
+
+        {/* r26-B1:上次没发出去的排队消息(孤儿 draft 队列)。 */}
         {orphanEntries.length > 0 && (
           <div className="w-full mb-3 rounded-lg border cg-tone-warn px-3 py-2 text-[0.8125rem] font-body">
             <div className="flex items-center gap-2 mb-1">
@@ -4023,31 +4371,34 @@ function HomeState({ tabIndex = 0 }) {
             })}
           </div>
         )}
-        {/* r275: 首页 textarea 保持 focus:outline-none 零黑框，外框提供克制柔和的 focus-within 边框提亮。 */}
-        <PendingAttachmentList
-          attachments={attachments}
-          onRemove={removeHomeAttachment}
-          onRetry={(attachment) => uploadHomeAttachment(attachment.file, attachment.id)}
-        />
-        {attachmentError && (
-          <div data-testid="attachment-error" role="alert" className="w-full mb-2 px-2 text-[0.75rem] text-error font-body leading-snug">
-            {attachmentError}
-          </div>
-        )}
-        {wtError && (
-          <div role="alert" aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-err px-2.5 py-1.5 text-[11.5px] font-body leading-snug flex items-start justify-between gap-2">
-            <span className="break-words">{wtError}</span>
-            <button type="button" onClick={() => setWtError('')} aria-label="关闭错误提示" className="shrink-0 opacity-70 hover:opacity-100">
-              <X size={12} />
-            </button>
-          </div>
-        )}
-        {wtNotice && (
-          <div aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-warn px-2.5 py-1.5 text-[11.5px] font-body leading-snug">
-            {wtNotice}
-          </div>
-        )}
-        <div className="cgui-home-composer w-full relative border border-canvas-deep/70 bg-canvas-warm/60 transition-colors focus-within:border-accent/45">
+
+        <div ref={attachWrapRef} className="w-full">
+          <PendingAttachmentList
+            attachments={attachments}
+            onRemove={removeHomeAttachment}
+            onRetry={(attachment) => uploadHomeAttachment(attachment.file, attachment.id)}
+          />
+          {attachmentError && (
+            <div data-testid="attachment-error" role="alert" className="w-full mb-2 px-2 text-[0.75rem] text-error font-body leading-snug">
+              {attachmentError}
+            </div>
+          )}
+          {wtError && (
+            <div role="alert" aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-err px-2.5 py-1.5 text-[11.5px] font-body leading-snug flex items-start justify-between gap-2">
+              <span className="break-words">{wtError}</span>
+              <button type="button" onClick={() => setWtError('')} aria-label="关闭错误提示" className="shrink-0 opacity-70 hover:opacity-100">
+                <X size={12} />
+              </button>
+            </div>
+          )}
+          {wtNotice && (
+            <div aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-warn px-2.5 py-1.5 text-[11.5px] font-body leading-snug">
+              {wtNotice}
+            </div>
+          )}
+        </div>
+
+        <div className="cgui-home-composer cgui-cds-card w-full relative transition-colors">
           <div className="px-3 pt-2">
             <ComposerContextChips permKey={HOME_DRAFT_KEY} />
           </div>
@@ -4068,8 +4419,6 @@ function HomeState({ tabIndex = 0 }) {
             value={text}
             onChange={onHomeTextChange}
             onKeyDown={onHomeKeyDown}
-            // 与聊天输入框逻辑一致(ChatInput handlePaste 同款):粘贴/拖放文件直接成附件,
-            // 不再退化成路径文本;普通文本粘贴不受影响。
             onPaste={(e) => {
               const items = e.clipboardData?.items;
               if (!items) return;
@@ -4081,7 +4430,6 @@ function HomeState({ tabIndex = 0 }) {
                 }
               }
               if (handledFile) { e.preventDefault(); return; }
-              // 终端/日志里复制来的 UTF-8 乱码在粘贴时还原(同会话输入框)。
               const raw = e.clipboardData.getData('text/plain');
               const fixed = repairMojibake(raw);
               if (fixed !== raw) {
@@ -4094,16 +4442,13 @@ function HomeState({ tabIndex = 0 }) {
               e.preventDefault();
               for (const f of Array.from(e.dataTransfer?.files || [])) uploadHomeAttachment(f);
             }}
-            rows={3}
+            rows={2}
             autoFocus
             placeholder={project ? '输入消息，开始一个新会话…' : '先选择一个工作区'}
-            // 可访问名显式写全:Home 的输入框和会话内输入框是同一套能力(斜杠命令、
-            // @文件、附件、Enter 发送),只说 "/ 打开命令" 这句提示——读屏/自动化按名字
-            // 定位输入框时(与会话内同款名字)才找得到它。可见 placeholder 不动。
             aria-label={project ? '输入消息，开始一个新会话… (/ 打开命令)' : '先选择一个工作区'}
-            className="w-full bg-transparent px-3.5 pt-3 pb-1 text-[0.875rem] text-ink font-body resize-none focus:outline-none placeholder-ink-ghost"
+            className="w-full bg-transparent px-4 pt-2.5 pb-1 text-[0.875rem] text-ink font-body resize-none focus:outline-none placeholder-ink-ghost"
           />
-          <div className="cgui-composer-tools flex items-center gap-1.5 px-2 pb-2">
+          <div className="cgui-composer-tools flex items-center gap-1.5 px-2.5 pb-2.5 pt-1">
             <ModelSelector compact permKey={HOME_DRAFT_KEY} effortPermKey={null} drop="up" variant="composer" />
             <PermissionModeSelector permKey={HOME_DRAFT_KEY} />
             <button
@@ -4133,10 +4478,7 @@ function HomeState({ tabIndex = 0 }) {
                 title={project ? formatPath(project.path) : '选择工作区'}
               >
                 <FolderOpen size={12} className="text-ink-faint shrink-0" />
-                {/* r115:项目名是这一行里唯一该让步的元素(其余都是定宽控件)。原来只有一个
-                    max-w-[220px] 上限,手机上 220px 仍然超过剩余空间 → 名字整条画出去、
-                    盖住发送键。min-w-0 让它在 flex 里真的能被压缩,truncate 才会生效。 */}
-                <span className="truncate min-w-0 max-w-[220px]">{project ? formatPathShort(project.path) : '选择工作区'}</span>
+                <span className="truncate min-w-0 max-w-[200px]">{project ? formatPathShort(project.path) : '选择工作区'}</span>
                 <ChevronDown size={11} className="ctrl-caret text-ink-faint shrink-0" />
               </button>
               <AnchoredPopover anchorRef={projBtnRef} open={projOpen}
@@ -4170,24 +4512,17 @@ function HomeState({ tabIndex = 0 }) {
               data-testid="home-worktree-toggle"
               aria-pressed={isolateWorktree && !isCurrentWorktree}
               disabled={isCurrentWorktree || !project || wtCreating}
-              onClick={() => {
-                setWtError('');
-                setIsolateWorktree((v) => !v);
-              }}
+              onClick={handleToggleWorktree}
               title={isCurrentWorktree ? '当前工作区已是独立 Worktree，无需重复隔离' : '发送首条消息时在独立 Git Worktree 中隔离启动会话'}
               className={`shrink-0 h-7 px-2 rounded-md border text-[11.5px] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                 isolateWorktree && !isCurrentWorktree
-                  ? 'border-accent bg-accent/12 text-accent font-medium'
+                  ? 'border-accent bg-accent/12 text-accent'
                   : 'border-canvas-deep/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
               }`}
             >
               <GitBranch size={12} className="shrink-0" />
               <span className="whitespace-nowrap">隔离 Worktree</span>
             </button>
-            {/* r115:与会话内发送键同款圆形图标键(ChatInput 的 send-btn)。
-                原来是「发送」二字的文字按钮且没有 shrink-0 —— 手机上这一行放不下时它被压成
-                约 24px 宽,两个字竖排还盖在项目名上(用户实测截图)。图标按钮宽高固定,
-                字体调大也只是图标跟着大,永远不会挤出文字换行。 */}
             <button
               type="button"
               data-testid="home-send"
@@ -4201,30 +4536,26 @@ function HomeState({ tabIndex = 0 }) {
               <Send size={13} className="shrink-0" />
             </button>
           </div>
-          {isolateWorktree && !isCurrentWorktree && (
-            <div className="px-2.5 pb-2 flex items-center gap-2 min-w-0">
-              <input
-                type="text"
-                data-testid="home-worktree-name-input"
-                value={wtCustomName}
-                onChange={(e) => { setWtCustomName(e.target.value); if (wtError) setWtError(''); }}
-                onKeyDown={(e) => {
-                  if (isImeReactKeydown(e)) return;
-                  if (e.key === 'Enter') { e.preventDefault(); submit(); }
-                }}
-                placeholder="可选 Worktree 名称（留空自动命名）"
-                aria-label="可选 Worktree 名称"
-                className="flex-1 min-w-0 rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[12px] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
-              />
-              <span className="text-[10.5px] text-ink-faint font-body shrink-0 max-sm:hidden">将在独立分支中隔离运行</span>
-            </div>
-          )}
-          {/* r97:与会话内同一套斜杠命令 / @ 引用。位置固定在工具行之后:插到 textarea 之前会顶掉
-              附件粘贴/拖放的既有保护窗口。
-              r130 弹出方向按布局分:分屏首页 composer 仍垂直居中(上方紧贴顶栏、下方有空),保留 r97 的
-              向下弹字面量;单屏首页 composer 已贴底,向下弹会被窗格 overflow-hidden 裁掉(实测 1440×900
-              「/」菜单超出 338 px),所以不传 className、走组件默认(与会话内 ChatInput 一致,向上弹,上方
-              是整块用量图区,放得下)。锁:tests/unit/check-r97-dev-pure.mjs t10;验收 r130 C13。 */}
+          <div ref={wtRowWrapRef}>
+            {isolateWorktree && !isCurrentWorktree && (
+              <div className="px-3 pb-2.5 flex items-center gap-2 min-w-0">
+                <input
+                  type="text"
+                  data-testid="home-worktree-name-input"
+                  value={wtCustomName}
+                  onChange={(e) => { setWtCustomName(e.target.value); if (wtError) setWtError(''); }}
+                  onKeyDown={(e) => {
+                    if (isImeReactKeydown(e)) return;
+                    if (e.key === 'Enter') { e.preventDefault(); submit(); }
+                  }}
+                  placeholder="可选 Worktree 名称（留空自动命名）"
+                  aria-label="可选 Worktree 名称"
+                  className="flex-1 min-w-0 rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[12px] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
+                />
+                <span className="text-[10.5px] text-ink-faint font-body shrink-0 max-sm:hidden">将在独立分支中隔离运行</span>
+              </div>
+            )}
+          </div>
           {showCmds && (
             <SlashCommandMenu
               commands={filteredCmds}
@@ -4233,16 +4564,47 @@ function HomeState({ tabIndex = 0 }) {
               isAnthropic={slash.isAnthropic}
               native={slash.native}
               onPick={pickCommand}
-              className={showUsage ? undefined : "glass-popover absolute top-full left-0 right-0 mt-2 max-h-80 overflow-y-auto z-30 animate-glass-rise"}
+              className="glass-popover absolute top-full left-0 right-0 mt-2 max-h-80 overflow-y-auto z-30 animate-glass-rise"
             />
           )}
           <AtRefPanel
             {...at.panelProps}
-            className={showUsage ? undefined : "glass-popover absolute top-full left-0 right-0 mt-2 max-h-80 overflow-y-auto z-30 animate-glass-rise"}
+            className="glass-popover absolute top-full left-0 right-0 mt-2 max-h-80 overflow-y-auto z-30 animate-glass-rise"
           />
         </div>
-        <div className="mt-3 text-[0.75rem] text-ink-faint font-body">发送后在所选工作区里创建新会话；历史会话在左侧列表。</div>
+
+        {/* 单行迷你折线触发条 + 原地平滑展开 30 天活跃热力图（简洁首页隐藏） */}
+        {showUsage && (
+          <ErrorBoundary label="用量总览">
+            <HomeUsage
+              open={usageOpen}
+              onToggle={handleUsageToggle}
+              drawerRef={usageDrawerRef}
+              onOpenUsageSettings={() => {
+                window.dispatchEvent(new CustomEvent('cgui:open-settings', { detail: { tab: 'usage' } }));
+              }}
+            />
+          </ErrorBoundary>
+        )}
+
+        {/* 底部应季应时应景动态古诗词条（简洁首页隐藏） */}
+        <HomePoetryBar
+          season={sceneClock.season}
+          tod={sceneClock.tod}
+          weather={homeWeather}
+          hidden={hideHomeUsage}
+        />
       </div>
+
+      {/* 方案 A 动态等高透明底垫：矮窗滚底收起热力图/Worktree 时保持 scrollTop 不回弹，上滚归零 */}
+      {floorSpacerPx > 0 && (
+        <div
+          aria-hidden="true"
+          data-testid="home-floor-spacer"
+          className="w-full shrink-0 pointer-events-none"
+          style={{ height: `${floorSpacerPx}px` }}
+        />
+      )}
     </div>
   );
 }
@@ -18683,10 +19045,20 @@ export default function App() {
   // (from desktop split usage persisted in this browser's localStorage) would
   // leave splitMode=true, so SessionList.handleSelect routes picks into the
   // hidden pane 1 instead of selectedSession — making "选会话/新建会话" look dead.
+  const mobileAutoCollapsedSidebarRef = useRef(false);
   useEffect(() => {
-    if (!isMobile) return;
     const st = useStore.getState();
-    if (!st.sidebarCollapsed) st.toggleSidebar();
+    if (!isMobile) {
+      if (mobileAutoCollapsedSidebarRef.current) {
+        mobileAutoCollapsedSidebarRef.current = false;
+        if (st.sidebarCollapsed) st.toggleSidebar();
+      }
+      return;
+    }
+    if (!st.sidebarCollapsed) {
+      mobileAutoCollapsedSidebarRef.current = true;
+      st.toggleSidebar();
+    }
     if (st.paneCount > 1) st.setPaneCount(1);
     if (rightPanelRef.current !== 'browser') setRightPanel(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps

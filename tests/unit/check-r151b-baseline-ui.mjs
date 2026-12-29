@@ -136,9 +136,16 @@ const EXPECTED = {
   // rounded-r-md → rounded-md(多 25 个字符),渲染结果 4556→4540(净少 16)。已证明只差这两处:把新渲染里这两处原样还原后,
   // 长度 4556、指纹 0b260df7978255d7 与旧基线逐字相同;testid / cgui 集合不变,其余五个场景的长度与指纹都不变。
   // 源码锁见 check-r162-fold-no-bar,r162 验收 F1–F3(r157-live-line 套件)覆盖真实渲染。
-  'turn-tool': { testids: ['turn-actions'], cgui: ['message-assistant'], len: 3985, sha: 'ca994ce6f1284d49' },
+  // r349 同步(只读渲染,总开关关时零 xs-*/xsession-* 测试标识守卫照旧生效):
+  //   ① M6: WorkGroup / ToolCallsGroup 折叠头行去前置 <Wrench /> 图标且字号升至 0.8125rem,
+  //      turn-text 逐字不变(2967),turn-tool 3985→3607,tool-group 731→318;
+  //   ② M3: ChatInput 升级为 .cgui-cds-card 悬浮一体笺 + 顶缘拖拽柄(composer-height-resizer) + 单行状态胶囊轨
+  //      (composer-status-pills) + 向上抽屉栈锚点(upward-drawer-stack),input-idle 4587→4982(+395)、input-streaming 5203→5598(+395);
+  //   ③ M4: UnifiedSidebar 「工作区」标题与 4 枚纯 SVG 图标头行置搜索框上方、激活行迁 .cgui-cds-soft,
+  //      sidebar 15212→14883、sidebar-collapsed 8921→8672,testid/cgui 集合完全不变。
+  'turn-tool': { testids: ['turn-actions'], cgui: ['message-assistant'], len: 3607, sha: 'e5fca78e05f08d3d' },
   // r162 新增场景(没有旧基线可对照):工具分组 ToolCallsGroup 直接渲染一条通用工具调用;结构断言见场景代码(头行文字 / 无灰条 / 头行 class)。
-  'tool-group': { testids: [], cgui: [], len: 731, sha: 'a66bc5e0dd41f1fe' },
+  'tool-group': { testids: [], cgui: [], len: 318, sha: 'df305872554eb01b' },
   // 版式 C 重录(0.2.479;只读渲染,三个场景 turn-text / turn-tool / tool-group 的长度与指纹逐字不变):
   //   ① 输入框上方新增「会话监控」开关(测试标识 session-monitor-toggle);权限模式选择器移到顶栏,只有手机端
   //      (mobileChrome)才留在输入框,故 input-idle / input-streaming 少了 mode-selector 挂点与 permission-mode-selector
@@ -182,10 +189,10 @@ const EXPECTED = {
   // r342 同步(只读渲染,除 sidebar 外其余 6 场景长度与指纹逐字不变,总开关关时零 xs-*/xsession-* 守卫照旧生效):
   //   会话行快捷归档钮改用细线梯形盒带向下箭头图标 ArchiveBoxDown(含 data-icon="archive-box-down" 与 4 个线框元素)
   //   且 aria-label/title 改为「归档对话」,每行 +87 字节 × 2 = +174 字节:sidebar 15038→15212,testid/cgui 集合不变。
-  'input-idle': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'mode-selector', 'send-btn'], len: 4587, sha: '6ecaca05737818bd' },
-  'input-streaming': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'mode-selector', 'queue-btn', 'stop-btn'], len: 5203, sha: '07e70a8927217dea' },
-  sidebar: { testids: ['session-actions-btn', 'session-quick-archive-btn', 'session-quick-delete-btn', 'session-row-time', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 15212, sha: '5a6a05b5b02ea3e4' },
-  'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8921, sha: '9ababb1cfdf28a0e' },
+  'input-idle': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'send-btn'], len: 4982, sha: '6f4d2d6a71a2d677' },
+  'input-streaming': { testids: ['composer-height-resizer', 'permission-mode-selector', 'session-monitor-toggle', 'upward-drawer-stack'], cgui: ['attach-btn', 'composer', 'composer-card', 'composer-input', 'composer-status-pills', 'mode-selector', 'queue-btn', 'stop-btn'], len: 5598, sha: '9afda4faf9d15383' },
+  sidebar: { testids: ['session-actions-btn', 'session-quick-archive-btn', 'session-quick-delete-btn', 'session-row-time', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 14883, sha: 'f72fe6cef6d074e3' },
+  'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8672, sha: '2aa2379df8e6ae54' },
 };
 
 const renderer = await loadRenderer();
