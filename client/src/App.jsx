@@ -1661,6 +1661,8 @@ const PANEL_MAP = {
   artifacts: { label: '会话产物（Artifacts）', icon: Layers, component: ArtifactsPanel },
   // r338 统一右侧「浏览器」面板（合并原 preview + browser）：排在 artifacts 后、settings 前，保持 Cmd/Ctrl+1..9/0 与默认 4 格不变。
   browser: { label: '浏览器', icon: Globe, component: WorkBrowserPanel },
+  // r352 M4: 左栏「扩展」三合一（MCP · 技能 · 插件）快捷入口（点开定向设置中心「扩展」页）
+  extensions: { label: '扩展（MCP · 技能 · 插件）', icon: Wrench, component: MCPPanel },
   // 文案改名(用户指定,仅显示名,id/组件/事件不动):坞入口叫「设置」,本面板入口叫「通用」。
   settings: { label: '通用', icon: Settings, component: SettingsPanel },
 };

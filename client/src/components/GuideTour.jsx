@@ -1,5 +1,5 @@
 // r352 M9: 5 大板块清晰导览。
-// 1. 不再逐个高亮细小图标按钮，不派发 cgui:tour-ensure-draft 强行篡改空首页状态；
+// 1. 不再逐个高亮细小图标按钮，不强行建草稿篡改空首页状态；
 // 2. 5 大板块顺序固定，支持左栏收起态回退与右侧画布未开回退；
 // 3. 大板块防溢安全区定位 + resize/ResizeObserver 合批进单帧 rAF；
 // 4. Esc（preventDefault+stopPropagation+stopImmediatePropagation）与左右方向键翻页均过 isImeKeydown(e)。

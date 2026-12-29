@@ -9,7 +9,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const panel = readFileSync(join(ROOT, 'client', 'src', 'components', 'MCPPanel.jsx'), 'utf8');
+const panel = readFileSync(join(ROOT, 'client', 'src', 'components', 'ComputerUseSettingsCard.jsx'), 'utf8');
+const mcpPanel = readFileSync(join(ROOT, 'client', 'src', 'components', 'MCPPanel.jsx'), 'utf8');
 const grants = readFileSync(join(ROOT, 'client', 'src', 'components', 'CuGrants.jsx'), 'utf8');
 const route = readFileSync(join(ROOT, 'server', 'routes', 'computer-use.js'), 'utf8');
 
@@ -33,13 +34,13 @@ check('U1', '电脑操控卡片 testid 与文案逐字对齐(INTERFACE §2.1)', 
     '电脑操控驱动无法使用：',
     '。请检查 CCGUI_CUA_DRIVER 指向的可执行文件。',
     '正在使用自备驱动 ',
-    '，与 CC-GUI 适配的 ',
+    '，与本应用适配的 ',
     ' 不同，部分功能可能不可用。',
     '缺少系统授权：',
     '。请在「系统设置 → 隐私与安全性」中为「',
     '」开启，然后点「重新检测」。',
     '电脑操控需要在已登录的桌面会话中运行，当前后端运行在系统服务会话（Session 0）。',
-    '电脑操控运行时启动失败：被另一个 CC-GUI 实例（进程 ',
+    '电脑操控运行时启动失败：被另一个本应用实例（进程 ',
     '已启用电脑操控：新开的会话立即生效，已打开的会话需重开后再使用。',
     '默认在后台操作，不移动你的鼠标；需要前台操控时在下方开启。',
     '第三方模型会话也加载电脑操控（每次请求约多 2.7 万 token）',
@@ -49,11 +50,14 @@ check('U1', '电脑操控卡片 testid 与文案逐字对齐(INTERFACE §2.1)', 
   assert.ok(panel.includes("'辅助功能'") && panel.includes("'屏幕录制'"), '缺授权项顺序应为 辅助功能、屏幕录制');
 });
 
-check('U2', '电脑操控卡片:已删入口与旧字段不再出现', () => {
+check('U2', '电脑操控卡片:已删入口与旧字段不再出现，且 MCPPanel 零电脑操控残留', () => {
   for (const bad of ['准备环境', '/computer-use/prepare', 'st.inputMode', 'cu-node-missing', 'st.runtimeReady', 'st.registered',
     'CU_SUBTITLE', 'CU_MODE_NOTE[', 'panel-dock-toggle']) {
-    assert.equal(panel.includes(bad), false, `MCPPanel 不应再含 ${bad}`);
+    assert.equal(panel.includes(bad), false, `ComputerUseSettingsCard 不应再含 ${bad}`);
   }
+  assert.equal(mcpPanel.includes('ComputerUseCard'), false, 'r352 M5: MCPPanel 不得再残留 ComputerUseCard');
+  assert.equal(mcpPanel.includes('CuGrants'), false, 'r352 M5: MCPPanel 不得再残留 CuGrants');
+  assert.equal(mcpPanel.includes('/api/computer-use/'), false, 'r352 M5: MCPPanel 不得再请求 /api/computer-use/*');
   assert.equal(grants.includes('cu-grant-foreground'), false, 'CuGrants 不应再有每行前台开关');
   assert.equal(grants.includes('准备环境'), false, 'CuGrants 不应再提「准备环境」');
   assert.ok(panel.includes('POST') || panel.includes("method: 'POST'"));

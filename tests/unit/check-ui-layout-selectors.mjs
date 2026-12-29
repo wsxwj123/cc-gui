@@ -299,32 +299,18 @@ check('C5 窄工具行容器:逐级收窄/隐藏模型、权限与思考强度�
   assert.match(tight, /\.cgui-composer-tools\s+\.ctrl-caret\s*\{\s*display:\s*none;\s*\}/, '极窄断点隐藏 .cgui-composer-tools .ctrl-caret');
 });
 
-// ── D. GuideTour 步骤顺序 ─────────────────────────────────────────
-check('D1 复合模型与思考强度及权限模式步骤在输入框段,顺序与工具行一致(composer → 模型与思考强度 → 权限 → 附件 → 旁问)', () => {
-  const step = (sel) => {
-    const re = new RegExp(`\\['${sel}', '([^']+)', '([^']+)'`);
-    const m = guide.match(re);
-    assert.ok(m, `找不到步骤 ${sel}`);
-    return { group: m[1], title: m[2], at: m.index };
-  };
-  const composer = step('composer');
-  const model = step('model-selector');
-  const mode = step('mode-selector');
-  const attach = step('attach');
-  const aside = step('aside');
-  assert.equal(model.group, '主会话区 · 输入框', '模型与思考强度归入输入框段');
-  assert.equal(mode.group, '主会话区 · 输入框', '权限模式归入输入框段');
-  assert.ok(!guide.includes("['effort-selector'"), '独立 effort-selector 导览步已并入 model-selector');
-  assert.ok(model.at > composer.at, '输入框本体先介绍,再介绍其中的复合模型与思考强度');
-  assert.ok(mode.at > model.at, '从左到右:复合模型在权限模式左边');
-  assert.ok(attach.at > mode.at && aside.at > attach.at, '工具行从左到右:模型与思考强度 → 权限 → 附件 → 旁问');
-  assert.ok(!guide.includes("'topbar-hitrate'"), '顶栏不再有重复的 topbar-hitrate 导览步骤');
-  const topStart = guide.indexOf('顶栏 · 模型与布局组');
-  const topEnd = guide.indexOf('顶栏 · 系统组', topStart);
-  const topBlock = guide.slice(topStart, topEnd);
-  assert.ok(topStart > 0 && topEnd > topStart, '找不到顶栏模型组注释段');
-  assert.ok(!topBlock.includes("'model-selector'") && !topBlock.includes("'effort-selector'") && !topBlock.includes("'mode-selector'"),
-    '顶栏 · 模型与布局 段不得再列出模型/推理力度/权限模式');
+// ── D. GuideTour 5 大板块导览结构 ─────────────────────────────────────────
+check('D1 r352 M9 GuideTour 收敛为 5 大板块导览，不派发 cgui:tour-ensure-draft 且文案对齐最新命名', () => {
+  assert.ok(guide.includes('export const GUIDE_TOUR_STEPS'), 'GuideTour 应导出 GUIDE_TOUR_STEPS');
+  const ids = [...guide.matchAll(/id:\s*'([^']+)'/g)].map((m) => m[1]);
+  assert.deepEqual(ids, ['sidebar', 'topbar', 'main-chat', 'composer', 'right-panel'], '5 大板块顺序固定');
+  assert.ok(!guide.includes('cgui:tour-ensure-draft'), '不再强行篡改空首页派发 cgui:tour-ensure-draft');
+  assert.ok(guide.includes('section-sidebar-collapsed'), '板块 1 须支持左栏收起态回退');
+  assert.ok(guide.includes('panel-settings'), '板块 5 须支持未展开右侧画布时的回退');
+  assert.ok(guide.includes('布局紧凑度'), '文案须对齐最新「布局紧凑度」');
+  assert.ok(guide.includes('文件 / 自动化 / 浏览器'), '文案须对齐默认 3 项');
+  assert.ok(guide.includes('扩展（MCP / 技能 / 插件）'), '文案须对齐「扩展」三合一');
+  assert.ok(guide.includes('requestAnimationFrame'), '几何重测须合批进 rAF');
 });
 
 console.log(`\ncheck-ui-layout-selectors: ${pass} passed, ${fails.length} failed`);

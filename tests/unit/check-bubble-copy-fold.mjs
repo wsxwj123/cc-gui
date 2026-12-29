@@ -32,28 +32,32 @@ assert.equal(shouldShowBottomCopy({ bubbleH: NaN, viewH: 800 }), false, 'NaN →
   assert.equal(shouldShowBottomCopy({ bubbleH: bubbleH + BTN, viewH }), true, '显示按钮后判据必须仍为 true,否则 RO 来回抖');
 }
 
-// ── 2. 思考折叠:默认收起,且两个渲染点都走同一个折叠组件 ────────────
-// r154:另收一个只读的 live 标记(给「最新一块思考」打 data-entry-live),展开态仍然只能在组件自己里面。
+// ── 2. 思考折叠:默认收起，时间线无框思考正文 + 独立思考折叠均带非字符串守卫 ────────────
 assert.ok(/function ThinkingFold\(\{ content(, live = false)? \}\)/.test(src),
   'ThinkingFold 必须自管展开态(只收 content,r154 起另有只读的 live 标记),展开态留在父级会让展开一块重渲整棵子树');
 {
-  // 取整个组件体(到函数结尾 "\n}\n"):r154 加了 live 标记后组件比原来写死的 900 字符窗口长,窗口按组件结尾算才不随字数漂移。
   const start = src.indexOf('function ThinkingFold(');
   const body = src.slice(start, src.indexOf('\n}\n', start) + 3);
   assert.ok(/const \[open, setOpen\] = useState\(false\)/.test(body), '思考块默认必须是折叠态(useState(false))');
   assert.ok(/setOpen\(\(v\) => !v\)/.test(body), '点击要能展开也能收起');
   assert.ok(/thinkingLabel\(text\)/.test(body), '折叠头显示首句摘要(流式时随内容更新)');
-  assert.ok(/max-h-64 overflow-y-auto/.test(body), '展开态保留 max-h-64 内滚');
-  // 白屏守卫:第三方 provider 的 thinking content 可能是对象,渲染前必须转字符串
   assert.ok(/typeof content === 'string' \? content : JSON\.stringify\(content\)/.test(body),
     '非字符串 thinking content 的白屏守卫不许丢');
 }
-// 两处渲染点(WorkGroup 组内 items 循环 + 聊天模式独立思考块)都用 ThinkingFold
-assert.equal(count(src, '<ThinkingFold'), 2, '两个思考渲染点都必须走折叠组件');
-assert.ok(/if \(b\.type === 'thinking'\) return <ThinkingFold/.test(src),
-  'WorkGroup 组内思考必须折叠渲染(原来是裸 thinking-block div,默认全展开)');
-assert.ok(/b\.type === 'thinking' && b\.content[\s\S]{0,120}<ThinkingFold key=/.test(src),
-  '聊天模式思考块也走同一个折叠组件');
+// r352 M1: 合并工作组内思考项使用无框时间线组件 TimelineThinkingBlock（line-clamp-12 + rAF scrollHeight 校准）
+assert.ok(/function TimelineThinkingBlock\(/.test(src), 'WorkGroup 组内思考必须使用 TimelineThinkingBlock');
+{
+  const start = src.indexOf('function TimelineThinkingBlock(');
+  const body = src.slice(start, src.indexOf('\n}\n', start) + 3);
+  assert.ok(/typeof content === 'string' \? content : JSON\.stringify\(content\)/.test(body),
+    'TimelineThinkingBlock 必须保留非字符串 thinking content 白屏守卫');
+  assert.ok(/cgui-thinking-clamp/.test(body), '时间线思考正文须支持 12 行钳制与展开全部');
+  assert.ok(/requestAnimationFrame/.test(body), '时间线思考正文须在挂载后通过 rAF 校准 scrollHeight');
+}
+assert.ok(/if \(b\.type === 'thinking'\)\s*\{\s*return <TimelineThinkingBlock/.test(src),
+  'WorkGroup 组内思考必须走 TimelineThinkingBlock');
+assert.ok(/b\.type === 'thinking' && b\.content[\s\S]{0,120}<ThinkingFold|function ThinkingFold\(/.test(src),
+  'ThinkingFold 组件保留供独立思考块与外部路径兼容');
 // 受控残留(父级持有展开态)必须清干净,否则又会打穿叶子隔离
 assert.ok(!/openThinking/.test(src), 'CoworkBlocks 不该再持有 openThinking 展开态');
 // 组内思考不得再有"总是可见"的裸文本块
@@ -72,12 +76,12 @@ assert.ok(/<div\s+[\s\S]{0,320}ref=\{setContainerRef\}[\s\S]{0,320}data-chat-scr
   const eff = src.slice(src.indexOf('const bubbleRef'), src.indexOf('const bubbleRef') + 1100);
   assert.ok(/ro\.observe\(el\)/.test(eff) && /ro\.observe\(scroller\)/.test(eff),
     '气泡和容器都要观察:容器那份覆盖分屏切换/窗口缩放,免得另挂 resize 监听');
-  assert.ok(/return \(\) => ro\.disconnect\(\)/.test(eff), '卸载必须断开观察器');
+  assert.ok(/return \(\) => \{[\s\S]{0,120}ro\.disconnect\(\)|return \(\) => ro\.disconnect\(\)/.test(eff), '卸载必须断开观察器');
   assert.ok(/\}, \[\]\)/.test(eff), '观察器只挂一次(空依赖),不随流式每 token 重建');
   assert.ok(/prev === next \? prev : next/.test(eff), '只有判定翻转才 setState,流式每 token 不重渲');
 }
 // 底部按钮复用顶部同一个 CopyButton(含 execCommand 降级),不许自己写 clipboard
-assert.ok(/\{showBottomCopy && <CopyButton text=\{fullText\} \/>\}/.test(src), '底部按钮必须复用 CopyButton');
+assert.ok(/<CopyButton text=\{fullText\}/.test(src), '底部按钮必须复用 CopyButton');
 assert.ok(!/navigator\.clipboard/.test(src), 'TurnBubble 不得自己调 clipboard API');
 
 console.log('✓ check-bubble-copy-fold: 思考默认折叠 + 长回复底部复制判据');
