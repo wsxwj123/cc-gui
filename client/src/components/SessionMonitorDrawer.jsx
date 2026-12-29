@@ -228,6 +228,8 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
   const autoTitles = useStore((s) => s.autoTitles);
   const runningSessionIds = useStore((s) => s.runningSessionIds);
   const backgroundSessions = useStore((s) => s.backgroundSessions);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isRestricted = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
   const [now, setNow] = useState(() => Date.now());
   const [stoppingAgentId, setStoppingAgentId] = useState(null);
   const [branchDeleteError, setBranchDeleteError] = useState('');
@@ -505,9 +507,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
     onClose?.();
   };
 
-  // r352 M12: 监控抽屉直接删除支线会话（Fail-Closed 门禁 + 二次确认 + 行级防连点 + 零假删）
-  const isRestricted = typeof window !== 'undefined' && window.__cguiRemoteAuth?.isLocal !== true;
-
+  // r352 M12: 监控抽屉直接删除支线会话（响应式 Fail-Closed 门禁 + 二次确认 + 行级防连点 + 零假删）
   const handleDeleteBranch = async (branch) => {
     if (isRestricted || !branch?.sessionId) return;
     const sid = branch.sessionId;

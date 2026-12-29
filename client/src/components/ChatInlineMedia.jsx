@@ -81,7 +81,7 @@ function dataUrlToFile(dataUrl, fileName) {
   }
 }
 
-async function quoteMediaToActiveComposer({ src, name, path, isSvg = false }) {
+async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRemote = false }) {
   const st = useStore.getState();
   const targetKey = focusedComposerKey(st);
   if (!targetKey) return;
@@ -101,7 +101,10 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false }) {
     file = dataUrlToFile(src, name || (isSvg ? 'image.svg' : 'image.png'));
   } else {
     try {
-      const resp = await fetch(src);
+      const resp = await fetch(
+        src,
+        isRemote ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined,
+      );
       if (resp.ok) {
         const blob = await resp.blob();
         const ext = (blob.type || '').includes('svg') ? 'svg' : ((blob.type || '').split('/')[1] || 'png');
@@ -117,9 +120,9 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false }) {
   }
 }
 
-// ── r352 M14: 工作区外 P1–P3 确定性媒体安全兜底卡（仅安全只读 reveal/复制路径；公网受限脱敏 basename） ──
-function OutOfWorkspaceMediaCard({ path, mediaKind = 'image', isRestricted = false }) {
-  const displayName = safeMediaBasename(path) || '媒体文件';
+// ── r352 M14: 工作区外 P1–P3 确定性媒体安全兜底卡（仅安全只读 reveal/复制路径；公网受限父层纵深脱敏仅传 basename） ──
+function OutOfWorkspaceMediaCard({ displayName: propDisplayName = '', path = '', mediaKind = 'image', isRestricted = false }) {
+  const displayName = propDisplayName || safeMediaBasename(path) || '媒体文件';
   const [copied, setCopied] = useState(false);
   const [revealing, setRevealing] = useState(false);
 
@@ -1448,7 +1451,8 @@ export function ChatInlineMediaGallery({
       {oowItems.map((item) => (
         <OutOfWorkspaceMediaCard
           key={item.key}
-          path={item.path}
+          displayName={safeMediaBasename(item.path)}
+          path={isRestricted ? '' : item.path}
           mediaKind={item.mediaKind}
           isRestricted={isRestricted}
         />
@@ -1483,10 +1487,9 @@ export function TurnInlineMediaHost({
 }) {
   const wsCtx = useContext(ChatWorkspaceContext);
   const workspaceRoot = wsCtx?.workspaceRoot || '';
-  const remoteAccessProfile = useStore((s) => s.remoteAccessProfile);
-  const isRestricted = typeof window !== 'undefined'
-    && (window.__cguiRemoteAuth?.isLocal !== true
-      || (window.__cguiRemoteAuth?.isLocal === false && (window.__cguiRemoteAuth?.viaTunnel === true || (remoteAccessProfile && remoteAccessProfile !== 'lan-parity'))));
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  // 响应式 Fail-Closed：/api/auth-status 未落定或非本机时一律受限，落定本机后自动响应式解锁
+  const isRestricted = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
   const canQuote = !isReadOnly && !isRestricted;
 
   const [bodyImages, setBodyImages] = useState([]);

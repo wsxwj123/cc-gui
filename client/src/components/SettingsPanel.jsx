@@ -230,7 +230,7 @@ const SETTINGS_INDEX = [
   { id: 'set-projects', tab: 'projects', title: '项目配置与工作区信任态', keys: '项目 工作区 路径 信任 trust git worktree projects' },
   { id: 'set-about', tab: 'about', title: '关于、项目文档、版本矩阵与脱敏诊断包导出', keys: '关于 about github 文档 readme releases issues 架构 版本 sdk cli 通道 目录 诊断包 导出 bundle 指引 更新' },
 ];
-const tabOf = (section) => normalizeSettingsTab(SETTINGS_INDEX.find((it) => it.id === section)?.tab);
+export const tabOf = (section) => normalizeSettingsTab(SETTINGS_INDEX.find((it) => it.id === section)?.tab);
 
 const SHORTCUT_GROUPS_DATA = [
   ['全局与导航', [
@@ -344,11 +344,11 @@ function RestrictedInteractiveShell({ restricted, children, className = '' }) {
   );
 }
 
-function RestrictedWriteFieldset({ restricted, notice = '', children, className = '' }) {
+function RestrictedWriteFieldset({ restricted, showNotice = true, notice = '', children, className = '' }) {
   if (!restricted) return children;
   return (
     <div className={`space-y-2.5 ${className}`} data-cgui-restricted-writes="1">
-      {notice && (
+      {showNotice && notice && (
         <div className="rounded-lg border cg-tone-warn px-3 py-2 text-[0.75rem] font-body flex items-center gap-2">
           <Shield size={14} className="shrink-0" />
           <span>{notice}</span>
@@ -479,11 +479,19 @@ export function SettingsPanel({
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState(null);
+  const storeRemoteAuth = useStore((s) => s.remoteAuth);
   const [authInfo, setAuthInfo] = useState(() => (
-    window.__cguiRemoteAuth?.resolved
-      ? window.__cguiRemoteAuth
-      : { isLocal: false, viaTunnel: false, accessProfile: null, resolved: false }
+    storeRemoteAuth?.resolved
+      ? storeRemoteAuth
+      : (window.__cguiRemoteAuth?.resolved
+        ? window.__cguiRemoteAuth
+        : { isLocal: false, viaTunnel: false, accessProfile: null, resolved: false })
   ));
+  useEffect(() => {
+    if (storeRemoteAuth?.resolved) {
+      setAuthInfo(storeRemoteAuth);
+    }
+  }, [storeRemoteAuth]);
   const [extensionsSubTab, setExtensionsSubTab] = useState(() => (
     inferExtensionsSubTab(initialTab, initialSubTab) || 'mcp'
   ));
@@ -575,18 +583,28 @@ export function SettingsPanel({
           resolved: true,
         };
         window.__cguiRemoteAuth = info;
+        useStore.getState().setRemoteAuth(info);
         setAuthInfo(info);
       })
       .catch(() => {
         if (!alive) return;
-        setAuthInfo((cur) => (cur?.resolved ? cur : { isLocal: false, viaTunnel: true, accessProfile: null, resolved: true }));
+        const fallback = { isLocal: false, viaTunnel: true, accessProfile: null, resolved: true };
+        setAuthInfo((cur) => {
+          if (cur?.resolved) return cur;
+          window.__cguiRemoteAuth = fallback;
+          useStore.getState().setRemoteAuth(fallback);
+          return fallback;
+        });
       });
     return () => { alive = false; };
   }, []);
 
   const authPending = authInfo?.resolved !== true;
   const isLocal = authInfo?.resolved === true && authInfo?.isLocal === true;
-  const isRestrictedTunnel = authInfo?.resolved === true && !isLocal;
+  // Fail-Closed：首包未返前即默认为受限只读，彻底杜绝首帧 Fail-Open 写窗口；提示条仅在确认非本机后展示避免闪黄
+  const isWriteRestricted = !authInfo?.resolved || authInfo?.isLocal !== true;
+  const showRestrictedNotice = authInfo?.resolved === true && !isLocal;
+  const isRestrictedTunnel = isWriteRestricted;
   const redactedForTunnel = Boolean(settings?.redactedForTunnel === true);
 
   // 「已保存」提示与滚动高亮环的短定时器统一登记,卸载 cleanup 全清
@@ -788,7 +806,8 @@ export function SettingsPanel({
       case 'general':
         return (
           <RestrictedWriteFieldset
-            restricted={isRestrictedTunnel}
+            restricted={isWriteRestricted}
+            showNotice={showRestrictedNotice}
             notice="公网受限模式下仅支持只读浏览常规配置，服务端写入与偏好修改已禁用。"
           >
             <GeneralTab settings={settings} />
@@ -797,13 +816,14 @@ export function SettingsPanel({
       case 'appearance':
         return (
           <div id="set-appearance" className="max-w-[680px] space-y-3">
-            {renderAppearance ? renderAppearance({ inModal: true, isLocal, isRestricted: isRestrictedTunnel }) : null}
+            {renderAppearance ? renderAppearance({ inModal: true, isLocal, isRestricted: isWriteRestricted }) : null}
           </div>
         );
       case 'notifications':
         return (
           <RestrictedWriteFieldset
-            restricted={isRestrictedTunnel}
+            restricted={isWriteRestricted}
+            showNotice={showRestrictedNotice}
             notice="公网受限模式下仅支持只读查看通知与本机媒体设置，修改已禁用。"
             className="max-w-[760px]"
           >
@@ -819,7 +839,7 @@ export function SettingsPanel({
       case 'provider':
         return (
           <div id="set-provider" className="h-full flex flex-col min-h-0 overflow-hidden">
-            {isRestrictedTunnel && (
+            {showRestrictedNotice && (
               <div className="shrink-0 mx-5 mt-3 rounded-lg border cg-tone-warn px-3 py-2 text-[length:var(--fs-meta)] font-body flex items-center gap-2">
                 <Shield size={14} className="shrink-0" />
                 <span>公网受限模式下仅展示脱敏 Provider 摘要（零明文密钥），增删改与切换已禁用。</span>
@@ -828,10 +848,10 @@ export function SettingsPanel({
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
               {renderProvider ? renderProvider({
                 initialEditId: providerEditId,
-                isRestricted: isRestrictedTunnel,
+                isRestricted: isWriteRestricted,
                 extraFooterSlot: (
                   <div className="space-y-3 pt-4 mt-4 border-t border-canvas-deep/60">
-                    <RestrictedWriteFieldset restricted={isRestrictedTunnel}>
+                    <RestrictedWriteFieldset restricted={isWriteRestricted} showNotice={false}>
                       <div id="set-disable-response-compression"><DisableResponseCompressionToggle /></div>
                     </RestrictedWriteFieldset>
                     <div className="settings-group-card text-[length:var(--fs-meta)] text-ink-muted font-body flex items-center justify-between gap-2 flex-wrap">
@@ -851,7 +871,8 @@ export function SettingsPanel({
               <UsagePanel />
             </div>
             <RestrictedWriteFieldset
-              restricted={isRestrictedTunnel}
+              restricted={isWriteRestricted}
+              showNotice={showRestrictedNotice}
               notice="公网受限模式下禁止修改单次预算上限。"
               className="max-w-[680px]"
             >
@@ -862,7 +883,8 @@ export function SettingsPanel({
       case 'memory':
         return (
           <RestrictedWriteFieldset
-            restricted={isRestrictedTunnel}
+            restricted={isWriteRestricted}
+            showNotice={showRestrictedNotice}
             notice="公网受限模式下禁止修改会话同步策略与记忆文件。"
             className="max-w-[780px]"
           >
@@ -877,7 +899,8 @@ export function SettingsPanel({
       case 'agents':
         return (
           <RestrictedWriteFieldset
-            restricted={isRestrictedTunnel}
+            restricted={isWriteRestricted}
+            showNotice={showRestrictedNotice}
             notice="公网受限模式下仅支持只读查看自定义 Agent，新建、编辑与删除已禁用。"
           >
             <div id="set-agents" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[420px]">
@@ -890,11 +913,11 @@ export function SettingsPanel({
           <ExtensionsTab
             subTab={extensionsSubTab}
             onSubTabChange={(nextSub) => setExtensionsSubTab(nextSub)}
-            isRestricted={isRestrictedTunnel}
+            isRestricted={isWriteRestricted}
           />
         );
       case 'computer':
-        return <ComputerControlTab isLocal={isLocal} authPending={authPending} isRestricted={isRestrictedTunnel} />;
+        return <ComputerControlTab isLocal={isLocal} authPending={authPending} isRestricted={isWriteRestricted} />;
       case 'automations':
         return (
           <div className="max-w-[780px] space-y-4">
@@ -916,7 +939,8 @@ export function SettingsPanel({
               </button>
             </div>
             <RestrictedWriteFieldset
-              restricted={isRestrictedTunnel}
+              restricted={isWriteRestricted}
+              showNotice={showRestrictedNotice}
               notice="公网受限模式下禁止修改公网隧道与远程主机配置。"
             >
               <NetworkSettingsContainer />
@@ -926,7 +950,8 @@ export function SettingsPanel({
       case 'permissions':
         return (
           <RestrictedWriteFieldset
-            restricted={isRestrictedTunnel}
+            restricted={isWriteRestricted}
+            showNotice={showRestrictedNotice}
             notice="公网受限模式下禁止修改默认权限模式、权限规则与审批策略。"
             className="max-w-[780px]"
           >
@@ -939,7 +964,8 @@ export function SettingsPanel({
       case 'hooks_git':
         return (
           <RestrictedWriteFieldset
-            restricted={isRestrictedTunnel}
+            restricted={isWriteRestricted}
+            showNotice={showRestrictedNotice}
             notice="公网受限模式下禁止修改 Hooks 脚本与 Git 偏好配置。"
             className="max-w-[780px]"
           >
@@ -953,7 +979,8 @@ export function SettingsPanel({
         return (
           <div className="space-y-4 max-w-[780px]">
             <RestrictedWriteFieldset
-              restricted={isRestrictedTunnel}
+              restricted={isWriteRestricted}
+              showNotice={showRestrictedNotice}
               notice="公网受限模式下禁止执行本机环境安装、医生体检与终止进程操作。"
             >
               <div id="set-env-check"><EnvCheckPanel asModal={false} /></div>

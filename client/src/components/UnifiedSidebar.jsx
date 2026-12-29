@@ -160,6 +160,7 @@ function ProjectRowMenu({
   onWorktree,
   onQuickWorktree = null,
   onToggleArchived,
+  isRestricted = false,
 }) {
   const [open, setOpen] = useState(false);
   const btnRef = useRef(null);
@@ -187,7 +188,7 @@ function ProjectRowMenu({
           <Pin size={12} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />
           {pinned ? '取消置顶' : '置顶到列表最前'}
         </button>
-        {!isWorktreeProject && onQuickWorktree && (
+        {!isRestricted && !isWorktreeProject && onQuickWorktree && (
           <button
             role="menuitem"
             data-testid="project-menu-quick-worktree"
@@ -198,17 +199,19 @@ function ProjectRowMenu({
             <GitBranch size={14} className="text-accent" />在独立分支新建会话
           </button>
         )}
-        <button
-          role="menuitem"
-          data-cgui="new-worktree-btn"
-          data-tour="new-worktree"
-          data-testid="project-menu-manage-worktrees"
-          onClick={run(onWorktree)}
-          className={item}
-          title="查看或新建该仓库的隔离工作树与分支"
-        >
-          <GitBranch size={14} className="text-ink-faint" />管理隔离分支…
-        </button>
+        {!isRestricted && (
+          <button
+            role="menuitem"
+            data-cgui="new-worktree-btn"
+            data-tour="new-worktree"
+            data-testid="project-menu-manage-worktrees"
+            onClick={run(onWorktree)}
+            className={item}
+            title="查看或新建该仓库的隔离工作树与分支"
+          >
+            <GitBranch size={14} className="text-ink-faint" />管理隔离分支…
+          </button>
+        )}
         {globalArchivedOnly ? (
           <button role="menuitem" onClick={run(onExitGlobalArchived)} className={item}>
             <Archive size={12} className="text-accent" />
@@ -490,6 +493,8 @@ export function UnifiedSidebar() {
   );
 
   // ── 挂载拉取:项目列表 / 置顶(含元数据速查)/ 隐藏列表 ───────────────────────
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isSidebarRestricted = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
   const storeHiddenProjects = useStore((s) => s.hiddenProjects);
   const [hidden, setHidden] = useState(() => new Set(storeHiddenProjects || EMPTY_ARRAY));
   const [hiddenLoaded, setHiddenLoaded] = useState(() => storeHiddenProjects !== null);
@@ -2333,7 +2338,8 @@ export function UnifiedSidebar() {
     e?.stopPropagation();
     if (!tree?.path || !wtProject || tree.isMain) return;
     const mainTree = Array.isArray(worktreeList) ? worktreeList.find((t) => t.isMain) : null;
-    const msg = `把分支 ${tree.branch || '(detached)'} 合并到 ${mainTree?.branch || '主工作树当前分支'}？\n\n` +
+    const branchDisplay = (!tree.branch || tree.branch === '(detached)') ? '游离提交（未挂分支）' : tree.branch;
+    const msg = `把分支 ${branchDisplay} 合并到 ${mainTree?.branch || '主工作树当前分支'}？\n\n` +
       `该分支相对${wtBaseLabel(tree)}领先 ${tree.aheadCount || 0} 个提交。合并在主工作树执行；若有冲突会自动取消,不留半合并状态。`;
     if (!(await confirmDialog(msg))) return;
     try {
@@ -2700,6 +2706,7 @@ export function UnifiedSidebar() {
                             onWorktree={() => openWorktreePicker(project)}
                             onQuickWorktree={() => quickNewWorktreeSession(project)}
                             onToggleArchived={() => { if (!pinnedExpandedSet.has(hash)) togglePinnedProject(hash); toggleArchivedView(hash); }}
+                            isRestricted={isSidebarRestricted}
                           />
                         </div>
                       </div>
@@ -3001,6 +3008,7 @@ export function UnifiedSidebar() {
                     onWorktree={() => openWorktreePicker(project)}
                     onQuickWorktree={() => quickNewWorktreeSession(project)}
                     onToggleArchived={() => { if (!expandedSet.has(hash)) toggleProject(hash); toggleArchivedView(hash); }}
+                    isRestricted={isSidebarRestricted}
                   />
                 </div>
               </div>
@@ -3308,7 +3316,7 @@ function WorktreePickerModal({
                   <div className="flex items-center gap-2 mb-0.5 min-w-0 flex-wrap">
                     <GitBranch size={12} className="text-accent shrink-0" />
                     <span className="text-xs font-medium font-mono text-ink truncate min-w-0">
-                      {t.branch || '(detached)'}
+                      {(!t.branch || t.branch === '(detached)') ? '游离提交（未挂分支）' : t.branch}
                     </span>
                     {t.isMain && (
                       <span className="text-[0.75rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-body">主</span>

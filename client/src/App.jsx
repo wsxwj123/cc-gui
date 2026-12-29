@@ -182,7 +182,7 @@ import { HomeSeasonalScene } from './components/HomeSeasonalScene.jsx';
 import { HomePoetryBar } from './components/HomePoetryBar.jsx';
 import { detectLocalSeasonAndTod } from './data/homePoetry.js';
 import { ProcessPanel } from './components/ProcessPanel.jsx';
-import { SettingsPanel, ChatBackgroundCard, normalizeSettingsTab, inferExtensionsSubTab } from './components/SettingsPanel.jsx';
+import { SettingsPanel, ChatBackgroundCard, normalizeSettingsTab, inferExtensionsSubTab, tabOf } from './components/SettingsPanel.jsx';
 import { SettingsModalShell } from './components/SettingsModalShell.jsx';
 import { useBoundaryDrag, resetAllLayoutDims, getPaneWeightsDim, setPaneWeightsDim, showDragBadge, hideDragBadge, SplitPane } from './hooks/useBoundaryDrag.js';
 import { SidebarUpdateControl, MobileUpdateModalHost } from './components/SidebarUpdateControl.jsx';
@@ -831,9 +831,9 @@ function ThemeToggle() {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
   const themeTone = useStore((s) => s.themeTone);
-  const remoteAccessProfile = useStore((s) => s.remoteAccessProfile);
-  const isLocal = window.__cguiRemoteAuth?.isLocal !== false;
-  const isRestricted = !isLocal && (window.__cguiRemoteAuth?.viaTunnel === true || (remoteAccessProfile && remoteAccessProfile !== 'lan-parity'));
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isLocal = remoteAuth?.resolved === true && remoteAuth?.isLocal === true;
+  const isRestricted = !isLocal;
   const ToneIcon = themeTone === 'light' ? Sun : themeTone === 'dark' ? Moon : Monitor;
 
   return (
@@ -1916,7 +1916,7 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
                 className={`w-full text-left px-3 py-1.5 text-[0.8125rem] font-body flex items-center justify-between gap-2 hover:bg-canvas-warm transition-colors ${active ? 'bg-accent/10 text-accent font-medium' : 'text-ink-soft'}`}
               >
                 <span className="min-w-0 flex-1 truncate font-body">{formatPathShort(p.path)}</span>
-                {p.isWorktree && <span className="shrink-0 text-[0.75rem] px-1 py-px rounded bg-canvas-deep/60 text-ink-faint font-mono">WT</span>}
+                {p.isWorktree && <GitBranch size={12} className="shrink-0 text-accent" title="独立分支工作树" />}
                 {active && <Check size={12} className="shrink-0 text-accent" />}
               </button>
             );
@@ -3783,11 +3783,16 @@ function HomeState({ tabIndex = 0 }) {
   }, []);
   const [attachmentError, setAttachmentError] = useState('');
   const [restoredOrphan, setRestoredOrphan] = useState(null);
-  // r352 M10: 新建会话首页紧凑运行模式轻选单（零高度跳动 + 默认模式竞态兜底）
-  const remoteAccessProfile = useStore((s) => s.remoteAccessProfile);
-  const isHomeRestricted = window.__cguiRemoteAuth?.isLocal === false
-    && (window.__cguiRemoteAuth?.viaTunnel === true || (remoteAccessProfile && remoteAccessProfile !== 'lan-parity'));
+  // r352 M10: 新建会话首页紧凑运行模式轻选单（响应式 Fail-Closed + 默认模式竞态兜底）
+  const homeRemoteAuth = useStore((s) => s.remoteAuth);
+  const isHomeRestricted = !homeRemoteAuth?.resolved || homeRemoteAuth?.isLocal !== true;
   const [isolateWorktree, setIsolateWorktree] = useState(() => !isHomeRestricted && getWorktreeDefaultMode() === 'worktree');
+  const homeUserPickedModeRef = useRef(false);
+  useEffect(() => {
+    if (!isHomeRestricted && !homeUserPickedModeRef.current && getWorktreeDefaultMode() === 'worktree') {
+      setIsolateWorktree(true);
+    }
+  }, [isHomeRestricted]);
   const [wtMenuOpen, setWtMenuOpen] = useState(false);
   const [wtCustomOpen, setWtCustomOpen] = useState(false);
   const [wtCustomName, setWtCustomName] = useState('');
@@ -4586,9 +4591,7 @@ function HomeState({ tabIndex = 0 }) {
           />
           <div className="cgui-composer-tools flex items-center gap-1 px-2 pb-2 pt-1">
             <ModelSelector compact permKey={HOME_DRAFT_KEY} effortPermKey={null} drop="up" variant="composer" />
-            <div className="shrink-0">
-              <PermissionModeSelector permKey={HOME_DRAFT_KEY} />
-            </div>
+            <PermissionModeSelector permKey={HOME_DRAFT_KEY} />
             <button
               type="button"
               data-testid="home-attachment-add"
@@ -4687,7 +4690,7 @@ function HomeState({ tabIndex = 0 }) {
                   <button
                     type="button"
                     data-testid="home-wt-mode-local"
-                    onClick={() => { setIsolateWorktree(false); setWtMenuOpen(false); }}
+                    onClick={() => { homeUserPickedModeRef.current = true; setIsolateWorktree(false); setWtMenuOpen(false); }}
                     className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors ${
                       !effectiveIsolate
                         ? 'border-accent bg-accent/10 text-ink'
@@ -4705,7 +4708,7 @@ function HomeState({ tabIndex = 0 }) {
                   <button
                     type="button"
                     data-testid="home-wt-mode-worktree"
-                    onClick={() => { setIsolateWorktree(true); }}
+                    onClick={() => { homeUserPickedModeRef.current = true; setIsolateWorktree(true); }}
                     className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors ${
                       effectiveIsolate
                         ? 'border-accent bg-accent/10 text-ink'
@@ -5935,9 +5938,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     }
   }, [paneSessions, sessionWorkspaceRoot]);
   const [branchSummary, setBranchSummary] = useState(null);
-  const paneRemoteAccessProfile = useStore((s) => s.remoteAccessProfile);
-  const isPaneRestricted = window.__cguiRemoteAuth?.isLocal === false
-    && (window.__cguiRemoteAuth?.viaTunnel === true || (paneRemoteAccessProfile && paneRemoteAccessProfile !== 'lan-parity'));
+  const paneRemoteAuth = useStore((s) => s.remoteAuth);
+  const isPaneRestricted = !paneRemoteAuth?.resolved || paneRemoteAuth?.isLocal !== true;
   const paneId = useStore((s) => s.paneIds?.[tabIndex] || `pane-${tabIndex}`);
   // R13:本窗格当前 owner 绑定代际 —— 与窗格根上的 data-generation 同源,发布在流动内容
   // 容器上(合同:窗格给 pane-id/owner-key,流动内容容器给 generation/run-id)。
@@ -16057,16 +16059,24 @@ function ProviderManager({
       {/* 右栏主体独立滚动区 */}
       <div data-testid="provider-detail-scroll" className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
         {headerTestResult && inspectMode === 'detail' && (
-          <div className={`text-[length:var(--fs-meta)] font-body rounded-lg px-3 py-2 border ${headerTestResult.ok
+          <div className={`text-[length:var(--fs-meta)] font-body rounded-lg px-3 py-2 border flex items-start gap-1.5 ${headerTestResult.ok
             ? 'text-success border-success/30 bg-success/10'
             : headerTestResult.notice
               ? 'text-warning border-warning/30 bg-warning/10'
               : 'text-error border-error/30 bg-error/10'}`}>
-            {headerTestResult.ok
-              ? `✓ 连接成功 —— 模型「${headerTestResult.model}」可正常响应`
-              : headerTestResult.notice
-                ? <span className="break-all whitespace-pre-wrap">{headerTestResult.error}</span>
-                : <span className="break-all whitespace-pre-wrap">✗ 连接失败：{headerTestResult.error}</span>}
+            {headerTestResult.ok ? (
+              <>
+                <Check size={14} className="shrink-0 mt-0.5" />
+                <span>连接成功 —— 模型「{headerTestResult.model}」可正常响应</span>
+              </>
+            ) : headerTestResult.notice ? (
+              <span className="break-all whitespace-pre-wrap">{headerTestResult.error}</span>
+            ) : (
+              <>
+                <X size={14} className="shrink-0 mt-0.5" />
+                <span className="break-all whitespace-pre-wrap">连接失败：{headerTestResult.error}</span>
+              </>
+            )}
           </div>
         )}
 
@@ -18797,13 +18807,16 @@ export default function App() {
           const r = await fetch(`/api/bgtask/output?path=${encodeURIComponent(t.outputPath)}&offset=${prev.size}`);
           const d = await r.json();
           if (!d.exists) continue; // 文件未落盘/被清,不妄判
+          // 写回前复查最新状态：若在 await 期间该任务已收敛至终态，绝不覆写 livePhase
+          const latest = useStore.getState().bgTasks?.[t.id];
+          if (!latest || ['done', 'failed', 'killed', 'stopped', 'error'].includes(latest.status)) continue;
           if (d.size > prev.size) {
             sizes[t.id] = { size: d.size, stale: 0 };
-            if (t.livePhase !== 'running') st.upsertBgTask(t.id, { livePhase: 'running' });
+            if (latest.livePhase !== 'running') st.upsertBgTask(t.id, { livePhase: 'running' });
           } else {
             const stale = prev.stale + 1;
             sizes[t.id] = { size: prev.size, stale };
-            if (stale >= 6 && t.livePhase !== 'idle') st.upsertBgTask(t.id, { livePhase: 'idle' });
+            if (stale >= 6 && latest.livePhase !== 'idle') st.upsertBgTask(t.id, { livePhase: 'idle' });
           }
         } catch { /* 网络瞬断,下轮再试 */ }
       }
@@ -18857,7 +18870,8 @@ export default function App() {
   }, [runWithSettingsDirtyGuard]);
 
   const openSettingsCenter = useCallback((tab = null, { subTab = null, section = null, editId = null, toggle = false } = {}) => {
-    const resolvedTab = tab !== null && tab !== undefined ? normalizeSettingsTab(tab) : null;
+    const inferredFromSection = (tab === null || tab === undefined) && section ? tabOf(section) : null;
+    const resolvedTab = tab !== null && tab !== undefined ? normalizeSettingsTab(tab) : inferredFromSection;
     const resolvedSub = inferExtensionsSubTab(tab, subTab);
     if (toggle && settingsModalOpenRef.current && (!resolvedTab || settingsModalTabRef.current === resolvedTab)) {
       closeSettingsCenter();
@@ -19007,7 +19021,7 @@ export default function App() {
         };
         window.__cguiRemoteAuth = info;
         setRemoteAuthInfo(info);
-        useStore.getState().setRemoteAccessProfile(info.accessProfile);
+        useStore.getState().setRemoteAuth(info);
         setAuthLocked(!!(d?.required && !d?.authed));
         if (!info.isLocal) {
           disposeT2();
@@ -19020,6 +19034,7 @@ export default function App() {
         const fallback = { isLocal: false, viaTunnel: true, required: false, accessProfile: null, resolved: true };
         window.__cguiRemoteAuth = fallback;
         setRemoteAuthInfo(fallback);
+        useStore.getState().setRemoteAuth(fallback);
         disposeT2();
       });
     return () => { alive = false; };

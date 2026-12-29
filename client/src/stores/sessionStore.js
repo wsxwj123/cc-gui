@@ -1703,9 +1703,27 @@ export const useStore = create((set, get) => ({
   // r151a:GET /api/auto-audit/status 的应答(第三方 auto 审计:official / enabled / providerId / 审核模型…);
   // null = 还没取到(此时"是不是第三方"沿用 providerHint、总开关按关)。WS auto-audit / third-party-auto 广播刷新。
   autoAuditStatus: null,
-  // r344: 公网托管隧道受限访问档位（纯内存，由 App.jsx 同步 /api/auth-status 的 accessProfile，登出/吊销清零）。
+  // r344 / r352: 响应式远端/公网访问态（Fail-Closed：未落定前 resolved=false, isLocal=false），
+  // 由 App.jsx 与 SettingsPanel.jsx 的 /api/auth-status 同步写入，消除首帧 Fail-Open 与静态 window 读滞后。
   remoteAccessProfile: null,
-  setRemoteAccessProfile: (profile) => set({ remoteAccessProfile: typeof profile === 'string' && profile ? profile : null }),
+  remoteAuth: { resolved: false, isLocal: false, viaTunnel: false, accessProfile: null },
+  setRemoteAccessProfile: (profile) => set((s) => {
+    const nextProfile = typeof profile === 'string' && profile ? profile : null;
+    return {
+      remoteAccessProfile: nextProfile,
+      remoteAuth: s.remoteAuth ? { ...s.remoteAuth, accessProfile: nextProfile } : { resolved: false, isLocal: false, viaTunnel: false, accessProfile: nextProfile },
+    };
+  }),
+  setRemoteAuth: (next) => set(() => {
+    const profile = typeof next?.accessProfile === 'string' && next.accessProfile ? next.accessProfile : null;
+    const auth = {
+      resolved: next?.resolved === true,
+      isLocal: next?.isLocal === true,
+      viaTunnel: next?.viaTunnel === true,
+      accessProfile: profile,
+    };
+    return { remoteAuth: auth, remoteAccessProfile: profile };
+  }),
   // r76:已配置 provider 行(mergeProviderLists 的输出,含 name + models[])。
   // 助手气泡头按消息的 model id 在这里找归属 provider。恒为数组(选择器直取,
   // 不许写 `|| []` —— 新引用会触发 React #185 白屏)。

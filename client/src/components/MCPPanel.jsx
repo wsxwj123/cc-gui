@@ -41,9 +41,9 @@ function PingButton({ name, disabled = false }) {
     // 浮层锚定到整张服务器卡片(卡片有 relative)而非本按钮:锚按钮时 w-64 向左展开会越过
     // 面板左边界(Windows 用户实报溢出);left-0/right-0 撑满卡片宽,永不越界。
     <span className="inline-flex">
-      <button onClick={ping}
-        title={state === 'err' ? '连接失败 —— 见下方原因' : '点击测试 MCP 服务器连通性 (ping)'}
-        className={`p-1 rounded transition-colors ${
+      <button type="button" onClick={ping} disabled={disabled}
+        title={disabled ? '公网受限模式已禁用探测' : (state === 'err' ? '连接失败 —— 见下方原因' : '点击测试 MCP 服务器连通性 (ping)')}
+        className={`p-1 rounded transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
           state === 'ok' ? 'text-success' :
           state === 'err' ? 'text-error' :
           state === 'busy' ? 'text-ink-muted' :
@@ -451,7 +451,7 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
   // 不整表重读:缓存作废后的普通读取只有配置文件里的服务器,插件带的要等健康检查补,重读会让它们暂时消失。
   // 失败:卡片下方显示原因,再重读一次列表。
   const handleAllWorkspaces = async (srv, enable) => {
-    if (!srv || allBusy) return;
+    if (isRestricted || !srv || allBusy) return;
     const { name } = srv;
     setMoreOpen(null);
     if (!enable) {
@@ -517,6 +517,7 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
   };
 
   const handleDelete = async (srv) => {
+    if (isRestricted) return;
     if (!(await confirmDialog(`删除 MCP 服务器「${srv.label || srv.name}」?\n会执行 claude mcp remove,不可撤销。`, { danger: true, confirmText: '删除' }))) return;
     setServers((prev) => prev.filter((s) => s.name !== srv.name));
     try {
@@ -962,20 +963,20 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
                         )}
                         <PingButton name={srv.name} disabled={isRestricted} />
                         <button disabled={isRestricted} onClick={() => { if (!isRestricted) setForm(srv); }} title="编辑"
-                          className="p-1 rounded text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors"><Pencil size={11} /></button>
-                        <button onClick={() => handleDelete(srv)} title="删除"
-                          className="p-1 rounded text-ink-faint hover:text-error hover:bg-canvas-warm transition-colors"><Trash2 size={11} /></button>
+                          className="p-1 rounded text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors disabled:opacity-45 disabled:cursor-not-allowed"><Pencil size={11} /></button>
+                        <button disabled={isRestricted} onClick={() => { if (!isRestricted) void handleDelete(srv); }} title="删除"
+                          className="p-1 rounded text-ink-faint hover:text-error hover:bg-canvas-warm transition-colors disabled:opacity-45 disabled:cursor-not-allowed"><Trash2 size={11} /></button>
                       </div>
                       {userScope && (
                         <div className="relative" data-mcp-more-menu>
-                          <button data-testid="mcp-more" title="更多操作"
-                            onClick={() => setMoreOpen((cur) => (cur === srv.name ? null : srv.name))}
-                            className={`p-1 rounded transition-colors hover:bg-canvas-warm ${moreOpen === srv.name ? 'text-ink' : 'text-ink-faint hover:text-ink-muted'} ${disabled ? 'opacity-50' : ''}`}>
+                          <button data-testid="mcp-more" title="更多操作" disabled={isRestricted}
+                            onClick={() => { if (!isRestricted) setMoreOpen((cur) => (cur === srv.name ? null : srv.name)); }}
+                            className={`p-1 rounded transition-colors hover:bg-canvas-warm disabled:opacity-45 disabled:cursor-not-allowed ${moreOpen === srv.name ? 'text-ink' : 'text-ink-faint hover:text-ink-muted'} ${disabled ? 'opacity-50' : ''}`}>
                             <MoreHorizontal size={11} />
                           </button>
-                          {moreOpen === srv.name && (
+                          {moreOpen === srv.name && !isRestricted && (
                             <div className="absolute right-0 top-full mt-1 z-[60] min-w-[148px] rounded-lg border border-canvas-deep bg-canvas shadow-popover py-1">
-                              <button onClick={() => handleAllWorkspaces(srv, false)} disabled={!!allBusy}
+                              <button onClick={() => { if (!isRestricted) void handleAllWorkspaces(srv, false); }} disabled={isRestricted || !!allBusy}
                                 className="w-full text-left px-3 py-1.5 text-[0.75rem] font-body text-error hover:bg-error/10 transition-colors disabled:opacity-50">
                                 在所有工作区停用
                               </button>
