@@ -8,6 +8,7 @@
 // 可交付条目交给命令行(与窗格一样合批)。POST /api/chat 回 409 queued-turn-running(命令行正在跑排队那一轮)时条目不动,
 // 按「会话忙」退避,等这一轮结束。
 import { createQueueId, firstDrainableIndex, isAutoContinueItem, isDraftQueueKey, withoutBgSendFields } from './steerQueue.js';
+import { resolvePermissionModeFor } from './sessionSync.js';
 import { QUEUE_NOTICE } from './nativeQueue.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody } from './chatRequest.js';
 import { gateHistModel } from './routing.js';
@@ -194,8 +195,7 @@ export function holdReasonText(code, detail) {
  * 会话分支出来时记下的当时全局档,也就是这个会话的权限菜单里显示的那一档);完全没有记录才按「逐步确认」(default),不回落全局默认。
  */
 export function resolveBgPermissionMode(permissionModeBySession, key) {
-  const m = permissionModeBySession?.[key];
-  return typeof m === 'string' && m ? m : 'default';
+  return resolvePermissionModeFor(permissionModeBySession, 'default', key);
 }
 
 /** 历史模型:入队快照里那条消息按当时的 providerEpoch 门控;快照为空(会话第一轮)时用轮询结果里该会话进程的 model(进程早于 epoch 不用)。 */

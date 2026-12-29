@@ -9,7 +9,8 @@ import { isTauri } from '../utils/pickDirectory.js';
 import { CLOSE_BEHAVIOR_OPTIONS, fetchCloseBehavior, getCloseBehaviorHint, isMacPlatform, saveCloseBehavior, invokeQuitApp } from '../utils/closeBehavior.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { desktopNotifyEnabled, NOTIFY_PREF_KEY } from '../utils/desktopNotify.js';
-import { useStore } from '../stores/sessionStore.js';
+import { useStore, PERMISSION_MODES } from '../stores/sessionStore.js';
+import { MODE_META } from './ChatInput.jsx';
 import { findLoadedSession, resolveLatestSessionTitle } from '../utils/sessionTitle.js';
 import { useXsEnabled, useXsGuardFailureAt, useXsStoredUnfinished, useXsAutoPaused, useXsAutoUsed, useXsAutoLimit, loadXsConfig, setXsEnabled, clearXsStored, resumeXsAuto } from '../utils/xsession.js';
 import EnvCheckPanel from './EnvCheckPanel.jsx';
@@ -77,6 +78,7 @@ const SETTINGS_INDEX = [
   { id: 'set-stall-timeout', tab: 'session', title: '静默超时', keys: '静默 超时 看门狗 stall timeout watchdog 上游 无输出 卡住 子代理 结束 回合 提示' },
   { id: 'set-prompt-snapshot', tab: 'session', title: '缓存优化', keys: '缓存 cache 前缀 动态 快照 snapshot 系统提示 carved slate toolsearch 工具搜索 mcp 阻塞 连接 nonblocking' },
   { id: 'set-disable-response-compression', tab: 'session', title: '禁用模型响应压缩', keys: '压缩 compression gzip 代理 截断 中转 CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION' },
+  { id: 'set-default-permission-mode', tab: 'permissions', title: '新建会话默认权限模式', keys: '默认权限 新建会话 权限模式 逐步确认 接受编辑 规划 自动 不打扰 放任 default acceptEdits plan auto dontAsk bypassPermissions' },
   { id: 'set-permissions', tab: 'permissions', title: '权限规则(允许 / 询问 / 拒绝)', keys: 'permissions allow ask deny 权限 规则 工具 mcp 参数' },
   { id: 'set-third-party-auto', tab: 'permissions', title: '第三方 provider 的自动档', keys: 'auto 自动 审核 审核模型 第三方 provider 分类器 classifier sonnet 不可用' },
   { id: 'set-hooks', tab: 'hooks', title: 'Hooks 钩子脚本', keys: 'hooks 钩子 脚本 事件' },
@@ -2911,6 +2913,132 @@ function ThirdPartyAutoSection() {
   );
 }
 
+function DefaultPermissionModeSection() {
+  const defaultPermissionMode = useStore((s) => s.defaultPermissionMode);
+  const defaultPermissionModeError = useStore((s) => s.defaultPermissionModeError);
+  const setDefaultPermissionMode = useStore((s) => s.setDefaultPermissionMode);
+  const clearDefaultPermissionModeError = useStore((s) => s.clearDefaultPermissionModeError);
+  const radioRefs = useRef([]);
+  const activeIdx = Math.max(0, PERMISSION_MODES.indexOf(defaultPermissionMode));
+
+  useEffect(() => () => clearDefaultPermissionModeError(), [clearDefaultPermissionModeError]);
+
+  const onRadioKeyDown = (e, index) => {
+    let nextIdx = -1;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+      nextIdx = (index + 1) % PERMISSION_MODES.length;
+    } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+      nextIdx = (index - 1 + PERMISSION_MODES.length) % PERMISSION_MODES.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = PERMISSION_MODES.length - 1;
+    }
+    if (nextIdx < 0) return;
+    e.preventDefault();
+    const nextMode = PERMISSION_MODES[nextIdx];
+    setDefaultPermissionMode(nextMode);
+    radioRefs.current[nextIdx]?.focus();
+  };
+
+  return (
+    <section
+      id="set-default-permission-mode"
+      data-testid="default-permission-mode-section"
+      className="bg-canvas-warm border border-canvas-deep rounded-lg p-3 space-y-2.5"
+    >
+      <div className="space-y-0.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <span className="text-[0.8125rem] font-medium text-ink font-body">新建会话默认权限模式</span>
+          <EffectBadge level="session" />
+        </div>
+        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
+          新开会话自动使用此权限档；在单个草稿或已有会话里切换权限不影响此设置，也不覆盖已有会话各自记住的模式。
+        </div>
+      </div>
+
+      <div role="radiogroup" aria-label="新建会话默认权限模式" className="space-y-1.5">
+        {PERMISSION_MODES.map((mode, index) => {
+          const meta = MODE_META[mode] || MODE_META.default;
+          const MIcon = meta.icon;
+          const active = defaultPermissionMode === mode;
+          const isDanger = mode === 'bypassPermissions';
+          return (
+            <button
+              key={mode}
+              ref={(node) => { radioRefs.current[index] = node; }}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              tabIndex={index === activeIdx ? 0 : -1}
+              data-testid={`default-perm-mode-${mode}`}
+              onClick={() => setDefaultPermissionMode(mode)}
+              onKeyDown={(e) => onRadioKeyDown(e, index)}
+              className={`w-full text-left px-2.5 py-2 rounded-control border transition-colors flex items-start gap-2 ${
+                active
+                  ? (isDanger ? 'bg-error-subtle border-error/45 text-ink' : 'bg-accent-subtle border-accent/50 text-ink')
+                  : 'bg-canvas border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-warm/70'
+              }`}
+            >
+              <MIcon size={13} className={`${meta.tone} mt-0.5 shrink-0`} />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[0.8125rem] font-medium text-ink font-body">{meta.label}</span>
+                  {isDanger && (
+                    <span className="text-[0.6875rem] leading-none px-1 py-0.5 rounded border border-error/30 bg-error-subtle text-error font-body">高风险</span>
+                  )}
+                </div>
+                <div className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5">{meta.desc}</div>
+              </div>
+              <span
+                aria-hidden="true"
+                className={`mt-1 w-3.5 h-3.5 rounded-full border shrink-0 flex items-center justify-center ${
+                  active
+                    ? (isDanger ? 'border-error' : 'border-accent')
+                    : 'border-ink-faint/50'
+                }`}
+              >
+                {active && <span className={`w-1.5 h-1.5 rounded-full ${isDanger ? 'bg-error' : 'bg-accent'}`} />}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {defaultPermissionMode === 'bypassPermissions' && (
+        <div
+          data-testid="default-perm-mode-danger-note"
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-error/30 bg-error-subtle px-2.5 py-2 text-[0.75rem] text-error font-body leading-relaxed"
+        >
+          <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+          <span className="min-w-0">高风险提示：新建会话将默认跳过权限确认卡，工具调用会直接执行（含文件修改与命令执行）。建议仅在隔离环境或受控沙盒中使用。</span>
+        </div>
+      )}
+
+      {defaultPermissionModeError && (
+        <div
+          data-testid="default-perm-mode-error"
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-error/25 bg-error-subtle px-2.5 py-2 text-[0.75rem] text-error font-body leading-relaxed"
+        >
+          <AlertCircle size={13} className="shrink-0 mt-0.5" />
+          <span className="min-w-0 flex-1">{defaultPermissionModeError}</span>
+          <button
+            type="button"
+            onClick={clearDefaultPermissionModeError}
+            className="shrink-0 p-0.5 rounded hover:bg-error/15 text-error/80 hover:text-error"
+            title="关闭提示"
+            aria-label="关闭提示"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
 const MCP_BADGE_META = {
   mcp_tool_param: ['MCP 参数', 'cg-tone-violet'],
   mcp_tool: ['MCP 工具', 'cg-tone-info'],
@@ -3056,6 +3184,7 @@ function PermissionsTab({ settings, onPermissionsUpdated, saving, saved }) {
 
   return (
     <div className="space-y-3">
+      <DefaultPermissionModeSection />
       <div className="flex items-center justify-between text-[0.75rem] text-ink-faint">
         <span className="font-body">规则原子写入生效配置目录的 settings.json permissions 字段，终端 CLI 同样生效</span>
         {(saving || busy) && <span className="font-mono">保存中…</span>}

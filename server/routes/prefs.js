@@ -878,13 +878,14 @@ router.put('/prefs/context-1m', async (req, res) => {
 // 审计批A2:会话级偏好跨设备同步 —— 三张 per-sessionKey map(权限档/模型 pin/
 // 力度 pin)。仿 custom-titles 模式:GET 水合、PUT 单键合并(后写胜出)+ 全量广播。
 // 只是「下次 spawn 用哪档」的偏好层,不碰 chat.js 的 slot.guiMode 运行时链路。
-// GET /api/prefs/session-sync → { permissionModes, modelPins, effortPins }
+// GET /api/prefs/session-sync → { permissionModes, modelPins, effortPins, defaultPermissionMode }
 router.get('/prefs/session-sync', async (_req, res) => {
   const prefs = await loadPrefs();
   res.json(normalizeSessionSync(prefs.sessionSync));
 });
 
 // PUT /api/prefs/session-sync
+//   { defaultPermissionMode } 更新新建会话默认权限模式（严格 6 档白名单）
 //   { kind:'permissionMode'|'modelPin'|'effortPin', sessionId, value } 单键合并(value=null 删除)
 //   { clear:'modelPins' } 清空整表(切 provider 与前端 clearModelOverrides 对齐)
 // 幂等:同 body 重放结果一致;无变化时不写盘不广播。

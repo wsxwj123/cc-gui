@@ -6,7 +6,7 @@ import { visiblePlanItems } from '../utils/plan.js';
 import { fetchWorkspaceTrust, onWorkspaceTrustChange, ensureWorkspaceTrusted } from '../utils/workspaceTrust'; // r249a
 import { fetchMcpjsonHint, onMcpjsonChange } from '../utils/mcpjsonApproval.js'; // r249b
 import { repairMojibake, insertTextAtCaret } from '../utils/mojibake.js';
-import { useStore, PERMISSION_MODES, openPaneSessionKeys } from '../stores/sessionStore.js';
+import { useStore, PERMISSION_MODES, openPaneSessionKeys, resolvePermissionModeFor } from '../stores/sessionStore.js';
 import { PermissionPrompt } from './PermissionPrompt.jsx';
 import { CuAccessCard } from './CuAccessCard.jsx';
 import { XsInbox } from './XsInbox.jsx';
@@ -16,7 +16,7 @@ import { GoalBar } from './GoalBar.jsx';
 import { SessionMonitorDrawer } from './SessionMonitorDrawer.jsx';
 import { ImageLightbox } from './ImageLightbox.jsx';
 import { AnchoredPopover, ModelSelector } from './SessionSelectors.jsx';
-import { isAutoContinueItem, isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp } from '../utils/steerQueue.js';
+import { isAutoContinueItem, isDelivered, firstSteerableIndex, isSteerBarrier, steerBlockReason, blocksHistoryOnArrowUp, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import { holdReasonText } from '../utils/backgroundDrain.js';
 import { QUEUE_NOTICE } from '../utils/nativeQueue.js';
 import { ElapsedTime } from './LoadingBits.jsx';
@@ -105,11 +105,12 @@ export function useVisiblePermissionModes(permKey = null) {
 // 文案自适应:有空间显示档位名,容器变窄自动只留图标(container query,
 // .cgui-composer-tools / .cgui-perm-label / .cgui-effort-label 见 index.css)——桌面窄分屏与手机同一套逻辑。
 export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up' }) {
-  // Read THIS session's mode (keyed). Subscribing to the map slice keeps the
-  // chip in sync when the active session changes underneath us.
-  const permissionMode = useStore((s) => (permKey ? (s.permissionModeBySession[permKey] || s.permissionMode) : s.permissionMode));
+  const effectiveKey = permKey || HOME_DRAFT_KEY;
+  // Read THIS session's mode (keyed); drafts fall back to defaultPermissionMode,
+  // existing real sessions without an explicit entry always fall back to 'default'.
+  const permissionMode = useStore((s) => resolvePermissionModeFor(s.permissionModeBySession, s.defaultPermissionMode, effectiveKey));
   const setPermissionMode = useStore((s) => s.setPermissionMode);
-  const visibleModes = useVisiblePermissionModes(permKey);
+  const visibleModes = useVisiblePermissionModes(effectiveKey);
   // r151a:第三方下「自动」档换专用说明,并在其下显示审核模型(官方不变)。
   const auditStatus = useStore((s) => s.autoAuditStatus);
   const selectorHint = useStore((s) => s.currentProvider?.providerHint || 'anthropic');
@@ -117,7 +118,7 @@ export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up
   const descOf = (m) => (m === 'auto' && thirdPartyView ? THIRD_PARTY_AUTO_DESC : (MODE_META[m] || MODE_META.default).desc);
   // r49b①:切档被 CLI 拒绝时,档位已回滚,这里把原因说出来(6s 自清,形态同思考力度回落 toast)。
   const modeNotice = useStore((s) => s.permissionModeNotice);
-  const myNotice = modeNotice && modeNotice.key === permKey ? modeNotice : null;
+  const myNotice = modeNotice && (modeNotice.key === permKey || modeNotice.key === effectiveKey) ? modeNotice : null;
   useEffect(() => {
     if (!myNotice) return;
     const id = setTimeout(() => useStore.getState().clearPermissionModeNotice(), 6000);
@@ -149,7 +150,7 @@ export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up
     if (!mode) return;
     // plan 与 agent 不再互斥:内置 agent 的 tools 已含 ExitPlanMode,
     // agent 主控本体在 plan 模式下能正常出计划卡片(headless 实证)。
-    setPermissionMode(mode, permKey);
+    setPermissionMode(mode, effectiveKey);
     closeListbox(true);
   };
   const onListboxKeyDown = (event) => {
@@ -477,9 +478,9 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   // Esc(关斜杠菜单 / 关 @ 面板 / 取消编辑重发)会 stopImmediatePropagation 挡住全局,
   // 否则生成中单击即停会把「关个菜单」连带停掉整回合。
   // Permission mode lives in the store, keyed per-session via permKey so each
-  // conversation keeps its own mode. Fall back to the global value only when
-  // no key is supplied (shouldn't happen in normal render).
-  const permissionMode = useStore((s) => (permKey ? (s.permissionModeBySession[permKey] || s.permissionMode) : s.permissionMode));
+  // conversation keeps its own mode. Existing real sessions without an explicit
+  // override fall back to 'default'; drafts fall back to defaultPermissionMode.
+  const permissionMode = useStore((s) => resolvePermissionModeFor(s.permissionModeBySession, s.defaultPermissionMode, permKey));
   const setPermissionMode = useStore((s) => s.setPermissionMode);
   // CI-4/r63:发图黄条判据 —— 与服务端 openai-proxy 的剥图口径对齐。旧判据
   // (providerHint/baseUrl 含 deepseek 字样即命中)双向皆错:openai 协议下 baseUrl 是

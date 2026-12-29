@@ -16,7 +16,7 @@ import { useStore } from '../stores/sessionStore.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { resolveSessionTitle } from '../utils/sessionTitle.js';
 import { forkTitleFor, beginFork, endFork } from '../utils/forkTitle.js';
-import { queueKeyFor } from '../utils/steerQueue.js';
+import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import {
   composePanelProjects,
   composePanelSessions,
@@ -128,7 +128,7 @@ export const seedNewSessionDefaults = (draftProjectHash, draftId) => {
     st.setEffortFor(draftKey, st.getEffortFor(prevKey));
   }
   st.setActiveAgentFor(draftKey, '');
-  st.setPermissionMode('default', draftKey);
+  st.setPermissionMode(st.defaultPermissionMode || 'default', draftKey);
 };
 
 // r13-①:项目行「⋯」菜单——hover 三枚(文件夹/置顶/隐藏)与原钻入头图标(worktree/归档)
@@ -983,8 +983,8 @@ export function UnifiedSidebar() {
     void ensureWorkspaceTrusted(project.path).then((trusted) => {
       if (!trusted) return;
       selectProjectIfNeeded(project);
-      seedNewSessionDefaults(project.hash);
       const st = useStore.getState();
+      st.clearPermissionModeOverride(HOME_DRAFT_KEY);
       if (splitMode) {
         st.setActiveTabSession(null);
         st.setPaneMessages(activeTabIndex, []);
@@ -2098,7 +2098,8 @@ export function UnifiedSidebar() {
       } catch {}
       if (!wtHash) return;
     }
-    seedNewSessionDefaults(wtHash);
+    const draftId = newDraftId();
+    seedNewSessionDefaults(wtHash, draftId);
     const st = useStore.getState();
     const wtProj = st.projects.find((p) => p.hash === wtHash) || { hash: wtHash, path: tree.path, isWorktree: true, sessionCount: 0, lastActivity: null };
     st.setSelectedProject(wtProj);
@@ -2107,7 +2108,7 @@ export function UnifiedSidebar() {
     st.fetchSessionsForPanel(wtHash);
     const draft = {
       draft: true,
-      draftId: newDraftId(),
+      draftId,
       sessionId: null,
       projectHash: wtHash,
       projectPath: tree.path,

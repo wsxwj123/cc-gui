@@ -10,19 +10,36 @@ export const SYNC_KINDS = {
   effortPin: 'effortPins',
 };
 
-const MAP_KEYS = Object.values(SYNC_KINDS);
+export const VALID_DEFAULT_PERMISSION_MODES = [
+  'default',
+  'acceptEdits',
+  'plan',
+  'auto',
+  'dontAsk',
+  'bypassPermissions',
+];
 
-// 归一化:任何来源的 sessionSync 对象 → 恒有三键、值恒为 object。
+const VALID_DEFAULT_PERMISSION_MODE_SET = new Set(VALID_DEFAULT_PERMISSION_MODES);
+const MAP_KEYS = Object.values(SYNC_KINDS);
+const MIXED_DEFAULT_PERM_FIELDS = ['kind', 'sessionId', 'value', 'clear'];
+
+// 归一化:任何来源的 sessionSync 对象 → 恒有三张 map + 合法 defaultPermissionMode。
 export function normalizeSessionSync(raw) {
-  const src = (raw && typeof raw === 'object') ? raw : {};
+  const src = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
   const out = {};
   for (const k of MAP_KEYS) {
-    out[k] = (src[k] && typeof src[k] === 'object') ? { ...src[k] } : {};
+    out[k] = (src[k] && typeof src[k] === 'object' && !Array.isArray(src[k])) ? { ...src[k] } : {};
   }
+  out.defaultPermissionMode = (
+    typeof src.defaultPermissionMode === 'string'
+    && VALID_DEFAULT_PERMISSION_MODE_SET.has(src.defaultPermissionMode)
+  ) ? src.defaultPermissionMode : 'default';
   return out;
 }
 
 // 对当前状态应用一次 PUT(纯函数,后写胜出=直接覆盖同 key)。body:
+//   { defaultPermissionMode: 'default'|'acceptEdits'|'plan'|'auto'|'dontAsk'|'bypassPermissions' }
+//     严格白名单校验;非法值报错且不改写原值。
 //   { kind:'permissionMode'|'modelPin'|'effortPin', sessionId, value }
 //     value 为 null/undefined → 删除该 key;'' 对 effortPin 是合法档位(「默认」),
 //     对其余两类视为删除(客户端本就不会发 '')。
@@ -31,14 +48,40 @@ export function normalizeSessionSync(raw) {
 // 返回 { maps, changed, error }。error 非空时 maps 为原样归一化结果、changed=false。
 export function applySessionSyncPut(cur, body) {
   const maps = normalizeSessionSync(cur);
-  const { kind, sessionId, value, clear } = body || {};
+  const rawBody = (body && typeof body === 'object' && !Array.isArray(body)) ? body : {};
+  if (Object.prototype.hasOwnProperty.call(rawBody, 'defaultPermissionMode')) {
+    const hasMixed = MIXED_DEFAULT_PERM_FIELDS.some(
+      (f) => Object.prototype.hasOwnProperty.call(rawBody, f) && rawBody[f] !== undefined,
+    );
+    if (hasMixed) {
+      return {
+        maps,
+        changed: false,
+        error: 'defaultPermissionMode 不能与 kind/clear 同时提交',
+      };
+    }
+    const mode = rawBody.defaultPermissionMode;
+    if (typeof mode !== 'string' || !VALID_DEFAULT_PERMISSION_MODE_SET.has(mode)) {
+      return {
+        maps,
+        changed: false,
+        error: `defaultPermissionMode 必须是 ${VALID_DEFAULT_PERMISSION_MODES.join('/')}`,
+      };
+    }
+    const changed = maps.defaultPermissionMode !== mode;
+    maps.defaultPermissionMode = mode;
+    return { maps, changed, error: null };
+  }
+  const { kind, sessionId, value, clear } = rawBody;
   if (clear != null) {
     if (!MAP_KEYS.includes(clear)) return { maps, changed: false, error: `clear 必须是 ${MAP_KEYS.join('/')}` };
     const changed = Object.keys(maps[clear]).length > 0;
     maps[clear] = {};
     return { maps, changed, error: null };
   }
-  const mapKey = SYNC_KINDS[kind];
+  const mapKey = (typeof kind === 'string' && Object.prototype.hasOwnProperty.call(SYNC_KINDS, kind))
+    ? SYNC_KINDS[kind]
+    : null;
   if (!mapKey) return { maps, changed: false, error: 'kind 必须是 permissionMode/modelPin/effortPin' };
   if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 200 || sessionId.startsWith('draft-')) {
     return { maps, changed: false, error: 'sessionId 必须是非 draft 的 ≤200 字符非空字符串' };

@@ -1,6 +1,6 @@
 import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Layers, Loader2, RotateCw, Square } from '../Icon.jsx';
-import { useStore } from '../../stores/sessionStore.js';
+import { useStore, resolvePermissionModeFor } from '../../stores/sessionStore.js';
 import { resolveOwnedAgent } from '../../utils/agentOwner.js';
 import { confirmDialog } from '../../utils/confirmDialog.jsx';
 import { ElapsedTime } from '../LoadingBits.jsx';
@@ -151,8 +151,9 @@ function WorkflowCardImpl({ toolUseId, ownerSessionId = null, toolCall = null, f
   const isResuming = useStore((s) => Boolean(ref?.runId && s.resumingWorkflowRuns?.[ref.runId]));
   const stoppingWfAgents = useStore((s) => s.stoppingWfAgents);
   const explicitSessionPermMode = useStore((s) => (effOwnerSid ? s.permissionModeBySession?.[effOwnerSid] : null) || null);
-  const globalPermMode = useStore((s) => s.permissionMode);
-  const permMode = explicitSessionPermMode || globalPermMode || 'default';
+  const permMode = useStore((s) => (
+    effOwnerSid ? resolvePermissionModeFor(s.permissionModeBySession, s.defaultPermissionMode, effOwnerSid) : 'default'
+  ));
   const sessionBusy = useStore((s) => Boolean(effOwnerSid && s.runningSessionIds?.has(effOwnerSid)));
 
   // 快照只在【非运行中】取:live 还在跑时读快照 = 读到上一轮续跑覆写的记录,界面会谎称
