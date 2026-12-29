@@ -176,7 +176,9 @@ import { mergeProviderLists, rowIsCurrent, parseAvatar, searchMarks } from './ut
 import { UsagePanel } from './components/UsagePanel.jsx';
 import { HomeUsage } from './components/HomeUsage.jsx';
 import { ProcessPanel } from './components/ProcessPanel.jsx';
-import { SettingsPanel, ChatBackgroundCard } from './components/SettingsPanel.jsx';
+import { SettingsPanel, ChatBackgroundCard, normalizeSettingsTab } from './components/SettingsPanel.jsx';
+import { SettingsModalShell } from './components/SettingsModalShell.jsx';
+import { resetAllLayoutDims } from './hooks/useBoundaryDrag.js';
 import { SidebarUpdateControl, MobileUpdateModalHost } from './components/SidebarUpdateControl.jsx';
 import { PaneCountPicker } from './components/PaneCountPicker.jsx';
 import {
@@ -322,7 +324,7 @@ import {
   ArchiveBoxDown, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
   Menu, SquarePen, Cpu, Circle, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
   Download, ClipboardCopy, LayoutGrid, MoreHorizontal, MoreVertical, Star, Puzzle, Package, LogOut,
-  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock, Globe,
+  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock, Globe, AlertTriangle, RotateCcw, SlidersHorizontal,
 } from './components/Icon.jsx';
 import { buildFontEntries, groupFonts, detectFonts, platformCandidates, queryLocalFontFamilies } from './utils/systemFonts.js';
 import { copyText } from './utils/clipboard.js';
@@ -670,11 +672,10 @@ function FontPicker() {
   );
 }
 
-// P1.4 外观控件同源体(双入口):顶栏 ThemeToggle 弹层与 设置→外观 tab 共用这一个组件。
-// 状态单一数据源 —— 全部走 sessionStore(setTheme/setUiFontScale/…/localStorage),
+// P1.4 / r349 M2 外观控件同源体(双入口):顶栏 ThemeToggle 弹层与 设置→外观 tab 共用这一个组件。
+// 状态单一数据源 —— 全部走 sessionStore(setTheme/setUiFontScale/setUiDensity/…/localStorage),
 // 两处只是同一 store 的两个 view,不各自为政。
-// r11-③:皮肤段落位主题弹层内(入口落位再修订版);导入/生成器在段内弹独立对话框。
-function ThemeAppearanceBody() {
+function ThemeAppearanceBody({ inModal = false, isLocal = true, isRestricted = false } = {}) {
   const themeFamily = useStore((s) => s.themeFamily);
   const themeTone = useStore((s) => s.themeTone);
   const setTheme = useStore((s) => s.setTheme);
@@ -686,8 +687,9 @@ function ThemeAppearanceBody() {
   // r13-p2-19:版块改 Windows 属性页式选项卡,默认「字体」;选择记本设备。
   const [tab, setTabState] = useState(() => readThemeTab());
   const setTab = (id) => { setTabState(id); writeThemeTab(id); };
+  const allowLocalWrite = isLocal && !isRestricted;
   return (
-    <>
+    <div className={inModal ? 'space-y-4 max-w-[540px]' : 'space-y-3'}>
       {/* ── Tone (light / dark / follow-system):全局开关,常驻页签上方 ───────── */}
           <div className="flex items-center gap-1 p-1 rounded-panel cg-bg-hover">
             {TONES.map(({ id, label, Icon }) => (
@@ -758,7 +760,7 @@ function ThemeAppearanceBody() {
               <span className="text-[0.75rem] text-ink font-body font-medium">配色外观</span>
               <span className="ml-auto text-[0.6875rem] text-ink-faint font-body">当前 {toneKey === 'dark' ? '深色' : '浅色'}</span>
             </div>
-            <div className="grid grid-cols-2 gap-1.5 max-h-[300px] overflow-y-auto pr-0.5">
+            <div className={`grid grid-cols-2 gap-1.5 ${inModal ? 'max-h-[380px]' : 'max-h-[300px]'} overflow-y-auto pr-0.5`}>
               {(() => {
                 const allFams = [...THEME_FAMILIES, ...extraThemeFamilies];
                 const effectiveId = allFams.some((f) => f.id === themeFamily) ? themeFamily : 'default';
@@ -789,16 +791,18 @@ function ThemeAppearanceBody() {
           </div>
           )}
 
-      {/* 界面页:聊天模式 / 显示对话头像 / 简洁首页 / 加载动画 / 对话区背景 */}
+      {/* 界面页:聊天模式 / 显示对话头像 / 简洁首页 / 空间呼吸密度 / 加载动画 / 对话区背景 / 重置列宽 */}
       {tab === 'ui' && <ChatModeToggle />}
       {tab === 'ui' && <ShowChatAvatarToggle />}
       {tab === 'ui' && <HomeMinimalToggle />}
+      {tab === 'ui' && <DensityPicker />}
       {tab === 'ui' && <LoadingStylePicker />}
-      {tab === 'ui' && <ChatBackgroundCard />}
+      {tab === 'ui' && <ChatBackgroundCard isLocal={allowLocalWrite} />}
+      {tab === 'ui' && <ResetLayoutDimsRow />}
 
       {/* 皮肤页(选择器+导入/生成器入口;对话框独立弹出) */}
       {tab === 'skin' && <SkinSection />}
-    </>
+    </div>
   );
 }
 
@@ -806,6 +810,9 @@ function ThemeToggle() {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
   const themeTone = useStore((s) => s.themeTone);
+  const remoteAccessProfile = useStore((s) => s.remoteAccessProfile);
+  const isLocal = window.__cguiRemoteAuth?.isLocal !== false;
+  const isRestricted = !isLocal && (window.__cguiRemoteAuth?.viaTunnel === true || (remoteAccessProfile && remoteAccessProfile !== 'lan-parity'));
   const ToneIcon = themeTone === 'light' ? Sun : themeTone === 'dark' ? Moon : Monitor;
 
   return (
@@ -830,9 +837,9 @@ function ThemeToggle() {
         drop="down"
         align="right"
         ignoreOutsideSelector="[data-cgui-skin-dialog], [data-cgui-confirm]"
-        className="w-[300px] max-w-[calc(var(--app-w,100vw)-1.5rem)] rounded-panel border border-canvas-deep shadow-popover p-3 space-y-3 max-h-[calc(var(--app-h,100dvh)-6rem)] overflow-y-auto"
+        className="w-[300px] max-w-[calc(var(--app-w,100vw)-1.5rem)] rounded-panel border border-canvas-deep shadow-popover p-3 max-h-[calc(var(--app-h,100dvh)-6rem)] overflow-y-auto"
       >
-        <ThemeAppearanceBody />
+        <ThemeAppearanceBody isLocal={isLocal} isRestricted={isRestricted} />
       </AnchoredPopover>
     </div>
   );
@@ -867,22 +874,108 @@ function ShowChatAvatarToggle() {
   );
 }
 
-// 聊天模式开关:折叠 AI 的思考/工具/子代理/技能调用,消息流只留对话文本,像微信聊天。
-// 全局 store.chatMode,配合「微信」主题最像微信对话。
+// 聊天模式开关:隐藏思考/工具/子代理/产物审查条与账单，只留纯净对话文本与必答阻断态。
 function ChatModeToggle() {
   const chatMode = useStore((s) => s.chatMode);
   const setChatMode = useStore((s) => s.setChatMode);
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
   return (
-    <button onClick={() => setChatMode(!chatMode)} className="w-full flex items-center gap-2 py-1 text-left">
+    <button
+      type="button"
+      role="switch"
+      aria-checked={chatMode}
+      data-testid="chat-mode-toggle"
+      onClick={() => setChatMode(!chatMode)}
+      className="w-full flex items-center gap-2 py-1 text-left"
+    >
       <MessageSquare size={12} className="text-ink-muted shrink-0" />
       <div className="min-w-0 flex-1">
-        <div className="text-[0.75rem] text-ink font-body font-medium">聊天模式</div>
-        <div className="text-[0.6875rem] text-ink-faint font-body leading-tight">折叠思考/工具/子代理/技能,只看对话文本</div>
+        <div className="flex items-center gap-1.5 text-[0.75rem] text-ink font-body font-medium">
+          <span>纯聊天模式</span>
+          <kbd className="px-1 py-0.25 rounded border border-canvas-deep bg-canvas-warm text-[0.625rem] font-mono text-ink-faint">
+            {isMac ? '⌘⇧C' : 'Ctrl+Shift+C'}
+          </kbd>
+        </div>
+        <div className="text-[0.6875rem] text-ink-faint font-body leading-tight">隐藏思考、工具、产物条与账单，只留纯净对话正文</div>
       </div>
       <span className={`shrink-0 w-8 h-[18px] rounded-full transition-colors relative ${chatMode ? 'bg-accent' : 'bg-canvas-sunken'}`}>
         <span className={`absolute top-[2px] w-[14px] h-[14px] rounded-full bg-white shadow transition-all ${chatMode ? 'left-[16px]' : 'left-[2px]'}`} />
       </span>
     </button>
+  );
+}
+
+const UI_DENSITY_OPTIONS = [
+  { id: 'compact', label: '紧凑' },
+  { id: 'balanced', label: '标准' },
+  { id: 'relaxed', label: '疏朗' },
+];
+
+function DensityPicker() {
+  const uiDensity = useStore((s) => s.uiDensity) || 'balanced';
+  const setUiDensity = useStore((s) => s.setUiDensity);
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center gap-2">
+        <SlidersHorizontal size={12} className="text-ink-muted shrink-0" />
+        <span className="text-[0.75rem] text-ink font-body font-medium">空间呼吸密度</span>
+        <span className="ml-auto text-[0.6875rem] text-ink-faint font-body">行高与留白</span>
+      </div>
+      <div
+        role="radiogroup"
+        aria-label="空间呼吸密度"
+        data-testid="appearance-density-group"
+        className="flex items-center gap-1 rounded-panel bg-canvas-warm p-0.5"
+      >
+        {UI_DENSITY_OPTIONS.map((opt) => {
+          const active = uiDensity === opt.id;
+          return (
+            <button
+              key={opt.id}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              data-testid={`appearance-density-${opt.id}`}
+              onClick={() => setUiDensity(opt.id)}
+              className={`flex-1 py-1.5 rounded-lg text-[0.75rem] font-body transition-colors ${
+                active ? 'bg-accent text-on-accent shadow-panel' : 'text-ink-muted hover:text-ink'
+              }`}
+            >
+              {opt.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function ResetLayoutDimsRow() {
+  const [done, setDone] = useState(false);
+  const timerRef = useRef(0);
+  useEffect(() => () => clearTimeout(timerRef.current), []);
+  const handleReset = () => {
+    resetAllLayoutDims();
+    setDone(true);
+    clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => setDone(false), 1800);
+  };
+  return (
+    <div className="pt-2 border-t border-canvas-deep/60 flex items-center justify-between gap-2">
+      <div className="min-w-0">
+        <div className="text-[0.75rem] text-ink font-body font-medium">布局与列宽</div>
+        <div className="text-[0.6875rem] text-ink-faint font-body leading-tight">恢复侧栏、分屏与设置窗默认尺寸</div>
+      </div>
+      <button
+        type="button"
+        data-testid="appearance-reset-dims-btn"
+        onClick={handleReset}
+        className="shrink-0 h-7 px-2.5 rounded-control border border-canvas-deep bg-canvas-warm hover:bg-canvas-deep/40 text-ink-soft hover:text-ink text-[0.75rem] font-body inline-flex items-center gap-1 transition-colors"
+      >
+        {done ? <Check size={12} className="text-success" /> : <RotateCcw size={12} />}
+        <span>{done ? '已重置' : '重置列宽'}</span>
+      </button>
+    </div>
   );
 }
 
@@ -1604,7 +1697,7 @@ function useIsMobile() {
   return isMobile;
 }
 
-function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, isMobile, onNewChat = null, updateNotice = null, jumpToUpdate = null, attentionCount = 0, renderDesktopTopbar = null }) {
+function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, settingsOpen = false, onToggleSettings = null, isMobile, onNewChat = null, updateNotice = null, jumpToUpdate = null, attentionCount = 0, renderDesktopTopbar = null }) {
   const sidebarRef = useRef(null);
   const rightShellRef = useRef(null);
   const isMacPlatform = useMemo(() => (
@@ -1835,7 +1928,9 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
     <SidebarCollapsedTopbarControls
       pinned={pinnedPanels}
       rightPanel={rightPanel}
+      settingsOpen={settingsOpen}
       onTogglePanel={toggleRightPanel}
+      onToggleSettings={onToggleSettings}
       onNewChat={onNewChat}
       onExpandSidebar={toggleSidebar}
       panelStatusMap={panelStatusMap}
@@ -1904,7 +1999,8 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
               </div>
               <SidebarFooter
                 rightPanel={rightPanel}
-                onToggleSettings={() => toggleRightPanel('settings')}
+                settingsOpen={settingsOpen}
+                onToggleSettings={onToggleSettings || (() => toggleRightPanel('settings'))}
                 updateNotice={updateNotice}
                 appVersion={appVersion}
                 renderFooterUpdateSlot={renderFooterUpdateSlot}
@@ -14778,58 +14874,7 @@ function ProviderManager({ initialEditId = null }) {
   );
 }
 
-// 修正批#7:Provider 管理独立弹窗(桌面)。设置→Provider tab 已删,顶栏 Provider 切换
-// 卡片底部「管理 Provider」经 cgui:open-provider-manager 事件打开本弹窗。ProviderManager
-// 组件原样承载(零功能删减);手机端不走这里(合并入口页内推进到同一组件的全屏页)。
-// 布局照 ShortcutsPanel:flex 列(头 shrink-0 / 正文 flex-1 min-h-0 overflow-y-auto),
-// 不用 sticky(glass 动画残留 transform 会让 sticky 哑,memory 实证);Esc/点外关闭,
-// 表单有未保存输入时先 confirmDialog(与原设置面板离开守卫同语义)。
-function ProviderManagerModal({ open, onClose, editId = null }) {
-  const tryClose = useCallback(async () => {
-    if (window.__cguiProviderFormDirty) {
-      const ok = await confirmDialog('Provider 表单有未保存的输入，关闭将丢弃。仍要关闭？', { danger: true, confirmText: '丢弃并关闭' });
-      if (!ok) return;
-      window.__cguiProviderFormDirty = false;
-    }
-    onClose();
-  }, [onClose]);
-  // Esc 捕获阶段拦截:阻断冒泡的「双击 Esc 停止流」监听(与 ShortcutsPanel 同手法)。
-  useEffect(() => {
-    if (!open) return;
-    const onEsc = (e) => {
-      // r147 K5:Provider 表单里组字时按 Esc 是取消候选词,不是关弹窗(否则直接弹「丢弃未保存」确认)。
-      if (e.key !== 'Escape' || isImeKeydown(e)) return;
-      // r52:模型勾选弹窗开着时这一击归它(同为 window 捕获,注册更早的本监听会抢跑 →
-      // 不让行就是跳过弹窗直接关掉整个管理弹窗,勾选与未保存表单一起丢)。同 data-cgui-confirm 手法。
-      if (document.querySelector('[data-cgui-modelpick]')) return;
-      // E 项(§10.8):确认框开着时这一击归它(不让行本监听会吃掉 Esc → 像"没反应")。
-      if (document.querySelector('[data-cgui-confirm]')) return;
-      e.stopPropagation();
-      tryClose();
-    };
-    window.addEventListener('keydown', onEsc, true);
-    return () => window.removeEventListener('keydown', onEsc, true);
-  }, [open, tryClose]);
-  if (!open) return null;
-  return (
-    <div className="fixed inset-0 z-[210] flex items-center justify-center bg-black/40 backdrop-blur-soft animate-fade-in" onClick={tryClose}>
-      <div
-        className="glass-popover w-[720px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[min(85vh,calc(var(--app-h,100dvh)-3rem))] rounded-panel shadow-popover animate-glass-rise overflow-hidden flex flex-col"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center justify-between px-5 py-3 border-b border-canvas-deep shrink-0">
-          <div className="text-[0.875rem] font-display font-semibold text-ink">Provider 管理<span className="text-[0.75rem] font-body font-normal text-ink-faint ml-2">增删改 / 测试 / 隐藏 / 导入 · 点行即切换</span></div>
-          <button onClick={tryClose} className="p-1 rounded hover:bg-canvas-warm text-ink-faint hover:text-ink" title="关闭">
-            <X size={15} />
-          </button>
-        </div>
-        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3">
-          <ProviderManager initialEditId={editId} />
-        </div>
-      </div>
-    </div>
-  );
-}
+// r349 M2: 独立 ProviderManagerModal 已淘汰，ProviderManager 现内嵌于居中悬浮设置中心的「Provider」页（SettingsModalShell 承载脏表单守卫与 Esc 单层退场）。
 
 // 上下文用量徽章 → 可点击,弹出 /context 风格的分项明细(#1)。数据来自后端
 // `/api/context/:sessionId`(对会话 fork 副本跑 /context 后解析,原会话不受影响)。
@@ -15053,7 +15098,7 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
     <div
       ref={menuRef}
       style={{ position: 'fixed', left: coords.left, top: coords.top, transform: `translate(0, ${coords.ty})`, zIndex: 9999 }}
-      className="glass-popover w-[340px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[80vh] overflow-y-auto py-2 animate-glass-rise"
+      className="glass-popover w-[340px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[calc(var(--app-h,100dvh)*0.8)] overflow-y-auto py-2 animate-glass-rise"
     >
       <div className="px-3 pb-2 flex items-center gap-2 border-b border-black/5">
         <span className="text-xs font-medium text-ink font-body">{info ? '会话信息' : '上下文用量'}</span>
@@ -17002,7 +17047,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
                   window.dispatchEvent(new CustomEvent('cgui:open-update-popover'));
                 }}
               />
-              <MobileMenuRow icon={Settings} label="通用设置（常规 / 会话 / 权限 / 远程 / 高级）" chevron={false} onClick={() => openPanel('settings')} />
+              <MobileMenuRow icon={Settings} label="设置" chevron={false} onClick={() => openPanel('settings')} />
               {window.__cguiRemoteAuth?.isLocal === false && (
                 <MobileMenuRow
                   icon={LogOut}
@@ -17095,7 +17140,7 @@ function CompletionToasts() {
     removeToast(t.id);
   };
   return (
-    <div className="fixed top-[60px] left-1/2 -translate-x-1/2 z-[150] flex flex-col gap-2 items-center pointer-events-none">
+    <div className="fixed top-[60px] left-1/2 -translate-x-1/2 z-[10100] flex flex-col gap-2 items-center pointer-events-none">
       {toasts.map((t) => (
         <button key={t.id} onClick={() => jump(t)}
           className="pointer-events-auto glass-popover max-w-[calc(var(--app-w,100vw)-2rem)] w-[440px] rounded-panel shadow-popover px-4 py-2.5 text-left animate-glass-rise hover:ring-2 hover:ring-accent/40 transition-shadow">
@@ -17117,7 +17162,7 @@ function AttachmentRecoveryNotice() {
   const dismiss = useStore((s) => s.dismissAttachmentRecoveryNotice);
   if (!notice) return null;
   return (
-    <div className="fixed top-[60px] right-4 z-[151] pointer-events-none max-w-[calc(var(--app-w,100vw)-2rem)]" role="status">
+    <div className="fixed top-[60px] right-4 z-[10100] pointer-events-none max-w-[calc(var(--app-w,100vw)-2rem)]" role="status">
       <div className="pointer-events-auto glass-popover w-[420px] max-w-full rounded-panel shadow-popover px-4 py-2.5 animate-glass-rise ring-1 ring-error/25">
         <div className="flex items-start gap-2">
           <span className="w-2 h-2 mt-1.5 rounded-full bg-error shrink-0" />
@@ -17141,7 +17186,7 @@ function WorktreeNoticeBanner() {
   }, [notice, dismiss]);
   if (!notice) return null;
   return (
-    <div className="fixed top-[60px] right-4 z-[152] pointer-events-none max-w-[calc(var(--app-w,100vw)-2rem)]" role="status" aria-live="polite">
+    <div className="fixed top-[60px] right-4 z-[10100] pointer-events-none max-w-[calc(var(--app-w,100vw)-2rem)]" role="status" aria-live="polite">
       <div className="pointer-events-auto glass-popover w-[420px] max-w-full rounded-panel border cg-tone-warn shadow-popover px-4 py-2.5 animate-glass-rise">
         <div className="flex items-start gap-2">
           <GitBranch size={13} className="mt-0.5 shrink-0" />
@@ -17155,63 +17200,19 @@ function WorktreeNoticeBanner() {
   );
 }
 
-// ─── 快捷键速查(Cmd/Ctrl+/)────────────────────────────────────
-// 纯静态清单,单实例挂在 App 顶层(非 per-pane 组件,不涉及窗格状态)。
-const SHORTCUT_GROUPS = [
-  ['输入与发送', [
-    ['Enter', '发送消息'],
-    ['Shift + Enter', '换行(Cmd/Ctrl + Enter 也可发送)'],
-    ['Cmd/Ctrl + Z', '撤销输入'],
-    ['↑(输入框为空时)', '召回最近发送/入队的消息'],
-    ['/', '打开命令面板(输入框内)'],
-    ['@', '引用工作区文件 / 其它会话(输入框内)'],
-  ]],
-  ['会话', [
-    ['Cmd/Ctrl + N', '当前工作区下新建会话'],
-    ['Cmd/Ctrl + ↑ / ↓', '切换到上/下一个会话(当前窗格)'],
-    ['Cmd/Ctrl + F', '会话内检索(当前窗格)'],
-    ['Esc（生成中）', '停止当前回合'],
-    ['Esc 连按两次（输入框有字）', '清空输入框，再连按两次可放回'],
-    ['Esc 连按两次（输入框为空）', '打开 Checkpoint 时间线回退'],
-  ]],
-  ['界面', [
-    ['Ctrl + Tab', '分屏时轮换聚焦窗格'],
-    ['Cmd/Ctrl + 1 … 9', '打开/关闭对应面板(1 文件 2 审查 3 监控 4 Agent 5 用量 6 进程 7 工具 8 技能 9 指令)'],
-    ['Cmd/Ctrl + 0', '打开/关闭「通用」设置面板（左侧底栏 / 收起态顶栏独立设置按钮）'],
-    ['Cmd/Ctrl + /', '打开/关闭本速查'],
-  ]],
-];
-
-function ShortcutsPanel({ open, onClose }) {
-  if (!open) return null;
-  return (
-    <div className="fixed inset-0 z-[210] flex items-center justify-center bg-black/40 backdrop-blur-soft animate-fade-in" onClick={onClose}>
-      <div className="glass-popover w-[440px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[min(80vh,calc(var(--app-h,100dvh)-2rem))] rounded-panel shadow-popover animate-glass-rise overflow-hidden flex flex-col" onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between px-5 py-3 border-b border-canvas-deep shrink-0">
-          <div className="text-[0.875rem] font-display font-semibold text-ink">键盘快捷键</div>
-          <button onClick={onClose} className="p-1 rounded hover:bg-canvas-warm text-ink-faint hover:text-ink" title="关闭">
-            <X size={15} />
-          </button>
-        </div>
-        <div className="px-5 py-4 space-y-4 overflow-y-auto">
-          {SHORTCUT_GROUPS.map(([group, items]) => (
-            <div key={group}>
-              <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-1.5">{group}</div>
-              <div className="space-y-1">
-                {items.map(([keys, desc]) => (
-                  <div key={keys} className="flex items-center gap-3">
-                    <kbd className="shrink-0 min-w-[132px] px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas-warm text-[0.75rem] font-mono text-ink-soft text-center">{keys}</kbd>
-                    <span className="text-[0.8125rem] text-ink-muted font-body">{desc}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
+// r349 M2: 独立 ShortcutsPanel 模态已淘汰，快捷键速查已迁入居中悬浮设置中心「快捷键」页（Cmd/Ctrl+/ 直达）。
+// 表 1 兼容路由：原管理类 PANEL_MAP 9 项统一分流至居中悬浮设置中心对应分类。
+const SETTINGS_CENTER_PANEL_ROUTES = Object.freeze({
+  settings: { tab: null },
+  agents: { tab: 'agents' },
+  usage: { tab: 'usage' },
+  processes: { tab: 'runtime', section: 'set-processes' },
+  mcp: { tab: 'mcp' },
+  skills: { tab: 'plugins', subTab: 'skills' },
+  market: { tab: 'plugins', subTab: 'market' },
+  memory: { tab: 'memory', section: 'set-memory' },
+  automations: { tab: 'automations', section: 'set-automations' },
+});
 
 // r319: 跨分屏共享的按 sessionId 键控本端写入时间戳（上限 200 条），避免多窗格同开或收尾刷新触发外部写入误报
 const SESSION_SELF_WRITE_MAX = 200;
@@ -17364,11 +17365,42 @@ export default function App() {
   // r194:顶栏会话名按编号取已加载列表里最新的那一项解析(与侧栏同口径;headerPane 可能只有编号或是旧快照)。
   // 选择器返回字符串,改名、自动标题生成、列表刷新后都跟着变(U6:顶栏也要跟随 AI 自动标题)。
   const headerPaneTitle = useStore((s) => (headerPane ? resolveLatestSessionTitle(s, headerPane) : ''));
+  // r349 M2: 居中悬浮设置中心单一事实源（桌面 1020×680 居中，移动端全屏）
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [settingsModalTab, setSettingsModalTab] = useState(null);
+  const [settingsModalSubTab, setSettingsModalSubTab] = useState(null);
+  const [settingsProviderEditId, setSettingsProviderEditId] = useState(null);
+  const settingsModalOpenRef = useRef(false);
+  settingsModalOpenRef.current = settingsModalOpen;
+  const settingsModalTabRef = useRef(null);
+  settingsModalTabRef.current = settingsModalTab;
+
+  const openSettingsCenter = useCallback((tab = null, { subTab = null, section = null, editId = null, toggle = false } = {}) => {
+    const resolvedTab = tab !== null && tab !== undefined ? normalizeSettingsTab(tab) : null;
+    if (toggle && settingsModalOpenRef.current && (!resolvedTab || settingsModalTabRef.current === resolvedTab)) {
+      setSettingsModalOpen(false);
+      setSettingsProviderEditId(null);
+      return;
+    }
+    if (resolvedTab) setSettingsModalTab(resolvedTab);
+    setSettingsModalSubTab(subTab || null);
+    setSettingsProviderEditId(editId || null);
+    setSettingsModalOpen(true);
+    if (section || resolvedTab) {
+      window.__cguiSettingsJump = section && !resolvedTab ? section : { section, tab: resolvedTab || undefined };
+      window.dispatchEvent(new CustomEvent('cgui:settings-jump', { detail: { section, tab: resolvedTab || undefined } }));
+    }
+  }, []);
+
   const [rightPanel, setRightPanelRaw] = useState(() => {
     try {
       const stored = localStorage.getItem('cgui-active-right-panel');
       if (!stored) return null;
       const norm = normalizePanelId(stored);
+      if (Object.hasOwn(SETTINGS_CENTER_PANEL_ROUTES, norm)) {
+        try { localStorage.removeItem('cgui-active-right-panel'); } catch { /* ignore */ }
+        return null;
+      }
       if (Object.prototype.hasOwnProperty.call(PANEL_MAP, norm)) {
         if (norm !== stored) {
           try { localStorage.setItem('cgui-active-right-panel', norm); } catch { /* ignore */ }
@@ -17380,8 +17412,6 @@ export default function App() {
       return null;
     }
   });
-  // 修正批#7:原 T5#1 "离开设置面板丢 Provider 表单输入"守卫已删——表单随 Provider tab
-  // 迁出设置,脏数据守卫改由 ProviderManagerModal 的关闭路径(Esc/点外/X)承担。
   const rightPanelRef = useRef(rightPanel);
   const closingRightPanelRef = useRef(false);
   // r331/r338: 统一右侧面板关闭入口。所有令 rightPanel 归 null 的路径（关闭钮、侧栏二次 toggle、快捷键二次关闭、
@@ -17413,6 +17443,15 @@ export default function App() {
   const setRightPanel = useCallback((next) => {
     const rawTarget = typeof next === 'function' ? next(rightPanelRef.current) : next;
     const target = typeof rawTarget === 'string' ? normalizePanelId(rawTarget) : rawTarget;
+    if (typeof target === 'string' && Object.hasOwn(SETTINGS_CENTER_PANEL_ROUTES, target)) {
+      const route = SETTINGS_CENTER_PANEL_ROUTES[target];
+      openSettingsCenter(route.tab, {
+        subTab: route.subTab || null,
+        section: route.section || null,
+        toggle: target === 'settings',
+      });
+      return;
+    }
     if (target === null && rightPanelRef.current !== null) {
       void requestCloseRightPanel();
       return;
@@ -17423,7 +17462,7 @@ export default function App() {
       useStore.getState().closeArtifactDock();
     }
     setRightPanelRaw(target);
-  }, [requestCloseRightPanel]);
+  }, [requestCloseRightPanel, openSettingsCenter]);
   const [tourOpen, setTourOpen] = useState(false); // CK-3 使用指引浮层
   const [tourModal, setTourModal] = useState(true); // 自动弹出=非模态(不拦截顶栏),手动打开=模态
   // r10-10:切官方但未检测到订阅登录 → 顶栏下横幅(可关)。由切换调用点的
@@ -17560,20 +17599,31 @@ export default function App() {
     };
   }, []);
 
-  // 快捷键(单实例挂 App 顶层,处理器内 getState() 读活动窗格,避免闭包陈旧;
-  // 遵循 per-pane 纪律:只写活动窗格的 keyed slot,绝不写全局单值):
-  //  · Cmd/Ctrl+/  快捷键速查(meta 组合不会往输入框打字,聚焦时也响应)
-  //  · Ctrl+Tab    分屏窗格轮换(仅 paneCount>1)
-  //  · Cmd/Ctrl+↑/↓ 当前项目会话列表内切上/下一条(仅活动窗格;输入焦点时不抢——
-  //    textarea 里 Cmd+↑/↓ 是光标到头/尾的系统语义)
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  // 全局快捷键(单实例挂 App 顶层,处理器内 getState() 读活动窗格,避免闭包陈旧):
+  //  · Cmd/Ctrl+,       打开/关闭居中悬浮设置中心
+  //  · Cmd/Ctrl+/       打开/关闭设置中心「快捷键」页
+  //  · Cmd/Ctrl+Shift+C 一键切换纯聊天模式（焦点在 .xterm 内置终端内一律放行给终端复制）
+  //  · Ctrl+Tab         分屏窗格轮换(仅 paneCount>1)
+  //  · Cmd/Ctrl+↑/↓     当前项目会话列表内切上/下一条
   useEffect(() => {
     const isEditable = isEditableTarget; // 口径统一在 utils/escAction.js
     const onKey = (e) => {
       const meta = e.metaKey || e.ctrlKey;
+      if (meta && !e.shiftKey && !e.altKey && e.key === ',') {
+        e.preventDefault();
+        openSettingsCenter(null, { toggle: true });
+        return;
+      }
       if (meta && !e.shiftKey && !e.altKey && e.key === '/') {
         e.preventDefault();
-        setShortcutsOpen((v) => !v);
+        openSettingsCenter('shortcuts', { toggle: true });
+        return;
+      }
+      if (meta && e.shiftKey && !e.altKey && String(e.key || '').toLowerCase() === 'c') {
+        if (e.target?.closest?.('.xterm') || document.activeElement?.closest?.('.xterm')) return;
+        e.preventDefault();
+        const st = useStore.getState();
+        st.setChatMode(!st.chatMode);
         return;
       }
       if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && e.key === 'Tab') {
@@ -17607,19 +17657,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
-  // 速查开着时 Esc 关闭:用捕获阶段拦下,阻断冒泡阶段的「双击 Esc 停止流」监听
-  // (SessionDetail 挂在 window 冒泡阶段),避免关面板的 Esc 被计入停止连击。
-  useEffect(() => {
-    if (!shortcutsOpen) return;
-    const onEsc = (e) => {
-      if (e.key !== 'Escape') return;
-      e.stopPropagation();
-      setShortcutsOpen(false);
-    };
-    window.addEventListener('keydown', onEsc, true);
-    return () => window.removeEventListener('keydown', onEsc, true);
-  }, [shortcutsOpen]);
+  }, [openSettingsCenter]);
 
   // 面板页(设置/MCP/技能…)开着时 Esc 先关面板,不穿透到会话级「生成中单击即停」。
   // 边界(别回归 0.2.268):吃 Esc 的是【打开的面板页】,面板坞 rail 展开但没开面板页时
@@ -17641,7 +17679,7 @@ export default function App() {
     // 没有这笔账时,遇上不吃 Esc 的卡(AskUserQuestion 选择卡)= 每一击都让行 → 面板永远关不掉。
     let yieldedForId = null;
     const onEsc = (e) => {
-      if (e.isComposing || e.keyCode === 229) return; // IME 组字中的 Esc = 取消候选词
+      if (isImeKeydown(e)) return; // IME 组字中的 Esc = 取消候选词
       if (e.key !== 'Escape' || e.repeat) return;
       // r52:模型勾选弹窗开着时整块让行 —— 它 portal 在面板外,焦点在它的搜索框时下面的
       // isEditableTarget 分支会把这一击截走(弹窗收不到 = Esc 哑),焦点在按钮上则直接关掉
@@ -17692,15 +17730,24 @@ export default function App() {
     };
   }, [rightPanel, setRightPanel]);
 
-  // 修正批#7:Provider 管理独立弹窗(顶栏切换卡片底部「管理 Provider」触发;设置里的
-  // Provider tab 已删)。手机端不派发此事件(合并入口页内是导航流全屏页)。
-  const [providerMgrOpen, setProviderMgrOpen] = useState(false);
-  // 行内编辑按钮直达:事件 detail.editId 带来要编辑的 provider(自定义项进编辑态)。
-  const [providerMgrEditId, setProviderMgrEditId] = useState(null);
+  // r349 M2: 顶栏 Provider 切换底部「管理 Provider」与行内编辑统一路由至居中设置中心「Provider」页
   useEffect(() => {
-    const onOpenMgr = (e) => { setProviderMgrEditId(e?.detail?.editId || null); setProviderMgrOpen(true); };
+    const onOpenMgr = (e) => {
+      openSettingsCenter('provider', { editId: e?.detail?.editId || null });
+    };
     window.addEventListener('cgui:open-provider-manager', onOpenMgr);
     return () => window.removeEventListener('cgui:open-provider-manager', onOpenMgr);
+  }, [openSettingsCenter]);
+
+  // r349 M2: 设置「关于」页等处唤起使用指引
+  useEffect(() => {
+    const onOpenTour = () => {
+      setSettingsModalOpen(false);
+      setTourModal(true);
+      setTourOpen(true);
+    };
+    window.addEventListener('cgui:open-guide-tour', onOpenTour);
+    return () => window.removeEventListener('cgui:open-guide-tour', onOpenTour);
   }, []);
 
   // r338 + r339: 统一经模块顶层加载期预注册的唯一 cgui:open-in-browser 代理监听器消费
@@ -17755,7 +17802,17 @@ export default function App() {
         return;
       }
       const id = normalizePanelId(rawId);
-      if (!id || !Object.hasOwn(PANEL_MAP, id)) return;
+      if (!id) return;
+      if (Object.hasOwn(SETTINGS_CENTER_PANEL_ROUTES, id)) {
+        const route = SETTINGS_CENTER_PANEL_ROUTES[id];
+        openSettingsCenter(route.tab, {
+          subTab: route.subTab || null,
+          section: route.section || null,
+          toggle: Boolean(detail.toggle && !detail.forceOpen),
+        });
+        return;
+      }
+      if (!Object.hasOwn(PANEL_MAP, id)) return;
       if (detail.toggle && !detail.forceOpen) {
         setRightPanel((cur) => {
           const hasDock = Boolean(useStore.getState().artifactDock);
@@ -17776,9 +17833,9 @@ export default function App() {
       window.removeEventListener('cgui:open-panel', onOpenPanel);
       window.removeEventListener('cgui:open-automation-session', onOpenAutomationSession);
     };
-  }, [setRightPanel]);
+  }, [setRightPanel, openSettingsCenter]);
 
-  // P1.4 / r325b:任意组件经此事件打开设置面板并定位到指定设置组；
+  // P1.4 / r325b / r349 M2: 任意组件经此事件打开居中设置中心并定位到指定分组；
   // 若指向 gui-update / cc-update，统一转发至左下角「软件更新」毛玻璃浮层（单入口不重复）。
   useEffect(() => {
     const onOpenSettings = (e) => {
@@ -17789,15 +17846,11 @@ export default function App() {
         window.dispatchEvent(new CustomEvent('cgui:open-update-popover', { detail: { focus: section } }));
         return;
       }
-      setRightPanel('settings');
-      if (section || tab) {
-        window.__cguiSettingsJump = section && !tab ? section : { section, tab };
-        window.dispatchEvent(new CustomEvent('cgui:settings-jump', { detail: { section, tab } }));
-      }
+      openSettingsCenter(tab || null, { section: section || null });
     };
     window.addEventListener('cgui:open-settings', onOpenSettings);
     return () => window.removeEventListener('cgui:open-settings', onOpenSettings);
-  }, []);
+  }, [openSettingsCenter]);
 
   // P2.6 导引兜底:composer 系步骤进入时若活跃窗格无会话,自动建 draft(不落盘、无副作用),
   // 让 composer/模式/模型/力度/⋮ 锚点进 DOM。无项目态不建 —— 这些步骤保持自动跳过,
@@ -17817,24 +17870,36 @@ export default function App() {
     return () => window.removeEventListener('cgui:tour-ensure-draft', onEnsureDraft);
   }, []);
 
-  // P1.6 面板直达:Cmd/Ctrl+1..9 按 PANEL_MAP 顺序开对应面板,0=设置;再按一次=关闭
-  // (与点面板按钮同语义)。rightPanel 是 App 级单值状态、面板本身无 per-pane 语义,
-  // 故挂 window 全局无需 paneIsActive 门控;不受面板坞折叠态影响(rail 收起也直达)。
-  // meta 组合键不会往输入框打字,输入焦点时也响应(与 Cmd+/ 同策略)。
+  // r349 §3.1: Cmd/Ctrl+1..9 快捷键直达（移除易与浏览器缩放冲突的 Cmd/Ctrl+0）：
+  // 1 文件 · 2 终端 · 3 审查 · 4 会话监控 · 5 自定义 Agent · 6 用量 · 7 环境与进程 · 8 MCP · 9 插件与技能
   useEffect(() => {
-    const panelIds = Object.keys(PANEL_MAP);
+    const digitRoutes = {
+      '1': { kind: 'panel', id: 'files' },
+      '2': { kind: 'panel', id: 'term' },
+      '3': { kind: 'panel', id: 'changes' },
+      '4': { kind: 'panel', id: 'monitor' },
+      '5': { kind: 'settings', tab: 'agents' },
+      '6': { kind: 'settings', tab: 'usage' },
+      '7': { kind: 'settings', tab: 'runtime', section: 'set-processes' },
+      '8': { kind: 'settings', tab: 'mcp' },
+      '9': { kind: 'settings', tab: 'plugins', subTab: 'skills' },
+    };
     const onKey = (e) => {
       if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) return;
-      if (e.repeat) return; // T5#2:长按连发只算一次,避免面板开关反复闪
-      if (!/^[0-9]$/.test(e.key)) return;
-      const id = e.key === '0' ? 'settings' : panelIds[Number(e.key) - 1];
-      if (!id) return;
+      if (e.repeat) return;
+      if (!/^[1-9]$/.test(e.key)) return;
+      const route = digitRoutes[e.key];
+      if (!route) return;
       e.preventDefault();
-      setRightPanel((cur) => (cur === id ? null : id));
+      if (route.kind === 'settings') {
+        openSettingsCenter(route.tab, { subTab: route.subTab || null, section: route.section || null });
+      } else {
+        setRightPanel((cur) => (cur === route.id ? null : route.id));
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [openSettingsCenter, setRightPanel]);
 
   // P2.2(T2):内置 6 个 agent 首启静默安装一次(复用现有 install 端点,skip 不覆盖
   // 用户同名文件)。marker 只跑一次;失败静默、不置 marker,下次启动再试;不阻断任何发送。
@@ -18937,8 +19002,8 @@ export default function App() {
   // 审计批A3:版本不一致横幅抽成共享块 —— 手机经局域网访问同一前端,旧 bundle 告警
   // 同样需要可见(原来只在桌面 return 里渲染,手机端旧前端会静默伪装成新版)。
   const bundleMismatchBanner = bundleMismatch && (
-    <div className="fixed top-0 inset-x-0 z-[300] bg-red-600 text-white text-[0.8125rem] font-body px-4 py-2 flex items-center justify-center gap-3 flex-wrap shadow-popover">
-      <span>⚠️ 界面 v{bundleMismatch.bundle} 与服务端 v{bundleMismatch.server} 不一致。请依次尝试：① 完全退出 GUI 再打开（会自动换用新版服务并绕过缓存）② 仍出现则说明安装包内是旧前端，请重新下载安装</span>
+    <div className="fixed top-0 inset-x-0 z-[10100] bg-red-600 text-white text-[0.8125rem] font-body px-4 py-2 flex items-center justify-center gap-3 flex-wrap shadow-popover">
+      <span className="inline-flex items-center gap-1.5"><AlertTriangle size={14} className="shrink-0" />界面 v{bundleMismatch.bundle} 与服务端 v{bundleMismatch.server} 不一致。请依次尝试：① 完全退出应用再打开（会自动换用新版服务并绕过缓存）② 仍出现则说明安装包内是旧前端，请重新下载安装</span>
       <button
         onClick={() => { sessionStorage.removeItem('cgui-ver-busted'); window.location.replace('/?r=' + bundleMismatch.server); }}
         className="px-2 py-0.5 rounded bg-white text-red-600 font-medium hover:bg-white/90 transition-colors shrink-0">重试</button>
@@ -18948,11 +19013,33 @@ export default function App() {
 
   // r10-10:官方订阅登录态预检横幅(切官方响应带 warning 时弹出,可关;桌面+手机共用)。
   const oauthMissingBanner = oauthMissing && (
-    <div className="fixed top-12 inset-x-0 z-[290] bg-amber-500 text-white text-[0.8125rem] font-body px-4 py-2 flex items-center justify-center gap-3 flex-wrap shadow-popover">
+    <div className="fixed top-12 inset-x-0 z-[10100] bg-amber-500 text-white text-[0.8125rem] font-body px-4 py-2 flex items-center justify-center gap-3 flex-wrap shadow-popover">
       <span>{OFFICIAL_LOGIN_HINT}</span>
       <button onClick={() => setOauthMissing(false)}
         className="px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 transition-colors shrink-0">知道了</button>
     </div>
+  );
+
+  const settingsModalNode = (
+    <SettingsModalShell
+      open={settingsModalOpen}
+      onClose={() => { setSettingsModalOpen(false); setSettingsProviderEditId(null); }}
+      isMobile={isMobile}
+    >
+      <SettingsPanel
+        initialTab={settingsModalTab}
+        initialSubTab={settingsModalSubTab}
+        providerEditId={settingsProviderEditId}
+        isMobile={isMobile}
+        renderAppearance={(props) => <ThemeAppearanceBody {...props} />}
+        renderProvider={(props) => <ProviderManager {...props} />}
+        onOpenGuide={() => { setSettingsModalOpen(false); setTourModal(true); setTourOpen(true); }}
+        onOpenAutomationSession={(run) => {
+          setSettingsModalOpen(false);
+          openAutomationSession(run);
+        }}
+      />
+    </SettingsModalShell>
   );
 
   if (isMobile) {
@@ -18984,12 +19071,13 @@ export default function App() {
           selectedProject={selectedProject}
           rightPanel={rightPanel}
           setRightPanel={setRightPanel}
+          settingsOpen={settingsModalOpen}
+          onToggleSettings={() => openSettingsCenter(null, { toggle: true })}
           isMobile={isMobile}
           updateNotice={updateNotice}
         />
         {LocalWidgets()}
-        {/* 外接键盘按 Cmd+/ 也能开;不渲染的话状态会隐形置真并吞掉 Esc */}
-        <ShortcutsPanel open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+        {settingsModalNode}
         {/* 审计批A3/A4:版本告警横幅 + 非聚焦会话完成提醒,手机端同样渲染
             (toast 点击跳转走 paneSessions[0],手机单窗格语义一致)。 */}
         {bundleMismatchBanner}
@@ -19096,6 +19184,8 @@ export default function App() {
         selectedProject={selectedProject}
         rightPanel={rightPanel}
         setRightPanel={setRightPanel}
+        settingsOpen={settingsModalOpen}
+        onToggleSettings={() => openSettingsCenter(null, { toggle: true })}
         isMobile={isMobile}
         onNewChat={startDesktopNewChat}
         updateNotice={updateNotice}
@@ -19106,9 +19196,7 @@ export default function App() {
       {LocalWidgets()}
       <GuideTour open={tourOpen} onClose={closeTour} hasProject={!!selectedProject} modal={tourModal} />
       <ChatLinkPopoverHost />
-      <ShortcutsPanel open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
-      {/* 修正批#7:Provider 管理独立弹窗(桌面;手机走合并入口页内的导航流全屏页) */}
-      <ProviderManagerModal open={providerMgrOpen} editId={providerMgrEditId} onClose={() => { setProviderMgrOpen(false); setProviderMgrEditId(null); }} />
+      {settingsModalNode}
       {bundleMismatchBanner}
       {oauthMissingBanner}
       <CompletionToasts />
@@ -19117,7 +19205,7 @@ export default function App() {
       <WorktreeNoticeBanner />
       {/* F1: 截图热键状态提示(截图中/成功/失败)。取消不显示。 */}
       {shotStatus && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[210] max-w-[80vw]">
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[10100] max-w-[calc(var(--app-w,100vw)-2rem)]">
           <div
             className={`flex items-center gap-2 px-4 py-2 rounded-full shadow-popover text-sm font-body ${
               shotStatus.kind === 'error'
@@ -19187,7 +19275,7 @@ export default function App() {
               <div className="flex-1 min-w-0">
                 <div className="text-[0.875rem] font-medium text-ink font-body">发现新版本</div>
                 <div className="text-[0.8125rem] text-ink-soft font-body mt-1 space-y-0.5">
-                  {updateNotice.gui && <div>cc-gui → <b className="font-mono text-accent">v{updateNotice.gui}</b></div>}
+                  {updateNotice.gui && <div>桌面客户端 → <b className="font-mono text-accent">v{updateNotice.gui}</b></div>}
                   {updateNotice.cc && <div>Claude Code → <b className="font-mono text-accent">v{updateNotice.cc}</b></div>}
                 </div>
               </div>

@@ -298,8 +298,13 @@
      正文本身不到 4.8 的三个主题在下面单独覆写成与正文同色(tests/unit/check-r158-fold-contrast.mjs 锁) */
   --cg-fold-fg:       color-mix(in srgb, var(--color-ink-muted) 70%, var(--color-ink-soft));
   --cg-fold-fg-hover: var(--color-ink-soft);
-  /* r277 / r325b: 共享顶高、语义暖陶点缀、无边框选态、更新/重启高对比语义令牌与毛玻璃底 */
-  --cgui-topbar-h: 44px;
+  /* r277 / r325b / r349: 共享顶高、语义暖陶点缀、无边框选态、卡片边界阴影、更新/重启高对比语义令牌与毛玻璃底 */
+  --row-h: 32px;
+  --hdr-h: 44px;
+  --pad-y: 24px;
+  --gap-turn: 26px;
+  --lh-prose: 1.72;
+  --cgui-topbar-h: var(--hdr-h, 44px);
   --cgui-brand: #D97757;
   --cgui-brand-soft: rgba(217, 119, 87, 0.12);
   --cgui-brand-border: rgba(217, 119, 87, 0.48);
@@ -315,6 +320,8 @@
   --cgui-user-bubble-bg: #F3F3F5;
   --cgui-sidebar-hover: rgba(0, 0, 0, 0.055);
   --cgui-sidebar-active: rgba(0, 0, 0, 0.085);
+  --cgui-card-border: rgba(24, 24, 27, 0.085);
+  --cgui-card-shadow: 0 6px 24px rgba(0, 0, 0, 0.048), 0 1px 3px rgba(0, 0, 0, 0.028);
   --cgui-glass-pop-bg: rgba(255, 255, 255, 0.80);
   --cg-border-subtle: color-mix(in srgb, var(--color-ink) 8%, transparent);
 
@@ -385,6 +392,8 @@
   --cgui-user-bubble-bg: #2B2B32;
   --cgui-sidebar-hover: rgba(255, 255, 255, 0.075);
   --cgui-sidebar-active: rgba(255, 255, 255, 0.125);
+  --cgui-card-border: rgba(255, 255, 255, 0.095);
+  --cgui-card-shadow: 0 8px 28px rgba(0, 0, 0, 0.34), 0 1px 3px rgba(0, 0, 0, 0.22);
   --cgui-glass-pop-bg: rgba(35, 35, 40, 0.78);
   --cg-border-subtle: color-mix(in srgb, var(--color-ink) 10%, transparent);
 
@@ -438,6 +447,7 @@
   --cgui-user-bubble-bg: color-mix(in srgb, var(--color-ink) 5%, var(--color-canvas));
   --cgui-sidebar-hover: color-mix(in srgb, var(--color-ink) 5.5%, transparent);
   --cgui-sidebar-active: color-mix(in srgb, var(--color-ink) 9%, transparent);
+  --cgui-card-border: color-mix(in srgb, var(--color-ink) 9%, transparent);
   --cgui-glass-pop-bg: color-mix(in srgb, var(--cgui-surface-elevated) 84%, transparent);
 }
 
@@ -4030,4 +4040,150 @@ textarea,
 :root[data-theme="dark"]:not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .cgui-pop-surface,
 :root[data-theme="auto"]:where([data-theme-system="dark"]):not([data-cgui-theme^="glass-classic"]):not([data-cgui-skin]) .cgui-pop-surface {
   box-shadow: 0 18px 42px -10px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.10);
+}
+
+/* ── r349: 空间呼吸密度、macOS 非全屏 44px 顶栏锁、纯聊天/减动效钩子、cds-soft 选态与拖拽流畅守卫 ── */
+html[data-density="balanced"] {
+  --row-h: 32px;
+  --hdr-h: 44px;
+  --pad-y: 24px;
+  --gap-turn: 26px;
+  --lh-prose: 1.72;
+}
+html[data-density="relaxed"] {
+  --row-h: 36px;
+  --hdr-h: 48px;
+  --pad-y: 36px;
+  --gap-turn: 36px;
+  --lh-prose: 1.84;
+}
+html[data-density="compact"] {
+  --row-h: 27px;
+  --hdr-h: 38px;
+  --pad-y: 14px;
+  --gap-turn: 16px;
+  --lh-prose: 1.58;
+}
+/* 仅非全屏 macOS 桌面窗在紧凑密度下锁定 44px 顶栏高度，保护左上红黄绿灯安全区；绝不误锁 Windows/Linux/全屏态 */
+html[data-cgui-mac-overlay="1"][data-density="compact"] {
+  --hdr-h: 44px;
+}
+
+/* r349: cds-soft 柔和中性灰底选态（左栏画布/会话行与设置导航共用） */
+.cgui-cds-soft {
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+.cgui-cds-soft:hover {
+  background-color: var(--cgui-sidebar-hover);
+  color: var(--color-ink);
+}
+.cgui-cds-soft[data-active="true"],
+.cgui-cds-soft[aria-selected="true"] {
+  background-color: var(--cgui-sidebar-active);
+  color: var(--color-ink);
+  font-weight: 600;
+}
+.cgui-cds-soft-accent {
+  position: relative;
+}
+.cgui-cds-soft-accent[data-active="true"]::before,
+.cgui-cds-soft-accent[aria-selected="true"]::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 7px;
+  bottom: 7px;
+  width: 2.5px;
+  border-radius: 2px;
+  background-color: var(--cgui-brand);
+}
+
+/* r349: 纯聊天模式预置钩子（严禁一刀切隐藏 .upward-drawer-stack，阻断态由 React 条件渲染保活） */
+html[data-chat-mode="pure"] .cgui-dev-only {
+  display: none !important;
+}
+
+/* r349: 首页动效定格钩子（同时响应系统 prefers-reduced-motion） */
+html[data-home-motion="reduced"] .cgui-home-anim,
+html[data-home-motion="reduced"] [data-testid="home-emblem"] * {
+  animation-play-state: paused !important;
+  transition-duration: 0.001s !important;
+}
+
+/* r349: 拖拽流畅性守卫——防 iframe 吞指针事件、防设置背景模糊拖慢帧率 */
+html[data-cgui-resizing="1"] iframe {
+  pointer-events: none !important;
+}
+html[data-cgui-resizing="1"] [data-testid="settings-modal-overlay"] {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+/* r349: 通用局部内部分割线光学轨道 */
+.cgui-sub-resizer-v {
+  width: 7px;
+  margin: 0 -3px;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 25;
+  cursor: col-resize;
+  user-select: none;
+  touch-action: none;
+}
+.cgui-sub-resizer-v::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 1px;
+  background: var(--cg-line);
+  transition: background-color 0.14s, width 0.14s, left 0.14s;
+}
+.cgui-sub-resizer-v:hover::before,
+.cgui-sub-resizer-v[data-dragging="true"]::before {
+  background: var(--cgui-brand);
+  width: 2px;
+  left: 2.5px;
+}
+
+.cgui-sub-resizer-h {
+  height: 7px;
+  margin: -3px 0;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 25;
+  cursor: row-resize;
+  user-select: none;
+  touch-action: none;
+}
+.cgui-sub-resizer-h::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 3px;
+  height: 1px;
+  background: var(--cg-line);
+  transition: background-color 0.14s, height 0.14s, top 0.14s;
+}
+.cgui-sub-resizer-h:hover::before,
+.cgui-sub-resizer-h[data-dragging="true"]::before {
+  background: var(--cgui-brand);
+  height: 2px;
+  top: 2.5px;
+}
+
+/* r349: 居中悬浮设置中心纯 opacity 淡入（无残余 transform/filter，绝不困住内部 fixed/sticky） */
+@keyframes cguiSettingsFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.cgui-settings-fade-in {
+  animation: cguiSettingsFadeIn 0.14s ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cgui-settings-fade-in {
+    animation: none;
+  }
 }

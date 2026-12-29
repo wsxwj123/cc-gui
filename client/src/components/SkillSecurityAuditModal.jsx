@@ -265,6 +265,7 @@ export function SkillSecurityAuditModal({
 
   return createPortal(
     <div
+      data-cgui-submodal="1"
       className="fixed inset-0 z-[9500] flex items-center justify-center bg-black/40 px-4 py-6 animate-fade-in"
       onClick={handleCancel}
     >
@@ -275,7 +276,7 @@ export function SkillSecurityAuditModal({
         aria-labelledby={titleId}
         tabIndex={-1}
         data-testid="skill-security-audit-modal"
-        className="w-[min(680px,calc(100vw-2rem))] max-h-[86vh] flex flex-col rounded-panel bg-canvas border border-canvas-deep shadow-popover animate-glass-rise overflow-hidden"
+        className="w-[min(680px,calc(var(--app-w,100vw)-2rem))] max-h-[calc(var(--app-h,100dvh)*0.86)] flex flex-col rounded-panel bg-canvas border border-canvas-deep shadow-popover animate-glass-rise overflow-hidden"
         onClick={(e) => e.stopPropagation()}
         onCompositionStart={() => { composingRef.current = true; }}
         onCompositionEnd={() => { composingRef.current = false; }}

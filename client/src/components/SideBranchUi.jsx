@@ -712,7 +712,7 @@ export function SideBranchNoticeBanner() {
     <div
       data-testid="side-branch-notice"
       role="status"
-      className="fixed top-[60px] left-1/2 -translate-x-1/2 z-[165] pointer-events-none max-w-[calc(var(--app-w,100vw)-2rem)]"
+      className="fixed top-[60px] left-1/2 -translate-x-1/2 z-[10100] pointer-events-none max-w-[calc(var(--app-w,100vw)-2rem)]"
     >
       <div className="pointer-events-auto glass-popover w-[460px] max-w-full rounded-panel shadow-popover px-4 py-2.5 animate-glass-rise ring-1 ring-amber-400/50">
         <div className="flex items-start gap-2">

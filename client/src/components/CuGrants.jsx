@@ -51,8 +51,8 @@ const BROWSER_DISABLED_HINT = '已开启「禁用内置浏览器工具」，已�
 const DISABLE_BROWSER_LABEL = '禁用内置浏览器工具';
 const DISABLE_BROWSER_HINT = '开启后不再自动拉起 Edge / Chrome 浏览器窗口，仅操作普通桌面应用（已登录浏览器授权将同步暂停）';
 const ALL_APPS_LABEL = '允许全部普通桌面应用';
-const ALL_APPS_HINT = '开启后无需逐个添加常见桌面应用；终端、CC-GUI、系统设置、自动化脚本与密码管理器仍受禁止名单硬保护。';
-const ALL_APPS_CONFIRM = '开启后，AI 可直接操控电脑上所有普通桌面应用，无需逐个添加授权。终端、CC-GUI 自身、系统设置、自动化脚本与密码管理器仍受禁止名单硬保护，永不可被操控。随时可关闭。';
+const ALL_APPS_HINT = '开启后无需逐个添加常见桌面应用；终端、当前桌面应用、系统设置、自动化脚本与密码管理器仍受禁止名单硬保护。';
+const ALL_APPS_CONFIRM = '开启后，AI 可直接操控电脑上所有普通桌面应用，无需逐个添加授权。终端、当前桌面应用自身、系统设置、自动化脚本与密码管理器仍受禁止名单硬保护，永不可被操控。随时可关闭。';
 const QUICK_SETUP_BTN = '一键配置';
 const QUICK_SETUP_APPLY = '一键开启所选权限';
 const PICK_APP_BTN = '从电脑选择程序…';
@@ -292,7 +292,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
     const labels = [];
     if (quickOpts.allApps) {
       payload.allApps = true;
-      labels.push('允许全部普通桌面应用（终端、CC-GUI、系统设置、脚本自动化与密码管理器仍受禁止名单硬保护）');
+      labels.push('允许全部普通桌面应用（终端、当前桌面应用、系统设置、脚本自动化与密码管理器仍受禁止名单硬保护）');
     }
     if (quickOpts.screenScope) {
       payload.screenScope = true;
@@ -311,7 +311,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
       labels.push(BROWSER_LABEL);
     }
     if (labels.length === 0 || Object.keys(payload).length === 0) return;
-    const msg = `即将一次性开启以下权限：\n· ${labels.join('\n· ')}\n\n终端、CC-GUI 自身、系统设置、自动化脚本与密码管理器仍受禁止名单硬保护，永不可被操控。随时可逐项关闭。`;
+    const msg = `即将一次性开启以下权限：\n· ${labels.join('\n· ')}\n\n终端、当前桌面应用自身、系统设置、自动化脚本与密码管理器仍受禁止名单硬保护，永不可被操控。随时可逐项关闭。`;
     const ok = await confirmDialog(msg, { danger: true, confirmText: '确认开启', testId: 'cu-quick-setup-confirm' });
     if (!ok) return;
     const saved = await postGrant(payload, 'quick');
@@ -465,7 +465,7 @@ export function CuGrants({ appIdKind = 'bundleId' }) {
             <input type="checkbox" data-testid="cu-quick-opt-allApps" checked={quickOpts.allApps}
               onChange={(e) => setQuickOpts((prev) => ({ ...prev, allApps: e.target.checked }))}
               className="mt-0.5 shrink-0 accent-accent" />
-            <span>{ALL_APPS_LABEL}（终端、CC-GUI、系统设置与密码管理器仍受禁止名单硬保护）</span>
+            <span>{ALL_APPS_LABEL}（终端、当前桌面应用、系统设置与密码管理器仍受禁止名单硬保护）</span>
           </label>
           <label className="flex items-start gap-2 text-[0.75rem] text-ink font-body cursor-pointer">
             <input type="checkbox" data-testid="cu-quick-opt-screenScope" checked={quickOpts.screenScope}

@@ -120,10 +120,21 @@ const state = {
 };
 export const getSkinState = () => state;
 
+export function isRemoteSkinSession() {
+  try {
+    if (typeof window !== 'undefined' && window.__cguiRemoteAuth && window.__cguiRemoteAuth.isLocal === false) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
 export function devSkinsEnabled() {
+  if (isRemoteSkinSession()) return false;
   try { return localStorage.getItem(LS_DEV) === '1'; } catch { return false; }
 }
 export function setDevSkinsEnabled(on) {
+  if (on && isRemoteSkinSession()) return;
   try { localStorage.setItem(LS_DEV, on ? '1' : '0'); } catch {}
 }
 
@@ -332,6 +343,11 @@ export function validateT2Client(text) {
  * gen = r26-D1 代际 token(activateSkin 领代传入;直调则自领),过期返回 superseded。
  */
 export async function loadT2(id, manifest, texts = null, gen = null) {
+  // r349 M2: 远端/公网访问强制禁用 T2 开发者皮肤脚本
+  if (isRemoteSkinSession()) {
+    skinTrace('loadT2:abort', { id, gen, reason: 'remote_disabled' });
+    return { loaded: false, reason: 'remote_disabled' };
+  }
   // r40 取证:每步「先发再做」——下一步同步卡死时,日志停在哪一步就是凶手。
   const devEnabled = devSkinsEnabled();
   skinTrace('loadT2:enter', { id, gen, devEnabled, tier: manifest?.tier, hasTexts: !!texts });

@@ -165,6 +165,7 @@ export const K2_CALL_SITES = [
   { file: 'client/src/components/VisualAnnotationCanvas.jsx', what: '可视化画布文字工具输入框(r347)', anchor: 'data-testid="visual-anno-text-input"', action: 'commitTextAnnotation()' },
   { file: 'client/src/components/VisualAnnotationCanvas.jsx', what: '可视化画布就地批注气泡输入框(r347)', anchor: 'data-testid="visual-anno-bubble-input"', action: 'commitBubbleNote()' },
   { file: 'client/src/components/MarkdownBlockComment.jsx', what: 'Markdown 块级内嵌评论卡输入框(r347)', anchor: 'data-testid="inline-comment-input"', action: 'submitBlockComment()' },
+  { file: 'client/src/components/SettingsPanel.jsx', what: '居中悬浮设置中心跨 6 组 18 项搜索输入框(r349)', anchor: 'data-testid="settings-search"', action: 'jumpFirstSearchHit()' },
 ];
 
 const GUARD_REACT = 'isImeReactKeydown(e)';
@@ -184,7 +185,7 @@ for (const site of K2_CALL_SITES) {
 const K5_LISTENERS = [
   { file: 'client/src/components/SessionSelectors.jsx', what: '锚定弹层 AnchoredPopover(模型 / Provider 选择,~:159)', within: 'export function AnchoredPopover(', anchor: 'const onEsc = (e) =>', action: "onRequestClose?.('escape')" },
   { file: 'client/src/components/SessionSelectors.jsx', what: '复合模型二级子菜单 Esc 退回一级(r325 模块 10)', within: 'export function ModelSelector(', anchor: 'const onSubmenuKey = (e) =>', action: 'closeSubmenu(' },
-  { file: 'client/src/App.jsx', what: 'Provider 管理弹窗(~:9754)', within: 'function ProviderManagerModal(', anchor: 'const onEsc = (e) =>', action: 'tryClose()' },
+  { file: 'client/src/components/SettingsModalShell.jsx', what: '居中悬浮设置中心 Esc 单层退场(r349, 取代原 ProviderManagerModal)', within: 'export function SettingsModalShell(', anchor: 'const onSettingsModalKeydown = (e) =>', action: 'tryCloseRef.current?.()' },
   { file: 'client/src/components/ModelPickModal.jsx', what: '模型勾选弹窗(~:44)', anchor: 'const onKey = (e) =>', action: "setQuery('')" },
   { file: 'client/src/components/DiffViewer.jsx', what: 'Diff 行内批注编辑器 Esc 取消(r329)', anchor: 'const onEsc = (e) =>', action: 'setSelection(null)' },
   { file: 'client/src/components/OnboardingWizard.jsx', what: '首启开箱向导 Esc 关闭(r327)', anchor: 'const onEsc = (e) =>', action: 'closeRef.current?.()' },

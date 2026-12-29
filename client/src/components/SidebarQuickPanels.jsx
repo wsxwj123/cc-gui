@@ -590,14 +590,14 @@ export function SidebarQuickPanelsExpanded({
  */
 export function SidebarFooter({
   rightPanel,
+  settingsOpen = false,
   onToggleSettings,
   updateNotice = null,
   appVersion = '',
   renderFooterUpdateSlot = null,
 }) {
   const isMac = useMemo(() => detectIsMac(), []);
-  const settingsShortcut = formatPanelShortcut('settings', isMac);
-  const active = rightPanel === 'settings';
+  const active = Boolean(settingsOpen || rightPanel === 'settings');
 
   return (
     <div
@@ -610,8 +610,8 @@ export function SidebarFooter({
         data-tour="panel-settings"
         onClick={onToggleSettings}
         aria-pressed={active}
-        aria-label="通用设置"
-        title={`通用设置${settingsShortcut ? ` (${settingsShortcut})` : ''}`}
+        aria-label="设置"
+        title={isMac ? '设置 (⌘,)' : '设置 (Ctrl+,)'}
         className={`relative h-7 px-2 rounded-control transition-colors inline-flex items-center gap-1.5 text-[0.75rem] font-body shrink-0 ${
           active
             ? 'bg-accent-subtle text-accent font-medium'
@@ -619,7 +619,7 @@ export function SidebarFooter({
         }`}
       >
         <Settings size={14} className="shrink-0" />
-        <span>通用设置</span>
+        <span>设置</span>
         {updateNotice && !renderFooterUpdateSlot && (
           <span
             className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse shrink-0"
@@ -636,7 +636,7 @@ export function SidebarFooter({
           <span
             data-testid="sidebar-version-placeholder"
             className="text-[0.75rem] font-mono text-ink-faint tabular-nums px-1.5 select-text truncate"
-            title={`CC-GUI v${appVersion}`}
+            title={`桌面客户端 v${appVersion}`}
           >
             {appVersion}
           </span>
@@ -657,7 +657,9 @@ export function SidebarFooter({
 export function SidebarCollapsedTopbarControls({
   pinned,
   rightPanel,
+  settingsOpen = false,
   onTogglePanel,
+  onToggleSettings = null,
   onNewChat = null,
   onExpandSidebar,
   panelStatusMap = EMPTY_STATUS_MAP,
@@ -695,8 +697,7 @@ export function SidebarCollapsedTopbarControls({
   }, [panelStatusMap]);
 
   const anyToolActive = Boolean(rightPanel && TOOL_PANEL_IDS.includes(rightPanel));
-  const settingsActive = rightPanel === 'settings';
-  const settingsShortcut = formatPanelShortcut('settings', isMac);
+  const settingsActive = Boolean(settingsOpen || rightPanel === 'settings');
   const showDivider = pinned.length > 0 && hiddenIds.length > 0;
 
   const closeToolsMenu = useCallback((restoreFocus = false) => {
@@ -866,10 +867,10 @@ export function SidebarCollapsedTopbarControls({
         data-testid="collapsed-settings-btn"
         data-cgui="settings-btn"
         data-tour="panel-settings"
-        onClick={() => onTogglePanel('settings')}
-        aria-label="通用设置"
+        onClick={() => (onToggleSettings ? onToggleSettings() : onTogglePanel('settings'))}
+        aria-label="设置"
         aria-pressed={settingsActive}
-        title={`通用设置${settingsShortcut ? ` (${settingsShortcut})` : ''}`}
+        title={isMac ? '设置 (⌘,)' : '设置 (Ctrl+,)'}
         className={`relative w-[28px] h-[28px] rounded-control transition-colors inline-flex items-center justify-center shrink-0 ${
           settingsActive
             ? 'bg-accent text-on-accent'

@@ -104,7 +104,7 @@ export default function EnvCheckPanel({ onDismiss, onRecheck, asModal = true }) 
         )}
       </div>
       <p className="text-[0.8125rem] text-ink-muted font-body leading-snug">
-        cc-gui 需要以下组件。缺失项可点「安装」在终端里一键装,装完点「重新检测」。
+        当前桌面应用需要以下组件。缺失项可点「安装」在终端里一键装,装完点「重新检测」。
       </p>
       <div className="space-y-2">
         {ROWS.map((row) => {

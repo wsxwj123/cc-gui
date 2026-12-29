@@ -11,7 +11,8 @@ import { randomUUID } from 'crypto';
 import { computeProviderFingerprint, normalizeProviderBase } from '../utils/provider-env.js';
 import { checkWorkspacePath, checkFileInsideDir, isPathInside, resolveProjectDirName, statWithin, isWindowsNetworkPath, stripWin32LongPrefix, realpathNative, realpathWithinLimit } from '../utils/safe-path.js';
 import { isLocalReq } from '../services/auth.js';
-import { isRemoteSensitiveHomePath } from '../services/local-only-gate.js';
+import { isRemoteSensitiveHomePath, isTunnelRestrictedRead } from '../services/local-only-gate.js';
+import { redactSettingsForTunnel } from '../utils/diagnostic-bundle.js';
 import { classifyGitInitError } from './git.js';
 import { parseAvatar, sanitizeAvatar, AVATAR_FILE_RE } from '../utils/avatar.js';
 import { createConnection } from 'node:net';
@@ -1296,10 +1297,14 @@ router.get('/settings', async (req, res) => {
     // Strip the bogus `_addProject` field that a prior buggy version of the
     // GUI may have written into settings.json. It's never meant to live here.
     delete parsed._addProject;
+    if (isTunnelRestrictedRead(req)) {
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json(redactSettingsForTunnel(parsed));
+    }
     res.json(parsed);
   } catch (err) {
     if (err.code === 'ENOENT') {
-      res.json({});
+      res.json(isTunnelRestrictedRead(req) ? { redactedForTunnel: true } : {});
     } else {
       res.status(500).json({ error: err.message });
     }

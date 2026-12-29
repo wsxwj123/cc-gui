@@ -90,6 +90,7 @@ export function SkillPreviewModal({ skill, content, loading, error, onClose }) {
 
   return createPortal(
     <div
+      data-cgui-submodal="1"
       className="fixed inset-0 z-[9500] flex items-center justify-center bg-black/40 px-4 py-6 animate-fade-in"
       onClick={() => onClose?.()}
     >
@@ -100,7 +101,7 @@ export function SkillPreviewModal({ skill, content, loading, error, onClose }) {
         aria-labelledby={titleId}
         tabIndex={-1}
         data-testid="skill-preview-modal"
-        className="w-[min(640px,calc(100vw-2rem))] max-h-[82vh] flex flex-col rounded-panel bg-canvas border border-canvas-deep shadow-popover animate-glass-rise overflow-hidden"
+        className="w-[min(640px,calc(var(--app-w,100vw)-2rem))] max-h-[calc(var(--app-h,100dvh)*0.82)] flex flex-col rounded-panel bg-canvas border border-canvas-deep shadow-popover animate-glass-rise overflow-hidden"
         onClick={(e) => e.stopPropagation()}
         onCompositionStart={() => { composingRef.current = true; }}
         onCompositionEnd={() => { composingRef.current = false; }}

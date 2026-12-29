@@ -1,5 +1,11 @@
 import React, { useEffect, useState, useRef, useSyncExternalStore } from 'react';
-import { Settings, Save, RefreshCw, AlertCircle, AlertTriangle, Check, Plus, Trash2, Pencil, X, ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, ExternalLink, Eye, EyeOff, Search, FolderOpen, LogOut, Shield } from './Icon.jsx';
+import {
+  Settings, Save, RefreshCw, AlertCircle, AlertTriangle, Check, Plus, Trash2, Pencil, X,
+  ChevronDown, ChevronRight, ShieldCheck, ShieldAlert, ExternalLink, Eye, EyeOff, Search,
+  FolderOpen, LogOut, Shield, Palette, BellOff, SlidersHorizontal, KeyRound, BarChart3,
+  BookText, Bot, Wrench, Sparkles, Monitor, Clock, GitBranch, Cpu, Archive, Folder, HelpCircle,
+  Globe, Image as ImageIcon,
+} from './Icon.jsx';
 import {
   getChatWebLinkMode,
   setChatWebLinkMode,
@@ -15,12 +21,26 @@ import { findLoadedSession, resolveLatestSessionTitle } from '../utils/sessionTi
 import { useXsEnabled, useXsGuardFailureAt, useXsStoredUnfinished, useXsAutoPaused, useXsAutoUsed, useXsAutoLimit, loadXsConfig, setXsEnabled, clearXsStored, resumeXsAuto } from '../utils/xsession.js';
 import EnvCheckPanel from './EnvCheckPanel.jsx';
 import DiagnosticsSection from './DiagnosticsSection.jsx';
+import RequestTraceSection from './RequestTraceSection.jsx';
 import TunnelSection from './TunnelSection.jsx';
 import RemoteHostsSection from './RemoteHostsSection.jsx';
+import { UsagePanel } from './UsagePanel.jsx';
+import { MemoryPanel } from './MemoryPanel.jsx';
+import { AgentsPanel } from './AgentsPanel.jsx';
+import { MCPPanel } from './MCPPanel.jsx';
+import { SkillsPanel } from './SkillsPanel.jsx';
+import { MarketPanel } from './MarketPanel.jsx';
+import { CuGrants } from './CuGrants.jsx';
+import { AutomationsPanel } from './AutomationsPanel.jsx';
+import ImagePanel from './ImagePanel.jsx';
+import { SettingsArchivedDataTab } from './SettingsArchivedDataTab.jsx';
+import { SettingsProjectsTab } from './SettingsProjectsTab.jsx';
+import { SettingsAboutTab } from './SettingsAboutTab.jsx';
+import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { validatePermissionRule, classifyRuleForBadge } from '../../../server/utils/permission-rule-validate.js';
 import { syncMediaLyricsEnabled, subscribeMediaLyricsEnabled } from '../utils/mediaBridge.js';
-// R44:进程管理入口自坞 rail 收进本面板(高级 tab 内嵌),复用同一组件、不复制。
+// R44:进程管理入口自坞 rail 收进本面板,复用同一组件、不复制。
 import { ProcessPanel } from './ProcessPanel.jsx';
 
 const HOOK_EVENTS = [
@@ -44,68 +64,281 @@ function EffectBadge({ level }) {
   );
 }
 
-// r325b: 合法设置选项卡白名单与废弃/未知 key 兜底（含历史 'updates' 自动回退 'general'）。
-export const VALID_SETTINGS_TABS = new Set([
-  'general', 'session', 'permissions', 'hooks', 'network', 'env', 'advanced',
+// r349 M2: 6 大分组 · 18 项装机简洁分类 + 历史 7 项旧键 1:1 兼容映射（表 2）
+export const SETTINGS_GROUPS = Object.freeze([
+  {
+    id: 'prefs',
+    label: '偏好',
+    items: [
+      { id: 'general', label: '常规', icon: SlidersHorizontal },
+      { id: 'appearance', label: '外观', icon: Palette },
+      { id: 'notifications', label: '通知与媒体', icon: BellOff },
+      { id: 'shortcuts', label: '快捷键', icon: HelpCircle },
+    ],
+  },
+  {
+    id: 'agent',
+    label: '智能体',
+    items: [
+      { id: 'provider', label: 'Provider', icon: KeyRound },
+      { id: 'usage', label: '用量', icon: BarChart3 },
+      { id: 'memory', label: '会话与记忆', icon: BookText },
+      { id: 'agents', label: '自定义 Agent', icon: Bot },
+    ],
+  },
+  {
+    id: 'integrations',
+    label: '集成',
+    items: [
+      { id: 'mcp', label: 'MCP', icon: Wrench },
+      { id: 'plugins', label: '插件与技能', icon: Sparkles },
+      { id: 'computer', label: '电脑操控', icon: Monitor },
+      { id: 'automations', label: '自动化与远程', icon: Clock },
+    ],
+  },
+  {
+    id: 'system',
+    label: '系统',
+    items: [
+      { id: 'permissions', label: '权限', icon: Shield },
+      { id: 'hooks_git', label: 'Hooks 与 Git', icon: GitBranch },
+      { id: 'runtime', label: '环境与进程', icon: Cpu },
+    ],
+  },
+  {
+    id: 'data_projects',
+    label: '数据与项目',
+    items: [
+      { id: 'data', label: '数据与归档', icon: Archive },
+      { id: 'projects', label: '项目配置', icon: Folder },
+    ],
+  },
+  {
+    id: 'about_group',
+    label: '关于',
+    items: [
+      { id: 'about', label: '关于', icon: HelpCircle },
+    ],
+  },
 ]);
+
+const LEGACY_TAB_MAP = Object.freeze({
+  general: 'general',
+  session: 'memory',
+  permissions: 'permissions',
+  hooks: 'hooks_git',
+  network: 'automations',
+  env: 'runtime',
+  advanced: 'data',
+});
+
+export const VALID_SETTINGS_TABS = new Set(
+  SETTINGS_GROUPS.flatMap((g) => g.items.map((it) => it.id)),
+);
+
 export function normalizeSettingsTab(raw) {
-  return typeof raw === 'string' && VALID_SETTINGS_TABS.has(raw) ? raw : 'general';
+  if (typeof raw !== 'string') return 'general';
+  if (VALID_SETTINGS_TABS.has(raw)) return raw;
+  if (Object.hasOwn(LEGACY_TAB_MAP, raw)) return LEGACY_TAB_MAP[raw];
+  return 'general';
 }
 
-// 设置搜索索引:纯前端按标题/关键词匹配,命中后切到对应 tab 并滚动高亮该设置组；
-// gui-update / cc-update 标记 action: 'update-popover'，点击直接唤起左下角统一「软件更新」浮层。
+const TAB_LABELS = Object.fromEntries(
+  SETTINGS_GROUPS.flatMap((g) => g.items.map((it) => [it.id, it.label])),
+);
+
+// 设置搜索索引:覆盖全部 6 组 18 项,命中后切到对应 tab 并滚动高亮该设置组；
+// gui-update / cc-update 标记 action: 'update-popover'，点击唤起左下角「软件更新」浮层。
 const SETTINGS_INDEX = [
-  { id: 'gui-update', action: 'update-popover', title: 'GUI 版本与更新', keys: 'update 升级 版本 检查更新 下载 软件更新' },
-  { id: 'cc-update', action: 'update-popover', title: 'Claude Code CLI 更新 / 切换', keys: 'cli claude npm 原生 安装 版本 路径 软件更新' },
+  { id: 'gui-update', action: 'update-popover', title: '桌面客户端版本与更新', keys: 'update 升级 版本 检查更新 下载 软件更新' },
+  { id: 'cc-update', action: 'update-popover', title: 'Claude Code CLI 更新 / 切换', keys: 'cli claude npm 原生 安装 版本 路径 软件更新 通道' },
   { id: 'set-display-name', tab: 'general', title: '称呼', keys: '称呼 名字 昵称 问候 首页 name greeting' },
   { id: 'set-chat-web-link-mode', tab: 'general', title: '消息中网页链接打开方式', keys: '链接 网页 浏览器 内置 外部 询问 url link browser open' },
   { id: 'set-close-behavior', tab: 'general', title: '关闭窗口行为', keys: '关闭 最小化 退出 窗口 托盘 tray 通知区 菜单栏' },
-  { id: 'set-desktop-notify', tab: 'general', title: '桌面通知', keys: '通知 提醒 系统通知 notification 后台 等待' },
-  { id: 'set-screenshot-hotkey', tab: 'general', title: '全局截图热键', keys: '截图 热键 快捷键 screenshot hotkey 屏幕录制' },
   { id: 'set-fda', tab: 'general', title: '完全磁盘访问 (FDA)', keys: 'fda 磁盘 授权 权限 macos' },
-  { id: 'set-media-lyrics', tab: 'general', title: '允许联网获取同步歌词（lrclib.net）', keys: '歌词 lrclib 音乐 媒体 滚动歌词 同步歌词 lyrics media music' },
-  { id: 'set-chat-avatar', tab: 'session', title: '对话显示 · 显示对话头像', keys: '头像 avatar 对话显示 极简 显示对话头像' },
-  { id: 'set-genui', tab: 'session', title: '生成式界面（cgui-ui）', keys: 'genui cgui-ui dsh-ui 生成式 界面 组件 渲染 图表 表单 技能 skill' },
-  { id: 'set-restore-last', tab: 'session', title: '启动时恢复上次会话', keys: '启动 恢复 上次 会话 Home 首页 restore' },
-  { id: 'set-worktree-visibility', tab: 'session', title: '显示 worktree 工作区', keys: 'worktree 工作树 项目 列表 隐藏 显示 分支' },
-  { id: 'set-prompt-suggestions', tab: 'session', title: '输入预测', keys: '预测 建议 suggestion 输入 自动 第三方 费用' },
-  { id: 'set-image-inline', tab: 'session', title: '发送时直接带上图片', keys: '图片 附件 看不到图 没有图片 截图 上传 发送 256KB image attachment inline' },
-  { id: 'set-subagent-spawn-approval', tab: 'session', title: '派子代理前先询问我', keys: '子代理 审批 派出 确认 agent task subagent approval 模型 切换' },
-  { id: 'set-xsession', tab: 'session', title: '跨会话消息', keys: '跨会话 消息 转发 卡片 其它会话 sendmessage 原生 引导 xsession' },
-  { id: 'set-auto-compact', tab: 'session', title: '自动压缩窗口', keys: '压缩 compact token 上下文 窗口' },
-  { id: 'set-max-budget', tab: 'session', title: '对话花费上限', keys: '花费 预算 budget 成本 上限 美元' },
-  { id: 'set-small-fast-model', tab: 'session', title: '轻量快速模型', keys: '模型 标题 haiku 快速 small fast' },
-  { id: 'set-persistent-chat', tab: 'session', title: '会话常驻进程', keys: '常驻 复用 冷启动 进程 persistent 缓存 空闲 回收 idle keepalive' },
-  { id: 'set-stall-timeout', tab: 'session', title: '静默超时', keys: '静默 超时 看门狗 stall timeout watchdog 上游 无输出 卡住 子代理 结束 回合 提示' },
-  { id: 'set-prompt-snapshot', tab: 'session', title: '缓存优化', keys: '缓存 cache 前缀 动态 快照 snapshot 系统提示 carved slate toolsearch 工具搜索 mcp 阻塞 连接 nonblocking' },
-  { id: 'set-disable-response-compression', tab: 'session', title: '禁用模型响应压缩', keys: '压缩 compression gzip 代理 截断 中转 CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION' },
+  { id: 'set-appearance', tab: 'appearance', title: '外观、主题、字体、密度与纯聊天', keys: '外观 主题 配色 浅色 深色 跟随 字体 密度 紧凑 标准 疏朗 皮肤 纯聊天 简洁首页 头像 背景 重置列宽' },
+  { id: 'set-desktop-notify', tab: 'notifications', title: '桌面通知', keys: '通知 提醒 系统通知 notification 后台 等待' },
+  { id: 'set-screenshot-hotkey', tab: 'notifications', title: '全局截图热键', keys: '截图 热键 快捷键 screenshot hotkey 屏幕录制' },
+  { id: 'set-media-lyrics', tab: 'notifications', title: '同步歌词与媒体桥（lrclib.net）', keys: '歌词 lrclib 音乐 媒体 滚动歌词 同步歌词 lyrics media music' },
+  { id: 'set-shortcuts', tab: 'shortcuts', title: '键盘快捷键速查', keys: '快捷键 键盘 shortcut hotkey cmd ctrl esc 纯聊天 分屏' },
+  { id: 'set-provider', tab: 'provider', title: 'Provider、密钥池与代理超时', keys: 'provider 服务商 api key 密钥池 代理 8788 8789 超时 300s 切换 中转' },
+  { id: 'set-disable-response-compression', tab: 'provider', title: '禁用模型响应压缩', keys: '压缩 compression gzip 代理 截断 中转 CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION' },
+  { id: 'set-usage', tab: 'usage', title: '用量统计与 30 天热力图', keys: '用量 热力图 统计 账单 模型 分摊 token cost usage heatmap' },
+  { id: 'set-max-budget', tab: 'usage', title: '对话花费上限', keys: '花费 预算 budget 成本 上限 美元' },
+  { id: 'set-memory', tab: 'memory', title: 'CLAUDE.md 记忆与项目指令', keys: '记忆 memory claude.md 指令 规则 上下文' },
+  { id: 'set-genui', tab: 'memory', title: '生成式界面（cgui-ui）', keys: 'genui cgui-ui 生成式 界面 组件 渲染 图表 表单' },
+  { id: 'set-restore-last', tab: 'memory', title: '启动时恢复上次会话', keys: '启动 恢复 上次 会话 Home 首页 restore' },
+  { id: 'set-prompt-suggestions', tab: 'memory', title: '输入预测', keys: '预测 建议 suggestion 输入 自动 第三方 费用' },
+  { id: 'set-image-inline', tab: 'memory', title: '发送时直接带上图片', keys: '图片 附件 看不到图 截图 上传 发送 256KB image attachment inline' },
+  { id: 'set-subagent-spawn-approval', tab: 'memory', title: '派子代理前先询问我', keys: '子代理 审批 派出 确认 agent task subagent approval 模型 切换' },
+  { id: 'set-xsession', tab: 'memory', title: '跨会话消息', keys: '跨会话 消息 转发 卡片 其它会话 sendmessage 原生 引导 xsession' },
+  { id: 'set-auto-compact', tab: 'memory', title: '自动压缩窗口', keys: '压缩 compact token 上下文 窗口' },
+  { id: 'set-small-fast-model', tab: 'memory', title: '轻量快速模型', keys: '模型 标题 haiku 快速 small fast' },
+  { id: 'set-persistent-chat', tab: 'memory', title: '会话常驻进程', keys: '常驻 复用 冷启动 进程 persistent 缓存 空闲 回收 idle keepalive' },
+  { id: 'set-stall-timeout', tab: 'memory', title: '静默超时', keys: '静默 超时 看门狗 stall timeout watchdog 上游 无输出 卡住' },
+  { id: 'set-prompt-snapshot', tab: 'memory', title: '缓存优化', keys: '缓存 cache 前缀 动态 快照 snapshot 系统提示 toolsearch' },
+  { id: 'set-agents', tab: 'agents', title: '自定义 Agent（~/.claude/agents）', keys: 'agent 自定义 子代理 智能体 subagent' },
+  { id: 'set-mcp', tab: 'mcp', title: 'MCP 服务器配置与工具', keys: 'mcp 服务器 工具 stdio http sse 插件' },
+  { id: 'set-plugins', tab: 'plugins', title: '插件与技能、扩展市场与安全审计', keys: '插件 技能 skill market 扩展市场 git url 安装 审计' },
+  { id: 'set-computer', tab: 'computer', title: '电脑操控、浏览器沙盒与生图网关', keys: '电脑操控 computer use 授权 浏览器 沙盒 生图 image provider' },
+  { id: 'set-automations', tab: 'automations', title: '定时自动化与收件箱', keys: '自动化 定时 任务 cron automation 收件箱' },
+  { id: 'set-tunnel', tab: 'automations', title: '加密公网隧道（手机远程访问 / 二维码）', keys: '隧道 tunnel cloudflared 公网 手机 远程 二维码 qrcode 强口令' },
+  { id: 'set-remote-hosts', tab: 'automations', title: '远程主机 SSH 管理', keys: '远程主机 remote host ssh 私钥 终端 开发机' },
+  { id: 'set-network', tab: 'automations', title: '局域网访问与端口', keys: '网络 局域网 lan 密码 端口 手机 tailscale 远程' },
   { id: 'set-default-permission-mode', tab: 'permissions', title: '新建会话默认权限模式', keys: '默认权限 新建会话 权限模式 逐步确认 接受编辑 规划 自动 不打扰 放任 default acceptEdits plan auto dontAsk bypassPermissions' },
   { id: 'set-permissions', tab: 'permissions', title: '权限规则(允许 / 询问 / 拒绝)', keys: 'permissions allow ask deny 权限 规则 工具 mcp 参数' },
-  { id: 'set-third-party-auto', tab: 'permissions', title: '第三方 provider 的自动档', keys: 'auto 自动 审核 审核模型 第三方 provider 分类器 classifier sonnet 不可用' },
-  { id: 'set-hooks', tab: 'hooks', title: 'Hooks 钩子脚本', keys: 'hooks 钩子 脚本 事件' },
-  { id: 'set-env-check', tab: 'env', title: '环境检查(node / claude / python / git / uv)', keys: '环境 依赖 node python git uv 安装' },
-  { id: 'set-diagnostics', tab: 'env', title: '配置诊断与连通性（claude doctor / CLAUDE_CONFIG_DIR / 损坏配置）', keys: '诊断 doctor 连通性 connectivity CLAUDE_CONFIG_DIR 损坏 broken agent skill hook' },
-  { id: 'set-request-traces', tab: 'env', title: '模型 API 请求诊断追踪（本地代理 / TTFB / 脱敏导出）', keys: '请求追踪 诊断追踪 trace 代理 proxy ttfb 缓存 failover 导出 api' },
-  { id: 'set-env-editor', tab: 'advanced', title: '环境变量', keys: 'env 变量 environment anthropic provider' },
-  { id: 'set-processes', tab: 'advanced', title: '进程管理 / 停止', keys: '进程 process 停止 kill pid cpu 内存 命令行 后台 claude' },
-  { id: 'set-storage', tab: 'advanced', title: '会话记录备份清理', keys: '存储 备份 bak histbak 会话记录 清理 磁盘 空间' },
-  { id: 'set-checkpoints', tab: 'advanced', title: '回滚点占用', keys: '回滚点 检查点 checkpoints 快照 备份 清理 磁盘 空间' },
-  { id: 'set-json', tab: 'advanced', title: '原始配置 settings.json', keys: 'json 原始 配置 settings' },
-  { id: 'set-tunnel', tab: 'network', title: '加密公网隧道（手机远程访问 / 二维码）', keys: '隧道 tunnel cloudflared 公网 手机 远程 二维码 qrcode 强口令 紧急关停 会话 审计' },
-  { id: 'set-remote-hosts', tab: 'network', title: '远程主机 SSH 管理', keys: '远程主机 remote host ssh 私钥 终端 探测 known_hosts agent 开发机' },
-  { id: 'set-network', tab: 'network', title: '局域网访问与端口', keys: '网络 局域网 lan 密码 端口 手机 tailscale 远程' },
+  { id: 'set-third-party-auto', tab: 'permissions', title: '第三方 provider 的自动档', keys: 'auto 自动 审核 审核模型 第三方 provider 分类器' },
+  { id: 'set-hooks', tab: 'hooks_git', title: 'Hooks 钩子脚本', keys: 'hooks 钩子 脚本 事件' },
+  { id: 'set-worktree-visibility', tab: 'hooks_git', title: 'Git Worktree 策略与显示', keys: 'worktree git 工作树 分支 初始化 init' },
+  { id: 'set-env-check', tab: 'runtime', title: '环境检查(node / claude / python / git / uv)', keys: '环境 依赖 node python git uv 安装' },
+  { id: 'set-diagnostics', tab: 'runtime', title: '配置诊断与连通性（claude doctor / CLAUDE_CONFIG_DIR）', keys: '诊断 doctor 连通性 connectivity CLAUDE_CONFIG_DIR 损坏 broken' },
+  { id: 'set-request-traces', tab: 'runtime', title: '模型 API 请求诊断追踪', keys: '请求追踪 诊断追踪 trace 代理 proxy ttfb 缓存 failover 导出' },
+  { id: 'set-processes', tab: 'runtime', title: '进程管理 / 按 PID 单停', keys: '进程 process 停止 kill pid cpu 内存 后台 claude' },
+  { id: 'set-env-editor', tab: 'runtime', title: '环境变量', keys: 'env 变量 environment anthropic provider' },
+  { id: 'set-archived-sessions', tab: 'data', title: '已归档会话检索与恢复', keys: '归档 恢复 archived session 历史' },
+  { id: 'set-storage', tab: 'data', title: '会话记录备份清理', keys: '存储 备份 bak histbak 会话记录 清理 磁盘 空间' },
+  { id: 'set-checkpoints', tab: 'data', title: '回滚点占用', keys: '回滚点 检查点 checkpoints 快照 备份 清理 磁盘 空间' },
+  { id: 'set-json', tab: 'data', title: '原始配置 settings.json', keys: 'json 原始 配置 settings' },
+  { id: 'set-projects', tab: 'projects', title: '项目配置与工作区信任态', keys: '项目 工作区 路径 信任 trust git worktree projects' },
+  { id: 'set-about', tab: 'about', title: '关于、架构图、版本矩阵与脱敏诊断包导出', keys: '关于 about 架构 版本 sdk cli 通道 目录 诊断包 导出 bundle 指引 更新' },
 ];
-// r325b: 精确 7 选项卡重构（移除重复更新页，更新统一由左下角毛玻璃浮层承载）。
-const TAB_LABELS = {
-  general: '常规',
-  session: '会话',
-  permissions: '权限',
-  hooks: 'Hooks',
-  network: '远程',
-  env: '环境',
-  advanced: '高级',
-};
 const tabOf = (section) => normalizeSettingsTab(SETTINGS_INDEX.find((it) => it.id === section)?.tab);
+
+const SHORTCUT_GROUPS_DATA = [
+  ['全局与导航', [
+    ['Cmd/Ctrl + ,', '打开或关闭居中悬浮设置中心'],
+    ['Cmd/Ctrl + Shift + C', '一键切换纯聊天与完整研发模式（内置终端内自动放行）'],
+    ['Cmd/Ctrl + N', '回到新建对话首页'],
+    ['Cmd/Ctrl + J', '展开或收起右侧工作区画布'],
+    ['Cmd/Ctrl + \\', '切换分屏布局'],
+    ['Cmd/Ctrl + /', '打开设置中心「快捷键」页'],
+    ['Ctrl + Tab', '分屏时轮换聚焦窗格'],
+  ]],
+  ['画布与设置直达', [
+    ['Cmd/Ctrl + 1 … 3', '开关右侧「文件」「终端」「审查」画布'],
+    ['Cmd/Ctrl + 4', '开关当前焦点窗格向上「会话监控」抽屉'],
+    ['Cmd/Ctrl + 5 … 9', '直达设置：5 自定义 Agent · 6 用量 · 7 环境与进程 · 8 MCP · 9 插件与技能'],
+  ]],
+  ['对话与输入', [
+    ['Enter / Shift + Enter', '发送消息 / 换行（Cmd/Ctrl + Enter 也可发送）'],
+    ['Cmd/Ctrl + Z', '撤销输入'],
+    ['↑（输入框为空）', '召回最近发送或入队的消息'],
+    ['/ 或 @', '打开斜杠命令面板 / 引用文件与其他会话'],
+    ['Cmd/Ctrl + F', '会话内检索（当前窗格）'],
+    ['Cmd/Ctrl + ↑ / ↓', '切换上/下一个会话（当前窗格）'],
+    ['Esc', '严格单层退场（输入法组字态绝不误关浮层）；生成中单击停止'],
+  ]],
+];
+
+function ShortcutsTab() {
+  return (
+    <div id="set-shortcuts" className="space-y-4">
+      {SHORTCUT_GROUPS_DATA.map(([group, items]) => (
+        <div key={group} className="settings-group-card space-y-2.5">
+          <div className="text-[0.75rem] font-medium text-ink-muted font-body uppercase tracking-wider">{group}</div>
+          <div className="divide-y divide-canvas-deep/50">
+            {items.map(([keys, desc]) => (
+              <div key={keys} className="flex items-center justify-between gap-3 py-2">
+                <span className="text-[0.8125rem] text-ink-soft font-body">{desc}</span>
+                <kbd className="shrink-0 px-2 py-0.5 rounded-md border border-canvas-deep bg-canvas-warm text-[0.75rem] font-mono text-ink whitespace-nowrap">
+                  {keys}
+                </kbd>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ComputerControlTab({ isLocal, isRestricted }) {
+  const [sub, setSub] = useState('cu'); // cu | image | browser
+  if (!isLocal || isRestricted) {
+    return (
+      <div id="set-computer" className="settings-group-card flex items-start gap-2.5 cg-tone-warn border text-[0.8125rem] font-body">
+        <Shield size={16} className="shrink-0 mt-0.5" />
+        <div className="space-y-1">
+          <div className="font-medium text-ink">电脑操控、内嵌浏览器与生图网关仅限电脑本机操作</div>
+          <div className="text-[0.75rem] text-ink-muted leading-relaxed">
+            当前为远程或公网受限访问模式，系统已锁定桌面操控授权、内嵌浏览器沙盒与生图网关配置读取（后端返回 403 LOCAL_ONLY）。
+          </div>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div id="set-computer" className="space-y-3">
+      <div className="flex items-center gap-1 p-1 rounded-lg bg-canvas-warm border border-canvas-deep w-fit">
+        {[
+          ['cu', '桌面操控授权', Monitor],
+          ['image', '生图网关', ImageIcon],
+          ['browser', '内置浏览器沙盒', Globe],
+        ].map(([id, label, TabIcon]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setSub(id)}
+            className={`px-2.5 py-1 rounded-md text-[0.75rem] font-body inline-flex items-center gap-1.5 transition-colors ${
+              sub === id ? 'bg-canvas text-ink font-medium shadow-xs' : 'text-ink-muted hover:text-ink'
+            }`}
+          >
+            <TabIcon size={12} /> {label}
+          </button>
+        ))}
+      </div>
+      {sub === 'cu' && (
+        <div className="settings-group-card">
+          <CuGrants appIdKind={isMacPlatform() ? 'bundleId' : 'exePath'} />
+        </div>
+      )}
+      {sub === 'image' && (
+        <div className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[420px]">
+          <ImagePanel />
+        </div>
+      )}
+      {sub === 'browser' && (
+        <div className="settings-group-card space-y-2 text-[0.8125rem] font-body text-ink-soft">
+          <div className="font-medium text-ink">专属隔离工作浏览器</div>
+          <p className="text-[0.75rem] text-ink-muted leading-relaxed">
+            内置浏览器仅在电脑本机回环访问下可用，默认运行于独立隔离用户目录，通过左侧「浏览器」画布随时展开预览网页、拾取 DOM 元素并添加可视化批注。
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PluginsAndSkillsTab({ initialSub = 'skills' }) {
+  const [sub, setSub] = useState(initialSub === 'market' ? 'market' : 'skills');
+  useEffect(() => {
+    if (initialSub === 'market' || initialSub === 'skills') setSub(initialSub);
+  }, [initialSub]);
+  return (
+    <div id="set-plugins" className="space-y-3 h-full flex flex-col min-h-0">
+      <div className="shrink-0 flex items-center gap-1 p-1 rounded-lg bg-canvas-warm border border-canvas-deep w-fit">
+        {[
+          ['skills', '本地技能与安全审计'],
+          ['market', '扩展市场（Skill · 插件 · MCP）'],
+        ].map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setSub(id)}
+            className={`px-2.5 py-1 rounded-md text-[0.75rem] font-body transition-colors ${
+              sub === id ? 'bg-canvas text-ink font-medium shadow-xs' : 'text-ink-muted hover:text-ink'
+            }`}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="flex-1 min-h-0 overflow-y-auto border border-canvas-deep rounded-xl bg-canvas">
+        {sub === 'skills' ? <SkillsPanel /> : <MarketPanel />}
+      </div>
+    </div>
+  );
+}
 
 function openUnifiedUpdatePopover(section) {
   const focus = section === 'cc-update' ? 'cc-update' : 'gui-update';
@@ -123,16 +356,29 @@ function SettingsGroupHeading({ children }) {
   );
 }
 
-// 修正批#7:providerSlot 已删——ProviderManager 不再进设置(独立弹窗/手机全屏页承载)。
-export function SettingsPanel({ initialTab } = {}) {
+// r349 M2: 居中悬浮 6 组 18 项设置中心主体（支持桌面左栏可拖边导航 + 移动端紧凑顶条 + 跨组实时搜索 + 公网防回写锁）
+export function SettingsPanel({
+  initialTab,
+  initialSubTab = null,
+  providerEditId = null,
+  renderAppearance = null,
+  renderProvider = null,
+  onOpenGuide = null,
+  onOpenAutomationSession = null,
+  isMobile = false,
+} = {}) {
+  const rootRef = useRef(null);
+  const [navW, setNavW] = useState(() => getLayoutDim('setNavW', 224));
   const [settings, setSettings] = useState(null);
   const [rawJson, setRawJson] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState(null);
+  const [authInfo, setAuthInfo] = useState(() => window.__cguiRemoteAuth || { isLocal: true, viaTunnel: false, accessProfile: null });
+  const [pluginsSubTab, setPluginsSubTab] = useState(initialSubTab === 'market' ? 'market' : 'skills');
   const [tab, setTabState] = useState(() => {
-    if (initialTab !== undefined) return normalizeSettingsTab(initialTab);
+    if (initialTab !== undefined && initialTab !== null) return normalizeSettingsTab(initialTab);
     try {
       const savedTab = typeof localStorage !== 'undefined' ? localStorage.getItem('cgui-settings-tab') : null;
       const safe = normalizeSettingsTab(savedTab);
@@ -151,51 +397,113 @@ export function SettingsPanel({ initialTab } = {}) {
       if (typeof localStorage !== 'undefined') localStorage.setItem('cgui-settings-tab', safe);
     } catch {}
   };
-  // 「已保存」提示与滚动高亮环的短定时器统一登记,卸载 cleanup 全清——面板在倒计时
-  // 期间被关闭时,不再对已卸载组件 setState(React 警告 + 高亮环残留)。
+
+  useEffect(() => {
+    if (initialTab !== undefined && initialTab !== null) {
+      setTab(initialTab);
+    }
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (initialSubTab === 'market' || initialSubTab === 'skills') {
+      setPluginsSubTab(initialSubTab);
+    }
+  }, [initialSubTab]);
+
+  useEffect(() => {
+    const onResetDims = () => {
+      setNavW(224);
+      rootRef.current?.style?.setProperty('--cgui-dim-set-nav-w', '224px');
+    };
+    window.addEventListener('cgui:layout-dims-reset', onResetDims);
+    return () => window.removeEventListener('cgui:layout-dims-reset', onResetDims);
+  }, []);
+
+  const { handleProps: navResizerProps } = useBoundaryDrag({
+    axis: 'x',
+    dimKey: 'setNavW',
+    cssVar: '--cgui-dim-set-nav-w',
+    targetRef: rootRef,
+    min: 172,
+    max: 320,
+    defaultValue: 224,
+    getStartValue: () => navW,
+    onCommit: (nextW) => setNavW(nextW),
+    onReset: (defW) => setNavW(defW),
+  });
+
+  // 拉取远端/公网访问态，驱动全量 18 项受限只读防泄密提示与禁写守卫
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/auth-status', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!alive || !d) return;
+        const info = {
+          isLocal: d.isLocal !== false,
+          viaTunnel: d.viaTunnel === true,
+          accessProfile: d.accessProfile || null,
+        };
+        window.__cguiRemoteAuth = info;
+        setAuthInfo(info);
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  const isLocal = authInfo?.isLocal !== false;
+  const isRestrictedTunnel = Boolean(
+    !isLocal
+    && (authInfo?.viaTunnel === true || (authInfo?.accessProfile && authInfo.accessProfile !== 'lan-parity')),
+  );
+  const redactedForTunnel = Boolean(settings?.redactedForTunnel === true);
+
+  // 「已保存」提示与滚动高亮环的短定时器统一登记,卸载 cleanup 全清
   const timersRef = useRef(new Set());
   useEffect(() => () => { for (const t of timersRef.current) clearTimeout(t); timersRef.current.clear(); }, []);
   const later = (fn, ms) => {
     const t = setTimeout(() => { timersRef.current.delete(t); fn(); }, ms);
     timersRef.current.add(t);
   };
-  // 「已保存」提示独立 ref:连续两次保存要重置倒计时(清旧再设),later() 进 Set 做不到
-  // 定点清除——旧 timer 会按原时刻提前灭掉第二次的提示。
   const savedTimerRef = useRef(null);
   useEffect(() => () => clearTimeout(savedTimerRef.current), []);
 
   const fetchSettings = async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/settings');
+      const res = await fetch('/api/settings', { cache: 'no-store' });
+      if (res.status === 403) {
+        // readonly-approve 公网受限档允许继续浏览只读页面（如外观/快捷键/用量/关于），不阻断整页渲染
+        setSettings({ redactedForTunnel: true });
+        setRawJson('');
+        setLoading(false);
+        return;
+      }
       if (!res.ok) throw new Error(`加载设置失败 (HTTP ${res.status})`);
       const data = await res.json();
       setSettings(data);
-      setRawJson(JSON.stringify(data, null, 2));
+      setRawJson(data?.redactedForTunnel ? '' : JSON.stringify(data, null, 2));
     } catch (err) { setError(err.message); }
     setLoading(false);
   };
 
-  useEffect(() => { fetchSettings(); }, []);
+  useEffect(() => { void fetchSettings(); }, []);
 
-  // 外部改 settings.json(cc switch / 手改)→ 后端 file-watcher 广播 provider-change →
-  // useWebSocket 转成 window 'cgui:provider-change' 事件 → 这里自动重拉显示,无需手点重载。
-  // 硬边界:用户正在 JSON tab 编辑草稿(dirty)时不重拉,否则吞掉未保存编辑。
-  // dirty 判据 = rawJson 与已加载 settings 的序列化不一致(JSON tab 直接改 rawJson)。
   const dirtyRef = useRef(false);
-  dirtyRef.current = settings != null && rawJson !== JSON.stringify(settings, null, 2);
+  dirtyRef.current = settings != null && !settings.redactedForTunnel && rawJson !== JSON.stringify(settings, null, 2);
   useEffect(() => {
-    const onExternalChange = () => { if (!dirtyRef.current) fetchSettings(); };
+    const onExternalChange = () => { if (!dirtyRef.current) void fetchSettings(); };
     window.addEventListener('cgui:provider-change', onExternalChange);
     return () => window.removeEventListener('cgui:provider-change', onExternalChange);
   }, []);
 
-  // 切 tab + 滚动高亮指定设置组(id + ring,80ms 等目标 tab 挂载)；
-  // r325b: 命中 gui-update / cc-update 时统一转发至左下角「软件更新」毛玻璃浮层；未知/废弃 tab 回退 'general'。
-  const jumpToSection = (section, tabId) => {
+  const jumpToSection = (section, tabId, subTab = null) => {
     if (section === 'gui-update' || section === 'cc-update') {
       openUnifiedUpdatePopover(section);
       return;
+    }
+    if (subTab === 'market' || subTab === 'skills') {
+      setPluginsSubTab(subTab);
     }
     if (!section) {
       if (tabId !== undefined) setTab(normalizeSettingsTab(tabId));
@@ -213,37 +521,48 @@ export function SettingsPanel({ initialTab } = {}) {
   const jumpRef = useRef(jumpToSection);
   jumpRef.current = jumpToSection;
 
-  // 接收外部设置定位事件（兼容 section 与 tab；gui-update / cc-update 统一转至软件更新浮层）。
   useEffect(() => {
     if (window.__cguiSettingsJump) {
       const payload = window.__cguiSettingsJump;
       window.__cguiSettingsJump = null;
       if (typeof payload === 'string') jumpRef.current(payload);
-      else if (payload && typeof payload === 'object') jumpRef.current(payload.section, payload.tab);
+      else if (payload && typeof payload === 'object') jumpRef.current(payload.section, payload.tab, payload.subTab);
     }
     const onJump = (e) => {
       window.__cguiSettingsJump = null;
-      jumpRef.current(e?.detail?.section, e?.detail?.tab);
+      jumpRef.current(e?.detail?.section, e?.detail?.tab, e?.detail?.subTab);
     };
     window.addEventListener('cgui:settings-jump', onJump);
     return () => window.removeEventListener('cgui:settings-jump', onJump);
   }, []);
 
-  // 设置搜索:按标题/关键词匹配 SETTINGS_INDEX,点结果跳转并高亮。纯前端锚点,不做全文索引。
+  // 跨 6 组 18 项实时全局搜索
   const [searchQ, setSearchQ] = useState('');
   const q = searchQ.trim().toLowerCase();
   const searchHits = q ? SETTINGS_INDEX.filter((it) => (it.title + ' ' + it.keys).toLowerCase().includes(q)) : [];
+  const jumpFirstSearchHit = () => {
+    const first = searchHits[0];
+    if (!first) return;
+    setSearchQ('');
+    if (first.action === 'update-popover') {
+      openUnifiedUpdatePopover(first.id);
+      return;
+    }
+    jumpToSection(first.id, first.tab);
+  };
 
-  // Persist either an arbitrary object (Hooks tab) or the raw JSON (JSON tab).
+  // 前端防回写锁：收到 redactedForTunnel: true 的受限快照后严禁作为任何 PUT /api/settings 写盘基线
   const save = async (next) => {
+    if (redactedForTunnel || isRestrictedTunnel) {
+      setError('当前公网受限模式仅允许只读查看，已禁止回写本机 settings.json');
+      return;
+    }
     setSaving(true); setError(null);
     try {
       let body;
       if (next !== undefined) {
         body = next;
       } else {
-        // JSON tab:发的是整份全文,带 _replace 标记让服务端整份替换写入——否则服务端按
-        // 补丁浅合并,用户删掉的顶层键(hooks 等)会被磁盘旧值合并复活,表现为保存后还原。
         let parsed;
         try { parsed = JSON.parse(rawJson); }
         catch { throw new Error('JSON 格式错误，请检查后再保存'); }
@@ -257,11 +576,8 @@ export function SettingsPanel({ initialTab } = {}) {
         body: JSON.stringify(body),
       });
       const data = await res.json();
-      // 失败响应体是 {error} 不是 settings——不检查就 setSettings 会把它当快照:权限/概览
-      // 全空、"settings 未加载拒写"守卫被 truthy 的 {error} 绕过,后续保存=真丢数据(审计#4)。
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       setSettings(data); setRawJson(JSON.stringify(data, null, 2));
-      // r290: 打包应用可能关闭 file-watcher，修改自动压缩窗口/环境变量/整份配置后主动通知刷新窗口分母缓存。
       if (body && (Object.prototype.hasOwnProperty.call(body, 'autoCompactWindow')
         || Object.prototype.hasOwnProperty.call(body, 'env')
         || body._replace === true)) {
@@ -272,9 +588,11 @@ export function SettingsPanel({ initialTab } = {}) {
     setSaving(false);
   };
 
-  // env 单键补丁(改/增/删一个环境变量):走 /api/settings-env 现读-逐键改,不整包发快照
-  // env(否则面板开着期间 provider 切换写的 env 被旧快照顶掉)。响应=整份最新 settings。
   const envPatch = async (patch) => {
+    if (redactedForTunnel || isRestrictedTunnel) {
+      setError('当前公网受限模式仅允许只读查看，已禁止修改环境变量');
+      return;
+    }
     setSaving(true); setError(null);
     try {
       const res = await fetch('/api/settings-env', {
@@ -305,7 +623,7 @@ export function SettingsPanel({ initialTab } = {}) {
       } else {
         delete base.permissions;
       }
-      setRawJson(JSON.stringify(base, null, 2));
+      if (!base.redactedForTunnel) setRawJson(JSON.stringify(base, null, 2));
       return base;
     });
     setSaved(true);
@@ -313,124 +631,326 @@ export function SettingsPanel({ initialTab } = {}) {
     savedTimerRef.current = setTimeout(() => setSaved(false), 1800);
   };
 
-  if (loading) {
-    return <div className="flex items-center justify-center py-12"><RefreshCw size={16} className="text-ink-faint animate-spin" /></div>;
-  }
+  const activeTitle = TAB_LABELS[tab] || '常规';
+
+  const renderBody = () => {
+    if (loading) {
+      return <div className="flex items-center justify-center py-16"><RefreshCw size={16} className="text-ink-faint animate-spin" /></div>;
+    }
+    switch (tab) {
+      case 'general':
+        return <GeneralTab settings={settings} />;
+      case 'appearance':
+        return (
+          <div id="set-appearance" className="max-w-[680px] space-y-3">
+            {renderAppearance ? renderAppearance({ inModal: true, isLocal, isRestricted: isRestrictedTunnel }) : null}
+          </div>
+        );
+      case 'notifications':
+        return (
+          <div className="space-y-3 max-w-[760px]">
+            <div id="set-desktop-notify"><DesktopNotifyToggle /></div>
+            <div id="set-screenshot-hotkey"><ScreenshotHotkeyPicker /></div>
+            <div id="set-media-lyrics"><MediaLyricsSection /></div>
+          </div>
+        );
+      case 'shortcuts':
+        return <div className="max-w-[780px]"><ShortcutsTab /></div>;
+      case 'provider':
+        return (
+          <div id="set-provider" className="space-y-4 max-w-[880px]">
+            {isRestrictedTunnel && (
+              <div className="rounded-lg border cg-tone-warn px-3 py-2 text-[0.75rem] font-body flex items-center gap-2">
+                <Shield size={13} className="shrink-0" />
+                <span>公网受限模式下仅展示脱敏 Provider 摘要（零明文密钥），增删改与切换已禁用。</span>
+              </div>
+            )}
+            <div className="border border-canvas-deep rounded-xl bg-canvas p-3">
+              {renderProvider ? renderProvider({ initialEditId: providerEditId }) : null}
+            </div>
+            <div id="set-disable-response-compression"><DisableResponseCompressionToggle /></div>
+            <div className="settings-group-card text-[0.75rem] text-ink-muted font-body flex items-center justify-between gap-2">
+              <span>本地双路兼容代理（OpenAI :8788 / Anthropic :8789）上游响应头超时</span>
+              <span className="font-mono text-ink shrink-0">300s 默认（CGUI_UPSTREAM_HEADERS_TIMEOUT_MS）</span>
+            </div>
+          </div>
+        );
+      case 'usage':
+        return (
+          <div id="set-usage" className="space-y-4">
+            <div className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas">
+              <UsagePanel />
+            </div>
+            <div id="set-max-budget" className="max-w-[680px]"><MaxBudgetInput /></div>
+          </div>
+        );
+      case 'memory':
+        return (
+          <div className="space-y-4 max-w-[880px]">
+            <SessionTab settings={settings} onSave={save} onEnvPatch={envPatch} saving={saving} />
+            <div id="set-memory" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[340px]">
+              <MemoryPanel />
+            </div>
+          </div>
+        );
+      case 'agents':
+        return (
+          <div id="set-agents" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[420px]">
+            <AgentsPanel />
+          </div>
+        );
+      case 'mcp':
+        return (
+          <div id="set-mcp" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[420px]">
+            <MCPPanel />
+          </div>
+        );
+      case 'plugins':
+        return <PluginsAndSkillsTab initialSub={pluginsSubTab} />;
+      case 'computer':
+        return <ComputerControlTab isLocal={isLocal} isRestricted={isRestrictedTunnel} />;
+      case 'automations':
+        return (
+          <div className="space-y-4">
+            <div id="set-automations" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[300px]">
+              <AutomationsPanel onOpenSession={onOpenAutomationSession} />
+            </div>
+            <NetworkSettingsContainer />
+          </div>
+        );
+      case 'permissions':
+        return (
+          <div className="space-y-4 max-w-[820px]">
+            <div id="set-permissions"><PermissionsTab settings={settings} onPermissionsUpdated={handlePermissionsUpdated} saving={saving} saved={saved} /></div>
+            <div id="set-third-party-auto"><ThirdPartyAutoSection /></div>
+          </div>
+        );
+      case 'hooks_git':
+        return (
+          <div className="space-y-4 max-w-[820px]">
+            <div id="set-hooks"><HooksTab settings={settings} onSave={save} saving={saving} saved={saved} /></div>
+            <div id="set-worktree-visibility"><WorktreeVisibilityToggle /></div>
+          </div>
+        );
+      case 'runtime':
+        return (
+          <div className="space-y-4 max-w-[860px]">
+            <div id="set-env-check"><EnvCheckPanel asModal={false} /></div>
+            <div id="set-diagnostics" className="settings-group-card">
+              <DiagnosticsSection />
+            </div>
+            <div id="set-request-traces" className="settings-group-card">
+              {(!isLocal || isRestrictedTunnel) ? (
+                <div className="flex items-center gap-2 text-[0.75rem] cg-tone-warn border rounded-lg px-3 py-2 font-body">
+                  <Shield size={13} className="shrink-0" />
+                  <span>请求追踪日志仅限电脑本机查看（公网受限模式后端返回 403 LOCAL_ONLY）。</span>
+                </div>
+              ) : (
+                <RequestTraceSection />
+              )}
+            </div>
+            <div id="set-processes" className="settings-group-card">
+              <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">进程管理 / 按记录 PID 单停</div>
+              <ProcessPanel embedded />
+            </div>
+            <EnvVarsSection
+              settings={settings}
+              onEnvPatch={envPatch}
+              saving={saving}
+              redactedOnly={redactedForTunnel || isRestrictedTunnel}
+            />
+          </div>
+        );
+      case 'data':
+        return (
+          <div className="max-w-[860px]">
+            <SettingsArchivedDataTab
+              isRestricted={isRestrictedTunnel}
+              redactedForTunnel={redactedForTunnel}
+              storageSlot={<StorageTab />}
+              checkpointsSlot={<CheckpointsTab />}
+              jsonSlot={(
+                <JsonTab
+                  rawJson={rawJson}
+                  setRawJson={setRawJson}
+                  onSave={() => save()}
+                  onReset={() => { setRawJson(JSON.stringify(settings, null, 2)); setError(null); }}
+                  saving={saving}
+                  saved={saved}
+                />
+              )}
+            />
+          </div>
+        );
+      case 'projects':
+        return (
+          <div className="h-full min-h-[440px]">
+            <SettingsProjectsTab
+              isLocal={isLocal}
+              isRestricted={isRestrictedTunnel}
+              onJumpTab={(nextTab) => setTab(nextTab)}
+            />
+          </div>
+        );
+      case 'about':
+        return (
+          <div className="max-w-[820px]">
+            <SettingsAboutTab
+              isLocal={isLocal}
+              isRestricted={isRestrictedTunnel}
+              onOpenGuide={onOpenGuide}
+            />
+          </div>
+        );
+      default:
+        return <GeneralTab settings={settings} />;
+    }
+  };
 
   return (
-    <div className="px-4 py-4 space-y-4 overflow-y-auto h-full">
-      <div className="flex items-center gap-1 flex-wrap border-b border-canvas-deep -mx-4 px-4 pb-2" role="tablist" aria-label="设置分组">
-        {Object.entries(TAB_LABELS).map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            role="tab"
-            aria-selected={tab === id}
-            data-testid={`settings-tab-${id}`}
-            onClick={() => setTab(normalizeSettingsTab(id))}
-            className={`text-[0.75rem] px-2.5 py-1 rounded font-body transition-colors ${tab === id ? 'bg-accent/15 text-accent' : 'text-ink-muted hover:text-ink'}`}
-          >
-            {label}
-          </button>
-        ))}
-        <button type="button" onClick={fetchSettings} className="ml-auto p-1 text-ink-faint hover:text-ink" title="重新加载">
-          <RefreshCw size={12} />
-        </button>
-      </div>
-
-      {/* 设置搜索:输入关键词 → 列出匹配的设置组,点击切 tab 并滚动高亮；更新类项直接唤起软件更新浮层 */}
-      <div>
-        {/* icon+input 单独包一层 relative:否则 relative 同时含下方结果列表时,图标 top-1/2 会落到整块中心(输入框下方) */}
-        <div className="relative">
-          <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint pointer-events-none" />
-          <input
-            data-testid="settings-search"
-            value={searchQ}
-            onChange={(e) => setSearchQ(e.target.value)}
-            placeholder="搜索设置(如:压缩 / 密码 / 更新)…"
-            className="w-full bg-canvas-warm border border-canvas-deep rounded-lg pl-8 pr-3 py-1.5 text-[0.8125rem] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent/40"
-          />
+    <div
+      ref={rootRef}
+      style={{ '--cgui-dim-set-nav-w': `${navW}px` }}
+      className={`flex ${isMobile ? 'flex-col' : 'flex-row'} flex-1 min-h-0 min-w-0 overflow-hidden bg-canvas`}
+    >
+      {/* 左侧 6 组 18 项导航栏（桌面可拖边；移动端自动切横向可滚条） */}
+      <aside
+        style={isMobile ? undefined : { width: 'var(--cgui-dim-set-nav-w, 224px)' }}
+        className={`shrink-0 flex flex-col min-h-0 bg-[var(--cgui-rail-bg)] ${
+          isMobile ? 'border-b border-canvas-deep px-3 pt-2.5 pb-2 space-y-2' : 'border-r border-canvas-deep'
+        }`}
+      >
+        <div className={isMobile ? 'pr-8' : 'p-3 pb-2 shrink-0'}>
+          <div className="relative">
+            <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint pointer-events-none" />
+            <input
+              data-testid="settings-search"
+              value={searchQ}
+              onChange={(e) => setSearchQ(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  if (isImeReactKeydown(e)) return;
+                  e.preventDefault();
+                  jumpFirstSearchHit();
+                }
+              }}
+              placeholder="搜索 18 项设置…"
+              className="w-full bg-canvas border border-canvas-deep rounded-lg pl-8 pr-3 py-1.5 text-[0.75rem] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent/40"
+            />
+          </div>
+          {q && (
+            <div className="mt-1.5 border border-canvas-deep rounded-lg overflow-hidden divide-y divide-canvas-deep/60 bg-canvas max-h-56 overflow-y-auto shadow-popover">
+              {searchHits.length === 0 && (
+                <div className="px-3 py-2 text-[0.75rem] text-ink-faint font-body">没有匹配的设置项</div>
+              )}
+              {searchHits.map((it) => (
+                <button
+                  key={it.id}
+                  type="button"
+                  onClick={() => {
+                    setSearchQ('');
+                    if (it.action === 'update-popover') {
+                      openUnifiedUpdatePopover(it.id);
+                      return;
+                    }
+                    jumpToSection(it.id, it.tab);
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left hover:bg-canvas-warm transition-colors"
+                >
+                  <span className="flex-1 text-[0.75rem] text-ink font-body truncate">{it.title}</span>
+                  <span className="shrink-0 text-[0.6875rem] text-ink-faint font-body">
+                    {it.action === 'update-popover' ? '更新' : (TAB_LABELS[it.tab] || it.tab)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
-        {q && (
-          <div className="mt-1.5 border border-canvas-deep rounded-lg overflow-hidden divide-y divide-canvas-deep/60">
-            {searchHits.length === 0 && (
-              <div className="px-3 py-2 text-[0.75rem] text-ink-faint font-body">没有匹配的设置项</div>
+
+        <nav
+          role="tablist"
+          aria-label="设置分组"
+          aria-orientation={isMobile ? 'horizontal' : 'vertical'}
+          className={isMobile
+            ? 'flex items-center gap-1 overflow-x-auto pb-0.5'
+            : 'flex-1 min-h-0 overflow-y-auto px-2.5 pb-3 space-y-2.5'}
+        >
+          {SETTINGS_GROUPS.map((group) => (
+            <div key={group.id} className={isMobile ? 'flex items-center gap-1 shrink-0' : 'space-y-0.5'}>
+              {!isMobile && (
+                <div className="px-2.5 pt-1.5 pb-0.5 text-[11px] font-semibold text-ink-faint tracking-wide font-body">
+                  {group.label}
+                </div>
+              )}
+              {group.items.map((item) => {
+                const NavIcon = item.icon;
+                const active = tab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    data-active={active ? 'true' : undefined}
+                    data-testid={`settings-tab-${item.id}`}
+                    onClick={() => setTab(item.id)}
+                    className={`${isMobile ? 'px-2.5 py-1 whitespace-nowrap shrink-0' : 'w-full min-h-[32px] px-2.5 py-1.5'} rounded-lg flex items-center gap-2 text-[0.8125rem] font-body text-left cgui-cds-soft cgui-cds-soft-accent ${
+                      active ? 'text-ink' : 'text-ink-muted'
+                    }`}
+                  >
+                    <NavIcon size={14} className="shrink-0 opacity-85" />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+        </nav>
+      </aside>
+
+      {!isMobile && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          data-testid="settings-nav-resizer"
+          title="拖动调整设置导航栏宽度（双击复位）"
+          className="cgui-sub-resizer-v"
+          {...navResizerProps}
+        />
+      )}
+
+      {/* 右侧内容工作区 */}
+      <section className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-canvas">
+        <header className="shrink-0 h-11 px-5 pr-12 border-b border-canvas-deep flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 min-w-0">
+            <h2 className="text-[0.9375rem] font-semibold text-ink font-body truncate">{activeTitle}</h2>
+            {isRestrictedTunnel && (
+              <span className="shrink-0 text-[0.6875rem] px-1.5 py-0.5 rounded border cg-tone-warn font-body">
+                公网受限只读
+              </span>
             )}
-            {searchHits.map((it) => (
-              <button
-                key={it.id}
-                type="button"
-                onClick={() => {
-                  setSearchQ('');
-                  if (it.action === 'update-popover') {
-                    openUnifiedUpdatePopover(it.id);
-                    return;
-                  }
-                  jumpToSection(it.id, it.tab);
-                }}
-                className="w-full flex items-center gap-2 px-3 py-2 text-left hover:bg-canvas-warm transition-colors"
-              >
-                <span className="flex-1 text-[0.8125rem] text-ink font-body">{it.title}</span>
-                <span className="shrink-0 text-[0.75rem] text-ink-faint font-body">
-                  {it.action === 'update-popover' ? '软件更新' : (TAB_LABELS[it.tab] || it.tab)}
-                </span>
-              </button>
-            ))}
           </div>
-        )}
-      </div>
+          <button
+            type="button"
+            onClick={() => { void fetchSettings(); }}
+            className="p-1.5 rounded-control text-ink-faint hover:text-ink cg-hover transition-colors"
+            title="重新加载配置"
+          >
+            <RefreshCw size={13} />
+          </button>
+        </header>
 
-      {error && (
-        <div className="flex items-center gap-2 text-xs text-error bg-error-subtle rounded-lg p-2.5">
-          <AlertCircle size={13} /><span className="font-body">{error}</span>
+        <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
+          {error && (
+            <div className="flex items-center gap-2 text-xs text-error bg-error-subtle rounded-lg p-2.5 max-w-[820px]">
+              <AlertCircle size={13} className="shrink-0" />
+              <span className="font-body flex-1">{error}</span>
+              <button type="button" onClick={() => setError(null)} className="text-error/75 hover:text-error"><X size={12} /></button>
+            </div>
+          )}
+          {renderBody()}
         </div>
-      )}
-
-      {tab === 'general' && <GeneralTab settings={settings} />}
-      {tab === 'session' && <SessionTab settings={settings} onSave={save} onEnvPatch={envPatch} saving={saving} />}
-      {tab === 'permissions' && (
-        <>
-          <div id="set-permissions"><PermissionsTab settings={settings} onPermissionsUpdated={handlePermissionsUpdated} saving={saving} saved={saved} /></div>
-          <div id="set-third-party-auto" className="mt-4"><ThirdPartyAutoSection /></div>
-        </>
-      )}
-      {tab === 'hooks' && (
-        <div id="set-hooks"><HooksTab settings={settings} onSave={save} saving={saving} saved={saved} /></div>
-      )}
-      {tab === 'network' && <NetworkSettingsContainer />}
-      {tab === 'env' && (
-        <div className="space-y-3">
-          <div id="set-env-check"><EnvCheckPanel asModal={false} /></div>
-          <div id="set-diagnostics" className="settings-group-card">
-            <DiagnosticsSection />
-          </div>
-        </div>
-      )}
-      {tab === 'advanced' && (
-        <div className="space-y-3">
-          <div>
-            <EnvVarsSection settings={settings} onEnvPatch={envPatch} saving={saving} />
-          </div>
-          <div id="set-processes" className="settings-group-card">
-            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">进程管理 / 停止</div>
-            <ProcessPanel embedded />
-          </div>
-          <div id="set-storage" className="settings-group-card">
-            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">存储清理</div>
-            <StorageTab />
-          </div>
-          <div id="set-checkpoints" className="settings-group-card">
-            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">回滚点占用</div>
-            <CheckpointsTab />
-          </div>
-          <div id="set-json" className="settings-group-card">
-            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">原始配置 settings.json</div>
-            <JsonTab rawJson={rawJson} setRawJson={setRawJson} onSave={() => save()}
-              onReset={() => { setRawJson(JSON.stringify(settings, null, 2)); setError(null); }}
-              saving={saving} saved={saved} />
-          </div>
-        </div>
-      )}
+      </section>
     </div>
   );
 }
@@ -1203,7 +1723,7 @@ function CloseBehaviorPicker() {
     setQuitBusy(true);
     setError('');
     const confirmed = await confirmDialog(
-      '确定要完全退出 CC-GUI 吗？\n退出会结束后台服务及其全部子进程。',
+      '确定要完全退出桌面客户端吗？\n退出会结束后台服务及其全部子进程。',
       {
         danger: true,
         confirmText: '完全退出',
@@ -1407,7 +1927,10 @@ function ScreenshotHotkeyPicker() {
         </button>
         {recording ? (
           <>
-            <span className="px-2.5 py-1 text-[0.75rem] rounded-md font-mono border border-accent bg-accent/10 text-ink min-w-[120px] text-center">
+            <span
+              data-cgui-recording-hotkey="1"
+              className="px-2.5 py-1 text-[0.75rem] rounded-md font-mono border border-accent bg-accent/10 text-ink min-w-[120px] text-center"
+            >
               {captured ? toDisplay(captured) : '按下组合键…'}
             </span>
             <button
@@ -1458,7 +1981,7 @@ function ScreenshotHotkeyPicker() {
           <div className="text-[0.75rem] text-ink-faint font-body mt-1.5 leading-snug">
             按下热键触发截图（macOS 框选区域或点击窗口，Windows 抓取主屏），截图自动加入当前会话输入框，完成后 GUI 回到前台。
             触发时不会抢占前台，避免盖住要截的目标窗口。修改后立即生效，无需重启。修改快捷键需按含 Cmd/Ctrl/Alt/Shift 的组合键，Esc 取消录制。
-            macOS 首次截图需在 系统设置 → 隐私与安全性 → 屏幕录制 勾选 cc-gui。
+            macOS 首次截图需在 系统设置 → 隐私与安全性 → 屏幕录制 勾选当前桌面应用。
           </div>
         </>
       )}
@@ -1509,7 +2032,7 @@ function FullDiskAccessCard() {
         <div className="border-t border-canvas-deep/35 px-3 py-2.5 space-y-2 bg-[var(--cg-warn-bg)]">
           <ol className="list-decimal list-inside space-y-0.5 text-[0.75rem] text-ink-muted font-body">
             <li>点下方按钮打开 系统设置 → 完全磁盘访问</li>
-            <li>点 <span className="px-1 rounded bg-canvas-deep font-mono text-[0.75rem]">+</span> 选 <span className="font-mono text-[0.75rem]">/Applications/cc-gui.app</span></li>
+            <li>点 <span className="px-1 rounded bg-canvas-deep font-mono text-[0.75rem]">+</span> 选择当前桌面应用</li>
             <li>打开开关,完全退出本 app 后重新打开</li>
           </ol>
           <button onClick={openSettings}
@@ -2143,6 +2666,7 @@ export function ChatBackgroundCard() {
   const setSurfaceAlpha = useStore((s) => s.setSurfaceAlpha);
   const [uploading, setUploading] = useState(false);
   const [err, setErr] = useState('');
+  const isRemote = typeof window !== 'undefined' && window.__cguiRemoteAuth?.isLocal === false;
 
   const mask = Math.min(100, Math.max(0, Number(bg?.maskOpacity ?? 40)));
 
@@ -2228,12 +2752,22 @@ export function ChatBackgroundCard() {
             className="w-6 h-6 p-0 border border-canvas-deep rounded cursor-pointer bg-transparent"
           />
         </label>
-        <label className={`text-[0.75rem] px-2 py-1 rounded border border-canvas-deep font-body cursor-pointer hover:border-accent ${uploading ? 'opacity-50 pointer-events-none' : 'text-ink-muted'}`}>
+        <label
+          title={isRemote ? '远程/公网访问禁止向服务端上传背景文件' : '上传本地图片或视频作为背景'}
+          className={`text-[0.75rem] px-2 py-1 rounded border border-canvas-deep font-body ${
+            uploading || isRemote ? 'opacity-45 pointer-events-none text-ink-faint' : 'cursor-pointer hover:border-accent text-ink-muted'
+          }`}
+        >
           {uploading ? '上传中…' : '选择图片/视频'}
-          <input type="file" accept=".png,.jpg,.jpeg,.gif,.webp,.mp4,.webm" className="hidden" onChange={pickFile} disabled={uploading} />
+          <input type="file" accept=".png,.jpg,.jpeg,.gif,.webp,.mp4,.webm" className="hidden" onChange={pickFile} disabled={uploading || isRemote} />
         </label>
         {bg?.kind && (
-          <button onClick={reset} className="text-[0.75rem] px-2 py-1 rounded border border-canvas-deep text-ink-muted font-body hover:text-error hover:border-error/50">
+          <button
+            type="button"
+            disabled={isRemote && Boolean(bg?.file)}
+            onClick={reset}
+            className="text-[0.75rem] px-2 py-1 rounded border border-canvas-deep text-ink-muted font-body hover:text-error hover:border-error/50 disabled:opacity-45 disabled:cursor-not-allowed"
+          >
             恢复默认
           </button>
         )}
@@ -2348,7 +2882,7 @@ function GeneralTab({ settings }) {
   if (settings?.permissions) rows.push(['权限规则', `${Object.keys(settings.permissions).length} 条`]);
   if (settings?.plugins) rows.push(['插件', `${Object.keys(settings.plugins).length} 个`]);
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 max-w-[760px]">
       <section className="space-y-2.5">
         <SettingsGroupHeading>个人与窗口</SettingsGroupHeading>
         <div id="set-display-name"><DisplayNameInput /></div>
@@ -2357,15 +2891,8 @@ function GeneralTab({ settings }) {
       </section>
 
       <section className="space-y-2.5">
-        <SettingsGroupHeading>系统集成</SettingsGroupHeading>
-        <div id="set-desktop-notify"><DesktopNotifyToggle /></div>
-        <div id="set-screenshot-hotkey"><ScreenshotHotkeyPicker /></div>
+        <SettingsGroupHeading>系统授权</SettingsGroupHeading>
         <div id="set-fda"><FullDiskAccessCard /></div>
-      </section>
-
-      <section className="space-y-2.5">
-        <SettingsGroupHeading>桌面增强</SettingsGroupHeading>
-        <div id="set-media-lyrics"><MediaLyricsSection /></div>
       </section>
 
       {rows.length > 0 && (
@@ -2385,7 +2912,7 @@ function GeneralTab({ settings }) {
 // r151b 跨会话消息:总开关、说明、原生 SendMessage 引导失效提示;没有连锁上限输入框(固定 4 次)。
 // 本块不受总开关门控(关着也要能看见、能打开)。开关的状态与接口调用都在 utils/xsession.js。
 // r151c 二期:说明换二期文案;开着时多一行自动处理计数(暂停时为"自动处理已暂停"与【恢复自动处理】),块可见期间每 60 秒重取 config。
-const XSESSION_NOTICE = '开启后，会话里的 AI 可以给本机 CC-GUI 的其它会话发消息，你也可以把回复转发给其它会话。收到的消息按会话的接收方式处理：卡片方式在你确认后才处理；自动处理方式会自行开始回合并消耗额度。没有单独设置的会话使用默认接收方式；首次开启本功能时，默认接收方式是自动处理。AI 列出可发送的会话时，会话标题与目录名会随请求发给当前 provider。';
+const XSESSION_NOTICE = '开启后，会话里的 AI 可以给本机其他会话发消息，你也可以把回复转发给其他会话。收到的消息按会话的接收方式处理：卡片方式在你确认后才处理；自动处理方式会自行开始回合并消耗额度。没有单独设置的会话使用默认接收方式；首次开启本功能时，默认接收方式是自动处理。AI 列出可发送的会话时，会话标题与目录名会随请求发给当前 provider。';
 // r151d:本机回环请求免鉴权是既有设计 —— 本机其它程序,以及能执行命令的会话(「放任」档等),都能经本地接口改跨会话设置、
 // 各会话的接收方式、暂停状态与同步的全局设置。总开关开着时写明(接口 r151d 行为清单第 6 条,文案逐字)。
 const XSESSION_LOCAL_API_NOTE = '本机其它程序，以及「放任」档会话里的 AI，都能通过本地接口修改这里的设置和各会话的接收方式。';
@@ -2499,11 +3026,9 @@ function SessionTab({ settings, onSave, onEnvPatch, saving }) {
   return (
     <div className="space-y-4">
       <section className="space-y-2.5">
-        <SettingsGroupHeading>对话显示与交互</SettingsGroupHeading>
-        <ChatAvatarSettingsCard />
+        <SettingsGroupHeading>会话与交互</SettingsGroupHeading>
         <div id="set-genui"><GenuiSection /></div>
         <div id="set-restore-last"><RestoreLastSessionToggle /></div>
-        <div id="set-worktree-visibility"><WorktreeVisibilityToggle /></div>
         <div id="set-prompt-suggestions"><PromptSuggestionsToggle /></div>
         <div id="set-image-inline"><ImageInlineSection /></div>
         <div id="set-subagent-spawn-approval"><SubagentSpawnApprovalSection /></div>
@@ -2511,24 +3036,19 @@ function SessionTab({ settings, onSave, onEnvPatch, saving }) {
       </section>
 
       <section className="space-y-2.5">
-        <SettingsGroupHeading>上下文与引擎</SettingsGroupHeading>
+        <SettingsGroupHeading>上下文与进程引擎</SettingsGroupHeading>
         <div id="set-auto-compact"><AutoCompactWindowSelect settings={settings} onSave={onSave} saving={saving} /></div>
-        <div id="set-max-budget"><MaxBudgetInput /></div>
         <div id="set-small-fast-model"><SmallFastModelInput env={env} onEnvPatch={onEnvPatch} saving={saving} /></div>
         <div id="set-persistent-chat"><PersistentChatToggle /></div>
         <div id="set-stall-timeout"><StallTimeoutSelect /></div>
         <div id="set-prompt-snapshot"><PromptCacheSnapshotToggle /></div>
-        <div id="set-disable-response-compression"><DisableResponseCompressionToggle /></div>
       </section>
     </div>
   );
 }
 
 
-// 修正批#7:原 ProviderTab 已删(ProviderManager 迁独立弹窗/手机全屏页)。环境变量
-// 编辑器保留,迁入 高级 tab —— 默认折叠;展开后每项可改值/删除,底部可新增,改完即
-// 写回 settings.json 的 env。
-function EnvVarsSection({ settings, onEnvPatch, saving }) {
+function EnvVarsSection({ settings, onEnvPatch, saving, redactedOnly = false }) {
   const [showEnv, setShowEnv] = useState(false);
   const env = settings?.env || {};
   const envKeys = Object.keys(env);
@@ -2540,7 +3060,28 @@ function EnvVarsSection({ settings, onEnvPatch, saving }) {
         <span className="text-xs text-ink-muted font-body flex-1">环境变量</span>
         <span className="text-xs text-ink-soft font-mono">{envKeys.length} 个</span>
       </button>
-      {showEnv && <EnvEditor env={env} onEnvPatch={onEnvPatch} saving={saving} />}
+      {showEnv && (
+        redactedOnly ? (
+          <div className="border-t border-canvas-deep/35 px-3 py-2.5 space-y-1.5">
+            <div className="text-[0.75rem] text-ink-faint font-body">
+              公网受限模式仅展示已配置的环境变量键名（零环境变量值，禁止修改）：
+            </div>
+            {envKeys.length === 0 ? (
+              <div className="text-[0.75rem] text-ink-faint font-body">暂无环境变量</div>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {envKeys.map((k) => (
+                  <span key={k} className="px-2 py-0.5 rounded bg-canvas-warm border border-canvas-deep font-mono text-[0.75rem] text-ink-soft">
+                    {k}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          <EnvEditor env={env} onEnvPatch={onEnvPatch} saving={saving} />
+        )
+      )}
     </div>
   );
 }
@@ -3687,12 +4228,15 @@ function JsonTab({ rawJson, setRawJson, onSave, onReset, saving, saved }) {
   return (
     <div className="space-y-3">
       <div className="text-[0.75rem] cg-tone-warn border rounded-lg p-2.5 font-body leading-snug space-y-1">
-        <div>⚠️ 这是 <code className="font-mono">~/.claude/settings.json</code> 全文。保存=覆盖此处显示的所有字段;你<b>没看到/不小心删掉</b>的 hooks/mcpServers/enabledPlugins 也会丢。</div>
-        <div>编辑前先点右上角刷新,避免和「切 provider」/模型选择器的写入冲突(会用旧值覆盖新值)。一般场景建议用 更新/会话/Hooks 等专用 tab,不直接动这里。</div>
+        <div className="flex items-start gap-1.5">
+          <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+          <span>这是 <code className="font-mono">~/.claude/settings.json</code> 全文。保存=覆盖此处显示的所有字段；未保留或误删的 hooks / mcpServers / enabledPlugins 会随之移除。</span>
+        </div>
+        <div>编辑前先点右上角刷新，避免和切换 Provider / 模型选择器的写入冲突。一般场景建议使用对应专用分类页，不直接编辑此处。</div>
       </div>
       <textarea value={rawJson} onChange={(e) => setRawJson(e.target.value)}
         spellCheck={false}
-        className="w-full h-[55vh] bg-canvas-warm border border-canvas-deep rounded-lg p-3 text-xs font-mono text-ink-soft resize-none focus:outline-none focus:border-accent/40 leading-relaxed" />
+        className="w-full h-[calc(var(--app-h,100dvh)*0.48)] min-h-[240px] bg-canvas-warm border border-canvas-deep rounded-lg p-3 text-xs font-mono text-ink-soft resize-none focus:outline-none focus:border-accent/40 leading-relaxed" />
       <div className="flex gap-2">
         <button onClick={onSave} disabled={saving}
           className="btn-accent flex items-center gap-1.5 px-3 py-1.5 text-xs">
