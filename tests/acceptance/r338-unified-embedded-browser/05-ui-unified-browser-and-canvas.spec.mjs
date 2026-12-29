@@ -87,7 +87,7 @@ test('T19 [UI·历史持久化无损迁移（cgui-pinned-panels preview→browse
     // 子场景 A：仅含 preview 钉选与 preview 宽度 + 旧活跃面板 preview -> 自动映射为 browser 并继承宽度
     await bootApp(page, srv, {
       seedStorage: {
-        'cgui-pinned-panels': JSON.stringify(['files', 'preview', 'git']),
+        'cgui-pinned-panels': JSON.stringify(['files', 'preview', 'changes']),
         'cgui-panel-widths': JSON.stringify({ preview: 560 }),
         'cgui-active-right-panel': 'preview',
       },
@@ -97,7 +97,7 @@ test('T19 [UI·历史持久化无损迁移（cgui-pinned-panels preview→browse
       pinned: JSON.parse(localStorage.getItem('cgui-pinned-panels') || '[]'),
       widths: JSON.parse(localStorage.getItem('cgui-panel-widths') || '{}'),
     }));
-    expect(migratedA.pinned, 'preview 钉选须原位迁移为 browser').toEqual(['files', 'browser', 'git']);
+    expect(migratedA.pinned, 'preview 钉选须原位迁移为 browser').toEqual(['files', 'browser', 'changes']);
     expect(migratedA.widths.browser, '无 browser 宽度时须继承 preview 宽度 560').toBe(560);
 
     // 验证旧活跃面板 preview 被归一化打开为统一浏览器面板（或在加载后无 preview 残留）
@@ -106,7 +106,7 @@ test('T19 [UI·历史持久化无损迁移（cgui-pinned-panels preview→browse
 
     // 子场景 B：同时含 preview 与 browser 钉选及宽度 -> 按首次出现顺序去重仅留 1 个 browser，保留 browser 原宽度 640
     await page.evaluate(() => {
-      localStorage.setItem('cgui-pinned-panels', JSON.stringify(['preview', 'files', 'browser', 'git']));
+      localStorage.setItem('cgui-pinned-panels', JSON.stringify(['preview', 'files', 'browser', 'changes']));
       localStorage.setItem('cgui-panel-widths', JSON.stringify({ preview: 420, browser: 640 }));
     });
     await page.reload({ waitUntil: 'domcontentloaded' });
@@ -120,7 +120,7 @@ test('T19 [UI·历史持久化无损迁移（cgui-pinned-panels preview→browse
     expect(migratedB.pinned, '同时含 preview 与 browser 时应按首次出现顺序去重保留 1 个 browser').toEqual([
       'browser',
       'files',
-      'git',
+      'changes',
     ]);
     expect(migratedB.widths.browser, '两者均存在宽度时须保留原 browser 宽度 640，不得被 preview 覆盖').toBe(640);
   } finally {

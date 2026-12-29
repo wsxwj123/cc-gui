@@ -450,8 +450,8 @@ test('T13 [画布探测·inspect/inspect_selection 坐标/旋转/缩放/原型�
     assert.equal(JSON.stringify(rIframe).includes('IFRAME_PWD_SECRET_555'), false);
 
     // 8) 拖拽划选普通段落 #para-select (left:40, top:110, height:40 -> y=130) 并调用 inspect_selection
-    ws.sendJson({ type: 'mouse', action: 'move', x: 44, y: 130 });
-    ws.sendJson({ type: 'mouse', action: 'down', x: 44, y: 130, button: 'left', clickCount: 1 });
+    ws.sendJson({ type: 'mouse', action: 'move', x: 41, y: 130 });
+    ws.sendJson({ type: 'mouse', action: 'down', x: 41, y: 130, button: 'left', clickCount: 1 });
     ws.sendJson({ type: 'mouse', action: 'move', x: 320, y: 130, button: 'left' });
     ws.sendJson({ type: 'mouse', action: 'up', x: 320, y: 130, button: 'left', clickCount: 1 });
     await sleep(150);
