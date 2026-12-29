@@ -15,9 +15,14 @@ import {
   canSendAnnotatedMessage,
   extractSafeColorSwatch,
   normalizePathForCompare,
+  resolveCanvasEscAction,
+  shouldChipPopoverHandleEsc,
   truncateByEscapedUtf8Bytes,
   utf8ByteLength,
 } from '../../client/src/utils/contextChips.js';
+import { sanitizePickerSvgCrop } from '../../client/src/utils/htmlPreviewBridge.js';
+import { buildPickerBridgeScript } from '../../server/services/web-preview-proxy.js';
+import { PREVIEW_CHANNEL } from '../../server/utils/web-preview-guard.js';
 import {
   CTX_ENVELOPE_START,
   ZWSP_GUARD,
@@ -39,6 +44,7 @@ import {
   STATIC_ALLOWED_EXT_MIME,
   createLocalFilePreviewSession,
   destroyLocalFilePreviewSession,
+  findLocalFilePreviewSessionByUrl,
   getActiveLocalFilePreviewPorts,
   shutdownLocalFilePreviews,
 } from '../../server/services/local-file-preview.js';
@@ -597,6 +603,448 @@ await check('14. [S2-②] readBlockSnippet 排除内嵌评论卡 UI 与触发按
     ],
   };
   assert.equal(readBlockSnippet(fakeTree), '列表项原始正文');
+});
+
+await check('15. [R3 重要 #1] B03 5 级单层 Esc 退场链：气泡与芯片浮层并存零死锁零穿透（双注册顺序全验证）', () => {
+  for (const order of ['canvas-first', 'popover-first']) {
+    const state = {
+      modal: false,
+      pendingText: false,
+      activeBubble: true,
+      chipPopover: true,
+      activeTool: true,
+      toolbarOpen: true,
+      outerPanelEscHit: 0,
+    };
+
+    const runCanvasListener = (ev) => {
+      if (ev.key !== 'Escape' || ev.isComposing) return;
+      const action = resolveCanvasEscAction({
+        hasModalDialog: state.modal,
+        hasPendingText: state.pendingText,
+        hasActiveBubble: state.activeBubble,
+        hasChipPopover: state.chipPopover,
+        hasActiveTool: state.activeTool,
+        toolbarOpen: state.toolbarOpen,
+      });
+      if (!action) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      if (action === 'close-text') state.pendingText = false;
+      else if (action === 'close-bubble') state.activeBubble = false;
+      else if (action === 'deactivate-tool') state.activeTool = false;
+      else if (action === 'close-toolbar') state.toolbarOpen = false;
+    };
+
+    const runPopoverListener = (ev) => {
+      if (ev.key !== 'Escape' || ev.isComposing) return;
+      const ok = shouldChipPopoverHandleEsc({
+        hasModalDialog: state.modal,
+        hasCanvasBubbleOrText: state.pendingText || state.activeBubble,
+        hasActiveChip: state.chipPopover,
+      });
+      if (!ok) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      state.chipPopover = false;
+    };
+
+    const dispatchEsc = ({ isComposing = false } = {}) => {
+      const ev = {
+        key: 'Escape',
+        isComposing,
+        defaultPrevented: false,
+        stopped: false,
+        preventDefault() { this.defaultPrevented = true; },
+        stopImmediatePropagation() { this.stopped = true; },
+      };
+      const chain = order === 'canvas-first'
+        ? [runCanvasListener, runPopoverListener]
+        : [runPopoverListener, runCanvasListener];
+      for (const fn of chain) {
+        fn(ev);
+        if (ev.stopped) break;
+      }
+      if (!ev.stopped && !isComposing) state.outerPanelEscHit += 1;
+      return ev;
+    };
+
+    // 级别 1：组字态 Esc 绝不关闭任何浮层
+    dispatchEsc({ isComposing: true });
+    assert.equal(state.activeBubble, true, `${order}: 组字态不应关闭气泡`);
+    assert.equal(state.chipPopover, true, `${order}: 组字态不应关闭芯片浮层`);
+
+    // 级别 2：第 1 次非组字 Esc 仅关闭画布气泡，芯片浮层与工具保持打开且不穿透
+    const e1 = dispatchEsc();
+    assert.equal(e1.stopped, true, `${order}: 第 1 次 Esc 必须阻断穿透`);
+    assert.equal(state.activeBubble, false, `${order}: 第 1 次 Esc 应仅关画布气泡`);
+    assert.equal(state.chipPopover, true, `${order}: 第 1 次 Esc 芯片浮层须保持打开`);
+    assert.equal(state.activeTool, true, `${order}: 第 1 次 Esc 画布工具须保持激活`);
+
+    // 级别 3：第 2 次 Esc 仅关闭芯片浮层，画布工具保持激活且不穿透
+    const e2 = dispatchEsc();
+    assert.equal(e2.stopped, true, `${order}: 第 2 次 Esc 必须阻断穿透`);
+    assert.equal(state.chipPopover, false, `${order}: 第 2 次 Esc 应仅关芯片浮层`);
+    assert.equal(state.activeTool, true, `${order}: 第 2 次 Esc 画布工具须保持激活`);
+
+    // 级别 4：第 3 次 Esc 退出画布工具，工具条仍开
+    const e3 = dispatchEsc();
+    assert.equal(e3.stopped, true, `${order}: 第 3 次 Esc 必须阻断穿透`);
+    assert.equal(state.activeTool, false, `${order}: 第 3 次 Esc 应退出激活工具`);
+    assert.equal(state.toolbarOpen, true, `${order}: 第 3 次 Esc 工具条应仍保持打开`);
+
+    // 级别 5：第 4 次 Esc 收起底部悬浮工具条，外层面板零穿透
+    const e4 = dispatchEsc();
+    assert.equal(e4.stopped, true, `${order}: 第 4 次 Esc 必须阻断穿透`);
+    assert.equal(state.toolbarOpen, false, `${order}: 第 4 次 Esc 应收起工具条`);
+    assert.equal(state.outerPanelEscHit, 0, `${order}: 4 次单层退场绝不得穿透到外层面板`);
+  }
+});
+
+await check('16. [R3 重要 #2] Host 3 buildPickerBridgeScript 纯 <svg> 深度净化、防环/超限拒图与 MessageChannel 回传', () => {
+  const session = {
+    parentOrigin: 'http://127.0.0.1:6750',
+    pickerNonce: 'up-nonce-r3',
+    controlNonce: 'down-nonce-r3',
+  };
+  const scriptSrc = buildPickerBridgeScript(session);
+
+  function makeFakeNode(tag, attrs = {}, children = []) {
+    const node = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      parentElement: null,
+      firstChild: null,
+      nextSibling: null,
+      childNodes: [],
+      children: [],
+      style: {},
+      _attrs: { ...attrs },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; },
+      setAttribute(k, v) { this._attrs[k] = String(v); },
+      contains(other) { return other === this; },
+      getBoundingClientRect() { return { left: 10, top: 20, right: 170, bottom: 100, width: 160, height: 80 }; },
+      querySelectorAll() { return []; },
+      attachShadow() { return makeFakeNode('shadow-root'); },
+      appendChild(ch) {
+        if (this.childNodes.length > 0) this.childNodes[this.childNodes.length - 1].nextSibling = ch;
+        else this.firstChild = ch;
+        ch.parentElement = this;
+        this.childNodes.push(ch);
+        if (ch.nodeType === 1) this.children.push(ch);
+        return ch;
+      },
+      removeChild(ch) { return ch; },
+    };
+    for (const c of children) node.appendChild(c);
+    return node;
+  }
+  function makeTextNode(text) {
+    return { nodeType: 3, nodeValue: text, textContent: text, parentElement: null, nextSibling: null };
+  }
+
+  const capturedBlobs = [];
+  const portMessages = [];
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const portListeners = new Map();
+  const fakePng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+  const idMap = new Map();
+  const docRoot = makeFakeNode('html');
+  const bodyEl = makeFakeNode('body');
+  docRoot.appendChild(bodyEl);
+
+  // 正常纯 SVG + #shape1 引用
+  const goodRect = makeFakeNode('rect', { id: 'shape1', width: '40', height: '40', fill: '#2563eb' });
+  const goodUse = makeFakeNode('use', { href: '#shape1' });
+  const goodSvg = makeFakeNode('svg', { id: 'good-chart', viewBox: '0 0 160 80' }, [goodRect, goodUse]);
+  idMap.set('shape1', goodRect);
+  idMap.set('good-chart', goodSvg);
+
+  // 恶意 SVG（含 script / foreignObject / 6 类 SMIL / @import / 外部 image / 非 #id url() / data:image/svg / 互环 use）
+  const cycA = makeFakeNode('g', { id: 'cyc-a' }, [makeFakeNode('use', { href: '#cyc-b' })]);
+  const cycB = makeFakeNode('g', { id: 'cyc-b' }, [makeFakeNode('use', { href: '#cyc-a' })]);
+  idMap.set('cyc-a', cycA);
+  idMap.set('cyc-b', cycB);
+  const evilSvg = makeFakeNode('svg', { id: 'evil-svg', viewBox: '0 0 160 80' }, [
+    makeFakeNode('script', {}, [makeTextNode('alert(1)')]),
+    makeFakeNode('foreignObject', {}, [makeFakeNode('div', {}, [makeTextNode('evil')])]),
+    makeFakeNode('animate', { attributeName: 'x' }),
+    makeFakeNode('animateTransform', { attributeName: 'transform' }),
+    makeFakeNode('animateMotion', { path: 'M0,0' }),
+    makeFakeNode('animateColor', { attributeName: 'fill' }),
+    makeFakeNode('set', { attributeName: 'opacity' }),
+    makeFakeNode('discard', {}),
+    makeFakeNode('style', {}, [makeTextNode('@import url(https://evil.example/a.css);')]),
+    makeFakeNode('image', { href: 'https://evil.example/track.png' }),
+    makeFakeNode('feImage', { href: 'data:image/svg+xml;base64,PHN2Zz4=' }),
+    makeFakeNode('rect', { width: '20', height: '20', fill: 'url(https://evil.example/grad)', onclick: 'alert(1)' }),
+    cycA,
+    cycB,
+  ]);
+  idMap.set('evil-svg', evilSvg);
+
+  // 超 512 KiB 巨型 SVG
+  const hugeSvg = makeFakeNode('svg', { id: 'huge-svg', viewBox: '0 0 160 80' }, [
+    makeFakeNode('text', {}, [makeTextNode('A'.repeat(300 * 1024))]),
+  ]);
+  idMap.set('huge-svg', hugeSvg);
+
+  bodyEl.appendChild(goodSvg);
+  bodyEl.appendChild(evilSvg);
+  bodyEl.appendChild(hugeSvg);
+
+  function addL(map, target, type, fn) {
+    if (!map.has(type)) map.set(type, []);
+    map.get(type).push(fn);
+  }
+  function EventTargetCtor() {}
+  EventTargetCtor.prototype.addEventListener = function (type, fn) {
+    if (this === sandboxDoc) addL(docListeners, this, type, fn);
+    else if (this === fakePort) addL(portListeners, this, type, fn);
+    else addL(winListeners, this, type, fn);
+  };
+  EventTargetCtor.prototype.removeEventListener = function () {};
+  function EventCtor() {}
+  EventCtor.prototype.stopImmediatePropagation = function () {};
+  EventCtor.prototype.stopPropagation = function () {};
+  EventCtor.prototype.preventDefault = function () {};
+  Object.defineProperty(EventCtor.prototype, 'isTrusted', { get() { return true; } });
+  function MessageEventCtor() {}
+  function MessagePortCtor() {}
+  MessagePortCtor.prototype.start = function () {};
+  MessagePortCtor.prototype.close = function () {};
+  MessagePortCtor.prototype.postMessage = function (m) { portMessages.push(m); };
+  function NodeCtor() {}
+  NodeCtor.prototype.appendChild = function (ch) { return this.appendChild ? this.appendChild(ch) : ch; };
+  NodeCtor.prototype.removeChild = function (ch) { return ch; };
+  function ElementCtor() {}
+  ElementCtor.prototype.attachShadow = function () { return makeFakeNode('shadow-root'); };
+  ElementCtor.prototype.getAttribute = function (k) { return this.getAttribute(k); };
+  function DocumentCtor() {}
+  DocumentCtor.prototype.createElement = function (tag) {
+    if (tag === 'canvas') {
+      return {
+        width: 0,
+        height: 0,
+        getContext() { return { drawImage() {} }; },
+        toDataURL() { return fakePng; },
+      };
+    }
+    return makeFakeNode(tag);
+  };
+  DocumentCtor.prototype.getElementById = function (id) { return idMap.get(id) || null; };
+  function HistoryCtor() {}
+  HistoryCtor.prototype.pushState = function () {};
+  HistoryCtor.prototype.replaceState = function () {};
+
+  const fakePort = Object.create(MessagePortCtor.prototype);
+  const parentWin = { postMessage() {} };
+  const sandboxDoc = Object.assign(Object.create(DocumentCtor.prototype), {
+    documentElement: docRoot,
+    body: bodyEl,
+    currentScript: null,
+    activeElement: null,
+    querySelectorAll(sel) {
+      if (sel.startsWith('#')) {
+        const k = sel.slice(1).replace(/\\/g, '');
+        return idMap.has(k) ? [idMap.get(k)] : [];
+      }
+      return [];
+    },
+    querySelector() { return null; },
+    getElementById(id) { return idMap.get(id) || null; },
+    createElement: DocumentCtor.prototype.createElement,
+  });
+
+  function FakeBlob(parts, opts) {
+    this.xml = parts.join('');
+    this.type = opts?.type || '';
+    capturedBlobs.push(this.xml);
+  }
+  function FakeImage() {
+    this.onload = null;
+    this.onerror = null;
+  }
+  Object.defineProperty(FakeImage.prototype, 'src', {
+    set() { if (typeof this.onload === 'function') this.onload(); },
+  });
+
+  const sandboxWin = Object.assign(Object.create(EventTargetCtor.prototype), {
+    parent: parentWin,
+    top: parentWin,
+    location: { pathname: '/', search: '', hash: '' },
+    innerWidth: 800,
+    innerHeight: 600,
+    getComputedStyle() { return { getPropertyValue() { return ''; } }; },
+    getSelection() { return null; },
+    requestAnimationFrame(cb) { cb(); return 1; },
+    cancelAnimationFrame() {},
+    setTimeout() { return 1; },
+    clearTimeout() {},
+    Blob: FakeBlob,
+    Image: FakeImage,
+    URL: { createObjectURL: () => 'blob:mock-svg', revokeObjectURL: () => {} },
+    EventTarget: EventTargetCtor,
+    Event: EventCtor,
+    MessageEvent: MessageEventCtor,
+    MessagePort: MessagePortCtor,
+    Node: NodeCtor,
+    Element: ElementCtor,
+    Document: DocumentCtor,
+    History: HistoryCtor,
+    document: sandboxDoc,
+    history: Object.create(HistoryCtor.prototype),
+  });
+  sandboxWin.window = sandboxWin;
+
+  const ctx = vm.createContext(sandboxWin);
+  vm.runInContext(scriptSrc, ctx);
+
+  // 1) 握手移交受控 MessageChannel 私有端口并开启 picker
+  const msgListeners = winListeners.get('message') || [];
+  assert.ok(msgListeners.length > 0, '桥接脚本须注册握手监听');
+  const handshakeEv = Object.assign(Object.create(EventCtor.prototype), {
+    source: parentWin,
+    origin: session.parentOrigin,
+    data: { channel: PREVIEW_CHANNEL, nonce: session.controlNonce, type: 'picker:bind-port' },
+    ports: [fakePort],
+  });
+  msgListeners[0](handshakeEv);
+  const ctrlListeners = portListeners.get('message') || [];
+  assert.ok(ctrlListeners.length > 0, '握手后须在 controlPort 上挂控制消息监听');
+  ctrlListeners[0](Object.assign(Object.create(EventCtor.prototype), {
+    data: { channel: PREVIEW_CHANNEL, type: 'picker:set-mode', enabled: true },
+  }));
+
+  // 2) 通过受信任点击分别选中 goodSvg、evilSvg、hugeSvg
+  const clickListeners = docListeners.get('click') || [];
+  assert.ok(clickListeners.length > 0, '须注册捕获态点击选中监听');
+  const triggerClick = (targetEl) => {
+    for (const fn of clickListeners) {
+      fn(Object.assign(Object.create(EventCtor.prototype), {
+        target: targetEl,
+        clientX: 50,
+        clientY: 50,
+        composedPath: () => [targetEl],
+      }));
+    }
+  };
+
+  triggerClick(goodRect);
+  assert.equal(portMessages.length, 1, '选中合法纯 SVG 后代图形须通过 MessageChannel 回传 picker:svg-crop');
+  assert.equal(portMessages[0].channel, PREVIEW_CHANNEL);
+  assert.equal(portMessages[0].type, 'picker:svg-crop');
+  const sanitized = sanitizePickerSvgCrop(portMessages[0]);
+  assert.ok(sanitized && sanitized.selector === '#shape1' && sanitized.dataUrl === fakePng, 'sanitizePickerSvgCrop 必须放行合法裁图');
+
+  const blobsBeforeEvil = capturedBlobs.length;
+  triggerClick(evilSvg);
+  assert.equal(capturedBlobs.length, blobsBeforeEvil + 1, '恶意 SVG 净化后产出安全骨架');
+  const cleanEvilXml = capturedBlobs[blobsBeforeEvil];
+  assert.equal(/<script|<foreignobject|<animate|<set\b|<discard|@import|evil\.example|data:image\/svg|onclick/i.test(cleanEvilXml), false, `净化后 XML 不得含任何脚本/SMIL/外链/事件，实测: ${cleanEvilXml}`);
+  assert.equal(/<use\b/i.test(cleanEvilXml), false, '互环 <use> 必须被阻断剥离');
+
+  const blobsBeforeHuge = capturedBlobs.length;
+  const msgsBeforeHuge = portMessages.length;
+  triggerClick(hugeSvg);
+  assert.equal(capturedBlobs.length, blobsBeforeHuge, '超 512 KiB 巨型 SVG 必须直接拒图不创建 Blob');
+  assert.equal(portMessages.length, msgsBeforeHuge, '超 512 KiB 巨型 SVG 严禁回传 picker:svg-crop');
+});
+
+await check('17. [R3 重要 #3 & 建议 #3] local-file-preview 软链解引用二次复检敏感目录/高危凭据/24项白名单与常量时间令牌比对', async () => {
+  await withIsolatedRegisteredWorkspace(async ({ wsReal }) => {
+    const htmlPath = path.join(wsReal, 'index.html');
+    fs.writeFileSync(htmlPath, '<!doctype html><html><body>Hi</body></html>', 'utf8');
+    fs.writeFileSync(path.join(wsReal, '.env'), 'SECRET=1234', 'utf8');
+    fs.writeFileSync(path.join(wsReal, 'credentials.json'), '{"secret":"abc"}', 'utf8');
+    fs.writeFileSync(path.join(wsReal, 'secret.txt'), 'plain secret', 'utf8');
+    fs.writeFileSync(path.join(wsReal, 'real.css'), 'body{color:#111}', 'utf8');
+    fs.mkdirSync(path.join(wsReal, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(wsReal, '.git', 'config'), '[core]\n', 'utf8');
+    fs.writeFileSync(path.join(wsReal, '.git', 'HEAD.json'), '{"ref":"main"}', 'utf8');
+
+    // 同目录各类绕过软链 + 1 条合法白名单软链
+    fs.symlinkSync(path.join(wsReal, '.env'), path.join(wsReal, 'safe.json'));
+    fs.symlinkSync(path.join(wsReal, 'credentials.json'), path.join(wsReal, 'demo.json'));
+    fs.symlinkSync(path.join(wsReal, '.git', 'config'), path.join(wsReal, 'a.js'));
+    fs.symlinkSync(path.join(wsReal, '.git'), path.join(wsReal, 'assets'));
+    fs.symlinkSync(path.join(wsReal, 'secret.txt'), path.join(wsReal, 'safe-txt.json'));
+    fs.symlinkSync(path.join(wsReal, 'real.css'), path.join(wsReal, 'alias.css'));
+
+    const created = await createLocalFilePreviewSession({ filePath: htmlPath, workspaceRoot: wsReal });
+    assert.equal(created.ok, true);
+    const baseDirUrl = created.previewUrl.slice(0, created.previewUrl.lastIndexOf('/') + 1);
+
+    for (const rel of ['safe.json', 'demo.json', 'a.js', 'assets/config', 'assets/HEAD.json', 'safe-txt.json']) {
+      const resp = await httpGetRaw(`${baseDirUrl}${rel}`);
+      assert.equal(resp.status, 403, `目录内越权/敏感/非白名单软链 ${rel} 必须返 403，实得 ${resp.status}`);
+    }
+
+    // 合法同目录白名单软链仍正常放行并按真实扩展名输出 MIME
+    const okResp = await httpGetRaw(`${baseDirUrl}alias.css`);
+    assert.equal(okResp.status, 200);
+    assert.ok(String(okResp.headers['content-type'] || '').includes('text/css'));
+
+    // findLocalFilePreviewSessionByUrl 复用常量时间令牌校验：错误 token 必须返回 null，正确 URL 命中
+    const wrongUrl = created.previewUrl.replace(/[0-9a-f]{64}/, '0'.repeat(64));
+    assert.equal(findLocalFilePreviewSessionByUrl(wrongUrl), null, '错误 64-hex 令牌必须拒绝匹配');
+    assert.equal(findLocalFilePreviewSessionByUrl(created.previewUrl)?.sessionId, created.sessionId);
+  });
+});
+
+await check('18. [R3 重要 #4] CDP 阶段 2 attrs.type 大小写归一与 DOM.getBoxModel 超时强制 Fail-Closed', async () => {
+  // 18a) <input type="PASSWORD"> 与 <input type=" Hidden "> 精准识别
+  const treeUpper = {
+    nodeType: 9,
+    children: [
+      { nodeType: 1, localName: 'input', backendNodeId: 501, attributes: ['TYPE', 'PASSWORD'] },
+      { nodeType: 1, localName: 'input', backendNodeId: 502, attributes: ['type', ' Hidden '] },
+      { nodeType: 1, localName: 'input', backendNodeId: 503, attributes: ['type', 'TEXT'] },
+    ],
+  };
+  const scanUpper = collectCdpFallbackSensitiveBoxIds(treeUpper);
+  assert.equal(scanUpper.failClosed, false);
+  assert.deepEqual(scanUpper.extraBoxIds.sort((a, b) => a - b), [501, 502], '大小写混合 PASSWORD / Hidden 均须命中敏感');
+
+  // 18b) DOM.getBoxModel 抛超时错 → 必须触发 Fail-Closed 且不进入阶段 3 截帧
+  const instTimeout = createMockBrowserInstance();
+  instTimeout.tabs.set('t1', { tabId: 't1', sessionId: 's1', title: 'T', url: 'http://localhost:3000/' });
+  instTimeout.sessions.set('s1', { sessionId: 's1', targetId: 't1', type: 'page', domEnabled: true });
+  let shotOnTimeout = false;
+  instTimeout.sendCdp = async (method) => {
+    if (method === 'Runtime.evaluate') return { result: { value: { failClosed: false, totalNodes: 5, candCount: 1, layoutRects: [] } } };
+    if (method === 'DOM.getDocument') return { root: treeUpper };
+    if (method === 'DOM.getBoxModel') throw new Error('CDP timeout after 300ms');
+    if (method === 'Page.captureScreenshot') { shotOnTimeout = true; return { data: '' }; }
+    return {};
+  };
+  const resTimeout = await instTimeout._captureAnnotatedBaseImpl('t1', { dpr: 1 });
+  assert.equal(resTimeout.failClosedAll, true, 'DOM.getBoxModel 超时必须强制 failClosedAll=true');
+  assert.equal(shotOnTimeout, false, 'DOM.getBoxModel 超时严禁继续进入阶段 3 截帧');
+
+  // 18c) DOM.getBoxModel 抛 "Could not compute box model" → 安全跳过隐藏节点并正常完成截帧
+  const instNoBox = createMockBrowserInstance();
+  instNoBox.tabs.set('t2', { tabId: 't2', sessionId: 's2', title: 'T', url: 'http://localhost:3000/' });
+  instNoBox.sessions.set('s2', { sessionId: 's2', targetId: 't2', type: 'page', domEnabled: true });
+  // 最小合法 JPEG（SOI + SOF0 1x1 + EOI）
+  const minimalJpegB64 = Buffer.from([
+    0xff, 0xd8,
+    0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+    0xff, 0xd9,
+  ]).toString('base64');
+  instNoBox.sendCdp = async (method) => {
+    if (method === 'Runtime.evaluate') return { result: { value: { failClosed: false, totalNodes: 5, candCount: 1, layoutRects: [] } } };
+    if (method === 'DOM.getDocument') return { root: treeUpper };
+    if (method === 'DOM.getBoxModel') throw new Error('Could not compute box model.');
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { clientWidth: 800, clientHeight: 600, scale: 1, offsetX: 0, offsetY: 0 } };
+    if (method === 'Page.captureScreenshot') return { data: minimalJpegB64 };
+    return {};
+  };
+  const resNoBox = await instNoBox._captureAnnotatedBaseImpl('t2', { dpr: 1 });
+  assert.equal(resNoBox.failClosedAll, false, '无渲染盒协议错误应安全跳过并允许正常截帧');
 });
 
 console.log(`\ncheck-r347-visual-annotations: ${passed} passed, ${failed} failed`);

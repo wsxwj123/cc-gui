@@ -318,7 +318,13 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
     if (!masked || masked.failClosed || !masked.cleanBaseBlob) {
       return { failClosed: true };
     }
-    return { cleanBaseBlob: masked.cleanBaseBlob };
+    return {
+      cleanBaseBlob: masked.cleanBaseBlob,
+      cleanBaseWidth: masked.cleanBaseWidth,
+      cleanBaseHeight: masked.cleanBaseHeight,
+      viewportWidth: masked.viewportWidth,
+      viewportHeight: masked.viewportHeight,
+    };
   }, []);
 
   const currentTabInfo = useMemo(

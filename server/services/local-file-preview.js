@@ -186,6 +186,64 @@ function isHighRiskCredentialFileName(fileName) {
   return false;
 }
 
+/** 常量时间校验 64 位小写 hex 预览令牌（先格式校验防 timingSafeEqual RangeError）。 */
+function timingSafeEqualToken(rawToken, tokenBuf) {
+  if (typeof rawToken !== 'string' || !TOKEN_HEX_64_RE.test(rawToken) || !Buffer.isBuffer(tokenBuf)) {
+    return false;
+  }
+  const givenBuf = Buffer.from(rawToken, 'ascii');
+  if (givenBuf.length !== tokenBuf.length) return false;
+  return crypto.timingSafeEqual(givenBuf, tokenBuf);
+}
+
+/**
+ * 统一的相对路径段与最终文件安全校验（逻辑路径与软链解引用真实路径复用同一标准）：
+ * - 全段校验非法字符、SENSITIVE_HIDDEN_DIRS 与 Windows 保留设备名；
+ * - checkFinalFile=true 时额外校验最终文件名高危凭据黑名单与 24 项 STATIC_ALLOWED_EXT_MIME 白名单。
+ */
+function validateRelativePathSegments(segs, { checkFinalFile = false } = {}) {
+  if (!Array.isArray(segs) || segs.length === 0) {
+    return { ok: false, error: '请求路径为空' };
+  }
+  for (let i = 0; i < segs.length; i += 1) {
+    const seg = segs[i];
+    if (
+      typeof seg !== 'string'
+      || !seg
+      || seg === '.'
+      || seg === '..'
+      || seg.includes('/')
+      || seg.includes('\\')
+      || seg.includes('\0')
+      || seg.includes(':')
+      || CTRL_CHAR_RE.test(seg)
+    ) {
+      return { ok: false, error: '请求路径包含非法路径段' };
+    }
+    const lowerSeg = seg.toLowerCase();
+    if (SENSITIVE_HIDDEN_DIRS.has(lowerSeg)) {
+      return { ok: false, error: '禁止访问敏感隐藏目录' };
+    }
+    const winTrimmed = seg.replace(/[. ]+$/g, '');
+    const winBase = winTrimmed.split('.')[0].replace(/[. ]+$/g, '');
+    if (!winTrimmed || WIN_RESERVED_BASE_RE.test(winBase)) {
+      return { ok: false, error: '禁止访问保留设备名' };
+    }
+  }
+  if (!checkFinalFile) {
+    return { ok: true };
+  }
+  const fileName = segs[segs.length - 1];
+  if (isHighRiskCredentialFileName(fileName)) {
+    return { ok: false, error: '禁止访问高危凭据或配置文件' };
+  }
+  const ext = path.extname(fileName).toLowerCase();
+  if (!ext || !Object.prototype.hasOwnProperty.call(STATIC_ALLOWED_EXT_MIME, ext)) {
+    return { ok: false, error: '该文件扩展名不在允许的静态预览白名单内' };
+  }
+  return { ok: true, contentType: STATIC_ALLOWED_EXT_MIME[ext] };
+}
+
 function isLoopbackRemoteAddress(addr) {
   if (typeof addr !== 'string' || !addr) return false;
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
@@ -327,11 +385,7 @@ async function handleStaticRequest(rec, req, res) {
   const rawRelEncoded = afterPrefix.slice(slashIdx + 1);
 
   // 4) 先严格校验 64 位小写 hex 长度与字符集，再以 crypto.timingSafeEqual 常量时间比对（防 RangeError）
-  if (!TOKEN_HEX_64_RE.test(rawToken)) {
-    return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '预览令牌无效');
-  }
-  const givenBuf = Buffer.from(rawToken, 'ascii');
-  if (givenBuf.length !== rec.tokenBuf.length || !crypto.timingSafeEqual(givenBuf, rec.tokenBuf)) {
+  if (!timingSafeEqualToken(rawToken, rec.tokenBuf)) {
     return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '预览令牌校验失败');
   }
 
@@ -349,7 +403,7 @@ async function handleStaticRequest(rec, req, res) {
     return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '请求路径包含非法编码或字符');
   }
 
-  // 6) 逐段解码与安全黑名单拦截（敏感隐藏目录、高危凭据、Windows 保留名）
+  // 6-7) 逐段解码 + 敏感隐藏目录/高危凭据/保留名 + 24 项前端静态扩展名白名单校验（不触盘，消除存在性侧信道）
   const rawSegs = rawRelEncoded.split('/');
   const decodedSegs = [];
   for (let i = 0; i < rawSegs.length; i += 1) {
@@ -363,43 +417,14 @@ async function handleStaticRequest(rec, req, res) {
     } catch {
       return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '请求路径编码无效');
     }
-    if (
-      !seg
-      || seg === '.'
-      || seg === '..'
-      || seg.includes('/')
-      || seg.includes('\\')
-      || seg.includes('\0')
-      || seg.includes(':')
-      || CTRL_CHAR_RE.test(seg)
-    ) {
-      return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '请求路径包含非法路径段');
-    }
-    const lowerSeg = seg.toLowerCase();
-    if (SENSITIVE_HIDDEN_DIRS.has(lowerSeg)) {
-      return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '禁止访问敏感隐藏目录');
-    }
-    const winTrimmed = seg.replace(/[. ]+$/g, '');
-    const winBase = winTrimmed.split('.')[0].replace(/[. ]+$/g, '');
-    if (!winTrimmed || WIN_RESERVED_BASE_RE.test(winBase)) {
-      return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '禁止访问保留设备名');
-    }
     decodedSegs.push(seg);
   }
-
-  const fileName = decodedSegs[decodedSegs.length - 1];
-  if (isHighRiskCredentialFileName(fileName)) {
-    return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '禁止访问高危凭据或配置文件');
+  const logicalCheck = validateRelativePathSegments(decodedSegs, { checkFinalFile: true });
+  if (!logicalCheck.ok) {
+    return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', logicalCheck.error);
   }
 
-  // 7) 先校验 24 项前端静态资源扩展名白名单（不触盘，消除存在性侧信道）
-  const ext = path.extname(fileName).toLowerCase();
-  if (!ext || !Object.prototype.hasOwnProperty.call(STATIC_ALLOWED_EXT_MIME, ext)) {
-    return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '该文件扩展名不在允许的静态预览白名单内');
-  }
-  const contentType = STATIC_ALLOWED_EXT_MIME[ext];
-
-  // 8) 先逐级 lstat 中间目录段（遇软链立即 realpath 判界，越界/悬空统一 403 消除外链子目录 403/404 存在性差异），再核实目标文件
+  // 8) 先逐级 lstat 中间目录段（遇软链立即 realpath 判界并复检真实相对段敏感目录/保留名），再核实目标文件并复检真实路径全套白名单
   const pMod = process.platform === 'win32' ? path.win32 : path.posix;
   let walkDir = rec.rootDirReal;
   for (let i = 0; i < decodedSegs.length - 1; i += 1) {
@@ -423,6 +448,14 @@ async function handleStaticRequest(rec, req, res) {
       const cleanSegReal = process.platform === 'win32' ? stripWin32LongPrefix(segReal) : segReal;
       if (!isPathInsideWith(pMod, cleanSegReal, rec.rootDirReal)) {
         return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '禁止通过符号链接访问目录外资源');
+      }
+      const relSegPath = pMod.relative(rec.rootDirReal, cleanSegReal);
+      if (relSegPath) {
+        const realDirSegs = relSegPath.split(pMod.sep).filter(Boolean);
+        const segCheck = validateRelativePathSegments(realDirSegs, { checkFinalFile: false });
+        if (!segCheck.ok) {
+          return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', segCheck.error);
+        }
       }
     } else if (!segLst.isDirectory()) {
       return sendStaticError(res, 404, 'FILE_NOT_FOUND', '请求的静态资源不存在');
@@ -458,6 +491,18 @@ async function handleStaticRequest(rec, req, res) {
   if (!isPathInsideWith(pMod, cleanRealTarget, rec.rootDirReal)) {
     return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '禁止通过符号链接访问目录外资源');
   }
+
+  // 解引用后二次复检：真实目录段敏感隐藏目录/保留名、真实文件名高危凭据与 24 项静态白名单，并以真实扩展名确定 MIME
+  const relRealTarget = pMod.relative(rec.rootDirReal, cleanRealTarget);
+  if (!relRealTarget || relRealTarget === '.' || relRealTarget === '..') {
+    return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', '符号链接解析目标无效');
+  }
+  const realTargetSegs = relRealTarget.split(pMod.sep).filter(Boolean);
+  const realCheck = validateRelativePathSegments(realTargetSegs, { checkFinalFile: true });
+  if (!realCheck.ok) {
+    return sendStaticError(res, 403, 'FILE_READ_FORBIDDEN', realCheck.error);
+  }
+  const contentType = realCheck.contentType;
 
   let st;
   try {
@@ -739,7 +784,12 @@ export function findLocalFilePreviewSessionByUrl(rawUrl) {
   if (!sid) return null;
   const rec = sessions.get(sid);
   if (!rec || rec.closed) return null;
-  if (!parsed.pathname.startsWith(`${LOCAL_PREVIEW_PATH_PREFIX}${rec.token}/`)) return null;
+  if (!parsed.pathname.startsWith(LOCAL_PREVIEW_PATH_PREFIX)) return null;
+  const afterPrefix = parsed.pathname.slice(LOCAL_PREVIEW_PATH_PREFIX.length);
+  const slashIdx = afterPrefix.indexOf('/');
+  if (slashIdx <= 0) return null;
+  const rawToken = afterPrefix.slice(0, slashIdx);
+  if (!timingSafeEqualToken(rawToken, rec.tokenBuf)) return null;
   return {
     sessionId: rec.sessionId,
     origin: rec.origin,

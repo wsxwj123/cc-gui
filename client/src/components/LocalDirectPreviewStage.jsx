@@ -45,6 +45,7 @@ import {
 import { useVisualAnnotationSession } from '../hooks/useVisualAnnotationSession.js';
 import { VisualAnnotationCanvas } from './VisualAnnotationCanvas.jsx';
 import { FloatingAnnotationToolbar } from './FloatingAnnotationToolbar.jsx';
+import { sanitizePickerSvgCrop } from '../utils/htmlPreviewBridge.js';
 
 const VIEWPORT_WIDTHS = Object.freeze({
   auto: null,
@@ -282,6 +283,18 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
     try { port1Ref.current?.close?.(); } catch {}
     const ch = new MessageChannel();
     port1Ref.current = ch.port1;
+    // 接收来自受控 MessageChannel 私有端口的纯 SVG 深度净化局部裁图（仅消费已握手 port1 且经严格校验）
+    ch.port1.onmessage = (evt) => {
+      if (port1Ref.current !== ch.port1) return;
+      const d = evt?.data;
+      if (!d || typeof d !== 'object' || d.channel !== PREVIEW_CHANNEL) return;
+      if (d.type === 'picker:svg-crop') {
+        const crop = sanitizePickerSvgCrop(d);
+        if (crop) {
+          visualSessionRef.current?.attachSvgCropBySelector(crop.selector, crop.dataUrl);
+        }
+      }
+    };
     if (typeof ch.port1.start === 'function') ch.port1.start();
     try {
       iframeRef.current.contentWindow.postMessage(

@@ -7,6 +7,7 @@ import {
   canSendAnnotatedMessage,
   createContextChipId,
   getAvailableCanvasQuota,
+  resolveCanvasEscAction,
 } from '../utils/contextChips.js';
 import {
   composeAnnotatedImage,
@@ -452,9 +453,20 @@ export function useVisualAnnotationSession({
             }
           }
         }
-        if (!mountedRef.current) return;
+        const revokeOrphanCrop = () => {
+          if (cropPreviewUrl && cropPreviewUrl.startsWith('blob:')) {
+            try { URL.revokeObjectURL(cropPreviewUrl); } catch { /* ignore */ }
+          }
+        };
+        if (!mountedRef.current) {
+          revokeOrphanCrop();
+          return;
+        }
         const latest = itemsRef.current;
-        if (!latest.some((it) => it.id === id)) return;
+        if (!latest.some((it) => it.id === id)) {
+          revokeOrphanCrop();
+          return;
+        }
         const updated = latest.map((it) => (
           it.id === id ? { ...it, cropPreviewUrl: cropPreviewUrl || it.cropPreviewUrl, cropBlob: cropBlob || it.cropBlob } : it
         ));
@@ -555,9 +567,20 @@ export function useVisualAnnotationSession({
           cropBlob = cropped.blob;
         }
       }
-      if (!mountedRef.current) return;
+      const revokeOrphanCrop = () => {
+        if (cropPreviewUrl && cropPreviewUrl.startsWith('blob:')) {
+          try { URL.revokeObjectURL(cropPreviewUrl); } catch { /* ignore */ }
+        }
+      };
+      if (!mountedRef.current) {
+        revokeOrphanCrop();
+        return;
+      }
       const latest = itemsRef.current;
-      if (!latest.some((it) => it.id === id)) return;
+      if (!latest.some((it) => it.id === id)) {
+        revokeOrphanCrop();
+        return;
+      }
       const updated = latest.map((it) => (
         it.id === id ? { ...it, cropPreviewUrl: cropPreviewUrl || it.cropPreviewUrl, cropBlob: cropBlob || it.cropBlob } : it
       ));
@@ -673,41 +696,26 @@ export function useVisualAnnotationSession({
       }
 
       if (e.key !== 'Escape') return;
-      // 若页面上有弹窗灯箱打开，不抢
-      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
-      // 级别 3：芯片预览浮层优先关闭
-      if (document.querySelector('[data-cgui-chip-popover="1"]')) return;
+      const action = resolveCanvasEscAction({
+        hasModalDialog: Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')),
+        hasPendingText: Boolean(pendingTextRef.current),
+        hasActiveBubble: Boolean(activeItemIdRef.current),
+        hasChipPopover: Boolean(document.querySelector('[data-cgui-chip-popover="1"]')),
+        hasActiveTool: activeToolRef.current !== null,
+        toolbarOpen: Boolean(toolbarOpenRef.current),
+      });
+      if (!action) return;
 
-      // 级别 2：就地批注气泡或画布 T 输入框
-      if (pendingTextRef.current) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation?.();
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
+      if (action === 'close-text') {
         setPendingTextAnchor(null);
-        return;
-      }
-      if (activeItemIdRef.current) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation?.();
+      } else if (action === 'close-bubble') {
         setActiveItemId(null);
-        return;
-      }
-
-      // 级别 4：取消激活工具回纯浏览态
-      if (activeToolRef.current !== null) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation?.();
+      } else if (action === 'deactivate-tool') {
         setActiveTool(null);
-        return;
-      }
-
-      // 级别 5：收起底部悬浮工具条（不穿透关右侧面板）
-      if (toolbarOpenRef.current) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation?.();
+      } else if (action === 'close-toolbar') {
         setHostSwitchNotice('');
         setToolbarOpen(false);
       }

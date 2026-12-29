@@ -19,6 +19,7 @@ import {
   CHIP_KIND_SPEC,
   basenameCrossPlatform,
   extractSafeColorSwatch,
+  shouldChipPopoverHandleEsc,
 } from '../utils/contextChips.js';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 
@@ -93,14 +94,19 @@ export function ComposerContextChips({ permKey }) {
   }, [activeChip]);
 
   // 5 级单层 Esc 第 3 级：浮层打开态按非组字 Esc 仅关芯片浮层，绝不穿透退出画布工具或关面板；
-  // 若更高优先级（第 1/2 级）画布就地批注气泡或 T 文字输入框可见，主动避让由画布层先消费
+  // 若模态弹窗或更高优先级（第 2 级）画布就地批注气泡/T 文字输入框可见，主动避让由对应层先消费
   useEffect(() => {
     if (!activeChip) return undefined;
     const onEsc = (e) => {
       if (e.key !== 'Escape' || isImeKeydown(e)) return;
-      if (document.querySelector('[data-testid="visual-anno-bubble"], [data-testid="visual-anno-text-input"]')) {
-        return;
-      }
+      const shouldHandle = shouldChipPopoverHandleEsc({
+        hasModalDialog: Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')),
+        hasCanvasBubbleOrText: Boolean(
+          document.querySelector('[data-testid="visual-anno-bubble"], [data-testid="visual-anno-text-input"]'),
+        ),
+        hasActiveChip: true,
+      });
+      if (!shouldHandle) return;
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation?.();

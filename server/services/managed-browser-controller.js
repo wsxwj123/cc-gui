@@ -1237,7 +1237,8 @@ export function collectCdpFallbackSensitiveBoxIds(rootNode, {
           const attrs = hasAttrs ? attrMapOf(n) : Object.create(null);
           const isContentEditable = Object.prototype.hasOwnProperty.call(attrs, 'contenteditable')
             && String(attrs.contenteditable).toLowerCase() !== 'false';
-          if (lname === 'input' && (attrs.type === 'password' || attrs.type === 'hidden')) {
+          const inputType = lname === 'input' ? String(attrs.type || '').trim().toLowerCase() : '';
+          if (lname === 'input' && (inputType === 'password' || inputType === 'hidden')) {
             isSensForm = true;
           } else if (lname === 'input' || lname === 'textarea' || isContentEditable) {
             isSensForm = Boolean(
@@ -3766,15 +3767,24 @@ export class ManagedBrowserInstance {
       }
 
       // 对主帧闭合 Shadow 宿主、跨源 iframe 及子帧敏感兜底对应的外层 iframe 分批并发拉取 DOM.getBoxModel（与 getBoundingClientRect 同属 layout-viewport 坐标）
+      // 仅对明确无渲染盒的 CDP 协议错误安全跳过；任何超时或 CDP/传输异常强制 Fail-Closed
+      const NO_LAYOUT_BOX_RE = /Could not compute box model|Node does not have a layout object/i;
       const uniqBoxIds = [...new Set(extraBoxIds)];
       const BATCH_SIZE = 16;
       for (let i = 0; i < uniqBoxIds.length; i += BATCH_SIZE) {
         if (leftMs() <= 80) return failClosed();
         const batch = uniqBoxIds.slice(i, i + BATCH_SIZE);
         const timeoutMs = Math.max(50, Math.min(leftMs(), 300));
+        let batchFailed = false;
         const models = await Promise.all(
-          batch.map((bid) => this.sendCdp('DOM.getBoxModel', { backendNodeId: bid }, tab.sessionId, timeoutMs).catch(() => null)),
+          batch.map((bid) => this.sendCdp('DOM.getBoxModel', { backendNodeId: bid }, tab.sessionId, timeoutMs).catch((err) => {
+            const msg = String(err?.message || err || '');
+            if (NO_LAYOUT_BOX_RE.test(msg)) return null;
+            batchFailed = true;
+            return null;
+          })),
         );
+        if (batchFailed) return failClosed();
         for (const bm of models) {
           const q = bm?.model?.border || bm?.model?.content;
           if (Array.isArray(q) && q.length >= 8) {

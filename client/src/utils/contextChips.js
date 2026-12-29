@@ -402,3 +402,42 @@ export function serializeDraftChipsMirror(chips) {
   }
   return json;
 }
+
+/**
+ * B03 5 级单层 Esc 退场仲裁（画布会话侧）：
+ * 严格遵循 级别 1(IME，由调用方前置判断) > 级别 2(画布就地气泡 / T 文字框) > 级别 3(芯片预览浮层避让) > 级别 4(当前激活工具) > 级别 5(底部悬浮工具条)。
+ * 返回 'close-text' | 'close-bubble' | 'deactivate-tool' | 'close-toolbar' | null。
+ */
+export function resolveCanvasEscAction({
+  hasModalDialog = false,
+  hasPendingText = false,
+  hasActiveBubble = false,
+  hasChipPopover = false,
+  hasActiveTool = false,
+  toolbarOpen = false,
+} = {}) {
+  if (hasModalDialog) return null;
+  // 级别 2：优先关闭画布就地 T 文字输入框或批注气泡（绝不因芯片浮层并存而死锁）
+  if (hasPendingText) return 'close-text';
+  if (hasActiveBubble) return 'close-bubble';
+  // 级别 3：若芯片预览浮层打开，避让交由芯片浮层关闭，不穿透退出画布工具
+  if (hasChipPopover) return null;
+  // 级别 4：退出当前激活工具回纯浏览态
+  if (hasActiveTool) return 'deactivate-tool';
+  // 级别 5：收起底部悬浮工具条（不穿透关闭右侧面板）
+  if (toolbarOpen) return 'close-toolbar';
+  return null;
+}
+
+/**
+ * B03 5 级单层 Esc 退场仲裁（芯片预览浮层侧）：
+ * 仅在无模态弹窗且无更高优先级（级别 2）画布气泡 / T 文字框时消费 Esc 关闭芯片浮层。
+ */
+export function shouldChipPopoverHandleEsc({
+  hasModalDialog = false,
+  hasCanvasBubbleOrText = false,
+  hasActiveChip = false,
+} = {}) {
+  if (!hasActiveChip || hasModalDialog || hasCanvasBubbleOrText) return false;
+  return true;
+}
