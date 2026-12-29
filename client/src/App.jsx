@@ -309,8 +309,8 @@ import {
   Search, Hash, Layers, BarChart3, ArrowLeft, Plus,
   RefreshCw, Activity, Settings, Server, GitBranch, GitMerge, FileDiff, Check, Copy, Wrench, X,
   Sun, Moon, Monitor, Bot, History, Loader2, Shield, FolderTree, Terminal,
-  Archive, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
-  Menu, SquarePen, Cpu, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
+  ArchiveBoxDown, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
+  Menu, SquarePen, Cpu, Circle, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
   Download, ClipboardCopy, LayoutGrid, MoreHorizontal, MoreVertical, Star, Puzzle, Package, LogOut,
   Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock, Globe,
 } from './components/Icon.jsx';
@@ -2748,7 +2748,7 @@ export function DeleteButton({ onConfirm, onArmedChange }) {
 // r13-p2-1:memo 化 —— 侧栏一次刷新会重渲全部会话行(展开多组时上百个),流式期间
 // 持续发生 = 按钮迟滞与点击丢失。props 全是 primitive + 身份稳定的 session/回调
 // (回调由 UnifiedSidebar 经 ref 绑定成跨渲染稳定身份,否则 memo 恒失效)。
-export const SessionItem = React.memo(function SessionItem({ session, isSelected, onSelect, onFork, onArchive, onDelete, forking, running, pinned, onTogglePin, selMode = false, checked = false, onToggleSelect = null, projectLabel = '' }) {
+export const SessionItem = React.memo(function SessionItem({ session, isSelected, onSelect, onFork, onArchive, onDelete, onToggleUnread, onOpenSplit, forking, running, pinned, onTogglePin, selMode = false, checked = false, onToggleSelect = null, projectLabel = '' }) {
   const [expanded, setExpanded] = useState(false);
   const customTitle = useStore((s) => s.customTitles[session.sessionId]);
   const autoTitle = useStore((s) => s.autoTitles[session.sessionId]);
@@ -2759,6 +2759,14 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
   const pinModel = useStore((s) => s.modelBySession[session.sessionId]);
   // r151b:该会话待处理的跨会话消息条数(只数 pending;总开关关 / 0 条时为 0,不渲染徽标)
   const xsUnread = useXsSessionPending(session.sessionId);
+  const isUnread = useSyncExternalStore(
+    subscribeDots,
+    () => {
+      void getDotsVersion();
+      return !!session.sessionId && completionTracker.has(session.sessionId);
+    },
+    () => false,
+  );
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState('');
   const [menuOpen, setMenuOpen] = useState(false); // r11-p3-3:⋯ 菜单(开着时操作钮保持可见)
@@ -2937,11 +2945,11 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
                 e.stopPropagation();
                 onArchive(session);
               }}
-              aria-label={isArchived ? '取消归档' : '归档会话'}
-              title={isArchived ? '取消归档' : '归档会话'}
+              aria-label={isArchived ? '取消归档' : '归档对话'}
+              title={isArchived ? '取消归档' : '归档对话'}
               className="hidden md:inline-flex items-center justify-center w-6 h-6 rounded-md text-ink-muted hover:text-ink hover:bg-canvas-deep/60 transition-colors shrink-0"
             >
-              {isArchived ? <ArchiveRestore size={13} /> : <Archive size={13} />}
+              {isArchived ? <ArchiveRestore size={13} /> : <ArchiveBoxDown size={13} />}
             </button>
             <button
               type="button"
@@ -2981,16 +2989,32 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
               {[
                 { act: 'pin', icon: <Pin size={12} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />, label: pinned ? '取消置顶' : '置顶到列表最前', disabled: isDraft, run: () => onTogglePin?.(session) },
                 { act: 'rename', icon: <Pencil size={12} className="text-ink-faint" />, label: '重命名', disabled: isDraft, run: () => startRename() },
+                {
+                  act: 'unread',
+                  icon: isUnread ? <CheckCircle2 size={12} className="text-accent" /> : <Circle size={12} className="text-ink-faint" />,
+                  label: isUnread ? '标记为已读' : '标记为未读',
+                  disabled: isDraft,
+                  run: () => {
+                    if (onToggleUnread) {
+                      onToggleUnread(session);
+                    } else if (isUnread) {
+                      completionTracker.markRead(session.sessionId);
+                    } else {
+                      completionTracker.markManualUnread(session.sessionId, session.projectHash, { isSelected });
+                    }
+                  },
+                },
+                { act: 'split', icon: <Columns2 size={12} className="text-ink-faint" />, label: '分屏打开', disabled: isDraft, vis: 'hidden md:flex', run: () => onOpenSplit?.(session) },
                 { act: 'fork', icon: <GitBranch size={12} className={forking ? 'text-accent animate-spin' : 'text-ink-faint'} />, label: '分支会话', disabled: forking, run: () => onFork(session) },
-                { act: 'archive', icon: isArchived ? <ArchiveRestore size={12} className="text-accent" /> : <Archive size={12} className="text-ink-faint" />, label: isArchived ? '取消归档' : '收纳到归档页', run: () => onArchive(session) },
+                { act: 'archive', icon: isArchived ? <ArchiveRestore size={12} className="text-accent" /> : <ArchiveBoxDown size={12} className="text-ink-faint" />, label: isArchived ? '取消归档' : '收纳到归档页', vis: 'flex md:hidden', run: () => onArchive(session) },
               ].map((it) => (
                 <button
-                  key={it.label}
+                  key={it.act}
                   role="menuitem"
                   data-testid={`session-actions-${it.act}`}
                   disabled={it.disabled}
                   onClick={(e) => { e.stopPropagation(); setMenuOpen(false); it.run(); }}
-                  className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[0.8125rem] text-ink-soft font-body hover:bg-canvas-warm disabled:opacity-40 transition-colors"
+                  className={`w-full ${it.vis || 'flex'} items-center gap-2 px-2.5 py-1.5 text-left text-[0.8125rem] text-ink-soft font-body hover:bg-canvas-warm disabled:opacity-40 transition-colors`}
                 >
                   {it.icon}{it.label}
                 </button>
@@ -3004,7 +3028,7 @@ export const SessionItem = React.memo(function SessionItem({ session, isSelected
                   const ok = await confirmDialog('删除该会话的本地历史记录？操作不可恢复。', { danger: true, confirmText: '删除', detail: '该会话的会话记录备份(.histbak 等)也会一并删除,删了找不回。\n子代理的对话记录和另存的工具输出也会一并删除。' });
                   if (ok) onDelete(session);
                 }}
-                className="w-full flex items-center gap-2 px-2.5 py-1.5 text-left text-[0.8125rem] text-error font-body hover:bg-error-subtle/60 border-t border-canvas-deep/40 mt-1 pt-1.5 transition-colors"
+                className="w-full flex md:hidden items-center gap-2 px-2.5 py-1.5 text-left text-[0.8125rem] text-error font-body hover:bg-error-subtle/60 border-t border-canvas-deep/40 mt-1 pt-1.5 transition-colors"
               >
                 <Trash2 size={12} />删除会话
               </button>

@@ -66,11 +66,39 @@ function wrap(semantic, Orig) {
   return SkinnableIcon;
 }
 
+function L_ArchiveBoxDown({ size = 24, strokeWidth = 1.75, color = 'currentColor', absoluteStrokeWidth, className, ...rest }) {
+  const sw = absoluteStrokeWidth ? (Number(strokeWidth) * 24) / Number(size) : strokeWidth;
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke={color}
+      strokeWidth={sw}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      data-icon="archive-box-down"
+      className={className}
+      aria-hidden="true"
+      {...rest}
+    >
+      <path d="M5.5 4h13l2 4.5H3.5L5.5 4Z" />
+      <path d="M3.5 8.5h17V18a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V8.5Z" />
+      <line x1="12" y1="11.25" x2="12" y2="16.75" />
+      <polyline points="9.25 14.25 12 17 14.75 14.25" />
+    </svg>
+  );
+}
+L_ArchiveBoxDown.displayName = 'ArchiveBoxDown';
+
 export const Activity = wrap(null, L_Activity);
 export const AlertCircle = wrap(null, L_AlertCircle);
 export const AlertTriangle = wrap("warning", L_AlertTriangle);
 export const AppWindow = wrap(null, L_AppWindow);
 export const Archive = wrap("archive", L_Archive);
+export const ArchiveBoxDown = wrap(null, L_ArchiveBoxDown);
 export const ArchiveRestore = wrap(null, L_ArchiveRestore);
 export const ArrowDownToLine = wrap(null, L_ArrowDownToLine);
 export const ArrowLeft = wrap(null, L_ArrowLeft);
