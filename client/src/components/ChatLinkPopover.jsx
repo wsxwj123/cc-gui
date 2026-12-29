@@ -312,19 +312,6 @@ export function MarkdownLink({ href, basePath = '', children }) {
       );
       const jumpNonce = createLinkEventNonce();
 
-      // 已在右侧打开的同一合法文件且带 #L 行号时，立即同步响应行号高亮（零延迟），同时后台仍强制执行后端安全复检
-      if (isSameActiveFile && resolved.hasLineFragment && resolved.startLine) {
-        window.dispatchEvent(new CustomEvent('cgui:files-jump-line', {
-          detail: {
-            path: resolved.targetPath,
-            startLine: resolved.startLine,
-            endLine: resolved.endLine,
-            hasLineFragment: true,
-            nonce: jumpNonce,
-          },
-        }));
-      }
-
       let prefetchedPreview = null;
       try {
         const qs = new URLSearchParams({
@@ -358,6 +345,23 @@ export function MarkdownLink({ href, basePath = '', children }) {
         return;
       }
 
+      // 已打开的同一合法文件且带 #L 行号：后端 HEAD 复检通过后再派发行号跳行事件，杜绝已删/失效文件先闪跳再报错
+      if (isSameActiveFile && resolved.hasLineFragment && resolved.startLine) {
+        window.dispatchEvent(new CustomEvent('cgui:open-panel', {
+          detail: { id: 'files', panel: 'files', forceOpen: true },
+        }));
+        window.dispatchEvent(new CustomEvent('cgui:files-jump-line', {
+          detail: {
+            path: resolved.targetPath,
+            startLine: resolved.startLine,
+            endLine: resolved.endLine,
+            hasLineFragment: true,
+            nonce: jumpNonce,
+          },
+        }));
+        return;
+      }
+
       const detail = {
         path: resolved.targetPath,
         projectPath: resolved.workspaceRoot,
@@ -382,6 +386,12 @@ export function MarkdownLink({ href, basePath = '', children }) {
         data-link-kind="local-file"
         data-file-category={iconSpec.category}
         onClick={(e) => { void handleLocalClick(e); }}
+        onAuxClick={(e) => {
+          if (e.button === 1) {
+            e.preventDefault();
+            void handleLocalClick(e);
+          }
+        }}
         title={classified.filePath}
         className="cgui-local-file-link"
       >

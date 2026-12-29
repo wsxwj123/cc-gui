@@ -26,6 +26,7 @@ import {
   injectHtmlPreviewPrefix,
   sanitizeAccentColor,
   sanitizePickerAnchorRect,
+  sanitizePickerBadgesRects,
   sanitizePickerHover,
   sanitizePickerSelection,
 } from '../utils/htmlPreviewBridge.js';
@@ -363,13 +364,35 @@ export function PreviewIframe({
   inlineComments = null,
   commentMeta = null,
 }) {
+  const containerRef = useRef(null);
   const frameRef = useRef(null);
   const [errors, setErrors] = useState([]);
   const sigs = useRef(new Set());
   const [selectedElement, setSelectedElement] = useState(null);
   const [hoverInfo, setHoverInfo] = useState(null);
+  const [badgeRects, setBadgeRects] = useState([]);
+  const [vpSize, setVpSize] = useState({ w: 600, h: 400 });
+  const plusHoveredRef = useRef(false);
+  const hoverClearTimerRef = useRef(null);
 
   const canAnnotate = Boolean(enableHtmlPicker && inlineComments);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return undefined;
+    const syncSize = () => {
+      const w = el.clientWidth || 600;
+      const h = el.clientHeight || 400;
+      setVpSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    syncSize();
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(syncSize);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    return undefined;
+  }, []);
 
   // 挂载身份令牌：仅内容/沙箱模式/刷新键变化时新建；切换 annotateEnabled 不重建 iframe
   const mountToken = useMemo(
@@ -399,8 +422,7 @@ export function PreviewIframe({
     } else {
       const upNonce = generateBridgeNonce();
       const downNonce = generateBridgeNonce();
-      const accentColor = readThemeAccentColor();
-      const pickerScript = buildLocalHtmlPickerScript({ upNonce, downNonce, accentColor });
+      const pickerScript = buildLocalHtmlPickerScript({ upNonce, downNonce });
       const cspMeta = strictSandbox
         ? `<meta http-equiv="Content-Security-Policy" content="${DRAWER_STRICT_CSP}">`
         : '';
@@ -472,6 +494,23 @@ export function PreviewIframe({
     }
   }, []);
 
+  const clearHoverClearTimer = useCallback(() => {
+    if (hoverClearTimerRef.current) {
+      clearTimeout(hoverClearTimerRef.current);
+      hoverClearTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHoverClear = useCallback((delayMs = 160) => {
+    clearHoverClearTimer();
+    hoverClearTimerRef.current = setTimeout(() => {
+      hoverClearTimerRef.current = null;
+      if (!plusHoveredRef.current) {
+        setHoverInfo(null);
+      }
+    }, delayMs);
+  }, [clearHoverClearTimer]);
+
   const closeActivePort = useCallback(() => {
     const port = port1Ref.current;
     port1Ref.current = null;
@@ -491,9 +530,12 @@ export function PreviewIframe({
     boundRef.current = false;
     pongVerifiedRef.current = false;
     lastSelectRef.current = { selector: '', ts: 0 };
+    plusHoveredRef.current = false;
+    clearHoverClearTimer();
     setSelectedElement(null);
     setHoverInfo(null);
-  }, [clearPingTimer, closeActivePort]);
+    setBadgeRects([]);
+  }, [clearPingTimer, clearHoverClearTimer, closeActivePort]);
 
   const sendToFrame = useCallback((msg) => {
     if (fuseTrippedRef.current || !boundRef.current || !port1Ref.current || !expectedDownNonceRef.current) {
@@ -593,6 +635,9 @@ export function PreviewIframe({
               clearPingTimer();
               activePingTokenRef.current = null;
               pongVerifiedRef.current = true;
+              if (targetBadgeItemsRef.current.length > 0) {
+                sendToFrame({ type: 'html-picker:sync-badges', items: targetBadgeItemsRef.current });
+              }
             }
             return;
           }
@@ -601,7 +646,22 @@ export function PreviewIframe({
           if (!pongVerifiedRef.current) return;
 
           if (msg.type === 'html-picker:hover') {
+            if (msg.payload == null) {
+              if (msg.reason === 'leave') {
+                if (!plusHoveredRef.current) scheduleHoverClear(160);
+              } else if (!plusHoveredRef.current) {
+                clearHoverClearTimer();
+                setHoverInfo(null);
+              }
+              return;
+            }
+            clearHoverClearTimer();
             setHoverInfo(sanitizePickerHover(msg.payload));
+            return;
+          }
+
+          if (msg.type === 'html-picker:badges-rects') {
+            setBadgeRects(sanitizePickerBadgesRects(msg.payload));
             return;
           }
 
@@ -633,8 +693,7 @@ export function PreviewIframe({
 
         try { port.start(); } catch {}
 
-        // 同步下发主题色、当前标注开关与既有 #N 徽标
-        sendToFrame({ type: 'html-picker:set-theme', accentColor: readThemeAccentColor() });
+        // 同步下发当前标注开关与既有 #N 徽标请求（全部可视化浮层在宿主物理隔离层渲染）
         sendToFrame({ type: 'html-picker:set-mode', enabled: annotateEnabledRef.current });
         sendToFrame({ type: 'html-picker:sync-badges', items: targetBadgeItemsRef.current });
 
@@ -650,6 +709,7 @@ export function PreviewIframe({
     return () => {
       window.removeEventListener('message', onMsg);
       clearPingTimer();
+      clearHoverClearTimer();
       closeActivePort();
       expectedUpNonceRef.current = null;
       expectedDownNonceRef.current = null;
@@ -657,11 +717,12 @@ export function PreviewIframe({
       boundRef.current = false;
       pongVerifiedRef.current = false;
     };
-  }, [clearPingTimer, closeActivePort, sendToFrame, startPingProbe]);
+  }, [clearPingTimer, clearHoverClearTimer, closeActivePort, scheduleHoverClear, sendToFrame, startPingProbe]);
 
   // 每次新 iframe 挂载前同步复位状态机并锁定新一对 nonce
   useLayoutEffect(() => {
     clearPingTimer();
+    clearHoverClearTimer();
     closeActivePort();
     hasBoundOnceRef.current = false;
     fuseTrippedRef.current = false;
@@ -670,15 +731,18 @@ export function PreviewIframe({
     preBindLoadSeenRef.current = false;
     boundLoadCountRef.current = 0;
     activePingTokenRef.current = null;
+    plusHoveredRef.current = false;
     expectedUpNonceRef.current = mountRecord.upNonce;
     expectedDownNonceRef.current = mountRecord.downNonce;
     setErrors([]);
     sigs.current = new Set();
     setSelectedElement(null);
     setHoverInfo(null);
+    setBadgeRects([]);
 
     return () => {
       clearPingTimer();
+      clearHoverClearTimer();
       closeActivePort();
       expectedUpNonceRef.current = null;
       expectedDownNonceRef.current = null;
@@ -686,7 +750,7 @@ export function PreviewIframe({
       boundRef.current = false;
       pongVerifiedRef.current = false;
     };
-  }, [mountRecord.mountKey, mountRecord.upNonce, mountRecord.downNonce, clearPingTimer, closeActivePort]);
+  }, [mountRecord.mountKey, mountRecord.upNonce, mountRecord.downNonce, clearPingTimer, clearHoverClearTimer, closeActivePort]);
 
   // 切换标注开关仅走 port1 的 set-mode，绝不重建 iframe
   useEffect(() => {
@@ -694,15 +758,23 @@ export function PreviewIframe({
     sendToFrame({ type: 'html-picker:set-mode', enabled: active });
     if (!active) {
       lastSelectRef.current = { selector: '', ts: 0 };
+      plusHoveredRef.current = false;
+      clearHoverClearTimer();
       setSelectedElement(null);
       setHoverInfo(null);
       sendToFrame({ type: 'html-picker:set-active', selector: '' });
     }
-  }, [canAnnotate, annotateEnabled, sendToFrame]);
+  }, [canAnnotate, annotateEnabled, clearHoverClearTimer, sendToFrame]);
 
-  // 同步当前目标 #N 徽标至子帧 Closed Shadow DOM
+  // 同步当前目标 #N 徽标查询至子帧，由子帧回传纯数值坐标交宿主物理隔离覆盖层渲染
   useEffect(() => {
-    if (!canAnnotate) return;
+    if (!canAnnotate) {
+      setBadgeRects([]);
+      return;
+    }
+    if (targetBadgeItems.length === 0) {
+      setBadgeRects([]);
+    }
     sendToFrame({ type: 'html-picker:sync-badges', items: targetBadgeItems });
   }, [canAnnotate, targetBadgeItems, sendToFrame]);
 
@@ -755,8 +827,53 @@ export function PreviewIframe({
     return { top: `${Math.round(top)}px`, left: `${Math.round(left)}px` };
   }, [selectedElement]);
 
+  const accentColor = canAnnotate ? readThemeAccentColor() : '#2563eb';
+  const overlayW = Math.max(120, vpSize.w || 600);
+  const overlayH = Math.max(120, vpSize.h || 400);
+
+  const hoverGeometry = useMemo(() => {
+    if (!canAnnotate || !annotateEnabled || !hoverInfo || !hoverInfo.rect) return null;
+    const r = hoverInfo.rect;
+    const right = r.left + r.width;
+    const bottom = r.top + r.height;
+    const pillTop = r.top - 24 >= 4 ? r.top - 24 : Math.min(overlayH - 24, bottom + 4);
+    const pillLeft = Math.max(4, Math.min(r.left, overlayW - 180));
+    const btnSize = 24;
+    let plusLeft = right - btnSize + 4;
+    if (plusLeft + btnSize > overlayW - 4) plusLeft = overlayW - btnSize - 4;
+    if (plusLeft < 4) plusLeft = 4;
+    let plusTop = r.top - 10;
+    if (plusTop < 4) plusTop = Math.max(4, r.top + 2);
+    if (plusTop + btnSize > overlayH - 4) plusTop = Math.max(4, overlayH - btnSize - 4);
+    return {
+      box: { top: r.top, left: r.left, width: r.width, height: r.height },
+      pill: { top: pillTop, left: pillLeft },
+      plus: { top: plusTop, left: plusLeft },
+    };
+  }, [canAnnotate, annotateEnabled, hoverInfo, overlayW, overlayH]);
+
+  const handleContainerPointerLeave = useCallback(() => {
+    plusHoveredRef.current = false;
+    clearHoverClearTimer();
+    setHoverInfo(null);
+  }, [clearHoverClearTimer]);
+
+  const handlePlusClick = useCallback((e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!hoverInfo) return;
+    sendToFrame({
+      type: 'html-picker:select-hovered',
+      selector: hoverInfo.selector || '',
+    });
+  }, [hoverInfo, sendToFrame]);
+
   return (
-    <div className={`relative w-full ${fullscreen ? 'h-full' : 'h-[400px]'}`}>
+    <div
+      ref={containerRef}
+      onPointerLeave={handleContainerPointerLeave}
+      className={`relative w-full ${fullscreen ? 'h-full' : 'h-[400px]'}`}
+    >
       <iframe
         ref={frameRef}
         key={mountRecord.mountKey}
@@ -766,12 +883,81 @@ export function PreviewIframe({
         onLoad={handleIframeLoad}
         className="w-full h-full bg-white border-0 block"
       />
-      {canAnnotate && annotateEnabled && hoverInfo && (
+      {canAnnotate && (badgeRects.length > 0 || hoverGeometry) && (
         <div
-          data-testid="html-annotate-hover-info"
-          className="pointer-events-none absolute left-2 bottom-2 z-10 px-2 py-0.5 rounded bg-[#231f1b]/90 border border-[#3a342b] text-[0.6875rem] font-mono text-[#f5efe4] shadow-popover max-w-[calc(100%-1rem)] truncate"
+          data-testid="html-annotate-overlay"
+          className="pointer-events-none absolute inset-0 z-10 overflow-hidden"
         >
-          {hoverInfo.label} · {hoverInfo.width}×{hoverInfo.height}
+          {badgeRects.map((b) => {
+            const top = Math.max(2, Math.min(overlayH - 22, b.rect.top - 8));
+            const left = Math.max(2, Math.min(overlayW - 30, b.rect.left - 8));
+            return (
+              <div
+                key={`${b.index}:${b.selector}`}
+                data-testid="html-annotate-badge"
+                style={{ top: `${Math.round(top)}px`, left: `${Math.round(left)}px`, backgroundColor: accentColor }}
+                className="pointer-events-none absolute min-w-[20px] h-[18px] px-[5px] rounded-full text-white border-[1.5px] border-white font-mono text-[11px] font-bold leading-[15px] text-center shadow-sm"
+              >
+                #{b.index}
+              </div>
+            );
+          })}
+          {hoverGeometry && hoverInfo && (
+            <>
+              <div
+                data-testid="html-annotate-box"
+                style={{
+                  top: `${Math.round(hoverGeometry.box.top)}px`,
+                  left: `${Math.round(hoverGeometry.box.left)}px`,
+                  width: `${Math.round(hoverGeometry.box.width)}px`,
+                  height: `${Math.round(hoverGeometry.box.height)}px`,
+                  borderColor: accentColor,
+                  backgroundColor: 'rgba(37, 99, 235, 0.08)',
+                }}
+                className="pointer-events-none absolute box-border border-2 rounded"
+              />
+              <div
+                data-testid="html-annotate-label"
+                style={{
+                  top: `${Math.round(hoverGeometry.pill.top)}px`,
+                  left: `${Math.round(hoverGeometry.pill.left)}px`,
+                  backgroundColor: accentColor,
+                }}
+                className="pointer-events-none absolute px-1.5 py-0.5 rounded text-white font-mono text-[11px] font-semibold leading-[1.3] whitespace-nowrap max-w-[260px] truncate shadow-popover"
+              >
+                {hoverInfo.label} · {hoverInfo.width}×{hoverInfo.height}
+              </div>
+              <button
+                type="button"
+                data-testid="html-annotate-plus"
+                aria-label="添加元素评论"
+                title="添加元素评论"
+                onPointerEnter={() => {
+                  plusHoveredRef.current = true;
+                  clearHoverClearTimer();
+                }}
+                onPointerLeave={() => {
+                  plusHoveredRef.current = false;
+                  scheduleHoverClear(160);
+                }}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                onClick={handlePlusClick}
+                style={{
+                  top: `${Math.round(hoverGeometry.plus.top)}px`,
+                  left: `${Math.round(hoverGeometry.plus.left)}px`,
+                  width: '24px',
+                  height: '24px',
+                  backgroundColor: accentColor,
+                }}
+                className="pointer-events-auto absolute inline-flex items-center justify-center box-border rounded-md border-[1.5px] border-white text-white font-sans text-[16px] font-bold leading-none cursor-pointer shadow-popover p-0 m-0"
+              >
+                +
+              </button>
+            </>
+          )}
         </div>
       )}
       {canAnnotate && selectedElement && (

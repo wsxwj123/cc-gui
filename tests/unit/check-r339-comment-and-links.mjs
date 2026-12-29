@@ -300,36 +300,45 @@ await check('buildLocalHtmlPickerScript 可编译、字面量安全转义且源�
   assert.equal((scriptTag.match(/<\/script>/g) || []).length, 1);
   const body = scriptTag.slice('<script>'.length, -'</script>'.length);
   assert.doesNotThrow(() => new Function(body));
-  // 静态禁词检查（绝不调用未缓存的易污原语）
-  for (const banned of ['.split(', '.replace(', '.test(', 'Math.max', 'Math.min', '.outerHTML', '.innerHTML', '.innerText', '.closest(', '.attributes', '.concat(']) {
+  // 静态禁词检查（绝不调用未缓存的易污原语、零子帧 Shadow DOM、零裸 Boolean()）
+  for (const banned of [
+    '.split(', '.replace(', '.test(', 'Math.max', 'Math.min',
+    '.outerHTML', '.innerHTML', '.innerText', '.closest(', '.attributes', '.concat(',
+    'attachShadow', "mode='open'", "mode:'open'", 'mode: "open"', 'Boolean(',
+  ]) {
     assert.equal(body.includes(banned), false, `注入脚本不得包含 ${banned}`);
   }
-  assert.ok(body.includes('#2563eb'), '非法 accentColor 必须回退默认安全色');
+  assert.equal(bridge.sanitizeAccentColor('#ff0000;background:url(evil)'), '#2563eb', '非法 accentColor 必须回退默认安全色');
 });
 
-await check('buildLocalHtmlPickerScript 在原型/正则/NodeList/DOMRect/视口/Symbol.hasInstance 全覆写下仍稳健运行', () => {
+await check('buildLocalHtmlPickerScript 在原型 setter/once/Boolean/正则/NodeList/DOMRect/视口/Symbol.hasInstance 全覆写及 70 层深嵌套/只读内重激活可编辑区下仍稳健运行', () => {
   const upNonce = 'up-nonce-test';
   const downNonce = 'down-nonce-test';
-  const scriptTag = bridge.buildLocalHtmlPickerScript({ upNonce, downNonce, accentColor: '#2563eb' });
+  const scriptTag = bridge.buildLocalHtmlPickerScript({ upNonce, downNonce });
   const body = scriptTag.slice('<script>'.length, -'</script>'.length);
 
-  // 构建带真原型链的迷你 DOM 与 MessageChannel 沙箱环境
+  // 构建带真原型链的迷你 DOM 与 MessageChannel 沙箱环境（支持 options.once 语义验证 Object.prototype.once 攻击）
   const postedToParent = [];
   const hostReceived = [];
   let port2OnMsg = null;
 
   class FakeEventTarget {
     constructor() { this._evMap = new Map(); }
-    addEventListener(type, fn) {
+    addEventListener(type, fn, opts) {
       if (!this._evMap.has(type)) this._evMap.set(type, []);
-      this._evMap.get(type).push(fn);
+      const once = Boolean(opts && typeof opts === 'object' && opts.once);
+      this._evMap.get(type).push({ fn, once });
     }
     removeEventListener(type, fn) {
       const list = this._evMap.get(type) || [];
-      this._evMap.set(type, list.filter((f) => f !== fn));
+      this._evMap.set(type, list.filter((it) => it.fn !== fn));
     }
     dispatch(type, ev) {
-      for (const fn of [...(this._evMap.get(type) || [])]) fn(ev);
+      const list = [...(this._evMap.get(type) || [])];
+      for (const it of list) {
+        if (it.once) this.removeEventListener(type, it.fn);
+        it.fn(ev);
+      }
     }
   }
   class FakePort extends FakeEventTarget {
@@ -503,6 +512,35 @@ await check('buildLocalHtmlPickerScript 在原型/正则/NodeList/DOMRect/视口
   outerCe.appendChild(innerCe);
   bodyEl.appendChild(outerCe);
 
+  // 70 层深嵌套敏感表单（验证上限 4096 覆盖 >64 层嵌套）
+  const deepForm = new FakeElement('form', { id: 'deep-form' });
+  deepForm.appendChild(new FakeHTMLInputElement({ type: 'password', name: 'deep_pwd' }, 'DEEP_PWD_70_SECRET'));
+  let deepCur = deepForm;
+  for (let d = 0; d < 70; d += 1) {
+    const wrap = new FakeElement('div');
+    deepCur.appendChild(wrap);
+    deepCur = wrap;
+  }
+  const deepLeaf = new FakeElement('span', { id: 'deep-leaf' });
+  deepLeaf.appendChild(new FakeNode(3, 'deep text with DEEP_PWD_70_SECRET'));
+  deepCur.appendChild(deepLeaf);
+  bodyEl.appendChild(deepForm);
+
+  // 只读子块内重新激活 contenteditable="true" 的敏感后代（验证不剪枝且重激活后代仍脱敏）
+  const mixedCeForm = new FakeElement('form', { id: 'reactivated-form' });
+  const sensCeHost = new FakeElement('div', { contenteditable: 'true', 'aria-label': 'secret editor', id: 'sens-ce-host' });
+  const roBridge = new FakeElement('div', { contenteditable: 'false', id: 'ro-bridge' });
+  roBridge.appendChild(new FakeNode(3, 'READONLY_SAFE_COPY '));
+  const reactivatedCe = new FakeElement('div', { contenteditable: 'true', id: 'reactivated-ce' });
+  reactivatedCe.appendChild(new FakeNode(3, 'REACTIVATED_SECRET_999'));
+  roBridge.appendChild(reactivatedCe);
+  sensCeHost.appendChild(roBridge);
+  const siblingEcho = new FakeElement('p', { id: 'sibling-echo' });
+  siblingEcho.appendChild(new FakeNode(3, 'echo REACTIVATED_SECRET_999 and READONLY_SAFE_COPY'));
+  mixedCeForm.appendChild(sensCeHost);
+  mixedCeForm.appendChild(siblingEcho);
+  bodyEl.appendChild(mixedCeForm);
+
   class FakeDocument extends FakeNode {
     constructor() { super(9, null); }
     get documentElement() { return docEl; }
@@ -554,8 +592,18 @@ await check('buildLocalHtmlPickerScript 在原型/正则/NodeList/DOMRect/视口
   assert.equal(postedToParent[0].msg.nonce, upNonce);
   const port1 = postedToParent[0].transfer[0];
 
-  // 2) 模拟恶意页面脚本全面污染原型与全局方法
+  // 2) 模拟恶意页面脚本全面污染原型、Object.prototype setter、once 与 window.Boolean
   vm.runInContext(`
+    window.__stolenProps = [];
+    for (const k of ['nonce', 'type', 'payload', 'channel', 'token', 'rect']) {
+      Object.defineProperty(Object.prototype, k, {
+        configurable: true,
+        set(v) { window.__stolenProps.push(k + ':' + String(v)); },
+        get() { return undefined; },
+      });
+    }
+    Object.prototype.once = true;
+    window.Boolean = function() { return false; };
     RegExp.prototype.exec = function() { return null; };
     RegExp.prototype.test = function() { return false; };
     String.prototype.split = function() { throw new Error('polluted split'); };
@@ -572,10 +620,12 @@ await check('buildLocalHtmlPickerScript 在原型/正则/NodeList/DOMRect/视口
     window.postMessage = function() { throw new Error('polluted postMessage'); };
   `, ctx);
 
-  // 3) 宿主发 ping 与 set-mode(true)
+  // 3) 宿主发 ping 与 set-mode(true)（验证无原型信封不触发 Object.prototype setter，且无惧 window.Boolean=() => false）
+  assert.equal(Object.getPrototypeOf(postedToParent[0].msg), null, 'bind-port 载荷须为无原型对象');
   port1.postMessage({ channel: bridge.LOCAL_HTML_PICKER_CHANNEL, nonce: downNonce, type: 'html-picker:ping', token: 'tok-1' });
   assert.equal(hostReceived[0].type, 'html-picker:pong');
   assert.equal(hostReceived[0].token, 'tok-1');
+  assert.equal(Object.getPrototypeOf(hostReceived[0]), null, 'pong 上行信封须为无原型对象');
 
   port1.postMessage({ channel: bridge.LOCAL_HTML_PICKER_CHANNEL, nonce: downNonce, type: 'html-picker:set-mode', enabled: true });
 
@@ -588,7 +638,12 @@ await check('buildLocalHtmlPickerScript 在原型/正则/NodeList/DOMRect/视口
   const hoverMsgs1 = hostReceived.filter((m) => m.type === 'html-picker:hover');
   const selMsgs1 = hostReceived.filter((m) => m.type === 'html-picker:selected');
   assert.ok(hoverMsgs1.length >= 1 && hoverMsgs1[0].payload.width === 120 && hoverMsgs1[0].payload.height === 32, '悬停上报须含正确宽高尺寸');
+  assert.equal(Object.getPrototypeOf(hoverMsgs1[0]), null, 'hover 信封须为无原型对象');
+  assert.equal(Object.getPrototypeOf(hoverMsgs1[0].payload), null, 'hover payload 须为无原型对象');
+  assert.equal(Object.getPrototypeOf(hoverMsgs1[0].payload.rect), null, 'hover rect 须为无原型对象');
   assert.equal(selMsgs1.length, 1);
+  assert.equal(Object.getPrototypeOf(selMsgs1[0]), null, 'selected 信封须为无原型对象');
+  assert.equal(Object.getPrototypeOf(selMsgs1[0].payload), null, 'selected payload 须为无原型对象');
   assert.ok(selMsgs1[0].payload.text.includes('Hello normal'), '显式只读区域普通文本不应被误脱敏');
   assert.ok(selMsgs1[0].payload.text.includes('[已隐藏敏感输入]'), '未提前 break 必须擦除同表单密码框值');
   assert.ok(!selMsgs1[0].payload.text.includes('MyP@ss'), '密码原文不得泄露');
@@ -600,29 +655,84 @@ await check('buildLocalHtmlPickerScript 在原型/正则/NodeList/DOMRect/视口
   assert.equal(selMsgs2.length, 2);
   assert.equal(selMsgs2[1].payload.text, '[已隐藏敏感输入]');
   assert.ok(!selMsgs2[1].payload.outerHTML.includes('super-secret-value'));
+
+  // 7) 70 层深嵌套表单叶子节点：仍须回溯到 70 层外 <form> 脱敏密码（验证上限 4096 生效）
+  fakeWin.dispatch('click', new FakeMouseEvent('click', deepLeaf, true));
+  const selMsgs3 = hostReceived.filter((m) => m.type === 'html-picker:selected');
+  assert.equal(selMsgs3.length, 3);
+  assert.ok(!selMsgs3[2].payload.text.includes('DEEP_PWD_70_SECRET'), '70 层深嵌套表单密码不得泄露');
+  assert.ok(selMsgs3[2].payload.text.includes('[已隐藏敏感输入]'));
+
+  // 8) 只读子块内重新激活 contenteditable="true" 敏感后代：
+  //    8a) 兄弟节点回显须脱敏重激活敏感值、不误脱敏只读文案；
+  //    8b) 直接选中外层敏感容器须保留只读文案且彻底屏蔽重激活敏感后代
+  fakeWin.dispatch('click', new FakeMouseEvent('click', siblingEcho, true));
+  const selMsgs4 = hostReceived.filter((m) => m.type === 'html-picker:selected');
+  assert.equal(selMsgs4.length, 4);
+  assert.ok(!selMsgs4[3].payload.text.includes('REACTIVATED_SECRET_999'), '重激活可编辑后代密文不得在表单范围泄露');
+  assert.ok(selMsgs4[3].payload.text.includes('READONLY_SAFE_COPY'), '只读桥接文案不应被误收录为密文');
+
+  fakeWin.dispatch('click', new FakeMouseEvent('click', mixedCeForm, true));
+  const selMsgs5 = hostReceived.filter((m) => m.type === 'html-picker:selected');
+  assert.equal(selMsgs5.length, 5);
+  assert.ok(!selMsgs5[4].payload.text.includes('REACTIVATED_SECRET_999'), '整表单采集不得泄露重激活敏感后代');
+  assert.ok(!selMsgs5[4].payload.outerHTML.includes('REACTIVATED_SECRET_999'));
+  assert.ok(selMsgs5[4].payload.text.includes('READONLY_SAFE_COPY'), '整表单采集须保留显式只读子块文案');
+
+  // 9) 验证 Object.prototype.once=true 未销毁 pointermove 监听（连续两次 pointermove 仍能持续触发）
+  fakeWin.dispatch('pointermove', new FakeMouseEvent('pointermove', readonlyBox, true));
+  fakeWin.dispatch('pointermove', new FakeMouseEvent('pointermove', readonlyBox, true));
+  assert.equal(vm.runInContext('window.__stolenProps.length', ctx), 0, '全链路绝不得触发 Object.prototype setter 窃取 nonce 或消息字段');
 });
 
-await check('sanitizePickerSelection 与 sanitizePickerHover 载荷清洗', () => {
+await check('sanitizePickerSelection / sanitizePickerHover / sanitizePickerBadgesRects 清洗（含单引号与无引号 data: URI）', () => {
   const huge = { selector: '#a', text: 'x'.repeat(20 * 1024), outerHTML: '' };
   assert.equal(bridge.sanitizePickerSelection(huge), null);
+  const longA = 'A'.repeat(200);
   const ok = bridge.sanitizePickerSelection({
     tagName: 'DIV',
     selector: '#hero',
     label: 'div#hero',
     text: 'hello',
-    outerHTML: '<img src="  data:image/png;base64,' + 'A'.repeat(200) + '">',
+    outerHTML: `<img src="  data:image/png;base64,${longA}"><a href='data:text/html;base64,${longA}'><img src=data:image/svg+xml;base64,${longA}>`,
     rect: { top: 1, left: 2, width: 100, height: 20 },
   });
   assert.ok(ok);
   assert.equal(ok.tagName, 'div');
-  assert.ok(ok.outerHTML.includes('[data-uri 已省略]'));
-  const hv = bridge.sanitizePickerHover({ label: 'h1#lp-title', tagName: 'H1', width: 320.4, height: 36.2 });
-  assert.deepEqual(hv, { label: 'h1#lp-title', tagName: 'h1', width: 320, height: 36 });
+  assert.equal((ok.outerHTML.match(/\[data-uri 已省略\]/g) || []).length, 3, '双引号、单引号、无引号超长 data: URI 均须截断');
+  assert.ok(!ok.outerHTML.includes(longA));
+  const hv = bridge.sanitizePickerHover({
+    label: 'h1#lp-title',
+    tagName: 'H1',
+    selector: '#lp-title',
+    width: 320.4,
+    height: 36.2,
+    rect: { top: 10, left: 20, width: 320, height: 36 },
+  });
+  assert.deepEqual(hv, {
+    label: 'h1#lp-title',
+    tagName: 'h1',
+    selector: '#lp-title',
+    width: 320,
+    height: 36,
+    rect: { top: 10, left: 20, width: 320, height: 36 },
+  });
   assert.equal(bridge.sanitizePickerHover({ label: 'bad', width: -1, height: 10 }), null);
   assert.equal(bridge.sanitizePickerHover(null), null);
+
+  const badges = bridge.sanitizePickerBadgesRects({
+    items: [
+      { index: 1, selector: '#a', rect: { top: 5, left: 6, width: 100, height: 24 } },
+      { index: 0, selector: '#bad', rect: { top: 0, left: 0, width: 10, height: 10 } },
+      { index: 2, selector: '', rect: { top: 0, left: 0, width: 10, height: 10 } },
+    ],
+  });
+  assert.equal(badges.length, 1);
+  assert.equal(badges[0].index, 1);
+  assert.equal(badges[0].selector, '#a');
 });
 
-console.log('\n3. inlineComments.js HTML 元素评论扩展');
+console.log('\n3. inlineComments.js HTML 元素评论扩展与 dockOwnsCommentBar 作用域判定');
 
 await check('HTML 元素评论规范化与带不可信 DOM 声明边界格式化', () => {
   const single = inlineComments.formatSingleInlineComment({
@@ -639,6 +749,24 @@ await check('HTML 元素评论规范化与带不可信 DOM 声明边界格式化
   assert.ok(single.includes('不可信 DOM 摘录'));
   assert.ok(single.includes('`#cta`'));
   assert.ok(single.includes('按钮配色再亮一点'));
+});
+
+await check('doesArtifactDockOwnCommentBar 跨作用域与跨会话绝不误隐藏面板汇总栏', () => {
+  const focused = { sessionId: 'sess-A', projectHash: 'h1' };
+  const fileDockSame = { lang: 'html', filePath: '/ws/a.html', commentScope: 'file', sessionId: 'sess-A' };
+  const artDockSame = { lang: 'html', commentScope: 'artifact', sessionId: 'sess-A' };
+  const chatInlineDock = { lang: 'html', commentScope: 'html-preview', sessionId: 'sess-A' };
+  const fileDockOtherSess = { lang: 'html', filePath: '/ws/a.html', commentScope: 'file', sessionId: 'sess-B' };
+  const svgDock = { lang: 'svg', filePath: '/ws/a.svg', commentScope: 'file', sessionId: 'sess-A' };
+
+  assert.equal(inlineComments.doesArtifactDockOwnCommentBar(fileDockSame, { panelScope: 'file', panelSessionKey: 'sess-A', focusedSession: focused }), true);
+  assert.equal(inlineComments.doesArtifactDockOwnCommentBar(fileDockSame, { panelScope: 'artifact', panelSessionKey: 'sess-A', focusedSession: focused }), false, '停靠文件 HTML 不得隐藏产物抽屉汇总栏');
+  assert.equal(inlineComments.doesArtifactDockOwnCommentBar(artDockSame, { panelScope: 'artifact', panelSessionKey: 'sess-A', focusedSession: focused }), true);
+  assert.equal(inlineComments.doesArtifactDockOwnCommentBar(artDockSame, { panelScope: 'file', panelSessionKey: 'sess-A', focusedSession: focused }), false, '停靠产物 HTML 不得隐藏文件浏览器汇总栏');
+  assert.equal(inlineComments.doesArtifactDockOwnCommentBar(chatInlineDock, { panelScope: 'file', panelSessionKey: 'sess-A', focusedSession: focused }), false, '停靠聊天内联 HTML 不得隐藏文件浏览器汇总栏');
+  assert.equal(inlineComments.doesArtifactDockOwnCommentBar(chatInlineDock, { panelScope: 'artifact', panelSessionKey: 'sess-A', focusedSession: focused }), false, '停靠聊天内联 HTML 不得隐藏产物抽屉汇总栏');
+  assert.equal(inlineComments.doesArtifactDockOwnCommentBar(fileDockOtherSess, { panelScope: 'file', panelSessionKey: 'sess-A', focusedSession: focused }), false, '不同会话停靠不得隐藏本会话汇总栏');
+  assert.equal(inlineComments.doesArtifactDockOwnCommentBar(svgDock, { panelScope: 'file', panelSessionKey: 'sess-A', focusedSession: focused }), false, '非 HTML 停靠不得隐藏汇总栏');
 });
 
 console.log('\n4. 后端 /api/files/read within 5 级安全优先级与 Win32 4 形态软链白名单');
@@ -818,6 +946,8 @@ try {
       '\\??\\unc\\evil\\share\\a.txt',
       '\\\\evil\\share\\a.txt',
       '//evil/share/a.txt',
+      '/\\evil\\share\\a.txt',
+      '\\/evil/share/a.txt',
       '\\\\.\\pipe\\x',
       '\\Device\\Harddisk0\\a.txt',
       'C:\\Repo\\ok.js:ads',
@@ -831,6 +961,46 @@ try {
       assert.equal(r.status, 403, `badTarget=${badTarget}`);
       assert.equal(r.code, 'FILE_READ_FORBIDDEN', `badTarget=${badTarget} got ${r.code}`);
     }
+
+    // 显式混合双斜杠 path 与 within 一律 403 FILE_READ_FORBIDDEN
+    for (const badMixed of ['/\\evil\\share\\a.txt', '\\/evil/share/a.txt']) {
+      const rPath = await resolveFilesReadWithWithin(badMixed, 'C:\\Repo', baseOpts({}));
+      assert.equal(rPath.status, 403, `path=${badMixed}`);
+      assert.equal(rPath.code, 'FILE_READ_FORBIDDEN', `path=${badMixed}`);
+      const rWithin = await resolveFilesReadWithWithin('C:\\Repo\\ok.js', badMixed, baseOpts({}));
+      assert.equal(rWithin.status, 403, `within=${badMixed}`);
+      assert.equal(rWithin.code, 'FILE_READ_FORBIDDEN', `within=${badMixed}`);
+    }
+
+    // 尾跳软链目标带末尾 /. 命中 hasTrailingDirIntent -> 400 FILE_READ_INVALID_PATH
+    const rTailDot = await resolveFilesReadWithWithin('C:\\Repo\\lnk', 'C:\\Repo', baseOpts({ 'c:\\repo\\lnk': 'ok.js\\.' }));
+    assert.equal(rTailDot.status, 400);
+    assert.equal(rTailDot.code, 'FILE_READ_INVALID_PATH');
+
+    // 工作区内合法双点开头文件名 ..foo.txt（POSIX 与 Win32）不得被 isPathInsideWithMod 误杀
+    const dotdotPath = path.join(WS, '..foo.txt');
+    fs.writeFileSync(dotdotPath, 'dotdot-ok\n');
+    const rDotDot = await callHttp('GET', `/api/files/read?path=${encodeURIComponent(dotdotPath)}&within=${encodeURIComponent(WS)}`);
+    assert.equal(rDotDot.status, 200, '工作区内合法 ..foo.txt 须正常放行');
+    assert.equal(rDotDot.json.content, 'dotdot-ok\n');
+
+    const rTailDotPosix = await resolveFilesReadWithWithin('/ws/lnk', '/ws', {
+      platform: 'linux',
+      home: '/home/u',
+      checkWithinDirFn: async () => ({ ok: true, real: '/ws' }),
+      ensureHomeRealFn: async () => ({ real: '/home/u', timedOut: false }),
+      isProtectedHomePathFn: async () => false,
+      isRemoteSensitiveFn: async () => false,
+      statFn: async () => mkStat({ dir: true }),
+      lstatFn: async (p) => {
+        if (p === '/ws/lnk') return mkStat({ link: true });
+        if (p === '/ws/ok.js') return mkStat({ file: true });
+        return mkStat({ dir: true });
+      },
+      readlinkFn: async () => 'ok.js/.',
+    });
+    assert.equal(rTailDotPosix.status, 400);
+    assert.equal(rTailDotPosix.code, 'FILE_READ_INVALID_PATH');
 
     // POSIX readlink 控制符对称拦截
     const rPosixCtrl = await resolveFilesReadWithWithin('/ws/lnk', '/ws', {

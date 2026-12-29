@@ -370,6 +370,36 @@ export function inlineCommentSessionKey({
 }
 
 /**
+ * 判定当前打开的 HTML ArtifactDock 是否接管指定面板（file / artifact）的同一会话评论汇总栏：
+ * - 仅当 artifactDock 处于打开态且语言为 html/htm；
+ * - 仅当 artifactDock 的 commentScope 精确匹配 panelScope（停靠聊天内联 html-preview 或另一作用域绝不误隐藏本面板汇总栏）；
+ * - 且二者所属会话隔离键（inlineCommentSessionKey）完全一致。
+ */
+export function doesArtifactDockOwnCommentBar(
+  artifactDock,
+  {
+    panelScope = 'file',
+    panelSessionKey = '',
+    focusedSession = null,
+  } = {},
+) {
+  if (!artifactDock || typeof artifactDock !== 'object') return false;
+  const lang = String(artifactDock.lang || artifactDock.language || '').trim();
+  if (!/^(?:html|htm)$/i.test(lang)) return false;
+  const dockScope = artifactDock.commentScope || (artifactDock.filePath ? 'file' : 'html-preview');
+  if (dockScope !== panelScope) return false;
+  if (!panelSessionKey) return false;
+  const dockSessionKey = inlineCommentSessionKey({
+    sessionId: artifactDock.sessionId || focusedSession?.sessionId || null,
+    activeSession: focusedSession,
+    isLocked: Boolean(artifactDock.commentIsLocked),
+    lockedProjectPath: artifactDock.commentLockedProjectPath || '',
+    lockedProjectHash: artifactDock.commentLockedProjectHash || '',
+  });
+  return dockSessionKey === panelSessionKey;
+}
+
+/**
  * 解析文件/产物行内评论回填到聊天输入框的唯一 targetKey：
  * - 当存在明确 sessionId 时，复用 diffAnnotations.resolveComposerTargetKey 严格校验对应会话在主区打开，
  *   绝不跨会话静默错填；

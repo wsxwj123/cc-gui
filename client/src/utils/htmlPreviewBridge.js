@@ -218,12 +218,16 @@ function cleanSingleLine(str, maxLen) {
 function cleanMultiline(str, maxLen) {
   if (typeof str !== 'string') return '';
   const cleaned = str.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '').trim();
-  const redacted = cleaned.replace(/(?:href|src)\s*=\s*"([^"]*)"/gi, (m, val) => {
-    if (DATA_URI_RE.test(val) && val.length > MAX_DATA_URI_LEN) {
-      return m.replace(val, '[data-uri 已省略]');
-    }
-    return m;
-  });
+  const redacted = cleaned.replace(
+    /(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+))/gi,
+    (m, dq, sq, bare) => {
+      const val = dq !== undefined ? dq : (sq !== undefined ? sq : bare);
+      if (typeof val === 'string' && DATA_URI_RE.test(val) && val.length > MAX_DATA_URI_LEN) {
+        return m.replace(val, '[data-uri 已省略]');
+      }
+      return m;
+    },
+  );
   return redacted.length > maxLen ? `${redacted.slice(0, maxLen)}…` : redacted;
 }
 
@@ -284,13 +288,38 @@ export function sanitizePickerAnchorRect(payload) {
 
 export function sanitizePickerHover(payload) {
   if (payload == null || typeof payload !== 'object' || Array.isArray(payload)) return null;
-  if (byteSizeOfJson(payload) > 1024) return null;
+  if (byteSizeOfJson(payload) > 2048) return null;
   const label = cleanSingleLine(payload.label || '', MAX_LABEL_LEN);
   const tagName = cleanSingleLine(payload.tagName || '', MAX_TAG_LEN).toLowerCase();
-  const width = Number.isFinite(payload.width) && payload.width >= 0 ? Math.round(payload.width) : null;
-  const height = Number.isFinite(payload.height) && payload.height >= 0 ? Math.round(payload.height) : null;
+  const selector = cleanSingleLine(payload.selector || '', MAX_SELECTOR_LEN);
+  const rect = sanitizeRect(payload.rect);
+  const width = Number.isFinite(payload.width) && payload.width >= 0
+    ? Math.round(payload.width)
+    : (rect ? Math.round(rect.width) : null);
+  const height = Number.isFinite(payload.height) && payload.height >= 0
+    ? Math.round(payload.height)
+    : (rect ? Math.round(rect.height) : null);
   if ((!label && !tagName) || width === null || height === null) return null;
-  return { label: label || tagName, tagName, width, height };
+  return { label: label || tagName, tagName, selector, width, height, rect };
+}
+
+export function sanitizePickerBadgesRects(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return [];
+  if (!Array.isArray(payload.items)) return [];
+  if (byteSizeOfJson(payload) > MAX_PICKER_PAYLOAD_BYTES) return [];
+  const out = [];
+  const cap = Math.min(payload.items.length, 100);
+  for (let i = 0; i < cap; i += 1) {
+    const it = payload.items[i];
+    if (!it || typeof it !== 'object' || Array.isArray(it)) continue;
+    const index = Number(it.index);
+    if (!Number.isInteger(index) || index < 1 || index > 9999) continue;
+    const selector = cleanSingleLine(it.selector || '', MAX_SELECTOR_LEN);
+    const rect = sanitizeRect(it.rect);
+    if (!selector || !rect) continue;
+    out.push({ index, selector, rect });
+  }
+  return out;
 }
 
 /**
@@ -298,27 +327,29 @@ export function sanitizePickerHover(payload) {
  * - 顶层缓存全部 WebIDL 原语（含 origRegExpExec、origIsTrustedGetter、NodeList.prototype.{length,item}、
  *   Node.prototype.{firstChild,nextSibling}、DOMRectReadOnly.prototype.*、window.{innerWidth,innerHeight}、
  *   Element.prototype.{clientWidth,clientHeight}、零 String.prototype.{split,replace}、零 Math.max、
- *   零 Element.prototype.attributes/NamedNodeMap）；
+ *   零 Element.prototype.attributes/NamedNodeMap、零裸 Boolean()）；
+ * - 全部上行消息、嵌套载荷、坐标对象与 addEventListener options 均经 Object.create(null) 构造，
+ *   彻底免疫 Object.prototype setter/once/signal 污染；
+ * - 零子帧浮层 DOM / 零 Shadow DOM：全部高亮框、尺寸提示、24x24px + 按钮与 #N 徽标均在宿主
+ *   PreviewIframe 物理隔离 React 覆盖层中渲染，子帧仅做事件捕获/阻断、脱敏采集与纯数值坐标回报；
  * - 同步创建 MessageChannel 并向父窗发送 bind-port，随即自毁自身 <script> 节点；
- * - 响应 ping/pong 探活；Closed Shadow DOM 挂 document.documentElement 呈现高亮框、标签尺寸与 24x24px 主题色圆角 + 钮；
- * - 严禁读取页面原生 outerHTML/innerHTML/textContent/innerText；多层 [contenteditable] 回溯不因 false 提前 break 漏外层 form；
+ * - 严禁读取页面原生 outerHTML/innerHTML/textContent/innerText；多层 [contenteditable] 回溯上限 4096
+ *   且遇 false 仅置 ceStopped=true 不提前 break 漏外层 form，只读子块内重激活可编辑区仍完整脱敏；
  * - 占位符保护型单遍区间合并 scrubSensitiveValues 在 HTML 实体转义前执行，绝不套娃。
  */
-export function buildLocalHtmlPickerScript({ upNonce, downNonce, accentColor = DEFAULT_ACCENT } = {}) {
+export function buildLocalHtmlPickerScript({ upNonce, downNonce } = {}) {
   const safeChannel = safeInlineJson(LOCAL_HTML_PICKER_CHANNEL);
   const safeUpNonce = safeInlineJson(String(upNonce || ''));
   const safeDownNonce = safeInlineJson(String(downNonce || ''));
-  const safeAccent = safeInlineJson(sanitizeAccentColor(accentColor));
   const safePlaceholder = safeInlineJson(SENSITIVE_PLACEHOLDER);
 
-  // 注意：函数体内严禁出现裸 `.split(`、`.replace(`、`.test(`、`Math.max`、`Math.min`、`.outerHTML`、`.innerHTML`、`.innerText`、`.closest(`、`.attributes`。
+  // 注意：函数体内严禁出现裸 `.split(`、`.replace(`、`.test(`、`Math.max`、`Math.min`、`.outerHTML`、`.innerHTML`、`.innerText`、`.closest(`、`.attributes`、`attachShadow`、`Boolean(`。
   return `<script>(function(){
 'use strict';
 try{
   var CHANNEL=${safeChannel};
   var UP_NONCE=${safeUpNonce};
   var DOWN_NONCE=${safeDownNonce};
-  var INIT_ACCENT=${safeAccent};
   var PLACEHOLDER=${safePlaceholder};
   var MAX_PAYLOAD_BYTES=${MAX_PICKER_PAYLOAD_BYTES};
 
@@ -360,12 +391,6 @@ try{
       return d&&typeof d.get==='function'?uncurry(d.get):null;
     }catch(_e){return null;}
   }
-  function setterOf(proto,prop){
-    try{
-      var d=proto?getOwnPropDesc(proto,prop):null;
-      return d&&typeof d.set==='function'?uncurry(d.set):null;
-    }catch(_e){return null;}
-  }
 
   var callPortPost=uncurry(MessagePort.prototype.postMessage);
   var callPortStart=uncurry(MessagePort.prototype.start);
@@ -373,7 +398,6 @@ try{
   var getMsgData=getterOf(MessageEvent.prototype,'data');
   var callParentPostMessage=fnBind.call(window.parent.postMessage,window.parent);
 
-  var callGetComputedStyle=fnBind.call(window.getComputedStyle,window);
   var callRaf=fnBind.call(window.requestAnimationFrame,window);
   var callCancelRaf=fnBind.call(window.cancelAnimationFrame,window);
   var origCssEscape=(window.CSS&&typeof window.CSS.escape==='function')?fnBind.call(window.CSS.escape,window.CSS):null;
@@ -394,7 +418,6 @@ try{
   var getKeyKey=getterOf(KeyboardEvent.prototype,'key');
 
   var doc=document;
-  var callCreateElement=uncurry(Document.prototype.createElement);
   var callElementFromPoint=uncurry(Document.prototype.elementFromPoint);
   var callDocQuerySelector=uncurry(Document.prototype.querySelector);
   var callDocQuerySelectorAll=uncurry(Document.prototype.querySelectorAll);
@@ -402,9 +425,7 @@ try{
   var getDocBody=getterOf(Document.prototype,'body');
   var getCurrentScript=getterOf(Document.prototype,'currentScript');
 
-  var callAttachShadow=uncurry(Element.prototype.attachShadow);
   var callGetAttribute=uncurry(Element.prototype.getAttribute);
-  var callSetAttribute=uncurry(Element.prototype.setAttribute);
   var callGetBoundingClientRect=uncurry(Element.prototype.getBoundingClientRect);
   var callElQuerySelectorAll=uncurry(Element.prototype.querySelectorAll);
   var getTagName=getterOf(Element.prototype,'tagName');
@@ -420,12 +441,7 @@ try{
   var getRectWidth=getterOf(rectProto,'width');
   var getRectHeight=getterOf(rectProto,'height');
 
-  var getHtmlStyle=getterOf(HTMLElement.prototype,'style');
-  var callStyleSetProp=uncurry(CSSStyleDeclaration.prototype.setProperty);
-
-  var callAppendChild=uncurry(Node.prototype.appendChild);
   var callRemoveChild=uncurry(Node.prototype.removeChild);
-  var callNodeContains=uncurry(Node.prototype.contains);
   var getNodeType=getterOf(Node.prototype,'nodeType');
   var getNodeValue=getterOf(Node.prototype,'nodeValue');
   var getFirstChild=getterOf(Node.prototype,'firstChild');
@@ -433,14 +449,29 @@ try{
   var getParentNode=getterOf(Node.prototype,'parentNode');
   var getParentElement=getterOf(Node.prototype,'parentElement');
   var getIsConnected=getterOf(Node.prototype,'isConnected');
-  var setNodeTextContent=setterOf(Node.prototype,'textContent');
 
   var getInputValue=getterOf(HTMLInputElement.prototype,'value');
   var getTextareaValue=getterOf(HTMLTextAreaElement.prototype,'value');
 
-  // 立即同步自毁脚本节点（拿到当前 script 引用后再建连，避免留存 DOM）
+  // 立即获取自身 script 引用，建连后同步自毁
   var ownScript=null;
   try{ownScript=getCurrentScript?getCurrentScript(doc):null;}catch(_e){}
+
+  function makeListenerOpts(capture,passive){
+    var o=objCreate(null);
+    o.capture=!!capture;
+    o.passive=!!passive;
+    return o;
+  }
+
+  function makeRectObj(r){
+    var o=objCreate(null);
+    o.top=r?r.top:0;
+    o.left=r?r.left:0;
+    o.width=r?r.width:0;
+    o.height=r?r.height:0;
+    return o;
+  }
 
   function numMax(a,b){return a>b?a:b;}
   function numMin(a,b){return a<b?a:b;}
@@ -457,7 +488,7 @@ try{
     try{
       if(!origEventProto||!callIsPrototypeOf(origEventProto,ev)) return false;
       var d=getOwnPropDesc(ev,'isTrusted');
-      return Boolean(d&&d.configurable===false&&d.value===true);
+      return !!(d&&d.configurable===false&&d.value===true);
     }catch(_e){return false;}
   }
 
@@ -541,14 +572,14 @@ try{
 
   function readRect(el){
     var r=callGetBoundingClientRect(el);
-    return {
-      top:getRectTop?getRectTop(r):0,
-      left:getRectLeft?getRectLeft(r):0,
-      right:getRectRight?getRectRight(r):0,
-      bottom:getRectBottom?getRectBottom(r):0,
-      width:getRectWidth?getRectWidth(r):0,
-      height:getRectHeight?getRectHeight(r):0
-    };
+    var o=objCreate(null);
+    o.top=getRectTop?getRectTop(r):0;
+    o.left=getRectLeft?getRectLeft(r):0;
+    o.right=getRectRight?getRectRight(r):0;
+    o.bottom=getRectBottom?getRectBottom(r):0;
+    o.width=getRectWidth?getRectWidth(r):0;
+    o.height=getRectHeight?getRectHeight(r):0;
+    return o;
   }
 
   function viewportSize(){
@@ -566,14 +597,16 @@ try{
         if(ch>0&&(h<=0||ch<h)) h=ch;
       }catch(_e){}
     }
-    return {w:w>0?w:800,h:h>0?h:600};
+    var o=objCreate(null);
+    o.w=w>0?w:800;
+    o.h=h>0?h:600;
+    return o;
   }
 
   var SAFE_ATTRS=['id','class','role','type','name','href','src','alt','title','aria-label','placeholder','data-testid'];
   var RE_SENSITIVE_META=/pass|passwd|pwd|secret|token|apikey|api_key|api-key|key|auth|cookie|credential|session|密码|口令|密钥|秘钥|令牌|凭证|私钥|鉴权/i;
   var RE_SENSITIVE_AC=/password|cc-|one-time-code/i;
   var RE_DATA_URI=/^\\s*data:/i;
-  var RE_SAFE_ACCENT=/^(?:#[0-9A-Fa-f]{3}|#[0-9A-Fa-f]{6}|rgb\\(\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*\\)|rgba\\(\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*,\\s*\\d{1,3}\\s*,\\s*(?:0|1|0?\\.\\d+)\\s*\\))$/;
   var RE_SKIP_TAG=/^(?:script|style|noscript|iframe|template)$/i;
   var RE_VOID_TAG=/^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/i;
 
@@ -631,11 +664,12 @@ try{
     var parts=[];
     var chars=0;
     var visited=0;
-    function walk(node){
+    function walk(node,editable){
       if(!node||visited>=maxNodes||chars>=maxChars) return;
       visited+=1;
       var nt=getNodeType?getNodeType(node):0;
       if(nt===3){
+        if(!editable) return;
         var nv=getNodeValue?getNodeValue(node):'';
         if(typeof nv==='string'&&nv){
           var left=maxChars-chars;
@@ -648,17 +682,22 @@ try{
       if(nt===1){
         var t=getLowerTag(node);
         if(origRegExpExec(RE_SKIP_TAG,t)!==null) return;
-        if(isExplicitNonEditable(node)) return;
+        var nextEditable=editable;
+        if(isExplicitNonEditable(node)){
+          nextEditable=false;
+        }else if(isActiveContentEditable(node)){
+          nextEditable=true;
+        }
         var child=getFirstChild?getFirstChild(node):null;
         while(child&&visited<maxNodes&&chars<maxChars){
-          walk(child);
+          walk(child,nextEditable);
           child=getNextSibling?getNextSibling(child):null;
         }
       }
     }
     var c=getFirstChild?getFirstChild(rootEl):null;
     while(c&&visited<maxNodes&&chars<maxChars){
-      walk(c);
+      walk(c,true);
       c=getNextSibling?getNextSibling(c):null;
     }
     return callArrJoin(parts,'');
@@ -676,7 +715,10 @@ try{
         while(p<=seg.length-sLen){
           var idx=callStrIndexOf(seg,sec,p);
           if(idx<0) break;
-          callArrPush(spans,{start:idx,end:idx+sLen});
+          var spObj=objCreate(null);
+          spObj.start=idx;
+          spObj.end=idx+sLen;
+          callArrPush(spans,spObj);
           p=idx+sLen;
         }
       }
@@ -837,33 +879,37 @@ try{
     return tag;
   }
 
+  function makeSelectionObj(tagName,selector,label,text,outerHtmlStr,rect){
+    var o=objCreate(null);
+    o.tagName=tagName.length>32?callStrSlice(tagName,0,32):tagName;
+    o.selector=selector;
+    o.label=label;
+    o.text=text;
+    o['outerHTML']=outerHtmlStr;
+    o.rect=makeRectObj(rect);
+    return o;
+  }
+
   function extractSafeElementInfo(el){
     var tagName=getLowerTag(el)||'element';
     var selector=buildCssSelector(el);
     var label=buildElementLabel(el);
     var rect=readRect(el);
 
-    // 1. 目标自身检查 + 多层 [contenteditable] 祖先回溯（遇 false 仅置 ceStopped=true，绝不提前 break）
+    // 1. 目标自身检查 + 深层多层 [contenteditable] 祖先回溯（上限 4096；遇 false 仅置 ceStopped=true，绝不提前 break）
     var ceStopped=false;
     var selfCe=safeAttr(el,'contenteditable');
     if(selfCe!==null&&callStrToLower(callStrTrim(selfCe))==='false'){
       ceStopped=true;
     }
     if(isSensitiveFormEl(el)){
-      return {
-        tagName:tagName,
-        selector:selector,
-        label:label,
-        text:PLACEHOLDER,
-        outerHTML:'<'+tagName+'>'+PLACEHOLDER+'</'+tagName+'>',
-        rect:{top:rect.top,left:rect.left,width:rect.width,height:rect.height}
-      };
+      return makeSelectionObj(tagName,selector,label,PLACEHOLDER,'<'+tagName+'>'+PLACEHOLDER+'</'+tagName+'>',rect);
     }
 
     var nearestForm=tagName==='form'?el:null;
     var anc=getParentElement?getParentElement(el):null;
     var ancDepth=0;
-    while(anc&&ancDepth<64){
+    while(anc&&ancDepth<4096){
       ancDepth+=1;
       var ancTag=getLowerTag(anc);
       if(!nearestForm&&ancTag==='form') nearestForm=anc;
@@ -875,14 +921,7 @@ try{
             ceStopped=true;
           }else if(ancCeLow===''||ancCeLow==='true'||ancCeLow==='plaintext-only'){
             if(isSensitiveFormEl(anc)){
-              return {
-                tagName:tagName,
-                selector:selector,
-                label:label,
-                text:PLACEHOLDER,
-                outerHTML:'<'+tagName+'>'+PLACEHOLDER+'</'+tagName+'>',
-                rect:{top:rect.top,left:rect.left,width:rect.width,height:rect.height}
-              };
+              return makeSelectionObj(tagName,selector,label,PLACEHOLDER,'<'+tagName+'>'+PLACEHOLDER+'</'+tagName+'>',rect);
             }
           }
         }
@@ -899,7 +938,7 @@ try{
     var MAX_DEPTH=3;
     var MAX_NODES=200;
 
-    function visit(node,depth){
+    function visit(node,depth,inSensitiveCe){
       if(!node||visited>=MAX_NODES) return;
       visited+=1;
       var nt=getNodeType?getNodeType(node):0;
@@ -916,13 +955,14 @@ try{
       var t=getLowerTag(node);
       if(!t||origRegExpExec(RE_SKIP_TAG,t)!==null) return;
 
-      if(isSensitiveFormEl(node)){
+      var reactivatedInSensitiveCe=!!(inSensitiveCe&&isActiveContentEditable(node));
+      if(isSensitiveFormEl(node)||reactivatedInSensitiveCe){
         if(t==='input'||t==='textarea'){
           callArrPush(textParts,PLACEHOLDER);
           callArrPush(htmlParts,'<'+t+'>'+PLACEHOLDER+'</'+t+'>');
           return;
         }
-        // 敏感 contenteditable 容器：屏蔽自身及可编辑后代文本，同时保留内部显式 contenteditable="false" 只读子块
+        // 敏感 contenteditable 容器：屏蔽自身及可编辑后代文本，同时保留内部显式 contenteditable="false" 只读子块（但其中重新激活的可编辑后代仍继续脱敏）
         callArrPush(htmlParts,'<'+t+'>');
         var emittedPlaceholder=false;
         function walkSensitiveCe(n,d){
@@ -944,7 +984,7 @@ try{
           var ntTag=getLowerTag(n);
           if(!ntTag||origRegExpExec(RE_SKIP_TAG,ntTag)!==null) return;
           if(isExplicitNonEditable(n)&&!isSensitiveFormEl(n)){
-            visit(n,d);
+            visit(n,d,true);
             return;
           }
           if(d<MAX_DEPTH){
@@ -987,7 +1027,7 @@ try{
       if(depth<MAX_DEPTH){
         var child=getFirstChild?getFirstChild(node):null;
         while(child&&visited<MAX_NODES){
-          visit(child,depth+1);
+          visit(child,depth+1,inSensitiveCe);
           child=getNextSibling?getNextSibling(child):null;
         }
       }else{
@@ -996,7 +1036,7 @@ try{
         while(leaf&&visited<MAX_NODES){
           var lnt=getNodeType?getNodeType(leaf):0;
           if(lnt===3){
-            visit(leaf,depth+1);
+            visit(leaf,depth+1,inSensitiveCe);
           }else if(lnt===1){
             hasElChild=true;
           }
@@ -1007,7 +1047,7 @@ try{
       callArrPush(htmlParts,'</'+t+'>');
     }
 
-    visit(el,0);
+    visit(el,0,false);
 
     var rawText=collapseWs(callArrJoin(textParts,' '));
     var finalText=scrubValues(rawText,secrets);
@@ -1017,29 +1057,13 @@ try{
     var finalHtml=scrubValues(rawHtml,secrets);
     if(finalHtml.length>1500) finalHtml=callStrSlice(finalHtml,0,1500);
 
-    return {
-      tagName:tagName.length>32?callStrSlice(tagName,0,32):tagName,
-      selector:selector,
-      label:label,
-      text:finalText,
-      outerHTML:finalHtml,
-      rect:{top:rect.top,left:rect.left,width:rect.width,height:rect.height}
-    };
+    return makeSelectionObj(tagName,selector,label,finalText,finalHtml,rect);
   }
 
-  // ── Closed Shadow DOM 浮层 UI ───────────────────────────────────────────────
-  var accentColor=INIT_ACCENT;
-  var hostEl=null;
-  var shadowRoot=null;
-  var boxEl=null;
-  var tagPillEl=null;
-  var plusBtnEl=null;
-  var badgesLayerEl=null;
-
+  // ── 纯事件采集与宿主物理隔离覆盖层坐标回传（子帧零浮层 DOM / 零 Shadow DOM）─────────
   var annotateEnabled=false;
   var hoveredEl=null;
-  var lastHoverRect=null;
-  var lastPlusRect=null;
+  var lastHoveredEl=null;
   var activeSelector='';
   var badgeSelectors=[];
   var hoverRafId=0;
@@ -1048,264 +1072,76 @@ try{
   var badgeRafId=0;
   var activeListenersBound=false;
   var scrollListenersBound=false;
-
-  function setCss(el,prop,val){
-    try{
-      var st=getHtmlStyle?getHtmlStyle(el):null;
-      if(st) callStyleSetProp(st,prop,val,'');
-    }catch(_e){}
-  }
-
-  function ensureOverlay(){
-    var root=getDocElement?getDocElement(doc):null;
-    if(!root) return false;
-    if(hostEl&&getIsConnected&&getIsConnected(hostEl)) return true;
-
-    hostEl=callCreateElement(doc,'div');
-    callSetAttribute(hostEl,'data-cgui-html-picker-overlay','1');
-    setCss(hostEl,'display','block');
-    setCss(hostEl,'position','fixed');
-    setCss(hostEl,'top','0');
-    setCss(hostEl,'left','0');
-    setCss(hostEl,'width','0');
-    setCss(hostEl,'height','0');
-    setCss(hostEl,'z-index','2147483647');
-    setCss(hostEl,'pointer-events','none');
-    setCss(hostEl,'overflow','visible');
-
-    var shadowOpts=objCreate(null);
-    shadowOpts.mode='open';
-    shadowRoot=callAttachShadow(hostEl,shadowOpts);
-
-    badgesLayerEl=callCreateElement(doc,'div');
-    callSetAttribute(badgesLayerEl,'class','cg-badges');
-    setCss(badgesLayerEl,'position','fixed');
-    setCss(badgesLayerEl,'top','0');
-    setCss(badgesLayerEl,'left','0');
-    setCss(badgesLayerEl,'width','0');
-    setCss(badgesLayerEl,'height','0');
-    setCss(badgesLayerEl,'pointer-events','none');
-    setCss(badgesLayerEl,'z-index','1');
-    callAppendChild(shadowRoot,badgesLayerEl);
-
-    boxEl=callCreateElement(doc,'div');
-    callSetAttribute(boxEl,'class','cg-box');
-    callSetAttribute(boxEl,'data-testid','html-annotate-box');
-    setCss(boxEl,'position','fixed');
-    setCss(boxEl,'box-sizing','border-box');
-    setCss(boxEl,'pointer-events','none');
-    setCss(boxEl,'border','2px solid '+accentColor);
-    setCss(boxEl,'background','rgba(37,99,235,0.08)');
-    setCss(boxEl,'border-radius','4px');
-    setCss(boxEl,'display','none');
-    setCss(boxEl,'z-index','2');
-    callAppendChild(shadowRoot,boxEl);
-
-    tagPillEl=callCreateElement(doc,'div');
-    callSetAttribute(tagPillEl,'class','cg-pill');
-    callSetAttribute(tagPillEl,'data-testid','html-annotate-label');
-    setCss(tagPillEl,'position','fixed');
-    setCss(tagPillEl,'pointer-events','none');
-    setCss(tagPillEl,'display','none');
-    setCss(tagPillEl,'z-index','3');
-    setCss(tagPillEl,'padding','2px 6px');
-    setCss(tagPillEl,'border-radius','4px');
-    setCss(tagPillEl,'background',accentColor);
-    setCss(tagPillEl,'color','#ffffff');
-    setCss(tagPillEl,'font-family','ui-monospace,SFMono-Regular,Menlo,monospace');
-    setCss(tagPillEl,'font-size','11px');
-    setCss(tagPillEl,'font-weight','600');
-    setCss(tagPillEl,'line-height','1.3');
-    setCss(tagPillEl,'white-space','nowrap');
-    setCss(tagPillEl,'box-shadow','0 2px 6px rgba(0,0,0,0.25)');
-    setCss(tagPillEl,'max-width','260px');
-    setCss(tagPillEl,'overflow','hidden');
-    setCss(tagPillEl,'text-overflow','ellipsis');
-    callAppendChild(shadowRoot,tagPillEl);
-
-    plusBtnEl=callCreateElement(doc,'button');
-    callSetAttribute(plusBtnEl,'class','cg-plus');
-    callSetAttribute(plusBtnEl,'data-testid','html-annotate-plus');
-    callSetAttribute(plusBtnEl,'type','button');
-    callSetAttribute(plusBtnEl,'aria-label','添加元素评论');
-    if(setNodeTextContent) setNodeTextContent(plusBtnEl,'+');
-    setCss(plusBtnEl,'position','fixed');
-    setCss(plusBtnEl,'pointer-events','auto');
-    setCss(plusBtnEl,'display','none');
-    setCss(plusBtnEl,'z-index','4');
-    setCss(plusBtnEl,'box-sizing','border-box');
-    setCss(plusBtnEl,'width','24px');
-    setCss(plusBtnEl,'height','24px');
-    setCss(plusBtnEl,'border-radius','6px');
-    setCss(plusBtnEl,'border','1.5px solid #ffffff');
-    setCss(plusBtnEl,'background',accentColor);
-    setCss(plusBtnEl,'color','#ffffff');
-    setCss(plusBtnEl,'font-family','system-ui,-apple-system,sans-serif');
-    setCss(plusBtnEl,'font-size','16px');
-    setCss(plusBtnEl,'font-weight','700');
-    setCss(plusBtnEl,'line-height','1');
-    setCss(plusBtnEl,'cursor','pointer');
-    setCss(plusBtnEl,'align-items','center');
-    setCss(plusBtnEl,'justify-content','center');
-    setCss(plusBtnEl,'padding','0');
-    setCss(plusBtnEl,'margin','0');
-    setCss(plusBtnEl,'box-shadow','0 2px 8px rgba(0,0,0,0.28)');
-    callAddEventListener(plusBtnEl,'mousedown',function(ev){
-      if(!isEventTrusted(ev)) return;
-      callPreventDefault(ev);
-      callStopPropagation(ev);
-      callStopImmediatePropagation(ev);
-    },false);
-    callAddEventListener(plusBtnEl,'click',function(ev){
-      if(!isEventTrusted(ev)) return;
-      callPreventDefault(ev);
-      callStopPropagation(ev);
-      callStopImmediatePropagation(ev);
-      if(hoveredEl&&annotateEnabled){
-        selectElement(hoveredEl);
-      }
-    },false);
-    callAppendChild(shadowRoot,plusBtnEl);
-
-    callAppendChild(root,hostEl);
-    return true;
-  }
-
-  function applyTheme(color){
-    if(typeof color==='string'&&origRegExpExec(RE_SAFE_ACCENT,callStrTrim(color))!==null){
-      accentColor=callStrTrim(color);
-    }
-    if(boxEl) setCss(boxEl,'border','2px solid '+accentColor);
-    if(tagPillEl) setCss(tagPillEl,'background',accentColor);
-    if(plusBtnEl) setCss(plusBtnEl,'background',accentColor);
-  }
-
-  function hideHoverUi(){
-    var hadHover=Boolean(hoveredEl||lastHoverRect);
-    hoveredEl=null;
-    lastHoverRect=null;
-    lastPlusRect=null;
-    if(boxEl) setCss(boxEl,'display','none');
-    if(tagPillEl) setCss(tagPillEl,'display','none');
-    if(plusBtnEl) setCss(plusBtnEl,'display','none');
-    if(hadHover) postToHost({type:'html-picker:hover',payload:null});
-  }
-
-  function renderHoverFor(el){
-    if(!el||!annotateEnabled||!ensureOverlay()){hideHoverUi();return;}
-    var rect=readRect(el);
-    if(rect.width<=0&&rect.height<=0){hideHoverUi();return;}
-    var vp=viewportSize();
-
-    setCss(boxEl,'display','block');
-    setCss(boxEl,'top',rect.top+'px');
-    setCss(boxEl,'left',rect.left+'px');
-    setCss(boxEl,'width',rect.width+'px');
-    setCss(boxEl,'height',rect.height+'px');
-
-    var elLabel=buildElementLabel(el);
-    var rw=numRound(rect.width);
-    var rh=numRound(rect.height);
-    var lbl=elLabel+' · '+rw+'×'+rh;
-    if(setNodeTextContent) setNodeTextContent(tagPillEl,lbl);
-    var pillTop=rect.top-24>=4?rect.top-24:numMin(vp.h-24,rect.bottom+4);
-    var pillLeft=numMax(4,numMin(rect.left,vp.w-160));
-    setCss(tagPillEl,'display','block');
-    setCss(tagPillEl,'top',pillTop+'px');
-    setCss(tagPillEl,'left',pillLeft+'px');
-
-    var btnSize=24;
-    var plusLeft=rect.right-btnSize+4;
-    if(plusLeft+btnSize>vp.w-4) plusLeft=vp.w-btnSize-4;
-    if(plusLeft<4) plusLeft=4;
-    var plusTop=rect.top-10;
-    if(plusTop<4) plusTop=numMax(4,rect.top+2);
-    if(plusTop+btnSize>vp.h-4) plusTop=numMax(4,vp.h-btnSize-4);
-    setCss(plusBtnEl,'display','inline-flex');
-    setCss(plusBtnEl,'top',plusTop+'px');
-    setCss(plusBtnEl,'left',plusLeft+'px');
-
-    lastHoverRect={left:rect.left,top:rect.top,right:rect.right,bottom:rect.bottom};
-    lastPlusRect={left:plusLeft,top:plusTop,right:plusLeft+btnSize,bottom:plusTop+btnSize};
-    postToHost({
-      type:'html-picker:hover',
-      payload:{label:elLabel,tagName:getLowerTag(el),width:rw,height:rh}
-    });
-  }
-
-  function renderBadges(){
-    if(!badgeSelectors||badgeSelectors.length===0){
-      if(badgesLayerEl){
-        var ch=getFirstChild?getFirstChild(badgesLayerEl):null;
-        while(ch){
-          var nxt=getNextSibling?getNextSibling(ch):null;
-          callRemoveChild(badgesLayerEl,ch);
-          ch=nxt;
-        }
-      }
-      return;
-    }
-    if(!ensureOverlay()||!badgesLayerEl) return;
-    var ch2=getFirstChild?getFirstChild(badgesLayerEl):null;
-    while(ch2){
-      var nxt2=getNextSibling?getNextSibling(ch2):null;
-      callRemoveChild(badgesLayerEl,ch2);
-      ch2=nxt2;
-    }
-    var vp=viewportSize();
-    for(var i=0;i<badgeSelectors.length;i+=1){
-      var item=badgeSelectors[i];
-      if(!item||typeof item.selector!=='string') continue;
-      var target=null;
-      try{target=callDocQuerySelector(doc,item.selector);}catch(_e){target=null;}
-      if(!target) continue;
-      var rect=readRect(target);
-      if(rect.width<=0&&rect.height<=0) continue;
-      var b=callCreateElement(doc,'div');
-      callSetAttribute(b,'class','cg-badge');
-      callSetAttribute(b,'data-testid','html-annotate-badge');
-      if(setNodeTextContent) setNodeTextContent(b,'#'+(item.index||(i+1)));
-      var top=numMax(2,numMin(vp.h-20,rect.top-8));
-      var left=numMax(2,numMin(vp.w-28,rect.left-8));
-      setCss(b,'position','fixed');
-      setCss(b,'pointer-events','auto');
-      setCss(b,'min-width','20px');
-      setCss(b,'height','18px');
-      setCss(b,'padding','0 5px');
-      setCss(b,'border-radius','999px');
-      setCss(b,'background',accentColor);
-      setCss(b,'color','#ffffff');
-      setCss(b,'border','1.5px solid #ffffff');
-      setCss(b,'font-family','ui-monospace,SFMono-Regular,Menlo,monospace');
-      setCss(b,'font-size','11px');
-      setCss(b,'font-weight','700');
-      setCss(b,'line-height','16px');
-      setCss(b,'text-align','center');
-      setCss(b,'box-shadow','0 1px 4px rgba(0,0,0,0.28)');
-      setCss(b,'top',top+'px');
-      setCss(b,'left',left+'px');
-      callAppendChild(badgesLayerEl,b);
-    }
-  }
-
-  function scheduleBadgesRender(){
-    if(badgeRafId) return;
-    badgeRafId=callRaf(function(){
-      badgeRafId=0;
-      renderBadges();
-    });
-  }
-
   var controlPort=null;
   var closed=false;
 
-  function postToHost(msg){
+  function postToHost(type,payload,extraField,extraVal){
     if(closed||!controlPort) return;
     try{
-      msg.channel=CHANNEL;
-      msg.nonce=UP_NONCE;
-      callPortPost(controlPort,msg);
+      var env=objCreate(null);
+      env.channel=CHANNEL;
+      env.nonce=UP_NONCE;
+      env.type=type;
+      if(payload!==undefined) env.payload=payload;
+      if(extraField) env[extraField]=extraVal;
+      callPortPost(controlPort,env);
     }catch(_e){}
+  }
+
+  function clearHoverReport(reason){
+    var hadHover=!!hoveredEl;
+    hoveredEl=null;
+    if(reason!=='leave') lastHoveredEl=null;
+    if(hadHover){
+      postToHost('html-picker:hover',null,'reason',reason||'blank');
+    }
+  }
+
+  function reportHoverFor(el){
+    if(!el||!annotateEnabled){clearHoverReport('blank');return;}
+    var rect=readRect(el);
+    if(rect.width<=0&&rect.height<=0){clearHoverReport('blank');return;}
+    var payload=objCreate(null);
+    payload.label=buildElementLabel(el);
+    payload.tagName=getLowerTag(el);
+    payload.selector=buildCssSelector(el);
+    payload.width=numRound(rect.width);
+    payload.height=numRound(rect.height);
+    payload.rect=makeRectObj(rect);
+    postToHost('html-picker:hover',payload);
+  }
+
+  function reportBadgesRects(){
+    if(closed||!controlPort) return;
+    var items=[];
+    if(badgeSelectors&&badgeSelectors.length>0){
+      var cap=numMin(badgeSelectors.length,100);
+      for(var i=0;i<cap;i+=1){
+        var item=badgeSelectors[i];
+        if(!item||typeof item.selector!=='string') continue;
+        var target=null;
+        try{target=callDocQuerySelector(doc,item.selector);}catch(_e){target=null;}
+        if(!target) continue;
+        var rect=readRect(target);
+        if(rect.width<=0&&rect.height<=0) continue;
+        var entry=objCreate(null);
+        entry.index=item.index||(i+1);
+        entry.selector=item.selector;
+        entry.rect=makeRectObj(rect);
+        callArrPush(items,entry);
+      }
+    }
+    var payload=objCreate(null);
+    payload.items=items;
+    postToHost('html-picker:badges-rects',payload);
+  }
+
+  function scheduleBadgesReport(){
+    if(badgeRafId) return;
+    badgeRafId=callRaf(function(){
+      badgeRafId=0;
+      reportBadgesRects();
+    });
   }
 
   function selectElement(el){
@@ -1313,51 +1149,35 @@ try{
     var info=extractSafeElementInfo(el);
     activeSelector=info.selector;
     syncScrollListeners();
-    postToHost({type:'html-picker:selected',payload:info});
-  }
-
-  function pointInRect(x,y,r,pad){
-    if(!r) return false;
-    var p=pad||0;
-    return x>=r.left-p&&x<=r.right+p&&y>=r.top-p&&y<=r.bottom+p;
+    postToHost('html-picker:selected',info);
   }
 
   function onPointerMove(ev){
     if(!annotateEnabled) return;
-    var t=getEventTarget?getEventTarget(ev):null;
-    if(t&&hostEl&&(t===hostEl||callNodeContains(hostEl,t))) return;
     var x=getMouseClientX?getMouseClientX(ev):0;
     var y=getMouseClientY?getMouseClientY(ev):0;
-    if(hoveredEl&&pointInRect(x,y,lastPlusRect,4)) return;
-    pendingHoverPoint={x:x,y:y};
+    var ptObj=objCreate(null);
+    ptObj.x=x;
+    ptObj.y=y;
+    pendingHoverPoint=ptObj;
     if(hoverRafId) return;
     hoverRafId=callRaf(function(){
       hoverRafId=0;
       if(!annotateEnabled||!pendingHoverPoint) return;
       var pt=pendingHoverPoint;
       pendingHoverPoint=null;
-      if(hoveredEl&&pointInRect(pt.x,pt.y,lastPlusRect,4)) return;
       var hit=null;
       try{hit=callElementFromPoint(doc,pt.x,pt.y);}catch(_e){hit=null;}
       var docEl=getDocElement?getDocElement(doc):null;
       var bodyEl=getDocBody?getDocBody(doc):null;
-      if(hit&&hostEl&&(hit===hostEl||callNodeContains(hostEl,hit))) return;
       if(!hit||hit===docEl||hit===bodyEl){
-        if(hoveredEl&&lastHoverRect&&lastPlusRect){
-          var env={
-            left:numMin(lastHoverRect.left,lastPlusRect.left),
-            top:numMin(lastHoverRect.top,lastPlusRect.top),
-            right:numMax(lastHoverRect.right,lastPlusRect.right),
-            bottom:numMax(lastHoverRect.bottom,lastPlusRect.bottom)
-          };
-          if(pointInRect(pt.x,pt.y,env,6)) return;
-        }
-        hideHoverUi();
+        clearHoverReport('blank');
         return;
       }
       if(hit===hoveredEl) return;
       hoveredEl=hit;
-      renderHoverFor(hit);
+      lastHoveredEl=hit;
+      reportHoverFor(hit);
     });
   }
 
@@ -1366,17 +1186,16 @@ try{
     var t=getEventTarget?getEventTarget(ev):null;
     var docEl=getDocElement?getDocElement(doc):null;
     if(t&&t!==doc&&t!==docEl) return;
-    hideHoverUi();
+    clearHoverReport('leave');
   }
 
   function onClickCapture(ev){
     if(!annotateEnabled) return;
-    var t=getEventTarget?getEventTarget(ev):null;
-    if(t&&hostEl&&(t===hostEl||callNodeContains(hostEl,t))) return;
     if(!isEventTrusted(ev)) return;
     callPreventDefault(ev);
     callStopPropagation(ev);
     callStopImmediatePropagation(ev);
+    var t=getEventTarget?getEventTarget(ev):null;
     var target=t;
     if(!target||(getNodeType&&getNodeType(target)!==1)){
       var x=getMouseClientX?getMouseClientX(ev):0;
@@ -1385,17 +1204,16 @@ try{
     }
     var docEl=getDocElement?getDocElement(doc):null;
     var bodyEl=getDocBody?getDocBody(doc):null;
-    if(target&&target!==hostEl&&target!==docEl&&target!==bodyEl){
+    if(target&&target!==docEl&&target!==bodyEl){
       hoveredEl=target;
-      renderHoverFor(target);
+      lastHoveredEl=target;
+      reportHoverFor(target);
       selectElement(target);
     }
   }
 
   function onAuxClickOrSubmitCapture(ev){
     if(!annotateEnabled) return;
-    var t=getEventTarget?getEventTarget(ev):null;
-    if(t&&hostEl&&(t===hostEl||callNodeContains(hostEl,t))) return;
     if(!isEventTrusted(ev)) return;
     callPreventDefault(ev);
     callStopPropagation(ev);
@@ -1410,12 +1228,17 @@ try{
       callPreventDefault(ev);
       callStopPropagation(ev);
       callStopImmediatePropagation(ev);
-      postToHost({type:'html-picker:escape'});
+      postToHost('html-picker:escape');
     }
   }
 
   function onScrollOrResize(){
-    if(badgeSelectors&&badgeSelectors.length>0) scheduleBadgesRender();
+    if(badgeSelectors&&badgeSelectors.length>0) scheduleBadgesReport();
+    if(annotateEnabled&&hoveredEl){
+      var connected=true;
+      try{if(getIsConnected) connected=!!getIsConnected(hoveredEl);}catch(_e){}
+      if(connected) reportHoverFor(hoveredEl);
+    }
     if(!activeSelector) return;
     if(anchorRafId) return;
     anchorRafId=callRaf(function(){
@@ -1425,19 +1248,23 @@ try{
       try{target=callDocQuerySelector(doc,activeSelector);}catch(_e){target=null;}
       if(!target) return;
       var r=readRect(target);
-      postToHost({
-        type:'html-picker:anchor-rect',
-        payload:{selector:activeSelector,rect:{top:r.top,left:r.left,width:r.width,height:r.height}}
-      });
+      var payload=objCreate(null);
+      payload.selector=activeSelector;
+      payload.rect=makeRectObj(r);
+      postToHost('html-picker:anchor-rect',payload);
     });
   }
 
+  function onDomReadyForBadges(){
+    if(badgeSelectors&&badgeSelectors.length>0) reportBadgesRects();
+  }
+
   function syncScrollListeners(){
-    var need=Boolean(activeSelector||(badgeSelectors&&badgeSelectors.length>0));
+    var need=!!(annotateEnabled||activeSelector||(badgeSelectors&&badgeSelectors.length>0));
     if(need&&!scrollListenersBound){
       scrollListenersBound=true;
-      callAddEventListener(window,'scroll',onScrollOrResize,{capture:true,passive:true});
-      callAddEventListener(window,'resize',onScrollOrResize,{passive:true});
+      callAddEventListener(window,'scroll',onScrollOrResize,makeListenerOpts(true,true));
+      callAddEventListener(window,'resize',onScrollOrResize,makeListenerOpts(false,true));
     }else if(!need&&scrollListenersBound){
       scrollListenersBound=false;
       callRemoveEventListener(window,'scroll',onScrollOrResize,true);
@@ -1448,20 +1275,20 @@ try{
   }
 
   function setAnnotateMode(enabled){
-    var next=Boolean(enabled);
+    var next=!!enabled;
     if(next===annotateEnabled) return;
     annotateEnabled=next;
     if(next){
-      ensureOverlay();
       if(!activeListenersBound){
         activeListenersBound=true;
-        callAddEventListener(window,'pointermove',onPointerMove,{capture:true,passive:true});
+        callAddEventListener(window,'pointermove',onPointerMove,makeListenerOpts(true,true));
         callAddEventListener(doc,'pointerleave',onPointerLeave,false);
         callAddEventListener(window,'click',onClickCapture,true);
         callAddEventListener(window,'auxclick',onAuxClickOrSubmitCapture,true);
         callAddEventListener(window,'submit',onAuxClickOrSubmitCapture,true);
         callAddEventListener(window,'keydown',onKeyDownCapture,true);
       }
+      syncScrollListeners();
     }else{
       if(activeListenersBound){
         activeListenersBound=false;
@@ -1474,7 +1301,8 @@ try{
       }
       if(hoverRafId){callCancelRaf(hoverRafId);hoverRafId=0;}
       pendingHoverPoint=null;
-      hideHoverUi();
+      clearHoverReport('mode-off');
+      syncScrollListeners();
     }
   }
 
@@ -1483,15 +1311,25 @@ try{
     if(!msg||typeof msg!=='object'||msg.channel!==CHANNEL||msg.nonce!==DOWN_NONCE) return;
     var tp=msg.type;
     if(tp==='html-picker:ping'){
-      postToHost({type:'html-picker:pong',token:typeof msg.token==='string'?msg.token:''});
+      postToHost('html-picker:pong',undefined,'token',typeof msg.token==='string'?msg.token:'');
       return;
     }
     if(tp==='html-picker:set-mode'){
-      setAnnotateMode(Boolean(msg.enabled));
+      setAnnotateMode(!!msg.enabled);
       return;
     }
-    if(tp==='html-picker:set-theme'){
-      applyTheme(msg.accentColor);
+    if(tp==='html-picker:select-hovered'){
+      if(!annotateEnabled) return;
+      var target=null;
+      if(lastHoveredEl){
+        var okConn=true;
+        try{if(getIsConnected) okConn=!!getIsConnected(lastHoveredEl);}catch(_e){}
+        if(okConn) target=lastHoveredEl;
+      }
+      if(!target&&typeof msg.selector==='string'&&msg.selector){
+        try{target=callDocQuerySelector(doc,msg.selector);}catch(_e){target=null;}
+      }
+      if(target) selectElement(target);
       return;
     }
     if(tp==='html-picker:set-active'){
@@ -1502,7 +1340,7 @@ try{
     if(tp==='html-picker:sync-badges'){
       badgeSelectors=isArray(msg.items)?msg.items:[];
       syncScrollListeners();
-      renderBadges();
+      reportBadgesRects();
       return;
     }
     if(tp==='html-picker:dispose'){
@@ -1510,18 +1348,26 @@ try{
       setAnnotateMode(false);
       activeSelector='';
       badgeSelectors=[];
+      lastHoveredEl=null;
       syncScrollListeners();
+      callRemoveEventListener(doc,'DOMContentLoaded',onDomReadyForBadges,false);
       try{callPortClose(controlPort);}catch(_e){}
       controlPort=null;
     }
   }
 
-  // 建立倒置私有信道并同步发 bind-port，随后自毁脚本节点
+  callAddEventListener(doc,'DOMContentLoaded',onDomReadyForBadges,makeListenerOpts(false,true));
+
+  // 建立倒置私有信道并同步发无原型 bind-port，随后自毁脚本节点
   var ch=new OrigMessageChannel();
   controlPort=ch.port2;
   callAddEventListener(controlPort,'message',onHostMessage,false);
   callPortStart(controlPort);
-  callParentPostMessage({channel:CHANNEL,nonce:UP_NONCE,type:'html-picker:bind-port'},'*',[ch.port1]);
+  var bindMsg=objCreate(null);
+  bindMsg.channel=CHANNEL;
+  bindMsg.nonce=UP_NONCE;
+  bindMsg.type='html-picker:bind-port';
+  callParentPostMessage(bindMsg,'*',[ch.port1]);
 
   if(ownScript){
     try{

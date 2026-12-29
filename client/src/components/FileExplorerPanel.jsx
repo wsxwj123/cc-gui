@@ -12,7 +12,11 @@ import { copyButtonKind, pickCopySource, canCopyImageBitmap, copyImageBitmap, CO
 import { officeMediaKind } from '../utils/officeMedia.js';
 import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
-import { normalizeDisplayPath } from '../utils/inlineComments.js';
+import {
+  doesArtifactDockOwnCommentBar,
+  inlineCommentSessionKey,
+  normalizeDisplayPath,
+} from '../utils/inlineComments.js';
 import {
   createLinkEventNonce,
   parentDirOfPath,
@@ -173,7 +177,6 @@ export function FileExplorerPanel() {
   const paneSessions = useStore((s) => s.paneSessions);
   const activeTabIndex = useStore((s) => s.activeTabIndex);
   const selectedProject = useStore((s) => s.selectedProject);
-  const dockOwnsCommentBar = useStore((s) => Boolean(s.artifactDock && /^(?:html|htm)$/i.test(String(s.artifactDock.lang || s.artifactDock.language || '').trim())));
   const { isLocked, effectiveProject, effectiveSession } = usePanelScope();
   // r203:只取聚焦窗格的会话,不退回 selectedSession(最左一格的镜像)——分屏聚焦空窗格时退回会让
   // 「添加到上下文」塞进最左一格。聚焦窗格为空时根目录落到侧栏选中的工作区,与单栏首页一致。
@@ -211,6 +214,18 @@ export function FileExplorerPanel() {
   const commentSessionId = commentSession?.sessionId || null;
   const lockedProjectPath = isLocked ? (effectiveProject?.path || '') : '';
   const lockedProjectHash = isLocked ? (effectiveProject?.hash || '') : '';
+  const fileCommentSessionKey = inlineCommentSessionKey({
+    sessionId: commentSessionId,
+    activeSession: commentSession,
+    isLocked,
+    lockedProjectPath,
+    lockedProjectHash,
+  });
+  const dockOwnsCommentBar = useStore((s) => doesArtifactDockOwnCommentBar(s.artifactDock, {
+    panelScope: 'file',
+    panelSessionKey: fileCommentSessionKey,
+    focusedSession: (s.paneSessions && s.paneSessions[s.activeTabIndex || 0]) || s.selectedSession || null,
+  }));
   const inlineComments = useInlineComments({
     scope: 'file',
     sessionId: commentSessionId,

@@ -30,7 +30,11 @@ import { MarkdownRenderer } from './MarkdownRenderer.jsx';
 import { ChatWorkspaceContext } from './ChatLinkPopover.jsx';
 import { DiffViewer } from './DiffViewer.jsx';
 import { PreviewBody } from './ArtifactPreview.jsx';
-import { normalizeDisplayPath } from '../utils/inlineComments.js';
+import {
+  doesArtifactDockOwnCommentBar,
+  inlineCommentSessionKey,
+  normalizeDisplayPath,
+} from '../utils/inlineComments.js';
 import {
   useInlineComments,
   InlineCommentSummaryBar,
@@ -445,15 +449,28 @@ export function ArtifactsPanel() {
   const effectiveProjectHash = activeSession?.projectHash || null;
   const effectiveProjectPath = activeSession?.projectPath || '';
   const sessionKey = effectiveSid && effectiveProjectHash ? `${effectiveProjectHash}::${effectiveSid}` : '';
-  const dockOwnsCommentBar = useStore((s) => Boolean(s.artifactDock && /^(?:html|htm)$/i.test(String(s.artifactDock.lang || s.artifactDock.language || '').trim())));
+  const artifactLockedProjectPath = isLocked ? (lockedScope?.projectPath || '') : '';
+  const artifactLockedProjectHash = isLocked ? (lockedScope?.projectHash || '') : '';
+  const artifactCommentSessionKey = inlineCommentSessionKey({
+    sessionId: effectiveSid,
+    activeSession,
+    isLocked,
+    lockedProjectPath: artifactLockedProjectPath,
+    lockedProjectHash: artifactLockedProjectHash,
+  });
+  const dockOwnsCommentBar = useStore((s) => doesArtifactDockOwnCommentBar(s.artifactDock, {
+    panelScope: 'artifact',
+    panelSessionKey: artifactCommentSessionKey,
+    focusedSession: (s.paneSessions && s.paneSessions[s.activeTabIndex || 0]) || s.selectedSession || null,
+  }));
 
   const inlineComments = useInlineComments({
     scope: 'artifact',
     sessionId: effectiveSid,
     activeSession,
     isLocked,
-    lockedProjectPath: isLocked ? (lockedScope?.projectPath || '') : '',
-    lockedProjectHash: isLocked ? (lockedScope?.projectHash || '') : '',
+    lockedProjectPath: artifactLockedProjectPath,
+    lockedProjectHash: artifactLockedProjectHash,
   });
 
   // 找到当前生效会话对应的窗格消息（严格校验归属 paneMessagesSid）

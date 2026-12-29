@@ -368,7 +368,7 @@ function fileReadErrorCode(status) {
 }
 
 const FILES_READ_CTRL_RE = /[\x00-\x1f\x7f]/;
-const EXPLICIT_UNC_OR_DEVICE_PREFIX_RE = /^(?:\/\/|\\\\|\\\\\.\\|\\\\\?\\|\\\?\?\\|\\Device\\)/i;
+const EXPLICIT_UNC_OR_DEVICE_PREFIX_RE = /^(?:[\\/]{2}|\\\\\.\\|\\\\\?\\|\\\?\?\\|\\Device\\)/i;
 const MAX_WITHIN_SYMLINK_HOPS = 40;
 
 function sendFileReadError(req, res, status, code, error) {
@@ -450,10 +450,9 @@ function isPathInsideWithMod(pathMod, child, parent, isWin) {
   const target = pathMod.resolve(child);
   const rel = pathMod.relative(base, target);
   if (rel === '') return true;
-  if (isWin) {
-    return !rel.startsWith('..') && !pathMod.isAbsolute(rel);
-  }
-  return !rel.startsWith('..') && !pathMod.isAbsolute(rel);
+  if (rel === '..' || rel.startsWith(`..${pathMod.sep}`)) return false;
+  if (isWin && rel.startsWith('../')) return false;
+  return !pathMod.isAbsolute(rel);
 }
 
 /**
@@ -705,8 +704,8 @@ export async function resolveFilesReadWithWithin(rawPath, rawWithin, options = {
       }
       const linkTarget = rlRes.target;
 
-      // 尾跳软链目标自身带尾斜杠时同步合并目录意图
-      if (queue.length === 0 && (isWin ? /[\\/]$/.test(linkTarget) : linkTarget.endsWith('/'))) {
+      // 尾跳软链目标自身带尾斜杠或 /. 时同步合并目录意图
+      if (queue.length === 0 && hasTrailingDirIntent(linkTarget, isWin)) {
         trailingDirHint = true;
       }
 
@@ -724,7 +723,7 @@ export async function resolveFilesReadWithWithin(rawPath, rawWithin, options = {
           cur = `${m1[1]}:\\`;
           const segs = rest.split(/[\\/]+/).filter(Boolean);
           queue.unshift(...segs);
-        } else if (/^(?:\\\\\?\\UNC\\|\\\?\?\\UNC\\|\\\\|\/\/|\\\\\?\\|\\\?\?\\|\\\\\.\\|\\Device\\)/i.test(linkTarget)) {
+        } else if (/^(?:\\\\\?\\UNC\\|\\\?\?\\UNC\\|[\\/]{2}|\\\\\?\\|\\\?\?\\|\\\\\.\\|\\Device\\)/i.test(linkTarget)) {
           return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '禁止跟随网络共享、设备或卷路径符号链接' };
         } else {
           const m2 = /^([A-Za-z]):[\\/]([\s\S]*)$/.exec(linkTarget);
@@ -748,7 +747,10 @@ export async function resolveFilesReadWithWithin(rawPath, rawWithin, options = {
             const segs = linkTarget.slice(1).split(/[\\/]+/).filter(Boolean);
             queue.unshift(...segs);
           } else {
-            // 形态 ④：常规相对路径（严禁冒号，拦 D:foo 与 ADS）
+            // 形态 ④：常规相对路径（fail-closed 拦截一切前导分隔符、盘符相对路径 D:foo 与 ADS）
+            if (/^[\\/]/.test(linkTarget)) {
+              return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '符号链接目标包含非法前导路径分隔符' };
+            }
             if (linkTarget.includes(':')) {
               return { ok: false, status: 403, code: 'FILE_READ_FORBIDDEN', error: '符号链接目标包含非法盘符相对路径或数据流' };
             }
