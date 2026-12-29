@@ -15533,6 +15533,21 @@ function ProviderManager({
   const currentProvider = useStore((s) => s.currentProvider);
   const remoteAuth = useStore((s) => s.remoteAuth);
   const effectiveRestricted = Boolean(isRestricted || !remoteAuth?.resolved || remoteAuth?.isLocal !== true);
+  const [isNarrow, setIsNarrow] = useState(() => (
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 767px)').matches
+      : false
+  ));
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(() => Boolean(initialEditId));
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
+    const mq = window.matchMedia('(max-width: 767px)');
+    const sync = () => setIsNarrow(mq.matches);
+    sync();
+    mq.addEventListener?.('change', sync);
+    return () => mq.removeEventListener?.('change', sync);
+  }, []);
 
   const [importStatus, setImportStatus] = useState({ imported: true, ccSwitchAvailable: false, ccSwitchCount: 0 });
   const [importing, setImporting] = useState(false);
@@ -15706,6 +15721,7 @@ function ProviderManager({
       setInspectMode('detail');
       setSelectedRowId(hit.id);
       setHeaderTestResult(null);
+      setMobileDetailOpen(true);
     }
   }, [initialEditId, rows]);
 
@@ -15801,6 +15817,7 @@ function ProviderManager({
                 setCloneSeed(null);
                 setHeaderTestResult(null);
                 setInspectMode('create');
+                setMobileDetailOpen(true);
               });
             }}
             className={`flex-1 h-8 px-2.5 rounded-lg text-[length:var(--fs-ui)] font-medium font-body inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
@@ -15899,12 +15916,16 @@ function ProviderManager({
                     ms.toggle(p.id);
                     return;
                   }
-                  if (inspectMode === 'detail' && inspectedRow?.id === p.id) return;
+                  if (inspectMode === 'detail' && inspectedRow?.id === p.id) {
+                    if (isNarrow) setMobileDetailOpen(true);
+                    return;
+                  }
                   void runWithDirtyGuard(() => {
                     setCloneSeed(null);
                     setHeaderTestResult(null);
                     setInspectMode('detail');
                     setSelectedRowId(p.id);
+                    setMobileDetailOpen(true);
                   });
                 }}
                 className="flex-1 min-w-0 text-left flex items-center gap-2"
@@ -15973,6 +15994,23 @@ function ProviderManager({
     <div data-testid="provider-detail-pane" className="h-full flex flex-col min-h-0 overflow-hidden bg-canvas">
       {/* 右栏顶部固定头栏（不随表单滚走） */}
       <div className="shrink-0 px-5 py-3 border-b border-canvas-deep bg-canvas flex items-center justify-between gap-3 flex-wrap">
+        {isNarrow && (
+          <button
+            type="button"
+            data-testid="provider-mobile-back-list-btn"
+            onClick={() => {
+              void runWithDirtyGuard(() => {
+                setCloneSeed(null);
+                setInspectMode('detail');
+                setMobileDetailOpen(false);
+              });
+            }}
+            className="inline-flex items-center gap-1 text-[length:var(--fs-ui)] text-accent font-body shrink-0 -ml-1 px-1 py-0.5 rounded hover:bg-canvas-warm"
+          >
+            <ChevronLeft size={16} />
+            <span>列表</span>
+          </button>
+        )}
         {inspectMode === 'create' ? (
           <>
             <div className="min-w-0 flex-1">
@@ -15990,6 +16028,7 @@ function ProviderManager({
                 void runWithDirtyGuard(() => {
                   setCloneSeed(null);
                   setInspectMode('detail');
+                  if (isNarrow) setMobileDetailOpen(false);
                 });
               }}
               className="h-8 px-3 rounded-lg border border-canvas-deep text-[length:var(--fs-ui)] text-ink-muted hover:text-ink hover:bg-canvas-warm font-body shrink-0"
@@ -16097,6 +16136,7 @@ function ProviderManager({
                 void runWithDirtyGuard(() => {
                   setCloneSeed(null);
                   setInspectMode('detail');
+                  if (isNarrow) setMobileDetailOpen(false);
                 });
               }}
               onSaved={(savedId) => {
@@ -16149,6 +16189,7 @@ function ProviderManager({
                         });
                         setHeaderTestResult(null);
                         setInspectMode('create');
+                        setMobileDetailOpen(true);
                       });
                     }}
                     className="h-7 px-2.5 rounded-lg border border-canvas-deep text-[length:var(--fs-meta)] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body"
@@ -16193,6 +16234,14 @@ function ProviderManager({
       </div>
     </div>
   );
+
+  if (isNarrow) {
+    return (
+      <div data-testid="provider-manager" className="h-full flex-1 min-h-0 flex flex-col overflow-hidden bg-canvas">
+        {mobileDetailOpen ? detailConfigPane : masterListPane}
+      </div>
+    );
+  }
 
   return (
     <div data-testid="provider-manager" className="h-full flex-1 min-h-0 flex flex-col overflow-hidden bg-canvas">
@@ -18110,6 +18159,8 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
 // 修正批#7:本页只留 切换/选模型;增删改/导入/隐藏/批量删除收进页顶「管理 Provider」
 // 入口(onManage → 同一导航流全屏页,渲染与桌面弹窗同一个 ProviderManager 组件)。
 function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onManage }) {
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isMobileRestricted = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
   // r125:首帧用最近一次成功的列表(模块级缓存),加载失败时保留它(P3-1)。
   const [providers, setProviders] = useState(() => (Array.isArray(getCachedProviderList()?.providers) ? getCachedProviderList().providers : []));
   const [openaiProviders, setOpenaiProviders] = useState(() => (Array.isArray(getCachedProviderList()?.openaiProviders) ? getCachedProviderList().openaiProviders : []));
@@ -18147,6 +18198,7 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
   // 既有切换链路原样保留(/api/provider/switch + clearModelOverrides + 双 fetch +
   // provider-change 广播),只加了成功返回值供 pickModel 判断。
   const switchTo = async (id, model) => {
+    if (isMobileRestricted) return false;
     setSwitching(true);
     let ok = false;
     try {
@@ -18173,6 +18225,7 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
   // 展开列表里点某个模型 id:切到该 provider(既有链路)+ per-pane 选中该模型,
   // 成功后返回菜单根(onPicked)。m 为空 = 该 provider 无模型列表,仅切换。
   const pickModel = async (p, m) => {
+    if (isMobileRestricted) return;
     const ok = await switchTo(p.id, m || undefined);
     if (!ok) return;
     if (m) useStore.getState().setModelFor(permKey, m); // clearModelOverrides 之后再钉,pin 存活
@@ -18246,8 +18299,13 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
                     ) : (
                       <div className="py-1">
                         {(models.length ? models : [null]).map((m) => (
-                          <button key={m ?? 'default'} disabled={switching} onClick={() => pickModel(p, m)}
-                            className={`w-full flex items-center gap-2 pl-8 pr-4 py-2.5 text-left hover:bg-canvas-warm transition-colors ${switching ? 'opacity-50' : ''}`}>
+                          <button
+                            key={m ?? 'default'}
+                            disabled={switching || isMobileRestricted}
+                            title={isMobileRestricted ? '公网受限模式禁止切换 Provider' : undefined}
+                            onClick={() => { if (!isMobileRestricted) void pickModel(p, m); }}
+                            className={`w-full flex items-center gap-2 pl-8 pr-4 py-2.5 text-left hover:bg-canvas-warm transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${switching ? 'opacity-50' : ''}`}
+                          >
                             <span className="flex-1 text-[0.8125rem] font-mono text-ink truncate">{m || '（默认模型）'}</span>
                             <span className="text-[0.75rem] text-ink-faint font-body shrink-0">切换并使用</span>
                           </button>
@@ -18255,10 +18313,14 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
                       </div>
                     )}
                     {p.source === 'openai' && (
-                      <div className="px-4"><OpenAIModelManager provider={p} onSaved={load} /></div>
+                      <fieldset disabled={isMobileRestricted} className={`px-4 min-w-0 border-0 m-0 ${isMobileRestricted ? 'opacity-65' : ''}`}>
+                        <OpenAIModelManager provider={p} onSaved={load} />
+                      </fieldset>
                     )}
                     {(p.source === 'ccswitch' || p.source === 'openai') && (
-                      <div className="px-4"><ProviderOverrideEditor provider={p} override={overrides[p.id]} onSaved={load} /></div>
+                      <fieldset disabled={isMobileRestricted} className={`px-4 min-w-0 border-0 m-0 ${isMobileRestricted ? 'opacity-65' : ''}`}>
+                        <ProviderOverrideEditor provider={p} override={overrides[p.id]} onSaved={load} />
+                      </fieldset>
                     )}
                   </div>
                 )}
@@ -18466,6 +18528,10 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
             onManage={() => push('providermanage')}
           />
         </div>
+      ) : page === 'providermanage' ? (
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <ProviderManager isRestricted={isMobileRestricted} />
+        </div>
       ) : (
         <div className="flex-1 min-h-0 overflow-y-auto">
           {page === 'root' && (
@@ -18547,8 +18613,6 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
               <div className="h-8" />
             </div>
           )}
-          {/* 修正批#7:管理页 = 与桌面弹窗同一 ProviderManager 组件,宿主为导航流页面 */}
-          {page === 'providermanage' && <div className="px-3 py-2"><ProviderManager isRestricted={isMobileRestricted} /></div>}
           {page === 'appearance' && <MobileAppearancePage push={push} />}
           {page === 'theme' && <MobileThemePage />}
           {page === 'readingfont' && <MobileReadingFontPage />}
@@ -19014,7 +19078,7 @@ export default function App() {
   // (Mac) always reports authed, so this is a no-op locally.
   const [authLocked, setAuthLocked] = useState(false);
   const [authNotice, setAuthNotice] = useState('');
-  const [remoteAuthInfo, setRemoteAuthInfo] = useState({ isLocal: true, viaTunnel: false, required: false });
+  const appRemoteAuth = useStore((s) => s.remoteAuth);
   useEffect(() => {
     let alive = true;
     fetch('/api/auth-status', { cache: 'no-store' })
@@ -19032,7 +19096,6 @@ export default function App() {
           resolved: true,
         };
         window.__cguiRemoteAuth = info;
-        setRemoteAuthInfo(info);
         useStore.getState().setRemoteAuth(info);
         setAuthLocked(!!(d?.required && !d?.authed));
         if (!info.isLocal) {
@@ -19045,7 +19108,6 @@ export default function App() {
         if (!alive) return;
         const fallback = { isLocal: false, viaTunnel: true, required: false, accessProfile: null, resolved: true };
         window.__cguiRemoteAuth = fallback;
-        setRemoteAuthInfo(fallback);
         useStore.getState().setRemoteAuth(fallback);
         disposeT2();
       });
@@ -20772,7 +20834,7 @@ export default function App() {
             <HelpCircle size={16} className="shrink-0" />
             <span className="ctrl-label whitespace-nowrap">指引</span>
           </button>
-          {remoteAuthInfo.isLocal === false && (
+          {appRemoteAuth?.resolved === true && appRemoteAuth?.isLocal === false && (
             <button
               type="button"
               data-testid="topbar-logout-btn"

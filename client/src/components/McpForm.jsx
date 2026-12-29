@@ -61,7 +61,9 @@ const HEADER_KEY_RE = /^[!#$%&'*+.^_`|~A-Za-z0-9-]+$/;
 
 // seed:r73 扩展市场的 MCP 行点「添加」时带进来的注册表条目 —— 挂载即预填表单
 // (与面板内注册表搜索选中同一条路径),用户确认后才走下方「添加」提交,不自动连接/安装。
-export function McpForm({ editing, seed, onClose, onSaved }) {
+export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false }) {
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const effectiveRestricted = Boolean(isRestricted || !remoteAuth?.resolved || remoteAuth?.isLocal !== true);
   const isEdit = !!editing;
   // 不再用全屏 spinner 阻塞:编辑时立即用列表已有的 command/transport 回填,表单秒开可编辑。
   // env/scope/autoApprove/label 这些列表里没有的字段后台拉 /config 补齐(claude mcp get 冷启动 ~3s)。
@@ -275,7 +277,7 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
   }, [isEdit, editing?.name, toolsCwd, toolsSessionId]);
   // 切换单个工具启用态 → 即时 PUT 保存该 server 的禁用清单(独立于配置保存,下个回合生效)。
   const toggleTool = async (toolName, nextEnabled) => {
-    if (toolsBusy) return;
+    if (effectiveRestricted || toolsBusy) return;
     setToolsBusy(toolName);
     const nextList = toolsState.list.map((t) => t.name === toolName ? { ...t, enabled: nextEnabled } : t);
     const disabled = nextList.filter((t) => !t.enabled).map((t) => t.name);
@@ -299,6 +301,7 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
   const badHeaderKeys = isStdio ? [] : headerRows.map((r) => r.k.trim()).filter((k) => k && !HEADER_KEY_RE.test(k));
 
   const save = async () => {
+    if (effectiveRestricted) return;
     setErr('');
     setWarn('');
     if (!name.trim()) { setErr('ID 不能为空'); return; }
@@ -606,7 +609,7 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
                           {t.description && <div className="text-[0.75rem] text-ink-faint leading-snug line-clamp-2">{t.description}</div>}
                         </div>
                         {isEdit && (
-                          <button onClick={() => toggleTool(t.name, !t.enabled)} disabled={toolsBusy === t.name}
+                          <button onClick={() => { if (!effectiveRestricted) void toggleTool(t.name, !t.enabled); }} disabled={effectiveRestricted || toolsBusy === t.name}
                             className={`shrink-0 text-[0.75rem] px-1.5 py-0.5 rounded transition-colors ${
                               t.enabled ? 'text-accent hover:bg-accent/10' : 'text-ink-faint bg-canvas-warm hover:text-ink'
                             } disabled:opacity-40`}>
@@ -633,8 +636,8 @@ export function McpForm({ editing, seed, onClose, onSaved }) {
 
         <div className="px-5 py-3 border-t border-canvas-deep flex items-center justify-end gap-2 bg-canvas-warm/40 shrink-0">
           <button onClick={onClose} className="px-3 py-1.5 text-[0.8125rem] text-ink-muted hover:text-ink rounded-md hover:bg-canvas-warm transition-colors">取消</button>
-          <button onClick={save} disabled={saving}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-[0.8125rem] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors disabled:opacity-50">
+          <button onClick={() => { if (!effectiveRestricted) void save(); }} disabled={effectiveRestricted || saving}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-[0.8125rem] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
             {saving && <RefreshCw size={12} className="animate-spin" />}
             {isEdit ? '保存' : '添加'}
           </button>

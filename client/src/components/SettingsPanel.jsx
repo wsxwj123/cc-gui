@@ -573,16 +573,18 @@ export function SettingsPanel({
   useEffect(() => {
     let alive = true;
     fetch('/api/auth-status', { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d) => {
-        if (!alive || !d) return;
+        if (!alive) return;
         const info = {
-          isLocal: d.isLocal === true,
-          viaTunnel: d.viaTunnel === true,
-          accessProfile: d.accessProfile || null,
+          isLocal: d?.isLocal === true,
+          viaTunnel: d?.viaTunnel === true,
+          accessProfile: d?.accessProfile || null,
           resolved: true,
         };
-        window.__cguiRemoteAuth = info;
         useStore.getState().setRemoteAuth(info);
         setAuthInfo(info);
       })
@@ -591,7 +593,6 @@ export function SettingsPanel({
         const fallback = { isLocal: false, viaTunnel: true, accessProfile: null, resolved: true };
         setAuthInfo((cur) => {
           if (cur?.resolved) return cur;
-          window.__cguiRemoteAuth = fallback;
           useStore.getState().setRemoteAuth(fallback);
           return fallback;
         });
@@ -3076,14 +3077,14 @@ export function ChatBackgroundCard({ isLocal } = {}) {
 
   // 换背景/恢复默认前删除服务端旧文件,避免孤儿文件堆积。
   const deleteFile = async (file) => {
-    if (!file) return;
+    if (!file || isRemote) return;
     try { await fetch(`/api/backgrounds/${encodeURIComponent(file)}`, { method: 'DELETE' }); } catch {}
   };
 
   const pickFile = async (e) => {
     const f = e.target.files?.[0];
     e.target.value = ''; // 允许重复选同一文件
-    if (!f) return;
+    if (isRemote || !f) return;
     setErr('');
     if (f.size > 50 * 1024 * 1024) { setErr('文件超过 50MB 上限'); return; }
     setUploading(true);
@@ -3109,18 +3110,19 @@ export function ChatBackgroundCard({ isLocal } = {}) {
   };
 
   const setColor = (color) => {
-    // 选择纯色即切换到纯色模式;已有媒体文件时先删除。
+    // 选择纯色即切换到纯色模式;本机且已有媒体文件时删除服务端旧文件，远端严禁删服务端文件。
     const old = bg?.file;
     setBg({ kind: 'color', color, file: '', maskOpacity: mask });
-    if (old) deleteFile(old);
+    if (old && !isRemote) deleteFile(old);
   };
 
   const reset = async () => {
+    if (isRemote && bg?.file) return;
     if (!(await confirmDialog('恢复默认背景？已上传的背景文件将被删除。', { danger: true }))) return;
     const old = bg?.file;
     setBg(null);
     setErr('');
-    await deleteFile(old);
+    if (old && !isRemote) await deleteFile(old);
   };
 
   const KIND_LABEL = { color: '纯色', image: '图片', video: '视频' };

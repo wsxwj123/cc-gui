@@ -81,6 +81,19 @@ function dataUrlToFile(dataUrl, fileName) {
   }
 }
 
+function isCrossOriginUrl(src) {
+  if (!src || typeof src !== 'string') return false;
+  const trimmed = src.trim();
+  if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return false;
+  if (typeof window === 'undefined' || !window.location?.href) return true;
+  try {
+    const resolved = new URL(trimmed, window.location.href);
+    return resolved.origin !== window.location.origin;
+  } catch {
+    return true;
+  }
+}
+
 async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRemote = false }) {
   const st = useStore.getState();
   const targetKey = focusedComposerKey(st);
@@ -101,9 +114,7 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRe
     file = dataUrlToFile(src, name || (isSvg ? 'image.svg' : 'image.png'));
   } else {
     try {
-      const isCrossOriginHttp = /^https?:\/\//i.test(src)
-        && (typeof window === 'undefined' || !src.startsWith(window.location.origin));
-      const useRemoteSafe = Boolean(isRemote || isCrossOriginHttp);
+      const useRemoteSafe = Boolean(isRemote || isCrossOriginUrl(src));
       const resp = await fetch(
         src,
         useRemoteSafe ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined,

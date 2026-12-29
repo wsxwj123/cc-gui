@@ -28,11 +28,25 @@ function decodeDataUrlText(dataUrl) {
   try { return decodeURIComponent(payload); } catch { return ''; }
 }
 
+function isCrossOriginUrl(src) {
+  if (!src || typeof src !== 'string') return false;
+  const trimmed = src.trim();
+  if (!trimmed || trimmed.startsWith('data:') || trimmed.startsWith('blob:')) return false;
+  if (typeof window === 'undefined' || !window.location?.href) return true;
+  try {
+    const resolved = new URL(trimmed, window.location.href);
+    return resolved.origin !== window.location.origin;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * r352 M14: 将图片（含超大 8K 位图与先经 buildStaticSvgDataUrl 清洗防外联 taint 的 SVG）
  * 统一限制在最大边长 4096px 等比离屏 Canvas 转 PNG Blob，并在导出后立即归零释放显存。
  */
 export async function renderImageToSafePngBlob(src, { isSvg = false, isRemote = false } = {}) {
+  const useRemoteSafe = Boolean(isRemote || isCrossOriginUrl(src));
   let loadSrc = src;
   let ownedBlobUrl = '';
   let sanitizedSvgText = '';
@@ -43,7 +57,7 @@ export async function renderImageToSafePngBlob(src, { isSvg = false, isRemote = 
       if (typeof src === 'string' && src.startsWith('data:image/svg+xml')) {
         rawSvg = decodeDataUrlText(src);
       } else if (typeof src === 'string' && src) {
-        const resp = await fetch(src, isRemote ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined);
+        const resp = await fetch(src, useRemoteSafe ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined);
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         rawSvg = await resp.text();
       }
@@ -52,7 +66,7 @@ export async function renderImageToSafePngBlob(src, { isSvg = false, isRemote = 
       sanitizedSvgText = decodeDataUrlText(cleanDataUrl);
       loadSrc = cleanDataUrl;
     } else if (typeof src === 'string' && !src.startsWith('data:') && !src.startsWith('blob:')) {
-      const resp = await fetch(src, isRemote ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined);
+      const resp = await fetch(src, useRemoteSafe ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const fetchedBlob = await resp.blob();
       ownedBlobUrl = URL.createObjectURL(fetchedBlob);
@@ -62,7 +76,7 @@ export async function renderImageToSafePngBlob(src, { isSvg = false, isRemote = 
     const img = await new Promise((resolve, reject) => {
       const el = new Image();
       el.decoding = 'async';
-      if (isRemote && !ownedBlobUrl && !String(loadSrc).startsWith('data:')) {
+      if (useRemoteSafe && !ownedBlobUrl && !String(loadSrc).startsWith('data:')) {
         el.crossOrigin = 'anonymous';
         el.referrerPolicy = 'no-referrer';
       }
@@ -158,9 +172,10 @@ export function copyImageToClipboardSync({ src, isSvg = false, isRemote = false,
         let raw = '';
         if (src.startsWith('data:image/svg+xml')) raw = decodeDataUrlText(src);
         else {
+          const useRemoteSafe = Boolean(isRemote || isCrossOriginUrl(src));
           const resp = await fetch(
             src,
-            isRemote ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined,
+            useRemoteSafe ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined,
           );
           if (resp.ok) raw = await resp.text();
         }

@@ -179,7 +179,7 @@ function ProjectRowMenu({
         <MoreHorizontal size={13} className="text-ink-muted" />
       </button>
       <AnchoredPopover anchorRef={btnRef} open={open} onRequestClose={() => setOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} role="menu" data-testid="project-menu-popover" className="w-52 py-1">
-        {!project.virtual && (
+        {!isRestricted && !project.virtual && (
           <button role="menuitem" onClick={run(onReveal)} className={item}>
             <FolderOpen size={12} className="text-ink-faint" />在文件夹中显示
           </button>
@@ -2152,7 +2152,7 @@ export function UnifiedSidebar() {
   //    虚拟行(未落盘 draft)无实体目录保证,不显示该按钮)──────────────────────────
   const revealProject = async (project, e) => {
     e?.stopPropagation();
-    if (!project?.path || project.virtual) return;
+    if (isSidebarRestricted || !project?.path || project.virtual) return;
     try {
       const r = await fetch('/api/reveal-path', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -2297,7 +2297,7 @@ export function UnifiedSidebar() {
     }
   };
   const createWorktree = async () => {
-    if (!wtProject) return;
+    if (isSidebarRestricted || !wtProject) return;
     const autoName = buildAutoWorktreeName(getWorktreeNamePrefix());
     const name = (newWorktreeName || '').trim() || autoName || `session-${Date.now()}`;
     try {
@@ -2319,7 +2319,7 @@ export function UnifiedSidebar() {
   };
   const revealWorktree = async (tree, e) => {
     e?.stopPropagation();
-    if (!tree?.path || !wtProject) return;
+    if (isSidebarRestricted || !tree?.path || !wtProject) return;
     try {
       const r = await fetch('/api/worktree/reveal', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
