@@ -611,8 +611,8 @@ test.describe('r302-sidebar-pin-filter 前端 WebKit 黑盒验收', () => {
 
     // ① 撤销窗内 S3 即时隐藏，点「撤销」完整恢复
     const s3Row = pSec.locator('[data-cgui="session-row"], [role="button"]').filter({ hasText: 'R302-BETA-S3' }).first();
-    await openSessionActions(page, s3Row);
-    await page.getByTestId('session-actions-delete').click();
+    await s3Row.hover();
+    await s3Row.locator('[data-testid="session-quick-delete-btn"]').first().click();
     await page.locator('[data-cgui-confirm]').getByRole('button', { name: '删除', exact: true }).click();
     await expect(pSec.getByText('R302-BETA-S3'), '撤销窗内 S3 应即时隐藏').toHaveCount(0, { timeout: 5_000 });
 
@@ -632,8 +632,8 @@ test.describe('r302-sidebar-pin-filter 前端 WebKit 黑盒验收', () => {
     };
     page.on('request', onReq);
     const s3RowFlat = pinnedSection(page).locator('[data-cgui="session-row"], [role="button"]').filter({ hasText: 'R302-BETA-S3' }).first();
-    await openSessionActions(page, s3RowFlat);
-    await page.getByTestId('session-actions-delete').click();
+    await s3RowFlat.hover();
+    await s3RowFlat.locator('[data-testid="session-quick-delete-btn"]').first().click();
     await page.locator('[data-cgui-confirm]').getByRole('button', { name: '删除', exact: true }).click();
     await pinnedHeaderBtn(page).click(); // 折叠置顶栏目
     await page.waitForTimeout(800);
@@ -651,8 +651,8 @@ test.describe('r302-sidebar-pin-filter 前端 WebKit 黑盒验收', () => {
     // ③ 仅置顶区可见（所属工作区折叠）且撤销窗内折叠置顶栏目 → 立即落实删除并移除置顶记录
     const delRespP = page.waitForResponse((r) => r.request().method() === 'DELETE' && r.url().includes(`/api/sessions/${s4.sid}`), { timeout: 10_000 });
     const s4Row = pinnedSection(page).locator('[data-cgui="session-row"], [role="button"]').filter({ hasText: 'R302-BETA-S4' }).first();
-    await openSessionActions(page, s4Row);
-    await page.getByTestId('session-actions-delete').click();
+    await s4Row.hover();
+    await s4Row.locator('[data-testid="session-quick-delete-btn"]').first().click();
     await page.locator('[data-cgui-confirm]').getByRole('button', { name: '删除', exact: true }).click();
     await pinnedHeaderBtn(page).click(); // 立刻折叠置顶栏触发立即落实
     const delResp = await delRespP;

@@ -109,8 +109,13 @@ test('D3 删除会话的确认框:原文不变,另起一行写明备份一并删
   const row = sessionRows(page).filter({ hasText: c.marker }).first();
   await expect(row).toBeVisible({ timeout: 15_000 });
   await row.hover();
-  await row.locator('xpath=..').getByTestId('session-actions-btn').click();
-  await page.getByTestId('session-actions-delete').click();
+  const quickDel = row.locator('[data-testid="session-quick-delete-btn"]').first();
+  if (await quickDel.isVisible().catch(() => false)) {
+    await quickDel.click();
+  } else {
+    await row.locator('xpath=..').getByTestId('session-actions-btn').click();
+    await page.getByTestId('session-actions-delete').click();
+  }
   await expect(confirmHost(page), '点「删除会话」后应出现确认框').toHaveCount(1, { timeout: 5_000 });
   const text = await confirmHost(page).innerText();
   expect(text, '原有文字不变').toContain('删除该会话的本地历史记录');

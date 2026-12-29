@@ -499,6 +499,16 @@ export async function closeSettings(page) {
  * action ∈ pin / rename / fork / archive / delete,**按功能名**拼,不照中文文字。
  */
 export async function sessionAction(page, action, row) {
+  if (action === 'delete' || action === 'archive') {
+    const scope = row || page;
+    if (row) await row.hover().catch(() => {});
+    const quickTid = action === 'delete' ? 'session-quick-delete-btn' : 'session-quick-archive-btn';
+    const quickBtn = scope.getByTestId(quickTid).first();
+    if (await quickBtn.isVisible().catch(() => false)) {
+      await quickBtn.click({ timeout: 6000 });
+      return;
+    }
+  }
   const btn = (row || page).getByTestId(TID.sessionActionsBtn).first();
   await btn.waitFor({ timeout: 10_000 }).catch(() => {
     throw new Error(`找不到 [data-testid="${TID.sessionActionsBtn}"]。契约声明它恒在 DOM(仅 opacity 隐藏),`
