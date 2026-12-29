@@ -141,16 +141,18 @@ test('T13 [B13] 带 #L 单行与 #L10-L20 范围行号自动滚动并高亮目�
   await expect(line12, '点击 #L12 后须打开 sample.js 并定位第 12 行').toBeVisible({ timeout: 10_000 });
   await expect(line12).toContainText('LINE_12_TARGET');
 
-  const isLine12Highlighted = await panel.evaluate(() => {
-    const l12 = document.querySelector('[data-comment-line="12"]');
-    const l1 = document.querySelector('[data-comment-line="1"]');
-    if (!l12 || !l1) return false;
-    const bg12 = getComputedStyle(l12).backgroundColor;
-    const bg1 = getComputedStyle(l1).backgroundColor;
-    const cls = `${l12.className} ${l12.getAttribute('data-highlighted') || ''} ${l12.getAttribute('data-target-line') || ''}`;
-    return bg12 !== bg1 || /highlight|target|focus|jump|active/i.test(cls);
-  });
-  expect(isLine12Highlighted, '第 12 行须呈现主题色定位高亮').toBe(true);
+  await expect.poll(
+    () => panel.evaluate(() => {
+      const l12 = document.querySelector('[data-comment-line="12"]');
+      const l1 = document.querySelector('[data-comment-line="1"]');
+      if (!l12 || !l1) return false;
+      const bg12 = getComputedStyle(l12).backgroundColor;
+      const bg1 = getComputedStyle(l1).backgroundColor;
+      const cls = `${l12.className} ${l12.getAttribute('data-highlighted') || ''} ${l12.getAttribute('data-target-line') || ''}`;
+      return bg12 !== bg1 || /highlight|target|focus|jump|active/i.test(cls);
+    }),
+    { message: '第 12 行须呈现主题色定位高亮', timeout: 6_000 },
+  ).toBe(true);
 
   // 2) file:// 范围 #L10-L20
   const rangeLink = localLinkByText(page, 'sample范围10到20');
@@ -162,20 +164,22 @@ test('T13 [B13] 带 #L 单行与 #L10-L20 范围行号自动滚动并高亮目�
   await expect(line10).toBeVisible({ timeout: 8_000 });
   await expect(line20).toBeVisible({ timeout: 8_000 });
 
-  const rangeCount = await panel.evaluate(() => {
-    const l1 = document.querySelector('[data-comment-line="1"]');
-    const bg1 = l1 ? getComputedStyle(l1).backgroundColor : '';
-    let cnt = 0;
-    for (let n = 10; n <= 20; n += 1) {
-      const el = document.querySelector(`[data-comment-line="${n}"]`);
-      if (!el) continue;
-      const bg = getComputedStyle(el).backgroundColor;
-      const cls = `${el.className} ${el.getAttribute('data-highlighted') || ''} ${el.getAttribute('data-target-line') || ''}`;
-      if (bg !== bg1 || /highlight|target|focus|jump|active/i.test(cls)) cnt += 1;
-    }
-    return cnt;
-  });
-  expect(rangeCount, '点击 #L10-L20 后第 10–20 行全部 11 行须高亮').toBe(11);
+  await expect.poll(
+    () => panel.evaluate(() => {
+      const l1 = document.querySelector('[data-comment-line="1"]');
+      const bg1 = l1 ? getComputedStyle(l1).backgroundColor : '';
+      let cnt = 0;
+      for (let n = 10; n <= 20; n += 1) {
+        const el = document.querySelector(`[data-comment-line="${n}"]`);
+        if (!el) continue;
+        const bg = getComputedStyle(el).backgroundColor;
+        const cls = `${el.className} ${el.getAttribute('data-highlighted') || ''} ${el.getAttribute('data-target-line') || ''}`;
+        if (bg !== bg1 || /highlight|target|focus|jump|active/i.test(cls)) cnt += 1;
+      }
+      return cnt;
+    }),
+    { message: '点击 #L10-L20 后第 10–20 行全部 11 行须高亮', timeout: 6_000 },
+  ).toBe(11);
 });
 
 test('T14 [B14] Markdown/HTML 无行号与非 #L 锚点维持渲染预览、带 #L 切源码高亮与 #hash 页内锚点保持原生语义', async ({ page }) => {
