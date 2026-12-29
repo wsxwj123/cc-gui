@@ -11,7 +11,24 @@ import { normalizeProxyBaseURL } from './mj-proxy.js';
 export const stripBaseURL = (s) => String(s || '').trim().replace(/\/+$/, '');
 
 // 用户把完整接口地址当基址贴进来时要剥掉的尾段(大小写不敏感;末尾斜杠先去掉再比)。
-const ENDPOINT_TAILS = /\/(?:images\/generations|images\/edits|chat\/completions)$/i;
+const ENDPOINT_TAILS = /\/(?:images\/generations|images\/edits|chat\/completions|models\/[^/]+:(?:predict|generateContent))$/i;
+
+/**
+ * r353: 校验生图 baseURL 语法与安全边界：必须是 http(s)，且禁止含 ?query、#hash 或内嵌 username/password。
+ * 合法返回 null，非法返回中文错误说明。
+ */
+export function imageBaseUrlSecurityError(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return 'baseURL 非法';
+  const s = raw.trim();
+  let u;
+  try { u = new URL(s); } catch { return 'baseURL 非法'; }
+  if (!/^https?:$/.test(u.protocol)) return 'baseURL 必须是 http(s)';
+  if (u.username || u.password) return 'baseURL 不允许内嵌用户名或密码，请通过密钥字段单独配置';
+  if (u.search || u.hash || s.includes('?') || s.includes('#')) {
+    return 'baseURL 不允许包含查询参数（?）或锚点（#）';
+  }
+  return null;
+}
 
 /**
  * 保存提供方时的基址规范化:trim → 去末尾斜杠 → 剥接口尾段 → 再去一次末尾斜杠。
@@ -67,6 +84,10 @@ export function imageRequestURL(protocol, baseURL, model, { edits = false } = {}
   if (protocol === 'gemini') {
     const bare = String(model || '').trim().replace(/^models\//, '');
     return `${base}/models/${encodeURIComponent(bare)}:generateContent`;
+  }
+  if (protocol === 'imagen') {
+    const bare = String(model || '').trim().replace(/^models\//, '');
+    return `${base}/models/${encodeURIComponent(bare)}:predict`;
   }
   if (protocol === 'mj') return `${base}/midjourney/generations`;
   if (protocol === 'mj-proxy') {

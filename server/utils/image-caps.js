@@ -42,6 +42,23 @@ const isRatio = (s) => s.includes(':'); // 1:1 / 16:9 …(K 档位 1K/2K/4K 既�
 export const IMAGE_DIALECTS = ['openai', 'apimart'];
 const APIMART_HOST = 'api.apimart.ai';
 
+// r353: 主机级声明式字段覆写 —— 仅对硅基流动官方域名使用 image_size 替代 size（不双发两键），
+// 绝不影响第三方 OpenAI 兼容站上的 FLUX.1 等模型使用标准 size；同时保持 IMAGE_DIALECTS 两元不变。
+export const VENDOR_WIRE_OVERRIDES = Object.freeze({
+  'api.siliconflow.cn': Object.freeze({ sizeField: 'image_size' }),
+  'api.siliconflow.com': Object.freeze({ sizeField: 'image_size' }),
+});
+
+/** baseURL → OpenAI 协议尺寸字段名（仅硅基流动官方域名返 'image_size'，其余恒为 'size'）。 */
+export function sizeFieldFor(baseURL) {
+  try {
+    const host = new URL(String(baseURL || '').trim()).hostname.toLowerCase().replace(/\.$/, '');
+    return VENDOR_WIRE_OVERRIDES[host]?.sizeField || 'size';
+  } catch {
+    return 'size';
+  }
+}
+
 /** provider → 上游方言。缺省/未知值一律 'openai'(= r87 之前的语义)。 */
 export function imageDialect(provider) {
   return provider?.dialect === 'apimart' ? 'apimart' : 'openai';
@@ -158,6 +175,22 @@ const OPENAI_FAMILIES = [
     family: 'Seedream',
     pick: (s) => !isRatio(s),
   },
+  {
+    // r353: 智谱 CogView / glm-image 系 —— 官方接口仅收像素 size，不发 n / quality / output_format 等扩展键。
+    re: /(^|[^a-z0-9])(cogview|glm-image)/,
+    family: '智谱 CogView',
+    pick: (s) => isWxH(s),
+    fields: ['size'],
+    omitN: true,
+  },
+  {
+    // r353: xAI Grok Imagine 系 —— 官方接口按张数 n 出图，不主动下发像素 size。
+    re: /(^|[^a-z0-9])grok-(?:2-image|imagine-image)/,
+    family: 'xAI Grok Imagine',
+    options: ['auto'],
+    fields: ['n'],
+    omitSize: true,
+  },
 ];
 
 // ───────────────────────────── apimart 方言的能力表 ─────────────────────────────
@@ -233,6 +266,8 @@ function entry(f, sizeMode) {
     qualities: f.qualities || null,
     formats: f.formats || null,
     fields: f.fields || [],
+    ...(f.omitSize ? { omitSize: true } : {}),
+    ...(f.omitN ? { omitN: true } : {}),
     ...(f.unknown ? { unknown: true } : {}),
   };
 }

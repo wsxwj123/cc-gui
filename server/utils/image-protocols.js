@@ -13,7 +13,7 @@ import { isPathInside } from './safe-path.js';
 // r87 能力表/取值白名单的唯一副本(纯数据 + 纯函数,前端经再导出共用同一份)。
 import {
   IMAGE_RESOLUTIONS, IMAGE_QUALITIES, IMAGE_OUTPUT_FORMATS, IMAGE_BACKGROUNDS,
-  IMAGE_MODERATIONS, imageDialect, imageCount, pickEnum, sizeCapFor,
+  IMAGE_MODERATIONS, imageDialect, imageCount, pickEnum, sizeCapFor, sizeFieldFor,
 } from './image-caps.js';
 // r94:参数编译层与 midjourney-proxy 方言层。两者都是零依赖纯函数,这里原样转出,
 // 调用方(routes/image.js、前端 utils)只认 image-protocols 一个入口。
@@ -25,7 +25,7 @@ import { imageRequestURL } from './image-url.js';
 
 export {
   imageRequestURL, previewImageRequestURL, normalizeImageBaseURL, stripBaseURL,
-  hasVersionSegment, suggestBaseURL, collapseDoubleV1,
+  hasVersionSegment, suggestBaseURL, collapseDoubleV1, imageBaseUrlSecurityError,
 } from './image-url.js';
 export { classifyImageError, looksLikeHtml, looksLikeDoubleV1, IMAGE_ERROR_KINDS } from './image-errors.js';
 
@@ -38,7 +38,168 @@ export {
   extractProxyTaskState, buildProxyActionRequest, normalizeProxyBaseURL, normalizeMjButtons,
 } from './mj-proxy.js';
 
-export const IMAGE_PROTOCOLS = ['openai', 'gemini', 'chat', 'mj', 'mj-proxy'];
+export const IMAGE_PROTOCOLS = ['openai', 'gemini', 'imagen', 'chat', 'mj', 'mj-proxy'];
+
+// r353: Google Imagen (:predict) 常量与纯校验
+export const IMAGEN_ASPECT_RATIOS = ['1:1', '3:4', '4:3', '9:16', '16:9'];
+export const IMAGEN_N_MAX = 4;
+export const IMAGEN_MODEL_RE = /^[a-zA-Z0-9._-]+$/;
+const IMAGEN_ALLOWED_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const ALL_IMAGE_MAGIC_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+/** 剥离可选 models/ 前缀并校验 Google Imagen 裸模型名；非法返 null。 */
+export function normalizeImagenModel(model) {
+  if (typeof model !== 'string') return null;
+  const bare = model.trim().replace(/^models\//, '');
+  if (!bare || bare === '.' || bare === '..' || !IMAGEN_MODEL_RE.test(bare)) return null;
+  return bare;
+}
+
+/**
+ * r353: 校验并组装 Google Imagen parameters 对象（严格 4 步）：
+ * ① 校验基础输入 cfg.n（仅 undefined/'' 缺省 1；显式非法如 0/null/小数/超界直接报错，不可被 extra 掩盖）
+ *    与 cfg.size（仅 undefined/'' 缺省 '1:1'；显式非法直接报错）；
+ * ② 校验 extra（存在时须为纯对象）与 extra.parameters（提供且 !== undefined 时须为非 null 非数组纯对象）；
+ * ③ 剔除 extra 保留键 instances 与 parameters，其余顶层键展开进 parameters，优先级：
+ *    基础字段 < extra 顶层其余键 < extra.parameters；
+ * ④ 统一复检合并后的 parameters.aspectRatio（5 项白名单）与 parameters.sampleCount（1..4 严格整数）。
+ * 返回 { ok: true, parameters } 或 { ok: false, error }。
+ */
+export function validateAndBuildImagenParameters(cfg = {}) {
+  // ① 校验基础 n
+  let baseN = 1;
+  const rawN = cfg?.n;
+  if (rawN !== undefined && rawN !== '') {
+    if (rawN === null || typeof rawN === 'boolean' || typeof rawN === 'object') {
+      return { ok: false, error: `Imagen 生成张数（sampleCount）必须是 1–${IMAGEN_N_MAX} 的整数` };
+    }
+    const parsedN = typeof rawN === 'number'
+      ? rawN
+      : (typeof rawN === 'string' && rawN.trim() !== '' ? Number(rawN.trim()) : NaN);
+    if (!Number.isInteger(parsedN) || parsedN < 1 || parsedN > IMAGEN_N_MAX) {
+      return { ok: false, error: `Imagen 生成张数（sampleCount）必须是 1–${IMAGEN_N_MAX} 的整数` };
+    }
+    baseN = parsedN;
+  }
+
+  // ① 校验基础 size（aspectRatio）
+  let baseRatio = '1:1';
+  const rawSize = cfg?.size;
+  if (rawSize !== undefined && rawSize !== '') {
+    if (typeof rawSize !== 'string') {
+      return { ok: false, error: `Imagen 宽高比（aspectRatio）必须是 ${IMAGEN_ASPECT_RATIOS.join(' / ')}` };
+    }
+    const trimmedSize = rawSize.trim();
+    if (trimmedSize) {
+      if (!IMAGEN_ASPECT_RATIOS.includes(trimmedSize)) {
+        return { ok: false, error: `Imagen 宽高比（aspectRatio）必须是 ${IMAGEN_ASPECT_RATIOS.join(' / ')}` };
+      }
+      baseRatio = trimmedSize;
+    }
+  }
+
+  // ② 校验 extra 与 extra.parameters
+  let extraObj = {};
+  if (cfg?.extra !== undefined && cfg?.extra !== null && cfg?.extra !== '') {
+    if (typeof cfg.extra !== 'object' || Array.isArray(cfg.extra)) {
+      return { ok: false, error: '附加参数必须是 JSON 对象' };
+    }
+    extraObj = cfg.extra;
+  }
+  let extraParams = {};
+  if (Object.prototype.hasOwnProperty.call(extraObj, 'parameters') && extraObj.parameters !== undefined) {
+    const ep = extraObj.parameters;
+    if (!ep || typeof ep !== 'object' || Array.isArray(ep)) {
+      return { ok: false, error: 'Imagen 的 extra.parameters 必须是 JSON 对象' };
+    }
+    extraParams = ep;
+  }
+
+  // ③ 剔除保留键 instances / parameters，其余顶层键展开进 parameters
+  const extraTop = {};
+  for (const [k, v] of Object.entries(extraObj)) {
+    if (k === 'instances' || k === 'parameters') continue;
+    extraTop[k] = v;
+  }
+  const parameters = {
+    sampleCount: baseN,
+    aspectRatio: baseRatio,
+    ...extraTop,
+    ...extraParams,
+  };
+
+  // ④ 合并后最终复检 aspectRatio 与 sampleCount
+  if (typeof parameters.aspectRatio !== 'string' || !IMAGEN_ASPECT_RATIOS.includes(parameters.aspectRatio)) {
+    return { ok: false, error: `合并后的 Imagen 宽高比（aspectRatio）必须是 ${IMAGEN_ASPECT_RATIOS.join(' / ')}` };
+  }
+  if (
+    typeof parameters.sampleCount !== 'number'
+    || !Number.isInteger(parameters.sampleCount)
+    || parameters.sampleCount < 1
+    || parameters.sampleCount > IMAGEN_N_MAX
+  ) {
+    return { ok: false, error: `合并后的 Imagen 生成张数（sampleCount）必须是 1–${IMAGEN_N_MAX} 的整数` };
+  }
+
+  return { ok: true, parameters };
+}
+
+/**
+ * r353: 根据解码后的二进制文件头字节魔数探测真实图片 MIME。
+ * PNG (>=8B)、JPEG (>=3B)、WebP (>=12B)、GIF (>=6B)；无法识别一律返回 null。
+ */
+export function sniffImageMagicMime(buf) {
+  if (!buf || typeof buf.length !== 'number') return null;
+  if (
+    buf.length >= 8
+    && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+    && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) return 'image/png';
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buf.length >= 12
+    && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
+    && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
+  ) return 'image/webp';
+  if (
+    buf.length >= 6
+    && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38
+    && (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61
+  ) return 'image/gif';
+  return null;
+}
+
+/**
+ * r353: 全 6 协议 base64 落盘统一校验。
+ * - imagen 仅允许 PNG/JPEG/WebP：显式提供 declaredMime 时须小写去参数命中三白名单；
+ *   省略 declaredMime（undefined）时以实测魔数为准；
+ * - 其余 5 协议允许 PNG/JPEG/WebP/GIF；
+ * - 最终落盘扩展名与返回的 mime 一律以 sniffImageMagicMime 实测结果为准。
+ */
+export function validateDecodedImageBuffer(protocol, declaredMime, buf) {
+  const realMime = sniffImageMagicMime(buf);
+  if (protocol === 'imagen') {
+    if (declaredMime !== undefined && declaredMime !== null) {
+      if (typeof declaredMime !== 'string') {
+        return { ok: false, error: 'Imagen 上游声明了非法的图片类型，已拒绝保存' };
+      }
+      const normDecl = declaredMime.split(';')[0].trim().toLowerCase();
+      if (!IMAGEN_ALLOWED_MIMES.has(normDecl)) {
+        return { ok: false, error: `Imagen 上游声明了不支持的图片类型（${normDecl || '空'}），已拒绝保存` };
+      }
+    }
+    if (!realMime || !IMAGEN_ALLOWED_MIMES.has(realMime)) {
+      return { ok: false, error: 'Imagen 上游返回的图片内容未通过 PNG/JPEG/WebP 文件头校验，已拒绝保存' };
+    }
+    return { ok: true, mime: realMime };
+  }
+  if (!realMime || !ALL_IMAGE_MAGIC_MIMES.has(realMime)) {
+    return { ok: false, error: '上游返回的图片内容未通过 PNG/JPEG/WebP/GIF 文件头校验，已拒绝保存' };
+  }
+  return { ok: true, mime: realMime };
+}
 
 // 允许落盘/预览的图片扩展名 → Content-Type。白名单同时是"预览只读图片"的第二道闸:
 // savePath 之下的 .env / .json 之类即便路径合法也不给读。
@@ -167,6 +328,7 @@ export function buildMjActionRequest(config, action, index, taskId, customId) {
 export {
   IMAGE_DIALECTS, IMAGE_RESOLUTIONS, IMAGE_QUALITIES, IMAGE_OUTPUT_FORMATS,
   IMAGE_BACKGROUNDS, IMAGE_MODERATIONS, IMAGE_N_MAX, APIMART_RATIOS, SIZE_OPTIONS,
+  VENDOR_WIRE_OVERRIDES, sizeFieldFor,
   imageDialect, dialectForBaseURL, imageCount, sizeCapFor, sizeOptionsFor,
 } from './image-caps.js';
 
@@ -306,8 +468,10 @@ export function buildImageRequest(config, prompt, refs) {
     // 其余结构化参数一律【有值才发】,空值 / 白名单外的值 / 【该模型不支持的键】都不发
     // (发空串 = 显式指定空值)。门在 imageParams 里,见那里的注释。
     const p = imageParams(cfg);
-    const body = { model, prompt: text, n: p.n };
-    if (cfg.size) body.size = String(cfg.size);
+    const body = { model, prompt: text };
+    if (!p.cap?.omitN) body.n = p.n;
+    const sizeKey = sizeFieldFor(base);
+    if (cfg.size && !p.cap?.omitSize) body[sizeKey] = String(cfg.size);
     if (p.resolution) body.resolution = p.resolution;
     if (p.quality) body.quality = p.quality;
     if (p.outputFormat) body.output_format = p.outputFormat;
@@ -323,6 +487,27 @@ export function buildImageRequest(config, prompt, refs) {
       body: { ...body, ...extra },
       form: null,
       altHeaders: null,
+    };
+  }
+
+  if (protocol === 'imagen') {
+    const bareModel = normalizeImagenModel(model);
+    if (!bareModel) throw new Error('Imagen 模型名不合法（仅允许字母、数字、点、下划线、连字符）');
+    if (list.length) throw new Error('Google Imagen 协议暂不支持参考图，请移除参考图后重试');
+    const checked = validateAndBuildImagenParameters(cfg);
+    if (!checked.ok) throw new Error(checked.error);
+    const official = isOfficialGemini(base);
+    const goog = { ...json, 'x-goog-api-key': key };
+    const bearer = { ...json, Authorization: `Bearer ${key}` };
+    return {
+      url: imageRequestURL('imagen', base, bareModel),
+      headers: official ? goog : bearer,
+      body: {
+        instances: [{ prompt: text }],
+        parameters: checked.parameters,
+      },
+      form: null,
+      altHeaders: official ? bearer : goog,
     };
   }
 
@@ -477,11 +662,29 @@ export function extractImages(protocol, data) {
   if (protocol === 'openai') {
     // 上限在循环里 break,不做事后 slice —— 与 extractTaskState 同款(那边的理由是别把
     // O(n²) 去重先跑完;这边是别把上游给的两万条先 map 出一整个数组来)。
+    // r353: 缺 data[] 时兼容硅基流动等上游的 images[] 形态；同项同时含 b64_json 与 url 时 openaiItem 优先 b64_json。
+    const source = Array.isArray(data?.data) && data.data.length > 0
+      ? data.data
+      : (Array.isArray(data?.images) ? data.images : []);
     const out = [];
-    for (const item of Array.isArray(data?.data) ? data.data : []) {
+    for (const item of source) {
       const one = openaiItem(item, data);
       if (!one) continue;
       out.push(one);
+      if (out.length >= MAX_TASK_IMAGES) break;
+    }
+    return out;
+  }
+  if (protocol === 'imagen') {
+    const out = [];
+    for (const pred of Array.isArray(data?.predictions) ? data.predictions : []) {
+      const b64 = pred?.bytesBase64Encoded;
+      if (typeof b64 !== 'string' || !b64.trim()) continue;
+      out.push({
+        // 省略 mimeType 时保持 undefined，由落盘侧按实测文件头魔数决定（严拒非 PNG/JPEG/WebP）
+        mime: Object.prototype.hasOwnProperty.call(pred, 'mimeType') ? pred.mimeType : undefined,
+        base64: b64.replace(/\s+/g, ''),
+      });
       if (out.length >= MAX_TASK_IMAGES) break;
     }
     return out;
@@ -496,7 +699,20 @@ export function extractImages(protocol, data) {
  * 改签名不值当。多张场景一律走 extractImages。
  */
 export function extractImage(protocol, data) {
-  if (protocol === 'openai') return openaiItem(data?.data?.[0], data);
+  if (protocol === 'openai') {
+    const first = Array.isArray(data?.data) && data.data.length > 0
+      ? data.data[0]
+      : (Array.isArray(data?.images) ? data.images[0] : null);
+    return openaiItem(first, data);
+  }
+  if (protocol === 'imagen') {
+    const first = Array.isArray(data?.predictions) ? data.predictions[0] : null;
+    if (!first || typeof first.bytesBase64Encoded !== 'string' || !first.bytesBase64Encoded.trim()) return null;
+    return {
+      mime: Object.prototype.hasOwnProperty.call(first, 'mimeType') ? first.mimeType : undefined,
+      base64: first.bytesBase64Encoded.replace(/\s+/g, ''),
+    };
+  }
 
   if (protocol === 'gemini') {
     const parts = data?.candidates?.[0]?.content?.parts;
