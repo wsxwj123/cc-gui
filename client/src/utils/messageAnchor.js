@@ -2,6 +2,7 @@
 // (restoreCheckpoint)、后台发送(backgroundDrain.js)四处共用。页面为每次带气泡的发送生成一个编号,命令行把它原样写成
 // 这条消息提问行的 uuid;回滚、回到检查点、挑文件快照都按编号定位,不再拿发送设备的时间与会话记录里的时间比。
 // 格式与服务端 server/utils/message-anchor.js 同一份约定(接口文件 3.0)。
+import { isInterruptMarker } from './localNotice.js';
 
 const REF_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const isRefId = (v) => typeof v === 'string' && REF_ID_RE.test(v);
@@ -230,4 +231,64 @@ export function withdrawDelivery(uuid) {
 /** 注销(发送结束,含任何出口)。之后的 waitDeliveryGate 立即放行,withdrawDelivery 不再登记。 */
 export function untrackDelivery(uuid) {
   if (uuid) deliveries.delete(uuid);
+}
+
+/**
+ * r352 M13: 判断一条消息是否为可作为重做/本轮提问锚点的有效真实用户提问。
+ * 跳过打断标记（[Request interrupted...）、合成元记录（isMeta/isCompactSummary/localNotice）、
+ * 纯 tool_result 记录及既无非空文本也无非空附件的空行；保留合法 steered 并入提问。
+ */
+export function isValidRetryUserMessage(m) {
+  if (!m || typeof m !== 'object' || m.type !== 'user') return false;
+  if (isInterruptMarker(m)) return false;
+  if (m.isMeta === true || m.isCompactSummary === true || m.localNotice != null) return false;
+
+  const hasAttachments = Array.isArray(m.attachments) && m.attachments.length > 0;
+
+  let textStr = '';
+  if (Array.isArray(m.text)) {
+    textStr = m.text.filter((t) => typeof t === 'string').join('').trim();
+  } else if (typeof m.text === 'string') {
+    textStr = m.text.trim();
+  }
+
+  if (Array.isArray(m.content)) {
+    const allToolResult = m.content.length > 0
+      && m.content.every((b) => b && typeof b === 'object' && b.type === 'tool_result');
+    if (allToolResult && !textStr && !hasAttachments) return false;
+    if (!textStr) {
+      textStr = m.content
+        .filter((b) => b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string')
+        .map((b) => b.text)
+        .join('')
+        .trim();
+    }
+  } else if (!textStr && typeof m.content === 'string') {
+    textStr = m.content.trim();
+  }
+
+  if (m.toolUseResult && !textStr && !hasAttachments) return false;
+  if (!textStr && !hasAttachments) return false;
+  return true;
+}
+
+/**
+ * r352 M13: 从消息列表中为指定 AI 回复 turnUuid 向前查找最近一条有效且具备非空锚点的真实用户提问。
+ * 兼容 m.uuid || m.messageUuid；入口无效或找不到时返回 null。
+ */
+export function findRetryUserMessage(allMessages, turnUuid) {
+  if (!Array.isArray(allMessages) || typeof turnUuid !== 'string' || !turnUuid.trim()) {
+    return null;
+  }
+  const turnIdx = allMessages.findIndex((m) => m && m.uuid === turnUuid);
+  if (turnIdx === -1) return null;
+  for (let i = turnIdx - 1; i >= 0; i -= 1) {
+    const cand = allMessages[i];
+    if (!isValidRetryUserMessage(cand)) continue;
+    const anchor = (typeof cand.uuid === 'string' && cand.uuid.trim())
+      || (typeof cand.messageUuid === 'string' && cand.messageUuid.trim())
+      || '';
+    if (anchor) return cand;
+  }
+  return null;
 }

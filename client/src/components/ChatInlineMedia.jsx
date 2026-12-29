@@ -545,8 +545,9 @@ export function MarkdownInlineMedia({ src, alt, title, width, height, basePath, 
     const oversized = oversizedImageDataNote(resolved);
     if (oversized) {
       return (
-        <div className="my-3 rounded border border-canvas-deep bg-canvas-warm px-3 py-2 text-[0.8125rem] text-ink-muted">
-          🖼 {alt || '图片'} — {oversized}
+        <div className="my-3 rounded border border-canvas-deep bg-canvas-warm px-3 py-2 text-[0.8125rem] text-ink-muted flex items-center gap-1.5">
+          <ImageIcon size={14} className="shrink-0 text-ink-faint" />
+          <span>{alt || '图片'} — {oversized}</span>
         </div>
       );
     }
@@ -685,8 +686,9 @@ function MarkdownChatInlineMediaInner({ src, alt, title, basePath, isStreaming, 
   if (target.kind === 'data-image') {
     if (target.oversized) {
       return (
-        <span className="block my-3 rounded border border-canvas-deep bg-canvas-warm px-3 py-2 text-[0.8125rem] text-ink-muted">
-          🖼 {alt || '图片'} — {target.note}
+        <span className="inline-flex items-center gap-1.5 my-3 rounded border border-canvas-deep bg-canvas-warm px-3 py-2 text-[0.8125rem] text-ink-muted">
+          <ImageIcon size={14} className="shrink-0 text-ink-faint" />
+          <span>{alt || '图片'} — {target.note}</span>
         </span>
       );
     }

@@ -36,7 +36,7 @@ export function isChatStartTimeoutEvent(event) {
 // 或切会话 / 刷新为止。不带 srcUuids / roundStartTs(带了会被当成已被历史接管而藏掉)。
 // startTimeoutPid 是去重键;中性提示(⏳ 前缀,不是 ❌ 报错块)。
 export function makeChatStartTimeoutNotice({ pid, text, ownerKey, model = null, now = Date.now() } = {}) {
-  const content = `⏳ ${typeof text === 'string' && text.trim() ? text : CHAT_START_TIMEOUT_TEXT}`;
+  const content = typeof text === 'string' && text.trim() ? text.trim() : CHAT_START_TIMEOUT_TEXT;
   return {
     uuid: `chat-start-timeout-${String(pid)}-${now}`,
     type: 'turn',

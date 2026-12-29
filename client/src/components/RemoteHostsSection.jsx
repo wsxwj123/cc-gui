@@ -461,7 +461,15 @@ export default function RemoteHostsSection() {
                           : 'border-canvas-deep text-ink-muted hover:text-ink'
                       }`}
                     >
-                      {k.name}{k.permWarning ? ' ⚠权限宽' : ''}
+                      <span className="inline-flex items-center gap-1">
+                        <span>{k.name}</span>
+                        {k.permWarning && (
+                          <span className="inline-flex items-center gap-0.5 text-warning">
+                            <AlertTriangle size={12} />
+                            <span>权限宽</span>
+                          </span>
+                        )}
+                      </span>
                     </button>
                   ))}
                 </div>

@@ -453,7 +453,7 @@ function PromptLibraryTab() {
                 <div className="divide-y divide-canvas-deep/60">
                   {items.map((t) => (
                     <div key={t.id} className="px-2.5 py-2 flex items-start gap-2 hover:bg-canvas-warm/50">
-                      <span className="text-[0.9375rem] leading-none shrink-0 mt-0.5">{t.emoji || '📝'}</span>
+                      <BookText size={14} className="text-ink-muted shrink-0 mt-0.5" />
                       <div className="flex-1 min-w-0">
                         <div className="text-[0.75rem] text-ink font-body font-medium truncate">{t.name}</div>
                         {t.description && <div className="text-[0.75rem] text-ink-faint font-body line-clamp-2">{t.description}</div>}

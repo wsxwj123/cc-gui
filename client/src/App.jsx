@@ -302,7 +302,7 @@ import { localEntryVisible, makeClientTurnId, resolveStopOwner } from './utils/s
 import { localTurnTakenOver, makeTurnIdentityIndex } from './utils/turnIdentity.js';   // r141 渲染期身份闸门
 import { isInitBindingOrigin, isResetBindingOrigin, isCliNoContentPlaceholder, makeProviderModelGuard, paneMessagesOwned, lastRealModelMsg, resolveHistModel, resolveSelectorModel, resolveSendModel } from './utils/routing.js';
 import { AUTO_DOWNGRADE_NOTICE, buildChatRequestBody, chatCwdFor, gateThirdPartyAuto } from './utils/chatRequest.js';
-import { hasLocalWithdrawal, isLocallyWithdrawn, newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
+import { findRetryUserMessage, hasLocalWithdrawal, isLocallyWithdrawn, newMessageUuid, seenUuidsFrom, trackDelivery, trimAnchorForCheckpoint, trimAnchorForMessage, untrackDelivery, waitDeliveryGate, withdrawDelivery, withdrawUuidsFrom } from './utils/messageAnchor.js';
 import { promoteDraftArtifacts } from './utils/draftPromotion.js';
 import { migrateOptimisticGoalOwner, optimisticGoalForOwner, parseGoalCommand } from './utils/goal.js';
 import { approvedPlanItems, migrateSessionVisibilityOwner } from './utils/plan.js';
@@ -10530,9 +10530,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
               ownerKey: streamSid || sessionQueueKey,
               timestamp: new Date().toISOString(),
               model: streamingModel,
-              text: [`⏸ ${event.text || '上游长时间无输出,本回合已自动收尾。'}`],
+              text: [event.text || '上游长时间无输出，本回合已自动收尾。'],
               thinking: [], toolCalls: [],
-              blocks: [{ type: 'text', content: `⏸ ${event.text || '上游长时间无输出,本回合已自动收尾。'}` }],
+              blocks: [{ type: 'text', content: event.text || '上游长时间无输出，本回合已自动收尾。' }],
               usage: null,
             }]);
             continue;
@@ -10745,10 +10745,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                 ownerKey: streamSid || sessionQueueKey,
                 timestamp: new Date().toISOString(),
                 model: streamingModel,
-                text: [`❌ ${msg}`],
+                text: [msg],
                 thinking: [],
                 toolCalls: [],
-                blocks: [{ type: 'text', content: `❌ ${msg}`, errorText: true }],
+                blocks: [{ type: 'text', content: msg, errorText: true }],
                 usage: null,
                 ...(errUi.action ? { errorAction: errUi.action } : {}),
                 ...(errUi.hints.length ? { errorHints: errUi.hints } : {}),
@@ -11023,7 +11023,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         // 本地条目没有历史孪生、永远排在历史之后,压缩后继续对话会一直挡在最新消息下面。
         producedReply = true;
         setLiveContextUsage(null);
-        const okText = isClear ? '✅ 会话已清空，请发送新的消息。' : '';
+        const okText = isClear ? '会话已清空，请发送新的消息。' : '';
         if (okText) {
           setChatMessages((prev) => [...prev, {
             uuid: 'chat-cleared-' + Date.now(),
@@ -11060,10 +11060,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           ownerKey: streamSid || sessionQueueKey,
           timestamp: new Date().toISOString(),
           model: streamingModel,
-          text: [`⚠️ ${msg}`],
+          text: [msg],
           thinking: [],
           toolCalls: [],
-          blocks: [{ type: 'text', content: `⚠️ ${msg}` }],
+          blocks: [{ type: 'text', content: msg }],
           usage: null,
         }]);
       }
@@ -11160,11 +11160,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
           ownerKey: streamSid || sessionQueueKey,
           timestamp: new Date().toISOString(),
           model: null,
-          text: [`❌ ${err.message || '发送失败'}`],
+          text: [err.message || '发送失败'],
           thinking: [],
           toolCalls: [],
           // r183:发送失败的说明来自后端响应体,原样显示(errorText 块),不交给 Markdown。
-          blocks: [{ type: 'text', content: `❌ ${err.message || '发送失败'}`, errorText: true }],
+          blocks: [{ type: 'text', content: err.message || '发送失败', errorText: true }],
           usage: null,
         }]);
         }
@@ -13139,21 +13139,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     return () => window.removeEventListener('cgui:composer-cancel-edit', onCancel);
   }, [selectedSession?.sessionId, selectedSession?.projectHash, setPendingEditRollback]);
 
-  // Bug #6:重做一整轮 AI 回复。找 turn 之前最近的 user message,触发 handleRollback
-  // (mode: 'message') — 等于 trim 到 user 之后 + 重发同一 prompt,让 AI 重新生成
-  // (含重选/重调工具)。LLM 有随机性,不保证重做出"一模一样的工具序列",这是
-  // 设计的:用户的诉求一般是"这轮回复(含工具调用)有问题,让 AI 换条路再试"。
+  // Bug #6 / r352 M13: 重做一整轮 AI 回复。使用 findRetryUserMessage 跳过打断标记、元记录、纯 tool_result 与空行，
+  // 精准回退至真实用户提问并重发；找不到有效原始提问时弹提示中止，绝不发空回退。
   const handleRetryTurn = useCallback((turn) => {
     if (!turn || !turn.uuid) return;
     const all = [...messages, ...chatMessages];
-    const turnIdx = all.findIndex((m) => m.uuid === turn.uuid);
-    if (turnIdx === -1) return;
-    let userMsg = null;
-    for (let i = turnIdx - 1; i >= 0; i--) {
-      if (all[i].type === 'user') { userMsg = all[i]; break; }
-    }
+    const userMsg = findRetryUserMessage(all, turn.uuid);
     if (!userMsg) {
-      confirmDialog('找不到该 AI 回复对应的用户消息,无法重做');
+      confirmDialog('找不到可回退的原始用户提问，无法重做该回复。');
       return;
     }
     // 重做整轮:有文件快照就还原+重做;没有(非 git 项目/旧会话)则降级为只裁剪
@@ -14900,12 +14893,12 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               ? 'cg-tone-info'
               : 'cg-tone-warn'
           }`}>
-          <span className="text-[0.8125rem] font-body leading-snug flex-1">
+          <span className="text-[0.8125rem] font-body leading-snug flex-1 inline-flex items-center gap-1.5">
             {streamConnNotice === 'takeover'
-              ? '↪ 此运行已在另一处查看'
+              ? <><CornerLeftUp size={14} className="shrink-0" /><span>此运行已在另一处查看</span></>
               : streamConnNotice === 'gap'
-                ? '⏳ 实时记录已截断，正在恢复历史'
-                : '⏳ 连接中断，正在恢复'}
+                ? <><Clock size={14} className="shrink-0" /><span>实时记录已截断，正在恢复历史</span></>
+                : <><Clock size={14} className="shrink-0" /><span>连接中断，正在恢复</span></>}
           </span>
           <button
             onClick={() => setStreamConnNotice(null)}
@@ -15001,9 +14994,10 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
           backend won't reject the resumed history. */}
       {!(ctxOverflow && ctxOverflow.ownerKey === sessionQueueKey) && shownNotice && (
         <div className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md cg-tone-warn border flex items-start gap-2 animate-fade-up">
-          <span className="text-[0.8125rem] font-body leading-snug flex-1">
-            {/* r198:plain 的提示(转到后台的结果)不带图标,整行就是提示原文 */}
-            {shownNotice.plain ? null : '🔄 '}{shownNotice.text}
+          <span className="text-[0.8125rem] font-body leading-snug flex-1 inline-flex items-start gap-1.5">
+            {/* r198 / r352 M13: plain 态不带图标，非 plain 态改细线 SVG 图标零 Emoji */}
+            {shownNotice.plain ? null : <RefreshCw size={14} className="shrink-0 mt-0.5" />}
+            <span>{shownNotice.text}</span>
           </span>
           {/* 三振出局(attach 连败 ATTACH_MAX_TRIES 次)后的手动重连入口。原文案让用户
               "切走再切回"才能重试 —— 那是把复位动作交给用户去猜。点这里等价:清该 pid
@@ -15044,7 +15038,8 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
       {ctxOverflow && ctxOverflow.ownerKey === sessionQueueKey && (
         <div className="shrink-0 mx-6 mt-2 px-3 py-2.5 rounded-md cg-tone-err border animate-fade-up">
           <div className="text-[0.8125rem] font-body leading-snug mb-2">
-            ⚠️ {ctxOverflow.wasCompact ? '/compact 失败' : '上下文超出模型窗口'}：
+            <AlertTriangle size={14} className="inline-block mr-1 align-[-2px]" />
+            {ctxOverflow.wasCompact ? '/compact 失败' : '上下文超出模型窗口'}：
             {ctxOverflow.limit
               ? `当前对话 ${Math.round(ctxOverflow.used / 1000)}k tokens，已超过该模型的真实上下文窗口 ${Math.round(ctxOverflow.limit / 1000)}k。`
               : '当前对话已超过模型上下文上限，'}
