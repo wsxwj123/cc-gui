@@ -62,26 +62,27 @@ try {
   assert.equal(upstreamHits, 0, 'H4②: 被拦时一个请求都不许发');
   n += 3;
 
-  // ② http://127.0.0.1 → 豁免放行(回环哨兵),探测真打到本地假上游
+  // ② r353 公网 SSRF 收紧(allowLoopback:false):http://127.0.0.1 在 /api/provider-quota 出站同样拦截
   await activate('http-lo');
   const r2 = await get();
-  assert.equal(r2.ok, true, JSON.stringify(r2));
-  assert.ok(upstreamHits >= 2, 'H4②: http 回环豁免,探测正常打本地中转');
-  n += 2;
+  assert.equal(r2.ok, false, JSON.stringify(r2));
+  assert.equal(r2.reason, 'blocked', 'r353: http 回环必须在额度探测前被守卫拦下');
+  assert.equal(upstreamHits, 0, 'r353: 被拦时零出站请求');
+  n += 3;
 
-  // ③ https 回环过守卫(失败也只能是 network:假上游说的是 http,TLS 握手必败)
+  // ③ r353: https 回环同样被公网 SSRF 守卫拦截(零出站)
   await activate('https-lo');
   const r3 = await get();
   assert.equal(r3.ok, false);
-  assert.notEqual(r3.reason, 'blocked', 'H4②: https 回环不该被守卫拦(拦截点不在守卫)');
-  assert.equal(r3.reason, 'network', 'H4②: 过了守卫,倒在协议不匹配(network)');
+  assert.equal(r3.reason, 'blocked', 'r353: https 回环同样被公网 SSRF 守卫拦截');
+  assert.equal(upstreamHits, 0, 'r353: https 回环拦截零请求');
   n += 3;
 
   // ④ 源码钉:quota 路由复用 settings.js 的同一个 assertPublicBaseURL,不各自实现
   const src = readFileSync(new URL('../../server/routes/provider-quota.js', import.meta.url), 'utf8');
   assert.ok(/import \{[^}]*assertPublicBaseURL[^}]*\} from '\.\/settings\.js'/.test(src),
     'H4②: 必须复用 settings.js 导出的 assertPublicBaseURL');
-  assert.ok(/await assertPublicBaseURL\(provider\.baseURL\)/.test(src), 'H4②: 探测前必须过守卫');
+  assert.ok(/await assertPublicBaseURL\(provider\.baseURL,\s*\{\s*allowLoopback:\s*false\s*\}\)/.test(src), 'H4②/r353: 探测前必须过公网 SSRF 守卫(allowLoopback:false)');
   n += 2;
 } catch (e) {
   failure = e;

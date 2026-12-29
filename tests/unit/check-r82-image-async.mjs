@@ -64,8 +64,8 @@ try {
 
   // ───────────── 2. 协议枚举与 mj 请求组装 ─────────────
   {
-    // 【E12 / r94】新增第二个 MJ 协议 mj-proxy(midjourney-proxy 系),仍只在尾部追加。
-    assert.deepEqual(IMAGE_PROTOCOLS, ['openai', 'gemini', 'chat', 'mj', 'mj-proxy'], 't2【E12】mj-proxy 只在尾部追加');
+    // 【E12 / r94 / r353】六协议清单(r353 新增 Google Imagen :predict，mj-proxy 仍在尾部)。
+    assert.deepEqual(IMAGE_PROTOCOLS, ['openai', 'gemini', 'imagen', 'chat', 'mj', 'mj-proxy'], 't2【E12/r353】六协议清单(含 imagen，mj-proxy 在尾部)');
 
     const mj = buildImageRequest(
       { protocol: 'mj', baseURL: 'https://api.apimart.ai/v1/', apiKey: KEY, model: 'midjourney', size: '16:9' },
@@ -563,7 +563,7 @@ try {
     assert.ok(iSync < iTask, 't8【顺序】:同步取图先于 extractTaskId');
     assert.match(runner, /if \(polled\.cancelled\) return;/, 't8: 轮询期间被取消不覆写状态');
     assert.match(runner, /pickedList = polled\.urls\.map/, 't8: 多张图逐张走既有下载分支');
-    assert.match(runner, /for \(const picked of pickedList\)/, 't8: 下载/落盘对多图循环执行');
+    assert.match(runner, /for \(const picked of pickedList(?:\.slice\(0, MAX_TASK_IMAGES\))?\)/, 't8: 下载/落盘对多图循环执行（含 r353 16 张截断上限）');
     assert.match(runner, /files\.length > 1 \? \{ files \}/, 't8: 单图任务不写 files 字段(与 r82 前逐字一致)');
     // 既有安全链路锚点数不变(check-r51 同款判据,这里再钉一次:轮询没把它们冲淡)。
     const count = (s, re) => (s.match(re) || []).length;

@@ -181,11 +181,22 @@ app.get('/redir', (_req, res) => res.redirect(302, `http://127.0.0.1:${PORT}/ech
 // 端口取 OS 临时口:写死会被同跑的用例抢,制造随机假红。
 const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
 const PORT = server.address().port;
-// provider fixture 的 baseURL 指回本机假上游,端口得等服务起来才知道 → 此刻才落盘。
+// r353 公网 SSRF(allowLoopback:false):假上游使用公网 IP 字面量 HTTPS 并仅在测试层把发往该地址的 fetch 路由到本地 mock，
+// 不放松路由自身对 127.0.0.1/私网的拦截。
+const MOCK_PUB_ORIGIN = `https://1.1.1.1:${PORT}`;
+const origFetch = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const u = typeof input === 'string' ? input : input?.url;
+  if (typeof u === 'string' && u.startsWith(MOCK_PUB_ORIGIN)) {
+    return origFetch(`http://127.0.0.1:${PORT}${u.slice(MOCK_PUB_ORIGIN.length)}`, init);
+  }
+  return origFetch(input, init);
+};
+// provider fixture 的 baseURL 指向测试公网代理映射,端口得等服务起来才知道 → 此刻才落盘。
 const PROVIDERS = [
   {
     id: 'relay-1', name: '测试中转', type: 'openai',
-    baseURL: `http://127.0.0.1:${PORT}/relay/v1`, apiKey: 'dummy-not-a-real-key', models: ['gpt-x'],
+    baseURL: `${MOCK_PUB_ORIGIN}/relay/v1`, apiKey: 'dummy-not-a-real-key', models: ['gpt-x'],
   },
   {
     id: 'mimo-1', name: 'MiMo', type: 'openai',
@@ -195,6 +206,11 @@ const PROVIDERS = [
     // SSRF:存量条目/DNS rebinding 能让 baseURL 指到内网。探测前必须再解析一次主机名。
     id: 'intranet-1', name: '内网', type: 'openai',
     baseURL: 'http://10.0.0.1/v1', apiKey: 'dummy-not-a-real-key', models: ['x'],
+  },
+  {
+    // r353 SSRF: 非本地模型指向回环地址亦被公网守卫拦截
+    id: 'loopback-1', name: '回环拦截', type: 'openai',
+    baseURL: `http://127.0.0.1:${PORT}/relay/v1`, apiKey: 'dummy-not-a-real-key', models: ['x'],
   },
 ];
 await writeFile(join(guiDir, 'custom-providers.json'), JSON.stringify(PROVIDERS));
@@ -255,13 +271,19 @@ try {
   assert.equal(ghost.body.ok, false);
   assert.match(ghost.body.note, /未找到当前 provider 的配置/, '非官方但查不到配置 → 明写原因');
 
-  // ⑥ baseURL 指向内网 → 探测前就拦下(SSRF 守卫),一个请求都不发
+  // ⑥ baseURL 指向内网 / 回环 → 探测前就拦下(SSRF 守卫),一个请求都不发
   await writeFile(join(guiDir, 'active-provider.json'), JSON.stringify({ id: 'intranet-1' }));
   const blocked = await get();
   assert.equal(blocked.body.ok, false);
   assert.equal(blocked.body.reason, 'blocked', '私网地址必须被拒(存量条目/DNS rebinding 绕过写入端守卫)');
   assert.match(blocked.body.note, /SSRF/, '明写原因,不假装成"没有额度接口"');
   assert.equal(upstreamHits, 2, 'SSRF 被拒时零请求');
+
+  await writeFile(join(guiDir, 'active-provider.json'), JSON.stringify({ id: 'loopback-1' }));
+  const blockedLo = await get();
+  assert.equal(blockedLo.body.ok, false);
+  assert.equal(blockedLo.body.reason, 'blocked', 'r353: 非本地模型指向回环必须被公网 SSRF 拦下');
+  assert.equal(upstreamHits, 2, 'r353: 回环被拒时零请求');
 
   // ⑦ 路由把 candidate.auth 原样传下去:智谱是裸 token,写错就是 401 —— 纯函数层测不到这一位
   const fetcher = makeFetcher('dummy-not-a-real-key');
@@ -280,6 +302,7 @@ try {
   assert.equal(huge.status, 200);
   assert.equal(huge.body, null, '超过 1MB 的响应直接判失败,不进内存也不解析');
 } finally {
+  globalThis.fetch = origFetch;
   await new Promise((resolve) => server.close(resolve));
   await rm(home, { recursive: true, force: true });
 }

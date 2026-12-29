@@ -75,8 +75,12 @@ const FORM_KEY = 'sk-r50-form-key-998877665544';
     // imageRequestURL(server/utils/image-url.js)—— 表单里的「最终请求地址」预览与真正打出去的请求
     // 必须是同一份规则(BRIEF R2-4);产出的 URL 逐字不变(check-r26-j5 / check-r54 t0 的 deepEqual
     // 仍绿),函数其余部分一行未动。替换前已复核 check-image-gen 与 check-r54-image-refs 跑绿。
-    'bed7657b1dbc73550c6f4f94d124ccb0458aa2daec94bf4b5cee5f655dae9255',
-    't2【E16】buildImageRequest 源码基线(r94 必改:mj-proxy 分支 + mj 参考图/参数编译);更新前先复核 check-image-gen 与 check-r54-image-refs',
+    // 2026-12-29 r353(常用生图官方接口)更新:新增 Google Imagen (:predict) 协议分支、
+    // 硅基流动官方域名 sizeFieldFor(image_size) 与智谱 CogView / xAI Grok 家族 omitN/omitSize 门控;
+    // 既有 openai/gemini/chat/mj/mj-proxy 纯文生图与图生图回归零改动。
+    // 替换前已复核 check-image-gen、check-r54-image-refs、check-r87-image-params 与 check-r353-image-protocols-and-savepath 全绿。
+    'ad6ea8a1a7bf3a05d4b48182b820a58b0e4a6313673159ca20601267064fe2d5',
+    't2【E16/r353】buildImageRequest 源码基线(r353 新增 imagen 分支与硅基流动/CogView/Grok 字段门控);更新前先复核 check-image-gen 与 check-r54-image-refs',
   );
 }
 

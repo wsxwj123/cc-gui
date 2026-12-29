@@ -329,8 +329,8 @@ check('M24/§4.5 headers 双鉴权头 + Content-Type', () => {
 // ══════════════════════════════════════════════════════════════════════════
 console.log('\n[A] §4.6 转出与既有回归');
 
-check('R4/§4.6 IMAGE_PROTOCOLS 深等于五元数组(mj-proxy 只在尾部追加)', () => {
-  assert.deepEqual(PR?.IMAGE_PROTOCOLS, ['openai', 'gemini', 'chat', 'mj', 'mj-proxy']);
+check('R4/§4.6 IMAGE_PROTOCOLS 深等于六元数组(r353 新增 imagen，mj-proxy 仍在尾部)', () => {
+  assert.deepEqual(PR?.IMAGE_PROTOCOLS, ['openai', 'gemini', 'imagen', 'chat', 'mj', 'mj-proxy']);
 });
 check('M17/§4.6 MJ_ACTIONS 仍深等于 [upscale, variation](冻结)', () => {
   assert.deepEqual(PR?.MJ_ACTIONS, ['upscale', 'variation']);
