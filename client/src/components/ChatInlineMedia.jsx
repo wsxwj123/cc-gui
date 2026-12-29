@@ -101,9 +101,12 @@ async function quoteMediaToActiveComposer({ src, name, path, isSvg = false, isRe
     file = dataUrlToFile(src, name || (isSvg ? 'image.svg' : 'image.png'));
   } else {
     try {
+      const isCrossOriginHttp = /^https?:\/\//i.test(src)
+        && (typeof window === 'undefined' || !src.startsWith(window.location.origin));
+      const useRemoteSafe = Boolean(isRemote || isCrossOriginHttp);
       const resp = await fetch(
         src,
-        isRemote ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined,
+        useRemoteSafe ? { mode: 'cors', referrerPolicy: 'no-referrer', credentials: 'omit' } : undefined,
       );
       if (resp.ok) {
         const blob = await resp.blob();

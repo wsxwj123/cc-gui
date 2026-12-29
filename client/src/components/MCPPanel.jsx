@@ -70,17 +70,18 @@ function PingButton({ name, disabled = false }) {
 }
 
 // ariaChecked:开合要让读屏与验收用例读得到时传 true(工作区开关),加 role="switch" 与 aria-checked;不传则 DOM 同改前。
-function Toggle({ enabled, onToggle, loading, testId, title, ariaChecked = false }) {
+function Toggle({ enabled, onToggle, loading, disabled = false, testId, title, ariaChecked = false }) {
+  const isDisabled = Boolean(loading || disabled);
   return (
     <button
-      onClick={onToggle}
-      disabled={loading}
+      onClick={() => { if (!isDisabled) onToggle?.(); }}
+      disabled={isDisabled}
       data-testid={testId}
       title={title}
       {...(ariaChecked ? { role: 'switch', 'aria-checked': enabled ? 'true' : 'false' } : {})}
       className={`relative w-9 h-5 rounded-full transition-colors shrink-0 overflow-hidden ${
         enabled ? 'bg-success' : 'bg-canvas-sunken'
-      } ${loading ? 'opacity-50' : ''}`}
+      } ${isDisabled ? 'opacity-50 cursor-not-allowed' : ''}`}
     >
       <div
         className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow-panel transition-transform ${
@@ -367,7 +368,7 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
   // Toggle by name (not array index): the rendered list is sorted enabled-first,
   // so the map index no longer matches the state array index.
   const handleTogglePlugin = async (plugin) => {
-    if (!plugin) return;
+    if (isRestricted || !plugin) return;
     const { name } = plugin;
     const newEnabled = plugin.enabled === false;
     // r150 E3:作废还在路上的读取 —— 它读到的是切换之前的状态,回来会把下面的乐观更新盖掉。
@@ -413,7 +414,7 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
   // 回应到达时当前工作区已变:丢弃,不改开关、不显示错误、不重读(新工作区按它自己的读取显示)。
   const handleToggle = async (srv) => {
     const cwd = wsCwdRef.current;
-    if (!srv || !cwd) return;
+    if (isRestricted || !srv || !cwd) return;
     const { name } = srv;
     const key = JSON.stringify([cwd, name]);
     const enabled = wsDisabledSet.has(name); // 现在停着 → 这次是启用
@@ -487,6 +488,7 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
   // 完成后 ?fresh=1 重拉列表刷新状态(needs-auth → connected)。
   const [loggingIn, setLoggingIn] = useState(null);
   const handleLogin = async (srv) => {
+    if (isRestricted) return;
     setLoggingIn(srv.name);
     try {
       const r = await fetch(`/api/mcp/${encodeURIComponent(srv.name)}/login`, { method: 'POST' });
@@ -502,6 +504,7 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
   // OAuth 退出登录:清除该服务器已存储的凭证(claude mcp logout),之后需重新登录才能使用。
   const [loggingOut, setLoggingOut] = useState(null);
   const handleLogout = async (srv) => {
+    if (isRestricted) return;
     const ok = await confirmDialog(`退出「${srv.label || srv.name}」的登录?\n\n将执行 claude mcp logout 清除已存储的授权凭证,之后需重新登录才能使用。`, { danger: true, confirmText: '退出登录' });
     if (!ok) return;
     setLoggingOut(srv.name);
@@ -568,10 +571,11 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
       <Toggle
         enabled={on}
         loading={!wsReady || wsPendingOf(srv.name) !== undefined}
+        disabled={isRestricted}
         onToggle={() => handleToggle(srv)}
         testId="mcp-ws-toggle"
         ariaChecked
-        title={!wsCwd ? WS_NO_CWD_HINT : on ? WS_TITLE_ON : WS_TITLE_OFF}
+        title={isRestricted ? '公网受限模式禁止修改工作区 MCP 开关' : (!wsCwd ? WS_NO_CWD_HINT : on ? WS_TITLE_ON : WS_TITLE_OFF)}
       />
     );
   };
@@ -592,8 +596,8 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
             {label}{elsewhere ? `(${ownGet(MCPJSON_VIA_LABEL, a.via) || a.via})` : ''}
           </span>
           {mcpjsonDecisions(a.state, elsewhere).map((dec) => (
-            <button key={dec} type="button" disabled={busy} onClick={() => { void handleDecision(name, dec); }}
-              className="shrink-0 px-1.5 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep transition-colors disabled:opacity-50">
+            <button key={dec} type="button" disabled={isRestricted || busy} onClick={() => { if (!isRestricted) void handleDecision(name, dec); }}
+              className="shrink-0 px-1.5 py-0.5 rounded border border-canvas-deep text-ink-muted hover:bg-canvas-deep transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
               {MCPJSON_DECISION_LABEL[dec]}
             </button>
           ))}
@@ -622,7 +626,7 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
   const [reloadingPlugins, setReloadingPlugins] = useState(false);
   const [reloadStatus, setReloadStatus] = useState(null); // null | { ok, text }
   const handleManualReloadPlugins = async () => {
-    if (reloadingPlugins) return;
+    if (isRestricted || reloadingPlugins) return;
     setReloadingPlugins(true);
     setReloadStatus(null);
     try {
@@ -682,6 +686,7 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
     return () => { alive = false; clearTimeout(t); };
   }, [searchOpen, searchQuery]);
   const installPlugin = async (plugin) => {
+    if (isRestricted) return;
     const id = plugin.id;
     setInstallingPlugin(id); setPluginErr('');
     try {
@@ -707,6 +712,7 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
 
   // 更新插件到最新版(claude plugin update,联动安全热重载)。
   const handleUpdatePlugin = async (plugin) => {
+    if (isRestricted) return;
     setPluginActioning(plugin.name); setPluginErr('');
     try {
       const r = await fetch(`/api/plugins/${encodeURIComponent(plugin.name)}/update`, { method: 'POST' });
@@ -757,6 +763,7 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
 
   // 卸载插件(claude plugin uninstall);卸载后在「添加」列表回到未安装态可重装。
   const handleDeletePlugin = async (plugin) => {
+    if (isRestricted) return;
     const ok = await confirmDialog(`卸载插件「${plugin.name}」?\n\n将执行 claude plugin uninstall。卸载后可在「添加」里重新安装。`, { danger: true, confirmText: '卸载' });
     if (!ok) return;
     setPluginActioning(plugin.name); setPluginErr('');
@@ -946,17 +953,17 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
                         )}
                         {/* 退出登录:仅 http/sse(OAuth 型)已连接的服务器。stdio 无登录态不显示。 */}
                         {!disabled && srv.status === 'connected' && srv.transport !== 'stdio' && (
-                          <button onClick={() => handleLogout(srv)} disabled={loggingOut === srv.name}
-                            title="退出登录:执行 claude mcp logout 清除已存储的授权凭证"
-                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-ink-faint hover:text-ink-muted hover:bg-canvas-deep transition-colors disabled:opacity-60">
+                          <button onClick={() => { if (!isRestricted) void handleLogout(srv); }} disabled={isRestricted || loggingOut === srv.name}
+                            title={isRestricted ? '公网受限模式禁止退出登录' : '退出登录:执行 claude mcp logout 清除已存储的授权凭证'}
+                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-ink-faint hover:text-ink-muted hover:bg-canvas-deep transition-colors disabled:opacity-60 disabled:cursor-not-allowed">
                             {loggingOut === srv.name ? <RefreshCw size={10} className="animate-spin" /> : <LogOut size={10} />}
                             退出登录
                           </button>
                         )}
                         {!disabled && srv.status === 'needs-auth' && (
-                          <button onClick={() => handleLogin(srv)} disabled={loggingIn === srv.name}
-                            title="该服务器需要 OAuth 授权。点击执行 claude mcp login，会打开系统浏览器完成授权。"
-                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[0.75rem] font-body cg-tone-warn cg-tone-hover transition-colors disabled:opacity-60">
+                          <button onClick={() => { if (!isRestricted) void handleLogin(srv); }} disabled={isRestricted || loggingIn === srv.name}
+                            title={isRestricted ? '公网受限模式禁止执行 OAuth 授权登录' : '该服务器需要 OAuth 授权。点击执行 claude mcp login，会打开系统浏览器完成授权。'}
+                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[0.75rem] font-body cg-tone-warn cg-tone-hover transition-colors disabled:opacity-60 disabled:cursor-not-allowed">
                             {loggingIn === srv.name ? <RefreshCw size={10} className="animate-spin" /> : <LogIn size={10} />}
                             {loggingIn === srv.name ? '等待授权…' : '登录'}
                           </button>
@@ -986,9 +993,9 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
                       )}
                       <div className={`flex items-center ${disabled ? 'opacity-50' : ''}`}>
                         {allOff ? (
-                          <button data-testid="mcp-restore" title="在所有工作区恢复:写回命令行配置"
-                            onClick={() => handleAllWorkspaces(srv, true)} disabled={allBusy === srv.name}
-                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[0.75rem] font-body bg-accent/10 text-accent hover:bg-accent/20 transition-colors disabled:opacity-60">
+                          <button data-testid="mcp-restore" title={isRestricted ? '公网受限模式禁止恢复 MCP 配置' : '在所有工作区恢复:写回命令行配置'}
+                            onClick={() => { if (!isRestricted) void handleAllWorkspaces(srv, true); }} disabled={isRestricted || allBusy === srv.name}
+                            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[0.75rem] font-body bg-accent/10 text-accent hover:bg-accent/20 transition-colors disabled:opacity-60 disabled:cursor-not-allowed">
                             {allBusy === srv.name && <RefreshCw size={10} className="animate-spin" />}
                             恢复
                           </button>
@@ -1075,8 +1082,11 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
           <div className="text-xs text-ink-faint font-body py-4 text-center bg-canvas-warm border border-canvas-deep rounded-lg space-y-2">
             <div>没有配置 MCP 服务器</div>
             {/* 空态 CTA:直接打开添加表单(内含内置推荐模板,选模板自动填好命令/env) */}
-            <button onClick={() => setForm({ add: true })}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90 transition-colors">
+            <button
+              type="button"
+              disabled={isRestricted}
+              onClick={() => { if (!isRestricted) setForm({ add: true }); }}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90 transition-colors disabled:opacity-45 disabled:cursor-not-allowed">
               <Plus size={11} />添加 MCP 服务器(含内置推荐)
             </button>
           </div>
@@ -1095,17 +1105,20 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
           <button
             type="button"
             data-testid="plugins-reload-btn"
-            onClick={() => void handleManualReloadPlugins()}
-            disabled={reloadingPlugins}
-            title="对当前空闲常驻会话安全热重载插件（忙碌会话不打断）"
-            className="flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-warm text-[0.75rem] font-medium transition-colors normal-case tracking-normal disabled:opacity-50"
+            onClick={() => { if (!isRestricted) void handleManualReloadPlugins(); }}
+            disabled={isRestricted || reloadingPlugins}
+            title={isRestricted ? '公网受限模式禁止热重载插件' : '对当前空闲常驻会话安全热重载插件（忙碌会话不打断）'}
+            className="flex items-center gap-1 px-2 py-1 rounded-md border border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-warm text-[0.75rem] font-medium transition-colors normal-case tracking-normal disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <RefreshCw size={11} className={reloadingPlugins ? 'animate-spin' : ''} />
             {reloadingPlugins ? '热重载中…' : '热重载插件'}
           </button>
           {/* 对齐 MCP 服务器的交互:推荐安装项收进"添加"弹层,不再平铺在面板上 */}
-          <button onClick={() => { setPluginErr(''); setPluginAddOpen(true); }}
-            className="flex items-center gap-1 px-2 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90 transition-colors normal-case tracking-normal">
+          <button
+            type="button"
+            disabled={isRestricted}
+            onClick={() => { if (isRestricted) return; setPluginErr(''); setPluginAddOpen(true); }}
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90 transition-colors normal-case tracking-normal disabled:opacity-45 disabled:cursor-not-allowed">
             <Plus size={11} />添加
           </button>
         </h3>
@@ -1148,19 +1161,20 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
                       v{plugin.version}
                     </span>
                     <div className="ml-auto flex items-center gap-1">
-                      <button onClick={() => handleUpdatePlugin(plugin)} disabled={!!pluginActioning}
-                        title="更新到最新版(claude plugin update,新会话生效)"
-                        className="p-1 rounded text-ink-faint hover:text-accent hover:bg-accent/10 disabled:opacity-50">
+                      <button onClick={() => { if (!isRestricted) void handleUpdatePlugin(plugin); }} disabled={isRestricted || !!pluginActioning}
+                        title={isRestricted ? '公网受限模式禁止更新插件' : '更新到最新版(claude plugin update,新会话生效)'}
+                        className="p-1 rounded text-ink-faint hover:text-accent hover:bg-accent/10 disabled:opacity-50 disabled:cursor-not-allowed">
                         {pluginActioning === plugin.name ? <RefreshCw size={12} className="animate-spin" /> : <RefreshCw size={12} />}
                       </button>
-                      <button onClick={() => handleDeletePlugin(plugin)} disabled={!!pluginActioning}
-                        title="卸载(claude plugin uninstall,卸载后可在「添加」重装)"
-                        className="p-1 rounded text-ink-faint hover:text-error hover:bg-error/10 disabled:opacity-50">
+                      <button onClick={() => { if (!isRestricted) void handleDeletePlugin(plugin); }} disabled={isRestricted || !!pluginActioning}
+                        title={isRestricted ? '公网受限模式禁止卸载插件' : '卸载(claude plugin uninstall,卸载后可在「添加」重装)'}
+                        className="p-1 rounded text-ink-faint hover:text-error hover:bg-error/10 disabled:opacity-50 disabled:cursor-not-allowed">
                         <Trash2 size={12} />
                       </button>
                       <Toggle
                         enabled={!disabled}
                         loading={toggling === plugin.name}
+                        disabled={isRestricted}
                         onToggle={() => handleTogglePlugin(plugin)}
                         testId="plugin-toggle"
                       />
@@ -1259,6 +1273,7 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
                         <Toggle
                           enabled={!disabled}
                           loading={toggling === plugin.name}
+                          disabled={isRestricted}
                           onToggle={() => handleTogglePlugin(plugin)}
                           testId="plugin-toggle"
                         />

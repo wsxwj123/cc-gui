@@ -367,7 +367,7 @@ const EXTENSIONS_SUBTABS = Object.freeze([
   { id: 'plugins', label: '插件' },
 ]);
 
-function ExtensionsTab({ subTab = 'mcp', onSubTabChange, isRestricted = false }) {
+function ExtensionsTab({ subTab = 'mcp', onSubTabChange, isRestricted = false, showNotice = isRestricted }) {
   const activeSub = (subTab === 'skills' || subTab === 'plugins') ? subTab : 'mcp';
   return (
     <div id="set-extensions" data-testid="settings-extensions-tab" className="h-full flex flex-col min-h-0 overflow-hidden">
@@ -392,7 +392,7 @@ function ExtensionsTab({ subTab = 'mcp', onSubTabChange, isRestricted = false })
             );
           })}
         </div>
-        {isRestricted && (
+        {showNotice && (
           <div className="rounded-lg border cg-tone-warn px-2.5 py-1 text-[length:var(--fs-meta)] font-body flex items-center gap-1.5">
             <Shield size={14} className="shrink-0" />
             <span>公网受限模式只读，安装与修改已禁用</span>
@@ -914,6 +914,7 @@ export function SettingsPanel({
             subTab={extensionsSubTab}
             onSubTabChange={(nextSub) => setExtensionsSubTab(nextSub)}
             isRestricted={isWriteRestricted}
+            showNotice={showRestrictedNotice}
           />
         );
       case 'computer':
@@ -938,13 +939,10 @@ export function SettingsPanel({
                 <span>打开自动化画布</span>
               </button>
             </div>
-            <RestrictedWriteFieldset
-              restricted={isWriteRestricted}
-              showNotice={showRestrictedNotice}
-              notice="公网受限模式下禁止修改公网隧道与远程主机配置。"
-            >
-              <NetworkSettingsContainer />
-            </RestrictedWriteFieldset>
+            <NetworkSettingsContainer
+              isWriteRestricted={isWriteRestricted}
+              showRestrictedNotice={showRestrictedNotice}
+            />
           </div>
         );
       case 'permissions':
@@ -1175,7 +1173,7 @@ export function SettingsPanel({
         <header className="shrink-0 h-[var(--hdr-h)] min-h-[var(--hdr-h)] px-6 pr-12 border-b border-canvas-deep flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
             <h2 className="text-[length:var(--fs-title)] font-semibold text-ink font-body truncate">{activeTitle}</h2>
-            {isRestrictedTunnel && (
+            {showRestrictedNotice && (
               <span className="shrink-0 text-[length:var(--fs-meta)] px-1.5 py-0.5 rounded border cg-tone-warn font-body">
                 公网受限只读
               </span>
@@ -1209,28 +1207,9 @@ export function SettingsPanel({
 }
 
 // r335: 网络设置容器 —— 本机展示加密公网隧道 + 远程主机 SSH + 局域网配置；远端访问展示只读隔离提示与退出登录。
-function NetworkSettingsContainer() {
-  const [authState, setAuthState] = useState(() => window.__cguiRemoteAuth || null);
+function NetworkSettingsContainer({ isWriteRestricted, showRestrictedNotice } = {}) {
+  const remoteAuth = useStore((s) => s.remoteAuth);
   const [loggingOut, setLoggingOut] = useState(false);
-
-  useEffect(() => {
-    let alive = true;
-    fetch('/api/auth-status', { cache: 'no-store' })
-      .then((r) => r.json())
-      .then((d) => {
-        if (alive) {
-          window.__cguiRemoteAuth = {
-            isLocal: d.isLocal !== false,
-            viaTunnel: Boolean(d.viaTunnel),
-            required: Boolean(d.required),
-            accessProfile: d.accessProfile || null,
-          };
-          setAuthState(d);
-        }
-      })
-      .catch(() => { if (alive) setAuthState((cur) => cur || { isLocal: true }); });
-    return () => { alive = false; };
-  }, []);
 
   const handleLogout = async () => {
     setLoggingOut(true);
@@ -1240,11 +1219,11 @@ function NetworkSettingsContainer() {
     window.dispatchEvent(new CustomEvent('cgui:remote-logout'));
   };
 
-  if (!authState) {
+  if (remoteAuth?.resolved !== true) {
     return <div className="py-8 flex justify-center"><RefreshCw size={14} className="animate-spin text-ink-faint" /></div>;
   }
 
-  if (authState.isLocal === false) {
+  if (remoteAuth.isLocal !== true) {
     return (
       <div className="space-y-3" data-testid="network-remote-readonly-card">
         <div className="settings-group-card space-y-2.5">
@@ -1253,11 +1232,11 @@ function NetworkSettingsContainer() {
             <span>网络与远程主机设置仅限电脑本机操作</span>
           </div>
           <p className="text-[0.75rem] text-ink-muted font-body leading-relaxed">
-            当前正通过{authState.viaTunnel ? '公网加密隧道' : '局域网'}远程访问。出于安全隔离策略，公网隧道启停、强口令管理、远程 SSH 主机与本机监听绑定均禁止在远端修改，请回到电脑本机操作。
+            当前正通过{remoteAuth.viaTunnel ? '公网加密隧道' : '局域网'}远程访问。出于安全隔离策略，公网隧道启停、强口令管理、远程 SSH 主机与本机监听绑定均禁止在远端修改，请回到电脑本机操作。
           </p>
-          {authState.accessProfile && (
+          {remoteAuth.accessProfile && (
             <div className="text-[0.75rem] text-ink-soft font-body">
-              当前公网访问模式：<span className="font-mono text-ink">{authState.accessProfile}</span>
+              当前公网访问模式：<span className="font-mono text-ink">{remoteAuth.accessProfile}</span>
             </div>
           )}
           <div className="pt-1">
@@ -1277,19 +1256,28 @@ function NetworkSettingsContainer() {
     );
   }
 
+  const writeRestricted = typeof isWriteRestricted === 'boolean' ? isWriteRestricted : false;
+  const showNotice = typeof showRestrictedNotice === 'boolean' ? showRestrictedNotice : false;
+
   return (
-    <div className="space-y-3">
-      <div id="set-tunnel" className="settings-group-card">
-        <TunnelSection />
+    <RestrictedWriteFieldset
+      restricted={writeRestricted}
+      showNotice={showNotice}
+      notice="公网受限模式下禁止修改公网隧道与远程主机配置。"
+    >
+      <div className="space-y-3">
+        <div id="set-tunnel" className="settings-group-card">
+          <TunnelSection />
+        </div>
+        <div id="set-remote-hosts" className="settings-group-card">
+          <RemoteHostsSection />
+        </div>
+        <div id="set-network" className="settings-group-card">
+          <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">局域网访问与端口</div>
+          <NetworkTab />
+        </div>
       </div>
-      <div id="set-remote-hosts" className="settings-group-card">
-        <RemoteHostsSection />
-      </div>
-      <div id="set-network" className="settings-group-card">
-        <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-2">局域网访问与端口</div>
-        <NetworkTab />
-      </div>
-    </div>
+    </RestrictedWriteFieldset>
   );
 }
 
@@ -3076,11 +3064,12 @@ export function ChatBackgroundCard({ isLocal } = {}) {
   const setBg = useStore((s) => s.setChatBackground);
   const surfaceAlpha = useStore((s) => s.surfaceAlpha);
   const setSurfaceAlpha = useStore((s) => s.setSurfaceAlpha);
+  const remoteAuth = useStore((s) => s.remoteAuth);
   const [uploading, setUploading] = useState(false);
   const [err, setErr] = useState('');
   const effectiveIsLocal = typeof isLocal === 'boolean'
     ? isLocal
-    : (typeof window !== 'undefined' ? window.__cguiRemoteAuth?.isLocal !== false : true);
+    : (remoteAuth?.resolved === true && remoteAuth?.isLocal === true);
   const isRemote = !effectiveIsLocal;
 
   const mask = Math.min(100, Math.max(0, Number(bg?.maskOpacity ?? 40)));

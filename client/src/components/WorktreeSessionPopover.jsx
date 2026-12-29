@@ -181,7 +181,7 @@ export default function WorktreeSessionPopover({
         r = await fetch('/api/reveal-path', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: summary?.root || cwd }),
+          body: JSON.stringify({ path: cwd || summary?.root }),
         });
       }
       if (!r.ok) {

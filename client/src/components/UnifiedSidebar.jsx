@@ -2189,7 +2189,7 @@ export function UnifiedSidebar() {
   const [wtAgentOpen, setWtAgentOpen] = useState(false);
 
   const openWorktreePicker = async (project = wtProject) => {
-    if (!project) return;
+    if (isSidebarRestricted || !project) return;
     setWtProject(project);
     setWorktreeList(null);
     setWtExpand(null);
@@ -2247,7 +2247,7 @@ export function UnifiedSidebar() {
     setWtProject(null);
   };
   const quickNewWorktreeSession = async (project) => {
-    if (!project?.path) return;
+    if (isSidebarRestricted || !project?.path) return;
     if (project.isWorktree || WORKTREE_PATH_RE.test(project.path)) return;
     if (!(await ensureWorkspaceTrusted(project.path))) return;
     try {

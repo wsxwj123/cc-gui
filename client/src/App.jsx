@@ -15531,6 +15531,8 @@ function ProviderManager({
   const formDirtyRef = useRef(false);
   const guardInFlightRef = useRef(false);
   const currentProvider = useStore((s) => s.currentProvider);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const effectiveRestricted = Boolean(isRestricted || !remoteAuth?.resolved || remoteAuth?.isLocal !== true);
 
   const [importStatus, setImportStatus] = useState({ imported: true, ccSwitchAvailable: false, ccSwitchCount: 0 });
   const [importing, setImporting] = useState(false);
@@ -15607,6 +15609,7 @@ function ProviderManager({
   }, []);
 
   const importFromCCSwitch = async () => {
+    if (effectiveRestricted) return;
     setImporting(true);
     try {
       const r = await fetch('/api/providers/import-from-ccswitch', { method: 'POST' });
@@ -15625,6 +15628,7 @@ function ProviderManager({
   };
 
   const toggleHideProvider = (id) => {
+    if (effectiveRestricted) return;
     setHiddenProviders((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id); else next.add(id);
@@ -15681,7 +15685,7 @@ function ProviderManager({
   }, [clearFormDirty, rows, isCur]);
 
   const removeCustom = async (id, name) => {
-    if (isRestricted) return;
+    if (effectiveRestricted) return;
     if (!(await confirmDialog(`删除自定义 Provider「${name}」?`, { danger: true, confirmText: '删除' }))) return;
     try {
       const r = await fetch(`/api/custom-providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -15715,7 +15719,7 @@ function ProviderManager({
   const capHint = (h) => (h ? h.charAt(0).toUpperCase() + h.slice(1) : h);
 
   const switchTo = async (id, model) => {
-    if (isRestricted) return;
+    if (effectiveRestricted) return;
     setSwitching(true);
     try {
       const r = await fetch('/api/provider/switch', {
@@ -15737,7 +15741,7 @@ function ProviderManager({
   };
 
   const runHeaderTest = async (row) => {
-    if (isRestricted || !row || row.source !== 'custom' || headerTestBusy) return;
+    if (effectiveRestricted || !row || row.source !== 'custom' || headerTestBusy) return;
     const model = row.defaultModel || row.models?.[0] || '';
     if (!row.baseURL) {
       setHeaderTestResult({ ok: false, error: '当前项未配置 Base URL' });
@@ -15789,10 +15793,10 @@ function ProviderManager({
           <button
             type="button"
             data-testid="provider-add-top-btn"
-            disabled={isRestricted}
-            title={isRestricted ? '公网受限模式禁止新增 Provider' : '新增自定义 Provider'}
+            disabled={effectiveRestricted}
+            title={effectiveRestricted ? '公网受限模式禁止新增 Provider' : '新增自定义 Provider'}
             onClick={() => {
-              if (isRestricted) return;
+              if (effectiveRestricted) return;
               void runWithDirtyGuard(() => {
                 setCloneSeed(null);
                 setHeaderTestResult(null);
@@ -15808,7 +15812,7 @@ function ProviderManager({
             <Plus size={14} className="shrink-0" />
             <span className="truncate">添加 Provider</span>
           </button>
-          {hasCustom && !isRestricted && (
+          {hasCustom && !effectiveRestricted && (
             <SelModeToggle selMode={ms.selMode} onToggle={() => (ms.selMode ? ms.exit() : ms.enter())} size={14} />
           )}
         </div>
@@ -15844,11 +15848,12 @@ function ProviderManager({
             className="shrink-0 px-1.5 py-0.5 rounded border border-warning/40 hover:bg-warning/15 transition-colors">重试</button>
         </div>
       )}
-      {ms.selMode && hasCustom && !isRestricted && (
+      {ms.selMode && hasCustom && !effectiveRestricted && (
         <div className="shrink-0">
           <BatchBar count={ms.count} busy={ms.busy} noun="个 Provider" onExit={ms.exit}
             allIds={customProviders.map((p) => p.id)} onSetAll={ms.setAll} selectedSet={ms.selected}
             onDelete={async () => {
+              if (effectiveRestricted) return;
               const targetIds = [...ms.selected];
               const res = await ms.runDelete(
                 (id) => fetch(`/api/custom-providers/${encodeURIComponent(id)}`, { method: 'DELETE' }).then(async (r) => { if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || '删除失败'); } }),
@@ -15884,13 +15889,13 @@ function ProviderManager({
                   : 'border-transparent hover:bg-canvas-warm/70'
               } ${hiddenProviders.has(p.id) ? 'opacity-50' : ''}`}
             >
-              {ms.selMode && p.source === 'custom' && !isRestricted && (
+              {ms.selMode && p.source === 'custom' && !effectiveRestricted && (
                 <SelCheckbox checked={ms.selected.has(p.id)} onClick={() => ms.toggle(p.id)} size={14} />
               )}
               <button
                 type="button"
                 onClick={() => {
-                  if (ms.selMode && p.source === 'custom' && !isRestricted) {
+                  if (ms.selMode && p.source === 'custom' && !effectiveRestricted) {
                     ms.toggle(p.id);
                     return;
                   }
@@ -15917,7 +15922,7 @@ function ProviderManager({
                   </span>
                 )}
               </button>
-              {!ms.selMode && p.source === 'custom' && !isRestricted && (
+              {!ms.selMode && p.source === 'custom' && !effectiveRestricted && (
                 <button
                   type="button"
                   onClick={() => { void removeCustom(p.id, p.name); }}
@@ -15927,7 +15932,7 @@ function ProviderManager({
                   <Trash2 size={14} />
                 </button>
               )}
-              {(p.source === 'ccswitch' || p.source === 'openai') && !isRestricted && (
+              {(p.source === 'ccswitch' || p.source === 'openai') && !effectiveRestricted && (
                 <button
                   type="button"
                   onClick={() => toggleHideProvider(p.id)}
@@ -15950,8 +15955,8 @@ function ProviderManager({
       )}
       {importStatus.ccSwitchAvailable && (
         <div className="px-2.5 py-2 border-t border-canvas-deep shrink-0">
-          <button type="button" onClick={importFromCCSwitch} disabled={importing || isRestricted}
-            title={isRestricted ? '公网受限模式禁止导入 cc-switch 配置' : undefined}
+          <button type="button" onClick={importFromCCSwitch} disabled={importing || effectiveRestricted}
+            title={effectiveRestricted ? '公网受限模式禁止导入 cc-switch 配置' : undefined}
             className="w-full text-[length:var(--fs-meta)] px-2 py-1.5 rounded border border-canvas-deep hover:bg-canvas-warm text-ink-muted font-body disabled:opacity-50 disabled:cursor-not-allowed">
             {importing
               ? '导入中…'
@@ -16020,9 +16025,9 @@ function ProviderManager({
                 <button
                   type="button"
                   data-testid="provider-test-top-btn"
-                  disabled={headerTestBusy || isRestricted}
+                  disabled={headerTestBusy || effectiveRestricted}
                   onClick={() => {
-                    if (isRestricted) return;
+                    if (effectiveRestricted) return;
                     void runWithDirtyGuard(() => runHeaderTest(inspectedRow), { resetFormOnDiscard: true });
                   }}
                   className="h-8 px-3 rounded-lg border border-canvas-deep text-[length:var(--fs-ui)] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body disabled:opacity-45 disabled:cursor-not-allowed"
@@ -16033,10 +16038,10 @@ function ProviderManager({
               <button
                 type="button"
                 data-testid="provider-activate-btn"
-                disabled={switching || inspectedIsActive || isRestricted}
-                title={isRestricted ? '公网受限模式禁止切换 Provider' : (inspectedIsActive ? '已是当前全局生效项' : '设为当前全局生效的 Provider')}
+                disabled={switching || inspectedIsActive || effectiveRestricted}
+                title={effectiveRestricted ? '公网受限模式禁止切换 Provider' : (inspectedIsActive ? '已是当前全局生效项' : '设为当前全局生效的 Provider')}
                 onClick={() => {
-                  if (isRestricted || inspectedIsActive) return;
+                  if (effectiveRestricted || inspectedIsActive) return;
                   void runWithDirtyGuard(() => switchTo(inspectedRow.id), { resetFormOnDiscard: true });
                 }}
                 className={`h-8 px-3 rounded-lg text-[length:var(--fs-ui)] font-medium font-body inline-flex items-center gap-1.5 transition-colors disabled:cursor-not-allowed ${
@@ -16081,7 +16086,7 @@ function ProviderManager({
         )}
 
         {inspectMode === 'create' ? (
-          <fieldset disabled={isRestricted} className={`min-w-0 border-0 p-0 m-0 ${isRestricted ? 'opacity-70' : ''}`}>
+          <fieldset disabled={effectiveRestricted} className={`min-w-0 border-0 p-0 m-0 ${effectiveRestricted ? 'opacity-70' : ''}`}>
             <CustomProviderForm
               key={`create-${cloneSeed?.id || 'blank'}-${formResetKey}`}
               embedded
@@ -16105,7 +16110,7 @@ function ProviderManager({
             />
           </fieldset>
         ) : inspectedRow?.source === 'custom' ? (
-          <fieldset disabled={isRestricted} className={`min-w-0 border-0 p-0 m-0 ${isRestricted ? 'opacity-70' : ''}`}>
+          <fieldset disabled={effectiveRestricted} className={`min-w-0 border-0 p-0 m-0 ${effectiveRestricted ? 'opacity-70' : ''}`}>
             <CustomProviderForm
               key={`edit-${inspectedRow.id}-${formResetKey}`}
               embedded
@@ -16128,11 +16133,12 @@ function ProviderManager({
             <div className="settings-group-card space-y-2.5">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span className="text-[length:var(--fs-prose)] font-medium text-ink font-body">端点概要</span>
-                {!isRestricted && (
+                {!effectiveRestricted && (
                   <button
                     type="button"
                     data-testid="provider-clone-custom-btn"
                     onClick={() => {
+                      if (effectiveRestricted) return;
                       void runWithDirtyGuard(() => {
                         setCloneSeed({
                           id: inspectedRow.id,
@@ -16172,7 +16178,7 @@ function ProviderManager({
               </p>
             </div>
             {(inspectedRow.source === 'openai' || inspectedRow.source === 'ccswitch') && (
-              <fieldset disabled={isRestricted} className={`min-w-0 border-0 p-0 m-0 ${isRestricted ? 'opacity-70' : ''}`}>
+              <fieldset disabled={effectiveRestricted} className={`min-w-0 border-0 p-0 m-0 ${effectiveRestricted ? 'opacity-70' : ''}`}>
                 <div className="settings-group-card space-y-3">
                   <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">模型与档位覆盖</div>
                   {inspectedRow.source === 'openai' && <OpenAIModelManager provider={inspectedRow} onSaved={load} />}
@@ -18279,6 +18285,8 @@ function MobileAppearancePage({ push }) {
   const showChatAvatar = useStore((s) => s.showChatAvatar);
   const setShowChatAvatar = useStore((s) => s.setShowChatAvatar);
   const extraThemeFamilies = useStore((s) => s.extraThemeFamilies);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isMobileLocal = remoteAuth?.resolved === true && remoteAuth?.isLocal === true;
   const famName = [...THEME_FAMILIES, ...extraThemeFamilies].find((f) => f.id === themeFamily)?.name || '默认';
   const fontName = FONT_OPTIONS.find((f) => f.id === readingFont)?.name || readingFont;
   return (
@@ -18320,7 +18328,7 @@ function MobileAppearancePage({ push }) {
       {/* P2.3:设置「外观」tab 删除后,加载动画与对话区背景在手机端的入口迁到这里
           (桌面端在顶栏「主题」弹层),不丢功能。 */}
       <div className="px-4 pt-3"><LoadingStylePicker /></div>
-      <div className="px-4 pt-3 pb-4"><ChatBackgroundCard /></div>
+      <div className="px-4 pt-3 pb-4"><ChatBackgroundCard isLocal={isMobileLocal} /></div>
     </div>
   );
 }
@@ -18382,6 +18390,10 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
   const paneSessions = useStore((s) => s.paneSessions);
   const selectedSession = useStore((s) => s.selectedSession);
   const selectedProject = useStore((s) => s.selectedProject);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const isMobileRestricted = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
+  const hideMobileTerm = !remoteAuth?.resolved || remoteAuth?.viaTunnel === true;
+  const showMobileLogout = remoteAuth?.resolved === true && remoteAuth?.isLocal === false;
   const activeSession = (paneSessions && paneSessions[activeTabIndex]) || selectedSession;
   const permKey = queueKeyFor(activeSession);
   // r148 P1:导出文件名用的会话标题改成订阅(原来渲染时现读 store,见 SessionDetail 的 sessionTitle)。
@@ -18503,7 +18515,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
               <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">外观</div>
               <MobileMenuRow icon={Palette} label="主题与字体" onClick={() => push('appearance')} />
               <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">工具</div>
-              {Object.entries(PANEL_MAP).filter(([id]) => id !== 'settings' && !(id === 'term' && window.__cguiRemoteAuth?.viaTunnel)).map(([id, { icon: Icon, label }]) => (
+              {Object.entries(PANEL_MAP).filter(([id]) => id !== 'settings' && !(id === 'term' && hideMobileTerm)).map(([id, { icon: Icon, label }]) => (
                 <MobileMenuRow key={id} icon={Icon} label={label} chevron={false} onClick={() => openPanel(id)} />
               ))}
               <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">系统</div>
@@ -18519,7 +18531,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
                 }}
               />
               <MobileMenuRow icon={Settings} label="设置" chevron={false} onClick={() => openPanel('settings')} />
-              {window.__cguiRemoteAuth?.isLocal === false && (
+              {showMobileLogout && (
                 <MobileMenuRow
                   icon={LogOut}
                   label="退出登录"
@@ -18536,7 +18548,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
             </div>
           )}
           {/* 修正批#7:管理页 = 与桌面弹窗同一 ProviderManager 组件,宿主为导航流页面 */}
-          {page === 'providermanage' && <div className="px-3 py-2"><ProviderManager /></div>}
+          {page === 'providermanage' && <div className="px-3 py-2"><ProviderManager isRestricted={isMobileRestricted} /></div>}
           {page === 'appearance' && <MobileAppearancePage push={push} />}
           {page === 'theme' && <MobileThemePage />}
           {page === 'readingfont' && <MobileReadingFontPage />}
