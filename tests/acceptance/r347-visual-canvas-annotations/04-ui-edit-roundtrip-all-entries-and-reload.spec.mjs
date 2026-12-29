@@ -92,10 +92,16 @@ test('T13 [B13·撤回/多次编辑重发三态往返（合成图承接与零翻
     await fileInput.setInputFiles(plainFile);
     await page.waitForTimeout(300);
 
+    const chatsBeforeInit = netRec.chats.length;
+    const cliTurnsBeforeInit = inst.readCliLogs().filter((r) => r.kind === 'user_msg').length;
     await composerBox(page).fill('原始三态编辑测试消息');
     await composerBox(page).press('Enter');
+    await expect.poll(() => netRec.chats.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(chatsBeforeInit + 1);
+    await expect.poll(() => inst.readCliLogs().filter((r) => r.kind === 'user_msg').length, { timeout: 15_000 }).toBeGreaterThanOrEqual(cliTurnsBeforeInit + 1);
     await expect(page.locator('[data-testid="message-context-card"]')).toHaveCount(2, { timeout: 15_000 });
     await expect(page.locator('[data-testid="message-context-composite-btn"]').last()).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator('main'), '首轮发送后须等待假 CLI 回执 R347_ACK 结束再刷新页面').toContainText(/R347_ACK/, { timeout: 15_000 });
+    await page.waitForTimeout(300);
 
     // 刷新页面使原画布完全退出内存，验证还原三态往返的真实承接行为
     await page.reload({ waitUntil: 'domcontentloaded' });
@@ -105,13 +111,17 @@ test('T13 [B13·撤回/多次编辑重发三态往返（合成图承接与零翻
 
     // ① 第 1 次重新编辑：不删减还原芯片直接重发 → 零重传、普通附件区仅 1 个普通文件（零翻倍）、原整页合成图无损复用
     const uploadsBeforeRe1 = netRec.uploads.length;
+    const chatsBeforeRe1 = netRec.chats.length;
+    const cliTurnsBeforeRe1 = inst.readCliLogs().filter((r) => r.kind === 'user_msg').length;
     await triggerReEditLastUserMessage(page);
     await expect(page.locator('[data-testid="composer-context-chip"]'), '重新编辑须还原 2 张芯片').toHaveCount(2, { timeout: 8_000 });
     await expect(composerBox(page)).toHaveValue('原始三态编辑测试消息');
 
     await composerBox(page).press('Enter');
     await confirmRollbackDialogIfShown(page);
-    await expect.poll(() => netRec.chats.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+    await expect.poll(() => netRec.chats.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(chatsBeforeRe1 + 1);
+    await expect.poll(() => inst.readCliLogs().filter((r) => r.kind === 'user_msg').length, { timeout: 15_000 }).toBeGreaterThanOrEqual(cliTurnsBeforeRe1 + 1);
+    await expect(page.locator('main'), '第 1 次重新编辑后须等待假 CLI 回执 R347_ACK 落地').toContainText(/R347_ACK/, { timeout: 15_000 });
     await page.waitForTimeout(400);
     expect(netRec.uploads.length, '未删减还原芯片直接重发须零重传复用原标注图').toBe(uploadsBeforeRe1);
     await expect(page.locator('[data-testid="message-context-card"]')).toHaveCount(2, { timeout: 12_000 });
@@ -127,6 +137,8 @@ test('T13 [B13·撤回/多次编辑重发三态往返（合成图承接与零翻
     expect(plainImgsAfterRe1, '直接重发普通附件区严禁翻倍，仅保留 1 个用户普通文件').toBe(1);
 
     // ② 第 2 次重新编辑：删除 1 张还原芯片再发（原画布不在内存）→ 丢弃已失配旧合成图，保留剩余 1 张芯片的独立局部图与选择器
+    const chatsBeforeRe2 = netRec.chats.length;
+    const cliTurnsBeforeRe2 = inst.readCliLogs().filter((r) => r.kind === 'user_msg').length;
     await triggerReEditLastUserMessage(page);
     const chips = page.locator('[data-testid="composer-context-chip"]');
     await expect(chips).toHaveCount(2, { timeout: 8_000 });
@@ -135,13 +147,19 @@ test('T13 [B13·撤回/多次编辑重发三态往返（合成图承接与零翻
 
     await composerBox(page).press('Enter');
     await confirmRollbackDialogIfShown(page);
+    await expect.poll(() => netRec.chats.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(chatsBeforeRe2 + 1);
+    await expect.poll(() => inst.readCliLogs().filter((r) => r.kind === 'user_msg').length, { timeout: 15_000 }).toBeGreaterThanOrEqual(cliTurnsBeforeRe2 + 1);
+    await expect(page.locator('main'), '第 2 次重新编辑后须等待假 CLI 回执 R347_ACK 落地').toContainText(/R347_ACK/, { timeout: 15_000 });
     await expect.poll(() => page.locator('[data-testid="message-context-card-group"]').last().locator('[data-testid="message-context-card"]').count(), { timeout: 12_000 }).toBe(1);
     await expect(
       page.locator('[data-testid="message-context-card-group"]').last().locator('[data-testid="message-context-composite-btn"]'),
       '删部分还原芯片且原画布不在内存时须自动丢弃已失配旧整页合成图',
     ).toHaveCount(0);
+    await page.waitForTimeout(300);
 
     // ③ 第 3 次重新编辑：删光全部还原芯片再发 → 同步清除上下文卡与合成图
+    const chatsBeforeRe3 = netRec.chats.length;
+    const cliTurnsBeforeRe3 = inst.readCliLogs().filter((r) => r.kind === 'user_msg').length;
     await triggerReEditLastUserMessage(page);
     await expect(chips).toHaveCount(1, { timeout: 8_000 });
     await chips.first().locator('[data-testid="composer-context-chip-remove"]').first().click();
@@ -150,7 +168,11 @@ test('T13 [B13·撤回/多次编辑重发三态往返（合成图承接与零翻
     await composerBox(page).fill('清空所有芯片后的纯文本消息');
     await composerBox(page).press('Enter');
     await confirmRollbackDialogIfShown(page);
+    await expect.poll(() => netRec.chats.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(chatsBeforeRe3 + 1);
+    await expect.poll(() => inst.readCliLogs().filter((r) => r.kind === 'user_msg').length, { timeout: 15_000 }).toBeGreaterThanOrEqual(cliTurnsBeforeRe3 + 1);
     await expect(page.locator('.chat-user-bubble, [data-cgui="user-message"]').last()).toContainText('清空所有芯片后的纯文本消息', { timeout: 12_000 });
+    await expect(page.locator('main'), '第 3 次重新编辑后须等待假 CLI 回执 R347_ACK 落地').toContainText(/R347_ACK/, { timeout: 15_000 });
+    await page.waitForTimeout(300);
 
     // ④ 另测无芯片手打特殊前导文本与普通含零宽空格文本 → 按原纯文本展示，不误删字符
     const specialText = '<!-- cgui-context:v1 -->\n[context-cards]\n保留零宽\u200B空格测试_OK';

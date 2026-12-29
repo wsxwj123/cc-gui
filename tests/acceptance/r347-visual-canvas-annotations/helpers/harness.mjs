@@ -254,10 +254,10 @@ function transcriptPath() {
   return path.join(proj, sid + '.jsonl');
 }
 
-function appendTranscriptTurn(rawContent, replyText) {
+function appendTranscriptTurn(rawContent, replyText, incomingUuid) {
   try {
     const f = transcriptPath();
-    const uUuid = crypto.randomUUID();
+    const uUuid = incomingUuid || crypto.randomUUID();
     const aUuid = crypto.randomUUID();
     const base = { isSidechain: false, userType: 'external', entrypoint: 'sdk-ts', cwd: process.cwd(), sessionId: sid, version: '2.1.358', gitBranch: '', timestamp: new Date().toISOString() };
     if (!fs.existsSync(f)) {
@@ -301,7 +301,7 @@ function handleUserTurn(msgObj) {
     ? String(cfg().replyPrefix) + ' ' + String(text).slice(0, 80)
     : ('R347_ACK(images=' + imageCount + '): ' + String(text).slice(0, 80));
 
-  appendTranscriptTurn(rawContent, replyText);
+  appendTranscriptTurn(rawContent, replyText, msgObj.uuid);
 
   out({
     type: 'assistant',

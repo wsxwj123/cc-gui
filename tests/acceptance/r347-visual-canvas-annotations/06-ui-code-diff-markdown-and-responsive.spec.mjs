@@ -224,7 +224,7 @@ test('T23 [B23·HTML 源码与 Diff 批注行号+加号] HTML 代码视图与文
 
     // 寻找带 code-line-number 的变更行
     const diffLineRow = diffPanel.locator('[data-comment-line], tr, div').filter({
-      has: diffPanel.locator('[data-testid="code-line-number"]'),
+      has: page.locator('[data-testid="code-line-number"]'),
     }).filter({ hasText: /hello|VERSION = 2/ }).first();
     await expect(diffLineRow, 'Diff 变更行须渲染独立行号与加号槽').toBeVisible({ timeout: 10_000 });
     await diffLineRow.hover();

@@ -391,6 +391,7 @@ test('T10 [B10·底部 Send 与左侧手动发送联动、跨滚动独立裁图�
 
     // 发送前切换右侧面板到「文件浏览器」（模拟切 Tab）再在左侧打字「眼睛变大一点」按 Enter 发送
     await openFilesPanel(page);
+    const cliTurnsBefore1 = inst.readCliLogs().filter((r) => r.kind === 'user_msg').length;
     await composerBox(page).fill('眼睛变大一点');
     await composerBox(page).press('Enter');
 
@@ -399,6 +400,8 @@ test('T10 [B10·底部 Send 与左侧手动发送联动、跨滚动独立裁图�
     await expect(chips, '发送完成后输入框芯片须自动清空').toHaveCount(0, { timeout: 10_000 });
     await expect(page.locator('[data-testid="message-context-card"]')).toHaveCount(2, { timeout: 12_000 });
     await expect(page.locator('[data-testid="message-context-composite-btn"]').first(), '消息流须保留整页合成大图缩略入口').toBeVisible({ timeout: 10_000 });
+    await expect.poll(() => inst.readCliLogs().filter((r) => r.kind === 'user_msg').length, { timeout: 15_000, message: '首轮发送须由假 CLI 完成受理' }).toBeGreaterThanOrEqual(cliTurnsBefore1 + 1);
+    await expect(page.locator('main'), '首轮发送后须等待假 CLI 回执 R347_ACK 完成再切 local-direct 发起第 2 轮').toContainText(/R347_ACK/, { timeout: 15_000 });
 
     // 2) 隔离预览（local-direct）多选纯 <svg> 与普通 HTML 按钮并发送
     const panel2 = await openUnifiedBrowserPanel(page);
@@ -412,15 +415,14 @@ test('T10 [B10·底部 Send 与左侧手动发送联动、跨滚动独立裁图�
     const tb2 = await openVisualToolbar(panel2);
     await tb2.locator('[data-testid="visual-anno-tool-select"]').first().click();
     await frame.locator('#btn-a').click();
-    if (await bubble.isVisible().catch(() => false)) {
-      await bubble.locator('[data-testid="visual-anno-bubble-input"]').first().fill('普通HTML按钮');
-      await bubble.locator('[data-testid="visual-anno-bubble-confirm"]').first().click();
-    }
+    await expect(bubble).toBeVisible({ timeout: 8_000 });
+    await bubble.locator('[data-testid="visual-anno-bubble-input"]').first().fill('普通HTML按钮');
+    await bubble.locator('[data-testid="visual-anno-bubble-confirm"]').first().click();
+    await expect(bubble).toBeHidden({ timeout: 6_000 });
     await frame.locator('#local-svg-rect').click();
-    if (await bubble.isVisible().catch(() => false)) {
-      await bubble.locator('[data-testid="visual-anno-bubble-input"]').first().fill('纯SVG图形');
-      await bubble.locator('[data-testid="visual-anno-bubble-confirm"]').first().click();
-    }
+    await expect(bubble).toBeVisible({ timeout: 8_000 });
+    await bubble.locator('[data-testid="visual-anno-bubble-input"]').first().fill('纯SVG图形');
+    await bubble.locator('[data-testid="visual-anno-bubble-confirm"]').first().click();
     await expect(chips).toHaveCount(2, { timeout: 8_000 });
     await tb2.locator('[data-testid="visual-anno-send-btn"]').first().click();
     await expect.poll(() => netRec.chats.length, { timeout: 15_000 }).toBe(2);

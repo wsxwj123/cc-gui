@@ -101,14 +101,31 @@ export async function prepareApp(page, baseURL, { seedStorage = {} } = {}) {
   await dismissKnownOverlays(page);
 }
 
+async function openMobileSidebarDrawerIfNeeded(page) {
+  const menuBtn = page.locator('button[aria-label="打开会话列表菜单"]').first();
+  if (await menuBtn.isVisible().catch(() => false)) {
+    if ((await menuBtn.getAttribute('aria-expanded').catch(() => '')) !== 'true') {
+      await menuBtn.click();
+      await page.waitForTimeout(200);
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function openSeededSession(page, sessionTitle, { workspaceName = 'r347-project' } = {}) {
   const targetRow = page.locator('[data-cgui="session-row"]').filter({ hasText: sessionTitle }).first();
   if (!(await targetRow.isVisible().catch(() => false))) {
     const projRow = page.locator('[data-cgui="project-row"]').filter({ hasText: workspaceName }).first();
-    await expect(projRow, `侧栏须展示工作区 ${workspaceName}`).toBeVisible({ timeout: 20_000 });
-    if ((await projRow.getAttribute('aria-expanded').catch(() => '')) !== 'true') {
-      await projRow.click();
-      await page.waitForTimeout(150);
+    if (!(await projRow.isVisible().catch(() => false))) {
+      await openMobileSidebarDrawerIfNeeded(page);
+    }
+    if (!(await targetRow.isVisible().catch(() => false))) {
+      await expect(projRow, `侧栏须展示工作区 ${workspaceName}`).toBeVisible({ timeout: 20_000 });
+      if ((await projRow.getAttribute('aria-expanded').catch(() => '')) !== 'true') {
+        await projRow.click();
+        await page.waitForTimeout(150);
+      }
     }
   }
   await expect(targetRow, `侧栏须展示会话「${sessionTitle}」`).toBeVisible({ timeout: 20_000 });
@@ -192,6 +209,9 @@ export async function waitForCanvasRendered(page, panel, timeoutMs = 25_000) {
 export async function openFilesPanel(page) {
   const fbBtn = page.locator('[data-testid="panel-nav-files"], [data-testid="quick-panel-files"], button[title^="文件浏览器"]').first()
     .or(page.getByRole('button', { name: /^文件浏览器|^文件$/ }).first());
+  if (!(await fbBtn.isVisible().catch(() => false))) {
+    await openMobileSidebarDrawerIfNeeded(page);
+  }
   await expect(fbBtn, '须可见「文件浏览器」入口').toBeVisible({ timeout: 15_000 });
   const pressed = await fbBtn.getAttribute('aria-pressed');
   const shell = rightPanel(page);
@@ -309,7 +329,7 @@ export function attachNetworkRecorder(page) {
   page.on('request', (req) => {
     const url = req.url();
     const method = req.method();
-    if (method === 'POST' && /\/api\/upload(\b|\?|$)/.test(url)) {
+    if (method === 'POST' && /\/api\/upload(?:\?|$)/.test(url)) {
       const buf = req.postDataBuffer();
       uploads.push({
         url,
@@ -318,7 +338,7 @@ export function attachNetworkRecorder(page) {
         buffer: buf || Buffer.alloc(0),
         at: Date.now(),
       });
-    } else if (method === 'POST' && /\/api\/chat(\b|\?|$)/.test(url)) {
+    } else if (method === 'POST' && /\/api\/chat(?:\?|$)/.test(url)) {
       let json = null;
       try { json = req.postDataJSON(); } catch { /* ignore */ }
       chats.push({
@@ -327,7 +347,7 @@ export function attachNetworkRecorder(page) {
         json,
         at: Date.now(),
       });
-    } else if (/\/api\/web-preview\/local-file(\b|\?|$)/.test(url)) {
+    } else if (/\/api\/web-preview\/local-file(?:\?|$)/.test(url)) {
       let json = null;
       try { json = req.postDataJSON(); } catch { /* ignore */ }
       localFileCalls.push({ method, url, json, at: Date.now() });

@@ -411,10 +411,9 @@ test('T20 [B20·敏感探测超时/超限/尺寸非法 Fail-Closed] >30k 节点�
     await tb.locator('[data-testid="visual-anno-tool-select"]').first().click();
     await page.mouse.click(box.x + 80, box.y + 34);
     const bub = page.locator('[data-testid="visual-anno-bubble"]').first();
-    if (await bub.isVisible().catch(() => false)) {
-      await bub.locator('[data-testid="visual-anno-bubble-input"]').first().fill('大页面降级定位');
-      await bub.locator('[data-testid="visual-anno-bubble-confirm"]').first().click();
-    }
+    await expect(bub).toBeVisible({ timeout: 8_000 });
+    await bub.locator('[data-testid="visual-anno-bubble-input"]').first().fill('大页面降级定位');
+    await bub.locator('[data-testid="visual-anno-bubble-confirm"]').first().click();
 
     // 确认芯片不带无遮罩局部缩略图，且页面提示隐私保护已跳过截帧
     await expect(page.locator('[data-testid="composer-context-chip"] img'), 'Fail-Closed 态绝不得生成无遮罩局部缩略图').toHaveCount(0);
