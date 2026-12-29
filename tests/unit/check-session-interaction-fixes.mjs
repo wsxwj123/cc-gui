@@ -30,8 +30,12 @@ assert.doesNotMatch(contextButton, /else load\(\);/,
 assert.match(contextButton, /本地统计/,
   '没有精确缓存时必须立即显示本地上下文统计');
 
-assert.match(scrubber, /data-turn-wave/,
-  '回合标记必须是线性波形，不再使用圆点');
+assert.ok(
+  /data-testid="turn-scrubber"/.test(scrubber)
+    && /data-scrubber-kind="dot"/.test(scrubber)
+    && /data-scrubber-kind="band"/.test(scrubber),
+  '回合刻度必须提供分层折叠圆点与短线条带标记',
+);
 assert.match(subagent, /data-subagent-scroll/,
   '子代理会话必须提供独立滚动容器与回底入口');
 assert.match(app, /min-w-0 overflow-hidden[\s\S]{0,300}min-w-0 break-words[^>]*>正在创建基线提交/,
