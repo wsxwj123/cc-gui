@@ -16,8 +16,11 @@ function findPaths(obj, acc = []) {
     for (const x of obj) findPaths(x, acc);
   } else if (obj && typeof obj === 'object') {
     for (const [k, v] of Object.entries(obj)) {
-      if (k === 'path' && typeof v === 'string' && v.trim()) acc.push(v);
-      else findPaths(v, acc);
+      if ((k === 'path' || k === 'filePath' || k === 'savedPath') && typeof v === 'string' && v.trim()) {
+        acc.push(v);
+      } else {
+        findPaths(v, acc);
+      }
     }
   }
   return acc;
@@ -44,18 +47,46 @@ async function registerImageProvider(name, savePath) {
 }
 
 async function uploadJpeg(filename, buf) {
-  // 依次兼容常见公开表单字段名 files / file
-  for (const field of ['files', 'file']) {
-    const fd = new FormData();
-    fd.append(field, new Blob([buf], { type: 'image/jpeg' }), filename);
-    const res = await fetch(`${baseUrl}/api/upload`, { method: 'POST', body: fd });
-    if (res.status === 200) {
-      const json = await res.json().catch(() => null);
+  const bytes = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  const uploadName = /[^\x20-\x7e]/.test(filename) ? encodeURIComponent(filename) : filename;
+  // 按既有公开 POST /api/upload 契约：优先原始字节流，失败回退 JSON dataUrl
+  const attempts = [
+    {
+      label: 'raw-jpeg',
+      headers: {
+        'Content-Type': 'image/jpeg',
+        'X-Upload-Name': uploadName,
+      },
+      body: bytes,
+    },
+    {
+      label: 'json-dataUrl',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        dataUrl: `data:image/jpeg;base64,${bytes.toString('base64')}`,
+        name: filename,
+      }),
+    },
+  ];
+  const failures = [];
+  for (const attempt of attempts) {
+    const res = await fetch(`${baseUrl}/api/upload`, {
+      method: 'POST',
+      headers: attempt.headers,
+      body: attempt.body,
+    });
+    const text = await res.text();
+    if (res.status === 200 || res.status === 201) {
+      let json = null;
+      try { json = JSON.parse(text); } catch { /* ignore */ }
       const paths = findPaths(json);
       if (paths.length > 0) return paths[0];
+      failures.push(`${attempt.label}: HTTP ${res.status} missing path (${text.slice(0, 200)})`);
+    } else {
+      failures.push(`${attempt.label}: HTTP ${res.status} ${text.slice(0, 200)}`);
     }
   }
-  throw new Error('通过公开 POST /api/upload 上传测试附件失败');
+  throw new Error(`通过公开 POST /api/upload 上传测试附件失败: ${failures.join(' | ')}`);
 }
 
 // 1) 经公开 API 登记正常生图保存目录（供 T15 / T17）
