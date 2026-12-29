@@ -165,18 +165,32 @@ test('T23 [B23·HTML 源码与 Diff 批注行号+加号] HTML 代码视图与文
       '</body>',
       '</html>',
     ].join('\n') + '\n');
-    inst.writeWsFile('src/diff-target.js', 'export const VERSION = 1;\nexport function greet() {\n  return "old";\n}\n');
+    const oldDiffSrc = 'export const VERSION = 1;\nexport function greet() {\n  return "old";\n}\n';
+    const newDiffSrc = 'export const VERSION = 2;\nexport function greet(name) {\n  return `hello ${name}`;\n}\n';
+    inst.writeWsFile('src/diff-target.js', oldDiffSrc);
 
     execFileSync('git', ['init'], { cwd: inst.ws, stdio: 'ignore' });
     execFileSync('git', ['config', 'user.email', 'test@r347.local'], { cwd: inst.ws, stdio: 'ignore' });
     execFileSync('git', ['config', 'user.name', 'R347 Test'], { cwd: inst.ws, stdio: 'ignore' });
     execFileSync('git', ['add', '.'], { cwd: inst.ws, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'base'], { cwd: inst.ws, stdio: 'ignore' });
-    inst.writeWsFile('src/diff-target.js', 'export const VERSION = 2;\nexport function greet(name) {\n  return `hello ${name}`;\n}\n');
+    const diffFile = inst.writeWsFile('src/diff-target.js', newDiffSrc);
 
     const sid = crypto.randomUUID();
     const title = `R347_T23_${uniq()}`;
-    inst.seedSession(sid, title);
+    inst.seedSession(sid, title, {
+      toolCalls: [
+        {
+          name: 'Edit',
+          input: {
+            file_path: diffFile,
+            old_string: oldDiffSrc,
+            new_string: newDiffSrc,
+          },
+          result: 'File edited successfully.',
+        },
+      ],
+    });
 
     await prepareApp(page, inst.baseURL, {
       seedStorage: { 'cgui-panel-widths': JSON.stringify({ files: 500, changes: 520 }) },

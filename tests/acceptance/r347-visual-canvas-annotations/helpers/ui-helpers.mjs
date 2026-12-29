@@ -95,7 +95,7 @@ export async function prepareApp(page, baseURL, { seedStorage = {} } = {}) {
 
   await page.goto(baseURL, { waitUntil: 'domcontentloaded' });
   await expect(
-    page.locator('[data-cgui="panel-dock"], [data-testid="collapsed-tools-btn"], [data-cgui="topbar"]').first(),
+    page.locator('[data-cgui="panel-dock"], [data-testid="collapsed-tools-btn"], [data-cgui="topbar"], [data-cgui="topbar-mobile"]').first(),
     '应用首屏须完成挂载',
   ).toBeVisible({ timeout: 25_000 });
   await dismissKnownOverlays(page);

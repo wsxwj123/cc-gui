@@ -120,8 +120,11 @@ function writeExecShim(destPath, scriptPath, shimEnv = {}) {
   return destPath;
 }
 
-function maybeCreateSandboxProfile(runDir) {
+function maybeCreateSandboxProfile(runDir, { useSandbox = false } = {}) {
   if (process.platform !== 'darwin') return null;
+  // 默认不套用 sandbox-exec，避免 macOS XNU 内核禁止嵌套 Seatbelt 沙箱导致真实 Chrome（严禁 --no-sandbox）子进程崩溃；
+  // 仍保持槽位 2 端口段 6741–6769 隔离、受保护端口硬拒、独立 mktemp HOME、NO_PROXY 与宿主敏感环境变量剥离。
+  if (!useSandbox) return null;
   try {
     execFileSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], { stdio: 'ignore' });
   } catch {
@@ -806,6 +809,7 @@ export async function createIsolatedServer(tag, {
   enableFileWatcher = false,
   enableFakeCloudflared = true,
   workspaceName = 'r347-project',
+  useSandbox = false,
 } = {}) {
   const ownsDir = !existingRunDir;
   const rootEnv = process.env.R347_RUN_ROOT;
@@ -924,7 +928,7 @@ export async function createIsolatedServer(tag, {
   const nodeArgs = fs.existsSync(CU_PRELOAD)
     ? ['--import', pathToFileURL(CU_PRELOAD).href, SERVER_ENTRY]
     : [SERVER_ENTRY];
-  const sbProfile = maybeCreateSandboxProfile(runDir);
+  const sbProfile = maybeCreateSandboxProfile(runDir, { useSandbox });
   const cmd = sbProfile ? '/usr/bin/sandbox-exec' : process.execPath;
   const args = sbProfile ? ['-f', sbProfile, process.execPath, ...nodeArgs] : nodeArgs;
 
@@ -1035,6 +1039,7 @@ export async function createIsolatedServer(tag, {
       cwd = ws,
       userContent = title,
       assistantBlocks = null,
+      toolCalls = null,
       replyText = `历史消息 ${title}`,
       extraTurns = [],
       model = 'claude-sonnet-4-6',
@@ -1056,23 +1061,70 @@ export async function createIsolatedServer(tag, {
           timestamp: new Date(Date.now() - 90_000).toISOString(),
           message: { role: 'user', content: userContent },
         },
-        {
-          ...baseRec,
-          parentUuid: uId,
-          type: 'assistant',
-          uuid: aId,
-          timestamp: new Date(Date.now() - 85_000).toISOString(),
-          message: {
-            id: `msg-${sid}`,
-            type: 'message',
-            role: 'assistant',
-            model,
-            stop_reason: 'end_turn',
-            content: assistantBlocks || [{ type: 'text', text: replyText }],
-            usage: { input_tokens: 10, output_tokens: 8 },
-          },
-        },
       ];
+      let firstTurnParent = uId;
+      if (Array.isArray(toolCalls) && toolCalls.length > 0) {
+        for (let i = 0; i < toolCalls.length; i += 1) {
+          const tc = toolCalls[i];
+          const toolUseId = tc.id || `toolu_${sid.replace(/-/g, '').slice(-8)}_${i}`;
+          const tuUuid = `a-${sid}-tu-${i}`;
+          const trUuid = `u-${sid}-tr-${i}`;
+          lines.push({
+            ...baseRec,
+            parentUuid: firstTurnParent,
+            type: 'assistant',
+            uuid: tuUuid,
+            timestamp: new Date(Date.now() - 88_000 + i * 1000).toISOString(),
+            message: {
+              id: `msg-${sid}-tu-${i}`,
+              type: 'message',
+              role: 'assistant',
+              model,
+              stop_reason: 'tool_use',
+              content: [{
+                type: 'tool_use',
+                id: toolUseId,
+                name: tc.name || 'Edit',
+                input: tc.input || {},
+              }],
+              usage: { input_tokens: 10, output_tokens: 8 },
+            },
+          });
+          lines.push({
+            ...baseRec,
+            parentUuid: tuUuid,
+            type: 'user',
+            uuid: trUuid,
+            timestamp: new Date(Date.now() - 87_500 + i * 1000).toISOString(),
+            message: {
+              role: 'user',
+              content: [{
+                type: 'tool_result',
+                tool_use_id: toolUseId,
+                content: tc.result ?? 'File edited successfully.',
+                is_error: false,
+              }],
+            },
+          });
+          firstTurnParent = trUuid;
+        }
+      }
+      lines.push({
+        ...baseRec,
+        parentUuid: firstTurnParent,
+        type: 'assistant',
+        uuid: aId,
+        timestamp: new Date(Date.now() - 85_000).toISOString(),
+        message: {
+          id: `msg-${sid}`,
+          type: 'message',
+          role: 'assistant',
+          model,
+          stop_reason: 'end_turn',
+          content: assistantBlocks || [{ type: 'text', text: replyText }],
+          usage: { input_tokens: 10, output_tokens: 8 },
+        },
+      });
       let prevUuid = aId;
       for (let i = 0; i < extraTurns.length; i += 1) {
         const t = extraTurns[i];

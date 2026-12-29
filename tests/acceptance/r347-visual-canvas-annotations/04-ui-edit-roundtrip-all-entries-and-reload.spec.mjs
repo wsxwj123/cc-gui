@@ -37,6 +37,17 @@ async function triggerReEditLastUserMessage(page) {
   await page.waitForTimeout(250);
 }
 
+async function confirmRollbackDialogIfShown(page) {
+  const dlg = page.locator('[data-cgui-confirm]').first();
+  const shown = await dlg.waitFor({ state: 'visible', timeout: 2_500 }).then(() => true).catch(() => false);
+  if (shown) {
+    const confirmBtn = dlg.getByRole('button', { name: /仅回退|回退|确定|确认|继续|重发/ }).first();
+    await expect(confirmBtn, '回滚确认对话框须提供确认按钮').toBeVisible({ timeout: 5_000 });
+    await confirmBtn.click();
+    await expect(dlg, '点击确认后回滚确认框须关闭').toBeHidden({ timeout: 8_000 });
+  }
+}
+
 test('T13 [B13·撤回/多次编辑重发三态往返（合成图承接与零翻倍）与特殊文本守卫]', async ({ page }) => {
   assertDistBuilt();
   const inst = await createIsolatedServer('ui-t13');
@@ -99,6 +110,7 @@ test('T13 [B13·撤回/多次编辑重发三态往返（合成图承接与零翻
     await expect(composerBox(page)).toHaveValue('原始三态编辑测试消息');
 
     await composerBox(page).press('Enter');
+    await confirmRollbackDialogIfShown(page);
     await expect.poll(() => netRec.chats.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
     await page.waitForTimeout(400);
     expect(netRec.uploads.length, '未删减还原芯片直接重发须零重传复用原标注图').toBe(uploadsBeforeRe1);
@@ -122,6 +134,7 @@ test('T13 [B13·撤回/多次编辑重发三态往返（合成图承接与零翻
     await expect(chips).toHaveCount(1, { timeout: 6_000 });
 
     await composerBox(page).press('Enter');
+    await confirmRollbackDialogIfShown(page);
     await expect.poll(() => page.locator('[data-testid="message-context-card-group"]').last().locator('[data-testid="message-context-card"]').count(), { timeout: 12_000 }).toBe(1);
     await expect(
       page.locator('[data-testid="message-context-card-group"]').last().locator('[data-testid="message-context-composite-btn"]'),
@@ -136,6 +149,7 @@ test('T13 [B13·撤回/多次编辑重发三态往返（合成图承接与零翻
 
     await composerBox(page).fill('清空所有芯片后的纯文本消息');
     await composerBox(page).press('Enter');
+    await confirmRollbackDialogIfShown(page);
     await expect(page.locator('.chat-user-bubble, [data-cgui="user-message"]').last()).toContainText('清空所有芯片后的纯文本消息', { timeout: 12_000 });
 
     // ④ 另测无芯片手打特殊前导文本与普通含零宽空格文本 → 按原纯文本展示，不误删字符

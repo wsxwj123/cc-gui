@@ -235,14 +235,34 @@ test('T08 [B08·图片预览统一标注与 SVG 降级] 位图(.png/.jpg/.webp/.
     const svgToolbar = panel.locator('[data-testid="visual-anno-toolbar"]').first();
     await expect(svgToolbar).toBeVisible({ timeout: 8_000 });
     await svgToolbar.locator('[data-testid="visual-anno-tool-rect"]').first().click();
-    const svgImg = panel.locator('img, svg').first();
-    const svgBox = await svgImg.boundingBox();
-    if (svgBox && svgBox.width > 40) {
-      await page.mouse.move(svgBox.x + 20, svgBox.y + 20);
-      await page.mouse.down();
-      await page.mouse.move(svgBox.x + Math.min(120, svgBox.width - 10), svgBox.y + Math.min(80, svgBox.height - 10), { steps: 5 });
-      await page.mouse.up();
-    }
+    // 定位预览正文区中的主 vector.svg 画布（排除按钮、工具条与标注层内的小图标）
+    let svgBox = null;
+    await expect.poll(async () => {
+      svgBox = await panel.evaluate((root) => {
+        const candidates = [...root.querySelectorAll('img, svg')].filter((el) => {
+          if (el.closest('button, [data-testid="visual-anno-toolbar"], [data-testid="visual-anno-overlay"]')) return false;
+          if (el.tagName === 'IMG' && (!el.complete || el.naturalWidth <= 0)) return false;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 40 || r.height <= 40) return false;
+          const cs = getComputedStyle(el);
+          return cs.display !== 'none' && cs.visibility !== 'hidden' && Number(cs.opacity || '1') > 0;
+        });
+        candidates.sort((a, b) => {
+          const ra = a.getBoundingClientRect();
+          const rb = b.getBoundingClientRect();
+          return (rb.width * rb.height) - (ra.width * ra.height);
+        });
+        const best = candidates[0];
+        if (!best) return null;
+        const r = best.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      });
+      return Boolean(svgBox && svgBox.width > 40 && svgBox.height > 40);
+    }, { timeout: 10_000, message: '须准确定位 vector.svg 预览画布而非顶栏小图标' }).toBe(true);
+    await page.mouse.move(svgBox.x + 20, svgBox.y + 20);
+    await page.mouse.down();
+    await page.mouse.move(svgBox.x + Math.min(120, svgBox.width - 10), svgBox.y + Math.min(80, svgBox.height - 10), { steps: 5 });
+    await page.mouse.up();
     // 全局 fixture 兜底零 pageerror、零 unhandledrejection，且芯片正常生成
     await expect(page.locator('[data-testid="composer-context-chip"]').first()).toBeVisible({ timeout: 8_000 });
   } finally {
