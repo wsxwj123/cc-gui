@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { finalizeBgTaskInMap, reconcileBgTasksAfterReconnect } from '../utils/bgTaskState.js';
 import { nextDockCode } from '../utils/artifactDock.js';
 import {
   VALID_EFFORT_VALUES,
@@ -1600,6 +1601,7 @@ async function consumeBackgroundTurnStream(pid, sessionId, turnEpoch, myToken, g
               tool_use_id: ev.tool_use_id || null,
               task_id: ev.task_id || null,
               status: ev.status || 'completed',
+              timestamp: ev.timestamp || null,
             });
           } else if (ev?.type === 'system' && ev.subtype === 'task_progress') {
             if (ev.tool_use_id) {
@@ -1630,6 +1632,7 @@ async function consumeBackgroundTurnStream(pid, sessionId, turnEpoch, myToken, g
                 tool_use_id: ev.tool_use_id || null,
                 task_id: ev.task_id || null,
                 status: stStatus === 'killed' ? 'stopped' : stStatus,
+                timestamp: ev.timestamp || null,
               });
             }
           } else if (ev?.type === 'subagent_usage' && ev.subagentUsage) {
@@ -3789,6 +3792,14 @@ export const useStore = create((set, get) => ({
   upsertBgTask: (id, patch) => set((s) => ({
     bgTasks: { ...s.bgTasks, [id]: { ...(s.bgTasks[id] || { id }), ...patch } },
   })),
+  finalizeBgTask: (payload) => set((s) => {
+    const next = finalizeBgTaskInMap(s.bgTasks, payload);
+    return next === s.bgTasks ? s : { bgTasks: next };
+  }),
+  reconcileBgTasks: (activeAgentsList, opts) => set((s) => {
+    const next = reconcileBgTasksAfterReconnect(s.bgTasks, activeAgentsList, opts);
+    return next === s.bgTasks ? s : { bgTasks: next };
+  }),
 
   // ── r198 转到后台 ──────────────────────────
   // 主线程里仍在前台运行的任务 { [tool_use_id]: { sessionId, taskId, at } }。命令卡片据此显示「移到后台」按钮。

@@ -355,6 +355,7 @@ import {
   invalidateInlineMediaCache,
   mediaKindOfPath,
 } from './utils/chatInlineMedia.js';
+import { classifyBgTaskToolResult } from './utils/bgTaskState.js';
 import { escRoute, idleEscAction, escYieldCardId, isEditableTarget } from './utils/escAction.js';
 import { isImeKeydown, isImeReactKeydown } from './utils/imeGuard.js';
 import { waitingSessionKeys, countAttention, applyAttentionBadge } from './utils/attention.js';
@@ -9888,6 +9889,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             const tuid = resolveSendAlias(rawTuid) || (rawTuid && _st.activeAgents[rawTuid] ? rawTuid : findAgentIdByTaskId(_st, event.task_id)) || rawTuid;
             // authoritative=true:权威终态,允许覆盖 taskManaged 的猜测性 stopped(停止链路 #1 UI 侧)。
             if (tuid && _st.activeAgents[tuid]) finalizeAgent(_st, tuid, event.status, undefined, true);
+            // r352 M15 通道 1: 同步收口对应后台任务（采信事件时间 + 跨会话隔离）
+            _st.finalizeBgTask?.({
+              toolUseId: rawTuid,
+              taskId: event.task_id || null,
+              status: event.status,
+              eventTimestamp: event.timestamp || null,
+              sessionId: streamOwnerSid(),
+            });
           }
           // 直播补齐(2026-09-13):子代理完成通知之后紧跟的一条伴随事件(见 chat.js 的
           // queueLiveSubagentUsage)—— 服务端在完成那一刻定向读了它那一条转写,把金额
@@ -9924,6 +9933,14 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
             const tuid = resolveSendAlias(rawUpdTu) || (rawUpdTu && _st.activeAgents[rawUpdTu] ? rawUpdTu : null)
               || findAgentIdByTaskId(_st, event.task_id);
             if (tuid && _st.activeAgents[tuid]) finalizeAgent(_st, tuid, event.patch.status === 'killed' ? 'stopped' : event.patch.status, undefined, true);
+            // r352 M15 通道 2: task_updated 终态同步收口后台任务
+            _st.finalizeBgTask?.({
+              toolUseId: rawUpdTu,
+              taskId: event.task_id || null,
+              status: event.patch?.status,
+              eventTimestamp: event.timestamp || null,
+              sessionId: streamOwnerSid(),
+            });
           }
           // r151a:审核进行中。缺 tool_use_id 或 status 不是 checking / done 的一律忽略。
           if (event.type === 'system' && event.subtype === 'permission_check_status') {
@@ -10498,6 +10515,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                     ...(_path ? { outputPath: _path } : {}),
                     moved: true,
                   });
+                } else if (store.bgTasks[block.tool_use_id]) {
+                  // r352 M15 通道 4: tool_result 同步完结 / 前置报错短路判定（兼容字符串/数组 content 与 run_in_background 校验）
+                  const _bgTc = currentToolCalls.find((tc) => tc.id === block.tool_use_id);
+                  const _bgCls = classifyBgTaskToolResult(block, _tur, _bgTc?.input || null);
+                  if (_bgCls === 'done' || _bgCls === 'failed') {
+                    store.finalizeBgTask?.({
+                      toolUseId: block.tool_use_id,
+                      status: _bgCls,
+                      eventTimestamp: event.timestamp || null,
+                      sessionId: streamOwnerSid(),
+                    });
+                  }
                 }
                 // Also patch the ordered blocks list so the in-place card shows result.
                 // r226:结果对象与子代理分支同一个出口;同一个块只算一次,下面 blocks 与 toolCalls 两处各展开成独立对象。
@@ -19657,7 +19686,7 @@ export default function App() {
   // finalizeAgent 收尾(幂等:已终态条目 no-op),级联嵌套子代理一并收。
   useEffect(() => {
     const onBgTaskNotification = (e) => {
-      const { tool_use_id, task_id, status, sessionId: notifySid } = e.detail || {};
+      const { tool_use_id, task_id, status, sessionId: notifySid, timestamp: notifyTs } = e.detail || {};
       const st = useStore.getState();
       // 双键(批A A4) + r317 复开别名表归位
       const aliased = resolveSendAlias(tool_use_id);
@@ -19667,6 +19696,14 @@ export default function App() {
       // authoritative=true:真 task_notification 允许覆盖 taskManaged 的猜测性 stopped(#1 UI 侧)。
       // 归属校验:迟到/跨会话广播不得改写 fork 副本或其他会话的同 id 条目(条目未记 sessionId 时才放行)。
       if (id && (!notifySid || !ag?.sessionId || ag.sessionId === notifySid)) finalizeAgent(st, id, status, undefined, true);
+      // r352 M15 通道 3: WS / 后台重播兜底终态同步收口 bgTasks
+      st.finalizeBgTask?.({
+        toolUseId: tool_use_id || null,
+        taskId: task_id || null,
+        status,
+        eventTimestamp: notifyTs || null,
+        sessionId: notifySid || null,
+      });
     };
     // 直播补齐(2026-09-13):子代理【完成那一刻】服务端定向读它那一条转写,把金额条目
     // 经全局 WS 兜底送来(跨回合跑完的后台子代理只走这条路,那时它的 SSE 早已关)。
@@ -19754,17 +19791,36 @@ export default function App() {
       applyWorkflowProgress(useStore.getState(), d.tool_use_id, d.workflow_progress,
         { taskId: d.task_id || null, sessionId: d.sessionId || null });
     };
+    // r352 M15 通道 5: WS 断线重连后基于 /api/agents/active 双键精确对账 bgTasks（reconcileEpoch 丢弃过期回包）
+    let bgReconcileEpoch = 0;
+    const onWsReconnectedBgTasks = () => {
+      const myEpoch = ++bgReconcileEpoch;
+      const reconcileStartTs = Date.now();
+      const stNow = useStore.getState();
+      const hasLiveBg = Object.values(stNow.bgTasks || {}).some((t) => t && !['done', 'failed', 'killed', 'stopped', 'error'].includes(t.status));
+      if (!hasLiveBg) return;
+      fetch('/api/agents/active', { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (myEpoch !== bgReconcileEpoch || !d) return;
+          useStore.getState().reconcileBgTasks?.(d.agents || [], { reconcileStartTs, graceMs: 5000 });
+        })
+        .catch(() => {});
+    };
     window.addEventListener('cgui:task-notification-bg', onBgTaskNotification);
     window.addEventListener('cgui:subagent-usage-bg', onSubagentUsage);
     window.addEventListener('cgui:background-tasks', onBackgroundTasks);
     window.addEventListener('cgui:session-procs-killed', onSessionProcsKilled);
     window.addEventListener('cgui:workflow-progress-bg', onWorkflowProgressBg);
+    window.addEventListener('cgui:ws-reconnected', onWsReconnectedBgTasks);
     return () => {
+      bgReconcileEpoch += 1;
       window.removeEventListener('cgui:task-notification-bg', onBgTaskNotification);
       window.removeEventListener('cgui:subagent-usage-bg', onSubagentUsage);
       window.removeEventListener('cgui:background-tasks', onBackgroundTasks);
       window.removeEventListener('cgui:session-procs-killed', onSessionProcsKilled);
       window.removeEventListener('cgui:workflow-progress-bg', onWorkflowProgressBg);
+      window.removeEventListener('cgui:ws-reconnected', onWsReconnectedBgTasks);
     };
   }, []);
 

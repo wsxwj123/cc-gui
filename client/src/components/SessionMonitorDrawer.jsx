@@ -5,6 +5,7 @@ import { computeTokenRate, formatTokenRate } from '../utils/tokenRate.js';
 import { completionTracker, getDotsVersion, subscribeDots } from '../utils/sessionDots.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { deleteSessionPermanently } from '../utils/sessionDelete.js';
+import { BG_TASK_TERMINAL_STATUSES, bgTaskStatusLabel } from '../utils/bgTaskState.js';
 import {
   buildArchivedSessionIdSet,
   createSessionMonitorState,
@@ -15,7 +16,7 @@ import {
 } from '../utils/sessionMonitorState.js';
 
 const AGENT_TERMINAL = new Set(['done', 'stopped', 'error']);
-const BG_TERMINAL = new Set(['done', 'failed', 'killed', 'stopped', 'error']);
+const BG_TERMINAL = BG_TASK_TERMINAL_STATUSES;
 
 function formatElapsed(ms) {
   if (!Number.isFinite(ms) || ms < 0) return '0s';
@@ -67,7 +68,9 @@ function BgCommandRow({ task, now, narrow = false }) {
 
   const isTerminal = BG_TERMINAL.has(task.status);
   const isIdle = !isTerminal && task.livePhase === 'idle';
-  const elapsed = task.startedAt ? Math.max(0, (task.finishedAt || now) - task.startedAt) : 0;
+  const elapsed = task.startedAt
+    ? Math.max(0, (isTerminal ? (task.finishedAt || task.startedAt) : (task.finishedAt || now)) - task.startedAt)
+    : 0;
 
   useEffect(() => {
     offsetRef.current = 0;
@@ -89,9 +92,10 @@ function BgCommandRow({ task, now, narrow = false }) {
       } catch {}
     };
     poll();
+    if (isTerminal) return () => { alive = false; };
     const id = setInterval(poll, 1500);
     return () => { alive = false; clearInterval(id); };
-  }, [logOpen, task.outputPath]);
+  }, [logOpen, task.outputPath, isTerminal]);
 
   useEffect(() => {
     if (logOpen && preRef.current) {
@@ -110,30 +114,56 @@ function BgCommandRow({ task, now, narrow = false }) {
         body: JSON.stringify({ path: task.outputPath }),
       });
       const d = await r.json().catch(() => ({}));
-      if (d?.ok && d?.located) {
-        useStore.getState().upsertBgTask(task.id, { status: 'stopped', finishedAt: Date.now() });
+      if (r.ok && d?.ok && d?.located === true) {
+        useStore.getState().finalizeBgTask?.({
+          toolUseId: task.id,
+          status: 'stopped',
+          finishedAt: Date.now(),
+          sessionId: task.sessionId || null,
+        });
+      } else if (r.ok && d?.ok && d?.located === false) {
+        useStore.getState().finalizeBgTask?.({
+          toolUseId: task.id,
+          status: 'stopped',
+          finishedAt: Date.now(),
+          sessionId: task.sessionId || null,
+        });
+        setStopNote('进程已结束，已同步状态');
       } else {
-        setStopNote('未定位到进程（可能已结束）');
+        setStopNote('终止失败，请重试');
       }
     } catch {
       setStopNote('终止失败，请重试');
+    } finally {
+      setStopping(false);
     }
-    setStopping(false);
   };
 
+  const statusText = bgTaskStatusLabel(task.status, task.livePhase);
+  const dotCls = isTerminal
+    ? (task.status === 'done' ? 'bg-emerald-500' : (task.status === 'failed' || task.status === 'error' ? 'bg-red-500' : 'bg-ink-ghost'))
+    : (isIdle ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse');
+  const statusToneCls = task.status === 'done'
+    ? 'text-emerald-700'
+    : (task.status === 'failed' || task.status === 'error' ? 'text-red-600' : (isTerminal ? 'text-ink-faint' : 'text-ink'));
+
   return (
-    <div className="rounded-md border border-canvas-deep bg-canvas-warm px-2.5 py-1.5 space-y-1.5 min-w-0">
+    <div
+      data-testid="monitor-bgtask-row"
+      data-bgtask-status={task.status || 'running'}
+      className="rounded-md border border-canvas-deep bg-canvas-warm px-2.5 py-1.5 space-y-1.5 min-w-0"
+    >
       <div className="flex items-center justify-between gap-2 min-w-0">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5 text-[var(--fs-meta)] font-mono min-w-0">
-            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isTerminal ? 'bg-ink-ghost' : isIdle ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'}`} />
-            <span className="shrink-0 font-medium text-ink">{isTerminal ? '已停' : isIdle ? '空闲' : '后台'}</span>
+            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotCls}`} />
+            <span data-testid="monitor-bgtask-status" className={`shrink-0 font-medium ${statusToneCls}`}>{statusText}</span>
             <span className="truncate text-ink-soft min-w-0 flex-1" title={task.command || task.description}>
               {task.description || task.command || '后台命令'}
             </span>
-            <span className="text-ink-faint shrink-0 tabular-nums">{formatElapsed(elapsed)}</span>
+            <span data-testid="monitor-bgtask-elapsed" className="text-ink-faint shrink-0 tabular-nums">{formatElapsed(elapsed)}</span>
           </div>
-          {stopNote && <div className="text-[var(--fs-meta)] text-amber-700 mt-0.5">{stopNote}</div>}
+          {stopNote && <div data-testid="monitor-bgtask-note" className="text-[var(--fs-meta)] text-amber-700 mt-0.5 font-body">{stopNote}</div>}
         </div>
         <div className="flex items-center gap-1 shrink-0">
           {task.outputPath && (
@@ -150,6 +180,7 @@ function BgCommandRow({ task, now, narrow = false }) {
           {!isTerminal && task.outputPath && (
             <button
               type="button"
+              data-testid="monitor-bgtask-kill-btn"
               onClick={handleKill}
               disabled={stopping}
               className="h-6 px-2 rounded border border-red-300 bg-canvas text-[var(--fs-meta)] font-body text-red-600 hover:bg-red-500/15 disabled:opacity-40 transition-colors flex items-center gap-1"
