@@ -44,13 +44,26 @@ const iconSrc = readFileSync(new URL('../../client/src/components/Icon.jsx', imp
   assert.deepEqual(missing, [], `t2: 全部消费名有导出,缺: ${missing.join(',')}`);
 }
 
-// t3 语义名注册表 ⊆ 服务端白名单,一一对应无重复
+// t3 语义名注册表 ⊆ 服务端白名单,除显式共享语义变体白名单外一一对应无重复
 {
+  const SHARED_SEMANTIC_VARIANTS = {
+    archive: ['Archive', 'ArchiveBoxDown'],
+  };
   const pairs = [...iconSrc.matchAll(/^export const ([A-Za-z0-9]+) = wrap\("([a-z-]+)",/gm)]
     .map((m) => [m[1], m[2]]);
   assert.ok(pairs.length >= 25, `t3: 语义映射 ≥25(实际 ${pairs.length})`);
-  const sems = pairs.map(([, s]) => s);
-  assert.equal(new Set(sems).size, sems.length, 't3: 语义名不重复(1:1)');
+  const bySemantic = new Map();
+  for (const [name, sem] of pairs) {
+    if (!bySemantic.has(sem)) bySemantic.set(sem, []);
+    bySemantic.get(sem).push(name);
+  }
+  for (const [sem, names] of bySemantic.entries()) {
+    if (names.length === 1) continue;
+    const allowed = SHARED_SEMANTIC_VARIANTS[sem];
+    assert.ok(allowed, `t3: 语义名 ${sem} 未声明共享变体白名单,重复映射: ${names.join(',')}`);
+    assert.deepEqual([...names].sort(), [...allowed].sort(), `t3: 语义名 ${sem} 共享变体须与白名单精确一致`);
+  }
+  const sems = [...bySemantic.keys()];
   const outside = sems.filter((s) => !ICON_SEMANTIC_NAMES.includes(s));
   assert.deepEqual(outside, [], `t3: 语义名全在服务端白名单内,越界: ${outside.join(',')}`);
   for (const anchor of ['send', 'stop', 'settings', 'close', 'pin', 'folder']) {

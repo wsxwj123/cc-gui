@@ -22,7 +22,11 @@ export function resolveSessionDot({ waiting, running, completedUnread } = {}) {
 export function createCompletionTracker(onChange) {
   const prevRunning = new Map();
   const unread = new Set();
+  // r342: 当前已选中会话手标未读时的选中态保护集合；仅在持续选中且未运行期间保留，
+  // 切走(isSelected===false 或全局焦点切离)后释放保护但保留 unread，再次切回时自动清除。
+  const manualHoldWhileSelected = new Set();
   const projectBySession = new Map();
+  let lastFocusedSessionId = null;
   const emit = () => { try { onChange?.(); } catch {} };
   return {
     observe(sessionId, running, isSelected, projectHash) {
@@ -30,16 +34,40 @@ export function createCompletionTracker(onChange) {
       if (typeof projectHash === 'string' && projectHash) {
         projectBySession.set(sessionId, projectHash);
       }
+      const isRunning = !!running;
+      const selected = !!isSelected;
       const prev = prevRunning.get(sessionId);
-      prevRunning.set(sessionId, !!running);
-      if (running || isSelected) {
+      prevRunning.set(sessionId, isRunning);
+      if (isRunning) {
+        manualHoldWhileSelected.delete(sessionId);
         if (unread.delete(sessionId)) emit();
         return;
       }
+      if (selected) {
+        if (manualHoldWhileSelected.has(sessionId)) return;
+        if (unread.delete(sessionId)) emit();
+        return;
+      }
+      manualHoldWhileSelected.delete(sessionId);
       // 边沿条件:上一观测确为运行中(首次观测 prev=undefined 不算)
-      if (prev === true && !isSelected && !unread.has(sessionId)) {
+      if (prev === true && !unread.has(sessionId)) {
         unread.add(sessionId);
         emit();
+      }
+    },
+    /** 全局聚焦会话同步(由常驻根组件调用,脱离列表项挂载生命周期):切离时释放选中保护并保留 unread,切回非运行且无保护会话时自动清 unread。 */
+    syncFocusedSession(focusedSessionId) {
+      const nextFocus = typeof focusedSessionId === 'string' && focusedSessionId ? focusedSessionId : null;
+      const prevFocus = lastFocusedSessionId;
+      lastFocusedSessionId = nextFocus;
+      if (prevFocus && prevFocus !== nextFocus) {
+        manualHoldWhileSelected.delete(prevFocus);
+      }
+      for (const heldSid of [...manualHoldWhileSelected]) {
+        if (heldSid !== nextFocus) manualHoldWhileSelected.delete(heldSid);
+      }
+      if (nextFocus && prevRunning.get(nextFocus) !== true && !manualHoldWhileSelected.has(nextFocus)) {
+        if (unread.delete(nextFocus)) emit();
       }
     },
     rememberProject(sessionId, projectHash) {
@@ -53,11 +81,39 @@ export function createCompletionTracker(onChange) {
       if (typeof projectHash === 'string' && projectHash) {
         projectBySession.set(sessionId, projectHash);
       }
+      manualHoldWhileSelected.delete(sessionId);
       prevRunning.set(sessionId, false);
       if (!unread.has(sessionId)) {
         unread.add(sessionId);
         emit();
       }
+    },
+    markManualUnread(sessionId, projectHash, { isSelected = false } = {}) {
+      if (!sessionId) return;
+      if (prevRunning.get(sessionId) === true) return;
+      let changed = false;
+      if (typeof projectHash === 'string' && projectHash) {
+        if (projectBySession.get(sessionId) !== projectHash) {
+          projectBySession.set(sessionId, projectHash);
+          if (unread.has(sessionId)) changed = true;
+        }
+      }
+      if (isSelected) {
+        manualHoldWhileSelected.add(sessionId);
+        lastFocusedSessionId = sessionId;
+      } else {
+        manualHoldWhileSelected.delete(sessionId);
+      }
+      if (!unread.has(sessionId)) {
+        unread.add(sessionId);
+        changed = true;
+      }
+      if (changed) emit();
+    },
+    markRead(sessionId) {
+      if (!sessionId) return;
+      manualHoldWhileSelected.delete(sessionId);
+      if (unread.delete(sessionId)) emit();
     },
     has: (sessionId) => unread.has(sessionId),
     getProjectHash: (sessionId) => projectBySession.get(sessionId) || null,
@@ -68,8 +124,10 @@ export function createCompletionTracker(onChange) {
     /** 会话从库中移除(删除/清理)时的清理钩。 */
     forget(sessionId) {
       const had = unread.delete(sessionId);
+      manualHoldWhileSelected.delete(sessionId);
       prevRunning.delete(sessionId);
       projectBySession.delete(sessionId);
+      if (lastFocusedSessionId === sessionId) lastFocusedSessionId = null;
       if (had) emit();
     },
     _size: () => unread.size,

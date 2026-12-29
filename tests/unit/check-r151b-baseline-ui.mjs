@@ -179,9 +179,12 @@ const EXPECTED = {
   //      input-idle/input-streaming 指纹更新(长度与 testid/cgui 集合不变);
   //   ② C3/C4 侧栏精修: 项目文件夹名 font-normal + 会话行新增桌面悬停快捷归档/删除钮
   //      (session-quick-archive-btn / session-quick-delete-btn),sidebar 11795→14897、sidebar-collapsed 8784→8780。
+  // r342 同步(只读渲染,除 sidebar 外其余 6 场景长度与指纹逐字不变,总开关关时零 xs-*/xsession-* 守卫照旧生效):
+  //   会话行快捷归档钮改用细线梯形盒带向下箭头图标 ArchiveBoxDown(含 data-icon="archive-box-down" 与 4 个线框元素)
+  //   且 aria-label/title 改为「归档对话」,每行 +87 字节 × 2 = +174 字节:sidebar 15038→15212,testid/cgui 集合不变。
   'input-idle': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'mode-selector', 'send-btn'], len: 4587, sha: '6ecaca05737818bd' },
   'input-streaming': { testids: ['permission-mode-selector', 'session-monitor-toggle'], cgui: ['attach-btn', 'composer', 'composer-input', 'mode-selector', 'queue-btn', 'stop-btn'], len: 5203, sha: '07e70a8927217dea' },
-  sidebar: { testids: ['session-actions-btn', 'session-quick-archive-btn', 'session-quick-delete-btn', 'session-row-time', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 15038, sha: '71d642d53922fed2' },
+  sidebar: { testids: ['session-actions-btn', 'session-quick-archive-btn', 'session-quick-delete-btn', 'session-row-time', 'sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'session-actions', 'session-row', 'sidebar-search'], len: 15212, sha: '5a6a05b5b02ea3e4' },
   'sidebar-collapsed': { testids: ['sidebar-batch-delete-toggle', 'sidebar-view-menu-btn'], cgui: ['add-project-btn', 'new-session-btn', 'project-row', 'sidebar-search'], len: 8921, sha: '9ababb1cfdf28a0e' },
 };
 

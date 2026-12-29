@@ -26,8 +26,13 @@ async function clickDeleteOn(page, mark) {
   const row = sessionRows(page).filter({ hasText: mark }).first();
   await expect(row, `侧栏里应有含 ${mark} 的会话行`).toBeVisible({ timeout: 20_000 });
   await row.hover();
-  await row.locator('xpath=..').getByTestId('session-actions-btn').click();
-  await page.getByTestId('session-actions-delete').click();
+  const quickDel = row.locator('[data-testid="session-quick-delete-btn"]').first();
+  if (await quickDel.isVisible().catch(() => false)) {
+    await quickDel.click();
+  } else {
+    await row.locator('xpath=..').getByTestId('session-actions-btn').click();
+    await page.getByTestId('session-actions-delete').click();
+  }
   await expect(confirmHost(page), '点「删除会话」后应出现确认框').toHaveCount(1, { timeout: 5_000 });
 }
 /** 建工作区目录(登记进应用)+ 两条会话(各带附属目录),返回夹具。 */

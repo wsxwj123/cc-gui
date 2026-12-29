@@ -166,8 +166,16 @@ export async function startRenameSession(page, mark) {
  * 后面按 Esc 取消(S9 断言的就是"取消"),所以不会真删。
  */
 export async function openDeleteConfirm(page, mark) {
-  await openSessionMenu(page, mark);
-  await page.getByTestId('session-actions-delete').click();
+  const row = sessionRow(page, mark);
+  await expect(row, `侧栏里应能看到会话 ${mark}`).toBeVisible({ timeout: 15_000 });
+  await row.hover();
+  const quickDel = row.locator('[data-testid="session-quick-delete-btn"]').first();
+  if (await quickDel.isVisible().catch(() => false)) {
+    await quickDel.click();
+  } else {
+    await openSessionMenu(page, mark);
+    await page.getByTestId('session-actions-delete').click();
+  }
   await expect(confirmHost(page), '点「删除会话」后应出现确认框').toHaveCount(1, { timeout: 5_000 });
   await expect(page.getByText('删除该会话的本地历史记录'), '确认框文案').toBeVisible({ timeout: 5_000 });
 }
