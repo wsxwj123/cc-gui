@@ -36,6 +36,8 @@ import sideBranchesRouter, {
   checkCreateRateLimit,
   resolveCreateRateBucket,
   isPathWithinRoot,
+  parseSummaryStdout,
+  resolveEffectiveBranchPermissions,
   probeSessionFileStrict,
   _getCreateRateBucketCountForTest,
   _resetCreateRateLimitForTest,
@@ -48,9 +50,8 @@ import chatRouter, {
   checkActiveSlotSideBranchCompat,
   retireRunningPermissiveSlots,
   withSessionModeLock,
+  respondPermissionModeSwitch,
 } from '../../server/routes/chat.js';
-import { sendSideBranchReport } from '../../server/services/xsession.js';
-import { listXsMessages } from '../../server/services/xsession-store.js';
 import {
   buildArchivedSessionIdSet,
   countActiveSideBranchesForFamily,
@@ -600,33 +601,43 @@ test('R1回归：父会话经 turnStart 直接降档触发支线收紧联动 + �
     assert.equal(tightened.parentPermissionMode, 'default');
 
     // sendSideBranchReport：即使遗留 parentPermissionMode='bypassPermissions'，只要 maxPermissionClass==='guarded' 即强制钳制 senderMode='default'
+    // prefs.js 在模块加载时固化 PREFS_PATH，故在隔离 HOME 子进程中写入正确的 { xsEnabled: true } 验证
     const guiDir = path.join(tmpHome, '.claude-gui');
     fs.mkdirSync(guiDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(
       path.join(guiDir, 'prefs.json'),
-      JSON.stringify({ xsession: { enabled: true } }),
+      JSON.stringify({ xsEnabled: true }),
       { mode: 0o600 },
     );
-    const reportRes = await sendSideBranchReport({
-      branch: {
-        ...tightened,
-        parentPermissionMode: 'bypassPermissions',
-        maxPermissionClass: 'guarded',
-        noTools: false,
-      },
-      runId: null,
-      pid: null,
-      turnEpoch: 0,
-      text: '支线完成汇报内容',
-      branchTitle: '测试支线',
-      parentTitle: '测试主会话',
-      parentProjectDir: tmpHome,
-    });
-    assert.ok(reportRes.messageId, `应成功入箱，实测 ${JSON.stringify(reportRes)}`);
-    const inbox = await listXsMessages();
-    const sent = inbox.find((m) => m.id === reportRes.messageId);
-    assert.ok(sent, '入箱记录应存在');
-    assert.equal(sent.from?.mode, 'default', 'maxPermissionClass=guarded 时 senderMode 须被钳制为 default，绝不保持 bypassPermissions');
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const xsModuleUrl = pathToFileURL(path.join(repoRoot, 'server/services/xsession.js')).href;
+    const xsStoreUrl = pathToFileURL(path.join(repoRoot, 'server/services/xsession-store.js')).href;
+    const r1Child = `
+      import { sendSideBranchReport } from ${JSON.stringify(xsModuleUrl)};
+      import { listXsMessages } from ${JSON.stringify(xsStoreUrl)};
+      const branch = ${JSON.stringify({ ...tightened, parentPermissionMode: 'bypassPermissions', maxPermissionClass: 'guarded', noTools: false })};
+      const reportRes = await sendSideBranchReport({
+        branch,
+        runId: null,
+        pid: null,
+        turnEpoch: 0,
+        text: '支线完成汇报内容',
+        branchTitle: '测试支线',
+        parentTitle: '测试主会话',
+        parentProjectDir: ${JSON.stringify(tmpHome)},
+      });
+      const inbox = await listXsMessages();
+      const sent = inbox.find((m) => m.id === reportRes.messageId) || null;
+      console.log(JSON.stringify({ reportRes, sentMode: sent?.from?.mode ?? null, hasSent: Boolean(sent) }));
+    `;
+    const r1Out = execFileSync(process.execPath, ['--input-type=module', '-e', r1Child], {
+      env: { ...process.env, HOME: tmpHome },
+      encoding: 'utf8',
+    }).trim().split('\n').pop();
+    const r1Parsed = JSON.parse(r1Out);
+    assert.ok(r1Parsed.reportRes?.messageId, `应成功入箱，实测 ${r1Out}`);
+    assert.equal(r1Parsed.hasSent, true, '入箱记录应存在');
+    assert.equal(r1Parsed.sentMode, 'default', 'maxPermissionClass=guarded 时 senderMode 须被钳制为 default，绝不保持 bypassPermissions');
   } finally {
     process.env.HOME = prevHome;
     _resetSideBranchesCacheForTest();
@@ -1223,4 +1234,130 @@ test('R3回归：活跃槽四字段统一拦截与 POST /api/chat/permission-mod
     _resetSideBranchesCacheForTest();
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+test('R4回归：applyPermissionModeToSlots 等待期父会话收紧返 403 并中止越权放任槽', async () => {
+  const prevHome = process.env.HOME;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'r345-r4-postswitch-'));
+  process.env.HOME = tmpHome;
+  _resetSideBranchesCacheForTest();
+
+  const makeMockRes = () => {
+    const out = { statusCode: 200, body: null };
+    return {
+      out,
+      status(code) { out.statusCode = code; return this; },
+      json(payload) { out.body = payload; return this; },
+    };
+  };
+
+  try {
+    const parentId = randomUUID();
+    const branchId = randomUUID();
+    await registerSideBranch({
+      sessionId: branchId,
+      parentSessionId: parentId,
+      forkedFromSessionId: parentId,
+      projectHash: 'p-r4-post',
+      parentPermissionMode: 'bypassPermissions',
+      maxPermissionClass: 'permissive',
+      notifyParent: false,
+      noTools: false,
+    });
+
+    let aborted = false;
+    let inputClosed = false;
+    const slot = {
+      runId: 'sdk-r4-1',
+      sessionId: branchId,
+      guiMode: 'default',
+      permissionMode: 'default',
+      effectiveMode: 'default',
+      sdkMode: 'default',
+      closing: false,
+      pumpEnded: false,
+      exitCode: null,
+      idle: false,
+      abort: { abort() { aborted = true; } },
+      input: { close() { inputClosed = true; } },
+      query: {
+        async setPermissionMode() {
+          // 模拟热切等待期间父会话并发收紧支线权限上限为 guarded
+          await updateSideBranch(branchId, { maxPermissionClass: 'guarded', parentPermissionMode: 'default' });
+          return { mode: 'bypassPermissions' };
+        },
+      },
+    };
+    const procs = new Map([['sdk-r4-1', slot]]);
+    const res = makeMockRes();
+    await respondPermissionModeSwitch(res, branchId, 'bypassPermissions', branchId.toLowerCase(), procs);
+
+    assert.equal(res.out.statusCode, 403, `等待期收紧后须返回 403，实测 ${JSON.stringify(res.out)}`);
+    assert.equal(res.out.body?.code, 'SIDE_BRANCH_PERMISSION_EXCEEDED');
+    assert.equal(slot.closing, true, '越权放任槽须被立即置 closing=true');
+    assert.equal(aborted, true, '越权放任槽须被 abort');
+    assert.equal(inputClosed, true, '越权放任槽输入流须被关闭');
+  } finally {
+    process.env.HOME = prevHome;
+    _resetSideBranchesCacheForTest();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('R4回归：resolveEffectiveBranchPermissions 分叉期收紧只收紧不放宽 + parseSummaryStdout 拦截 is_error', () => {
+  // 1) 直派：分叉前 permissive，分叉期间父会话收紧为 guarded -> 最终 guarded / inherited default
+  const pDirectBefore = resolveEffectiveBranchPermissions({
+    flattenedToRoot: false,
+    rootMode: 'bypassPermissions',
+    srcMode: 'bypassPermissions',
+  });
+  assert.equal(pDirectBefore.maxPermissionClass, 'permissive');
+  const pDirectAfter = resolveEffectiveBranchPermissions({
+    flattenedToRoot: false,
+    rootMode: 'default',
+    srcMode: 'bypassPermissions',
+    prevMaxPermissionClass: pDirectBefore.maxPermissionClass,
+    prevParentPermissionMode: pDirectBefore.parentPermissionMode,
+  });
+  assert.equal(pDirectAfter.maxPermissionClass, 'guarded');
+  assert.equal(pDirectAfter.parentPermissionMode, 'default');
+  assert.equal(pDirectAfter.rawInheritedPerm, 'default');
+
+  // 2) 归平：分叉期间源支线收紧为 guarded -> 最终 guarded / inherited default
+  const pFlatAfter = resolveEffectiveBranchPermissions({
+    flattenedToRoot: true,
+    rootMode: 'bypassPermissions',
+    srcMode: 'bypassPermissions',
+    storedSrcBranchClass: 'guarded',
+    prevMaxPermissionClass: 'permissive',
+    prevParentPermissionMode: 'bypassPermissions',
+  });
+  assert.equal(pFlatAfter.maxPermissionClass, 'guarded');
+  assert.equal(pFlatAfter.rawInheritedPerm, 'default');
+
+  // 3) 反向：分叉前已为 guarded，分叉期间变 permissive -> 仍维持 guarded（只收紧不放宽）
+  const pNoRelax = resolveEffectiveBranchPermissions({
+    flattenedToRoot: false,
+    rootMode: 'bypassPermissions',
+    srcMode: 'bypassPermissions',
+    prevMaxPermissionClass: 'guarded',
+    prevParentPermissionMode: 'plan',
+  });
+  assert.equal(pNoRelax.maxPermissionClass, 'guarded');
+  assert.equal(pNoRelax.parentPermissionMode, 'plan');
+  assert.equal(pNoRelax.rawInheritedPerm, 'default');
+
+  // 4) parseSummaryStdout：CLI 退出码 0 但 type=result & is_error=true 一律判失败返回空串
+  assert.equal(parseSummaryStdout(JSON.stringify({ type: 'result', is_error: true, result: 'boom' })), '');
+  assert.equal(
+    parseSummaryStdout([
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'partial' }] } }),
+      JSON.stringify({ type: 'result', is_error: true, result: 'boom' }),
+    ].join('\n')),
+    '',
+  );
+  assert.equal(
+    parseSummaryStdout(JSON.stringify({ type: 'result', is_error: false, result: '  核心结论摘要  ' })),
+    '核心结论摘要',
+  );
 });

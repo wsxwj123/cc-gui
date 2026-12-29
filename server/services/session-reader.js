@@ -2,7 +2,7 @@ import { readdir, stat, lstat, readFile, realpath, open as openFile } from 'fs/p
 import { accumulateUsage } from '../utils/usage-normalize.js';
 import { attachUsageIssues } from './usage-issue-log.js';
 import { existsSync } from 'fs';
-import { join, basename, dirname, posix as posixPath, win32 as win32Path } from 'path';
+import { join, basename, dirname, relative, isAbsolute, posix as posixPath, win32 as win32Path } from 'path';
 import { homedir } from 'os';
 import { createHash } from 'crypto';
 import { getKnownAutomationSessionIds } from './automations-store.js';
@@ -696,7 +696,13 @@ async function resolveSessionFileInProject(dirName, sessionId, { rejectSymlink =
   let dirStat;
   try { dirStat = await lstat(dirPath); } catch { return null; }
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
-  const filePath = join(dirPath, `${sessionId}.jsonl`);
+  let realDir;
+  try { realDir = await realpath(dirPath); } catch { return null; }
+  const rootCmp = process.platform === 'win32' ? baseRoot.toLowerCase() : baseRoot;
+  const dirCmp = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
+  const relDir = relative(rootCmp, dirCmp);
+  if (relDir === '' || relDir.startsWith('..') || isAbsolute(relDir)) return null;
+  const filePath = join(realDir, `${sessionId}.jsonl`);
   let fileStat;
   try { fileStat = await lstat(filePath); } catch { return null; }
   if (fileStat.isSymbolicLink() || !fileStat.isFile()) return null;

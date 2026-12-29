@@ -6149,7 +6149,7 @@ export const useStore = create((set, get) => ({
       const parentRow = list.find((s) => s?.sessionId?.toLowerCase() === parentLow) || null;
 
       if (!parentRow) {
-        // 原主会话已从磁盘删除：立即同步收敛本地解绑态（服务端 GET 亦已同步解绑），不再发起无意义摘要请求
+        // 原主会话已从磁盘删除：立即同步收敛本地解绑态（服务端 GET /api/side-branches 保持纯只读），不再发起无意义摘要请求
         get().applySideBranchDelta({
           op: 'detach',
           parentSessionId: branch.parentSessionId,

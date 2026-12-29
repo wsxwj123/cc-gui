@@ -7254,7 +7254,7 @@ router.post('/chat/permission-mode', async (req, res) => {
   await withSessionModeLock(sessionId, () => respondPermissionModeSwitch(res, sessionId, mode, switchKey));
 });
 
-async function respondPermissionModeSwitch(res, sessionId, mode, switchKey) {
+export async function respondPermissionModeSwitch(res, sessionId, mode, switchKey, procs = activeProcesses) {
   // r345: 锁内二次复核最新支线权限上限（消除等锁期间父会话收紧导致的放宽 TOCTOU 窗口）
   let latestBranchInLock = null;
   try {
@@ -7277,19 +7277,55 @@ async function respondPermissionModeSwitch(res, sessionId, mode, switchKey) {
   const beforeMode = sessionLiveGuiMode(sessionId);
   let applied = null;
   try {
-    applied = await applyPermissionModeToSlots(activeProcesses, sessionId, mode);
-  } finally {
-    // r151g 项2 / r313:完成时(200 或 409 都算)同步记:代数 +1、确认档位(实际生效档)、清"切档进行中"标记。
-    const allFailed = !!applied && applied.attempted > 0 && applied.delivered === 0;
-    finishSessionModeSwitch(sessionId, switchKey, applied ? (allFailed ? beforeMode : (applied.effectiveMode || mode)) : null);
+    applied = await applyPermissionModeToSlots(procs, sessionId, mode);
+  } catch (err) {
+    finishSessionModeSwitch(sessionId, switchKey, null);
+    throw err;
   }
   const { attempted, delivered, failed, effectiveMode, adjusted, abortedProcIds, survivingProcIds } = applied;
   // r313:无论最终返回 200 还是 409,先按 procId 精准清理所有被中止槽位(超时/非法回执/分歧/被拒)的挂起权限卡。
   for (const pid of abortedProcIds || []) {
     try { dropPendingForProc(pid, '进程已中止'); } catch {}
   }
-  // A1 / r313 切档重裁:仅对存活槽位的挂起卡按实际生效档位 effectiveMode 重裁;全拒/全非法时跳过。
   const resolvedMode = effectiveMode || mode;
+  // r345 R4: applyPermissionModeToSlots 等待期间父会话可能收紧为 guarded；返回后立即复核，越权则中止全部存活槽并拒绝返回 200
+  const abortSurvivingSlots = (reason) => {
+    for (const pid of survivingProcIds || []) {
+      const s = procs.get(pid);
+      if (s) {
+        try { abortUnswitchedSlot(s); } catch {}
+      }
+      try { dropPendingForProc(pid, reason); } catch {}
+    }
+    for (const s of procs.values()) {
+      if (s && s.sessionId === sessionId && survivingProcIds?.has(s.runId)) {
+        try { abortUnswitchedSlot(s); } catch {}
+      }
+    }
+  };
+  let postBranch = null;
+  try {
+    postBranch = isSideBranchesLoadedSync()
+      ? getSideBranchSync(sessionId)
+      : await getSideBranchAsync(sessionId);
+  } catch {
+    abortSurvivingSlots('支线元数据读取失败，进程已中止');
+    finishSessionModeSwitch(sessionId, switchKey, null);
+    return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '支线元数据读取失败' });
+  }
+  if (postBranch) {
+    const ceilPost = checkBranchPermissionCeiling(postBranch, resolvedMode);
+    const ceilModePost = ceilPost.ok ? checkBranchPermissionCeiling(postBranch, mode) : ceilPost;
+    if (!ceilModePost.ok) {
+      abortSurvivingSlots('支线权限已收紧，进程已中止');
+      finishSessionModeSwitch(sessionId, switchKey, null);
+      return res.status(ceilModePost.status).json({ ok: false, code: ceilModePost.code, error: ceilModePost.error });
+    }
+  }
+  // r151g 项2 / r313:复核通过后同步记:代数 +1、确认档位(实际生效档)、清"切档进行中"标记。
+  const allFailed = attempted > 0 && delivered === 0;
+  finishSessionModeSwitch(sessionId, switchKey, allFailed ? beforeMode : (applied.effectiveMode || mode));
+  // A1 / r313 切档重裁:仅对存活槽位的挂起卡按实际生效档位 effectiveMode 重裁;全拒/全非法时跳过。
   const tpForRejudge = resolvedMode === 'auto' && !settingsProviderIsOfficial();
   if (delivered > 0 || attempted === 0) {
     if (resolvedMode !== 'auto') {

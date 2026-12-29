@@ -1348,6 +1348,9 @@ export async function sendSideBranchReport({
     let outcome;
     try {
       outcome = await mutateXsInbox((messages, tx) => {
+        if (!readXsEnabledSync()) {
+          return { disabled: true };
+        }
         let openCount = 0;
         for (const m of messages) {
           if ((m.status === 'pending' || m.status === 'queued') && sameId(m.to?.sessionId, targetSid)) {
@@ -1386,15 +1389,19 @@ export async function sendSideBranchReport({
         tx.putBody(m.id, message);
         return {
           full: false,
+          disabled: false,
           m: structuredClone(m),
           route,
         };
       });
     } catch (e) {
-      console.warn(`[xsession] 支线自动汇报写盘失败 sid=${fromSid}: ${e?.cause?.code || e?.code || e?.message || e}`);
+      console.warn(`[xsession] 支线自动汇报写盘失败 sid=${fromSid}: ${e?.cause?.code || e?.code || e?.name || 'ERR'}`);
       return { state: 'failed', reason: 'STORAGE_WRITE_FAILED', messageId: null };
     }
 
+    if (outcome.disabled) {
+      return { state: 'skipped', reason: 'XS_DISABLED', messageId: null };
+    }
     if (outcome.full) {
       return { state: 'skipped', reason: 'INBOX_FULL', messageId: null };
     }

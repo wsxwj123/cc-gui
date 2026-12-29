@@ -75,7 +75,7 @@ export function buildArchivedSessionIdSet({
 export function filterActiveSideBranchesForFamily(sideBranchesById, sessionId, archivedIds = null) {
   if (!sessionId || !sideBranchesById || typeof sideBranchesById !== 'object') return [];
   const low = String(sessionId).toLowerCase();
-  const selfBranch = sideBranchesById[low] || null;
+  const selfBranch = Object.prototype.hasOwnProperty.call(sideBranchesById, low) ? sideBranchesById[low] : null;
   const familyParent = String(selfBranch?.parentSessionId || low).toLowerCase();
   if (!familyParent) return [];
   const out = [];
@@ -98,7 +98,7 @@ export function filterActiveSideBranchesForFamily(sideBranchesById, sessionId, a
 export function countActiveSideBranchesForFamily(sideBranchesById, sessionId, archivedIds = null) {
   if (!sessionId || !sideBranchesById || typeof sideBranchesById !== 'object') return 0;
   const low = String(sessionId).toLowerCase();
-  const selfBranch = sideBranchesById[low] || null;
+  const selfBranch = Object.prototype.hasOwnProperty.call(sideBranchesById, low) ? sideBranchesById[low] : null;
   const familyParent = String(selfBranch?.parentSessionId || low).toLowerCase();
   if (!familyParent) return 0;
   let count = 0;

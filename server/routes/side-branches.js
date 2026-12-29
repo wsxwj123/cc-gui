@@ -333,18 +333,22 @@ function extractConversationTranscript(records) {
   return { empty: false, text: joined, truncated: true };
 }
 
-function parseSummaryStdout(stdout) {
+export function parseSummaryStdout(stdout) {
   const raw = String(stdout || '').trim();
   if (!raw) return '';
   try {
     const obj = JSON.parse(raw);
+    if (obj?.type === 'result' && obj.is_error === true) return '';
     if (typeof obj?.result === 'string') return obj.result.trim();
   } catch { /* 可能是 stream-json 或纯文本 */ }
   const lines = raw.split(/\r?\n/).filter(Boolean);
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     try {
       const obj = JSON.parse(lines[i]);
-      if (obj?.type === 'result' && typeof obj.result === 'string') return obj.result.trim();
+      if (obj?.type === 'result') {
+        if (obj.is_error === true) return '';
+        return typeof obj.result === 'string' ? obj.result.trim() : '';
+      }
       if (obj?.type === 'assistant' && Array.isArray(obj.message?.content)) {
         const t = obj.message.content.filter((b) => b?.type === 'text').map((b) => b.text).join('\n').trim();
         if (t) return t;
@@ -352,6 +356,46 @@ function parseSummaryStdout(stdout) {
     } catch { /* 非 JSON 行 */ }
   }
   return raw;
+}
+
+export function resolveEffectiveBranchPermissions({
+  flattenedToRoot = false,
+  rootMode = 'default',
+  srcMode = 'default',
+  storedSrcBranchClass = null,
+  prevMaxPermissionClass = null,
+  prevParentPermissionMode = null,
+} = {}) {
+  let maxPermissionClass;
+  let parentPermissionMode;
+  if (flattenedToRoot) {
+    const cRoot = permissionClass(rootMode) || 'guarded';
+    const cSrc = permissionClass(srcMode) || 'guarded';
+    const cSrcStored = storedSrcBranchClass === 'permissive' ? 'permissive' : 'guarded';
+    maxPermissionClass = (cRoot === 'permissive' && cSrc === 'permissive' && cSrcStored === 'permissive')
+      ? 'permissive'
+      : 'guarded';
+    if (maxPermissionClass === 'permissive') {
+      parentPermissionMode = 'bypassPermissions';
+    } else {
+      parentPermissionMode = permissionClass(srcMode) === 'guarded'
+        ? srcMode
+        : (permissionClass(rootMode) === 'guarded' ? rootMode : 'default');
+    }
+  } else {
+    parentPermissionMode = rootMode;
+    maxPermissionClass = permissionClass(rootMode) || 'guarded';
+  }
+  if (prevMaxPermissionClass === 'guarded' && maxPermissionClass === 'permissive') {
+    maxPermissionClass = 'guarded';
+    parentPermissionMode = (prevParentPermissionMode && permissionClass(prevParentPermissionMode) === 'guarded')
+      ? prevParentPermissionMode
+      : (permissionClass(srcMode) === 'guarded' ? srcMode : (permissionClass(rootMode) === 'guarded' ? rootMode : 'default'));
+  }
+  const rawInheritedPerm = maxPermissionClass === 'guarded' && permissionClass(srcMode) === 'permissive'
+    ? 'default'
+    : (permissionClass(srcMode) ? srcMode : parentPermissionMode);
+  return { maxPermissionClass, parentPermissionMode, rawInheritedPerm };
 }
 
 // ── GET /api/side-branches（纯只读端点，严禁任何写盘/删映射副作用） ────────────────
@@ -546,34 +590,22 @@ router.post('/side-branches', async (req, res) => {
       }
       return null;
     };
-    const modeOf = (sid) => (
+    const modeOf = (sid, maps = syncMaps) => (
       getAuthoritativeSessionMode(sid)
-      ?? resolveSyncVal(syncMaps.permissionModes, sid)
+      ?? resolveSyncVal(maps.permissionModes, sid)
       ?? 'default'
     );
 
     const rootMode = modeOf(effectiveParentId);
     const srcMode = modeOf(directSourceSid);
-    let maxPermissionClass;
-    let parentPermissionMode;
-    if (flattenedToRoot) {
-      const cRoot = permissionClass(rootMode) || 'guarded';
-      const cSrc = permissionClass(srcMode) || 'guarded';
-      const cSrcStored = directSourceBranch?.maxPermissionClass === 'permissive' ? 'permissive' : 'guarded';
-      maxPermissionClass = (cRoot === 'permissive' && cSrc === 'permissive' && cSrcStored === 'permissive')
-        ? 'permissive'
-        : 'guarded';
-      if (maxPermissionClass === 'permissive') {
-        parentPermissionMode = 'bypassPermissions';
-      } else {
-        parentPermissionMode = permissionClass(srcMode) === 'guarded'
-          ? srcMode
-          : (permissionClass(rootMode) === 'guarded' ? rootMode : 'default');
-      }
-    } else {
-      parentPermissionMode = rootMode;
-      maxPermissionClass = permissionClass(rootMode) || 'guarded';
-    }
+    const initialPerms = resolveEffectiveBranchPermissions({
+      flattenedToRoot,
+      rootMode,
+      srcMode,
+      storedSrcBranchClass: directSourceBranch?.maxPermissionClass ?? null,
+    });
+    let maxPermissionClass = initialPerms.maxPermissionClass;
+    let parentPermissionMode = initialPerms.parentPermissionMode;
 
     const resolvedTitle = titleCheck.title || await resolveDefaultBranchTitle(directSourceSid, srcFile, prefs);
 
@@ -605,6 +637,51 @@ router.post('/side-branches', async (req, res) => {
     const newSessionId = String(forkResult.newSessionId).toLowerCase();
     const newJsonlPath = path.join(realDir, `${newSessionId}.jsonl`);
     const nowIso = new Date().toISOString();
+
+    // r345 R4: 耗时 runFork 结束后、落盘前复核父会话存活性/归档态与最新权限上限（只收紧不放宽）
+    const parentProbeAfter = await probeSessionFileStrict(effectiveParentId, projectHash);
+    if (parentProbeAfter.status === 'io-error') {
+      await unlink(newJsonlPath).catch(() => {});
+      return res.status(500).json({ ok: false, code: 'FORK_READ_FAILED', error: '核验所属主会话状态失败' });
+    }
+    if (parentProbeAfter.status !== 'exists') {
+      await unlink(newJsonlPath).catch(() => {});
+      return res.status(404).json({ ok: false, code: 'SESSION_NOT_FOUND', error: '所属主会话在创建期间已删除' });
+    }
+    const parentArchAfter = await hasArchivedSidecarStrict(parentProbeAfter.filePath);
+    if (parentArchAfter.ioError) {
+      await unlink(newJsonlPath).catch(() => {});
+      return res.status(500).json({ ok: false, code: 'FORK_READ_FAILED', error: '核验所属主会话归档状态失败' });
+    }
+    if (parentArchAfter.archived) {
+      await unlink(newJsonlPath).catch(() => {});
+      return res.status(409).json({ ok: false, code: 'PARENT_ARCHIVED', error: '所属主会话已归档，不可挂接新支线' });
+    }
+
+    let latestSrcBranch = null;
+    try {
+      latestSrcBranch = await getSideBranchAsync(directSourceSid);
+    } catch {
+      await unlink(newJsonlPath).catch(() => {});
+      return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '支线元数据读取失败' });
+    }
+    const prefsAfter = await loadPrefs().catch(() => prefs);
+    const syncMapsAfter = normalizeSessionSync(prefsAfter?.sessionSync);
+    const rootModeAfter = modeOf(effectiveParentId, syncMapsAfter);
+    const srcModeAfter = modeOf(directSourceSid, syncMapsAfter);
+    const storedClassAfter = (directSourceBranch?.maxPermissionClass === 'guarded' || latestSrcBranch?.maxPermissionClass === 'guarded')
+      ? 'guarded'
+      : (latestSrcBranch?.maxPermissionClass ?? directSourceBranch?.maxPermissionClass ?? null);
+    const finalPerms = resolveEffectiveBranchPermissions({
+      flattenedToRoot,
+      rootMode: rootModeAfter,
+      srcMode: srcModeAfter,
+      storedSrcBranchClass: storedClassAfter,
+      prevMaxPermissionClass: maxPermissionClass,
+      prevParentPermissionMode: parentPermissionMode,
+    });
+    maxPermissionClass = finalPerms.maxPermissionClass;
+    parentPermissionMode = finalPerms.parentPermissionMode;
 
     let branchMeta;
     try {
@@ -639,12 +716,15 @@ router.post('/side-branches', async (req, res) => {
     await copyTurnMetrics(directSourceSid, newSessionId).catch(() => {});
 
     // 继承父会话的模型、思考强度与权限档位到 sessionSync（best-effort，不反向影响父会话；standard 托管隧道下同步钳制防写入 bypassPermissions）
-    const inheritedModel = resolveSyncVal(syncMaps.modelPins, directSourceSid) || resolveSyncVal(syncMaps.modelPins, effectiveParentId);
-    const inheritedEffort = resolveSyncVal(syncMaps.effortPins, directSourceSid) || resolveSyncVal(syncMaps.effortPins, effectiveParentId);
-    const rawInheritedPerm = maxPermissionClass === 'guarded' && permissionClass(srcMode) === 'permissive'
-      ? 'default'
-      : (permissionClass(srcMode) ? srcMode : parentPermissionMode);
-    const inheritedPerm = clampStandardPermissionMode(req, rawInheritedPerm);
+    const inheritedModel = resolveSyncVal(syncMapsAfter.modelPins, directSourceSid)
+      || resolveSyncVal(syncMapsAfter.modelPins, effectiveParentId)
+      || resolveSyncVal(syncMaps.modelPins, directSourceSid)
+      || resolveSyncVal(syncMaps.modelPins, effectiveParentId);
+    const inheritedEffort = resolveSyncVal(syncMapsAfter.effortPins, directSourceSid)
+      || resolveSyncVal(syncMapsAfter.effortPins, effectiveParentId)
+      || resolveSyncVal(syncMaps.effortPins, directSourceSid)
+      || resolveSyncVal(syncMaps.effortPins, effectiveParentId);
+    const inheritedPerm = clampStandardPermissionMode(req, finalPerms.rawInheritedPerm);
     try {
       let updatedSync = null;
       await updatePrefs((p) => {
