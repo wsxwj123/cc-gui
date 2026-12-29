@@ -20,6 +20,7 @@ import {
   prepareApp,
   rightPanel,
   test,
+  waitChatIdle,
   waitForCanvasRendered,
   waitImgDecoded,
 } from './helpers/ui-helpers.mjs';
@@ -402,6 +403,7 @@ test('T10 [B10·底部 Send 与左侧手动发送联动、跨滚动独立裁图�
     await expect(page.locator('[data-testid="message-context-composite-btn"]').first(), '消息流须保留整页合成大图缩略入口').toBeVisible({ timeout: 10_000 });
     await expect.poll(() => inst.readCliLogs().filter((r) => r.kind === 'user_msg').length, { timeout: 15_000, message: '首轮发送须由假 CLI 完成受理' }).toBeGreaterThanOrEqual(cliTurnsBefore1 + 1);
     await expect(page.locator('main'), '首轮发送后须等待假 CLI 回执 R347_ACK 完成再切 local-direct 发起第 2 轮').toContainText(/R347_ACK/, { timeout: 15_000 });
+    await waitChatIdle(page, 15_000);
 
     // 2) 隔离预览（local-direct）多选纯 <svg> 与普通 HTML 按钮并发送
     const panel2 = await openUnifiedBrowserPanel(page);

@@ -102,23 +102,35 @@ export async function prepareApp(page, baseURL, { seedStorage = {} } = {}) {
 }
 
 async function openMobileSidebarDrawerIfNeeded(page) {
+  const drawer = page.locator('aside.mobile-drawer').first();
+  if (await drawer.isVisible().catch(() => false)) {
+    return true;
+  }
   const menuBtn = page.locator('button[aria-label="打开会话列表菜单"]').first();
   if (await menuBtn.isVisible().catch(() => false)) {
-    if ((await menuBtn.getAttribute('aria-expanded').catch(() => '')) !== 'true') {
-      await menuBtn.click();
-      await page.waitForTimeout(200);
-      return true;
-    }
+    await menuBtn.click();
+    await expect(drawer, '点击会话列表菜单后须展开移动端抽屉').toBeVisible({ timeout: 8_000 });
+    await page.waitForTimeout(150);
+    return true;
   }
   return false;
 }
 
 export async function openSeededSession(page, sessionTitle, { workspaceName = 'r347-project' } = {}) {
   const targetRow = page.locator('[data-cgui="session-row"]').filter({ hasText: sessionTitle }).first();
+  const drawer = page.locator('aside.mobile-drawer').first();
+  let openedMobileDrawer = false;
   if (!(await targetRow.isVisible().catch(() => false))) {
     const projRow = page.locator('[data-cgui="project-row"]').filter({ hasText: workspaceName }).first();
     if (!(await projRow.isVisible().catch(() => false))) {
-      await openMobileSidebarDrawerIfNeeded(page);
+      openedMobileDrawer = await openMobileSidebarDrawerIfNeeded(page);
+    }
+    if ((openedMobileDrawer || (await drawer.isVisible().catch(() => false))) && !(await projRow.isVisible().catch(() => false))) {
+      const wsNavBtn = drawer.getByRole('button', { name: '会话与工作区' }).first();
+      if (await wsNavBtn.isVisible().catch(() => false)) {
+        await wsNavBtn.click();
+        await page.waitForTimeout(200);
+      }
     }
     if (!(await targetRow.isVisible().catch(() => false))) {
       await expect(projRow, `侧栏须展示工作区 ${workspaceName}`).toBeVisible({ timeout: 20_000 });
@@ -131,7 +143,19 @@ export async function openSeededSession(page, sessionTitle, { workspaceName = 'r
   await expect(targetRow, `侧栏须展示会话「${sessionTitle}」`).toBeVisible({ timeout: 20_000 });
   await targetRow.click();
   await expect(composerBox(page), '进入会话后主输入框须可见').toBeVisible({ timeout: 15_000 });
+  if (openedMobileDrawer) {
+    // 移动端选中会话后等待抽屉收起动画落稳，避免后续立即打开文件面板时误判抽屉仍展开
+    await drawer.waitFor({ state: 'hidden', timeout: 1_000 }).catch(() => {});
+  }
   await dismissKnownOverlays(page);
+}
+
+/** 等待当前对话流式回合彻底结束（主回合停止按钮不可见），避免下一轮发送误走排队接口。 */
+export async function waitChatIdle(page, timeout = 15_000) {
+  await expect.poll(
+    () => page.locator('[data-cgui="stop-btn"]:visible, button[title="停止生成"]:visible').count(),
+    { timeout, message: '须等待上一轮流式输出彻底结束（停止按钮不可见）回到空闲态' },
+  ).toBe(0);
 }
 
 export function composerBox(page) {
@@ -209,14 +233,27 @@ export async function waitForCanvasRendered(page, panel, timeoutMs = 25_000) {
 export async function openFilesPanel(page) {
   const fbBtn = page.locator('[data-testid="panel-nav-files"], [data-testid="quick-panel-files"], button[title^="文件浏览器"]').first()
     .or(page.getByRole('button', { name: /^文件浏览器|^文件$/ }).first());
+  const drawer = page.locator('aside.mobile-drawer').first();
+  let targetBtn = fbBtn;
   if (!(await fbBtn.isVisible().catch(() => false))) {
     await openMobileSidebarDrawerIfNeeded(page);
+    if (await drawer.isVisible().catch(() => false)) {
+      const drawerFbBtn = drawer.getByRole('button', { name: /^文件浏览器|^文件$/ }).first();
+      if (!(await drawerFbBtn.isVisible().catch(() => false))) {
+        const backBtn = drawer.getByRole('button', { name: /返回/ }).first();
+        if (await backBtn.isVisible().catch(() => false)) {
+          await backBtn.click();
+          await expect(drawerFbBtn, '移动端抽屉点「返回」后须回到一级菜单并显示「文件浏览器」').toBeVisible({ timeout: 8_000 });
+        }
+      }
+      targetBtn = drawerFbBtn;
+    }
   }
-  await expect(fbBtn, '须可见「文件浏览器」入口').toBeVisible({ timeout: 15_000 });
-  const pressed = await fbBtn.getAttribute('aria-pressed');
+  await expect(targetBtn, '须可见「文件浏览器」入口').toBeVisible({ timeout: 15_000 });
+  const pressed = await targetBtn.getAttribute('aria-pressed');
   const shell = rightPanel(page);
   if (pressed !== 'true' || !(await shell.isVisible().catch(() => false))) {
-    await fbBtn.click();
+    await targetBtn.click();
     await page.waitForTimeout(200);
   }
   await expect(shell, '右侧文件面板须展开可见').toBeVisible({ timeout: 10_000 });

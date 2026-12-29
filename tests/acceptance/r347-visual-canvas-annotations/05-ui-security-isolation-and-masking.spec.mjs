@@ -32,6 +32,7 @@ import {
   prepareApp,
   rightPanel,
   test,
+  waitChatIdle,
   waitForCanvasRendered,
   waitImgDecoded,
 } from './helpers/ui-helpers.mjs';
@@ -362,6 +363,7 @@ test('T20 [B20·敏感探测超时/超限/尺寸非法 Fail-Closed] >30k 节点�
   assertDistBuilt();
   const inst = await createIsolatedServer('ui-t20');
   const target = await createTargetServer();
+  const pendingWsTimers = new Set();
   try {
     const sid = crypto.randomUUID();
     const title = `R347_T20_${uniq()}`;
@@ -401,6 +403,49 @@ test('T20 [B20·敏感探测超时/超限/尺寸非法 Fail-Closed] >30k 节点�
     await openSeededSession(page, title, { workspaceName: inst.workspaceName });
     const netRec = attachNetworkRecorder(page);
 
+    // 在打开内置浏览器建连之前预注册 /ws/managed-browser 路由，默认 passthrough 原样透传全部消息，供第 3 部分按模式切入异常回包注入
+    let wsInjectMode = 'passthrough';
+    const wsInjectHits = { 'invalid-size': 0, timeout: 0 };
+    const hasRouteWebSocket = typeof page.routeWebSocket === 'function';
+    if (hasRouteWebSocket) {
+      await page.routeWebSocket(/\/ws\/managed-browser(?:\?|$)/, (wsRoute) => {
+        const server = wsRoute.connectToServer();
+        wsRoute.onMessage((msg) => server.send(msg));
+        server.onMessage((msg) => {
+          if (wsInjectMode !== 'passthrough' && typeof msg === 'string') {
+            try {
+              const parsed = JSON.parse(msg);
+              if (parsed?.type === 'capture_annotated_base_result') {
+                if (wsInjectMode === 'invalid-size') {
+                  wsInjectHits['invalid-size'] += 1;
+                  wsRoute.send(JSON.stringify({
+                    ...parsed,
+                    failClosedAll: false,
+                    viewportWidth: 0,
+                    viewportHeight: 0,
+                    bitmapWidth: 0,
+                    bitmapHeight: 0,
+                  }));
+                  return;
+                }
+                if (wsInjectMode === 'timeout') {
+                  wsInjectHits.timeout += 1;
+                  // 模拟 > 1500ms 超时未返回合法帧（延迟 2200ms 触发客户端超时 Fail-Closed）
+                  const timer = setTimeout(() => {
+                    pendingWsTimers.delete(timer);
+                    try { wsRoute.send(JSON.stringify({ ...parsed, failClosedAll: true, imageBase64: '' })); } catch {}
+                  }, 2_200);
+                  pendingWsTimers.add(timer);
+                  return;
+                }
+              }
+            } catch { /* 非 JSON 原样透传 */ }
+          }
+          wsRoute.send(msg);
+        });
+      });
+    }
+
     const panel = await openUnifiedBrowserPanel(page);
     await panel.locator('[data-testid="browser-address-input"]').first().fill(`${target.appLocalhostURL}/huge-dom-31k`);
     await panel.locator('[data-testid="browser-address-input"]').first().press('Enter');
@@ -422,65 +467,59 @@ test('T20 [B20·敏感探测超时/超限/尺寸非法 Fail-Closed] >30k 节点�
     await tb.locator('[data-testid="visual-anno-send-btn"]').first().click();
     await expect.poll(() => netRec.chats.length, { timeout: 15_000, message: '降级纯文本脱敏定位应仍可发送' }).toBe(1);
     expect(netRec.uploads.length, 'Fail-Closed 态严禁向 /api/upload 上传任何无遮罩图片').toBe(0);
+    await expect(page.locator('[data-testid="composer-context-chip"]'), '首轮降级发送后芯片须自动清空').toHaveCount(0, { timeout: 10_000 });
+    await expect(page.locator('main'), '首轮降级发送后须等待假 CLI 回执 R347_ACK 落地').toContainText(/R347_ACK/, { timeout: 15_000 });
+    await waitChatIdle(page, 15_000);
 
     // 3) 非正视口/位图尺寸与 >1500ms 截帧超时客户端 Fail-Closed 守卫（经公开 WS 线协议边界注入异常回包，不触碰内部实现）
-    if (typeof page.routeWebSocket === 'function') {
-      let wsInjectMode = 'invalid-size';
-      await page.routeWebSocket('**/ws/managed-browser', (wsRoute) => {
-        const server = wsRoute.connectToServer();
-        wsRoute.onMessage((msg) => server.send(msg));
-        server.onMessage((msg) => {
-          if (typeof msg === 'string') {
-            try {
-              const parsed = JSON.parse(msg);
-              if (parsed?.type === 'capture_annotated_base_result') {
-                if (wsInjectMode === 'invalid-size') {
-                  wsRoute.send(JSON.stringify({
-                    ...parsed,
-                    failClosedAll: false,
-                    viewportWidth: 0,
-                    viewportHeight: 0,
-                    bitmapWidth: 0,
-                    bitmapHeight: 0,
-                  }));
-                  return;
-                }
-                if (wsInjectMode === 'timeout') {
-                  // 模拟 > 1500ms 超时未返回合法帧（延迟 2200ms 触发客户端超时 Fail-Closed）
-                  setTimeout(() => {
-                    try { wsRoute.send(JSON.stringify({ ...parsed, failClosedAll: true, imageBase64: '' })); } catch {}
-                  }, 2_200);
-                  return;
-                }
-              }
-            } catch { /* 非 JSON 原样透传 */ }
-          }
-          wsRoute.send(msg);
-        });
-      });
-
+    if (hasRouteWebSocket) {
       const uploadsBeforeEdge = netRec.uploads.length;
       for (const mode of ['invalid-size', 'timeout']) {
+        await expect(page.locator('[data-testid="composer-context-chip"]'), `切入 ${mode} 前须确认上一轮芯片已清空`).toHaveCount(0, { timeout: 10_000 });
+        await waitChatIdle(page, 15_000);
         wsInjectMode = mode;
-        await panel.locator('[data-testid="browser-address-input"]').first().fill(`${target.appLocalhostURL}/interactive`);
+        const navQuery = `?fc=${mode}`;
+        await panel.locator('[data-testid="browser-address-input"]').first().fill(`${target.appLocalhostURL}/interactive${navQuery}`);
         await panel.locator('[data-testid="browser-address-input"]').first().press('Enter');
+        await expect.poll(
+          () => target.requests.some((r) => r.path === '/interactive' && r.query === navQuery),
+          { timeout: 15_000, message: `${mode} 须真实导航加载 /interactive${navQuery}` },
+        ).toBe(true);
         const c2 = await waitForCanvasRendered(page, panel, 20_000);
+        await page.waitForTimeout(300);
         const b2 = await c2.boundingBox();
         const tb2 = await openVisualToolbar(panel);
-        await tb2.locator('[data-testid="visual-anno-tool-select"]').first().click();
-        await page.mouse.click(b2.x + 110, b2.y + 56);
-        if (await bub.isVisible().catch(() => false)) {
-          await bub.locator('[data-testid="visual-anno-bubble-input"]').first().fill(`failclosed_${mode}`);
-          await bub.locator('[data-testid="visual-anno-bubble-confirm"]').first().click();
+        const selectTool = tb2.locator('[data-testid="visual-anno-tool-select"]').first();
+        if ((await selectTool.getAttribute('aria-pressed').catch(() => '')) !== 'true') {
+          await selectTool.click();
         }
-        await page.waitForTimeout(mode === 'timeout' ? 2_000 : 300);
+        await expect(selectTool).toHaveAttribute('aria-pressed', 'true', { timeout: 6_000 });
+
+        await page.mouse.click(b2.x + 110, b2.y + 56);
+        await expect(bub, `${mode} 选元素后须弹出就地批注气泡`).toBeVisible({ timeout: 8_000 });
+        await bub.locator('[data-testid="visual-anno-bubble-input"]').first().fill(`failclosed_${mode}`);
+        await bub.locator('[data-testid="visual-anno-bubble-confirm"]').first().click();
+        await expect(bub).toBeHidden({ timeout: 6_000 });
+
+        await expect(page.locator('[data-testid="composer-context-chip"]'), `${mode} 须生成脱敏降级芯片`).toHaveCount(1, { timeout: 8_000 });
+        await page.waitForTimeout(mode === 'timeout' ? 2_400 : 400);
         await expect(page.locator('[data-testid="composer-context-chip"] img'), `${mode} 严禁产出无遮罩局部缩略图`).toHaveCount(0);
+
+        const chatsBeforeMode = netRec.chats.length;
+        const cliTurnsBeforeMode = inst.readCliLogs().filter((r) => r.kind === 'user_msg').length;
         await tb2.locator('[data-testid="visual-anno-send-btn"]').first().click();
-        await page.waitForTimeout(500);
+        await expect.poll(() => netRec.chats.length, { timeout: 15_000, message: `${mode} 降级纯文本脱敏定位须成功发出` }).toBe(chatsBeforeMode + 1);
+        await expect.poll(() => inst.readCliLogs().filter((r) => r.kind === 'user_msg').length, { timeout: 15_000, message: `${mode} 降级消息须由假 CLI 完成受理` }).toBeGreaterThanOrEqual(cliTurnsBeforeMode + 1);
+        await expect(page.locator('[data-testid="composer-context-chip"]'), `${mode} 发送后芯片须清空`).toHaveCount(0, { timeout: 10_000 });
+        await waitChatIdle(page, 15_000);
         expect(netRec.uploads.length, `${mode} 严禁上传任何无遮罩图片`).toBe(uploadsBeforeEdge);
+        expect(wsInjectHits[mode], `${mode} WS 异常回包注入须真实命中 capture_annotated_base_result`).toBeGreaterThanOrEqual(1);
       }
+      wsInjectMode = 'passthrough';
     }
   } finally {
+    for (const timer of pendingWsTimers) clearTimeout(timer);
+    pendingWsTimers.clear();
     await target.close();
     await inst.stop();
   }
