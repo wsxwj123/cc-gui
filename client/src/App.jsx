@@ -4449,7 +4449,7 @@ function HomeState({ tabIndex = 0 }) {
       data-cgui="home"
       data-testid="home-focus-shell"
       onScroll={handleHomeShellScroll}
-      className="cgui-home-scroll-shell flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col items-center px-6"
+      className="cgui-home-scroll-shell flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col items-center px-6 pb-10"
     >
       <div
         ref={homeStageRef}
@@ -4845,25 +4845,27 @@ function HomeState({ tabIndex = 0 }) {
           hidden={hideHomeUsage}
         />
 
-        {/* r353 M1: 本机处于自动定位（开启且未填城市）时展示轻量提示，整行一键跳转外观→界面固定城市或关闭 */}
-        {isLocalHome && homeWeatherPref?.enabled === true && !homeWeatherPref?.city && !homeWeatherPref?.cityMasked && (
-          <div className="mt-2 flex justify-center">
-            <button
-              type="button"
-              data-testid="home-weather-hint"
-              onClick={() => {
-                writeThemeTab('ui');
-                window.dispatchEvent(new CustomEvent('cgui:appearance-subtab', { detail: 'ui' }));
-                window.dispatchEvent(new CustomEvent('cgui:open-settings', { detail: { tab: 'appearance' } }));
-              }}
-              className="inline-flex items-center justify-center gap-1.5 px-2 py-0.5 rounded-md text-[length:var(--fs-meta)] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm/70 font-body transition-colors"
-            >
-              <Sun size={12} className="shrink-0 opacity-75" />
-              <span>天气已按网络自动定位同步</span>
-              <span className="text-ink-muted underline underline-offset-2">固定城市或关闭</span>
-            </button>
-          </div>
-        )}
+        {/* r353 M1: 本机处于自动定位（开启且未填城市）时展示轻量提示；使用零布局高度定位容器，避免异步挂载/切换城市改变 stage.offsetHeight 引发首页垂直 CLS 跳动 */}
+        <div className="relative w-full h-0 overflow-visible">
+          {isLocalHome && homeWeatherPref?.enabled === true && !homeWeatherPref?.city && !homeWeatherPref?.cityMasked && (
+            <div className="absolute left-1/2 -translate-x-1/2 top-2 max-w-full flex justify-center">
+              <button
+                type="button"
+                data-testid="home-weather-hint"
+                onClick={() => {
+                  writeThemeTab('ui');
+                  window.dispatchEvent(new CustomEvent('cgui:appearance-subtab', { detail: 'ui' }));
+                  window.dispatchEvent(new CustomEvent('cgui:open-settings', { detail: { tab: 'appearance' } }));
+                }}
+                className="inline-flex items-center justify-center gap-1.5 px-2 py-0.5 rounded-md text-[length:var(--fs-meta)] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm/70 font-body transition-colors whitespace-nowrap max-w-full"
+              >
+                <Sun size={12} className="shrink-0 opacity-75" />
+                <span className="truncate">天气已按网络自动定位同步</span>
+                <span className="text-ink-muted underline underline-offset-2 shrink-0">固定城市或关闭</span>
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* 方案 A 动态等高透明底垫：矮窗滚底收起热力图/Worktree 时保持 scrollTop 不回弹，上滚归零 */}
