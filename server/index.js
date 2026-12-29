@@ -81,12 +81,17 @@ import { isActivePreviewProxyOrigin, shutdownWebPreviewProxy } from './services/
 import managedBrowserRoutes, {
   managedBrowserInternalMcpRouter,
   managedBrowserPreGate,
-} from './routes/managed-browser.js'; // r331b 专属隔离工作浏览器
+} from './routes/managed-browser.js'; // r331b/r338 专属隔离工作浏览器
 import {
   configureManagedBrowserController,
   installManagedBrowserSession,
   shutdownManagedBrowser,
 } from './services/managed-browser-controller.js';
+import {
+  CANVAS_WS_PATH,
+  handleManagedBrowserCanvasUpgrade,
+  shutdownManagedBrowserCanvasWs,
+} from './services/managed-browser-canvas-ws.js';
 import { sweepImportTempOnBoot } from './services/managed-browser-import.js';
 import { configureTunnelRuntime, isTunnelActiveOrStarting } from './services/cloudflared-tunnel.js';
 import {
@@ -1164,6 +1169,14 @@ app.use((err, req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(403).json({ ok: false, code: 'FORBIDDEN_ORIGIN', error: '拒绝非受信任来源请求' });
   }
+  if (err?.cguiOriginBlocked && matchesApiPrefix(req, '/api/web-preview')) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(403).json({ ok: false, code: 'PREVIEW_LOCAL_ONLY', error: '本地网页预览拒绝跨站或非同源请求' });
+  }
+  if (err?.cguiOriginBlocked && matchesApiPrefix(req, '/api/managed-browser')) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(403).json({ ok: false, code: 'MB_LOCAL_ONLY', error: '工作浏览器接口拒绝跨站或非同源请求' });
+  }
   const status = err?.status || 500;
   res.status(status).json({ error: err?.message || 'internal error' });
 });
@@ -1231,51 +1244,94 @@ const server = createServer(app);
 // Gate the WS handshake with the same rule as the HTTP API: local + no-password
 // pass; external clients need a valid cookie token. Without this an
 // unauthorized phone could still open the live stream after being 401'd on REST.
+// r338: 主 /ws 与 /ws/managed-browser 统一使用 noServer: true，经单一 server.on('upgrade') 路由。
 const wss = new WebSocketServer({
-  server,
-  path: '/ws',
-  verifyClient: (info, done) => {
-    // 整段(Host 门、来源校验、密码闸)包进同一个 try，done() 置于 try/catch 外严格仅调用一次，
-    // 杜绝 completeUpgrade 同步异常重入 catch 导致双调 done()。
-    // 仅活跃预览代理源跨源握手返 403（r331 S5/T16）；其余拦截保持 r155 既有 401 语义零回归。
-    let allowed = false;
-    let rejectStatus = 401;
-    let rejectMessage = 'Unauthorized';
-    try {
-      // WS 升级不经 express 中间件,须自带 DNS-rebinding 的 Host 白名单(同 HTTP 层)。
-      if (!isAllowedHost(info.req)) {
-        console.warn('[ws] blocked host=%s', requestHostname(info.req) || '(无)');
-      } else {
-        // 来源校验：动态托管隧道强校验 Origin === https://<activeHost>（拒缺失与 http://）；其余沿用 checkOriginSafe。
-        const origin = info.origin || info.req?.headers?.origin;
-        const verdict = isManagedTunnelReq(info.req)
-          ? checkManagedTunnelWsOrigin(origin, info.req)
-          : checkOriginSafe(origin, info.req);
-        if (!verdict.ok) {
-          console.warn(`[ws] blocked origin=${logValue(origin)} host=${logValue(requestHostname(info.req))} sfs=${logValue(info.req?.headers?.['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(info.req?.headers?.host)}`);
-          if (isActivePreviewProxyOrigin(origin)) {
-            rejectStatus = 403;
-            rejectMessage = 'Forbidden';
-          }
-        } else if (isTauriHost() && isLocalReq(info.req) && !windowCredentialOk(info.req) && !windowLoginCookieOk(info.req)) {
-          // r250 安全修复(第 2 轮):原生桌面宿主下,本机回环 WS 必须带窗口凭证或有效登录 Cookie。
-          allowed = false;
-        } else {
-          allowed = Boolean(isAuthorized(info.req));
-        }
-      }
-    } catch (e) {
-      allowed = false;
-      try { console.warn('[ws] blocked origin=null host=null sfs=null rule=internal-error rawHost=null'); } catch {}
-      // 另记一行异常原因(只记异常信息,不记请求里任何客户端可控的内容),便于查根因(如 EACCES)。
-      try { console.warn('[ws] internal error, handshake rejected: %s', logValue(e?.message)); } catch {}
+  noServer: true,
+});
+
+function writeUpgradeReject(socket, status, reason) {
+  try {
+    if (!socket.destroyed) {
+      socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n\r\n`);
     }
-    if (allowed) {
-      done(true);
+  } catch { /* ignore */ }
+  try { socket.destroy(); } catch { /* ignore */ }
+}
+
+function handleMainWsUpgrade(req, socket, head) {
+  let allowed = false;
+  let rejectStatus = 401;
+  let rejectMessage = 'Unauthorized';
+  try {
+    // WS 升级不经 express 中间件,须自带 DNS-rebinding 的 Host 白名单(同 HTTP 层)。
+    if (!isAllowedHost(req)) {
+      console.warn('[ws] blocked host=%s', requestHostname(req) || '(无)');
     } else {
-      done(false, rejectStatus, rejectMessage);
+      // 来源校验：动态托管隧道强校验 Origin === https://<activeHost>（拒缺失与 http://）；其余沿用 checkOriginSafe。
+      const origin = req?.headers?.origin;
+      const verdict = isManagedTunnelReq(req)
+        ? checkManagedTunnelWsOrigin(origin, req)
+        : checkOriginSafe(origin, req);
+      if (!verdict.ok) {
+        console.warn(`[ws] blocked origin=${logValue(origin)} host=${logValue(requestHostname(req))} sfs=${logValue(req?.headers?.['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(req?.headers?.host)}`);
+        if (isActivePreviewProxyOrigin(origin)) {
+          rejectStatus = 403;
+          rejectMessage = 'Forbidden';
+        }
+      } else if (isTauriHost() && isLocalReq(req) && !windowCredentialOk(req) && !windowLoginCookieOk(req)) {
+        // r250 安全修复(第 2 轮):原生桌面宿主下,本机回环 WS 必须带窗口凭证或有效登录 Cookie。
+        allowed = false;
+      } else {
+        allowed = Boolean(isAuthorized(req));
+      }
     }
-  },
+  } catch (e) {
+    allowed = false;
+    try { console.warn('[ws] blocked origin=null host=null sfs=null rule=internal-error rawHost=null'); } catch {}
+    try { console.warn('[ws] internal error, handshake rejected: %s', logValue(e?.message)); } catch {}
+  }
+  if (!allowed) {
+    writeUpgradeReject(socket, rejectStatus, rejectMessage);
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    wss.emit('connection', ws, req);
+  });
+}
+
+server.on('upgrade', (req, socket, head) => {
+  let parsedUrl;
+  try {
+    const rawUrl = req.url;
+    if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/') || rawUrl.includes('\\') || /[\x00-\x1f\x7f]/.test(rawUrl)) {
+      writeUpgradeReject(socket, 400, 'Bad Request');
+      return;
+    }
+    parsedUrl = new URL(rawUrl, 'http://127.0.0.1');
+  } catch {
+    writeUpgradeReject(socket, 400, 'Bad Request');
+    return;
+  }
+
+  if (parsedUrl.pathname === '/ws') {
+    handleMainWsUpgrade(req, socket, head);
+    return;
+  }
+  if (parsedUrl.pathname === CANVAS_WS_PATH) {
+    handleManagedBrowserCanvasUpgrade(req, socket, head, {
+      parsedUrl,
+      isAllowedHost,
+      isLocalReq,
+      checkOriginSafe,
+      isActivePreviewProxyOrigin,
+    });
+    return;
+  }
+  writeUpgradeReject(socket, 404, 'Not Found');
+});
+
+server.on('close', () => {
+  shutdownManagedBrowserCanvasWs();
 });
 
 // ws 8.x 构造时把 server 的 'error' 原样转发给 wss(emit('error')),wss 没有 'error' 监听时这次 emit 会抛出:
@@ -1561,6 +1617,7 @@ registerShutdownTask('gemini-proxy', () => stopGeminiProxy(), { phase: 'release'
 registerShutdownTask('web-preview-proxy', () => shutdownWebPreviewProxy(), { phase: 'release' });
 registerShutdownTask('cli-installer', shutdownCliInstaller, { phase: 'kill' });
 registerShutdownTask('skills-stage-cleanup', cleanupAllSkillStagesSync, { phase: 'kill' });
+registerShutdownTask('managed-browser-canvas-ws', shutdownManagedBrowserCanvasWs, { phase: 'release' });
 registerShutdownTask('managed-browser', shutdownManagedBrowser, { phase: 'kill' });
 installShutdownSignals();
 
@@ -1569,6 +1626,7 @@ installShutdownSignals();
 // 前端会自动重连/reload。webview 始终连 127.0.0.1,而 0.0.0.0 含 loopback,故切到
 // 局域网后 webview 仍可访问。
 async function relisten(newHost) {
+  shutdownManagedBrowserCanvasWs();
   for (const c of wss.clients) { try { c.terminate(); } catch {} }
   await new Promise((resolve) => {
     let done = false;

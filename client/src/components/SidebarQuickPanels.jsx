@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  AppWindow,
   BarChart3,
   BookText,
   Bot,
@@ -55,7 +54,6 @@ const PANEL_ICONS = Object.freeze({
   market: Package,
   automations: Clock,
   artifacts: Layers,
-  preview: AppWindow,
   browser: Globe,
   settings: Settings,
 });

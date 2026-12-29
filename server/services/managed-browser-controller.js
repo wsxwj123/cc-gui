@@ -30,9 +30,27 @@ import {
 } from '../utils/managed-browser-guard.js';
 import { powershellExePath, taskkillExePath } from '../utils/win-cmd.js';
 import {
+  FORCE_KILL_WAIT_MS,
+  GRACEFUL_CLOSE_TIMEOUT_MS,
+  assertSafeProfileDirectory,
+  buildAllowedBrowserBasenames,
+  cleanupProfileLockFiles,
+  discoverProfileLockState,
+  isPidAlive,
+  isWinProcessCreatedAfterSpawn,
+  parseLinuxProcNetTcp,
+  readDevToolsPortFileNoFollow,
+  removeOldDevToolsPortFile,
+  terminateVerifiedProfileProcess,
+  verifyListeningPortOwnership,
+  waitForVerifiedProcessExit,
+} from './managed-browser-lock.js';
+import {
   detectBrowsers,
   listRunningExternalBrowsers,
 } from './managed-browser-detect.js';
+
+export { parseLinuxProcNetTcp, isWinProcessCreatedAfterSpawn };
 import {
   disableBrowserToolsGranted,
   readGrants,
@@ -48,7 +66,6 @@ const MB_MCP_SCRIPT_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)
 
 const execFileP = promisify(execFile);
 
-const O_NOFOLLOW = fs.constants.O_NOFOLLOW || 0;
 const LAUNCH_WAIT_MS = 12_000;
 const LAUNCH_MAX_RETRIES = 3;
 const NAVIGATE_TIMEOUT_MS = 15_000;
@@ -58,7 +75,6 @@ const SCREENSHOT_MAX_BYTES = 2 * 1024 * 1024;
 const CAPTURE_ELEMENT_TIMEOUT_MS = 30_000;
 const MAX_ANNOTATION_STREAMS = 8;
 const SSE_HEARTBEAT_MS = 25_000;
-const WS_PATH_RE = /^\/devtools\/browser\/[A-Za-z0-9-]+$/;
 
 // 最小透传环境变量白名单（其余如 CHROMIUM_FLAGS/ANTHROPIC_*/代理凭据全部剥离）
 const POSIX_ENV_ALLOWLIST = [
@@ -106,9 +122,61 @@ export function configureManagedBrowserController({ port } = {}) {
   }
 }
 
-// V1 单实例槽位（最多 1 个活跃或启动中实例）
+// r338: 按 profileId 统一串行互斥生命周期状态机 + 代际号 + 动态调试端口集合 + 画布桥接
+let nextInstanceEpoch = 0;
+let currentEpoch = 0;
 let activeInstance = null;
-let launchingSlot = null; // { profileId, initialUrl, promise }
+const trackedDebugPorts = new Set();
+let canvasBridge = null;
+
+const profileOp = {
+  state: 'idle', // 'idle' | 'launching' | 'running' | 'switching' | 'closing'
+  profileId: null,
+  opPromise: null,
+  closingPromise: null,
+  initialUrl: null,
+  targetMode: null,
+  pendingClose: false,
+};
+
+export function registerCanvasEventBridge(bridge) {
+  canvasBridge = bridge || null;
+}
+
+export function getActiveManagedBrowserDebugPorts() {
+  const ports = [];
+  for (const p of trackedDebugPorts) {
+    if (Number.isInteger(p) && p >= 1 && p <= 65535) ports.push(p);
+  }
+  if (activeInstance && !activeInstance.closed && Number.isInteger(activeInstance.debugPort) && !trackedDebugPorts.has(activeInstance.debugPort)) {
+    ports.push(activeInstance.debugPort);
+  }
+  return ports;
+}
+
+export function getProfileOpSnapshot() {
+  return {
+    state: profileOp.state,
+    profileId: profileOp.profileId,
+    mode: (profileOp.state === 'running' || profileOp.state === 'switching')
+      ? (activeInstance?.displayMode || null)
+      : null,
+    targetMode: profileOp.state === 'switching' ? profileOp.targetMode : null,
+  };
+}
+
+export function assertBrowserMode(raw, { required = false, defaultMode = null } = {}) {
+  if (raw === undefined || raw === null) {
+    if (required) {
+      throw new ManagedBrowserError(400, 'MB_INVALID_INPUT', 'mode 必填且须为 embedded 或 window');
+    }
+    return defaultMode;
+  }
+  if (raw !== 'embedded' && raw !== 'window') {
+    throw new ManagedBrowserError(400, 'MB_INVALID_INPUT', 'mode 须为 embedded 或 window');
+  }
+  return raw;
+}
 
 // 设置与 restartRequired 状态
 const supportedKeychainModes = () => (process.platform === 'win32' ? ['system'] : ['mock', 'system']);
@@ -217,340 +285,12 @@ function buildMinimalBrowserEnv() {
   return out;
 }
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 1) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === 'EPERM';
-  }
-}
-
-function cleanStaleProfileLock(profileDir) {
-  if (process.platform === 'win32') {
-    // Windows 下 lockfile 为普通文件，仅在确认无活跃实例时谨慎清理
-    const lockFile = path.join(profileDir, 'lockfile');
-    try {
-      const st = fs.lstatSync(lockFile);
-      if (st.isFile() && !st.isSymbolicLink() && !activeInstance) {
-        fs.unlinkSync(lockFile);
-      }
-    } catch { /* ignore */ }
-    return;
-  }
-  // POSIX: SingletonLock 软链目标形如 <hostname>-<pid>，仅清理死锁
-  const lockPath = path.join(profileDir, 'SingletonLock');
-  try {
-    const lst = fs.lstatSync(lockPath);
-    if (!lst.isSymbolicLink()) return;
-    const target = fs.readlinkSync(lockPath);
-    const m = target.match(/-(\d+)$/);
-    if (m) {
-      const pid = Number(m[1]);
-      if (!isPidAlive(pid)) {
-        fs.unlinkSync(lockPath);
-        try { fs.unlinkSync(path.join(profileDir, 'SingletonSocket')); } catch { /* ignore */ }
-        try { fs.unlinkSync(path.join(profileDir, 'SingletonCookie')); } catch { /* ignore */ }
-      }
-    }
-  } catch { /* ignore */ }
-}
-
-function removeOldDevToolsPortFile(profileDir) {
-  const portFile = path.join(profileDir, 'DevToolsActivePort');
-  let lst;
-  try {
-    lst = fs.lstatSync(portFile);
-  } catch (err) {
-    if (err?.code === 'ENOENT') return;
-    throw new ManagedBrowserError(502, 'MB_LAUNCH_FAILED', '无法检查旧调试端口文件');
-  }
-  if (lst.isSymbolicLink()) {
-    throw new ManagedBrowserError(502, 'MB_LAUNCH_FAILED', '检测到非法符号链接 DevToolsActivePort，拒绝启动');
-  }
-  try {
-    fs.unlinkSync(portFile);
-  } catch {
-    throw new ManagedBrowserError(502, 'MB_LAUNCH_FAILED', '无法清理旧 DevToolsActivePort 文件');
-  }
-}
-
-function readDevToolsPortFileNoFollow(profileDir, spawnStartMs) {
-  const portFile = path.join(profileDir, 'DevToolsActivePort');
-  let fd;
-  try {
-    fd = fs.openSync(portFile, fs.constants.O_RDONLY | O_NOFOLLOW);
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size <= 0 || st.size > 4096) return null;
-    if (st.mtimeMs < spawnStartMs - 1000) return null;
-    const buf = Buffer.allocUnsafe(st.size);
-    const n = fs.readSync(fd, buf, 0, st.size, 0);
-    const lines = buf.subarray(0, n).toString('utf8').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    if (lines.length < 2) return null;
-    const port = Number(lines[0]);
-    const wsPath = lines[1];
-    if (!Number.isInteger(port) || port < 1024 || port > 65535) return null;
-    if (!WS_PATH_RE.test(wsPath)) return null;
-    return { port, wsPath };
-  } catch (err) {
-    if (err?.code === 'ELOOP') {
-      throw new ManagedBrowserError(502, 'MB_LAUNCH_FAILED', 'DevToolsActivePort 为符号链接，拒绝连接');
-    }
-    return null;
-  } finally {
-    if (fd !== undefined) {
-      try { fs.closeSync(fd); } catch { /* ignore */ }
-    }
-  }
-}
-
-/** 解析 Linux /proc/net/tcp 或 /proc/net/tcp6 监听记录，严格仅放行回环地址（IPv4 127.0.0.1 / IPv6 ::1 或 ::ffff:127.0.0.1）。 */
-export function parseLinuxProcNetTcp(content, port, isIpv6 = false) {
-  const hexPort = port.toString(16).toUpperCase().padStart(4, '0');
-  const lines = String(content || '').split(/\r?\n/).slice(1);
-  const inodes = new Set();
-  let sawNonLoopback = false;
-  const allowedV6Loopbacks = new Set([
-    '00000000000000000000000001000000', // ::1
-    '0000000000000000FFFF00000100007F', // ::ffff:127.0.0.1
-  ]);
-  for (const line of lines) {
-    const cols = line.trim().split(/\s+/);
-    if (cols.length < 10) continue;
-    const [localHexIpRaw, localHexPortRaw] = String(cols[1] || '').split(':');
-    const localHexIp = String(localHexIpRaw || '').toUpperCase();
-    const localHexPort = String(localHexPortRaw || '').toUpperCase();
-    const state = String(cols[3] || '').toUpperCase();
-    if (localHexPort !== hexPort || state !== '0A') continue; // 0A = TCP_LISTEN
-    const isLoopback = isIpv6 ? allowedV6Loopbacks.has(localHexIp) : localHexIp === '0100007F';
-    if (!isLoopback) {
-      sawNonLoopback = true;
-      break;
-    }
-    if (cols[9] && /^\d+$/.test(cols[9])) inodes.add(cols[9]);
-  }
-  return { inodes, sawNonLoopback };
-}
-
-export function isWinProcessCreatedAfterSpawn(createdMs, spawnStartMs) {
-  if (!Number.isFinite(spawnStartMs) || spawnStartMs <= 0) return true;
-  // 缺失有效 CreationDate 时严格 Fail-Closed，杜绝 PID 复用绕过
-  if (!Number.isFinite(createdMs) || createdMs <= 0) return false;
-  return createdMs >= spawnStartMs - 10_000;
-}
-
-/** 解析 Linux /proc/net/tcp + /proc/net/tcp6 与 /proc/<pid>/fd + status 校验回环监听端口与当前用户 UID/进程树归属。 */
-function verifyLinuxPortOwnership(port, rootPid) {
-  try {
-    const v4 = parseLinuxProcNetTcp(fs.readFileSync('/proc/net/tcp', 'utf8'), port, false);
-    if (v4.sawNonLoopback) return false;
-    const listenInodes = new Set(v4.inodes);
-    try {
-      const v6 = parseLinuxProcNetTcp(fs.readFileSync('/proc/net/tcp6', 'utf8'), port, true);
-      if (v6.sawNonLoopback) return false;
-      for (const ino of v6.inodes) listenInodes.add(ino);
-    } catch (e) {
-      if (e?.code !== 'ENOENT') return false;
-    }
-    if (listenInodes.size === 0) return false;
-
-    const expectedUid = typeof process.getuid === 'function' ? process.getuid() : null;
-    const ppidCache = new Map();
-    const readProcStatus = (pid) => {
-      try {
-        const text = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
-        const uidM = text.match(/^Uid:\s+(\d+)/m);
-        const ppidM = text.match(/^PPid:\s+(\d+)/m);
-        return {
-          uid: uidM ? Number(uidM[1]) : null,
-          ppid: ppidM ? Number(ppidM[1]) : null,
-        };
-      } catch {
-        return null;
-      }
-    };
-    const belongsToTree = (pid) => {
-      let cur = pid;
-      for (let hop = 0; hop < 12 && Number.isInteger(cur) && cur > 1; hop += 1) {
-        if (cur === rootPid) return true;
-        if (!ppidCache.has(cur)) {
-          const st = readProcStatus(cur);
-          ppidCache.set(cur, st?.ppid ?? 0);
-        }
-        cur = ppidCache.get(cur) || 0;
-      }
-      return false;
-    };
-
-    const procEnts = fs.readdirSync('/proc');
-    const matchedInodes = new Set();
-    for (const name of procEnts) {
-      if (!/^\d+$/.test(name)) continue;
-      const pid = Number(name);
-      let fds;
-      try { fds = fs.readdirSync(`/proc/${pid}/fd`); } catch { continue; }
-      let ownsAny = false;
-      for (const fdName of fds) {
-        let link;
-        try { link = fs.readlinkSync(`/proc/${pid}/fd/${fdName}`); } catch { continue; }
-        const m = link.match(/^socket:\[(\d+)\]$/);
-        if (m && listenInodes.has(m[1])) {
-          ownsAny = true;
-          matchedInodes.add(m[1]);
-        }
-      }
-      if (ownsAny) {
-        const st = readProcStatus(pid);
-        if (!st) return false;
-        if (expectedUid !== null && st.uid !== expectedUid) return false;
-        if (!belongsToTree(pid)) return false;
-      }
-    }
-    return matchedInodes.size === listenInodes.size;
-  } catch {
-    return false;
-  }
-}
-
-/** OS 级校验监听端口仅绑定 127.0.0.1 且归属本次 spawn 子进程树与当前用户 UID/SID。 */
-async function verifyListeningPortOwnership(port, rootPid, spawnStartMs = 0) {
-  if (process.platform === 'darwin') {
-    let stdout;
-    try {
-      const res = await execFileP('/usr/sbin/lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-F', 'pRnu'], {
-        timeout: 3000,
-        maxBuffer: 256 * 1024,
-      });
-      stdout = String(res.stdout || '');
-    } catch {
-      return false;
-    }
-    const records = [];
-    let cur = null;
-    for (const line of stdout.split(/\r?\n/)) {
-      if (!line) continue;
-      const tag = line[0];
-      const val = line.slice(1);
-      if (tag === 'p') {
-        if (cur) records.push(cur);
-        cur = { pid: Number(val), ppid: null, uid: null, names: [] };
-      } else if (cur) {
-        if (tag === 'R') cur.ppid = Number(val);
-        else if (tag === 'u') cur.uid = Number(val);
-        else if (tag === 'n') cur.names.push(val);
-      }
-    }
-    if (cur) records.push(cur);
-    if (records.length === 0) return false;
-
-    const expectedUid = typeof process.getuid === 'function' ? process.getuid() : null;
-    const expectedAddr = `127.0.0.1:${port}`;
-    const inTreeCache = new Map([[rootPid, true]]);
-
-    const belongsToTree = async (pid, ppid) => {
-      if (inTreeCache.has(pid)) return inTreeCache.get(pid);
-      if (ppid === rootPid) {
-        inTreeCache.set(pid, true);
-        return true;
-      }
-      let curPid = ppid;
-      for (let hop = 0; hop < 8 && Number.isInteger(curPid) && curPid > 1; hop += 1) {
-        if (curPid === rootPid) {
-          inTreeCache.set(pid, true);
-          return true;
-        }
-        try {
-          const { stdout: psOut } = await execFileP('/bin/ps', ['-o', 'ppid=', '-p', String(curPid)], { timeout: 1000 });
-          curPid = Number(String(psOut || '').trim());
-        } catch {
-          break;
-        }
-      }
-      inTreeCache.set(pid, false);
-      return false;
-    };
-
-    for (const rec of records) {
-      if (expectedUid !== null && rec.uid !== expectedUid) return false;
-      if (rec.names.length === 0 || rec.names.some((n) => n !== expectedAddr)) return false;
-      if (!(await belongsToTree(rec.pid, rec.ppid))) return false;
-    }
-    return true;
-  }
-
-  if (process.platform === 'win32') {
-    const ps = [
-      '$ErrorActionPreference = "Stop"',
-      `$conns = @(Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction Stop)`,
-      'if ($conns.Count -eq 0) { "EMPTY"; exit 0 }',
-      '$curSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value',
-      '$allProcs = Get-CimInstance Win32_Process',
-      '$parentList = $allProcs | ForEach-Object { [PSCustomObject]@{ Pid = $_.ProcessId; PPid = $_.ParentProcessId } }',
-      '$ownPids = @($conns | Select-Object -ExpandProperty OwningProcess -Unique)',
-      '$owners = @()',
-      'foreach ($op in $ownPids) {',
-      '  $proc = $allProcs | Where-Object { $_.ProcessId -eq $op } | Select-Object -First 1',
-      '  if (-not $proc) { continue }',
-      '  $sidRes = Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid -ErrorAction SilentlyContinue',
-      '  $cMs = if ($proc.CreationDate) { [int64]([DateTimeOffset]$proc.CreationDate).ToUnixTimeMilliseconds() } else { 0 }',
-      '  $owners += [PSCustomObject]@{ Pid = $op; Sid = [string]$sidRes.Sid; CreatedMs = $cMs }',
-      '}',
-      '[PSCustomObject]@{ CurSid = $curSid; Conns = ($conns | Select-Object LocalAddress,OwningProcess); Procs = $parentList; Owners = $owners } | ConvertTo-Json -Depth 4 -Compress',
-    ].join('; ');
-    try {
-      const { stdout } = await execFileP(
-        powershellExePath(process.env),
-        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps],
-        { timeout: 6000, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
-      );
-      const raw = String(stdout || '').trim();
-      if (!raw || raw === 'EMPTY') return false;
-      const data = parseSafeJson(raw);
-      const curSid = String(data?.CurSid || '');
-      const conns = Array.isArray(data?.Conns) ? data.Conns : (data?.Conns ? [data.Conns] : []);
-      const procs = Array.isArray(data?.Procs) ? data.Procs : [];
-      const owners = Array.isArray(data?.Owners) ? data.Owners : (data?.Owners ? [data.Owners] : []);
-      if (conns.length === 0 || !curSid) return false;
-      const parentMap = new Map();
-      for (const p of procs) {
-        parentMap.set(Number(p.Pid), Number(p.PPid));
-      }
-      const ownerMap = new Map();
-      for (const o of owners) {
-        ownerMap.set(Number(o.Pid), { sid: String(o.Sid || ''), createdMs: Number(o.CreatedMs || 0) });
-      }
-      for (const c of conns) {
-        if (String(c.LocalAddress) !== '127.0.0.1') return false;
-        const ownPid = Number(c.OwningProcess);
-        const ownerMeta = ownerMap.get(ownPid);
-        if (!ownerMeta || ownerMeta.sid !== curSid) return false;
-        // 核验 CreationDate 防 PID 复用（缺失创建时间直接 Fail-Closed）
-        if (!isWinProcessCreatedAfterSpawn(ownerMeta.createdMs, spawnStartMs)) {
-          return false;
-        }
-        let curPid = ownPid;
-        let ok = false;
-        for (let hop = 0; hop < 12 && curPid > 0; hop += 1) {
-          if (curPid === rootPid) { ok = true; break; }
-          curPid = parentMap.get(curPid) || 0;
-        }
-        if (!ok) return false;
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  return verifyLinuxPortOwnership(port, rootPid);
-}
-
-/** 回环直连 /json/version（绕代理、禁重定向、响应体上限 64 KiB），校验 wsPath 一致性。 */
-function fetchJsonVersionStrict(port, expectedWsPath) {
+/** 回环直连 /json/version（绕代理、禁重定向、响应体上限 64 KiB），校验 wsPath 一致性，支持 127.0.0.1 与 [::1]。 */
+function fetchJsonVersionStrict(listenHost, port, expectedWsPath) {
+  const reqHost = String(listenHost || '127.0.0.1').replace(/^\[|\]$/g, '');
   return new Promise((resolve, reject) => {
     const req = http.get({
-      hostname: '127.0.0.1',
+      hostname: reqHost,
       port,
       path: '/json/version',
       agent: false,
@@ -615,13 +355,103 @@ async function terminateChildProcessTree(child) {
     return;
   }
   try { process.kill(pid, 'SIGTERM'); } catch { /* ignore */ }
-  const deadline = Date.now() + 2000;
+  const deadline = Date.now() + GRACEFUL_CLOSE_TIMEOUT_MS;
   while (child.exitCode === null && isPidAlive(pid) && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 80));
   }
   if (child.exitCode === null && isPidAlive(pid)) {
     try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+    const killDeadline = Date.now() + FORCE_KILL_WAIT_MS;
+    while (child.exitCode === null && isPidAlive(pid) && Date.now() < killDeadline) {
+      await new Promise((r) => setTimeout(r, 80));
+    }
   }
+}
+
+/** 清洗内存 Session Cookie：剔除 expires: -1 与只读字段；__Host- 与 host-only 省略 domain 改传 url（IPv6 自动补括号）。 */
+export function sanitizeSessionCookieParam(c) {
+  if (!c || typeof c !== 'object' || typeof c.name !== 'string' || !c.name) return null;
+  const name = c.name;
+  const value = typeof c.value === 'string' ? c.value : '';
+  const rawDomain = typeof c.domain === 'string' ? c.domain : '';
+  const pathVal = typeof c.path === 'string' && c.path ? c.path : '/';
+  const secure = Boolean(c.secure);
+  const httpOnly = Boolean(c.httpOnly);
+  const sameSite = (c.sameSite === 'Strict' || c.sameSite === 'Lax' || c.sameSite === 'None')
+    ? c.sameSite
+    : undefined;
+  const isHostPrefix = name.startsWith('__Host-');
+  const isSecurePrefix = name.startsWith('__Secure-');
+  const isHostOnly = isHostPrefix || !rawDomain.startsWith('.');
+  const bareHost = rawDomain.replace(/^\.+/, '');
+  if (!bareHost) return null;
+  const formattedHost = bareHost.includes(':') && !bareHost.startsWith('[')
+    ? `[${bareHost}]`
+    : bareHost;
+  const finalSecure = isHostPrefix || isSecurePrefix ? true : secure;
+  const finalPath = isHostPrefix ? '/' : pathVal;
+  const scheme = finalSecure ? 'https' : 'http';
+  const param = {
+    name,
+    value,
+    path: finalPath,
+    secure: finalSecure,
+    httpOnly,
+    ...(sameSite ? { sameSite } : {}),
+  };
+  if (isHostOnly) {
+    param.url = `${scheme}://${formattedHost}${finalPath}`;
+  } else {
+    param.domain = rawDomain;
+    param.url = `${scheme}://${formattedHost}${finalPath}`;
+  }
+  return param;
+}
+
+/** 从活跃实例采集全部 session === true 的内存会话 Cookie 并清洗。 */
+async function collectSessionCookies(inst) {
+  const out = [];
+  if (!inst || inst.closed) return out;
+  let res = null;
+  try {
+    res = await inst.sendCdp('Storage.getCookies', {}, null, 4000);
+  } catch {
+    const firstTab = inst.tabs.values().next().value;
+    if (firstTab?.sessionId) {
+      res = await inst.sendCdp('Storage.getCookies', {}, firstTab.sessionId, 4000).catch(() => null);
+    }
+  }
+  const list = Array.isArray(res?.cookies) ? res.cookies : [];
+  for (const ck of list) {
+    if (ck && ck.session === true) {
+      const cleaned = sanitizeSessionCookieParam(ck);
+      if (cleaned) out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+/** 逐条容错写回 Session Cookie（单条异常绝不拖垮其余正常 Cookie 恢复）。 */
+async function restoreSessionCookiesTolerant(inst, cookies) {
+  if (!inst || inst.closed || !Array.isArray(cookies) || cookies.length === 0) return;
+  for (const ck of cookies) {
+    if (!ck) continue;
+    try {
+      await inst.sendCdp('Storage.setCookies', { cookies: [ck] }, null, 3000);
+    } catch {
+      // 单条坏 Cookie 隔离捕获，继续恢复剩余条目
+    }
+  }
+}
+
+function zeroOutCookies(cookies) {
+  if (!Array.isArray(cookies)) return;
+  for (const ck of cookies) {
+    if (ck && typeof ck === 'object') {
+      ck.value = '';
+    }
+  }
+  cookies.length = 0;
 }
 
 // ── 隔离世界注入脚本（1A 评论标注模式 + 单次采集，全链路敏感脱敏且绝不使用固定 DOM ID）──
@@ -1156,20 +986,50 @@ export function deriveScreenshotDprFromMetrics(metrics) {
 // ── 受管浏览器实例类（封装 CDP 会话、全 Target 拦截、截图与 1A 评论内存控制器）──
 
 class ManagedBrowserInstance {
-  constructor({ profileId, kernelKind, child, ws, debugPort, launchedKeychainMode }) {
+  constructor({
+    profileId,
+    kernelKind,
+    child = null,
+    pid = null,
+    ownerProcInfo = null,
+    profileDir = null,
+    allowedBasenames = null,
+    ws,
+    debugPort,
+    listenHost = '127.0.0.1',
+    displayMode = 'embedded',
+    launchedKeychainMode,
+  }) {
     this.profileId = profileId;
     this.kernelKind = kernelKind;
     this.child = child;
-    this.pid = child.pid;
+    this.pid = pid || child?.pid || null;
+    this.ownerProcInfo = ownerProcInfo;
+    this.profileDir = profileDir || managedProfileDir(profileId);
+    this.allowedBasenames = allowedBasenames;
     this.ws = ws;
     this.debugPort = debugPort;
+    this.listenHost = listenHost;
+    this.displayMode = displayMode;
     this.launchedKeychainMode = launchedKeychainMode;
     this.startedAt = new Date().toISOString();
     this.closed = false;
 
+    this.epoch = 0;
+    this.intentionalSwitch = false;
+    this.intentionalClose = false;
+    this.suppressTabEvents = false;
+    this.autoAttachInitialized = false;
+    this._pendingOpenTabIds = new Set();
+
+    if (Number.isInteger(debugPort) && debugPort > 0) {
+      trackedDebugPorts.add(debugPort);
+    }
+
     this.nextCmdId = 1;
     this.pendingCmds = new Map(); // id -> { resolve, reject, timer }
-    this.sessions = new Map();    // sessionId -> { sessionId, targetId, type, mainFrameId, worldName, worldId, bindingName, attached }
+    this.sessions = new Map();    // sessionId -> { sessionId, targetId, type, mainFrameId, worldName, worldId, bindingName, mainIsoWorld, mainIsoWorldPromise, domEnabled }
+    this.sessionSetupPromises = new Map(); // sessionId -> Promise（防 initAutoAttach 与 Target.attachedToTarget 竞态漏收 tab）
     this.tabs = new Map();        // targetId -> { tabId, sessionId, title, url }
     this.activeTabId = null;
 
@@ -1211,8 +1071,7 @@ class ManagedBrowserInstance {
     });
   }
 
-  _markClosed() {
-    if (this.closed) return;
+  _disposeInternalPendingOnly() {
     this.closed = true;
     for (const p of this.pendingCmds.values()) {
       clearTimeout(p.timer);
@@ -1233,9 +1092,54 @@ class ManagedBrowserInstance {
     this.annotationStreams.clear();
     this.screenshotCache.clear();
     this.annotationsByTab.clear();
-    if (activeInstance === this) {
-      activeInstance = null;
+    for (const fn of this.firstTabReadyWaiters.splice(0)) {
+      try { fn(); } catch { /* ignore */ }
     }
+    if (Number.isInteger(this.debugPort)) {
+      trackedDebugPorts.delete(this.debugPort);
+    }
+  }
+
+  _markClosed() {
+    // 严格 running 态专属守卫：隔离 switch-mode / close 期间旧进程退出事件，杜绝抢先归 idle 或误发 4410
+    if (
+      profileOp.state !== 'running'
+      || this.intentionalSwitch === true
+      || this.intentionalClose === true
+      || this.epoch !== currentEpoch
+      || activeInstance !== this
+    ) {
+      this._disposeInternalPendingOnly();
+      return;
+    }
+    if (this.closed) return;
+    this._disposeInternalPendingOnly();
+    activeInstance = null;
+    const pid = this.profileId;
+    profileOp.state = 'idle';
+    profileOp.profileId = null;
+    profileOp.opPromise = null;
+    profileOp.closingPromise = null;
+    profileOp.initialUrl = null;
+    profileOp.targetMode = null;
+    profileOp.pendingClose = false;
+    settingsRestartRequired = false;
+    canvasBridge?.onClearProfileTickets?.(pid);
+    canvasBridge?.onInstanceClosed?.(pid, 'crashed');
+  }
+
+  _notifyActiveTabChanged() {
+    if (this.suppressTabEvents || this.closed || profileOp.state !== 'running' || activeInstance !== this) return;
+    const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+    if (tab) {
+      canvasBridge?.onActiveTabChanged?.(this, tab);
+    }
+  }
+
+  _notifyNavigation(tab) {
+    if (this.suppressTabEvents || this.closed || profileOp.state !== 'running' || activeInstance !== this) return;
+    if (!tab || tab.tabId !== this.activeTabId) return;
+    canvasBridge?.onNavigation?.(this, tab);
   }
 
   sendCdp(method, params = {}, sessionId = null, timeoutMs = 10_000) {
@@ -1270,7 +1174,7 @@ class ManagedBrowserInstance {
       flatten: true,
     });
 
-    // 确保已有初始 page target 全部挂载
+    // 确保已有初始 page target 全部挂载并等待全部异步 _setupAttachedSession 完成（防竞态漏收已有标签页）
     const targetsRes = await this.sendCdp('Target.getTargets').catch(() => ({ targetInfos: [] }));
     const infos = Array.isArray(targetsRes.targetInfos) ? targetsRes.targetInfos : [];
     for (const info of infos) {
@@ -1283,6 +1187,9 @@ class ManagedBrowserInstance {
         } catch { /* already attached */ }
       }
     }
+    if (this.sessionSetupPromises.size > 0) {
+      await Promise.allSettled([...this.sessionSetupPromises.values()]);
+    }
 
     if (this.tabs.size === 0) {
       await new Promise((resolve) => {
@@ -1291,70 +1198,99 @@ class ManagedBrowserInstance {
         this.firstTabReadyWaiters.push(() => { clearTimeout(timer); resolve(); });
       });
     }
+    this.autoAttachInitialized = true;
   }
 
   async _setupAttachedSession(sessionId, targetInfo, waitingForDebugger) {
+    if (this.sessionSetupPromises.has(sessionId)) {
+      await this.sessionSetupPromises.get(sessionId).catch(() => {});
+      if (waitingForDebugger) {
+        await this.sendCdp('Runtime.runIfWaitingForDebugger', {}, sessionId, 3000).catch(() => {});
+      }
+      return;
+    }
     if (this.sessions.has(sessionId)) {
       if (waitingForDebugger) {
         await this.sendCdp('Runtime.runIfWaitingForDebugger', {}, sessionId, 3000).catch(() => {});
       }
       return;
     }
-    const type = targetInfo?.type || 'other';
-    const targetId = targetInfo?.targetId || sessionId;
-    const sess = {
-      sessionId,
-      targetId,
-      type,
-      mainFrameId: type === 'page' ? targetId : null,
-      worldName: null,
-      worldId: null,
-      bindingName: null,
-    };
-    this.sessions.set(sessionId, sess);
-
-    try {
-      if (type === 'page' || type === 'iframe') {
-        await this.sendCdp('Target.setAutoAttach', {
-          autoAttach: true,
-          waitForDebuggerOnStart: true,
-          flatten: true,
-        }, sessionId, 4000).catch(() => {});
-      }
-      if (type === 'page') {
-        await this.sendCdp('Page.enable', {}, sessionId, 4000).catch(() => {});
-        await this.sendCdp('Runtime.enable', {}, sessionId, 4000).catch(() => {});
-        const frameTree = await this.sendCdp('Page.getFrameTree', {}, sessionId, 3000).catch(() => null);
-        if (frameTree?.frame?.id) sess.mainFrameId = frameTree.frame.id;
-      }
-      if (type === 'page' || type === 'iframe' || type === 'worker' || type === 'service_worker') {
-        await this.sendCdp('Fetch.enable', { patterns: FETCH_PATTERNS }, sessionId, 4000).catch(() => {});
-      }
-    } finally {
-      if (waitingForDebugger) {
-        await this.sendCdp('Runtime.runIfWaitingForDebugger', {}, sessionId, 3000).catch(() => {});
-      }
-    }
-
-    if (type === 'page') {
-      const existing = this.tabs.get(targetId);
-      const tab = existing || {
-        tabId: targetId,
+    const run = (async () => {
+      const type = targetInfo?.type || 'other';
+      const targetId = targetInfo?.targetId || sessionId;
+      const sess = {
         sessionId,
-        title: sanitizeSingleLine(targetInfo.title || '', 200),
-        url: targetInfo.url || 'about:blank',
+        targetId,
+        type,
+        mainFrameId: type === 'page' ? targetId : null,
+        worldName: null,
+        worldId: null,
+        bindingName: null,
+        mainIsoWorld: null,
+        mainIsoWorldPromise: null,
+        domEnabled: false,
       };
-      tab.sessionId = sessionId;
-      this.tabs.set(targetId, tab);
-      if (!this.activeTabId) this.activeTabId = targetId;
-      while (this.firstTabReadyWaiters.length > 0) {
-        const fn = this.firstTabReadyWaiters.shift();
-        fn?.();
+      this.sessions.set(sessionId, sess);
+
+      try {
+        if (type === 'page' || type === 'iframe') {
+          await this.sendCdp('Target.setAutoAttach', {
+            autoAttach: true,
+            waitForDebuggerOnStart: true,
+            flatten: true,
+          }, sessionId, 4000).catch(() => {});
+        }
+        if (type === 'page') {
+          await this.sendCdp('Page.enable', {}, sessionId, 4000).catch(() => {});
+          await this.sendCdp('Runtime.enable', {}, sessionId, 4000).catch(() => {});
+          const frameTree = await this.sendCdp('Page.getFrameTree', {}, sessionId, 3000).catch(() => null);
+          if (frameTree?.frame?.id) sess.mainFrameId = frameTree.frame.id;
+        }
+        if (type === 'page' || type === 'iframe' || type === 'worker' || type === 'service_worker') {
+          await this.sendCdp('Fetch.enable', { patterns: FETCH_PATTERNS }, sessionId, 4000).catch(() => {});
+        }
+      } finally {
+        if (waitingForDebugger) {
+          await this.sendCdp('Runtime.runIfWaitingForDebugger', {}, sessionId, 3000).catch(() => {});
+        }
       }
-    }
+
+      if (type === 'page') {
+        const existing = this.tabs.get(targetId);
+        const isNewPage = !existing;
+        const tab = existing || {
+          tabId: targetId,
+          sessionId,
+          title: sanitizeSingleLine(targetInfo.title || '', 200),
+          url: targetInfo.url || 'about:blank',
+        };
+        tab.sessionId = sessionId;
+        this.tabs.set(targetId, tab);
+        if (!this.activeTabId) {
+          this.activeTabId = targetId;
+        } else if (isNewPage && this.autoAttachInitialized && !this._pendingOpenTabIds.has(targetId) && !this.suppressTabEvents) {
+          // target="_blank" 等页内新开激活标签页：自动跟随切换活跃页并通知画布重绑 Screencast
+          this.activeTabId = targetId;
+          this._notifyActiveTabChanged();
+        }
+        while (this.firstTabReadyWaiters.length > 0) {
+          const fn = this.firstTabReadyWaiters.shift();
+          fn?.();
+        }
+      }
+    })().finally(() => {
+      this.sessionSetupPromises.delete(sessionId);
+    });
+    this.sessionSetupPromises.set(sessionId, run);
+    await run;
   }
 
   async _handleEvent(method, params, sessionId) {
+    if (method === 'Page.screencastFrame' && sessionId) {
+      canvasBridge?.onScreencastFrame?.(this, sessionId, params);
+      return;
+    }
+
     if (method === 'Target.attachedToTarget') {
       await this._setupAttachedSession(params.sessionId, params.targetInfo, Boolean(params.waitingForDebugger));
       return;
@@ -1364,8 +1300,13 @@ class ManagedBrowserInstance {
       const info = params.targetInfo;
       if (info && info.type === 'page' && this.tabs.has(info.targetId)) {
         const tab = this.tabs.get(info.targetId);
+        const prevTitle = tab.title;
+        const prevUrl = tab.url;
         if (typeof info.title === 'string') tab.title = sanitizeSingleLine(info.title, 200);
         if (typeof info.url === 'string' && info.url) tab.url = info.url;
+        if (tab.title !== prevTitle || tab.url !== prevUrl) {
+          this._notifyNavigation(tab);
+        }
       }
       return;
     }
@@ -1393,20 +1334,40 @@ class ManagedBrowserInstance {
       return;
     }
 
+    if (method === 'Runtime.executionContextDestroyed' && sessionId) {
+      const sess = this.sessions.get(sessionId);
+      if (sess) {
+        if (sess.mainIsoWorld && params.executionContextId === sess.mainIsoWorld.worldId) {
+          sess.mainIsoWorld = null;
+          sess.mainIsoWorldPromise = null;
+        }
+        if (sess.worldId && params.executionContextId === sess.worldId) {
+          sess.worldId = null;
+          sess.worldName = null;
+          sess.bindingName = null;
+          sess.stateKey = null;
+        }
+      }
+      return;
+    }
+
     if (method === 'Page.frameNavigated' && sessionId) {
       const sess = this.sessions.get(sessionId);
       const frame = params.frame;
       if (sess && sess.type === 'page' && frame && !frame.parentId) {
         sess.mainFrameId = frame.id;
-        // 顶层文档上下文变更：销毁隔离世界缓存，取消进行中的 capture，更新评论单 staleUrl
+        // 顶层文档上下文变更：销毁隔离世界缓存（含 mainIsoWorld），取消进行中的 capture，更新评论单 staleUrl
         sess.worldId = null;
         sess.worldName = null;
         sess.bindingName = null;
         sess.stateKey = null;
+        sess.mainIsoWorld = null;
+        sess.mainIsoWorldPromise = null;
         const tab = this.tabs.get(sess.targetId);
         const newUrl = frame.url || 'about:blank';
         if (tab) {
           tab.url = newUrl;
+          this._notifyNavigation(tab);
         }
         if (this.activeCapture && this.activeCapture.tabId === sess.targetId) {
           const cap = this.activeCapture;
@@ -1452,7 +1413,8 @@ class ManagedBrowserInstance {
     this.tabs.delete(tabId);
     this.invalidateScreenshotCache(tabId);
     this.annotationsByTab.delete(tabId);
-    if (this.activeTabId === tabId) {
+    const wasActive = this.activeTabId === tabId;
+    if (wasActive) {
       const first = this.tabs.keys().next().value || null;
       this.activeTabId = first;
     }
@@ -1466,6 +1428,9 @@ class ManagedBrowserInstance {
       const cap = this.activeCapture;
       this.activeCapture = null;
       cap.cancel(new ManagedBrowserError(409, 'MB_TAB_CLOSED', '目标标签页已关闭'));
+    }
+    if (wasActive && this.activeTabId) {
+      this._notifyActiveTabChanged();
     }
   }
 
@@ -1731,41 +1696,49 @@ class ManagedBrowserInstance {
     const created = await this.sendCdp('Target.createTarget', { url: 'about:blank' });
     const newId = created?.targetId;
     if (!newId) throw new ManagedBrowserError(502, 'MB_LAUNCH_FAILED', '新建标签页失败');
+    this._pendingOpenTabIds.add(newId);
 
-    const deadline = Date.now() + 4000;
-    while (!this.tabs.has(newId) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 40));
-    }
-    if (!this.tabs.has(newId)) {
-      const att = await this.sendCdp('Target.attachToTarget', { targetId: newId, flatten: true });
-      await this._setupAttachedSession(att.sessionId, { targetId: newId, type: 'page', url: 'about:blank', title: '' }, false);
-    }
+    try {
+      const deadline = Date.now() + 4000;
+      while (!this.tabs.has(newId) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      if (!this.tabs.has(newId)) {
+        const att = await this.sendCdp('Target.attachToTarget', { targetId: newId, flatten: true });
+        await this._setupAttachedSession(att.sessionId, { targetId: newId, type: 'page', url: 'about:blank', title: '' }, false);
+      }
 
-    this.activeTabId = newId;
-    await this.sendCdp('Target.activateTarget', { targetId: newId }).catch(() => {});
+      this.activeTabId = newId;
+      await this.sendCdp('Target.activateTarget', { targetId: newId }).catch(() => {});
 
-    if (!check.isAboutBlank) {
-      // 记录为安全挂载 Fetch.enable 而创建的初始 about:blank 占位历史项，避免用户首次打开的页面后退到空白占位页
-      await this.markInitialBlankPlaceholder(newId);
-      await this.navigateTab(newId, check.normalized);
+      if (!check.isAboutBlank) {
+        // 记录为安全挂载 Fetch.enable 而创建的初始 about:blank 占位历史项，避免用户首次打开的页面后退到空白占位页
+        await this.markInitialBlankPlaceholder(newId);
+        await this.navigateTab(newId, check.normalized);
+      }
+      const tab = this.tabs.get(newId);
+      await this.refreshTabMetadata(tab);
+      this._notifyActiveTabChanged();
+      return {
+        ok: true,
+        tab: {
+          tabId: tab.tabId,
+          title: sanitizeSingleLine(tab.title || '', 200),
+          url: tab.url || 'about:blank',
+          active: true,
+        },
+      };
+    } finally {
+      this._pendingOpenTabIds.delete(newId);
     }
-    const tab = this.tabs.get(newId);
-    await this.refreshTabMetadata(tab);
-    return {
-      ok: true,
-      tab: {
-        tabId: tab.tabId,
-        title: sanitizeSingleLine(tab.title || '', 200),
-        url: tab.url || 'about:blank',
-        active: true,
-      },
-    };
   }
 
   async activateTab(tabId) {
     const tab = this.resolveTab(tabId);
+    const changed = this.activeTabId !== tab.tabId;
     await this.sendCdp('Target.activateTarget', { targetId: tab.tabId });
     this.activeTabId = tab.tabId;
+    if (changed) this._notifyActiveTabChanged();
     return { ok: true, tabId: tab.tabId };
   }
 
@@ -1777,10 +1750,15 @@ class ManagedBrowserInstance {
       const repl = await this.openNewTab('about:blank');
       replacementTabId = repl.tab.tabId;
     }
+    const prevActive = this.activeTabId;
     await this.sendCdp('Target.closeTarget', { targetId: tab.tabId });
     this._handleTabDestroyed(tab.tabId);
     if (replacementTabId && this.tabs.has(replacementTabId)) {
       this.activeTabId = replacementTabId;
+      await this.sendCdp('Target.activateTarget', { targetId: replacementTabId }).catch(() => {});
+    }
+    if (this.activeTabId && this.activeTabId !== prevActive) {
+      this._notifyActiveTabChanged();
     }
     return {
       ok: true,
@@ -2510,50 +2488,817 @@ class ManagedBrowserInstance {
     return { ok: true, tabId: tab.tabId, scrolled: true };
   }
 
+  // ── r338 抗原型劫持 1A 统一探测流水线（单槽单飞主帧隔离世界 + inspect / inspect_selection）──
+
+  async _ensureMainIsoWorld(tab) {
+    const sess = this.sessions.get(tab.sessionId);
+    if (!sess) throw new ManagedBrowserError(404, 'MB_TAB_NOT_FOUND', '标签页会话不存在');
+    if (sess.mainIsoWorld && sess.mainIsoWorld.worldId) {
+      return sess.mainIsoWorld;
+    }
+    if (sess.mainIsoWorldPromise) {
+      return await sess.mainIsoWorldPromise;
+    }
+    const promise = (async () => {
+      const worldName = `cgui_mb_inspect_${crypto.randomBytes(8).toString('hex')}`;
+      const frameId = sess.mainFrameId || tab.tabId;
+      const created = await this.sendCdp('Page.createIsolatedWorld', {
+        frameId,
+        worldName,
+        grantUniveralAccess: false,
+      }, tab.sessionId, 5000);
+      const worldId = created?.executionContextId;
+      if (!worldId) {
+        throw new ManagedBrowserError(502, 'MB_LAUNCH_FAILED', '创建探测隔离世界失败');
+      }
+      const rec = { worldId, worldName };
+      sess.mainIsoWorld = rec;
+      return rec;
+    })().finally(() => {
+      if (sess.mainIsoWorldPromise === promise) {
+        sess.mainIsoWorldPromise = null;
+      }
+    });
+    sess.mainIsoWorldPromise = promise;
+    return await promise;
+  }
+
+  async _ensureDomEnabled(tab) {
+    const sess = this.sessions.get(tab.sessionId);
+    if (!sess) return;
+    if (!sess.domEnabled) {
+      await this.sendCdp('DOM.enable', {}, tab.sessionId, 3000).catch(() => {});
+      sess.domEnabled = true;
+    }
+  }
+
+  /**
+   * 抗原型劫持实时画布元素探测：
+   * DOM.getNodeForLocation（含 pageScaleFactor 反算）→ 多层 iframe 沿父链折叠 → DOM.getBoxModel 4 顶点 AABB
+   * （无盒模型如 display:contents 兜底 hit:null）→ DOM.resolveNode → 隔离世界原生原语判敏与脱敏。
+   */
+  async inspectElementAt(devX, devY, tabId = null) {
+    const tab = this.resolveTab(tabId);
+    const sess = this.sessions.get(tab.sessionId);
+    if (!sess) return { kind: 'element', hit: null };
+    await this._ensureDomEnabled(tab);
+
+    const metrics = await this.sendCdp('Page.getLayoutMetrics', {}, tab.sessionId, 3000).catch(() => null);
+    const vv = metrics?.cssVisualViewport || metrics?.visualViewport || {};
+    const offsetX = Number(vv.offsetX) || 0;
+    const offsetY = Number(vv.offsetY) || 0;
+    const pageX = Number(vv.pageX) || 0;
+    const pageY = Number(vv.pageY) || 0;
+    const psf = Number(vv.scale) > 0 && Number.isFinite(Number(vv.scale)) ? Number(vv.scale) : 1;
+
+    const docHitX = Math.round(pageX + devX / psf);
+    const docHitY = Math.round(pageY + devY / psf);
+
+    let loc;
+    try {
+      loc = await this.sendCdp('DOM.getNodeForLocation', {
+        x: docHitX,
+        y: docHitY,
+        includeUserAgentShadowDOM: false,
+        ignorePointerEventsNone: false,
+      }, tab.sessionId, 3000);
+    } catch {
+      return { kind: 'element', hit: null };
+    }
+
+    let backendNodeId = loc?.backendNodeId;
+    if (!backendNodeId) return { kind: 'element', hit: null };
+
+    // 多层嵌套 iframe：沿 Page.getFrameTree 父链循环折叠至顶层子帧，再经 DOM.getFrameOwner 锚定外层 <iframe>
+    const hitFrameId = loc?.frameId || null;
+    if (hitFrameId && sess.mainFrameId && hitFrameId !== sess.mainFrameId) {
+      try {
+        const treeRes = await this.sendCdp('Page.getFrameTree', {}, tab.sessionId, 3000);
+        const parentById = new Map();
+        const walkTree = (node) => {
+          if (!node || !node.frame) return;
+          const fid = node.frame.id;
+          if (node.frame.parentId) parentById.set(fid, node.frame.parentId);
+          const kids = Array.isArray(node.childFrames) ? node.childFrames : [];
+          for (const k of kids) {
+            if (k?.frame?.id && !parentById.has(k.frame.id)) {
+              parentById.set(k.frame.id, fid);
+            }
+            walkTree(k);
+          }
+        };
+        walkTree(treeRes?.frameTree);
+        let curFrame = hitFrameId;
+        let topChildFrame = null;
+        for (let hop = 0; hop < 32 && curFrame; hop += 1) {
+          const p = parentById.get(curFrame);
+          if (p === sess.mainFrameId) {
+            topChildFrame = curFrame;
+            break;
+          }
+          if (!p) break;
+          curFrame = p;
+        }
+        if (!topChildFrame) return { kind: 'element', hit: null };
+        const ownerRes = await this.sendCdp('DOM.getFrameOwner', { frameId: topChildFrame }, tab.sessionId, 3000);
+        if (!ownerRes?.backendNodeId) return { kind: 'element', hit: null };
+        backendNodeId = ownerRes.backendNodeId;
+      } catch {
+        return { kind: 'element', hit: null };
+      }
+    }
+
+    // DOM.getBoxModel 4 顶点 min/max AABB（display:contents 等无盒模型安全兜底 hit:null）
+    let boxRes;
+    try {
+      boxRes = await this.sendCdp('DOM.getBoxModel', { backendNodeId }, tab.sessionId, 3000);
+    } catch {
+      return { kind: 'element', hit: null };
+    }
+    const quad = boxRes?.model?.border || boxRes?.model?.content;
+    if (!Array.isArray(quad) || quad.length < 8) {
+      return { kind: 'element', hit: null };
+    }
+    const xs = [quad[0], quad[2], quad[4], quad[6]];
+    const ys = [quad[1], quad[3], quad[5], quad[7]];
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    const aabb = {
+      left: minX,
+      top: minY,
+      width: Math.max(0, maxX - minX),
+      height: Math.max(0, maxY - minY),
+    };
+
+    const iso = await this._ensureMainIsoWorld(tab);
+    let resolved;
+    try {
+      resolved = await this.sendCdp('DOM.resolveNode', {
+        backendNodeId,
+        executionContextId: iso.worldId,
+      }, tab.sessionId, 3000);
+    } catch {
+      return { kind: 'element', hit: null };
+    }
+    const objectId = resolved?.object?.objectId;
+    if (!objectId) return { kind: 'element', hit: null };
+
+    const fnDecl = `function() {
+      const MASK = ${JSON.stringify(MASKED_SENSITIVE_TEXT)};
+      const SENS_KW_RE = /(?:password|passwd|pwd|secret|token|apikey|api_key|api-key|otp|cvv|cvc|pin|auth|credential|cookie|session|密码|口令|验证码|密钥|令牌)/i;
+      const SENS_AC_RE = /(?:current-password|new-password|one-time-code|cc-[a-z-]+)/i;
+      const MAX_WALK = 2000;
+      const callFn = Function.prototype.call;
+      const getAttr = Element.prototype.getAttribute;
+      const getStyle = window.getComputedStyle;
+      const getNodeType = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType')?.get;
+      const getTagName = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName')?.get;
+      const getId = Object.getOwnPropertyDescriptor(Element.prototype, 'id')?.get;
+      const getClassName = Object.getOwnPropertyDescriptor(Element.prototype, 'className')?.get;
+      const getParentEl = Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement')?.get;
+      const getParentNode = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode')?.get;
+      const getShadowRoot = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot')?.get;
+      const getShadowHost = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'host')?.get;
+      const getChildren = Object.getOwnPropertyDescriptor(Element.prototype, 'children')?.get;
+      const getFragChildren = Object.getOwnPropertyDescriptor(DocumentFragment.prototype, 'children')?.get;
+      const getTextContent = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent')?.get;
+      const getDocTitle = Object.getOwnPropertyDescriptor(Document.prototype, 'title')?.get;
+      const cssEscape = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+        ? CSS.escape
+        : (s) => String(s || '').replace(/[^A-Za-z0-9_-]/g, '\\\\$&');
+
+      const nodeTypeOf = (n) => (n && getNodeType ? callFn.call(getNodeType, n) : (n ? n.nodeType : 0));
+      const tagOf = (el) => String((getTagName ? callFn.call(getTagName, el) : el.tagName) || '').toLowerCase();
+      const attrOf = (el, name) => {
+        try { return String(callFn.call(getAttr, el, name) || ''); } catch { return ''; }
+      };
+      const parentAcrossShadow = (el) => {
+        const pe = getParentEl ? callFn.call(getParentEl, el) : el.parentElement;
+        if (pe) return pe;
+        const pn = getParentNode ? callFn.call(getParentNode, el) : el.parentNode;
+        if (!pn) return null;
+        try { return getShadowHost ? callFn.call(getShadowHost, pn) : (pn.host || null); } catch { return null; }
+      };
+      const isSensNode = (el) => {
+        if (!el || nodeTypeOf(el) !== 1) return false;
+        const tag = tagOf(el);
+        const type = attrOf(el, 'type').toLowerCase();
+        if (tag === 'select' || type === 'password' || type === 'hidden') return true;
+        if (SENS_AC_RE.test(attrOf(el, 'autocomplete').toLowerCase())) return true;
+        const idVal = String((getId ? callFn.call(getId, el) : el.id) || '');
+        const bag = [idVal, attrOf(el, 'name'), attrOf(el, 'aria-label'), attrOf(el, 'placeholder'), attrOf(el, 'data-testid')].filter(Boolean).join(' ');
+        return SENS_KW_RE.test(bag);
+      };
+      const isSensTree = (root) => {
+        if (!root || nodeTypeOf(root) !== 1) return false;
+        let cur = root;
+        for (let d = 0; cur && d < 32; d += 1) {
+          if (isSensNode(cur)) return true;
+          cur = parentAcrossShadow(cur);
+        }
+        const stack = [root];
+        let visited = 0;
+        while (stack.length > 0) {
+          const n = stack.pop();
+          if (!n || nodeTypeOf(n) !== 1) continue;
+          visited += 1;
+          if (visited > MAX_WALK) return true;
+          if (isSensNode(n)) return true;
+          let sr = null;
+          try { sr = getShadowRoot ? callFn.call(getShadowRoot, n) : n.shadowRoot; } catch {}
+          if (sr) {
+            const srKids = getFragChildren ? callFn.call(getFragChildren, sr) : sr.children;
+            if (srKids) {
+              for (let i = srKids.length - 1; i >= 0; i -= 1) stack.push(srKids[i]);
+            }
+          }
+          const kids = getChildren ? callFn.call(getChildren, n) : n.children;
+          if (kids) {
+            for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+          }
+        }
+        return false;
+      };
+      const isFixedTree = (root) => {
+        let cur = root;
+        for (let d = 0; cur && d < 32; d += 1) {
+          try {
+            const st = getStyle(cur);
+            if (st && st.position === 'fixed') return true;
+          } catch {}
+          cur = parentAcrossShadow(cur);
+        }
+        return false;
+      };
+      const buildSel = (el) => {
+        const tag = tagOf(el) || 'div';
+        const idVal = String((getId ? callFn.call(getId, el) : el.id) || '').trim();
+        if (idVal) return tag + '#' + cssEscape(idVal);
+        const rawCls = getClassName ? callFn.call(getClassName, el) : el.className;
+        const cls = typeof rawCls === 'string' ? rawCls.trim().split(/\\s+/).filter(Boolean).slice(0, 2) : [];
+        return cls.length ? tag + '.' + cls.map((c) => cssEscape(c)).join('.') : tag;
+      };
+
+      const target = nodeTypeOf(this) === 1 ? this : parentAcrossShadow(this);
+      if (!target || nodeTypeOf(target) !== 1) return null;
+      const tag = tagOf(target) || 'div';
+      const sensitive = isSensTree(target);
+      const isFixed = isFixedTree(target);
+      const title = String((getDocTitle ? callFn.call(getDocTitle, document) : document.title) || '');
+      const url = String(location.href || 'about:blank');
+
+      if (sensitive) {
+        return {
+          tagName: tag,
+          selector: tag,
+          elementLabel: tag,
+          snippet: MASK,
+          sensitive: true,
+          isFixed,
+          title,
+          url,
+        };
+      }
+      const selector = buildSel(target);
+      let snippet = '';
+      if (tag === 'iframe' || tag === 'input' || tag === 'textarea' || tag === 'select') {
+        snippet = '';
+      } else {
+        const rawText = String((getTextContent ? callFn.call(getTextContent, target) : target.textContent) || '');
+        snippet = rawText.replace(/\\s+/g, ' ').trim().slice(0, 300);
+      }
+      return {
+        tagName: tag,
+        selector,
+        elementLabel: selector,
+        snippet,
+        sensitive: false,
+        isFixed,
+        title,
+        url,
+      };
+    }`;
+
+    let evalRes;
+    try {
+      evalRes = await this.sendCdp('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: fnDecl,
+        returnByValue: true,
+      }, tab.sessionId, 3000);
+    } catch {
+      return { kind: 'element', hit: null };
+    } finally {
+      void this.sendCdp('Runtime.releaseObject', { objectId }, tab.sessionId, 1500).catch(() => {});
+    }
+
+    const val = evalRes?.result?.value;
+    if (!val || typeof val !== 'object') return { kind: 'element', hit: null };
+
+    const isFixed = Boolean(val.isFixed);
+    const rect = {
+      left: (aabb.left - offsetX) * psf,
+      top: (aabb.top - offsetY) * psf,
+      width: aabb.width * psf,
+      height: aabb.height * psf,
+    };
+    const docX = isFixed ? aabb.left : (aabb.left + (pageX - offsetX));
+    const docY = isFixed ? aabb.top : (aabb.top + (pageY - offsetY));
+    const sensitive = Boolean(val.sensitive);
+    const tagName = sanitizeSingleLine(String(val.tagName || 'div'), 32).toLowerCase() || 'div';
+    const selector = sensitive ? tagName : sanitizeSingleLine(String(val.selector || tagName), 200);
+    const elementLabel = sensitive ? tagName : sanitizeSingleLine(String(val.elementLabel || selector), 100);
+    const snippet = sensitive ? MASKED_SENSITIVE_TEXT : sanitizeMultiline(String(val.snippet || ''), 300);
+
+    return {
+      kind: 'element',
+      hit: {
+        rect,
+        docX,
+        docY,
+        isFixed,
+        tagName,
+        selector,
+        elementLabel,
+        snippet,
+        sensitive,
+        url: sanitizeSingleLine(String(val.url || tab.url || 'about:blank'), 2048),
+        title: sanitizeSingleLine(String(val.title || tab.title || ''), 200),
+      },
+    };
+  }
+
+  /**
+   * 抗原型劫持划选文本探测：
+   * 前置穿透 Open Shadow DOM 拦截 INPUT/TEXTAREA 杜绝经 selection.toString() 泄露 .value；
+   * 非表单正文划选支持后代 Open Shadow DOM 显式栈判敏（共享 2000 节点预算 Fail-Closed）。
+   */
+  async inspectSelection(tabId = null) {
+    const tab = this.resolveTab(tabId);
+    const sess = this.sessions.get(tab.sessionId);
+    if (!sess) return { kind: 'selection', hit: null };
+
+    const metrics = await this.sendCdp('Page.getLayoutMetrics', {}, tab.sessionId, 3000).catch(() => null);
+    const vv = metrics?.cssVisualViewport || metrics?.visualViewport || {};
+    const offsetX = Number(vv.offsetX) || 0;
+    const offsetY = Number(vv.offsetY) || 0;
+    const pageX = Number(vv.pageX) || 0;
+    const pageY = Number(vv.pageY) || 0;
+    const psf = Number(vv.scale) > 0 && Number.isFinite(Number(vv.scale)) ? Number(vv.scale) : 1;
+
+    const iso = await this._ensureMainIsoWorld(tab);
+    const expr = `(() => {
+      const MASK = ${JSON.stringify(MASKED_SENSITIVE_TEXT)};
+      const SENS_KW_RE = /(?:password|passwd|pwd|secret|token|apikey|api_key|api-key|otp|cvv|cvc|pin|auth|credential|cookie|session|密码|口令|验证码|密钥|令牌)/i;
+      const SENS_AC_RE = /(?:current-password|new-password|one-time-code|cc-[a-z-]+)/i;
+      const MAX_WALK = 2000;
+      const callFn = Function.prototype.call;
+      const getAttr = Element.prototype.getAttribute;
+      const getBcr = Element.prototype.getBoundingClientRect;
+      const getStyle = window.getComputedStyle;
+      const getSel = window.getSelection;
+      const rangeGetBcr = Range.prototype.getBoundingClientRect;
+      const rangeGetRects = Range.prototype.getClientRects;
+      const rangeIntersects = Range.prototype.intersectsNode;
+      const rangeClone = Range.prototype.cloneContents;
+      const getNodeType = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType')?.get;
+      const getTagName = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName')?.get;
+      const getId = Object.getOwnPropertyDescriptor(Element.prototype, 'id')?.get;
+      const getClassName = Object.getOwnPropertyDescriptor(Element.prototype, 'className')?.get;
+      const getParentEl = Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement')?.get;
+      const getParentNode = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode')?.get;
+      const getShadowRoot = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot')?.get;
+      const getShadowHost = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'host')?.get;
+      const getChildren = Object.getOwnPropertyDescriptor(Element.prototype, 'children')?.get;
+      const getFragChildren = Object.getOwnPropertyDescriptor(DocumentFragment.prototype, 'children')?.get;
+      const getDocTitle = Object.getOwnPropertyDescriptor(Document.prototype, 'title')?.get;
+      const getActiveEl = Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement')?.get;
+      const getShadowActiveEl = Object.getOwnPropertyDescriptor(ShadowRoot.prototype, 'activeElement')?.get;
+      const cssEscape = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+        ? CSS.escape
+        : (s) => String(s || '').replace(/[^A-Za-z0-9_-]/g, '\\\\$&');
+
+      const nodeTypeOf = (n) => (n && getNodeType ? callFn.call(getNodeType, n) : (n ? n.nodeType : 0));
+      const tagOf = (el) => String((getTagName ? callFn.call(getTagName, el) : el.tagName) || '').toLowerCase();
+      const attrOf = (el, name) => {
+        try { return String(callFn.call(getAttr, el, name) || ''); } catch { return ''; }
+      };
+      const parentAcrossShadow = (node) => {
+        if (!node) return null;
+        const pe = getParentEl ? callFn.call(getParentEl, node) : node.parentElement;
+        if (pe) return pe;
+        const pn = getParentNode ? callFn.call(getParentNode, node) : node.parentNode;
+        if (!pn) return null;
+        try { return getShadowHost ? callFn.call(getShadowHost, pn) : (pn.host || null); } catch { return null; }
+      };
+      const asElement = (node) => (node && nodeTypeOf(node) === 1 ? node : parentAcrossShadow(node));
+      const isFormControl = (el) => {
+        if (!el || nodeTypeOf(el) !== 1) return false;
+        const t = tagOf(el);
+        return t === 'input' || t === 'textarea' || t === 'select';
+      };
+      const findNearestForm = (node) => {
+        let cur = asElement(node);
+        for (let d = 0; cur && d < 32; d += 1) {
+          if (isFormControl(cur)) return cur;
+          cur = parentAcrossShadow(cur);
+        }
+        return null;
+      };
+      const isSensNode = (el) => {
+        if (!el || nodeTypeOf(el) !== 1) return false;
+        const tag = tagOf(el);
+        const type = attrOf(el, 'type').toLowerCase();
+        if (tag === 'select' || type === 'password' || type === 'hidden') return true;
+        if (SENS_AC_RE.test(attrOf(el, 'autocomplete').toLowerCase())) return true;
+        const idVal = String((getId ? callFn.call(getId, el) : el.id) || '');
+        const bag = [idVal, attrOf(el, 'name'), attrOf(el, 'aria-label'), attrOf(el, 'placeholder'), attrOf(el, 'data-testid')].filter(Boolean).join(' ');
+        return SENS_KW_RE.test(bag);
+      };
+      const isSensAncestors = (node) => {
+        let cur = asElement(node);
+        for (let d = 0; cur && d < 32; d += 1) {
+          if (isSensNode(cur)) return true;
+          cur = parentAcrossShadow(cur);
+        }
+        return false;
+      };
+      const walkSubtreeSens = (roots, budgetObj) => {
+        const stack = [...roots];
+        while (stack.length > 0) {
+          const n = stack.pop();
+          if (!n || nodeTypeOf(n) !== 1) continue;
+          budgetObj.visited += 1;
+          if (budgetObj.visited > MAX_WALK) return true;
+          if (isSensNode(n)) return true;
+          let sr = null;
+          try { sr = getShadowRoot ? callFn.call(getShadowRoot, n) : n.shadowRoot; } catch {}
+          if (sr) {
+            const srKids = getFragChildren ? callFn.call(getFragChildren, sr) : sr.children;
+            if (srKids) {
+              for (let i = srKids.length - 1; i >= 0; i -= 1) stack.push(srKids[i]);
+            }
+          }
+          const kids = getChildren ? callFn.call(getChildren, n) : n.children;
+          if (kids) {
+            for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+          }
+        }
+        return false;
+      };
+      const isFixedTree = (node) => {
+        let cur = asElement(node);
+        for (let d = 0; cur && d < 32; d += 1) {
+          try {
+            const st = getStyle(cur);
+            if (st && st.position === 'fixed') return true;
+          } catch {}
+          cur = parentAcrossShadow(cur);
+        }
+        return false;
+      };
+      const buildSel = (el) => {
+        if (!el || nodeTypeOf(el) !== 1) return 'body';
+        const tag = tagOf(el) || 'div';
+        const idVal = String((getId ? callFn.call(getId, el) : el.id) || '').trim();
+        if (idVal) return tag + '#' + cssEscape(idVal);
+        const rawCls = getClassName ? callFn.call(getClassName, el) : el.className;
+        const cls = typeof rawCls === 'string' ? rawCls.trim().split(/\\s+/).filter(Boolean).slice(0, 2) : [];
+        return cls.length ? tag + '.' + cls.map((c) => cssEscape(c)).join('.') : tag;
+      };
+
+      const title = String((getDocTitle ? callFn.call(getDocTitle, document) : document.title) || '');
+      const url = String(location.href || 'about:blank');
+
+      // 1) 穿透 Open Shadow DOM 取最深层 activeElement，前置拦截表单控件严禁调用 selection.toString()
+      let deepActive = getActiveEl ? callFn.call(getActiveEl, document) : document.activeElement;
+      for (let d = 0; deepActive && d < 32; d += 1) {
+        let sr = null;
+        try { sr = getShadowRoot ? callFn.call(getShadowRoot, deepActive) : deepActive.shadowRoot; } catch {}
+        if (!sr) break;
+        const nextActive = getShadowActiveEl ? callFn.call(getShadowActiveEl, sr) : sr.activeElement;
+        if (!nextActive || nextActive === deepActive) break;
+        deepActive = nextActive;
+      }
+
+      const sel = typeof getSel === 'function' ? getSel.call(window) : null;
+      const formFromAnchor = sel ? findNearestForm(sel.anchorNode) : null;
+      const formFromFocus = sel ? findNearestForm(sel.focusNode) : null;
+      let activeFormHasSelection = false;
+      if (isFormControl(deepActive)) {
+        try {
+          const sStart = deepActive.selectionStart;
+          const sEnd = deepActive.selectionEnd;
+          if (typeof sStart === 'number' && typeof sEnd === 'number' && sEnd > sStart) {
+            activeFormHasSelection = true;
+          }
+        } catch {}
+        if (!activeFormHasSelection && sel && sel.rangeCount > 0) {
+          try {
+            const r0 = sel.getRangeAt(0);
+            if (!r0.collapsed && callFn.call(rangeIntersects, r0, deepActive)) {
+              activeFormHasSelection = true;
+            }
+          } catch {}
+        }
+      }
+
+      const interceptedForm = formFromAnchor || formFromFocus || (activeFormHasSelection ? deepActive : null);
+      if (interceptedForm) {
+        const tag = tagOf(interceptedForm) || 'input';
+        const budget = { visited: 0 };
+        const sens = isSensAncestors(interceptedForm) || walkSubtreeSens([interceptedForm], budget);
+        const r = callFn.call(getBcr, interceptedForm);
+        const selStr = sens ? tag : buildSel(interceptedForm);
+        return {
+          empty: false,
+          aabb: { left: r.left, top: r.top, width: r.width, height: r.height },
+          isFixed: isFixedTree(interceptedForm),
+          tagName: tag,
+          selector: selStr,
+          elementLabel: selStr,
+          snippet: sens ? MASK : '',
+          sensitive: sens,
+          title,
+          url,
+        };
+      }
+
+      // 2) 非表单正文划选
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) return { empty: true };
+      const rawText = String(sel.toString() || '').trim();
+      if (!rawText) return { empty: true };
+
+      const range = sel.getRangeAt(0);
+      let rectObj = callFn.call(rangeGetBcr, range);
+      if ((!rectObj || (rectObj.width === 0 && rectObj.height === 0))) {
+        const rects = callFn.call(rangeGetRects, range);
+        if (rects && rects.length > 0) rectObj = rects[0];
+      }
+      const aabb = rectObj
+        ? { left: rectObj.left, top: rectObj.top, width: rectObj.width, height: rectObj.height }
+        : { left: 0, top: 0, width: 0, height: 0 };
+
+      const budget = { visited: 0 };
+      let sens = isSensAncestors(sel.anchorNode)
+        || isSensAncestors(sel.focusNode)
+        || isSensAncestors(range.commonAncestorContainer);
+
+      if (!sens) {
+        const commonEl = asElement(range.commonAncestorContainer);
+        if (commonEl) {
+          // 遍历 commonEl 中与选区相交的子节点；凡相交者完整穿透其 Shadow DOM 子树判敏
+          const stack = [commonEl];
+          while (stack.length > 0 && !sens) {
+            const node = stack.pop();
+            if (!node || nodeTypeOf(node) !== 1) continue;
+            budget.visited += 1;
+            if (budget.visited > MAX_WALK) { sens = true; break; }
+            let intersects = false;
+            try { intersects = Boolean(callFn.call(rangeIntersects, range, node)); } catch { intersects = true; }
+            if (!intersects) continue;
+            if (isSensNode(node)) { sens = true; break; }
+            let sr = null;
+            try { sr = getShadowRoot ? callFn.call(getShadowRoot, node) : node.shadowRoot; } catch {}
+            if (sr) {
+              const srKids = getFragChildren ? callFn.call(getFragChildren, sr) : sr.children;
+              if (srKids && srKids.length > 0) {
+                const arr = [];
+                for (let i = srKids.length - 1; i >= 0; i -= 1) arr.push(srKids[i]);
+                if (walkSubtreeSens(arr, budget)) { sens = true; break; }
+              }
+            }
+            const kids = getChildren ? callFn.call(getChildren, node) : node.children;
+            if (kids) {
+              for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+            }
+          }
+        }
+      }
+      if (!sens) {
+        try {
+          const frag = callFn.call(rangeClone, range);
+          const fragKids = frag ? (getFragChildren ? callFn.call(getFragChildren, frag) : frag.children) : null;
+          if (fragKids && fragKids.length > 0) {
+            const arr = [];
+            for (let i = fragKids.length - 1; i >= 0; i -= 1) arr.push(fragKids[i]);
+            if (walkSubtreeSens(arr, budget)) sens = true;
+          }
+        } catch {
+          sens = true;
+        }
+      }
+
+      const anchorEl = asElement(range.commonAncestorContainer) || asElement(sel.anchorNode);
+      const tag = anchorEl ? (tagOf(anchorEl) || 'span') : 'span';
+      const selStr = sens ? tag : buildSel(anchorEl);
+      return {
+        empty: false,
+        aabb,
+        isFixed: isFixedTree(anchorEl),
+        tagName: tag,
+        selector: selStr,
+        elementLabel: selStr,
+        snippet: sens ? MASK : rawText.slice(0, 1000),
+        sensitive: sens,
+        title,
+        url,
+      };
+    })()`;
+
+    let evalRes;
+    try {
+      evalRes = await this.sendCdp('Runtime.evaluate', {
+        contextId: iso.worldId,
+        expression: expr,
+        returnByValue: true,
+      }, tab.sessionId, 4000);
+    } catch {
+      return { kind: 'selection', hit: null };
+    }
+
+    const val = evalRes?.result?.value;
+    if (!val || val.empty || !val.aabb) return { kind: 'selection', hit: null };
+
+    const aabb = val.aabb;
+    const isFixed = Boolean(val.isFixed);
+    const rect = {
+      left: (Number(aabb.left || 0) - offsetX) * psf,
+      top: (Number(aabb.top || 0) - offsetY) * psf,
+      width: Math.max(0, Number(aabb.width || 0)) * psf,
+      height: Math.max(0, Number(aabb.height || 0)) * psf,
+    };
+    const docX = isFixed ? Number(aabb.left || 0) : (Number(aabb.left || 0) + (pageX - offsetX));
+    const docY = isFixed ? Number(aabb.top || 0) : (Number(aabb.top || 0) + (pageY - offsetY));
+    const sensitive = Boolean(val.sensitive);
+    const tagName = sanitizeSingleLine(String(val.tagName || 'span'), 32).toLowerCase() || 'span';
+    const selector = sensitive ? tagName : sanitizeSingleLine(String(val.selector || tagName), 200);
+    const elementLabel = sensitive ? tagName : sanitizeSingleLine(String(val.elementLabel || selector), 100);
+    const snippet = sensitive ? MASKED_SENSITIVE_TEXT : sanitizeMultiline(String(val.snippet || ''), 1000);
+
+    return {
+      kind: 'selection',
+      hit: {
+        rect,
+        docX,
+        docY,
+        isFixed,
+        tagName,
+        selector,
+        elementLabel,
+        snippet,
+        sensitive,
+        url: sanitizeSingleLine(String(val.url || tab.url || 'about:blank'), 2048),
+        title: sanitizeSingleLine(String(val.title || tab.title || ''), 200),
+      },
+    };
+  }
+
   async closeGracefully() {
-    if (!this.closed && this.ws.readyState === WebSocket.OPEN) {
-      await this.sendCdp('Browser.close', {}, null, 3000).catch(() => {});
-      const deadline = Date.now() + 3000;
+    this.intentionalClose = true;
+    const hadOpenWs = !this.closed && this.ws && this.ws.readyState === WebSocket.OPEN;
+    if (hadOpenWs) {
+      await this.sendCdp('Browser.close', {}, null, GRACEFUL_CLOSE_TIMEOUT_MS).catch(() => {});
+    }
+    try { this.ws?.close(); } catch { /* ignore */ }
+
+    if (this.child) {
+      const deadline = Date.now() + GRACEFUL_CLOSE_TIMEOUT_MS;
       while (this.child.exitCode === null && isPidAlive(this.pid) && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 80));
       }
+      await terminateChildProcessTree(this.child);
+    } else if (this.ownerProcInfo && this.pid) {
+      // 场景 A 接管实例：Browser.close 后轮询 ownerPid（结合 startTime）退出；超时走二次复核强杀
+      const exited = await waitForVerifiedProcessExit(this.ownerProcInfo, {
+        timeoutMs: GRACEFUL_CLOSE_TIMEOUT_MS,
+      });
+      if (!exited) {
+        await terminateVerifiedProfileProcess(this.ownerProcInfo, this.profileDir, {
+          allowedBasenames: this.allowedBasenames,
+          gracefulTimeoutMs: 0,
+          forceKillWaitMs: FORCE_KILL_WAIT_MS,
+          skipGracefulSignal: true,
+        }).catch(() => {});
+      }
     }
-    try { this.ws.close(); } catch { /* ignore */ }
-    await terminateChildProcessTree(this.child);
-    this._markClosed();
+
+    this._disposeInternalPendingOnly();
   }
 }
 
-// ── 对外控制器操作（同步抢占单实例槽位、OS 聚焦、优雅关闭、状态快照与 handoff）──
+// ── 统一 profileId 生命周期互斥状态机与场景 A/B/C 锁自愈 ───────────────────────
+
+function transitionToClosingSync(profileId, extraInstances = []) {
+  profileOp.state = 'closing';
+  profileOp.pendingClose = false;
+  profileOp.targetMode = null;
+  profileOp.initialUrl = null;
+
+  const closingList = [];
+  if (activeInstance && activeInstance.profileId === profileId) {
+    activeInstance.intentionalClose = true;
+    closingList.push(activeInstance);
+  }
+  for (const inst of extraInstances) {
+    if (inst && !closingList.includes(inst)) {
+      inst.intentionalClose = true;
+      closingList.push(inst);
+    }
+  }
+  canvasBridge?.onClearProfileTickets?.(profileId);
+
+  const p = (async () => {
+    for (const inst of closingList) {
+      await inst.closeGracefully().catch(() => {});
+    }
+    if (activeInstance && closingList.includes(activeInstance)) {
+      activeInstance = null;
+    }
+    if (profileOp.closingPromise === p) {
+      profileOp.state = 'idle';
+      profileOp.profileId = null;
+      profileOp.opPromise = null;
+      profileOp.closingPromise = null;
+      profileOp.pendingClose = false;
+    }
+    settingsRestartRequired = false;
+    canvasBridge?.onClearProfileTickets?.(profileId);
+    canvasBridge?.onInstanceClosed?.(profileId, 'closed');
+  })();
+  profileOp.closingPromise = p;
+  return p;
+}
 
 export function isProfileRunning(profileId = 'default') {
-  return Boolean(activeInstance && !activeInstance.closed && activeInstance.profileId === profileId);
+  return Boolean(
+    profileOp.state === 'running'
+    && activeInstance
+    && !activeInstance.closed
+    && activeInstance.profileId === profileId,
+  );
 }
 
 export function isAnyManagedBrowserRunning() {
-  return Boolean((activeInstance && !activeInstance.closed) || launchingSlot);
+  return profileOp.state !== 'idle';
+}
+
+export function assertProfileNotInTransition(profileId = 'default') {
+  const pid = assertProfileId(profileId);
+  if (profileOp.state === 'launching' && profileOp.profileId === pid) {
+    throw new ManagedBrowserError(409, 'MB_LAUNCH_IN_PROGRESS', '专属工作浏览器正在启动中，请稍候');
+  }
+  if (profileOp.state === 'switching' && profileOp.profileId === pid) {
+    throw new ManagedBrowserError(409, 'MB_MODE_SWITCH_IN_PROGRESS', '专属工作浏览器正在切换显示模式，请稍候');
+  }
 }
 
 export function getActiveInstanceForProfile(profileId = 'default') {
   const pid = assertProfileId(profileId);
-  if (!activeInstance || activeInstance.closed || activeInstance.profileId !== pid) {
+  assertProfileNotInTransition(pid);
+  if (profileOp.state !== 'running' || !activeInstance || activeInstance.closed || activeInstance.profileId !== pid) {
     throw new ManagedBrowserError(409, 'MB_BROWSER_NOT_RUNNING', '专属工作浏览器尚未启动');
   }
   return activeInstance;
 }
 
-async function spawnAndAttachBrowser({ profileId, kernel, keychainMode }) {
+async function openCdpWebSocket(listenHost, port, wsPath) {
+  const wsUrl = `ws://${listenHost}:${port}${wsPath}`;
+  const ws = new WebSocket(wsUrl, {
+    followRedirects: false,
+    perMessageDeflate: false,
+    maxPayload: 8 * 1024 * 1024,
+  });
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('CDP WebSocket 连接超时')), 5000);
+    timer.unref?.();
+    ws.once('open', () => { clearTimeout(timer); resolve(); });
+    ws.once('error', (err) => { clearTimeout(timer); reject(err); });
+  });
+  return ws;
+}
+
+async function spawnAndAttachBrowser({
+  profileId,
+  kernel,
+  keychainMode,
+  mode = 'embedded',
+  allowedBasenames = null,
+  suppressTabEvents = false,
+}) {
   const profileDir = managedProfileDir(profileId);
+  assertSafeProfileDirectory(profileDir);
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
   if (process.platform !== 'win32') {
     try { fs.chmodSync(profileDir, 0o700); } catch { /* ignore */ }
   }
 
-  const protectedPorts = buildProtectedPortSet({ appPort: appServerPort });
+  const protectedPorts = buildProtectedPortSet({ appPort: appServerPort, extraPorts: getActiveManagedBrowserDebugPorts() });
   let lastErr = null;
 
   for (let attempt = 1; attempt <= LAUNCH_MAX_RETRIES; attempt += 1) {
-    cleanStaleProfileLock(profileDir);
     removeOldDevToolsPortFile(profileDir);
 
     const args = [
@@ -2565,6 +3310,9 @@ async function spawnAndAttachBrowser({ profileId, kernel, keychainMode }) {
       '--disable-sync',
       '--no-service-autorun',
     ];
+    if (mode === 'embedded') {
+      args.push('--headless=new');
+    }
     if (process.platform === 'darwin' && keychainMode === 'mock') {
       args.push('--use-mock-keychain', '--password-store=basic');
     }
@@ -2576,7 +3324,7 @@ async function spawnAndAttachBrowser({ profileId, kernel, keychainMode }) {
       env: buildMinimalBrowserEnv(),
       stdio: 'ignore',
       detached: false,
-      windowsHide: false,
+      windowsHide: mode === 'embedded',
     });
 
     let exitedEarly = false;
@@ -2587,7 +3335,7 @@ async function spawnAndAttachBrowser({ profileId, kernel, keychainMode }) {
       const deadline = Date.now() + LAUNCH_WAIT_MS;
       while (Date.now() < deadline) {
         if (exitedEarly) throw new Error('浏览器进程提前退出');
-        portInfo = readDevToolsPortFileNoFollow(profileDir, spawnStartMs);
+        portInfo = readDevToolsPortFileNoFollow(profileDir, spawnStartMs - 1000);
         if (portInfo) break;
         await new Promise((r) => setTimeout(r, 80));
       }
@@ -2602,35 +3350,30 @@ async function spawnAndAttachBrowser({ profileId, kernel, keychainMode }) {
       }
 
       const owned = await verifyListeningPortOwnership(portInfo.port, child.pid, spawnStartMs);
-      if (!owned) {
+      if (!owned?.ok) {
         await terminateChildProcessTree(child);
         lastErr = new Error('调试端口监听地址或进程树归属核验未通过');
         continue;
       }
 
-      await fetchJsonVersionStrict(portInfo.port, portInfo.wsPath);
-
-      const wsUrl = `ws://127.0.0.1:${portInfo.port}${portInfo.wsPath}`;
-      const ws = new WebSocket(wsUrl, {
-        followRedirects: false,
-        perMessageDeflate: false,
-        maxPayload: 8 * 1024 * 1024,
-      });
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('CDP WebSocket 连接超时')), 5000);
-        timer.unref?.();
-        ws.once('open', () => { clearTimeout(timer); resolve(); });
-        ws.once('error', (err) => { clearTimeout(timer); reject(err); });
-      });
+      const listenHost = owned.listenHost || '127.0.0.1';
+      await fetchJsonVersionStrict(listenHost, portInfo.port, portInfo.wsPath);
+      const ws = await openCdpWebSocket(listenHost, portInfo.port, portInfo.wsPath);
 
       const inst = new ManagedBrowserInstance({
         profileId,
         kernelKind: kernel.kind,
         child,
+        pid: child.pid,
+        profileDir,
+        allowedBasenames,
         ws,
         debugPort: portInfo.port,
+        listenHost,
+        displayMode: mode,
         launchedKeychainMode: keychainMode,
       });
+      inst.suppressTabEvents = suppressTabEvents;
       child.once('exit', () => inst._markClosed());
       await inst.initAutoAttach();
       return inst;
@@ -2644,26 +3387,264 @@ async function spawnAndAttachBrowser({ profileId, kernel, keychainMode }) {
   throw new ManagedBrowserError(502, 'MB_LAUNCH_FAILED', `启动专属工作浏览器失败：${lastErr?.message || '未知错误'}`);
 }
 
+/** 审计并强制清理违规标签页（免疫 beforeunload 阻断：先保底建 about:blank 再 Target.closeTarget 强销毁）。 */
+async function auditAndCleanTabs(inst) {
+  const tabs = [...inst.tabs.values()];
+  const badIds = [];
+  const goodIds = [];
+  for (const tab of tabs) {
+    await inst.refreshTabMetadata(tab);
+    const url = tab.url || 'about:blank';
+    const check = await checkTargetUrl(url, {
+      appPort: appServerPort,
+      extraProtectedPorts: [inst.debugPort],
+      allowAboutBlank: true,
+    });
+    if (!check.ok) {
+      badIds.push(tab.tabId);
+    } else {
+      goodIds.push(tab.tabId);
+    }
+  }
+  if (badIds.length === 0) return;
+
+  let fallbackTabId = goodIds[0] || null;
+  if (!fallbackTabId) {
+    const repl = await inst.openNewTab('about:blank');
+    fallbackTabId = repl.tab.tabId;
+  }
+  for (const badId of badIds) {
+    await inst.sendCdp('Target.closeTarget', { targetId: badId }).catch(() => {});
+    inst._handleTabDestroyed(badId);
+  }
+  if (fallbackTabId && inst.tabs.has(fallbackTabId)) {
+    inst.activeTabId = fallbackTabId;
+    await inst.sendCdp('Target.activateTarget', { targetId: fallbackTabId }).catch(() => {});
+  }
+}
+
+/** 采集现有实例中过滤违规 URL 后的合法标签页顺序及原激活页标识。 */
+async function snapshotValidTabsForMigration(inst) {
+  const rawTabs = [...inst.tabs.values()];
+  const origActiveId = inst.activeTabId || null;
+  const kept = [];
+  for (const tab of rawTabs) {
+    await inst.refreshTabMetadata(tab);
+    const url = tab.url || 'about:blank';
+    const check = await checkTargetUrl(url, {
+      appPort: appServerPort,
+      extraProtectedPorts: [inst.debugPort],
+      allowAboutBlank: true,
+    });
+    if (check.ok) {
+      kept.push({ oldTabId: tab.tabId, url: check.normalized });
+    }
+  }
+  if (kept.length === 0) {
+    kept.push({ oldTabId: null, url: 'about:blank' });
+  }
+  return { kept, origActiveId };
+}
+
+/** 复用初始 about:blank 恢复全部标签页顺序与原激活页，返回 tabIdMap（绝不写入 "null" 键）与 restoredActiveTabId。 */
+async function restoreTabsIntoInstance(newInst, keptTabs, origActiveId, shouldCancel = () => false) {
+  const tabIdMap = Object.create(null);
+  let firstTab = newInst.tabs.values().next().value || null;
+  if (!firstTab) {
+    const created = await newInst.openNewTab('about:blank');
+    firstTab = newInst.tabs.get(created.tab.tabId);
+  }
+
+  for (let i = 0; i < keptTabs.length; i += 1) {
+    if (shouldCancel()) return { cancelled: true, tabIdMap: {}, restoredActiveTabId: null };
+    const entry = keptTabs[i];
+    if (i === 0) {
+      if (entry.oldTabId) tabIdMap[entry.oldTabId] = firstTab.tabId;
+      if (entry.url && entry.url !== 'about:blank') {
+        await newInst.markInitialBlankPlaceholder(firstTab.tabId);
+        await newInst.navigateTab(firstTab.tabId, entry.url).catch(() => {});
+      }
+    } else {
+      const opened = await newInst.openNewTab(entry.url).catch(async () => newInst.openNewTab('about:blank'));
+      if (entry.oldTabId && opened?.tab?.tabId) {
+        tabIdMap[entry.oldTabId] = opened.tab.tabId;
+      }
+    }
+  }
+
+  if (shouldCancel()) return { cancelled: true, tabIdMap: {}, restoredActiveTabId: null };
+
+  const restoredActiveTabId = (origActiveId && tabIdMap[origActiveId])
+    ? tabIdMap[origActiveId]
+    : (firstTab?.tabId || newInst.activeTabId);
+
+  if (restoredActiveTabId && newInst.tabs.has(restoredActiveTabId)) {
+    newInst.activeTabId = restoredActiveTabId;
+    await newInst.sendCdp('Target.activateTarget', { targetId: restoredActiveTabId }).catch(() => {});
+  }
+
+  return { cancelled: false, tabIdMap: { ...tabIdMap }, restoredActiveTabId };
+}
+
+/**
+ * 场景 A / B / C 统一前置自愈与启动/接管：
+ * - clean / stale_lock → 按白名单清锁后拉起；
+ * - occupied + 有效调试端口 → 同模式接管（takenOver: true + Target.closeTarget 审清违规页），异模式迁会话优雅重启（takenOver: false）；
+ * - occupied 无调试端口或多残留进程 → 逐一温和终止 + 二次复核强杀 + 清锁后拉起。
+ */
+async function prepareOrTakeOverAndLaunch({ profileId, desiredMode, kernel, detected, keychainMode }) {
+  const profileDir = managedProfileDir(profileId);
+  const allowedBasenames = buildAllowedBrowserBasenames(detected);
+  const lockState = await discoverProfileLockState(profileDir, { allowedBasenames });
+
+  if (lockState.status === 'stale_lock') {
+    cleanupProfileLockFiles(profileDir);
+  } else if (lockState.status === 'occupied') {
+    // 场景 A：单个已核验活受管主进程 + 存在有效 DevToolsActivePort → 校验监听端口归属并探测模式
+    if (lockState.processes.length === 1 && lockState.devToolsPort) {
+      const proc = lockState.processes[0];
+      const dtPort = lockState.devToolsPort;
+      const protectedPorts = buildProtectedPortSet({ appPort: appServerPort });
+      if (dtPort.port !== 9222 && !protectedPorts.has(dtPort.port)) {
+        const portOwn = await verifyListeningPortOwnership(dtPort.port, proc.pid, 0);
+        if (portOwn?.ok) {
+          const listenHost = portOwn.listenHost || '127.0.0.1';
+          let verJson = null;
+          let ws = null;
+          try {
+            verJson = await fetchJsonVersionStrict(listenHost, dtPort.port, dtPort.wsPath);
+            ws = await openCdpWebSocket(listenHost, dtPort.port, dtPort.wsPath);
+          } catch {
+            try { ws?.close(); } catch { /* ignore */ }
+            ws = null;
+          }
+
+          if (ws && verJson) {
+            const uaBag = `${verJson['User-Agent'] || ''} ${verJson.Browser || ''}`;
+            const existingMode = /HeadlessChrome/i.test(uaBag) ? 'embedded' : 'window';
+            const takenInst = new ManagedBrowserInstance({
+              profileId,
+              kernelKind: kernel.kind,
+              child: null,
+              pid: proc.pid,
+              ownerProcInfo: proc,
+              profileDir,
+              allowedBasenames,
+              ws,
+              debugPort: dtPort.port,
+              listenHost,
+              displayMode: existingMode,
+              launchedKeychainMode: keychainMode,
+            });
+            takenInst.suppressTabEvents = true;
+            await takenInst.initAutoAttach();
+
+            if (existingMode === desiredMode) {
+              // 分支 A1：同模式直接接管 + 审计并强销毁违规页
+              await auditAndCleanTabs(takenInst);
+              takenInst.suppressTabEvents = false;
+              return { inst: takenInst, takenOver: true };
+            }
+
+            // 分支 A2：异模式优雅提取合法标签页与 Session Cookie → 关闭旧进程 → 按目标模式拉起恢复（takenOver: false）
+            const sessionCookies = [];
+            try {
+              const { kept, origActiveId } = await snapshotValidTabsForMigration(takenInst);
+              const collected = await collectSessionCookies(takenInst);
+              sessionCookies.push(...collected);
+              await takenInst.closeGracefully();
+              cleanupProfileLockFiles(profileDir);
+              if (profileOp.pendingClose) {
+                return { inst: null, takenOver: false, cancelled: true };
+              }
+              const newInst = await spawnAndAttachBrowser({
+                profileId,
+                kernel,
+                keychainMode,
+                mode: desiredMode,
+                allowedBasenames,
+                suppressTabEvents: true,
+              });
+              await restoreSessionCookiesTolerant(newInst, sessionCookies);
+              const restored = await restoreTabsIntoInstance(newInst, kept, origActiveId, () => profileOp.pendingClose);
+              if (restored.cancelled) {
+                return { inst: newInst, takenOver: false, cancelled: true };
+              }
+              newInst.suppressTabEvents = false;
+              return { inst: newInst, takenOver: false };
+            } finally {
+              zeroOutCookies(sessionCookies);
+            }
+          }
+        }
+      }
+    }
+
+    // 场景 B：无有效调试端口或多个残留受管进程 → 循环逐一安全回收 + 白名单清锁
+    for (const proc of lockState.processes) {
+      const res = await terminateVerifiedProfileProcess(proc, profileDir, {
+        allowedBasenames,
+        gracefulTimeoutMs: GRACEFUL_CLOSE_TIMEOUT_MS,
+        forceKillWaitMs: FORCE_KILL_WAIT_MS,
+      });
+      if (!res.exited) {
+        throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '残留受管浏览器进程未能安全退出，拒绝强行覆写档案目录');
+      }
+    }
+    cleanupProfileLockFiles(profileDir);
+  }
+
+  if (profileOp.pendingClose) {
+    return { inst: null, takenOver: false, cancelled: true };
+  }
+
+  const inst = await spawnAndAttachBrowser({
+    profileId,
+    kernel,
+    keychainMode,
+    mode: desiredMode,
+    allowedBasenames,
+  });
+  return { inst, takenOver: false };
+}
+
 export async function launchManagedBrowser(body = {}) {
   if (!isPlainObject(body)) {
     throw new ManagedBrowserError(400, 'MB_INVALID_INPUT', '请求体必须为对象');
   }
   rejectCustomBinaryFields(body);
   const profileId = assertProfileId(body.profileId);
+  const requestedMode = assertBrowserMode(body.mode, { required: false, defaultMode: null });
+  const desiredMode = requestedMode || 'embedded';
 
   let normalizedUrl = null;
   if (body.url !== undefined && body.url !== null && body.url !== '') {
-    const check = await checkTargetUrl(body.url, { appPort: appServerPort });
+    const check = await checkTargetUrl(body.url, {
+      appPort: appServerPort,
+      extraProtectedPorts: getActiveManagedBrowserDebugPorts(),
+    });
     if (!check.ok) {
       throw new ManagedBrowserError(check.status, check.code, check.error);
     }
     normalizedUrl = check.normalized;
   }
 
-  // ── 同步槽位判定与抢占（在进入任何 await 前完成，消除竞态覆盖）──
-  if (activeInstance && !activeInstance.closed) {
-    if (activeInstance.profileId !== profileId) {
+  // closing 态循环等待收束后重抢槽位
+  while (profileOp.state === 'closing' && profileOp.closingPromise) {
+    await profileOp.closingPromise.catch(() => {});
+  }
+
+  // ── 同步全状态槽位判定与抢占 ────────────────────────────────────────────────
+  if (profileOp.state === 'running' && activeInstance && !activeInstance.closed) {
+    if (profileOp.profileId !== profileId) {
       throw new ManagedBrowserError(409, 'MB_INSTANCE_LIMIT_REACHED', '已存在另一档案的运行中工作浏览器实例（V1 限制单实例）');
+    }
+    if (requestedMode !== null && requestedMode !== activeInstance.displayMode) {
+      throw new ManagedBrowserError(
+        409,
+        'MB_MODE_MISMATCH',
+        `当前浏览器运行在 ${activeInstance.displayMode} 模式，与请求的 ${requestedMode} 不一致，请调用 switch-mode 切换`,
+      );
     }
     if (normalizedUrl && normalizedUrl !== 'about:blank') {
       await activeInstance.navigateTab(null, normalizedUrl);
@@ -2672,6 +3653,8 @@ export async function launchManagedBrowser(body = {}) {
       ok: true,
       profileId,
       alreadyRunning: true,
+      takenOver: false,
+      mode: activeInstance.displayMode,
       pid: activeInstance.pid,
       kernelKind: activeInstance.kernelKind,
       debugReady: true,
@@ -2679,79 +3662,326 @@ export async function launchManagedBrowser(body = {}) {
     };
   }
 
-  if (launchingSlot) {
-    if (launchingSlot.profileId !== profileId) {
+  if (profileOp.state === 'switching') {
+    if (profileOp.profileId !== profileId) {
+      throw new ManagedBrowserError(409, 'MB_INSTANCE_LIMIT_REACHED', '已有另一档案的浏览器实例正在切换模式中');
+    }
+    throw new ManagedBrowserError(409, 'MB_MODE_SWITCH_IN_PROGRESS', '该档案浏览器正在切换显示模式，请稍候');
+  }
+
+  if (profileOp.state === 'launching' && profileOp.opPromise) {
+    if (profileOp.profileId !== profileId) {
       throw new ManagedBrowserError(409, 'MB_INSTANCE_LIMIT_REACHED', '已有另一档案的浏览器实例正在启动中');
     }
-    if (normalizedUrl && launchingSlot.initialUrl && normalizedUrl !== launchingSlot.initialUrl) {
-      throw new ManagedBrowserError(409, 'MB_LAUNCH_IN_PROGRESS', '该档案正在启动中，不能以不同初始 URL 重复发起启动');
+    const urlCompatible = normalizedUrl === null || normalizedUrl === profileOp.initialUrl;
+    const modeCompatible = requestedMode === null || requestedMode === profileOp.targetMode;
+    if (!urlCompatible || !modeCompatible) {
+      throw new ManagedBrowserError(409, 'MB_LAUNCH_IN_PROGRESS', '该档案正在启动中，请待启动完成后再执行导航或切换模式');
     }
-    if (normalizedUrl && !launchingSlot.initialUrl) {
-      throw new ManagedBrowserError(409, 'MB_LAUNCH_IN_PROGRESS', '该档案正在启动中，请待启动完成后再执行导航');
-    }
-    const joined = await launchingSlot.promise;
+    const joined = await profileOp.opPromise;
     return { ...joined, alreadyRunning: true };
   }
 
-  const slot = {
-    profileId,
-    initialUrl: normalizedUrl,
-    promise: null,
-  };
+  // 同步抢占 launching 状态
+  profileOp.state = 'launching';
+  profileOp.profileId = profileId;
+  profileOp.initialUrl = normalizedUrl;
+  profileOp.targetMode = desiredMode;
+  profileOp.pendingClose = false;
 
-  slot.promise = (async () => {
-    const detected = await detectBrowsers();
-    if (!detected.kernel.available || !detected.kernel._binaryPath) {
-      throw new ManagedBrowserError(409, 'MB_KERNEL_MISSING', '未检测到通过权威验签的 Chrome/Edge 或受管 Chromium 内核');
-    }
-    const settings = getManagedBrowserSettings();
-    const inst = await spawnAndAttachBrowser({
-      profileId,
-      kernel: detected.kernel,
-      keychainMode: settings.keychainMode,
-    });
-    activeInstance = inst;
-    settingsRestartRequired = false;
-
-    if (normalizedUrl && normalizedUrl !== 'about:blank') {
-      try {
-        await inst.markInitialBlankPlaceholder(null);
-        await inst.navigateTab(null, normalizedUrl);
-      } catch (navErr) {
-        // 启动后首次导航失败（如 302 SSRF 拦截）仍返回错误码并保证页面处于 about:blank
-        throw navErr;
+  let createdInst = null;
+  const opPromise = (async () => {
+    try {
+      const detected = await detectBrowsers();
+      if (!detected.kernel.available || !detected.kernel._binaryPath) {
+        throw new ManagedBrowserError(409, 'MB_KERNEL_MISSING', '未检测到通过权威验签的 Chrome/Edge 或受管 Chromium 内核');
       }
-    }
+      if (profileOp.pendingClose) {
+        transitionToClosingSync(profileId, []);
+        throw new ManagedBrowserError(409, 'MB_LAUNCH_CANCELLED', '启动过程已被并发关闭请求取消');
+      }
 
+      const settings = getManagedBrowserSettings();
+      const { inst, takenOver, cancelled } = await prepareOrTakeOverAndLaunch({
+        profileId,
+        desiredMode,
+        kernel: detected.kernel,
+        detected,
+        keychainMode: settings.keychainMode,
+      });
+      createdInst = inst;
+
+      if (cancelled || profileOp.pendingClose) {
+        transitionToClosingSync(profileId, createdInst ? [createdInst] : []);
+        throw new ManagedBrowserError(409, 'MB_LAUNCH_CANCELLED', '启动过程已被并发关闭请求取消');
+      }
+
+      // 最后原子提交点：先提交为 running，再按需执行初始导航
+      createdInst.epoch = ++nextInstanceEpoch;
+      activeInstance = createdInst;
+      currentEpoch = createdInst.epoch;
+      profileOp.state = 'running';
+      profileOp.opPromise = null;
+      profileOp.initialUrl = null;
+      profileOp.targetMode = null;
+      settingsRestartRequired = false;
+
+      if (normalizedUrl && normalizedUrl !== 'about:blank') {
+        try {
+          await createdInst.markInitialBlankPlaceholder(null);
+          await createdInst.navigateTab(null, normalizedUrl);
+        } catch (navErr) {
+          throw navErr;
+        }
+      }
+
+      return {
+        ok: true,
+        profileId,
+        alreadyRunning: false,
+        takenOver: Boolean(takenOver),
+        mode: createdInst.displayMode,
+        pid: createdInst.pid,
+        kernelKind: createdInst.kernelKind,
+        debugReady: true,
+        tabCount: createdInst.tabs.size,
+      };
+    } catch (err) {
+      if (profileOp.state === 'launching' && profileOp.opPromise === opPromise) {
+        if (profileOp.pendingClose) {
+          transitionToClosingSync(profileId, createdInst ? [createdInst] : []);
+          if (err instanceof ManagedBrowserError && err.code === 'MB_LAUNCH_CANCELLED') throw err;
+          throw new ManagedBrowserError(409, 'MB_LAUNCH_CANCELLED', '启动过程已被并发关闭请求取消');
+        }
+        if (createdInst && activeInstance !== createdInst) {
+          await createdInst.closeGracefully().catch(() => {});
+        }
+        profileOp.state = 'idle';
+        profileOp.profileId = null;
+        profileOp.opPromise = null;
+        profileOp.initialUrl = null;
+        profileOp.targetMode = null;
+        profileOp.pendingClose = false;
+      }
+      throw err;
+    }
+  })();
+
+  profileOp.opPromise = opPromise;
+  return await opPromise;
+}
+
+export async function switchManagedBrowserMode(body = {}) {
+  if (!isPlainObject(body)) {
+    throw new ManagedBrowserError(400, 'MB_INVALID_INPUT', '请求体必须为对象');
+  }
+  const profileId = assertProfileId(body.profileId);
+  const targetMode = assertBrowserMode(body.mode, { required: true });
+
+  if (profileOp.state === 'launching' && profileOp.profileId === profileId) {
+    throw new ManagedBrowserError(409, 'MB_LAUNCH_IN_PROGRESS', '专属工作浏览器正在启动中，尚无法切换模式');
+  }
+  if (profileOp.state === 'switching' && profileOp.profileId === profileId) {
+    throw new ManagedBrowserError(409, 'MB_MODE_SWITCH_IN_PROGRESS', '专属工作浏览器正在切换显示模式，禁止并发重入');
+  }
+  if (profileOp.state !== 'running' || !activeInstance || activeInstance.closed || activeInstance.profileId !== profileId) {
+    throw new ManagedBrowserError(409, 'MB_BROWSER_NOT_RUNNING', '专属工作浏览器尚未运行');
+  }
+
+  if (activeInstance.displayMode === targetMode) {
     return {
       ok: true,
       profileId,
-      alreadyRunning: false,
-      pid: inst.pid,
-      kernelKind: inst.kernelKind,
-      debugReady: true,
-      tabCount: inst.tabs.size,
+      mode: targetMode,
+      switched: false,
+      pid: activeInstance.pid,
+      tabCount: activeInstance.tabs.size,
+      activeTabId: activeInstance.activeTabId,
+      tabIdMap: {},
     };
-  })().finally(() => {
-    if (launchingSlot === slot) launchingSlot = null;
-  });
+  }
 
-  launchingSlot = slot;
-  return await slot.promise;
+  // 同步抢占 switching：置 intentionalSwitch 隔离旧退出事件，清空票据池，广播 mode_switching
+  const oldInst = activeInstance;
+  oldInst.intentionalSwitch = true;
+  profileOp.state = 'switching';
+  profileOp.targetMode = targetMode;
+  profileOp.pendingClose = false;
+  canvasBridge?.onClearProfileTickets?.(profileId);
+  canvasBridge?.onModeSwitching?.(profileId, targetMode);
+
+  let newInst = null;
+  const sessionCookies = [];
+
+  const opPromise = (async () => {
+    try {
+      // 1) 采集旧标签页列表、原激活页、内存注释快照与 Session Cookies
+      const { kept, origActiveId } = await snapshotValidTabsForMigration(oldInst);
+      const oldAnnotationsSnapshot = new Map();
+      for (const [tid, st] of oldInst.annotationsByTab.entries()) {
+        if (st && Array.isArray(st.items) && st.items.length > 0) {
+          oldAnnotationsSnapshot.set(tid, {
+            items: st.items.map((it) => ({ ...it })),
+            modeActive: Boolean(st.modeActive),
+            staleUrl: Boolean(st.staleUrl),
+            baseUrl: st.baseUrl || null,
+          });
+        }
+      }
+      const collected = await collectSessionCookies(oldInst);
+      sessionCookies.push(...collected);
+
+      // 2) 优雅关闭旧进程（轮询退出确保释放 SingletonLock）
+      await oldInst.closeGracefully();
+
+      if (profileOp.pendingClose) {
+        transitionToClosingSync(profileId, [oldInst]);
+        throw new ManagedBrowserError(409, 'MB_MODE_SWITCH_CANCELLED', '模式切换已被并发关闭请求取消');
+      }
+
+      const detected = await detectBrowsers();
+      if (!detected.kernel.available || !detected.kernel._binaryPath) {
+        throw new ManagedBrowserError(502, 'MB_MODE_SWITCH_FAILED', '未检测到可用浏览器内核，模式切换失败');
+      }
+      const allowedBasenames = buildAllowedBrowserBasenames(detected);
+      const settings = getManagedBrowserSettings();
+      const profileDir = managedProfileDir(profileId);
+      cleanupProfileLockFiles(profileDir);
+
+      // 3) 拉起目标模式新实例（切换期间静默切页广播）
+      newInst = await spawnAndAttachBrowser({
+        profileId,
+        kernel: detected.kernel,
+        keychainMode: settings.keychainMode,
+        mode: targetMode,
+        allowedBasenames,
+        suppressTabEvents: true,
+      });
+
+      if (profileOp.pendingClose) {
+        transitionToClosingSync(profileId, [newInst, oldInst]);
+        throw new ManagedBrowserError(409, 'MB_MODE_SWITCH_CANCELLED', '模式切换已被并发关闭请求取消');
+      }
+
+      // 4) 逐条容错写回 Session Cookies
+      await restoreSessionCookiesTolerant(newInst, sessionCookies);
+
+      // 5) 按原顺序恢复标签页与原激活页，构造 tabIdMap（无 "null" 键）
+      const restored = await restoreTabsIntoInstance(newInst, kept, origActiveId, () => profileOp.pendingClose);
+      if (restored.cancelled || profileOp.pendingClose) {
+        transitionToClosingSync(profileId, [newInst, oldInst]);
+        throw new ManagedBrowserError(409, 'MB_MODE_SWITCH_CANCELLED', '模式切换已被并发关闭请求取消');
+      }
+
+      // 6) 迁移后端内存 annotationsByTab（r331b 独立窗兼容）
+      for (const [oldTid, annState] of oldAnnotationsSnapshot.entries()) {
+        const mappedTid = restored.tabIdMap[oldTid];
+        if (mappedTid && newInst.tabs.has(mappedTid)) {
+          newInst.annotationsByTab.set(mappedTid, annState);
+        }
+      }
+
+      // 7) 最后原子提交点
+      newInst.suppressTabEvents = false;
+      newInst.epoch = ++nextInstanceEpoch;
+      activeInstance = newInst;
+      currentEpoch = newInst.epoch;
+      profileOp.state = 'running';
+      profileOp.targetMode = null;
+      profileOp.opPromise = null;
+      settingsRestartRequired = false;
+
+      if (targetMode === 'window') {
+        void focusManagedBrowser(profileId).catch(() => {});
+      }
+
+      const tabs = await newInst.listTabs();
+      canvasBridge?.onModeSwitched?.(profileId, {
+        mode: targetMode,
+        tabId: restored.restoredActiveTabId,
+        tabIdMap: restored.tabIdMap,
+        tabs,
+      });
+
+      return {
+        ok: true,
+        profileId,
+        mode: targetMode,
+        switched: true,
+        pid: newInst.pid,
+        tabCount: newInst.tabs.size,
+        activeTabId: restored.restoredActiveTabId,
+        tabIdMap: restored.tabIdMap,
+      };
+    } catch (err) {
+      if (err instanceof ManagedBrowserError && err.code === 'MB_MODE_SWITCH_CANCELLED') {
+        throw err;
+      }
+      if (profileOp.pendingClose) {
+        transitionToClosingSync(profileId, [newInst, oldInst].filter(Boolean));
+        throw new ManagedBrowserError(409, 'MB_MODE_SWITCH_CANCELLED', '模式切换已被并发关闭请求取消');
+      }
+
+      // 失败回滚固定 4 步顺序：① mode_switch_failed → ② 清理残留并归 idle → ③ 清票据池 → ④ 4410 断画布
+      const errMsg = err?.message || '切换浏览器显示模式失败';
+      canvasBridge?.onModeSwitchFailed?.(profileId, {
+        targetMode,
+        code: 'MB_MODE_SWITCH_FAILED',
+        error: errMsg,
+      });
+      if (newInst) await newInst.closeGracefully().catch(() => {});
+      await oldInst.closeGracefully().catch(() => {});
+      activeInstance = null;
+      profileOp.state = 'idle';
+      profileOp.profileId = null;
+      profileOp.targetMode = null;
+      profileOp.opPromise = null;
+      profileOp.pendingClose = false;
+      settingsRestartRequired = false;
+      canvasBridge?.onClearProfileTickets?.(profileId);
+      canvasBridge?.onInstanceClosed?.(profileId, 'mode_switch_failed');
+
+      throw new ManagedBrowserError(502, 'MB_MODE_SWITCH_FAILED', errMsg);
+    } finally {
+      zeroOutCookies(sessionCookies);
+    }
+  })();
+
+  profileOp.opPromise = opPromise;
+  return await opPromise;
 }
 
 export async function closeManagedBrowser(profileIdRaw = 'default') {
   const profileId = assertProfileId(profileIdRaw);
-  if (launchingSlot && launchingSlot.profileId === profileId) {
-    try { await launchingSlot.promise; } catch { /* ignore */ }
-  }
-  if (!activeInstance || activeInstance.closed || activeInstance.profileId !== profileId) {
+  // 首行归属校验：不匹配当前活跃/过渡档案直接幂等返回 closed: false，绝不误关其他档案
+  if (profileOp.state === 'idle' || profileOp.profileId !== profileId) {
     return { ok: true, profileId, closed: false };
   }
-  const inst = activeInstance;
-  activeInstance = null;
-  await inst.closeGracefully();
-  settingsRestartRequired = false;
+
+  if (profileOp.state === 'closing' && profileOp.closingPromise) {
+    await profileOp.closingPromise.catch(() => {});
+    return { ok: true, profileId, closed: true };
+  }
+
+  if (profileOp.state === 'launching' || profileOp.state === 'switching') {
+    profileOp.pendingClose = true;
+    const waitOp = profileOp.opPromise;
+    if (waitOp) {
+      await waitOp.catch(() => {});
+    }
+    if (profileOp.closingPromise) {
+      await profileOp.closingPromise.catch(() => {});
+    } else if (profileOp.state === 'running' && profileOp.profileId === profileId && activeInstance) {
+      // 极端情况：opPromise 恰在置位前完成原子提交
+      const p = transitionToClosingSync(profileId, [activeInstance]);
+      await p.catch(() => {});
+    }
+    return { ok: true, profileId, closed: true };
+  }
+
+  // running 态：同步原子转入 closing
+  const p = transitionToClosingSync(profileId, activeInstance ? [activeInstance] : []);
+  await p.catch(() => {});
   return { ok: true, profileId, closed: true };
 }
 
@@ -2801,6 +4031,9 @@ export function buildWinFocusPowershellCommand() {
 
 export async function focusManagedBrowser(profileIdRaw = 'default') {
   const inst = getActiveInstanceForProfile(profileIdRaw);
+  if (inst.displayMode === 'embedded') {
+    return { ok: true, focused: false, reason: 'foreground_blocked' };
+  }
   const pid = inst.pid;
 
   if (process.platform === 'darwin') {
@@ -2857,7 +4090,19 @@ export async function getManagedBrowserStatus({ profileId = 'default', runtimeSt
   }
   const runningBrowsers = await listRunningExternalBrowsers({ excludePids });
 
-  const instRunning = Boolean(activeInstance && !activeInstance.closed && activeInstance.profileId === pid);
+  const isSameProfile = profileOp.profileId === pid;
+  const instState = isSameProfile ? profileOp.state : 'idle';
+  const instSwitching = Boolean(isSameProfile && profileOp.state === 'switching');
+  const instRunning = Boolean(
+    isSameProfile
+    && (
+      instSwitching
+      || (profileOp.state === 'running' && activeInstance && !activeInstance.closed)
+    ),
+  );
+  const instDebugReady = Boolean(isSameProfile && profileOp.state === 'running' && activeInstance && !activeInstance.closed);
+  const instMode = instRunning ? (activeInstance?.displayMode || null) : null;
+  const instTargetMode = instSwitching ? (profileOp.targetMode || null) : null;
   const { _binaryPath, ...pubKernel } = detected.kernel;
 
   const platformHint = process.platform === 'darwin'
@@ -2872,9 +4117,12 @@ export async function getManagedBrowserStatus({ profileId = 'default', runtimeSt
     profileId: pid,
     kernel: pubKernel,
     instance: {
+      state: instState,
       running: instRunning,
+      mode: instMode,
+      targetMode: instTargetMode,
       pid: instRunning ? activeInstance.pid : null,
-      debugReady: instRunning,
+      debugReady: instDebugReady,
       tabCount: instRunning ? activeInstance.tabs.size : 0,
       startedAt: instRunning ? activeInstance.startedAt : null,
     },
@@ -3106,11 +4354,14 @@ export async function shutdownManagedBrowser() {
   }
   mcpTokenMap.clear();
   mcpTokenLookup.clear();
-  if (activeInstance && !activeInstance.closed) {
+  if (profileOp.state !== 'idle' && profileOp.profileId) {
+    await closeManagedBrowser(profileOp.profileId).catch(() => {});
+  } else if (activeInstance && !activeInstance.closed) {
     const inst = activeInstance;
     activeInstance = null;
     await inst.closeGracefully().catch(() => {});
   }
+  trackedDebugPorts.clear();
 }
 
 let mbSessionHookInstalled = false;

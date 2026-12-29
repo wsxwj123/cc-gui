@@ -34,6 +34,7 @@ import {
   startRuntimeDownload,
 } from '../services/managed-browser-downloader.js';
 import {
+  assertProfileNotInTransition,
   closeManagedBrowser,
   focusManagedBrowser,
   generateHandoff,
@@ -43,9 +44,11 @@ import {
   isAnyManagedBrowserRunning,
   isProfileRunning,
   launchManagedBrowser,
+  switchManagedBrowserMode,
   updateManagedBrowserSettings,
   verifyManagedBrowserMcpToken,
 } from '../services/managed-browser-controller.js';
+import { issueCanvasTicket } from '../services/managed-browser-canvas-ws.js';
 
 const DEFAULT_BODY_LIMIT = 8 * 1024;           // 8 KiB
 const ANNOTATIONS_POST_LIMIT = 12 * 1024;      // 12 KiB
@@ -61,6 +64,21 @@ const TAURI_EXEMPT_ENDPOINTS = new Set([
   'POST:/api/managed-browser/runtime/cancel',
   'POST:/api/managed-browser/close',
 ]);
+
+const PROXY_MARKER_HEADERS = [
+  'cf-connecting-ip',
+  'cf-ray',
+  'cf-visitor',
+  'cf-ipcountry',
+  'x-forwarded-for',
+  'x-real-ip',
+  'forwarded',
+];
+
+function hasEdgeProxyMarkerHeaders(req) {
+  const headers = req?.headers || {};
+  return PROXY_MARKER_HEADERS.some((h) => headers[h] !== undefined);
+}
 
 function countHeaderOccurrences(rawHeaders, lowerName) {
   if (!Array.isArray(rawHeaders)) return 0;
@@ -106,8 +124,8 @@ export function managedBrowserPreGate(req, res, next) {
     }
   }
 
-  // 2) 本机回环专属门禁（严禁非回环 / 公网隧道）
-  if (!isLocalReq(req)) {
+  // 2) 本机回环专属门禁（严禁非回环 / 公网隧道 / 附带边缘代理标记头）
+  if (!isLocalReq(req) || hasEdgeProxyMarkerHeaders(req)) {
     return res.status(403).json({
       ok: false,
       code: 'MB_LOCAL_ONLY',
@@ -346,6 +364,18 @@ router.post('/managed-browser/launch', json8k, wrap(async (req, res) => {
   res.json(await launchManagedBrowser(req.body));
 }));
 
+router.post('/managed-browser/switch-mode', json8k, wrap(async (req, res) => {
+  res.json(await switchManagedBrowserMode(req.body));
+}));
+
+router.post('/managed-browser/canvas/ticket', json8k, wrap(async (req, res) => {
+  const origin = typeof req.headers?.origin === 'string' ? req.headers.origin : '';
+  res.json(issueCanvasTicket({
+    profileId: req.body?.profileId,
+    origin,
+  }));
+}));
+
 router.post('/managed-browser/focus', json8k, wrap(async (req, res) => {
   res.json(await focusManagedBrowser(req.body.profileId));
 }));
@@ -356,6 +386,7 @@ router.post('/managed-browser/close', json8k, wrap(async (req, res) => {
 
 router.get('/managed-browser/tabs', wrap(async (req, res) => {
   const profileId = assertProfileId(req.query.profileId);
+  assertProfileNotInTransition(profileId);
   if (!isProfileRunning(profileId)) {
     return res.json({ ok: true, running: false, tabs: [] });
   }

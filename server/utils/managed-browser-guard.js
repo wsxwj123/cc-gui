@@ -343,7 +343,9 @@ const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
 /** 解析各种非标准 IPv4 表示（十进制整数 / 八进制 / 十六进制 / 短写 127.1）为标准 4 字节数组。 */
 export function parseIpv4Flexible(rawHost) {
   if (typeof rawHost !== 'string' || !rawHost) return null;
-  const host = rawHost.trim().toLowerCase().replace(/\.+$/, '');
+  let host = rawHost.trim().toLowerCase();
+  if (!host || host.startsWith('.') || host.includes('..')) return null;
+  if (host.endsWith('.')) host = host.slice(0, -1);
   if (!host || !/^[0-9a-fx.]+$/.test(host)) return null;
   const parts = host.split('.');
   if (parts.length < 1 || parts.length > 4) return null;
@@ -568,8 +570,9 @@ export function validateUrlSyntax(rawUrl, { allowAboutBlank = true, allowWs = fa
   }
 
   // 原始 host（用于在 WHATWG URL parser 之前保留非标形式以做复核）
+  const isBracketedIpv6 = rawAuthority.startsWith('[');
   let rawHost = rawAuthority;
-  if (rawAuthority.startsWith('[')) {
+  if (isBracketedIpv6) {
     const endBracket = rawAuthority.indexOf(']');
     if (endBracket < 0) {
       return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: 'IPv6 主机地址缺少闭合括号' };
@@ -579,8 +582,26 @@ export function validateUrlSyntax(rawUrl, { allowAboutBlank = true, allowWs = fa
     rawHost = rawAuthority.slice(0, colonIdx);
   }
 
-  const normalizedHost = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
-  if (!normalizedHost) {
+  // 非 IPv6 主机名拒绝连续点（..）与空标签（如 .localhost），先剥离末尾单个根点 '.' 再判定
+  let cleanRawHost = rawHost.toLowerCase();
+  let cleanNormHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!isBracketedIpv6) {
+    if (!cleanRawHost || cleanRawHost.startsWith('.') || cleanRawHost.includes('..')) {
+      return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: '目标主机名格式无效（不允许连续点或空标签）' };
+    }
+    if (cleanRawHost.endsWith('.')) cleanRawHost = cleanRawHost.slice(0, -1);
+    if (!cleanRawHost || cleanRawHost.endsWith('.')) {
+      return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: '目标主机名不能为空' };
+    }
+
+    if (!cleanNormHost || cleanNormHost.startsWith('.') || cleanNormHost.includes('..')) {
+      return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: '目标主机名格式无效（不允许连续点或空标签）' };
+    }
+    if (cleanNormHost.endsWith('.')) cleanNormHost = cleanNormHost.slice(0, -1);
+    if (!cleanNormHost || cleanNormHost.endsWith('.')) {
+      return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: '目标主机名不能为空' };
+    }
+  } else if (!cleanNormHost) {
     return { ok: false, status: 400, code: 'MB_URL_FORBIDDEN', error: '目标主机名不能为空' };
   }
 
@@ -588,9 +609,10 @@ export function validateUrlSyntax(rawUrl, { allowAboutBlank = true, allowWs = fa
     ok: true,
     isAboutBlank: false,
     url: parsed,
+    protocol: parsed.protocol,
     normalized: parsed.href,
-    hostname: normalizedHost,
-    rawHost: rawHost.replace(/\.+$/, '').toLowerCase(),
+    hostname: cleanNormHost,
+    rawHost: cleanRawHost,
     port: effectivePort,
   };
 }
@@ -632,16 +654,27 @@ export async function lookupWithTimeout(hostname, timeoutMs = DNS_TIMEOUT_MS) {
   }
 }
 
-export function isIpKindBlockedForTarget(kind, port, protectedPorts) {
-  if (kind === 'metadata') return true;
-  if (kind === 'loopback' || kind === 'unspecified') {
-    return protectedPorts.has(port);
+export function defaultPortForProtocol(protocol) {
+  return (protocol === 'https:' || protocol === 'wss:') ? 443 : 80;
+}
+
+export function isLoopbackPortBlocked(port, protocol, protectedPorts) {
+  if (protectedPorts && protectedPorts.has(port)) return true;
+  const defPort = defaultPortForProtocol(protocol);
+  if (port < 1024 && port !== defPort) return true;
+  return false;
+}
+
+export function isIpKindBlockedForTarget(kind, port, protectedPorts, protocol = 'http:') {
+  if (kind === 'metadata' || kind === 'unspecified') return true;
+  if (kind === 'loopback') {
+    return isLoopbackPortBlocked(port, protocol, protectedPorts);
   }
   return false;
 }
 
 /**
- * 完整发包前 URL 与自我 SSRF 校验（协议、端口 0、*.localhost、全形态 IP、3s DNS 解析与云元数据）。
+ * 完整发包前 URL 与自我 SSRF 校验（协议、端口 0、*.localhost、尾随根点、全形态 IP/6to4、回环特权端口、3s DNS 解析与云元数据）。
  */
 export async function checkTargetUrl(rawUrl, {
   appPort = null,
@@ -655,12 +688,12 @@ export async function checkTargetUrl(rawUrl, {
   if (syntax.isAboutBlank) return syntax;
 
   const protectedPorts = buildProtectedPortSet({ appPort, extraPorts: extraProtectedPorts });
-  const { hostname, rawHost, port } = syntax;
+  const { hostname, rawHost, port, protocol } = syntax;
 
-  // 1) localhost 与全部 *.localhost 子域归入回环族
+  // 1) localhost 与全部 *.localhost 子域归入回环族（已剥离尾随单个根点）
   if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
-    if (protectedPorts.has(port)) {
-      return { ok: false, status: 403, code: 'MB_TARGET_FORBIDDEN', error: `禁止访问受保护的本地端口 (${port})` };
+    if (isLoopbackPortBlocked(port, protocol, protectedPorts)) {
+      return { ok: false, status: 403, code: 'MB_TARGET_FORBIDDEN', error: `禁止访问受保护或受限本地端口 (${port})` };
     }
     return syntax;
   }
@@ -670,7 +703,7 @@ export async function checkTargetUrl(rawUrl, {
   const normKind = classifyIpAddress(hostname);
   const ipKind = rawKind || normKind;
   if (ipKind) {
-    if (isIpKindBlockedForTarget(ipKind, port, protectedPorts)) {
+    if (isIpKindBlockedForTarget(ipKind, port, protectedPorts, protocol)) {
       return { ok: false, status: 403, code: 'MB_TARGET_FORBIDDEN', error: '目标地址受安全策略禁止访问' };
     }
     return syntax;
@@ -688,7 +721,7 @@ export async function checkTargetUrl(rawUrl, {
   }
   for (const rec of records) {
     const k = classifyIpAddress(rec?.address);
-    if (!k || isIpKindBlockedForTarget(k, port, protectedPorts)) {
+    if (!k || isIpKindBlockedForTarget(k, port, protectedPorts, protocol)) {
       return { ok: false, status: 403, code: 'MB_TARGET_FORBIDDEN', error: '目标域名解析结果命中受禁地址或受保护端口' };
     }
   }

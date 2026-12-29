@@ -1,7 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
-  AppWindow,
   BarChart3,
   BookText,
   Bot,
@@ -46,7 +45,6 @@ const PANEL_ICONS = Object.freeze({
   market: Package,
   automations: Clock,
   artifacts: Layers,
-  preview: AppWindow,
   browser: Globe,
   settings: Settings,
 });
@@ -349,10 +347,10 @@ export function RightPanelHeader({
       <div className="flex items-center gap-1.5 min-w-0 flex-1">
         <Icon size={14} className="text-accent shrink-0" />
         <span
-          className={`text-xs font-medium text-ink font-body truncate ${panelId === 'preview' ? 'min-w-0 flex-1' : 'shrink-0 max-w-[96px]'}`}
+          className={`text-xs font-medium text-ink font-body truncate ${panelId === 'browser' ? 'min-w-0 flex-1' : 'shrink-0 max-w-[96px]'}`}
           title={meta?.label || meta?.shortLabel || panelId}
         >
-          {panelId === 'preview' ? (meta?.label || '网页预览（本地开发服务）') : (meta?.shortLabel || meta?.label || panelId)}
+          {panelId === 'browser' ? (meta?.label || '浏览器') : (meta?.shortLabel || meta?.label || panelId)}
         </span>
 
         <span
@@ -361,7 +359,7 @@ export function RightPanelHeader({
           data-scope-locked={isLocked && projectScoped ? '1' : '0'}
           title={scopeTitle}
           className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-control text-[0.75rem] font-body truncate ${
-            panelId === 'preview' ? 'shrink-0' : 'min-w-0 flex-1 max-w-[180px]'
+            panelId === 'browser' ? 'shrink-0' : 'min-w-0 flex-1 max-w-[180px]'
           } ${
             projectScoped && isLocked
               ? 'bg-accent-subtle text-accent'

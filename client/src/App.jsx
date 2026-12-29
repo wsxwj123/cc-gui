@@ -186,6 +186,7 @@ import { NarrowPaneTabBar } from './components/NarrowPaneTabBar.jsx';
 import {
   canExpandPanelToMain,
   equalizeAdjacentPaneWeights,
+  normalizePanelId,
   readPaneWeightsForCount,
   writePaneWeightsForCount,
 } from './utils/layoutBudget.js';
@@ -201,16 +202,23 @@ import { relativeOffsetTop } from './utils/markdownToc.js';
 const ArtifactsPanel = React.lazy(() =>
   import('./components/ArtifactsPanel.jsx').then((m) => ({ default: m.ArtifactsPanel })),
 );
-// r331: 懒加载右侧本地网页预览与统一 1A 元素评论面板。
-const WebPreviewPanel = React.lazy(() =>
-  import('./components/WebPreviewPanel.jsx').then((m) => ({ default: m.WebPreviewPanel })),
-);
 import {
   hasPendingPreviewAnnotations,
   hasActivePreviewSession,
   destroyActivePreviewSession,
 } from './utils/webPreviewSessionState.js';
-// r331b: 懒加载工作浏览器控制台面板，保持首屏主 chunk 轻量。
+import {
+  classifyBrowserUrl,
+  isLocalBrowserClient,
+  isValidOpenBrowserMode,
+} from './utils/browserUrlRouter.js';
+import {
+  enqueueBrowserOpenRequest,
+  hasAnyPendingBrowserAnnotations,
+  setManagedCanvasPendingAnnotationsCount,
+  setPendingBrowserErrorBanner,
+} from './utils/browserOpenQueue.js';
+// r338: 懒加载统一右侧「浏览器」面板（融合本地直连预览与受控 Chrome 实时互动画布）。
 const WorkBrowserPanel = React.lazy(() =>
   import('./components/WorkBrowserPanel.jsx').then((m) => ({ default: m.WorkBrowserPanel })),
 );
@@ -283,7 +291,7 @@ import {
   Archive, ArchiveRestore, Trash2, EyeOff, Columns2, Smartphone, Pencil, Type, Palette,
   Menu, SquarePen, Cpu, CheckCircle2, BookText, Sparkles, HelpCircle, Pin,
   Download, ClipboardCopy, LayoutGrid, MoreHorizontal, MoreVertical, Star, Puzzle, Package, LogOut,
-  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock, AppWindow, Globe,
+  Image as ImageIcon, Paperclip, Send, CornerLeftUp, Clock, Globe,
 } from './components/Icon.jsx';
 import { buildFontEntries, groupFonts, detectFonts, platformCandidates, queryLocalFontFamilies } from './utils/systemFonts.js';
 import { copyText } from './utils/clipboard.js';
@@ -1282,10 +1290,8 @@ const PANEL_MAP = {
   automations: { label: '定时自动化与收件箱', icon: Clock, component: AutomationsPanel },
   // r303 会话产物抽屉：排在 automations 后、settings 前，保持 Cmd/Ctrl+1..9/0 键序纹丝不动。
   artifacts: { label: '会话产物（Artifacts）', icon: Layers, component: ArtifactsPanel },
-  // r331 本地网页预览：排在 artifacts 后、settings 前，保持 Cmd/Ctrl+1..9/0 键序纹丝不动。
-  preview: { label: '网页预览（本地开发服务）', icon: AppWindow, component: WebPreviewPanel },
-  // r331b 工作浏览器控制台：排在 preview 后、settings 前，保持 Cmd/Ctrl+1..9/0 与默认 4 格不变。
-  browser: { label: '工作浏览器（受控 Chrome/Edge）', icon: Globe, component: WorkBrowserPanel },
+  // r338 统一右侧「浏览器」面板（合并原 preview + browser）：排在 artifacts 后、settings 前，保持 Cmd/Ctrl+1..9/0 与默认 4 格不变。
+  browser: { label: '浏览器', icon: Globe, component: WorkBrowserPanel },
   // 文案改名(用户指定,仅显示名,id/组件/事件不动):坞入口叫「设置」,本面板入口叫「通用」。
   settings: { label: '通用', icon: Settings, component: SettingsPanel },
 };
@@ -1548,7 +1554,7 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
 // 保留 PANEL_SHORT 与 PANEL_MAP 原始键序（Cmd/Ctrl+1..9/0 快捷键与视觉顺序解耦、一字不变）。
 const PANEL_SHORT = {
   files: '文件', term: '终端', monitor: '监控', agents: 'Agent', usage: '用量', processes: '进程',
-  changes: '审查', mcp: '工具', skills: '技能', memory: '指令', image: '生图', market: '市场', automations: '自动化', artifacts: '产物', preview: '预览', browser: '浏览器', settings: '设置',
+  changes: '审查', mcp: '工具', skills: '技能', memory: '指令', image: '生图', market: '市场', automations: '自动化', artifacts: '产物', browser: '浏览器', settings: '设置',
 };
 
 // Tracks whether the viewport is phone-sized (≤767px). Drives the mobile
@@ -1889,7 +1895,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
               className="flex-1 flex min-w-0 min-h-0 relative overflow-hidden"
             >
               {/* 始终保持 SplitMain 挂载（扩大主区时以 display:none 保活会话草稿、流状态与滚动位置） */}
-              <div
+              <main
                 className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden"
                 style={budget.expanded ? { display: 'none' } : undefined}
               >
@@ -1910,7 +1916,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                   foldedTabs={budget.foldedTabs}
                   allHidden={budget.expanded}
                 />
-              </div>
+              </main>
 
               {/* 右侧面板：停靠 / 窄窗浮动 / 扩大主区三态保持同一 React 树位置与 ErrorBoundary key={rightPanel}，
                   切换形态绝不卸载重建 TerminalPanel（PTY/xterm）或 FileReviewPanel */}
@@ -2495,7 +2501,7 @@ function RightPanel({ panelId, onClose, width, isOverlay = false, isExpanded = f
         >
           {panelId === 'automations' ? (
             <PanelComponent onOpenSession={(run) => openAutomationSession(run, { closePanelOnMobile: isMobile, onClose })} />
-          ) : panelId === 'preview' ? (
+          ) : panelId === 'browser' ? (
             <PanelComponent isExpanded={isExpanded} onToggleExpand={onToggleExpand} />
           ) : (
             <PanelComponent />
@@ -16806,21 +16812,36 @@ export default function App() {
   // r194:顶栏会话名按编号取已加载列表里最新的那一项解析(与侧栏同口径;headerPane 可能只有编号或是旧快照)。
   // 选择器返回字符串,改名、自动标题生成、列表刷新后都跟着变(U6:顶栏也要跟随 AI 自动标题)。
   const headerPaneTitle = useStore((s) => (headerPane ? resolveLatestSessionTitle(s, headerPane) : ''));
-  const [rightPanel, setRightPanelRaw] = useState(null);
+  const [rightPanel, setRightPanelRaw] = useState(() => {
+    try {
+      const stored = localStorage.getItem('cgui-active-right-panel');
+      if (!stored) return null;
+      const norm = normalizePanelId(stored);
+      if (Object.prototype.hasOwnProperty.call(PANEL_MAP, norm)) {
+        if (norm !== stored) {
+          try { localStorage.setItem('cgui-active-right-panel', norm); } catch { /* ignore */ }
+        }
+        return norm;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  });
   // 修正批#7:原 T5#1 "离开设置面板丢 Provider 表单输入"守卫已删——表单随 Provider tab
   // 迁出设置,脏数据守卫改由 ProviderManagerModal 的关闭路径(Esc/点外/X)承担。
-  const rightPanelRef = useRef(null);
+  const rightPanelRef = useRef(rightPanel);
   const closingRightPanelRef = useRef(false);
-  // r331: 统一右侧面板关闭入口。所有令 rightPanel 归 null 的路径（关闭钮、侧栏二次 toggle、快捷键二次关闭、
-  // cgui:open-panel 关闭、Esc 关面板）均经此确认：若网页预览中存在未填评论，先经 confirmDialog 确认，
-  // 确认后按所持 sessionId 销毁预览代理再关闭；取消则留驻不关不清空。
+  // r331/r338: 统一右侧面板关闭入口。所有令 rightPanel 归 null 的路径（关闭钮、侧栏二次 toggle、快捷键二次关闭、
+  // cgui:open-panel 关闭、Esc 关面板）均经此确认：若浏览器（本地直连或外网画布任一模式）存在未填评论，先经 confirmDialog 确认，
+  // 确认后清空并按所持 sessionId 销毁本地预览代理再关闭；取消则留驻不关不清空。
   const requestCloseRightPanel = useCallback(async () => {
     if (closingRightPanelRef.current) return;
-    if (hasPendingPreviewAnnotations()) {
+    if (hasAnyPendingBrowserAnnotations()) {
       closingRightPanelRef.current = true;
       let ok = false;
       try {
-        ok = await confirmDialog('网页预览中仍有未填入输入框的评论，关闭右侧面板将清空这些评论并释放预览代理。确认关闭？', {
+        ok = await confirmDialog('浏览器中仍有未填入输入框的评论，关闭右侧面板将清空这些评论并释放本地预览代理。确认关闭？', {
           danger: true,
           confirmText: '清空并关闭',
         });
@@ -16829,6 +16850,7 @@ export default function App() {
       }
       if (!ok) return;
     }
+    setManagedCanvasPendingAnnotationsCount(0);
     if (hasActivePreviewSession() || hasPendingPreviewAnnotations()) {
       void destroyActivePreviewSession();
     }
@@ -16836,7 +16858,8 @@ export default function App() {
     setRightPanelRaw(null);
   }, []);
   const setRightPanel = useCallback((next) => {
-    const target = typeof next === 'function' ? next(rightPanelRef.current) : next;
+    const rawTarget = typeof next === 'function' ? next(rightPanelRef.current) : next;
+    const target = typeof rawTarget === 'string' ? normalizePanelId(rawTarget) : rawTarget;
     if (target === null && rightPanelRef.current !== null) {
       void requestCloseRightPanel();
       return;
@@ -17123,15 +17146,16 @@ export default function App() {
     return () => window.removeEventListener('cgui:open-provider-manager', onOpenMgr);
   }, []);
 
-  // r16-2 / r303: 任意组件经此事件打开/切换/关闭右侧面板，兼容 detail.id 与 detail.panel，支持 forceOpen / toggle / close。
+  // r16-2 / r303 / r338: 任意组件经此事件打开/切换/关闭右侧面板，兼容 detail.id 与 detail.panel 与历史 preview→browser，支持 forceOpen / toggle / close。
   useEffect(() => {
     const onOpenPanel = (e) => {
       const detail = e?.detail || {};
-      const id = detail.id !== undefined ? detail.id : detail.panel;
-      if (id === null || detail.close === true) {
+      const rawId = detail.id !== undefined ? detail.id : detail.panel;
+      if (rawId === null || detail.close === true) {
         setRightPanel(null);
         return;
       }
+      const id = normalizePanelId(rawId);
       if (!id || !Object.hasOwn(PANEL_MAP, id)) return;
       if (detail.toggle && !detail.forceOpen) {
         setRightPanel((cur) => {
@@ -17143,14 +17167,44 @@ export default function App() {
       }
       setRightPanel(id);
     };
+    const onOpenInBrowser = (e) => {
+      const detail = e?.detail && typeof e.detail === 'object' ? e.detail : {};
+      // 非本机远程访问：优雅提示仅限电脑本机使用，绝不拉起浏览器或发起后端请求
+      if (!isLocalBrowserClient()) {
+        setPendingBrowserErrorBanner('内置浏览器仅限电脑本机回环访问，当前远程模式不可使用');
+        setRightPanel('browser');
+        return;
+      }
+      const rawMode = detail.mode === undefined ? 'auto' : detail.mode;
+      if (!isValidOpenBrowserMode(rawMode)) {
+        setPendingBrowserErrorBanner(`不支持的浏览器打开模式 (${String(rawMode)})，已拒绝导航`);
+        setRightPanel('browser');
+        return;
+      }
+      const route = classifyBrowserUrl(detail.url, { mode: rawMode, allowAboutBlank: false });
+      if (!route.ok) {
+        setPendingBrowserErrorBanner(route.error);
+        setRightPanel('browser');
+        return;
+      }
+      enqueueBrowserOpenRequest({
+        url: route.normalizedUrl,
+        mode: rawMode,
+        newTab: detail.newTab !== false,
+        source: typeof detail.source === 'string' ? detail.source : '',
+      });
+      setRightPanel('browser');
+    };
     const onOpenAutomationSession = (e) => {
       const run = e?.detail?.run;
       if (run) openAutomationSession(run);
     };
     window.addEventListener('cgui:open-panel', onOpenPanel);
+    window.addEventListener('cgui:open-in-browser', onOpenInBrowser);
     window.addEventListener('cgui:open-automation-session', onOpenAutomationSession);
     return () => {
       window.removeEventListener('cgui:open-panel', onOpenPanel);
+      window.removeEventListener('cgui:open-in-browser', onOpenInBrowser);
       window.removeEventListener('cgui:open-automation-session', onOpenAutomationSession);
     };
   }, [setRightPanel]);
@@ -17778,7 +17832,7 @@ export default function App() {
     const st = useStore.getState();
     if (!st.sidebarCollapsed) st.toggleSidebar();
     if (st.paneCount > 1) st.setPaneCount(1);
-    if (rightPanelRef.current !== 'preview') setRightPanel(null);
+    if (rightPanelRef.current !== 'browser') setRightPanel(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isMobile]);
 

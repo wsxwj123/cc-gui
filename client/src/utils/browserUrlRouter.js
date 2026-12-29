@@ -1,0 +1,360 @@
+// r338: 零 Node 依赖纯前端 URL 安全校验、尾随根点/全形态 IP/6to4 分类与双引擎智能分流器。
+// 严格遵循契约 §1.2、§4.2、§5：前后端判定规则同构，后端返回任意 403 一律原地报错绝不回落另一引擎。
+import { STATIC_PROTECTED_PORTS, utf8ByteLength } from '../../../server/utils/web-preview-guard.js';
+import { getBrowserDynamicProtectedPorts } from './webPreviewStorage.js';
+
+export const MAX_BROWSER_URL_BYTES = 2048;
+export const OPEN_BROWSER_MODES = Object.freeze(['auto', 'local', 'managed', 'window']);
+const OPEN_BROWSER_MODE_SET = new Set(OPEN_BROWSER_MODES);
+const STRICT_LOCAL_DIRECT_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+export function isValidOpenBrowserMode(mode) {
+  return typeof mode === 'string' && OPEN_BROWSER_MODE_SET.has(mode);
+}
+
+/** 判定当前前端页面是否运行在电脑本机回环源（排除公网隧道或局域网 IP 远程访问）。 */
+export function isLocalBrowserClient() {
+  if (typeof window === 'undefined') return true;
+  if (window.__cguiRemoteAuth?.viaTunnel) return false;
+  const host = String(window.location?.hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+}
+
+export function parseIpv4FlexibleClient(rawHost) {
+  if (typeof rawHost !== 'string' || !rawHost) return null;
+  let host = rawHost.trim().toLowerCase();
+  if (!host || host.startsWith('.') || host.includes('..')) return null;
+  if (host.endsWith('.')) host = host.slice(0, -1);
+  if (!host || !/^[0-9a-fx.]+$/.test(host)) return null;
+  const parts = host.split('.');
+  if (parts.length < 1 || parts.length > 4) return null;
+  const nums = [];
+  for (const part of parts) {
+    if (!part) return null;
+    let val;
+    if (/^0x[0-9a-f]+$/.test(part)) val = Number.parseInt(part.slice(2), 16);
+    else if (/^0[0-7]+$/.test(part)) val = Number.parseInt(part, 8);
+    else if (/^[0-9]+$/.test(part)) {
+      if (part.length > 1 && part.startsWith('0')) return null;
+      val = Number.parseInt(part, 10);
+    } else return null;
+    if (!Number.isFinite(val) || val < 0) return null;
+    nums.push(val);
+  }
+  let combined = 0;
+  for (let i = 0; i < nums.length - 1; i += 1) {
+    if (nums[i] > 255) return null;
+    combined = (combined * 256) + nums[i];
+  }
+  const remBytes = 4 - (nums.length - 1);
+  const maxLast = 256 ** remBytes - 1;
+  const last = nums[nums.length - 1];
+  if (last > maxLast) return null;
+  const u32 = (combined * (256 ** remBytes)) + last;
+  if (u32 < 0 || u32 > 0xffffffff) return null;
+  return [(u32 >>> 24) & 0xff, (u32 >>> 16) & 0xff, (u32 >>> 8) & 0xff, u32 & 0xff];
+}
+
+export function parseIpv6GroupsClient(rawHost) {
+  if (typeof rawHost !== 'string' || !rawHost) return null;
+  let s = rawHost.trim().toLowerCase();
+  if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1);
+  const zoneIdx = s.indexOf('%');
+  if (zoneIdx >= 0) s = s.slice(0, zoneIdx);
+  if (!s.includes(':')) return null;
+
+  const lastColon = s.lastIndexOf(':');
+  const tail = s.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const v4 = parseIpv4FlexibleClient(tail);
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    s = `${s.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const dblParts = s.split('::');
+  if (dblParts.length > 2) return null;
+  const left = dblParts[0] ? dblParts[0].split(':') : [];
+  const right = dblParts.length === 2 && dblParts[1] ? dblParts[1].split(':') : [];
+  const parseHexGroup = (g) => (/^[0-9a-f]{1,4}$/.test(g) ? Number.parseInt(g, 16) : null);
+  const leftNums = left.map(parseHexGroup);
+  const rightNums = right.map(parseHexGroup);
+  if (leftNums.some((n) => n === null) || rightNums.some((n) => n === null)) return null;
+
+  if (dblParts.length === 1) {
+    return leftNums.length === 8 ? leftNums : null;
+  }
+  const missing = 8 - (leftNums.length + rightNums.length);
+  if (missing < 1) return null;
+  return [...leftNums, ...Array(missing).fill(0), ...rightNums];
+}
+
+function classifyIpv4BytesClient(bytes) {
+  const [a, b, c, d] = bytes;
+  if (a === 127) return 'loopback';
+  if (a === 0) return 'unspecified';
+  if (a === 169 && b === 254) return 'metadata';
+  if (a === 100 && b === 100 && c === 100 && d === 200) return 'metadata';
+  if (a === 198 && (b === 18 || b === 19)) return 'benchmark';
+  if (a === 10) return 'private';
+  if (a === 172 && b >= 16 && b <= 31) return 'private';
+  if (a === 192 && b === 168) return 'private';
+  if (a === 100 && b >= 64 && b <= 127) return 'cgnat';
+  if (a >= 224) return 'reserved';
+  return 'public';
+}
+
+export function classifyIpAddressClient(rawIp) {
+  if (typeof rawIp !== 'string' || !rawIp) return null;
+  const cleaned = rawIp.trim().replace(/^\[|\]$/g, '');
+  const v4 = parseIpv4FlexibleClient(cleaned);
+  if (v4) return classifyIpv4BytesClient(v4);
+
+  const g = parseIpv6GroupsClient(cleaned);
+  if (!g) return null;
+
+  // 严格判定顺序：先全零 :: 与 ::1 → 再链路本地/云元数据 → 再按 IPv6 嵌 IPv4 前缀精确提取复判（6to4 取 bit 16..47）
+  if (g.every((x) => x === 0)) return 'unspecified';
+  if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return 'loopback';
+  if ((g[0] & 0xffc0) === 0xfe80) return 'metadata';
+  if (
+    g[0] === 0xfd00 && g[1] === 0x0ec2
+    && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x0254
+  ) {
+    return 'metadata';
+  }
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+    return classifyIpv4BytesClient([g[6] >>> 8, g[6] & 0xff, g[7] >>> 8, g[7] & 0xff]);
+  }
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+    return classifyIpv4BytesClient([g[6] >>> 8, g[6] & 0xff, g[7] >>> 8, g[7] & 0xff]);
+  }
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return classifyIpv4BytesClient([g[6] >>> 8, g[6] & 0xff, g[7] >>> 8, g[7] & 0xff]);
+  }
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+    return classifyIpv4BytesClient([g[6] >>> 8, g[6] & 0xff, g[7] >>> 8, g[7] & 0xff]);
+  }
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return 'metadata';
+  if (g[0] === 0x2001 && g[1] === 0x0000) {
+    const inv6 = (~g[6]) & 0xffff;
+    const inv7 = (~g[7]) & 0xffff;
+    const embedded = classifyIpv4BytesClient([inv6 >>> 8, inv6 & 0xff, inv7 >>> 8, inv7 & 0xff]);
+    return embedded === 'loopback' || embedded === 'unspecified' ? embedded : 'metadata';
+  }
+  if (g[0] === 0x2002) {
+    return classifyIpv4BytesClient([g[1] >>> 8, g[1] & 0xff, g[2] >>> 8, g[2] & 0xff]);
+  }
+  if ((g[0] & 0xfe00) === 0xfc00) return 'private';
+  if ((g[0] & 0xff00) === 0xff00) return 'reserved';
+  return 'public';
+}
+
+/** 地址栏裸域/裸本地地址智能补全协议（保留非法协议前缀交给校验器拦截）。 */
+export function normalizeUnifiedBrowserInput(rawInput) {
+  const s = String(rawInput || '').trim();
+  if (!s) return '';
+  if (s === 'about:blank') return 'about:blank';
+  // 裸写 localhost:<port> / 127.0.0.1:<port> / [::1]:<port> 自动补 http://（优先于 scheme 正则，避免把 localhost:5173 误判成 scheme）
+  if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?:[/?#]|$)/i.test(s)) {
+    return `http://${s}`;
+  }
+  // 已有显式协议前缀原样交由安全校验器判定
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+    return s;
+  }
+  return `https://${s}`;
+}
+
+export function buildClientProtectedPortSet(extraPorts = []) {
+  const set = new Set(STATIC_PROTECTED_PORTS);
+  for (const p of [...getBrowserDynamicProtectedPorts(), ...(Array.isArray(extraPorts) ? extraPorts : [])]) {
+    const n = Number(p);
+    if (Number.isInteger(n) && n >= 1 && n <= 65535) set.add(n);
+  }
+  return set;
+}
+
+/**
+ * 统一 URL 安全校验与双引擎路由分类：
+ * - 返回 `{ ok: true, engine: 'local-direct' | 'managed-canvas' | 'managed-window', normalizedUrl, isLocalDirect, port, hostname }`
+ * - 或 `{ ok: false, code, error }`
+ */
+export function classifyBrowserUrl(rawUrl, {
+  mode = 'auto',
+  allowAboutBlank = true,
+  dynamicProtectedPorts = [],
+} = {}) {
+  if (!isValidOpenBrowserMode(mode)) {
+    return { ok: false, code: 'MB_INVALID_INPUT', error: `不支持的浏览器打开模式: ${String(mode)}` };
+  }
+  if (typeof rawUrl !== 'string') {
+    return { ok: false, code: 'MB_URL_FORBIDDEN', error: '目标 URL 必须为字符串' };
+  }
+  const s = rawUrl.trim();
+  if (!s || utf8ByteLength(s) > MAX_BROWSER_URL_BYTES || CTRL_CHAR_RE.test(s)) {
+    return { ok: false, code: 'MB_URL_FORBIDDEN', error: '目标地址为空、超过 2048 字节上限或包含控制字符' };
+  }
+
+  if (s === 'about:blank') {
+    if (!allowAboutBlank) {
+      return { ok: false, code: 'MB_URL_FORBIDDEN', error: '不允许打开 about:blank' };
+    }
+    if (mode === 'local') {
+      return { ok: false, code: 'PREVIEW_URL_FORBIDDEN', error: '本地直连模式仅允许打开本机 http:// 开发服务' };
+    }
+    return {
+      ok: true,
+      engine: mode === 'window' ? 'managed-window' : 'managed-canvas',
+      normalizedUrl: 'about:blank',
+      isLocalDirect: false,
+      port: null,
+      hostname: '',
+    };
+  }
+
+  if (s.includes('\\')) {
+    return { ok: false, code: 'MB_URL_FORBIDDEN', error: '目标地址不得包含反斜杠' };
+  }
+
+  const schemeMatch = s.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/?#]*)/);
+  if (!schemeMatch) {
+    return { ok: false, code: 'MB_URL_FORBIDDEN', error: '已拦截：不允许使用该协议，仅支持 http:// 或 https:// 网址' };
+  }
+  const rawScheme = schemeMatch[1].toLowerCase();
+  if (rawScheme !== 'http' && rawScheme !== 'https') {
+    return { ok: false, code: 'MB_URL_FORBIDDEN', error: `禁止打开非白名单协议: ${rawScheme}:` };
+  }
+  const rawAuthority = schemeMatch[2];
+  if (!rawAuthority || rawAuthority.includes('@')) {
+    return { ok: false, code: 'MB_URL_FORBIDDEN', error: '目标地址不得包含认证凭据 (@)' };
+  }
+
+  const isBracketedIpv6 = rawAuthority.startsWith('[');
+  const rawHostPort = isBracketedIpv6
+    ? rawAuthority.slice(rawAuthority.indexOf(']') + 1)
+    : rawAuthority;
+  const colonIdx = rawHostPort.lastIndexOf(':');
+  if (colonIdx >= 0) {
+    const portStr = rawHostPort.slice(colonIdx + 1);
+    if (portStr === '' || !/^\d+$/.test(portStr) || Number(portStr) === 0 || Number(portStr) > 65535) {
+      return { ok: false, code: 'MB_URL_FORBIDDEN', error: '目标端口号不合法（禁止端口 0）' };
+    }
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(s);
+  } catch {
+    return { ok: false, code: 'MB_URL_FORBIDDEN', error: '目标地址语法无效' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, code: 'MB_URL_FORBIDDEN', error: '已拦截：不允许使用非 http:// 或 https:// 协议' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, code: 'MB_URL_FORBIDDEN', error: '目标地址不得包含用户名或密码' };
+  }
+
+  const defaultPort = parsed.protocol === 'https:' ? 443 : 80;
+  const port = parsed.port ? Number(parsed.port) : defaultPort;
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    return { ok: false, code: 'MB_URL_FORBIDDEN', error: '目标端口超出有效范围' };
+  }
+
+  let rawHostToken = rawAuthority;
+  if (isBracketedIpv6) {
+    const endIdx = rawAuthority.indexOf(']');
+    if (endIdx < 0) return { ok: false, code: 'MB_URL_FORBIDDEN', error: 'IPv6 主机缺少闭合括号' };
+    rawHostToken = rawAuthority.slice(0, endIdx + 1).toLowerCase();
+  } else if (colonIdx >= 0) {
+    rawHostToken = rawAuthority.slice(0, colonIdx).toLowerCase();
+  } else {
+    rawHostToken = rawAuthority.toLowerCase();
+  }
+
+  let cleanRawHost = isBracketedIpv6 ? rawHostToken.slice(1, -1) : rawHostToken;
+  let cleanNormHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!isBracketedIpv6) {
+    if (!cleanRawHost || cleanRawHost.startsWith('.') || cleanRawHost.includes('..')) {
+      return { ok: false, code: 'MB_URL_FORBIDDEN', error: '主机名格式无效（禁止连续点或空标签）' };
+    }
+    if (cleanRawHost.endsWith('.')) cleanRawHost = cleanRawHost.slice(0, -1);
+    if (!cleanRawHost || cleanRawHost.endsWith('.')) {
+      return { ok: false, code: 'MB_URL_FORBIDDEN', error: '主机名不能为空' };
+    }
+    if (!cleanNormHost || cleanNormHost.startsWith('.') || cleanNormHost.includes('..')) {
+      return { ok: false, code: 'MB_URL_FORBIDDEN', error: '主机名格式无效（禁止连续点或空标签）' };
+    }
+    if (cleanNormHost.endsWith('.')) cleanNormHost = cleanNormHost.slice(0, -1);
+    if (!cleanNormHost || cleanNormHost.endsWith('.')) {
+      return { ok: false, code: 'MB_URL_FORBIDDEN', error: '主机名不能为空' };
+    }
+  } else if (!cleanNormHost) {
+    return { ok: false, code: 'MB_URL_FORBIDDEN', error: '主机名不能为空' };
+  }
+
+  const protectedPorts = buildClientProtectedPortSet(dynamicProtectedPorts);
+
+  const isLocalhostDomain = cleanNormHost === 'localhost' || cleanNormHost.endsWith('.localhost');
+  const ipKind = isLocalhostDomain
+    ? 'loopback'
+    : (classifyIpAddressClient(cleanRawHost) || classifyIpAddressClient(cleanNormHost));
+
+  if (ipKind === 'unspecified' || ipKind === 'metadata') {
+    return { ok: false, code: 'MB_TARGET_FORBIDDEN', error: '禁止访问未指定网段或云元数据地址' };
+  }
+  if (ipKind === 'loopback') {
+    if (protectedPorts.has(port)) {
+      return { ok: false, code: 'MB_TARGET_FORBIDDEN', error: `端口 ${port} 为受保护的应用或内置代理端口，禁止访问` };
+    }
+    if (port < 1024 && port !== defaultPort) {
+      return { ok: false, code: 'MB_TARGET_FORBIDDEN', error: `回环地址端口 ${port} 属于受限特权端口，禁止访问` };
+    }
+  }
+
+  // 严格字面量本地直连回环明文地址判定（http://localhost / 127.0.0.1 / [::1]，端口 80 或 1024..65535 且非受保护端口）
+  const isStrictLocalDirect = parsed.protocol === 'http:'
+    && STRICT_LOCAL_DIRECT_HOSTS.has(rawHostToken)
+    && !protectedPorts.has(port)
+    && (port === 80 || (port >= 1024 && port <= 65535));
+
+  if (mode === 'local') {
+    if (!isStrictLocalDirect) {
+      return {
+        ok: false,
+        code: 'PREVIEW_URL_FORBIDDEN',
+        error: '本地直连模式仅支持本机 http://localhost、127.0.0.1 或 [::1] 开发服务地址',
+      };
+    }
+    return {
+      ok: true,
+      engine: 'local-direct',
+      normalizedUrl: parsed.href,
+      isLocalDirect: true,
+      port,
+      hostname: cleanNormHost,
+    };
+  }
+
+  if (mode === 'auto' && isStrictLocalDirect) {
+    return {
+      ok: true,
+      engine: 'local-direct',
+      normalizedUrl: parsed.href,
+      isLocalDirect: true,
+      port,
+      hostname: cleanNormHost,
+    };
+  }
+
+  return {
+    ok: true,
+    engine: mode === 'window' ? 'managed-window' : 'managed-canvas',
+    normalizedUrl: parsed.href,
+    isLocalDirect: isStrictLocalDirect,
+    port,
+    hostname: cleanNormHost,
+  };
+}

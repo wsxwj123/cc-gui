@@ -479,11 +479,11 @@ check('12. 桥接脚本防原型劫持/toJSON/伪造点击、data-testid 反斜�
   assert.ok(src.includes("cacheProtoGetter(MessageEvent.prototype, 'origin')"), '桥接脚本须缓存 MessageEvent.prototype getter');
   assert.ok(src.includes("replace(/\\\\/g, '\\\\\\\\').replace(/\"/g, '\\\\\"')"), 'buildCssSelector 须先转义反斜杠再转义双引号');
 
-  // 确认前端单文档单次握手与 instanceId 截图竞态防护落地
-  const panelSrc = fs.readFileSync(path.join(REPO_ROOT, 'client/src/components/WebPreviewPanel.jsx'), 'utf8');
-  assert.ok(panelSrc.includes('docBoundInCurrentLoadRef'), 'WebPreviewPanel 须实现单文档周期单次握手标记');
-  assert.ok(panelSrc.includes('handleIframeLoad'), 'WebPreviewPanel 须通过 iframe onLoad 推进文档握手周期');
-  assert.ok(panelSrc.includes('popoverSeqRef') && panelSrc.includes('instanceId'), 'WebPreviewPanel 须按单调 instanceId 匹配异步截图回写');
+  // 确认前端单文档单次握手与 instanceId 截图竞态防护落地（r338 已迁入 LocalDirectPreviewStage.jsx）
+  const panelSrc = fs.readFileSync(path.join(REPO_ROOT, 'client/src/components/LocalDirectPreviewStage.jsx'), 'utf8');
+  assert.ok(panelSrc.includes('docBoundInCurrentLoadRef'), 'LocalDirectPreviewStage 须实现单文档周期单次握手标记');
+  assert.ok(panelSrc.includes('handleIframeLoad'), 'LocalDirectPreviewStage 须通过 iframe onLoad 推进文档握手周期');
+  assert.ok(panelSrc.includes('popoverSeqRef') && panelSrc.includes('instanceId'), 'LocalDirectPreviewStage 须按单调 instanceId 匹配异步截图回写');
 
   // 确认路由 413/415 Connection: close 与 /ws verifyClient 单次 done() 落地
   const routeSrc = fs.readFileSync(path.join(REPO_ROOT, 'server/routes/web-preview.js'), 'utf8');

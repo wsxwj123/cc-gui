@@ -13,6 +13,7 @@ import { isLocalReq } from '../services/auth.js';
 import { getProxyPort as getOpenAIProxyPort } from '../services/openai-proxy.js';
 import { getAnthropicProxyPort } from '../services/anthropic-proxy.js';
 import { getGeminiProxyPort } from '../services/gemini-proxy.js';
+import { getActiveManagedBrowserDebugPorts } from '../services/managed-browser-controller.js';
 import {
   MAX_JSON_BODY_BYTES,
   deriveFrozenParentOrigin,
@@ -61,6 +62,9 @@ function collectDynamicProtectedPorts(req, parentPort) {
   try { pushPort(getAnthropicProxyPort()); } catch {}
   try { pushPort(getGeminiProxyPort()); } catch {}
   try { pushPort(getPreviewProxyPort()); } catch {}
+  try {
+    for (const mbPort of getActiveManagedBrowserDebugPorts()) pushPort(mbPort);
+  } catch {}
   return ports;
 }
 
@@ -73,12 +77,27 @@ function sendJsonError(res, status, code, error) {
   return res.status(status).json({ ok: false, code, error });
 }
 
+const PROXY_MARKER_HEADERS = [
+  'cf-connecting-ip',
+  'cf-ray',
+  'cf-visitor',
+  'cf-ipcountry',
+  'x-forwarded-for',
+  'x-real-ip',
+  'forwarded',
+];
+
+function hasEdgeProxyMarkerHeaders(req) {
+  const headers = req?.headers || {};
+  return PROXY_MARKER_HEADERS.some((h) => headers[h] !== undefined);
+}
+
 /**
- * 路由首道门禁：isLocalReq + 推导并冻结回环 parentOrigin。
+ * 路由首道门禁：isLocalReq + 禁边缘代理标记头 + 推导并冻结回环 parentOrigin。
  */
 function requireLocalAndParentOrigin(req, res, next) {
   res.setHeader('Cache-Control', 'no-store');
-  if (!isLocalReq(req)) {
+  if (!isLocalReq(req) || hasEdgeProxyMarkerHeaders(req)) {
     return sendJsonError(res, 403, 'PREVIEW_LOCAL_ONLY', '本地网页预览仅限电脑本机回环访问，远程或隧道访问已拦截');
   }
   const parent = deriveFrozenParentOrigin(req.headers);

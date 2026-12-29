@@ -12,14 +12,14 @@ export const MIN_OVERLAY_W = 260;
 export const MIN_PANEL_WIDTH = 260;
 export const MAX_PANEL_WIDTH = 840;
 export const DEFAULT_RIGHT_PANEL_WIDTH = 360;
-export const MAX_PINNED_PANELS = 16;
+export const MAX_PINNED_PANELS = 15;
 
 export const STORAGE_KEY_PINNED_PANELS = 'cgui-pinned-panels';
 export const STORAGE_KEY_PANEL_WIDTHS = 'cgui-panel-widths';
 export const STORAGE_KEY_LEGACY_RIGHT_WIDTH = 'cgui-right-panel-width';
 export const STORAGE_KEY_PANE_WEIGHTS = 'cgui-pane-weights';
 
-// 严格保持 App.jsx PANEL_MAP 原始键序（老快捷键 Cmd/Ctrl+1..9/0 与视觉顺序彻底解耦）
+// 严格保持 App.jsx PANEL_MAP 原始键序（老快捷键 Cmd/Ctrl+1..9/0 与视觉顺序彻底解耦；r338 合并 preview + browser → browser）
 export const PANEL_MAP_ORDER = Object.freeze([
   'files',
   'term',
@@ -35,17 +35,16 @@ export const PANEL_MAP_ORDER = Object.freeze([
   'market',
   'automations',
   'artifacts',
-  'preview',
   'browser',
   'settings',
 ]);
 
-// 16 个功能面板白名单（硬排除独立底栏入口 settings）
+// 15 个功能面板白名单（硬排除独立底栏入口 settings）
 export const TOOL_PANEL_IDS = Object.freeze(PANEL_MAP_ORDER.filter((id) => id !== 'settings'));
 
 export const DEFAULT_PINNED_PANELS = Object.freeze(['files', 'mcp', 'skills', 'market']);
 
-export const EXPANDABLE_PANEL_IDS = Object.freeze(['term', 'changes', 'artifacts', 'preview']);
+export const EXPANDABLE_PANEL_IDS = Object.freeze(['term', 'changes', 'artifacts', 'browser']);
 
 export const PANEL_META = Object.freeze({
   files: Object.freeze({
@@ -188,25 +187,15 @@ export const PANEL_META = Object.freeze({
     defaultWidth: 460,
     expandable: true,
   }),
-  preview: Object.freeze({
-    id: 'preview',
-    shortcutKey: null,
-    navLabel: '网页预览',
-    shortLabel: '预览',
-    label: '网页预览（本地开发服务）',
-    scope: 'global',
-    defaultWidth: 460,
-    expandable: true,
-  }),
   browser: Object.freeze({
     id: 'browser',
     shortcutKey: null,
     navLabel: '浏览器',
     shortLabel: '浏览器',
-    label: '工作浏览器（受控 Chrome/Edge）',
+    label: '浏览器',
     scope: 'global',
     defaultWidth: 460,
-    expandable: false,
+    expandable: true,
   }),
   settings: Object.freeze({
     id: 'settings',
@@ -226,17 +215,26 @@ const EXPANDABLE_PANEL_SET = new Set(EXPANDABLE_PANEL_IDS);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const VALID_PANE_WEIGHT_KEYS = new Set(['2', '3', '4', '5', '6']);
 
+/** r338: 历史面板 ID 兼容归一化（preview → browser）。 */
+export function normalizePanelId(panelId) {
+  if (typeof panelId !== 'string') return panelId;
+  return panelId === 'preview' ? 'browser' : panelId;
+}
+
 export function isProjectScopedPanel(panelId) {
-  return Boolean(panelId && ALL_PANEL_SET.has(panelId) && PANEL_META[panelId].scope === 'project');
+  const norm = normalizePanelId(panelId);
+  return Boolean(norm && ALL_PANEL_SET.has(norm) && PANEL_META[norm].scope === 'project');
 }
 
 export function canExpandPanelToMain(panelId) {
-  return Boolean(panelId && EXPANDABLE_PANEL_SET.has(panelId));
+  const norm = normalizePanelId(panelId);
+  return Boolean(norm && EXPANDABLE_PANEL_SET.has(norm));
 }
 
 export function getDefaultPanelWidth(panelId) {
-  if (panelId && ALL_PANEL_SET.has(panelId)) {
-    return PANEL_META[panelId].defaultWidth;
+  const norm = normalizePanelId(panelId);
+  if (norm && ALL_PANEL_SET.has(norm)) {
+    return PANEL_META[norm].defaultWidth;
   }
   return 340;
 }
@@ -256,8 +254,9 @@ export function clampPanelWidth(width, fallback = DEFAULT_RIGHT_PANEL_WIDTH) {
 }
 
 export function formatPanelShortcut(panelId, isMac = false) {
-  if (!panelId || !ALL_PANEL_SET.has(panelId)) return '';
-  const key = PANEL_META[panelId].shortcutKey;
+  const norm = normalizePanelId(panelId);
+  if (!norm || !ALL_PANEL_SET.has(norm)) return '';
+  const key = PANEL_META[norm].shortcutKey;
   if (!key) return '';
   return isMac ? `⌘${key}` : `Ctrl+${key}`;
 }
@@ -423,7 +422,7 @@ function isPlainObject(val) {
 
 /**
  * 强校验 cgui-pinned-panels：
- * 仅接受数组 → 按 14 个功能面板白名单 TOOL_PANEL_IDS 过滤（硬排除 settings/未知值）→ 去重 → 最多保留全部 14 项。
+ * 仅接受数组 → 将历史 'preview' 自动映射为 'browser' → 按 15 个功能面板白名单 TOOL_PANEL_IDS 过滤（硬排除 settings/未知值）→ 按首次出现顺序去重 → 最多保留全部 15 项。
  * 异常（非数组）回退 DEFAULT_PINNED_PANELS；合法空数组 [] 原样保留（0 格模式）。
  */
 export function sanitizePinnedPanels(raw) {
@@ -432,9 +431,10 @@ export function sanitizePinnedPanels(raw) {
   const out = [];
   for (const item of raw) {
     if (typeof item !== 'string') continue;
-    if (!TOOL_PANEL_SET.has(item) || seen.has(item)) continue;
-    seen.add(item);
-    out.push(item);
+    const norm = normalizePanelId(item);
+    if (!TOOL_PANEL_SET.has(norm) || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
     if (out.length >= MAX_PINNED_PANELS) break;
   }
   return out;
@@ -447,7 +447,19 @@ export function readPinnedPanels(storage) {
     const rawStr = store.getItem(STORAGE_KEY_PINNED_PANELS);
     if (rawStr == null) return [...DEFAULT_PINNED_PANELS];
     const parsed = JSON.parse(rawStr);
-    return sanitizePinnedPanels(parsed);
+    const clean = sanitizePinnedPanels(parsed);
+    // r338: 历史含 'preview' 或重复项时自动原位迁移并回写持久化，确保刷新后无旧键残留
+    if (Array.isArray(parsed)) {
+      const serialized = JSON.stringify(clean);
+      if (serialized !== rawStr) {
+        try {
+          store.setItem(STORAGE_KEY_PINNED_PANELS, serialized);
+        } catch {
+          // 忽略无痕/配额异常
+        }
+      }
+    }
+    return clean;
   } catch {
     return [...DEFAULT_PINNED_PANELS];
   }
@@ -469,16 +481,26 @@ export function writePinnedPanels(panels, storage) {
 /**
  * 强校验 cgui-panel-widths：
  * 写入 Object.create(null)，硬丢弃 __proto__/constructor/prototype；
- * 仅接受 PANEL_META 白名单键且值为有限数字，clamp 至 [260, 840]。
+ * 仅接受 PANEL_META 白名单键且值为有限数字，clamp 至 [260, 840]；
+ * r338 兼容迁移：若仅有历史 'preview' 宽度且无合法 'browser' 宽度，自动继承至 'browser'；两者皆存在时保留 'browser'。
  */
 export function sanitizePanelWidths(raw) {
   const out = Object.create(null);
   if (!isPlainObject(raw)) return out;
+  let legacyPreviewWidth = null;
   for (const key of Object.keys(raw)) {
-    if (FORBIDDEN_KEYS.has(key) || !ALL_PANEL_SET.has(key)) continue;
+    if (FORBIDDEN_KEYS.has(key)) continue;
     const val = raw[key];
     if (typeof val !== 'number' || !Number.isFinite(val)) continue;
+    if (key === 'preview') {
+      legacyPreviewWidth = clampPanelWidth(val);
+      continue;
+    }
+    if (!ALL_PANEL_SET.has(key)) continue;
     out[key] = clampPanelWidth(val);
+  }
+  if (legacyPreviewWidth !== null && out.browser === undefined) {
+    out.browser = legacyPreviewWidth;
   }
   return out;
 }
@@ -503,6 +525,13 @@ export function readPanelWidths(storage) {
       const parsed = JSON.parse(rawStr);
       const clean = sanitizePanelWidths(parsed);
       if (Object.keys(clean).length > 0 || (isPlainObject(parsed) && Object.keys(parsed).length === 0)) {
+        if (isPlainObject(parsed) && Object.prototype.hasOwnProperty.call(parsed, 'preview')) {
+          try {
+            store.setItem(STORAGE_KEY_PANEL_WIDTHS, JSON.stringify(clean));
+          } catch {
+            // 忽略无痕/配额异常
+          }
+        }
         return clean;
       }
     }
@@ -553,10 +582,13 @@ export function readUnifiedRightPanelWidth(storage) {
     const rawMapStr = store.getItem(STORAGE_KEY_PANEL_WIDTHS);
     if (rawMapStr != null) {
       let migrated = null;
+      let cleanMap = null;
       try {
-        const clean = sanitizePanelWidths(JSON.parse(rawMapStr));
+        const parsed = JSON.parse(rawMapStr);
+        const clean = sanitizePanelWidths(parsed);
         const keys = Object.keys(clean);
         if (keys.length > 0) {
+          cleanMap = clean;
           const customVals = keys
             .filter((k) => clean[k] !== PANEL_META[k].defaultWidth)
             .map((k) => clean[k]);
@@ -566,10 +598,22 @@ export function readUnifiedRightPanelWidth(storage) {
       } catch {
         // 损坏 JSON，视为不可迁移并清理残留键
       }
-      try {
-        store.removeItem?.(STORAGE_KEY_PANEL_WIDTHS);
-      } catch {
-        // 忽略移除异常
+      if (cleanMap) {
+        // r338: 保留清洗并迁移（preview → browser 继承/不覆盖）后的 cgui-panel-widths，确保跨版本无损
+        try {
+          const nextMapStr = JSON.stringify(cleanMap);
+          if (nextMapStr !== rawMapStr) {
+            store.setItem(STORAGE_KEY_PANEL_WIDTHS, nextMapStr);
+          }
+        } catch {
+          // 忽略写入异常
+        }
+      } else {
+        try {
+          store.removeItem?.(STORAGE_KEY_PANEL_WIDTHS);
+        } catch {
+          // 忽略移除异常
+        }
       }
       if (migrated !== null) {
         try {
