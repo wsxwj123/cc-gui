@@ -42,6 +42,7 @@ import { Linkify } from '../utils/linkify.jsx';
 import ErrorPlainText from './ErrorPlainText.jsx';
 import { errorTextIndexes, markErrorTextBlocks } from '../utils/apiErrorActions.js';
 import { ToolResultImages } from './tools/ToolResultImages.jsx';
+import { TurnInlineMediaHost } from './ChatInlineMedia.jsx';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
 import { XsForwardButton } from './XsForwardDialog.jsx';
 
@@ -1153,6 +1154,9 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
 
           {/* 聊天模式:把 AI 内容套进左对齐白气泡(bg-canvas-warm,微信主题下=白,左上角小圆角
               贴头像);非聊天模式用 display:contents 让 wrapper 透明,完全维持原文档流布局。 */}
+          <TurnInlineMediaHost turn={turn} fullText={fullText} isLive={isLiveStream}>
+          {({ gallery }) => (
+          <>
           <div className={chatMode ? 'chat-ai-bubble inline-block align-top max-w-[85%] overflow-hidden bg-canvas-warm border border-canvas-deep rounded-panel rounded-tl-md px-3.5 py-2 [&>*:first-child]:!mt-0 [&>*:last-child]:!mb-0' : 'contents'}>
           {/* Primary render path — preserves chronological order.
               We fold every RUN of consecutive tool_use blocks into a single
@@ -1251,6 +1255,10 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, retryActive, hidd
             </>
           )}
           </div>
+          {gallery}
+          </>
+          )}
+          </TurnInlineMediaHost>
 
           {/* Streaming indicator */}
           {isStreaming && (

@@ -10,6 +10,7 @@ import { useResizable, Splitter } from '../hooks/useResizable.jsx';
 import { copyText } from '../utils/clipboard.js';
 import { copyButtonKind, pickCopySource, canCopyImageBitmap, copyImageBitmap, COPY_TEXT_MAX_BYTES } from '../utils/fileCopy.js';
 import { officeMediaKind } from '../utils/officeMedia.js';
+import { buildInlineMediaUrl, loadInlineMediaBlob } from '../utils/chatInlineMedia.js';
 import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
 import {
@@ -31,7 +32,7 @@ import {
 
 const OfficeMediaPreview = lazy(() => import('./OfficeMediaPreview.jsx'));
 
-const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico']);
+const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'svg', 'bmp', 'ico']);
 const ARTIFACT_PREVIEW_LANG = Object.freeze(Object.assign(Object.create(null), {
   html: 'html',
   htm: 'html',
@@ -375,7 +376,12 @@ export function FileExplorerPanel() {
     setSelectedFile(entry.path);
     setJumpHighlight(highlight);
     setForceCodeView(Boolean(forceCode));
-    // r330: 办公文档与音视频直接进入纯本地离线只读预览组件，跳过 /api/files/read 文本探测
+    const mediaScope = entry.mediaScope === 'inline' ? 'inline' : null;
+    const inlineWithin = mediaScope === 'inline' ? (entry.inlineWithin || '') : '';
+    const outsideWorkspace = mediaScope === 'inline' ? Boolean(entry.outsideWorkspace) : false;
+    const fileExtLower = ext(entry.name || entry.path);
+
+    // r330 / r343: 办公文档与音视频，以及 inline-media 跨根图片，直接进入只读媒体预览并跳过 /api/files/read 文本探测
     const kind = officeMediaKind(entry.name || entry.path);
     if (kind) {
       setPreview({
@@ -385,32 +391,49 @@ export function FileExplorerPanel() {
         binary: true,
         loading: false,
         officeMediaKind: kind,
+        mediaScope,
+        inlineWithin,
+        outsideWorkspace,
+      });
+      return;
+    }
+    if (mediaScope === 'inline' && IMAGE_EXT.has(fileExtLower)) {
+      setPreview({
+        path: entry.path,
+        name: entry.name,
+        size: entry.size || 0,
+        binary: true,
+        loading: false,
+        mediaScope,
+        inlineWithin,
+        outsideWorkspace,
       });
       return;
     }
     // 复用单次预检已拉回的正文（零二次 GET /api/files/read 往返，消除跨步请求尾巴与闪烁）
     if (prefetched && typeof prefetched === 'object' && typeof prefetched.path === 'string') {
-      setPreview({ ...prefetched, name: entry.name, loading: false });
+      setPreview({ ...prefetched, name: entry.name, loading: false, mediaScope: null, inlineWithin: '', outsideWorkspace: false });
       return;
     }
-    // 若同一文件已在预览区无错加载完成，直接切行号/模式，不闪烁重载
+    // 若同一文件已在预览区无错加载完成且 mediaScope 未变，直接切行号/模式，不闪烁重载
     const cur = previewRef.current;
     if (
       cur && !cur.loading && !cur.error
       && normalizeFsPathCompare(cur.path) === normalizeFsPathCompare(entry.path)
+      && (cur.mediaScope || null) === mediaScope
     ) {
       return;
     }
-    setPreview({ path: entry.path, loading: true, name: entry.name, size: entry.size });
+    setPreview({ path: entry.path, loading: true, name: entry.name, size: entry.size, mediaScope: null, inlineWithin: '', outsideWorkspace: false });
     try {
       const r = await fetch(`/api/files/read?path=${encodeURIComponent(entry.path)}`, { signal });
       const d = await r.json();
       if (signal?.aborted) return;
       if (!r.ok) throw new Error(d.error || `${r.status}`);
-      setPreview({ ...d, name: entry.name, loading: false });
+      setPreview({ ...d, name: entry.name, loading: false, mediaScope: null, inlineWithin: '', outsideWorkspace: false });
     } catch (e) {
       if (e?.name === 'AbortError' || signal?.aborted) return;
-      setPreview({ path: entry.path, name: entry.name, loading: false, error: e.message });
+      setPreview({ path: entry.path, name: entry.name, loading: false, error: e.message, mediaScope: null, inlineWithin: '', outsideWorkspace: false });
     }
   }, []);
 
@@ -434,9 +457,24 @@ export function FileExplorerPanel() {
 
     const fallbackName = targetPath.split(/[/\\]+/).filter(Boolean).pop() || targetPath;
     const requestedRoot = typeof req.projectPath === 'string' ? req.projectPath.trim() : '';
+    const isInlineMediaScope = req.mediaScope === 'inline';
+    const inlineWithin = isInlineMediaScope ? (req.inlineWithin || requestedRoot || rootPath) : '';
 
     // 锁定态下绝不切至他项目根
     if (isLocked && requestedRoot && rootPath && normalizeFsPathCompare(requestedRoot) !== normalizeFsPathCompare(rootPath)) {
+      return;
+    }
+
+    // r343: 工作区外生图保存目录 / 上传附件目录的 inline 媒体预览：不破坏当前工作区目录树根，直接打开预览
+    if (isInlineMediaScope && req.outsideWorkspace) {
+      await openFile({
+        path: targetPath,
+        name: fallbackName,
+        size: 0,
+        mediaScope: 'inline',
+        inlineWithin,
+        outsideWorkspace: true,
+      }, { signal: ac.signal });
       return;
     }
 
@@ -458,7 +496,14 @@ export function FileExplorerPanel() {
       : null;
 
     if (!activeRoot) {
-      await openFile({ path: targetPath, name: fallbackName, size: 0 }, {
+      await openFile({
+        path: targetPath,
+        name: fallbackName,
+        size: 0,
+        mediaScope: isInlineMediaScope ? 'inline' : null,
+        inlineWithin,
+        outsideWorkspace: isInlineMediaScope,
+      }, {
         signal: ac.signal,
         highlight: nextHighlight,
         forceCode: shouldForceCode,
@@ -469,7 +514,14 @@ export function FileExplorerPanel() {
 
     const segments = splitRelativeSegments(targetPath, activeRoot);
     if (!segments || segments.length === 0) {
-      await openFile({ path: targetPath, name: fallbackName, size: 0 }, {
+      await openFile({
+        path: targetPath,
+        name: fallbackName,
+        size: 0,
+        mediaScope: isInlineMediaScope ? 'inline' : null,
+        inlineWithin,
+        outsideWorkspace: isInlineMediaScope,
+      }, {
         signal: ac.signal,
         highlight: nextHighlight,
         forceCode: shouldForceCode,
@@ -538,11 +590,16 @@ export function FileExplorerPanel() {
       return;
     }
     const finalHighlight = nextHighlight ? { ...nextHighlight, path: targetEntry.path } : null;
-    await openFile(targetEntry, {
-      signal: ac.signal,
-      highlight: finalHighlight,
-      forceCode: shouldForceCode,
-    });
+    await openFile(
+      isInlineMediaScope
+        ? { ...targetEntry, mediaScope: 'inline', inlineWithin, outsideWorkspace: false }
+        : targetEntry,
+      {
+        signal: ac.signal,
+        highlight: finalHighlight,
+        forceCode: shouldForceCode,
+      },
+    );
   }, [isLocked, rootPath, fetchDir, openFile]);
 
   useEffect(() => {
@@ -998,6 +1055,64 @@ function TreeNode({ path, name, depth, isDir, isRoot, parentPath, expanded, dirs
   );
 }
 
+function InlineMediaImagePreview({ url, isSvg, name }) {
+  const [state, setState] = useState({ status: 'loading', src: '' });
+
+  useEffect(() => {
+    let cancelled = false;
+    let ownedObjectUrl = '';
+    const ac = new AbortController();
+    setState({ status: 'loading', src: '' });
+    loadInlineMediaBlob(url, { isSvg, signal: ac.signal }).then((res) => {
+      if (cancelled) {
+        if (res?.isObjectUrl && res.src) {
+          try { URL.revokeObjectURL(res.src); } catch {}
+        }
+        return;
+      }
+      if (res?.ok && res.src) {
+        if (res.isObjectUrl) ownedObjectUrl = res.src;
+        setState({ status: 'ok', src: res.src });
+      } else {
+        setState({ status: 'error', src: '' });
+      }
+    });
+    return () => {
+      cancelled = true;
+      ac.abort();
+      if (ownedObjectUrl) {
+        try { URL.revokeObjectURL(ownedObjectUrl); } catch {}
+      }
+    };
+  }, [url, isSvg]);
+
+  if (state.status === 'loading') {
+    return (
+      <div className="p-6 flex items-center justify-center text-[0.75rem] text-ink-faint gap-1.5">
+        <Loader2 size={12} className="animate-spin" />
+        <span>正在加载图片…</span>
+      </div>
+    );
+  }
+  if (state.status === 'error' || !state.src) {
+    return (
+      <div className="p-6 flex items-center justify-center text-[0.75rem] text-red-600 gap-1.5">
+        <AlertCircle size={12} />
+        <span>无法加载图片预览</span>
+      </div>
+    );
+  }
+  return (
+    <div className="p-3 flex items-center justify-center">
+      <img
+        src={state.src}
+        alt={name}
+        className="max-w-full max-h-[400px] object-contain rounded border border-canvas-deep"
+      />
+    </div>
+  );
+}
+
 function PreviewBody({
   preview,
   rootPath = '',
@@ -1024,9 +1139,15 @@ function PreviewBody({
   const isOfficeMedia = Boolean(kind);
   const isPdf = e === 'pdf'; // WKWebView/WebView2 原生渲 PDF,直接 iframe 塞 raw 字节即可
   const isMedia = isImage || isVideo || isAudio || isPdf || isOffice;
+  const isInlineMedia = preview.mediaScope === 'inline';
+  const isOutsideInlineMedia = isInlineMedia && Boolean(preview.outsideWorkspace);
+  const inlineMediaUrl = useMemo(
+    () => (isInlineMedia && preview.path ? buildInlineMediaUrl(preview.path, preview.inlineWithin || rootPath) : ''),
+    [isInlineMedia, preview.path, preview.inlineWithin, rootPath],
+  );
   // Truncated files can't be edited — saving would write back only the first
   // 256KB and silently destroy the tail.
-  const editable = !isMedia && !preview.binary && !preview.truncated && !preview.loading && !preview.error;
+  const editable = !isOutsideInlineMedia && !isMedia && !preview.binary && !preview.truncated && !preview.loading && !preview.error;
   const isMarkdown = e === 'md' || e === 'markdown';
   // r303: html/mermaid/jsx/tsx 统一走 ArtifactPreview（支持预览/代码切换及 ArtifactDock 并列停靠）；
   // 本地 .svg 保持走静态 <img> 渲染，阻断不可信仓库 SVG 的脚本与外联执行。
@@ -1098,7 +1219,16 @@ function PreviewBody({
   const doCopy = useCallback(async () => {
     if (copyKind === 'image') {
       if (!canCopyImageBitmap()) { flashCopy('err', '当前环境不支持复制图片'); return; }
-      const r = await copyImageBitmap(rawUrl(preview.path), e);
+      let copySrc = inlineMediaUrl || rawUrl(preview.path);
+      if (isInlineMedia && e === 'svg' && inlineMediaUrl) {
+        const loaded = await loadInlineMediaBlob(inlineMediaUrl, { isSvg: true });
+        if (!loaded?.ok || !loaded.src) {
+          flashCopy('err', '复制失败：SVG 清洗或加载失败');
+          return;
+        }
+        copySrc = loaded.src;
+      }
+      const r = await copyImageBitmap(copySrc, e);
       flashCopy(r.ok ? 'ok' : 'err', r.ok ? '已复制图片'
         : r.reason === 'unsupported' ? '当前环境不支持复制图片' : `复制失败：${r.reason}`);
       return;
@@ -1122,7 +1252,7 @@ function PreviewBody({
     }
     const ok = await copyText(text);
     flashCopy(ok ? 'ok' : 'err', ok ? '已复制' : '复制失败：剪贴板不可用');
-  }, [copyKind, preview, e, flashCopy]);
+  }, [copyKind, preview, e, flashCopy, isInlineMedia, inlineMediaUrl]);
 
   const save = useCallback(async () => {
     setSaving(true);
@@ -1252,8 +1382,8 @@ function PreviewBody({
             >
               <ExternalLink size={10} /><span className="max-md:hidden">用默认App打开</span>
             </button>
-            {/* 删除只留红色垃圾桶图标(语义在 title/aria-label),不占横排宽度。 */}
-            {onDelete && (
+            {/* 删除只留红色垃圾桶图标(语义在 title/aria-label),不占横排宽度。非当前工作区 inline 媒体隐藏删除按钮。 */}
+            {onDelete && !isOutsideInlineMedia && (
               <button
                 onClick={() => onDelete({ path: preview.path, name: preview.name, parentPath: preview.path.replace(/[/\\][^/\\]*$/, '') })}
                 aria-label="删除此文件（10 秒内可撤销）"
@@ -1301,13 +1431,17 @@ function PreviewBody({
             className="w-full h-full min-h-[200px] px-3 py-2 text-[0.75rem] font-mono leading-5 text-ink bg-canvas resize-none focus:outline-none"
           />
         ) : isImage ? (
-          <div className="p-3 flex items-center justify-center">
-            <img
-              src={rawUrl(preview.path)}
-              alt={preview.name}
-              className="max-w-full max-h-[400px] object-contain rounded border border-canvas-deep"
-            />
-          </div>
+          isInlineMedia ? (
+            <InlineMediaImagePreview url={inlineMediaUrl} isSvg={e === 'svg'} name={preview.name} />
+          ) : (
+            <div className="p-3 flex items-center justify-center">
+              <img
+                src={rawUrl(preview.path)}
+                alt={preview.name}
+                className="max-w-full max-h-[400px] object-contain rounded border border-canvas-deep"
+              />
+            </div>
+          )
         ) : isOfficeMedia ? (
           <Suspense
             fallback={(
@@ -1318,10 +1452,11 @@ function PreviewBody({
             )}
           >
             <OfficeMediaPreview
-              key={preview.path}
+              key={`${preview.path}:${inlineMediaUrl}`}
               path={preview.path}
               name={preview.name}
               kind={kind}
+              srcOverride={inlineMediaUrl || undefined}
               onOpenDefaultApp={() => openWithDefaultApp(preview.path)}
             />
           </Suspense>

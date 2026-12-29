@@ -25,7 +25,7 @@ import {
   classifyImageError, looksLikeHtml, normalizeImageBaseURL, detectTaskShape, extractGenericTaskState,
 } from '../utils/image-protocols.js';
 import { classifyCustomId, MJ_RENDERED_KINDS } from '../utils/mj-actions.js';
-import { readCapped } from '../utils/read-capped.js';
+import { readCapped, readRegularFileCapped } from '../utils/read-capped.js';
 // r126:image-providers.json 的守卫读写 —— 损坏(半写 / 被外部改坏)时首读备份、写入一律 409 拒绝,不用空列表覆盖。
 import { readJsonGuarded, assertWritable, corruptWarning, isConfigGuardError, sendConfigGuardError } from '../utils/guarded-json.js';
 // r56 按 provider 生图代理:生图链路的三处外联(生成 POST / 图片下载 / 拉模型)统一
@@ -146,6 +146,29 @@ async function readImageProvidersDetailed() {
 }
 async function readImageProviders() {
   try { return (await readImageProvidersDetailed()).list; } catch { return []; }
+}
+
+/**
+ * r343: 纯只读、零写入副作用地提取已登记生图配置的 `savePath` 字符串数组。
+ * 绝不返回 apiKey / baseURL 等敏感字段；配置文件不存在、非普通文件、超限或损坏一律返回空数组，绝不触发备份写盘。
+ */
+export async function readRegisteredImageSavePaths(providersFilePath = imageProvidersPath()) {
+  try {
+    const raw = await readRegularFileCapped(providersFilePath, 1024 * 1024);
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out = [];
+    const seen = new Set();
+    for (const item of parsed) {
+      const sp = typeof item?.savePath === 'string' ? item.savePath.trim() : '';
+      if (!sp || seen.has(sp)) continue;
+      seen.add(sp);
+      out.push(sp);
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 // r126:写路由 catch 的统一出口 —— 配置守卫错误回 409 { error, code:'CONFIG_CORRUPT', file, backup },其余照旧。
 const sendRouteError = (res, err) => (isConfigGuardError(err) ? sendConfigGuardError(res, err) : res.status(err?.status || 500).json({ error: err.message }));

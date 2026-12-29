@@ -1,18 +1,18 @@
-import React, { useMemo } from 'react';
+import React, { useContext, useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import 'katex/dist/katex.min.css'; // CJ-3:KaTeX 样式(katex 本体经 mermaid 已在依赖里)
-import {
-  resolveImageSrc, preprocessImages, oversizedImageDataNote,
-} from '../utils/markdownImages.js';
+import { preprocessImages } from '../utils/markdownImages.js';
+import { preprocessChatInlineMedia } from '../utils/chatInlineMedia.js';
 import { createRehypeTocPlugin } from '../utils/markdownToc.js';
 import { ArtifactPreview, isPreviewable } from './ArtifactPreview.jsx';
 import { CodeBlock } from './CodeBlock.jsx';
 import { isGenuiLang } from './GenuiFence.jsx';
 import { GenuiFenceGate } from './GenuiFenceGate.jsx';
 import { MarkdownLink } from './ChatLinkPopover.jsx';
+import { ChatInlineMediaContext, MarkdownInlineMedia } from './ChatInlineMedia.jsx';
 import { dockKeyFor } from '../utils/artifactDock.js';
 
 // 围栏代码渲染。抽成函数以便注入 dockKeyPrefix(#3 稳定停靠身份的前缀);node 由
@@ -181,6 +181,9 @@ const markdownComponents = {
 export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   content, basePath, dockKeyPrefix, isStreaming = false, headingIdPrefix = '',
 }) {
+  const chatInlineMedia = useContext(ChatInlineMediaContext);
+  const chatMediaEnabled = Boolean(chatInlineMedia?.enabled);
+
   // basePath/dockKeyPrefix 变化时才重建 components,避免每次渲染都生成新组件。
   // dockKeyPrefix 在流式全程稳定(turn.uuid 恒为 'streaming' 哨兵 + 块序号),故不会抖动。
   const components = useMemo(() => ({
@@ -188,40 +191,26 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
     // #3 注入 dockKeyPrefix,让可预览代码块拿到稳定停靠身份。
     code: (props) => renderCode({ ...props, dockKeyPrefix, isStreaming }),
     a: ({ href, children }) => <MarkdownLink href={href} basePath={basePath}>{children}</MarkdownLink>,
-    img: ({ src, alt, title, width, height }) => {
-      const resolved = resolveImageSrc(src, basePath);
-      const oversized = oversizedImageDataNote(resolved);
-      // 超限 data 图片只给占位:整个 base64 字符串不进 DOM(几 MB 的 src 属性同样拖垮渲染)。
-      if (oversized) {
-        return (
-          <div className="my-3 rounded border border-canvas-deep bg-canvas-warm px-3 py-2 text-[0.8125rem] text-ink-muted">
-            🖼 {alt || '图片'} — {oversized}
-          </div>
-        );
-      }
-      const nw = Number(width);
-      const nh = Number(height);
-      const ratioStyle = Number.isFinite(nw) && nw > 0 && Number.isFinite(nh) && nh > 0
-        ? { aspectRatio: `${nw} / ${nh}` }
-        : undefined;
-      return (
-        <img
-          src={resolved}
-          alt={alt || ''}
-          title={title}
-          width={Number.isFinite(nw) && nw > 0 ? nw : undefined}
-          height={Number.isFinite(nh) && nh > 0 ? nh : undefined}
-          style={ratioStyle}
-          loading="lazy"
-          className="block max-w-full max-h-[360px] w-auto h-auto object-contain my-3 rounded border border-canvas-deep bg-canvas-warm/40"
-        />
-      );
-    },
+    img: ({ src, alt, title, width, height }) => (
+      <MarkdownInlineMedia
+        src={src}
+        alt={alt}
+        title={title}
+        width={width}
+        height={height}
+        basePath={basePath}
+        isStreaming={isStreaming}
+      />
+    ),
   }), [basePath, dockKeyPrefix, isStreaming]);
 
   // 聊天气泡与文件预览统一做图片正文预处理(修复前聊天气泡保持原文,用户只看到路径)。
   // isStreaming 透传:流式中末行不转换,防半截 base64 的 img src 逐 chunk 增长反复重解码。
-  const text = useMemo(() => preprocessImages(content, isStreaming), [content, isStreaming]);
+  // r343: 仅在聊天消息流显式启用 ChatInlineMediaContext.enabled === true 时叠加独立行 file:// 与音视频预处理。
+  const text = useMemo(() => {
+    const base = preprocessImages(content, isStreaming);
+    return chatMediaEnabled ? preprocessChatInlineMedia(base, isStreaming) : base;
+  }, [content, isStreaming, chatMediaEnabled]);
 
   const normalizedHeadingPrefix = typeof headingIdPrefix === 'string' ? headingIdPrefix.trim() : '';
 

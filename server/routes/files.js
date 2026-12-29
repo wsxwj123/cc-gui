@@ -17,6 +17,8 @@ import { isManagedBrowserProtectedPath } from '../utils/managed-browser-guard.js
 import {
   PATH_GATE_TIMEOUT_MS,
   REALPATH_TIMED_OUT,
+  UPLOAD_DIR,
+  checkRegisteredWorkspaceRoot,
   checkWorkspacePath,
   isWindowsNetworkPath,
   realpathNative,
@@ -26,6 +28,27 @@ import {
   statWithin,
   stripWin32LongPrefix,
 } from '../utils/safe-path.js';
+import {
+  INLINE_MEDIA_MAX_PATH_LEN,
+  SVG_MAX_BYTES,
+  collectProtectedRuntimeDirs,
+  getInlineMediaSpec,
+  hasControlChars as hasInlineMediaControlChars,
+  hasDisallowedAdsOrColon,
+  hasEncodedPathSeparator,
+  hasReservedWindowsDeviceName,
+  hasUnsafeDoubleSlashOrDevicePrefix,
+  inlineMediaSecurityHeaders,
+  inspectInlineMediaHeader,
+  isFilesystemRootPath,
+  isHomeOrAncestorRoot,
+  isInsideDirStrict,
+  isProtectedInlineMediaPath,
+  isProtectedRuntimeLexical,
+  isSafeRegisteredRoot,
+} from '../utils/inline-media-policy.js';
+import { readRegisteredImageSavePaths } from './image.js';
+import { getActiveSessionWorkspaces } from './chat.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
 import {
   hasUnsafeDotSegments,
@@ -357,6 +380,12 @@ const MAX_PARALLEL_OFFICE_PARSES = 2;
 const MAX_PARALLEL_OFFICE_ASSETS = 6;
 const activeOfficeParses = new Set();
 const activeOfficeAssets = new Set();
+
+// r343: 聊天内联媒体流独立并发桶（普通全量 8 槽 / 单区间 Range 8 槽，HEAD 免占槽，超限 429 带 Retry-After: 1）
+const MAX_PARALLEL_INLINE_MEDIA_READS = 8;
+const MAX_PARALLEL_INLINE_RANGE_READS = 8;
+const activeInlineMediaReads = new Set();
+const activeInlineRangeReads = new Set();
 
 // files/read 的 JSON 失败统一 {ok:false,code,error}(stable code,error 不含凭证/路径细节之外的信息)。
 function fileReadErrorCode(status) {
@@ -836,7 +865,7 @@ export async function resolveFilesReadWithWithin(rawPath, rawWithin, options = {
 // Extension → MIME for the raw byte endpoint (image/video/audio/pdf/office preview).
 const MIME = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
-  webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/x-icon',
+  webp: 'image/webp', avif: 'image/avif', svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/x-icon',
   mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', m4v: 'video/x-m4v',
   ogv: 'video/ogg',
   mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg',
@@ -1343,6 +1372,766 @@ async function handleFilesRead(req, res) {
 }
 router.get('/files/read', handleFilesRead);
 router.head('/files/read', handleFilesRead);
+
+// ── r343: 聊天内联媒体安全只读流式接口（GET / HEAD /api/files/inline-media）─────
+
+function sendInlineMediaError(req, res, status, code, error, extraHeaders = null) {
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-CGUI-Error-Code', code);
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      res.setHeader(k, v);
+    }
+  }
+  if (req.method === 'HEAD') {
+    return res.status(status).end();
+  }
+  return res.status(status).json({ ok: false, code, error });
+}
+
+/**
+ * r343: 与 r339 同源的逐段迭代软链展开原语，针对单一已验证允许根 `{ raw, real }` 展开 `rawPath`。
+ * 返回：
+ *   - `{ status: 'found', real, stat, trailingDirHint }`
+ *   - `{ status: 'enoent', resolvedTarget, trailingDirHint }`（严格确认落于 `root.real` 之内）
+ *   - `{ status: 'outside' }`（越界、软链逃逸、经外部目录折回、超跳上限、EACCES/ELOOP 等）
+ *   - `{ status: 'forbidden', reason }`（软链目标含控制符/非法前缀/保留名/ADS/编码分隔符）
+ *   - `{ status: 'invalid', reason }`（允许根内非目录中间段 ENOTDIR）
+ *   - `{ status: 'timeout' }`
+ */
+export async function resolvePathWithinStrict(rawPath, root, options = {}) {
+  const plat = options.platform || process.platform;
+  const isWin = plat === 'win32';
+  const pathMod = isWin ? win32 : posix;
+  const maxHops = Number.isFinite(options.maxHops) && options.maxHops > 0 ? options.maxHops : MAX_WITHIN_SYMLINK_HOPS;
+  const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : PATH_GATE_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+  const leftMs = () => Math.max(0, deadline - Date.now());
+  const lstatFn = options.lstatFn || lstat;
+  const readlinkFn = options.readlinkFn || readlink;
+
+  const rootReal = isWin ? stripWin32LongPrefix(root.real) : root.real;
+  const rootRaw = isWin ? stripWin32LongPrefix(root.raw || root.real) : (root.raw || root.real);
+  const inside = (child, parent) => isInsideDirStrict(pathMod, child, parent);
+  const onTrack = (p) => inside(p, rootReal) || inside(rootReal, p);
+
+  let trailingDirHint = hasTrailingDirIntent(rawPath, isWin);
+  const pathParts = splitRawPreservingDotDot(rawPath, isWin);
+  const rootRawParts = splitRawPreservingDotDot(rootRaw, isWin);
+  const rootRealParts = splitRawPreservingDotDot(rootReal, isWin);
+
+  let matchedSuffix = null;
+  if (!rootRawParts.segs.includes('..')) {
+    matchedSuffix = matchLeadingNoDotDotPrefix(pathParts, rootRawParts, isWin);
+  }
+  if (matchedSuffix === null) {
+    matchedSuffix = matchLeadingNoDotDotPrefix(pathParts, rootRealParts, isWin);
+  }
+
+  let cur = matchedSuffix !== null ? rootReal : pathParts.root;
+  const queue = matchedSuffix !== null ? matchedSuffix.slice() : pathParts.segs.slice();
+  let hops = 0;
+  let lastStat = null;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (!seg || seg === '.') continue;
+
+    if (seg === '..') {
+      if (!inside(cur, rootReal)) return { status: 'outside' };
+      const parent = pathMod.dirname(cur);
+      if (!inside(parent, rootReal)) return { status: 'outside' };
+      cur = parent;
+      lastStat = null;
+      continue;
+    }
+
+    const next = pathMod.join(cur, seg);
+    const lstRes = await statWithin(next, {
+      statOf: lstatFn,
+      timeoutMs: leftMs(),
+      platform: plat,
+      stuckKind: 'gate',
+    });
+    if (lstRes.timedOut) return { status: 'timeout' };
+
+    if (lstRes.error || !lstRes.stat) {
+      const errCode = lstRes.error?.code;
+      if (errCode === 'ENOTDIR') {
+        if (!inside(cur, rootReal) || !inside(next, rootReal)) return { status: 'outside' };
+        return { status: 'invalid', reason: 'not-dir' };
+      }
+      if (errCode === 'ENOENT') {
+        if (!onTrack(cur) || !onTrack(next)) return { status: 'outside' };
+        let foldCur = next;
+        for (const remSeg of queue) {
+          if (!remSeg || remSeg === '.') continue;
+          if (remSeg === '..') {
+            if (!inside(foldCur, rootReal)) return { status: 'outside' };
+            const foldParent = pathMod.dirname(foldCur);
+            if (!inside(foldParent, rootReal)) return { status: 'outside' };
+            foldCur = foldParent;
+          } else {
+            foldCur = pathMod.join(foldCur, remSeg);
+          }
+        }
+        if (!inside(foldCur, rootReal)) return { status: 'outside' };
+        return { status: 'enoent', resolvedTarget: foldCur, trailingDirHint };
+      }
+      return { status: 'outside' };
+    }
+
+    const st = lstRes.stat;
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > maxHops) return { status: 'outside' };
+      const rlRes = await readlinkWithin(readlinkFn, next, leftMs());
+      if (rlRes.timedOut) return { status: 'timeout' };
+      if (rlRes.error || typeof rlRes.target !== 'string' || !rlRes.target) {
+        return { status: 'outside' };
+      }
+      const linkTarget = rlRes.target;
+      if (queue.length === 0 && hasTrailingDirIntent(linkTarget, isWin)) {
+        trailingDirHint = true;
+      }
+      if (hasInlineMediaControlChars(linkTarget)) {
+        return { status: 'forbidden', reason: 'symlink-ctrl' };
+      }
+      if (hasEncodedPathSeparator(linkTarget)) {
+        return { status: 'forbidden', reason: 'symlink-encoded-sep' };
+      }
+
+      if (isWin) {
+        // Win32 readlink 4 形态白名单（盘符后严禁 `:`，并做保留名检查）
+        const m1 = /^(?:\\\\\?|\\\?\?)\\([A-Za-z]):([\\/][\s\S]*)$/.exec(linkTarget);
+        if (m1) {
+          const rest = m1[2] || '';
+          if (rest.includes(':') || hasReservedWindowsDeviceName(`${m1[1]}:${rest}`)) {
+            return { status: 'forbidden', reason: 'symlink-win-illegal' };
+          }
+          cur = `${m1[1]}:\\`;
+          queue.unshift(...rest.split(/[\\/]+/).filter(Boolean));
+        } else if (/^(?:\\\\\?\\UNC\\|\\\?\?\\UNC\\|[/\\]{2}|\\\\\?\\|\\\?\?\\|\\\\\.\\|[/\\]\?\?[/\\]|[/\\]device[/\\])/i.test(linkTarget)) {
+          return { status: 'forbidden', reason: 'symlink-network-or-device' };
+        } else {
+          const m2 = /^([A-Za-z]):[\\/]([\s\S]*)$/.exec(linkTarget);
+          if (m2) {
+            const rest = m2[2] || '';
+            if (rest.includes(':') || hasReservedWindowsDeviceName(`${m2[1]}:${rest}`)) {
+              return { status: 'forbidden', reason: 'symlink-win-illegal' };
+            }
+            cur = `${m2[1]}:\\`;
+            queue.unshift(...rest.split(/[\\/]+/).filter(Boolean));
+          } else if (/^[\\/](?![\\/])/.test(linkTarget)) {
+            if (linkTarget.includes(':') || hasReservedWindowsDeviceName(linkTarget)) {
+              return { status: 'forbidden', reason: 'symlink-win-illegal' };
+            }
+            const dm = /^([A-Za-z]):/.exec(cur);
+            if (!dm) return { status: 'forbidden', reason: 'symlink-no-drive' };
+            cur = `${dm[1]}:\\`;
+            queue.unshift(...linkTarget.slice(1).split(/[\\/]+/).filter(Boolean));
+          } else {
+            if (/^[\\/]/.test(linkTarget) || linkTarget.includes(':') || hasReservedWindowsDeviceName(linkTarget)) {
+              return { status: 'forbidden', reason: 'symlink-win-illegal' };
+            }
+            queue.unshift(...linkTarget.split(/[\\/]+/).filter(Boolean));
+          }
+        }
+      } else {
+        if (hasUnsafeDoubleSlashOrDevicePrefix(linkTarget) || hasReservedWindowsDeviceName(linkTarget) || hasDisallowedAdsOrColon(linkTarget, plat)) {
+          return { status: 'forbidden', reason: 'symlink-posix-illegal' };
+        }
+        if (linkTarget.startsWith('/')) {
+          cur = '/';
+          queue.unshift(...linkTarget.slice(1).split(/\/+/).filter(Boolean));
+        } else {
+          queue.unshift(...linkTarget.split(/\/+/).filter(Boolean));
+        }
+      }
+      lastStat = null;
+      continue;
+    }
+
+    // 实体目录/文件若既不在 rootReal 内也不是 rootReal 祖先，则已跳出轨道（杜绝经外部目录再折回工作区）
+    if (!onTrack(next)) {
+      return { status: 'outside' };
+    }
+    if (queue.length > 0 && !st.isDirectory()) {
+      if (!inside(next, rootReal)) return { status: 'outside' };
+      return { status: 'invalid', reason: 'not-dir' };
+    }
+    cur = next;
+    lastStat = st;
+  }
+
+  if (!lastStat) {
+    const endRes = await statWithin(cur, {
+      statOf: lstatFn,
+      timeoutMs: leftMs(),
+      platform: plat,
+      stuckKind: 'gate',
+    });
+    if (endRes.timedOut) return { status: 'timeout' };
+    if (endRes.error || !endRes.stat) {
+      if (!inside(cur, rootReal)) return { status: 'outside' };
+      if (endRes.error?.code === 'ENOENT') {
+        return { status: 'enoent', resolvedTarget: cur, trailingDirHint };
+      }
+      return { status: 'outside' };
+    }
+    lastStat = endRes.stat;
+  }
+
+  if (!inside(cur, rootReal)) return { status: 'outside' };
+  return { status: 'found', real: cur, stat: lastStat, trailingDirHint };
+}
+
+/**
+ * r343: `/api/files/inline-media` 阶段 1–3 核心路径安全裁决（导出供白盒单测与路由共用）。
+ * 返回 `{ ok: true, real, spec }` | `{ ok: false, status, code, error, isLocalOnly? }`。
+ */
+export async function resolveInlineMediaRequest(rawPath, {
+  hasWithin = false,
+  rawWithin = undefined,
+  isLocal = true,
+  platform: plat = process.platform,
+  home = HOME,
+  uploadDir = UPLOAD_DIR,
+  timeoutMs = PATH_GATE_TIMEOUT_MS,
+  activeWorkspacesFn = getActiveSessionWorkspaces,
+  savePathsFn = readRegisteredImageSavePaths,
+  checkRegisteredWorkspaceRootFn = checkRegisteredWorkspaceRoot,
+  ensureHomeRealFn = ensureFilesHomeRealCached,
+  isRemoteSensitiveFn = isRemoteSensitiveHomePath,
+  realpathOutcomeFn = realpathOutcome,
+  lstatFn = lstat,
+  statFn = stat,
+  readlinkFn = readlink,
+} = {}) {
+  const isWin = plat === 'win32';
+  const pathMod = isWin ? win32 : posix;
+
+  // ── 阶段 1：基础参数 + 双斜杠/设备前缀优先 403 + 非本机敏感目录最先 403 LOCAL_ONLY + within 严检 ──
+  if (
+    typeof rawPath !== 'string'
+    || !rawPath
+    || rawPath.length > INLINE_MEDIA_MAX_PATH_LEN
+    || hasInlineMediaControlChars(rawPath)
+  ) {
+    return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '媒体路径参数无效' };
+  }
+  if (
+    hasWithin
+    && (
+      typeof rawWithin !== 'string'
+      || !rawWithin
+      || rawWithin.length > INLINE_MEDIA_MAX_PATH_LEN
+      || hasInlineMediaControlChars(rawWithin)
+    )
+  ) {
+    return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '工作区范围参数无效' };
+  }
+
+  // 优先拦截纯/混合双斜杠与设备/卷前缀、编码分隔符、双平台 5 步保留名与 ADS → 403 MEDIA_FORBIDDEN
+  if (
+    hasUnsafeDoubleSlashOrDevicePrefix(rawPath)
+    || (hasWithin && hasUnsafeDoubleSlashOrDevicePrefix(rawWithin))
+  ) {
+    return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '不支持访问网络共享或设备路径' };
+  }
+
+  // 预热 $HOME 真实路径缓存（仅平台与 home 同宿主时回退宿主缓存；超时返 504）
+  const useHostHomeCache = plat === process.platform && home === HOME;
+  const [homeStateA, homeStateB] = await Promise.all([
+    useHostHomeCache ? ensureHomeRealCached().catch(() => null) : Promise.resolve(null),
+    ensureHomeRealFn(home),
+  ]);
+  if (homeStateB?.timedOut) {
+    return { ok: false, status: 504, code: 'MEDIA_TIMEOUT', error: '解析用户家目录超时，请稍后重试' };
+  }
+  const homeReal = homeStateB?.real || (useHostHomeCache && typeof homeStateA === 'string' ? homeStateA : null);
+
+  // ① 非本机敏感目录零磁盘 I/O 词法快速拦截（仅对平台绝对路径，避免相对路径 .ssh/a.png 误归 403 而非 400）
+  if (!isLocal) {
+    if (
+      isStrictAbsoluteOfficePath(rawPath, plat)
+      && isRemoteSensitiveHomePathLexical(rawPath, { home, homeReal, platform: plat })
+    ) {
+      return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
+    }
+    if (
+      hasWithin
+      && isStrictAbsoluteOfficePath(rawWithin, plat)
+      && isRemoteSensitiveHomePathLexical(rawWithin, { home, homeReal, platform: plat })
+    ) {
+      return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
+    }
+  }
+
+  // ② 跨平台安全拦截（编码分隔符 / 5 步保留名 / ADS）与严格绝对路径检查（纯词法、零磁盘 I/O，先于异步触盘）
+  if (
+    hasEncodedPathSeparator(rawPath)
+    || hasReservedWindowsDeviceName(rawPath)
+    || hasDisallowedAdsOrColon(rawPath, plat)
+    || (hasWithin && (
+      hasEncodedPathSeparator(rawWithin)
+      || hasReservedWindowsDeviceName(rawWithin)
+      || hasDisallowedAdsOrColon(rawWithin, plat)
+    ))
+  ) {
+    return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '路径命中安全策略黑名单，拒绝访问' };
+  }
+
+  if (!isStrictAbsoluteOfficePath(rawPath, plat)) {
+    return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '必须提供合法的平台绝对路径' };
+  }
+  if (hasWithin && !isStrictAbsoluteOfficePath(rawWithin, plat)) {
+    return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '工作区范围必须为合法的平台绝对路径' };
+  }
+
+  // ③ 对已通过格式与黑名单校验的合法绝对路径，异步复核软链是否指向四大敏感目录 → 403 LOCAL_ONLY
+  if (!isLocal) {
+    if (await isRemoteSensitiveFn(rawPath, null, { home, platform: plat })) {
+      return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
+    }
+    if (hasWithin && await isRemoteSensitiveFn(rawWithin, null, { home, platform: plat })) {
+      return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
+    }
+  }
+
+  let withinRoot = null;
+  if (hasWithin) {
+    if (
+      hasEncodedPathSeparator(rawWithin)
+      || hasReservedWindowsDeviceName(rawWithin)
+      || hasDisallowedAdsOrColon(rawWithin, plat)
+      || isFilesystemRootPath(rawWithin, plat)
+      || isHomeOrAncestorRoot(rawWithin, { home, homeReal, platform: plat })
+      || isProtectedInlineMediaPath(rawWithin, { home, homeReal, platform: plat })
+      || isProtectedRuntimeLexical(rawWithin, { home, homeReal, platform: plat })
+    ) {
+      return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '工作区范围受安全策略限制，拒绝访问' };
+    }
+
+    const activeWorkspaces = typeof activeWorkspacesFn === 'function' ? activeWorkspacesFn() : [];
+    const withinVerdict = await checkRegisteredWorkspaceRootFn(rawWithin, {
+      activeWorkspaces,
+      timeoutMs,
+      platform: plat,
+      home,
+    });
+    if (!withinVerdict || !withinVerdict.ok) {
+      if (withinVerdict?.code === 'TIMEOUT') {
+        return { ok: false, status: 504, code: 'MEDIA_TIMEOUT', error: '解析工作区范围超时，请稍后重试' };
+      }
+      if (withinVerdict?.status === 403) {
+        return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '工作区范围未登记或受安全策略限制' };
+      }
+      return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '工作区范围目录无效或不存在' };
+    }
+
+    const withinReal = isWin ? stripWin32LongPrefix(withinVerdict.real) : withinVerdict.real;
+    const workspaceReal = isWin ? stripWin32LongPrefix(withinVerdict.workspaceReal) : withinVerdict.workspaceReal;
+    if (!isLocal && await isRemoteSensitiveFn(rawWithin, withinReal, { home, platform: plat })) {
+      return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
+    }
+    if (
+      isFilesystemRootPath(withinReal, plat)
+      || isHomeOrAncestorRoot(withinReal, { home, homeReal, platform: plat })
+      || isProtectedInlineMediaPath(withinReal, { home, homeReal, platform: plat })
+      || isProtectedRuntimeLexical(withinReal, { home, homeReal, platform: plat })
+      || !isInsideDirStrict(pathMod, withinReal, workspaceReal)
+    ) {
+      return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '工作区真实目录命中安全限制，拒绝访问' };
+    }
+    withinRoot = { raw: rawWithin, real: withinReal };
+  }
+
+  // ── 阶段 2：目标静态黑名单 + 编码分隔符 + 尾斜杠拒绝 + 19 类词法扩展名白名单（纯词法、零同步 FS） ──
+  if (
+    hasEncodedPathSeparator(rawPath)
+    || hasReservedWindowsDeviceName(rawPath)
+    || hasDisallowedAdsOrColon(rawPath, plat)
+    || isProtectedInlineMediaPath(rawPath, { home, homeReal, platform: plat })
+    || isProtectedRuntimeLexical(rawPath, { home, homeReal, platform: plat })
+  ) {
+    return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标路径命中安全黑名单，拒绝访问' };
+  }
+
+  // 双平台统一拦截尾斜杠与尾目录意图（/、\、/.、\.）→ 400 MEDIA_INVALID_PATH
+  if (hasTrailingDirIntent(rawPath, true) || hasTrailingDirIntent(rawPath, false)) {
+    return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '媒体路径不得指向目录' };
+  }
+
+  // 带明确非媒体后缀的目标（如 evil.html、secret.env）在阶段 2 提前返回 403 MEDIA_UNSUPPORTED_TYPE（早于磁盘探测）；
+  // 无扩展名路径（如允许根内的目录 /ws/out）延后到阶段 3：越界仍返 403 MEDIA_FORBIDDEN，允许根内目录/非普通文件返 400 MEDIA_INVALID_PATH，普通无后缀文件返 403 MEDIA_UNSUPPORTED_TYPE。
+  const rawBaseName = rawPath.split(/[/\\]/).pop() || '';
+  const hasLexicalExt = rawBaseName.lastIndexOf('.') > 0 && rawBaseName.lastIndexOf('.') < rawBaseName.length - 1;
+  if (hasLexicalExt && !getInlineMediaSpec(rawPath)) {
+    return { ok: false, status: 403, code: 'MEDIA_UNSUPPORTED_TYPE', error: '不支持的媒体文件类型' };
+  }
+
+  // ── 阶段 3：按序惰性逐段软链校验 + ENOENT 立即短路 + 黑名单与 19 类扩展名双复核 ──
+  const statBigintFn = (p) => statFn(p, { bigint: true });
+  const checkProtectedRuntimeDevInoAsync = async (resolvedReal) => {
+    const protectedDirs = collectProtectedRuntimeDirs({ home, homeReal, platform: plat });
+    if (protectedDirs.length === 0) return null;
+    const perStatMs = Math.min(timeoutMs, 1000);
+    const ids = new Set();
+    const statResults = await Promise.all(
+      protectedDirs.map((d) => statWithin(d, { statOf: statBigintFn, timeoutMs: perStatMs, platform: plat, stuckKind: 'probe' })),
+    );
+    for (const r of statResults) {
+      if (r?.timedOut) {
+        return { ok: false, status: 504, code: 'MEDIA_TIMEOUT', error: '复核安全目录身份超时，请稍后重试' };
+      }
+      const st = r?.stat;
+      if (st && st.isDirectory?.() && st.dev != null && st.ino != null && String(st.ino) !== '0') {
+        ids.add(`${st.dev}:${st.ino}`);
+      }
+    }
+    if (ids.size === 0) return null;
+
+    let cur = pathMod.resolve(resolvedReal);
+    let reachedRoot = false;
+    for (let i = 0; i < 64; i += 1) {
+      const r = await statWithin(cur, { statOf: statBigintFn, timeoutMs: perStatMs, platform: plat, stuckKind: 'probe' });
+      if (r?.timedOut) {
+        return { ok: false, status: 504, code: 'MEDIA_TIMEOUT', error: '复核目标目录身份超时，请稍后重试' };
+      }
+      if (r?.error) {
+        if (r.error.code !== 'ENOENT' && r.error.code !== 'ENOTDIR') {
+          return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标路径命中安全策略限制，拒绝访问' };
+        }
+      } else if (r?.stat && r.stat.dev != null && r.stat.ino != null && ids.has(`${r.stat.dev}:${r.stat.ino}`)) {
+        return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标路径命中受保护运行时目录，拒绝访问' };
+      }
+      const parent = pathMod.dirname(cur);
+      if (parent === cur) {
+        reachedRoot = true;
+        break;
+      }
+      cur = parent;
+    }
+    if (!reachedRoot) {
+      return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标路径超出安全目录深度限制，拒绝访问' };
+    }
+    return null;
+  };
+
+  const checkResolvedTargetSecurity = async (targetPath, { verifyDevIno = false } = {}) => {
+    if (!isLocal && await isRemoteSensitiveFn(targetPath, null, { home, platform: plat })) {
+      return { ok: false, status: 403, code: 'LOCAL_ONLY', error: '敏感配置与密钥目录仅限电脑本机访问', isLocalOnly: true };
+    }
+    if (
+      hasUnsafeDoubleSlashOrDevicePrefix(targetPath)
+      || hasEncodedPathSeparator(targetPath)
+      || hasReservedWindowsDeviceName(targetPath)
+      || hasDisallowedAdsOrColon(targetPath, plat)
+      || isProtectedInlineMediaPath(targetPath, { home, homeReal, platform: plat })
+      || isProtectedRuntimeLexical(targetPath, { home, homeReal, platform: plat })
+    ) {
+      return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标路径命中安全策略限制，拒绝访问' };
+    }
+    if (verifyDevIno) {
+      return checkProtectedRuntimeDevInoAsync(targetPath);
+    }
+    return null;
+  };
+
+  let hadTimeout = false;
+
+  const tryAllowRoot = async (rootObj) => {
+    const r = await resolvePathWithinStrict(rawPath, rootObj, {
+      platform: plat,
+      maxHops: MAX_WITHIN_SYMLINK_HOPS,
+      timeoutMs,
+      lstatFn,
+      readlinkFn,
+    });
+    if (r.status === 'timeout') {
+      hadTimeout = true;
+      return null;
+    }
+    if (r.status === 'outside') return null;
+    if (r.status === 'forbidden') {
+      return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '符号链接目标或路径命中安全策略限制' };
+    }
+    if (r.status === 'invalid') {
+      return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '目标路径无效' };
+    }
+    if (r.status === 'enoent') {
+      // 允许根内 ENOENT：先复核黑名单，再复核 19 类媒体扩展名白名单（消除悬空非媒体软链 404/403 差分），随后立即短路 404
+      const secErr = await checkResolvedTargetSecurity(r.resolvedTarget);
+      if (secErr) return secErr;
+      if (!getInlineMediaSpec(r.resolvedTarget)) {
+        return { ok: false, status: 403, code: 'MEDIA_UNSUPPORTED_TYPE', error: '符号链接指向不支持的文件类型' };
+      }
+      if (r.trailingDirHint) {
+        return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '媒体路径不得指向目录' };
+      }
+      return { ok: false, status: 404, code: 'MEDIA_NOT_FOUND', error: '目标媒体文件不存在' };
+    }
+    if (r.status === 'found') {
+      const secErr = await checkResolvedTargetSecurity(r.real, { verifyDevIno: true });
+      if (secErr) return secErr;
+      if (r.trailingDirHint || !r.stat?.isFile?.()) {
+        return { ok: false, status: 400, code: 'MEDIA_INVALID_PATH', error: '目标不是普通媒体文件' };
+      }
+      const realSpec = getInlineMediaSpec(r.real);
+      if (!realSpec) {
+        return { ok: false, status: 403, code: 'MEDIA_UNSUPPORTED_TYPE', error: '不支持的媒体文件类型' };
+      }
+      return { ok: true, real: r.real, spec: realSpec };
+    }
+    return null;
+  };
+
+  // ① withinRoot（优先命中并短路，绝不因外置慢盘 savePath 拖慢工作区加载）
+  if (withinRoot) {
+    const verdict = await tryAllowRoot(withinRoot);
+    if (verdict) return verdict;
+  }
+
+  // ② 本机上传附件目录 UPLOAD_DIR（命中存在或根内 ENOENT 立即短路）
+  if (typeof uploadDir === 'string' && uploadDir) {
+    const upRealRes = await realpathOutcomeFn(uploadDir, { timeoutMs, platform: plat, stuckKind: 'probe' });
+    if (upRealRes?.timedOut) {
+      hadTimeout = true;
+    } else if (upRealRes?.real) {
+      const upReal = isWin ? stripWin32LongPrefix(upRealRes.real) : upRealRes.real;
+      const verdict = await tryAllowRoot({ raw: uploadDir, real: upReal });
+      if (verdict) return verdict;
+    }
+  }
+
+  // ③ 惰性逐条遍历已登记生图配置保存目录 savePath（纯词法预检、零同步 FS，单条超时跳过不阻断其余合法根）
+  const rawSavePaths = typeof savePathsFn === 'function' ? await savePathsFn() : [];
+  if (Array.isArray(rawSavePaths) && rawSavePaths.length > 0) {
+    for (const sp of rawSavePaths) {
+      if (!isSafeRegisteredRoot(sp, { home, homeReal, platform: plat })) continue;
+      if (!isLocal && await isRemoteSensitiveFn(sp, null, { home, platform: plat })) continue;
+
+      const spRealRes = await realpathOutcomeFn(sp, { timeoutMs, platform: plat, stuckKind: 'probe' });
+      if (spRealRes?.timedOut) {
+        hadTimeout = true;
+        continue;
+      }
+      if (!spRealRes?.real) continue;
+
+      const spReal = isWin ? stripWin32LongPrefix(spRealRes.real) : spRealRes.real;
+      if (!isSafeRegisteredRoot(spReal, { home, homeReal, platform: plat })) continue;
+      if (!isLocal && await isRemoteSensitiveFn(sp, spReal, { home, platform: plat })) continue;
+      // 对已解析的允许根同步做异步限时 dev:ino 复核，消除受保护运行时目录经硬链/别名挂载后的 404/403 差分
+      const spDevInoErr = await checkProtectedRuntimeDevInoAsync(spReal);
+      if (spDevInoErr) {
+        if (spDevInoErr.status === 504) hadTimeout = true;
+        continue;
+      }
+
+      const verdict = await tryAllowRoot({ raw: sp, real: spReal });
+      if (verdict) return verdict;
+    }
+  }
+
+  if (hadTimeout) {
+    return { ok: false, status: 504, code: 'MEDIA_TIMEOUT', error: '解析媒体路径超时，请稍后重试' };
+  }
+  return { ok: false, status: 403, code: 'MEDIA_FORBIDDEN', error: '目标媒体不在允许访问的安全目录范围内' };
+}
+
+async function handleInlineMedia(req, res) {
+  try {
+    const isLocal = isLocalReq(req);
+    const hasWithin = Object.prototype.hasOwnProperty.call(req.query, 'within');
+    const resolved = await resolveInlineMediaRequest(req.query.path, {
+      hasWithin,
+      rawWithin: req.query.within,
+      isLocal,
+    });
+    if (!resolved.ok) {
+      if (resolved.isLocalOnly) {
+        return sendSensitiveLocalOnly(req, res, `${req.method} /api/files/inline-media (sensitive dir)`);
+      }
+      return sendInlineMediaError(req, res, resolved.status, resolved.code, resolved.error);
+    }
+
+    const { real, spec } = resolved;
+
+    // ── 阶段 4：防 TOCTOU 打开普通文件 + 魔数/容器头校验 ──
+    const opened = await openRegularFileHandle(real);
+    if (!opened.ok) {
+      if (opened.kind === 'forbidden') {
+        return sendInlineMediaError(req, res, 403, 'MEDIA_FORBIDDEN', '目标媒体受安全策略保护，禁止访问');
+      }
+      if (opened.kind === 'not_found') {
+        return sendInlineMediaError(req, res, 404, 'MEDIA_NOT_FOUND', '目标媒体文件不存在');
+      }
+      if (opened.kind === 'not_regular') {
+        return sendInlineMediaError(req, res, 400, 'MEDIA_INVALID_PATH', '目标不是普通媒体文件');
+      }
+      return sendInlineMediaError(req, res, 500, 'MEDIA_READ_FAILED', '读取媒体失败');
+    }
+
+    const { fh, stat: stBig } = opened;
+    let handedOff = false;
+    try {
+      const totalSize = Number(stBig.size);
+      if (!Number.isSafeInteger(totalSize) || totalSize <= 0) {
+        return sendInlineMediaError(req, res, 415, 'MEDIA_CONTENT_MISMATCH', '媒体文件为空或内容不合法');
+      }
+      if (spec.ext === 'svg' && totalSize > SVG_MAX_BYTES) {
+        return sendInlineMediaError(req, res, 415, 'MEDIA_CONTENT_MISMATCH', 'SVG 文件超过 2 MiB 安全上限');
+      }
+
+      const headLen = Math.min(spec.ext === 'svg' ? 8192 : 512, totalSize);
+      const headBuf = Buffer.alloc(headLen);
+      const { bytesRead } = await fh.read(headBuf, 0, headLen, 0);
+      if (!inspectInlineMediaHeader(spec.ext, headBuf.subarray(0, bytesRead), totalSize)) {
+        return sendInlineMediaError(req, res, 415, 'MEDIA_CONTENT_MISMATCH', '文件内容与声明的媒体格式不匹配');
+      }
+
+      // ── 阶段 5：Range 206 / If-Range / HEAD / 安全响应头 / 8+8 独立并发桶 ──
+      const validators = buildFileValidators(stBig);
+      const secHeaders = inlineMediaSecurityHeaders(spec);
+      const applyHeaders = () => {
+        for (const [k, v] of Object.entries(secHeaders)) {
+          res.setHeader(k, v);
+        }
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('ETag', validators.etag);
+        res.setHeader('Last-Modified', validators.lastModified);
+      };
+
+      const hasRangeHeader = req.headers.range !== undefined;
+      const ifRangeOk = !hasRangeHeader || matchesIfRange(req.headers['if-range'], validators);
+      const rangeRes = hasRangeHeader
+        ? (ifRangeOk ? parseByteRange(req.headers.range, totalSize) : { kind: 'ignore' })
+        : { kind: 'none' };
+
+      if (rangeRes.kind === 'unsatisfiable') {
+        return sendInlineMediaError(
+          req,
+          res,
+          416,
+          'MEDIA_RANGE_NOT_SATISFIABLE',
+          '请求的字节范围超出媒体文件大小',
+          {
+            'Content-Range': `bytes */${totalSize}`,
+            'Accept-Ranges': 'bytes',
+          },
+        );
+      }
+
+      const isPartial = rangeRes.kind === 'partial';
+      const expectedBytes = isPartial ? rangeRes.length : totalSize;
+
+      // HEAD 短路：不占并发桶，保留精确 Content-Length 与全部安全头
+      if (req.method === 'HEAD') {
+        applyHeaders();
+        res.setHeader('Content-Length', expectedBytes);
+        if (isPartial) {
+          res.setHeader('Content-Range', `bytes ${rangeRes.start}-${rangeRes.end}/${totalSize}`);
+          return res.status(206).end();
+        }
+        return res.status(200).end();
+      }
+
+      if (req.destroyed || res.destroyed || res.writableEnded) {
+        return undefined;
+      }
+
+      const bucket = isPartial ? activeInlineRangeReads : activeInlineMediaReads;
+      const maxParallel = isPartial ? MAX_PARALLEL_INLINE_RANGE_READS : MAX_PARALLEL_INLINE_MEDIA_READS;
+      if (bucket.size >= maxParallel) {
+        return sendInlineMediaError(
+          req,
+          res,
+          429,
+          'MEDIA_READ_BUSY',
+          '并发媒体读取已达上限，请稍后重试',
+          { 'Retry-After': '1' },
+        );
+      }
+
+      const ticket = Symbol(isPartial ? 'inline-range' : 'inline-full');
+      bucket.add(ticket);
+      let idleTimer = null;
+      let released = false;
+      let stream = null;
+      const release = () => {
+        if (released) return;
+        released = true;
+        clearTimeout(idleTimer);
+        bucket.delete(ticket);
+      };
+
+      if (req.destroyed || res.destroyed || res.writableEnded) {
+        release();
+        return undefined;
+      }
+
+      const streamOpts = isPartial
+        ? { start: rangeRes.start, end: rangeRes.end, autoClose: true }
+        : { start: 0, end: totalSize - 1, autoClose: true };
+
+      try {
+        stream = fh.createReadStream(streamOpts);
+        handedOff = true;
+      } catch {
+        release();
+        return sendInlineMediaError(req, res, 500, 'MEDIA_READ_FAILED', '创建媒体读取流失败');
+      }
+
+      const onIdle = () => {
+        if (res.headersSent) res.destroy();
+        else sendInlineMediaError(req, res, 504, 'MEDIA_TIMEOUT', '读取媒体流超时');
+        stream.destroy();
+        release();
+      };
+      idleTimer = setTimeout(onIdle, RAW_READ_IDLE_MS);
+
+      let sentBytes = 0;
+      res.on('close', () => {
+        stream.destroy();
+        release();
+      });
+      res.on('finish', release);
+
+      stream.on('data', (chunk) => {
+        sentBytes += chunk.length;
+        if (idleTimer) idleTimer.refresh();
+      });
+      stream.on('error', () => {
+        if (res.headersSent) res.destroy();
+        else sendInlineMediaError(req, res, 500, 'MEDIA_READ_FAILED', '读取媒体流失败');
+        release();
+      });
+      stream.on('end', () => {
+        if (sentBytes !== expectedBytes) {
+          res.destroy();
+          release();
+        }
+      });
+
+      res.status(isPartial ? 206 : 200);
+      applyHeaders();
+      res.setHeader('Content-Length', expectedBytes);
+      if (isPartial) {
+        res.setHeader('Content-Range', `bytes ${rangeRes.start}-${rangeRes.end}/${totalSize}`);
+      }
+      return stream.pipe(res);
+    } finally {
+      if (!handedOff) {
+        await fh.close().catch(() => {});
+      }
+    }
+  } catch {
+    return sendInlineMediaError(req, res, 500, 'MEDIA_READ_FAILED', '读取媒体失败');
+  }
+}
+router.get('/files/inline-media', handleInlineMedia);
+router.head('/files/inline-media', handleInlineMedia);
 
 // ── r330: 纯本地零依赖办公文档离线预览端点（/docx、/xlsx、/asset）─────────────
 const OFFICE_CTRL_RE = /[\x00-\x1f\x7f]/;

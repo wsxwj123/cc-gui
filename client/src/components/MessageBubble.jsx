@@ -19,6 +19,7 @@ const COLLAPSED_MAX_PX = 240; // ≈ 10 lines at 15px / leading-relaxed
 import { Linkify } from '../utils/linkify.jsx';
 import { imageAttachmentSrc, imageAttachmentSequence } from '../utils/attachments.js';
 import { useAttachmentImageSrc } from '../hooks/useAttachmentImageSrc.js';
+import { TurnInlineMediaHost } from './ChatInlineMedia.jsx';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
 import {
   detectDuplicateBasenames,
@@ -772,15 +773,17 @@ export function MessageBubble({ message, onRollback, onFork }) {
             </div>
           )}
 
-          {message.text && <MarkdownRenderer content={message.text} dockKeyPrefix={message.uuid} />}
+          <TurnInlineMediaHost turn={message} fullText={message.text || ''} isLive={false}>
+            {message.text && <MarkdownRenderer content={message.text} dockKeyPrefix={message.uuid} />}
 
-          {message.toolCalls?.length > 0 && (
-            <div className="mt-2">
-              {message.toolCalls.map((tc, i) => (
-                <ToolCallCard key={tc.id || i} toolCall={tc} result={tc.result} />
-              ))}
-            </div>
-          )}
+            {message.toolCalls?.length > 0 && (
+              <div className="mt-2">
+                {message.toolCalls.map((tc, i) => (
+                  <ToolCallCard key={tc.id || i} toolCall={tc} result={tc.result} />
+                ))}
+              </div>
+            )}
+          </TurnInlineMediaHost>
 
           <div className="flex items-center justify-between flex-wrap gap-x-3 gap-y-1.5 mt-2.5 pt-1">
             <div className="min-w-0 flex-1">

@@ -136,6 +136,8 @@ function sanitizeSvgNode(el) {
       if (!sanitizeSvgNode(child)) {
         el.removeChild(child);
       }
+    } else if (child.nodeType !== 3) {
+      el.removeChild(child);
     }
   }
   return true;
