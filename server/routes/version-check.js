@@ -14,6 +14,8 @@ import { promisify } from 'util';
 import { closeAllPersistentProcesses } from './chat.js';
 import { updatePrefs } from './prefs.js'; // r26-C6:prefs 写统一走共享队列(契约 C-C6)
 import { isLocalReq } from '../services/auth.js';
+import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
+import { createMemorySwr } from '../utils/memory-swr.js';
 import { ownEmptyDir } from '../utils/own-empty-dir.js';
 import { getToolchainEnvSnapshot, resolveBundledTool } from '../utils/bundled-tools.js';
 import { stripShellRuntimeEnv } from '../utils/child-env.js';
@@ -1340,6 +1342,7 @@ router.put('/claude-update-channel', async (req, res) => {
     if (!hit) return res.json({ ok: true, channel: ch, channelInstallMissing: true });
     // setClaudeOverride 内部清 resolver 缓存,下次 spawn/版本检查立即用它(无需重启)。
     setClaudeOverride(hit.path);
+    invalidateEnvCheckCache();
     return res.json({ ok: true, channel: ch, activePath: hit.path });
   }
   res.json({ ok: true, channel: ch });
@@ -1356,6 +1359,7 @@ router.post('/claude-install', async (req, res) => {
   const title = method === 'npm' ? '安装 Claude Code (npm)' : '安装 Claude Code (官方安装器)';
   try {
     launchInTerminal(cmd, title, termProxy);
+    invalidateEnvCheckCache();
     res.json({ ok: true, launched: true, command: cmd, method, platform: process.platform, proxy: proxyUrl });
   } catch (err) {
     res.json({ ok: false, error: err.message || '启动终端失败', command: cmd });
@@ -1425,6 +1429,7 @@ router.put('/claude-active', async (req, res) => {
     if (!raw.path) return res.status(400).json({ error: '当前没有手动指定的 claude 路径,无可暂停' });
     pauseClaudeOverride();
     const active = await resolveClaudeAsync({ refresh: true });
+    invalidateEnvCheckCache();
     return res.json({ ok: true, paused: true, path: raw.path, active: active?.path || '', via: active?.via || null });
   }
   const p = typeof req.body?.path === 'string' ? req.body.path.trim() : '';
@@ -1448,12 +1453,14 @@ router.put('/claude-active', async (req, res) => {
         return res.status(404).json({ ok: false, code: 'MANAGED_NOT_INSTALLED', error: '目标应用托管版 CLI 未安装或已失效' });
       }
       const active = await resolveClaudeAsync({ refresh: true });
+      invalidateEnvCheckCache();
       return res.json({ ok: true, active: active?.path || '', via: active?.via || null });
     }
     // 切到外部系统路径或清空回自动时，同步取消托管版优先标志避免被反向抢占。
     await syncManagedPreferFromClaudeActive(false);
     setClaudeOverride(p);
     const active = await resolveClaudeAsync({ refresh: true });
+    invalidateEnvCheckCache();
     res.json({ ok: true, active: active?.path || '', via: active?.via || null });
   } catch (e) {
     res.status(e?.status || 500).json({ ...(e?.code ? { ok: false, code: e.code } : {}), error: e.message || '写入失败' });
@@ -1654,9 +1661,18 @@ async function detectGit() {
   return { installed: false };
 }
 
-router.get('/env-check', async (req, res) => {
-  // ?refresh=1(面板"重新检测"):绕过全量扫描的 5 分钟缓存,装完软件立即可见。
-  const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+const ENV_CHECK_SWR_TTL_MS = 60_000;
+const envCheckSwr = createMemorySwr({
+  ttlMs: ENV_CHECK_SWR_TTL_MS,
+  maxEntries: 8,
+  failCooldownMs: ENV_CHECK_SWR_TTL_MS,
+});
+
+export function invalidateEnvCheckCache() {
+  envCheckSwr.invalidate();
+}
+
+async function computeEnvCheckPayload({ refresh = false } = {}) {
   const tcSnap = getToolchainEnvSnapshot();
   const [{ method, path: claudePath, via }, python, uv, git, scan, npmInfo] = await Promise.all([
     detectInstall(),
@@ -1674,31 +1690,26 @@ router.get('/env-check', async (req, res) => {
   const claudeOverride = getClaudeOverride();
   const claudeOverrideDead = !!claudeOverride && !existsSync(claudeOverride);
   const claudeVersion = await getClaudeVersion(claudePath);
-  // claude 的全部安装:复用 resolver 的全策略列举(与设置页"切换用哪个 claude"同源)。
   const claudeInstalls = await Promise.all((await listClaudeInstallsAsync()).map(async (it) => ({
     path: it.path,
     version: await getClaudeVersion(it.path),
     ...(it.managed ? { source: 'managed', managed: true } : {}),
   })));
-  // 主检测(PATH 优先)落空但全量扫描扫到了(典型:装在非 C 盘/非常规目录且 PATH 没配)
-  // → 以扫描首个命中兜底报"已安装",resolvedPath 指向它。
   const withScan = (primary, installs) => {
     const p = (!primary.installed && installs.length)
       ? { installed: true, version: installs[0].version, path: installs[0].path, via: 'scan' }
       : primary;
     return {
       installed: p.installed, version: p.version || null,
-      // PATH 直查命中时 detect* 的 path 是裸命令名(如 'git'),换成扫描给出的绝对路径。
       resolvedPath: (p.path && /[\\/]/.test(p.path)) ? p.path
         : (installs.find((i) => i.via === 'PATH')?.path || p.path || null),
       via: p.via || (p.installed ? 'PATH' : null),
       installs,
     };
   };
-  res.json({
+  return {
     node: {
       installed: true, version: process.version, required: true,
-      // GUI 后端实际跑在哪个 node 上(Tauri find_node 选定);扫描列表是机器上全部 node。
       resolvedPath: process.execPath,
       via: tcSnap.nodeMeta.via,
       source: tcSnap.nodeMeta.source,
@@ -1706,18 +1717,13 @@ router.get('/env-check', async (req, res) => {
       meets: nodeMeets(process.version), minVersion: String(NODE_MIN_MAJOR),
       installs: scan.node,
     },
-    // resolvedPath/via:实际解析到的二进制位置与命中策略(PATH / login-shell /
-    // npm-prefix / known-path / scan),检测面板据此展示"从哪找到的"。
     claude: {
-      // 解析到路径即算已装(即便 --version 超时未取到版本号),避免"已装但探测慢"被误报未安装。
       installed: !!claudePath, version: claudeVersion || null, method, required: true,
       ...(method === 'managed' ? { source: 'managed', managed: true } : {}),
       resolvedPath: claudePath || null, via: via || null,
       versionProbeFailed: !!claudePath && !claudeVersion,
       installs: claudeInstalls,
-      // R8-2:死 override 标注(环境检查面板据此显示横幅,与 cli-check/claude-installs 同口径)
       ...(claudeOverrideDead ? { overrideDead: true, override: claudeOverride } : {}),
-      // r12-①a:paused 态(EnvCheckPanel 恢复横幅数据源;只增字段)
       ...(getClaudeOverrideRaw().paused ? { overridePaused: true, overridePausedPath: getClaudeOverrideRaw().path } : {}),
     },
     git: {
@@ -1725,8 +1731,6 @@ router.get('/env-check', async (req, res) => {
       ...(git.bundled ? { source: 'bundled', bundled: true } : { source: (git.installed || scan.git.length) ? 'system' : null, bundled: false }),
       required: false,
     },
-    // r13-p2-22:npm 不扫路径(Node 自带,扫是冗余),只报有效配置 ——
-    // 版本(哪个 node 带的)/全局前缀(claude 会装到哪)/registry(决定 npm 渠道快慢)。
     npm: { ...npmInfo, required: false },
     python: { ...withScan(python, scan.python), required: false },
     uv: {
@@ -1736,7 +1740,37 @@ router.get('/env-check', async (req, res) => {
     },
     toolchain: tcSnap.toolchain,
     platform: process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'windows' : 'linux',
-  });
+  };
+}
+
+export async function warmupEnvCheck({ timeoutMs = 7000 } = {}) {
+  return envCheckSwr.warmup(
+    'env-check',
+    () => computeEnvCheckPayload({ refresh: false }),
+    { timeoutMs, ttlMs: ENV_CHECK_SWR_TTL_MS },
+  );
+}
+
+router.get('/env-check', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '该功能仅限电脑本机操作，公网受限访问已拦截',
+    });
+  }
+  try {
+    // ?refresh=1(面板"重新检测"):绕过整包 60s SWR 与全量扫描缓存,装完软件立即可见。
+    const refresh = typeof req.query?.refresh === 'string' && (req.query.refresh === '1' || req.query.refresh === 'true');
+    const { value } = await envCheckSwr.get(
+      'env-check',
+      () => computeEnvCheckPayload({ refresh }),
+      { force: refresh },
+    );
+    res.json(value);
+  } catch (err) {
+    res.status(500).json({ error: err?.message || '环境检查失败' });
+  }
 });
 
 router.post('/env-check/install', async (req, res) => {
@@ -1751,6 +1785,7 @@ router.post('/env-check/install', async (req, res) => {
     const termProxy = (target === 'uv' && process.platform === 'win32') ? null : proxyUrl;
     const titles = { claude: '安装 Claude Code', node: '安装 Node.js', python: '安装 Python', uv: '安装 uv', git: '安装 Git' };
     launchInTerminal(cmd, titles[target] || '安装', termProxy);
+    invalidateEnvCheckCache();
     res.json({ ok: true, launched: true, command: cmd, platform: process.platform, proxy: proxyUrl });
   } catch (err) {
     res.json({ ok: false, error: err.message || '启动终端失败' });

@@ -35,8 +35,11 @@ export { stripPluginAnsi, sanitizePluginErrorText, sanitizePluginPublicValue };
 import {
   setPluginCacheInvalidator, reloadLiveSessionsPlugins, notifyPluginsChanged, emptyPluginReloadSummary,
 } from '../services/plugin-reload.js';
-import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
+import { isTunnelRestrictedRead, hasAnyQueryParam } from '../services/local-only-gate.js';
 import { redactMcpPayloadForTunnel } from '../utils/diagnostic-bundle.js';
+import { broadcast, broadcastLocalOnly } from '../broadcast.js';
+import { createMemorySwr } from '../utils/memory-swr.js';
+import { readPublicDiskCache, writePublicDiskCache } from '../utils/public-disk-cache.js';
 
 const execFileP = promisify(execFile);
 
@@ -422,7 +425,13 @@ async function runClaude(args, {
   redactSecrets = null,
   stripClaudeCode = false,
   returnBoth = false,
+  signal = null,
 } = {}) {
+  if (signal?.aborted) {
+    const abortErr = new Error('The operation was aborted.');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
   // 路径解析统一走 claude-resolver(与检测面板/聊天链路同源,PATH 外安装位也可用);
   // Windows 的 .cmd/.bat 不是真正可执行文件,claudeCommand 已包好 cmd.exe /c。
   const { file, args: fullArgs, opts: execOpts } = claudeCommand(await withProbeSettings(args));
@@ -451,32 +460,55 @@ async function runClaude(args, {
     p.child.stdin.on('error', () => {});
     p.child.stdin.end(String(stdin), 'utf8');
   }
+  const killChildProc = () => {
+    const child = p.child;
+    if (child?.pid == null) return;
+    try {
+      if (isWin) {
+        const killer = spawn(taskkillExePath(), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+        killer.on('error', () => { try { child.kill('SIGKILL'); } catch {} });
+      } else if (killTreeOnTimeout) {
+        process.kill(-child.pid, 'SIGKILL');
+      } else {
+        child.kill('SIGKILL');
+      }
+    } catch { try { child.kill('SIGKILL'); } catch {} }
+  };
+  let abortedBySignal = false;
+  const onAbort = () => {
+    abortedBySignal = true;
+    killChildProc();
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
   let timedOut = false, timer = null;
   if ((isWin || killTreeOnTimeout) && timeout > 0) {
-    const child = p.child;
     timer = setTimeout(() => {
       timedOut = true;
-      if (child?.pid != null) {
-        try {
-          if (isWin) {
-            const killer = spawn(taskkillExePath(), ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-            killer.on('error', () => { try { child.kill('SIGKILL'); } catch {} });
-          } else {
-            process.kill(-child.pid, 'SIGKILL');
-          }
-        } catch { try { child.kill('SIGKILL'); } catch {} }
-      }
+      killChildProc();
     }, timeout);
   }
   try {
     const res = await p;
     return returnBoth ? res : res.stdout;
   } catch (err) {
+    if (abortedBySignal) {
+      err.name = 'AbortError';
+      err.aborted = true;
+    }
     if (timedOut) err.killed = true; // 与非 Win execFile 内建超时同语义:login 端点靠 err.killed 判超时
     if (redactSecrets != null) throw sanitizeMcpCliError(err, redactSecrets, '命令执行失败', args);
     throw err;
   } finally {
     if (timer) clearTimeout(timer);
+    if (signal) {
+      try { signal.removeEventListener('abort', onAbort); } catch {}
+    }
   }
 }
 
@@ -676,13 +708,27 @@ const MCP_STAMP_FILE = join(GUI_DIR, 'mcp-config.stamp');
 // 只清列表/详情内存缓存,不 touch 换代戳。用于"不改变常驻进程该加载什么 MCP"的变更
 // (如 autoapprove:chat.js 权限判定时实时 readFileSync mcp-autoapprove.json,不经 query 起时定死,
 // 无需换进程;touch 戳会让聊天中途勾选"自动执行"白白冷启动 ~5s)。
-// 全市场可装插件列表缓存(折叠式高级搜索用):`claude plugin list --available --json` 较慢
-// (拉全部已配置 marketplace),缓存全量 + 前端每次搜索只在内存过滤,不每击键跑一次 CLI。
-let availablePluginsCache = null; // { at, items }
+// 全市场可装插件列表缓存（r353 收敛至统一 memory-swr + 安全公开目录磁盘快照）
 const AVAILABLE_PLUGINS_TTL_MS = 5 * 60_000;
+const AVAILABLE_PLUGINS_DISK_NAMESPACE = 'plugins-available';
+const AVAILABLE_PLUGINS_DISK_KEY = 'official';
+const AVAILABLE_PLUGINS_DISK_SCHEMA_VERSION = 1;
+const availablePluginsSwr = createMemorySwr({
+  ttlMs: AVAILABLE_PLUGINS_TTL_MS,
+  maxEntries: 8,
+  failCooldownMs: 60_000,
+});
+let availablePluginsBgMergeTask = null;
+
+// 按 scope（local / restricted）缓存已脱敏与原始的 MCP 列表，避免跨访问态串缓存
+let mcpRestrictedCache = null; // { at, value }
+let activeSyncTask = null;     // 当前活跃后台完整同步任务引用（防并发互相覆盖 syncing 状态）
+let mcpSyncing = false;
+
 function invalidateMcpListCache() {
   mcpListCache.invalidate();
-  availablePluginsCache = null; // 装/卸插件后 installed 标记会变,一并失效
+  mcpRestrictedCache = null;
+  availablePluginsSwr.invalidate(); // 装/卸插件后 installed 标记会变,一并失效
   try { invalidateDetailsCache(); } catch {}
 }
 setPluginCacheInvalidator(invalidateMcpListCache);
@@ -743,28 +789,29 @@ async function readUserMcpServers() {
 }
 
 // 构建 MCP 列表。抽成函数供端点同步调用 + 后台刷新 + 启动预热复用。
-// liveStatus=false:跳过 `claude mcp list` 健康检查(3~33s 剧烈波动、卡哪个服务器都拖慢),
-//   只用配置文件 + 快文件读,~300ms 秒回 —— 冷加载首屏用它,避免"每次进面板都卡几十秒"。
-// liveStatus=true:补做健康检查,覆盖在线状态 + 发现 plugin/project 提供的 MCP —— 后台刷新用它。
-async function buildMcpList({ liveStatus = true } = {}) {
+// liveStatus=false: 跳过 `claude mcp list` 与 `claude plugin list` CLI 子进程（纯文件读 < 100ms 秒回），
+//   用于冷加载首屏与公网受限态零 CLI 冷读。
+// liveStatus=true: 补做健康检查与账号同步插件拉取，覆盖在线状态 + 发现 plugin/project 提供的 MCP。
+async function buildMcpList({ liveStatus = true, signal = null } = {}) {
+    const claudeDir = join(homedir(), '.claude');
+    const guiDir = join(claudeDir, 'gui');
+    const disabledFile = join(guiDir, 'disabled-mcp.json');
+    const autoApproveFile = join(guiDir, 'mcp-autoapprove.json');
+    const metaFile = join(guiDir, 'mcp-meta.json');
     const result = { mcpServers: [], plugins: [], external: [] };
 
     // 1a. 先从 ~/.claude.json 直接读已配置的 user-scope MCP —— 秒回、不依赖健康检查。
-    //     根治"加了不显示":`claude mcp list` 会对每个服务器做健康检查,服务器一多即 >10s,
-    //     旧版 runClaude 默认 10s 超时 → 抛错 → 落回 settings.json(没有 CLI 加的服务器)
-    //     → 整列表丢失(用户多机复现、重启无效的根因)。
     const byName = new Map();
     for (const s of await readUserMcpServers()) {
       result.mcpServers.push(s);
       byName.set(s.name, s);
     }
 
-    // 1b. (仅 liveStatus)TRY `claude mcp list`(健康检查慢且波动大,给 60s)覆盖在线状态 +
+    // 1b. (仅 liveStatus) TRY `claude mcp list`(健康检查慢且波动大,给 60s)覆盖在线状态 +
     //     补 plugin/project 提供的 MCP。失败/超时也无妨:上面已从配置文件给出列表,不致空。
-    //     冷加载不做这步(liveStatus=false),把几十秒的健康检查甩到后台,首屏只等文件读。
     if (liveStatus) {
       try {
-        const output = await runClaude(['mcp', 'list'], { timeout: 60000 });
+        const output = await runClaude(['mcp', 'list'], { timeout: 60000, signal });
         for (const ls of parseMcpList(output)) {
           const ex = byName.get(ls.name);
           if (ex) ex.status = ls.status;           // 已有(配置文件)→ 仅覆盖 live 状态
@@ -773,20 +820,20 @@ async function buildMcpList({ liveStatus = true } = {}) {
       } catch {}
     }
 
-    // 2. Installed plugins (also parse `claude plugin list` for enabled state)
-    //    输出格式与解析见 utils/plugin-list.js。r150 E1:输出里还有一段「Synced from claude.ai」——
-    //    Claude CLI 从账号同步下来的插件,不在 installed_plugins.json 里,原来面板完全看不到它们。
+    // 2. Installed plugins (仅 liveStatus 时跑 `claude plugin list` 补齐启停与 claude.ai 同步插件)
     let pluginEnabled = {};
     let syncedPlugins = [];
-    try {
-      const out = await runClaude(['plugin', 'list'], { timeout: 8000 });
-      const parsed = parsePluginList(out);
-      pluginEnabled = parsed.installed;
-      syncedPlugins = parsed.synced;
-    } catch {}
+    if (liveStatus) {
+      try {
+        const out = await runClaude(['plugin', 'list'], { timeout: 8000, signal });
+        const parsed = parsePluginList(out);
+        pluginEnabled = parsed.installed;
+        syncedPlugins = parsed.synced;
+      } catch {}
+    }
     try {
       const pluginsData = JSON.parse(
-        await readFile(join(CLAUDE_DIR, 'plugins', 'installed_plugins.json'), 'utf-8')
+        await readFile(join(claudeDir, 'plugins', 'installed_plugins.json'), 'utf-8')
       );
       const plugins = pluginsData.plugins || {};
       for (const [name, instances] of Object.entries(plugins)) {
@@ -799,15 +846,10 @@ async function buildMcpList({ liveStatus = true } = {}) {
           installPath: inst.installPath || '',
           installedAt: inst.installedAt || null,
           lastUpdated: inst.lastUpdated || null,
-          // Match by bare name first (installed_plugins.json keys can include
-          // `@marketplace`), fall back to assuming enabled if unparseable.
           enabled: pluginEnabled[bareName] !== undefined ? pluginEnabled[bareName] : true,
         });
       }
     } catch {}
-    // r150 E1:账号同步的插件接在后面,带来源标记 source: 'synced'(前端据此单独成组、不给卸载与更新)。
-    // name 是 <插件名>@synced —— 停用 / 启用走现有的 PUT /plugins/:name/{disable|enable},传的就是这个名字。
-    // 不放进上面那个 try:installed_plugins.json 读不了(没装过任何插件时文件不存在)也不该连累这一段。
     {
       const known = new Set(result.plugins.map((p) => p.name));
       for (const sp of syncedPlugins) {
@@ -828,7 +870,7 @@ async function buildMcpList({ liveStatus = true } = {}) {
 
     // 4. External MCP projects
     try {
-      const externalDir = join(CLAUDE_DIR, 'external');
+      const externalDir = join(claudeDir, 'external');
       const entries = await readdir(externalDir, { withFileTypes: true });
       for (const entry of entries) {
         const fullPath = join(externalDir, entry.name);
@@ -848,13 +890,9 @@ async function buildMcpList({ liveStatus = true } = {}) {
       }
     } catch {}
 
-    // 5. Merge disabled state。claude mcp list 是权威来源:出现在 live 列表里 = 已注册
-    // 启用。若某服务器既在 live 列表又在 disabled.json,那是过期残留(被外部重新 add
-    // 过)→ 视为启用并清理残留;否则 GUI 会显示"已禁用",点开 enable 又因"已存在"
-    // 报错 → 开关闪一下回滚(用户报告的 desktop-commander 现象)。disabled.json 里
-    // 不在 live 列表的才是真正禁用的,补成禁用行供用户重新启用(原来这类服务器根本不显示)。
+    // 5. Merge disabled state
     try {
-      const disabled = JSON.parse(await readFile(DISABLED_FILE, 'utf-8'));
+      const disabled = JSON.parse(await readFile(disabledFile, 'utf-8'));
       const liveNames = new Set(result.mcpServers.map((s) => s.name));
       let stale = false;
       for (const srv of result.mcpServers) {
@@ -871,11 +909,10 @@ async function buildMcpList({ liveStatus = true } = {}) {
           transport: cfg.transport || 'stdio',
           status: 'disconnected',
           enabled: false,
-          // r145 F2:禁用条目里新存的 env(多为密钥)与 CLI 原条目 raw 只给启用用,列表接口不外发(前端不读它们)。
           disabledConfig: { ...cfg, env: undefined, raw: undefined },
         });
       }
-      if (stale) { try { await writeDisabled(disabled); } catch {} }
+      if (stale && liveStatus) { try { await writeDisabled(disabled); } catch {} }
     } catch {
       for (const srv of result.mcpServers) {
         srv.enabled = true;
@@ -884,8 +921,8 @@ async function buildMcpList({ liveStatus = true } = {}) {
 
     // 6. 附加 GUI 元数据:自动放行(autoApprove)+ 显示名(label)。
     try {
-      const auto = new Set(await readJsonFile(AUTOAPPROVE_FILE, []));
-      const meta = await readJsonFile(META_FILE, {});
+      const auto = new Set(await readJsonFile(autoApproveFile, []));
+      const meta = await readJsonFile(metaFile, {});
       for (const srv of result.mcpServers) {
         srv.autoApprove = auto.has(srv.name);
         srv.label = meta[srv.name]?.label || '';
@@ -895,50 +932,149 @@ async function buildMcpList({ liveStatus = true } = {}) {
     return result;
 }
 
-// 后台完整刷新(含健康检查)。同一时刻只跑一次;跑的过程中缓存被作废,它的结果不写进缓存(见 list-cache.js)。
-function refreshMcpCache() {
-  mcpListCache.refresh(() => buildMcpList());
+// r353: 后台完整同步（含健康检查），强引用比对收敛 syncing 状态并经 WS 推送 mcp-synced。
+// 支持预热队列按 userWaiters 解耦摘槽，已摘槽任务禁止广播与写缓存。
+function refreshMcpCache({ isWarmup = false } = {}) {
+  if (activeSyncTask && !activeSyncTask.detachedByWarmup) {
+    if (!isWarmup) activeSyncTask.userWaiters += 1;
+    return activeSyncTask;
+  }
+  const myTask = {
+    controller: new AbortController(),
+    userWaiters: isWarmup ? 0 : 1,
+    detachedByWarmup: false,
+    settled: false,
+    promise: null,
+  };
+  activeSyncTask = myTask;
+  mcpSyncing = true;
+
+  myTask.promise = (async () => {
+    const token = mcpListCache.begin();
+    let ok = false;
+    try {
+      const result = await buildMcpList({ liveStatus: true, signal: myTask.controller.signal });
+      if (!myTask.detachedByWarmup) {
+        mcpListCache.commit(token, result);
+        mcpRestrictedCache = null;
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    } finally {
+      myTask.settled = true;
+      if (activeSyncTask === myTask) {
+        activeSyncTask = null;
+        mcpSyncing = false;
+      }
+      if (!myTask.detachedByWarmup) {
+        try { broadcast({ type: 'mcp-synced', ok, updatedAt: Date.now() }); } catch {}
+      }
+    }
+    return ok;
+  })();
+
+  return myTask;
 }
 
-// GET /api/mcp — stale-while-revalidate:有缓存(即使过期)立即秒回,过期再后台刷新。
-// 冷加载(无缓存)走"快路径"(不做健康检查,~300ms 秒回),在线状态由后台补——彻底消除
-// "每次进面板都卡几十秒等 claude mcp list 健康检查"。?fresh=1 强制阻塞做完整健康检查。
+/** 启动串行预热队列对接 MCP 后台同步：超时到点若无用户等待者同步摘槽、置 syncing=false、abort 且禁广播。 */
+export async function warmupMcpCache({ timeoutMs = 8000 } = {}) {
+  if (mcpListCache.peek()) return { status: 'hit' };
+  const myTask = refreshMcpCache({ isWarmup: true });
+  let timer = null;
+  const timeoutToken = Symbol('mcp-warmup-timeout');
+  try {
+    const outcome = await Promise.race([
+      myTask.promise.then(() => 'done', () => 'error'),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(timeoutToken), timeoutMs);
+      }),
+    ]);
+    if (outcome !== timeoutToken) return { status: outcome };
+    if (myTask.settled) return { status: 'done' };
+    if (myTask.userWaiters > 0) return { status: 'handed-off' };
+    myTask.detachedByWarmup = true;
+    if (activeSyncTask === myTask) {
+      activeSyncTask = null;
+      mcpSyncing = false;
+    }
+    try { myTask.controller.abort(); } catch {}
+    return { status: 'detached' };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// GET /api/mcp — r353:
+// - 本机冷启动 <100ms 走纯文件快路径返 syncing:true，随后后台 liveStatus:true 补齐并经 WS 推 mcp-synced；
+// - 公网受限态带任意非空查询参数一律 403 LOCAL_ONLY；受限态无参冷读仅返回脱敏已配置服务及已有缓存，零 CLI 同步且直返 syncing:false；
+// - ?fresh=1（仅本机）阻塞执行完整检查。
 router.get('/mcp', async (req, res) => {
   const restricted = isTunnelRestrictedRead(req);
-  const sendBody = (body) => (restricted ? res.json(redactMcpPayloadForTunnel(body)) : res.json(body));
-  const fresh = req.query.fresh === '1';
+  if (restricted && hasAnyQueryParam(req)) {
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '该功能仅限电脑本机操作，公网受限访问已拦截',
+    });
+  }
+  const sendBody = (body, syncing) => {
+    const payload = { ...body, syncing: Boolean(syncing) };
+    return res.json(restricted ? redactMcpPayloadForTunnel(payload) : payload);
+  };
+
+  if (restricted) {
+    try {
+      const liveHit = mcpListCache.peek();
+      if (liveHit) {
+        return sendBody(liveHit.value, false);
+      }
+      if (mcpRestrictedCache && Date.now() - mcpRestrictedCache.at < MCP_CACHE_TTL_MS) {
+        return res.json({ ...mcpRestrictedCache.value, syncing: false });
+      }
+      const fast = await buildMcpList({ liveStatus: false });
+      const redacted = redactMcpPayloadForTunnel(fast);
+      mcpRestrictedCache = { at: Date.now(), value: redacted };
+      return res.json({ ...redacted, syncing: false });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  }
+
+  const fresh = typeof req.query?.fresh === 'string' && req.query.fresh === '1';
   const hit = fresh ? null : mcpListCache.peek();
   if (hit) {
-    sendBody(hit.value);
-    if (Date.now() - hit.at >= MCP_CACHE_TTL_MS) refreshMcpCache();
-    return;
+    const isExpired = Date.now() - hit.at >= MCP_CACHE_TTL_MS;
+    if (isExpired) refreshMcpCache({ isWarmup: false });
+    return sendBody(hit.value, mcpSyncing);
   }
   try {
-    // fresh=1:阻塞做完整(含健康检查)。冷加载:只做快路径秒回,随后后台补在线状态。
-    const token = mcpListCache.begin();
-    const result = await buildMcpList({ liveStatus: fresh });
-    // 构建途中缓存被作废(有人刚改了 MCP / 插件)→ 这份结果照常回给本次请求,但不进缓存,下次读取重建。
-    mcpListCache.commit(token, result);
-    sendBody(result);
-    if (!fresh) refreshMcpCache(); // 后台 liveStatus:true 覆盖在线状态 + 补 plugin/project MCP
+    if (fresh) {
+      const token = mcpListCache.begin();
+      const result = await buildMcpList({ liveStatus: true });
+      mcpListCache.commit(token, result);
+      mcpRestrictedCache = null;
+      return sendBody(result, false);
+    }
+    const fast = await buildMcpList({ liveStatus: false });
+    refreshMcpCache({ isWarmup: false });
+    return sendBody(fast, true);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: err.message });
   }
 });
-
-// 启动预热:延迟后台构建一次缓存,使用户首次进 MCP 面板即秒回(把健康检查 ~5s 挪到
-// 启动后台,不阻塞启动)。
-setTimeout(() => refreshMcpCache(), 8000);
 
 // 启动回填:把当前所有已配置 MCP 同步进所有 agent(覆盖升级前就存在的 MCP、GUI 关闭期间
 // 外部加的)。add-only 幂等——已含则 rewrite 返回 null 不写盘,无副作用。符合用户选择的
 // "所有 agent 都能用所有 MCP"。删除 MCP 由 DELETE 端点同步移除,故此处只 add 当前集不会复活已删的。
-setTimeout(async () => {
-  try {
-    const names = (await readUserMcpServers()).map((s) => s.name);
-    if (names.length) await syncMcpToAgents({ add: names });
-  } catch {}
-}, 9000);
+if (process.env.NODE_ENV !== 'test' && process.env.CGUI_DISABLE_STARTUP_WARMUP !== '1') {
+  setTimeout(async () => {
+    try {
+      const names = (await readUserMcpServers()).map((s) => s.name);
+      if (names.length) await syncMcpToAgents({ add: names });
+    } catch {}
+  }, 9000).unref();
+}
 
 // Helper: read disabled MCP configs
 async function readDisabled() {
@@ -2454,21 +2590,167 @@ export function normalizeAvailablePlugins(parsed) {
     .sort((x, y) => y.installCount - x.installCount || x.name.localeCompare(y.name));
 }
 
-async function loadAvailablePlugins(force = false) {
-  if (!force && availablePluginsCache && Date.now() - availablePluginsCache.at < AVAILABLE_PLUGINS_TTL_MS) {
-    return availablePluginsCache.items;
+/** 落盘前净化：强制剥离本机 installed 标记，仅保留内置官方市场条目。 */
+export function sanitizeAvailablePluginsForDisk(items) {
+  return (Array.isArray(items) ? items : [])
+    .filter((a) => a && a.name && a.marketplace === OFFICIAL_MARKETPLACE)
+    .map((a) => ({
+      pluginId: a.pluginId || `${a.name}@${OFFICIAL_MARKETPLACE}`,
+      name: a.name,
+      description: a.description || '',
+      marketplace: OFFICIAL_MARKETPLACE,
+      installCount: Number.isFinite(a.installCount) ? a.installCount : 0,
+    }));
+}
+
+async function readInstalledPluginBareNames() {
+  try {
+    const raw = await readFile(join(homedir(), '.claude', 'plugins', 'installed_plugins.json'), 'utf-8');
+    const parsed = JSON.parse(raw);
+    const plugins = parsed?.plugins || {};
+    const names = new Set();
+    for (const key of Object.keys(plugins)) {
+      const bare = String(key).split('@')[0];
+      if (bare) names.add(bare);
+    }
+    return names;
+  } catch {
+    return new Set();
   }
-  const out = await runClaude(['plugin', 'list', '--available', '--json'], { timeout: 60000 });
+}
+
+async function hasNonOfficialMarketplaces() {
+  try {
+    const raw = await readFile(join(homedir(), '.claude', 'plugins', 'known_marketplaces.json'), 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const keys = Object.keys(parsed);
+    return keys.some((k) => k && k !== OFFICIAL_MARKETPLACE);
+  } catch {
+    return false;
+  }
+}
+
+function hydrateAvailablePlugins(items, installedBareSet) {
+  return (Array.isArray(items) ? items : []).map((a) => ({
+    ...a,
+    installed: installedBareSet.has(a.name),
+  }));
+}
+
+async function fetchAvailablePluginsLive({ signal } = {}) {
+  const out = await runClaude(['plugin', 'list', '--available', '--json'], { timeout: 60000, signal });
   let parsed;
   try { parsed = JSON.parse(out); } catch { throw new Error('无法解析插件列表输出'); }
   const items = normalizeAvailablePlugins(parsed);
-  availablePluginsCache = { at: Date.now(), items };
-  return items;
+  const diskItems = sanitizeAvailablePluginsForDisk(items);
+  await writePublicDiskCache(
+    AVAILABLE_PLUGINS_DISK_NAMESPACE,
+    AVAILABLE_PLUGINS_DISK_KEY,
+    diskItems,
+    { schemaVersion: AVAILABLE_PLUGINS_DISK_SCHEMA_VERSION },
+  ).catch(() => {});
+  return { items, fetchedAt: Date.now() };
+}
+
+function triggerAvailablePluginsBgSync() {
+  if (availablePluginsBgMergeTask) return availablePluginsBgMergeTask;
+  const key = `all:${homedir()}`;
+  availablePluginsBgMergeTask = (async () => {
+    let ok = false;
+    try {
+      await availablePluginsSwr.get(key, fetchAvailablePluginsLive, { force: true });
+      ok = true;
+    } catch {
+      ok = false;
+    } finally {
+      availablePluginsBgMergeTask = null;
+      try {
+        broadcastLocalOnly({ type: 'plugins-available-synced', ok, updatedAt: Date.now() });
+      } catch {}
+    }
+  })();
+  return availablePluginsBgMergeTask;
+}
+
+export async function warmupAvailablePlugins({ timeoutMs = 8000 } = {}) {
+  const key = `all:${homedir()}`;
+  if (availablePluginsSwr.peek(key)) return { status: 'hit' };
+  const snap = await readPublicDiskCache(
+    AVAILABLE_PLUGINS_DISK_NAMESPACE,
+    AVAILABLE_PLUGINS_DISK_KEY,
+    { schemaVersion: AVAILABLE_PLUGINS_DISK_SCHEMA_VERSION },
+  );
+  const nonOfficial = await hasNonOfficialMarketplaces();
+  if (snap && Array.isArray(snap.data) && !nonOfficial && (Date.now() - snap.savedAt) < AVAILABLE_PLUGINS_TTL_MS) {
+    const installed = await readInstalledPluginBareNames();
+    availablePluginsSwr.seed(key, {
+      items: hydrateAvailablePlugins(snap.data, installed),
+      fetchedAt: snap.savedAt,
+    }, { updatedAt: snap.savedAt, onlyIfEmpty: true });
+    return { status: 'disk-hit' };
+  }
+  return availablePluginsSwr.warmup(key, fetchAvailablePluginsLive, {
+    timeoutMs,
+    ttlMs: AVAILABLE_PLUGINS_TTL_MS,
+  });
 }
 
 router.get('/plugins/available', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '该功能仅限电脑本机操作，公网受限访问已拦截',
+    });
+  }
   try {
-    const items = await loadAvailablePlugins(req.query.fresh === '1');
+    const fresh = typeof req.query?.fresh === 'string' && req.query.fresh === '1';
+    const key = `all:${homedir()}`;
+    let items;
+    let cachedAt = null;
+    let stale = false;
+
+    if (!fresh) {
+      const memHit = availablePluginsSwr.peek(key);
+      if (memHit) {
+        const installed = await readInstalledPluginBareNames();
+        items = hydrateAvailablePlugins(memHit.value?.items, installed);
+        cachedAt = memHit.updatedAt;
+        stale = memHit.stale;
+        if (stale) triggerAvailablePluginsBgSync();
+      } else {
+        const snap = await readPublicDiskCache(
+          AVAILABLE_PLUGINS_DISK_NAMESPACE,
+          AVAILABLE_PLUGINS_DISK_KEY,
+          { schemaVersion: AVAILABLE_PLUGINS_DISK_SCHEMA_VERSION },
+        );
+        if (snap && Array.isArray(snap.data)) {
+          const [installed, nonOfficial] = await Promise.all([
+            readInstalledPluginBareNames(),
+            hasNonOfficialMarketplaces(),
+          ]);
+          items = hydrateAvailablePlugins(snap.data, installed);
+          cachedAt = snap.savedAt;
+          const expired = (Date.now() - snap.savedAt) >= AVAILABLE_PLUGINS_TTL_MS;
+          stale = nonOfficial || expired;
+          if (!stale) {
+            availablePluginsSwr.seed(key, { items, fetchedAt: snap.savedAt }, { updatedAt: snap.savedAt, onlyIfEmpty: true });
+          } else {
+            triggerAvailablePluginsBgSync();
+          }
+        }
+      }
+    }
+
+    if (!items) {
+      const out = await availablePluginsSwr.get(key, fetchAvailablePluginsLive, { force: fresh });
+      const installed = await readInstalledPluginBareNames();
+      items = hydrateAvailablePlugins(out.value?.items, installed);
+      cachedAt = out.updatedAt;
+      stale = Boolean(out.stale);
+    }
+
     const q = String(req.query.q || '').trim().toLowerCase();
     const filtered = q
       ? items.filter((a) =>
@@ -2480,9 +2762,14 @@ router.get('/plugins/available', async (req, res) => {
     res.json({
       total: filtered.length,
       items: filtered.slice(0, LIMIT),
-      cachedAt: availablePluginsCache?.at || null,
+      cachedAt,
+      stale,
     });
   } catch (err) {
+    const isTimeout = Boolean(err?.killed || err?.code === 'CLI_TIMEOUT' || err?.name === 'TimeoutError' || err?.name === 'AbortError');
+    if (isTimeout) {
+      return res.status(504).json({ error: '获取插件列表超时，请稍后重试' });
+    }
     return sendPluginPublicError(res, err, { fallback: '获取插件列表失败' });
   }
 });
@@ -3156,11 +3443,19 @@ router.post('/mcp/preview-tools', async (req, res) => {
 // 响应多带 nextCursor(''=没有下一页)。带词无 cursor 走既有搜索路径,响应形状不变。
 // 上游失败 502 + 可读 message(前端提示"网络不可达,可重试"、保留已加载条目),不静默回空列表。
 router.get('/mcp/registry-search', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '该功能仅限电脑本机操作，公网受限访问已拦截',
+    });
+  }
   try {
     const q = String(req.query.q || '').trim();
     const cursor = String(req.query.cursor || '').trim();
-    if (q && !cursor) return res.json({ items: await searchRegistry(q) });
-    res.json(await browseRegistry({ q, cursor }));
+    const force = typeof req.query?.fresh === 'string' && req.query.fresh === '1';
+    if (q && !cursor) return res.json({ items: await searchRegistry(q, { force }) });
+    res.json(await browseRegistry({ q, cursor, force, useDiskCache: !q && !cursor }));
   } catch (err) {
     res.status(502).json({ error: err.message });
   }

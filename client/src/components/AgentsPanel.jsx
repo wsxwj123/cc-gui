@@ -3,6 +3,9 @@ import { Bot, RefreshCw, Save, Check, Plus, FileText, Download, Package, Trash2,
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { useMultiSelect, SelModeToggle, BatchBar, SelCheckbox } from './MultiSelect.jsx';
 import { useStore } from '../stores/sessionStore.js';
+import { fetchSwr, invalidateSwr, peekSwr } from '../utils/swrCache.js';
+
+const AGENTS_SWR_TTL_MS = 30_000;
 
 // r229:列表以命令行实际加载的子代理为准(GET /api/agents,接口文件 2.2),每条带来源。标签文字见接口文件第四节。
 const AGENT_SOURCE_LABELS = { other: '内置或其他', user: '个人', project: '工作区', plugin: '插件' };
@@ -109,15 +112,22 @@ function withModelValue(content, model) {
 }
 
 export function AgentsPanel() {
-  const [agents, setAgents] = useState([]);
+  // 按会话存储里当前选中的工作区读(工作区级子代理只在带 cwd 时出现);切换工作区重读。
+  const cwd = useStore((s) => s.selectedProject?.path) || '';
+  const initialAgentsSnap = peekSwr(`agents:${cwd}`)?.data || null;
+  const [agents, setAgents] = useState(() => (Array.isArray(initialAgentsSnap?.agents) ? initialAgentsSnap.agents : []));
   const ms = useMultiSelect();
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !initialAgentsSnap);
   const [selected, setSelected] = useState(null);
   const [content, setContent] = useState('');
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const savedTimerRef = useRef(null);
-  useEffect(() => () => clearTimeout(savedTimerRef.current), []);
+  const agentsAbortRef = useRef(null);
+  useEffect(() => () => {
+    clearTimeout(savedTimerRef.current);
+    agentsAbortRef.current?.abort();
+  }, []);
   // 编辑乐观锁:open/save 记录磁盘 mtimeMs,保存时带回,server 不一致返 409
   // (典型:编辑期间 MCP 自动同步后台改写同一文件)。conflict = 409 返回的 {mtimeMs, content}。
   const [fileMtime, setFileMtime] = useState(null);
@@ -146,36 +156,73 @@ export function AgentsPanel() {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ names, overwrite }),
       });
+      invalidateSwr('agents:', { prefix: true });
       await fetchBuiltin();
-      await fetchAgents();
+      await fetchAgents(true);
     } catch {}
     setInstalling('');
   };
 
-  // 按会话存储里当前选中的工作区读(工作区级子代理只在带 cwd 时出现);切换工作区重读。
-  const cwd = useStore((s) => s.selectedProject?.path) || '';
-  const [nativeInfo, setNativeInfo] = useState(null);
-  const [everLoaded, setEverLoaded] = useState(false); // 只有第一次读取用整块转圈,之后刷新保留列表
+  const [nativeInfo, setNativeInfo] = useState(() => initialAgentsSnap?.native || null);
+  const [everLoaded, setEverLoaded] = useState(() => Boolean(initialAgentsSnap)); // 只有第一次读取用整块转圈,之后刷新保留列表
   const [viewing, setViewing] = useState(null); // 只能查看的条目(非个人子代理)
   const fetchAgents = async (refresh = false) => {
-    setLoading(true);
+    agentsAbortRef.current?.abort();
+    const ac = new AbortController();
+    agentsAbortRef.current = ac;
+    const swrKey = `agents:${cwd}`;
+    const cached = !refresh ? peekSwr(swrKey) : null;
+    if (cached?.data) {
+      setAgents(Array.isArray(cached.data.agents) ? cached.data.agents : []);
+      setNativeInfo(cached.data.native || null);
+      setEverLoaded(true);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     try {
-      const params = [];
-      if (cwd) params.push(`cwd=${encodeURIComponent(cwd)}`);
-      if (refresh) params.push('refresh=1');
-      const res = await fetch(`/api/agents${params.length ? `?${params.join('&')}` : ''}`);
-      const d = await res.json();
-      setAgents(Array.isArray(d.agents) ? d.agents : []);
-      setNativeInfo(d.native || null);
+      const d = await fetchSwr(
+        swrKey,
+        async ({ signal }) => {
+          const params = [];
+          if (cwd) params.push(`cwd=${encodeURIComponent(cwd)}`);
+          if (refresh) params.push('refresh=1');
+          const res = await fetch(`/api/agents${params.length ? `?${params.join('&')}` : ''}`, { signal });
+          return res.json();
+        },
+        {
+          ttlMs: AGENTS_SWR_TTL_MS,
+          force: refresh,
+          signal: ac.signal,
+          onBackgroundUpdate: (next) => {
+            if (ac.signal.aborted) return;
+            setAgents(Array.isArray(next?.agents) ? next.agents : []);
+            setNativeInfo(next?.native || null);
+            setEverLoaded(true);
+          },
+        },
+      );
+      if (ac.signal.aborted) return;
+      setAgents(Array.isArray(d?.agents) ? d.agents : []);
+      setNativeInfo(d?.native || null);
     } catch {}
-    setLoading(false);
-    setEverLoaded(true);
+    if (agentsAbortRef.current === ac) {
+      setLoading(false);
+      setEverLoaded(true);
+    }
   };
   const fetchAgentsRef = useRef(null);
   fetchAgentsRef.current = fetchAgents;
-  useEffect(() => { setViewing(null); fetchAgents(); }, [cwd]);
   useEffect(() => {
-    const onPluginsChanged = () => { void fetchAgentsRef.current?.(true); };
+    setViewing(null);
+    void fetchAgents(false);
+    return () => { agentsAbortRef.current?.abort(); };
+  }, [cwd]);
+  useEffect(() => {
+    const onPluginsChanged = () => {
+      invalidateSwr('agents:', { prefix: true });
+      void fetchAgentsRef.current?.(true);
+    };
     window.addEventListener('cgui:plugins-changed', onPluginsChanged);
     return () => window.removeEventListener('cgui:plugins-changed', onPluginsChanged);
   }, []);
@@ -230,7 +277,8 @@ export function AgentsPanel() {
         // 新建时 server 会把当前 MCP 同步进 tools 并回传改写后内容,刷进编辑区。
         if (typeof d?.content === 'string') setContent(d.content);
         setConflict(null);
-        setSaved(true); clearTimeout(savedTimerRef.current); savedTimerRef.current = setTimeout(() => setSaved(false), 1500); fetchAgents();
+        invalidateSwr('agents:', { prefix: true });
+        setSaved(true); clearTimeout(savedTimerRef.current); savedTimerRef.current = setTimeout(() => setSaved(false), 1500); fetchAgents(true);
       }
     } catch {}
     setSaving(false);
@@ -244,7 +292,8 @@ export function AgentsPanel() {
     try {
       await fetch(`/api/agents/${encodeURIComponent(name)}`, { method: 'DELETE' });
       if (selected === name) { setSelected(null); setContent(''); setFileMtime(null); setConflict(null); }
-      fetchAgents();
+      invalidateSwr('agents:', { prefix: true });
+      fetchAgents(true);
       if (showBuiltin) fetchBuiltin();
     } catch {}
   };

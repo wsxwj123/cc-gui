@@ -5,10 +5,62 @@ import { homedir } from 'os';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { getActiveChatProcesses } from './chat.js';
+import { createMemorySwr } from '../utils/memory-swr.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
-const SESSIONS_DIR = join(homedir(), '.claude', 'sessions');
+const getSessionsDir = () => join(homedir(), '.claude', 'sessions');
+
+const PROCESSES_SWR_TTL_MS = 3000;
+const processesSwr = createMemorySwr({
+  ttlMs: PROCESSES_SWR_TTL_MS,
+  maxEntries: 8,
+  failCooldownMs: PROCESSES_SWR_TTL_MS,
+});
+
+// r353: 跨 BSD(macOS)/Linux 无短横线 `LC_ALL=C ps axww -o pid=,ppid=,pcpu=,pmem=,etime=,lstart=,command=` 单行解析正则
+// 尾部 (?:\s+(.*))? 兼容空命令内核线程，零列错位、不截断含空格长路径。
+const PS_SNAPSHOT_LINE_RE = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})(?:\s+(.*))?$/;
+
+export function parsePsSnapshotLine(line) {
+  if (typeof line !== 'string' || !line.trim()) return null;
+  const m = line.match(PS_SNAPSHOT_LINE_RE);
+  if (!m) return null;
+  const pid = Number.parseInt(m[1], 10);
+  const ppid = Number.parseInt(m[2], 10);
+  if (!Number.isFinite(pid)) return null;
+  return {
+    pid,
+    ppid: Number.isFinite(ppid) ? ppid : null,
+    cpu: m[3],
+    mem: m[4],
+    elapsed: m[5],
+    startedAt: m[6],
+    command: (m[7] || '').trimEnd(),
+  };
+}
+
+export function mapWinProcessRow(r, nowMs = Date.now()) {
+  const pid = Number.parseInt(r?.ProcessId, 10);
+  if (!Number.isFinite(pid)) return null;
+  const ppidRaw = r?.ParentProcessId != null && String(r.ParentProcessId).trim() !== ''
+    ? Number.parseInt(r.ParentProcessId, 10)
+    : null;
+  const start = parseWmiDate(r?.CreationDate);
+  return {
+    pid,
+    ppid: Number.isFinite(ppidRaw) ? ppidRaw : null,
+    cpu: null,
+    mem: null,
+    elapsed: start ? formatElapsedMs(nowMs - start.getTime()) : null,
+    startedAt: r?.CreationDate || null,
+    command: r?.CommandLine || '',
+  };
+}
+
+export function invalidateProcessesCache() {
+  processesSwr.invalidate();
+}
 
 function isProcessAlive(pid) {
   const n = Number(pid);
@@ -146,89 +198,108 @@ async function getProcessInfo(pid) {
   }
 }
 
-// GET /api/processes — list all Claude Code processes
+async function captureAllProcessesSnapshot() {
+  const byPid = new Map();
+  const rows = [];
+  if (process.platform === 'win32') {
+    // Windows 单次全量 PowerShell CIM（wmic 回落）抓表，供 sessionProcesses O(1) 查表与 claudeProcesses 复用
+    try {
+      const nowMs = Date.now();
+      const rawRows = await winQueryProcesses(null);
+      for (const r of rawRows) {
+        const info = mapWinProcessRow(r, nowMs);
+        if (!info) continue;
+        byPid.set(info.pid, info);
+        rows.push(info);
+      }
+    } catch {}
+    return { byPid, rows };
+  }
+  try {
+    // Unix 跨 BSD/Linux 无短横线 `ps axww` 单次抓表，不截断 80 列长路径
+    const { stdout: psOutput } = await execFileP(
+      'ps',
+      ['axww', '-o', 'pid=,ppid=,pcpu=,pmem=,etime=,lstart=,command='],
+      { encoding: 'utf-8', maxBuffer: 16 * 1024 * 1024, timeout: 8000, env: { ...process.env, LC_ALL: 'C' } },
+    );
+    for (const line of psOutput.split('\n')) {
+      const info = parsePsSnapshotLine(line);
+      if (!info) continue;
+      byPid.set(info.pid, info);
+      rows.push(info);
+    }
+  } catch {}
+  return { byPid, rows };
+}
+
+async function collectProcessesPayload(sessionsDir) {
+  let sessionFiles = [];
+  try {
+    sessionFiles = (await readdir(sessionsDir)).filter((f) => f.endsWith('.json'));
+  } catch {}
+
+  const [snapshot] = await Promise.all([captureAllProcessesSnapshot()]);
+  const { byPid, rows } = snapshot;
+
+  const chatByPid = {};
+  const chatBySession = {};
+  for (const c of getActiveChatProcesses()) {
+    chatByPid[String(c.pid)] = c;
+    if (c.sessionId) chatBySession[c.sessionId] = c;
+  }
+
+  const processes = [];
+  for (const file of sessionFiles) {
+    try {
+      const raw = await readFile(join(sessionsDir, file), 'utf-8');
+      const session = JSON.parse(raw);
+      const pid = session.pid;
+      const alive = pid ? isProcessAlive(pid) : false;
+      const numPid = Number(pid);
+      const psInfo = alive && Number.isInteger(numPid) ? (byPid.get(numPid) || null) : null;
+      const sid = session.sessionId || file.replace('.json', '');
+      const chat = (sid && chatBySession[sid]) || chatByPid[String(pid)] || null;
+
+      processes.push({
+        sessionId: sid,
+        pid,
+        alive,
+        cwd: session.cwd || null,
+        startedAt: session.startedAt || chat?.startedAt || null,
+        kind: session.kind || (chat ? 'gui-chat' : null),
+        entrypoint: session.entrypoint || null,
+        promptPreview: chat?.promptPreview || null,
+        model: chat?.model || null,
+        permissionMode: chat?.permissionMode || null,
+        status: chat ? (chat.attached ? 'streaming' : 'starting') : (alive ? 'running' : 'ended'),
+        psInfo,
+      });
+    } catch {}
+  }
+
+  const claudeProcesses = rows.filter((r) => {
+    const cmd = r.command || '';
+    if (!cmd) return false;
+    if (process.platform === 'win32') {
+      return /\bclaude\b/i.test(cmd) && !/claude-gui/i.test(cmd);
+    }
+    return /\bclaude\b/.test(cmd) && !/claude-gui/.test(cmd) && !/\bgrep\b/.test(cmd);
+  });
+
+  return { sessionProcesses: processes, claudeProcesses };
+}
+
+// GET /api/processes — 单次系统进程快照 + 3 秒 SWR 缓存
 router.get('/processes', async (req, res) => {
   try {
-    let sessionFiles = [];
-    try {
-      sessionFiles = (await readdir(SESSIONS_DIR)).filter((f) => f.endsWith('.json'));
-    } catch {}
-
-    // Index chat.js's in-memory map so we can attach the actual prompt / model /
-    // mode the GUI launched the process with. CG-5:SDK 引擎下 chat.pid 是合成 'sdk-N',
-    // 与 session 的真实 OS pid 对不上 → 按 pid 查永远 null → GUI 元数据丢。改按 sessionId
-    // 索引为主,pid 索引保留作旧路径兜底。
-    const chatByPid = {};
-    const chatBySession = {};
-    for (const c of getActiveChatProcesses()) {
-      chatByPid[String(c.pid)] = c;
-      if (c.sessionId) chatBySession[c.sessionId] = c;
-    }
-
-    const processes = [];
-    for (const file of sessionFiles) {
-      try {
-        const raw = await readFile(join(SESSIONS_DIR, file), 'utf-8');
-        const session = JSON.parse(raw);
-        const pid = session.pid;
-        const alive = pid ? isProcessAlive(pid) : false;
-        const psInfo = alive ? await getProcessInfo(pid) : null;
-        const sid = session.sessionId || file.replace('.json', '');
-        const chat = (sid && chatBySession[sid]) || chatByPid[String(pid)] || null;
-
-        processes.push({
-          sessionId: session.sessionId || file.replace('.json', ''),
-          pid,
-          alive,
-          cwd: session.cwd || null,
-          startedAt: session.startedAt || chat?.startedAt || null,
-          kind: session.kind || (chat ? 'gui-chat' : null),
-          entrypoint: session.entrypoint || null,
-          // Rich metadata when GUI spawned this process
-          promptPreview: chat?.promptPreview || null,
-          model: chat?.model || null,
-          permissionMode: chat?.permissionMode || null,
-          status: chat ? (chat.attached ? 'streaming' : 'starting') : (alive ? 'running' : 'ended'),
-          psInfo,
-        });
-      } catch {}
-    }
-
-    // Also find claude processes — no shell, filter in JS to avoid a shell pipe
-    // (`ps aux | grep`) spawning /bin/sh on every poll.
-    let claudeProcesses = [];
-    if (process.platform === 'win32') {
-      // Windows 无 ps。CIM(wmic 回落)取全量进程命令行,按命令行匹配 claude;cpu/mem→null。
-      try {
-        claudeProcesses = (await winQueryProcesses())
-          .filter((r) => r.CommandLine && /\bclaude\b/i.test(r.CommandLine) && !/claude-gui/i.test(r.CommandLine))
-          .map((r) => {
-            const start = parseWmiDate(r.CreationDate);
-            return {
-              pid: parseInt(r.ProcessId) || null,
-              ppid: r.ParentProcessId ? parseInt(r.ParentProcessId) : null,
-              cpu: null, // CIM 全量查 cpu/mem 代价高,面板只展示 null 占位
-              mem: null,
-              elapsed: start ? formatElapsedMs(Date.now() - start.getTime()) : null,
-              startedAt: r.CreationDate || null,
-              command: r.CommandLine,
-            };
-          });
-      } catch {}
-    } else {
-      try {
-        // 不用 ps aux:其第 9 列 TIME 是累计 CPU 时间不是运行时长(elapsed 语义错),
-        // 且没有 startedAt。显式列输出与 getProcessInfo 同口径解析。ppid 前端不展示,
-        // 全量列表省去一列(parsePsLine 第二参 false → ppid:null)。
-        // LC_ALL=C 同上:固定英文 locale 输出供 parsePsLine 解析。
-        const { stdout: psOutput } = await execFileP('ps', ['-ax', '-o', 'pid=,pcpu=,pmem=,etime=,lstart=,command='], { encoding: 'utf-8', maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } });
-        claudeProcesses = psOutput.trim().split('\n').filter((line) => {
-          return /\bclaude\b/.test(line) && !/claude-gui/.test(line) && !/\bgrep\b/.test(line);
-        }).map((line) => parsePsLine(line, false)).filter(Boolean);
-      } catch {}
-    }
-
-    res.json({ sessionProcesses: processes, claudeProcesses });
+    const sessionsDir = getSessionsDir();
+    const force = typeof req.query?.refresh === 'string' && req.query.refresh === '1';
+    const { value } = await processesSwr.get(
+      sessionsDir,
+      () => collectProcessesPayload(sessionsDir),
+      { force },
+    );
+    res.json(value);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -243,13 +314,14 @@ router.post('/processes/:pid/kill', async (req, res) => {
   if (!Number.isInteger(pid) || pid <= 0) {
     return res.status(400).json({ error: 'invalid pid' });
   }
+  const sessionsDir = getSessionsDir();
   // Whitelist check: must be in ~/.claude/sessions/*.json
   let allowed = false;
   try {
-    const files = (await readdir(SESSIONS_DIR)).filter((f) => f.endsWith('.json'));
+    const files = (await readdir(sessionsDir)).filter((f) => f.endsWith('.json'));
     for (const f of files) {
       try {
-        const raw = await readFile(join(SESSIONS_DIR, f), 'utf-8');
+        const raw = await readFile(join(sessionsDir, f), 'utf-8');
         const s = JSON.parse(raw);
         if (Number(s.pid) === pid) { allowed = true; break; }
       } catch {}
@@ -261,6 +333,7 @@ router.post('/processes/:pid/kill', async (req, res) => {
   try {
     process.kill(pid, 'SIGTERM');
     setTimeout(() => { try { process.kill(pid, 0); process.kill(pid, 'SIGKILL'); } catch {} }, 5000).unref();
+    invalidateProcessesCache();
     res.json({ ok: true, pid });
   } catch (err) {
     res.status(500).json({ error: err.message });

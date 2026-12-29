@@ -632,6 +632,14 @@ export function useWebSocket() {
               // r318: 插件变更或热重载完成广播，驱动斜杠命令、插件面板、扩展市场与子代理面板联动刷新。
               window.dispatchEvent(new CustomEvent('cgui:plugins-changed', { detail: data }));
               break;
+            case 'mcp-synced':
+              // r353: MCP 后台健康检查与同步完成广播，驱动前端静默刷新并收敛 syncing 态。
+              window.dispatchEvent(new CustomEvent('cgui:mcp-synced', { detail: data }));
+              break;
+            case 'plugins-available-synced':
+              // r353: 含自添市场或过期磁盘快照的插件市场后台合并完成广播（仅本机下发），驱动本机前端静默刷新。
+              window.dispatchEvent(new CustomEvent('cgui:plugins-available-synced', { detail: data }));
+              break;
             case 'cli-installer-changed':
               // r327: 托管 CLI 安装/激活切换/卸载跨标签页状态联动广播（标记 fromWs 防前端事件自激循环）。
               window.dispatchEvent(new CustomEvent('cgui:cli-status-changed', { detail: { ...data, fromWs: true } }));

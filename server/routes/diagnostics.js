@@ -47,7 +47,28 @@ import {
   readActiveProviderId,
   resolveSettingsPath,
 } from './settings.js';
-import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
+import { isTunnelRestrictedRead, hasAnyQueryParam } from '../services/local-only-gate.js';
+import { createMemorySwr } from '../utils/memory-swr.js';
+
+const DIAGNOSTICS_LOCAL_SWR_TTL_MS = 15_000;
+const ABOUT_SWR_TTL_MS = 15_000;
+
+const diagnosticsLocalSwr = createMemorySwr({
+  ttlMs: DIAGNOSTICS_LOCAL_SWR_TTL_MS,
+  maxEntries: 32,
+  failCooldownMs: DIAGNOSTICS_LOCAL_SWR_TTL_MS,
+});
+
+const aboutSwr = createMemorySwr({
+  ttlMs: ABOUT_SWR_TTL_MS,
+  maxEntries: 16,
+  failCooldownMs: ABOUT_SWR_TTL_MS,
+});
+
+export function invalidateDiagnosticsCache() {
+  diagnosticsLocalSwr.invalidate();
+  aboutSwr.invalidate();
+}
 
 const __diagDir = path.dirname(fileURLToPath(import.meta.url));
 const PKG_PATH = path.resolve(__diagDir, '../../package.json');
@@ -146,11 +167,42 @@ router.get('/diagnostics/local', async (req, res) => {
   try {
     const hasCwd = Object.hasOwn(req.query || {}, 'cwd');
     const rawCwd = hasCwd ? req.query.cwd : undefined;
-    const result = await runLocalDiagnostics({ cwd: rawCwd });
-    if (!result.ok) {
-      return res.status(result.status).json({ code: result.code, error: result.error });
+    const force = typeof req.query?.refresh === 'string' && req.query.refresh === '1';
+
+    // 非法非字符串 cwd 直接交 runLocalDiagnostics 同步校验返 400，不进入缓存
+    if (hasCwd && typeof rawCwd !== 'string') {
+      const result = await runLocalDiagnostics({ cwd: rawCwd });
+      if (!result.ok) {
+        return res.status(result.status).json({ code: result.code, error: result.error });
+      }
+      return res.status(200).json(result.body);
     }
-    return res.status(200).json(result.body);
+
+    const cacheKey = `${homedir()}\u0000${process.env.CLAUDE_CONFIG_DIR || ''}\u0000${rawCwd ?? ''}`;
+    let nonOkResult = null;
+    try {
+      const { value } = await diagnosticsLocalSwr.get(
+        cacheKey,
+        async () => {
+          const result = await runLocalDiagnostics({ cwd: rawCwd });
+          if (!result.ok) {
+            nonOkResult = result;
+            const err = new Error(result.error || 'DIAGNOSTICS_NON_OK');
+            err._nonOkResult = result;
+            throw err;
+          }
+          return result.body;
+        },
+        { force },
+      );
+      return res.status(200).json(value);
+    } catch (innerErr) {
+      const bad = innerErr?._nonOkResult || nonOkResult;
+      if (bad) {
+        return res.status(bad.status).json({ code: bad.code, error: bad.error });
+      }
+      throw innerErr;
+    }
   } catch (err) {
     console.warn('[diagnostics] local error:', err?.code || err?.name || 'Error');
     return res.status(500).json({ code: 'DIAGNOSTICS_ERROR', error: '本地诊断执行失败' });
@@ -337,27 +389,50 @@ router.get('/diagnostics/bundle', async (_req, res) => {
   }
 });
 
-// r349 M2: 「关于」页版本矩阵与 4 项本地目录元数据（公网受限自动掩码家目录为 ~ 相对路径）。
-router.get('/about', (req, res) => {
+// r349 M2 / r353: 「关于」页版本矩阵与 4 项本地目录元数据（15s SWR 按访问态 scope 分键，公网受限自动掩码 4 路径）。
+router.get('/about', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const home = homedir();
-  const platform = process.platform;
   const restricted = isTunnelRestrictedRead(req);
-  const rawPaths = collectLocalPaths({ home, env: process.env, platform });
-  const paths = restricted
-    ? Object.fromEntries(Object.entries(rawPaths).map(([k, v]) => [k, maskHomePath(v, home, platform)]))
-    : rawPaths;
-  const oaPort = getOpenAIProxyPort() || resolveConfiguredOpenAIProxyPort() || 8788;
-  const anPort = getAnthropicProxyPort() || resolveConfiguredAnthropicProxyPort() || 8789;
-  return res.status(200).json({
-    ok: true,
-    versions: collectVersionMatrix(),
-    paths,
-    maskedPaths: restricted,
-    proxyPorts: { openai: oaPort, anthropic: anPort },
-    headersTimeoutMs: resolveUpstreamHeadersTimeoutMs(process.env.CGUI_UPSTREAM_HEADERS_TIMEOUT_MS)
-      || DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS,
-  });
+  if (restricted && hasAnyQueryParam(req)) {
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '该功能仅限电脑本机操作，公网受限访问已拦截',
+    });
+  }
+  try {
+    const home = homedir();
+    const platform = process.platform;
+    const scope = restricted ? 'restricted' : 'local';
+    const force = !restricted && typeof req.query?.refresh === 'string' && req.query.refresh === '1';
+    const cacheKey = `${scope}\u0000${home}\u0000${process.env.CLAUDE_CONFIG_DIR || ''}`;
+
+    const { value } = await aboutSwr.get(
+      cacheKey,
+      () => {
+        const rawPaths = collectLocalPaths({ home, env: process.env, platform });
+        const paths = restricted
+          ? Object.fromEntries(Object.entries(rawPaths).map(([k, v]) => [k, maskHomePath(v, home, platform)]))
+          : rawPaths;
+        const oaPort = getOpenAIProxyPort() || resolveConfiguredOpenAIProxyPort() || 8788;
+        const anPort = getAnthropicProxyPort() || resolveConfiguredAnthropicProxyPort() || 8789;
+        return {
+          ok: true,
+          versions: collectVersionMatrix(),
+          paths,
+          maskedPaths: restricted,
+          proxyPorts: { openai: oaPort, anthropic: anPort },
+          headersTimeoutMs: resolveUpstreamHeadersTimeoutMs(process.env.CGUI_UPSTREAM_HEADERS_TIMEOUT_MS)
+            || DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS,
+        };
+      },
+      { force },
+    );
+    return res.status(200).json(value);
+  } catch (err) {
+    console.warn('[diagnostics] about error:', err?.code || err?.name || 'Error');
+    return res.status(500).json({ code: 'ABOUT_ERROR', error: '读取关于信息失败' });
+  }
 });
 
 export default router;

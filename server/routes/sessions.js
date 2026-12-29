@@ -46,7 +46,9 @@ import { repairOfficialCompat } from '../utils/session-repair.js';
 import { sessionTitleLinesAfter } from '../utils/session-title-carry.js';
 import { parseHistoryPaging } from '../utils/history-pagination.js';
 import { startHistoryReadDeadline } from '../utils/history-read-deadline.js';
-import { checkWorkspacePath, isSessionUuid, isWindowsNetworkPath, PATH_GATE_MESSAGES } from '../utils/safe-path.js';
+import { checkWorkspacePath, isSessionUuid, isWindowsNetworkPath, PATH_GATE_MESSAGES, statWithin, readSidecarCwd } from '../utils/safe-path.js';
+import { readJsonlEdges } from '../utils/jsonl-parser.js';
+import { createMemorySwr } from '../utils/memory-swr.js';
 import { revealInFileManager } from '../utils/reveal-path.js';
 import { broadcastSessionFileChange } from '../broadcast.js';
 import { mergeDraftBindingsBestEffort } from '../services/draft-session-bindings.js';
@@ -375,6 +377,181 @@ router.get('/projects/:hash/sessions', async (req, res) => {
       });
     }
     res.status(500).json({ error: err.message });
+  }
+});
+
+const ARCHIVED_SESSIONS_SWR_TTL_MS = 15_000;
+const ARCHIVED_SCAN_CONCURRENCY = 8;
+const archivedSessionsSwr = createMemorySwr({
+  ttlMs: ARCHIVED_SESSIONS_SWR_TTL_MS,
+  maxEntries: 16,
+  failCooldownMs: ARCHIVED_SESSIONS_SWR_TTL_MS,
+});
+
+export function invalidateArchivedSessionsCache() {
+  archivedSessionsSwr.invalidate();
+}
+
+function projectDisplayNameOf(projectPath, fallbackHash) {
+  const s = String(projectPath || '').replace(/[/\\]+$/, '');
+  if (!s) return fallbackHash;
+  const parts = s.split(/[/\\]/).filter(Boolean);
+  return parts[parts.length - 1] || fallbackHash;
+}
+
+function extractUserTextForArchive(record) {
+  if (!record || record.type !== 'user' || record.isMeta) return '';
+  const content = record.message?.content;
+  if (typeof content === 'string') return content.trim();
+  if (Array.isArray(content)) {
+    const joined = content
+      .filter((c) => c && typeof c === 'object' && c.type === 'text' && typeof c.text === 'string')
+      .map((c) => c.text)
+      .join('\n')
+      .trim();
+    return joined;
+  }
+  return '';
+}
+
+async function readArchivedSessionItem(projDir, projectHash, baseProjectPath, sessionId) {
+  const jsonlPath = join(projDir, `${sessionId}.jsonl`);
+  const stRes = await statWithin(jsonlPath);
+  if (stRes.timedOut || stRes.error || !stRes.stat?.isFile()) return null;
+
+  let customTitle = '';
+  let aiTitle = '';
+  let firstPrompt = '';
+  let detectedCwd = '';
+  let lastTsMs = 0;
+
+  try {
+    const { head, tail } = await readJsonlEdges(jsonlPath, 20, (rawLine) => {
+      if (rawLine.includes('custom-title') || rawLine.includes('ai-title')) {
+        try {
+          const obj = JSON.parse(rawLine);
+          if (obj.type === 'custom-title' && typeof obj.customTitle === 'string' && obj.customTitle.trim()) {
+            customTitle = obj.customTitle.trim();
+          } else if (obj.type === 'ai-title' && typeof obj.aiTitle === 'string' && obj.aiTitle.trim()) {
+            aiTitle = obj.aiTitle.trim();
+          }
+        } catch {}
+      }
+    });
+    for (const r of head) {
+      if (!detectedCwd && typeof r?.cwd === 'string' && r.cwd.trim()) {
+        detectedCwd = r.cwd.trim();
+      }
+      if (!firstPrompt) {
+        const txt = extractUserTextForArchive(r);
+        if (txt) firstPrompt = txt.replace(/\s+/g, ' ').slice(0, 200);
+      }
+      if (r?.type === 'custom-title' && typeof r.customTitle === 'string' && r.customTitle.trim()) {
+        customTitle = r.customTitle.trim();
+      }
+      if (r?.type === 'ai-title' && typeof r.aiTitle === 'string' && r.aiTitle.trim()) {
+        aiTitle = r.aiTitle.trim();
+      }
+    }
+    for (let i = tail.length - 1; i >= 0; i -= 1) {
+      const ts = tail[i]?.timestamp;
+      if (typeof ts === 'string' || typeof ts === 'number') {
+        const parsed = typeof ts === 'number' ? ts : Date.parse(ts);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          lastTsMs = parsed;
+          break;
+        }
+      }
+    }
+  } catch {
+    // 单条损坏不影响其余字段，回退文件名与 mtimeMs
+  }
+
+  const projectPath = baseProjectPath || detectedCwd || '';
+  const projectName = projectDisplayNameOf(projectPath, projectHash);
+  const title = (customTitle || aiTitle || firstPrompt || sessionId).slice(0, 200);
+  const updatedAt = lastTsMs > 0 ? Math.round(lastTsMs) : Math.round(stRes.stat.mtimeMs || Date.now());
+
+  return {
+    sessionId,
+    projectHash,
+    projectName,
+    projectPath,
+    title,
+    updatedAt,
+  };
+}
+
+async function scanArchivedSessions(rootDir) {
+  let entries;
+  try {
+    entries = await readdir(rootDir, { withFileTypes: true });
+  } catch (err) {
+    if (err?.code === 'ENOENT') return [];
+    throw err;
+  }
+
+  const dirs = entries.filter((e) => e.isDirectory());
+  if (dirs.length === 0) return [];
+
+  const collected = [];
+  let cursor = 0;
+  const workerCount = Math.min(ARCHIVED_SCAN_CONCURRENCY, dirs.length);
+
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (cursor < dirs.length) {
+      const idx = cursor;
+      cursor += 1;
+      const entry = dirs[idx];
+      const projectHash = entry.name;
+      const projDir = join(rootDir, projectHash);
+      try {
+        const dirSt = await statWithin(projDir);
+        if (dirSt.timedOut || dirSt.error || !dirSt.stat?.isDirectory()) continue;
+        const files = await readdir(projDir);
+        const markers = files.filter((f) => f.endsWith('.jsonl.archived'));
+        if (markers.length === 0) continue;
+        const sidecarCwd = await readSidecarCwd(projDir).catch(() => null);
+        const basePath = typeof sidecarCwd === 'string' ? sidecarCwd : '';
+        for (const marker of markers) {
+          const sid = marker.slice(0, -'.jsonl.archived'.length);
+          if (!sid || !safeId(sid)) continue;
+          const item = await readArchivedSessionItem(projDir, projectHash, basePath, sid);
+          if (item) collected.push(item);
+        }
+      } catch {
+        // 单个工作区目录不可读或损坏时静默跳过，不拖垮整页
+      }
+    }
+  }));
+
+  collected.sort((a, b) => (b.updatedAt - a.updatedAt) || String(a.sessionId).localeCompare(String(b.sessionId)));
+  return collected;
+}
+
+// GET /api/sessions/archived — r353: 单接口归档会话聚合（仅本机、15s SWR、限并发 8 + statWithin、updatedAt 降序）
+// 注意：必须注册在 /sessions/:sessionId 之前，避免被动态参数吞掉。
+router.get('/sessions/archived', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({
+      ok: false,
+      code: 'LOCAL_ONLY',
+      error: '该功能仅限电脑本机操作，公网受限访问已拦截',
+    });
+  }
+  try {
+    const rootDir = projectsRoot();
+    const force = typeof req.query?.refresh === 'string' && req.query.refresh === '1';
+    const { value: items } = await archivedSessionsSwr.get(
+      rootDir,
+      () => scanArchivedSessions(rootDir),
+      { force },
+    );
+    return res.status(200).json({ ok: true, items });
+  } catch (err) {
+    const code = String(err?.code || err?.name || 'Error').slice(0, 40).replace(/[^A-Za-z0-9_-]/g, '?');
+    return res.status(500).json({ ok: false, error: `读取归档会话目录失败 (${code})` });
   }
 });
 
@@ -773,6 +950,7 @@ router.delete('/sessions/:sessionId', async (req, res) => {
       // r209:连带删掉这个会话在本目录的三种备份(.histbak-<时刻>-<令牌>、.histbak-<时刻>、.bak-<时刻>,不论新旧;
       // .jsonl.bak 不删,会话忙的跳过)。内部吞掉一切错误、只记日志,不改变删除会话的结果与响应。
       await dropSessionBackups(projectsRoot(), projectHash, sid);
+      invalidateArchivedSessionsCache();
       broadcastSessionFileChange(file, 'unlink'); // 文件已删,path 仍发原 jsonl 路径(客户端判据纯字符串)
       return { status: 200, body: { deleted: deletedJsonl } };
     };
@@ -817,6 +995,7 @@ router.post('/sessions/:sessionId/archive', async (req, res) => {
     } else {
       try { await unlink(marker); } catch {}
     }
+    invalidateArchivedSessionsCache();
     broadcastSessionFileChange(jsonl); // 归档只写 sidecar,但他端侧栏要感知 → 仍按 jsonl 路径发
     res.json({ archived: !!archived });
   } catch (err) {
@@ -896,6 +1075,7 @@ router.post('/project/purge', async (req, res) => {
   proc.stdout.on('data', (c) => { out += c.toString(); });
   proc.stderr.on('data', (c) => { err += c.toString(); });
   proc.on('close', (code) => {
+    if (code === 0) invalidateArchivedSessionsCache();
     finish(code === 0 ? 200 : 500, { ok: code === 0, code, stdout: out.trim(), stderr: err.trim() });
   });
   proc.on('error', (e) => finish(500, { error: e.message }));
