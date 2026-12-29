@@ -105,6 +105,7 @@ function queueOwnerSnapshot(cwd, projectHash, messages) {
 }
 import {
   useStore, THEME_FAMILIES, FONT_OPTIONS, systemPrefersDark, flushAgentDeltas, RUN_ID, PERMISSION_MODES,
+  resolvePermissionModeFor,
   hasInflightPermissionModeSwitch, registerSendAlias, resolveSendAlias, clearSendAliasesForOrig,
   markTurnStreamAttached, markTurnStreamDetached, readHiddenProjectsCache,
 } from './stores/sessionStore.js';
@@ -3139,7 +3140,9 @@ function EmptyState({ tabIndex = 0 }) {
     const st = useStore.getState();
     const proj = st.selectedProject;
     if (!proj) return;
-    st.setPaneSession(tabIndex, { draft: true, draftId: newDraftId(), sessionId: null, projectHash: proj.hash, projectPath: proj.path, firstPrompt: '新会话' });
+    const draftId = newDraftId();
+    seedNewSessionDefaults(proj.hash, draftId);
+    st.setPaneSession(tabIndex, { draft: true, draftId, sessionId: null, projectHash: proj.hash, projectPath: proj.path, firstPrompt: '新会话' });
     st.setPaneMessages(tabIndex, []);
   };
   return (
@@ -4066,7 +4069,7 @@ function StreamingStatusLine({ blocks = [], thinking, text, toolCalls, streamSta
 function PermissionModeHintBanner({ permKey }) {
   // banner 只在 plan 模式显示:解释模式特性 + 给快捷切走。默认已是 default
   // (见 store.permissionMode),所以这条只在用户主动切到 plan 时才出现,不再误导。
-  const permissionMode = useStore((s) => (permKey ? (s.permissionModeBySession[permKey] || s.defaultPermissionMode) : s.defaultPermissionMode));
+  const permissionMode = useStore((s) => resolvePermissionModeFor(s.permissionModeBySession, s.defaultPermissionMode, permKey));
   const setPermissionMode = useStore((s) => s.setPermissionMode);
   const [dismissed, setDismissed] = useState(() => {
     try { return localStorage.getItem('cgui-perm-hint-dismissed') === '1'; }
@@ -18033,8 +18036,10 @@ export default function App() {
     const proj = st.selectedProject
       || (sel && sel.projectHash ? { hash: sel.projectHash, path: sel.projectPath } : null);
     if (!proj) { if (st.sidebarCollapsed) st.toggleSidebar(); return; }
+    const draftId = newDraftId();
+    seedNewSessionDefaults(proj.hash, draftId);
     st.setSelectedSession({
-      draft: true, draftId: newDraftId(), sessionId: null, projectHash: proj.hash,
+      draft: true, draftId, sessionId: null, projectHash: proj.hash,
       projectPath: proj.path, firstPrompt: '新会话',
     });
     useStore.setState({ messages: [] });

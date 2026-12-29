@@ -6,7 +6,7 @@ import { visiblePlanItems } from '../utils/plan.js';
 import { fetchWorkspaceTrust, onWorkspaceTrustChange, ensureWorkspaceTrusted } from '../utils/workspaceTrust'; // r249a
 import { fetchMcpjsonHint, onMcpjsonChange } from '../utils/mcpjsonApproval.js'; // r249b
 import { repairMojibake, insertTextAtCaret } from '../utils/mojibake.js';
-import { useStore, PERMISSION_MODES, openPaneSessionKeys } from '../stores/sessionStore.js';
+import { useStore, PERMISSION_MODES, openPaneSessionKeys, resolvePermissionModeFor } from '../stores/sessionStore.js';
 import { PermissionPrompt } from './PermissionPrompt.jsx';
 import { CuAccessCard } from './CuAccessCard.jsx';
 import { XsInbox } from './XsInbox.jsx';
@@ -106,8 +106,9 @@ export function useVisiblePermissionModes(permKey = null) {
 // .cgui-composer-tools / .cgui-perm-label / .cgui-effort-label 见 index.css)——桌面窄分屏与手机同一套逻辑。
 export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up' }) {
   const effectiveKey = permKey || HOME_DRAFT_KEY;
-  // Read THIS session's mode (keyed), falling back to defaultPermissionMode.
-  const permissionMode = useStore((s) => s.permissionModeBySession[effectiveKey] || s.defaultPermissionMode);
+  // Read THIS session's mode (keyed); drafts fall back to defaultPermissionMode,
+  // existing real sessions without an explicit entry always fall back to 'default'.
+  const permissionMode = useStore((s) => resolvePermissionModeFor(s.permissionModeBySession, s.defaultPermissionMode, effectiveKey));
   const setPermissionMode = useStore((s) => s.setPermissionMode);
   const visibleModes = useVisiblePermissionModes(effectiveKey);
   // r151a:第三方下「自动」档换专用说明,并在其下显示审核模型(官方不变)。
@@ -477,9 +478,9 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   // Esc(关斜杠菜单 / 关 @ 面板 / 取消编辑重发)会 stopImmediatePropagation 挡住全局,
   // 否则生成中单击即停会把「关个菜单」连带停掉整回合。
   // Permission mode lives in the store, keyed per-session via permKey so each
-  // conversation keeps its own mode. Fall back to defaultPermissionMode when
-  // no key is supplied (shouldn't happen in normal render).
-  const permissionMode = useStore((s) => (permKey ? (s.permissionModeBySession[permKey] || s.defaultPermissionMode) : s.defaultPermissionMode));
+  // conversation keeps its own mode. Existing real sessions without an explicit
+  // override fall back to 'default'; drafts fall back to defaultPermissionMode.
+  const permissionMode = useStore((s) => resolvePermissionModeFor(s.permissionModeBySession, s.defaultPermissionMode, permKey));
   const setPermissionMode = useStore((s) => s.setPermissionMode);
   // CI-4/r63:发图黄条判据 —— 与服务端 openai-proxy 的剥图口径对齐。旧判据
   // (providerHint/baseUrl 含 deepseek 字样即命中)双向皆错:openai 协议下 baseUrl 是

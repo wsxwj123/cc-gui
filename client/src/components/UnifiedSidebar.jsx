@@ -983,7 +983,6 @@ export function UnifiedSidebar() {
     void ensureWorkspaceTrusted(project.path).then((trusted) => {
       if (!trusted) return;
       selectProjectIfNeeded(project);
-      seedNewSessionDefaults(project.hash);
       const st = useStore.getState();
       st.clearPermissionModeOverride(HOME_DRAFT_KEY);
       if (splitMode) {
@@ -2099,7 +2098,8 @@ export function UnifiedSidebar() {
       } catch {}
       if (!wtHash) return;
     }
-    seedNewSessionDefaults(wtHash);
+    const draftId = newDraftId();
+    seedNewSessionDefaults(wtHash, draftId);
     const st = useStore.getState();
     const wtProj = st.projects.find((p) => p.hash === wtHash) || { hash: wtHash, path: tree.path, isWorktree: true, sessionCount: 0, lastActivity: null };
     st.setSelectedProject(wtProj);
@@ -2108,7 +2108,7 @@ export function UnifiedSidebar() {
     st.fetchSessionsForPanel(wtHash);
     const draft = {
       draft: true,
-      draftId: newDraftId(),
+      draftId,
       sessionId: null,
       projectHash: wtHash,
       projectPath: tree.path,

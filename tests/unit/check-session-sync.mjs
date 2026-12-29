@@ -8,7 +8,16 @@ import {
   SYNC_KINDS,
   VALID_DEFAULT_PERMISSION_MODES,
 } from '../../server/session-sync.js';
-import { mergeSyncedMap, pushLocalOnlyKeys, syncableKey, createInFlightCounter, shouldMarkMigrated } from '../../client/src/utils/sessionSync.js';
+import {
+  mergeSyncedMap,
+  pushLocalOnlyKeys,
+  syncableKey,
+  createInFlightCounter,
+  shouldMarkMigrated,
+  resolvePermissionModeFor,
+  sanitizePermissionModeBySession,
+} from '../../client/src/utils/sessionSync.js';
+import { HOME_DRAFT_KEY } from '../../client/src/utils/steerQueue.js';
 
 // ── 服务端:三张 map 各写入一条 ─────────────────────────────
 let st = normalizeSessionSync(null);
@@ -157,5 +166,154 @@ assert.equal(defState.modelPins['sid-def'], 'claude-opus-4-6');
 defState = applySessionSyncPut(defState, { clear: 'modelPins' }).maps;
 assert.deepEqual(defState.modelPins, {});
 assert.equal(defState.defaultPermissionMode, 'auto');
+
+// r346 R1 重要-1: 混合请求（defaultPermissionMode 同时携带 kind/sessionId/value/clear）一律拒绝且不改写原值
+for (const mixed of [
+  { defaultPermissionMode: 'plan', kind: 'modelPin', sessionId: 'sid-1', value: 'm' },
+  { defaultPermissionMode: 'plan', clear: 'modelPins' },
+  { defaultPermissionMode: 'plan', sessionId: 'sid-1' },
+  { defaultPermissionMode: 'plan', value: 'x' },
+  { defaultPermissionMode: 'plan', kind: 'permissionMode' },
+]) {
+  const res = applySessionSyncPut(defState, mixed);
+  assert.ok(res.error, `混合请求 ${JSON.stringify(mixed)} 必须报错`);
+  assert.equal(res.changed, false);
+  assert.equal(res.maps.defaultPermissionMode, 'auto');
+}
+
+// r346 R1 建议-3: kind 为原型链键时安全拒绝，不抛 500
+for (const protoKind of ['toString', 'constructor', 'valueOf', '__proto__']) {
+  const res = applySessionSyncPut(defState, { kind: protoKind, sessionId: 'sid-1', value: 'x' });
+  assert.ok(res.error, `原型链 kind=${protoKind} 必须拒绝`);
+  assert.equal(res.changed, false);
+}
+
+// ── r346 R1 致命-1 & 建议-1: resolvePermissionModeFor 与 sanitizePermissionModeBySession ──
+assert.equal(resolvePermissionModeFor({}, 'bypassPermissions', null), 'bypassPermissions');
+assert.equal(resolvePermissionModeFor({}, 'bypassPermissions', ''), 'bypassPermissions');
+assert.equal(resolvePermissionModeFor({}, 'bypassPermissions', HOME_DRAFT_KEY), 'bypassPermissions');
+assert.equal(resolvePermissionModeFor({}, 'bypassPermissions', 'draft-proj-d1-1'), 'bypassPermissions');
+assert.equal(resolvePermissionModeFor({ [HOME_DRAFT_KEY]: 'plan' }, 'bypassPermissions', HOME_DRAFT_KEY), 'plan');
+assert.equal(resolvePermissionModeFor({ 'draft-proj-d1-1': 'acceptEdits' }, 'bypassPermissions', 'draft-proj-d1-1'), 'acceptEdits');
+// 关键安全边界：无显式记录的已有真实老会话恒回落 'default'，绝不被 defaultPermissionMode 静默提权
+assert.equal(resolvePermissionModeFor({}, 'bypassPermissions', '11111111-2222-4333-8444-555555553461'), 'default');
+assert.equal(resolvePermissionModeFor({}, 'auto', 'legacy-sid-without-entry'), 'default');
+// 有显式记录的已有老会话保持原值
+assert.equal(resolvePermissionModeFor({ 'legacy-sid': 'plan' }, 'bypassPermissions', 'legacy-sid'), 'plan');
+// 损坏/非法条目安全忽略
+assert.equal(resolvePermissionModeFor({ 'legacy-sid': 'yolo' }, 'bypassPermissions', 'legacy-sid'), 'default');
+assert.equal(resolvePermissionModeFor({ [HOME_DRAFT_KEY]: 'yolo' }, 'auto', HOME_DRAFT_KEY), 'auto');
+assert.equal(resolvePermissionModeFor(null, 'yolo', HOME_DRAFT_KEY), 'default');
+assert.deepEqual(
+  sanitizePermissionModeBySession({
+    ok1: 'plan',
+    ok2: 'bypassPermissions',
+    bad1: 'yolo',
+    bad2: 123,
+    bad3: null,
+    constructor: 'auto',
+    prototype: 'auto',
+  }),
+  { ok1: 'plan', ok2: 'bypassPermissions' },
+);
+assert.deepEqual(sanitizePermissionModeBySession(null), {});
+assert.deepEqual(sanitizePermissionModeBySession(['plan']), {});
+
+// ── r346 R1 重要-2 / 重要-3 / 致命-1 store 真实链路白盒验证 ──
+const { existsSync } = await import('node:fs');
+const { dirname, join } = await import('node:path');
+const { fileURLToPath } = await import('node:url');
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+if (existsSync(join(ROOT, 'client', 'node_modules', 'zustand', 'package.json'))) {
+  const lsData = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (lsData.has(k) ? lsData.get(k) : null),
+    setItem: (k, v) => lsData.set(k, String(v)),
+    removeItem: (k) => lsData.delete(k),
+  };
+  globalThis.addEventListener = () => {};
+  globalThis.removeEventListener = () => {};
+  globalThis.window = globalThis;
+  globalThis.document = { addEventListener() {}, removeEventListener() {} };
+
+  const { useStore } = await import('../../client/src/stores/sessionStore.js');
+
+  // 1) 单槽串行：先点 bypassPermissions（首请求挂起）再秒切 default → 并发在途最多 1，按序发送
+  let releaseFirst;
+  const firstGate = new Promise((r) => { releaseFirst = r; });
+  const putOrder = [];
+  let inFlightNow = 0;
+  let maxConcurrent = 0;
+  globalThis.fetch = async (url, opts = {}) => {
+    if (String(url) === '/api/prefs/session-sync' && opts.method === 'PUT') {
+      const body = JSON.parse(opts.body);
+      if ('defaultPermissionMode' in body) {
+        inFlightNow += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlightNow);
+        putOrder.push(body.defaultPermissionMode);
+        if (putOrder.length === 1) await firstGate;
+        inFlightNow -= 1;
+        return { ok: true, status: 200, json: async () => ({ ok: true, defaultPermissionMode: body.defaultPermissionMode }) };
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+
+  useStore.getState().setDefaultPermissionMode('bypassPermissions');
+  useStore.getState().setDefaultPermissionMode('default');
+  assert.equal(putOrder.length, 1, '首请求未 settle 前绝不并发发出第二个 PUT');
+  releaseFirst();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(maxConcurrent, 1, 'defaultPermissionMode PUT 并发在途数上限必须为 1');
+  assert.deepEqual(putOrder, ['bypassPermissions', 'default']);
+  assert.equal(useStore.getState().defaultPermissionMode, 'default');
+  assert.deepEqual(JSON.parse(lsData.get('cgui-sync-pending') || '{}'), {});
+
+  // 2) 403 受限拒绝：清 pending、拉取服务端最新值回滚并展示错误提示
+  globalThis.fetch = async (url, opts = {}) => {
+    if (String(url) === '/api/prefs/session-sync' && opts.method === 'PUT') {
+      return { ok: false, status: 403, json: async () => ({ error: '远端隧道只读，禁止修改默认权限' }) };
+    }
+    if (String(url) === '/api/prefs/session-sync' && (!opts.method || opts.method === 'GET')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ permissionModes: {}, modelPins: {}, effortPins: {}, defaultPermissionMode: 'plan' }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  useStore.getState().setDefaultPermissionMode('bypassPermissions');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(useStore.getState().defaultPermissionMode, 'plan', '403 拒绝后必须按服务端值回滚');
+  assert.equal(JSON.parse(lsData.get('cgui-default-permission-mode')), 'plan');
+  assert.match(useStore.getState().defaultPermissionModeError || '', /禁止修改默认权限/);
+  assert.deepEqual(JSON.parse(lsData.get('cgui-sync-pending') || '{}'), {}, '403 确定性拒绝必须清掉 pending outbox');
+
+  // 3) migrateSessionKey 兜底固化 + rollbackPermissionMode(prev=undefined) 传 null 删同步键
+  const syncPuts = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    if (String(url) === '/api/prefs/session-sync' && opts.method === 'PUT') {
+      syncPuts.push(JSON.parse(opts.body));
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  useStore.setState({ defaultPermissionMode: 'auto', permissionMode: 'auto', permissionModeBySession: {} });
+  useStore.getState().migrateSessionKey('draft-p1-d9-1', 'sid-promoted-1');
+  assert.equal(useStore.getState().permissionModeBySession['sid-promoted-1'], 'auto');
+  assert.ok(
+    syncPuts.some((b) => b.kind === 'permissionMode' && b.sessionId === 'sid-promoted-1' && b.value === 'auto'),
+    '未覆写草稿升格真 sessionId 时必须固化并同步当前 defaultPermissionMode',
+  );
+  // 老会话无记录时回滚须向服务端发 value:null 删除，不写 defaultPermissionMode
+  syncPuts.length = 0;
+  useStore.setState({ permissionModeBySession: { 'sid-legacy-rb': 'auto' } });
+  useStore.getState().rollbackPermissionMode('sid-legacy-rb', undefined, 'CLI rejected');
+  assert.ok(!('sid-legacy-rb' in useStore.getState().permissionModeBySession));
+  assert.ok(
+    syncPuts.some((b) => b.kind === 'permissionMode' && b.sessionId === 'sid-legacy-rb' && b.value === null),
+    'prev===undefined 回滚必须发 null 删除同步键而非写 defaultPermissionMode',
+  );
+}
 
 console.log('check-session-sync: all assertions passed');

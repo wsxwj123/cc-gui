@@ -9,7 +9,47 @@
 //     批量清除(切 provider)靠 provider-fp/clearModelOverrides 在每端本地执行,
 //     不依赖这里;③会话删除的 GC 残留无害(map 只在该会话打开时被读)。
 //   - skip(如正在提交中的键)不被服务端覆盖,保留本地值。
+import { isDraftQueueKey } from './steerQueue.js';
+
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export const VALID_PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'bypassPermissions'];
+const VALID_PERMISSION_MODE_SET = new Set(VALID_PERMISSION_MODES);
+
+export function normalizeDefaultPermissionMode(mode) {
+  return typeof mode === 'string' && VALID_PERMISSION_MODE_SET.has(mode) ? mode : 'default';
+}
+
+// 清洗 permissionModeBySession：过滤非纯对象、危险键及白名单外的损坏档位值。
+export function sanitizePermissionModeBySession(raw) {
+  if (!isPlainMapObject(raw)) return {};
+  const out = {};
+  for (const k of Object.keys(raw)) {
+    if (DANGEROUS_KEYS.has(k)) continue;
+    const v = raw[k];
+    if (typeof v === 'string' && VALID_PERMISSION_MODE_SET.has(v)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+// r346: 统一权限模式解析（与后台排空 resolveBgPermissionMode 同口径）：
+// - 已有明确会话/草稿合法覆写时直接采用；
+// - 仅无 key 或草稿键（draft-* / HOME_DRAFT_KEY）在缺失覆写时回落 defaultPermissionMode；
+// - 已有真实老会话缺失覆写时恒回落 'default'，防止修改默认权限导致存量会话静默提权。
+export function resolvePermissionModeFor(permissionModeBySession, defaultPermissionMode, key) {
+  if (key && isPlainMapObject(permissionModeBySession)
+    && !DANGEROUS_KEYS.has(key)
+    && Object.prototype.hasOwnProperty.call(permissionModeBySession, key)) {
+    const own = permissionModeBySession[key];
+    if (typeof own === 'string' && VALID_PERMISSION_MODE_SET.has(own)) return own;
+  }
+  if (!key || isDraftQueueKey(key)) {
+    return normalizeDefaultPermissionMode(defaultPermissionMode);
+  }
+  return 'default';
+}
 
 function isPlainMapObject(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
