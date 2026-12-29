@@ -15226,39 +15226,92 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
 // (P2.0) ModelSelector / ProviderSwitcher / RemoteControlButton 已抽离到
 // components/SessionSelectors.jsx(消循环 import,composer 与 App 共用)。
 
-// P1.4 Provider 管理(设置→Provider tab)。原顶栏 ProviderSwitcher 弹层的管理段整体
-// 迁到这里:增删改/测试/隐藏/批量删除/cc-switch 导入/默认模型·档位映射/OpenAI 模型多选,
-// 一项不少;点行仍可切换。顶栏 ProviderSwitcher 瘦身为纯切换列表(见下),底部链到本页。
-// Switching overwrites ~/.claude/settings.json with the chosen provider snapshot
-// (server backs it up first); the file-watcher then broadcasts provider-change.
-function ProviderManager({ initialEditId = null, isRestricted = false }) {
+// r352 M6: Provider 管理页（双栏锁高独立滚动 + 左置顶添加 + 点行右侧查看/编辑 + 单入口防重入脏态守卫）
+function ProviderManager({
+  initialEditId = null,
+  isRestricted = false,
+  dirtyGuardRef = null,
+  extraFooterSlot = null,
+}) {
   const ms = useMultiSelect();
-  // r125:首帧用最近一次成功的列表(模块级缓存),加载失败时保留它(P3-1)。
   const [providers, setProviders] = useState(() => (Array.isArray(getCachedProviderList()?.providers) ? getCachedProviderList().providers : []));
-  // OpenAI-format providers (codex/opencode) — routed through the embedded
-  // Anthropic↔OpenAI proxy on switch so the claude CLI can use them.
   const [openaiProviders, setOpenaiProviders] = useState(() => (Array.isArray(getCachedProviderList()?.openaiProviders) ? getCachedProviderList().openaiProviders : []));
   const [customProviders, setCustomProviders] = useState(() => (Array.isArray(getCachedProviderList()?.customProviders) ? getCachedProviderList().customProviders : []));
   const [overrides, setOverrides] = useState({});
   const [switching, setSwitching] = useState(false);
-  // Optimistic current id: the CC Switch db's is_current isn't updated by us
-  // (we never write that db), so after a switch we mark the active one locally.
   const [activeId, setActiveId] = useState(null);
-  // cc-switch providers can't be deleted from the read-only db, so "hiding" them
-  // (server-persisted set of ids) is how a removal sticks. Custom providers are
-  // truly deleted instead.
   const [hiddenProviders, setHiddenProviders] = useState(new Set());
   const [showHidden, setShowHidden] = useState(false);
+  const [searchQ, setSearchQ] = useState('');
+  const [inspectMode, setInspectMode] = useState('detail'); // 'detail' | 'create'
+  const [selectedRowId, setSelectedRowId] = useState(null);
+  const [cloneSeed, setCloneSeed] = useState(null);
+  const [formDirty, setFormDirty] = useState(false);
+  const [formResetKey, setFormResetKey] = useState(0);
+  const [headerTestBusy, setHeaderTestBusy] = useState(false);
+  const [headerTestResult, setHeaderTestResult] = useState(null);
+  const formDirtyRef = useRef(false);
+  const guardInFlightRef = useRef(false);
   const currentProvider = useStore((s) => s.currentProvider);
 
   const [importStatus, setImportStatus] = useState({ imported: true, ccSwitchAvailable: false, ccSwitchCount: 0 });
   const [importing, setImporting] = useState(false);
-  // r125:加载失败(服务端报错 / 形状不对 / 超时)不清空列表,只显示错误行 + 「重试」(P3-1);
-  // /api/providers 经 fetchProviderList 在途复用(P3-2)。
   const [listError, setListError] = useState('');
-  // r126:服务端的结构化警告(某份配置 json 损坏 / cc-switch 库出错),列表每次重拉都刷新,修好即消失。
   const [listWarnings, setListWarnings] = useState(() => (Array.isArray(getCachedProviderList()?.warnings) ? getCachedProviderList().warnings : []));
-  const load = () => {
+
+  const clearFormDirty = useCallback(() => {
+    formDirtyRef.current = false;
+    setFormDirty(false);
+    window.__cguiProviderFormDirty = false;
+  }, []);
+
+  const handleFormDirtyChange = useCallback((d) => {
+    const next = Boolean(d);
+    formDirtyRef.current = next;
+    setFormDirty(next);
+    window.__cguiProviderFormDirty = next;
+  }, []);
+
+  // 单入口防重入异步守卫：锁获取与释放严格置于 try/finally
+  const runWithDirtyGuard = useCallback(async (nextAction, { resetFormOnDiscard = false } = {}) => {
+    if (guardInFlightRef.current) return false;
+    if (!formDirtyRef.current) {
+      await nextAction?.();
+      return true;
+    }
+    guardInFlightRef.current = true;
+    try {
+      const ok = await confirmDialog('当前表单有未保存的修改，是否放弃并继续？', {
+        danger: true,
+        confirmText: '放弃未保存修改并继续',
+        cancelText: '取消',
+      });
+      if (!ok) return false;
+      clearFormDirty();
+      if (resetFormOnDiscard) {
+        setFormResetKey((k) => k + 1);
+      }
+      await nextAction?.();
+      return true;
+    } finally {
+      guardInFlightRef.current = false;
+    }
+  }, [clearFormDirty]);
+
+  useEffect(() => {
+    if (!dirtyGuardRef) return undefined;
+    dirtyGuardRef.current = async () => {
+      let passed = false;
+      await runWithDirtyGuard(() => { passed = true; });
+      return passed;
+    };
+    return () => {
+      if (dirtyGuardRef.current) dirtyGuardRef.current = null;
+      window.__cguiProviderFormDirty = false;
+    };
+  }, [dirtyGuardRef, runWithDirtyGuard]);
+
+  const load = useCallback(() => {
     fetchProviderList().then((d) => {
       setProviders(d.providers);
       setOpenaiProviders(Array.isArray(d.openaiProviders) ? d.openaiProviders : []);
@@ -15266,8 +15319,6 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
       setOverrides(d.overrides && typeof d.overrides === 'object' ? d.overrides : {});
       setListWarnings(Array.isArray(d.warnings) ? d.warnings : []);
       setListError('');
-      // R3:顺手把用户自填单价装进计价层。pricing.js 自己也会 hydrate + 监听
-      // cgui:provider-change,这里只是省掉一次往返,不是唯一入口。
       setUserPrices(Array.isArray(d.customProviders) ? d.customProviders : []);
     }).catch((e) => setListError(e?.message || '加载失败'));
     fetch('/api/providers/import-status').then((r) => r.json())
@@ -15275,7 +15326,8 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
     fetch('/api/prefs/hidden-providers').then((r) => r.json())
       .then((d) => setHiddenProviders(new Set(Array.isArray(d.hidden) ? d.hidden : [])))
       .catch(() => {});
-  };
+  }, []);
+
   const importFromCCSwitch = async () => {
     setImporting(true);
     try {
@@ -15286,12 +15338,14 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
     } catch (e) { confirmDialog(`导入失败: ${e.message}`); }
     finally { setImporting(false); }
   };
+
   const persistHiddenProviders = (set) => {
     fetch('/api/prefs/hidden-providers', {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ hidden: [...set] }),
     }).catch(() => {});
   };
+
   const toggleHideProvider = (id) => {
     setHiddenProviders((prev) => {
       const next = new Set(prev);
@@ -15300,50 +15354,76 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
       return next;
     });
   };
+
+  const isCur = useCallback((p) => rowIsCurrent(p, activeId), [activeId]);
+  const rows = useMemo(
+    () => mergeProviderLists({ providers, openaiProviders, customProviders, hidden: showHidden ? null : hiddenProviders }),
+    [providers, openaiProviders, customProviders, showHidden, hiddenProviders],
+  );
+  const filteredRows = useMemo(() => {
+    const q = searchQ.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter((p) => {
+      const hay = `${p.name || ''} ${p.id || ''} ${p.baseURL || ''} ${p.type || ''} ${p.source || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [rows, searchQ]);
+
+  const inspectedRow = useMemo(
+    () => rows.find((p) => p.id === selectedRowId) || rows.find(isCur) || rows[0] || null,
+    [rows, selectedRowId, isCur],
+  );
+
+  // 删除后若被删的是当前查看项，安全回落到存活的当前生效项或列表首项
+  const fallbackAfterDelete = useCallback((deletedIds) => {
+    const delSet = new Set(deletedIds);
+    clearFormDirty();
+    setHeaderTestResult(null);
+    setSelectedRowId((curSel) => {
+      if (curSel && !delSet.has(curSel)) return curSel;
+      const survivor = rows.filter((r) => !delSet.has(r.id));
+      const activeSurv = survivor.find((r) => isCur(r));
+      return activeSurv?.id || survivor[0]?.id || null;
+    });
+    setInspectMode('detail');
+  }, [clearFormDirty, rows, isCur]);
+
   const removeCustom = async (id, name) => {
+    if (isRestricted) return;
     if (!(await confirmDialog(`删除自定义 Provider「${name}」?`, { danger: true, confirmText: '删除' }))) return;
-    // If this provider is open in the edit form, close it first — otherwise the
-    // form lingers on a now-deleted target ("更新" would 404).
-    setEditingProvider((cur) => (cur?.id === id ? null : cur));
-    // r126:删除被拒(如 custom-providers.json 损坏 → 409 CONFIG_CORRUPT)要让用户看到原因,不再吞掉。
     try {
-      const r = await fetch(`/api/custom-providers/${id}`, { method: 'DELETE' });
+      const r = await fetch(`/api/custom-providers/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || `删除失败（${r.status}）`); }
+      fallbackAfterDelete([id]);
+      load();
     } catch (e) { confirmDialog(`删除失败：${e.message}`); }
-    load();
   };
-  const [editingProvider, setEditingProvider] = useState(null);
-  // 行内编辑直达(顶栏切换卡片每行的铅笔按钮):自定义项在列表加载后自动进编辑态;
-  // 导入项(ccswitch/openai)的编辑内容(档位映射/模型管理)本就在行内展开,无需定位。
-  // 每个 editId 只处理一次:列表刷新(import/provider-change 后的 load)会换 customProviders
-  // 引用,不设闸会把用户正在编辑的表单反复重置(判官 S3)。
+
+  // 行内编辑直达（如顶栏切换卡片点击某行铅笔）
   const handledEditIdRef = useRef(null);
   useEffect(() => {
-    // editId 清空(弹窗关闭)时复位闸:之后再次点同一行铅笔才能再进编辑态(判官 delta)。
     if (!initialEditId) { handledEditIdRef.current = null; return; }
     if (handledEditIdRef.current === initialEditId) return;
-    const p = customProviders.find((x) => x.id === initialEditId);
-    if (p) { handledEditIdRef.current = initialEditId; setEditingProvider(p); }
-  }, [initialEditId, customProviders]);
+    const hit = rows.find((x) => x.id === initialEditId);
+    if (hit) {
+      handledEditIdRef.current = initialEditId;
+      setInspectMode('detail');
+      setSelectedRowId(hit.id);
+      setHeaderTestResult(null);
+    }
+  }, [initialEditId, rows]);
+
   useEffect(() => {
     load();
     const onCh = () => load();
     window.addEventListener('cgui:provider-change', onCh);
     return () => window.removeEventListener('cgui:provider-change', onCh);
-  }, []);
+  }, [load]);
 
-  // Always render — even with zero providers the panel still hosts the
-  // "添加 Provider" form, so a fresh machine (no CC Switch, nothing added yet)
-  // can set up its first provider.
-
-  // 审计批挂账:isCur 兼配 dupOf 里的 id(raw 数组无 dupOf 时退化为原判定)。
-  const isCur = (p) => rowIsCurrent(p, activeId);
-  const cur = providers.find(isCur) || openaiProviders.find(isCur) || customProviders.find(isCur);
-  // providerHint is lowercase server-side (pricing/compare logic depends on it),
-  // so capitalize only for display.
   const capHint = (h) => (h ? h.charAt(0).toUpperCase() + h.slice(1) : h);
 
   const switchTo = async (id, model) => {
+    if (isRestricted) return;
     setSwitching(true);
     try {
       const r = await fetch('/api/provider/switch', {
@@ -15352,13 +15432,11 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || '切换失败');
-      notifyOauthMissing(d); // r10-10:切官方但未检测到订阅登录 → 全局横幅指引
+      notifyOauthMissing(d);
       setActiveId(id);
       useStore.getState().clearModelOverrides?.();
       useStore.getState().fetchProvider?.();
       useStore.getState().fetchModel?.();
-      // Notify ModelSelector et al. so their live-fetched catalogue re-keys to the
-      // new provider instead of showing the previous provider's fetched models.
       window.dispatchEvent(new CustomEvent('cgui:provider-change'));
     } catch (e) {
       confirmDialog('切换 provider 失败：' + e.message);
@@ -15366,109 +15444,228 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
     setSwitching(false);
   };
 
-  const rows = mergeProviderLists({ providers, openaiProviders, customProviders, hidden: showHidden ? null : hiddenProviders });
+  const runHeaderTest = async (row) => {
+    if (isRestricted || !row || row.source !== 'custom' || headerTestBusy) return;
+    const model = row.defaultModel || row.models?.[0] || '';
+    if (!row.baseURL) {
+      setHeaderTestResult({ ok: false, error: '当前项未配置 Base URL' });
+      return;
+    }
+    if (!model) {
+      setHeaderTestResult({ ok: false, error: '请先配置至少一个模型 ID 再测试' });
+      return;
+    }
+    setHeaderTestBusy(true);
+    setHeaderTestResult(null);
+    try {
+      const r = await fetch('/api/custom-providers/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: row.type, baseURL: row.baseURL, apiKey: '', model, id: row.id }),
+      });
+      const d = await r.json();
+      if (d.code === 'STORED_KEY_URL_MISMATCH') {
+        setHeaderTestResult({ ok: false, notice: true, error: d.error });
+      } else {
+        setHeaderTestResult(d.ok
+          ? { ok: true, model }
+          : { ok: false, error: (typeof d.error === 'string' ? d.error : d.error?.message) || `HTTP ${d.status || '错误'}` });
+      }
+    } catch (e) {
+      setHeaderTestResult({ ok: false, error: e.message });
+    }
+    setHeaderTestBusy(false);
+  };
+
   const hasCustom = customProviders.length > 0;
   const hiddenCount = [...providers, ...openaiProviders].filter((p) => hiddenProviders.has(p.id)).length;
-  const [selectedRowId, setSelectedRowId] = useState(null);
-  const inspectedRow = rows.find((p) => p.id === selectedRowId) || rows.find(isCur) || rows[0] || null;
+  const inspectedIsActive = inspectedRow ? isCur(inspectedRow) : false;
+
+  const protocolLabelOf = (row) => {
+    if (!row) return '';
+    if (row.source === 'official') return '官方 Anthropic';
+    if (row.type === 'gemini') return 'Gemini 原生';
+    if (row.type === 'anthropic') return 'Anthropic 兼容';
+    return 'OpenAI 兼容';
+  };
 
   const masterListPane = (
-    <div className="h-full flex flex-col min-h-0 bg-canvas-warm/25">
-      <div className="px-3 py-2 border-b border-canvas-deep flex items-center gap-1 shrink-0">
-        <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body flex-1 truncate">
-          全部 Provider <span className="text-ink-ghost normal-case tracking-normal">{isRestricted ? '· 公网只读' : '· 点击切换'}</span>
+    <div data-testid="provider-master-pane" className="h-full flex flex-col min-h-0 overflow-hidden bg-[var(--cgui-rail-bg)]">
+      {/* 左栏顶部固定槽位（不随列表滚走）：+ 添加 Provider 与紧凑搜索过滤框 */}
+      <div className="shrink-0 p-2.5 space-y-2 border-b border-canvas-deep">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="provider-add-top-btn"
+            disabled={isRestricted}
+            title={isRestricted ? '公网受限模式禁止新增 Provider' : '新增自定义 Provider'}
+            onClick={() => {
+              if (isRestricted) return;
+              void runWithDirtyGuard(() => {
+                setCloneSeed(null);
+                setHeaderTestResult(null);
+                setInspectMode('create');
+              });
+            }}
+            className={`flex-1 h-8 px-2.5 rounded-lg text-[var(--fs-ui)] font-medium font-body inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+              inspectMode === 'create'
+                ? 'bg-[var(--cgui-brand)] text-white'
+                : 'btn-accent'
+            }`}
+          >
+            <Plus size={14} className="shrink-0" />
+            <span className="truncate">添加 Provider</span>
+          </button>
+          {hasCustom && !isRestricted && (
+            <SelModeToggle selMode={ms.selMode} onToggle={() => (ms.selMode ? ms.exit() : ms.enter())} size={14} />
+          )}
         </div>
-        {hasCustom && !isRestricted && <SelModeToggle selMode={ms.selMode} onToggle={() => (ms.selMode ? ms.exit() : ms.enter())} size={12} />}
+        <div className="relative">
+          <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint pointer-events-none" />
+          <input
+            type="text"
+            data-testid="provider-search-input"
+            value={searchQ}
+            onChange={(e) => setSearchQ(e.target.value)}
+            onKeyDown={(e) => {
+              if (isImeReactKeydown(e)) return;
+              if (e.key === 'Escape' && searchQ) {
+                e.preventDefault();
+                e.stopPropagation();
+                setSearchQ('');
+              }
+            }}
+            placeholder="筛选 Provider…"
+            className="w-full h-8 bg-canvas border border-canvas-deep rounded-lg pl-8 pr-2.5 text-[var(--fs-ui)] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent"
+          />
+        </div>
       </div>
-      <ProviderListWarning warnings={listWarnings} className="mx-2.5 my-1.5" />
+
+      <ProviderListWarning warnings={listWarnings} className="mx-2.5 my-1.5 shrink-0" />
       {listError && (
         <div data-testid="provider-list-error"
-          className="mx-2.5 my-1.5 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[0.75rem] text-warning font-body flex items-center gap-2">
+          className="mx-2.5 my-1.5 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[var(--fs-meta)] text-warning font-body flex items-center gap-2 shrink-0">
           <span className="flex-1 min-w-0 truncate" title={listError}>
-            Provider 列表加载失败：{listError}{rows.length ? '。当前显示的是上一次加载的结果。' : ''}
+            列表加载失败：{listError}
           </span>
           <button type="button" onClick={load}
             className="shrink-0 px-1.5 py-0.5 rounded border border-warning/40 hover:bg-warning/15 transition-colors">重试</button>
         </div>
       )}
-      {ms.selMode && hasCustom && (
-        <BatchBar count={ms.count} busy={ms.busy} noun="个 Provider" onExit={ms.exit}
-          allIds={customProviders.map((p) => p.id)} onSetAll={ms.setAll} selectedSet={ms.selected}
-          onDelete={async () => {
-            const res = await ms.runDelete(
-              (id) => fetch(`/api/custom-providers/${id}`, { method: 'DELETE' }).then(async (r) => { if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || '删除失败'); } }),
-              { noun: '个 Provider', nameOf: (id) => customProviders.find((p) => p.id === id)?.name || id });
-            if (res) load();
-          }} />
+      {ms.selMode && hasCustom && !isRestricted && (
+        <div className="shrink-0">
+          <BatchBar count={ms.count} busy={ms.busy} noun="个 Provider" onExit={ms.exit}
+            allIds={customProviders.map((p) => p.id)} onSetAll={ms.setAll} selectedSet={ms.selected}
+            onDelete={async () => {
+              const targetIds = [...ms.selected];
+              const res = await ms.runDelete(
+                (id) => fetch(`/api/custom-providers/${encodeURIComponent(id)}`, { method: 'DELETE' }).then(async (r) => { if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || '删除失败'); } }),
+                { noun: '个 Provider', nameOf: (id) => customProviders.find((p) => p.id === id)?.name || id });
+              if (res) {
+                fallbackAfterDelete(targetIds);
+                load();
+              }
+            }} />
+        </div>
       )}
-      <div className="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-0.5">
-        {rows.map((p) => {
+
+      {/* 左栏中部独立滚动区 */}
+      <div data-testid="provider-list-scroll" className="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-0.5">
+        {filteredRows.length === 0 && (
+          <div className="px-3 py-6 text-center text-[var(--fs-meta)] text-ink-faint font-body">
+            {searchQ.trim() ? '没有匹配的 Provider' : '暂无可用 Provider'}
+          </div>
+        )}
+        {filteredRows.map((p) => {
           const active = isCur(p);
-          const selected = inspectedRow?.id === p.id;
+          const selected = inspectMode === 'detail' && inspectedRow?.id === p.id;
           return (
             <div
               key={p.id}
-              data-active={selected || active ? 'true' : undefined}
-              className={`cgui-cds-soft rounded-lg px-2 py-1.5 ${hiddenProviders.has(p.id) ? 'opacity-50' : ''}`}
+              data-testid={`provider-row-${p.id}`}
+              data-provider-row="1"
+              data-selected={selected ? 'true' : undefined}
+              data-current={active ? 'true' : undefined}
+              className={`rounded-lg px-2 py-1.5 min-h-[var(--row-h)] flex items-center gap-1.5 group/prov transition-colors border-l-2 ${
+                selected
+                  ? 'bg-[var(--cgui-brand-soft)] border-[var(--cgui-brand)]'
+                  : 'border-transparent hover:bg-canvas-warm/70'
+              } ${hiddenProviders.has(p.id) ? 'opacity-50' : ''}`}
             >
-              <div className="flex items-center gap-1.5 group/prov">
-                {ms.selMode && p.source === 'custom' && (
-                  <SelCheckbox checked={ms.selected.has(p.id)} onClick={() => ms.toggle(p.id)} size={13} />
-                )}
-                <button
-                  type="button"
-                  disabled={switching || isRestricted}
-                  title={isRestricted ? '公网受限模式禁止切换 Provider' : undefined}
-                  onClick={() => {
-                    if (isRestricted) return;
+              {ms.selMode && p.source === 'custom' && !isRestricted && (
+                <SelCheckbox checked={ms.selected.has(p.id)} onClick={() => ms.toggle(p.id)} size={14} />
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  if (ms.selMode && p.source === 'custom' && !isRestricted) {
+                    ms.toggle(p.id);
+                    return;
+                  }
+                  if (inspectMode === 'detail' && inspectedRow?.id === p.id) return;
+                  void runWithDirtyGuard(() => {
+                    setCloneSeed(null);
+                    setHeaderTestResult(null);
+                    setInspectMode('detail');
                     setSelectedRowId(p.id);
-                    if (ms.selMode && p.source === 'custom') {
-                      ms.toggle(p.id);
-                    } else {
-                      switchTo(p.id);
-                    }
-                  }}
-                  className={`flex-1 min-w-0 text-left flex items-center gap-2 max-md:flex-wrap disabled:cursor-not-allowed ${switching || isRestricted ? 'opacity-65' : ''}`}
-                >
-                  <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={16} />
-                  <span title={p.name} className={`flex-1 min-w-0 max-md:!basis-full text-xs font-body truncate ${active ? 'text-[var(--cgui-brand)] font-medium' : 'text-ink'}`}>{p.name}</span>
-                  {p.models?.length > 0 && <span className="text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.models.length}</span>}
-                  <ProviderSourceBadge p={p} />
-                  {active && <Check size={12} className="text-[var(--cgui-brand)] shrink-0" />}
-                </button>
-                {!ms.selMode && p.source === 'custom' && (
-                  <span className="flex items-center gap-0.5 opacity-0 group-hover/prov:opacity-100 group-focus-within/prov:opacity-100 max-md:opacity-100 transition-opacity shrink-0">
-                    <button type="button" disabled={isRestricted} onClick={() => { if (isRestricted) return; setSelectedRowId(p.id); setEditingProvider(p); }} title={isRestricted ? '公网受限模式禁止编辑' : '编辑'} className="p-0.5 text-ink-faint hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"><Pencil size={12} /></button>
-                    <button type="button" disabled={isRestricted} onClick={() => { if (isRestricted) return; removeCustom(p.id, p.name); }} title={isRestricted ? '公网受限模式禁止删除' : '删除'} className="p-0.5 text-ink-faint hover:text-error disabled:opacity-40 disabled:cursor-not-allowed"><Trash2 size={12} /></button>
+                  });
+                }}
+                className="flex-1 min-w-0 text-left flex items-center gap-2"
+              >
+                <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={16} />
+                <span title={p.name} className={`flex-1 min-w-0 text-[var(--fs-ui)] font-body truncate ${selected || active ? 'text-ink font-medium' : 'text-ink-soft'}`}>
+                  {p.name}
+                </span>
+                {active && (
+                  <span
+                    data-testid="provider-row-active-badge"
+                    className="shrink-0 px-1.5 py-0.5 rounded-full bg-[var(--cgui-brand)] text-white text-[var(--fs-meta)] leading-none font-body font-medium"
+                  >
+                    当前使用
                   </span>
                 )}
-                {(p.source === 'ccswitch' || p.source === 'openai') && (
-                  <button type="button" disabled={isRestricted} onClick={() => { if (isRestricted) return; toggleHideProvider(p.id); }} title={isRestricted ? '公网受限模式禁止隐藏/恢复' : (hiddenProviders.has(p.id) ? '取消隐藏' : '从列表隐藏')}
-                    className="p-0.5 text-ink-faint hover:text-ink-muted shrink-0 opacity-0 group-hover/prov:opacity-100 group-focus-within/prov:opacity-100 max-md:opacity-100 transition-opacity disabled:opacity-40 disabled:cursor-not-allowed">
-                    {hiddenProviders.has(p.id) ? <ArchiveRestore size={12} /> : <EyeOff size={12} />}
-                  </button>
-                )}
-              </div>
+              </button>
+              {!ms.selMode && p.source === 'custom' && !isRestricted && (
+                <button
+                  type="button"
+                  onClick={() => { void removeCustom(p.id, p.name); }}
+                  title="删除"
+                  className="p-1 text-ink-faint hover:text-error opacity-0 group-hover/prov:opacity-100 group-focus-within/prov:opacity-100 max-md:opacity-100 transition-opacity shrink-0"
+                >
+                  <Trash2 size={14} />
+                </button>
+              )}
+              {(p.source === 'ccswitch' || p.source === 'openai') && !isRestricted && (
+                <button
+                  type="button"
+                  onClick={() => toggleHideProvider(p.id)}
+                  title={hiddenProviders.has(p.id) ? '取消隐藏' : '从列表隐藏'}
+                  className="p-1 text-ink-faint hover:text-ink shrink-0 opacity-0 group-hover/prov:opacity-100 group-focus-within/prov:opacity-100 max-md:opacity-100 transition-opacity"
+                >
+                  {hiddenProviders.has(p.id) ? <ArchiveRestore size={14} /> : <EyeOff size={14} />}
+                </button>
+              )}
             </div>
           );
         })}
       </div>
+
       {hiddenCount > 0 && (
         <button type="button" onClick={() => setShowHidden((v) => !v)}
-          className="w-full text-left px-3 py-1.5 text-[0.75rem] text-ink-faint hover:text-ink-muted border-t border-canvas-deep font-body shrink-0">
-          {showHidden ? '收起已隐藏' : `显示 ${hiddenCount} 个已隐藏的 provider`}
+          className="w-full text-left px-3 py-1.5 text-[var(--fs-meta)] text-ink-faint hover:text-ink border-t border-canvas-deep font-body shrink-0">
+          {showHidden ? '收起已隐藏' : `显示 ${hiddenCount} 个已隐藏项`}
         </button>
       )}
       {importStatus.ccSwitchAvailable && (
         <div className="px-2.5 py-2 border-t border-canvas-deep shrink-0">
           <button type="button" onClick={importFromCCSwitch} disabled={importing || isRestricted}
             title={isRestricted ? '公网受限模式禁止导入 cc-switch 配置' : undefined}
-            className="w-full text-[0.75rem] px-2 py-1.5 rounded border border-canvas-deep hover:bg-canvas-warm text-ink-muted font-body disabled:opacity-50 disabled:cursor-not-allowed">
+            className="w-full text-[var(--fs-meta)] px-2 py-1.5 rounded border border-canvas-deep hover:bg-canvas-warm text-ink-muted font-body disabled:opacity-50 disabled:cursor-not-allowed">
             {importing
               ? '导入中…'
               : importStatus.imported
-                ? `再次导入 cc-switch (${importStatus.ccSwitchCount} 项)`
-                : `从 cc-switch 导入 (${importStatus.ccSwitchCount} 项)`}
+                ? `再次导入 cc-switch (${importStatus.ccSwitchCount})`
+                : `从 cc-switch 导入 (${importStatus.ccSwitchCount})`}
           </button>
         </div>
       )}
@@ -15476,45 +15673,231 @@ function ProviderManager({ initialEditId = null, isRestricted = false }) {
   );
 
   const detailConfigPane = (
-    <div className="h-full overflow-y-auto">
-      <div className="px-3.5 py-2.5 bg-canvas-warm/50 border-b border-canvas-deep">
-        <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">
-          Provider 管理 · 当前:{cur?.name || capHint(currentProvider?.providerHint) || '—'}
-        </div>
-        <p className="text-[0.75rem] text-ink-faint font-body mt-1 leading-snug">
-          切换会改写 <code className="font-mono">~/.claude/settings.json</code>（自动备份），<b>对新发的消息生效</b>。OpenAI 走本地代理 <code className="font-mono">:8788</code>、Anthropic 走 <code className="font-mono">:8789</code>（默认 300s 响应头超时，支持多 Key 池与档位覆盖）。
-        </p>
-      </div>
-      <fieldset disabled={isRestricted} className={`min-w-0 border-0 p-0 m-0 ${isRestricted ? 'opacity-70' : ''}`}>
-        <CustomProviderForm
-          editing={editingProvider}
-          customCount={customProviders.length}
-          onCancel={() => setEditingProvider(null)}
-          onSaved={() => { setEditingProvider(null); load(); }}
-          onDirtyChange={(d) => { window.__cguiProviderFormDirty = d; }}
-        />
-        {inspectedRow && (inspectedRow.source === 'openai' || inspectedRow.source === 'ccswitch') && (
-          <div className="px-3.5 py-2.5 border-t border-canvas-deep space-y-2">
-            <div className="text-[0.75rem] font-medium text-ink font-body">
-              当前项高级配置：{inspectedRow.name}
+    <div data-testid="provider-detail-pane" className="h-full flex flex-col min-h-0 overflow-hidden bg-canvas">
+      {/* 右栏顶部固定头栏（不随表单滚走） */}
+      <div className="shrink-0 px-5 py-3 border-b border-canvas-deep bg-canvas flex items-center justify-between gap-3 flex-wrap">
+        {inspectMode === 'create' ? (
+          <>
+            <div className="min-w-0 flex-1">
+              <div className="text-[var(--fs-title)] font-semibold text-ink font-body">
+                {cloneSeed ? `复制自「${cloneSeed.name}」` : '新建自定义 Provider'}
+              </div>
+              <div className="text-[var(--fs-meta)] text-ink-faint font-body">
+                保存后可在左侧选中并设为当前使用
+              </div>
             </div>
-            {inspectedRow.source === 'openai' && <OpenAIModelManager provider={inspectedRow} onSaved={load} />}
-            <ProviderOverrideEditor provider={inspectedRow} override={overrides[inspectedRow.id]} onSaved={load} />
+            <button
+              type="button"
+              data-testid="provider-create-cancel-btn"
+              onClick={() => {
+                void runWithDirtyGuard(() => {
+                  setCloneSeed(null);
+                  setInspectMode('detail');
+                });
+              }}
+              className="h-8 px-3 rounded-lg border border-canvas-deep text-[var(--fs-ui)] text-ink-muted hover:text-ink hover:bg-canvas-warm font-body shrink-0"
+            >
+              取消返回
+            </button>
+          </>
+        ) : inspectedRow ? (
+          <>
+            <div className="min-w-0 flex-1 flex items-center gap-2.5">
+              <ProviderMark row={inspectedRow} name={inspectedRow.name} official={inspectedRow.source === 'official'} size={20} />
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[var(--fs-title)] font-semibold text-ink font-body truncate">{inspectedRow.name}</span>
+                  <span className="px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas-warm text-[var(--fs-meta)] text-ink-muted font-body">
+                    {protocolLabelOf(inspectedRow)}
+                  </span>
+                  {formDirty && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 text-[var(--fs-meta)] font-body">
+                      未保存修改
+                    </span>
+                  )}
+                </div>
+                {inspectedRow.baseURL && (
+                  <div className="text-[var(--fs-meta)] text-ink-faint font-mono truncate max-w-[420px]" title={inspectedRow.baseURL}>
+                    {inspectedRow.baseURL}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {inspectedRow.source === 'custom' && (
+                <button
+                  type="button"
+                  data-testid="provider-test-top-btn"
+                  disabled={headerTestBusy || isRestricted}
+                  onClick={() => {
+                    if (isRestricted) return;
+                    void runWithDirtyGuard(() => runHeaderTest(inspectedRow), { resetFormOnDiscard: true });
+                  }}
+                  className="h-8 px-3 rounded-lg border border-canvas-deep text-[var(--fs-ui)] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  {headerTestBusy ? '测试中…' : '测试连接'}
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="provider-activate-btn"
+                disabled={switching || inspectedIsActive || isRestricted}
+                title={isRestricted ? '公网受限模式禁止切换 Provider' : (inspectedIsActive ? '已是当前全局生效项' : '设为当前全局生效的 Provider')}
+                onClick={() => {
+                  if (isRestricted || inspectedIsActive) return;
+                  void runWithDirtyGuard(() => switchTo(inspectedRow.id), { resetFormOnDiscard: true });
+                }}
+                className={`h-8 px-3 rounded-lg text-[var(--fs-ui)] font-medium font-body inline-flex items-center gap-1.5 transition-colors disabled:cursor-not-allowed ${
+                  inspectedIsActive
+                    ? 'border border-canvas-deep bg-canvas-warm text-ink-muted opacity-80'
+                    : 'btn-accent disabled:opacity-45'
+                }`}
+              >
+                {inspectedIsActive ? <><Check size={14} /><span>当前使用中</span></> : <span>{switching ? '切换中…' : '设为当前使用'}</span>}
+              </button>
+            </div>
+          </>
+        ) : (
+          <div className="text-[var(--fs-title)] font-semibold text-ink font-body">
+            Provider 管理 · 当前：{capHint(currentProvider?.providerHint) || '—'}
           </div>
         )}
-      </fieldset>
+      </div>
+
+      {/* 右栏主体独立滚动区 */}
+      <div data-testid="provider-detail-scroll" className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
+        {headerTestResult && inspectMode === 'detail' && (
+          <div className={`text-[var(--fs-meta)] font-body rounded-lg px-3 py-2 border ${headerTestResult.ok
+            ? 'text-success border-success/30 bg-success/10'
+            : headerTestResult.notice
+              ? 'text-warning border-warning/30 bg-warning/10'
+              : 'text-error border-error/30 bg-error/10'}`}>
+            {headerTestResult.ok
+              ? `✓ 连接成功 —— 模型「${headerTestResult.model}」可正常响应`
+              : headerTestResult.notice
+                ? <span className="break-all whitespace-pre-wrap">{headerTestResult.error}</span>
+                : <span className="break-all whitespace-pre-wrap">✗ 连接失败：{headerTestResult.error}</span>}
+          </div>
+        )}
+
+        {inspectMode === 'create' ? (
+          <fieldset disabled={isRestricted} className={`min-w-0 border-0 p-0 m-0 ${isRestricted ? 'opacity-70' : ''}`}>
+            <CustomProviderForm
+              key={`create-${cloneSeed?.id || 'blank'}-${formResetKey}`}
+              embedded
+              editing={null}
+              initialSeed={cloneSeed}
+              customCount={customProviders.length}
+              onCancel={() => {
+                void runWithDirtyGuard(() => {
+                  setCloneSeed(null);
+                  setInspectMode('detail');
+                });
+              }}
+              onSaved={(savedId) => {
+                clearFormDirty();
+                setCloneSeed(null);
+                if (savedId) setSelectedRowId(savedId);
+                setInspectMode('detail');
+                load();
+              }}
+              onDirtyChange={handleFormDirtyChange}
+            />
+          </fieldset>
+        ) : inspectedRow?.source === 'custom' ? (
+          <fieldset disabled={isRestricted} className={`min-w-0 border-0 p-0 m-0 ${isRestricted ? 'opacity-70' : ''}`}>
+            <CustomProviderForm
+              key={`edit-${inspectedRow.id}-${formResetKey}`}
+              embedded
+              editing={inspectedRow}
+              customCount={customProviders.length}
+              onCancel={() => {
+                setFormResetKey((k) => k + 1);
+                clearFormDirty();
+              }}
+              onSaved={(savedId) => {
+                clearFormDirty();
+                if (savedId) setSelectedRowId(savedId);
+                load();
+              }}
+              onDirtyChange={handleFormDirtyChange}
+            />
+          </fieldset>
+        ) : inspectedRow ? (
+          <div className="space-y-4 max-w-[760px]">
+            <div className="settings-group-card space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-[var(--fs-prose)] font-medium text-ink font-body">端点概要</span>
+                {!isRestricted && (
+                  <button
+                    type="button"
+                    data-testid="provider-clone-custom-btn"
+                    onClick={() => {
+                      void runWithDirtyGuard(() => {
+                        setCloneSeed({
+                          id: inspectedRow.id,
+                          name: `${inspectedRow.name}（副本）`,
+                          type: inspectedRow.type || (inspectedRow.source === 'official' ? 'anthropic' : 'openai'),
+                          baseURL: inspectedRow.baseURL || '',
+                          models: Array.isArray(inspectedRow.models) ? inspectedRow.models : [],
+                        });
+                        setHeaderTestResult(null);
+                        setInspectMode('create');
+                      });
+                    }}
+                    className="h-7 px-2.5 rounded-lg border border-canvas-deep text-[var(--fs-meta)] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body"
+                  >
+                    复制为自定义 Provider
+                  </button>
+                )}
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[var(--fs-meta)] font-body">
+                <div className="rounded-lg bg-canvas border border-canvas-deep px-3 py-2">
+                  <div className="text-ink-faint">协议类型</div>
+                  <div className="text-ink mt-0.5">{protocolLabelOf(inspectedRow)}</div>
+                </div>
+                <div className="rounded-lg bg-canvas border border-canvas-deep px-3 py-2">
+                  <div className="text-ink-faint">可用模型数</div>
+                  <div className="font-mono text-ink mt-0.5">{inspectedRow.models?.length || '跟随 CLI 默认'}</div>
+                </div>
+                {inspectedRow.baseURL && (
+                  <div className="rounded-lg bg-canvas border border-canvas-deep px-3 py-2 sm:col-span-2">
+                    <div className="text-ink-faint">Base URL</div>
+                    <div className="font-mono text-ink mt-0.5 break-all">{inspectedRow.baseURL}</div>
+                  </div>
+                )}
+              </div>
+              <p className="text-[var(--fs-meta)] text-ink-faint font-body">
+                点击顶栏「设为当前使用」写入 <code className="font-mono">~/.claude/settings.json</code>（自动备份），对新发消息生效。
+              </p>
+            </div>
+            {(inspectedRow.source === 'openai' || inspectedRow.source === 'ccswitch') && (
+              <fieldset disabled={isRestricted} className={`min-w-0 border-0 p-0 m-0 ${isRestricted ? 'opacity-70' : ''}`}>
+                <div className="settings-group-card space-y-3">
+                  <div className="text-[var(--fs-prose)] font-medium text-ink font-body">模型与档位覆盖</div>
+                  {inspectedRow.source === 'openai' && <OpenAIModelManager provider={inspectedRow} onSaved={load} />}
+                  <ProviderOverrideEditor provider={inspectedRow} override={overrides[inspectedRow.id]} onSaved={load} />
+                </div>
+              </fieldset>
+            )}
+          </div>
+        ) : null}
+
+        {extraFooterSlot}
+      </div>
     </div>
   );
 
   return (
-    <div data-testid="provider-manager" className="border border-canvas-deep rounded-xl overflow-hidden bg-canvas min-h-[400px] flex flex-col">
+    <div data-testid="provider-manager" className="h-full flex-1 min-h-0 flex flex-col overflow-hidden bg-canvas">
       <SplitPane
         dimKey="setMasterW"
         resizerTestId="sub-panel-resizer"
-        min={200}
-        max={380}
-        defaultSize={250}
-        className="flex-1 min-h-[400px]"
+        min={184}
+        max={300}
+        defaultSize={228}
+        firstClassName="max-w-[30%]"
+        className="flex-1 min-h-0"
         first={masterListPane}
         second={detailConfigPane}
       />
@@ -16557,121 +16940,189 @@ function presetSuggestionText({ preset, candidates }) {
     + (others ? `\n\n同一家的其它入口：${others}` : '');
 }
 
-// Shared add-custom-provider form. Both protocols; can live-fetch the upstream's
-// model catalogue via /v1/models. onSaved() refreshes the parent's list.
-// customCount = 保存前父级自定义 provider 数:仅添加**第一个**自定义 provider 时
-// 自动切换过去(新机首配免二次操作),已有自定义条目时只添加不切换(避免打断当前会话所用 provider)。
-function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customCount = 0 }) {
-  const [open, setOpen] = useState(false);
-  const [name, setName] = useState('');
-  const [type, setType] = useState('openai');
-  const [baseURL, setBaseURL] = useState('');
+function makeCustomProviderSnapshot(fields) {
+  return JSON.stringify({
+    name: fields.name || '',
+    type: fields.type || 'openai',
+    baseURL: fields.baseURL || '',
+    apiKey: fields.apiKey || '',
+    quotaKey: fields.quotaKey || '',
+    quotaKeyCleared: Boolean(fields.quotaKeyCleared),
+    quotaURL: fields.quotaURL || '',
+    quotaPath: fields.quotaPath || '',
+    quotaAuth: fields.quotaAuth || 'bearer',
+    quotaCurrency: fields.quotaCurrency || '',
+    modelsText: fields.modelsText || '',
+    defaultModel: fields.defaultModel || '',
+    tierModels: {
+      haiku: fields.tierModels?.haiku || '',
+      sonnet: fields.tierModels?.sonnet || '',
+      opus: fields.tierModels?.opus || '',
+      fable: fields.tierModels?.fable || '',
+    },
+    ctxWindow: fields.ctxWindow || '',
+    modelPrices: fields.modelPrices || {},
+    modelCaps: fields.modelCaps || {},
+    keyPoolStrategy: fields.keyPoolStrategy || 'failover',
+    providerKind: fields.providerKind || '',
+    backupKeysDirty: Boolean(fields.backupKeysDirty),
+    avatar: fields.avatar || '',
+  });
+}
+
+function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customCount = 0, embedded = false, initialSeed = null }) {
+  const initSrc = editing || initialSeed || null;
+  const initTierModels = {
+    haiku: editing?.tierModels?.haiku || '',
+    sonnet: editing?.tierModels?.sonnet || '',
+    opus: editing?.tierModels?.opus || '',
+    fable: editing?.tierModels?.fable || '',
+  };
+  const initModelPrices = editing ? pricesToForm(editing.modelPrices) : {};
+  const initModelCaps = editing?.modelMeta ? { ...editing.modelMeta } : {};
+  const initName = initSrc?.name || '';
+  const initType = initSrc?.type || 'openai';
+  const initBaseURL = initSrc?.baseURL || '';
+  const initModelsText = Array.isArray(initSrc?.models) ? initSrc.models.join('\n') : '';
+  const initDefaultModel = editing?.defaultModel || '';
+  const initCtxWindow = editing?.contextWindow ? String(editing.contextWindow) : '';
+  const initQuotaURL = editing?.quotaURL || '';
+  const initQuotaPath = editing?.quotaPath || '';
+  const initQuotaAuth = editing?.quotaAuth || 'bearer';
+  const initQuotaCurrency = editing?.quotaCurrency || '';
+  const initKeyPoolStrategy = editing?.keyPoolStrategy === 'round_robin' ? 'round_robin' : 'failover';
+  const initProviderKind = editing?.providerKind === 'ollama' ? 'ollama' : '';
+  const initAvatar = editing?.avatar || '';
+
+  const [open, setOpen] = useState(embedded || Boolean(editing));
+  const [name, setName] = useState(initName);
+  const [type, setType] = useState(initType);
+  const [baseURL, setBaseURL] = useState(initBaseURL);
   const [apiKey, setApiKey] = useState('');
-  // r16-4:额度查询密钥(可选)。部分 provider 的额度接口认的不是推理 key(OpenRouter 账户
-  // 余额要 management key)。与 apiKey 同样从不回显明文 → 编辑态留空 = 不修改,
-  // 要删掉已存的密钥只能靠这个显式标记(它让保存时发出空串 = 清除)。
   const [quotaKey, setQuotaKey] = useState('');
   const [quotaKeyCleared, setQuotaKeyCleared] = useState(false);
-  // 自定义额度查询端点(可选)。与 quotaKey 同族但**语义相反**:这四格是非敏感的配置值,
-  // 表单持有全值 → 地址清空即"清除"(保存时发空串,四键一起删);quotaKey 是密钥,留空=
-  // 保留,要删得靠显式「清除」。
-  const [quotaURL, setQuotaURL] = useState('');
-  const [quotaPath, setQuotaPath] = useState('');
-  const [quotaAuth, setQuotaAuth] = useState('bearer');
-  const [quotaCurrency, setQuotaCurrency] = useState('');
-  // 额度接口测试横幅:{ ok, text } | null。可见且不自动消失(与 testResult 同行为),
-  // 下一次测试或切换编辑对象时清空。
+  const [quotaURL, setQuotaURL] = useState(initQuotaURL);
+  const [quotaPath, setQuotaPath] = useState(initQuotaPath);
+  const [quotaAuth, setQuotaAuth] = useState(initQuotaAuth);
+  const [quotaCurrency, setQuotaCurrency] = useState(initQuotaCurrency);
   const [quotaTestResult, setQuotaTestResult] = useState(null);
-  const [modelsText, setModelsText] = useState('');
-  // r59:模型框 DOM 引用 —— 勾选确认的合并结果经 applyProgrammaticText 写入,否则纯
-  // setState 不产生 input 事件,合并进来的几十行 ⌘Z 撤不回(用户实报)。
+  const [modelsText, setModelsText] = useState(initModelsText);
   const modelsRef = useRef(null);
-  // r52:「拉取模型」的候选(非空 = 勾选弹窗打开)。目录只作候选,勾中的才进模型框。
   const [pickCandidates, setPickCandidates] = useState(null);
-  const [testResult, setTestResult] = useState(null); // BZ-1:{ ok, error } | null
-  const [defaultModel, setDefaultModel] = useState('');  // AZ8:该 provider 默认模型(空=用列表第一个)
-  // BB6:档位映射 —— 子代理/标题/compact 用的 haiku/sonnet/opus/fable alias 各自映射到该
-  // provider 的真实模型(空=回退默认模型/选中模型,即维持 BA1 行为)。
-  const [tierModels, setTierModels] = useState({ haiku: '', sonnet: '', opus: '', fable: '' });
-  // 上下文窗口(token,可选):自动压缩窗口按它联动(切到该 provider 时压缩线=窗口×0.85)。
-  // 空 = 不联动(CLI 按 200K 假设;窗口更大的模型会被过早压缩用不满)。
-  const [ctxWindow, setCtxWindow] = useState('');
-  // R3:每模型实付单价(CNY/百万 token)。编辑器内部值是字符串(输入框原样),保存时转数字。
-  // 形态 { [modelId]: { in, out, cacheRead, cacheWrite, plan } };空 = 全部回落内置官网价。
-  const [modelPrices, setModelPrices] = useState({});
-  // r10-9:每模型思考能力声明({[id]:{reasoning?:false,efforts?:[]}};空对象条目=全默认,后端 sanitize 丢弃)。
-  const [modelCaps, setModelCaps] = useState({});
-  // r328: 备用 API Key 池、轮换策略与 Ollama 显式标记（独立组件 ProviderKeyPoolEditor）。
-  const [keyPoolStrategy, setKeyPoolStrategy] = useState('failover');
-  const [providerKind, setProviderKind] = useState('');
-  const [backupKeys, setBackupKeys] = useState([]);
+  const [testResult, setTestResult] = useState(null);
+  const [defaultModel, setDefaultModel] = useState(initDefaultModel);
+  const [tierModels, setTierModels] = useState(initTierModels);
+  const [ctxWindow, setCtxWindow] = useState(initCtxWindow);
+  const [modelPrices, setModelPrices] = useState(initModelPrices);
+  const [modelCaps, setModelCaps] = useState(initModelCaps);
+  const [keyPoolStrategy, setKeyPoolStrategy] = useState(initKeyPoolStrategy);
+  const [providerKind, setProviderKind] = useState(initProviderKind);
+  const [backupKeys, setBackupKeys] = useState(() => {
+    const poolRows = Array.isArray(editing?.keyPool) ? editing.keyPool : [];
+    return poolRows.filter((k) => !k.isPrimary).map((k) => ({
+      id: k.id,
+      label: k.label || '',
+      enabled: k.enabled !== false,
+      key: '',
+      mask: k.mask || '',
+      hasKey: !!k.hasKey,
+      status: k.status || 'active',
+      cooldownUntil: k.cooldownUntil || null,
+      lastErrorCategory: k.lastErrorCategory || null,
+      isExisting: true,
+    }));
+  });
   const [backupKeysDirty, setBackupKeysDirty] = useState(false);
-  const [primaryKeySnap, setPrimaryKeySnap] = useState(null);
-  // r78:该 provider 的头像。一个字符串,三形态(内置图标名 / 上传文件名 / emoji);
-  // 空 = 未设置,渲染按名字关键字回落。avatarInput 是「图片 URL 或 emoji」那一格。
-  const [avatar, setAvatar] = useState('');
+  const [primaryKeySnap, setPrimaryKeySnap] = useState(() => {
+    const poolRows = Array.isArray(editing?.keyPool) ? editing.keyPool : [];
+    return poolRows.find((k) => k.isPrimary) || (editing?.hasKey ? { id: 'primary', hasKey: true, mask: editing.keyMask || '***', status: 'active' } : null);
+  });
+  const [avatar, setAvatar] = useState(initAvatar);
   const [avatarOpen, setAvatarOpen] = useState(false);
   const [avatarInput, setAvatarInput] = useState('');
   const [avatarErr, setAvatarErr] = useState('');
   const [avatarBusy, setAvatarBusy] = useState(false);
-  // 内置图标 56 枚,平铺翻不动 —— 一个搜索框按【键名 / 显示名 / 别名】过滤。
   const [markQ, setMarkQ] = useState('');
   const markList = searchMarks(markQ);
   const avatarFileRef = useRef(null);
   const [busy, setBusy] = useState('');
-  // E 项(INTERFACE §10.8):保存时若 Base URL 撞上内置预设入口,弹窗问一句要不要切过去
-  // (自建 provider 拿不到预设带的计价规则与额度接口)。两条抑制条件的数据源:
-  //   ① 打开表单时的初值(编辑态没动 URL 就不必再问);
-  //   ② 最近一次经「内置模板」下拉填充的那条预设(刚选完模板,提示没有新信息)。
-  const initialBaseURLRef = useRef('');
+  const initialBaseURLRef = useRef(initBaseURL);
   const templateRef = useRef(null);
+  const baselineSnapRef = useRef(makeCustomProviderSnapshot({
+    name: initName,
+    type: initType,
+    baseURL: initBaseURL,
+    apiKey: '',
+    quotaKey: '',
+    quotaKeyCleared: false,
+    quotaURL: initQuotaURL,
+    quotaPath: initQuotaPath,
+    quotaAuth: initQuotaAuth,
+    quotaCurrency: initQuotaCurrency,
+    modelsText: initModelsText,
+    defaultModel: initDefaultModel,
+    tierModels: initTierModels,
+    ctxWindow: initCtxWindow,
+    modelPrices: initModelPrices,
+    modelCaps: initModelCaps,
+    keyPoolStrategy: initKeyPoolStrategy,
+    providerKind: initProviderKind,
+    backupKeysDirty: false,
+    avatar: initAvatar,
+  }));
   const isEdit = !!editing;
-  // 后端只下发 hasQuotaKey 布尔(明文永不出服务端);点过「清除」后按未配置显示。
   const savedQuotaKey = isEdit && !!editing?.hasQuotaKey && !quotaKeyCleared;
   const formRef = useRef(null);
-  // 表单挂在列表顶部:点下方条目的「编辑」时列表往往已滚远,展开后把表单滚进视野。
-  // block:'start' 而非 'nearest' —— 表单比滚动容器高,'nearest' 会因"已覆盖视口"
-  // 而不滚,标题/名称字段留在视野外(实测)。scroll-mt-60 抵消下拉版 sticky 头部
-  // 高度(scrollTop clamp 到 0 = 滚回容器顶),不写死滚动容器,设置面板版同样适用。
   useEffect(() => {
-    if (open || isEdit) formRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
-  }, [open, editing?.id]);
-  // 新增态已填内容时点某条目「编辑」,预填会整表单覆盖 → 先经 confirmDialog 确认。
-  // 每次渲染在**非编辑态**记录 dirty;进入编辑态的那次渲染不更新,ref 里留的就是
-  // "点编辑前新增表单是否有未保存输入"。编辑态之间互切(A→B)不算新增态丢失,不拦。
+    if (!embedded && (open || isEdit)) formRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }, [embedded, open, editing?.id]);
   const addDirtyRef = useRef(false);
   useEffect(() => { if (!editing) addDirtyRef.current = dirty; });
-  // Entering edit mode: pre-fill from the chosen provider. The apiKey is NEVER
-  // sent to the client (only `hasKey`), so leave it blank — blank means "keep".
   useEffect(() => {
     if (!editing) return;
-    let stale = false; // 确认框挂起期间 editing 又变了(再点别的编辑/删除)则放弃本次预填
+    let stale = false;
     (async () => {
-      if (addDirtyRef.current) {
+      if (!embedded && addDirtyRef.current) {
         const ok = await confirmDialog(`放弃当前未保存的输入,改为编辑「${editing.name}」?`, { danger: true, confirmText: '放弃并编辑' });
         if (stale) return;
-        if (!ok) { onCancel?.(); return; } // 保留新增表单已填内容,退回新增态
+        if (!ok) { onCancel?.(); return; }
         addDirtyRef.current = false;
       }
-      setName(editing.name || '');
-      setType(editing.type || 'openai');
-      setBaseURL(editing.baseURL || '');
-      initialBaseURLRef.current = editing.baseURL || '';  // E 项抑制①
-      templateRef.current = null;                          // E 项抑制②
+      const nextName = editing.name || '';
+      const nextType = editing.type || 'openai';
+      const nextBaseURL = editing.baseURL || '';
+      const nextQuotaURL = editing.quotaURL || '';
+      const nextQuotaPath = editing.quotaPath || '';
+      const nextQuotaAuth = editing.quotaAuth || 'bearer';
+      const nextQuotaCurrency = editing.quotaCurrency || '';
+      const nextModelsText = (editing.models || []).join('\n');
+      const nextDefaultModel = editing.defaultModel || '';
+      const nextTierModels = { haiku: editing.tierModels?.haiku || '', sonnet: editing.tierModels?.sonnet || '', opus: editing.tierModels?.opus || '', fable: editing.tierModels?.fable || '' };
+      const nextCtxWindow = editing.contextWindow ? String(editing.contextWindow) : '';
+      const nextModelPrices = pricesToForm(editing.modelPrices);
+      const nextModelCaps = editing.modelMeta ? { ...editing.modelMeta } : {};
+      const nextKeyPoolStrategy = editing.keyPoolStrategy === 'round_robin' ? 'round_robin' : 'failover';
+      const nextProviderKind = editing.providerKind === 'ollama' ? 'ollama' : '';
+      const nextAvatar = editing.avatar || '';
+
+      setName(nextName);
+      setType(nextType);
+      setBaseURL(nextBaseURL);
+      initialBaseURLRef.current = nextBaseURL;
+      templateRef.current = null;
       setApiKey('');
       setQuotaKey(''); setQuotaKeyCleared(false);
-      // 自定义额度端点四格:缺省分别落 '' / '' / 'bearer' / ''(E.6)。
-      setQuotaURL(editing.quotaURL || ''); setQuotaPath(editing.quotaPath || '');
-      setQuotaAuth(editing.quotaAuth || 'bearer'); setQuotaCurrency(editing.quotaCurrency || '');
+      setQuotaURL(nextQuotaURL); setQuotaPath(nextQuotaPath);
+      setQuotaAuth(nextQuotaAuth); setQuotaCurrency(nextQuotaCurrency);
       setQuotaTestResult(null);
-      setModelsText((editing.models || []).join('\n'));
-      setDefaultModel(editing.defaultModel || '');
-      setTierModels({ haiku: editing.tierModels?.haiku || '', sonnet: editing.tierModels?.sonnet || '', opus: editing.tierModels?.opus || '', fable: editing.tierModels?.fable || '' });
-      setCtxWindow(editing.contextWindow ? String(editing.contextWindow) : '');
-      setModelPrices(pricesToForm(editing.modelPrices));
-      setModelCaps(editing.modelMeta ? { ...editing.modelMeta } : {});
-      setKeyPoolStrategy(editing.keyPoolStrategy === 'round_robin' ? 'round_robin' : 'failover');
-      setProviderKind(editing.providerKind === 'ollama' ? 'ollama' : '');
+      setModelsText(nextModelsText);
+      setDefaultModel(nextDefaultModel);
+      setTierModels(nextTierModels);
+      setCtxWindow(nextCtxWindow);
+      setModelPrices(nextModelPrices);
+      setModelCaps(nextModelCaps);
+      setKeyPoolStrategy(nextKeyPoolStrategy);
+      setProviderKind(nextProviderKind);
       const poolRows = Array.isArray(editing.keyPool) ? editing.keyPool : [];
       setPrimaryKeySnap(poolRows.find((k) => k.isPrimary) || (editing.hasKey ? { id: 'primary', hasKey: true, mask: editing.keyMask || '***', status: 'active' } : null));
       setBackupKeys(poolRows.filter((k) => !k.isPrimary).map((k) => ({
@@ -16687,32 +17138,64 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
         isExisting: true,
       })));
       setBackupKeysDirty(false);
-      // r78:头像预填。**下发→预填→保存回传**这条链缺一环就会"改个名字把头像清掉"
-      // (服务端 GET /api/providers 与 GET /api/custom-providers 都已下发 avatar)。
-      setAvatar(editing.avatar || '');
+      setAvatar(nextAvatar);
       setAvatarOpen(false); setAvatarInput(''); setAvatarErr('');
-      setTestResult(null); // 切到另一个 provider 编辑时清掉上一个的测试结果横幅(否则误导)
+      setTestResult(null);
       setBusy('');
       setOpen(true);
+      baselineSnapRef.current = makeCustomProviderSnapshot({
+        name: nextName,
+        type: nextType,
+        baseURL: nextBaseURL,
+        apiKey: '',
+        quotaKey: '',
+        quotaKeyCleared: false,
+        quotaURL: nextQuotaURL,
+        quotaPath: nextQuotaPath,
+        quotaAuth: nextQuotaAuth,
+        quotaCurrency: nextQuotaCurrency,
+        modelsText: nextModelsText,
+        defaultModel: nextDefaultModel,
+        tierModels: nextTierModels,
+        ctxWindow: nextCtxWindow,
+        modelPrices: nextModelPrices,
+        modelCaps: nextModelCaps,
+        keyPoolStrategy: nextKeyPoolStrategy,
+        providerKind: nextProviderKind,
+        backupKeysDirty: false,
+        avatar: nextAvatar,
+      });
     })();
     return () => { stale = true; };
-  }, [editing?.id]);
-  const reset = () => { initialBaseURLRef.current = ''; templateRef.current = null; setName(''); setType('openai'); setBaseURL(''); setApiKey(''); setQuotaKey(''); setQuotaKeyCleared(false); setQuotaURL(''); setQuotaPath(''); setQuotaAuth('bearer'); setQuotaCurrency(''); setQuotaTestResult(null); setModelsText(''); setDefaultModel(''); setTierModels({ haiku: '', sonnet: '', opus: '', fable: '' }); setCtxWindow(''); setModelPrices({}); setModelCaps({}); setKeyPoolStrategy('failover'); setProviderKind(''); setBackupKeys([]); setBackupKeysDirty(false); setPrimaryKeySnap(null); setAvatar(''); setAvatarOpen(false); setMarkQ(''); setAvatarInput(''); setAvatarErr(''); setTestResult(null); setOpen(false); };
-  const close = () => { reset(); onCancel?.(); };
+  }, [editing?.id, embedded]);
+  const reset = () => {
+    initialBaseURLRef.current = '';
+    templateRef.current = null;
+    setName(''); setType('openai'); setBaseURL(''); setApiKey(''); setQuotaKey(''); setQuotaKeyCleared(false);
+    setQuotaURL(''); setQuotaPath(''); setQuotaAuth('bearer'); setQuotaCurrency(''); setQuotaTestResult(null);
+    setModelsText(''); setDefaultModel(''); setTierModels({ haiku: '', sonnet: '', opus: '', fable: '' });
+    setCtxWindow(''); setModelPrices({}); setModelCaps({}); setKeyPoolStrategy('failover'); setProviderKind('');
+    setBackupKeys([]); setBackupKeysDirty(false); setPrimaryKeySnap(null);
+    setAvatar(''); setAvatarOpen(false); setMarkQ(''); setAvatarInput(''); setAvatarErr(''); setTestResult(null);
+    baselineSnapRef.current = makeCustomProviderSnapshot({
+      name: '', type: 'openai', baseURL: '', apiKey: '', quotaKey: '', quotaKeyCleared: false,
+      quotaURL: '', quotaPath: '', quotaAuth: 'bearer', quotaCurrency: '', modelsText: '',
+      defaultModel: '', tierModels: { haiku: '', sonnet: '', opus: '', fable: '' }, ctxWindow: '',
+      modelPrices: {}, modelCaps: {}, keyPoolStrategy: 'failover', providerKind: '', backupKeysDirty: false, avatar: '',
+    });
+    if (!embedded) setOpen(false);
+  };
+  const close = () => { if (!embedded) reset(); onCancel?.(); };
   const parseModels = () => modelsText.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
-  // BZ-2:有未保存内容时上报 dirty,父级据此阻止外部点击/Esc 关闭下拉(避免丢输入)。
-  // R5-d:ctxWindow / modelPrices 原先不在判据里 —— 只填了上下文窗口或单价就点下拉外面,
-  // 下拉静默关掉、输入没了。modelPrices 只要有行就算 dirty(值全空也是用户选过模型的结果,
-  // 丢掉同样是丢输入);编辑态本来就因预填的 name/baseURL 恒 dirty,这两项只在新增态起作用。
-  const dirty = (open || isEdit) && !!(name.trim() || baseURL.trim() || apiKey.trim() || quotaKey.trim()
-    || quotaKeyCleared || modelsText.trim()
-    || ctxWindow.trim() || Object.keys(modelPrices).length || Object.keys(modelCaps).length || avatar
-    // 自定义额度端点四格:只改了额度接口地址就点关闭会静默丢输入 —— ctxWindow/modelPrices
-    // 栽过同一个坑,新字段一律计入(三个下拉判"非缺省"即可,缺省态等价于没改)。
-    || quotaURL.trim() || quotaPath.trim() || quotaCurrency || quotaAuth !== 'bearer'
-    || backupKeysDirty || providerKind !== '' || keyPoolStrategy !== 'failover');
-  useEffect(() => { onDirtyChange?.(dirty); }, [dirty]);
-  useEffect(() => () => onDirtyChange?.(false), []); // 卸载时清掉,避免残留 dirty 卡住关闭
+  const currentSnap = makeCustomProviderSnapshot({
+    name, type, baseURL, apiKey, quotaKey, quotaKeyCleared, quotaURL, quotaPath, quotaAuth, quotaCurrency,
+    modelsText, defaultModel, tierModels, ctxWindow, modelPrices, modelCaps, keyPoolStrategy, providerKind,
+    backupKeysDirty, avatar,
+  });
+  // r352 M6: 编辑态与新建态统一基线快照精准比较；编辑态刚打开及空新建态刚打开均不误报 dirty
+  const dirty = (embedded || open || isEdit) && (currentSnap !== baselineSnapRef.current);
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
   // BZ-1:测试连接 —— 给默认模型/列表第一个发最小请求,验证鉴权 + 模型可达。
   const testConnection = async () => {
     const model = (defaultModel && parseModels().includes(defaultModel)) ? defaultModel : parseModels()[0];
@@ -16945,7 +17428,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
         ({ resp: r, data: d } = await sendSave({ confirmEndpointChange: true }));
       }
       if (!r.ok) throw new Error(d.error || '保存失败');
-      if (!isEdit && d.id && customCount === 0) {
+      if (!embedded && !isEdit && d.id && customCount === 0) {
         const sr = await fetch('/api/provider/switch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -16953,12 +17436,10 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
         });
         const sd = await sr.json().catch(() => ({}));
         if (!sr.ok) {
-          // 添加已成功持久化,只是切换失败——绝不能报"保存失败"(用户会重试→重复条目,
-          // 新机实报)。如实提示 + 正常关表单,列表里可手动切换。
           useStore.getState().fetchModel?.();
           window.dispatchEvent(new CustomEvent('cgui:provider-change'));
           reset();
-          onSaved?.();
+          onSaved?.(d.id);
           setBusy('');
           confirmDialog(`Provider 已保存,但自动切换失败:${sd.error || '未知错误'}\n\n可稍后在 Provider 列表中手动点击切换。`);
           return;
@@ -16969,13 +17450,48 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       // snapshot — re-read /api/model so the picker reflects it without a re-switch.
       useStore.getState().fetchModel?.();
       window.dispatchEvent(new CustomEvent('cgui:provider-change'));
-      reset();
-      onSaved?.();
+      const savedSnap = makeCustomProviderSnapshot({
+        name: eff.name,
+        type: eff.type,
+        baseURL: eff.baseURL,
+        apiKey: '',
+        quotaKey: '',
+        quotaKeyCleared: false,
+        quotaURL,
+        quotaPath,
+        quotaAuth,
+        quotaCurrency,
+        modelsText,
+        defaultModel,
+        tierModels,
+        ctxWindow,
+        modelPrices,
+        modelCaps,
+        keyPoolStrategy,
+        providerKind,
+        backupKeysDirty: false,
+        avatar,
+      });
+      baselineSnapRef.current = savedSnap;
+      setApiKey('');
+      setQuotaKey('');
+      setQuotaKeyCleared(false);
+      setBackupKeysDirty(false);
+      onDirtyChange?.(false);
+      if (!embedded) reset();
+      onSaved?.(isEdit ? editing.id : d.id);
     } catch (e) { confirmDialog('保存失败：' + e.message); }
     setBusy('');
   };
-  const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[0.8125rem] text-ink focus:outline-none focus:border-accent';
-  if (!open && !isEdit) {
+  const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[var(--fs-ui)] text-ink focus:outline-none focus:border-accent';
+  const handleFormKeyDown = (e) => {
+    if (isImeReactKeydown(e)) return;
+    if (e.key === 'Escape' && e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')) {
+      e.stopPropagation();
+      e.target.blur?.();
+    }
+  };
+  if (!embedded && !open && !isEdit) {
     return (
       <button onClick={() => { initialBaseURLRef.current = ''; templateRef.current = null; setOpen(true); }}
         data-testid="provider-add"
@@ -16985,12 +17501,19 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
     );
   }
   return (
-    <div ref={formRef} data-testid="provider-form" className="px-4 py-3 border-b border-canvas-deep/40 mb-1 space-y-2.5 scroll-mt-60">
-      <div className="flex items-center gap-2">
-        <button onClick={close} className="p-1 -ml-1 text-ink-faint hover:text-ink" title="返回"><ArrowLeft size={16} /></button>
-        <span className="flex-1 text-[0.8125rem] font-display font-semibold text-ink">{isEdit ? '编辑 Provider' : '新增 Provider'}<span className="text-[0.75rem] font-body font-normal text-ink-faint ml-1">保存到本机</span></span>
-        <button onClick={close} className="p-1 text-ink-faint hover:text-ink"><X size={16} /></button>
-      </div>
+    <div
+      ref={formRef}
+      data-testid="provider-form"
+      onKeyDown={handleFormKeyDown}
+      className={embedded ? 'space-y-3 max-w-[760px]' : 'px-4 py-3 border-b border-canvas-deep/40 mb-1 space-y-2.5 scroll-mt-60'}
+    >
+      {!embedded && (
+        <div className="flex items-center gap-2">
+          <button onClick={close} className="p-1 -ml-1 text-ink-faint hover:text-ink" title="返回"><ArrowLeft size={16} /></button>
+          <span className="flex-1 text-[0.8125rem] font-display font-semibold text-ink">{isEdit ? '编辑 Provider' : '新增 Provider'}<span className="text-[0.75rem] font-body font-normal text-ink-faint ml-1">保存到本机</span></span>
+          <button onClick={close} className="p-1 text-ink-faint hover:text-ink"><X size={16} /></button>
+        </div>
+      )}
       <MobileSegmented onChange={setType} options={[
         { value: 'openai', label: 'OpenAI 兼容', active: type === 'openai' },
         { value: 'anthropic', label: 'Anthropic 兼容', active: type === 'anthropic' },
@@ -17230,8 +17753,8 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
           {busy === 'test' ? '测试中…' : '测试连接'}
         </button>
         <button onClick={save} disabled={!!busy} data-testid="provider-save"
-          className="flex-1 px-3 py-2 text-[0.8125rem] bg-accent text-on-accent rounded-lg disabled:opacity-50">
-          {busy === 'save' ? '保存中…' : (isEdit ? '更新' : '保存')}
+          className="flex-1 px-3 py-2 text-[var(--fs-ui)] bg-accent text-on-accent rounded-lg disabled:opacity-50">
+          {busy === 'save' ? '保存中…' : (isEdit ? '保存修改' : '保存')}
         </button>
       </div>
       {/* BZ-1:连接测试结果(成功/失败原因,可见且不自动消失) */}
