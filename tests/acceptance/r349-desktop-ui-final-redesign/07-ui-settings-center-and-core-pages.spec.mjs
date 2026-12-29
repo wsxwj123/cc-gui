@@ -328,7 +328,11 @@ test('T22 [B22] 设置 5 大核心业务页闭环（Provider/权限/按 PID 精�
     await closeSettingsModal(page);
     await waitFor(async () => true, 100);
     await sleep(50);
+    // 切离公网页面前先行核验无未处理 Promise 拒绝，随后切至空白页断开 /ws，避免反代停听期间触发无谓重连噪声
+    const remoteUnhandled = await page.evaluate(() => window.__r349Unhandled || []);
+    expect(remoteUnhandled, '公网受限页面不得出现未处理 Promise 拒绝').toEqual([]);
   } finally {
+    await page.goto('about:blank', { timeout: 5_000 }).catch(() => {});
     await edge.close();
     await srv.api('POST', '/api/tunnel/stop').catch(() => {});
   }

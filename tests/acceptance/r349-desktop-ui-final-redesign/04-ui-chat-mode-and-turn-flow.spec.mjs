@@ -133,14 +133,23 @@ test('T08 [B08] 纯聊天模式下普通工具审批、子代理审批、提问�
             question: 'B08_请选择发布方案',
             header: '方案',
             options: [{ label: '方案甲', description: '稳健方案' }, { label: '方案乙', description: '快速方案' }],
-            multiSelect: false,
+            multiSelect: true,
           }],
         },
       },
     },
+    { say: 'T08_PART1_BLOCKERS_RESOLVED' },
+  ]);
+
+  srv.writeScript('b08-plan-queue', [
     { toolCall: { id: 'toolu_b08_plan', name: 'ExitPlanMode', input: { plan: 'B08_待确认执行计划步骤一二三' } } },
     { waitFile: 'b08-release-queue.flag', timeoutMs: 25_000 },
     { say: 'T08_ALL_BLOCKERS_RESOLVED' },
+  ]);
+
+  srv.writeScript('b08-goal-wait', [
+    { waitFile: 'b08-goal-release.flag', timeoutMs: 25_000 },
+    { say: 'T08_GOAL_TURN_FINISHED' },
   ]);
 
   await bootApp(page, srv.base);
@@ -150,13 +159,15 @@ test('T08 [B08] 纯聊天模式下普通工具审批、子代理审批、提问�
   await page.keyboard.press(`${MOD_KEY}+Shift+C`);
   await expect(page.locator('html')).toHaveAttribute('data-chat-mode', 'pure');
 
+  const mainArea = page.locator('main').first();
+  const composer = page.locator('[data-cgui="composer"]').first();
   const input = page.locator('[data-cgui="composer-input"], [data-cgui="composer"] textarea').first();
   await expect(input).toBeVisible();
   await input.fill('执行阻断态核验 R349_SCRIPT:b08-blockers');
   await input.press('Enter');
 
   // 1) 普通工具审批卡强制可见并允许
-  const allowBtn = page.getByRole('button', { name: /^允许$|^批准$|允许本次/ }).first();
+  const allowBtn = mainArea.getByRole('button', { name: /^允许(\s*↵)?$|^批准(\s*↵)?$|允许本次/ }).first();
   await expect(allowBtn, '纯聊天模式下待审批工具卡片与允许按钮必须强制显露').toBeVisible({ timeout: 15_000 });
   await allowBtn.click();
 
@@ -166,39 +177,60 @@ test('T08 [B08] 纯聊天模式下普通工具审批、子代理审批、提问�
   await subCard.getByTestId('subagent-reject').first().click();
 
   // 3) 待回答提问卡强制可见并提交回答
-  const optA = page.getByText('方案甲').first();
+  const optA = mainArea.getByRole('button', { name: /方案甲/ }).first();
   await expect(optA, '纯聊天模式下待回答提问卡必须强制显露').toBeVisible({ timeout: 15_000 });
   await optA.click();
-  const submitAskBtn = page.getByRole('button', { name: /提交|发送回答|确认/ }).first();
-  await expect(submitAskBtn).toBeVisible({ timeout: 8_000 });
+  const submitAskBtn = mainArea.getByRole('button', { name: /^提交(\s*↵)?$|^发送回答(\s*↵)?$/ }).first();
+  await expect(submitAskBtn).toBeEnabled({ timeout: 8_000 });
   await submitAskBtn.click();
+  await expect(page.getByText('T08_PART1_BLOCKERS_RESOLVED').first()).toBeVisible({ timeout: 15_000 });
 
-  // 4) 待确认计划卡强制可见并点击确认/拒绝
-  const planTitle = page.getByText(/B08_待确认执行计划|计划确认|批准计划/).first();
-  await expect(planTitle, '纯聊天模式下计划确认卡必须强制显露').toBeVisible({ timeout: 15_000 });
-  const planActionBtn = page.getByRole('button', { name: /批准|确认|继续|拒绝/ }).first();
+  // 4) 切至规划模式触发待确认计划卡（纯聊天模式下强制显露并点击按计划执行）
+  const modeSelector = page.getByTestId('permission-mode-selector').first();
+  await expect(modeSelector, '权限模式切换器须可见').toBeVisible({ timeout: 8_000 });
+  await modeSelector.click();
+  await page.locator('[role="option"][data-mode="plan"]').first().click();
+
+  await input.fill('执行计划确认与排队核验 R349_SCRIPT:b08-plan-queue');
+  await input.press('Enter');
+
+  const planCard = mainArea.locator('[data-cgui="permission-card"]').first();
+  await expect(planCard, '纯聊天模式下计划确认卡必须强制显露').toBeVisible({ timeout: 15_000 });
+  await expect(planCard).toContainText('B08_待确认执行计划');
+  const planActionBtn = planCard.getByRole('button', { name: /按计划执行|批准|确认|继续|拒绝/ }).first();
   await expect(planActionBtn).toBeVisible({ timeout: 8_000 });
   await planActionBtn.click();
 
   // 5) 此时假 CLI 处于 waitFile 忙碌态：再发一条消息入队 -> 纯聊天仍强制显露「排队」胶囊
   await input.fill('B08_忙碌期排队消息');
   await input.press('Enter');
-  const queueCapsule = page.locator('[data-cgui="composer"]').getByRole('button', { name: /排队/ }).first();
+  const queueCapsule = composer.getByRole('button', { name: /排队/ }).first();
   await expect(queueCapsule, '纯聊天模式下存在待发排队消息时必须显露排队胶囊').toBeVisible({ timeout: 10_000 });
 
-  // 释放假 CLI 完成回合
+  // 释放假 CLI 完成回合，并等待排队消息自动续发完毕进入空闲态
   srv.touchCtl('b08-release-queue.flag');
   await expect(page.getByText('T08_ALL_BLOCKERS_RESOLVED').first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText(/R349_REPLY.*B08_忙碌期排队消息/).first(), '忙碌态结束后排队消息须正常续发完成').toBeVisible({ timeout: 15_000 });
+  await expect(composer.getByRole('button', { name: /^停止$/ }), '排队消息完成后回合须回到空闲态').toBeHidden({ timeout: 10_000 });
 
   // 6) 纯聊天模式下启动 /goal 自主目标循环 -> 活跃目标状态与停止入口必须强制显露且可停止
-  await input.fill('/goal 巡检构建稳定性并每轮汇报');
+  await input.fill('/goal 巡检构建稳定性并每轮汇报 R349_SCRIPT:b08-goal-wait');
   await input.press('Enter');
-  const goalCapsule = page.locator('[data-cgui="composer"]').getByRole('button', { name: /目标/ }).first();
+  const goalCapsule = composer.getByRole('button', { name: /^目标/ }).first();
   await expect(goalCapsule, '纯聊天模式下运行中的自主目标须显露活跃目标胶囊入口').toBeVisible({ timeout: 12_000 });
+  // 首轮回复结束后目标仍保持活跃，随后经抽屉停止入口确认清除目标
+  srv.touchCtl('b08-goal-release.flag');
+  await expect(page.getByText('T08_GOAL_TURN_FINISHED').first()).toBeVisible({ timeout: 15_000 });
+  await expect(composer.getByRole('button', { name: /^停止$/ })).toBeHidden({ timeout: 10_000 });
+  await expect(goalCapsule, '活跃目标首轮完成后仍须保持可见直至人工停止').toBeVisible();
   await goalCapsule.click();
-  const stopBtnInDrawer = page.getByRole('button', { name: /停止目标|终止|停止/ }).first();
+  const stopBtnInDrawer = page.getByTestId('upward-drawer-stack').getByRole('button', { name: /停止目标|终止|停止/ }).first();
   await expect(stopBtnInDrawer, '展开活跃目标抽屉须可见停止入口').toBeVisible({ timeout: 8_000 });
   await stopBtnInDrawer.click();
+  const goalConfirm = page.locator('[data-cgui-confirm="1"]').first();
+  await expect(goalConfirm, '点击目标停止入口须弹出清除目标确认弹窗').toBeVisible({ timeout: 6_000 });
+  await goalConfirm.getByRole('button', { name: /清除目标|停止目标|确认|确定/ }).first().click();
+  await expect(goalCapsule, '确认清除后活跃目标须退出并在纯聊天模式下隐藏目标胶囊').toBeHidden({ timeout: 10_000 });
 });
 
 test('T09 [B09] 完整研发模式下思考与工具折叠行去前置图标/去箭头、大一档字号（约 13px）且无左侧灰条', async ({ page }) => {
@@ -260,25 +292,29 @@ test('T10 [B10] 回复末尾本轮产物条：单产物极简直达与多产物�
   const multiA = path.join(dir, 'multi-a.md');
   const multiB = path.join(dir, 'multi-b.html');
   const multiC = path.join(dir, 'multi-c.md');
-  fs.writeFileSync(singleMd, '# Single Report\n\nSINGLE_ARTIFACT_PREVIEW_MARKER\n');
-  fs.writeFileSync(multiA, '# Multi A\n\nMULTI_A_PREVIEW_MARKER\n');
-  fs.writeFileSync(multiB, '<!doctype html><html><body><h1>MULTI_B_HTML_PREVIEW</h1></body></html>\n');
-  fs.writeFileSync(multiC, '# Multi C\n\nMULTI_C_PREVIEW_MARKER\n');
+  const singleContent = '# Single Report\n\nSINGLE_ARTIFACT_PREVIEW_MARKER\n';
+  const multiAContent = '# Multi A\n\nMULTI_A_PREVIEW_MARKER\n';
+  const multiBContent = '<!doctype html><html><body><h1>MULTI_B_HTML_PREVIEW</h1></body></html>\n';
+  const multiCContent = '# Multi C\n\nMULTI_C_PREVIEW_MARKER\n';
+  fs.writeFileSync(singleMd, singleContent);
+  fs.writeFileSync(multiA, multiAContent);
+  fs.writeFileSync(multiB, multiBContent);
+  fs.writeFileSync(multiC, multiCContent);
 
   const sess = srv.seedSession(ws, {
     title: 'T10单产物与多产物验收会话',
     turns: [
       {
         q: '第 1 轮：请生成 1 份交付报告',
-        tools: [{ id: 'toolu_b10_s1', name: 'Write', input: { file_path: singleMd, content: '# Single Report\n' }, result: 'Created' }],
+        tools: [{ id: 'toolu_b10_s1', name: 'Write', input: { file_path: singleMd, content: singleContent }, result: 'Created' }],
         a: 'R349_B10_TURN1_SINGLE_DONE',
       },
       {
         q: '第 2 轮：请生成 3 份交付产物',
         tools: [
-          { id: 'toolu_b10_m1', name: 'Write', input: { file_path: multiA, content: '# Multi A\n' }, result: 'Created' },
-          { id: 'toolu_b10_m2', name: 'Write', input: { file_path: multiB, content: '<h1>B</h1>' }, result: 'Created' },
-          { id: 'toolu_b10_m3', name: 'Write', input: { file_path: multiC, content: '# Multi C\n' }, result: 'Created' },
+          { id: 'toolu_b10_m1', name: 'Write', input: { file_path: multiA, content: multiAContent }, result: 'Created' },
+          { id: 'toolu_b10_m2', name: 'Write', input: { file_path: multiB, content: multiBContent }, result: 'Created' },
+          { id: 'toolu_b10_m3', name: 'Write', input: { file_path: multiC, content: multiCContent }, result: 'Created' },
         ],
         a: 'R349_B10_TURN2_MULTI_DONE',
       },

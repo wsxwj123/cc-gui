@@ -302,9 +302,15 @@ function loadTurnScript(text) {
 const queue = [];
 let running = false;
 
+function emitLifecycle(uuid, state) {
+  if (!uuid) return;
+  out({ type: 'command_lifecycle', command_uuid: uuid, state, uuid: crypto.randomUUID(), session_id: sid });
+}
+
 async function runTurn(userText, incomingUuid) {
   interrupted = false;
   turnCounter += 1;
+  emitLifecycle(incomingUuid, 'started');
   const prevUuid = readLastUuid(transcriptFile());
   const userUuid = incomingUuid || crypto.randomUUID();
   appendTranscript({
@@ -435,6 +441,7 @@ async function runTurn(userText, incomingUuid) {
     total_cost_usd: 0.0012,
     usage,
   });
+  emitLifecycle(incomingUuid, interrupted ? 'cancelled' : 'completed');
   appendLog({ kind: 'turn_done', sid, turn: turnCounter, interrupted });
 }
 
@@ -494,8 +501,30 @@ function handleControlRequest(msg) {
     out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
     return;
   }
+  if (req.subtype === 'cancel_async_message') {
+    const idx = queue.findIndex((item) => item.uuid && item.uuid === req.message_uuid);
+    let cancelled = false;
+    if (idx >= 0) {
+      const [removed] = queue.splice(idx, 1);
+      emitLifecycle(removed.uuid, 'cancelled');
+      cancelled = true;
+    }
+    out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { cancelled } } });
+    return;
+  }
   if (req.subtype === 'interrupt') {
     interrupted = true;
+    if (req.cancel_queued === true) {
+      const cancelled = [];
+      for (const item of queue.splice(0)) {
+        if (item.uuid) {
+          emitLifecycle(item.uuid, 'cancelled');
+          cancelled.push(item.uuid);
+        }
+      }
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: { still_queued: [], cancelled } } });
+      return;
+    }
     out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
     return;
   }
@@ -514,7 +543,9 @@ rl.on('line', (line) => {
     const text = typeof content === 'string'
       ? content
       : (Array.isArray(content) ? content.map((b) => (b && b.text) || '').join('') : '');
-    queue.push({ text, uuid: msg.uuid || null });
+    const msgUuid = typeof msg.uuid === 'string' && msg.uuid ? msg.uuid : null;
+    emitLifecycle(msgUuid, 'queued');
+    queue.push({ text, uuid: msgUuid });
     void pump();
   }
 });

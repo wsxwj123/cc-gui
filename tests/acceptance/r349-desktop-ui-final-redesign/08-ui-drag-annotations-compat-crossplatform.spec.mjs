@@ -358,8 +358,11 @@ test('T27 [B27] 输入法组字态（isComposing / keyCode 229 / Process）零�
   await expect(skinSection, '外观 → 皮肤页须挂载 [data-cgui-skin-section]').toBeVisible({ timeout: 8_000 });
   const devToggle = skinSection.locator('input[type="checkbox"], button[role="switch"]').first();
   await expect(devToggle, '皮肤页须展示开发者皮肤脚本风险开关').toBeVisible({ timeout: 6_000 });
+  const confirmDlg = page.locator(
+    '[data-cgui-confirm="1"], [role="alertdialog"], [role="dialog"]:not([data-testid="settings-modal-panel"]):not([data-testid="settings-modal-overlay"])',
+  ).filter({ hasNot: page.getByTestId('settings-modal-panel'), hasText: /皮肤|脚本|风险|明白|确认/ }).first();
+  await expect(confirmDlg, '点击开关前高危二次确认弹窗应未弹出（不得误命中设置中心）').toBeHidden();
   await devToggle.click({ force: true });
-  const confirmDlg = page.getByRole('dialog').filter({ hasText: /皮肤|脚本|风险|明白/ }).first();
   await expect(confirmDlg, '开启开发者皮肤脚本须弹出二次高危确认弹窗').toBeVisible({ timeout: 8_000 });
   await page.keyboard.press('Escape');
   await expect(confirmDlg, '按第 1 次 Esc 须关闭最顶层确认弹窗').toBeHidden({ timeout: 6_000 });

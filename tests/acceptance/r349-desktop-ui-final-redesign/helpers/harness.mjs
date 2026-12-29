@@ -252,7 +252,22 @@ export function parseAuthCookie(headers) {
 export async function startTunnelEdgeProxy(serverPort, tunnelHost, { cfIp = '203.0.113.88', cookie } = {}) {
   assertSafePort(serverPort, 'edge proxy upstream');
   const proxyPort = await findFreePort('127.0.0.1');
+  const activeSockets = new Set();
+  let closing = false;
+  const trackSocket = (sock) => {
+    if (!sock) return;
+    activeSockets.add(sock);
+    const cleanup = () => activeSockets.delete(sock);
+    sock.once('close', cleanup);
+    sock.once('error', cleanup);
+  };
+
   const server = http.createServer((req, res) => {
+    if (closing) {
+      if (!res.headersSent) res.writeHead(503);
+      res.end('edge proxy closing');
+      return;
+    }
     const fwdHeaders = { ...req.headers };
     fwdHeaders.host = tunnelHost;
     fwdHeaders['cf-ray'] = `r349-edge-${crypto.randomBytes(3).toString('hex')}-HKG`;
@@ -279,11 +294,30 @@ export async function startTunnelEdgeProxy(serverPort, tunnelHost, { cfIp = '203
       if (!res.headersSent) res.writeHead(502);
       res.end('edge proxy upstream error');
     });
+    req.on('aborted', () => up.destroy());
     req.pipe(up);
   });
 
+  server.on('connection', (sock) => {
+    if (closing) {
+      sock.destroy();
+      return;
+    }
+    trackSocket(sock);
+  });
+
   server.on('upgrade', (req, clientSocket, head) => {
+    if (closing) {
+      clientSocket.destroy();
+      return;
+    }
+    trackSocket(clientSocket);
     const upSocket = net.connect(serverPort, '127.0.0.1', () => {
+      if (closing) {
+        upSocket.destroy();
+        clientSocket.destroy();
+        return;
+      }
       const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
       const hdrs = { ...req.headers };
       hdrs.host = tunnelHost;
@@ -300,8 +334,11 @@ export async function startTunnelEdgeProxy(serverPort, tunnelHost, { cfIp = '203
       upSocket.pipe(clientSocket);
       clientSocket.pipe(upSocket);
     });
+    trackSocket(upSocket);
     upSocket.on('error', () => clientSocket.destroy());
     clientSocket.on('error', () => upSocket.destroy());
+    upSocket.on('close', () => { if (!clientSocket.destroyed) clientSocket.destroy(); });
+    clientSocket.on('close', () => { if (!upSocket.destroyed) upSocket.destroy(); });
   });
 
   await new Promise((resolve, reject) => {
@@ -313,8 +350,29 @@ export async function startTunnelEdgeProxy(serverPort, tunnelHost, { cfIp = '203
     port: proxyPort,
     base: `http://127.0.0.1:${proxyPort}`,
     async close() {
+      closing = true;
+      for (const sock of [...activeSockets]) {
+        try { sock.destroy(); } catch { /* 忽略 */ }
+      }
+      activeSockets.clear();
+      server.closeIdleConnections?.();
       server.closeAllConnections?.();
-      await new Promise((resolve) => server.close(() => resolve()));
+      await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 3000);
+        timer.unref?.();
+        try {
+          server.close(() => finish());
+        } catch {
+          finish();
+        }
+      });
       releasePort(proxyPort);
     },
   };
