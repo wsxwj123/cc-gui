@@ -563,9 +563,7 @@ test('T12 [B12·刷新与多组 20 张满载极端芯片无损还原] 20 张超�
 
     await openFilesPanel(page);
 
-    // 画布组 A：2 个框选标注
-    await openFileInExplorer(page, deepDir.split('/')[0], null).catch(() => {});
-    // 经目录逐层打开 img-group-a.png
+    // 画布组 A：2 个框选标注（经两层目录逐层等待加载并展开后打开 img-group-a.png）
     const fPanel = rightPanel(page);
     const clickTree = async (name) => {
       const node = fPanel.getByText(name, { exact: true }).first();
@@ -573,12 +571,8 @@ test('T12 [B12·刷新与多组 20 张满载极端芯片无损还原] 20 张超�
       await node.click();
       await page.waitForTimeout(200);
     };
-    if (await fPanel.getByText(deepDir.split('/')[0], { exact: true }).first().isVisible().catch(() => false)) {
-      await clickTree(deepDir.split('/')[0]);
-    }
-    if (await fPanel.getByText(deepDir.split('/')[1], { exact: true }).first().isVisible().catch(() => false)) {
-      await clickTree(deepDir.split('/')[1]);
-    }
+    await clickTree(deepDir.split('/')[0]);
+    await clickTree(deepDir.split('/')[1]);
     await clickTree('img-group-a.png');
     await waitImgDecoded(fPanel.locator('img').first(), 'T12 img-group-a');
     await fPanel.locator('[data-testid="image-preview-annotate-toggle"]').first().click();
