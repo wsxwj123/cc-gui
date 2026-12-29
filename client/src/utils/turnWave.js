@@ -269,6 +269,59 @@ export function buildLayeredScrubberItems({
   };
 }
 
+/** 根据容器高度计算分层刻度布局档位，保证最坏节点组合下总高度严格不超过容器高度。 */
+export function resolveLayeredLayoutConfig(containerHeight) {
+  const h = Number.isFinite(containerHeight) && containerHeight > 0 ? containerHeight : 600;
+  if (h >= 440) {
+    return {
+      shortThreshold: LAYERED_SCRUBBER_DEFAULTS.shortThreshold,
+      nearRadius: 7,
+      maxBandsPerSide: 6,
+      dotSlot: 11,
+      bandSlot: 18,
+      arrowSlot: 14,
+    };
+  }
+  if (h >= 290) {
+    return {
+      shortThreshold: LAYERED_SCRUBBER_DEFAULTS.shortThreshold,
+      nearRadius: 5,
+      maxBandsPerSide: 4,
+      dotSlot: 10,
+      bandSlot: 16,
+      arrowSlot: 12,
+    };
+  }
+  if (h >= 220) {
+    return {
+      shortThreshold: LAYERED_SCRUBBER_DEFAULTS.shortThreshold,
+      nearRadius: 4,
+      maxBandsPerSide: 3,
+      dotSlot: 9,
+      bandSlot: 15,
+      arrowSlot: 10,
+    };
+  }
+  // 极矮容器（< 220px）：按可用高度动态压缩槽高、单侧条带上限与展开圆点数，确保永不垂直溢出。
+  const avail = Math.max(40, Math.floor(h) - 4);
+  const arrowSlot = avail < 120 ? 8 : 10;
+  const bandSlot = avail < 120 ? 10 : 12;
+  const dotSlot = avail < 120 ? 6 : 7;
+  const maxBandsPerSide = avail < 110 ? 1 : (avail < 160 ? 2 : 3);
+  const remForDots = Math.max(dotSlot * 3, avail - 2 * maxBandsPerSide * bandSlot - 2 * arrowSlot);
+  const maxDots = Math.max(3, Math.floor(remForDots / dotSlot));
+  const nearRadius = Math.max(1, Math.min(3, Math.floor((maxDots - 1) / 2)));
+  const shortThreshold = Math.max(3, Math.min(LAYERED_SCRUBBER_DEFAULTS.shortThreshold, Math.floor(avail / dotSlot)));
+  return {
+    shortThreshold,
+    nearRadius,
+    maxBandsPerSide,
+    dotSlot,
+    bandSlot,
+    arrowSlot,
+  };
+}
+
 /** 计算点击短线条带时应跳转并展开的目标回合索引：首组取起点、末组取末轮、中间组取中段。 */
 export function resolveBandTargetIndex(band, total) {
   if (!band || !Number.isFinite(band.startIndex) || !Number.isFinite(band.endIndex)) return 0;
@@ -280,44 +333,89 @@ export function resolveBandTargetIndex(band, total) {
   return Math.floor((start + end) / 2);
 }
 
-/** 提取紧随用户回合之后的助手回复摘要文本（清洗多余空白并截断至 maxLen 字）。 */
+function isWhitespaceCode(code) {
+  return code === 32 || (code >= 9 && code <= 13) || code === 160 || code === 0x3000 || code === 0xfeff;
+}
+
+/**
+ * 提取紧随用户回合之后的助手回复摘要文本（边收集边早停，O(maxLen)）。
+ * 逐块遍历文本时即时归一化空白并在超出 limit 个有效字符后立即停止，
+ * 避免对数十 KB 长回复做全量 join 与全局正则替换。
+ */
 export function extractTurnReplySummary(msg, maxLen = 180) {
   if (!msg) return '';
-  const parts = [];
-  const pushText = (v) => {
-    if (typeof v === 'string' && v.trim()) parts.push(v);
+  const limit = Math.max(1, Math.floor(maxLen) || 180);
+  let out = '';
+  let pendingSpace = false;
+  let truncated = false;
+
+  const consumeChunk = (raw) => {
+    if (truncated || typeof raw !== 'string' || raw.length === 0) return;
+    let chunkHasContent = false;
+    for (let i = 0; i < raw.length; i += 1) {
+      const code = raw.charCodeAt(i);
+      const isWs = isWhitespaceCode(code) || (code > 127 && /\s/.test(raw[i]));
+      if (isWs) {
+        if (out.length > 0) pendingSpace = true;
+        continue;
+      }
+      chunkHasContent = true;
+      if (pendingSpace && out.length > 0) {
+        if (out.length >= limit) {
+          truncated = true;
+          return;
+        }
+        out += ' ';
+        pendingSpace = false;
+      }
+      if (out.length >= limit) {
+        truncated = true;
+        return;
+      }
+      out += raw[i];
+    }
+    if (chunkHasContent && out.length > 0) pendingSpace = true;
   };
+
   if (typeof msg.text === 'string') {
-    pushText(msg.text);
+    consumeChunk(msg.text);
   } else if (Array.isArray(msg.text)) {
-    for (const item of msg.text) pushText(item);
-  }
-  if (parts.length === 0 && Array.isArray(msg.blocks)) {
-    for (const block of msg.blocks) {
-      if (block && block.type === 'text') pushText(block.content ?? block.text);
+    for (let i = 0; i < msg.text.length && !truncated; i += 1) {
+      consumeChunk(msg.text[i]);
     }
   }
-  if (parts.length === 0) {
+  if (out.length === 0 && !truncated && Array.isArray(msg.blocks)) {
+    for (let i = 0; i < msg.blocks.length && !truncated; i += 1) {
+      const block = msg.blocks[i];
+      if (block && block.type === 'text') consumeChunk(block.content ?? block.text);
+    }
+  }
+  if (out.length === 0 && !truncated) {
     if (typeof msg.content === 'string') {
-      pushText(msg.content);
+      consumeChunk(msg.content);
     } else if (Array.isArray(msg.content)) {
-      for (const block of msg.content) {
-        if (block && block.type === 'text') pushText(block.text ?? block.content);
+      for (let i = 0; i < msg.content.length && !truncated; i += 1) {
+        const block = msg.content[i];
+        if (block && block.type === 'text') consumeChunk(block.text ?? block.content);
       }
     }
   }
-  const cleaned = parts.join(' ').replace(/\s+/g, ' ').trim();
-  if (!cleaned) return '';
-  const limit = Math.max(1, Math.floor(maxLen) || 180);
-  return cleaned.length > limit ? `${cleaned.slice(0, limit).trimEnd()}…` : cleaned;
+
+  const trimmed = out.trimEnd();
+  if (!trimmed) return '';
+  return truncated ? `${trimmed}…` : trimmed;
 }
 
 const pad2 = (n) => String(n).padStart(2, '0');
 
 function parseValidDate(ts) {
-  if (ts == null || ts === '') return null;
-  const d = ts instanceof Date ? ts : new Date(ts);
-  return Number.isFinite(d.getTime()) ? d : null;
+  if (ts instanceof Date) return Number.isFinite(ts.getTime()) ? ts : null;
+  if (typeof ts === 'number') return Number.isFinite(ts) ? new Date(ts) : null;
+  if (typeof ts === 'string' && ts.trim() !== '') {
+    const d = new Date(ts);
+    return Number.isFinite(d.getTime()) ? d : null;
+  }
+  return null;
 }
 
 /** 格式化单轮等宽时间 HH:mm，无效时间返回空串。 */

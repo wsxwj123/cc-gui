@@ -6283,6 +6283,36 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (!retainedView.coveredIds.length) return;
     for (const k of new Set([sessionQueueKey, retainedSid].filter(Boolean))) removeRetained(k, retainedView.coveredIds);
   }, [retainedView.coveredIds, sessionQueueKey, retainedSid]);
+  // 右侧回合进度条数据：上移至早返回前的 Hook 区用 useMemo 缓存，仅在 finalizedMessages / renderChat
+  // 变更时重算，避免流式打字期每帧重复扫描大长会话；数据源与下方 allMessages 保持严格一致。
+  const userTurns = useMemo(() => {
+    const merged = [...finalizedMessages, ...renderChat];
+    const turns = [];
+    for (let i = 0; i < merged.length; i += 1) {
+      const m = merged[i];
+      if (!m || m.type !== 'user' || !m.uuid) continue;
+      let reply = '';
+      for (let j = i + 1; j < merged.length; j += 1) {
+        const next = merged[j];
+        if (!next) continue;
+        if (next.type === 'user' && next.uuid) break;
+        if (next.type === 'turn' || next.type === 'assistant') {
+          const summary = extractTurnReplySummary(next, 180);
+          if (summary) {
+            reply = summary;
+            break;
+          }
+        }
+      }
+      turns.push({
+        uuid: m.uuid,
+        text: m.displayText || m.text || '',
+        ts: m.timestamp,
+        reply,
+      });
+    }
+    return turns;
+  }, [finalizedMessages, renderChat]);
   // r151c 实点:回合进行中历史里已有与直播来源气泡是同一条的条目时只画一个 —— 历史那条留在原位、带直播的 via
   // (见 utils/xsession.js mergeLivePeersIntoHistory)。只在渲染层合并,不动 chatMessages(流式缓冲仍是真相源)。
   // 本回合的历史被截断时(正常发送 / 种回,同 visibleMessages 的条件)历史里不可能有本回合那条,不认领。
@@ -12889,34 +12919,8 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 不带键的照旧(窗格级瞬时提示)。原来一律显示,回到 A 不关、再切到 C,A 的提示就挂在了 C 上。
   const shownNotice = providerSwitchNotice && (!providerSwitchNotice.ownerKey || providerSwitchNotice.ownerKey === sessionQueueKey)
     ? providerSwitchNotice : null;
-  // 右侧回合进度条数据:每个用户回合一个点(摘要取去附件后的显示文本 + 紧随其后的首条助手回复摘要)。
-  // 注意:必须是普通计算,不能用 useMemo —— 这里在 SessionDetail 的早返回
-  // (if loading && tabIndex===0 return)之后,加 hook 会导致切换会话(loading 切换)时
-  // "Rendered fewer hooks than expected" 崩溃白屏。TurnScrubber 内部按 uuid/len 稳定追踪,
-  // 不依赖 userTurns 引用,所以这里每帧新建数组无性能问题。
-  const userTurns = [];
-  for (let i = 0; i < allMessages.length; i += 1) {
-    const m = allMessages[i];
-    if (m.type !== 'user' || !m.uuid) continue;
-    let reply = '';
-    for (let j = i + 1; j < allMessages.length; j += 1) {
-      const next = allMessages[j];
-      if (next.type === 'user' && next.uuid) break;
-      if (next.type === 'turn' || next.type === 'assistant') {
-        const summary = extractTurnReplySummary(next, 180);
-        if (summary) {
-          reply = summary;
-          break;
-        }
-      }
-    }
-    userTurns.push({
-      uuid: m.uuid,
-      text: m.displayText || m.text || '',
-      ts: m.timestamp,
-      reply,
-    });
-  }
+  // 右侧回合进度条数据 userTurns 已上移至上方 Hook 区（紧跟 renderChat）用 useMemo 缓存，
+  // 仅随 finalizedMessages / renderChat 重算，避免流式输出每帧全量构造。
   // 渐进挂载:进度条跳远。被裁掉的行**没有 DOM 节点**,既有 scrollToTurn 的
   // querySelector+offsetTop 会静默落空(点了没反应)—— 所以先补齐到目标行再滚。
   // 下标必须在 userTurns 上算(与进度条同源);目标在定稿列表里找不到(本地/流式气泡)

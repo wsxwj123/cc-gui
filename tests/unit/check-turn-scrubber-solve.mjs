@@ -12,6 +12,7 @@ import {
   pointerLocalY,
   calibrateFromProbes,
   buildLayeredScrubberItems,
+  resolveLayeredLayoutConfig,
   resolveBandTargetIndex,
   extractTurnReplySummary,
   formatTurnTime,
@@ -193,9 +194,31 @@ function assertExactPartition(res, total) {
   const huge = buildLayeredScrubberItems({ total: 300, focusIndex: 150 });
   assertExactPartition(huge, 300);
   assert.ok(huge.items.length <= 15 + 12, `t5: 300 轮总节点数受上限控制（实得 ${huge.items.length}）`);
+
+  // R1 重要 4：任意高度档位（含中矮与极矮容器 < 220px）下，最坏节点总渲染高度严格不溢出容器
+  for (const h of [60, 100, 150, 180, 219, 220, 289, 290, 360, 439, 440, 600]) {
+    const cfg = resolveLayeredLayoutConfig(h);
+    for (const total of [4, 15, 18, 25, 45, 200]) {
+      for (const focus of [0, Math.floor(total / 2), total - 1]) {
+        const res = buildLayeredScrubberItems({
+          total,
+          focusIndex: focus,
+          shortThreshold: cfg.shortThreshold,
+          nearRadius: cfg.nearRadius,
+          maxBandsPerSide: cfg.maxBandsPerSide,
+        });
+        assertExactPartition(res, total);
+        let renderedH = 0;
+        if (res.hasTopFold) renderedH += cfg.arrowSlot;
+        if (res.hasBottomFold) renderedH += cfg.arrowSlot;
+        for (const it of res.items) renderedH += it.kind === 'band' ? cfg.bandSlot : cfg.dotSlot;
+        assert.ok(renderedH <= h, `t5: h=${h} total=${total} focus=${focus} 渲染高度 ${renderedH} 不得超过容器高度 ${h}`);
+      }
+    }
+  }
 }
 
-// t6 摘要提取、时间格式化与浮卡上下边界夹紧
+// t6 摘要提取（含边收集边早停哨兵）、布尔时间戳拒绝与浮卡上下边界夹紧
 {
   assert.equal(
     extractTurnReplySummary({ text: ['  第一段\n\n第二段  ', '第三段'] }, 20),
@@ -208,21 +231,43 @@ function assertExactPartition(res, total) {
     't6: blocks 仅取 text 块不泄漏 thinking',
   );
   assert.equal(extractTurnReplySummary({ content: 'abcdefghij' }, 5), 'abcde…', 't6: 超长截断带省略号');
+  assert.equal(extractTurnReplySummary({ content: 'abcde   ' }, 5), 'abcde', 't6: 恰满长度且尾部仅空白不误加省略号');
   assert.equal(extractTurnReplySummary(null), '', 't6: 空消息安全返回空串');
+
+  // R1 重要 1 哨兵：大长回复必须边收集边早停，超出 limit 后绝不访问后续文本块
+  let touchedTailBlock = false;
+  const lazyBlocks = [
+    { type: 'text', content: 'A'.repeat(200) },
+    {
+      type: 'text',
+      get content() {
+        touchedTailBlock = true;
+        return 'B'.repeat(50_000);
+      },
+    },
+  ];
+  const earlySummary = extractTurnReplySummary({ blocks: lazyBlocks }, 40);
+  assert.equal(earlySummary, `${'A'.repeat(40)}…`, 't6: 边收集边早停返回正确截断摘要');
+  assert.equal(touchedTailBlock, false, 't6: 满额后不得继续遍历后续大文本块');
 
   const ts1 = new Date(2026, 11, 23, 9, 5).toISOString();
   const ts2 = new Date(2026, 11, 23, 9, 28).toISOString();
   assert.equal(formatTurnTime(ts1), '09:05', 't6: 单轮时间 HH:mm 补零');
   assert.equal(formatTurnTime('invalid'), '', 't6: 非法时间返回空串');
+  // R1 建议 6：布尔/对象/空串/NaN 严禁误解析为 1970-01-01
+  assert.equal(formatTurnTime(true), '', 't6: 拒绝布尔 true 解析为 1970');
+  assert.equal(formatTurnTime(false), '', 't6: 拒绝布尔 false 解析为 1970');
+  assert.equal(formatTurnTime(NaN), '', 't6: 拒绝 NaN');
+  assert.equal(formatTurnTime({}), '', 't6: 拒绝对象');
   assert.equal(
     formatBandMeta([{ ts: ts1 }, { ts: ts2 }], 0, 1),
     '12月23日 09:05 – 09:28 · 2 turns',
     't6: 同日条带头部展示 MM月DD日 HH:mm – HH:mm · N turns',
   );
   assert.equal(
-    formatBandMeta([{ text: 'a' }, { text: 'b' }, { text: 'c' }], 0, 2),
+    formatBandMeta([{ ts: true }, { ts: false }, { text: 'c' }], 0, 2),
     '第 1–3 回合 · 3 turns',
-    't6: 无时间戳降级为 第 A–B 回合 · N turns',
+    't6: 布尔时间戳降级为 第 A–B 回合 · N turns',
   );
 
   assert.equal(clampPopoverTop(10, 200, 500, 8), 8, 't6: 顶部夹紧防截断');
@@ -230,23 +275,31 @@ function assertExactPartition(res, total) {
   assert.equal(clampPopoverTop(250, 100, 500, 8), 200, 't6: 中部垂直居中对齐锚点');
 }
 
-// t7 新版分层刻度组件守卫（替代过时老鱼眼正则）
+// t7 新版分层刻度组件守卫（含 R1 审查全部守卫项）
 {
   const src = readFileSync(new URL('../../client/src/components/TurnScrubber.jsx', import.meta.url), 'utf8');
   assert.match(src, /data-cgui="turn-scrubber"/, 't7: 保留 data-cgui 锚点');
   assert.match(src, /data-cgui="scrubber-scope"/, 't7: 保留进度范围补加载按钮');
   assert.match(src, /role="slider"/, 't7: 保留 role=slider');
   assert.match(src, /aria-orientation="vertical"/, 't7: 保留纵向 slider 无障碍属性');
+  assert.match(src, /if \(e\.target !== e\.currentTarget\) return;/, 't7: 键盘导航防冒泡误触发');
   assert.match(src, /ArrowDown[\s\S]{0,200}ArrowUp/, 't7: 保留键盘上下步进');
   assert.match(src, /buildLayeredScrubberItems\(/, 't7: 接入分层折叠纯函数');
+  assert.match(src, /resolveLayeredLayoutConfig\(/, 't7: 接入高度自适应不溢出配置');
   assert.match(src, /data-scrubber-kind="dot"/, 't7: 渲染独立圆点节点');
   assert.match(src, /data-scrubber-kind="band"/, 't7: 渲染远端短线条带节点');
   assert.match(src, /data-scrubber-active=\{item\.isActive \? '1' : undefined\}/, 't7: 标记当前激活焦点圆点');
   assert.match(src, /data-testid="scrubber-preview-card"/, 't7: 单回合预览浮卡 testid');
   assert.match(src, /data-testid="scrubber-group-card"/, 't7: 回合组清单浮卡 testid');
   assert.match(src, /data-testid="scrubber-group-turn"/, 't7: 组内逐轮可点行 testid');
+  assert.match(src, /!node\.isConnected/, 't7: 缓动期间检测节点卸载防误滚顶部');
+  assert.match(src, /scrollAnimRef\.current !== 0[\s\S]{0,80}mountPollRef\.current !== 0/, 't7: 在途动画与挂载轮询均纳入滚动锁守卫');
+  assert.match(src, /CSS\.escape/, 't7: querySelector uuid 须经 CSS.escape 转义');
+  assert.match(src, /\[data-turn-uuid\]\[data-turn-role="user"\]/, 't7: 仅查询用户回合节点');
+  assert.match(src, /--cgui-pane-w/, 't7: 浮卡兜底宽度走窗格语义变量而非裸 100vw');
+  assert.doesNotMatch(src, /calc\(100vw/, 't7: 禁止裸 calc(100vw...) 导致 --ui-zoom/分屏失配');
   assert.match(src, /data-cgui-resizing/, 't7: 窗口宽度拖拽期间暂停滚动与尺寸重测');
-  assert.match(src, /cancelAnimationFrame\(scrollFrameRef\.current\)/, 't7: 卸载清理滚动 rAF');
+  assert.match(src, /clearTransientState/, 't7: 统一清理函数覆盖切会话/归零/卸载');
 }
 
 console.log('check-turn-scrubber-solve: all passed (legacy invariants + r341 layered scrubber)');
