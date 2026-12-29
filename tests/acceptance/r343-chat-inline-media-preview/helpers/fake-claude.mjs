@@ -225,7 +225,25 @@ rl.on('line', (line) => {
   try { msg = JSON.parse(line); } catch { return; }
   if (msg.type === 'control_response') return;
   if (msg.type === 'control_request') {
-    if (msg.request?.subtype === 'interrupt') interruptRequested = true;
+    const sub = msg.request?.subtype;
+    if (sub === 'interrupt') interruptRequested = true;
+    if (sub === 'initialize') {
+      const initResp = {
+        commands: [{ name: 'compact', description: 'Compact', builtin: true }],
+        agents: [{ name: 'Explore', description: 'Explore' }],
+        output_style: 'default',
+        available_output_styles: ['default'],
+        claude_code_version: VERSION,
+        current_permission_mode: argOf('--permission-mode') || 'default',
+        session_state: 'idle',
+        capabilities: ['ui_surface_v1', 'msg_lifecycle_v1', 'interrupt_cancel_queued_v1'],
+        work_in_flight: { background_tasks: 0, session_crons: 0, session_cron_list: [], busy: false },
+        settings_applied: true,
+        mcp_servers_applied: true,
+      };
+      out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: initResp } });
+      return;
+    }
     out({ type: 'control_response', response: { subtype: 'success', request_id: msg.request_id, response: {} } });
     return;
   }

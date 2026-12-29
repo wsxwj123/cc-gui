@@ -55,6 +55,103 @@ function inlineImageBySemantic(scope, { filename, alt } = {}) {
 }
 
 /**
+ * 兼容 Chromium 与 WebKit（含 content-visibility: auto 跳过渲染子树）的长会话真实滚屏：
+ * 通过真实移动对话纵向滚动容器的 scrollTop（结合外层块级宿主几何位置与锚点比例）
+ * 将目标轮次滚入可视区域并收敛对齐，避免 WebKit 对 skipped subtree 后代调用
+ * scrollIntoViewIfNeeded 成为空操作。
+ */
+async function scrollTurnIntoView(markerLocator, fallbackRatio) {
+  await expect.poll(async () => markerLocator.evaluate((markerEl, ratio) => {
+    let scroller = null;
+    let fallbackScroller = null;
+    let cur = markerEl.parentElement;
+    while (cur && cur !== document.documentElement) {
+      const oy = window.getComputedStyle(cur).overflowY;
+      const isScrollable = (oy === 'auto' || oy === 'scroll' || oy === 'overlay')
+        && cur.scrollHeight > cur.clientHeight + 20;
+      if (isScrollable) {
+        if (!fallbackScroller) fallbackScroller = cur;
+        if (cur.scrollHeight > cur.clientHeight + 200) {
+          scroller = cur;
+          break;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    scroller = scroller || fallbackScroller || document.scrollingElement || document.documentElement;
+
+    const isRoot = scroller === document.documentElement || scroller === document.body;
+    const scrollerRect = isRoot
+      ? { top: 0, bottom: window.innerHeight, height: window.innerHeight }
+      : scroller.getBoundingClientRect();
+
+    const hasBox = (r) => Boolean(r && r.width > 0 && r.height > 0);
+    const inViewport = (r) => hasBox(r) && r.bottom > scrollerRect.top && r.top < scrollerRect.bottom;
+
+    // 向上查找 content-visibility 宿主（宿主自身参与外层容器布局，后代在 WebKit 下可能被跳过）
+    let cvHost = null;
+    let sizedAncestor = null;
+    let node = markerEl;
+    while (node && node !== scroller && node !== document.body) {
+      const cv = window.getComputedStyle(node).contentVisibility;
+      if (cv === 'auto' || cv === 'hidden') cvHost = node;
+      if (!sizedAncestor && node !== markerEl) {
+        const nr = node.getBoundingClientRect();
+        if (hasBox(nr) && nr.height < scroller.scrollHeight * 0.5) sizedAncestor = node;
+      }
+      node = node.parentElement;
+    }
+
+    const cvRect = cvHost ? cvHost.getBoundingClientRect() : null;
+    const mRect = markerEl.getBoundingClientRect();
+
+    if (inViewport(mRect) && (!cvHost || inViewport(cvRect))) {
+      return true;
+    }
+
+    let anchorRect = null;
+    if (cvHost && hasBox(cvRect) && !inViewport(cvRect)) {
+      anchorRect = cvRect;
+    } else if (hasBox(mRect)) {
+      anchorRect = mRect;
+    } else if (cvHost && hasBox(cvRect)) {
+      anchorRect = cvRect;
+    } else if (sizedAncestor) {
+      anchorRect = sizedAncestor.getBoundingClientRect();
+    }
+
+    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    const beforeTop = isRoot ? window.scrollY : scroller.scrollTop;
+    const desiredY = scrollerRect.top + scrollerRect.height * 0.35;
+    let targetTop;
+
+    if (hasBox(anchorRect)) {
+      const delta = anchorRect.top - desiredY;
+      targetTop = Math.max(0, Math.min(maxScroll, beforeTop + delta));
+    } else {
+      targetTop = Math.round(maxScroll * ratio);
+    }
+
+    const scrollToY = (y) => {
+      if (isRoot) window.scrollTo(0, y);
+      else scroller.scrollTop = y;
+    };
+
+    if (Math.abs(targetTop - beforeTop) >= 1) {
+      scrollToY(targetTop);
+    } else if (cvHost && !inViewport(cvRect)) {
+      const fallbackTop = Math.round(maxScroll * ratio);
+      if (Math.abs(fallbackTop - beforeTop) >= 1) scrollToY(fallbackTop);
+    }
+    return false;
+  }, fallbackRatio), {
+    timeout: 10_000,
+    intervals: [80, 120, 150, 200],
+    message: `滚动对话容器使目标轮次进入可视区失败（目标比例 ${fallbackRatio}）`,
+  }).toBe(true);
+}
+
+/**
  * 在长会话中结合轮次标记上下文与卡片语义，定位指定轮次的内联图片并检查可见与解码状态。
  */
 async function probeTurnImageState(markerLocator, turnNum) {
@@ -439,9 +536,9 @@ test('T24 [B24] 32 轮长会话屏外零探测、滚入即触发无死锁，以�
   ).toBeLessThanOrEqual(18);
 
   // 依次滚动至顶部（turn-01）、中部（turn-16）与底部（turn-32），验证滚入即自动触发完整显示且绝不死锁
-  for (const [label, turnNum] of [['顶部', '01'], ['中部', '16'], ['底部', '32']]) {
+  for (const [label, turnNum, fallbackRatio] of [['顶部', '01', 0], ['中部', '16', 0.5], ['底部', '32', 1]]) {
     const marker = page.getByText(`R343_LONG_MARKER_${turnNum}`, { exact: false }).first();
-    await marker.scrollIntoViewIfNeeded();
+    await scrollTurnIntoView(marker, fallbackRatio);
     await expect(marker, `${label}第 ${turnNum} 轮文本应可见`).toBeVisible({ timeout: 10_000 });
     await expect.poll(
       () => probedTurns.has(turnNum),
