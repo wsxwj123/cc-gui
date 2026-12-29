@@ -86,15 +86,22 @@ export function useAtomicIconGroup(containerRef, deps = [], options = {}) {
     };
 
     evaluate(true);
+    let rafId = 0;
     const onResizeEnd = () => evaluate(true);
     const ro = new ResizeObserver(() => {
       if (typeof document !== 'undefined' && document.documentElement?.hasAttribute('data-cgui-resizing')) return;
-      evaluate(true);
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (typeof document !== 'undefined' && document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+        evaluate(true);
+      });
     });
     ro.observe(availEl);
     if (availEl !== groupEl) ro.observe(groupEl);
     window.addEventListener('cgui:resize-end', onResizeEnd);
     return () => {
+      if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
       window.removeEventListener('cgui:resize-end', onResizeEnd);
     };

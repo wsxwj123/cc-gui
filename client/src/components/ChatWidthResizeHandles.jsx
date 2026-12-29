@@ -107,9 +107,15 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     };
 
     syncOverlayGeometry();
+    let syncRaf = 0;
     const onResizingGuardedSync = () => {
       if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
-      syncOverlayGeometry();
+      if (syncRaf) cancelAnimationFrame(syncRaf);
+      syncRaf = requestAnimationFrame(() => {
+        syncRaf = 0;
+        if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+        syncOverlayGeometry();
+      });
     };
     const scrollEl = scrollContainerRef?.current;
     const colEl = colRef.current;
@@ -122,6 +128,7 @@ const ChatWidthResizeHandles = React.memo(function ChatWidthResizeHandles({ scro
     window.addEventListener('resize', onResizingGuardedSync);
     window.addEventListener('cgui:resize-end', syncOverlayGeometry);
     return () => {
+      if (syncRaf) cancelAnimationFrame(syncRaf);
       ro?.disconnect();
       window.removeEventListener('resize', onResizingGuardedSync);
       window.removeEventListener('cgui:resize-end', syncOverlayGeometry);

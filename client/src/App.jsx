@@ -2068,6 +2068,9 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
     let ro = null;
     let raf = 0;
     let el = null;
+    let measureRaf = 0;
+    let lastLeft = null;
+    let lastW = null;
     const measure = () => {
       if (document.documentElement.hasAttribute('data-cgui-resizing')) return;
       const target = el && el.offsetWidth > 0 ? el : mainStageRef.current;
@@ -2077,25 +2080,42 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
       for (let node = target; node && node !== appRoot; node = node.offsetParent) {
         left += node.offsetLeft || 0;
       }
+      const nextLeft = Math.round(left);
+      const nextW = Math.round(target.offsetWidth);
       const s = document.documentElement.style;
-      s.setProperty('--content-left', Math.round(left) + 'px');
-      s.setProperty('--content-w', Math.round(target.offsetWidth) + 'px');
+      if (nextLeft !== lastLeft) {
+        lastLeft = nextLeft;
+        s.setProperty('--content-left', nextLeft + 'px');
+      }
+      if (nextW !== lastW) {
+        lastW = nextW;
+        s.setProperty('--content-w', nextW + 'px');
+      }
+    };
+    const scheduleMeasure = () => {
+      if (document.documentElement.hasAttribute('data-cgui-resizing')) return;
+      if (measureRaf) cancelAnimationFrame(measureRaf);
+      measureRaf = requestAnimationFrame(() => {
+        measureRaf = 0;
+        measure();
+      });
     };
     const attach = () => {
       el = document.querySelector('[data-cgui-pane-split]');
       if (!el && !mainStageRef.current) { raf = requestAnimationFrame(attach); return; }
       measure();
-      ro = new ResizeObserver(measure);
+      ro = new ResizeObserver(scheduleMeasure);
       if (el) ro.observe(el);
       if (mainStageRef.current && mainStageRef.current !== el) ro.observe(mainStageRef.current);
     };
     attach();
-    window.addEventListener('resize', measure);
+    window.addEventListener('resize', scheduleMeasure);
     window.addEventListener('cgui:resize-end', measure);
     return () => {
       cancelAnimationFrame(raf);
+      if (measureRaf) cancelAnimationFrame(measureRaf);
       if (ro) ro.disconnect();
-      window.removeEventListener('resize', measure);
+      window.removeEventListener('resize', scheduleMeasure);
       window.removeEventListener('cgui:resize-end', measure);
       const s = document.documentElement.style;
       s.removeProperty('--content-left');
@@ -6028,6 +6048,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     }
     const el = singleChatEl;
     let lastW = 0;
+    let paneWRaf = 0;
     const syncPaneW = () => {
       // r340: 拖拽期间跳过 --cgui-pane-w 写入，避免拖 1px 引发长会话二次全树重排；松手由 cgui:resize-end 一次性同步。
       if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
@@ -6037,17 +6058,26 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         setPersistentLiveRule(RESIZE_SLOTS.SINGLE_CHAT_PANE_W, '--cgui-pane-w', `${w}px`);
       }
     };
+    const scheduleSyncPaneW = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      if (paneWRaf) cancelAnimationFrame(paneWRaf);
+      paneWRaf = requestAnimationFrame(() => {
+        paneWRaf = 0;
+        syncPaneW();
+      });
+    };
     syncPaneW();
     let ro = null;
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(syncPaneW);
+      ro = new ResizeObserver(scheduleSyncPaneW);
       ro.observe(el);
     }
-    window.addEventListener('resize', syncPaneW);
+    window.addEventListener('resize', scheduleSyncPaneW);
     window.addEventListener('cgui:resize-end', syncPaneW);
     return () => {
+      if (paneWRaf) cancelAnimationFrame(paneWRaf);
       ro?.disconnect();
-      window.removeEventListener('resize', syncPaneW);
+      window.removeEventListener('resize', scheduleSyncPaneW);
       window.removeEventListener('cgui:resize-end', syncPaneW);
       clearLiveSlots([RESIZE_SLOTS.SINGLE_CHAT_PANE_W]);
     };
@@ -6153,18 +6183,36 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   }, []);
   useEffect(() => {
     if (!scrollShellEl || !paneShellEl) return undefined;
+    let rafId = 0;
+    let lastH = 0;
     const sync = () => {
       const h = Math.round(scrollShellEl.clientHeight || 0);
-      if (h > 0) paneShellEl.style.setProperty('--cgui-scroll-area-h', `${h}px`);
+      if (h > 0 && h !== lastH) {
+        lastH = h;
+        paneShellEl.style.setProperty('--cgui-scroll-area-h', `${h}px`);
+      }
+    };
+    const scheduleSync = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        sync();
+      });
     };
     sync();
     if (typeof ResizeObserver === 'undefined') {
-      window.addEventListener('resize', sync);
-      return () => window.removeEventListener('resize', sync);
+      window.addEventListener('resize', scheduleSync);
+      return () => {
+        if (rafId) cancelAnimationFrame(rafId);
+        window.removeEventListener('resize', scheduleSync);
+      };
     }
-    const ro = new ResizeObserver(sync);
+    const ro = new ResizeObserver(scheduleSync);
     ro.observe(scrollShellEl);
-    return () => ro.disconnect();
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
   }, [scrollShellEl, paneShellEl]);
   // 渐进挂载:挂载集合变化(向上补齐 / 搜索期开关 / 跳转)**之前**读一次 scrollHeight。
   // ref 化是为了让更早注册的 effect(会话内检索的 Cmd+F / cgui:open-search 监听)也能调用它。

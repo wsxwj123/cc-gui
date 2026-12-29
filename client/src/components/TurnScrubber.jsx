@@ -164,16 +164,23 @@ export default function TurnScrubber({ containerRef, turns, onNavigate, onJumpTo
 
   useEffect(() => {
     const el = containerRef.current;
-    if (!el) return;
+    if (!el) return undefined;
+    let rafId = 0;
     const onObs = () => {
       if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
-      measure();
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+        measure();
+      });
     };
     const ro = new ResizeObserver(onObs);
     ro.observe(el);
     window.addEventListener('resize', onObs);
     window.addEventListener('cgui:resize-end', measure);
     return () => {
+      if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
       window.removeEventListener('resize', onObs);
       window.removeEventListener('cgui:resize-end', measure);

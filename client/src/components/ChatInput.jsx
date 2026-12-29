@@ -940,18 +940,34 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
   useEffect(() => {
     const shell = composerColRef.current?.closest?.('[data-cgui-pane-shell]');
     if (!shell) return undefined;
+    let rafId = 0;
+    let lastVal = null;
     const syncPad = () => {
       const h = drawerStackRef.current ? Math.round(drawerStackRef.current.offsetHeight || 0) : 0;
-      shell.style.setProperty('--cgui-drawer-pad-b', h > 0 ? `${h + 12}px` : '0px');
+      const next = h > 0 ? `${h + 12}px` : '0px';
+      if (next === lastVal) return;
+      lastVal = next;
+      shell.style.setProperty('--cgui-drawer-pad-b', next);
+    };
+    const scheduleSyncPad = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        syncPad();
+      });
     };
     syncPad();
     const stackEl = drawerStackRef.current;
     if (!stackEl || typeof ResizeObserver === 'undefined') {
-      return () => { shell.style.setProperty('--cgui-drawer-pad-b', '0px'); };
+      return () => {
+        if (rafId) cancelAnimationFrame(rafId);
+        shell.style.setProperty('--cgui-drawer-pad-b', '0px');
+      };
     }
-    const ro = new ResizeObserver(syncPad);
+    const ro = new ResizeObserver(scheduleSyncPad);
     ro.observe(stackEl);
     return () => {
+      if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
       shell.style.setProperty('--cgui-drawer-pad-b', '0px');
     };

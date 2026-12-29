@@ -228,17 +228,30 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
     if (!open) return undefined;
     const el = drawerRef.current;
     if (!el) return undefined;
+    let rafId = 0;
     const check = () => {
       if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
       const w = el.clientWidth || 0;
-      if (w > 0) setIsNarrow(w < 560);
+      if (w > 0) {
+        const next = w < 560;
+        setIsNarrow((prev) => (prev === next ? prev : next));
+      }
+    };
+    const scheduleCheck = () => {
+      if (document.documentElement?.hasAttribute('data-cgui-resizing')) return;
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        check();
+      });
     };
     check();
     if (typeof ResizeObserver === 'undefined') return undefined;
-    const ro = new ResizeObserver(check);
+    const ro = new ResizeObserver(scheduleCheck);
     ro.observe(el);
     window.addEventListener('cgui:resize-end', check);
     return () => {
+      if (rafId) cancelAnimationFrame(rafId);
       ro.disconnect();
       window.removeEventListener('cgui:resize-end', check);
     };
