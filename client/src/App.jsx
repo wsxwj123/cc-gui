@@ -182,7 +182,7 @@ import { HomeSeasonalScene } from './components/HomeSeasonalScene.jsx';
 import { HomePoetryBar } from './components/HomePoetryBar.jsx';
 import { detectLocalSeasonAndTod } from './data/homePoetry.js';
 import { ProcessPanel } from './components/ProcessPanel.jsx';
-import { SettingsPanel, ChatBackgroundCard, normalizeSettingsTab } from './components/SettingsPanel.jsx';
+import { SettingsPanel, ChatBackgroundCard, normalizeSettingsTab, inferExtensionsSubTab } from './components/SettingsPanel.jsx';
 import { SettingsModalShell } from './components/SettingsModalShell.jsx';
 import { useBoundaryDrag, resetAllLayoutDims, getPaneWeightsDim, setPaneWeightsDim, showDragBadge, hideDragBadge, SplitPane } from './hooks/useBoundaryDrag.js';
 import { SidebarUpdateControl, MobileUpdateModalHost } from './components/SidebarUpdateControl.jsx';
@@ -1942,7 +1942,7 @@ function useIsMobile() {
   return isMobile;
 }
 
-function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, settingsOpen = false, onToggleSettings = null, isMobile, onNewChat = null, updateNotice = null, jumpToUpdate = null, attentionCount = 0, renderDesktopTopbar = null }) {
+function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPanel, settingsOpen = false, activeSettingsTab = null, activeSettingsSection = null, onToggleSettings = null, isMobile, onNewChat = null, updateNotice = null, jumpToUpdate = null, attentionCount = 0, renderDesktopTopbar = null }) {
   const sidebarRef = useRef(null);
   const rightShellRef = useRef(null);
   const isMacPlatform = useMemo(() => (
@@ -2194,6 +2194,8 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
       pinned={pinnedPanels}
       rightPanel={rightPanel}
       settingsOpen={settingsOpen}
+      activeSettingsTab={settingsOpen ? activeSettingsTab : null}
+      activeSettingsSection={settingsOpen ? activeSettingsSection : null}
       onTogglePanel={toggleRightPanel}
       onToggleSettings={onToggleSettings}
       onNewChat={onNewChat}
@@ -2212,6 +2214,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
             <aside
               ref={sidebarRef}
               data-cgui="sidebar"
+              data-tour="section-sidebar"
               style={{ width: sidebarWidth }}
               className="sidebar-flank shrink-0 flex flex-col overflow-hidden"
             >
@@ -2256,6 +2259,8 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                 onReorder={reorderPinned}
                 onReset={resetPinned}
                 rightPanel={rightPanel}
+                activeSettingsTab={settingsOpen ? activeSettingsTab : null}
+                activeSettingsSection={settingsOpen ? activeSettingsSection : null}
                 onTogglePanel={toggleRightPanel}
                 panelStatusMap={panelStatusMap}
               />
@@ -2295,6 +2300,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
             >
               {/* 始终保持 SplitMain 挂载（扩大主区时以 display:none 保活会话草稿、流状态与滚动位置） */}
               <main
+                data-tour="section-main-chat"
                 className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden"
                 style={budget.expanded ? { display: 'none' } : undefined}
               >
@@ -2334,6 +2340,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                   <div
                     ref={rightShellRef}
                     data-testid="right-panel-shell"
+                    data-tour="section-right-panel"
                     data-panel-mode={budget.expanded ? 'expanded' : budget.rightOverlay ? 'overlay' : 'docked'}
                     style={
                       budget.expanded
@@ -17841,18 +17848,17 @@ function WorktreeNoticeBanner() {
   );
 }
 
-// r349 M2: 独立 ShortcutsPanel 模态已淘汰，快捷键速查已迁入居中悬浮设置中心「快捷键」页（Cmd/Ctrl+/ 直达）。
-// 表 1 兼容路由：原管理类 PANEL_MAP 9 项统一分流至居中悬浮设置中心对应分类。
+// r352 M4: 7 项边聊边看画布直开右侧并排工作区（含 automations），5 项管理配置快捷入口 + 兼容旧键直达居中悬浮设置中心
 const SETTINGS_CENTER_PANEL_ROUTES = Object.freeze({
   settings: { tab: null },
+  extensions: { tab: 'extensions' },
   agents: { tab: 'agents' },
   usage: { tab: 'usage' },
   processes: { tab: 'runtime', section: 'set-processes' },
-  mcp: { tab: 'mcp' },
-  skills: { tab: 'plugins', subTab: 'skills' },
-  market: { tab: 'plugins', subTab: 'market' },
+  mcp: { tab: 'extensions', subTab: 'mcp' },
+  skills: { tab: 'extensions', subTab: 'skills' },
+  market: { tab: 'extensions', subTab: 'plugins' },
   memory: { tab: 'memory', section: 'set-memory' },
-  automations: { tab: 'automations', section: 'set-automations' },
 });
 
 // r319: 跨分屏共享的按 sessionId 键控本端写入时间戳（上限 200 条），避免多窗格同开或收尾刷新触发外部写入误报
@@ -18006,32 +18012,66 @@ export default function App() {
   // r194:顶栏会话名按编号取已加载列表里最新的那一项解析(与侧栏同口径;headerPane 可能只有编号或是旧快照)。
   // 选择器返回字符串,改名、自动标题生成、列表刷新后都跟着变(U6:顶栏也要跟随 AI 自动标题)。
   const headerPaneTitle = useStore((s) => (headerPane ? resolveLatestSessionTitle(s, headerPane) : ''));
-  // r349 M2: 居中悬浮设置中心单一事实源（桌面 1020×680 居中，移动端全屏）
+  // r349/r352: 居中悬浮设置中心单一事实源（含脏态守卫单入口与活动 section 跟踪）
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [settingsModalTab, setSettingsModalTab] = useState(null);
   const [settingsModalSubTab, setSettingsModalSubTab] = useState(null);
+  const [settingsModalSection, setSettingsModalSection] = useState(null);
   const [settingsProviderEditId, setSettingsProviderEditId] = useState(null);
   const settingsModalOpenRef = useRef(false);
   settingsModalOpenRef.current = settingsModalOpen;
   const settingsModalTabRef = useRef(null);
   settingsModalTabRef.current = settingsModalTab;
+  const settingsDirtyGuardRef = useRef(null);
+
+  const runWithSettingsDirtyGuard = useCallback(async (nextAction) => {
+    const guard = settingsDirtyGuardRef.current;
+    if (typeof guard === 'function') {
+      const ok = await guard();
+      if (!ok) return false;
+    }
+    nextAction?.();
+    return true;
+  }, []);
+
+  const closeSettingsCenter = useCallback(() => {
+    if (!settingsModalOpenRef.current) return;
+    void runWithSettingsDirtyGuard(() => {
+      setSettingsModalOpen(false);
+      setSettingsProviderEditId(null);
+      setSettingsModalSection(null);
+    });
+  }, [runWithSettingsDirtyGuard]);
 
   const openSettingsCenter = useCallback((tab = null, { subTab = null, section = null, editId = null, toggle = false } = {}) => {
     const resolvedTab = tab !== null && tab !== undefined ? normalizeSettingsTab(tab) : null;
+    const resolvedSub = inferExtensionsSubTab(tab, subTab);
     if (toggle && settingsModalOpenRef.current && (!resolvedTab || settingsModalTabRef.current === resolvedTab)) {
-      setSettingsModalOpen(false);
-      setSettingsProviderEditId(null);
+      closeSettingsCenter();
       return;
     }
-    if (resolvedTab) setSettingsModalTab(resolvedTab);
-    setSettingsModalSubTab(subTab || null);
-    setSettingsProviderEditId(editId || null);
-    setSettingsModalOpen(true);
-    if (section || resolvedTab) {
-      window.__cguiSettingsJump = section && !resolvedTab ? section : { section, tab: resolvedTab || undefined };
-      window.dispatchEvent(new CustomEvent('cgui:settings-jump', { detail: { section, tab: resolvedTab || undefined } }));
+    const performOpen = () => {
+      if (resolvedTab) setSettingsModalTab(resolvedTab);
+      setSettingsModalSubTab(resolvedSub || null);
+      setSettingsModalSection(section || null);
+      setSettingsProviderEditId(editId || null);
+      setSettingsModalOpen(true);
+      if (section || resolvedTab || resolvedSub) {
+        const detail = {
+          section: section || undefined,
+          tab: resolvedTab || undefined,
+          subTab: resolvedSub || undefined,
+        };
+        window.__cguiSettingsJump = detail;
+        window.dispatchEvent(new CustomEvent('cgui:settings-jump', { detail }));
+      }
+    };
+    if (settingsModalOpenRef.current && resolvedTab && resolvedTab !== settingsModalTabRef.current) {
+      void runWithSettingsDirtyGuard(performOpen);
+      return;
     }
-  }, []);
+    performOpen();
+  }, [closeSettingsCenter, runWithSettingsDirtyGuard]);
 
   const lastCanvasPanelRef = useRef('files');
   const [rightPanel, setRightPanelRaw] = useState(() => {
@@ -18196,6 +18236,7 @@ export default function App() {
   useEffect(() => {
     const onKey = (e) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (e.key === 'n' || e.key === 'N')) {
+        if (settingsModalOpenRef.current) { e.preventDefault(); return; }
         const st = useStore.getState();
         const idx = st.activeTabIndex || 0;
         const sel = (st.paneSessions && st.paneSessions[idx]) || st.selectedSession;
@@ -18300,11 +18341,13 @@ export default function App() {
       }
       if (meta && !e.shiftKey && !e.altKey && String(e.key || '').toLowerCase() === 'j') {
         e.preventDefault();
+        if (settingsModalOpenRef.current) return;
         setRightPanel((cur) => (cur ? null : (lastCanvasPanelRef.current || 'files')));
         return;
       }
       if (meta && !e.shiftKey && !e.altKey && e.key === '\\') {
         e.preventDefault();
+        if (settingsModalOpenRef.current) return;
         const st = useStore.getState();
         st.setPaneCount((st.paneCount || 1) > 1 ? 1 : 2);
         return;
@@ -18557,8 +18600,9 @@ export default function App() {
     return () => window.removeEventListener('cgui:tour-ensure-draft', onEnsureDraft);
   }, []);
 
-  // r349 §3.1: Cmd/Ctrl+1..9 快捷键直达（移除易与浏览器缩放冲突的 Cmd/Ctrl+0）：
-  // 1 文件 · 2 终端 · 3 审查 · 4 向上会话监控抽屉 · 5 自定义 Agent · 6 用量 · 7 环境与进程 · 8 MCP · 9 插件与技能
+  // r349/r352: Cmd/Ctrl+1..9 快捷键直达与设置开启期边界：
+  // 1 文件 · 2 终端 · 3 审查 · 4 向上会话监控抽屉（设置开启期拦截不穿透）
+  // 5 自定义 Agent · 6 用量 · 7 环境与进程 · 8 扩展·MCP · 9 扩展·技能（设置开启期走脏态守卫切分类）
   useEffect(() => {
     const digitRoutes = {
       '1': { kind: 'panel', id: 'files' },
@@ -18568,8 +18612,8 @@ export default function App() {
       '5': { kind: 'settings', tab: 'agents' },
       '6': { kind: 'settings', tab: 'usage' },
       '7': { kind: 'settings', tab: 'runtime', section: 'set-processes' },
-      '8': { kind: 'settings', tab: 'mcp' },
-      '9': { kind: 'settings', tab: 'plugins', subTab: 'skills' },
+      '8': { kind: 'settings', tab: 'extensions', subTab: 'mcp' },
+      '9': { kind: 'settings', tab: 'extensions', subTab: 'skills' },
     };
     const onKey = (e) => {
       if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey) return;
@@ -18578,10 +18622,13 @@ export default function App() {
       const route = digitRoutes[e.key];
       if (!route) return;
       e.preventDefault();
+      if (route.kind === 'settings') {
+        openSettingsCenter(route.tab, { subTab: route.subTab || null, section: route.section || null });
+        return;
+      }
+      if (settingsModalOpenRef.current) return;
       if (route.kind === 'monitor') {
         window.dispatchEvent(new CustomEvent('cgui:toggle-session-monitor'));
-      } else if (route.kind === 'settings') {
-        openSettingsCenter(route.tab, { subTab: route.subTab || null, section: route.section || null });
       } else {
         setRightPanel((cur) => (cur === route.id ? null : route.id));
       }
@@ -19720,7 +19767,7 @@ export default function App() {
   const settingsModalNode = (
     <SettingsModalShell
       open={settingsModalOpen}
-      onClose={() => { setSettingsModalOpen(false); setSettingsProviderEditId(null); }}
+      onClose={closeSettingsCenter}
       isMobile={isMobile}
     >
       <SettingsPanel
@@ -19729,11 +19776,24 @@ export default function App() {
         providerEditId={settingsProviderEditId}
         isMobile={isMobile}
         renderAppearance={(props) => <ThemeAppearanceBody {...props} />}
-        renderProvider={(props) => <ProviderManager {...props} />}
-        onOpenGuide={() => { setSettingsModalOpen(false); setTourModal(true); setTourOpen(true); }}
-        onOpenAutomationSession={(run) => {
-          setSettingsModalOpen(false);
-          openAutomationSession(run);
+        renderProvider={(props) => <ProviderManager {...props} dirtyGuardRef={settingsDirtyGuardRef} />}
+        onActiveTabChange={(nextTab, nextSection) => {
+          setSettingsModalTab(nextTab);
+          setSettingsModalSection(nextSection || null);
+        }}
+        beforeTabChange={(nextAction) => runWithSettingsDirtyGuard(nextAction)}
+        onOpenGuide={() => {
+          void runWithSettingsDirtyGuard(() => {
+            setSettingsModalOpen(false);
+            setTourModal(true);
+            setTourOpen(true);
+          });
+        }}
+        onOpenAutomationsCanvas={() => {
+          void runWithSettingsDirtyGuard(() => {
+            setSettingsModalOpen(false);
+            setRightPanel('automations');
+          });
         }}
       />
     </SettingsModalShell>
@@ -19806,7 +19866,7 @@ export default function App() {
   }
 
   const renderDesktopTopbar = ({ collapsedControls }) => (
-    <header ref={topbarRef} data-cgui="topbar" className="glass-bar h-[var(--cgui-topbar-h)] min-h-[var(--cgui-topbar-h)] px-3 flex items-center gap-2 flex-nowrap overflow-hidden shrink-0 relative z-40">
+    <header ref={topbarRef} data-cgui="topbar" data-tour="section-topbar" className="glass-bar h-[var(--cgui-topbar-h)] min-h-[var(--cgui-topbar-h)] px-3 flex items-center gap-2 flex-nowrap overflow-hidden shrink-0 relative z-40">
       {collapsedControls}
 
       <div
@@ -19882,6 +19942,8 @@ export default function App() {
         rightPanel={rightPanel}
         setRightPanel={setRightPanel}
         settingsOpen={settingsModalOpen}
+        activeSettingsTab={settingsModalTab}
+        activeSettingsSection={settingsModalSection}
         onToggleSettings={() => openSettingsCenter(null, { toggle: true })}
         isMobile={isMobile}
         onNewChat={startDesktopNewChat}

@@ -277,7 +277,7 @@ export function SettingsProjectsTab({
             <div className="flex items-center gap-2 flex-wrap">
               <button
                 type="button"
-                onClick={() => onJumpTab?.('mcp')}
+                onClick={() => onJumpTab?.('extensions', 'mcp')}
                 className="h-7 px-2.5 rounded-control border border-canvas-deep text-[0.75rem] font-body text-ink-soft hover:text-ink cg-hover inline-flex items-center gap-1.5"
               >
                 <Wrench size={12} />
