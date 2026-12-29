@@ -1,8 +1,10 @@
 import React, { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Activity, ChevronRight, Columns2, Plus, Square, Terminal, X, Loader2 } from './Icon.jsx';
+import { Activity, ChevronRight, Columns2, Plus, Square, Terminal, Trash2, X, Loader2 } from './Icon.jsx';
 import { useStore } from '../stores/sessionStore.js';
 import { computeTokenRate, formatTokenRate } from '../utils/tokenRate.js';
 import { completionTracker, getDotsVersion, subscribeDots } from '../utils/sessionDots.js';
+import { confirmDialog } from '../utils/confirmDialog.jsx';
+import { deleteSessionPermanently } from '../utils/sessionDelete.js';
 import {
   buildArchivedSessionIdSet,
   createSessionMonitorState,
@@ -298,6 +300,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
   }, [sessionId, paneSessions, tabIndex, selectedSession, sessionsByProject, sessions]);
 
   const scopeKey = sessionId || '__empty__';
+  const [deletingBranchIds, setDeletingBranchIds] = useState(() => new Set());
   const [groupState, setGroupState] = useState(() => {
     const existing = mapRef.current.get(scopeKey);
     const initial = existing
@@ -464,6 +467,61 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
       { sourcePaneIndex: tabIndex ?? 0, projectHash },
     );
     onClose?.();
+  };
+
+  // r352 M12: 监控抽屉直接删除支线会话（Fail-Closed 门禁 + 二次确认 + 行级防连点 + 零假删）
+  const isRestricted = typeof window !== 'undefined' && window.__cguiRemoteAuth?.isLocal !== true;
+
+  const handleDeleteBranch = async (branch) => {
+    if (isRestricted || !branch?.sessionId) return;
+    const sid = branch.sessionId;
+    if (deletingBranchIds.has(sid)) return;
+    const projectHash = branch.projectHash || currentSessionObj?.projectHash || selfBranchMeta?.projectHash || '';
+    if (!projectHash) {
+      confirmDialog('无法识别该支线所属工作区，暂不可删除。', { confirmText: '知道了' });
+      return;
+    }
+    const title = resolveBranchTitle(branch);
+    const running = isBranchRunning(sid);
+    const msg = [
+      `确认永久删除支线会话「${title}」？`,
+      '删除后不可恢复。',
+      running ? '该支线正在运行，删除将一并停止当前任务。' : '',
+    ].filter(Boolean).join('\n');
+    const confirmed = await confirmDialog(msg, {
+      danger: true,
+      confirmText: '确认删除',
+      cancelText: '取消',
+    });
+    if (!confirmed) return;
+
+    setDeletingBranchIds((prev) => {
+      const next = new Set(prev);
+      next.add(sid);
+      return next;
+    });
+    try {
+      const res = await deleteSessionPermanently(
+        {
+          sessionId: sid,
+          projectHash,
+          parentSessionId: branch.parentSessionId || sessionId || null,
+        },
+        {
+          fallbackToParent: true,
+        },
+      );
+      if (!res.ok) {
+        confirmDialog(`删除支线会话失败：${res.error || '未知错误'}`, { confirmText: '知道了' });
+      }
+    } finally {
+      setDeletingBranchIds((prev) => {
+        if (!prev.has(sid)) return prev;
+        const next = new Set(prev);
+        next.delete(sid);
+        return next;
+      });
+    }
   };
 
   const bothEmpty = sessionAgents.length === 0 && sessionBgTasks.length === 0 && sessionSideBranches.length === 0;
@@ -720,6 +778,21 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                         <Columns2 size={14} />
                         <span>分屏</span>
                       </button>
+                      {!isRestricted && (
+                        <button
+                          type="button"
+                          data-testid="monitor-side-branch-delete"
+                          disabled={deletingBranchIds.has(branch.sessionId)}
+                          onClick={() => { void handleDeleteBranch(branch); }}
+                          className="h-6 px-1.5 rounded border border-canvas-deep bg-canvas text-[var(--fs-meta)] font-body text-ink-muted hover:text-[var(--cg-err-ink)] hover:border-[var(--cg-err-border)] disabled:opacity-45 transition-colors inline-flex items-center justify-center"
+                          title="永久删除该支线会话"
+                          aria-label={`删除支线 ${title}`}
+                        >
+                          {deletingBranchIds.has(branch.sessionId)
+                            ? <Loader2 size={14} className="animate-spin" />
+                            : <Trash2 size={14} />}
+                        </button>
+                      )}
                     </div>
                   </div>
                 );

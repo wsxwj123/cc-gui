@@ -54,6 +54,11 @@ import {
   getShowWorktreeProjects,
   setShowWorktreeProjects,
 } from '../utils/worktreePrefs.js';
+import {
+  deleteSessionPermanently,
+  registerPendingUndoCanceller,
+  cancelPendingUndo,
+} from '../utils/sessionDelete.js';
 
 const SidebarSearchBox = React.memo(function SidebarSearchBox({ value, onChange }) {
   return (
@@ -1143,59 +1148,15 @@ export function UnifiedSidebar() {
   const pendingDeletesRef = useRef([]);
   pendingDeletesRef.current = pendingDeletes;
 
-  const stopSessionProcs = async (sessionId) => {
-    try {
-      const list = async () => {
-        const d = await fetch('/api/agents/active').then((r) => r.json());
-        return (d.agents || []).filter((a) => a.kind === 'chat-process' && a.sessionId === sessionId && a.stoppable === true);
-      };
-      const procs = await list();
-      if (!procs.length) return;
-      await Promise.allSettled(procs.map((a) => fetch(`/api/chat/${a.pid}/stop`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hard: true }) })));
-      for (let i = 0; i < 12; i++) {
-        await new Promise((r) => setTimeout(r, 500));
-        if ((await list().catch(() => [])).length === 0) break;
-      }
-      finalizeSessionAgents(sessionId);
-    } catch {}
-  };
   const reallyDelete = async (session) => {
-    try {
-      await stopSessionProcs(session.sessionId);
-      const r = await fetch(
-        `/api/sessions/${session.sessionId}?projectHash=${encodeURIComponent(session.projectHash)}`,
-        { method: 'DELETE' },
-      );
-      if (!r.ok) { const e = await r.json().catch(() => ({})); confirmDialog('删除失败：' + (e.error || r.status)); return; }
-      useStore.getState().clearSessionStopped?.(session.sessionId);
-      useStore.getState().clearQueue?.(session.sessionId);
-      // r149 S5:会话删了,它的输入历史键一并删(原来留着不清,只增不减,是本地存储被占满的来源之一)。
-      removeInputHistory(localStorage, session.sessionId);
-      // 条带折叠:该会话的异常标记(roundStrip)一起清 —— 与上面两条同款"会话没了不留
-      // per-session 态"。放在 DELETE 成功之后(而不是 handleDelete 当下):撤销窗口里会话
-      // 还活着,提前清会把它那轮的撑开态抹掉。撤回/重做等路径**不清**(INTERFACE §B.2:
-      // 判据是时间窗,旧轮时间戳永远早于 since,不需要清理)。
-      useStore.getState().clearRoundAbnormal?.(session.sessionId);
-      // r182:会话删了,它的留存副本一并删(放在 DELETE 成功之后:撤销窗口里会话还活着,副本要留着)。
-      dropRetained(session.sessionId);
-      const curSt = useStore.getState();
-      curSt.removePinnedSessionMeta?.([session.sessionId]);
-      const loadedList = curSt.sessionsByProject?.[session.projectHash];
-      if (Array.isArray(loadedList)) {
-        const updated = loadedList.filter((s) => s?.sessionId !== session.sessionId);
-        useStore.setState((s) => ({
-          sessionsByProject: { ...s.sessionsByProject, [session.projectHash]: updated },
-        }));
-        useStore.getState().syncProjectArchivedCount(session.projectHash, updated);
-        refreshProjectSessions(session.projectHash);
-      } else if (session.archived === true) {
-        curSt.adjustProjectArchivedCount?.(session.projectHash, -1);
-      }
-    } catch (err) {
-      confirmDialog('删除失败：' + err.message);
+    const res = await deleteSessionPermanently(session, {
+      finalizeSessionAgentsFn: finalizeSessionAgents,
+      refreshProjectSessions,
+      fallbackToParent: false,
+    });
+    if (!res.ok) {
+      confirmDialog('删除失败：' + (res.error || '未知错误'));
     }
-    // r196:删成了(队列已清)或删失败(会话还在),都撤掉「正在删除」标记
-    finally { useStore.getState().unmarkSessionDeleting?.(session.sessionId); }
   };
   const handleDelete = (session) => {
     const sid = session.sessionId;
@@ -1224,11 +1185,17 @@ export function UnifiedSidebar() {
         setPendingDeletes((arr) => arr.map((p) => (p.session.sessionId === sid ? { ...p, secondsLeft: left } : p)));
       }
     }, 200);
+    // r352 M12: 向共享删除模块登记撤销取消钩子，监控抽屉立即删除时可自动撤掉侧栏倒计时避免双删撞 404
+    registerPendingUndoCanceller(sid, () => {
+      clearInterval(timer);
+      setPendingDeletes((arr) => arr.filter((p) => p.session.sessionId !== sid));
+    });
     setPendingDeletes((arr) => [...arr, { session, panes: panes2, timer, deadline, secondsLeft: 5 }]);
   };
   const undoDelete = (sid) => {
     const p = pendingDeletesRef.current.find((x) => x.session.sessionId === sid);
     if (!p) return;
+    cancelPendingUndo(sid);
     clearInterval(p.timer);
     setPendingDeletes((arr) => arr.filter((x) => x.session.sessionId !== sid));
     useStore.getState().unmarkSessionDeleting?.(sid); // r196
@@ -1368,35 +1335,17 @@ export function UnifiedSidebar() {
         clearInterval(pending.timer);
         setPendingDeletes((arr) => arr.filter((p) => p.session.sessionId !== sid));
       }
-      const st = useStore.getState();
-      st.markSessionDeleting?.(sid);
-      try {
-        completionTracker.forget(sid);
-        (st.paneSessions || []).forEach((p, i) => {
-          if (p?.sessionId && p.sessionId === sid) {
-            st.setPaneSession(i, null);
-            st.setPaneMessages(i, []);
-          }
-        });
-        await stopSessionProcs(sid);
-        const r = await fetch(
-          `/api/sessions/${encodeURIComponent(sid)}?projectHash=${encodeURIComponent(projectHash)}`,
-          { method: 'DELETE' },
-        );
-        if (!r.ok) {
-          const e = await r.json().catch(() => ({}));
-          throw new Error(e.error || `HTTP ${r.status}`);
-        }
-        const cur = useStore.getState();
-        cur.clearSessionStopped?.(sid);
-        cur.clearQueue?.(sid);
-        removeInputHistory(localStorage, sid);
-        cur.clearRoundAbnormal?.(sid);
-        dropRetained(sid);
-        deletedEntries.push({ sid, projectHash, archived: wasArchived });
-      } finally {
-        useStore.getState().unmarkSessionDeleting?.(sid);
+      const delRes = await deleteSessionPermanently(
+        { sessionId: sid, projectHash, archived: wasArchived },
+        {
+          finalizeSessionAgentsFn: finalizeSessionAgents,
+          fallbackToParent: false,
+        },
+      );
+      if (!delRes.ok) {
+        throw new Error(delRes.error || '删除失败');
       }
+      deletedEntries.push({ sid, projectHash, archived: wasArchived });
     };
     const res = await ms.runDelete(deleteOne, { noun: '个会话', nameOf, sequential: true });
     if (!res) return;
