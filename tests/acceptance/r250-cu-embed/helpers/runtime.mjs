@@ -33,18 +33,24 @@ export async function reloadApp(page) {
   await dismissOverlays(page);
   await expect(page.locator('[data-cgui="panel-dock"]')).toBeVisible({ timeout: 60_000 });
 }
-/** 打开最右侧常驻面板竖轨 →「工具」→ 页签「MCP 服务器」,停在电脑操控卡片。
- *  版式 C(Layout C)起面板坞为常驻 12 面板竖轨([data-cgui="panel-dock"] 内按钮始终可见),不再有折叠开关。 */
+/** 打开居中设置中心 → 独立「电脑操控」选项卡（r352 起电脑操控已彻底移出 MCP，独立归口至设置「电脑操控」）。 */
 export async function openMcpPanel(page) {
   await openApp(page);
-  const dock = page.locator('[data-cgui="panel-dock"]').first();
-  await expect(dock, '最右侧面板竖轨应可见').toBeVisible({ timeout: 15_000 });
-  const btn = dock.getByRole('button', { name: /^工具$/ }).first();
-  await expect(btn, '竖轨里应有「工具」按钮').toBeVisible({ timeout: 15_000 });
-  if ((await btn.getAttribute('aria-pressed')) !== 'true') await btn.click();
-  const tab = page.getByRole('tab', { name: 'MCP 服务器' });
-  await expect(tab, '工具面板应显示「MCP 服务器」页签').toBeVisible({ timeout: 20_000 });
-  if ((await tab.getAttribute('aria-selected')) !== 'true') await tab.click();
+  const panel = page.getByTestId('settings-modal-panel').first();
+  if (!(await panel.isVisible().catch(() => false))) {
+    const settingsBtn = page.getByTestId('sidebar-footer').getByRole('button', { name: /设置/ }).first()
+      .or(page.locator('[data-cgui="settings-btn"]').first());
+    if (await settingsBtn.isVisible().catch(() => false)) {
+      await settingsBtn.click();
+    } else {
+      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+,' : 'Control+,');
+    }
+    await expect(panel, '居中悬浮设置中心应可见').toBeVisible({ timeout: 15_000 });
+  }
+  const cuTab = panel.getByTestId('settings-tab-computer').first()
+    .or(panel.locator('[data-testid^="settings-tab-"], button').filter({ hasText: /^电脑操控$/ }).first());
+  await expect(cuTab, '设置中心应包含独立的「电脑操控」选项卡').toBeVisible({ timeout: 15_000 });
+  await cuTab.click();
   await page.waitForTimeout(300);
 }
 export const TESTID = (id) => `[data-testid="${id}"]`;

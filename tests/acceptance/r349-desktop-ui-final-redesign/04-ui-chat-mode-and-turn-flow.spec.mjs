@@ -92,8 +92,14 @@ test('T07 [B07] 纯聊天模式彻底精简、保留无气泡正文与内联图�
   });
   expect(parseRgba(assistantBg).a, `纯聊天 AI 正文应保持无气泡底色，实测 ${assistantBg}`).toBeLessThanOrEqual(0.05);
 
-  // 打开右侧内置终端并聚焦其内部后按 Ctrl+Shift+C -> 放行给终端复制，绝不误切纯聊天模式
-  await page.getByTestId('quick-panel-term').first().click();
+  // 打开右侧内置终端并聚焦其内部后按 Ctrl+Shift+C -> 放行给终端复制，绝不误切纯聊天模式（r352 默认终端收纳在「更多」）
+  const termQuick = page.getByTestId('quick-panel-term').first();
+  if (await termQuick.isVisible().catch(() => false)) {
+    await termQuick.click();
+  } else {
+    await page.getByTestId('quick-panels-more').first().click();
+    await page.getByTestId('more-panel-term').first().or(page.getByTestId('sidebar-quick-panels').locator('button').filter({ hasText: /^终端$/ }).first()).click();
+  }
   const termRegion = page.locator('[data-cgui="terminal-panel"], .xterm, [data-testid="terminal-container"]').first();
   await expect(termRegion, '点击终端画布须展开内置终端区域').toBeVisible({ timeout: 10_000 });
   await termRegion.click();
@@ -233,13 +239,13 @@ test('T08 [B08] 纯聊天模式下普通工具审批、子代理审批、提问�
   await expect(goalCapsule, '确认清除后活跃目标须退出并在纯聊天模式下隐藏目标胶囊').toBeHidden({ timeout: 10_000 });
 });
 
-test('T09 [B09] 完整研发模式下思考与工具折叠行去前置图标/去箭头、大一档字号（约 13px）且无左侧灰条', async ({ page }) => {
+test('T09 [B09] 完整研发模式下思考与工具合并折叠行去前置图标/去箭头、与正文同步字号（默认 ~14px）且无左侧灰条', async ({ page }) => {
   const sess = srv.seedSession(ws, {
     title: 'T09折叠行样式与字号会话',
     turns: [
       {
-        q: '检验思考块与工具调用折叠行视觉规范',
-        thinking: 'R349_B09_THINKING_BODY 需要确认字体大小升至 13px 且无图标箭头',
+        q: '检验思考块与工具调用合并折叠行视觉规范',
+        thinking: 'R349_B09_THINKING_BODY 需要确认字体大小与正文同步约 14px 且无图标箭头',
         tools: [
           { id: 'toolu_b09_1', name: 'Read', input: { file_path: path.join(ws.cwd, 'README.md') }, result: '# readme' },
           { id: 'toolu_b09_2', name: 'Bash', input: { command: 'echo r349_b09_ok' }, result: 'r349_b09_ok' },
@@ -253,36 +259,28 @@ test('T09 [B09] 完整研发模式下思考与工具折叠行去前置图标/去
   await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'R349_B09_REPLY_DONE' });
   await expect(page.locator('html')).toHaveAttribute('data-chat-mode', 'dev');
 
-  // 定位思考与工具折叠行头部按钮
-  const thinkingHeader = page.getByRole('button', { name: /思考|已思考|Thinking/i }).first();
-  await expect(thinkingHeader, '须展示思考折叠行头部').toBeVisible({ timeout: 10_000 });
+  // r352 契约：思考与工具调用合并为唯一一行折叠头
+  const mergedHeader = page.locator('button').filter({ hasText: /读取|命令|README|Bash|思考|工具|步骤/i }).first();
+  await expect(mergedHeader, '须展示合并思考+工具折叠行头部').toBeVisible({ timeout: 10_000 });
 
-  const toolHeader = page.getByRole('button', { name: /工具|调用|Read|Bash|步骤/i }).first();
-  await expect(toolHeader, '须展示工具折叠行头部').toBeVisible({ timeout: 10_000 });
+  const metrics = await mergedHeader.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return {
+      fontSize: parseFloat(cs.fontSize || '0'),
+      svgCount: el.querySelectorAll('svg').length,
+      borderLeftW: parseFloat(cs.borderLeftWidth || '0'),
+    };
+  });
+  expect(metrics.svgCount, `合并折叠行头部严禁带大脑/扳手/展开箭头图标，实测 SVG 数量=${metrics.svgCount}`).toBe(0);
+  expect(metrics.fontSize, `合并折叠行计算字号应与正文同步约 14px (13..15.5px)，实测 ${metrics.fontSize}px`).toBeGreaterThanOrEqual(13);
+  expect(metrics.fontSize, `合并折叠行计算字号应不超过 15.5px，实测 ${metrics.fontSize}px`).toBeLessThanOrEqual(15.5);
+  expect(metrics.borderLeftW, '收起态合并折叠行不得残留左侧灰条边框').toBeLessThanOrEqual(0.5);
 
-  for (const [label, loc] of [['思考折叠行', thinkingHeader], ['工具折叠行', toolHeader]]) {
-    const metrics = await loc.evaluate((el) => {
-      const cs = getComputedStyle(el);
-      const svgs = el.querySelectorAll('svg');
-      const borderLeftW = parseFloat(cs.borderLeftWidth || '0');
-      return {
-        fontSize: parseFloat(cs.fontSize || '0'),
-        svgCount: svgs.length,
-        borderLeftW,
-        text: (el.textContent || '').trim(),
-      };
-    });
-    expect(metrics.svgCount, `${label}头部严禁再带大脑/扳手/展开箭头图标，实测 SVG 数量=${metrics.svgCount}`).toBe(0);
-    expect(metrics.fontSize, `${label}计算字号应升至约 13px (12.5..14.5px)，实测 ${metrics.fontSize}px`).toBeGreaterThanOrEqual(12.5);
-    expect(metrics.fontSize, `${label}计算字号应不超过 14.5px，实测 ${metrics.fontSize}px`).toBeLessThanOrEqual(14.5);
-    expect(metrics.borderLeftW, `${label}不得残留左侧灰条边框`).toBeLessThanOrEqual(0.5);
-  }
-
-  // 点击思考折叠行可正常展开与收起内部思考正文
-  await thinkingHeader.click();
-  await expect(page.getByText('R349_B09_THINKING_BODY').first(), '点击思考折叠行须展开详情').toBeVisible({ timeout: 8_000 });
-  await thinkingHeader.click();
-  await expect(page.getByText('R349_B09_THINKING_BODY').first(), '再次点击思考折叠行须收起详情').toBeHidden({ timeout: 8_000 });
+  // 点击合并折叠行可正常展开与收起内部思考正文
+  await mergedHeader.click();
+  await expect(page.getByText('R349_B09_THINKING_BODY').first(), '点击合并折叠行须展开思考详情').toBeVisible({ timeout: 8_000 });
+  await mergedHeader.click();
+  await expect(page.getByText('R349_B09_THINKING_BODY').first(), '再次点击合并折叠行须收起详情').toBeHidden({ timeout: 8_000 });
 });
 
 test('T10 [B10] 回复末尾本轮产物条：单产物极简直达与多产物默认折叠展开直达右侧产物面板预览', async ({ page }) => {

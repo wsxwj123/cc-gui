@@ -14,7 +14,7 @@ import {
   test,
   expect,
   MOD_KEY,
-  ALL_18_SETTINGS_TABS,
+  ALL_17_SETTINGS_LABELS,
   allowExpectedConsoleError,
   urlMatchesPath,
   bootApp,
@@ -107,10 +107,12 @@ test('T20 [B20] 居中悬浮 1020×680 设置中心（6 组 18 项含「关于�
   expect(await page.locator('[data-testid="right-panel-shell"], [data-cgui="right-panel"]').count(), '设置打开期 ⌘1/⌘J 严禁暗切底层右画布').toBe(rightPanelBefore);
   await expect(page.getByTestId('pane')).toHaveCount(1);
 
-  // 4) 全部 6 大分组 18 项逐一点开零白屏报错
-  for (const tabId of ALL_18_SETTINGS_TABS) {
-    const tabBtn = panel.getByTestId(`settings-tab-${tabId}`).first();
-    await expect(tabBtn, `设置中心须展示分类 settings-tab-${tabId}`).toBeVisible({ timeout: 6_000 });
+  // 4) r352 契约：全部 6 大分组 17 项（「MCP」与「插件与技能」合并为「扩展」）逐一点开零白屏报错
+  const allTabs = panel.locator('[data-testid^="settings-tab-"]');
+  await expect(allTabs, '设置中心左侧须精确为 6 组 17 项').toHaveCount(17, { timeout: 8_000 });
+  for (const label of ALL_17_SETTINGS_LABELS) {
+    const tabBtn = allTabs.filter({ hasText: new RegExp(`^\\s*${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`) }).first();
+    await expect(tabBtn, `设置中心须展示分类「${label}」`).toBeVisible({ timeout: 6_000 });
     await tabBtn.click();
     await page.waitForTimeout(40);
   }
@@ -185,53 +187,53 @@ test('T21 [B21] 设置全局搜索跨 6 组 18 项精确命中、⌘4–⌘9 与
     await closeSettingsModal(page);
   }
 
-  // 2) 全局搜索跨 6 组 18 项精确命中并一键跳转
+  // 2) 全局搜索跨 6 组 17 项精确命中并一键跳转（MCP 归口至「扩展」分类）
   await openSessionByTitle(page, mainSess.title, { workspaceName: ws.name, waitText: 'R349_SET_MAIN_REPLY' });
   const panel = await openSettingsModal(page);
   const search = panel.getByTestId('settings-search').first();
   await expect(search, '设置顶部须存在全局搜索框 settings-search').toBeVisible();
 
   const queries = [
-    ['MCP', 'mcp'],
-    ['默认权限', 'permissions'],
-    ['热力图', 'usage'],
-    ['关于', 'about'],
+    ['MCP', '扩展'],
+    ['默认权限', '权限'],
+    ['热力图', '用量'],
+    ['关于', '关于'],
   ];
-  for (const [q, expectedTab] of queries) {
+  for (const [q, expectedLabel] of queries) {
     await search.fill(q);
     await page.waitForTimeout(120);
-    const targetBtn = panel.getByTestId(`settings-tab-${expectedTab}`).first();
-    await expect(targetBtn, `搜索「${q}」须精确命中 settings-tab-${expectedTab}`).toBeVisible({ timeout: 6_000 });
+    const targetBtn = panel.locator('[data-testid^="settings-tab-"], button').filter({ hasText: new RegExp(`${expectedLabel}|${q}`) }).first();
+    await expect(targetBtn, `搜索「${q}」须精确命中「${expectedLabel}」`).toBeVisible({ timeout: 6_000 });
     await targetBtn.click();
   }
   await closeSettingsModal(page);
 
-  // 3) 快捷键兼容路由：⌘4 开关向上监控抽屉；⌘5–⌘9 与 ⌘/ 直达对应设置页；⌘0 已废弃不打开设置
+  // 3) 快捷键兼容路由：⌘4 开关向上监控抽屉；⌘5–⌘9 与 ⌘/ 直达对应设置页（⌘8/⌘9 统一路由至「扩展」对应子页签）；⌘0 已废弃不打开设置
   await page.keyboard.press(`${MOD_KEY}+4`);
   await expect(page.getByTestId('session-monitor-drawer').first(), '⌘4 须打开当前窗格向上会话监控抽屉').toBeVisible({ timeout: 8_000 });
   await page.keyboard.press(`${MOD_KEY}+4`);
   await expect(page.getByTestId('session-monitor-drawer')).toBeHidden({ timeout: 6_000 });
 
   const shortcutRoutes = [
-    [`${MOD_KEY}+5`, 'agents'],
-    [`${MOD_KEY}+6`, 'usage'],
-    [`${MOD_KEY}+7`, 'runtime'],
-    [`${MOD_KEY}+8`, 'mcp'],
-    [`${MOD_KEY}+9`, 'plugins'],
-    [`${MOD_KEY}+/`, 'shortcuts'],
+    [`${MOD_KEY}+5`, '自定义 Agent'],
+    [`${MOD_KEY}+6`, '用量'],
+    [`${MOD_KEY}+7`, '环境与进程'],
+    [`${MOD_KEY}+8`, '扩展'],
+    [`${MOD_KEY}+9`, '扩展'],
+    [`${MOD_KEY}+/`, '快捷键'],
   ];
-  for (const [combo, expectedTab] of shortcutRoutes) {
+  for (const [combo, expectedLabel] of shortcutRoutes) {
     await page.keyboard.press(combo);
     const modal = page.getByTestId('settings-modal-panel').first();
     await expect(modal, `快捷键 ${combo} 须打开居中设置中心`).toBeVisible({ timeout: 8_000 });
-    const tab = modal.getByTestId(`settings-tab-${expectedTab}`).first();
+    const tab = modal.locator('[data-testid^="settings-tab-"]').filter({ hasText: new RegExp(`^\\s*${expectedLabel}\\s*$`) }).first();
     const active = await tab.evaluate((el) => (
       el.getAttribute('aria-selected') === 'true'
       || el.getAttribute('aria-current') === 'page'
       || el.getAttribute('data-active') === 'true'
       || el.getAttribute('data-state') === 'active'
     ));
-    expect(active, `快捷键 ${combo} 须直达 settings-tab-${expectedTab}`).toBe(true);
+    expect(active, `快捷键 ${combo} 须直达「${expectedLabel}」`).toBe(true);
     await closeSettingsModal(page);
   }
 

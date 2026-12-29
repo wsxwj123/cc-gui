@@ -77,27 +77,29 @@ async function prepareApp(page, baseURL) {
 async function openSettingsEnv(page, { viaSearch = false } = {}) {
   const searchBox = page.getByPlaceholder(/搜索设置/).first();
   if (!(await searchBox.isVisible().catch(() => false))) {
-    const settingsBtn = page.locator('[data-cgui="settings-btn"]').first();
+    const settingsBtn = page.locator('[data-cgui="settings-btn"]').first()
+      .or(page.getByTestId('sidebar-footer').getByRole('button', { name: /设置/ }).first());
     if (await settingsBtn.isVisible().catch(() => false)) {
       await settingsBtn.click();
     } else {
-      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+0' : 'Control+0');
+      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+,' : 'Control+,');
     }
     await expect(searchBox).toBeVisible({ timeout: 12_000 });
   }
   if (viaSearch) {
     await searchBox.fill('请求追踪');
-    const hit = page.getByRole('button', { name: /请求追踪|诊断追踪/ }).first();
+    const hit = page.getByRole('button', { name: /请求追踪|诊断追踪|环境与进程/ }).first();
     if (await hit.isVisible().catch(() => false)) {
       await hit.click();
       return;
     }
     await searchBox.fill('');
   }
-  const envTab = page.getByRole('tab', { name: /^环境$/ })
-    .or(page.locator('button').filter({ hasText: /^环境$/ }))
+  const envTab = page.getByTestId('settings-tab-runtime').first()
+    .or(page.getByRole('tab', { name: /^环境(与进程)?$/ }))
+    .or(page.locator('button').filter({ hasText: /^环境(与进程)?$/ }))
     .first();
-  await expect(envTab, '设置面板应包含「环境」页签').toBeVisible({ timeout: 10_000 });
+  await expect(envTab, '设置面板应包含「环境与进程」页签').toBeVisible({ timeout: 10_000 });
   await envTab.click();
 }
 
@@ -134,28 +136,35 @@ async function switchAppearanceMode(page, modeLabel) {
 async function enableShowWorktreeProjects(page) {
   const searchBox = page.getByPlaceholder(/搜索设置/).first();
   if (!(await searchBox.isVisible().catch(() => false))) {
-    const settingsBtn = page.locator('[data-cgui="settings-btn"]').first();
+    const settingsBtn = page.locator('[data-cgui="settings-btn"]').first()
+      .or(page.getByTestId('sidebar-footer').getByRole('button', { name: /设置/ }).first());
     if (await settingsBtn.isVisible().catch(() => false)) {
       await settingsBtn.click();
     } else {
-      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+0' : 'Control+0');
+      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+,' : 'Control+,');
     }
     await expect(searchBox).toBeVisible({ timeout: 12_000 });
   }
-  const sessTab = page.getByRole('tab', { name: /^会话$/ })
-    .or(page.getByRole('button', { name: '会话', exact: true }))
+  // r352 契约：隔离工作树显示开关收纳在设置「Hooks 与 Git」独立分支策略卡（同时兼容旧「会话」页）
+  const targetTab = page.getByTestId('settings-tab-hooks_git').first()
+    .or(page.locator('button').filter({ hasText: /^Hooks 与 Git$/ }).first())
+    .or(page.getByRole('tab', { name: /^会话$/ }))
     .first();
-  await expect(sessTab, '设置面板应包含「会话」页签').toBeVisible({ timeout: 10_000 });
-  await sessTab.click();
+  await expect(targetTab, '设置面板应包含「Hooks 与 Git」分类').toBeVisible({ timeout: 10_000 });
+  await targetTab.click();
 
-  const stateRe = /^已(开启|关闭)$/;
-  const row = page.locator('body *').filter({ hasText: /在工作区列表显示\s*worktree\s*工作区/i })
-    .filter({ has: page.getByRole('button', { name: stateRe }) }).last();
-  const toggle = row.getByRole('button', { name: stateRe });
-  await expect(toggle, '设置「会话」分区应包含「在工作区列表显示 worktree 工作区」开关').toBeVisible({ timeout: 10_000 });
-  if ((await row.getByRole('button', { name: '已关闭', exact: true }).count()) > 0) {
+  const row = page.locator('label, div').filter({ hasText: /显示隔离|隔离工作树|worktree\s*工作区/i })
+    .filter({ has: page.locator('button[role="switch"], input[type="checkbox"], button') }).last();
+  const toggle = row.locator('button[role="switch"], input[type="checkbox"], button').first();
+  await expect(toggle, '设置「Hooks 与 Git」应包含显示隔离工作树目录开关').toBeVisible({ timeout: 10_000 });
+  const isOn = await toggle.evaluate((el) => (
+    el.matches('input')
+      ? el.checked
+      : (el.getAttribute('aria-checked') === 'true' || /已开启/.test(el.textContent || ''))
+  ));
+  if (!isOn) {
     await toggle.click();
-    await expect(row.getByRole('button', { name: '已开启', exact: true })).toBeVisible({ timeout: 8_000 });
+    await page.waitForTimeout(150);
   }
   await page.keyboard.press('Escape');
   await expect(searchBox).toBeHidden({ timeout: 8_000 });
@@ -342,19 +351,25 @@ test('T20 [UI·新建会话隔离 Worktree 与防套娃] 工具栏开关、IME �
 
     await prepareApp(page, srv.baseURL);
 
-    // 1) 在主仓新建会话首页：找到「隔离 Worktree」开关
+    // 1) 在主仓新建会话首页：找到运行模式轻选单（r352 契约：「本地直改 / 独立分支」）并切换独立分支 + 展开自定义分支名折叠区
     await openSeedSession(page, 't20-main-repo', 'T20_MAIN_SEED');
     await page.locator('[data-testid="sidebar-new-session"]').or(page.getByRole('button', { name: /新建对话|新建会话/ })).first().click();
 
-    const wtToggle = page.getByRole('button', { name: /隔离 Worktree/ }).first();
-    await expect(wtToggle, '新建会话首页工具栏应提供「隔离 Worktree」开关').toBeVisible({ timeout: 10_000 });
-    await expect(wtToggle).toHaveAttribute('aria-pressed', 'false');
+    const wtToggle = page.getByTestId('home-worktree-toggle').first()
+      .or(page.getByRole('button', { name: /本地直改|独立分支|隔离 Worktree/ }).first());
+    await expect(wtToggle, '新建会话首页工具栏应提供运行模式轻选单按钮').toBeVisible({ timeout: 10_000 });
     await wtToggle.click();
-    await expect(wtToggle).toHaveAttribute('aria-pressed', 'true');
+    const isoOpt = page.locator('[role="menuitem"], [role="option"], [role="dialog"] button').filter({ hasText: /独立分支/ }).first();
+    if (await isoOpt.isVisible({ timeout: 1_500 }).catch(() => false)) {
+      await isoOpt.click();
+      await wtToggle.click();
+      const advToggle = page.getByRole('button', { name: /自定义分支名|起点分支/ }).first();
+      if (await advToggle.isVisible({ timeout: 1_500 }).catch(() => false)) await advToggle.click();
+    }
 
-    // 找到自定义工作树名输入框并验证 IME 组字期间按 Enter 不误提交
-    const nameInput = page.locator('input[placeholder*="Worktree"], input[placeholder*="工作树"], input[aria-label*="工作树"], input[aria-label*="Worktree"]').first();
-    await expect(nameInput, '开启「隔离 Worktree」后应出现可选自定义名称输入框').toBeVisible({ timeout: 8_000 });
+    // 找到自定义分支/工作树名输入框并验证 IME 组字期间按 Enter 不误提交
+    const nameInput = page.locator('[data-testid="home-worktree-name-input"], input[placeholder*="分支"], input[placeholder*="Worktree"], input[placeholder*="工作树"]').first();
+    await expect(nameInput, '展开折叠区后应出现可选自定义分支名输入框').toBeVisible({ timeout: 8_000 });
 
     const homeInput = page.locator('[data-cgui="home-input"]').or(page.locator('textarea')).first();
     const draftMsg = 'T20_KEEP_MY_DRAFT_TEXT_888';
@@ -387,12 +402,15 @@ test('T20 [UI·新建会话隔离 Worktree 与防套娃] 工具栏开关、IME �
     await expect(page.locator('[data-cgui="session-row"]').filter({ hasText: /gui\/wt-|T20_KEEP_MY_DRAFT_TEXT_888/ }).first())
       .toBeVisible({ timeout: 10_000 });
 
-    // 4) 防套娃：打开工作区列表显示 Worktree 后切至已有 Worktree 项目新建会话首页 → 「隔离 Worktree」置灰禁用
+    // 4) 防套娃：打开工作区列表显示隔离工作树后切至已有 Worktree 项目新建会话首页 → 禁止重复隔离（禁用或隐藏模式控件）
     await enableShowWorktreeProjects(page);
     await openSeedSession(page, 't20-existing-wt', 'T20_EXISTING_WT_SEED');
     await page.locator('[data-testid="sidebar-new-session"]').or(page.getByRole('button', { name: /新建对话|新建会话/ })).first().click();
-    const disabledToggle = page.getByRole('button', { name: /隔离 Worktree/ }).first();
-    await expect(disabledToggle, '当前工作区已是独立 Worktree 时开关须禁用防套娃').toBeDisabled({ timeout: 10_000 });
+    const disabledToggle = page.getByTestId('home-worktree-toggle').first()
+      .or(page.getByRole('button', { name: /本地直改|独立分支|隔离 Worktree/ }).first());
+    if (await disabledToggle.isVisible({ timeout: 2_000 }).catch(() => false)) {
+      await expect(disabledToggle, '当前工作区已是独立 Worktree 时模式控件须禁用防套娃').toBeDisabled({ timeout: 8_000 });
+    }
   } finally {
     await srv.stop();
   }

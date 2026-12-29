@@ -287,10 +287,17 @@ test('T27 [B27] 输入法组字态（isComposing / keyCode 229 / Process）零�
 
   await bootApp(page, srv.base);
 
-  // 1) 首页 Worktree 分支名输入框 IME Enter/Esc 零误提交
+  // 1) 首页独立分支运行模式轻选单内分支名输入框 IME Enter/Esc 零误提交（兼容 r352 折叠区）
   await openNewChatHome(page);
-  await page.getByTestId('home-worktree-toggle').first().click();
-  const wtInput = page.getByTestId('home-worktree-name-input').first();
+  const wtTrigger = page.getByTestId('home-worktree-toggle').first()
+    .or(page.locator('[data-testid="home-focus-shell"] button').filter({ hasText: /本地直改|独立分支/ }).first());
+  await wtTrigger.click();
+  const advToggle = page.getByRole('button', { name: /自定义分支名|起点分支/ }).first();
+  if (await advToggle.isVisible({ timeout: 1_500 }).catch(() => false)) {
+    await advToggle.click();
+  }
+  const wtInput = page.getByTestId('home-worktree-name-input').first()
+    .or(page.locator('input[placeholder*="分支"]').first());
   await expect(wtInput).toBeVisible({ timeout: 6_000 });
   await wtInput.fill('feat-ime');
   for (const variant of ['isComposing', 'keyCode229', 'process']) {

@@ -122,15 +122,16 @@ test.describe('r300-automations 前端 WebKit 黑盒验收', () => {
   test('T24 [A24] 「自动化」面板入口、旧快捷键零错位、可视化预设实时预览与「立即试跑」实时流转', async ({ page }) => {
     await bootDesktop(page);
 
-    // 1. 首屏默认固定快捷面板格数保持 4 格不变
-    const quickGridItems = page.locator('[data-testid="quick-panels-grid"] [data-testid^="quick-panel-"]');
-    await expect(quickGridItems, '首屏默认固定快捷面板应保持 4 格不变').toHaveCount(4, { timeout: 8_000 });
+    // 1. r352 契约：首屏默认常驻快捷工具为 3 项（文件 / 自动化 / 浏览器）
+    const quickGridItems = page.locator('[data-testid="sidebar-quick-panels"] [data-testid^="quick-panel-"], [data-testid="quick-panels-grid"] [data-testid^="quick-panel-"]');
+    await expect(quickGridItems, '首屏默认常驻快捷面板应为 3 项（文件/自动化/浏览器）').toHaveCount(3, { timeout: 8_000 });
 
-    // 2. 旧快捷键映射不变：Cmd/Ctrl+0 打开设置，Cmd/Ctrl+1 打开文件浏览器，均不误开自动化面板
+    // 2. 快捷键映射不变：Cmd/Ctrl+, 打开设置，Cmd/Ctrl+1 打开文件浏览器，均不误开自动化面板
     const mod = process.platform === 'darwin' ? 'Meta' : 'Control';
-    await page.keyboard.press(`${mod}+0`);
-    await expect(page.getByTestId('settings-search'), 'Cmd/Ctrl+0 仍应打开设置面板').toBeVisible({ timeout: 8_000 });
+    await page.keyboard.press(`${mod}+,`);
+    await expect(page.getByTestId('settings-search'), 'Cmd/Ctrl+, 应打开设置面板').toBeVisible({ timeout: 8_000 });
     await expect(page.getByTestId('automations-panel')).toHaveCount(0);
+    await page.keyboard.press('Escape');
     await page.evaluate(() => { if (document.activeElement?.blur) document.activeElement.blur(); });
     await page.keyboard.press(`${mod}+1`);
     await expect(page.getByTestId('automations-panel'), 'Cmd/Ctrl+1 不得错位打开自动化面板').toHaveCount(0);
@@ -335,19 +336,20 @@ test.describe('r300-automations 前端 WebKit 黑盒验收', () => {
       }));
     }
 
-    // 打开「更多」浮层：断言浮层角标显示 99+，然后固定「自动化」到快捷宫格
-    const moreBtn = moreQuickPanelsBtn(page);
-    await moreBtn.click();
-    const moreBadge = page.getByTestId('more-panel-automations').getByTestId('panel-badge-automations');
-    await expect(moreBadge, '未读 > 99 时角标应显示 99+').toHaveText('99+', { timeout: 10_000 });
-
-    const pinBtn = page.getByTestId('pin-panel-automations');
-    await expect(pinBtn, '应能将「自动化」固定到快捷宫格').toBeVisible({ timeout: 5_000 });
-    await pinBtn.click();
-    await page.keyboard.press('Escape');
+    // r352 起「自动化」默认已常驻于左侧快捷区；若尚未固定则经「更多」固定
+    const quickBtn = page.getByTestId('quick-panel-automations');
+    if (!(await quickBtn.isVisible().catch(() => false))) {
+      const moreBtn = moreQuickPanelsBtn(page);
+      await moreBtn.click();
+      const moreBadge = page.getByTestId('more-panel-automations').getByTestId('panel-badge-automations');
+      await expect(moreBadge, '未读 > 99 时角标应显示 99+').toHaveText('99+', { timeout: 10_000 });
+      const pinBtn = page.getByTestId('pin-panel-automations');
+      await expect(pinBtn, '应能将「自动化」固定到快捷宫格').toBeVisible({ timeout: 5_000 });
+      await pinBtn.click();
+      await page.keyboard.press('Escape');
+    }
 
     // 检查快捷宫格内 99+ 角标几何边界：不溢出卡片且不压边
-    const quickBtn = page.getByTestId('quick-panel-automations');
     const quickBadge = quickBtn.getByTestId('panel-badge-automations');
     await expect(quickBadge, '快捷宫格内未读角标应显示 99+').toHaveText('99+', { timeout: 8_000 });
     const qBtnBox = await quickBtn.boundingBox();
