@@ -408,37 +408,99 @@ test('B07 尾段冲突保护、普通含斜杠标题零误提示与路径欺骗�
     ],
   });
 
-  await bootApp(page, srv.base, { cleanStorage: true });
+  const watchFileSearch200 = (workspaceName) => {
+    let count = 0;
+    const expectedName = String(workspaceName || '').toLowerCase();
+    const onResponse = (res) => {
+      if (!urlMatchesPath(res.url(), '/api/files/search') || res.status() !== 200) return;
+      try {
+        const cwdParam = (new URL(res.url()).searchParams.get('cwd') || '').toLowerCase();
+        if (!expectedName || cwdParam.includes(expectedName)) count += 1;
+      } catch { /* 忽略非标准 URL */ }
+    };
+    page.on('response', onResponse);
+    return {
+      waitReady: async (timeout = 15_000) => {
+        await expect.poll(
+          () => count >= 1,
+          { timeout, message: `工作区「${workspaceName}」文件索引 /api/files/search 须返回 200` },
+        ).toBe(true);
+      },
+      dispose: () => page.off('response', onResponse),
+    };
+  };
+
+  const cleanBubbleItems = page
+    .locator('[data-cgui="message-assistant"]')
+    .filter({ hasText: 'B07_CLEAN_START' })
+    .first()
+    .locator('.markdown-content li');
+  const conflictBubbleItems = page
+    .locator('[data-cgui="message-assistant"]')
+    .filter({ hasText: 'B07_CONFLICT_START' })
+    .first()
+    .locator('.markdown-content li');
 
   // 1) 无冲突完整态：普通含 / 标题原样保留无提示；伪装路径保留原文 + → .env；无冲突尾段允许折叠为 App.jsx
-  await openSessionByTitle(page, sessClean.title, { workspaceName: wsClean.name, waitText: 'B07_CLEAN_START' });
-  const cleanItems = await page.locator('.markdown-content li').allInnerTexts();
-  expect(cleanItems[0], '普通含 / 自定义标题须原样保留且不附加 → 提示').toContain('前端/后端架构');
-  expect(cleanItems[0]).not.toContain('→');
-  expect(cleanItems[1], '伪装路径 [client/src/App.jsx](./.env) 须保留原文并显示 → .env').toMatch(/client\/src\/App\.jsx\s*→\s*\.env/);
-  expect(cleanItems[2], '含内部单空格伪装路径 [docs/my notes.md](./.env) 须保留原文并显示 → .env').toMatch(/docs\/my notes\.md\s*→\s*\.env/);
-  expect(cleanItems[3], '完整列表且工作区无冲突 src/App.jsx 时允许安全尾段折叠为 App.jsx').toMatch(/App\.jsx/);
-  expect(cleanItems[3], '无冲突安全尾段折叠不应显示欺骗提示').not.toContain('→');
+  const cleanSearch = watchFileSearch200(wsClean.name);
+  try {
+    await bootApp(page, srv.base, { cleanStorage: true });
+    await openSessionByTitle(page, sessClean.title, { workspaceName: wsClean.name, waitText: 'B07_CLEAN_START' });
+    await cleanSearch.waitReady();
+    await expect(async () => {
+      const cleanItems = await cleanBubbleItems.allInnerTexts();
+      expect(cleanItems.length, '无冲突完整态须渲染全部 4 条列表项').toBeGreaterThanOrEqual(4);
+      expect(cleanItems[0], '普通含 / 自定义标题须原样保留且不附加 → 提示').toContain('前端/后端架构');
+      expect(cleanItems[0]).not.toContain('→');
+      expect(cleanItems[1], '伪装路径 [client/src/App.jsx](./.env) 须保留原文并显示 → .env').toMatch(/client\/src\/App\.jsx\s*→\s*\.env/);
+      expect(cleanItems[2], '含内部单空格伪装路径 [docs/my notes.md](./.env) 须保留原文并显示 → .env').toMatch(/docs\/my notes\.md\s*→\s*\.env/);
+      expect(cleanItems[3], '完整列表且工作区无冲突 src/App.jsx 时允许安全尾段折叠为 App.jsx').toMatch(/App\.jsx/);
+      expect(cleanItems[3], '无冲突安全尾段折叠不应显示欺骗提示').not.toContain('→');
+    }).toPass({ timeout: 10_000 });
+  } finally {
+    cleanSearch.dispose();
+  }
 
   // 2) 同一个无冲突工作区在列表截断（truncated: true）下：严禁尾段折叠，须保留原文并显示目录区分提示
   const truncRoute = (u) => urlMatchesPath(u.toString(), '/api/files/search');
-  await page.route(truncRoute, (route) => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify({ files: ['docs/arch.md', '.env', 'other/src/App.jsx'], truncated: true }),
-  }));
-  await page.reload({ waitUntil: 'domcontentloaded' });
-  await openSessionByTitle(page, sessClean.title, { workspaceName: wsClean.name, waitText: 'B07_CLEAN_START' });
-  await page.waitForTimeout(200);
-  const truncItems = await page.locator('.markdown-content li').allInnerTexts();
-  expect(truncItems[3], '列表截断态下 [src/App.jsx] 不得折叠且须展示目录区分提示 → other/src/App.jsx').toMatch(/src\/App\.jsx\s*→\s*other\/src\/App\.jsx/);
-  await page.unroute(truncRoute);
+  let truncServed = 0;
+  await page.route(truncRoute, (route) => {
+    truncServed += 1;
+    return route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ files: ['docs/arch.md', '.env', 'other/src/App.jsx'], truncated: true }),
+    });
+  });
+  const truncSearch = watchFileSearch200(wsClean.name);
+  try {
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await openSessionByTitle(page, sessClean.title, { workspaceName: wsClean.name, waitText: 'B07_CLEAN_START' });
+    await truncSearch.waitReady();
+    expect(truncServed, '截断态须命中 /api/files/search 截断路由').toBeGreaterThanOrEqual(1);
+    await expect(async () => {
+      const truncItems = await cleanBubbleItems.allInnerTexts();
+      expect(truncItems.length, '列表截断态须渲染全部 4 条列表项').toBeGreaterThanOrEqual(4);
+      expect(truncItems[3], '列表截断态下 [src/App.jsx] 不得折叠且须展示目录区分提示 → other/src/App.jsx').toMatch(/src\/App\.jsx\s*→\s*other\/src\/App\.jsx/);
+    }).toPass({ timeout: 10_000 });
+  } finally {
+    truncSearch.dispose();
+    await page.unroute(truncRoute);
+  }
 
   // 3) 完整列表存在同名路径冲突时：[src/App.jsx] 不折叠并展示目录区分提示 → other/src/App.jsx
-  await page.reload({ waitUntil: 'domcontentloaded' });
-  await openSessionByTitle(page, sessConflict.title, { workspaceName: wsConflict.name, waitText: 'B07_CONFLICT_START' });
-  const conflictLi = await page.locator('.markdown-content li').first().innerText();
-  expect(conflictLi, '工作区存在 src/App.jsx 冲突时须保留原文并展示 → other/src/App.jsx').toMatch(/src\/App\.jsx\s*→\s*other\/src\/App\.jsx/);
+  const conflictSearch = watchFileSearch200(wsConflict.name);
+  try {
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await openSessionByTitle(page, sessConflict.title, { workspaceName: wsConflict.name, waitText: 'B07_CONFLICT_START' });
+    await conflictSearch.waitReady();
+    await expect(async () => {
+      const conflictLi = await conflictBubbleItems.first().innerText();
+      expect(conflictLi, '工作区存在 src/App.jsx 冲突时须保留原文并展示 → other/src/App.jsx').toMatch(/src\/App\.jsx\s*→\s*other\/src\/App\.jsx/);
+    }).toPass({ timeout: 10_000 });
+  } finally {
+    conflictSearch.dispose();
+  }
 });
 
 test('B08 固定两行硬换行样例选区与剪贴板精确纯文本验证（严格零缩写微标脏字符）', async ({ page, context, browserName }) => {
