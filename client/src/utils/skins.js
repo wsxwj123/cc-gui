@@ -459,7 +459,7 @@ export async function loadT2(id, manifest, texts = null, gen = null) {
 // 皮肤存活期间用户换主题写的 data-theme / data-cgui-theme(或 --ui-zoom 等 style 内的
 // app 变量)会被当成「皮肤/第三方新增」误删,停用皮肤=把用户主题设置摘掉。style 由
 // clearVars(appliedVars)精确清皮肤变量,这里只豁免「整段不摘除」。
-const APP_ATTRS = new Set(['data-theme', 'data-cgui-theme', 'data-theme-system', 'data-cgui-resizing', 'data-cgui-font-scale', 'style']);
+const APP_ATTRS = new Set(['data-theme', 'data-cgui-theme', 'data-theme-system', 'data-cgui-resizing', 'data-cgui-font-scale', 'data-cgui-reading-font', 'style']);
 
 /** 卸载 T2:①皮肤自注册 disposer → ②标记节点逐项移除 → ③documentElement 属性按双快照 diff 还原。 */
 export function disposeT2() {

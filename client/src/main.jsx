@@ -5,7 +5,7 @@ import App from './App.jsx';
 import { watchBrandOptical } from './utils/brandMetrics.js';
 import { ErrorBoundary } from './components/ErrorBoundary.jsx';
 import { THEME_FAMILIES, resolveTheme, applyReadingFont, sanitizeThemeFamily, sanitizeThemeTone } from './stores/sessionStore.js';
-import { DEFAULT_READING_FONT, sanitizeReadingFontId } from './utils/systemFonts.js';
+import { readStoredReadingFont } from './utils/systemFonts.js';
 import { bootReplaySkin } from './utils/skins.js';
 import { installMediaBridge } from './utils/mediaBridge.js';
 import { initInputUndo } from './utils/inputUndo.js';
@@ -33,16 +33,22 @@ import './genui/genui-responsive.css';
     }
   } catch {}
 
-  const rawFam = localStorage.getItem('cgui-theme-family');
+  let rawFam = null;
+  let preset = '';
+  let rawTone = null;
+  try {
+    rawFam = localStorage.getItem('cgui-theme-family');
+    if (!rawFam) preset = localStorage.getItem('cgui-theme-preset') || '';
+    rawTone = localStorage.getItem('cgui-theme');
+  } catch {}
   const family = (() => {
     if (rawFam) return sanitizeThemeFamily(rawFam);
     // Migrate from the legacy single preset id.
-    const preset = localStorage.getItem('cgui-theme-preset') || '';
     if (!preset) return 'default';
     const m = THEME_FAMILIES.find((f) => f.light.id === preset || f.dark.id === preset);
     return m ? m.id : 'default';
   })();
-  const tone = sanitizeThemeTone(localStorage.getItem('cgui-theme'));
+  const tone = sanitizeThemeTone(rawTone);
 
   const mql = window.matchMedia('(prefers-color-scheme: dark)');
   const apply = () => {
@@ -63,8 +69,7 @@ import './genui/genui-responsive.css';
 
   // Apply the saved reading font before mount so message prose doesn't flash
   // then swap. Missing or unsafe values fall back to DEFAULT_READING_FONT without writing storage.
-  try { applyReadingFont(sanitizeReadingFontId(localStorage.getItem('cgui-reading-font'))); }
-  catch { applyReadingFont(DEFAULT_READING_FONT); }
+  applyReadingFont(readStoredReadingFont());
 
   // 界面不透明度:启动前预置 --surface-alpha,避免面板先按 100% 画一帧再跳。
   try {

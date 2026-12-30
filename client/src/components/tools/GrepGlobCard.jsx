@@ -42,7 +42,7 @@ export function GrepGlobCard({ toolCall }) {
       {result && (
         <>
         <ToolResultImages images={result.images} name={toolCall.name || 'GrepGlobCard'} className="mb-2" />
-        <div className={`tc-block whitespace-pre-wrap max-h-[600px] ${isError ? 'tc-block-err' : ''}`}>
+        <div className={`tc-block font-mono whitespace-pre-wrap max-h-[600px] ${isError ? 'tc-block-err' : ''}`}>
           {lines.map((l, i) => (
             <div key={i} className="flex gap-2 min-w-0">
               <FileText size={10} className="text-ink-faint shrink-0 mt-1" />
