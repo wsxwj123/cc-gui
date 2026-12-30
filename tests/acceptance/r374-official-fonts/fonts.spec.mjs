@@ -641,7 +641,8 @@ test('T05 [B05] 代码块独立性与断外网 JetBrains Mono 真实斜体加载
     expect(fonts.inline.toLowerCase(), `${preset.key} 下行内代码须保持等宽：${fonts.inline}`).toMatch(/jetbrains mono|monospace/);
     expect(fonts.xterm.toLowerCase(), `${preset.key} 下终端须保持等宽：${fonts.xterm}`).toMatch(/jetbrains mono|monospace|menlo|consolas/);
     if (!['jetbrains-mono', 'google-sans-code'].includes(preset.key)) {
-      expect(fonts.code.toLowerCase(), `${preset.key} 不得污染代码块`).not.toContain(firstFontFamily(preset.key.replace(/-/g, ' ')));
+      const forbiddenToken = preset.key === 'system-ui' ? 'system-ui' : preset.key.replace(/-/g, ' ');
+      expect(fonts.code.toLowerCase(), `${preset.key} 不得污染代码块`).not.toContain(firstFontFamily(forbiddenToken));
     }
   }
 
@@ -668,12 +669,25 @@ test('T06 [B06] Google Sans Flex 上下文连字抑制与等宽/终端隔离', a
   await openDemoSession(page, { clearFont: true });
   await openTerminalPanel(page);
 
-  // 展开 Bash 工具卡片确保可采集工具输出等宽节点
-  const toolToggle = page.locator('[data-cgui="tool-card"], button').filter({ hasText: /Bash|R374_TOOL_OUT/i }).first();
-  if (await toolToggle.isVisible()) {
-    await toolToggle.click();
-    await page.waitForTimeout(150);
+  // 展开外层合并折叠组与内层 Bash 工具卡片，确保可采集工具输出等宽节点（而非仅命令标题）
+  const mainArea = page.locator('main').first();
+  const toolOutLocator = mainArea.locator('pre, code, .font-mono').filter({ hasText: 'R374_TOOL_OUT', hasNotText: 'printf' });
+  if (!(await toolOutLocator.first().isVisible())) {
+    const groupBtn = mainArea.getByRole('button', { name: /运行\s*\d+\s*条命令|Bash/i }).first();
+    if (await groupBtn.isVisible() && (await groupBtn.getAttribute('aria-expanded')) !== 'true') {
+      await groupBtn.click();
+      await page.waitForTimeout(150);
+    }
+    const bashCardBtn = mainArea.getByRole('button', { name: /^Bash\b.*R374_TOOL_OUT/i }).first();
+    if (await bashCardBtn.isVisible()) {
+      await bashCardBtn.click();
+      await page.waitForTimeout(150);
+    }
   }
+  await expect(
+    toolOutLocator.first(),
+    '展开工具卡片后应可见 R374_TOOL_OUT 等宽输出节点',
+  ).toBeVisible({ timeout: 8_000 });
 
   const pop = await openAppearancePopover(page, '字体');
   await clickFontPreset(pop, /Google Sans Flex/i);
@@ -689,7 +703,11 @@ test('T06 [B06] Google Sans Flex 上下文连字抑制与等宽/终端隔离', a
           return r.width > 80 && r.height > 16;
         }).map((el) => ({ text: (el.textContent || '').trim().slice(0, 24), lig: lig(el) }))
       : [];
-    const toolOut = [...document.querySelectorAll('pre, code, .font-mono')].find((el) => (el.textContent || '').includes('R374_TOOL_OUT'));
+    const mainRoot = document.querySelector('main') || document;
+    const toolOut = [...mainRoot.querySelectorAll('pre, code, .font-mono')].find((el) => {
+      const txt = el.textContent || '';
+      return txt.includes('R374_TOOL_OUT') && !txt.includes('printf');
+    });
     return {
       topbar: lig(document.querySelector('[data-cgui="topbar"]')),
       sidebar: lig(document.querySelector('[data-cgui="sidebar"]')),
@@ -714,9 +732,8 @@ test('T06 [B06] Google Sans Flex 上下文连字抑制与等宽/终端隔离', a
   expect(flexAudit.codeBlock, '代码块应保持 normal 连字').toBe('normal');
   expect(flexAudit.inlineCode, '行内代码应保持 normal 连字').toBe('normal');
   expect(flexAudit.xterm, '内置终端应保持 normal 连字').toBe('normal');
-  if (flexAudit.toolOut !== null) {
-    expect(flexAudit.toolOut, '工具卡片等宽输出应保持 normal 连字').toBe('normal');
-  }
+  expect(flexAudit.toolOut, '工具卡片等宽代码输出必须可见并命中').not.toBeNull();
+  expect(flexAudit.toolOut, 'Google Sans Flex 下工具卡片等宽代码输出应保持正常连字').toBe('normal');
 
   // 切回默认 DM Sans 与 Inter 后全界面恢复 normal
   for (const resetRe of [/DM Sans/i, /\bInter\b/i]) {
