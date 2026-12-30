@@ -18,7 +18,7 @@ const E = {
   UNSUP: '当前命令行版本不支持原生回退(需要 2.1.318 或更新),请升级命令行,对话保持原样',
   UNCONF: '命令行没有确认这次回退,对话保持原样,请稍后再试',
   CHANGED_LIVE: '会话刚有新活动,请重新预览再提交',
-  STARTED: '这条消息命令行已经开始处理,请重新预览再提交',
+  STARTED: '这条消息命令行已经开始处理，但尚未写入会话记录，请稍候重试',
   PENDING: '这个会话有一次回退要等下一条消息发出后才生效,请先发送消息再做这项操作',
   SEEN: 'seenUuids 必须是 1 到 500 个编号的数组,每个是 1 到 128 位字母、数字、_ 或 -',
   PROBE: 'probe 必须是布尔值',
@@ -241,7 +241,7 @@ const A8B = [
   ['撤回应答 false、500ms 后输出 cancelled(小于 1500ms 的等待) → 200', { cancelPendingMs: 500 }, 200, null],
   ['撤回应答 false、4000ms 后才输出 cancelled(超过 1500ms 的等待) → 409 SESSION_REWIND_UNCONFIRMED', { cancelPendingMs: 4_000 }, 409, { ok: false, code: 'SESSION_REWIND_UNCONFIRMED', error: E.UNCONF }],
 ];
-test('A8b 已交给命令行的消息:队列里撤回成功 200 且没有它的提问行、撤回慢(<1500ms)200、撤回慢(>1500ms)409 未确认、命令行已开始处理 409 SESSION_CHANGED', async () => {
+test('A8b 已交给命令行的消息:队列里撤回成功 200 且没有它的提问行、撤回慢(<1500ms)200、撤回慢(>1500ms)409 未确认、命令行已开始处理 409 SESSION_MESSAGE_STARTED_UNPERSISTED', async () => {
   const bad = [];
   for (const [name, extra, status, body] of A8B) {
     const { ctx, q } = await queuedSetup(extra);
@@ -269,7 +269,7 @@ test('A8b 已交给命令行的消息:队列里撤回成功 200 且没有它的�
     await sleepMs(700);
     const { pv, sub } = await previewAndCommit(ctx, { uuid: q });
     if (pv.status !== 200 || !pv.json.report || pv.json.report.absent !== true) bad.push(`已开始:预览应是「本来就不在」,实际 ${pv.status} ${pv.text.slice(0, 200)}`);
-    else if (!sub || sub.status !== 409 || JSON.stringify(sub.json) !== JSON.stringify({ ok: false, code: 'SESSION_CHANGED', error: E.STARTED })) bad.push(`已开始:提交应 409 SESSION_CHANGED「${E.STARTED}」,实际 ${sub && sub.status} ${sub && sub.text.slice(0, 200)}`);
+    else if (!sub || sub.status !== 409 || JSON.stringify(sub.json) !== JSON.stringify({ ok: false, code: 'SESSION_MESSAGE_STARTED_UNPERSISTED', error: E.STARTED })) bad.push(`已开始:提交应 409 SESSION_MESSAGE_STARTED_UNPERSISTED「${E.STARTED}」,实际 ${sub && sub.status} ${sub && sub.text.slice(0, 200)}`);
     if (readRewindPoint(ctx.sid)) bad.push('已开始:不应写回退点');
   } finally { requestAbort(ctx.workspaceName); }
   expect(bad, `A8b 不符之处:\n${bad.join('\n')}`).toEqual([]);
