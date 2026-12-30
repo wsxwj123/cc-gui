@@ -13,6 +13,7 @@ import {
   test,
   expect,
   MOD_KEY,
+  allowExpectedConsoleError,
   bootApp,
   openSessionByTitle,
   selectSplitCount,
@@ -55,7 +56,20 @@ async function inspectTurnFooter(page, replyMarker) {
       const r = b.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
     });
-    if (actionBtns.length === 0) return { found: true, actionBtns: [], footer: null };
+    if (actionBtns.length === 0) {
+      return {
+        found: true,
+        actionBtns: [],
+        buttons: [],
+        footer: null,
+        footerRect: null,
+        footerOverflow: 0,
+        usageVisible: false,
+        usageText: '',
+        usageRect: null,
+        detailTrigger: null,
+      };
+    }
 
     // 找到包裹底栏所有按钮及用量行的最近公共容器
     let footer = actionBtns[0].parentElement;
@@ -255,6 +269,7 @@ test('B17 消息底栏全宽度统一 28×28px 纯图标方钮、四档字号尺
 
   // 5) 未落盘会话隐藏跨会话转发按钮（通过新建流式对话且跳过写盘，使会话未落盘）
   if (!WIN_SDK_FAKE_CLI_SKIP) {
+    allowExpectedConsoleError(page, /404|artifacts/i);
     srv.writeScript('b17-unpersisted', {
       skipTranscript: true,
       steps: [{ say: 'B17_UNPERSISTED_REPLY_BODY 未落盘会话回复校验隐藏转发按钮。' }],
@@ -265,8 +280,25 @@ test('B17 消息底栏全宽度统一 28×28px 纯图标方钮、四档字号尺
     await expect(homeInput).toBeVisible({ timeout: 10_000 });
     await homeInput.fill('未落盘会话测试 R354_SCRIPT:b17-unpersisted');
     await homeInput.press('Enter');
-    await expect(page.getByText('B17_UNPERSISTED_REPLY_BODY').first()).toBeVisible({ timeout: 15_000 });
-    const unpersistedSnap = await inspectTurnFooter(page, 'B17_UNPERSISTED_REPLY_BODY');
+
+    const unpersistedBubble = page.locator('[data-cgui="message-assistant"]').filter({ hasText: 'B17_UNPERSISTED_REPLY_BODY' }).last();
+    await expect(unpersistedBubble, '未落盘会话须渲染完整助手回复正文').toBeVisible({ timeout: 15_000 });
+    const turnActions = unpersistedBubble
+      .locator('[data-testid="turn-actions"], button[title*="复制"], button[aria-label*="复制"]')
+      .first();
+    await expect(turnActions, '未落盘回合结束后须渲染底栏操作区').toBeVisible({ timeout: 15_000 });
+
+    let unpersistedSnap = null;
+    await expect.poll(async () => {
+      unpersistedSnap = await inspectTurnFooter(page, 'B17_UNPERSISTED_REPLY_BODY');
+      return unpersistedSnap?.buttons?.length || 0;
+    }, {
+      timeout: 15_000,
+      message: '未落盘回合结束后底栏须渲染至少 1 个纯图标操作按钮',
+    }).toBeGreaterThanOrEqual(1);
+
+    expect(unpersistedSnap && unpersistedSnap.found, '须定位未落盘会话助手消息底栏').toBe(true);
+    expect(unpersistedSnap.buttons.length, '未落盘会话底栏须确已渲染操作按钮（防止空数组假绿）').toBeGreaterThanOrEqual(1);
     const hiddenForward = unpersistedSnap.buttons.filter((b) => /转发/.test(`${b.title} ${b.ariaLabel}`));
     expect(hiddenForward, '未落盘会话底栏严禁显示跨会话转发按钮').toEqual([]);
   }

@@ -110,7 +110,22 @@ test('B09 含空格工作区绝对路径、相对含空格、成对括号、外�
   await expect(rightPanel).toContainText('R354_B09_MY_NOTES', { timeout: 10_000 });
 
   await page.locator('.markdown-content [data-link-kind="local-file"]').filter({ hasText: /^page\.tsx$/ }).first().click();
-  await expect(rightPanel).toContainText('R354_B09_AUTH', { timeout: 10_000 });
+  await expect(rightPanel, '点击 page.tsx 须打开右侧文件面板').toBeVisible({ timeout: 10_000 });
+  await expect(rightPanel, '右侧文件面板须切换并定位到 page.tsx').toContainText('page.tsx', { timeout: 10_000 });
+  const codeViewBtn = rightPanel.getByRole('button', { name: /代码|源码/ })
+    .or(rightPanel.getByRole('tab', { name: /代码|源码/ }))
+    .first();
+  await expect(async () => {
+    const hasSource = await rightPanel.evaluate((el) => (el.textContent || '').includes('R354_B09_AUTH'));
+    if (!hasSource && await codeViewBtn.isVisible().catch(() => false)) {
+      const pressed = await codeViewBtn.getAttribute('aria-pressed').catch(() => null);
+      const selected = await codeViewBtn.getAttribute('aria-selected').catch(() => null);
+      if (pressed !== 'true' && selected !== 'true') {
+        await codeViewBtn.click();
+      }
+    }
+    await expect(rightPanel).toContainText('R354_B09_AUTH', { timeout: 1_500 });
+  }).toPass({ timeout: 10_000 });
 
   await page.locator('.markdown-content [data-link-kind="local-file"]').filter({ hasText: /^报告\.md$/ }).first().click();
   await expect(rightPanel).toContainText('R354_B09_ZH_REPORT', { timeout: 10_000 });
@@ -191,15 +206,22 @@ test('B10 非法候选整体拒绝、命令拦截、显式越界前端零请求�
     if (urlMatchesPath(req.url(), '/api/files/read')) fileReadUrls.push(req.url());
   });
 
+  const linkNotice = page.locator('[data-testid="chat-link-notice"]').first();
+  const securityNoticeRe = /越界|禁止|安全|工作区|不允许|符号链接|拒绝|拦截|超出|非法|不可访问|无权|无法打开/;
+
   for (const label of ['点击越界相对', '点击相邻前缀', '点击编码分隔']) {
     const countBefore = fileReadUrls.length;
     const el = page.locator('.markdown-content').getByText(label, { exact: false }).first();
     await expect(el).toBeVisible({ timeout: 6_000 });
     await el.click();
     await expect(
-      page.locator('[data-testid="chat-link-notice"]').first().or(page.getByText(/越界|禁止|安全|工作区外|不允许|拦截/).first()),
-      `显式越界链接「${label}」点击须立刻弹出明确安全拦截提示`,
+      linkNotice,
+      `显式越界链接「${label}」点击须立刻弹出安全拦截提示条`,
     ).toBeVisible({ timeout: 6_000 });
+    await expect(
+      linkNotice,
+      `显式越界链接「${label}」拦截提示条须包含明确安全拒绝语义`,
+    ).toContainText(securityNoticeRe, { timeout: 6_000 });
     expect(fileReadUrls.length, `显式静态越界链接「${label}」严禁发出 /api/files/read 网络请求，实测新增：${JSON.stringify(fileReadUrls.slice(countBefore))}`).toBe(countBefore);
   }
 
@@ -209,9 +231,13 @@ test('B10 非法候选整体拒绝、命令拦截、显式越界前端零请求�
     await expect(symEl).toBeVisible({ timeout: 6_000 });
     await symEl.click();
     await expect(
-      page.locator('[data-testid="chat-link-notice"]').first().or(page.getByText(/越界|禁止|安全|工作区外|符号链接|拒绝|拦截/).first()),
-      '软链逃逸点击后须由服务端拒绝并在界面弹出明确安全拦截提示',
+      linkNotice,
+      '软链逃逸点击后须由服务端拒绝并在界面弹出安全拦截提示条',
     ).toBeVisible({ timeout: 8_000 });
+    await expect(
+      linkNotice,
+      '软链逃逸安全拦截提示条须包含明确拒绝语义',
+    ).toContainText(securityNoticeRe, { timeout: 8_000 });
     await page.waitForTimeout(250);
     const bodyText = await page.locator('body').innerText();
     expect(bodyText, '软链逃逸绝不得泄露工作区外文件内容').not.toContain('R354_OUTSIDE_SECRET_DO_NOT_LEAK');
@@ -725,99 +751,162 @@ test('B16 公网受限态 Fail-Closed、未确认→本机→受限→本机连�
   }
 
   // 2) 同一会话页面内按序验证「未确认 → 本机 → 受限 → 本机」连续切换与迟到旧响应丢弃
-  let authPhase = 'pending';
-  let releasePendingAuth = null;
-  let staleSearchRelease = null;
+  const AUTH_LOCAL_BODY = JSON.stringify({
+    required: false,
+    authed: true,
+    isLocal: true,
+    viaTunnel: false,
+    accessProfile: 'local',
+  });
+  const AUTH_RESTRICTED_BODY = JSON.stringify({
+    required: true,
+    authed: true,
+    isLocal: false,
+    viaTunnel: true,
+    accessProfile: 'standard',
+  });
+
+  let stage = 'pending'; // 'pending' | 'local-first' | 'restricted' | 'local-restored'
+  const pendingAuthResolvers = [];
+  const staleSearchResolvers = [];
+  let authReqTotal = 0;
+  let authResRestricted = 0;
+  let authResLocalAfterRestricted = 0;
   let searchCountPending = 0;
   let searchCountRestricted = 0;
-  let searchCallIndex = 0;
+  let restoredSearchCount = 0;
 
-  await page.route((u) => urlMatchesPath(u.toString(), '/api/auth/status'), async (route) => {
-    if (authPhase === 'pending') {
-      await new Promise((resolve) => { releasePendingAuth = resolve; });
-      return route.fulfill({
+  const releaseResolvers = (list) => {
+    while (list.length > 0) {
+      const fn = list.shift();
+      try { fn(); } catch { /* 忽略 */ }
+    }
+  };
+
+  const authStatusMatcher = (u) => urlMatchesPath(u.toString(), '/api/auth-status');
+  const fileSearchMatcher = (u) => urlMatchesPath(u.toString(), '/api/files/search');
+
+  await page.route(authStatusMatcher, async (route) => {
+    authReqTotal += 1;
+    if (stage === 'pending') {
+      await new Promise((resolve) => { pendingAuthResolvers.push(resolve); });
+    }
+    const curStage = stage;
+    const isRestricted = curStage === 'restricted';
+    try {
+      await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ remote: false, restricted: false, authRequired: false, authenticated: true }),
+        body: isRestricted ? AUTH_RESTRICTED_BODY : AUTH_LOCAL_BODY,
       });
+    } catch {
+      return;
     }
-    if (authPhase === 'restricted') {
-      return route.fulfill({
+    if (isRestricted) authResRestricted += 1;
+    else if (curStage === 'local-restored') authResLocalAfterRestricted += 1;
+  });
+
+  await page.route(fileSearchMatcher, async (route) => {
+    if (stage === 'pending') searchCountPending += 1;
+    if (stage === 'restricted') searchCountRestricted += 1;
+    if (stage === 'local-first') {
+      // 挂起受限前本机搜索，等切到受限再重回本机拿到新响应后才放行（模拟迟到旧响应含 stale-ghost.md）
+      await new Promise((resolve) => { staleSearchResolvers.push(resolve); });
+      try {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ files: ['docs/stale-ghost.md'], truncated: false }),
+        });
+      } catch { /* 前端切域主动中止旧在途请求属预期 */ }
+      return;
+    }
+    if (stage === 'local-restored') restoredSearchCount += 1;
+    try {
+      await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ remote: true, restricted: true, accessProfile: 'standard', authRequired: true, authenticated: true }),
+        body: JSON.stringify({ files: ['docs/fresh-ok.md', 'docs/touched.md'], truncated: false }),
       });
-    }
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ remote: false, restricted: false, authRequired: false, authenticated: true }),
-    });
+    } catch { /* 忽略已中止请求 */ }
   });
 
-  await page.route((u) => urlMatchesPath(u.toString(), '/api/files/search'), async (route) => {
-    if (authPhase === 'pending') searchCountPending += 1;
-    if (authPhase === 'restricted') searchCountRestricted += 1;
-    searchCallIndex += 1;
-    if (searchCallIndex === 1) {
-      // 挂起第 1 次本机搜索，等切到受限再重回本机拿到新响应后才放行（模拟迟到旧响应含 stale-ghost.md）
-      await new Promise((resolve) => { staleSearchRelease = resolve; });
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ files: ['docs/stale-ghost.md'], truncated: false }),
+  const waitAuthReconcile = async (getCount, label) => {
+    const before = getCount();
+    await expect.poll(async () => {
+      if (getCount() > before) return true;
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event('blur'));
+        try {
+          Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+          Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+          document.dispatchEvent(new Event('visibilitychange'));
+        } catch {
+          /* 部分引擎不允许覆写只读属性，忽略并继续派发恢复前台事件 */
+        } finally {
+          try { delete document.visibilityState; } catch { /* 忽略 */ }
+          try { delete document.hidden; } catch { /* 忽略 */ }
+        }
+        window.dispatchEvent(new Event('focus'));
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new Event('pageshow'));
+        window.dispatchEvent(new Event('online'));
       });
-    }
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ files: ['docs/fresh-ok.md', 'docs/touched.md'], truncated: false }),
-    });
-  });
+      await page.waitForTimeout(80);
+      return getCount() > before;
+    }, {
+      timeout: 12_000,
+      intervals: [150, 300, 500, 1000, 1000],
+      message: `${label} 须重新向 /api/auth-status 对账`,
+    }).toBe(true);
+  };
 
-  await bootApp(page, srv.base, { cleanStorage: true });
-  await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'B16_BODY' });
-  await page.waitForTimeout(300);
-
-  // 阶段 A：未确认身份阶段 -> 零 /api/files/search 请求，零文件链接
-  expect(searchCountPending, '未确认本机身份阶段零 /api/files/search 请求').toBe(0);
-  await expect(page.locator('.markdown-content [data-link-kind="local-file"]'), '未确认身份阶段正文须保持纯文本').toHaveCount(0);
-
-  // 阶段 B：放行确认进入本机 -> 发出第 1 次 /api/files/search（被挂起为迟到旧响应）
-  authPhase = 'local';
-  if (releasePendingAuth) releasePendingAuth();
-  await expect.poll(() => Boolean(staleSearchRelease), { timeout: 8_000, message: '进入本机态后应发出第 1 次文件列表请求' }).toBe(true);
-
-  // 阶段 C：切换到受限态并触发前台认证检查 -> 零新请求，零文件链接，零报错
-  authPhase = 'restricted';
-  await page.evaluate(() => {
-    window.dispatchEvent(new Event('focus'));
-    document.dispatchEvent(new Event('visibilitychange'));
-  });
-  await page.waitForTimeout(300);
-  expect(searchCountRestricted, '切至受限态期间严禁发出新的 /api/files/search 请求').toBe(0);
-
-  // 阶段 D：切回本机态 -> 发出新请求返回 fresh-ok.md；随后才放行迟到旧响应（stale-ghost.md）
-  authPhase = 'local';
-  await page.evaluate(() => {
-    window.dispatchEvent(new Event('focus'));
-    document.dispatchEvent(new Event('visibilitychange'));
-  });
-  // 等待本机新鲜索引生效或重选会话触发刷新
-  await page.waitForTimeout(250);
-  if (searchCallIndex < 2) {
+  try {
+    await bootApp(page, srv.base, { cleanStorage: true });
     await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'B16_BODY' });
+    await page.waitForTimeout(300);
+
+    // 阶段 A：未确认身份阶段 -> 确认已拦截 /api/auth-status，零 /api/files/search 请求，零文件链接
+    expect(authReqTotal, '应用初始化须请求公开端点 /api/auth-status').toBeGreaterThanOrEqual(1);
+    expect(searchCountPending, '未确认本机身份阶段零 /api/files/search 请求').toBe(0);
+    await expect(page.locator('.markdown-content [data-link-kind="local-file"]'), '未确认身份阶段正文须保持纯文本').toHaveCount(0);
+
+    // 阶段 B：放行确认进入本机 -> 发出第 1 次 /api/files/search（被挂起为迟到旧响应）
+    stage = 'local-first';
+    releaseResolvers(pendingAuthResolvers);
+    await expect.poll(() => staleSearchResolvers.length > 0, { timeout: 8_000, message: '进入本机态后应发出第 1 次文件列表请求' }).toBe(true);
+
+    // 阶段 C：切换到受限态并触发前台认证对账 -> 零新请求，零文件链接，零报错
+    stage = 'restricted';
+    await waitAuthReconcile(() => authResRestricted, '阶段 C 切至公网受限态');
+    await page.waitForTimeout(250);
+    expect(searchCountRestricted, '切至受限态期间严禁发出新的 /api/files/search 请求').toBe(0);
+    await expect(page.locator('.markdown-content [data-link-kind="local-file"]'), '切至受限态后正文须保持纯文本').toHaveCount(0);
+
+    // 阶段 D：切回本机态并完成认证对账 -> 发出新请求返回 fresh-ok.md；随后才放行迟到旧响应（stale-ghost.md）
+    stage = 'local-restored';
+    await waitAuthReconcile(() => authResLocalAfterRestricted, '阶段 D 重回本机态');
+    await page.waitForTimeout(250);
+    if (restoredSearchCount === 0) {
+      await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'B16_BODY' });
+    }
+    await expect(page.locator('.markdown-content [data-link-kind="local-file"]').filter({ hasText: /^fresh-ok\.md$/ }).first(), '重回本机后 fresh-ok.md 须正常点亮').toBeVisible({ timeout: 10_000 });
+
+    // 放行受限前发出的迟到旧响应 -> 必须被静默丢弃，绝不覆写当前工作区结果
+    releaseResolvers(staleSearchResolvers);
+    await page.waitForTimeout(300);
+    await expect(page.locator('.markdown-content [data-link-kind="local-file"]').filter({ hasText: /^fresh-ok\.md$/ }).first(), '迟到旧响应到达后当前 fresh-ok.md 须仍保持点亮').toBeVisible();
+    await expect(page.locator('.markdown-content [data-link-kind="local-file"]').filter({ hasText: /^stale-ghost\.md$/ }), '迟到旧响应中的 stale-ghost.md 须被静默丢弃，绝不得覆写点亮').toHaveCount(0);
+
+    // 阶段 E：本机配置项变更后刷新，文件链接保持正常
+    await switchDensity(page, '宽松');
+    await switchDensity(page, '标准');
+    await expect(page.locator('.markdown-content [data-link-kind="local-file"]').filter({ hasText: /^fresh-ok\.md$/ }).first()).toBeVisible();
+  } finally {
+    stage = 'local-restored';
+    releaseResolvers(pendingAuthResolvers);
+    releaseResolvers(staleSearchResolvers);
+    await page.unroute(authStatusMatcher).catch(() => {});
+    await page.unroute(fileSearchMatcher).catch(() => {});
   }
-  await expect(page.locator('.markdown-content [data-link-kind="local-file"]').filter({ hasText: /^fresh-ok\.md$/ }).first(), '重回本机后 fresh-ok.md 须正常点亮').toBeVisible({ timeout: 10_000 });
-
-  // 放行受限前发出的迟到旧响应 -> 必须被静默丢弃，绝不覆写当前工作区结果
-  if (staleSearchRelease) staleSearchRelease();
-  await page.waitForTimeout(300);
-  await expect(page.locator('.markdown-content [data-link-kind="local-file"]').filter({ hasText: /^fresh-ok\.md$/ }).first(), '迟到旧响应到达后当前 fresh-ok.md 须仍保持点亮').toBeVisible();
-  await expect(page.locator('.markdown-content [data-link-kind="local-file"]').filter({ hasText: /^stale-ghost\.md$/ }), '迟到旧响应中的 stale-ghost.md 须被静默丢弃，绝不得覆写点亮').toHaveCount(0);
-
-  // 阶段 E：本机配置项变更后刷新，文件链接保持正常
-  await switchDensity(page, '宽松');
-  await switchDensity(page, '标准');
-  await expect(page.locator('.markdown-content [data-link-kind="local-file"]').filter({ hasText: /^fresh-ok\.md$/ }).first()).toBeVisible();
 });
