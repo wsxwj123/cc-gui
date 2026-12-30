@@ -88,6 +88,26 @@ function baseNameAnyPlatform(p) {
   return parts[parts.length - 1] || '';
 }
 
+// 基于会话启动目录 headCwd 统一展开相对路径后再求归一化键，使相对 input.file_path 与绝对 tur.filePath 同口径匹配。
+function normalizeSessionFileKey(filePath, headCwd, platform) {
+  if (typeof filePath !== 'string' || !filePath) return '';
+  const validHeadCwd = typeof headCwd === 'string' && headCwd && !isWindowsNetworkPath(headCwd, platform)
+    ? headCwd
+    : '';
+  const foldCase = platform === 'darwin'
+    || platform === 'win32'
+    || isWindowsPathShape(filePath)
+    || isWindowsPathShape(validHeadCwd);
+
+  if (!isAbsoluteAnyPlatform(filePath) && validHeadCwd && !isWindowsNetworkPath(filePath, platform)) {
+    const normCwd = normalizeFileKey(validHeadCwd, { platform, foldCase });
+    if (normCwd) {
+      return normalizeFileKey(`${normCwd}/${filePath}`, { platform, foldCase });
+    }
+  }
+  return normalizeFileKey(filePath, { platform, foldCase });
+}
+
 // projectHash / sessionId arrive from the request and get concatenated into an
 // fs path under PROJECTS_DIR. A crafted `../../` would escape it. Real values
 // have no slashes / dots-dots / colons / single-dot. (Mirrors safeId in sessions.js.)
@@ -130,14 +150,20 @@ function isNonWriteToolUseResult(tur) {
   return Boolean(
     tur.structuredPatch !== undefined
     || tur.oldString !== undefined
-    || Array.isArray(tur.edits)
+    || tur.edits !== undefined
   );
+}
+
+// 判断 toolUseResult 是否具备 Write 结果特征（create/update 或字符串 originalFile）。
+function hasWriteResultShape(tur) {
+  if (!tur || typeof tur !== 'object' || Array.isArray(tur)) return false;
+  return tur.type === 'create' || tur.type === 'update' || typeof tur.originalFile === 'string';
 }
 
 // 预扫 assistant 中的 tool_use 与 user 中的 toolUseResult：
 // 支持单条 user 记录内多个 tool_result 块按显式 tool_use_id / filePath / Write 唯一性精准配对，
-// 并严格拦截 Edit/MultiEdit 结果及不同文件路径结果的跨工具/跨文件误绑定。
-function indexWriteToolResults(records, platform) {
+// 并严格拦截 Edit/MultiEdit 与其他非 Write 工具及不同文件路径结果的跨工具/跨文件误绑定。
+function indexWriteToolResults(records, platform, headCwd) {
   const toolUseById = new Map();
   for (const record of records) {
     if (record?.type !== 'assistant') continue;
@@ -151,7 +177,7 @@ function indexWriteToolResults(records, platform) {
       toolUseById.set(block.id, {
         name: block.name,
         filePath: fp,
-        fileKey: fp ? normalizeFileKey(fp, { platform }) : '',
+        fileKey: fp ? normalizeSessionFileKey(fp, headCwd, platform) : '',
       });
     }
   }
@@ -162,7 +188,7 @@ function indexWriteToolResults(records, platform) {
 
   const applyTur = (tid, tur) => {
     if (typeof tid !== 'string' || !tid || !tur || typeof tur !== 'object' || Array.isArray(tur)) return;
-    if (isNonWriteToolUseResult(tur)) return;
+    if (isNonWriteToolUseResult(tur) || !hasWriteResultShape(tur)) return;
     if (toolUseById.has(tid) && toolUseById.get(tid).name !== 'Write') return;
     if (tur.type === 'create' || tur.type === 'update') {
       writeIsNew.set(tid, tur.type === 'create');
@@ -177,7 +203,11 @@ function indexWriteToolResults(records, platform) {
       ? tur.tool_use_id
       : (typeof tur.toolUseId === 'string' && tur.toolUseId ? tur.toolUseId : null);
     if (explicitId) {
-      if (isNonWriteToolUseResult(tur) || (toolUseById.has(explicitId) && toolUseById.get(explicitId).name !== 'Write')) {
+      if (
+        isNonWriteToolUseResult(tur)
+        || !hasWriteResultShape(tur)
+        || (toolUseById.has(explicitId) && toolUseById.get(explicitId).name !== 'Write')
+      ) {
         usedIds.add(explicitId);
         return null;
       }
@@ -188,10 +218,11 @@ function indexWriteToolResults(records, platform) {
     if (!available.length) return null;
 
     const hasFilePath = typeof tur.filePath === 'string' && tur.filePath.length > 0;
-    const targetKey = hasFilePath ? normalizeFileKey(tur.filePath, { platform }) : '';
+    const targetKey = hasFilePath ? normalizeSessionFileKey(tur.filePath, headCwd, platform) : '';
 
-    // 明显属于 Edit/MultiEdit 的结果绝不绑定到 Write；在数组场景下消费对应的非 Write 块防位置错位。
-    if (isNonWriteToolUseResult(tur)) {
+    // 明显属于 Edit/MultiEdit 或不具备 Write 结果特征的项，绝不绑定或占用 Write 槽位；
+    // 数组场景下消费对应的非 Write 块防位置错位。
+    if (isNonWriteToolUseResult(tur) || !hasWriteResultShape(tur)) {
       if (arrayItem) {
         let nonWriteMatch = null;
         if (hasFilePath) {
@@ -246,9 +277,27 @@ function indexWriteToolResults(records, platform) {
       return null;
     }
 
+    // 数组无显式 ID 且无 filePath 时，先核对同索引槽位：非 Write 槽位必须原地消费，严禁越位抢占其他 Write。
+    if (arrayItem && idxBlock && !usedIds.has(idxBlock.tool_use_id)) {
+      const idxMeta = toolUseById.get(idxBlock.tool_use_id);
+      if (idxMeta && idxMeta.name !== 'Write') {
+        usedIds.add(idxBlock.tool_use_id);
+        return null;
+      }
+      return idxBlock.tool_use_id;
+    }
+
     const writeBlocks = available.filter((b) => toolUseById.get(b.tool_use_id)?.name === 'Write');
+    // 多块场景下无显式 ID 且无 filePath 时，仅允许带明确 create/update 的对象进入唯一 Write 兜底，拒绝无 type 盲绑。
+    if (resultBlocks.length > 1) {
+      if ((tur.type === 'create' || tur.type === 'update') && writeBlocks.length === 1) {
+        return writeBlocks[0].tool_use_id;
+      }
+      return null;
+    }
+
     if (writeBlocks.length === 1) return writeBlocks[0].tool_use_id;
-    if (available.length === 1 && resultBlocks.length === 1) {
+    if (available.length === 1) {
       const meta = toolUseById.get(available[0].tool_use_id);
       if (!meta || meta.name === 'Write') return available[0].tool_use_id;
     }
@@ -278,18 +327,7 @@ function indexWriteToolResults(records, platform) {
       tur.forEach((item, idx) => {
         if (!item || typeof item !== 'object' || Array.isArray(item)) return;
         const idxBlock = tur.length === resultBlocks.length ? resultBlocks[idx] : null;
-        let tid = resolveTargetId(item, resultBlocks, usedIds, { arrayItem: true, idxBlock });
-        const hasPath = typeof item.filePath === 'string' && item.filePath.length > 0;
-        if (
-          !tid
-          && !hasPath
-          && !isNonWriteToolUseResult(item)
-          && idxBlock
-          && !usedIds.has(idxBlock.tool_use_id)
-          && (!toolUseById.has(idxBlock.tool_use_id) || toolUseById.get(idxBlock.tool_use_id).name === 'Write')
-        ) {
-          tid = idxBlock.tool_use_id;
-        }
+        const tid = resolveTargetId(item, resultBlocks, usedIds, { arrayItem: true, idxBlock });
         if (tid) {
           usedIds.add(tid);
           applyTur(tid, item);
@@ -336,12 +374,23 @@ export function extractFileChanges(records, options = {}) {
   // 退回去会把改动算到更早一轮,单文件恢复就会写回错的版本。
   let snapshotMessageId = null;
 
+  const headCwd = cwdFromHead(list);
   // 预扫 Write 的执行结果:isNewFile (create/update)、originalFile 与失败状态。
-  const { writeIsNew, writeOriginalFile, failedToolUseIds } = indexWriteToolResults(list, platform);
-  // 第二优先：同会话按顺序追踪每个文件最近一次写入的文本（跨平台路径键）。
+  const { writeIsNew, writeOriginalFile, failedToolUseIds } = indexWriteToolResults(list, platform, headCwd);
+  // 第二优先：同会话按顺序追踪每个文件最近一次写入/编辑后的文本（跨平台路径键）。
   const lastWrittenContentByFile = new Map();
-  // 记录每个快照轮次内已 Write 过的文件键，用于区分「本轮首次写可尝试原生备份」与「本轮后续写用上次 Write」。
+  // 记录每个快照轮次内已被 Write/Edit/MultiEdit 同步更新过的文件键，
+  // 防止同轮后续无 originalFile 的 Write 被轮初过时原生备份覆写。
   const writtenFilesBySnapshot = new Map();
+  const markFileUpdatedInTurn = (fileKey, turnBucketKey) => {
+    if (!fileKey) return;
+    let bucket = writtenFilesBySnapshot.get(turnBucketKey);
+    if (!bucket) {
+      bucket = new Set();
+      writtenFilesBySnapshot.set(turnBucketKey, bucket);
+    }
+    bucket.add(fileKey);
+  };
 
   for (const record of list) {
     if (record.type === 'file-history-snapshot') {
@@ -366,6 +415,7 @@ export function extractFileChanges(records, options = {}) {
     const turnMeta = { turnIndex, turnPrompt, turnTs };
     // 写文件、改文件工具的条目带所属那一轮的编号;Bash 条目恒为 null(命令行不为 Bash 改的文件存备份)
     const fileMeta = { ...turnMeta, messageUuid: snapshotMessageId };
+    const turnBucketKey = snapshotMessageId || `turn:${turnIndex}`;
     for (const block of content) {
       if (block.type !== 'tool_use') continue;
       const { name, input, id: toolUseId } = block;
@@ -389,9 +439,9 @@ export function extractFileChanges(records, options = {}) {
             preview: input.new_string?.slice(0, 200) || '',
             oldPreview: input.old_string?.slice(0, 200) || '',
           });
-          // 同步更新同会话前序 Write 缓存（Write → Edit → Write 链路保持最新旧内容）
+          // 同步更新同会话前序 Write 缓存并登记本轮（防止跨轮先 Edit 后 Write 被轮初旧备份覆写）
           if (!toolUseId || !failedToolUseIds.has(toolUseId)) {
-            const fileKey = normalizeFileKey(input.file_path, { platform });
+            const fileKey = normalizeSessionFileKey(input.file_path, headCwd, platform);
             if (fileKey && lastWrittenContentByFile.has(fileKey)) {
               const updated = applyCachedEdit(
                 lastWrittenContentByFile.get(fileKey),
@@ -399,15 +449,23 @@ export function extractFileChanges(records, options = {}) {
                 input.new_string,
                 input.replace_all === true,
               );
-              if (updated !== null) lastWrittenContentByFile.set(fileKey, updated);
+              if (updated !== null) {
+                lastWrittenContentByFile.set(fileKey, updated);
+                markFileUpdatedInTurn(fileKey, turnBucketKey);
+              }
             }
           }
         }
       } else if (name === 'MultiEdit' && input?.file_path && Array.isArray(input.edits)) {
-        const fileKey = normalizeFileKey(input.file_path, { platform });
-        const canSyncCache = Boolean(fileKey && lastWrittenContentByFile.has(fileKey) && (!toolUseId || !failedToolUseIds.has(toolUseId)));
+        const fileKey = normalizeSessionFileKey(input.file_path, headCwd, platform);
+        const canSyncCache = Boolean(
+          fileKey
+          && input.edits.length > 0
+          && lastWrittenContentByFile.has(fileKey)
+          && (!toolUseId || !failedToolUseIds.has(toolUseId))
+        );
         let cachedText = canSyncCache ? lastWrittenContentByFile.get(fileKey) : null;
-        let cacheUpdated = false;
+        let allEditsApplied = canSyncCache;
         input.edits.forEach((edit, editIndex) => {
           const key = `multiedit:${toolUseId || record.uuid}:${input.file_path}:${editIndex}`;
           if (seen.has(key)) return;
@@ -429,16 +487,19 @@ export function extractFileChanges(records, options = {}) {
             preview: edit.new_string?.slice(0, 200) || '',
             oldPreview: edit.old_string?.slice(0, 200) || '',
           });
-          if (canSyncCache && typeof cachedText === 'string') {
+          if (allEditsApplied && typeof cachedText === 'string') {
             const nextText = applyCachedEdit(cachedText, edit.old_string, edit.new_string, edit.replace_all === true);
             if (nextText !== null) {
               cachedText = nextText;
-              cacheUpdated = true;
+            } else {
+              allEditsApplied = false;
             }
           }
         });
-        if (cacheUpdated && typeof cachedText === 'string') {
+        // MultiEdit 保持原子语义：仅当全部子编辑均命中时才提交缓存并登记本轮。
+        if (allEditsApplied && typeof cachedText === 'string') {
           lastWrittenContentByFile.set(fileKey, cachedText);
+          markFileUpdatedInTurn(fileKey, turnBucketKey);
         }
       } else if (name === 'Write' && input?.file_path) {
         const key = `write:${toolUseId || record.uuid}:${input.file_path}:0`;
@@ -446,14 +507,9 @@ export function extractFileChanges(records, options = {}) {
           seen.add(key);
           const isNewFile = writeIsNew.has(toolUseId) ? writeIsNew.get(toolUseId) : null;
           const newContent = typeof input.content === 'string' ? input.content : '';
-          const fileKey = normalizeFileKey(input.file_path, { platform });
-          const turnBucketKey = snapshotMessageId || `turn:${turnIndex}`;
-          let writtenInThisTurn = writtenFilesBySnapshot.get(turnBucketKey);
-          if (!writtenInThisTurn) {
-            writtenInThisTurn = new Set();
-            writtenFilesBySnapshot.set(turnBucketKey, writtenInThisTurn);
-          }
-          const alreadyWrittenInTurn = fileKey ? writtenInThisTurn.has(fileKey) : false;
+          const fileKey = normalizeSessionFileKey(input.file_path, headCwd, platform);
+          const writtenInThisTurn = writtenFilesBySnapshot.get(turnBucketKey);
+          const alreadyWrittenInTurn = Boolean(fileKey && writtenInThisTurn?.has(fileKey));
 
           let oldContent = null;
           let resolvedByOriginal = false;
@@ -492,7 +548,7 @@ export function extractFileChanges(records, options = {}) {
           writeMetaByChange.set(change, {
             newContent,
             hasOldContent,
-            // 仅当非新建、无 originalFile、且为本轮首次写该文件时，路由层可尝试用本轮原生备份提供写前外部旧内容。
+            // 仅当非新建、无 originalFile、且为本轮首次改动该文件时，路由层可尝试用本轮原生备份提供写前外部旧内容。
             canUpgradeFromTurnBackup: isNewFile !== true && !resolvedByOriginal && !alreadyWrittenInTurn,
           });
           changes.push(change);
@@ -500,7 +556,7 @@ export function extractFileChanges(records, options = {}) {
           if (fileKey) {
             if (!toolUseId || !failedToolUseIds.has(toolUseId)) {
               lastWrittenContentByFile.set(fileKey, newContent);
-              writtenInThisTurn.add(fileKey);
+              markFileUpdatedInTurn(fileKey, turnBucketKey);
             } else if (resolvedByOriginal) {
               lastWrittenContentByFile.set(fileKey, oldContent);
             }

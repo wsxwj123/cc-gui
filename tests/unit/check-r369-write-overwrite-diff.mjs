@@ -77,6 +77,12 @@ const writeBlock = (id, filePath, content) => ({
 const editBlock = (id, filePath, oldString, newString, extra = {}) => ({
   type: 'tool_use', id, name: 'Edit', input: { file_path: filePath, old_string: oldString, new_string: newString, ...extra },
 });
+const multiEditBlock = (id, filePath, edits) => ({
+  type: 'tool_use', id, name: 'MultiEdit', input: { file_path: filePath, edits },
+});
+const customToolBlock = (id, name, input = {}) => ({
+  type: 'tool_use', id, name, input,
+});
 const toolResultRec = (blocks, toolUseResult, cwd, n) => ({
   type: 'user',
   uuid: `r-${++seq}`,
@@ -238,6 +244,57 @@ await check('U2 第二优先：无 originalFile 同会话连续 Write、失败�
   assert.match(w2.diff, /^\+tail_v2$/m);
   assert.match(w2.diff, /^ T_\$&$/m);
   assert.doesNotMatch(w2.diff, /BROKEN|^-tag$/m);
+
+  // R2 [重要 2]：跨轮「先 Edit 后 Write」不被轮初原生旧备份覆写
+  const sidCross = 'a3690000-0000-4000-8000-00000000002c';
+  const fCross = path.join(WS, 'cross-edit-write.txt');
+  const fhCross = path.join(homeA, '.claude', 'file-history', sidCross);
+  fs.mkdirSync(fhCross, { recursive: true });
+  const bCrossSnap2 = '222222222222222c@v1';
+  // 第 2 轮轮初快照保存的是 Edit 之前的旧内容（line1-orig）
+  fs.writeFileSync(path.join(fhCross, bCrossSnap2), 'line1-orig\nline2-orig\n', 'utf8');
+  const crossRecs = [
+    promptRec('u2-c-t1', '第 1 轮先 Write', WS, 40),
+    assistantTools([writeBlock('tu_cr_w1', fCross, 'line1-orig\nline2-orig\n')], WS, 41),
+    toolResultRec([trBlock('tu_cr_w1')], { type: 'create', filePath: fCross }, WS, 42),
+    snapRec('u2-c-t2', { 'cross-edit-write.txt': { backupFileName: bCrossSnap2, version: 1, realParentDir: WS } }, 45),
+    promptRec('u2-c-t2', '第 2 轮先 Edit 再 Write', WS, 46),
+    assistantTools([editBlock('tu_cr_ed', fCross, 'line1-orig', 'line1-edited')], WS, 47),
+    toolResultRec([trBlock('tu_cr_ed')], undefined, WS, 48),
+    assistantTools([writeBlock('tu_cr_w2', fCross, 'line1-edited\nline2-final\n')], WS, 49),
+    toolResultRec([trBlock('tu_cr_w2')], { type: 'update', filePath: fCross, originalFile: null }, WS, 50),
+  ];
+  const crossChanges = extractFileChanges(crossRecs);
+  await hydrateWriteOverwriteDiffs(crossChanges, crossRecs, sidCross);
+  const crW2 = crossChanges.find((c) => c.toolUseId === 'tu_cr_w2');
+  assert.equal(crW2.deletions, 1, `跨轮先 Edit 后 Write 仅应删除 line2-orig，不得被轮初备份覆写；diff=\n${crW2.diff}`);
+  assert.equal(crW2.additions, 1);
+  assert.match(crW2.diff, /^-line2-orig$/m);
+  assert.match(crW2.diff, /^\+line2-final$/m);
+  assert.match(crW2.diff, /^ line1-edited$/m);
+  assert.doesNotMatch(crW2.diff, /^-line1-orig$/m);
+
+  // R2 [建议 1]：MultiEdit 原子语义 —— 任一子编辑未命中时整批回滚缓存（不部分提交）
+  const fMe = path.join(WS, 'multi-atomic.txt');
+  const meRecs = [
+    promptRec('u2-me', 'MultiEdit 原子性', WS, 60),
+    assistantTools([writeBlock('tu_me_w1', fMe, 'partA\npartB\npartC\n')], WS, 61),
+    toolResultRec([trBlock('tu_me_w1')], { type: 'create', filePath: fMe }, WS, 62),
+    // 第 1 项命中 partA，第 2 项 MISSING 未命中 -> 原子回滚，缓存仍保持 partA/partB/partC
+    assistantTools([multiEditBlock('tu_me_partial', fMe, [
+      { old_string: 'partA', new_string: 'PART_A_UNCOMMITTED' },
+      { old_string: 'MISSING', new_string: 'X' },
+    ])], WS, 63),
+    toolResultRec([trBlock('tu_me_partial')], undefined, WS, 64),
+    assistantTools([writeBlock('tu_me_w2', fMe, 'partA\npartB_v2\npartC\n')], WS, 65),
+    toolResultRec([trBlock('tu_me_w2')], { type: 'update', filePath: fMe, originalFile: null }, WS, 66),
+  ];
+  const meW2 = extractFileChanges(meRecs).find((c) => c.toolUseId === 'tu_me_w2');
+  assert.equal(meW2.deletions, 1, `MultiEdit 部分未命中不得修改缓存，diff=\n${meW2.diff}`);
+  assert.equal(meW2.additions, 1);
+  assert.match(meW2.diff, /^-partB$/m);
+  assert.match(meW2.diff, /^\+partB_v2$/m);
+  assert.doesNotMatch(meW2.diff, /PART_A_UNCOMMITTED/);
 });
 
 await check('U3 create 新建文件不变：忽略 originalFile、前序 Write 与原生备份', async () => {
@@ -388,6 +445,65 @@ await check('U4 单条 user 记录内多个 tool_result 块精准配对', async 
   ];
   const g3Wr = extractFileChanges(guardRecs3).find((c) => c.toolUseId === 'tu_g3_wr');
   assert.equal(g3Wr.isNewFile, null, '不匹配路径的 create 绝不得跨路径回落把 Write(fileB) 标为 isNewFile=true');
+
+  // R2 [重要 1] 4g: [Bash, Write(fileB)] 数组 [{ stdout: 'ok' }, { type: 'update', filePath: fileB, originalFile: 'old-b' }]
+  const guardRecs4 = [
+    promptRec('u4-g4', '数组含 Bash 与 Write', WS, 19),
+    assistantTools([
+      customToolBlock('tu_g4_bash', 'Bash', { command: 'echo hi' }),
+      writeBlock('tu_g4_wr', fB, 'b-after-bash\n'),
+    ], WS, 20),
+    toolResultRec(
+      [trBlock('tu_g4_bash'), trBlock('tu_g4_wr')],
+      [
+        { stdout: 'ok' },
+        { type: 'update', filePath: fB, originalFile: 'b-before-bash\n' },
+      ],
+      WS, 21,
+    ),
+  ];
+  const g4Wr = extractFileChanges(guardRecs4).find((c) => c.toolUseId === 'tu_g4_wr');
+  assert.equal(g4Wr.isNewFile, false, 'Bash 非 Write 结果不得抢占 Write 槽位');
+  assert.match(g4Wr.diff, /^-b-before-bash$/m);
+  assert.match(g4Wr.diff, /^\+b-after-bash$/m);
+
+  // R2 [重要 1] 4h: [NonWrite({ type: 'create' }), Write(fileB)] 禁止前序非 Write 槽位越位污染 Write(fileB)
+  const guardRecs5 = [
+    promptRec('u4-g5', '非 Write 返回 create 与 Write 并列', WS, 22),
+    assistantTools([
+      customToolBlock('tu_g5_read', 'Read', { file_path: fA }),
+      writeBlock('tu_g5_wr', fB, 'b-new-val\n'),
+    ], WS, 23),
+    toolResultRec(
+      [trBlock('tu_g5_read'), trBlock('tu_g5_wr')],
+      [
+        { type: 'create' },
+        { type: 'update', originalFile: 'b-old-val\n' },
+      ],
+      WS, 24,
+    ),
+  ];
+  const g5Wr = extractFileChanges(guardRecs5).find((c) => c.toolUseId === 'tu_g5_wr');
+  assert.equal(g5Wr.isNewFile, false, '非 Write 槽位的 { type: "create" } 必须原地消费，不得误标 Write(fileB)');
+  assert.match(g5Wr.diff, /^-b-old-val$/m);
+  assert.match(g5Wr.diff, /^\+b-new-val$/m);
+
+  // R2 [重要 1] 4i: 多块单对象无 type 且无 filePath 拒绝盲绑到 Write(fileB)
+  const guardRecs6 = [
+    promptRec('u4-g6', '多块单对象无 type 拒绝盲绑', WS, 25),
+    assistantTools([
+      customToolBlock('tu_g6_read', 'Read', { file_path: fA }),
+      writeBlock('tu_g6_wr', fB, 'b-only-new\n'),
+    ], WS, 26),
+    toolResultRec(
+      [trBlock('tu_g6_read'), trBlock('tu_g6_wr')],
+      { originalFile: 'SHOULD_NOT_BLIND_BIND\n' },
+      WS, 27,
+    ),
+  ];
+  const g6Wr = extractFileChanges(guardRecs6).find((c) => c.toolUseId === 'tu_g6_wr');
+  assert.equal(g6Wr.deletions, 0, '多块单对象无 type 且无 filePath 绝不得盲绑给 Write');
+  assert.doesNotMatch(g6Wr.diff, /SHOULD_NOT_BLIND_BIND/);
 });
 
 await check('U5 Windows 反斜杠与大小写路径匹配（同步 + 备份回查 + Linux 大小写隔离）', async () => {
@@ -498,6 +614,30 @@ await check('U5 Windows 反斜杠与大小写路径匹配（同步 + 备份回�
   assert.match(byMac('tu_rel_t').diff, /^-rel-target-old$/m, '相对 targetFile 命中相对 trackingPath');
   assert.match(byMac('tu_mac_tmp').diff, /^-mac-tmp-old$/m, 'macOS /tmp 与 /private/tmp 别名对齐');
   assert.match(byMac('tu_mac_var').diff, /^-mac-var-old$/m, 'macOS /var 与 /private/var 别名对齐');
+
+  // R2 [建议 2]：相对 input.file_path 与绝对 tur.filePath / 后续绝对 Write 统一按 headCwd 归一化
+  const relAbsRecs = [
+    promptRec('u5-ra', '相对与绝对路径混用', '/ws/proj', 1),
+    assistantTools([writeBlock('tu_ra_1', './sub/mix.txt', 'v1\nkeep\n')], '/ws/proj', 2),
+    toolResultRec(
+      [trBlock('tu_ra_1')],
+      { type: 'update', filePath: '/ws/proj/sub/mix.txt', originalFile: 'v0\nkeep\n' },
+      '/ws/proj', 3,
+    ),
+    assistantTools([writeBlock('tu_ra_2', '/ws/proj/sub/mix.txt', 'v2\nkeep\n')], '/ws/proj', 4),
+    toolResultRec(
+      [trBlock('tu_ra_2')],
+      { type: 'update', filePath: './sub/mix.txt', originalFile: null },
+      '/ws/proj', 5,
+    ),
+  ];
+  const raChanges = extractFileChanges(relAbsRecs, { platform: 'linux' });
+  assert.equal(raChanges[0].isNewFile, false, '相对 input.file_path 应按 headCwd 匹配绝对 tur.filePath');
+  assert.match(raChanges[0].diff, /^-v0$/m);
+  assert.match(raChanges[0].diff, /^\+v1$/m);
+  assert.equal(raChanges[1].deletions, 1, '相对 Write 写入缓存后，后续绝对 Write 应命中同一文件键');
+  assert.match(raChanges[1].diff, /^-v1$/m);
+  assert.match(raChanges[1].diff, /^\+v2$/m);
 });
 
 await check('U6 安全守卫：超限 / 二进制 / 文件软链 / 目录软链 / 非法名 / >200 字符完整内容', async () => {
