@@ -196,25 +196,33 @@ export async function startIsolatedServer({ tag = 'srv', prefs = {}, settings = 
     const aUuid = newUuid();
     const ts1 = new Date(Date.now() - 20_000).toISOString();
     const ts2 = new Date(Date.now() - 10_000).toISOString();
+    const baseMeta = { sessionId: sid, cwd: ws.cwd, version: '2.1.358', userType: 'external', isSidechain: false, gitBranch: 'main' };
     const lines = [
       {
+        ...baseMeta,
         type: 'user',
         uuid: uUuid,
         parentUuid: null,
-        sessionId: sid,
-        cwd: ws.cwd,
         timestamp: ts1,
-        message: { role: 'user', content: [{ type: 'text', text: userText }] },
+        message: { role: 'user', content: userText },
       },
       {
+        ...baseMeta,
         type: 'assistant',
         uuid: aUuid,
         parentUuid: uUuid,
-        sessionId: sid,
-        cwd: ws.cwd,
         timestamp: ts2,
-        message: { role: 'assistant', model: 'claude-sonnet-4-6', content: [{ type: 'text', text: assistantText }] },
+        message: {
+          id: `msg_${aUuid.slice(0, 8)}`,
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-sonnet-4-6',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: assistantText }],
+          usage: { input_tokens: 100, output_tokens: 20 },
+        },
       },
+      { type: 'custom-title', customTitle: title, sessionId: sid },
     ];
     fs.writeFileSync(path.join(ws.pDir, `${sid}.jsonl`), `${lines.map((l) => JSON.stringify(l)).join('\n')}\n`, 'utf8');
     const idxPath = path.join(home, '.claude-gui', 'session-titles.json');
@@ -248,6 +256,15 @@ export async function startIsolatedServer({ tag = 'srv', prefs = {}, settings = 
 }
 
 export async function bootApp(page, base) {
+  await page.addInitScript(() => {
+    try {
+      localStorage.setItem('cgui-tour-seen', '1');
+      localStorage.setItem('cgui-guide-done', '1');
+      localStorage.setItem('cgui_guide_tour_done', '1');
+      localStorage.setItem('cgui-onboarding-dismissed', '1');
+      localStorage.setItem('cgui-env-dismissed', '1');
+    } catch { /* ignore */ }
+  });
   await page.goto(base, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('body', { state: 'visible', timeout: 15_000 });
   await page.waitForTimeout(450);
@@ -260,6 +277,21 @@ export async function bootApp(page, base) {
       await page.waitForTimeout(200);
     }
   }
+}
+
+export async function openSessionByTitle(page, titleText, workspaceName = null) {
+  const projRow = workspaceName
+    ? page.locator('[data-cgui="project-row"]').filter({ hasText: workspaceName }).first()
+    : page.locator('[data-cgui="project-row"]').first();
+  await expect(projRow, `侧栏须显示工作区 ${workspaceName || '(首个)'}`).toBeVisible({ timeout: 15_000 });
+  if ((await projRow.getAttribute('aria-expanded')) === 'false') {
+    await projRow.click();
+  }
+  const row = page.locator('[data-cgui="session-row"]').filter({ hasText: titleText }).first();
+  await expect(row, `展开工作区后须显示会话「${titleText}」`).toBeVisible({ timeout: 15_000 });
+  await row.click();
+  await expect(page.locator('[data-cgui="composer"]').first(), '打开会话后输入区须可见').toBeVisible({ timeout: 15_000 });
+  return row;
 }
 
 export async function openSettingsModal(page, tabId = null) {
