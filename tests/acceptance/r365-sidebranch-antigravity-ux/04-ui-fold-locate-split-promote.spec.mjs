@@ -141,6 +141,10 @@ test('R365-T19 点击「定位来源」：双屏、单屏正式支线、草稿�
   await expect(locateBtn, '支线顶部锚点条须提供「定位来源」按钮').toBeVisible({ timeout: 8_000 });
   await locateBtn.click();
   await expect(page.locator('[data-testid="pane"]').first().getByText('T19_SOURCE_TURN_1').first(), '双屏点击定位来源后母会话须定位至第 1 轮').toBeVisible({ timeout: 8_000 });
+  await expect(
+    page.locator('[data-testid="pane"]').first().locator('[data-source-highlight="1"]').first(),
+    '双屏点击定位来源后母会话目标节点须带 data-source-highlight="1" 高亮',
+  ).toBeVisible({ timeout: 5_000 });
 
   // 2) 草稿定位：关闭支线分屏后，从第 1 轮回复底栏「从此开支线」打开草稿，点击「定位来源」
   const closeBtn = page.locator('[data-testid="pane"]').nth(1).getByRole('button', { name: /关闭分屏|一键关闭|关闭/ }).first();
@@ -159,6 +163,10 @@ test('R365-T19 点击「定位来源」：双屏、单屏正式支线、草稿�
   await draftLocateBtn.click();
   await expect(pane0.getByText('T19_SOURCE_TURN_1').first(), '草稿点击定位来源须定位至对应来源轮次').toBeVisible({ timeout: 8_000 });
   await expect(pane0.getByText('T19_SOURCE_TURN_1').first(), '草稿定位来源后第 1 轮须滚入视口').toBeInViewport({ timeout: 4_000 });
+  await expect(
+    pane0.locator('[data-source-highlight="1"]').first(),
+    '草稿点击定位来源后母会话目标节点须带 data-source-highlight="1" 高亮',
+  ).toBeVisible({ timeout: 5_000 });
 
   // 3) 单屏定位：刷新后直接单屏点击正式支线行打开，点击「定位来源」切回母会话并定位第 1 轮
   await page.reload({ waitUntil: 'domcontentloaded' });
@@ -172,6 +180,10 @@ test('R365-T19 点击「定位来源」：双屏、单屏正式支线、草稿�
   await singleLocateBtn.click();
   await expect(page.locator('[data-testid="side-branch-bar"]'), '单屏定位来源后须切回母会话（撤除支线控制条）').toHaveCount(0, { timeout: 8_000 });
   await expect(page.locator('[data-testid="pane"]').first().getByText('T19_SOURCE_TURN_1').first(), '单屏定位来源切回母会话后须可见第 1 轮').toBeVisible({ timeout: 8_000 });
+  await expect(
+    page.locator('[data-testid="pane"]').first().locator('[data-source-highlight="1"]').first(),
+    '单屏点击定位来源后母会话目标节点须带 data-source-highlight="1" 高亮',
+  ).toBeVisible({ timeout: 5_000 });
 
   // 4) 历史老支线回推（forkedAtUuid: null）：通过 route 模拟元数据缺少 forkedAtUuid，验证依靠继承消息 forkedFromUuid 仍可定位
   await page.route('**/api/side-branches', async (route) => {
@@ -200,6 +212,10 @@ test('R365-T19 点击「定位来源」：双屏、单屏正式支线、草稿�
     await expect(legacyLocateBtn, '历史老支线（forkedAtUuid: null）仍须展示「定位来源」').toBeVisible({ timeout: 8_000 });
     await legacyLocateBtn.click();
     await expect(page.locator('[data-testid="pane"]').first().getByText('T19_SOURCE_TURN_1').first(), '历史老支线须通过继承消息 forkedFromUuid 回推并定位第 1 轮').toBeVisible({ timeout: 8_000 });
+    await expect(
+      page.locator('[data-testid="pane"]').first().locator('[data-source-highlight="1"]').first(),
+      '历史老支线点击定位来源后母会话目标节点须带 data-source-highlight="1" 高亮',
+    ).toBeVisible({ timeout: 5_000 });
   } finally {
     await page.unroute('**/api/side-branches').catch(() => {});
   }
@@ -452,7 +468,7 @@ test('R365-T21 支线控制条「一键关闭分屏」：无待决授权直关�
   await expect(page.locator('[data-testid="pane"]').first().getByText('T21答').first(), '确认关闭后须回到母会话').toBeVisible();
 });
 
-test('R365-T22 支线控制条「升格为独立主会话」闭环：二次确认、不断流、双标签页实时同步与刷新全量展开', async ({ browser }) => {
+test('R365-T22 支线控制条「升格为独立主会话」闭环：二次确认、升格后无控制条（不断流由 API T02 覆盖）、双标签页实时同步与刷新全量展开', async ({ browser }) => {
   const run = uniq('t22');
   const parent = srv.seedLongToolSession(ws, { title: 'T22升格UI母会话', turnCount: 10 });
   const cRes = await srv.api('POST', '/api/side-branches', {

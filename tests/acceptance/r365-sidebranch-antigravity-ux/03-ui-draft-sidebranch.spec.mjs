@@ -555,12 +555,10 @@ test('R365-T16 公网只读/标准受限态草稿策略与满 6 窗格全忙拒�
       await expect(ctrl, `readonly-approve 下 ${testId} 须存在且禁用（不可写）`).toBeVisible({ timeout: 6_000 });
       await expect(ctrl, `readonly-approve 下 ${testId} 须处于禁用态`).toBeDisabled();
     }
-    const roPromote = roBar.locator('[data-testid="side-branch-promote-btn"]').first();
-    if (await roPromote.count() > 0 && await roPromote.isVisible().catch(() => false)) {
-      await expect(roPromote, 'readonly-approve 下 side-branch-promote-btn 若渲染则须处于禁用态').toBeDisabled();
-    } else {
-      await expect(roPromote, 'readonly-approve 下 side-branch-promote-btn 须隐藏或禁用').toHaveCount(0);
-    }
+    await expect(
+      page.locator('[data-testid="side-branch-promote"]'),
+      'readonly-approve 下升格按钮（side-branch-promote）须隐藏',
+    ).toHaveCount(0);
   } finally {
     await page.unroute('**/api/auth-status*').catch(() => {});
     await page.unroute('**/api/health').catch(() => {});
@@ -589,6 +587,12 @@ test('R365-T16 公网只读/标准受限态草稿策略与满 6 窗格全忙拒�
     await expect(sbRow, `侧栏须显示 T16忙支线${i}`).toBeVisible({ timeout: 8_000 });
     await sbRow.click();
     await expect(panes.nth(i).locator('[data-cgui="composer"]').first(), `pane ${i} 须已加载 T16忙支线${i}`).toBeVisible({ timeout: 8_000 });
+    if (i === 1) {
+      await expect(
+        panes.nth(i).locator('[data-testid="side-branch-promote"]').first(),
+        '本机正常态正式支线控制条须展示升格按钮（side-branch-promote）',
+      ).toBeVisible({ timeout: 6_000 });
+    }
   }
 
   try {
