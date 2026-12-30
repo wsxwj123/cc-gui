@@ -13,6 +13,7 @@ import { getLayoutDim, useBoundaryDrag } from '../hooks/useBoundaryDrag.js';
 import { copyText } from '../utils/clipboard.js';
 import { copyButtonKind, pickCopySource, canCopyImageBitmap, copyImageBitmap, COPY_TEXT_MAX_BYTES } from '../utils/fileCopy.js';
 import { officeMediaKind } from '../utils/officeMedia.js';
+import { canRevealLocalPath, revealFileOnDisk } from '../utils/revealFile.js';
 import { buildInlineMediaUrl, loadInlineMediaBlob } from '../utils/chatInlineMedia.js';
 import { queueKeyFor, HOME_DRAFT_KEY } from '../utils/steerQueue.js';
 import { usePanelScope } from './PanelScopeContext.jsx';
@@ -1210,7 +1211,10 @@ function PreviewBody({
   const [savedValue, setSavedValue] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState(null);
+  const [revealing, setRevealing] = useState(false);
+  const revealingRef = useRef(false);
   const lastEditAt = useRef(0);
+  const canReveal = canRevealLocalPath(preview?.path, remoteAuth);
 
   const value = hist.stack[hist.ptr];
   const dirty = editing && value !== savedValue;
@@ -1323,6 +1327,25 @@ function PreviewBody({
       setSaving(false);
     }
   }, [preview.path, value]);
+
+  const handleReveal = useCallback(async () => {
+    if (!canReveal || !preview?.path || revealingRef.current) return;
+    revealingRef.current = true;
+    setRevealing(true);
+    try {
+      const res = await revealFileOnDisk(preview.path);
+      if (!res.ok) {
+        const { confirmDialog } = await import('../utils/confirmDialog.jsx');
+        await confirmDialog(res.error || '定位文件失败', {
+          confirmText: '知道了',
+          cancelText: '关闭',
+        });
+      }
+    } finally {
+      revealingRef.current = false;
+      setRevealing(false);
+    }
+  }, [canReveal, preview?.path]);
 
   const previewBaseDir = useMemo(
     () => parentDirOfPath(preview?.path || ''),
@@ -1449,6 +1472,19 @@ function PreviewBody({
             >
               <ExternalLink size={14} /><span className="max-md:hidden">用默认App打开</span>
             </button>
+            {canReveal && (
+              <button
+                type="button"
+                data-testid="file-preview-reveal-btn"
+                disabled={revealing}
+                onClick={() => void handleReveal()}
+                aria-label="打开所在路径"
+                className="flex items-center gap-1 text-[length:var(--fs-meta)] leading-[1.2] px-1.5 py-0.5 rounded text-ink-faint hover:text-ink hover:bg-canvas-deep disabled:opacity-40 transition-colors shrink-0"
+                title="打开所在路径（在系统文件管理器中定位并选中此文件）"
+              >
+                <FolderOpen size={14} /><span className="max-md:hidden">打开所在路径</span>
+              </button>
+            )}
             {/* 删除只留红色垃圾桶图标(语义在 title/aria-label),不占横排宽度。非当前工作区 inline 媒体隐藏删除按钮。 */}
             {onDelete && !isOutsideInlineMedia && (
               <button
