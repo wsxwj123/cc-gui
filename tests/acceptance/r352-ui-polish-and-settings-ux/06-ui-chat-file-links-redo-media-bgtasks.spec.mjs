@@ -275,8 +275,8 @@ test('T21 [B46 / B47 / B48] 回复「重做」自动跳过打断标记定位真�
 });
 
 test('T22 [B49 / B50 / B51] 内联媒体 SendUserFile、15 分钟 Read 新鲜窗、老图拦截、用户原图不回贴与子代理产出防噪音', async ({ page }) => {
-  // 故意访问工作区外禁止直读图片以验证 403 安全门禁与工具直出预览图回退，提前放行预期 403 资源请求控制台日志
-  allowExpectedConsoleError(page, /403|Forbidden|inline-media|MEDIA_FORBIDDEN/i);
+  // 故意访问工作区外禁止直读图片（或临时路径不存在文件）以验证安全门禁与工具直出预览图回退，提前放行预期 403/404 日志
+  allowExpectedConsoleError(page, /403|404|Forbidden|inline-media|MEDIA_FORBIDDEN/i);
   const mediaDir = path.join(ws.cwd, 'media-t22');
   fs.mkdirSync(mediaDir, { recursive: true });
   const deliverPng = path.join(mediaDir, 'delivered.png');
@@ -302,21 +302,27 @@ test('T22 [B49 / B50 / B51] 内联媒体 SendUserFile、15 分钟 Read 新鲜窗
     ageMs: 30_000,
     turns: [
       {
-        q: '第 1 轮：SendUserFile 显式投递与后台刚生成图 Read 验图（含白名单外带预览图）',
+        q: '第 1 轮：SendUserFile 显式投递交付图',
         tools: [
           { id: 'toolu_t22_send', name: 'SendUserFile', input: { file_path: deliverPng }, result: `Delivered ${deliverPng}` },
+        ],
+        a: 'T22_TURN1_FRESH_DELIVERED 已完成显式投递验收。',
+      },
+      {
+        q: '第 2 轮：无交付图时，仅 Read 15 分钟新鲜产物图与白名单外工具直出预览图',
+        tools: [
           { id: 'toolu_t22_read_fresh', name: 'Read', input: { file_path: freshReadPng }, result: `Read fresh image ${freshReadPng}` },
           {
             id: 'toolu_t22_read_ext',
             name: 'Read',
-            input: { file_path: '/tmp/outside-preview-only-r352.png' },
+            input: { file_path: path.join(srv.home, 'private', 'outside-preview-only-r352.png') },
             result: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: pngB64 } }],
           },
         ],
-        a: 'T22_TURN1_FRESH_DELIVERED 已完成显式投递与新鲜图验收。',
+        a: 'T22_TURN1B_FRESH_READ_ONLY 仅新鲜读文件图进入画廊。',
       },
       {
-        q: '第 2 轮：仅 Read 仓库 3 天前老图，不应刷屏',
+        q: '第 3 轮：仅 Read 仓库 3 天前老图，不应刷屏',
         tools: [
           { id: 'toolu_t22_old', name: 'Read', input: { file_path: oldRepoPng }, result: `Read old image ${oldRepoPng}` },
         ],
@@ -351,23 +357,26 @@ test('T22 [B49 / B50 / B51] 内联媒体 SendUserFile、15 分钟 Read 新鲜窗
   await bootApp(page, srv.base, { cleanStorage: true });
   await openSessionByTitle(page, sess.title, { workspaceName: ws.name, waitText: 'T22_TURN4_SUBAGENT_CLEAN' });
 
-  // 按回合核验每一轮底部画廊数量：
-  // 第 1 轮：3 张（SendUserFile + freshRead + 白名单外工具直出预览图）；且白名单外那张不显示打开本地文件按钮
+  // 按回合核验每一轮底部画廊数量（对齐 r361b 交付优先分层契约）：
+  // 第 1 轮：1 张（SendUserFile）；第 2 轮（无交付图）：2 张（freshRead + 白名单外工具直出预览图，仅 1 个落盘打开按钮）
   const galleries = page.getByTestId('chat-inline-media-gallery');
   await expect(galleries.first(), '第 1 轮须展示内联媒体画廊').toBeVisible({ timeout: 12_000 });
-  const turn1Cards = galleries.first().getByTestId('inline-media-image');
-  await expect(turn1Cards, '第 1 轮须精准呈现 3 张媒体（SendUserFile + 新鲜 Read + 外部预览回退）').toHaveCount(3, { timeout: 12_000 });
-  for (let i = 0; i < 3; i += 1) {
-    await waitImgDecoded(turn1Cards.nth(i).locator('img').first(), `T22第1轮图${i + 1}`);
-  }
-  await expect(
-    galleries.first().locator('[data-testid="inline-media-open-file"]'),
-    '白名单外直出预览图须隐藏无效的「打开本地文件」按钮（最多仅 2 个落盘图有此按钮）',
-  ).toHaveCount(2);
+  const turn1Cards = galleries.nth(0).getByTestId('inline-media-image');
+  await expect(turn1Cards, '第 1 轮 SendUserFile 显式交付图须精准呈现 1 张').toHaveCount(1, { timeout: 12_000 });
+  await waitImgDecoded(turn1Cards.first().locator('img').first(), 'T22第1轮交付图');
 
-  // 第 2 轮（仅读 3 天前老图）与第 3 轮（仅读用户上传原图）：AI 底部画廊必须为 0，绝不刷屏或回贴用户原图
+  const turn1bCards = galleries.nth(1).getByTestId('inline-media-image');
+  await expect(turn1bCards, '第 2 轮无交付图时新鲜 Read 与外部预览回退须精准呈现 2 张').toHaveCount(2, { timeout: 12_000 });
+  await waitImgDecoded(turn1bCards.nth(0).locator('img').first(), 'T22第2轮新鲜Read图1');
+  await waitImgDecoded(turn1bCards.nth(1).locator('img').first(), 'T22第2轮外部预览图2');
+  await expect(
+    galleries.nth(1).locator('[data-testid="inline-media-open-file"]'),
+    '白名单外直出预览图须隐藏无效的「打开本地文件」按钮（仅 1 个落盘图有此按钮）',
+  ).toHaveCount(1);
+
+  // 老图轮与用户上传原图轮：AI 底部画廊必须为 0，绝不刷屏或回贴用户原图
   const turnGalleryCounts = await page.evaluate(() => {
-    const markers = ['T22_TURN1_FRESH_DELIVERED', 'T22_TURN2_OLD_FILTERED', 'T22_TURN3_NO_ECHO_UPLOAD', 'T22_TURN4_SUBAGENT_CLEAN'];
+    const markers = ['T22_TURN1_FRESH_DELIVERED', 'T22_TURN1B_FRESH_READ_ONLY', 'T22_TURN2_OLD_FILTERED', 'T22_TURN3_NO_ECHO_UPLOAD', 'T22_TURN4_SUBAGENT_CLEAN'];
     return markers.map((mk) => {
       const leaf = [...document.querySelectorAll('*')].find((el) => el.childElementCount === 0 && (el.textContent || '').includes(mk));
       if (!leaf) return -1;
@@ -378,10 +387,11 @@ test('T22 [B49 / B50 / B51] 内联媒体 SendUserFile、15 分钟 Read 新鲜窗
       return box ? box.querySelectorAll('[data-testid="inline-media-image"]').length : 0;
     });
   });
-  expect(turnGalleryCounts[0], '第 1 轮内联图数应为 3').toBe(3);
-  expect(turnGalleryCounts[1], '第 2 轮仅 Read 3 天前仓库老图须被 15 分钟窗口过滤，画廊为 0').toBe(0);
-  expect(turnGalleryCounts[2], '第 3 轮用户上传原图严禁回贴至 AI 回复底部画廊，画廊为 0').toBe(0);
-  expect(turnGalleryCounts[3], '第 4 轮子代理明确产出图正常呈现且日志无关路径与 Glob 零误捞，画廊应为 1').toBe(1);
+  expect(turnGalleryCounts[0], '第 1 轮 SendUserFile 交付图数应为 1').toBe(1);
+  expect(turnGalleryCounts[1], '第 2 轮无交付图时新鲜 Read 与回退预览图数应为 2').toBe(2);
+  expect(turnGalleryCounts[2], '第 3 轮仅 Read 3 天前仓库老图须被 15 分钟窗口过滤，画廊为 0').toBe(0);
+  expect(turnGalleryCounts[3], '第 4 轮用户上传原图严禁回贴至 AI 回复底部画廊，画廊为 0').toBe(0);
+  expect(turnGalleryCounts[4], '第 5 轮子代理明确产出图正常呈现且日志无关路径与 Glob 零误捞，画廊应为 1').toBe(1);
 });
 
 test('T23 [B52 / B53] 同名覆写立显最新画面、工作区外安全兜底卡（本机只读 vs 公网脱敏）与灯箱 1:1/分辨率/复制/引用', async ({ page }) => {
@@ -448,11 +458,12 @@ test('T23 [B52 / B53] 同名覆写立显最新画面、工作区外安全兜底�
   const dims = await liveImg.evaluate((el) => ({ w: el.naturalWidth, h: el.naturalHeight }));
   expect(dims, '同名覆写后必须立显最新 v2 尺寸 96×64 而非旧版 40×30').toEqual({ w: 96, h: 64 });
 
-  // 验证工作区外安全兜底卡：本机模式非静默渲染，仅提供只读「在文件夹中显示」「复制路径」，严禁出现扩大白名单或默认应用直接打开按钮
-  await expect(gallery, '工作区外明确生成图片须渲染非静默安全兜底卡（exported-report.png）').toContainText('exported-report.png', { timeout: 10_000 });
-  await expect(gallery, '本机安全兜底卡须提供「在文件夹中显示」').toContainText(/在文件夹中显示/);
-  await expect(gallery, '本机安全兜底卡须提供「复制路径」').toContainText(/复制路径/);
-  await expect(gallery.getByRole('button', { name: /加入白名单|扩大目录|允许此目录|默认应用打开|系统打开/ }), '安全兜底卡严禁提供扩大白名单或默认应用直接执行打开按钮').toHaveCount(0);
+  // 对齐 r361b 本会话白名单单文件授权契约：纯本机模式下，本会话 SendUserFile/Write 产出的工作区外非敏感媒体直接 200 内联预览，不再展示旧灰卡兜底条
+  const exportedCard = gallery.getByTestId('inline-media-image').filter({ hasText: 'exported-report.png' }).first();
+  await expect(exportedCard, '纯本机模式下本会话 SendUserFile 产出的工作区外合法图片须直接内联预览').toBeVisible({ timeout: 10_000 });
+  await waitImgDecoded(exportedCard.locator('img').first(), 'T23 本机本会话外部单文件图片');
+  await expect(gallery, '纯本机模式本会话合法外部图直显后不得出现工作区外灰卡提示').not.toContainText(/工作区外媒体产物|不在预览白名单目录/);
+  await expect(gallery.getByRole('button', { name: /加入白名单|扩大目录|允许此目录|默认应用打开|系统打开/ }), '绝不得出现扩大白名单或默认应用直接执行打开按钮').toHaveCount(0);
 
   // 点击工作区内图片打开灯箱 -> 验证原始分辨率显示（96 × 64）、1:1 / 自适应切换、复制图片与引用到输入框（不自动发送）
   let chatPosts = 0;

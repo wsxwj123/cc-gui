@@ -42,24 +42,24 @@ test.afterAll(async () => {
 });
 
 test('T05 [R355-08] 内存回退内联图片与工作区内联图片点击「引用到输入框」均可真实挂入输入框', async ({ page }) => {
-  // 内存回退图指向工作区外不可直读路径，后端 inline-media 安全拦截返 403 后前端优雅回退到 Read 内存 base64 预览
-  allowExpectedConsoleError(page, /403|Forbidden|inline-media/i);
+  // 内存回退图指向工作区外不可直读或不存在路径，后端 inline-media 返回 403/404 后前端优雅回退到 Read 内存 base64 预览
+  allowExpectedConsoleError(page, /403|404|Forbidden|inline-media/i);
   const pngBase64 = makeSolidPng(80, 60, [0xef, 0x44, 0x44, 255]).toString('base64');
   const wsPngPath = path.join(ws.cwd, 'assets', 'ws-card.png');
 
-  // 构造两类内联图片：
-  // 1) Read 返回内存 base64 图片（路径指向工作区外不可直读路径，走 fallbackSrc -> path='' -> uploadFiles 分支）
-  // 2) Markdown 引用工作区内磁盘图片（走 path -> draftContextChips 分支）
+  // 构造两类内联图片（对齐 r361b 交付优先分层契约，分两轮确保纯 Read 内存回退图直接呈现在画廊中）：
+  // 1) 第 1 轮：无交付图，Read 返回内存 base64 图片（走 fallbackSrc -> path='' -> uploadFiles 分支）
+  // 2) 第 2 轮：Markdown 引用工作区内磁盘图片（走 path -> draftContextChips 分支）
   const sess = srv.seedSession(ws, {
     title: 'T05内联图片引用到输入框',
     turns: [
       {
-        q: '请展示预览图',
+        q: '第 1 轮：读取外部内存预览图',
         tools: [
           {
             id: 'toolu_r355_read_mem_img',
             name: 'Read',
-            input: { file_path: '/tmp/r355-nonexistent-mem-img/anime_masthead.png' },
+            input: { file_path: path.join(srv.home, 'private', 'r355-nonexistent-mem-img', 'anime_masthead.png') },
             result: [
               {
                 type: 'image',
@@ -72,6 +72,10 @@ test('T05 [R355-08] 内存回退内联图片与工作区内联图片点击「引
             ],
           },
         ],
+        a: '第 1 轮已读取内存回退图。',
+      },
+      {
+        q: '第 2 轮：展示工作区磁盘图片',
         a: `图片已生成，磁盘副本位于 ![工作区图](${wsPngPath.replace(/\\/g, '/')})。`,
       },
     ],

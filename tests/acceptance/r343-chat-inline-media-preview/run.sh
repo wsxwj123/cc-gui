@@ -150,13 +150,18 @@ done
 unset CGUI_TAURI http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
 
-RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cgui-r343-runtime.XXXXXX")"
+TMPBASE="/private/var/tmp"
+if [ ! -d "$TMPBASE" ] || [ ! -w "$TMPBASE" ]; then
+  TMPBASE="$(node -e 'const fs=require("node:fs"),os=require("node:os");process.stdout.write(fs.realpathSync(os.tmpdir()))')"
+fi
+RUN_DIR="$(mktemp -d "$TMPBASE/cgui-r343-runtime.XXXXXX")"
 HOME_DIR="$RUN_DIR/home"
+ISO_TMP_DIR="$RUN_DIR/tmp"
 FAKEBIN_DIR="$RUN_DIR/fakebin"
 MANIFEST_FILE="$RUN_DIR/manifest.json"
 PIDFILE="$RUN_DIR/pids"
 
-mkdir -p "$HOME_DIR/.claude/projects" "$HOME_DIR/.claude-gui" "$FAKEBIN_DIR" "$OUT_BASE"
+mkdir -p "$HOME_DIR/.claude/projects" "$HOME_DIR/.claude-gui" "$ISO_TMP_DIR" "$FAKEBIN_DIR" "$OUT_BASE"
 : > "$PIDFILE"
 
 cleanup() {
@@ -217,13 +222,13 @@ fi
 
 if [ "$USE_SANDBOX" = 1 ]; then
   env -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_MODEL -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN \
-    HOME="$HOME_DIR" USERPROFILE="$HOME_DIR" CU_TEST_HOME="$HOME_DIR" PORT="$BPORT" HOST=127.0.0.1 \
+    HOME="$HOME_DIR" USERPROFILE="$HOME_DIR" CU_TEST_HOME="$HOME_DIR" TMPDIR="$ISO_TMP_DIR" TEMP="$ISO_TMP_DIR" TMP="$ISO_TMP_DIR" PORT="$BPORT" HOST=127.0.0.1 \
     PATH="$FAKEBIN_DIR:$PATH" CGUI_FAKE_CLAUDE_DIR="$RUN_DIR/fake-claude" \
     CGUI_DISABLE_FILE_WATCHER=1 CGUI_OPEN_BROWSER=0 \
     sandbox-exec -f "$SBPROFILE" node --import "$CUPRE_URL" "$WORKTREE/server/index.js" > "$RUN_DIR/server.stdout.log" 2> "$RUN_DIR/server.stderr.log" &
 else
   env -u ANTHROPIC_BASE_URL -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_MODEL -u ANTHROPIC_API_KEY -u CLAUDE_CODE_OAUTH_TOKEN \
-    HOME="$HOME_DIR" USERPROFILE="$HOME_DIR" CU_TEST_HOME="$HOME_DIR" PORT="$BPORT" HOST=127.0.0.1 \
+    HOME="$HOME_DIR" USERPROFILE="$HOME_DIR" CU_TEST_HOME="$HOME_DIR" TMPDIR="$ISO_TMP_DIR" TEMP="$ISO_TMP_DIR" TMP="$ISO_TMP_DIR" PORT="$BPORT" HOST=127.0.0.1 \
     PATH="$FAKEBIN_DIR:$PATH" CGUI_FAKE_CLAUDE_DIR="$RUN_DIR/fake-claude" \
     CGUI_DISABLE_FILE_WATCHER=1 CGUI_OPEN_BROWSER=0 \
     node --import "$CUPRE_URL" "$WORKTREE/server/index.js" > "$RUN_DIR/server.stdout.log" 2> "$RUN_DIR/server.stderr.log" &
