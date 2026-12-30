@@ -2,11 +2,15 @@
 // 独立于 App.jsx 的 SessionItem 区域，保持侧栏行静态守卫整洁且所有图标统一经 Icon.jsx。
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  ArchiveBoxDown, ArchiveRestore, BellOff, Bot, Check, Columns2, Copy, CornerLeftUp, GitBranch,
-  Loader2, MoreVertical, Pencil, Pin, Settings, Sparkles, Trash2, Wrench, X,
+  ArchiveBoxDown, ArchiveRestore, BellOff, Bot, Check, ChevronDown, ChevronUp, Columns2, Copy, CornerLeftUp,
+  ExternalLink, GitBranch, Loader2, Lock, MapPin, MoreVertical, Pencil, Pin, Settings, Sparkles, Trash2, Wrench, X,
 } from './Icon.jsx';
 import { AnchoredPopover } from './SessionSelectors.jsx';
-import { useStore } from '../stores/sessionStore.js';
+import {
+  useStore,
+  canPromoteSideBranchByAuth,
+  mustForceNoToolsByAuth,
+} from '../stores/sessionStore.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { useXsEnabled } from '../utils/xsession.js';
@@ -398,24 +402,35 @@ function formatNotifyStatusText(branch, xsEnabled, localWarning) {
 }
 
 /**
- * 支线会话顶部控制条（位于对话区上方、顶栏下方）：
- * - 工具模式开关（完整工具 / 仅对话（零工具））
+ * 支线会话顶部控制条（位于对话区上方、顶栏下方），同时支持正式支线与纯内存草稿支线：
+ * - 工具模式开关（完整工具 / 仅对话（零工具）；公网 standard 锁定仅对话）
  * - 完成后通知主会话开关 + 通知状态提示
- * - 「总结带回主输入框」按钮（前置核验父会话存活/归档、504/429 降级引用）
+ * - 正式态：「总结带回主输入框」与「升格为独立主会话」（仅本机/lan-parity 可见可用，二次确认）
+ * - 分屏态：「一键关闭分屏」按钮
  */
 export function SideBranchControlBar({
-  branch,
+  branch = null,
+  draftBranch = null,
+  paneCount = 1,
   model = null,
   lastAssistantText = '',
   onQuoteLastReply = null,
+  onCloseSplit = null,
+  onCancelDraftCreate = null,
+  anchorSlot = null,
 }) {
   const xsEnabled = useXsEnabled();
+  const remoteAuth = useStore((s) => s.remoteAuth);
   const [updatingTools, setUpdatingTools] = useState(false);
   const [updatingNotify, setUpdatingNotify] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
+  const [promoting, setPromoting] = useState(false);
   const [localWarning, setLocalWarning] = useState('');
   const summarizeAbortRef = useRef(null);
   const userCancelledRef = useRef(false);
+
+  const isDraft = Boolean(!branch?.sessionId && draftBranch?.sideBranchDraft === true);
+  const identityKey = isDraft ? draftBranch?.draftId : branch?.sessionId;
 
   useEffect(() => {
     setLocalWarning('');
@@ -423,19 +438,35 @@ export function SideBranchControlBar({
     summarizeAbortRef.current?.abort();
     summarizeAbortRef.current = null;
     setSummarizing(false);
+    setPromoting(false);
     return () => {
       summarizeAbortRef.current?.abort();
       summarizeAbortRef.current = null;
     };
-  }, [branch?.sessionId]);
+  }, [identityKey]);
 
-  if (!branch?.sessionId) return null;
+  if (!isDraft && !branch?.sessionId) return null;
 
-  const statusText = formatNotifyStatusText(branch, xsEnabled, localWarning);
-  const showOpenXsSettings = Boolean(branch.notifyParent && !xsEnabled);
+  const forceNoTools = mustForceNoToolsByAuth(remoteAuth);
+  const canPromote = !isDraft && canPromoteSideBranchByAuth(remoteAuth);
+  const isCreating = Boolean(isDraft && draftBranch?.creating);
+  const effectiveNoTools = isDraft
+    ? (forceNoTools ? true : Boolean(draftBranch?.noTools))
+    : Boolean(branch?.noTools);
+  const effectiveNotify = isDraft ? Boolean(draftBranch?.notifyParent) : Boolean(branch?.notifyParent);
+  const toolsLocked = forceNoTools && effectiveNoTools;
+
+  const statusText = isDraft
+    ? (isCreating ? '正在创建支线并发送首句…' : (effectiveNotify && !xsEnabled ? '跨会话总开关未开启，回合完成后暂不自动通知主会话' : ''))
+    : formatNotifyStatusText(branch, xsEnabled, localWarning);
+  const showOpenXsSettings = Boolean(effectiveNotify && !xsEnabled);
 
   const toggleTools = async () => {
-    if (updatingTools) return;
+    if (updatingTools || isCreating || toolsLocked) return;
+    if (isDraft) {
+      useStore.getState().updateSideBranchDraftPrefs(draftBranch.draftId, { noTools: !effectiveNoTools });
+      return;
+    }
     setUpdatingTools(true);
     try {
       const res = await useStore.getState().updateSideBranchPrefs(branch.sessionId, { noTools: !branch.noTools });
@@ -448,7 +479,11 @@ export function SideBranchControlBar({
   };
 
   const toggleNotify = async () => {
-    if (updatingNotify) return;
+    if (updatingNotify || isCreating) return;
+    if (isDraft) {
+      useStore.getState().updateSideBranchDraftPrefs(draftBranch.draftId, { notifyParent: !effectiveNotify });
+      return;
+    }
     setUpdatingNotify(true);
     setLocalWarning('');
     try {
@@ -463,13 +498,32 @@ export function SideBranchControlBar({
     }
   };
 
+  const handlePromote = async () => {
+    if (isDraft || !canPromote || promoting || !branch?.sessionId) return;
+    const confirmed = await confirmDialog('将此支线升格为独立主会话？', {
+      confirmText: '确认升格',
+      cancelText: '取消',
+      detail: '升格后将解除与原主会话的父子关联、停止向原主会话自动汇报，并保留全部对话历史（不会自动放宽原受限权限）。流式运行中升格不断流。',
+    });
+    if (!confirmed) return;
+    setPromoting(true);
+    try {
+      const res = await useStore.getState().promoteSideBranch(branch.sessionId, branch.projectHash);
+      if (!res?.ok) {
+        useStore.getState().showSideBranchNotice({ tone: 'error', text: res?.error || '升格为独立主会话失败' });
+      }
+    } finally {
+      setPromoting(false);
+    }
+  };
+
   const handleCancelSummarize = () => {
     userCancelledRef.current = true;
     summarizeAbortRef.current?.abort();
   };
 
   const handleSummarizeToParent = async () => {
-    if (summarizing) return;
+    if (isDraft || summarizing || !branch?.sessionId) return;
     setSummarizing(true);
     const st = useStore.getState();
     const ctrl = new AbortController();
@@ -477,9 +531,6 @@ export function SideBranchControlBar({
     summarizeAbortRef.current = ctrl;
     const fallbackCopyText = String(lastAssistantText || '').trim() || '（当前支线暂无末条回复可复制）';
     try {
-      // B21 前置真实核验所属主会话是否已归档或已被删（避免发无意义摘要模型请求）
-      // 注意：verifyParentTargetBeforeBringBack 检测到父会话已删时会立即 applySideBranchDelta 卸载本控制条，
-      // 卸载会触发 ctrl.abort()，故此处仅按 userCancelledRef 判定主动取消，确保仍能弹出删除与复制兜底提示。
       const check = await st.verifyParentTargetBeforeBringBack(branch);
       if (userCancelledRef.current) return;
       if (!check.ok) {
@@ -596,50 +647,55 @@ export function SideBranchControlBar({
   return (
     <div
       data-testid="side-branch-bar"
-      className="shrink-0 px-3 py-1.5 border-b border-canvas-deep/60 bg-canvas-warm/70 flex items-center gap-2 flex-wrap text-[0.75rem] font-body relative z-20"
+      data-side-branch-draft={isDraft ? '1' : undefined}
+      className="shrink-0 border-b border-canvas-deep/60 bg-canvas-warm/70 text-[length:var(--fs-meta)] leading-[1.2] font-body relative z-20"
     >
+      <div className="px-3 py-1.5 flex items-center gap-2 flex-wrap">
       <span className="inline-flex items-center gap-1 font-medium text-accent shrink-0">
-        <GitBranch size={12} />
-        <span>支线会话</span>
+        {isCreating ? <Loader2 size={12} className="animate-spin" /> : <GitBranch size={12} />}
+        <span>{isDraft ? '支线草稿' : '支线会话'}</span>
       </span>
 
       <button
         type="button"
         data-testid="side-branch-tools-toggle"
-        disabled={updatingTools}
+        disabled={updatingTools || isCreating || toolsLocked}
+        aria-pressed={effectiveNoTools}
         onClick={toggleTools}
-        title={branch.noTools ? '当前为仅对话（零工具/零MCP/零技能），点击切回完整工具' : '当前允许使用完整工具，点击切换为仅对话（零工具）'}
-        className={`h-6 px-2 rounded-md border text-[0.75rem] inline-flex items-center gap-1 transition-colors disabled:opacity-50 ${
-          branch.noTools
+        title={toolsLocked
+          ? '当前公网受限模式锁定为仅对话（零工具），不可切换为完整工具'
+          : (effectiveNoTools ? '当前为仅对话（零工具/零MCP/零技能），点击切回完整工具' : '当前允许使用完整工具，点击切换为仅对话（零工具）')}
+        className={`h-6 px-2 rounded-md border text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 transition-colors disabled:opacity-50 ${
+          effectiveNoTools
             ? 'border-amber-400/70 bg-amber-500/10 text-amber-700'
             : 'border-canvas-deep bg-canvas text-ink-soft hover:text-ink'
         }`}
       >
-        <Wrench size={11} className="shrink-0" />
-        <span>{branch.noTools ? '仅对话（零工具）' : '完整工具'}</span>
+        {toolsLocked ? <Lock size={11} className="shrink-0" /> : <Wrench size={11} className="shrink-0" />}
+        <span>{effectiveNoTools ? '仅对话（零工具）' : '完整工具'}</span>
       </button>
 
       <button
         type="button"
         data-testid="side-branch-notify-toggle"
-        disabled={updatingNotify}
+        disabled={updatingNotify || isCreating}
         onClick={toggleNotify}
-        aria-pressed={Boolean(branch.notifyParent)}
+        aria-pressed={effectiveNotify}
         title="开启后，支线每轮对话完成时自动通过跨会话渠道向主会话汇报结论"
-        className={`h-6 px-2 rounded-md border text-[0.75rem] inline-flex items-center gap-1 transition-colors disabled:opacity-50 ${
-          branch.notifyParent
+        className={`h-6 px-2 rounded-md border text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 transition-colors disabled:opacity-50 ${
+          effectiveNotify
             ? 'border-accent/50 bg-accent/10 text-accent font-medium'
             : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
         }`}
       >
-        {branch.notifyParent ? <Check size={11} className="shrink-0" /> : <BellOff size={11} className="shrink-0" />}
+        {effectiveNotify ? <Check size={11} className="shrink-0" /> : <BellOff size={11} className="shrink-0" />}
         <span>完成后通知主会话</span>
       </button>
 
-      {(branch.notifyParent || branch.lastNotifyStatus || localWarning) && statusText && (
+      {statusText && (
         <span
           data-testid="side-branch-notify-status"
-          className="text-[0.75rem] text-ink-muted truncate max-w-[300px]"
+          className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted truncate max-w-[300px]"
           title={statusText}
         >
           {statusText}
@@ -651,7 +707,7 @@ export function SideBranchControlBar({
           type="button"
           data-testid="side-branch-open-xs-settings"
           onClick={() => window.dispatchEvent(new CustomEvent('cgui:open-settings', { detail: { section: 'set-xsession', tab: 'session' } }))}
-          className="h-5 px-1.5 rounded border border-accent/35 bg-accent/10 text-accent hover:bg-accent/15 text-[0.75rem] inline-flex items-center gap-1 shrink-0 transition-colors"
+          className="h-5 px-1.5 rounded border border-accent/35 bg-accent/10 text-accent hover:bg-accent/15 text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 shrink-0 transition-colors"
           title="打开设置中的「跨会话消息」总开关"
         >
           <Settings size={10} />
@@ -660,30 +716,146 @@ export function SideBranchControlBar({
       )}
 
       <div className="ml-auto flex items-center gap-1.5 shrink-0">
-        {summarizing && (
+        {isDraft && isCreating && typeof onCancelDraftCreate === 'function' && (
           <button
             type="button"
-            data-testid="side-branch-summarize-cancel"
-            onClick={handleCancelSummarize}
-            title="取消当前摘要生成并终止后台摘要进程"
-            className="h-6 px-2 rounded-md border border-canvas-deep bg-canvas text-ink-muted hover:text-ink hover:bg-canvas-warm text-[0.75rem] inline-flex items-center gap-1 transition-colors"
+            data-testid="side-branch-cancel-create"
+            onClick={onCancelDraftCreate}
+            title="取消创建支线会话并中止请求"
+            className="h-6 px-2 rounded-md border border-canvas-deep bg-canvas text-ink-muted hover:text-ink hover:bg-canvas-warm text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 transition-colors"
           >
             <X size={11} />
             <span>取消</span>
           </button>
         )}
+        {!isDraft && summarizing && (
+          <button
+            type="button"
+            data-testid="side-branch-summarize-cancel"
+            onClick={handleCancelSummarize}
+            title="取消当前摘要生成并终止后台摘要进程"
+            className="h-6 px-2 rounded-md border border-canvas-deep bg-canvas text-ink-muted hover:text-ink hover:bg-canvas-warm text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 transition-colors"
+          >
+            <X size={11} />
+            <span>取消</span>
+          </button>
+        )}
+        {!isDraft && (
+          <button
+            type="button"
+            data-testid="side-branch-summarize-to-parent"
+            disabled={summarizing}
+            onClick={handleSummarizeToParent}
+            title="由一次性零工具模型总结本支线核心结论，填入主会话输入框（不自动发送、不写盘）"
+            className="h-6 px-2.5 rounded-md border border-accent/40 bg-accent/10 text-accent hover:bg-accent/15 disabled:opacity-50 text-[length:var(--fs-meta)] leading-[1.2] font-medium inline-flex items-center gap-1 transition-colors"
+          >
+            {summarizing ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} />}
+            <span>{summarizing ? '正在生成摘要…' : '总结带回主输入框'}</span>
+          </button>
+        )}
+        {canPromote && (
+          <button
+            type="button"
+            data-testid="side-branch-promote"
+            disabled={promoting}
+            onClick={handlePromote}
+            title="将此支线升格为独立主会话（解除父子关联、保留历史、不自动提权）"
+            className="h-6 px-2 rounded-md border border-canvas-deep bg-canvas text-ink-soft hover:text-ink hover:bg-canvas-warm disabled:opacity-50 text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 transition-colors"
+          >
+            {promoting ? <Loader2 size={11} className="animate-spin" /> : <ExternalLink size={11} />}
+            <span>升格为独立主会话</span>
+          </button>
+        )}
+        {paneCount > 1 && typeof onCloseSplit === 'function' && (
+          <button
+            type="button"
+            data-testid="side-branch-close-split"
+            onClick={onCloseSplit}
+            title="一键关闭当前支线分屏（后台运行不中断，焦点回主会话）"
+            aria-label="关闭分屏"
+            className="h-6 px-2 rounded-md border border-canvas-deep bg-canvas text-ink-muted hover:text-ink hover:bg-canvas-warm text-[length:var(--fs-meta)] leading-[1.2] inline-flex items-center gap-1 transition-colors"
+          >
+            <X size={11} />
+            <span>关闭分屏</span>
+          </button>
+        )}
+      </div>
+      </div>
+      {anchorSlot}
+    </div>
+  );
+}
+
+/**
+ * r365: 支线顶部单行来源锚点条（正式活跃支线折叠/展开控制 + 草稿来源提示 + 定位来源）。
+ */
+export function SideBranchInheritAnchorBar({
+  isDraft = false,
+  parentTitle = '',
+  upToUuid = null,
+  summary = null,
+  expanded = false,
+  expanding = false,
+  locating = false,
+  onToggleExpand = null,
+  onLocateSource = null,
+}) {
+  if (!isDraft && !summary) return null;
+  const turns = Number.isInteger(summary?.inheritedTurnCount) ? summary.inheritedTurnCount : 0;
+  const items = Number.isInteger(summary?.inheritedItemCount) ? summary.inheritedItemCount : 0;
+  const label = isDraft
+    ? `源自「${parentTitle || '主会话'}」${upToUuid ? '指定轮次' : '最新对话'}（未保存草稿，发送首句时落盘）`
+    : `继承自「${parentTitle || '主会话'}」${turns > 0 ? `前 ${turns} 轮对话` : ` ${items} 条历史消息`}`;
+
+  return (
+    <div
+      data-testid="side-branch-inherit-bar"
+      data-inherited-expanded={expanded ? '1' : '0'}
+      className="px-3 py-1 border-t border-canvas-deep/50 bg-canvas-warm/40 flex items-center gap-2 text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-muted"
+    >
+      <GitBranch size={12} className="text-accent shrink-0" />
+      <span className="truncate flex-1 min-w-0" title={label}>{label}</span>
+      {!isDraft && typeof onToggleExpand === 'function' && (
         <button
           type="button"
-          data-testid="side-branch-summarize-to-parent"
-          disabled={summarizing}
-          onClick={handleSummarizeToParent}
-          title="由一次性零工具模型总结本支线核心结论，填入主会话输入框（不自动发送、不写盘）"
-          className="h-6 px-2.5 rounded-md border border-accent/40 bg-accent/10 text-accent hover:bg-accent/15 disabled:opacity-50 text-[0.75rem] font-medium inline-flex items-center gap-1 transition-colors"
+          data-testid="side-branch-toggle-inherited"
+          disabled={expanding}
+          onClick={onToggleExpand}
+          className="h-6 px-2 rounded border border-canvas-deep bg-canvas text-ink-soft hover:text-ink hover:bg-canvas-warm disabled:opacity-50 inline-flex items-center gap-1 shrink-0 transition-colors"
         >
-          {summarizing ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} />}
-          <span>{summarizing ? '正在生成摘要…' : '总结带回主输入框'}</span>
+          {expanding
+            ? <Loader2 size={11} className="animate-spin" />
+            : (expanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />)}
+          <span>{expanding ? '加载中…' : (expanded ? '收起继承历史' : '展开继承历史')}</span>
         </button>
-      </div>
+      )}
+      {typeof onLocateSource === 'function' && (
+        <button
+          type="button"
+          data-testid="side-branch-locate-source"
+          disabled={locating}
+          onClick={onLocateSource}
+          title="在所属主会话中定位并高亮来源轮次"
+          className="h-6 px-2 rounded border border-accent/35 bg-accent/10 text-accent hover:bg-accent/15 disabled:opacity-50 inline-flex items-center gap-1 shrink-0 transition-colors"
+        >
+          {locating ? <Loader2 size={11} className="animate-spin" /> : <MapPin size={11} />}
+          <span>定位来源</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** 展开继承历史后，渲染在继承历史与支线自身对话之间的轻量分界线。 */
+export function SideBranchBoundaryDivider() {
+  return (
+    <div
+      data-testid="side-branch-inherit-boundary"
+      className="px-6 py-2 flex items-center gap-3 text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-faint select-none"
+    >
+      <div className="h-px flex-1 bg-canvas-deep/70" />
+      <span>以上为继承自母会话的历史 · 以下为支线新对话</span>
+      <div className="h-px flex-1 bg-canvas-deep/70" />
     </div>
   );
 }

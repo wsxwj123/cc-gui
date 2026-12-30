@@ -9,7 +9,8 @@ import { parseJsonl } from '../utils/jsonl-parser.js';
 import { SESSION_UUID_RE } from '../utils/safe-path.js';
 import { permissionClass } from './xsession-policy.js';
 import { isRealUserQuestion } from './fork-native.js';
-import { readXsEnabledSync, loadPrefs, setSessionSyncPermissionBridge } from '../routes/prefs.js';
+import { normalizeSessionSync } from '../session-sync.js';
+import { readXsEnabledSync, loadPrefs, setSessionSyncPermissionBridge, updatePrefs } from '../routes/prefs.js';
 import {
   closeIdleSessionSlots,
   getConfirmedSessionMode,
@@ -464,10 +465,12 @@ export function findSafeBranchAnchor(records, explicitUpToUuid = null) {
   if (!hasConvMessage) return { ok: false, errorCode: 'SESSION_EMPTY' };
 
   if (openToolUses.size === 0) {
+    const leafUuid = chain[limitIdx]?.uuid ?? null;
     if (explicitUpToUuid !== null && explicitUpToUuid !== undefined) {
       return {
         ok: true,
-        upToUuid: chain[limitIdx].uuid,
+        upToUuid: leafUuid,
+        anchorUuid: leafUuid,
         exactCutoff: true,
         trimmedInFlightTurn: false,
       };
@@ -475,6 +478,7 @@ export function findSafeBranchAnchor(records, explicitUpToUuid = null) {
     return {
       ok: true,
       upToUuid: null,
+      anchorUuid: leafUuid,
       exactCutoff: false,
       trimmedInFlightTurn: false,
     };
@@ -486,6 +490,7 @@ export function findSafeBranchAnchor(records, explicitUpToUuid = null) {
   return {
     ok: true,
     upToUuid: lastBalancedUuid,
+    anchorUuid: lastBalancedUuid,
     exactCutoff: true,
     trimmedInFlightTurn: true,
   };
@@ -876,6 +881,130 @@ export async function removeSideBranch(sessionId) {
 }
 
 /**
+ * r365: 将指定支线升格为独立主会话（单向锁序 withSideBranchesQueue -> withPrefsQueue）：
+ * 1. 锁内校验存在、projectHash 一致与 probeFile 逐级路径探测；
+ * 2. 若原 maxPermissionClass === 'guarded'，单次 updatePrefs(..., { rebuildCorrupt: false }) 原子固化受限档位（失败中止返 500）；
+ * 3. 写 side-branches.json 移除映射（失败不污染内存屏障）；
+ * 4. 仅清理该 sid 的收紧屏障与 notifyEnabledAtBySid；
+ * 5. 锁外严格按先后顺序广播：先 session-sync（若固化），再 side-branches:delta { op: 'remove', sessionId }。
+ */
+export async function promoteSideBranch(sessionId, {
+  projectHash,
+  probeFile,
+  persistGuardedMode = null,
+} = {}) {
+  if (typeof sessionId !== 'string' || !SESSION_UUID_RE.test(sessionId)) {
+    return { ok: false, status: 400, code: 'SIDE_BRANCH_INVALID_INPUT', error: 'sessionId 必须为合法会话 UUID' };
+  }
+  if (typeof projectHash !== 'string' || !PROJECT_HASH_RE.test(projectHash)) {
+    return { ok: false, status: 400, code: 'SIDE_BRANCH_INVALID_INPUT', error: 'projectHash 参数格式不合法' };
+  }
+
+  const sid = sessionId.toLowerCase();
+  const homeKey = currentHomeKey();
+
+  const defaultPersistGuardedMode = async (targetSid, fallbackGuardedMode) => {
+    let synced = null;
+    await updatePrefs((p) => {
+      const maps = normalizeSessionSync(p.sessionSync);
+      let curVal = maps.permissionModes[targetSid];
+      let curKey = targetSid;
+      if (curVal === undefined) {
+        for (const k of Object.keys(maps.permissionModes)) {
+          if (k.toLowerCase() === targetSid) {
+            curVal = maps.permissionModes[k];
+            curKey = k;
+            break;
+          }
+        }
+      }
+      if (typeof curVal !== 'string' || !curVal || permissionClass(curVal) !== 'guarded') {
+        if (curKey !== targetSid) delete maps.permissionModes[curKey];
+        maps.permissionModes[targetSid] = fallbackGuardedMode;
+        p.sessionSync = maps;
+      } else if (curKey !== targetSid) {
+        delete maps.permissionModes[curKey];
+        maps.permissionModes[targetSid] = curVal;
+        p.sessionSync = maps;
+      }
+      synced = maps;
+    }, { rebuildCorrupt: false });
+    return synced;
+  };
+
+  let outcome;
+  try {
+    outcome = await withSideBranchesQueue(async () => {
+      const entry = await loadUnlocked(homeKey);
+      const rawCur = entry.branches[sid];
+      if (!rawCur) {
+        return { ok: false, status: 404, code: 'SIDE_BRANCH_NOT_FOUND', error: '目标支线会话不存在或已升格' };
+      }
+      const cur = applyBarrierToRecord(rawCur, homeKey);
+      if (cur.projectHash !== projectHash) {
+        return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', error: '目标支线会话与工作区不匹配' };
+      }
+
+      const probe = typeof probeFile === 'function'
+        ? await probeFile(sid, projectHash)
+        : { status: 'enoent' };
+      if (probe?.status === 'io-error') {
+        return { ok: false, status: 500, code: 'STORAGE_WRITE_FAILED', error: '检查支线会话文件状态失败' };
+      }
+      if (probe?.status !== 'exists') {
+        return { ok: false, status: 404, code: 'SESSION_NOT_FOUND', error: '支线会话文件不存在或不可访问' };
+      }
+
+      let syncedSessionSync = null;
+      if (cur.maxPermissionClass === 'guarded') {
+        const fallbackGuardedMode = permissionClass(cur.parentPermissionMode) === 'guarded'
+          ? cur.parentPermissionMode
+          : 'default';
+        try {
+          const persister = typeof persistGuardedMode === 'function'
+            ? persistGuardedMode
+            : defaultPersistGuardedMode;
+          syncedSessionSync = await persister(sid, fallbackGuardedMode, cur) || null;
+        } catch (err) {
+          console.warn(`[side-branches] 升格前固化受限权限失败 sid=${sid.slice(0, 12)}: ${safeErrorCode(err)}`);
+          return { ok: false, status: 500, code: 'STORAGE_WRITE_FAILED', error: '固化受限权限配置失败，已中止升格' };
+        }
+      }
+
+      const nextBranches = Object.assign(Object.create(null), entry.branches);
+      delete nextBranches[sid];
+      await persistBranchesUnlocked(nextBranches, homeKey);
+      entry.branches = nextBranches;
+
+      tightenedBranchBarrierByHome.get(homeKey)?.delete(sid);
+      notifyEnabledAtBySid.delete(sid);
+
+      return {
+        ok: true,
+        sessionId: sid,
+        previousParentSessionId: cur.parentSessionId,
+        previousNoTools: cur.noTools === true,
+        syncedSessionSync,
+      };
+    }, homeKey);
+  } catch (err) {
+    return {
+      ok: false,
+      status: 500,
+      code: err instanceof SideBranchStorageError ? err.code : 'STORAGE_WRITE_FAILED',
+      error: '支线升格写入失败',
+    };
+  }
+
+  if (!outcome?.ok) return outcome;
+  if (outcome.syncedSessionSync) {
+    broadcast({ type: 'session-sync', ...outcome.syncedSessionSync });
+  }
+  broadcast({ type: 'side-branches:delta', op: 'remove', sessionId: outcome.sessionId });
+  return outcome;
+}
+
+/**
  * 统一解绑语义：彻底移除全部 parentSessionId === parentSid 的映射条目（支线历史 .jsonl 完好保留，升格为普通独立顶层会话），
  * 并广播 side-branches:delta detach 事件。
  */
@@ -1053,6 +1182,7 @@ export async function onSideBranchModeChange({ sessionId, mode } = {}) {
   }
 
   let tightenedChildren = [];
+  let syncedMapsAfterTighten = null;
   let persistedOk = false;
   try {
     tightenedChildren = await withSideBranchesQueue(async () => {
@@ -1078,6 +1208,38 @@ export async function onSideBranchModeChange({ sessionId, mode } = {}) {
       if (changed.length > 0) {
         await persistBranchesUnlocked(nextBranches, homeKey);
         entry.branches = nextBranches;
+        // r365: 单向锁序（withSideBranchesQueue -> withPrefsQueue）单次批量降写受影响支线 prefs，外层 try/catch 防阻断
+        try {
+          await updatePrefs((p) => {
+            const maps = normalizeSessionSync(p.sessionSync);
+            let dirty = false;
+            for (const child of changed) {
+              const cid = child.sessionId;
+              let curVal = maps.permissionModes[cid];
+              let curKey = cid;
+              if (curVal === undefined) {
+                for (const k of Object.keys(maps.permissionModes)) {
+                  if (k.toLowerCase() === cid) {
+                    curVal = maps.permissionModes[k];
+                    curKey = k;
+                    break;
+                  }
+                }
+              }
+              if (typeof curVal === 'string' && curVal && permissionClass(curVal) === 'permissive') {
+                if (curKey !== cid) delete maps.permissionModes[curKey];
+                maps.permissionModes[cid] = mode;
+                dirty = true;
+              }
+            }
+            if (dirty) {
+              p.sessionSync = maps;
+              syncedMapsAfterTighten = maps;
+            }
+          }, { rebuildCorrupt: false });
+        } catch (prefErr) {
+          console.warn(`[side-branches] 父会话收紧批量降写支线 prefs 失败: ${safeErrorCode(prefErr)}`);
+        }
       }
       return changed;
     }, homeKey);
@@ -1103,6 +1265,9 @@ export async function onSideBranchModeChange({ sessionId, mode } = {}) {
     }
   }
 
+  if (syncedMapsAfterTighten) {
+    broadcast({ type: 'session-sync', ...syncedMapsAfterTighten });
+  }
   for (const child of tightenedChildren) {
     try { closeIdleSessionSlots(child.sessionId); } catch {}
     try { retireRunningPermissiveSlots(child.sessionId); } catch {}

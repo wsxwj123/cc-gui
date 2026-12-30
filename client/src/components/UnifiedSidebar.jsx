@@ -13,7 +13,14 @@ import {
 } from './Icon.jsx';
 import { useMultiSelect, BatchBar } from './MultiSelect.jsx';
 import { SidebarPendingDrawer } from './SidebarPendingDrawer.jsx';
-import { useStore, EMPTY_SDK_SESSION_STATE } from '../stores/sessionStore.js';
+import {
+  useStore,
+  EMPTY_SDK_SESSION_STATE,
+  canCreateSideBranchByAuth,
+  isSideBranchDraftSession,
+  isSideBranchDraftDirty,
+  abortSideBranchDraftCreation,
+} from '../stores/sessionStore.js';
 import { useStreamProgressStore } from '../stores/streamProgressStore.js';
 import { sessionHistoryCache } from '../utils/sessionHistoryCache.js';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
@@ -1025,7 +1032,22 @@ export function UnifiedSidebar() {
       st.fetchSessions(project.hash, { silent: true }); // 旧槽填充(权限卡门禁读它)
     }
   };
-  const handleSelect = (session, project) => {
+  const handleSelect = async (session, project) => {
+    const stBefore = useStore.getState();
+    const targetIdx = splitMode ? activeTabIndex : 0;
+    const curPane = stBefore.paneSessions?.[targetIdx];
+    if (isSideBranchDraftSession(curPane)) {
+      if (curPane.creating) {
+        abortSideBranchDraftCreation(curPane.draftId);
+      } else if (isSideBranchDraftDirty(stBefore, curPane)) {
+        const ok = await confirmDialog('当前支线草稿还有未发送的内容，切换会话后将不会保存。确定放弃吗？', {
+          danger: true,
+          confirmText: '放弃并切换',
+          cancelText: '继续编辑',
+        });
+        if (!ok) return;
+      }
+    }
     pickSeqRef.current += 1;
     selectProjectIfNeeded(project);
     const st = useStore.getState();
@@ -1797,20 +1819,21 @@ export function UnifiedSidebar() {
     }
   };
 
-  const handleCreateSideBranch = async (session, project) => {
+  const handleCreateSideBranch = (session, project) => {
     const sid = session?.sessionId;
     const hash = session?.projectHash || project?.hash || '';
     if (!sid || !hash) return;
     const st = useStore.getState();
-    const res = await st.createSideBranch({ parentSessionId: sid, projectHash: hash });
-    if (!res?.ok) {
-      if (!res?.busy) st.showSideBranchNotice({ tone: 'error', text: res?.error || '创建支线会话失败' });
+    if (!canCreateSideBranchByAuth(st.remoteAuth)) {
+      st.showSideBranchNotice({ tone: 'warn', text: '当前公网访问模式不允许新建支线会话' });
       return;
     }
-    st.openSessionInSplit(
-      { sessionId: res.sessionId, projectHash: hash, projectPath: session?.projectPath || project?.path || '', firstPrompt: res.title },
-      { projectHash: hash },
-    );
+    st.openSideBranchDraft({
+      parentSessionId: sid,
+      projectHash: hash,
+      projectPath: session?.projectPath || project?.path || '',
+      parentTitle: titleOf(session),
+    });
   };
 
   const handleOpenBranchSplit = (branchSession, project) => {
@@ -1819,6 +1842,7 @@ export function UnifiedSidebar() {
     st.openSessionInSplit(branchSession, {
       projectHash: branchSession.projectHash || project?.hash || '',
       projectPath: branchSession.projectPath || project?.path || '',
+      role: 'side-branch',
     });
   };
 

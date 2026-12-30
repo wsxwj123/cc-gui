@@ -112,7 +112,18 @@ import {
   resolvePermissionModeFor,
   hasInflightPermissionModeSwitch, registerSendAlias, resolveSendAlias, clearSendAliasesForOrig,
   markTurnStreamAttached, markTurnStreamDetached, readHiddenProjectsCache,
+  isSideBranchDraftSession, isSideBranchDraftDirty, hasAnySideBranchDraftPane,
+  canCreateSideBranchByAuth, mustForceNoToolsByAuth,
+  registerSideBranchDraftAbort, unregisterSideBranchDraftAbort, abortSideBranchDraftCreation,
+  hasSideBranchDraftAbort, wasSideBranchDraftAborted, clearSideBranchDraftAborted,
+  compensateDeleteOrphanBranch,
 } from './stores/sessionStore.js';
+import {
+  readSideBranchSplitRatio,
+  writeSideBranchSplitRatio,
+  DEFAULT_SIDE_BRANCH_SPLIT_RATIO,
+  SIDE_BRANCH_MIN_WIDTH_PX,
+} from './utils/layoutDims.js';
 import { resolveReopenedAgentOrigKey } from './utils/agentView.js';
 import { useWebSocket, sendSessionFocus, getSessionPeerCount } from './hooks/useWebSocket.js';
 import {
@@ -127,10 +138,15 @@ import { MessageBubble } from './components/MessageBubble.jsx';
 import { MarkdownRenderer } from './components/MarkdownRenderer.jsx';
 import { GenuiActionProvider, useGenuiActionCapability } from './genui/host/action-context.jsx';
 import { TurnBubble, StripRoundContext, LiveHostContext, WorkTimelineItems } from './components/TurnBubble.jsx';
-import { SideBranchExpandedChildren, hasActiveOrUnreadChildBranch, SideBranchControlBar, SideBranchNoticeBanner } from './components/SideBranchUi.jsx';
+import {
+  SideBranchExpandedChildren, hasActiveOrUnreadChildBranch, SideBranchControlBar, SideBranchNoticeBanner,
+  SideBranchInheritAnchorBar, SideBranchBoundaryDivider,
+} from './components/SideBranchUi.jsx';
 
 // r345: /side <首句> 创建支线并打开目标窗格后，新窗格挂载时自动发送首句的瞬态映射（sidLower -> prompt）。
 const pendingSideBranchInitialPrompt = new Map();
+// r365: 单屏点击「定位来源」切回母会话后的待定位任务映射（parentSidLower -> { targetUuid, ts }）。
+const pendingLocateSourceBySid = new Map();
 import { MessageList, CompactDivider, DenialNotice, AutoDenialCircuitOpenNotice, TaskNoticeRow } from './components/MessageList.jsx';
 import { makeReattachTail, tailMarkBlockDone, tailAssignUuid, tailMarkSnapshot, tailMarkEnded, tailMarkSettled, tailReadBack, tailHistoryIndex, visibleTailBlocks, materializeRetainedTail, lastPromptTs } from './utils/reattachTail.js';
 import {
@@ -2455,6 +2471,28 @@ async function closePaneGuarded(i) {
   const solo = (st.paneCount || 1) <= 1;
   const paneId = st.paneIds?.[i];           // 稳定身份,await 期间 index 可能左移
   const sess = st.paneSessions?.[i];
+  // r365: 草稿支线统一脏态与创建中止守卫（全空直关、创建中中止请求零孤儿、含未发内容弹确认）
+  if (isSideBranchDraftSession(sess)) {
+    if (sess.creating === true) {
+      abortSideBranchDraftCreation(sess.draftId);
+      st.closePane(i);
+      return;
+    }
+    if (isSideBranchDraftDirty(st, sess)) {
+      const ok = await confirmDialog('当前支线草稿还有未发送的内容，关闭分屏后将不会保存。确定关闭吗？', {
+        danger: true,
+        confirmText: '放弃并关闭',
+        cancelText: '继续编辑',
+      });
+      if (!ok) return;
+      const st2 = useStore.getState();
+      const idx = paneId != null ? (st2.paneIds || []).indexOf(paneId) : i;
+      if (idx >= 0 && idx < (st2.paneCount || 1)) st2.closePane(idx);
+      return;
+    }
+    st.closePane(i);
+    return;
+  }
   const sid = sess?.sessionId || null;
   const sidLow = sid ? String(sid).toLowerCase() : '';
   const visibleCount = Math.max(1, Math.min(6, st.paneCount || 1));
@@ -2498,25 +2536,49 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
   const paneIds = useStore((s) => s.paneIds);
   const paneGenerations = useStore((s) => s.paneGenerations);
   const artifactDock = useStore((s) => s.artifactDock);
+  const sideBranchesById = useStore((s) => s.sideBranchesById);
   const rowRef = useRef(null);
 
-  // r275/r276/r349 M5: 统一接入唯一真源 cgui-layout-dims-v1.paneWeights（水填充下限 0.12 且精确总和 === 1），
-  // 兼容同步旧键 cgui-pane-weights；Pointer Events + rAF 直写 DOM + portal drag-size-badge。
+  const isSideBranchPaneSession = useCallback((sess, brMap = sideBranchesById) => {
+    if (!sess) return false;
+    if (isSideBranchDraftSession(sess)) return true;
+    if (sess.sessionId && brMap?.[String(sess.sessionId).toLowerCase()]) return true;
+    return false;
+  }, [sideBranchesById]);
+
+  // r275/r276/r349 M5/r365: 统一接入唯一真源 cgui-layout-dims-v1.paneWeights；
+  // 1 主 + 1 支双屏与含草稿支线分屏走纯内存 ephemeralPaneWeights，绝不污染常规 50/50 记忆与 Web Storage。
   const readWeightsFor = useCallback((count) => {
     const n = Math.max(1, Math.min(6, Math.floor(Number(count) || 1)));
     if (n <= 1) return equalPaneWeights(1);
+    const eph = useStore.getState().ephemeralPaneWeights;
+    if (eph && eph.count === n && Array.isArray(eph.weights) && eph.weights.length === n) {
+      const sum = eph.weights.reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0) || 1;
+      return eph.weights.map((w) => (w / sum) * n);
+    }
     const v1 = getPaneWeightsDim(n);
     if (Array.isArray(v1) && v1.length === n) return v1.map((w) => w * n);
     return readPaneWeightsForCount(n);
   }, []);
-  const saveWeightsFor = useCallback((count, nextArr) => {
+  const saveWeightsFor = useCallback((count, nextArr, { ephemeralOnly = false } = {}) => {
     const n = Math.max(1, Math.min(6, Math.floor(Number(count) || 1)));
     if (n <= 1) return equalPaneWeights(1);
+    const stNow = useStore.getState();
+    if (ephemeralOnly || hasAnySideBranchDraftPane(stNow)) {
+      const nums = Array.isArray(nextArr) && nextArr.length === n
+        ? nextArr.map((v) => (Number.isFinite(v) && v > 0 ? v : 1))
+        : equalPaneWeights(n);
+      const sum = nums.reduce((a, b) => a + b, 0) || n;
+      const fracs = nums.map((v) => v / sum);
+      stNow.setEphemeralPaneWeights?.({ count: n, weights: fracs });
+      return fracs.map((w) => w * n);
+    }
     const clampedFractions = setPaneWeightsDim(n, nextArr);
     const scaled = Array.isArray(clampedFractions) && clampedFractions.length === n
       ? clampedFractions.map((w) => w * n)
       : equalPaneWeights(n);
     writePaneWeightsForCount(n, scaled);
+    stNow.setEphemeralPaneWeights?.(null);
     return scaled;
   }, []);
   const [weights, setWeights] = useState(() => readWeightsFor(paneCount));
@@ -2567,13 +2629,31 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
 
   useEffect(() => {
     const onResetAll = () => {
-      const next = equalPaneWeights(paneCount);
+      const stNow = useStore.getState();
+      const cnt = Math.max(1, Math.min(6, (stNow.paneCount | 0) || 1));
+      const vis = (stNow.paneSessions || []).slice(0, cnt);
+      const brIndices = [];
+      for (let k = 0; k < vis.length; k += 1) {
+        if (isSideBranchPaneSession(vis[k], stNow.sideBranchesById)) brIndices.push(k);
+      }
+      if (cnt === 2 && brIndices.length === 1) {
+        const bIdx = brIndices[0];
+        const r = DEFAULT_SIDE_BRANCH_SPLIT_RATIO;
+        const fracs = bIdx === 0 ? [r, 1 - r] : [1 - r, r];
+        stNow.setEphemeralPaneWeights?.({ count: 2, weights: fracs });
+        const next = fracs.map((w) => w * 2);
+        weightsRef.current = next;
+        setWeights(next);
+        return;
+      }
+      stNow.setEphemeralPaneWeights?.(null);
+      const next = equalPaneWeights(cnt);
       weightsRef.current = next;
       setWeights(next);
     };
     window.addEventListener('cgui:layout-dims-reset', onResetAll);
     return () => window.removeEventListener('cgui:layout-dims-reset', onResetAll);
-  }, [paneCount]);
+  }, [paneCount, isSideBranchPaneSession]);
 
   // r294: 横向滚动溢出时，切换焦点分屏（Ctrl+Tab、通知跳转、侧栏切换等）自动将该分屏滚入可视区；
   // 仅直接更新 rowRef.current.scrollLeft，避免连带滚动外层容器或顶栏。
@@ -2642,9 +2722,15 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
     let latestWeights = initialWeights;
     const rowEl = rowRef.current;
     const visiblePaneEls = paneEls.filter((el) => el.getAttribute('data-pane-hidden') !== '1');
-    // r299: 拖拽溢出态判定与渲染态 isOverflowing 100% 同源，禁止因 pairTotal 贴底误写行内 minWidth 造成脏残留。
+    const stStart = useStore.getState();
+    const visibleMinSum = visiblePaneEls.reduce((acc, el) => {
+      const idx = Number(el.getAttribute('data-pane-index'));
+      const isBr = Number.isInteger(idx) && isSideBranchPaneSession(stStart.paneSessions?.[idx], stStart.sideBranchesById);
+      return acc + (isBr ? SIDE_BRANCH_MIN_WIDTH_PX : PANE_MIN_WIDTH_PX);
+    }, 0);
+    // r299 / r365: 拖拽溢出态判定与渲染态 isOverflowing 100% 同源，计入支线 320px 渲染保底宽度。
     const isOverflowDrag = Boolean(
-      rowEl && visiblePaneEls.length * PANE_MIN_WIDTH_PX > rowEl.clientWidth + 1,
+      rowEl && visibleMinSum > rowEl.clientWidth + 1,
     );
     const startPaneWidths = Array.from({ length: paneCount }, () => PANE_MIN_WIDTH_PX);
     for (const el of paneEls) {
@@ -2817,7 +2903,35 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
         cleanup(false);
         return;
       }
-      const saved = saveWeightsFor(paneCount, latestWeights);
+      const stUp = useStore.getState();
+      const visNow = (stUp.paneSessions || []).slice(0, paneCount);
+      const hasDraftBranchNow = hasAnySideBranchDraftPane(stUp);
+      const branchIndicesNow = [];
+      for (let k = 0; k < visNow.length; k += 1) {
+        if (isSideBranchPaneSession(visNow[k], stUp.sideBranchesById)) branchIndicesNow.push(k);
+      }
+      const isOneMainOneSideBranchNow = paneCount === 2 && branchIndicesNow.length === 1;
+      let saved;
+      if (hasDraftBranchNow) {
+        // 草稿支线分屏拖拽绝不写盘任何 Web Storage 键
+        saved = saveWeightsFor(paneCount, latestWeights, { ephemeralOnly: true });
+      } else if (isOneMainOneSideBranchNow) {
+        // 恰好 1 非支线 + 1 正式支线：按支线实际索引校验 rawBranchWidth >= 320 后钳位 [0.20, 0.65] 写独立键 cgui-side-branch-split-ratio
+        const branchIdx = branchIndicesNow[0];
+        const wSum = (Array.isArray(latestWeights)
+          ? latestWeights.reduce((a, b) => a + (Number.isFinite(b) && b > 0 ? b : 0), 0)
+          : 0) || 1;
+        const branchFrac = (Number.isFinite(latestWeights?.[branchIdx]) && latestWeights[branchIdx] > 0)
+          ? (latestWeights[branchIdx] / wSum)
+          : DEFAULT_SIDE_BRANCH_SPLIT_RATIO;
+        const rawBranchWidth = pairTotal * branchFrac;
+        if (rawBranchWidth >= SIDE_BRANCH_MIN_WIDTH_PX) {
+          writeSideBranchSplitRatio(branchFrac);
+        }
+        saved = saveWeightsFor(paneCount, latestWeights, { ephemeralOnly: true });
+      } else {
+        saved = saveWeightsFor(paneCount, latestWeights);
+      }
       if (!useLiveSheet) {
         if (Number.isFinite(saved[leftIdx])) leftNode.style.setProperty('flex-grow', String(saved[leftIdx]));
         if (Number.isFinite(saved[rightIdx])) rightNode.style.setProperty('flex-grow', String(saved[rightIdx]));
@@ -2850,6 +2964,11 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
   };
 
   const handleDoubleClickSplitter = (leftIdx, rightIdx) => {
+    const stNow = useStore.getState();
+    const visNow = (stNow.paneSessions || []).slice(0, paneCount);
+    const hasDraftNow = hasAnySideBranchDraftPane(stNow);
+    const branchCountNow = visNow.filter((p) => isSideBranchPaneSession(p, stNow.sideBranchesById)).length;
+    const isOneMainOneBranchNow = paneCount === 2 && branchCountNow === 1;
     setWeights((prev) => {
       let next;
       if (rightIdx === leftIdx + 1) {
@@ -2865,7 +2984,8 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
         }
         next = base;
       }
-      const saved = saveWeightsFor(paneCount, next);
+      // 1 主 + 1 支或含草稿态双击均分 50/50 仅作用当前界面，绝不覆写 cgui-side-branch-split-ratio 或 cgui-layout-dims-v1
+      const saved = saveWeightsFor(paneCount, next, { ephemeralOnly: hasDraftNow || isOneMainOneBranchNow });
       weightsRef.current = saved;
       return saved;
     });
@@ -2885,25 +3005,32 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
   const visibleSet = new Set(visibleList);
   // 唯一窗格时(单屏 或 dock 单显聚焦窗格)用单屏那套填满样式 + 不渲分屏头/手柄。
   const soloPane = panes.length === 1;
-  const isOverflowing = !soloPane && rowWidth > 0 && visibleList.length * PANE_MIN_WIDTH_PX > rowWidth + 1;
+  const paneMinWidthAt = (idx) => (!soloPane && isSideBranchPaneSession(paneSessions?.[idx]))
+    ? SIDE_BRANCH_MIN_WIDTH_PX
+    : PANE_MIN_WIDTH_PX;
+  const totalMinVisibleWidth = visibleList.reduce((sum, idx) => sum + paneMinWidthAt(idx), 0);
+  const isOverflowing = !soloPane && rowWidth > 0 && totalMinVisibleWidth > rowWidth + 1;
   const overflowMinWidths = isOverflowing
     ? computeOverflowPaneMinWidths(weights, visibleList, PANE_MIN_WIDTH_PX)
     : null;
 
-  // r299: 每次渲染态切换（如退出溢出态或拖拽回落同值）同步清理/对齐直接写过的 DOM 行内 minWidth，杜绝脏残留。
+  // r299 / r365: 每次渲染态切换同步清理/对齐 DOM 行内 minWidth，支线窗格保底 320px。
   useLayoutEffect(() => {
     const row = rowRef.current;
     if (!row || document.documentElement.hasAttribute('data-cgui-resizing')) return;
     for (const el of Array.from(row.children)) {
       if (el.getAttribute('data-testid') !== 'pane') continue;
       const idx = Number(el.getAttribute('data-pane-index'));
-      const targetMinW = (!soloPane && overflowMinWidths && Number.isFinite(overflowMinWidths[idx]))
-        ? Math.max(PANE_MIN_WIDTH_PX, overflowMinWidths[idx])
+      const floorW = (!soloPane && isSideBranchPaneSession(paneSessions?.[idx]))
+        ? SIDE_BRANCH_MIN_WIDTH_PX
         : PANE_MIN_WIDTH_PX;
+      const targetMinW = (!soloPane && overflowMinWidths && Number.isFinite(overflowMinWidths[idx]))
+        ? Math.max(floorW, overflowMinWidths[idx])
+        : floorW;
       const expected = `${targetMinW}px`;
       if (el.style.minWidth !== expected) el.style.minWidth = expected;
     }
-  }, [soloPane, isOverflowing, overflowMinWidths, weights, paneCount]);
+  }, [soloPane, isOverflowing, overflowMinWidths, weights, paneCount, paneSessions, isSideBranchPaneSession]);
   return (
     <div ref={rowRef} data-testid="pane-split" data-cgui-pane-split="" data-pane-count={panes.length} className="flex-1 flex min-w-0 min-h-0 overflow-x-auto">
       {panes.map((i) => {
@@ -2918,14 +3045,15 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
         const paneKey = (paneIds && paneIds[i]) ?? `pane-${i}`;
         const paneOwnerKey = paneSession ? queueKeyFor(paneSession) : null;
         const paneGeneration = (paneGenerations && paneGenerations[i]) || null;
+        const floorMinW = paneMinWidthAt(i);
         const baseStyle = soloPane
           // 唯一窗格:填满,与停靠预算共用最低宽 PANE_MIN_WIDTH_PX (288px)
           ? { flexGrow: 1, flexShrink: 1, minWidth: PANE_MIN_WIDTH_PX }
-          // 多窗格:按比例权重伸缩(默认等权),每格最低 PANE_MIN_WIDTH_PX (288px),超出中间容器宽时横向滚动浏览
-          : { flexGrow: weights[i] ?? 1, flexShrink: 1, flexBasis: 0, minWidth: PANE_MIN_WIDTH_PX };
+          // 多窗格:按比例权重伸缩，常规每格最低 288px，支线渲染层保底 320px，超出容器总宽时横向滚动浏览
+          : { flexGrow: weights[i] ?? 1, flexShrink: 1, flexBasis: 0, minWidth: floorMinW };
         const paneStyle = isHiddenPane ? { ...baseStyle, display: 'none' } : baseStyle;
         const overflowMinW = overflowMinWidths ? overflowMinWidths[i] : null;
-        const finalPaneStyle = (!isHiddenPane && overflowMinW != null && overflowMinW > PANE_MIN_WIDTH_PX)
+        const finalPaneStyle = (!isHiddenPane && overflowMinW != null && overflowMinW > floorMinW)
           ? { ...paneStyle, minWidth: overflowMinW }
           : paneStyle;
         return (
@@ -3542,6 +3670,7 @@ export const SessionItem = React.memo(function SessionItem({
             <AnchoredPopover anchorRef={menuBtnRef} open={menuOpen} onRequestClose={() => setMenuOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} className="w-44 py-1" data-testid="session-actions-menu">
               {(() => {
                 const isMobileMenu = typeof window !== 'undefined' && window.innerWidth < 768;
+                const canCreateBranchNow = canCreateSideBranchByAuth(useStore.getState().remoteAuth);
                 const items = [
                   { act: 'pin', icon: <Pin size={14} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />, label: pinned ? '取消置顶' : '置顶到列表最前', disabled: isDraft, run: () => onTogglePin?.(session) },
                   { act: 'rename', icon: <Pencil size={14} className="text-ink-faint" />, label: '重命名', disabled: isDraft, run: () => startRename() },
@@ -3561,7 +3690,7 @@ export const SessionItem = React.memo(function SessionItem({
                     },
                   },
                   { act: 'split', icon: <Columns2 size={14} className="text-ink-faint" />, label: '分屏打开', disabled: isDraft, vis: 'hidden md:flex', run: () => onOpenSplit?.(session) },
-                  { act: 'side-branch', icon: <GitBranch size={14} className={creatingBranch ? 'text-accent animate-spin' : 'text-accent/80'} />, label: '新建支线会话', disabled: isDraft || creatingBranch, run: () => onCreateSideBranch?.(session) },
+                  { act: 'side-branch', icon: <GitBranch size={14} className={creatingBranch ? 'text-accent animate-spin' : 'text-accent/80'} />, label: '新建支线会话', disabled: isDraft || creatingBranch || !canCreateBranchNow, run: () => onCreateSideBranch?.(session) },
                   { act: 'fork', icon: <GitBranch size={14} className={forking ? 'text-accent animate-spin' : 'text-ink-faint'} />, label: '分支会话', disabled: forking, run: () => onFork(session) },
                   ...(isMobileMenu ? [{ act: 'archive', icon: isArchived ? <ArchiveRestore size={14} className="text-accent" /> : <ArchiveBoxDown size={14} className="text-ink-faint" />, label: isArchived ? '取消归档' : '收纳到归档页', vis: 'flex md:hidden', run: () => onArchive(session) }] : []),
                 ];
@@ -7668,6 +7797,57 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (hasContent) setRetryActiveUuid(null);
   }, [retryActiveUuid, streamingText, streamingThinking, streamingToolCalls, streamingBlocks]);
 
+  // r365: 支线会话草稿态、活跃支线元数据与继承历史折叠态（严格门控于 isActiveSideBranch && Boolean(inheritanceSummary)）
+  const isDraftSideBranch = isSideBranchDraftSession(selectedSession);
+  const currentSideBranch = useStore((s) => (
+    !isDraftSideBranch && selectedSession?.sessionId
+      ? (s.sideBranchesById?.[selectedSession.sessionId.toLowerCase()] || null)
+      : null
+  ));
+  const activeInheritanceSummary = useStore((s) => (
+    !isDraftSideBranch && selectedSession?.sessionId
+      ? (s.inheritanceSummaryBySession?.[selectedSession.sessionId] || null)
+      : null
+  ));
+  const isActiveSideBranch = Boolean(!isDraftSideBranch && currentSideBranch);
+  const canFoldInherited = Boolean(isActiveSideBranch && activeInheritanceSummary);
+  const [inheritedExpandedBySid, setInheritedExpandedBySid] = useState({});
+  const inheritedExpanded = Boolean(
+    selectedSession?.sessionId && inheritedExpandedBySid[selectedSession.sessionId] === true,
+  );
+  const [expandingInherited, setExpandingInherited] = useState(false);
+  const [locatingSource, setLocatingSource] = useState(false);
+  const expandInheritLockRef = useRef({ active: false, gen: 0, sid: null });
+  const locateSourceLockRef = useRef({ active: false, gen: 0, sid: null });
+  const pendingDraftBranchSendRef = useRef(null);
+  const [pendingDraftSendTick, setPendingDraftSendTick] = useState(0);
+
+  useEffect(() => {
+    expandInheritLockRef.current.gen += 1;
+    expandInheritLockRef.current.active = false;
+    expandInheritLockRef.current.sid = selectedSession?.sessionId || null;
+    setExpandingInherited(false);
+  }, [selectedSession?.sessionId, paneId]);
+
+  useEffect(() => {
+    locateSourceLockRef.current.gen += 1;
+    locateSourceLockRef.current.active = false;
+    locateSourceLockRef.current.sid = selectedSession?.sessionId || null;
+    setLocatingSource(false);
+  }, [selectedSession?.sessionId, paneId]);
+
+  const hasLoadedInherited = useMemo(
+    () => finalizedMessages.some((m) => m?.inherited === true),
+    [finalizedMessages],
+  );
+  const isInheritFoldActive = Boolean(canFoldInherited && !inheritedExpanded);
+  const reachedInheritBoundary = hasLoadedInherited || !canLoadOlder;
+  const freezeOlderPagingForFold = Boolean(isInheritFoldActive && reachedInheritBoundary);
+  const displayFinalizedMessages = useMemo(
+    () => (isInheritFoldActive ? finalizedMessages.filter((m) => m?.inherited !== true) : finalizedMessages),
+    [finalizedMessages, isInheritFoldActive],
+  );
+
   // ── 渐进挂载(W-C):默认只挂最近 K 行,向上滚到顶再补一批 ──────────────────────
   // 未挂载的行**不进 DOM、也不进几何**(没有占位高度、没有估算)—— 已挂部分 100% 真实,
   // 所以吸底/回到底部/away 判据/宽度比例搬迁/进度条刻度那几处读 scrollHeight/offsetTop 的
@@ -7677,10 +7857,10 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const mountWindowEnabled = !searchOpen;
   // r151l:≤400 条(分页首屏 + 前几页)全部挂载;>400 才启用既有的渐进挂载。
   const mountBaseFrom = useMemo(
-    () => (finalizedMessages.length <= MOUNT_FULL_MAX
+    () => (displayFinalizedMessages.length <= MOUNT_FULL_MAX
       ? 0
-      : initialSpan(finalizedMessages.length, MOUNT_WINDOW_K).from),
-    [finalizedMessages.length],
+      : initialSpan(displayFinalizedMessages.length, MOUNT_WINDOW_K).from),
+    [displayFinalizedMessages.length],
   );
   // 上一次提交时的 (会话, 上沿);由下方"每次提交后记下"那个 layout effect 写入。
   const mountFromRef = useRef(mountWindowEnabled ? mountBaseFrom : 0);
@@ -7706,9 +7886,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   // 被裁的是**定稿消息**这一块(①);visibleChat 的本地条目与流式气泡永不裁 ——
   // 它们个数很少且是"当前正在发生的事"(INTERFACE §H.3)。
   const mountedBase = useMemo(() => {
-    if (mountFromResolved <= 0) return finalizedMessages;   // 不裁时返回原引用(不打穿 MessageList 的 memo)
-    return sliceRows(finalizedMessages, { from: mountFromResolved, to: finalizedMessages.length });
-  }, [finalizedMessages, mountFromResolved]);
+    if (mountFromResolved <= 0) return displayFinalizedMessages;   // 不裁时返回原引用(不打穿 MessageList 的 memo)
+    return sliceRows(displayFinalizedMessages, { from: mountFromResolved, to: displayFinalizedMessages.length });
+  }, [displayFinalizedMessages, mountFromResolved]);
   // r182:留存副本(没见到命令行结束信号就结束的回合,见 utils/retainedCopies.js)叠加到历史段与本地段上。
   // 表是模块级的:切会话不清、分屏两格都读得到。表的变化经订阅进 startTransition —— 写表那一刻(停止 /
   // 流收尾)与 finally 里「撤掉直播气泡 / 清流式缓冲」那组低优先级更新落在同一批,不会一帧两份或一帧空白,
@@ -7763,7 +7943,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       return '';
     };
 
-    if (turnIndexForHere) {
+    if (turnIndexForHere && !isInheritFoldActive) {
       const base = turnIndexForHere.turnIndex.map((item, idx) => ({
         turnIndex: Number.isInteger(item.turnIndex) ? item.turnIndex : idx,
         msgIndex: Number.isInteger(item.msgIndex) ? item.msgIndex : null,
@@ -7816,7 +7996,9 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       return { userTurns: base, scrubberTotalTurns: baseTotal + appendedOffset };
     }
 
-    const merged = [...finalizedMessages, ...renderChat];
+    // r365: 折叠态下 TurnScrubber 仅映射可见支线自身轮次（0 轮时为空数组自动隐藏）
+    const sourceFin = isInheritFoldActive ? displayFinalizedMessages : finalizedMessages;
+    const merged = [...sourceFin, ...renderChat];
     const turns = [];
     for (let i = 0; i < merged.length; i += 1) {
       const m = merged[i];
@@ -7824,7 +8006,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       const text = normPromptText(typeof m.displayText === 'string' ? m.displayText : (typeof m.text === 'string' ? m.text : '')) || '[图片/附件]';
       turns.push({
         turnIndex: turns.length,
-        msgIndex: i < finalizedMessages.length ? i : null,
+        msgIndex: i < sourceFin.length ? i : null,
         uuid: m.uuid,
         text,
         ts: m.timestamp || null,
@@ -7832,7 +8014,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       });
     }
     return { userTurns: turns, scrubberTotalTurns: turns.length };
-  }, [turnIndexForHere, finalizedMessages, renderChat]);
+  }, [turnIndexForHere, finalizedMessages, displayFinalizedMessages, isInheritFoldActive, renderChat]);
   // r151c 实点:回合进行中历史里已有与直播来源气泡是同一条的条目时只画一个 —— 历史那条留在原位、带直播的 via
   // (见 utils/xsession.js mergeLivePeersIntoHistory)。只在渲染层合并,不动 chatMessages(流式缓冲仍是真相源)。
   // 本回合的历史被截断时(正常发送 / 种回,同 visibleMessages 的条件)历史里不可能有本回合那条,不认领。
@@ -8245,10 +8427,11 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     if (clientHeight <= 0) return;
     // 渐进挂载:滚到顶(留一屏余量)就补齐一批更早的行。判据不依赖滚动事件去抖 ——
     // 补齐是幂等的,重复触发只会把批次合并。放在最前面:后面的程序滚动早退分支会吞掉事件。
-    if (mountWindowEnabled && mountFromResolved > 0
+    // r365: 活跃支线折叠态且已触及继承分界线时冻结向上补挂，避免越界展露继承项。
+    if (!freezeOlderPagingForFold && mountWindowEnabled && mountFromResolved > 0
       && needsExtend({ scrollTop, padPx: clientHeight })) {
       captureMountBefore();
-      setMountFrom(extendUp(mountFromResolved, MOUNT_WINDOW_K, finalizedMessages.length));
+      setMountFrom(extendUp(mountFromResolved, MOUNT_WINDOW_K, displayFinalizedMessages.length));
     }
     // r169:往上挪但挪完仍贴着底(≤2px)是浏览器钳位 / 锚定补偿,不是用户上翻 —— 离底距离一并交给判据。
     const distFromBottom = scrollHeight - scrollTop - clientHeight;
@@ -9034,31 +9217,63 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
         sendBtw(q);
         return;
       }
-      // r345: /side 最前端拦截（早于 streamingRef/backgroundPidRef 排队检查），不进当前主会话排队队列。
+      // r345 / r365: /side 最前端拦截（早于 streamingRef/backgroundPidRef 排队检查），不进当前主会话排队队列。
       if (cmd === '/side' || cmd.startsWith('/side ')) {
         const sel = getLocalSession();
+        const st = useStore.getState();
+        if (isSideBranchDraftSession(sel)) {
+          st.showSideBranchNotice({ tone: 'warn', text: '草稿支线尚未落盘，不能在草稿内嵌套发起 /side；请先发出首句或在主会话中使用 /side。' });
+          return;
+        }
         if (!sel?.sessionId || sel?.draft) {
-          useStore.getState().showSideBranchNotice({ tone: 'warn', text: '请先在当前会话发送至少一条消息，再使用 /side 开启支线会话。' });
+          st.showSideBranchNotice({ tone: 'warn', text: '请先在当前会话发送至少一条消息，再使用 /side 开启支线会话。' });
+          return;
+        }
+        if (!canCreateSideBranchByAuth(st.remoteAuth)) {
+          st.showSideBranchNotice({ tone: 'warn', text: '当前公网访问模式不允许新建支线会话。' });
           return;
         }
         const q = String(prompt || '').trim().replace(/^\/side\s*/i, '').trim();
-        const st = useStore.getState();
         const projectHash = sel.projectHash || selectedProject?.hash || '';
-        const res = await st.createSideBranch({ parentSessionId: sel.sessionId, projectHash });
-        if (!res?.ok) {
-          if (!res?.busy) st.showSideBranchNotice({ tone: 'error', text: res?.error || '创建支线会话失败' });
-          return;
-        }
-        if (q) pendingSideBranchInitialPrompt.set(res.sessionId.toLowerCase(), q);
-        const branchObj = {
-          sessionId: res.sessionId,
+        // 裸 /side 走延迟落盘草稿（同源去重）；/side <问题> 绝不复用已有草稿，独立新建草稿并自动触发首句创建与发送
+        st.openSideBranchDraft({
+          parentSessionId: sel.sessionId,
           projectHash,
           projectPath: sel.projectPath || selectedProject?.path || '',
-          firstPrompt: res.title || q || '',
-        };
-        const opened = st.openSessionInSplit(branchObj, { sourcePaneIndex: paneIndexNow(), projectHash });
-        if (!opened?.ok && q) pendingSideBranchInitialPrompt.delete(res.sessionId.toLowerCase());
+          parentTitle: sessionTitle || '',
+          sourcePaneIndex: paneIndexNow(),
+          forceNew: Boolean(q),
+          initialPrompt: q || null,
+        });
         return;
+      }
+      // r365: 草稿支线在 ChatInput.onBeforeSend 中刚完成转正时，当前闭包仍指向旧草稿帧 -> 交给同帧重渲后的新闭包发出，杜绝 sessionQueueKey/selectedSession 串台
+      if (opts.committedBranchSession?.sessionId && selectedSession?.sessionId !== opts.committedBranchSession.sessionId) {
+        pendingDraftBranchSendRef.current = {
+          sessionId: opts.committedBranchSession.sessionId,
+          prompt,
+          opts,
+        };
+        setPendingDraftSendTick((n) => n + 1);
+        return true;
+      }
+      // r365: 若当前窗格为延迟落盘草稿支线（例如 /side <问题> 自动首句或直接经 handleSend 触发），先原子落盘再由下一帧正式 sid 发出
+      if (isSideBranchDraftSession(getLocalSession()) && !opts.committedBranchSession) {
+        const curDraft = getLocalSession();
+        if (curDraft?.creating === true || hasSideBranchDraftAbort(curDraft?.draftId)) {
+          return false;
+        }
+        const commitRes = await commitSideBranchDraftRef.current?.(curDraft.draftId);
+        if (!commitRes?.ok || !commitRes.committedBranchSession?.sessionId) {
+          return false;
+        }
+        pendingDraftBranchSendRef.current = {
+          sessionId: commitRes.committedBranchSession.sessionId,
+          prompt,
+          opts: { ...opts, committedBranchSession: commitRes.committedBranchSession },
+        };
+        setPendingDraftSendTick((n) => n + 1);
+        return true;
       }
       // Defense-in-depth: ChatInput already locks the composer when the session
       // is under remote control, but handleSend can be reached by other paths.
@@ -9934,7 +10149,34 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
       // "connecting" with no reply (the catch below renders the message).
       if (startTimedOut) {
         // r197:初始化超时不抛错(见上面 startTimedOut 处):往下照常认领 pid、接流。
-      } else if (!res.ok || !respJson.pid) throw new Error(respJson.error || `发送失败 (${res.status})`);
+      } else if (!res.ok || !respJson.pid) {
+        if (opts.restoreSnapshot && sid) {
+          if (userMsgUuid) {
+            setChatMessages((prev) => prev.filter((m) => m.uuid !== userMsgUuid));
+            dropStashedUserBubble(sessionQueueKey, userMsgUuid);
+          }
+          const snap = opts.restoreSnapshot;
+          useStore.getState().showSideBranchNotice({
+            tone: 'error',
+            text: respJson.error || `发送失败 (${res.status})`,
+          });
+          setTimeout(() => {
+            window.dispatchEvent(new CustomEvent('cgui:composer-fill', {
+              detail: {
+                targetKey: sid,
+                expectedSessionId: sid,
+                text: snap.text || '',
+                attachments: snap.attachments || [],
+                chips: snap.chips || [],
+                append: false,
+                requireEditable: false,
+              },
+            }));
+          }, 0);
+          return;
+        }
+        throw new Error(respJson.error || `发送失败 (${res.status})`);
+      }
       // r363 R2: 本端成功开启新一轮（含复用常驻保活槽）后立即释放上一轮残留的显式 idle 标记，避免运行态丢失
       if (sid) {
         useStore.getState().clearExplicitIdleForSession?.(sid);
@@ -14674,30 +14916,180 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
   const stableRetryTool = useCallback((turn, toolCall) => handleRetryToolRef.current?.(turn, toolCall), []);
   const stableRollback = useCallback((msg, opts) => handleRollbackRef.current?.(msg, opts), []);
 
-  // r345: 当前窗格支线元数据、所属主会话面包屑、自动首句发送、从此开支线、引用到主输入框与 /btw 升级桥
-  const currentSideBranch = useStore((s) => (
-    selectedSession?.sessionId ? (s.sideBranchesById?.[selectedSession.sessionId.toLowerCase()] || null) : null
-  ));
+  // r345 / r365: 当前窗格支线元数据（已上提至 Hook 区顶部）、草稿支线原子落盘、折叠补拉、定位来源、一键关闭分屏与 /btw 升级桥
+  const effectiveSideBranchParentId = isDraftSideBranch
+    ? (selectedSession?.parentSessionId || '')
+    : (currentSideBranch?.parentSessionId || '');
+  const effectiveSideBranchProjectHash = isDraftSideBranch
+    ? (selectedSession?.projectHash || '')
+    : (currentSideBranch?.projectHash || '');
   const sideBranchParentCustomTitle = useStore((s) => (
-    currentSideBranch?.parentSessionId ? s.customTitles?.[currentSideBranch.parentSessionId] : undefined
+    effectiveSideBranchParentId ? s.customTitles?.[effectiveSideBranchParentId] : undefined
   ));
   const sideBranchParentAutoTitle = useStore((s) => (
-    currentSideBranch?.parentSessionId ? s.autoTitles?.[currentSideBranch.parentSessionId] : undefined
+    effectiveSideBranchParentId ? s.autoTitles?.[effectiveSideBranchParentId] : undefined
   ));
   const sideBranchParentTitle = useMemo(() => {
-    if (!currentSideBranch?.parentSessionId) return '';
-    const loaded = useStore.getState().findSessionObject(currentSideBranch.parentSessionId, currentSideBranch.projectHash);
+    if (!effectiveSideBranchParentId) return '';
+    if (isDraftSideBranch && selectedSession?.parentTitle) return selectedSession.parentTitle;
+    const loaded = useStore.getState().findSessionObject(effectiveSideBranchParentId, effectiveSideBranchProjectHash);
     return (
       sideBranchParentCustomTitle
       || loaded?.customTitle
       || sideBranchParentAutoTitle
       || loaded?.aiTitle
       || loaded?.firstPrompt
-      || `主会话 ${currentSideBranch.parentSessionId.slice(0, 8)}`
+      || `主会话 ${effectiveSideBranchParentId.slice(0, 8)}`
     );
-  }, [currentSideBranch?.parentSessionId, currentSideBranch?.projectHash, sideBranchParentCustomTitle, sideBranchParentAutoTitle]);
+  }, [
+    effectiveSideBranchParentId, effectiveSideBranchProjectHash, isDraftSideBranch,
+    selectedSession?.parentTitle, sideBranchParentCustomTitle, sideBranchParentAutoTitle,
+  ]);
 
-  // /side <问题> 切至新支线后自动触发首句发送
+  // r365: 原子创建草稿支线并按 draftId 反查 paneIndex 原地转正（零空重载、防重入、断连/关闭中止零孤儿）
+  const commitSideBranchDraft = useCallback(async (draftId) => {
+    if (!draftId) return { ok: false, silent: true };
+    const st0 = useStore.getState();
+    const paneIdx0 = st0.findPaneIndexByDraftId(draftId);
+    if (paneIdx0 < 0) return { ok: false, silent: true };
+    const draft = st0.paneSessions?.[paneIdx0];
+    if (!isSideBranchDraftSession(draft)) return { ok: false, silent: true };
+    if (draft.creating === true || hasSideBranchDraftAbort(draftId)) {
+      return { ok: false, silent: true };
+    }
+
+    // 实时重读最新 remoteAuth 二次校验与 noTools 强夹紧
+    const latestAuth = st0.remoteAuth;
+    if (!canCreateSideBranchByAuth(latestAuth)) {
+      st0.showSideBranchNotice({ tone: 'error', text: '当前公网访问模式不允许创建并发送支线会话' });
+      return { ok: false, silent: true };
+    }
+    const effectiveNoTools = mustForceNoToolsByAuth(latestAuth) ? true : Boolean(draft.noTools);
+    const effectiveNotifyParent = Boolean(draft.notifyParent);
+
+    st0.updateSideBranchDraftPrefs(draftId, { creating: true, noTools: effectiveNoTools });
+    const ctrl = new AbortController();
+    registerSideBranchDraftAbort(draftId, ctrl);
+    try {
+      const payload = {
+        parentSessionId: String(draft.parentSessionId).toLowerCase(),
+        projectHash: draft.projectHash,
+        noTools: effectiveNoTools,
+        notifyParent: effectiveNotifyParent,
+      };
+      if (draft.upToUuid) payload.upToUuid = draft.upToUuid;
+      if (typeof draft.title === 'string' && draft.title.trim()) payload.title = draft.title.trim();
+
+      const res = await fetch('/api/side-branches', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal,
+      });
+      const data = await res.json().catch(() => ({}));
+      const stAfter = useStore.getState();
+      const stillIdx = stAfter.findPaneIndexByDraftId(draftId);
+
+      if (!res.ok || !data?.ok || !data?.sessionId) {
+        if (stillIdx >= 0) stAfter.updateSideBranchDraftPrefs(draftId, { creating: false });
+        if (!ctrl.signal.aborted && !wasSideBranchDraftAborted(draftId)) {
+          stAfter.showSideBranchNotice({
+            tone: 'error',
+            text: data?.error || '创建支线会话失败，输入内容已保留在草稿中',
+          });
+        }
+        return { ok: false, silent: true };
+      }
+
+      const newSid = String(data.sessionId).toLowerCase();
+      // 创建请求返回瞬间若已被取消、关窗或单屏切换替换掉草稿 → 走条件补偿 DELETE 防 0 轮孤儿
+      if (ctrl.signal.aborted || wasSideBranchDraftAborted(draftId) || stillIdx < 0) {
+        void compensateDeleteOrphanBranch(newSid, draft.projectHash);
+        return { ok: false, silent: true, aborted: true };
+      }
+
+      if (data.branch) {
+        stAfter.applySideBranchDelta({ op: 'upsert', branch: data.branch });
+      }
+      if (data.title) {
+        useStore.setState((s) => ({
+          autoTitles: s.autoTitles[newSid] ? s.autoTitles : { ...s.autoTitles, [newSid]: data.title },
+        }));
+      }
+      void stAfter.fetchSessionsForPanel(draft.projectHash).catch(() => {});
+
+      const realSession = {
+        sessionId: newSid,
+        projectHash: draft.projectHash,
+        projectPath: draft.projectPath || selectedProject?.path || '',
+        firstPrompt: data.title || draft.firstPrompt || '',
+      };
+      // draft -> newSid 首次绑定不触发空重载（避免冲掉即将发出的首句流与已恢复内容）
+      loadedSidRef.current = newSid;
+      const committed = stAfter.commitSideBranchDraftToPane(draftId, realSession);
+      if (!committed.ok) {
+        void compensateDeleteOrphanBranch(newSid, draft.projectHash);
+        return { ok: false, silent: true };
+      }
+      return { ok: true, committedBranchSession: realSession, newSessionId: newSid };
+    } catch (err) {
+      const stErr = useStore.getState();
+      const idxErr = stErr.findPaneIndexByDraftId(draftId);
+      if (idxErr >= 0) stErr.updateSideBranchDraftPrefs(draftId, { creating: false });
+      const isAbort = err?.name === 'AbortError' || ctrl.signal.aborted || wasSideBranchDraftAborted(draftId);
+      if (!isAbort) {
+        stErr.showSideBranchNotice({
+          tone: 'error',
+          text: '创建支线请求异常，请检查本地服务连接；输入内容已保留在草稿中',
+        });
+      }
+      return { ok: false, silent: true, aborted: isAbort };
+    } finally {
+      unregisterSideBranchDraftAbort(draftId, ctrl);
+      clearSideBranchDraftAborted(draftId);
+    }
+  }, [selectedProject?.path]);
+
+  const commitSideBranchDraftRef = useRef(commitSideBranchDraft);
+  commitSideBranchDraftRef.current = commitSideBranchDraft;
+
+  const handleCancelDraftCreate = useCallback(() => {
+    const sel = getLocalSession();
+    if (!isSideBranchDraftSession(sel)) return;
+    abortSideBranchDraftCreation(sel.draftId);
+    useStore.getState().updateSideBranchDraftPrefs(sel.draftId, { creating: false });
+  }, [getLocalSession]);
+
+  const handleDraftDirtyChange = useCallback((hasContent) => {
+    const sel = getLocalSession();
+    if (!isSideBranchDraftSession(sel)) return;
+    useStore.getState().updateSideBranchDraftDirty(sel.draftId, hasContent);
+  }, [getLocalSession]);
+
+  const consumedDraftInitialPromptRef = useRef(new Set());
+  // /side <问题> 新建草稿支线后自动触发首句原子创建与发送
+  useEffect(() => {
+    if (!isDraftSideBranch || !selectedSession?.draftId || !selectedSession?.initialPrompt || selectedSession?.creating) return;
+    const draftId = selectedSession.draftId;
+    if (consumedDraftInitialPromptRef.current.has(draftId)) return;
+    consumedDraftInitialPromptRef.current.add(draftId);
+    const initialQ = selectedSession.initialPrompt;
+    useStore.getState().updateSideBranchDraftPrefs(draftId, { initialPrompt: null });
+    queueMicrotask(() => {
+      void handleSendRef.current?.(initialQ);
+    });
+  }, [isDraftSideBranch, selectedSession?.draftId, selectedSession?.initialPrompt, selectedSession?.creating]);
+
+  // 草稿支线转正为正式 sid 后，同帧消费待发送首句（闭包已 100% 绑定正式 sid，零串台）
+  useEffect(() => {
+    const sid = selectedSession?.sessionId;
+    const pending = pendingDraftBranchSendRef.current;
+    if (!sid || !pending || pending.sessionId !== sid) return;
+    pendingDraftBranchSendRef.current = null;
+    void handleSendRef.current?.(pending.prompt, pending.opts);
+  }, [selectedSession?.sessionId, pendingDraftSendTick]);
+
+  // /side 兼容映射（旧路径保底）
   useEffect(() => {
     const sidLow = selectedSession?.sessionId?.toLowerCase();
     if (!sidLow || !pendingSideBranchInitialPrompt.has(sidLow)) return;
@@ -14708,53 +15100,430 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     return () => clearTimeout(timer);
   }, [selectedSession?.sessionId]);
 
-  const returnToSideBranchParent = useCallback(() => {
-    if (!currentSideBranch?.parentSessionId) return;
+  const returnToSideBranchParent = useCallback(async () => {
+    if (!effectiveSideBranchParentId) return;
     const st = useStore.getState();
-    const parentSid = currentSideBranch.parentSessionId;
+    const parentSid = effectiveSideBranchParentId;
     const parentLow = parentSid.toLowerCase();
     const curCount = Math.max(1, Math.min(6, st.paneCount | 0));
-    const existingIdx = st.paneSessions.slice(0, curCount).findIndex((p) => p?.sessionId?.toLowerCase() === parentLow);
+    const existingIdx = st.paneSessions.slice(0, curCount).findIndex((p, idx) => {
+      if (p?.sessionId?.toLowerCase() !== parentLow) return false;
+      const pid = st.paneIds?.[idx];
+      if (pid && st.subagentSplitPaneIds?.[pid]) return false;
+      return true;
+    });
     if (existingIdx >= 0) {
       st.setViewingAgent(existingIdx, null);
       st.setActiveTabIndex(existingIdx);
       return;
     }
-    const loaded = st.findSessionObject(parentSid, currentSideBranch.projectHash) || {
+    const curIdx = paneIndexNow();
+    if (curIdx < 0) return;
+    const curSess = st.paneSessions?.[curIdx];
+    if (isSideBranchDraftSession(curSess)) {
+      if (curSess.creating) {
+        abortSideBranchDraftCreation(curSess.draftId);
+      } else if (isSideBranchDraftDirty(st, curSess)) {
+        const ok = await confirmDialog('当前支线草稿还有未发送的内容，返回主会话后将不会保存。确定放弃吗？', {
+          danger: true,
+          confirmText: '放弃并返回',
+          cancelText: '继续编辑',
+        });
+        if (!ok) return;
+      }
+    }
+    const loaded = st.findSessionObject(parentSid, effectiveSideBranchProjectHash) || {
       sessionId: parentSid,
-      projectHash: currentSideBranch.projectHash,
+      projectHash: effectiveSideBranchProjectHash,
       projectPath: selectedSession?.projectPath || selectedProject?.path || '',
     };
+    const stNow = useStore.getState();
+    const idxNow = paneIndexNow();
+    if (idxNow < 0) return;
+    stNow.setPaneSession(idxNow, loaded);
+    stNow.setViewingAgent(idxNow, null);
+    stNow.setActiveTabIndex(idxNow);
+  }, [effectiveSideBranchParentId, effectiveSideBranchProjectHash, selectedSession?.projectPath, selectedProject?.path, paneIndexNow]);
+
+  // r365: 展开 / 收起继承历史（窗格独立锁、切会话中止、最多 8 页自动补拉触界并定位分界线）
+  const handleToggleInherited = useCallback(async () => {
+    const sel = getLocalSession();
+    const sid = sel?.sessionId;
+    const ph = sel?.projectHash;
+    if (!sid || !ph || !canFoldInherited) return;
+    if (inheritedExpanded) {
+      setInheritedExpandedBySid((prev) => ({ ...prev, [sid]: false }));
+      return;
+    }
+    if (expandInheritLockRef.current.active && expandInheritLockRef.current.sid === sid) return;
+    const gen = ++expandInheritLockRef.current.gen;
+    expandInheritLockRef.current.active = true;
+    expandInheritLockRef.current.sid = sid;
+
+    const scrollToBoundaryOrTop = (toTop = false) => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const el = containerRef.current;
+          if (!el || expandInheritLockRef.current.gen !== gen) return;
+          if (toTop) {
+            userScrolledAwayRef.current = true;
+            writeProgrammaticScroll(el, 0, 'jump');
+            setAutoScroll(false);
+            return;
+          }
+          const boundaryEl = el.querySelector('[data-testid="side-branch-inherit-boundary"]');
+          if (boundaryEl) {
+            userScrolledAwayRef.current = true;
+            const targetTop = Math.max(0, relativeOffsetTop(boundaryEl, el) - 24);
+            writeProgrammaticScroll(el, targetTop, 'jump');
+            setAutoScroll(false);
+            return;
+          }
+          const firstInherited = el.querySelector('[data-inherited-msg="1"]');
+          if (firstInherited) {
+            userScrolledAwayRef.current = true;
+            const targetTop = Math.max(0, relativeOffsetTop(firstInherited, el) - 24);
+            writeProgrammaticScroll(el, targetTop, 'jump');
+            setAutoScroll(false);
+          }
+        });
+      });
+    };
+
+    try {
+      const tabNow = paneIndexNow();
+      if (tabNow < 0) return;
+      const stInit = useStore.getState();
+      const curMsgs = stInit.paneMessagesSid?.[tabNow] === sid ? (stInit.paneMessages?.[tabNow] || []) : [];
+      const curPaging = stInit.historyPagingByTab?.[tabNow] || null;
+      let foundInherited = curMsgs.some((m) => m?.inherited === true);
+      let hasMoreNow = Boolean(curPaging?.sessionId === sid && curPaging.hasMore && !curPaging.capped);
+
+      if (!foundInherited && hasMoreNow) {
+        setExpandingInherited(true);
+        const MAX_PULL_PAGES = 8;
+        let pulled = 0;
+        while (pulled < MAX_PULL_PAGES && !foundInherited && hasMoreNow) {
+          if (expandInheritLockRef.current.gen !== gen) return;
+          const curIdx = paneIndexNow();
+          if (curIdx < 0 || useStore.getState().paneSessions?.[curIdx]?.sessionId !== sid) return;
+          const ok = await useStore.getState().loadOlderMessages(sid, ph, { tab: curIdx });
+          if (expandInheritLockRef.current.gen !== gen) return;
+          const stStep = useStore.getState();
+          if (stStep.paneSessions?.[curIdx]?.sessionId !== sid) return;
+          pulled += 1;
+          const msgsAfter = stStep.paneMessagesSid?.[curIdx] === sid ? (stStep.paneMessages?.[curIdx] || []) : [];
+          const pagingAfter = stStep.historyPagingByTab?.[curIdx] || null;
+          foundInherited = msgsAfter.some((m) => m?.inherited === true);
+          hasMoreNow = Boolean(pagingAfter?.sessionId === sid && pagingAfter.hasMore && !pagingAfter.capped);
+          if (!ok) break;
+        }
+        if (expandInheritLockRef.current.gen !== gen) return;
+        setMountFrom(0);
+        setInheritedExpandedBySid((prev) => ({ ...prev, [sid]: true }));
+        if (!foundInherited && hasMoreNow) {
+          scrollToBoundaryOrTop(true);
+          useStore.getState().showSideBranchNotice({
+            tone: 'info',
+            text: '已连续加载 8 页仍未触及继承分界线，可继续点击顶部「加载更早的消息」手动向前查看',
+          });
+        } else {
+          scrollToBoundaryOrTop(false);
+        }
+        return;
+      }
+
+      setMountFrom(0);
+      setInheritedExpandedBySid((prev) => ({ ...prev, [sid]: true }));
+      scrollToBoundaryOrTop(false);
+    } finally {
+      if (expandInheritLockRef.current.gen === gen) {
+        expandInheritLockRef.current.active = false;
+        setExpandingInherited(false);
+      }
+    }
+  }, [canFoldInherited, inheritedExpanded, getLocalSession, paneIndexNow, relativeOffsetTop, writeProgrammaticScroll]);
+
+  // r365: 母会话窗格内执行定位高亮（支持多步工具回合 coveredUuids、跨页向前最多 8 页拉取、防重入与切会话中止）
+  const executeLocateMessageInThisPane = useCallback(async (targetUuid) => {
+    const sel = getLocalSession();
+    const sid = sel?.sessionId;
+    const ph = sel?.projectHash;
+    if (!sid || !ph) return;
+    if (locateSourceLockRef.current.active && locateSourceLockRef.current.sid === sid) return;
+    const gen = ++locateSourceLockRef.current.gen;
+    locateSourceLockRef.current.active = true;
+    locateSourceLockRef.current.sid = sid;
+
+    const findMatchedUuid = (list) => {
+      if (!Array.isArray(list) || list.length === 0) return null;
+      if (!targetUuid) {
+        for (let k = list.length - 1; k >= 0; k -= 1) {
+          const item = list[k];
+          if (item && (item.type === 'turn' || item.type === 'user') && item.uuid) return item.uuid;
+        }
+        return list[list.length - 1]?.uuid || null;
+      }
+      for (let k = list.length - 1; k >= 0; k -= 1) {
+        const item = list[k];
+        if (!item) continue;
+        if (item.uuid === targetUuid) return item.uuid;
+        if (Array.isArray(item.coveredUuids) && item.coveredUuids.includes(targetUuid)) return item.uuid;
+      }
+      return null;
+    };
+
+    const highlightElement = (matchedUuid) => {
+      setMountFrom(0);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const el = containerRef.current;
+          if (!el || locateSourceLockRef.current.gen !== gen) return;
+          const esc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(matchedUuid)
+            : String(matchedUuid).replace(/["\\]/g, '\\$&');
+          const node = el.querySelector(`[data-turn-uuid="${esc}"]`);
+          if (!node) return;
+          userScrolledAwayRef.current = true;
+          const top = Math.max(0, relativeOffsetTop(node, el) - Math.round(el.clientHeight * 0.25));
+          writeProgrammaticScroll(el, top, 'jump');
+          setAutoScroll(false);
+          node.setAttribute('data-source-highlight', '1');
+          const prevOutline = node.style.outline;
+          const prevOutlineOffset = node.style.outlineOffset;
+          const prevRadius = node.style.borderRadius;
+          node.style.outline = '2px solid var(--cgui-brand, #d97706)';
+          node.style.outlineOffset = '2px';
+          node.style.borderRadius = '10px';
+          setTimeout(() => {
+            node.removeAttribute('data-source-highlight');
+            node.style.outline = prevOutline;
+            node.style.outlineOffset = prevOutlineOffset;
+            node.style.borderRadius = prevRadius;
+          }, 2400);
+        });
+      });
+    };
+
+    try {
+      let curIdx = paneIndexNow();
+      if (curIdx < 0) return;
+      let st = useStore.getState();
+      if (st.paneMessagesSid?.[curIdx] !== sid) {
+        await fetchMessagesForTab(sid, ph, { silent: true });
+        if (locateSourceLockRef.current.gen !== gen) return;
+        curIdx = paneIndexNow();
+        if (curIdx < 0 || useStore.getState().paneSessions?.[curIdx]?.sessionId !== sid) return;
+        st = useStore.getState();
+      }
+
+      let msgs = st.paneMessagesSid?.[curIdx] === sid ? (st.paneMessages?.[curIdx] || []) : [];
+      let matched = findMatchedUuid(msgs);
+      if (matched) {
+        highlightElement(matched);
+        return;
+      }
+
+      const MAX_LOCATE_PAGES = 8;
+      let pulled = 0;
+      let paging = st.historyPagingByTab?.[curIdx] || null;
+      let hasMoreNow = Boolean(paging?.sessionId === sid && paging.hasMore && !paging.capped);
+
+      while (!matched && targetUuid && hasMoreNow && pulled < MAX_LOCATE_PAGES) {
+        if (locateSourceLockRef.current.gen !== gen) return;
+        curIdx = paneIndexNow();
+        if (curIdx < 0 || useStore.getState().paneSessions?.[curIdx]?.sessionId !== sid) return;
+        const ok = await useStore.getState().loadOlderMessages(sid, ph, { tab: curIdx });
+        if (locateSourceLockRef.current.gen !== gen) return;
+        const stStep = useStore.getState();
+        if (stStep.paneSessions?.[curIdx]?.sessionId !== sid) return;
+        pulled += 1;
+        msgs = stStep.paneMessagesSid?.[curIdx] === sid ? (stStep.paneMessages?.[curIdx] || []) : [];
+        paging = stStep.historyPagingByTab?.[curIdx] || null;
+        hasMoreNow = Boolean(paging?.sessionId === sid && paging.hasMore && !paging.capped);
+        matched = findMatchedUuid(msgs);
+        if (!ok) break;
+      }
+
+      if (locateSourceLockRef.current.gen !== gen) return;
+      if (matched) {
+        highlightElement(matched);
+      } else {
+        const el = containerRef.current;
+        if (el) {
+          userScrolledAwayRef.current = true;
+          writeProgrammaticScroll(el, 0, 'jump');
+          setAutoScroll(false);
+        }
+        useStore.getState().showSideBranchNotice({
+          tone: 'info',
+          text: '已向前查找 8 页仍未定位到来源轮次，可继续点击顶部「加载更早的消息」手动查找',
+        });
+      }
+    } finally {
+      if (locateSourceLockRef.current.gen === gen) {
+        locateSourceLockRef.current.active = false;
+      }
+    }
+  }, [fetchMessagesForTab, getLocalSession, paneIndexNow, relativeOffsetTop, writeProgrammaticScroll]);
+
+  useEffect(() => {
+    const onLocateEvent = (e) => {
+      const detail = e?.detail || {};
+      const sel = getLocalSession();
+      if (!sel?.sessionId) return;
+      if (detail.targetPaneId && detail.targetPaneId !== paneId) return;
+      if (detail.targetSessionId && sel.sessionId.toLowerCase() !== String(detail.targetSessionId).toLowerCase()) return;
+      void executeLocateMessageInThisPane(detail.targetUuid || null);
+    };
+    window.addEventListener('cgui:locate-source-message', onLocateEvent);
+    return () => window.removeEventListener('cgui:locate-source-message', onLocateEvent);
+  }, [executeLocateMessageInThisPane, getLocalSession, paneId]);
+
+  useEffect(() => {
+    const sidLow = selectedSession?.sessionId?.toLowerCase();
+    if (!sidLow || !pendingLocateSourceBySid.has(sidLow)) return;
+    const task = pendingLocateSourceBySid.get(sidLow);
+    pendingLocateSourceBySid.delete(sidLow);
+    if (!task || Date.now() - task.ts > 30_000) return;
+    const timer = setTimeout(() => {
+      void executeLocateMessageInThisPane(task.targetUuid || null);
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [selectedSession?.sessionId, executeLocateMessageInThisPane]);
+
+  const handleLocateSource = useCallback(async () => {
+    if (!effectiveSideBranchParentId || locatingSource) return;
+    setLocatingSource(true);
+    try {
+      const st = useStore.getState();
+      const parentSid = effectiveSideBranchParentId;
+      const parentLow = parentSid.toLowerCase();
+      const targetUuid = isDraftSideBranch
+        ? (selectedSession?.upToUuid || null)
+        : (currentSideBranch?.forkedAtUuid || activeInheritanceSummary?.lastInheritedParentUuid || null);
+
+      const curCount = Math.max(1, Math.min(6, st.paneCount | 0));
+      const parentIdx = st.paneSessions.slice(0, curCount).findIndex((p, idx) => {
+        if (p?.sessionId?.toLowerCase() !== parentLow) return false;
+        const pid = st.paneIds?.[idx];
+        if (pid && st.subagentSplitPaneIds?.[pid]) return false;
+        return true;
+      });
+      if (parentIdx >= 0) {
+        st.setViewingAgent(parentIdx, null);
+        st.setActiveTabIndex(parentIdx);
+        const targetPaneId = st.paneIds?.[parentIdx] || null;
+        window.dispatchEvent(new CustomEvent('cgui:locate-source-message', {
+          detail: { targetSessionId: parentSid, targetPaneId, targetUuid },
+        }));
+        return;
+      }
+
+      // 单屏或母会话不在可见窗格：先切回母会话，再于母会话窗格向前分页并入渲染列表高亮
+      const curIdx = paneIndexNow();
+      if (curIdx < 0) return;
+      const curSess = st.paneSessions?.[curIdx];
+      if (isSideBranchDraftSession(curSess)) {
+        if (curSess.creating) {
+          abortSideBranchDraftCreation(curSess.draftId);
+        } else if (isSideBranchDraftDirty(st, curSess)) {
+          const ok = await confirmDialog('当前支线草稿还有未发送的内容，跳转回母会话后将不会保存。确定继续吗？', {
+            danger: true,
+            confirmText: '放弃并定位',
+            cancelText: '取消',
+          });
+          if (!ok) return;
+        }
+      }
+      pendingLocateSourceBySid.set(parentLow, { targetUuid, ts: Date.now() });
+      const parentObj = st.findSessionObject(parentSid, effectiveSideBranchProjectHash) || {
+        sessionId: parentSid,
+        projectHash: effectiveSideBranchProjectHash,
+        projectPath: selectedSession?.projectPath || selectedProject?.path || '',
+      };
+      const stNow = useStore.getState();
+      const idxNow = paneIndexNow();
+      if (idxNow < 0) return;
+      stNow.setPaneSession(idxNow, parentObj);
+      stNow.setViewingAgent(idxNow, null);
+      stNow.setActiveTabIndex(idxNow);
+    } finally {
+      setLocatingSource(false);
+    }
+  }, [
+    effectiveSideBranchParentId, effectiveSideBranchProjectHash, locatingSource,
+    isDraftSideBranch, selectedSession?.upToUuid, selectedSession?.projectPath, selectedProject?.path,
+    currentSideBranch?.forkedAtUuid, activeInheritanceSummary?.lastInheritedParentUuid, paneIndexNow,
+  ]);
+
+  // r365: 支线控制条「一键关闭分屏」（无待决授权免确认直关后台不断流、有待决授权先确认、焦点回母会话）
+  const handleCloseSideBranchSplit = useCallback(async () => {
     const idx = paneIndexNow();
     if (idx < 0) return;
-    st.setPaneSession(idx, loaded);
-    st.setViewingAgent(idx, null);
-    st.setActiveTabIndex(idx);
-  }, [currentSideBranch?.parentSessionId, currentSideBranch?.projectHash, selectedSession?.projectPath, selectedProject?.path, paneIndexNow]);
+    const st = useStore.getState();
+    const sess = st.paneSessions?.[idx];
+    const parentLow = effectiveSideBranchParentId ? effectiveSideBranchParentId.toLowerCase() : '';
+    const focusParentAfterClose = () => {
+      if (!parentLow) return;
+      const stAfter = useStore.getState();
+      const cnt = Math.max(1, Math.min(6, stAfter.paneCount | 0));
+      const pIdx = stAfter.paneSessions.slice(0, cnt).findIndex((p, k) => {
+        if (p?.sessionId?.toLowerCase() !== parentLow) return false;
+        const pid = stAfter.paneIds?.[k];
+        if (pid && stAfter.subagentSplitPaneIds?.[pid]) return false;
+        return true;
+      });
+      if (pIdx >= 0) stAfter.setActiveTabIndex(pIdx);
+    };
 
-  const openSideBranchAtTurn = useCallback(async (upToUuid) => {
+    if (isSideBranchDraftSession(sess)) {
+      await closePaneGuarded(idx);
+      focusParentAfterClose();
+      return;
+    }
+
+    const sidLow = sess?.sessionId ? String(sess.sessionId).toLowerCase() : '';
+    const hasPendingPerm = Boolean(sidLow) && (st.pendingPermissions || []).some(
+      (p) => p?.sessionId && String(p.sessionId).toLowerCase() === sidLow,
+    );
+    if (hasPendingPerm) {
+      const ok = await confirmDialog(
+        '该支线会话存在待处理的权限授权请求，关闭分屏后授权将无处响应。确定关闭分屏？',
+        { danger: true, confirmText: '关闭分屏', cancelText: '取消' },
+      );
+      if (!ok) return;
+    }
+    const stNow = useStore.getState();
+    const curIdx = (stNow.paneIds || []).indexOf(paneId);
+    if (curIdx >= 0 && curIdx < (stNow.paneCount || 1)) {
+      stNow.closePane(curIdx);
+      focusParentAfterClose();
+    }
+  }, [effectiveSideBranchParentId, paneId, paneIndexNow]);
+
+  const openSideBranchAtTurn = useCallback((upToUuid) => {
     const st = useStore.getState();
     const sess = st.paneSessions?.[paneIndexNow()];
     if (!sess?.sessionId || sess?.draft) {
       st.showSideBranchNotice({ tone: 'warn', text: '草稿会话尚未开始，无法派生支线会话。' });
       return;
     }
-    const anchor = (typeof upToUuid === 'string' && !upToUuid.startsWith('chat-') && upToUuid !== 'streaming') ? upToUuid : null;
-    const projectHash = sess.projectHash || selectedProject?.hash || '';
-    const res = await st.createSideBranch({
-      parentSessionId: sess.sessionId,
-      projectHash,
-      ...(anchor ? { upToUuid: anchor } : {}),
-    });
-    if (!res?.ok) {
-      if (!res?.busy) st.showSideBranchNotice({ tone: 'error', text: res?.error || '创建支线会话失败' });
+    if (!canCreateSideBranchByAuth(st.remoteAuth)) {
+      st.showSideBranchNotice({ tone: 'warn', text: '当前公网访问模式不允许新建支线会话。' });
       return;
     }
-    st.openSessionInSplit(
-      { sessionId: res.sessionId, projectHash, projectPath: sess.projectPath || selectedProject?.path || '', firstPrompt: res.title },
-      { sourcePaneIndex: paneIndexNow(), projectHash },
-    );
-  }, [paneIndexNow, selectedProject?.hash, selectedProject?.path]);
+    const anchor = (typeof upToUuid === 'string' && !upToUuid.startsWith('chat-') && upToUuid !== 'streaming') ? upToUuid : null;
+    const projectHash = sess.projectHash || selectedProject?.hash || '';
+    st.openSideBranchDraft({
+      parentSessionId: sess.sessionId,
+      projectHash,
+      projectPath: sess.projectPath || selectedProject?.path || '',
+      parentTitle: sessionTitle || '',
+      upToUuid: anchor,
+      sourcePaneIndex: paneIndexNow(),
+    });
+  }, [paneIndexNow, selectedProject?.hash, selectedProject?.path, sessionTitle]);
 
   const quoteToParent = useCallback(async (rawText) => {
     const content = String(rawText || '').trim();
@@ -15889,12 +16658,12 @@ ${statsScopeLabel}`;
               /
             </span>
           </>
-        ) : currentSideBranch ? (
+        ) : (currentSideBranch || isDraftSideBranch) ? (
           <>
             <button
               type="button"
               data-testid="side-branch-parent-breadcrumb"
-              onClick={returnToSideBranchParent}
+              onClick={() => void returnToSideBranchParent()}
               className="cgui-breadcrumb-parent text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-body text-accent hover:underline transition-colors truncate max-w-[180px] shrink min-w-0"
               title={`返回所属主会话：${sideBranchParentTitle}`}
             >
@@ -15979,12 +16748,12 @@ ${statsScopeLabel}`;
               </button>
               <span className="cgui-breadcrumb-sep text-[length:var(--fs-ui)] leading-[1.2] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
             </>
-          ) : currentSideBranch ? (
+          ) : (currentSideBranch || isDraftSideBranch) ? (
             <>
               <button
                 type="button"
                 data-testid="side-branch-parent-breadcrumb"
-                onClick={returnToSideBranchParent}
+                onClick={() => void returnToSideBranchParent()}
                 className="cgui-breadcrumb-parent text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-body text-accent hover:underline transition-colors truncate max-w-[140px] shrink min-w-0"
                 title={`返回所属主会话：${sideBranchParentTitle}`}
               >
@@ -16089,13 +16858,30 @@ ${statsScopeLabel}`;
       />
       {/* r325b: 单窗格桌面经 Portal 原地投递进主区融合顶栏（零 .cgui-session-header）；多分屏收敛为唯一单层 32px 轻薄窗格头 */}
       {useTopbarPortal && createPortal(portalSessionHeader, topbarSlotEl)}
-      {/* r345: 支线会话顶部控制条（工具模式、完成后通知主会话、总结带回主输入框） */}
-      {!showAgentView && currentSideBranch && (
+      {/* r345 / r365: 支线会话顶部控制条（正式支线 + 延迟落盘草稿支线；内嵌单行来源锚点条、升格独立主会话与一键关闭分屏） */}
+      {!showAgentView && (currentSideBranch || isDraftSideBranch) && (
         <SideBranchControlBar
           branch={currentSideBranch}
+          draftBranch={isDraftSideBranch ? selectedSession : null}
+          paneCount={paneCount}
           model={currentModel}
           lastAssistantText={lastAssistantTextForBranch}
           onQuoteLastReply={quoteToParent}
+          onCloseSplit={handleCloseSideBranchSplit}
+          onCancelDraftCreate={handleCancelDraftCreate}
+          anchorSlot={(isDraftSideBranch || canFoldInherited) ? (
+            <SideBranchInheritAnchorBar
+              isDraft={isDraftSideBranch}
+              parentTitle={sideBranchParentTitle}
+              upToUuid={isDraftSideBranch ? selectedSession?.upToUuid : null}
+              summary={activeInheritanceSummary}
+              expanded={inheritedExpanded}
+              expanding={expandingInherited}
+              locating={locatingSource}
+              onToggleExpand={canFoldInherited ? handleToggleInherited : null}
+              onLocateSource={handleLocateSource}
+            />
+          ) : null}
         />
       )}
 
@@ -16411,13 +17197,25 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         className="h-full overflow-y-auto relative z-10"
       >
         <div className="min-h-full" style={{ paddingBottom: 'var(--cgui-drawer-pad-b, 0px)' }}>
-          {visibleMessages.length === 0 && renderChat.filter((m) => m.type !== 'btw').length === 0 ? (
-            <div className="mobile-draft-empty flex items-center justify-center h-full text-ink-muted text-sm font-body">
+          {displayFinalizedMessages.length === 0 && renderChat.filter((m) => m.type !== 'btw').length === 0 ? (
+            <div className="mobile-draft-empty flex items-center justify-center h-full text-ink-muted text-sm font-body px-6 text-center">
               {(loading && tabIndex === 0 && !selectedSession?.draft) ? (
                 <div className="flex gap-1.5" aria-label="正在加载会话历史">
                   {[0, 0.2, 0.4].map((d) => (
                     <div key={d} className="w-2 h-2 rounded-full bg-accent/40" style={{ animation: `breathe 1.4s ease-in-out infinite ${d}s` }} />
                   ))}
+                </div>
+              ) : isDraftSideBranch ? (
+                <div data-testid="side-branch-draft-empty" className="flex flex-col items-center gap-1.5 text-ink-muted">
+                  <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink-soft">新支线会话（未保存草稿）</span>
+                  <span className="text-[length:var(--fs-meta)] leading-[var(--lh-meta)] text-ink-faint">发送首条消息时才会正式创建并保存；直接关闭不会留下空记录</span>
+                </div>
+              ) : isInheritFoldActive ? (
+                <div data-testid="side-branch-folded-empty" className="flex flex-col items-center gap-1.5 text-ink-muted">
+                  <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft">
+                    已折叠来自主会话的 {activeInheritanceSummary?.inheritedTurnCount > 0 ? `${activeInheritanceSummary.inheritedTurnCount} 轮` : `${activeInheritanceSummary?.inheritedItemCount || 0} 条`}继承历史
+                  </span>
+                  <span className="text-[length:var(--fs-meta)] leading-[var(--lh-meta)] text-ink-faint">在下方发送消息开始支线对话，或点击上方「展开继承历史」查看上下文</span>
                 </div>
               ) : selectedSession?.draft ? '开始你的第一条消息 ↓'
                 : (historyLoad?.failed === 'forbidden' && historyLoad.sessionId === selectedSession?.sessionId) ? (
@@ -16440,9 +17238,8 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
             </div>
           ) : (
             <>
-              {/* r151l:服务端还有更早历史时的入口。与下面"本地渐进挂载"提示是两回事:
-                  那条说的是"全量已在内存、只是没挂 DOM",这条说的是"磁盘里还有没取回来的"。 */}
-              {(canLoadOlder || loadingOlder) && (
+              {/* r151l / r365: 服务端还有更早历史时的入口；活跃支线折叠态触及继承分界线后冻结向上翻页。 */}
+              {!freezeOlderPagingForFold && (canLoadOlder || loadingOlder) && (
                 <div data-history-load-older className="px-6 pt-3 pb-1 text-center">
                   <button
                     type="button"
@@ -16455,7 +17252,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                   </button>
                 </div>
               )}
-              {historyCapped && (
+              {!freezeOlderPagingForFold && historyCapped && (
                 <div data-history-cap className="px-6 py-2 text-center text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body select-none">
                   已保留最近 2000 条消息，更旧的内容不再加载
                 </div>
@@ -16463,7 +17260,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               {/* 渐进挂载:被裁掉的行在这里留**一行提示**(不带 data-turn-uuid —— 它不是一轮,
                   也不冒充高度占位)。它同时是"该补齐了"的可视提示:内容加在视口上方时,
                   锚定 effect 会把用户眼睛盯着的那一行搬回原位(§H.5)。 */}
-              {mountFromResolved > 0 && (
+              {!freezeOlderPagingForFold && mountFromResolved > 0 && (
                 <div
                   data-turn-placeholder
                   className="px-6 py-2 text-center text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body select-none"
@@ -16471,21 +17268,76 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                   更早的 {mountFromResolved} 条消息尚未加载，向上滚动继续加载
                 </div>
               )}
-              <MessageList
-                messages={peerPlacement.list}
-                onRetryTurn={stableRetryTurn}
-                onRetryTool={stableRetryTool}
-                onRollback={stableRollback}
-                onFork={forkCurrentSession}
-                onOpenSideBranch={openSideBranchAtTurn}
-                onQuoteToParent={currentSideBranch ? quoteToParent : null}
-                retryActiveUuid={retryActiveUuid}
-                hiddenSendIds={sendNoticeSeen.perTurn}
-                liveHostUuid={reattachHostUuid}
-                liveHostValue={reattachHostValue}
-                liveActiveUuid={reattachActiveUuid}
-                isReadOnly={isSessionReadOnly}
-              />
+              {(() => {
+                const canOpenBranch = canCreateSideBranchByAuth(paneRemoteAuth);
+                const msgListOpenBranch = canOpenBranch ? openSideBranchAtTurn : null;
+                if (canFoldInherited && inheritedExpanded) {
+                  let lastInhIdx = -1;
+                  for (let k = peerPlacement.list.length - 1; k >= 0; k -= 1) {
+                    if (peerPlacement.list[k]?.inherited === true) { lastInhIdx = k; break; }
+                  }
+                  if (lastInhIdx >= 0) {
+                    const inhSlice = peerPlacement.list.slice(0, lastInhIdx + 1);
+                    const ownSlice = peerPlacement.list.slice(lastInhIdx + 1);
+                    return (
+                      <>
+                        <div data-testid="side-branch-inherited-messages" data-inherited-msg="1">
+                          <MessageList
+                            messages={inhSlice}
+                            onRetryTurn={stableRetryTurn}
+                            onRetryTool={stableRetryTool}
+                            onRollback={stableRollback}
+                            onFork={forkCurrentSession}
+                            onOpenSideBranch={msgListOpenBranch}
+                            onQuoteToParent={currentSideBranch ? quoteToParent : null}
+                            retryActiveUuid={retryActiveUuid}
+                            hiddenSendIds={sendNoticeSeen.perTurn}
+                            liveHostUuid={reattachHostUuid}
+                            liveHostValue={reattachHostValue}
+                            liveActiveUuid={reattachActiveUuid}
+                            isReadOnly={isSessionReadOnly}
+                          />
+                        </div>
+                        <SideBranchBoundaryDivider />
+                        {ownSlice.length > 0 && (
+                          <MessageList
+                            messages={ownSlice}
+                            onRetryTurn={stableRetryTurn}
+                            onRetryTool={stableRetryTool}
+                            onRollback={stableRollback}
+                            onFork={forkCurrentSession}
+                            onOpenSideBranch={msgListOpenBranch}
+                            onQuoteToParent={currentSideBranch ? quoteToParent : null}
+                            retryActiveUuid={retryActiveUuid}
+                            hiddenSendIds={sendNoticeSeen.perTurn}
+                            liveHostUuid={reattachHostUuid}
+                            liveHostValue={reattachHostValue}
+                            liveActiveUuid={reattachActiveUuid}
+                            isReadOnly={isSessionReadOnly}
+                          />
+                        )}
+                      </>
+                    );
+                  }
+                }
+                return (
+                  <MessageList
+                    messages={peerPlacement.list}
+                    onRetryTurn={stableRetryTurn}
+                    onRetryTool={stableRetryTool}
+                    onRollback={stableRollback}
+                    onFork={forkCurrentSession}
+                    onOpenSideBranch={msgListOpenBranch}
+                    onQuoteToParent={currentSideBranch ? quoteToParent : null}
+                    retryActiveUuid={retryActiveUuid}
+                    hiddenSendIds={sendNoticeSeen.perTurn}
+                    liveHostUuid={reattachHostUuid}
+                    liveHostValue={reattachHostValue}
+                    liveActiveUuid={reattachActiveUuid}
+                    isReadOnly={isSessionReadOnly}
+                  />
+                );
+              })()}
               {historyApiErrorUi && (
                 <div key={`api-error-actions-${historyApiErrorUi.uuid || ''}`}>
                   <ApiErrorActions action={historyApiErrorUi.action} hints={historyApiErrorUi.hints} {...apiErrorActionProps} />
@@ -16515,7 +17367,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                         {/* r186:同 MessageList —— Provider 恒在,只有重接时那一轮的回合拿到宿主值 */}
                         <LiveHostContext.Provider value={reattachHostUuid && msg.uuid === reattachHostUuid ? reattachHostValue : null}>
                           <TurnBubble turn={msg} onRetry={handleRetryTurn} onRetryTool={(toolCall) => handleRetryTool(msg, toolCall)}
-                            onOpenSideBranch={openSideBranchAtTurn} onQuoteToParent={currentSideBranch ? quoteToParent : null}
+                            onOpenSideBranch={canCreateSideBranchByAuth(paneRemoteAuth) ? openSideBranchAtTurn : null} onQuoteToParent={currentSideBranch ? quoteToParent : null}
                             retryActive={retryActiveUuid === msg.uuid}
                             hiddenSendNotices={liveSendHidden.get(msg.uuid) || null}
                             isLiveTurn={Boolean(reattachActiveUuid && msg.uuid === reattachActiveUuid)}
@@ -16718,7 +17570,19 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
       )}
       <ChatInput
         onSend={handleSend}
-        onBeforeSend={isAnchorMode ? handleBeforeSendInAnchor : null}
+        onBeforeSend={isDraftSideBranch
+          ? async ({ rawText } = {}) => {
+              const trimmed = String(rawText || '').trim().toLowerCase();
+              if (trimmed === '/side' || trimmed.startsWith('/side ')) {
+                useStore.getState().showSideBranchNotice({
+                  tone: 'warn',
+                  text: '草稿支线尚未落盘，不能在草稿内嵌套发起 /side；请先发出首句或在主会话中使用 /side。',
+                });
+                return { ok: false, silent: true };
+              }
+              return commitSideBranchDraft(selectedSession?.draftId);
+            }
+          : (isAnchorMode ? handleBeforeSendInAnchor : null)}
         onStop={handleStop}
         // r119:停止请求已发出、本轮还没结束 → 停止键进入「停止中」(禁用 + 文案变化)。
         // 就地反馈,不等任何网络回话 —— 这就是"点了没反应"那一半的修法。
@@ -16733,7 +17597,9 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         // A 输入预测:promptSuggestion 已按本会话的 key 取(见声明处),不会串窗;流式中不显示。
         suggestion={(!isStreaming && !backgroundPid && promptSuggestion) ? promptSuggestion : null}
         onDismissSuggestion={dismissSuggestion}
-        disabled={false}
+        disabled={Boolean(isDraftSideBranch && (selectedSession?.creating || !canCreateSideBranchByAuth(paneRemoteAuth)))}
+        ephemeralDraft={isDraftSideBranch}
+        onEphemeralDirtyChange={handleDraftDirtyChange}
         // Composer treats "background CLI still running" the same as local
         // streaming for UI purposes: send button becomes the small rounded-
         // rect stop, banner shows "继续工作中…".

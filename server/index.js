@@ -611,13 +611,14 @@ app.use((req, res, next) => {
   const np = req.normalizedPath || req.path || '';
   const rawP = req.path || '';
   const rawNorm = rawP.toLowerCase().replace(/\/+$/, '');
-  // r335/r331/r331b/r362: /api/tunnel/*、/api/remote-hosts/*、/api/web-preview/*、/api/managed-browser/* 与 /api/prefs/browser 使用各自路由级严格 JSON 解析器（跳过 25mb 全局解析器）
+  // r335/r331/r331b/r362/r365: /api/tunnel/*、/api/remote-hosts/*、/api/web-preview/*、/api/managed-browser/*、/api/prefs/browser 与 /api/side-branches/* 使用各自路由级严格 JSON 解析器（跳过 25mb 全局解析器）
   if (
     matchesApiPrefix(req, '/api/tunnel')
     || matchesApiPrefix(req, '/api/remote-hosts')
     || matchesApiPrefix(req, '/api/web-preview')
     || matchesApiPrefix(req, '/api/managed-browser')
     || matchesApiPrefix(req, '/api/prefs/browser')
+    || matchesApiPrefix(req, '/api/side-branches')
   ) {
     return next();
   }

@@ -4942,6 +4942,13 @@ async function handleChatPostInner(req, res, contCtx) {
         try { s.input.close(); } catch {}
         continue;
       }
+      // r365: noTools 必须严格一致，穿透 defer 直接淘汰旧槽重建（防止升格或切换工具模式后误复用零工具/工具槽）
+      if (Boolean(s.noTools) !== Boolean(effectiveNoTools)) {
+        s.replacingForRebuild = true;
+        s.closing = true;
+        try { s.input.close(); } catch {}
+        continue;
+      }
       // r214:键与常驻开关都没变的 'defer'(常驻关、为后台任务留着)和收尾宽限里的 'close' 按照常复用,见 reuseModeWithoutDeferral。
       const reuseMode = reuseModeWithoutDeferral(
         decideIdleSlotReuse({ slotCompatKey: s.compatKey, reuseKey, wantKeepAlive, liveTasks: s.liveTasks }),
@@ -5097,6 +5104,14 @@ async function handleChatPostInner(req, res, contCtx) {
                 return 'stale';
               }
             }
+          }
+          const lockEffectiveNoTools = Boolean(latestBranchInLock?.noTools === true || req.body?.noTools === true);
+          if (Boolean(s.noTools) !== lockEffectiveNoTools) {
+            effectiveNoTools = lockEffectiveNoTools;
+            s.replacingForRebuild = true;
+            s.closing = true;
+            try { s.input.close(); } catch {}
+            return 'stale';
           }
           if (s.retireAfterTurn === true) {
             s.replacingForRebuild = true;
@@ -5519,7 +5534,7 @@ async function handleChatPostInner(req, res, contCtx) {
       return res.status(500).json({ ok: false, code: 'STORAGE_WRITE_FAILED', error: '支线元数据读取失败' });
     }
     if (latestBranchCold) {
-      if (latestBranchCold.noTools === true) effectiveNoTools = true;
+      effectiveNoTools = Boolean(latestBranchCold?.noTools === true || req.body?.noTools === true);
       const ceilCold = checkBranchPermissionCeiling(latestBranchCold, chosenMode);
       if (!ceilCold.ok) {
         abortPreparedSession();
@@ -6171,11 +6186,14 @@ async function handleChatPostInner(req, res, contCtx) {
       if (!slot.closing && !slot.pumpEnded && !slot.abort?.signal?.aborted) {
         slot.normalFinishClose = true;
       }
+      if (slot.retireAfterTurn === true) {
+        slot.closing = true;
+      }
       try { input.close(); } catch {}
       // r363 M2: SDK 0.3.358 在 sessionState === 'requires_action' 时收到 interrupted result 后，
       // streamInput() 会因 hasBidirectionalNeeds 阻塞在 waitForRunEnd() 不关子进程 stdin；
-      // 若此时 slot.closing 为真（强停/关闭），显式关闭 query 释放子进程并触发 finishSlot -> emitSessionIdleIfNeeded。
-      if (slot.closing && !slot.pumpEnded && slot.sdkSessionState && slot.sdkSessionState !== 'idle') {
+      // 若此时 slot.closing 为真（强停/关闭/退休），显式关闭 query 释放子进程并触发 finishSlot -> emitSessionIdleIfNeeded。
+      if (slot.closing && !slot.pumpEnded && (slot.retireAfterTurn === true || (slot.sdkSessionState && slot.sdkSessionState !== 'idle'))) {
         try { slot.query?.close?.(); } catch {}
       }
     }
@@ -6912,6 +6930,10 @@ async function handleChatPostInner(req, res, contCtx) {
       if (acwTmpFile) { try { unlinkSync(acwTmpFile); } catch {} } // 压缩窗口覆盖临时文件清理
       cancelClose();
       if (lastResultLine) maybeBroadcastTurnComplete(slot, lastResultLine);
+      if (slot.retireAfterTurn === true) {
+        slot.closing = true;
+        try { slot.query?.close?.(); } catch {}
+      }
       input.close();
       // r217(接口 3.0.2):消息泵结束,记下时刻与是否经过中止;本进程的撤回函数随之作废
       noteSlotEnded(procId, { aborted: abort.signal.aborted, at: Date.now() });
@@ -7425,6 +7447,20 @@ export function retireRunningToolSlots(sessionId) {
     if (!s || String(s.sessionId || '').toLowerCase() !== target) continue;
     if (s.closing || s.pumpEnded || s.exitCode !== null || s.idle) continue;
     if (s.noTools !== true) {
+      s.retireAfterTurn = true;
+    }
+  }
+}
+
+/** r365: 升格原 noTools:true 支线或切回完整工具时，对运行中/占位中的零工具槽标记 retireAfterTurn，本轮结束后销毁。 */
+export function retireRunningNoToolsSlots(sessionId, procs = activeProcesses) {
+  if (!sessionId) return;
+  const target = String(sessionId).toLowerCase();
+  for (const s of procs.values()) {
+    if (!s || String(s.sessionId || '').toLowerCase() !== target) continue;
+    if (s.closing || s.pumpEnded || s.exitCode !== null) continue;
+    if (s.idle && !s.reservedBy) continue;
+    if (s.noTools === true) {
       s.retireAfterTurn = true;
     }
   }

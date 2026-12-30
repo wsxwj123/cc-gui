@@ -10,6 +10,7 @@ const BARRIER_STATES = new Set(['unknown', 'accepted', 'needs-review', 'claiming
 // 也绝不回到共享键。所有裸模板串一律改调本函数,杜绝口径再裂。
 export function queueKeyFor(sel) {
   if (sel && sel.sessionId) return sel.sessionId;
+  if (sel && sel.sideBranchDraft === true && sel.draftId) return `sb-draft:${sel.draftId}`;
   return `draft-${sel?.projectHash || 'none'}-${sel?.draftId || 'none'}`;
 }
 
@@ -40,7 +41,7 @@ export function focusedComposerKey(state) {
 // draftId 形态恒为 `d<ts>-<seq>`(App.jsx newDraftId),据此从新形态键里剥出 hash;
 // 剥不掉的按旧形态 `draft-<hash>` 整段当 hash(旧键只会进孤儿表,归属不再猜测)。
 export function isDraftQueueKey(key) {
-  return typeof key === 'string' && key.startsWith('draft-');
+  return typeof key === 'string' && (key.startsWith('draft-') || key.startsWith('sb-draft:'));
 }
 export function draftQueueProjectHash(key) {
   if (!isDraftQueueKey(key)) return null;

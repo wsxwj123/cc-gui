@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Activity, ChevronRight, Columns2, Plus, Square, Terminal, Trash2, X, Loader2 } from './Icon.jsx';
-import { useStore } from '../stores/sessionStore.js';
+import { useStore, canCreateSideBranchByAuth } from '../stores/sessionStore.js';
 import { formatTaskProgressUsage, sanitizeProgressText } from '../utils/streamProgress.js';
 import { computeTokenRate, formatTokenRate } from '../utils/tokenRate.js';
 import { completionTracker, getDotsVersion, subscribeDots } from '../utils/sessionDots.js';
@@ -273,6 +273,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
   const backgroundSessions = useStore((s) => s.backgroundSessions);
   const remoteAuth = useStore((s) => s.remoteAuth);
   const isRestricted = !remoteAuth?.resolved || remoteAuth?.isLocal !== true;
+  const canCreateBranch = canCreateSideBranchByAuth(remoteAuth);
   const [now, setNow] = useState(() => Date.now());
   const [stoppingAgentId, setStoppingAgentId] = useState(null);
   const [branchDeleteError, setBranchDeleteError] = useState('');
@@ -525,28 +526,29 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
   const handleOpenBranchSplit = (branch) => {
     useStore.getState().openSessionInSplit(
       { sessionId: branch.sessionId, projectHash: branch.projectHash },
-      { sourcePaneIndex: tabIndex ?? 0, projectHash: branch.projectHash },
+      { sourcePaneIndex: tabIndex ?? 0, projectHash: branch.projectHash, role: 'side-branch' },
     );
     onClose?.();
   };
 
-  const handleCreateNewBranch = async () => {
+  const handleCreateNewBranch = () => {
     if (!sessionId || isCreatingBranch) return;
     const st = useStore.getState();
+    if (!canCreateSideBranchByAuth(st.remoteAuth)) {
+      st.showSideBranchNotice({ tone: 'warn', text: '当前公网访问模式不允许新建支线会话' });
+      return;
+    }
     const projectHash = currentSessionObj?.projectHash || selfBranchMeta?.projectHash || '';
     if (!projectHash) {
       st.showSideBranchNotice({ tone: 'error', text: '无法识别当前会话所属工作区，无法创建支线' });
       return;
     }
-    const res = await st.createSideBranch({ parentSessionId: sessionId, projectHash });
-    if (!res?.ok) {
-      if (!res?.busy) st.showSideBranchNotice({ tone: 'error', text: res?.error || '创建支线会话失败' });
-      return;
-    }
-    st.openSessionInSplit(
-      { sessionId: res.sessionId, projectHash, projectPath: currentSessionObj?.projectPath || '', firstPrompt: res.title },
-      { sourcePaneIndex: tabIndex ?? 0, projectHash },
-    );
+    st.openSideBranchDraft({
+      parentSessionId: sessionId,
+      projectHash,
+      projectPath: currentSessionObj?.projectPath || '',
+      sourcePaneIndex: tabIndex ?? 0,
+    });
     onClose?.();
   };
 
@@ -929,7 +931,7 @@ export const SessionMonitorDrawer = React.memo(function SessionMonitorDrawer({
                 <button
                   type="button"
                   data-testid="monitor-new-side-branch"
-                  disabled={!sessionId || isCreatingBranch}
+                  disabled={!sessionId || isCreatingBranch || !canCreateBranch}
                   onClick={handleCreateNewBranch}
                   className="h-6 px-2.5 rounded border border-accent bg-canvas text-accent hover:bg-canvas-warm disabled:opacity-45 text-[length:var(--fs-meta)] leading-[1.2] font-body transition-colors inline-flex items-center gap-1"
                 >

@@ -2,6 +2,11 @@
 // 零 React/JSX 依赖，供浏览器 Hook（useBoundaryDrag.js）与 Node 白盒单测直接导入。
 
 export const STORAGE_KEY_LAYOUT_DIMS = 'cgui-layout-dims-v1';
+export const STORAGE_KEY_SIDE_BRANCH_SPLIT_RATIO = 'cgui-side-branch-split-ratio';
+export const DEFAULT_SIDE_BRANCH_SPLIT_RATIO = 0.38;
+export const SIDE_BRANCH_SPLIT_RATIO_MIN = 0.20;
+export const SIDE_BRANCH_SPLIT_RATIO_MAX = 0.65;
+export const SIDE_BRANCH_MIN_WIDTH_PX = 320;
 export const LEGACY_DIM_KEYS = Object.freeze([
   'cgui-sidebar-width',
   'cgui-right-panel-width',
@@ -295,9 +300,39 @@ export function applyRootLayoutDims(dims = readLayoutDims(), doc = typeof docume
   }
 }
 
+export function readSideBranchSplitRatio(storage = defaultStorage()) {
+  if (!storage) return DEFAULT_SIDE_BRANCH_SPLIT_RATIO;
+  try {
+    const raw = storage.getItem(STORAGE_KEY_SIDE_BRANCH_SPLIT_RATIO);
+    if (raw === null || raw === '') return DEFAULT_SIDE_BRANCH_SPLIT_RATIO;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < SIDE_BRANCH_SPLIT_RATIO_MIN || n > SIDE_BRANCH_SPLIT_RATIO_MAX) {
+      return DEFAULT_SIDE_BRANCH_SPLIT_RATIO;
+    }
+    return n;
+  } catch {
+    return DEFAULT_SIDE_BRANCH_SPLIT_RATIO;
+  }
+}
+
+export function writeSideBranchSplitRatio(ratio, storage = defaultStorage()) {
+  const n = Number(ratio);
+  if (!Number.isFinite(n)) return null;
+  const clamped = Math.round(Math.min(SIDE_BRANCH_SPLIT_RATIO_MAX, Math.max(SIDE_BRANCH_SPLIT_RATIO_MIN, n)) * 10000) / 10000;
+  if (!storage) return clamped;
+  try {
+    const nextStr = String(clamped);
+    if (storage.getItem(STORAGE_KEY_SIDE_BRANCH_SPLIT_RATIO) !== nextStr) {
+      storage.setItem(STORAGE_KEY_SIDE_BRANCH_SPLIT_RATIO, nextStr);
+    }
+  } catch {}
+  return clamped;
+}
+
 export function resetAllLayoutDims(storage = defaultStorage(), doc = typeof document !== 'undefined' ? document : null) {
   if (storage) {
     try { storage.removeItem(STORAGE_KEY_LAYOUT_DIMS); } catch {}
+    try { storage.removeItem(STORAGE_KEY_SIDE_BRANCH_SPLIT_RATIO); } catch {}
     for (const legacyKey of LEGACY_DIM_KEYS) {
       try { storage.removeItem(legacyKey); } catch {}
     }

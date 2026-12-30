@@ -19,7 +19,7 @@ import { parseJsonl, readJsonlEdges, scanJsonlRange, leadingRecordType } from '.
 import { readSessionSubagentUsage, attachSubagentUsage, readAgentToolUseId, realModelName, listSubagentTranscripts } from './subagent-usage.js';
 export { readSubagentUsageForToolUse } from './subagent-usage.js';
 import { sliceMessagesForPage, HISTORY_ANCHOR_DEFAULT_LIMIT } from '../utils/history-pagination.js';
-import { buildTurnIndex, estimateValueBytes } from '../utils/turn-index.js';
+import { buildTurnIndex, estimateValueBytes, isRoundPrompt } from '../utils/turn-index.js';
 import { buildHistoryStats } from '../utils/history-stats.js';
 import {
   WF_SAFE_ID, WF_RUN_ID, WF_AGENT_ID, WF_TOOL_USE_ID,
@@ -2289,8 +2289,8 @@ export async function rewindPointIsStale(sessionId, filePath) {
   return !isRewindPointLive(point, records, sdkMessages);
 }
 
-// ── r364: 历史指纹、ETag、分页版本与组装分层缓存 / 订阅去重 ────────────────────
-const HISTORY_FORMAT_VERSION = 'r364-v1';
+// ── r364 / r365: 历史指纹、ETag、分页版本与组装分层缓存 / 订阅去重 ────────────────────
+const HISTORY_FORMAT_VERSION = 'r365-v1';
 export const PARSED_CACHE_MAX_ENTRIES = 6;
 export const PARSED_CACHE_MAX_BYTES = 128 * 1024 * 1024;
 export const PARSED_CACHE_SINGLE_FULL_MAX_BYTES = 64 * 1024 * 1024;
@@ -2606,8 +2606,64 @@ export function _getParsedSessionCacheStatsForTest() {
   };
 }
 
+function extractForkedFromUuid(record) {
+  const ff = record?.forkedFrom;
+  if (!ff || typeof ff !== 'object' || Array.isArray(ff)) return null;
+  if (typeof ff.messageUuid === 'string' && ff.messageUuid.trim()) return ff.messageUuid.trim();
+  return null;
+}
+
+function hasForkedFromMarker(record) {
+  const ff = record?.forkedFrom;
+  if (!ff || typeof ff !== 'object' || Array.isArray(ff)) return false;
+  return (typeof ff.sessionId === 'string' && ff.sessionId.trim().length > 0)
+    || (typeof ff.messageUuid === 'string' && ff.messageUuid.trim().length > 0);
+}
+
+function isDialogueFlowRecord(record, isSubagentView) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+  if (record.type === 'progress') return false;
+  if (!isSubagentView && record.isSidechain === true) return false;
+  if (record.type === 'assistant') return true;
+  if (record.type === 'user') {
+    if (peerMessageOf(record)) return true;
+    if (isSubagentView && coordinatorMessageOf(record)) return true;
+    if (record.isMeta) return false;
+    return true;
+  }
+  if (record.type === 'system') {
+    return record.subtype === 'model_refusal_fallback' && record.scope !== 'local';
+  }
+  if (record.type === 'attachment') {
+    const t = record.attachment?.type;
+    return t === 'goal_status' || t === 'queued_command';
+  }
+  return false;
+}
+
+function buildInheritanceSummary(finalMessages) {
+  if (!Array.isArray(finalMessages) || finalMessages.length === 0) return null;
+  let inheritedTurnCount = 0;
+  let inheritedItemCount = 0;
+  let lastInheritedParentUuid = null;
+  for (const m of finalMessages) {
+    if (m?.inherited !== true) continue;
+    inheritedItemCount += 1;
+    if (isRoundPrompt(m)) inheritedTurnCount += 1;
+    if (typeof m.forkedFromUuid === 'string' && m.forkedFromUuid) {
+      lastInheritedParentUuid = m.forkedFromUuid;
+    }
+  }
+  if (inheritedItemCount === 0) return null;
+  return {
+    inheritedTurnCount,
+    inheritedItemCount,
+    lastInheritedParentUuid,
+  };
+}
+
 function formatHistoryResponse({
-  finalMessages, usageTotals, historyStats, owner, view, turnIndexData, historyVersion, paging,
+  finalMessages, usageTotals, historyStats, owner, view, turnIndexData, inheritanceSummary = null, historyVersion, paging,
 }) {
   const page = sliceMessagesForPage(finalMessages, paging);
   const includeTurnIndex = paging?.includeTurnIndex !== false;
@@ -2627,6 +2683,10 @@ function formatHistoryResponse({
     hasNewer: page.hasNewer === true,
     anchorMode: page.anchorMode === true,
   };
+
+  if (inheritanceSummary && view?.kind !== 'agent') {
+    response.inheritanceSummary = inheritanceSummary;
+  }
 
   if (includeTurnIndex) {
     if (view.kind === 'agent') {
@@ -2673,6 +2733,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       owner: cached.owner,
       view: cached.view,
       turnIndexData: cached.turnIndexData,
+      inheritanceSummary: cached.inheritanceSummary ?? null,
       historyVersion,
       paging,
     });
@@ -2719,12 +2780,35 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
     notifyProgress?.({ step: 'assemble', bytes: bytesRead });
 
     const assembleView = (records) => {
+  // r365: 在过滤 progress 与非对话系统行后的有效对话流上求单调继承前缀 lastInheritedRecIdx（仅主会话视图）
+  const isSubagentView = Boolean(loc.parentSessionId);
+  let lastInheritedRecIdx = -1;
+  if (!isSubagentView) {
+    for (let i = 0; i < records.length; i += 1) {
+      const rec = records[i];
+      if (!isDialogueFlowRecord(rec, false)) continue;
+      if (hasForkedFromMarker(rec)) {
+        lastInheritedRecIdx = i;
+      } else {
+        break;
+      }
+    }
+  }
+  const withInheritFields = (msg, rec, recIdx) => {
+    if (recIdx > lastInheritedRecIdx) return msg;
+    const ffUuid = extractForkedFromUuid(rec);
+    return ffUuid ? { ...msg, inherited: true, forkedFromUuid: ffUuid } : { ...msg, inherited: true };
+  };
+
   // Collect all tool results first, keyed by tool_use_id
   const toolResultMap = new Map();
+  // r365: 记录每条 tool_result 所在底层 user 记录的 uuid、下标与 forkedFromUuid，用于多记录 turn 的 coveredUuids 与继承源回推
+  const toolResultRecordMeta = new Map();
   // A 项:runId → 承载它的那次 tool_use 调用(按记录顺序 = 时间顺序)。同一 runId 可有多条
   // (resume/续跑),归属时按时间戳就近挑(见 pickWorkflowCall)。
   const workflowCalls = new Map();
-  for (const record of records) {
+  for (let recIdx = 0; recIdx < records.length; recIdx += 1) {
+    const record = records[recIdx];
     if (record.type === 'user') {
       const content = normalizeContent(record.message?.content);
       for (const item of content) {
@@ -2750,6 +2834,13 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
             }
           }
           toolResultMap.set(item.tool_use_id, entry);
+          if (item.tool_use_id) {
+            toolResultRecordMeta.set(item.tool_use_id, {
+              uuid: typeof record.uuid === 'string' && record.uuid ? record.uuid : null,
+              recIdx,
+              forkedFromUuid: extractForkedFromUuid(record),
+            });
+          }
         }
       }
     }
@@ -2840,6 +2931,18 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       }
       delete currentTurn._metricUuids;
       delete currentTurn._metricMsgIds;
+      if (currentTurn._inherited === true) {
+        currentTurn.inherited = true;
+        if (currentTurn._lastForkedFromUuid) {
+          currentTurn.forkedFromUuid = currentTurn._lastForkedFromUuid;
+        }
+      }
+      if (currentTurn._coveredUuids && currentTurn._coveredUuids.size > 1) {
+        currentTurn.coveredUuids = [...currentTurn._coveredUuids];
+      }
+      delete currentTurn._inherited;
+      delete currentTurn._lastForkedFromUuid;
+      delete currentTurn._coveredUuids;
       messages.push(currentTurn);
       lastFlushedTurn = currentTurn;
       lastFlushedNativeDur = nativeDur;
@@ -2853,7 +2956,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
     currentTurn = null;
   }
 
-  for (const record of records) {
+  for (let recIdx = 0; recIdx < records.length; recIdx += 1) {
+    const record = records[recIdx];
     if (record.type === 'user') {
       // Claude Desktop injects a synthetic user message ("Continue from where
       // you left off.") flagged isMeta when it resumes a session. isMeta records
@@ -2865,7 +2969,8 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       const peer = peerMessageOf(record);
       if (peer) {
         flushTurn();
-        messages.push(peer);
+        messages.push(withInheritFields(peer, record, recIdx));
+        if (recIdx === lastInheritedRecIdx) flushTurn();
         continue;
       }
       // r244:子代理转写里「续派给它的消息」(发消息工具追加的用户行)落盘是 isMeta + origin.kind=coordinator,
@@ -2877,7 +2982,10 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
         messages.push(coordinator);
         continue;
       }
-      if (record.isMeta) continue;
+      if (record.isMeta) {
+        if (recIdx === lastInheritedRecIdx) flushTurn();
+        continue;
+      }
       // After /compact the CLI stores the summary as a synthetic `user` message
       // flagged isCompactSummary. Render a collapsed "compacted" divider instead
       // of dumping the full summary as a user bubble (matches Claude Desktop /
@@ -2887,7 +2995,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
         lastFlushedTurn = null;
         lastFlushedNativeDur = false;
         userPromptsSinceFlush = 0;
-        messages.push({ type: 'compact', uuid: record.uuid, timestamp: record.timestamp });
+        messages.push(withInheritFields({ type: 'compact', uuid: record.uuid, timestamp: record.timestamp }, record, recIdx));
       } else {
         const content = normalizeContent(record.message?.content);
         const textParts = content.filter((c) => c.type === 'text');
@@ -2900,13 +3008,14 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
         const notification = text ? classifyTaskNotification(text, record.origin?.kind || null) : null;
         if (notification) {
           flushTurn();
-          messages.push({
+          messages.push(withInheritFields({
             type: 'task-notice',
             uuid: record.uuid,
             timestamp: record.timestamp,
             text,
             ...notification,
-          });
+          }, record, recIdx));
+          if (recIdx === lastInheritedRecIdx) flushTurn();
           continue;
         }
 
@@ -2935,7 +3044,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
             if (Number.isFinite(promptTs)) lastPromptTsMs = promptTs;
           }
           const syntheticAction = !loc.parentSessionId && shownText ? parseControlledPrompt(shownText) : null;
-          messages.push({
+          messages.push(withInheritFields({
             type: 'user',
             uuid: record.uuid,
             text: shownText || '',
@@ -2945,7 +3054,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
             ...(syntheticAction ? { syntheticAction } : {}),
             ...(shownText && isGenuiAction(shownText) ? { genuiAction: true } : {}),
             ...attFields,
-          });
+          }, record, recIdx));
         }
         // tool_result-only messages are silently merged via toolResultMap
       }
@@ -2997,6 +3106,16 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
           sessionId: record.sessionId,
         };
       }
+      if (!currentTurn._coveredUuids) currentTurn._coveredUuids = new Set();
+      if (typeof record.uuid === 'string' && record.uuid) {
+        currentTurn._coveredUuids.add(record.uuid);
+      }
+      if (recIdx <= lastInheritedRecIdx) {
+        currentTurn._inherited = true;
+        const ffUuid = extractForkedFromUuid(record);
+        if (ffUuid) currentTurn._lastForkedFromUuid = ffUuid;
+      }
+
       if (!loc.parentSessionId && !record.isSidechain && !record.parentToolUseId && record.isApiErrorMessage !== true && !/^</.test(record.message?.model || '')) {
         if (typeof record.uuid === 'string' && record.uuid) {
           if (!currentTurn._metricUuids) currentTurn._metricUuids = new Set();
@@ -3048,6 +3167,12 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
             result: toolResultMap.get(c.id) || null,
             category: classifyTool(c.name),
           };
+          const trMeta = toolResultRecordMeta.get(c.id);
+          if (trMeta?.uuid) currentTurn._coveredUuids.add(trMeta.uuid);
+          if (trMeta && trMeta.recIdx <= lastInheritedRecIdx) {
+            currentTurn._inherited = true;
+            if (trMeta.forkedFromUuid) currentTurn._lastForkedFromUuid = trMeta.forkedFromUuid;
+          }
           currentTurn.toolCalls.push(toolCall);
           currentTurn.blocks.push({ type: 'tool_use', toolCall });
         }
@@ -3148,7 +3273,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       // scope(老版本命令行)的照旧。
       if (record.scope !== 'local') {
         flushTurn();
-        messages.push(modelFallbackNotice(record));
+        messages.push(withInheritFields(modelFallbackNotice(record), record, recIdx));
       }
     } else if (record.type === 'attachment' && record.attachment?.type === 'goal_status') {
       // /goal(会话级 Stop 钩子)的唯一可见信号。实测 CLI 2.1.220:goal_status 只写进
@@ -3165,7 +3290,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       // 过滤是从前修过的功能,不为一条冗余信息破例。
       const g = record.attachment;
       flushTurn();
-      messages.push({
+      messages.push(withInheritFields({
         type: 'goal',
         uuid: record.uuid,
         timestamp: record.timestamp,
@@ -3174,7 +3299,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
         condition: typeof g.condition === 'string' ? g.condition : '',
         reason: typeof g.reason === 'string' ? g.reason : '',
         iterations: typeof g.iterations === 'number' ? g.iterations : null,
-      });
+      }, record, recIdx));
     } else if (record.type === 'attachment' && record.attachment?.type === 'queued_command') {
       // 「⚡ 并入」注入的消息,在【本回合还有工具边界】时被 CLI 折叠进同一回合:磁盘上
       // 没有 user 行,原文只存在于这条 attachment —— 写在折叠位置(紧跟 queue-operation
@@ -3203,18 +3328,18 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
       if (notification) {
         // 通知写在折叠点(回合中间)→ 与 user 形态同口径:切段保住位置,不合成人工气泡。
         flushTurn();
-        messages.push({
+        messages.push(withInheritFields({
           type: 'task-notice',
           uuid: record.uuid,
           timestamp: record.timestamp || a.timestamp,
           text: prompt.trim(),
           ...notification,
-        });
+        }, record, recIdx));
       } else if (prompt.trim()) {
         // flushTurn 把在飞回合从折叠点切开 → 历史天然渲染成「回合A → 引导气泡 → 回合B」,
         // 与 Claude Desktop 一致。
         flushTurn();
-        messages.push({
+        messages.push(withInheritFields({
           type: 'user',
           uuid: record.uuid,
           steered: true,
@@ -3228,10 +3353,14 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
           // (用户实报"并入的消息有图片不显示")。并入提交的 uuid 就是 steerId=
           // source_uuid,身份索引直接命中;旧的按文本哈希条目继续兜底。
           ...attachmentMessageFields(attachmentsSidecar, [a.source_uuid, record.uuid], prompt),
-        });
+        }, record, recIdx));
       }
     }
     // Skip 其余 attachment、queue-operation、last-prompt、permission-mode 等
+    // r365: 到达继承前缀末条记录后硬切回合，防止继承回合与支线新回合误合
+    if (recIdx === lastInheritedRecIdx) {
+      flushTurn();
+    }
   }
 
   flushTurn();
@@ -3267,6 +3396,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
   let owner;
   let view;
   let turnIndexData;
+  let inheritanceSummary;
 
   if (metaCached) {
     usageTotals = metaCached.usageTotals;
@@ -3274,6 +3404,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
     owner = metaCached.owner;
     view = metaCached.view;
     turnIndexData = metaCached.turnIndexData;
+    inheritanceSummary = metaCached.inheritanceSummary ?? null;
   } else {
     usageTotals = accumulateUsage([...whole.sessionUsageById.values()]);
     usageTotals.apiCalls = whole.sessionUsageById.size;
@@ -3290,13 +3421,16 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
     turnIndexData = view.kind === 'agent'
       ? { turnIndex: [], turnIndexTotal: 0, turnIndexTruncated: false }
       : buildTurnIndex(finalMessages);
+    inheritanceSummary = view.kind === 'agent'
+      ? null
+      : buildInheritanceSummary(finalMessages);
 
     if (regularFile) {
       // 读盘完复核指纹未变才写入缓存，防止边读边写写入半截缓存
       const afterFp = await computeHistoryFingerprint(loc, sessionId, projectHash).catch(() => null);
       if (afterFp && afterFp.contentSig === contentSig) {
         const estFull = estimateValueBytes(
-          { finalMessages, usageTotals, historyStats, owner, view, turnIndexData },
+          { finalMessages, usageTotals, historyStats, owner, view, turnIndexData, inheritanceSummary },
           PARSED_CACHE_SINGLE_FULL_MAX_BYTES,
         );
         if (estFull <= PARSED_CACHE_SINGLE_FULL_MAX_BYTES) {
@@ -3308,11 +3442,12 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
             owner,
             view,
             turnIndexData,
+            inheritanceSummary,
             estimatedBytes: estFull,
           });
         } else {
-          // 极端巨图会话（> 64 MiB）：仅缓 < 1 MiB 轻量元信息与索引，零 OOM
-          const metaOnly = { usageTotals, historyStats, owner, view, turnIndexData };
+          // 极端巨图会话（> 64 MiB）：仅缓 < 1 MiB 轻量元信息与索引（不含 finalMessages / coveredUuids），零 OOM
+          const metaOnly = { usageTotals, historyStats, owner, view, turnIndexData, inheritanceSummary };
           const estMeta = estimateValueBytes(metaOnly, 2 * 1024 * 1024);
           if (estMeta <= 2 * 1024 * 1024) {
             putParsedCache(contentSig, {
@@ -3333,6 +3468,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
     owner,
     view,
     turnIndexData,
+    inheritanceSummary,
   };
   };
 
@@ -3363,6 +3499,7 @@ export async function getSessionMessages(sessionId, projectHash, paging = {}) {
     owner: parsed.owner,
     view: parsed.view,
     turnIndexData: parsed.turnIndexData,
+    inheritanceSummary: parsed.inheritanceSummary ?? null,
     historyVersion,
     paging,
   });
