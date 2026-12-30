@@ -542,25 +542,41 @@ export function pruneLoginFailsMap(map, {
   }
 }
 
+const SIDE_BRANCH_PROMOTE_RE = /^\/api\/side-branches\/[^/]+\/promote$/;
+
 /**
- * r345: 集中执行公网托管隧道对支线会话写操作的分级策略：
+ * r345 / r365: 集中执行公网托管隧道对支线会话 4 类写操作（create / patch / summarize / promote）的分级策略：
  * - lan-parity：与本机一致；
- * - readonly-approve：仅放行 GET /api/side-branches，其余写接口一律 403 TUNNEL_SCOPE_RESTRICTED；
- * - standard：允许创建/摘要/收紧，但禁止将支线 noTools 由 true 放宽为 false（403 TUNNEL_SCOPE_RESTRICTED）。
+ * - readonly-approve：仅放行 GET/HEAD，4 类写操作（create / patch / summarize / promote）一律 403 TUNNEL_SCOPE_RESTRICTED；
+ * - standard：
+ *   - promote：禁止升格（403 TUNNEL_SCOPE_RESTRICTED）；
+ *   - create：入口前置放行；解析后显式传 noTools: false 拒 403，省略 noTools 返回 forceNoTools: true；
+ *   - patch：入口前置放行；解析与锁内显式传 noTools: false 一律拒 403；
+ *   - summarize：放行。
  */
-export function enforceSideBranchTunnelPolicy(req, { currentBranch = null, patchBody = null } = {}) {
+export function enforceSideBranchTunnelPolicy(
+  req,
+  { action = null, currentBranch = null, patchBody = null, createBody = null } = {},
+) {
   if (!isManagedTunnelReq(req)) return { allowed: true };
   const mt = getActiveManagedTunnel();
   const profile = mt?.accessProfile || 'lan-parity';
   if (profile === 'lan-parity') return { allowed: true };
   const m = String(req?.method || 'GET').toUpperCase();
+  const normPath = normalizeGatePath(req?.normalizedPath || req?.path || req?.originalUrl || '');
+  const resolvedAction = action || (
+    SIDE_BRANCH_PROMOTE_RE.test(normPath)
+      ? 'promote'
+      : (patchBody ? 'patch' : (createBody ? 'create' : null))
+  );
+
   if (profile === 'readonly-approve') {
-    if (m === 'GET' || m === 'HEAD') return { allowed: true };
+    if (!resolvedAction && (m === 'GET' || m === 'HEAD')) return { allowed: true };
     recordAuditEvent({
       event: 'scope_restricted',
       source: 'tunnel',
       req,
-      detail: `readonly-approve 禁止支线写操作 ${m} ${req?.normalizedPath || req?.originalUrl || ''}`,
+      detail: `readonly-approve 禁止支线写操作 ${resolvedAction || m} ${normPath}`,
     });
     return {
       allowed: false,
@@ -569,23 +585,101 @@ export function enforceSideBranchTunnelPolicy(req, { currentBranch = null, patch
       error: '当前公网访问模式（仅只读观摩 + 审批）不允许执行支线修改操作',
     };
   }
+
   if (profile === 'standard') {
-    if (currentBranch?.noTools === true && patchBody?.noTools === false) {
+    if (resolvedAction === 'promote' || SIDE_BRANCH_PROMOTE_RE.test(normPath)) {
       recordAuditEvent({
         event: 'scope_restricted',
         source: 'tunnel',
         req,
-        detail: `standard 模式禁止将支线 ${String(currentBranch.sessionId || '').slice(0, 12)} 的 noTools 由 true 放宽为 false`,
+        detail: `standard 模式禁止将支线升格为独立主会话 ${normPath}`,
       });
       return {
         allowed: false,
         status: 403,
         code: 'TUNNEL_SCOPE_RESTRICTED',
-        error: '当前公网访问模式（standard）禁止将支线从「仅对话（零工具）」放宽为完整工具',
+        error: '当前公网访问模式（standard）禁止将支线升格为独立主会话',
       };
     }
-    return { allowed: true };
+
+    if (resolvedAction === 'create') {
+      if (createBody && typeof createBody === 'object') {
+        if (createBody.noTools === false) {
+          recordAuditEvent({
+            event: 'scope_restricted',
+            source: 'tunnel',
+            req,
+            detail: 'standard 模式禁止显式传入 noTools: false 创建完整工具支线',
+          });
+          return {
+            allowed: false,
+            status: 403,
+            code: 'TUNNEL_SCOPE_RESTRICTED',
+            error: '当前公网访问模式（standard）创建支线仅允许「仅对话（零工具）」模式，禁止开启完整工具',
+          };
+        }
+        if (createBody.noTools === undefined) {
+          return { allowed: true, forceNoTools: true };
+        }
+      }
+      return { allowed: true };
+    }
+
+    if (resolvedAction === 'patch') {
+      if (patchBody && typeof patchBody === 'object' && patchBody.noTools === false) {
+        const sidHint = String(currentBranch?.sessionId || '').slice(0, 12);
+        recordAuditEvent({
+          event: 'scope_restricted',
+          source: 'tunnel',
+          req,
+          detail: `standard 模式禁止将支线 ${sidHint || '(unknown)'} 的 noTools 设为 false`,
+        });
+        return {
+          allowed: false,
+          status: 403,
+          code: 'TUNNEL_SCOPE_RESTRICTED',
+          error: '当前公网访问模式（standard）禁止将支线从「仅对话（零工具）」放宽为完整工具',
+        };
+      }
+      return { allowed: true };
+    }
+
+    if (resolvedAction === 'summarize') {
+      return { allowed: true };
+    }
+
+    if (resolvedAction === null) {
+      if (patchBody?.noTools === false) {
+        recordAuditEvent({
+          event: 'scope_restricted',
+          source: 'tunnel',
+          req,
+          detail: `standard 模式禁止将支线 ${String(currentBranch?.sessionId || '').slice(0, 12)} 的 noTools 设为 false`,
+        });
+        return {
+          allowed: false,
+          status: 403,
+          code: 'TUNNEL_SCOPE_RESTRICTED',
+          error: '当前公网访问模式（standard）禁止将支线从「仅对话（零工具）」放宽为完整工具',
+        };
+      }
+      return { allowed: true };
+    }
+
+    recordAuditEvent({
+      event: 'scope_restricted',
+      source: 'tunnel',
+      req,
+      detail: `standard 模式拒绝未声明的支线写操作 action=${String(resolvedAction).slice(0, 32)}`,
+    });
+    return {
+      allowed: false,
+      status: 403,
+      code: 'TUNNEL_SCOPE_RESTRICTED',
+      error: '当前公网访问模式（standard）禁止此支线操作',
+    };
   }
+
   return {
     allowed: false,
     status: 403,

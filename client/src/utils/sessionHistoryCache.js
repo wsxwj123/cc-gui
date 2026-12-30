@@ -120,6 +120,9 @@ export function createSessionHistoryCache({
         : (existing?.turnIndexTruncated ?? false),
       usageTotals: payload.usageTotals !== undefined ? payload.usageTotals : (existing?.usageTotals ?? null),
       historyStats: payload.historyStats !== undefined ? payload.historyStats : (existing?.historyStats ?? null),
+      inheritanceSummary: payload.inheritanceSummary !== undefined
+        ? payload.inheritanceSummary
+        : (existing?.inheritanceSummary ?? null),
       // 成对版本锁：loadOlderMessages 写回时绝对不动 tailVersion 与 tailRequestLimit
       tailVersion: preserveTailMeta
         ? (existing?.tailVersion ?? null)
@@ -138,6 +141,7 @@ export function createSessionHistoryCache({
         turnIndex: nextEntry.turnIndex,
         usageTotals: nextEntry.usageTotals,
         historyStats: nextEntry.historyStats,
+        inheritanceSummary: nextEntry.inheritanceSummary,
       },
       singleMaxBytes,
     );

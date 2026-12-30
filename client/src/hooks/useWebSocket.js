@@ -425,29 +425,38 @@ export function useWebSocket() {
               break;
             case 'side-branches:delta': {
               const st = useStore.getState();
+              const prevBranch = data.sessionId
+                ? (st.sideBranchesById?.[String(data.sessionId).toLowerCase()] || null)
+                : null;
               st.applySideBranchDelta?.(data);
-              // 已展开项目出现本地尚未知晓的新支线或发生解绑升格时，300ms 防抖静默刷新该项目会话列表
-              const ph = data.branch?.projectHash || null;
-              if (ph && Array.isArray(st.expandedProjects) && st.expandedProjects.includes(ph)) {
-                const known = data.branch?.sessionId
-                  ? (st.sessionsByProject?.[ph] || []).some((s) => s?.sessionId?.toLowerCase() === String(data.branch.sessionId).toLowerCase())
+              // 已展开项目出现本地尚未知晓的新支线或发生解绑/升格移除时，300ms 防抖静默刷新该项目会话列表
+              const ph = data.branch?.projectHash || prevBranch?.projectHash || null;
+              const targetSid = String(data.branch?.sessionId || data.sessionId || '').toLowerCase();
+              const scheduleRefresh = (hash) => {
+                if (!hash) return;
+                const prevT = sbRefreshTimers.get(hash);
+                if (prevT) clearTimeout(prevT);
+                sbRefreshTimers.set(hash, setTimeout(() => {
+                  sbRefreshTimers.delete(hash);
+                  void useStore.getState().fetchSessionsForPanel?.(hash);
+                }, 300));
+              };
+              if (ph) {
+                const list = st.sessionsByProject?.[ph];
+                const known = targetSid && Array.isArray(list)
+                  ? list.some((s) => s?.sessionId?.toLowerCase() === targetSid)
                   : false;
-                if (!known || data.op === 'detach' || data.op === 'remove') {
-                  const prevT = sbRefreshTimers.get(ph);
-                  if (prevT) clearTimeout(prevT);
-                  sbRefreshTimers.set(ph, setTimeout(() => {
-                    sbRefreshTimers.delete(ph);
-                    void useStore.getState().fetchSessionsForPanel?.(ph);
-                  }, 300));
-                }
-              } else if (data.op === 'detach' && Array.isArray(st.expandedProjects)) {
+                const shouldRefresh = !known
+                  || data.op === 'detach'
+                  || (data.op === 'remove' && (Array.isArray(list) || st.selectedProject?.hash === ph || (Array.isArray(st.expandedProjects) && st.expandedProjects.includes(ph))));
+                if (shouldRefresh) scheduleRefresh(ph);
+              } else if ((data.op === 'detach' || data.op === 'remove') && Array.isArray(st.expandedProjects)) {
                 for (const h of st.expandedProjects) {
-                  const prevT = sbRefreshTimers.get(h);
-                  if (prevT) clearTimeout(prevT);
-                  sbRefreshTimers.set(h, setTimeout(() => {
-                    sbRefreshTimers.delete(h);
-                    void useStore.getState().fetchSessionsForPanel?.(h);
-                  }, 300));
+                  const list = st.sessionsByProject?.[h];
+                  if (data.op === 'remove' && targetSid && Array.isArray(list) && list.some((s) => s?.sessionId?.toLowerCase() === targetSid)) {
+                    continue;
+                  }
+                  scheduleRefresh(h);
                 }
               }
               break;

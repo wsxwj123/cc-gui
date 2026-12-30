@@ -613,7 +613,7 @@ app.use((req, res, next) => {
   const np = req.normalizedPath || req.path || '';
   const rawP = req.path || '';
   const rawNorm = rawP.toLowerCase().replace(/\/+$/, '');
-  // r335/r331/r331b/r362/r371: /api/tunnel/*、/api/remote-hosts/*、/api/web-preview/*、/api/managed-browser/*、/api/prefs/browser 及 DELETE /api/automations* 跳过 25mb 全局解析器
+  // r335/r331/r331b/r362/r365/r371: /api/tunnel/*、/api/remote-hosts/*、/api/web-preview/*、/api/managed-browser/*、/api/prefs/browser、/api/side-branches/* 及 DELETE /api/automations* 使用各自路由级严格 JSON 解析器（跳过 25mb 全局解析器）
   if (
     matchesApiPrefix(req, '/api/tunnel')
     || matchesApiPrefix(req, '/api/remote-hosts')
@@ -621,6 +621,7 @@ app.use((req, res, next) => {
     || matchesApiPrefix(req, '/api/managed-browser')
     || matchesApiPrefix(req, '/api/prefs/browser')
     || (req.method === 'DELETE' && matchesApiPrefix(req, '/api/automations'))
+    || matchesApiPrefix(req, '/api/side-branches')
   ) {
     return next();
   }

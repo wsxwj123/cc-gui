@@ -309,7 +309,7 @@ function chatInputPropsEqual(prev, next) {
 }
 const NO_ATTACHMENTS = Object.freeze([]);
 
-export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = null, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, onAutoContinue = null, coveredBySubagent = false, cwd = '', gitBranch = '', isWorktreeSession = false }) {
+export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = null, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, onAutoContinue = null, coveredBySubagent = false, cwd = '', gitBranch = '', isWorktreeSession = false, ephemeralDraft = false, onEphemeralDirtyChange = null }) {
   const [text, setText] = useState('');
   // 编辑重发态(#4):点击「重新编辑并发送」后进入。此时历史消息尚未被破坏,
   // 按 Esc 可整条取消(清空输入+通知上层撤销待回滚),给用户反悔余地。
@@ -655,9 +655,12 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   // 写 —— 只写本会话自己发过的(r149 S1:原来本会话键为空时把旧全局键回落读到的 100 条连同新条目整份
   //       写进本会话键,每个新会话抄一份,两百多个会话把本地存储占满);
   // 读 —— 上键翻出来的是本会话的在前、隔离改造前旧全局键里的在后(去重),升级前的历史仍翻得出来。
-  const readHistory = () => readInputHistory(localStorage, permKey);
+  const readHistory = () => (ephemeralDraft ? [] : readInputHistory(localStorage, permKey));
   // 写不进(本地存储满)时会自动腾空间重试(r149 S4);正在各窗格显示的会话的输入历史不在可腾之列。
-  const saveHistoryEntry = (value) => { saveInputHistoryEntry(localStorage, permKey, value, { openSessionKeys: openPaneSessionKeys() }); };
+  const saveHistoryEntry = (value) => {
+    if (ephemeralDraft) return;
+    saveInputHistoryEntry(localStorage, permKey, value, { openSessionKeys: openPaneSessionKeys() });
+  };
 
   // r146b:每次渲染递增的序号。装载草稿的 effect 记下"在哪一次提交里装载",持久化 effect 在同一次
   // 提交里(装载的 setText 还没生效,text 仍是挂载 / 换键之前的值)一律不写 —— 原来挂载帧(会话区
@@ -666,10 +669,32 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   const renderSeqRef = useRef(0);
   renderSeqRef.current += 1;
   const hydrateSeqRef = useRef(null);
+  const prevEphemeralKeyRef = useRef({ ephemeral: ephemeralDraft, key: draftKey });
   useEffect(() => {
+    const prevMeta = prevEphemeralKeyRef.current;
+    prevEphemeralKeyRef.current = { ephemeral: ephemeralDraft, key: draftKey };
     hydrateSeqRef.current = { key: draftKey, seq: renderSeqRef.current };
-    try { setText(claimDraft?.sendable ? claimDraft.text : (localStorage.getItem(draftKey) || '')); }
-    catch { setText(''); }
+    // r365: 纯内存草稿支线（ephemeralDraft）跳过一切 localStorage 读写；且草稿转正首次绑定新 sid 时保留已恢复的输入态不触发空重载覆盖
+    if (ephemeralDraft) {
+      setText('');
+      setClaimAttachments(NO_ATTACHMENTS);
+      setAttachmentError('');
+      setHistoryCursor(-1);
+      setEditingResend(false);
+      draftBeforeHistoryRef.current = '';
+      return;
+    }
+    const promotedFromEphemeral = prevMeta?.ephemeral === true && prevMeta?.key !== draftKey;
+    try {
+      const storedText = claimDraft?.sendable ? claimDraft.text : (localStorage.getItem(draftKey) || '');
+      if (promotedFromEphemeral && !storedText) {
+        // 首次从草稿转正且新键尚无存储草稿时，保持当前状态不清空刚恢复的内容
+      } else {
+        setText(storedText);
+      }
+    } catch {
+      if (!promotedFromEphemeral) setText('');
+    }
     setClaimAttachments(claimDraft?.sendable && Array.isArray(claimDraft.attachments) ? claimDraft.attachments : NO_ATTACHMENTS);
     // r247:提示行(上传失败、附件未能恢复)属于换走之前的会话,换键时清掉,不带进别的会话。
     setAttachmentError('');
@@ -688,7 +713,18 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
       });
       useStore.getState().restoreDraftContextChips(restoringKey);
     }
-  }, [draftKey, claimDraft?.claimId, claimDraft?.sendable]);
+  }, [draftKey, ephemeralDraft, claimDraft?.claimId, claimDraft?.sendable]);
+
+  // r365: 纯内存草稿支线实时同步脏态至 store（含文字、附件或上下文标签任一非空），零 Web Storage 写入
+  useEffect(() => {
+    if (!ephemeralDraft || typeof onEphemeralDirtyChange !== 'function') return;
+    const hasContent = Boolean(
+      (typeof text === 'string' && text.trim().length > 0)
+      || (Array.isArray(attachments) && attachments.length > 0)
+      || (Array.isArray(draftContextChips) && draftContextChips.length > 0),
+    );
+    onEphemeralDirtyChange(hasContent);
+  }, [ephemeralDraft, onEphemeralDirtyChange, text, attachments, draftContextChips]);
 
   // r26-B2③:切会话防串 —— 本 pane 名下的 sendable claim 若其来源会话不是当前 permKey
   // (窗格切到了别的会话),释放回源会话队列(可见 needs-review):A 会话取回的草稿绝不
@@ -711,6 +747,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
   const prevDraftKeyRef = useRef(draftKey);
   useEffect(() => {
     if (prevDraftKeyRef.current !== draftKey) { prevDraftKeyRef.current = draftKey; return; }
+    if (ephemeralDraft) return;
     const h = hydrateSeqRef.current;
     if (h && h.key === draftKey && h.seq === renderSeqRef.current) return; // r146b:装载尚未生效的那次提交,见上
     try {
@@ -723,7 +760,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
       } else if (text) localStorage.setItem(draftKey, text);
       else localStorage.removeItem(draftKey);
     } catch {}
-  }, [draftKey, text, attachments, paneId, claimDraft?.claimId, claimDraft?.sendable]);
+  }, [draftKey, ephemeralDraft, text, attachments, paneId, claimDraft?.claimId, claimDraft?.sendable]);
 
   // Pane-targeted composer fill ("重新编辑" rollback + queue edit). The event
   // carries targetKey = the originating pane's permKey; only the pane whose key
@@ -1045,39 +1082,63 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
     || (!claimMode && draftContextChips.length > 0 && canSendAnnotatedMessage({ text, chips: draftContextChips })),
   );
 
-  const dispatchBuiltMessage = async (built, submitOpts, hadContextChips) => {
-    // r364: 锚点历史窗口发送消息前先退回最新尾页；退尾失败保留草稿与附件并提示错误，不发消息
+  const dispatchBuiltMessage = async (built, submitOpts, hadContextChips, rawChipsSnapshot = EMPTY_CONTEXT_CHIPS) => {
+    const rawDraftSnapshot = {
+      text,
+      attachments: Array.isArray(attachments) ? [...attachments] : [],
+      chips: Array.isArray(rawChipsSnapshot) ? [...rawChipsSnapshot] : [],
+    };
+    let committedBranchSession = null;
+    // r364 / r365: 锚点历史窗口退尾或草稿支线原子创建前回调；失败时完整保留文字、附件与上下文标签不清空
     if (typeof onBeforeSend === 'function') {
-      const prep = await onBeforeSend();
+      const prep = await onBeforeSend({
+        prompt: built.prompt,
+        rawText: text,
+        attachments: rawDraftSnapshot.attachments,
+        chips: rawDraftSnapshot.chips,
+      });
       if (prep && prep.ok === false) {
-        setAttachmentError(prep.error || '返回最新对话失败，请稍后重试；输入内容已保留。');
+        if (!prep.silent) {
+          setAttachmentError(prep.error || '发送前准备失败，请稍后重试；输入内容已保留。');
+        }
         return;
       }
+      if (prep?.committedBranchSession) {
+        committedBranchSession = prep.committedBranchSession;
+      }
     }
-    if (built.displayText && !hadContextChips) saveHistoryEntry(built.displayText);
-    else if (text.trim()) saveHistoryEntry(text.trim());
+    if (!ephemeralDraft) {
+      if (built.displayText && !hadContextChips) saveHistoryEntry(built.displayText);
+      else if (text.trim()) saveHistoryEntry(text.trim());
+    }
     let enqueueFailure = '';
-    onSend(built.prompt, {
+    const sendResult = onSend(built.prompt, {
       ...submitOpts,
       ...(built.meta ? { meta: built.meta } : {}),
+      ...(committedBranchSession ? { committedBranchSession, restoreSnapshot: rawDraftSnapshot } : {}),
       // r150c S4:标明这次发送来自输入框 —— 存不进时的报错据此才说「输入内容仍在输入框中。」(下面失败即返回,不清空)。
       fromComposer: true,
       onEnqueueFailure: (message) => { enqueueFailure = message; setAttachmentError(message); },
     });
-    if (enqueueFailure) return;
+    if (enqueueFailure || (committedBranchSession && sendResult === false)) return;
     if (claimDraft?.sendable) useStore.getState().clearClaimDraft(paneId, claimDraft.claimId);
+    const clearKey = committedBranchSession?.sessionId || attKey;
     if (hadContextChips && !claimMode) {
       useStore.getState().clearDraftContextChips(attKey);
+      if (clearKey !== attKey) useStore.getState().clearDraftContextChips(clearKey);
     }
     setText('');
     setEditingResend(false);
     setHistoryCursor(-1);
     draftBeforeHistoryRef.current = '';
     setAttachments([]);
+    if (clearKey !== attKey) useStore.getState().setDraftAttachments(clearKey, []);
     setAttachmentError('');
     setShowCommands(false);
     at.close();
-    try { localStorage.removeItem(draftKey); } catch {}
+    if (!ephemeralDraft) {
+      try { localStorage.removeItem(draftKey); } catch {}
+    }
     textareaRef.current?.focus();
   };
 
@@ -1137,7 +1198,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
       });
       const built = buildAttachmentMessage(packed.text, packed.attachments);
       if (!built) return;
-      await dispatchBuiltMessage(built, normalizedSubmitOpts, latestChips.length > 0);
+      await dispatchBuiltMessage(built, normalizedSubmitOpts, latestChips.length > 0, latestChips);
     } catch (err) {
       setAttachmentError(`上下文打包失败：${err?.message || '未知错误'}`);
     } finally {
@@ -1254,9 +1315,19 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = 
         return;
       }
       if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && filteredCommands.length > 0)) {
-        e.preventDefault();
-        selectCommand(filteredCommands[selectedIndex]);
-        return;
+        const picked = filteredCommands[selectedIndex];
+        const pickedName = typeof picked === 'object' ? String(picked?.name || '') : String(picked || '');
+        const isExactBareSubmit = e.key === 'Enter'
+          && !e.shiftKey
+          && pickedName
+          && text.trim().toLowerCase() === pickedName.toLowerCase();
+        if (isExactBareSubmit) {
+          setShowCommands(false);
+        } else {
+          e.preventDefault();
+          selectCommand(picked);
+          return;
+        }
       }
       if (e.key === 'Escape') {
         // 这次 Esc 已被斜杠菜单消费,必须挡住 window 上的全局停止监听(生成中单击即停):

@@ -1,7 +1,11 @@
 import { create } from 'zustand';
 import { finalizeBgTaskInMap, reconcileBgTasksAfterReconnect } from '../utils/bgTaskState.js';
 import { nextDockCode } from '../utils/artifactDock.js';
-import { setPaneWeightsDim } from '../utils/layoutDims.js';
+import {
+  setPaneWeightsDim,
+  readSideBranchSplitRatio,
+  DEFAULT_SIDE_BRANCH_SPLIT_RATIO,
+} from '../utils/layoutDims.js';
 import { writePaneWeightsForCount } from '../utils/layoutBudget.js';
 import { equalPaneWeights } from '../utils/home.js';
 import {
@@ -376,6 +380,7 @@ function applyForbiddenRevocationInStore(get, set, tab, sessionId) {
     historyJumpSeqByTab: jumpSeqs,
     usageTotalsBySession: {},
     historyStatsBySession: {},
+    inheritanceSummaryBySession: {},
     loading: false,
   });
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
@@ -460,6 +465,13 @@ function buildCacheHydrationPatch(cur, tab, session) {
   if (hit.historyStats) {
     patch.historyStatsBySession = { ...cur.historyStatsBySession, [sid]: hit.historyStats };
   }
+  if (hit.inheritanceSummary) {
+    patch.inheritanceSummaryBySession = { ...cur.inheritanceSummaryBySession, [sid]: hit.inheritanceSummary };
+  } else if (cur.inheritanceSummaryBySession && Object.prototype.hasOwnProperty.call(cur.inheritanceSummaryBySession, sid)) {
+    const nextInh = { ...cur.inheritanceSummaryBySession };
+    delete nextInh[sid];
+    patch.inheritanceSummaryBySession = nextInh;
+  }
   return patch;
 }
 
@@ -513,6 +525,177 @@ const readLs = (key, fallback) => {
 const writeLs = (key, val) => {
   try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
 };
+const writeLsIfChanged = (key, val) => {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const serialized = JSON.stringify(val);
+    if (localStorage.getItem(key) === serialized) return;
+    localStorage.setItem(key, serialized);
+  } catch {}
+};
+
+// r365: 纯内存草稿支线身份、Web Storage 隔离、远端权限全正向白名单与创建中止表
+export function isSideBranchDraftSession(s) {
+  return Boolean(s && s.sideBranchDraft === true && !s.sessionId);
+}
+
+export function isEphemeralDraftKey(key) {
+  return typeof key === 'string' && key.startsWith('sb-draft:');
+}
+
+export function canPromoteSideBranchByAuth(remoteAuth) {
+  if (!remoteAuth || remoteAuth.resolved !== true) return false;
+  return remoteAuth.isLocal === true || remoteAuth.accessProfile === 'lan-parity';
+}
+
+export function canCreateSideBranchByAuth(remoteAuth) {
+  if (!remoteAuth || remoteAuth.resolved !== true) return false;
+  return remoteAuth.isLocal === true
+    || remoteAuth.accessProfile === 'lan-parity'
+    || remoteAuth.accessProfile === 'standard';
+}
+
+export function mustForceNoToolsByAuth(remoteAuth) {
+  if (!remoteAuth || remoteAuth.resolved !== true) return true;
+  return remoteAuth.isLocal !== true && remoteAuth.accessProfile !== 'lan-parity';
+}
+
+export function hasAnySideBranchDraftPane(state) {
+  const count = Math.max(1, Math.min(6, (state?.paneCount | 0) || 1));
+  const panes = state?.paneSessions || [];
+  for (let i = 0; i < count; i += 1) {
+    if (isSideBranchDraftSession(panes[i])) return true;
+  }
+  return false;
+}
+
+export function isSideBranchDraftDirty(state, session) {
+  if (!isSideBranchDraftSession(session)) return false;
+  if (session.dirty === true) return true;
+  const key = `sb-draft:${session.draftId}`;
+  const atts = state?.draftAttachments?.[key];
+  if (Array.isArray(atts) && atts.length > 0) return true;
+  const chips = state?.draftContextChips?.[key];
+  if (Array.isArray(chips) && chips.length > 0) return true;
+  return false;
+}
+
+const sideBranchDraftAbortMap = new Map(); // draftId -> AbortController
+const sideBranchDraftAbortedIds = new Set(); // 已触发主动中止的 draftId（防 abort 后响应瞬间返回误绑定）
+
+export function registerSideBranchDraftAbort(draftId, controller) {
+  if (!draftId || !controller) return;
+  sideBranchDraftAbortedIds.delete(draftId);
+  sideBranchDraftAbortMap.set(draftId, controller);
+}
+
+export function unregisterSideBranchDraftAbort(draftId, controller = null) {
+  if (!draftId) return;
+  if (!controller || sideBranchDraftAbortMap.get(draftId) === controller) {
+    sideBranchDraftAbortMap.delete(draftId);
+  }
+}
+
+export function hasSideBranchDraftAbort(draftId) {
+  return Boolean(draftId && sideBranchDraftAbortMap.has(draftId));
+}
+
+export function wasSideBranchDraftAborted(draftId) {
+  return Boolean(draftId && sideBranchDraftAbortedIds.has(draftId));
+}
+
+export function clearSideBranchDraftAborted(draftId) {
+  if (draftId) sideBranchDraftAbortedIds.delete(draftId);
+}
+
+const MAX_ABORTED_DRAFT_IDS = 200;
+
+export function abortSideBranchDraftCreation(draftId) {
+  if (!draftId) return false;
+  sideBranchDraftAbortedIds.add(draftId);
+  if (sideBranchDraftAbortedIds.size > MAX_ABORTED_DRAFT_IDS) {
+    for (const oldId of sideBranchDraftAbortedIds) {
+      if (sideBranchDraftAbortedIds.size <= MAX_ABORTED_DRAFT_IDS) break;
+      if (oldId !== draftId && !sideBranchDraftAbortMap.has(oldId)) {
+        sideBranchDraftAbortedIds.delete(oldId);
+      }
+    }
+  }
+  const ctrl = sideBranchDraftAbortMap.get(draftId);
+  if (ctrl) {
+    sideBranchDraftAbortMap.delete(draftId);
+    try { ctrl.abort(); } catch {}
+    return true;
+  }
+  return false;
+}
+
+export async function compensateDeleteOrphanBranch(sessionId, projectHash) {
+  if (!sessionId || !projectHash) return;
+  const st = useStore.getState();
+  if (!canPromoteSideBranchByAuth(st.remoteAuth)) return;
+  try {
+    await fetch(
+      `/api/sessions/${encodeURIComponent(sessionId)}?projectHash=${encodeURIComponent(projectHash)}`,
+      { method: 'DELETE' },
+    );
+  } catch { /* 容错 403/404/网络错 */ }
+}
+
+let lastRealActiveTabIndex = 0;
+
+/**
+ * r365: Web Storage 草稿投影写出口 + 序列化等值比较短路：
+ * - 剔除所有纯内存草稿支线窗格；
+ * - 剔除后剩 0 窗格（如单屏打开草稿）跳过全部写盘；
+ * - 剩 >=1 窗格重算 paneCount、夹紧 activeTabIndex、回落 selectedSession；
+ * - 与既有存储序列化逐字相等时短路零写入。
+ */
+function persistPaneLayoutProjected(state) {
+  if (typeof localStorage === 'undefined' || !state) return;
+  const count = Math.max(1, Math.min(6, (state.paneCount | 0) || 1));
+  const panes = Array.isArray(state.paneSessions) ? state.paneSessions : [];
+  const visible = panes.slice(0, count);
+  const realEntries = [];
+  for (let i = 0; i < visible.length; i += 1) {
+    if (!isSideBranchDraftSession(visible[i])) {
+      realEntries.push({ origIdx: i, sess: visible[i] });
+    }
+  }
+  if (realEntries.length === 0) return;
+
+  const projectedCount = realEntries.length;
+  const projectedSessions = realEntries.map((e) => e.sess);
+  while (projectedSessions.length < 6) projectedSessions.push(null);
+
+  const rawActive = Math.max(0, Math.min(count - 1, state.activeTabIndex | 0));
+  const activeSess = visible[rawActive];
+  let projectedActive;
+  if (!isSideBranchDraftSession(activeSess)) {
+    const mapped = realEntries.findIndex((e) => e.origIdx === rawActive);
+    projectedActive = mapped >= 0 ? mapped : Math.min(rawActive, projectedCount - 1);
+    lastRealActiveTabIndex = projectedActive;
+  } else {
+    const parentLow = String(activeSess.parentSessionId || '').toLowerCase();
+    const parentIdx = parentLow
+      ? realEntries.findIndex((e) => e.sess?.sessionId && String(e.sess.sessionId).toLowerCase() === parentLow)
+      : -1;
+    projectedActive = parentIdx >= 0
+      ? parentIdx
+      : Math.max(0, Math.min(projectedCount - 1, lastRealActiveTabIndex));
+  }
+
+  writeLsIfChanged('cgui-pane-count', projectedCount);
+  writeLsIfChanged('cgui-active-tab-index', projectedActive);
+  writeLsIfChanged('cgui-pane-sessions', projectedSessions);
+  writeLsIfChanged('cgui-selected-session', projectedSessions[0]);
+}
+
+function buildSideBranchPairWeights(branchPaneIdx, ratio = readSideBranchSplitRatio()) {
+  const safeRatio = Number.isFinite(ratio) ? ratio : DEFAULT_SIDE_BRANCH_SPLIT_RATIO;
+  const mainRatio = Math.round((1 - safeRatio) * 10000) / 10000;
+  return branchPaneIdx === 0 ? [safeRatio, mainRatio] : [mainRatio, safeRatio];
+}
 // r247:输入框附件草稿的恢复登记,只在本次页面运行内有效。会话键 → { promise, lost, taken }:每个键只从本地存储镜像
 // 恢复一次;lost 是恢复不了的个数,由之后显示这个会话的输入框取走、提示一次(恢复完成时原来的输入框可能已切走或被重挂载)。
 const draftAttachmentRestores = new Map();
@@ -2178,6 +2361,7 @@ export const useStore = create((set, get) => ({
     if (list.length) map[key] = list;
     else delete map[key];
     set({ draftContextChips: map });
+    if (isEphemeralDraftKey(key)) return;
     try {
       const storageKey = `cgui-draft-context-chips:${key}`;
       if (list.length) localStorage.setItem(storageKey, serializeDraftChipsMirror(list));
@@ -2436,8 +2620,12 @@ export const useStore = create((set, get) => ({
       delete nextChips[fromKey];
       set({ draftContextChips: nextChips });
       try {
-        localStorage.setItem(`cgui-draft-context-chips:${toKey}`, serializeDraftChipsMirror(merged));
-        localStorage.removeItem(`cgui-draft-context-chips:${fromKey}`);
+        if (!isEphemeralDraftKey(toKey)) {
+          localStorage.setItem(`cgui-draft-context-chips:${toKey}`, serializeDraftChipsMirror(merged));
+        }
+        if (!isEphemeralDraftKey(fromKey)) {
+          localStorage.removeItem(`cgui-draft-context-chips:${fromKey}`);
+        }
       } catch { /* ignore */ }
     }
     const allSnaps = get().draftCanvasSnapshots || {};
@@ -2451,7 +2639,7 @@ export const useStore = create((set, get) => ({
     }
   },
   restoreDraftContextChips: (key) => {
-    if (!key) return;
+    if (!key || isEphemeralDraftKey(key)) return;
     const existing = get().draftContextChips?.[key];
     if (Array.isArray(existing) && existing.length > 0) return;
     try {
@@ -2475,7 +2663,7 @@ export const useStore = create((set, get) => ({
     const map = { ...all };
     if (list.length) map[key] = list; else delete map[key];
     set({ draftAttachments: map });
-    writeDraftAttachmentsMirror(key, list);
+    if (!isEphemeralDraftKey(key)) writeDraftAttachmentsMirror(key, list);
   },
   // 按附件编号改写(上传完成 / 失败、恢复后剔除服务端已不存在的):编号全局唯一,在哪个会话键下找到就改哪一份,
   // 不看哪个窗格正在显示哪个会话 —— 上传途中切走不会写进别的会话;新会话途中拿到正式编号(迁移)后照样找得到。
@@ -2490,7 +2678,7 @@ export const useStore = create((set, get) => ({
       const next = list.map((a) => (idSet.has(a?.id) ? fn(a) : a)).filter(Boolean);
       if (!map) map = { ...all };
       if (next.length) map[key] = next; else delete map[key];
-      writeDraftAttachmentsMirror(key, next);
+      if (!isEphemeralDraftKey(key)) writeDraftAttachmentsMirror(key, next);
     }
     if (map) set({ draftAttachments: map });
   },
@@ -2502,21 +2690,26 @@ export const useStore = create((set, get) => ({
     }
     const all = get().draftAttachments || {};
     const moving = Array.isArray(all[fromKey]) ? all[fromKey] : [];
-    if (!moving.length) { moveDraftAttachmentsMirror(fromKey, toKey); return; }
+    if (!moving.length) {
+      if (!isEphemeralDraftKey(fromKey) && !isEphemeralDraftKey(toKey)) {
+        moveDraftAttachmentsMirror(fromKey, toKey);
+      }
+      return;
+    }
     const existing = Array.isArray(all[toKey]) ? all[toKey] : [];
     const seen = new Set(existing.map((a) => a?.id));
     const merged = [...moving.filter((a) => !seen.has(a?.id)), ...existing];
     const map = { ...all, [toKey]: merged };
     delete map[fromKey];
     set({ draftAttachments: map });
-    writeDraftAttachmentsMirror(toKey, merged);
-    writeDraftAttachmentsMirror(fromKey, []);
+    if (!isEphemeralDraftKey(toKey)) writeDraftAttachmentsMirror(toKey, merged);
+    if (!isEphemeralDraftKey(fromKey)) writeDraftAttachmentsMirror(fromKey, []);
   },
   // 刷新或重开应用后第一次进入某会话、内存里还没有它的附件时,从本地存储镜像恢复(每个键每次页面运行只读一次)。
   // 已上传完成的按保存时的样子先放回,再经 POST /api/upload/check 核对,服务端已不存在的剔除;刷新前没上传完成或
   // 上传失败的不恢复。检查请求失败时附件按原样恢复,恢复不了的只算没上传完成的那些。
   restoreDraftAttachments: (key) => {
-    if (!key) return Promise.resolve();
+    if (!key || isEphemeralDraftKey(key)) return Promise.resolve();
     const known = draftAttachmentRestores.get(key);
     if (known) return known.promise;
     const entry = { promise: null, lost: 0, taken: false };
@@ -2608,6 +2801,11 @@ export const useStore = create((set, get) => ({
   // 会话徽章/弹层/手机条不再对已加载窗口做 reduce —— 300+ 条会话只加载 120 条时,
   // 费用/工具数/模型也必须是全量,和 token 同一范围。
   historyStatsBySession: {},
+  // r365: 跨页继承历史摘要（sessionId -> { inheritedTurnCount, inheritedItemCount, lastInheritedParentUuid }）
+  inheritanceSummaryBySession: {},
+  // r365: 纯内存分屏权重覆盖（用于 1 主 + 1 支的 62/38 或记忆比例、以及含草稿支线时冻结 cgui-layout-dims-v1 写盘）
+  ephemeralPaneWeights: null,
+  setEphemeralPaneWeights: (next) => set({ ephemeralPaneWeights: next || null }),
   // Stable per-pane identity tokens. SplitMain keys each SessionDetail by these
   // (not by position), so closePane's left-shift keeps every surviving pane's
   // React instance — and its live streaming state — paired with its session.
@@ -3612,8 +3810,7 @@ export const useStore = create((set, get) => ({
       if (cachedHydration) Object.assign(patch, cachedHydration);
     }
     set(patch);
-    writeLs('cgui-selected-session', session);
-    writeLs('cgui-pane-sessions', panes);
+    persistPaneLayoutProjected(get());
   },
 
   // Rename a session. Empty/whitespace title clears the override (reverts to
@@ -3890,23 +4087,37 @@ export const useStore = create((set, get) => ({
   // Set how many panes are visible (1..6). Snaps activeTabIndex if it ends
   // up out of range. Persists so refresh restores the layout.
   // r355: equalWeights=true 时按新分屏数同步写入等权均分（分屏打开新会话/子智能体默认均分，不继承历史偏斜权重）。
-  setPaneCount: (n, { equalWeights = false } = {}) => {
+  setPaneCount: (n, { equalWeights = false, customWeights = null, ephemeralOnly = false } = {}) => {
     const next = Math.max(1, Math.min(6, n | 0));
     const cur = get();
+    const hasDraft = ephemeralOnly || hasAnySideBranchDraftPane(cur);
     let weightsReset = false;
-    if (equalWeights && next > 1) {
-      const eq = equalPaneWeights(next);
-      setPaneWeightsDim(next, eq);
-      writePaneWeightsForCount(next, eq);
+    let nextEphemeralWeights = cur.ephemeralPaneWeights && cur.ephemeralPaneWeights.count === next
+      ? cur.ephemeralPaneWeights
+      : null;
+
+    if (Array.isArray(customWeights) && customWeights.length === next && next > 1) {
+      nextEphemeralWeights = { count: next, weights: [...customWeights] };
       weightsReset = true;
+    } else if (equalWeights && next > 1) {
+      const eq = equalPaneWeights(next);
+      if (hasDraft) {
+        nextEphemeralWeights = { count: next, weights: eq.map((w) => w / next) };
+      } else {
+        setPaneWeightsDim(next, eq);
+        writePaneWeightsForCount(next, eq);
+        nextEphemeralWeights = null;
+      }
+      weightsReset = true;
+    } else if (next <= 1) {
+      nextEphemeralWeights = null;
     }
-    writeLs('cgui-pane-count', next);
     const newActive = cur.activeTabIndex >= next ? 0 : cur.activeTabIndex;
-    writeLs('cgui-active-tab-index', newActive);
     const patch = {
       paneCount: next,
       activeTabIndex: newActive,
       splitMode: next > 1,
+      ephemeralPaneWeights: nextEphemeralWeights,
     };
     if (weightsReset) {
       patch.paneWeightsEpoch = (cur.paneWeightsEpoch || 0) + 1;
@@ -3941,6 +4152,7 @@ export const useStore = create((set, get) => ({
       if (vChanged) patch.viewingAgentByTab = nextViewing;
     }
     set(patch);
+    persistPaneLayoutProjected(get());
   },
   // Close one pane — splice it out (panes after shift left), paneCount--.
   // Sessions in closed panes are DROPPED from view only; their CLI processes
@@ -3977,12 +4189,15 @@ export const useStore = create((set, get) => ({
         ...invalidateAllThreeLanesPatch(cur, 0),
         viewingAgentByTab: {},
         subagentSplitPaneIds: {},
+        ephemeralPaneWeights: null,
         selectedSession: null,
         messages: [],
       });
-      writeLs('cgui-selected-session', null);
-      writeLs('cgui-pane-sessions', next);
+      persistPaneLayoutProjected(get());
       get().reclaimOrphanClaimDrafts(); // ②旧 pane id 已被换掉,回收指向它的 claim 槽
+      if (isSideBranchDraftSession(cur.paneSessions?.[0])) {
+        get().clearSideBranchDraftMemory(cur.paneSessions[0].draftId);
+      }
       if (closingSid) get().cleanupSessionEphemeralState(closingSid);
       return;
     }
@@ -4026,9 +4241,7 @@ export const useStore = create((set, get) => ({
         if (pid !== closingPaneId && visibleIds.has(pid)) nextSubSplit[pid] = true;
       }
     }
-    writeLs('cgui-pane-count', newCount);
-    writeLs('cgui-pane-sessions', sessions);
-    writeLs('cgui-active-tab-index', newActive);
+    const closingSess = cur.paneSessions?.[i] || null;
     set({
       paneCount: newCount,
       // Keep splitMode derived (paneCount>1) in sync — without this, closing
@@ -4045,6 +4258,7 @@ export const useStore = create((set, get) => ({
       historyJumpStateByTab: jumpState,
       viewingAgentByTab: nextViewing,
       subagentSplitPaneIds: nextSubSplit,
+      ephemeralPaneWeights: newCount > 1 && cur.ephemeralPaneWeights?.count === newCount ? cur.ephemeralPaneWeights : null,
       // 窄复审① / r364:被关掉的那格在飞三线请求作废(计数器保留,切回同一会话不撞号)。
       historyReqSeqByTab: invalidateHistoryRequests(cur.historyReqSeqByTab, i),
       historyJumpSeqByTab: resetHistoryJumpSeq(cur.historyJumpSeqByTab, i),
@@ -4053,7 +4267,11 @@ export const useStore = create((set, get) => ({
       selectedSession: sessions[0],
       messages: msgs[0] || [],
     });
+    persistPaneLayoutProjected(get());
     get().reclaimOrphanClaimDrafts(); // ②被关 pane 的 id 已出列,回收指向它的 claim 槽
+    if (isSideBranchDraftSession(closingSess)) {
+      get().clearSideBranchDraftMemory(closingSess.draftId);
+    }
     if (closingSid && !sessions.slice(0, newCount).some((p) => p?.sessionId === closingSid)) {
       get().cleanupSessionEphemeralState(closingSid);
     }
@@ -4062,8 +4280,8 @@ export const useStore = create((set, get) => ({
   setActiveTabIndex: (i) => {
     const cur = get();
     const idx = Math.max(0, Math.min(cur.paneCount - 1, i | 0));
-    writeLs('cgui-active-tab-index', idx);
     set({ activeTabIndex: idx });
+    persistPaneLayoutProjected(get());
   },
   // Write session to a specific pane. Pane 0 also updates the legacy
   // selectedSession mirror so reads outside SessionDetail keep working.
@@ -4073,10 +4291,10 @@ export const useStore = create((set, get) => ({
     const sessions = [...cur.paneSessions];
     const prev = sessions[idx];
     sessions[idx] = session;
-    writeLs('cgui-pane-sessions', sessions);
     const patch = { paneSessions: sessions };
     const sessionChanged = !session || (prev?.sessionId || null) !== (session?.sessionId || null);
-    if (sessionChanged) {
+    const draftChanged = (prev?.draftId || null) !== (session?.draftId || null);
+    if (sessionChanged || draftChanged) {
       const curPaneId = cur.paneIds?.[idx];
       if (curPaneId && cur.subagentSplitPaneIds?.[curPaneId]) {
         const nextSubSplit = { ...cur.subagentSplitPaneIds };
@@ -4091,7 +4309,7 @@ export const useStore = create((set, get) => ({
     const gens = rotatedGenerations(cur, idx, session, prev);
     if (gens) patch.paneGenerations = gens;
     // r151l / r364:换会话后旧分页账与索引清掉，三线作废，并尝试从纯内存 LRU 同步水合。
-    if ((prev?.sessionId || null) !== (session?.sessionId || null)) {
+    if ((prev?.sessionId || null) !== (session?.sessionId || null) || (prev?.draftId || null) !== (session?.draftId || null)) {
       const paging = [...(cur.historyPagingByTab || [])];
       paging[idx] = null;
       patch.historyPagingByTab = paging;
@@ -4103,9 +4321,12 @@ export const useStore = create((set, get) => ({
     }
     if (idx === 0) {
       patch.selectedSession = session;
-      writeLs('cgui-selected-session', session);
     }
     set(patch);
+    persistPaneLayoutProjected(get());
+    if (isSideBranchDraftSession(prev) && prev.draftId !== session?.draftId) {
+      get().clearSideBranchDraftMemory(prev.draftId);
+    }
   },
   // sid = 这批消息归属的 sessionId(draft/清空传 null,fetchMessages 传拉取的 sid)。
   // 渲染层按 paneMessagesSid[i] === 当前会话 sid 决定可见性(串扰窗口1守卫)。
@@ -6795,6 +7016,16 @@ export const useStore = create((set, get) => ({
         if (data.historyStats) {
           set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
         }
+        if (data.inheritanceSummary && typeof data.inheritanceSummary === 'object') {
+          set((s) => ({ inheritanceSummaryBySession: { ...s.inheritanceSummaryBySession, [sessionId]: data.inheritanceSummary } }));
+        } else {
+          set((s) => {
+            if (!Object.prototype.hasOwnProperty.call(s.inheritanceSummaryBySession || {}, sessionId)) return s;
+            const next = { ...s.inheritanceSummaryBySession };
+            delete next[sessionId];
+            return { inheritanceSummaryBySession: next };
+          });
+        }
       }
 
       // 常规尾页 200 成对原子更新缓存的 tailVersion 与 tailRequestLimit
@@ -6810,6 +7041,9 @@ export const useStore = create((set, get) => ({
           turnIndexTruncated: turnIndexData?.turnIndexTruncated ?? latestSt.paneTurnIndexByTab?.[tab]?.turnIndexTruncated ?? false,
           usageTotals: (data && !Array.isArray(data) && data.usageTotals) ? data.usageTotals : latestSt.usageTotalsBySession?.[sessionId] ?? null,
           historyStats: (data && !Array.isArray(data) && data.historyStats) ? data.historyStats : latestSt.historyStatsBySession?.[sessionId] ?? null,
+          inheritanceSummary: (data && !Array.isArray(data) && data.inheritanceSummary && typeof data.inheritanceSummary === 'object')
+            ? data.inheritanceSummary
+            : null,
           tailVersion: (data && !Array.isArray(data) && typeof data.historyVersion === 'string') ? data.historyVersion : null,
           tailRequestLimit: requestLimit,
           dirty: false,
@@ -6951,6 +7185,9 @@ export const useStore = create((set, get) => ({
         if (data.historyStats) {
           set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
         }
+        if (data.inheritanceSummary && typeof data.inheritanceSummary === 'object') {
+          set((s) => ({ inheritanceSummaryBySession: { ...s.inheritanceSummaryBySession, [sessionId]: data.inheritanceSummary } }));
+        }
       }
 
       // 非 anchorMode 写回缓存且绝对不动 tailVersion 与 tailRequestLimit；anchorMode 严禁写缓存
@@ -6963,6 +7200,9 @@ export const useStore = create((set, get) => ({
             paging: nextPaging,
             usageTotals: (data && !Array.isArray(data) && data.usageTotals) ? data.usageTotals : undefined,
             historyStats: (data && !Array.isArray(data) && data.historyStats) ? data.historyStats : undefined,
+            inheritanceSummary: (data && !Array.isArray(data) && data.inheritanceSummary && typeof data.inheritanceSummary === 'object')
+              ? data.inheritanceSummary
+              : undefined,
           },
           { reqScopeEpoch, preserveTailMeta: true },
         );
@@ -7043,6 +7283,16 @@ export const useStore = create((set, get) => ({
       if (data?.historyStats) {
         set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
       }
+      if (data?.inheritanceSummary && typeof data.inheritanceSummary === 'object') {
+        set((s) => ({ inheritanceSummaryBySession: { ...s.inheritanceSummaryBySession, [sessionId]: data.inheritanceSummary } }));
+      } else {
+        set((s) => {
+          if (!Object.prototype.hasOwnProperty.call(s.inheritanceSummaryBySession || {}, sessionId)) return s;
+          const next = { ...s.inheritanceSummaryBySession };
+          delete next[sessionId];
+          return { inheritanceSummaryBySession: next };
+        });
+      }
       sessionHistoryCache.put(
         projectHash,
         sessionId,
@@ -7054,6 +7304,9 @@ export const useStore = create((set, get) => ({
           turnIndexTruncated: turnIndexData?.turnIndexTruncated ?? get().paneTurnIndexByTab?.[tab]?.turnIndexTruncated ?? false,
           usageTotals: data?.usageTotals ?? get().usageTotalsBySession?.[sessionId] ?? null,
           historyStats: data?.historyStats ?? get().historyStatsBySession?.[sessionId] ?? null,
+          inheritanceSummary: (data?.inheritanceSummary && typeof data.inheritanceSummary === 'object')
+            ? data.inheritanceSummary
+            : null,
           tailVersion: typeof data?.historyVersion === 'string' ? data.historyVersion : null,
           tailRequestLimit: reqLimit,
           dirty: false,
@@ -7179,10 +7432,19 @@ export const useStore = create((set, get) => ({
         if (data.historyStats) {
           set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
         }
+        if (data.inheritanceSummary && typeof data.inheritanceSummary === 'object') {
+          set((s) => ({ inheritanceSummaryBySession: { ...s.inheritanceSummaryBySession, [sessionId]: data.inheritanceSummary } }));
+        }
         sessionHistoryCache.put(
           projectHash,
           sessionId,
-          { messages: trimmed.messages, paging: nextPaging },
+          {
+            messages: trimmed.messages,
+            paging: nextPaging,
+            inheritanceSummary: (data.inheritanceSummary && typeof data.inheritanceSummary === 'object')
+              ? data.inheritanceSummary
+              : undefined,
+          },
           { reqScopeEpoch, preserveTailMeta: true },
         );
         return { ok: true, mode: 'until', targetUuid };
@@ -7329,6 +7591,16 @@ export const useStore = create((set, get) => ({
       if (data?.historyStats) {
         set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
       }
+      if (data?.inheritanceSummary && typeof data.inheritanceSummary === 'object') {
+        set((s) => ({ inheritanceSummaryBySession: { ...s.inheritanceSummaryBySession, [sessionId]: data.inheritanceSummary } }));
+      } else {
+        set((s) => {
+          if (!Object.prototype.hasOwnProperty.call(s.inheritanceSummaryBySession || {}, sessionId)) return s;
+          const next = { ...s.inheritanceSummaryBySession };
+          delete next[sessionId];
+          return { inheritanceSummaryBySession: next };
+        });
+      }
       sessionHistoryCache.put(
         projectHash,
         sessionId,
@@ -7340,6 +7612,9 @@ export const useStore = create((set, get) => ({
           turnIndexTruncated: turnIndexData?.turnIndexTruncated ?? get().paneTurnIndexByTab?.[tab]?.turnIndexTruncated ?? false,
           usageTotals: data?.usageTotals ?? get().usageTotalsBySession?.[sessionId] ?? null,
           historyStats: data?.historyStats ?? get().historyStatsBySession?.[sessionId] ?? null,
+          inheritanceSummary: (data?.inheritanceSummary && typeof data.inheritanceSummary === 'object')
+            ? data.inheritanceSummary
+            : null,
           tailVersion: typeof data?.historyVersion === 'string' ? data.historyVersion : null,
           tailRequestLimit: HISTORY_PAGE_SIZE,
           dirty: false,
@@ -7493,14 +7768,40 @@ export const useStore = create((set, get) => ({
       return;
     }
     if (ev.op === 'remove' && ev.sessionId) {
-      const sid = String(ev.sessionId).toLowerCase();
+      const rawSid = String(ev.sessionId);
+      const sid = rawSid.toLowerCase();
       if (!sid || poisonKeys.has(sid)) return;
+      const prevSt = get();
+      const prevBranch = prevSt.sideBranchesById?.[sid] || null;
+      sessionHistoryCache.invalidateSession(rawSid);
+      if (sid !== rawSid) sessionHistoryCache.invalidateSession(sid);
       set((s) => {
-        if (!Object.prototype.hasOwnProperty.call(s.sideBranchesById, sid)) return s;
-        const next = { ...s.sideBranchesById };
-        delete next[sid];
-        return { sideBranchesById: next };
+        const hasBranch = Object.prototype.hasOwnProperty.call(s.sideBranchesById, sid);
+        const inhMap = s.inheritanceSummaryBySession || {};
+        const matchedInhKeys = Object.keys(inhMap).filter((k) => k.toLowerCase() === sid);
+        if (!hasBranch && matchedInhKeys.length === 0) return s;
+        const patch = {};
+        if (hasBranch) {
+          const next = { ...s.sideBranchesById };
+          delete next[sid];
+          patch.sideBranchesById = next;
+        }
+        if (matchedInhKeys.length > 0) {
+          const nextInh = { ...inhMap };
+          for (const k of matchedInhKeys) delete nextInh[k];
+          patch.inheritanceSummaryBySession = nextInh;
+        }
+        return patch;
       });
+      // r365: 收到 side-branches:delta { op: 'remove' }（如另一标签页升格）时，若顶层列表缺该 sessionId 则补一次轻量刷新
+      const targetPh = prevBranch?.projectHash || prevSt.selectedProject?.hash || null;
+      if (targetPh) {
+        const list = prevSt.sessionsByProject?.[targetPh];
+        const hasInList = Array.isArray(list) && list.some((s) => s?.sessionId?.toLowerCase() === sid);
+        if (!hasInList) {
+          void get().fetchSessionsForPanel?.(targetPh).catch(() => {});
+        }
+      }
       return;
     }
     if (ev.op === 'detach') {
@@ -7669,11 +7970,319 @@ export const useStore = create((set, get) => ({
     return null;
   },
 
-  openSessionInSplit: (sessionOrId, { sourcePaneIndex = null, projectHash = null, projectPath = null, title = null } = {}) => {
+  findPaneIndexByDraftId: (draftId) => {
+    if (!draftId) return -1;
+    const st = get();
+    const curCount = Math.max(1, Math.min(6, st.paneCount | 0));
+    const panes = st.paneSessions || [];
+    for (let i = 0; i < curCount; i += 1) {
+      if (isSideBranchDraftSession(panes[i]) && panes[i].draftId === draftId) return i;
+    }
+    return -1;
+  },
+
+  clearSideBranchDraftMemory: (draftId) => {
+    if (!draftId) return;
+    // 无在途创建请求时顺带清理中止标记；若请求仍在途，交由 commitSideBranchDraft 的 finally 清理，避免误放行晚到响应。
+    if (!hasSideBranchDraftAbort(draftId)) {
+      clearSideBranchDraftAborted(draftId);
+    }
+    const key = `sb-draft:${draftId}`;
+    set((s) => {
+      let changed = false;
+      const patch = {};
+      if (s.draftAttachments && Object.prototype.hasOwnProperty.call(s.draftAttachments, key)) {
+        const nextAtt = { ...s.draftAttachments };
+        delete nextAtt[key];
+        patch.draftAttachments = nextAtt;
+        changed = true;
+      }
+      if (s.draftContextChips && Object.prototype.hasOwnProperty.call(s.draftContextChips, key)) {
+        const nextChips = { ...s.draftContextChips };
+        delete nextChips[key];
+        patch.draftContextChips = nextChips;
+        changed = true;
+      }
+      if (s.draftCanvasSnapshots && Object.prototype.hasOwnProperty.call(s.draftCanvasSnapshots, key)) {
+        const nextSnaps = { ...s.draftCanvasSnapshots };
+        delete nextSnaps[key];
+        patch.draftCanvasSnapshots = nextSnaps;
+        changed = true;
+      }
+      return changed ? patch : s;
+    });
+  },
+
+  updateSideBranchDraftPrefs: (draftId, patchObj) => {
+    if (!draftId || !patchObj || typeof patchObj !== 'object') return false;
+    const idx = get().findPaneIndexByDraftId(draftId);
+    if (idx < 0) return false;
+    set((s) => {
+      const cur = s.paneSessions?.[idx];
+      if (!isSideBranchDraftSession(cur) || cur.draftId !== draftId) return s;
+      const nextDraft = { ...cur };
+      let changed = false;
+      if (typeof patchObj.noTools === 'boolean' && nextDraft.noTools !== patchObj.noTools) {
+        nextDraft.noTools = patchObj.noTools;
+        changed = true;
+      }
+      if (typeof patchObj.notifyParent === 'boolean' && nextDraft.notifyParent !== patchObj.notifyParent) {
+        nextDraft.notifyParent = patchObj.notifyParent;
+        changed = true;
+      }
+      if (typeof patchObj.creating === 'boolean' && nextDraft.creating !== patchObj.creating) {
+        nextDraft.creating = patchObj.creating;
+        changed = true;
+      }
+      if (typeof patchObj.dirty === 'boolean' && nextDraft.dirty !== patchObj.dirty) {
+        nextDraft.dirty = patchObj.dirty;
+        changed = true;
+      }
+      if ('initialPrompt' in patchObj && nextDraft.initialPrompt !== patchObj.initialPrompt) {
+        nextDraft.initialPrompt = patchObj.initialPrompt;
+        changed = true;
+      }
+      if (!changed) return s;
+      const nextPanes = [...s.paneSessions];
+      nextPanes[idx] = nextDraft;
+      return {
+        paneSessions: nextPanes,
+        ...(idx === 0 ? { selectedSession: nextDraft } : {}),
+      };
+    });
+    return true;
+  },
+
+  updateSideBranchDraftDirty: (draftId, hasContent) => {
+    return get().updateSideBranchDraftPrefs(draftId, { dirty: Boolean(hasContent) });
+  },
+
+  commitSideBranchDraftToPane: (draftId, realSession) => {
+    if (!draftId || !realSession?.sessionId) return { ok: false, paneIndex: -1 };
+    const idx = get().findPaneIndexByDraftId(draftId);
+    if (idx < 0) return { ok: false, paneIndex: -1 };
+    const sid = realSession.sessionId;
+    const fromKey = `sb-draft:${draftId}`;
+    const cur = get();
+    const sessions = [...cur.paneSessions];
+    sessions[idx] = realSession;
+    const msgSids = [...cur.paneMessagesSid];
+    msgSids[idx] = sid;
+    const msgs = [...cur.paneMessages];
+    msgs[idx] = [];
+    const paging = [...(cur.historyPagingByTab || [null, null, null, null, null, null])];
+    paging[idx] = null;
+    const patch = {
+      paneSessions: sessions,
+      paneMessagesSid: msgSids,
+      paneMessages: msgs,
+      historyPagingByTab: paging,
+      paneTurnIndexByTab: withPaneTurnIndex(cur, idx, null),
+      historyLoadByTab: withHistoryLoad(cur, idx, { sessionId: sid, ok: true }),
+      ...(idx === 0 ? { selectedSession: realSession, messages: [] } : {}),
+    };
+    set(patch);
+    get().migrateDraftAttachments(fromKey, sid);
+    get().migrateDraftContextChips(fromKey, sid);
+    get().clearSideBranchDraftMemory(draftId);
+    persistPaneLayoutProjected(get());
+    return { ok: true, paneIndex: idx };
+  },
+
+  openSideBranchDraft: ({
+    parentSessionId,
+    projectHash,
+    projectPath = '',
+    parentTitle = '',
+    upToUuid = null,
+    title = '',
+    sourcePaneIndex = null,
+    forceNew = false,
+    initialPrompt = null,
+  } = {}) => {
+    const st = get();
+    if (!canCreateSideBranchByAuth(st.remoteAuth)) {
+      st.showSideBranchNotice({ tone: 'warn', text: '当前公网访问模式不允许新建支线会话' });
+      return { ok: false, code: 'FORBIDDEN' };
+    }
+    const parentSid = String(parentSessionId || '').trim();
+    if (!parentSid || !projectHash) {
+      return { ok: false, code: 'INVALID_PARENT' };
+    }
+    const parentLow = parentSid.toLowerCase();
+    const normUpTo = (typeof upToUuid === 'string' && upToUuid.trim()) ? upToUuid.trim() : null;
+    const curCount = Math.max(1, Math.min(6, st.paneCount | 0));
+    const visible = (st.paneSessions || []).slice(0, curCount);
+
+    // 同 (parent, upToUuid) 去重（跳过 creating 中草稿；/side <问题> 传 forceNew: true 不复用已有草稿）
+    if (!forceNew) {
+      const dupIdx = visible.findIndex((p) => (
+        isSideBranchDraftSession(p)
+        && p.creating !== true
+        && String(p.parentSessionId || '').toLowerCase() === parentLow
+        && (p.upToUuid || null) === normUpTo
+      ));
+      if (dupIdx >= 0) {
+        st.setViewingAgent(dupIdx, null);
+        st.setActiveTabIndex(dupIdx);
+        return { ok: true, paneIndex: dupIdx, draftId: visible[dupIdx].draftId, reused: true };
+      }
+    }
+
+    const proj = (st.projects || []).find((p) => p?.hash === projectHash) || null;
+    const resolvedPath = projectPath || proj?.path || '';
+    const resolvedParentTitle = parentTitle
+      || st.customTitles?.[parentSid]
+      || st.autoTitles?.[parentSid]
+      || st.findSessionObject(parentSid, projectHash)?.firstPrompt
+      || `主会话 ${parentSid.slice(0, 8)}`;
+    const draftId = `sb-draft-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const forcedNoTools = mustForceNoToolsByAuth(st.remoteAuth);
+    const draftSession = {
+      draft: true,
+      sideBranchDraft: true,
+      draftId,
+      sessionId: null,
+      parentSessionId: parentSid,
+      parentTitle: resolvedParentTitle,
+      projectHash,
+      projectPath: resolvedPath,
+      upToUuid: normUpTo,
+      title: typeof title === 'string' ? title.trim() : '',
+      firstPrompt: (typeof title === 'string' && title.trim()) ? title.trim() : `${resolvedParentTitle.slice(0, 40)} · 新支线`,
+      noTools: forcedNoTools,
+      notifyParent: false,
+      creating: false,
+      dirty: false,
+      initialPrompt: typeof initialPrompt === 'string' && initialPrompt.trim() ? initialPrompt.trim() : null,
+    };
+
+    const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
+    if (isMobile) {
+      st.setPaneSession(0, draftSession);
+      st.setViewingAgent(0, null);
+      st.setActiveTabIndex(0);
+      return { ok: true, paneIndex: 0, draftId, mobile: true };
+    }
+
+    const srcIdx = Number.isInteger(sourcePaneIndex) ? sourcePaneIndex : st.activeTabIndex;
+    const isPaneBusyOrProtected = (p) => {
+      if (!p) return false;
+      if (isSideBranchDraftSession(p)) {
+        return p.creating === true || isSideBranchDraftDirty(st, p);
+      }
+      if (p.sessionId && st.isSessionLiveRunning(p.sessionId)) return true;
+      const pSidLow = p.sessionId ? String(p.sessionId).toLowerCase() : '';
+      if (pSidLow && (st.pendingPermissions || []).some((perm) => perm?.sessionId && String(perm.sessionId).toLowerCase() === pSidLow)) {
+        return true;
+      }
+      return false;
+    };
+    const isExistingBranchPane = (p) => Boolean(
+      p && (isSideBranchDraftSession(p) || (p.sessionId && st.sideBranchesById?.[String(p.sessionId).toLowerCase()])),
+    );
+
+    if (curCount === 1) {
+      const weights = buildSideBranchPairWeights(1);
+      st.setPaneCount(2, { customWeights: weights, ephemeralOnly: true });
+      st.setPaneSession(1, draftSession);
+      st.setViewingAgent(1, null);
+      st.setActiveTabIndex(1);
+      return { ok: true, paneIndex: 1, draftId };
+    }
+
+    if (curCount < 6) {
+      const emptyIdx = visible.findIndex((p, i) => i !== srcIdx && !p);
+      if (emptyIdx >= 0) {
+        st.setPaneSession(emptyIdx, draftSession);
+        st.setViewingAgent(emptyIdx, null);
+        if (curCount === 2) {
+          const otherIdx = emptyIdx === 0 ? 1 : 0;
+          if (!isExistingBranchPane(visible[otherIdx])) {
+            set((s) => ({
+              ephemeralPaneWeights: { count: 2, weights: buildSideBranchPairWeights(emptyIdx) },
+              paneWeightsEpoch: (s.paneWeightsEpoch || 0) + 1,
+            }));
+          }
+        }
+        st.setActiveTabIndex(emptyIdx);
+        return { ok: true, paneIndex: emptyIdx, draftId };
+      }
+      const nextIdx = curCount;
+      st.setPaneCount(curCount + 1, { equalWeights: true, ephemeralOnly: true });
+      st.setPaneSession(nextIdx, draftSession);
+      st.setViewingAgent(nextIdx, null);
+      st.setActiveTabIndex(nextIdx);
+      return { ok: true, paneIndex: nextIdx, draftId };
+    }
+
+    // 满 6 窗格：优先非源空格，其次非源可淘汰格（草稿仅全空非 creating 可淘汰），6 格全忙拒覆盖
+    const emptyIdx = visible.findIndex((p, i) => i !== srcIdx && !p);
+    if (emptyIdx >= 0) {
+      st.setPaneSession(emptyIdx, draftSession);
+      st.setViewingAgent(emptyIdx, null);
+      st.setActiveTabIndex(emptyIdx);
+      return { ok: true, paneIndex: emptyIdx, draftId };
+    }
+    const evictIdx = visible.findIndex((p, i) => i !== srcIdx && p && !isPaneBusyOrProtected(p));
+    if (evictIdx >= 0) {
+      st.setPaneSession(evictIdx, draftSession);
+      st.setViewingAgent(evictIdx, null);
+      st.setActiveTabIndex(evictIdx);
+      return { ok: true, paneIndex: evictIdx, draftId };
+    }
+    const fallbackEvict = visible.findIndex((p) => p && !isPaneBusyOrProtected(p));
+    if (fallbackEvict >= 0) {
+      st.setPaneSession(fallbackEvict, draftSession);
+      st.setViewingAgent(fallbackEvict, null);
+      st.setActiveTabIndex(fallbackEvict);
+      return { ok: true, paneIndex: fallbackEvict, draftId };
+    }
+
+    st.showSideBranchNotice({
+      tone: 'warn',
+      text: '全部 6 个分屏窗格均在运行或包含未发内容，已达分屏上限，请先关闭一个空余窗格后再新建支线',
+    });
+    return { ok: false, code: 'ALL_PANES_BUSY' };
+  },
+
+  promoteSideBranch: async (sessionId, projectHash) => {
+    const sid = String(sessionId || '').toLowerCase();
+    if (!sid || !projectHash) {
+      return { ok: false, code: 'SIDE_BRANCH_INVALID_INPUT', error: '缺少支线会话或工作区标识' };
+    }
+    if (!canPromoteSideBranchByAuth(get().remoteAuth)) {
+      return { ok: false, status: 403, code: 'TUNNEL_SCOPE_RESTRICTED', error: '当前公网访问模式不允许升格支线会话' };
+    }
+    try {
+      const res = await fetch(`/api/side-branches/${encodeURIComponent(sid)}/promote`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ projectHash }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          code: data?.code || 'PROMOTE_FAILED',
+          error: data?.error || '升格为独立主会话失败，请稍后重试',
+        };
+      }
+      get().applySideBranchDelta({ op: 'remove', sessionId: sid });
+      void get().fetchSessionsForPanel(projectHash).catch(() => {});
+      return { ok: true, ...data };
+    } catch {
+      return { ok: false, status: 0, code: 'NETWORK_ERROR', error: '升格请求失败，请检查本地服务连接' };
+    }
+  },
+
+  openSessionInSplit: (sessionOrId, { sourcePaneIndex = null, projectHash = null, projectPath = null, title = null, role = null } = {}) => {
     const st = get();
     const sid = typeof sessionOrId === 'string' ? sessionOrId : sessionOrId?.sessionId;
     if (!sid) return { ok: false, code: 'INVALID_SESSION' };
     const sidLow = String(sid).toLowerCase();
+    const isSideBranchRole = role === 'side-branch' || Boolean(st.sideBranchesById?.[sidLow]);
     const loaded = st.findSessionObject(sid, projectHash || (typeof sessionOrId === 'object' ? sessionOrId?.projectHash : null));
     const projHash = loaded?.projectHash || (typeof sessionOrId === 'object' ? sessionOrId?.projectHash : null) || projectHash || '';
     const proj = projHash ? (st.projects || []).find((p) => p?.hash === projHash) : null;
@@ -7712,22 +8321,55 @@ export const useStore = create((set, get) => ({
     }
 
     const srcIdx = Number.isInteger(sourcePaneIndex) ? sourcePaneIndex : st.activeTabIndex;
+    const isExistingBranchPane = (p) => Boolean(
+      p && (isSideBranchDraftSession(p) || (p.sessionId && st.sideBranchesById?.[String(p.sessionId).toLowerCase()])),
+    );
+    const isPaneBusyOrProtected = (p) => {
+      if (!p) return false;
+      if (isSideBranchDraftSession(p)) {
+        return p.creating === true || isSideBranchDraftDirty(st, p);
+      }
+      if (p.sessionId && st.isSessionLiveRunning(p.sessionId)) return true;
+      const pSidLow = p.sessionId ? String(p.sessionId).toLowerCase() : '';
+      if (pSidLow && (st.pendingPermissions || []).some((perm) => perm?.sessionId && String(perm.sessionId).toLowerCase() === pSidLow)) {
+        return true;
+      }
+      return false;
+    };
 
-    // 2) 单窗格 -> 扩至双分屏，主会话稳留 pane 0，新会话放 pane 1（默认均分）
+    // 2) 单窗格 -> 扩至双分屏：支线按 62/38（或记忆比例），常规保持 r355-09 50/50
     if (curCount === 1) {
-      st.setPaneCount(2, { equalWeights: true });
+      if (isSideBranchRole && !isExistingBranchPane(visible[0])) {
+        st.setPaneCount(2, { customWeights: buildSideBranchPairWeights(1) });
+      } else {
+        st.setPaneCount(2, { equalWeights: true });
+      }
       st.setPaneSession(1, targetSession);
       st.setViewingAgent(1, null);
       st.setActiveTabIndex(1);
       return { ok: true, paneIndex: 1 };
     }
 
-    // 3) 2..5 窗格 -> 优先找非源空窗格，无空格则新增 1 窗格（新增时默认均分）
+    // 3) 2..5 窗格 -> 优先找非源空窗格（草稿恒视已占用），无空格则新增 1 窗格均分
     if (curCount < 6) {
       const emptyIdx = visible.findIndex((p, i) => i !== srcIdx && !p);
       if (emptyIdx >= 0) {
         st.setPaneSession(emptyIdx, targetSession);
         st.setViewingAgent(emptyIdx, null);
+        if (curCount === 2) {
+          const otherIdx = emptyIdx === 0 ? 1 : 0;
+          if (isSideBranchRole && !isExistingBranchPane(visible[otherIdx])) {
+            set((s) => ({
+              ephemeralPaneWeights: { count: 2, weights: buildSideBranchPairWeights(emptyIdx) },
+              paneWeightsEpoch: (s.paneWeightsEpoch || 0) + 1,
+            }));
+          } else if (!isSideBranchRole && isExistingBranchPane(visible[otherIdx])) {
+            set((s) => ({
+              ephemeralPaneWeights: { count: 2, weights: buildSideBranchPairWeights(otherIdx) },
+              paneWeightsEpoch: (s.paneWeightsEpoch || 0) + 1,
+            }));
+          }
+        }
         st.setActiveTabIndex(emptyIdx);
         return { ok: true, paneIndex: emptyIdx };
       }
@@ -7739,7 +8381,7 @@ export const useStore = create((set, get) => ({
       return { ok: true, paneIndex: nextIdx };
     }
 
-    // 4) 已满 6 窗格 -> 优先非源空窗格；其次非源且未运行中窗格；全忙拒绝覆盖
+    // 4) 已满 6 窗格 -> 优先非源空窗格；其次非源且未运行中/未受保护窗格；全忙拒绝覆盖
     const emptyIdx = visible.findIndex((p, i) => i !== srcIdx && !p);
     if (emptyIdx >= 0) {
       st.setPaneSession(emptyIdx, targetSession);
@@ -7747,14 +8389,14 @@ export const useStore = create((set, get) => ({
       st.setActiveTabIndex(emptyIdx);
       return { ok: true, paneIndex: emptyIdx };
     }
-    const idleIdx = visible.findIndex((p, i) => i !== srcIdx && p && !st.isSessionLiveRunning(p.sessionId));
+    const idleIdx = visible.findIndex((p, i) => i !== srcIdx && p && !isPaneBusyOrProtected(p));
     if (idleIdx >= 0) {
       st.setPaneSession(idleIdx, targetSession);
       st.setViewingAgent(idleIdx, null);
       st.setActiveTabIndex(idleIdx);
       return { ok: true, paneIndex: idleIdx };
     }
-    const fallbackIdle = visible.findIndex((p) => p && !st.isSessionLiveRunning(p.sessionId));
+    const fallbackIdle = visible.findIndex((p) => p && !isPaneBusyOrProtected(p));
     if (fallbackIdle >= 0) {
       st.setPaneSession(fallbackIdle, targetSession);
       st.setViewingAgent(fallbackIdle, null);
@@ -7764,7 +8406,7 @@ export const useStore = create((set, get) => ({
 
     st.showSideBranchNotice({
       tone: 'warn',
-      text: '全部 6 个分屏窗格均在运行中，已达分屏上限，无法覆盖运行中窗格',
+      text: '全部 6 个分屏窗格均在运行或包含未发内容，已达分屏上限，请先关闭一个空余窗格后再试',
     });
     return { ok: false, code: 'ALL_PANES_BUSY' };
   },
@@ -8032,6 +8674,7 @@ subscribeAuthScopeChange((nextScope, prevScope) => {
     historyJumpSeqByTab: jumpSeqs,
     usageTotalsBySession: {},
     historyStatsBySession: {},
+    inheritanceSummaryBySession: {},
     loading: false,
   });
 });
