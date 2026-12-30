@@ -16,6 +16,7 @@ import {
 export const WORKSPACE_INDEX_LRU_MAX = 12;
 export const WORKSPACE_INDEX_FETCH_LIMIT = 10000;
 export const BARE_SPACED_INDEX_LIMIT = 500;
+const MAX_OVERFLOW_SPACED_FIRST_WORDS = 8192;
 export const MAX_CANDIDATE_LEN = 512;
 export const MAX_BLOCK_SCAN_CHARS = 16384;
 export const MAX_BLOCK_LINK_MATCHES = 64;
@@ -65,6 +66,7 @@ export const EMPTY_INDEX_SNAPSHOT = Object.freeze({
   basenameMap: new Map(),
   bareSpacedExactSet: new Set(),
   bareSpacedLowerSet: new Set(),
+  overflowSpacedFirstWords: new Set(),
   pathTrie: null,
   basenameTrie: null,
   truncated: false,
@@ -395,6 +397,23 @@ export function buildWorkspaceFileIndexEntry(workspaceRoot, files = [], truncate
   const bareSpacedExactSet = new Set(topSpaced);
   const bareSpacedLowerSet = new Set(topSpaced.map((p) => p.toLowerCase()));
 
+  // 记录超出前 500 条上限的含空格短名首词（小写有界 Set），仅对真实超限含空格首词启用无斜杠前瞻，
+  // 避免英文正文普通词（Open / See / Please）误吞后方合法唯一短名。
+  const overflowSpacedFirstWords = new Set();
+  if (spacedFiles.length > BARE_SPACED_INDEX_LIMIT) {
+    for (let idx = BARE_SPACED_INDEX_LIMIT; idx < spacedFiles.length; idx += 1) {
+      if (overflowSpacedFirstWords.size >= MAX_OVERFLOW_SPACED_FIRST_WORDS) break;
+      const rel = spacedFiles[idx];
+      const lastSlash = rel.lastIndexOf('/');
+      const base = lastSlash >= 0 ? rel.slice(lastSlash + 1) : rel;
+      const baseSpace = base.indexOf(' ');
+      if (baseSpace > 0) {
+        const bw = base.slice(0, baseSpace).toLowerCase();
+        if (bw) overflowSpacedFirstWords.add(bw);
+      }
+    }
+  }
+
   const pathTrie = createTrieNode();
   for (const rel of cleanFiles) {
     if (/\s/.test(rel)) {
@@ -430,6 +449,7 @@ export function buildWorkspaceFileIndexEntry(workspaceRoot, files = [], truncate
     basenameMap,
     bareSpacedExactSet,
     bareSpacedLowerSet,
+    overflowSpacedFirstWords,
     pathTrie,
     basenameTrie,
     truncated: Boolean(truncated),
@@ -1205,11 +1225,14 @@ export function scanBareFileRefs(text, {
             continue;
           }
           candEnd = stripTrailingBarePunct(text, i, tokEnd);
-          // 未收录含空格前瞻（如截断态 `/ws/my notes.md`、`/ws/my src/App.jsx` 必须整段纳入候选以命中 P6 整段拒，绝不截断为 `/ws/my`）
+          // 未收录含空格前瞻（含截断态 `/ws/my notes.md`、`/ws/my src/App.jsx` 以及 Windows 反斜杠工作区带点目录
+          // 如 `C:\ws\..\outside\my.dir name\src\App.jsx`、`C:\ws\my.dir name\src\App.jsx` 整段吞并防二次点亮）
           const relSlice = text.slice(relStart, candEnd);
-          if (candEnd < len && text[candEnd] === ' ' && !hasValidFileExt(relSlice)) {
+          const relHasExt = hasValidFileExt(relSlice);
+          const isWinBackslashAbs = text.slice(i, candEnd).includes('\\');
+          if (candEnd < len && text[candEnd] === ' ' && (!relHasExt || isWinBackslashAbs)) {
             const spacedEnd = probeSpacedTailEnd(text, candEnd, { allowSlash: true });
-            if (spacedEnd > candEnd) {
+            if (spacedEnd > candEnd && (!relHasExt || text.slice(candEnd, spacedEnd).includes('\\'))) {
               if (spacedEnd - i > MAX_CANDIDATE_LEN) {
                 i = skipOverlongCandidate(text, i, spacedEnd);
                 continue;
@@ -1335,9 +1358,9 @@ export function scanBareFileRefs(text, {
           }
         }
       } else if (candEnd < len && text[candEnd] === ' ') {
-        // 未收录含空格前瞻（含 UNC/设备路径、Windows 盘符反斜杠路径与 `../`/`a\..\..\` 越界含空格路径整体吞并防二次点亮）
+        // 未收录含空格前瞻（含 UNC/设备路径、Windows 盘符与反斜杠越界相对路径整体吞并防二次点亮；
+        // 普通无斜杠英文词仅当命中超限含空格首词集合时才触发，恢复英文正文中唯一短名正常点亮）
         const isAbsStart = tokenStr.startsWith('/') || tokenStr.startsWith('\\') || WIN_DRIVE_ABS_RE.test(tokenStr);
-        const isBackslashPath = tokenStr.startsWith('\\') || (WIN_DRIVE_ABS_RE.test(tokenStr) && tokenStr.includes('\\'));
         const isEscapingRel = !isAbsStart
           && (
             tokenStr.startsWith('../')
@@ -1346,9 +1369,16 @@ export function scanBareFileRefs(text, {
             || tokenStr.includes('\\..')
           )
           && !normalizeRelativeLexicalPath(tokenStr).ok;
+        const isBackslashPath = tokenStr.startsWith('\\')
+          || (WIN_DRIVE_ABS_RE.test(tokenStr) && tokenStr.includes('\\'))
+          || (isEscapingRel && tokenStr.includes('\\'));
+        const isOverflowSpacedFirstWord = Boolean(
+          indexEntry?.overflowSpacedFirstWords?.size
+          && indexEntry.overflowSpacedFirstWords.has(tokenStr.toLowerCase()),
+        );
         const tokenHasExt = hasValidFileExt(tokenStr);
 
-        if (!tokenHasExt) {
+        if (!tokenHasExt && (looksSlashOrDot || isAbsStart || isEscapingRel || isOverflowSpacedFirstWord)) {
           const spacedEnd = probeSpacedTailEnd(text, candEnd, {
             allowSlash: isAbsStart || isEscapingRel,
           });
@@ -1360,8 +1390,9 @@ export function scanBareFileRefs(text, {
             candEnd = spacedEnd;
           }
         } else if (isBackslashPath) {
-          // 反斜杠开头的 UNC / 设备路径或带反斜杠 Windows 盘符路径（如 `\\server.local\my.share`、`C:\outside\my.dir`），
-          // 即使前段形似带扩展名，仍探查后方是否紧跟带 `\` 的续接尾段并整体吞并；若后方仅是独立 POSIX 路径（不含 `\`）则不误吞
+          // 反斜杠开头的 UNC / 设备路径、带反斜杠 Windows 盘符路径或反斜杠越界相对路径（如 `\\server.local\my.share`、
+          // `C:\outside\my.dir`、`a\..\..\my.dir`），即使前段形似带扩展名，仍探查后方是否紧跟带 `\` 的续接尾段并整体吞并；
+          // 若后方仅是独立 POSIX 路径（不含 `\`）则不误吞
           const spacedEnd = probeSpacedTailEnd(text, candEnd, {
             allowSlash: true,
           });

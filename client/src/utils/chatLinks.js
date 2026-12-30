@@ -1060,22 +1060,66 @@ function indexHasConflictingRelPath(indexEntry, relPathNorm, ignoreCase) {
 }
 
 const SPOOF_ZERO_WIDTH_RE = /[\p{Cf}\u034F\u115F\u1160\u180E\u3164\uFFA0\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu;
-const SPOOF_HASH_LINE_SUFFIX_RE = /#(?:L\d+(?:-L?\d+)?|\d+-\d+)$/i;
-const SPOOF_COLON_LINE_SUFFIX_RE = /:(?:L?\d+(?:[:-]L?\d*)*|L)?$/i;
+const ANCHORED_SPOOF_HASH_LINE_RE = /^#(?:L\d+(?:-L?\d+)?|\d+-\d+)$/i;
+
+function isAsciiDigitCode(code) {
+  return code >= 48 && code <= 57;
+}
+
+function isColonLineTailCharCode(code) {
+  return (code >= 48 && code <= 57) // 0-9
+    || code === 76 || code === 108  // L, l
+    || code === 58 || code === 45;  // :, -
+}
+
+function isValidSpoofColonLineRemainder(afterColon) {
+  const n = afterColon.length;
+  if (n === 0) return true;
+  if (n === 1 && (afterColon === 'L' || afterColon === 'l')) return true;
+  let p = 0;
+  if (afterColon[p] === 'L' || afterColon[p] === 'l') p += 1;
+  const digitStart = p;
+  while (p < n && isAsciiDigitCode(afterColon.charCodeAt(p))) p += 1;
+  if (p === digitStart) return false;
+  while (p < n) {
+    const ch = afterColon[p];
+    if (ch !== ':' && ch !== '-') return false;
+    p += 1;
+    if (p < n && (afterColon[p] === 'L' || afterColon[p] === 'l')) p += 1;
+    while (p < n && isAsciiDigitCode(afterColon.charCodeAt(p))) p += 1;
+  }
+  return true;
+}
+
+function stripTailColonLineSuffix(tail) {
+  const n = tail.length;
+  if (n <= 1 || !isColonLineTailCharCode(tail.charCodeAt(n - 1))) return tail;
+  let runStart = n - 1;
+  while (runStart > 0 && isColonLineTailCharCode(tail.charCodeAt(runStart - 1))) {
+    runStart -= 1;
+  }
+  const colonIdx = tail.indexOf(':', runStart);
+  if (colonIdx <= 0) return tail;
+  if (!isValidSpoofColonLineRemainder(tail.slice(colonIdx + 1))) return tail;
+  return tail.slice(0, colonIdx);
+}
 
 function stripSpoofInvisibleAndLineSuffix(labelPath) {
   if (typeof labelPath !== 'string') return '';
   let s = labelPath.replace(SPOOF_ZERO_WIDTH_RE, '').trim();
   if (!s) return '';
-  // 先剥离末尾合法或非法 #L / #start-end 行号后缀（如 #L0、#L10-L5、#10-20）
-  s = s.replace(SPOOF_HASH_LINE_SUFFIX_RE, '');
-  // 再剥离末尾宽容冒号行号后缀（如 :L42、:42-L、:0、:10-5、:42，排除单字母盘符 C:）
+  // 先剥离末尾合法或非法 #L / #start-end 行号后缀（lastIndexOf + 锚定校验，严格 O(N)）
+  const hashIdx = s.lastIndexOf('#');
+  if (hashIdx > 0 && ANCHORED_SPOOF_HASH_LINE_RE.test(s.slice(hashIdx))) {
+    s = s.slice(0, hashIdx);
+  }
+  // 再单趟倒扫剥离末尾宽容冒号行号后缀（如 :L42、:42-L、:0、:10-5、:、:L，排除单字母盘符 C:，严格 O(N) 无回溯）
   const lastSlash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
   const tail = s.slice(lastSlash + 1);
   if (!(lastSlash < 0 && /^[A-Za-z]:/.test(tail))) {
-    const colonIdx = tail.search(SPOOF_COLON_LINE_SUFFIX_RE);
-    if (colonIdx > 0) {
-      s = s.slice(0, lastSlash + 1 + colonIdx);
+    const strippedTail = stripTailColonLineSuffix(tail);
+    if (strippedTail.length < tail.length) {
+      s = s.slice(0, lastSlash + 1) + strippedTail;
     }
   }
   return s.trim();

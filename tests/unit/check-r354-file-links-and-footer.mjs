@@ -864,6 +864,8 @@ await check('未知 scheme:数字拦截、非法 #L0/#L99999999/#L10-L5/#notalin
     '../my [1] src/App.jsx',
     '\\\\server\\share\\my [1] folder\\a.ts',
     'C:\\outside\\my.dir name\\src\\App.jsx',
+    'a\\..\\..\\my.dir name\\src\\App.jsx',
+    '..\\..\\my.dir name\\src\\App.jsx',
   ];
   for (const textCase of r3BlockedCases) {
     const res = chatFileRefs.scanBareFileRefs(`查看 ${textCase} 结束`, {
@@ -874,8 +876,12 @@ await check('未知 scheme:数字拦截、非法 #L0/#L99999999/#L10-L5/#notalin
     assert.equal(res.matchCount, 0, `安全反例 ${textCase.slice(0, 60)} 必须 0 命中，实际 ${JSON.stringify(res.segments.filter((x) => x.kind === 'file'))}`);
   }
 
-  // 正例回归：UNC 与 Windows 盘符独立完整路径后跟空格 + 独立 POSIX 路径 src/App.jsx，后方 src/App.jsx 均须正常点亮
-  for (const posCase of ['\\\\server\\share\\a.ts src/App.jsx', 'C:\\outside\\a.ts src/App.jsx']) {
+  // 正例回归：UNC、Windows 盘符及反斜杠越界独立完整路径后跟空格 + 独立 POSIX 路径 src/App.jsx，后方 src/App.jsx 均须正常点亮
+  for (const posCase of [
+    '\\\\server\\share\\a.ts src/App.jsx',
+    'C:\\outside\\a.ts src/App.jsx',
+    'a\\..\\..\\a.ts src/App.jsx',
+  ]) {
     const rPos = chatFileRefs.scanBareFileRefs(posCase, {
       workspaceRoot: '/ws',
       indexEntry: idxR3,
@@ -886,6 +892,122 @@ await check('未知 scheme:数字拦截、非法 #L0/#L99999999/#L10-L5/#notalin
       ['src/App.jsx'],
       `正例 ${posCase} 后方独立的 POSIX 路径 src/App.jsx 必须正常点亮`,
     );
+  }
+
+  // (c2) Security R5 [I-02] Step 5 Windows 工作区前缀带点目录对称吞并 + 合法路径回归
+  const idxWinWs = chatFileRefs.buildWorkspaceFileIndexEntry('C:\\ws', [
+    'src/App.jsx',
+    'name/src/App.jsx',
+    'notes.md',
+  ], false);
+  for (const winBlocked of [
+    'C:\\ws\\..\\outside\\my.dir name\\src\\App.jsx',
+    'C:\\ws\\my.dir name\\src\\App.jsx',
+  ]) {
+    const rWinBlocked = chatFileRefs.scanBareFileRefs(`查看 ${winBlocked} 结束`, {
+      workspaceRoot: 'C:\\ws',
+      indexEntry: idxWinWs,
+      isRestricted: false,
+    });
+    assert.equal(rWinBlocked.matchCount, 0, `Windows 工作区反例 ${winBlocked} 必须 0 命中`);
+  }
+  const rWinPos1 = chatFileRefs.scanBareFileRefs('C:\\ws\\src\\App.jsx src/App.jsx', {
+    workspaceRoot: 'C:\\ws',
+    indexEntry: idxWinWs,
+    isRestricted: false,
+  });
+  assert.deepEqual(
+    rWinPos1.segments.filter((x) => x.kind === 'file').map((x) => x.relPath),
+    ['src/App.jsx', 'src/App.jsx'],
+    'Windows 工作区已收录路径后跟 POSIX 路径均须正常点亮',
+  );
+  const rWinPos2 = chatFileRefs.scanBareFileRefs('C:\\ws\\unlisted.ts src/App.jsx', {
+    workspaceRoot: 'C:\\ws',
+    indexEntry: idxWinWs,
+    isRestricted: false,
+  });
+  assert.deepEqual(
+    rWinPos2.segments.filter((x) => x.kind === 'file').map((x) => x.relPath),
+    ['src/App.jsx'],
+    'Windows 工作区未收录反斜杠路径后跟独立 POSIX 路径时，后方 src/App.jsx 不得被误吞',
+  );
+
+  // (c3) Security R5 [I-01] 32KB 冒号行号病理输入严格 O(N) 无 ReDoS（< 20ms）
+  for (const redosLabel of [
+    `src/App.jsx${':1'.repeat(16384)}x`,
+    `src/App.jsx${':1'.repeat(16384)}`,
+    `src/App.jsx${'::'.repeat(16384)}`,
+    `src/App.jsx${'#L1'.repeat(16384)}x`,
+  ]) {
+    const t0Re = performance.now();
+    chatLinks.isPathLikeSpoofLabel(redosLabel);
+    chatLinks.formatFileLinkDisplay({
+      rawLabel: redosLabel,
+      resolvedRelPath: '.env',
+      indexEntry: idxSpoof,
+      workspaceRoot: '/ws',
+    });
+    const dtRe = performance.now() - t0Re;
+    assert.ok(dtRe < 20, `32KB 欺骗标签线性剥离耗时须 < 20ms，实际 ${dtRe.toFixed(2)}ms`);
+  }
+
+  // (c4) Security R5 [S-01] 英文正文唯一短名恢复点亮 + 第 501+ 条超限含空格仍严格 0 命中
+  const idxEngNormal = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', [
+    'notes.md',
+    'src/App.jsx',
+    'docs/Screenshot (1).png',
+  ], false);
+  for (const [sentence, expectedRel] of [
+    ['Open notes.md now', 'notes.md'],
+    ['See App.jsx now', 'src/App.jsx'],
+    ['See Screenshot (1).png now', 'docs/Screenshot (1).png'],
+  ]) {
+    const rEngNormal = chatFileRefs.scanBareFileRefs(sentence, {
+      workspaceRoot: '/ws',
+      indexEntry: idxEngNormal,
+      isRestricted: false,
+    });
+    assert.deepEqual(
+      rEngNormal.segments.filter((x) => x.kind === 'file').map((x) => x.relPath),
+      [expectedRel],
+      `常规工作区英文正文 "${sentence}" 应正常点亮 ${expectedRel}`,
+    );
+  }
+
+  const files600 = [];
+  for (let n = 1; n <= 600; n += 1) {
+    files600.push(`f${String(n).padStart(4, '0')} notes.md`);
+  }
+  files600.push('notes.md', 'src/App.jsx', 'docs/deep/f0502 notes.md');
+  const idxEngOverflow = chatFileRefs.buildWorkspaceFileIndexEntry('/ws', files600, false);
+
+  for (const [sentence, expectedRel] of [
+    ['Open notes.md now', 'notes.md'],
+    ['See App.jsx now', 'src/App.jsx'],
+    ['Please check f0500 notes.md', 'f0500 notes.md'],
+  ]) {
+    const rEng = chatFileRefs.scanBareFileRefs(sentence, {
+      workspaceRoot: '/ws',
+      indexEntry: idxEngOverflow,
+      isRestricted: false,
+    });
+    assert.deepEqual(
+      rEng.segments.filter((x) => x.kind === 'file').map((x) => x.relPath),
+      [expectedRel],
+      `600+ 含空格工作区英文正文 "${sentence}" 应正常点亮 ${expectedRel}`,
+    );
+  }
+  for (const blockedOverflow of [
+    '查看 f0501 notes.md 结束',
+    'See f0501 notes.md now',
+    '请看 docs/deep/f0502 notes.md即可',
+  ]) {
+    const rOver = chatFileRefs.scanBareFileRefs(blockedOverflow, {
+      workspaceRoot: '/ws',
+      indexEntry: idxEngOverflow,
+      isRestricted: false,
+    });
+    assert.equal(rOver.matchCount, 0, `超限含空格反例 "${blockedOverflow}" 必须严格 0 命中`);
   }
 
   // (d) 16KB 病理输入 ReDoS 线性耗时守卫（全部 < 50ms）
