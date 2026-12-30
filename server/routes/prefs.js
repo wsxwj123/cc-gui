@@ -77,20 +77,27 @@ export function readMediaLyricsEnabledSync() {
 }
 
 // r377: 总控推送更新偏好与防回放状态同步只读辅助（纯单向依赖 control-feed-schema.js，零循环导入）。
-export function readControlFeedPrefsSync() {
+export function readControlFeedBundleSync() {
   try {
-    return normalizeControlFeedPrefs(parsePrefsJson(readFileSync(prefsPath(), 'utf-8'))?.controlFeed);
+    const parsed = parsePrefsJson(readFileSync(prefsPath(), 'utf-8'));
+    return {
+      prefs: normalizeControlFeedPrefs(parsed?.controlFeed),
+      state: normalizeControlFeedState(parsed?.controlFeedState),
+    };
   } catch {
-    return normalizeControlFeedPrefs({});
+    return {
+      prefs: normalizeControlFeedPrefs({}),
+      state: normalizeControlFeedState({}),
+    };
   }
 }
 
+export function readControlFeedPrefsSync() {
+  return readControlFeedBundleSync().prefs;
+}
+
 export function readControlFeedStateSync() {
-  try {
-    return normalizeControlFeedState(parsePrefsJson(readFileSync(prefsPath(), 'utf-8'))?.controlFeedState);
-  } catch {
-    return normalizeControlFeedState({});
-  }
+  return readControlFeedBundleSync().state;
 }
 
 // r312:「禁用模型响应压缩」开关的同步读取实现位于零外部依赖的 utils/prefs-json.js，此处继续 re-export 保持既有导出面。

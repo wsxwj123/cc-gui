@@ -14,13 +14,11 @@ import { openExternalUrl } from '../utils/openExternal.js';
 import { useStore } from '../stores/sessionStore.js';
 import { useUpdateStore } from '../stores/updateStore.js';
 import {
+  isControlFeedRestricted,
+  isSafeExternalHttpsUrl,
   mergeGuiUpdateWithFeed,
   useControlFeed,
 } from '../hooks/useControlFeed.js';
-
-function isRemoteAuthRestricted(remoteAuth) {
-  return remoteAuth?.resolved !== true || remoteAuth.isLocal !== true;
-}
 
 export function ControlFeedAnnouncementBanner({
   announcement,
@@ -83,12 +81,14 @@ export function ControlFeedAnnouncementBanner({
       <div className="pl-6 text-[length:var(--fs-meta)] leading-relaxed text-ink-soft whitespace-pre-line break-words">
         {announcement.body}
       </div>
-      {!isRestricted && announcement.url && (
+      {!isRestricted && isSafeExternalHttpsUrl(announcement.url) && (
         <div className="pl-6 pt-0.5">
           <button
             type="button"
             data-testid="control-feed-announcement-link"
-            onClick={() => openExternalUrl(announcement.url)}
+            onClick={() => {
+              if (isSafeExternalHttpsUrl(announcement.url)) openExternalUrl(announcement.url);
+            }}
             className="inline-flex items-center gap-1 text-[length:var(--fs-meta)] leading-[1.2] text-accent underline bg-transparent border-0 p-0 cursor-pointer"
           >
             <span>查看详情</span>
@@ -110,6 +110,7 @@ export function ControlFeedUpdateCard({
   const [minorClosed, setMinorClosed] = useState(false);
 
   if (!merged || !merged.hasUpdate) return null;
+  const safeReleaseUrl = isSafeExternalHttpsUrl(merged.releaseUrl) ? merged.releaseUrl : '';
 
   if (merged.showSecurityBanner) {
     return (
@@ -168,11 +169,11 @@ export function ControlFeedUpdateCard({
                 前往升级 v{merged.maxVersion}
               </button>
             )}
-            {!isRestricted && merged.releaseUrl && (
+            {!isRestricted && safeReleaseUrl && (
               <button
                 type="button"
                 data-testid="control-feed-release-link"
-                onClick={() => openExternalUrl(merged.releaseUrl)}
+                onClick={() => openExternalUrl(safeReleaseUrl)}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-error/40 text-error hover:bg-error/10 text-[length:var(--fs-meta)] leading-[1.2] transition-colors"
               >
                 <span>查看发布说明</span>
@@ -278,11 +279,11 @@ export function ControlFeedUpdateCard({
               前往更新
             </button>
           )}
-          {!isRestricted && merged.releaseUrl && (
+          {!isRestricted && safeReleaseUrl && (
             <button
               type="button"
               data-testid="control-feed-release-link"
-              onClick={() => openExternalUrl(merged.releaseUrl)}
+              onClick={() => openExternalUrl(safeReleaseUrl)}
               className="inline-flex items-center gap-1 text-[length:var(--fs-meta)] leading-[1.2] text-accent underline bg-transparent border-0 p-0 cursor-pointer"
             >
               <span>查看发布说明</span>
@@ -342,11 +343,11 @@ export function ControlFeedUpdateCard({
               前往更新
             </button>
           )}
-          {!isRestricted && merged.releaseUrl && (
+          {!isRestricted && safeReleaseUrl && (
             <button
               type="button"
               data-testid="control-feed-release-link"
-              onClick={() => openExternalUrl(merged.releaseUrl)}
+              onClick={() => openExternalUrl(safeReleaseUrl)}
               className="inline-flex items-center gap-1 text-[length:var(--fs-meta)] leading-[1.2] text-accent underline bg-transparent border-0 p-0 cursor-pointer"
             >
               <span>查看说明</span>
@@ -374,6 +375,7 @@ export function ControlFeedUpdateCard({
 /** 供侧栏更新浮层 GuiUpdateCard 叠加展示推送分级徽标与亮点。 */
 export function ControlFeedReleaseBadgeBlock({ merged, isRestricted = true }) {
   if (!merged || !merged.hasUpdate || !merged.feedVersion) return null;
+  const safeReleaseUrl = isSafeExternalHttpsUrl(merged.releaseUrl) ? merged.releaseUrl : '';
 
   const badgeText = merged.effectiveLevel === 'security'
     ? (merged.isFeedUrgent ? '紧急安全更新' : '安全更新')
@@ -420,10 +422,10 @@ export function ControlFeedReleaseBadgeBlock({ merged, isRestricted = true }) {
           ))}
         </ul>
       )}
-      {!isRestricted && merged.releaseUrl && (
+      {!isRestricted && safeReleaseUrl && (
         <button
           type="button"
-          onClick={() => openExternalUrl(merged.releaseUrl)}
+          onClick={() => openExternalUrl(safeReleaseUrl)}
           className="inline-flex items-center gap-1 text-[length:var(--fs-meta)] leading-[1.2] text-accent underline bg-transparent border-0 p-0 cursor-pointer"
         >
           <span>查看推送发布说明</span>
@@ -442,7 +444,7 @@ export function ControlFeedTopBanners({
   const { feed, dismiss } = useControlFeed();
   const guiInfo = useUpdateStore((s) => s.guiInfo);
   const remoteAuth = useStore((s) => s.remoteAuth);
-  const isRestricted = isRemoteAuthRestricted(remoteAuth);
+  const isRestricted = isControlFeedRestricted(remoteAuth);
 
   const merged = useMemo(
     () => mergeGuiUpdateWithFeed({

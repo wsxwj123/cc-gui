@@ -8,7 +8,7 @@ import { copyText } from '../utils/clipboard.js';
 import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 import { useStore } from '../stores/sessionStore.js';
 import { useOnboardingStore } from '../stores/onboardingStore.js';
-import { mergeGuiUpdateWithFeed, useControlFeed } from '../hooks/useControlFeed.js';
+import { isControlFeedRestricted, mergeGuiUpdateWithFeed, useControlFeed } from '../hooks/useControlFeed.js';
 import { ControlFeedReleaseBadgeBlock } from './ControlFeedUpdateCard.jsx';
 import {
   useUpdateStore,
@@ -397,7 +397,7 @@ function GuiUpdateCard({
               {guiAu.status === 'fallback' && (
                 <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] cg-tone-warn border rounded p-1.5 space-y-1">
                   <div>自动更新通道异常，已回落手动下载{guiAu.message ? `：${guiAu.message}` : ''}</div>
-                  {asset && (
+                  {!blockPublicOneClick && asset && (
                     <button
                       type="button"
                       onClick={() => startGuiDownload(asset)}
@@ -440,7 +440,7 @@ function GuiUpdateCard({
               {guiDl.status === 'err' && (
                 <div className="text-[length:var(--fs-ui)] leading-[1.2] text-error space-y-1">
                   <div>下载失败：{guiDl.message}</div>
-                  {asset && (
+                  {!blockPublicOneClick && asset && (
                     <button
                       type="button"
                       onClick={() => startGuiDownload(asset)}
@@ -1042,7 +1042,7 @@ function UpdatePopoverPanel({
   const runningCwds = useStore((s) => s.runningCwds);
   const pendingPermissions = useStore((s) => s.pendingPermissions);
   const remoteAuth = useStore((s) => s.remoteAuth);
-  const isRestricted = remoteAuth?.resolved !== true || remoteAuth.isLocal !== true;
+  const isRestricted = isControlFeedRestricted(remoteAuth);
   const { feed: controlFeed } = useControlFeed();
 
   const activeSessionStats = useMemo(() => {

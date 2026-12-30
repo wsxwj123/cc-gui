@@ -3,6 +3,62 @@
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
 
 const APP_SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)/;
+const EXT_URL_FORBIDDEN_RE = /[\s\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/;
+const MAX_EXTERNAL_URL_LEN = 2048;
+
+/** 统一前端公网/隧道 Fail-Closed 判定（未解析态、任意隧道态或非本机均视为受限）。 */
+export function isControlFeedRestricted(remoteAuth) {
+  return remoteAuth?.resolved !== true
+    || remoteAuth.viaTunnel === true
+    || remoteAuth.isLocal !== true;
+}
+
+/** 前端外链纵深校验：仅放行无空白/控制/Bidi、无凭据、空或 443 端口、≤2048 字符的 https:// 链接。 */
+export function isSafeExternalHttpsUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl.length < 1 || rawUrl.length > MAX_EXTERNAL_URL_LEN) {
+    return false;
+  }
+  if ([...rawUrl].length > MAX_EXTERNAL_URL_LEN) return false;
+  if (EXT_URL_FORBIDDEN_RE.test(rawUrl) || rawUrl.includes('\\')) return false;
+  if (!/^https:\/\//i.test(rawUrl)) return false;
+
+  const afterScheme = rawUrl.slice('https://'.length);
+  let authEnd = afterScheme.length;
+  for (let i = 0; i < afterScheme.length; i += 1) {
+    const ch = afterScheme[i];
+    if (ch === '/' || ch === '?' || ch === '#') {
+      authEnd = i;
+      break;
+    }
+  }
+  const authority = afterScheme.slice(0, authEnd);
+  if (!authority || authority.includes('@')) return false;
+
+  if (authority.startsWith('[')) {
+    const closeIdx = authority.indexOf(']');
+    if (closeIdx <= 1) return false;
+    const rest = authority.slice(closeIdx + 1);
+    if (rest && rest !== ':443') return false;
+  } else {
+    const colonIdx = authority.indexOf(':');
+    if (colonIdx !== -1) {
+      if (authority.indexOf(':', colonIdx + 1) !== -1) return false;
+      if (authority.slice(colonIdx + 1) !== '443') return false;
+    }
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:') return false;
+  if (parsed.username !== '' || parsed.password !== '') return false;
+  if (parsed.port !== '' && parsed.port !== '443') return false;
+  if (!parsed.hostname || parsed.hostname.startsWith('.') || parsed.hostname.endsWith('.')) return false;
+  return true;
+}
 
 export function extractSemver(raw) {
   if (typeof raw !== 'string') return null;
@@ -101,11 +157,14 @@ export function mergeGuiUpdateWithFeed({
     && activeFeed?.level === 'minor',
   );
 
-  // 合并展示信息：若 version-check 更高且保留安全警示，优先引导升至 maxVersion，同时保留安全说明与亮点
-  const releaseUrl = (feedMatchesTarget ? activeFeed?.url : null)
-    || (versionCheckIsHigher ? (guiInfo?.htmlUrl || activeFeed?.url || '') : '')
-    || activeFeed?.url
-    || guiInfo?.htmlUrl
+  // 合并展示信息：若 version-check 更高且保留安全警示，优先引导升至 maxVersion，同时保留安全说明与亮点；
+  // 所有外链候选（含 guiInfo?.htmlUrl 回落）均过前端纵深安全校验
+  const safeFeedUrl = isSafeExternalHttpsUrl(activeFeed?.url) ? activeFeed.url : '';
+  const safeGuiHtmlUrl = isSafeExternalHttpsUrl(guiInfo?.htmlUrl) ? guiInfo.htmlUrl : '';
+  const releaseUrl = (feedMatchesTarget ? safeFeedUrl : '')
+    || (versionCheckIsHigher ? (safeGuiHtmlUrl || safeFeedUrl) : '')
+    || safeFeedUrl
+    || safeGuiHtmlUrl
     || '';
 
   return {

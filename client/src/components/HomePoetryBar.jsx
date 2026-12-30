@@ -7,7 +7,7 @@ import {
   pickDailyPoetry,
   pullNextPoetry,
 } from '../data/homePoetry.js';
-import { useControlFeed } from '../hooks/useControlFeed.js';
+import { isControlFeedRestricted, useControlFeed } from '../hooks/useControlFeed.js';
 import { useStore } from '../stores/sessionStore.js';
 
 const DAY_CHECK_MS = 60_000;
@@ -22,7 +22,7 @@ export const HomePoetryBar = React.memo(function HomePoetryBar({
 }) {
   const { feed, dismiss } = useControlFeed({ autoFetch: !hidden });
   const remoteAuth = useStore((s) => s.remoteAuth);
-  const isRestricted = remoteAuth?.resolved !== true || remoteAuth.isLocal !== true;
+  const isRestricted = isControlFeedRestricted(remoteAuth);
 
   const remoteMotd = remoteMotdProp !== undefined ? remoteMotdProp : (feed?.motd || null);
   const dismissMotdFn = onDismissMotdProp || dismiss;

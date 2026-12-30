@@ -75,6 +75,7 @@ function readStrictControlFeedJsonBody(req, res, next) {
   }
   const declaredLen = req.headers?.['content-length'] !== undefined ? Number(req.headers['content-length']) : Number.NaN;
   if (Number.isFinite(declaredLen) && declaredLen > CONTROL_FEED_JSON_BODY_LIMIT) {
+    res.setHeader('Connection', 'close');
     return res.status(400).json({
       ok: false,
       code: 'INVALID_INPUT',
@@ -86,12 +87,18 @@ function readStrictControlFeedJsonBody(req, res, next) {
   let total = 0;
   let finished = false;
 
-  req.on('data', (chunk) => {
+  const onData = (chunk) => {
     if (finished) return;
     total += chunk.length;
     if (total > CONTROL_FEED_JSON_BODY_LIMIT) {
       finished = true;
+      chunks.length = 0;
+      req.off('data', onData);
       req.pause();
+      res.setHeader('Connection', 'close');
+      res.once('finish', () => {
+        try { req.destroy(); } catch {}
+      });
       res.status(400).json({
         ok: false,
         code: 'INVALID_INPUT',
@@ -100,7 +107,8 @@ function readStrictControlFeedJsonBody(req, res, next) {
       return;
     }
     chunks.push(chunk);
-  });
+  };
+  req.on('data', onData);
 
   req.on('error', () => {
     if (finished || res.headersSent) return;

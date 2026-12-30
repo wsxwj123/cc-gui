@@ -53,7 +53,12 @@ import {
   isAbsoluteLocalOnlyEndpoint,
   isTunnelRestrictedLocalOnly,
 } from '../../server/services/local-only-gate.js';
-import { mergeGuiUpdateWithFeed } from '../../client/src/hooks/useControlFeed.js';
+import {
+  isControlFeedRestricted,
+  isSafeExternalHttpsUrl,
+  mergeGuiUpdateWithFeed,
+} from '../../client/src/hooks/useControlFeed.js';
+import { readPublicDiskCache, writePublicDiskCache } from '../../server/utils/public-disk-cache.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CLI_TOOL = path.join(ROOT, 'scripts', 'control-feed-tool.mjs');
@@ -826,34 +831,220 @@ await check('11. scripts/control-feed-tool.mjs：keygen/sign/verify、拒软链/
   }
 });
 
-// ── 10. ControlFeedSettingsCard 异步回包防覆写与 viaTunnel Fail-Closed 守卫 ─
+// ── 10. R1 审计回归：I1 单层压缩/maxOutputLength/提前断连 + I2 并发交错/恢复 + S1–S4 ──
 
-await check('12. ControlFeedSettingsCard.jsx 具备 urlDirtyRef/enabledDirtyRef 防回包覆写与 viaTunnel Fail-Closed 判定', () => {
-  const cardPath = path.join(ROOT, 'client', 'src', 'components', 'ControlFeedSettingsCard.jsx');
-  const src = fs.readFileSync(cardPath, 'utf8');
+await check('12. [I1] 拒绝双层压缩编码、zlib maxOutputLength 映射 FEED_TOO_LARGE 且流提前断开立即返 FEED_NETWORK_ERROR', async () => {
+  const pubLookup = async () => [{ address: '93.184.216.34', family: 4 }];
 
-  // 1. 脏标记 ref 声明与输入/开关置脏
-  assert.ok(src.includes('const urlDirtyRef = useRef(false);'), '须声明 urlDirtyRef');
-  assert.ok(src.includes('const enabledDirtyRef = useRef(false);'), '须声明 enabledDirtyRef');
-  assert.ok(src.includes('urlDirtyRef.current = true;'), 'URL 输入 onChange 须标记 urlDirtyRef');
-  assert.ok(src.includes('enabledDirtyRef.current = true;'), '开关切换须标记 enabledDirtyRef');
+  // 12a. 双层 Content-Encoding: gzip, br 直接拒收 FEED_HTTP_ERROR
+  const innerGz = zlib.gzipSync(Buffer.from('{"schemaVersion":1}', 'utf8'));
+  const doubleEncoded = zlib.brotliCompressSync(innerGz);
+  const rDouble = await fetchFeedOverHttps('https://feed.example.com/double', {
+    lookupFn: pubLookup,
+    requestFn: createFakeHttpsRequest((_opts, _req, onRes) => {
+      const res = new PassThrough();
+      res.statusCode = 200;
+      res.headers = { 'content-encoding': 'gzip, br', 'content-length': String(doubleEncoded.length) };
+      onRes(res);
+      res.end(doubleEncoded);
+    }),
+  });
+  assert.equal(rDouble.ok, false);
+  assert.equal(rDouble.code, 'FEED_HTTP_ERROR', '双层压缩编码须直接返 FEED_HTTP_ERROR');
 
-  // 2. 初始异步加载回包必须先检查脏标记再写 urlDraft / enabled
-  assert.ok(/if\s*\(\s*!urlDirtyRef\.current\s*\)\s*\{\s*setUrlDraft\(urlVal\)/.test(src), '初始回包写 urlDraft 前须守卫 !urlDirtyRef.current');
-  assert.ok(/if\s*\(\s*!enabledDirtyRef\.current\s*\)\s*\{\s*setEnabled\(data\.enabled === true\)/.test(src), '初始回包写 enabled 前须守卫 !enabledDirtyRef.current');
+  // 12b. 单层 deflate 压缩炸弹触发 zlib maxOutputLength -> 精确映射 FEED_TOO_LARGE
+  const deflateBomb = zlib.deflateSync(Buffer.alloc(256 * 1024, 0x43));
+  assert.ok(deflateBomb.length < 2048);
+  const rDeflateBomb = await fetchFeedOverHttps('https://feed.example.com/deflate-bomb', {
+    lookupFn: pubLookup,
+    requestFn: createFakeHttpsRequest((_opts, _req, onRes) => {
+      const res = new PassThrough();
+      res.statusCode = 200;
+      res.headers = { 'content-encoding': 'deflate', 'content-length': String(deflateBomb.length) };
+      onRes(res);
+      res.end(deflateBomb);
+    }),
+  });
+  assert.equal(rDeflateBomb.ok, false);
+  assert.equal(rDeflateBomb.code, 'FEED_TOO_LARGE', 'deflate 解压超 64 KiB 须映射 FEED_TOO_LARGE');
 
-  // 3. 保存成功与受限态清空草稿时复位脏标记
-  assert.ok(src.includes('enabledDirtyRef.current = false;'), '保存成功与受限态清空须复位 enabledDirtyRef');
-  assert.ok(src.includes('urlDirtyRef.current = false;'), '保存成功（非 preserveDrafts）与受限态清空须复位 urlDirtyRef');
+  // 12c. 响应流提前异常断开（res.destroy 不触发 end）须立即收口 FEED_NETWORK_ERROR，不得等待 5s 超时
+  const t0 = Date.now();
+  const rClosed = await fetchFeedOverHttps('https://feed.example.com/abrupt-close', {
+    timeoutMs: 4000,
+    lookupFn: pubLookup,
+    requestFn: createFakeHttpsRequest((_opts, _req, onRes) => {
+      const res = new PassThrough();
+      res.statusCode = 200;
+      res.complete = false;
+      res.headers = {};
+      onRes(res);
+      res.write('{"partial":1');
+      setTimeout(() => res.destroy(), 20);
+    }),
+  });
+  const elapsed = Date.now() - t0;
+  assert.equal(rClosed.ok, false);
+  assert.equal(rClosed.code, 'FEED_NETWORK_ERROR');
+  assert.ok(elapsed < 1000, `响应流提前断连应即时收口而非苦等超时（实际 ${elapsed}ms）`);
+});
 
-  // 4. Fail-Closed 门禁顺序覆盖 resolved / viaTunnel / isLocal，且 useEffect 依赖含 remoteAuth?.viaTunnel
-  const gateExpr = 'remoteAuth?.resolved !== true || remoteAuth.viaTunnel === true || remoteAuth.isLocal !== true';
-  const gateMatches = src.split(gateExpr).length - 1;
-  assert.ok(gateMatches >= 2, `isRestricted 与 restrictedNow 均须使用完整 Fail-Closed 表达式（实际命中 ${gateMatches} 处）`);
+await check('13. [I2/S3] 并发 PUT-1/PUT-2/dismiss 交错归属 PUT-2、双定时器存活、写盘失败恢复定时器与未来时间戳钳制', async () => {
+  const prevHome = process.env.HOME;
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cgui-r377-race-'));
+  process.env.HOME = tmpHome;
+  resetControlFeedForTests();
+  try {
+    const pair1 = makeEd25519Pair();
+    const pair2 = makeEd25519Pair();
+    const url1 = 'https://feed.example.com/race-1.json';
+    const url2 = 'https://feed.example.com/race-2.json';
+    const env1 = makeSignedEnvelope(makeValidPayload({ seq: 2, expiresAt: '2099-01-01T00:00:00Z' }), pair1.privateKey);
+    const env2 = makeSignedEnvelope(makeValidPayload({ seq: 7, expiresAt: '2099-01-01T00:00:00Z' }), pair2.privateKey);
+
+    setControlFeedFetchImplForTests(async (url) => {
+      if (url === url1) {
+        await new Promise((r) => setTimeout(r, 40));
+        return { ok: true, rawText: env1 };
+      }
+      if (url === url2) {
+        await new Promise((r) => setTimeout(r, 10));
+        return { ok: true, rawText: env2 };
+      }
+      return { ok: false, code: 'FEED_NETWORK_ERROR' };
+    });
+
+    // 13a. 并发交错：PUT-1（慢源） -> dismiss -> PUT-2（新源）同时发起
+    const p1 = updateControlFeedPrefs({ enabled: true, customUrl: url1, trustedPublicKey: pair1.pubB64 });
+    const pDismiss = dismissControlFeedItem('ann:race-keep-1');
+    const p2 = updateControlFeedPrefs({ enabled: true, customUrl: url2, trustedPublicKey: pair2.pubB64 });
+    await Promise.all([p1, pDismiss, p2]);
+
+    // 等待 PUT-2 后台首拉完成落盘
+    await new Promise((r) => setTimeout(r, 80));
+
+    const prefsView = getControlFeedPrefsView({ redacted: false });
+    assert.equal(prefsView.customUrl, url2, '内存 prefsCache 最终须归属 PUT-2');
+    assert.equal(prefsView.hasTrustedPublicKey, true);
+
+    const summary = getControlFeedSummary({ currentVersion: '0.2.500' });
+    assert.equal(summary.status, 'ok', 'PUT-2 拉取结果须正常生效');
+    assert.ok(summary.dismissed.announcement.includes('ann:race-keep-1'), '并发 dismiss 键不得丢失');
+
+    const tState = getControlFeedTimerStateForTests();
+    assert.equal(tState.hasFetchTimer, true, 'PUT-1 旧代次早退不得杀死 PUT-2 的网络轮询定时器');
+    assert.equal(tState.hasMidnightTimer, true, 'PUT-1 旧代次早退不得杀死 PUT-2 的跨零点定时器');
+
+    const diskPrefs = JSON.parse(fs.readFileSync(path.join(tmpHome, '.claude-gui', 'prefs.json'), 'utf8'));
+    assert.equal(diskPrefs.controlFeed.customUrl, url2);
+    assert.equal(diskPrefs.controlFeedState.lastAcceptedSeq, 7, '防回放序号须归属 PUT-2');
+
+    const diskCache = await readPublicDiskCache('control-feed', 'current');
+    assert.ok(diskCache?.data?.rawText === env2, '磁盘缓存须归属 PUT-2，不得被 PUT-1 误删或覆盖');
+
+    // 13b. S3 未来时间戳钳制：写入 savedAt = now + 1 年的磁盘缓存，重启读盘恢复后 fetchedAt <= now
+    const futureTs = Date.now() + 365 * 24 * 60 * 60 * 1000;
+    await writePublicDiskCache('control-feed', 'current', {
+      sourceUrlHash: diskCache.data.sourceUrlHash,
+      pubKeyHash: diskCache.data.pubKeyHash,
+      savedAt: futureTs,
+      rawText: env2,
+    });
+    resetControlFeedForTests();
+    setControlFeedFetchImplForTests(async () => ({ ok: true, rawText: env2 }));
+    await bootControlFeed();
+    const afterClampNow = Date.now();
+    const restoredSnap = getControlFeedSummary({ currentVersion: '0.2.500' });
+    assert.equal(restoredSnap.status, 'ok');
+    assert.ok(
+      typeof restoredSnap.lastFetchedAt === 'number' && restoredSnap.lastFetchedAt <= afterClampNow,
+      `未来 savedAt 须被钳制为 <= 当前时间（实际 ${restoredSnap.lastFetchedAt} > ${afterClampNow}）`,
+    );
+
+    // 13c. 写盘失败恢复既有定时器（仅非 root POSIX 下测试只读目录触发 EACCES）
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const cfgDir = path.join(tmpHome, '.claude-gui');
+      fs.chmodSync(cfgDir, 0o500);
+      try {
+        await assert.rejects(
+          () => updateControlFeedPrefs({ enabled: true, customUrl: 'https://feed.example.com/fail-write.json' }),
+          (err) => err?.code === 'STORAGE_WRITE_FAILED' && err?.status === 500,
+        );
+        const recoveredTimers = getControlFeedTimerStateForTests();
+        assert.equal(recoveredTimers.hasFetchTimer, true, '写盘失败后既有轮询定时器须恢复');
+        assert.equal(recoveredTimers.hasMidnightTimer, true, '写盘失败后既有跨零点定时器须恢复');
+      } finally {
+        fs.chmodSync(cfgDir, 0o700);
+      }
+    }
+  } finally {
+    resetControlFeedForTests();
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+await check('14. [S1/S2/S4/裁判建议4] isControlFeedRestricted、isSafeExternalHttpsUrl 与设置卡脏态/门禁守卫', () => {
+  // S1: 统一 Fail-Closed 真值表
+  assert.equal(isControlFeedRestricted(null), true);
+  assert.equal(isControlFeedRestricted(undefined), true);
+  assert.equal(isControlFeedRestricted({ resolved: false, isLocal: true, viaTunnel: false }), true);
+  assert.equal(isControlFeedRestricted({ resolved: true, isLocal: true, viaTunnel: true }), true, '异常混合快照 viaTunnel:true 必须 Fail-Closed');
+  assert.equal(isControlFeedRestricted({ resolved: true, isLocal: false, viaTunnel: false }), true);
+  assert.equal(isControlFeedRestricted({ resolved: true, isLocal: true, viaTunnel: false }), false);
+
+  // S2: 前端外链纵深校验（含 mergeGuiUpdateWithFeed 回落过滤）
+  assert.equal(isSafeExternalHttpsUrl('https://github.com/org/repo/releases?tab=1#notes'), true);
+  assert.equal(isSafeExternalHttpsUrl('https://example.com:443/notice'), true);
+  for (const bad of [
+    '',
+    'javascript:alert(1)',
+    'http://example.com/release',
+    'file:///etc/passwd',
+    'https://user:pass@example.com/r',
+    'https://example.com:8443/r',
+    'https://example.com:/r',
+    'https://example.com./r',
+    'https://example.com/a\u202Eb',
+    'https://example.com/a b',
+    'https://example.com\\evil',
+    'https://example.com/' + 'a'.repeat(2040),
+  ]) {
+    assert.equal(isSafeExternalHttpsUrl(bad), false, `应拒绝不安全外链: ${JSON.stringify(bad)}`);
+  }
+  const mergedUnsafe = mergeGuiUpdateWithFeed({
+    guiInfo: { currentVersion: '0.2.500', hasUpdate: true, latestVersion: '0.9.5', localBuild: false, htmlUrl: 'javascript:alert(1)' },
+    feedRelease: { version: '0.9.0', level: 'security', urgent: false, summary: 'fix', url: 'http://insecure.example.com/r' },
+  });
+  assert.equal(mergedUnsafe.releaseUrl, '', '非法 htmlUrl / release.url 须被前端纵深校验清零');
+
+  // ControlFeedSettingsCard 脏态防护、viaTunnel 依赖、清公钥保草稿与失败回滚复位
+  const cardSrc = fs.readFileSync(path.join(ROOT, 'client', 'src', 'components', 'ControlFeedSettingsCard.jsx'), 'utf8');
+  assert.ok(cardSrc.includes('const urlDirtyRef = useRef(false);'), '须声明 urlDirtyRef');
+  assert.ok(cardSrc.includes('const enabledDirtyRef = useRef(false);'), '须声明 enabledDirtyRef');
+  assert.ok(cardSrc.includes('urlDirtyRef.current = true;'), 'URL 输入 onChange 须标记 urlDirtyRef');
+  assert.ok(cardSrc.includes('enabledDirtyRef.current = true;'), '开关切换须标记 enabledDirtyRef');
+  assert.ok(/if\s*\(\s*!urlDirtyRef\.current\s*\)\s*\{\s*setUrlDraft\(urlVal\)/.test(cardSrc), '初始回包写 urlDraft 前须守卫 !urlDirtyRef.current');
+  assert.ok(/if\s*\(\s*!enabledDirtyRef\.current\s*\)\s*\{\s*setEnabled\(data\.enabled === true\)/.test(cardSrc), '初始回包写 enabled 前须守卫 !enabledDirtyRef.current');
+  assert.ok(cardSrc.includes('isControlFeedRestricted(remoteAuth)'), '设置卡须复用统一 isControlFeedRestricted');
   assert.ok(
-    /\[remoteAuth\?\.resolved,\s*remoteAuth\?\.viaTunnel,\s*remoteAuth\?\.isLocal,\s*remoteAuth\?\.accessProfile\]/.test(src),
+    /\[remoteAuth\?\.resolved,\s*remoteAuth\?\.viaTunnel,\s*remoteAuth\?\.isLocal,\s*remoteAuth\?\.accessProfile\]/.test(cardSrc),
     'useEffect 依赖数组须包含 remoteAuth?.viaTunnel',
   );
+  assert.ok(/handleClearPublicKey[\s\S]*preserveDrafts:\s*true/.test(cardSrc), '清公钥须保留未保存的 urlDraft');
+
+  // 其余 3 组件同样复用 isControlFeedRestricted，SidebarUpdateControl 重试下载按钮带 !blockPublicOneClick 守卫
+  for (const rel of [
+    'client/src/components/ControlFeedUpdateCard.jsx',
+    'client/src/components/HomePoetryBar.jsx',
+    'client/src/components/SidebarUpdateControl.jsx',
+  ]) {
+    const s = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.ok(s.includes('isControlFeedRestricted(remoteAuth)'), `${rel} 须统一复用 isControlFeedRestricted`);
+  }
+  const sidebarSrc = fs.readFileSync(path.join(ROOT, 'client', 'src', 'components', 'SidebarUpdateControl.jsx'), 'utf8');
+  assert.ok(sidebarSrc.includes('{!blockPublicOneClick && asset && ('), 'SidebarUpdateControl 重试下载按钮须带 !blockPublicOneClick 守卫');
 });
 
 console.log(`\ncheck-r377-control-push-updates: ${passed} passed, ${failed} failed`);

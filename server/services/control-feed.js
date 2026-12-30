@@ -6,12 +6,12 @@ import { readFileSync } from 'node:fs';
 import https from 'node:https';
 import net from 'node:net';
 import { homedir } from 'node:os';
+import { Transform } from 'node:stream';
 import zlib from 'node:zlib';
 import { broadcast } from '../broadcast.js';
 import {
   loadPrefs,
-  readControlFeedPrefsSync,
-  readControlFeedStateSync,
+  readControlFeedBundleSync,
   updatePrefs,
 } from '../routes/prefs.js';
 import { isBlockedIp } from '../utils/plugin-git-url.js';
@@ -98,9 +98,10 @@ function parseContentEncodings(headerVal) {
 }
 
 function createDecompressStream(encoding) {
-  if (encoding === 'gzip' || encoding === 'x-gzip') return zlib.createGunzip();
-  if (encoding === 'deflate') return zlib.createInflate();
-  if (encoding === 'br') return zlib.createBrotliDecompress();
+  const opts = { maxOutputLength: MAX_FEED_BYTES + 1 };
+  if (encoding === 'gzip' || encoding === 'x-gzip') return zlib.createGunzip(opts);
+  if (encoding === 'deflate') return zlib.createInflate(opts);
+  if (encoding === 'br') return zlib.createBrotliDecompress(opts);
   return null;
 }
 
@@ -301,7 +302,8 @@ export async function fetchFeedOverHttps(rawUrl, {
 
           const encodings = parseContentEncodings(res.headers?.['content-encoding']);
           const isCompressed = encodings.length > 0;
-          if (encodings.length > 2) {
+          // 静态 JSON 源仅允许单层压缩编码，拒绝双层/多层堆叠编码防中间流解压放大
+          if (encodings.length > 1) {
             finish({ ok: false, code: 'FEED_HTTP_ERROR' });
             return;
           }
@@ -322,40 +324,62 @@ export async function fetchFeedOverHttps(rawUrl, {
 
           const transferLimit = isCompressed ? MAX_COMPRESSED_TRANSFER_BYTES : MAX_FEED_BYTES;
           let transferBytes = 0;
-          res.on('data', (chunk) => {
-            if (settled) return;
-            transferBytes += chunk.length;
-            if (transferBytes > transferLimit) {
-              finish({ ok: false, code: 'FEED_TOO_LARGE' });
-            }
+          let resEnded = false;
+
+          res.on('end', () => {
+            resEnded = true;
           });
           res.on('error', () => {
             if (settled) return;
             finish(timedOut ? { ok: false, code: 'FEED_TIMEOUT' } : { ok: false, code: 'FEED_NETWORK_ERROR' });
           });
+          // 上游响应流提前异常断开时立即收口，无需等待 5s 总超时
+          res.on('close', () => {
+            if (settled) return;
+            if (res.complete === false || (!resEnded && res.complete !== true)) {
+              finish(timedOut ? { ok: false, code: 'FEED_TIMEOUT' } : { ok: false, code: 'FEED_NETWORK_ERROR' });
+            }
+          });
 
-          let outputStream = res;
-          if (isCompressed) {
-            // 按 Content-Encoding 声明逆序逐层解压（HTTP 规范最后编码最先解码）
-            const decoders = [];
-            for (let i = encodings.length - 1; i >= 0; i -= 1) {
-              const dec = createDecompressStream(encodings[i]);
-              if (!dec) {
-                for (const d of decoders) { try { d.destroy(); } catch {} }
-                finish({ ok: false, code: 'FEED_HTTP_ERROR' });
+          // 使用单一 Transform 流统计传输字节并保持背压，消除 res.on('data') 与 .pipe() 混用
+          const transferCounter = new Transform({
+            transform(chunk, _enc, cb) {
+              if (settled) {
+                cb();
                 return;
               }
-              decoders.push(dec);
-              activeStreams.push(dec);
-              dec.on('error', () => {
-                if (settled) return;
-                finish({ ok: false, code: 'FEED_INVALID_JSON' });
-              });
+              transferBytes += chunk.length;
+              if (transferBytes > transferLimit) {
+                finish({ ok: false, code: 'FEED_TOO_LARGE' });
+                cb();
+                return;
+              }
+              cb(null, chunk);
+            },
+          });
+          activeStreams.push(transferCounter);
+          transferCounter.on('error', () => {
+            if (settled) return;
+            finish(timedOut ? { ok: false, code: 'FEED_TIMEOUT' } : { ok: false, code: 'FEED_NETWORK_ERROR' });
+          });
+
+          let outputStream = res.pipe(transferCounter);
+          if (isCompressed) {
+            const dec = createDecompressStream(encodings[0]);
+            if (!dec) {
+              finish({ ok: false, code: 'FEED_HTTP_ERROR' });
+              return;
             }
-            for (const dec of decoders) {
-              outputStream.pipe(dec);
-              outputStream = dec;
-            }
+            activeStreams.push(dec);
+            dec.on('error', (err) => {
+              if (settled) return;
+              if (err?.code === 'ERR_BUFFER_TOO_LARGE' || err instanceof RangeError) {
+                finish({ ok: false, code: 'FEED_TOO_LARGE' });
+                return;
+              }
+              finish({ ok: false, code: 'FEED_INVALID_JSON' });
+            });
+            outputStream = outputStream.pipe(dec);
           }
 
           const outChunks = [];
@@ -410,6 +434,8 @@ export async function fetchFeedOverHttps(rawUrl, {
 // ── 服务状态机、防回放持久化与双定时器调度 ──────────────────────────────────
 
 let gen = 0;
+let prefsWriteSeq = 0;
+let latestCommittedWriteSeq = 0;
 let stopped = false;
 let bootedHomeDir = null;
 let prefsCache = null; // { enabled, customUrl, trustedPublicKey, dismissed }
@@ -463,8 +489,9 @@ function resolveSourceMeta(prefs) {
 function ensurePrefsLoadedSync() {
   const curHome = homedir();
   if (prefsCache === null || bootedHomeDir !== curHome) {
-    prefsCache = readControlFeedPrefsSync();
-    replayStateCache = readControlFeedStateSync();
+    const bundle = readControlFeedBundleSync();
+    prefsCache = bundle.prefs;
+    replayStateCache = bundle.state;
     if (bootedHomeDir !== null && bootedHomeDir !== curHome) {
       snapshot = null;
       lastErrorCode = null;
@@ -696,6 +723,7 @@ async function performFetch({ manual = false, nowMs = null } = {}) {
       lastErrorCode = null;
       backoffIndex = 0;
 
+      if (stopped || currentGen !== gen) return;
       await writePublicDiskCache(CACHE_NAMESPACE, CACHE_KEY, {
         sourceUrlHash: meta.sourceUrlHash,
         pubKeyHash: meta.pubKeyHash,
@@ -703,7 +731,22 @@ async function performFetch({ manual = false, nowMs = null } = {}) {
         rawText: fetched.rawText,
       }).catch(() => false);
 
-      if (stopped || currentGen !== gen) return;
+      // 若写盘期间源/配置代次已变更，核查磁盘避免旧源缓存残留，同时绝不误删新源已落盘缓存
+      if (currentGen !== gen) {
+        const curMeta = resolveSourceMeta(prefsCache);
+        const sameTarget = curMeta.sourceUrlHash === meta.sourceUrlHash && curMeta.pubKeyHash === meta.pubKeyHash;
+        if (!sameTarget) {
+          const checkDisk = await readPublicDiskCache(CACHE_NAMESPACE, CACHE_KEY).catch(() => null);
+          if (
+            checkDisk?.data?.sourceUrlHash === meta.sourceUrlHash
+            && checkDisk?.data?.pubKeyHash === meta.pubKeyHash
+          ) {
+            await deletePublicDiskCache(CACHE_NAMESPACE, CACHE_KEY).catch(() => false);
+          }
+        }
+        return;
+      }
+      if (stopped) return;
       scheduleFetchTimer(SUCCESS_INTERVAL_MS, currentGen);
       scheduleMidnightTimer(currentGen);
       emitFeedUpdated(savedAt);
@@ -762,13 +805,16 @@ export async function bootControlFeed() {
         replayCheck: getReplayCheckFor(meta, replayStateCache),
       });
       if (verified.ok) {
+        const rawSavedAt = typeof savedAt === 'number' && Number.isFinite(savedAt) && savedAt > 0
+          ? savedAt
+          : cached.savedAt;
         snapshot = {
           sourceUrlHash,
           pubKeyHash,
           rawText,
           payload: verified.payload,
           payloadHash: verified.payloadHash,
-          fetchedAt: typeof savedAt === 'number' && Number.isFinite(savedAt) ? savedAt : cached.savedAt,
+          fetchedAt: Math.min(rawSavedAt, nowMs),
         };
         hasAttemptedFetch = true;
         lastErrorCode = null;
@@ -977,7 +1023,11 @@ export async function updateControlFeedPrefs(body) {
     nextPubKeyNormalized = pk.normalized;
   }
 
-  // 先递增代数并中止旧在飞请求，防止旧拉取在等锁期间回写
+  // 先记录既有定时器状态，递增代数并中止旧在飞请求，防止旧拉取在等锁期间回写
+  const prevPrefsSnapshot = ensurePrefsLoadedSync();
+  const prevMetaSnapshot = resolveSourceMeta(prevPrefsSnapshot);
+  const hadScheduledTimers = Boolean(fetchTimer || midnightTimer);
+
   gen += 1;
   const expectedGen = gen;
   clearAllTimers();
@@ -986,9 +1036,13 @@ export async function updateControlFeedPrefs(body) {
   let savedPrefs = null;
   let savedReplayState = null;
   let sourceOrKeyChanged = false;
+  let commitSeq = 0;
 
   try {
     await updatePrefs((diskPrefs) => {
+      if (stopped) {
+        throw new ControlFeedRouteError(500, 'STORAGE_WRITE_FAILED', '服务正在关闭，无法保存配置');
+      }
       const cur = normalizeControlFeedPrefs(diskPrefs.controlFeed);
       const finalPubKey = hasPubKeyField ? nextPubKeyNormalized : cur.trustedPublicKey;
       sourceOrKeyChanged = (nextCustomUrl !== cur.customUrl) || (finalPubKey !== cur.trustedPublicKey);
@@ -1014,13 +1068,38 @@ export async function updateControlFeedPrefs(body) {
       } else {
         savedReplayState = normalizeControlFeedState(diskPrefs.controlFeedState);
       }
+
+      commitSeq = ++prefsWriteSeq;
+      latestCommittedWriteSeq = commitSeq;
     });
   } catch {
+    // 写盘失败且本请求仍为最新代次时，恢复既有合法配置的定时器，避免失败写盘永久杀死轮询
+    if (!stopped && expectedGen === gen && prevPrefsSnapshot.enabled && prevMetaSnapshot.configured && hadScheduledTimers) {
+      scheduleMidnightTimer(expectedGen);
+      const recoveryDelay = snapshot
+        ? Math.max(1000, SUCCESS_INTERVAL_MS - Math.max(0, Date.now() - snapshot.fetchedAt))
+        : BACKOFF_STEPS_MS[Math.min(backoffIndex, BACKOFF_STEPS_MS.length - 1)];
+      scheduleFetchTimer(recoveryDelay, expectedGen);
+    }
     throw new ControlFeedRouteError(500, 'STORAGE_WRITE_FAILED', '保存配置失败，请重试');
   }
 
+  // 并发 PUT 守卫：若等锁期间已被更新的 PUT 替代或服务停服，旧代次直接早退，
+  // 绝不覆写内存缓存、绝不删新源磁盘缓存、绝不清空新定时器
+  if (stopped || expectedGen !== gen) {
+    return {
+      ok: true,
+      enabled: savedPrefs.enabled,
+      customUrl: savedPrefs.customUrl,
+      hasTrustedPublicKey: Boolean(savedPrefs.trustedPublicKey),
+      customUrlMasked: false,
+    };
+  }
+
   bootedHomeDir = homedir();
-  prefsCache = savedPrefs;
+  if (commitSeq === latestCommittedWriteSeq) {
+    prefsCache = savedPrefs;
+  }
   replayStateCache = savedReplayState;
   lastFetchStartedAt = 0;
   backoffIndex = 0;
@@ -1033,13 +1112,23 @@ export async function updateControlFeedPrefs(body) {
   }
   if (sourceOrKeyChanged) {
     await deletePublicDiskCache(CACHE_NAMESPACE, CACHE_KEY).catch(() => false);
+    if (stopped || expectedGen !== gen) {
+      return {
+        ok: true,
+        enabled: savedPrefs.enabled,
+        customUrl: savedPrefs.customUrl,
+        hasTrustedPublicKey: Boolean(savedPrefs.trustedPublicKey),
+        customUrlMasked: false,
+      };
+    }
   }
 
-  if (!stopped && expectedGen === gen && savedPrefs.enabled && meta.configured) {
+  if (savedPrefs.enabled && meta.configured) {
     scheduleMidnightTimer(expectedGen);
     // 异步后台触发一次拉取，不阻塞 PUT 响应
     void performFetch({ manual: false });
   } else {
+    // 仅在确认仍为最新代次且已关闭或未配置时清理定时器
     clearAllTimers();
   }
 
@@ -1076,19 +1165,28 @@ export async function dismissControlFeedItem(rawId) {
 
   let nextDismissed = null;
   let nextPrefs = null;
+  let commitSeq = 0;
   try {
     await updatePrefs((diskPrefs) => {
+      if (stopped) {
+        throw new ControlFeedRouteError(500, 'STORAGE_WRITE_FAILED', '服务正在关闭，无法保存已读状态');
+      }
       const cur = normalizeControlFeedPrefs(diskPrefs.controlFeed);
       nextDismissed = applyDismissKey(cur.dismissed, parsed.key);
       nextPrefs = { ...cur, dismissed: nextDismissed };
       diskPrefs.controlFeed = nextPrefs;
+      commitSeq = ++prefsWriteSeq;
+      latestCommittedWriteSeq = commitSeq;
     });
   } catch {
     throw new ControlFeedRouteError(500, 'STORAGE_WRITE_FAILED', '保存已读状态失败，请重试');
   }
 
-  bootedHomeDir = homedir();
-  prefsCache = nextPrefs;
+  // 仅当本次落盘仍是最新提交序号时才同步内存 prefsCache，防止并发 PUT 期间旧 dismiss 倒退配置
+  if (!stopped && commitSeq === latestCommittedWriteSeq) {
+    bootedHomeDir = homedir();
+    prefsCache = nextPrefs;
+  }
   emitFeedUpdated(Date.now());
   return {
     ok: true,
@@ -1120,6 +1218,8 @@ export function setControlFeedFetchImplForTests(fn = null) {
 
 export function resetControlFeedForTests() {
   gen += 1;
+  prefsWriteSeq = 0;
+  latestCommittedWriteSeq = 0;
   stopped = false;
   bootedHomeDir = null;
   prefsCache = null;

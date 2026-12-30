@@ -7,6 +7,7 @@ import { isImeReactKeydown } from '../utils/imeGuard.js';
 import { useStore } from '../stores/sessionStore.js';
 import {
   applyControlFeedSnapshot,
+  isControlFeedRestricted,
   loadControlFeed,
   useControlFeed,
 } from '../hooks/useControlFeed.js';
@@ -54,7 +55,7 @@ export function ControlFeedSettingsCard() {
   const urlInputId = useId();
   const pubKeyInputId = useId();
   const remoteAuth = useStore((s) => s.remoteAuth);
-  const isRestricted = remoteAuth?.resolved !== true || remoteAuth.viaTunnel === true || remoteAuth.isLocal !== true;
+  const isRestricted = isControlFeedRestricted(remoteAuth);
 
   const { feed, refreshing, refresh } = useControlFeed();
 
@@ -88,7 +89,7 @@ export function ControlFeedSettingsCard() {
       return undefined;
     }
     let cancelled = false;
-    const restrictedNow = remoteAuth?.resolved !== true || remoteAuth.viaTunnel === true || remoteAuth.isLocal !== true;
+    const restrictedNow = isControlFeedRestricted(remoteAuth);
     if (restrictedNow) {
       urlDirtyRef.current = false;
       enabledDirtyRef.current = false;
@@ -180,6 +181,7 @@ export function ControlFeedSettingsCard() {
       { preserveDrafts: true },
     );
     if (!ok && mountedRef.current) {
+      enabledDirtyRef.current = false;
       setEnabled(!nextEnabled);
     }
   };
@@ -199,11 +201,14 @@ export function ControlFeedSettingsCard() {
 
   const handleClearPublicKey = async () => {
     if (isRestricted || saving) return;
-    await submitPrefs({
-      enabled,
-      customUrl: savedUrl,
-      trustedPublicKey: '',
-    });
+    await submitPrefs(
+      {
+        enabled,
+        customUrl: savedUrl,
+        trustedPublicKey: '',
+      },
+      { preserveDrafts: true },
+    );
   };
 
   const handleRefresh = async () => {
