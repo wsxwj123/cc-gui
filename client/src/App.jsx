@@ -2458,8 +2458,9 @@ async function closePaneGuarded(i) {
     st.closePane(i);
     return;
   }
-  const hasOtherEmptyPane = !sid && visiblePanes.some((other, idx) => idx !== i && !other?.sessionId);
-  const hasOrphanPendingPerm = !sid && !hasOtherEmptyPane
+  const isDraftPane = Boolean(sess) && !sid;
+  const hasOtherDraftPane = isDraftPane && visiblePanes.some((other, idx) => idx !== i && Boolean(other) && !other.sessionId);
+  const hasOrphanPendingPerm = isDraftPane && !hasOtherDraftPane
     && (st.pendingPermissions || []).some((p) => !p?.sessionId);
   const busy = (Boolean(sid) && !hasOtherVisibleHost && (
     Boolean(st.isSessionLiveRunning?.(sid)) || hasPendingPermForSid
@@ -14931,7 +14932,7 @@ ${statsScopeLabel}`;
               const st = useStore.getState();
               const curPaneId = st.paneIds?.[tabIndex];
               if ((st.paneCount || 1) > 1 && curPaneId && st.subagentSplitPaneIds?.[curPaneId]) {
-                st.closePane(tabIndex);
+                void closePaneGuarded(tabIndex);
               } else {
                 st.setViewingAgent(tabIndex, null);
               }

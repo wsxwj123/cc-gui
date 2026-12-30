@@ -69,10 +69,8 @@ check('R355-02: pickDailyPoetry 同自然日确定性一致、连续 4 天 >= 3 
   assert.match(barSrc, /visibilitychange/, '回到前台须监听 visibilitychange 立即校准自然日');
 });
 
-check('R355-03: 侧栏操作组实底覆盖全部主题/glass-classic/内置皮肤（grand-line & nerv-eva）与第三方皮肤兜底且具渐隐遮罩', () => {
+check('R355-03: 侧栏操作组实底覆盖全部主题/glass-classic/全量 5 套内置皮肤与第三方皮肤兜底且具渐隐遮罩', () => {
   const css = read('client/src/index.css');
-  const glCss = read('client/src/builtin-skins/grand-line/skin.css');
-  const evaCss = read('client/src/builtin-skins/nerv-eva/skin.css');
 
   assert.match(css, /--cgui-sidebar-base-solid:\s*var\(--color-canvas-warm\);/, '须定义 --cgui-sidebar-base-solid 实底基准变量');
   assert.match(css, /--cgui-sidebar-active-solid:\s*var\(--cgui-sidebar-active\);/, '须定义 --cgui-sidebar-active-solid 选中实底变量');
@@ -87,10 +85,23 @@ check('R355-03: 侧栏操作组实底覆盖全部主题/glass-classic/内置皮�
   assert.equal(/:root\[data-cgui-skin\]\s+\.sidebar-item\.active\s+\[data-cgui="session-actions"\]\s*[,{]/.test(css), false, '不得对自定义皮肤选中态做与 .cgui-cds-soft 冲突的独立覆写');
   assert.match(css, /\.sidebar-item\s+\[data-cgui="session-actions"\]::before\s*\{[\s\S]*?linear-gradient/, '操作组左侧须含渐隐遮罩');
 
-  for (const [name, skinCss] of [['grand-line', glCss], ['nerv-eva', evaCss]]) {
-    assert.match(skinCss, /--cgui-sidebar-base-solid:\s*#[0-9a-fA-F]{6};/, `${name} 须定义 100% 实色 --cgui-sidebar-base-solid`);
-    assert.match(skinCss, /--cgui-sidebar-hover-solid:\s*#[0-9a-fA-F]{6};/, `${name} 须定义 100% 实色 --cgui-sidebar-hover-solid`);
-    assert.match(skinCss, /--cgui-sidebar-active-solid:\s*#[0-9a-fA-F]{6};/, `${name} 须定义 100% 实色 --cgui-sidebar-active-solid`);
+  // 遍历全量 builtin-skins/*/skin.css：每套内置皮肤须声明 100% 不透明实色 --cgui-sidebar-base-solid 与 --cgui-sidebar-hover-solid（有暗色侧栏覆写时同步覆盖暗色）
+  const skinsRoot = path.join(root, 'client', 'src', 'builtin-skins');
+  const skinDirs = fs.readdirSync(skinsRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort();
+  assert.ok(skinDirs.length >= 5, `内置皮肤数量应 >= 5，实得 ${skinDirs.length}`);
+  for (const name of skinDirs) {
+    const skinCss = read(`client/src/builtin-skins/${name}/skin.css`);
+    const baseMatches = skinCss.match(/--cgui-sidebar-base-solid:\s*#[0-9a-fA-F]{6};/g) || [];
+    const hoverMatches = skinCss.match(/--cgui-sidebar-hover-solid:\s*#[0-9a-fA-F]{6};/g) || [];
+    const activeMatches = skinCss.match(/--cgui-sidebar-active-solid:\s*#[0-9a-fA-F]{6};/g) || [];
+    assert.ok(baseMatches.length >= 1, `${name} 须定义 100% 实色 --cgui-sidebar-base-solid`);
+    assert.ok(hoverMatches.length >= 1, `${name} 须定义 100% 实色 --cgui-sidebar-hover-solid`);
+    assert.ok(activeMatches.length >= 1, `${name} 须定义 100% 实色 --cgui-sidebar-active-solid`);
+    const hasDarkSidebarBlock = /:root\[data-theme="dark"\][^{]*\[data-cgui="sidebar"\]\s*\{/.test(skinCss);
+    if (hasDarkSidebarBlock) {
+      assert.ok(baseMatches.length >= 2, `${name} 存在暗色侧栏覆写，须同时提供浅/暗两态 --cgui-sidebar-base-solid`);
+      assert.ok(hoverMatches.length >= 2, `${name} 存在暗色侧栏覆写，须同时提供浅/暗两态 --cgui-sidebar-hover-solid`);
+    }
   }
 });
 
@@ -106,13 +117,13 @@ check('R355-05: FileChangesPanel 剥除前导 ./、带目录未命中禁跨目�
   assert.match(fnBlock, /const hasDirHint = targetFp\.includes\('\/'\) \|\| targetRel\.includes\('\/'\);/, '须检测调用方是否携带目录路径');
   assert.match(fnBlock, /if\s*\(targetFp\)\s*\{\s*hits\s*=\s*fileItems\.filter\(/, '第 1 级须按绝对路径 targetFp 精确匹配');
   assert.match(fnBlock, /if\s*\(hits\.length === 0 && targetRel\)/, '第 2 级须按相对路径 targetRel 降级');
-  assert.match(fnBlock, /if\s*\(hits\.length === 0 && targetName\)/, '第 3 级须按文件名 targetName 兜底');
-  assert.match(fnBlock, /if\s*\(hasDirHint\)\s*return cf === targetName;/, '带目录目标未命中时严禁用 endsWith 跨目录误展');
+  assert.match(fnBlock, /if\s*\(targetFp\.includes\('\/'\)\)\s*return cf === targetRel;/, '根目录带绝对路径未命中时第 2 级严禁用 endsWith 跨入子目录');
+  assert.match(fnBlock, /if\s*\(hits\.length === 0 && targetName && !hasDirHint\)/, '带目录目标前两级未命中时第 3 级严禁降级误匹配裸名或跨目录');
   assert.match(fnBlock, /groupByTurn\(hits\)\[0\]\?\.items\?\.\[0\]/, '跨多回合须按 groupByTurn 倒序选界面最顶一条滚动');
   assert.match(fnBlock, /scroll:\s*key === topScrollKey/, '同文件多条命中仅最顶一条触发 scrollIntoView');
   assert.match(src, /if\s*\(forceExpandScroll\)\s*\{\s*try\s*\{\s*itemRef\.current\?\.scrollIntoView/, 'ChangeItem 须按 forceExpandScroll 控制是否滚动');
 
-  // 行为级核验：带目录目标 a/index.js 在列表仅含 b/index.js 时绝不跨目录误展；仅给裸文件名 index.js 时允许匹配
+  // 行为级核验：堵死两处跨目录降级误展反例 + 保留裸文件名兜底
   const norm = (p) => String(p || '').replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '').toLowerCase();
   const runMatch = (target, files) => {
     const targetFp = norm(target.filePath);
@@ -121,11 +132,17 @@ check('R355-05: FileChangesPanel 剥除前导 ./、带目录未命中禁跨目�
     const hasDirHint = targetFp.includes('/') || targetRel.includes('/');
     let hits = [];
     if (targetFp) hits = files.filter((f) => norm(f) === targetFp);
-    if (hits.length === 0 && targetRel) hits = files.filter((f) => { const cf = norm(f); return cf === targetRel || cf.endsWith(`/${targetRel}`); });
-    if (hits.length === 0 && targetName) {
+    if (hits.length === 0 && targetRel) {
       hits = files.filter((f) => {
         const cf = norm(f);
-        if (hasDirHint) return cf === targetName;
+        if (targetRel.includes('/')) return cf === targetRel || cf.endsWith(`/${targetRel}`);
+        if (targetFp.includes('/')) return cf === targetRel;
+        return cf === targetRel || cf.endsWith(`/${targetRel}`);
+      });
+    }
+    if (hits.length === 0 && targetName && !hasDirHint) {
+      hits = files.filter((f) => {
+        const cf = norm(f);
         return cf === targetName || cf.endsWith(`/${targetName}`);
       });
     }
@@ -135,6 +152,16 @@ check('R355-05: FileChangesPanel 剥除前导 ./、带目录未命中禁跨目�
     runMatch({ filePath: '/ws/a/index.js', relPath: 'a/index.js', fileName: 'index.js' }, ['/ws/b/index.js']),
     [],
     '带目录目标 a/index.js 在列表仅含 b/index.js 时绝不得跨目录误展',
+  );
+  assert.deepEqual(
+    runMatch({ filePath: '/ws/app.js', relPath: 'app.js', fileName: 'app.js' }, ['/ws/sub/app.js']),
+    [],
+    '反例 1：根目录目标 /ws/app.js 在列表仅含 /ws/sub/app.js 时绝不得跨入子目录误展',
+  );
+  assert.deepEqual(
+    runMatch({ filePath: '/ws/a/app.js', relPath: 'a/app.js', fileName: 'app.js' }, ['app.js']),
+    [],
+    '反例 2：子目录目标 /ws/a/app.js 在列表仅含根目录裸名 app.js 时绝不得误展',
   );
   assert.deepEqual(
     runMatch({ filePath: '', relPath: '', fileName: 'index.js' }, ['/ws/b/index.js']),
@@ -225,9 +252,13 @@ check('R355-09/10/11: 分屏均分、同会话刷新保专开标记、分屏打�
   assert.equal(/runningCwds/.test(guardBlock), false, 'closePaneGuarded 不得再按 runningCwds 判忙');
   assert.match(guardBlock, /isSessionLiveRunning/, 'closePaneGuarded 须按 sessionId 调用 isSessionLiveRunning');
   assert.match(guardBlock, /if \(isSubagentSplit && \(hasOtherVisibleHost \|\| !hasPendingPermForSid\)\)/, '专开子代理分屏仅在母会话可见或无待处理授权时免确认直关');
+  assert.match(guardBlock, /const isDraftPane = Boolean\(sess\) && !sid;/, 'closePaneGuarded 须严格区分草稿窗格与纯空 HomeState 窗格');
+  assert.match(guardBlock, /const hasOtherDraftPane = isDraftPane && visiblePanes\.some\(/, '草稿孤儿授权仅被其他草稿窗格豁免，不得被纯空窗格豁免');
   assert.match(guardBlock, /hasOrphanPendingPerm/, '新建草稿首轮无 sessionId 且存在孤儿待处理授权时须触发确认');
   assert.match(guardBlock, /idx >= 0 && idx < \(st2\.paneCount \|\| 1\)/, 'closePaneGuarded await 后须校验 idx < paneCount 防越界');
-  assert.match(app, /st\.subagentSplitPaneIds\?\.\[curPaneId\][\s\S]{0,120}st\.closePane\(tabIndex\)/, 'SubagentView onBack 须一次性关闭专开子代理分屏');
+  assert.match(app, /st\.subagentSplitPaneIds\?\.\[curPaneId\][\s\S]{0,120}void closePaneGuarded\(tabIndex\)/, 'SubagentView onBack 须经 closePaneGuarded 关闭专开子代理分屏防止丢弃最后授权卡');
+  const subView = read('client/src/components/SubagentView.jsx');
+  assert.match(subView, /isDedicatedSplit \? '关闭子代理分屏' : '返回母会话'/, 'SubagentView 专开分屏关闭按钮须区分文案「关闭子代理分屏」');
 });
 
 check('R355-12/13/14: 单行思考键盘直通、双层向上抽屉滚动可拖+移动不越界、后台任务整行展开', () => {

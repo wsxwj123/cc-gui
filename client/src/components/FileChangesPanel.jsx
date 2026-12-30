@@ -601,13 +601,14 @@ export function FileChangesPanel({ sessionId, projectHash }) {
     if (hits.length === 0 && targetRel) {
       hits = fileItems.filter((c) => {
         const cf = norm(c.file);
+        if (targetRel.includes('/')) return cf === targetRel || cf.endsWith(`/${targetRel}`);
+        if (targetFp.includes('/')) return cf === targetRel;
         return cf === targetRel || cf.endsWith(`/${targetRel}`);
       });
     }
-    if (hits.length === 0 && targetName) {
+    if (hits.length === 0 && targetName && !hasDirHint) {
       hits = fileItems.filter((c) => {
         const cf = norm(c.file);
-        if (hasDirHint) return cf === targetName;
         return cf === targetName || cf.endsWith(`/${targetName}`);
       });
     }

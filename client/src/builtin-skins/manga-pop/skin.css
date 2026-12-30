@@ -51,11 +51,23 @@ body[data-cgui-manga-pop] [data-cgui="topbar"] button:hover {
 /* 分镜粗框侧栏与弹跳硬阴影按钮（仅作用于快捷面板瓷砖，不误伤「更多」轻按钮） */
 body[data-cgui-manga-pop] [data-cgui="sidebar"] {
   background: #fffce6 !important;
+  --cgui-sidebar-base-solid: #fffce6;
+  --cgui-sidebar-hover-solid: #f1eed9;
+  --cgui-sidebar-active: #e8e5d1;
+  --cgui-sidebar-active-solid: #e8e5d1;
   border-right: 2px solid var(--mg-ink);
 }
 :root[data-theme="dark"] body[data-cgui-manga-pop] [data-cgui="sidebar"],
 :root[data-theme="auto"]:where([data-theme-system="dark"]) body[data-cgui-manga-pop] [data-cgui="sidebar"] {
   background: #18181d !important;
+  --cgui-sidebar-base-solid: #18181d;
+  --cgui-sidebar-hover-solid: #29292e;
+  --cgui-sidebar-active: #313137;
+  --cgui-sidebar-active-solid: #313137;
+}
+body[data-cgui-manga-pop] [data-cgui="sidebar"] .sidebar-item [data-cgui="session-actions"] {
+  background-color: var(--cgui-session-act-bg);
+  background-image: none;
 }
 body[data-cgui-manga-pop] [data-cgui="sidebar"] [data-cgui="panel-dock"] button[aria-pressed] {
   background: #ffffff;
