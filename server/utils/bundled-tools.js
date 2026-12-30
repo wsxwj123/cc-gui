@@ -347,6 +347,7 @@ function hasPartialMarker(runtimeDir, readdirFn = fs.readdirSync) {
 export function resolveBundledRuntimeInfo({
   resourcesDir = undefined,
   repoRoot = undefined,
+  execPath = process.execPath,
   platform = process.platform,
   lstatFn = fs.lstatSync,
   realpathFn = fs.realpathSync,
@@ -356,11 +357,11 @@ export function resolveBundledRuntimeInfo({
   const pathApi = pathModuleFor(platform);
   const { anchorDir, isPackaged, candidates } = defaultAnchorAndCandidates({ resourcesDir, repoRoot, platform });
 
-  for (const relSegs of candidates) {
-    const dirPath = pathApi.join(anchorDir, ...relSegs);
+  const inspectCandidate = (candAnchor, relSegs, packagedFlag) => {
+    const dirPath = pathApi.join(candAnchor, ...relSegs);
     const lst = lstatSafe(dirPath, lstatFn);
-    if (!lst) continue;
-    const dirCheck = verifyPathChainFromAnchor(anchorDir, relSegs, {
+    if (!lst) return null;
+    const dirCheck = verifyPathChainFromAnchor(candAnchor, relSegs, {
       platform,
       lstatFn,
       realpathFn,
@@ -373,11 +374,11 @@ export function resolveBundledRuntimeInfo({
         partial: false,
         status: 'invalid',
         reason: dirCheck.reason,
-        anchorDir,
+        anchorDir: candAnchor,
         runtimeDir: null,
         runtimeRelSegs: relSegs,
         manifest: null,
-        isPackaged,
+        isPackaged: packagedFlag,
       };
     }
 
@@ -389,15 +390,15 @@ export function resolveBundledRuntimeInfo({
         partial: true,
         status: 'partial',
         reason: 'partial_runtime',
-        anchorDir,
+        anchorDir: candAnchor,
         runtimeDir: dirCheck.realPath,
         runtimeRelSegs: relSegs,
         manifest: null,
-        isPackaged,
+        isPackaged: packagedFlag,
       };
     }
 
-    const mRes = readAndValidateManifest(anchorDir, relSegs, { platform, lstatFn, realpathFn, readFileFn });
+    const mRes = readAndValidateManifest(candAnchor, relSegs, { platform, lstatFn, realpathFn, readFileFn });
     if (!mRes.ok) {
       return {
         available: true,
@@ -405,11 +406,11 @@ export function resolveBundledRuntimeInfo({
         partial: false,
         status: 'invalid',
         reason: mRes.reason,
-        anchorDir,
+        anchorDir: candAnchor,
         runtimeDir: dirCheck.realPath,
         runtimeRelSegs: relSegs,
         manifest: null,
-        isPackaged,
+        isPackaged: packagedFlag,
       };
     }
 
@@ -419,12 +420,33 @@ export function resolveBundledRuntimeInfo({
       partial: false,
       status: 'ready',
       reason: null,
-      anchorDir,
+      anchorDir: candAnchor,
       runtimeDir: dirCheck.realPath,
       runtimeRelSegs: relSegs,
       manifest: mRes.manifest,
-      isPackaged,
+      isPackaged: packagedFlag,
     };
+  };
+
+  for (const relSegs of candidates) {
+    const found = inspectCandidate(anchorDir, relSegs, isPackaged);
+    if (found) return found;
+  }
+
+  // r360: 若默认资源根与仓库根均无 bundled-runtime，且调用方未显式覆写目录，
+  // 检查当前 Node 进程自身是否正由某个合法 bundled-runtime/bin/node 启动（零环境变量，走同源锚点与清单校验）。
+  if (resourcesDir === undefined && repoRoot === undefined && typeof execPath === 'string' && execPath) {
+    const cleanExec = stripWin32LongPrefix(execPath);
+    const binDir = pathApi.dirname(cleanExec);
+    if (normCase(pathApi.basename(binDir), platform) === 'bin') {
+      const rtDir = pathApi.dirname(binDir);
+      const rtName = pathApi.basename(rtDir);
+      const execAnchor = pathApi.dirname(rtDir);
+      if (rtName && execAnchor && execAnchor !== rtDir && lstatSafe(pathApi.join(rtDir, 'manifest.json'), lstatFn)) {
+        const found = inspectCandidate(execAnchor, [rtName], false);
+        if (found) return found;
+      }
+    }
   }
 
   return {
@@ -441,13 +463,40 @@ export function resolveBundledRuntimeInfo({
   };
 }
 
+const MAX_UNIX_NPM_WRAPPER_BYTES = 64 * 1024;
+
+/** r360: 校验非 Windows 随包 bin/npm、bin/npx 是否为完好实体 #!/bin/sh 包装脚本（非软链、非解引用残骸）。 */
+export function isValidUnixNpmWrapper(filePath, {
+  toolName = null,
+  lstatFn = fs.lstatSync,
+  readFileFn = fs.readFileSync,
+} = {}) {
+  const lst = lstatSafe(filePath, lstatFn);
+  if (!lst || lst.isSymbolicLink() || !lst.isFile() || lst.size <= 0 || lst.size > MAX_UNIX_NPM_WRAPPER_BYTES) return false;
+  if ((lst.mode & 0o111) === 0) return false;
+  let head = '';
+  try {
+    const raw = readFileFn(filePath);
+    head = (Buffer.isBuffer(raw) ? raw.subarray(0, 4096).toString('utf8') : String(raw).slice(0, 4096));
+  } catch {
+    return false;
+  }
+  if (/require\s*\(\s*['"]\.\.\/lib\/cli\.js['"]\s*\)/.test(head)) return false;
+  if (!/^#!\/bin\/sh(?:\r?\n|$)/.test(head)) return false;
+  const expectedName = toolName || path.posix.basename(String(filePath));
+  if (expectedName === 'npm' || expectedName === 'npx') {
+    return head.includes(`../lib/node_modules/npm/bin/${expectedName}-cli.js`);
+  }
+  return /\.\.\/lib\/node_modules\/npm\/bin\/(?:npm|npx)-cli\.js/.test(head);
+}
+
 function validateSingleBundledTool(info, toolName, {
   platform = process.platform,
   lstatFn = fs.lstatSync,
   realpathFn = fs.realpathSync,
   readlinkFn = fs.readlinkSync,
+  readFileFn = fs.readFileSync,
 } = {}) {
-  const pathApi = pathModuleFor(platform);
   const win = platform === 'win32';
   const relFn = Object.hasOwn(TOOL_REL_MAP, toolName) ? TOOL_REL_MAP[toolName] : null;
   if (!relFn || !info?.available || !info.runtimeDir || !info.runtimeRelSegs) return null;
@@ -456,16 +505,43 @@ function validateSingleBundledTool(info, toolName, {
   const rel = relFn(win);
   if (!rel) return null;
   const relParts = rel.split('/');
-  const allowNpmLink = !win && (toolName === 'npm' || toolName === 'npx')
-    ? pathApi.join(info.runtimeDir, 'lib', 'node_modules', 'npm')
-    : null;
+
+  if (!win && (toolName === 'npm' || toolName === 'npx')) {
+    const check = verifyPathChainFromAnchor(info.anchorDir, [...info.runtimeRelSegs, ...relParts], {
+      platform,
+      lstatFn,
+      realpathFn,
+      readlinkFn,
+      expectExecutable: true,
+    });
+    if (!check.ok || !isValidUnixNpmWrapper(check.realPath, { toolName, lstatFn, readFileFn })) {
+      return { ok: false, reason: 'broken_npm_wrapper', path: null };
+    }
+    const cliCheck = verifyPathChainFromAnchor(
+      info.anchorDir,
+      [...info.runtimeRelSegs, 'lib', 'node_modules', 'npm', 'bin', `${toolName}-cli.js`],
+      { platform, lstatFn, realpathFn },
+    );
+    if (!cliCheck.ok) {
+      return { ok: false, reason: 'broken_npm_wrapper', path: null };
+    }
+    const meta = Object.hasOwn(info.manifest.tools, 'node') ? info.manifest.tools.node : null;
+    return {
+      ok: true,
+      path: check.realPath,
+      version: info.manifest.npmVersion || meta?.version || null,
+      license: meta?.license || null,
+      emulated: Boolean(meta?.emulated),
+      source: 'bundled',
+      bundled: true,
+    };
+  }
 
   const check = verifyPathChainFromAnchor(info.anchorDir, [...info.runtimeRelSegs, ...relParts], {
     platform,
     lstatFn,
     realpathFn,
     readlinkFn,
-    allowTerminalRelativeSymlinkRoot: allowNpmLink,
     expectExecutable: !win,
   });
   if (!check.ok) return { ok: false, reason: check.reason, path: null };
@@ -482,6 +558,69 @@ function validateSingleBundledTool(info, toolName, {
     emulated: Boolean(meta?.emulated),
     source: 'bundled',
     bundled: true,
+  };
+}
+
+/**
+ * r360: 检查非 Windows 随包 bin/ 目录的健康状态；若 bin/npm 或 bin/npx 存在且受损（如旧装机包解引用残骸），
+ * 判定 safeForPathPrepend: false，令 PATH 将其降级至末尾，避免遮蔽系统健康 npx 同时保留无系统 uv 机器上的随包 uvx 兜底。
+ */
+export function inspectBundledBinDirHealth(info, opts = {}) {
+  const platform = opts.platform || process.platform;
+  if (platform === 'win32') return { safeForPathPrepend: true, reason: null };
+  if (!info?.valid || info.partial || !info.runtimeDir || !info.runtimeRelSegs) {
+    return { safeForPathPrepend: false, reason: info?.reason || 'runtime_unavailable' };
+  }
+  const pathApi = pathModuleFor(platform);
+  const lstatFn = opts.lstatFn || fs.lstatSync;
+  for (const toolName of ['npm', 'npx']) {
+    const p = pathApi.join(info.runtimeDir, 'bin', toolName);
+    if (!lstatSafe(p, lstatFn)) continue;
+    const chk = validateSingleBundledTool(info, toolName, { ...opts, platform });
+    if (!chk?.ok) {
+      return { safeForPathPrepend: false, reason: chk?.reason || 'broken_npm_wrapper', brokenTool: toolName };
+    }
+  }
+  return { safeForPathPrepend: true, reason: null };
+}
+
+/**
+ * r360: Windows 随包 node.exe + {npx,npm}-cli.js 锚定解析（零 cmd.exe，支持含空格与 & 的路径）。
+ */
+export function resolveBundledNpmCliScript(toolName, opts = {}) {
+  if (toolName !== 'npx' && toolName !== 'npm') return null;
+  const platform = opts.platform || process.platform;
+  if (platform !== 'win32') return null;
+  const env = opts.env || process.env;
+  const execPath = opts.execPath || process.execPath;
+  const info = opts._runtimeInfo || resolveBundledRuntimeInfo({ ...opts, platform });
+  if (!info.valid || info.partial || !info.runtimeDir || !info.runtimeRelSegs) return null;
+
+  const nodeCheck = validateSingleBundledTool(info, 'node', { ...opts, platform });
+  if (!nodeCheck?.ok) return null;
+  const fb = isBundledNodeFallbackActive({
+    env,
+    execPath,
+    bundledNodePath: nodeCheck.path,
+    platform,
+  });
+  if (fb.active) return null;
+
+  const cliCheck = verifyPathChainFromAnchor(
+    info.anchorDir,
+    [...info.runtimeRelSegs, 'bin', 'node_modules', 'npm', 'bin', `${toolName}-cli.js`],
+    {
+      platform,
+      lstatFn: opts.lstatFn || fs.lstatSync,
+      realpathFn: opts.realpathFn || fs.realpathSync,
+      readlinkFn: opts.readlinkFn || fs.readlinkSync,
+    },
+  );
+  if (!cliCheck.ok) return null;
+  return {
+    nodePath: nodeCheck.path,
+    cliScript: cliCheck.realPath,
+    source: 'bundled',
   };
 }
 
@@ -695,19 +834,30 @@ export function resolveTool(name, opts = {}) {
   };
 }
 
-/** 返回经校验的内置工具目录（macOS: bin；Windows: bin + git/cmd，绝不含 git/bin）。 */
-export function getBundledBinDirs(opts = {}) {
+/**
+ * r360: 返回内置工具目录 PATH 注入计划 { prependDirs, appendDirs, health }：
+ * - 正常健康 bin/ 与 Windows git/cmd 归入 prependDirs（置于 PATH 首位）；
+ * - 非 Windows 下若 bin/npm 或 bin/npx 受损（如历史解引用残骸），bin/ 降级至 appendDirs（置于 PATH 末尾）。
+ */
+export function getBundledBinDirPlan(opts = {}) {
   const platform = opts.platform || process.platform;
   const info = opts._runtimeInfo || resolveBundledRuntimeInfo({ ...opts, platform });
-  if (!info.valid || info.partial || !info.runtimeDir || !info.runtimeRelSegs) return [];
-  const dirs = [];
+  if (!info.valid || info.partial || !info.runtimeDir || !info.runtimeRelSegs) {
+    return { prependDirs: [], appendDirs: [], health: { safeForPathPrepend: false, reason: info?.reason || 'runtime_unavailable' } };
+  }
+  const prependDirs = [];
+  const appendDirs = [];
   const binCheck = verifyPathChainFromAnchor(info.anchorDir, [...info.runtimeRelSegs, 'bin'], {
     platform,
     lstatFn: opts.lstatFn || fs.lstatSync,
     realpathFn: opts.realpathFn || fs.realpathSync,
     expectDir: true,
   });
-  if (binCheck.ok) dirs.push(binCheck.realPath);
+  const health = inspectBundledBinDirHealth(info, { ...opts, platform });
+  if (binCheck.ok) {
+    if (health.safeForPathPrepend) prependDirs.push(binCheck.realPath);
+    else appendDirs.push(binCheck.realPath);
+  }
   if (platform === 'win32') {
     const gitCmdCheck = verifyPathChainFromAnchor(info.anchorDir, [...info.runtimeRelSegs, 'git', 'cmd'], {
       platform,
@@ -715,9 +865,14 @@ export function getBundledBinDirs(opts = {}) {
       realpathFn: opts.realpathFn || fs.realpathSync,
       expectDir: true,
     });
-    if (gitCmdCheck.ok) dirs.push(gitCmdCheck.realPath);
+    if (gitCmdCheck.ok) prependDirs.push(gitCmdCheck.realPath);
   }
-  return dirs;
+  return { prependDirs, appendDirs, health };
+}
+
+/** 返回经校验且可安全前置的内置工具目录（保持原字符串数组签名向后兼容）。 */
+export function getBundledBinDirs(opts = {}) {
+  return getBundledBinDirPlan(opts).prependDirs;
 }
 
 /**
@@ -743,6 +898,7 @@ export function applyBundledToolchainEnv(env, {
   const info = resolveBundledRuntimeInfo({
     resourcesDir,
     repoRoot,
+    execPath,
     platform,
     lstatFn,
     realpathFn,
@@ -750,7 +906,7 @@ export function applyBundledToolchainEnv(env, {
     readdirFn,
   });
 
-  const bundledNodeCheck = validateSingleBundledTool(info, 'node', { platform, lstatFn, realpathFn, readlinkFn });
+  const bundledNodeCheck = validateSingleBundledTool(info, 'node', { platform, lstatFn, realpathFn, readlinkFn, readFileFn });
   const fb = bundledNodeCheck?.ok
     ? isBundledNodeFallbackActive({
       env: runtimeEnv,
@@ -760,19 +916,29 @@ export function applyBundledToolchainEnv(env, {
     })
     : { active: info.available, reason: info.reason || 'validation_failed' };
 
-  const orderedRaw = [];
+  const plan = getBundledBinDirPlan({ platform, _runtimeInfo: info, lstatFn, realpathFn, readFileFn, readlinkFn });
+  const headRaw = [];
   if (fb.active && typeof execPath === 'string' && execPath) {
     const nodeDir = pathApi.dirname(stripWin32LongPrefix(execPath));
-    orderedRaw.push(nodeDir);
+    headRaw.push(nodeDir);
   }
-  orderedRaw.push(...getBundledBinDirs({ platform, _runtimeInfo: info, lstatFn, realpathFn }));
+  headRaw.push(...plan.prependDirs);
 
+  const middleRaw = [];
   const settingsPath = readEnvPathValue(settingsEnv, platform);
-  if (settingsPath) orderedRaw.push(...settingsPath.split(sep));
+  if (settingsPath) middleRaw.push(...settingsPath.split(sep));
   const currentPath = readEnvPathValue(env, platform);
-  if (currentPath) orderedRaw.push(...currentPath.split(sep));
+  if (currentPath) middleRaw.push(...currentPath.split(sep));
 
-  const mergedDirs = filterPathDirs(orderedRaw, { platform, workspaceCwd, realpathFn });
+  // 幂等重排：先从 middle 中剥离所有 prependDirs 与 appendDirs，再按 head -> middle -> append 合并，
+  // 防止损坏的旧 bin/ 因已存在于父 PATH 首位而逃逸降级。
+  const managedKeys = new Set([...plan.prependDirs, ...plan.appendDirs].map((d) => normCase(d, platform)));
+  const filteredMiddle = filterPathDirs(middleRaw, { platform, workspaceCwd, realpathFn })
+    .filter((d) => !managedKeys.has(normCase(d, platform)));
+  const mergedDirs = filterPathDirs(
+    [...headRaw, ...filteredMiddle, ...plan.appendDirs],
+    { platform, workspaceCwd, realpathFn },
+  );
   if (platform === 'win32') {
     for (const k of Object.keys(env)) {
       const kl = k.toLowerCase();

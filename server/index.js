@@ -206,7 +206,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // 覆盖带 bot 本地版丢 bots.local.js/FDA)都以此为准。
 const IS_LOCAL_BUILD = existsSync(join(__dirname, 'routes', 'bots.local.js'));
 
-import { filterPathDirs, getBundledBinDirs, getToolchainEnvSnapshot } from './utils/bundled-tools.js';
+import { filterPathDirs, getBundledBinDirPlan, getToolchainEnvSnapshot } from './utils/bundled-tools.js';
 // Tauri 启动的 server 从 GUI 进程继承 PATH,通常缺少用户 shell 里手工加的目录。
 // curl install.sh 装的 claude 落在 ~/.claude/local/bin(macOS/Linux/Windows 一致),
 // npm i -g 装的在 ~/.local/bin 或 NPM prefix。Tauri spawn 不走 shell,这些路径
@@ -238,35 +238,34 @@ import { filterPathDirs, getBundledBinDirs, getToolchainEnvSnapshot } from './ut
   const sep = process.platform === 'win32' ? ';' : ':';
   const existing = filterPathDirs(process.env.PATH || '');
   const lower = (s) => process.platform === 'win32' ? s.toLowerCase() : s;
-  const existingLower = new Set(existing.map(lower));
-  // r326: 通过 getToolchainEnvSnapshot() 显式判定回退态，不经会被回退短路的 resolveBundledTool('node') 反推。
+  // r326/r360: 通过 getToolchainEnvSnapshot() 显式判定回退态，并经 getBundledBinDirPlan() 将损坏的随包 bin/
+  // 降级移至 PATH 末尾（不遮蔽系统健康 npx，同时在无系统 uv 机器上保留随包 uvx 兜底）。
   const tcSnap = getToolchainEnvSnapshot();
-  const bundledDirs = getBundledBinDirs();
-  const isFallback = !tcSnap.nodeMeta.bundled && (bundledDirs.length > 0 || String(process.env.CGUI_BUNDLED_NODE_FALLBACK || '') === '1');
+  const binPlan = getBundledBinDirPlan();
+  const bundledDirs = binPlan.prependDirs;
+  const degradedDirs = binPlan.appendDirs;
+  const isFallback = !tcSnap.nodeMeta.bundled
+    && ((bundledDirs.length + degradedDirs.length) > 0 || String(process.env.CGUI_BUNDLED_NODE_FALLBACK || '') === '1');
   const priorityDirs = [
     ...(isFallback && process.execPath ? [dirname(process.execPath)] : []),
     ...bundledDirs,
-  ];
-  const candidateDirs = [...priorityDirs, ...dirs];
+  ].filter(Boolean);
+  const priKeys = new Set(priorityDirs.map(lower));
+  const degradedKeys = new Set(degradedDirs.filter(Boolean).map(lower));
+  const cleanExisting = existing.filter((d) => d && !priKeys.has(lower(d)) && !degradedKeys.has(lower(d)));
+  const cleanExistingLower = new Set(cleanExisting.map(lower));
   const toAdd = [];
   const seenAdd = new Set();
-  for (const d of candidateDirs) {
+  for (const d of dirs) {
     if (!d) continue;
     const k = lower(d);
-    if (seenAdd.has(k) || existingLower.has(k)) continue;
+    if (priKeys.has(k) || degradedKeys.has(k) || seenAdd.has(k) || cleanExistingLower.has(k)) continue;
     seenAdd.add(k);
     toAdd.push(d);
   }
-  // 即使已有 PATH 含优先级目录，也要保证 priorityDirs 位于最前且整体已过滤非法相对段
-  if (priorityDirs.length) {
-    const priKeys = new Set(priorityDirs.filter(Boolean).map(lower));
-    const rest = [...toAdd.filter((d) => !priKeys.has(lower(d))), ...existing.filter((d) => d && !priKeys.has(lower(d)))];
-    process.env.PATH = [...priorityDirs.filter(Boolean), ...rest].join(sep);
-  } else if (toAdd.length) {
-    process.env.PATH = [...toAdd, ...existing].join(sep);
-  } else {
-    process.env.PATH = existing.join(sep);
-  }
+  const finalDegraded = degradedDirs.filter((d) => d && !priKeys.has(lower(d)));
+  // 顺序：健康随包工具 > 进程已有 PATH（尊重用户 nvm/自定义 PATH）> 补齐的常见系统目录 > 降级损坏随包目录
+  process.env.PATH = [...priorityDirs, ...cleanExisting, ...toAdd, ...finalDegraded].join(sep);
   // Y1:再问 npm 自己的全局 prefix(用户可能 `npm config set prefix` 到任意目录,
   // npm 不会替用户写 shell PATH → "装成功但 GUI 检测不到"的根因)。异步补挂,
   // 不阻塞启动;后续 spawn 读 process.env.PATH 时已生效。
@@ -278,7 +277,7 @@ import { filterPathDirs, getBundledBinDirs, getToolchainEnvSnapshot } from './ut
       // 静默失败,npm prefix 从未补进 PATH("npm 装完检测不到"的根因之一)。经 cmd.exe /c,
       // 并改用 `npm config get prefix`(`npm prefix -g` 在部分 npm 版本打印的是 cwd)。
       const { stdout } = process.platform === 'win32'
-        ? await promisify(execFile)('cmd.exe', ['/c', 'npm', 'config', 'get', 'prefix'], { timeout: 8000 })
+        ? await promisify(execFile)('cmd.exe', ['/c', 'npm', 'config', 'get', 'prefix'], { timeout: 8000, windowsHide: true })
         : await promisify(execFile)('npm', ['config', 'get', 'prefix'], { timeout: 8000 });
       const prefix = stdout.trim();
       if (!prefix) return;
@@ -288,11 +287,11 @@ import { filterPathDirs, getBundledBinDirs, getToolchainEnvSnapshot } from './ut
       const binDir = filteredNew[0];
       const cur = filterPathDirs(process.env.PATH || '');
       if (cur.map(lower).includes(lower(binDir))) return;
-      // 保持 priorityDirs（回退系统 Node 目录 / 内置工具目录）始终位于最前
-      const priKeys = new Set(priorityDirs.filter(Boolean).map(lower));
+      // 保持 priorityDirs 位于最前、degradedDirs 位于末尾
       const priHead = cur.filter((d) => priKeys.has(lower(d)));
-      const restTail = cur.filter((d) => !priKeys.has(lower(d)));
-      process.env.PATH = [...priHead, binDir, ...restTail].join(sep);
+      const degTail = cur.filter((d) => degradedKeys.has(lower(d)) && !priKeys.has(lower(d)));
+      const restTail = cur.filter((d) => !priKeys.has(lower(d)) && !degradedKeys.has(lower(d)));
+      process.env.PATH = [...priHead, binDir, ...restTail, ...degTail].join(sep);
       console.log('[path] appended npm global bin:', binDir);
     } catch {}
   })();

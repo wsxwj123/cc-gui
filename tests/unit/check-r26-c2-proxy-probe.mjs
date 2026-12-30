@@ -39,7 +39,12 @@ try {
   // ④probeTcp 纯函数
   const dead = await closedPort();
   assert.equal(await probeTcp('127.0.0.1', dead), false, 'C2: probeTcp 死端口必须 false');
-  liveServer = createServer();
+  liveServer = createServer((sock) => {
+    sock.once('data', () => {
+      try { sock.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); } catch {}
+    });
+    sock.on('error', () => {});
+  });
   await new Promise((r) => liveServer.listen(0, '127.0.0.1', r));
   const livePort = liveServer.address().port;
   assert.equal(await probeTcp('127.0.0.1', livePort), true, 'C2: probeTcp 活端口必须 true');

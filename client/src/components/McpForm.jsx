@@ -1,23 +1,32 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Plus, Trash2, RefreshCw, ExternalLink, ArrowLeft, Search, ChevronRight } from './Icon.jsx';
-import { BUILTIN_MCP_SERVERS, findBuiltinMcp } from '../utils/builtinMcpServers.js';
+import {
+  X, Plus, Trash2, RefreshCw, ExternalLink, ArrowLeft, Search, ChevronRight,
+  Eye, EyeOff, FolderOpen,
+} from './Icon.jsx';
+import {
+  BUILTIN_MCP_SERVERS,
+  findBuiltinMcp,
+  classifyMcpRuntime,
+  isAbsoluteFsPath,
+  isZoteroLocalEnabled,
+  applyBuiltinMcpEnvCleanup,
+  extractBuiltinArgDirectories,
+  isSecretEnvKey,
+  validateBuiltinMcpInput,
+} from '../utils/builtinMcpServers.js';
+import { pickDirectory } from '../utils/pickDirectory.js';
 import { openExternalUrl } from '../utils/openExternal.js';
-import { isImeKeydown } from '../utils/imeGuard.js';
+import { isImeKeydown, isImeReactKeydown } from '../utils/imeGuard.js';
 import { useStore } from '../stores/sessionStore.js';
 
-// r229:编辑现有服务器时的工具清单(GET /api/mcp/:name/tools,接口文件 2.3)。命令行按工作区读配置,
-// 所以必须带当前选中工作区的 cwd;当前会话属于这个工作区时再带 sessionId(后端优先借这个会话进程)。
-// 返回 { kind:'list'|'message'|'error', text, tools };文字照实显示,不把失败显示成空清单。
+// r229:编辑现有服务器时的工具清单(GET /api/mcp/:name/tools,接口文件 2.3)。
 const TOOL_STATUS_TEXT = {
   'needs-session': '在这个工作区发一条消息后可查看',
   'needs-auth': '这个服务器需要授权(needs-auth):在服务器卡片上点「登录」完成授权后再查看。',
-  // r230:停用改为按工作区(接口文件第三节原文)。
   disabled: '这个服务器在这个工作区已停用,命令行不会启动它;在面板里启用后再查看。',
 };
 function toolsViewOf(status, d) {
-  // r230:名字含点或空格、又没有可借用的会话时拉不起来(409 MCP_NAME_UNSUPPORTED),接口给的是原因与下一步做法,
-  // 按提示样式照原文显示(同「在这个工作区发一条消息后可查看」)。
   if (status === 409 && d?.code === 'MCP_NAME_UNSUPPORTED' && typeof d.error === 'string' && d.error) return { kind: 'message', text: d.error };
   if (status !== 200) return { kind: 'error', text: (typeof d?.error === 'string' && d.error) || `读取失败(HTTP ${status})` };
   if (d?.status === 'connected' && Array.isArray(d.tools)) return { kind: 'list', tools: d.tools };
@@ -32,18 +41,76 @@ function toolsViewOf(status, d) {
   const smExtra = sm && d?.status !== 'needs-session' && !errExtra.includes(sm) ? `\n服务端返回：${sm}` : '';
   return { kind: 'message', text: base + errExtra + smExtra };
 }
-// 工具注解 → 小标签(原生只给名字与注解,不给说明)
 const toolAnnotationTags = (t) => [
   t.readOnly === true && '只读',
   t.destructive === true && '破坏性',
   t.openWorld === true && '访问外部',
 ].filter(Boolean);
 
-// MCP 服务器 添加/编辑 表单(模态)。
-//  - editing=null → 新增;editing={name} → 编辑(挂载时拉 /config 回填)。
-//  - 命令行按 claude code 官方配置拆成 command + args[](后端 parseCommandLine)。
-//  - http/sse 类型时"命令"变为 URL。
-//  - 自动执行工具 = 该 server 工具自动放行(写入 mcp-autoapprove.json)。
+// 与 server/routes/mcp.js 严格同构的双引号专用命令行解析/转义（保真空串、单引号与尾部反斜杠）
+function parseClientCommandLine(str) {
+  const s = String(str ?? '');
+  const tokens = [];
+  let cur = '';
+  let inQuote = false;
+  let hasToken = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (!inQuote && /\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(cur);
+        cur = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    if (inQuote) {
+      if (ch === '\\') {
+        let bs = 0;
+        while (i + bs < s.length && s[i + bs] === '\\') bs += 1;
+        if (i + bs < s.length && s[i + bs] === '"') {
+          cur += '\\'.repeat(Math.floor(bs / 2));
+          if (bs % 2 === 1) cur += '"';
+          else inQuote = false;
+          i += bs;
+        } else {
+          cur += '\\'.repeat(bs);
+          i += bs - 1;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inQuote = false;
+        continue;
+      }
+      cur += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inQuote = true;
+      hasToken = true;
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (hasToken) tokens.push(cur);
+  return { command: tokens[0] || '', args: tokens.slice(1) };
+}
+
+function formatClientCommandLine(command, args = []) {
+  const raw = [];
+  if (command) raw.push(String(command));
+  for (const a of (Array.isArray(args) ? args : [])) raw.push(String(a ?? ''));
+  return raw.map((tok) => {
+    if (tok === '') return '""';
+    if (/\s|"/.test(tok)) {
+      return `"${tok.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+    }
+    return tok;
+  }).join(' ');
+}
+
 const TRANSPORTS = [
   { v: 'stdio', label: '命令行 (stdio)' },
   { v: 'http', label: 'HTTP 请求 (http)' },
@@ -54,43 +121,56 @@ const SCOPES = [
   { v: 'project', label: 'project · 仅当前项目(.mcp.json)' },
   { v: 'local', label: 'local · 仅本机当前项目' },
 ];
-
-// 请求头键名校验:RFC 7230 token 字符集。与 server/routes/mcp.js 的 HEADER_KEY_RE 同一
-// 口径 —— server 对非法键静默丢弃(仅响应带 warning),这里在提交前即时标红,改任一侧必须同步另一侧。
 const HEADER_KEY_RE = /^[!#$%&'*+.^_`|~A-Za-z0-9-]+$/;
 
-// seed:r73 扩展市场的 MCP 行点「添加」时带进来的注册表条目 —— 挂载即预填表单
-// (与面板内注册表搜索选中同一条路径),用户确认后才走下方「添加」提交,不自动连接/安装。
 export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false }) {
   const remoteAuth = useStore((s) => s.remoteAuth);
   const effectiveRestricted = Boolean(isRestricted || !remoteAuth?.resolved || remoteAuth?.isLocal !== true);
   const isEdit = !!editing;
-  // 不再用全屏 spinner 阻塞:编辑时立即用列表已有的 command/transport 回填,表单秒开可编辑。
-  // env/scope/autoApprove/label 这些列表里没有的字段后台拉 /config 补齐(claude mcp get 冷启动 ~3s)。
   const seedTransport = editing?.transport || 'stdio';
   const seedCmd = editing?.command
-    ? (editing.command + (editing.args?.length ? ' ' + editing.args.join(' ') : ''))
+    ? formatClientCommandLine(editing.command, editing.args || [])
     : '';
-  const [refining, setRefining] = useState(isEdit); // 后台补全中
+
+  const [refining, setRefining] = useState(isEdit);
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState('');
-  const [warn, setWarn] = useState(''); // 保存成功但 server 丢弃了非法请求头键时的响应 warning
+  const [warn, setWarn] = useState('');
 
   const [name, setName] = useState(editing?.name || '');
   const [label, setLabel] = useState('');
   const [transport, setTransport] = useState(seedTransport);
   const [commandLine, setCommandLine] = useState(seedTransport === 'stdio' ? seedCmd : '');
-  const [url, setUrl] = useState(seedTransport !== 'stdio' ? seedCmd : '');
+  const [url, setUrl] = useState(seedTransport !== 'stdio' ? (editing?.command || '') : '');
   const [scope, setScope] = useState('user');
   const [autoApprove, setAutoApprove] = useState(false);
-  const [envRows, setEnvRows] = useState([]); // [{k,v}]
-  const [headerRows, setHeaderRows] = useState([]); // [{k,v,hint}] 仅 http/sse:自定义请求头(claude mcp add -H "Key: Value")
-  // 工具管理(仅编辑现有 server):列出该 server 暴露的工具,逐个启用/禁用(禁用=模型看不到,
-  // 走 SDK disallowedTools)。解决 paper-search 这类一 server 十几工具、模型乱选 crossref 的噪音。
+  const [envRows, setEnvRows] = useState([]); // [{k,v,hint?,required?,secret?}]
+  const [headerRows, setHeaderRows] = useState([]); // [{k,v,hint?}]
+  const [revealedEnv, setRevealedEnv] = useState(() => new Set());
+  const [revealedHeader, setRevealedHeader] = useState(() => new Set());
+
+  // 模板引导与结构化状态（r360）
+  const [selectedTemplateId, setSelectedTemplateId] = useState(null);
+  const [tplMeta, setTplMeta] = useState(null);
+  const [zoteroMode, setZoteroMode] = useState('local'); // 'local' | 'web'
+  const [fsDirs, setFsDirs] = useState([]); // Filesystem 允许访问的目录列表
+  const [fsManualInput, setFsManualInput] = useState('');
+  const [pickingDir, setPickingDir] = useState(false);
+  const [allowIncomplete, setAllowIncomplete] = useState(false);
+  const [missingFields, setMissingFields] = useState([]);
+  // 保存结构化 command/args：编辑未动命令框或 filesystem 使用目录芯片时直传结构化参数保真
+  const [structuredCmd, setStructuredCmd] = useState(null);
+
+  const fsInputRef = useRef(null);
+  const envInputRefs = useRef(new Map());
+
+  const activeTemplate = selectedTemplateId ? findBuiltinMcp(selectedTemplateId) : null;
+  const isFilesystemTemplate = activeTemplate?.argRule?.kind === 'directory-list';
+  const isZoteroTemplate = activeTemplate?.id === 'zotero';
+
   const [toolsState, setToolsState] = useState({ open: false, loading: false, list: null, err: '', note: '' });
-  const [toolsBusy, setToolsBusy] = useState(''); // 正在切换的工具名(防重复点)
+  const [toolsBusy, setToolsBusy] = useState('');
   const toolsCwd = useStore((s) => s.selectedProject?.path) || '';
-  // MCPPanel.jsx 的 wsSessionId 用的是同一判断,改一处要同步另一处。
   const toolsSessionId = useStore((s) => {
     const ss = s.selectedSession;
     const sp = s.selectedProject;
@@ -98,17 +178,16 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
     const same = (ss.projectHash && sp.hash && ss.projectHash === sp.hash) || (ss.projectPath && sp.path && ss.projectPath === sp.path);
     return same ? ss.sessionId : '';
   });
-  const [tplMeta, setTplMeta] = useState(null); // 选模板后的提示:{ note, needsArg, repo, docs }
-  // uvx 型模板(Fetch / Paper Search)需要本机有 uv。选中时实时检测,缺失则内联引导安装。
-  const [uvStatus, setUvStatus] = useState('idle'); // idle|checking|ok|missing|launched
 
+  const [uvStatus, setUvStatus] = useState('idle'); // idle|checking|ok|missing|launched
   const checkUv = async () => {
     setUvStatus('checking');
     try {
       const r = await fetch('/api/env-check', { cache: 'no-store' });
       const d = await r.json();
-      setUvStatus(d?.uv?.installed ? 'ok' : 'missing');
-    } catch { setUvStatus('idle'); } // server 异常不阻断,按未知处理
+      const installed = Boolean(d?.uv?.installed || d?.toolchain?.uv?.installed);
+      setUvStatus(installed ? 'ok' : 'missing');
+    } catch { setUvStatus('idle'); }
   };
   const installUv = async () => {
     if (effectiveRestricted) return;
@@ -121,12 +200,10 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
       if (d.ok) setUvStatus('launched');
     } catch {}
   };
-  // 用户一旦改过命令/URL,后台补全就不再覆盖这两个字段,避免边输入边被刷掉。
-  const dirtyRef = React.useRef(false);
-  // r147 K4:Esc 只关本表单(同「取消」/ ✕ / 点遮罩)。挂 window 捕获、stopPropagation(同 ChatSearch):
-  // 原来没有自己的 Esc 处理,焦点在空白处时这一击落到右侧面板的 Esc 监听 → 整个面板连同表单一起关掉;
-  // 焦点在输入框里时又被面板监听截断 → 完全没反应。window 捕获早于面板监听的 document 捕获。
-  // 组字中的 Esc 是取消候选词;确认框开着时这一击归确认框。
+
+  const dirtyRef = useRef(false);
+  const commandLineDirtyManuallyRef = useRef(false);
+
   useEffect(() => {
     const onEsc = (e) => {
       if (e.key !== 'Escape' || isImeKeydown(e)) return;
@@ -139,16 +216,12 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
     return () => window.removeEventListener('keydown', onEsc, true);
   }, [onClose]);
 
-  // 注册表搜索(仅新增态,折叠式,交互对齐插件面板的全市场搜索):关键词去抖 400ms 后
-  // GET /api/mcp/registry-search(后端 15min 缓存)。选中条目 → applyRegistryItem 预填表单,
-  // 用户可改可取消,最终仍走下方「添加」按钮的现有提交流程。
   const [regOpen, setRegOpen] = useState(false);
   const [regQuery, setRegQuery] = useState('');
-  const [regItems, setRegItems] = useState(null); // null | []
+  const [regItems, setRegItems] = useState(null);
   const [regLoading, setRegLoading] = useState(false);
   const [regErr, setRegErr] = useState('');
   useEffect(() => {
-    // 早退也要复位 regLoading:在飞请求的完成回调被 alive=false 跳过,不复位则"搜索中"常驻。
     if (!regOpen || !regQuery.trim()) { setRegItems(null); setRegErr(''); setRegLoading(false); return; }
     let alive = true;
     const t = setTimeout(async () => {
@@ -164,15 +237,20 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
     }, 400);
     return () => { alive = false; clearTimeout(t); };
   }, [regOpen, regQuery]);
-  // 注册表条目内容是外部数据,仅作为表单初值填入,不自动提交安装。
+
   const applyRegistryItem = (it) => {
+    setSelectedTemplateId(null);
+    setFsDirs([]);
+    setStructuredCmd(null);
+    commandLineDirtyManuallyRef.current = false;
+    setAllowIncomplete(false);
+    setMissingFields([]);
     setName(it.id || '');
     setLabel('');
     setTransport(it.transport || 'stdio');
     if (it.transport === 'stdio') { setCommandLine(it.commandLine || ''); setUrl(''); }
     else { setUrl(it.url || ''); setCommandLine(''); }
-    setEnvRows((it.env || []).map((e) => ({ k: e.k, v: '', hint: e.hint || '' })));
-    // 条目声明的请求头只预填键名,值留空由用户填(isSecret 等提示在 hint 里)。
+    setEnvRows((it.env || []).map((e) => ({ k: e.k, v: '', hint: e.hint || '', secret: isSecretEnvKey(e.k) })));
     setHeaderRows((it.headers || []).map((h) => ({ k: h.k, v: '', hint: h.hint || '' })));
     setTplMeta(it.repository ? { note: '来自 MCP 注册表,配置已预填,确认或修改后点「添加」。', repo: it.name, docs: it.repository } : null);
     if (/^uvx?\s/.test(it.commandLine || '')) checkUv(); else setUvStatus('idle');
@@ -180,29 +258,139 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
     setErr('');
   };
 
-  // 外部带入的注册表条目:仅挂载时预填一次(之后用户的编辑不被覆盖)。
   useEffect(() => { if (!isEdit && seed) applyRegistryItem(seed); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // 选内置模板自动回填字段;需密钥的把 env 占位 key 填好(value 留空,用户补)。
+  // 同步更新 Filesystem 的目录数组到命令框与结构化命令
+  const syncFilesystemDirs = (nextDirs) => {
+    setFsDirs(nextDirs);
+    const tpl = findBuiltinMcp('filesystem');
+    const baseParsed = parseClientCommandLine(tpl?.commandLine || 'npx -y @modelcontextprotocol/server-filesystem');
+    const nextArgs = [...baseParsed.args, ...nextDirs];
+    setStructuredCmd({ command: baseParsed.command, args: nextArgs });
+    setCommandLine(formatClientCommandLine(baseParsed.command, nextArgs));
+    dirtyRef.current = true;
+    setMissingFields((prev) => prev.filter((f) => f !== 'directories'));
+    setErr('');
+  };
+
+  const handlePickFsDir = async () => {
+    if (effectiveRestricted || pickingDir) return;
+    setPickingDir(true);
+    try {
+      const res = await pickDirectory({ prompt: '选择允许 Filesystem MCP 访问的目录' });
+      const picked = typeof res?.path === 'string' ? res.path.trim() : '';
+      if (picked && !fsDirs.includes(picked)) {
+        syncFilesystemDirs([...fsDirs, picked]);
+      }
+    } catch (e) {
+      setErr(`打开目录选择器失败：${e.message || e}，可直接手动输入绝对路径。`);
+    } finally {
+      setPickingDir(false);
+    }
+  };
+
+  const addManualFsDir = () => {
+    const val = fsManualInput.trim();
+    if (!val) return;
+    if (!isAbsoluteFsPath(val)) {
+      setMissingFields((prev) => (prev.includes('directories') ? prev : [...prev, 'directories']));
+      setErr(`目录路径「${val}」不是有效的绝对路径，请输入绝对路径（如 /Users/you/project 或 D:\\Projects，禁止相对路径或 ~/）。`);
+      return;
+    }
+    if (!fsDirs.includes(val)) {
+      syncFilesystemDirs([...fsDirs, val]);
+    }
+    setFsManualInput('');
+  };
+
+  const removeFsDir = (idx) => {
+    const next = fsDirs.filter((_, i) => i !== idx);
+    syncFilesystemDirs(next);
+  };
+
+  const applyZoteroMode = (modeId, curRows = null) => {
+    const tpl = findBuiltinMcp('zotero');
+    const rows = curRows || envRows;
+    const map = {};
+    for (const r of rows) {
+      if (r.k.trim()) map[r.k.trim()] = r.v ?? '';
+    }
+    setZoteroMode(modeId);
+    setMissingFields([]);
+    setErr('');
+    if (modeId === 'local') {
+      const cleaned = applyBuiltinMcpEnvCleanup('zotero', { ...map, ZOTERO_LOCAL: 'true' });
+      const localMeta = tpl?.env?.find((e) => e.k === 'ZOTERO_LOCAL');
+      const nextRows = [{ k: 'ZOTERO_LOCAL', v: 'true', hint: localMeta?.hint || '', secret: false }];
+      for (const [k, v] of Object.entries(cleaned)) {
+        if (k === 'ZOTERO_LOCAL') continue;
+        nextRows.push({ k, v, secret: isSecretEnvKey(k, tpl) });
+      }
+      setEnvRows(nextRows);
+      return;
+    }
+    // Web API 模式：清 ZOTERO_LOCAL，展示必填 ZOTERO_API_KEY / ZOTERO_LIBRARY_ID 及可选 ZOTERO_LIBRARY_TYPE
+    const cleaned = { ...map };
+    delete cleaned.ZOTERO_LOCAL;
+    const webKeys = ['ZOTERO_API_KEY', 'ZOTERO_LIBRARY_ID', 'ZOTERO_LIBRARY_TYPE'];
+    const nextRows = webKeys.map((k) => {
+      const meta = tpl?.env?.find((e) => e.k === k);
+      return {
+        k,
+        v: cleaned[k] ?? (k === 'ZOTERO_LIBRARY_TYPE' ? '' : ''),
+        hint: meta?.hint || '',
+        required: k === 'ZOTERO_API_KEY' || k === 'ZOTERO_LIBRARY_ID',
+        secret: Boolean(meta?.secret || isSecretEnvKey(k, tpl)),
+      };
+    });
+    for (const [k, v] of Object.entries(cleaned)) {
+      if (!webKeys.includes(k)) nextRows.push({ k, v, secret: isSecretEnvKey(k, tpl) });
+    }
+    setEnvRows(nextRows);
+  };
+
   const applyTemplate = (id) => {
     const t = findBuiltinMcp(id);
     if (!t) return;
+    setSelectedTemplateId(t.id);
+    commandLineDirtyManuallyRef.current = false;
+    setAllowIncomplete(false);
+    setMissingFields([]);
+    setRevealedEnv(new Set());
     setName(t.id);
     setLabel(t.name);
     setTransport(t.transport);
-    if (t.transport === 'stdio') { setCommandLine(t.commandLine || ''); setUrl(''); }
-    else { setUrl(t.url || ''); setCommandLine(''); }
-    // 保留目录里的 hint(如「在 tavily.com 申请」):作为 value 输入框 placeholder 告诉用户去哪拿。
-    setEnvRows((t.env || []).map((e) => ({ k: e.k, v: '', hint: e.hint || '' })));
-    setHeaderRows([]); // 内置模板不声明请求头,换模板时清掉上一次预填
-    setTplMeta({ note: t.note, needsArg: t.needsArg, repo: t.repo, docs: t.docs });
-    // uvx/uv 开头的命令需要 uv;选中即检测,其余模板清掉 uv 提示。
-    if (/^uvx?\s/.test(t.commandLine || '')) checkUv(); else setUvStatus('idle');
+    if (t.transport === 'stdio') {
+      const parsed = parseClientCommandLine(t.commandLine || '');
+      setCommandLine(t.commandLine || '');
+      setStructuredCmd(t.argRule?.kind === 'directory-list' ? parsed : null);
+      setUrl('');
+    } else {
+      setUrl(t.url || '');
+      setCommandLine('');
+      setStructuredCmd(null);
+    }
+    setFsDirs([]);
+    setFsManualInput('');
+    setHeaderRows([]);
+    setTplMeta({ note: t.note, setupGuide: t.setupGuide, needsArg: t.needsArg, repo: t.repo, docs: t.docs, authType: t.authType });
+    if (t.id === 'zotero') {
+      applyZoteroMode('local', []);
+    } else {
+      setEnvRows((t.env || []).map((e) => ({
+        k: e.k,
+        v: '',
+        hint: e.hint || '',
+        required: Boolean(e.required),
+        secret: Boolean(e.secret || isSecretEnvKey(e.k, t)),
+      })));
+    }
+    if (t.runtime === 'uvx' || /^uvx?\s/.test(t.commandLine || '')) checkUv();
+    else setUvStatus('idle');
     dirtyRef.current = true;
     setErr('');
   };
 
-  // 编辑:后台拉结构化配置补全(env/scope 等),不阻塞已可编辑的表单。
   useEffect(() => {
     if (!isEdit) return;
     let cancelled = false;
@@ -216,13 +404,27 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
         setLabel(d.label || '');
         setScope(d.scope || 'user');
         setAutoApprove(!!d.autoApprove);
-        setEnvRows(Object.entries(d.env || {}).map(([k, v]) => ({ k, v: String(v) })));
+        const maybeTpl = findBuiltinMcp(d.name || editing.name);
+        setEnvRows(Object.entries(d.env || {}).map(([k, v]) => ({
+          k,
+          v: String(v),
+          secret: isSecretEnvKey(k, maybeTpl),
+        })));
         setHeaderRows(Object.entries(d.headers || {}).map(([k, v]) => ({ k, v: String(v) })));
-        // 命令/URL/类型:仅当用户尚未编辑时用权威值校正(列表里的种子通常已正确)。
         if (!dirtyRef.current) {
           setTransport(d.transport || 'stdio');
           setCommandLine(d.commandLine || '');
           setUrl(d.url || '');
+          if (d.transport === 'stdio' && typeof d.command === 'string' && Array.isArray(d.args)) {
+            setStructuredCmd({ command: d.command, args: d.args });
+            // 若是 filesystem 编辑回显，自动兼容 Windows node.exe + npx-cli.js 偏移提取目录
+            if (maybeTpl?.argRule?.kind === 'directory-list') {
+              setFsDirs(extractBuiltinArgDirectories(maybeTpl, d.command, d.args));
+            }
+          }
+          if (maybeTpl?.id === 'zotero') {
+            setZoteroMode(isZoteroLocalEnabled(d.env || {}) ? 'local' : 'web');
+          }
         }
       } catch (e) {
         if (!cancelled) setErr(e.message);
@@ -233,16 +435,57 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
     return () => { cancelled = true; };
   }, [isEdit, editing]);
 
-  const setEnv = (i, key, val) => setEnvRows((rows) => rows.map((r, idx) => idx === i ? { ...r, [key]: val } : r));
+  const setEnv = (i, key, val) => {
+    setEnvRows((rows) => rows.map((r, idx) => idx === i ? { ...r, [key]: val } : r));
+    if (key === 'v') {
+      const envKey = envRows[i]?.k?.trim();
+      if (envKey) setMissingFields((prev) => prev.filter((f) => f !== envKey));
+      setErr('');
+    }
+  };
   const addEnv = () => setEnvRows((rows) => [...rows, { k: '', v: '' }]);
   const delEnv = (i) => setEnvRows((rows) => rows.filter((_, idx) => idx !== i));
   const setHeader = (i, key, val) => setHeaderRows((rows) => rows.map((r, idx) => idx === i ? { ...r, [key]: val } : r));
   const addHeader = () => setHeaderRows((rows) => [...rows, { k: '', v: '' }]);
   const delHeader = (i) => setHeaderRows((rows) => rows.filter((_, idx) => idx !== i));
 
+  const toggleRevealEnv = (idx) => {
+    setRevealedEnv((prev) => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  };
+  const toggleRevealHeader = (idx) => {
+    setRevealedHeader((prev) => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  };
+
+  const buildCurrentEnvObject = () => {
+    const raw = {};
+    for (const { k, v } of envRows) {
+      if (k.trim()) raw[k.trim()] = v ?? '';
+    }
+    return selectedTemplateId ? applyBuiltinMcpEnvCleanup(selectedTemplateId, raw) : raw;
+  };
+
+  const buildCurrentCommandPayload = () => {
+    if (isFilesystemTemplate && structuredCmd && !commandLineDirtyManuallyRef.current) {
+      return { command: structuredCmd.command, args: structuredCmd.args };
+    }
+    if (isEdit && structuredCmd && !dirtyRef.current) {
+      return { command: structuredCmd.command, args: structuredCmd.args };
+    }
+    return parseClientCommandLine(commandLine);
+  };
+
   const loadTools = async (refresh = false) => {
     if (effectiveRestricted) return;
-    // 编辑:按已配置的 server 名、当前选中工作区查;没有选中工作区不发请求。
     if (isEdit && !toolsCwd) {
       setToolsState({ open: true, loading: false, list: null, err: '', note: '选择一个工作区后可查看工具' });
       return;
@@ -259,25 +502,31 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
         setToolsState({ open: true, loading: false, list: v.kind === 'list' ? v.tools : null, err: v.kind === 'error' ? v.text : '', note: v.kind === 'message' ? v.text : '' });
         return;
       }
-      // 添加:按表单草稿配置直接握手预览(添加前就能看到工具清单)。
+      const cmdPayload = buildCurrentCommandPayload();
+      const envObj = buildCurrentEnvObject();
       const r = await fetch('/api/mcp/preview-tools', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ transport, commandLine, env: Object.fromEntries(envRows.filter((x) => x.k.trim()).map((x) => [x.k.trim(), x.v ?? ''])) }),
+        body: JSON.stringify({
+          transport,
+          command: cmdPayload.command,
+          args: cmdPayload.args,
+          env: envObj,
+        }),
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || `${r.status}`);
-      setToolsState({ open: true, loading: false, list: d.tools, err: '', note: d.note || '' });
+      const mirrorNote = d.viaMirror ? '（已自动通过国内镜像完成首次依赖拉取）' : '';
+      setToolsState({ open: true, loading: false, list: d.tools, err: '', note: [d.note, mirrorNote].filter(Boolean).join(' ') });
     } catch (e) {
       setToolsState({ open: true, loading: false, list: null, err: e.message, note: '' });
     }
   };
-  // 工具清单只在用户点「查看工具」后读取(与改前相同):读取要运行一次这个服务器的启动命令,只打开表单改配置时不读。
-  // 已经点开过的(toolsState.open),切换工作区或会话后按新的工作区与会话重读;从没点开过的,切换时也不读。
+
   useEffect(() => {
     if (isEdit && toolsState.open) loadTools();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isEdit, editing?.name, toolsCwd, toolsSessionId]);
-  // 切换单个工具启用态 → 即时 PUT 保存该 server 的禁用清单(独立于配置保存,下个回合生效)。
+
   const toggleTool = async (toolName, nextEnabled) => {
     if (effectiveRestricted || toolsBusy) return;
     setToolsBusy(toolName);
@@ -295,25 +544,99 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
   };
 
   const isStdio = transport === 'stdio';
-
-  // 模板/注册表声明的 env、请求头(带 hint)值为空 → 内联警告。不阻断保存(允许先添加稍后补填)。
-  const emptyHinted = (rows) => rows.filter((r) => r.hint && r.k.trim() && !String(r.v || '').trim()).map((r) => r.k.trim());
-  const emptyTplEnvKeys = [...emptyHinted(envRows), ...(isStdio ? [] : emptyHinted(headerRows))];
-  // 非法请求头键名(server 保存时会丢弃)→ 提交前即时标红提示,不阻断保存(与 server 行为一致)。
   const badHeaderKeys = isStdio ? [] : headerRows.map((r) => r.k.trim()).filter((k) => k && !HEADER_KEY_RE.test(k));
+
+  // 实时检查内置模板是否存在未填必填项（驱动「仍要先保存（稍后补填）」提示与占位保存逻辑）
+  const liveTemplateValidation = (() => {
+    if (!selectedTemplateId) return { ok: true, missingFields: [], message: '' };
+    const envObj = buildCurrentEnvObject();
+    const cmdPayload = isStdio ? buildCurrentCommandPayload() : { command: '', args: [] };
+    return validateBuiltinMcpInput(selectedTemplateId, {
+      transport,
+      command: cmdPayload.command,
+      args: cmdPayload.args,
+      env: envObj,
+      url,
+    });
+  })();
+
+  // 当勾选「仍要先保存」后用户又补齐全部必填项时，自动复位 allowIncomplete，确保保存后恢复正常自动探测
+  useEffect(() => {
+    if (selectedTemplateId && liveTemplateValidation.ok && allowIncomplete) {
+      setAllowIncomplete(false);
+    }
+  }, [selectedTemplateId, liveTemplateValidation.ok, allowIncomplete]);
+
+  const focusFirstMissingField = (fields) => {
+    if (!Array.isArray(fields) || fields.length === 0) return;
+    const first = fields[0];
+    if (first === 'directories') {
+      fsInputRef.current?.focus?.();
+      return;
+    }
+    const el = envInputRefs.current.get(first);
+    el?.focus?.();
+  };
 
   const save = async () => {
     if (effectiveRestricted) return;
     setErr('');
     setWarn('');
+    setMissingFields([]);
     if (!name.trim()) { setErr('ID 不能为空'); return; }
     if (isStdio && !commandLine.trim()) { setErr('命令不能为空'); return; }
     if (!isStdio && !url.trim()) { setErr('URL 不能为空'); return; }
-    const env = {};
-    for (const { k, v } of envRows) { if (k.trim()) env[k.trim()] = v; }
+
+    const env = buildCurrentEnvObject();
     const headers = {};
     if (!isStdio) for (const { k, v } of headerRows) { if (k.trim()) headers[k.trim()] = v; }
-    const body = { name: name.trim(), transport, commandLine, url, scope, autoApprove, label, env, headers };
+
+    let cmdPayload = null;
+    if (isStdio) {
+      cmdPayload = buildCurrentCommandPayload();
+      if (!cmdPayload.command) { setErr('命令不能为空'); return; }
+    }
+
+    // 内置模板前置强校验（勾选「仍要先保存」时放行占位保存）
+    let savedAsIncomplete = false;
+    if (selectedTemplateId) {
+      const v = validateBuiltinMcpInput(selectedTemplateId, {
+        transport,
+        command: cmdPayload?.command || '',
+        args: cmdPayload?.args || [],
+        env,
+        url,
+      });
+      if (!v.ok) {
+        if (!allowIncomplete) {
+          setErr(v.message);
+          setMissingFields(v.missingFields || []);
+          focusFirstMissingField(v.missingFields);
+          return;
+        }
+        savedAsIncomplete = true;
+      }
+    }
+
+    const useStructuredSubmit = isStdio && (
+      (isFilesystemTemplate && !commandLineDirtyManuallyRef.current)
+      || (isEdit && structuredCmd && !dirtyRef.current)
+    );
+    const body = {
+      name: name.trim(),
+      transport,
+      ...(useStructuredSubmit
+        ? { command: cmdPayload.command, args: cmdPayload.args }
+        : { commandLine }),
+      url,
+      scope,
+      autoApprove,
+      label,
+      env,
+      headers,
+      ...(selectedTemplateId ? { templateId: selectedTemplateId, allowIncomplete: Boolean(allowIncomplete) } : {}),
+    };
+
     setSaving(true);
     try {
       const r = isEdit
@@ -325,9 +648,10 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
           });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || '保存失败');
-      onSaved?.(name.trim(), !isEdit); // 传回名称 + 是否新增,供面板对新 server 自动探测连通性
-      // 保存成功但 server 丢弃了非法请求头键(warning),或命令不在 PATH 需改绝对路径(hint,Windows 常见)
-      // → 留在表单里内联展示(自动关掉用户就看不见了)。两者可同时出现,换行并列,谁也不顶掉谁。
+      onSaved?.(name.trim(), !isEdit, {
+        incomplete: Boolean(savedAsIncomplete),
+        templateId: selectedTemplateId,
+      });
       if (d.warning || d.hint) { setWarn([d.warning, d.hint].filter(Boolean).join('\n')); return; }
       onClose?.();
     } catch (e) {
@@ -337,40 +661,52 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
     }
   };
 
-  const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[0.8125rem] text-ink font-body focus:outline-none focus:border-accent/50';
-  const labelCls = 'text-[0.8125rem] font-medium text-ink font-body';
-  const hintCls = 'text-[0.75rem] text-ink-faint font-body';
+  const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[length:var(--fs-ui)] text-ink font-body focus:outline-none focus:border-accent/50';
+  const errorInputCls = 'w-full bg-canvas-warm border border-error rounded-lg px-3 py-2 text-[length:var(--fs-ui)] text-ink font-body focus:outline-none focus:border-error';
+  const labelCls = 'text-[length:var(--fs-ui)] font-medium text-ink font-body';
+  const hintCls = 'text-[length:var(--fs-meta)] text-ink-faint font-body';
 
-  // 审计批E2:portal 到 body —— 宿主面板 animate-glass-rise 收尾残留 transform 会把
-  // fixed inset-0 遮罩困在面板内(盖不满全屏、卡片被裁),portal 后不受任何祖先
-  // stacking context 影响(参照 FileExplorerPanel 右键菜单同手法)。点外/内部按钮
-  // 关闭逻辑不变(React 合成事件沿 React 树冒泡,不依赖 DOM 祖先)。
   return createPortal(
     <div data-cgui-submodal="1" className="fixed inset-0 z-[9500] flex items-center justify-center bg-black/40 backdrop-blur-soft animate-fade-in" onClick={onClose}>
       <div data-cgui-panel className="glass-popover w-[560px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[calc(var(--app-h,100dvh)-2rem)] flex flex-col overflow-hidden rounded-panel shadow-popover animate-glass-rise"
         onClick={(e) => e.stopPropagation()}>
-        {/* flex 列布局:头/底 shrink-0 固定,中间主体独立滚动。原来是「整卡滚动 + sticky footer」,
-            但 glassRise 动画以 scale(1)+fill:both 收尾使卡片永久带 transform,WKWebView/WebView2 里
-            transform 滚动容器内的 sticky bottom-0 失效 → 长表单滚不到底、看不到「添加」按钮。 */}
         <div className="px-5 py-4 border-b border-canvas-deep flex items-center gap-3 shrink-0 bg-canvas">
-          <button onClick={onClose} className="p-1 -ml-1 text-ink-faint hover:text-ink rounded transition-colors" title="返回"><ArrowLeft size={16} /></button>
-          <div className="flex-1 text-[0.875rem] font-medium text-ink font-body">{isEdit ? '编辑 MCP 服务器' : '添加 MCP 服务器'}</div>
-          <button onClick={onClose} className="p-1.5 hover:bg-canvas-warm rounded transition-colors"><X size={14} className="text-ink-faint" /></button>
+          <button type="button" onClick={onClose} className="p-1 -ml-1 text-ink-faint hover:text-ink rounded transition-colors" title="返回"><ArrowLeft size={16} /></button>
+          <div className="flex-1 text-[length:var(--fs-prose)] font-medium text-ink font-body">{isEdit ? '编辑 MCP 服务器' : '添加 MCP 服务器'}</div>
+          <button type="button" onClick={onClose} className="p-1.5 hover:bg-canvas-warm rounded transition-colors"><X size={14} className="text-ink-faint" /></button>
         </div>
 
-        {(
-          <div className="px-5 py-4 flex-1 overflow-y-auto min-h-0">
+        <div className="px-5 py-4 flex-1 overflow-y-auto min-h-0">
           <fieldset disabled={effectiveRestricted} className={`min-w-0 border-0 p-0 m-0 space-y-4 ${effectiveRestricted ? 'opacity-65' : ''}`}>
             {isEdit && refining && (
-              <div className="flex items-center gap-2 text-[0.75rem] text-ink-faint">
-                <RefreshCw size={11} className="animate-spin" /> 正在载入完整配置(环境变量等)…
+              <div className="flex items-center gap-2 text-[length:var(--fs-meta)] text-ink-faint">
+                <RefreshCw size={14} className="animate-spin" /> 正在载入完整配置(环境变量等)…
               </div>
             )}
-            {/* 快速模板(仅新增态):选常用 MCP 自动回填字段 */}
+
+            {/* 快速模板(仅新增态) */}
             {!isEdit && (
               <div className="space-y-1.5">
                 <div className={labelCls}>快速模板 · 可选</div>
-                <select defaultValue="" onChange={(e) => { applyTemplate(e.target.value); e.target.value = ''; }} className={inputCls}>
+                <select
+                  data-testid="mcp-template-select"
+                  value={selectedTemplateId || ''}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (!val) {
+                      setSelectedTemplateId(null);
+                      setTplMeta(null);
+                      setFsDirs([]);
+                      setStructuredCmd(null);
+                      commandLineDirtyManuallyRef.current = false;
+                      setAllowIncomplete(false);
+                      setMissingFields([]);
+                      return;
+                    }
+                    applyTemplate(val);
+                  }}
+                  className={inputCls}
+                >
                   <option value="">— 选常用 MCP 自动填写 —</option>
                   <optgroup label="选了即用(无需配置)">
                     {BUILTIN_MCP_SERVERS.filter((m) => !m.needsSetup).map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
@@ -380,27 +716,27 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
                   </optgroup>
                 </select>
                 {tplMeta && (
-                  <div className={hintCls}>
-                    {[tplMeta.note, tplMeta.needsArg].filter(Boolean).join(' ')}
+                  <div data-testid="mcp-template-guide" className={`${hintCls} leading-snug`}>
+                    {[tplMeta.setupGuide || tplMeta.note].filter(Boolean).join(' ')}
                     {tplMeta.repo && (
                       <a
+                        href={tplMeta.docs}
                         onClick={(e) => { e.preventDefault(); openExternalUrl(tplMeta.docs); }}
-                        title="在浏览器打开该 MCP 的 GitHub 项目"
+                        title="在浏览器打开该 MCP 的项目仓库或文档"
                         className="text-accent hover:underline inline-flex items-center gap-0.5 cursor-pointer ml-1 align-baseline"
-                      >{tplMeta.repo}<ExternalLink size={10} /></a>
+                      >{tplMeta.repo}<ExternalLink size={14} /></a>
                     )}
                   </div>
                 )}
-                {/* uvx 型模板缺 uv 时的内联引导(全平台扫描见后端 detectUv) */}
                 {(uvStatus === 'missing' || uvStatus === 'launched') && (
-                  <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-[0.75rem] text-ink-soft font-body leading-snug">
+                  <div data-testid="mcp-uv-missing-banner" className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-[length:var(--fs-meta)] text-ink-soft font-body leading-snug">
                     {uvStatus === 'launched' ? (
                       <span className="text-success">已在终端启动 uv 安装,装完回来重选该模板即可。</span>
                     ) : (
                       <div className="flex items-center gap-2">
                         <span className="flex-1">此 MCP 用 <code className="font-mono">uvx</code> 运行,本机未检测到 <code className="font-mono">uv</code>。装上后即可使用(uv 会自动备好 Python)。</span>
                         <button type="button" disabled={effectiveRestricted} onClick={() => { if (!effectiveRestricted) void installUv(); }}
-                          className="shrink-0 px-2.5 py-1 rounded text-on-accent bg-accent hover:bg-accent-hover text-[0.75rem] font-medium disabled:opacity-45 disabled:cursor-not-allowed">安装 uv</button>
+                          className="shrink-0 px-2.5 py-1 rounded text-on-accent bg-accent hover:bg-accent-hover text-[length:var(--fs-meta)] font-medium disabled:opacity-45 disabled:cursor-not-allowed">安装 uv</button>
                       </div>
                     )}
                   </div>
@@ -408,14 +744,135 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
               </div>
             )}
 
-            {/* 注册表搜索(仅新增态,折叠式):搜官方 MCP 注册表,选中预填表单,仍走下方「添加」提交 */}
+            {/* Zotero 双模式引导（默认本地桌面端免密钥 / 可切 Web API） */}
+            {isZoteroTemplate && (
+              <div data-testid="mcp-zotero-mode-panel" className="rounded-lg border border-canvas-deep bg-canvas-warm/60 p-3 space-y-2">
+                <div className={labelCls}>Zotero 连接模式</div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    data-testid="mcp-zotero-mode-local"
+                    aria-pressed={zoteroMode === 'local'}
+                    onClick={() => applyZoteroMode('local')}
+                    className={`text-left px-3 py-2 rounded-lg border text-[length:var(--fs-ui)] font-body transition-colors ${
+                      zoteroMode === 'local'
+                        ? 'border-accent bg-accent/10 text-ink font-medium'
+                        : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
+                    }`}
+                  >
+                    本地 Zotero 桌面端（免密钥）
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mcp-zotero-mode-web"
+                    aria-pressed={zoteroMode === 'web'}
+                    onClick={() => applyZoteroMode('web')}
+                    className={`text-left px-3 py-2 rounded-lg border text-[length:var(--fs-ui)] font-body transition-colors ${
+                      zoteroMode === 'web'
+                        ? 'border-accent bg-accent/10 text-ink font-medium'
+                        : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
+                    }`}
+                  >
+                    Zotero Web API
+                  </button>
+                </div>
+                <div className={hintCls}>
+                  {zoteroMode === 'local'
+                    ? '已自动预置 ZOTERO_LOCAL=true（免密钥）。请先打开 Zotero 7 桌面端，并在「设置 → 高级」勾选允许本地 API。'
+                    : '通过 zotero.org 云端 API 连接，请在下方环境变量填写 ZOTERO_API_KEY 与 ZOTERO_LIBRARY_ID。'}
+                </div>
+              </div>
+            )}
+
+            {/* Filesystem 允许目录引导（选择目录 + 手动输入绝对路径 + 芯片列表） */}
+            {isFilesystemTemplate && (
+              <div
+                data-testid="mcp-fs-dirs-panel"
+                className={`rounded-lg border p-3 space-y-2 ${
+                  missingFields.includes('directories')
+                    ? 'border-error bg-error/5'
+                    : 'border-canvas-deep bg-canvas-warm/60'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className={labelCls}>允许访问的目录（必填）</span>
+                  <button
+                    type="button"
+                    data-testid="mcp-pick-dir-btn"
+                    disabled={effectiveRestricted || pickingDir}
+                    onClick={() => { if (!effectiveRestricted) void handlePickFsDir(); }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-accent text-on-accent text-[length:var(--fs-meta)] font-medium hover:bg-accent/90 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+                  >
+                    <FolderOpen size={14} />
+                    {pickingDir ? '选择中…' : '选择目录'}
+                  </button>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={fsInputRef}
+                    data-testid="mcp-fs-dir-input"
+                    value={fsManualInput}
+                    onChange={(e) => setFsManualInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        if (isImeReactKeydown(e)) return;
+                        e.preventDefault();
+                        addManualFsDir();
+                      }
+                    }}
+                    placeholder="输入目录绝对路径（如 /Users/you/project），按 Enter 添加"
+                    className={`${missingFields.includes('directories') ? errorInputCls : inputCls} font-mono flex-1`}
+                  />
+                  <button
+                    type="button"
+                    data-testid="mcp-fs-dir-add-btn"
+                    onClick={addManualFsDir}
+                    className="shrink-0 px-2.5 py-2 rounded-lg border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] text-ink hover:bg-canvas-warm transition-colors"
+                  >
+                    添加路径
+                  </button>
+                </div>
+                {fsDirs.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5" data-testid="mcp-fs-dir-chips">
+                    {fsDirs.map((dir, idx) => {
+                      const valid = isAbsoluteFsPath(dir);
+                      return (
+                        <span
+                          key={`${dir}-${idx}`}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[length:var(--fs-meta)] font-mono max-w-full ${
+                            valid
+                              ? 'border-canvas-deep bg-canvas text-ink'
+                              : 'border-error bg-error/10 text-error'
+                          }`}
+                        >
+                          <span className="truncate">{dir}</span>
+                          <button
+                            type="button"
+                            onClick={() => removeFsDir(idx)}
+                            aria-label={`移除目录 ${dir}`}
+                            className="text-ink-faint hover:text-error shrink-0"
+                          >
+                            <X size={14} />
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className={hintCls}>尚未添加目录。所有目录均须为绝对路径，含空格的路径会自动作为完整参数保存。</div>
+                )}
+              </div>
+            )}
+
+            {/* 注册表搜索(仅新增态) */}
             {!isEdit && (
               <div className="space-y-1.5">
                 <button
+                  type="button"
                   onClick={() => setRegOpen((v) => !v)}
-                  className="w-full flex items-center gap-1.5 text-[0.8125rem] font-medium text-ink-faint hover:text-ink transition-colors">
+                  className="w-full flex items-center gap-1.5 text-[length:var(--fs-ui)] font-medium text-ink-faint hover:text-ink transition-colors">
                   <ChevronRight size={13} className={`transition-transform ${regOpen ? 'rotate-90' : ''}`} />
-                  <Search size={12} />
+                  <Search size={14} />
                   从 MCP 注册表搜索
                 </button>
                 {regOpen && (
@@ -429,25 +886,25 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
                         className={`${inputCls} pl-8`} />
                     </div>
                     <div className={hintCls}>数据来自 registry.modelcontextprotocol.io。选中条目后配置预填入下方表单,确认或修改后点「添加」。</div>
-                    {regErr && <div className="text-[0.75rem] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all">{regErr}</div>}
-                    {regLoading && <div className="flex items-center gap-1.5 text-[0.75rem] text-ink-faint"><RefreshCw size={11} className="animate-spin" />搜索中…</div>}
+                    {regErr && <div className="text-[length:var(--fs-meta)] text-error bg-error/10 border border-error/20 rounded px-2 py-1.5 break-all">{regErr}</div>}
+                    {regLoading && <div className="flex items-center gap-1.5 text-[length:var(--fs-meta)] text-ink-faint"><RefreshCw size={14} className="animate-spin" />搜索中…</div>}
                     {!regLoading && !regErr && regItems && regItems.length === 0 && (
-                      <div className="text-[0.75rem] text-ink-faint py-1">无匹配结果,换个关键词。</div>
+                      <div className="text-[length:var(--fs-meta)] text-ink-faint py-1">无匹配结果,换个关键词。</div>
                     )}
                     {!regLoading && regItems && regItems.length > 0 && (
                       <div className="max-h-[220px] overflow-y-auto rounded-lg border border-canvas-deep divide-y divide-canvas-deep/60">
                         {regItems.map((it) => (
-                          <button key={it.name} onClick={() => applyRegistryItem(it)}
+                          <button type="button" key={it.name} onClick={() => applyRegistryItem(it)}
                             title="选中后将该条目的配置预填入下方表单"
                             className="w-full text-left px-3 py-2 hover:bg-canvas-warm transition-colors">
                             <div className="flex items-center gap-2">
-                              <span className="text-[0.8125rem] font-medium text-ink font-body truncate">{it.id || it.name}</span>
-                              <span className="shrink-0 text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
+                              <span className="text-[length:var(--fs-ui)] font-medium text-ink font-body truncate">{it.id || it.name}</span>
+                              <span className="shrink-0 text-[length:var(--fs-meta)] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono">
                                 {it.kind === 'remote' ? `远程 ${it.transport}` : it.kind}
                               </span>
-                              {it.version && <span className="shrink-0 text-[0.75rem] text-ink-ghost font-mono">v{it.version}</span>}
+                              {it.version && <span className="shrink-0 text-[length:var(--fs-meta)] text-ink-ghost font-mono">v{it.version}</span>}
                             </div>
-                            {it.description && <div className="text-[0.75rem] text-ink-faint font-body leading-snug mt-0.5 line-clamp-2">{it.description}</div>}
+                            {it.description && <div className="text-[length:var(--fs-meta)] text-ink-faint font-body leading-snug mt-0.5 line-clamp-2">{it.description}</div>}
                           </button>
                         ))}
                       </div>
@@ -484,9 +941,25 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
               <div className={labelCls}>{isStdio ? '命令' : 'URL'}</div>
               {isStdio ? (
                 <>
-                  <textarea value={commandLine} onChange={(e) => { dirtyRef.current = true; setCommandLine(e.target.value); }} rows={2}
-                    className={`${inputCls} font-mono resize-y`} placeholder="npx -y mcp-server-xxx --arg1 value1" />
-                  <div className={hintCls}>整行命令会按空格(尊重引号)拆成 command + 参数，等价 claude code 的 <code className="font-mono">command</code> / <code className="font-mono">args</code>。</div>
+                  <textarea
+                    value={commandLine}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      dirtyRef.current = true;
+                      commandLineDirtyManuallyRef.current = true;
+                      setCommandLine(next);
+                      if (isFilesystemTemplate) {
+                        const parsed = parseClientCommandLine(next);
+                        const tpl = findBuiltinMcp('filesystem');
+                        setFsDirs(extractBuiltinArgDirectories(tpl, parsed.command, parsed.args));
+                        setStructuredCmd(parsed);
+                      }
+                    }}
+                    rows={2}
+                    className={`${inputCls} font-mono resize-y`}
+                    placeholder="npx -y mcp-server-xxx --arg1 value1"
+                  />
+                  <div className={hintCls}>整行命令按双引号规则无损拆成 command + 参数，等价 <code className="font-mono">command</code> / <code className="font-mono">args</code>。</div>
                 </>
               ) : (
                 <input value={url} onChange={(e) => { dirtyRef.current = true; setUrl(e.target.value); }} className={`${inputCls} font-mono`} placeholder="https://example.com/mcp" />
@@ -503,7 +976,7 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
               </div>
               <label className="flex items-center gap-2 pt-7 cursor-pointer select-none">
                 <input type="checkbox" checked={autoApprove} onChange={(e) => setAutoApprove(e.target.checked)} className="accent-accent" />
-                <span className="text-[0.8125rem] text-ink font-body">自动执行工具</span>
+                <span className="text-[length:var(--fs-ui)] text-ink font-body">自动执行工具</span>
                 <span className={hintCls} title="勾选后该服务器的工具调用不再弹权限确认，直接放行">(免确认)</span>
               </label>
             </div>
@@ -512,63 +985,133 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
             <div className="space-y-1.5">
               <div className="flex items-center gap-2">
                 <span className={labelCls}>环境变量</span>
-                <button onClick={addEnv} className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-accent"><Plus size={13} /></button>
+                <button type="button" onClick={addEnv} className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-accent"><Plus size={13} /></button>
               </div>
               {envRows.length === 0 && <div className={hintCls}>无。点 + 添加 KEY=VALUE。</div>}
-              {envRows.map((row, i) => (
-                <div key={i} className="flex items-center gap-2">
-                  <input value={row.k} onChange={(e) => setEnv(i, 'k', e.target.value)} placeholder="KEY"
-                    className={`${inputCls} font-mono flex-1`} />
-                  <span className="text-ink-faint">=</span>
-                  <input value={row.v} onChange={(e) => setEnv(i, 'v', e.target.value)} placeholder="value"
-                    className={`${inputCls} font-mono flex-1`} />
-                  <button onClick={() => delEnv(i)} className="p-1 text-ink-faint hover:text-error shrink-0"><Trash2 size={13} /></button>
-                </div>
-              ))}
-              {/* 内置目录带的 env 说明(去哪申请 key 等):独立成区,不塞进窄的 value 输入框(会显示不全)。 */}
+              {envRows.map((row, i) => {
+                const envKey = row.k.trim();
+                const isSecret = Boolean(row.secret || isSecretEnvKey(envKey, activeTemplate));
+                const isMissing = envKey && missingFields.includes(envKey);
+                const revealed = revealedEnv.has(i);
+                return (
+                  <div key={i} className="flex items-center gap-2">
+                    <input
+                      value={row.k}
+                      onChange={(e) => setEnv(i, 'k', e.target.value)}
+                      placeholder="KEY"
+                      className={`${inputCls} font-mono flex-1`}
+                    />
+                    <span className="text-ink-faint">=</span>
+                    <div className="relative flex-1 flex items-center">
+                      <input
+                        ref={(el) => {
+                          if (envKey) {
+                            if (el) envInputRefs.current.set(envKey, el);
+                            else envInputRefs.current.delete(envKey);
+                          }
+                        }}
+                        name={envKey || undefined}
+                        aria-label={envKey || '环境变量值'}
+                        data-env-key={envKey || undefined}
+                        type={isSecret && !revealed ? 'password' : 'text'}
+                        autoComplete="off"
+                        value={row.v}
+                        onChange={(e) => setEnv(i, 'v', e.target.value)}
+                        placeholder={row.required && envKey ? `必填：${envKey}` : (envKey || 'value')}
+                        className={`${isMissing ? errorInputCls : inputCls} font-mono flex-1 ${isSecret ? 'pr-8' : ''}`}
+                      />
+                      {isSecret && (
+                        <button
+                          type="button"
+                          onClick={() => toggleRevealEnv(i)}
+                          aria-label={revealed ? `隐藏 ${envKey || '密钥'}` : `显示 ${envKey || '密钥'}`}
+                          title={revealed ? '隐藏密钥' : '显示密钥'}
+                          className="absolute right-2 p-1 text-ink-faint hover:text-ink transition-colors"
+                        >
+                          {revealed ? <EyeOff size={14} /> : <Eye size={14} />}
+                        </button>
+                      )}
+                    </div>
+                    <button type="button" onClick={() => delEnv(i)} className="p-1 text-ink-faint hover:text-error shrink-0"><Trash2 size={13} /></button>
+                  </div>
+                );
+              })}
               {envRows.some((r) => r.hint) && (
-                <div className="rounded-lg bg-canvas-warm/60 border border-canvas-deep px-3 py-2 text-[0.75rem] text-ink-muted font-body leading-snug space-y-1">
+                <div className="rounded-lg bg-canvas-warm/60 border border-canvas-deep px-3 py-2 text-[length:var(--fs-meta)] text-ink-muted font-body leading-snug space-y-1">
                   {envRows.filter((r) => r.hint).map((r, i) => (
                     <div key={i}><span className="font-mono text-ink-soft">{r.k || 'KEY'}</span>:{r.hint}</div>
                   ))}
                 </div>
               )}
-              {emptyTplEnvKeys.length > 0 && (
-                <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-[0.75rem] text-amber-700 font-body leading-snug">
-                  未填 {emptyTplEnvKeys.join('、')},该 server 可能无法连接。可先保存,稍后编辑补填。
-                </div>
-              )}
             </div>
 
-            {/* 请求头(仅 http/sse):每对写成 claude mcp add 的 -H "Key: Value"。远程 server
-                (如 smithery 系)常需 Authorization: Bearer xxx 才能连上。 */}
+            {/* 必填缺失时的占位保存开关（allowIncomplete） */}
+            {selectedTemplateId && !liveTemplateValidation.ok && (
+              <div className="rounded-lg bg-amber-500/10 border border-amber-500/25 px-3 py-2 space-y-1.5 text-[length:var(--fs-meta)] text-amber-700 font-body leading-snug">
+                <div>{liveTemplateValidation.message}</div>
+                <label className="flex items-center gap-2 cursor-pointer select-none text-ink">
+                  <input
+                    type="checkbox"
+                    data-testid="mcp-allow-incomplete"
+                    checked={allowIncomplete}
+                    onChange={(e) => {
+                      setAllowIncomplete(e.target.checked);
+                      if (e.target.checked) {
+                        setErr('');
+                        setMissingFields([]);
+                      }
+                    }}
+                    className="accent-accent"
+                  />
+                  <span>仍要先保存（稍后补填）</span>
+                </label>
+              </div>
+            )}
+
+            {/* 请求头(仅 http/sse) */}
             {!isStdio && (
               <div className="space-y-1.5">
                 <div className="flex items-center gap-2">
                   <span className={labelCls}>请求头 (headers)</span>
-                  <button onClick={addHeader} className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-accent"><Plus size={13} /></button>
+                  <button type="button" onClick={addHeader} className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-accent"><Plus size={13} /></button>
                 </div>
                 {headerRows.length === 0 && <div className={hintCls}>无。若该 server 需要认证,点 + 添加,如 Authorization = Bearer xxx。</div>}
-                {headerRows.map((row, i) => (
-                  <div key={i} className="flex items-center gap-2">
-                    {/* 非法键名(server 保存时会丢弃)即时标红:直接替换 border 类,不靠 !important 竞争 */}
-                    <input value={row.k} onChange={(e) => setHeader(i, 'k', e.target.value)} placeholder="Header-Name"
-                      className={`${row.k.trim() && !HEADER_KEY_RE.test(row.k.trim()) ? inputCls.replace('border-canvas-deep', 'border-error') : inputCls} font-mono flex-1`} />
-                    <span className="text-ink-faint">:</span>
-                    {/* 请求头的值多为 Bearer token 等密钥,按敏感值处理:密码框显示。 */}
-                    <input type="password" autoComplete="off" value={row.v} onChange={(e) => setHeader(i, 'v', e.target.value)} placeholder="value"
-                      className={`${inputCls} font-mono flex-1`} />
-                    <button onClick={() => delHeader(i)} className="p-1 text-ink-faint hover:text-error shrink-0"><Trash2 size={13} /></button>
-                  </div>
-                ))}
+                {headerRows.map((row, i) => {
+                  const revealed = revealedHeader.has(i);
+                  return (
+                    <div key={i} className="flex items-center gap-2">
+                      <input value={row.k} onChange={(e) => setHeader(i, 'k', e.target.value)} placeholder="Header-Name"
+                        className={`${row.k.trim() && !HEADER_KEY_RE.test(row.k.trim()) ? errorInputCls : inputCls} font-mono flex-1`} />
+                      <span className="text-ink-faint">:</span>
+                      <div className="relative flex-1 flex items-center">
+                        <input
+                          type={revealed ? 'text' : 'password'}
+                          autoComplete="off"
+                          value={row.v}
+                          onChange={(e) => setHeader(i, 'v', e.target.value)}
+                          placeholder="value"
+                          className={`${inputCls} font-mono flex-1 pr-8`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => toggleRevealHeader(i)}
+                          aria-label={revealed ? '隐藏请求头值' : '显示请求头值'}
+                          className="absolute right-2 p-1 text-ink-faint hover:text-ink transition-colors"
+                        >
+                          {revealed ? <EyeOff size={14} /> : <Eye size={14} />}
+                        </button>
+                      </div>
+                      <button type="button" onClick={() => delHeader(i)} className="p-1 text-ink-faint hover:text-error shrink-0"><Trash2 size={13} /></button>
+                    </div>
+                  );
+                })}
                 {badHeaderKeys.length > 0 && (
-                  <div className="text-[0.75rem] text-error font-body leading-snug">
+                  <div className="text-[length:var(--fs-meta)] text-error font-body leading-snug">
                     键名 {badHeaderKeys.join('、')} 含非法字符(仅允许字母数字与 {'!#$%&\'*+.^_`|~-'}),保存时该请求头将被忽略。
                   </div>
                 )}
-                {/* 注册表条目声明的请求头说明(必填/密钥等),布局同 env 的 hint 区。 */}
                 {headerRows.some((r) => r.hint) && (
-                  <div className="rounded-lg bg-canvas-warm/60 border border-canvas-deep px-3 py-2 text-[0.75rem] text-ink-muted font-body leading-snug space-y-1">
+                  <div className="rounded-lg bg-canvas-warm/60 border border-canvas-deep px-3 py-2 text-[length:var(--fs-meta)] text-ink-muted font-body leading-snug space-y-1">
                     {headerRows.filter((r) => r.hint).map((r, i) => (
                       <div key={i}><span className="font-mono text-ink-soft">{r.k || 'Header'}</span>:{r.hint}</div>
                     ))}
@@ -577,43 +1120,43 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
               </div>
             )}
 
-            {/* 工具管理:编辑时可逐个启用/禁用;添加时按草稿配置预览清单(添加前就能看这个 server 有什么工具)。 */}
+            {/* 工具管理/预览 */}
             {(isEdit || (isStdio && commandLine.trim())) && (
               <div className="space-y-1.5">
                 <div className="flex items-center gap-2">
                   <span className={labelCls}>工具</span>
                   {!toolsState.open && (
                     <button type="button" disabled={effectiveRestricted} onClick={() => { if (!effectiveRestricted) void loadTools(); }}
-                      className="flex items-center gap-1 text-[0.75rem] px-2 py-0.5 rounded text-accent hover:bg-accent/10 disabled:opacity-45 disabled:cursor-not-allowed">
-                      <RefreshCw size={11} />{isEdit ? '查看工具（可单独启用/禁用）' : '查看工具（按当前配置连一次预览）'}
+                      className="flex items-center gap-1 text-[length:var(--fs-meta)] px-2 py-0.5 rounded text-accent hover:bg-accent/10 disabled:opacity-45 disabled:cursor-not-allowed">
+                      <RefreshCw size={14} />{isEdit ? '查看工具（可单独启用/禁用）' : '查看工具（按当前配置连一次预览）'}
                     </button>
                   )}
                   {toolsState.open && !toolsState.loading && (
                     <button type="button" disabled={effectiveRestricted} onClick={() => { if (!effectiveRestricted) void loadTools(true); }} className="p-0.5 rounded hover:bg-canvas-warm text-ink-faint hover:text-accent disabled:opacity-45 disabled:cursor-not-allowed" title="刷新(重新连接读取)">
-                      <RefreshCw size={12} />
+                      <RefreshCw size={14} />
                     </button>
                   )}
                 </div>
                 {toolsState.loading && <div className={hintCls}>正在连接 server 拉取工具清单…（约几秒)</div>}
-                {toolsState.err && <div className="text-[0.75rem] text-error whitespace-pre-wrap break-all">{toolsState.err}</div>}
+                {toolsState.err && <div className="text-[length:var(--fs-meta)] text-error whitespace-pre-wrap break-all">{toolsState.err}</div>}
                 {toolsState.note && <div className={`${hintCls} whitespace-pre-wrap break-all`}>{toolsState.note}</div>}
                 {toolsState.open && !toolsState.loading && Array.isArray(toolsState.list) && (
                   <div className="max-h-[220px] overflow-y-auto rounded-lg border border-canvas-deep divide-y divide-canvas-deep/60">
-                    {toolsState.list.length === 0 && <div className="px-3 py-2 text-[0.75rem] text-ink-faint">该 server 未暴露工具。</div>}
+                    {toolsState.list.length === 0 && <div className="px-3 py-2 text-[length:var(--fs-meta)] text-ink-faint">该 server 未暴露工具。</div>}
                     {toolsState.list.map((t) => (
                       <div key={t.name} className="flex items-start gap-2 px-3 py-1.5">
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center gap-1 min-w-0">
-                            <span className={`text-[0.8125rem] font-mono truncate ${t.enabled === false ? 'text-ink-faint' : 'text-ink'}`}>{t.name}</span>
+                            <span className={`text-[length:var(--fs-ui)] font-mono truncate ${t.enabled === false ? 'text-ink-faint' : 'text-ink'}`}>{t.name}</span>
                             {toolAnnotationTags(t).map((tag) => (
-                              <span key={tag} className="shrink-0 text-[0.75rem] px-1 py-px rounded bg-canvas-deep text-ink-faint font-body">{tag}</span>
+                              <span key={tag} className="shrink-0 text-[length:var(--fs-meta)] px-1 py-px rounded bg-canvas-deep text-ink-faint font-body">{tag}</span>
                             ))}
                           </div>
-                          {t.description && <div className="text-[0.75rem] text-ink-faint leading-snug line-clamp-2">{t.description}</div>}
+                          {t.description && <div className="text-[length:var(--fs-meta)] text-ink-faint leading-snug line-clamp-2">{t.description}</div>}
                         </div>
                         {isEdit && (
-                          <button onClick={() => { if (!effectiveRestricted) void toggleTool(t.name, !t.enabled); }} disabled={effectiveRestricted || toolsBusy === t.name}
-                            className={`shrink-0 text-[0.75rem] px-1.5 py-0.5 rounded transition-colors ${
+                          <button type="button" onClick={() => { if (!effectiveRestricted) void toggleTool(t.name, !t.enabled); }} disabled={effectiveRestricted || toolsBusy === t.name}
+                            className={`shrink-0 text-[length:var(--fs-meta)] px-1.5 py-0.5 rounded transition-colors ${
                               t.enabled ? 'text-accent hover:bg-accent/10' : 'text-ink-faint bg-canvas-warm hover:text-ink'
                             } disabled:opacity-40`}>
                             {t.enabled ? '已启用' : '已禁用'}
@@ -627,22 +1170,20 @@ export function McpForm({ editing, seed, onClose, onSaved, isRestricted = false 
               </div>
             )}
 
-            {err && <div className="text-[0.8125rem] text-error bg-error/10 border border-error/20 rounded px-3 py-2 whitespace-pre-wrap break-all">{err}</div>}
-            {/* 保存已成功但 server 丢弃了非法请求头键:琥珀色警告(非错误),用户修正键名重新保存即可。 */}
+            {err && <div data-testid="mcp-form-error" className="text-[length:var(--fs-ui)] text-error bg-error/10 border border-error/20 rounded px-3 py-2 whitespace-pre-wrap break-all">{err}</div>}
             {warn && (
-              <div className="text-[0.8125rem] text-amber-700 bg-amber-500/10 border border-amber-500/25 rounded px-3 py-2 whitespace-pre-wrap break-all">
+              <div className="text-[length:var(--fs-ui)] text-amber-700 bg-amber-500/10 border border-amber-500/25 rounded px-3 py-2 whitespace-pre-wrap break-all">
                 已保存,但:{warn}
               </div>
             )}
           </fieldset>
-          </div>
-        )}
+        </div>
 
         <div className="px-5 py-3 border-t border-canvas-deep flex items-center justify-end gap-2 bg-canvas-warm/40 shrink-0">
-          <button onClick={onClose} className="px-3 py-1.5 text-[0.8125rem] text-ink-muted hover:text-ink rounded-md hover:bg-canvas-warm transition-colors">取消</button>
-          <button onClick={() => { if (!effectiveRestricted) void save(); }} disabled={effectiveRestricted || saving}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-[0.8125rem] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
-            {saving && <RefreshCw size={12} className="animate-spin" />}
+          <button type="button" onClick={onClose} className="px-3 py-1.5 text-[length:var(--fs-ui)] text-ink-muted hover:text-ink rounded-md hover:bg-canvas-warm transition-colors">取消</button>
+          <button type="button" data-testid="mcp-form-submit" onClick={() => { if (!effectiveRestricted) void save(); }} disabled={effectiveRestricted || saving}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-[length:var(--fs-ui)] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+            {saving && <RefreshCw size={14} className="animate-spin" />}
             {isEdit ? '保存' : '添加'}
           </button>
         </div>

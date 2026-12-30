@@ -2,6 +2,8 @@ import { Router } from 'express';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { platform, homedir } from 'os';
+import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
+import { powershellExePath } from '../utils/win-cmd.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
@@ -16,20 +18,20 @@ const router = Router();
  * running under a GUI session (not headless / SSH) for the dialog to appear.
  */
 router.post('/pick-directory', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，公网受限访问已拦截' });
+  }
   // Windows — PowerShell + .NET WinForms FolderBrowserDialog.
   if (platform() === 'win32') {
-    const promptText = String(req.body?.prompt || '选择工作区目录');
-    const startDirRaw = (req.body?.startDir && typeof req.body.startDir === 'string')
+    const promptText = String(req.body?.prompt || '选择工作区目录').replace(/[\r\n\0]+/g, ' ');
+    const startDirRaw = ((req.body?.startDir && typeof req.body.startDir === 'string')
       ? req.body.startDir
-      : `${homedir()}\\Desktop`;
-    // PowerShell single-quoted strings don't interpolate $vars; the only
-    // escape is doubling embedded single quotes. Drop newlines too so a
-    // crafted prompt can't break out of the literal.
-    const escPS = (s) => s.replace(/[\r\n]+/g, ' ').replace(/'/g, "''");
+      : `${homedir()}\\Desktop`).replace(/[\r\n\0]+/g, '');
+    // 通过子进程环境变量传参，脚本内仅读取 $env:CGUI_PICKER_*，彻底杜绝 PowerShell 5.1 Unicode 弯引号单引号逃逸。
     const script = [
       // UTF-8 stdout so Chinese paths survive the round-trip (Windows
       // PowerShell 5's default is the system code page → garbled CJK).
-      "[Console]::OutputEncoding = [Text.UTF8Encoding]::new()",
+      "[Console]::OutputEncoding = $OutputEncoding = [System.Text.Encoding]::UTF8",
       "Add-Type -AssemblyName System.Windows.Forms",
       // CP-1:FolderBrowserDialog 由独立 powershell 进程开,不属于 GUI 窗口、拿不到前台焦点 →
       // 被 GUI 窗口盖在后面(用户报"被置顶的 GUI 盖住")。给它一个 TopMost 的隐藏 owner 窗口,
@@ -40,8 +42,8 @@ router.post('/pick-directory', async (req, res) => {
       "$owner.Opacity = 0",
       "[void]$owner.Show(); [void]$owner.Activate()",
       "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog",
-      `$dlg.Description = '${escPS(promptText)}'`,
-      `$dlg.SelectedPath = '${escPS(startDirRaw)}'`,
+      "$dlg.Description = $env:CGUI_PICKER_PROMPT",
+      "$dlg.SelectedPath = $env:CGUI_PICKER_START_DIR",
       "$dlg.ShowNewFolderButton = $true",
       "$r = $dlg.ShowDialog($owner)",
       "$owner.Close()",
@@ -51,9 +53,18 @@ router.post('/pick-directory', async (req, res) => {
       // -Sta: WinForms REQUIRES single-threaded apartment; PowerShell defaults
       // to MTA which crashes ShowDialog with "OLE called on a thread that
       // hasn't been initialized as STA".
-      const { stdout } = await execFileP('powershell.exe', [
-        '-NoProfile', '-Sta', '-Command', script,
-      ], { timeout: 120000, encoding: 'utf8' });
+      const { stdout } = await execFileP(powershellExePath(process.env), [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Sta', '-Command', script,
+      ], {
+        timeout: 120000,
+        encoding: 'utf8',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          CGUI_PICKER_PROMPT: promptText,
+          CGUI_PICKER_START_DIR: startDirRaw,
+        },
+      });
       const dir = stdout.trim();
       if (!dir) return res.json({ path: null });  // user cancelled
       res.json({ path: dir });

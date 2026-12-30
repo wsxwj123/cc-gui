@@ -147,7 +147,7 @@ function verifyMacBundleAfterBuild() {
     console.error(`[public-build] 打包产物缺少随包运行时目录: ${bundledRuntimeDir}`);
     return 1;
   }
-  const verifyRes = run('node', ['scripts/prepare-bundled-runtime.mjs', '--verify-only', '--out-dir', bundledRuntimeDir]);
+  const verifyRes = run('node', ['scripts/prepare-bundled-runtime.mjs', '--verify-only', '--smoke', '--out-dir', bundledRuntimeDir]);
   if (verifyRes !== 0) return verifyRes;
   const bundledNode = path.join(bundledRuntimeDir, 'bin', 'node');
   const serverModules = path.join(appPath, 'Contents', 'Resources', '_up_', 'node_modules');

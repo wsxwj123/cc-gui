@@ -15,53 +15,88 @@ import { notifyMcpjsonChanged, MCPJSON_STATE_LABEL, MCPJSON_VIA_LABEL, MCPJSON_D
 import { usePanelScope } from './PanelScopeContext.jsx';
 import { formatPingDetail } from '../utils/mcpPingFormat.js';
 
-function PingButton({ name, disabled = false }) {
-  const [state, setState] = useState(null); // null | 'busy' | 'ok' | 'err'
+function PingButton({ name, disabled = false, onLogin = null }) {
+  const [state, setState] = useState(null); // null | 'busy' | 'ok' | 'mirror-ok' | 'needs-auth' | 'err'
   const [detail, setDetail] = useState('');
   const timerRef = useRef(null);
   useEffect(() => () => clearTimeout(timerRef.current), []);
   const ping = async (e) => {
     e?.stopPropagation();
     if (disabled) return;
-    // 上一次成功留下的 3s 清除定时器必须在【发起时】就取消:成功后 3s 内再 ping 且这次失败,
-    // 旧定时器照样触发 setState(null),把刚摆出来的失败原因提前抹掉(看着像"点了没反应")。
     clearTimeout(timerRef.current);
     setState('busy'); setDetail('');
     try {
       const r = await fetch(`/api/mcp/${encodeURIComponent(name)}/ping`);
-      const d = await r.json();
-      const ok = d.status === 'ok';
-      setDetail(formatPingDetail(d));
-      setState(ok ? 'ok' : 'err');
-      if (ok) timerRef.current = setTimeout(() => setState(null), 3000); // 成功才自动消失;失败保留让用户看清原因
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setDetail((typeof d?.error === 'string' && d.error.trim()) || `HTTP ${r.status}`);
+        setState('err');
+      } else if (d.status === 'ok') {
+        setDetail(formatPingDetail(d));
+        setState(d.viaMirror ? 'mirror-ok' : 'ok');
+        timerRef.current = setTimeout(() => setState(null), d.viaMirror ? 6000 : 3000);
+      } else if (d.status === 'needs-auth' || d.needsAuth === true) {
+        setDetail(formatPingDetail(d));
+        setState('needs-auth');
+      } else {
+        setDetail(formatPingDetail(d));
+        setState('err');
+      }
     } catch (err) {
       setState('err'); setDetail(err.message);
     }
   };
   return (
-    // 浮层锚定到整张服务器卡片(卡片有 relative)而非本按钮:锚按钮时 w-64 向左展开会越过
-    // 面板左边界(Windows 用户实报溢出);left-0/right-0 撑满卡片宽,永不越界。
     <span className="inline-flex">
       <button type="button" onClick={ping} disabled={disabled}
-        title={disabled ? '公网受限模式已禁用探测' : (state === 'err' ? '连接失败 —— 见下方原因' : '点击测试 MCP 服务器连通性 (ping)')}
+        title={disabled ? '公网受限模式已禁用探测' : (state === 'err' ? '连接失败 —— 见下方原因' : state === 'needs-auth' ? '需要完成浏览器 OAuth 授权登录' : '点击测试 MCP 服务器连通性 (ping)')}
         className={`p-1 rounded transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-          state === 'ok' ? 'text-success' :
+          state === 'ok' || state === 'mirror-ok' ? 'text-success' :
+          state === 'needs-auth' ? 'text-amber-700' :
           state === 'err' ? 'text-error' :
           state === 'busy' ? 'text-ink-muted' :
           'text-ink-faint hover:text-ink-muted'
         }`}>
         {state === 'busy' ? <Activity size={14} className="animate-pulse" />
-          : state === 'ok' ? <Check size={14} />
+          : state === 'ok' || state === 'mirror-ok' ? <Check size={14} />
+          : state === 'needs-auth' ? <LogIn size={14} />
           : state === 'err' ? <X size={14} />
           : <Activity size={14} />}
       </button>
-      {/* 失败原因浮层:可见、可滚、手动关闭(不自动消失)—— 修"看不见报错" */}
+      {state === 'mirror-ok' && (
+        <div className="absolute left-0 right-0 top-full mt-1 z-[60] rounded-lg border border-success/30 bg-canvas shadow-popover p-2.5"
+          onClick={(e) => e.stopPropagation()}>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[length:var(--fs-ui)] leading-[1.2] text-success font-body">已自动通过国内镜像完成首次依赖拉取并连通</span>
+            <button type="button" onClick={(e) => { e.stopPropagation(); setState(null); }} className="text-ink-faint hover:text-ink"><X size={14} /></button>
+          </div>
+        </div>
+      )}
+      {state === 'needs-auth' && (
+        <div data-testid="mcp-ping-needs-auth" className="absolute left-0 right-0 top-full mt-1 z-[60] rounded-lg border border-amber-500/35 bg-canvas shadow-popover p-2.5 space-y-2"
+          onClick={(e) => e.stopPropagation()}>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[length:var(--fs-ui)] leading-[1.2] text-amber-700 font-body font-medium">需要完成浏览器 OAuth 授权</span>
+            <button type="button" onClick={(e) => { e.stopPropagation(); setState(null); }} className="text-ink-faint hover:text-ink"><X size={14} /></button>
+          </div>
+          {onLogin && (
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={(e) => { e.stopPropagation(); setState(null); onLogin(); }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-on-accent bg-accent hover:bg-accent/90 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              <LogIn size={14} />立即去登录
+            </button>
+          )}
+        </div>
+      )}
       {state === 'err' && detail && (
         <div className="absolute left-0 right-0 top-full mt-1 z-[60] max-h-56 overflow-auto rounded-lg border border-error/30 bg-canvas shadow-popover p-2.5"
           onClick={(e) => e.stopPropagation()}>
           <div className="flex items-center justify-between mb-1.5">
             <span className="text-[length:var(--fs-ui)] leading-[1.2] text-error font-body font-medium">连接失败原因</span>
-            <button onClick={(e) => { e.stopPropagation(); setState(null); }} className="text-ink-faint hover:text-ink"><X size={14} /></button>
+            <button type="button" onClick={(e) => { e.stopPropagation(); setState(null); }} className="text-ink-faint hover:text-ink"><X size={14} /></button>
           </div>
           <pre className="text-[length:var(--fs-ui)] text-ink-soft font-mono whitespace-pre-wrap break-all leading-snug">{detail}</pre>
         </div>
@@ -245,17 +280,29 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
     notifyMcpjsonChanged(cwd);
   };
 
-  // 新添加的 server 自动 ping 一次:失败立刻把真实原因(stderr)摆出来,不用等用户手动点测试。
+  // 新添加的 server 自动 ping 一次:区分成功/镜像成功/needs-auth/失败
   const autoProbe = async (name) => {
     setProbe({ name, busy: true });
     try {
       const r = await fetch(`/api/mcp/${encodeURIComponent(name)}/ping`);
-      const d = await r.json();
+      const d = await r.json().catch(() => ({}));
       if (!mounted.current) return;
-      if (d.status === 'ok') setProbe(null);
-      else setProbe({ name, detail: formatPingDetail(d) });
+      if (!r.ok) {
+        setProbe({ name, status: 'error', detail: (typeof d?.error === 'string' && d.error.trim()) || `HTTP ${r.status}` });
+      } else if (d.status === 'ok') {
+        if (d.viaMirror) {
+          setProbe({ name, status: 'mirror-ok', detail: '已自动通过国内镜像完成首次依赖拉取并连通' });
+        } else {
+          setProbe(null);
+        }
+      } else if (d.status === 'needs-auth' || d.needsAuth === true) {
+        setProbe({ name, status: 'needs-auth', detail: formatPingDetail(d) });
+        setServers((prev) => prev.map((s) => (s.name === name ? { ...s, status: 'needs-auth' } : s)));
+      } else {
+        setProbe({ name, status: 'error', detail: formatPingDetail(d) });
+      }
     } catch (err) {
-      if (mounted.current) setProbe({ name, detail: err.message });
+      if (mounted.current) setProbe({ name, status: 'error', detail: err.message });
     }
   };
 
@@ -958,17 +1005,55 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
           <button onClick={() => setRestartHint(false)} className="text-amber-700/70 hover:text-amber-700">✕</button>
         </div>
       )}
-      {/* 添加后自动探测结果:进行中 / 失败(含子进程 stderr 真因),成功不打扰 */}
+      {/* 添加后自动探测结果:进行中 / 占位保存提示 / 国内镜像成功 / needs-auth 琥珀引导 / 失败 */}
       {probe?.busy && (
         <div className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2">
           <Activity size={14} className="animate-pulse" />正在测试「{probe.name}」连通性…
         </div>
       )}
-      {probe && !probe.busy && (
-        <div className="rounded-lg border border-error/30 bg-error/5 px-3 py-2 space-y-1">
+      {probe && !probe.busy && probe.status === 'incomplete' && (
+        <div data-testid="mcp-probe-incomplete" className="flex items-start gap-2 rounded-lg border border-canvas-deep bg-canvas-warm px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">
+          <span className="flex-1">「{probe.name}」已保存为占位配置，请点编辑补齐必填项后再测试连通性。</span>
+          <button type="button" onClick={() => setProbe(null)} className="text-ink-faint hover:text-ink shrink-0"><X size={14} /></button>
+        </div>
+      )}
+      {probe && !probe.busy && probe.status === 'mirror-ok' && (
+        <div data-testid="mcp-probe-mirror-ok" className="flex items-start gap-2 rounded-lg border border-success/30 bg-success/10 px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-success font-body">
+          <span className="flex-1">「{probe.name}」已自动通过国内镜像完成首次依赖拉取并连通。</span>
+          <button type="button" onClick={() => setProbe(null)} className="text-ink-faint hover:text-ink shrink-0"><X size={14} /></button>
+        </div>
+      )}
+      {probe && !probe.busy && probe.status === 'needs-auth' && (
+        <div data-testid="mcp-probe-needs-auth" className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2.5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-amber-700 font-body font-medium">
+              「{probe.name}」已添加，需要完成浏览器 OAuth 授权
+            </span>
+            <button type="button" onClick={() => setProbe(null)} className="text-ink-faint hover:text-ink shrink-0"><X size={14} /></button>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="mcp-probe-login-btn"
+              disabled={effectiveRestricted || loggingIn === probe.name}
+              onClick={() => {
+                if (effectiveRestricted) return;
+                const matched = servers.find((s) => s.name === probe.name) || { name: probe.name };
+                void handleLogin(matched);
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-on-accent bg-accent hover:bg-accent/90 transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+            >
+              {loggingIn === probe.name ? <RefreshCw size={14} className="animate-spin" /> : <LogIn size={14} />}
+              {loggingIn === probe.name ? '等待授权…' : '立即去登录'}
+            </button>
+          </div>
+        </div>
+      )}
+      {probe && !probe.busy && (!probe.status || probe.status === 'error') && (
+        <div data-testid="mcp-probe-error" className="rounded-lg border border-error/30 bg-error/5 px-3 py-2 space-y-1">
           <div className="flex items-center justify-between">
             <span className="text-[length:var(--fs-ui)] leading-[1.2] text-error font-body font-medium">「{probe.name}」已添加,但连接测试失败</span>
-            <button onClick={() => setProbe(null)} className="text-ink-faint hover:text-ink"><X size={14} /></button>
+            <button type="button" onClick={() => setProbe(null)} className="text-ink-faint hover:text-ink"><X size={14} /></button>
           </div>
           <pre className="text-[length:var(--fs-ui)] text-ink-soft font-mono whitespace-pre-wrap break-all leading-snug max-h-40 overflow-auto">{probe.detail}</pre>
         </div>
@@ -1073,7 +1158,7 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
                             {loggingIn === srv.name ? '等待授权…' : '登录'}
                           </button>
                         )}
-                        <PingButton name={srv.name} disabled={effectiveRestricted} />
+                        <PingButton name={srv.name} disabled={effectiveRestricted} onLogin={() => handleLogin(srv)} />
                         <button disabled={effectiveRestricted} onClick={() => { if (!effectiveRestricted) setForm(srv); }} title="编辑"
                           className="p-1 rounded text-ink-faint hover:text-accent hover:bg-canvas-warm transition-colors disabled:opacity-45 disabled:cursor-not-allowed"><Pencil size={14} /></button>
                         <button disabled={effectiveRestricted} onClick={() => { if (!effectiveRestricted) void handleDelete(srv); }} title="删除"
@@ -1436,7 +1521,16 @@ export function MCPPanel({ mode = 'all', isRestricted = false } = {}) {
           editing={form.add ? null : form}
           isRestricted={effectiveRestricted}
           onClose={() => setForm(null)}
-          onSaved={(savedName, isNew) => { reloadAfterChange(); setRestartHint(true); if (isNew && savedName) autoProbe(savedName); }}
+          onSaved={(savedName, isNew, meta) => {
+            reloadAfterChange();
+            setRestartHint(true);
+            if (!isNew || !savedName) return;
+            if (meta?.incomplete) {
+              setProbe({ name: savedName, status: 'incomplete' });
+              return;
+            }
+            void autoProbe(savedName);
+          }}
         />
       )}
 
