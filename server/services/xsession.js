@@ -1267,6 +1267,7 @@ export async function sendSideBranchReport({
   runId = null,
   turnEpoch = 0,
   text = '',
+  overrideMessage = null,
   branchTitle = '支线会话',
   parentTitle = null,
   parentProjectDir = null,
@@ -1297,30 +1298,35 @@ export async function sendSideBranchReport({
     return { state: 'skipped', reason: 'COOLDOWN', messageId: null };
   }
 
-  const trimmed = String(text ?? '').trim();
+  const trimmed = String(overrideMessage ?? text ?? '').trim();
   if (!trimmed) {
     return { state: 'skipped', reason: 'EMPTY_REPLY', messageId: null };
   }
 
   sideBranchFanInInFlight.set(targetKey, inFlight + 1);
   try {
-    const header = `【支线会话自动汇报】来源支线：${normalizeXsSourceName(branchTitle)}\n\n`;
-    const maxBodyBytes = Math.min(XS_LIMITS.bodyBytes, 16 * 1024);
-    const headerBytes = Buffer.byteLength(header, 'utf8');
-    const availBytes = Math.max(256, maxBodyBytes - headerBytes);
-    let bodyContent = trimmed;
-    if (Buffer.byteLength(bodyContent, 'utf8') > availBytes) {
-      let acc = '';
-      let used = 0;
-      for (const ch of bodyContent) {
-        const b = Buffer.byteLength(ch, 'utf8');
-        if (used + b > availBytes) break;
-        acc += ch;
-        used += b;
+    let message;
+    if (typeof overrideMessage === 'string' && overrideMessage.trim()) {
+      message = overrideMessage.trim();
+    } else {
+      const header = `【支线会话自动汇报】来源支线：${normalizeXsSourceName(branchTitle)}\n\n`;
+      const maxBodyBytes = Math.min(XS_LIMITS.bodyBytes, 16 * 1024);
+      const headerBytes = Buffer.byteLength(header, 'utf8');
+      const availBytes = Math.max(256, maxBodyBytes - headerBytes);
+      let bodyContent = trimmed;
+      if (Buffer.byteLength(bodyContent, 'utf8') > availBytes) {
+        let acc = '';
+        let used = 0;
+        for (const ch of bodyContent) {
+          const b = Buffer.byteLength(ch, 'utf8');
+          if (used + b > availBytes) break;
+          acc += ch;
+          used += b;
+        }
+        bodyContent = acc;
       }
-      bodyContent = acc;
+      message = `${header}${bodyContent}`;
     }
-    const message = `${header}${bodyContent}`;
     const bodyBytes = Buffer.byteLength(message, 'utf8');
 
     const rec = runId ? turnChains.get(`${runId}:${turnEpoch | 0}`) : null;

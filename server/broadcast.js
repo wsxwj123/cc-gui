@@ -27,6 +27,22 @@ export function broadcastLocalOnly(data) {
   }
 }
 
+/** 按连接上下文精准分流广播：builder(client) 返回非空对象时发送，null/undefined 跳过。 */
+export function broadcastFiltered(builder) {
+  if (typeof builder !== 'function') return;
+  for (const client of clients) {
+    if (client.readyState !== 1) continue;
+    let payload = null;
+    try { payload = builder(client); } catch { payload = null; }
+    if (!payload) continue;
+    try {
+      client.send(typeof payload === 'string' ? payload : JSON.stringify(payload));
+    } catch {
+      if (client.readyState !== 1) clients.delete(client);
+    }
+  }
+}
+
 // 打包版 Tauri 后端禁用 chokidar watcher(CGUI_DISABLE_FILE_WATCHER=1)→ 改写 jsonl
 // 的端点自身不广播的话,其他客户端(手机/电脑多端)永远收不到"会话变了"的通知,停在
 // 旧画面。修法:写入点自己合成与原 watcher 同型的 file-change 广播(0ms,快于 watcher

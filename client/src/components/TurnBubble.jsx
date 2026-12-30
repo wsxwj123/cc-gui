@@ -61,6 +61,7 @@ import { extractTurnArtifacts, extractTurnChangedFiles, extractTurnTouchedFiles 
 import { collectMarkdownInlineMediaKeys, extractTurnGalleryItems } from '../utils/chatInlineMedia.js';
 import { usePricingVersion } from '../hooks/usePricingVersion.js';
 import { XsForwardButton } from './XsForwardDialog.jsx';
+import { TurnSubsessionProposals } from './SubsessionProposalCard.jsx';
 import { UsageCompactTrigger, useTurnFooterSubpixelGuard } from './UsageCompactTrigger.jsx';
 
 const TURN_ACTION_ICON_BTN_CLS = 'w-[28px] h-[28px] shrink-0 rounded-[7px] border border-[var(--cg-border-subtle)] bg-[var(--cgui-surface-elevated)] text-ink-muted hover:text-ink transition-colors inline-flex items-center justify-center leading-[1.2]';
@@ -1566,6 +1567,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
           ))}
         </div>
       )}
+      <TurnSubsessionProposals turn={turn} />
     </div>
     </TurnFileRefsContext.Provider>
     </WorkGroupExpandMetaContext.Provider>

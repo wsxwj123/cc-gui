@@ -28,11 +28,19 @@ import { getUsageStats } from './services/usage-stats.js';
 import terminalRoutes, { handleTerminalMessage, handleTerminalClose, handleTerminalInvalidJson } from './routes/terminal.js';
 import computerUseRoutes from './routes/computer-use.js';
 import computerUseAccessRoutes, { installComputerUseAccess } from './routes/computer-use-access.js';
-import { getGrantToken, isTauriHost, publishGrantTokenFile, removeGrantTokenFile } from './computer-use/grant-token.js';
+import { getGrantToken, grantTokenMatches, isTauriHost, publishGrantTokenFile, removeGrantTokenFile } from './computer-use/grant-token.js';
 import { installWindowGate, windowCredentialOk, windowLoginCookieOk } from './computer-use/window-gate.js';
 import forkRoutes from './routes/fork.js';
 import sideBranchRoutes, { sideBranchBodyErrorHandler } from './routes/side-branches.js'; // r345 支线会话
 import { installSideBranchRuntime, loadSideBranches } from './services/side-branches.js';
+import subsessionProposalsRoutes, {
+  configureSubsessionProposalsRouter,
+  subsessionProposalsBodyErrorHandler,
+} from './routes/subsession-proposals.js'; // r366 子会话提案卡
+import {
+  installSubsessionProposalRuntime,
+  loadSubsessionProposals,
+} from './services/subsession-proposals.js';
 import fileChangesRoutes from './routes/file-changes.js';
 import searchRoutes from './routes/search.js';
 import checkpointsRoutes from './routes/checkpoints.js';
@@ -101,6 +109,7 @@ import {
 import { sweepImportTempOnBoot } from './services/managed-browser-import.js';
 import { configureTunnelRuntime, isTunnelActiveOrStarting } from './services/cloudflared-tunnel.js';
 import {
+  isTunnelRestrictedRead,
   isTunnelRestrictedReq,
   localOnlyAndScopeGateMiddleware,
   matchesApiPrefix,
@@ -124,6 +133,7 @@ import {
   issueManagedTunnelSession, revokeAllTunnelSessions, revokeCurrentRequestSession,
   getRequestAuthDetails, checkManagedTunnelWsOrigin, registerSessionWs, unregisterSessionWs,
   recordAuditEvent,
+  isAllowedHostnameWithCtx, isAllowedHostWithCtx, isTauriDesktopOrigin,
 } from './services/auth.js';
 import { setupFileWatcher } from './services/file-watcher.js';
 import { readStats as readSessionIndexStats } from './services/session-index.js';
@@ -397,21 +407,10 @@ app.use((req, res, next) => {
 });
 // ── DNS-rebinding 防护:Host 头白名单(必须在所有业务中间件/路由最前)──────────────
 function isAllowedHostname(h) {
-  if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true;
-  if (lanMode && lanIps().includes(h)) return true;
-  const mt = getManagedTunnelHostname(); // 动态托管隧道（纯内存，停服/到期 0ms 清零）
-  if (mt && h === mt) return true;
-  const t = getTunnelHostname(); // 历史静态外置隧道，每请求现读
-  if (t && h === t) return true;
-  return false;
+  return isAllowedHostnameWithCtx(h, { lanMode, getLanIps: lanIps });
 }
 function isAllowedHost(req) {
-  const h = requestHostname(req);
-  if (!h) {
-    // 仅本机回环直连且无 CF 边缘标记头允许缺失 Host 头；非回环套接字缺失 Host 一律 403
-    return isLoopbackSocket(req) && !hasCfMarkerHeaders(req);
-  }
-  return isAllowedHostname(h);
+  return isAllowedHostWithCtx(req, { lanMode, getLanIps: lanIps });
 }
 // 浏览器来源校验(checkBrowserOrigin)的上下文。lanMode 在箭头函数里现读:运行时切局域网立即生效。
 const originGateCtx = { isAllowedHostname, getLanHostnames: () => (lanMode ? lanIps() : []) };
@@ -458,7 +457,34 @@ app.use((req, res, next) => {
     });
     return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，远程访问已拦截' });
   }
+  if (matchesApiPrefix(req, '/api/subsession-proposals')) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(403).json({ ok: false, code: 'PROPOSAL_ORIGIN_DENIED', error: '拒绝非受信任 Host 请求' });
+  }
   res.status(403).json({ error: 'Host not allowed (DNS-rebinding protection)' });
+});
+// r366: 子会话提案前置 CORS 预检（位于公网登录态、令牌校验与全局无条件跨源拦截之前）。
+// 仅当 isTauriHost() === true 且 Origin 精确命中 Tauri 三源白名单时放行 OPTIONS 返 204 并附精确 ACAO + Vary: Origin，
+// 严格不下发 Access-Control-Allow-Credentials；其余跨源不下发任何跨域放行头。
+app.use((req, res, next) => {
+  if (!matchesApiPrefix(req, '/api/subsession-proposals')) return next();
+  res.setHeader('Cache-Control', 'no-store');
+  const origin = req.headers.origin;
+  if (isTauriHost() && isTauriDesktopOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    if (req.method === 'OPTIONS') {
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-CGUI-Grant-Token');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
+      return res.status(204).end();
+    }
+    req._subsessionTauriCorsAllowed = true;
+    return next();
+  }
+  if (req.method === 'OPTIONS') {
+    return res.status(403).json({ ok: false, code: 'PROPOSAL_ORIGIN_DENIED', error: '拒绝非受信任来源预检请求' });
+  }
+  return next();
 });
 // ── 隧道 http→https 301(修"http 下 Secure cookie 拒存 → 登录死循环")─────────
 // 根因链:CF 边缘 80 端口开着不自动跳转;审计-1 给隧道来源的 cookie 加了 Secure,
@@ -491,6 +517,9 @@ app.use((req, res, next) => {
 // 被拒 → 403 JSON(/api 与非 /api 路径同形,见下方两个错误处理器),路由不执行。
 app.use(cors((req, cb) => cb(null, {
   origin: (origin, originCb) => {
+    if (req._subsessionTauriCorsAllowed === true) {
+      return originCb(null, false);
+    }
     if (origin && isActivePreviewProxyOrigin(origin)) {
       console.warn(`[cors] blocked active-preview-proxy origin=${logValue(origin)} host=${logValue(requestHostname(req))} path=${logValue(req.originalUrl)}`);
       const err = new Error(CROSS_ORIGIN_BLOCKED);
@@ -870,6 +899,9 @@ app.use('/api', computerUseAccessRoutes);
 app.use('/api', forkRoutes);
 app.use('/api', sideBranchRoutes);
 app.use('/api', sideBranchBodyErrorHandler);
+configureSubsessionProposalsRouter({ isAllowedHost, checkOrigin: checkOriginSafe });
+app.use('/api', subsessionProposalsRoutes);
+app.use('/api', subsessionProposalsBodyErrorHandler);
 app.use('/api', fileChangesRoutes);
 app.use('/api', searchRoutes);
 app.use('/api', checkpointsRoutes);
@@ -917,9 +949,6 @@ configureTunnelRuntime({ port: PORT, broadcastLocal: broadcastLocalOnly });
 // r151b:向 chat.js 挂跨会话钩子 —— /chat 入口钩子常驻(请求没带两个新字段时立即放行),回合开始 / 结束钩子只在总开关开着时挂。
 // 在 server.listen 之前做,保证第一个 /chat 请求到来时入口钩子已在位。
 installXsessionRuntime();
-// r345: 启动预热支线持久化映射表并挂载 turnEnd/modeChange 运行时钩子（在 server.listen 之前完成，消除冷启动竞态）。
-await loadSideBranches({ swallowReadError: true });
-installSideBranchRuntime();
 // r250:向 chat.js 挂电脑操控会话注入钩子(冷启前建运行时、按会话注入两个 MCP、工具名单、令牌登记)。
 installComputerUseSession({ port: PORT });
 // r331b (选项 A): 独立注册受管工作浏览器 MCP 会话注入钩子（服从 headless/disableBrowserTools/aiBridgeEnabled）。
@@ -1289,6 +1318,10 @@ app.use((err, req, res, next) => {
     res.setHeader('Pragma', 'no-cache');
     return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '浏览器偏好接口拒绝跨站或非同源请求' });
   }
+  if (err?.cguiOriginBlocked && matchesApiPrefix(req, '/api/subsession-proposals')) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(403).json({ ok: false, code: 'PROPOSAL_ORIGIN_DENIED', error: '拒绝非受信任来源请求' });
+  }
   if (err?.cguiOriginBlocked) {
     res.setHeader('Cache-Control', 'no-store');
   }
@@ -1351,9 +1384,12 @@ if (existsSync(clientDist)) {
 }
 
 // HTTP + WebSocket server
-// r249a:信任记录与快照在开始接请求之前就绪(快照只拍「这次启动之前」侧栏已有的工作区)。快照与落盘只在这里做:
-// 判定路径只读记录文件,文件不在按空表(载入服务端模块做判定的单测、脚本不在数据目录里写记录文件)。
+// r249a / r345 / r366: 严格启动顺序 ensureTrustInit -> loadSideBranches -> loadSubsessionProposals -> HTTP 接单。
 await ensureTrustInit();
+await loadSideBranches({ swallowReadError: true });
+installSideBranchRuntime();
+try { await loadSubsessionProposals(); } catch (e) { console.error('[subsession-proposals] 启动恢复失败:', e?.message || e); }
+installSubsessionProposalRuntime();
 // r300: 自动化系统启动恢复（零任务零写盘零定时器；存在历史文件时收敛遗留 running 记录、自愈损坏文件并挂接运行时钩子）。
 try { await bootAutomations(); } catch (e) { console.error('[automations] 启动恢复失败:', e?.message || e); }
 const server = createServer(app);
@@ -1383,22 +1419,45 @@ function handleMainWsUpgrade(req, socket, head) {
     if (!isAllowedHost(req)) {
       console.warn('[ws] blocked host=%s', requestHostname(req) || '(无)');
     } else {
-      // 来源校验：动态托管隧道强校验 Origin === https://<activeHost>（拒缺失与 http://）；其余沿用 checkOriginSafe。
       const origin = req?.headers?.origin;
-      const verdict = isManagedTunnelReq(req)
-        ? checkManagedTunnelWsOrigin(origin, req)
-        : checkOriginSafe(origin, req);
-      if (!verdict.ok) {
-        console.warn(`[ws] blocked origin=${logValue(origin)} host=${logValue(requestHostname(req))} sfs=${logValue(req?.headers?.['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(req?.headers?.host)}`);
-        if (isActivePreviewProxyOrigin(origin)) {
-          rejectStatus = 403;
-          rejectMessage = 'Forbidden';
+      const hasOrigin = typeof origin === 'string' && origin.length > 0;
+      const isTauriOrigin = isTauriDesktopOrigin(origin);
+      const managedTunnel = isManagedTunnelReq(req);
+      if (isTauriHost() && isLocalReq(req) && isTauriOrigin) {
+        // r366: Tauri 桌面协议精确三源允许升级进入受控首帧 auth 态（或握手头直带有效原生令牌）。
+        if (windowCredentialOk(req)) {
+          req._cguiWsTauriAuthed = true;
+        } else {
+          req._cguiWsPendingTauriAuth = true;
         }
-      } else if (isTauriHost() && isLocalReq(req) && !windowCredentialOk(req) && !windowLoginCookieOk(req)) {
-        // r250 安全修复(第 2 轮):原生桌面宿主下,本机回环 WS 必须带窗口凭证或有效登录 Cookie。
-        allowed = false;
+        allowed = true;
       } else {
-        allowed = Boolean(isAuthorized(req));
+        // 来源校验：动态托管隧道强校验 Origin === https://<activeHost>（拒缺失与 http://）；其余沿用 checkOriginSafe。
+        const verdict = managedTunnel
+          ? checkManagedTunnelWsOrigin(origin, req)
+          : checkOriginSafe(origin, req);
+        if (!verdict.ok) {
+          console.warn(`[ws] blocked origin=${logValue(origin)} host=${logValue(requestHostname(req))} sfs=${logValue(req?.headers?.['sec-fetch-site'])} rule=${verdict.rule} rawHost=${logValue(req?.headers?.host)}`);
+          if (isActivePreviewProxyOrigin(origin)) {
+            rejectStatus = 403;
+            rejectMessage = 'Forbidden';
+          }
+        } else if (isTauriHost() && isLocalReq(req)) {
+          if (windowCredentialOk(req)) {
+            req._cguiWsTauriAuthed = true;
+            allowed = true;
+          } else if (windowLoginCookieOk(req)) {
+            req._cguiWsTauriAuthed = false;
+            allowed = true;
+          } else {
+            allowed = false;
+          }
+        } else {
+          allowed = Boolean(isAuthorized(req));
+          if (allowed && !isTauriHost() && !isTunnelRestrictedRead(req) && hasOrigin && !isTauriOrigin) {
+            req._cguiWsBrowserProposalAuthed = true;
+          }
+        }
       }
     }
   } catch (e) {
@@ -1573,20 +1632,42 @@ wss.on('connection', (ws, req) => {
     isLocal: authDetails.isLocal,
     isTunnel: authDetails.viaTunnel,
     isManagedTunnel: authDetails.isManagedTunnel,
+    isTunnelRestricted: isTunnelRestrictedRead(req),
+    tauriAuthed: req._cguiWsTauriAuthed === true,
+    pendingTauriAuth: req._cguiWsPendingTauriAuth === true,
+    tauriAuthLockedOut: false,
+    browserProposalAuthed: req._cguiWsBrowserProposalAuthed === true,
     sid: authDetails.sid,
   };
   ws.__cguiCtx = wsCtx;
   clients.add(ws);
   registerSessionWs(ws, wsCtx);
+  let tauriAuthTimer = null;
+  if (wsCtx.pendingTauriAuth) {
+    tauriAuthTimer = setTimeout(() => {
+      tauriAuthTimer = null;
+      if (wsCtx.pendingTauriAuth) {
+        wsCtx.pendingTauriAuth = false;
+        wsCtx.tauriAuthLockedOut = true;
+        wsCtx.tauriAuthed = false;
+        try { ws.close(4003, 'auth_timeout'); } catch {}
+      }
+    }, 5000);
+    tauriAuthTimer.unref?.();
+  }
   const cleanupWs = () => {
+    if (tauriAuthTimer) {
+      clearTimeout(tauriAuthTimer);
+      tauriAuthTimer = null;
+    }
     clients.delete(ws);
     unregisterSessionWs(ws);
     clearWsSessionFocus(ws);
   };
   ws.on('close', cleanupWs);
   ws.on('error', cleanupWs);
-  // r154/r250/r335: 电脑操控面板凭证仅在非 Tauri 宿主且本机回环连接下发，绝不向外部/隧道连接泄露。
-  if (!isTauriHost() && wsCtx.isLocal) {
+  // r154/r250/r335/r366: 面板凭证仅在非 Tauri 宿主、本机回环且携带合法同源 Origin（browserProposalAuthed）时下发，绝不向缺失 Origin 或公网/隧道连接泄露。
+  if (!isTauriHost() && wsCtx.isLocal && wsCtx.browserProposalAuthed) {
     try {
       ws.send(JSON.stringify({ type: 'cu:grant-token', token: getGrantToken() }), () => {});
     } catch { /* 连接已不可写:无其他副作用 */ }
@@ -1594,6 +1675,10 @@ wss.on('connection', (ws, req) => {
   // 客户端应用层心跳:回 pong 供对端确认链路存活。Tailscale/手机网络的"半死连接"
   // 不触发 close 事件,客户端靠"发 ping 后收不到任何消息"判死并重连(useWebSocket)。
   ws.on('message', (buf) => {
+    if (wsCtx.tauriAuthLockedOut) {
+      try { ws.close(4003, 'auth_locked_out'); } catch {}
+      return;
+    }
     // 上限放宽到 1MB:ping 帧极小,但内置终端的粘贴帧(term-in)可达几十 KB,
     // 沿用 256B 会静默丢粘贴。>1MB 仍不解析(避免对任意入站大 payload 做 JSON.parse)。
     if (!buf || buf.length > 1_000_000) return;
@@ -1601,6 +1686,14 @@ wss.on('connection', (ws, req) => {
     // 被伪装成"畸形帧"(会把 handler 的 bug 变成客户端的错误码)
     let msg;
     try { msg = JSON.parse(buf); } catch {
+      if (wsCtx.pendingTauriAuth) {
+        if (tauriAuthTimer) { clearTimeout(tauriAuthTimer); tauriAuthTimer = null; }
+        wsCtx.pendingTauriAuth = false;
+        wsCtx.tauriAuthLockedOut = true;
+        wsCtx.tauriAuthed = false;
+        try { ws.close(4003, 'auth_invalid_json'); } catch {}
+        return;
+      }
       if (wsCtx.isManagedTunnel) {
         recordAuditEvent({ event: 'local_only_blocked', source: 'tunnel', req, detail: 'WS 畸形控制帧被拒绝' });
         if (ws.readyState === 1) {
@@ -1610,6 +1703,22 @@ wss.on('connection', (ws, req) => {
       }
       // 畸形 JSON:按终端合同回 term-error TERM_INVALID_MESSAGE,不执行任何动作
       handleTerminalInvalidJson(ws);
+      return;
+    }
+    // r366: Tauri 跨源桌面 WS 建连后首条消息单次认证门禁（5s 内仅接受首条 { type: 'auth', grantToken }）
+    if (wsCtx.pendingTauriAuth) {
+      if (tauriAuthTimer) { clearTimeout(tauriAuthTimer); tauriAuthTimer = null; }
+      wsCtx.pendingTauriAuth = false;
+      if (msg?.type === 'auth' && typeof msg.grantToken === 'string' && grantTokenMatches(msg.grantToken)) {
+        wsCtx.tauriAuthed = true;
+        if (ws.readyState === 1) {
+          try { ws.send(JSON.stringify({ type: 'auth:ok' })); } catch {}
+        }
+        return;
+      }
+      wsCtx.tauriAuthLockedOut = true;
+      wsCtx.tauriAuthed = false;
+      try { ws.close(4003, 'auth_failed'); } catch {}
       return;
     }
     // 内置终端帧按类型分流到 terminal 桥(routes/terminal.js)；公网隧道一律拒回 TERM_LOCAL_ONLY 并记审计

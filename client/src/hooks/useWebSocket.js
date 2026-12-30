@@ -10,6 +10,7 @@ import { syncMediaLyricsEnabled, getMediaLyricsPrefSeq } from '../utils/mediaBri
 import { handleXsWsEvent } from '../utils/xsession.js';
 import { useAutomationStore } from '../stores/automationStore.js';
 import { setCuGrantToken, loadCuGrantTokenFromTauri, refreshCuGrantTokenFromTauri } from '../utils/cuGrantToken.js';
+import { getCuGrantToken, isTauriCrossOriginPage } from '../utils/cuGrantToken.js';
 import { completionTracker } from '../utils/sessionDots.js';
 import { isRecentlyDeleted } from '../utils/sessionDelete.js';
 
@@ -371,14 +372,21 @@ export function useWebSocket() {
           reconnectRef.current = null;
         }
         lastMsgRef.current = Date.now();
+        // r250:原生 Tauri 外壳宿主经原生命令取面板凭证(非 Tauri 立即返回空串,WS 帧路径保留在下方 switch)。
+        void loadCuGrantTokenFromTauri();
+        // r366: Tauri 跨源桌面协议连接首条消息发送原生令牌认证（必须早于其他控制帧）
+        if (isTauriCrossOriginPage()) {
+          const tok = getCuGrantToken();
+          if (tok) {
+            try { ws.send(JSON.stringify({ type: 'auth', grantToken: tok })); } catch {}
+          }
+        }
         // r319: 首连与重连时自动补发当前打开的聚焦会话列表，恢复多宿主冲突计数
         if (latestFocusSessionIds.length > 0) {
           try {
             ws.send(JSON.stringify({ type: 'session-focus', sessionIds: latestFocusSessionIds }));
           } catch {}
         }
-        // r250:原生 Tauri 外壳宿主经原生命令取面板凭证(非 Tauri 立即返回空串,WS 帧路径保留在下方 switch)。
-        void loadCuGrantTokenFromTauri();
         // 重连成功即补拉断线期间错过的权限卡(首连时列表通常为空,幂等无害)。
         refetchPendingPermissions();
         // r363 M2: 首连与断线重连均立即拉取 /api/agents/active 并按调用前 wsSeq 对账 sdkSessionState。
@@ -403,6 +411,13 @@ export function useWebSocket() {
           void useStore.getState().hydrateSidebarView?.();
           void useStore.getState().hydrateSideBranches?.();
           void useStore.getState().hydrateBusySendMode?.();
+          const openSids = new Set();
+          for (const p of (useStore.getState().paneSessions || [])) {
+            if (p?.sessionId && !p.draft) openSids.add(p.sessionId);
+          }
+          for (const sid of openSids) {
+            void useStore.getState().fetchSubsessionProposals?.(sid, { silent: true });
+          }
         }
         hadConnected = true;
       };
@@ -423,6 +438,10 @@ export function useWebSocket() {
             case 'xs:inbound':
               handleXsWsEvent(data);
               break;
+            case 'subsession-proposals:delta': {
+              useStore.getState().applySubsessionProposalDelta?.(data);
+              break;
+            }
             case 'side-branches:delta': {
               const st = useStore.getState();
               const prevBranch = data.sessionId
@@ -577,6 +596,16 @@ export function useWebSocket() {
             case 'cu:grant-token':
               // r154:电脑操控面板凭证(连接建立时对本连接单发一次;重连收到新值直接覆盖)。只放内存。
               setCuGrantToken(data.token);
+              {
+                const stTok = useStore.getState();
+                const sids = new Set();
+                for (const p of (stTok.paneSessions || [])) {
+                  if (p?.sessionId && !p.draft) sids.add(p.sessionId);
+                }
+                for (const sid of sids) {
+                  void stTok.fetchSubsessionProposals?.(sid, { silent: true });
+                }
+              }
               break;
             case 'cu:access-request':
             case 'cu:access-resolved':

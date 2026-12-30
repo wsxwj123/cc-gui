@@ -116,7 +116,7 @@ import {
   canCreateSideBranchByAuth, mustForceNoToolsByAuth,
   registerSideBranchDraftAbort, unregisterSideBranchDraftAbort, abortSideBranchDraftCreation,
   hasSideBranchDraftAbort, wasSideBranchDraftAborted, clearSideBranchDraftAborted,
-  compensateDeleteOrphanBranch,
+  compensateDeleteOrphanBranch, resolveParentProjectHash,
 } from './stores/sessionStore.js';
 import {
   readSideBranchSplitRatio,
@@ -142,6 +142,11 @@ import {
   SideBranchExpandedChildren, hasActiveOrUnreadChildBranch, SideBranchControlBar, SideBranchNoticeBanner,
   SideBranchInheritAnchorBar, SideBranchBoundaryDivider,
 } from './components/SideBranchUi.jsx';
+import {
+  SubsessionProposalActionsContext,
+  UnclaimedSubsessionProposalsSlot,
+  extractProposalIdsFromTurn,
+} from './components/SubsessionProposalCard.jsx';
 
 // r345: /side <首句> 创建支线并打开目标窗格后，新窗格挂载时自动发送首句的瞬态映射（sidLower -> prompt）。
 const pendingSideBranchInitialPrompt = new Map();
@@ -7208,6 +7213,18 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     // skipIfInFlight 让本窗格本会话已有有效刷新在路上时不重复发起(其余情况照常拉)。
     fetchMessagesForTab(sid, ph, { silent: true, skipIfInFlight: true });
   }, [selectedSession?.sessionId, selectedSession?.projectHash, tabIndex, sessionQueueKey]);
+
+  // r366: 选中或切换到非草稿母会话时拉取 AI 子会话建议提案；切 Provider 后同步刷新生效模型/权限展示。
+  useEffect(() => {
+    const sid = selectedSession?.sessionId;
+    if (!sid || selectedSession?.draft) return;
+    void useStore.getState().fetchSubsessionProposals?.(sid, { silent: true });
+    const onProviderChange = () => {
+      void useStore.getState().fetchSubsessionProposals?.(sid, { silent: true });
+    };
+    window.addEventListener('cgui:provider-change', onProviderChange);
+    return () => window.removeEventListener('cgui:provider-change', onProviderChange);
+  }, [selectedSession?.sessionId, selectedSession?.draft]);
 
   // I4/#6:切到【非当前流】的会话时,清掉上个会话遗留的即时上下文 usage,让上下文徽章
   // 立刻反映本会话(由本会话 jsonl 的 lastUsage 计算),不再闪烁/显示上个会话的数字。
@@ -14957,7 +14974,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     : (currentSideBranch?.parentSessionId || '');
   const effectiveSideBranchProjectHash = isDraftSideBranch
     ? (selectedSession?.projectHash || '')
-    : (currentSideBranch?.projectHash || '');
+    : resolveParentProjectHash(currentSideBranch);
   const sideBranchParentCustomTitle = useStore((s) => (
     effectiveSideBranchParentId ? s.customTitles?.[effectiveSideBranchParentId] : undefined
   ));
@@ -15587,11 +15604,90 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
     await st.fillSessionComposer(currentSideBranch.parentSessionId, {
       text: quoted,
       append: true,
-      projectHash: currentSideBranch.projectHash,
+      projectHash: resolveParentProjectHash(currentSideBranch),
       focusSession: true,
       fallbackSession: check.parent || null,
     });
   }, [currentSideBranch, sessionTitle]);
+
+  // r366: 收集当前窗格已挂到具体消息回合下的提案 ID，未认领提案统一落到底部兜底槽，且为卡片提供稳定回调。
+  const claimedProposalIds = useMemo(() => {
+    const set = new Set();
+    const scan = (arr) => {
+      if (!Array.isArray(arr)) return;
+      for (const m of arr) {
+        if (!m || m.type !== 'turn') continue;
+        for (const id of extractProposalIdsFromTurn(m)) set.add(id);
+      }
+    };
+    scan(displayFinalizedMessages);
+    scan(renderChat);
+    return set;
+  }, [displayFinalizedMessages, renderChat]);
+
+  const proposalActionsValue = useMemo(() => {
+    const parentSid = selectedSession?.sessionId || '';
+    const parentPh = selectedSession?.projectHash || selectedProject?.hash || '';
+    const buildChildTarget = (proposal) => {
+      const childSid = proposal?.childSessionId || '';
+      const childPh = proposal?.childProjectHash || parentPh;
+      const st = useStore.getState();
+      const loaded = childSid ? st.findSessionObject(childSid, childPh) : null;
+      if (loaded) return loaded;
+      const proj = (st.projects || []).find((p) => p?.hash === childPh);
+      return {
+        sessionId: childSid,
+        projectHash: childPh,
+        projectPath: proj?.path || selectedSession?.projectPath || selectedProject?.path || '',
+        firstPrompt: proposal?.title || '',
+        customTitle: proposal?.title || '',
+      };
+    };
+    return {
+      parentSessionId: parentSid,
+      onFillComposer: (text) => {
+        if (!parentSid || !text) return;
+        void useStore.getState().fillSessionComposer(parentSid, {
+          text: String(text),
+          append: true,
+          projectHash: parentPh || null,
+          focusSession: true,
+        });
+      },
+      onOpenChild: (proposal) => {
+        if (!proposal?.childSessionId) return;
+        const st = useStore.getState();
+        const target = buildChildTarget(proposal);
+        const idx = paneIndexNow();
+        if (idx < 0) return;
+        st.setPaneSession(idx, target);
+        st.setViewingAgent(idx, null);
+        st.setActiveTabIndex(idx);
+        if (target.sessionId && target.projectHash) {
+          void st.fetchMessages?.(target.sessionId, target.projectHash, { tab: idx, silent: true });
+        }
+      },
+      onSplitChild: (proposal) => {
+        if (!proposal?.childSessionId) return;
+        const st = useStore.getState();
+        const target = buildChildTarget(proposal);
+        st.openSessionInSplit(target, {
+          sourcePaneIndex: paneIndexNow(),
+          projectHash: target.projectHash,
+          projectPath: target.projectPath,
+          title: proposal.title || null,
+          role: 'side-branch',
+        });
+      },
+    };
+  }, [
+    selectedSession?.sessionId,
+    selectedSession?.projectHash,
+    selectedSession?.projectPath,
+    selectedProject?.hash,
+    selectedProject?.path,
+    paneIndexNow,
+  ]);
 
   const promoteBtwToSideBranch = useCallback(async (thread) => {
     const st = useStore.getState();
@@ -17222,6 +17318,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
           错的:那里只有已定稿消息,流式气泡与 visibleChat 是它的兄弟节点,流式期的围栏就会
           拿不到能力 = 按钮全只读且"点了没反应、无报错"。Provider 不产生 DOM 节点。 */}
       <GenuiActionProvider value={genuiAction}>
+      <SubsessionProposalActionsContext.Provider value={proposalActionsValue}>
       <div ref={setScrollShellEl} className="flex-1 min-h-0 relative">
       {paneCount === 1 && !mobileChrome && !showAgentView && (
         <ChatWidthResizeHandles scrollContainerRef={containerRef} hasTurnScrubber={userTurns.length >= 2} />
@@ -17547,6 +17644,12 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               )}
             </>
           )}
+          {!selectedSession?.draft && selectedSession?.sessionId && (
+            <UnclaimedSubsessionProposalsSlot
+              parentSessionId={selectedSession.sessionId}
+              claimedProposalIds={claimedProposalIds}
+            />
+          )}
         </div>
         </div>
 
@@ -17572,6 +17675,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
         </div>
       )}
       </div>
+      </SubsessionProposalActionsContext.Provider>
       </GenuiActionProvider>
 
       {/* r364: 锚点历史片段窗底部横条（仅 anchorMode && hasNewer 时展示，触及尾端自然回归常规态不显横条） */}

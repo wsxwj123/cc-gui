@@ -20,8 +20,45 @@ export function getCuGrantToken() {
   return grantToken;
 }
 
-function isTauriWindow() {
+export function isTauriWindow() {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+const TAURI_CROSS_ORIGINS = new Set([
+  'tauri://localhost',
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+]);
+
+/** 判断当前页面是否运行在 Tauri 跨源桌面协议下（须使用 credentials: 'omit' + 原生令牌）。 */
+export function isTauriCrossOriginPage() {
+  try {
+    return typeof window !== 'undefined' && TAURI_CROSS_ORIGINS.has(window.location?.origin || '');
+  } catch {
+    return false;
+  }
+}
+
+/** 构造子会话提案 HTTP 请求选项：Tauri 跨源显式 credentials: 'omit'，并附原生/WS 内存令牌。 */
+export function buildProposalFetchOptions(methodOrInit = {}, extraInit = {}) {
+  const init = typeof methodOrInit === 'string'
+    ? { ...(extraInit || {}), method: methodOrInit }
+    : (methodOrInit && typeof methodOrInit === 'object' ? { ...methodOrInit } : {});
+  const headers = new Headers(init.headers || undefined);
+  const tok = getCuGrantToken();
+  if (tok && !headers.has('X-CGUI-Grant-Token')) {
+    headers.set('X-CGUI-Grant-Token', tok);
+  }
+  if (init.body !== undefined && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const crossOriginTauri = isTauriCrossOriginPage();
+  return {
+    cache: 'no-store',
+    ...init,
+    headers,
+    ...(crossOriginTauri ? { credentials: 'omit' } : {}),
+  };
 }
 
 function applyWindowCookie(token) {

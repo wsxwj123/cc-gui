@@ -2079,6 +2079,18 @@ export function hasLiveSessionSlot(sessionId, procs = activeProcesses) {
   return false;
 }
 
+/** r366: 实时判目标会话是否存在正在运行回合中的活跃槽（排除 idle 常驻保活态，单源派生 childRunning）。 */
+export function isSessionTurnRunning(sessionId, procs = activeProcesses) {
+  const targetSidKey = normalizeSessionKey(sessionId);
+  if (!targetSidKey) return false;
+  const list = procs instanceof Map ? procs.values() : (Array.isArray(procs) ? procs : []);
+  for (const s of list) {
+    if (!s || s.pumpEnded || s.exitCode !== null || s.idle === true) continue;
+    if (normalizeSessionKey(s.sessionId) === targetSidKey) return true;
+  }
+  return false;
+}
+
 // 消息泵结束(result 后 generator 自然结束 / 出错 / 中断)收尾一次。
 function finishSlot(slot, procId) {
   if (slot.pumpEnded) return;
@@ -2086,6 +2098,11 @@ function finishSlot(slot, procId) {
   slot.idle = false;
   slot.retryWaitUntil = 0;
   releaseActiveContinuationToken(slot);
+  if (typeof slot.internalOnExit === 'function') {
+    const fn = slot.internalOnExit;
+    slot.internalOnExit = null;
+    try { fn({ procId, sessionId: slot.sessionId || null, reason: 'exit' }); } catch {}
+  }
   if (hasRuntimeHook('processEnded')) {
     callRuntimeHook('processEnded', { procId, sessionId: slot.sessionId || null, query: slot.query || null, reason: 'exit', prepared: slot.preparedSession || null });
   }
@@ -2403,6 +2420,7 @@ export function applySessionOptions(slot, options) { // export 仅为可单测
   if (!list.length) return;
   const view = Object.freeze({
     get sessionId() { return slot.sessionId || null; },
+    get presetSessionId() { return slot.presetSessionId || null; },
     get runId() { return slot.runId; },
     get turnEpoch() { return slot.turnEpoch | 0; },
     get guiMode() { return slot.guiMode; },
@@ -2411,6 +2429,7 @@ export function applySessionOptions(slot, options) { // export 仅为可单测
     get thirdPartyProvider() { return slot.thirdPartyProvider === true; },
     get prepared() { return slot.preparedSession || null; },
     get headless() { return slot.headless === true; },
+    get noTools() { return slot.noTools === true; },
   });
   let mergedMcp = null;
   let mergedAuto = null;
@@ -4629,7 +4648,11 @@ async function handleChatPostInner(req, res, contCtx) {
   // r333: 统一受管 Worktree 信任语义——位于已信任主仓旁受管容器直接子目录且纯 FS 双向互指（非软链、非伪造）的受管 Worktree 继承主仓信任。
   {
     let deny = await workspaceTrustGate(workingDir);
-    if (deny && req[INTERNAL_TURN]?.kind === 'automation' && req[INTERNAL_TURN]?.managedWorktree) {
+    if (
+      deny
+      && (req[INTERNAL_TURN]?.kind === 'automation' || req[INTERNAL_TURN]?.kind === 'subsession-proposal')
+      && req[INTERNAL_TURN]?.managedWorktree
+    ) {
       const ok = await isManagedWorktreeTrustedForInternal({
         mainCwd: req[INTERNAL_TURN].managedWorktree.mainCwd,
         wtPath: workingDir,
@@ -5590,6 +5613,9 @@ async function handleChatPostInner(req, res, contCtx) {
     attached: false,
     attachToken: 0,     // 当前 attach 持有者的序号,close 回调据此判断该不该让位
     sessionId: sessionId || null,
+    presetSessionId: (!sessionId && typeof internal?.newSessionId === 'string' && internal.newSessionId) ? internal.newSessionId : null,
+    internalOnInit: typeof internal?.onInit === 'function' ? internal.onInit : null,
+    internalOnExit: typeof internal?.onExit === 'function' ? internal.onExit : null,
     // draft 发起的流带客户端 draftId:init 前用户切走再切回时,轮询按它找回本进程
     // reattach(僵尸 draft 修复,fable 审计第5项)。init 后 sessionId 就位,它只是冗余。
     draftId: (!sessionId && typeof req.body?.draftId === 'string' && req.body.draftId) ? req.body.draftId : null,
@@ -5882,6 +5908,7 @@ async function handleChatPostInner(req, res, contCtx) {
   // --agent 仅新会话首轮(会话级设定,resume 时传会被拒)。
   if (typeof agent === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(agent) && !sessionId) options.agent = agent;
   if (sessionId) options.resume = sessionId;
+  else if (typeof internal?.newSessionId === 'string' && internal.newSessionId) options.sessionId = internal.newSessionId;
   // r217(接口 3.3):冷启动且会话有有效回退点 → 从回退点续接;dropsTurnUuid 不为空(单轮回退)时另带它,由命令行核对丢弃的只有这一轮。
   if (sessionId && rewindPoint) {
     options.resumeSessionAt = rewindPoint.forkAtUuid;
@@ -6022,6 +6049,11 @@ async function handleChatPostInner(req, res, contCtx) {
     if (slot.exitCode === null) slot.exitCode = 1;
     emitSessionIdleIfNeeded(slot);
     activeProcesses.delete(procId);
+    if (typeof slot.internalOnExit === 'function') {
+      const fn = slot.internalOnExit;
+      slot.internalOnExit = null;
+      try { fn({ procId, sessionId: slot.sessionId || null, reason: 'start_failed' }); } catch {}
+    }
     if (hasRuntimeHook('processEnded')) {
       callRuntimeHook('processEnded', { procId, sessionId: slot.sessionId || null, query: slot.query || null, reason: 'start_failed', prepared: slot.preparedSession || null });
     }
@@ -6369,6 +6401,11 @@ async function handleChatPostInner(req, res, contCtx) {
           const initCliVer = parseCliVersion(m.claude_code_version);
           if (initCliVer) slot.cliVersion = initCliVer;
           if (!slot.cliCapabilities.includes('msg_lifecycle_v1')) markLaterWithoutLifecycle(procId);
+          if (typeof slot.internalOnInit === 'function') {
+            const fn = slot.internalOnInit;
+            slot.internalOnInit = null;
+            try { fn(m); } catch {}
+          }
         }
         if (m.type === 'system' && m.subtype === 'init') rewindStartPending = false; // r217(接口 3.3):吐出 init 即过了启动阶段
         if (m.type === 'system' && m.subtype === 'init') cliStartPhase = false; // r225 第 20e 条

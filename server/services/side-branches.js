@@ -115,6 +115,8 @@ function normalizeStoredRecord(rawKey, raw) {
   const pid = typeof raw.parentSessionId === 'string' ? raw.parentSessionId.toLowerCase() : '';
   const fsid = typeof raw.forkedFromSessionId === 'string' ? raw.forkedFromSessionId.toLowerCase() : pid;
   const ph = typeof raw.projectHash === 'string' ? raw.projectHash : '';
+  const pphRaw = typeof raw.parentProjectHash === 'string' ? raw.parentProjectHash : '';
+  const pph = PROJECT_HASH_RE.test(pphRaw) ? pphRaw : ph;
   if (!SESSION_UUID_RE.test(sid) || !SESSION_UUID_RE.test(pid) || !SESSION_UUID_RE.test(fsid)) return null;
   if (!PROJECT_HASH_RE.test(ph)) return null;
   const forkedAtUuid = typeof raw.forkedAtUuid === 'string' && SESSION_UUID_RE.test(raw.forkedAtUuid)
@@ -135,6 +137,7 @@ function normalizeStoredRecord(rawKey, raw) {
     parentSessionId: pid,
     forkedFromSessionId: fsid,
     projectHash: ph,
+    parentProjectHash: pph,
     forkedAtUuid,
     parentPermissionMode,
     maxPermissionClass,
@@ -149,14 +152,36 @@ function normalizeStoredRecord(rawKey, raw) {
   };
 }
 
-/** 严格公开投影白名单：仅导出对外契约的 12 个字段，剔除内部幂等/冷却/缺失清理记账字段。 */
+/** r366: 跨 Worktree 统一辅助——取子支线自身 projectHash。 */
+export function resolveBranchProjectHash(rec) {
+  return typeof rec?.projectHash === 'string' ? rec.projectHash : '';
+}
+
+/** r366: 跨 Worktree 统一辅助——取所属母会话 projectHash（兼容旧记录无 parentProjectHash）。 */
+export function resolveParentProjectHash(rec) {
+  if (typeof rec?.parentProjectHash === 'string' && rec.parentProjectHash) return rec.parentProjectHash;
+  return typeof rec?.projectHash === 'string' ? rec.projectHash : '';
+}
+
+/** r366: 跨 Worktree 统一辅助——判断支线是否归属指定母会话（可选限定母 projectHash）。 */
+export function isBranchOfParent(rec, parentSessionId, parentProjectHash = null) {
+  if (!rec || typeof parentSessionId !== 'string' || !parentSessionId) return false;
+  if (String(rec.parentSessionId || '').toLowerCase() !== parentSessionId.toLowerCase()) return false;
+  if (parentProjectHash && resolveParentProjectHash(rec) !== parentProjectHash) return false;
+  return true;
+}
+
+/** 严格公开投影白名单：仅导出对外契约字段，剔除内部幂等/冷却/缺失清理记账字段。 */
 export function publicBranchMeta(rec) {
   if (!rec || typeof rec !== 'object') return null;
+  const projectHash = resolveBranchProjectHash(rec);
+  const parentProjectHash = resolveParentProjectHash(rec);
   return {
     sessionId: rec.sessionId,
     parentSessionId: rec.parentSessionId,
     forkedFromSessionId: rec.forkedFromSessionId,
-    projectHash: rec.projectHash,
+    projectHash,
+    parentProjectHash,
     forkedAtUuid: rec.forkedAtUuid ?? null,
     parentPermissionMode: rec.parentPermissionMode || 'default',
     maxPermissionClass: rec.maxPermissionClass === 'permissive' ? 'permissive' : 'guarded',
@@ -769,8 +794,8 @@ export async function listSideBranches({ projectHash = null, parentSessionId = n
   for (const sid of Object.keys(entry.branches)) {
     const rec = entry.branches[sid];
     if (!rec) continue;
-    if (projectHash && rec.projectHash !== projectHash) continue;
-    if (targetParent && rec.parentSessionId !== targetParent) continue;
+    if (projectHash && resolveBranchProjectHash(rec) !== projectHash && resolveParentProjectHash(rec) !== projectHash) continue;
+    if (targetParent && !isBranchOfParent(rec, targetParent)) continue;
     out[sid] = publicBranchMeta(applyBarrierToRecord(rec, homeKey));
   }
   return out;
@@ -1007,17 +1032,21 @@ export async function promoteSideBranch(sessionId, {
 
 /**
  * 统一解绑语义：彻底移除全部 parentSessionId === parentSid 的映射条目（支线历史 .jsonl 完好保留，升格为普通独立顶层会话），
- * 并广播 side-branches:delta detach 事件。
+ * 并广播 side-branches:delta detach 事件。支持 excludeSessionIds 跳过正在回滚的未提交子会话。
  */
-export async function detachChildrenOf(parentSessionId) {
+export async function detachChildrenOf(parentSessionId, { excludeSessionIds = null } = {}) {
   if (typeof parentSessionId !== 'string' || !SESSION_UUID_RE.test(parentSessionId)) return [];
   const pid = parentSessionId.toLowerCase();
+  const excludeSet = excludeSessionIds
+    ? new Set([...excludeSessionIds].map((x) => String(x || '').toLowerCase()).filter(Boolean))
+    : null;
   const homeKey = currentHomeKey();
   const detachedIds = await withSideBranchesQueue(async () => {
     const entry = await loadUnlocked(homeKey);
     const ids = [];
     for (const sid of Object.keys(entry.branches)) {
-      if (entry.branches[sid]?.parentSessionId === pid) ids.push(sid);
+      if (excludeSet && excludeSet.has(sid)) continue;
+      if (isBranchOfParent(entry.branches[sid], pid)) ids.push(sid);
     }
     if (ids.length === 0) return [];
     const nextBranches = Object.assign(Object.create(null), entry.branches);
@@ -1340,8 +1369,9 @@ export async function onSideBranchTurnEnd(info) {
     if (fresh.lastNotifiedTurnKey === turnKey) return;
     branch = fresh;
 
+    const parentProjectHash = resolveParentProjectHash(branch);
     const parentFile = await findSessionFile(branch.parentSessionId, {
-      projectHash: branch.projectHash,
+      projectHash: parentProjectHash,
       strictProjectHash: true,
       rejectSymlink: true,
     });
@@ -1414,8 +1444,8 @@ export async function onSideBranchTurnEnd(info) {
     sideBranchCooldownInFlight.add(latest.sessionId);
     try {
       const [branchTitle, parentTitle] = await Promise.all([
-        resolveSessionDisplayTitle(branch.sessionId, branch.projectHash),
-        resolveSessionDisplayTitle(branch.parentSessionId, branch.projectHash),
+        resolveSessionDisplayTitle(branch.sessionId, resolveBranchProjectHash(branch)),
+        resolveSessionDisplayTitle(branch.parentSessionId, resolveParentProjectHash(branch)),
       ]);
 
       const reportRes = await sendSideBranchReport({

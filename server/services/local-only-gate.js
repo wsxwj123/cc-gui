@@ -88,6 +88,46 @@ export function hasAnyQueryParam(req) {
   return false;
 }
 
+/**
+ * r366: 校验公网受限只读 GET /api/subsession-proposals 的原始查询串：
+ * 仅允许空查询（交路由返 400）或单一非重复纯字符串参数 parentSessionId；
+ * 出现任意额外键、重复 parentSessionId 或嵌套键（如 parentSessionId[a]）一律拒绝（403 LOCAL_ONLY）。
+ */
+export function isValidTunnelRestrictedSubsessionProposalQuery(req) {
+  if (!req) return false;
+  const rawUrl = typeof req.originalUrl === 'string'
+    ? req.originalUrl
+    : (typeof req.url === 'string' ? req.url : '');
+  const qIdx = rawUrl.indexOf('?');
+  if (qIdx >= 0) {
+    const hashIdx = rawUrl.indexOf('#', qIdx + 1);
+    const rawQuery = hashIdx >= 0 ? rawUrl.slice(qIdx + 1, hashIdx) : rawUrl.slice(qIdx + 1);
+    if (rawQuery.length > 0) {
+      let params;
+      try {
+        params = new URLSearchParams(rawQuery);
+      } catch {
+        return false;
+      }
+      let seenParent = 0;
+      for (const [k] of params.entries()) {
+        if (k !== 'parentSessionId') return false;
+        seenParent += 1;
+        if (seenParent > 1) return false;
+      }
+    }
+  }
+  if (req.query && typeof req.query === 'object') {
+    const keys = Object.keys(req.query);
+    for (const k of keys) {
+      if (k !== 'parentSessionId') return false;
+      const v = req.query[k];
+      if (typeof v !== 'string') return false;
+    }
+  }
+  return true;
+}
+
 function collapseRawReqPath(raw) {
   return normalizeGatePath(raw);
 }
@@ -324,6 +364,14 @@ function evaluateSingleManagedTunnelPath(profile, m, isRead, rawTargetPath, { ha
   }
 
   if (profile === 'standard') {
+    if (matchPrefix(targetPath, '/api/subsession-proposals')) {
+      if (m === 'GET' && targetPath === '/api/subsession-proposals') return { allowed: true };
+      return {
+        allowed: false,
+        code: 'LOCAL_ONLY',
+        error: '该功能仅限电脑本机操作，远程访问已拦截',
+      };
+    }
     if (matchPrefix(targetPath, '/api/projects/probe-dir') || isTunnelRestrictedLocalOnly(m, targetPath, { hasQuery })) {
       return {
         allowed: false,
@@ -351,6 +399,14 @@ function evaluateSingleManagedTunnelPath(profile, m, isRead, rawTargetPath, { ha
   }
 
   if (profile === 'readonly-approve') {
+    if (matchPrefix(targetPath, '/api/subsession-proposals')) {
+      if (m === 'GET' && targetPath === '/api/subsession-proposals') return { allowed: true };
+      return {
+        allowed: false,
+        code: 'LOCAL_ONLY',
+        error: '该功能仅限电脑本机操作，远程访问已拦截',
+      };
+    }
     if (matchPrefix(targetPath, '/api/projects/probe-dir') || isTunnelRestrictedLocalOnly(m, targetPath, { hasQuery })) {
       return {
         allowed: false,
@@ -918,6 +974,32 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
       code: 'LOCAL_ONLY',
       error: '公网隧道访问不支持内置终端，仅限电脑本机使用',
     });
+  }
+
+  if (isTunnelRestrictedRead(req) && (
+    matchPrefix(normPath, '/api/subsession-proposals')
+    || matchPrefix(literalPath, '/api/subsession-proposals')
+  )) {
+    const methodUp = String(req.method || '').toUpperCase();
+    const validSubsessionRead = methodUp === 'GET'
+      && req.hasDotDotSegment !== true
+      && normPath === '/api/subsession-proposals'
+      && literalPath === '/api/subsession-proposals'
+      && isValidTunnelRestrictedSubsessionProposalQuery(req);
+    if (!validSubsessionRead) {
+      res.setHeader('Cache-Control', 'no-store');
+      recordAuditEvent({
+        event: 'local_only_blocked',
+        source: 'tunnel',
+        req,
+        detail: `${req.method} ${normPath}`,
+      });
+      return res.status(403).json({
+        ok: false,
+        code: 'LOCAL_ONLY',
+        error: '该功能仅限电脑本机操作，公网受限访问已拦截',
+      });
+    }
   }
 
   if (isTunnelRestrictedRead(req) && (

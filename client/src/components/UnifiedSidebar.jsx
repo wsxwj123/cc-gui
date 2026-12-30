@@ -20,6 +20,8 @@ import {
   isSideBranchDraftSession,
   isSideBranchDraftDirty,
   abortSideBranchDraftCreation,
+  resolveBranchProjectHash,
+  resolveParentProjectHash,
 } from '../stores/sessionStore.js';
 import { useStreamProgressStore } from '../stores/streamProgressStore.js';
 import { sessionHistoryCache } from '../utils/sessionHistoryCache.js';
@@ -1878,28 +1880,39 @@ export function UnifiedSidebar() {
     if (!r) { r = { current: null }; pinnedProjRowRefs.current.set(hash, r); }
     return r;
   }, []);
+  const resolveSessionProject = useCallback((sess, fallbackHash) => {
+    const sessHash = typeof sess?.projectHash === 'string' && sess.projectHash ? sess.projectHash : '';
+    if (sessHash && sessHash !== fallbackHash) {
+      const fromRef = projRef.current.get(sessHash);
+      if (fromRef) return fromRef;
+      const fromStore = (useStore.getState().projects || []).find((p) => p?.hash === sessHash);
+      if (fromStore) return fromStore;
+      return { hash: sessHash, path: sess?.projectPath || '' };
+    }
+    return projRef.current.get(fallbackHash);
+  }, []);
   const bindRow = useCallback((project) => {
     const hash = project?.hash || '';
     projRef.current.set(hash, project);
     let b = boundRef.current.get(hash);
     if (!b) {
       b = {
-        onSelect: (sess) => cbRef.current.handleSelect(sess, projRef.current.get(hash)),
-        onFork: (sess) => cbRef.current.handleFork(sess, projRef.current.get(hash)),
+        onSelect: (sess) => cbRef.current.handleSelect(sess, resolveSessionProject(sess, hash)),
+        onFork: (sess) => cbRef.current.handleFork(sess, resolveSessionProject(sess, hash)),
         onArchive: (sess) => cbRef.current.handleArchive(sess),
         onDelete: (sess) => cbRef.current.handleDelete(sess),
         onToggleUnread: (sess) => cbRef.current.handleToggleUnread(sess),
-        onOpenSplit: (sess) => cbRef.current.handleOpenSplit(sess, projRef.current.get(hash)),
+        onOpenSplit: (sess) => cbRef.current.handleOpenSplit(sess, resolveSessionProject(sess, hash)),
         onTogglePin: (sessOrSid) => cbRef.current.togglePinSession(sessOrSid),
         onToggleSelect: (sess) => cbRef.current.toggleSessionSelect(sess),
-        onCreateSideBranch: (sess) => cbRef.current.handleCreateSideBranch(sess, projRef.current.get(hash)),
-        onOpenBranchSplit: (sess) => cbRef.current.handleOpenBranchSplit(sess, projRef.current.get(hash)),
+        onCreateSideBranch: (sess) => cbRef.current.handleCreateSideBranch(sess, resolveSessionProject(sess, hash)),
+        onOpenBranchSplit: (sess) => cbRef.current.handleOpenBranchSplit(sess, resolveSessionProject(sess, hash)),
         onOpenSubagentSplit: (parentSess, sub) => cbRef.current.handleOpenSubagentSplit(parentSess, sub),
       };
       boundRef.current.set(hash, b);
     }
     return b;
-  }, []);
+  }, [resolveSessionProject]);
 
   const flatRawSessions = useMemo(() => (view.groupMode === 'single'
     ? flattenSessionRows(sessionsByProject, singleCandidateHashes, null, { showArchived: sidebarFilters.archivedOnly })
@@ -1957,12 +1970,45 @@ export function UnifiedSidebar() {
       };
     }
     const combined = [];
+    const seenIds = new Set();
     for (const h of singleCandidateHashes) {
       const list = sessionsByProject[h];
       if (!Array.isArray(list)) continue;
       for (const s of list) {
         if (!s || pendingIds.has(s.sessionId)) continue;
+        const low = String(s.sessionId || '').toLowerCase();
+        if (!low || seenIds.has(low)) continue;
+        seenIds.add(low);
         combined.push(s.projectHash ? s : { ...s, projectHash: h });
+      }
+    }
+    // r366: 单列表模式补充跨 Worktree 支线子会话（Worktree 项目可能尚未单独加载进 sessionsByProject）
+    if (sideBranchesById && typeof sideBranchesById === 'object') {
+      const storeProjects = useStore.getState().projects || [];
+      for (const b of Object.values(sideBranchesById)) {
+        if (!b?.sessionId || !b.parentSessionId || pendingIds.has(b.sessionId)) continue;
+        const bLow = String(b.sessionId).toLowerCase();
+        if (seenIds.has(bLow)) continue;
+        const parentPh = resolveParentProjectHash(b);
+        const branchPh = resolveBranchProjectHash(b);
+        if (!parentPh || !branchPh || parentPh === branchPh) continue;
+        if (!seenIds.has(String(b.parentSessionId).toLowerCase())) continue;
+        const fromChildList = Array.isArray(sessionsByProject[branchPh])
+          ? sessionsByProject[branchPh].find((x) => x?.sessionId?.toLowerCase() === bLow)
+          : null;
+        const childProj = storeProjects.find((p) => p?.hash === branchPh);
+        seenIds.add(bLow);
+        combined.push(fromChildList
+          ? (fromChildList.projectHash ? fromChildList : { ...fromChildList, projectHash: branchPh })
+          : {
+              sessionId: b.sessionId,
+              projectHash: branchPh,
+              projectPath: childProj?.path || '',
+              firstPrompt: b.title || '',
+              customTitle: b.title || '',
+              lastActivity: b.updatedAt || b.createdAt || '',
+              archived: false,
+            });
       }
     }
     combined.sort((a, b) => (Date.parse(b.lastActivity || '') || 0) - (Date.parse(a.lastActivity || '') || 0));
@@ -1985,6 +2031,56 @@ export function UnifiedSidebar() {
   ]);
   const flatSessions = flatNested.topSessions;
 
+  // r366: 组装指定项目的会话集合：排除归属其他项目母会话的跨 Worktree 子会话，并合入跨 Worktree 归属本项目的子会话。
+  const buildProjectSessionsForNesting = useCallback((hash, rawList) => {
+    const list = Array.isArray(rawList) ? rawList : [];
+    const seen = new Set();
+    const out = [];
+    for (const s of list) {
+      if (!s || !s.sessionId || pendingIds.has(s.sessionId)) continue;
+      const sidLow = String(s.sessionId).toLowerCase();
+      const meta = sideBranchesById?.[sidLow] || sideBranchesById?.[s.sessionId] || null;
+      if (meta && meta.parentSessionId) {
+        const parentPh = resolveParentProjectHash(meta);
+        if (parentPh && parentPh !== hash && !s.archived) {
+          // 跨 Worktree 子会话由母项目侧栏归属，避免在 Worktree 原项目重复露出
+          continue;
+        }
+      }
+      seen.add(sidLow);
+      out.push(s.projectHash ? s : { ...s, projectHash: hash });
+    }
+    if (sideBranchesById && typeof sideBranchesById === 'object') {
+      const storeProjects = useStore.getState().projects || [];
+      for (const b of Object.values(sideBranchesById)) {
+        if (!b?.sessionId || !b.parentSessionId || pendingIds.has(b.sessionId)) continue;
+        const parentPh = resolveParentProjectHash(b);
+        const branchPh = resolveBranchProjectHash(b);
+        if (parentPh !== hash || !branchPh || branchPh === hash) continue;
+        const bLow = String(b.sessionId).toLowerCase();
+        if (seen.has(bLow)) continue;
+        const childList = sessionsByProject[branchPh];
+        const loadedChild = Array.isArray(childList)
+          ? childList.find((x) => x?.sessionId?.toLowerCase() === bLow)
+          : null;
+        const childProj = storeProjects.find((p) => p?.hash === branchPh);
+        seen.add(bLow);
+        out.push(loadedChild
+          ? (loadedChild.projectHash ? loadedChild : { ...loadedChild, projectHash: branchPh })
+          : {
+              sessionId: b.sessionId,
+              projectHash: branchPh,
+              projectPath: childProj?.path || '',
+              firstPrompt: b.title || '',
+              customTitle: b.title || '',
+              lastActivity: b.updatedAt || b.createdAt || '',
+              archived: false,
+            });
+      }
+    }
+    return out;
+  }, [pendingIds, sessionsByProject, sideBranchesById]);
+
   const pinnedSingleBranchMeta = useMemo(() => {
     const childrenBySid = new Map();
     const archivedParentBranchIds = new Set();
@@ -1999,7 +2095,7 @@ export function UnifiedSidebar() {
     for (const hash of hashes) {
       const raw = sessionsByProject[hash];
       if (!Array.isArray(raw)) continue;
-      const nonPending = raw.filter((s) => s && !pendingIds.has(s.sessionId));
+      const nonPending = buildProjectSessionsForNesting(hash, raw);
       const nested = nestSideBranches({
         allSessions: nonPending,
         sideBranchesById,
@@ -2022,7 +2118,7 @@ export function UnifiedSidebar() {
     }
     return { childrenBySid, archivedParentBranchIds, forceExpandIds };
   }, [
-    pinnedSectionCollapsed, pinnedView.sessions, sessionsByProject, pendingIds,
+    pinnedSectionCollapsed, pinnedView.sessions, sessionsByProject, pendingIds, buildProjectSessionsForNesting,
     sideBranchesById, q, titleOf, sidebarFilters.archivedOnly, branchBasePredicate, branchCriteriaPredicate,
     pinnedSingleShownIds,
   ]);
@@ -2041,7 +2137,7 @@ export function UnifiedSidebar() {
       const rawSessions = sessionsByProject[hash];
       if (!Array.isArray(rawSessions)) continue;
       const effectiveArchived = sidebarFilters.archivedOnly || archivedOpen.has(hash);
-      const nonPending = rawSessions.filter((s) => s && !pendingIds.has(s.sessionId));
+      const nonPending = buildProjectSessionsForNesting(hash, rawSessions);
       const hiddenAuto = !showAutomationSessions
         ? nonPending.filter((s) => !!s.archived === !!effectiveArchived && s.isAutomation === true).length
         : 0;
@@ -2068,7 +2164,7 @@ export function UnifiedSidebar() {
     }
     return { map, hiddenAutoMap, excludedPinnedMap, childrenByHash, archivedParentIdsByHash, forceExpandByHash };
   }, [
-    sessionsByProject, sideBranchesById, sidebarFilters.archivedOnly, archivedOpen, q, titleOf, pendingIds,
+    sessionsByProject, sideBranchesById, sidebarFilters.archivedOnly, archivedOpen, q, titleOf, buildProjectSessionsForNesting,
     showAutomationSessions, branchBasePredicate, branchCriteriaPredicate,
   ]);
 

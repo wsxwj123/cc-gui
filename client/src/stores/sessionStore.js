@@ -68,8 +68,42 @@ import {
   isLatestCanvasRecomposeGen,
   runGuardedCanvasRecompose,
 } from '../utils/canvasCompose.js';
+import {
+  buildProposalFetchOptions,
+  getCuGrantToken,
+  isTauriWindow,
+  loadCuGrantTokenFromTauri,
+} from '../utils/cuGrantToken.js';
 
 export { bumpCanvasRecomposeGen, isLatestCanvasRecomposeGen, clearCanvasRecomposeGen };
+
+/**
+ * r366: 跨 Worktree 子会话统一辅助函数（与服务端 side-branches.js 口径完全一致）。
+ * - resolveBranchProjectHash: 子会话自身所在项目 hash（可能指向独立 Worktree）。
+ * - resolveParentProjectHash: 母会话所在项目 hash（缺省回退 branch.projectHash 保 r345/r365 兼容）。
+ * - isBranchOfParent: 判定支线是否归属指定母会话与母项目。
+ */
+export function resolveBranchProjectHash(branch) {
+  return typeof branch?.projectHash === 'string' ? branch.projectHash : '';
+}
+
+export function resolveParentProjectHash(branch) {
+  if (typeof branch?.parentProjectHash === 'string' && branch.parentProjectHash) {
+    return branch.parentProjectHash;
+  }
+  return resolveBranchProjectHash(branch);
+}
+
+export function isBranchOfParent(branch, parentSessionId, parentProjectHash = null) {
+  if (!branch || typeof branch !== 'object') return false;
+  const pid = typeof parentSessionId === 'string' ? parentSessionId.trim().toLowerCase() : '';
+  const bPid = typeof branch.parentSessionId === 'string' ? branch.parentSessionId.trim().toLowerCase() : '';
+  if (!pid || !bPid || pid !== bPid) return false;
+  if (parentProjectHash !== null && parentProjectHash !== undefined && parentProjectHash !== '') {
+    return resolveParentProjectHash(branch) === String(parentProjectHash);
+  }
+  return true;
+}
 
 export const EMPTY_CONTEXT_CHIPS = Object.freeze([]);
 export const EMPTY_SDK_SESSION_STATE = Object.freeze({});
@@ -2337,6 +2371,9 @@ export const useStore = create((set, get) => ({
   sideBranchesById: {},
   creatingBranchByParent: {},
   sideBranchNotice: null,
+  // r366: AI 建议子会话提案缓存（按小写 parentSessionId 分桶）及桌面宿主跨窗口无令牌占位标记。
+  subsessionProposalsByParent: {},
+  subsessionProposalsAuthBlockedByParent: {},
   // r247:输入框里还没发出的附件,按会话键分份(会话键 = 输入框的 permKey,与文字草稿 cgui-draft:<键> 同一个键;
   // 分屏各格共用这份映射、按各自的键取)。只在内存,含上传中 / 失败项、原始文件对象与预览;
   // 每次改动按键同步写本地存储镜像(utils/attachments.js writeDraftAttachmentsMirror,不含预览与文件内容)。
@@ -8557,14 +8594,15 @@ export const useStore = create((set, get) => ({
   },
 
   verifyParentTargetBeforeBringBack: async (branch) => {
-    if (!branch?.parentSessionId || !branch?.projectHash) {
+    const parentProjectHash = resolveParentProjectHash(branch);
+    if (!branch?.parentSessionId || !parentProjectHash) {
       return { ok: false, reason: 'deleted' };
     }
     const parentLow = String(branch.parentSessionId).toLowerCase();
     try {
       const [sessRes, brRes] = await Promise.all([
-        fetch(`/api/projects/${encodeURIComponent(branch.projectHash)}/sessions`, { cache: 'no-store' }),
-        fetch(`/api/side-branches?parentSessionId=${encodeURIComponent(branch.parentSessionId)}&projectHash=${encodeURIComponent(branch.projectHash)}`, { cache: 'no-store' }),
+        fetch(`/api/projects/${encodeURIComponent(parentProjectHash)}/sessions`, { cache: 'no-store' }),
+        fetch(`/api/side-branches?parentSessionId=${encodeURIComponent(branch.parentSessionId)}&projectHash=${encodeURIComponent(parentProjectHash)}`, { cache: 'no-store' }),
       ]);
       if (!sessRes.ok) {
         return { ok: false, reason: 'error' };
@@ -8583,7 +8621,7 @@ export const useStore = create((set, get) => ({
           parentSessionId: branch.parentSessionId,
           detachedIds: [branch.sessionId],
         });
-        void get().fetchSessionsForPanel(branch.projectHash).catch(() => {});
+        void get().fetchSessionsForPanel(parentProjectHash).catch(() => {});
         return { ok: false, reason: 'deleted' };
       }
 
@@ -8608,6 +8646,353 @@ export const useStore = create((set, get) => ({
       return { ok: true, parent: parentRow };
     } catch {
       return { ok: false, reason: 'error' };
+    }
+  },
+
+  // ── r366: AI 建议子会话提案状态与 API 操作 ─────────────────────────────────
+  fetchSubsessionProposals: async (parentSessionId, { silent = true } = {}) => {
+    const pid = normSidKey(parentSessionId);
+    if (!pid) return { ok: false, proposals: [] };
+    if (isTauriWindow() && !getCuGrantToken()) {
+      await loadCuGrantTokenFromTauri().catch(() => null);
+    }
+    try {
+      const url = `/api/subsession-proposals?parentSessionId=${encodeURIComponent(parentSessionId)}`;
+      const res = await fetch(url, buildProposalFetchOptions({ method: 'GET' }));
+      const data = await res.json().catch(() => null);
+      if (res.status === 403 && (data?.code === 'PROPOSAL_ORIGIN_DENIED' || data?.code === 'CU_WINDOW_FORBIDDEN')) {
+        set((s) => ({
+          subsessionProposalsAuthBlockedByParent: {
+            ...s.subsessionProposalsAuthBlockedByParent,
+            [pid]: true,
+          },
+        }));
+        return { ok: false, status: 403, code: data?.code, authBlocked: true, proposals: [] };
+      }
+      if (!res.ok || !data?.ok || !Array.isArray(data.proposals)) {
+        if (!silent) {
+          return { ok: false, status: res.status, code: data?.code, error: data?.error || '读取子会话建议失败', proposals: [] };
+        }
+        return { ok: false, status: res.status, code: data?.code, proposals: [] };
+      }
+      const list = data.proposals;
+      set((s) => {
+        const nextBlocked = { ...s.subsessionProposalsAuthBlockedByParent };
+        delete nextBlocked[pid];
+        return {
+          subsessionProposalsByParent: {
+            ...s.subsessionProposalsByParent,
+            [pid]: list,
+          },
+          subsessionProposalsAuthBlockedByParent: nextBlocked,
+        };
+      });
+      return { ok: true, proposals: list };
+    } catch (err) {
+      return { ok: false, error: err?.message || '网络异常', proposals: [] };
+    }
+  },
+
+  applySubsessionProposalDelta: (ev) => {
+    if (!ev || typeof ev !== 'object') return;
+    const op = ev.op;
+    if (op === 'clear-parent') {
+      const pid = normSidKey(ev.parentSessionId);
+      if (!pid) return;
+      set((s) => {
+        const hasP = Object.prototype.hasOwnProperty.call(s.subsessionProposalsByParent || {}, pid);
+        const hasB = Object.prototype.hasOwnProperty.call(s.subsessionProposalsAuthBlockedByParent || {}, pid);
+        if (!hasP && !hasB) return s;
+        const nextMap = { ...s.subsessionProposalsByParent };
+        delete nextMap[pid];
+        const nextBlocked = { ...s.subsessionProposalsAuthBlockedByParent };
+        delete nextBlocked[pid];
+        return {
+          subsessionProposalsByParent: nextMap,
+          subsessionProposalsAuthBlockedByParent: nextBlocked,
+        };
+      });
+      return;
+    }
+    if (op === 'remove') {
+      const targetId = typeof (ev.proposalId || ev.id) === 'string' ? (ev.proposalId || ev.id) : '';
+      if (!targetId) return;
+      const pid = normSidKey(ev.parentSessionId);
+      set((s) => {
+        const map = s.subsessionProposalsByParent || {};
+        if (pid) {
+          const list = map[pid];
+          if (!Array.isArray(list)) return s;
+          const filtered = list.filter((x) => x?.id !== targetId);
+          if (filtered.length === list.length) return s;
+          return {
+            subsessionProposalsByParent: { ...map, [pid]: filtered },
+          };
+        }
+        let changed = false;
+        const nextMap = { ...map };
+        for (const [k, list] of Object.entries(map)) {
+          if (!Array.isArray(list)) continue;
+          const filtered = list.filter((x) => x?.id !== targetId);
+          if (filtered.length !== list.length) {
+            nextMap[k] = filtered;
+            changed = true;
+          }
+        }
+        return changed ? { subsessionProposalsByParent: nextMap } : s;
+      });
+      return;
+    }
+    if (op === 'upsert' && ev.proposal && typeof ev.proposal === 'object' && ev.proposal.id) {
+      const incoming = ev.proposal;
+      const pid = normSidKey(incoming.parentSessionId || ev.parentSessionId);
+      if (!pid) return;
+      set((s) => {
+        const map = s.subsessionProposalsByParent || {};
+        const prevList = Array.isArray(map[pid]) ? map[pid] : [];
+        const idx = prevList.findIndex((x) => x?.id === incoming.id);
+        const prevItem = idx >= 0 ? prevList[idx] : null;
+        // WS 永不下发 nonce；收到 status 或 updatedAt 变更时必须立即清掉本地旧 nonce，防止双页签旧快照误用。
+        const keepOldNonce = Boolean(
+          prevItem?.nonce
+          && prevItem.status === incoming.status
+          && prevItem.updatedAt === incoming.updatedAt
+          && (incoming.status === 'proposed' || incoming.status === 'start_failed'),
+        );
+        const merged = { ...incoming };
+        if (keepOldNonce) {
+          merged.nonce = prevItem.nonce;
+        } else if (!Object.prototype.hasOwnProperty.call(incoming, 'nonce')) {
+          delete merged.nonce;
+        }
+        const nextList = idx >= 0
+          ? prevList.map((x, i) => (i === idx ? merged : x))
+          : [...prevList, merged];
+        nextList.sort((a, b) => (Date.parse(a?.createdAt || '') || 0) - (Date.parse(b?.createdAt || '') || 0));
+        return {
+          subsessionProposalsByParent: {
+            ...map,
+            [pid]: nextList,
+          },
+        };
+      });
+    }
+  },
+
+  clearSubsessionProposalNonce: (parentSessionId, proposalId) => {
+    const pid = normSidKey(parentSessionId);
+    if (!pid || !proposalId) return;
+    set((s) => {
+      const list = s.subsessionProposalsByParent?.[pid];
+      if (!Array.isArray(list)) return s;
+      let changed = false;
+      const nextList = list.map((x) => {
+        if (x?.id === proposalId && x.nonce) {
+          changed = true;
+          const clone = { ...x };
+          delete clone.nonce;
+          return clone;
+        }
+        return x;
+      });
+      if (!changed) return s;
+      return {
+        subsessionProposalsByParent: {
+          ...s.subsessionProposalsByParent,
+          [pid]: nextList,
+        },
+      };
+    });
+  },
+
+  patchSubsessionProposal: async (proposalId, patch) => {
+    if (!proposalId || !patch || typeof patch !== 'object') {
+      return { ok: false, error: '无效参数' };
+    }
+    if (isTauriWindow() && !getCuGrantToken()) {
+      await loadCuGrantTokenFromTauri().catch(() => null);
+    }
+    try {
+      const res = await fetch(
+        `/api/subsession-proposals/${encodeURIComponent(proposalId)}`,
+        buildProposalFetchOptions({ method: 'PATCH', body: JSON.stringify(patch) }),
+      );
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok || !data.proposal) {
+        return {
+          ok: false,
+          status: res.status,
+          code: data?.code || null,
+          error: data?.error || `保存失败 (HTTP ${res.status})`,
+        };
+      }
+      const p = data.proposal;
+      const pid = normSidKey(p.parentSessionId);
+      if (pid) {
+        set((s) => {
+          const prevList = Array.isArray(s.subsessionProposalsByParent?.[pid]) ? s.subsessionProposalsByParent[pid] : [];
+          const idx = prevList.findIndex((x) => x?.id === p.id);
+          const nextList = idx >= 0 ? prevList.map((x, i) => (i === idx ? p : x)) : [...prevList, p];
+          return {
+            subsessionProposalsByParent: {
+              ...s.subsessionProposalsByParent,
+              [pid]: nextList,
+            },
+          };
+        });
+      }
+      return { ok: true, proposal: p };
+    } catch (err) {
+      return { ok: false, error: err?.message || '网络异常，保存失败' };
+    }
+  },
+
+  startSubsessionProposal: async (proposalId, { userConfirmed = true, nonce, expectedUpdatedAt } = {}) => {
+    if (!proposalId) return { ok: false, error: '缺少提案 ID' };
+    if (isTauriWindow() && !getCuGrantToken()) {
+      await loadCuGrantTokenFromTauri().catch(() => null);
+    }
+    try {
+      const res = await fetch(
+        `/api/subsession-proposals/${encodeURIComponent(proposalId)}/start`,
+        buildProposalFetchOptions({
+          method: 'POST',
+          body: JSON.stringify({ userConfirmed, nonce, expectedUpdatedAt }),
+        }),
+      );
+      const data = await res.json().catch(() => null);
+      if (data?.proposal && data.proposal.parentSessionId) {
+        const p = data.proposal;
+        const pid = normSidKey(p.parentSessionId);
+        if (pid) {
+          set((s) => {
+            const prevList = Array.isArray(s.subsessionProposalsByParent?.[pid]) ? s.subsessionProposalsByParent[pid] : [];
+            const idx = prevList.findIndex((x) => x?.id === p.id);
+            const nextList = idx >= 0 ? prevList.map((x, i) => (i === idx ? p : x)) : [...prevList, p];
+            return {
+              subsessionProposalsByParent: {
+                ...s.subsessionProposalsByParent,
+                [pid]: nextList,
+              },
+            };
+          });
+        }
+      }
+      if (!res.ok || !data?.ok) {
+        // 409 或 403 PROPOSAL_CONFIRMATION_REQUIRED 时清掉本地陈旧 nonce，绝不自动拉新 nonce 重试
+        if (res.status === 409 || (res.status === 403 && data?.code === 'PROPOSAL_CONFIRMATION_REQUIRED')) {
+          const map = get().subsessionProposalsByParent || {};
+          for (const [k, list] of Object.entries(map)) {
+            if (Array.isArray(list) && list.some((x) => x?.id === proposalId)) {
+              get().clearSubsessionProposalNonce(k, proposalId);
+              break;
+            }
+          }
+        }
+        return {
+          ok: false,
+          status: res.status,
+          code: data?.code || null,
+          error: data?.error || `启动失败 (HTTP ${res.status})`,
+          proposal: data?.proposal || null,
+        };
+      }
+      // 同步刷新支线与目标工作区会话列表，便于侧栏即时呈现
+      if (typeof get().fetchSideBranches === 'function') {
+        void get().fetchSideBranches().catch(() => {});
+      }
+      const childPh = data.projectHash || data.childProjectHash || data.proposal?.childProjectHash || null;
+      if (childPh && typeof get().fetchSessionsForPanel === 'function') {
+        void get().fetchSessionsForPanel(childPh).catch(() => {});
+      }
+      return {
+        ok: true,
+        proposal: data.proposal,
+        childSessionId: data.sessionId || data.childSessionId || data.proposal?.childSessionId || null,
+        childProjectHash: childPh,
+      };
+    } catch (err) {
+      return { ok: false, error: err?.message || '网络异常，启动失败' };
+    }
+  },
+
+  handleSubsessionProposalHere: async (proposalId) => {
+    if (!proposalId) return { ok: false, error: '缺少提案 ID' };
+    if (isTauriWindow() && !getCuGrantToken()) {
+      await loadCuGrantTokenFromTauri().catch(() => null);
+    }
+    try {
+      const res = await fetch(
+        `/api/subsession-proposals/${encodeURIComponent(proposalId)}/handle-here`,
+        buildProposalFetchOptions({ method: 'POST', body: JSON.stringify({}) }),
+      );
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok || !data.proposal) {
+        return {
+          ok: false,
+          status: res.status,
+          code: data?.code || null,
+          error: data?.error || `操作失败 (HTTP ${res.status})`,
+        };
+      }
+      const p = data.proposal;
+      const pid = normSidKey(p.parentSessionId);
+      if (pid) {
+        set((s) => {
+          const prevList = Array.isArray(s.subsessionProposalsByParent?.[pid]) ? s.subsessionProposalsByParent[pid] : [];
+          const idx = prevList.findIndex((x) => x?.id === p.id);
+          const nextList = idx >= 0 ? prevList.map((x, i) => (i === idx ? p : x)) : [...prevList, p];
+          return {
+            subsessionProposalsByParent: {
+              ...s.subsessionProposalsByParent,
+              [pid]: nextList,
+            },
+          };
+        });
+      }
+      return { ok: true, proposal: p, prompt: typeof data.prompt === 'string' ? data.prompt : (p.prompt || '') };
+    } catch (err) {
+      return { ok: false, error: err?.message || '网络异常' };
+    }
+  },
+
+  dismissSubsessionProposal: async (proposalId) => {
+    if (!proposalId) return { ok: false, error: '缺少提案 ID' };
+    if (isTauriWindow() && !getCuGrantToken()) {
+      await loadCuGrantTokenFromTauri().catch(() => null);
+    }
+    try {
+      const res = await fetch(
+        `/api/subsession-proposals/${encodeURIComponent(proposalId)}/dismiss`,
+        buildProposalFetchOptions({ method: 'POST', body: JSON.stringify({}) }),
+      );
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok || !data.proposal) {
+        return {
+          ok: false,
+          status: res.status,
+          code: data?.code || null,
+          error: data?.error || `忽略失败 (HTTP ${res.status})`,
+        };
+      }
+      const p = data.proposal;
+      const pid = normSidKey(p.parentSessionId);
+      if (pid) {
+        set((s) => {
+          const prevList = Array.isArray(s.subsessionProposalsByParent?.[pid]) ? s.subsessionProposalsByParent[pid] : [];
+          const idx = prevList.findIndex((x) => x?.id === p.id);
+          const nextList = idx >= 0 ? prevList.map((x, i) => (i === idx ? p : x)) : [...prevList, p];
+          return {
+            subsessionProposalsByParent: {
+              ...s.subsessionProposalsByParent,
+              [pid]: nextList,
+            },
+          };
+        });
+      }
+      return { ok: true, proposal: p };
+    } catch (err) {
+      return { ok: false, error: err?.message || '网络异常' };
     }
   },
 }));
@@ -8675,6 +9060,8 @@ subscribeAuthScopeChange((nextScope, prevScope) => {
     usageTotalsBySession: {},
     historyStatsBySession: {},
     inheritanceSummaryBySession: {},
+    subsessionProposalsByParent: {},
+    subsessionProposalsAuthBlockedByParent: {},
     loading: false,
   });
 });

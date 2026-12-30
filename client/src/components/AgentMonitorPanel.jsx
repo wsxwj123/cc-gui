@@ -2,7 +2,7 @@ import React, { useContext, useEffect, useMemo, useState, useRef } from 'react';
 import { Bot, Columns2, GitBranch, Loader2, Square, Clock, RefreshCw, Terminal, ChevronDown, ChevronRight, Maximize2, PlayCircle, Activity } from './Icon.jsx';
 import { UiSelect } from './UiSelect.jsx';
 import RequestTraceSection from './RequestTraceSection.jsx';
-import { useStore } from '../stores/sessionStore.js';
+import { useStore, resolveParentProjectHash } from '../stores/sessionStore.js';
 import { formatTaskProgressUsage, sanitizeProgressText } from '../utils/streamProgress.js';
 import { BG_TASK_TERMINAL_STATUSES } from '../utils/bgTaskState.js';
 import { MarkdownRenderer } from './MarkdownRenderer.jsx';
@@ -1492,7 +1492,7 @@ export function AgentMonitorPanel() {
               {sideBranchList.map((branch) => {
                 const running = isSideBranchRunning(branch.sessionId);
                 const title = titleOfSessionId(branch.sessionId, branch.projectHash);
-                const parentTitle = titleOfSessionId(branch.parentSessionId, branch.projectHash);
+                const parentTitle = titleOfSessionId(branch.parentSessionId, resolveParentProjectHash(branch));
                 return (
                   <div key={branch.sessionId} className="bg-canvas-warm border border-canvas-deep rounded-lg px-2.5 py-1.5">
                     <div className="flex items-center gap-1.5 min-w-0">
