@@ -43,14 +43,31 @@ test('T01 [B01] 全站主界面、设置中心、弹窗与权限卡零原生 <se
   if (mainNative > 0) findings.push(`主界面=${mainNative}`);
 
   const modal = await openSettingsModal(page);
+  let auditedTabs = 0;
   for (const tab of SETTINGS_TABS_TO_AUDIT) {
     const tabBtn = modal.locator(`[data-testid="settings-tab-${tab}"]`).first();
     if (!(await tabBtn.isVisible().catch(() => false))) continue;
+    auditedTabs += 1;
     await tabBtn.click();
     await page.waitForTimeout(100);
     const n = await countVisibleNativeSelects(page, '[data-testid="settings-modal-panel"]');
     if (n > 0) findings.push(`settings:${tab}=${n}`);
+    if (tab === 'provider') {
+      const addProvBtn = modal.getByRole('button', { name: /添加\s*Provider/i }).first();
+      if (await addProvBtn.isVisible().catch(() => false)) {
+        await addProvBtn.click();
+        await page.waitForTimeout(150);
+        const modalNative = await countVisibleNativeSelects(page, 'body');
+        if (modalNative > 0) findings.push(`settings:provider-modal=${modalNative}`);
+        await page.keyboard.press('Escape');
+        await page.waitForTimeout(100);
+        if (!(await modal.isVisible().catch(() => false))) {
+          await openSettingsModal(page, 'provider');
+        }
+      }
+    }
   }
+  expect(auditedTabs, '设置中心至少应巡检 15 个真实页签（含 provider）').toBeGreaterThanOrEqual(15);
   await closeSettingsModal(page);
 
   // 权限卡检查
@@ -144,75 +161,144 @@ test('T04 [B04] 不被父容器裁剪、靠底部自动向上翻转、多缩放�
   await bootApp(page, srv.base);
   await page.setViewportSize({ width: 960, height: 640 });
   const modal = await openSettingsModal(page, 'permissions');
-  const combo = await requireFirstCustomCombobox(modal, '设置中心-权限页');
-
-  // 将触发框滚动至靠近窗口底部以验证自动向上翻转
-  await combo.evaluate((el) => {
-    el.scrollIntoView({ block: 'end' });
-  });
-  const trigBox = await combo.boundingBox();
-  const lb = await openUiSelect(page, combo);
-  const lbBox = await lb.boundingBox();
+  const combo = modal.getByTestId('mcp-param-target-select').first();
+  await expect(combo, 'permissions 页须存在靠右窄触发框 mcp-param-target-select').toBeVisible({ timeout: 8_000 });
   const vp = page.viewportSize();
 
-  expect(trigBox, '触发框须有可见边界').not.toBeNull();
-  expect(lbBox, '展开列表须有可见边界且不被父容器裁没').not.toBeNull();
-  expect(lbBox.x, '列表左边缘不得超出窗口').toBeGreaterThanOrEqual(-1);
-  expect(lbBox.y, '列表上边缘不得超出窗口').toBeGreaterThanOrEqual(-1);
-  expect(lbBox.x + lbBox.width, '列表右边缘不得超出窗口').toBeLessThanOrEqual(vp.width + 1);
-  expect(lbBox.y + lbBox.height, '列表下边缘不得超出窗口').toBeLessThanOrEqual(vp.height + 1);
+  const scroller = await combo.evaluateHandle((el) => {
+    let p = el.parentElement;
+    while (p) {
+      const cs = getComputedStyle(p);
+      if (/(auto|scroll)/.test(cs.overflowY) && p.scrollHeight > p.clientHeight + 200) return p;
+      p = p.parentElement;
+    }
+    return null;
+  });
+  expect(await scroller.evaluate((el) => !!el), 'permissions 页须有可滚动容器').toBe(true);
 
-  // 验证 CSS zoom 缩放档位下依然紧密对齐
-  await closeUiSelect(page, combo);
-  await page.evaluate(() => { document.documentElement.style.zoom = '1.2'; });
-  await page.waitForTimeout(80);
-  const tZoom = await combo.boundingBox();
-  const lbZoom = await openUiSelect(page, combo);
-  const lZoom = await lbZoom.boundingBox();
-  expect(Math.abs(lZoom.x - tZoom.x), '缩放后列表与触发框左边缘偏差须 <= 24px 或已向内夹紧').toBeLessThanOrEqual(160);
-  await closeUiSelect(page, combo);
-  await page.evaluate(() => { document.documentElement.style.zoom = ''; });
+  try {
+    // ① 80% / 100% / 125% / 150% 四档缩放对齐与防裁剪校验
+    let clampedInZoom = false;
+    for (const z of ['0.8', '1', '1.25', '1.5']) {
+      await page.evaluate(async (zv) => {
+        document.documentElement.style.zoom = zv;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      }, z);
+      await combo.evaluate(async (el, sc) => {
+        const sr = sc.getBoundingClientRect();
+        const er = el.getBoundingClientRect();
+        sc.scrollTop += (er.top - sr.top) - Math.round(sr.height * 0.4);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      }, scroller);
+      const lb = await openUiSelect(page, combo);
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const tBox = await combo.boundingBox();
+      const lBox = await lb.boundingBox();
+      expect(tBox, `zoom=${z} 触发框须有可见边界`).not.toBeNull();
+      expect(lBox, `zoom=${z} 展开列表须有可见边界且不被误裁剪`).not.toBeNull();
+      expect(lBox.y, `zoom=${z} 列表上边缘不得越界`).toBeGreaterThanOrEqual(0);
+      expect(lBox.y + lBox.height, `zoom=${z} 列表下边缘不得越界`).toBeLessThanOrEqual(vp.height);
+
+      const wouldOverflowRight = tBox.x + lBox.width > vp.width - 4;
+      if (wouldOverflowRight) {
+        clampedInZoom = true;
+        expect(lBox.x, `zoom=${z} 贴边夹紧后左缘须 >= 4`).toBeGreaterThanOrEqual(4);
+        expect(lBox.x + lBox.width, `zoom=${z} 贴边夹紧后右缘须 <= vp.width - 4`).toBeLessThanOrEqual(vp.width - 4);
+      } else {
+        expect(Math.abs(lBox.x - tBox.x), `zoom=${z} 未贴边时浮层与触发框左缘误差须 <= 6px`).toBeLessThanOrEqual(6);
+      }
+      if (z === '1.5') {
+        // 靠右窄触发框展开宽菜单时的右边缘夹紧断言
+        expect(lBox.width, '菜单宽度应大于等于触发框宽度').toBeGreaterThanOrEqual(tBox.width - 1);
+        expect(lBox.x + lBox.width, '靠右宽菜单右边缘须夹紧在 vp.width - 2 内').toBeLessThanOrEqual(vp.width - 2);
+      }
+      await closeUiSelect(page, combo);
+    }
+    expect(clampedInZoom, '至少一个缩放档位（150%）下靠右窄触发框须实际触发右边缘夹紧').toBe(true);
+
+    // ② 靠底自动上翻实测
+    await page.evaluate(() => { document.documentElement.style.zoom = '1'; });
+    await page.waitForTimeout(80);
+    await combo.evaluate((el, sc) => {
+      const sr = sc.getBoundingClientRect();
+      const er = el.getBoundingClientRect();
+      sc.scrollTop += (er.bottom - sr.bottom) + 12;
+    }, scroller);
+    await page.waitForTimeout(100);
+    const trigBottom = await combo.boundingBox();
+    const lbBottom = await openUiSelect(page, combo);
+    const lbBottomBox = await lbBottom.boundingBox();
+    expect(trigBottom, '靠底触发框须有可见边界').not.toBeNull();
+    expect(lbBottomBox, '靠底展开列表须有可见边界').not.toBeNull();
+    expect(lbBottomBox.y, '上翻后列表顶部不得超出视口').toBeGreaterThanOrEqual(0);
+    expect(lbBottomBox.y + lbBottomBox.height, '靠底时浮层必须向上翻转至触发框上方').toBeLessThanOrEqual(trigBottom.y + 4);
+    await closeUiSelect(page, combo);
+  } finally {
+    await page.evaluate(() => { document.documentElement.style.zoom = '1'; });
+  }
 });
 
 test('T05 [B05] 滚列表内部不关闭、滚外层容器贴合、滚出可见区自动关闭与窗口缩放同步', async ({ page }) => {
   await bootApp(page, srv.base);
   const modal = await openSettingsModal(page, 'permissions');
-  const combo = await requireFirstCustomCombobox(modal, '设置中心-权限页');
+  const combo = modal.getByTestId('mcp-param-target-select').first();
+  await expect(combo, 'permissions 页须存在 mcp-param-target-select').toBeVisible({ timeout: 8_000 });
+
+  const scroller = await combo.evaluateHandle((el) => {
+    let p = el.parentElement;
+    while (p) {
+      const cs = getComputedStyle(p);
+      if (/(auto|scroll)/.test(cs.overflowY) && p.scrollHeight > p.clientHeight + 200) return p;
+      p = p.parentElement;
+    }
+    return null;
+  });
+  const scrollMetrics = await scroller.evaluate((el) => (el ? { sh: el.scrollHeight, ch: el.clientHeight } : null));
+  expect(scrollMetrics, '须存在真实可滚动的长表单容器').not.toBeNull();
+  expect(scrollMetrics.sh, '外层容器须满足 scrollHeight > clientHeight + 200').toBeGreaterThan(scrollMetrics.ch + 200);
+
+  // 将触发框定位到容器约 40% 高度处，确保上下均有滚动空间
+  await combo.evaluate((el, sc) => {
+    const sr = sc.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    sc.scrollTop += (er.top - sr.top) - Math.round(sr.height * 0.4);
+  }, scroller);
+  await page.waitForTimeout(100);
 
   const lb = await openUiSelect(page, combo);
-  // 滚列表内部不关闭
+  const tb0 = await combo.boundingBox();
+  const lbb0 = await lb.boundingBox();
+  expect(tb0 && lbb0, '初始触发框与列表均须可见').toBeTruthy();
+  const gap0 = lbb0.y - tb0.y;
+
+  // ① 滚列表内部不关闭
   await lb.evaluate((el) => { el.scrollTop = Math.min(20, el.scrollHeight); });
   await page.waitForTimeout(100);
   expect(await combo.getAttribute('aria-expanded'), '滚动列表自身内部不得关闭浮层').toBe('true');
 
-  // 缩放窗口实时同步，列表仍在视口内
+  // ② 小幅滚动外层容器：触发框仍可见，浮层须保持展开且纵坐标同步跟随
+  await scroller.evaluate((sc) => { sc.scrollTop += 60; });
+  await page.waitForTimeout(150);
+  expect(await combo.getAttribute('aria-expanded'), '触发框仍在可见区内小幅滚动不得关闭浮层').toBe('true');
+  const tb1 = await combo.boundingBox();
+  const lbb1 = await lb.boundingBox();
+  expect(tb1 && lbb1, '小幅滚动后触发框与列表均须可见').toBeTruthy();
+  expect(tb1.y, '触发框纵坐标须实际随外层滚动移动').not.toBe(tb0.y);
+  const gap1 = lbb1.y - tb1.y;
+  expect(Math.abs(gap1 - gap0), '外层小幅滚动后浮层相对间距误差须 <= 12px').toBeLessThanOrEqual(12);
+
+  // ③ 缩放窗口实时同步，列表仍在视口内
   await page.setViewportSize({ width: 1120, height: 760 });
   await page.waitForTimeout(120);
   expect(await combo.getAttribute('aria-expanded'), '窗口缩放后未隐藏触发框时浮层应保持打开并同步').toBe('true');
   const lbAfterResize = await lb.boundingBox();
   expect(lbAfterResize.x + lbAfterResize.width).toBeLessThanOrEqual(1121);
 
-  // 若外层存在可滚容器，滚离可见区应自动关闭
-  const scrolledOut = await combo.evaluate((el) => {
-    let p = el.parentElement;
-    while (p) {
-      if (p.scrollHeight > p.clientHeight + 120) {
-        p.scrollTop = p.scrollTop === 0 ? p.scrollHeight : 0;
-        return true;
-      }
-      p = p.parentElement;
-    }
-    return false;
-  });
+  // ④ 强制滚至触发框彻底滚出容器可视区，断言自动关闭且无可见 listbox
+  await scroller.evaluate((sc) => { sc.scrollTop = sc.scrollHeight; });
   await page.waitForTimeout(200);
-  if (scrolledOut) {
-    const stillOpen = await combo.getAttribute('aria-expanded');
-    const lbVis = await lb.isVisible().catch(() => false);
-    if (stillOpen === 'true') {
-      expect(lbVis, '滚出可见区时不得悬空残留').toBe(false);
-    }
-  }
-  await closeUiSelect(page, combo);
+  expect(await combo.getAttribute('aria-expanded'), '触发框滚出可见区后必须自动收起').toBe('false');
+  expect(await page.locator('[role="listbox"]:visible').count(), '滚出可见区后不得残留任何可见 listbox').toBe(0);
 });
 
 test('T18 [B18] 完整 ARIA 语义：combobox/listbox(含可访问名称)/option/expanded/controls/activedescendant', async ({ page }) => {
@@ -245,8 +331,18 @@ test('T18 [B18] 完整 ARIA 语义：combobox/listbox(含可访问名称)/option
 
 test('T19 [B19] 常规与紧凑尺寸区分、窄屏/移动端不挤压错位且同值选择不重复触发副作用', async ({ page }) => {
   await bootApp(page, srv.base);
-  await page.setViewportSize({ width: 390, height: 844 });
   const modal = await openSettingsModal(page, 'permissions');
+  const mdCombo = modal.getByTestId('auto-audit-model-select').first();
+  const smCombo = modal.getByTestId('mcp-param-target-select').first();
+  await expect(mdCombo, '常规尺寸控件 auto-audit-model-select 须可见').toBeVisible({ timeout: 8_000 });
+  await expect(smCombo, '紧凑尺寸控件 mcp-param-target-select 须可见').toBeVisible({ timeout: 8_000 });
+  const mdBox = await mdCombo.boundingBox();
+  const smBox = await smCombo.boundingBox();
+  expect(mdBox && smBox, '常规与紧凑触发框均须有可见边界').toBeTruthy();
+  expect(smBox.height, `紧凑触发框高度 (${smBox.height}px) 须严格小于常规触发框 (${mdBox.height}px)`).toBeLessThan(mdBox.height);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(100);
   const combo = await requireFirstCustomCombobox(modal, '移动端设置中心-权限页');
 
   const box = await combo.boundingBox();
