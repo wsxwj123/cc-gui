@@ -64,11 +64,16 @@ test.describe('r367 首页底部运行模式胶囊动态分支名（P1-HOME-BRAN
 
     await pickHomeWorkspace(page, wsDetached.name);
     await expect(toggle).toBeVisible({ timeout: 8_000 });
-    await page.waitForTimeout(350);
+    await expect(toggle, '分离 HEAD 应优雅回退为 HEAD 或当前分支提示').toHaveText(/HEAD|当前分支|分离/, {
+      timeout: 8_000,
+      useInnerText: true,
+    });
+    await expect(toggle, '分离 HEAD 不应显示「本地直改」').not.toContainText('本地直改', {
+      timeout: 8_000,
+      useInnerText: true,
+    });
     const detachedText = (await toggle.innerText()).trim();
     expect(detachedText.length, '分离 HEAD 不应显示空文本').toBeGreaterThan(0);
-    expect(detachedText, '分离 HEAD 不应显示「本地直改」').not.toContain('本地直改');
-    expect(detachedText, '分离 HEAD 应优雅回退为 HEAD 或当前分支提示').toMatch(/HEAD|当前分支|分离/);
   });
 
   test('T03 [新行为+回归] 轻选单切换「独立分支」与切回当前分支全程 Δy === 0 且胶囊正确联动', async ({ page }) => {

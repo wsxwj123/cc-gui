@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { expect } from '@playwright/test';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const SUITE_DIR = path.resolve(__dirname, '..');
@@ -282,4 +283,5 @@ export async function pickHomeWorkspace(page, wsName) {
   const opt = page.locator('[role="listbox"][aria-label="选择工作区"] [role="option"]').filter({ hasText: wsName }).first();
   await opt.waitFor({ state: 'visible', timeout: 8_000 });
   await opt.click();
+  await expect(trigger, `工作区选择器应切换到包含 ${wsName}`).toContainText(wsName, { timeout: 8_000 });
 }
