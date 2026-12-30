@@ -150,6 +150,11 @@ check('7. 本轮新建/重构关键组件零裸 vw/vh/dvh', () => {
     'client/src/components/ComputerUseSettingsCard.jsx',
     'client/src/components/ImageLightbox.jsx',
     'client/src/components/GuideTour.jsx',
+    'client/src/components/BrowserToolbar.jsx',
+    'client/src/components/BrowserStartPage.jsx',
+    'client/src/components/BrowserSettingsTab.jsx',
+    'client/src/components/ChatWebLinkModePicker.jsx',
+    'client/src/components/WorkBrowserPanel.jsx',
   ];
   const BARE_VIEWPORT_RE = /\b\d+(?:\.\d+)?(?:vw|vh|dvh)\b/g;
   const hits = [];

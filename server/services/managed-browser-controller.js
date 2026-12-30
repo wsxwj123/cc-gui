@@ -2,10 +2,18 @@
 import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import WebSocket from 'ws';
+import { atomicWriteJson } from '../utils/atomic-json.js';
+import { withSettingsWriteLock } from '../utils/settings-lock.js';
+import {
+  readBrowserPrefs,
+  registerDynamicProtectedPortsProvider,
+  validateCustomHomepageUrl,
+} from '../utils/browser-prefs.js';
 import {
   MASKED_SENSITIVE_TEXT,
   MAX_ANNOTATION_BYTES,
@@ -305,7 +313,7 @@ const trackedDebugPorts = new Set();
 let canvasBridge = null;
 
 const profileOp = {
-  state: 'idle', // 'idle' | 'launching' | 'running' | 'switching' | 'closing'
+  state: 'idle', // 'idle' | 'launching' | 'running' | 'switching' | 'closing' | 'clearing'
   profileId: null,
   opPromise: null,
   closingPromise: null,
@@ -313,6 +321,8 @@ const profileOp = {
   targetMode: null,
   pendingClose: false,
 };
+
+registerDynamicProtectedPortsProvider(() => collectDynamicProtectedPorts());
 
 export function registerCanvasEventBridge(bridge) {
   canvasBridge = bridge || null;
@@ -410,19 +420,14 @@ export function getManagedBrowserSettings() {
   };
 }
 
-function saveSettingsToDisk(next) {
-  const dir = managedProfilesRoot();
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+async function saveSettingsToDisk(next) {
   const target = settingsFilePath();
-  const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
-  if (process.platform !== 'win32') {
-    try { fs.chmodSync(tmp, 0o600); } catch { /* ignore */ }
-  }
-  fs.renameSync(tmp, target);
+  await withSettingsWriteLock(async () => {
+    await atomicWriteJson(target, next, { mode: 0o600, dirMode: 0o700 });
+  });
 }
 
-export function updateManagedBrowserSettings(body) {
+export async function updateManagedBrowserSettings(body) {
   if (!isPlainObject(body)) {
     throw new ManagedBrowserError(400, 'MB_INVALID_INPUT', '设置请求体必须为对象');
   }
@@ -452,8 +457,9 @@ export function updateManagedBrowserSettings(body) {
     nextAi = body.aiBridgeEnabled;
   }
 
-  cachedSettings = { keychainMode: nextKm, aiBridgeEnabled: nextAi };
-  saveSettingsToDisk(cachedSettings);
+  const nextSettings = { keychainMode: nextKm, aiBridgeEnabled: nextAi };
+  await saveSettingsToDisk(nextSettings);
+  cachedSettings = nextSettings;
 
   // 仅当专属浏览器运行中且目标 keychainMode 与启动时模式不一致时置 restartRequired: true，绝不强行中断窗口
   if (hasKm && activeInstance) {
@@ -2282,6 +2288,11 @@ export class ManagedBrowserInstance {
     if (!check.ok) {
       throw new ManagedBrowserError(check.status, check.code, check.error);
     }
+    const curUrl = String(tab.url || '').trim().toLowerCase();
+    const isCurrentlyBlank = !curUrl || curUrl === 'about:blank';
+    if (!check.isAboutBlank && tab.placeholderEntryId == null && isCurrentlyBlank) {
+      await this.markInitialBlankPlaceholder(tab.tabId);
+    }
     return await this._navigateAlreadyValidatedTab(tab, check.normalized, check.isAboutBlank);
   }
 
@@ -2392,6 +2403,8 @@ export class ManagedBrowserInstance {
   async markInitialBlankPlaceholder(tabId = null) {
     try {
       const tab = this.resolveTab(tabId);
+      const curUrl = String(tab.url || '').trim().toLowerCase();
+      if (curUrl && curUrl !== 'about:blank') return;
       const hist = await this.sendCdp('Page.getNavigationHistory', {}, tab.sessionId, 3000);
       const entries = Array.isArray(hist?.entries) ? hist.entries : [];
       if (entries.length === 1 && entries[0]?.url === 'about:blank') {
@@ -4306,6 +4319,9 @@ export function assertProfileNotInTransition(profileId = 'default') {
   if (profileOp.state === 'switching' && profileOp.profileId === pid) {
     throw new ManagedBrowserError(409, 'MB_MODE_SWITCH_IN_PROGRESS', '专属工作浏览器正在切换显示模式，请稍候');
   }
+  if (profileOp.state === 'clearing' && profileOp.profileId === pid) {
+    throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '专属工作浏览器正在清理数据，请稍候');
+  }
 }
 
 export function getActiveInstanceForProfile(profileId = 'default') {
@@ -4671,6 +4687,14 @@ export async function launchManagedBrowser(body = {}) {
   const requestedMode = assertBrowserMode(body.mode, { required: false, defaultMode: null });
   const desiredMode = requestedMode || 'embedded';
 
+  let useHomepage = false;
+  if (body.useHomepage !== undefined) {
+    if (typeof body.useHomepage !== 'boolean') {
+      throw new ManagedBrowserError(400, 'MB_INVALID_INPUT', 'useHomepage 必须为布尔值');
+    }
+    useHomepage = body.useHomepage;
+  }
+
   let normalizedUrl = null;
   if (body.url !== undefined && body.url !== null && body.url !== '') {
     const localSess = findLocalFilePreviewSessionByUrl(body.url);
@@ -4688,9 +4712,35 @@ export async function launchManagedBrowser(body = {}) {
     }
   }
 
+  // 当 useHomepage === true 且未显式提供 url 时，读取并静态复核已持久化的自定义主页（脏/非法数据静默降级停在零外连初始态）
+  let homepageCandidateUrl = null;
+  if (useHomepage && normalizedUrl === null) {
+    try {
+      const prefs = await readBrowserPrefs({
+        appPort: appServerPort,
+        extraProtectedPorts: collectDynamicProtectedPorts(),
+      });
+      if (prefs.homepageMode === 'custom-url' && prefs.customHomepageUrl) {
+        const staticCheck = validateCustomHomepageUrl(prefs.customHomepageUrl, {
+          appPort: appServerPort,
+          extraProtectedPorts: collectDynamicProtectedPorts(),
+        });
+        if (staticCheck.ok && staticCheck.normalized) {
+          homepageCandidateUrl = staticCheck.normalized;
+        }
+      }
+    } catch {
+      homepageCandidateUrl = null;
+    }
+  }
+
   // closing 态循环等待收束后重抢槽位
   while (profileOp.state === 'closing' && profileOp.closingPromise) {
     await profileOp.closingPromise.catch(() => {});
+  }
+
+  if (profileOp.state === 'clearing') {
+    throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '专属工作浏览器正在清理数据，请稍后再启动');
   }
 
   // ── 同步全状态槽位判定与抢占 ────────────────────────────────────────────────
@@ -4705,10 +4755,22 @@ export async function launchManagedBrowser(body = {}) {
         `当前浏览器运行在 ${activeInstance.displayMode} 模式，与请求的 ${requestedMode} 不一致，请调用 switch-mode 切换`,
       );
     }
+    let homepageDegraded = false;
+    let homepageError = null;
     if (normalizedUrl && normalizedUrl !== 'about:blank') {
       await activeInstance.navigateTab(null, normalizedUrl);
+    } else if (useHomepage && homepageCandidateUrl) {
+      const allBlank = activeInstance.tabs.size > 0 && [...activeInstance.tabs.values()].every((t) => {
+        const u = String(t?.url || '').trim().toLowerCase();
+        return !u || u === 'about:blank';
+      });
+      if (allBlank) {
+        const navOutcome = await navigateManagedHomepageWithFallback(activeInstance, homepageCandidateUrl);
+        homepageDegraded = navOutcome.homepageDegraded;
+        homepageError = navOutcome.homepageError;
+      }
     }
-    return {
+    const resp = {
       ok: true,
       profileId,
       alreadyRunning: true,
@@ -4719,6 +4781,11 @@ export async function launchManagedBrowser(body = {}) {
       debugReady: true,
       tabCount: activeInstance.tabs.size,
     };
+    if (useHomepage && homepageDegraded) {
+      resp.homepageDegraded = true;
+      if (homepageError) resp.homepageError = homepageError;
+    }
+    return resp;
   }
 
   if (profileOp.state === 'switching') {
@@ -4785,16 +4852,18 @@ export async function launchManagedBrowser(body = {}) {
       profileOp.targetMode = null;
       settingsRestartRequired = false;
 
+      let homepageDegraded = false;
+      let homepageError = null;
       if (normalizedUrl && normalizedUrl !== 'about:blank') {
-        try {
-          await createdInst.markInitialBlankPlaceholder(null);
-          await createdInst.navigateTab(null, normalizedUrl);
-        } catch (navErr) {
-          throw navErr;
-        }
+        await createdInst.markInitialBlankPlaceholder(null);
+        await createdInst.navigateTab(null, normalizedUrl);
+      } else if (useHomepage && homepageCandidateUrl) {
+        const navOutcome = await navigateManagedHomepageWithFallback(createdInst, homepageCandidateUrl);
+        homepageDegraded = navOutcome.homepageDegraded;
+        homepageError = navOutcome.homepageError;
       }
 
-      return {
+      const resp = {
         ok: true,
         profileId,
         alreadyRunning: false,
@@ -4805,6 +4874,11 @@ export async function launchManagedBrowser(body = {}) {
         debugReady: true,
         tabCount: createdInst.tabs.size,
       };
+      if (useHomepage && homepageDegraded) {
+        resp.homepageDegraded = true;
+        if (homepageError) resp.homepageError = homepageError;
+      }
+      return resp;
     } catch (err) {
       if (profileOp.state === 'launching' && profileOp.opPromise === opPromise) {
         if (profileOp.pendingClose) {
@@ -4830,6 +4904,34 @@ export async function launchManagedBrowser(body = {}) {
   return await opPromise;
 }
 
+/** 受管启动自动主页安全导航：非法/受禁地址静默停在初始态；合法但离线/DNS 失败/超时则保持实例存活并返回降级标记。 */
+async function navigateManagedHomepageWithFallback(inst, candidateUrl) {
+  const check = await checkTargetUrl(candidateUrl, {
+    appPort: appServerPort,
+    extraProtectedPorts: collectDynamicProtectedPorts(inst.debugPort),
+    allowAboutBlank: false,
+  });
+  if (!check.ok) {
+    if (check.code === 'MB_DNS_RESOLVE_FAILED') {
+      return {
+        homepageDegraded: true,
+        homepageError: check.error || '自定义主页域名解析失败或超时',
+      };
+    }
+    return { homepageDegraded: false, homepageError: null };
+  }
+  try {
+    await inst.markInitialBlankPlaceholder(null);
+    await inst.navigateTab(null, check.normalized);
+    return { homepageDegraded: false, homepageError: null };
+  } catch (navErr) {
+    return {
+      homepageDegraded: true,
+      homepageError: navErr?.error || navErr?.message || '自定义主页无法访问或加载超时',
+    };
+  }
+}
+
 export async function switchManagedBrowserMode(body = {}) {
   if (!isPlainObject(body)) {
     throw new ManagedBrowserError(400, 'MB_INVALID_INPUT', '请求体必须为对象');
@@ -4837,6 +4939,9 @@ export async function switchManagedBrowserMode(body = {}) {
   const profileId = assertProfileId(body.profileId);
   const targetMode = assertBrowserMode(body.mode, { required: true });
 
+  if (profileOp.state === 'clearing') {
+    throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '专属工作浏览器正在清理数据，尚无法切换模式');
+  }
   if (profileOp.state === 'launching' && profileOp.profileId === profileId) {
     throw new ManagedBrowserError(409, 'MB_LAUNCH_IN_PROGRESS', '专属工作浏览器正在启动中，尚无法切换模式');
   }
@@ -5012,6 +5117,9 @@ export async function switchManagedBrowserMode(body = {}) {
 
 export async function closeManagedBrowser(profileIdRaw = 'default') {
   const profileId = assertProfileId(profileIdRaw);
+  if (profileOp.state === 'clearing' && profileOp.profileId === profileId) {
+    throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '专属工作浏览器正在清理数据，请待清理完成后再关闭');
+  }
   // 首行归属校验：不匹配当前活跃/过渡档案直接幂等返回 closed: false，绝不误关其他档案
   if (profileOp.state === 'idle' || profileOp.profileId !== profileId) {
     return { ok: true, profileId, closed: false };
@@ -5042,6 +5150,300 @@ export async function closeManagedBrowser(profileIdRaw = 'default') {
   const p = transitionToClosingSync(profileId, activeInstance ? [activeInstance] : []);
   await p.catch(() => {});
   return { ok: true, profileId, closed: true };
+}
+
+// ── r362: 受管浏览器数据安全清理（统一单轨 clearing 互斥锁 + 两阶段软链预扫描防半清理态） ──
+
+export const BROWSER_DATA_CLEAR_SCOPES = Object.freeze(['cookies', 'cache', 'history']);
+
+export const BROWSER_DATA_CLEAR_WHITELIST = Object.freeze({
+  cookies: Object.freeze([
+    'Default/Cookies',
+    'Default/Cookies-journal',
+    'Default/Cookies-wal',
+    'Default/Cookies-shm',
+    'Default/Network/Cookies',
+    'Default/Network/Cookies-journal',
+    'Default/Network/Cookies-wal',
+    'Default/Network/Cookies-shm',
+  ]),
+  cache: Object.freeze([
+    'Default/Cache',
+    'Default/Code Cache',
+    'Default/GPUCache',
+  ]),
+  history: Object.freeze([
+    'Default/History',
+    'Default/History-journal',
+    'Default/History-wal',
+    'Default/History-shm',
+    'Default/Visited Links',
+    'Default/Top Sites',
+    'Default/Top Sites-journal',
+    'Default/Top Sites-wal',
+    'Default/Top Sites-shm',
+  ]),
+});
+
+const CLEAR_RETRYABLE_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY']);
+const DEFAULT_CLEAR_RETRY_DELAYS_MS = Object.freeze([50, 100, 150, 200, 250]);
+
+async function runWithClearRetry(fn, { retryDelaysMs = DEFAULT_CLEAR_RETRY_DELAYS_MS } = {}) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      if (err instanceof ManagedBrowserError) throw err;
+      lastErr = err;
+      if (!CLEAR_RETRYABLE_CODES.has(err?.code) || attempt >= retryDelaysMs.length) {
+        throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '受管浏览器数据文件被占用或无权访问，无法安全清理');
+      }
+      await new Promise((r) => setTimeout(r, retryDelaysMs[attempt]));
+    }
+  }
+  throw lastErr;
+}
+
+async function prescanNoSymlinkTree(targetPath) {
+  let st;
+  try {
+    st = await fsp.lstat(targetPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return;
+    throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '清理前安全扫描失败，已中止操作');
+  }
+  if (st.isSymbolicLink() || (!st.isFile() && !st.isDirectory())) {
+    throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '检测到符号链接、目录联接或异常文件类型，已中止清理');
+  }
+  if (st.isDirectory()) {
+    let entries;
+    try {
+      entries = await fsp.readdir(targetPath, { withFileTypes: true });
+    } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '清理前扫描目录失败，已中止操作');
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '检测到目录内含符号链接或目录联接，已中止清理');
+      }
+      await prescanNoSymlinkTree(path.join(targetPath, entry.name));
+    }
+  }
+}
+
+async function safeRemoveEntryNoFollow(targetPath, retryOpts) {
+  let st;
+  try {
+    st = await fsp.lstat(targetPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return;
+    throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '复验清理目标状态失败，已中止');
+  }
+  if (st.isSymbolicLink() || (!st.isFile() && !st.isDirectory())) {
+    throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '清理复验时发现符号链接或目录联接，已中止');
+  }
+  if (st.isDirectory()) {
+    let entries;
+    try {
+      entries = await fsp.readdir(targetPath, { withFileTypes: true });
+    } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '读取待清理目录失败');
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '清理复验时发现子项为符号链接或目录联接，已中止');
+      }
+      await safeRemoveEntryNoFollow(path.join(targetPath, entry.name), retryOpts);
+    }
+    // 删目录前再复验一次非软链
+    let dirSt;
+    try {
+      dirSt = await fsp.lstat(targetPath);
+    } catch (err) {
+      if (err?.code === 'ENOENT') return;
+      throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '清理目录复验失败');
+    }
+    if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+      throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '清理目标变更为符号链接，已中止');
+    }
+    await runWithClearRetry(() => fsp.rmdir(targetPath), retryOpts);
+    return;
+  }
+  await runWithClearRetry(() => fsp.unlink(targetPath), retryOpts);
+}
+
+/**
+ * 空闲态受管档案两阶段白名单磁盘清理（先全树只读 lstat 预扫描遇软链/联接整体中止防半清理态，再自底向上复验删除）。
+ */
+export async function clearProfileDataOnDisk(profileDir, scopes, { homeOverride = null, retryDelaysMs = DEFAULT_CLEAR_RETRY_DELAYS_MS } = {}) {
+  const safeRes = assertSafeProfileDirectory(profileDir, { homeOverride });
+  if (!safeRes.exists) return;
+
+  const defaultDir = path.join(profileDir, 'Default');
+  try {
+    const defSt = await fsp.lstat(defaultDir);
+    if (defSt.isSymbolicLink() || !defSt.isDirectory()) {
+      throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '受管档案 Default 目录为符号链接或非目录，拒绝清理');
+    }
+  } catch (err) {
+    if (err instanceof ManagedBrowserError) throw err;
+    if (err?.code === 'ENOENT') return;
+    throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '检查受管档案 Default 目录失败');
+  }
+
+  if (scopes.includes('cookies')) {
+    const networkDir = path.join(defaultDir, 'Network');
+    try {
+      const netSt = await fsp.lstat(networkDir);
+      if (netSt.isSymbolicLink() || !netSt.isDirectory()) {
+        throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '受管档案 Default/Network 为符号链接或非目录，拒绝清理');
+      }
+    } catch (err) {
+      if (err instanceof ManagedBrowserError) throw err;
+      if (err?.code !== 'ENOENT') {
+        throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '检查受管档案 Default/Network 目录失败');
+      }
+    }
+  }
+
+  const targetRelPaths = [];
+  const seen = new Set();
+  for (const scope of scopes) {
+    const list = BROWSER_DATA_CLEAR_WHITELIST[scope] || [];
+    for (const rel of list) {
+      if (seen.has(rel)) continue;
+      seen.add(rel);
+      targetRelPaths.push(rel);
+    }
+  }
+  const absTargets = targetRelPaths.map((rel) => path.join(profileDir, ...rel.split('/')));
+
+  // 阶段 1：只读全量预扫描（遇任一软链/Junction 立刻整体中止，确保磁盘零删改、零半清理态）
+  for (const targetPath of absTargets) {
+    await prescanNoSymlinkTree(targetPath);
+  }
+
+  // 阶段 2：预扫描全部通过后逐项复验删除（禁止 fs.rm recursive）
+  const retryOpts = { retryDelaysMs };
+  for (const targetPath of absTargets) {
+    await safeRemoveEntryNoFollow(targetPath, retryOpts);
+  }
+}
+
+export async function clearManagedBrowserData(body = {}, { homeOverride = null } = {}) {
+  if (!isPlainObject(body)) {
+    throw new ManagedBrowserError(400, 'MB_INVALID_INPUT', '请求体必须为对象');
+  }
+  const profileId = assertProfileId(body.profileId);
+
+  let scopes;
+  if (body.scopes === undefined) {
+    scopes = [...BROWSER_DATA_CLEAR_SCOPES];
+  } else {
+    if (!Array.isArray(body.scopes) || body.scopes.length === 0) {
+      throw new ManagedBrowserError(400, 'MB_INVALID_INPUT', 'scopes 必须为非空数组（cookies / cache / history）');
+    }
+    const dedup = [];
+    const seen = new Set();
+    for (const s of body.scopes) {
+      if (typeof s !== 'string' || !BROWSER_DATA_CLEAR_SCOPES.includes(s)) {
+        throw new ManagedBrowserError(400, 'MB_INVALID_INPUT', `不支持的清理项: ${String(s)}`);
+      }
+      if (!seen.has(s)) {
+        seen.add(s);
+        dedup.push(s);
+      }
+    }
+    scopes = dedup;
+  }
+
+  // 统一单轨互斥校验（任意过渡/清理态均拒返 409 MB_PROFILE_LOCK_CONFLICT）
+  if (
+    profileOp.state === 'launching'
+    || profileOp.state === 'switching'
+    || profileOp.state === 'closing'
+    || profileOp.state === 'clearing'
+  ) {
+    throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '专属工作浏览器当前正处于启动、切换、关闭或清理状态，请稍后重试');
+  }
+
+  const running = isProfileRunning(profileId);
+  // 运行态硬保护：拒绝对历史做虚假清理（不抢锁）
+  if (running && scopes.includes('history')) {
+    throw new ManagedBrowserError(409, 'MB_HISTORY_CLEAR_REQUIRES_STOP', '受管浏览器运行中无法清理浏览历史，请先关闭浏览器后再重试');
+  }
+
+  // 若另一档案正处于 running，拒绝混改全局单轨状态机，避免丢弃活跃实例状态
+  if (profileOp.state === 'running' && profileOp.profileId !== profileId) {
+    throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '当前存在另一活跃受管浏览器档案，请先关闭后再清理');
+  }
+
+  const prevState = profileOp.state;
+  const prevProfileId = profileOp.profileId;
+  const instRef = running ? activeInstance : null;
+
+  // 同步抢占单轨 clearing 互斥锁（覆盖运行态在线清理与空闲态磁盘清理）
+  profileOp.state = 'clearing';
+  profileOp.profileId = profileId;
+
+  try {
+    if (running && instRef && !instRef.closed) {
+      let tabSessionId = null;
+      try {
+        tabSessionId = instRef.resolveTab(null)?.sessionId || null;
+      } catch {
+        tabSessionId = null;
+      }
+      if (scopes.includes('cache') && !tabSessionId) {
+        throw new ManagedBrowserError(409, 'MB_PROFILE_LOCK_CONFLICT', '受管浏览器当前无可用活跃标签页会话，无法在线清理缓存，请先打开页面或关闭浏览器后重试');
+      }
+      if (scopes.includes('cookies')) {
+        if (tabSessionId) {
+          await instRef.sendCdp('Network.clearBrowserCookies', {}, tabSessionId, 5000);
+        } else {
+          await instRef.sendCdp('Storage.clearCookies', {}, null, 5000);
+        }
+      }
+      if (scopes.includes('cache')) {
+        await instRef.sendCdp('Network.clearBrowserCache', {}, tabSessionId, 5000);
+      }
+      return {
+        ok: true,
+        profileId,
+        cleared: scopes,
+        running: true,
+      };
+    }
+
+    const profileDir = managedProfileDir(profileId, homeOverride);
+    await clearProfileDataOnDisk(profileDir, scopes, { homeOverride });
+    return {
+      ok: true,
+      profileId,
+      cleared: scopes,
+      running: false,
+    };
+  } finally {
+    if (profileOp.state === 'clearing') {
+      if (prevState === 'running' && activeInstance && !activeInstance.closed && activeInstance.profileId === prevProfileId) {
+        profileOp.state = 'running';
+        profileOp.profileId = prevProfileId;
+      } else {
+        profileOp.state = 'idle';
+        profileOp.profileId = null;
+        if (prevState === 'running' && (!activeInstance || activeInstance.closed)) {
+          activeInstance = null;
+          settingsRestartRequired = false;
+          canvasBridge?.onClearProfileTickets?.(prevProfileId);
+          canvasBridge?.onInstanceClosed?.(prevProfileId, 'crashed');
+        }
+      }
+    }
+  }
 }
 
 /** 生成 macOS JXA 窗口聚焦脚本（异步激活后短轮询前台 PID + CGWindowListCopyWindowInfo 在屏判定，结果由末行输出至 stdout）。 */

@@ -11,15 +11,12 @@ import React, {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { Shield, X } from './Icon.jsx';
+import { X } from './Icon.jsx';
 import { confirmDialog } from '../utils/confirmDialog.jsx';
 import { copyText } from '../utils/clipboard.js';
 import {
-  COMMON_DEV_PORTS,
   getBrowserDynamicProtectedPorts,
-  readRecentPreviewUrls,
   recordRecentPreviewUrl,
-  removeRecentPreviewUrl,
 } from '../utils/webPreviewStorage.js';
 import {
   destroyActivePreviewSession,
@@ -97,10 +94,8 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
   onNotice = null,
   onUrlSync = null,
   onNavStateChange = null,
-  onPickQuickUrl = null,
   onSwitchToManagedCanvas = null,
   onReturnToStartGuide = null,
-  showEmptyGuide = true,
   commentInputRef: externalCommentInputRef = null,
   popoverBoxRef: externalPopoverBoxRef = null,
 }, ref) {
@@ -117,7 +112,6 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
     navNotice,
   } = shared;
 
-  const [recentUrls, setRecentUrls] = useState(() => readRecentPreviewUrls());
   const [reloadNonce, setReloadNonce] = useState(0);
   const [iframeSrc, setIframeSrc] = useState(() => (session ? `${session.proxyOrigin}${currentPath}` : ''));
   const [hoverInfo, setHoverInfo] = useState(null);
@@ -592,8 +586,7 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
         return { ok: false, status: res.status, code: data.code, error: msg };
       }
 
-      const nextRecent = recordRecentPreviewUrl(data.targetUrl);
-      setRecentUrls(nextRecent);
+      recordRecentPreviewUrl(data.targetUrl);
       closePopover();
       setHoverInfo(null);
       resetHandshakeForNewNavigation();
@@ -1021,74 +1014,7 @@ export const LocalDirectPreviewStage = forwardRef(function LocalDirectPreviewSta
         data-testid="local-direct-preview-stage"
         className="flex-1 min-h-0 min-w-0 relative overflow-hidden bg-canvas-warm/30 flex flex-col"
       >
-        {!session ? (
-          showEmptyGuide ? (
-            <div data-testid="browser-start-guide" className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 min-w-0">
-              <div className="rounded-panel border border-canvas-deep bg-canvas p-3 space-y-2">
-                <div className="flex items-center gap-1.5 text-[0.8125rem] font-medium font-body text-ink">
-                  <Shield size={14} className="text-accent shrink-0" />
-                  <span>智能双引擎浏览器</span>
-                </div>
-                <p className="text-[0.75rem] font-body text-ink-muted leading-relaxed">
-                  输入 <span className="font-mono">http://localhost:端口</span> 将自动以极速隔离直连预览加载（零 Chrome 启动）；输入任意外网 <span className="font-mono">https://</span> 地址将自动静默启动受控 Chrome 在右侧实时互动画布展示。
-                </p>
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="text-[0.75rem] font-medium font-body text-ink-muted">常见本机开发端口</div>
-                <div className="flex flex-wrap gap-1.5">
-                  {COMMON_DEV_PORTS.map((item) => (
-                    <button
-                      key={item.url}
-                      type="button"
-                      onClick={() => {
-                        if (typeof onPickQuickUrl === 'function') onPickQuickUrl(item.url);
-                        else void loadUrl(item.url);
-                      }}
-                      className="px-2 py-1 rounded border border-canvas-deep bg-canvas text-[0.75rem] font-mono text-ink hover:bg-canvas-warm transition-colors"
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {recentUrls.length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="text-[0.75rem] font-medium font-body text-ink-muted">最近本地预览</div>
-                  <div className="space-y-1">
-                    {recentUrls.map((url) => (
-                      <div
-                        key={url}
-                        className="flex items-center gap-1 rounded border border-canvas-deep bg-canvas px-2 py-1 min-w-0"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (typeof onPickQuickUrl === 'function') onPickQuickUrl(url);
-                            else void loadUrl(url);
-                          }}
-                          className="flex-1 min-w-0 text-left text-[0.75rem] font-mono text-ink hover:text-accent truncate"
-                          title={url}
-                        >
-                          {url}
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`移除历史 ${url}`}
-                          onClick={() => setRecentUrls(removeRecentPreviewUrl(url))}
-                          className="p-0.5 text-ink-faint hover:text-ink shrink-0"
-                        >
-                          <X size={11} />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-          ) : null
-        ) : (
+        {!session ? null : (
           <div className="flex-1 min-h-0 min-w-0 flex items-start justify-center overflow-hidden relative">
             <div
               ref={iframeWrapRef}

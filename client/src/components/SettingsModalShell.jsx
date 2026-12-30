@@ -77,6 +77,7 @@ export function SettingsModalShell({ open, onClose, isMobile = false, children }
 
       if (e.key !== 'Escape' || e.repeat) return;
       if (document.querySelector(HIGHER_OVERLAY_SELECTOR)) return;
+      if (e.target instanceof Element && e.target.closest('[data-cgui-esc-local="1"]')) return;
       e.stopPropagation();
       void tryCloseRef.current?.();
     };

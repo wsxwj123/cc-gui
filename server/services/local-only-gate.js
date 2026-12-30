@@ -29,6 +29,7 @@ const LOCAL_ONLY_ANY_METHOD_PREFIXES = [
   '/api/bots',
   '/api/remote-control',
   '/api/managed-browser',
+  '/api/prefs/browser',
 ];
 
 // 本机系统交互（打开外部程序/访达/系统设置/目录选择器/截屏）任意 HTTP 方法一律硬隔离
@@ -777,7 +778,13 @@ export function localOnlyAndScopeGateMiddleware(req, res, next) {
     isAbsoluteLocalOnlyEndpoint(req.method, normPath)
     || (literalPath !== normPath && isAbsoluteLocalOnlyEndpoint(req.method, literalPath))
   ) {
-    res.setHeader('Cache-Control', 'no-store');
+    const isBrowserPrefs = matchPrefix(normPath, '/api/prefs/browser') || matchPrefix(literalPath, '/api/prefs/browser');
+    if (isBrowserPrefs) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+    } else {
+      res.setHeader('Cache-Control', 'no-store');
+    }
     recordAuditEvent({
       event: 'local_only_blocked',
       source,

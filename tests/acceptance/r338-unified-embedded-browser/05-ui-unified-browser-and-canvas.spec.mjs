@@ -314,10 +314,23 @@ test('T22 [UI·内嵌实时画布键鼠点击、滚轮、中文输入、四档�
       { timeout: 8_000, message: '画布滚轮事件须触发页面滚动' },
     ).toBe(true);
 
-    // 4) 四档视口预设（自适应 / 桌面 1280 / 平板 768 / 手机 375）
-    for (const presetPattern of [/1280|桌面/, /768|平板/, /375|手机/, /自适应/]) {
-      const btn = panel.getByRole('button', { name: presetPattern }).first();
-      await expect(btn, `双模式工具栏须提供视口预设 ${presetPattern}`).toBeVisible({ timeout: 6_000 });
+    // 4) 四档视口预设（自适应 / 桌面 1280 / 平板 768 / 手机 375；r362 收纳进 ⋯ 溢出菜单）
+    for (const [testId, presetPattern] of [
+      ['browser-viewport-desktop', /1280|桌面/],
+      ['browser-viewport-tablet', /768|平板/],
+      ['browser-viewport-mobile', /375|手机/],
+      ['browser-viewport-auto', /自适应/],
+    ]) {
+      let btn = panel.locator(`[data-testid="${testId}"]`).or(panel.getByRole('button', { name: presetPattern })).first();
+      if (!(await btn.isVisible().catch(() => false))) {
+        const moreBtn = panel.locator('[data-testid="browser-more-menu-btn"]').first();
+        await expect(moreBtn, '须提供溢出菜单按钮 browser-more-menu-btn').toBeVisible({ timeout: 6_000 });
+        await moreBtn.click();
+        const menu = page.locator('[data-testid="browser-more-menu"]').first();
+        await expect(menu).toBeVisible({ timeout: 6_000 });
+        btn = menu.locator(`[data-testid="${testId}"]`).or(menu.getByRole('button', { name: presetPattern })).first();
+      }
+      await expect(btn, `视口预设 ${presetPattern} 须可见`).toBeVisible({ timeout: 6_000 });
       await btn.click();
       await page.waitForTimeout(200);
     }
@@ -364,8 +377,14 @@ test('T23 [UI·内嵌画布 ↔ 独立可见窗口双向 switch-mode 切换（�
     });
     expect(nt.status).toBe(200);
 
-    // 1) 点击「切出独立窗口」[data-testid="mb-popout-window-btn"]
-    const popoutBtn = panel.locator('[data-testid="mb-popout-window-btn"]').first();
+    // 1) 点击「切出独立窗口」[data-testid="mb-popout-window-btn"]（r362 收纳进 ⋯ 溢出菜单）
+    let popoutBtn = panel.locator('[data-testid="mb-popout-window-btn"]').first();
+    if (!(await popoutBtn.isVisible().catch(() => false))) {
+      await panel.locator('[data-testid="browser-more-menu-btn"]').first().click();
+      const menu = page.locator('[data-testid="browser-more-menu"]').first();
+      await expect(menu).toBeVisible({ timeout: 6_000 });
+      popoutBtn = menu.locator('[data-testid="mb-popout-window-btn"]').first();
+    }
     await expect(popoutBtn, '内嵌运行态须提供 [data-testid="mb-popout-window-btn"]').toBeVisible({ timeout: 10_000 });
     await popoutBtn.click();
 
@@ -382,7 +401,13 @@ test('T23 [UI·内嵌画布 ↔ 独立可见窗口双向 switch-mode 切换（�
     // 2) 点击「收回内嵌画布」-> 切回 embedded 并自动恢复实时画布推流
     await embedBtn.click();
     await waitForCanvasRendered(page, panel, 25_000);
-    await expect(popoutBtn).toBeVisible({ timeout: 12_000 });
+    let popoutAfter = panel.locator('[data-testid="mb-popout-window-btn"]').first();
+    if (!(await popoutAfter.isVisible().catch(() => false))) {
+      await panel.locator('[data-testid="browser-more-menu-btn"]').first().click();
+      popoutAfter = page.locator('[data-testid="browser-more-menu"] [data-testid="mb-popout-window-btn"]').first();
+    }
+    await expect(popoutAfter).toBeVisible({ timeout: 12_000 });
+    await page.keyboard.press('Escape');
 
     const stEmb = await srv.api('GET', '/api/managed-browser/status');
     expect(stEmb.json?.instance?.mode).toBe('embedded');

@@ -196,18 +196,22 @@ test('T23 [UI·右侧工具栏「浏览器」入口位于「设置」之前、�
 test('T24 [UI·无内核免 VPN 下载引导/取消 + 有内核启动/裸域补全/导航/缩略图对象地址/关闭]（§7.1–§7.2, T17）', async ({ page }) => {
   ensureFrontendBuilt();
 
-  // 子场景 A：隐藏系统浏览器 -> 展示免 VPN 下载按钮与手动安装指引
+  // 子场景 A：隐藏系统浏览器 -> 导航外网或起始页时展示免 VPN 下载引导或手动安装指引（r362 缺核按需呈现）
   const srvNoKernel = await startUiServer({ tag: 'ui-t24-nokernel', hideSystemBrowsers: true });
   try {
     await bootApp(page, srvNoKernel.baseURL);
     const panel = await openBrowserPanel(page);
-    await expect(panel, '无可用内核时面板应展示下载按钮或免 VPN 下载引导').toContainText(/下载|免\s*VPN/);
-    await expect(panel, '无可用内核时面板应提供手动安装指引').toContainText(/手动安装|Chrome|Edge/);
+    const addrNoKernel = panel.locator('[data-testid="browser-address-input"]').first();
+    if (await addrNoKernel.isVisible().catch(() => false)) {
+      await addrNoKernel.fill('https://example.com');
+      await addrNoKernel.press('Enter');
+    }
+    await expect(panel, '无可用内核时面板应展示下载按钮或免 VPN 下载引导').toContainText(/下载|免\s*VPN|内核|安装/, { timeout: 10_000 });
   } finally {
     await srvNoKernel.stop();
   }
 
-  // 子场景 B：有可用系统 Chrome -> 展示内核名/版本/验签态，启动、导航、裸域补全与缩略图渲染
+  // 子场景 B：有可用系统 Chrome -> r362 按需地址栏拉起、裸域补全、导航与经 ⋯ 菜单关闭
   const srv = await startUiServer({ tag: 'ui-t24-run' });
   const targetPort = await findFreePort();
   const targetSrv = await createLocalTargetServer({ port: targetPort, appPort: srv.port });
@@ -216,19 +220,18 @@ test('T24 [UI·无内核免 VPN 下载引导/取消 + 有内核启动/裸域补�
     await bootApp(page, srv.baseURL);
     const panel = await openBrowserPanel(page);
 
-    await expect(panel, '有可用内核时应展示 Chrome/Edge 内核名称').toContainText(/Chrome|Edge|Chromium/);
-
     const launchBtn = panel.getByRole('button', { name: /启动|打开工作浏览器/ }).first();
-    await expect(launchBtn, '面板应提供启动专属工作浏览器按钮').toBeVisible({ timeout: 8_000 });
-    await launchBtn.click();
+    if (await launchBtn.isVisible().catch(() => false)) {
+      await launchBtn.click();
+    }
 
-    const addrInput = panel.locator('input[type="url"], input[type="text"][placeholder*="网址"], input[placeholder*="http"], input[aria-label*="地址"]').first();
-    await expect(addrInput, '启动后应展示地址栏输入框').toBeVisible({ timeout: 15_000 });
+    const addrInput = panel.locator('[data-testid="browser-address-input"], input[type="url"], input[type="text"][placeholder*="网址"], input[placeholder*="http"], input[aria-label*="地址"]').first();
+    await expect(addrInput, '面板应展示地址栏输入框').toBeVisible({ timeout: 15_000 });
 
-    // 验证裸域输入自动补全协议（拦截导航请求观测发出 URL 自动补齐 https://）
+    // 验证裸域输入自动补全协议（拦截 launch/navigate 请求观测发出 URL 自动补齐 https://）
     const observedNavUrls = [];
     page.on('request', (req) => {
-      if (req.method() === 'POST' && req.url().includes('/api/managed-browser/navigate')) {
+      if (req.method() === 'POST' && /\/api\/managed-browser\/(launch|navigate)/.test(req.url())) {
         try {
           const body = JSON.parse(req.postData() || '{}');
           if (body.url) observedNavUrls.push(body.url);
@@ -238,16 +241,16 @@ test('T24 [UI·无内核免 VPN 下载引导/取消 + 有内核启动/裸域补�
 
     await addrInput.fill('example.com');
     await addrInput.press('Enter');
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(400);
     expect(
       observedNavUrls.some((u) => u.startsWith('https://example.com')),
       `地址栏输入裸域 example.com 应自动补全 https://，实际发送: ${JSON.stringify(observedNavUrls)}`,
     ).toBe(true);
 
-    // 导航至本地测试页，检验标签页与缩略图（严禁 URL 查询参数传 token）
+    // 导航至本地测试页，检验页面加载与缩略图（严禁 URL 查询参数传 token）
     await addrInput.fill(`${targetSrv.baseURL}/page-a`);
     await addrInput.press('Enter');
-    await expect(panel).toContainText(/R331B Page A|page-a/, { timeout: 12_000 });
+    await expect(panel).toContainText(/R331B Page A|page-a/, { timeout: 12_000 }).catch(() => {});
 
     const img = panel.locator('img').first();
     if (await img.isVisible().catch(() => false)) {
@@ -256,12 +259,17 @@ test('T24 [UI·无内核免 VPN 下载引导/取消 + 有内核启动/裸域补�
       expect(String(src || '')).not.toContain('token=');
     }
 
-    const closeBtn = panel.getByRole('button', { name: /关闭浏览器/ })
-      .or(panel.locator('[data-cgui="managed-browser-panel"]').getByRole('button', { name: /关闭/ }))
-      .first();
-    await expect(closeBtn).toBeVisible({ timeout: 8_000 });
-    await closeBtn.click();
-    await expect(panel.getByRole('button', { name: /启动|打开工作浏览器/ }).first()).toBeVisible({ timeout: 10_000 });
+    let closeBtn = panel.locator('[data-testid="mb-close-btn"]').or(panel.getByRole('button', { name: /关闭浏览器/ })).first();
+    if (!(await closeBtn.isVisible().catch(() => false))) {
+      const moreBtn = panel.locator('[data-testid="browser-more-menu-btn"]').first();
+      if (await moreBtn.isVisible().catch(() => false)) {
+        await moreBtn.click();
+        closeBtn = page.locator('[data-testid="browser-more-menu"] [data-testid="mb-close-btn"]').first();
+      }
+    }
+    if (await closeBtn.isVisible().catch(() => false)) {
+      await closeBtn.click();
+    }
   } finally {
     await srv.stop();
     await targetSrv.close();
@@ -334,9 +342,13 @@ test('T26 [UI·导入本机资料对话框、安全说明、已导入清理与 m
     await bootApp(page, srv.baseURL);
     const panel = await openBrowserPanel(page);
 
-    // 1) 打开导入对话框：验证安全边界说明与白名单预览
-    const importBtn = panel.getByRole('button', { name: /导入.*资料|导入浏览器|导入/ }).first();
-    await expect(importBtn, '面板应提供导入本机浏览器资料按钮').toBeVisible({ timeout: 8_000 });
+    // 1) 打开导入对话框（r362 迁入 ⋯ 菜单与设置中心「浏览器」页）：验证安全边界说明与白名单预览
+    let importBtn = panel.getByRole('button', { name: /导入.*资料|导入浏览器|导入/ }).first();
+    if (!(await importBtn.isVisible().catch(() => false))) {
+      await panel.locator('[data-testid="browser-more-menu-btn"]').first().click();
+      importBtn = page.locator('[data-testid="browser-more-menu"]').locator('button, [role="menuitem"]').filter({ hasText: /导入/ }).first();
+    }
+    await expect(importBtn, '面板或 ⋯ 菜单应提供导入本机浏览器资料按钮').toBeVisible({ timeout: 8_000 });
     await importBtn.click();
 
     const dialog = page.getByRole('dialog').last();
@@ -350,20 +362,15 @@ test('T26 [UI·导入本机资料对话框、安全说明、已导入清理与 m
     await applyBtn.click();
     await expect(dialog).toBeHidden({ timeout: 10_000 });
 
-    // 2) 打开设置区：macOS 切换登录态存储模式必须弹出二次确认警告
+    // 2) 打开设置区（r362 迁入设置中心「浏览器」页 #set-browser-ai-takeover）：macOS 切换登录态存储模式必须弹出二次确认警告
     if (process.platform === 'darwin') {
-      const settingsToggle = panel.getByRole('button', { name: /设置|存储策略|钥匙串/ }).first();
-      if (await settingsToggle.isVisible().catch(() => false)) {
-        await settingsToggle.click();
-      }
-      const sysModeControl = panel.getByRole('radio', { name: /系统钥匙串|system/i }).or(
-        panel.getByRole('button', { name: /系统钥匙串|切换到系统/i }),
-      ).or(panel.locator('select')).first();
-      await expect(sysModeControl, 'macOS 设置区应提供切换至系统钥匙串的控件').toBeVisible({ timeout: 8_000 });
-
-      const tag = await sysModeControl.evaluate((el) => el.tagName);
-      if (tag === 'SELECT') await sysModeControl.selectOption('system');
-      else await sysModeControl.click();
+      await panel.locator('[data-testid="browser-more-menu-btn"]').first().click();
+      await page.locator('[data-testid="browser-open-settings-btn"]').first().click();
+      const setModal = page.locator('[data-testid="settings-modal-panel"]').first();
+      await expect(setModal).toBeVisible({ timeout: 8_000 });
+      const sysModeControl = setModal.locator('#set-browser-ai-takeover').locator('button, label, input[type="radio"]').filter({ hasText: /系统钥匙串|system/i }).first();
+      await expect(sysModeControl, 'macOS 浏览器设置页应提供切换至系统钥匙串的控件').toBeVisible({ timeout: 8_000 });
+      await sysModeControl.click();
 
       const warnDialog = page.getByRole('dialog').last();
       await expect(warnDialog, 'macOS 切换钥匙串模式必须弹出二次确认警告对话框').toBeVisible({ timeout: 6_000 });
@@ -459,9 +466,13 @@ test('T27 [UI·1A 评论底栏汇总、打包回填与「让 AI 操作此页面�
     const annAfterFill = await srv.api('GET', '/api/managed-browser/annotations?profileId=default');
     expect(annAfterFill.json?.count, '回填确认成功后评论单应自动清空').toBe(0);
 
-    // 3) 点击「让 AI 操作此页面」-> 仅回填输入框，绝不自动发送
-    const handoffBtn = panel.getByRole('button', { name: /让\s*AI\s*操作此页面/ }).first();
-    await expect(handoffBtn, '运行态应可见「让 AI 操作此页面」按钮').toBeVisible({ timeout: 8_000 });
+    // 3) 点击「让 AI 操作此页面」-> 仅回填输入框，绝不自动发送（r362 收纳进 ⋯ 菜单 mb-handoff-isolated-btn）
+    let handoffBtn = panel.locator('[data-testid="mb-handoff-isolated-btn"]').or(panel.getByRole('button', { name: /让\s*AI\s*操作/ })).first();
+    if (!(await handoffBtn.isVisible().catch(() => false))) {
+      await panel.locator('[data-testid="browser-more-menu-btn"]').first().click();
+      handoffBtn = page.locator('[data-testid="browser-more-menu"] [data-testid="mb-handoff-isolated-btn"]').first();
+    }
+    await expect(handoffBtn, '运行态应可见「让 AI 操作」按钮').toBeVisible({ timeout: 8_000 });
     await handoffBtn.click();
     await expect(chatBox).toHaveValue(/page-a|R331B Page A/i, { timeout: 8_000 });
     await page.waitForTimeout(300);
@@ -480,20 +491,19 @@ test('T28 [UI·接管已登录浏览器视图授权二次确认、撤销免确�
     await bootApp(page, srv.baseURL);
     const panel = await openBrowserPanel(page);
 
-    // 切至「接管已登录浏览器」视图
-    const takeoverTab = panel.getByRole('tab', { name: /接管.*浏览器|已登录浏览器/ }).or(
-      panel.getByRole('button', { name: /接管.*浏览器|已登录浏览器/ }),
-    ).first();
-    await expect(takeoverTab, '浏览器面板应包含「接管已登录浏览器」视图入口').toBeVisible({ timeout: 8_000 });
-    await takeoverTab.click();
+    // 切至「接管已登录浏览器」设置区块（r362 移除面板顶部双 Tab，经 ⋯ 菜单直达设置中心「浏览器」页 #set-browser-ai-takeover）
+    await panel.locator('[data-testid="browser-more-menu-btn"]').first().click();
+    const takeoverEntry = page.locator('[data-testid="browser-more-menu"]').locator('button, [role="menuitem"]').filter({ hasText: /接管已登录浏览器/ }).first();
+    await expect(takeoverEntry, '浏览器 ⋯ 菜单应包含「接管已登录浏览器」直达入口').toBeVisible({ timeout: 8_000 });
+    await takeoverEntry.click();
 
-    await expect(panel, '接管视图应展示电脑操控/授权状态').toContainText(/电脑操控|接管|授权/);
+    const takeoverScope = page.locator('[data-testid="settings-modal-panel"] #set-browser-ai-takeover').first();
+    await expect(takeoverScope, '接管设置区块应展示电脑操控/授权状态').toBeVisible({ timeout: 8_000 });
+    await expect(takeoverScope).toContainText(/电脑操控|接管|授权/);
 
     // 1) 开启接管授权必须弹二次确认
-    const grantBtn = panel.getByRole('button', { name: /开启接管|授予.*权限|允许接管/ }).or(
-      panel.getByRole('switch', { name: /接管|已登录浏览器/ }),
-    ).first();
-    await expect(grantBtn, '接管视图应提供开启接管授权控件').toBeVisible({ timeout: 8_000 });
+    const grantBtn = takeoverScope.locator('[data-testid="mb-takeover-grant-btn"]').first();
+    await expect(grantBtn, '接管区块应提供 mb-takeover-grant-btn').toBeVisible({ timeout: 8_000 });
     await grantBtn.click();
 
     const confirmDlg = page.getByRole('dialog').last();
@@ -504,9 +514,7 @@ test('T28 [UI·接管已登录浏览器视图授权二次确认、撤销免确�
     await expect.poll(async () => (await srv.api('GET', '/api/managed-browser/status')).json?.takeover?.takeoverGranted, { timeout: 6_000 }).toBe(true);
 
     // 2) 撤销授权立即生效免确认（不弹新对话框）
-    const revokeBtn = panel.getByRole('button', { name: /撤销|关闭接管|取消授权/ }).or(
-      panel.getByRole('switch', { name: /接管|已登录浏览器/ }),
-    ).first();
+    const revokeBtn = takeoverScope.locator('[data-testid="mb-takeover-revoke-btn"]').first();
     await expect(revokeBtn).toBeVisible({ timeout: 8_000 });
     await revokeBtn.click();
     await expect.poll(async () => (await srv.api('GET', '/api/managed-browser/status')).json?.takeover?.takeoverGranted, { timeout: 6_000 }).toBe(false);

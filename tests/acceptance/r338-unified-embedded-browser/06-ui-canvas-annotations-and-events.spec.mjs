@@ -172,8 +172,13 @@ test('T25 [UI·外网画布攒批 #1..#N 徽章、滚动跟随、switch-mode 重
       expect(yAfterScroll, '页面向下滚动后徽章应跟随上移或出界裁切').toBeLessThan(yBeforeScroll);
     }
 
-    // 3) switch-mode 往返（切出独立窗口再收回内嵌画布）-> 依据 tabIdMap 自动保留全部未填评论
-    await panel.locator('[data-testid="mb-popout-window-btn"]').first().click();
+    // 3) switch-mode 往返（切出独立窗口再收回内嵌画布）-> 依据 tabIdMap 自动保留全部未填评论（r362 收纳进 ⋯ 溢出菜单）
+    let popoutBtn = panel.locator('[data-testid="mb-popout-window-btn"]').first();
+    if (!(await popoutBtn.isVisible().catch(() => false))) {
+      await panel.locator('[data-testid="browser-more-menu-btn"]').first().click();
+      popoutBtn = page.locator('[data-testid="browser-more-menu"] [data-testid="mb-popout-window-btn"]').first();
+    }
+    await popoutBtn.click();
     const embedBtn = panel.locator('[data-testid="mb-embed-canvas-btn"]').first();
     await expect(embedBtn).toBeVisible({ timeout: 20_000 });
     await expect(panel, '切出独立窗口后未填评论单须完整保留').toContainText(/2|BATCH_ITEM_ONE/);

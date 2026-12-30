@@ -9,15 +9,16 @@ export const OLD_BRAND_RE = /\bCC-GUI\b|\bcc-gui\b|\bccgui\b/i;
 // 覆盖全部界面可见 Emoji（排除纯数学符号/箭头/几何符）
 export const EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
 
-// r352 居中设置中心 6 组 17 项中文名称（MCP 与插件与技能合并为「扩展」）
-export const ALL_17_SETTINGS_LABELS = [
+// r362 居中设置中心 6 组 18 项中文名称（集成组新增独立「浏览器」，位于「扩展」与「电脑操控」之间）
+export const ALL_18_SETTINGS_LABELS = [
   '常规', '外观', '通知', '快捷键',
   'Provider', '用量', '会话与记忆', '自定义 Agent',
-  '扩展', '电脑操控', '自动化与远程',
+  '扩展', '浏览器', '电脑操控', '自动化与远程',
   '权限', 'Hooks 与 Git', '环境与进程',
   '数据与归档', '项目配置',
   '关于',
 ];
+export const ALL_17_SETTINGS_LABELS = ALL_18_SETTINGS_LABELS;
 
 const expectedConsoleAllowMap = new WeakMap();
 

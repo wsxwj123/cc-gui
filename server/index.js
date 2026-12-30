@@ -83,7 +83,7 @@ import tunnelRoutes from './routes/tunnel.js'; // r335 加密公网隧道控制�
 import remoteHostsRoutes from './routes/remote-hosts.js'; // r335 远程主机 SSH 管理
 import webPreviewRoutes from './routes/web-preview.js'; // r331 本地网页预览控制路由
 import { isActivePreviewProxyOrigin, shutdownWebPreviewProxy } from './services/web-preview-proxy.js';
-import { shutdownLocalFilePreviews } from './services/local-file-preview.js';
+import { isActiveLocalFilePreviewOrigin, shutdownLocalFilePreviews } from './services/local-file-preview.js';
 import managedBrowserRoutes, {
   managedBrowserInternalMcpRouter,
   managedBrowserPreGate,
@@ -495,6 +495,13 @@ app.use(cors((req, cb) => cb(null, {
       err.cguiOriginBlocked = true;
       return originCb(err);
     }
+    if (origin && isActiveLocalFilePreviewOrigin(origin)) {
+      console.warn(`[cors] blocked active-local-file-preview origin=${logValue(origin)} host=${logValue(requestHostname(req))} path=${logValue(req.originalUrl)}`);
+      const err = new Error(CROSS_ORIGIN_BLOCKED);
+      err.status = 403;
+      err.cguiOriginBlocked = true;
+      return originCb(err);
+    }
     const verdict = checkOriginSafe(origin, req);
     if (verdict.ok) return originCb(null, true);
     // 拒了要留痕:曾因 403 不记来源,把 7 月的旧拦截噪音误当成隧道故障排查半天。
@@ -603,12 +610,13 @@ app.use((req, res, next) => {
   const np = req.normalizedPath || req.path || '';
   const rawP = req.path || '';
   const rawNorm = rawP.toLowerCase().replace(/\/+$/, '');
-  // r335/r331/r331b: /api/tunnel/*、/api/remote-hosts/*、/api/web-preview/* 与 /api/managed-browser/* 使用各自路由级严格 JSON 解析器（跳过 25mb 全局解析器）
+  // r335/r331/r331b/r362: /api/tunnel/*、/api/remote-hosts/*、/api/web-preview/*、/api/managed-browser/* 与 /api/prefs/browser 使用各自路由级严格 JSON 解析器（跳过 25mb 全局解析器）
   if (
     matchesApiPrefix(req, '/api/tunnel')
     || matchesApiPrefix(req, '/api/remote-hosts')
     || matchesApiPrefix(req, '/api/web-preview')
     || matchesApiPrefix(req, '/api/managed-browser')
+    || matchesApiPrefix(req, '/api/prefs/browser')
   ) {
     return next();
   }
@@ -1258,6 +1266,14 @@ app.use((err, req, res, next) => {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(403).json({ ok: false, code: 'MB_LOCAL_ONLY', error: '工作浏览器接口拒绝跨站或非同源请求' });
   }
+  if (err?.cguiOriginBlocked && matchesApiPrefix(req, '/api/prefs/browser')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '浏览器偏好接口拒绝跨站或非同源请求' });
+  }
+  if (err?.cguiOriginBlocked) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
   const status = err?.status || 500;
   res.status(status).json({ error: err?.message || 'internal error' });
 });
@@ -1265,6 +1281,7 @@ app.use((err, req, res, next) => {
 // 绝对路径的 HTML)。只认 cors 回调打的标记,其余错误原样交给后续处理。
 app.use((err, req, res, next) => {
   if (!err?.cguiOriginBlocked || res.headersSent) return next(err);
+  res.setHeader('Cache-Control', 'no-store');
   res.status(403).json({ error: CROSS_ORIGIN_BLOCKED });
 });
 

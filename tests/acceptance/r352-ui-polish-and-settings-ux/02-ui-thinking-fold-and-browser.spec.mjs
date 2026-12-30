@@ -317,7 +317,7 @@ test('T06 [B04 / B05] 内置浏览器首次打开、启动中/失败崩溃、新
   expect(narrowBox.height, '窄窗浮动场景浏览器面板不得塌陷').toBeGreaterThanOrEqual(400);
   await page.setViewportSize({ width: 1440, height: 900 });
 
-  // 3) 模拟「启动内嵌画布」启动失败 -> 立即展示错误卡（含重试启动与返回起始页），绝不永久卡在「正在启动…」
+  // 3) 模拟受管启动失败（r362 移除手动「启动内嵌画布」按钮后经地址栏按需拉起）-> 立即展示错误卡（含重试与返回起始页），绝不永久卡在加载态
   const launchRoute = (u) => urlMatchesPath(u.toString(), '/api/managed-browser/launch');
   await page.route(launchRoute, (route) => route.fulfill({
     status: 500,
@@ -328,13 +328,17 @@ test('T06 [B04 / B05] 内置浏览器首次打开、启动中/失败崩溃、新
   const launchBtn = panel.getByRole('button', { name: /启动内嵌画布|启动受管浏览器|启动浏览器/ }).first();
   if (await launchBtn.isVisible().catch(() => false)) {
     await launchBtn.click();
-    await expect(panel, '启动失败须立即展示清晰错误提示而非纯白或永久卡死').toContainText(/失败|重试|R352_SIMULATED_CHROME_CRASH|错误/, { timeout: 10_000 });
-    await expect(panel.getByRole('button', { name: /重试|返回起始页/ }).first(), '错误卡须提供重试或返回起始页操作').toBeVisible({ timeout: 6_000 });
-    const backStart = panel.getByRole('button', { name: /返回起始页/ }).first();
-    if (await backStart.isVisible().catch(() => false)) {
-      await backStart.click();
-      await expect(panel).toContainText(/localhost|3000|5173|8080|起始/);
-    }
+  } else {
+    const addr = panel.getByTestId('browser-address-input').first();
+    await addr.fill('https://example.com');
+    await addr.press('Enter');
+  }
+  await expect(panel, '启动失败须立即展示清晰错误提示而非纯白或永久卡死').toContainText(/失败|重试|R352_SIMULATED_CHROME_CRASH|错误/, { timeout: 10_000 });
+  await expect(panel.getByRole('button', { name: /重试|返回起始页/ }).first(), '错误卡须提供重试或返回起始页操作').toBeVisible({ timeout: 6_000 });
+  const backStart = panel.getByRole('button', { name: /返回起始页/ }).first();
+  if (await backStart.isVisible().catch(() => false)) {
+    await backStart.click();
+    await expect(panel).toContainText(/localhost|3000|5173|8080|起始/);
   }
   await page.unroute(launchRoute);
 
@@ -367,6 +371,11 @@ test('T06 [B04 / B05] 内置浏览器首次打开、启动中/失败崩溃、新
   await clickQuickTool(page, '浏览器');
   const panelBlank = page.getByTestId('managed-browser-panel').first();
   await expect(panelBlank).toBeVisible({ timeout: 10_000 });
+  // 等待浏览器偏好异步加载完成并渲染起始引导区域，避免抢跑读取水合前占位文本
+  await expect(
+    panelBlank.getByTestId('browser-start-guide').first(),
+    '运行中空白标签页须在偏好加载完成后稳定展示起始引导',
+  ).toBeVisible({ timeout: 10_000 });
   const blankText = (await panelBlank.innerText()).trim();
   expect(blankText.length, '运行中空白标签页必须显示起始引导而非纯白空板').toBeGreaterThan(20);
   expect(blankText).toMatch(/localhost|3000|5173|8080|起始|输入/);

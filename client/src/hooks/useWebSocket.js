@@ -459,6 +459,10 @@ export function useWebSocket() {
             case 'subagent-spawn-approval':
               if (typeof data.enabled === 'boolean') window.dispatchEvent(new CustomEvent('cgui:subagent-spawn-approval', { detail: { enabled: data.enabled } }));
               break;
+            // r362: 本机浏览器偏好变更通知（仅服务端 broadcastLocalOnly 推送，前端按 isLocal 守卫消费）。
+            case 'browser-prefs-changed':
+              window.dispatchEvent(new CustomEvent('cgui:browser-prefs-changed'));
+              break;
             // r298:「允许联网获取同步歌词（lrclib.net）」开关经模块私有通道跨窗口实时同步（防皮肤伪造全局事件）。
             case 'media-lyrics':
               if (typeof data.enabled === 'boolean') syncMediaLyricsEnabled(data.enabled);
