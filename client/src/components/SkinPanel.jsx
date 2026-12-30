@@ -365,6 +365,7 @@ function SkinManagerDialog({ onClose, onChanged }) {
     if (types.length > 0 && !types.includes('Files')) return;
     e.preventDefault();
     e.stopPropagation();
+    if (busy) return;
     dragDepthRef.current += 1;
     setDragActive(true);
   };
@@ -374,6 +375,10 @@ function SkinManagerDialog({ onClose, onChanged }) {
     e.preventDefault();
     e.stopPropagation();
     if (e.dataTransfer) e.dataTransfer.dropEffect = busy ? 'none' : 'copy';
+    if (busy) {
+      if (dragActive) setDragActive(false);
+      return;
+    }
     if (!dragActive) setDragActive(true);
   };
   const handleDragLeave = (e) => {
@@ -443,12 +448,14 @@ function SkinManagerDialog({ onClose, onChanged }) {
     setNotice({ ok: true, text: '提示词已复制。粘贴给任意 AI，产出 .cguiskin / .zip 皮肤包或文件夹后回来导入即可。' });
   };
 
+  const showDragActive = dragActive && !busy;
+
   return createPortal(
     <div data-cgui-skin-dialog className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/40 backdrop-blur-soft animate-fade-in" onClick={handleClose}>
       <div
         data-testid="skin-drop-zone"
-        data-drag-active={dragActive ? 'true' : undefined}
-        className={`glass-popover rounded-panel w-[560px] max-w-[calc(var(--app-w,100%)-2rem)] max-h-[calc(var(--app-h,100%)-6rem)] flex flex-col animate-glass-rise transition-shadow border ${dragActive ? 'border-accent/60 ring-2 ring-accent/60' : 'border-transparent'}`}
+        data-drag-active={showDragActive ? 'true' : undefined}
+        className={`glass-popover rounded-panel w-[560px] max-w-[calc(var(--app-w,100%)-2rem)] max-h-[calc(var(--app-h,100%)-6rem)] flex flex-col animate-glass-rise transition-shadow border ${showDragActive ? 'border-accent/60 ring-2 ring-accent/60' : 'border-transparent'}`}
         onClick={(e) => e.stopPropagation()}
         onDragEnter={handleDragEnter}
         onDragOver={handleDragOver}
@@ -463,7 +470,7 @@ function SkinManagerDialog({ onClose, onChanged }) {
         </div>
         {/* 正文(flex-1 滚动) */}
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3">
-          {dragActive && (
+          {showDragActive && (
             <div data-testid="skin-drop-hint" className="px-3 py-2 rounded-md border border-dashed border-accent/60 bg-accent-subtle/40 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent font-body text-center">
               松开鼠标即可批量导入 .zip / .cguiskin 皮肤包
             </div>

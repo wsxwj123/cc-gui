@@ -111,7 +111,7 @@ export function AutoDenialCircuitOpenNotice({ notice }) {
 // —— 每来一条通知就铺一整块信封原文太占版面。收起态保留两行:标题(身份)+ 状态摘要(死活)。
 // 点击展开看信封原文,一个字不删。折叠态用本地 useState,与 SkillCard 行为一致:切走会话再
 // 回来是重新挂载 → 回到收起(不做持久化记忆)。
-const AGENT_MSG_BOILERPLATE_RE = /^\[Subagent hand-back\]\s*(?:The text below is the final report of a subagent this session delegated to\.?)?\s*$/i;
+const AGENT_MSG_BOILERPLATE_RE = /^\[Subagent hand-back\](?:\s+The text below is the final report of a subagent this session delegated to\.?)?$/i;
 const AGENT_MSG_PREFIX_RE = /^\[Subagent hand-back\]\s*/i;
 
 function extractAgentMessageSummary(rawText) {

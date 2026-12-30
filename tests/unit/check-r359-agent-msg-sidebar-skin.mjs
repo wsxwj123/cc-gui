@@ -201,6 +201,23 @@ try {
     const dKeep = excludeNestedSessions(bothHitNested, new Set(['branch-1']));
     assert.deepEqual(dKeep.topSessions.map((s) => s.sessionId), ['Parent-1']);
 
+    // 置顶区自动展开守卫（r345 B16）：
+    // ① 仅母会话置顶 + 子支线未置顶（命中搜索）：childrenByParent 与自动展开标识须保留；
+    const dPinParentOnly = excludeNestedSessions(filteredNested, new Set(['parent-1']));
+    assert.deepEqual(dPinParentOnly.childrenByParent.get('parent-1')?.map((s) => s.sessionId), ['Branch-1']);
+    const pinnedForceExpandOnlyParent = new Set(
+      [...filteredNested.forceExpandIds].filter((fid) => dPinParentOnly.childrenByParent.has(fid)),
+    );
+    assert.equal(pinnedForceExpandOnlyParent.has('parent-1'), true, '置顶母会话下挂未置顶命中子支线时须保留自动展开');
+
+    // ② 母子双置顶：childrenByParent 与自动展开标识均须剔除，避免置顶区重复显示
+    const dPinBoth = excludeNestedSessions(filteredNested, new Set(['parent-1', 'branch-1']));
+    assert.equal(dPinBoth.childrenByParent.get('parent-1'), undefined);
+    const pinnedForceExpandBoth = new Set(
+      [...filteredNested.forceExpandIds].filter((fid) => dPinBoth.childrenByParent.has(fid)),
+    );
+    assert.equal(pinnedForceExpandBoth.has('parent-1'), false, '母子双置顶时自动展开与子列表均应剔除');
+
     // 取消置顶（空集）：全部恢复
     const d3 = excludeNestedSessions(nested, new Set());
     assert.deepEqual(d3.topSessions.map((s) => s.sessionId), ['Parent-1', 'Other-1']);
@@ -337,6 +354,7 @@ try {
     assert.equal(isAbsoluteLocalOnlyEndpoint('POST', '/api/skins/import'), true);
     assert.equal(isAbsoluteLocalOnlyEndpoint('POST', '/api/skins/import-dir'), true);
     assert.equal(isAbsoluteLocalOnlyEndpoint('POST', '/api/skins/import-inline'), true);
+    assert.equal(isAbsoluteLocalOnlyEndpoint('DELETE', '/api/skins'), true);
     assert.equal(isAbsoluteLocalOnlyEndpoint('DELETE', '/api/skins/r359-abc123'), true);
     assert.equal(isAbsoluteLocalOnlyEndpoint('GET', '/api/skins'), false);
     assert.equal(isAbsoluteLocalOnlyEndpoint('GET', '/api/skins/r359-abc123/asset/bg.png'), false);

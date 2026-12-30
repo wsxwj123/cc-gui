@@ -155,7 +155,7 @@ export function isAbsoluteLocalOnlyEndpoint(method, rawPath) {
     matchPrefix(normPath, '/api/diagnostics/request-traces')
     || matchPrefix(normPath, '/api/diagnostics/traces')
     || matchPrefix(normPath, '/api/request-traces')
-    || normPath.startsWith('/api/skins/')
+    || matchPrefix(normPath, '/api/skins')
   )) {
     return true;
   }

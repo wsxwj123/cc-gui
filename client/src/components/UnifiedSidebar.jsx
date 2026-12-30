@@ -1662,11 +1662,14 @@ export function UnifiedSidebar() {
         predicate: branchCriteriaPredicate,
         prevChildrenCache: pinnedSingleBranchChildrenCacheRef.current,
       });
-      // r359: 若母会话与子支线同时置顶，从母会话挂接列表中剔除已单独置顶的子支线，避免置顶区内部重复出现
+      // r359: 若母会话与子支线同时置顶，从母会话挂接列表中剔除已单独置顶的子支线，避免置顶区内部重复出现；
+      // 保留置顶母会话下挂未置顶子支线在搜索/筛选命中时的自动展开标识（r345 B16）。
       const deduped = excludeNestedSessions(nested, pinnedSingleShownIds);
       for (const [pid, kids] of deduped.childrenByParent) childrenBySid.set(pid, kids);
       for (const bid of deduped.archivedParentBranchIds) archivedParentBranchIds.add(bid);
-      for (const fid of deduped.forceExpandIds) forceExpandIds.add(fid);
+      for (const fid of nested.forceExpandIds) {
+        if (deduped.childrenByParent.has(fid)) forceExpandIds.add(fid);
+      }
     }
     return { childrenBySid, archivedParentBranchIds, forceExpandIds };
   }, [
