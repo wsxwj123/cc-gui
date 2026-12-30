@@ -283,6 +283,113 @@ test('R366-T25 双页签并发变更冲突三分支（409 刷新、403 旧 nonce
   });
   await card.getByRole('button', { name: /后台启动/ }).click();
   await expect(page.getByText(/冲突|已变更|刷新/).first()).toBeVisible({ timeout: 10_000 });
+
+  // 分支③：实时推送已达清旧 nonce，按需 GET 领新 nonce 时发现 updatedAt 与审阅快照不符 -> 前端主动中止且零 POST /start
+  const parent3 = srv.seedSession(gitWs, { title: 'T25分支3快照失配母会话' });
+  const longPrompt3 = Array.from({ length: 8 }, (_, i) => `第${i + 1}行：需要执行具体代码改动并校验结果`).join('\n');
+  await srv.proposeViaTurn(gitWs, parent3, [
+    {
+      title: '快照失配测试卡',
+      prompt: longPrompt3,
+      summary: '用于验证分支3快照失配主动中止',
+      permission_mode: 'default',
+    },
+  ], { permissionMode: 'default' });
+  const prop3 = (await srv.getProposals(parent3.sid)).json.proposals[0];
+  expect(prop3?.id, '分支3应成功生成提案').toBeTruthy();
+
+  await page.unroute(`**/api/subsession-proposals/${prop.id}/start`);
+  let sawBranch3WsUpsert = false;
+  let sawBranch3GetNewUpdatedAt = false;
+  let branch3PatchUpdatedAt = 0;
+  let branch3GetHits = 0;
+  let branch3StartHits = 0;
+  page.on('websocket', (ws) => {
+    ws.on('framereceived', ({ payload }) => {
+      if (typeof payload !== 'string') return;
+      try {
+        const msg = JSON.parse(payload);
+        if (
+          msg?.type === 'subsession-proposals:delta'
+          && msg.op === 'upsert'
+          && msg.proposal?.id === prop3.id
+          && branch3PatchUpdatedAt > 0
+          && msg.proposal.updatedAt === branch3PatchUpdatedAt
+        ) {
+          sawBranch3WsUpsert = true;
+        }
+      } catch { /* 忽略非 JSON 帧 */ }
+    });
+  });
+
+  await bootApp(page, { baseURL: srv.base });
+  await openSessionRow(page, parent3.title, { workspaceName: gitWs.name });
+
+  const card3 = proposalCardByTitle(page, '快照失配测试卡');
+  await expect(card3).toBeVisible({ timeout: 15_000 });
+
+  await page.route('**/api/subsession-proposals?*', async (route) => {
+    if (route.request().method() === 'GET' && route.request().url().includes(parent3.sid)) {
+      const resp = await route.fetch({
+        headers: {
+          ...route.request().headers(),
+          'Sec-Fetch-Site': 'same-origin',
+        },
+      });
+      const json = await resp.json().catch(() => null);
+      if (branch3PatchUpdatedAt > 0) {
+        branch3GetHits += 1;
+        const target = Array.isArray(json?.proposals) ? json.proposals.find((x) => x.id === prop3.id) : null;
+        if (target && target.updatedAt === branch3PatchUpdatedAt && typeof target.nonce === 'string' && target.nonce.length > 0) {
+          sawBranch3GetNewUpdatedAt = true;
+        }
+      }
+      await route.fulfill({ response: resp });
+      return;
+    }
+    await route.continue();
+  });
+  await page.route(`**/api/subsession-proposals/${prop3.id}/start`, async (route) => {
+    branch3StartHits += 1;
+    await route.fulfill({
+      status: 500,
+      contentType: 'application/json',
+      body: JSON.stringify({ ok: false, code: 'SUBSESSION_START_FAILED', error: '分支3不应发出 POST /start' }),
+    });
+  });
+
+  // 先点击「后台启动」进入审阅确认态（冻结初始快照 updatedAt）
+  await card3.getByRole('button', { name: /后台启动/ }).click();
+  await sleep(300);
+  const confirmBtn3 = page.getByRole('button', { name: /确认启动|确认并启动|继续启动|确认/ }).first();
+  const hasConfirmDialog = await confirmBtn3.isVisible().catch(() => false);
+  expect(hasConfirmDialog, '非只读超预览折叠卡点击后台启动后应进入审阅确认态').toBe(true);
+  expect(branch3StartHits, '确认审阅前不得发出 POST /start').toBe(0);
+
+  // 模拟另一页签通过公开 API 真实 PATCH 修改提案，服务端推进 updatedAt 并广播 WS upsert 清掉当前页签旧 nonce
+  const patchRes = await srv.propApi('PATCH', `/api/subsession-proposals/${prop3.id}`, {
+    prompt: `${longPrompt3}\n另一页签已追加变更`,
+  });
+  expect(patchRes.status, '模拟另一页签 PATCH 须成功').toBe(200);
+  branch3PatchUpdatedAt = patchRes.json?.proposal?.updatedAt;
+  expect(branch3PatchUpdatedAt, 'PATCH 后 updatedAt 须严格大于初始快照').toBeGreaterThan(prop3.updatedAt);
+
+  // 确定性等待真实 WS subsession-proposals:delta upsert 到达浏览器
+  const gotWs = await waitFor(() => sawBranch3WsUpsert, 10_000, 50);
+  expect(gotWs, 'PATCH 后浏览器须收到真实 WS subsession-proposals:delta upsert 推送').toBe(true);
+
+  // 在审阅确认态触发启动：前端应按需 GET 领新 nonce，核对 updatedAt 失配后主动中止
+  await confirmBtn3.click();
+  await expect(page.getByText(/已变更|刷新|变化/).first()).toBeVisible({ timeout: 10_000 });
+  await sleep(600);
+
+  expect(branch3GetHits, '旧 nonce 被 WS 清空后点击启动应触发按需 GET 核对快照').toBeGreaterThanOrEqual(1);
+  expect(sawBranch3GetNewUpdatedAt, '按需 GET 须返回推进后的新 updatedAt 与新 nonce').toBe(true);
+  expect(branch3StartHits, '分支3快照失配须在前端主动中止，POST /start 发送次数严格为 0').toBe(0);
+
+  const after3 = (await srv.getProposals(parent3.sid)).json.proposals[0];
+  expect(after3.status, '分支3主动中止后服务端提案仍须保持 proposed').toBe('proposed');
+  expect(after3.childSessionId, '分支3主动中止后不得启动子会话').toBeNull();
 });
 
 test('R366-T26 公网受限态全只读禁操作（含已启动行禁打开与分屏）', async ({ browser }) => {
