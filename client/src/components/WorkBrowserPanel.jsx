@@ -1734,7 +1734,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
       data-testid="managed-browser-panel"
       data-browser-engine={activeEngine}
       onKeyDown={handlePanelKeyDown}
-      className="h-full min-w-0 w-full flex flex-col overflow-hidden bg-canvas text-ink font-body text-xs"
+      className="h-full min-w-0 w-full flex flex-col overflow-hidden bg-canvas text-ink font-body text-[length:var(--fs-ui)] leading-[var(--lh-ui)]"
     >
       {/* 1. 顶部模式切换 + 资料导入 + 设置 */}
       <div className="shrink-0 flex items-center justify-between gap-2 px-2.5 py-1.5 border-b border-canvas-deep">
@@ -1744,7 +1744,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
             role="tab"
             aria-selected={viewMode === 'browser'}
             onClick={() => setViewMode('browser')}
-            className={`px-2 py-1 rounded-md text-xs font-medium transition-colors truncate ${
+            className={`px-2 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium transition-colors truncate ${
               viewMode === 'browser'
                 ? 'bg-accent text-on-accent'
                 : 'text-ink-muted hover:text-ink hover:bg-canvas-warm'
@@ -1757,7 +1757,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
             role="tab"
             aria-selected={viewMode === 'existing'}
             onClick={() => setViewMode('existing')}
-            className={`px-2 py-1 rounded-md text-xs font-medium transition-colors truncate ${
+            className={`px-2 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium transition-colors truncate ${
               viewMode === 'existing'
                 ? 'bg-accent text-on-accent'
                 : 'text-ink-muted hover:text-ink hover:bg-canvas-warm'
@@ -1772,9 +1772,9 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
             type="button"
             onClick={() => setImportOpen(true)}
             title="导入本机 Chrome/Edge 白名单资料"
-            className="px-2 py-1 rounded-md text-[0.75rem] text-ink-soft hover:text-ink hover:bg-canvas-warm transition-colors inline-flex items-center gap-1"
+            className="px-2 py-1 rounded-md text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft hover:text-ink hover:bg-canvas-warm transition-colors inline-flex items-center gap-1"
           >
-            <Download size={12} />
+            <Download size={14} />
             <span>导入资料</span>
           </button>
           <button
@@ -1787,7 +1787,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
             }`}
             aria-label="设置"
           >
-            <Settings size={13} />
+            <Settings size={14} />
           </button>
         </div>
       </div>
@@ -1798,14 +1798,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
           <div className="flex items-center justify-between gap-2">
             <div>
               <div className="font-medium text-ink">独立受控 AI 桥接</div>
-              <div className="text-[0.75rem] text-ink-muted">允许当前会话 AI 通过封闭工具操作受控浏览器</div>
+              <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted">允许当前会话 AI 通过封闭工具操作受控浏览器</div>
             </div>
             <button
               type="button"
               role="switch"
               aria-checked={Boolean(settings.aiBridgeEnabled)}
               onClick={handleToggleAiBridge}
-              className={`px-2.5 py-1 rounded-md text-[0.75rem] font-medium transition-colors ${
+              className={`px-2.5 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium transition-colors ${
                 settings.aiBridgeEnabled ? 'bg-accent text-on-accent' : 'bg-canvas border border-canvas-deep text-ink-muted'
               }`}
             >
@@ -1821,7 +1821,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   role="radio"
                   aria-checked={settings.keychainMode === 'mock'}
                   onClick={() => handleKeychainModeChange('mock')}
-                  className={`px-2.5 py-1 rounded-md text-[0.75rem] border transition-colors ${
+                  className={`px-2.5 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] border transition-colors ${
                     settings.keychainMode === 'mock'
                       ? 'border-accent bg-accent/10 text-ink font-medium'
                       : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
@@ -1835,7 +1835,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                 role="radio"
                 aria-checked={settings.keychainMode === 'system'}
                 onClick={() => handleKeychainModeChange('system')}
-                className={`px-2.5 py-1 rounded-md text-[0.75rem] border transition-colors ${
+                className={`px-2.5 py-1 rounded-md text-[length:var(--fs-ui)] leading-[var(--lh-ui)] border transition-colors ${
                   settings.keychainMode === 'system'
                     ? 'border-accent bg-accent/10 text-ink font-medium'
                     : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink'
@@ -1845,7 +1845,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               </button>
             </div>
             {settings.restartRequired && (
-              <div className="text-[0.75rem] text-amber-600">策略已变更，重启工作浏览器后生效。</div>
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-amber-600">策略已变更，重启工作浏览器后生效。</div>
             )}
           </div>
         </div>
@@ -1866,7 +1866,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               title="后退"
               className="p-1 rounded border border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-warm disabled:opacity-35 shrink-0"
             >
-              <ArrowLeft size={13} />
+              <ArrowLeft size={14} />
             </button>
             <button
               type="button"
@@ -1879,7 +1879,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               title="前进"
               className="p-1 rounded border border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-warm disabled:opacity-35 shrink-0"
             >
-              <ArrowRight size={13} />
+              <ArrowRight size={14} />
             </button>
             <button
               type="button"
@@ -1892,7 +1892,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               title="刷新页面"
               className="p-1 rounded border border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-warm disabled:opacity-35 shrink-0"
             >
-              <RefreshCw size={13} />
+              <RefreshCw size={14} />
             </button>
             <input
               ref={addressInputRef}
@@ -1915,13 +1915,13 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               data-testid="browser-address-input"
               aria-label="浏览器地址栏"
               placeholder="输入本地端口（localhost:5173）或任意外网网址"
-              className="flex-1 min-w-0 px-2 py-1 text-[0.75rem] font-mono bg-canvas-warm/50 border border-canvas-deep rounded text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent"
+              className="flex-1 min-w-0 px-2 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono bg-canvas-warm/50 border border-canvas-deep rounded text-ink placeholder:text-ink-faint focus:outline-none focus:border-accent"
             />
             <button
               type="button"
               onClick={submitAddressNavigation}
               disabled={busyAction === 'navigate' || busyAction === 'launch'}
-              className="px-2 py-1 rounded text-[0.75rem] bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-50 shrink-0 whitespace-nowrap"
+              className="px-2 py-1 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-50 shrink-0 whitespace-nowrap"
             >
               {busyAction === 'navigate' || busyAction === 'launch' ? '加载中' : '前往'}
             </button>
@@ -1942,13 +1942,13 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   managedVisualSession.toggleToolbar();
                 }
               }}
-              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] border transition-colors shrink-0 whitespace-nowrap disabled:opacity-40 ${
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] border transition-colors shrink-0 whitespace-nowrap disabled:opacity-40 ${
                 annotationToggleActive
                   ? 'border-accent bg-accent text-on-accent'
                   : 'border-canvas-deep bg-canvas text-ink hover:bg-canvas-warm'
               }`}
             >
-              <MousePointerClick size={12} />
+              <MousePointerClick size={14} />
               <span>点选/标注</span>
             </button>
 
@@ -1959,9 +1959,9 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                 data-testid="mb-popout-window-btn"
                 disabled={busyAction === 'switch-mode' || instState === 'switching'}
                 onClick={() => void handleSwitchDisplayMode('window')}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] border border-canvas-deep bg-canvas text-ink hover:bg-canvas-warm disabled:opacity-40 shrink-0 whitespace-nowrap"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] border border-canvas-deep bg-canvas text-ink hover:bg-canvas-warm disabled:opacity-40 shrink-0 whitespace-nowrap"
               >
-                <ExternalLink size={12} />
+                <ExternalLink size={14} />
                 <span>切出独立窗口</span>
               </button>
             )}
@@ -1973,17 +1973,17 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   data-testid="mb-embed-canvas-btn"
                   disabled={busyAction === 'switch-mode' || instState === 'switching'}
                   onClick={() => void handleSwitchDisplayMode('embedded')}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] border border-accent/60 bg-accent-subtle text-accent font-medium hover:bg-accent/15 disabled:opacity-40 shrink-0 whitespace-nowrap"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] border border-accent/60 bg-accent-subtle text-accent font-medium hover:bg-accent/15 disabled:opacity-40 shrink-0 whitespace-nowrap"
                 >
-                  <AppWindow size={12} />
+                  <AppWindow size={14} />
                   <span>收回内嵌画布</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => void handleFocusBrowser()}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] border border-canvas-deep bg-canvas text-ink hover:bg-canvas-warm shrink-0 whitespace-nowrap"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[1.2] border border-canvas-deep bg-canvas text-ink hover:bg-canvas-warm shrink-0 whitespace-nowrap"
                 >
-                  <ExternalLink size={12} />
+                  <ExternalLink size={14} />
                   <span>聚焦窗口</span>
                 </button>
               </>
@@ -1996,9 +1996,9 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   onClick={() => void handleIsolatedHandoff()}
                   disabled={busyAction === 'handoff'}
                   data-testid="mb-handoff-isolated-btn"
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[0.75rem] bg-accent/12 text-accent border border-accent/30 hover:bg-accent/20 shrink-0 whitespace-nowrap"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-accent/12 text-accent border border-accent/30 hover:bg-accent/20 shrink-0 whitespace-nowrap"
                 >
-                  <Bot size={12} />
+                  <Bot size={14} />
                   <span>让 AI 操作</span>
                 </button>
                 <button
@@ -2006,9 +2006,9 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   onClick={() => void handleCloseBrowser()}
                   disabled={busyAction === 'close'}
                   data-testid="mb-close-btn"
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] border border-red-500/40 text-red-600 hover:bg-red-500/10 shrink-0 whitespace-nowrap ml-auto"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[length:var(--fs-meta)] leading-[1.2] border border-red-500/40 text-red-600 hover:bg-red-500/10 shrink-0 whitespace-nowrap ml-auto"
                 >
-                  <Square size={10} />
+                  <Square size={14} />
                   <span>关闭</span>
                 </button>
               </>
@@ -2023,9 +2023,9 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   setLoadedUrl('');
                   setAddressInput('');
                 }}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] border border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-warm shrink-0 whitespace-nowrap ml-auto"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[length:var(--fs-meta)] leading-[1.2] border border-canvas-deep text-ink-muted hover:text-ink hover:bg-canvas-warm shrink-0 whitespace-nowrap ml-auto"
               >
-                <RotateCcw size={11} />
+                <RotateCcw size={14} />
                 <span>重置</span>
               </button>
             )}
@@ -2044,18 +2044,18 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   data-testid={`browser-viewport-${preset.id}`}
                   aria-pressed={active ? 'true' : 'false'}
                   onClick={() => setViewportPreset(preset.id)}
-                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] border transition-colors shrink-0 whitespace-nowrap ${
+                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[length:var(--fs-meta)] leading-[1.2] border transition-colors shrink-0 whitespace-nowrap ${
                     active
                       ? 'border-accent/60 bg-accent-subtle text-accent font-medium'
                       : 'border-canvas-deep bg-canvas text-ink-muted hover:text-ink hover:bg-canvas-warm'
                   }`}
                 >
-                  <IconComp size={11} />
+                  <IconComp size={14} />
                   <span>{preset.label}</span>
                 </button>
               );
             })}
-            <span className="text-[0.75rem] text-ink-faint ml-auto shrink-0">
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint ml-auto shrink-0">
               {isLocalDirect ? '本地直连' : isManagedCanvas ? '内嵌画布' : isManagedWindow ? '独立窗口' : '待打开'}
             </span>
           </div>
@@ -2077,7 +2077,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                     <button
                       type="button"
                       onClick={() => void handleSwitchTab(tab.tabId)}
-                      className="truncate text-[0.75rem] text-left flex-1 min-w-0"
+                      className="truncate text-[length:var(--fs-ui)] leading-[1.2] text-left flex-1 min-w-0"
                       title={tab.url}
                     >
                       {tab.title || tab.url || '新标签页'}
@@ -2088,7 +2088,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                       aria-label="关闭标签页"
                       className="p-0.5 text-ink-faint hover:text-error shrink-0"
                     >
-                      <X size={10} />
+                      <X size={14} />
                     </button>
                   </div>
                 );
@@ -2101,7 +2101,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                 aria-label="新建标签页"
                 className="p-1 rounded border border-canvas-deep text-ink-muted hover:text-accent hover:bg-canvas-warm shrink-0"
               >
-                <Plus size={12} />
+                <Plus size={14} />
               </button>
             </div>
           )}
@@ -2113,12 +2113,12 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
         <div
           role="alert"
           data-testid="browser-error-banner"
-          className="shrink-0 flex items-start gap-1.5 px-2.5 py-1.5 border-b border-error/30 bg-error/10 text-error text-[0.75rem] min-w-0"
+          className="shrink-0 flex items-start gap-1.5 px-2.5 py-1.5 border-b border-error/30 bg-error/10 text-error text-[length:var(--fs-ui)] leading-[var(--lh-ui)] min-w-0"
         >
-          <AlertTriangle size={13} className="shrink-0 mt-0.5" />
+          <AlertTriangle size={14} className="shrink-0 mt-0.5" />
           <span className="flex-1 min-w-0 break-words">{errorMsg}</span>
           <button type="button" onClick={() => setErrorMsg('')} aria-label="关闭错误提示" className="p-0.5 shrink-0">
-            <X size={12} />
+            <X size={14} />
           </button>
         </div>
       )}
@@ -2127,7 +2127,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
         <div
           role="status"
           data-testid="browser-status-notice"
-          className={`shrink-0 flex flex-wrap items-center gap-2 px-2.5 py-1.5 border-b text-[0.75rem] min-w-0 ${
+          className={`shrink-0 flex flex-wrap items-center gap-2 px-2.5 py-1.5 border-b text-[length:var(--fs-ui)] leading-[var(--lh-ui)] min-w-0 ${
             notice.kind === 'warn'
               ? 'border-warning/35 bg-warning/10 text-warning'
               : 'border-accent/25 bg-accent-subtle/60 text-ink'
@@ -2135,7 +2135,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
         >
           <span className="flex-1 min-w-0 break-words">{notice.text}</span>
           <button type="button" onClick={() => setNotice(null)} aria-label="关闭状态提示" className="p-0.5 text-ink-muted hover:text-ink shrink-0">
-            <X size={12} />
+            <X size={14} />
           </button>
         </div>
       )}
@@ -2147,7 +2147,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
             <div
               role="status"
               data-testid="browser-status-notice"
-              className={`absolute bottom-2 left-2 right-2 z-30 flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded-md border shadow-popover text-[0.75rem] min-w-0 ${
+              className={`absolute bottom-2 left-2 right-2 z-30 flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded-md border shadow-popover text-[length:var(--fs-ui)] leading-[var(--lh-ui)] min-w-0 ${
                 notice.kind === 'warn'
                   ? 'border-warning/40 bg-canvas text-warning'
                   : 'border-accent/35 bg-canvas text-ink'
@@ -2161,13 +2161,13 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                     onToggleExpand();
                     setNotice(null);
                   }}
-                  className="px-2 py-0.5 rounded border border-accent/40 bg-canvas text-accent text-[0.75rem] hover:bg-accent-subtle shrink-0 whitespace-nowrap"
+                  className="px-2 py-0.5 rounded border border-accent/40 bg-canvas text-accent text-[length:var(--fs-ui)] leading-[var(--lh-ui)] hover:bg-accent-subtle shrink-0 whitespace-nowrap"
                 >
                   还原侧栏查看
                 </button>
               )}
               <button type="button" onClick={() => setNotice(null)} aria-label="关闭状态提示" className="p-0.5 text-ink-muted hover:text-ink shrink-0">
-                <X size={12} />
+                <X size={14} />
               </button>
             </div>
           )}
@@ -2224,7 +2224,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                               ? `${kernel.displayName} ${kernel.version || ''}`.trim()
                               : '尚未检测到可用浏览器内核'}
                         </div>
-                        <div className="text-[0.75rem] text-ink-muted flex items-center gap-1">
+                        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted flex items-center gap-1">
                           {status === null ? (
                             <span>正在检查本机已安装的浏览器内核</span>
                           ) : kernel?.verified ? (
@@ -2245,7 +2245,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                         onClick={() => void handleLaunchManaged(undefined, 'embedded')}
                         className="px-2.5 py-1 rounded-md bg-accent text-on-accent hover:bg-accent/90 font-medium inline-flex items-center gap-1 shrink-0"
                       >
-                        {busyAction === 'launch' ? <Loader2 size={12} className="animate-spin" /> : <Play size={12} />}
+                        {busyAction === 'launch' ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
                         <span>启动内嵌画布</span>
                       </button>
                     )}
@@ -2255,14 +2255,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                     <div className="space-y-1.5 pt-1 border-t border-canvas-deep/60">
                       {dlActive ? (
                         <div className="space-y-1">
-                          <div className="flex items-center justify-between text-[0.75rem] text-ink-soft">
+                          <div className="flex items-center justify-between text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft">
                             <span>阶段：{progress?.phase || dlState}</span>
                             <span>{dlPct}%</span>
                           </div>
                           <div className="w-full h-1.5 rounded-full bg-canvas-deep overflow-hidden">
                             <div className="h-full bg-accent transition-all" style={{ width: `${dlPct}%` }} />
                           </div>
-                          <div className="flex items-center justify-between text-[0.75rem] text-ink-muted">
+                          <div className="flex items-center justify-between text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted">
                             <span>{formatBytes(progress?.downloadedBytes)} / {formatBytes(progress?.totalBytes)}</span>
                             <button type="button" onClick={handleCancelDownload} className="text-red-600 hover:underline">
                               取消下载
@@ -2277,10 +2277,10 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                             disabled={busyAction === 'download'}
                             className="px-2.5 py-1 rounded-md bg-accent text-on-accent hover:bg-accent/90 font-medium inline-flex items-center gap-1"
                           >
-                            <Download size={12} />
+                            <Download size={14} />
                             <span>免 VPN 下载独立 Chromium</span>
                           </button>
-                          <span className="text-[0.75rem] text-ink-muted">或安装 Google Chrome / Microsoft Edge</span>
+                          <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted">或安装 Google Chrome / Microsoft Edge</span>
                         </div>
                       )}
                     </div>
@@ -2293,7 +2293,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                       <div className="space-y-1">
                         <div className="flex items-center justify-between">
                           <span className="font-medium text-ink">已导入常用站点 ({imported.topSites.length})</span>
-                          <button type="button" onClick={() => void handleClearImported('topSites')} className="text-[0.75rem] text-ink-muted hover:text-red-600">清空</button>
+                          <button type="button" onClick={() => void handleClearImported('topSites')} className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-red-600">清空</button>
                         </div>
                         <div className="flex flex-wrap gap-1">
                           {imported.topSites.slice(0, 10).map((site) => (
@@ -2301,7 +2301,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                               key={site.url}
                               type="button"
                               onClick={() => void openUnifiedUrl(site.url, { mode: 'managed' })}
-                              className="max-w-full px-2 py-0.5 rounded border border-canvas-deep bg-canvas-warm/40 hover:bg-canvas-warm text-[0.75rem] text-ink-soft truncate"
+                              className="max-w-full px-2 py-0.5 rounded border border-canvas-deep bg-canvas-warm/40 hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft truncate"
                             >
                               {site.title}
                             </button>
@@ -2313,11 +2313,11 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                       <div className="space-y-1">
                         <div className="flex items-center justify-between">
                           <span className="font-medium text-ink">已装扩展官方商店指引 ({imported.extensions.length})</span>
-                          <button type="button" onClick={() => void handleClearImported('extensions')} className="text-[0.75rem] text-ink-muted hover:text-red-600">清空</button>
+                          <button type="button" onClick={() => void handleClearImported('extensions')} className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-red-600">清空</button>
                         </div>
                         <div className="space-y-1">
                           {imported.extensions.slice(0, 6).map((ext) => (
-                            <div key={ext.id} className="flex items-center justify-between gap-2 text-[0.75rem] px-2 py-1 rounded bg-canvas-warm/30 border border-canvas-deep">
+                            <div key={ext.id} className="flex items-center justify-between gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] px-2 py-1 rounded bg-canvas-warm/30 border border-canvas-deep">
                               <span className="truncate text-ink">{ext.name}</span>
                               <button
                                 type="button"
@@ -2345,13 +2345,13 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               className="flex-1 min-h-0 flex flex-col items-center justify-center p-6 text-center bg-canvas gap-3"
             >
               <Loader2 size={24} className="animate-spin text-accent" />
-              <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">正在启动内置浏览器…</div>
-              <div className="text-[length:var(--fs-meta)] text-ink-muted font-body">首次拉起可能需要数秒，完成后将自动就绪</div>
+              <div className="text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium text-ink font-body">正在启动内置浏览器…</div>
+              <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted font-body">首次拉起可能需要数秒，完成后将自动就绪</div>
               <button
                 type="button"
                 data-testid="browser-return-start-btn"
                 onClick={returnToStartGuide}
-                className="mt-1 px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas-warm/60 hover:bg-canvas-warm text-[length:var(--fs-ui)] text-ink-soft hover:text-ink font-body"
+                className="mt-1 px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas-warm/60 hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft hover:text-ink font-body"
               >
                 返回起始页
               </button>
@@ -2365,10 +2365,10 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               className="flex-1 min-h-0 flex flex-col items-center justify-center p-6 text-center bg-canvas gap-3"
             >
               <AlertTriangle size={24} className="text-error" />
-              <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">
+              <div className="text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium text-ink font-body">
                 {crashed ? '内置浏览器进程已意外退出' : '内置浏览器启动失败'}
               </div>
-              <div className="text-[length:var(--fs-meta)] text-ink-muted font-body max-w-sm break-words">
+              <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted font-body max-w-sm break-words">
                 {launchError || '未能连接到浏览器内核，请重试启动或返回起始页检查内核状态。'}
               </div>
               <div className="flex items-center gap-2 pt-1">
@@ -2376,7 +2376,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   type="button"
                   data-testid="browser-retry-launch-btn"
                   onClick={() => void handleLaunchManaged(undefined, 'embedded')}
-                  className="px-3 py-1.5 rounded-control bg-accent text-on-accent hover:bg-accent/90 text-[length:var(--fs-ui)] font-body font-medium"
+                  className="px-3 py-1.5 rounded-control bg-accent text-on-accent hover:bg-accent/90 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body font-medium"
                 >
                   重试启动
                 </button>
@@ -2384,7 +2384,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   type="button"
                   data-testid="browser-return-start-btn"
                   onClick={returnToStartGuide}
-                  className="px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] text-ink-soft hover:text-ink font-body"
+                  className="px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft hover:text-ink font-body"
                 >
                   返回起始页
                 </button>
@@ -2401,7 +2401,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   className="absolute inset-0 z-20 bg-canvas overflow-y-auto p-3 space-y-3 min-w-0"
                 >
                   <div className="rounded-panel border border-canvas-deep bg-canvas-warm/30 p-3 space-y-1.5">
-                    <div className="flex items-center gap-1.5 text-[length:var(--fs-prose)] font-medium font-body text-ink">
+                    <div className="flex items-center gap-1.5 text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium font-body text-ink">
                       <Globe size={16} className="text-accent shrink-0" />
                       <span>内置浏览器已就绪</span>
                     </div>
@@ -2411,14 +2411,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   </div>
 
                   <div className="space-y-1.5">
-                    <div className="text-[length:var(--fs-meta)] font-medium font-body text-ink-muted">常见本机开发端口</div>
+                    <div className="text-[length:var(--fs-meta)] leading-[1.2] font-medium font-body text-ink-muted">常见本机开发端口</div>
                     <div className="flex flex-wrap gap-1.5">
                       {COMMON_DEV_PORTS.map((item) => (
                         <button
                           key={item.url}
                           type="button"
                           onClick={() => void openUnifiedUrl(item.url, { mode: 'auto' })}
-                          className="px-2.5 py-1 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] font-mono text-ink hover:bg-canvas-warm transition-colors"
+                          className="px-2.5 py-1 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink hover:bg-canvas-warm transition-colors"
                         >
                           {item.label}
                         </button>
@@ -2428,14 +2428,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
 
                   {recentStartUrls.length > 0 && (
                     <div className="space-y-1.5">
-                      <div className="text-[length:var(--fs-meta)] font-medium font-body text-ink-muted">最近访问</div>
+                      <div className="text-[length:var(--fs-meta)] leading-[1.2] font-medium font-body text-ink-muted">最近访问</div>
                       <div className="space-y-1">
                         {recentStartUrls.map((url) => (
                           <div key={url} className="flex items-center gap-1 rounded border border-canvas-deep bg-canvas px-2 py-1 min-w-0">
                             <button
                               type="button"
                               onClick={() => void openUnifiedUrl(url, { mode: 'auto' })}
-                              className="flex-1 min-w-0 text-left text-[length:var(--fs-meta)] font-mono text-ink hover:text-accent truncate"
+                              className="flex-1 min-w-0 text-left text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink hover:text-accent truncate"
                               title={url}
                             >
                               {url}
@@ -2456,14 +2456,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
 
                   {imported.topSites.length > 0 && (
                     <div className="space-y-1.5">
-                      <div className="text-[length:var(--fs-meta)] font-medium font-body text-ink-muted">已导入常用站点</div>
+                      <div className="text-[length:var(--fs-meta)] leading-[1.2] font-medium font-body text-ink-muted">已导入常用站点</div>
                       <div className="flex flex-wrap gap-1.5">
                         {imported.topSites.slice(0, 12).map((site) => (
                           <button
                             key={site.url}
                             type="button"
                             onClick={() => void openUnifiedUrl(site.url, { mode: 'managed' })}
-                            className="max-w-full px-2.5 py-1 rounded border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-meta)] text-ink-soft truncate"
+                            className="max-w-full px-2.5 py-1 rounded border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-meta)] leading-[1.2] text-ink-soft truncate"
                           >
                             {site.title}
                           </button>
@@ -2480,15 +2480,15 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   className="absolute inset-0 z-20 bg-canvas flex flex-col items-center justify-center p-6 text-center gap-3"
                 >
                   <Loader2 size={22} className="animate-spin text-accent" />
-                  <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">正在加载页面…</div>
+                  <div className="text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium text-ink font-body">正在加载页面…</div>
                   {lastAttemptedNavUrl && (
-                    <div className="text-[length:var(--fs-meta)] font-mono text-ink-faint max-w-sm truncate">{lastAttemptedNavUrl}</div>
+                    <div className="text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink-faint max-w-sm truncate">{lastAttemptedNavUrl}</div>
                   )}
                   <button
                     type="button"
                     data-testid="browser-return-start-btn"
                     onClick={returnToStartGuide}
-                    className="mt-1 px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas-warm/60 hover:bg-canvas-warm text-[length:var(--fs-ui)] text-ink-soft hover:text-ink font-body"
+                    className="mt-1 px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas-warm/60 hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft hover:text-ink font-body"
                   >
                     返回起始页
                   </button>
@@ -2501,15 +2501,15 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   className="absolute inset-0 z-20 bg-canvas flex flex-col items-center justify-center p-6 text-center gap-3"
                 >
                   <AlertTriangle size={22} className="text-error" />
-                  <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">页面加载失败</div>
-                  <div className="text-[length:var(--fs-meta)] text-ink-muted font-body max-w-sm break-words">{navError}</div>
+                  <div className="text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium text-ink font-body">页面加载失败</div>
+                  <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted font-body max-w-sm break-words">{navError}</div>
                   <div className="flex items-center gap-2 pt-1">
                     {lastAttemptedNavUrl && (
                       <button
                         type="button"
                         data-testid="browser-retry-nav-btn"
                         onClick={() => void openViaManagedEngine(lastAttemptedNavUrl, { targetMode: 'managed', newTab: false })}
-                        className="px-3 py-1.5 rounded-control bg-accent text-on-accent hover:bg-accent/90 text-[length:var(--fs-ui)] font-body font-medium"
+                        className="px-3 py-1.5 rounded-control bg-accent text-on-accent hover:bg-accent/90 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body font-medium"
                       >
                         重试
                       </button>
@@ -2518,7 +2518,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                       type="button"
                       data-testid="browser-return-start-btn"
                       onClick={returnToStartGuide}
-                      className="px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] text-ink-soft hover:text-ink font-body"
+                      className="px-3 py-1.5 rounded-control border border-canvas-deep bg-canvas hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft hover:text-ink font-body"
                     >
                       返回起始页
                     </button>
@@ -2530,7 +2530,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   data-testid="visual-anno-refresh-notice"
                   role="status"
                   onClick={() => void handleConfirmLocalHotRefresh()}
-                  className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 bg-amber-500/12 border-b border-amber-500/35 text-[0.75rem] text-ink font-body cursor-pointer"
+                  className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 bg-amber-500/12 border-b border-amber-500/35 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body cursor-pointer"
                 >
                   <span className="min-w-0 truncate">检测到本地页面或样式/脚本文件已更新，点击刷新将清空失配的未发标注</span>
                   <div className="flex items-center gap-1.5 shrink-0">
@@ -2538,14 +2538,14 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                       type="button"
                       data-testid="visual-anno-refresh-btn"
                       onClick={(e) => { e.stopPropagation(); void handleConfirmLocalHotRefresh(); }}
-                      className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent/90"
+                      className="px-2 py-0.5 rounded bg-accent text-on-accent text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium hover:bg-accent/90"
                     >
                       刷新并清空标注
                     </button>
                     <button
                       type="button"
                       onClick={(e) => { e.stopPropagation(); setLocalRefreshPending(false); }}
-                      className="px-1.5 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-ink-muted hover:text-ink"
+                      className="px-1.5 py-0.5 rounded border border-canvas-deep text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted hover:text-ink"
                     >
                       忽略
                     </button>
@@ -2593,7 +2593,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                         <ExternalLink size={14} className="text-accent shrink-0" />
                         <span>正在独立可见窗口中运行</span>
                       </div>
-                      <p className="text-[0.75rem] text-ink-muted leading-relaxed">
+                      <p className="text-[length:var(--fs-ui)] text-ink-muted leading-relaxed">
                         全部标签页、登录态与未填入的 1A 评论单均已完整保留。可随时点击「收回内嵌画布」无损切回右侧面板实时交互。
                       </p>
                       <div className="flex items-center gap-2 flex-wrap pt-1">
@@ -2603,7 +2603,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                           disabled={busyAction === 'switch-mode'}
                           className="px-2.5 py-1 rounded-md bg-accent text-on-accent hover:bg-accent/90 font-medium inline-flex items-center gap-1"
                         >
-                          <AppWindow size={12} />
+                          <AppWindow size={14} />
                           <span>收回内嵌画布</span>
                         </button>
                         <button
@@ -2611,7 +2611,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                           onClick={() => void handleFocusBrowser()}
                           className="px-2.5 py-1 rounded-md border border-canvas-deep bg-canvas hover:bg-canvas-warm text-ink inline-flex items-center gap-1"
                         >
-                          <ExternalLink size={12} />
+                          <ExternalLink size={14} />
                           <span>聚焦窗口</span>
                         </button>
                         <button
@@ -2634,10 +2634,10 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                     {sidebarCommentOpen && (
                       <div className="rounded-lg border border-canvas-deep bg-canvas p-2.5 space-y-1.5">
                         {pendingCapture?.snippet && (
-                          <div className="flex items-center justify-between gap-1.5 rounded border border-canvas-deep bg-canvas-warm/70 px-2 py-1 text-[0.75rem] text-ink-soft">
+                          <div className="flex items-center justify-between gap-1.5 rounded border border-canvas-deep bg-canvas-warm/70 px-2 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft">
                             <span className="truncate">已采集摘录：{pendingCapture.snippet}</span>
                             <button type="button" onClick={() => setPendingCapture(null)} aria-label="清除采集摘录">
-                              <X size={11} />
+                              <X size={14} />
                             </button>
                           </div>
                         )}
@@ -2657,9 +2657,9 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                             }}
                             data-testid="mb-sidebar-comment-input"
                             placeholder="在安全侧栏输入评论意见（Enter 加入评论单）"
-                            className="flex-1 min-w-0 px-2 py-1 rounded border border-canvas-deep bg-canvas text-ink text-xs focus:outline-none focus:border-accent"
+                            className="flex-1 min-w-0 px-2 py-1 rounded border border-canvas-deep bg-canvas text-ink text-[length:var(--fs-ui)] leading-[1.2] focus:outline-none focus:border-accent"
                           />
-                          <button type="button" onClick={() => void submitSidebarComment()} className="px-2.5 py-1 rounded bg-accent text-on-accent text-[0.75rem] shrink-0">
+                          <button type="button" onClick={() => void submitSidebarComment()} className="px-2.5 py-1 rounded bg-accent text-on-accent text-[length:var(--fs-ui)] leading-[1.2] shrink-0">
                             加入
                           </button>
                         </div>
@@ -2679,7 +2679,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                                   aria-label="编辑评论"
                                   className="p-0.5 text-ink-muted hover:text-ink"
                                 >
-                                  <Pencil size={11} />
+                                  <Pencil size={14} />
                                 </button>
                                 <button
                                   type="button"
@@ -2687,7 +2687,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                                   aria-label="删除评论"
                                   className="p-0.5 text-ink-muted hover:text-red-600"
                                 >
-                                  <Trash2 size={11} />
+                                  <Trash2 size={14} />
                                 </button>
                               </div>
                             </div>
@@ -2707,12 +2707,12 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                                     }
                                   }}
                                   data-testid="mb-edit-comment-input"
-                                  className="flex-1 min-w-0 px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-xs"
+                                  className="flex-1 min-w-0 px-2 py-0.5 rounded border border-canvas-deep bg-canvas text-[length:var(--fs-ui)] leading-[1.2]"
                                 />
-                                <button type="button" onClick={() => void submitEditAnnotation()} className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.75rem]">保存</button>
+                                <button type="button" onClick={() => void submitEditAnnotation()} className="px-2 py-0.5 rounded bg-accent text-on-accent text-[length:var(--fs-ui)] leading-[1.2]">保存</button>
                               </div>
                             ) : (
-                              <div className="text-xs text-ink break-words">{item.comment}</div>
+                              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink break-words">{item.comment}</div>
                             )}
                           </div>
                         ))}
@@ -2720,7 +2720,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                           <button
                             type="button"
                             onClick={async () => { await mbClearAnnotations(activeTabId, PROFILE_ID); await refreshWindowAnns(activeTabId); }}
-                            className="px-2 py-0.5 rounded text-[0.75rem] text-ink-muted hover:text-red-600"
+                            className="px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted hover:text-red-600"
                           >
                             清空独立窗评论
                           </button>
@@ -2776,7 +2776,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
               <span>本机已登录浏览器接管状态</span>
             </div>
 
-            <div className="grid grid-cols-2 gap-2 text-[0.75rem]">
+            <div className="grid grid-cols-2 gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)]">
               <div className="rounded border border-canvas-deep bg-canvas p-2">
                 <div className="text-ink-muted">电脑操控引擎</div>
                 <div className="font-medium text-ink mt-0.5">
@@ -2788,7 +2788,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                 <div className="font-medium text-ink mt-0.5 flex items-center gap-1">
                   {takeover?.takeoverGranted ? (
                     <>
-                      <CheckCircle2 size={12} className="text-emerald-600" /> 已授权
+                      <CheckCircle2 size={14} className="text-emerald-600" /> 已授权
                     </>
                   ) : '未授权'}
                 </div>
@@ -2796,7 +2796,7 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
             </div>
 
             {takeover?.browserToolsDisabled && (
-              <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[0.75rem] text-ink-soft">
+              <div className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft">
                 当前已开启「禁用内置浏览器工具」，AI 接管通道处于停用状态。
               </div>
             )}
@@ -2829,12 +2829,12 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
           <div className="rounded-lg border border-canvas-deep bg-canvas-warm/30 p-3 space-y-2">
             <div className="flex items-center justify-between">
               <span className="font-medium text-ink">检测到的运行中外部浏览器</span>
-              <button type="button" onClick={() => void refreshAll({ preferKeepLocal: activeEngineRef.current === 'local-direct' })} className="text-[0.75rem] text-accent hover:underline">
+              <button type="button" onClick={() => void refreshAll({ preferKeepLocal: activeEngineRef.current === 'local-direct' })} className="text-[length:var(--fs-ui)] leading-[1.2] text-accent hover:underline">
                 刷新列表
               </button>
             </div>
             {(!takeover?.runningBrowsers || takeover.runningBrowsers.length === 0) ? (
-              <div className="text-[0.75rem] text-ink-muted py-2">
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted py-2">
                 未检测到运行中的个人 Chrome / Edge / Brave 进程（仅读取进程元数据，绝不读取页面内容）。
               </div>
             ) : (
@@ -2843,13 +2843,13 @@ export function WorkBrowserPanel({ isExpanded = false, onToggleExpand = null }) 
                   <div key={rb.pid} className="flex items-center justify-between gap-2 px-2.5 py-2 rounded border border-canvas-deep bg-canvas">
                     <div className="min-w-0">
                       <div className="font-medium text-ink truncate">{rb.displayName}</div>
-                      <div className="text-[0.75rem] text-ink-muted">PID: {rb.pid} · 窗口数: {rb.windowCount}</div>
+                      <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted">PID: {rb.pid} · 窗口数: {rb.windowCount}</div>
                     </div>
                     <button
                       type="button"
                       disabled={!takeover?.computerUseEnabled || !takeover?.takeoverGranted || takeover?.browserToolsDisabled}
                       onClick={() => void handleExistingHandoff(rb.pid)}
-                      className="px-2.5 py-1 rounded bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 text-[0.75rem] shrink-0"
+                      className="px-2.5 py-1 rounded bg-accent text-on-accent hover:bg-accent/90 disabled:opacity-40 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] shrink-0"
                     >
                       交由 AI 接管
                     </button>

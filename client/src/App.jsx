@@ -442,7 +442,7 @@ function EditableSessionTitle({ session }) {
         className="shrink-0 opacity-0 group-hover/title:opacity-100 transition-opacity p-0.5 rounded hover:bg-canvas-deep disabled:hidden"
         title="编辑会话标题"
       >
-        <Pencil size={11} className="text-ink-faint" />
+        <Pencil size={14} className="text-ink-faint" />
       </button>
     </div>
   );
@@ -559,32 +559,32 @@ function CheckpointButton({ sessionId, cwd, projectHash, onRestore, openSignal =
   return (
     <div className="relative">
       <button ref={btnRef} onClick={toggle}
-        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[0.75rem] font-body transition-colors ${open ? 'bg-accent/15 text-accent' : 'bg-canvas-warm text-ink-faint hover:text-ink-muted'}`}
+        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[length:var(--fs-ui)] leading-[1.2] font-body transition-colors ${open ? 'bg-accent/15 text-accent' : 'bg-canvas-warm text-ink-faint hover:text-ink-muted'}`}
         title="Checkpoint 时间线">
-        <History size={12} />检查点
+        <History size={14} />检查点
       </button>
       {open && pos && createPortal(
         <>
           <div ref={popRef} className="glass-popover fixed w-72 max-w-[calc(var(--app-w,100vw)-1rem)] z-[56] py-1 animate-glass-rise"
             style={{ top: pos.top, left: pos.left }}>
             <div className="px-3 py-2 flex items-center justify-between border-b border-white/10">
-              <span className="text-[0.75rem] uppercase tracking-wider text-ink-muted font-body">Checkpoints</span>
+              <span className="text-[length:var(--fs-meta)] leading-[1.2] uppercase tracking-wider text-ink-muted font-body">Checkpoints</span>
             </div>
             <div className="max-h-72 overflow-y-auto">
               {entries.length === 0 ? (
-                <p className="px-3 py-4 text-[0.75rem] text-ink-faint text-center font-body">还没有 checkpoint</p>
+                <p className="px-3 py-4 text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint text-center font-body">还没有 checkpoint</p>
               ) : entries.map((e) => (
                 <button key={e.messageUuid} onClick={() => restore(e)}
                   className="w-full text-left px-3 py-2 border-b border-white/5 cg-hover">
                   {/* 提问前 80 字(服务端已压掉连续空白、截好),整段显示,不再单行截断 */}
-                  <div className="text-[0.75rem] font-body text-ink-soft break-words">{e.label}</div>
+                  <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink-soft break-words">{e.label}</div>
                   {e.ts ? (
-                    <div className="text-[0.75rem] text-ink-faint font-mono mt-0.5">{new Date(e.ts).toLocaleString('zh-CN')}</div>
+                    <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono mt-0.5">{new Date(e.ts).toLocaleString('zh-CN')}</div>
                   ) : null}
                 </button>
               ))}
             </div>
-            <p className="px-3 py-2 text-[0.75rem] text-ink-faint font-body leading-relaxed border-t border-white/10">{CHECKPOINT_TIMELINE_NOTE}</p>
+            <p className="px-3 py-2 text-[length:var(--fs-ui)] text-ink-faint font-body leading-relaxed border-t border-white/10">{CHECKPOINT_TIMELINE_NOTE}</p>
           </div>
         </>,
         document.body,
@@ -652,7 +652,7 @@ function FontPicker() {
           className="flex-1 min-w-0 flex items-center gap-2 py-0.5 text-left cursor-pointer"
           aria-pressed={selected}
           title={e.name}>
-          <span className="flex-1 min-w-0 truncate text-[0.8125rem] text-ink" style={{ fontFamily: e.css }}>{e.name}</span>
+          <span className="flex-1 min-w-0 truncate text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink" style={{ fontFamily: e.css }}>{e.name}</span>
           {selected && <Check size={14} className="text-accent shrink-0" />}
         </button>
         <button type="button" onClick={() => toggleFav(e.key)}
@@ -665,26 +665,26 @@ function FontPicker() {
       </div>
     );
   };
-  const label = (text) => <div key={`l-${text}`} className="px-2 pt-2 pb-0.5 text-[0.75rem] uppercase tracking-wider text-ink-faint font-body">{text}</div>;
+  const label = (text) => <div key={`l-${text}`} className="px-2 pt-2 pb-0.5 text-[length:var(--fs-meta)] leading-[1.2] uppercase tracking-wider text-ink-faint font-body">{text}</div>;
 
   return (
     <div className="space-y-1.5">
       <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索字体…"
-        className="w-full text-[0.75rem] font-body rounded-lg border border-canvas-deep bg-canvas px-2.5 py-1.5 text-ink placeholder-ink-ghost focus:outline-none focus:border-accent" />
+        className="w-full text-[length:var(--fs-ui)] leading-[1.2] font-body rounded-lg border border-canvas-deep bg-canvas px-2.5 py-1.5 text-ink placeholder-ink-ghost focus:outline-none focus:border-accent" />
       <div className="max-h-[240px] overflow-y-auto -mx-0.5 px-0.5">
         {groups.favorites.length > 0 && [label('收藏'), ...groups.favorites.map(renderRow)]}
         {groups.builtins.length > 0 && [label('内置字体'), ...groups.builtins.map(renderRow)]}
         {groups.systems.length > 0 && [label('系统字体（本设备）'), ...groups.systems.map(renderRow)]}
-        {nothing && <div className="px-2 py-4 text-[0.75rem] text-ink-faint text-center font-body">没有匹配的字体</div>}
+        {nothing && <div className="px-2 py-4 text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint text-center font-body">没有匹配的字体</div>}
       </div>
       {canEnumerate && !enumerated && (
         <button onClick={enumerateAll} disabled={enumerating}
-          className="w-full text-[0.75rem] font-body rounded-lg border border-canvas-deep bg-canvas-warm px-2 py-1.5 text-ink-muted hover:text-ink disabled:opacity-50">
+          className="w-full text-[length:var(--fs-ui)] leading-[1.2] font-body rounded-lg border border-canvas-deep bg-canvas-warm px-2 py-1.5 text-ink-muted hover:text-ink disabled:opacity-50">
           {enumerating ? '正在枚举…' : '枚举本设备全部系统字体'}
         </button>
       )}
-      {enumNote && <div className="px-2 pt-0.5 text-[0.75rem] text-ink-faint text-center font-body leading-snug">{enumNote}</div>}
-      <div className="text-[0.8125rem] text-ink-muted leading-snug px-0.5 font-reading">
+      {enumNote && <div className="px-2 pt-0.5 text-[length:var(--fs-ui)] text-ink-faint text-center font-body leading-snug">{enumNote}</div>}
+      <div className="text-[length:var(--fs-ui)] text-ink-muted leading-snug px-0.5 font-reading">
         示例 The quick brown fox · 敏捷的棕色狐狸
       </div>
     </div>
@@ -724,9 +724,9 @@ function ThemeAppearanceBody({ inModal = false, isLocal = true, isRestricted = f
           <div className="flex items-center gap-1 p-1 rounded-panel cg-bg-hover">
             {TONES.map(({ id, label, Icon }) => (
               <button key={id} type="button" aria-pressed={themeTone === id} onClick={() => setTheme(themeFamily, id)}
-                className={`flex-1 flex items-center justify-center gap-1 py-1.5 rounded-lg text-[0.75rem] font-body transition-colors ${
+                className={`flex-1 flex items-center justify-center gap-1 py-1.5 rounded-lg text-[length:var(--fs-ui)] leading-[1.2] font-body transition-colors ${
                   themeTone === id ? 'bg-accent text-on-accent shadow-panel' : 'text-ink-muted hover:text-ink'}`}>
-                <Icon size={12} /> {label}
+                <Icon size={14} /> {label}
               </button>
             ))}
           </div>
@@ -739,7 +739,7 @@ function ThemeAppearanceBody({ inModal = false, isLocal = true, isRestricted = f
                 role="tab"
                 aria-selected={tab === t.id}
                 onClick={() => setTab(t.id)}
-                className={`px-2.5 py-1.5 text-[0.75rem] font-body transition-colors border-b-2 -mb-px ${
+                className={`px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body transition-colors border-b-2 -mb-px ${
                   tab === t.id ? 'border-accent text-ink font-medium' : 'border-transparent text-ink-muted hover:text-ink'}`}
               >
                 {t.label}
@@ -751,15 +751,15 @@ function ThemeAppearanceBody({ inModal = false, isLocal = true, isRestricted = f
           {tab === 'font' && (
           <div className="space-y-1.5">
             <div className="flex items-center gap-2">
-              <Type size={12} className="text-ink-muted" />
-              <span className="text-[0.75rem] text-ink font-body font-medium">界面字体大小</span>
+              <Type size={14} className="text-ink-muted" />
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium">界面字体大小</span>
             </div>
             <div className="flex items-center gap-1 rounded-panel bg-canvas-warm p-0.5">
               {FONT_SCALES.map(({ id, label, value }) => {
                 const activeScale = Math.abs(uiFontScale - value) < 0.03;
                 return (
                 <button key={id} type="button" aria-pressed={activeScale} data-testid={`font-scale-${id}`} onClick={() => setUiFontScale(value)}
-                  className={`flex-1 py-1.5 rounded-lg text-[0.75rem] font-body transition-colors ${
+                  className={`flex-1 py-1.5 rounded-lg text-[length:var(--fs-ui)] leading-[1.2] font-body transition-colors ${
                     activeScale
                       ? 'bg-accent text-on-accent shadow-panel'
                       : 'text-ink-muted hover:text-ink'}`}>
@@ -775,8 +775,8 @@ function ThemeAppearanceBody({ inModal = false, isLocal = true, isRestricted = f
           {tab === 'font' && (
           <div className="space-y-1.5">
             <div className="flex items-center gap-2">
-              <Type size={12} className="text-ink-muted" />
-              <span className="text-[0.75rem] text-ink font-body font-medium">界面与正文字体</span>
+              <Type size={14} className="text-ink-muted" />
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium">界面与正文字体</span>
             </div>
             <FontPicker />
           </div>
@@ -786,9 +786,9 @@ function ThemeAppearanceBody({ inModal = false, isLocal = true, isRestricted = f
           {tab === 'color' && (
           <div className="space-y-1.5">
             <div className="flex items-center gap-2">
-              <Palette size={12} className="text-ink-muted" />
-              <span className="text-[0.75rem] text-ink font-body font-medium">配色外观</span>
-              <span className="ml-auto text-[0.75rem] text-ink-faint font-body">当前 {toneKey === 'dark' ? '深色' : '浅色'}</span>
+              <Palette size={14} className="text-ink-muted" />
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium">配色外观</span>
+              <span className="ml-auto text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">当前 {toneKey === 'dark' ? '深色' : '浅色'}</span>
             </div>
             <div className={`grid grid-cols-2 gap-1.5 ${inModal ? 'max-h-[380px]' : 'max-h-[300px]'} overflow-y-auto pr-0.5`}>
               {(() => {
@@ -811,8 +811,8 @@ function ThemeAppearanceBody({ inModal = false, isLocal = true, isRestricted = f
                         <div className="w-1.5 h-6 rounded-sm" style={{ background: sw.bg2 }} />
                         <div className="w-1.5 h-6 rounded-sm" style={{ background: sw.fg, opacity: 0.85 }} />
                       </div>
-                      <span style={{ color: sw.fg }} className="text-[0.75rem] font-body font-medium leading-tight flex-1 min-w-0 truncate">{fam.name}</span>
-                      {active && <Check size={12} style={{ color: sw.accent }} className="shrink-0" />}
+                      <span style={{ color: sw.fg }} className="text-[length:var(--fs-ui)] font-body font-medium leading-tight flex-1 min-w-0 truncate">{fam.name}</span>
+                      {active && <Check size={14} style={{ color: sw.accent }} className="shrink-0" />}
                     </button>
                   );
                 });
@@ -854,7 +854,7 @@ function ThemeToggle() {
         data-tour="theme-toggle"
         aria-haspopup="dialog"
         aria-expanded={open}
-        className="min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[length:var(--fs-ui)] font-body"
+        className="min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[length:var(--fs-ui)] leading-[1.2] font-body"
         title="外观">
         <ToneIcon size={16} className="shrink-0" />
         <span className="ctrl-label whitespace-nowrap">外观</span>
@@ -883,8 +883,8 @@ function ShowChatAvatarToggle() {
   return (
     <div className="w-full flex items-center gap-2 py-1">
       <div className="flex-1 min-w-0">
-        <div className="text-[0.75rem] text-ink font-body font-medium">显示对话头像</div>
-        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">默认无头像极简排版，开启后显示消息头像</div>
+        <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink font-body font-medium">显示对话头像</div>
+        <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug">默认无头像极简排版，开启后显示消息头像</div>
       </div>
       <button
         type="button"
@@ -920,15 +920,15 @@ function ChatModeToggle() {
       onClick={() => setChatMode(!chatMode)}
       className="w-full flex items-center gap-2 py-1 text-left"
     >
-      <MessageSquare size={12} className="text-ink-muted shrink-0" />
+      <MessageSquare size={14} className="text-ink-muted shrink-0" />
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5 text-[0.75rem] text-ink font-body font-medium">
+        <div className="flex items-center gap-1.5 text-[length:var(--fs-meta)] leading-[1.2] text-ink font-body font-medium">
           <span>纯聊天模式</span>
-          <kbd className="px-1 py-0.25 rounded border border-canvas-deep bg-canvas-warm text-[0.75rem] font-mono text-ink-faint">
+          <kbd className="px-1 py-0.25 rounded border border-canvas-deep bg-canvas-warm text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink-faint">
             {isMac ? '⌘⇧C' : 'Ctrl+Shift+C'}
           </kbd>
         </div>
-        <div className="text-[0.75rem] text-ink-faint font-body leading-tight">隐藏思考、工具、产物条与账单，只留纯净对话正文</div>
+        <div className="text-[length:var(--fs-meta)] text-ink-faint font-body leading-tight">隐藏思考、工具、产物条与账单，只留纯净对话正文</div>
       </div>
       <span className={`shrink-0 w-8 h-[18px] rounded-full transition-colors relative ${chatMode ? 'bg-accent' : 'bg-canvas-sunken'}`}>
         <span className={`absolute top-[2px] w-[14px] h-[14px] rounded-full bg-white shadow transition-all ${chatMode ? 'left-[16px]' : 'left-[2px]'}`} />
@@ -950,8 +950,8 @@ function DensityPicker() {
     <div className="space-y-1.5">
       <div className="flex items-center gap-2">
         <SlidersHorizontal size={14} className="text-ink-muted shrink-0" />
-        <span className="text-[length:var(--fs-ui)] text-ink font-body font-medium">布局紧凑度</span>
-        <span className="ml-auto text-[length:var(--fs-meta)] text-ink-faint font-body">行高与留白</span>
+        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium">布局紧凑度</span>
+        <span className="ml-auto text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">行高与留白</span>
       </div>
       <div
         aria-label="布局紧凑度"
@@ -967,7 +967,7 @@ function DensityPicker() {
               aria-pressed={active}
               data-testid={`appearance-density-${opt.id}`}
               onClick={() => setUiDensity(opt.id)}
-              className={`flex-1 py-1.5 rounded-lg text-[0.75rem] font-body transition-colors ${
+              className={`flex-1 py-1.5 rounded-lg text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body transition-colors ${
                 active ? 'bg-accent text-on-accent shadow-panel' : 'text-ink-muted hover:text-ink'
               }`}
             >
@@ -1009,10 +1009,10 @@ function HomeMotionToggle() {
   };
   return (
     <div className="w-full flex items-center gap-2 py-1">
-      <Sparkles size={12} className="text-ink-muted shrink-0" />
+      <Sparkles size={14} className="text-ink-muted shrink-0" />
       <div className="flex-1 min-w-0">
-        <div className="text-[0.75rem] text-ink font-body font-medium">首页动效</div>
-        <div className="text-[0.75rem] text-ink-faint font-body leading-snug">关闭后版画定格静帧、古诗词停止自动轮播</div>
+        <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink font-body font-medium">首页动效</div>
+        <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug">关闭后版画定格静帧、古诗词停止自动轮播</div>
       </div>
       <button
         type="button"
@@ -1137,10 +1137,10 @@ function HomeWeatherControl({ isLocal = true }) {
   return (
     <div className="w-full space-y-1.5 py-1">
       <div className="w-full flex items-center gap-2">
-        <Sun size={12} className="text-ink-muted shrink-0" />
+        <Sun size={14} className="text-ink-muted shrink-0" />
         <div className="flex-1 min-w-0">
-          <div className="text-[0.75rem] text-ink font-body font-medium">同步首页实时天气</div>
-          <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium">同步首页实时天气</div>
+          <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug">
             {isLocal
               ? '默认开启并按本机网络粗定位自动同步实时天气；留空自动定位、填写城市可固定位置，关闭后纯离线（零外联）'
               : (cityMasked
@@ -1194,7 +1194,7 @@ function HomeWeatherControl({ isLocal = true }) {
               }}
               placeholder={isLocal ? '留空按网络自动定位；输入城市名（如 北京 / Hangzhou）回车固定' : '公网受限模式已隐藏城市名'}
               aria-label="首页实时天气城市名"
-              className="flex-1 min-w-0 h-7 px-2 rounded-control border border-canvas-deep bg-canvas text-[0.75rem] font-body text-ink placeholder-ink-ghost focus:outline-none focus:border-accent disabled:opacity-50"
+              className="flex-1 min-w-0 h-7 px-2 rounded-control border border-canvas-deep bg-canvas text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink placeholder-ink-ghost focus:outline-none focus:border-accent disabled:opacity-50"
             />
             {isLocal && (
               <button
@@ -1202,14 +1202,14 @@ function HomeWeatherControl({ isLocal = true }) {
                 data-testid="home-weather-city-confirm"
                 disabled={saving}
                 onClick={commitHomeWeatherCity}
-                className="shrink-0 h-7 px-2.5 rounded-control border border-canvas-deep bg-canvas-warm hover:bg-canvas-deep/50 text-[0.75rem] font-body text-ink-soft hover:text-ink transition-colors disabled:opacity-50"
+                className="shrink-0 h-7 px-2.5 rounded-control border border-canvas-deep bg-canvas-warm hover:bg-canvas-deep/50 text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink-soft hover:text-ink transition-colors disabled:opacity-50"
               >
                 {savedTip ? '已保存' : '确认'}
               </button>
             )}
           </div>
           {error && (
-            <div role="alert" className="text-[0.75rem] text-error font-body leading-snug">
+            <div role="alert" className="text-[length:var(--fs-ui)] text-error font-body leading-snug">
               {error}
             </div>
           )}
@@ -1232,16 +1232,16 @@ function ResetLayoutDimsRow() {
   return (
     <div className="pt-2 border-t border-canvas-deep/60 flex items-center justify-between gap-2">
       <div className="min-w-0">
-        <div className="text-[0.75rem] text-ink font-body font-medium">布局与列宽</div>
-        <div className="text-[0.75rem] text-ink-faint font-body leading-tight">恢复侧栏、分屏与设置窗默认尺寸</div>
+        <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink font-body font-medium">布局与列宽</div>
+        <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-tight">恢复侧栏、分屏与设置窗默认尺寸</div>
       </div>
       <button
         type="button"
         data-testid="appearance-reset-dims-btn"
         onClick={handleReset}
-        className="shrink-0 h-7 px-2.5 rounded-control border border-canvas-deep bg-canvas-warm hover:bg-canvas-deep/40 text-ink-soft hover:text-ink text-[0.75rem] font-body inline-flex items-center gap-1 transition-colors"
+        className="shrink-0 h-7 px-2.5 rounded-control border border-canvas-deep bg-canvas-warm hover:bg-canvas-deep/40 text-ink-soft hover:text-ink text-[length:var(--fs-ui)] leading-[1.2] font-body inline-flex items-center gap-1 transition-colors"
       >
-        {done ? <Check size={12} className="text-success" /> : <RotateCcw size={12} />}
+        {done ? <Check size={14} className="text-success" /> : <RotateCcw size={14} />}
         <span>{done ? '已重置' : '重置列宽'}</span>
       </button>
     </div>
@@ -1261,10 +1261,10 @@ function HomeMinimalToggle() {
       onClick={() => setHideHomeUsage(!hideHomeUsage)}
       className="w-full flex items-center gap-2 py-1 text-left"
     >
-      <EyeOff size={12} className="text-ink-muted shrink-0" />
+      <EyeOff size={14} className="text-ink-muted shrink-0" />
       <div className="min-w-0 flex-1">
-        <div className="text-[0.75rem] text-ink font-body font-medium">简洁首页</div>
-        <div className="text-[0.75rem] text-ink-faint font-body leading-tight">隐藏首页热力图与用量概览，只保留问候语与输入框，避免遮挡皮肤背景形象</div>
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium">简洁首页</div>
+        <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-tight">隐藏首页热力图与用量概览，只保留问候语与输入框，避免遮挡皮肤背景形象</div>
       </div>
       <span className={`shrink-0 w-8 h-[18px] rounded-full transition-colors relative ${hideHomeUsage ? 'bg-accent' : 'bg-canvas-sunken'}`}>
         <span className={`absolute top-[2px] w-[14px] h-[14px] rounded-full bg-white shadow transition-all ${hideHomeUsage ? 'left-[16px]' : 'left-[2px]'}`} />
@@ -1288,9 +1288,9 @@ function LoadingStylePicker() {
   return (
     <div className="space-y-1.5">
       <div className="flex items-center gap-2">
-        <Loader2 size={12} className="text-ink-muted" />
-        <span className="text-[0.75rem] text-ink font-body font-medium">加载动画</span>
-        <span className="ml-auto text-[0.75rem] text-ink-faint font-body">AI 思考时的指示样式</span>
+        <Loader2 size={14} className="text-ink-muted" />
+        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium">加载动画</span>
+        <span className="ml-auto text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">AI 思考时的指示样式</span>
       </div>
       <div role="radiogroup" aria-label="加载动画样式" className="grid grid-cols-4 gap-1.5 max-h-[220px] overflow-y-auto pr-0.5">
         {LOADING_OPTIONS.map((opt) => {
@@ -1300,14 +1300,14 @@ function LoadingStylePicker() {
               role="radio" aria-checked={active ? 'true' : 'false'} data-loading-option={opt.id}
               className={`flex flex-col items-center gap-1 px-1 py-2 rounded-lg border transition-all hover:bg-canvas-warm ${active ? 'border-accent ring-1 ring-accent/40 bg-accent/8' : 'border-canvas-deep'}`}>
               <span className="h-6 flex items-center justify-center text-accent"><LoadingMark size={20} variant={opt.id} /></span>
-              <span className="text-[0.75rem] text-ink-faint font-body leading-none truncate max-w-full">{opt.label}</span>
+              <span className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-[1.2] truncate max-w-full">{opt.label}</span>
             </button>
           );
         })}
       </div>
       <div className="flex items-center gap-2 pt-1">
-        <span className="text-[0.75rem] text-ink font-body font-medium">转速</span>
-        <span className="ml-auto text-[0.75rem] text-ink-faint font-body">随机与旋转类动画的速度</span>
+        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body font-medium">转速</span>
+        <span className="ml-auto text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">随机与旋转类动画的速度</span>
       </div>
       <div role="radiogroup" aria-label="加载动画转速" className="grid grid-cols-3 gap-1.5">
         {LOADING_SPEED_OPTIONS.map((opt) => {
@@ -1315,7 +1315,7 @@ function LoadingStylePicker() {
           return (
             <button key={opt.id} onClick={() => setLoadingSpeed(opt.id)}
               role="radio" aria-checked={active ? 'true' : 'false'} data-loading-speed={opt.id}
-              className={`px-1 py-1.5 rounded-lg border text-[0.75rem] font-body transition-all hover:bg-canvas-warm ${active ? 'border-accent ring-1 ring-accent/40 bg-accent/8 text-ink' : 'border-canvas-deep text-ink-muted'}`}>{opt.label}</button>
+              className={`px-1 py-1.5 rounded-lg border text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body transition-all hover:bg-canvas-warm ${active ? 'border-accent ring-1 ring-accent/40 bg-accent/8 text-ink' : 'border-canvas-deep text-ink-muted'}`}>{opt.label}</button>
           );
         })}
       </div>
@@ -1851,7 +1851,7 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
           aria-haspopup="listbox"
           aria-expanded={open}
           title={titleText}
-          className="cgui-breadcrumb-parent text-[0.8125rem] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-full inline-flex items-center gap-0.5 min-w-0"
+          className="cgui-breadcrumb-parent text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-full inline-flex items-center gap-0.5 min-w-0"
         >
           <span className="truncate">{label}</span>
         </button>
@@ -1863,7 +1863,7 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
           aria-haspopup="listbox"
           aria-expanded={open}
           title={titleText}
-          className="h-7 px-2 rounded-control cg-hover text-[0.8125rem] font-body text-ink flex items-center gap-1.5 min-w-0 transition-colors"
+          className="h-7 px-2 rounded-control cg-hover text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink flex items-center gap-1.5 min-w-0 transition-colors"
         >
           <FolderOpen size={16} className="text-ink-muted shrink-0" />
           <span className="ctrl-label truncate max-w-[140px]">{label}</span>
@@ -1878,11 +1878,11 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
         align="left"
         className="w-72 max-w-[calc(var(--app-w,100vw)-1.5rem)] py-1 max-h-[min(60vh,calc(var(--app-h,100dvh)-6rem))] flex flex-col overflow-hidden"
       >
-        <div className="px-3 py-1.5 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep/60 shrink-0">
+        <div className="px-3 py-1.5 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body border-b border-canvas-deep/60 shrink-0">
           切换工作区 / Worktree
         </div>
         {softError && (
-          <div className="px-3 py-1.5 text-[0.75rem] text-warning bg-warning/10 border-b border-canvas-deep/60 flex items-center justify-between gap-2 shrink-0 font-body">
+          <div className="px-3 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-warning bg-warning/10 border-b border-canvas-deep/60 flex items-center justify-between gap-2 shrink-0 font-body">
             <span className="truncate">隐藏列表同步失败，已按上次缓存过滤</span>
             <button
               type="button"
@@ -1895,23 +1895,23 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
         )}
         <div role="listbox" aria-label="切换工作区" className="overflow-y-auto flex-1 py-0.5">
           {waitingHydration ? (
-            <div data-testid="topbar-workspace-loading" className="px-3 py-2.5 text-[0.75rem] text-ink-faint font-body">
+            <div data-testid="topbar-workspace-loading" className="px-3 py-2.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
               正在加载工作区…
             </div>
           ) : hardError ? (
-            <div data-testid="topbar-workspace-error" className="px-3 py-2.5 space-y-2 text-[0.75rem] font-body">
+            <div data-testid="topbar-workspace-error" className="px-3 py-2.5 space-y-2 text-[length:var(--fs-ui)] leading-[1.2] font-body">
               <div className="text-error">隐藏列表加载失败，无法确认隐藏目录</div>
               <button
                 type="button"
                 data-testid="topbar-workspace-retry"
                 onClick={() => void hydrateHiddenProjects(true)}
-                className="px-2.5 py-1 rounded-control bg-accent text-on-accent text-[0.75rem] font-medium hover:opacity-90 transition-opacity"
+                className="px-2.5 py-1 rounded-control bg-accent text-on-accent text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium hover:opacity-90 transition-opacity"
               >
                 重试
               </button>
             </div>
           ) : visible.length === 0 ? (
-            <div className="px-3 py-2 text-[0.75rem] text-ink-faint font-body">
+            <div className="px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
               {projects.length > 0 ? '所有工作区已隐藏，可在侧栏取消隐藏' : '暂无工作区'}
             </div>
           ) : visible.map((p) => {
@@ -1924,11 +1924,11 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
                 aria-selected={active}
                 onClick={() => pickProject(p)}
                 title={formatPath(p.path)}
-                className={`w-full text-left px-3 py-1.5 text-[0.8125rem] font-body flex items-center justify-between gap-2 hover:bg-canvas-warm transition-colors ${active ? 'bg-accent/10 text-accent font-medium' : 'text-ink-soft'}`}
+                className={`w-full text-left px-3 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body flex items-center justify-between gap-2 hover:bg-canvas-warm transition-colors ${active ? 'bg-accent/10 text-accent font-medium' : 'text-ink-soft'}`}
               >
                 <span className="min-w-0 flex-1 truncate font-body">{formatPathShort(p.path)}</span>
-                {p.isWorktree && <GitBranch size={12} className="shrink-0 text-accent" title="独立分支工作树" />}
-                {active && <Check size={12} className="shrink-0 text-accent" />}
+                {p.isWorktree && <GitBranch size={14} className="shrink-0 text-accent" title="独立分支工作树" />}
+                {active && <Check size={14} className="shrink-0 text-accent" />}
               </button>
             );
           })}
@@ -1936,7 +1936,7 @@ function TopbarWorkspacePicker({ variant = 'topbar', overrideLabel = '', overrid
         <button
           type="button"
           onClick={browseProject}
-          className="w-full text-left px-3 py-1.5 text-[0.8125rem] font-body text-accent hover:bg-canvas-warm border-t border-canvas-deep/60 shrink-0"
+          className="w-full text-left px-3 py-1.5 text-[length:var(--fs-ui)] leading-[1.2] font-body text-accent hover:bg-canvas-warm border-t border-canvas-deep/60 shrink-0"
         >
           + 浏览新文件夹…
         </button>
@@ -2272,7 +2272,7 @@ function MainLayout({ sidebarCollapsed, selectedProject, rightPanel, setRightPan
                   data-tour="sidebar-new-session"
                   onClick={() => onNewChat?.()}
                   title={isMacPlatform ? '新建对话 (⌘N)' : '新建对话 (Ctrl+N)'}
-                  className="w-full min-h-[calc(var(--row-h)+4px)] px-3 py-1.5 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[length:var(--fs-prose)] font-medium font-body flex items-center gap-2.5 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
+                  className="w-full min-h-[calc(var(--row-h)+4px)] px-3 py-1.5 rounded-control border border-canvas-deep bg-[var(--cgui-surface-elevated)] hover:bg-canvas-warm text-ink text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium font-body flex items-center gap-2.5 text-left transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)]"
                 >
                   <Plus size={16} className="shrink-0 text-ink-soft" />
                   <span className="truncate">新建对话</span>
@@ -2909,7 +2909,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
             >
               {!soloPane && !hasSession && (
                 <div data-testid="pane-header" className="h-[35px] min-h-[35px] rounded-none flex items-center justify-between px-2.5 bg-canvas-warm/70 border-b border-canvas-deep shrink-0 z-20">
-                  <span className={`text-[0.75rem] font-body ${focused ? 'text-accent font-medium' : 'text-ink-faint'}`}>
+                  <span className={`text-[length:var(--fs-ui)] leading-[1.2] font-body ${focused ? 'text-accent font-medium' : 'text-ink-faint'}`}>
                     #{i + 1}{focused ? ' · 当前' : ''}
                   </span>
                   <button
@@ -2920,7 +2920,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
                     title="关闭此分屏（不结束会话 / 不杀进程）"
                     aria-label="关闭此分屏"
                   >
-                    <X size={12} />
+                    <X size={14} />
                   </button>
                 </div>
               )}
@@ -2933,7 +2933,7 @@ function SplitMain({ activeTabIndex, setActiveTabIndex, visiblePaneIndices = nul
                     <div className="w-12 h-12 rounded-panel glass-thin flex items-center justify-center mx-auto mb-3">
                       <Layers size={20} className="text-accent" />
                     </div>
-                    <p className="text-[0.8125rem] text-ink-muted font-body">点左侧任一会话填入本分屏（先点此栏选中）</p>
+                    <p className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body">点左侧任一会话填入本分屏（先点此栏选中）</p>
                   </div>
                 </div>
               )}
@@ -3028,7 +3028,7 @@ function RightPanel({ panelId, onClose, width, isOverlay = false, isExpanded = f
       <div className="cgui-stage-body flex-1 min-h-0 flex flex-col overflow-hidden">
         <React.Suspense
           fallback={(
-            <div className="h-full flex items-center justify-center gap-1.5 text-xs text-ink-faint font-body">
+            <div className="h-full flex items-center justify-center gap-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
               <Loader2 size={14} className="animate-spin" />
               <span>加载面板中…</span>
             </div>
@@ -3071,7 +3071,7 @@ export function GlobalSearchResults({ q, onPick }) {
   if (q.length < 2) return null;
   return (
     <div className="px-2 stagger">
-      <div className="px-2 py-1.5 text-[0.75rem] text-ink-faint uppercase tracking-widest font-body flex items-center justify-between">
+      <div className="px-2 py-1.5 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-widest font-body flex items-center justify-between">
         <span>消息匹配</span>
         <span className="text-ink-ghost font-mono">{loading ? '…' : hits.length}{truncated ? '+' : ''}</span>
       </div>
@@ -3080,13 +3080,13 @@ export function GlobalSearchResults({ q, onPick }) {
           className="sidebar-item w-full text-left px-3 py-2 rounded-lg mb-0.5 animate-slide-in">
           <div className="flex items-center gap-2 mb-0.5">
             <span className={`chip ${h.role === 'user' ? 'chip-accent' : ''}`}>{h.role}</span>
-            <span className="text-[0.75rem] text-ink-ghost font-mono truncate">{h.sessionId.slice(0, 8)}</span>
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost font-mono truncate">{h.sessionId.slice(0, 8)}</span>
           </div>
-          <p className="text-[0.8125rem] text-ink-soft font-body leading-snug line-clamp-2">{h.snippet}</p>
+          <p className="text-[length:var(--fs-ui)] text-ink-soft font-body leading-snug line-clamp-2">{h.snippet}</p>
         </button>
       ))}
       {!loading && hits.length === 0 && (
-        <p className="px-3 py-4 text-[0.8125rem] text-ink-faint text-center font-body">没有匹配</p>
+        <p className="px-3 py-4 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint text-center font-body">没有匹配</p>
       )}
     </div>
   );
@@ -3157,9 +3157,9 @@ export function StatusDot({ running, lastActivity, className = '' }) {
     const id = setTimeout(() => bumpExpired((n) => n + 1), left + 50);
     return () => clearTimeout(id);
   }, [running, t]);
-  if (running) return <Loader2 size={11} className={`text-accent animate-spin shrink-0 ${className}`} />;
+  if (running) return <Loader2 size={14} className={`text-accent animate-spin shrink-0 ${className}`} />;
   if (Number.isFinite(t) && Date.now() - t < RUNNING_DONE_WINDOW_MS)
-    return <CheckCircle2 size={11} className={`text-success shrink-0 ${className}`} />;
+    return <CheckCircle2 size={14} className={`text-success shrink-0 ${className}`} />;
   return null;
 }
 
@@ -3184,7 +3184,7 @@ export function DeleteButton({ onConfirm, onArmedChange }) {
     return (
       <button
         onClick={(e) => { e.stopPropagation(); disarm(); onConfirm(); }}
-        className="px-1.5 py-1 rounded bg-red-600 text-white text-[0.75rem] font-body leading-none hover:bg-red-700"
+        className="px-1.5 py-1 rounded bg-red-600 text-white text-[length:var(--fs-ui)] font-body leading-[1.2] hover:bg-red-700"
         title="再次点击确认删除"
       >确认</button>
     );
@@ -3199,7 +3199,7 @@ export function DeleteButton({ onConfirm, onArmedChange }) {
       className="p-1 rounded hover:bg-[var(--cg-err-bg)]"
       title="删除本地会话历史（点击后再点确认）"
     >
-      <Trash2 size={12} className="text-ink-faint hover:text-[var(--cg-err-ink)]" />
+      <Trash2 size={14} className="text-ink-faint hover:text-[var(--cg-err-ink)]" />
     </button>
   );
 }
@@ -3303,7 +3303,7 @@ export const SessionItem = React.memo(function SessionItem({
             }}
             onBlur={saveRename}
             placeholder="自定义标题（清空恢复默认）"
-            className="w-full bg-canvas border border-accent/40 rounded-md px-2 py-1 text-[0.8125rem] text-ink font-body focus:outline-none focus:ring-2 focus:ring-accent/30"
+            className="w-full bg-canvas border border-accent/40 rounded-md px-2 py-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink font-body focus:outline-none focus:ring-2 focus:ring-accent/30"
           />
         </div>
       ) : (
@@ -3344,22 +3344,22 @@ export const SessionItem = React.memo(function SessionItem({
               className={`absolute left-2 top-1/2 -translate-y-1/2 z-10 p-0.5 rounded bg-canvas-warm flex items-center justify-center transition-opacity ${expanded ? '' : 'md:opacity-0 md:group-hover:opacity-100'}`}
               title={expanded ? '收起支线与子任务' : '展开支线与子任务'}
             >
-              <ChevronRight size={12} className={`text-ink-faint transition-transform ${expanded ? 'rotate-90' : ''}`} />
+              <ChevronRight size={14} className={`text-ink-faint transition-transform ${expanded ? 'rotate-90' : ''}`} />
             </button>
           )}
           {selMode ? (
-            <SelCheckbox checked={checked} size={13} decorative />
+            <SelCheckbox checked={checked} size={14} decorative />
           ) : (
             <SessionRowStatus sessionId={session.sessionId} running={running} isSelected={isSelected} />
           )}
-          <span className={`text-[0.8125rem] truncate font-body min-w-0 ${isSelected ? 'font-medium text-ink' : 'font-normal text-ink-muted'}`}>
+          <span className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] truncate font-body min-w-0 ${isSelected ? 'font-medium text-ink' : 'font-normal text-ink-muted'}`}>
             {resolveSessionTitle(session, customTitle, autoTitle) || '(空会话)'}
           </span>
           {hasSideBranches && (
             <span
               data-testid="session-side-branch-badge"
               title={`包含 ${childSideBranches.length} 条支线会话`}
-              className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-accent/12 text-accent text-[0.75rem] font-mono tabular-nums shrink-0"
+              className="inline-flex items-center gap-1 px-1.5 py-px rounded-full bg-accent/12 text-accent text-[length:var(--fs-meta)] leading-[1.2] font-mono tabular-nums shrink-0"
             >
               {hasCollapsedBranchAlert && <span className="w-1.5 h-1.5 rounded-full bg-accent animate-pulse shrink-0" />}
               <span>{childSideBranches.length}</span>
@@ -3367,7 +3367,7 @@ export const SessionItem = React.memo(function SessionItem({
           )}
           {archivedParentBranch && (
             <span
-              className="inline-flex items-center px-1.5 py-px rounded bg-amber-500/12 text-amber-700 text-[0.75rem] font-body shrink-0"
+              className="inline-flex items-center px-1.5 py-px rounded bg-amber-500/12 text-amber-700 text-[length:var(--fs-meta)] leading-[1.2] font-body shrink-0"
               title="所属主会话已归档，该活跃支线独立显示"
             >
               来自已归档主会话
@@ -3375,23 +3375,23 @@ export const SessionItem = React.memo(function SessionItem({
           )}
           {session.worktreeBranch && (
             <span
-              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-[0.75rem] font-mono text-ink-muted max-w-[96px] truncate shrink-0"
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-canvas-warm border border-canvas-deep text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink-muted max-w-[96px] truncate shrink-0"
               title={`Worktree 分支：${session.worktreeBranch}`}
             >
-              <GitBranch size={9} className="text-accent shrink-0" />
+              <GitBranch size={14} className="text-accent shrink-0" />
               <span className="truncate">{session.worktreeBranch}</span>
             </span>
           )}
           {projectLabel && (
-            <span className="text-[0.75rem] text-ink-faint truncate max-w-[38%] shrink-0 font-body" title={projectLabel}>
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint truncate max-w-[38%] shrink-0 font-body" title={projectLabel}>
               {projectLabel}
             </span>
           )}
-          {pinned && <Pin size={9} className="text-accent fill-accent shrink-0" />}
+          {pinned && <Pin size={14} className="text-accent fill-accent shrink-0" />}
           {xsUnread > 0 && (
             <span className="ml-auto shrink-0 flex items-center" title={`${xsUnread} 条跨会话消息待处理`}>
-              <span className="inline-flex items-center gap-0.5 px-1 rounded-full bg-accent/12 text-accent text-[0.75rem] leading-4 font-body">
-                <CornerLeftUp size={9} className="shrink-0" />
+              <span className="inline-flex items-center gap-0.5 px-1 rounded-full bg-accent/12 text-accent text-[length:var(--fs-meta)] leading-[1.2] font-body">
+                <CornerLeftUp size={14} className="shrink-0" />
                 <span data-testid="xs-unread" className="tabular-nums">{xsUnread}</span>
               </span>
             </span>
@@ -3402,7 +3402,7 @@ export const SessionItem = React.memo(function SessionItem({
             return (
               <span
                 data-testid="session-row-time"
-                className={`text-[0.75rem] text-ink-faint tabular-nums shrink-0 font-body transition-opacity ${
+                className={`text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint tabular-nums shrink-0 font-body transition-opacity ${
                   xsUnread > 0 ? '' : 'ml-auto'
                 } ${
                   menuOpen
@@ -3441,7 +3441,7 @@ export const SessionItem = React.memo(function SessionItem({
               title={isArchived ? '取消归档' : '归档对话'}
               className="hidden md:inline-flex items-center justify-center w-6 h-6 rounded-md text-ink-muted hover:text-ink hover:bg-canvas-deep/60 transition-colors shrink-0"
             >
-              {isArchived ? <ArchiveRestore size={13} /> : <ArchiveBoxDown size={13} />}
+              {isArchived ? <ArchiveRestore size={14} /> : <ArchiveBoxDown size={14} />}
             </button>
             <button
               type="button"
@@ -3461,7 +3461,7 @@ export const SessionItem = React.memo(function SessionItem({
               title="删除会话"
               className="hidden md:inline-flex items-center justify-center w-6 h-6 rounded-md text-ink-muted hover:text-error hover:bg-error-subtle/60 transition-colors shrink-0"
             >
-              <Trash2 size={13} />
+              <Trash2 size={14} />
             </button>
             <button
               type="button"
@@ -3475,17 +3475,17 @@ export const SessionItem = React.memo(function SessionItem({
               className={`inline-flex items-center justify-center w-6 h-6 rounded-md hover:bg-canvas-deep/60 transition-colors shrink-0 ${menuOpen ? 'bg-canvas-deep/60' : ''}`}
               title="更多操作"
             >
-              <MoreVertical size={13} className="text-ink-muted" />
+              <MoreVertical size={14} className="text-ink-muted" />
             </button>
             <AnchoredPopover anchorRef={menuBtnRef} open={menuOpen} onRequestClose={() => setMenuOpen(false)} drop="down" align="right" gap={4} clampSelector=".sidebar-flank" topAlignRef={rowRef} className="w-44 py-1" data-testid="session-actions-menu">
               {(() => {
                 const isMobileMenu = typeof window !== 'undefined' && window.innerWidth < 768;
                 const items = [
-                  { act: 'pin', icon: <Pin size={12} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />, label: pinned ? '取消置顶' : '置顶到列表最前', disabled: isDraft, run: () => onTogglePin?.(session) },
-                  { act: 'rename', icon: <Pencil size={12} className="text-ink-faint" />, label: '重命名', disabled: isDraft, run: () => startRename() },
+                  { act: 'pin', icon: <Pin size={14} className={pinned ? 'text-accent fill-accent' : 'text-ink-faint'} />, label: pinned ? '取消置顶' : '置顶到列表最前', disabled: isDraft, run: () => onTogglePin?.(session) },
+                  { act: 'rename', icon: <Pencil size={14} className="text-ink-faint" />, label: '重命名', disabled: isDraft, run: () => startRename() },
                   {
                     act: 'unread',
-                    icon: isUnread ? <CheckCircle2 size={12} className="text-accent" /> : <Circle size={12} className="text-ink-faint" />,
+                    icon: isUnread ? <CheckCircle2 size={14} className="text-accent" /> : <Circle size={14} className="text-ink-faint" />,
                     label: isUnread ? '标记为已读' : '标记为未读',
                     disabled: isDraft || (running && !isUnread),
                     run: () => {
@@ -3498,10 +3498,10 @@ export const SessionItem = React.memo(function SessionItem({
                       }
                     },
                   },
-                  { act: 'split', icon: <Columns2 size={12} className="text-ink-faint" />, label: '分屏打开', disabled: isDraft, vis: 'hidden md:flex', run: () => onOpenSplit?.(session) },
-                  { act: 'side-branch', icon: <GitBranch size={12} className={creatingBranch ? 'text-accent animate-spin' : 'text-accent/80'} />, label: '新建支线会话', disabled: isDraft || creatingBranch, run: () => onCreateSideBranch?.(session) },
-                  { act: 'fork', icon: <GitBranch size={12} className={forking ? 'text-accent animate-spin' : 'text-ink-faint'} />, label: '分支会话', disabled: forking, run: () => onFork(session) },
-                  ...(isMobileMenu ? [{ act: 'archive', icon: isArchived ? <ArchiveRestore size={12} className="text-accent" /> : <ArchiveBoxDown size={12} className="text-ink-faint" />, label: isArchived ? '取消归档' : '收纳到归档页', vis: 'flex md:hidden', run: () => onArchive(session) }] : []),
+                  { act: 'split', icon: <Columns2 size={14} className="text-ink-faint" />, label: '分屏打开', disabled: isDraft, vis: 'hidden md:flex', run: () => onOpenSplit?.(session) },
+                  { act: 'side-branch', icon: <GitBranch size={14} className={creatingBranch ? 'text-accent animate-spin' : 'text-accent/80'} />, label: '新建支线会话', disabled: isDraft || creatingBranch, run: () => onCreateSideBranch?.(session) },
+                  { act: 'fork', icon: <GitBranch size={14} className={forking ? 'text-accent animate-spin' : 'text-ink-faint'} />, label: '分支会话', disabled: forking, run: () => onFork(session) },
+                  ...(isMobileMenu ? [{ act: 'archive', icon: isArchived ? <ArchiveRestore size={14} className="text-accent" /> : <ArchiveBoxDown size={14} className="text-ink-faint" />, label: isArchived ? '取消归档' : '收纳到归档页', vis: 'flex md:hidden', run: () => onArchive(session) }] : []),
                 ];
                 return (
                   <>
@@ -3513,7 +3513,7 @@ export const SessionItem = React.memo(function SessionItem({
                         data-testid={`session-actions-${it.act}`}
                         disabled={it.disabled}
                         onClick={(e) => { e.stopPropagation(); setMenuOpen(false); it.run(); }}
-                        className={`w-full ${it.vis || 'flex'} items-center gap-2 px-2.5 py-1.5 text-left text-[0.8125rem] text-ink-soft font-body hover:bg-canvas-warm disabled:opacity-40 transition-colors`}
+                        className={`w-full ${it.vis || 'flex'} items-center gap-2 px-2.5 py-1.5 text-left text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-body hover:bg-canvas-warm disabled:opacity-40 transition-colors`}
                       >
                         {it.icon}{it.label}
                       </button>
@@ -3529,9 +3529,9 @@ export const SessionItem = React.memo(function SessionItem({
                           const ok = await confirmDialog('删除该会话的本地历史记录？操作不可恢复。', { danger: true, confirmText: '删除', detail: deleteDetailText });
                           if (ok) onDelete(session);
                         }}
-                        className="w-full flex md:hidden items-center gap-2 px-2.5 py-1.5 text-left text-[0.8125rem] text-error font-body hover:bg-error-subtle/60 border-t border-canvas-deep/40 mt-1 pt-1.5 transition-colors"
+                        className="w-full flex md:hidden items-center gap-2 px-2.5 py-1.5 text-left text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error font-body hover:bg-error-subtle/60 border-t border-canvas-deep/40 mt-1 pt-1.5 transition-colors"
                       >
-                        <Trash2 size={12} />删除会话
+                        <Trash2 size={14} />删除会话
                       </button>
                     )}
                   </>
@@ -3649,18 +3649,18 @@ function EmptyState({ tabIndex = 0 }) {
         {hasProject ? (
           <>
             <h3 className="text-[1.375rem] font-display font-semibold text-ink mb-1.5 tracking-tight">选择一个会话</h3>
-            <p className="text-[0.8125rem] text-ink-muted font-body">从左侧会话列表选一条历史记录，或直接开始新会话</p>
+            <p className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted font-body">从左侧会话列表选一条历史记录，或直接开始新会话</p>
             <button onClick={newSession}
-              className="mt-5 px-4 py-2 rounded-full bg-accent text-on-accent text-[0.8125rem] font-body hover:bg-accent/90 transition-colors">
+              className="mt-5 px-4 py-2 rounded-full bg-accent text-on-accent text-[length:var(--fs-ui)] leading-[1.2] font-body hover:bg-accent/90 transition-colors">
               新建会话
             </button>
           </>
         ) : (
           <>
             <h3 className="text-[1.375rem] font-display font-semibold text-ink mb-1.5 tracking-tight">添加一个工作区开始</h3>
-            <p className="text-[0.8125rem] text-ink-muted font-body">选择一个本地文件夹作为工作区，会话将在其中进行</p>
+            <p className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted font-body">选择一个本地文件夹作为工作区，会话将在其中进行</p>
             <button onClick={addProject}
-              className="mt-5 px-4 py-2 rounded-full bg-accent text-on-accent text-[0.8125rem] font-body hover:bg-accent/90 transition-colors">
+              className="mt-5 px-4 py-2 rounded-full bg-accent text-on-accent text-[length:var(--fs-ui)] leading-[1.2] font-body hover:bg-accent/90 transition-colors">
               添加工作区文件夹
             </button>
           </>
@@ -4449,7 +4449,7 @@ function HomeState({ tabIndex = 0 }) {
       data-cgui="home"
       data-testid="home-focus-shell"
       onScroll={handleHomeShellScroll}
-      className="cgui-home-scroll-shell flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col items-center px-6 pb-10"
+      className="cgui-home-scroll-shell flex-1 min-h-0 overflow-y-auto overflow-x-hidden flex flex-col items-center pb-10"
     >
       <div
         ref={homeStageRef}
@@ -4459,9 +4459,8 @@ function HomeState({ tabIndex = 0 }) {
           marginRight: 'auto',
           marginBottom: 0,
           paddingBottom: '12px',
-          maxWidth: 'var(--cgui-dim-home-col-w, 720px)',
         }}
-        className="w-full relative flex flex-col items-center shrink-0"
+        className="cgui-home-stage w-full relative flex flex-col items-center shrink-0"
       >
         {/* 左右对称列宽拖拽轨道（480–1040px，双击复位 680px） */}
         <div
@@ -4505,12 +4504,12 @@ function HomeState({ tabIndex = 0 }) {
 
         {/* r26-B1:上次没发出去的排队消息(孤儿 draft 队列)。 */}
         {orphanEntries.length > 0 && (
-          <div className="w-full mb-3 rounded-lg border cg-tone-warn px-3 py-2 text-[0.8125rem] font-body">
+          <div className="w-full mb-3 rounded-lg border cg-tone-warn px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
             <div className="flex items-center gap-2 mb-1">
               <span className="flex-1 min-w-0">上次有 {orphanEntries.length} 条未发出的排队消息</span>
               <button
                 onClick={() => useStore.getState().discardOrphanDraftQueuesFor(project?.hash)}
-                className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[0.75rem] shrink-0"
+                className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[length:var(--fs-ui)] leading-[1.2] shrink-0"
               >全部丢弃</button>
             </div>
             {orphanEntries.map(({ queueKey, item, rowKey }) => {
@@ -4520,11 +4519,11 @@ function HomeState({ tabIndex = 0 }) {
                 <span className="flex-1 min-w-0 truncate" title={item?.text || item?.opts?.displayText || ''}>{label}</span>
                 <button
                   onClick={() => fillOrphan(queueKey, item)}
-                  className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[0.75rem] font-medium shrink-0"
+                  className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[length:var(--fs-ui)] leading-[1.2] font-medium shrink-0"
                 >填入输入框</button>
                 <button
                   onClick={() => useStore.getState().takeOrphanDraftMessage(queueKey, item?.queueId)}
-                  className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[0.75rem] shrink-0"
+                  className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[length:var(--fs-ui)] leading-[1.2] shrink-0"
                 >丢弃</button>
               </div>
               );
@@ -4539,20 +4538,20 @@ function HomeState({ tabIndex = 0 }) {
             onRetry={(attachment) => uploadHomeAttachment(attachment.file, attachment.id)}
           />
           {attachmentError && (
-            <div data-testid="attachment-error" role="alert" className="w-full mb-2 px-2 text-[0.75rem] text-error font-body leading-snug">
+            <div data-testid="attachment-error" role="alert" className="w-full mb-2 px-2 text-[length:var(--fs-ui)] text-error font-body leading-snug">
               {attachmentError}
             </div>
           )}
           {wtError && (
-            <div role="alert" aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-err px-2.5 py-1.5 text-[0.75rem] font-body leading-snug flex items-start justify-between gap-2">
+            <div role="alert" aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-err px-2.5 py-1.5 text-[length:var(--fs-ui)] font-body leading-snug flex items-start justify-between gap-2">
               <span className="break-words">{wtError}</span>
               <button type="button" onClick={() => setWtError('')} aria-label="关闭错误提示" className="shrink-0 opacity-70 hover:opacity-100">
-                <X size={12} />
+                <X size={14} />
               </button>
             </div>
           )}
           {wtNotice && (
-            <div aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-warn px-2.5 py-1.5 text-[0.75rem] font-body leading-snug">
+            <div aria-live="polite" className="w-full mb-2 rounded-md border cg-tone-warn px-2.5 py-1.5 text-[length:var(--fs-ui)] font-body leading-snug">
               {wtNotice}
             </div>
           )}
@@ -4615,13 +4614,13 @@ function HomeState({ tabIndex = 0 }) {
               type="button"
               data-testid="home-attachment-add"
               onClick={() => homeFileInputRef.current?.click()}
-              className="shrink-0 h-7 w-7 rounded-md cg-hover text-ink-muted hover:text-accent flex items-center justify-center transition-colors"
+              className="shrink-0 h-[28px] w-[28px] rounded-md cg-hover text-ink-muted hover:text-accent flex items-center justify-center transition-colors"
               title="添加附件（可多选）"
               aria-label="添加附件"
             >
-              <Paperclip size={13} className="shrink-0" />
+              <Paperclip size={16} className="shrink-0" />
             </button>
-            <div ref={projBtnRef} className="relative min-w-0">
+            <div ref={projBtnRef} className="cgui-home-project-wrap relative min-w-0">
               <button
                 ref={projTriggerRef}
                 data-testid="project-selector"
@@ -4634,12 +4633,12 @@ function HomeState({ tabIndex = 0 }) {
                     openProjectListbox(event.key);
                   }
                 }}
-                className="flex w-full items-center gap-1 px-1.5 py-1 rounded-md border border-canvas-deep/70 hover:bg-canvas-warm text-[0.8125rem] text-ink-soft font-body min-w-0 max-w-full overflow-hidden transition-colors"
+                className="flex w-full items-center gap-1 px-1.5 py-1 rounded-md border border-canvas-deep/70 hover:bg-canvas-warm text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body min-w-0 max-w-full overflow-hidden transition-colors"
                 title={project ? formatPath(project.path) : '选择工作区'}
               >
-                <FolderOpen size={12} className="text-ink-faint shrink-0" />
-                <span className="truncate min-w-0 max-w-[148px]">{project ? formatPathShort(project.path) : '选择工作区'}</span>
-                <ChevronDown size={11} className="ctrl-caret text-ink-faint shrink-0" />
+                <FolderOpen size={14} className="text-ink-faint shrink-0" />
+                <span className="truncate min-w-0 flex-1 text-left">{project ? formatPathShort(project.path) : '选择工作区'}</span>
+                <ChevronDown size={14} className="ctrl-caret text-ink-faint shrink-0" />
               </button>
               <AnchoredPopover anchorRef={projBtnRef} open={projOpen}
                 onRequestClose={(reason) => closeProjectListbox(reason === 'escape')}
@@ -4655,26 +4654,27 @@ function HomeState({ tabIndex = 0 }) {
                       tabIndex={activeProjectIndex === index ? 0 : -1}
                       onFocus={() => setActiveProjectIndex(index)}
                       onClick={() => selectProjectIndex(index)}
-                      className={`w-full text-left px-2.5 py-1.5 text-[0.8125rem] font-body truncate hover:bg-canvas-warm ${project?.hash === p.hash ? 'text-accent' : 'text-ink-soft'}`}
+                      className={`w-full text-left px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body truncate hover:bg-canvas-warm ${project?.hash === p.hash ? 'text-accent' : 'text-ink-soft'}`}
                       title={formatPath(p.path)}
                     >
                       {formatPathShort(p.path)}
                     </button>
                   ))}
                 </div>
-                <button onClick={browse} className="w-full text-left px-2.5 py-1.5 text-[0.8125rem] font-body text-accent hover:bg-canvas-warm border-t border-canvas-deep/40 mt-1 pt-1.5">
+                <button onClick={browse} className="w-full text-left px-2.5 py-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-accent hover:bg-canvas-warm border-t border-canvas-deep/40 mt-1 pt-1.5">
                   浏览新文件夹…
                 </button>
               </AnchoredPopover>
             </div>
             {project && !isHomeNotGit && (
-              <div ref={wtMenuBtnRef} className="relative shrink-0">
+              <div ref={wtMenuBtnRef} className="cgui-home-worktree-wrap relative shrink-0">
                 <button
                   type="button"
                   data-testid="home-worktree-toggle"
                   aria-haspopup="dialog"
                   aria-expanded={wtMenuOpen}
                   aria-pressed={effectiveIsolate}
+                  aria-label={isCurrentWorktree ? '已在独立分支' : (effectiveIsolate ? '独立分支' : '本地直改')}
                   disabled={isCurrentWorktree || isHomeRestricted || wtCreating}
                   onClick={() => { setWtError(''); setWtMenuOpen((v) => !v); }}
                   title={
@@ -4684,17 +4684,17 @@ function HomeState({ tabIndex = 0 }) {
                         ? '公网受限模式仅允许本地直改'
                         : (effectiveIsolate ? '在独立分支工作树中隔离运行' : '在当前目录直接修改')
                   }
-                  className={`shrink-0 h-7 px-1.5 rounded-md border text-[length:var(--fs-meta)] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                  className={`shrink-0 h-[28px] px-1.5 rounded-md border text-[length:var(--fs-ui)] leading-[1.2] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                     effectiveIsolate
                       ? 'border-accent bg-accent/12 text-accent'
                       : 'border-canvas-deep/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
                   }`}
                 >
                   <GitBranch size={14} className="shrink-0" />
-                  <span className="whitespace-nowrap">
+                  <span className="ctrl-label cgui-worktree-label whitespace-nowrap">
                     {isCurrentWorktree ? '已在独立分支' : (effectiveIsolate ? '独立分支' : '本地直改')}
                   </span>
-                  {!isCurrentWorktree && <ChevronDown size={11} className="ctrl-caret opacity-70 shrink-0" />}
+                  {!isCurrentWorktree && <ChevronDown size={14} className="ctrl-caret opacity-70 shrink-0" />}
                 </button>
                 <AnchoredPopover
                   anchorRef={wtMenuBtnRef}
@@ -4705,7 +4705,7 @@ function HomeState({ tabIndex = 0 }) {
                   gap={6}
                   className="w-72 max-w-[calc(var(--app-w,100%)-1.5rem)] p-2 space-y-1.5"
                 >
-                  <div className="px-1.5 py-0.5 text-[length:var(--fs-meta)] font-body text-ink-faint">运行模式</div>
+                  <div className="px-1.5 py-0.5 text-[length:var(--fs-meta)] leading-[1.2] font-body text-ink-faint">运行模式</div>
                   <button
                     type="button"
                     data-testid="home-wt-mode-local"
@@ -4716,11 +4716,11 @@ function HomeState({ tabIndex = 0 }) {
                         : 'border-transparent hover:bg-canvas-warm text-ink-soft'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2 text-[length:var(--fs-ui)] font-medium font-body">
+                    <div className="flex items-center justify-between gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-body">
                       <span>本地直改</span>
                       {!effectiveIsolate && <Check size={14} className="text-accent shrink-0" />}
                     </div>
-                    <div className="text-[length:var(--fs-meta)] text-ink-faint font-body mt-0.5 truncate">
+                    <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body mt-0.5 truncate">
                       当前目录直接修改{homeGitSummary?.branch ? `（${homeGitSummary.branch}）` : (homeGitProbing ? '（探测分支中…）' : '')}
                     </div>
                   </button>
@@ -4734,14 +4734,14 @@ function HomeState({ tabIndex = 0 }) {
                         : 'border-transparent hover:bg-canvas-warm text-ink-soft'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2 text-[length:var(--fs-ui)] font-medium font-body">
+                    <div className="flex items-center justify-between gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-body">
                       <span className="inline-flex items-center gap-1.5">
                         <GitBranch size={14} className="text-accent shrink-0" />
                         <span>独立分支隔离运行</span>
                       </span>
                       {effectiveIsolate && <Check size={14} className="text-accent shrink-0" />}
                     </div>
-                    <div className="text-[length:var(--fs-meta)] text-ink-faint font-body mt-0.5">
+                    <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body mt-0.5">
                       自动命名，不改主目录
                     </div>
                   </button>
@@ -4754,7 +4754,7 @@ function HomeState({ tabIndex = 0 }) {
                         setIsolateWorktree(true);
                         setWtCustomOpen((v) => !v);
                       }}
-                      className="w-full flex items-center justify-between gap-2 px-1.5 py-1 text-[length:var(--fs-meta)] text-ink-muted hover:text-ink font-body rounded hover:bg-canvas-warm transition-colors"
+                      className="w-full flex items-center justify-between gap-2 px-1.5 py-1 text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted hover:text-ink font-body rounded hover:bg-canvas-warm transition-colors"
                     >
                       <span>自定义分支名 / 起点分支</span>
                       <ChevronDown size={14} className={`shrink-0 transition-transform ${wtCustomOpen ? 'rotate-180' : ''}`} />
@@ -4772,7 +4772,7 @@ function HomeState({ tabIndex = 0 }) {
                           }}
                           placeholder="自定义分支名（留空自动命名）"
                           aria-label="自定义分支名"
-                          className="w-full rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[length:var(--fs-meta)] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
+                          className="w-full rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
                         />
                         <input
                           type="text"
@@ -4785,7 +4785,7 @@ function HomeState({ tabIndex = 0 }) {
                           }}
                           placeholder="起点分支（留空用当前分支）"
                           aria-label="起点分支"
-                          className="w-full rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[length:var(--fs-meta)] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
+                          className="w-full rounded-md border border-canvas-deep/80 bg-canvas px-2.5 py-1 text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink placeholder-ink-ghost focus:outline-none focus:border-accent"
                         />
                       </div>
                     )}
@@ -4798,12 +4798,12 @@ function HomeState({ tabIndex = 0 }) {
               data-testid="home-send"
               onClick={submit}
               disabled={wtCreating || homeSendingCtx || !!attachmentBlockReason(attachments) || !homeCanSendNow || !project}
-              className="ml-auto btn-accent shrink-0 h-8 px-3.5 max-md:w-8 max-md:px-0 rounded-control text-[0.8125rem] font-medium whitespace-nowrap inline-flex items-center justify-center gap-1.5 max-md:gap-0"
+              className="ml-auto btn-accent shrink-0 h-8 px-2.5 rounded-control text-[length:var(--fs-ui)] leading-[1.2] font-medium whitespace-nowrap inline-flex items-center justify-center gap-1"
               title="发送"
               aria-label="发送"
             >
-              <span className="cgui-action-label max-md:hidden whitespace-nowrap">{wtCreating ? '创建中' : (homeSendingCtx ? '发送中' : '发送')}</span>
-              <Send size={13} className="shrink-0" />
+              <span className="cgui-action-label whitespace-nowrap">{wtCreating ? '创建中' : (homeSendingCtx ? '发送中' : '发送')}</span>
+              <Send size={14} className="shrink-0" />
             </button>
           </div>
           {showCmds && (
@@ -4857,9 +4857,9 @@ function HomeState({ tabIndex = 0 }) {
                   window.dispatchEvent(new CustomEvent('cgui:appearance-subtab', { detail: 'ui' }));
                   window.dispatchEvent(new CustomEvent('cgui:open-settings', { detail: { tab: 'appearance' } }));
                 }}
-                className="inline-flex items-center justify-center gap-1.5 px-2 py-0.5 rounded-md text-[length:var(--fs-meta)] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm/70 font-body transition-colors whitespace-nowrap max-w-full"
+                className="inline-flex items-center justify-center gap-1.5 px-2 py-0.5 rounded-md text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint hover:text-ink-muted hover:bg-canvas-warm/70 font-body transition-colors whitespace-nowrap max-w-full"
               >
-                <Sun size={12} className="shrink-0 opacity-75" />
+                <Sun size={14} className="shrink-0 opacity-75" />
                 <span className="truncate">天气已按网络自动定位同步</span>
                 <span className="text-ink-muted underline underline-offset-2 shrink-0">固定城市或关闭</span>
               </button>
@@ -5004,7 +5004,7 @@ function LastUpdateAgo({ getAt }) {
   if (!at) return null;
   const s = Math.max(0, Math.floor((Date.now() - at) / 1000));
   const txt = s < 60 ? `${s} 秒前` : `${Math.floor(s / 60)} 分 ${s % 60} 秒前`;
-  return <span className="text-[0.8125rem] text-ink-faint shrink-0 tabular-nums">· 上次更新 {txt}</span>;
+  return <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint shrink-0 tabular-nums">· 上次更新 {txt}</span>;
 }
 
 // r186:状态词的取法单独成函数 —— 底部状态行与「重接时由历史回合头行承载」共用这一份(同源同词)。
@@ -5036,7 +5036,7 @@ function StreamingStatusLine({ blocks = [], thinking, text, toolCalls, streamSta
         {rateText && (
           <span
             data-testid="live-tok-rate"
-            className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas-warm/70 text-[0.75rem] font-mono text-ink-soft"
+            className="shrink-0 px-1.5 py-px rounded border border-canvas-deep bg-canvas-warm/70 text-[length:var(--fs-meta)] leading-[1.2] font-mono text-ink-soft"
             title="当前流式输出速率"
           >
             {rateText}
@@ -5074,25 +5074,25 @@ function PermissionModeHintBanner({ permKey }) {
     setDismissed(true);
   };
   return (
-    <div className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md cg-tone-warn border flex items-center gap-2 gap-y-1.5 flex-wrap text-[0.75rem] font-body animate-fade-up">
-      <Shield size={13} className="shrink-0" />
+    <div className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md cg-tone-warn border flex items-center gap-2 gap-y-1.5 flex-wrap text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body animate-fade-up">
+      <Shield size={14} className="shrink-0" />
       <span className="flex-1 min-w-[12rem]">
         当前是<b>规划模式</b>:AI 会先生成执行计划,你审批后再动手。
         纯问答(不调工具)不会弹窗;想直接干活可切"逐步确认"或"接受编辑"。
       </span>
       <button
         onClick={() => setPermissionMode('default', permKey)}
-        className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[0.75rem] font-medium shrink-0"
+        className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[length:var(--fs-ui)] leading-[1.2] font-medium shrink-0"
         title="每次工具调用都弹窗征求你同意"
       >切逐步确认</button>
       <button
         onClick={() => setPermissionMode('acceptEdits', permKey)}
-        className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[0.75rem] font-medium shrink-0"
+        className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[length:var(--fs-ui)] leading-[1.2] font-medium shrink-0"
         title="只读类自动允许,写入类弹窗"
       >接受编辑</button>
       <button
         onClick={dismiss}
-        className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[0.75rem] shrink-0"
+        className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[length:var(--fs-ui)] leading-[1.2] shrink-0"
         title="永久隐藏此提示(仍可通过权限模式选择器手动切换)"
       >忽略</button>
     </div>
@@ -5177,8 +5177,8 @@ export function GitInitBanner({ cwd }) {
 
   if (status === 'tcc') {
     return (
-      <div className="cg-tone-warn border-b px-4 py-2 text-[0.8125rem] font-body flex items-center gap-2 flex-wrap">
-        <Shield size={13} className="shrink-0" />
+      <div className="cg-tone-warn border-b px-4 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body flex items-center gap-2 flex-wrap">
+        <Shield size={14} className="shrink-0" />
         <span className="flex-1 min-w-[12rem]">
           系统拒绝了对该文件夹的访问。{access?.hint}
         </span>
@@ -5187,12 +5187,12 @@ export function GitInitBanner({ cwd }) {
         {access?.canOpenSettings && (
           <button
             onClick={() => { fetch('/api/system/open-fda-settings', { method: 'POST' }).catch(() => {}); }}
-            className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[0.75rem] font-medium shrink-0"
+            className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[length:var(--fs-ui)] leading-[1.2] font-medium shrink-0"
           >打开系统设置</button>
         )}
         <button
           onClick={() => setKick((k) => k + 1)}
-          className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[0.75rem] shrink-0"
+          className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[length:var(--fs-ui)] leading-[1.2] shrink-0"
         >重新检测</button>
       </div>
     );
@@ -5202,18 +5202,18 @@ export function GitInitBanner({ cwd }) {
     // r65:人话 + 可复制的修复命令,不含原始 stderr。此态下所有依赖 git 的功能
     // (worktree / 回滚 / diff)都不可用,装完 CLT 点「重新检测」即恢复。
     return (
-      <div className="cg-tone-warn border-b px-4 py-2 text-[0.8125rem] font-body flex items-center gap-2 flex-wrap">
-        <GitBranch size={13} className="shrink-0" />
+      <div className="cg-tone-warn border-b px-4 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body flex items-center gap-2 flex-wrap">
+        <GitBranch size={14} className="shrink-0" />
         <span className="flex-1 min-w-[12rem]">
           macOS 的 git 由命令行开发者工具提供，本机尚未安装。在终端执行 <code className="font-mono select-all">{devtoolsCmd}</code>，按提示完成安装后点「重新检测」。
         </span>
         <button
           onClick={() => { copyText(devtoolsCmd); }}
-          className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[0.75rem] font-medium shrink-0"
+          className="px-2 py-0.5 rounded bg-transparent border border-[var(--cg-warn-border)] text-[var(--cg-warn-ink)] hover:bg-[var(--cg-hover)] text-[length:var(--fs-ui)] leading-[1.2] font-medium shrink-0"
         >复制命令</button>
         <button
           onClick={() => setKick((k) => k + 1)}
-          className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[0.75rem] shrink-0"
+          className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[length:var(--fs-ui)] leading-[1.2] shrink-0"
         >重新检测</button>
       </div>
     );
@@ -5222,14 +5222,14 @@ export function GitInitBanner({ cwd }) {
   if (status === 'giterror') {
     // r26-E1:探测失败横幅 —— 只给「重新检测」,不挂初始化引导、不指去开权限。
     return (
-      <div className="cg-tone-warn border-b px-4 py-2 text-[0.8125rem] font-body flex items-center gap-2 flex-wrap">
-        <GitBranch size={13} className="shrink-0" />
+      <div className="cg-tone-warn border-b px-4 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body flex items-center gap-2 flex-wrap">
+        <GitBranch size={14} className="shrink-0" />
         <span className="flex-1 min-w-[12rem] break-words">
           git 状态探测失败{gitErr?.detail ? `：${gitErr.detail}` : (gitErr?.error ? `：${gitErr.error}` : '')}
         </span>
         <button
           onClick={() => setKick((k) => k + 1)}
-          className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[0.75rem] shrink-0"
+          className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[length:var(--fs-ui)] leading-[1.2] shrink-0"
         >重新检测</button>
       </div>
     );
@@ -5237,14 +5237,14 @@ export function GitInitBanner({ cwd }) {
 
   if (status === 'nogit') {
     return (
-      <div className="cg-tone-warn border-b px-4 py-2 text-[0.8125rem] font-body flex items-center gap-2 flex-wrap">
-        <GitBranch size={13} className="shrink-0" />
+      <div className="cg-tone-warn border-b px-4 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body flex items-center gap-2 flex-wrap">
+        <GitBranch size={14} className="shrink-0" />
         <span className="flex-1 min-w-[12rem]">
           未检测到 <b>git</b>。装上 git 才能初始化仓库 / 回滚 AI 的修改。可在 通用 → 环境 里安装，或到 <b>git-scm.com</b> 下载。
         </span>
         <button
           onClick={() => setKick((k) => k + 1)}
-          className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[0.75rem] shrink-0"
+          className="px-2 py-0.5 rounded hover:bg-[var(--cg-hover)] text-[length:var(--fs-ui)] leading-[1.2] shrink-0"
         >重新检测</button>
       </div>
     );
@@ -5313,8 +5313,8 @@ export function GitInitBanner({ cwd }) {
   // 且大目录的 add 可能跑几十秒 —— 说清楚在等什么,别让用户以为按钮没反应。
   if (status === 'busy') {
     return (
-      <div className="min-w-0 overflow-hidden cg-tone-warn border-b px-4 py-2 text-[0.8125rem] font-body flex items-center gap-2">
-        <GitBranch size={13} className="shrink-0" />
+      <div className="min-w-0 overflow-hidden cg-tone-warn border-b px-4 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body flex items-center gap-2">
+        <GitBranch size={14} className="shrink-0" />
         <span className="flex-1 min-w-0 break-words">正在创建基线提交…目录较大时这一步（<code className="font-mono">git add</code>）可能需要几十秒。</span>
       </div>
     );
@@ -5322,8 +5322,8 @@ export function GitInitBanner({ cwd }) {
 
   if (status === 'done') {
     return (
-      <div className="min-w-0 overflow-hidden cg-tone-ok border-b px-4 py-2 text-[0.8125rem] font-body flex items-center gap-2">
-        <GitBranch size={13} className="shrink-0" />
+      <div className="min-w-0 overflow-hidden cg-tone-ok border-b px-4 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body flex items-center gap-2">
+        <GitBranch size={14} className="shrink-0" />
         {/* 两条来路共用:非仓库(init + 基线提交)与零提交仓库(只补基线提交)。 */}
         <span className="flex-1 min-w-0 break-words">已创建基线提交，AI 的修改可随时回滚。</span>
       </div>
@@ -5338,9 +5338,9 @@ export function GitInitBanner({ cwd }) {
   // 同时把解释性长句收进 title —— 侧栏里要的是"要不要点",不是长篇理由。
   if (status === 'nocommit') {
     return (
-      <div className="min-w-0 overflow-hidden cg-tone-warn border-b px-4 py-2 text-[0.8125rem] font-body flex flex-col gap-1.5">
+      <div className="min-w-0 overflow-hidden cg-tone-warn border-b px-4 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body flex flex-col gap-1.5">
         <div className="flex items-start gap-2 min-w-0">
-        <GitBranch size={13} className="shrink-0 mt-0.5" />
+        <GitBranch size={14} className="shrink-0 mt-0.5" />
         <span className="flex-1 min-w-0 break-words"
           title={repoRoot && repoRoot !== cwd
             ? '本文件夹属于上层 git 仓库，该仓库还没有任何提交。worktree 与基于 git 的回滚需要至少一个提交。'
@@ -5353,20 +5353,20 @@ export function GitInitBanner({ cwd }) {
           {/* 仓库根常常在项目目录的上层(用户实景:项目是空文件夹,仓库根是它的父目录),
               不说清楚的话用户不知道自己在给哪个仓库补提交。 */}
           {repoRoot && repoRoot !== cwd && (
-            <span className="block text-[0.75rem] mt-0.5 font-mono truncate" title={repoRoot}>上层仓库根：{repoRoot}</span>
+            <span className="block text-[length:var(--fs-ui)] leading-[var(--lh-ui)] mt-0.5 font-mono truncate" title={repoRoot}>上层仓库根：{repoRoot}</span>
           )}
         </span>
         </div>
         <div className="flex items-center justify-end gap-1.5 flex-wrap">
           <button
             onClick={dismiss}
-            className="px-2 py-1 rounded text-[0.75rem] hover:bg-[var(--cg-hover)] shrink-0"
+            className="px-2 py-1 rounded text-[length:var(--fs-ui)] leading-[1.2] hover:bg-[var(--cg-hover)] shrink-0"
           >
             本会话忽略
           </button>
           <button
             onClick={init}
-            className="px-2.5 py-1 rounded bg-amber-700 text-white text-[0.75rem] font-medium hover:bg-amber-800 shrink-0"
+            className="px-2.5 py-1 rounded bg-amber-700 text-white text-[length:var(--fs-ui)] leading-[1.2] font-medium hover:bg-amber-800 shrink-0"
           >
             创建基线提交
           </button>
@@ -5377,37 +5377,37 @@ export function GitInitBanner({ cwd }) {
 
   if (status === 'partial') {
     return (
-      <div className="min-w-0 overflow-hidden cg-tone-warn border-b px-4 py-2 text-[0.8125rem] font-body flex items-start gap-2">
-        <GitBranch size={13} className="shrink-0 mt-0.5" />
+      <div className="min-w-0 overflow-hidden cg-tone-warn border-b px-4 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body flex items-start gap-2">
+        <GitBranch size={14} className="shrink-0 mt-0.5" />
         {/* 原文案写死"已 git init、目录含嵌入式仓库",但目录已是仓库时根本没 init 过,
             失败原因也可能是目录过大导致 add 超时(用户实测)。改为如实转述服务端原因。 */}
         <span className="flex-1 min-w-0 break-words">
           <b>基线提交未完成</b>
           ：暂存或提交这一步失败（目录过大、含嵌入式 git 仓库等）。回滚仍可用（基于发送前的 checkpoint），但全量基线提交没有记录。
-          {warning && <span className="block text-[0.75rem] mt-1 font-mono truncate" title={warning}>{warning.slice(0, 200)}</span>}
+          {warning && <span className="block text-[length:var(--fs-ui)] leading-[1.2] mt-1 font-mono truncate" title={warning}>{warning.slice(0, 200)}</span>}
         </span>
-        <button onClick={init} className="px-2 py-1 rounded bg-amber-700 text-white text-[0.75rem] font-medium hover:bg-amber-800 shrink-0">重试</button>
-        <button onClick={dismiss} className="underline text-[0.75rem] shrink-0">本会话忽略</button>
+        <button onClick={init} className="px-2 py-1 rounded bg-amber-700 text-white text-[length:var(--fs-ui)] leading-[1.2] font-medium hover:bg-amber-800 shrink-0">重试</button>
+        <button onClick={dismiss} className="underline text-[length:var(--fs-ui)] leading-[1.2] shrink-0">本会话忽略</button>
       </div>
     );
   }
 
   return (
-    <div className="min-w-0 cg-tone-warn border-b px-4 py-2 text-[0.8125rem] font-body flex flex-col gap-2">
+    <div className="min-w-0 cg-tone-warn border-b px-4 py-2 text-[length:var(--fs-ui)] leading-[1.2] font-body flex flex-col gap-2">
       <div className="min-w-0 flex items-start gap-2">
-        <GitBranch size={13} className="shrink-0 mt-0.5" />
+        <GitBranch size={14} className="shrink-0 mt-0.5" />
         <span className="min-w-0 whitespace-normal">本文件夹未git初始化</span>
       </div>
       <div className="min-w-0 flex flex-wrap gap-1.5">
         <button
           onClick={init}
-          className="min-w-0 max-w-full flex-[1_1_7rem] px-2.5 py-1 rounded bg-amber-700 text-white text-[0.75rem] font-medium hover:bg-amber-800 whitespace-nowrap"
+          className="min-w-0 max-w-full flex-[1_1_7rem] px-2.5 py-1 rounded bg-amber-700 text-white text-[length:var(--fs-ui)] leading-[1.2] font-medium hover:bg-amber-800 whitespace-nowrap"
         >
           立即初始化
         </button>
         <button
           onClick={dismiss}
-          className="min-w-0 max-w-full flex-[1_1_7rem] px-2 py-1 rounded text-[0.75rem] hover:bg-[var(--cg-hover)] whitespace-nowrap"
+          className="min-w-0 max-w-full flex-[1_1_7rem] px-2 py-1 rounded text-[length:var(--fs-ui)] leading-[1.2] hover:bg-[var(--cg-hover)] whitespace-nowrap"
         >
           本会话忽略
         </button>
@@ -5424,8 +5424,8 @@ function ModeMismatchNotice({ notice, permKey }) {
   const label = (m) => MODE_META[m]?.label || m;
   return (
     <div className="max-w-[var(--content-max)] mx-auto px-4 py-1.5 flex items-start gap-2">
-      <Shield size={11} className="shrink-0 mt-0.5 text-amber-600" />
-      <div className="min-w-0 text-[0.75rem] font-body leading-snug text-ink-muted">
+      <Shield size={14} className="shrink-0 mt-0.5 text-amber-600" />
+      <div className="min-w-0 text-[length:var(--fs-ui)] font-body leading-snug text-ink-muted">
         {notice.reason === 'third-party-auto-disabled'
           ? '第三方 provider 的「自动」档未开启，本回合按「逐步确认」执行。可在 设置 → 权限 中开启。'
           : <>权限档位未生效:请求 {label(notice.requested)},实际 {label(notice.effective)}
@@ -5434,7 +5434,7 @@ function ModeMismatchNotice({ notice, permKey }) {
       {MODE_META[notice.effective] && (
         <button
           onClick={() => setPermissionMode(notice.effective, permKey)}
-          className="shrink-0 px-2 py-0.5 rounded border border-canvas-deep text-[0.75rem] text-accent font-body hover:border-accent/40 transition-colors"
+          className="shrink-0 px-2 py-0.5 rounded border border-canvas-deep text-[length:var(--fs-ui)] leading-[1.2] text-accent font-body hover:border-accent/40 transition-colors"
           title="把界面档位改成 CLI 实际生效的那一档">
           改用 {label(notice.effective)}
         </button>
@@ -5472,16 +5472,16 @@ function AutoCompactBanner({ contextPct, idle, enabled, onCompact }) {
   return (
     <div className="shrink-0 mx-6 mt-2 px-3 py-2.5 rounded-md cg-tone-warn border animate-fade-up">
       <div className="flex items-center gap-2 flex-wrap">
-        <span className="text-[0.8125rem] font-body leading-snug">
+        <span className="text-[length:var(--fs-ui)] font-body leading-snug">
           上下文已达 <b>{contextPct}%</b>，当前 provider 不会自动压缩 —— 建议手动压缩(/compact)后再继续。
         </span>
         <button
           onClick={() => { setArmed(false); dismissedRef.current = true; onCompact(); }}
-          className="px-2.5 py-1 rounded text-[0.8125rem] font-medium text-white bg-amber-600 hover:bg-amber-700"
+          className="px-2.5 py-1 rounded text-[length:var(--fs-ui)] leading-[1.2] font-medium text-white bg-amber-600 hover:bg-amber-700"
         >立即压缩</button>
         <button
           onClick={() => { setArmed(false); dismissedRef.current = true; }}
-          className="px-2.5 py-1 rounded text-[0.8125rem] font-medium border border-[var(--cg-warn-border)] hover:bg-[var(--cg-hover)]"
+          className="px-2.5 py-1 rounded text-[length:var(--fs-ui)] leading-[1.2] font-medium border border-[var(--cg-warn-border)] hover:bg-[var(--cg-hover)]"
           title="本轮不再提示，上下文占比降回阈值下后才会重新提醒"
         >取消</button>
       </div>
@@ -5589,20 +5589,20 @@ function ExportSessionButton({ messages, title }) {
         onClick={() => !disabled && setOpen((v) => !v)}
         disabled={disabled}
         title="导出当前会话为 Markdown"
-        className="flex items-center gap-1 px-2 py-1 rounded-lg text-[0.75rem] text-ink-muted hover:text-ink hover:bg-canvas-warm font-body transition-colors disabled:opacity-40"
+        className="flex items-center gap-1 px-2 py-1 rounded-lg text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-ink hover:bg-canvas-warm font-body transition-colors disabled:opacity-40"
       >
-        {copied ? <Check size={12} className="text-success" /> : <Download size={12} />}
+        {copied ? <Check size={14} className="text-success" /> : <Download size={14} />}
         导出
       </button>
       {open && (
         <div className="absolute right-0 top-full mt-1 z-50 w-40 rounded-lg bg-canvas border border-canvas-deep shadow-popover overflow-hidden">
           <button onClick={download}
-            className="w-full flex items-center gap-2 px-3 py-2 text-[0.8125rem] text-ink-soft hover:bg-canvas-warm font-body text-left">
-            <Download size={12} />下载 Markdown
+            className="w-full flex items-center gap-2 px-3 py-2 text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft hover:bg-canvas-warm font-body text-left">
+            <Download size={14} />下载 Markdown
           </button>
           <button onClick={copy}
-            className="w-full flex items-center gap-2 px-3 py-2 text-[0.8125rem] text-ink-soft hover:bg-canvas-warm font-body text-left">
-            <ClipboardCopy size={12} />复制到剪贴板
+            className="w-full flex items-center gap-2 px-3 py-2 text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft hover:bg-canvas-warm font-body text-left">
+            <ClipboardCopy size={14} />复制到剪贴板
           </button>
         </div>
       )}
@@ -5744,13 +5744,13 @@ const SessionArtifactsButton = React.memo(function SessionArtifactsButton({
       title={coreCount > 0 ? `会话产物（${coreCount} 项核心产物）` : '打开会话产物抽屉（Artifacts）'}
       aria-label={coreCount > 0 ? `会话产物，共 ${coreCount} 项核心产物` : '会话产物'}
       className={compact
-        ? 'ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[0.75rem] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'
-        : 'inline-flex items-center gap-1 h-7 px-2 rounded-control text-[0.75rem] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'}
+        ? 'ml-auto inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'
+        : 'inline-flex items-center gap-1 h-7 px-2 rounded-control text-[length:var(--fs-ui)] leading-[1.2] font-body text-ink-muted hover:text-ink cg-hover transition-colors shrink-0'}
     >
-      <Layers size={compact ? 11 : 13} className="shrink-0" />
+      <Layers size={14} className="shrink-0" />
       <span>产物</span>
       {badgeText && (
-        <span className="min-w-[16px] h-[15px] px-1 rounded-full bg-accent-subtle text-accent text-[0.75rem] font-mono font-medium leading-none inline-flex items-center justify-center tabular-nums">
+        <span className="min-w-[16px] min-h-[18px] px-1 rounded-full bg-accent-subtle text-accent text-[length:var(--fs-meta)] font-mono font-medium leading-[1.2] inline-flex items-center justify-center tabular-nums">
           {badgeText}
         </span>
       )}
@@ -5811,9 +5811,9 @@ function RepairCompatModal({ sessionId, projectHash, onClose, onHint, onCleaned,
   };
   const rep = check.report;
   const body = check.phase === 'checking' ? (
-    <div className="flex items-center gap-2 text-ink-muted"><Loader2 size={13} className="animate-spin shrink-0" />正在体检会话历史…</div>
+    <div className="flex items-center gap-2 text-ink-muted"><Loader2 size={14} className="animate-spin shrink-0" />正在体检会话历史…</div>
   ) : repair?.phase === 'running' ? (
-    <div className="flex items-center gap-2 text-ink-muted"><Loader2 size={13} className="animate-spin shrink-0" />清理中…（已自动备份原文件）</div>
+    <div className="flex items-center gap-2 text-ink-muted"><Loader2 size={14} className="animate-spin shrink-0" />清理中…（已自动备份原文件）</div>
   ) : repair ? (
     repair.kind === 'cleaned' ? (
       <div className="flex items-start gap-2 text-emerald-600"><CheckCircle2 size={14} className="shrink-0 mt-0.5" /><span>{repair.text}</span></div>
@@ -5831,12 +5831,12 @@ function RepairCompatModal({ sessionId, projectHash, onClose, onHint, onCleaned,
   ) : (
     <div>
       <div className="mb-1.5">检测到历史含官方 API 不接受的空内容块：</div>
-      <ul className="text-[0.8125rem] text-ink-muted font-mono space-y-0.5 list-disc pl-4">
+      <ul className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-mono space-y-0.5 list-disc pl-4">
         <li>空 text 块 {rep?.emptyText || 0} 处</li>
         <li>空 thinking 块 {rep?.emptyThinking || 0} 处</li>
         <li>需删除整行 {rep?.droppedLines || 0} 行（引用自动接骨）</li>
       </ul>
-      <div className="mt-2 text-[0.75rem] text-ink-faint">清理只删空块 / 空行，不改写任何正文；执行前自动备份原文件（.bak）。会话正在运行时须先停止。</div>
+      <div className="mt-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint">清理只删空块 / 空行，不改写任何正文；执行前自动备份原文件（.bak）。会话正在运行时须先停止。</div>
     </div>
   );
   return createPortal(
@@ -5845,20 +5845,20 @@ function RepairCompatModal({ sessionId, projectHash, onClose, onHint, onCleaned,
         className="glass-popover w-[440px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[min(70vh,calc(var(--app-h,100dvh)-2rem))] flex flex-col py-1 animate-glass-rise"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-4 py-2.5 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body flex items-center justify-between border-b border-canvas-deep shrink-0">
-          <span className="flex items-center gap-1.5"><Activity size={12} />官方兼容体检与清理</span>
-          <button onClick={onClose} className="p-1 hover:bg-canvas-warm rounded"><X size={12} /></button>
+        <div className="px-4 py-2.5 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body flex items-center justify-between border-b border-canvas-deep shrink-0">
+          <span className="flex items-center gap-1.5"><Activity size={14} />官方兼容体检与清理</span>
+          <button onClick={onClose} className="p-1 hover:bg-canvas-warm rounded"><X size={14} /></button>
         </div>
-        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 text-[0.8125rem] text-ink-soft font-body leading-relaxed">
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 text-[length:var(--fs-ui)] text-ink-soft font-body leading-relaxed">
           {body}
         </div>
         <div className="border-t border-canvas-deep px-4 py-2.5 shrink-0 flex items-center justify-end gap-2">
-          <button onClick={onClose} className="px-3 py-1.5 rounded-lg text-[0.8125rem] text-ink-muted hover:bg-canvas-warm font-body transition-colors">关闭</button>
+          <button onClick={onClose} className="px-3 py-1.5 rounded-lg text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:bg-canvas-warm font-body transition-colors">关闭</button>
           {check.phase === 'done' && check.kind === 'found' && repair?.kind !== 'cleaned' && repair?.kind !== 'clean' && (
             <button
               disabled={repair?.phase === 'running'}
               onClick={runRepair}
-              className="btn-accent px-3 py-1.5 text-[0.8125rem] font-body disabled:opacity-50"
+              className="btn-accent px-3 py-1.5 text-[length:var(--fs-ui)] leading-[1.2] font-body disabled:opacity-50"
             >
               {repair?.phase === 'running' ? '清理中…' : '清理（自动备份原文件）'}
             </button>
@@ -14381,12 +14381,12 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                     type="button"
                     data-testid="breadcrumb-parent"
                     onClick={returnToParentSession}
-                    className="cgui-breadcrumb-parent text-[0.8125rem] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-[160px] shrink min-w-0"
+                    className="cgui-breadcrumb-parent text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-[160px] shrink min-w-0"
                     title={`返回主会话：${subagentParentTitle}`}
                   >
                     {subagentParentTitle}
                   </button>
-                  <span className="cgui-breadcrumb-sep text-[0.8125rem] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
+                  <span className="cgui-breadcrumb-sep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
                 </>
               ) : loadingParentName ? (
                 <>
@@ -14395,7 +14395,7 @@ const SessionDetail = React.memo(function SessionDetail({ tabIndex = 0, mobileCh
                     overrideLabel={loadingParentName}
                     overrideTitle={formatPath(loadingParentPath)}
                   />
-                  <span className="cgui-breadcrumb-sep text-[0.8125rem] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
+                  <span className="cgui-breadcrumb-sep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
                 </>
               ) : null}
               <div className="min-w-[64px] flex-1">
@@ -14700,7 +14700,7 @@ ${statsScopeLabel}`;
           ? 'w-5 h-5 rounded inline-flex items-center justify-center shrink-0 transition-colors text-ink-faint hover:text-ink hover:bg-canvas-deep'
           : 'w-7 h-7 rounded-control inline-flex items-center justify-center shrink-0 transition-colors text-ink-muted hover:text-ink cg-hover'}
       >
-        <X size={paneCount > 1 ? 12 : 14} />
+        <X size={paneCount > 1 ? 14 : 14} />
       </button>
     </div>
   );
@@ -14714,13 +14714,13 @@ ${statsScopeLabel}`;
               type="button"
               data-testid="breadcrumb-parent"
               onClick={returnToParentSession}
-              className="cgui-breadcrumb-parent text-[0.8125rem] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-[160px] shrink min-w-0"
+              className="cgui-breadcrumb-parent text-[length:var(--fs-ui)] leading-[1.2] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-[160px] shrink min-w-0"
               title={`返回主会话：${subagentParentTitle}`}
             >
               {subagentParentTitle}
             </button>
             <span
-              className="cgui-breadcrumb-sep text-[0.8125rem] text-ink-ghost select-none shrink-0"
+              className="cgui-breadcrumb-sep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost select-none shrink-0"
               aria-hidden="true"
             >
               /
@@ -14732,13 +14732,13 @@ ${statsScopeLabel}`;
               type="button"
               data-testid="side-branch-parent-breadcrumb"
               onClick={returnToSideBranchParent}
-              className="cgui-breadcrumb-parent text-[0.8125rem] font-medium font-body text-accent hover:underline transition-colors truncate max-w-[180px] shrink min-w-0"
+              className="cgui-breadcrumb-parent text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-body text-accent hover:underline transition-colors truncate max-w-[180px] shrink min-w-0"
               title={`返回所属主会话：${sideBranchParentTitle}`}
             >
               {sideBranchParentTitle}
             </button>
             <span
-              className="cgui-breadcrumb-sep text-[0.8125rem] text-ink-ghost select-none shrink-0"
+              className="cgui-breadcrumb-sep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost select-none shrink-0"
               aria-hidden="true"
             >
               /
@@ -14752,7 +14752,7 @@ ${statsScopeLabel}`;
               overrideTitle={formatPath(parentPath)}
             />
             <span
-              className="cgui-breadcrumb-sep text-[0.8125rem] text-ink-ghost select-none shrink-0"
+              className="cgui-breadcrumb-sep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost select-none shrink-0"
               aria-hidden="true"
             >
               /
@@ -14763,7 +14763,7 @@ ${statsScopeLabel}`;
           <EditableSessionTitle session={selectedSession} />
         </div>
       </div>
-      <span data-cgui="badge-context" data-tour="ctx-badge" className="cgui-dev-only inline-flex shrink-0 text-[0.75rem]">
+      <span data-cgui="badge-context" data-tour="ctx-badge" className="cgui-dev-only inline-flex shrink-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)]">
         <ContextBreakdownButton
           contextTokens={contextTokens}
           contextWindow={contextWindow}
@@ -14778,13 +14778,13 @@ ${statsScopeLabel}`;
         />
       </span>
       {serverUsageTotals?.codes?.length > 0 && (
-        <span className="text-[0.75rem] text-error font-body min-w-0 truncate max-w-[160px]"
+        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error font-body min-w-0 truncate max-w-[160px]"
           title={`服务端读到的用量字段有问题：${serverUsageTotals.codes.join(' / ')}。原始数字保留在接口响应里，费用一律按未知处理，不按脏数据算钱。`}>
           用量字段异常 {serverUsageTotals.codes.join(' / ')}
         </span>
       )}
       {hasPendingInteraction && (
-        <span className="text-[0.75rem] text-violet-600 font-body min-w-0 truncate max-w-[150px] animate-pulse"
+        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-violet-600 font-body min-w-0 truncate max-w-[150px] animate-pulse"
           title="存在等待你回应的选择/授权。token 已实时计入;你的答复将在模型下一次调用时计入上下文占用">
           等待回应 · 答复后占用刷新
         </span>
@@ -14799,7 +14799,7 @@ ${statsScopeLabel}`;
       className="h-[35px] min-h-[35px] rounded-none shrink-0 px-2.5 bg-canvas-warm/70 border-b border-canvas-deep relative z-30 flex items-center justify-between gap-1.5 min-w-0"
     >
       <div className="min-w-0 flex-1 flex items-center gap-1.5 overflow-hidden">
-        <span className={`text-[0.75rem] font-body shrink-0 ${paneIsActive ? 'text-accent font-medium' : 'text-ink-faint'}`}>
+        <span className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body shrink-0 ${paneIsActive ? 'text-accent font-medium' : 'text-ink-faint'}`}>
           #{tabIndex + 1}
         </span>
         <div data-testid="session-breadcrumb" className="min-w-0 flex-1 flex items-center gap-1 overflow-hidden">
@@ -14809,12 +14809,12 @@ ${statsScopeLabel}`;
                 type="button"
                 data-testid="breadcrumb-parent"
                 onClick={returnToParentSession}
-                className="cgui-breadcrumb-parent text-[0.75rem] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-[120px] shrink min-w-0"
+                className="cgui-breadcrumb-parent text-[length:var(--fs-ui)] leading-[1.2] font-medium font-body text-ink-muted hover:text-ink transition-colors truncate max-w-[120px] shrink min-w-0"
                 title={`返回主会话：${subagentParentTitle}`}
               >
                 {subagentParentTitle}
               </button>
-              <span className="cgui-breadcrumb-sep text-[0.75rem] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
+              <span className="cgui-breadcrumb-sep text-[length:var(--fs-ui)] leading-[1.2] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
             </>
           ) : currentSideBranch ? (
             <>
@@ -14822,19 +14822,19 @@ ${statsScopeLabel}`;
                 type="button"
                 data-testid="side-branch-parent-breadcrumb"
                 onClick={returnToSideBranchParent}
-                className="cgui-breadcrumb-parent text-[0.75rem] font-medium font-body text-accent hover:underline transition-colors truncate max-w-[140px] shrink min-w-0"
+                className="cgui-breadcrumb-parent text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-body text-accent hover:underline transition-colors truncate max-w-[140px] shrink min-w-0"
                 title={`返回所属主会话：${sideBranchParentTitle}`}
               >
                 {sideBranchParentTitle}
               </button>
-              <span className="cgui-breadcrumb-sep text-[0.75rem] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
+              <span className="cgui-breadcrumb-sep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost select-none shrink-0" aria-hidden="true">/</span>
             </>
           ) : null}
           <div className="min-w-[48px] flex-1">
             <EditableSessionTitle session={selectedSession} />
           </div>
         </div>
-        <span data-cgui="badge-context" data-tour="ctx-badge" className="cgui-dev-only inline-flex shrink-0 text-[0.75rem]">
+        <span data-cgui="badge-context" data-tour="ctx-badge" className="cgui-dev-only inline-flex shrink-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)]">
           <ContextBreakdownButton
             contextTokens={contextTokens}
             contextWindow={contextWindow}
@@ -14924,7 +14924,7 @@ ${statsScopeLabel}`;
           numbers here — same data the desktop header shows beside the title. */}
       {mobileChrome && (headerModel || contextTokens > 0 || totalCostUsd > 0 || selectedSession?.sessionId) && (
         <>
-          <div className="glass-bar shrink-0 px-3 py-1.5 flex items-center gap-x-2 gap-y-1 flex-wrap text-[0.75rem] font-mono border-b border-canvas-deep/40 relative z-30">
+          <div className="glass-bar shrink-0 px-3 py-1.5 flex items-center gap-x-2 gap-y-1 flex-wrap text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono border-b border-canvas-deep/40 relative z-30">
             {headerModel && <ModelBadge model={headerModel} compact />}
             {contextTokens > 0 && (
               <ContextBreakdownButton
@@ -14981,7 +14981,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               估算依据(当前价目表)+ 已知偏差来源(跨生效日/分档/TTL 分项)+ 子代理口径差异。 */}
           {totalCostUsd > 0 && (
             <div data-cgui="mobile-cost-note"
-              className="shrink-0 px-3 pb-1 text-[0.75rem] leading-snug text-ink-ghost font-body border-b border-canvas-deep/40 relative z-30">
+              className="shrink-0 px-3 pb-1 text-[length:var(--fs-ui)] leading-snug text-ink-ghost font-body border-b border-canvas-deep/40 relative z-30">
               {statsScopeLabel}。{!costByMessage && HISTORY_COST_ESTIMATE_NOTE}
             </div>
           )}
@@ -15014,7 +15014,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               ? 'cg-tone-info'
               : 'cg-tone-warn'
           }`}>
-          <span className="text-[0.8125rem] font-body leading-snug flex-1 inline-flex items-center gap-1.5">
+          <span className="text-[length:var(--fs-ui)] font-body leading-snug flex-1 inline-flex items-center gap-1.5">
             {streamConnNotice === 'takeover'
               ? <><CornerLeftUp size={14} className="shrink-0" /><span>此运行已在另一处查看</span></>
               : streamConnNotice === 'gap'
@@ -15023,7 +15023,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
           </span>
           <button
             onClick={() => setStreamConnNotice(null)}
-            className="opacity-75 hover:opacity-100 text-[0.875rem] leading-none px-1"
+            className="opacity-75 hover:opacity-100 text-[0.875rem] leading-[1.2] px-1"
             title="关闭"
           >×</button>
         </div>
@@ -15035,7 +15035,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
           data-testid="session-conflict-notice"
           className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md border bg-sky-500/10 border-sky-500/30 text-ink flex flex-wrap items-start gap-2 animate-fade-up"
         >
-          <span className="text-[0.8125rem] font-body leading-snug flex-1 min-w-0 break-words text-ink">
+          <span className="text-[length:var(--fs-ui)] font-body leading-snug flex-1 min-w-0 break-words text-ink">
             {sessionPeerCount >= 2 && externalWriteDetected
               ? `当前会话已在 ${sessionPeerCount} 个窗口/设备同时打开，且检测到外部进程更新了会话记录，继续并行发送可能产生冲突。`
               : sessionPeerCount >= 2
@@ -15050,7 +15050,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 void fetchMessagesForTab(selectedSession.sessionId, selectedSession.projectHash, { silent: true });
               }
             }}
-            className="shrink-0 px-2 py-0.5 rounded text-[0.8125rem] font-medium text-ink border border-sky-500/40 hover:bg-sky-500/15"
+            className="shrink-0 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[1.2] font-medium text-ink border border-sky-500/40 hover:bg-sky-500/15"
           >刷新</button>
           <button
             type="button"
@@ -15058,7 +15058,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               setExternalWriteDetected(false);
               if (sessionPeerCount >= 2) setPeerConflictDismissed(true);
             }}
-            className="text-ink-muted hover:text-ink text-[0.875rem] leading-none px-1"
+            className="text-ink-muted hover:text-ink text-[0.875rem] leading-[1.2] px-1"
             title="关闭"
           >×</button>
         </div>
@@ -15070,7 +15070,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
           data-testid="session-provider-mismatch-notice"
           className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md border bg-amber-500/10 border-amber-500/30 text-ink flex flex-wrap items-start gap-2 animate-fade-up"
         >
-          <span className="text-[0.8125rem] font-body leading-snug flex-1 min-w-0 break-words text-ink">
+          <span className="text-[length:var(--fs-ui)] font-body leading-snug flex-1 min-w-0 break-words text-ink">
             {providerMismatch.reason === 'provider_switched'
               ? `当前 Provider/账号（${providerMismatch.toLabel}）与该会话上次环境（${providerMismatch.fromLabel}）不一致，续接可能导致思维链签名不兼容、模型回退或缓存失效。`
               : `该会话历史模型（${providerMismatch.fromModel}）与当前环境（${providerMismatch.toLabel}）不一致，续接可能导致思维链签名不兼容、模型回退或缓存失效。`}
@@ -15095,7 +15095,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               const i = paneIndexNow();
               if (i >= 0) useStore.getState().setPaneMessages(i, [], null);
             }}
-            className="shrink-0 px-2 py-0.5 rounded text-[0.8125rem] font-medium text-ink border border-amber-500/40 hover:bg-amber-500/15"
+            className="shrink-0 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[1.2] font-medium text-ink border border-amber-500/40 hover:bg-amber-500/15"
           >新建会话</button>
           <button
             type="button"
@@ -15105,7 +15105,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 setProviderNoticeTick((n) => n + 1);
               }
             }}
-            className="shrink-0 px-2 py-0.5 rounded text-[0.8125rem] font-medium text-ink-muted hover:text-ink border border-canvas-deep hover:bg-canvas-warm"
+            className="shrink-0 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink-muted hover:text-ink border border-canvas-deep hover:bg-canvas-warm"
           >忽略</button>
         </div>
       )}
@@ -15115,7 +15115,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
           backend won't reject the resumed history. */}
       {!(ctxOverflow && ctxOverflow.ownerKey === sessionQueueKey) && shownNotice && (
         <div className="shrink-0 mx-6 mt-2 px-3 py-2 rounded-md cg-tone-warn border flex items-start gap-2 animate-fade-up">
-          <span className="text-[0.8125rem] font-body leading-snug flex-1 inline-flex items-start gap-1.5">
+          <span className="text-[length:var(--fs-ui)] font-body leading-snug flex-1 inline-flex items-start gap-1.5">
             {/* r198 / r352 M13: plain 态不带图标，非 plain 态改细线 SVG 图标零 Emoji */}
             {shownNotice.plain ? null : <RefreshCw size={14} className="shrink-0 mt-0.5" />}
             <span>{shownNotice.text}</span>
@@ -15133,12 +15133,12 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 // 短路就永不重跑(这条踩过)。
                 setAttachRetryNonce((n) => n + 1);
               }}
-              className="shrink-0 px-2 py-0.5 rounded text-[0.8125rem] font-medium border border-[var(--cg-warn-border)] hover:bg-[var(--cg-hover)]"
+              className="shrink-0 px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[1.2] font-medium border border-[var(--cg-warn-border)] hover:bg-[var(--cg-hover)]"
             >重试</button>
           )}
           <button
             onClick={() => setProviderSwitchNotice(null)}
-            className="opacity-75 hover:opacity-100 text-[0.875rem] leading-none px-1"
+            className="opacity-75 hover:opacity-100 text-[0.875rem] leading-[1.2] px-1"
             title="关闭"
           >×</button>
         </div>
@@ -15158,7 +15158,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
           串扰#8:按归属门控,只在触发它的会话下显示(切会话不残留,不搞异步清理)。 */}
       {ctxOverflow && ctxOverflow.ownerKey === sessionQueueKey && (
         <div className="shrink-0 mx-6 mt-2 px-3 py-2.5 rounded-md cg-tone-err border animate-fade-up">
-          <div className="text-[0.8125rem] font-body leading-snug mb-2">
+          <div className="text-[length:var(--fs-ui)] font-body leading-snug mb-2">
             <AlertTriangle size={14} className="inline-block mr-1 align-[-2px]" />
             {ctxOverflow.wasCompact ? '/compact 失败' : '上下文超出模型窗口'}：
             {ctxOverflow.limit
@@ -15181,7 +15181,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                   setCtxOverflow(null);
                   setProviderSwitchNotice({ text: '已切到 1M 上下文模型，可继续对话或重试 /compact。' });
                 }}
-                className="px-2.5 py-1 rounded text-[0.8125rem] font-medium text-white bg-red-600 hover:bg-red-700"
+                className="px-2.5 py-1 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-white bg-red-600 hover:bg-red-700"
                 title="给当前模型加 [1m] 后缀，窗口扩到 1M（需 provider 支持）"
               >切 1M 上下文模型</button>
             )}
@@ -15198,11 +15198,11 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 useStore.getState().setPaneMessages(tabIndex, []);
                 setCtxOverflow(null);
               }}
-              className="px-2.5 py-1 rounded text-[0.8125rem] font-medium border border-[var(--cg-err-border)] hover:bg-[var(--cg-hover)]"
+              className="px-2.5 py-1 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium border border-[var(--cg-err-border)] hover:bg-[var(--cg-hover)]"
               title="在同一工作区新建一个空会话"
             >新建会话</button>
-            <span className="text-[0.75rem]">或：把鼠标悬停到较早的消息上 → 回滚，删除最旧的对话轮次后再继续。</span>
-            <button onClick={() => setCtxOverflow(null)} className="ml-auto opacity-75 hover:opacity-100 text-[0.875rem] leading-none px-1" title="关闭">×</button>
+            <span className="text-[length:var(--fs-ui)] leading-[1.2]">或：把鼠标悬停到较早的消息上 → 回滚，删除最旧的对话轮次后再继续。</span>
+            <button onClick={() => setCtxOverflow(null)} className="ml-auto opacity-75 hover:opacity-100 text-[0.875rem] leading-[1.2] px-1" title="关闭">×</button>
           </div>
         </div>
       )}
@@ -15243,7 +15243,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                         const s = getLocalSession();
                         if (s?.sessionId && s?.projectHash) fetchMessagesForTab(s.sessionId, s.projectHash);
                       }}
-                      className="px-3 py-1.5 rounded-lg border border-canvas-deep bg-canvas-warm text-[0.8125rem] font-body text-ink-muted hover:text-ink"
+                      className="px-3 py-1.5 rounded-lg border border-canvas-deep bg-canvas-warm text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink-muted hover:text-ink"
                     >重试</button>
                   </div>
                 ) : '该会话没有可显示的消息'}
@@ -15258,7 +15258,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                     type="button"
                     onClick={handleLoadOlder}
                     disabled={loadingOlder}
-                    className="px-3 py-1.5 rounded-lg border border-canvas-deep bg-canvas-warm text-[0.8125rem] font-body text-ink-muted hover:text-ink disabled:opacity-50 disabled:cursor-default"
+                    className="px-3 py-1.5 rounded-lg border border-canvas-deep bg-canvas-warm text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-ink-muted hover:text-ink disabled:opacity-50 disabled:cursor-default"
                     title="从磁盘再取一页更早的历史消息"
                   >
                     {loadingOlder ? '正在加载更早的消息…' : '加载更早的消息'}
@@ -15266,7 +15266,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                 </div>
               )}
               {historyCapped && (
-                <div data-history-cap className="px-6 py-2 text-center text-[0.75rem] text-ink-faint font-body select-none">
+                <div data-history-cap className="px-6 py-2 text-center text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body select-none">
                   已保留最近 2000 条消息，更旧的内容不再加载
                 </div>
               )}
@@ -15276,7 +15276,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               {mountFromResolved > 0 && (
                 <div
                   data-turn-placeholder
-                  className="px-6 py-2 text-center text-[0.75rem] text-ink-faint font-body select-none"
+                  className="px-6 py-2 text-center text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body select-none"
                 >
                   更早的 {mountFromResolved} 条消息尚未加载，向上滚动继续加载
                 </div>
@@ -15402,7 +15402,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
                       {/* 压缩进行中:不确定态动画条(SDK 无真实百分比)。 */}
                       {compacting && <CompactProgressBar />}
                       {contextTokens > 100_000 && (
-                        <div className="text-[0.75rem] text-ink-faint font-body mt-1">
+                        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body mt-1">
                           上下文较大({Math.round(contextTokens / 1000)}k)，首字可能较慢；若长时间无响应,可点停止后 <code className="font-mono">/compact</code> 压缩或换 provider。
                         </div>
                       )}
@@ -15431,8 +15431,8 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               {liveVisible && isStreaming && liveStatus && (
                 <div className="px-6 -mt-1 pb-3 animate-fade-in">
                   <div className={`max-w-[var(--content-max)] mx-auto ${showChatAvatar ? 'pl-[50px]' : ''}`}>
-                    <div className="flex items-center gap-2 text-[0.8125rem] text-ink-faint font-body">
-                      <Loader2 size={11} className="animate-spin shrink-0 text-amber-600" />
+                    <div className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
+                      <Loader2 size={14} className="animate-spin shrink-0 text-amber-600" />
                       <span>{liveStatus.text}</span>
                     </div>
                     {/* r11-⑥:自动压缩进行中 —— 与手动压缩同一不确定态动画条
@@ -15445,8 +15445,8 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}>· {formatCost(totalCostUsd)}</span>
               {liveVisible && isStreaming && auditChecking.length > 0 && (
                 <div className="px-6 -mt-1 pb-3 animate-fade-in">
                   <div className={`max-w-[var(--content-max)] mx-auto ${showChatAvatar ? 'pl-[50px]' : ''}`}>
-                    <div data-testid="audit-checking" className="flex items-center gap-2 text-[0.8125rem] text-ink-faint font-body">
-                      <Loader2 size={11} className="animate-spin shrink-0 text-emerald-600" />
+                    <div data-testid="audit-checking" className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
+                      <Loader2 size={14} className="animate-spin shrink-0 text-emerald-600" />
                       <span>{auditChecking[auditChecking.length - 1].toolName ? `正在审核 ${auditChecking[auditChecking.length - 1].toolName}…` : '正在审核操作…'}</span>
                     </div>
                   </div>
@@ -15867,7 +15867,7 @@ function ProviderManager({
                 setMobileDetailOpen(true);
               });
             }}
-            className={`flex-1 h-8 px-2.5 rounded-lg text-[length:var(--fs-ui)] font-medium font-body inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+            className={`flex-1 h-8 px-2.5 rounded-lg text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-body inline-flex items-center justify-center gap-1.5 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
               inspectMode === 'create'
                 ? 'bg-[var(--cgui-brand)] text-white'
                 : 'btn-accent'
@@ -15896,7 +15896,7 @@ function ProviderManager({
               }
             }}
             placeholder="筛选 Provider…"
-            className="w-full h-8 bg-canvas border border-canvas-deep rounded-lg pl-8 pr-2.5 text-[length:var(--fs-ui)] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent"
+            className="w-full h-8 bg-canvas border border-canvas-deep rounded-lg pl-8 pr-2.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink placeholder-ink-faint font-body focus:outline-none focus:border-accent"
           />
         </div>
       </div>
@@ -15904,7 +15904,7 @@ function ProviderManager({
       <ProviderListWarning warnings={listWarnings} className="mx-2.5 my-1.5 shrink-0" />
       {listError && (
         <div data-testid="provider-list-error"
-          className="mx-2.5 my-1.5 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[length:var(--fs-meta)] text-warning font-body flex items-center gap-2 shrink-0">
+          className="mx-2.5 my-1.5 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[length:var(--fs-meta)] leading-[1.2] text-warning font-body flex items-center gap-2 shrink-0">
           <span className="flex-1 min-w-0 truncate" title={listError}>
             列表加载失败：{listError}
           </span>
@@ -15933,7 +15933,7 @@ function ProviderManager({
       {/* 左栏中部独立滚动区 */}
       <div data-testid="provider-list-scroll" className="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-0.5">
         {filteredRows.length === 0 && (
-          <div className="px-3 py-6 text-center text-[length:var(--fs-meta)] text-ink-faint font-body">
+          <div className="px-3 py-6 text-center text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">
             {searchQ.trim() ? '没有匹配的 Provider' : '暂无可用 Provider'}
           </div>
         )}
@@ -15978,13 +15978,13 @@ function ProviderManager({
                 className="flex-1 min-w-0 text-left flex items-center gap-2"
               >
                 <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={16} />
-                <span title={p.name} className={`flex-1 min-w-0 text-[length:var(--fs-ui)] font-body truncate ${selected || active ? 'text-ink font-medium' : 'text-ink-soft'}`}>
+                <span title={p.name} className={`flex-1 min-w-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body truncate ${selected || active ? 'text-ink font-medium' : 'text-ink-soft'}`}>
                   {p.name}
                 </span>
                 {active && (
                   <span
                     data-testid="provider-row-active-badge"
-                    className="shrink-0 px-1.5 py-0.5 rounded-full bg-[var(--cgui-brand)] text-white text-[length:var(--fs-meta)] leading-none font-body font-medium"
+                    className="shrink-0 px-1.5 py-0.5 rounded-full bg-[var(--cgui-brand)] text-white text-[length:var(--fs-meta)] leading-[1.2] font-body font-medium"
                   >
                     当前使用
                   </span>
@@ -16017,7 +16017,7 @@ function ProviderManager({
 
       {hiddenCount > 0 && (
         <button type="button" onClick={() => setShowHidden((v) => !v)}
-          className="w-full text-left px-3 py-1.5 text-[length:var(--fs-meta)] text-ink-faint hover:text-ink border-t border-canvas-deep font-body shrink-0">
+          className="w-full text-left px-3 py-1.5 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint hover:text-ink border-t border-canvas-deep font-body shrink-0">
           {showHidden ? '收起已隐藏' : `显示 ${hiddenCount} 个已隐藏项`}
         </button>
       )}
@@ -16025,7 +16025,7 @@ function ProviderManager({
         <div className="px-2.5 py-2 border-t border-canvas-deep shrink-0">
           <button type="button" onClick={importFromCCSwitch} disabled={importing || effectiveRestricted}
             title={effectiveRestricted ? '公网受限模式禁止导入 cc-switch 配置' : undefined}
-            className="w-full text-[length:var(--fs-meta)] px-2 py-1.5 rounded border border-canvas-deep hover:bg-canvas-warm text-ink-muted font-body disabled:opacity-50 disabled:cursor-not-allowed">
+            className="w-full text-[length:var(--fs-meta)] leading-[1.2] px-2 py-1.5 rounded border border-canvas-deep hover:bg-canvas-warm text-ink-muted font-body disabled:opacity-50 disabled:cursor-not-allowed">
             {importing
               ? '导入中…'
               : importStatus.imported
@@ -16052,7 +16052,7 @@ function ProviderManager({
                 setMobileDetailOpen(false);
               });
             }}
-            className="inline-flex items-center gap-1 text-[length:var(--fs-ui)] text-accent font-body shrink-0 -ml-1 px-1 py-0.5 rounded hover:bg-canvas-warm"
+            className="inline-flex items-center gap-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent font-body shrink-0 -ml-1 px-1 py-0.5 rounded hover:bg-canvas-warm"
           >
             <ChevronLeft size={16} />
             <span>列表</span>
@@ -16061,10 +16061,10 @@ function ProviderManager({
         {inspectMode === 'create' ? (
           <>
             <div className="min-w-0 flex-1">
-              <div className="text-[length:var(--fs-title)] font-semibold text-ink font-body">
+              <div className="text-[length:var(--fs-title)] leading-snug font-semibold text-ink font-body">
                 {cloneSeed ? `复制自「${cloneSeed.name}」` : '新建自定义 Provider'}
               </div>
-              <div className="text-[length:var(--fs-meta)] text-ink-faint font-body">
+              <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">
                 保存后可在左侧选中并设为当前使用
               </div>
             </div>
@@ -16078,7 +16078,7 @@ function ProviderManager({
                   if (isNarrow) setMobileDetailOpen(false);
                 });
               }}
-              className="h-8 px-3 rounded-lg border border-canvas-deep text-[length:var(--fs-ui)] text-ink-muted hover:text-ink hover:bg-canvas-warm font-body shrink-0"
+              className="h-8 px-3 rounded-lg border border-canvas-deep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted hover:text-ink hover:bg-canvas-warm font-body shrink-0"
             >
               取消返回
             </button>
@@ -16089,18 +16089,18 @@ function ProviderManager({
               <ProviderMark row={inspectedRow} name={inspectedRow.name} official={inspectedRow.source === 'official'} size={20} />
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-[length:var(--fs-title)] font-semibold text-ink font-body truncate">{inspectedRow.name}</span>
-                  <span className="px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas-warm text-[length:var(--fs-meta)] text-ink-muted font-body">
+                  <span className="text-[length:var(--fs-title)] leading-snug font-semibold text-ink font-body truncate">{inspectedRow.name}</span>
+                  <span className="px-1.5 py-0.5 rounded border border-canvas-deep bg-canvas-warm text-[length:var(--fs-meta)] leading-[1.2] text-ink-muted font-body">
                     {protocolLabelOf(inspectedRow)}
                   </span>
                   {formDirty && (
-                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 text-[length:var(--fs-meta)] font-body">
+                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 text-[length:var(--fs-meta)] leading-[1.2] font-body">
                       未保存修改
                     </span>
                   )}
                 </div>
                 {inspectedRow.baseURL && (
-                  <div className="text-[length:var(--fs-meta)] text-ink-faint font-mono truncate max-w-[420px]" title={inspectedRow.baseURL}>
+                  <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-mono truncate max-w-[420px]" title={inspectedRow.baseURL}>
                     {inspectedRow.baseURL}
                   </div>
                 )}
@@ -16116,7 +16116,7 @@ function ProviderManager({
                     if (effectiveRestricted) return;
                     void runWithDirtyGuard(() => runHeaderTest(inspectedRow), { resetFormOnDiscard: true });
                   }}
-                  className="h-8 px-3 rounded-lg border border-canvas-deep text-[length:var(--fs-ui)] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body disabled:opacity-45 disabled:cursor-not-allowed"
+                  className="h-8 px-3 rounded-lg border border-canvas-deep text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                   {headerTestBusy ? '测试中…' : '测试连接'}
                 </button>
@@ -16130,7 +16130,7 @@ function ProviderManager({
                   if (effectiveRestricted || inspectedIsActive) return;
                   void runWithDirtyGuard(() => switchTo(inspectedRow.id), { resetFormOnDiscard: true });
                 }}
-                className={`h-8 px-3 rounded-lg text-[length:var(--fs-ui)] font-medium font-body inline-flex items-center gap-1.5 transition-colors disabled:cursor-not-allowed ${
+                className={`h-8 px-3 rounded-lg text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium font-body inline-flex items-center gap-1.5 transition-colors disabled:cursor-not-allowed ${
                   inspectedIsActive
                     ? 'border border-canvas-deep bg-canvas-warm text-ink-muted opacity-80'
                     : 'btn-accent disabled:opacity-45'
@@ -16141,7 +16141,7 @@ function ProviderManager({
             </div>
           </>
         ) : (
-          <div className="text-[length:var(--fs-title)] font-semibold text-ink font-body">
+          <div className="text-[length:var(--fs-title)] leading-snug font-semibold text-ink font-body">
             Provider 管理 · 当前：{capHint(currentProvider?.providerHint) || '—'}
           </div>
         )}
@@ -16150,7 +16150,7 @@ function ProviderManager({
       {/* 右栏主体独立滚动区 */}
       <div data-testid="provider-detail-scroll" className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-4">
         {headerTestResult && inspectMode === 'detail' && (
-          <div className={`text-[length:var(--fs-meta)] font-body rounded-lg px-3 py-2 border flex items-start gap-1.5 ${headerTestResult.ok
+          <div className={`text-[length:var(--fs-meta)] leading-[1.2] font-body rounded-lg px-3 py-2 border flex items-start gap-1.5 ${headerTestResult.ok
             ? 'text-success border-success/30 bg-success/10'
             : headerTestResult.notice
               ? 'text-warning border-warning/30 bg-warning/10'
@@ -16219,7 +16219,7 @@ function ProviderManager({
           <div className="space-y-4 max-w-[760px]">
             <div className="settings-group-card space-y-2.5">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-[length:var(--fs-prose)] font-medium text-ink font-body">端点概要</span>
+                <span className="text-[length:var(--fs-prose)] leading-[var(--lh-ui)] font-medium text-ink font-body">端点概要</span>
                 {!effectiveRestricted && (
                   <button
                     type="button"
@@ -16239,13 +16239,13 @@ function ProviderManager({
                         setMobileDetailOpen(true);
                       });
                     }}
-                    className="h-7 px-2.5 rounded-lg border border-canvas-deep text-[length:var(--fs-meta)] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body"
+                    className="h-7 px-2.5 rounded-lg border border-canvas-deep text-[length:var(--fs-meta)] leading-[1.2] text-ink-soft hover:text-ink hover:bg-canvas-warm font-body"
                   >
                     复制为自定义 Provider
                   </button>
                 )}
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[length:var(--fs-meta)] font-body">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[length:var(--fs-meta)] leading-[1.2] font-body">
                 <div className="rounded-lg bg-canvas border border-canvas-deep px-3 py-2">
                   <div className="text-ink-faint">协议类型</div>
                   <div className="text-ink mt-0.5">{protocolLabelOf(inspectedRow)}</div>
@@ -16261,14 +16261,14 @@ function ProviderManager({
                   </div>
                 )}
               </div>
-              <p className="text-[length:var(--fs-meta)] text-ink-faint font-body">
+              <p className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body">
                 点击顶栏「设为当前使用」写入 <code className="font-mono">~/.claude/settings.json</code>（自动备份），对新发消息生效。
               </p>
             </div>
             {(inspectedRow.source === 'openai' || inspectedRow.source === 'ccswitch') && (
               <fieldset disabled={effectiveRestricted} className={`min-w-0 border-0 p-0 m-0 ${effectiveRestricted ? 'opacity-70' : ''}`}>
                 <div className="settings-group-card space-y-3">
-                  <div className="text-[length:var(--fs-prose)] font-medium text-ink font-body">模型与档位覆盖</div>
+                  <div className="text-[length:var(--fs-prose)] leading-[var(--lh-prose)] font-medium text-ink font-body">模型与档位覆盖</div>
                   {inspectedRow.source === 'openai' && <OpenAIModelManager provider={inspectedRow} onSaved={load} />}
                   <ProviderOverrideEditor provider={inspectedRow} override={overrides[inspectedRow.id]} onSaved={load} />
                 </div>
@@ -16534,15 +16534,15 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
       className="glass-popover w-[340px] max-w-[calc(var(--app-w,100vw)-1.5rem)] max-h-[calc(var(--app-h,100dvh)*0.8)] overflow-y-auto py-2 animate-glass-rise"
     >
       <div className="px-3 pb-2 flex items-center gap-2 border-b border-black/5">
-        <span className="text-xs font-medium text-ink font-body">{info ? '会话信息' : '上下文用量'}</span>
-        {data?.model && <span className="text-[0.75rem] text-ink-faint font-mono truncate max-w-[130px]" title={data.model}>{data.model}</span>}
+        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">{info ? '会话信息' : '上下文用量'}</span>
+        {data?.model && <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono truncate max-w-[130px]" title={data.model}>{data.model}</span>}
         {/* r11-⑨:数据来源与口径标注 —— 本地估算 / 精确(SDK·CLI 实测,第三方经代理) + 新鲜度 + 耗时。
             r26-G3(契约 C-G3):服务端估算路径回 estimated:true → 标「估算」,
             估算不得冒充精确值展示。 */}
-        {data?.localOnly && !loading && <span className="text-[0.75rem] text-ink-faint font-body">本地估算</span>}
-        {loading && <span className="text-[0.75rem] text-ink-faint font-body">正在精确计算…</span>}
+        {data?.localOnly && !loading && <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">本地估算</span>}
+        {loading && <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">正在精确计算…</span>}
         {!loading && !data?.localOnly && data?.sampledAt && (
-          <span className="text-[0.75rem] text-ink-faint font-body" title={data.sampledAt}>
+          <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body" title={data.sampledAt}>
             {data?.estimated ? '估算（约数）' : '精确'} · {data.source === 'sdk' ? 'SDK 实测' : 'CLI 实测'}{info?.providerHintLabel ? '（第三方经代理）' : ''} · {relativeAgeLabel(data.sampledAt)}
             {Number.isFinite(data._elapsedMs) ? ` · 耗时 ${(data._elapsedMs / 1000).toFixed(1)}s` : ''}
           </span>
@@ -16552,18 +16552,18 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
           aria-label="精确计算上下文"
           className="ml-auto p-0.5 text-ink-faint hover:text-ink shrink-0" title="重新精确计算 /context（稍慢）">
           {justDone && !loading
-            ? <Check size={11} className="text-emerald-600" />
-            : <RefreshCw size={11} className={loading ? 'animate-spin' : ''} />}
+            ? <Check size={14} className="text-emerald-600" />
+            : <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />}
         </button>
       </div>
 
       {/* P1.2/r324:会话头收纳区 —— 会话编号(含复制)/消息数/模型/曾用/provider hint/工具调用/token/费用/缓存统计/最近API命中率。 */}
       {info && (
         <div className="px-3 py-2 border-b border-black/5 space-y-1.5">
-          <div className="flex items-center gap-2 text-[0.75rem] font-body">
+          <div className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
             <span className="text-ink-faint w-14 shrink-0">会话编号</span>
             <span className="font-mono text-ink-muted inline-flex items-center gap-1 min-w-0">
-              <Hash size={10} className="shrink-0" />
+              <Hash size={14} className="shrink-0" />
               <span className="truncate">{(info.sessionId || sessionId)?.slice(0, 8) || '新会话'}</span>
             </span>
             {(info.sessionId || sessionId) && (
@@ -16574,12 +16574,12 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
                 aria-label={copiedHash ? '已复制完整会话编号' : '复制完整会话编号'}
                 className="ml-auto p-1 rounded-control text-ink-faint hover:text-ink cg-hover transition-colors inline-flex items-center justify-center shrink-0"
               >
-                {copiedHash ? <Check size={11} className="text-success" /> : <Copy size={11} />}
+                {copiedHash ? <Check size={14} className="text-success" /> : <Copy size={14} />}
               </button>
             )}
           </div>
           {typeof info.messageCount === 'number' && (
-            <div className="flex items-center gap-2 text-[0.75rem] font-body">
+            <div className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
               <span className="text-ink-faint w-14 shrink-0">消息数</span>
               <span
                 data-cgui="message-count"
@@ -16593,11 +16593,11 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
             </div>
           )}
           {info.headerModel && (
-            <div className="flex items-center gap-2 text-[0.75rem] font-body">
+            <div className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
               <span className="text-ink-faint w-14 shrink-0">模型</span>
               <ModelBadge model={info.headerModel} compact />
               {(info.models || []).filter((m) => m !== info.headerModel).length > 0 && (
-                <span className="text-[0.75rem] text-ink-ghost font-mono truncate"
+                <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost font-mono truncate"
                   title={`本会话历史用过: ${(info.models || []).join(', ')}`}>
                   曾用 {(info.models || []).filter((m) => m !== info.headerModel).length} 个其他
                 </span>
@@ -16605,16 +16605,16 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
             </div>
           )}
           {info.providerHintLabel && (
-            <div className="flex items-center gap-2 text-[0.75rem] font-body">
+            <div className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
               <span className="text-ink-faint w-14 shrink-0">Provider</span>
-              <span className="text-[0.75rem] text-warning bg-warning/15 border border-warning/30 rounded px-1.5 py-px font-mono"
+              <span className="text-[length:var(--fs-meta)] leading-[1.2] text-warning bg-warning/15 border border-warning/30 rounded px-1.5 py-px font-mono"
                 title={info.providerBaseUrl ? `cc switch 路由：${info.providerBaseUrl}` : undefined}>
                 {info.providerHintLabel}
               </span>
             </div>
           )}
           {info.toolCallCount > 0 && (
-            <div className="flex items-center gap-2 text-[0.75rem] font-body">
+            <div className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
               <span className="text-ink-faint w-14 shrink-0">工具调用</span>
               <span className="font-mono text-ink-muted">{info.toolCallCount} 次</span>
             </div>
@@ -16622,11 +16622,11 @@ function ContextBreakdownButton({ contextTokens, contextWindow, contextPct, fmtT
           {/* 低危#3:第三方裸别名 → 分母为本地估算,实际窗口以服务商为准。点上方刷新
               可让上游 /context 实测校正。 */}
           {info.bareAliasWindowUnknown && (
-            <div className="text-[0.75rem] text-amber-700 font-body leading-snug">
+            <div className="text-[length:var(--fs-ui)] text-amber-700 font-body leading-snug">
               第三方中转下发裸别名,{winLabel} 分母为本地估算,实际窗口以服务商为准。
             </div>
           )}
-          <div className="flex items-center gap-2 text-[0.75rem] font-body" title={info.usageDetailTitle}>
+          <div className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body" title={info.usageDetailTitle}>
             <span className="text-ink-faint w-14 shrink-0">累计 token</span>
             <span className="font-mono text-ink-muted">{(info.totalAllTokens || 0).toLocaleString()}</span>
             {info.totalCostUsd > 0 && (
@@ -16640,7 +16640,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
           {/* r151l 判官修正:费用/工具数/模型与 token 同一统计范围,范围写在弹层里(全量/仅已加载)。 */}
           {info.statsScopeLabel && (
             <div data-cgui="badge-stats-scope"
-              className={`text-[0.75rem] leading-snug font-body ${info.statsFull ? 'text-ink-ghost' : 'text-amber-700'}`}
+              className={`text-[length:var(--fs-ui)] leading-snug font-body ${info.statsFull ? 'text-ink-ghost' : 'text-amber-700'}`}
               title={info.statsScopeLabel}>
               {info.statsScopeLabel}
             </div>
@@ -16650,20 +16650,20 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
               r151q:全部已加载时费用按逐条计价(与气泡一致),这句说明不成立,不显示。 */}
           {info.totalCostUsd > 0 && !info.costByMessage && (
             <div data-cgui="badge-cost-scope"
-              className="text-[0.75rem] leading-snug font-body text-ink-ghost"
+              className="text-[length:var(--fs-ui)] leading-snug font-body text-ink-ghost"
               title={HISTORY_COST_ESTIMATE_NOTE}>
               {HISTORY_COST_ESTIMATE_NOTE}
             </div>
           )}
           {info.cacheRead > 0 && (
-            <div className="flex items-center gap-2 text-[0.75rem] font-body" title={info.usageDetailTitle}>
+            <div className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body" title={info.usageDetailTitle}>
               <span className="text-ink-faint w-14 shrink-0">缓存命中</span>
               <span className="font-mono text-ink-muted">{info.cacheRead.toLocaleString()} · 会话累计命中率 {formatHitPctOrDash(info.cacheHitPct || 0, info.sessionCacheTotal || 0)}</span>
             </div>
           )}
           {/* r89/r324:本轮命中率 —— 单次 API 调用口径(与上方"当前占用"同一条 usage),
               与上一行的会话累计口径并列；无历史调用时仍保留展示「—」确保信息零丢失。 */}
-          <div className="flex items-center gap-2 text-[0.75rem] font-body"
+          <div className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body"
             title={`本轮缓存命中率 = 本次 API 调用的 cache_read /（cache_read + cache_creation + input）
 本次命中 ${(info.turnCacheRead || 0).toLocaleString()} / 提示侧合计 ${(info.turnCacheTotal || 0).toLocaleString()}
 单次调用的 ctxUsage 缺失时回退到整轮累加口径，该轮数值会偏低
@@ -16677,32 +16677,32 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
         </div>
       )}
 
-      {loading && !data && <div className="px-3 py-6 text-center text-xs text-ink-faint">正在计算 /context…</div>}
+      {loading && !data && <div className="px-3 py-6 text-center text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint">正在计算 /context…</div>}
       {/* r11-⑨:全新会话无任何数据 → 各类别骨架 +「计算中…」(三级回退的第三级)。 */}
       {data && pickBreakdownTier({ cached: !data.localOnly, localTokens: data.totalTokens }) === 'skeleton' && (
         <div className="px-3 pt-2 pb-1 space-y-2">
           {['系统提示', '工具定义', '消息'].map((n) => (
             <div key={n} className="flex items-center gap-2">
               <span className="w-2 h-2 rounded-sm bg-[var(--cg-hover-strong)] shrink-0" />
-              <span className="text-[0.75rem] text-ink-faint font-body flex-1">{n}</span>
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body flex-1">{n}</span>
               <span className="h-2 w-10 rounded bg-[var(--cg-hover-strong)] animate-pulse" />
             </div>
           ))}
-          <div className="text-[0.75rem] text-ink-faint font-body">{sessionId ? '计算中…' : '发送首条消息后开始统计'}</div>
+          <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">{sessionId ? '计算中…' : '发送首条消息后开始统计'}</div>
         </div>
       )}
 
       {data && pickBreakdownTier({ cached: !data.localOnly, localTokens: data.totalTokens }) !== 'skeleton' && (
         <div className="px-3 pt-2">
           <div className="flex items-baseline justify-between mb-1">
-            <span className="text-[0.75rem] text-ink-muted font-mono">
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-mono">
               {fmtTok(data.totalTokens)} / {data.windowTokens >= 1_000_000 ? '1M' : Math.round(data.windowTokens / 1000) + 'k'}
             </span>
-            <span className="text-[0.75rem] font-mono text-ink-muted">{data.pct}%</span>
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink-muted">{data.pct}%</span>
           </div>
           {/* BG2:超出名义窗口时给提示 —— 第三方端点常放宽 claude-* 模型名的窗口限制。 */}
           {data.totalTokens > data.windowTokens && (
-            <div className="text-[0.75rem] text-amber-700 font-body mb-2 leading-snug">
+            <div className="text-[length:var(--fs-ui)] text-amber-700 font-body mb-2 leading-snug">
               已超出该模型名义窗口({data.windowTokens >= 1_000_000 ? '1M' : Math.round(data.windowTokens / 1000) + 'k'})。若用第三方端点,其实际可接受的上下文可能更大;否则建议 /compact 或换 provider。
             </div>
           )}
@@ -16717,7 +16717,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
             {cats.map((c, i) => {
               const free = /free space/i.test(c.name);
               return (
-                <div key={c.name} className="flex items-center gap-2 text-[0.75rem] font-body">
+                <div key={c.name} className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
                   <span className="w-2 h-2 rounded-sm shrink-0" style={{ background: free ? 'transparent' : CTX_COLORS[i % CTX_COLORS.length], border: free ? '1px solid var(--color-ink-faint,#bbb)' : 'none' }} />
                   <span className={`flex-1 truncate ${free ? 'text-ink-faint' : 'text-ink'}`}>{c.name}</span>
                   <span className="font-mono text-ink-muted tabular-nums">{fmtTok(c.tokens)}</span>
@@ -16729,14 +16729,14 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
 
           {data.mcpServers?.length > 0 && (
             <div className="mt-3 pt-2 border-t border-black/5">
-              <button onClick={() => setShowMcp((v) => !v)} className="w-full flex items-center justify-between text-[0.75rem] text-ink-muted hover:text-ink font-body">
+              <button onClick={() => setShowMcp((v) => !v)} className="w-full flex items-center justify-between text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-ink font-body">
                 <span>MCP 各服务 ({data.mcpServers.length})</span>
                 <span className="font-mono">{showMcp ? '收起' : '展开'}</span>
               </button>
               {showMcp && (
                 <div className="mt-1.5 space-y-1">
                   {data.mcpServers.map((s) => (
-                    <div key={s.server} className="flex items-center gap-2 text-[0.75rem] font-body">
+                    <div key={s.server} className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
                       <span className="flex-1 truncate text-ink-muted">{s.server}</span>
                       <span className="font-mono text-ink-faint tabular-nums">{fmtTok(s.tokens)}</span>
                     </div>
@@ -16750,11 +16750,11 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
       {/* r11-⑨:静默降级小字(唯一的失败呈现,无弹窗无红字)+ 口径可视化脚注
           (分子/分母来源说明,防未来再盲修)。 */}
       {exactUnavailable && !loading && (
-        <div className="px-3 pt-1.5 text-[0.75rem] text-ink-faint font-body">
+        <div className="px-3 pt-1.5 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">
           精确计算暂不可用 · 显示{data?.localOnly ? '估算（来源：本地估算）' : '上次精确结果'}
         </div>
       )}
-      <div className="px-3 pt-1.5 pb-0.5 text-[0.75rem] text-ink-ghost font-body leading-relaxed border-t border-black/5 mt-2">
+      <div className="px-3 pt-1.5 pb-0.5 text-[length:var(--fs-ui)] text-ink-ghost font-body leading-relaxed border-t border-black/5 mt-2">
         口径：分子 = 单次请求实测（message_start/delta 事件，非整轮累加）；分母 = {info?.winSource || `${winLabel} 窗口`}
       </div>
     </div>
@@ -16770,7 +16770,7 @@ ${HISTORY_COST_ESTIMATE_NOTE}`}`}>
     <span ref={wrapRef} className="inline-flex shrink-0">
       <button
         onClick={toggle}
-        className={`md:h-7 max-md:py-0.5 text-[0.75rem] font-mono tabular-nums whitespace-nowrap px-2.5 rounded-full border border-[var(--cg-border-subtle)] bg-canvas-warm/80 text-ink-soft hover:text-ink transition-colors cursor-pointer inline-flex items-center gap-1 ${tone}`}
+        className={`md:h-7 max-md:py-0.5 text-[length:var(--fs-ui)] leading-[1.2] font-mono tabular-nums whitespace-nowrap px-2.5 rounded-full border border-[var(--cg-border-subtle)] bg-canvas-warm/80 text-ink-soft hover:text-ink transition-colors cursor-pointer inline-flex items-center gap-1 ${tone}`}
         title={hitTitleLine + (contextPct > 100
           ? `当前模型上下文窗口为 ${winLabel}，该会话已使用约 ${fmtTok(contextTokens)} —— 下一条消息发送将超出窗口，可能触发压缩或被上游拒绝。可切换更大窗口的模型，或手动 /compact 压缩。\n`
           : '') + (info?.bareAliasWindowUnknown
@@ -16835,12 +16835,12 @@ function LoginScreen({ onSuccess, notice = '' }) {
     >
       <form onSubmit={submit} className="w-full max-w-[320px] flex flex-col items-center gap-5">
         <div className="flex items-center gap-2">
-          <span className="text-accent text-2xl leading-none font-mono">✻</span>
+          <span className="text-accent text-2xl leading-[1.2] font-mono">✻</span>
           <span className="text-xl font-display font-semibold text-ink tracking-tight">Claude Code</span>
         </div>
-        <p className="text-[0.8125rem] text-ink-muted font-body text-center">远程访问需要密码</p>
+        <p className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body text-center">远程访问需要密码</p>
         {notice && (
-          <div data-testid="login-revoked-notice" className="w-full text-[0.75rem] cg-tone-warn border rounded-lg px-3 py-2 font-body text-center leading-relaxed">
+          <div data-testid="login-revoked-notice" className="w-full text-[length:var(--fs-ui)] cg-tone-warn border rounded-lg px-3 py-2 font-body text-center leading-relaxed">
             {notice}
           </div>
         )}
@@ -16850,7 +16850,7 @@ function LoginScreen({ onSuccess, notice = '' }) {
           placeholder="访问密码"
           className="w-full text-[0.9375rem] font-body rounded-panel border border-canvas-deep bg-canvas-warm px-4 py-3 text-ink focus:outline-none focus:border-accent"
         />
-        {error && <span className="text-[0.8125rem] text-error font-body">{error}</span>}
+        {error && <span className="text-[length:var(--fs-ui)] leading-[1.2] text-error font-body">{error}</span>}
         <button
           type="submit" disabled={busy || !password}
           className="w-full py-3 rounded-panel bg-accent text-on-accent font-body font-medium text-[0.9375rem] disabled:opacity-50 transition-opacity"
@@ -16876,7 +16876,7 @@ function MobileMenuRow({ icon: Icon, label, value, onClick, danger = false, chev
       {/* 审计批A5:红点提醒(有可用更新等)。桌面 PanelDock 同语义。 */}
       {dot && <span className="w-1.5 h-1.5 rounded-full bg-red-500 shrink-0 animate-pulse" />}
       {value != null && value !== '' && (
-        <span className="text-[0.8125rem] text-ink-faint font-body truncate max-w-[44%] text-right shrink-0">{value}</span>
+        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body truncate max-w-[44%] text-right shrink-0">{value}</span>
       )}
       {chevron && <ChevronRight size={16} className="text-ink-ghost shrink-0" />}
     </button>
@@ -16889,9 +16889,9 @@ function MobileSegmented({ options, onChange }) {
     <div className={`flex items-center ${compact ? 'gap-0.5' : 'gap-1'} rounded-panel bg-canvas-warm p-0.5`}>
       {options.map((o) => (
         <button key={String(o.value)} onClick={() => onChange(o.value)}
-          className={`flex-1 min-w-0 flex items-center justify-center ${compact ? 'gap-0.5 px-1 text-[0.75rem] sm:text-[0.8125rem] whitespace-nowrap' : 'gap-1 text-[0.8125rem]'} py-2 rounded-lg font-body transition-colors ${
+          className={`flex-1 min-w-0 flex items-center justify-center ${compact ? 'gap-0.5 px-1 text-[length:var(--fs-ui)] sm:text-[length:var(--fs-ui)] leading-[var(--lh-ui)] whitespace-nowrap' : 'gap-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)]'} py-2 rounded-lg font-body transition-colors ${
             o.active ? 'bg-accent text-on-accent shadow-panel' : 'text-ink-muted hover:text-ink'}`}>
-          {o.icon && <o.icon size={13} />}{o.label}
+          {o.icon && <o.icon size={14} />}{o.label}
         </button>
       ))}
     </div>
@@ -16983,13 +16983,13 @@ function MobileModelPage({ permKey }) {
       <div className="px-4 py-2.5 border-b border-canvas-deep/40 space-y-2">
         <div className="flex gap-2">
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索模型…"
-            className="flex-1 bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[0.8125rem] text-ink focus:outline-none focus:border-accent" />
+            className="flex-1 bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[length:var(--fs-ui)] leading-[1.2] text-ink focus:outline-none focus:border-accent" />
           <button
             type="button"
             onClick={() => { if (!isMobileRestricted) void doFetch(); }}
             disabled={fetching || isMobileRestricted}
             title={isMobileRestricted ? '公网受限模式禁止拉取并写回模型列表' : undefined}
-            className="px-3 py-2 text-[0.8125rem] border border-accent text-accent rounded-lg disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+            className="px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] border border-accent text-accent rounded-lg disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
           >
             {fetching ? '拉取中…' : '拉取最新'}
           </button>
@@ -16999,23 +16999,23 @@ function MobileModelPage({ permKey }) {
           <input value={customInput} onChange={(e) => setCustomInput(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) { const v = customInput.trim(); if (v) { addCustom(v); setCustomInput(''); } } }}
             placeholder="自定义模型 ID…"
-            className="flex-1 bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[0.8125rem] font-mono text-ink focus:outline-none focus:border-accent" />
+            className="flex-1 bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink focus:outline-none focus:border-accent" />
           <button onClick={() => { const v = customInput.trim(); if (v) { addCustom(v); setCustomInput(''); } }}
             disabled={!customInput.trim()}
-            className="px-3 py-2 text-[0.8125rem] bg-accent text-on-accent rounded-lg disabled:bg-canvas-deep disabled:text-ink-ghost">应用</button>
+            className="px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] bg-accent text-on-accent rounded-lg disabled:bg-canvas-deep disabled:text-ink-ghost">应用</button>
         </div>
-        {fetchNote && <div className="text-[0.75rem] text-ink-faint font-body">{fetchNote}</div>}
+        {fetchNote && <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">{fetchNote}</div>}
       </div>
       <button onClick={toggle1m}
         title={native1m ? '该模型原生 1M，开启无额外效果' : undefined}
         className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-canvas-warm transition-colors border-b border-canvas-deep/40">
         <div className="flex-1 min-w-0">
           <div className="text-[0.875rem] font-body text-ink">1M 上下文</div>
-          <div className="text-[0.75rem] text-ink-faint font-body leading-snug">
+          <div className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug">
             给当前模型追加 [1m] 后缀。opus-4.6 / sonnet-4.6 原生窗口为 200K，需开启此项才是 1M；opus-4.7 及以上、sonnet-5 及以上、haiku-5.5、fable-5 系列原生即 1M，开启无额外效果。改动在下一条消息发出时生效。
           </div>
         </div>
-        <span className={`text-[0.75rem] px-2 py-0.5 rounded font-mono shrink-0 ${has1m ? 'bg-accent text-on-accent' : 'bg-canvas-deep text-ink-faint'}`}>
+        <span className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] px-2 py-0.5 rounded font-mono shrink-0 ${has1m ? 'bg-accent text-on-accent' : 'bg-canvas-deep text-ink-faint'}`}>
           {has1m ? '已开启' : '关闭'}
         </span>
       </button>
@@ -17026,11 +17026,11 @@ function MobileModelPage({ permKey }) {
             className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-canvas-warm transition-colors">
             <div className="flex-1 min-w-0">
               <div className="text-[0.875rem] font-body text-ink truncate">{m.name}</div>
-              <div className="text-[0.75rem] text-ink-faint font-mono truncate">{m.source === 'cli-alias' ? '由 CLI 解析到当前 tier 最新' : m.id}</div>
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono truncate">{m.source === 'cli-alias' ? '由 CLI 解析到当前 tier 最新' : m.id}</div>
             </div>
             {/* 同 SessionSelectors:空 tier 不渲染空药丸,选中行让位给勾 */}
             {m.tier && !active && (
-              <span className="text-[0.75rem] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{m.tier}</span>
+              <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1.5 py-0.5 bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{m.tier}</span>
             )}
             {active && <Check size={16} className="text-accent shrink-0" />}
           </button>
@@ -17043,7 +17043,7 @@ function MobileModelPage({ permKey }) {
             className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-canvas-warm transition-colors">
             <div className="flex-1 min-w-0">
               <div className="text-[0.875rem] font-body text-ink truncate">{m.name}</div>
-              <div className="text-[0.75rem] text-ink-faint font-mono truncate">实时拉取</div>
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono truncate">实时拉取</div>
             </div>
             {active && <Check size={16} className="text-accent shrink-0" />}
           </button>
@@ -17056,9 +17056,9 @@ function MobileModelPage({ permKey }) {
             <button onClick={() => pick(m.id)} className="flex-1 min-w-0 text-left">
               <div className="text-[0.875rem] font-body text-ink truncate flex items-center gap-1.5">
                 {m.name}
-                <span className="text-[0.75rem] px-1 py-px bg-accent-subtle text-accent rounded font-mono shrink-0">自定义</span>
+                <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px bg-accent-subtle text-accent rounded font-mono shrink-0">自定义</span>
               </div>
-              <div className="text-[0.75rem] text-ink-faint font-mono truncate">{m.id}</div>
+              <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-mono truncate">{m.id}</div>
             </button>
             {active && <Check size={16} className="text-accent shrink-0" />}
             <button onClick={() => useStore.getState().removeCustomModel(m.id)} title="移除"
@@ -17108,18 +17108,18 @@ function MobileEffortSection({ permKey, effortPermKey = undefined }) {
   return (
     <div data-testid="mobile-effort-section" className="shrink-0 border-t border-canvas-deep bg-canvas px-4 py-3">
       <div className="flex items-center justify-between gap-2 mb-1.5">
-        <span className="text-[0.8125rem] font-medium text-ink font-body">
+        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">
           {openAIProtocol ? '思考强度 (reasoning_effort)' : '思考强度'}
         </span>
         {!locked && (
-          <span className="text-[0.75rem] text-ink-faint font-body truncate">{defaultHint}</span>
+          <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body truncate">{defaultHint}</span>
         )}
       </div>
       {!locked && capsNote && (
-        <div className="mb-1.5 text-[0.75rem] text-ink-faint font-body leading-snug">{capsNote}</div>
+        <div className="mb-1.5 text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug">{capsNote}</div>
       )}
       {locked ? (
-        <div className="text-[0.75rem] text-ink-faint font-body">当前模型不支持思考，不会下发思考参数</div>
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">当前模型不支持思考，不会下发思考参数</div>
       ) : (
         <div className="flex flex-wrap gap-1.5">
           {levels.map((e) => {
@@ -17134,7 +17134,7 @@ function MobileEffortSection({ permKey, effortPermKey = undefined }) {
                   useStore.getState().setEffortFor(effectiveEffortKey, e.id);
                   if (bareModelId) { try { localStorage.setItem(effortMemoryKey(providerHint, bareModelId), e.id); } catch {} }
                 }}
-                className={`px-2.5 py-1.5 rounded-control text-[0.8125rem] font-body border transition-colors ${
+                className={`px-2.5 py-1.5 rounded-control text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body border transition-colors ${
                   active
                     ? 'bg-accent text-on-accent border-accent font-medium'
                     : 'bg-canvas-warm text-ink-soft border-canvas-deep hover:bg-canvas-deep/60'
@@ -17166,9 +17166,9 @@ function MobileEffortSection({ permKey, effortPermKey = undefined }) {
 function OverrideSelect({ label, value, onChange, models }) {
   return (
     <label className="flex items-center gap-2">
-      <span className="text-[0.75rem] text-ink-faint font-body w-14 shrink-0">{label}</span>
+      <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body w-14 shrink-0">{label}</span>
       <select value={value} onChange={(e) => onChange(e.target.value)}
-        className="flex-1 min-w-0 text-[0.75rem] font-mono px-1.5 py-1 rounded border border-canvas-deep bg-canvas text-ink">
+        className="flex-1 min-w-0 text-[length:var(--fs-ui)] leading-[1.2] font-mono px-1.5 py-1 rounded border border-canvas-deep bg-canvas text-ink">
         <option value="">（选中模型）</option>
         {/* 防御:万一某 provider 的 models 是对象数组(如 /api/model 那样),取 .id 转字符串,
             绝不把对象当 React child 渲染(否则整页白屏,见 api-model 那次)。 */}
@@ -17217,8 +17217,8 @@ function ProviderOverrideEditor({ provider, override, onSaved }) {
   if (models.length === 0) return null; // 无可选模型 → 不显示(官方/无 _MODEL 列表)
   return (
     <div className="mt-1.5">
-      <button onClick={() => setOpen((v) => !v)} className="text-[0.75rem] text-accent font-body flex items-center gap-1">
-        <Settings size={12} /> 默认模型·档位映射{open ? ' ▴' : ' ▾'}
+      <button onClick={() => setOpen((v) => !v)} className="text-[length:var(--fs-ui)] leading-[1.2] text-accent font-body flex items-center gap-1">
+        <Settings size={14} /> 默认模型·档位映射{open ? ' ▴' : ' ▾'}
       </button>
       {open && (
         <div className="mt-1.5 rounded-lg border border-canvas-deep p-2 space-y-1.5">
@@ -17230,11 +17230,11 @@ function ProviderOverrideEditor({ provider, override, onSaved }) {
             <OverrideSelect models={models} label="fable" value={tier.fable} onChange={(v) => setTier((s) => ({ ...s, fable: v }))} />
           </div>
           <button onClick={save} disabled={busy}
-            className="w-full px-3 py-1.5 text-[0.8125rem] bg-accent text-on-accent rounded-lg disabled:opacity-50">
+            className="w-full px-3 py-1.5 text-[length:var(--fs-ui)] leading-[1.2] bg-accent text-on-accent rounded-lg disabled:opacity-50">
             {busy ? '保存中…' : '保存'}
           </button>
           {saveMsg && (
-            <div className="text-[0.75rem] font-body text-success mt-1 text-center">{saveMsg}</div>
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body text-success mt-1 text-center">{saveMsg}</div>
           )}
         </div>
       )}
@@ -17290,26 +17290,26 @@ function OpenAIModelManager({ provider, onSaved }) {
   const list = [...new Set([...all, ...(provider.models || [])])];
   return (
     <div className="mt-1.5">
-      <button onClick={toggleOpen} className="text-[0.75rem] text-accent font-body flex items-center gap-1">
-        <Cpu size={12} /> 管理模型(自动拉取·多选){open ? ' ▴' : ' ▾'}
+      <button onClick={toggleOpen} className="text-[length:var(--fs-ui)] leading-[1.2] text-accent font-body flex items-center gap-1">
+        <Cpu size={14} /> 管理模型(自动拉取·多选){open ? ' ▴' : ' ▾'}
       </button>
       {open && (
         <div className="mt-1.5 rounded-lg border border-canvas-deep p-2 space-y-1.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[0.75rem] text-ink-faint font-body">{busy === 'fetch' ? '拉取中…' : note}</span>
-            <button onClick={load} disabled={!!busy} className="text-[0.75rem] text-accent disabled:opacity-50">重新拉取</button>
+            <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body">{busy === 'fetch' ? '拉取中…' : note}</span>
+            <button onClick={load} disabled={!!busy} className="text-[length:var(--fs-ui)] leading-[1.2] text-accent disabled:opacity-50">重新拉取</button>
           </div>
           <div className="max-h-44 overflow-y-auto space-y-0.5">
             {list.map((m) => (
               <label key={m} className="flex items-center gap-2 px-1 py-1 rounded hover:bg-canvas-warm cursor-pointer">
                 <input type="checkbox" checked={checked.has(m)} onChange={() => flip(m)} className="accent-[var(--color-accent)]" />
-                <span className="text-[0.8125rem] font-mono text-ink truncate">{m}</span>
+                <span className="text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink truncate">{m}</span>
               </label>
             ))}
-            {list.length === 0 && <div className="text-[0.75rem] text-ink-faint px-1 py-2">无模型,点「重新拉取」或检查 provider 配置</div>}
+            {list.length === 0 && <div className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint px-1 py-2">无模型,点「重新拉取」或检查 provider 配置</div>}
           </div>
           <button onClick={save} disabled={busy === 'save'}
-            className="w-full px-3 py-1.5 text-[0.8125rem] bg-accent text-on-accent rounded-lg disabled:opacity-50">
+            className="w-full px-3 py-1.5 text-[length:var(--fs-ui)] leading-[1.2] bg-accent text-on-accent rounded-lg disabled:opacity-50">
             {busy === 'save' ? '保存中…' : `保存所选(${checked.size})`}
           </button>
         </div>
@@ -17897,7 +17897,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
     } catch (e) { confirmDialog('保存失败：' + e.message); }
     setBusy('');
   };
-  const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[length:var(--fs-ui)] text-ink focus:outline-none focus:border-accent';
+  const inputCls = 'w-full bg-canvas-warm border border-canvas-deep rounded-lg px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink focus:outline-none focus:border-accent';
   const handleFormKeyDown = (e) => {
     if (isImeReactKeydown(e)) return;
     if (e.key === 'Escape' && e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT')) {
@@ -17924,7 +17924,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       {!embedded && (
         <div className="flex items-center gap-2">
           <button onClick={close} className="p-1 -ml-1 text-ink-faint hover:text-ink" title="返回"><ArrowLeft size={16} /></button>
-          <span className="flex-1 text-[0.8125rem] font-display font-semibold text-ink">{isEdit ? '编辑 Provider' : '新增 Provider'}<span className="text-[0.75rem] font-body font-normal text-ink-faint ml-1">保存到本机</span></span>
+          <span className="flex-1 text-[length:var(--fs-ui)] leading-[1.2] font-display font-semibold text-ink">{isEdit ? '编辑 Provider' : '新增 Provider'}<span className="text-[length:var(--fs-ui)] leading-[1.2] font-body font-normal text-ink-faint ml-1">保存到本机</span></span>
           <button onClick={close} className="p-1 text-ink-faint hover:text-ink"><X size={16} /></button>
         </div>
       )}
@@ -17937,7 +17937,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
           用户只需填 API key 然后保存。编辑模式下不显示(避免误覆盖用户已有配置)。 */}
       {!isEdit && (
         <div className="flex items-center gap-2">
-          <span className="text-[0.75rem] text-ink-faint shrink-0 whitespace-nowrap">内置模板</span>
+          <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint shrink-0 whitespace-nowrap">内置模板</span>
           <select
             defaultValue=""
             onChange={(e) => {
@@ -17981,7 +17981,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       {avatarOpen && (
         <div className="p-2.5 rounded-lg border border-canvas-deep bg-canvas-warm space-y-2">
           <div className="flex items-center gap-2">
-            <span className="text-[0.75rem] text-ink-faint font-body shrink-0">内置图标 {markList.length} 枚(网格可滚动)</span>
+            <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body shrink-0">内置图标 {markList.length} 枚(网格可滚动)</span>
             <input className={`${inputCls} flex-1`} placeholder="搜索图标(名称或厂商别名)" value={markQ}
               onChange={(e) => setMarkQ(e.target.value)} />
           </div>
@@ -17993,17 +17993,17 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
               </button>
             ))}
             {markList.length === 0 && (
-              <p className="text-[0.75rem] text-ink-faint font-body py-1">没有匹配的内置图标。可改用下方的上传图片或 emoji。</p>
+              <p className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint font-body py-1">没有匹配的内置图标。可改用下方的上传图片或 emoji。</p>
             )}
           </div>
           <div className="flex items-center gap-2">
             <button type="button" onClick={() => avatarFileRef.current?.click()} disabled={avatarBusy}
-              className="px-2 py-1.5 text-[0.75rem] rounded-lg border border-canvas-deep text-ink-muted hover:border-accent disabled:opacity-50">上传图片</button>
+              className="px-2 py-1.5 text-[length:var(--fs-ui)] leading-[1.2] rounded-lg border border-canvas-deep text-ink-muted hover:border-accent disabled:opacity-50">上传图片</button>
             <input ref={avatarFileRef} type="file" accept="image/png,image/jpeg,image/webp" className="hidden"
               onChange={(e) => { uploadAvatarFile(e.target.files?.[0]); e.target.value = ''; }} />
             {avatar && (
               <button type="button" onClick={() => { setAvatar(''); setAvatarErr(''); }}
-                className="px-2 py-1.5 text-[0.75rem] rounded-lg border border-canvas-deep text-ink-faint hover:text-ink">移除头像</button>
+                className="px-2 py-1.5 text-[length:var(--fs-ui)] leading-[1.2] rounded-lg border border-canvas-deep text-ink-faint hover:text-ink">移除头像</button>
             )}
           </div>
           <div className="flex items-center gap-2">
@@ -18011,18 +18011,18 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
               onChange={(e) => setAvatarInput(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && !isImeReactKeydown(e)) { e.preventDefault(); applyAvatarInput(); } }} />
             <button type="button" onClick={applyAvatarInput} disabled={avatarBusy || !avatarInput.trim()}
-              className="shrink-0 px-2 py-1.5 text-[0.75rem] rounded-lg border border-canvas-deep text-ink-muted hover:border-accent disabled:opacity-50">
+              className="shrink-0 px-2 py-1.5 text-[length:var(--fs-ui)] leading-[1.2] rounded-lg border border-canvas-deep text-ink-muted hover:border-accent disabled:opacity-50">
               {avatarBusy ? '抓取中…' : '使用'}</button>
           </div>
-          {avatarErr && <p className="text-[0.75rem] text-error font-body leading-relaxed">{avatarErr}</p>}
-          <p className="text-[0.75rem] text-ink-faint font-body leading-relaxed">
+          {avatarErr && <p className="text-[length:var(--fs-ui)] text-error font-body leading-relaxed">{avatarErr}</p>}
+          <p className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-relaxed">
             图片抓取后保存在本机 <code className="font-mono">~/.claude-gui/avatars</code>，显示时不再访问原地址。仅接受 https 地址与 png / jpeg / webp 格式，单张上限 1MB。未设置头像时按 Provider 名称取默认图标。
           </p>
         </div>
       )}
       <input data-testid="provider-baseurl" className={`${inputCls} font-mono`} placeholder="Base URL (https://...)" value={baseURL} onChange={(e) => setBaseURL(e.target.value)} />
       {type === 'gemini' && /\/openai\/?(?:[?#].*)?$/i.test(baseURL.trim()) && (
-        <p data-testid="gemini-openai-suffix-hint" className="text-[0.75rem] text-warning font-body leading-relaxed">
+        <p data-testid="gemini-openai-suffix-hint" className="text-[length:var(--fs-ui)] text-warning font-body leading-relaxed">
           提示：当前已选「Gemini 原生」协议，但 Base URL 以 <code className="font-mono">/openai</code> 结尾。原生协议通常应去掉 <code className="font-mono">/openai</code> 后缀（例如 <code className="font-mono">https://generativelanguage.googleapis.com/v1beta</code>）。
         </p>
       )}
@@ -18058,10 +18058,10 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
             value={quotaKey} onChange={(e) => setQuotaKey(e.target.value)} />
           {savedQuotaKey && !quotaKey.trim() && (
             <button type="button" onClick={() => setQuotaKeyCleared(true)}
-              className="shrink-0 px-2 py-2 text-[0.75rem] text-ink-faint hover:text-ink border border-canvas-deep rounded-lg">清除</button>
+              className="shrink-0 px-2 py-2 text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint hover:text-ink border border-canvas-deep rounded-lg">清除</button>
           )}
         </div>
-        <p className="mt-1 text-[0.75rem] text-ink-faint leading-relaxed">
+        <p className="mt-1 text-[length:var(--fs-ui)] text-ink-faint leading-relaxed">
           {savedQuotaKey && !quotaKey.trim() ? '已保存密钥。' : ''}
           {quotaKeyCleared && !quotaKey.trim() ? '保存后清除已存密钥。' : ''}
           留空时使用上方的 API 密钥查询额度。OpenRouter 需填写 management key 才能读取账户余额，否则仅能读取该密钥的花费上限；MiniMax 的套餐额度接口可能要求订阅密钥。其余 provider 无需填写。
@@ -18094,18 +18094,18 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
               </select>
             </div>
             <button type="button" data-testid="provider-quota-test" onClick={testQuotaEndpoint} disabled={!!busy}
-              className="px-3 py-2 text-[0.8125rem] border border-canvas-deep text-ink-muted hover:text-ink rounded-lg disabled:opacity-50">
+              className="px-3 py-2 text-[length:var(--fs-ui)] leading-[1.2] border border-canvas-deep text-ink-muted hover:text-ink rounded-lg disabled:opacity-50">
               {busy === 'quotaTest' ? '测试中…' : '测试额度接口'}
             </button>
             {quotaTestResult && (
               <div data-testid="provider-quota-test-result" data-state={quotaTestResult.ok ? 'ok' : 'fail'}
-                className={`text-[0.75rem] font-body rounded-lg px-3 py-2 border break-all whitespace-pre-wrap ${quotaTestResult.ok
+                className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body rounded-lg px-3 py-2 border break-all whitespace-pre-wrap ${quotaTestResult.ok
                   ? 'text-success border-success/30 bg-success/10'
                   : 'text-error border-error/30 bg-error/10'}`}>
                 {quotaTestResult.text}
               </div>
             )}
-            <p className="text-[0.75rem] text-ink-faint font-body leading-relaxed">
+            <p className="text-[length:var(--fs-ui)] text-ink-faint font-body leading-relaxed">
               填写后额度查询改打这个地址，不再按 provider 地址自动识别。取值路径按点号分层、数组下标写作 [0]，例如 data.balance、balance_infos[0].total_balance。该地址会收到你的额度查询密钥（未填写时用上方 API 密钥）。
             </p>
           </div>
@@ -18117,7 +18117,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       {/* AZ8:默认模型 —— 切到此 provider 且未指定模型时用它(否则永远用列表第一个),
           子代理 model-less 解析也回退到它。选项来自上方「模型」框。 */}
       <div className="flex items-center gap-2">
-        <span className="text-[0.75rem] text-ink-faint shrink-0 whitespace-nowrap">默认模型</span>
+        <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint shrink-0 whitespace-nowrap">默认模型</span>
         <select value={defaultModel} onChange={(e) => setDefaultModel(e.target.value)}
           className={`${inputCls} flex-1 cursor-pointer font-mono`}
           title="切到此 provider 时的默认模型;留空则用模型列表第一个">
@@ -18129,10 +18129,10 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
           provider 的真实模型(简单任务用便宜的、难的用强的)。留空 = 回退默认模型/选中模型。
           要生效:agent .md 写别名(model: haiku)而非具体 id(具体 id 优先级更高,绕过映射)。 */}
       <div className="space-y-1.5 pt-0.5">
-        <div className="text-[0.75rem] text-ink-faint">档位映射 <span className="text-ink-faint/70">子代理/标题/compact 走便宜档,主对话走强档;留空 = 用默认模型</span></div>
+        <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint">档位映射 <span className="text-ink-faint/70">子代理/标题/compact 走便宜档,主对话走强档;留空 = 用默认模型</span></div>
         {[['haiku', 'Haiku 档(子代理/标题/便宜)'], ['sonnet', 'Sonnet 档(常规)'], ['opus', 'Opus 档(最强)'], ['fable', 'Fable 档(CLI 第四档,agent 可写 model:fable)']].map(([tier, label]) => (
           <div key={tier} className="flex items-center gap-2">
-            <span className="text-[0.75rem] text-ink-faint shrink-0 w-14 whitespace-nowrap">{tier}</span>
+            <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint shrink-0 w-14 whitespace-nowrap">{tier}</span>
             <select value={tierModels[tier]} onChange={(e) => setTierModels((s) => ({ ...s, [tier]: e.target.value }))}
               className={`${inputCls} flex-1 cursor-pointer font-mono`} title={label}>
               <option value="">— 回退默认模型 —</option>
@@ -18145,7 +18145,7 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
           (大窗模型不再被 200K 假设过早压缩);留空 → CLI 默认。带 [1m] 的模型名无需填(1M 开关
           自动联动)。 */}
       <div className="flex items-center gap-2 pt-0.5">
-        <span className="text-[0.75rem] text-ink-faint shrink-0 whitespace-nowrap">上下文窗口</span>
+        <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-faint shrink-0 whitespace-nowrap">上下文窗口</span>
         <input value={ctxWindow} onChange={(e) => setCtxWindow(e.target.value.replace(/[^\d]/g, ''))}
           placeholder="可选,token 数。如 1000000(qwen/gemini 1M)、262144(256K)"
           className={`${inputCls} flex-1 font-mono`}
@@ -18158,22 +18158,22 @@ function CustomProviderForm({ onSaved, editing, onCancel, onDirtyChange, customC
       <ProviderThinkingEditor value={modelCaps} onChange={setModelCaps} models={parseModels()} inputCls={inputCls} />
       <div className="flex gap-2">
         <button onClick={fetchModels} disabled={!!busy}
-          className="flex-1 px-3 py-2 text-[0.8125rem] border border-accent text-accent rounded-lg disabled:opacity-50">
+          className="flex-1 px-3 py-2 text-[length:var(--fs-ui)] leading-[1.2] border border-accent text-accent rounded-lg disabled:opacity-50">
           {busy === 'fetch' ? '获取中…' : '获取模型'}
         </button>
         <button onClick={testConnection} disabled={!!busy}
           title="给默认模型(或列表第一个)发一个最小请求,验证鉴权 + 模型是否可达"
-          className="flex-1 px-3 py-2 text-[0.8125rem] border border-canvas-deep text-ink-muted hover:text-ink rounded-lg disabled:opacity-50">
+          className="flex-1 px-3 py-2 text-[length:var(--fs-ui)] leading-[1.2] border border-canvas-deep text-ink-muted hover:text-ink rounded-lg disabled:opacity-50">
           {busy === 'test' ? '测试中…' : '测试连接'}
         </button>
         <button onClick={save} disabled={!!busy} data-testid="provider-save"
-          className="flex-1 px-3 py-2 text-[length:var(--fs-ui)] bg-accent text-on-accent rounded-lg disabled:opacity-50">
+          className="flex-1 px-3 py-2 text-[length:var(--fs-ui)] leading-[1.2] bg-accent text-on-accent rounded-lg disabled:opacity-50">
           {busy === 'save' ? '保存中…' : (isEdit ? '保存修改' : '保存')}
         </button>
       </div>
       {/* BZ-1:连接测试结果(成功/失败原因,可见且不自动消失) */}
       {testResult && (
-        <div className={`text-[0.75rem] font-body rounded-lg px-3 py-2 border ${testResult.ok
+        <div className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body rounded-lg px-3 py-2 border ${testResult.ok
           ? 'text-success border-success/30 bg-success/10'
           : testResult.notice
             ? 'text-warning border-warning/30 bg-warning/10'
@@ -18307,14 +18307,14 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
         const rows = mergeProviderLists({ providers, openaiProviders, customProviders, hidden: hiddenProviders });
         return (<>
           <div className="px-4 pt-3 pb-1 border-t border-canvas-deep/40 mt-1">
-            <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">全部 Provider · 点行展开模型,选模型即切换</div>
+            <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body">全部 Provider · 点行展开模型,选模型即切换</div>
           </div>
           {/* r126:配置文件损坏 / cc-switch 库出错的警告行(锚点 provider-list-warning,与桌面同一组件)。 */}
-          <ProviderListWarning warnings={listWarnings} className="mx-4 my-1" textClass="text-[0.75rem]" />
+          <ProviderListWarning warnings={listWarnings} className="mx-4 my-1" textClass="text-[length:var(--fs-ui)] leading-[var(--lh-ui)]" />
           {/* r125:加载失败只加一行说明 + 「重试」,列表保持上一次成功的结果。 */}
           {listError && (
             <div data-testid="provider-list-error"
-              className="mx-4 my-1 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[0.75rem] text-warning font-body flex items-center gap-2">
+              className="mx-4 my-1 px-2 py-1.5 rounded border border-warning/30 bg-warning/10 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-warning font-body flex items-center gap-2">
               <span className="flex-1 min-w-0 truncate" title={listError}>
                 Provider 列表加载失败：{listError}{rows.length ? '。当前显示的是上一次加载的结果。' : ''}
               </span>
@@ -18339,7 +18339,7 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
                     <ProviderMark row={p} name={p.name} official={p.source === 'official'} size={18} />
                     <span className={`flex-1 min-w-[64px] text-[0.875rem] font-body truncate ${cur ? 'text-accent font-medium' : 'text-ink'}`}>{p.name}</span>
                     {p.source === 'custom' && p.type && (
-                      <span className="text-[0.75rem] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>
+                      <span className="text-[length:var(--fs-meta)] leading-[1.2] px-1 py-px bg-canvas-deep text-ink-faint rounded font-mono shrink-0">{p.type}</span>
                     )}
                     <ProviderSourceBadge p={p} />
                     {cur && <Check size={16} className="text-accent shrink-0" />}
@@ -18352,7 +18352,7 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
                       // 当前激活 provider:内嵌原「模型」页(选择=per-pane pin,不重复切换;
                       // 搜索/拉取最新/自定义 ID/1M 开关全保留)。
                       <>
-                        <div className="px-4 pt-1 text-[0.75rem] text-ink-faint font-body">当前 Provider · 选择模型仅作用于当前会话</div>
+                        <div className="px-4 pt-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">当前 Provider · 选择模型仅作用于当前会话</div>
                         <MobileModelPage permKey={permKey} />
                       </>
                     ) : (
@@ -18365,8 +18365,8 @@ function MobileProviderPage({ permKey, effortPermKey = undefined, onPicked, onMa
                             onClick={() => { if (!isMobileRestricted) void pickModel(p, m); }}
                             className={`w-full flex items-center gap-2 pl-8 pr-4 py-2.5 text-left hover:bg-canvas-warm transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${switching ? 'opacity-50' : ''}`}
                           >
-                            <span className="flex-1 text-[0.8125rem] font-mono text-ink truncate">{m || '（默认模型）'}</span>
-                            <span className="text-[0.75rem] text-ink-faint font-body shrink-0">切换并使用</span>
+                            <span className="flex-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink truncate">{m || '（默认模型）'}</span>
+                            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body shrink-0">切换并使用</span>
                           </button>
                         ))}
                       </div>
@@ -18412,19 +18412,19 @@ function MobileAppearancePage({ push }) {
   const fontName = FONT_OPTIONS.find((f) => f.id === readingFont)?.name || readingFont;
   return (
     <div className="py-2">
-      <div className="px-4 pb-2 text-[0.75rem] text-ink-faint font-body">明暗</div>
+      <div className="px-4 pb-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">明暗</div>
       <div className="px-4 pb-1">
         <MobileSegmented onChange={(v) => setTheme(themeFamily, v)}
           options={TONES.map((t) => ({ value: t.id, label: t.label, icon: t.Icon, active: themeTone === t.id }))} />
       </div>
       <MobileMenuRow icon={Palette} label="配色方案" value={famName} onClick={() => push('theme')} />
-      <div className="px-4 pt-2 pb-2 text-[0.75rem] text-ink-faint font-body">界面字体大小</div>
+      <div className="px-4 pt-2 pb-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">界面字体大小</div>
       <div className="px-4 pb-1">
         <MobileSegmented onChange={(v) => setUiFontScale(v)}
           options={FONT_SCALES.map((o) => ({ ...o, active: Math.abs(uiFontScale - o.value) < 0.03 }))} />
       </div>
       <MobileMenuRow icon={Type} label="界面与正文字体" value={fontName} onClick={() => push('readingfont')} />
-      <div className="px-4 pt-2 pb-2 text-[0.75rem] text-ink-faint font-body">对话显示</div>
+      <div className="px-4 pt-2 pb-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">对话显示</div>
       <div className="px-4 py-2 flex items-center justify-between gap-3">
         <span className="text-[0.875rem] text-ink font-body">显示对话头像</span>
         <button
@@ -18445,7 +18445,7 @@ function MobileAppearancePage({ push }) {
         </button>
       </div>
       <MobileMenuRow icon={MessageSquare} label="聊天模式" value={chatMode ? '开' : '关'} chevron={false} onClick={() => setChatMode(!chatMode)} />
-      <div className="px-4 pt-1 text-[0.75rem] text-ink-faint font-body leading-snug">开启后折叠思考/工具/子代理/技能,只看对话文本,配「微信」配色最像微信</div>
+      <div className="px-4 pt-1 text-[length:var(--fs-ui)] text-ink-faint font-body leading-snug">开启后折叠思考/工具/子代理/技能,只看对话文本,配「微信」配色最像微信</div>
       {/* P2.3:设置「外观」tab 删除后,加载动画与对话区背景在手机端的入口迁到这里
           (桌面端在顶栏「主题」弹层),不丢功能。 */}
       <div className="px-4 pt-3"><LoadingStylePicker /></div>
@@ -18475,7 +18475,7 @@ function MobileThemePage() {
               <div className="w-1.5 h-7 rounded-sm" style={{ background: sw.bg2 }} />
               <div className="w-1.5 h-7 rounded-sm" style={{ background: sw.fg, opacity: 0.85 }} />
             </div>
-            <span style={{ color: sw.fg }} className="text-[0.8125rem] font-body font-medium flex-1 min-w-0 truncate">{fam.name}</span>
+            <span style={{ color: sw.fg }} className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body font-medium flex-1 min-w-0 truncate">{fam.name}</span>
             {active && <Check size={14} style={{ color: sw.accent }} className="shrink-0" />}
           </button>
         );
@@ -18597,7 +18597,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
             <div className="py-1">
               <MobileMenuRow icon={SquarePen} label="新建会话" chevron={false} onClick={startNew} />
               <MobileMenuRow icon={MessageSquare} label="会话与工作区" onClick={() => push('history')} />
-              <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">当前会话</div>
+              <div className="px-4 pt-3 pb-1 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body">当前会话</div>
               {/* 手机批#4 / r325 模块 10: 合并单一入口，右侧并排展示模型徽章与当前思考强度短标。 */}
               <button onClick={() => push('provider')}
                 className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-canvas-warm active:bg-canvas-deep/30 transition-colors">
@@ -18606,7 +18606,7 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
                 <span className="flex-1 min-w-0 flex items-center justify-end gap-1.5">
                   <ModelBadge model={currentModel} compact />
                   {!menuLocked && (
-                    <span className="text-[0.75rem] text-ink-muted font-body shrink-0">{effortLabel}</span>
+                    <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body shrink-0">{effortLabel}</span>
                   )}
                 </span>
                 <ChevronRight size={16} className="text-ink-ghost shrink-0" />
@@ -18637,13 +18637,13 @@ function MobileMenu({ setRightPanel, onClose, updateNotice = null }) {
                   />
                 </div>
               )}
-              <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">外观</div>
+              <div className="px-4 pt-3 pb-1 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body">外观</div>
               <MobileMenuRow icon={Palette} label="主题与字体" onClick={() => push('appearance')} />
-              <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">工具</div>
+              <div className="px-4 pt-3 pb-1 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body">工具</div>
               {Object.entries(PANEL_MAP).filter(([id]) => id !== 'settings' && !(id === 'term' && hideMobileTerm)).map(([id, { icon: Icon, label }]) => (
                 <MobileMenuRow key={id} icon={Icon} label={label} chevron={false} onClick={() => openPanel(id)} />
               ))}
-              <div className="px-4 pt-3 pb-1 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">系统</div>
+              <div className="px-4 pt-3 pb-1 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body">系统</div>
               {/* r325b: 移动端软件更新统一派发事件交由顶层 MobileUpdateModalHost Portal 模态承载（抽屉卸载不销毁模态） */}
               <MobileMenuRow
                 icon={Sparkles}
@@ -18693,8 +18693,8 @@ function MobileTopBar({ onMenu, onNew, title }) {
         <Menu size={18} className="text-ink-muted" />
       </button>
       <div className="flex-1 min-w-0 flex items-center justify-center gap-1.5">
-        <span className="text-accent text-[0.8125rem] leading-none shrink-0 select-none font-mono">✻</span>
-        <span className="text-[0.8125rem] font-display font-semibold text-ink tracking-tight truncate">{title}</span>
+        <span className="text-accent text-[length:var(--fs-ui)] leading-[1.2] shrink-0 select-none font-mono">✻</span>
+        <span className="text-[length:var(--fs-ui)] leading-[1.2] font-display font-semibold text-ink tracking-tight truncate">{title}</span>
       </div>
       <button onClick={onNew} className="btn-glass p-2 shrink-0" title="新建会话">
         <SquarePen size={18} className="text-ink-muted" />
@@ -18753,10 +18753,10 @@ function CompletionToasts() {
           <div className="flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-success shrink-0" />
             {/* suffix 可覆盖默认文案(后台代理结束提醒复用同一浮条) */}
-            <span className="text-[0.8125rem] font-medium text-ink font-body truncate flex-1">{t.title} · {t.suffix || '回复完成'}</span>
-            <X size={12} className="text-ink-faint shrink-0 hover:text-ink" onClick={(e) => { e.stopPropagation(); removeToast(t.id); }} />
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body truncate flex-1">{t.title} · {t.suffix || '回复完成'}</span>
+            <X size={14} className="text-ink-faint shrink-0 hover:text-ink" onClick={(e) => { e.stopPropagation(); removeToast(t.id); }} />
           </div>
-          {t.summary && <div className="mt-1 text-[0.75rem] text-ink-muted font-body line-clamp-2">{t.summary}</div>}
+          {t.summary && <div className="mt-1 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body line-clamp-2">{t.summary}</div>}
         </button>
       ))}
     </div>
@@ -18772,9 +18772,9 @@ function AttachmentRecoveryNotice() {
       <div className="pointer-events-auto glass-popover w-[420px] max-w-full rounded-panel shadow-popover px-4 py-2.5 animate-glass-rise ring-1 ring-error/25">
         <div className="flex items-start gap-2">
           <span className="w-2 h-2 mt-1.5 rounded-full bg-error shrink-0" />
-          <span className="text-[0.8125rem] leading-relaxed text-ink font-body flex-1">{notice.text}</span>
+          <span className="text-[length:var(--fs-ui)] leading-relaxed text-ink font-body flex-1">{notice.text}</span>
           <button type="button" onClick={dismiss} className="text-ink-faint shrink-0 hover:text-ink" aria-label="关闭附件恢复提示">
-            <X size={13} />
+            <X size={14} />
           </button>
         </div>
       </div>
@@ -18795,10 +18795,10 @@ function WorktreeNoticeBanner() {
     <div className="fixed top-[60px] right-4 z-[10100] pointer-events-none max-w-[calc(var(--app-w,100vw)-2rem)]" role="status" aria-live="polite">
       <div className="pointer-events-auto glass-popover w-[420px] max-w-full rounded-panel border cg-tone-warn shadow-popover px-4 py-2.5 animate-glass-rise">
         <div className="flex items-start gap-2">
-          <GitBranch size={13} className="mt-0.5 shrink-0" />
-          <span className="text-[12px] leading-relaxed font-body flex-1 break-words">{notice.text}</span>
+          <GitBranch size={14} className="mt-0.5 shrink-0" />
+          <span className="text-[length:var(--fs-ui)] leading-relaxed font-body flex-1 break-words">{notice.text}</span>
           <button type="button" onClick={dismiss} className="opacity-75 hover:opacity-100 shrink-0" aria-label="关闭 Worktree 提示">
-            <X size={13} />
+            <X size={14} />
           </button>
         </div>
       </div>
@@ -20802,7 +20802,7 @@ export default function App() {
   // 审计批A3:版本不一致横幅抽成共享块 —— 手机经局域网访问同一前端,旧 bundle 告警
   // 同样需要可见(原来只在桌面 return 里渲染,手机端旧前端会静默伪装成新版)。
   const bundleMismatchBanner = bundleMismatch && (
-    <div className="fixed top-0 inset-x-0 z-[10100] bg-red-600 text-white text-[0.8125rem] font-body px-4 py-2 flex items-center justify-center gap-3 flex-wrap shadow-popover">
+    <div className="fixed top-0 inset-x-0 z-[10100] bg-red-600 text-white text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body px-4 py-2 flex items-center justify-center gap-3 flex-wrap shadow-popover">
       <span className="inline-flex items-center gap-1.5"><AlertTriangle size={14} className="shrink-0" />界面 v{bundleMismatch.bundle} 与服务端 v{bundleMismatch.server} 不一致。请依次尝试：① 完全退出应用再打开（会自动换用新版服务并绕过缓存）② 仍出现则说明安装包内是旧前端，请重新下载安装</span>
       <button
         onClick={() => { sessionStorage.removeItem('cgui-ver-busted'); window.location.replace('/?r=' + bundleMismatch.server); }}
@@ -20813,7 +20813,7 @@ export default function App() {
 
   // r10-10:官方订阅登录态预检横幅(切官方响应带 warning 时弹出,可关;桌面+手机共用)。
   const oauthMissingBanner = oauthMissing && (
-    <div className="fixed top-12 inset-x-0 z-[10100] bg-amber-500 text-white text-[0.8125rem] font-body px-4 py-2 flex items-center justify-center gap-3 flex-wrap shadow-popover">
+    <div className="fixed top-12 inset-x-0 z-[10100] bg-amber-500 text-white text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body px-4 py-2 flex items-center justify-center gap-3 flex-wrap shadow-popover">
       <span>{OFFICIAL_LOGIN_HINT}</span>
       <button onClick={() => setOauthMissing(false)}
         className="px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 transition-colors shrink-0">知道了</button>
@@ -20909,7 +20909,7 @@ export default function App() {
             type="button"
             data-testid="onboarding-bg-resume-pill"
             onClick={() => openOnboardingManual(1)}
-            className="fixed bottom-4 right-4 z-[110] px-3 py-1.5 rounded-full bg-accent text-on-accent text-[0.75rem] font-body shadow-popover"
+            className="fixed bottom-4 right-4 z-[110] px-3 py-1.5 rounded-full bg-accent text-on-accent text-[length:var(--fs-ui)] leading-[1.2] font-body shadow-popover"
           >
             CLI 正在后台下载 · 点击查看进度
           </button>
@@ -20956,7 +20956,7 @@ export default function App() {
             onClick={() => { setTourModal(true); setTourOpen(true); }}
             title="使用指引 — 分板块快速了解界面"
             aria-label="使用指引"
-            className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[length:var(--fs-ui)] font-body shrink-0"
+            className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-ink-muted hover:text-ink cg-hover transition-colors flex items-center justify-center gap-1 text-[length:var(--fs-ui)] leading-[1.2] font-body shrink-0"
           >
             <HelpCircle size={16} className="shrink-0" />
             <span className="ctrl-label whitespace-nowrap">指引</span>
@@ -20971,7 +20971,7 @@ export default function App() {
               }}
               title="退出远程登录"
               aria-label="退出登录"
-              className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-error hover:bg-canvas-warm transition-colors flex items-center justify-center gap-1 text-[length:var(--fs-ui)] font-body shrink-0"
+              className="cgui-atomic-btn min-w-7 h-7 px-2 rounded-control text-error hover:bg-canvas-warm transition-colors flex items-center justify-center gap-1 text-[length:var(--fs-ui)] leading-[1.2] font-body shrink-0"
             >
               <LogOut size={16} className="shrink-0" />
               <span className="ctrl-label whitespace-nowrap">退出</span>
@@ -21047,7 +21047,7 @@ export default function App() {
           type="button"
           data-testid="onboarding-bg-resume-pill"
           onClick={() => openOnboardingManual(1)}
-          className="fixed bottom-4 right-4 z-[110] px-3 py-1.5 rounded-full bg-accent text-on-accent text-[0.75rem] font-body shadow-popover"
+          className="fixed bottom-4 right-4 z-[110] px-3 py-1.5 rounded-full bg-accent text-on-accent text-[length:var(--fs-ui)] leading-[1.2] font-body shadow-popover"
         >
           CLI 正在后台下载 · 点击查看进度
         </button>
@@ -21089,7 +21089,7 @@ export default function App() {
               <div className="w-9 h-9 rounded-lg cg-tone-warn flex items-center justify-center shrink-0"><Sparkles size={18} /></div>
               <div className="flex-1 min-w-0">
                 <div className="text-[0.875rem] font-medium text-ink font-body">发现新版本</div>
-                <div className="text-[0.8125rem] text-ink-soft font-body mt-1 space-y-0.5">
+                <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-soft font-body mt-1 space-y-0.5">
                   {updateNotice.gui && <div>桌面客户端 → <b className="font-mono text-accent">v{updateNotice.gui}</b></div>}
                   {updateNotice.cc && <div>Claude Code → <b className="font-mono text-accent">v{updateNotice.cc}</b></div>}
                 </div>
@@ -21097,9 +21097,9 @@ export default function App() {
             </div>
             <div className="px-5 py-3 border-t border-canvas-deep flex items-center justify-end gap-2 bg-canvas-warm/40">
               <button onClick={() => setUpdateModalDismissed(true)}
-                className="px-3 py-1.5 text-[0.8125rem] text-ink-muted hover:text-ink rounded-md hover:bg-canvas-warm transition-colors">稍后</button>
+                className="px-3 py-1.5 text-[length:var(--fs-ui)] leading-[1.2] text-ink-muted hover:text-ink rounded-md hover:bg-canvas-warm transition-colors">稍后</button>
               <button onClick={() => jumpToUpdate(updateNotice.gui ? 'gui-update' : 'cc-update')}
-                className="px-3 py-1.5 text-[0.8125rem] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors">前往更新</button>
+                className="px-3 py-1.5 text-[length:var(--fs-ui)] leading-[1.2] text-on-accent bg-accent hover:bg-accent/90 rounded-md transition-colors">前往更新</button>
             </div>
           </div>
         </div>

@@ -184,19 +184,19 @@ export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up
         aria-haspopup="listbox" aria-expanded={open}
         className="flex items-center gap-1 md:h-7 px-2 max-md:py-1 rounded-control cg-hover transition-colors min-w-0 max-w-full overflow-hidden"
         title={`权限模式: ${current.label} — ${descOf(permissionMode)}`}>
-        <Icon size={12} className={`${current.tone} shrink-0`} />
-        <span className={`ctrl-label cgui-perm-label text-[0.75rem] font-body whitespace-nowrap min-w-0 truncate ${current.tone}`}>{current.label}</span>
-        <ChevronDown size={10} className="ctrl-caret text-ink-faint shrink-0" />
+        <Icon size={14} className={`${current.tone} shrink-0`} />
+        <span className={`ctrl-label cgui-perm-label text-[length:var(--fs-ui)] leading-[1.2] font-body whitespace-nowrap min-w-0 truncate ${current.tone}`}>{current.label}</span>
+        <ChevronDown size={14} className="ctrl-caret text-ink-faint shrink-0" />
       </button>
       {myNotice && (
-        <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-1 z-[120] px-2.5 py-1 rounded-md bg-ink/90 text-canvas text-[0.75rem] font-body max-w-[18rem] shadow-popover pointer-events-none">
+        <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-1 z-[120] px-2.5 py-1 rounded-md bg-ink/90 text-canvas text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body max-w-[18rem] shadow-popover pointer-events-none">
           档位未切换:{myNotice.text}
         </div>
       )}
       <AnchoredPopover anchorRef={wrapRef} open={open}
         onRequestClose={(reason) => closeListbox(reason === 'escape')} drop={drop}
         className="w-64 max-w-[calc(var(--app-w,100%)-1.5rem)] py-1 max-h-[calc(var(--app-h,100%)-6rem)] overflow-y-auto">
-        <div className="px-3 py-1.5 text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">权限模式 (--permission-mode)</div>
+        <div className="px-3 py-1.5 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body">权限模式 (--permission-mode)</div>
         <div role="listbox" aria-label="权限模式" onKeyDown={onListboxKeyDown}>
           {visibleModes.map((m, index) => {
             const meta = MODE_META[m];
@@ -211,12 +211,12 @@ export function PermissionModeSelector({ permKey, tourAnchor = false, drop = 'up
                 onFocus={() => setActiveIndex(index)}
                 onClick={() => selectIndex(index)}
                 className={`w-full text-left px-3 py-2 flex items-start gap-2 ${permissionMode === m ? 'bg-accent/12' : ''} cg-hover`}>
-                <MIcon size={13} className={`${meta.tone} mt-0.5 shrink-0`} />
+                <MIcon size={14} className={`${meta.tone} mt-0.5 shrink-0`} />
                 <div className="flex-1 min-w-0">
-                  <div className="text-xs font-medium text-ink font-body">{meta.label}</div>
-                  <div className="text-[0.75rem] text-ink-faint font-body">{descOf(m)}</div>
+                  <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium text-ink font-body">{meta.label}</div>
+                  <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-body">{descOf(m)}</div>
                   {m === 'auto' && thirdPartyView && (
-                    <div data-testid="auto-audit-model" className="text-[0.75rem] text-ink-muted font-body mt-0.5">{auditModelLineText(auditStatus)}</div>
+                    <div data-testid="auto-audit-model" className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body mt-0.5">{auditModelLineText(auditStatus)}</div>
                   )}
                 </div>
                 {permissionMode === m && <div className="w-1.5 h-1.5 rounded-full bg-accent mt-1.5 shrink-0" />}
@@ -1315,23 +1315,23 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     <div className="shrink-0">
       {editingResend && (
         <div className="px-6 pt-2">
-          <div className="max-w-[var(--content-max)] mx-auto flex items-center justify-between gap-3 rounded-lg border border-accent/30 bg-accent/8 px-3 py-2 text-[0.8125rem] text-accent font-body">
+          <div className="max-w-[var(--content-max)] mx-auto flex items-center justify-between gap-3 rounded-lg border border-accent/30 bg-accent/8 px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent font-body">
             <span className="flex items-center gap-1.5">
-              <Pencil size={13} /> 正在编辑重发 · 发送后才会回退到此处，历史尚未改动
+              <Pencil size={14} /> 正在编辑重发 · 发送后才会回退到此处，历史尚未改动
             </span>
-            <span className="shrink-0 text-[0.75rem] text-ink-faint">按 Esc 取消</span>
+            <span className="shrink-0 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint">按 Esc 取消</span>
           </div>
         </div>
       )}
       {rcLocked && (
         <div className="px-6 pt-2">
-          <div className="max-w-[var(--content-max)] mx-auto flex items-center justify-between gap-3 rounded-lg border cg-tone-ok px-3 py-2 text-[0.8125rem] font-body">
+          <div className="max-w-[var(--content-max)] mx-auto flex items-center justify-between gap-3 rounded-lg border cg-tone-ok px-3 py-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
             <span className="flex items-center gap-1.5">
               <Smartphone size={14} /> 已交给手机远程控制 · 输入框已锁定以避免双写
             </span>
             <button
               onClick={reclaimRemote}
-              className="shrink-0 px-2 py-1 rounded-md bg-green-600 text-white hover:bg-green-700 transition-colors text-[0.75rem]"
+              className="shrink-0 px-2 py-1 rounded-md bg-green-600 text-white hover:bg-green-700 transition-colors text-[length:var(--fs-ui)] leading-[1.2]"
             >
               收回控制
             </button>
@@ -1362,9 +1362,9 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
 
           {/* 排队列表迁入向上抽屉栈：点击「排队」胶囊向上展开，不推挤输入框 */}
           {!queueFolded && visibleQueueCount > 0 && (
-            <div data-testid="queue-bar" className="rounded-xl bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover text-[0.75rem] font-body overflow-hidden">
+            <div data-testid="queue-bar" className="rounded-xl bg-[var(--cgui-surface-opaque)] border border-canvas-deep shadow-popover text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body overflow-hidden">
               <div className="px-3 py-1.5 flex items-center gap-2 border-b border-canvas-deep bg-canvas-warm">
-                <Send size={11} className="text-accent shrink-0" />
+                <Send size={14} className="text-accent shrink-0" />
                 <span className="text-ink-soft flex-1" title={QUEUE_BAR_NOTE}>
                   {queueItems.some((q) => q.steerState === 'needs-review' && q.holdReason)
                     ? '自动发送没有完成，已暂停后续队列'
@@ -1377,10 +1377,10 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                     type="button"
                     onClick={onAccelerate}
                     disabled={!canSteer || firstSteerableIndex(queueItems) < 0}
-                    className="px-2 py-0.5 rounded bg-accent text-on-accent text-[0.75rem] font-medium hover:bg-accent-hover disabled:opacity-40 disabled:hover:bg-accent inline-flex items-center gap-1"
+                    className="px-2 py-0.5 rounded bg-accent text-on-accent text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium hover:bg-accent-hover disabled:opacity-40 disabled:hover:bg-accent inline-flex items-center gap-1"
                     title={steerBlockTitle(canSteer, queueItems)}
                   >
-                    <Zap size={11} className="shrink-0" />
+                    <Zap size={14} className="shrink-0" />
                     <span>并入</span>
                   </button>
                 )}
@@ -1391,23 +1391,23 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                   const label = q.text || q.opts?.displayText || '';
                   return (
                   <li key={q.queueId || `${q.queuedAt}-${i}`} data-testid="queue-item" className="px-3 py-1.5 flex items-start gap-2 group hover:bg-accent/5">
-                    <span className="text-[0.75rem] text-ink-faint font-mono shrink-0 mt-0.5">#{i + 1}</span>
+                    <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint font-mono shrink-0 mt-0.5">#{i + 1}</span>
                     <div className="flex-1 min-w-0">
                       <span className={`block truncate leading-snug ${isSteeringItem(q) ? 'text-ink-faint' : 'text-ink-soft'}`} title={label}>{label}</span>
                       {isSteeringItem(q) && (
-                        <span className="text-[0.75rem] text-ink-faint inline-flex items-baseline gap-1" title={STEER_WAIT_NOTE}>
+                        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint inline-flex items-baseline gap-1" title={STEER_WAIT_NOTE}>
                           已并入当前回合，等待模型读到它
                           <ElapsedTime startedAt={q.delivery.at ?? q.queuedAt} />
                         </span>
                       )}
                       {isDelivered(q) && deliveryStatusText(q, reconcileBusyBy) && (
-                        <span className="block text-[0.75rem] text-amber-700 whitespace-normal">{deliveryStatusText(q, reconcileBusyBy)}</span>
+                        <span className="block text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-amber-700 whitespace-normal">{deliveryStatusText(q, reconcileBusyBy)}</span>
                       )}
-                      {q.steerState === 'claiming' && <span className="text-[0.75rem] text-amber-700">正在安全取回…</span>}
-                      {q.steerState === 'kept' && <span className="text-[0.75rem] text-ink-faint">已保留，不会自动发送</span>}
-                      {q.steerState === 'bg-sending' && <span className="text-[0.75rem] text-amber-700">正在自动发出…</span>}
+                      {q.steerState === 'claiming' && <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-amber-700">正在安全取回…</span>}
+                      {q.steerState === 'kept' && <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint">已保留，不会自动发送</span>}
+                      {q.steerState === 'bg-sending' && <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-amber-700">正在自动发出…</span>}
                       {q.steerState === 'needs-review' && q.holdReason && (
-                        <span className="block text-[0.75rem] text-amber-700 whitespace-normal">{holdReasonText(q.holdReason.code, q.holdReason.detail)}</span>
+                        <span className="block text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-amber-700 whitespace-normal">{holdReasonText(q.holdReason.code, q.holdReason.detail)}</span>
                       )}
                     </div>
                     <div className="shrink-0 flex items-center gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity">
@@ -1415,7 +1415,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                         <>
                           <button
                             onClick={() => claimQueueItem(q)}
-                            className="px-2 py-1 hover:bg-accent/15 rounded text-[0.75rem] text-accent"
+                            className="px-2 py-1 hover:bg-accent/15 rounded text-[length:var(--fs-ui)] leading-[1.2] text-accent"
                             aria-label="取回为新消息"
                           >
                             取回为新消息
@@ -1423,7 +1423,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                           <button
                             type="button"
                             onClick={() => useStore.getState().settleSteer(permKey, q.queueId, 'kept')}
-                            className="px-2 py-1 hover:bg-accent/15 rounded text-[0.75rem] text-ink-faint"
+                            className="px-2 py-1 hover:bg-accent/15 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-faint"
                             aria-label="保留不发"
                           >
                             保留不发
@@ -1436,7 +1436,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                           className="p-1 hover:bg-accent/15 rounded"
                           title="取出到输入框重新编辑"
                         >
-                          <Pencil size={11} className="text-accent" />
+                          <Pencil size={14} className="text-accent" />
                         </button>
                       )}
                       {onRemoveFromQueue && (!isSteerBarrier(q) || q.steerState === 'needs-review')
@@ -1459,7 +1459,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                           className="p-1 hover:bg-[var(--cg-err-bg)] rounded"
                           title="从队列删除"
                         >
-                          <X size={11} className="text-ink-faint hover:text-[var(--cg-err-ink)]" />
+                          <X size={14} className="text-ink-faint hover:text-[var(--cg-err-ink)]" />
                         </button>
                       )}
                     </div>
@@ -1513,8 +1513,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
 
         {/* CI-4/r63:无视觉模型下挂了图片 → 提前提示 */}
         {noVision && attachments.some((a) => a.kind === 'image') && (
-          <div className="mb-2 px-2 flex items-center gap-1.5 text-[0.75rem] text-amber-700 font-body leading-snug">
-            <AlertTriangle size={12} className="shrink-0" />
+          <div className="mb-2 px-2 flex items-center gap-1.5 text-[length:var(--fs-ui)] text-amber-700 font-body leading-snug">
+            <AlertTriangle size={14} className="shrink-0" />
             <span>当前模型不支持图片（无视觉能力），发送时图片会被忽略、只发文本或文件；需要识图请切换到支持视觉的模型。</span>
           </div>
         )}
@@ -1525,16 +1525,16 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
           onPreview={(attachment, displaySrc) => setZoomImage({ src: displaySrc || attachment.preview, name: attachment.name, path: attachment.path })}
         />
         {wsUntrusted && (
-          <div data-testid="workspace-untrusted-hint" className="mb-2 px-2 flex items-center gap-2 text-[0.75rem] text-ink-muted font-body leading-snug">
+          <div data-testid="workspace-untrusted-hint" className="mb-2 px-2 flex items-center gap-2 text-[length:var(--fs-ui)] text-ink-muted font-body leading-snug">
             <span>此工作区未信任，发送前需确认。</span>
             <button type="button" onClick={() => { void ensureWorkspaceTrusted(atCwd); }} className="px-1.5 py-0.5 rounded border border-canvas-deep text-accent hover:bg-canvas-warm">信任此工作区</button>
           </div>
         )}
         {!wsUntrusted && mcpjsonHint && (
-          <div className="mb-2 px-2 text-[0.75rem] text-ink-muted font-body leading-snug">{mcpjsonHint}</div>
+          <div className="mb-2 px-2 text-[length:var(--fs-ui)] text-ink-muted font-body leading-snug">{mcpjsonHint}</div>
         )}
         {attachmentError && (
-          <div data-testid="attachment-error" role="alert" className="mb-2 px-2 text-[0.75rem] text-error font-body leading-snug">
+          <div data-testid="attachment-error" role="alert" className="mb-2 px-2 text-[length:var(--fs-ui)] text-error font-body leading-snug">
             {attachmentError}
           </div>
         )}
@@ -1548,8 +1548,8 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               className="group min-w-0 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-accent/8 border border-accent/25 hover:bg-accent/15 transition-colors text-left"
               title={`点击发送:${suggestion}`}
             >
-              <Sparkles size={11} className="text-accent shrink-0" />
-              <span className="text-[0.75rem] text-ink-soft font-body truncate">{suggestion}</span>
+              <Sparkles size={14} className="text-accent shrink-0" />
+              <span className="text-[length:var(--fs-ui)] leading-[1.2] text-ink-soft font-body truncate">{suggestion}</span>
             </button>
             <button
               onClick={() => {
@@ -1560,14 +1560,14 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               className="shrink-0 p-1.5 rounded-full cg-hover text-ink-faint hover:text-accent transition-colors"
               title="填入输入框编辑"
             >
-              <Pencil size={11} />
+              <Pencil size={14} />
             </button>
             <button
               onClick={() => onDismissSuggestion?.()}
               className="shrink-0 p-1.5 rounded-full cg-hover text-ink-faint hover:text-ink transition-colors"
               title="忽略此建议"
             >
-              <X size={11} />
+              <X size={14} />
             </button>
           </div>
         )}
@@ -1595,7 +1595,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 }}
                 aria-expanded={monitorOpen}
                 title={`会话监控（当前会话：${sessionActiveAgentsCount} 个活跃子智能体 / ${sessionActiveBgCount} 个后台任务 / ${sessionSideBranchCount} 条支线会话）`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1.5 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1.5 transition-colors shrink-0 whitespace-nowrap ${
                   monitorOpen
                     ? 'border-[var(--cgui-brand)] bg-[var(--cgui-brand-soft)] text-[var(--cgui-brand)] font-medium'
                     : (sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0 || sessionSideBranchCount > 0)
@@ -1603,7 +1603,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                       : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
                 }`}
               >
-                <Activity size={11} className="shrink-0" />
+                <Activity size={14} className="shrink-0" />
                 <span className="whitespace-nowrap">
                   {sessionActiveAgentsCount > 0 || sessionActiveBgCount > 0 || sessionSideBranchCount > 0
                     ? <>会话监控 · 子智能体 <span className="font-mono tabular-nums">{sessionActiveAgentsCount}</span> · 后台 <span className="font-mono tabular-nums">{sessionActiveBgCount}</span>{sessionSideBranchCount > 0 ? <> · 支线 <span className="font-mono tabular-nums">{sessionSideBranchCount}</span></> : null}</>
@@ -1619,11 +1619,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 }}
                 aria-pressed={!goalFolded}
                 title={goalFolded ? '展开目标条 (/goal)' : '收起目标条 (/goal)'}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
                   !goalFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
                 }`}
               >
-                <Target size={11} className="shrink-0" />
+                <Target size={14} className="shrink-0" />
                 <span className="whitespace-nowrap">目标</span>
               </button>
             )}
@@ -1635,11 +1635,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 }}
                 aria-pressed={!todoFolded}
                 title={`已批准计划 (${visiblePlanCount}) — 点击切换展开/收起`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
                   !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
                 }`}
               >
-                <FileText size={11} className="shrink-0" />
+                <FileText size={14} className="shrink-0" />
                 <span className="whitespace-nowrap">计划{visiblePlanCount > 1 ? ` ${visiblePlanCount}` : ''}</span>
               </button>
             )}
@@ -1651,11 +1651,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 }}
                 aria-pressed={!todoFolded}
                 title={`待办任务 ${todoDone}/${todoTotal} — 点击切换展开/收起`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
                   !todoFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
                 }`}
               >
-                <ClipboardList size={11} className="shrink-0" />
+                <ClipboardList size={14} className="shrink-0" />
                 <span className="whitespace-nowrap">待办 <span className="font-mono tabular-nums">{todoDone}/{todoTotal}</span></span>
               </button>
             )}
@@ -1665,11 +1665,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 onClick={() => setXsFolded((v) => !v)}
                 aria-pressed={!xsFolded}
                 title={`跨会话待处理消息 (${xsCount}) — 点击一键收起/展开`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
                   !xsFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'cg-tone-warn'
                 }`}
               >
-                <CornerLeftUp size={11} className="shrink-0" />
+                <CornerLeftUp size={14} className="shrink-0" />
                 <span className="whitespace-nowrap">跨会话 <span className="font-mono tabular-nums">{xsCount}</span></span>
               </button>
             )}
@@ -1681,11 +1681,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 }}
                 aria-pressed={!queueFolded}
                 title={`排队消息 (${visibleQueueCount}) — 点击切换展开/收起`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
                   !queueFolded ? 'border-accent/40 bg-accent/10 text-accent' : 'border-canvas-deep bg-canvas-warm/70 text-ink-muted hover:text-ink'
                 }`}
               >
-                <Clock size={11} className="shrink-0" />
+                <Clock size={14} className="shrink-0" />
                 <span className="whitespace-nowrap">排队 <span className="font-mono tabular-nums">{visibleQueueCount}</span></span>
               </button>
             )}
@@ -1695,11 +1695,11 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 onClick={() => setPermFolded((v) => !v)}
                 aria-pressed={!permFolded}
                 title={`待审批权限请求 (${pendingPermCount}) — 点击一键收起/展开`}
-                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[0.75rem] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
+                className={`cgui-pill-btn md:h-7 h-6 px-2 border text-[length:var(--fs-ui)] leading-[1.2] font-body flex items-center gap-1 transition-colors shrink-0 whitespace-nowrap ${
                   !permFolded ? 'border-amber-500/60 bg-amber-500/15 text-amber-700 font-medium' : 'border-amber-500 bg-amber-500 text-white font-medium animate-pulse'
                 }`}
               >
-                <Shield size={11} className="shrink-0" />
+                <Shield size={14} className="shrink-0" />
                 <span className="whitespace-nowrap">审批 <span className="font-mono tabular-nums">{pendingPermCount}</span></span>
               </button>
             )}
@@ -1752,7 +1752,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               className="shrink-0 h-8 w-8 rounded-full cg-hover text-ink-muted hover:text-accent flex items-center justify-center transition-colors disabled:opacity-50"
               title="添加附件（图片、PDF 或文件）"
             >
-              <Paperclip size={15} />
+              <Paperclip size={16} />
             </button>
             {onBtwOpen && (
               <button
@@ -1763,9 +1763,9 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 className="shrink-0 h-8 w-8 rounded-full cg-hover text-ink-muted hover:text-accent flex items-center justify-center transition-colors relative"
                 title="旁问（不打断当前工作、不写入会话历史）"
               >
-                <MessagesSquare size={15} />
+                <MessagesSquare size={16} />
                 {btwUnread > 0 && (
-                  <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-accent text-on-accent text-[0.75rem] leading-[15px] text-center font-mono">
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] min-h-[16px] px-1 rounded-full bg-accent text-on-accent text-[length:var(--fs-meta)] leading-[1.2] text-center font-mono">
                     {btwUnread > 9 ? '9+' : btwUnread}
                   </span>
                 )}
@@ -1778,18 +1778,18 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                   data-cgui="queue-btn"
                   onClick={() => handleSend()}
                   disabled={sendingContext || !!attachmentBlockReason(attachments) || !canSendNow}
-                  className="shrink-0 h-8 px-3 max-md:px-2.5 rounded-full bg-accent/10 hover:bg-accent/20 text-accent flex items-center justify-center gap-1 transition-colors disabled:opacity-50 text-[0.75rem] font-medium"
+                  className="shrink-0 h-8 px-3 max-md:px-2.5 rounded-full bg-accent/10 hover:bg-accent/20 text-accent flex items-center justify-center gap-1 transition-colors disabled:opacity-50 text-[length:var(--fs-ui)] leading-[1.2] font-medium"
                   title="入队（当前消息发送完后自动发出）"
                 >
-                  <Send size={13} /><span className="cgui-action-label max-md:hidden">入队</span>
+                  <Send size={14} /><span className="cgui-action-label max-md:hidden">入队</span>
                 </button>
                 {onBackground && (
                   <button
                     onClick={onBackground}
-                    className="shrink-0 h-8 px-2.5 rounded-control bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center transition-colors text-[0.75rem] font-medium"
+                    className="shrink-0 h-8 px-2.5 rounded-control bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center transition-colors text-[length:var(--fs-ui)] leading-[1.2] font-medium"
                     title="本回合转入后台继续运行,完成后自动提示;期间可切换到其它会话"
                   >
-                    <ArrowDownToLine size={11} />
+                    <ArrowDownToLine size={14} />
                   </button>
                 )}
               </>
@@ -1798,10 +1798,10 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
               <button
                 data-cgui="stop-background-btn"
                 onClick={() => onStopBackground(sessionId)}
-                className="shrink-0 h-8 px-2.5 rounded-control bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center gap-1.5 max-md:gap-0 transition-colors text-[0.75rem] font-medium"
+                className="shrink-0 h-8 px-2.5 rounded-control bg-canvas-warm border border-canvas-deep cg-hover text-ink-soft flex items-center justify-center gap-1.5 max-md:gap-0 transition-colors text-[length:var(--fs-ui)] leading-[1.2] font-medium"
                 title="停止本会话所有后台子代理与 teammate。run_in_background 启动的 Bash 长任务不在范围内，需在进程管理中单独停止。"
               >
-                <Square size={11} className="fill-current" />
+                <Square size={14} className="fill-current" />
                 <span className="cgui-action-label max-md:hidden">停止后台 {bgSubagentCount}</span>
               </button>
             )}
@@ -1810,12 +1810,12 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 data-cgui="stop-btn"
                 onClick={onStop}
                 disabled={stopping}
-                className="shrink-0 h-8 px-3 max-md:px-2.5 rounded-control bg-ink/90 hover:bg-ink text-canvas flex items-center justify-center gap-1.5 max-md:gap-0 transition-colors text-[0.75rem] font-medium disabled:opacity-60 disabled:cursor-default"
+                className="shrink-0 h-8 px-3 max-md:px-2.5 rounded-control bg-ink/90 hover:bg-ink text-canvas flex items-center justify-center gap-1.5 max-md:gap-0 transition-colors text-[length:var(--fs-ui)] leading-[1.2] font-medium disabled:opacity-60 disabled:cursor-default"
                 title={stopping ? '正在停止' : '停止生成'}
               >
                 {stopping
-                  ? <Loader2 size={11} className="animate-spin" />
-                  : <Square size={11} className="fill-current" />}
+                  ? <Loader2 size={14} className="animate-spin" />
+                  : <Square size={14} className="fill-current" />}
                 <span className="cgui-action-label max-md:hidden">{stopping ? '停止中' : '停止'}</span>
               </button>
             ) : (
@@ -1824,15 +1824,15 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
                 data-cgui="send-btn"
                 onClick={() => handleSend()}
                 disabled={sendingContext || !!attachmentBlockReason(attachments) || !canSendNow || disabled || rcLocked}
-                className="btn-accent shrink-0 h-8 px-3.5 max-md:w-8 max-md:px-0 rounded-control text-[0.8125rem] font-medium whitespace-nowrap inline-flex items-center justify-center gap-1.5 max-md:gap-0"
+                className="btn-accent shrink-0 h-8 px-3.5 max-md:w-8 max-md:px-0 rounded-control text-[length:var(--fs-ui)] leading-[1.2] font-medium whitespace-nowrap inline-flex items-center justify-center gap-1.5 max-md:gap-0"
                 title="发送"
                 aria-label="发送"
               >
                 <span className="cgui-action-label max-md:hidden whitespace-nowrap">{sendingContext ? '发送中' : '发送'}</span>
                 {(disabled || sendingContext) ? (
-                  <Loader2 size={13} className="animate-spin shrink-0" />
+                  <Loader2 size={16} className="animate-spin shrink-0" />
                 ) : (
-                  <Send size={13} className="shrink-0" />
+                  <Send size={16} className="shrink-0" />
                 )}
               </button>
             )}
@@ -1840,15 +1840,15 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
         </div>
 
         {backgroundWorking && (
-          <div className="mt-2 px-3 py-1.5 rounded-lg cg-tone-warn border flex items-center gap-2 text-[0.75rem] font-body">
-            <Loader2 size={11} className="animate-spin shrink-0" />
+          <div className="mt-2 px-3 py-1.5 rounded-lg cg-tone-warn border flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body">
+            <Loader2 size={14} className="animate-spin shrink-0" />
             <span className="flex-1">
               这个会话仍在后台工作中 · 新内容会随生成自动追加
             </span>
           </div>
         )}
 
-        <div className="mt-2 flex items-center justify-between gap-2 text-[length:var(--fs-meta)] text-ink-faint font-body min-w-0">
+        <div className="mt-2 flex items-center justify-between gap-2 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-body min-w-0">
           {cwd ? (
             <div
               data-testid="composer-branch-bar"

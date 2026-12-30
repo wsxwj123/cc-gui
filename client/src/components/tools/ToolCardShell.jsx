@@ -51,7 +51,7 @@ export function ToolCardShell({
         <span className="tc-icon" data-tool-card-icon="">
           {status === 'run'
             ? <span className="mini-spin" aria-hidden="true" />
-            : (Icon ? <Icon size={isTimeline ? 14 : 12} /> : null)}
+            : (Icon ? <Icon size={isTimeline ? 14 : 14} /> : null)}
         </span>
         <span className="tc-name" data-tool-card-name="">{label ?? toolName}</span>
         <span

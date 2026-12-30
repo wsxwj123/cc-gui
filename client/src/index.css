@@ -3798,89 +3798,238 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   .mini-spin, .think-live .ti, .entry-live { animation: none; }
 }
 
-/* ── 修正批#1b / r277:composer 工具行自适应(container query) ─────────────
- * .cgui-composer-tools 是查询容器(inline-size 包含只影响宽度来源,高度仍由内容撑)。
- * 窄分屏格 / 手机 / 超大字号缩窄时逐级收窄模型名 → 隐藏权限与思考强度文字 →
- * 隐藏模型文字 → 隐藏下拉小箭头并紧缩内边距,保证 240px 最小窗格零溢出。 */
+/* ── r354 M1: 首页与会话 composer 工具行 Mobile-first 单向容器查询 ─────────────
+ * 1. .cgui-home-scroll-shell 在 < 420px 窄分屏固定左右 8px 内边距（与 280px 窄窗净宽 248px 对齐）；
+ * 2. .cgui-home-composer 采用严格 Mobile-first 三段 @container cgui-composer-shell 规则：
+ *    默认极窄 (< 380px)：次要控件纯图标 28px、发送 32px、W 自适应 flex-1、0 溢出；
+ *    中宽 (>= 380px)：恢复文字标签与独立 1M 徽章，xl 档隐藏下拉箭头并紧凑间距；
+ *    宽桌面 (>= 560px)：W 启用 min-w 68px / max-w 148px，模型/权限/工作树绝不提前截断。
+ * 3. 会话页 [data-cgui="composer"] 同源 Mobile-first 适配，保证 240px 极窄到 1440px 桌面零溢出。 */
+.cgui-home-scroll-shell {
+  container: cgui-home-pane / inline-size;
+  padding-left: 0;
+  padding-right: 0;
+}
+.cgui-home-stage {
+  padding-left: 8px;
+  padding-right: 8px;
+  max-width: calc(var(--cgui-dim-home-col-w, 720px) + 16px);
+}
+@container cgui-home-pane (min-width: 420px) {
+  .cgui-home-stage {
+    padding-left: 24px;
+    padding-right: 24px;
+    max-width: calc(var(--cgui-dim-home-col-w, 720px) + 48px);
+  }
+}
+
 [data-cgui="composer"],
 .cgui-home-composer {
   container: cgui-composer-shell / inline-size;
 }
-.cgui-composer-tools { container-type: inline-size; }
-[data-testid="home-focus-shell"] .cgui-composer-tools [data-cgui="mode-selector"] { flex-shrink: 0; }
-.cgui-composer-tools .cgui-model-icon { display: none; }
-@container (max-width: 460px) {
-  .cgui-model-label { max-width: 82px; }
+.cgui-composer-tools {
+  container-type: inline-size;
 }
-@container (max-width: 400px) {
-  .cgui-perm-label, .cgui-effort-label { display: none; }
-  .cgui-model-label { max-width: 72px; }
+
+/* === 首页输入框底栏：Mobile-first 默认极窄态 (< 380px，覆盖 280px 窄窗全四档字号) === */
+.cgui-home-composer .cgui-composer-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px 8px;
 }
-@container (max-width: 360px) {
-  .cgui-composer-tools [data-cgui="send-btn"] .cgui-action-label,
-  .cgui-composer-tools [data-testid="home-send"] .cgui-action-label {
+.cgui-home-composer .cgui-composer-tools .cgui-model-label,
+.cgui-home-composer .cgui-composer-tools .cgui-model-1m-badge,
+.cgui-home-composer .cgui-composer-tools .cgui-effort-label,
+.cgui-home-composer .cgui-composer-tools .cgui-perm-label,
+.cgui-home-composer .cgui-composer-tools .cgui-worktree-label,
+.cgui-home-composer .cgui-composer-tools .ctrl-caret,
+.cgui-home-composer .cgui-composer-tools [data-testid="home-send"] .cgui-action-label {
+  display: none;
+}
+.cgui-home-composer .cgui-composer-tools .cgui-model-icon {
+  display: inline-flex;
+}
+.cgui-home-composer .cgui-composer-tools [data-cgui="model-selector"],
+.cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"],
+.cgui-home-composer .cgui-composer-tools .cgui-home-worktree-wrap {
+  flex-shrink: 0;
+}
+.cgui-home-composer .cgui-composer-tools [data-cgui="model-selector"] > button,
+.cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"] > button,
+.cgui-home-composer .cgui-composer-tools [data-testid="home-attachment-add"],
+.cgui-home-composer .cgui-composer-tools [data-testid="home-worktree-toggle"] {
+  width: 28px;
+  height: 28px;
+  padding-left: 0;
+  padding-right: 0;
+  gap: 0;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.cgui-home-composer .cgui-composer-tools .cgui-home-project-wrap {
+  flex: 1 1 0%;
+  min-width: 0;
+  max-width: none;
+}
+.cgui-home-composer .cgui-composer-tools [data-testid="project-selector"] {
+  width: 100%;
+  height: 28px;
+  padding-left: 6px;
+  padding-right: 6px;
+  gap: 4px;
+}
+.cgui-home-composer .cgui-composer-tools [data-testid="home-send"] {
+  width: 32px;
+  height: 28px;
+  padding-left: 0;
+  padding-right: 0;
+  gap: 0;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+/* === 首页输入框底栏：中宽态 (>= 380px) === */
+@container cgui-composer-shell (min-width: 380px) {
+  .cgui-home-composer .cgui-composer-tools {
+    flex-wrap: nowrap;
+    gap: 4px;
+    padding: 4px 0.5rem 0.5rem;
+  }
+  .cgui-home-composer .cgui-composer-tools .cgui-model-label,
+  .cgui-home-composer .cgui-composer-tools .cgui-model-1m-badge,
+  .cgui-home-composer .cgui-composer-tools .cgui-effort-label,
+  .cgui-home-composer .cgui-composer-tools .cgui-perm-label,
+  .cgui-home-composer .cgui-composer-tools .cgui-worktree-label,
+  .cgui-home-composer .cgui-composer-tools .ctrl-caret,
+  .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] .cgui-action-label {
+    display: inline;
+  }
+  .cgui-home-composer .cgui-composer-tools .ctrl-caret {
+    display: inline-block;
+  }
+  .cgui-home-composer .cgui-composer-tools .cgui-model-icon {
     display: none;
   }
-  .cgui-composer-tools [data-cgui="send-btn"],
-  .cgui-composer-tools [data-testid="home-send"] {
+  .cgui-home-composer .cgui-composer-tools [data-cgui="model-selector"] > button,
+  .cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"] > button,
+  .cgui-home-composer .cgui-composer-tools [data-testid="home-worktree-toggle"] {
+    width: auto;
+    height: 28px;
+    padding-left: 6px;
+    padding-right: 6px;
+    gap: 4px;
+    justify-content: flex-start;
+  }
+  .cgui-home-composer .cgui-composer-tools .cgui-model-label {
+    max-width: 184px;
+  }
+  .cgui-home-composer .cgui-composer-tools [data-testid="home-attachment-add"] {
+    width: 28px;
+    height: 28px;
+    padding-left: 0;
+    padding-right: 0;
+  }
+  .cgui-home-composer .cgui-composer-tools .cgui-home-project-wrap {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 148px;
+  }
+  .cgui-home-composer .cgui-composer-tools [data-testid="project-selector"] {
+    width: 100%;
+    height: 28px;
+    padding-left: 6px;
+    padding-right: 6px;
+    gap: 4px;
+  }
+  .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] {
+    width: auto;
+    height: 32px;
+    padding-left: 10px;
+    padding-right: 10px;
+    gap: 4px;
+  }
+  /* xl 特大字号档：隐藏下拉箭头、收紧间隙与水平内边距，保持全名不提前截断且 0 溢出 */
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools {
+    gap: 2px;
+  }
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools .ctrl-caret {
+    display: none;
+  }
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools [data-cgui="model-selector"] > button,
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"] > button,
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools [data-testid="project-selector"],
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools [data-testid="home-worktree-toggle"] {
+    padding-left: 4px;
+    padding-right: 4px;
+    gap: 2px;
+  }
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] {
+    padding-left: 8px;
+    padding-right: 8px;
+    gap: 4px;
+  }
+}
+
+/* === 首页输入框底栏：宽桌面态 (>= 560px) === */
+@container cgui-composer-shell (min-width: 560px) {
+  .cgui-home-composer .cgui-composer-tools .cgui-home-project-wrap {
+    min-width: 68px;
+    max-width: 148px;
+    flex: 0 1 auto;
+  }
+  .cgui-home-composer .cgui-composer-tools [data-cgui="model-selector"],
+  .cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"],
+  .cgui-home-composer .cgui-composer-tools .cgui-home-worktree-wrap {
+    flex-shrink: 0;
+  }
+}
+
+/* === 会话页 [data-cgui="composer"] 底栏：保留全宽平滑收敛至 240px 极窄无溢出 === */
+[data-cgui="composer"] .cgui-composer-tools .cgui-model-icon { display: none; }
+[data-cgui="composer"] .cgui-composer-tools .cgui-model-label { max-width: 184px; }
+@container cgui-composer-shell (max-width: 460px) {
+  [data-cgui="composer"] .cgui-model-label { max-width: 96px; }
+}
+@container cgui-composer-shell (max-width: 400px) {
+  [data-cgui="composer"] .cgui-perm-label,
+  [data-cgui="composer"] .cgui-effort-label { display: none; }
+  [data-cgui="composer"] .cgui-model-label { max-width: 82px; }
+}
+@container cgui-composer-shell (max-width: 360px) {
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="send-btn"] .cgui-action-label { display: none; }
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="send-btn"] {
     width: 32px;
     padding-left: 0;
     padding-right: 0;
     gap: 0;
   }
 }
-@container (max-width: 300px) {
-  .cgui-composer-tools .cgui-action-label { display: none; }
+@container cgui-composer-shell (max-width: 300px) {
+  [data-cgui="composer"] .cgui-composer-tools .cgui-action-label { display: none; }
 }
 @container cgui-composer-shell (max-width: 280px) {
-  .cgui-composer-tools { gap: 2px; }
-}
-@container (max-width: 280px) {
-  .cgui-model-label { display: none; }
-  .cgui-composer-tools .cgui-model-icon { display: inline-flex; }
-  .cgui-composer-tools .ctrl-caret { display: none; }
-  .cgui-composer-tools .cgui-composer-spacer { min-width: 2px; }
-  .cgui-composer-tools [data-cgui="model-selector"],
-  .cgui-composer-tools [data-cgui="mode-selector"] {
-    flex-shrink: 0;
+  [data-cgui="composer"] .cgui-composer-tools { gap: 2px; }
+  [data-cgui="composer"] .cgui-model-label,
+  [data-cgui="composer"] .cgui-model-1m-badge { display: none; }
+  [data-cgui="composer"] .cgui-composer-tools .cgui-model-icon { display: inline-flex; }
+  [data-cgui="composer"] .cgui-composer-tools .ctrl-caret { display: none; }
+  [data-cgui="composer"] .cgui-composer-tools .cgui-composer-spacer { min-width: 2px; }
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="model-selector"],
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="mode-selector"] { flex-shrink: 0; }
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="model-selector"] > button,
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="mode-selector"] > button {
+    width: 28px;
+    height: 28px;
+    padding-left: 0;
+    padding-right: 0;
+    justify-content: center;
   }
-  .cgui-composer-tools [data-cgui="model-selector"] > button,
-  .cgui-composer-tools [data-cgui="mode-selector"] > button {
-    padding-left: 5px;
-    padding-right: 5px;
-  }
-  .cgui-composer-tools [data-testid="project-selector"] {
-    padding-left: 6px;
-    padding-right: 6px;
-    gap: 3px;
-  }
-}
-@media (min-width: 768px) {
-  @container (max-width: 280px) {
-    .cgui-composer-tools [data-cgui="attach-btn"],
-    .cgui-composer-tools [data-cgui="aside-btn"],
-    .cgui-composer-tools [data-testid="home-attachment-add"] {
-      width: 26px;
-      height: 26px;
-    }
-  }
-}
-@container cgui-composer-shell (max-width: 220px) {
-  .cgui-composer-tools { gap: 0; }
-}
-/* 极窄(最小窗格 240px → 工具行约 174px):连下拉箭头一起藏掉并收紧按钮横向内边距与间距,只留图标不溢出 */
-@container (max-width: 220px) {
-  .cgui-composer-tools .ctrl-caret { display: none; }
-  .cgui-composer-tools .cgui-composer-spacer { min-width: 2px; }
-  .cgui-composer-tools [data-cgui="model-selector"] > button,
-  .cgui-composer-tools [data-cgui="mode-selector"] > button {
-    padding-left: 4px;
-    padding-right: 4px;
-  }
-  .cgui-composer-tools [data-testid="project-selector"] {
-    padding-left: 5px;
-    padding-right: 5px;
-    gap: 3px;
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="attach-btn"],
+  [data-cgui="composer"] .cgui-composer-tools [data-cgui="aside-btn"] {
+    width: 28px;
+    height: 28px;
   }
 }
 

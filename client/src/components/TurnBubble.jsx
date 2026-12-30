@@ -97,12 +97,12 @@ function ToolCallWithRetry({ toolCall, onRetryTool, hoverOnly = false, children 
           <button
             type="button"
             onClick={() => onRetryTool(toolCall)}
-            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-accent-muted text-[0.75rem] font-medium text-accent hover:bg-accent-subtle hover:border-accent transition-colors font-body ${
+            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-accent-muted text-[length:var(--fs-ui)] leading-[1.2] font-medium text-accent hover:bg-accent-subtle hover:border-accent transition-colors font-body ${
               hoverOnly ? 'bg-[var(--cgui-surface-opaque)] shadow-sm' : 'py-1 bg-accent-subtle/40'
             }`}
             title="回退到这个工具调用之前，让 AI 从这一步重新执行"
           >
-            <RotateCcw size={12} />
+            <RotateCcw size={14} />
             <span>重做此工具</span>
           </button>
         </div>
@@ -473,16 +473,16 @@ function ToolCallsGroup({ toolCalls, onRetryTool }) {
         <span>
           {totalCalls} 次工具调用
         </span>
-        <span className="text-[0.75rem] font-mono">
+        <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono">
           ({summaryParts.join(', ')})
         </span>
         {groups.agent.length > 0 && (
-          <span className="text-[0.75rem] text-accent bg-accent-subtle border border-accent-muted rounded px-1.5 py-px font-mono flex items-center gap-1 shrink-0">
-            <Bot size={10} /> 含 {groups.agent.length} 个子代理调用
+          <span className="text-[length:var(--fs-meta)] leading-[1.2] text-accent bg-accent-subtle border border-accent-muted rounded px-1.5 py-px font-mono flex items-center gap-1 shrink-0">
+            <Bot size={14} /> 含 {groups.agent.length} 个子代理调用
           </span>
         )}
         {errorCount > 0 && (
-          <span className="text-[0.75rem] text-error ml-auto">{errorCount} 错误</span>
+          <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error ml-auto">{errorCount} 错误</span>
         )}
       </button>
 
@@ -496,8 +496,8 @@ function ToolCallsGroup({ toolCalls, onRetryTool }) {
             return (
               <div key={cat}>
                 <div className="flex items-center gap-1.5 mb-1.5">
-                  <CatIcon size={11} className={cfg.color} />
-                  <span className={`text-[0.75rem] font-medium ${cfg.color}`}>
+                  <CatIcon size={14} className={cfg.color} />
+                  <span className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-medium ${cfg.color}`}>
                     {cfg.label} ({items.length})
                   </span>
                 </div>
@@ -573,7 +573,7 @@ function TimelineThinkingBlock({ content, live = false }) {
         <button
           type="button"
           onClick={() => setFullOpen((v) => !v)}
-          className="mt-1 text-[length:var(--fs-meta)] text-ink-faint hover:text-ink font-body transition-colors cursor-pointer"
+          className="mt-1 text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint hover:text-ink font-body transition-colors cursor-pointer"
         >
           {fullOpen ? '收起' : '展开全部'}
         </button>
@@ -617,7 +617,7 @@ function WorkGroup({ items, expanded, onToggle, onRetryTool, movedIds = null, li
                 {groupSummary.text}
               </span>
               {showDiffStat && (
-                <span data-work-group-diff="" className="shrink-0 inline-flex items-center gap-1.5 font-mono text-[length:var(--fs-meta)] tabular-nums">
+                <span data-work-group-diff="" className="shrink-0 inline-flex items-center gap-1.5 font-mono text-[length:var(--fs-meta)] leading-[1.2] tabular-nums">
                   {groupSummary.additions > 0 && <span className="text-emerald-600 dark:text-emerald-400">+{groupSummary.additions}</span>}
                   {groupSummary.deletions > 0 && <span className="text-red-500 dark:text-red-400">-{groupSummary.deletions}</span>}
                 </span>
@@ -970,7 +970,7 @@ function UsageDisplay({ message, hideCost = false }) {
               {formattedCostText}
             </span>
             {cost && costUnknownNote(cost) && (
-              <span className="text-[0.75rem] text-ink-ghost whitespace-nowrap" title="上面金额是已知小计，不含被判定为未知的那部分费用">
+              <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost whitespace-nowrap" title="上面金额是已知小计，不含被判定为未知的那部分费用">
                 {costUnknownNote(cost)}
               </span>
             )}
@@ -979,7 +979,7 @@ function UsageDisplay({ message, hideCost = false }) {
         {showUnavailable && (
           <>
             <span className="text-ink-ghost whitespace-nowrap" aria-hidden="true">·</span>
-            <span className="text-[0.75rem] text-ink-ghost whitespace-nowrap" title={`${unavailable.detail}（费用未知，不显示 0）`}>
+            <span className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-ghost whitespace-nowrap" title={`${unavailable.detail}（费用未知，不显示 0）`}>
               {COST_REASON_TEXT[unavailable.reason] || COST_REASON_TEXT.NO_PRICE}
             </span>
           </>
@@ -1063,13 +1063,13 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
   // 点开还原完整过程;展开后给一行"收起过程"。两条在有序 blocks 与 legacy 路径共用。
   const chatFoldBar = (label) => (
     <button key="chat-fold" type="button" aria-expanded="false" onClick={() => setChatExpanded(true)}
-      className="cg-fold flex items-center gap-1.5 text-[0.75rem] cursor-pointer font-body mt-1">
+      className="cg-fold flex items-center gap-1.5 text-[length:var(--fs-ui)] leading-[1.2] cursor-pointer font-body mt-1">
       <span>{label}</span>
     </button>
   );
   const chatUnfoldBar = (
     <button key="chat-unfold" type="button" aria-expanded="true" onClick={() => setChatExpanded(false)}
-      className="cg-fold flex items-center gap-1.5 text-[0.75rem] cursor-pointer font-body mt-1">
+      className="cg-fold flex items-center gap-1.5 text-[length:var(--fs-ui)] leading-[1.2] cursor-pointer font-body mt-1">
       <span>收起过程</span>
     </button>
   );
@@ -1220,7 +1220,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
           {showChatAvatar && (
             <div className="flex items-center gap-2 mb-1.5 min-h-[34px]">
               <AssistantName model={turn.model} />
-              <span className="text-[0.75rem] text-ink-faint font-mono">{formatTime(turn.timestamp || turn.startedAt)}</span>
+              <span className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint font-mono">{formatTime(turn.timestamp || turn.startedAt)}</span>
             </div>
           )}
 
@@ -1253,8 +1253,8 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
               if (cut >= 0) { renderBlocks = markedBlocks.slice(0, cut); showRetrying = true; }
             }
             const trailing = (showRetrying && retryActive) ? (
-              <div key="retrying" className="flex items-center gap-2 text-[0.8125rem] text-accent font-body px-1 py-1.5">
-                <Loader2 size={12} className="animate-spin" />
+              <div key="retrying" className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent font-body px-1 py-1.5">
+                <Loader2 size={14} className="animate-spin" />
                 <span>正在重做此工具…</span>
               </div>
             ) : null;
@@ -1322,8 +1322,8 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
                 <div className="mt-2"><ToolCallsGroup toolCalls={groupedCalls} onRetryTool={onRetryTool} /></div>
               )}
               {legacyShowRetrying && retryActive && (
-                <div className="flex items-center gap-2 text-[0.8125rem] text-accent font-body px-1 py-1.5">
-                  <Loader2 size={12} className="animate-spin" />
+                <div className="flex items-center gap-2 text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-accent font-body px-1 py-1.5">
+                  <Loader2 size={14} className="animate-spin" />
                   <span>正在重做此工具…</span>
                 </div>
               )}
@@ -1362,7 +1362,7 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
                     {turn.usage ? (
                       <UsageDisplay message={turn} hideCost={hideCost} />
                     ) : (
-                      <span className="cgui-usage-line text-[0.75rem] font-mono text-ink-faint whitespace-nowrap leading-[1.35]">
+                      <span className="cgui-usage-line text-[length:var(--fs-ui)] font-mono text-ink-faint whitespace-nowrap leading-[1.35]">
                         {shortUsageModel(turn.model)}
                       </span>
                     )}
@@ -1449,8 +1449,8 @@ function TurnBubbleInner({ turn, onRetry, onRetryTool, onFork, onOpenSideBranch,
               titleTestId="xs-send-title"
               statusTestId="xs-send-status"
               icon={n.rejected
-                ? <ShieldAlert size={12} className="shrink-0 text-amber-600" />
-                : <Send size={12} className="shrink-0 text-accent" />}
+                ? <ShieldAlert size={14} className="shrink-0 text-amber-600" />
+                : <Send size={14} className="shrink-0 text-accent" />}
               title={n.title}
               status={n.status}
               body={n.bodyMissing ? '' : n.body}

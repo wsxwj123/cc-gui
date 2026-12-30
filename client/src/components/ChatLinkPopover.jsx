@@ -741,7 +741,7 @@ export function ChatLinkPopoverHost() {
           className="fixed z-[9999] w-[216px] rounded-lg border border-canvas-deep bg-canvas shadow-popover p-1.5 space-y-1 font-body"
           onMouseDown={(e) => e.stopPropagation()}
         >
-          <div className="px-2 py-0.5 text-[0.75rem] font-mono text-ink-faint truncate" title={popover.url}>
+          <div className="px-2 py-0.5 text-[length:var(--fs-ui)] leading-[1.2] font-mono text-ink-faint truncate" title={popover.url}>
             {popover.url}
           </div>
           <button
@@ -752,9 +752,9 @@ export function ChatLinkPopoverHost() {
               closePopover({ restoreFocus: false });
               dispatchOpenInBrowser(targetUrl, { focus: true, source: 'chat-link' });
             }}
-            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-[0.8125rem] text-ink hover:bg-accent-subtle hover:text-accent transition-colors"
+            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink hover:bg-accent-subtle hover:text-accent transition-colors"
           >
-            <Globe size={13} className="text-accent shrink-0" />
+            <Globe size={14} className="text-accent shrink-0" />
             <span>在内置浏览器打开</span>
           </button>
           <button
@@ -765,9 +765,9 @@ export function ChatLinkPopoverHost() {
               closePopover({ restoreFocus: false });
               openExternalUrl(targetUrl);
             }}
-            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-[0.8125rem] text-ink hover:bg-canvas-warm transition-colors"
+            className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink hover:bg-canvas-warm transition-colors"
           >
-            <ExternalLink size={13} className="text-ink-muted shrink-0" />
+            <ExternalLink size={14} className="text-ink-muted shrink-0" />
             <span>在外部浏览器打开</span>
           </button>
         </div>
@@ -777,7 +777,7 @@ export function ChatLinkPopoverHost() {
         <div
           role="status"
           data-testid="chat-link-notice"
-          className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-[9998] max-w-[min(480px,calc(var(--app-w,100vw)-2rem))] flex items-center gap-2 px-3.5 py-2 rounded-lg border shadow-popover text-[0.8125rem] leading-snug font-body ${
+          className={`fixed bottom-5 left-1/2 -translate-x-1/2 z-[9998] max-w-[min(480px,calc(var(--app-w,100vw)-2rem))] flex items-center gap-2 px-3.5 py-2 rounded-lg border shadow-popover text-[length:var(--fs-ui)] leading-snug font-body ${
             notice.tone === 'error'
               ? 'bg-canvas border-error/45 text-error'
               : 'bg-canvas border-warning/45 text-ink'
@@ -794,7 +794,7 @@ export function ChatLinkPopoverHost() {
             }}
             className="ml-auto p-0.5 rounded text-ink-faint hover:text-ink transition-colors shrink-0"
           >
-            <X size={13} />
+            <X size={14} />
           </button>
         </div>
       )}

@@ -214,7 +214,7 @@ export function TaskCard({ toolCall }) {
         {/* 图标位:运行中=九宫格追逐(与侧栏同款);完成=绿色圆圈√;出错=红色圆圈×;已停止/中断=灰色断环 */}
         <span className="relative shrink-0 w-5 h-5 flex items-center justify-center text-ink-muted">
           {isWorking ? (
-            <span className="inline-flex" role="img" aria-label="运行中"><RunMatrixIcon size={13} /></span>
+            <span className="inline-flex" role="img" aria-label="运行中"><RunMatrixIcon size={14} /></span>
           ) : isError ? (
             <XCircle size={16} className="text-error" aria-label="子代理出错" />
           ) : isStopped ? (
@@ -228,11 +228,11 @@ export function TaskCard({ toolCall }) {
         </span>
         <div className="flex-1 min-w-0">
           <div className="flex items-baseline gap-2 min-w-0">
-            <span className="text-[0.75rem] uppercase tracking-[0.12em] font-body shrink-0" title={`子代理: ${subagentType}`}>
+            <span className="text-[length:var(--fs-meta)] leading-[1.2] uppercase tracking-[0.12em] font-body shrink-0" title={`子代理: ${subagentType}`}>
               {subagentType}
             </span>
             {agentModel && (
-              <span className="text-[0.75rem] font-mono truncate" title="该子代理实际使用的模型">
+              <span className="text-[length:var(--fs-meta)] leading-[1.2] font-mono truncate" title="该子代理实际使用的模型">
                 {agentModel}
               </span>
             )}
@@ -246,7 +246,7 @@ export function TaskCard({ toolCall }) {
             )}
           </div>
           {description && (
-            <div className="text-[0.8125rem] font-body truncate mt-0.5">
+            <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-body truncate mt-0.5">
               {description}
             </div>
           )}
@@ -261,7 +261,7 @@ export function TaskCard({ toolCall }) {
             className="shrink-0 p-1 rounded text-ink-faint hover:text-error hover:bg-error/10 transition-colors cursor-pointer"
             title="停止该子代理/teammate"
           >
-            <Square size={12} className="fill-current" />
+            <Square size={14} className="fill-current" />
           </span>
         )}
         {/* 悬停浮现:子代理窗口入口(#9);r158 起卡头没有展开箭头。触屏无 hover,常显淡态 */}
@@ -273,7 +273,7 @@ export function TaskCard({ toolCall }) {
             className="p-1 rounded text-ink-faint hover:text-accent hover:bg-accent-subtle transition-colors cursor-pointer"
             title="在子代理会话窗口打开"
           >
-            <Maximize2 size={12} />
+            <Maximize2 size={14} />
           </span>
         </span>
       </button>
@@ -282,10 +282,10 @@ export function TaskCard({ toolCall }) {
         <div className="border-t border-canvas-deep pl-3 ml-[21px] border-l border-l-canvas-deep bg-canvas">
           {prompt && (
             <details className="px-3 py-2 border-b border-canvas-deep">
-              <summary className="cursor-pointer text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">
+              <summary className="cursor-pointer text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body">
                 派发 Prompt
               </summary>
-              <div className="text-[0.75rem] text-ink-muted font-body whitespace-pre-wrap mt-2 max-h-32 overflow-y-auto">
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body whitespace-pre-wrap mt-2 max-h-32 overflow-y-auto">
                 {prompt}
               </div>
             </details>
@@ -293,10 +293,10 @@ export function TaskCard({ toolCall }) {
 
           {thinkingOut && (
             <details className="px-3 py-2 border-b border-canvas-deep">
-              <summary className="cursor-pointer text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">
+              <summary className="cursor-pointer text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body">
                 子代理思考
               </summary>
-              <div className="text-[0.75rem] text-ink-muted font-body whitespace-pre-wrap mt-2 max-h-48 overflow-y-auto">
+              <div className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-ink-muted font-body whitespace-pre-wrap mt-2 max-h-48 overflow-y-auto">
                 {thinkingOut}
               </div>
             </details>
@@ -304,11 +304,11 @@ export function TaskCard({ toolCall }) {
 
           {childTools.length > 0 && (
             <div className="px-3 py-2 border-b border-canvas-deep space-y-1">
-              <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-1">
+              <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body mb-1">
                 子代理调用工具 ({childTools.length})
               </div>
               {childTools.map((tc, i) => (
-                <div key={tc.id || i} className="text-[0.75rem] font-mono text-ink-soft flex items-center gap-1.5">
+                <div key={tc.id || i} className="text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono text-ink-soft flex items-center gap-1.5">
                   <span className="w-1 h-1 rounded-full bg-accent/60" />
                   <span>{tc.name}</span>
                   {tc.result ? (
@@ -322,7 +322,7 @@ export function TaskCard({ toolCall }) {
                     // U7:Task 整体已收尾,内部工具必然结束 —— 不再转圈。
                     <span className="text-success">✓</span>
                   ) : (
-                    <Loader2 size={10} className="text-ink-faint animate-spin" />
+                    <Loader2 size={14} className="text-ink-faint animate-spin" />
                   )}
                 </div>
               ))}
@@ -331,10 +331,10 @@ export function TaskCard({ toolCall }) {
 
           {replySegments.length > 0 && (
             <div className="px-3 py-2 border-b border-canvas-deep">
-              <div className="text-[0.75rem] text-ink-faint uppercase tracking-wider font-body mb-1">
+              <div className="text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body mb-1">
                 子代理回复
               </div>
-              <div className="text-[0.8125rem] text-ink font-body">
+              <div className="text-[length:var(--fs-prose)] leading-[var(--lh-prose)] text-ink font-body">
                 {replySegments.map((seg, i) => (seg.errorText
                   ? <ErrorPlainText key={`r-${i}`} text={seg.content} />
                   : <MarkdownRenderer key={`r-${i}`} content={seg.content} />))}
@@ -344,10 +344,10 @@ export function TaskCard({ toolCall }) {
 
           {toolCall.result && (
             <details className="px-3 py-2">
-              <summary className="cursor-pointer text-[0.75rem] text-ink-faint uppercase tracking-wider font-body">
+              <summary className="cursor-pointer text-[length:var(--fs-meta)] leading-[1.2] text-ink-faint uppercase tracking-wider font-body">
                 Task 工具最终结果
               </summary>
-              <pre className={`text-[0.75rem] font-mono whitespace-pre-wrap mt-2 max-h-64 overflow-y-auto p-2 rounded ${
+              <pre className={`text-[length:var(--fs-ui)] leading-[var(--lh-ui)] font-mono whitespace-pre-wrap mt-2 max-h-64 overflow-y-auto p-2 rounded ${
                 isError ? 'bg-error-subtle text-error' : 'bg-canvas-warm text-ink-muted'
               }`}>
                 {String(toolCall.result.content || '').slice(0, 8000)}
