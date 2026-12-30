@@ -1,7 +1,7 @@
 import React, { startTransition, useContext, useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo, useSyncExternalStore } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { TopbarSessionSlotContext } from './utils/topbarSlot.js';
-import { ensureWorkspaceTrusted, resendAfterWorkspaceTrust, cancelWorkspaceTrustPrompt } from './utils/workspaceTrust'; // r249a
+import { ensureWorkspaceTrusted, resendAfterWorkspaceTrust, cancelWorkspaceTrustPrompt, onWorkspaceTrustChange } from './utils/workspaceTrust'; // r249a
 import { useStreamProgressStore } from './stores/streamProgressStore.js';
 import { sanitizeProgressText, formatTaskProgressUsage } from './utils/streamProgress.js';
 import { isRecentlyDeleted } from './utils/sessionDelete.js';
@@ -4034,48 +4034,70 @@ function HomeState({ tabIndex = 0 }) {
     [projects, hiddenHashes, focusedProjectHash]);
   // selectedProject 仍按原样传:用户显式打开的隐藏项目(侧栏窗格豁免同理)不该被踢掉。
   const project = pickHomeProject({ chosenHash, focusedProjectHash, projects: visibleProjects, selectedProject });
+  // r367: 按 _cwd 匹配当前 project.path，消除切换工作区首帧残影（旧目录分支名 / 非 Git / Worktree 状态）
+  const activeHomeGitSummary = homeGitSummary && project?.path && homeGitSummary._cwd === project.path
+    ? homeGitSummary
+    : null;
   const isCurrentWorktree = Boolean(
     project?.isWorktree
     || WORKTREE_PATH_RE.test(project?.path || '')
-    || homeGitSummary?.isWorktree,
+    || activeHomeGitSummary?.isWorktree,
   );
   useEffect(() => {
     const epoch = ++cwdEpochRef.current;
+    const targetPath = project?.path || '';
     setWtMenuOpen(false);
     setWtError('');
     setWtNotice('');
     // 公网受限模式可能将 $HOME 下工作区脱敏为 ~/...，非绝对路径不发本机 worktree 探测避免 400
-    if (!project?.path || !/^(?:\/|[A-Za-z]:[\\/])/.test(project.path)) {
+    if (!targetPath || !/^(?:\/|[A-Za-z]:[\\/])/.test(targetPath)) {
       setHomeGitSummary(null);
       setHomeGitProbing(false);
       homeGitProbePromiseRef.current = null;
       return undefined;
     }
-    const ac = new AbortController();
-    setHomeGitSummary(null);
-    setHomeGitProbing(true);
-    const probePromise = fetch(`/api/worktree/session-summary?cwd=${encodeURIComponent(project.path)}`, {
-      cache: 'no-store',
-      signal: ac.signal,
-    })
-      .then((r) => (r.ok ? r.json().catch(() => null) : null))
-      .then((d) => {
-        if (cwdEpochRef.current !== epoch || ac.signal.aborted) return null;
-        const normalized = d && typeof d === 'object' ? d : { isGitRepo: false, isWorktree: false };
-        setHomeGitSummary(normalized);
-        setHomeGitProbing(false);
-        return normalized;
+    let activeAc = null;
+    let probeSeq = 0;
+    const runProbe = ({ keepPrevious = false } = {}) => {
+      if (activeAc) activeAc.abort();
+      const seq = ++probeSeq;
+      const ac = new AbortController();
+      activeAc = ac;
+      if (!keepPrevious) {
+        setHomeGitSummary(null);
+        setHomeGitProbing(true);
+      }
+      const probePromise = fetch(`/api/worktree/session-summary?cwd=${encodeURIComponent(targetPath)}`, {
+        cache: 'no-store',
+        signal: ac.signal,
       })
-      .catch(() => {
-        if (cwdEpochRef.current !== epoch || ac.signal.aborted) return null;
-        const fallback = { isGitRepo: false, isWorktree: false };
-        setHomeGitSummary(fallback);
-        setHomeGitProbing(false);
-        return fallback;
-      });
-    homeGitProbePromiseRef.current = { epoch, promise: probePromise };
+        .then((r) => (r.ok ? r.json().catch(() => null) : null))
+        .then((d) => {
+          if (cwdEpochRef.current !== epoch || seq !== probeSeq || ac.signal.aborted) return null;
+          const normalized = d && typeof d === 'object'
+            ? { ...d, _cwd: targetPath }
+            : { isGitRepo: false, isWorktree: false, _cwd: targetPath };
+          setHomeGitSummary(normalized);
+          setHomeGitProbing(false);
+          return normalized;
+        })
+        .catch(() => {
+          if (cwdEpochRef.current !== epoch || seq !== probeSeq || ac.signal.aborted) return null;
+          const fallback = { isGitRepo: false, isWorktree: false, _cwd: targetPath };
+          setHomeGitSummary(fallback);
+          setHomeGitProbing(false);
+          return fallback;
+        });
+      homeGitProbePromiseRef.current = { epoch, promise: probePromise };
+    };
+    runProbe({ keepPrevious: false });
+    // r367: 工作区刚完成信任后自动重探测，不递增 cwdEpochRef（避免误中止正在进行的 submit）
+    const offTrust = onWorkspaceTrustChange(() => {
+      runProbe({ keepPrevious: true });
+    });
     return () => {
-      ac.abort();
+      offTrust();
+      if (activeAc) activeAc.abort();
     };
   }, [project?.hash, project?.path]);
   useEffect(() => {
@@ -4302,7 +4324,7 @@ function HomeState({ tabIndex = 0 }) {
       setWtNotice('');
 
       // r352 M10: 默认 worktree 模式竞态兜底（最多等 2000ms 让当前目录 Git 探测落定；切目录立即取消；非 Git/超时安全回落本地直改）
-      let resolvedGit = homeGitSummary;
+      let resolvedGit = activeHomeGitSummary;
       if (isolateWorktree && !isHomeRestricted && !isCurrentWorktree && !resolvedGit) {
         const activeProbe = homeGitProbePromiseRef.current;
         if (activeProbe && activeProbe.epoch === capturedCwdEpoch && activeProbe.promise) {
@@ -4507,13 +4529,13 @@ function HomeState({ tabIndex = 0 }) {
     setUsageOpen(Boolean(nextOpen));
   }, [usageOpen, stabilizeBeforeCollapse]);
 
-  const isHomeNotGit = Boolean(homeGitSummary && homeGitSummary.isGitRepo === false && !isCurrentWorktree);
+  const isHomeNotGit = Boolean(activeHomeGitSummary && activeHomeGitSummary.isGitRepo === false && !isCurrentWorktree);
   const effectiveIsolate = Boolean(isolateWorktree && !isCurrentWorktree && !isHomeRestricted && !isHomeNotGit);
   const homeBranchDisplay = resolveHomeBranchLabel({
     isCurrentWorktree,
     effectiveIsolate,
     isHomeRestricted,
-    homeGitSummary,
+    homeGitSummary: activeHomeGitSummary,
     homeGitProbing,
   });
 
@@ -4762,7 +4784,7 @@ function HomeState({ tabIndex = 0 }) {
               </AnchoredPopover>
             </div>
             {project && !isHomeNotGit && (
-              <div ref={wtMenuBtnRef} className="cgui-home-worktree-wrap relative shrink-0">
+              <div ref={wtMenuBtnRef} className="cgui-home-worktree-wrap relative min-w-0">
                 <button
                   type="button"
                   data-testid="home-worktree-toggle"
@@ -4773,14 +4795,14 @@ function HomeState({ tabIndex = 0 }) {
                   disabled={isCurrentWorktree || isHomeRestricted || wtCreating}
                   onClick={() => { setWtError(''); setWtMenuOpen((v) => !v); }}
                   title={homeBranchDisplay.title}
-                  className={`shrink-0 h-[28px] px-1.5 rounded-md border text-[length:var(--fs-ui)] leading-[1.2] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                  className={`min-w-0 max-w-full overflow-hidden h-[28px] px-1.5 rounded-md border text-[length:var(--fs-ui)] leading-[1.2] font-body inline-flex items-center gap-1 transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                     effectiveIsolate
                       ? 'border-accent bg-accent/12 text-accent'
                       : 'border-canvas-deep/70 text-ink-muted hover:text-ink hover:bg-canvas-warm'
                   }`}
                 >
                   <GitBranch size={14} className="shrink-0" />
-                  <span className="ctrl-label cgui-worktree-label min-w-0 max-w-[140px] truncate whitespace-nowrap">
+                  <span className="ctrl-label cgui-worktree-label min-w-0 truncate whitespace-nowrap">
                     {homeBranchDisplay.label}
                   </span>
                   {!isCurrentWorktree && <ChevronDown size={14} className="ctrl-caret opacity-70 shrink-0" />}

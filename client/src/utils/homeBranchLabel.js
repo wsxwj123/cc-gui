@@ -20,18 +20,15 @@ export function resolveHomeBranchLabel({
   homeGitSummary = null,
   homeGitProbing = false,
 } = {}) {
-  const branchName = typeof homeGitSummary?.branch === 'string' ? homeGitSummary.branch.trim() : '';
+  const isValidGitRepo = homeGitSummary?.isGitRepo === true;
+  const isTrusted = homeGitSummary?.trusted !== false;
+  const rawBranch = typeof homeGitSummary?.branch === 'string' ? homeGitSummary.branch.trim() : '';
+  // 探测中 / 非 Git 仓库 / 未信任目录均不得沿用陈旧或未校验的 branchName
+  const branchName = !homeGitProbing && isValidGitRepo && isTrusted ? rawBranch : '';
+  // 分离 HEAD 严格限定为：探测完成 + 确认为已信任 Git 仓库 + 无符号分支名
+  const isDetachedHead = !homeGitProbing && isValidGitRepo && isTrusted && !branchName;
 
-  // 当前目录直改态的分支展示标签：优先真实分支名；探测中 / 未信任 / 尚无摘要时回退「当前分支」；
-  // 已信任且探测完成但无符号分支名（分离 HEAD）时回退「HEAD」。
-  let localOptionTitle;
-  if (branchName) {
-    localOptionTitle = branchName;
-  } else if (homeGitProbing || !homeGitSummary || homeGitSummary.trusted === false) {
-    localOptionTitle = '当前分支';
-  } else {
-    localOptionTitle = 'HEAD';
-  }
+  const localOptionTitle = branchName || (isDetachedHead ? 'HEAD' : '当前分支');
 
   if (isCurrentWorktree) {
     return {
@@ -53,61 +50,61 @@ export function resolveHomeBranchLabel({
     };
   }
 
-  if (branchName) {
-    return {
-      label: branchName,
-      title: isHomeRestricted
-        ? `公网受限模式仅允许当前分支（${branchName}）直接修改`
-        : `当前分支（${branchName}）：在当前目录直接修改`,
-      ariaLabel: `当前分支 ${branchName}`,
-      branchName,
-      localOptionTitle,
-    };
-  }
-
   if (homeGitProbing) {
     return {
       label: '当前分支',
       title: isHomeRestricted
-        ? '公网受限模式仅允许当前分支直接修改（探测分支中…）'
+        ? '公网受限模式暂不支持切换独立分支（探测分支中…）'
         : '在当前目录直接修改（探测分支中…）',
       ariaLabel: '当前分支（探测中）',
       branchName: '',
-      localOptionTitle,
+      localOptionTitle: '当前分支',
     };
   }
 
-  if (homeGitSummary?.trusted === false) {
+  if (!isValidGitRepo) {
     return {
       label: '当前分支',
       title: isHomeRestricted
-        ? '公网受限模式仅允许当前分支直接修改'
-        : '当前目录尚未信任，暂无法读取分支名（在当前目录直接修改）',
-      ariaLabel: '当前分支（目录未信任）',
-      branchName: '',
-      localOptionTitle,
-    };
-  }
-
-  if (!homeGitSummary) {
-    return {
-      label: '当前分支',
-      title: isHomeRestricted
-        ? '公网受限模式仅允许当前分支直接修改'
+        ? '公网受限模式暂不支持切换独立分支'
         : '在当前目录直接修改',
       ariaLabel: '当前分支',
       branchName: '',
-      localOptionTitle,
+      localOptionTitle: '当前分支',
+    };
+  }
+
+  if (!isTrusted) {
+    return {
+      label: '当前分支',
+      title: isHomeRestricted
+        ? '公网受限模式暂不支持切换独立分支'
+        : '当前目录尚未信任，暂无法读取分支名（在当前目录直接修改）',
+      ariaLabel: '当前分支（目录未信任）',
+      branchName: '',
+      localOptionTitle: '当前分支',
+    };
+  }
+
+  if (branchName) {
+    return {
+      label: branchName,
+      title: isHomeRestricted
+        ? `公网受限模式暂不支持切换独立分支（当前分支：${branchName}）`
+        : `当前分支（${branchName}）：在当前目录直接修改`,
+      ariaLabel: `当前分支 ${branchName}`,
+      branchName,
+      localOptionTitle: branchName,
     };
   }
 
   return {
     label: 'HEAD',
     title: isHomeRestricted
-      ? '公网受限模式仅允许当前分支（HEAD）直接修改'
+      ? '公网受限模式暂不支持切换独立分支（当前分支：HEAD）'
       : '当前处于分离 HEAD 状态：在当前目录直接修改',
     ariaLabel: '当前分支 HEAD（分离头指针）',
     branchName: '',
-    localOptionTitle,
+    localOptionTitle: 'HEAD',
   };
 }

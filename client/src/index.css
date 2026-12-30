@@ -3946,10 +3946,22 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
   .cgui-home-composer .cgui-composer-tools .cgui-model-1m-badge,
   .cgui-home-composer .cgui-composer-tools .cgui-effort-label,
   .cgui-home-composer .cgui-composer-tools .cgui-perm-label,
-  .cgui-home-composer .cgui-composer-tools .cgui-worktree-label,
   .cgui-home-composer .cgui-composer-tools .ctrl-caret,
   .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] .cgui-action-label {
     display: inline;
+  }
+  .cgui-home-composer .cgui-composer-tools .cgui-worktree-label {
+    display: block;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 80px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cgui-home-composer .cgui-composer-tools .cgui-home-worktree-wrap {
+    flex: 0 1 auto;
+    min-width: 0;
   }
   .cgui-home-composer .cgui-composer-tools .ctrl-caret {
     display: inline-block;
@@ -3958,14 +3970,25 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
     display: none;
   }
   .cgui-home-composer .cgui-composer-tools [data-cgui="model-selector"] > button,
-  .cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"] > button,
-  .cgui-home-composer .cgui-composer-tools [data-testid="home-worktree-toggle"] {
+  .cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"] > button {
     width: auto;
     height: 28px;
     padding-left: 6px;
     padding-right: 6px;
     gap: 4px;
     justify-content: flex-start;
+  }
+  .cgui-home-composer .cgui-composer-tools [data-testid="home-worktree-toggle"] {
+    width: auto;
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    height: 28px;
+    padding-left: 6px;
+    padding-right: 6px;
+    gap: 4px;
+    justify-content: flex-start;
+    flex-shrink: 1;
   }
   .cgui-home-composer .cgui-composer-tools .cgui-model-label {
     max-width: 184px;
@@ -4010,6 +4033,9 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
     padding-right: 4px;
     gap: 2px;
   }
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools .cgui-worktree-label {
+    max-width: 64px;
+  }
   :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools [data-testid="home-send"] {
     padding-left: 8px;
     padding-right: 8px;
@@ -4025,9 +4051,18 @@ header[data-cgui="topbar"] [data-cgui="panel-dock"] {
     flex: 0 1 auto;
   }
   .cgui-home-composer .cgui-composer-tools [data-cgui="model-selector"],
-  .cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"],
-  .cgui-home-composer .cgui-composer-tools .cgui-home-worktree-wrap {
+  .cgui-home-composer .cgui-composer-tools [data-cgui="mode-selector"] {
     flex-shrink: 0;
+  }
+  .cgui-home-composer .cgui-composer-tools .cgui-home-worktree-wrap {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .cgui-home-composer .cgui-composer-tools .cgui-worktree-label {
+    max-width: 140px;
+  }
+  :root[data-cgui-font-scale="xl"] .cgui-home-composer .cgui-composer-tools .cgui-worktree-label {
+    max-width: 108px;
   }
 }
 
