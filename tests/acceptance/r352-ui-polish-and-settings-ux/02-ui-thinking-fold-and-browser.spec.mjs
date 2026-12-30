@@ -371,6 +371,11 @@ test('T06 [B04 / B05] 内置浏览器首次打开、启动中/失败崩溃、新
   await clickQuickTool(page, '浏览器');
   const panelBlank = page.getByTestId('managed-browser-panel').first();
   await expect(panelBlank).toBeVisible({ timeout: 10_000 });
+  // 等待浏览器偏好异步加载完成并渲染起始引导区域，避免抢跑读取水合前占位文本
+  await expect(
+    panelBlank.getByTestId('browser-start-guide').first(),
+    '运行中空白标签页须在偏好加载完成后稳定展示起始引导',
+  ).toBeVisible({ timeout: 10_000 });
   const blankText = (await panelBlank.innerText()).trim();
   expect(blankText.length, '运行中空白标签页必须显示起始引导而非纯白空板').toBeGreaterThan(20);
   expect(blankText).toMatch(/localhost|3000|5173|8080|起始|输入/);
