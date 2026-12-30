@@ -142,7 +142,7 @@ function readAbortedError() {
 // 线程,调用方的 await 永不返回;后端启动时的信任快照曾因此不监听端口),设备文件可能读不完。所以非阻塞打开,在同一个句柄上取文件
 // 信息:不是普通文件 → 关句柄、抛 code 'EISDIR'(目录)或 'ENOTREG'(命名管道、设备文件、套接字等),一个字节都不读;是普通文件
 // → 只读到打开时的长度(边写边长的文件也有尽头)。空文件返回 null(没有可读的行)。返回的流关闭时一并关句柄。
-async function openRegularStream(filePath) {
+export async function openRegularStream(filePath) {
   const fh = await open(filePath, constants.O_RDONLY | (constants.O_NONBLOCK || 0));
   let st;
   try {

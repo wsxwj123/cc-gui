@@ -308,7 +308,7 @@ function chatInputPropsEqual(prev, next) {
 }
 const NO_ATTACHMENTS = Object.freeze([]);
 
-export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, onAutoContinue = null, coveredBySubagent = false, cwd = '', gitBranch = '', isWorktreeSession = false }) {
+export const ChatInput = React.memo(function ChatInput({ onSend, onBeforeSend = null, onStop, onStopBackground, onAccelerate, canSteer = false, onBackground, suggestion = null, onDismissSuggestion, disabled, isStreaming, stopping = false, backgroundWorking = false, queueLength = 0, queueItems = [], onRemoveFromQueue, onEditFromQueue, paneId = null, claimDraft = null, onRefreshQueueEvidence, todos = null, plan = '', plans = null, goal = null, permKey = null, sessionId = null, tabIndex = null, onBtwOpen, btwUnread = 0, onAutoContinue = null, coveredBySubagent = false, cwd = '', gitBranch = '', isWorktreeSession = false }) {
   const [text, setText] = useState('');
   // 编辑重发态(#4):点击「重新编辑并发送」后进入。此时历史消息尚未被破坏,
   // 按 Esc 可整条取消(清空输入+通知上层撤销待回滚),给用户反悔余地。
@@ -1017,7 +1017,15 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
     || (!claimMode && draftContextChips.length > 0 && canSendAnnotatedMessage({ text, chips: draftContextChips })),
   );
 
-  const dispatchBuiltMessage = (built, submitOpts, hadContextChips) => {
+  const dispatchBuiltMessage = async (built, submitOpts, hadContextChips) => {
+    // r364: 锚点历史窗口发送消息前先退回最新尾页；退尾失败保留草稿与附件并提示错误，不发消息
+    if (typeof onBeforeSend === 'function') {
+      const prep = await onBeforeSend();
+      if (prep && prep.ok === false) {
+        setAttachmentError(prep.error || '返回最新对话失败，请稍后重试；输入内容已保留。');
+        return;
+      }
+    }
     if (built.displayText && !hadContextChips) saveHistoryEntry(built.displayText);
     else if (text.trim()) saveHistoryEntry(text.trim());
     let enqueueFailure = '';
@@ -1053,7 +1061,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       const safeText = guardPlainTextAgainstEnvelope(text);
       const built = buildAttachmentMessage(safeText, attachments);
       if (!built) return;
-      dispatchBuiltMessage(built, submitOpts, false);
+      await dispatchBuiltMessage(built, submitOpts, false);
       return;
     }
 
@@ -1090,7 +1098,7 @@ export const ChatInput = React.memo(function ChatInput({ onSend, onStop, onStopB
       });
       const built = buildAttachmentMessage(packed.text, packed.attachments);
       if (!built) return;
-      dispatchBuiltMessage(built, submitOpts, latestChips.length > 0);
+      await dispatchBuiltMessage(built, submitOpts, latestChips.length > 0);
     } catch (err) {
       setAttachmentError(`上下文打包失败：${err?.message || '未知错误'}`);
     } finally {

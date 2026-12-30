@@ -36,6 +36,8 @@ import {
   listProjects,
   listSessions,
   getSessionMessages,
+  prepareSessionHistory,
+  matchesIfNoneMatch,
   getSessionMeta,
   getActiveSessions,
   attachmentTextHash,
@@ -606,21 +608,42 @@ router.get('/sessions/:sessionId/messages', async (req, res) => {
   res.on('close', onResponseClose);
   if (res.destroyed) onResponseClose();
   try {
+    // 禁止任意重复同名查询参数（数组值）
+    for (const val of Object.values(req.query || {})) {
+      if (Array.isArray(val)) {
+        return res.status(400).json({ ok: false, code: 'HISTORY_INVALID_INPUT', error: '不允许重复的查询参数' });
+      }
+    }
     const { projectHash } = req.query;
     if (!projectHash) {
       return res.status(400).json({ ok: false, code: 'HISTORY_INVALID_INPUT', error: 'projectHash query param required' });
     }
-    if (!safeId(projectHash) || !safeId(req.params.sessionId)) {
+    const validId = (s) => safeId(s) && s !== '.' && !/[\s\x00-\x1F\x7F]/.test(s);
+    if (!validId(projectHash) || !validId(req.params.sessionId)) {
       return res.status(400).json({ ok: false, code: 'HISTORY_INVALID_INPUT', error: 'invalid projectHash or sessionId' });
     }
-    // r151l:分页参数只在这里校验一次(纯函数可单测);before>total 不算非法,由切片按
-    // total 处理。非法值在起读盘之前就拒绝,不白读整份 jsonl。
+    // r151l / r364:分页与定位参数只在这里校验一次(纯函数可单测);非法值在起读盘之前就拒绝。
     const paging = parseHistoryPaging(req.query);
     if (!paging.ok) {
       return res.status(400).json({ ok: false, code: 'HISTORY_INVALID_INPUT', error: paging.error });
     }
+    // r364: 严格先完成目标定位与归属校验（404 / 409），再计算指纹判定条件请求 304。
+    const prepared = await prepareSessionHistory(req.params.sessionId, projectHash, paging);
+    if (disconnected) return;
+    if (prepared?.notFound) {
+      return res.status(404).json({ ok: false, code: 'SESSION_NOT_FOUND', error: '会话不存在' });
+    }
+    if (prepared?.conflict) {
+      return res.status(409).json({ ok: false, code: 'AGENT_OWNER_UNRESOLVED', error: '子代理归属与请求的工作区不一致' });
+    }
+    res.setHeader('Cache-Control', 'private, no-cache');
+    res.setHeader('ETag', prepared.etag);
+    if (matchesIfNoneMatch(req.headers['if-none-match'], prepared.etag)) {
+      return res.status(304).end();
+    }
+
     // r207:超时按进展算(规则见 utils/history-read-deadline.js):普通文件连续 15 秒没有进展才 504、
-    // 总时长 120 秒兜底;非普通文件维持 15 秒硬超时。504 的内容与时机之外的行为(停读、不写第二次)照旧。
+    // 总时长 120 秒兜底;非普通文件维持 15 秒硬超时。
     const timeout = new Promise((resolve) => {
       deadline = startHistoryReadDeadline(() => {
         timedOut = true;
@@ -632,6 +655,10 @@ router.get('/sessions/:sessionId/messages', async (req, res) => {
       getSessionMessages(req.params.sessionId, projectHash, {
         limit: paging.limit,
         before: paging.before,
+        untilUuid: paging.untilUuid,
+        anchorUuid: paging.anchorUuid,
+        includeTurnIndex: paging.includeTurnIndex,
+        _prepared: prepared,
         signal: stopReading.signal,
         onProgress: (event) => deadline?.progress(event),
       }),

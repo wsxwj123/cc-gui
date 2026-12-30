@@ -506,7 +506,16 @@ export function useWebSocket() {
               if (typeof data.path === 'string'
                   && (data.path.includes('/projects/') || data.path.includes('\\projects\\'))
                   && data.path.endsWith('.jsonl')) {
+                // r364: 任何会话文件落盘变动同步将前端内存缓存对应会话标脏（跨平台按 [/\\] 切文件名）
+                const baseName = data.path.split(/[/\\]/).pop() || '';
+                const changedSid = baseName.endsWith('.jsonl') ? baseName.slice(0, -'.jsonl'.length) : '';
+                if (changedSid) useStore.getState().markSessionHistoryDirty?.(changedSid);
                 window.dispatchEvent(new CustomEvent('cgui:sessions-changed', { detail: { path: data.path } }));
+              }
+              break;
+            case 'session-updated':
+              if (typeof data.sessionId === 'string' && data.sessionId) {
+                useStore.getState().markSessionHistoryDirty?.(data.sessionId, data.projectHash || null);
               }
               break;
             case 'project-file-change':

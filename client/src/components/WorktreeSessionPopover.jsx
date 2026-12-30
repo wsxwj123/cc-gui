@@ -350,7 +350,10 @@ export default function WorktreeSessionPopover({
         }
         return;
       }
-      // 清理成功后按偏好自动归档对应会话
+      // 清理成功后按偏好自动归档对应会话，并失效该会话的纯内存历史缓存与滚位记忆
+      if (sessionId) {
+        useStore.getState().invalidateSessionHistoryCache?.(sessionId, projectHash || null);
+      }
       if (getWorktreeAutoArchive() && sessionId && projectHash) {
         try {
           await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/archive`, {

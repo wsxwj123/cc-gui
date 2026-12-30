@@ -6,6 +6,8 @@
 // 走这里的两步流:先 dryRun:true 拿预览信封,再原参数 + 预览令牌提交。
 // 提交成功且有 backupRef 时广播事件,由 HistoryBackupNotice 提供「在访达中显示」入口
 // (副本是整份会话原文,只让用户去文件管理器里拿,不进浏览器 —— 详见 server/routes/session-history.js)。
+import { sessionHistoryCache } from './sessionHistoryCache.js';
+
 export const HISTORY_BACKUP_EVENT = 'cgui:history-backup';
 
 export function emitHistoryBackup(detail) {
@@ -65,6 +67,8 @@ export async function runHistoryOp(sessionId, op, params = {}, { timeoutMs } = {
     };
   }
   const data = submit.body || {};
+  // r364: 任意历史改写（回滚/编辑重发/局部压缩/修复/裁剪）落盘成功后精准驱逐内存快照与滚位记忆
+  try { sessionHistoryCache.invalidateSession(sessionId); } catch {}
   // 结果入口:backupRef 是只读副本引用(不是路径),只用来在文件管理器里定位副本文件。
   if (data.backupRef) {
     emitHistoryBackup({ sessionId, op, backupRef: data.backupRef, changed: data.changed === true, report: data.report || null });

@@ -103,14 +103,18 @@ import {
   historyFetchLimit,
   historyMessageKey,
   historyTabIndex,
+  isHistoryJumpCurrent,
   isHistoryRequestCurrent,
-  mergeRefreshedMessages,
+  nextHistoryJumpSeq,
   nextHistoryRequestSeq,
   prependOlderMessages,
+  reconcileRefreshedMessages,
+  resetHistoryJumpSeq,
   resetHistoryRequestSeq,
   resolveHistoryPagingFlags,
   trimRecentMessages,
 } from '../utils/historyPaging.js';
+import { sessionHistoryCache } from '../utils/sessionHistoryCache.js';
 
 const recoverDraftSidecarsFromSessions = (sessions, projectHash) => (
   recoverAttachmentSidecarBindings(draftSidecarBindingsForSessions(sessions, projectHash))
@@ -124,8 +128,43 @@ const recoverDraftSidecarsFromSessions = (sessions, projectHash) => (
 // 转圈;取消后后端也会因对方断开而提前停手。
 // 放模块级而不放 store:控制器不可序列化,增删也不该触发订阅者重渲染。
 // 格数与窗格下标的夹取规则取自 historyPaging.js(与请求代号表同一处定义)。
-const historyInFlight = Array.from({ length: HISTORY_PANE_SLOTS }, () => ({ refresh: null, older: null }));
+const historyInFlight = Array.from({ length: HISTORY_PANE_SLOTS }, () => ({ refresh: null, older: null, jump: null }));
 let _hiddenProjectsInFlight = null;
+
+/** r364: 单源全量 remoteAuth -> 隔离作用域派生（与 swrCache.js 共享同一口径）。 */
+export function deriveAuthScopeFromState(state) {
+  const ra = state?.remoteAuth;
+  if (!ra?.resolved) return 'pending';
+  if (ra.isLocal === true) return 'local';
+  if (ra.viaTunnel) return `tunnel:${ra.accessProfile || 'restricted'}`;
+  return `remote:${ra.accessProfile || 'lan'}`;
+}
+
+const authScopeListeners = new Set();
+let lastDispatchedAuthScope = 'pending';
+
+export function subscribeAuthScopeChange(listener) {
+  if (typeof listener !== 'function') return () => {};
+  authScopeListeners.add(listener);
+  return () => { authScopeListeners.delete(listener); };
+}
+
+export function dispatchAuthScopeChange(nextScope) {
+  const norm = typeof nextScope === 'string' && nextScope.trim()
+    ? (nextScope.trim() === 'lan-parity' ? 'local' : nextScope.trim())
+    : 'pending';
+  if (norm === lastDispatchedAuthScope) return false;
+  const prev = lastDispatchedAuthScope;
+  lastDispatchedAuthScope = norm;
+  for (const fn of [...authScopeListeners]) {
+    try { fn(norm, prev); } catch {}
+  }
+  return true;
+}
+
+export function getCurrentAuthScope() {
+  return lastDispatchedAuthScope;
+}
 
 export const HIDDEN_PROJECTS_CACHE_KEY = 'cgui-hidden-projects-cache';
 
@@ -170,15 +209,33 @@ function hasLiveHistoryRefresh(state, tab) {
     && state.paneSessions[tab]?.sessionId === inFlight.sessionId;
 }
 
-// 代号整格作废(resetHistoryRequestSeq)的同时取消该窗格两条线的在飞请求;下标口径与它一致。
-// r207:改写某窗格的第一次加载结果(返回新数组,不改原数组)。
+function hasLiveHistoryJump(state, tab, sessionId = null) {
+  const idx = historyTabIndex(tab);
+  const inFlight = historyInFlight[idx].jump;
+  if (!inFlight || inFlight.controller.signal.aborted) return false;
+  if (sessionId && inFlight.sessionId !== sessionId) return false;
+  return isHistoryJumpCurrent(state.historyJumpSeqByTab, idx, inFlight.sessionId, inFlight.seq)
+    && state.paneSessions[idx]?.sessionId === inFlight.sessionId;
+}
+
 function withHistoryLoad(state, tab, value) {
   const arr = [...(state.historyLoadByTab || [null, null, null, null, null, null])];
   arr[tab] = value;
   return arr;
 }
-// r207:记一次第一次加载失败。只在「这次打开后还没成功加载过」且「窗格里还没有这个会话的消息」时记 ——
-// 已经显示着消息(或已成功加载过、会话本来就是空的)时后台刷新失败,照旧保留现状、不出提示。
+
+function withPaneTurnIndex(state, tab, value) {
+  const arr = [...(state.paneTurnIndexByTab || [null, null, null, null, null, null])];
+  arr[tab] = value;
+  return arr;
+}
+
+function withHistoryJumpState(state, tab, value) {
+  const arr = [...(state.historyJumpStateByTab || [null, null, null, null, null, null])];
+  arr[tab] = value;
+  return arr;
+}
+
 function noteHistoryLoadFailure(get, set, tab, sessionId, kind) {
   const st = get();
   const cur = st.historyLoadByTab?.[tab] || null;
@@ -188,13 +245,100 @@ function noteHistoryLoadFailure(get, set, tab, sessionId, kind) {
   set({ historyLoadByTab: withHistoryLoad(st, tab, { sessionId, failed: kind }) });
 }
 
-function invalidateHistoryRequests(seqs, tab) {
-  const slot = historyInFlight[historyTabIndex(tab)];
-  for (const lane of ['refresh', 'older']) {
-    slot[lane]?.controller.abort();
+function abortHistoryLaneInStore(get, set, tab, lane) {
+  const idx = historyTabIndex(tab);
+  const slot = historyInFlight[idx];
+  if (slot[lane]) {
+    try { slot[lane].controller.abort(); } catch {}
     slot[lane] = null;
   }
-  return resetHistoryRequestSeq(seqs, tab);
+  const st = get();
+  if (lane === 'jump') {
+    set({
+      historyJumpSeqByTab: resetHistoryJumpSeq(st.historyJumpSeqByTab, idx),
+      historyJumpStateByTab: withHistoryJumpState(st, idx, null),
+    });
+    return;
+  }
+  const sid = st.paneSessions?.[idx]?.sessionId || null;
+  const req = nextHistoryRequestSeq(st.historyReqSeqByTab, idx, sid, lane);
+  set({ historyReqSeqByTab: req.seqs });
+}
+
+function invalidateHistoryRequests(seqs, tab) {
+  const idx = historyTabIndex(tab);
+  const slot = historyInFlight[idx];
+  for (const lane of ['refresh', 'older', 'jump']) {
+    if (slot[lane]) {
+      try { slot[lane].controller.abort(); } catch {}
+      slot[lane] = null;
+    }
+  }
+  return resetHistoryRequestSeq(seqs, idx);
+}
+
+function invalidateAllThreeLanesPatch(cur, tab) {
+  const idx = historyTabIndex(tab);
+  return {
+    historyReqSeqByTab: invalidateHistoryRequests(cur.historyReqSeqByTab, idx),
+    historyJumpSeqByTab: resetHistoryJumpSeq(cur.historyJumpSeqByTab, idx),
+    historyJumpStateByTab: withHistoryJumpState(cur, idx, null),
+  };
+}
+
+function buildCacheHydrationPatch(cur, tab, session) {
+  const sid = session?.sessionId || null;
+  const ph = session?.projectHash || null;
+  if (!sid || !ph || session?.draft) return null;
+  const hit = sessionHistoryCache.peek(ph, sid);
+  if (!hit || hit.paging?.anchorMode === true) return null;
+
+  const msgs = [...cur.paneMessages];
+  msgs[tab] = hit.messages;
+  const sids = [...cur.paneMessagesSid];
+  sids[tab] = sid;
+  const paging = [...(cur.historyPagingByTab || [null, null, null, null, null, null])];
+  paging[tab] = hit.paging
+    ? { ...hit.paging, sessionId: sid, loading: false, anchorMode: false, hasNewer: false }
+    : {
+        sessionId: sid,
+        hasMore: false,
+        beforeCursor: 0,
+        loaded: hit.messages.length,
+        total: hit.messages.length,
+        loading: false,
+        capped: false,
+        anchorMode: false,
+        hasNewer: false,
+      };
+  const turnIndices = [...(cur.paneTurnIndexByTab || [null, null, null, null, null, null])];
+  turnIndices[tab] = Array.isArray(hit.turnIndex)
+    ? {
+        sessionId: sid,
+        turnIndex: hit.turnIndex,
+        turnIndexTotal: Number.isInteger(hit.turnIndexTotal) ? hit.turnIndexTotal : hit.turnIndex.length,
+        turnIndexTruncated: hit.turnIndexTruncated === true,
+      }
+    : null;
+
+  const patch = {
+    paneMessages: msgs,
+    paneMessagesSid: sids,
+    historyPagingByTab: paging,
+    paneTurnIndexByTab: turnIndices,
+    historyLoadByTab: withHistoryLoad(cur, tab, { sessionId: sid, ok: true }),
+  };
+  if (tab === 0) {
+    patch.messages = hit.messages;
+    patch.loading = false;
+  }
+  if (hit.usageTotals) {
+    patch.usageTotalsBySession = { ...cur.usageTotalsBySession, [sid]: hit.usageTotals };
+  }
+  if (hit.historyStats) {
+    patch.historyStatsBySession = { ...cur.historyStatsBySession, [sid]: hit.historyStats };
+  }
+  return patch;
 }
 
 // 判为过期 / 不再读取的响应:先取消响应体再放手,别让它占着连接直到整个响应传完。
@@ -2250,6 +2394,10 @@ export const useStore = create((set, get) => ({
   // (fetchMessages)+ 一条 older(loadOlderMessages)请求代号,互不作废;切会话/换 pane
   // 会话时 resetHistoryRequestSeq 统一作废。见 utils/historyPaging.js 的 nextHistoryRequestSeq。
   historyReqSeqByTab: [null, null, null, null, null, null],
+  // r364: 6 格窗格专属全会话回合索引（取代无界按会话表）、jump 线代号与跳转加载反馈态。
+  paneTurnIndexByTab: [null, null, null, null, null, null],
+  historyJumpSeqByTab: [null, null, null, null, null, null],
+  historyJumpStateByTab: [null, null, null, null, null, null],
   // 整会话用量聚合(keyed by sessionId,服务端随 /messages 端点返回)。按 sessionId
   // 而非 pane 索引存放 —— 分屏关窗/换绑不需要 splice 同步,同会话多窗格天然共享。
   usageTotalsBySession: {},
@@ -3083,10 +3231,11 @@ export const useStore = create((set, get) => ({
     const patch = { selectedSession: session, paneSessions: panes };
     const gens = rotatedGenerations(cur, 0, session);
     if (gens) patch.paneGenerations = gens;
-    // r151l 窄复审①:换会话 → tab0 正在飞的历史请求全部作废(与 setPaneSession 同款)。
+    // r151l 窄复审① / r364:换会话 → tab0 正在飞的三线历史请求全部作废并尝试从纯内存 LRU 零闪白同步水合。
     if (prevSid !== (session?.sessionId || null)) {
-      patch.historyReqSeqByTab = invalidateHistoryRequests(cur.historyReqSeqByTab, 0);
+      Object.assign(patch, invalidateAllThreeLanesPatch(cur, 0));
       patch.historyLoadByTab = withHistoryLoad(cur, 0, null);   // r207:换了会话,上一个的加载结果作废
+      patch.paneTurnIndexByTab = withPaneTurnIndex(cur, 0, null);
       if (cur.viewingAgentByTab?.[0]) {
         patch.viewingAgentByTab = { ...cur.viewingAgentByTab, 0: null };
       }
@@ -3096,6 +3245,8 @@ export const useStore = create((set, get) => ({
         delete nextSubSplit[p0];
         patch.subagentSplitPaneIds = nextSubSplit;
       }
+      const cachedHydration = buildCacheHydrationPatch(cur, 0, session);
+      if (cachedHydration) Object.assign(patch, cachedHydration);
     }
     set(patch);
     writeLs('cgui-selected-session', session);
@@ -3450,6 +3601,8 @@ export const useStore = create((set, get) => ({
       gens[0] = freshGeneration(); // 空窗格 = 新一轮绑定
       const paging = [...(cur.historyPagingByTab || [])];
       paging[0] = null;
+      const turnIdx = [...(cur.paneTurnIndexByTab || [null, null, null, null, null, null])];
+      turnIdx[0] = null;
       set({
         paneSessions: next,
         paneMessages: nextMsgs,
@@ -3457,7 +3610,8 @@ export const useStore = create((set, get) => ({
         paneIds: ids,
         paneGenerations: gens,
         historyPagingByTab: paging,
-        historyReqSeqByTab: invalidateHistoryRequests(cur.historyReqSeqByTab, 0),
+        paneTurnIndexByTab: turnIdx,
+        ...invalidateAllThreeLanesPatch(cur, 0),
         viewingAgentByTab: {},
         subagentSplitPaneIds: {},
         selectedSession: null,
@@ -3476,6 +3630,8 @@ export const useStore = create((set, get) => ({
     const ids = [...cur.paneIds];
     const gens = [...(cur.paneGenerations || [])];
     const paging = [...(cur.historyPagingByTab || [])];
+    const turnIdx = [...(cur.paneTurnIndexByTab || [null, null, null, null, null, null])];
+    const jumpState = [...(cur.historyJumpStateByTab || [null, null, null, null, null, null])];
     // Splice (i) out then pad back to length 6 so index math stays stable.
     // paneIds splices in lockstep so surviving panes keep their React instance.
     // paneMessagesSid 同步 splice —— 错位会让幸存窗格的历史被归属守卫误藏/误显。
@@ -3486,6 +3642,8 @@ export const useStore = create((set, get) => ({
     ids.splice(i, 1); ids.push(freshPaneId());
     gens.splice(i, 1); gens.push(freshGeneration());
     paging.splice(i, 1); paging.push(null);
+    turnIdx.splice(i, 1); turnIdx.push(null);
+    jumpState.splice(i, 1); jumpState.push(null);
     const newCount = cur.paneCount - 1;
     const newActive = cur.activeTabIndex >= newCount
       ? Math.max(0, newCount - 1)
@@ -3520,10 +3678,13 @@ export const useStore = create((set, get) => ({
       paneIds: ids,
       paneGenerations: gens,
       historyPagingByTab: paging,
+      paneTurnIndexByTab: turnIdx,
+      historyJumpStateByTab: jumpState,
       viewingAgentByTab: nextViewing,
       subagentSplitPaneIds: nextSubSplit,
-      // 窄复审①:被关掉的那格在飞请求作废(计数器保留,切回同一会话不撞号)。
+      // 窄复审① / r364:被关掉的那格在飞三线请求作废(计数器保留,切回同一会话不撞号)。
       historyReqSeqByTab: invalidateHistoryRequests(cur.historyReqSeqByTab, i),
+      historyJumpSeqByTab: resetHistoryJumpSeq(cur.historyJumpSeqByTab, i),
       activeTabIndex: newActive,
       // pane 0 changed if we removed pane 0 — keep legacy mirrors current.
       selectedSession: sessions[0],
@@ -3566,14 +3727,16 @@ export const useStore = create((set, get) => ({
     // R13:只有换 owner 才算新一轮(draft→真 sid 升级保持同一代际)。
     const gens = rotatedGenerations(cur, idx, session, prev);
     if (gens) patch.paneGenerations = gens;
-    // r151l:换会话后旧分页账(hasMore/游标)属于上一个会话,必须清掉;首次 fetch 会重建。
+    // r151l / r364:换会话后旧分页账与索引清掉，三线作废，并尝试从纯内存 LRU 同步水合。
     if ((prev?.sessionId || null) !== (session?.sessionId || null)) {
       const paging = [...(cur.historyPagingByTab || [])];
       paging[idx] = null;
       patch.historyPagingByTab = paging;
-      // 窄复审①:换 pane 会话 → 该窗格 refresh/older 两条请求线一起作废(计数器保留)。
-      patch.historyReqSeqByTab = invalidateHistoryRequests(cur.historyReqSeqByTab, idx);
+      patch.paneTurnIndexByTab = withPaneTurnIndex(cur, idx, null);
+      Object.assign(patch, invalidateAllThreeLanesPatch(cur, idx));
       patch.historyLoadByTab = withHistoryLoad(cur, idx, null);   // r207
+      const cachedHydration = buildCacheHydrationPatch(cur, idx, session);
+      if (cachedHydration) Object.assign(patch, cachedHydration);
     }
     if (idx === 0) {
       patch.selectedSession = session;
@@ -3590,13 +3753,15 @@ export const useStore = create((set, get) => ({
     const sids = [...get().paneMessagesSid];
     sids[idx] = sid || null;
     const patch = { paneMessages: arr, paneMessagesSid: sids };
-    // 归属被清空(新会话/草稿/重置)时分页账一并作废,防旧 hasMore 漏到新内容上。
+    // 归属被清空(新会话/草稿/重置)时分页账与索引一并作废,防旧 hasMore 漏到新内容上。
     if (!sid) {
-      const paging = [...(get().historyPagingByTab || [])];
+      const curNow = get();
+      const paging = [...(curNow.historyPagingByTab || [])];
       paging[idx] = null;
       patch.historyPagingByTab = paging;
-      // 窄复审①:归属清空 = 身份已换 → 该窗格在飞的历史请求作废(计数器保留)。
-      patch.historyReqSeqByTab = invalidateHistoryRequests(get().historyReqSeqByTab, idx);
+      patch.paneTurnIndexByTab = withPaneTurnIndex(curNow, idx, null);
+      // 窄复审① / r364:归属清空 = 身份已换 → 该窗格在飞三线历史请求作废(计数器保留)。
+      Object.assign(patch, invalidateAllThreeLanesPatch(curNow, idx));
     }
     if (idx === 0) patch.messages = arr[0];
     set(patch);
@@ -3607,6 +3772,22 @@ export const useStore = create((set, get) => ({
     const arr = [...(get().historyPagingByTab || [])];
     arr[idx] = paging || null;
     set({ historyPagingByTab: arr });
+  },
+  setPaneTurnIndex: (i, turnIndexData) => {
+    const idx = Math.max(0, Math.min(5, i | 0));
+    set({ paneTurnIndexByTab: withPaneTurnIndex(get(), idx, turnIndexData || null) });
+  },
+  cancelHistoryJump: (tab = 0) => {
+    const idx = Math.max(0, Math.min(5, tab | 0));
+    abortHistoryLaneInStore(get, set, idx, 'jump');
+  },
+  invalidateSessionHistoryCache: (sessionId, projectHash = null) => {
+    if (!sessionId) return;
+    sessionHistoryCache.invalidateSession(sessionId, projectHash);
+  },
+  markSessionHistoryDirty: (sessionId, projectHash = null) => {
+    if (!sessionId) return;
+    sessionHistoryCache.markDirty(sessionId, projectHash);
   },
   // draft→真 sid 升级(init 绑定点):pane 里 draft 期的历史(空数组)归属从 null 升级为
   // 真 sid,避免绑定后、首次 fetch 回来前,归属守卫把活会话误判成"别人的"而藏空。
@@ -5880,132 +6061,215 @@ export const useStore = create((set, get) => ({
   // r151l:首屏只取 HISTORY_PAGE_SIZE 条;静默刷新按"已加载条数"取(上限 2000),
   // 并把服务端返回的后缀窗口与当前已加载的旧前缀合并 —— 文件追加不会把旧消息刷掉。
   fetchMessages: async (sessionId, projectHash, opts = {}) => {
-    // tab 0..5 → write into paneMessages[tab] via setPaneMessages (tab 0 also
-    // mirrors the legacy `messages` slot). Only tab 0 drives
-    // the global loading flag; other panes load silently so they don't flash
-    // the whole-screen loader.
     const tab = Number.isInteger(opts.tab) && opts.tab >= 0 && opts.tab <= 5 ? opts.tab : 0;
-    const silent = !!opts.silent || tab !== 0;
-    // r151l 窄复审①:先确认本窗格仍绑定这个会话,再领请求代号。切走后迟到的调用(例如
-    // 回滚在 stillHere() 之前发出的旧 sid fetch)若也领号,会把新会话在飞的有效请求判过期
-    // —— 新响应被丢、旧响应又被 pane 守卫丢掉 → tab0 可能永久转圈。不匹配就直接返回,不领号。
+    const forceReload = opts.forceReload === true;
+    const exitAnchor = opts.exitAnchor === true;
     if (!sessionId || get().paneSessions[tab]?.sessionId !== sessionId) return false;
-    // r168:侧栏点击已拉一次、会话面板「切过来就加载」再拉一次 = 每次切换必有一条被作废的
-    // 请求,后端工作量翻倍。opts.skipIfInFlight(只给切换那一刻用):本窗格本会话已有一条
-    // 仍有效的刷新在路上就不再重复发。回合结束对账等刷新必须拿新数据,不传这个选项。
-    // (上面已确认窗格停在本会话,窗格上仍有效的那条刷新必然就是本会话的。)
     if (opts.skipIfInFlight && hasLiveHistoryRefresh(get(), tab)) return false;
-    const pagingBefore = get().historyPagingByTab?.[tab] || null;
+
+    const stInit = get();
+    const pagingBefore = stInit.historyPagingByTab?.[tab] || null;
     const sameSession = !!pagingBefore && pagingBefore.sessionId === sessionId;
-    // 首屏/换会话 = 120;同一会话的刷新至少把已加载的都取回来,避免"刷新后退回 120"。
-    const requestLimit = historyFetchLimit(sameSession ? pagingBefore.loaded : 0);
-    // r151l 判官修正:发请求前领一个本 (sessionId, tab, lane) 的请求代号。响应落地时代号
-    // 变了(期间有更新的一次**同 lane** 请求 / 切会话) → 整条丢弃,不覆盖新列表/新分页账。
-    // 窄复审①:refresh 与 loadOlderMessages 各用一条独立代号 —— 静默刷新在飞时点「加载
-    // 更早」不会再被刷新作废(反之亦然);只有切会话才统一作废(resetHistoryRequestSeq)。
+
+    // r364 三线互斥矩阵：anchorMode 下后台/WS 静默 refresh 不发请求，仅标缓存 dirty 并置 hasNewer: true，严禁覆写锚点窗
+    if (!forceReload && !exitAnchor && opts.silent === true && sameSession && pagingBefore.anchorMode === true) {
+      sessionHistoryCache.markDirty(sessionId, projectHash);
+      if (pagingBefore.hasNewer !== true) {
+        get().setHistoryPaging(tab, { ...pagingBefore, hasNewer: true });
+      }
+      return false;
+    }
+
+    // r364 三线互斥矩阵：同窗格存在在飞 jump 时，后台静默/WS refresh 让路仅标 dirty
+    if (!forceReload && !exitAnchor && opts.silent === true && hasLiveHistoryJump(stInit, tab, sessionId)) {
+      sessionHistoryCache.markDirty(sessionId, projectHash);
+      return false;
+    }
+
+    // 显式重载 / 退尾：先中止本窗格三线
+    if (forceReload || exitAnchor) {
+      abortHistoryLaneInStore(get, set, tab, 'older');
+      abortHistoryLaneInStore(get, set, tab, 'jump');
+    }
+
+    // 纯内存 LRU 命中：若窗格尚未水合则立即同步水合并降级本次对账为静默（零闪白、零加载屏）
+    const cachedHit = (!forceReload && !exitAnchor) ? sessionHistoryCache.peek(projectHash, sessionId) : null;
+    let hydratedFromCache = false;
+    if (cachedHit) {
+      const curNow = get();
+      if (curNow.paneMessagesSid?.[tab] !== sessionId) {
+        const hydPatch = buildCacheHydrationPatch(curNow, tab, { sessionId, projectHash });
+        if (hydPatch) {
+          set(hydPatch);
+          hydratedFromCache = true;
+        }
+      } else if (curNow.paneMessages?.[tab]?.length >= 0) {
+        hydratedFromCache = true;
+      }
+    }
+
+    const silent = !!opts.silent || tab !== 0 || hydratedFromCache;
+    const useConditionalEtag = Boolean(
+      cachedHit
+      && !cachedHit.dirty
+      && typeof cachedHit.tailVersion === 'string'
+      && cachedHit.tailVersion.length > 0
+      && !forceReload
+      && !exitAnchor,
+    );
+
+    const pagingAfterHydrate = get().historyPagingByTab?.[tab] || null;
+    const sameAfterHydrate = !!pagingAfterHydrate && pagingAfterHydrate.sessionId === sessionId;
+    const requestLimit = useConditionalEtag
+      ? (Number.isInteger(cachedHit.tailRequestLimit) && cachedHit.tailRequestLimit >= 1
+        ? cachedHit.tailRequestLimit
+        : historyFetchLimit(cachedHit.paging?.loaded || 0))
+      : historyFetchLimit((!exitAnchor && sameAfterHydrate) ? pagingAfterHydrate.loaded : 0);
+
+    const reqScopeEpoch = sessionHistoryCache.getScopeEpoch();
     const req = nextHistoryRequestSeq(get().historyReqSeqByTab, tab, sessionId, 'refresh');
-    // r168:这次领号让同线旧请求作废 → 同时取消它(见 beginHistoryRequest)。
     const ctrl = beginHistoryRequest(tab, 'refresh', sessionId, req.seq);
     set({ historyReqSeqByTab: req.seqs });
     if (!silent) set({ loading: true, error: null });
-    // 代号 + 窗格归属一起复核:代号按 (sessionId, tab, lane) 分账,换会话立即失效;
-    // 窗格守卫再兜一层"切走又切回"的窗口期。
+
     const stillCurrent = () => isHistoryRequestCurrent(get().historyReqSeqByTab, tab, sessionId, 'refresh', req.seq)
-      && get().paneSessions[tab]?.sessionId === sessionId;
-    // 过期响应:不写列表、不碰分页账。全局 loading(只属于 tab 0)的收尾:
-    // - 本窗格还有一条更新、仍然有效的刷新在路上(新会话的、或同会话顶替上来的)→ 留给它,
-    //   它落地或再被作废时按同一规则收尾。r168:切会话时旧请求被立即取消,若在这里先收掉,
-    //   新会话还在路上的那一段会按"没在加载、没有消息"闪出「该会话没有可显示的消息」。
-    // - 没有了(切到草稿 / 空窗格、没人再拉)→ 由这里收掉,不能永久转圈。静默请求也要按此收:
-    //   它可能正是被上一条托付了 loading 的那条"有效刷新"。
+      && get().paneSessions[tab]?.sessionId === sessionId
+      && sessionHistoryCache.getScopeEpoch() === reqScopeEpoch;
+
     const abandon = () => {
       if (tab === 0 && get().loading && !hasLiveHistoryRefresh(get(), 0)) set({ loading: false });
       return false;
     };
+
     try {
+      // r364: 显式 cache:'no-store' 禁用浏览器私有 HTTP 缓存透明拦截，避免 WebKit/CFNetwork
+      // 在收到 304 Not Modified 时将其静默合成为 200 并污染条件请求语义与零落盘内存约束。
+      const fetchInit = { signal: ctrl.signal, cache: 'no-store' };
+      if (useConditionalEtag) {
+        fetchInit.headers = { 'If-None-Match': `W/"${cachedHit.tailVersion}"` };
+      }
       const res = await fetch(
-        `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${requestLimit}`,
-        { signal: ctrl.signal }
+        `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${requestLimit}&includeTurnIndex=1`,
+        fetchInit,
       );
-      // 更新的一次请求已在飞 → 这条是过期响应:不写列表、不碰 loading(由最新那条收尾)。
-      // r168:不读的响应体先取消,否则它占着连接直到整个响应传完。
       if (!stillCurrent()) {
         discardHistoryResponse(res, ctrl);
         return abandon();
       }
-      // A missing / just-trimmed jsonl (404) or a server error must NOT blank the
-      // pane: in split view a sibling pane showing the same reset session would
-      // also re-fetch and go empty ("该会话没有可显示的消息" everywhere). Keep
-      // whatever is there — a genuinely empty session still returns 200 + [].
+
+      // 304 Not Modified：零重渲染、零滚动抖动
+      if (res.status === 304) {
+        set({ historyLoadByTab: withHistoryLoad(get(), tab, { sessionId, ok: true }) });
+        if (!silent) set({ loading: false });
+        else if (tab === 0 && get().loading) set({ loading: false });
+        return true;
+      }
+
+      // 403 / 404：立即驱逐旧缓存与滚表并清空本窗格旧消息，切入空态/受限态
+      if (res.status === 403 || res.status === 404) {
+        discardHistoryResponse(res, ctrl);
+        sessionHistoryCache.invalidateSession(sessionId, projectHash);
+        const curSt = get();
+        const nextMsgs = [...curSt.paneMessages];
+        nextMsgs[tab] = [];
+        const nextSids = [...curSt.paneMessagesSid];
+        nextSids[tab] = sessionId;
+        const nextPaging = [...(curSt.historyPagingByTab || [null, null, null, null, null, null])];
+        nextPaging[tab] = null;
+        const errPatch = {
+          paneMessages: nextMsgs,
+          paneMessagesSid: nextSids,
+          historyPagingByTab: nextPaging,
+          paneTurnIndexByTab: withPaneTurnIndex(curSt, tab, null),
+          historyLoadByTab: withHistoryLoad(curSt, tab, {
+            sessionId,
+            failed: res.status === 403 ? 'forbidden' : 'not_found',
+          }),
+        };
+        if (tab === 0) {
+          errPatch.messages = [];
+          errPatch.loading = false;
+        }
+        set(errPatch);
+        return false;
+      }
+
       if (!res.ok) {
         discardHistoryResponse(res, ctrl);
-        // r207:服务端读失败(504 超时 / 其余 5xx)且窗格里还没有这个会话的消息 → 记下,对话区显示原因与「重试」。
-        // 404(文件还没写 / 刚被截掉)等 4xx 不算读取失败,照旧。
         if (res.status >= 500) noteHistoryLoadFailure(get, set, tab, sessionId, res.status === 504 ? 'timeout' : 'failed');
-        // 最新请求即使是静默刷新,也要收掉可能由它顶替掉的首屏 loading。
         if (!silent) set({ loading: false });
         else if (tab === 0 && get().loading) set({ loading: false });
         return false;
       }
+
       const data = await res.json();
-      // res.json() 也是异步的:解析期间可能又起了新请求 / 切了会话,落地前再核对一次。
       if (!stillCurrent()) return abandon();
-      // 端点现返回 { messages, usageTotals };兼容旧的裸数组形态(升级过渡期)。
+
       const messages = Array.isArray(data) ? data : (Array.isArray(data?.messages) ? data.messages : []);
       const now = get();
       const owned = now.paneMessagesSid[tab] === sessionId && Array.isArray(now.paneMessages[tab])
         ? now.paneMessages[tab] : [];
       const pagingNow = now.historyPagingByTab?.[tab] || null;
-      const canPreserve = !!pagingNow && pagingNow.sessionId === sessionId;
-      // 服务端窗口起点(全量数组下标);旧服务端没有新字段时按"返回全量"处理。
+      const canPreserve = !forceReload && !exitAnchor && !!pagingNow && pagingNow.sessionId === sessionId && pagingNow.anchorMode !== true;
       const respStart = Number.isInteger(data?.beforeCursor)
         ? data.beforeCursor
         : (Number.isInteger(data?.total) ? Math.max(0, data.total - messages.length) : 0);
+
       let merged = messages;
       let baseStart = respStart;
+      let replacedWholeWindow = false;
       if (canPreserve && owned.length) {
-        const mergedRes = mergeRefreshedMessages(owned, messages);
-        merged = mergedRes.messages;
-        if (mergedRes.preservedPrefix > 0) {
-          // 旧前缀仍在列表里:它的起点就是上次的游标(文件追加不改已存在元素的下标)。
-          baseStart = Number.isInteger(pagingNow.beforeCursor)
-            ? pagingNow.beforeCursor
-            : Math.max(0, respStart - mergedRes.preservedPrefix);
-        } else if (messages.length && Number.isInteger(pagingNow.beforeCursor)
-          && pagingNow.beforeCursor + (pagingNow.loaded || 0) === respStart
-          && historyMessageKey(owned[owned.length - 1]) !== historyMessageKey(messages[0])) {
-          // 无交集但旧窗口右端正好接上新窗口左端 = 纯追加且两者之间没有空洞(恰好追加了
-          // 一整页),索引连续,可以安全拼接;其它无交集情况一律以服务端为准。
-          merged = [...owned, ...messages];
-          baseStart = pagingNow.beforeCursor;
+        const rec = reconcileRefreshedMessages(owned, messages, {
+          existingBeforeCursor: Number.isInteger(pagingNow.beforeCursor) ? pagingNow.beforeCursor : null,
+          incomingBeforeCursor: respStart,
+          existingTotal: Number.isInteger(pagingNow.total) ? pagingNow.total : null,
+          incomingTotal: Number.isInteger(data?.total) ? data.total : null,
+          incomingTurnIndex: Array.isArray(data?.turnIndex) ? data.turnIndex : null,
+        });
+        merged = rec.messages;
+        baseStart = rec.beforeCursor;
+        if (rec.mode === 'replace') {
+          replacedWholeWindow = true;
+          // 白名单不满足引发整份替换：立即中止同窗格在飞 older 并推进其代次
+          abortHistoryLaneInStore(get, set, tab, 'older');
         }
       }
+
       const trimmed = trimRecentMessages(merged, HISTORY_LOADED_MAX);
       const start = Math.max(0, baseStart + trimmed.dropped);
-      // 窄复审②:loading/capped 只在旧账属于**本次响应的会话**时才继承。侧栏切会话
-      // (setSelectedSession)不清 historyPagingByTab,别的会话的账还留在该 tab 上;不加限定
-      // 就会把 A 的 loading:true 抄进 B 的新账 → B 的「加载更早」永久禁用(loadOlderMessages
-      // 见 loading 早退,刷新也只会一遍遍抄这个 true)。capped 同理不能跨会话漏。
-      const pagingFlags = resolveHistoryPagingFlags(pagingNow, sessionId, {
-        capped: trimmed.dropped > 0 || trimmed.messages.length >= HISTORY_LOADED_MAX,
-      });
-      get().setPaneMessages(tab, trimmed.messages, sessionId);
-      set({ historyLoadByTab: withHistoryLoad(get(), tab, { sessionId, ok: true }) });   // r207:成功即清掉失败记录
-      get().setHistoryPaging(tab, {
+      const pagingFlags = replacedWholeWindow
+        ? { loading: false, capped: trimmed.dropped > 0 || trimmed.messages.length >= HISTORY_LOADED_MAX }
+        : resolveHistoryPagingFlags(pagingNow, sessionId, {
+            capped: trimmed.dropped > 0 || trimmed.messages.length >= HISTORY_LOADED_MAX,
+          });
+      const nextPaging = {
         sessionId,
-        // start>0 = 全量数组里这份列表左侧还有消息;达到 2000 上限后 capped 让入口消失。
         hasMore: start > 0,
         beforeCursor: start,
         loaded: trimmed.messages.length,
-        // 判官建议 C:头部「N 条消息」/检索范围用服务端全量 total(旧服务端回落已加载数)。
         total: Number.isInteger(data?.total) ? data.total : (start + trimmed.messages.length),
-        // 窄复审①:刷新与「加载更早」互不作废 —— 刷新落地时若加载更早仍在飞,别把它的
-        // loading 抹掉(否则按钮白点消失、可重复点击);它自己的响应会写最终账。
         loading: pagingFlags.loading,
         capped: start > 0 && pagingFlags.capped,
+        anchorMode: false,
+        hasNewer: false,
+      };
+
+      const turnIndexData = (data && !Array.isArray(data) && Array.isArray(data.turnIndex))
+        ? {
+            sessionId,
+            turnIndex: data.turnIndex,
+            turnIndexTotal: Number.isInteger(data.turnIndexTotal) ? data.turnIndexTotal : data.turnIndex.length,
+            turnIndexTruncated: data.turnIndexTruncated === true,
+          }
+        : null;
+
+      get().setPaneMessages(tab, trimmed.messages, sessionId);
+      set({
+        historyLoadByTab: withHistoryLoad(get(), tab, { sessionId, ok: true }),
+        ...(turnIndexData ? { paneTurnIndexByTab: withPaneTurnIndex(get(), tab, turnIndexData) } : {}),
       });
-      // 服务端算好的整会话用量聚合 + 全量统计,SessionDetail 顶部用量条/会话徽章直接取用,
-      // 避免前端对几千条历史消息每帧全量 reduce。分页不影响口径(服务端按全文件算)。
+      get().setHistoryPaging(tab, nextPaging);
+
       if (data && !Array.isArray(data)) {
         if (data.usageTotals) {
           set((s) => ({ usageTotalsBySession: { ...s.usageTotalsBySession, [sessionId]: data.usageTotals } }));
@@ -6014,16 +6278,33 @@ export const useStore = create((set, get) => ({
           set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
         }
       }
-      // 最新请求收尾:静默刷新也可能顶替了在飞的首屏请求,不能把 loading 永远留着。
+
+      // 常规尾页 200 成对原子更新缓存的 tailVersion 与 tailRequestLimit
+      const latestSt = get();
+      sessionHistoryCache.put(
+        projectHash,
+        sessionId,
+        {
+          messages: trimmed.messages,
+          paging: nextPaging,
+          turnIndex: turnIndexData?.turnIndex ?? latestSt.paneTurnIndexByTab?.[tab]?.turnIndex ?? null,
+          turnIndexTotal: turnIndexData?.turnIndexTotal ?? latestSt.paneTurnIndexByTab?.[tab]?.turnIndexTotal ?? null,
+          turnIndexTruncated: turnIndexData?.turnIndexTruncated ?? latestSt.paneTurnIndexByTab?.[tab]?.turnIndexTruncated ?? false,
+          usageTotals: (data && !Array.isArray(data) && data.usageTotals) ? data.usageTotals : latestSt.usageTotalsBySession?.[sessionId] ?? null,
+          historyStats: (data && !Array.isArray(data) && data.historyStats) ? data.historyStats : latestSt.historyStatsBySession?.[sessionId] ?? null,
+          tailVersion: (data && !Array.isArray(data) && typeof data.historyVersion === 'string') ? data.historyVersion : null,
+          tailRequestLimit: requestLimit,
+          dirty: false,
+        },
+        { reqScopeEpoch },
+      );
+
       if (!silent) set({ loading: false });
       else if (tab === 0 && get().loading) set({ loading: false });
       return true;
     } catch (err) {
-      // Network/parse failure — keep existing messages rather than blanking.
-      // 过期响应(期间已有更新请求 / 切了会话)连错误态都不写,交给最新那条。
-      // r168:被取消(AbortError)只会发生在被顶替 / 切会话时,同样按过期收尾,不向用户报错。
       if (ctrl.signal.aborted || !stillCurrent()) return abandon();
-      noteHistoryLoadFailure(get, set, tab, sessionId, 'failed');   // r207:网络出错 / 响应体读不出来
+      noteHistoryLoadFailure(get, set, tab, sessionId, 'failed');
       if (!silent) set({ error: err.message, loading: false });
       else if (tab === 0 && get().loading) set({ loading: false });
       return false;
@@ -6032,89 +6313,104 @@ export const useStore = create((set, get) => ({
     }
   },
 
-  // r151l:顶部「加载更早的消息」—— 用当前游标再取一页,前插去重,更新游标/hasMore/loaded。
-  // 加载中防重复;capped(已到 2000 上限)后不再请求。
-  // 判官建议 D:同样领请求代号;空页/异常分支只用**当前**分页账清 loading,不再拿发起时的
-  // 旧账覆盖(期间可能已被静默刷新改过游标/总数),代号变了就整条丢弃。
-  // 窄复审①:代号按 (sessionId, tab, 'older') 单独分账 —— 静默刷新在飞不再作废本请求,
-  // 反之亦然;只有切会话/清空窗格才统一作废(resetHistoryRequestSeq)。
   loadOlderMessages: async (sessionId, projectHash, opts = {}) => {
     const tab = Number.isInteger(opts.tab) && opts.tab >= 0 && opts.tab <= 5 ? opts.tab : 0;
     const st = get();
+    // 三线互斥矩阵：若本窗格有在飞 jump 则直接让路
+    if (hasLiveHistoryJump(st, tab, sessionId)) return false;
     const paging = st.historyPagingByTab?.[tab] || null;
     if (!paging || paging.sessionId !== sessionId || paging.loading || paging.capped || !paging.hasMore) return false;
     if (st.paneSessions[tab]?.sessionId !== sessionId) return false;
     const cursor = Number.isInteger(paging.beforeCursor) ? paging.beforeCursor : null;
     if (cursor === null || cursor <= 0) return false;
+
+    const reqBefore = cursor;
+    const reqTotal = Number.isInteger(paging.total) ? paging.total : null;
+    const wasAnchorMode = paging.anchorMode === true;
+    const reqScopeEpoch = sessionHistoryCache.getScopeEpoch();
+
     const req = nextHistoryRequestSeq(get().historyReqSeqByTab, tab, sessionId, 'older');
-    // r168:同线旧请求随领号作废并取消;切会话 / 清空时由 invalidateHistoryRequests 取消。
     const ctrl = beginHistoryRequest(tab, 'older', sessionId, req.seq);
     set({ historyReqSeqByTab: req.seqs });
     get().setHistoryPaging(tab, { ...paging, loading: true });
+
     const stillCurrent = () => isHistoryRequestCurrent(get().historyReqSeqByTab, tab, sessionId, 'older', req.seq)
-      && get().paneSessions[tab]?.sessionId === sessionId;
+      && get().paneSessions[tab]?.sessionId === sessionId
+      && sessionHistoryCache.getScopeEpoch() === reqScopeEpoch;
+
     const fail = () => {
-      // 期间切了会话/账被清掉 → 不要用旧账覆盖新会话的状态。
       const cur = get().historyPagingByTab?.[tab];
       if (!cur || cur.sessionId !== sessionId) return false;
       const curCursor = Number.isInteger(cur.beforeCursor) ? cur.beforeCursor : null;
-      // 自己的号仍最新 → 自己收尾;号已过期(切走再切回/窗格重置)时,只有当前账仍是发起时
-      // 这一页(cursor 相同)才清 loading。否则账已被更新一次加载改写,不能替它清。
-      if (stillCurrent() || curCursor === cursor) {
+      if (stillCurrent() || curCursor === reqBefore) {
         if (cur.loading) get().setHistoryPaging(tab, { ...cur, loading: false });
       }
       return false;
     };
+
     try {
       const res = await fetch(
-        `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&before=${cursor}`,
-        { signal: ctrl.signal }
+        `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&before=${reqBefore}&includeTurnIndex=0`,
+        { signal: ctrl.signal, cache: 'no-store' },
       );
-      // r168:过期(切走 / 被顶替)或失败的响应不读:先取消响应体,再按原规则收尾。
       if (!stillCurrent() || !res.ok) {
         discardHistoryResponse(res, ctrl);
         return fail();
       }
       const data = await res.json();
       if (!stillCurrent()) return fail();
-      const page = Array.isArray(data) ? data : (Array.isArray(data?.messages) ? data.messages : []);
-      if (!page.length) {
-        // before>0 却拿到空窗口 = 服务端没有更早内容了(文件被裁剪等),别让按钮永远转。
-        // 只改**当前**账,且只在游标还是发起时那个(期间刷新改过 → 不替它判"没有更早")。
-        if (!stillCurrent()) return fail();
-        const cur = get().historyPagingByTab?.[tab];
-        if (!cur || cur.sessionId !== sessionId) return false;
-        if ((Number.isInteger(cur.beforeCursor) ? cur.beforeCursor : null) !== cursor) {
-          get().setHistoryPaging(tab, { ...cur, loading: false });
-          return false;
-        }
-        get().setHistoryPaging(tab, { ...cur, loading: false, hasMore: false });
+
+      const now = get();
+      const curPaging = now.historyPagingByTab?.[tab];
+      if (!curPaging || curPaging.sessionId !== sessionId) return false;
+
+      // 落地前先验 reqBefore === curPaging.beforeCursor（防陈旧响应错拼）
+      const curCursor = Number.isInteger(curPaging.beforeCursor) ? curPaging.beforeCursor : null;
+      if (curCursor !== reqBefore) {
+        if (curPaging.loading) get().setHistoryPaging(tab, { ...curPaging, loading: false });
         return false;
       }
-      const now = get();
+
+      // 核验总消息数缩短（文件被外部裁剪/回滚）→ 放弃拼接并自动触发整页安全刷新
+      if (Number.isInteger(data?.total) && reqTotal !== null && data.total < reqTotal) {
+        get().setHistoryPaging(tab, { ...curPaging, loading: false });
+        void get().fetchMessages(sessionId, projectHash, { tab, silent: true, forceReload: true });
+        return false;
+      }
+
+      const page = Array.isArray(data) ? data : (Array.isArray(data?.messages) ? data.messages : []);
+      if (!page.length) {
+        get().setHistoryPaging(tab, { ...curPaging, loading: false, hasMore: false });
+        return false;
+      }
+
       const owned = now.paneMessagesSid[tab] === sessionId && Array.isArray(now.paneMessages[tab])
         ? now.paneMessages[tab] : [];
       const { messages: withOlder } = prependOlderMessages(owned, page);
-      // beforeCursor = 这一页第一条在全量数组里的下标 = 合并后列表的新起点。
       const pageStart = Number.isInteger(data?.beforeCursor)
         ? data.beforeCursor
-        : Math.max(0, cursor - page.length);
+        : Math.max(0, reqBefore - page.length);
       const trimmed = trimRecentMessages(withOlder, HISTORY_LOADED_MAX);
       const start = Math.max(0, pageStart + trimmed.dropped);
-      const curPaging = now.historyPagingByTab?.[tab];
-      get().setPaneMessages(tab, trimmed.messages, sessionId);
-      get().setHistoryPaging(tab, {
+      const inAnchor = wasAnchorMode || curPaging.anchorMode === true;
+      const mergedTotal = Number.isInteger(data?.total)
+        ? Math.max(Number.isInteger(curPaging.total) ? curPaging.total : 0, data.total)
+        : (Number.isInteger(curPaging.total) ? curPaging.total : (start + trimmed.messages.length));
+
+      const nextPaging = {
         sessionId,
         hasMore: start > 0,
         beforeCursor: start,
         loaded: trimmed.messages.length,
-        total: Number.isInteger(data?.total)
-          ? data.total
-          : (Number.isInteger(curPaging?.total) ? curPaging.total : (start + trimmed.messages.length)),
+        total: mergedTotal,
         loading: false,
-        capped: start > 0 && (!!curPaging?.capped || trimmed.dropped > 0
-          || trimmed.messages.length >= HISTORY_LOADED_MAX),
-      });
+        capped: start > 0 && (!!curPaging?.capped || trimmed.dropped > 0 || trimmed.messages.length >= HISTORY_LOADED_MAX),
+        anchorMode: inAnchor,
+        hasNewer: inAnchor ? (curPaging.hasNewer !== false) : false,
+      };
+
+      get().setPaneMessages(tab, trimmed.messages, sessionId);
+      get().setHistoryPaging(tab, nextPaging);
       if (data && !Array.isArray(data)) {
         if (data.usageTotals) {
           set((s) => ({ usageTotalsBySession: { ...s.usageTotalsBySession, [sessionId]: data.usageTotals } }));
@@ -6123,12 +6419,369 @@ export const useStore = create((set, get) => ({
           set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
         }
       }
+
+      // 非 anchorMode 写回缓存且绝对不动 tailVersion 与 tailRequestLimit；anchorMode 严禁写缓存
+      if (!inAnchor) {
+        sessionHistoryCache.put(
+          projectHash,
+          sessionId,
+          {
+            messages: trimmed.messages,
+            paging: nextPaging,
+            usageTotals: (data && !Array.isArray(data) && data.usageTotals) ? data.usageTotals : undefined,
+            historyStats: (data && !Array.isArray(data) && data.historyStats) ? data.historyStats : undefined,
+          },
+          { reqScopeEpoch, preserveTailMeta: true },
+        );
+      }
       return true;
     } catch {
-      // 网络失败与 r168 的取消(AbortError,只在被顶替 / 切会话时发生)都走同一收尾。
       return fail();
     } finally {
       endHistoryRequest(tab, 'older', ctrl);
+    }
+  },
+
+  // r364: 刻度条跨页跳转（三线独占：中止同窗格 refresh/older/旧 jump；优先连续 untilUuid <=16MiB/2000，超限一步切 anchorUuid；
+  //       anchorMode 点末尾区退回常规尾页并遇 8MiB 截断时同代次接力 untilUuid -> anchorUuid）。
+  jumpToHistoryTurn: async (sessionId, projectHash, targetTurn, opts = {}) => {
+    const tab = Number.isInteger(opts.tab) && opts.tab >= 0 && opts.tab <= 5 ? opts.tab : 0;
+    const targetUuid = typeof targetTurn === 'string' ? targetTurn : targetTurn?.uuid;
+    if (!sessionId || !projectHash || !targetUuid) return { ok: false, reason: 'invalid' };
+    if (get().paneSessions[tab]?.sessionId !== sessionId) return { ok: false, reason: 'stale' };
+
+    const stNow = get();
+    const curMsgs = stNow.paneMessagesSid?.[tab] === sessionId && Array.isArray(stNow.paneMessages?.[tab])
+      ? stNow.paneMessages[tab] : [];
+    if (curMsgs.some((m) => m?.uuid === targetUuid)) {
+      abortHistoryLaneInStore(get, set, tab, 'jump');
+      return { ok: true, mode: 'local', targetUuid };
+    }
+
+    // 独占窗格写权：立即中止同窗格在飞 refresh / older / 旧 jump 并推进三线代次
+    abortHistoryLaneInStore(get, set, tab, 'refresh');
+    abortHistoryLaneInStore(get, set, tab, 'older');
+
+    const reqScopeEpoch = sessionHistoryCache.getScopeEpoch();
+    const jumpReq = nextHistoryJumpSeq(get().historyJumpSeqByTab, tab, sessionId);
+    const ctrl = beginHistoryRequest(tab, 'jump', sessionId, jumpReq.seq);
+    set({
+      historyJumpSeqByTab: jumpReq.seqs,
+      historyJumpStateByTab: withHistoryJumpState(get(), tab, { sessionId, targetUuid }),
+    });
+
+    const stillJumpCurrent = () => isHistoryJumpCurrent(get().historyJumpSeqByTab, tab, sessionId, jumpReq.seq)
+      && get().paneSessions[tab]?.sessionId === sessionId
+      && sessionHistoryCache.getScopeEpoch() === reqScopeEpoch;
+
+    const applyRegularTailResult = (data, reqLimit) => {
+      const msgs = Array.isArray(data?.messages) ? data.messages : [];
+      const start = Number.isInteger(data?.beforeCursor)
+        ? data.beforeCursor
+        : (Number.isInteger(data?.total) ? Math.max(0, data.total - msgs.length) : 0);
+      const nextPaging = {
+        sessionId,
+        hasMore: data?.hasMore === true || start > 0,
+        beforeCursor: data?.beforeCursor ?? (msgs.length ? start : null),
+        loaded: msgs.length,
+        total: Number.isInteger(data?.total) ? data.total : (start + msgs.length),
+        loading: false,
+        capped: start > 0 && msgs.length >= HISTORY_LOADED_MAX,
+        anchorMode: false,
+        hasNewer: false,
+      };
+      const turnIndexData = Array.isArray(data?.turnIndex)
+        ? {
+            sessionId,
+            turnIndex: data.turnIndex,
+            turnIndexTotal: Number.isInteger(data.turnIndexTotal) ? data.turnIndexTotal : data.turnIndex.length,
+            turnIndexTruncated: data.turnIndexTruncated === true,
+          }
+        : null;
+      get().setPaneMessages(tab, msgs, sessionId);
+      set({
+        historyLoadByTab: withHistoryLoad(get(), tab, { sessionId, ok: true }),
+        ...(turnIndexData ? { paneTurnIndexByTab: withPaneTurnIndex(get(), tab, turnIndexData) } : {}),
+      });
+      get().setHistoryPaging(tab, nextPaging);
+      if (data?.usageTotals) {
+        set((s) => ({ usageTotalsBySession: { ...s.usageTotalsBySession, [sessionId]: data.usageTotals } }));
+      }
+      if (data?.historyStats) {
+        set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
+      }
+      sessionHistoryCache.put(
+        projectHash,
+        sessionId,
+        {
+          messages: msgs,
+          paging: nextPaging,
+          turnIndex: turnIndexData?.turnIndex ?? get().paneTurnIndexByTab?.[tab]?.turnIndex ?? null,
+          turnIndexTotal: turnIndexData?.turnIndexTotal ?? get().paneTurnIndexByTab?.[tab]?.turnIndexTotal ?? null,
+          turnIndexTruncated: turnIndexData?.turnIndexTruncated ?? get().paneTurnIndexByTab?.[tab]?.turnIndexTruncated ?? false,
+          usageTotals: data?.usageTotals ?? get().usageTotalsBySession?.[sessionId] ?? null,
+          historyStats: data?.historyStats ?? get().historyStatsBySession?.[sessionId] ?? null,
+          tailVersion: typeof data?.historyVersion === 'string' ? data.historyVersion : null,
+          tailRequestLimit: reqLimit,
+          dirty: false,
+        },
+        { reqScopeEpoch },
+      );
+      return { msgs, nextPaging };
+    };
+
+    const applyAnchorResult = (data) => {
+      const msgs = Array.isArray(data?.messages) ? data.messages : [];
+      const start = Number.isInteger(data?.beforeCursor)
+        ? data.beforeCursor
+        : (Number.isInteger(data?.total) ? Math.max(0, data.total - msgs.length) : 0);
+      const isAnchor = data?.anchorMode === true;
+      const hasNewer = isAnchor && data?.hasNewer === true;
+      const nextPaging = {
+        sessionId,
+        hasMore: data?.hasMore === true || start > 0,
+        beforeCursor: data?.beforeCursor ?? (msgs.length ? start : null),
+        loaded: msgs.length,
+        total: Number.isInteger(data?.total) ? data.total : (start + msgs.length),
+        loading: false,
+        capped: false,
+        anchorMode: isAnchor,
+        hasNewer,
+      };
+      get().setPaneMessages(tab, msgs, sessionId);
+      set({ historyLoadByTab: withHistoryLoad(get(), tab, { sessionId, ok: true }) });
+      get().setHistoryPaging(tab, nextPaging);
+      if (data?.usageTotals) {
+        set((s) => ({ usageTotalsBySession: { ...s.usageTotalsBySession, [sessionId]: data.usageTotals } }));
+      }
+      if (data?.historyStats) {
+        set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
+      }
+      // anchorMode === true 严禁写入常规缓存
+      return {
+        ok: data?.anchorFound !== false,
+        mode: isAnchor ? 'anchor' : 'tail',
+        targetUuid,
+      };
+    };
+
+    const fetchJsonWithGuard = async (url) => {
+      const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store' });
+      if (!stillJumpCurrent() || !res.ok) {
+        discardHistoryResponse(res, ctrl);
+        return null;
+      }
+      const data = await res.json();
+      if (!stillJumpCurrent()) return null;
+      return data;
+    };
+
+    const runAnchorFetch = async () => {
+      const data = await fetchJsonWithGuard(
+        `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&anchorUuid=${encodeURIComponent(targetUuid)}&includeTurnIndex=0`,
+      );
+      if (!data) return { ok: false, reason: 'aborted' };
+      return applyAnchorResult(data);
+    };
+
+    const runUntilFetch = async (beforeCursor, ownedBase) => {
+      const data = await fetchJsonWithGuard(
+        `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&before=${beforeCursor}&untilUuid=${encodeURIComponent(targetUuid)}&includeTurnIndex=0`,
+      );
+      if (!data) return { ok: false, reason: 'aborted' };
+      if (data.anchorFound === false) {
+        return { ok: false, reason: 'not_found' };
+      }
+      if (data.untilReached === true) {
+        const pageMsgs = Array.isArray(data.messages) ? data.messages : [];
+        const { messages: combined } = prependOlderMessages(ownedBase, pageMsgs);
+        const pageStart = Number.isInteger(data.beforeCursor) ? data.beforeCursor : Math.max(0, beforeCursor - pageMsgs.length);
+        const trimmed = trimRecentMessages(combined, HISTORY_LOADED_MAX);
+        const start = Math.max(0, pageStart + trimmed.dropped);
+        const nextPaging = {
+          sessionId,
+          hasMore: start > 0,
+          beforeCursor: trimmed.messages.length ? start : null,
+          loaded: trimmed.messages.length,
+          total: Number.isInteger(data.total) ? data.total : (start + trimmed.messages.length),
+          loading: false,
+          capped: start > 0 && (trimmed.dropped > 0 || trimmed.messages.length >= HISTORY_LOADED_MAX),
+          anchorMode: false,
+          hasNewer: false,
+        };
+        get().setPaneMessages(tab, trimmed.messages, sessionId);
+        set({ historyLoadByTab: withHistoryLoad(get(), tab, { sessionId, ok: true }) });
+        get().setHistoryPaging(tab, nextPaging);
+        if (data.usageTotals) {
+          set((s) => ({ usageTotalsBySession: { ...s.usageTotalsBySession, [sessionId]: data.usageTotals } }));
+        }
+        if (data.historyStats) {
+          set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
+        }
+        sessionHistoryCache.put(
+          projectHash,
+          sessionId,
+          { messages: trimmed.messages, paging: nextPaging },
+          { reqScopeEpoch, preserveTailMeta: true },
+        );
+        return { ok: true, mode: 'until', targetUuid };
+      }
+      // 超过 16 MiB 或 2000 条单跳上限 → 自动一步降级为 anchorUuid
+      return runAnchorFetch();
+    };
+
+    try {
+      const pagingNow = get().historyPagingByTab?.[tab] || null;
+      const inAnchorNow = Boolean(pagingNow && pagingNow.sessionId === sessionId && pagingNow.anchorMode === true);
+      const totalMsgs = Number.isInteger(pagingNow?.total) ? pagingNow.total : 0;
+      const targetMsgIdx = Number.isInteger(targetTurn?.msgIndex) ? targetTurn.msgIndex : null;
+      const tabTurnData = get().paneTurnIndexByTab?.[tab] || null;
+      const turnList = tabTurnData?.sessionId === sessionId && Array.isArray(tabTurnData.turnIndex)
+        ? tabTurnData.turnIndex : [];
+      const isNearTail = (totalMsgs > 0 && targetMsgIdx !== null && (totalMsgs - targetMsgIdx) <= HISTORY_PAGE_SIZE)
+        || (turnList.length > 0 && turnList.slice(-3).some((t) => t?.uuid === targetUuid));
+
+      // 场景 1：处于 anchorMode 且点击末尾区回合 → 退回常规尾页；若尾页因 8MiB 截断不含目标，同代次接力 untilUuid -> anchorUuid
+      if (inAnchorNow && isNearTail) {
+        const tailData = await fetchJsonWithGuard(
+          `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=1`,
+        );
+        if (!tailData) return { ok: false, reason: 'aborted' };
+        const { msgs: tailMsgs, nextPaging: tailPaging } = applyRegularTailResult(tailData, HISTORY_PAGE_SIZE);
+        if (tailMsgs.some((m) => m?.uuid === targetUuid)) {
+          return { ok: true, mode: 'tail', targetUuid };
+        }
+        const tailBefore = Number.isInteger(tailPaging.beforeCursor) ? tailPaging.beforeCursor : null;
+        if (tailBefore !== null && tailBefore > 0 && (targetMsgIdx === null || (tailBefore - targetMsgIdx) <= HISTORY_LOADED_MAX)) {
+          return await runUntilFetch(tailBefore, tailMsgs);
+        }
+        return await runAnchorFetch();
+      }
+
+      // 场景 2：常规态且目标位于当前 beforeCursor 左侧 <= 2000 条内 → 单跳 untilUuid（超 16MiB 自动切 anchorUuid）
+      const curBefore = Number.isInteger(pagingNow?.beforeCursor) ? pagingNow.beforeCursor : null;
+      if (
+        !inAnchorNow
+        && curBefore !== null
+        && curBefore > 0
+        && targetMsgIdx !== null
+        && targetMsgIdx < curBefore
+        && (curBefore - targetMsgIdx) <= HISTORY_LOADED_MAX
+        && (curMsgs.length + (curBefore - targetMsgIdx)) <= HISTORY_LOADED_MAX
+      ) {
+        return await runUntilFetch(curBefore, curMsgs);
+      }
+
+      // 场景 3：超远距离或 anchorMode 窗外早/中期回合 → 一步直达 anchorUuid
+      return await runAnchorFetch();
+    } catch {
+      return { ok: false, reason: 'error' };
+    } finally {
+      endHistoryRequest(tab, 'jump', ctrl);
+      if (isHistoryJumpCurrent(get().historyJumpSeqByTab, tab, sessionId, jumpReq.seq)) {
+        set({ historyJumpStateByTab: withHistoryJumpState(get(), tab, null) });
+      }
+    }
+  },
+
+  // r364: 退出 anchorMode 返回常规最新尾页（三线独占：中止本窗格全部在飞 refresh/older/jump）。
+  exitAnchorToTail: async (sessionId, projectHash, opts = {}) => {
+    const tab = Number.isInteger(opts.tab) && opts.tab >= 0 && opts.tab <= 5 ? opts.tab : 0;
+    if (!sessionId || !projectHash) return { ok: false, error: '缺少会话参数' };
+    if (get().paneSessions[tab]?.sessionId !== sessionId) return { ok: false, error: '会话已切换' };
+
+    abortHistoryLaneInStore(get, set, tab, 'refresh');
+    abortHistoryLaneInStore(get, set, tab, 'older');
+
+    const reqScopeEpoch = sessionHistoryCache.getScopeEpoch();
+    const jumpReq = nextHistoryJumpSeq(get().historyJumpSeqByTab, tab, sessionId);
+    const ctrl = beginHistoryRequest(tab, 'jump', sessionId, jumpReq.seq);
+    set({
+      historyJumpSeqByTab: jumpReq.seqs,
+      historyJumpStateByTab: withHistoryJumpState(get(), tab, { sessionId, targetUuid: '__tail__' }),
+    });
+
+    const stillJumpCurrent = () => isHistoryJumpCurrent(get().historyJumpSeqByTab, tab, sessionId, jumpReq.seq)
+      && get().paneSessions[tab]?.sessionId === sessionId
+      && sessionHistoryCache.getScopeEpoch() === reqScopeEpoch;
+
+    try {
+      const res = await fetch(
+        `/api/sessions/${sessionId}/messages?projectHash=${encodeURIComponent(projectHash)}&limit=${HISTORY_PAGE_SIZE}&includeTurnIndex=1`,
+        { signal: ctrl.signal },
+      );
+      if (!stillJumpCurrent()) {
+        discardHistoryResponse(res, ctrl);
+        return { ok: false, error: '请求已取消' };
+      }
+      if (!res.ok) {
+        discardHistoryResponse(res, ctrl);
+        return { ok: false, error: `返回最新对话失败（HTTP ${res.status}）` };
+      }
+      const data = await res.json();
+      if (!stillJumpCurrent()) return { ok: false, error: '请求已取消' };
+
+      const msgs = Array.isArray(data?.messages) ? data.messages : [];
+      const start = Number.isInteger(data?.beforeCursor)
+        ? data.beforeCursor
+        : (Number.isInteger(data?.total) ? Math.max(0, data.total - msgs.length) : 0);
+      const nextPaging = {
+        sessionId,
+        hasMore: data?.hasMore === true || start > 0,
+        beforeCursor: data?.beforeCursor ?? (msgs.length ? start : null),
+        loaded: msgs.length,
+        total: Number.isInteger(data?.total) ? data.total : (start + msgs.length),
+        loading: false,
+        capped: start > 0 && msgs.length >= HISTORY_LOADED_MAX,
+        anchorMode: false,
+        hasNewer: false,
+      };
+      const turnIndexData = Array.isArray(data?.turnIndex)
+        ? {
+            sessionId,
+            turnIndex: data.turnIndex,
+            turnIndexTotal: Number.isInteger(data.turnIndexTotal) ? data.turnIndexTotal : data.turnIndex.length,
+            turnIndexTruncated: data.turnIndexTruncated === true,
+          }
+        : null;
+
+      get().setPaneMessages(tab, msgs, sessionId);
+      set({
+        historyLoadByTab: withHistoryLoad(get(), tab, { sessionId, ok: true }),
+        ...(turnIndexData ? { paneTurnIndexByTab: withPaneTurnIndex(get(), tab, turnIndexData) } : {}),
+      });
+      get().setHistoryPaging(tab, nextPaging);
+      if (data?.usageTotals) {
+        set((s) => ({ usageTotalsBySession: { ...s.usageTotalsBySession, [sessionId]: data.usageTotals } }));
+      }
+      if (data?.historyStats) {
+        set((s) => ({ historyStatsBySession: { ...s.historyStatsBySession, [sessionId]: data.historyStats } }));
+      }
+      sessionHistoryCache.put(
+        projectHash,
+        sessionId,
+        {
+          messages: msgs,
+          paging: nextPaging,
+          turnIndex: turnIndexData?.turnIndex ?? get().paneTurnIndexByTab?.[tab]?.turnIndex ?? null,
+          turnIndexTotal: turnIndexData?.turnIndexTotal ?? get().paneTurnIndexByTab?.[tab]?.turnIndexTotal ?? null,
+          turnIndexTruncated: turnIndexData?.turnIndexTruncated ?? get().paneTurnIndexByTab?.[tab]?.turnIndexTruncated ?? false,
+          usageTotals: data?.usageTotals ?? get().usageTotalsBySession?.[sessionId] ?? null,
+          historyStats: data?.historyStats ?? get().historyStatsBySession?.[sessionId] ?? null,
+          tailVersion: typeof data?.historyVersion === 'string' ? data.historyVersion : null,
+          tailRequestLimit: HISTORY_PAGE_SIZE,
+          dirty: false,
+        },
+        { reqScopeEpoch },
+      );
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err?.message || '返回最新对话失败' };
+    } finally {
+      endHistoryRequest(tab, 'jump', ctrl);
+      if (isHistoryJumpCurrent(get().historyJumpSeqByTab, tab, sessionId, jumpReq.seq)) {
+        set({ historyJumpStateByTab: withHistoryJumpState(get(), tab, null) });
+      }
     }
   },
 
@@ -6778,3 +7431,42 @@ if (typeof window !== 'undefined') {
     useStore.getState().clearContextExactCache();
   });
 }
+
+// r364: 统一监听全量 remoteAuth 作用域变化，联动 sessionHistoryCache 与全部 6 窗格三线中止/清空。
+// pending -> local 首次初始化不递增 scopeEpoch、仅解封缓存读写，避免误杀冷启本机首屏在飞请求；
+// 其余跨安全域或切入受限域瞬间清空全部 6 窗格全状态与双内存表并中止全部三线在途请求。
+lastDispatchedAuthScope = deriveAuthScopeFromState(useStore.getState());
+sessionHistoryCache.handleScopeChange(lastDispatchedAuthScope, 'pending');
+
+subscribeAuthScopeChange((nextScope, prevScope) => {
+  const res = sessionHistoryCache.handleScopeChange(nextScope, prevScope);
+  if (!res.cleared) return;
+  const st = useStore.getState();
+  let reqSeqs = st.historyReqSeqByTab;
+  let jumpSeqs = st.historyJumpSeqByTab;
+  for (let i = 0; i < HISTORY_PANE_SLOTS; i += 1) {
+    reqSeqs = invalidateHistoryRequests(reqSeqs, i);
+    jumpSeqs = resetHistoryJumpSeq(jumpSeqs, i);
+  }
+  useStore.setState({
+    paneMessages: [[], [], [], [], [], []],
+    messages: [],
+    paneMessagesSid: [null, null, null, null, null, null],
+    paneTurnIndexByTab: [null, null, null, null, null, null],
+    historyPagingByTab: [null, null, null, null, null, null],
+    historyLoadByTab: [null, null, null, null, null, null],
+    historyJumpStateByTab: [null, null, null, null, null, null],
+    historyReqSeqByTab: reqSeqs,
+    historyJumpSeqByTab: jumpSeqs,
+    usageTotalsBySession: {},
+    historyStatsBySession: {},
+    loading: false,
+  });
+});
+
+useStore.subscribe((state) => {
+  const nextScope = deriveAuthScopeFromState(state);
+  if (nextScope !== lastDispatchedAuthScope) {
+    dispatchAuthScopeChange(nextScope);
+  }
+});
