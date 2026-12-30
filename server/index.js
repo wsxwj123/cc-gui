@@ -370,10 +370,12 @@ const app = express();
 app.use(pathNormalizationMiddleware);
 // r331b (选项 A): 独立内部 MCP 通道挂载在全局 25mb jsonParser / window-gate / authMiddleware 之前，自带 5 重独立门禁
 app.use(managedBrowserInternalMcpRouter);
-// r300 (A02): 确保 /api/automations* 的全部响应（含 Host/CORS/K3 403、鉴权 401 及 JSON 解析错 400）均携带 no-store 头。
-app.use('/api/automations', (_req, res, next) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
+// r300 (A02) / r371: 确保 /api/automations*（含大小写/重斜杠变体）的全部响应均携带 no-store 头。
+app.use((req, res, next) => {
+  if (matchesApiPrefix(req, '/api/automations')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+  }
   next();
 });
 // r327: 确保 /api/cli-installer* 与 /api/onboarding* 的全部响应（含 Host/CORS/K3 403、鉴权 401 及 JSON 解析错 400）均携带 no-store 头。
@@ -611,13 +613,14 @@ app.use((req, res, next) => {
   const np = req.normalizedPath || req.path || '';
   const rawP = req.path || '';
   const rawNorm = rawP.toLowerCase().replace(/\/+$/, '');
-  // r335/r331/r331b/r362: /api/tunnel/*、/api/remote-hosts/*、/api/web-preview/*、/api/managed-browser/* 与 /api/prefs/browser 使用各自路由级严格 JSON 解析器（跳过 25mb 全局解析器）
+  // r335/r331/r331b/r362/r371: /api/tunnel/*、/api/remote-hosts/*、/api/web-preview/*、/api/managed-browser/*、/api/prefs/browser 及 DELETE /api/automations* 跳过 25mb 全局解析器
   if (
     matchesApiPrefix(req, '/api/tunnel')
     || matchesApiPrefix(req, '/api/remote-hosts')
     || matchesApiPrefix(req, '/api/web-preview')
     || matchesApiPrefix(req, '/api/managed-browser')
     || matchesApiPrefix(req, '/api/prefs/browser')
+    || (req.method === 'DELETE' && matchesApiPrefix(req, '/api/automations'))
   ) {
     return next();
   }

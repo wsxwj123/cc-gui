@@ -454,6 +454,7 @@ export function useWebSocket() {
             }
             case 'automation:task-changed':
             case 'automation:run-updated':
+            case 'automation:runs-deleted':
             case 'automation:summary':
               useAutomationStore.getState().handleWsEvent(data);
               break;

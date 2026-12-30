@@ -92,6 +92,56 @@ function basenameOfPath(p) {
   return parts[parts.length - 1] || cleaned;
 }
 
+/**
+ * r371: 公网受限与鉴权未决态 Fail-Closed 判定（viaTunnel === true 置于 isLocal 之前防御异常快照）。
+ */
+export function isAutomationDeleteRestricted(remoteAuth) {
+  if (remoteAuth?.resolved !== true) return true;
+  if (remoteAuth.viaTunnel === true) return remoteAuth.accessProfile !== 'lan-parity';
+  return remoteAuth.isLocal !== true && remoteAuth.viaTunnel !== false;
+}
+
+const FORCE_CLEAN_WORKTREE_CHECKBOX_LABEL = '同时强制清理隔离工作树并强制删除受管分支（永久丢弃未提交改动与未合入提交）';
+
+/**
+ * r371: 依据 409 AUTO_RUN_HAS_RETAINED_WORKTREE 的 reason 构造四分支二次确认弹窗配置。
+ */
+export function buildRetainedWorktreeDialogSpec(errData) {
+  const reason = errData?.reason;
+  const dirty = errData?.dirtyFileCount;
+  const ahead = errData?.aheadCommitCount;
+
+  if (reason === 'dirty_or_ahead') {
+    const message = dirty === null
+      ? `工作树目录已不存在，但受管分支有 ${Number.isFinite(ahead) && ahead > 0 ? ahead : 1} 个未合入提交。`
+      : `该记录独占的隔离工作树存在 ${Number.isFinite(dirty) ? dirty : 0} 个未提交改动、${Number.isFinite(ahead) ? ahead : 0} 个未合入提交。`;
+    return {
+      message,
+      detail: '默认仅删除此收件箱记录并保留目录与分支；如需一并彻底清除，请勾选下方强制清理选项。',
+      checkbox: { label: FORCE_CLEAN_WORKTREE_CHECKBOX_LABEL },
+    };
+  }
+  if (reason === 'auto_clean_failed') {
+    return {
+      message: '该记录独占的隔离工作树自动安全清理失败，工作树未能移除。',
+      detail: '默认仅删除此收件箱记录并保留工作树；如需强制重试清理，请勾选下方强制清理选项。',
+      checkbox: { label: FORCE_CLEAN_WORKTREE_CHECKBOX_LABEL },
+    };
+  }
+  if (reason === 'untrusted') {
+    return {
+      message: '该记录指向的工作树路径不受信任、位于非受管范围或为符号链接，已禁止自动与强制清理。',
+      detail: '仅允许删除此收件箱记录并保留磁盘路径不动。',
+      checkbox: null,
+    };
+  }
+  return {
+    message: '无法核验该记录独占的隔离工作树改动与分支合入状态，已暂停自动清理。',
+    detail: '默认仅删除此收件箱记录并保留工作树；如确认不再需要，可勾选下方强制清理选项。',
+    checkbox: { label: FORCE_CLEAN_WORKTREE_CHECKBOX_LABEL },
+  };
+}
+
 export function normalizePathCompare(p) {
   let norm = String(p || '').trim().replace(/\\/g, '/');
   if (/^[a-zA-Z]:\/+$/.test(norm)) return `${norm[0].toLowerCase()}:/`;
@@ -421,6 +471,8 @@ export function AutomationsPanel({ onOpenSession = null }) {
 
   const projects = useStore((s) => s.projects) || EMPTY_ARRAY;
   const selectedProject = useStore((s) => s.selectedProject);
+  const remoteAuth = useStore((s) => s.remoteAuth);
+  const deleteRestricted = isAutomationDeleteRestricted(remoteAuth);
 
   const [activeTab, setActiveTab] = useState('inbox'); // 'inbox' | 'tasks'
   const [formState, setFormState] = useState(null); // null | { mode: 'create'|'edit', taskId?: string, initialTask?: object }
@@ -713,11 +765,11 @@ export function AutomationsPanel({ onOpenSession = null }) {
   };
 
   const handleDeleteTask = async (task) => {
-    if (!task?.id) return;
+    if (!task?.id || deleteRestricted) return;
     const ok = await confirmDialog(
       `确定删除自动化任务「${task.name}」？`,
       {
-        detail: '历史运行记录将保留在收件箱，无改动的旧托管工作树会自动清理。',
+        detail: '历史运行记录将保留在收件箱（可随时在收件箱手动删除），无改动的旧托管工作树会自动清理。',
         danger: true,
         confirmText: '删除任务',
       },
@@ -819,7 +871,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
   };
 
   const handleCleanWorktree = async (run) => {
-    if (!run?.id) return;
+    if (!run?.id || deleteRestricted) return;
     const key = `wt:${run.id}`;
     setBusy(key, true);
     setNotice(null);
@@ -855,6 +907,137 @@ export function AutomationsPanel({ onOpenSession = null }) {
     if (!mountedRef.current) return;
     setBusy('markAll', false);
     if (!r.ok) setNotice({ kind: 'error', text: r.error || '全部标已读失败' });
+  };
+
+  const handleDeleteRun = async (run) => {
+    if (!run?.id || run.status === 'running' || deleteRestricted) return;
+    const key = `delRun:${run.id}`;
+    if (busyIds[key]) return;
+
+    const ok = await confirmDialog(
+      `确定删除运行记录「${run.taskName || '自动化任务'}」？`,
+      {
+        detail: '仅删除此收件箱记录，不会删除关联对话会话；若无改动且分支已合入的独占工作树将自动安全清理。',
+        danger: true,
+        confirmText: '删除记录',
+        testId: 'automation-run-delete-dialog',
+      },
+    );
+    if (!ok || !mountedRef.current) return;
+
+    setBusy(key, true);
+    setNotice(null);
+    let r;
+    let attemptedForceClean = false;
+    try {
+      r = await useAutomationStore.getState().deleteRun(run.id, { worktreePolicy: 'block' });
+      if (!mountedRef.current) return;
+
+      if (!r.ok && r.status === 409 && r.code === 'AUTO_RUN_HAS_RETAINED_WORKTREE') {
+        const spec = buildRetainedWorktreeDialogSpec(r.data);
+        const wtRes = await confirmDialog(spec.message, {
+          detail: spec.detail,
+          danger: true,
+          confirmText: '确认删除记录',
+          checkbox: spec.checkbox,
+          testId: 'automation-run-delete-wt-dialog',
+        });
+        if (!mountedRef.current) return;
+        const confirmed = spec.checkbox ? Boolean(wtRes?.confirmed) : Boolean(wtRes);
+        if (!confirmed) return;
+        const wantsForceClean = Boolean(spec.checkbox && wtRes?.checked);
+        attemptedForceClean = wantsForceClean;
+        r = await useAutomationStore.getState().deleteRun(
+          run.id,
+          wantsForceClean
+            ? { worktreePolicy: 'force_clean', deleteBranch: true }
+            : { worktreePolicy: 'keep' },
+        );
+        if (!mountedRef.current) return;
+      }
+
+      if (!r.ok) {
+        if (attemptedForceClean && (r.status === 403 || r.status === 409 || r.status >= 500)) {
+          setNotice({
+            kind: 'error',
+            text: `${r.error || '强制清理工作树失败'}。如需仅删除收件箱记录，请再次点击删除且不勾选强制清理以保留目录。`,
+          });
+        } else {
+          setNotice({ kind: 'error', text: r.error || '删除运行记录失败' });
+        }
+        return;
+      }
+
+      const disp = r.data?.worktreeDisposition;
+      if (disp === 'auto_cleaned') {
+        setNotice({ kind: 'info', text: '已删除运行记录，并自动清理无改动工作树' });
+      } else if (disp === 'cleaned') {
+        setNotice({ kind: 'info', text: '已删除运行记录并强制清理隔离工作树' });
+      } else if (disp === 'kept' && r.data?.retainedWorktreePath) {
+        setNotice({ kind: 'info', text: `已删除运行记录，工作树目录已保留：${basenameOfPath(r.data.retainedWorktreePath)}` });
+      } else {
+        setNotice({ kind: 'info', text: '已删除运行记录' });
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setNotice({ kind: 'error', text: err?.message || '删除运行记录失败' });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(key, false);
+    }
+  };
+
+  const handleClearArchived = async () => {
+    if (deleteRestricted || runs.length === 0 || busyIds.clearArchived) return;
+    const res = await confirmDialog(
+      '确定清空全部已归档的自动化运行记录？',
+      {
+        detail: '仅删除已归档记录，不影响未归档记录、运行中任务及关联对话会话；默认自动清理无改动且分支已合入的独占工作树，有改动或不可核验的路径将保留最新 1 条记录。',
+        danger: true,
+        confirmText: '清空已归档',
+        checkbox: { label: '保留全部隔离工作树目录（仅删除收件箱记录，不执行工作树清理）' },
+        testId: 'automation-clear-archived-dialog',
+      },
+    );
+    if (!res?.confirmed || !mountedRef.current) return;
+
+    setBusy('clearArchived', true);
+    setNotice(null);
+    try {
+      const r = await useAutomationStore.getState().clearArchivedRuns({ keepWorktrees: Boolean(res.checked) });
+      if (!mountedRef.current) return;
+
+      if (!r.ok) {
+        setNotice({ kind: 'error', text: r.error || '清空已归档记录失败' });
+        return;
+      }
+
+      const deletedCount = r.data?.deletedCount ?? 0;
+      const skippedCount = r.data?.skippedCount ?? 0;
+      const autoCleaned = r.data?.autoCleanedWorktreeCount ?? 0;
+      const retainedCount = Array.isArray(r.data?.retainedWorktreePaths) ? r.data.retainedWorktreePaths.length : 0;
+
+      if (skippedCount > 0) {
+        setNotice({
+          kind: 'info',
+          text: `已清空 ${deletedCount} 条已归档记录，跳过 ${skippedCount} 条（含未提交改动、未合入分支、运行中或清理失败的记录），可在列表中逐条点击删除处理。`,
+        });
+      } else if (deletedCount > 0 && autoCleaned > 0) {
+        setNotice({ kind: 'info', text: `已清空 ${deletedCount} 条已归档记录，并自动清理 ${autoCleaned} 个无改动工作树` });
+      } else if (deletedCount > 0 && retainedCount > 0) {
+        setNotice({ kind: 'info', text: `已清空 ${deletedCount} 条已归档记录，已保留 ${retainedCount} 个隔离工作树目录` });
+      } else if (deletedCount > 0) {
+        setNotice({ kind: 'info', text: `已清空 ${deletedCount} 条已归档记录` });
+      } else {
+        setNotice({ kind: 'info', text: '暂无可清空的已归档记录' });
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setNotice({ kind: 'error', text: err?.message || '清空已归档记录失败' });
+      }
+    } finally {
+      if (mountedRef.current) setBusy('clearArchived', false);
+    }
   };
 
   // ── 表单子视图（新建 / 编辑） ──
@@ -1473,6 +1656,17 @@ export function AutomationsPanel({ onOpenSession = null }) {
             </div>
 
             <div className="flex items-center gap-1">
+              {runsFilter === 'archived' && !deleteRestricted && (
+                <button
+                  type="button"
+                  data-testid="inbox-clear-archived"
+                  disabled={runs.length === 0 || Boolean(busyIds.clearArchived)}
+                  onClick={handleClearArchived}
+                  className="px-2 py-0.5 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] text-error hover:bg-error-subtle transition-colors disabled:opacity-40 disabled:pointer-events-none"
+                >
+                  {busyIds.clearArchived ? '清空中…' : '清空已归档'}
+                </button>
+              )}
               <button
                 type="button"
                 data-testid="inbox-mark-all-read"
@@ -1688,7 +1882,7 @@ export function AutomationsPanel({ onOpenSession = null }) {
                             </button>
                           )}
 
-                          {hasRetainedWt && (
+                          {hasRetainedWt && !deleteRestricted && (
                             <button
                               type="button"
                               data-testid={`run-clean-worktree-${run.id}`}
@@ -1698,6 +1892,19 @@ export function AutomationsPanel({ onOpenSession = null }) {
                             >
                               {busyIds[`wt:${run.id}`] ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
                               清理工作树
+                            </button>
+                          )}
+
+                          {!deleteRestricted && (
+                            <button
+                              type="button"
+                              data-testid={`run-delete-${run.id}`}
+                              disabled={Boolean(busyIds[`delRun:${run.id}`])}
+                              onClick={() => handleDeleteRun(run)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] border border-canvas-deep bg-canvas hover:bg-error-subtle hover:text-error hover:border-error/25 text-ink-muted transition-colors disabled:opacity-50 ml-auto"
+                            >
+                              {busyIds[`delRun:${run.id}`] ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
+                              删除
                             </button>
                           )}
                         </>
@@ -1852,16 +2059,18 @@ export function AutomationsPanel({ onOpenSession = null }) {
                       编辑
                     </button>
 
-                    <button
-                      type="button"
-                      data-testid={`task-delete-${task.id}`}
-                      disabled={delBusy}
-                      onClick={() => handleDeleteTask(task)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] border border-canvas-deep bg-canvas hover:bg-error-subtle hover:text-error hover:border-error/25 text-ink-muted transition-colors disabled:opacity-50 ml-auto"
-                    >
-                      {delBusy ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
-                      删除
-                    </button>
+                    {!deleteRestricted && (
+                      <button
+                        type="button"
+                        data-testid={`task-delete-${task.id}`}
+                        disabled={delBusy}
+                        onClick={() => handleDeleteTask(task)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded text-[length:var(--fs-ui)] leading-[var(--lh-ui)] border border-canvas-deep bg-canvas hover:bg-error-subtle hover:text-error hover:border-error/25 text-ink-muted transition-colors disabled:opacity-50 ml-auto"
+                      >
+                        {delBusy ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
+                        删除
+                      </button>
+                    )}
                   </div>
                 </article>
               );

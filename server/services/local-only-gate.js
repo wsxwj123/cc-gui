@@ -203,6 +203,9 @@ export function isTunnelRestrictedLocalOnly(method, rawPath, { hasQuery = false 
   if (!isRead && (matchPrefix(p, '/api/mcp') || matchPrefix(p, '/api/mcp-workspace'))) {
     return true;
   }
+  if (m === 'DELETE' && matchPrefix(p, '/api/automations')) {
+    return true;
+  }
   for (const pref of TUNNEL_RESTRICTED_LOCAL_ONLY_PREFIXES) {
     if (matchPrefix(p, pref)) return true;
   }

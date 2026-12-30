@@ -3,7 +3,7 @@
 import path, { join, dirname, basename, resolve as pathResolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { mkdir, stat, lstat, realpath, rm, open } from 'node:fs/promises';
+import { mkdir, stat, lstat, realpath, rm, open, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import {
   isPathInside,
@@ -63,8 +63,12 @@ export function generateWorktreeName(now = new Date()) {
 export function isUnsafeNetworkOrDevicePath(p, platform = process.platform) {
   if (typeof p !== 'string' || !p) return true;
   if (p.includes('\0')) return true;
-  if (/^\\\\/.test(p) || /^\/\//.test(p)) return true;
-  return isUnsafeWinNetworkPath(p, platform);
+  if (platform === 'win32') {
+    if (isUnsafeWinNetworkPath(p, platform)) return true;
+    // 放行 Windows 合法本地盘符长路径前缀 \\?\C:\...，拦截其余 \\ 与 // 形态
+    return (/^\\\\/.test(p) || /^\/\//.test(p)) && !/^\\\\\?\\[A-Za-z]:[\\/]/i.test(p);
+  }
+  return /^\\\\/.test(p) || /^\/\//.test(p);
 }
 
 /**
@@ -167,17 +171,18 @@ async function readSmallRegularFile(filePath, maxBytes = DOT_GIT_FILE_MAX_BYTES,
 }
 
 /**
- * r333: 纯 FS 双向互指校验（零 git 子进程）：
- * 校验 wtEntryDir/.git 为普通文件且 gitdir 指向 expectedMainRoot/.git/worktrees/<id>，
- * 并且该 worktree 管理目录下的反向 gitdir 文件（经 lstat 拒软链）回指 wtEntryDir/.git。
+ * r333 / r371: 纯 FS 双向互指详检（零 git 子进程）：
+ * - 校验 wtEntryDir/.git 为普通文件（拒软链）且 gitdir 指向 expectedMainRoot/.git/worktrees/<id>，
+ *   并且该 worktree 管理目录下的反向 gitdir 文件（经 lstat 拒软链）回指 wtEntryDir/.git；
+ * - 精确区分 `untrusted`（软链/目录/指向外部或他仓目标/反向指针异常）与 `broken_gitfile`（.git 缺失或普通 gitfile 指向 ENOENT 损坏目标）。
  */
-export async function verifyWorktreeBidirectionalPointer(
+export async function inspectWorktreeBidirectionalPointer(
   wtEntryDir,
   expectedMainRoot,
   { platform = process.platform, realpathFn = null, lstatFn = lstat } = {},
 ) {
   if (typeof wtEntryDir !== 'string' || !wtEntryDir || typeof expectedMainRoot !== 'string' || !expectedMainRoot) {
-    return false;
+    return { ok: false, kind: 'untrusted' };
   }
   const pathMod = platform === 'win32' ? path.win32 : path.posix;
   const rp = realpathFn || (platform === 'win32' ? realpathNative : realpath);
@@ -187,44 +192,78 @@ export async function verifyWorktreeBidirectionalPointer(
   };
   try {
     const dotGit = pathMod.join(wtEntryDir, '.git');
+    let dotGitSt;
+    try {
+      dotGitSt = await lstatFn(dotGit);
+    } catch (err) {
+      return { ok: false, kind: err?.code === 'ENOENT' ? 'broken_gitfile' : 'untrusted' };
+    }
+    if (dotGitSt.isSymbolicLink() || !dotGitSt.isFile() || dotGitSt.size > DOT_GIT_FILE_MAX_BYTES) {
+      return { ok: false, kind: 'untrusted' };
+    }
     const content = await readSmallRegularFile(dotGit, DOT_GIT_FILE_MAX_BYTES, { lstatFn });
-    if (content === null) return false;
+    if (content === null) return { ok: false, kind: 'untrusted' };
     const firstLine = content.split(/\r?\n/, 1)[0];
     const m = /^gitdir:\s*(.+)$/.exec(firstLine);
-    if (!m || !m[1].trim()) return false;
+    if (!m || !m[1].trim()) return { ok: false, kind: 'broken_gitfile' };
     const rawTarget = m[1].trim();
-    if (isUnsafeNetworkOrDevicePath(rawTarget, platform) && /^(\\\\|\/\/)/.test(rawTarget)) return false;
+    if (isUnsafeNetworkOrDevicePath(rawTarget, platform)) {
+      return { ok: false, kind: 'untrusted' };
+    }
 
     const resolvedGitDir = pathMod.resolve(wtEntryDir, rawTarget);
-    const gitDirStat = await lstatFn(resolvedGitDir);
-    if (gitDirStat.isSymbolicLink() || !gitDirStat.isDirectory()) return false;
+    let gitDirStat;
+    try {
+      gitDirStat = await lstatFn(resolvedGitDir);
+    } catch (err) {
+      return { ok: false, kind: err?.code === 'ENOENT' ? 'broken_gitfile' : 'untrusted' };
+    }
+    if (gitDirStat.isSymbolicLink() || !gitDirStat.isDirectory()) return { ok: false, kind: 'untrusted' };
     const realGitDir = await safeReal(resolvedGitDir);
 
     const parentName = pathMod.basename(pathMod.dirname(realGitDir)).toLowerCase();
     const grandParentName = pathMod.basename(pathMod.dirname(pathMod.dirname(realGitDir))).toLowerCase();
-    if (parentName !== 'worktrees' || grandParentName !== '.git') return false;
+    if (parentName !== 'worktrees' || grandParentName !== '.git') return { ok: false, kind: 'untrusted' };
 
     const mainDotGit = pathMod.dirname(pathMod.dirname(realGitDir));
     const mainDotGitStat = await lstatFn(mainDotGit);
-    if (mainDotGitStat.isSymbolicLink() || !mainDotGitStat.isDirectory()) return false;
+    if (mainDotGitStat.isSymbolicLink() || !mainDotGitStat.isDirectory()) return { ok: false, kind: 'untrusted' };
     const realMainFromPtr = await safeReal(pathMod.dirname(mainDotGit));
     const realExpectedMain = await safeReal(expectedMainRoot);
-    if (normPath(realMainFromPtr, platform) !== normPath(realExpectedMain, platform)) return false;
+    if (normPath(realMainFromPtr, platform) !== normPath(realExpectedMain, platform)) {
+      return { ok: false, kind: 'untrusted' };
+    }
 
     const backPtrFile = pathMod.join(realGitDir, 'gitdir');
     const backContent = await readSmallRegularFile(backPtrFile, DOT_GIT_FILE_MAX_BYTES, { lstatFn });
-    if (backContent === null) return false;
+    if (backContent === null) return { ok: false, kind: 'untrusted' };
     const rawBackPtr = backContent.split(/\r?\n/, 1)[0].trim();
-    if (!rawBackPtr) return false;
+    if (!rawBackPtr) return { ok: false, kind: 'untrusted' };
     const resolvedBackPtr = pathMod.resolve(realGitDir, rawBackPtr);
     const [normBack, normDotGit] = await Promise.all([
       canonicalizePathWithMissingTail(resolvedBackPtr, { platform, realpathFn: rp }),
       canonicalizePathWithMissingTail(dotGit, { platform, realpathFn: rp }),
     ]);
-    return Boolean(normBack && normDotGit && normBack === normDotGit);
+    return Boolean(normBack && normDotGit && normBack === normDotGit)
+      ? { ok: true }
+      : { ok: false, kind: 'untrusted' };
   } catch {
-    return false;
+    return { ok: false, kind: 'untrusted' };
   }
+}
+
+/**
+ * r333: 纯 FS 双向互指校验（零 git 子进程）：
+ * 校验 wtEntryDir/.git 为普通文件且 gitdir 指向 expectedMainRoot/.git/worktrees/<id>，
+ * 并且该 worktree 管理目录下的反向 gitdir 文件（经 lstat 拒软链）回指 wtEntryDir/.git。
+ */
+export async function verifyWorktreeBidirectionalPointer(
+  wtEntryDir,
+  expectedMainRoot,
+  opts = {},
+) {
+  const res = await inspectWorktreeBidirectionalPointer(wtEntryDir, expectedMainRoot, opts);
+  return res.ok === true;
 }
 
 /**
@@ -324,7 +363,7 @@ export async function resolveWorktreeTrustPrecheck(
         const m = /^gitdir:\s*(.+)$/.exec(firstLine);
         if (!m || !m[1].trim()) return failClosed(dir, false);
         const rawTarget = m[1].trim();
-        if (isUnsafeNetworkOrDevicePath(rawTarget, platform) && /^(\\\\|\/\/)/.test(rawTarget)) {
+        if (isUnsafeNetworkOrDevicePath(rawTarget, platform)) {
           return failClosed(dir, false);
         }
         const resolvedGitDir = pathMod.resolve(dir, rawTarget);
@@ -661,6 +700,329 @@ export function isLexicalAutoWorktreePath(mainRoot, wtPath, platform = process.p
     && base.length > 5
     && /^auto-[a-zA-Z0-9_-]+$/i.test(base),
   );
+}
+
+/**
+ * 跨平台工作树内部规范化键（用于路径锁、引用去重与主仓分桶；API 仍返回原展示路径）：
+ * 折叠冗余分隔符、去除非根尾斜杠、Windows 剥 `\\?\` 并统一 `/` 与小写。
+ */
+export function normalizeWorktreePathKey(p, platform = process.platform) {
+  if (typeof p !== 'string') return '';
+  let raw = p.trim();
+  if (!raw) return '';
+  if (platform === 'win32') {
+    raw = stripWin32LongPrefix(raw).replace(/\\/g, '/');
+    if (raw.startsWith('//')) {
+      raw = `//${raw.slice(2).replace(/\/{2,}/g, '/')}`;
+    } else {
+      raw = raw.replace(/\/{2,}/g, '/');
+    }
+    if (/^[a-zA-Z]:\/+$/.test(raw)) return `${raw[0].toLowerCase()}:/`;
+    if (raw !== '/' && raw !== '//') raw = raw.replace(/\/+$/, '');
+    return raw.toLowerCase();
+  }
+  raw = raw.replace(/\/{2,}/g, '/');
+  if (raw !== '/') raw = raw.replace(/\/+$/, '');
+  return raw;
+}
+
+/**
+ * 异步规范化工作树锁键：经最近存在祖先 realpath 消除 macOS /var <-> /private/var 等软链失配，再转跨平台规范化键。
+ */
+export async function canonicalWorktreeLockKey(p, { platform = process.platform, realpathFn = null } = {}) {
+  if (typeof p !== 'string' || !p.trim()) return '';
+  if (isUnsafeNetworkOrDevicePath(p, platform)) return normalizeWorktreePathKey(p, platform);
+  const canon = await canonicalizePathWithMissingTail(p, { platform, realpathFn });
+  return normalizeWorktreePathKey(canon || p, platform);
+}
+
+/**
+ * r371: 在 `<rootReal>/.git/worktrees` 下纯 FS 定向查找与目标工作树路径匹配的元数据目录条目（绝不跟随软链）。
+ * 返回 `{ entryName, entryDir, branch }` 或 `null`。
+ */
+export async function findWorktreeMetadataEntry(
+  rootReal,
+  wtPath,
+  { platform = process.platform, realpathFn = null, lstatFn = lstat } = {},
+) {
+  if (typeof rootReal !== 'string' || !rootReal || typeof wtPath !== 'string' || !wtPath) return null;
+  if (isUnsafeNetworkOrDevicePath(rootReal, platform) || isUnsafeNetworkOrDevicePath(wtPath, platform)) return null;
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const rp = realpathFn || (platform === 'win32' ? realpathNative : realpath);
+  const targetCanon = await canonicalizePathWithMissingTail(wtPath, { platform, realpathFn: rp });
+  if (!targetCanon) return null;
+
+  const dotGitDir = pathMod.join(rootReal, '.git');
+  const worktreesDir = pathMod.join(dotGitDir, 'worktrees');
+  try {
+    const [dotGitSt, wtDirSt] = await Promise.all([lstatFn(dotGitDir), lstatFn(worktreesDir)]);
+    if (dotGitSt.isSymbolicLink() || !dotGitSt.isDirectory()) return null;
+    if (wtDirSt.isSymbolicLink() || !wtDirSt.isDirectory()) return null;
+  } catch {
+    return null;
+  }
+
+  let entries;
+  try {
+    entries = await readdir(worktreesDir);
+  } catch {
+    return null;
+  }
+
+  const normTargetKey = normalizeWorktreePathKey(targetCanon, platform);
+  for (const entryName of entries) {
+    if (!entryName || entryName === '.' || entryName === '..' || entryName.includes('/') || entryName.includes('\\')) {
+      continue;
+    }
+    const entryDir = pathMod.join(worktreesDir, entryName);
+    let entrySt;
+    try {
+      entrySt = await lstatFn(entryDir);
+    } catch {
+      continue;
+    }
+    if (entrySt.isSymbolicLink() || !entrySt.isDirectory()) continue;
+
+    const gitdirContent = await readSmallRegularFile(pathMod.join(entryDir, 'gitdir'), DOT_GIT_FILE_MAX_BYTES, { lstatFn });
+    if (gitdirContent === null) continue;
+    const rawPtr = gitdirContent.split(/\r?\n/, 1)[0].trim();
+    if (!rawPtr || isUnsafeNetworkOrDevicePath(rawPtr, platform)) continue;
+
+    const resolvedDotGit = pathMod.resolve(entryDir, rawPtr);
+    if (pathMod.basename(resolvedDotGit).toLowerCase() !== '.git') continue;
+    const candidateWtDir = pathMod.dirname(resolvedDotGit);
+    const candidateCanon = await canonicalizePathWithMissingTail(candidateWtDir, { platform, realpathFn: rp });
+    if (!candidateCanon) continue;
+    if (normalizeWorktreePathKey(candidateCanon, platform) !== normTargetKey) continue;
+
+    let branch = null;
+    const headContent = await readSmallRegularFile(pathMod.join(entryDir, 'HEAD'), DOT_GIT_FILE_MAX_BYTES, { lstatFn });
+    if (headContent !== null) {
+      const headLine = headContent.split(/\r?\n/, 1)[0].trim();
+      const m = /^ref:\s*refs\/heads\/(.+)$/.exec(headLine);
+      if (m && m[1]) branch = m[1].trim();
+    }
+    return { entryName, entryDir, branch };
+  }
+  return null;
+}
+
+/**
+ * r371: 定向移除目标工作树在 `<rootReal>/.git/worktrees/<entryName>` 下的残留元数据目录，
+ * 避免全局 `git worktree prune` 误扫同仓其他 prunable 工作树。
+ */
+export async function removePrunableWorktreeMetadata(
+  rootReal,
+  wtPath,
+  { platform = process.platform, realpathFn = null, lstatFn = lstat } = {},
+) {
+  const hit = await findWorktreeMetadataEntry(rootReal, wtPath, { platform, realpathFn, lstatFn });
+  if (!hit) return { found: false, removed: false, entryName: null, branch: null };
+
+  const pathMod = platform === 'win32' ? path.win32 : path.posix;
+  const worktreesDir = pathMod.join(rootReal, '.git', 'worktrees');
+  const normParent = normalizeWorktreePathKey(pathMod.dirname(hit.entryDir), platform);
+  const normContainer = normalizeWorktreePathKey(worktreesDir, platform);
+  if (!normParent || normParent !== normContainer) {
+    throw makeOpError('AUTO_WORKTREE_CLEAN_FAILED', 500, 'target worktree metadata outside .git/worktrees');
+  }
+  const st = await lstatFn(hit.entryDir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw makeOpError('AUTO_WORKTREE_CLEAN_FAILED', 500, 'target worktree metadata entry is not a regular directory');
+  }
+  await rm(hit.entryDir, { recursive: true, force: false });
+  return { found: true, removed: true, entryName: hit.entryName, branch: hit.branch };
+}
+
+export function isSafeManagedBranchRefName(branch, allowedPrefix = 'gui/auto-') {
+  if (typeof branch !== 'string' || !branch) return false;
+  if (allowedPrefix && !branch.startsWith(allowedPrefix)) return false;
+  if (branch.length <= (allowedPrefix ? allowedPrefix.length : 0) || branch.length > 200) return false;
+  if (
+    branch.startsWith('-')
+    || branch.includes('..')
+    || branch.includes('@{')
+    || branch.includes('//')
+    || branch.includes('/.')
+    || branch.includes('.lock/')
+    || branch.endsWith('.')
+    || branch.endsWith('/')
+    || branch.endsWith('.lock')
+  ) {
+    return false;
+  }
+  return !/[\x00-\x1f\x7f\s~^:?*[\]\\]/.test(branch);
+}
+
+function isGitExitCode(err, code) {
+  if (!err || err.killed || err.signal) return false;
+  return err.code === code || err.status === code;
+}
+
+/**
+ * r371: 检查主仓中是否存在指定本地分支（`git -C rootReal show-ref --verify --quiet refs/heads/<branch>`，超时 5000ms）。
+ * 返回 `'exists' | 'missing' | 'unverifiable'`。
+ */
+export async function checkManagedBranchExists(rootReal, branch, {
+  allowedBranchPrefix = 'gui/auto-',
+  signal,
+  timeoutMs = 5000,
+  gitInFn = gitIn,
+} = {}) {
+  if (!isSafeManagedBranchRefName(branch, allowedBranchPrefix)) return 'unverifiable';
+  const cLocaleEnv = { ...process.env, LC_ALL: 'C', LANG: 'C' };
+  try {
+    await gitInFn(rootReal, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], {
+      timeout: timeoutMs,
+      signal,
+      env: cLocaleEnv,
+    });
+    return 'exists';
+  } catch (err) {
+    if (isGitExitCode(err, 1)) return 'missing';
+    return 'unverifiable';
+  }
+}
+
+/**
+ * r371: 校验去重后的受管分支集合是否全部已合入主仓当前 HEAD（超时 5000ms）：
+ * - 对每条受管前缀分支执行 `show-ref --verify --quiet refs/heads/<branch>`（退出码 1 跳过；其余非零/超时归 `unverifiable`）；
+ * - 存在则执行 `merge-base --is-ancestor refs/heads/<branch> HEAD`：
+ *   - 0 放行；
+ *   - 1 归 `dirty_or_ahead`，并跑 `rev-list --count HEAD..refs/heads/<branch>`（失败归 `unverifiable`，0 兜底 1 绝不示 0/0）；
+ *   - 其余非零/超时归 `unverifiable`。
+ */
+export async function verifyManagedBranchesMerged(rootReal, branches, {
+  allowedBranchPrefix = 'gui/auto-',
+  signal,
+  timeoutMs = 5000,
+  gitInFn = gitIn,
+} = {}) {
+  const deduped = [];
+  const seen = new Set();
+  for (const b of Array.isArray(branches) ? branches : []) {
+    if (typeof b !== 'string' || !b) continue;
+    if (allowedBranchPrefix && !b.startsWith(allowedBranchPrefix)) continue;
+    if (seen.has(b)) continue;
+    seen.add(b);
+    deduped.push(b);
+  }
+
+  const verifiedBranches = [];
+  let hasUnmerged = false;
+  let maxAheadVsHead = 0;
+  const cLocaleEnv = { ...process.env, LC_ALL: 'C', LANG: 'C' };
+
+  for (const branch of deduped) {
+    if (!isSafeManagedBranchRefName(branch, allowedBranchPrefix)) {
+      return { status: 'unverifiable', aheadVsHead: null, verifiedBranches: [] };
+    }
+    const existsState = await checkManagedBranchExists(rootReal, branch, {
+      allowedBranchPrefix,
+      signal,
+      timeoutMs,
+      gitInFn,
+    });
+    if (existsState === 'missing') continue;
+    if (existsState !== 'exists') {
+      return { status: 'unverifiable', aheadVsHead: null, verifiedBranches: [] };
+    }
+
+    try {
+      await gitInFn(rootReal, ['merge-base', '--is-ancestor', `refs/heads/${branch}`, 'HEAD'], {
+        timeout: timeoutMs,
+        signal,
+        env: cLocaleEnv,
+      });
+      verifiedBranches.push(branch);
+    } catch (err) {
+      if (!isGitExitCode(err, 1)) {
+        return { status: 'unverifiable', aheadVsHead: null, verifiedBranches: [] };
+      }
+      try {
+        const cnt = await gitInFn(rootReal, ['rev-list', '--count', `HEAD..refs/heads/${branch}`], {
+          timeout: timeoutMs,
+          signal,
+          env: cLocaleEnv,
+        });
+        const parsed = Number.parseInt(String(cnt?.stdout || '').trim(), 10);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+          return { status: 'unverifiable', aheadVsHead: null, verifiedBranches: [] };
+        }
+        const ahead = parsed > 0 ? parsed : 1;
+        if (ahead > maxAheadVsHead) maxAheadVsHead = ahead;
+        hasUnmerged = true;
+      } catch {
+        return { status: 'unverifiable', aheadVsHead: null, verifiedBranches: [] };
+      }
+    }
+  }
+
+  if (hasUnmerged) {
+    return { status: 'dirty_or_ahead', aheadVsHead: Math.max(1, maxAheadVsHead), verifiedBranches };
+  }
+  return { status: 'ok', aheadVsHead: 0, verifiedBranches };
+}
+
+/**
+ * r371: 删除已通过前置校验的受管分支列表（safe=true 用 `-d`，false 用 `-D`）。
+ */
+export async function deleteManagedBranches(rootReal, branches, {
+  safe = true,
+  allowedBranchPrefix = 'gui/auto-',
+  mainBranch: givenMainBranch = null,
+  signal,
+  timeoutMs = 10_000,
+  gitInFn = gitIn,
+} = {}) {
+  const cLocaleEnv = { ...process.env, LC_ALL: 'C', LANG: 'C' };
+  let mainBranch = givenMainBranch;
+  if (mainBranch === null) {
+    try {
+      const sym = await gitInFn(rootReal, ['symbolic-ref', '--short', '-q', 'HEAD'], {
+        timeout: Math.min(timeoutMs, 5000),
+        signal,
+        env: cLocaleEnv,
+      });
+      mainBranch = String(sym?.stdout || '').trim() || null;
+    } catch {
+      mainBranch = null;
+    }
+  }
+
+  const deduped = [];
+  const seen = new Set();
+  for (const b of Array.isArray(branches) ? branches : []) {
+    if (typeof b !== 'string' || !b) continue;
+    if (allowedBranchPrefix && !b.startsWith(allowedBranchPrefix)) continue;
+    if (!isSafeManagedBranchRefName(b, allowedBranchPrefix)) continue;
+    if (seen.has(b)) continue;
+    seen.add(b);
+    deduped.push(b);
+  }
+
+  const deletedBranches = [];
+  const errors = [];
+  const flag = safe ? '-d' : '-D';
+
+  for (const b of deduped) {
+    if (mainBranch && b === mainBranch) {
+      errors.push({ branch: b, error: 'refusing to delete main worktree checked-out branch' });
+      continue;
+    }
+    try {
+      await gitInFn(rootReal, ['branch', flag, '--', b], {
+        timeout: timeoutMs,
+        signal,
+        env: cLocaleEnv,
+      });
+      deletedBranches.push(b);
+    } catch (err) {
+      errors.push({ branch: b, error: err?.stderr || err?.message || 'branch delete failed' });
+    }
+  }
+
+  return { deletedBranches, errors };
 }
 
 /**
@@ -1032,7 +1394,9 @@ export async function removeManagedWorktree({
   wtPath,
   force = false,
   deleteBranch = false,
+  safeDeleteBranch = false,
   allowedBranchPrefix = null,
+  branchesToDelete = null,
   listedEntry = null,
   mainBranch: givenMainBranch = null,
   signal,
@@ -1095,17 +1459,25 @@ export async function removeManagedWorktree({
 
   let branchDeleted = false;
   let branchError = null;
-  if (deleteBranch && branch) {
-    if (mainBranch && branch === mainBranch) {
-      branchError = `拒绝删除主工作树当前所在分支: ${branch}`;
-    } else if (typeof allowedBranchPrefix === 'string' && allowedBranchPrefix && !branch.startsWith(allowedBranchPrefix)) {
-      branchError = `refusing to delete branch outside allowed prefix: ${branch}`;
-    } else {
-      try {
-        await gitIn(root, ['branch', '-D', '--', branch], { timeout: 10_000, signal, env: cLocaleEnv });
-        branchDeleted = true;
-      } catch (e) {
-        branchError = e.stderr || e.message;
+  if (deleteBranch) {
+    const targets = Array.isArray(branchesToDelete)
+      ? [...new Set(branchesToDelete.filter((b) => typeof b === 'string' && b))]
+      : (branch ? [branch] : []);
+    const flag = safeDeleteBranch ? '-d' : '-D';
+    for (const targetBranch of targets) {
+      if (mainBranch && targetBranch === mainBranch) {
+        branchError = `拒绝删除主工作树当前所在分支: ${targetBranch}`;
+      } else if (typeof allowedBranchPrefix === 'string' && allowedBranchPrefix && !targetBranch.startsWith(allowedBranchPrefix)) {
+        branchError = `refusing to delete branch outside allowed prefix: ${targetBranch}`;
+      } else if (!isSafeManagedBranchRefName(targetBranch, typeof allowedBranchPrefix === 'string' ? allowedBranchPrefix : '')) {
+        branchError = `refusing to delete unsafe branch ref: ${targetBranch}`;
+      } else {
+        try {
+          await gitIn(root, ['branch', flag, '--', targetBranch], { timeout: 10_000, signal, env: cLocaleEnv });
+          branchDeleted = true;
+        } catch (e) {
+          branchError = e.stderr || e.message;
+        }
       }
     }
   }

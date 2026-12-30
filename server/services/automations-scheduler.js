@@ -383,6 +383,18 @@ export function isTaskRunning(taskId) {
   return runningTaskIds.has(taskId);
 }
 
+/**
+ * r371: 只读判断指定 runId 当前是否处于活跃运行态（覆盖 launching / fifoQueue / executing / activeRuns）。
+ */
+export function isRunActive(runId) {
+  if (typeof runId !== 'string' || !runId) return false;
+  if (launchingRuns.has(runId)) return true;
+  if (executingRunIds.has(runId)) return true;
+  if (fifoQueue.some((item) => item.runId === runId)) return true;
+  if (getActiveRunContext(runId) !== null) return true;
+  return false;
+}
+
 export function getRunningRunIdForTask(taskId) {
   for (const entry of launchingRuns.values()) {
     if (entry.taskId === taskId) return entry.runId;
