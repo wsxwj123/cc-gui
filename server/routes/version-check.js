@@ -716,33 +716,162 @@ async function readSystemProxy() {
 // (代理软件已关但系统设置没还原),读到不等于能用 —— 先探活再采用。
 // 纯函数抽出供单测(export 仅为可单测)。
 export function probeTcp(host, port, timeout = 400) {
+  const cleanHost = String(host || '').replace(/^\[|\]$/g, '');
   return new Promise((resolve) => {
-    const sock = createConnection({ host, port, timeout });
+    const sock = createConnection({ host: cleanHost, port, timeout });
     sock.on('connect', () => { sock.destroy(); resolve(true); });
     sock.on('error', () => { sock.destroy(); resolve(false); });
     sock.on('timeout', () => { sock.destroy(); resolve(false); });
   });
 }
 
-export async function detectLocalProxy({ readSystem = readSystemProxy, baseEnv = process.env } = {}) { // export:skills.js 直连 GitHub 失败时回落代理用
-  // 用户已显式配置的优先(server 进程自己的 env)。显式配置信任优先,不探活(既有语义)。
-  const envProxy = baseEnv.HTTPS_PROXY || baseEnv.https_proxy || baseEnv.HTTP_PROXY || baseEnv.http_proxy;
-  if (envProxy) return envProxy;
-  // r14-2:先读【系统代理设置】—— 用户"开了系统代理但不是 TUN"时,Node 的 fetch 不认它,
-  // 而端口探测又可能因端口非常见而落空。mac 用 scutil --proxy,Windows 读注册表。
-  // r26-C2:读到必须先探活 —— 残留的死代理(代理软件已退、设置没还原)直接采用会让
-  // 更新命令全部走死代理(用户看到「更新卡死」)。不通 → 落到端口探测 → 再不通直连。
-  // readSystem 可注入(单测 mock;本机造不出确定的「系统代理死端口」)。
-  const sys = await readSystem().catch(() => null);
-  if (sys) {
-    try {
-      const u = new URL(sys);
-      if (await probeTcp(u.hostname, Number(u.port) || 8080)) return sys;
-    } catch { /* 代理解析失败同样不落,继续端口探测 */ }
+function sendRawHttpProbe(host, port, payload, timeoutMs = 500) {
+  const cleanHost = String(host || '').replace(/^\[|\]$/g, '');
+  return new Promise((resolve) => {
+    let settled = false;
+    let buf = '';
+    const sock = createConnection({ host: cleanHost, port });
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch {}
+      resolve(val);
+    };
+    const timer = setTimeout(() => done(buf), timeoutMs);
+    sock.on('connect', () => {
+      try { sock.write(payload); } catch { done(''); }
+    });
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('latin1');
+      if (buf.includes('\r\n\r\n') || buf.length >= 4096) done(buf);
+    });
+    sock.on('end', () => done(buf));
+    sock.on('close', () => done(buf));
+    sock.on('error', () => done(''));
+  });
+}
+
+/**
+ * r360: 零外网转发 HTTP 代理协议探针（实验 7 实证）：
+ * - 发送 origin-form `GET / HTTP/1.1`（绝不触发代理外网转发与 DNS）；
+ * - 显式系统/环境代理（requireProxySignal=false）确认首行匹配 HTTP/1.x 即通过；
+ * - 常用端口盲扫（requireProxySignal=true）仅在返回 400/403/405/407/501/502 或含 Proxy-Authenticate/Proxy-Agent 头时直认；
+ *   遇 2xx/3xx/404（疑似本地普通 Web 服务如 Jupyter）追发 `CONNECT 127.0.0.1:0` 复核，仅认 200/407。
+ */
+export async function probeHttpProxyProtocol(host, port, { timeoutMs = 500, requireProxySignal = false } = {}) {
+  const numPort = Number(port);
+  if (!host || !Number.isInteger(numPort) || numPort < 1 || numPort > 65535) return false;
+  const rawGet = await sendRawHttpProbe(
+    host,
+    numPort,
+    'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n',
+    timeoutMs,
+  );
+  const firstLine = rawGet.split(/\r?\n/, 1)[0] || '';
+  const m = firstLine.match(/^HTTP\/1\.[01]\s+(\d{3})\b/);
+  if (!m) return false;
+  if (!requireProxySignal) return true;
+  const code = Number(m[1]);
+  if (
+    code === 400 || code === 403 || code === 405 || code === 407 || code === 501 || code === 502
+    || /^Proxy-(?:Authenticate|Agent)\s*:/im.test(rawGet)
+  ) {
+    return true;
   }
-  const hits = await Promise.all(COMMON_PROXY_PORTS.map(async (port) => (await probeTcp('127.0.0.1', port, 300)) ? port : null));
-  const port = hits.find(Boolean);
-  return port ? `http://127.0.0.1:${port}` : null;
+  if ((code >= 200 && code < 400) || code === 404) {
+    const rawConn = await sendRawHttpProbe(
+      host,
+      numPort,
+      'CONNECT 127.0.0.1:0 HTTP/1.1\r\nHost: 127.0.0.1:0\r\nConnection: close\r\n\r\n',
+      timeoutMs,
+    );
+    const cm = (rawConn.split(/\r?\n/, 1)[0] || '').match(/^HTTP\/1\.[01]\s+(\d{3})\b/);
+    if (!cm) return false;
+    const cCode = Number(cm[1]);
+    return cCode === 200 || cCode === 407;
+  }
+  return false;
+}
+
+const LOCAL_PROXY_CACHE_TTL_MS = 20_000;
+const LOCAL_PROXY_DETECT_BUDGET_MS = 2_000;
+let _localProxyCache = null; // { at, value } —— 仅缓存「系统代理 + 常用端口探测」，绝不缓存 baseEnv
+let _localProxyInflight = null;
+
+export function clearLocalProxyCache() {
+  _localProxyCache = null;
+  _localProxyInflight = null;
+}
+
+async function probeSystemAndPortsOnce({ readSystem, probeHttp, ports }) {
+  const sysTask = (async () => {
+    const sys = await readSystem().catch(() => null);
+    if (!sys) return null;
+    try {
+      const u = new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(sys) ? sys : `http://${sys}`);
+      if (!u.hostname) return null;
+      const host = u.hostname.replace(/^\[|\]$/g, '');
+      const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 8080);
+      const ok = await probeHttp(host, port, { timeoutMs: 500, requireProxySignal: false });
+      return ok ? sys : null;
+    } catch {
+      return null;
+    }
+  })();
+
+  const portTasks = ports.map(async (port) => {
+    const ok = await probeHttp('127.0.0.1', port, { timeoutMs: 500, requireProxySignal: true }).catch(() => false);
+    return ok ? `http://127.0.0.1:${port}` : null;
+  });
+
+  let timer = null;
+  try {
+    const allPromise = Promise.all([sysTask, ...portTasks]);
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), LOCAL_PROXY_DETECT_BUDGET_MS);
+    });
+    const results = await Promise.race([allPromise, timeoutPromise]);
+    if (!Array.isArray(results)) return null;
+    // 固定优先级顺序：系统代理 > 常用候选端口数组顺序，消除并发竞态抖动
+    for (const hit of results) {
+      if (hit) return hit;
+    }
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function detectLocalProxy({
+  readSystem = readSystemProxy,
+  baseEnv = process.env,
+  forceRefresh = false,
+  probeHttp = probeHttpProxyProtocol,
+  ports = COMMON_PROXY_PORTS,
+} = {}) { // export:skills.js / mcp-network-env.js 复用
+  // 环境变量永远实时读取，绝不进 20s 缓存
+  const envProxy = baseEnv?.HTTPS_PROXY || baseEnv?.https_proxy || baseEnv?.HTTP_PROXY || baseEnv?.http_proxy;
+  if (envProxy) return envProxy;
+
+  const useCache = !forceRefresh && readSystem === readSystemProxy && probeHttp === probeHttpProxyProtocol && ports === COMMON_PROXY_PORTS;
+  if (useCache && _localProxyCache && (Date.now() - _localProxyCache.at) < LOCAL_PROXY_CACHE_TTL_MS) {
+    return _localProxyCache.value;
+  }
+  if (useCache && _localProxyInflight) {
+    return _localProxyInflight;
+  }
+
+  const run = probeSystemAndPortsOnce({ readSystem, probeHttp, ports });
+  if (!useCache) return run;
+  _localProxyInflight = run;
+  try {
+    const val = await run;
+    _localProxyCache = { at: Date.now(), value: val };
+    return val;
+  } finally {
+    if (_localProxyInflight === run) _localProxyInflight = null;
+  }
 }
 
 // 「只对回环地址判死」判据(论证见下方 liveProxy)。host 需已剥 IPv6 字面量的方括号。

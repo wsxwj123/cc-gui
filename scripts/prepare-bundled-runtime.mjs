@@ -9,6 +9,7 @@
 //   - --only 写入 .partial 并移除旧清单；--verify-only 零网络零修改严格校验
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { spawn, spawnSync } from 'node:child_process';
@@ -33,6 +34,7 @@ const DEFAULT_OUT_DIR = path.join(REPO_ROOT, 'vendor', 'bundled-runtime');
 const ENTITLEMENTS_NODE_PLIST = path.join(REPO_ROOT, 'src-tauri', 'entitlements-node.plist');
 
 const MAX_MANIFEST_BYTES = 1024 * 1024;
+const WRAPPER_FORMAT_VERSION = 2;
 const MAX_REDIRECT_HOPS = 5;
 const DOWNLOAD_TIMEOUT_MS = 180_000;
 const DOWNLOAD_RETRIES = 4;
@@ -190,6 +192,7 @@ function parseCliArgs(argv) {
     only: null,
     mirrorFirst: false,
     verifyOnly: false,
+    smoke: false,
     offline: false,
     force: false,
     cacheDir: DEFAULT_CACHE_DIR,
@@ -223,6 +226,8 @@ function parseCliArgs(argv) {
       opts.mirrorFirst = true;
     } else if (arg === '--verify-only') {
       opts.verifyOnly = true;
+    } else if (arg === '--smoke') {
+      opts.smoke = true;
     } else if (arg === '--offline') {
       opts.offline = true;
     } else if (arg === '--force') {
@@ -1084,6 +1089,36 @@ function copyTree(src, dst) {
   fs.chmodSync(dst, lst.mode & 0o777);
 }
 
+export function unixNpmWrapperContent(toolName) {
+  return [
+    '#!/bin/sh',
+    'set -e',
+    'DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
+    'PATH="$DIR${PATH:+:$PATH}"',
+    'export PATH',
+    `exec "$DIR/node" "$DIR/../lib/node_modules/npm/bin/${toolName}-cli.js" "$@"`,
+    '',
+  ].join('\n');
+}
+
+function materializeUnixNpmWrappers(stageDir, { forceBoth = false } = {}) {
+  const stageBin = path.join(stageDir, 'bin');
+  const npmBinDir = path.join(stageDir, 'lib', 'node_modules', 'npm', 'bin');
+  fs.mkdirSync(stageBin, { recursive: true });
+  for (const stale of ['corepack']) {
+    try { fs.rmSync(path.join(stageBin, stale), { force: true }); } catch {}
+  }
+  try { fs.rmSync(path.join(stageDir, 'lib', 'node_modules', 'corepack'), { recursive: true, force: true }); } catch {}
+  for (const entryName of ['npm', 'npx']) {
+    const cliFile = path.join(npmBinDir, `${entryName}-cli.js`);
+    if (!forceBoth && !fs.existsSync(cliFile)) continue;
+    const wrapperPath = path.join(stageBin, entryName);
+    try { fs.rmSync(wrapperPath, { force: true }); } catch {}
+    fs.writeFileSync(wrapperPath, unixNpmWrapperContent(entryName), { encoding: 'utf8', mode: 0o755 });
+    fs.chmodSync(wrapperPath, 0o755);
+  }
+}
+
 function integrateExtractedTool(extractedDir, stageDir, tool, targetPlatform) {
   const win = targetPlatform === 'win32';
   const layout = tool.layout;
@@ -1112,6 +1147,9 @@ function integrateExtractedTool(extractedDir, stageDir, tool, targetPlatform) {
         const p = path.join(root, sub);
         if (fs.existsSync(p)) copyTree(p, path.join(stageDir, sub));
       }
+      // r360: 非 Windows 用 0755 实体 #!/bin/sh 包装脚本替代 bin/npm、bin/npx 相对软链，
+      // 免疫 Tauri bundle.resources 解引用拷贝与上级 package.json {"type":"module"} 污染，并移除无用 corepack。
+      materializeUnixNpmWrappers(stageDir, { forceBoth: true });
     }
     const lic = path.join(root, 'LICENSE');
     if (fs.existsSync(lic)) {
@@ -1155,6 +1193,9 @@ function integrateExtractedTool(extractedDir, stageDir, tool, targetPlatform) {
 
   // 默认：保留归档内相对结构（适用于已按 bin/...、licenses/... 组织好的归档）
   copyTree(extractedDir, stageDir);
+  if (!win && tool.name === 'node') {
+    materializeUnixNpmWrappers(stageDir, { forceBoth: false });
+  }
 }
 
 function signMacBinaries(stageDir, targetPlatform, signedMode) {
@@ -1231,25 +1272,122 @@ export function runPostSignSmokeTests(stageDir, tools, target) {
   }
 }
 
-function isAllowedNpmRelativeSymlink(stageReal, relPath, fullPath, targetPlatform) {
+export function validateUnixNpmWrapper(stageReal, relPath, fullPath, targetPlatform) {
   if (targetPlatform === 'win32') return null;
   if (relPath !== 'bin/npm' && relPath !== 'bin/npx') return null;
-  const linkRaw = fs.readlinkSync(fullPath);
-  if (!linkRaw || path.isAbsolute(linkRaw) || CTRL_CHAR_RE.test(linkRaw)) {
-    throw new FatalContractError(`npm/npx 符号链必须为相对路径: ${relPath} -> ${linkRaw}`);
+  const entryName = path.basename(relPath);
+  let lst;
+  try {
+    lst = fs.lstatSync(fullPath);
+  } catch {
+    throw new FatalContractError(`受管 npm/npx 包装脚本缺失: ${relPath}`);
   }
-  const npmBinReal = fs.realpathSync(path.join(stageReal, 'lib', 'node_modules', 'npm', 'bin'));
-  const targetReal = fs.realpathSync(fullPath);
-  const relToNpmBin = path.relative(npmBinReal, targetReal);
-  const relToStage = path.relative(stageReal, targetReal);
-  if (!relToNpmBin || relToNpmBin.startsWith('..') || path.isAbsolute(relToNpmBin) || relToStage.startsWith('..') || path.isAbsolute(relToStage)) {
-    throw new FatalContractError(`npm/npx 符号链越界逃逸: ${relPath} -> ${targetReal}`);
+  if (lst.isSymbolicLink()) {
+    throw new FatalContractError(`非 Windows 随包入口禁止使用符号链，须为实体 #!/bin/sh 包装脚本: ${relPath}`);
   }
-  const targetSt = fs.lstatSync(targetReal);
-  if (!targetSt.isFile() || (targetSt.mode & 0o111) === 0) {
-    throw new FatalContractError(`npm/npx 符号链目标必须为可执行普通文件: ${relPath} -> ${targetReal}`);
+  if (!lst.isFile() || lst.size <= 0) {
+    throw new FatalContractError(`受管 npm/npx 包装脚本必须是非空普通文件: ${relPath}`);
   }
-  return { name: path.basename(targetReal), size: targetSt.size, sha256: sha256File(targetReal) };
+  if (process.platform !== 'win32' && (lst.mode & 0o111) === 0) {
+    throw new FatalContractError(`受管 npm/npx 包装脚本缺少执行权限位: ${relPath}`);
+  }
+  const head = fs.readFileSync(fullPath, 'utf8').slice(0, 4096);
+  if (/require\s*\(\s*['"]\.\.\/lib\/cli\.js['"]\s*\)/.test(head)) {
+    throw new FatalContractError(`检测到被解引用损坏的 npm/npx 残骸（含 require('../lib/cli.js')）: ${relPath}`);
+  }
+  if (!/^#!\/bin\/sh(?:\r?\n|$)/.test(head)) {
+    throw new FatalContractError(`受管 npm/npx 入口首行必须为 #!/bin/sh 包装脚本: ${relPath}`);
+  }
+  const expectedCliRel = `../lib/node_modules/npm/bin/${entryName}-cli.js`;
+  if (!head.includes(expectedCliRel)) {
+    throw new FatalContractError(`受管 npm/npx 包装脚本未指向 ${expectedCliRel}: ${relPath}`);
+  }
+
+  const npmBinDir = path.join(stageReal, 'lib', 'node_modules', 'npm', 'bin');
+  assertNoSymlinkChain(npmBinDir, 'npm bin 目录');
+  const cliPath = path.join(npmBinDir, `${entryName}-cli.js`);
+  let cliSt;
+  try {
+    cliSt = fs.lstatSync(cliPath);
+  } catch {
+    throw new FatalContractError(`缺少底层 npm 入口文件: lib/node_modules/npm/bin/${entryName}-cli.js`);
+  }
+  if (cliSt.isSymbolicLink() || !cliSt.isFile() || cliSt.size <= 0) {
+    throw new FatalContractError(`底层 npm 入口必须为非空普通文件且非符号链: lib/node_modules/npm/bin/${entryName}-cli.js`);
+  }
+  const cliReal = fs.realpathSync(cliPath);
+  const relToStage = path.relative(stageReal, cliReal);
+  if (!relToStage || relToStage.startsWith('..') || path.isAbsolute(relToStage)) {
+    throw new FatalContractError(`底层 npm 入口越界逃逸: ${cliReal}`);
+  }
+  return { name: `${entryName}-cli.js`, size: cliSt.size, sha256: sha256File(cliReal) };
+}
+
+export function runVerifySmokeTests(outReal, manifest) {
+  const hostTarget = `${process.platform}-${process.arch}`;
+  if (manifest.target !== hostTarget) {
+    throw new FatalContractError(`--smoke 目标平台 (${manifest.target}) 与当前宿主 (${hostTarget}) 不一致`);
+  }
+  const isWin = process.platform === 'win32';
+  const requiredEntries = [];
+  if (manifest.tools && typeof manifest.tools === 'object') {
+    if (Object.hasOwn(manifest.tools, 'node')) {
+      requiredEntries.push(
+        isWin ? 'bin/node.exe' : 'bin/node',
+        isWin ? 'bin/npm.cmd' : 'bin/npm',
+        isWin ? 'bin/npx.cmd' : 'bin/npx',
+      );
+    }
+    if (Object.hasOwn(manifest.tools, 'uv')) {
+      requiredEntries.push(
+        isWin ? 'bin/uv.exe' : 'bin/uv',
+        isWin ? 'bin/uvx.exe' : 'bin/uvx',
+      );
+    }
+  }
+  if (requiredEntries.length === 0) {
+    for (const f of manifest.files || []) {
+      if (f.executable && f.path.startsWith('bin/')) requiredEntries.push(f.path);
+    }
+  }
+  const smokeEnv = isWin
+    ? {
+      SystemRoot: process.env.SystemRoot || 'C:\\Windows',
+      ComSpec: process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe',
+      TEMP: process.env.TEMP || os.tmpdir(),
+      TMP: process.env.TMP || os.tmpdir(),
+      USERPROFILE: process.env.USERPROFILE || os.homedir(),
+      PATH: `${path.join(outReal, 'bin')};${process.env.SystemRoot || 'C:\\Windows'}\\System32`,
+      UV_NO_PROGRESS: '1',
+      NO_UPDATE_NOTIFIER: '1',
+      DISABLE_AUTOUPDATER: '1',
+    }
+    : {
+      PATH: '/usr/bin:/bin',
+      HOME: process.env.HOME || os.tmpdir(),
+      TMPDIR: process.env.TMPDIR || os.tmpdir(),
+      UV_NO_PROGRESS: '1',
+      NO_UPDATE_NOTIFIER: '1',
+      DISABLE_AUTOUPDATER: '1',
+    };
+  for (const rel of requiredEntries) {
+    const full = path.join(outReal, ...rel.split('/'));
+    if (!fs.existsSync(full)) {
+      throw new FatalContractError(`--smoke 缺少必需可执行入口: ${rel}`);
+    }
+    const res = isWin && /\.(cmd|bat)$/i.test(full)
+      ? spawnSync(smokeEnv.ComSpec, ['/d', '/s', '/c', `"${full}" --version`], {
+        encoding: 'utf8', timeout: 15_000, env: smokeEnv, windowsHide: true, windowsVerbatimArguments: true,
+      })
+      : spawnSync(full, ['--version'], {
+        encoding: 'utf8', timeout: 15_000, env: smokeEnv, windowsHide: true,
+      });
+    if (res.error || res.status !== 0) {
+      throw new FatalContractError(
+        `--smoke 烟测失败 (${rel} --version, exit=${res.status}): ${res.error?.message || (res.stderr || res.stdout || '').trim()}`,
+      );
+    }
+  }
 }
 
 function writeThirdPartyNotices(stageDir, tools) {
@@ -1300,17 +1438,17 @@ export function collectManagedFiles(stageDir, tools, targetPlatform = process.pl
     const full = path.join(stageReal, ...rel.split('/'));
     const lst = fs.lstatSync(full);
     if (lst.isSymbolicLink()) {
-      // F1: macOS/Linux 官方 Node 包 bin/npm、bin/npx 为指向 ../lib/node_modules/npm/bin/ 的包内相对软链；
-      // 校验实体目标安全并记录哈希至 manifest.tools.node.npmEntries，不写入 manifest.files（保持不含 node_modules/npm/ 契约）。
-      const npmMeta = isAllowedNpmRelativeSymlink(stageReal, rel, full, targetPlatform);
-      if (npmMeta) {
-        npmEntries[path.basename(rel)] = npmMeta;
-        continue;
-      }
       throw new FatalContractError(`受管文件必须是普通文件且非符号链: ${rel}`);
     }
     if (!lst.isFile()) {
       throw new FatalContractError(`受管文件必须是普通文件: ${rel}`);
+    }
+    // r360: 非 Windows 的 bin/npm、bin/npx 严格要求为实体 #!/bin/sh 包装脚本，
+    // 同步核验底层 lib/node_modules/npm/bin/{npm,npx}-cli.js 哈希至 manifest.tools.node.npmEntries，
+    // 并将包装脚本自身写入 manifest.files（仍不含 node_modules/npm/ 附属小文件）。
+    if (targetPlatform !== 'win32' && (rel === 'bin/npm' || rel === 'bin/npx')) {
+      const npmMeta = validateUnixNpmWrapper(stageReal, rel, full, targetPlatform);
+      if (npmMeta) npmEntries[path.basename(rel)] = npmMeta;
     }
     const executable = rel.startsWith('bin/') || rel.endsWith('.exe');
     if (process.platform !== 'win32' && targetPlatform !== 'win32' && executable && (lst.mode & 0o111) === 0 && !rel.endsWith('.js')) {
@@ -1329,7 +1467,7 @@ export function collectManagedFiles(stageDir, tools, targetPlatform = process.pl
 function computeLockTargetSha256(tools) {
   const ordered = {};
   for (const k of Object.keys(tools).sort()) ordered[k] = tools[k];
-  return sha256Buffer(Buffer.from(JSON.stringify(ordered), 'utf8'));
+  return sha256Buffer(Buffer.from(JSON.stringify({ wrapperFormatVersion: WRAPPER_FORMAT_VERSION, tools: ordered }), 'utf8'));
 }
 
 function buildManifest(stageDir, target, tools, signatureMode, targetPlatform) {
@@ -1430,10 +1568,20 @@ function verifyOnly(opts) {
     throw new FatalContractError(`清单 files 数组缺失或为空`);
   }
 
-  // F1: 若清单记录了 node.npmEntries（macOS/Linux bin/npm、bin/npx 相对软链），独立验核其指向与实体哈希
+  const targetPlatform = manifest.target.startsWith('win32-') ? 'win32' : 'darwin';
+  if (targetPlatform !== 'win32') {
+    const corepackPath = path.join(outReal, 'bin', 'corepack');
+    let hasCorepack = false;
+    try { fs.lstatSync(corepackPath); hasCorepack = true; } catch {}
+    if (hasCorepack) {
+      throw new FatalContractError('非 Windows 随包运行时禁止残留无用入口 bin/corepack');
+    }
+  }
+
+  // r360: 若清单记录了 node.npmEntries，严格校验非 Windows bin/npm、bin/npx 为实体 #!/bin/sh 包装脚本且底层 cli.js 实体哈希吻合
+  const checkedNpmWrappers = new Set();
   const nodeMeta = manifest.tools && typeof manifest.tools === 'object' ? manifest.tools.node : null;
   if (nodeMeta && nodeMeta.npmEntries && typeof nodeMeta.npmEntries === 'object' && !Array.isArray(nodeMeta.npmEntries)) {
-    assertNoSymlinkChain(path.join(outReal, 'lib', 'node_modules', 'npm', 'bin'), 'npm bin 目录');
     for (const [entryName, expected] of Object.entries(nodeMeta.npmEntries)) {
       if (entryName !== 'npm' && entryName !== 'npx') {
         throw new FatalContractError(`清单 npmEntries 含非法入口名: ${entryName}`);
@@ -1449,16 +1597,17 @@ function verifyOnly(opts) {
       ) {
         throw new FatalContractError(`清单 npmEntries.${entryName} 格式非法`);
       }
-      const linkPath = path.join(outReal, 'bin', entryName);
-      const checked = isAllowedNpmRelativeSymlink(outReal, `bin/${entryName}`, linkPath, manifest.target.startsWith('win32-') ? 'win32' : 'darwin');
+      const wrapperPath = path.join(outReal, 'bin', entryName);
+      const checked = validateUnixNpmWrapper(outReal, `bin/${entryName}`, wrapperPath, targetPlatform);
       if (
         !checked
         || checked.size !== expected.size
         || checked.sha256 !== expected.sha256
         || (expected.name !== undefined && checked.name !== expected.name)
       ) {
-        throw new FatalContractError(`npm 入口符号链实体校验失败: bin/${entryName}`);
+        throw new FatalContractError(`npm 包装脚本或底层入口校验失败: bin/${entryName}`);
       }
+      checkedNpmWrappers.add(`bin/${entryName}`);
     }
   }
 
@@ -1495,9 +1644,32 @@ function verifyOnly(opts) {
     if (process.platform !== 'win32' && f.executable && (fst.mode & 0o111) === 0) {
       throw new FatalContractError(`受管可执行文件缺失执行权限位: ${f.path}`);
     }
+    if (targetPlatform !== 'win32' && (f.path === 'bin/npm' || f.path === 'bin/npx') && !checkedNpmWrappers.has(f.path)) {
+      validateUnixNpmWrapper(outReal, f.path, full, targetPlatform);
+      checkedNpmWrappers.add(f.path);
+    }
+  }
+
+  // 防遗漏：若非 Windows 含 node 工具且磁盘上存在 bin/npm 或 bin/npx（哪怕旧清单未写入 files/npmEntries），同样强制拒符号链与解引用残骸
+  if (targetPlatform !== 'win32' && nodeMeta) {
+    for (const entryName of ['npm', 'npx']) {
+      const rel = `bin/${entryName}`;
+      if (checkedNpmWrappers.has(rel)) continue;
+      const full = path.join(outReal, 'bin', entryName);
+      let exists = false;
+      try { fs.lstatSync(full); exists = true; } catch {}
+      if (exists) {
+        validateUnixNpmWrapper(outReal, rel, full, targetPlatform);
+      }
+    }
   }
 
   checkNoEscapingSymlinks(outReal, outReal);
+  if (opts.smoke) {
+    runVerifySmokeTests(outReal, manifest);
+    process.stdout.write(`✓ verify-only + smoke 通过: ${opts.outDir} (${manifest.files.length} 个受管文件, signatureMode=${manifest.signatureMode})\n`);
+    return;
+  }
   process.stdout.write(`✓ verify-only 通过: ${opts.outDir} (${manifest.files.length} 个受管文件, signatureMode=${manifest.signatureMode})\n`);
 }
 

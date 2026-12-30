@@ -121,7 +121,7 @@ jobs:
           fi
           BUNDLED_RT="$APP/Contents/Resources/_up_/vendor/bundled-runtime"
           test -d "$BUNDLED_RT"
-          node scripts/prepare-bundled-runtime.mjs --verify-only --out-dir "$BUNDLED_RT"
+          node scripts/prepare-bundled-runtime.mjs --verify-only --smoke --out-dir "$BUNDLED_RT"
           BUNDLED_NODE="$BUNDLED_RT/bin/node"
           PTY_MOD="$APP/Contents/Resources/_up_/node_modules/node-pty"
           if [ -x "$BUNDLED_NODE" ] && [ -d "$PTY_MOD" ]; then

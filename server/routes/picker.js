@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { platform, homedir } from 'os';
+import { isTunnelRestrictedRead } from '../services/local-only-gate.js';
 
 const execFileP = promisify(execFile);
 const router = Router();
@@ -16,6 +17,9 @@ const router = Router();
  * running under a GUI session (not headless / SSH) for the dialog to appear.
  */
 router.post('/pick-directory', async (req, res) => {
+  if (isTunnelRestrictedRead(req)) {
+    return res.status(403).json({ ok: false, code: 'LOCAL_ONLY', error: '该功能仅限电脑本机操作，公网受限访问已拦截' });
+  }
   // Windows — PowerShell + .NET WinForms FolderBrowserDialog.
   if (platform() === 'win32') {
     const promptText = String(req.body?.prompt || '选择工作区目录');

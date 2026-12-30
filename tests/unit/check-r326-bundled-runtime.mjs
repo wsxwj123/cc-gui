@@ -21,6 +21,7 @@ import {
   parsePaxRecords,
   parseTarOctal,
   runPostSignSmokeTests,
+  unixNpmWrapperContent,
   verifyBinaryArch,
 } from '../../scripts/prepare-bundled-runtime.mjs';
 import {
@@ -186,8 +187,9 @@ withTmp('anchor', (tmp) => {
   const nodeBuf = Buffer.from('#!/bin/sh\necho v22.24.0\n');
   const npmCli = Buffer.from('#!/usr/bin/env node\n');
   fs.writeFileSync(path.join(rtDir, 'bin', 'node'), nodeBuf, { mode: 0o755 });
+  fs.writeFileSync(path.join(rtDir, 'bin', 'npm'), unixNpmWrapperContent('npm'), { mode: 0o755 });
   fs.writeFileSync(path.join(rtDir, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'), npmCli, { mode: 0o755 });
-  fs.symlinkSync('../lib/node_modules/npm/bin/npm-cli.js', path.join(rtDir, 'bin', 'npm'));
+  fs.symlinkSync('../lib/node_modules/npm/bin/npm-cli.js', path.join(rtDir, 'bin', 'npm-link'));
 
   const manifest = {
     schemaVersion: 1,
@@ -207,13 +209,13 @@ withTmp('anchor', (tmp) => {
   const mOk = readAndValidateManifest(anchor, ['_up_', 'vendor', 'bundled-runtime']);
   assert.equal(mOk.ok, true);
 
-  // 包内相对 npm 软链允许
+  // 包内相对软链在 verifyPathChainFromAnchor 显式授权时放行
   if (process.platform !== 'win32') {
-    const npmCheck = verifyPathChainFromAnchor(anchor, ['_up_', 'vendor', 'bundled-runtime', 'bin', 'npm'], {
+    const npmCheck = verifyPathChainFromAnchor(anchor, ['_up_', 'vendor', 'bundled-runtime', 'bin', 'npm-link'], {
       allowTerminalRelativeSymlinkRoot: path.join(rtDir, 'lib', 'node_modules', 'npm'),
       expectExecutable: true,
     });
-    assert.equal(npmCheck.ok, true, '包内相对软链 npm 应放行');
+    assert.equal(npmCheck.ok, true, '包内相对软链 npm-link 应放行');
 
     // 越界软链必须拒绝
     fs.symlinkSync('/etc/hosts', path.join(rtDir, 'bin', 'evil'));
@@ -331,18 +333,19 @@ withTmp('ws-hijack', (tmp) => {
 });
 
 // ── 5. R1 回归单测（F1/F2/F3/F5/F6/M4/M7） ─────────────────────────────────
-// [F1] macOS bin/npm、bin/npx 相对软链打包与 --verify-only（manifest.files 绝不含 node_modules/npm/）
+// [F1 / r360] macOS bin/npm、bin/npx 实体 #!/bin/sh 包装脚本打包与 --verify-only（拒软链、解引用残骸与篡改 cli.js）
 if (process.platform !== 'win32') {
-  withTmp('f1-npm-link', (tmp) => {
+  withTmp('f1-npm-wrapper', (tmp) => {
     const stage = path.join(tmp, 'stage');
     fs.mkdirSync(path.join(stage, 'bin'), { recursive: true });
     fs.mkdirSync(path.join(stage, 'lib', 'node_modules', 'npm', 'bin'), { recursive: true });
     fs.mkdirSync(path.join(stage, 'licenses'), { recursive: true });
     const nodeContent = Buffer.from('#!/bin/sh\necho v22.24.0\n');
     const npmCli = Buffer.from('#!/usr/bin/env node\nconsole.log("10.9.9");\n');
+    const npmWrapper = unixNpmWrapperContent('npm');
     fs.writeFileSync(path.join(stage, 'bin', 'node'), nodeContent, { mode: 0o755 });
     fs.writeFileSync(path.join(stage, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'), npmCli, { mode: 0o755 });
-    fs.symlinkSync('../lib/node_modules/npm/bin/npm-cli.js', path.join(stage, 'bin', 'npm'));
+    fs.writeFileSync(path.join(stage, 'bin', 'npm'), npmWrapper, { mode: 0o755 });
     fs.writeFileSync(path.join(stage, 'licenses', 'THIRD_PARTY_RUNTIME_NOTICES.md'), '# notices\n');
     // 非 .partial 的包含 partial 字样文件不应误判为部分产物
     fs.writeFileSync(path.join(stage, 'partial-notes.txt'), 'ok\n');
@@ -352,10 +355,10 @@ if (process.platform !== 'win32') {
     };
     const { files, npmEntries } = collectManagedFiles(stage, tools, 'darwin');
     assert.equal(files.some((f) => f.path.includes('node_modules/npm/')), false, 'manifest.files 禁含 node_modules/npm/');
-    assert.equal(files.some((f) => f.path === 'bin/npm'), false, '软链 bin/npm 不应写入 manifest.files');
-    assert.equal(npmEntries.npm.sha256, sha256(npmCli), 'npmEntries 须记录实体入口哈希');
+    assert.equal(files.some((f) => f.path === 'bin/npm'), true, '实体包装脚本 bin/npm 须写入 manifest.files');
+    assert.equal(npmEntries.npm.sha256, sha256(npmCli), 'npmEntries 须记录底层实体入口哈希');
 
-    fs.writeFileSync(path.join(stage, 'manifest.json'), JSON.stringify({
+    const validManifest = {
       schemaVersion: 1,
       target: `${process.platform}-${process.arch}`,
       generatedAt: '2026-12-28T00:00:00Z',
@@ -363,11 +366,26 @@ if (process.platform !== 'win32') {
       npmVersion: '10.9.9',
       tools: { node: { version: '22.24.0', license: 'MIT', emulated: false, entry: 'bin/node', npmEntries } },
       files,
-    }));
+    };
+    fs.writeFileSync(path.join(stage, 'manifest.json'), JSON.stringify(validManifest));
     const vOk = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', stage], { encoding: 'utf8' });
     assert.equal(vOk.status, 0, `F1 verify-only 应通过: ${vOk.stderr}`);
 
-    // 篡改 npm-cli.js 后 --verify-only 须失败
+    // 符号链 bin/npm 须被 --verify-only 硬拒
+    fs.rmSync(path.join(stage, 'bin', 'npm'), { force: true });
+    fs.symlinkSync('../lib/node_modules/npm/bin/npm-cli.js', path.join(stage, 'bin', 'npm'));
+    const vSym = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', stage], { encoding: 'utf8' });
+    assert.notEqual(vSym.status, 0, 'F1 符号链 bin/npm 必须被 verify-only 拒绝');
+
+    // 解引用残骸 require('../lib/cli.js') 覆盖 bin/npm 须被 --verify-only 硬拒
+    fs.rmSync(path.join(stage, 'bin', 'npm'), { force: true });
+    const brokenDeref = Buffer.from("#!/usr/bin/env node\nrequire('../lib/cli.js')(process)\n");
+    fs.writeFileSync(path.join(stage, 'bin', 'npm'), brokenDeref, { mode: 0o755 });
+    const vDeref = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', stage], { encoding: 'utf8' });
+    assert.notEqual(vDeref.status, 0, 'F1 解引用残骸 bin/npm 必须被 verify-only 拒绝');
+
+    // 恢复包装脚本后篡改 npm-cli.js，--verify-only 须失败
+    fs.writeFileSync(path.join(stage, 'bin', 'npm'), npmWrapper, { mode: 0o755 });
     fs.writeFileSync(path.join(stage, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'), '#!/usr/bin/env node\nconsole.log("pwn");\n', { mode: 0o755 });
     const vBad = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'prepare-bundled-runtime.mjs'), '--verify-only', '--out-dir', stage], { encoding: 'utf8' });
     assert.notEqual(vBad.status, 0, 'F1 篡改 npm-cli.js 后 verify-only 须失败');

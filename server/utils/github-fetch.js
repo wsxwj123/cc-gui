@@ -6,8 +6,18 @@
 // 不设全局代理、不碰 claude 子进程环境。
 import { request as httpRequest } from 'http';
 import { request as httpsRequest } from 'https';
-import { detectLocalProxy } from '../routes/version-check.js';
 import { resolveGithubToken, invalidateGithubToken, withGithubAuth } from './github-token.js';
+
+let _localProxyDetector = null;
+export function setLocalProxyDetector(fn) {
+  _localProxyDetector = typeof fn === 'function' ? fn : null;
+}
+async function resolveLocalProxyDetector() {
+  if (_localProxyDetector) return _localProxyDetector;
+  const mod = await import('../routes/version-check.js');
+  _localProxyDetector = typeof mod.detectLocalProxy === 'function' ? mod.detectLocalProxy : null;
+  return _localProxyDetector;
+}
 
 const DEFAULT_PROXY_MAX_BYTES = 10 * 1024 * 1024;
 const SENSITIVE_REDIRECT_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie']);
@@ -186,7 +196,10 @@ export function proxyGet(url, proxyUrl, {
 }
 export let _proxyHit = { at: 0, url: null }; // 探测结果 60s 缓存,避免每个文件下载都探测一轮端口
 async function localProxy() {
-  if (Date.now() - _proxyHit.at > 60_000) _proxyHit = { at: Date.now(), url: await detectLocalProxy().catch(() => null) };
+  if (Date.now() - _proxyHit.at > 60_000) {
+    const detector = await resolveLocalProxyDetector().catch(() => null);
+    _proxyHit = { at: Date.now(), url: detector ? await detector().catch(() => null) : null };
+  }
   return _proxyHit.url;
 }
 export async function gfetch(url, opts = {}, _noAuth = false) {
